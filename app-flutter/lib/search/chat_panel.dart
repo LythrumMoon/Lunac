@@ -14,6 +14,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
 import '../platform/agent.dart';
+import '../platform/agent_status.dart';
 import '../platform/appearance.dart';
 import '../platform/change_review.dart';
 import '../platform/chat_history.dart';
@@ -256,6 +257,27 @@ class _ChatPanelState extends State<ChatPanel> {
   /// 会到达前端，`busy` 会永远停在 true —— 输入栏永远「正在停止…」。这里每 2 秒对照
   /// `agentRunning` 一次，进程没了就当场把本轮回合中止、恢复可输入状态。
   Timer? _agentWatchdogTimer;
+
+  /// 最近一次**收到 agent 事件**的时刻（CMD-120A1）。
+  ///
+  /// 只看「有没有动静」：后端回合其实已经收口、`result` 却在重启 / 审批回包的
+  /// 竞态里被吞掉时，事件流彻底安静下来，界面却还挂着转圈 + 停止键。这里记下
+  /// 最后一次事件时间，由 [_checkBusyStale] 判定「真的没人再说话了」。
+  DateTime? _lastAgentEventAt;
+
+  /// 忙态看门狗（CMD-120A1）：`busy` 为真时每 2 秒问一次「后端还有没有在动」。
+  ///
+  /// 与 [_agentWatchdogTimer] 分工不同：那颗只管「进程死没死」，这颗管
+  /// 「进程活着但这一轮其实已经结束」（`result` 丢失）。只在原生 agent 模式下
+  /// 生效 —— widget 测试注入的假传输没有真进程可查。
+  Timer? _busyWatchdog;
+
+  /// 「背后有没有真 agent 进程」的判据（CMD-120A2）。
+  ///
+  /// 忙态看门狗与 initState 的对账只对原生 agent 模式负责：widget 测试里注入的
+  /// 假传输没有真进程可查（`agentRunning` 恒为 false），那会把测试中正常等待的
+  /// 回合当成「卡死」提前收掉。判据在 initState 开头（事件还没接上时）取一次快照。
+  bool _nativeAgentMode = false;
 
   /// 是否**观测到过** agent 真在跑（CMD-064）。
   ///
@@ -547,6 +569,8 @@ class _ChatPanelState extends State<ChatPanel> {
   @override
   void initState() {
     super.initState();
+    // CMD-120A2：先记下「这一路有没有真 agent」（见 `_nativeAgentMode`）。
+    _nativeAgentMode = widget.autoStart && agentRunning;
     _settings = readChatSettings();
     _reloadAiModels();
     _reloadPersonas();
@@ -597,6 +621,15 @@ class _ChatPanelState extends State<ChatPanel> {
       const Duration(seconds: 2),
       (_) => _checkAgentAlive(),
     );
+    // CMD-120A2：面板重开时先把忙态对一次账 —— 上一轮的 `result` 若在面板关闭
+    // 期间丢了，之后再也不会有人来翻它，转圈和停止键就永久挂在那里。
+    // 只有原生 agent 模式才做：widget 测试的假传输没有进程可查（见 `_nativeAgentMode`）。
+    if (_nativeAgentMode &&
+        _model.busy &&
+        (!agentRunning || readAgentStatus().toLowerCase().contains('idle'))) {
+      _model.busy = false;
+      _stopping = false;
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         // 没有输入框（启动失败）时焦点落在面板上，Esc 才有人接。
@@ -640,6 +673,9 @@ class _ChatPanelState extends State<ChatPanel> {
     _taskTimer?.cancel();
     _agentWatchdogTimer?.cancel();
     _agentWatchdogTimer = null;
+    // CMD-120A2：忙态看门狗同样要拆，否则它会在 2 秒后对着已销毁的 State 收忙态。
+    _busyWatchdog?.cancel();
+    _busyWatchdog = null;
     _input.dispose();
     _scroll.removeListener(_onScrollChanged);
     _scroll.dispose();
@@ -739,6 +775,56 @@ class _ChatPanelState extends State<ChatPanel> {
     hostLogWarn('[chat] agent 进程已退出，恢复输入栏');
     _agentSeenRunning = false;
     _recoverFromAgentLoss('agent 已退出');
+  }
+
+  /// 忙态看门狗开闸（CMD-120A2，幂等：已在跑就直接返回）。
+  ///
+  /// 与 [_checkAgentAlive] 的分工：[_checkAgentAlive] 只看「进程死没死」，这颗管
+  /// 「进程活着、但这一轮其实早就结束了」——`result` 在重启 / 审批回包的竞态里被
+  /// 吞掉时事件流会彻底安静下来，界面却还挂着转圈 + 停止键。
+  void _armBusyWatchdog() {
+    if (_busyWatchdog != null || _disposing) {
+      return;
+    }
+    _busyWatchdog = Timer.periodic(const Duration(seconds: 2), (_) {
+      if (!mounted || !_model.busy) {
+        _cancelBusyWatchdog();
+        return;
+      }
+      // 假传输（widget 测试注入的传输层）背后没有真进程：一律不插手。
+      if (!_nativeAgentMode) {
+        return;
+      }
+      // 4 秒内还有事件进来 ⇒ 后端在正常说话，别抢它的活。
+      final last = _lastAgentEventAt;
+      if (last != null &&
+          DateTime.now().difference(last) < const Duration(seconds: 4)) {
+        return;
+      }
+      // 有没处理的审批卡 ⇒ 这一轮是**在等人**，不是卡死。
+      if (_model.entries.any(
+        (entry) => entry.kind == ChatEntryKind.approval && !entry.handled,
+      )) {
+        return;
+      }
+      final status = readAgentStatus().toLowerCase();
+      if (agentRunning && !status.contains('idle') && !status.contains('exited')) {
+        return;
+      }
+      _cancelBusyWatchdog();
+      hostLogWarn('[chat] 忙态看门狗：agent 已无动静，收掉本轮的转圈');
+      setState(() {
+        _model.busy = false;
+        _stopping = false;
+      });
+      _persist();
+    });
+  }
+
+  /// 收闸（幂等）。
+  void _cancelBusyWatchdog() {
+    _busyWatchdog?.cancel();
+    _busyWatchdog = null;
   }
 
   /// 折叠一条事件 + 记账。**事件只从 Rust 队列消费一次**（drain 或实时二选一），
@@ -1595,6 +1681,8 @@ class _ChatPanelState extends State<ChatPanel> {
     if (!mounted) {
       return;
     }
+    // CMD-120A2：记下「后端最后一次说话」的时刻，忙态看门狗据此判断真的没动静了。
+    _lastAgentEventAt = DateTime.now();
     final wasBusy = _model.busy;
     // 「这一轮是用户主动停的」必须在清标志**之前**记下来：队列出队要靠它判断
     // （CMD-043：用户停止 / 暂停后不自动发下一条）。
@@ -1626,6 +1714,12 @@ class _ChatPanelState extends State<ChatPanel> {
     _scheduleChatFrame();
     // 流式忙态同步给宿主调度器：忙时定时任务记 `skipped_busy`，不排队、不并发跑 agent。
     _syncCronBusy();
+    // CMD-120A2：忙态期间常驻看门狗；本轮收口就立刻收闸（不给它空转的机会）。
+    if (_model.busy) {
+      _armBusyWatchdog();
+    } else {
+      _cancelBusyWatchdog();
+    }
     // `/compact` 在**空闲**时收到回执：下面两条持久化分支都不覆盖这条路径 ——
     // 它们只管「回合收口」和「流式中」，而空闲压缩既不 busy 也没收口 ⇒ 卡片只活在内存里，
     // 切会话 / 重启就没了。这里补一次立即落盘（CMD-045 修的就是这个空档）。
@@ -2707,6 +2801,12 @@ class _ChatPanelState extends State<ChatPanel> {
       _model.addError('发送失败：agent 未启动（点击右上角「重试」）');
     } else {
       _agentSeenRunning = true;
+      // 真发出去了 ⇒ 背后确实是原生 agent（看门狗从此刻起才该管事）。
+      _nativeAgentMode = true;
+    }
+    // CMD-120A2：用户刚发出去的一条 = 新一轮开始，看门狗随即开闸。
+    if (_model.busy) {
+      _armBusyWatchdog();
     }
     if (clearInput) {
       _input.clear();
@@ -4859,9 +4959,12 @@ class _ChatPanelState extends State<ChatPanel> {
                           !_historyOpen &&
                           _model.entries.isNotEmpty)
                         Positioned(
-                          right: 18,
-                          bottom: 10,
-                          child: _buildScrollToBottomButton(),
+                          // CMD-120A1：水平居中 —— 与居中的 1400px 输入卡同轴，
+                          // 不再贴在右侧去盖住工具卡的展开箭头。
+                          left: 0,
+                          right: 0,
+                          bottom: 12,
+                          child: Center(child: _buildScrollToBottomButton()),
                         ),
                     ],
                   ),
@@ -6946,7 +7049,23 @@ class _ChatPanelState extends State<ChatPanel> {
         padding: const EdgeInsets.fromLTRB(12, 6, 10, 8),
         child: Column(
           children: [
-            if (_hasStripContent || _stripStableVisible) _buildTodoStrip(),
+            // CMD-120A2：纯按需 —— 整条没有任何内容就**不画**（不再借
+            // `_stripStableVisible` 的防抖残影把一条空壳留在输入框上方）。
+            if (_activityCount > 0 ||
+                _cronJobs.isNotEmpty ||
+                _taskItems.any((item) => item.isPending || item.isRunning) ||
+                _model.todos.isNotEmpty ||
+                _model.backgroundTasks.isNotEmpty ||
+                _model.backgroundCommands.isNotEmpty ||
+                _model.changedFiles.isNotEmpty)
+              Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    maxWidth: ChatPanel.kReadingMaxWidth,
+                  ),
+                  child: _buildTodoStrip(),
+                ),
+              ),
             // CMD-079：审批卡固定在「待办 / 改动」条与输入框之间的 v1 dock 槽位，
             // 不再跟着对话流滚走（长会话里用户永远能看见正在等自己的审批）。
             ..._buildApprovalDock(),
@@ -7498,6 +7617,7 @@ class _ChatPanelState extends State<ChatPanel> {
     final todos = _model.todos;
     final files = _model.changedFiles;
     final background = _model.backgroundCommands;
+    final bgTasks = _model.backgroundTasks;
     final activity = _activityCount;
     final cron = _cronJobs;
     final tasks = _taskItems;
@@ -7524,10 +7644,12 @@ class _ChatPanelState extends State<ChatPanel> {
     };
     return Container(
       margin: const EdgeInsets.only(bottom: 6),
+      // CMD-120A2：皮质与输入卡保持一致（同底色 / 同描边 / 同圆角），
+      // 让这条状态条看起来是输入区的延伸，而不是另一块浮层。
       decoration: BoxDecoration(
-        color: LunacColors.background,
+        color: LunacColors.surfaceRaised,
         border: Border.all(color: LunacColors.border),
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(10),
       ),
       clipBehavior: Clip.antiAlias,
       child: Column(
@@ -7539,18 +7661,24 @@ class _ChatPanelState extends State<ChatPanel> {
               children: [
                 Icon(Icons.checklist, size: 13, color: LunacColors.textMuted),
                 const SizedBox(width: 4),
-                if (activity > 0 || cron.isNotEmpty || liveTasks > 0) ...[
+                if (activity > 0 ||
+                    cron.isNotEmpty ||
+                    liveTasks > 0 ||
+                    bgTasks.isNotEmpty) ...[
                   _drawerTab('activity', activityLabel),
                   const SizedBox(width: 2),
                 ],
-                _drawerTab(
-                  'tasks',
-                  todos.isEmpty ? '待办' : '待办 $done/${todos.length}',
-                ),
-                const SizedBox(width: 2),
-                _drawerTab('files', '改动文件 ${files.length}'),
-                const SizedBox(width: 2),
-                _drawerTab('bg', '后台 ${background.length}'),
+                // CMD-120A2：只画**非空**的页签 —— 空计数页签点进去只有一句
+                // 「暂无…」，白白占掉输入框上方一行。
+                if (todos.isNotEmpty) ...[
+                  _drawerTab('tasks', '待办 $done/${todos.length}'),
+                  const SizedBox(width: 2),
+                ],
+                // 「改动文件」页签已移除：改动文件归预览工作区（Preview Workspace）。
+                if (background.isNotEmpty) ...[
+                  _drawerTab('bg', '后台 ${background.length}'),
+                  const SizedBox(width: 2),
+                ],
                 const Spacer(),
                 InkWell(
                   borderRadius: BorderRadius.circular(4),

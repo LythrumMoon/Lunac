@@ -21,6 +21,7 @@ import '../platform/chat_history.dart';
 import '../platform/computer_use.dart';
 import '../platform/file_preview.dart' show formatByteSize, byteSizePlaceholder;
 import '../platform/host_log.dart';
+import '../platform/isolate_jobs.dart';
 import '../platform/plugin_kv.dart';
 import '../platform/sandbox.dart';
 import '../platform/shell_actions.dart';
@@ -349,6 +350,9 @@ class _SandboxPanelState extends State<SandboxPanel>
 
   /// 改动文件（`change:` 标签）的 diff 缓存。
   final Map<String, ChangeDiff?> _changeDiffs = {};
+
+  /// 正在后台算 diff 的标签 id（显示轻量加载态，不冻 UI 线程）。
+  final Set<String> _changeDiffLoading = <String>{};
 
   /// 每个标签自己的编辑缓冲（`CodeSyntaxController`，按需创建）。
   final Map<String, CodeSyntaxController> _editors = {};
@@ -2191,11 +2195,74 @@ class _SandboxPanelState extends State<SandboxPanel>
             scrollDirection: Axis.horizontal,
             // 底部留 8px 给滚动条，避免它压住标签文字。
             padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
-            children: [for (final tab in _tabs) _buildTabChip(tab)],
+            children: [
+              for (var i = 0; i < _tabs.length; i++)
+                _buildDraggableTabChip(_tabs[i], index: i),
+            ],
           ),
         ),
       ),
     );
+  }
+
+  /// 拖动排序：除常驻「工作区」（固定 index 0）之外的标签都能横向拖。
+  ///
+  /// 用 `Draggable` + `DragTarget` 而不是 `ReorderableListView`：标签行本身是
+  /// 横向 `ListView`（要自己管滚轮 / 滚动条），`ReorderableListView` 会再套一层
+  /// 滚动与自动滚动逻辑，等于两套控制器抢同一行。松手时立刻写回
+  /// `_savePreviewState()`，下次开窗顺序照旧。
+  Widget _buildDraggableTabChip(_PreviewTab tab, {required int index}) {
+    final chip = _buildTabChip(tab);
+    if (tab.kind == 'workspace') {
+      return chip;
+    }
+    return DragTarget<String>(
+      key: ValueKey('preview-tab-target-${tab.id}'),
+      onWillAcceptWithDetails: (details) => details.data != tab.id,
+      onAcceptWithDetails: (details) => _reorderTab(details.data, index),
+      builder: (context, candidate, rejected) {
+        final hovering = candidate.isNotEmpty;
+        return Container(
+          decoration: hovering
+              ? BoxDecoration(
+                  border: Border(
+                    left: BorderSide(color: LunacColors.accent, width: 2),
+                  ),
+                )
+              : null,
+          child: Draggable<String>(
+            data: tab.id,
+            axis: Axis.horizontal,
+            feedback: Material(
+              color: Colors.transparent,
+              child: Opacity(opacity: 0.85, child: chip),
+            ),
+            childWhenDragging: Opacity(opacity: 0.35, child: chip),
+            child: MouseRegion(
+              cursor: SystemMouseCursors.grab,
+              child: chip,
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  /// 把 [tabId] 挪到 [to] 位置；「工作区」永远留在 index 0。
+  void _reorderTab(String tabId, int to) {
+    final from = _tabs.indexWhere((tab) => tab.id == tabId);
+    if (from < 0 || to < 0 || from == to) {
+      return;
+    }
+    final target = _tabs[to];
+    if (target.kind == 'workspace') {
+      return; // 工作区是钉在行首的锚点，不能被别的标签挤走。
+    }
+    setState(() {
+      final moved = _tabs.removeAt(from);
+      _tabs.insert(to.clamp(0, _tabs.length), moved);
+    });
+    _savePreviewState();
   }
 
   Widget _previewMenuButton({
@@ -2664,6 +2731,7 @@ class _SandboxPanelState extends State<SandboxPanel>
     _previewModes.remove(id);
     _hunkIndex.remove(id);
     _changeDiffs.remove(id);
+    _changeDiffLoading.remove(id);
     _tabFiles.remove(id);
   }
 
@@ -3166,7 +3234,84 @@ class _SandboxPanelState extends State<SandboxPanel>
     final mode = _previewModeFor(tab);
     final dirty = _dirtyTabs.contains(tab.id);
     final name = tab.target.split(RegExp(r'[\\/]')).last;
+    // 真机上 diff 还在后台算：显示轻量加载态，不把 UI 线程卡住。
+    if (diff == null &&
+        _changeDiffLoading.contains(tab.id) &&
+        widget.loadChangeDiff == null) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 8, 6),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    name.isEmpty ? tab.title : name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: LunacColors.text, fontSize: 12.5),
+                  ),
+                ),
+                _buildOpenButton(tab.target),
+              ],
+            ),
+          ),
+          Divider(height: 1, color: LunacColors.border),
+          const Expanded(child: _ChangeDiffLoading()),
+        ],
+      );
+    }
     if (diff == null || !diff.ok) {
+      // 文件还在盘上、只是快照不可用（历史会话 / 已清理）：不再谎称「不是 AI 改的」，
+      // 给一条中性说明 + 正常的文件视图。
+      final file = _tabFiles[tab.id] ?? _readPreviewFile(tab.target);
+      final hasFile = file != null && file.ok;
+      if (hasFile && (diff == null || diff.error.isEmpty)) {
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 8, 6),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      name.isEmpty ? tab.title : name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: LunacColors.text, fontSize: 12.5),
+                    ),
+                  ),
+                  if (mode == 'edit' || dirty) ...[
+                    _buildSaveButton(tab, enabled: dirty),
+                    _buildDiscardButton(tab),
+                    const SizedBox(width: 4),
+                  ],
+                  _buildOpenButton(tab.target),
+                ],
+              ),
+            ),
+            Container(
+              key: const ValueKey('change-snapshot-missing'),
+              width: double.infinity,
+              padding: const EdgeInsets.fromLTRB(12, 5, 12, 6),
+              decoration: BoxDecoration(
+                color: LunacColors.surfaceHover.withValues(alpha: 0.35),
+                border: Border(
+                  top: BorderSide(color: LunacColors.border),
+                  bottom: BorderSide(color: LunacColors.border),
+                ),
+              ),
+              child: Text(
+                '该文件的改动快照已不可用（历史会话或已清理），当前以文件视图展示',
+                style: TextStyle(color: LunacColors.textDim, fontSize: 11),
+              ),
+            ),
+            Expanded(child: _buildPreviewBody(tab, file)),
+          ],
+        );
+      }
       if (mode == 'edit') {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -3503,13 +3648,66 @@ class _SandboxPanelState extends State<SandboxPanel>
     if (_changeDiffs.containsKey(tab.id)) {
       return _changeDiffs[tab.id];
     }
-    final diff = _readChangeDiff(tab.target);
-    _changeDiffs[tab.id] = diff;
-    return diff;
+    // 测试注入：保持原来的同步口径（快、确定）。
+    if (widget.loadChangeDiff != null) {
+      final diff = _readChangeDiff(tab.target);
+      _changeDiffs[tab.id] = diff;
+      return diff;
+    }
+    // 真机：绝不在 build 里跑阻塞 FFI。先返回 null（界面显示加载态），
+    // 后台算完再 setState 一次。
+    if (!_changeDiffLoading.contains(tab.id)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          unawaited(_loadChangeDiffFor(tab));
+        }
+      });
+    }
+    return null;
   }
 
   ChangeDiff? _readChangeDiff(String path) =>
       widget.loadChangeDiff?.call(path) ?? readChangeDiff(path);
+
+  /// 读 diff 的**非阻塞**入口：真机（Rust FFI）走隔离线程，测试注入直接调。
+  ///
+  /// 大文件算 diff 要扫快照仓 + 逐行对比，在 UI isolate 上会整窗冻结；
+  /// `lib/search/` 不许自己建 `Isolate.run` 闭包（见 `isolate_jobs.dart` 头注释），
+  /// 一律走那边的顶层 helper。算完回到 UI 线程再 `setState` 一次。
+  Future<ChangeDiff?> _readChangeDiffAsync(String path) async {
+    final injected = widget.loadChangeDiff;
+    if (injected != null) {
+      return injected(path);
+    }
+    return readChangeDiffInBackground(path);
+  }
+
+  /// 后台算某个标签的 diff；期间 `_changeDiffLoading` 里有它，界面显示加载态。
+  Future<void> _loadChangeDiffFor(_PreviewTab tab) async {
+    if (_changeDiffLoading.contains(tab.id)) {
+      return;
+    }
+    if (widget.loadChangeDiff != null) {
+      // 测试注入：同步拿结果（快、确定），行为与旧版一致。
+      _changeDiffs[tab.id] = _readChangeDiff(tab.target);
+      return;
+    }
+    setState(() => _changeDiffLoading.add(tab.id));
+    ChangeDiff? diff;
+    try {
+      diff = await _readChangeDiffAsync(tab.target);
+    } catch (e) {
+      hostLogWarn('[sandbox] 读改动失败：$e');
+      diff = null;
+    }
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _changeDiffLoading.remove(tab.id);
+      _changeDiffs[tab.id] = diff;
+    });
+  }
 
   Widget _buildDiffBody(ChangeDiff diff, {String path = ''}) {
     if (diff.binary) {
@@ -4122,7 +4320,12 @@ class _SandboxPanelState extends State<SandboxPanel>
           _file = file;
           _selected = _isAbsolutePath(existing.target) ? null : existing.target;
         } else if (existing.kind == 'change') {
-          _changeDiffs[existing.id] = _readChangeDiff(existing.target);
+          // 重新打开 / AI 又改了它：缓存作废。真机走后台算（见 `_diffForTab`）。
+          if (widget.loadChangeDiff != null) {
+            _changeDiffs[existing.id] = _readChangeDiff(existing.target);
+          } else {
+            _changeDiffs.remove(existing.id);
+          }
         }
         return;
       }
@@ -4148,7 +4351,10 @@ class _SandboxPanelState extends State<SandboxPanel>
         _file = file;
         _selected = _isAbsolutePath(request.target) ? null : request.target;
       } else if (request.kind == 'change') {
-        _changeDiffs[id] = _readChangeDiff(request.target);
+        // 快照 diff 放到后台算（大文件会阻塞 Rust FFI）；先显示轻量加载态。
+        if (widget.loadChangeDiff != null) {
+          _changeDiffs[id] = _readChangeDiff(request.target);
+        }
       }
       added = true;
     });
@@ -4158,6 +4364,9 @@ class _SandboxPanelState extends State<SandboxPanel>
     // 预览请求可能把激活标签切到 `app`（或切走它）：定时器跟着走（P1-3）。
     _syncAppTimer();
     _savePreviewState();
+    if (added && request.kind == 'change') {
+      unawaited(_loadChangeDiffFor(_activeTab));
+    }
     return added;
   }
 
@@ -4238,8 +4447,10 @@ class _SandboxPanelState extends State<SandboxPanel>
         _file = file;
         _selected = _isAbsolutePath(tab.target) ? null : tab.target;
       } else if (tab.kind == 'change') {
-        if (!_changeDiffs.containsKey(tab.id)) {
-          _changeDiffs[tab.id] = _readChangeDiff(tab.target);
+        // 缓存里没有（或上次只拿到空结果）就走后台加载，绝不冻住 UI 线程。
+        if (!_changeDiffs.containsKey(tab.id) &&
+            !_changeDiffLoading.contains(tab.id)) {
+          unawaited(_loadChangeDiffFor(tab));
         }
       }
     });
@@ -4748,6 +4959,36 @@ class _SandboxPanelState extends State<SandboxPanel>
 /// 字节数 → 人话（面板内共用 [formatByteSize]，`forbidden.md` §62）。
 String _formatBytes(int bytes) =>
     formatByteSize(bytes, placeholder: byteSizePlaceholder);
+
+/// diff 后台计算中的轻量加载态（只有一枚 16px 转圈 + 一行说明，不铺满视口）。
+class _ChangeDiffLoading extends StatelessWidget {
+  const _ChangeDiffLoading();
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      key: const ValueKey('change-diff-loading'),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            width: 16,
+            height: 16,
+            child: CircularProgressIndicator(
+              strokeWidth: 1.6,
+              color: LunacColors.accent,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            '正在读取改动…',
+            style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
+          ),
+        ],
+      ),
+    );
+  }
+}
 
 /// `AI 改动` 树的一行（只列 AI 新建 / 修改 / 删除过的文件）。
 class _AiChangeRow {

@@ -1480,6 +1480,11 @@ re-read only when the file may have changed or you need a range you have not see
 `node_modules`), Grep the current workspace first for an existing usage example. Do not spend more than 3 \
 shell probes inside a dependency cache -- write a minimal draft instead and let the compiler \
 (`cargo check` / `flutter analyze`) report the exact signature in one step.\n\
+8. Multi-intent requests: when the user hands you a wish-list instead of one task, do at most 3 targeted \
+read-only probes (Glob / Grep / Read) first -- never a repo-wide scan. Then either give a brief \
+structured breakdown (subtasks + the defaults you assume + the real ambiguities) or execute the \
+independent subtasks one by one, each verified by its own focused check, instead of editing everything \
+at once.\n\
 \n\
 ## Tools\n\
 - Read / Grep / Glob: inspect files, search content, and list paths. Read returns a bounded window; use \
@@ -1597,6 +1602,13 @@ The reply is read in a chat panel, not in a document viewer.
 - If you need something from the user, end with exactly one question. Do not hide it inside a numbered checklist.
 - For any reported number (conflicts, changes, matches), also state how it was verified (double-run, coverage, sample) or mark it as an estimate.
 - Never write "verified / fixed / effective" without naming the evidence (file system, target log, test). If you only reasoned it out, say it is an inference.
+
+## Images (hard rule, CMD-119B)
+Never call `Read` on an image file (.png / .jpg / .bmp / .webp) when vision is off or an image attachment was skipped: `Read` cannot decode pixels, it only hands back mangled bytes. Call `OcrImage` for the text plus per-line pixel boxes (x, y, w, h), and `ImageMeasure` for pixel geometry and layout.
+
+## Wish-lists (hard rule, CMD-119B)
+When the user sends a wish-list instead of one task, do at most 3 targeted read-only probes (Glob / Grep / Read) first -- never a repo-wide scan before you know what you are changing.
+Then either give a brief structured breakdown (subtasks, the defaults you will assume, the real ambiguities) or execute the independent subtasks one by one, each verified by its own focused check, instead of editing everything at once.
 
 ## Evidence discipline (hard rule, 2026-11-05)
 - Numbers: every reported count (conflicts, matches, changed files) names how it was verified -- rerun twice with identical output, coverage of the full set, or a stated sample rate. Scripts expose limits, truncation and sampling as explicit parameters and echo them; never leave a hidden magic cap.

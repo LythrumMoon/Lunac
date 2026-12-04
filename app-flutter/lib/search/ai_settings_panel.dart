@@ -21,6 +21,7 @@ import 'package:flutter/services.dart';
 
 import '../platform/agent.dart';
 import '../platform/ai_provider.dart';
+import '../platform/capability_pack.dart';
 import '../platform/mcp_config.dart';
 import '../platform/mind_graph.dart';
 import '../platform/settings.dart';
@@ -30,12 +31,13 @@ import '../platform/usage.dart';
 import '../theme.dart';
 import '../widgets/lunac_controls.dart';
 import 'ai_settings/ai_settings_mind_pane.dart';
+import 'settings/capability_pack_section.dart';
 
 // 四个分区拆进 `ai_settings/` 的 part 文件（同一库，私有符号仍然互通）。
 // 每个 part 都是 `extension ... on _AiSettingsPanelState`：字段只能留在状态类里
 // （Dart 的 extension 不许声明字段），方法落在 extension 里。
 //   · `ai_settings_model_pane.dart`   模型 / 用量与成本 / 工具 (MCP)；
-//   · `ai_settings_skills_pane.dart`  技能（`skills/<key>/SKILL.md` 的读写）；
+//   · `ai_settings_skills_pane.dart`  能力与技能（能力包 + `skills/<key>/SKILL.md`）；
 //   · `ai_settings_chat_pane.dart`    权限 / 工作区 / 工具 / 人格（原「更多设置」）；
 //   · `ai_settings_widgets.dart`      下拉、开关、次级按钮等小组件。
 //
@@ -46,17 +48,21 @@ part 'ai_settings/ai_settings_skills_pane.dart';
 part 'ai_settings/ai_settings_chat_pane.dart';
 part 'ai_settings/ai_settings_widgets.dart';
 
-/// AI 设置面板的分类（CMD-080）：模型 / 工具 / 技能 / 人格 / 用量与成本。
+/// AI 设置面板的分类（CMD-080）：模型 / 工具 / 能力与技能 / 人格 / 用量与成本。
 ///
 /// 原来的「权限」「工作区」两栏已移除：审批方式现在就在输入卡右下角切换，
 /// 工作区跟预览区走；这里只留「AI 是谁、能碰什么、怎么说、花了多少」。
 ///
 /// CMD-114 追加「认知与演进」：认知图谱体量 / 向量覆盖率 / 人类主权提案审批 /
 /// 自举演进开关。它是唯一一栏「AI 记得什么、进化到什么程度」，与其余五栏并列。
+///
+/// CMD-120B：`skills` 栏改名「能力与技能」并把能力包（CapabilityPack）并进来 ——
+/// 「装一个能力包」和「写一个技能」加的都是 AI 的能力，两个入口分居设置面板与
+/// AI 设置两处，用户每加一项都要先想「这项在哪儿」。栏 id 仍是 `skills`。
 const List<({String id, String label})> _aiSettingsCategories = [
   (id: 'model', label: '模型'),
   (id: 'tools', label: '工具'),
-  (id: 'skills', label: '技能'),
+  (id: 'skills', label: '能力与技能'),
   (id: 'persona', label: '人格'),
   (id: 'cost', label: '用量与成本'),
   (id: 'mind', label: '认知与演进'),
@@ -75,6 +81,7 @@ class AiSettingsPanel extends StatefulWidget {
     this.debugAiConfig,
     this.debugPersonas,
     this.debugMindClient,
+    this.capabilityPackClient,
     this.onSettingsChanged,
     this.onRequestAgentRestart,
   });
@@ -106,6 +113,12 @@ class AiSettingsPanel extends StatefulWidget {
   /// 认知图谱客户端的注入口（widget test 用；null ⇒ 走原生桥真实现）。
   @visibleForTesting
   final MindGraphClient? debugMindClient;
+
+  /// 「能力包」段的数据来源（CMD-120B；测试注入，生产走原生桥）。
+  ///
+  /// null ⇒ [CapabilityPackSection] 自己用 `NativeCapabilityPackClient`；
+  /// 桥接未加载时客户端自身保证「空列表 + 失败回执」，不抛异常。
+  final CapabilityPackClient? capabilityPackClient;
 
   /// 任何会影响对话的设置被保存之后的通知（对话面板据此重读配置）。
   final VoidCallback? onSettingsChanged;

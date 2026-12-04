@@ -45,7 +45,12 @@ enum _BlockKind {
   bulletItem,
   orderedItem,
   codeFence,
-  table,
+
+  /// 表格的**表头行**：整张表按行切成独立块，`ListView.builder` 逐行懒构建。
+  tableHeader,
+
+  /// 表格的**正文行**（每行一块）。
+  tableRow,
   paragraph,
 }
 
@@ -61,6 +66,10 @@ class _Block {
     this.lineIndex = -1,
     this.marker = '',
     this.lang = '',
+    this.colCount = 0,
+    this.rowIndex = 0,
+    this.isLastRow = false,
+    this.flexes = const <int>[],
   });
 
   final _BlockKind kind;
@@ -76,6 +85,18 @@ class _Block {
 
   /// 表格行（已按 `|` 切开、去掉对齐行）。
   final List<List<String>> rows;
+
+  /// 表格列数（缺列的行补空单元格，保证每行宽度一致）。
+  final int colCount;
+
+  /// 这一行在原表里的下标（0 = 表头；用来交替行底色）。
+  final int rowIndex;
+
+  /// 是不是表格最后一行（决定底边框，让整张表看起来还是一个盒子）。
+  final bool isLastRow;
+
+  /// 每列的宽度权重（整张表共用一份，行与行才对得齐）。
+  final List<int> flexes;
 
   /// 任务清单是否已勾选。
   final bool checked;
@@ -172,14 +193,18 @@ class _MarkdownPreviewViewState extends State<MarkdownPreviewView> {
   @override
   Widget build(BuildContext context) {
     final blocks = _blocks;
+    // 整块阅读区只放**一个** `SelectionArea`：块内全是轻量 `Text` / `Text.rich`，
+    // 不再每行每格各建一个 `EditableText`（大表滚动时那样会瞬间建出几百个）。
     return Scrollbar(
       controller: _scroll,
-      child: ListView.builder(
-        key: const ValueKey('markdown-preview-list'),
-        controller: _scroll,
-        padding: const EdgeInsets.fromLTRB(18, 12, 18, 28),
-        itemCount: blocks.length,
-        itemBuilder: (context, index) => _buildBlock(blocks[index]),
+      child: SelectionArea(
+        child: ListView.builder(
+          key: const ValueKey('markdown-preview-list'),
+          controller: _scroll,
+          padding: const EdgeInsets.fromLTRB(18, 12, 18, 28),
+          itemCount: blocks.length,
+          itemBuilder: (context, index) => _buildBlock(blocks[index]),
+        ),
       ),
     );
   }
@@ -203,8 +228,9 @@ class _MarkdownPreviewViewState extends State<MarkdownPreviewView> {
         return _buildListItem(block, dot: false);
       case _BlockKind.codeFence:
         return _buildCodeFence(block);
-      case _BlockKind.table:
-        return _buildTable(block);
+      case _BlockKind.tableHeader:
+      case _BlockKind.tableRow:
+        return _buildTableRow(block);
       case _BlockKind.paragraph:
         return _buildParagraph(block);
     }
@@ -230,7 +256,7 @@ class _MarkdownPreviewViewState extends State<MarkdownPreviewView> {
     final size = _headingSize(level);
     final semibold = level >= 4;
     final text = block.lines.isEmpty ? '' : block.lines.first;
-    final content = SelectableText.rich(
+    final content = Text.rich(
       TextSpan(
         children: _spansFor(
           text,
@@ -283,7 +309,7 @@ class _MarkdownPreviewViewState extends State<MarkdownPreviewView> {
           ),
         ),
         padding: const EdgeInsets.fromLTRB(10, 7, 10, 7),
-        child: SelectableText.rich(
+        child: Text.rich(
           TextSpan(
             children: _spansFor(
               block.lines.join('\n'),
@@ -355,7 +381,7 @@ class _MarkdownPreviewViewState extends State<MarkdownPreviewView> {
           ),
           const SizedBox(width: 6),
           Expanded(
-            child: SelectableText.rich(
+            child: Text.rich(
               TextSpan(
                 children: _spansFor(
                   block.lines.isEmpty ? '' : block.lines.first,
@@ -401,7 +427,7 @@ class _MarkdownPreviewViewState extends State<MarkdownPreviewView> {
             SingleChildScrollView(
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.fromLTRB(10, 7, 10, 9),
-              child: SelectableText(
+              child: Text(
                 block.lines.join('\n'),
                 style: TextStyle(
                   color: LunacColors.textDim,
@@ -417,95 +443,77 @@ class _MarkdownPreviewViewState extends State<MarkdownPreviewView> {
     );
   }
 
-  Widget _buildTable(_Block block) {
-    final rows = block.rows;
-    if (rows.isEmpty) {
-      return const SizedBox.shrink();
-    }
-    final columns = rows.fold<int>(
-      0,
-      (max, row) => row.length > max ? row.length : max,
-    );
-    final widths = <double>[
-      for (var col = 0; col < columns; col++)
-        _columnWidth(rows.map((row) {
-          return col < row.length ? row[col] : '';
-        }).toList()),
-    ];
+  /// 表格的**一行**（表头也是行）：宽度用 `Expanded(flex:)` 分给各列，
+  /// 左右 / 行间描边 + 交替底色拼出「一整张表」的观感，但每一行都是
+  /// `ListView.builder` 里的独立条目 —— 66 KB 的大表也只建视口内的那几行。
+  Widget _buildTableRow(_Block block) {
+    final isHeader = block.kind == _BlockKind.tableHeader;
+    final cells = block.rows.isEmpty ? const <String>[] : block.rows.first;
+    final columns = block.colCount == 0 ? cells.length : block.colCount;
+    final flexes = block.flexes.length == columns
+        ? block.flexes
+        : List<int>.filled(columns, 4);
+    final striped = !isHeader && block.rowIndex.isOdd;
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 7),
+      padding: EdgeInsets.only(top: isHeader ? 7 : 0, bottom: block.isLastRow ? 7 : 0),
       child: Container(
         decoration: BoxDecoration(
-          border: Border.all(color: LunacColors.border),
-          borderRadius: BorderRadius.circular(6),
+          color: isHeader
+              ? LunacColors.surfaceHover.withValues(alpha: 0.5)
+              : striped
+              ? LunacColors.surfaceHover.withValues(alpha: 0.22)
+              : null,
+          border: Border(
+            left: BorderSide(color: LunacColors.border),
+            right: BorderSide(color: LunacColors.border),
+            bottom: BorderSide(color: LunacColors.border),
+            top: isHeader
+                ? BorderSide(color: LunacColors.border)
+                : BorderSide.none,
+          ),
         ),
-        clipBehavior: Clip.antiAlias,
-        child: SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              for (var index = 0; index < rows.length; index++)
-                Container(
-                  decoration: BoxDecoration(
-                    color: index == 0
-                        ? LunacColors.surfaceHover.withValues(alpha: 0.5)
-                        : null,
-                    border: index == rows.length - 1
-                        ? null
-                        : Border(
-                            bottom: BorderSide(color: LunacColors.border),
-                          ),
-                  ),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      for (var col = 0; col < columns; col++)
-                        Container(
-                          width: widths[col],
-                          padding: const EdgeInsets.fromLTRB(9, 6, 9, 6),
-                          child: SelectableText.rich(
-                            TextSpan(
-                              children: _spansFor(
-                                col < rows[index].length ? rows[index][col] : '',
-                                TextStyle(
-                                  color: LunacColors.text,
-                                  fontSize: 12.5,
-                                  height: 1.45,
-                                  fontWeight: index == 0
-                                      ? FontWeight.w600
-                                      : FontWeight.w400,
-                                ),
-                              ),
-                            ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            for (var col = 0; col < columns; col++)
+              Expanded(
+                flex: flexes[col],
+                child: Container(
+                  padding: const EdgeInsets.fromLTRB(9, 6, 9, 6),
+                  decoration: col == columns - 1
+                      ? null
+                      : BoxDecoration(
+                          border: Border(
+                            right: BorderSide(color: LunacColors.border),
                           ),
                         ),
-                    ],
+                  child: Text.rich(
+                    TextSpan(
+                      children: _spansFor(
+                        col < cells.length ? cells[col] : '',
+                        TextStyle(
+                          color: LunacColors.text,
+                          fontSize: 12.5,
+                          height: 1.45,
+                          fontWeight: isHeader
+                              ? FontWeight.w600
+                              : FontWeight.w400,
+                        ),
+                      ),
+                    ),
                   ),
                 ),
-            ],
-          ),
+              ),
+          ],
         ),
       ),
     );
   }
 
-  /// 表格列宽：按该列最长文本估个宽度（夹在 70..320 之间），省一次布局测量。
-  double _columnWidth(List<String> cells) {
-    var longest = 0;
-    for (final cell in cells) {
-      final width = cell.runes.length;
-      if (width > longest) {
-        longest = width;
-      }
-    }
-    return (longest * 7.0 + 26).clamp(70.0, 320.0);
-  }
-
   Widget _buildParagraph(_Block block) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 3),
-      child: SelectableText.rich(
+      child: Text.rich(
         TextSpan(
           children: _spansFor(
             block.lines.join('\n'),
@@ -629,7 +637,7 @@ class _TaskBody extends StatelessWidget {
           Padding(padding: const EdgeInsets.only(top: 1), child: icon),
         const SizedBox(width: 7),
         Expanded(
-          child: SelectableText.rich(TextSpan(children: spans)),
+          child: Text.rich(TextSpan(children: spans)),
         ),
       ],
     );
@@ -924,7 +932,27 @@ List<_Block> _parseBlocks(String text) {
         rows.add(_splitRow(candidate));
         index++;
       }
-      blocks.add(_Block(_BlockKind.table, rows: rows));
+      // 按**行**切块：表头一块、每个正文行一块。整表当成一个块时，
+      // 66 KB 的验收表会在滚动瞬间同时建出几百个单元格（每个格子一个
+      // `EditableText`），帧时间直接飙到几百毫秒；按行切之后
+      // `ListView.builder` 只建视口内的那几行。
+      final columns = rows.fold<int>(
+        0,
+        (max, row) => row.length > max ? row.length : max,
+      );
+      final flexes = _columnFlexes(rows, columns);
+      for (var row = 0; row < rows.length; row++) {
+        blocks.add(
+          _Block(
+            row == 0 ? _BlockKind.tableHeader : _BlockKind.tableRow,
+            rows: [rows[row]],
+            colCount: columns,
+            rowIndex: row,
+            isLastRow: row == rows.length - 1,
+            flexes: flexes,
+          ),
+        );
+      }
       continue;
     }
 
@@ -994,6 +1022,23 @@ int _indentLevel(String leading) {
   }
   final level = spaces ~/ 2;
   return level > 4 ? 4 : level;
+}
+
+/// 表格各列的宽度权重：按该列最长文本估宽（夹在 70..320），再折算成整数
+/// flex 给 `Expanded` —— 同一张表的所有行共用这一份，行与行才对得齐。
+List<int> _columnFlexes(List<List<String>> rows, int columns) {
+  final flexes = <int>[];
+  for (var col = 0; col < columns; col++) {
+    var longest = 0;
+    for (final row in rows) {
+      final width = (col < row.length ? row[col] : '').runes.length;
+      if (width > longest) {
+        longest = width;
+      }
+    }
+    flexes.add((longest * 7.0 + 26).clamp(70.0, 320.0).round());
+  }
+  return flexes;
 }
 
 /// 表格行切列：去掉首尾的 `|`，按未转义的 `|` 切开。

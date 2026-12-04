@@ -2098,6 +2098,17 @@ pub fn config_with_extra_motions(cfg: &PetConfig) -> Value {
         map.insert("chains".to_string(), chains);
         map.insert("motionChains".to_string(), motion_chains);
         map.insert("paramAliases".to_string(), param_aliases);
+        // 热键表也要给显示窗（用户 2026-12-03）。
+        //
+        // 以前只有控制台的 `console-state` 带 `hotkeys`，显示窗手里一直是空表 ⇒
+        // 重开桌宠 / 重挂模型后，盘上 `enabled: true` 的那几条没有任何人去把效果
+        // 重新套到模型上：开关（控制台读盘）显示着「开」，模型却是干净的一张脸。
+        // 显示窗才是执行方（引擎在它那儿），所以表必须随 `apply` 一起下发。
+        let hotkeys = match pet_model_dir(&cfg.model) {
+            Ok(dir) => Value::Array(read_hotkeys(&dir)),
+            Err(_) => json!([]),
+        };
+        map.insert("hotkeys".to_string(), hotkeys);
     }
     value
 }
@@ -9055,6 +9066,41 @@ mod tests {
         );
     }
 
+    /// 用户 2026-12-03：「进入时之前开着的状态」要真的生效。
+    ///
+    /// 盘上 `enabled: true` 的条目只解决「开关显示成开」，效果还得显示窗在模型
+    /// 挂上之后自己套回去（宿主没有引擎）。三处契约缺一不可：
+    /// ① `apply.config` 带 `hotkeys` 进 `CONS`；② 模型挂载收尾调 `resumeEnabledHotkeys`；
+    /// ③ 恢复只认显式 `enabled === true`，且只补有持久残留的表情 / 参数。
+    #[test]
+    fn host_html_resumes_enabled_hotkeys_on_mount() {
+        assert!(
+            HOST_HTML.contains("if (Array.isArray(incoming.hotkeys)) CONS.hotkeys = incoming.hotkeys;"),
+            "显示窗要从 apply.config 收下热键表"
+        );
+        assert!(
+            HOST_HTML.contains("resumeEnabledHotkeys();"),
+            "模型挂上后要恢复开着的热键效果"
+        );
+        let body = HOST_HTML
+            .split("function resumeEnabledHotkeys()")
+            .nth(1)
+            .expect("缺 resumeEnabledHotkeys 实现");
+        let body = &body[..body.find("\nfunction ").unwrap_or(body.len())];
+        assert!(
+            body.contains("if (hk.enabled !== true) continue;"),
+            "恢复口径必须与控制台 / AI 点播一致：只有显式 true 才算开"
+        );
+        assert!(
+            body.contains("applyHotkeyExpression"),
+            "表情热键要走分层恢复（否则第二条把第一条顶掉）"
+        );
+        assert!(
+            !body.contains("'motion'") && !body.contains("'chain'"),
+            "动作 / 动作链是瞬时事件，重开时不许替用户重放"
+        );
+    }
+
     /// 用户 2026-12-02：同时打开两条**表情**热键，第一条不能被顶掉。
     ///
     /// 根因是显示窗拿不到 `extraExpressions`（只有控制台分支写 `CONS.config`），
@@ -9810,6 +9856,39 @@ mod tests {
             .map(|item| item["name"].as_str().unwrap_or("").to_string())
             .collect();
         assert_eq!(names, vec!["blink"], "独立的 exp3 要在清单里：{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 用户 2026-12-03：重开桌宠时「上次开着的热键」要能自己生效。
+    ///
+    /// 开关的真相在 `lunac.hotkeys.json` 的 `enabled`，但把效果套到模型上的只有
+    /// 显示窗（引擎在它那儿）。这份 `apply.config` 不带 `hotkeys` 时显示窗手里是
+    /// 空表 —— 开关显示「开」，模型上什么都没有。
+    #[test]
+    fn config_payload_carries_hotkeys_for_display_window() {
+        let dir = temp_dir("config-hotkeys");
+        let model = dir.join("m.model3.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&model, r#"{"FileReferences":{}}"#).unwrap();
+        write_sidecar(
+            &dir,
+            SIDECAR_HOTKEYS,
+            &json!({ "hotkeys": [
+                { "id": "a", "name": "去水印", "keys": "0", "enabled": true,
+                  "action": { "type": "expression", "name": "去水印" } },
+                { "id": "b", "name": "拿扇", "keys": "1", "enabled": false,
+                  "action": { "type": "expression", "name": "拿扇" } }
+            ] })
+            .to_string(),
+        )
+        .unwrap();
+
+        let cfg = parse_config(&json!({ "model": model.to_string_lossy() }).to_string());
+        let value = config_with_extra_motions(&cfg);
+        let list = value["hotkeys"].as_array().expect("config 必须带 hotkeys");
+        assert_eq!(list.len(), 2, "两条都要带上：{list:?}");
+        assert_eq!(list[0]["enabled"], Value::Bool(true), "开着的那条要如实带着");
+        assert_eq!(list[1]["enabled"], Value::Bool(false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

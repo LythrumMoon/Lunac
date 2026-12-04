@@ -1345,6 +1345,9 @@ pub fn defs(disallowed: &[String]) -> Vec<Value> {
                 bounding box (x, y, w, h = left, top, width, height), computed as the union of \
                 that line's word boxes. Coordinates are absolute pixels of the image, the same \
                 frame as ImageMeasure / ImageAnnotate, so they can be passed straight on. \
+                ALWAYS call OcrImage -- never Read -- for an image file (.png / .jpg / .bmp / \
+                .webp) when native vision is unavailable or an image attachment was skipped: \
+                Read cannot decode pixels and only hands back mangled text. \
                 Use it instead of guessing what a screenshot says; pair it with ImageMeasure \
                 when you also need non-text geometry. Read-only and local.",
             "input_schema": {
@@ -2800,7 +2803,39 @@ pub(crate) fn guard_read(ctx: &Ctx, path: &Path) -> Result<(), String> {
             root.display()
         ));
     }
+    // 剪贴板附件缓存是**读类**的一个定向例外（CMD-119B）：用户粘进来的截图落在
+    // `<根>\cache\media\clipboard\`（便携版 `temp\clipboard\`），它天生在工作区之外 ——
+    // 不放行的话，`OcrImage` / `ImageMeasure` 连读都读不到，模型只能看到「越界」。
+    // 只开给**这一个缓存目录里的文件**，且只在此处（写类走 `guard`，口子不跟着过去）。
+    if is_clipboard_attachment_path(path) {
+        return Ok(());
+    }
     guard(ctx, path)
+}
+
+/// Lunac **剪贴板附件缓存**的路径后缀（多段拼接，逐段比较）：宿主是
+/// `<根>\cache\media\clipboard`，便携 / 旧布局是 `<根>\temp\clipboard`。
+const CLIPBOARD_DIR_SUFFIXES: [&str; 2] = ["cache/media/clipboard", "temp/clipboard"];
+
+/// `path` 是否是**剪贴板缓存里的一个附件文件**（纯判据，便于单测）。
+///
+/// 判据 = 统一成 `/` 分隔 + 小写后，**父目录**的尾部等于 [`CLIPBOARD_DIR_SUFFIXES`] 之一。
+/// 刻意要求「父目录」而不是「前缀包含」：
+///   · 比较统一在 `/` 与 ASCII 小写上做 ⇒ `D:\LUNAC\Cache\Media\Clipboard\a.bmp` 同一条口径；
+///   · 必须是**文件**（比缓存目录再深一层），否则整个 `cache` 树都被当成一个读根；
+///   · 用「父目录尾部相等」而不是 `contains` ⇒ `D:\x\cache\media\clipboard-evil\a.bmp`
+///     （`forbidden` 里那种同前缀兄弟目录）**不会**被误放行，这与 `path_is_within` 的纪律一致。
+fn is_clipboard_attachment_path(path: &Path) -> bool {
+    let normalized = normalize(&strip_verbatim(path))
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let Some((dir, _file)) = normalized.trim_end_matches('/').rsplit_once('/') else {
+        return false;
+    };
+    CLIPBOARD_DIR_SUFFIXES
+        .iter()
+        .any(|suffix| dir == *suffix || dir.ends_with(&format!("/{suffix}")))
 }
 
 /// LSP 工具用：**解析路径 + 读类闸**（与 `Read` 完全同源 —— 不新造第二套归一 / 越界判断，
@@ -2852,6 +2887,20 @@ fn read_window(input: &Value, total_lines: usize) -> (usize, usize) {
     (start, end)
 }
 
+/// 「扩展名看着就是图片」的那一组（小写比较）。用于 [`read`] 里**魔术字节认不出**时
+/// 仍然拒绝按文本读，并指向 `OcrImage` / `ImageMeasure`（CMD-119B）。
+///
+/// 与 `crate::image_media_type`（可内联给视觉模型的 png / jpeg / gif / webp）刻意**不同源**：
+/// 那件回答「能不能贴给视觉模型看」，这件回答「这是不是一张图、Read 注定读不了」。
+fn image_extension(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    [
+        "png", "jpg", "jpeg", "bmp", "webp", "gif", "tif", "tiff", "ico", "heic",
+    ]
+    .into_iter()
+    .find(|known| *known == ext)
+}
+
 fn read(ctx: &Ctx, input: &Value) -> Result<String, String> {
     let path = resolve(ctx, &str_arg(input, "file_path")?);
     guard_read(ctx, &path)?;
@@ -2881,6 +2930,16 @@ fn read(ctx: &Ctx, input: &Value) -> Result<String, String> {
              tool result as an image block — look at it directly; this line is only metadata.\n",
             path.display(),
             bytes.len() / 1024,
+        ));
+    }
+    // 扩展名是图片、但魔术字节不在「可内联给视觉模型」的那一组里（BMP / TIFF / 改名残留）：
+    // 继续往下就只剩「把像素按 UTF-8 读」这条回头路，吐出来是一屏乱码。**明确指路**，
+    // 别让模型在乱码里猜（CMD-119B：图片一律走 OcrImage / ImageMeasure）。
+    if let Some(ext) = image_extension(&path) {
+        return Err(format!(
+            "{}\n这是图片文件（.{ext}），不能用 Read 按文本读取。请改用 OcrImage 提取图中文字与行坐标，\
+             或用 ImageMeasure 测量像素尺寸与布局。",
+            path.display()
         ));
     }
     // CMD-028 P1-28：UTF-16 文本（`Set-Content -Encoding Unicode` 的默认产物）按
@@ -11163,5 +11222,88 @@ mod tests {
             desc("Read").contains("800 lines"),
             "Read 描述应说明默认 800 行"
         );
+    }
+
+    /// CMD-119B：`Read` 撞上图片（贴不成 image 块的那种，如 `.bmp`）必须**明确指路**到
+    /// `OcrImage` / `ImageMeasure`，而不是把像素按 UTF-8 吐成一屏乱码；真 PNG 仍照旧贴图。
+    #[test]
+    fn read_points_image_files_to_ocr_and_measure() {
+        let ctx = test_ctx();
+        let dir = std::env::temp_dir().join(format!("lunac-cmd119b-read-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("建临时目录");
+
+        // BMP 有确定的 `BM` 魔术字节，但不在「可内联给视觉模型」的那一组里。
+        let bmp = dir.join("clip.bmp");
+        fs::write(&bmp, b"BM\x36\x00\x00\x00\x00\x00").expect("写 bmp");
+        let error = read(&ctx, &json!({ "file_path": bmp.display().to_string() })).unwrap_err();
+        assert!(error.contains("OcrImage"), "必须指向 OcrImage：{error}");
+        assert!(error.contains("ImageMeasure"), "必须指向 ImageMeasure：{error}");
+        assert!(
+            error.contains("不能用 Read 按文本读取"),
+            "文案没点明「Read 读不了图片」：{error}"
+        );
+
+        // 扩展名是图片、内容却不是可内联的那几种（改名 / 下载残留）同样要拒。
+        let broken = dir.join("broken.png");
+        fs::write(&broken, b"not really a png").expect("写假 png");
+        assert!(
+            read(&ctx, &json!({ "file_path": broken.display().to_string() }))
+                .unwrap_err()
+                .contains("OcrImage"),
+            "扩展名是图片 ⇒ 一律指路 OcrImage"
+        );
+
+        // 行为不变的回归钉：真 PNG 仍走「贴图」那条路（哨兵 + 路径）。
+        let png = dir.join("real.png");
+        fs::write(&png, [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]).expect("写 png");
+        let out = read(&ctx, &json!({ "file_path": png.display().to_string() }))
+            .expect("真 PNG 不该被拒（它会被贴成 image 块）");
+        assert!(out.starts_with(IMAGE_SENTINEL), "真 PNG 必须仍返回贴图哨兵：{out}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// CMD-119B：粘进对话的截图落在 Lunac 的剪贴板附件缓存（`cache/media/clipboard/`）、
+    /// 天生在工作区之外 —— 读类闸必须放行，否则 `OcrImage` / `ImageMeasure` 连读都读不到；
+    /// 但**只有**这个缓存目录（其兄弟目录照旧按工作区边界拒）。
+    #[test]
+    fn resolve_read_path_allows_clipboard_attachment_cache() {
+        let root = std::env::temp_dir().join(format!("lunac-cmd119b-clip-{}", std::process::id()));
+        let mut ctx = test_ctx();
+        ctx.cwd = root.join("ws");
+        ctx.locked = true;
+        fs::create_dir_all(&ctx.cwd).expect("建工作区");
+
+        let shot = root.join("cache").join("media").join("clipboard").join("clip.bmp");
+        let resolved = resolve_read_path(&ctx, &shot.display().to_string())
+            .expect("剪贴板缓存里的粘贴截图必须可读");
+        assert!(resolved.ends_with("clip.bmp"), "解析结果不对：{}", resolved.display());
+
+        // 便携布局 + 大小写混杂 + 正斜杠：同一条口径。
+        let portable = root.join("Temp").join("Clipboard").join("paste.png");
+        assert!(
+            resolve_read_path(&ctx, &portable.display().to_string()).is_ok(),
+            "temp/clipboard 与大小写变体必须同样放行"
+        );
+        assert!(is_clipboard_attachment_path(&shot));
+        assert!(
+            !is_clipboard_attachment_path(&root.join("cache").join("media").join("clipboard")),
+            "缓存目录本身不是一个附件文件"
+        );
+        assert!(
+            !is_clipboard_attachment_path(
+                &root.join("cache").join("media").join("clipboard-evil").join("a.bmp")
+            ),
+            "同前缀兄弟目录不许被误放行"
+        );
+
+        // 口子只开给这个缓存：缓存之外的越界读照旧拒。
+        let outside = root.join("cache").join("media").join("assets").join("logo.png");
+        assert!(
+            resolve_read_path(&ctx, &outside.display().to_string()).is_err(),
+            "缓存之外的路径必须仍按工作区锁拒"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

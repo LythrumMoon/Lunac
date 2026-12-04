@@ -1,11 +1,10 @@
 part of '../settings_panel.dart';
 
 /// 「插件」分区里的插件市场列表：合并行 / 进度行 / 单行磁贴 / 底部重新扫描。
+///
+/// CMD-120B：能力包段从这里整段搬去 AI 设置「能力与技能」—— 能力包装的是
+/// AI 的能力（工具 / 技能 / 应用适配器），和插件市场不是一回事。
 extension _SettingsPluginsPane on _SettingsPanelState {
-  /// 「能力包」管理段（CMD-115）：独立组件，`client` 由面板透传以便单测注入。
-  Widget _buildCapabilityPackSection() =>
-      CapabilityPackSection(client: widget.capabilityPackClient);
-
   List<Widget> _buildMarketRows() {
     final rows = <Widget>[];
     final installed = _marketInstalled;

@@ -1924,11 +1924,30 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  // ── CMD-073：底部状态条可见性 + 0 计数页签 ─────────────────────
+  // ── CMD-120A2：底部状态条按需出现 + 只画非空页签 ─────────────────
 
-  testWidgets('底部状态条：AI 忙时常驻；0 计数页签可停在空状态', (tester) async {
+  testWidgets('底部状态条：只画非空页签，改动文件页签已移除', (tester) async {
     chatSession.clear();
     chatSession.addUser('跑一个长任务');
+    // 给一条 TodoWrite ⇒ 待办页有内容，「待办」页签才该出现。
+    chatSession.apply({
+      'type': 'assistant',
+      'message': {
+        'role': 'assistant',
+        'content': [
+          {
+            'type': 'tool_use',
+            'id': 'todo-strip-test',
+            'name': 'TodoWrite',
+            'input': {
+              'todos': [
+                {'content': '测试待办', 'status': 'pending'},
+              ],
+            },
+          },
+        ],
+      },
+    });
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
@@ -1942,16 +1961,15 @@ void main() {
     );
     await tester.pump();
 
-    // busy = true：即使待办 / 改动 / 后台全是 0，条也要在。
-    expect(find.text('改动文件 0'), findsOneWidget);
-    expect(find.text('待办'), findsOneWidget);
-    expect(find.text('后台 0'), findsOneWidget);
+    expect(find.text('待办 0/1'), findsOneWidget);
+    // 空计数页签不再画；「改动文件」归预览工作区，页签已移除。
+    expect(find.text('后台 0'), findsNothing);
+    expect(find.text('改动文件 0'), findsNothing);
     expect(find.text('轨迹'), findsNothing, reason: 'CMD-073 已移除轨迹页签');
 
-    // 点 0 计数页签：停留在这个页签并显示它自己的空状态，不被重定向走。
-    await tester.tap(find.text('改动文件 0'));
+    await tester.tap(find.text('待办 0/1'));
     await tester.pump();
-    expect(find.text('本次会话还没有改动文件'), findsOneWidget);
+    expect(find.text('测试待办'), findsOneWidget);
 
     chatSession.clear();
     await tester.pumpWidget(const SizedBox.shrink());
@@ -1974,6 +1992,7 @@ void main() {
 
     expect(find.text('改动文件 0'), findsNothing);
     expect(find.text('后台 0'), findsNothing);
+    expect(find.text('待办'), findsNothing, reason: '整条都没有内容时连页签都不该有');
 
     await tester.pumpWidget(const SizedBox.shrink());
   });

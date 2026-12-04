@@ -10,6 +10,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lunac/platform/agent.dart';
+import 'package:lunac/platform/capability_pack.dart';
 import 'package:lunac/platform/skills_admin.dart';
 import 'package:lunac/search/ai_settings_panel.dart';
 import 'package:lunac/search/chat_panel.dart';
@@ -21,6 +22,7 @@ Future<void> pumpPanel(
   SkillsSnapshot? debugSkills,
   Map<String, dynamic>? debugAiConfig,
   PersonaStore? debugPersonas,
+  CapabilityPackClient? capabilityPackClient,
   VoidCallback? onClose,
   VoidCallback? onSettingsChanged,
 }) async {
@@ -36,6 +38,7 @@ Future<void> pumpPanel(
             debugSkills: debugSkills,
             debugAiConfig: debugAiConfig,
             debugPersonas: debugPersonas,
+            capabilityPackClient: capabilityPackClient,
             onSettingsChanged: onSettingsChanged,
           ),
         ),
@@ -44,6 +47,32 @@ Future<void> pumpPanel(
   );
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 50));
+}
+
+/// 能力包的假客户端（CMD-120B）：widget test 进程里没有原生桥。
+class FakeCapabilityPackClient implements CapabilityPackClient {
+  FakeCapabilityPackClient({this.packs = const []});
+
+  final List<CapabilityPackEntry> packs;
+  int listCalls = 0;
+
+  @override
+  Future<List<CapabilityPackEntry>> listPacks() async {
+    listCalls++;
+    return List<CapabilityPackEntry>.of(packs);
+  }
+
+  @override
+  Future<PackInstallReceipt> installLocalPack(String dirPath) async =>
+      const PackInstallReceipt.failed('用例不安装');
+
+  @override
+  Future<PackUninstallReceipt> uninstallPack(String packId) async =>
+      const PackUninstallReceipt.failed('用例不卸载');
+
+  @override
+  Future<List<MirrorProbeResult>> raceMirrors(List<String> urls) async =>
+      const [];
 }
 
 /// 面板挂着一个索引/价表轮询定时器，必须换掉再结束用例。
@@ -135,11 +164,11 @@ Map<String, dynamic> multiModelConfig() => {
 };
 
 void main() {
-  testWidgets('只剩五个分类：模型 / 工具 / 技能 / 人格 / 用量与成本', (tester) async {
+  testWidgets('分类仍是这五项：模型 / 工具 / 能力与技能 / 人格 / 用量与成本', (tester) async {
     await pumpPanel(tester);
 
     expect(find.text('AI 设置'), findsOneWidget);
-    for (final label in ['模型', '工具', '技能', '人格', '用量与成本']) {
+    for (final label in ['模型', '工具', '能力与技能', '人格', '用量与成本']) {
       expect(find.text(label), findsWidgets, reason: '$label 必须是侧栏一项');
     }
     // CMD-080：权限 / 工作区下线（审批方式在输入卡里，工作区跟预览区走）。
@@ -265,7 +294,8 @@ void main() {
     expect(find.byIcon(Icons.keyboard_arrow_down), findsOneWidget);
     expect(find.byTooltip('刷新技能'), findsNothing);
 
-    // 点标题文字也能展开（标题行整行可点）：侧栏也有个「技能」，这里点卡片里的那个。
+    // 点标题文字也能展开（标题行整行可点）：技能的卡片标题仍是「技能」，
+    // 侧栏那一项已改名「能力与技能」（CMD-120B），这里点卡片里的那个。
     await tester.tap(
       find.descendant(
         of: find.byKey(const ValueKey('skills-header')),
@@ -274,6 +304,49 @@ void main() {
     );
     await tester.pump();
     expect(find.byTooltip('刷新技能'), findsOneWidget);
+    await unpump(tester);
+  });
+
+  testWidgets('「能力与技能」栏：能力包段在技能卡上面（CMD-120B）', (tester) async {
+    final client = FakeCapabilityPackClient(
+      packs: const [
+        CapabilityPackEntry(
+          id: 'com.lunac.demo',
+          name: '演示能力包',
+          version: '0.9.1',
+          abi: 3,
+          source: 'market',
+          scope: 'ai',
+          bucket: 'market',
+          targetDir: r'D:\data\plugins\com.lunac.demo',
+        ),
+      ],
+    );
+    await pumpPanel(
+      tester,
+      initialTab: 'skills',
+      capabilityPackClient: client,
+    );
+
+    // 侧栏那一项已改名，栏 id 仍是 skills。
+    expect(
+      find.byKey(const ValueKey('ai-settings-category-skills')),
+      findsOneWidget,
+    );
+    expect(find.text('能力与技能'), findsOneWidget);
+
+    // 能力包段真的挂进来了，且读过了数据源。
+    final packSection = find.byKey(const ValueKey('ai-settings-capability-pack'));
+    expect(packSection, findsOneWidget);
+    expect(find.text('能力包 (CapabilityPack abi: 3)'), findsOneWidget);
+    expect(find.text('演示能力包'), findsOneWidget);
+    expect(client.listCalls, greaterThan(0));
+
+    // 位置：能力包段在技能卡之上（同一栏里「装来的能力」在前）。
+    final packTop = tester.getTopLeft(packSection).dy;
+    final skillsTop =
+        tester.getTopLeft(find.byKey(const ValueKey('skills-header'))).dy;
+    expect(packTop, lessThan(skillsTop));
     await unpump(tester);
   });
 

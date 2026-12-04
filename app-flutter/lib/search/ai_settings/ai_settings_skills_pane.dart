@@ -1,6 +1,10 @@
 part of '../ai_settings_panel.dart';
 
-// 「技能」栏：`skills/<key>/SKILL.md` 的列出 / 新建 / 编辑 / 查看 / 隐藏 / 恢复。
+// 「能力与技能」栏：能力包（`CapabilityPackSection`）+ `skills/<key>/SKILL.md`
+// 的列出 / 新建 / 编辑 / 查看 / 隐藏 / 恢复。
+//
+// CMD-120B：原「设置 → 插件」里的能力包段整段搬到这里（同一组件、零改动），
+// 两者中间只隔一条 hairline —— 上面是「装来的能力」，下面是「自己写的技能」。
 //
 // CMD-059：整段从 `settings_panel.dart` 原样搬来，`skills-*` / `skill-*` 的
 // ValueKey 与三档来源（内置 / 用户 / 插件）的行为一字未改。唯一的语义变化
@@ -589,13 +593,18 @@ extension _AiSettingsSkillsPane on _AiSettingsPanelState {
       );
     }
 
-  /// 「技能」栏的一整屏：技能卡（卡片自带收起 / 展开与恢复默认）。
+  /// 「能力与技能」栏的一整屏：能力包段 + 技能卡（卡片自带收起 / 展开与恢复默认）。
   ///
   /// 路径行由卡片自己画（`_skillsHeader` 展开后的第一行就是
   /// `plugin-data\ai\extensions`），这里不再重复一遍 —— 重复会让同一路径在一屏里
   /// 出现两次，「只有一个路径行」这种断言也就没法表达。
     List<Widget> _buildSkillsRows() {
       return [
+        CapabilityPackSection(
+          key: const ValueKey('ai-settings-capability-pack'),
+          client: widget.capabilityPackClient,
+        ),
+        const Divider(height: 18, thickness: 1),
         _skillsCard(),
         if (_skillMessage != null)
           Padding(

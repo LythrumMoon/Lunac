@@ -14,6 +14,7 @@
 import 'dart:isolate';
 
 import 'auto_start.dart';
+import 'change_review.dart';
 import 'plugin_market.dart';
 import 'plugin_toolchain.dart';
 import 'proxy.dart';
@@ -126,6 +127,13 @@ Future<ProxyExitReply> probeExitCountryInBackground() async {
 /// 返回 `{ok, error, text}`。只传 URL 字符串进出，不捕获任何 UI 对象。
 Future<Map<String, dynamic>> fetchSubscriptionInBackground(String url) =>
     Isolate.run(() => fetchSubscription(url));
+
+/// 读一个文件的改动 diff（**阻塞**：Rust FFI 要扫快照仓 + 逐行算差异）。
+///
+/// 用户 2026-11-22：点左侧树里被 AI 改过的文件，大文件算 diff 会把整窗冻住
+/// 一两秒。这里只传一个路径字符串进出，闭包建在顶层函数里（不捕获 `this`）。
+Future<ChangeDiff?> readChangeDiffInBackground(String path) =>
+    Isolate.run(() => readChangeDiff(path));
 
 // ── Windows TUN 模式 ────────────────────────────────────────────────
 

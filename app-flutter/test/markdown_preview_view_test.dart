@@ -38,10 +38,9 @@ List<TextSpan> spansOf(WidgetTester tester, Finder finder) {
     }
   }
 
-  for (final widget in tester.widgetList<SelectableText>(finder)) {
-    final span = widget.textSpan;
-    if (span != null) {
-      walk(span);
+  for (final widget in tester.widgetList<Text>(finder)) {
+    if (widget.textSpan != null) {
+      walk(widget.textSpan!);
     }
   }
   return result;
@@ -49,7 +48,7 @@ List<TextSpan> spansOf(WidgetTester tester, Finder finder) {
 
 /// 某个文本对应的行内 span（找不到时返回 null）。
 TextSpan? spanWithText(WidgetTester tester, String text) {
-  for (final span in spansOf(tester, find.byType(SelectableText))) {
+  for (final span in spansOf(tester, find.byType(Text))) {
     if (span.text == text) {
       return span;
     }
@@ -160,12 +159,12 @@ void main() {
     expect(docLink.style!.decoration, TextDecoration.underline);
 
     // 真点第一段（链接占满整段）：命中识别器，回调拿到原始目标。
-    final first = tester.getTopLeft(find.byType(SelectableText).first);
+    final first = tester.getTopLeft(find.byType(Text).first);
     await tester.tapAt(first + const Offset(12, 9));
     await tester.pump();
     expect(tapped, ['docs/design.md']);
 
-    final second = tester.getTopLeft(find.byType(SelectableText).at(1));
+    final second = tester.getTopLeft(find.byType(Text).at(1));
     await tester.tapAt(second + const Offset(8, 9));
     await tester.pump();
     expect(tapped, ['docs/design.md', 'https://example.com']);

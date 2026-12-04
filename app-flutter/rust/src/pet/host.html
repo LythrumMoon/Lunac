@@ -1044,6 +1044,8 @@ async function applyModel(c, force) {
   } catch (e) {}
   // 参数置顶（控制台「调试」页记下的），模型刚载入时统一写一遍。
   applyPins();
+  // 盘上「开着」的热键效果要跟着模型一起回来（用户 2026-12-03）。
+  resumeEnabledHotkeys();
   // 把这份模型的能力报给宿主：控制台的调试滑条 / 表情按钮都靠它生成
   // （控制台自己没有引擎实例，只能拿副本）。
   publishModelMeta(c.model);
@@ -1488,6 +1490,9 @@ window.chrome.webview.addEventListener('message', function (ev) {
     if (incoming.motionChains) CONS.motionChains = incoming.motionChains;
     if (incoming.paramAliases) CONS.paramAliases = incoming.paramAliases;
     if (Array.isArray(incoming.idleMotions)) CONS.idleMotions = incoming.idleMotions;
+    // 热键表也随配置来（用户 2026-12-03）：显示窗不给它这份表，重挂模型时就没法把
+    // 盘上「开着」的开关重新套回模型（`resumeEnabledHotkeys`）。
+    if (Array.isArray(incoming.hotkeys)) CONS.hotkeys = incoming.hotkeys;
     applyConfig(incoming);
     return;
   }
@@ -2055,6 +2060,34 @@ function applyHotkeyExpression(name) {
       if (hotkeyExprSeq[name] !== seq) return;
       try { handle.setExpression(name); } catch (e) {}
     });
+}
+
+/// 模型刚挂上时，把盘上「开着」的热键重新套回模型（用户 2026-12-03）。
+///
+/// 开关的持久化在 `lunac.hotkeys.json` 的 `enabled`，控制台只负责显示真假；
+/// 真正落到模型上的效果必须在这里补一遍 —— 否则重开桌宠 / 重挂模型后，
+/// 列表里明明是「开」，模型上却什么都没有（开关状态与效果脱钩）。
+///
+/// 只补「有持久残留」的两类：表情（分层，可叠加）和参数（被钉住的值）。
+/// 动作 / 动作链 / 窗口类都是瞬时事件，重放等于用户没按就替他一直播，不做。
+function resumeEnabledHotkeys() {
+  if (!handle) return;
+  var list = (CONS && CONS.hotkeys) || [];
+  for (var i = 0; i < list.length; i++) {
+    var hk = list[i] || {};
+    // 与 `renderHotkeys` / AI 点播同一口径：只有显式 `enabled: true` 才算开着。
+    if (hk.enabled !== true) continue;
+    var action = (hk.action && typeof hk.action === 'object') ? hk.action : null;
+    if (!action) continue;
+    if (action.type === 'expression') {
+      var name = String(action.name || action.target || '');
+      if (name) applyHotkeyExpression(name);
+    } else if (action.type === 'param') {
+      var id = String(action.id || '');
+      if (!id) continue;
+      try { handle.setParameter(id, Number(action.value) || 0); } catch (e) {}
+    }
+  }
 }
 
 // 模型调试（v1「模型调试」页的事件同义）：换表情 / 钉参数。

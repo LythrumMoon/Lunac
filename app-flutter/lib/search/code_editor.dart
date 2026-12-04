@@ -6,7 +6,9 @@
 //   · [LunacCodeEditor]：等宽编辑器 = 行号槽 + 横向 / 纵向滚动 + `Ctrl+S` 保存快捷键。
 //
 // 颜色一律取自 `LunacColors.code*`（`forbidden.md` §17：`lib/search/` 内零硬编码颜色）。
-// 超大文件直接降级成纯色文本：仍然 100% 保留字符，只是不逐 token 上色，避免打字卡顿。
+// CMD-122：超过 [kMaxHighlightChars] 的大文件不再降级成纯灰文本，而是切到
+// 「按行虚拟化的只读高亮视图」（[ListView.builder] 只给可见行建 span，单帧 < 1ms），
+// 需要编辑时点右上角小药丸切回原始 `TextField`。小文件仍然走 `TextField` 路径。
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -90,6 +92,45 @@ String codeLanguageForPath(String path) {
   }
   if (has(const ['.ini', '.cfg', '.conf', '.properties'])) {
     return 'ini';
+  }
+  // CMD-122：VS Code 常见语言的干净后缀映射。
+  if (has(const ['.go'])) {
+    return 'go';
+  }
+  if (has(const ['.java'])) {
+    return 'java';
+  }
+  if (has(const ['.cs', '.csx'])) {
+    return 'csharp';
+  }
+  if (has(const ['.kt', '.kts'])) {
+    return 'kotlin';
+  }
+  if (has(const ['.swift'])) {
+    return 'swift';
+  }
+  if (has(const ['.sql'])) {
+    return 'sql';
+  }
+  if (has(const ['.vue'])) {
+    return 'vue';
+  }
+  if (has(const ['.svelte'])) {
+    return 'svelte';
+  }
+  if (has(const ['.bat', '.cmd'])) {
+    return 'batch';
+  }
+  if (name == 'dockerfile' ||
+      name.endsWith('.dockerfile') ||
+      name.startsWith('dockerfile.')) {
+    return 'dockerfile';
+  }
+  if (name == 'makefile' ||
+      name == 'gnumakefile' ||
+      name == 'bsdmakefile' ||
+      has(const ['.mk', '.make'])) {
+    return 'makefile';
   }
   return 'plain';
 }
@@ -192,6 +233,47 @@ class CodeSyntaxController extends TextEditingController {
   };
 }
 
+/// 单行词法入口（CMD-122C：大文件虚拟化视图按行调用，只给可见行算 token）。
+List<CodeSegment> tokenizeCode(String source, String language) =>
+    highlightCode(source, language);
+
+/// 把单行 token 拼成一个 [TextSpan]；[style] 是默认（未着色）文本样式。
+///
+/// 与 [CodeSyntaxController.buildTextSpan] 同一套颜色规则，只是作用域缩到一行，
+/// 因此单帧成本只跟可见行数有关，跟文件总长度无关。
+TextSpan buildSingleLineSpan(
+  String line,
+  String language, {
+  TextStyle? style,
+}) {
+  final base = style ?? const TextStyle();
+  if (line.isEmpty) {
+    return TextSpan(text: line, style: base);
+  }
+  final runs = tokenizeCode(line, language);
+  if (runs.isEmpty) {
+    return TextSpan(text: line, style: base);
+  }
+  final children = <InlineSpan>[];
+  var cursor = 0;
+  for (final run in runs) {
+    if (run.start > cursor) {
+      children.add(TextSpan(text: line.substring(cursor, run.start)));
+    }
+    children.add(
+      TextSpan(
+        text: line.substring(run.start, run.end),
+        style: base.copyWith(color: CodeSyntaxController._colorFor(run.kind)),
+      ),
+    );
+    cursor = run.end;
+  }
+  if (cursor < line.length) {
+    children.add(TextSpan(text: line.substring(cursor)));
+  }
+  return TextSpan(style: base, children: children);
+}
+
 /// 把源码切成着色区间；保证区间互不重叠、按起点升序，且都落在 `text` 内。
 List<CodeSegment> highlightCode(String source, String language) {
   if (source.isEmpty) {
@@ -201,6 +283,9 @@ List<CodeSegment> highlightCode(String source, String language) {
     case 'markdown':
       return _markdown(source);
     case 'html':
+    // CMD-122：Vue / Svelte 的 `<template>` + `<script>` + `<style>` 结构与 HTML 同构。
+    case 'vue':
+    case 'svelte':
       return _html(source);
     case 'css':
       return _css(source);
@@ -407,12 +492,290 @@ const Set<String> _yamlKeywords = {
   '~',
 };
 
+// ── CMD-122：VS Code Dark+ 关键字表（新增语言） ────────────────────────
+
+const Set<String> _goKeywords = {
+  ..._baseKeywords,
+  'map',
+  'chan',
+  'go',
+  'defer',
+  'select',
+  'range',
+  'fallthrough',
+  'iota',
+  'goroutine',
+};
+
+const Set<String> _javaKeywords = {
+  ..._baseKeywords,
+  'throws',
+  'instanceof',
+  'synchronized',
+  'transient',
+  'native',
+  'strictfp',
+  'record',
+  'sealed',
+  'permits',
+  'non-sealed',
+  'byte',
+};
+
+const Set<String> _csharpKeywords = {
+  ..._baseKeywords,
+  'delegate',
+  'event',
+  'internal',
+  'base',
+  'params',
+  'out',
+  'lock',
+  'fixed',
+  'checked',
+  'unchecked',
+  'typeof',
+  'nameof',
+  'partial',
+  'record',
+  'init',
+  'value',
+  'stackalloc',
+};
+
+const Set<String> _kotlinKeywords = {
+  ..._baseKeywords,
+  'fun',
+  'val',
+  'object',
+  'data',
+  'sealed',
+  'companion',
+  'suspend',
+  'inline',
+  'reified',
+  'typealias',
+  'init',
+  'constructor',
+  'by',
+  'lazy',
+  'it',
+  'open',
+  'internal',
+  'tailrec',
+  'infix',
+  'annotation',
+};
+
+const Set<String> _swiftKeywords = {
+  ..._baseKeywords,
+  'protocol',
+  'extension',
+  'guard',
+  'defer',
+  'repeat',
+  'init',
+  'deinit',
+  'subscript',
+  'lazy',
+  'weak',
+  'unowned',
+  'mutating',
+  'typealias',
+  'associatedtype',
+  'some',
+  'any',
+  'throws',
+  'rethrows',
+  'inout',
+  'willSet',
+  'didSet',
+  'fileprivate',
+  'open',
+  'convenience',
+};
+
+const Set<String> _sqlKeywords = {
+  'select',
+  'from',
+  'where',
+  'insert',
+  'into',
+  'values',
+  'update',
+  'set',
+  'delete',
+  'create',
+  'table',
+  'drop',
+  'alter',
+  'add',
+  'index',
+  'view',
+  'join',
+  'inner',
+  'left',
+  'right',
+  'outer',
+  'full',
+  'cross',
+  'on',
+  'group',
+  'by',
+  'order',
+  'having',
+  'limit',
+  'offset',
+  'union',
+  'all',
+  'distinct',
+  'as',
+  'and',
+  'or',
+  'not',
+  'null',
+  'is',
+  'in',
+  'between',
+  'like',
+  'exists',
+  'case',
+  'when',
+  'then',
+  'else',
+  'end',
+  'primary',
+  'key',
+  'foreign',
+  'references',
+  'default',
+  'unique',
+  'constraint',
+  'begin',
+  'commit',
+  'rollback',
+  'transaction',
+  'with',
+  'asc',
+  'desc',
+  'count',
+  'sum',
+  'avg',
+  'min',
+  'max',
+  'cast',
+  'coalesce',
+  'true',
+  'false',
+  'int',
+  'varchar',
+  'text',
+  'boolean',
+  'timestamp',
+};
+
+const Set<String> _batchKeywords = {
+  'echo',
+  'set',
+  'setlocal',
+  'endlocal',
+  'if',
+  'else',
+  'goto',
+  'call',
+  'exit',
+  'for',
+  'in',
+  'do',
+  'not',
+  'exist',
+  'defined',
+  'errorlevel',
+  'start',
+  'title',
+  'shift',
+  'pushd',
+  'popd',
+  'cd',
+  'mkdir',
+  'del',
+  'copy',
+  'move',
+  'dir',
+  'pause',
+  'choice',
+  'cls',
+  'type',
+  'find',
+  'findstr',
+  'rem',
+  'timeout',
+  'xcopy',
+  'robocopy',
+  'powershell',
+};
+
+const Set<String> _makefileKeywords = {
+  'ifeq',
+  'ifneq',
+  'ifdef',
+  'ifndef',
+  'else',
+  'endif',
+  'include',
+  'export',
+  'unexport',
+  'define',
+  'endef',
+  'override',
+  'vpath',
+  'all',
+  'clean',
+  'install',
+  'build',
+  'test',
+  'dist',
+  'check',
+  '.PHONY',
+  '.SUFFIXES',
+  'shell',
+  'wildcard',
+  'patsubst',
+  'subst',
+};
+
+const Set<String> _dockerfileKeywords = {
+  'from',
+  'run',
+  'cmd',
+  'label',
+  'maintainer',
+  'expose',
+  'env',
+  'add',
+  'copy',
+  'entrypoint',
+  'volume',
+  'user',
+  'workdir',
+  'arg',
+  'onbuild',
+  'stopsignal',
+  'healthcheck',
+  'shell',
+  'as',
+  'apt-get',
+};
+
 class _SyntaxSpec {
   const _SyntaxSpec({
     this.hashComments = false,
     this.lineComments = true,
     this.blockComments = true,
+    this.dashComments = false,
+    this.remComments = false,
     this.colonKeys = false,
+    this.caseInsensitiveKeywords = false,
     this.keywords = _baseKeywords,
   });
 
@@ -420,8 +783,17 @@ class _SyntaxSpec {
   final bool lineComments;
   final bool blockComments;
 
+  /// SQL 的 `-- 注释`。
+  final bool dashComments;
+
+  /// Batch 的 `REM` / `::` 整行注释。
+  final bool remComments;
+
   /// `key:` 形态（YAML / TOML / INI）把键名染成类型色。
   final bool colonKeys;
+
+  /// SQL / Batch / Dockerfile 的关键字大小写不敏感（表里一律小写）。
+  final bool caseInsensitiveKeywords;
   final Set<String> keywords;
 }
 
@@ -510,6 +882,44 @@ _SyntaxSpec _specFor(String language) {
           'undefined',
         },
       );
+    case 'go':
+      return _SyntaxSpec(keywords: _goKeywords);
+    case 'java':
+      return _SyntaxSpec(keywords: _javaKeywords);
+    case 'csharp':
+      return _SyntaxSpec(keywords: _csharpKeywords);
+    case 'kotlin':
+      return _SyntaxSpec(keywords: _kotlinKeywords);
+    case 'swift':
+      return _SyntaxSpec(keywords: _swiftKeywords);
+    case 'sql':
+      return _SyntaxSpec(
+        lineComments: false,
+        dashComments: true,
+        caseInsensitiveKeywords: true,
+        keywords: _sqlKeywords,
+      );
+    case 'batch':
+      return _SyntaxSpec(
+        lineComments: false,
+        blockComments: false,
+        remComments: true,
+        caseInsensitiveKeywords: true,
+        keywords: _batchKeywords,
+      );
+    case 'makefile':
+      return _SyntaxSpec(
+        hashComments: true,
+        blockComments: false,
+        keywords: _makefileKeywords,
+      );
+    case 'dockerfile':
+      return _SyntaxSpec(
+        hashComments: true,
+        blockComments: false,
+        caseInsensitiveKeywords: true,
+        keywords: _dockerfileKeywords,
+      );
     default:
       return _SyntaxSpec();
   }
@@ -557,6 +967,27 @@ List<CodeSegment> _generic(String source, _SyntaxSpec spec) {
       i = end;
       continue;
     }
+    if (spec.dashComments &&
+        c == 0x2D &&
+        i + 1 < n &&
+        source.codeUnitAt(i + 1) == 0x2D) {
+      var end = source.indexOf('\n', i);
+      if (end < 0) {
+        end = n;
+      }
+      out.add(CodeSegment(i, end, CodeTokenKind.comment));
+      i = end;
+      continue;
+    }
+    if (spec.remComments && _remCommentAt(source, i)) {
+      var end = source.indexOf('\n', i);
+      if (end < 0) {
+        end = n;
+      }
+      out.add(CodeSegment(i, end, CodeTokenKind.comment));
+      i = end;
+      continue;
+    }
     final stringEnd = _scanString(source, i);
     if (stringEnd > i) {
       out.add(CodeSegment(i, stringEnd, CodeTokenKind.string));
@@ -584,8 +1015,11 @@ List<CodeSegment> _generic(String source, _SyntaxSpec spec) {
         end++;
       }
       final word = source.substring(i, end);
-      if (spec.keywords.contains(word)) {
+      final probe = spec.caseInsensitiveKeywords ? word.toLowerCase() : word;
+      if (spec.keywords.contains(probe)) {
         out.add(CodeSegment(i, end, CodeTokenKind.keyword));
+      } else if (spec.caseInsensitiveKeywords && _baseTypes.contains(probe)) {
+        out.add(CodeSegment(i, end, CodeTokenKind.type));
       } else if (spec.colonKeys && _colonFollows(source, end)) {
         out.add(CodeSegment(i, end, CodeTokenKind.type));
       } else if (_baseTypes.contains(word) || _looksLikeType(word)) {
@@ -626,6 +1060,23 @@ bool _colonFollows(String source, int from) {
     return c == 0x3A;
   }
   return false;
+}
+
+/// Batch 的整行注释：`REM ...` / `:: ...`（必须在行首或空白之后）。
+bool _remCommentAt(String source, int i) {
+  if (i > 0) {
+    final prev = source.codeUnitAt(i - 1);
+    if (prev != 0x0A && prev != 0x0D && prev != 0x20 && prev != 0x09) {
+      return false;
+    }
+  }
+  final n = source.length;
+  if (source.codeUnitAt(i) == 0x3A) {
+    return i + 1 < n && source.codeUnitAt(i + 1) == 0x3A;
+  }
+  return i + 3 <= n &&
+      source.substring(i, i + 3).toLowerCase() == 'rem' &&
+      (i + 3 == n || !_isIdentPart(source.codeUnitAt(i + 3)));
 }
 
 bool _callFollows(String source, int from) {
@@ -793,8 +1244,12 @@ List<CodeSegment> _html(String source) {
       continue;
     }
     var j = i + 1;
+    // 闭合标签（`</script>`）不能当成开标签再委派一次内嵌词法，否则余下整篇
+    // 文档都会被按 JS / CSS 重扫（`<style>` 正文就再也拿不到 CSS 着色）。
+    var isClosingTag = false;
     if (j < n &&
         (source.codeUnitAt(j) == 0x2F || source.codeUnitAt(j) == 0x21)) {
+      isClosingTag = source.codeUnitAt(j) == 0x2F;
       j++;
     }
     final tagStart = j;
@@ -804,6 +1259,8 @@ List<CodeSegment> _html(String source) {
     if (j > tagStart) {
       out.add(CodeSegment(tagStart, j, CodeTokenKind.keyword));
     }
+    // CMD-122：记录标签名，供 `<script>` / `<style>` 内嵌语言委派使用。
+    final tagName = source.substring(tagStart, j).toLowerCase();
     while (j < n) {
       final c = source.codeUnitAt(j);
       if (c == 0x3E) {
@@ -827,9 +1284,59 @@ List<CodeSegment> _html(String source) {
       }
       j++;
     }
+    // CMD-122：`<script>` / `<style>` 的正文交给 JS / CSS 词法（偏移 1:1 原样保留）。
+    if (!isClosingTag && (tagName == 'script' || tagName == 'style')) {
+      final close = _findTagClose(source, tagName, j);
+      final bodyEnd = close < 0 ? n : close;
+      if (bodyEnd > j) {
+        final inner = source.substring(j, bodyEnd);
+        final nested = highlightCode(
+          inner,
+          tagName == 'script' ? 'javascript' : 'css',
+        );
+        for (final run in nested) {
+          out.add(
+            CodeSegment(j + run.start, j + run.end, run.kind),
+          );
+        }
+      }
+      if (close < 0) {
+        break;
+      }
+      j = close;
+    }
     i = j;
   }
   return out;
+}
+
+/// 从 [from] 开始找 `</tag>` 的起点；找不到返回 `-1`。
+int _findTagClose(String source, String tag, int from) {
+  final n = source.length;
+  final needle = '</$tag';
+  for (var at = from; at + needle.length <= n; at++) {
+    if (source.codeUnitAt(at) != 0x3C) {
+      continue;
+    }
+    var hit = true;
+    for (var k = 0; k < needle.length; k++) {
+      final c = source.codeUnitAt(at + k);
+      final want = needle.codeUnitAt(k);
+      final same = c == want || (c >= 0x41 && c <= 0x5A && c + 0x20 == want);
+      if (!same) {
+        hit = false;
+        break;
+      }
+    }
+    if (!hit) {
+      continue;
+    }
+    final after = at + needle.length;
+    if (after >= n || !_isIdentPart(source.codeUnitAt(after))) {
+      return at;
+    }
+  }
+  return -1;
 }
 
 List<CodeSegment> _css(String source) {
@@ -946,6 +1453,24 @@ class LunacCodeEditorState extends State<LunacCodeEditor> {
   List<int> _matches = const [];
   int _matchIndex = 0;
 
+  // ── CMD-122C：大文件按行虚拟化彩色浏览 ──────────────────────────────
+  /// 用户点了右上角小药丸 → 大文件也退回原始 `TextField`（纯色、可编辑）。
+  bool _forceLargeFileEdit = false;
+
+  /// 缓存：按行切好的源码 + 每行的语言标识（`html` / `javascript` / `css` …）。
+  List<String> _virtualLines = const [];
+  List<String> _virtualLineLangs = const [];
+  String _virtCacheText = '';
+  String _virtCacheLanguage = '\u0000';
+
+  static const double _virtualRowHeight = 20.0;
+  static const double _virtualGutterWidth = 56.0;
+
+  bool get _isLargeFile =>
+      widget.controller.text.length > kMaxHighlightChars;
+
+  bool get _useVirtualViewer => _isLargeFile && !_forceLargeFileEdit;
+
   @override
   void initState() {
     super.initState();
@@ -961,6 +1486,53 @@ class LunacCodeEditorState extends State<LunacCodeEditor> {
       oldWidget.controller.removeListener(_onTextChanged);
       widget.controller.addListener(_onTextChanged);
     }
+  }
+
+  /// 只在 `text` 或 `language` 变化时重算逐行缓存（4,800 行也就一次 split）。
+  void _ensureVirtualLines() {
+    final controller = widget.controller;
+    final text = controller.text;
+    final language = controller.language;
+    if (_virtCacheText == text &&
+        _virtCacheLanguage == language &&
+        _virtualLines.isNotEmpty) {
+      return;
+    }
+    _virtCacheText = text;
+    _virtCacheLanguage = language;
+    final lines = text.split('\n');
+    _virtualLines = lines;
+    _virtualLineLangs = _lineLanguages(lines, language);
+  }
+
+  /// 逐行推断语言：HTML / Vue / Svelte 里 `<script>` 正文算 `javascript`，
+  /// `<style>` 正文算 `css`，其余保持原语言。跨行开闭标签都能跟上。
+  static List<String> _lineLanguages(List<String> lines, String language) {
+    final delegates =
+        language == 'html' || language == 'vue' || language == 'svelte';
+    if (!delegates) {
+      return List<String>.filled(lines.length, language, growable: false);
+    }
+    const tagScript = '<script';
+    const tagStyle = '<style';
+    var current = language;
+    final out = List<String>.filled(lines.length, language);
+    for (var i = 0; i < lines.length; i++) {
+      final lower = lines[i].toLowerCase();
+      // 行首若是闭合标签，先把语言切回去再判本行。
+      if (lower.contains('</script')) {
+        current = language;
+      } else if (lower.contains('</style')) {
+        current = language;
+      }
+      out[i] = current;
+      if (lower.contains(tagScript) && !lower.contains('</script')) {
+        current = 'javascript';
+      } else if (lower.contains(tagStyle) && !lower.contains('</style')) {
+        current = 'css';
+      }
+    }
+    return out;
   }
 
   @override
@@ -1313,6 +1885,18 @@ class LunacCodeEditorState extends State<LunacCodeEditor> {
       (lineCount.toString().length * 7 + 16).toDouble(),
     );
 
+    // CMD-122C：大文件默认走「按行虚拟化 + 只给可见行上色」的只读视图。
+    if (_useVirtualViewer) {
+      return CallbackShortcuts(
+        bindings: {
+          const SingleActivator(LogicalKeyboardKey.keyS, control: true): () {
+            widget.onSave?.call();
+          },
+        },
+        child: Focus(autofocus: false, child: _buildVirtualBody(style)),
+      );
+    }
+
     final body = LayoutBuilder(
       builder: (context, constraints) {
         final available = constraints.maxWidth.isFinite
@@ -1399,7 +1983,147 @@ class LunacCodeEditorState extends State<LunacCodeEditor> {
             Positioned.fill(child: body),
             if (_findOpen)
               Positioned(top: 6, right: 10, child: _buildFindBar()),
+            // 大文件切回彩色浏览的小药丸（_forceLargeFileEdit 时才有）。
+            if (_isLargeFile && _forceLargeFileEdit)
+              Positioned(
+                top: 6,
+                right: 10,
+                child: _buildVirtualPill(
+                  'editor-back-to-color',
+                  '返回彩色浏览',
+                  () => setState(() => _forceLargeFileEdit = false),
+                ),
+              ),
           ],
+        ),
+      ),
+    );
+  }
+
+  /// 大文件的只读彩色浏览视图：`ListView.builder` + `itemExtent`，只建可见行。
+  Widget _buildVirtualBody(TextStyle style) {
+    _ensureVirtualLines();
+    final rowStyle = style.copyWith(height: 20 / 12);
+    return Stack(
+      children: [
+        Positioned.fill(
+          child: SelectionArea(
+            child: Scrollbar(
+              child: ListView.builder(
+                key: const ValueKey('editor-virtual-list'),
+                primary: true,
+                itemCount: _virtualLines.length,
+                itemExtent: _virtualRowHeight,
+                itemBuilder: (context, index) {
+                  final line = _virtualLines[index];
+                  final lineLang = _virtualLineLangs[index];
+                  return _buildVirtualRow(index, line, lineLang, rowStyle);
+                },
+              ),
+            ),
+          ),
+        ),
+        if (!widget.readOnly)
+          Positioned(
+            top: 6,
+            right: 10,
+            child: _buildVirtualPill(
+              'editor-large-file-pill',
+              '大文件彩色浏览 · 点击编辑',
+              () => setState(() => _forceLargeFileEdit = true),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildVirtualRow(
+    int index,
+    String line,
+    String lineLang,
+    TextStyle style,
+  ) {
+    // 缩进引导线：每 2 空格一条极淡竖线（纯装饰，不影响字符对齐）。
+    final guides = <Widget>[];
+    if (line.isNotEmpty) {
+      var spaces = 0;
+      while (spaces < line.length && line.codeUnitAt(spaces) == 0x20) {
+        spaces++;
+      }
+      final charWidth = (style.fontSize ?? 12) * 0.6;
+      for (var level = 1; level * 2 <= spaces; level++) {
+        guides.add(
+          Positioned(
+            left: 10 + level * 2 * charWidth,
+            top: 2,
+            bottom: 2,
+            child: Container(
+              width: 1,
+              color: LunacColors.divider.withValues(alpha: 0.35),
+            ),
+          ),
+        );
+      }
+    }
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        SizedBox(
+          width: _virtualGutterWidth,
+          child: Padding(
+            padding: const EdgeInsets.only(right: 8),
+            child: Text(
+              '${index + 1}',
+              textAlign: TextAlign.right,
+              style: style.copyWith(
+                color: LunacColors.textMuted,
+                height: 1,
+              ),
+            ),
+          ),
+        ),
+        Container(width: 1, color: LunacColors.border, height: _virtualRowHeight),
+        Expanded(
+          child: Stack(
+            children: [
+              ...guides,
+              Padding(
+                padding: const EdgeInsets.only(left: 10),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text.rich(
+                    buildSingleLineSpan(line, lineLang, style: style),
+                    maxLines: 1,
+                    softWrap: false,
+                    overflow: TextOverflow.clip,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildVirtualPill(String id, String label, VoidCallback onTap) {
+    return Material(
+      color: LunacColors.surfaceHover,
+      borderRadius: BorderRadius.circular(10),
+      child: InkWell(
+        key: ValueKey(id),
+        borderRadius: BorderRadius.circular(10),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+          decoration: BoxDecoration(
+            border: Border.all(color: LunacColors.divider),
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(color: LunacColors.textMuted, fontSize: 10.5),
+          ),
         ),
       ),
     );

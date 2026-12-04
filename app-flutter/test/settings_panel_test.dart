@@ -97,6 +97,8 @@ void main() {
     // CMD-039 ④：插件目录也是具体路径。
     expect(find.textContaining('<exe 根>'), findsNothing);
     expect(find.text(r'plugins\<id>'), findsOneWidget);
+    // CMD-120B：能力包段已搬去 AI 设置「能力与技能」，插件页不再有它。
+    expect(find.textContaining('能力包'), findsNothing);
 
     await openCategory(tester, '常规');
     expect(find.text('定时任务（实验）'), findsNothing);
