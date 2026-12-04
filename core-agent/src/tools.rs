@@ -1334,6 +1334,28 @@ pub fn defs(disallowed: &[String]) -> Vec<Value> {
                 "required": ["file_path", "items"]
             }
         }),
+        // `OcrImage`（CMD-113）：系统自带的 WinRT OCR —— 读字，并给出每行的像素包围盒。
+        // 与 `ImageMeasure` 成对：那件量「像素在哪」，这件读「像素写着什么」，
+        // 于是「先读字拿坐标、再按坐标标注」整条链都不用模型猜。
+        json!({
+            "name": "OcrImage",
+            "description": "Extract text from a local image with the Windows built-in \
+                offline OCR engine (WinRT Windows.Media.Ocr) — no external binary, no network. \
+                Returns the full recognized text plus one entry per text line with its pixel \
+                bounding box (x, y, w, h = left, top, width, height), computed as the union of \
+                that line's word boxes. Coordinates are absolute pixels of the image, the same \
+                frame as ImageMeasure / ImageAnnotate, so they can be passed straight on. \
+                Use it instead of guessing what a screenshot says; pair it with ImageMeasure \
+                when you also need non-text geometry. Read-only and local.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "file_path": { "type": "string", "description": "Absolute or workspace-relative path to a local png / jpeg / bmp / tiff image" },
+                    "language": { "type": "string", "description": "Optional BCP-47 OCR language, e.g. zh-Hans-CN or en-US. Falls back to the user's installed OCR languages when omitted or not installed" }
+                },
+                "required": ["file_path"]
+            }
+        }),
         // `Screenshot`（§待办 3-28.5 第一步，2026-11-16）：**别再拼截图脚本**。
         // 2026-11-01 的手柄图会话里，模型只能现写 headless 浏览器 / PowerShell 截图，
         // 同一张图出了十几版；这一件把「抓一帧」变成一次确定性调用。
@@ -2250,6 +2272,10 @@ pub fn parallel_safe(name: &str) -> bool {
         // 不写盘、不发请求 ⇒ 与 `ImageMeasure` 同级，收进白名单。
         // `Screenshot` **刻意不收**：它读的是实时屏幕，两张并发抓帧只会互相干扰。
         | "ImageDiff"
+        // `OcrImage`（CMD-113）：只读一个本地图片文件 + 纯本地 WinRT 识别，不写盘、
+        // 不发请求；每次调用各自初始化自己的 MTA 套间，互不共享状态 ⇒ 与
+        // `ImageMeasure` 同级，收进白名单。
+        | "OcrImage"
         // `PetControl`（桌宠动作，2026-10-10）：agent 侧无副作用（效果全在前端广播），
         // 与 `TodoWrite` 同级 ⇒ 收进白名单（前端按到达顺序执行，动作不会乱序）。
         | "PetControl"
@@ -2278,6 +2304,10 @@ pub fn run(ctx: &Ctx, name: &str, input: &Value) -> Result<String, String> {
         // `ImageMeasure`（§待办 3-19 第一步，2026-10-30）：确定性像素测量。
         // 只读 / 本地 / 免审批（不进 `needs_approval` / `gated_in_read_only`）。
         "ImageMeasure" => crate::image_measure::run(ctx, input),
+        // `OcrImage`（CMD-113）：系统自带的 WinRT OCR（文字 + 每行像素包围盒）。
+        // 判据与 `ImageMeasure` 完全相同：只读一个用户明确指定的本地图片、纯本地
+        // ⇒ 免审批、不进 `gated_in_read_only`，也不写盘。
+        "OcrImage" => crate::ocr_image::run(ctx, input),
         // `ImageAnnotate`（§待办 3-19 第二步，2026-10-30）：按规格 JSON 画线 / 箭头 / 中文文本。
         // **写类** —— 要审批（见 `needs_approval`），只读档 / 计划相位由 `resolve_write_path`
         // 里的 `write_blocked` 直接拒；不进并行白名单。
@@ -3363,6 +3393,154 @@ fn detect_indent(text: &str) -> Vec<u8> {
     b" ".to_vec()
 }
 
+// ── CMD-116 S-5：别拿 Start-Sleep 去「等」后台命令 ──────────────────
+//
+// 事故（CMD-113 实测）：后台在跑的 `cargo test` 还没结束，模型发了一条
+// `PowerShell { Start-Sleep -Seconds 120; Select-String ... }` 去**轮询**它的结果 ——
+// 白等 120s、撞满超时，而那条命令的输出来了我就会**自动**送到下一轮。
+//
+// 判据只有一条：**有没有后台命令在跑**。它只存在于 main.rs 的 `BACKGROUND_CMDS`，
+// 而本文件不能反向依赖（main 是 `crate` 根，只能由它调进来）。故这里只在
+// `is_long_sleep_poll_command` 命中时才向 main.rs 问一句「现在有后台命令吗」，问不到
+// （没有钩子 / 拿到锁失败）一律**放行** —— 宁可漏拦一条 `Start-Sleep`，也不能把
+// 本该执行的命令误拦。
+
+
+#[cfg(test)]
+std::thread_local! {
+    /// 单测用的替身「后台命令数」：`Some(n)` = 本次调用按 n 判定，不碰宿主真台账。
+    ///
+    /// 存在的理由：单测里**不能**替 main.rs 装那根全局钩子（见 [`background_probe`]），
+    /// 否则同一份测试二进制里别的用例（后台命令 / 后台子代理）会被它永久改写判定。
+    static FAKE_BACKGROUND: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// 「现在有一条命令正在后台跑吗」—— 由 `main.rs` 在 `main()` 开头装上。
+///
+/// 用函数指针而不是 static `bool`：判定是**动态**的（后台命令会结束），钩子后面读的
+/// 是那张按 id 增删的表（`main::BACKGROUND_CMDS`）。
+static BACKGROUND_PROBE: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+
+/// 安装 [`BACKGROUND_PROBE`] —— 装配点见 `main.rs`（本文件的判据只读它）。
+pub fn set_background_probe(probe: fn() -> bool) {
+    // 返回 `Result` 而不是直接 `unwrap`：重复安装（同一个进程跑两次 main 的测试号）
+    // 只该保留第一根，不该 panic。
+    let _ = BACKGROUND_PROBE.set(probe);
+}
+
+/// 是否真有后台命令在跑。**任何不确定都返回 `false`**（见上：只许漏拦、不许误拦）。
+fn background_cmd_running() -> bool {
+    #[cfg(test)]
+    if let Some(n) = FAKE_BACKGROUND.with(std::cell::Cell::get) {
+        return n > 0;
+    }
+    BACKGROUND_PROBE.get().is_some_and(|probe| probe())
+}
+
+/// 段首关键字：命中后**整段**都不能出现等待 / 轮询命令。
+///
+/// 为什么不止拦段首：真实事故正是 `Start-Sleep -Seconds 120; Select-String ...` ——
+/// `;` 之后还有活要干，只拦「整条就以 sleep 开头」会漏掉它。而 `Start-Sleep; echo ok`
+/// 这种段首 + 后续只读拼接，同样是空等。
+const WAIT_SEGMENT_STARTS: [&str; 7] =
+    ["start-sleep", "sleep ", "timeout ", "ping ", "wait-event", "wait-process", "while "];
+
+/// 段内出现这些**「后面还在往下干活」**的组合符 ⇒ 这一小段不是空等
+/// （`sleep 5 && cargo test`、`Get-Content x | Select-String y`）。
+const WAIT_SEGMENT_HINTS: [&str; 3] = ["&&", "|", ">"];
+
+/// 段首是 `timeout` 时的空等形态：cmd 自带的定时器 `timeout /t 60`（`/t` = 等几秒）。
+/// 反例 `timeout 30 cargo test` 是 GNU 那套「给命令设上限」，**不是空等**，必须放行。
+fn is_timeout_poll(seg: &str) -> bool {
+    seg.contains("/t")
+}
+
+/// 拆成命令段：按 `;` / `&&` / `||` / 换行切，丢掉空段。双引号里的分隔符不切。
+fn shell_segments(command: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                cur.push(ch);
+            }
+            ';' | '\n' | '\r' if !quoted => {
+                out.push(std::mem::take(&mut cur));
+            }
+            '&' | '|' if !quoted => {
+                if chars.peek() == Some(&ch) {
+                    let _ = chars.next();
+                }
+                out.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(ch),
+        }
+    }
+    out.push(cur);
+    out.retain(|s| !s.trim().is_empty());
+    out
+}
+
+/// 这条命令是不是「拿睡等去等别的东西」—— 命中即拦（前提：有后台命令在跑）。
+///
+/// 认三种形态：
+///   ① 任一段以 `start-sleep` / `sleep ` / `timeout ` 打头（大小写无关、已 trim）；
+///   ② 任一段以 `ping` / `wait-event` / `wait-process` / `while` 打头 —— 同属空等；
+///   ③ 整条命令里出现时长 >= 15s 的 `Start-Sleep`（`-s` / `-seconds` / `-milliseconds`）。
+/// 「普通命令」一律 `false`：`cargo test` / `Get-Content foo.log` / `git status` 不会被误伤。
+pub fn is_long_sleep_poll_command(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    // ③ 时长 >= 15s 的睡等：哪怕它藏在 `& { ... }` / 管道中间，也算在等。
+    for (marker, unit_ms) in
+        [("-seconds", 1000u64), ("-milliseconds", 1), ("-s ", 1000), ("-s=", 1000)]
+    {
+        let mut from = 0;
+        while let Some(pos) = lower[from..].find(marker) {
+            let start = from + pos + marker.len();
+            let digits: String = lower[start..]
+                .trim_start()
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if let Ok(value) = digits.parse::<u64>() {
+                if value.saturating_mul(unit_ms) >= 15_000 {
+                    return true;
+                }
+            }
+            from = start;
+        }
+    }
+    // ①② 逐段看段首关键字。
+    shell_segments(command).iter().any(|segment| {
+        let seg = segment.trim().to_ascii_lowercase();
+        if !WAIT_SEGMENT_STARTS.iter().any(|kw| seg.starts_with(kw)) {
+            return false;
+        }
+        // `timeout` 另有自己的判据（见 `is_timeout_poll`）：GNU 那套设上限不算空等。
+        if seg.starts_with("timeout") {
+            return is_timeout_poll(&seg);
+        }
+        !WAIT_SEGMENT_HINTS.iter().any(|hint| seg.contains(hint))
+    })
+}
+
+/// `is_long_sleep_poll_command` 的**拦截出口**：真的在空等后台命令时回一条拒信，
+/// 不再起进程（省掉整段等待）。其余情况返回 `None`，调用方照常执行。
+fn block_sleep_poll(command: &str) -> Option<String> {
+    if !is_long_sleep_poll_command(command) || !background_cmd_running() {
+        return None;
+    }
+    crate::log::info("shell: 拒绝 Start-Sleep/sleep 轮询（后台命令在跑，结果会自动送达）");
+    Some(
+        "Do not call Start-Sleep/sleep/timeout while a background command is running; its output \
+         is delivered automatically when it finishes. Yield or do other work instead."
+            .to_string(),
+    )
+}
+
 // ── Cmd / PowerShell ────────────────────────────────────────────
 //
 // 两个工具除了「怎么起进程」之外完全一样：并发读干管道防死锁、超时 kill、
@@ -3373,6 +3551,10 @@ fn cmd(ctx: &Ctx, input: &Value) -> Result<String, String> {
         return Err(why);
     }
     let command = str_arg(input, "command")?;
+    // CMD-116 S-5：后台命令在跑时，别拿 `timeout /t 60` / `sleep 30` 在这儿空等。
+    if let Some(why) = block_sleep_poll(&command) {
+        return Err(why);
+    }
     let timeout = timeout_arg(input);
 
     // 必须用 `raw_arg` 原样拼命令行：`Command::arg` 会按 MSVC 的引号规则把命令里的
@@ -3401,6 +3583,10 @@ fn powershell(ctx: &Ctx, input: &Value) -> Result<String, String> {
         return Err(why);
     }
     let command = str_arg(input, "command")?;
+    // CMD-116 S-5：见 `is_long_sleep_poll_command`（事故：`Start-Sleep -Seconds 120; …`）。
+    if let Some(why) = block_sleep_poll(&command) {
+        return Err(why);
+    }
     let timeout = timeout_arg(input);
 
     // `-NoProfile` 跳过用户 profile（更干净也更快）；`-NonInteractive` 防
@@ -3842,8 +4028,10 @@ fn run_shell(ctx: &Ctx, cmd: &mut Command, timeout: u64, label: &str) -> Result<
         crate::log::info(format!("shell[{prog}] 已转后台 id={id}"));
         return Ok(format!(
             "Command moved to the background (id={id}). It is still running; its output will be \
-             delivered to you automatically once it finishes. Do NOT wait or poll for it — \
-             carry on with other work. The user can cancel it from the task list."
+             delivered to you automatically once it finishes. NEVER call `Start-Sleep`, \
+             `timeout`, `sleep`, or polling loops to wait for it — either do independent work or \
+             yield your turn without tool calls so the background result is delivered \
+             immediately. The user can cancel it from the task list."
         ));
     }
 
@@ -8270,6 +8458,40 @@ mod tests {
         );
     }
 
+    /// CMD-116 S-5：睡等检测器 —— 认得出「拿睡等去等别的东西」，且不误伤普通命令。
+    #[test]
+    fn sleep_poll_detector_catches_start_sleep_and_allows_normal_commands() {
+        for poll in [
+            "Start-Sleep -Seconds 120; Select-String -Path foo.log -Pattern ok",
+            "  start-sleep -s 30",
+            "sleep 30",
+            "timeout /t 60",
+            "ping -n 60 127.0.0.1",
+            "Start-Sleep -Milliseconds 15000",
+            "echo start; Start-Sleep -Seconds 20; echo done",
+        ] {
+            assert!(is_long_sleep_poll_command(poll), "该拦住却放行了: {poll}");
+        }
+        for normal in ["cargo test", "Get-Content foo.log", "git status", "timeout 30 cargo test"] {
+            assert!(!is_long_sleep_poll_command(normal), "普通命令被误伤: {normal}");
+        }
+    }
+
+    /// CMD-116 S-5：转后台那条回执必须点名禁止的等待手段，否则模型照样去 `Start-Sleep`。
+    #[test]
+    fn background_handoff_message_forbids_sleep_polling() {
+        // 与 `run_shell` 里那条 `format!` 同源（id 是唯一变量），故直接在源码里核对原文：
+        // 这不依赖环境，也能挡住「有人把这段话删回去」。
+        let src = include_str!("tools.rs");
+        let at = src
+            .find("Command moved to the background (id={id})")
+            .expect("转后台回执的原文必须在");
+        let tail: String = src[at..].chars().take(600).collect();
+        assert!(tail.contains("Start-Sleep"), "回执必须点名 Start-Sleep: {tail}");
+        assert!(tail.contains("NEVER"), "回执的口气必须是明确的禁止: {tail}");
+        assert!(tail.contains("yield your turn"), "回执要给出替代动作: {tail}");
+    }
+
     /// CMD-068：`Cmd` 子进程不许看到宿主的 `LUNAC_AI_CONFIG` / `LUNAC_AGENT_TOKEN`。
     ///
     /// 退化形态很具体：子进程拿到 `LUNAC_AI_CONFIG` ⇒ 它跑的任何 `cargo test` / 脚本里的
@@ -8495,6 +8717,10 @@ mod tests {
             "ImageMeasure（确定性像素测量，2026-10-30）必须在内置工具表里"
         );
         assert!(
+            names(&all).contains(&"OcrImage".to_string()),
+            "OcrImage（系统自带 WinRT OCR，CMD-113）必须在内置工具表里"
+        );
+        assert!(
             names(&all).contains(&"ImageAnnotate".to_string()),
             "ImageAnnotate（按规格 JSON 绘图，2026-10-30）必须在内置工具表里"
         );
@@ -8535,8 +8761,8 @@ mod tests {
             "DesktopUi（UIA 语义手，CMD-093）必须在内置工具表里"
         );
         assert_eq!(
-            total, 44,
-            "内置工具应为 44 件（43 件 + DesktopUi）"
+            total, 45,
+            "内置工具应为 45 件（44 件 + OcrImage）"
         );
 
         let cut = defs(&["Agent".to_string()]);
@@ -10226,7 +10452,17 @@ mod tests {
     /// 并行白名单：只读的可以并行；写类 / 命令 / MCP / 交互 / 技能一律串行
     #[test]
     fn only_read_only_tools_may_run_in_parallel() {
-        for n in ["Read", "Glob", "Grep", "WebSearch", "WebFetch", "TodoWrite", "ImageMeasure"] {
+        for n in [
+            "Read",
+            "Glob",
+            "Grep",
+            "WebSearch",
+            "WebFetch",
+            "TodoWrite",
+            "ImageMeasure",
+            // CMD-113：只读一个本地图片 + 纯本地 WinRT 识别 ⇒ 与 ImageMeasure 同级。
+            "OcrImage",
+        ] {
             assert!(parallel_safe(n), "{n} 应可并行");
         }
         for n in [
@@ -10246,6 +10482,26 @@ mod tests {
         ] {
             assert!(!parallel_safe(n), "{n} 不该并行");
         }
+    }
+
+    /// `OcrImage`（CMD-113）：与 `ImageMeasure` **同一档**判据 —— 只读一个用户明确指定的
+    /// 本地图片、纯本地 WinRT 识别 ⇒ 已注册、免审批、只读档放行、可并行。
+    #[test]
+    fn ocr_image_is_read_only_and_needs_no_approval() {
+        assert!(
+            names(&defs(&[])).contains(&"OcrImage".to_string()),
+            "OcrImage 必须在内置工具表里"
+        );
+        assert!(
+            !needs_approval("OcrImage"),
+            "只读一个本地图片，与 Read / ImageMeasure 同级 ⇒ 免审批"
+        );
+        assert!(
+            !gated_in_read_only("OcrImage"),
+            "只读档放行（不是「问了再做」）"
+        );
+        assert!(parallel_safe("OcrImage"), "纯本地只读 ⇒ 可并行");
+        assert!(!needs_bridge("OcrImage"), "OcrImage 不走 MCP 桥");
     }
 
     /// 落盘正文必须留在 Read / Grep 能打开的体积内，且切在字符边界上

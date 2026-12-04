@@ -22,12 +22,14 @@ import 'package:flutter/services.dart';
 import '../platform/agent.dart';
 import '../platform/ai_provider.dart';
 import '../platform/mcp_config.dart';
+import '../platform/mind_graph.dart';
 import '../platform/settings.dart';
 import '../platform/shell_actions.dart';
 import '../platform/skills_admin.dart';
 import '../platform/usage.dart';
 import '../theme.dart';
 import '../widgets/lunac_controls.dart';
+import 'ai_settings/ai_settings_mind_pane.dart';
 
 // 四个分区拆进 `ai_settings/` 的 part 文件（同一库，私有符号仍然互通）。
 // 每个 part 都是 `extension ... on _AiSettingsPanelState`：字段只能留在状态类里
@@ -36,6 +38,9 @@ import '../widgets/lunac_controls.dart';
 //   · `ai_settings_skills_pane.dart`  技能（`skills/<key>/SKILL.md` 的读写）；
 //   · `ai_settings_chat_pane.dart`    权限 / 工作区 / 工具 / 人格（原「更多设置」）；
 //   · `ai_settings_widgets.dart`      下拉、开关、次级按钮等小组件。
+//
+// 「认知与演进」栏（CMD-114）是独立库 `ai_settings/ai_settings_mind_pane.dart`：
+// 它自带状态（`MindGraphClient` 注入），不需要借 `_AiSettingsPanelState` 的字段。
 part 'ai_settings/ai_settings_model_pane.dart';
 part 'ai_settings/ai_settings_skills_pane.dart';
 part 'ai_settings/ai_settings_chat_pane.dart';
@@ -45,12 +50,16 @@ part 'ai_settings/ai_settings_widgets.dart';
 ///
 /// 原来的「权限」「工作区」两栏已移除：审批方式现在就在输入卡右下角切换，
 /// 工作区跟预览区走；这里只留「AI 是谁、能碰什么、怎么说、花了多少」。
+///
+/// CMD-114 追加「认知与演进」：认知图谱体量 / 向量覆盖率 / 人类主权提案审批 /
+/// 自举演进开关。它是唯一一栏「AI 记得什么、进化到什么程度」，与其余五栏并列。
 const List<({String id, String label})> _aiSettingsCategories = [
   (id: 'model', label: '模型'),
   (id: 'tools', label: '工具'),
   (id: 'skills', label: '技能'),
   (id: 'persona', label: '人格'),
   (id: 'cost', label: '用量与成本'),
+  (id: 'mind', label: '认知与演进'),
 ];
 
 /// AI 设置面板：AI 插件「更多设置」按钮 / `_startError` 空态里的「AI 设置」打开。
@@ -65,6 +74,7 @@ class AiSettingsPanel extends StatefulWidget {
     this.debugSkills,
     this.debugAiConfig,
     this.debugPersonas,
+    this.debugMindClient,
     this.onSettingsChanged,
     this.onRequestAgentRestart,
   });
@@ -92,6 +102,10 @@ class AiSettingsPanel extends StatefulWidget {
   /// 人格库快照的注入口（widget test 用；null ⇒ 走 `readPersonas()` 真实现）。
   @visibleForTesting
   final PersonaStore? debugPersonas;
+
+  /// 认知图谱客户端的注入口（widget test 用；null ⇒ 走原生桥真实现）。
+  @visibleForTesting
+  final MindGraphClient? debugMindClient;
 
   /// 任何会影响对话的设置被保存之后的通知（对话面板据此重读配置）。
   final VoidCallback? onSettingsChanged;
@@ -332,6 +346,12 @@ class _AiSettingsPanelState extends State<AiSettingsPanel> {
       'skills' => _buildSkillsRows(),
       'persona' => [_section('人格', [_buildPersonaPane()])],
       'cost' => _buildCostRows(),
+      'mind' => [
+        AiSettingsMindPane(
+          key: const ValueKey('ai-settings-mind-pane'),
+          client: widget.debugMindClient,
+        ),
+      ],
       _ => _buildModelRows(),
     };
     return ListView(

@@ -22,6 +22,7 @@ import 'package:flutter/services.dart';
 import '../platform/appearance.dart';
 import '../platform/app_window.dart';
 import '../platform/auto_start.dart';
+import '../platform/capability_pack.dart';
 import '../platform/hotkey.dart';
 import '../platform/index_status.dart';
 import '../platform/isolate_jobs.dart';
@@ -32,6 +33,7 @@ import '../platform/shell_actions.dart';
 import '../platform/updater.dart';
 import '../theme.dart';
 import '../widgets/lunac_controls.dart';
+import 'settings/capability_pack_section.dart';
 import 'folder_picker.dart';
 
 // 三个分区与独立小组件拆进 `settings/` 的 part 文件（同一库，私有符号仍然互通，
@@ -53,6 +55,7 @@ class SettingsPanel extends StatefulWidget {
     this.onEngineChanged,
     this.onDrag,
     this.onOpenPlugin,
+    this.capabilityPackClient,
   });
 
   /// 关闭面板（Esc / 返回按钮）。
@@ -73,6 +76,12 @@ class SettingsPanel extends StatefulWidget {
   /// CMD-052A：内置插件没有安装目录、没有 sidecar，也谈不上「卸载」，
   /// 所以这一行的按钮只有一个「打开」，由主界面决定打开哪个面板。
   final ValueChanged<String>? onOpenPlugin;
+
+  /// 「能力包」段的数据来源（CMD-115；测试注入，生产走原生桥）。
+  ///
+  /// null ⇒ [CapabilityPackSection] 自己用 `NativeCapabilityPackClient`；
+  /// 桥接未加载时客户端自身保证「空列表 + 失败回执」，不抛异常。
+  final CapabilityPackClient? capabilityPackClient;
 
   @override
   State<SettingsPanel> createState() => _SettingsPanelState();
@@ -1250,7 +1259,12 @@ class _SettingsPanelState extends State<SettingsPanel> {
         _section(null, [_buildEngineRow()]),
         _section('文件索引', _buildIndexRows()),
       ],
-      'plugins' => [_paneTitle('插件'), _section('插件市场', _buildMarketRows())],
+      'plugins' => [
+        _paneTitle('插件'),
+        // CMD-115：能力包（abi: 3）管理段挂在插件市场上面，两者互不影响。
+        _section(null, [_buildCapabilityPackSection()]),
+        _section('插件市场', _buildMarketRows()),
+      ],
       _ => [
         _paneTitle('常规'),
         _section(null, _buildGeneralRows()),

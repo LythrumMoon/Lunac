@@ -48,6 +48,25 @@ windows = { version = "0.58", features = [
     # （在 WindowsAndMessaging 里，`SM_*VIRTUALSCREEN` 同模块）。
     "Win32_Graphics_Gdi",
     "Win32_UI_WindowsAndMessaging",
+    # `OcrImage`（CMD-113）：直接用系统自带的 `Windows.Media.Ocr`，不 shell out、
+    # 不下载任何外部 OCR 二进制。只加 feature，**不新增 crate**，`windows` 仍是 0.58。
+    #   · Foundation / Foundation_Collections：`IAsyncOperation::get()` 与
+    #     `OcrLine::Words()` / `OcrResult::Lines()`（`IVectorView<T>` 的 `Size` / `GetAt`）；
+    #   · Globalization：`Language::CreateLanguage("zh-Hans-CN")`；
+    #   · Graphics_Imaging：`BitmapDecoder::CreateAsync` / `GetSoftwareBitmapAsync`；
+    #   · Media_Ocr：`OcrEngine` / `OcrResult` / `OcrLine` / `OcrWord`；
+    #   · Storage / Storage_Streams：`StorageFile::GetFileFromPathAsync` 与
+    #     `OpenAsync(FileAccessMode::Read)` 得到的 `IRandomAccessStream`；
+    #   · Win32_System_WinRT：`RoInitialize` / `RoUninitialize` —— WinRT 激活要求调用线程
+    #     已初始化 COM 套间（MTA），这两件在 Win32 那边、不会被上面几个自动带上。
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage",
+    "Storage_Streams",
+    "Win32_System_WinRT",
 ] }
 
 # §待办 3-28.15 PTC（Code Mode，2026-11-19）：内嵌 QuickJS（C 源码随 crate 分发，

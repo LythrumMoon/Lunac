@@ -33,7 +33,7 @@
 - [x] **3.1 `library.db` 升级为 `Node + Edge` 认知图谱（`CMD-088`）**：新增 `app-flutter/rust/src/mind_graph.rs`（零新 crate，与 `library.db` 共库向后兼容，FTS5 trigram 索引），统一 `Persona / Episode / Semantic / Procedure(Skill) / Capability(Tool)` 五类节点。
 - [x] **3.2 落实 Edge 边界治理 4 条硬不变量（`CMD-088`）**：强类型 6 类有向边白名单、`ai`/`pet`/`project` 作用域防火墙、`allowed_tools` 权限单调不提权、LTC 动态时间常数 $\tau$ 衰减与 `contradicts` 截断（13/13 单测全绿，200 节点 + 400 边多跳检索 `<= 30ms`）。
 - [x] **3.3 后台慢回路沉淀接口与人类主权确认闸门（`CMD-088`）**：`consolidate_episode`（Titans 惊奇度 `>= 0.65` 写入 `mind_proposals`，永不静默篡改活跃人格/技能）+ `review_proposal_json` + 4 个 `ffi_str_guard` FFI 接口（338/338 100% 守卫覆盖）。
-- [x] **3.4 Stage 3B（后端已接通，`CMD-089`）**：`chat_history.rs` 保存/删除会话与 `chat_settings.rs` 保存人格已 fail-open 接通 `mind_graph`（自动沉淀 `ep:<id>` + `used_tool`/`applied_skill` 边 + 高惊奇度提案 + 删会话零悬空边 + 人格严格作用域隔离；剩余人类主权确认闸门 UI 延后统一做）。
+- [x] **3.4 Stage 3B（前后端全链路已接通，`CMD-089`、`CMD-114`）**：`chat_history.rs` 保存/删除会话与 `chat_settings.rs` 保存人格已 fail-open 接通 `mind_graph`；AI 设置页新增「认知与演进」面板（`mind_graph.dart` / `ai_settings_mind_pane.dart`），落地人类主权提案审批 UI（`mind_proposals` 批准/拒绝）、端侧向量覆盖率与重建入口、以及默认关闭的可选自举演进开关。
 - [ ] **3.5 Stage 3 双轨实机验收（含跨会话复用提速 >= 20% 与 0 跨作用域泄漏）与复盘**
 
 ---
@@ -77,3 +77,8 @@
 - [x] **S-2（已自举修复，`CMD-104`）**：`core-agent/src/tools.rs` 新增 `READ_SPILL_THRESHOLD = 32_000` 与 `spill_threshold(name)`，`Read` 内联预算扩至 32k 字符匹配 800 行窗口，其余工具维持 12k（新增回归单测通过）。
 - [x] **S-3（已自举修复，`CMD-104`）**：`core-agent/src/main.rs` 保留第 6 轮软提示，新增第 10 轮及之后每 6 轮强收敛提醒（写文件即复位，绝不硬停），`core-agent` **612/612 passed**、Release 0 warnings。
 - [x] **S-4（已由 Gen-2 自举修复，`CMD-107`）**：`core-agent/src/main.rs` 新增 `should_recover_pre_tool_max_tokens`，当 `stop_reason == "max_tokens"` + 短过渡正文（`< 300` 字）+ 0 工具调用时自动有界续推，不再误判 `success` 提前收尾（已晋升 **Gen-3 `agent-stable.exe`**）。
+- [x] **S-5（已由 Gen-3/Gen-4 纯自举修复，`CMD-112`、`CMD-113`、`CMD-115`、`CMD-116`）**：
+  - `CMD-112`（晋升 **Gen-4**）：`core-agent/src/main.rs` 新增确定性外部依赖缓存探针护栏 `ExtDepProbeTracker`（连续 3/6/10 轮软纠偏、永不硬停）+ 工作区先例与编译器驱动发现规则，彻底根治单 `agent.exe` 独立运行时翻 `.cargo/registry` 盲搜超时问题。
+  - `CMD-113`：`core-agent/src/ocr_image.rs` 新增原生 Windows WinRT `OcrImage` 工具（零新增 crate、离线输出正文与行级像素坐标框 `x/y/w/h`），纳入内置只读工具白名单（内置工具 45 件）。
+  - `CMD-115`：Flutter 插件设置页接入 `CapabilityPack (abi: 3)` FFI 与能力包管理段（`capability_pack.dart` / `capability_pack_section.dart`），支持列出、本地原子安装（显示挂载节点/边回执）与原子卸载。
+  - `CMD-116`（晋升 **Gen-5**）：`core-agent/src/tools.rs` + `main.rs` 落地后台命令运行中 `Start-Sleep`/`timeout`/`sleep` 轮询拦截护栏（`is_long_sleep_poll_command` + `set_background_probe`，`core-agent` `621/621` 全绿、0 warnings）。

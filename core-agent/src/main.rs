@@ -117,6 +117,9 @@ mod image;
 // `ImageMeasure`（§待办 3-19 第一步，2026-10-30）：确定性像素测量，替模型「猜坐标」。
 // 只读 / 本地 / 免审批；绘制那半见 `image_annotate`。
 mod image_measure;
+// `OcrImage`（CMD-113）：系统自带的 WinRT `Windows.Media.Ocr` —— 读图里的文字 **和**
+// 每行的像素包围盒。只读 / 本地 / 免审批（与 `ImageMeasure` 同级，不 shell out）。
+mod ocr_image;
 // `ImageAnnotate`（§待办 3-19 第二步，2026-10-30）：按规格 JSON 画尺寸线 / 箭头 / 中文文本，
 // 输出 PNG。**写类**（要审批、只读档拒）；绘制走系统 GDI+，不随包分发字体。
 mod image_annotate;
@@ -413,6 +416,94 @@ fn no_edit_progress(
 fn no_edit_strong_due(next: usize) -> bool {
     next >= NO_EDIT_STRONG_ROUNDS
         && (next - NO_EDIT_STRONG_ROUNDS) % NO_EDIT_STRONG_EVERY == 0
+}
+
+// ── 外部依赖缓存空转（CMD-112）──────────────────────────────────
+//
+// 为什么需要它：standalone `agent.exe` 接不熟的 crate（WinRT `windows`）时，会连着十几轮
+// PowerShell 去 grep `.cargo/registry`，一个工作区文件都不改。`no_progress_rounds` 抓不到
+// （每轮 grep 的是不同文件 ⇒ 参数不重复、每轮都有「新证据」）；`no_edit_streak` 也分不清
+// 「读工作区」和「翻依赖缓存」。这里只看**命中的位置**：连续几轮都在翻外部包缓存就软提示。
+//
+// **同样没有硬停**：只推模型换手段（先 Grep 工作区既有用法，或直接落最小草稿让编译器报签名）。
+const EXT_DEP_HINT_ROUNDS: usize = 3;
+const EXT_DEP_STRONG_ROUNDS: usize = 6;
+const EXT_DEP_STRONG_EVERY: usize = 4;
+
+/// 第 3 轮的软提示（`{rounds}` 换成真实连续轮数）。
+const EXT_DEP_HINT: &str = "[外部依赖缓存] 已连续 {rounds} 轮在翻外部依赖缓存而不是工作区代码。\
+先 Grep 当前工作区，找这个 API 在本项目里已有的用法示例；如果确实没有，就写一个最小草稿，\
+让 `cargo check` / `flutter analyze` 一步把准确签名报出来。不要再读第四个缓存文件。";
+/// 第 6 轮起每 `EXT_DEP_STRONG_EVERY` 轮的强提醒 —— 更硬，但仍不是停。
+const EXT_DEP_STRONG_HINT: &str = "[收敛提醒] 已连续 {rounds} 轮在外部依赖缓存\
+（`.cargo/registry` / `.pub-cache` / `node_modules`）里搜索，工作区仍无任何改动。\
+继续读缓存不会收敛：现在就写出最小可编译草稿并跑编译器，让它给出准确签名与类型；\
+只有编译器报错看不懂时，才回工作区 Grep 一个符号。";
+
+/// 会「读外部依赖」的工具。只有这些工具的参数才可能指向包缓存。
+const EXT_DEP_PROBE_TOOLS: &[&str] = &["PowerShell", "Bash", "Cmd", "Read", "Grep", "Glob"];
+/// 包缓存路径标记。反斜杠写法与正斜杠写法都在表里（Windows 上两种都常见）。
+const EXT_DEP_MARKERS: &[&str] = &[
+    ".cargo/registry",
+    ".cargo\\registry",
+    ".cargo/git",
+    ".cargo\\git",
+    ".pub-cache",
+    "node_modules",
+    "site-packages",
+    "target/doc",
+    "target\\doc",
+    "rustup/toolchains",
+    "rustup\\toolchains",
+];
+
+/// 连续「翻外部依赖缓存」轮次的推进结果。纯函数，单测覆盖边界。
+///
+/// `round_edited`（本轮写了工作区文件）或本轮没碰缓存 ⇒ 清零；
+/// 第 3 轮 `Hint`，第 6 轮起每 4 轮 `Strong`（6 / 10 / 14 …）。**永不硬停**。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtDepAction {
+    None,
+    Hint,
+    Strong,
+}
+
+/// 这一轮的这个调用是不是在翻外部依赖缓存（`.cargo/registry` 之类）。
+///
+/// 为什么先把反斜杠归一成 `/`：`Value::to_string()` 是 **JSON 文本**，真实路径
+/// `C:\Users\x\.cargo\registry` 会被转义成 `C:\\Users\\x\\.cargo\\registry` ——
+/// 直接 `contains` 两种写法都命中不了，于是这个护栏在目标场景里等于不存在。归一之后
+/// 正斜杠 / 反斜杠 / 转义写法都落到同一个形状上。
+fn is_ext_dep_probe(tool_name: &str, input: &Value) -> bool {
+    if !EXT_DEP_PROBE_TOOLS.contains(&tool_name) {
+        return false;
+    }
+    let raw = input.to_string().to_ascii_lowercase();
+    // JSON 里成对的 `\\`（转义后的一个真实反斜杠）与单独的 `\` 都归一成 `/`。
+    let hay = raw.replace("\\\\", "/").replace('\\', "/");
+    EXT_DEP_MARKERS
+        .iter()
+        .any(|marker| hay.contains(&marker.replace('\\', "/")))
+}
+
+fn ext_dep_probe_progress(
+    streak: usize,
+    round_edited: bool,
+    round_hit_ext_dep: bool,
+) -> (usize, ExtDepAction) {
+    if round_edited || !round_hit_ext_dep {
+        return (0, ExtDepAction::None);
+    }
+    let next = streak.saturating_add(1);
+    if next >= EXT_DEP_STRONG_ROUNDS
+        && (next - EXT_DEP_STRONG_ROUNDS) % EXT_DEP_STRONG_EVERY == 0
+    {
+        return (next, ExtDepAction::Strong);
+    }
+    if next == EXT_DEP_HINT_ROUNDS {
+        return (next, ExtDepAction::Hint);
+    }
+    (next, ExtDepAction::None)
 }
 
 // ── 工具连续失败熔断（2026-11-15）────────────────────────────────
@@ -1370,6 +1461,10 @@ multiple tool calls in the SAME response. Each saved round-trip is a re-sent pre
 command) and report the exact command plus its result. Never call an edit verified on reasoning alone.\n\
 6. Do not re-read the same file every round. If a tool result is already in this conversation, use it; \
 re-read only when the file may have changed or you need a range you have not seen.\n\
+7. External dependencies: before inspecting package caches (`.cargo/registry`, `.pub-cache`, \
+`node_modules`), Grep the current workspace first for an existing usage example. Do not spend more than 3 \
+shell probes inside a dependency cache -- write a minimal draft instead and let the compiler \
+(`cargo check` / `flutter analyze`) report the exact signature in one step.\n\
 \n\
 ## Tools\n\
 - Read / Grep / Glob: inspect files, search content, and list paths. Read returns a bounded window; use \
@@ -3845,6 +3940,15 @@ static BACKGROUND_CMDS: std::sync::LazyLock<Mutex<HashMap<String, BgCmd>>> =
 /// 已完成、还没交给模型的后台输出（**按完成顺序**）。下一轮请求之前被取走。
 static BACKGROUND_DONE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// CMD-116B：把 `BACKGROUND_CMDS` 的**实时**状态交给 `tools.rs` 的 S-5 轮询守卫。
+///
+/// `tools.rs` 反查不了本文件（`main` 是 `crate` 根，只能由它调进来），故由这里装一根
+/// 函数指针（见 `main()` 里的 `tools::set_background_probe`）：`block_sleep_poll` 只在
+/// 命中长等待命令时才问一句「现在有后台命令吗」，问不到一律放行。
+fn any_background_cmd_running() -> bool {
+    BACKGROUND_CMDS.lock().map(|m| !m.is_empty()).unwrap_or(false)
+}
+
 /// 后台命令的自增号（`bg_<pid>_<seq>`，形态同 `next_request_id`）
 static BG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -5572,6 +5676,9 @@ fn main() {
     // 没有控制台，下面所有 eprintln 线上都拿不到 —— 出问题只能靠这个文件回溯。
     log::init("agent");
     let mut cli = CliArgs::parse(&args);
+    // CMD-116B：装上 S-5 的「后台命令在跑吗」探针 —— 生产里的 `Start-Sleep` 轮询守卫
+    // 靠它才真的触发（问不到就放行，见 `tools::block_sleep_poll`）。
+    tools::set_background_probe(any_background_cmd_running);
     // §待办 3-28.10 ①：技。fork 在开启技能记忆时要用它自建一条短命桥。
     set_mcp_server_spec(cli.mcp_server.as_deref());
     // 单发模式（--print）在解析后立刻定型：全局 stdout 形态与审批策略只有单发才改，
@@ -10801,6 +10908,10 @@ fn run_query(
     // **不按轮数硬停**（大型项目几十轮只读是正常的）。见 `NO_EDIT_HINT_ROUNDS`。
     let mut no_edit_streak: usize = 0;
     let mut no_edit_hint_sent = false;
+    // ── 外部依赖缓存空转（CMD-112）──────────────────────────────
+    // 连续「本轮有工具调用命中了 `.cargo/registry` 之类缓存路径」且没写工作区文件的轮数；
+    // 第 3 轮软提示、第 6 轮起每 4 轮强提醒，**永不硬停**。见 `EXT_DEP_HINT_ROUNDS`。
+    let mut ext_dep_streak: usize = 0;
     // 进展判据：同一组 Read/Glob/Grep 参数反复出现才计「无新证据」。
     let mut evidence_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut no_progress_rounds: usize = 0;
@@ -12979,6 +13090,10 @@ fn run_query(
         let round_edited = calls
             .iter()
             .any(|(_, name, _)| is_file_edit_tool(name.as_str()));
+        // 本轮有没有调用真的指向外部依赖缓存（`.cargo/registry` 等）。
+        let round_hit_ext_dep = calls
+            .iter()
+            .any(|(_, name, input)| is_ext_dep_probe(name.as_str(), input));
 
         // ── 进展闸门：没有新证据才收口（2026-12-01）────────────────────
         // 不用「总轮数」：大型项目读 30 个新文件是正常进展。只有**同一组证据参数**
@@ -13093,6 +13208,40 @@ fn run_query(
             }
             NoEditAction::Strong => {}
             NoEditAction::None => {}
+        }
+
+        // ── 外部依赖缓存空转：3 轮软提示、6 轮起每 4 轮强提醒（CMD-112）──────
+        // 与「只读漂移」互补：那边只数「有没有写文件」，这边辨「读的是不是工作区」。
+        // 目标场景（standalone 接不熟的 crate）里模型会连着十几轮 PowerShell grep
+        // `.cargo/registry`，每轮 grep 不同文件 ⇒ `no_progress` 抓不到，只有这里看得见。
+        // **没有硬停**：只推它先 Grep 工作区、或落最小草稿让编译器报签名。
+        let (next_ext_streak, ext_dep_action) =
+            ext_dep_probe_progress(ext_dep_streak, round_edited, round_hit_ext_dep);
+        ext_dep_streak = next_ext_streak;
+        match ext_dep_action {
+            ExtDepAction::Hint | ExtDepAction::Strong if !stuck_now && !interrupted => {
+                let strong = matches!(ext_dep_action, ExtDepAction::Strong);
+                let template = if strong {
+                    EXT_DEP_STRONG_HINT
+                } else {
+                    EXT_DEP_HINT
+                };
+                let hint = template.replace("{rounds}", &ext_dep_streak.to_string());
+                if append_hint_to_last_tool_result(history, &hint) {
+                    emit(json!({
+                        "type": "system",
+                        "subtype": "ext_dep_probe_drift",
+                        "rounds": ext_dep_streak,
+                        "strong": strong,
+                    }));
+                    log::warn(format!(
+                        "外部依赖缓存空转：连续 {} 轮在翻依赖缓存且未改工作区，已提示先 Grep 工作区 / 落草稿让编译器报签名",
+                        ext_dep_streak
+                    ));
+                }
+            }
+            ExtDepAction::Hint | ExtDepAction::Strong => {}
+            ExtDepAction::None => {}
         }
 
         // ── 工具连续失败熔断（2026-11-15）────────────────────────────
@@ -15853,6 +16002,144 @@ mod tests {
             assert!(hint);
             assert_eq!(action, NoEditAction::None, "轮数不能触发硬停");
         }
+    }
+
+    /// CMD-112：只认「真的在翻外部依赖缓存」的调用；读工作区一律不算。
+    #[test]
+    fn ext_dep_probe_detects_cache_paths_and_ignores_workspace() {
+        // 六个只读/执行工具都认（正斜杠写法）。
+        for name in EXT_DEP_PROBE_TOOLS {
+            assert!(
+                is_ext_dep_probe(
+                    name,
+                    &json!({ "command": "Select-String -Path C:/Users/me/.cargo/registry/src/*/windows/lib.rs" })
+                ),
+                "`{name}` 在翻 .cargo/registry 时必须命中"
+            );
+        }
+        // 每个标记单独都能命中（正斜杠与反斜杠写法都要走通）。
+        for marker in EXT_DEP_MARKERS {
+            let path = format!("C:/work/{marker}/some_file.rs");
+            assert!(
+                is_ext_dep_probe("Grep", &json!({ "path": path })),
+                "标记 {marker} 必须命中"
+            );
+        }
+        // 真实 Windows 路径：`Value::to_string()` 会把反斜杠转义成 `\\`，仍须命中。
+        assert!(is_ext_dep_probe(
+            "Read",
+            &json!({ "file_path": r"C:\Users\me\.cargo\registry\src\windows-0.58.0\src\lib.rs" })
+        ));
+        assert!(is_ext_dep_probe(
+            "PowerShell",
+            &json!({ "command": r"Get-ChildItem -Recurse $env:USERPROFILE\.cargo\registry\src" })
+        ));
+        // 只读外层字段也能命中（pattern 字段单独指向缓存）。
+        assert!(is_ext_dep_probe(
+            "Grep",
+            &json!({ "pattern": "pub fn", "path": "D:/proj/node_modules/.bin" })
+        ));
+
+        // 非读取类工具即使参数里出现缓存路径也不算「探缓存」。
+        for name in ["Edit", "ApplyPatch", "Write", "TodoWrite", "TaskPhase"] {
+            assert!(
+                !is_ext_dep_probe(name, &json!({ "path": ".cargo/registry/src/x.rs" })),
+                "`{name}` 不该被当成依赖缓存探测"
+            );
+        }
+        // 工作区路径 / 普通关键词不算。
+        assert!(!is_ext_dep_probe(
+            "Read",
+            &json!({ "file_path": "D:/cc/lunac-master/core-agent/src/main.rs" })
+        ));
+        assert!(!is_ext_dep_probe(
+            "Grep",
+            &json!({ "pattern": "registry", "path": "D:/cc/lunac-master/core-agent/src" })
+        ));
+        assert!(!is_ext_dep_probe("Grep", &json!({ "pattern": "cargo" })));
+    }
+
+    /// CMD-112：第 3 轮软提示、第 6/10 轮强提醒；写文件或没碰缓存立即清零；**永不硬停**。
+    #[test]
+    fn ext_dep_probe_progress_hints_at_3_and_strong_at_6_10_resets_on_edit() {
+        // 没碰缓存 / 本轮写了工作区文件 ⇒ 清零。
+        assert_eq!(
+            ext_dep_probe_progress(5, false, false),
+            (0, ExtDepAction::None)
+        );
+        assert_eq!(
+            ext_dep_probe_progress(5, true, true),
+            (0, ExtDepAction::None)
+        );
+
+        // 第 1、2 轮静默。
+        for streak in 0..EXT_DEP_HINT_ROUNDS - 1 {
+            assert_eq!(
+                ext_dep_probe_progress(streak, false, true),
+                (streak + 1, ExtDepAction::None)
+            );
+        }
+        // 第 3 轮：软提示。
+        assert_eq!(
+            ext_dep_probe_progress(EXT_DEP_HINT_ROUNDS - 1, false, true),
+            (EXT_DEP_HINT_ROUNDS, ExtDepAction::Hint)
+        );
+        // 4、5 轮静默；第 6 轮强提醒。
+        for streak in EXT_DEP_HINT_ROUNDS..EXT_DEP_STRONG_ROUNDS - 1 {
+            assert_eq!(
+                ext_dep_probe_progress(streak, false, true),
+                (streak + 1, ExtDepAction::None),
+                "第 {} 轮不该提醒",
+                streak + 1
+            );
+        }
+        assert_eq!(
+            ext_dep_probe_progress(EXT_DEP_STRONG_ROUNDS - 1, false, true),
+            (EXT_DEP_STRONG_ROUNDS, ExtDepAction::Strong)
+        );
+        // 之后每 4 轮一次：10 / 14 / 18；中间的轮次静默。
+        for start in [10usize, 14, 18] {
+            assert_eq!(
+                ext_dep_probe_progress(start - 1, false, true),
+                (start, ExtDepAction::Strong),
+                "第 {start} 轮必须再发强提醒"
+            );
+            for skip in 1..EXT_DEP_STRONG_EVERY {
+                let round = start + skip;
+                assert_eq!(
+                    ext_dep_probe_progress(round - 1, false, true),
+                    (round, ExtDepAction::None),
+                    "第 {round} 轮不该提醒"
+                );
+            }
+        }
+        // 无论多少轮都不存在硬停（`Hint` / `Strong` 而已）。
+        for streak in [30usize, 100, 500] {
+            let (_, action) = ext_dep_probe_progress(streak, false, true);
+            assert!(
+                matches!(action, ExtDepAction::None | ExtDepAction::Strong),
+                "第 {} 轮只能是静默或强提醒",
+                streak + 1
+            );
+        }
+        // 中途写一次文件 ⇒ 从 0 重新计。
+        assert_eq!(
+            ext_dep_probe_progress(EXT_DEP_STRONG_ROUNDS + 2, true, true),
+            (0, ExtDepAction::None)
+        );
+
+        // 文案钉住：必须指向缓存目录、要求先 Grep 工作区、占位符替换干净。
+        let hint = EXT_DEP_HINT.replace("{rounds}", "3");
+        assert!(hint.contains("Grep"));
+        assert!(hint.contains("cargo check"));
+        assert!(hint.contains("已连续 3 轮"), "轮数必须写进提示：{hint}");
+        assert!(!hint.contains("{rounds}"), "占位符必须被替换干净");
+        let strong = EXT_DEP_STRONG_HINT.replace("{rounds}", "6");
+        assert!(strong.contains(".cargo/registry"));
+        assert!(strong.contains(".pub-cache"));
+        assert!(strong.contains("node_modules"));
+        assert!(strong.contains("已连续 6 轮"));
+        assert!(!strong.contains("{rounds}"), "占位符必须被替换干净");
     }
 
     /// CMD-104（S-3）：第 10 轮强收敛提醒，之后每 6 轮（16/22/28…）再来一次；
