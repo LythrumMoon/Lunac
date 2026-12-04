@@ -425,20 +425,30 @@ fn no_edit_strong_due(next: usize) -> bool {
 // （每轮 grep 的是不同文件 ⇒ 参数不重复、每轮都有「新证据」）；`no_edit_streak` 也分不清
 // 「读工作区」和「翻依赖缓存」。这里只看**命中的位置**：连续几轮都在翻外部包缓存就软提示。
 //
-// **同样没有硬停**：只推模型换手段（先 Grep 工作区既有用法，或直接落最小草稿让编译器报签名）。
+// 三段节奏（CMD-117 / Option C）：第 3 轮软提示、第 6 轮强收敛提醒，第 10 轮起每 6 轮
+// （10 / 16 / 22 …）**交还控制权**（Handback）—— 先让模型把已核实的事实与卡点写进可见回复，
+// 再由用户 / 上层编排选下一步。既不硬崩，也不闷头把轮数烧在缓存里。
 const EXT_DEP_HINT_ROUNDS: usize = 3;
 const EXT_DEP_STRONG_ROUNDS: usize = 6;
-const EXT_DEP_STRONG_EVERY: usize = 4;
+const EXT_DEP_HANDBACK_ROUNDS: usize = 10;
+const EXT_DEP_HANDBACK_EVERY: usize = 6;
 
 /// 第 3 轮的软提示（`{rounds}` 换成真实连续轮数）。
 const EXT_DEP_HINT: &str = "[外部依赖缓存] 已连续 {rounds} 轮在翻外部依赖缓存而不是工作区代码。\
 先 Grep 当前工作区，找这个 API 在本项目里已有的用法示例；如果确实没有，就写一个最小草稿，\
 让 `cargo check` / `flutter analyze` 一步把准确签名报出来。不要再读第四个缓存文件。";
-/// 第 6 轮起每 `EXT_DEP_STRONG_EVERY` 轮的强提醒 —— 更硬，但仍不是停。
+/// 第 `EXT_DEP_STRONG_ROUNDS` 轮（第 6 轮）的强提醒 —— 更硬，但仍不是停。
 const EXT_DEP_STRONG_HINT: &str = "[收敛提醒] 已连续 {rounds} 轮在外部依赖缓存\
 （`.cargo/registry` / `.pub-cache` / `node_modules`）里搜索，工作区仍无任何改动。\
 继续读缓存不会收敛：现在就写出最小可编译草稿并跑编译器，让它给出准确签名与类型；\
 只有编译器报错看不懂时，才回工作区 Grep 一个符号。";
+/// 第 `EXT_DEP_HANDBACK_ROUNDS` 轮起每 `EXT_DEP_HANDBACK_EVERY` 轮的交还控制权提示：
+/// 不再推它继续（也绝不硬崩），而是要求它把已核实的事实 / 卡点 / 可选下一步讲清楚。
+const EXT_DEP_HANDBACK_HINT: &str = "You have probed external dependency caches for {rounds} consecutive rounds without editing workspace files. \
+Stop probing external caches now: do NOT call another shell/read tool in dependency caches. \
+Instead, summarize in your visible reply what you have verified so far, state what external API/SDK detail is still blocking you, \
+and hand control back to the user (or supervising orchestrator) with concrete next-step choices \
+(e.g., continue digging / provide a snippet / switch approach).";
 
 /// 会「读外部依赖」的工具。只有这些工具的参数才可能指向包缓存。
 const EXT_DEP_PROBE_TOOLS: &[&str] = &["PowerShell", "Bash", "Cmd", "Read", "Grep", "Glob"];
@@ -460,12 +470,14 @@ const EXT_DEP_MARKERS: &[&str] = &[
 /// 连续「翻外部依赖缓存」轮次的推进结果。纯函数，单测覆盖边界。
 ///
 /// `round_edited`（本轮写了工作区文件）或本轮没碰缓存 ⇒ 清零；
-/// 第 3 轮 `Hint`，第 6 轮起每 4 轮 `Strong`（6 / 10 / 14 …）。**永不硬停**。
+/// 第 3 轮 `Hint`，第 6 轮 `Strong`，第 10 轮起每 6 轮 `Handback`（10 / 16 / 22 …）。
+/// `Handback` 不是硬停：它要求模型自己收口、把控制权交回用户 / 上层编排。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExtDepAction {
     None,
     Hint,
     Strong,
+    Handback,
 }
 
 /// 这一轮的这个调用是不是在翻外部依赖缓存（`.cargo/registry` 之类）。
@@ -495,9 +507,12 @@ fn ext_dep_probe_progress(
         return (0, ExtDepAction::None);
     }
     let next = streak.saturating_add(1);
-    if next >= EXT_DEP_STRONG_ROUNDS
-        && (next - EXT_DEP_STRONG_ROUNDS) % EXT_DEP_STRONG_EVERY == 0
+    if next >= EXT_DEP_HANDBACK_ROUNDS
+        && (next - EXT_DEP_HANDBACK_ROUNDS) % EXT_DEP_HANDBACK_EVERY == 0
     {
+        return (next, ExtDepAction::Handback);
+    }
+    if next == EXT_DEP_STRONG_ROUNDS {
         return (next, ExtDepAction::Strong);
     }
     if next == EXT_DEP_HINT_ROUNDS {
@@ -10910,7 +10925,8 @@ fn run_query(
     let mut no_edit_hint_sent = false;
     // ── 外部依赖缓存空转（CMD-112）──────────────────────────────
     // 连续「本轮有工具调用命中了 `.cargo/registry` 之类缓存路径」且没写工作区文件的轮数；
-    // 第 3 轮软提示、第 6 轮起每 4 轮强提醒，**永不硬停**。见 `EXT_DEP_HINT_ROUNDS`。
+    // 第 3 轮软提示、第 6 轮强提醒、第 10 轮起每 6 轮交还控制权（CMD-117）。
+    // 见 `EXT_DEP_HINT_ROUNDS` / `EXT_DEP_HANDBACK_ROUNDS`。
     let mut ext_dep_streak: usize = 0;
     // 进展判据：同一组 Read/Glob/Grep 参数反复出现才计「无新证据」。
     let mut evidence_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -13210,11 +13226,12 @@ fn run_query(
             NoEditAction::None => {}
         }
 
-        // ── 外部依赖缓存空转：3 轮软提示、6 轮起每 4 轮强提醒（CMD-112）──────
+        // ── 外部依赖缓存空转：3 轮软提示、6 轮强提醒、10 轮起每 6 轮交还控制权
+        //    （CMD-112 → CMD-117 Option C）──────────────────────────────────
         // 与「只读漂移」互补：那边只数「有没有写文件」，这边辨「读的是不是工作区」。
         // 目标场景（standalone 接不熟的 crate）里模型会连着十几轮 PowerShell grep
         // `.cargo/registry`，每轮 grep 不同文件 ⇒ `no_progress` 抓不到，只有这里看得见。
-        // **没有硬停**：只推它先 Grep 工作区、或落最小草稿让编译器报签名。
+        // 第 10 轮起不再加码催促，而是要求它停手、写清已核实的事实与卡点、把控制权交回来。
         let (next_ext_streak, ext_dep_action) =
             ext_dep_probe_progress(ext_dep_streak, round_edited, round_hit_ext_dep);
         ext_dep_streak = next_ext_streak;
@@ -13241,6 +13258,21 @@ fn run_query(
                 }
             }
             ExtDepAction::Hint | ExtDepAction::Strong => {}
+            ExtDepAction::Handback if !stuck_now && !interrupted => {
+                let hint = EXT_DEP_HANDBACK_HINT.replace("{rounds}", &ext_dep_streak.to_string());
+                if append_hint_to_last_tool_result(history, &hint) {
+                    emit(json!({
+                        "type": "system",
+                        "subtype": "ext_dep_probe_handback",
+                        "rounds": ext_dep_streak,
+                    }));
+                    log::warn(format!(
+                        "外部依赖缓存空转：连续 {} 轮在翻依赖缓存且未改工作区，已交还控制权（要求写清已核实事实与卡点）",
+                        ext_dep_streak
+                    ));
+                }
+            }
+            ExtDepAction::Handback => {}
             ExtDepAction::None => {}
         }
 
@@ -16059,7 +16091,8 @@ mod tests {
         assert!(!is_ext_dep_probe("Grep", &json!({ "pattern": "cargo" })));
     }
 
-    /// CMD-112：第 3 轮软提示、第 6/10 轮强提醒；写文件或没碰缓存立即清零；**永不硬停**。
+    /// CMD-117（Option C）：第 3 轮软提示、第 6 轮强提醒、第 10 轮起每 6 轮（10/16/22…）
+    /// 交还控制权；写文件或没碰缓存立即清零。
     #[test]
     fn ext_dep_probe_progress_hints_at_3_and_strong_at_6_10_resets_on_edit() {
         // 没碰缓存 / 本轮写了工作区文件 ⇒ 清零。
@@ -16073,19 +16106,21 @@ mod tests {
         );
 
         // 第 1、2 轮静默。
-        for streak in 0..EXT_DEP_HINT_ROUNDS - 1 {
+        for streak in [0usize, 1] {
             assert_eq!(
                 ext_dep_probe_progress(streak, false, true),
-                (streak + 1, ExtDepAction::None)
+                (streak + 1, ExtDepAction::None),
+                "第 {} 轮不该提醒",
+                streak + 1
             );
         }
         // 第 3 轮：软提示。
         assert_eq!(
-            ext_dep_probe_progress(EXT_DEP_HINT_ROUNDS - 1, false, true),
-            (EXT_DEP_HINT_ROUNDS, ExtDepAction::Hint)
+            ext_dep_probe_progress(2, false, true),
+            (3, ExtDepAction::Hint)
         );
         // 4、5 轮静默；第 6 轮强提醒。
-        for streak in EXT_DEP_HINT_ROUNDS..EXT_DEP_STRONG_ROUNDS - 1 {
+        for streak in [3usize, 4] {
             assert_eq!(
                 ext_dep_probe_progress(streak, false, true),
                 (streak + 1, ExtDepAction::None),
@@ -16094,17 +16129,31 @@ mod tests {
             );
         }
         assert_eq!(
-            ext_dep_probe_progress(EXT_DEP_STRONG_ROUNDS - 1, false, true),
-            (EXT_DEP_STRONG_ROUNDS, ExtDepAction::Strong)
+            ext_dep_probe_progress(5, false, true),
+            (6, ExtDepAction::Strong)
         );
-        // 之后每 4 轮一次：10 / 14 / 18；中间的轮次静默。
-        for start in [10usize, 14, 18] {
+        // 7、8、9 轮静默（强提醒已发过，交还控制权还没到点）。
+        for streak in [6usize, 7, 8] {
+            assert_eq!(
+                ext_dep_probe_progress(streak, false, true),
+                (streak + 1, ExtDepAction::None),
+                "第 {} 轮不该提醒",
+                streak + 1
+            );
+        }
+        // 第 10 轮：交还控制权。
+        assert_eq!(
+            ext_dep_probe_progress(9, false, true),
+            (10, ExtDepAction::Handback)
+        );
+        // 之后每 6 轮一次：16 / 22；中间的轮次静默。
+        for start in [16usize, 22] {
             assert_eq!(
                 ext_dep_probe_progress(start - 1, false, true),
-                (start, ExtDepAction::Strong),
-                "第 {start} 轮必须再发强提醒"
+                (start, ExtDepAction::Handback),
+                "第 {start} 轮必须再交还一次控制权"
             );
-            for skip in 1..EXT_DEP_STRONG_EVERY {
+            for skip in 1..EXT_DEP_HANDBACK_EVERY {
                 let round = start + skip;
                 assert_eq!(
                     ext_dep_probe_progress(round - 1, false, true),
@@ -16113,18 +16162,21 @@ mod tests {
                 );
             }
         }
-        // 无论多少轮都不存在硬停（`Hint` / `Strong` 而已）。
+        // 无论多少轮都不存在硬停（只有 `Hint` / `Strong` / `Handback`）。
         for streak in [30usize, 100, 500] {
             let (_, action) = ext_dep_probe_progress(streak, false, true);
             assert!(
-                matches!(action, ExtDepAction::None | ExtDepAction::Strong),
-                "第 {} 轮只能是静默或强提醒",
+                matches!(
+                    action,
+                    ExtDepAction::None | ExtDepAction::Hint | ExtDepAction::Strong
+                ) || matches!(action, ExtDepAction::Handback),
+                "第 {} 轮只能是静默 / 提示 / 交还控制权",
                 streak + 1
             );
         }
         // 中途写一次文件 ⇒ 从 0 重新计。
         assert_eq!(
-            ext_dep_probe_progress(EXT_DEP_STRONG_ROUNDS + 2, true, true),
+            ext_dep_probe_progress(EXT_DEP_HANDBACK_ROUNDS + 2, true, true),
             (0, ExtDepAction::None)
         );
 
@@ -16140,6 +16192,12 @@ mod tests {
         assert!(strong.contains("node_modules"));
         assert!(strong.contains("已连续 6 轮"));
         assert!(!strong.contains("{rounds}"), "占位符必须被替换干净");
+        // 交还控制权文案：要求停手、写清卡点、给出可选下一步，且轮数替换干净。
+        let handback = EXT_DEP_HANDBACK_HINT.replace("{rounds}", "10");
+        assert!(handback.contains("10 consecutive rounds"), "轮数必须写进提示：{handback}");
+        assert!(handback.contains("hand control back"));
+        assert!(handback.contains("next-step choices"));
+        assert!(!handback.contains("{rounds}"), "占位符必须被替换干净");
     }
 
     /// CMD-104（S-3）：第 10 轮强收敛提醒，之后每 6 轮（16/22/28…）再来一次；

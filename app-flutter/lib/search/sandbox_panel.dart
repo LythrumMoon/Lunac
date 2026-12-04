@@ -30,6 +30,7 @@ import '../widgets/lunac_controls.dart';
 import 'chat/chat_session_sidebar.dart';
 import 'code_editor.dart';
 import 'folder_picker.dart';
+import 'markdown_preview_view.dart';
 import 'preview_state.dart';
 import 'side_chat.dart';
 import 'terminal_panel.dart';
@@ -357,6 +358,12 @@ class _SandboxPanelState extends State<SandboxPanel>
 
   /// 有未保存修改的标签 id。
   final Set<String> _dirtyTabs = {};
+
+  /// CMD-118：强制走「源码」的 Markdown 标签 id。
+  ///
+  /// 缺省：`.md` / `.markdown` 文件开在**渲染后的预览**；点顶栏「源码」才把这个
+  /// 标签记进来（切回 `LunacCodeEditor`），再点「预览」把它移出去。
+  final Set<String> _markdownSourceTabs = {};
 
   /// 标签的预览形态：`edit`（可编辑代码）/ `diff`（红绿对比）。
   final Map<String, String> _previewModes = {};
@@ -2653,6 +2660,7 @@ class _SandboxPanelState extends State<SandboxPanel>
     _editorKeys.remove(id);
     _savedTexts.remove(id);
     _dirtyTabs.remove(id);
+    _markdownSourceTabs.remove(id);
     _previewModes.remove(id);
     _hunkIndex.remove(id);
     _changeDiffs.remove(id);
@@ -4355,6 +4363,10 @@ class _SandboxPanelState extends State<SandboxPanel>
                 _formatBytes(file.size),
                 style: TextStyle(color: LunacColors.textMuted, fontSize: 10),
               ),
+              if (_isMarkdownPath(tab.target)) ...[
+                const SizedBox(width: 6),
+                _buildMarkdownModeToggle(tab),
+              ],
               const SizedBox(width: 6),
               // 「保存」永远紧贴在「打开」左边（用户 2026-12-02 口径）。
               _buildSaveButton(tab, enabled: dirty && editable),
@@ -4406,10 +4418,177 @@ class _SandboxPanelState extends State<SandboxPanel>
           ),
         );
       case 'text':
+        // CMD-118：`.md` 默认渲染成 Markdown 预览（点顶栏「源码」切回编辑器）。
+        if (_isMarkdownPath(tab.target) &&
+            !_markdownSourceTabs.contains(tab.id)) {
+          return _buildMarkdownPreview(tab, file);
+        }
         return _buildEditorBody(tab);
       default:
         return _buildUnsupportedFile(file.path, file);
     }
+  }
+
+  /// 是不是 Markdown 文件（决定默认「渲染预览」还是「源码」）。
+  bool _isMarkdownPath(String path) {
+    final lower = path.toLowerCase();
+    return lower.endsWith('.md') || lower.endsWith('.markdown');
+  }
+
+  /// 顶栏的「源码 / 预览」切换（只出现在 Markdown 文件上）。
+  Widget _buildMarkdownModeToggle(_PreviewTab tab) {
+    final rendering = !_markdownSourceTabs.contains(tab.id);
+    return LunacButton(
+      key: const ValueKey('preview-markdown-mode-btn'),
+      label: rendering ? '源码' : '预览',
+      icon: rendering ? Icons.code : Icons.visibility_outlined,
+      tone: LunacButtonTone.ghost,
+      compact: true,
+      tooltip: rendering ? '切换到 Markdown 源码' : '切换到 Markdown 渲染预览',
+      onPressed: () => setState(() {
+        if (rendering) {
+          _markdownSourceTabs.add(tab.id);
+        } else {
+          _markdownSourceTabs.remove(tab.id);
+        }
+      }),
+    );
+  }
+
+  /// Markdown 渲染预览：正文取编辑缓冲（未保存的改动也照原样显示）。
+  ///
+  /// 链接 / 复选框回写都只改**这个标签**的编辑缓冲，脏态交给 [ _onEditorChanged ]，
+  /// 保存仍走顶栏「保存」（不偷偷落盘）。
+  Widget _buildMarkdownPreview(_PreviewTab tab, SandboxFile file) {
+    final editor = _editorForTab(tab);
+    final text = editor?.text ?? file.text;
+    final truncated = (_tabFiles[tab.id] ?? file).truncated;
+    final editable = editor != null && !truncated;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (truncated)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
+            child: Text(
+              '文件较大，只显示前 256 KiB（只读）',
+              style: TextStyle(color: LunacColors.textMuted, fontSize: 10),
+            ),
+          ),
+        Expanded(
+          child: MarkdownPreviewView(
+            key: ValueKey('markdown-preview-${tab.id}'),
+            text: text,
+            onTapLink: _openMarkdownLink,
+            onToggleCheckbox: editable ? _toggleMarkdownCheckbox(tab) : null,
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 点 Markdown 里的链接：外部地址交给系统浏览器，相对 `.md`（以及其它相对
+  /// 路径）按当前文件父目录解析后开成新的预览标签。
+  void _openMarkdownLink(String target) {
+    final link = target.trim();
+    if (link.isEmpty) {
+      return;
+    }
+    final lower = link.toLowerCase();
+    if (lower.startsWith('http://') ||
+        lower.startsWith('https://') ||
+        lower.startsWith('mailto:')) {
+      openPath(link);
+      return;
+    }
+    final tab = _activeTab;
+    final base = _dirOfPath(tab.target);
+    final resolved = _resolveRelativePath(base, link.split('#').first);
+    if (resolved.isEmpty) {
+      return;
+    }
+    _undockIfNeeded();
+    _openPathTab(resolved);
+  }
+
+  /// 复选框回写：把源文第 [lineIndex] 行的 `- [ ]` / `- [x]` 翻面。
+  void Function(int lineIndex, bool checked) _toggleMarkdownCheckbox(
+    _PreviewTab tab,
+  ) {
+    return (lineIndex, checked) {
+      final editor = _editors[tab.id];
+      if (editor == null) {
+        return;
+      }
+      final text = editor.text;
+      final lines = text.split('\n');
+      if (lineIndex < 0 || lineIndex >= lines.length) {
+        return;
+      }
+      final pattern = RegExp(r'^(\s*[-*]\s+\[)([ xX])(\])');
+      final match = pattern.firstMatch(lines[lineIndex]);
+      if (match == null) {
+        return;
+      }
+      final flag = checked ? 'x' : ' ';
+      if (match.group(2) == flag) {
+        return;
+      }
+      lines[lineIndex] =
+          '${match.group(1)}$flag${match.group(3)}'
+          '${lines[lineIndex].substring(match.end)}';
+      final updated = lines.join('\n');
+      final selection = editor.selection;
+      editor.value = TextEditingValue(
+        text: updated,
+        selection: TextSelection.collapsed(
+          offset: selection.baseOffset.clamp(0, updated.length),
+        ),
+      );
+    };
+  }
+
+  /// 路径所在目录（保留原书写风格：绝对路径用 `\`，相对路径用 `/`）。
+  String _dirOfPath(String path) {
+    if (path.isEmpty) {
+      return '';
+    }
+    final slash = math.max(path.lastIndexOf('/'), path.lastIndexOf(r'\'));
+    if (slash < 0) {
+      return '';
+    }
+    // `C:\a.md` 的目录是 `C:`，不要退化成空串。
+    return path.substring(0, slash);
+  }
+
+  /// 相对路径解析：`..` 回退一级，`.` 原样跳过。
+  String _resolveRelativePath(String base, String relative) {
+    final rel = relative.trim().replaceAll('\\', '/');
+    if (_isAbsolutePath(rel)) {
+      return rel;
+    }
+    final absoluteBase = _isAbsolutePath(base);
+    final parts = <String>[
+      for (final part in base.replaceAll('\\', '/').split('/'))
+        if (part.isNotEmpty) part,
+    ];
+    for (final part in rel.split('/')) {
+      if (part.isEmpty || part == '.') {
+        continue;
+      }
+      if (part == '..') {
+        if (parts.isNotEmpty) {
+          parts.removeLast();
+        }
+        continue;
+      }
+      parts.add(part);
+    }
+    if (parts.isEmpty) {
+      return '';
+    }
+    final separator = absoluteBase ? r'\' : '/';
+    return parts.join(separator);
   }
 
   /// 可编辑代码区（截断的大文件走只读兜底）。

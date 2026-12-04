@@ -496,7 +496,7 @@ void main() {
     // 两条「按比例」的断言都能真实成立（太小的宿主会被安全夹取吃掉）。
     await pumpChatPanel(tester);
 
-    await tester.tap(find.byTooltip('AI 设置'));
+    await tester.tap(find.bySemanticsLabel('AI 设置'));
     await tester.pumpAndSettle();
 
     final panel = find.byKey(const ValueKey('chat-ai-settings'));

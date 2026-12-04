@@ -196,9 +196,25 @@ void main() {
     final headerBottom = tester.getTopLeft(newButton).dy;
     expect(headerBottom, greaterThanOrEqualTo(40));
 
-    // 干净的 tooltip：AI 设置面板的测试入口直接按这个名字找。
-    expect(find.byTooltip('AI 设置'), findsOneWidget);
-    await tester.tap(find.byTooltip('AI 设置'));
+    // CMD-118：两个动作按钮改成常驻「图标 + 文字」，标签不再靠 Tooltip 露出，
+    // 语义名仍收成干净的「AI 设置」（无障碍 / 测试入口）。
+    expect(find.byTooltip('AI 设置'), findsNothing, reason: '不再压一个浮层盖住标签');
+    expect(find.text('新建对话'), findsOneWidget);
+    expect(find.text('更多设置'), findsOneWidget);
+    expect(
+      tester.getSemantics(settingsButton),
+      matchesSemantics(
+        label: 'AI 设置',
+        isButton: true,
+        hasTapAction: true,
+        isEnabled: true,
+        hasEnabledState: true,
+        isFocusable: true,
+        hasFocusAction: true,
+      ),
+      reason: '语义名 = AI 设置',
+    );
+    await tester.tap(settingsButton);
     await tester.pump();
     expect(settings, 1);
     expect(tester.takeException(), isNull);

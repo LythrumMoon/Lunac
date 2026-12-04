@@ -12,7 +12,6 @@ import 'package:flutter/material.dart';
 
 import '../../platform/chat_history.dart';
 import '../../theme.dart';
-import '../../widgets/hover_reveal_button.dart';
 
 /// 会话实时活动（CMD-102）：`thinking` / `editing` / `running_cmd` /
 /// `searching` / `waiting_approval` / `idle` 六种 `ChatPanel` 可产出的状态。
@@ -245,28 +244,32 @@ class _ChatSessionSidebarState extends State<ChatSessionSidebar> {
     );
   }
 
-  /// 拖拽条下面的两个一等操作：一行一个，悬停时展开文字标签。
+  /// 拖拽条下面的两个一等操作（CMD-118）：整宽静态「图标 + 文字」按钮。
+  ///
+  /// 不再用 `HoverRevealActionButton` —— 那个静默态只露图标，标签要悬停才
+  /// 从右侧展开；会话栏这两个是一等入口，标签必须常驻。也不要再套 `Tooltip`：
+  /// 文字已经常驻，浮层只会盖住它。
   Widget _buildActions() {
     return Padding(
       padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          HoverRevealActionButton(
+          _RailActionButton(
             key: const ValueKey('session-rail-new-btn'),
             icon: Icons.add,
             label: '新建对话',
-            tooltip: '新建对话',
-            onPressed: widget.onNewSession,
+            semanticsLabel: '新建对话',
+            onTap: widget.onNewSession,
           ),
-          const SizedBox(height: 2),
-          HoverRevealActionButton(
+          const SizedBox(height: 4),
+          // 无障碍 / 测试都认这个干净的语义名（不要拼「更多设置」）。
+          _RailActionButton(
             key: const ValueKey('session-rail-settings-btn'),
             icon: Icons.more_horiz,
             label: '更多设置',
-            // 测试 / 无障碍都认这个干净的提示文本（不要拼「更多设置」）。
-            tooltip: 'AI 设置',
-            onPressed: widget.onOpenSettings,
+            semanticsLabel: 'AI 设置',
+            onTap: widget.onOpenSettings,
           ),
         ],
       ),
@@ -511,6 +514,89 @@ class _StatusDot extends StatelessWidget {
       width: 6,
       height: 6,
       decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+    );
+  }
+}
+
+/// 会话栏的整宽静态动作按钮（CMD-118）：图标 + 常驻文字标签，悬停换底色。
+///
+/// 刻意不用 `HoverRevealActionButton`：那个是「静默只露图标、悬停展开」的形态，
+/// 会话栏这两个是一等入口，标签要一直看得见（也没有 Tooltip 抢文字）。
+class _RailActionButton extends StatefulWidget {
+  const _RailActionButton({
+    super.key,
+    required this.icon,
+    required this.label,
+    this.semanticsLabel,
+    this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final String? semanticsLabel;
+  final VoidCallback? onTap;
+
+  @override
+  State<_RailActionButton> createState() => _RailActionButtonState();
+}
+
+class _RailActionButtonState extends State<_RailActionButton> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final enabled = widget.onTap != null;
+    final foreground = !enabled
+        ? LunacColors.textMuted.withValues(alpha: 0.55)
+        : (_hovered ? LunacColors.text : LunacColors.textDim);
+    return Semantics(
+      label: widget.semanticsLabel ?? widget.label,
+      button: true,
+      enabled: enabled,
+      child: MouseRegion(
+        cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: Material(
+          color: Colors.transparent,
+          child: InkWell(
+            onTap: widget.onTap,
+            borderRadius: BorderRadius.circular(7),
+            child: Container(
+              decoration: BoxDecoration(
+                color: _hovered && enabled
+                    ? LunacColors.surfaceHover
+                    : LunacColors.surfaceRaised.withValues(alpha: 0.6),
+                borderRadius: BorderRadius.circular(7),
+                border: Border.all(color: LunacColors.border),
+              ),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              child: Row(
+                children: [
+                  Icon(widget.icon, size: 15, color: foreground),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    // 文字只负责显示：语义名由外层 `Semantics(label: …)` 统一给，
+                    // 否则读屏会把「AI 设置」和标签拼成两个词。
+                    child: ExcludeSemantics(
+                      child: Text(
+                        widget.label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: foreground,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
