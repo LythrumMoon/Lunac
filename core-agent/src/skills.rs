@@ -1,9 +1,14 @@
 // core-agent/src/skills.rs
 // Lunac 自研 agent 后端 —— P4：技能（SKILL.md）
 //
-// 目录由 src-tauri 经 `LUNAC_SKILLS_DIR` 注入（= `<exe 根>\skills`），布局与设置
-// 面板「技能扩展」一致：`<key>/SKILL.md`，frontmatter 至少含 name / description
-// （key 由 Rust/前端按 frontmatter.name slug 派生，这里直接取目录名当 key）。
+// 目录由 src-tauri 经 `LUNAC_AI_EXTENSIONS_DIR`（回退 `LUNAC_SKILLS_DIR`）注入
+// （= `<exe 根>\plugin-data\ai\extensions`），布局与设置面板「技能扩展」一致：
+// `<key>/SKILL.md`，frontmatter 至少含 name / description（key 由 Rust/前端按
+// frontmatter.name slug 派生，这里直接取目录名当 key）。
+//
+// **8 个官方技能不在这条路上**（CMD-048）：它们由 `builtin_skills.rs` 用
+// `include_str!` 编进 agent.exe，`load()` 先把这 8 条放进去再合并磁盘上的外部技能，
+// 所以安装目录里没有 `agent-templates\skills\` 也一个都不会少。
 //
 // 渐进披露：系统提示词里只列 `key: 描述`（省 token），模型判断该用哪个之后调
 // `Skill` 工具取正文；正文里的 `$ARGUMENTS` 用工具入参 `args` 替换。
@@ -21,8 +26,6 @@
 // 扫描时登记（`collect_resources()`），**调用 `Skill` 时**附在返回里（inline 附在正文后、
 // fork 附进子代理的任务说明，见 `resources_note()`）。**刻意不进系统提示词** —— 它会随
 // 用户往目录里丢文件而变化，进了提示词就等于让整段前缀缓存跟着文件系统抖动（规则 18）。
-
-use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
@@ -96,14 +99,96 @@ struct Frontmatter {
     allowed_tools: Vec<String>,
 }
 
-/// 扫描 `LUNAC_SKILLS_DIR`。未设置 / 目录不存在 / 单个技能读不出来一律跳过 ——
-/// 技能缺失绝不能影响六件内置工具。
+/// 生产入口：**8 个编译进二进制的内置技能 + 磁盘上的外部技能**（CMD-048）。
+///
+/// 内置那一半来自 `builtin_skills::BUILTIN_SKILLS`，与安装目录毫无关系 ——
+/// `LUNAC_AI_EXTENSIONS_DIR` 没设、目录不存在、甚至全新安装一个文件都没有，
+/// 这 8 条照样在（以前靠宿主把 `agent-templates\skills\` 复制到磁盘，漏拷就等于把
+/// 整套干活纪律静默抹掉）。
+///
+/// 外部那一半来自 [`load_from_dir`]；**key 与内置撞名一律让路**（内置保护）：
+/// 用户在磁盘上自建一个 `commit` 目录，不许顶掉随包的正文 —— 否则「内置只读」
+/// 在 agent 侧就形同虚设，改一份磁盘文件就能换掉全局指令。
 pub fn load() -> Vec<Skill> {
-    let Ok(dir) = std::env::var("LUNAC_SKILLS_DIR") else {
+    load_with(crate::extensions_dir().as_deref())
+}
+
+/// `load()` 的可测内核：目录由调用方给（`None` = 没有扩展目录）。
+/// 环境变量只在 `load()` 那一层读，本函数对 `std::env` 一无所知 —— 并行测试才不会互踩。
+///
+/// CMD-052A：设置面板允许「删除」内置技能 —— 内置正文删不掉，删除在那里等价于**隐藏**
+/// （`<dir>/.hidden-skills.json`，JSON 字符串数组）。这里读同一份清单过滤，否则界面
+/// 说「已经删了」而模型照样拿到正文，两边就分叉了。
+fn load_with(dir: Option<&std::path::Path>) -> Vec<Skill> {
+    let hidden = dir.map(hidden_builtins).unwrap_or_default();
+    let mut out: Vec<Skill> = builtins()
+        .into_iter()
+        .filter(|s| !hidden.iter().any(|key| key == &s.key))
+        .collect();
+    if let Some(dir) = dir {
+        out.extend(
+            load_from_dir(dir)
+                .into_iter()
+                .filter(|s| crate::builtin_skills::text(&s.key).is_none()),
+        );
+    }
+    // 稳定顺序 → 系统提示词不随 read_dir 抖动（前缀缓存友好）
+    out.sort_by(|a, b| a.key.cmp(&b.key));
+    out
+}
+
+/// 隐藏清单的文件名（与 `app-flutter/rust/src/skills_admin.rs` 同口径）。
+const HIDDEN_SKILLS_FILE: &str = ".hidden-skills.json";
+
+/// 读 `<dir>/.hidden-skills.json`：只认**内置** key，坏文件 / 缺失一律空集
+/// （宁可多列一条，也不因为一份写坏的文件让技能凭空消失）。
+fn hidden_builtins(dir: &std::path::Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(dir.join(HIDDEN_SKILLS_FILE)) else {
         return Vec::new();
     };
-    let dir = PathBuf::from(dir.trim());
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&text) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|key| crate::builtin_skills::text(key).is_some())
+        .map(|key| key.to_string())
+        .collect()
+}
+
+/// 8 个内置技能（无磁盘 IO）。**没有 `resources`**：它们随包编进二进制，
+/// 磁盘上即便有同名目录也不属于这份正文（内置目录里的脚本不会被登记进来）。
+pub fn builtins() -> Vec<Skill> {
+    crate::builtin_skills::BUILTIN_SKILLS
+        .iter()
+        .map(|(key, content)| {
+            let fm = parse_frontmatter(content);
+            Skill {
+                key: (*key).to_string(),
+                name: if fm.name.is_empty() {
+                    (*key).to_string()
+                } else {
+                    fm.name
+                },
+                description: fm.description,
+                fork: fm.fork,
+                allowed_tools: fm.allowed_tools,
+                resources: Vec::new(),
+                resources_capped: false,
+                content: (*content).to_string(),
+            }
+        })
+        .collect()
+}
+
+/// 扫**一个目录**里的外部技能（`<dir>/<key>/SKILL.md`）。未设置 / 目录不存在 /
+/// 单个技能读不出来一律跳过 —— 技能缺失绝不能影响六件内置工具。
+///
+/// 单独留着这一层（而不是塞进 `load()`）：目录扫描本身要能单测，
+/// 且内置正文与磁盘内容必须能被分开断言。
+pub fn load_from_dir(dir: &std::path::Path) -> Vec<Skill> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
 
@@ -216,10 +301,8 @@ fn walk_resources(
 /// 抬头必须写清**相对谁**：路径是相对的，模型手里只有 env_block 里那个技能根目录，
 /// 不说清就会出现「`Read("scripts/run.py")` 相对工作目录」这种必然失败的调用。
 pub fn resources_note(skill: &Skill) -> String {
-    let base = std::env::var("LUNAC_SKILLS_DIR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let base = crate::extensions_dir()
+        .map(|p| p.display().to_string())
         .unwrap_or_else(|| "<skills dir>".into());
     resources_note_with_base(skill, &base)
 }
@@ -487,7 +570,7 @@ pub fn read_skill_memory_at(memory_dir: &std::path::Path, raw_key: &str) -> Opti
     Some(out)
 }
 
-/// 生产入口：目录来自宿主注入的 `LUNAC_MEMORY_DIR`（= `<exe 根>\ModuleData\memory`）。
+/// 生产入口：目录来自宿主注入的 `LUNAC_MEMORY_DIR`（= `<exe 根>\plugin-data\ai\memory`）。
 pub fn skill_memory_text(raw_key: &str) -> Option<String> {
     let dir = std::env::var("LUNAC_MEMORY_DIR").ok()?;
     read_skill_memory_at(std::path::Path::new(dir.trim()), raw_key)
@@ -525,6 +608,124 @@ mod tests {
     /// 只要清单文本、不关心统计时用（统计本身另有断言）。
     fn listing(skills: &[Skill]) -> String {
         listing_with_stats(skills).0
+    }
+
+    /// CMD-048：一个文件都没有时，8 个内置技能照样在（编进二进制，与安装目录无关）。
+    #[test]
+    fn all_builtin_skills_load_with_zero_files_on_disk() {
+        // 连目录都没给（= `LUNAC_AI_EXTENSIONS_DIR` 没设）也必须有 8 条。
+        let empty = load_with(None);
+        assert_eq!(empty.len(), 8, "内置技能不许依赖磁盘");
+        let keys: Vec<&str> = empty.iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "code-review",
+                "commit",
+                "debug",
+                "mod-conflict",
+                "plugin-authoring",
+                "resource-hub",
+                "sandbox-workspace",
+                "stuck-guard",
+            ],
+            "8 条内置技能按 key 排序"
+        );
+        for s in &empty {
+            assert!(!s.description.is_empty(), "{} 没有描述，清单里会只剩 key", s.key);
+            assert!(s.resources.is_empty(), "内置技能不从磁盘登记资源");
+        }
+
+        // 目录存在但是空的：仍然是那 8 条，一条不多。
+        let dir = temp_skill_dir("builtin-only");
+        assert_eq!(load_with(Some(&dir)).len(), 8);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CMD-048：外部技能照常合并进来，但**撞名一律让路**给内置正文。
+    #[test]
+    fn external_skills_merge_in_but_builtin_keys_win() {
+        let dir = temp_skill_dir("builtin-merge");
+        put(
+            &dir,
+            "my-own/SKILL.md",
+            "---\nname: my-own\ndescription: 我自己的\n---\n外部正文\n",
+        );
+        // 与内置撞名：内容必须还是内置那份，不能被磁盘顶掉。
+        put(
+            &dir,
+            "commit/SKILL.md",
+            "---\nname: commit\ndescription: 被篡改\n---\n假的正文\n",
+        );
+
+        let merged = load_with(Some(&dir));
+        assert_eq!(merged.len(), 9, "8 内置 + 1 外部，撞名的不重复");
+        let commit = find(&merged, "commit").expect("commit 在");
+        assert!(
+            !commit.content.contains("假的正文"),
+            "磁盘同名目录不许顶掉内置正文"
+        );
+        assert_eq!(
+            commit.content,
+            crate::builtin_skills::text("commit").unwrap(),
+            "内置正文逐字节等于编进二进制的那份"
+        );
+        let mine = find(&merged, "my-own").expect("外部技能在");
+        assert_eq!(instruction(mine, "").trim(), "外部正文");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CMD-052A：设置面板「删除」内置技能 = 写进 `<dir>/.hidden-skills.json`。
+    /// agent 侧必须读同一份清单过滤，否则界面说删了、模型照样拿到正文。
+    #[test]
+    fn hidden_builtins_are_filtered_out_of_load() {
+        let dir = temp_skill_dir("hidden-builtins");
+        put(
+            &dir,
+            ".hidden-skills.json",
+            "[\"debug\",\"my-own\",\"../escape\"]\n",
+        );
+        // 外部技能不受隐藏清单影响（清单只认内置 key）。
+        put(
+            &dir,
+            "my-own/SKILL.md",
+            "---\nname: my-own\ndescription: 我自己的\n---\n外部正文\n",
+        );
+
+        let loaded = load_with(Some(&dir));
+        assert_eq!(loaded.len(), 8, "8 内置 - 1 隐藏 + 1 外部");
+        assert!(find(&loaded, "debug").is_none(), "隐藏的内置技能不能再出现");
+        assert!(find(&loaded, "commit").is_some(), "没隐藏的照旧在");
+        assert!(find(&loaded, "my-own").is_some(), "用户技能不许被隐藏清单吃掉");
+        // 清单文本里也不能剩它 —— 模型看得到的就是这份清单。
+        let text = listing(&loaded);
+        assert!(!text.contains("debug:"), "清单里不该有被隐藏的技能: {text}");
+
+        // 清单清空（恢复默认）⇒ 8 条全回来。
+        put(&dir, ".hidden-skills.json", "[]\n");
+        assert_eq!(load_with(Some(&dir)).len(), 9);
+        // 坏 JSON 一律当没有隐藏项（宁可多列一条）。
+        put(&dir, ".hidden-skills.json", "{不是数组");
+        assert!(find(&load_with(Some(&dir)), "debug").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CMD-048：两条新技能能被 `Skill` 工具真的取到正文（不是只出现在清单里）。
+    #[test]
+    fn new_builtin_skills_are_invocable_through_run() {
+        let skills = load_with(None);
+        for (key, needle) in [
+            ("plugin-authoring", "lunac-plugin.json"),
+            ("sandbox-workspace", "sandbox"),
+        ] {
+            let out = run(&skills, &json!({ "skill": key })).expect(key);
+            assert!(out.contains(needle), "{key} 正文不对: {out}");
+            assert!(out.contains(&format!("\"{key}\" loaded")), "{out}");
+        }
+        // 拼错要如实报错并列出可用 key（模型据此纠正）。
+        let bad = run(&skills, &json!({ "skill": "plugin_authoring" })).unwrap_err();
+        assert!(bad.contains("Unknown skill"), "{bad}");
+        assert!(bad.contains("plugin-authoring"), "{bad}");
     }
 
     /// §待办 3-28.10 ①：技能级记忆只读默认页、按预算截断、非法 key 直接拒绝。

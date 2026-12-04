@@ -1,6 +1,6 @@
 // 平台薄层：`<exe 根>/skills` 的宿主侧管理（v1「设置 · AI · 技能」组）。
 //
-// 边界：目录定位 / key 白名单 / 大小上限 / 原子写 / 删除的越界闸都在
+// 边界：目录定位 / key 白名单 / 大小上限 / 原子写 / 删除的越界闸 / 内置技能只读都在
 // `rust/src/skills_admin.rs`；本文件只解析回执，不猜路径、不自己拼文件。
 // agent 侧读取同一个目录（`LUNAC_SKILLS_DIR`），改完要重启 agent 才生效。
 import 'dart:convert';
@@ -21,6 +21,8 @@ class SkillEntry {
     this.valid = true,
     this.sha256 = '',
     this.allowedTools = const [],
+    this.builtin = false,
+    this.status = '',
   });
 
   /// 目录名（agent 的 `key`）。
@@ -41,6 +43,16 @@ class SkillEntry {
   /// frontmatter 的 `allowed-tools`（空 = 不限制）。
   final List<String> allowedTools;
 
+  /// 随包编译进二进制的内置默认技能（8 条）：正文不可改，删除 = 登记隐藏。
+  final bool builtin;
+
+  /// 来源：`builtin`（编进二进制）/ `installed`（用户技能）/ `missing`（读不了）/
+  /// `plugin`（插件自带，目录在 `plugin-data/plugins/<id>/skills`）。
+  ///
+  /// 界面按它分三档：插件自带的只读、不给删除；内置的给「查看 + 删除」；
+  /// 用户技能给「编辑 + 删除」。
+  final String status;
+
   String get title => name.isNotEmpty ? name : key;
 
   String get hashShort => sha256.length <= 12 ? sha256 : sha256.substring(0, 12);
@@ -55,6 +67,8 @@ class SkillEntry {
       valid: json['valid'] != false,
       sha256: json['sha256'] is String ? json['sha256'] as String : '',
       allowedTools: _stringList(json['allowedTools']),
+      builtin: json['builtin'] == true,
+      status: json['status'] is String ? json['status'] as String : '',
     );
   }
 }
@@ -64,10 +78,20 @@ List<String> _stringList(dynamic raw) =>
 
 /// 列表快照。
 class SkillsSnapshot {
-  const SkillsSnapshot({this.entries = const [], this.error = ''});
+  const SkillsSnapshot({
+    this.entries = const [],
+    this.error = '',
+    this.hiddenBuiltinCount = 0,
+  });
 
   final List<SkillEntry> entries;
   final String error;
+
+  /// 被「删除」（= 隐藏）掉的内置技能条数（CMD-052A）。
+  ///
+  /// 内置正文编在二进制里，删不掉；删除只会登记进
+  /// `plugin-data/ai/extensions/.hidden-skills.json`。>0 时界面显示「恢复默认技能」。
+  final int hiddenBuiltinCount;
 
   static const unavailable = SkillsSnapshot(error: '当前环境没有原生桥');
 }
@@ -243,6 +267,8 @@ class SkillResult {
     this.permissionBlocked = false,
     this.sha256 = '',
     this.permissions,
+    this.hidden = false,
+    this.restored = 0,
   });
 
   final bool ok;
@@ -277,6 +303,12 @@ class SkillResult {
   /// 安装后的权限面（只有安装回执带）。
   final SkillPermissions? permissions;
 
+  /// 「删除」的对象是内置技能 ⇒ 实际做的是隐藏（CMD-052A）。
+  final bool hidden;
+
+  /// 「恢复默认技能」恢复了多少条（其它操作恒为 0）。
+  final int restored;
+
   String get hashShort => sha256.length <= 12 ? sha256 : sha256.substring(0, 12);
 
   static SkillResult fromRaw(String? text) {
@@ -301,6 +333,10 @@ class SkillResult {
         permissionBlocked: value['permissionBlocked'] == true,
         sha256: value['sha256'] is String ? value['sha256'] as String : '',
         permissions: SkillPermissions.fromJson(value['permissions']),
+        hidden: value['hidden'] == true,
+        restored: value['restored'] is num
+            ? (value['restored'] as num).toInt()
+            : 0,
       );
     } catch (_) {
       return const SkillResult(ok: false, error: '技能操作失败');
@@ -328,9 +364,13 @@ SkillsSnapshot listSkills() {
         }
       }
     }
+    final hidden = value['hiddenBuiltinCount'];
     return SkillsSnapshot(
       entries: entries,
       error: value['error'] is String ? value['error'] as String : '',
+      hiddenBuiltinCount: hidden is int
+          ? hidden
+          : (hidden is num ? hidden.toInt() : 0),
     );
   } catch (_) {
     return const SkillsSnapshot(error: '技能列表解析失败');
@@ -339,7 +379,9 @@ SkillsSnapshot listSkills() {
 
 // ── 「精选」索引（§待办 3-28.9 ①）──────────────────────────────────
 //
-// 清单随包分发（`skills/curated.json`，哈希由打包脚本钉住）；本层只解析回执。
+// 清单可选（`curated.json`，哈希由打包脚本或远端清单钉住）；本层只解析回执。
+// CMD-048 起 8 个内置技能的正文编进二进制，安装包不再分发清单 ——
+// 没有清单时这里如实回「没有精选清单」，界面不显示这一块，不是错误。
 // 安装复用 URL 安装那条闸（哈希 / 危险扫描 / 权限 diff），差异只在来源（不联网）。
 
 /// 「精选」里的一条，带「与本地已装版本」的比对结果。
@@ -502,9 +544,19 @@ SkillResult saveSkill({required String key, required String content}) => SkillRe
   _call1('lunac_skills_save', jsonEncode({'key': key, 'content': content})),
 );
 
-/// 删除一份技能（整个目录）。
+/// 删除一份技能。
+///
+/// 内置技能删不掉（正文编在二进制里），传内置 key 时 Rust 侧把它登记成**隐藏**：
+/// 回执 `hidden: true`，列表与 agent 一起不再列出（CMD-052A）。
 SkillResult deleteSkill(String key) =>
     SkillResult.fromRaw(_call1('lunac_skills_delete', key));
+
+/// 恢复被隐藏的内置技能（清空 `.hidden-skills.json`）。
+///
+/// 复用 `lunac_skills_delete` 通道（伪 key `__restore_builtins__`），不新增 FFI 导出；
+/// 回执 `restored` = 恢复条数，0 表示本来就没有隐藏项（幂等）。
+SkillResult restoreBuiltinSkills() =>
+    SkillResult.fromRaw(_call1('lunac_skills_delete', '__restore_builtins__'));
 
 /// 从 raw URL 安装一份技能（只收 https；同名要 `overwrite: true` 才覆盖）。
 ///

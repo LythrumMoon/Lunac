@@ -23,6 +23,13 @@ use crate::music;
 /// 目录遍历深度上限（防「指向 C:\ 的根」把整台机器走穿；与 `music.rs` 同口径）。
 const MAX_DEPTH: usize = 16;
 
+/// 一个事务里最多写多少条曲目（P1-22）。
+///
+/// 200 条 × 一条 `INSERT ... ON CONFLICT` 是很小的一批：提交耗时（含 WAL fsync）
+/// 被摊到 200 条上，同时「崩溃时最多丢掉最近 200 条」这个代价可以忽略 ——
+/// 下次扫描会把它们补回来（size/mtime 判定保证补的时候不会重复解析标签）。
+const TX_BATCH: usize = 200;
+
 // ── 扫描状态（轮询用）──────────────────────────────────────────────
 
 #[derive(Debug, Default, Clone)]
@@ -71,18 +78,27 @@ fn now_ms() -> i64 {
 }
 
 fn cover_dir(exe_root: &Path) -> PathBuf {
-    exe_root.join("temp").join("music-covers")
+    crate::paths::media_cache_dir(exe_root).join("music-covers")
 }
 
 // ── 库结构 ────────────────────────────────────────────────────────
 
 /// 打开库并补齐 `tracks` 表（`roots` 表由 `music::open_db_rw` 建）。
+///
+/// **WAL 必须在建表/写数据之前生效**（P1-22）：`journal_mode` 是持久化设置，但对
+/// 只读模式打开的连接是**改不动**的，`busy_timeout` 又是每连接生效 —— 所以这里
+/// 一次把三件事都做齐，且用 `execute_batch` 一次往返：
+///   · `journal_mode=WAL`：扫描写与界面读不再互相阻塞（否则一面翻曲库一面扫盘会
+///     反复撞 `SQLITE_BUSY`）；
+///   · `synchronous=NORMAL`：WAL 下足够安全（只有掉电可能丢最后一个事务），
+///     换来 fsync 次数大幅下降；
+///   · `busy_timeout=3000`：撞锁时等 3 秒而不是立刻失败。
 fn open_db(exe_root: &Path) -> Result<rusqlite::Connection, String> {
     let conn = music::open_db_rw(exe_root)?;
-    // 与 v1 同一口径：WAL + 等锁 —— 扫描写、界面读是并发的。
-    let _ = conn.execute_batch(
+    conn.execute_batch(
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=3000;",
-    );
+    )
+    .map_err(|e| format!("曲库库设置 WAL 失败：{e}"))?;
     init_schema(&conn)?;
     Ok(conn)
 }
@@ -189,7 +205,7 @@ pub fn add_root_json(exe_root: &Path, input: &str) -> String {
         })
         .to_string();
     }
-    crate::log::info(&format!("media: 已添加媒体目录 {path}"));
+    crate::log::info(format!("media: 已添加媒体目录 {path}"));
     roots_payload(&conn)
 }
 
@@ -215,7 +231,7 @@ pub fn remove_root_json(exe_root: &Path, input: &str) -> String {
     })();
     match result {
         Ok(_) => {
-            crate::log::info(&format!("media: 已移除媒体目录 {path}"));
+            crate::log::info(format!("media: 已移除媒体目录 {path}"));
             roots_payload(&conn)
         }
         Err(e) => serde_json::json!({ "ok": false, "error": e, "roots": [] }).to_string(),
@@ -238,6 +254,44 @@ fn status_json_value(state: &ScanState) -> serde_json::Value {
         "doneAt": state.done_at,
         "current": state.current,
     })
+}
+
+/// 扫描运行的**复位守卫**（P1-22）。
+///
+/// 旧实现只在 `scan_all` 正常返回之后才 `state.running = false`。这条路径上有一条很
+/// 真实的失败面：`scan_all` 里任何 `?` 提前返回（打不开库、SQL 出错、`roots` 为空）
+/// 或者一个 panic（标签解析遇到畸形文件是家常便饭），`running` 就永远停在 `true`。
+/// 之后的每一次 `scan_start_json` 都会回 `ERR_SCAN_RUNNING` —— 用户看到的是
+/// 「一直在扫描中」且再也扫不动，只能重启应用。
+///
+/// 有了 `Drop`，任何退出路径都会把状态收干净（同时补上 `done_at` / 清掉 `current`）。
+struct ScanGuard {
+    /// 结果错误消息（`Ok(())` 时为 `None`）。
+    outcome: Result<(), String>,
+}
+
+impl ScanGuard {
+    fn new() -> Self {
+        Self { outcome: Ok(()) }
+    }
+
+    /// 记录扫描结果，交给 `Drop` 落进状态。
+    fn finish(&mut self, outcome: Result<(), String>) {
+        self.outcome = outcome;
+    }
+}
+
+impl Drop for ScanGuard {
+    fn drop(&mut self) {
+        let message = self.outcome.as_ref().err().cloned();
+        let mut state = SCAN.lock().unwrap_or_else(|e| e.into_inner());
+        state.running = false;
+        state.done_at = now_ms();
+        state.current.clear();
+        if let Some(error) = message {
+            state.error = error;
+        }
+    }
 }
 
 /// 扫描进度（界面每 500ms 轮询一次；不扫时拿到的是上一次的结果）。
@@ -274,14 +328,11 @@ pub fn scan_start_json(exe_root: &Path, only: &str) -> String {
         }
     };
     std::thread::spawn(move || {
+        let mut guard = ScanGuard::new();
         let outcome = scan_all(&root, only);
-        let mut state = SCAN.lock().unwrap_or_else(|e| e.into_inner());
-        state.running = false;
-        state.done_at = now_ms();
-        state.current.clear();
-        if let Err(e) = outcome {
-            state.error = e;
-        }
+        // 先记录结果，再让守卫在 Drop 里复位状态（`running` 一定会被清）。
+        guard.finish(outcome);
+        drop(guard);
     });
     let state = SCAN
         .lock()
@@ -346,7 +397,7 @@ fn bump<F: FnOnce(&mut ScanState)>(change: F) {
 }
 
 fn scan_all(exe_root: &Path, only: Option<String>) -> Result<(), String> {
-    let conn = open_db(exe_root)?;
+    let mut conn = open_db(exe_root)?;
     let roots: Vec<String> = match &only {
         Some(path) => vec![path.clone()],
         None => {
@@ -372,6 +423,12 @@ fn scan_all(exe_root: &Path, only: Option<String>) -> Result<(), String> {
     let total = candidates.len() as u64;
     bump(|state| state.total = total);
 
+    // 批提交（P1-22）：旧实现是每首歌一条 `INSERT`，每次都单独 commit —— SQLite 的
+    // WAL 每次提交都要 fsync 一次 WAL 文件，几千首歌就是几千次 fsync，扫一次曲库
+    // 能跑出以分钟计的 IO。改成每 [`TX_BATCH`] 条一个事务，提交次数降两个数量级
+    // 而崩溃安全性不变（最坏丢掉最后一个事务，下次重扫补上）。
+    let mut batch_tx = conn.transaction().map_err(|e| e.to_string())?;
+    let mut batch = TX_BATCH;
     let mut seen: Vec<String> = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         let path_text = candidate.path.display().to_string();
@@ -382,7 +439,8 @@ fn scan_all(exe_root: &Path, only: Option<String>) -> Result<(), String> {
         seen.push(path_text.clone());
 
         // 库里那行还在、size + mtime 也没变 ⇒ 不重解析（「重扫很快」的来源）。
-        let existing: Option<(i64, i64)> = conn
+        // 走批事务上的读（`batch_tx`），这样它能看到本事务里刚写进去的行。
+        let existing: Option<(i64, i64)> = batch_tx
             .query_row(
                 "SELECT size, mtime FROM tracks WHERE path = ?1",
                 rusqlite::params![&path_text],
@@ -410,7 +468,15 @@ fn scan_all(exe_root: &Path, only: Option<String>) -> Result<(), String> {
         // 读标签失败不算错：`read_track` 已经退回「文件名 + 空标签」。
         // 真正解析不了的文件（扩展名像音频、读不出任何信息）照样入库 ——
         // 用户至少能在列表里看到它，而不是「明明在盘上却怎么都扫不出来」。
-        let inserted = conn.execute(
+        if batch == 0 {
+            // 上一批收尾：提交失败就把这一批整个丢掉（行内会在下次扫描补回）。
+            if let Err(e) = batch_tx.commit() {
+                crate::log::warn(format!("media: 批提交失败：{e}"));
+            }
+            batch_tx = conn.transaction().map_err(|e| e.to_string())?;
+            batch = TX_BATCH;
+        }
+        let inserted = batch_tx.execute(
             "INSERT INTO tracks
                (path, root, title, artist, album, album_artist, track_no, year, genre,
                 duration_ms, ext, size, mtime, cover)
@@ -438,6 +504,7 @@ fn scan_all(exe_root: &Path, only: Option<String>) -> Result<(), String> {
                 &cover_name,
             ],
         );
+        batch -= 1;
         match inserted {
             Ok(_) => bump(|state| {
                 if existing.is_some() {
@@ -447,17 +514,22 @@ fn scan_all(exe_root: &Path, only: Option<String>) -> Result<(), String> {
                 }
             }),
             Err(e) => {
-                crate::log::warn(&format!("media: 入库失败 {path_text}: {e}"));
+                crate::log::warn(format!("media: 入库失败 {path_text}: {e}"));
                 bump(|state| state.failed += 1);
             }
         }
+    }
+    // 最后一批必须提交（否则整段新增/更新都没落库）。
+    if let Err(e) = batch_tx.commit() {
+        crate::log::warn(format!("media: 末批提交失败：{e}"));
     }
 
     // 收尾：这些根下**盘上已经没有了**的行要删掉（否则永远是一条点不开的幽灵条目）。
     let seen_set: std::collections::HashSet<&str> =
         seen.iter().map(|s| s.as_str()).collect();
+    let remove_tx = conn.transaction().map_err(|e| e.to_string())?;
     for root in &roots {
-        let mut stmt = conn
+        let mut stmt = remove_tx
             .prepare("SELECT path, cover FROM tracks WHERE root = ?1")
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -473,24 +545,28 @@ fn scan_all(exe_root: &Path, only: Option<String>) -> Result<(), String> {
         }
         drop(stmt);
         for (path, cover) in gone {
-            let _ = conn.execute(
+            let _ = remove_tx.execute(
                 "DELETE FROM tracks WHERE path = ?1",
                 rusqlite::params![&path],
             );
+            // 封面文件在事务之外删：它不属于数据库状态，删失败也无害（下次扫描会再试）。
             if !cover.is_empty() {
                 let _ = std::fs::remove_file(covers.join(&cover));
             }
             bump(|state| state.removed += 1);
         }
     }
+    remove_tx.commit().map_err(|e| e.to_string())?;
 
+    let touch_tx = conn.transaction().map_err(|e| e.to_string())?;
     for root in &roots {
-        let _ = conn.execute(
+        let _ = touch_tx.execute(
             "UPDATE roots SET last_scan_at = ?2 WHERE path = ?1",
             rusqlite::params![root, now_ms()],
         );
     }
-    crate::log::info(&format!(
+    touch_tx.commit().map_err(|e| e.to_string())?;
+    crate::log::info(format!(
         "media: 扫描完成（{} 个根，{} 个候选）",
         roots.len(),
         total
@@ -625,21 +701,21 @@ pub fn delete_file_json(exe_root: &Path, path: &str) -> String {
     let target = Path::new(path);
     if target.is_file() {
         if let Err(e) = std::fs::remove_file(target) {
-            crate::log::warn(&format!("media: 删除文件失败 {path}: {e}"));
+            crate::log::warn(format!("media: 删除文件失败 {path}: {e}"));
         }
     } else {
-        crate::log::info(&format!("media: 目标文件已不存在，仅清理索引 {path}"));
+        crate::log::info(format!("media: 目标文件已不存在，仅清理索引 {path}"));
     }
     if !cover.is_empty() {
         let cover_path = cover_dir(exe_root).join(&cover);
         if let Err(e) = std::fs::remove_file(&cover_path) {
-            crate::log::warn(&format!(
+            crate::log::warn(format!(
                 "media: 删除封面缓存失败 {}: {e}",
                 cover_path.display()
             ));
         }
     }
-    crate::log::info(&format!("media: 已删除文件 {path}"));
+    crate::log::info(format!("media: 已删除文件 {path}"));
     serde_json::json!({ "ok": true, "error": "" }).to_string()
 }
 
@@ -766,6 +842,15 @@ mod tests {
         dir
     }
 
+    /// `SCAN` 是进程级静态量：并行跑整套测试时，`scan_guard_*` 会把 `running` 置 true，
+    /// 此时 `delete_*` / `remove_root_*` 读到它就直接返回 `ERR_SCAN_RUNNING`；
+    /// `scan_status_*` 又会把状态整个复位。凡是读写 `SCAN` 的用例因此共用一把锁。
+    /// 只影响测试，不改变生产代码的并发语义。
+    fn scan_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn insert_track(conn: &rusqlite::Connection, path: &str, root: &str, title: &str, artist: &str) {
         conn.execute(
             "INSERT INTO tracks (path, root, title, artist, album, duration_ms, ext, size, mtime, cover)
@@ -775,9 +860,60 @@ mod tests {
         .unwrap();
     }
 
+    /// P1-22：扫描守卫必须在**任何**退出路径上把 `running` 复位 —— 包括 panic。
+    /// 旧实现只在正常返回后复位，一次 panic 就让扫描永远卡在「进行中」。
     #[test]
-    fn roots_report_missing_directories_and_track_counts() {
-        let root = temp_root("roots");
+    fn scan_guard_clears_running_on_success_error_and_panic() {
+        let _scan = scan_test_lock();
+        fn running() -> bool {
+            SCAN.lock().map(|s| s.running).unwrap_or(false)
+        }
+        fn set_running(value: bool) {
+            let mut state = SCAN.lock().unwrap_or_else(|e| e.into_inner());
+            state.running = value;
+            state.current = if value { "扫描中".into() } else { String::new() };
+        }
+
+        // ① 正常返回。
+        set_running(true);
+        {
+            let mut guard = ScanGuard::new();
+            guard.finish(Ok(()));
+        }
+        assert!(!running(), "正常结束后 running 必须为 false");
+
+        // ② 提前失败（`?` 返回）。
+        set_running(true);
+        {
+            let mut guard = ScanGuard::new();
+            guard.finish(Err("库打不开".into()));
+        }
+        assert!(!running(), "失败退出后 running 必须为 false");
+        assert_eq!(
+            SCAN.lock().map(|s| s.error.clone()).unwrap_or_default(),
+            "库打不开",
+            "错误消息要留在状态里给界面显示"
+        );
+        assert!(
+            SCAN.lock().map(|s| s.current.is_empty()).unwrap_or(false),
+            "current 要清掉，否则界面还显示着一个已经结束的文件名"
+        );
+
+        // ③ panic 展开。
+        set_running(true);
+        let panicked = std::panic::catch_unwind(|| {
+            let _guard = ScanGuard::new();
+            panic!("模拟扫描线程 panic");
+        });
+        assert!(panicked.is_err());
+        assert!(
+            !running(),
+            "panic 后 running 必须被 Drop 复位，否则永远显示「扫描中」且再也扫不动"
+        );
+    }
+
+    #[test]
+    fn roots_report_missing_directories_and_track_counts() {        let root = temp_root("roots");
         let music_dir = root.join("Music");
         std::fs::create_dir_all(&music_dir).unwrap();
         let conn = open_db(&root).unwrap();
@@ -825,6 +961,7 @@ mod tests {
 
     #[test]
     fn deleting_an_unknown_path_changes_nothing() {
+        let _scan = scan_test_lock();
         let root = temp_root("delete-unknown");
         let conn = open_db(&root).unwrap();
         insert_track(&conn, "D:/A/1.mp3", "D:/A", "A", "B");
@@ -839,6 +976,7 @@ mod tests {
 
     #[test]
     fn deleting_a_known_track_removes_the_row_and_the_cover_cache() {
+        let _scan = scan_test_lock();
         let root = temp_root("delete-known");
         let covers = cover_dir(&root);
         std::fs::create_dir_all(&covers).unwrap();
@@ -862,6 +1000,7 @@ mod tests {
 
     #[test]
     fn removing_a_root_drops_its_rows() {
+        let _scan = scan_test_lock();
         let root = temp_root("remove-root");
         let dir = root.join("Music");
         std::fs::create_dir_all(&dir).unwrap();
@@ -885,8 +1024,18 @@ mod tests {
 
     #[test]
     fn scan_status_starts_idle() {
+        let _scan = scan_test_lock();
+        // `SCAN` 是进程级静态量，跑完整套测试时可能已被别的用例置过 `running` /
+        // 带上了错误信息。这条断言关心的是「状态形状」与「空闲时的默认值」，
+        // 所以先把它复位成空闲再断言（复位后 `running` 必须是 false，这本身就是回归点：
+        // 守卫让 `running` 在任何路径上都能落回 false）。
+        {
+            let mut state = SCAN.lock().unwrap_or_else(|e| e.into_inner());
+            *state = ScanState::new();
+        }
         let payload: serde_json::Value = serde_json::from_str(&scan_status_json()).unwrap();
         assert_eq!(payload["running"], false);
+        assert_eq!(payload["error"], "");
         assert!(payload["total"].as_u64().is_some());
     }
 

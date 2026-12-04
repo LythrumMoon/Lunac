@@ -115,7 +115,7 @@ fn webm_audio_cache(root: &Path, path: &Path) -> Result<PathBuf, String> {
         hasher.update(stamp.as_secs().to_le_bytes());
     }
     let digest = format!("{:x}", hasher.finalize());
-    let dir = root.join("temp").join("webm-audio");
+    let dir = crate::paths::media_cache_dir(root).join("webm-audio");
     std::fs::create_dir_all(&dir).map_err(|e| format!("建不了临时目录 {}：{e}", dir.display()))?;
     let target = dir.join(format!("{}.m4a", &digest[..16]));
     if target.metadata().map(|m| m.len() > 0).unwrap_or(false) {

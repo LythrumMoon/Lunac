@@ -23,7 +23,9 @@
   **例外（2026-11-15 更正）**：v1 `app/src-tauri/src/native_proxy/`（21 个文件）已随目录误删
   **永久丢失**（快照与全盘搜索均无），自研代理引擎改在 `app-flutter/rust/src/native_proxy/`
   **按能力账本重建** —— 逐项状态只看 [`acceptance-map.md`](./acceptance-map.md) §二bis，
-  不要再引用 §三 的 v1 路径当可运行代码。
+  不要再引用 §三 的 v1 路径当可运行代码。当前 `app/src-tauri/src/main.rs` 仍声明了
+  17 个不存在的模块；因此旧版 Tauri 构建当前不可用。根据 v1 冻结纪律，不在本次迁移中
+  恢复或修改这些源文件。
 
 ### 双端架构原则（2026-11-05 裁决）
 
@@ -38,7 +40,7 @@
 ```
 lunac-master/
 ├── core-agent/          # 不变：agent（Rust）
-├── app/                 # v1：Tauri + WebView2，冻结保留（可编译、不再加功能）
+├── app/                 # v1：Tauri + WebView2，冻结归档；当前缺失 17 个 Rust 模块，不能构建
 ├── app-flutter/         # v2：Flutter 桌面（新增）
 │   ├── lib/             # Dart UI
 │   ├── rust/            # 复用宿主能力的 Rust 静态库（cdylib，flutter_rust_bridge 或 C ABI）
@@ -183,10 +185,12 @@ lunac-master/
 > 都行），宿主起进程 + NDJSON / 本机端口通信 + 收尾，信任门与 Job Object 同 v1；
 > **v2 仍不开第三方 WebView**（桌宠 Live2D 是唯一例外），插件的界面由 Flutter 的
 > 「插件运行时」控制台承载。
-> **AI 沙箱盘预览窗已接**（2026-11-14，M5o）：`rust/src/sandbox.rs` 把 agent 的受控工作目录
-> `<exe 根>/temp/transStorage` 当成固定额度（512 MiB，`config/sandbox.json` 可改）的小盘，
-> 提供只读的用量 / 清单 / 预览与清空；预览窗复用插件窗口基础设施（id `sandbox`，860×560，
-> 不占「最多两个」额度，贴在调用窗口旁），AI 对话标题栏的「沙箱盘」按钮打开它。
+> **AI 工作区预览窗已接**（2026-11-14，M5o；2026-12-01 改为跟随项目）：
+> `rust/src/sandbox.rs` 的预览根跟随 `chat_settings::resolve_workspace` —— 选了项目就显示
+> 项目根（**只读**），否则显示 `<exe 根>/sandbox/workspace` 草稿区（可新建 / 改名 / 删除 /
+> 清空）；提供真实用量 / 清单 / 预览。旧的「固定额度」只是展示数字，已移除。
+> 预览窗复用插件窗口基础设施（id `sandbox`，860×560，不占「最多两个」额度，贴在调用窗口旁），
+> AI 对话标题栏的按钮打开它。
 > **它不是 OS 级隔离、不是虚拟机**（见 [`sandbox-research.md`](./sandbox-research.md)），
 > 文案统一写「受控工作目录 / 沙箱盘」。桌宠的 Live2D 渲染已在 `rust/src/pet.rs` 用 WebView2
 > 落地（透明窗 + 控制台），本轮未改。

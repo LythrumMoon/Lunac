@@ -22,8 +22,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../platform/convert.dart';
+import '../platform/plugin_market.dart';
+import '../platform/plugin_teardown.dart';
 import '../platform/shell_actions.dart';
 import '../theme.dart';
+import '../widgets/lunac_controls.dart';
+import 'folder_picker.dart';
 
 /// v1 的四个页签 + v2 追加的图片页签。
 class _TabDef {
@@ -53,6 +57,9 @@ class ConvertPanel extends StatefulWidget {
     required this.onClose,
     this.attachments = const [],
     this.windowControls,
+    this.loadPlan,
+    this.runJob,
+    this.installEngine,
   });
 
   /// 关闭面板（Esc / 返回按钮）。
@@ -64,6 +71,22 @@ class ConvertPanel extends StatefulWidget {
 
   /// 搜索栏里的附件（每个都是一次待转换的源文件）。
   final List<String> attachments;
+
+  /// 测试注入：转换计划（null = 走真实 Rust 桥 `lunac_convert_plan`）。
+  final ConvertPlan? Function(String path)? loadPlan;
+
+  /// 测试注入：单次转换（null = 走真实 Rust 桥，分钟级阻塞已在 isolate 里）。
+  final Future<ConvertRunReply> Function(
+    String path,
+    String target,
+    String outDir,
+  )?
+  runJob;
+
+  /// 测试注入：一键装引擎（null = 走真实插件市场，网络 + 解压都在后台 isolate）。
+  ///
+  /// 单测里必须注入 —— 否则一次 `pumpAndSettle` 就会真的去拉 GitHub。
+  final Future<String?> Function()? installEngine;
 
   @override
   State<ConvertPanel> createState() => _ConvertPanelState();
@@ -104,8 +127,19 @@ class _ConvertPanelState extends State<ConvertPanel> {
 
   late final List<_ConvertItem> _items = [
     for (final path in widget.attachments)
-      _ConvertItem(path: path, plan: loadConvertPlan(path)),
+      _ConvertItem(path: path, plan: _planFor(path)),
   ];
+
+  ConvertPlan? _planFor(String path) =>
+      (widget.loadPlan ?? loadConvertPlan)(path);
+
+  Future<ConvertRunReply> _runJob(String path, String target) {
+    final injected = widget.runJob;
+    if (injected != null) {
+      return injected(path, target, _outDir);
+    }
+    return runConvert(path, target, outDir: _outDir);
+  }
 
   /// 当前页签（缺省跟第一个附件走，没有附件时是 v1 的缺省「视频」）。
   late String _tabKey = _initialTab();
@@ -133,9 +167,69 @@ class _ConvertPanelState extends State<ConvertPanel> {
   /// 用户点了「取消」：当前文件结束后不再继续后面的文件。
   bool _cancelRequested = false;
 
+  /// 正在跑的那一次转换（关窗时要等它结束再让原生拆引擎，见 plugin_teardown）。
+  Future<ConvertRunReply>? _inFlight;
+
   String? _message;
   bool _messageError = false;
   bool _confirmClear = false;
+
+  /// 「从插件市场下载 FFmpeg 引擎」的进行中状态（CMD-050）。
+  bool _engineInstalling = false;
+  String? _engineInstallText;
+  Timer? _engineInstallTimer;
+  Future<String?>? _engineInstallJob;
+
+  /// 面板里能一键装的引擎：ffmpeg 归 `convert` 插件；LibreOffice 体积太大、
+  /// 也不在市场里，PDF 转换仍走本机安装（提示语里给了装法）。
+  bool get _needsFfmpeg =>
+      _items.any((item) => item.plan?.engine == 'ffmpeg' && item.plan?.engineFound == false);
+
+  Future<void> _installConvertEngine() async {
+    if (_engineInstalling) {
+      return;
+    }
+    setState(() {
+      _engineInstalling = true;
+      _engineInstallText = '准备下载…';
+    });
+    _engineInstallTimer?.cancel();
+    _engineInstallTimer = Timer.periodic(const Duration(milliseconds: 400), (_) {
+      final text = marketInstallProgressText(readMarketInstallState());
+      if (mounted && text != null && text != _engineInstallText) {
+        setState(() => _engineInstallText = text);
+      }
+    });
+
+    final job =
+        widget.installEngine?.call() ??
+        installMarketPluginByIdInBackground('convert');
+    _engineInstallJob = job;
+    final raw = await job;
+    _engineInstallTimer?.cancel();
+    _engineInstallTimer = null;
+    if (!mounted) {
+      return;
+    }
+    final result = MarketActionResult.fromRaw(raw, 'convert');
+    setState(() {
+      _engineInstalling = false;
+      _engineInstallText = null;
+      // 立刻重算每个文件的计划：Rust 侧的引擎探测**不再负缓存**，
+      // 所以这一步就能从「未找到 ffmpeg」翻成「引擎已就绪」，不用重启应用。
+      for (var i = 0; i < _items.length; i++) {
+        _items[i] = _ConvertItem(path: _items[i].path, plan: _planFor(_items[i].path));
+      }
+      _message = result.ok ? '引擎已装好，可以直接转换了' : '下载失败：${result.error}';
+      _messageError = !result.ok;
+    });
+  }
+
+  /// 取消当前这次引擎下载（Rust 侧删断点、下一次从头来；幂等）。
+  void _cancelConvertEngineDownload() {
+    cancelMarketDependency();
+    setState(() => _engineInstallText = '正在取消…');
+  }
 
   _TabDef get _tab => _tabs.firstWhere(
         (tab) => tab.key == _tabKey,
@@ -146,7 +240,7 @@ class _ConvertPanelState extends State<ConvertPanel> {
     if (widget.attachments.isEmpty) {
       return 'video';
     }
-    final plan = loadConvertPlan(widget.attachments.first);
+    final plan = _planFor(widget.attachments.first);
     final kind = plan?.kind ?? '';
     for (final tab in _tabs) {
       if (tab.kinds.contains(kind)) {
@@ -173,6 +267,18 @@ class _ConvertPanelState extends State<ConvertPanel> {
   @override
   void dispose() {
     _progressTimer?.cancel();
+    _engineInstallTimer?.cancel();
+    // 关窗时正在转换：等这次 FFI（`Isolate.run`）收工再让原生拆引擎，
+    // 否则引擎/isolate 被销毁时还在写结果 = 非法内存访问。
+    final inFlight = _inFlight;
+    if (inFlight != null) {
+      registerPluginTeardown(inFlight.then((_) {}, onError: (Object _) {}));
+    }
+    // 引擎下载同理：几百 MB 下到一半，不能因为关面板把 isolate 拆了。
+    final installJob = _engineInstallJob;
+    if (installJob != null) {
+      registerPluginTeardown(installJob.then((_) {}, onError: (Object _) {}));
+    }
     _panelFocus.dispose();
     super.dispose();
   }
@@ -237,9 +343,8 @@ class _ConvertPanelState extends State<ConvertPanel> {
       }
       return plan.engine == 'libreoffice'
           ? '未找到 LibreOffice，PDF 转换不可用。PDF 转换需要本机安装 LibreOffice。'
-          : '未找到 ffmpeg，请先安装。装一个 ffmpeg 就能用：在终端执行 '
-              'winget install Gyan.FFmpeg，然后重启 Lunac。也可以把 ffmpeg.exe '
-              '放到 Lunac 安装目录下。';
+          : '未找到 ffmpeg。点上面的「从插件市场下载 FFmpeg 引擎」一键装，'
+              '或自己把 ffmpeg.exe 放到 plugins 目录下。';
     }
     return null;
   }
@@ -262,12 +367,33 @@ class _ConvertPanelState extends State<ConvertPanel> {
     setState(() => _targetByTab[_tabKey] = target);
   }
 
-  void _pickInputs() {
+  List<PathFileFilter> get _inputFilters {
+    if (_tab.kinds.contains('pdf')) {
+      return const [pdfFileFilter];
+    }
+    if (_tab.kinds.contains('video')) {
+      return const [videoFileFilter];
+    }
+    if (_tab.kinds.contains('audio')) {
+      return const [audioFileFilter];
+    }
+    if (_tab.kinds.contains('image')) {
+      return const [imageFileFilter];
+    }
+    return const [allFilesFilter];
+  }
+
+  Future<void> _pickInputs() async {
     if (_busy) {
       return;
     }
-    final picked = pickConvertFiles(_tabKey);
-    if (!mounted || picked.isEmpty) {
+    final picked = await pickFilesDialog(
+      context,
+      title: '选择${_tab.label}文件',
+      initialPath: _outDir,
+      filters: _inputFilters,
+    );
+    if (!mounted || picked == null || picked.isEmpty) {
       return;
     }
     final added = <_ConvertItem>[];
@@ -276,7 +402,7 @@ class _ConvertPanelState extends State<ConvertPanel> {
       if (_items.any((item) => item.path == path)) {
         continue;
       }
-      final plan = loadConvertPlan(path);
+      final plan = _planFor(path);
       if (plan == null || !_tab.kinds.contains(plan.kind)) {
         skipped.add(path);
         continue;
@@ -292,9 +418,13 @@ class _ConvertPanelState extends State<ConvertPanel> {
     });
   }
 
-  void _pickOutDir() {
-    final dir = pickConvertOutDir();
-    if (!mounted || dir.isEmpty) {
+  Future<void> _pickOutDir() async {
+    final dir = await pickFolderDialog(
+      context,
+      title: '选择保存目录',
+      initialPath: _outDir,
+    );
+    if (!mounted || dir == null || dir.isEmpty) {
       return;
     }
     setState(() {
@@ -355,11 +485,21 @@ class _ConvertPanelState extends State<ConvertPanel> {
     final results = <_ConvertResult>[];
     for (var index = 0; index < jobs.length; index++) {
       final path = jobs[index];
-      if (_cancelRequested) {
+      // 面板已关（或用户取消）：不再启动下一个文件，也不碰 UI。
+      if (!mounted || _cancelRequested) {
         break;
       }
       setState(() => _jobIndex = index + 1);
-      final reply = await runConvert(path, target, outDir: _outDir);
+      final inFlight = _runJob(path, target);
+      _inFlight = inFlight;
+      final reply = await inFlight;
+      _inFlight = null;
+      // 用户中途关掉面板：后端仍会跑完当前文件，但绝不能再 setState
+      // （`setState() called after dispose()` 会让这次转换以一个未处理异常收尾）。
+      if (!mounted) {
+        _stopProgressPolling();
+        return;
+      }
       // 被用户取消的那一个不进结果列（v1 会把它从条目里移除）。
       final cancelled = reply.error != null && reply.error!.contains('已取消');
       if (!cancelled) {
@@ -490,6 +630,24 @@ class _ConvertPanelState extends State<ConvertPanel> {
               fontSize: 11,
             ),
           ),
+          if (_needsFfmpeg) ...[
+            const SizedBox(width: 8),
+            LunacButton(
+              label: _engineInstalling ? '下载中…' : '从插件市场下载 FFmpeg 引擎',
+              tone: LunacButtonTone.primary,
+              compact: true,
+              onPressed: _engineInstalling ? null : _installConvertEngine,
+            ),
+            if (_engineInstalling) ...[
+              const SizedBox(width: 6),
+              LunacButton(
+                label: '取消',
+                tone: LunacButtonTone.ghost,
+                compact: true,
+                onPressed: _cancelConvertEngineDownload,
+              ),
+            ],
+          ],
           const Spacer(),
           ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 360),
@@ -654,7 +812,7 @@ class _ConvertPanelState extends State<ConvertPanel> {
   }) {
     return InkWell(
       onTap: _busy ? null : onTap,
-      borderRadius: BorderRadius.circular(6),
+      borderRadius: BorderRadius.circular(8),
       child: Container(
         alignment: Alignment.center,
         padding: const EdgeInsets.symmetric(horizontal: 9),
@@ -663,7 +821,7 @@ class _ConvertPanelState extends State<ConvertPanel> {
           border: Border.all(
             color: selected ? LunacColors.divider : LunacColors.border,
           ),
-          borderRadius: BorderRadius.circular(6),
+          borderRadius: BorderRadius.circular(8),
         ),
         child: Text(
           label,
@@ -722,20 +880,13 @@ class _ConvertPanelState extends State<ConvertPanel> {
               Positioned(
                 top: 4,
                 right: 4,
-                child: TextButton(
+                child: LunacButton(
+                  label: _confirmClear ? '确认清空' : '清空',
+                  tone: _confirmClear
+                      ? LunacButtonTone.danger
+                      : LunacButtonTone.ghost,
+                  compact: true,
                   onPressed: _busy ? null : _clearTab,
-                  style: TextButton.styleFrom(
-                    foregroundColor: _confirmClear
-                        ? LunacColors.danger
-                        : LunacColors.textMuted,
-                    visualDensity: VisualDensity.compact,
-                    minimumSize: const Size(0, 22),
-                    padding: const EdgeInsets.symmetric(horizontal: 6),
-                  ),
-                  child: Text(
-                    _confirmClear ? '确认清空' : '清空',
-                    style: const TextStyle(fontSize: 10),
-                  ),
                 ),
               ),
           ],
@@ -787,16 +938,11 @@ class _ConvertPanelState extends State<ConvertPanel> {
           ),
         ),
         if (_busy && progress?.running == true && !_cancelRequested)
-          TextButton(
+          LunacButton(
+            label: '取消',
+            tone: LunacButtonTone.danger,
+            compact: true,
             onPressed: _cancel,
-            style: TextButton.styleFrom(
-              minimumSize: Size.zero,
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-              visualDensity: VisualDensity.compact,
-              foregroundColor: LunacColors.danger,
-              textStyle: const TextStyle(fontSize: 10),
-            ),
-            child: const Text('取消'),
           ),
         if (_busy &&
             _tabKey == 'pdf' &&
@@ -925,17 +1071,18 @@ class _ConvertPanelState extends State<ConvertPanel> {
       padding: const EdgeInsets.only(bottom: 5),
       child: Material(
         color: LunacColors.background,
-        borderRadius: BorderRadius.circular(6),
+        // 文件卡（输入 / 输出泡泡）与两侧文件框同档：8px 硬角 + 1px 发丝描边。
+        borderRadius: BorderRadius.circular(8),
         child: InkWell(
           onTap: onTap,
-          borderRadius: BorderRadius.circular(6),
+          borderRadius: BorderRadius.circular(8),
           child: Tooltip(
             message: tooltip,
             child: Container(
               padding: const EdgeInsets.fromLTRB(8, 5, 4, 5),
               decoration: BoxDecoration(
                 border: Border.all(color: LunacColors.border),
-                borderRadius: BorderRadius.circular(6),
+                borderRadius: BorderRadius.circular(8),
               ),
               child: Row(
                 children: [
@@ -965,7 +1112,10 @@ class _ConvertPanelState extends State<ConvertPanel> {
   /// 底部消息行（v1 `convert-msg`）+「开始转换」。
   Widget _buildMessageLine() {
     final hint = _engineHint;
-    final text = _message ?? hint ?? '';
+    final progress = _engineInstallText;
+    final text = _message ?? progress ?? hint ?? '';
+    // 进度是中性信息，不能染成红色（红色留给「引擎缺失 / 转换失败」）。
+    final isWarning = _messageError || (progress == null && hint != null);
     return Container(
       padding: const EdgeInsets.fromLTRB(12, 4, 10, 8),
       child: Row(
@@ -976,7 +1126,7 @@ class _ConvertPanelState extends State<ConvertPanel> {
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
-                color: _messageError || hint != null
+                color: isWarning
                     ? LunacColors.danger
                     : LunacColors.textMuted,
                 fontSize: 10.5,
@@ -985,21 +1135,10 @@ class _ConvertPanelState extends State<ConvertPanel> {
             ),
           ),
           const SizedBox(width: 8),
-          SizedBox(
-            height: 28,
-            child: TextButton(
-              onPressed: _canStart ? _start : null,
-              style: TextButton.styleFrom(
-                foregroundColor: LunacColors.accent,
-                backgroundColor: LunacColors.surfaceHover,
-                visualDensity: VisualDensity.compact,
-                padding: const EdgeInsets.symmetric(horizontal: 14),
-              ),
-              child: Text(
-                _busy ? '转换中…' : '开始转换',
-                style: const TextStyle(fontSize: 12),
-              ),
-            ),
+          LunacButton(
+            label: _busy ? '转换中…' : '开始转换',
+            tone: LunacButtonTone.primary,
+            onPressed: _canStart ? _start : null,
           ),
         ],
       ),

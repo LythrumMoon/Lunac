@@ -115,6 +115,17 @@ const PROJECT_MCP_FILE: &str = ".mcp.json";
 /// 单台服务器最多接入的工具数。一份坏清单（或恶意服务器）不该把固定前缀撑爆 ——
 /// tools 数组是每次请求都要发的一部分。
 const MAX_TOOLS_PER_SERVER: usize = 100;
+/// stdio 桥单行 JSON-RPC 消息的字节上限（CMD-028 P2）。
+///
+/// 超限 ⇒ 断开这条桥。理由见读线程里的注释：服务器写出一行**没有换行**的垃圾时，
+/// `lines()` 会一直往缓冲区里攒，直到把内存吃完。8 MiB 足够容纳任何正常的
+/// `tools/list` / `resources/read` 响应（本侧另有 `MAX_DIAGNOSE_BYTES` 级别的读侧封顶）。
+const MCP_MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+/// stdio 桥一次连接里最多接受多少条消息（CMD-028 P2）。
+///
+/// 疯狂刷屏的服务器会让那条 mpsc 无限增长（主线程按 id 取，取不过来就积压）。
+/// 100 万条是个宽松上限：正常会话远到不了，而它能保证坏服务器不会吃光内存。
+const MCP_MAX_LINES: usize = 1_000_000;
 /// 宿主那条 stdio 桥在 sampling 审批卡上显示的名字（它不是用户配的外部服务器）。
 const SAMPLING_HOST_LABEL: &str = "Lunac";
 
@@ -248,7 +259,7 @@ pub fn load_config() -> Vec<ServerConfig> {
         // 文件不在 = 没配（正常状态，出厂就没有这个文件）
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(e) => {
-            eprintln!(
+            elog!(
                 "[agent] MCP 配置读不出（{}）：{e} —— 本轮只有宿主那条桥",
                 path.display()
             );
@@ -257,7 +268,7 @@ pub fn load_config() -> Vec<ServerConfig> {
     };
     let (servers, warnings) = parse_config(&text);
     for w in &warnings {
-        eprintln!("[agent] MCP 配置：{w}");
+        elog!("[agent] MCP 配置：{w}");
     }
     servers
 }
@@ -452,13 +463,13 @@ pub fn load_project_config(cwd: &Path) -> ProjectServers {
         // 文件不在 = 这个项目没配（绝大多数项目都是这个状态）
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ProjectServers::default(),
         Err(e) => {
-            eprintln!("[agent] 项目 MCP 配置读不出（{}）：{e}", path.display());
+            elog!("[agent] 项目 MCP 配置读不出（{}）：{e}", path.display());
             return ProjectServers::default();
         }
     };
     let (servers, warnings) = parse_project_config(&text);
     for w in &warnings {
-        eprintln!("[agent] 项目 MCP 配置：{w}");
+        elog!("[agent] 项目 MCP 配置：{w}");
     }
     servers
 }
@@ -658,7 +669,7 @@ impl TrustStore {
     pub fn is_trusted(&self, project: &str, fingerprint: &str) -> bool {
         self.map
             .get(project)
-            .map_or(false, |v| v.iter().any(|x| x == fingerprint))
+            .is_some_and(|v| v.iter().any(|x| x == fingerprint))
     }
 
     /// 记入并落盘。已存在的不重复追加。
@@ -706,7 +717,7 @@ fn acquire_oauth(cfg: &ServerConfig) -> Result<OAuthState, String> {
             let t = mcp_oauth::authorize(&cfg.url, mcp_oauth::INTERACTIVE_TIMEOUT)?;
             if let Err(e) = mcp_oauth::store(&path, &key, &t) {
                 // 存不下只是「下次启动要重新授权」，不因为这个把服务器整台丢掉
-                eprintln!("[agent] MCP OAuth：{} 的令牌写不进 {path:?}（{e}）—— 本次会话可用", cfg.name);
+                elog!("[agent] MCP OAuth：{} 的令牌写不进 {path:?}（{e}）—— 本次会话可用", cfg.name);
             }
             t
         }
@@ -721,6 +732,9 @@ enum Kind {
         child: Child,
         stdin: ChildStdin,
         rx: Receiver<Value>,
+        /// 进程树句柄（CMD-028 P2）：`npx …` 底下是 `node` 孙进程，`Drop` 时一并收掉。
+        #[allow(dead_code)]
+        tree: crate::process_tree::ProcessTree,
     },
     Http(HttpTransport),
 }
@@ -769,7 +783,7 @@ impl OAuthState {
         let fresh = mcp_oauth::refresh(&self.tokens)?;
         if let Err(e) = mcp_oauth::store(&self.path, &self.key, &fresh) {
             // 写盘失败不该让这一次调用黄掉，但这台服务器下次启动会再走一遍浏览器授权
-            eprintln!("[agent] MCP OAuth：刷新后的令牌写不进去（{e}）—— 本次会话仍然可用");
+            elog!("[agent] MCP OAuth：刷新后的令牌写不进去（{e}）—— 本次会话仍然可用");
         }
         self.tokens = fresh;
         Ok(())
@@ -907,10 +921,11 @@ struct ReverseChannel {
 
 /// 起反向通道的两条常驻线程，返回其句柄。
 ///
-/// ① **处理线程**：串行接服务端请求 → `answer_server_request`（内含采样钩子：高底线审批卡
-///    + 成本护栏）→ 另发一次 POST 回 JSON-RPC response。**审批卡等用户的时间在这里**，与任何
-///    一次 `tools/call` 无关（这是「180s 边界」的解法）。
-/// ② **流线程**：常驻读客户端 GET 独立 SSE 流（`stream_loop`），把服务端请求转给①。
+/// 处理线程（串行）：接服务端请求 → `answer_server_request`（内含采样钩子：高底线审批卡 +
+/// 成本护栏）→ 另发一次 POST 回 JSON-RPC response。**审批卡等用户的时间在这里**，与任何
+/// 一次 `tools/call` 无关（这是「180s 边界」的解法）。
+///
+/// 流线程（常驻）：读客户端 GET 独立 SSE 流（`stream_loop`），把服务端请求转给处理线程。
 fn start_reverse_channel(
     channel: Arc<HttpChannel>,
     handler: SamplingHandler,
@@ -935,7 +950,7 @@ fn start_reverse_channel(
                 &mut sampling,
             );
             if let Err(e) = worker_ch.post_start(&reply, None) {
-                eprintln!("[agent] MCP {worker_name}：回服务端请求失败（{e}）");
+                elog!("[agent] MCP {worker_name}：回服务端请求失败（{e}）");
             }
         }
     });
@@ -1171,6 +1186,8 @@ impl Bridge {
     ///
     /// `label` 只用于错误信息（宿主桥给 exe 路径，普通服务器给服务器名 —— 用户要能一眼
     /// 看出是哪一台没连上）。`lunac` 决定握手里声明的能力与我们发的自定义方法，见字段注释。
+    // 入参都是连接参数的一部分，拆 struct 只会把调用点变长。
+    #[allow(clippy::too_many_arguments)]
     fn connect_stdio_cmd(
         mut cmd: Command,
         label: &str,
@@ -1194,13 +1211,45 @@ impl Bridge {
         let mut child = cmd.spawn().map_err(|e| format!("spawn {label}: {e}"))?;
         let stdin = child.stdin.take().ok_or("MCP stdin 不可用")?;
         let stdout = child.stdout.take().ok_or("MCP stdout 不可用")?;
+        // CMD-028 P2：MCP 服务器进程同样要挂进进程树 —— `npx @modelcontextprotocol/…`
+        // 这类启动方式底下是一个 `node` 孙进程，只关管道不会让它退出（它继续等待、
+        // 继续占内存，直到用户自己清理）。`Bridge` 持有 `ProcessTree`，其 `Drop`
+        // （关 job 句柄 / taskkill）就发生在断言「桥已断开」的那一刻。
+        let tree = crate::process_tree::ProcessTree::attach(&child);
 
         // 读线程：stdout 每行一条 JSON-RPC 消息 → mpsc，主线程按 id 取用
         let (tx, rx) = mpsc::channel::<Value>();
         thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                let Ok(line) = line else { break };
+            let mut reader = BufReader::new(stdout);
+            // CMD-028 P2：单行长度与总行数双向封顶。
+            //   · 服务器写出一行**没有换行**的垃圾（死循环日志、二进制吐到 stdout）时
+            //     `lines()` 会一直往缓冲区里攒，直到把内存吃完 —— 这是那条路径的 OOM 面；
+            //   · 疯狂刷消息的服务器也会让这条 mpsc 无限增长（主线程按 id 取，取不过来就积压）。
+            // 超限即断开这条桥（比让整个 agent 被一个坏服务器拖死好），并在日志里说明原因。
+            let mut emitted = 0usize;
+            loop {
+                let mut buf = Vec::new();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) => break, // EOF
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+                if buf.len() > MCP_MAX_LINE_BYTES {
+                    elog!(
+                        "[agent] MCP 单行超过 {} 字节，断开这条桥（服务器可能把日志写到了 stdout）",
+                        MCP_MAX_LINE_BYTES
+                    );
+                    break;
+                }
+                emitted += 1;
+                if emitted > MCP_MAX_LINES {
+                    elog!(
+                        "[agent] MCP 消息超过 {} 条，断开这条桥（服务器在刷屏）",
+                        MCP_MAX_LINES
+                    );
+                    break;
+                }
+                let line = String::from_utf8_lossy(&buf);
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -1211,13 +1260,13 @@ impl Bridge {
                             break;
                         }
                     }
-                    Err(e) => eprintln!("[agent] MCP 非 JSON 输出（已忽略）: {e}"),
+                    Err(e) => elog!("[agent] MCP 非 JSON 输出（已忽略）: {e}"),
                 }
             }
         });
 
         let mut bridge = Bridge {
-            kind: Kind::Stdio { child, stdin, rx },
+            kind: Kind::Stdio { child, stdin, rx, tree },
             next_id: 0,
             names: HashMap::new(),
             defs: Vec::new(),
@@ -1455,6 +1504,33 @@ impl Bridge {
         self.result_text(&res)
     }
 
+    /// 插件存储（CMD-052B）—— `PluginStorage` 的后端，转发到宿主的 `lunac/plugin_storage`。
+    ///
+    /// **参数原样透传**（`action` / `plugin_id` / `key` / `value`）：白名单、配额、原子写
+    /// 全在宿主 `plugin_kv` 一侧，agent 侧再抄一份只会漂移。
+    pub fn plugin_storage(&mut self, params: &Value) -> Result<String, String> {
+        let res = self.request("lunac/plugin_storage", params.clone(), CALL_TIMEOUT)?;
+        self.result_text(&res)
+    }
+
+    /// 插件工具链（CMD-052B）—— `PluginToolchain` 的后端，转发到 `lunac/plugin_toolchain`。
+    ///
+    /// 授权判据 / 进程组 / 审计都在宿主（`plugin_toolchain.rs`）：这里只是一段通道。
+    pub fn plugin_toolchain(&mut self, params: &Value) -> Result<String, String> {
+        let res = self.request("lunac/plugin_toolchain", params.clone(), CALL_TIMEOUT)?;
+        self.result_text(&res)
+    }
+
+    /// 桌宠模型数据（CMD-061）—— `PetModelConfig` 的后端，转发到宿主的
+    /// `lunac/pet_model_data`。
+    ///
+    /// 「当前模型目录」只有宿主知道（配置在 `<exe 根>/plugin-data/pet/`），agent 侧连
+    /// 路径都算不出来，所以这条路**必须**过桥，不像 `PetControl` 那样只在前端生效。
+    pub fn pet_model_data(&mut self, params: Value) -> Result<String, String> {
+        let res = self.request("lunac/pet_model_data", params, CALL_TIMEOUT)?;
+        self.result_text(&res)
+    }
+
     /// 列出 MCP resources（A3）—— `ListMcpResourcesTool` 的后端。
     ///
     /// 规范回包是 `{resources:[{uri,name,mimeType}]}`，**与 `tools/call` 的 `content`
@@ -1614,7 +1690,7 @@ impl Bridge {
             let name = unique_name(&used, raw);
             // 黑名单按原名或带前缀名任一命中即不接入
             if disallowed.iter().any(|d| d == raw || d == &name) {
-                eprintln!("[agent] MCP 工具 {name} 已被 --disallowedTools 禁用");
+                elog!("[agent] MCP 工具 {name} 已被 --disallowedTools 禁用");
                 continue;
             }
             used.push(name.clone());
@@ -1633,7 +1709,7 @@ impl Bridge {
             ));
         }
         if list.len() > MAX_TOOLS_PER_SERVER {
-            eprintln!(
+            elog!(
                 "[agent] MCP 服务器给了 {} 个工具，只接入前 {MAX_TOOLS_PER_SERVER} 个",
                 list.len()
             );
@@ -1655,7 +1731,7 @@ impl Bridge {
         if matches!(self.kind, Kind::Http(_)) {
             return self.request_http(method, id, &body, timeout);
         }
-        let Kind::Stdio { child, stdin, rx } = &mut self.kind else {
+        let Kind::Stdio { child, stdin, rx, .. } = &mut self.kind else {
             unreachable!("上面已判过 Http")
         };
         write_line(stdin, &body)?;
@@ -1716,7 +1792,7 @@ impl Bridge {
         let Some(rc) = &h.reverse else {
             // 没装反向通道（未声明 sampling / 开流那一组没起来）时理论上收不到服务端请求；
             // 真收到就记一行（不静默吞掉），但不阻塞本路径。
-            eprintln!("[agent] MCP：收到服务端请求 {method} 但没有反向通道，已忽略");
+            elog!("[agent] MCP：收到服务端请求 {method} 但没有反向通道，已忽略");
             return;
         };
         let _ = rc.tx.send(ReverseJob {
@@ -1858,8 +1934,12 @@ impl Drop for Bridge {
         match &mut self.kind {
             // stdio 那条是子进程，退出时一并收掉
             Kind::Stdio { child, .. } => {
+                // `tree` 的 `Drop` 先按整棵树收（`npx` 底下的 `node` 孙进程）。
+                // 字段声明顺序保证 `tree` 在 `child` 之后 drop —— 但这里要的是**先**收树，
+                // 所以显式调一次 `kill_all()`，随后 `child.kill()` 是兜底。
                 let _ = child.kill();
                 let _ = child.wait();
+                // 注意：`tree` 仍在结构体里，它的 `Drop` 会再收一次（幂等：job 已空 / pid 已退）。
             }
             // HTTP 反向通道：置 stop ⇒ 流线程不再重连、退避 sleep 尽快醒；处理线程因 tx
             // 随本结构体一起被 drop 而退出。**正在阻塞的 GET 读**由进程退出收尾（reqwest
@@ -2036,13 +2116,13 @@ fn parse_sse(text: &str) -> Option<Value> {
     let mut dec = SseDecoder::new();
     for line in text.lines() {
         if let Some(v) = dec.feed_line(line) {
-            if v.get("id").map_or(false, |i| !i.is_null()) {
+            if v.get("id").is_some_and(|i| !i.is_null()) {
                 return Some(v);
             }
         }
     }
     dec.finish()
-        .filter(|v| v.get("id").map_or(false, |i| !i.is_null()))
+        .filter(|v| v.get("id").is_some_and(|i| !i.is_null()))
 }
 
 /// 把累积的 `data:` 行拼成一份负载并解析成 JSON（空 / 非法 = `None`）。
@@ -2089,7 +2169,7 @@ impl McpSet {
                     taken.extend(b.names.keys().cloned());
                     bridges.push(b);
                 }
-                Err(e) => eprintln!("[agent] MCP 桥未接通（继续用内置工具）: {e}"),
+                Err(e) => elog!("[agent] MCP 桥未接通（继续用内置工具）: {e}"),
             }
         }
         for cfg in servers {
@@ -2097,14 +2177,14 @@ impl McpSet {
             match Bridge::connect_http(cfg, disallowed, &taken, s) {
                 Ok(b) => {
                     taken.extend(b.names.keys().cloned());
-                    eprintln!(
+                    elog!(
                         "[agent] MCP 远端服务器 {} 已接通（工具 {} 个）",
                         cfg.name,
                         b.defs().len()
                     );
                     bridges.push(b);
                 }
-                Err(e) => eprintln!("[agent] MCP 远端服务器 {e} 未接通（跳过）"),
+                Err(e) => elog!("[agent] MCP 远端服务器 {e} 未接通（跳过）"),
             }
         }
         McpSet { bridges }
@@ -2141,7 +2221,7 @@ impl McpSet {
             match Bridge::connect_stdio_server(cfg, disallowed, &taken, s) {
                 Ok(b) => {
                     taken.extend(b.names.keys().cloned());
-                    eprintln!(
+                    elog!(
                         "[agent] 项目 MCP（stdio）{} 已接通（工具 {} 个）",
                         cfg.name,
                         b.defs().len()
@@ -2149,7 +2229,7 @@ impl McpSet {
                     added.extend(b.defs().iter().cloned());
                     self.bridges.push(b);
                 }
-                Err(e) => eprintln!("[agent] 项目 MCP（stdio）{e} 未接通（跳过）"),
+                Err(e) => elog!("[agent] 项目 MCP（stdio）{e} 未接通（跳过）"),
             }
         }
         for cfg in &servers.http {
@@ -2157,7 +2237,7 @@ impl McpSet {
             match Bridge::connect_http(cfg, disallowed, &taken, s) {
                 Ok(b) => {
                     taken.extend(b.names.keys().cloned());
-                    eprintln!(
+                    elog!(
                         "[agent] 项目 MCP（http）{} 已接通（工具 {} 个）",
                         cfg.name,
                         b.defs().len()
@@ -2165,7 +2245,7 @@ impl McpSet {
                     added.extend(b.defs().iter().cloned());
                     self.bridges.push(b);
                 }
-                Err(e) => eprintln!("[agent] 项目 MCP（http）{e} 未接通（跳过）"),
+                Err(e) => elog!("[agent] 项目 MCP（http）{e} 未接通（跳过）"),
             }
         }
         added
@@ -2239,6 +2319,21 @@ impl McpSet {
         self.lunac()?.resource_hub_install(source, force)
     }
 
+    /// 插件存储（CMD-052B）：`lunac/*` 自定义方法只在宿主那条桥上。
+    pub fn plugin_storage(&mut self, params: &Value) -> Result<String, String> {
+        self.lunac()?.plugin_storage(params)
+    }
+
+    /// 插件工具链（CMD-052B）：同 [`McpSet::plugin_storage`]，只在宿主桥上。
+    pub fn plugin_toolchain(&mut self, params: &Value) -> Result<String, String> {
+        self.lunac()?.plugin_toolchain(params)
+    }
+
+    /// 桌宠模型数据（CMD-061）：同 [`McpSet::plugin_storage`]，只在宿主桥上。
+    pub fn pet_model_data(&mut self, params: Value) -> Result<String, String> {
+        self.lunac()?.pet_model_data(params)
+    }
+
     /// resources 读侧走**宿主那条桥**：用户工具定义（`tools\*.json`）在那边，
     /// 远端服务器的 resources 今天不列给模型（`ReadMcpResourceTool` 是围绕
     /// 「用户自己的工具清单」设计的）。
@@ -2281,7 +2376,7 @@ fn unique_name(taken: &[String], raw: &str) -> String {
         n += 1;
     }
     if cleaned != raw {
-        eprintln!("[agent] MCP 工具名 {raw} → {name}（含非法字符或超长）");
+        elog!("[agent] MCP 工具名 {raw} → {name}（含非法字符或超长）");
     }
     name
 }

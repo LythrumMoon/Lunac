@@ -133,6 +133,12 @@ windows = { version = "0.61", features = [
     # 路由规则 `PROCESS-NAME`（2026-11-15，`native_proxy/process.rs`）：
     # `GetExtendedTcpTable` 在 IpHelper 里，`QueryFullProcessImageNameW` 在 Threading 里（已开）。
     "Win32_NetworkManagement_IpHelper",
+    # Windows TUN 模式（2026-11-24，`native_proxy/tun_win.rs`）：`GetBestRoute2` /
+    # `CreateIpForwardEntry2` 的行结构里带 `SOCKADDR_INET`（WinSock）、
+    # `NET_LUID_LH`（Ndis）；`IP_UNICAST_IF` 与 `setsockopt` 也在 WinSock。
+    # 只加这两个 feature，不引入任何新 crate。
+    "Win32_Networking_WinSock",
+    "Win32_NetworkManagement_Ndis",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     # 调音的**实时硬件测量**（2026-11-15，`tuning_probe.rs`）：WASAPI 回环采集
@@ -144,6 +150,26 @@ windows = { version = "0.61", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+    # 桌宠「语音输入」（2026-11-23，`pet_asr.rs`）：Windows 内置离线语音识别；
+    # `Win32_System_WinRT` 只是初始化 MTA 套间（RoInitialize）。
+    "Media_SpeechRecognition",
+    "Win32_System_WinRT",
+    # OCR（CMD-111，`ocr.rs`）：改用系统自带的 `Windows.Media.Ocr`，
+    # 不再依赖 300MB 的 PaddleOCR-json 外部引擎。只加 feature，不引入新 crate。
+    #   · Foundation / Foundation_Collections：`IAsyncOperation::get()` 与
+    #     `OcrResult::Lines()`（IVectorView<OcrLine>）；
+    #   · Globalization：`Language::CreateLanguage("zh-Hans-CN")`；
+    #   · Graphics_Imaging：`BitmapDecoder::CreateAsync`；
+    #   · Media_Ocr：`OcrEngine` / `OcrResult` / `OcrLine`；
+    #   · Storage / Storage_Streams：`StorageFile::GetFileFromPathAsync` 与
+    #     `OpenAsync(FileAccessMode::Read)` 得到的 `IRandomAccessStream`。
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage",
+    "Storage_Streams",
 ] }
 
 # 本地音乐媒体库（2026-11-12，music.rs）：标签 / 时长 / 内嵌封面。
@@ -162,5 +188,9 @@ encoding_rs = "0.8"
 # 与 v1 的播放状态机同口径。**刻意只进宿主**：WebView 放不出声音。
 rodio = "0.22.2"
 
-# 架构改造期**不做 release 构建**（docs/flutter-migration.md §六）：
-# 这里故意不提供 release 相关配置，构建入口是 rust/build.ps1（debug）。
+# Release 构建（2026-11-26，CMD-025 P0-13）：runners 的 Release / Profile 都走
+# `cargo build --release`（见 rust/build.ps1），所以这里必须显式给出 release 口径。
+# `strip = "none"` 与 core-agent 同一条 Defence hygiene 结论（core-agent\Cargo.toml:62-67）：
+# 带符号的产物不会被 Defender 当成可疑的无符号可执行文件隔离。
+[profile.release]
+strip = "none"

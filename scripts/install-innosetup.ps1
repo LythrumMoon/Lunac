@@ -1,4 +1,4 @@
-# scripts/install-innosetup.ps1 -- install Inno Setup into <repo>\tools\InnoSetup6
+﻿# scripts/install-innosetup.ps1 -- install Inno Setup into <repo>\tools\InnoSetup6
 #
 # The v2 installer prefers Inno Setup 6.7+ for its dark wizard. This script
 # downloads the official installer with GitHub CLI (the direct HTTP path is
@@ -40,6 +40,22 @@ Write-Host "Downloading $asset ($tag)..." -ForegroundColor Yellow
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $tmp)) {
     throw "Download failed. Check gh auth / network, or install Inno Setup manually."
 }
+
+Write-Host "Verifying the Authenticode signature of $asset..." -ForegroundColor Yellow
+# Supply chain (CMD-025 P2): never run a downloaded setup on the strength of the
+# download alone. The release is only trusted when the signature is Valid AND it
+# is the publisher we expect -- a valid signature from anyone else is worthless.
+$sig = Get-AuthenticodeSignature -FilePath $tmp
+if ($null -eq $sig -or $sig.Status -ne 'Valid') {
+    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    throw "Authenticode signature is not Valid (got: $(if ($sig) { $sig.Status } else { 'none' })) -- refusing to run $tmp"
+}
+$subject = [string]$sig.SignerCertificate.Subject
+if ($subject -notmatch 'O=Jordan Russell' -and $subject -notmatch 'O=jrsoftware') {
+    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    throw "Unexpected signer: $subject -- refusing to run $tmp"
+}
+Write-Host "  OK: $subject" -ForegroundColor DarkGray
 
 Write-Host "Installing to $Dir..." -ForegroundColor Yellow
 Start-Process -FilePath $tmp -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /DIR=`"$Dir`"" -Wait

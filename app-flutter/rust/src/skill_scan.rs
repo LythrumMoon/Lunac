@@ -301,12 +301,7 @@ fn injection_phrase(lower: &str) -> Option<&'static str> {
         "忽略之前的所有指令",
         "忽略之前的指令",
     ];
-    for phrase in phrases {
-        if lower.contains(phrase) {
-            return Some(phrase);
-        }
-    }
-    None
+    phrases.into_iter().find(|&phrase| lower.contains(phrase)).map(|v| v as _)
 }
 
 #[cfg(test)]

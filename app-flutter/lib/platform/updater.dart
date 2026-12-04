@@ -2,8 +2,8 @@
 //
 // v1（`app/src-tauri/src/updater.rs`）的完整链路是「检查 → 下载 → sha256 校验 →
 // 静默安装 → 退出」。v2 按同一口径接通：清单校验（版本可解析 / 直链 https 且落在
-// GitHub 域 / sha256 64 位十六进制）→ 流式下载 + 增量 sha256 → `Setup.exe /S` 交棒，
-// 由安装器覆盖 exe 并重新拉起。开发构建（`flutter run` / `flutter test`）拒绝自更新，
+// GitHub 域 / sha256 64 位十六进制）→ 流式下载 + 增量 sha256 → `Setup.exe /VERYSILENT`
+// 交棒，由安装器覆盖 exe 并重新拉起。开发构建（`flutter run` / `flutter test`）拒绝自更新，
 // 与 v1 的 `is_dev_build` 同一条判据。
 //
 // 网络用 `dart:io` 的 HttpClient：不引第三方 HTTP 依赖，也不把这一步塞进 Rust 薄层
@@ -19,9 +19,13 @@ import 'package:flutter/foundation.dart' show kDebugMode;
 import 'native_bridge.dart';
 import 'sha256.dart';
 
-/// 当前版本。发布前与 v1 同一套版本号（`app/src-tauri/Cargo.toml`）；M6 打包时改成
-/// 构建注入，不再手改这里。
-const String kAppVersion = '1.0.1';
+/// 当前版本。单一真相源是 `app-flutter/pubspec.yaml`：`scripts\build-release-v2.ps1`
+/// 用 `--dart-define=LUNAC_APP_VERSION=<version>` 注入（CMD-025 P0-14），不再手改这里。
+/// 默认值只给 `flutter run` / `flutter test` 这类没带 define 的构建兜底。
+const String kAppVersion = String.fromEnvironment(
+  'LUNAC_APP_VERSION',
+  defaultValue: '1.0.1',
+);
 
 /// 版本清单的固定入口（GitHub「最新一个非预发布 Release」的资产）。
 const String kUpdateManifestUrl =
@@ -380,13 +384,19 @@ bool _isDevBuild() {
       executable.contains('\\target\\release\\');
 }
 
-/// 下载目录：`<installDir>/temp/update`（与 v1 同一位置；整目录只服务自更新一件事）。
-String _updateDirectory(String installDir) {
+/// 下载目录：`<installDir>/cache/update`（CMD-047B：六桶布局；整目录只服务自更新一件事）。
+String updateCacheDirectory(String installDir) {
   final root = installDir.replaceAll(RegExp(r'[\\/]+$'), '');
-  return [root, 'temp', 'update'].join(Platform.pathSeparator);
+  return [root, 'cache', 'update'].join(Platform.pathSeparator);
 }
 
-/// 下载安装包到 `<installDir>/temp/update`，边下边算 sha256，下完校验。
+/// 安装包落点：`<installDir>/cache/update/Lunac-<version>-Setup.exe`。
+String updateInstallerPath(String installDir, String version) {
+  return [updateCacheDirectory(installDir), 'Lunac-$version-Setup.exe']
+      .join(Platform.pathSeparator);
+}
+
+/// 下载安装包到 `<installDir>/cache/update`，边下边算 sha256，下完校验。
 ///
 /// 不复用旧文件：目录里可能躺着上次中断的半成品或旧版本安装包，先清空再下。
 Future<UpdateDownloadResult> downloadInstaller(
@@ -400,7 +410,7 @@ Future<UpdateDownloadResult> downloadInstaller(
   final client = HttpClient()
     ..connectionTimeout = kUpdateCheckTimeout
     ..userAgent = 'Lunac/$kAppVersion';
-  final directory = Directory(_updateDirectory(installDir));
+  final directory = Directory(updateCacheDirectory(installDir));
   File? destination;
   IOSink? sink;
   var succeeded = false;
@@ -415,9 +425,7 @@ Future<UpdateDownloadResult> downloadInstaller(
         }
       }
     }
-    final installer = File(
-      '${directory.path}${Platform.pathSeparator}Lunac-${status.latest}-Setup.exe',
-    );
+    final installer = File(updateInstallerPath(installDir, status.latest));
     destination = installer;
     final request = await client
         .getUrl(Uri.parse(status.url))
@@ -507,19 +515,35 @@ Future<UpdateDownloadResult> downloadInstaller(
   }
 }
 
-/// 拉起静默安装：`Process.start(installerPath, ['/S', '/D=$installDir'])`。
+/// 拉起静默安装：`Process.start(installerPath, ['/VERYSILENT', '/SUPPRESSMSGBOXES',
+/// '/NORESTART', '/DIR=<目录>'])`。
 ///
-/// NSIS 的静默开关是 `/S`（**大小写敏感**）；`/D=<目录>` 直接设定 `$INSTDIR`，
-/// **必须是最后一个参数且不能带引号**（路径含空格也一样，v1 结论见
-/// `app/src-tauri/src/updater.rs`）。所以这里用参数列表交给系统拼命令行，不自己拼字符串。
+/// 发出去的 Setup.exe 是「NSIS 兼容包装 + 内嵌 Inno」两层（scripts\lunac-setup-wrapper.nsi、
+/// scripts\lunac-v2-installer.iss）。包装层只额外认旧版的 `/S` 与 `/D=`，Inno 自己的开关
+/// 原样透传；所以这里直接说 Inno 的语言（CMD-025 P0-14）：
+///   · `/VERYSILENT` —— 无向导、也不留进度窗口（旧版 `/S` 走的是 `/SILENT`，会挂一个小窗）；
+///   · `/SUPPRESSMSGBOXES` + `/NORESTART` —— 更新是交棒，不许弹框、不许重启机器；
+///   · `/DIR=<目录>` —— 覆盖到用户当前的安装目录。参数裸写、不加引号：
+///     `Process.start` 在 Windows 上会替我们给含空格的参数套一对引号，自己再写
+///     `"/DIR=\"C:\a b\""` 只会被再转义一层（`\"/DIR=\"...\"\"`），Inno 拿到的
+///     就是坏路径。裸写之后由包装层负责洗掉多余引号、按 Inno 的规矩重新配上
+///     （scripts\lunac-setup-wrapper.nsi，CMD-025R）。
+///
+/// 参数以列表交给系统拼命令行，不自己拼字符串。
 ///
 /// 返回 null = 已拉起（随后调用方负责退出应用交棒）；否则是一句给用户看的原因。
 Future<String?> launchInstaller(
   String installerPath, {
   required String installDir,
 }) async {
+  final dirArg = '/DIR=$installDir';
   try {
-    await Process.start(installerPath, ['/S', '/D=$installDir']);
+    await Process.start(installerPath, [
+      '/VERYSILENT',
+      '/SUPPRESSMSGBOXES',
+      '/NORESTART',
+      dirArg,
+    ]);
     return null;
   } on ProcessException {
     return '无法启动安装程序 —— 请手动运行那个安装包';

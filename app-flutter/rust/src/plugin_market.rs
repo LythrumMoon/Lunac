@@ -1,6 +1,7 @@
-//! 插件市场（v2）：拉远端索引 / 下载 https zip / sha256 / 解压到 `<exe 根>/Modules/<id>` / 卸载。
+//! 插件市场（v2）：拉远端索引 / 下载 https zip / sha256 / 解压到 `<exe 根>/extensions/market/<id>` / 卸载。
 //!
-//! 落点与 v1 **完全一致**（`<exe 根>/Modules/<id>/`），所以两代应用看到的是同一份已装插件。
+//! 落点由 `paths::plugins_dir` 统一给出（CMD-091：`extensions/market/`）；v1 的 `Modules/`
+//! 只作为只读回退。
 //! 校验判据也照搬 v1 `app/src-tauri/src/plugin_market.rs`（这里只保留市场本身需要的那部分）：
 //!   · 只收 https，且拒绝 loopback / 内网字面量 —— 请求由宿主代发，不能变成绕过 CSP 的旁路；
 //!   · 压缩包（32MB）与解压后总量（192MB）都有上限（zip bomb）；
@@ -84,6 +85,57 @@ pub struct PluginIndexEntry {
     /// 插件 zip 的 sha256（64 位十六进制，大小写不敏感）。空 = 迁移期不校验。
     #[serde(default)]
     pub sha256: String,
+    /// 作者声明的备用下载地址（国内直连镜像）。按顺序在 `url` 之后尝试。
+    #[serde(default)]
+    pub mirrors: Vec<String>,
+    /// 清单 ABI（`2` = v2 全架构）。索引里可提前声明，包自己的清单为准。
+    #[serde(default)]
+    pub abi: Option<u32>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    #[serde(default)]
+    pub min_host_version: Option<String>,
+}
+
+/// `abi: 2` 的界面声明：一个插件怎么「开窗」。
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UiSpec {
+    /// `webview-local` / `webview-url` / `native-window` / `none`（空 = none）。
+    #[serde(default)]
+    pub mode: String,
+    /// `webview-local`：插件目录内的入口 html。
+    #[serde(default)]
+    pub entry: String,
+    /// `webview-url`：回环地址模板，支持 `${PORT}`。
+    #[serde(default)]
+    pub url: String,
+    /// `native-window`：可执行文件（插件目录内相对路径）。
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub title: String,
+}
+
+/// `ai` 段：插件把自己的技能 / 工具声明交给宿主（路径都相对插件目录）。
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct PluginAiSpec {
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub tools: Vec<String>,
 }
 
 /// 包内清单（字段与 v1 对齐；v2 只用得到这些）。
@@ -124,6 +176,27 @@ pub struct PluginManifest {
     /// 授权后才运行，且 `build` **永不自动运行**。卸载插件 = 删目录 ⇒ `.toolchain\` 一起回收。
     #[serde(default)]
     pub dev: Option<DevSpec>,
+    /// 清单 ABI：缺省 `1`（老清单），v2 写 `2`。`abi >= 2` 时不再要求 `.js` 入口。
+    #[serde(default)]
+    pub abi: Option<u32>,
+    /// `webview` / `sidecar` / `hybrid` / `native-gui` / `asset-pack` / `extension-pack`。
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    #[serde(default, rename = "minHostVersion")]
+    pub min_host_version: Option<String>,
+    /// 备用下载地址（同索引条目）。
+    #[serde(default)]
+    pub mirrors: Vec<String>,
+    /// 开窗方式（v2）。
+    #[serde(default)]
+    pub ui: Option<UiSpec>,
+    /// 插件自带的 AI 技能 / 工具声明（v2）。
+    #[serde(default)]
+    pub ai: Option<PluginAiSpec>,
 }
 
 /// `dev` 段（轨道 H）：插件声明「编译 / 打包自己需要什么」。
@@ -165,6 +238,9 @@ pub struct ToolchainProfile {
     /// 装完后加进构建 `PATH` 的目录（相对插件目录，**也必须在 `.toolchain\` 下**）。
     #[serde(default)]
     pub bin_dir: String,
+    /// 备用下载地址（国内直连镜像）。走镜像必须过 sha256（见 `candidate_urls`）。
+    #[serde(default)]
+    pub mirrors: Vec<String>,
 }
 
 /// 构建声明：`command` 是**包内相对路径**或**白名单裸命令**；参数不经 shell。
@@ -336,6 +412,9 @@ pub struct PluginDependency {
     pub dest: String,
     #[serde(default)]
     pub sha256: String,
+    /// 备用下载地址（国内直连镜像）。
+    #[serde(default)]
+    pub mirrors: Vec<String>,
 }
 
 impl PluginDependency {
@@ -376,30 +455,50 @@ pub struct InstalledPlugin {
     pub has_sidecar: bool,
     /// sidecar 摘要；没声明时为 null。
     pub sidecar: Option<SidecarSummary>,
+    /// 清单的 ABI（缺省 1）。
+    pub abi: u32,
+    /// 架构类型（`webview` / `sidecar` / …）；老清单为空串。
+    pub kind: String,
+    /// 开窗方式（`webview-local` / `webview-url` / `native-window` / `none`）。
+    pub ui_mode: String,
+    pub category: String,
+    pub platforms: Vec<String>,
+    /// 关键词（启动器搜索要用）。
+    pub keywords: Vec<String>,
+    /// 用户是否启用（`config/plugins/state.json`）。
+    pub enabled: bool,
 }
 
 // ── 路径与 id ────────────────────────────────────────────────────
 
-/// 插件根目录：`<exe 根>/Modules`（与 v1 同名同位置）。
+/// 插件根目录：`<exe 根>/plugins`（CMD-047A 插件安装桶）。
 pub fn plugins_dir(root: &Path) -> PathBuf {
-    root.join("Modules")
+    crate::paths::plugins_dir(root)
 }
 
 /// id 合法性 —— 它直接当目录名用，所以只允许安全字符。
+///
+/// 与 `plugin_kv::check_id` **同一套判据**（小写、字符集、长度、点号）。
+/// 两处不一致的话，一个市场里合法的 id 会写不进自己的 kv（或反过来，意味着更宽的那处
+/// 成了路径穿越的缺口）。改这里必须同时改 `plugin_kv`；两处都有等价性单测
+/// （`plugin_id_rule_matches_plugin_kv`）。
 pub fn is_safe_id(id: &str) -> bool {
     let id = id.trim();
     if id.is_empty() || id.chars().count() > MAX_ID_CHARS {
         return false;
     }
+    // 以 `.` 开头的 id 会变成隐藏目录 / 看起来像相对路径片段；`..` 直接是穿越。
     if id.starts_with('.') || id.contains("..") {
         return false;
     }
+    // 全小写：Windows 的文件系统大小写不敏感，允许大写就会让 `Foo` / `foo` 撞同一个目录。
     id.chars()
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_' || c == '.')
 }
 
-/// 入口必须是相对路径、以 `.js` / `.mjs` 结尾、不含 `..`。
-pub fn validate_entry(entry: &str) -> Result<(), String> {
+/// 入口必须是相对路径；`abi 1` 还要求 `.js` / `.mjs`，`abi >= 2` 允许任意包内文件
+/// （html / exe / 纯资产都行，具体由 `ui.mode` 与 `kind` 决定）。
+pub fn validate_entry(entry: &str, abi: u32) -> Result<(), String> {
     let e = entry.trim().replace('\\', "/");
     if e.is_empty() {
         return Err("清单里的 entry 是空的".into());
@@ -407,8 +506,123 @@ pub fn validate_entry(entry: &str) -> Result<(), String> {
     if e.starts_with('/') || e.contains(':') || e.split('/').any(|seg| seg == "..") {
         return Err(format!("entry 必须是包内相对路径：{entry}"));
     }
-    if !(e.ends_with(".js") || e.ends_with(".mjs")) {
+    if abi < 2 && !(e.ends_with(".js") || e.ends_with(".mjs")) {
         return Err(format!("entry 必须是 .js / .mjs（ESM 模块）：{entry}"));
+    }
+    Ok(())
+}
+
+/// 清单的 ABI（缺省 1）。`abi` 只有 1 / 2 两个合法值，别的值按 1 处理（保守）。
+pub fn manifest_abi(m: &PluginManifest) -> u32 {
+    match m.abi.unwrap_or(1) {
+        v if v >= 2 => 2,
+        _ => 1,
+    }
+}
+
+/// 合法的插件架构类型（v2 六种 + 空串 = 老清单）。
+pub const PLUGIN_KINDS: [&str; 6] = [
+    "webview",
+    "sidecar",
+    "hybrid",
+    "native-gui",
+    "asset-pack",
+    "extension-pack",
+];
+
+/// `kind` 是否可「开窗」（启动器里点开就进得去）。
+pub fn is_launchable_kind(kind: &str) -> bool {
+    matches!(
+        kind.trim(),
+        "webview" | "hybrid" | "native-gui" | "sidecar"
+    )
+}
+
+/// 合法的 `ui.mode`。
+pub const UI_MODES: [&str; 4] = ["webview-local", "webview-url", "native-window", "none"];
+
+/// 开窗方式（缺省 `none`；声明了 sidecar http 的 `hybrid` 默认走回环 WebView）。
+pub fn ui_mode_of(m: &PluginManifest) -> String {
+    match &m.ui {
+        Some(ui) if !ui.mode.trim().is_empty() => ui.mode.trim().to_string(),
+        _ => "none".to_string(),
+    }
+}
+
+/// 校验 v2 段（`kind` / `platforms` / `ui` / `ai` / `mirrors`）。**能静态判定的一律拒绝整包**。
+fn validate_v2(m: &PluginManifest) -> Result<(), String> {
+    if let Some(abi) = m.abi {
+        if abi != 1 && abi != 2 {
+            return Err(format!("abi 只支持 1 / 2，收到：{abi}"));
+        }
+    }
+    let kind = m.kind.as_deref().unwrap_or("").trim();
+    if !kind.is_empty() && !PLUGIN_KINDS.contains(&kind) {
+        return Err(format!(
+            "kind 只支持 {}，收到：{kind}",
+            PLUGIN_KINDS.join(" / ")
+        ));
+    }
+    if m.platforms.len() > 8 {
+        return Err("platforms 过多".to_string());
+    }
+    for p in &m.platforms {
+        let p = p.trim();
+        if !matches!(p, "windows" | "macos" | "linux" | "any" | "web") {
+            return Err(format!("platforms 只支持 windows / macos / linux / any，收到：{p}"));
+        }
+    }
+    if let Some(ui) = &m.ui {
+        validate_ui(ui)?;
+    }
+    if let Some(ai) = &m.ai {
+        for rel in ai.skills.iter().chain(ai.tools.iter()) {
+            if dev_relative(rel).is_none() {
+                return Err(format!("ai 里声明的路径必须在插件目录内：{rel}"));
+            }
+        }
+        if ai.skills.len() > 64 || ai.tools.len() > 64 {
+            return Err("ai.skills / ai.tools 条数过多".to_string());
+        }
+    }
+    for url in &m.mirrors {
+        validate_public_https_url(url)?;
+    }
+    Ok(())
+}
+
+/// 校验 `ui` 段：mode 枚举 + 该 mode 必填项 + 路径不越界。
+fn validate_ui(ui: &UiSpec) -> Result<(), String> {
+    let mode = ui.mode.trim();
+    if !mode.is_empty() && !UI_MODES.contains(&mode) {
+        return Err(format!(
+            "ui.mode 只支持 {}，收到：{mode}",
+            UI_MODES.join(" / ")
+        ));
+    }
+    if mode == "webview-local" && dev_relative(&ui.entry).is_none() {
+        return Err("ui.entry 必须是插件目录内的相对路径".to_string());
+    }
+    if mode == "webview-url" {
+        let url = ui.url.trim();
+        if !(url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:"))
+            || !url.contains("${PORT}")
+        {
+            return Err(format!(
+                "ui.url 必须指向回环且包含 ${{PORT}}（收到 {url}）"
+            ));
+        }
+    }
+    if mode == "native-window" {
+        if dev_relative(&ui.command).is_none() {
+            return Err("ui.command 必须是插件目录内的相对路径".to_string());
+        }
+        if !ui.sha256.trim().is_empty() && !is_sha256_hex(&ui.sha256) {
+            return Err("ui.sha256 必须是 64 位十六进制".to_string());
+        }
+    }
+    if ui.args.len() > MAX_DEV_BUILD_ARGS {
+        return Err("ui.args 条数过多".to_string());
     }
     Ok(())
 }
@@ -440,29 +654,28 @@ pub fn safe_join(root: &Path, name: &str) -> Option<PathBuf> {
 /// 只允许公网 https：拒绝明文 http、IP 字面量、localhost / 内网后缀。
 pub fn validate_public_https_url(raw: &str) -> Result<(), String> {
     let url = raw.trim();
-    let Some(rest) = url.strip_prefix("https://") else {
+    let parsed = reqwest::Url::parse(url).map_err(|_| "https 地址格式不正确".to_string())?;
+    if parsed.scheme() != "https" {
         return Err("只允许 https 地址".into());
-    };
-    let authority = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .rsplit('@')
-        .next()
-        .unwrap_or("");
-    let host = if let Some(inner) = authority.strip_prefix('[') {
-        inner.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    let host = host.trim();
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "地址缺少主机名".to_string())?
+        .trim();
     if host.is_empty() {
         return Err("地址缺少主机名".into());
     }
-    if host.parse::<std::net::IpAddr>().is_ok() {
+    let ip_host = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    if ip_host.parse::<std::net::IpAddr>().is_ok() {
         return Err(format!("不允许 IP 字面量地址（含 loopback / 内网）：{host}"));
     }
+    // A terminal dot is DNS-equivalent (`localhost.` == `localhost`), so
+    // normalize it before checking reserved/local suffixes.
     let lower = host.to_ascii_lowercase();
+    let lower = lower.trim_end_matches('.');
     if lower == "localhost"
         || lower.ends_with(".localhost")
         || lower.ends_with(".internal")
@@ -476,6 +689,59 @@ pub fn validate_public_https_url(raw: &str) -> Result<(), String> {
 }
 
 // ── 校验 ─────────────────────────────────────────────────────────
+
+/// 包名合法性（CMD-023 P0-3）：`^(@[a-z0-9._-]+/)?[a-z0-9._-]+$`。
+///
+/// 包名会被当作 `npm install` 的**位置参数**传进去：`Command::arg` 不会给以
+/// `-` 开头的值加 `--` 保护，所以 `evil --registry=http://…` 这类值等于让插件
+/// 反过来指挥 npm。这里只放行 npm 官方命名规则里的字符，并把 `-` 开头的名字拒掉。
+pub fn is_safe_npm_package(name: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 214 || name.starts_with('-') {
+        return false;
+    }
+    let (scope, bare) = match name.strip_prefix('@') {
+        Some(rest) => match rest.split_once('/') {
+            Some((scope, bare)) => (Some(scope), bare),
+            None => return false,
+        },
+        None => (None, name),
+    };
+    if let Some(scope) = scope {
+        if !is_safe_npm_segment(scope, false) {
+            return false;
+        }
+    }
+    is_safe_npm_segment(bare, true)
+}
+
+/// 包名的一段（scope 或裸包名）：`[a-z0-9._-]` + 首字符规则。
+fn is_safe_npm_segment(segment: &str, reject_leading_dot_or_underscore: bool) -> bool {
+    if segment.is_empty() || segment.starts_with('-') {
+        return false;
+    }
+    if reject_leading_dot_or_underscore && (segment.starts_with('.') || segment.starts_with('_')) {
+        return false;
+    }
+    segment
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
+}
+
+/// 版本 / dist-tag 合法性（CMD-023 P0-3）：只允许 `[A-Za-z0-9._+-]`。
+///
+/// 于是 `file:../x`（冒号）、`foo & calc`（空格 + `&`）、`--eval`（前导 `-`）、
+/// `1.0.0; rm -rf /` 全部在这一步被拒 —— `version` 拼成 `pkg@version` 之后
+/// 同样是一个位置参数。
+pub fn is_safe_npm_version(version: &str) -> bool {
+    let version = version.trim();
+    if version.is_empty() || version.len() > 64 || version.starts_with('-') {
+        return false;
+    }
+    version
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+}
 
 /// 是不是一个合法的 sha256 十六进制串（64 位）。
 pub fn is_sha256_hex(s: &str) -> bool {
@@ -539,8 +805,21 @@ pub fn parse_index(text: &str) -> Result<Vec<PluginIndexEntry>, String> {
             eprintln!("[lunac-market] 索引里有一条 id 非法，已跳过：{}", e.id);
             continue;
         }
-        if !e.url.starts_with("https://") {
-            eprintln!("[lunac-market] 索引里的 {} 不是 https 地址，已跳过", e.id);
+        // Bug 17：索引地址与镜像都过 `validate_public_https_url`（不是只判前缀 ——
+        // `https://127.0.0.1/…` / `https://localhost./…` 都能骗过 `starts_with`）。
+        if let Err(reason) = validate_public_https_url(&e.url) {
+            eprintln!("[lunac-market] 索引里的 {} 地址不合法，已跳过：{reason}", e.id);
+            continue;
+        }
+        let mut bad_mirror = false;
+        for mirror in &e.mirrors {
+            if validate_public_https_url(mirror).is_err() {
+                eprintln!("[lunac-market] 索引里的 {} 有非法镜像地址，已跳过", e.id);
+                bad_mirror = true;
+                break;
+            }
+        }
+        if bad_mirror {
             continue;
         }
         if e.name.trim().is_empty() {
@@ -578,7 +857,7 @@ pub fn parse_manifest(text: &str) -> Result<PluginManifest, String> {
             m.id
         ));
     }
-    validate_entry(&m.entry)?;
+    validate_entry(&m.entry, manifest_abi(&m))?;
     if m.dependencies.len() > MAX_DEP_ENTRIES {
         return Err(format!(
             "依赖条目过多（{} 条，上限 {MAX_DEP_ENTRIES}）",
@@ -588,6 +867,7 @@ pub fn parse_manifest(text: &str) -> Result<PluginManifest, String> {
     for d in &m.dependencies {
         validate_dependency(d)?;
     }
+    validate_v2(&m)?;
     if m.permissions.len() > MAX_PERMISSIONS {
         return Err(format!(
             "声明的能力过多（{} 条，上限 {MAX_PERMISSIONS}）",
@@ -686,7 +966,8 @@ fn validate_dev(dev: &DevSpec) -> Result<(), String> {
 
 /// `dest` / `binDir` 必须在 `.toolchain\` 下（README 的硬约束）。
 ///
-/// 先过 `safe_join`（挡绝对路径 / `..` / 盘符），再要求**首段**是 `.toolchain`。
+/// 先过 `safe_join`（挡绝对路径 / `..` / 盘符），再要求路径是 `.toolchain` 的子路径；
+/// 不能把 `.toolchain` 本身当成落点，因为安装过程会在该目录内建立 staging 和下载文件。
 fn check_under_toolchain(path: &str, what: &str) -> Result<(), String> {
     let text = path.trim();
     if text.is_empty() {
@@ -697,8 +978,9 @@ fn check_under_toolchain(path: &str, what: &str) -> Result<(), String> {
     }
     let normalized = text.replace('\\', "/");
     let normalized = normalized.trim_start_matches("./");
-    let first = normalized.split('/').next().unwrap_or("");
-    if first != ".toolchain" {
+    let mut segments = normalized.split('/');
+    let first = segments.next().unwrap_or("");
+    if first != ".toolchain" || segments.next().is_none() {
         return Err(format!("{what} 必须在 .toolchain\\ 下：{text}"));
     }
     Ok(())
@@ -789,7 +1071,7 @@ fn validate_sidecar(spec: &SidecarSpec, permissions: &[String]) -> Result<(), St
             spec.allow_local_ports.len()
         ));
     }
-    if spec.allow_local_ports.iter().any(|x| *x == 0) {
+    if spec.allow_local_ports.contains(&0) {
         return Err("sidecar.allowLocalPorts 不得含 0".into());
     }
     Ok(())
@@ -836,8 +1118,26 @@ fn validate_dependency(d: &PluginDependency) -> Result<(), String> {
             return Err("依赖缺少 url".into());
         }
         validate_public_https_url(&d.url)?;
-    } else if d.package.trim().is_empty() && d.url.trim().is_empty() {
-        return Err("npm 依赖缺少包名".into());
+    } else {
+        // P0-3：包名 / 版本会被当位置参数交给 npm，先按 npm 自己的命名规则卡住。
+        let package = d.package.trim();
+        if package.is_empty() && d.url.trim().is_empty() {
+            return Err("npm 依赖缺少包名".into());
+        }
+        if !package.is_empty() && !is_safe_npm_package(package) {
+            return Err(format!(
+                "npm 包名不合法（只允许小写字母 / 数字 / - _ . ~，可带 @scope/）：{package}"
+            ));
+        }
+        // Bug 17 后半：`package` 为空时 `url` 就是 npm 包名，必须过 `is_safe_npm_package`
+        // （包名会被当位置参数交给 npm，`evil --registry=http://…` 这种值等于反指挥 npm）。
+        if d.kind_or_file() == "npm" && d.package.trim().is_empty()
+            && !is_safe_npm_package(d.url.trim()) {
+                return Err(format!("npm 包名不合法，已拒绝安装：{}", d.url.trim()));
+            }
+        if !d.version.trim().is_empty() && !is_safe_npm_version(&d.version) {
+            return Err(format!("npm 版本号不合法：{}", d.version));
+        }
     }
     if !d.sha256.trim().is_empty() && !is_sha256_hex(&d.sha256) {
         return Err("依赖的 sha256 必须是 64 位十六进制".into());
@@ -851,10 +1151,18 @@ fn validate_dependency(d: &PluginDependency) -> Result<(), String> {
 // ── zip 解压 ─────────────────────────────────────────────────────
 
 /// 解压 zip 到 `dest`（`dest` 不存在会创建）。
-pub fn extract_zip<R: Read + Seek>(reader: R, dest: &Path, max_total: u64) -> Result<(), String> {
+pub fn extract_zip<R: Read + Seek>(
+    reader: R,
+    dest: &Path,
+    max_total: u64,
+    max_entries: usize,
+) -> Result<(), String> {
     let mut archive = zip::ZipArchive::new(reader).map_err(|e| format!("不是合法的 zip：{e}"))?;
-    if archive.len() > MAX_ENTRIES {
-        return Err(format!("包内条目过多（{} 个）", archive.len()));
+    if archive.len() > max_entries {
+        return Err(format!(
+            "包内条目过多（{} 个，上限 {max_entries}）",
+            archive.len()
+        ));
     }
     fs::create_dir_all(dest).map_err(|e| format!("建目录失败：{e}"))?;
     let mut written: u64 = 0;
@@ -947,7 +1255,12 @@ pub fn install_from_bytes_with_progress(
 
     // 第一步：解压 + 校验 + 依赖。**这一步还没碰过任何已装插件**，失败只需清 staging。
     let prepared = (|| -> Result<(PluginManifest, PathBuf), String> {
-        extract_zip(std::io::Cursor::new(bytes), &staging, MAX_TOTAL_BYTES)?;
+        extract_zip(
+            std::io::Cursor::new(bytes),
+            &staging,
+            MAX_TOTAL_BYTES,
+            MAX_ENTRIES,
+        )?;
         let manifest_path = find_manifest(&staging)?;
         let text = fs::read_to_string(&manifest_path).map_err(|e| format!("读清单失败：{e}"))?;
         let manifest = parse_manifest(&text)?;
@@ -1068,6 +1381,29 @@ fn install_dependencies(
     Ok(())
 }
 
+/// 由插件根（`<exe 根>/Modules`）反推 exe 根 —— 镜像配置就在 exe 根下。
+pub fn exe_root_of(plugins_root: &Path) -> PathBuf {
+    plugins_root
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| plugins_root.to_path_buf())
+}
+
+/// 当前生效的 GitHub 加速前缀（内置 + 用户配置，受 `builtinPrefixes` 开关控制）。
+fn active_prefixes(plugins_root: &Path) -> Vec<String> {
+    github_prefixes(&exe_root_of(plugins_root))
+}
+
+/// 同 [`active_prefixes`]，但入参直接是 exe 根（工具链模块用）。
+pub fn github_prefixes(root: &Path) -> Vec<String> {
+    let cfg = get_registry_config(root);
+    let mut out = cfg.mirror_prefixes.clone();
+    if cfg.builtin_prefixes {
+        out.extend(BUILTIN_GH_PREFIXES.iter().map(|p| p.to_string()));
+    }
+    out
+}
+
 /// `file` 形态：下载一个文件到插件目录内（只 https / 体积上限 / 落点必须留在目录内 / sha256）。
 fn install_file_dependency(
     plugin_dir: &Path,
@@ -1082,7 +1418,21 @@ fn install_file_dependency(
             d.url
         ));
     }
-    download_file(downloads, &d.url, &dest, &d.sha256)
+    // 主地址 + 作者镜像 + 自动 GitHub 回退；走镜像时 `require_sha_for_mirror` 会强制 sha256。
+    let prefixes = active_prefixes(&exe_root_of(downloads));
+    let urls = candidate_urls(&d.url, &d.mirrors, &prefixes);
+    if urls.is_empty() {
+        return Err(format!("依赖没有可用的 https 地址：{}", d.url));
+    }
+    let mut last = String::from("下载失败");
+    for url in &urls {
+        require_sha_for_mirror(&d.url, url, &d.sha256)?;
+        match download_file(downloads, url, &dest, &d.sha256) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = format!("{url}：{e}"),
+        }
+    }
+    Err(format!("依赖下载全部失败（{}）：{last}", urls.len()))
 }
 
 /// 压缩包的两种形态（按**魔数**识别，不看扩展名 —— 扩展名是作者随手写的，魔数是文件自己说的）。
@@ -1105,6 +1455,16 @@ fn detect_archive_format(bytes: &[u8]) -> Result<ArchiveFormat, String> {
     Err("依赖压缩包既不是 zip 也不是 7z（按魔数判断）".into())
 }
 
+/// 同 [`detect_archive_format`]，但只读文件头 8 字节（流式安装依赖用）。
+fn detect_archive_format_file(path: &Path) -> Result<ArchiveFormat, String> {
+    let mut head = [0u8; 8];
+    let mut file = std::fs::File::open(path).map_err(|e| format!("读下载文件失败：{e}"))?;
+    let n = file
+        .read(&mut head)
+        .map_err(|e| format!("读下载文件失败：{e}"))?;
+    detect_archive_format(&head[..n])
+}
+
 /// `archive` 形态：下载压缩包 → 校验 sha256 → 解到插件目录内的 staging → 原子替换 `dest`。
 fn install_archive_dependency(
     plugin_dir: &Path,
@@ -1114,8 +1474,31 @@ fn install_archive_dependency(
     let dest =
         safe_join(plugin_dir, &d.dest).ok_or_else(|| format!("dest 越界，已拒绝：{}", d.dest))?;
     let want = d.sha256.trim();
-    let part = part_path_for(downloads, &d.url, want);
-    fetch_resumable(&d.url, &part, MAX_DEP_BYTES, want)?;
+    let prefixes = active_prefixes(&exe_root_of(downloads));
+    let urls = candidate_urls(&d.url, &d.mirrors, &prefixes);
+    if urls.is_empty() {
+        return Err(format!("依赖没有可用的 https 地址：{}", d.url));
+    }
+    // 逐个候选下载：镜像必须过 sha256（`require_sha_for_mirror`），同一 `.part` 复用断点。
+    let mut part = part_path_for(downloads, &d.url, want);
+    let mut last = String::from("下载失败");
+    let mut got_part = false;
+    for url in &urls {
+        require_sha_for_mirror(&d.url, url, want)?;
+        match fetch_resumable(url, &part, MAX_DEP_BYTES, want) {
+            Ok(()) => {
+                got_part = true;
+                break;
+            }
+            Err(e) => {
+                last = format!("{url}：{e}");
+                part = part_path_for(downloads, &d.url, want);
+            }
+        }
+    }
+    if !got_part {
+        return Err(format!("依赖压缩包下载全部失败（{}）：{last}", urls.len()));
+    }
     if !want.is_empty() {
         let got = sha256_file(&part)?;
         if !got.eq_ignore_ascii_case(want) {
@@ -1123,12 +1506,14 @@ fn install_archive_dependency(
             return Err(format!("sha256 不匹配（期望 {want}，实得 {got}）"));
         }
     }
-    let bytes = fs::read(&part).map_err(|e| {
-        remove_part(&part);
-        format!("读下载文件失败：{e}")
-    })?;
-    remove_part(&part);
-    let format = detect_archive_format(&bytes)?;
+    // Bug 9：直接从磁盘流式解压 —— 依赖上限 4 GiB，`fs::read` 会把它整块塞进内存。
+    let format = match detect_archive_format_file(&part) {
+        Ok(f) => f,
+        Err(e) => {
+            remove_part(&part);
+            return Err(e);
+        }
+    };
 
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1138,10 +1523,12 @@ fn install_archive_dependency(
     let _ = fs::remove_dir_all(&staging);
     mutate_state(|s| s.phase = "extract".into());
 
-    if let Err(e) = extract_archive(&bytes, format, &staging) {
+    if let Err(e) = extract_archive(&part, format, &staging) {
         let _ = fs::remove_dir_all(&staging);
         return Err(e);
     }
+    // 解压成功之后才丢 `.part`（失败留着断点，用户点「继续」不必重下 4 GiB）。
+    remove_part(&part);
 
     // 上游常把整棵树包在一个顶层目录里（PaddleOCR 的 `.7z` 就是 `PaddleOCR-json_v1.4.1/`）。
     // 只有「唯一一个子目录、包里没有别的文件」时才把它摊平。
@@ -1180,14 +1567,21 @@ fn install_archive_dependency(
     Ok(())
 }
 
-/// 把压缩包解到 `staging`（建目录 + 按格式分派）。
-fn extract_archive(bytes: &[u8], format: ArchiveFormat, staging: &Path) -> Result<(), String> {
+/// 把压缩包解到 `staging`（建目录 + 按格式分派）。**流式**：zip 走 `BufReader`，
+/// 7z 由 sevenz-rust 自己按需读，都不把整包读进内存。
+fn extract_archive(path: &Path, format: ArchiveFormat, staging: &Path) -> Result<(), String> {
     fs::create_dir_all(staging).map_err(|e| format!("建解压目录失败：{e}"))?;
     match format {
         ArchiveFormat::Zip => {
-            extract_zip(std::io::Cursor::new(bytes), staging, MAX_DEP_EXTRACT_BYTES)
+            let file = fs::File::open(path).map_err(|e| format!("读下载文件失败：{e}"))?;
+            extract_zip(
+                std::io::BufReader::new(file),
+                staging,
+                MAX_DEP_EXTRACT_BYTES,
+                MAX_DEP_EXTRACT_ENTRIES,
+            )
         }
-        ArchiveFormat::SevenZ => extract_sevenz(bytes, staging),
+        ArchiveFormat::SevenZ => extract_sevenz_file(path, staging),
     }
 }
 
@@ -1214,11 +1608,17 @@ fn flatten_single_top_dir(root: &Path) -> PathBuf {
 ///
 /// 用 `decompress_with_extract_fn` 而不是 `decompress_file`：后者把 `dest.join(entry.name())`
 /// 直接交给默认 extract_fn，`..\..\evil` 会被写到 dest 外面去。这里每条都过 `safe_join`。
-fn extract_sevenz(bytes: &[u8], staging: &Path) -> Result<(), String> {
+fn extract_sevenz_file(path: &Path, staging: &Path) -> Result<(), String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("读下载文件失败：{e}"))?;
+    let mut reader = std::io::BufReader::new(file);
+    extract_sevenz(&mut reader, staging)
+}
+
+fn extract_sevenz<R: Read + std::io::Seek>(source: R, staging: &Path) -> Result<(), String> {
     let mut written: u64 = 0;
     let mut count: usize = 0;
     let result = sevenz_rust::decompress_with_extract_fn(
-        std::io::Cursor::new(bytes),
+        source,
         staging,
         |entry, reader, _dest| {
             count += 1;
@@ -1274,6 +1674,13 @@ fn install_npm_dependency(plugin_dir: &Path, d: &PluginDependency) -> Result<(),
     } else {
         d.package.trim()
     };
+    // P0-3：再校验一次（本函数也可能被「只补依赖」的入口直接调到）。
+    if !is_safe_npm_package(pkg) {
+        return Err(format!("npm 包名不合法，已拒绝安装：{pkg}"));
+    }
+    if !d.version.trim().is_empty() && !is_safe_npm_version(&d.version) {
+        return Err(format!("npm 版本号不合法，已拒绝安装：{}", d.version));
+    }
     let spec = if d.version.trim().is_empty() {
         pkg.to_string()
     } else {
@@ -1287,6 +1694,11 @@ fn install_npm_dependency(plugin_dir: &Path, d: &PluginDependency) -> Result<(),
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "plugin".into());
+        // 目录名可能带大写 / 空格（插件 id 之外的来源），package.json 的 name 不接受 ⇒ 归一。
+        let name: String = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+            .collect();
         let text = format!(
             "{{\n  \"name\": \"lunac-plugin-{name}\",\n  \"private\": true,\n  \"version\": \"0.0.0\"\n}}\n"
         );
@@ -1296,10 +1708,14 @@ fn install_npm_dependency(plugin_dir: &Path, d: &PluginDependency) -> Result<(),
     let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
     let mut cmd = Command::new(npm);
     cmd.arg("install")
+        // P0-3：依赖的 postinstall 脚本 = 无提示的任意代码执行（包来自清单，不是用户手写）。
+        .arg("--ignore-scripts")
         .arg("--no-audit")
         .arg("--no-fund")
         .arg("--prefix")
         .arg(plugin_dir)
+        // `--` 之后一律当位置参数：即便前一道包名校验被绕过，`-` 开头也进不了 npm 的选项位。
+        .arg("--")
         .arg(&spec)
         .current_dir(plugin_dir);
     #[cfg(windows)]
@@ -1333,15 +1749,17 @@ fn install_npm_dependency(plugin_dir: &Path, d: &PluginDependency) -> Result<(),
     Ok(())
 }
 
-/// 卸载插件：id 必须安全、目录必须在插件根内（canonicalize 双保险）。
+/// 卸载插件：先停所有「正在用它」的东西，再删目录。
+///
+/// Bug 7：目录用 `resolve_plugin_dir` 定位（目录名可能 ≠ 清单 id），且**必须**先把
+/// sidecar 进程、工具链构建、已开的插件窗口收掉 —— 否则 Windows 上文件被占用，删除
+/// 要么失败要么留下半个目录。
 pub fn uninstall(id: &str, plugins_root: &Path) -> Result<(), String> {
-    if !is_safe_id(id) {
+    let key = id.trim();
+    if !is_safe_id(key) {
         return Err(format!("插件 id 非法：{id}"));
     }
-    let dir = plugins_root.join(id);
-    if !dir.is_dir() {
-        return Err("插件不存在".into());
-    }
+    let dir = resolve_plugin_dir(plugins_root, key).ok_or_else(|| "插件不存在".to_string())?;
     let real_root = plugins_root
         .canonicalize()
         .map_err(|e| format!("插件目录不可用：{e}"))?;
@@ -1351,13 +1769,215 @@ pub fn uninstall(id: &str, plugins_root: &Path) -> Result<(), String> {
     if !real_dir.starts_with(&real_root) {
         return Err("插件目录不在插件根内，已拒绝删除".into());
     }
+    // 清单里真正的 id 可能和目录名不同；两条都停一遍（幂等）。
+    for target in [key.to_string(), real_dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()] {
+        if target.is_empty() {
+            continue;
+        }
+        let _ = crate::plugin_runtime::stop(&target);
+        crate::plugin_toolchain::stop_running(&target);
+        crate::plugin_host::close(&target);
+    }
+    if let Ok(text) = fs::read_to_string(real_dir.join(MANIFEST_FILE)) {
+        if let Ok(m) = parse_manifest(&text) {
+            if m.id != key {
+                let _ = crate::plugin_runtime::stop(&m.id);
+                crate::plugin_toolchain::stop_running(&m.id);
+                crate::plugin_host::close(&m.id);
+            }
+        }
+    }
     fs::remove_dir_all(&real_dir).map_err(|e| format!("删除失败：{e}"))?;
+    // 卸载成功就清掉启用状态里的残留（下次装回来默认启用）。
+    let mut state = read_enable_state(plugins_root);
+    if state.remove(key).is_some() || state.remove(&real_dir.to_string_lossy().to_string()).is_some()
+    {
+        let _ = write_enable_state(plugins_root, &state);
+    }
     Ok(())
+}
+
+// ── 启用 / 停用 + 本地安装 ───────────────────────────────────────
+
+/// 启用状态的落盘文件：`<exe 根>/config/plugins/state.json`。
+pub const STATE_FILE: &str = "state.json";
+
+fn state_path(plugins_root: &Path) -> PathBuf {
+    crate::paths::plugins_config_dir(&exe_root_of(plugins_root)).join(STATE_FILE)
+}
+
+/// 读启用状态（`id -> enabled`）。坏文件当成空表（默认全部启用）。
+fn read_enable_state(plugins_root: &Path) -> std::collections::BTreeMap<String, bool> {
+    fs::read_to_string(state_path(plugins_root))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn write_enable_state(
+    plugins_root: &Path,
+    state: &std::collections::BTreeMap<String, bool>,
+) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(state).map_err(|e| format!("序列化失败：{e}"))?;
+    write_atomic(&state_path(plugins_root), text.as_bytes())
+}
+
+/// 插件是否启用（没记录 = 启用：装完就能用，符合插件作者预期）。
+pub fn is_enabled(plugins_root: &Path, id: &str) -> bool {
+    read_enable_state(plugins_root)
+        .get(id.trim())
+        .copied()
+        .unwrap_or(true)
+}
+
+/// 启用 / 停用插件（幂等；只改状态，不动文件）。
+pub fn set_enabled(id: &str, enabled: bool, plugins_root: &Path) -> Result<bool, String> {
+    let key = id.trim();
+    if !is_safe_id(key) {
+        return Err(format!("插件 id 非法：{id}"));
+    }
+    if resolve_plugin_dir(plugins_root, key).is_none() {
+        return Err(format!("插件不存在：{key}"));
+    }
+    let mut state = read_enable_state(plugins_root);
+    state.insert(key.to_string(), enabled);
+    write_enable_state(plugins_root, &state)?;
+    if !enabled {
+        // 停用 = 立刻收掉它在跑的一切（进程不该在「已停用」之后还活着）。
+        let _ = crate::plugin_runtime::stop(key);
+        crate::plugin_toolchain::stop_running(key);
+        crate::plugin_host::close(key);
+    }
+    Ok(enabled)
+}
+
+/// 从本地路径安装插件。支持两种输入：
+///
+///  · **目录**：目录里必须直接有清单（`lunac-plugin.json`）；
+///  · **.zip 文件**：与市场下载走同一套 `extract_zip` + 校验 + 原子替换。
+///
+/// 用于「自己写的插件 / 从别处拷来的插件」：校验同一套规则，落盘走同样的 staging +
+/// 原子替换，依赖也会装。
+pub fn install_local(path: &str, plugins_root: &Path) -> Result<String, String> {
+    let src = PathBuf::from(path.trim());
+    if !src.exists() {
+        return Err(format!("路径不存在：{}", src.display()));
+    }
+    if src.is_file() {
+        // 本地 `.zip`：读进内存后完全走市场那条安装路径（同一套解压 / 越界 / 体积上限）。
+        let meta = fs::metadata(&src).map_err(|e| format!("读文件信息失败：{e}"))?;
+        if meta.len() > MAX_ARCHIVE_BYTES {
+            return Err(format!(
+                "压缩包超过上限（{} MB）",
+                MAX_ARCHIVE_BYTES / 1024 / 1024
+            ));
+        }
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext != "zip" {
+            return Err(format!("只能装文件夹或 .zip：{}", src.display()));
+        }
+        let bytes = fs::read(&src).map_err(|e| format!("读压缩包失败：{e}"))?;
+        let _gate = try_begin_install("本地插件包")?;
+        reset_cancel_flags();
+        let result = install_from_bytes_with_progress(&bytes, plugins_root);
+        finish_install_state();
+        return result;
+    }
+    if !src.is_dir() {
+        return Err(format!("不是文件夹：{}", src.display()));
+    }
+    let src = src
+        .canonicalize()
+        .map_err(|e| format!("目录不可用：{e}"))?;
+    let manifest_path = src.join(MANIFEST_FILE);
+    let text = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("读清单失败（目录里要有 {MANIFEST_FILE}）：{e}"))?;
+    let manifest = parse_manifest(&text)?;
+    // 入口按 ABI 校验（v2 允许非 .js 入口）。
+    let entry = safe_join(&src, &manifest.entry)
+        .ok_or_else(|| format!("entry 越界：{}", manifest.entry))?;
+    if !entry.is_file() {
+        return Err(format!("清单里写的入口不存在：{}", manifest.entry));
+    }
+    let _gate = try_begin_install("本地插件")?;
+    reset_cancel_flags();
+    let id = manifest.id.clone();
+    let result = (|| -> Result<String, String> {
+        let staging = plugins_root.join(format!(".staging-local-{}", nonce()));
+        let _ = fs::remove_dir_all(&staging);
+        copy_tree(&src, &staging)?;
+        install_dependencies(
+            &staging,
+            &id,
+            &manifest.dependencies,
+            &downloads_dir(plugins_root),
+        )?;
+        commit_staging(&staging, plugins_root, &id)?;
+        Ok(id.clone())
+    })();
+    finish_install_state();
+    result
+}
+
+/// 递归复制目录（跳过 `.git` 之类的大目录不大可能出现在插件里的东西，这里只跳隐藏 VCS 目录）。
+fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("建目录失败：{e}"))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("读目录失败：{e}"))?;
+    for e in entries.flatten() {
+        let from = e.path();
+        let name = e.file_name().to_string_lossy().to_string();
+        if name == ".git" || name == ".svn" {
+            continue;
+        }
+        let to = dst.join(&name);
+        if from.is_dir() {
+            copy_tree(&from, &to)?;
+        } else if from.is_file() {
+            fs::copy(&from, &to).map_err(|e| format!("复制 {name} 失败：{e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// 把 staging 目录原子换到 `<plugins_root>/<id>`（旧的先备份，成功才删）。
+fn commit_staging(staging: &Path, plugins_root: &Path, id: &str) -> Result<(), String> {
+    let dir = plugins_root.join(id);
+    let stamp = nonce();
+    let backup = plugins_root.join(format!(".old-{stamp}"));
+    let had_old = dir.exists();
+    if had_old {
+        let _ = fs::remove_dir_all(&backup);
+        fs::rename(&dir, &backup).map_err(|e| format!("备份旧插件失败：{e}"))?;
+    }
+    if let Err(e) = fs::rename(staging, &dir) {
+        let _ = fs::remove_dir_all(staging);
+        if had_old {
+            let _ = fs::rename(&backup, &dir);
+        }
+        return Err(format!("落盘插件失败：{e}"));
+    }
+    if had_old {
+        let _ = fs::remove_dir_all(&backup);
+    }
+    Ok(())
+}
+
+/// 已安装插件里「启用 + 可开窗」的那些（启动器索引与插件窗口用）。
+pub fn launchable_installed(plugins_root: &Path) -> Vec<InstalledPlugin> {
+    list_installed(plugins_root)
+        .into_iter()
+        .filter(|p| p.valid && p.enabled && is_launchable_kind(&p.kind))
+        .collect()
 }
 
 /// 扫插件目录，列出全部已安装插件（坏包也列出来，原因原样带回）。
 pub fn list_installed(plugins_root: &Path) -> Vec<InstalledPlugin> {
     let mut out: Vec<InstalledPlugin> = Vec::new();
+    let enabled_state = read_enable_state(plugins_root);
     let Ok(entries) = fs::read_dir(plugins_root) else {
         return out;
     };
@@ -1383,11 +2003,18 @@ pub fn list_installed(plugins_root: &Path) -> Vec<InstalledPlugin> {
             permissions: Vec::new(),
             has_sidecar: false,
             sidecar: None,
+            abi: 1,
+            kind: String::new(),
+            ui_mode: "none".to_string(),
+            category: String::new(),
+            platforms: Vec::new(),
+            keywords: Vec::new(),
+            enabled: true,
         };
         match fs::read_to_string(dir.join(MANIFEST_FILE)) {
             Ok(text) => match parse_manifest(&text) {
                 Ok(m) => {
-                    item.id = m.id;
+                    item.id = m.id.clone();
                     item.name = if m.name.trim().is_empty() {
                         name.clone()
                     } else {
@@ -1402,6 +2029,12 @@ pub fn list_installed(plugins_root: &Path) -> Vec<InstalledPlugin> {
                     item.permissions = m.permissions.clone();
                     item.has_sidecar = m.sidecar.is_some();
                     item.sidecar = m.sidecar.as_ref().map(SidecarSummary::from);
+                    item.abi = manifest_abi(&m);
+                    item.kind = m.kind.as_deref().unwrap_or("").trim().to_string();
+                    item.ui_mode = ui_mode_of(&m);
+                    item.category = m.category.as_deref().unwrap_or("").trim().to_string();
+                    item.platforms = m.platforms.clone();
+                    item.keywords = m.keywords.clone();
                     match safe_join(&dir, &m.entry) {
                         Some(p) if p.is_file() => {
                             item.entry_path = p.to_string_lossy().to_string();
@@ -1419,8 +2052,188 @@ pub fn list_installed(plugins_root: &Path) -> Vec<InstalledPlugin> {
         }
         out.push(item);
     }
+    for item in &mut out {
+        item.enabled = enabled_state.get(&item.id).copied().unwrap_or(true);
+    }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
+}
+
+// ── 国内直连镜像与自动故障转移 ─────────────────────────────────────
+//
+// 现实：raw.githubusercontent.com / github.com releases 在国内经常整段不可达。
+// 策略是「先直连，再镜像」—— 每条候选都重新过 `validate_public_https_url`，
+// 且**镜像下载的二进制必须过 sha256**（见 `require_sha_for_mirror`）。
+
+/// 镜像配置文件名：`<exe 根>/config/plugins/registry.json`。
+pub const REGISTRY_FILE: &str = "registry.json";
+/// 内置的「前缀代理」型 GitHub 加速器（`<前缀><原始 https 地址>`）。
+pub const BUILTIN_GH_PREFIXES: [&str; 2] = ["https://gh-proxy.com/", "https://ghfast.top/"];
+
+/// 市场注册表配置（`config/plugins/registry.json`）。
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistryConfig {
+    /// 索引地址；空 = 用内置 [`INDEX_URL`]。
+    #[serde(default)]
+    pub index_url: String,
+    /// 自定义 GitHub 加速前缀（只对 `github.com/.../releases/download/...` 生效）。
+    #[serde(default)]
+    pub mirror_prefixes: Vec<String>,
+    /// 是否启用内置 GitHub 加速器（默认开）。
+    #[serde(default = "default_true")]
+    pub builtin_prefixes: bool,
+    /// 是否启用 jsDelivr 自动回退（只对 raw.githubusercontent.com 生效，默认开）。
+    #[serde(default = "default_true")]
+    pub jsdelivr_fallback: bool,
+}
+
+impl Default for RegistryConfig {
+    /// **两个回退开关默认都开**：首次运行 / 文件坏掉时必须拿得到镜像回退。
+    /// （不能用 `derive(Default)` —— 那会让两个 bool 变成 `false`。）
+    fn default() -> Self {
+        RegistryConfig {
+            index_url: String::new(),
+            mirror_prefixes: Vec::new(),
+            builtin_prefixes: true,
+            jsdelivr_fallback: true,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// 注册表配置文件路径。
+pub fn registry_path(root: &Path) -> PathBuf {
+    crate::paths::plugins_config_dir(root).join(REGISTRY_FILE)
+}
+
+/// 读注册表配置（文件不存在 / 坏 JSON 一律回落默认值，不让市场变空）。
+pub fn get_registry_config(root: &Path) -> RegistryConfig {
+    let mut cfg = fs::read_to_string(registry_path(root))
+        .ok()
+        .and_then(|text| serde_json::from_str::<RegistryConfig>(&text).ok())
+        .unwrap_or_default();
+    if cfg.index_url.trim().is_empty() || validate_public_https_url(&cfg.index_url).is_err() {
+        cfg.index_url = INDEX_URL.to_string();
+    }
+    cfg.mirror_prefixes.retain(|p| is_https_prefix(p));
+    cfg
+}
+
+/// 写注册表配置（校验失败就不落盘）。返回实际生效的配置。
+pub fn set_registry_config(root: &Path, json: &str) -> Result<RegistryConfig, String> {
+    let mut cfg: RegistryConfig =
+        serde_json::from_str(json.trim()).map_err(|e| format!("注册表配置不是合法 JSON：{e}"))?;
+    if cfg.index_url.trim().is_empty() {
+        cfg.index_url = INDEX_URL.to_string();
+    }
+    validate_public_https_url(&cfg.index_url)?;
+    if cfg.mirror_prefixes.len() > 16 {
+        return Err("mirrorPrefixes 过多（上限 16）".to_string());
+    }
+    for p in &cfg.mirror_prefixes {
+        if !is_https_prefix(p) {
+            return Err(format!("镜像前缀必须是 https 开头：{p}"));
+        }
+    }
+    let path = registry_path(root);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("建配置目录失败：{e}"))?;
+    }
+    let text = serde_json::to_string_pretty(&cfg).map_err(|e| format!("序列化失败：{e}"))?;
+    write_atomic(&path, text.as_bytes())?;
+    Ok(cfg)
+}
+
+/// 注册表配置的 JSON 形状（给 Dart）。
+pub fn registry_config_json(root: &Path) -> String {
+    serde_json::to_string(&get_registry_config(root)).unwrap_or_else(|_| "{}".to_string())
+}
+
+fn is_https_prefix(p: &str) -> bool {
+    p.trim().starts_with("https://") && p.trim().ends_with('/')
+}
+
+/// 候选地址表：`primary` → `explicit_mirrors` → 内置 GitHub 国内直连回退。
+///
+/// 纯函数（不碰网络、不碰磁盘），便于单测。结果**去重且顺序稳定**，每条都过
+/// `validate_public_https_url`（不合法的直接丢弃，不抛错 —— 一条坏镜像不该毁掉整次下载）。
+pub fn candidate_urls(
+    primary: &str,
+    explicit_mirrors: &[String],
+    extra_prefixes: &[String],
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |u: String| {
+        let u = u.trim().to_string();
+        if u.is_empty() || out.iter().any(|x| x == &u) {
+            return;
+        }
+        if validate_public_https_url(&u).is_ok() {
+            out.push(u);
+        }
+    };
+    push(primary.to_string());
+    for m in explicit_mirrors {
+        push(m.clone());
+    }
+    for u in github_fallbacks(primary.trim(), extra_prefixes) {
+        push(u);
+    }
+    out
+}
+
+/// GitHub 地址的国内直连回退（jsDelivr 双端点 + 前缀代理）。
+pub fn github_fallbacks(primary: &str, extra_prefixes: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    // raw.githubusercontent.com/<owner>/<repo>/<branch>/<path>
+    if let Some(rest) = primary.strip_prefix("https://raw.githubusercontent.com/") {
+        let parts: Vec<&str> = rest.splitn(4, '/').collect();
+        if parts.len() == 4 {
+            let (owner, repo, branch, path) = (parts[0], parts[1], parts[2], parts[3]);
+            for cdn in ["https://cdn.jsdelivr.net", "https://fastly.jsdelivr.net"] {
+                out.push(format!("{cdn}/gh/{owner}/{repo}@{branch}/{path}"));
+            }
+        }
+    }
+    // github.com/<owner>/<repo>/releases/download/<rest>
+    if primary.starts_with("https://github.com/") && primary.contains("/releases/download/") {
+        for prefix in extra_prefixes.iter().map(|p| p.trim()) {
+            if is_https_prefix(prefix) {
+                out.push(format!("{prefix}{primary}"));
+            }
+        }
+        for prefix in BUILTIN_GH_PREFIXES {
+            out.push(format!("{prefix}{primary}"));
+        }
+    }
+    out
+}
+
+/// 二进制 / 压缩包 / 工具链走镜像时**必须**有 sha256（否则拒绝安装）。
+pub fn require_sha_for_mirror(primary: &str, used: &str, sha256: &str) -> Result<(), String> {
+    if used.trim() == primary.trim() || !sha256.trim().is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "镜像 {used} 没有 sha256，拒绝安装（作者必须为备用地址提供校验和）"
+    ))
+}
+
+/// 原子写文件（临时文件 + rename）：断电不会留下半截 JSON。
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("建目录失败：{e}"))?;
+    }
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    fs::write(&tmp, bytes).map_err(|e| format!("写文件失败：{e}"))?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("落盘失败：{e}")
+    })
 }
 
 // ── 网络 ────────────────────────────────────────────────────────
@@ -1430,15 +2243,87 @@ fn http() -> Result<reqwest::blocking::Client, String> {
     // 慢的从来不是传输，总超时只会误杀「建连慢但会成功」的那几次。
     reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(30))
+        // Validate every redirect target too. Otherwise an allowed public HTTPS URL
+        // can redirect to plain HTTP, localhost, or a private IP and bypass the
+        // initial URL check performed by fetch_bytes/open_https_range.
+        .redirect(public_https_redirect_policy())
         .build()
         .map_err(|e| format!("HTTP 客户端创建失败：{e}"))
 }
 
-/// 拉远端索引并解析。
+fn public_https_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.stop();
+        }
+        if validate_public_https_url(attempt.url().as_str()).is_ok() {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+/// 拉远端索引并解析（内置地址，不带镜像回退 —— 给「只想测直连」的场景与单测）。
+#[allow(dead_code)]
 pub fn fetch_index() -> Result<Vec<PluginIndexEntry>, String> {
     let bytes = fetch_bytes(INDEX_URL, MAX_INDEX_BYTES)?;
     let text = String::from_utf8(bytes).map_err(|e| format!("插件索引不是 UTF-8：{e}"))?;
     parse_index(&text)
+}
+
+/// 带镜像回退的索引拉取（`root` = exe 根，用来读 `config/plugins/registry.json`）。
+///
+/// 索引只是**元数据**：真正的包 / 依赖下载各自过 sha256，所以这里传 `sha256 = None`
+/// （走镜像不强制校验和）；二进制一律传 `Some(...)`。
+pub fn fetch_index_with_config(root: &Path) -> Result<Vec<PluginIndexEntry>, String> {
+    let cfg = get_registry_config(root);
+    let bytes = fetch_bytes_mirrored(
+        &cfg.index_url,
+        &[],
+        &cfg.mirror_prefixes,
+        None,
+        MAX_INDEX_BYTES,
+    )?;
+    let text = String::from_utf8(bytes).map_err(|e| format!("插件索引不是 UTF-8：{e}"))?;
+    parse_index(&text)
+}
+
+/// 下载一个资源，按 `candidate_urls` 逐个试。
+///
+/// `sha256 = Some(saved)` ⇒ **走镜像时必须有校验和且必须对上**（见
+/// [`require_sha_for_mirror`]）；`None` ⇒ 元数据（索引这类不落盘执行的东西）。
+fn fetch_bytes_mirrored(
+    primary: &str,
+    explicit_mirrors: &[String],
+    prefixes: &[String],
+    sha256: Option<&str>,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
+    let urls = candidate_urls(primary, explicit_mirrors, prefixes);
+    if urls.is_empty() {
+        return Err("没有可用的 https 下载地址".to_string());
+    }
+    let want = sha256.unwrap_or("").trim();
+    let mut last = String::from("下载失败");
+    for url in &urls {
+        if sha256.is_some() {
+            require_sha_for_mirror(primary, url, want)?;
+        }
+        match fetch_bytes(url, limit) {
+            Ok(bytes) => {
+                if !want.is_empty() {
+                    verify_package_sha256(&bytes, want)?;
+                }
+                if url != primary.trim() {
+                    eprintln!("[lunac-market] 经镜像下载成功：{url}");
+                }
+                return Ok(bytes);
+            }
+            Err(e) => last = format!("{url}：{e}"),
+        }
+    }
+    Err(format!("所有下载地址都失败了（{}）：{last}", urls.len()))
 }
 
 /// 下载一个 https 资源到内存（带上限）。
@@ -1604,8 +2489,17 @@ fn mutate_state(f: impl FnOnce(&mut InstallState)) {
     }
 }
 
-fn begin_install_state(kind: &str, id: &str, url: &str, index: usize, count: usize) {
+/// **一次新安装的起点**：清掉上一次留下的取消 / 暂停标志（Bug 1）。
+///
+/// 单飞闸挡住「同时两次安装」，所以这里只可能来自上一次已结束的安装。
+fn reset_cancel_flags() {
+    CANCEL_DEP_INSTALL.store(false, Ordering::Relaxed);
     INSTALL_PAUSED.store(false, Ordering::Relaxed);
+}
+
+fn begin_install_state(kind: &str, id: &str, url: &str, index: usize, count: usize) {
+    // Bug 1：每次开新的一次安装都清掉取消标志 —— 否则「取消一次」会永久砖掉后续所有安装。
+    reset_cancel_flags();
     if let Ok(mut g) = INSTALL_STATE.lock() {
         *g = Some(InstallState {
             active: true,
@@ -1650,7 +2544,7 @@ pub fn downloads_dir(plugins_root: &Path) -> PathBuf {
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| plugins_root.to_path_buf());
-    base.join("temp").join("downloads")
+    crate::paths::downloads_cache_dir(&base)
 }
 
 /// 磁盘上还剩哪些断点。`downloaded` 取 `.part` 的**实际长度**（不信 json 里的旧值）。
@@ -1692,6 +2586,11 @@ fn write_part_meta(p: &Path, m: &PartMeta) {
     if let Ok(s) = serde_json::to_string(m) {
         let _ = fs::write(p, s);
     }
+}
+
+fn checkpoint_part(part: &Path, meta: &mut PartMeta, offset: u64) {
+    meta.offset = offset;
+    write_part_meta(&part_meta_path(part), meta);
 }
 
 fn remove_part(part: &Path) {
@@ -1830,7 +2729,6 @@ fn fetch_resumable(
             // 服务端不认 Range / If-Range 不匹配 ⇒ 从头来（不能往后拼，否则文件是坏的）
             offset = 0;
             remove_part(part);
-            meta = None;
             total = resp.content_length().unwrap_or(0);
         } else {
             total = resp.content_length().unwrap_or(0);
@@ -1845,17 +2743,25 @@ fn fetch_resumable(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        write_part_meta(
-            &meta_path,
-            &PartMeta {
-                url: url.to_string(),
-                id: owner.clone(),
-                etag: etag_now,
-                total,
-                offset,
-                sha256: want.clone(),
-            },
-        );
+        let mut response_meta = PartMeta {
+            url: url.to_string(),
+            id: owner.clone(),
+            etag: etag_now,
+            total,
+            offset,
+            sha256: want.clone(),
+        };
+        checkpoint_part(part, &mut response_meta, offset);
+        // Bug 10：把这次响应的元数据（ETag / total）写回 `meta`，否则暂停后继续时
+        // `etag` 与 `total` 丢失 ⇒ 服务端回 200 从头来，续传静默失效。
+        meta = Some(PartMeta {
+            url: url.to_string(),
+            id: owner.clone(),
+            etag: response_meta.etag.clone(),
+            total: response_meta.total,
+            offset,
+            sha256: want.clone(),
+        });
         mutate_state(|s| {
             s.phase = "download".into();
             s.downloaded = offset;
@@ -1890,17 +2796,7 @@ fn fetch_resumable(
                 Err(e) => {
                     drop(file);
                     // 连接断了：断点留着，下次（或用户点继续）从 offset 接
-                    write_part_meta(
-                        &meta_path,
-                        &PartMeta {
-                            url: url.to_string(),
-                            id: owner.clone(),
-                            etag: String::new(),
-                            total,
-                            offset,
-                            sha256: want.clone(),
-                        },
-                    );
+                    checkpoint_part(part, &mut response_meta, offset);
                     return Err(format!("读取出错：{e}"));
                 }
             };
@@ -1929,17 +2825,7 @@ fn fetch_resumable(
             return Err(format!("写下载文件失败：{e}"));
         }
         drop(file);
-        write_part_meta(
-            &meta_path,
-            &PartMeta {
-                url: url.to_string(),
-                id: owner.clone(),
-                etag: meta.as_ref().map(|m| m.etag.clone()).unwrap_or_default(),
-                total,
-                offset,
-                sha256: want.clone(),
-            },
-        );
+        checkpoint_part(part, &mut response_meta, offset);
         mutate_state(|s| s.resumable = offset > 0);
         if paused {
             mutate_state(|s| s.paused = true);
@@ -1967,17 +2853,41 @@ fn fetch_resumable(
     }
 }
 
-/// 下载插件包本体到内存（可续传、可暂停）。上限沿用 `MAX_ARCHIVE_BYTES`。
+/// 下载插件包本体（可续传、可暂停，按候选地址逐个试）。上限沿用 `MAX_ARCHIVE_BYTES`。
+///
+/// 第 2 节：`mirrors` 是索引条目里作者声明的国内直连地址；走镜像**必须有 sha256**。
 fn fetch_package_bytes(
     plugins_root: &Path,
     url: &str,
+    mirrors: &[String],
     sha256_want: &str,
 ) -> Result<Vec<u8>, String> {
-    let part = part_path_for(&downloads_dir(plugins_root), url, sha256_want);
-    fetch_resumable(url, &part, MAX_ARCHIVE_BYTES, sha256_want)?;
-    let bytes = fs::read(&part).map_err(|e| format!("读下载文件失败：{e}"))?;
-    remove_part(&part);
-    Ok(bytes)
+    let prefixes = active_prefixes(plugins_root);
+    let urls = candidate_urls(url, mirrors, &prefixes);
+    if urls.is_empty() {
+        return Err("没有可用的 https 下载地址".to_string());
+    }
+    let downloads = downloads_dir(plugins_root);
+    let mut last = String::from("下载失败");
+    for candidate in &urls {
+        require_sha_for_mirror(url, candidate, sha256_want)?;
+        let part = part_path_for(&downloads, candidate, sha256_want);
+        match fetch_resumable(candidate, &part, MAX_ARCHIVE_BYTES, sha256_want) {
+            Ok(()) => {
+                let bytes = fs::read(&part).map_err(|e| {
+                    remove_part(&part);
+                    format!("读下载文件失败：{e}")
+                })?;
+                remove_part(&part);
+                if candidate != url.trim() {
+                    eprintln!("[lunac-market] 插件包经镜像下载成功：{candidate}");
+                }
+                return Ok(bytes);
+            }
+            Err(e) => last = format!("{candidate}：{e}"),
+        }
+    }
+    Err(format!("所有下载地址都失败了（{}）：{last}", urls.len()))
 }
 
 /// 流式下载单个依赖到 `dest`（可续传 + 可选 sha256 校验；`.part` 在 `temp/downloads`）。
@@ -2021,6 +2931,8 @@ fn download_file(
 /// 暂停中的那次仍然占着闸 —— 恢复必须走 `set_install_paused(false)`，不能再发一次安装。
 pub fn install_from_url(url: &str, sha256: &str, plugins_root: &Path) -> Result<String, String> {
     let _gate = try_begin_install("插件包")?;
+    // Bug 1：新的一次安装必须从「未取消」起步。
+    reset_cancel_flags();
     validate_public_https_url(url)?;
     let expected = sha256.trim();
     if !expected.is_empty() && !is_sha256_hex(expected) {
@@ -2028,7 +2940,7 @@ pub fn install_from_url(url: &str, sha256: &str, plugins_root: &Path) -> Result<
     }
     begin_install_state("package", "", url, 0, 0);
     let result = (|| -> Result<String, String> {
-        let bytes = fetch_package_bytes(plugins_root, url, expected)?;
+        let bytes = fetch_package_bytes(plugins_root, url, &[], expected)?;
         verify_package_sha256(&bytes, expected)?;
         install_from_bytes_with_progress(&bytes, plugins_root)
     })();
@@ -2073,6 +2985,39 @@ mod tests {
         p
     }
 
+    #[test]
+    fn redirects_to_loopback_are_not_followed() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test server");
+        let address = listener.local_addr().expect("local address");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            write!(
+                stream,
+                "HTTP/1.1 302 Found\r\nLocation: http://{address}/private\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .expect("write redirect");
+        });
+
+        // The initial URL is loopback only because this is a deterministic local
+        // test; the redirect policy itself must refuse that target.
+        let response = reqwest::blocking::Client::builder()
+            .redirect(public_https_redirect_policy())
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("build client")
+            .get(format!("http://{address}/start"))
+            .send()
+            .expect("receive redirect response");
+        server.join().expect("server thread");
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+    }
+
     fn zip_bytes(files: &[(&str, &str)]) -> Vec<u8> {
         let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let opts =
@@ -2107,6 +3052,22 @@ mod tests {
     }
 
     #[test]
+    fn download_url_validation_rejects_percent_encoded_ip_literals() {
+        assert!(
+            validate_public_https_url("https://%31%32%37.0.0.1/package.zip").is_err(),
+            "URL parsers normalize percent-encoded IP octets to loopback"
+        );
+        assert!(
+            validate_public_https_url("https://localhost./package.zip").is_err(),
+            "a trailing DNS root dot must not bypass the localhost check"
+        );
+        assert!(
+            validate_public_https_url("https://mirror.example.local./package.zip").is_err(),
+            "a trailing DNS root dot must not bypass private-suffix checks"
+        );
+    }
+
+    #[test]
     fn manifest_rejects_unsafe_ids_and_entries() {
         assert!(parse_manifest(&good_manifest("demo")).is_ok());
         for bad in ["../evil", ".hidden", "UP", "a b"] {
@@ -2119,6 +3080,25 @@ mod tests {
         assert!(parse_manifest(&bad_entry).is_err());
         let not_js = good_manifest("demo").replace("index.js", "index.html");
         assert!(parse_manifest(&not_js).is_err());
+    }
+
+    #[test]
+    fn dev_toolchain_dest_must_be_below_toolchain_root() {
+        let profile = |dest: &str| {
+            format!(
+                r#"{{"id":"demo","entry":"index.js","dev":{{"toolchains":[{{
+                    "id":"node","url":"https://example.com/node.zip",
+                    "sha256":"{}","kind":"archive","dest":"{dest}",
+                    "binDir":".toolchain/node/bin"
+                }}]}}}}"#,
+                "a".repeat(64)
+            )
+        };
+        assert!(parse_manifest(&profile(".toolchain/node")).is_ok());
+        let error = parse_manifest(&profile(".toolchain")).expect_err(
+            "dest 等于工具链根目录时会与 staging / 下载文件冲突",
+        );
+        assert!(error.contains("必须在 .toolchain"), "{error}");
     }
 
     #[test]
@@ -2346,6 +3326,29 @@ mod tests {
     }
 
     #[test]
+    fn resumed_part_checkpoints_keep_the_etag_from_the_response() {
+        let root = tmp_root("part-etag");
+        let part = root.join("x.part");
+        let mut meta = PartMeta {
+            url: "https://e.com/p.zip".into(),
+            id: "demo".into(),
+            etag: "\"version-2\"".into(),
+            total: 100,
+            offset: 0,
+            sha256: String::new(),
+        };
+
+        // This is the same checkpoint path used after pausing and after a short
+        // read. Updating the byte offset must not replace a newly received ETag
+        // with the stale/empty ETag from the previous metadata record.
+        checkpoint_part(&part, &mut meta, 40);
+        let saved = read_part_meta(&part_meta_path(&part)).expect("checkpoint written");
+        assert_eq!(saved.offset, 40);
+        assert_eq!(saved.etag, "\"version-2\"");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn pending_downloads_reports_the_actual_part_length() {
         let root = tmp_root("pending");
         let downloads = downloads_dir(&root);
@@ -2416,8 +3419,11 @@ mod tests {
     fn archive_extraction_flattens_a_single_top_level_folder() {
         let root = tmp_root("archive");
         let bytes = zip_bytes(&[("pkg-v1/bin/engine.exe", "MZ"), ("pkg-v1/models/a.bin", "x")]);
+        let archive = root.join("pkg.zip");
+        fs::write(&archive, &bytes).unwrap();
         let staging = root.join("staging");
-        extract_archive(&bytes, ArchiveFormat::Zip, &staging).unwrap();
+        // Bug 9：解压入口现在吃**磁盘路径**（流式），不再把整包读进内存。
+        extract_archive(&archive, ArchiveFormat::Zip, &staging).unwrap();
         let flat = flatten_single_top_dir(&staging);
         assert_eq!(flat, staging.join("pkg-v1"));
         assert!(flat.join("bin").join("engine.exe").is_file());
@@ -2441,5 +3447,457 @@ mod tests {
         // 依赖为空 ⇒ 直接成功（不发起任何下载，也不改全局安装状态）。
         assert!(install_dependencies(&root, "demo", &[], &downloads_dir(&root)).is_ok());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// CMD-023（P0-3）：npm 包名 / 版本是 `npm install` 的位置参数，先按 npm 规则卡住。
+    #[test]
+    fn npm_package_and_version_are_validated_before_running_npm() {
+        for ok in ["left-pad", "lodash.get", "@scope/pkg", "a_b", "x1"] {
+            assert!(is_safe_npm_package(ok), "应当放行：{ok}");
+        }
+        for bad in [
+            "--registry=http://evil", // 选项注入
+            "-g",                     // 短选项
+            "OnlyUpper",              // npm 只接受小写
+            "a b",                    // 空格
+            "a/b",                    // 没 scope 的斜杠
+            "@scope",                 // 有 scope 没名字
+            "@scope/",                // 名字为空
+            ".hidden",                // 不能以 . 开头
+            "_private",               // 不能以 _ 开头
+            "pkg\u{0}x",              // NUL
+            "路径",                    // 非 ASCII
+            "",                       // 空
+        ] {
+            assert!(!is_safe_npm_package(bad), "应当拒绝：{bad:?}");
+        }
+        // 长度上限 214（npm 官方规则）。
+        assert!(is_safe_npm_package(&"a".repeat(214)));
+        assert!(!is_safe_npm_package(&"a".repeat(215)));
+
+        // 版本 / dist-tag：只留 `[A-Za-z0-9._+-]`（空格与 `:` 是位置参数的另一条裂缝）。
+        for ok in ["1.2.3", "2.0.0-beta.1", "latest", "next", "1.0.0+build.7"] {
+            assert!(is_safe_npm_version(ok), "应当放行：{ok}");
+        }
+        for bad in [
+            "",
+            "--force",
+            "--eval",
+            "git+ssh://e/x",
+            "file:../x",
+            "foo & calc",
+            "1.0.0; rm -rf /",
+            "1 2",
+            "a\nb",
+            "^1.0.0",
+            ">=1 <2",
+        ] {
+            assert!(!is_safe_npm_version(bad), "应当拒绝：{bad:?}");
+        }
+
+        // 依赖条目走同一条校验：注入式包名在任何 IO 之前就被拒。
+        let root = tmp_root("npm-spec");
+        let evil = vec![PluginDependency {
+            kind: "npm".into(),
+            package: "--registry=http://evil.example".into(),
+            ..Default::default()
+        }];
+        let err = install_dependencies(&root, "demo", &evil, &downloads_dir(&root))
+            .expect_err("注入式包名必须被拒");
+        assert!(err.contains("npm 包名不合法"), "{err}");
+        // 版本里塞 shell / 协议字符同样被拒。
+        let evil_version = vec![PluginDependency {
+            kind: "npm".into(),
+            package: "left-pad".into(),
+            version: "git+ssh://e/x".into(),
+            ..Default::default()
+        }];
+        let err = install_dependencies(&root, "demo", &evil_version, &downloads_dir(&root))
+            .expect_err("非法版本号必须被拒");
+        assert!(err.contains("npm 版本号不合法"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 安装 npm 依赖的命令行必须带 `--ignore-scripts` 与 `--`（位置参数分界）。
+    #[test]
+    fn npm_install_command_disables_lifecycle_scripts() {
+        let source = include_str!("plugin_market.rs");
+        let body = source
+            .split("fn install_npm_dependency")
+            .nth(1)
+            .expect("函数体存在")
+            .split("fn uninstall")
+            .next()
+            .unwrap();
+        for needle in ["--ignore-scripts", "\"--\"", "--prefix"] {
+            assert!(body.contains(needle), "npm 命令缺了 {needle}");
+        }
+    }
+
+    // ── CMD-049A：镜像 / 候选地址 / v2 清单 / 启用状态 / 本地安装 ──
+
+    #[test]
+    fn candidate_urls_orders_direct_then_mirrors_then_github_fallback() {
+        let primary = "https://github.com/o/r/releases/download/v1/p.zip";
+        let mirrors = vec!["https://mirror.example.com/p.zip".to_string()];
+        let prefixes = vec!["https://gh.example.com/".to_string()];
+        let urls = candidate_urls(primary, &mirrors, &prefixes);
+        assert_eq!(urls[0], primary, "直连必须排第一");
+        assert_eq!(urls[1], "https://mirror.example.com/p.zip");
+        let user = urls
+            .iter()
+            .position(|u| u.starts_with("https://gh.example.com/"))
+            .expect("用户前缀要出现");
+        let builtin = urls
+            .iter()
+            .position(|u| u.starts_with("https://gh-proxy.com/"))
+            .expect("内置前缀要出现");
+        assert!(user < builtin, "用户前缀必须排在内置前缀之前");
+        assert_eq!(
+            urls.len(),
+            urls.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            "候选地址必须去重"
+        );
+    }
+
+    #[test]
+    fn candidate_urls_drops_non_https_and_loopback_lookalikes() {
+        let urls = candidate_urls(
+            "https://ok.example.com/a.zip",
+            &[
+                "http://plain.example.com/a.zip".to_string(),
+                "https://127.0.0.1/a.zip".to_string(),
+                "https://localhost./a.zip".to_string(),
+            ],
+            &[],
+        );
+        assert_eq!(urls, vec!["https://ok.example.com/a.zip".to_string()]);
+    }
+
+    #[test]
+    fn github_fallbacks_build_jsdelivr_for_raw_urls() {
+        let raw = "https://raw.githubusercontent.com/LythrumMoon/lunac-plugins/main/index.json";
+        let out = github_fallbacks(raw, &[]);
+        assert!(out.contains(
+            &"https://cdn.jsdelivr.net/gh/LythrumMoon/lunac-plugins@main/index.json".to_string()
+        ));
+        assert!(out.contains(
+            &"https://fastly.jsdelivr.net/gh/LythrumMoon/lunac-plugins@main/index.json".to_string()
+        ));
+        assert!(
+            github_fallbacks("https://example.com/a.zip", &[]).is_empty(),
+            "不是 GitHub 地址就别凭空发明镜像"
+        );
+    }
+
+    #[test]
+    fn mirror_downloads_require_sha256() {
+        let primary = "https://github.com/o/r/releases/download/v1/p.zip";
+        assert!(require_sha_for_mirror(primary, primary, "").is_ok());
+        let mirror = "https://gh-proxy.com/https://github.com/o/r/releases/download/v1/p.zip";
+        assert!(
+            require_sha_for_mirror(primary, mirror, "").is_err(),
+            "走镜像没有 sha256 必须拒绝"
+        );
+        assert!(require_sha_for_mirror(primary, mirror, &"a".repeat(64)).is_ok());
+    }
+
+    #[test]
+    fn registry_config_roundtrips_and_rejects_bad_input() {
+        let root = tmp_root("registry");
+        let cfg = get_registry_config(&root);
+        assert_eq!(cfg.index_url, INDEX_URL, "缺文件必须回落内置索引");
+        assert!(cfg.builtin_prefixes && cfg.jsdelivr_fallback);
+
+        let saved = set_registry_config(
+            &root,
+            r#"{"indexUrl":"https://my.example.com/index.json","mirrorPrefixes":["https://m.example.com/"],"builtinPrefixes":false,"jsdelivrFallback":true}"#,
+        )
+        .expect("合法配置必须能落盘");
+        assert_eq!(saved.index_url, "https://my.example.com/index.json");
+        let reread = get_registry_config(&root);
+        assert_eq!(reread.index_url, "https://my.example.com/index.json");
+        assert!(!reread.builtin_prefixes);
+
+        assert!(set_registry_config(&root, r#"{"indexUrl":"http://x.example.com/i.json"}"#).is_err());
+        assert!(set_registry_config(&root, "not json").is_err());
+        assert_eq!(
+            get_registry_config(&root).index_url,
+            "https://my.example.com/index.json",
+            "坏配置不得破坏已有配置"
+        );
+        assert!(
+            set_registry_config(
+                &root,
+                r#"{"indexUrl":"https://a.example.com/i.json","mirrorPrefixes":["https://m.example.com"]}"#
+            )
+            .is_err(),
+            "前缀必须 https 且以 / 结尾"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn abi2_manifest_parses_all_kinds_and_ui_modes_without_js_entry() {
+        for kind in PLUGIN_KINDS {
+            for mode in UI_MODES {
+                let entry = match mode {
+                    "webview-local" => r#""ui":{"mode":"webview-local","entry":"ui/index.html"}"#,
+                    "webview-url" => {
+                        r#""ui":{"mode":"webview-url","url":"http://127.0.0.1:${PORT}/"}"#
+                    }
+                    "native-window" => {
+                        r#""ui":{"mode":"native-window","command":"bin/app.exe"}"#
+                    }
+                    _ => r#""ui":{"mode":"none"}"#,
+                };
+                let text = format!(
+                    r#"{{"id":"demo","name":"Demo","version":"2.0.0","abi":2,"kind":"{kind}","entry":"index.html",{entry}}}"#
+                );
+                let m = parse_manifest(&text)
+                    .unwrap_or_else(|e| panic!("kind={kind} mode={mode} 应当通过：{e}"));
+                assert_eq!(manifest_abi(&m), 2);
+                assert_eq!(ui_mode_of(&m), mode);
+                assert_eq!(m.kind.as_deref(), Some(kind));
+            }
+        }
+    }
+
+    #[test]
+    fn abi1_still_requires_js_entry_and_rejects_unknown_values() {
+        assert!(
+            parse_manifest(r#"{"id":"demo","name":"Demo","entry":"index.html"}"#).is_err(),
+            "abi 缺省 = 1，必须要求 .js 入口"
+        );
+        assert!(
+            parse_manifest(r#"{"id":"demo","name":"Demo","abi":3,"entry":"index.js"}"#).is_err(),
+            "abi 只允许 1 / 2"
+        );
+        assert!(
+            parse_manifest(
+                r#"{"id":"demo","name":"Demo","abi":2,"kind":"kernel-module","entry":"a.html"}"#
+            )
+            .is_err(),
+            "未知 kind 必须拒绝"
+        );
+        assert!(
+            parse_manifest(
+                r#"{"id":"demo","name":"Demo","abi":2,"entry":"a.html","ui":{"mode":"webview-url","url":"http://example.com/${PORT}/"}}"#
+            )
+            .is_err(),
+            "ui.url 必须指向回环"
+        );
+    }
+
+    #[test]
+    fn abi2_rejects_escaping_paths_in_ui_and_ai() {
+        assert!(
+            parse_manifest(
+                r#"{"id":"demo","name":"D","abi":2,"entry":"a.html","ui":{"mode":"webview-local","entry":"../secret.html"}}"#
+            )
+            .is_err(),
+            "ui.entry 不得越界"
+        );
+        assert!(
+            parse_manifest(
+                r#"{"id":"demo","name":"D","abi":2,"entry":"a.html","ui":{"mode":"native-window","command":"C:/Windows/system32/cmd.exe"}}"#
+            )
+            .is_err(),
+            "ui.command 必须是包内相对路径"
+        );
+        assert!(
+            parse_manifest(
+                r#"{"id":"demo","name":"D","abi":2,"entry":"a.html","ai":{"skills":["../../evil"]}}"#
+            )
+            .is_err(),
+            "ai.skills 不得越界"
+        );
+    }
+
+    #[test]
+    fn enable_state_persists_and_uninstall_clears_it() {
+        let root = tmp_root("enable");
+        let plugins = root.join("Modules");
+        fs::create_dir_all(&plugins).unwrap();
+        let dir = plugins.join("demo");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(MANIFEST_FILE), good_manifest("demo")).unwrap();
+        fs::write(dir.join("index.js"), "export default {}").unwrap();
+
+        assert!(is_enabled(&plugins, "demo"), "没记录 = 启用");
+        assert!(set_enabled("demo", false, &plugins).is_ok());
+        assert!(!is_enabled(&plugins, "demo"), "停用必须落盘");
+        assert!(
+            launchable_installed(&plugins).iter().all(|p| p.id != "demo"),
+            "停用的插件不该在可开窗列表里"
+        );
+        assert!(set_enabled("demo", true, &plugins).is_ok());
+        assert!(is_enabled(&plugins, "demo"));
+
+        assert!(set_enabled("../evil", true, &plugins).is_err());
+        assert!(set_enabled("nope", true, &plugins).is_err());
+
+        set_enabled("demo", false, &plugins).unwrap();
+        uninstall("demo", &plugins).unwrap();
+        assert!(!dir.exists());
+        assert!(
+            !read_enable_state(&plugins).contains_key("demo"),
+            "卸载后不该留下启用记录"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_local_copies_tree_and_validates_manifest() {
+        // 与 zip 那条测试共享全局安装闸（`INSTALL_BUSY`）：不串行化时两者并发跑，
+        // 会有一个撞上「已有一次安装在进行」而随机失败。
+        let _guard = serial();
+        let root = tmp_root("install-local");
+        let plugins = root.join("Modules");
+        fs::create_dir_all(&plugins).unwrap();
+        let src = root.join("source-plugin");
+        fs::create_dir_all(src.join("ui")).unwrap();
+        fs::write(
+            src.join(MANIFEST_FILE),
+            r#"{"id":"local-demo","name":"Local","abi":2,"kind":"webview","entry":"ui/index.html","ui":{"mode":"webview-local","entry":"ui/index.html"}}"#,
+        )
+        .unwrap();
+        fs::write(src.join("ui").join("index.html"), "<html>hi</html>").unwrap();
+
+        let id = install_local(src.to_string_lossy().as_ref(), &plugins).expect("本地安装应当成功");
+        assert_eq!(id, "local-demo");
+        assert!(plugins
+            .join("local-demo")
+            .join("ui")
+            .join("index.html")
+            .is_file());
+
+        let broken = root.join("broken");
+        fs::create_dir_all(&broken).unwrap();
+        fs::write(
+            broken.join(MANIFEST_FILE),
+            r#"{"id":"broken","name":"B","abi":2,"entry":"missing.html"}"#,
+        )
+        .unwrap();
+        assert!(install_local(broken.to_string_lossy().as_ref(), &plugins).is_err());
+        assert!(!plugins.join("broken").exists(), "失败不得留下目录");
+
+        assert!(install_local("Z:/no/such/dir", &plugins).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancel_flag_is_reset_by_every_install_entry_point() {
+        // Bug 1：旧实现在 `begin_install_state` 里只清暂停、不清取消 ⇒ 用户取消一次之后，
+        // 后续**所有**安装都会立刻报「已取消下载」，只能重启应用。三个入口都必须复位。
+        let _serial = serial();
+        for (label, reset) in [
+            (
+                "install_from_url",
+                reset_cancel_flags as fn(),
+            ),
+            ("begin_install_state", || {
+                begin_install_state("package", "", "https://example.com/p.zip", 0, 0)
+            }),
+        ] {
+            CANCEL_DEP_INSTALL.store(true, Ordering::Relaxed);
+            INSTALL_PAUSED.store(true, Ordering::Relaxed);
+            assert!(dep_install_cancelled(), "{label}: 前置条件没建立");
+            reset();
+            assert!(
+                !dep_install_cancelled(),
+                "{label}: 新安装必须清掉取消标志"
+            );
+            assert!(!INSTALL_PAUSED.load(Ordering::Relaxed), "{label}: 暂停标志也要清");
+        }
+        finish_install_state();
+    }
+
+    /// 同一进程里操作全局安装状态的测试必须串行（cargo 默认并发跑）。
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn zip_entry_limit_is_a_parameter_not_a_constant() {
+        let root = tmp_root("zip-limit");
+        let dest = root.join("out");
+        let bytes = zip_bytes(&[("a.txt", "a"), ("b.txt", "b")]);
+        assert!(
+            extract_zip(std::io::Cursor::new(bytes.clone()), &dest, 1024, 1).is_err(),
+            "条目数超过 max_entries 必须拒绝（Bug 8：调用方传的是依赖的上限）"
+        );
+        assert!(extract_zip(std::io::Cursor::new(bytes), &dest, 1024, 10).is_ok());
+        assert!(dest.join("a.txt").is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_local_accepts_a_zip_file_but_rejects_other_files() {
+        let _guard = serial();
+        let root = tmp_root("local-zip");
+        let plugins = root.join("plugins");
+        fs::create_dir_all(&plugins).expect("plugins dir");
+        let bytes = zip_bytes(&[
+            (MANIFEST_FILE, &good_manifest("localzip")),
+            ("index.js", "export default 1;"),
+        ]);
+        let zip_path = root.join("localzip.zip");
+        fs::write(&zip_path, &bytes).expect("write zip");
+
+        let id = install_local(&zip_path.to_string_lossy(), &plugins).expect("install local zip");
+        assert_eq!(id, "localzip");
+        assert!(
+            plugins.join("localzip").join("index.js").is_file(),
+            "解压后的文件必须落到 <plugins>/<id>/"
+        );
+        assert!(plugins.join("localzip").join(MANIFEST_FILE).is_file());
+
+        // 非 zip 的单文件必须被拒绝（不能当成目录，也不能静默解压失败）。
+        let text_path = root.join("nope.txt");
+        fs::write(&text_path, "hello").expect("write txt");
+        let err = install_local(&text_path.to_string_lossy(), &plugins).expect_err("reject txt");
+        assert!(err.contains(".zip"), "错误信息要说清只收文件夹或 .zip：{err}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_state_exposes_resumable_and_paused_flags() {
+        // Bug 10 的可见面：续传 / 暂停状态必须出现在快照里，否则界面不会显示「继续下载」。
+        let snapshot = serde_json::to_value(install_state()).expect("state json");        for field in ["resumable", "paused", "downloaded", "total", "active"] {
+            assert!(snapshot.get(field).is_some(), "快照缺字段 {field}");
+        }
+    }
+
+    #[test]
+    fn plugin_id_rule_matches_plugin_kv() {
+        // 两处判据必须逐字一致（见 `is_safe_id` 的注释）：否则「市场能装、kv 写不进」
+        // 或者反过来，而这套校验同时是路径穿越的第一道门。
+        for id in [
+            "demo",
+            "a.b",
+            "plugin_2-name",
+            "My_Plugin-2",
+            "..",
+            ".",
+            ".hidden",
+            "a..b",
+            "",
+            "a/b",
+            "a\\b",
+            "with space",
+            "插件",
+        ] {
+            let market = is_safe_id(id);
+            let kv = crate::plugin_kv::check_id_for_test(id).is_ok();
+            assert_eq!(market, kv, "id={id:?} 两处判断不一致（market={market} kv={kv}）");
+        }
+        assert!(
+            is_safe_id("a".repeat(64).as_str()),
+            "64 字符（MAX_ID_CHARS）应当放行"
+        );
+        assert!(!is_safe_id("a".repeat(65).as_str()));
     }
 }

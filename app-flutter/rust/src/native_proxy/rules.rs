@@ -38,20 +38,52 @@ pub enum RuleKind {
     Match,
 }
 
+/// 规则命中后的处置：**三态**（`REJECT` 规则必须真的拒连，不能退化成走节点）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleAction {
+    Direct,
+    Proxy,
+    Reject,
+}
+
+impl RuleAction {
+    /// 从策略位解析：`REJECT` / `REJECT-DROP` ⇒ 拒绝；`DIRECT` ⇒ 直连；其余 ⇒ 走节点。
+    ///
+    /// 旧实现只有 `proxy: bool`：`REJECT` 落到 `policy != "DIRECT"` 的 else 分支，
+    /// 于是「被广告规则拦下的域名」被**送去走节点**——既没拦住，还多绕一圈（P0-8）。
+    pub fn from_policy(policy: &str) -> Self {
+        let text = policy.trim().to_ascii_uppercase();
+        match text.as_str() {
+            "DIRECT" => RuleAction::Direct,
+            // Clash 的两个拒绝策略都要真拒。
+            "REJECT" | "REJECT-DROP" | "REJECT-TINYGIF" => RuleAction::Reject,
+            _ => RuleAction::Proxy,
+        }
+    }
+
+    /// 日志区展示用的策略名。
+    pub fn label(self) -> &'static str {
+        match self {
+            RuleAction::Direct => "DIRECT",
+            RuleAction::Proxy => "PROXY",
+            RuleAction::Reject => "REJECT",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rule {
     pub kind: RuleKind,
     /// 规则值（域名 / 关键字）；IP 规则与 MATCH 为空串。**统一小写**。
     pub value: String,
-    /// 命中后是否走节点：`true` = 走节点，`false` = 直连。
-    /// 来自规则第三段（`DOMAIN,x,DIRECT`）与插件的黑名单层（名单内直连）。
-    pub proxy: bool,
+    /// 命中后的处置：直连 / 走节点 / 拒绝（见 [`RuleAction`]）。
+    pub action: RuleAction,
 }
 
 impl Rule {
     /// 这条规则「写出来长什么样」（日志区展示命中的是哪一条）。
     pub fn label(&self) -> String {
-        let policy = if self.proxy { "PROXY" } else { "DIRECT" };
+        let policy = self.action.label();
         match &self.kind {
             RuleKind::Domain => format!("DOMAIN,{},{}", self.value, policy),
             RuleKind::DomainSuffix => format!("DOMAIN-SUFFIX,{},{}", self.value, policy),
@@ -85,13 +117,14 @@ pub fn parse_rule(line: &str) -> Option<Rule> {
         return Some(Rule {
             kind: RuleKind::Match,
             value: String::new(),
-            proxy: policy != "DIRECT",
+            action: RuleAction::from_policy(&policy),
         });
     }
     let value = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-    // 第三段是策略位（Clash 写法）：`DIRECT` ⇒ 命中直连，其余（PROXY / 省略）⇒ 走节点。
+    // 第三段是策略位（Clash 写法）：`DIRECT` ⇒ 直连，`REJECT`/`REJECT-DROP` ⇒ 拒绝，
+    // 其余（PROXY / 省略）⇒ 走节点。
     let policy = parts.next().unwrap_or("").trim().to_ascii_uppercase();
-    let proxy = policy != "DIRECT";
+    let action = RuleAction::from_policy(&policy);
     let kind = match head.as_str() {
         "DOMAIN" => RuleKind::Domain,
         "DOMAIN-SUFFIX" => RuleKind::DomainSuffix,
@@ -116,7 +149,7 @@ pub fn parse_rule(line: &str) -> Option<Rule> {
     if value.is_empty() {
         return None;
     }
-    Some(Rule { kind, value, proxy })
+    Some(Rule { kind, value, action })
 }
 
 /// 把插件的「规则配置文件」展开成规则层：**黑名单 ⇒ 名单内直连；白名单 ⇒ 名单内走节点**。
@@ -142,7 +175,12 @@ pub fn domain_rules(rule_mode: &str, domains: &[String]) -> Vec<Rule> {
         out.push(Rule {
             kind: RuleKind::DomainSuffix,
             value,
-            proxy: whitelist,
+            // 白名单 ⇒ 名单内走节点；黑名单 ⇒ 名单内直连。
+            action: if whitelist {
+                RuleAction::Proxy
+            } else {
+                RuleAction::Direct
+            },
         });
     }
     out
@@ -217,7 +255,8 @@ pub fn decide_with_geoip(
     process: Option<&str>,
     geoip: Option<&GeoIp>,
 ) -> bool {
-    decide_rule_with_geoip(rules, host, literal_ip, process, geoip).map_or(false, |rule| rule.proxy)
+    decide_rule_with_geoip(rules, host, literal_ip, process, geoip)
+        .is_some_and(|rule| rule.action == RuleAction::Proxy)
 }
 
 /// 命中的**第一条**规则（`None` = 没有命中，或目标是本机 / 私网）。
@@ -503,14 +542,21 @@ mod tests {
     fn match_policy_is_the_second_field() {
         let proxy = parse_rule("MATCH,PROXY").unwrap();
         assert_eq!(proxy.label(), "MATCH,PROXY");
-        assert!(proxy.proxy);
+        assert_eq!(proxy.action, RuleAction::Proxy);
         let direct = parse_rule("MATCH,DIRECT").unwrap();
         assert_eq!(direct.label(), "MATCH,DIRECT");
-        assert!(!direct.proxy);
+        assert_eq!(direct.action, RuleAction::Direct);
         // 省略策略位 ⇒ 与 v1 一致，命中即走节点。
         let bare = parse_rule("MATCH").unwrap();
-        assert!(bare.proxy);
+        assert_eq!(bare.action, RuleAction::Proxy);
         assert_eq!(bare.value, "");
+        // P0-8：`REJECT` / `REJECT-DROP` 必须解析成「拒绝」，不能退化成走节点。
+        let reject = parse_rule("MATCH,REJECT").unwrap();
+        assert_eq!(reject.action, RuleAction::Reject);
+        assert_eq!(reject.label(), "MATCH,REJECT");
+        let drop = parse_rule("DOMAIN,ads.example,REJECT-DROP").unwrap();
+        assert_eq!(drop.action, RuleAction::Reject, "REJECT-DROP 也要真拒绝");
+        assert_eq!(drop.label(), "DOMAIN,ads.example,REJECT");
     }
 
     /// 插件「规则配置文件」：黑名单 ⇒ 名单内直连；白名单 ⇒ 名单内走节点。
@@ -525,14 +571,14 @@ mod tests {
         ];
         let black = domain_rules("blacklist", &domains);
         assert_eq!(black.len(), 2, "注释 / 空行 / 非法值必须跳过");
-        assert!(black.iter().all(|rule| !rule.proxy));
+        assert!(black.iter().all(|rule| rule.action == RuleAction::Direct));
         assert!(!decide(&black, "www.baidu.com", None, None));
         assert!(!decide(&black, "a.qq.com", None, None));
         // 黑名单只覆盖名单内；名单外照常走（交给后面的规则 / 默认直连）。
         assert!(decide_rule(&black, "example.org", None, None).is_none());
 
         let white = domain_rules("whitelist", &domains);
-        assert!(white.iter().all(|rule| rule.proxy));
+        assert!(white.iter().all(|rule| rule.action == RuleAction::Proxy));
         assert!(decide(&white, "www.baidu.com", None, None));
         assert!(decide_rule(&white, "example.org", None, None).is_none());
     }

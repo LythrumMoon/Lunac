@@ -602,6 +602,53 @@ const READONLY_SUBCOMMANDS: &[(&str, &[&str])] = &[
 /// 只认版本 / 帮助这类「不改任何东西」的 flag：`git --version`、`python -V`。
 const READONLY_FLAGS: &[&str] = &["--version", "-v", "-V", "--help", "-h"];
 
+/// 「看着只读、实则带写入 / 执行开关」的参数（CMD-028 P1-27）。
+///
+/// 这是白名单档最容易漏的一类：命令词本身是只读的，**某一个 flag 却能写文件或起进程**。
+/// 实测三个具体的洞（每条都能零询问地落地效果）：
+///   · `rg --pre 'curl … | sh' pattern` —— `--pre` 指定一个**预处理器命令**并真的执行它，
+///     而 `rg` 在 `READONLY_COMMANDS` 里 ⇒ 等于白名单档自动放行任意命令执行；
+///   · `rg --pre-glob` 同上（它只是在为 `--pre` 配对）；
+///   · `git diff --output=已存在文件` / `git log --output=…` —— 直接把 diff **写进文件**，
+///     而 `git diff` / `git log` 都在只读子命令表里；
+///   · `tree -o 文件` —— `tree` 也在白名单里（`-o` 就是输出到文件）。
+/// 判据一律**收紧**（命中就不给只读结论）：代价只是多弹一张卡，
+/// 而漏掉任何一条都等于「白名单档静默执行了写操作 / 任意命令」。
+const READONLY_WRITE_FLAGS: &[&str] = &[
+    "--output",
+    "-o",
+    "--pre",
+    "--pre-glob",
+    "--exec",
+    "--file",
+    "--save",
+    "--write",
+    "--dump",
+];
+
+/// 命令行里是否出现了「会写文件 / 会起进程」的 flag。
+///
+/// 只在**完整的可见命令**上跑（引号已除、单引号内容已抹）：
+/// 参数顺序、`=` / 空格两种写法都覆盖；`-o` 要求后面确实跟着一个值（`-o=…` 或 `-o 值`），
+/// 免得把 `-out` / `-o1` 这类别的 flag 当成命中（那是宁可漏放的方向……**不**，这里宁可多拦，
+/// 所以只对精确单词 / 精确前缀判）。
+fn has_write_flag(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    let toks: Vec<&str> = lower.split_whitespace().collect();
+    for (i, t) in toks.iter().enumerate() {
+        // `--output=f` / `--output f` / `--pre=cmd`
+        let head = t.split('=').next().unwrap_or(t);
+        if READONLY_WRITE_FLAGS.contains(&head) {
+            return true;
+        }
+        // `-o file`（单个字母的短 flag 才会被当成「要一个值」，避免 `-out` 误判）
+        if *t == "-o" && i + 1 < toks.len() {
+            return true;
+        }
+    }
+    false
+}
+
 /// 「可证只读」的唯一入口。**任一条件证不出来就返回 false**。
 fn is_provably_readonly(command: &str, rep: &Report) -> bool {
     let cmd = command.trim();
@@ -615,6 +662,10 @@ fn is_provably_readonly(command: &str, rep: &Report) -> bool {
     }
     // ① 写文件通道（`> f` / `>> f` / `>& f`）。`2>&1` 这类 fd 复制不是写文件，先摘掉。
     if has_output_redirection(cmd) {
+        return false;
+    }
+    // ①b 写文件 / 起进程的 flag（`--output=` / `--pre` / `-o`，见 `READONLY_WRITE_FLAGS`）。
+    if has_write_flag(&dequote(cmd, true)) {
         return false;
     }
     // ② 串联 / 管道：保守档**不**逐段判定（多段全绿才放行会显著扩大判定面）。
@@ -648,12 +699,49 @@ fn readonly_hit(cmd: &str) -> bool {
     else {
         return false;
     };
+    // CMD-028 P1-27：**git 的全局选项**必须跳过再取子命令。
+    //
+    // `git -c core.pager=/bin/sh -p log` 的第二个词是 `-c`，不是 `log` ⇒ 旧实现
+    // 落进 `second.starts_with('-')` 那条，靠 `READONLY_FLAGS` 判假 —— 结论是「不是
+    // 只读」，看起来安全。但真正的问题是它把**带值的全局选项**当成了子命令位：
+    // `git -c … log --output=f`、`git --git-dir=… diff --output=f` 这类命令的危险
+    // 部分（`--output`）根本没被 `readonly_hit` 看到，靠 `has_write_flag` 兜住；
+    // 而 `--pager` / `-c` 还能把 git 变成一个**起进程**的通道。
+    // 判据：跳过所有以 `-` 开头的 token（及其值），第一个非 `-` 的词才是子命令；
+    // 途中出现 `-c` / `-p` / `--exec-path` / `--upload-pack` / `--config` 一律不给只读
+    // 结论（它们都能把外部命令接进来）。
+    // PowerShell 的 `-Recurse` 之类同样以 `-` 开头，跳过对它们也无害（白名单里没有）。
+    let mut it = tokens(rest).into_iter();
+    let mut second: Option<String> = None;
+    while let Some((_, tok)) = it.next() {
+        let t = tok.trim_matches(|c| c == '"' || c == '\'');
+        if t.starts_with('-') {
+            let head = t.split('=').next().unwrap_or(t).to_ascii_lowercase();
+            if matches!(
+                head.as_str(),
+                "-c" | "-p" | "--config" | "--pager" | "--exec-path" | "--upload-pack"
+                    | "--receive-pack" | "--template" | "--work-tree" | "--git-dir"
+            ) {
+                return false;
+            }
+            // `git --version` / `python -V`：版本 / 帮助 flag 本身就是「子命令位」，
+            // 它们不改任何东西，所以直接算命中白名单（否则跳过之后会变成「没有子命令」
+            // 而误判成不放行 —— 那是把一条公认安全的命令降级成要弹卡，属于改坏行为）。
+            if READONLY_FLAGS.contains(&head.as_str()) {
+                return true;
+            }
+            // `-c key=value` 的值是**下一个 token**：只有确实带值时才吞掉它。
+            if t == "-c" || t == "-p" || t == "--config" {
+                let _ = it.next();
+            }
+            continue;
+        }
+        second = Some(t.to_ascii_lowercase());
+        break;
+    }
     // 第二个词必须落在白名单里（或是不改任何东西的版本/帮助 flag）。
     // 只有命令词、没有子命令（如裸 `git`）也不放行：它会喷一大段帮助或报错。
-    let Some((_, second)) = tokens(rest).into_iter().next() else {
-        return false;
-    };
-    let second = second.trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
+    let Some(second) = second else { return false };
     if second.starts_with('-') {
         return READONLY_FLAGS.contains(&second.as_str());
     }

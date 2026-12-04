@@ -40,10 +40,13 @@ class ClipboardEntry {
   String get preview {
     final raw = isFile ? _basename(text) : text;
     final oneLine = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
-    if (oneLine.length <= 80) {
+    // 按 **code point** 截断：`substring` 走 UTF-16 code unit，第 80 个单元
+    // 正好落在 emoji 的代理对中间时会留下孤立代理项（界面显示成方框）。
+    final runes = oneLine.runes;
+    if (runes.length <= 80) {
       return oneLine;
     }
-    return '${oneLine.substring(0, 80)}…';
+    return '${String.fromCharCodes(runes.take(80))}…';
   }
 
   /// 文本条目的「N 字符」提示；文件条目为空串（v1 `clipboard.chars` 同文案）。

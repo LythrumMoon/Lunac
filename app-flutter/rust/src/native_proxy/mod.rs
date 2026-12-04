@@ -55,9 +55,19 @@ pub mod uot;
 pub mod vless;
 pub mod vmess;
 pub mod xudp;
+// Windows TUN 模式（2026-11-24，CMD-037）：Wintun 动态加载 + 安装器、
+// 网卡/路由生命周期与出站绑定、纯 Rust Fake-IP 池、IPv4 TCP NAT / UDP 路由。
+// `fakeip` / `tun` 的包解析与 NAT 表是纯 Rust（各平台都编译、单测照跑），
+// 只有真正碰驱动与 winsock 的部分按 `cfg(windows)` 收口。
+pub mod fakeip;
+pub mod tun;
+#[cfg(windows)]
+pub mod tun_win;
+#[cfg(windows)]
+pub mod wintun;
 
 use std::collections::{HashMap, VecDeque};
-use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -698,6 +708,31 @@ pub fn encode_target(host: &str, port: u16) -> Vec<u8> {
     out
 }
 
+/// 拼 `authority`（`host:port`），IPv6 **必须带方括号**：`[2001:db8::1]:443`。
+///
+/// 漏了括号就变成 `2001:db8::1:443` —— 主机与端口没法区分，`Host:` 头、
+/// CONNECT 行、SNI 全部写错（P1 的「IPv6 节点握手失败 / 伪装域名不对」）。
+pub fn authority(host: &str, port: u16) -> String {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if bare.contains(':') {
+        format!("[{bare}]:{port}")
+    } else {
+        format!("{bare}:{port}")
+    }
+}
+
+/// 去掉 IPv6 地址的方括号（`[::1]` ⇒ `::1`）；非 IPv6 原样返回。
+///
+/// 分享链接 / Clash YAML 里的 IPv6 有时带括号，直接拿去 `to_socket_addrs` 会解析失败。
+pub fn strip_brackets(host: &str) -> &str {
+    let trimmed = host.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('[') && trimmed.ends_with(']') {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
 /// 入站连接共享的状态（accept 线程与每个连接线程只读它）。
 pub struct Shared {
     pub nodes: Vec<Node>,
@@ -747,10 +782,13 @@ impl Shared {
         if let Some(rule) =
             rules::decide_rule_with_geoip(&self.rules, host, literal, process, self.geoip.as_ref())
         {
-            return if rule.proxy {
-                self.node_route(Some(rule.label()))
-            } else {
-                (Route::Direct, format!("命中 {}", rule.label()))
+            // 三态（P0-8）：`REJECT` 规则必须真的断连，旧实现把它当「走节点」放过去了。
+            return match rule.action {
+                rules::RuleAction::Proxy => self.node_route(Some(rule.label())),
+                rules::RuleAction::Direct => (Route::Direct, format!("命中 {}", rule.label())),
+                rules::RuleAction::Reject => {
+                    (Route::Rejected, format!("命中 {}", rule.label()))
+                }
             };
         }
         if self.fallback_proxy {
@@ -929,11 +967,21 @@ fn status_json_locked(guard: &EngineState) -> String {
         "active": guard.active,
         "mode": guard.mode.as_str(),
         "traffic": { "up": up, "down": down },
+        // TUN 摘要跟着状态一起下发：面板一次轮询就能同时更新引擎与 TUN 两块。
+        // 这里只读 `tun_is_running()`，不碰驱动、不加载 DLL。
+        "tun": {
+            "running": tun_is_running(),
+            "supported": cfg!(windows),
+        },
         "nodes": nodes,
         "skipped": guard.skipped,
         "error": guard.error,
     })
     .to_string()
+}
+
+pub fn is_running() -> bool {
+    state().lock().map(|guard| guard.running).unwrap_or(false)
 }
 
 pub fn status_json() -> String {
@@ -1019,10 +1067,8 @@ pub fn start_json(payload: &str) -> String {
             }
         },
     };
-    if let Err(e) = listener.set_nonblocking(true) {
-        return serde_json::json!({ "ok": false, "error": format!("设置非阻塞失败：{e}") })
-            .to_string();
-    }
+    // 监听套接字保持**阻塞**：`accept_loop` 现在靠阻塞 accept 等连接，不再用
+    // 30 ms 轮询空转（P1-18）。端口占用的判断在上面 `bind` 时就已完成。
     let active = config.active.min(config.nodes.len() - 1);
     let shared = Arc::new(Shared {
         nodes: config.nodes.clone(),
@@ -1057,25 +1103,91 @@ pub fn start_json(payload: &str) -> String {
         .to_string()
 }
 
-fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
-    while shared.alive.load(Ordering::Relaxed) {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let shared = shared.clone();
-                let _ = thread::Builder::new()
-                    .name("lunac-native-proxy-conn".to_string())
-                    .spawn(move || server::handle_client(stream, shared));
+/// 敲一下监听端口，把阻塞在 `accept()` 里的线程唤醒（P0-4）。
+///
+/// 置位 `alive = false` 只是让 `accept_loop` **下次**检查时退出；它当时正卡在内核的
+/// `accept` 里，可能几分钟都不会醒 —— 期间 7890 一直被占着，`stop` 之后立刻 `start`
+/// 只能换端口。这里连一次让它返回、看到标志位后收摊。
+///
+/// 连接本身在**后台线程**里做、不等它：某些 Windows 网络栈（WFP 过滤规则）上，
+/// 回环里「已关闭端口的 connect」会卡住 1–2 秒才回 RST，主线程不能陪着等。
+/// 真正的同步点是 [`wait_port_released`]（能不能重新 bind），连接快慢无所谓。
+fn wake_accept(port: u16) {
+    if port == 0 {
+        return;
+    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let _ = thread::Builder::new()
+        .name("lunac-native-proxy-wake".to_string())
+        .spawn(move || {
+            // 端口已经关了（accept 线程抢先退出）时 connect 失败：目的已达成，不必重试。
+            if let Ok(stream) = TcpStream::connect(addr) {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
             }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(30));
+        });
+}
+
+/// 等 accept 线程收摊（`listener` 析构后端口才真正空出来）。
+///
+/// 上限 1 秒：正常情况下几毫秒就完成；超时也不报错（端口会被 OS 在进程退出时收回，
+/// 只是这次 `stop` 之后立刻 `start` 可能要换端口）。
+fn wait_port_released(port: u16) {
+    if port == 0 {
+        return;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while std::time::Instant::now() < deadline {
+        match TcpListener::bind(("127.0.0.1", port)) {
+            // 抢到就能立刻放掉 —— 说明原监听套接字已经析构。
+            Ok(listener) => {
+                drop(listener);
+                return;
             }
-            Err(_) => break,
+            Err(_) => thread::sleep(Duration::from_millis(5)),
         }
     }
 }
 
-/// 停止引擎。
+fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
+    // 阻塞 accept（P1-18）：旧实现在 WouldBlock 上 `sleep(30ms)` 空转 —— 引擎空跑的
+    // 时候这条线程每秒醒 33 次，纯粹白烧 CPU。改成阻塞之后，没连接进来就一直在内核里等。
+    // 监听套接字原本设成非阻塞是为了「启动时能立刻发现端口占用」，那个判断已经完成；
+    // 这里显式改回阻塞。停止时由 `stop_json` → `wake_accept` 连一下把 accept 打醒，
+    // 本循环看到 `alive == false` 就退出，`listener` 随之析构、端口释放（P0-4）。
+    let _ = listener.set_nonblocking(false);
+    while shared.alive.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                // Windows 上 accept 出来的套接字可能继承监听套接字的状态；
+                // 不显式改回阻塞，SOCKS5 握手 / CONNECT 后的 TLS 交接会立刻 WouldBlock，
+                // 表现为「HTTP 能打开、HTTPS / YouTube 全部超时」。
+                let _ = stream.set_nonblocking(false);
+                let shared = shared.clone();
+                // 连接上限在 `handle_client` 里用 `ConnectionSlot` 控（满员即关对端），
+                // 所以这里不必先判名额再 spawn。
+                let _ = thread::Builder::new()
+                    .name("lunac-native-proxy-conn".to_string())
+                    .spawn(move || server::handle_client(stream, shared));
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // 极少数平台仍会回 WouldBlock；只在这一种情况下退让，且退让自己会被
+                // 下一次 accept 唤醒（不是固定节拍轮询）。
+                thread::sleep(Duration::from_millis(30));
+            }
+            Err(error) => {
+                eprintln!("[lunac-proxy] accept 失败，监听线程退出：{error}");
+                break;
+            }
+        }
+    }
+}
+
+/// 停止引擎。**顺带把 TUN 一起关掉** —— 留着 TUN 就意味着留着「所有流量进黑洞」
+/// 的 `0.0.0.0/1` 路由，这是最不能出现的残留（见命令里的硬要求）。
 pub fn stop_json() -> String {
+    // TUN 先停：它自己的锁顺序是「TUN 锁 → 引擎锁」，这里先拿 TUN 锁再放掉，避免反转。
+    let tun_error = stop_tun_locked();
     let mut guard = match state().lock() {
         Ok(guard) => guard,
         Err(_) => {
@@ -1083,7 +1195,13 @@ pub fn stop_json() -> String {
         }
     };
     if let Some(shared) = guard.shared.take() {
-        shared.alive.store(false, Ordering::Relaxed);
+        shared.alive.store(false, Ordering::Release);
+        // `accept_loop` 阻塞在 `listener.accept()` 里，光置位标志它不会醒 ——
+        // 不敲一下门，7890 会一直占着（下次启动只能换端口）、线程也吊着（P0-4）。
+        wake_accept(guard.port);
+        // 敲门只是「通知」；真正放掉端口的是 accept 线程醒来后 `listener` 的析构。
+        // 这里等它落地（上限 1s），让 `stop()` 返回时端口**确实**已可用。
+        wait_port_released(guard.port);
     }
     // AnyTLS / TUIC / mux 的复用连接不跟监听线程一起收：停引擎时显式关掉，不等空闲超时。
     anytls::close_all_sessions();
@@ -1093,7 +1211,7 @@ pub fn stop_json() -> String {
     guard.port = 0;
     guard.error.clear();
     let status = status_json_locked(&guard);
-    serde_json::json!({ "ok": true, "error": "", "status": serde_json::from_str::<serde_json::Value>(&status).unwrap_or_default() })
+    serde_json::json!({ "ok": true, "error": tun_error, "status": serde_json::from_str::<serde_json::Value>(&status).unwrap_or_default() })
         .to_string()
 }
 
@@ -1142,8 +1260,222 @@ pub fn set_mode_json(text: &str) -> String {
         .to_string()
 }
 
-/// 节点时延：**经节点**对一个直连可达的明文 HTTP 站发 `HEAD /`，量到**第一个响应字节**。
+// ─────────────────────────── Windows TUN 生命周期 ───────────────────────────
+
+/// TUN 会话的进程级状态。与引擎状态**分开**加锁：TUN 线程会长时间持有自己的锁，
+/// 不能让它阻塞面板的状态轮询。
+struct TunState {
+    /// 运行中的会话；`None` = 未开启。
+    handle: Option<tun::TunHandle>,
+    /// 最后一次失败原因（中文，直接展示）。
+    last_error: String,
+}
+
+fn tun_state() -> &'static Mutex<TunState> {
+    static TUN: OnceLock<Mutex<TunState>> = OnceLock::new();
+    TUN.get_or_init(|| {
+        Mutex::new(TunState {
+            handle: None,
+            last_error: String::new(),
+        })
+    })
+}
+
+/// TUN 是否正在运行（`status_json` 与面板共用）。
+pub fn tun_is_running() -> bool {
+    tun_state()
+        .lock()
+        .map(|guard| guard.handle.is_some())
+        .unwrap_or(false)
+}
+
+/// TUN 状态 JSON：驱动 / 提权 / 会话三层信息一次给全，界面据此决定显示哪个按钮。
 ///
+/// 不加载 DLL、不改任何全局状态 —— 面板每次刷新都会调它，必须是纯读。
+pub fn tun_status_json(root: &std::path::Path) -> String {
+    #[cfg(not(windows))]
+    {
+        let _ = root;
+        return serde_json::json!({
+            "supported": false,
+            "running": false,
+            "installed": false,
+            "elevated": false,
+            "needsElevation": false,
+            "needsDriver": false,
+            "error": "TUN 模式仅在 Windows 上可用",
+        })
+        .to_string();
+    }
+    #[cfg(windows)]
+    {
+        let driver = wintun::driver_status(root);
+        let elevated = tun_win::is_elevated();
+        let (running, listener_port, if_index, outbound, last_error) = match tun_state().lock() {
+            Ok(guard) => match &guard.handle {
+                Some(handle) => (
+                    true,
+                    handle.listener_port(),
+                    handle.if_index(),
+                    handle.outbound_if_index(),
+                    guard.last_error.clone(),
+                ),
+                None => (false, 0, 0, 0, guard.last_error.clone()),
+            },
+            Err(_) => (false, 0, 0, 0, "TUN 状态锁不可用".to_string()),
+        };
+        let network = tun_win::network_summary();
+        serde_json::json!({
+            "supported": true,
+            "running": running,
+            "installed": driver.available,
+            "driverPath": driver.path.map(|path| path.display().to_string()).unwrap_or_default(),
+            "elevated": elevated,
+            // 两个「需要用户动手」的状态分开给：先提权，再装驱动，顺序不能反。
+            "needsElevation": !elevated && !running,
+            "needsDriver": elevated && !driver.available,
+            "driverReason": driver.reason,
+            "adapter": wintun::ADAPTER_NAME,
+            "listenerPort": listener_port,
+            "ifIndex": if_index,
+            "outboundIfIndex": outbound,
+            "dns": network,
+            "error": last_error,
+        })
+        .to_string()
+    }
+}
+
+/// 开启 TUN。要求：Windows + 管理员 + 有 `wintun.dll` + 引擎已经在跑。
+pub fn tun_start_json(root: &std::path::Path) -> String {
+    #[cfg(not(windows))]
+    {
+        let _ = root;
+        return serde_json::json!({ "ok": false, "error": "TUN 模式仅在 Windows 上可用" })
+            .to_string();
+    }
+    #[cfg(windows)]
+    {
+        if !tun_win::is_elevated() {
+            return serde_json::json!({
+                "ok": false,
+                "error": "TUN 需要管理员权限：请先「以管理员身份重启」",
+            })
+            .to_string();
+        }
+        if wintun::locate_driver(root).is_none() {
+            return serde_json::json!({
+                "ok": false,
+                "error": wintun::driver_status(root).reason,
+            })
+            .to_string();
+        }
+        // 引擎必须在跑：TUN 的每条连接都要经过 `shared.decide_route` + `server::dial`。
+        let shared = match state().lock() {
+            Ok(guard) => match &guard.shared {
+                Some(shared) if guard.running => Arc::clone(shared),
+                _ => {
+                    return serde_json::json!({
+                        "ok": false,
+                        "error": "请先启动本地代理引擎，再开启 TUN 模式",
+                    })
+                    .to_string()
+                }
+            },
+            Err(_) => {
+                return serde_json::json!({ "ok": false, "error": "引擎状态锁不可用" }).to_string()
+            }
+        };
+
+        let mut guard = match tun_state().lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return serde_json::json!({ "ok": false, "error": "TUN 状态锁不可用" }).to_string()
+            }
+        };
+        if guard.handle.is_some() {
+            return serde_json::json!({ "ok": true, "error": "", "already": true }).to_string();
+        }
+        // 上次崩掉留下的 /1 路由先清掉，否则新会话的 `GetBestRoute2` 会问到我们自己。
+        let stale = tun_win::cleanup_stale_tun_routes();
+        match tun::TunHandle::start(root, shared) {
+            Ok(handle) => {
+                guard.handle = Some(handle);
+                guard.last_error.clear();
+                serde_json::json!({ "ok": true, "error": "", "staleRoutes": stale }).to_string()
+            }
+            Err(reason) => {
+                guard.last_error = reason.clone();
+                serde_json::json!({ "ok": false, "error": reason }).to_string()
+            }
+        }
+    }
+}
+
+/// 关闭 TUN（幂等）。
+pub fn tun_stop_json() -> String {
+    let error = stop_tun_locked();
+    serde_json::json!({ "ok": error.is_empty(), "error": error }).to_string()
+}
+
+/// 真正停会话的内部实现（`stop_json` 也用它）。返回非空字符串表示「停不干净」。
+fn stop_tun_locked() -> String {
+    let mut guard = match tun_state().lock() {
+        Ok(guard) => guard,
+        Err(_) => return "TUN 状态锁不可用".to_string(),
+    };
+    let Some(handle) = guard.handle.take() else {
+        return String::new();
+    };
+    handle.stop();
+    #[cfg(windows)]
+    {
+        // 兜底：即便会话正常收尾，也把可能残留的 /1 路由再扫一遍。
+        tun_win::cleanup_stale_tun_routes();
+        tun_win::disarm_outbound();
+    }
+    guard.last_error.clear();
+    String::new()
+}
+
+/// 安装 `wintun.dll`（下载 + 校验 + 解包），**只写文件不改状态** —— 是否随后开启由界面决定。
+pub fn tun_install_driver_json(root: &std::path::Path) -> String {
+    #[cfg(not(windows))]
+    {
+        let _ = root;
+        return serde_json::json!({ "ok": false, "error": "TUN 模式仅在 Windows 上可用" })
+            .to_string();
+    }
+    #[cfg(windows)]
+    {
+        match wintun::install_wintun_driver(root) {
+            Ok(path) => serde_json::json!({
+                "ok": true,
+                "error": "",
+                "path": path.display().to_string(),
+            })
+            .to_string(),
+            Err(reason) => serde_json::json!({ "ok": false, "error": reason }).to_string(),
+        }
+    }
+}
+
+/// 以管理员身份重启本程序。
+pub fn relaunch_elevated_json() -> String {
+    #[cfg(not(windows))]
+    {
+        return serde_json::json!({ "ok": false, "error": "仅 Windows 支持提权重启" }).to_string();
+    }
+    #[cfg(windows)]
+    {
+        match tun_win::relaunch_elevated() {
+            Ok(()) => serde_json::json!({ "ok": true, "error": "" }).to_string(),
+            Err(reason) => serde_json::json!({ "ok": false, "error": reason }).to_string(),
+        }
+    }
+}
+
+/// 节点时延：**经节点**对一个直连可达的明文 HTTP 站发 `HEAD /`，量到**第一个响应字节**。
 /// 与 v1 同口径（2026-11-03）：目标是 `www.baidu.com:80`，失败**如实报错，不回退 TCP 建连**
 /// （TCP 建连只证明「能连到节点服务器」，数字会偏乐观）。
 pub fn delay_json(index: usize) -> String {
@@ -1370,6 +1702,21 @@ fn parse_country_response(raw: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// 进程级复用会话池（anytls / mux / tuic）的测试互斥锁。
+    ///
+    /// 这些池是进程级的，而 `stop_json()` 会关掉全部会话（这是正确行为）。Cargo 默认
+    /// 多线程跑测试，于是「停引擎」的用例会把并行跑着的「复用会话」用例打断。凡是
+    /// **碰这些池**的用例都先拿这把锁 —— 串行化只影响这几条用例，代价毫秒级。
+    static SESSION_POOL_LOCK: Mutex<()> = Mutex::new(());
+
+    /// 持锁跑一段会碰进程级会话池的测试体（跨模块给 anytls / mux 的用例复用）。
+    pub(crate) fn with_session_pool_lock<T>(body: impl FnOnce() -> T) -> T {
+        let _guard = SESSION_POOL_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        body()
+    }
+
     #[test]
     fn encode_target_uses_socks_address_types() {
         let ipv4 = encode_target("1.2.3.4", 80);
@@ -1476,8 +1823,10 @@ rules:
                 .map(|rule| rule.label())
                 .collect::<Vec<_>>(),
             vec![
-                "DOMAIN-SUFFIX,ads.example,PROXY".to_string(),
-                "DOMAIN,tracker.example,PROXY".to_string(),
+                // `REJECT` 必须原样保留成拒绝（P0-8）；旧实现把它降级成 PROXY，广告
+                // 规则等于没生效。
+                "DOMAIN-SUFFIX,ads.example,REJECT".to_string(),
+                "DOMAIN,tracker.example,REJECT".to_string(),
                 "IP-CIDR,10.0.0.0/8,DIRECT".to_string(),
                 "MATCH,PROXY".to_string(),
             ],
@@ -1489,6 +1838,19 @@ rules:
     /// 测试用的最小节点（只用来让「走节点」有落点）。
     fn test_node() -> Node {
         clash::parse_link("ss://YWVzLTI1Ni1nY206cHc@a.com:8388#A").unwrap()
+    }
+
+    /// 把进程级复用会话池清空（并行测试互相隔离用）。
+    ///
+    /// `stop_json()` 会关掉所有 anytls / mux / tuic 会话 —— 那是它的正确行为（停引擎
+    /// 不该留下悬挂的复用连接），但会话池是**进程级**的，同进程里并行跑的其它用例
+    /// 会被连带打断。所以凡是要调 `stop_json()` 的用例都必须持有
+    /// `with_session_pool_lock`。
+    #[allow(dead_code)]
+    fn reset_session_pools() {
+        anytls::close_all_sessions();
+        mux::close_all_sessions();
+        tuic::close_all_sessions();
     }
 
     /// 构造 Shared 的默认形态：规则模式、黑名单兜底、无来源、计数归零。
@@ -1505,6 +1867,99 @@ rules:
             down: AtomicU64::new(0),
             geoip: None,
         }
+    }
+
+    #[test]
+    fn accepted_sockets_are_blocking_so_socks_and_tls_handshakes_work() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // `accept_loop` 自己会把监听套接字设成阻塞（P1-18），所以这里传什么样的都不影响
+        // 结果；测试关注的是 accept 出来的连接必须是阻塞模式。
+        // 曾经漏了把 accept 出来的连接改回阻塞，SOCKS5 / TLS 一握手就 WouldBlock。
+        let shared = Arc::new(test_shared(vec![test_node()], Vec::new()));
+        let accept_shared = Arc::clone(&shared);
+        let handle = thread::spawn(move || accept_loop(listener, accept_shared));
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut reply = [0u8; 2];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(
+            reply,
+            [0x05, 0x00],
+            "SOCKS5 方法协商应成功（连接必须处于阻塞模式）"
+        );
+
+        shared.alive.store(false, Ordering::Relaxed);
+        // accept 现在是**阻塞**的：置位 alive 之后不会立刻返回，得有人来连一次把它唤醒，
+        // 它读一眼标志位才退出。这同时验证了「阻塞 accept 不会让停止变成死锁」。
+        let _ = TcpStream::connect(addr);
+        let _ = handle.join();
+    }
+
+    /// P0-4：`stop_json()` 必须把监听端口**真的**放掉。
+    ///
+    /// 旧代码只把 `alive` 置 false，`accept_loop` 还卡在内核 `accept` 里，7890 继续被
+    /// 占着（下次启动只能换端口），线程也吊着。这里走真实的 start/stop：
+    /// 停掉之后立刻能在同一端口重新 `bind` 才算过。
+    #[test]
+    fn stop_releases_the_listening_port_immediately() {
+        with_session_pool_lock(stop_releases_the_listening_port_body);
+    }
+
+    fn stop_releases_the_listening_port_body() {
+        let port = {
+            // 借一个空闲端口号（绑上即释放，紧接着交给引擎）。
+            let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let payload = serde_json::json!({
+            "port": port,
+            "active": 0,
+            "mode": "rule",
+            "fallbackProxy": true,
+            "links": ["ss://YWVzLTI1Ni1nY206cHc@127.0.0.1:9#n"],
+            "rules": [],
+            "sources": []
+        })
+        .to_string();
+        let started: serde_json::Value = serde_json::from_str(&start_json(&payload)).unwrap();
+        assert_eq!(started["ok"], true, "启动失败：{started}");
+        let actual = started["status"]["port"].as_u64().unwrap() as u16;
+        assert_eq!(actual, port, "应占用指定端口");
+
+        let stop_started = std::time::Instant::now();
+        let stopped: serde_json::Value = serde_json::from_str(&stop_json()).unwrap();
+        let stop_elapsed = stop_started.elapsed();
+        assert_eq!(stopped["ok"], true, "停止失败：{stopped}");
+        assert!(
+            stop_elapsed < Duration::from_secs(2),
+            "`stop_json` 用了 {stop_elapsed:?}：它不该阻塞在唤醒连接或端口回收上"
+        );
+
+        // 立刻重绑：端口要是还占着，这里会失败。
+        let mut bound = None;
+        for attempt in 0..20 {
+            match TcpListener::bind(("127.0.0.1", port)) {
+                Ok(listener) => {
+                    bound = Some(listener);
+                    break;
+                }
+                Err(e) => {
+                    assert!(attempt < 19, "停止后端口 {port} 仍被占用（第 {attempt} 次）：{e}");
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+        assert!(bound.is_some(), "停止后端口 {port} 没被释放");
+        // 本用例调了 `stop_json()`，它关掉了进程内所有复用会话 —— 这条副作用由
+        // `SESSION_POOL_LOCK` 与其它用例互斥（见该锁的注释）。
     }
 
     #[test]
@@ -1874,8 +2329,7 @@ rules:
         let tcp = TcpStream::connect(addr).unwrap();
         let mut stream: transport::BoxStream = Box::new(tcp);
         let error = http_probe(&mut stream, "probe.example", Duration::from_secs(1))
-            .err()
-            .expect("对端直接关闭必须报错");
+            .expect_err("对端直接关闭必须报错");
         assert!(error.contains("首个响应字节"), "{error}");
         handle.join().unwrap();
     }

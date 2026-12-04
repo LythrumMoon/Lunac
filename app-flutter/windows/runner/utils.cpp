@@ -118,3 +118,75 @@ std::vector<std::string> ClipboardFilePaths() {
   ::CloseClipboard();
   return paths;
 }
+
+// ── 多窗口共用（CMD-024）：透明背景 / DPI / 工作区 / UTF-8 互转 ─────
+
+void MakeWindowTransparent(HWND hwnd) {
+  if (hwnd == nullptr) {
+    return;
+  }
+  HMODULE user32 = ::GetModuleHandleW(L"user32.dll");
+  if (user32 == nullptr) {
+    return;
+  }
+  using SetWindowCompositionAttributeFn = BOOL(WINAPI*)(HWND, void*);
+  auto set_attribute = reinterpret_cast<SetWindowCompositionAttributeFn>(
+      ::GetProcAddress(user32, "SetWindowCompositionAttribute"));
+  if (set_attribute == nullptr) {
+    return;
+  }
+
+  struct AccentPolicy {
+    int state;
+    int flags;
+    int color;
+    int animation_id;
+  };
+  struct WindowCompositionAttributeData {
+    int attribute;
+    void* data;
+    size_t size;
+  };
+
+  AccentPolicy policy = {2 /* ACCENT_ENABLE_TRANSPARENTGRADIENT */, 2, 0, 0};
+  WindowCompositionAttributeData data = {19 /* WCA_ACCENT_POLICY */, &policy,
+                                         sizeof(policy)};
+  set_attribute(hwnd, &data);
+}
+
+double DpiScaleOf(HWND hwnd) {
+  const UINT dpi = hwnd != nullptr ? ::GetDpiForWindow(hwnd) : 0;
+  return dpi > 0 ? static_cast<double>(dpi) / 96.0 : 1.0;
+}
+
+RECT WorkAreaOf(HWND hwnd) {
+  RECT work = {0, 0, 1280, 720};
+  HMONITOR monitor = ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO info = {};
+  info.cbSize = sizeof(MONITORINFO);
+  if (::GetMonitorInfo(monitor, &info)) {
+    work = info.rcWork;
+  }
+  return work;
+}
+
+std::wstring WideFromUtf8(const std::string& text) {
+  if (text.empty()) {
+    return std::wstring();
+  }
+  const int length = ::MultiByteToWideChar(CP_UTF8, 0, text.c_str(),
+                                           static_cast<int>(text.size()),
+                                           nullptr, 0);
+  if (length <= 0) {
+    return std::wstring();
+  }
+  std::wstring out(static_cast<size_t>(length), L'\0');
+  ::MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
+                        out.data(), length);
+  return out;
+}
+
+std::string Utf8FromWide(const std::wstring& text) {
+  // 统一走 Utf8FromUtf16（已经有长度上限与 WC_ERR_INVALID_CHARS 校验）。
+  return Utf8FromUtf16(text.c_str());
+}

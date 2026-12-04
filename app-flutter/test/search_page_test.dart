@@ -7,6 +7,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lunac/platform/clipboard_payload.dart';
 import 'package:lunac/platform/updater.dart';
 import 'package:lunac/platform/wake.dart';
 import 'package:lunac/search/chat_model.dart';
@@ -99,6 +100,25 @@ void main() {
 
     expect(_row('Alpha'), findsNothing);
     expect(_row('Beta'), findsOneWidget);
+  });
+
+  testWidgets('a short window never overflows while the height catches up', (
+    tester,
+  ) async {
+    // 生产启动窗口就是 680×68；结果抽屉展开后窗口才异步长高。
+    // 长高前那一帧曾经报 `RenderFlex overflowed by 276 pixels`（并被写进闪退日志）。
+    tester.view.physicalSize = const Size(680, 68);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final backend = _FakeBackend([_item('a', 'Alpha'), _item('b', 'Beta')]);
+    await tester.pumpWidget(
+      _wrap(SearchPage(backend: backend, debounce: Duration.zero)),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    // 超出窗口的部分只裁掉，内容本身仍完整构建。
+    expect(_row('Alpha'), findsOneWidget);
   });
 
   testWidgets('window height hugs the visible result rows', (tester) async {
@@ -422,6 +442,44 @@ void main() {
     );
   });
 
+  testWidgets('tapping a result hides the window before the query is reset', (
+    tester,
+  ) async {
+    // 用户 2026-11-25：`_afterExecuted()` 里 hide 必须第一个执行，
+    // 否则窗口会在收起动画里闪一帧已经刷新的列表。
+    final backend = _FakeBackend([_item('a', 'Alpha')]);
+    final queryAtHide = <String?>[];
+    final pageKey = GlobalKey();
+    await tester.pumpWidget(
+      _wrap(
+        SearchPage(
+          key: pageKey,
+          backend: backend,
+          debounce: Duration.zero,
+          onHide: () async {
+            // 收起那一刻，查询词与结果都还应该是点击前的样子。
+            final field = tester.widget<TextField>(find.byType(TextField));
+            queryAtHide.add(field.controller?.text);
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byType(TextField), 'Alpha');
+    await tester.pumpAndSettle();
+    await tester.tap(_row('Alpha'));
+    await tester.pumpAndSettle();
+
+    expect(backend.actions, ['a']);
+    expect(queryAtHide, ['Alpha'], reason: 'hide 时查询词还没被清掉');
+    // 收起之后照旧清空查询状态。
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller?.text,
+      isEmpty,
+    );
+  });
+
   testWidgets('tapping a result on Windows runs it instead of collapsing', (
     tester,
   ) async {
@@ -535,6 +593,12 @@ void main() {
     // 文件分类下会出现类型胶囊。
     expect(find.text('全部类型'), findsOneWidget);
     // 右侧预览：假路径不存在，界面如实显示「不可用」与三个动作。
+    // 预览元信息是异步读的（P1-2：不在 build 里 statSync），先让真实的 stat
+    // 跑完一轮，再等界面重建。
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 50)),
+    );
+    await tester.pumpAndSettle();
     expect(find.text('文件不可用（已移动或删除）'), findsOneWidget);
     expect(find.text('定位'), findsOneWidget);
     expect(find.text('复制'), findsOneWidget);
@@ -800,6 +864,120 @@ void main() {
     expect(backend.actions, [r'file:C:\docs\report.pdf']);
   });
 
+  // CMD-033：抽屉一直不出现的直接原因就在这条分支 —— 只认 CF_HDROP，
+  // 「复制了一张截图」（CF_DIB）时什么都不发生。文件路径与图片路径都必须加进
+  // 附件；纯文本剪贴板仍然交给输入框自己粘。
+  group('Ctrl+V attaches clipboard files and screenshots', () {
+    Future<void> paste(WidgetTester tester) async {
+      await tester.tap(find.byType(TextField));
+      await tester.pump();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyV);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('CF_HDROP file paths become attachments', (tester) async {
+      final backend = _FakeBackend(const []);
+      var payloadReads = 0;
+      await tester.pumpWidget(
+        _wrap(
+          SearchPage(
+            backend: backend,
+            clipboardFiles: () => const [r'C:\docs\report.pdf'],
+            clipboardPayloadReader: () {
+              payloadReads++;
+              return const ClipboardPayload.empty();
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await paste(tester);
+
+      expect(_row('report.pdf'), findsOneWidget);
+      // 文件优先：读到文件就不再读负载。
+      expect(payloadReads, 0);
+    });
+
+    testWidgets('a pasted screenshot (CF_DIB) becomes an attachment', (
+      tester,
+    ) async {
+      final backend = _FakeBackend(const []);
+      await tester.pumpWidget(
+        _wrap(
+          SearchPage(
+            backend: backend,
+            clipboardFiles: () => const [],
+            clipboardPayloadReader: () => parseClipboardPayload(
+              r'{"kind":"image","path":"C:\\temp\\clipboard\\00ff.bmp"}',
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await paste(tester);
+
+      expect(_row('00ff.bmp'), findsOneWidget);
+      expect(_row('AI 分析附件'), findsOneWidget);
+    });
+
+    testWidgets('plain text clipboard is left to the text field', (
+      tester,
+    ) async {
+      final backend = _FakeBackend(const []);
+      await tester.pumpWidget(
+        _wrap(
+          SearchPage(
+            backend: backend,
+            clipboardFiles: () => const [],
+            clipboardPayloadReader: () =>
+                parseClipboardPayload('{"kind":"text","text":"hello"}'),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await paste(tester);
+
+      // 没有附件：结果列表还是普通结果，输入框内容由默认粘贴负责（测试环境为空）。
+      expect(_row('AI 分析附件'), findsNothing);
+      expect(_row('用快捷启动打开'), findsNothing);
+    });
+  });
+
+  // CMD-027 P1-5（`forbidden.md` #41）：面板互斥现在由单个 `_UiMode` 表达。
+  // 这条用例盯的正是旧实现的双态叠加：从设置里不能直接跳剪贴板 / 音乐 / 桌宠，
+  // 但任何入口关掉面板后都必须回到「一个面板都没开」，不能残留旧标志。
+  testWidgets('panel switching never leaves two panels open (P1-5)', (
+    tester,
+  ) async {
+    _useTallSurface(tester);
+    final backend = _FakeBackend(const []);
+    await tester.pumpWidget(_wrap(SearchPage(backend: backend)));
+    await tester.pumpAndSettle();
+
+    // 开设置：搜索栏整个消失（说明大面板独占）。
+    await tester.tap(find.byTooltip('设置'));
+    await tester.pumpAndSettle();
+    expect(find.text('热键设置'), findsOneWidget);
+    expect(find.byType(TextField), findsNothing);
+
+    // Esc 关掉：搜索栏回来，设置内容消失 —— 枚举回到 none。
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.text('热键设置'), findsNothing);
+    expect(find.byType(TextField), findsOneWidget);
+    expect(find.byTooltip('设置'), findsOneWidget);
+
+    // 再开一次仍然只有一块设置面板（没有两份内容叠着画）。
+    await tester.tap(find.byTooltip('设置'));
+    await tester.pumpAndSettle();
+    expect(find.text('热键设置'), findsOneWidget);
+  });
+
   testWidgets('gear button opens the settings panel and Esc returns', (
     tester,
   ) async {
@@ -825,10 +1003,12 @@ void main() {
     expect(find.byType(TextField), findsNothing);
     // 缺省分类「常规」：热键设置 + 开机自启。
     expect(find.text('热键设置'), findsOneWidget);
-    // 左侧分类抽屉：常规 / 风格 / AI / 搜索 / 插件（v1 只有这五栏，没有「关于」）。
-    for (final label in ['常规', '风格', 'AI', '搜索', '插件']) {
+    // 左侧分类抽屉：常规 / 风格 / 搜索 / 插件。
+    // CMD-059：v1 的「AI」栏整栏搬进 `AiSettingsPanel`（对话面板「AI 设置」）。
+    for (final label in ['常规', '风格', '搜索', '插件']) {
       expect(find.text(label), findsWidgets, reason: '缺少分类：$label');
     }
+    expect(find.text('AI'), findsNothing);
 
     // 搜索分类：搜索引擎（下拉 + 保存）+ 文件索引。
     await tester.tap(find.text('搜索').first);
@@ -837,31 +1017,6 @@ void main() {
     expect(find.text('Google'), findsOneWidget);
     expect(find.text('文件索引'), findsOneWidget);
     expect(find.text('热键设置'), findsNothing);
-
-    // AI 模型分区（v1 config/ai.json 的精简四项 + 「命令添加」）。
-    await tester.tap(find.text('AI').first);
-    await tester.pumpAndSettle();
-    expect(find.text('DeepSeek'), findsOneWidget);
-    expect(find.text('命令添加'), findsOneWidget);
-    // v1 AI 分区末尾的「用量与成本」：打开价表 / 更新价格两个入口 + 候选确认。
-    expect(find.text('用量与成本'), findsOneWidget);
-    expect(find.text('打开 pricing.json'), findsOneWidget);
-    expect(find.text('更新价格（让 agent 抓官方定价页）'), findsOneWidget);
-
-    // 填完三项后保存：单测没有 DLL，界面必须如实报告失败而不是假装成功。
-    // 设置面板里没有搜索框，0/1/2 = 模型 / 接口地址 / API 密钥。
-    await tester.enterText(find.byType(TextField).at(0), 'deepseek-chat');
-    await tester.enterText(
-      find.byType(TextField).at(1),
-      'https://api.deepseek.com',
-    );
-    await tester.enterText(find.byType(TextField).at(2), 'sk-test');
-    // 分区变多后「保存」可能在滚动区下方：先滚到可见再点。
-    await tester.ensureVisible(find.text('保存'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('保存'));
-    await tester.pumpAndSettle();
-    expect(find.text('rust bridge not loaded'), findsOneWidget);
 
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pump();
@@ -953,17 +1108,11 @@ void main() {
     expect(find.text('检查更新'), findsOneWidget);
     // v1 2026-10-05 合并后的「自动更新」单开关（默认开，无桥接时也按默认画）。
     expect(find.text('自动更新'), findsOneWidget);
-    expect(find.text('开启后启动时自动检查，发现新版本会自动下载安装并重启应用。'), findsOneWidget);
+    expect(find.text('开启后启动时自动检查并在有新版本时安装重启。'), findsOneWidget);
 
-    // 「AI」分类：模型 / 技能 / 用量三组（v1 的四组里 MCP 那组仍缺，见 §待办 3-31）。
-    // 技能组在没有桥接时如实报「当前环境没有原生桥」，但仍给出新建入口。
-    await tester.tap(find.text('AI').first);
-    await tester.pumpAndSettle();
-    expect(find.text('技能'), findsOneWidget);
-    expect(find.text('新建技能'), findsOneWidget);
-    // v1 的 raw URL 导入入口（§待办 3-31 ①）。
-    expect(find.text('从 URL 安装'), findsOneWidget);
-    expect(find.text('当前环境没有原生桥'), findsOneWidget);
+    // 「AI」分类已经整栏搬进 `AiSettingsPanel`（对话面板「AI 设置」）：
+    // 这里只断言设置面板里不再有它，按钮尺寸 / 下拉版式在 `ai_settings_panel_test.dart`。
+    expect(find.text('AI'), findsNothing);
 
     // 「风格」分类：主题目录 + 主题包（只读展示，不做假的切换按钮）。
     await tester.tap(find.text('风格').first);
@@ -978,6 +1127,43 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('插件市场'), findsWidgets);
     expect(find.text('不可用（rust 桥接未加载）'), findsOneWidget);
+  });
+
+  /// CMD-056 / CMD-056R：设置里点内置插件的「打开」，要记一次「最近打开」并把面板叠上来。
+  ///
+  /// 回归点：记录用的键是裸 id（`music`），与 `lunac_search` 给的 id 逐字相同 ——
+  /// 带 `admin:` 前缀会多绕一层提权通路；以前已装插件那条通路完全不记，从设置打开的
+  /// 插件永远排不回前面。大面板是互斥的（设置 → 插件面板），所以这里断言「切到插件
+  /// 面板」而不是两个并存。
+  testWidgets('设置里打开内置插件：记一次最近打开，并切到插件面板', (tester) async {
+    _useTallSurface(tester);
+    final backend = _FakeBackend(const []);
+    await tester.pumpWidget(_wrap(SearchPage(backend: backend)));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('设置'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('插件').first);
+    await tester.pumpAndSettle();
+
+    final open = find.byKey(const ValueKey('market-open-music'));
+    await tester.ensureVisible(open);
+    await tester.pump();
+    await tester.tap(open);
+    await tester.pumpAndSettle();
+
+    expect(backend.actions, ['music'], reason: '记录一次最近打开');
+    expect(find.text('本地音乐'), findsWidgets, reason: '音乐面板接手设置的位置');
+
+    // Esc 关掉音乐面板后不能落回空搜索框（搜索栏解锁、结果还在）。
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.text('本地音乐'), findsNothing);
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).enabled,
+      isNot(false),
+      reason: '关面板后搜索栏解锁',
+    );
   });
 
   testWidgets('appearance color row opens the v1 picker and commits a preset', (
@@ -1031,38 +1217,6 @@ void main() {
     expect(find.text('#3a7bd5'), findsWidgets);
   });
 
-  testWidgets('settings AI dropdown supports custom entries and delete', (
-    tester,
-  ) async {
-    _useTallSurface(tester);
-    await tester.pumpWidget(_wrap(SearchPage(backend: _FakeBackend(const []))));
-    await tester.pumpAndSettle();
-
-    await tester.tap(find.byTooltip('设置'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('AI').first);
-    await tester.pumpAndSettle();
-
-    // 供应商下拉：点触发器展开，末尾是 v1 的「— 自定义供应商 —」内联入口。
-    await tester.tap(find.text('DeepSeek'));
-    await tester.pumpAndSettle();
-    expect(find.text('— 自定义供应商 —'), findsOneWidget);
-    expect(find.text('OpenAI'), findsOneWidget);
-
-    // × 删除内置项：菜单保持展开，OpenAI 从候选里消失（进隐藏名单）。
-    await tester.tap(find.byIcon(Icons.close).first);
-    await tester.pumpAndSettle();
-    expect(find.text('OpenAI'), findsNothing);
-
-    // 内联新增自定义供应商 → 选中项与触发器标签都变成新名字。
-    await tester.tap(find.text('— 自定义供应商 —'));
-    await tester.pumpAndSettle();
-    expect(find.text('输入名称'), findsOneWidget);
-    await tester.enterText(find.byType(TextField).last, 'acme');
-    await tester.tap(find.byTooltip('确定'));
-    await tester.pumpAndSettle();
-    expect(find.text('acme'), findsOneWidget);
-  });
 
   testWidgets('clipboard history entry opens the panel and Esc returns', (
     tester,

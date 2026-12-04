@@ -7,12 +7,15 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'agent.dart';
 import 'attachment_window.dart';
+import 'host_log.dart';
 import 'plugin_runtime.dart';
 import 'plugin_window.dart';
+import 'proxy.dart';
 
 
 /// 主窗口宽度固定 680；高度 = 搜索栏 + 结果行（由界面按内容算出来）。
@@ -75,6 +78,55 @@ void Function()? quitCleanup;
 /// 后台占用压缩：窗口隐藏时把「热键 / 单实例轮询」降频（见 `platform/hotkey.dart`）。
 /// 只反映我们自己的显示 / 隐藏动作，够用且不需要每次去问平台。
 final ValueNotifier<bool> mainWindowVisible = ValueNotifier<bool>(false);
+
+/// CMD-078：内嵌附件抽屉的窗口形态桥（`flutter_window.cpp` 同名通道）。
+///
+/// 抽屉不再开第二个 Flutter engine，而是在同一个窗口里向左扩出一块：原生把
+/// `left` 左移、宽度加上同样的量，搜索栏的屏幕坐标保持不变。这里只负责把
+/// Flutter 逻辑像素下发下去，并记住当前是否已展开（重复收起不会抖动）。
+const MethodChannel _shapeChannel = MethodChannel('lunac/app-window');
+
+/// 当前已向左扩出的逻辑像素（0 = 收起）。
+double _expandedLeftWidth = 0;
+
+/// 当前主窗是否处于「左扩」形态。
+bool get isMainWindowLeftExpanded => _expandedLeftWidth > 0;
+
+/// 向左扩出 [width] 逻辑像素（附件抽屉的宽度）。
+///
+/// 返回原生实际施加的宽度（靠近屏幕左缘时会被夹紧，0 = 未展开 / 无平台通道）。
+Future<double> expandMainWindowLeft(double width) async {
+  if (width <= 0) {
+    return 0;
+  }
+  // 窗口隐藏时不改几何：显示流程会再同步一次，否则会在屏幕外留下一条空条。
+  if (!mainWindowVisible.value && !isMainWindowLeftExpanded) {
+    return 0;
+  }
+  try {
+    final rounded = width.round();
+    final applied =
+        await _shapeChannel.invokeMethod<int>('expandLeft', rounded);
+    _expandedLeftWidth = (applied ?? rounded).toDouble();
+    return _expandedLeftWidth;
+  } catch (_) {
+    // 无平台通道（flutter test / 非 Windows）：忽略。
+    return 0;
+  }
+}
+
+/// 收起左扩形态，恢复 680 宽与原始 `left`。
+Future<void> collapseMainWindowLeft() async {
+  if (_expandedLeftWidth <= 0) {
+    return;
+  }
+  _expandedLeftWidth = 0;
+  try {
+    await _shapeChannel.invokeMethod<void>('collapseLeft');
+  } catch (_) {
+    // 无平台通道：忽略。
+  }
+}
 
 /// 托盘菜单开 / 关（`tray.dart` 调用）。
 void setTrayMenuOpen(bool open) {
@@ -251,14 +303,28 @@ Future<void> resizeMainWindowHeight(double height) async {
   }
 }
 
+/// 主窗显隐的「最后一次调用生效」序号。
+///
+/// `showMainWindow` / `hideMainWindow` 都有多个 `await`（show → focus →
+/// 抽屉 visible）。热键刚唤出、窗口还没 focus 完就切到别的应用时，旧的
+/// `show` 可能在新 `hide` 之后把抽屉重新显示出来 —— 用户看到的就是
+/// 「主窗藏了，附件粘贴区还在」。每次显隐递增，异步步骤回来发现序号变了
+/// 就直接放弃，保证最后发起的动作赢。
+int _visibilityEpoch = 0;
+
 /// 隐藏主窗口（Esc 在空查询时调用；与 v1 一致，唤回由托盘 / 热键 / 单实例负责）。
 Future<void> hideMainWindow() async {
+  final epoch = ++_visibilityEpoch;
   _autoHideTimer?.cancel();
   _stopForegroundWatch();
   mainWindowVisible.value = false;
-  // 抽屉是独立窗口：显式隐藏它，保证与主窗同一帧一起消失（不依赖
-  // WM_SHOWWINDOW 的时序）。
-  await setAttachmentDrawerVisible(false);
+  // 附件抽屉已经并进同一个引擎：隐藏窗口前先左缩复原，避免下次唤出时留下
+  // 一条没有内容的空条（CMD-078）。
+  await collapseMainWindowLeft();
+  if (epoch != _visibilityEpoch) {
+    // 期间又有更新的显示 / 隐藏请求：交给它收尾。
+    return;
+  }
   try {
     await windowManager.hide();
   } catch (_) {
@@ -268,12 +334,18 @@ Future<void> hideMainWindow() async {
 
 /// 显示并聚焦主窗口（托盘菜单、热键、单实例唤出调用）。
 Future<void> showMainWindow() async {
+  final epoch = ++_visibilityEpoch;
   _extendAutoHideGrace();
   await windowManager.show();
+  if (epoch != _visibilityEpoch) {
+    return;
+  }
   await windowManager.focus();
+  if (epoch != _visibilityEpoch) {
+    return;
+  }
   mainWindowVisible.value = true;
-  // 主窗显示后同步恢复抽屉（有附件时才真的显示）。
-  await setAttachmentDrawerVisible(true);
+  // 主窗显示后由搜索页按当前附件重新左扩（见 search_page.dart 的可见性监听）。
 }
 
 /// 按当前可见状态切换显示 / 隐藏（托盘左键）。
@@ -285,8 +357,25 @@ Future<void> toggleMainWindow() async {
   }
 }
 
+/// 主窗现在是否可见（CMD-058）。
+///
+/// 热键处理要**先**问这一句再决定「显示还是隐藏」：以前是先把剪贴板读一遍、
+/// 递增搜索刷新计数，最后才 `toggleMainWindow()`，于是「按热键收起窗口」这条路
+/// 也会触发一串搜索 / 聚焦 / 改尺寸的副作用。
+///
+/// 没有平台通道（`flutter test` / 引擎还没就绪）时按「不可见」返回，调用方会走
+/// 显示那条分支 —— 与无桥接时的既有行为一致。
+Future<bool> isMainWindowVisible() async {
+  try {
+    return await windowManager.isVisible();
+  } catch (_) {
+    return false;
+  }
+}
+
 /// 退出应用（托盘菜单「退出 Lunac」等）。
 Future<void> quitApp() async {
+  _visibilityEpoch += 1;
   _autoHideTimer?.cancel();
   _stopForegroundWatch();
   _trayMenuOpen = false;
@@ -300,9 +389,9 @@ Future<void> quitApp() async {
   await killAllPluginSidecars();
   // 插件窗是独立顶层窗：先关掉它们，再销毁主窗（否则主窗先退会留下几个空窗）。
   await closeAllPluginWindows();
-  // 退出时的停顿来自引擎析构（会阻塞平台线程）。先把两个窗口一起藏掉，
+  // 退出时的停顿来自引擎析构（会阻塞平台线程）。先把窗口藏掉并左缩复原，
   // 用户看不到「点了退出、窗口还停一会儿」。
-  await setAttachmentDrawerVisible(false);
+  await collapseMainWindowLeft();
   try {
     await windowManager.hide();
   } catch (_) {
@@ -310,6 +399,10 @@ Future<void> quitApp() async {
   }
   // 兜底：窗口已经消失，若 2s 内进程还没退干净就直接结束（析构阻塞时也能立刻退出）。
   Timer(const Duration(seconds: 2), () => exit(0));
+  // 正常退出：先停引擎并还原系统代理，再清会话标记。
+  stopLocalProxy();
+  setSystemProxy(enabled: false);
+  shutdownHostLog();
   await shutdownAttachmentDrawer();
   await windowManager.destroy();
 }

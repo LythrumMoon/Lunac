@@ -20,7 +20,7 @@ use super::{
 /// 十六进制 → 字节（奇数长度 / 非十六进制字符 ⇒ `None`）。
 fn hex_bytes(text: &str) -> Option<Vec<u8>> {
     let text = text.trim();
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return None;
     }
     let bytes = text.as_bytes();
@@ -306,9 +306,22 @@ pub fn parse_subscription(text: &str) -> ParsedSubscription {
 }
 
 /// 是否是一份 Clash / mihomo 配置（看有没有顶层 `proxies:` 段）。
+/// 是不是 Clash 配置 YAML。
+///
+/// **只看 `proxies:` 是不够的**（P1）：好多机场/规则订阅是「只有 rules 与
+/// rule-providers、没有 proxies」的 YAML —— 这种文本会被当成「一行一条链接」去
+/// `parse_link` 解析，于是每一行都失败、整份规则集被丢光（日志里只剩一堆
+/// 「不是分享链接：rules:」）。这里认四个顶层键，但要求它们**顶格**（缩进在块里的
+/// 同名键不算）。
 fn looks_like_clash(text: &str) -> bool {
+    const KEYS: [&str; 4] = [
+        "proxies:",
+        "proxy-groups:",
+        "rules:",
+        "rule-providers:",
+    ];
     text.lines()
-        .any(|line| line.trim_start().starts_with("proxies:"))
+        .any(|line| KEYS.iter().any(|key| line.starts_with(key)))
 }
 
 /// 解析 Clash YAML 的 `proxies:` 段（以及顶层 `rules:` / `rule-providers:`）。
@@ -351,7 +364,8 @@ fn parse_clash_yaml(
         .unwrap_or_default();
     let providers = parse_rule_providers(&document, &mut skipped);
     let Some(proxies) = yaml_get(&document, "proxies").and_then(|value| value.as_vec()) else {
-        skipped.push("Clash YAML 里没有 proxies: 段".to_string());
+        // 只有 rules / rule-providers、没有 proxies 的 YAML 是**合法**的（P1）：
+        // 规则订阅就是这种形态。这不是「跳过原因」，只是「这份订阅没有节点」。
         return (nodes, skipped, rules, providers);
     };
     for (index, item) in proxies.iter().enumerate() {
@@ -478,17 +492,15 @@ fn yaml_first_text(value: &yaml_rust2::Yaml) -> Option<String> {
 }
 
 /// YAML 的 `ws-opts` / 旧式 `ws-path` + `ws-headers`、`http-opts`，以及 `h2-opts` / `grpc-opts`。
-fn clash_transport(
-    node: &yaml_rust2::Yaml,
-    server: &str,
-) -> Result<
-    (
-        Option<WsOptions>,
-        Option<HttpOptions>,
-        Option<ExtraTransport>,
-    ),
-    String,
-> {
+///
+/// 返回 `(ws, http, extra)`：三者互斥，同一节点只可能命中一种传输。
+type TransportSpec = (
+    Option<WsOptions>,
+    Option<HttpOptions>,
+    Option<ExtraTransport>,
+);
+
+fn clash_transport(node: &yaml_rust2::Yaml, server: &str) -> Result<TransportSpec, String> {
     let network = yaml_text(node, "network")
         .unwrap_or_default()
         .trim()
@@ -973,6 +985,29 @@ pub fn parse_link(link: &str) -> Result<Node, String> {
 }
 
 fn parse_ss(link: &str) -> Result<Node, String> {
+    // **SIP002 之前的遗留形态**（P1）：整段 `method:password@host:port` 被整体 base64，
+    // 链接里既没有 `@` 也没有端口 —— `Url::parse` 会把它当成 `host = "base64串"` 且
+    // 没有端口，旧实现在这里直接报「ss 链接缺端口」。先解一层再走正常路径。
+    // （已经带 `@` 的 SIP002 链接绝不能进这个分支，否则 userinfo 会被误解。）
+    if let Some(rest) = link.strip_prefix("ss://") {
+        // base64 之后可能直接跟 `#name`（没有 `?`）：两段都要剔掉再解。
+        let body = rest
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('/');
+        if !body.contains('@') {
+            if let Some(decoded) = b64_decode(body).and_then(|bytes| String::from_utf8(bytes).ok())
+            {
+                // 解出来必须真的是 `method:password@host:port`，否则保持原样继续。
+                if let Some((_, tail)) = decoded.rsplit_once('@') {
+                    if tail.rsplit_once(':').is_some() {
+                        return parse_ss_sip002_plain(&decoded, rest);
+                    }
+                }
+            }
+        }
+    }
     let url = Url::parse(link).map_err(|e| format!("ss 链接解析失败：{e}"))?;
     let host = url_host(&url).ok_or_else(|| "ss 链接缺主机".to_string())?;
     let port = url.port().ok_or_else(|| "ss 链接缺端口".to_string())?;
@@ -1003,6 +1038,68 @@ fn parse_ss(link: &str) -> Result<Node, String> {
         protocol: Protocol::Ss {
             method,
             password,
+            obfs: plugin_obfs,
+        },
+        tls: plugin_tls,
+        ws: plugin_ws,
+        http: None,
+        extra: None,
+        reality: None,
+        mux: false,
+    })
+}
+
+/// 遗留 `ss://base64(method:password@host:port)` 形态：解析已解出的明文。
+///
+/// `original` 是**原始**链接（用来取 `?plugin=` 与 `#name`）—— 遗留形态里这两段
+/// 也在 base64 之外，不能丢。
+fn parse_ss_sip002_plain(plain: &str, original: &str) -> Result<Node, String> {
+    let (userinfo, authority) = plain
+        .rsplit_once('@')
+        .ok_or_else(|| "ss 遗留链接缺 @".to_string())?;
+    let (method, password) = userinfo
+        .split_once(':')
+        .ok_or_else(|| "ss 遗留链接缺 method:password".to_string())?;
+    // IPv6 在遗留形态里也可能带方括号。
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (super::strip_brackets(host).to_string(), port),
+        None => return Err("ss 遗留链接缺端口".to_string()),
+    };
+    let port: u16 = port
+        .parse()
+        .map_err(|_| format!("ss 遗留链接端口非法：{port}"))?;
+    if port == 0 {
+        return Err("ss 遗留链接端口不能为 0".to_string());
+    }
+    // `?plugin=` / `#name` 挂在原始链接上（base64 之后的 `?` / `#`）。
+    let tail = original.split_once('#').map(|(_, name)| name).unwrap_or("");
+    let name = if tail.is_empty() {
+        format!("{host}:{port}")
+    } else {
+        percent_decode(tail)
+    };
+    let plugin = original
+        .split_once('?')
+        .map(|(_, query)| query.split('#').next().unwrap_or(""))
+        .and_then(|query| {
+            query.split('&').find_map(|pair| {
+                let (key, value) = pair.split_once('=')?;
+                if key.eq_ignore_ascii_case("plugin") {
+                    Some(percent_decode(value))
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or_default();
+    let (plugin_ws, plugin_tls, plugin_obfs) = parse_ss_plugin(&plugin, &host)?;
+    Ok(Node {
+        name,
+        server: host,
+        port,
+        protocol: Protocol::Ss {
+            method: method.to_ascii_lowercase(),
+            password: password.to_string(),
             obfs: plugin_obfs,
         },
         tls: plugin_tls,
@@ -1055,7 +1152,7 @@ fn parse_ss_plugin(
     match name {
         "v2ray-plugin" | "xray-plugin" => {
             let mode = get("mode").unwrap_or_else(|| "websocket".to_string());
-            if mode.to_ascii_lowercase() != "websocket" {
+            if !mode.eq_ignore_ascii_case("websocket") {
                 return Err(format!(
                     "SS 插件 {name} 的 mode={mode} 本版尚未重建（只做了 websocket，已跳过）"
                 ));
@@ -1120,7 +1217,12 @@ fn parse_trojan(link: &str) -> Result<Node, String> {
         return Err("trojan 链接缺密码".to_string());
     }
     let mut tls = tls_from_query(&url, &host);
-    tls.enabled = true; // trojan 默认走 TLS
+    // trojan **默认**走 TLS，但 `security=none` 明确要求裸 TCP（P1）：不少混淆部署
+    // 就是「trojan 密码握手 + 明文 TCP」，旧实现的 `tls.enabled = true` 会强行套一层
+    // TLS，握手直接失败（而且报出来的是「TLS 握手失败」，与真相相去很远）。
+    let security = query_first(&url, "security").unwrap_or_default();
+    let no_tls = security.eq_ignore_ascii_case("none") || security.eq_ignore_ascii_case("xtls");
+    tls.enabled = !no_tls;
     let (ws, http, extra) = transport_from_query(&url);
     let mut tls = h2_tls(tls, &extra, &host);
     let reality = reality_from_query(&url, &host)?;
@@ -1191,6 +1293,9 @@ fn parse_vmess(link: &str) -> Result<Node, String> {
             .and_then(|value| match value {
                 serde_json::Value::String(s) => Some(s.clone()),
                 serde_json::Value::Number(n) => Some(n.to_string()),
+                // 布尔也要能读成文本（P1）：`"tls": true` 是 v2rayNG 的常见写法，
+                // 旧实现只认字符串，于是布尔形态的 TLS 被当成「没有」。
+                serde_json::Value::Bool(flag) => Some(flag.to_string()),
                 _ => None,
             })
             .unwrap_or_default()
@@ -1203,6 +1308,9 @@ fn parse_vmess(link: &str) -> Result<Node, String> {
     if server.is_empty() || uuid.is_empty() {
         return Err("vmess 缺 host / id".to_string());
     }
+    // `add` 带方括号的 IPv6（`[2001:db8::1]`）必须剥掉（P1）：带括号去
+    // `to_socket_addrs` / TLS 一律解析失败。
+    let server = super::strip_brackets(&server).to_string();
     let alter_id: u32 = text("aid").parse().unwrap_or(0);
     let security = {
         let scy = text("scy");
@@ -1213,7 +1321,16 @@ fn parse_vmess(link: &str) -> Result<Node, String> {
         }
     };
     let net = text("net").to_ascii_lowercase();
-    let tls_on = text("tls").eq_ignore_ascii_case("tls");
+    // `tls` 字段在 vmess JSON 里有**三种写法**（P1）：`"tls"`（字符串）、`true`
+    // （v2rayNG 的布尔）、`""`/`"none"`。旧实现只认 `"tls"`，布尔形态的节点
+    // 于是被当成「明文 TCP」拨出去 —— 直接连不上。
+    let tls_raw = text("tls");
+    let tls_on = tls_raw.eq_ignore_ascii_case("tls")
+        || tls_raw.eq_ignore_ascii_case("true")
+        || tls_raw == "1"
+        || json_flag(&json, "tls");
+    // `net: h2` 的 vmess 节点**必须**同时开 TLS（h2 在 vmess 里就是 TLS+h2）。
+    let tls_on = tls_on || net == "h2";
     let host = text("host");
     let path = text("path");
     let sni = text("sni");
@@ -1356,7 +1473,12 @@ fn parse_hysteria2(link: &str) -> Result<Node, String> {
     let url = Url::parse(link).map_err(|e| format!("hysteria2 链接解析失败：{e}"))?;
     let host = url_host(&url).ok_or_else(|| "hysteria2 链接缺主机".to_string())?;
     let port = url.port().unwrap_or(443);
-    let password = if !url.username().is_empty() {
+    // `hysteria2://user:pass@host` 里 **user 是用户名、pass 才是密码**（P1）。
+    // 旧实现只取 `username()`，于是把用户名当密码 —— 认证必然失败，报出来却是
+    // 「认证被拒」，根本看不出是「取错了字段」。
+    let password = if let Some(secret) = url.password() {
+        percent_decode(secret)
+    } else if !url.username().is_empty() {
         percent_decode(url.username())
     } else {
         query_first(&url, "auth").unwrap_or_default()
@@ -1372,7 +1494,11 @@ fn parse_hysteria2(link: &str) -> Result<Node, String> {
     }
     let obfs_password = query_first(&url, "obfs-password").unwrap_or_default();
     let insecure = truthy(query_first(&url, "insecure"));
-    let sni = query_first(&url, "sni").unwrap_or_else(|| host.clone());
+    // 空 `?sni=` 必须回落到节点地址（P1）：`query_first` 会把 `Some("")` 交出来，
+    // 空 SNI 会让 rustls 的 `ServerName::try_from("")` 直接失败。
+    let sni = query_first(&url, "sni")
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| host.clone());
     Ok(Node {
         name: frag_name(&url),
         server: host,
@@ -1432,7 +1558,10 @@ fn parse_tuic(link: &str) -> Result<Node, String> {
                 .collect()
         })
         .unwrap_or_default();
-    let sni = query_first(&url, "sni").unwrap_or_else(|| host.clone());
+    // 空 `?sni=` 同样回落到节点地址（与 hysteria2 同一口径，P1）。
+    let sni = query_first(&url, "sni")
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| host.clone());
     Ok(Node {
         name: frag_name(&url),
         server: host,
@@ -1462,8 +1591,11 @@ fn tls_from_query(url: &Url, host: &str) -> TlsOptions {
         .unwrap_or_default()
         .to_ascii_lowercase();
     let enabled = security == "tls" || security == "reality";
+    // 空 `?sni=` / `?peer=` 一律回落到节点地址（P1）：空 SNI 会让 TLS 层直接
+    // 报「ServerName 非法」，而这条链接在别的客户端里是能用的。
     let sni = query_first(url, "sni")
         .or_else(|| query_first(url, "peer"))
+        .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| host.to_string());
     let allow_insecure =
         truthy(query_first(url, "allowInsecure")) || truthy(query_first(url, "insecure"));
@@ -1578,9 +1710,38 @@ fn h2_tls(mut tls: TlsOptions, extra: &Option<ExtraTransport>, server: &str) -> 
 mod tests {
     use super::*;
 
+    /// P1：**SIP002 之前的遗留形态** `ss://base64(method:password@host:port)`。
+    ///
+    /// 旧实现把整段 base64 当成用户名、并抱怨「缺端口」，把这类链接全判成不支持 ——
+    /// 而 v2rayN 一份旧订阅里就可能有几十条。
+    #[test]
+    fn legacy_fully_base64_ss_links_parse() {
+        let legacy = base64::engine::general_purpose::STANDARD
+            .encode("chacha20-ietf-poly1305:pw@example.com:8388");
+        let node = parse_link(&format!("ss://{legacy}#Old")).expect("遗留 ss 链接必须能解析");
+        assert_eq!(node.server, "example.com");
+        assert_eq!(node.port, 8388);
+        assert_eq!(node.name, "Old");
+        match node.protocol {
+            Protocol::Ss {
+                method, password, ..
+            } => {
+                assert_eq!(method, "chacha20-ietf-poly1305");
+                assert_eq!(password, "pw");
+            }
+            other => panic!("应解析成 SS，实际 {other:?}"),
+        }
+
+        // IPv6 明文地址（带方括号）也要能解。
+        let legacy =
+            base64::engine::general_purpose::STANDARD.encode("aes-128-gcm:pw@[2001:db8::1]:8388");
+        let node = parse_link(&format!("ss://{legacy}#V6")).expect("遗留 IPv6 ss 链接必须能解析");
+        assert_eq!(node.server, "2001:db8::1", "方括号必须剥掉");
+        assert_eq!(node.port, 8388);
+    }
+
     #[test]
     fn ss_link_reads_method_and_password() {
-        // userinfo = base64("aes-256-gcm:pw")
         let userinfo = base64::engine::general_purpose::STANDARD.encode("aes-256-gcm:pw");
         let node = parse_link(&format!(
             "ss://{userinfo}@example.com:8388#%E8%8A%82%E7%82%B91"
@@ -1603,6 +1764,89 @@ mod tests {
         }
     }
 
+    /// P1：**只有 rules / rule-providers 的 YAML** 也必须按 Clash 解析。
+    ///
+    /// 旧实现只认 `proxies:`，这类文本被当成「一行一条链接」，于是每一行都解析失败、
+    /// 整份规则集丢失（日志里只有一堆「不是分享链接：rules:」）。
+    #[test]
+    fn a_rules_only_yaml_is_parsed_as_clash() {
+        let text = "\
+rule-providers:
+  ads:
+    type: inline
+    behavior: domain
+    payload:
+      - '+.ads.example'
+rules:
+  - RULE-SET,ads,REJECT
+  - MATCH,DIRECT
+";
+        let parsed = parse_subscription(text);
+        assert_eq!(parsed.note, "订阅按 Clash YAML（proxies:）解析");
+        assert!(
+            parsed.skipped.is_empty(),
+            "不该出现「不是分享链接」：{:?}",
+            parsed.skipped
+        );
+        assert_eq!(
+            parsed.rules,
+            vec!["RULE-SET,ads,REJECT".to_string(), "MATCH,DIRECT".to_string()],
+            "规则必须按原顺序收进来"
+        );
+        assert!(parsed.providers.contains_key("ads"));
+        assert!(parsed.nodes.is_empty(), "这份订阅本来就没有节点");
+    }
+
+    /// P1：`hysteria2://user:pass@host` 的 **pass** 才是密码。
+    #[test]
+    fn hysteria2_userinfo_takes_the_password_field() {
+        let node = parse_link("hysteria2://user:secret@h.example.com:8443#H").unwrap();
+        match node.protocol {
+            Protocol::Hysteria2 { password, .. } => {
+                assert_eq!(password, "secret", "取 username 是错的（那是用户名）");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // 空 `?sni=` 回落到节点地址，不能留空（空 SNI 会让 TLS 直接失败）。
+        let node = parse_link("hysteria2://pw@h.example.com:8443?sni=#H").unwrap();
+        assert_eq!(node.tls.sni, "h.example.com");
+    }
+
+    /// P1：vmess JSON 的布尔 `tls`、`net: h2` 与带括号的 IPv6 地址。
+    #[test]
+    fn vmess_boolean_tls_h2_and_bracketed_ipv6_are_handled() {
+        // v2rayNG 常见写法：`"tls": true`。
+        let json = serde_json::json!({
+            "v": "2", "ps": "B", "add": "[2001:db8::1]", "port": "443",
+            "id": "11111111-2222-3333-4444-555555555555", "aid": "0",
+            "net": "ws", "type": "none", "host": "a.example.com", "path": "/x",
+            "tls": true, "sni": "a.example.com"
+        });
+        let link = format!(
+            "vmess://{}",
+            base64::engine::general_purpose::STANDARD.encode(serde_json::to_string(&json).unwrap())
+        );
+        let node = parse_link(&link).expect("布尔 tls 的 vmess 必须能解析");
+        assert!(node.tls.enabled, "\"tls\": true 必须当成开了 TLS");
+        assert_eq!(node.server, "2001:db8::1", "add 的方括号必须剥掉");
+        assert_eq!(node.ws.as_ref().unwrap().path, "/x");
+
+        // `net: h2` 隐含 TLS（vmess 的 h2 就是 TLS + h2）。
+        let json = serde_json::json!({
+            "v": "2", "ps": "H2", "add": "h.example.com", "port": "443",
+            "id": "11111111-2222-3333-4444-555555555555", "aid": "0",
+            "net": "h2", "host": "cdn.example.com", "path": "/grpc",
+            "tls": ""
+        });
+        let link = format!(
+            "vmess://{}",
+            base64::engine::general_purpose::STANDARD.encode(serde_json::to_string(&json).unwrap())
+        );
+        let node = parse_link(&link).expect("h2 的 vmess 必须能解析");
+        assert!(node.tls.enabled, "net: h2 必须自动开 TLS");
+        assert!(matches!(node.extra, Some(ExtraTransport::H2 { .. })));
+    }
+
     #[test]
     fn trojan_link_reads_tls_sni_and_ws() {
         let node = parse_link(
@@ -1619,6 +1863,19 @@ mod tests {
             Protocol::Trojan { password } => assert_eq!(password, "p@ss"),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    /// P1：`trojan://…?security=none` 必须**关掉** TLS（裸 TCP 的混淆部署）。
+    #[test]
+    fn trojan_security_none_disables_tls() {
+        let node = parse_link("trojan://pw@example.com:8443?security=none#Plain").unwrap();
+        assert!(
+            !node.tls.enabled,
+            "security=none 必须裸跑 TCP；旧实现无条件开 TLS，握手必然失败"
+        );
+        // 不写 `security` 时仍然默认走 TLS。
+        let node = parse_link("trojan://pw@example.com:443#Tls").unwrap();
+        assert!(node.tls.enabled, "trojan 的默认仍是 TLS");
     }
 
     #[test]
@@ -1842,16 +2099,14 @@ mod tests {
         let error = parse_link(&format!(
             "ss://{userinfo}@example.com:8388?plugin=obfs-local%3Bobfs%3Dquic"
         ))
-        .err()
-        .expect("未知 obfs 必须拒绝");
+        .expect_err("未知 obfs 必须拒绝");
         assert!(error.contains("obfs=quic"), "{error}");
 
         // v2ray-plugin 的非 ws 模式也要明确拒绝，而不是静默当成 ws。
         let error = parse_link(&format!(
             "ss://{userinfo}@example.com:8388?plugin=v2ray-plugin%3Bmode%3Dquic"
         ))
-        .err()
-        .expect("mode=quic 必须明确拒绝");
+        .expect_err("mode=quic 必须明确拒绝");
         assert!(error.contains("mode=quic"), "{error}");
     }
 

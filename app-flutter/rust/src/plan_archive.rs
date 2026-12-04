@@ -17,7 +17,7 @@ use crate::security_ledger::utc_now;
 const MAX_PLAN_BYTES: usize = 256 * 1024;
 
 fn plans_dir(root: &Path) -> PathBuf {
-    root.join("ModuleData").join("plans")
+    crate::paths::ai_plans_dir(root)
 }
 
 /// 与 v1 `storage::save_plan_md` 同形的文件名主干：`2026-11-15_071530Z`。
@@ -104,7 +104,7 @@ mod tests {
         assert_eq!(value["edited"], "1. 只做第一步");
         assert_eq!(value["note"], "别动数据库");
         assert_eq!(value["changed"], true);
-        assert!(path.starts_with(root.join("ModuleData").join("plans")));
+        assert!(path.starts_with(root.join("state").join("apps").join("ai").join("plans")));
         let _ = std::fs::remove_dir_all(&root);
     }
 

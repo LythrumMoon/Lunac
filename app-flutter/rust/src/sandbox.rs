@@ -1,15 +1,14 @@
-//! AI 沙箱的「隔离盘」后端（预览窗用）。
+//! AI 工作区预览后端（预览窗用）。
 //!
-//! **它是什么**：把 agent 的工作目录 `<exe 根>/temp/transStorage` 当成一块**固定额度的
-//! 独立磁盘**来展示 —— 用量 / 额度 / 文件清单 / 只读预览 / 一键清空。
+//! **它是什么**：预览窗的文件树 + 文本 / 图片预览 + 真实用量统计 + 用户文件操作。
+//! 根目录跟随 `chat_settings::resolve_workspace`：
+//!   · 用户选了项目 ⇒ 显示**项目根**（可逐个新建 / 改名 / 删除文件，但禁止一键清空）；
+//!   · 没选项目 / 项目已消失 ⇒ 显示 `<exe 根>/workspace/workspace` 草稿区，可新建 / 改名 /
+//!     删除 / 一键清空。
 //!
-//! **它不是什么**：不是 OS 级隔离（见 `docs/sandbox-research.md`）。边界来自 agent 的
-//! 启动参数（`agent.rs`：cwd + `--add-dir` 都只有这个目录，权限档 `acceptEdits`），
-//! 本模块只读地统计与预览，**不拦截**任何写入 —— 所以界面上不能写「虚拟机 / 隔离环境」，
-//! 只能写「沙箱盘（受控工作目录）」并如实标出额度与用量。
-//!
-//! 固定额度：`<exe 根>/config/sandbox.json` 的 `quotaBytes`，缺省 512 MiB（可改，64 MiB–8 GiB）。
-//! 超额度只**如实告警**（agent 仍在写），由用户决定清理；不做静默删除。
+//! **它不是什么**：不是 OS 级隔离（见 `docs/sandbox-research.md`）。真正的边界在 agent
+//! 进程（`agent.rs` 的 cwd / `--add-dir` / `LUNAC_WORKSPACE_LOCKED`）。早先那块「固定
+//! 额度」只是一个展示数字，从未拦截任何写入，已整体移除；这里只显示真实用量。
 
 use std::fs;
 use std::io::Read;
@@ -21,100 +20,51 @@ use serde::Serialize;
 
 use crate::plugin_market::safe_join;
 
-/// 额度缺省值：512 MiB（「一块小盘」的量级，够模型跑脚本 / 生成图片）。
-pub const DEFAULT_QUOTA_BYTES: u64 = 512 * 1024 * 1024;
-/// 额度的下限 / 上限（防止配置写成 0 或几个 TB）。
-pub const MIN_QUOTA_BYTES: u64 = 64 * 1024 * 1024;
-pub const MAX_QUOTA_BYTES: u64 = 8 * 1024 * 1024 * 1024;
-/// 单次预览最多读多少字节（超出只给前 256 KiB，并标明截断）。
-pub const MAX_PREVIEW_BYTES: u64 = 256 * 1024;
-/// 清单最多返回多少条（界面是滚动列表，500 条足够看清「模型写了什么」）。
-const MAX_ENTRIES: usize = 500;
-/// 统计用量时最多走多少个条目（防沙箱里堆了十万文件把 UI 拖死）。
-const MAX_SCAN_ENTRIES: u64 = 20_000;
+/// 单次预览最多读多少字节（超出只给前 1 MiB，并标明截断）。
+pub const MAX_PREVIEW_BYTES: u64 = 1024 * 1024;
+/// 预览窗「新建文件」允许的最大内容（16 MiB；沙箱草稿区专用）。
+pub const MAX_WRITE_BYTES: u64 = 16 * 1024 * 1024;
+/// 清单最多返回多少条。项目根会比草稿区大，2,000 条足够覆盖常见仓库的可见文件。
+const MAX_ENTRIES: usize = 2_000;
+/// 统计用量时最多走多少个条目（防未知目录把 UI 拖死）。
+const MAX_SCAN_ENTRIES: u64 = 50_000;
 /// 清单最多递归几层。
-const MAX_DEPTH: u32 = 4;
+const MAX_DEPTH: u32 = 8;
 /// 状态里「最近改动」最多列几条（预览窗顶部那块紧凑列表）。
 const MAX_RECENT: usize = 8;
 
-/// agent 的工作目录 = 沙箱盘根。**唯一真相源**：`agent.rs` 也走这里。
+/// agent 的默认工作目录 = 沙箱草稿区（CMD-091：`<exe 根>/workspace/workspace`）。
+/// **唯一真相源**：`agent.rs` 也走这里。
 pub fn workdir(exe_root: &Path) -> PathBuf {
-    exe_root.join("temp").join("transStorage")
+    crate::paths::sandbox_workspace_dir(exe_root)
 }
 
-/// 确保沙箱盘存在，返回它的绝对路径。
+/// 确保草稿区存在，返回它的绝对路径。
 pub fn prepare(exe_root: &Path) -> Result<PathBuf, String> {
     let dir = workdir(exe_root);
-    fs::create_dir_all(&dir).map_err(|e| format!("创建沙箱盘失败（{}）：{e}", dir.display()))?;
+    fs::create_dir_all(&dir).map_err(|e| format!("创建沙箱草稿区失败（{}）：{e}", dir.display()))?;
     Ok(dir)
 }
 
-/// 固定额度（配置可改，缺省 512 MiB）。
-pub fn quota_bytes(exe_root: &Path) -> u64 {
-    let path = exe_root.join("config").join("sandbox.json");
-    let Ok(text) = fs::read_to_string(&path) else {
-        return DEFAULT_QUOTA_BYTES;
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return DEFAULT_QUOTA_BYTES;
-    };
-    let raw = value.get("quotaBytes").and_then(|v| v.as_u64());
-    match raw {
-        Some(bytes) => bytes.clamp(MIN_QUOTA_BYTES, MAX_QUOTA_BYTES),
-        None => DEFAULT_QUOTA_BYTES,
-    }
+/// 预览根与「是否项目根」。与 agent 的 `resolve_workspace` 用同一个判据，
+/// 这样「项目选择」对预览树与 agent 的 cwd 同时生效。
+pub fn preview_root(exe_root: &Path) -> (PathBuf, bool) {
+    let prefs = crate::chat_settings::load(exe_root);
+    crate::chat_settings::resolve_workspace(exe_root, &prefs)
 }
 
-/// 设置固定额度：写 `<exe 根>/config/sandbox.json` 的 `quotaBytes`（夹取到 64 MiB–8 GiB）。
-///
-/// **只改 `quotaBytes` 一个键**，保留文件里的其它字段；写失败返回一句人话。
-/// 返回 JSON：`{ ok, quotaBytes, error }`。
-pub fn set_quota_json(exe_root: &Path, bytes: u64) -> String {
-    let quota = bytes.clamp(MIN_QUOTA_BYTES, MAX_QUOTA_BYTES);
-    let path = exe_root.join("config").join("sandbox.json");
-    let mut value = fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-    let Some(object) = value.as_object_mut() else {
-        return serde_json::json!({
-            "ok": false,
-            "quotaBytes": quota_bytes(exe_root),
-            "error": "config/sandbox.json 不是 JSON 对象，未改动",
-        })
-        .to_string();
-    };
-    object.insert("quotaBytes".to_string(), serde_json::json!(quota));
-    if let Some(dir) = path.parent() {
-        if let Err(e) = fs::create_dir_all(dir) {
-            return serde_json::json!({
-                "ok": false,
-                "quotaBytes": quota_bytes(exe_root),
-                "error": format!("建不了 config 目录：{e}"),
-            })
-            .to_string();
-        }
+/// 清空草稿区的根：项目工作区不允许「一键清空」（递归删整棵树不可撤销），
+/// 但用户在预览区里逐个新建 / 改名 / 删除文件是允许的（CMD-072）。
+fn draft_root(exe_root: &Path) -> Result<PathBuf, String> {
+    let (dir, configured) = preview_root(exe_root);
+    if configured {
+        return Err(
+            "项目工作区不支持一键清空：请在预览区逐个删除文件（或让 AI 通过审批流程修改）。"
+                .to_string(),
+        );
     }
-    let text = match serde_json::to_string_pretty(&value) {
-        Ok(text) => text,
-        Err(e) => {
-            return serde_json::json!({
-                "ok": false,
-                "quotaBytes": quota_bytes(exe_root),
-                "error": format!("序列化失败：{e}"),
-            })
-            .to_string()
-        }
-    };
-    if let Err(e) = fs::write(&path, text) {
-        return serde_json::json!({
-            "ok": false,
-            "quotaBytes": quota_bytes(exe_root),
-            "error": format!("写 config/sandbox.json 失败：{e}"),
-        })
-        .to_string();
-    }
-    serde_json::json!({ "ok": true, "quotaBytes": quota, "error": "" }).to_string()
+    prepare(exe_root)?;
+    Ok(dir)
 }
 
 #[derive(Debug, Serialize, Default)]
@@ -123,9 +73,10 @@ pub struct SandboxStatus {
     pub path: String,
     pub exists: bool,
     pub used_bytes: u64,
-    pub quota_bytes: u64,
     pub file_count: u64,
     pub dir_count: u64,
+    /// `true` = 根是用户选的项目（可编辑，但不支持一键清空）；`false` = 沙箱草稿区。
+    pub read_only: bool,
     /// 条目太多，用量是「至少这么多」（扫描预算用完）。
     pub truncated: bool,
     /// 最近改动的文件（按 mtime 倒序，最多 [`MAX_RECENT`] 条）——
@@ -162,7 +113,7 @@ pub struct SandboxList {
     pub path: String,
     pub entries: Vec<SandboxEntry>,
     pub used_bytes: u64,
-    pub quota_bytes: u64,
+    pub read_only: bool,
     pub truncated: bool,
     pub error: String,
 }
@@ -214,59 +165,97 @@ fn sorted_children(dir: &Path) -> Vec<fs::DirEntry> {
     out
 }
 
-/// 统计用量（有扫描预算；超预算时 `truncated = true`）。
-fn scan_usage(root: &Path) -> (u64, u64, u64, bool) {
-    let mut used: u64 = 0;
-    let mut files: u64 = 0;
-    let mut dirs: u64 = 0;
-    let mut visited: u64 = 0;
-    let mut truncated = false;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in sorted_children(&dir) {
-            visited += 1;
-            if visited > MAX_SCAN_ENTRIES {
-                truncated = true;
-                return (used, files, dirs, truncated);
-            }
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            if meta.is_dir() {
-                dirs += 1;
-                stack.push(entry.path());
-            } else if meta.is_file() {
-                files += 1;
-                used += meta.len();
-            }
-        }
-    }
-    (used, files, dirs, truncated)
+/// 这个目录项是不是「重解析点」（junction / symlink / 云占位）。
+///
+/// 沙箱是**模型能写**的目录：只要有一个指向 `C:\` 的 junction，一次遍历就会顺着它
+/// 走穿整台机器（20 万条的预算几秒烧完，还可能把系统目录的用量算进沙箱配额）。
+/// `entry.metadata()` 不跟随链接，一次 stat 就能同时判类型与属性位。
+#[cfg(target_os = "windows")]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
-/// 收集最近改动的文件（按 mtime 倒序；预算与用量统计同一套上限）。
-fn scan_recent(root: &Path) -> Vec<SandboxRecent> {
-    let mut out: Vec<SandboxRecent> = Vec::new();
+#[cfg(not(target_os = "windows"))]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+/// 一次遍历同时得到「用量统计」与「最近改动」。
+///
+/// 旧实现把同一次遍历做了**两遍**（`scan_usage` + `scan_recent`），而且都走
+/// `sorted_children`（读目录 + 过滤 + 排序）。`status_json` 在面板打开/刷新时调用，
+/// 沙箱里几千个文件就是几万次多余的 `read_dir` / stat / 排序比较 —— 全在 UI 线程的
+/// 调用路径上，直接表现为「打开沙箱面板卡一下」。
+///
+/// 合并之后：
+///   · 遍历一次，统计值与最近文件在同一遍里收集；
+///   · **不再排序目录项**：这里既不需要「目录在前」也不需要字典序（排序是给界面
+///     列表用的，`sorted_children` 保留给 `dirs_json` 那种真的要看列表的地方）。
+///   · 重解析点直接跳过，既不进栈也不算用量。
+struct Usage {
+    /// 最近改动的文件（最多 `MAX_RECENT` 条，遍历完再排序截断）。
+    recent: Vec<SandboxRecent>,
+    files: u64,
+    dirs: u64,
+    used: u64,
+    truncated: bool,
+}
+
+fn walk_usage(root: &Path) -> Usage {
+    let mut out = Usage {
+        recent: Vec::new(),
+        files: 0,
+        dirs: 0,
+        used: 0,
+        truncated: false,
+    };
     let mut visited: u64 = 0;
     let mut stack = vec![root.to_path_buf()];
+    // 只留「最近 `MAX_RECENT` 条」的小顶堆思路太绕，这里直接收集再一次性截断：
+    // 沙箱文件数本来就被 `MAX_SCAN_ENTRIES` 顶着，内存不构成问题。
     while let Some(dir) = stack.pop() {
-        for entry in sorted_children(&dir) {
+        let Ok(read) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || name.eq_ignore_ascii_case("desktop.ini") {
+                continue;
+            }
             visited += 1;
             if visited > MAX_SCAN_ENTRIES {
-                out.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
-                out.truncate(MAX_RECENT);
+                out.truncated = true;
+                out.recent
+                    .sort_by_key(|a| std::cmp::Reverse(a.modified_ms));
+                out.recent.truncate(MAX_RECENT);
                 return out;
             }
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
+            if is_reparse_point(&meta) {
+                continue;
+            }
             if meta.is_dir() {
+                out.dirs += 1;
+                // 项目根下 node_modules / target / .git 这类目录既大又无信息量；
+                // 只统计「存在」，不再递归（否则 2 秒一轮的预览轮询会扫穿仓库）。
+                if FINGERPRINT_SKIP_DIRS
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(&name))
+                {
+                    continue;
+                }
                 stack.push(entry.path());
                 continue;
             }
             if !meta.is_file() {
                 continue;
             }
+            out.files += 1;
+            out.used += meta.len();
             let modified = modified_ms(&meta);
             if modified == 0 {
                 continue;
@@ -276,39 +265,44 @@ fn scan_recent(root: &Path) -> Vec<SandboxRecent> {
                 .strip_prefix(root)
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_else(|_| path.to_string_lossy().to_string());
-            out.push(SandboxRecent {
+            out.recent.push(SandboxRecent {
                 path: rel,
-                name: entry.file_name().to_string_lossy().to_string(),
+                name,
                 size: meta.len(),
                 modified_ms: modified,
             });
         }
     }
-    out.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
-    out.truncate(MAX_RECENT);
+    out.recent
+        .sort_by_key(|a| std::cmp::Reverse(a.modified_ms));
+    out.recent.truncate(MAX_RECENT);
     out
 }
 
 pub fn status_json(exe_root: &Path) -> String {
-    let dir = workdir(exe_root);
+    let (dir, read_only) = preview_root(exe_root);
     let exists = dir.is_dir();
-    let (used, files, dirs, truncated) = if exists {
-        scan_usage(&dir)
+    // 一次遍历同时拿到用量与最近改动（见 `walk_usage`）。
+    let usage = if exists {
+        walk_usage(&dir)
     } else {
-        (0, 0, 0, false)
+        Usage {
+            recent: Vec::new(),
+            files: 0,
+            dirs: 0,
+            used: 0,
+            truncated: false,
+        }
     };
-    let recent = if exists {
-        scan_recent(&dir)
-    } else {
-        Vec::new()
-    };
+    let (used, files, dirs, truncated) = (usage.used, usage.files, usage.dirs, usage.truncated);
+    let recent = usage.recent;
     let status = SandboxStatus {
         path: dir.to_string_lossy().to_string(),
         exists,
         used_bytes: used,
-        quota_bytes: quota_bytes(exe_root),
         file_count: files,
         dir_count: dirs,
+        read_only,
         truncated,
         recent,
         error: String::new(),
@@ -316,22 +310,29 @@ pub fn status_json(exe_root: &Path) -> String {
     serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_string())
 }
 
-/// 列沙箱盘（目录在前；最多 4 层 / 500 条）。
+/// 列预览根（目录在前；最多 8 层 / 2,000 条）。
+///
+/// 用量与条目在**同一次遍历**里算完：旧实现先走一遍拼清单、再走一遍 `walk_usage`，
+/// 项目根上等于每 2 秒把整棵树 stat 两遍。重目录（`FINGERPRINT_SKIP_DIRS`）只作为一个
+/// 「存在但不展开」的目录条目出现，用量里也不含它们的内容。
 pub fn list_json(exe_root: &Path) -> String {
-    let dir = workdir(exe_root);
+    let (dir, read_only) = preview_root(exe_root);
     let mut entries: Vec<SandboxEntry> = Vec::new();
+    let mut used: u64 = 0;
+    let mut visited: u64 = 0;
     let mut truncated = false;
     if dir.is_dir() {
         let mut stack: Vec<(PathBuf, String, u32)> = vec![(dir.clone(), String::new(), 0)];
-        while let Some((current, prefix, depth)) = stack.pop() {
+        'walk: while let Some((current, prefix, depth)) = stack.pop() {
             if depth >= MAX_DEPTH {
                 truncated = true;
                 continue;
             }
             for entry in sorted_children(&current) {
-                if entries.len() >= MAX_ENTRIES {
+                visited += 1;
+                if visited > MAX_SCAN_ENTRIES {
                     truncated = true;
-                    break;
+                    break 'walk;
                 }
                 let name = entry.file_name().to_string_lossy().to_string();
                 let rel = if prefix.is_empty() {
@@ -342,39 +343,162 @@ pub fn list_json(exe_root: &Path) -> String {
                 let Ok(meta) = entry.metadata() else {
                     continue;
                 };
-                let is_dir = meta.is_dir();
-                entries.push(SandboxEntry {
-                    path: rel.clone(),
-                    name,
-                    is_dir,
-                    size: if is_dir { 0 } else { meta.len() },
-                    modified_ms: modified_ms(&meta),
-                });
-                if is_dir {
-                    stack.push((entry.path(), rel, depth + 1));
+                if is_reparse_point(&meta) {
+                    continue;
                 }
-            }
-            if entries.len() >= MAX_ENTRIES {
-                break;
+                let is_dir = meta.is_dir();
+                if !is_dir {
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    used += meta.len();
+                }
+                if entries.len() < MAX_ENTRIES {
+                    entries.push(SandboxEntry {
+                        path: rel.clone(),
+                        name: name.clone(),
+                        is_dir,
+                        size: if is_dir { 0 } else { meta.len() },
+                        modified_ms: modified_ms(&meta),
+                    });
+                } else {
+                    truncated = true;
+                }
+                if is_dir {
+                    let heavy = FINGERPRINT_SKIP_DIRS
+                        .iter()
+                        .any(|d| d.eq_ignore_ascii_case(&name));
+                    if !heavy {
+                        stack.push((entry.path(), rel, depth + 1));
+                    }
+                }
             }
         }
     }
     // 广度优先的栈顺序会把子目录条目插到后面；按路径排一次，界面更稳定。
-    entries.sort_by(|a, b| a.path.to_lowercase().cmp(&b.path.to_lowercase()));
-    let (used, _, _, scan_truncated) = if dir.is_dir() {
-        scan_usage(&dir)
-    } else {
-        (0, 0, 0, false)
-    };
+    entries.sort_by_key(|a| a.path.to_lowercase());
     let list = SandboxList {
         path: dir.to_string_lossy().to_string(),
         entries,
         used_bytes: used,
-        quota_bytes: quota_bytes(exe_root),
-        truncated: truncated || scan_truncated,
+        read_only,
+        truncated,
         error: String::new(),
     };
     serde_json::to_string(&list).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// 单层懒加载清单（预览树逐级展开用）。
+///
+/// 与 [`list_json`] 的区别：**只读当前这一层**，不递归、没有 2,000 条上限，
+/// 也不计算整棵树的用量。界面滚到哪一层就取哪一层，项目再大也不会在打开时卡住。
+#[derive(Debug, Serialize)]
+pub struct SandboxDirList {
+    pub ok: bool,
+    pub path: String,
+    /// 请求的相对路径（空串 = 根），始终用 `/` 分隔。
+    pub rel: String,
+    pub read_only: bool,
+    pub entries: Vec<SandboxDirEntry>,
+    pub error: String,
+}
+
+/// 单层清单里的一个条目（字段与需求约定一致：`is_dir` / `modified_ms`）。
+#[derive(Debug, Serialize)]
+pub struct SandboxDirEntry {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified_ms: u64,
+}
+
+/// 只列 `rel` 这一层的直接子项（空串 = 预览根）。
+///
+/// 三道边界与其它预览接口同源：`safe_join` 拦 `..` / 盘符 / 绝对路径，
+/// `canonicalize` 复核真实路径仍在根内，重解析点（junction / symlink）直接跳过。
+/// 目录在前、文件在后，各自按名字大小写不敏感排序。
+pub fn list_dir_json(exe_root: &Path, rel: &str) -> String {
+    let (root, read_only) = preview_root(exe_root);
+    let rel = rel.trim().replace('\\', "/");
+    let rel = rel.trim_matches('/').to_string();
+    let fail = |rel: &str, error: String| {
+        serde_json::to_string(&SandboxDirList {
+            ok: false,
+            path: root.to_string_lossy().to_string(),
+            rel: rel.to_string(),
+            read_only,
+            entries: Vec::new(),
+            error,
+        })
+        .unwrap_or_else(|_| "{}".to_string())
+    };
+    if !root.is_dir() {
+        return fail(&rel, "工作区不存在".into());
+    }
+    let Ok(real_root) = root.canonicalize() else {
+        return fail(&rel, "工作区不可访问".into());
+    };
+    let target = if rel.is_empty() {
+        real_root.clone()
+    } else {
+        let Some(candidate) = safe_join(&real_root, &rel) else {
+            return fail(&rel, "路径越出工作区，已拒绝".into());
+        };
+        match candidate.canonicalize() {
+            Ok(real) => real,
+            Err(_) => return fail(&rel, "目录不存在".into()),
+        }
+    };
+    if !target.starts_with(&real_root) {
+        return fail(&rel, "路径越出工作区，已拒绝".into());
+    }
+    if !target.is_dir() {
+        return fail(&rel, "不是目录".into());
+    }
+    let Ok(read) = fs::read_dir(&target) else {
+        return fail(&rel, "读取目录失败".into());
+    };
+    let mut entries: Vec<SandboxDirEntry> = Vec::new();
+    for entry in read.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if is_reparse_point(&meta) {
+            continue;
+        }
+        let is_dir = meta.is_dir();
+        if !is_dir && !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let path = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel}/{name}")
+        };
+        entries.push(SandboxDirEntry {
+            path,
+            name,
+            is_dir,
+            size: if is_dir { 0 } else { meta.len() },
+            modified_ms: modified_ms(&meta),
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    serde_json::to_string(&SandboxDirList {
+        ok: true,
+        path: target.to_string_lossy().to_string(),
+        rel,
+        read_only,
+        entries,
+        error: String::new(),
+    })
+    .unwrap_or_else(|_| "{}".to_string())
 }
 
 fn file_kind(name: &str) -> &'static str {
@@ -387,9 +511,9 @@ fn file_kind(name: &str) -> &'static str {
     "text"
 }
 
-/// 只读预览一个文件（相对沙箱根；越界一律拒绝）。
+/// 只读预览一个文件（相对预览根；越界一律拒绝）。
 pub fn read_json(exe_root: &Path, rel: &str) -> String {
-    let root = workdir(exe_root);
+    let root = preview_root(exe_root).0;
     let fail = |reason: String| {
         serde_json::to_string(&SandboxFile {
             ok: false,
@@ -404,16 +528,16 @@ pub fn read_json(exe_root: &Path, rel: &str) -> String {
         .unwrap_or_else(|_| "{}".to_string())
     };
     let Some(candidate) = safe_join(&root, rel) else {
-        return fail("路径越出沙箱盘，已拒绝".into());
+        return fail("路径越出工作区，已拒绝".into());
     };
     let Ok(real_root) = root.canonicalize() else {
-        return fail("沙箱盘不存在".into());
+        return fail("工作区不存在".into());
     };
     let Ok(real_file) = candidate.canonicalize() else {
         return fail("文件不存在".into());
     };
     if !real_file.starts_with(&real_root) {
-        return fail("路径越出沙箱盘，已拒绝".into());
+        return fail("路径越出工作区，已拒绝".into());
     }
     let Ok(meta) = fs::metadata(&real_file) else {
         return fail("读文件信息失败".into());
@@ -481,9 +605,16 @@ pub fn read_json(exe_root: &Path, rel: &str) -> String {
     }
 }
 
-/// 清空沙箱盘（删全部子项，保留根目录）。返回 JSON：`ok` / `removed` / `failed` / `error`。
+/// 清空沙箱草稿区（删全部子项，保留根目录）。项目根不支持一键清空。
+/// 返回 JSON：`ok` / `removed` / `failed` / `error`。
 pub fn clear_json(exe_root: &Path) -> String {
-    let root = workdir(exe_root);
+    let root = match draft_root(exe_root) {
+        Ok(root) => root,
+        Err(error) => {
+            return serde_json::json!({ "ok": false, "removed": 0, "failed": 0, "error": error })
+                .to_string()
+        }
+    };
     if !root.is_dir() {
         return serde_json::json!({ "ok": true, "removed": 0, "failed": 0, "error": "" })
             .to_string();
@@ -524,17 +655,18 @@ pub fn clear_json(exe_root: &Path) -> String {
 //   · **不静默覆盖**：目标已存在一律拒绝（新建 / 重命名都一样），让用户先改名；
 //   · 目录只允许「删空目录」：递归删一棵树不可撤销，宁可让用户自己清空再删。
 
-/// 新建文本文件的体积上限（新文件就是用户手动敲的那点内容）。
-pub const MAX_WRITE_BYTES: u64 = 1024 * 1024;
-
 fn op_result(ok: bool, path: &str, error: String) -> String {
     serde_json::json!({ "ok": ok, "path": path, "error": error }).to_string()
 }
 
-/// 沙箱根的 canonicalize 形式（不存在就建）。
+/// 写入 / 编辑用根：**项目工作区与草稿区都可写**（CMD-072：用户要能在预览区里
+/// 直接编辑锁定的项目），一切路径仍被 `safe_join` + `canonicalize` 钉在这个根内。
 fn sandbox_root(exe_root: &Path) -> Result<PathBuf, String> {
-    let root = prepare(exe_root)?;
-    root.canonicalize().map_err(|_| "沙箱盘不存在".to_string())
+    let (dir, configured) = preview_root(exe_root);
+    if !configured {
+        prepare(exe_root)?;
+    }
+    dir.canonicalize().map_err(|_| "工作区不存在".to_string())
 }
 
 /// 把相对路径解析成沙箱内的绝对路径（只做第一道闸：`safe_join`）。
@@ -544,7 +676,7 @@ fn target_in(root_real: &Path, rel: &str) -> Result<PathBuf, String> {
     if rel.is_empty() {
         return Err("路径为空".into());
     }
-    safe_join(root_real, rel).ok_or_else(|| "路径越出沙箱盘，已拒绝".to_string())
+    safe_join(root_real, rel).ok_or_else(|| "路径越出工作区，已拒绝".to_string())
 }
 
 /// 第二道闸：父目录必须真实存在且落在沙箱内（挡符号链接 / 大小写盘符差异）。
@@ -554,7 +686,7 @@ fn ensure_parent_inside(root_real: &Path, target: &Path) -> Result<(), String> {
         .canonicalize()
         .map_err(|_| "上级目录不存在".to_string())?;
     if !real_parent.starts_with(root_real) {
-        return Err("路径越出沙箱盘，已拒绝".into());
+        return Err("路径越出工作区，已拒绝".into());
     }
     Ok(())
 }
@@ -565,7 +697,7 @@ pub fn write_json(exe_root: &Path, rel: &str, text: &str) -> String {
         return op_result(
             false,
             rel,
-            format!("内容超过 {} KiB 上限", MAX_WRITE_BYTES / 1024),
+            format!("内容超过 {} MiB 上限", MAX_WRITE_BYTES / (1024 * 1024)),
         );
     }
     let root = match sandbox_root(exe_root) {
@@ -628,7 +760,7 @@ pub fn rename_json(exe_root: &Path, from: &str, to: &str) -> String {
         return op_result(false, from, "源条目不存在".into());
     };
     if !real_src.starts_with(&root) || real_src == root {
-        return op_result(false, from, "路径越出沙箱盘，已拒绝".into());
+        return op_result(false, from, "路径越出工作区，已拒绝".into());
     }
     if dst.exists() {
         return op_result(false, from, "目标已存在（不会覆盖）".into());
@@ -656,7 +788,7 @@ pub fn delete_json(exe_root: &Path, rel: &str) -> String {
         return op_result(false, rel, "条目不存在".into());
     };
     if !real.starts_with(&root) || real == root {
-        return op_result(false, rel, "不能删除沙箱盘根目录".into());
+        return op_result(false, rel, "不能删除工作区根目录".into());
     }
     let result = if real.is_dir() {
         fs::remove_dir(&real).map_err(|_| "目录非空（先清空再删）".to_string())
@@ -677,7 +809,7 @@ pub fn delete_json(exe_root: &Path, rel: &str) -> String {
 const MAX_PREVIEW_TABS: usize = 16;
 static PREVIEW_TABS: Mutex<Vec<serde_json::Value>> = Mutex::new(Vec::new());
 
-/// 入队一条预览标签请求：`{"title":"…","kind":"app|file|url|workspace","target":"…"}`。
+/// 入队一条预览标签请求：`{"title":"…","kind":"app|file|url|workspace|change|computer","target":"…"}`。
 pub fn preview_push(json: &str) -> String {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
         return serde_json::json!({ "ok": false, "error": "预览请求不是合法 JSON" }).to_string();
@@ -700,7 +832,9 @@ pub fn preview_push(json: &str) -> String {
     if title.is_empty() {
         return serde_json::json!({ "ok": false, "error": "预览标签缺少 title" }).to_string();
     }
-    if !matches!(kind, "app" | "file" | "url" | "workspace" | "change") {
+    // `computer`（CMD-041，2026-12-30）：后台 ComputerUse 会话的实时画布。
+    // `target` 是 `session_id`，预览窗据此轮询 `lunac_cu_frame`。
+    if !matches!(kind, "app" | "file" | "url" | "workspace" | "change" | "computer") {
         return serde_json::json!({
             "ok": false,
             "error": format!("未知的预览类型 {kind}"),
@@ -709,6 +843,15 @@ pub fn preview_push(json: &str) -> String {
     }
     if kind != "workspace" && target.is_empty() {
         return serde_json::json!({ "ok": false, "error": "预览标签缺少 target" }).to_string();
+    }
+    // `computer` 的 target 直接进文件系统路径（`<temp>/lunac-cu/<id>/`），
+    // 所以在这里就按白名单拒一次 —— 别把「是不是合法会话号」留给下游。
+    if kind == "computer" && !crate::computer_use::valid_session_id(target) {
+        return serde_json::json!({
+            "ok": false,
+            "error": format!("非法的 ComputerUse 会话号 {target:?}"),
+        })
+        .to_string();
     }
     let Ok(mut list) = PREVIEW_TABS.lock() else {
         return serde_json::json!({ "ok": false, "error": "预览队列不可用" }).to_string();
@@ -855,7 +998,7 @@ pub fn fingerprint_json(dir: &Path) -> String {
                 let skip = FINGERPRINT_SKIP_DIRS
                     .iter()
                     .any(|d| d.eq_ignore_ascii_case(&name));
-                if !skip && depth + 1 <= FINGERPRINT_MAX_DEPTH {
+                if !skip && depth < FINGERPRINT_MAX_DEPTH {
                     stack.push((entry.path(), depth + 1));
                 }
                 continue;
@@ -941,67 +1084,93 @@ mod tests {
     }
 
     #[test]
-    fn workdir_is_trans_storage_and_prepare_creates_it() {
+    fn workdir_is_sandbox_workspace_and_prepare_creates_it() {
         let root = tmp_root("prepare");
         let dir = prepare(&root).unwrap();
-        assert_eq!(dir, root.join("temp").join("transStorage"));
+        assert_eq!(dir, root.join("workspace").join("workspace"));
         assert!(dir.is_dir());
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn quota_defaults_and_is_clamped() {
-        let root = tmp_root("quota");
-        assert_eq!(quota_bytes(&root), DEFAULT_QUOTA_BYTES);
+    fn preview_root_follows_project_and_allows_user_file_operations() {
+        let root = tmp_root("preview-project");
+        let project = root.join("project");
+        fs::create_dir_all(project.join("src")).unwrap();
+        fs::write(project.join("src").join("main.rs"), b"fn main() {}").unwrap();
         fs::create_dir_all(root.join("config")).unwrap();
+        let workspace = serde_json::to_string(&project.display().to_string()).unwrap();
         fs::write(
-            root.join("config").join("sandbox.json"),
-            r#"{"quotaBytes": 1}"#,
-        )
-        .unwrap();
-        assert_eq!(quota_bytes(&root), MIN_QUOTA_BYTES);
-        fs::write(
-            root.join("config").join("sandbox.json"),
-            r#"{"quotaBytes": 123456789}"#,
-        )
-        .unwrap();
-        assert_eq!(quota_bytes(&root), 123456789);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn set_quota_clamps_and_keeps_other_keys() {
-        let root = tmp_root("setquota");
-        fs::create_dir_all(root.join("config")).unwrap();
-        fs::write(
-            root.join("config").join("sandbox.json"),
-            r#"{"note":"keep","quotaBytes":1}"#,
+            root.join("config").join("chat.json"),
+            format!(r#"{{"workspace":{workspace}}}"#),
         )
         .unwrap();
 
-        let value: serde_json::Value =
-            serde_json::from_str(&set_quota_json(&root, 700)).unwrap();
-        assert_eq!(value["ok"], true);
-        assert_eq!(value["quotaBytes"], MIN_QUOTA_BYTES);
-        assert_eq!(quota_bytes(&root), MIN_QUOTA_BYTES);
+        let list: serde_json::Value = serde_json::from_str(&list_json(&root)).unwrap();
+        assert_eq!(list["path"].as_str().unwrap(), project.display().to_string());
+        assert_eq!(list["readOnly"], true, "项目根仍然标记为项目（不能一键清空）");
+        let paths: Vec<&str> = list["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["path"].as_str().unwrap())
+            .collect();
+        assert!(paths.contains(&"src/main.rs"), "项目文件必须出现在预览树里");
 
-        let raw: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(root.join("config").join("sandbox.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(raw["note"], "keep", "其它字段必须保留");
+        let read: serde_json::Value =
+            serde_json::from_str(&read_json(&root, "src/main.rs")).unwrap();
+        assert_eq!(read["ok"], true);
+        assert_eq!(read["text"], "fn main() {}");
 
-        // 超出上限也夹回去，不拒绝。
-        set_quota_json(&root, u64::MAX);
-        assert_eq!(quota_bytes(&root), MAX_QUOTA_BYTES);
+        // CMD-072：项目工作区允许用户逐个新建 / 改名 / 删除文件。
+        let write: serde_json::Value =
+            serde_json::from_str(&write_json(&root, "notes.txt", "x")).unwrap();
+        assert_eq!(
+            write["ok"], true,
+            "项目工作区必须允许用户新建文件：{write}"
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("notes.txt")).unwrap(),
+            "x",
+            "文件必须落在项目根内"
+        );
 
-        // 目录不存在时也会建出来。
-        let fresh = tmp_root("setquota-fresh");
-        let value: serde_json::Value =
-            serde_json::from_str(&set_quota_json(&fresh, 1024 * 1024 * 1024)).unwrap();
-        assert_eq!(value["ok"], true);
-        assert_eq!(quota_bytes(&fresh), 1024 * 1024 * 1024);
-        let _ = fs::remove_dir_all(&fresh);
+        let made: serde_json::Value =
+            serde_json::from_str(&mkdir_json(&root, "docs")).unwrap();
+        assert_eq!(made["ok"], true, "项目工作区必须允许新建目录：{made}");
+        assert!(project.join("docs").is_dir());
+
+        let renamed: serde_json::Value =
+            serde_json::from_str(&rename_json(&root, "notes.txt", "notes.md")).unwrap();
+        assert_eq!(renamed["ok"], true, "项目工作区必须允许改名：{renamed}");
+        assert!(project.join("notes.md").is_file());
+        assert!(!project.join("notes.txt").exists());
+
+        let deleted: serde_json::Value =
+            serde_json::from_str(&delete_json(&root, "notes.md")).unwrap();
+        assert_eq!(deleted["ok"], true, "项目工作区必须允许删除：{deleted}");
+        assert!(!project.join("notes.md").exists());
+
+        // 越界闸仍然存在：项目根内也出不去。
+        let escape: serde_json::Value =
+            serde_json::from_str(&write_json(&root, "../evil.txt", "x")).unwrap();
+        assert_eq!(escape["ok"], false, "越界写入仍然必须被拒绝");
+
+        // 「一键清空」仍然拒绝，项目文件不能被递归删掉。
+        let cleared: serde_json::Value =
+            serde_json::from_str(&clear_json(&root)).unwrap();
+        assert_eq!(cleared["ok"], false);
+        assert!(project.join("src").join("main.rs").is_file(), "项目文件不能被清空");
+        assert!(project.join("docs").is_dir(), "新建的目录也不能被清空");
+
+        // 清空配置后回落到草稿区（可写）。
+        fs::write(root.join("config").join("chat.json"), r#"{"workspace":""}"#).unwrap();
+        let list: serde_json::Value = serde_json::from_str(&list_json(&root)).unwrap();
+        assert_eq!(list["readOnly"], false);
+        assert!(list["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("workspace\\workspace"));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1023,7 +1192,31 @@ mod tests {
         assert!(paths.contains(&"sub"));
         assert!(paths.contains(&"sub/b.py"));
         assert_eq!(value["usedBytes"].as_u64().unwrap(), 13);
-        assert_eq!(value["quotaBytes"].as_u64().unwrap(), DEFAULT_QUOTA_BYTES);
+        assert_eq!(value["readOnly"], false);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_does_not_descend_into_heavy_dirs_but_still_counts_them() {
+        let root = tmp_root("list-heavy");
+        let dir = prepare(&root).unwrap();
+        fs::create_dir_all(dir.join("node_modules").join("pkg")).unwrap();
+        fs::write(dir.join("node_modules").join("pkg").join("i.js"), b"junk").unwrap();
+        fs::write(dir.join("keep.txt"), b"ok").unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&list_json(&root)).unwrap();
+        let paths: Vec<&str> = value["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["path"].as_str().unwrap())
+            .collect();
+        assert!(paths.contains(&"node_modules"), "重目录本身要显示");
+        assert!(
+            !paths.contains(&"node_modules/pkg/i.js"),
+            "重目录内容不展开，否则项目根会拖垮 2 秒轮询"
+        );
+        assert_eq!(value["usedBytes"].as_u64().unwrap(), 2, "只统计未跳过文件的字节");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1084,15 +1277,15 @@ mod tests {
         let dir = prepare(&root).unwrap();
         fs::write(dir.join("old.txt"), b"old").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
-        fs::create_dir_all(dir.join("out")).unwrap();
-        fs::write(dir.join("out").join("new.txt"), b"new").unwrap();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub").join("new.txt"), b"new").unwrap();
 
         let value: serde_json::Value =
             serde_json::from_str(&status_json(&root)).unwrap();
         let recent = value["recent"].as_array().unwrap();
         assert_eq!(recent.len(), 2, "两个文件都要列出来");
         assert_eq!(recent[0]["name"], "new.txt", "最近改动的排最前");
-        assert_eq!(recent[0]["path"], "out/new.txt", "相对路径用 / 分隔");
+        assert_eq!(recent[0]["path"], "sub/new.txt", "相对路径用 / 分隔");
         assert_eq!(recent[0]["size"].as_u64().unwrap(), 3);
         assert!(recent[0]["modifiedMs"].as_u64().unwrap() > 0);
         assert_eq!(recent[1]["name"], "old.txt");
@@ -1127,6 +1320,20 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&bad_kind).unwrap()["ok"],
             false
         );
+        // CMD-041：`computer` 是合法类型，但 target（= session_id）要过白名单 ——
+        // 它会被拼进 `<temp>/lunac-cu/<id>/`，所以 `..` 这类值必须在这里就拒。
+        let bad_cu = preview_push(r#"{"title":"x","kind":"computer","target":"../../etc"}"#);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&bad_cu).unwrap()["ok"],
+            false
+        );
+        let good_cu = preview_push(r#"{"title":"后台任务 · d1","kind":"computer","target":"d1"}"#);
+        let cu = serde_json::from_str::<serde_json::Value>(&good_cu).unwrap();
+        assert_eq!(cu["ok"], true, "computer 类型必须被接受：{cu}");
+        let taken_cu = preview_take();
+        let tabs_cu = serde_json::from_str::<serde_json::Value>(&taken_cu).unwrap();
+        assert_eq!(tabs_cu["tabs"][0]["kind"], "computer");
+        assert_eq!(tabs_cu["tabs"][0]["target"], "d1");
 
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&preview_push(
@@ -1234,5 +1441,66 @@ mod tests {
         let (ok, error) = ok_of(&write_json(&exe_root, "big.txt", &huge));
         assert!(!ok && error.contains("上限"), "实际：{error}");
         assert!(!workdir(&exe_root).join("big.txt").exists());
+    }
+
+    /// CMD-070A：单层懒加载清单只返回直接子项，目录在前、文件在后（忽略大小写）。
+    #[test]
+    fn list_dir_lists_one_level_only_and_dirs_first() {
+        let root = tmp_root("list-dir");
+        let dir = prepare(&root).unwrap();
+        fs::create_dir_all(dir.join("beta")).unwrap();
+        fs::create_dir_all(dir.join("Alpha")).unwrap();
+        fs::write(dir.join("zeta.txt"), b"z").unwrap();
+        fs::write(dir.join("apple.txt"), b"a").unwrap();
+        fs::write(dir.join("beta").join("inner.txt"), b"i").unwrap();
+
+        let value: serde_json::Value = serde_json::from_str(&list_dir_json(&root, "")).unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["rel"], "");
+        assert_eq!(value["read_only"], false);
+        let entries = value["entries"].as_array().unwrap();
+        let names: Vec<&str> = entries
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["Alpha", "beta", "apple.txt", "zeta.txt"],
+            "目录在前、文件在后，各自忽略大小写"
+        );
+        assert!(
+            entries.iter().all(|e| e["path"] != "beta/inner.txt"),
+            "单层清单不递归"
+        );
+        assert_eq!(entries[0]["is_dir"], true);
+        assert_eq!(entries[2]["is_dir"], false);
+        assert!(entries[2]["modified_ms"].as_u64().unwrap() > 0);
+
+        let nested: serde_json::Value =
+            serde_json::from_str(&list_dir_json(&root, "beta")).unwrap();
+        assert_eq!(nested["ok"], true);
+        assert_eq!(nested["rel"], "beta");
+        let nested_entries = nested["entries"].as_array().unwrap();
+        assert_eq!(nested_entries.len(), 1);
+        assert_eq!(nested_entries[0]["name"], "inner.txt");
+        assert_eq!(nested_entries[0]["path"], "beta/inner.txt");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// CMD-070A：单层清单同样受 `..` / 绝对路径 / 不存在目录的边界约束。
+    #[test]
+    fn list_dir_rejects_traversal_and_missing_dirs() {
+        let root = tmp_root("list-dir-gates");
+        prepare(&root).unwrap();
+        for bad in ["..", "../config", "a/../../x", "C:/Windows", "/etc"] {
+            let value: serde_json::Value =
+                serde_json::from_str(&list_dir_json(&root, bad)).unwrap();
+            assert_eq!(value["ok"], false, "越界必须拒绝：{bad}");
+        }
+        let missing: serde_json::Value =
+            serde_json::from_str(&list_dir_json(&root, "nope")).unwrap();
+        assert_eq!(missing["ok"], false);
+        assert!(missing["error"].as_str().unwrap().contains("目录不存在"));
+        let _ = fs::remove_dir_all(&root);
     }
 }

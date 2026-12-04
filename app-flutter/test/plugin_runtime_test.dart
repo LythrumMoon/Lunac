@@ -2,6 +2,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lunac/platform/plugin_runtime.dart';
+import 'package:lunac/platform/plugin_teardown.dart';
 import 'package:lunac/search/plugin_console_panel.dart';
 import 'package:lunac/theme.dart';
 
@@ -85,6 +86,13 @@ class _FakeBridge implements PluginRuntimeBridge {
   @override
   Future<PluginRuntimeReply> deny(String pluginId) async {
     calls.add('deny');
+    return const PluginRuntimeReply(ok: true);
+  }
+
+  @override
+  Future<PluginRuntimeReply> revokeTrust(String pluginId) async {
+    calls.add('revoke');
+    _status = _idleStatus();
     return const PluginRuntimeReply(ok: true);
   }
 
@@ -251,6 +259,66 @@ void main() {
     await tester.pumpAndSettle();
     expect(bridge.calls, contains('request:ping:'));
     expect(find.textContaining('"echo": "yes"'), findsOneWidget);
+  });
+
+  testWidgets('面板：已信任时可撤销信任，撤销后回到「未信任」', (tester) async {
+    final bridge = _FakeBridge(
+      status: const PluginSidecarStatus(
+        ok: true,
+        pluginId: 'demo',
+        hasSidecar: true,
+        spec: _spec,
+        dir: 'C:/lunac/Modules/demo',
+        trusted: true,
+        cursor: 0,
+      ),
+    );
+    await tester.pumpWidget(
+      _wrap(
+        PluginConsolePanel(
+          onClose: () {},
+          pluginId: 'demo',
+          bridge: bridge,
+          refreshInterval: null,
+        ),
+      ),
+    );
+    // 已信任 ⇒ 才出现「撤销信任」（未信任时放这个按钮就是放了个没用的键）。
+    expect(find.text('撤销信任'), findsOneWidget);
+    await tester.tap(find.text('撤销信任'));
+    await tester.pumpAndSettle();
+    expect(bridge.calls, contains('revoke'));
+    expect(find.textContaining('已撤销信任'), findsOneWidget);
+    // 撤销后重新出现信任卡：授权是真被收回了，不是只改了行文案。
+    expect(find.text('信任卡'), findsOneWidget);
+    expect(find.text('撤销信任'), findsNothing);
+  });
+
+  testWidgets('面板：关闭时把收工 Future 登记给关窗流程', (tester) async {
+    resetPluginTeardownForTest();
+    final bridge = _FakeBridge(
+      status: const PluginSidecarStatus(
+        ok: true,
+        pluginId: 'demo',
+        hasSidecar: false,
+      ),
+    );
+    await tester.pumpWidget(
+      _wrap(
+        PluginConsolePanel(
+          onClose: () {},
+          pluginId: 'demo',
+          bridge: bridge,
+          refreshInterval: null,
+        ),
+      ),
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    // dispose 里必须登记 —— 否则引擎先被拆、stopOwner 回执再回来就是野指针（闪退）。
+    expect(bridge.calls, contains('stopOwner:$kPluginRuntimeOwner'));
+    expect(await awaitPluginTeardown(), isTrue);
+    resetPluginTeardownForTest();
   });
 
   testWidgets('面板：没声明 sidecar 的插件如实说明，不放空按钮', (tester) async {

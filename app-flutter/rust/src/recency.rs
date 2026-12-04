@@ -27,7 +27,12 @@ const MAX_ENTRIES: usize = 2000;
 const MIN_TIMESTAMP_MS: u64 = 1_000_000_000_000;
 
 fn usage_path(root: &Path) -> PathBuf {
-    root.join("data").join("usage.json")
+    crate::paths::recency_path(root)
+}
+
+/// 旧位置：Flutter 引擎保留目录 `<root>/data/usage.json`（CMD-056 兼容回退）。
+fn legacy_usage_path(root: &Path) -> PathBuf {
+    crate::paths::flutter_data_dir(root).join("usage.json")
 }
 
 /// 启动时调用一次：注入根目录并载入最近打开时间表。
@@ -38,7 +43,26 @@ pub fn init(root: PathBuf) {
 }
 
 fn load(root: &Path) -> HashMap<String, u64> {
-    let Ok(text) = std::fs::read_to_string(usage_path(root)) else {
+    let path = usage_path(root);
+    if path.exists() {
+        return read_table(&path);
+    }
+    // CMD-056：`layout.v2.json` 可能早于迁移就落盘了，于是 `data/usage.json` 没被搬走。
+    // 这时读到的是空表 —— 用户的历史「最近打开」全部丢失。这里回退读旧位置，
+    // 并顺手写进新位置，下次启动就走正常路径。
+    let legacy = legacy_usage_path(root);
+    if !legacy.exists() {
+        return HashMap::new();
+    }
+    let map = read_table(&legacy);
+    if !map.is_empty() {
+        save(root, &map);
+    }
+    map
+}
+
+fn read_table(path: &Path) -> HashMap<String, u64> {
+    let Ok(text) = std::fs::read_to_string(path) else {
         return HashMap::new();
     };
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -105,14 +129,25 @@ mod tests {
 
     #[test]
     fn unknown_ids_score_zero_before_init() {
-        assert_eq!(score("app:C:\\nope.exe"), 0);
+        // key 必须**每次运行都不同**：`USAGE` 是进程级静态量，整套测试一起跑时
+        // 别的用例会初始化它，`record` 于是会把 key 落进 `data/usage.json`；
+        // 下次再跑就会被 load 回来，一条固定 key 的断言会假失败。
+        let key = format!(
+            "lunac-test::recency::never-recorded::{}::{}",
+            std::process::id(),
+            crate::cron::now_ms()
+        );
+        assert_eq!(score(&key), 0);
         // init 之前 record 是 no-op，不应 panic。
-        record("app:C:\\nope.exe");
+        record(&key);
     }
 
     #[test]
-    fn usage_file_is_under_data_dir() {
-        assert!(usage_path(Path::new("D:\\Lunac")).ends_with("data/usage.json"));
+    fn usage_file_is_under_state_launcher() {
+        assert_eq!(
+            usage_path(Path::new("D:\\Lunac")),
+            Path::new("D:\\Lunac").join("state/apps/launcher/recency.json")
+        );
     }
 
     #[test]
@@ -122,7 +157,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::create_dir_all(dir.join("state").join("apps").join("launcher")).unwrap();
         std::fs::write(
             usage_path(&dir),
             r#"{"app:C:\\old.exe": 7, "plugin:ai": 1720000000000}"#,
@@ -131,6 +166,38 @@ mod tests {
         let map = load(&dir);
         assert_eq!(map["app:C:\\old.exe"], 0, "旧版次数按「从未打开」处理");
         assert_eq!(map["plugin:ai"], 1_720_000_000_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CMD-056：`runtime/launcher/recency.json` 还没有、但旧位置
+    /// `data/usage.json` 有时，要读旧表并写进新位置（否则老用户的历史全丢）。
+    #[test]
+    fn falls_back_to_legacy_usage_json_and_persists_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "lunac-recency-fallback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let legacy = legacy_usage_path(&dir);
+        assert_eq!(legacy, dir.join("data").join("usage.json"));
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, r#"{"plugin:music": 1720000000000}"#).unwrap();
+        assert!(!usage_path(&dir).exists(), "新位置一开始不存在");
+
+        let map = load(&dir);
+        assert_eq!(map["plugin:music"], 1_720_000_000_000, "旧表要能读到");
+        assert!(
+            usage_path(&dir).is_file(),
+            "读到旧表后要落到新位置：{:?}",
+            usage_path(&dir)
+        );
+        let persisted = std::fs::read_to_string(usage_path(&dir)).unwrap();
+        assert!(persisted.contains("plugin:music"), "落盘内容：{persisted}");
+
+        // 新位置已存在时不再看旧位置（旧表里后加的条目不该复活）。
+        std::fs::write(&legacy, r#"{"plugin:ghost": 1720000000000}"#).unwrap();
+        let again = load(&dir);
+        assert_eq!(again.get("plugin:ghost"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -6,8 +6,10 @@
 //!   · **自定义队列**：`config/music-queues.json`（多条歌单）+ `.m3u/.m3u8/.pls` 导入；
 //!   · **不出声**：解码与播放按用户裁决交给 Flutter 的 `just_audio` + `just_audio_windows`。
 //!
-//! v1 的在线部分（Spotify 播放控制 / LRCLIB 歌词）需要外部账号与网络，
-//! v2 **不伪造**：C ABI 只暴露本地媒体库与本地歌词，面板把在线入口如实标成「本版未接入」。
+//! v1 的在线部分（Spotify 播放控制 / LRCLIB 歌词）在 v2 **已经接入**，但刻意放在
+//! 另外两个文件里，本文件不碰网络：在线歌词见 `music_online.rs`（LRCLIB + 网易云兜底，
+//! 由 `lunac_music_lyrics_online` 暴露），Spotify Web API 见 `music_spotify.rs`
+//! （OAuth PKCE + 429 硬闸，由 `lunac_music_spotify_*` 暴露）。本文件只做本地媒体库与本地歌词。
 //!
 //! 路径口径（与 v1 一致）：
 //!   · v1 用户添加的曲库目录 = `<exe 根>\ModuleData\music\media.db` 的 `roots` 表；
@@ -73,7 +75,7 @@ pub fn user_music_dir() -> Option<PathBuf> {
 /// v1 的库是 `<exe 根>\ModuleData\music\media.db`，`roots.path` 存的就是目录绝对路径
 /// （见 v1 `media_lib.rs:412-416`）。库不存在 / 打不开 / 没这张表都当「没有」。
 pub fn legacy_roots(exe_root: &Path) -> Vec<PathBuf> {
-    let db = exe_root.join("ModuleData").join("music").join("media.db");
+    let db = media_db_path(exe_root);
     if !db.is_file() {
         return Vec::new();
     }
@@ -114,11 +116,11 @@ pub fn library_roots(exe_root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// 曲库库文件的绝对路径（与 v1 同路径，读写同一份 `media.db`）。
+/// 曲库库文件的绝对路径（CMD-047A：`<exe 根>/plugin-data/music/media.db`）。
 ///
 /// `pub(crate)`：`media_lib.rs`（v1 形态的 SQLite + 后台扫描）也用这一份库文件。
 pub(crate) fn media_db_path(exe_root: &Path) -> PathBuf {
-    exe_root.join("ModuleData").join("music").join("media.db")
+    crate::paths::plugin_data_of(exe_root, "music").join("media.db")
 }
 
 /// 目录规范化：与 v1 `media_lib.rs:191-203` 逐字一致 —— 去首尾空白、去尾分隔符；
@@ -373,7 +375,7 @@ fn save_cover(dir: &Path, bytes: &[u8], ext: &str) -> Result<String, String> {
 /// v1 的曲库必须由用户显式添加目录，这里保持同一口径。
 pub fn library_json(exe_root: &Path) -> String {
     let roots = library_roots(exe_root);
-    let cover_dir = exe_root.join("temp").join("music-covers");
+    let cover_dir = crate::paths::media_cache_dir(exe_root).join("music-covers");
     let outcome = scan_roots(&roots, &cover_dir);
     let error = if outcome.tracks.is_empty() && !outcome.errors.is_empty() {
         outcome.errors.join("；")
@@ -726,16 +728,21 @@ pub(crate) fn pick_playlist_file() -> String {
     }
 }
 
-/// 导入播放列表：弹框 → 解析 → 返回 `{ ok, canceled, name, paths[], error }`。
+/// 导入播放列表（原生弹框；UI 已改用应用内选择器，保留给旧调用）。
 pub fn import_playlist_json() -> String {
     let picked = pick_playlist_file();
+    import_playlist_path_json(&picked)
+}
+
+/// 解析指定路径的播放列表（应用内文件选择器选完路径后走这里）。
+pub fn import_playlist_path_json(picked: &str) -> String {
     if picked.trim().is_empty() {
         return serde_json::json!({
             "ok": false, "canceled": true, "name": "", "paths": [], "error": "",
         })
         .to_string();
     }
-    let playlist = Path::new(&picked);
+    let playlist = Path::new(picked);
     let name = playlist
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -864,7 +871,7 @@ mod tests {
         std::fs::write(album.join("夜曲.flac"), b"not really audio").unwrap();
         std::fs::write(dir.join("readme.txt"), b"ignored").unwrap();
 
-        let outcome = scan_roots(&[dir.clone()], &dir.join("covers"));
+        let outcome = scan_roots(std::slice::from_ref(&dir), &dir.join("covers"));
         let titles: Vec<&str> = outcome.tracks.iter().map(|t| t.title.as_str()).collect();
         assert_eq!(titles, vec!["夜曲", "晴天"], "按专辑/标题排序，且非音频被过滤");
         assert!(outcome.tracks.iter().all(|t| t.duration_ms == 0));
@@ -908,7 +915,7 @@ mod tests {
         let dir = temp_dir("library");
         std::fs::write(dir.join("Track.mp3"), b"not really audio").unwrap();
         let cover_dir = dir.join("covers");
-        let outcome = scan_roots(&[dir.clone()], &cover_dir);
+        let outcome = scan_roots(std::slice::from_ref(&dir), &cover_dir);
         let json = serde_json::to_string(&serde_json::json!({
             "tracks": outcome.tracks,
             "roots": outcome.roots,
@@ -960,6 +967,35 @@ mod tests {
         remove_root(&exe, &lib.display().to_string()).unwrap();
 
         let _ = std::fs::remove_dir_all(&exe);
+    }
+
+    #[test]
+    fn import_playlist_path_parses_an_explicit_file_without_a_dialog() {
+        let dir = temp_dir("playlist-path");
+        let file = dir.join("list.m3u");
+        std::fs::write(
+            &file,
+            "#EXTM3U\nD:\\Music\\a.mp3\nrelative/b.flac\nhttps://skip.example/c.mp3\n",
+        )
+        .unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&import_playlist_path_json(&file.to_string_lossy())).unwrap();
+        assert_eq!(parsed["ok"], true, "{parsed}");
+        assert_eq!(parsed["canceled"], false);
+        assert_eq!(parsed["name"], "list");
+        let paths: Vec<&str> = parsed["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item.as_str())
+            .collect();
+        assert_eq!(paths.len(), 2, "{paths:?}");
+        assert!(paths[0].ends_with("a.mp3"));
+        assert!(paths[1].ends_with("b.flac"));
+        let canceled: serde_json::Value =
+            serde_json::from_str(&import_playlist_path_json("")).unwrap();
+        assert_eq!(canceled["canceled"], true);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

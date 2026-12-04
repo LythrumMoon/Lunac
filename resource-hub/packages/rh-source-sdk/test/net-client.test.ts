@@ -36,6 +36,54 @@ test("缓存：GET 命中，POST 不缓存", async () => {
   assert.equal(calls.length, 3);
 });
 
+test("缓存键隔离响应解码模式与 maxBytes 截断", async () => {
+  const calls: HostRequestInit[] = [];
+  const raw = '{"title":"a sufficiently long response"}';
+  const net: NetApi = {
+    async request(init): Promise<HostResponse> {
+      calls.push(init);
+      const body = raw.slice(0, init.maxBytes ?? raw.length);
+      return {
+        url: init.url,
+        status: 200,
+        headers: {},
+        body,
+        ...(init.as === "json" ? { json: JSON.parse(raw) as unknown } : {}),
+      };
+    },
+  };
+  const client = createNetClient(net, { cacheTtlMs: 60_000 });
+
+  const text = await client.request({
+    url: "https://api.test/item",
+    as: "text",
+    maxBytes: 2,
+  });
+  assert.equal(text.body, raw.slice(0, 2));
+  assert.equal((await client.request({
+    url: "https://api.test/item",
+    as: "text",
+    maxBytes: 2,
+  })).body, text.body);
+
+  const json = await client.request({
+    url: "https://api.test/item",
+    as: "json",
+    maxBytes: 128,
+  });
+  assert.deepEqual(json.json, { title: "a sufficiently long response" });
+  assert.equal(json.body, raw);
+
+  const shortJson = await client.request({
+    url: "https://api.test/item",
+    as: "json",
+    maxBytes: 2,
+  });
+  assert.equal(shortJson.body, raw.slice(0, 2));
+  assert.deepEqual(shortJson.json, { title: "a sufficiently long response" });
+  assert.equal(calls.length, 3);
+});
+
 test("缓存：TTL 过期后重新请求，clearCache 立即失效", async () => {
   const { net, calls } = countingNet();
   let clock = 0;

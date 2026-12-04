@@ -2,7 +2,7 @@
 //
 // v1 的插件面板是**独立 WebView 窗**（`app/src-tauri/src/plugin_window.rs`）：
 // 音乐 1280×720 / 代理 1280×720（min 960×600）/ 文件转换 820×470（min 780×430）/
-// AI 助手 1280×720（min 720×420）。v2 把它们改成**独立 Flutter 窗口**（每个窗口
+// AI 助手 1440×860（min 720×420）。v2 把它们改成**独立 Flutter 窗口**（每个窗口
 // 一个 FlutterEngine，入口 `pluginWindowMain`），主页面不再用 640 档内嵌面板承载它们。
 //
 // 通道分工：
@@ -16,6 +16,8 @@
 import 'dart:async';
 
 import 'package:flutter/services.dart';
+
+import 'plugin_market.dart';
 
 /// 一个插件窗口的静态形态（尺寸沿用 v1 的缺省 / 清单值）。
 class PluginWindowSpec {
@@ -42,8 +44,8 @@ const Map<String, PluginWindowSpec> kPluginWindowSpecs = {
   'chat': PluginWindowSpec(
     id: 'chat',
     title: 'AI 助手',
-    width: 1280,
-    height: 720,
+    width: 2000,
+    height: 1140,
     minWidth: 720,
     minHeight: 420,
   ),
@@ -82,14 +84,15 @@ const Map<String, PluginWindowSpec> kPluginWindowSpecs = {
     minWidth: 560,
     minHeight: 360,
   ),
-  // 沙箱盘预览窗（2026-11-13）：依附 AI 助手的只读预览窗，**不占**「最多两个」的额度
-  // （C++ 侧按 id 豁免）。2026-11-14 起默认 1280×720，同时把 AI 窗收窄到 720×720，
+  // 工作区预览窗（2026-11-13）：依附 AI 助手的只读预览窗，**不占**「最多两个」的额度
+  // （C++ 侧按 id 豁免）。2026-11-14 起默认 1440×860，同时把 AI 窗收窄到 720×860，
   // 两块以 AI 窗左缘（粘合线）相连。
+  // 窗口标题不用「沙箱盘」：`forbidden.md` §1 禁止把受控工作目录叫沙箱。
   'sandbox': PluginWindowSpec(
     id: 'sandbox',
-    title: '沙箱盘',
-    width: 1280,
-    height: 720,
+    title: '受控工作区',
+    width: 1440,
+    height: 860,
     minWidth: 560,
     minHeight: 380,
   ),
@@ -102,17 +105,6 @@ const Map<String, PluginWindowSpec> kPluginWindowSpecs = {
     height: 560,
     minWidth: 560,
     minHeight: 360,
-  ),
-  // 桌宠控制台（2026-11-19 用户裁决）：与其余插件一致走**独立窗口**，
-  // 不再挂在搜索主窗里（主窗的搜索栏不允许出现在插件界面上）。
-  // 桌宠形象本身是另一扇透明窗（Rust 的 WebView2，见 `rust/src/pet.rs`）。
-  'pet': PluginWindowSpec(
-    id: 'pet',
-    title: '桌宠',
-    width: 820,
-    height: 640,
-    minWidth: 600,
-    minHeight: 420,
   ),
 };
 
@@ -193,14 +185,22 @@ Future<PluginOpenResult> openPluginWindow(
 }
 
 /// 关闭指定插件窗口（不存在也算成功）。
-Future<void> closePluginWindow(String id) async {
+///
+/// 原生侧失败（`PlatformException`）同样不能抛：调用方常在 `finally` 之外
+/// 等一个 `closed` 回推，抛出去会让订阅永久泄漏。
+Future<bool> closePluginWindow(String id) async {
   if (!_handlerInstalled) {
-    return;
+    return false;
   }
   try {
     await _host.invokeMethod<void>('close', id);
+    return true;
   } on MissingPluginException {
     // 无宿主（单测）时忽略。
+    return false;
+  } on PlatformException {
+    // 原生侧明确报错：当作没关成，由调用方提示用户。
+    return false;
   }
 }
 
@@ -217,6 +217,9 @@ Future<List<String>> listPluginWindows() async {
     ];
   } on MissingPluginException {
     return const [];
+  } on PlatformException {
+    // 查询失败按「没有窗口」处理：顶部置顶等只是外观，不该把异常抛到 UI。
+    return const [];
   }
 }
 
@@ -228,6 +231,8 @@ Future<String> oldestPluginWindow() async {
   try {
     return await _host.invokeMethod<String>('oldest') ?? '';
   } on MissingPluginException {
+    return '';
+  } on PlatformException {
     return '';
   }
 }
@@ -241,11 +246,16 @@ Future<int> pluginWindowCount() async {
     return await _host.invokeMethod<int>('count') ?? 0;
   } on MissingPluginException {
     return 0;
+  } on PlatformException {
+    return 0;
   }
 }
 
 /// 关闭全部插件窗口（退出应用前调用）。
 Future<void> closeAllPluginWindows() async {
+  // Rust 侧的 WebView2 / native-window 宿主窗口不是 Flutter 插件窗，得单独收：
+  // 否则退出后 `cache/media/plugin-webview/*` 会被它们的浏览器进程锁着。
+  closeAllPluginHosts();
   if (!_handlerInstalled) {
     return;
   }
@@ -253,5 +263,7 @@ Future<void> closeAllPluginWindows() async {
     await _host.invokeMethod<void>('closeAll');
   } on MissingPluginException {
     // 忽略。
+  } on PlatformException {
+    // 退出路径上不能因为关窗失败卡住进程收尾。
   }
 }

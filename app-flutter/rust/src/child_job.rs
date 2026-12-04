@@ -172,6 +172,26 @@ pub fn assign(child: &std::process::Child) {
     let _ = child;
 }
 
+/// Put a short-lived worker in its own kill-on-close job.
+///
+/// Unlike `assign`, the returned handle is owned by the caller: dropping it
+/// kills the process and any descendants. This is useful for timed jobs where
+/// killing only the direct child could leave a command process alive (and keep
+/// inherited stdout/stderr pipes open forever).
+pub fn scoped(child: &std::process::Child) -> Option<Job> {
+    if let Some(job) = Job::create(JobLimits::default()) {
+        if job.assign(child) {
+            return Some(job);
+        }
+        eprintln!(
+            "[lunac] child_job: scoped assignment failed for pid {}; falling back to host job",
+            child.id()
+        );
+    }
+    assign(child);
+    None
+}
+
 /// 每个进程的**独立 job 限额**（`0` = 该维度不限制）。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct JobLimits {
@@ -203,5 +223,35 @@ impl Job {
     }
     pub fn assign(&self, _child: &std::process::Child) -> bool {
         false
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+    // CMD-107: the test child must not flash a console window on every `cargo test`.
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn dropping_scoped_job_terminates_its_child() {
+        let mut child = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep 30"])
+            // CREATE_NO_WINDOW (0x08000000): no console popup while the test runs.
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .expect("spawn test child");
+        let job = scoped(&child).expect("Windows job object should be available");
+        drop(job);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if child.try_wait().expect("poll child").is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "dropping the job did not kill its child");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

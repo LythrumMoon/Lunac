@@ -89,13 +89,13 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName", "com.lunac" "\0"
-            VALUE "FileDescription", "lunac" "\0"
+            VALUE "CompanyName", "Lunac" "\0"
+            VALUE "FileDescription", "Lunac - local-first desktop AI assistant" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
             VALUE "InternalName", "lunac" "\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 com.lunac. All rights reserved." "\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026 Lunac. All rights reserved." "\0"
             VALUE "OriginalFilename", "lunac.exe" "\0"
-            VALUE "ProductName", "lunac" "\0"
+            VALUE "ProductName", "Lunac" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

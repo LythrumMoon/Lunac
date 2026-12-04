@@ -16,6 +16,7 @@ import 'package:flutter/services.dart';
 
 import '../platform/translate.dart';
 import '../theme.dart';
+import '../widgets/lunac_controls.dart';
 
 /// 源语言下拉：第一项是「自动」。
 const List<String> _fromLangs = ['auto', 'zh-CN', 'en', 'ja', 'ko'];
@@ -213,7 +214,7 @@ class _TranslatePanelState extends State<TranslatePanel> {
           ),
           const Spacer(),
           Text(
-            '缓存：ModuleData/translate/cache.db',
+            r'缓存：plugin-data\translate\cache.db',
             style: TextStyle(color: LunacColors.textMuted, fontSize: 10),
           ),
         ],
@@ -229,30 +230,22 @@ class _TranslatePanelState extends State<TranslatePanel> {
         children: [
           SizedBox(
             height: 82,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-              decoration: BoxDecoration(
-                color: LunacColors.background,
-                border: Border.all(color: LunacColors.border),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: TextField(
-                controller: _text,
-                focusNode: _inputFocus,
-                maxLines: null,
-                expands: true,
-                textAlignVertical: TextAlignVertical.top,
-                style: TextStyle(color: LunacColors.text, fontSize: 13),
-                cursorColor: LunacColors.accent,
-                decoration: InputDecoration(
-                  isDense: true,
-                  border: InputBorder.none,
-                  hintText: '输入要翻译的文字或单词',
-                  hintStyle: TextStyle(
-                    color: LunacColors.textMuted,
-                    fontSize: 13,
-                  ),
-                ),
+            // 输入框走共享输入装饰（6px 硬角 + 1px 发丝描边），不再自绘外层容器。
+            child: TextField(
+              controller: _text,
+              focusNode: _inputFocus,
+              maxLines: null,
+              expands: true,
+              textAlignVertical: TextAlignVertical.top,
+              style: TextStyle(color: LunacColors.text, fontSize: 13),
+              cursorColor: LunacColors.accent,
+              decoration: lunacInputDecoration(
+                hintText: '输入要翻译的文字或单词',
+                fillColor: LunacColors.background,
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              ).copyWith(
+                hintStyle: TextStyle(color: LunacColors.textMuted, fontSize: 13),
               ),
             ),
           ),
@@ -277,18 +270,10 @@ class _TranslatePanelState extends State<TranslatePanel> {
                 onChanged: (value) => setState(() => _to = value),
               ),
               const Spacer(),
-              SizedBox(
-                height: 30,
-                child: TextButton(
-                  onPressed: _busy ? null : () => _run(useAi: false),
-                  style: TextButton.styleFrom(
-                    foregroundColor: LunacColors.accent,
-                    backgroundColor: LunacColors.surfaceHover,
-                    visualDensity: VisualDensity.compact,
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                  ),
-                  child: const Text('翻译', style: TextStyle(fontSize: 12)),
-                ),
+              LunacButton(
+                label: '翻译',
+                tone: LunacButtonTone.primary,
+                onPressed: _busy ? null : () => _run(useAi: false),
               ),
             ],
           ),
@@ -308,7 +293,8 @@ class _TranslatePanelState extends State<TranslatePanel> {
       height: 30,
       padding: const EdgeInsets.symmetric(horizontal: 8),
       decoration: BoxDecoration(
-        color: LunacColors.background,
+        // 语言选择器与输入框同档：6px 硬角 + 1px 发丝描边（§界面 3）。
+        color: LunacColors.surface,
         border: Border.all(color: LunacColors.border),
         borderRadius: BorderRadius.circular(6),
       ),
@@ -496,15 +482,11 @@ class _TranslatePanelState extends State<TranslatePanel> {
   }
 
   Widget _buildAiButton(String label) {
-    return TextButton(
+    return LunacButton(
+      label: label,
+      tone: LunacButtonTone.ghost,
+      compact: true,
       onPressed: _busy ? null : () => _run(useAi: true),
-      style: TextButton.styleFrom(
-        foregroundColor: LunacColors.accent,
-        visualDensity: VisualDensity.compact,
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-        minimumSize: const Size(0, 26),
-      ),
-      child: Text(label, style: const TextStyle(fontSize: 12)),
     );
   }
 }

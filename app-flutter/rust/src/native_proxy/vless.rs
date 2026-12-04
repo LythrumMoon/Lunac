@@ -316,6 +316,16 @@ impl VlessStream {
     /// 消费响应头：`version[1] addonLen[1] addons[addonLen]`。
     fn read_response_header(&mut self) -> io::Result<()> {
         self.need(2)?;
+        // **版本字节必须校验**（P1）：VLESS 响应是 `version(1) | addonLen(1) | addons`。
+        // 旧实现把 `pending[0]` 直接忽略 —— 一个走错端口（比如连到了 HTTP 服务）的
+        // 连接会把 `'H'`（0x48）当版本号，然后按 `addon_len = 'T'`（0x54）继续往下切片，
+        // 报出来的是「数据格式错误」而不是「这不是 VLESS 服务端」。
+        if self.pending[0] != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("VLESS 响应版本非法：0x{:02x}（应为 0）", self.pending[0]),
+            ));
+        }
         let addon_len = self.pending[1] as usize;
         self.need(2 + addon_len)?;
         self.pending.drain(..2 + addon_len);
@@ -414,6 +424,12 @@ impl Read for VlessStream {
 
 impl Write for VlessStream {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        // **0 字节写入必须什么都不做**（P1）：旧实现照样把 `self.wrote = true`，
+        // 于是「先来一次空写」之后，第一段真正的数据就不再带 uuid 头 —— 服务端按
+        // 首帧（21 字节头）解析，收到 5 字节头 + 数据，整条流从此错位。
+        if data.is_empty() {
+            return Ok(0);
+        }
         if !self.vision || self.wrote {
             return self.inner.write(data);
         }
@@ -688,7 +704,7 @@ mod tests {
         )
         .unwrap();
         let mut buffer = [0u8; 1];
-        let error = out.read(&mut buffer).err().expect("uuid 不匹配必须报错");
+        let error = out.read(&mut buffer).expect_err("uuid 不匹配必须报错");
         assert!(error.to_string().contains("uuid"), "{error}");
     }
 }

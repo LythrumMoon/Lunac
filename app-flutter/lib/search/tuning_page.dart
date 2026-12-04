@@ -25,8 +25,11 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../platform/plugin_kv.dart';
 import '../platform/tuning.dart';
 import '../theme.dart';
+import '../widgets/lunac_controls.dart';
+import 'folder_picker.dart';
 
 /// 曲线窗的可见窗口（对数频率）：`zoom = 1` 是整条轴；放大后以 `center`（0..1）
 /// 为中点，并夹在整条轴之内。
@@ -93,13 +96,57 @@ double _clampGain(double value) =>
 
 /// 调音页。
 class TuningPage extends StatefulWidget {
-  const TuningPage({super.key, required this.onClose});
+  const TuningPage({
+    super.key,
+    required this.onClose,
+    this.load,
+    this.onCommit,
+    this.loadSlot,
+    this.saveSlot,
+  });
 
   /// 返回（v1 是「标题栏那个 ←」）。
   final VoidCallback onClose;
 
+  /// 测试注入；null = 真实 `readTuning()`。
+  final TuningReply Function()? load;
+
+  /// 测试钩子：每次提交（含关窗补提交）前把草稿交出去；正式运行不设。
+  final void Function(TuningDraft draft)? onCommit;
+
+  /// 测试注入；null = 真实 `readPluginKv('music', 'tuning_ui')`。
+  final Map<String, dynamic>? Function()? loadSlot;
+
+  /// 测试注入；null = 真实 `writePluginKv`。
+  final void Function(Map<String, dynamic> value)? saveSlot;
+
   @override
   State<TuningPage> createState() => _TuningPageState();
+}
+
+/// 一次提交的草稿快照（只读；测试断言用）。
+class TuningDraft {
+  const TuningDraft({
+    required this.preampDb,
+    required this.bassDb,
+    required this.trebleDb,
+    required this.delayMs,
+    required this.filters,
+    required this.graphicEq,
+    required this.channelCopy,
+    required this.convolution,
+    required this.ifElse,
+  });
+
+  final double preampDb;
+  final double bassDb;
+  final double trebleDb;
+  final double delayMs;
+  final List<TuningFilter> filters;
+  final List<Object?> graphicEq;
+  final List<TuningCopy> channelCopy;
+  final String? convolution;
+  final List<TuningCondBlock> ifElse;
 }
 
 class _TuningPageState extends State<TuningPage> {
@@ -122,6 +169,9 @@ class _TuningPageState extends State<TuningPage> {
   Timer? _poll;
   Timer? _debounce;
 
+  /// 有未提交的草稿（拖动推子后 120ms 内关窗 ⇒ dispose 里补一次提交）。
+  bool _dirty = false;
+
   ({bool a, bool b}) _abHas = (a: false, b: false);
   List<String> _abSlots = ['a', 'b'];
   bool _blind = false;
@@ -130,6 +180,9 @@ class _TuningPageState extends State<TuningPage> {
 
   /// 宿主真值的签名：轮询时只在它变了才重铺草稿（否则会打断正在输的字）。
   String _signature = '';
+
+  /// `_slot` 是否已经和存盘对齐过（`_apply` 第一次跑时才还原，之后跟随用户）。
+  bool _slotRestored = false;
 
   @override
   void initState() {
@@ -147,10 +200,52 @@ class _TuningPageState extends State<TuningPage> {
   void dispose() {
     _poll?.cancel();
     _debounce?.cancel();
+    // 用户 2026-11-22：拖完推子立刻关插件时，120ms 的节流提交还没跑，
+    // 回来就「设置回默认」。关闭前把最后一次草稿同步提交掉（**不碰 UI**：
+    // 面板已在销毁，setState 会抛「after dispose」）。
+    if (_dirty) {
+      _flushPendingCommit();
+    }
+    _writeSlot();
     super.dispose();
   }
 
   // ── 读 / 写 ─────────────────────────────────────────────────────
+
+  /// 上次选中的声道槽（`music/tuning_ui.slot`）；读不到 / 越界返回 null。
+  int? _readSlot() {
+    try {
+      final injected = widget.loadSlot;
+      final value = injected != null
+          ? injected()
+          : () {
+              final reply = readPluginKv('music', 'tuning_ui');
+              final raw = reply.value;
+              return reply.ok && reply.found && raw is Map
+                  ? Map<String, dynamic>.from(raw)
+                  : null;
+            }();
+      final slot = value?['slot'];
+      return slot is num ? slot.toInt() : null;
+    } catch (_) {
+      // 桥接不可用：按「没存过」处理，界面照旧。
+      return null;
+    }
+  }
+
+  void _writeSlot() {
+    final payload = <String, dynamic>{'slot': _slot};
+    try {
+      final injected = widget.saveSlot;
+      if (injected != null) {
+        injected(payload);
+      } else {
+        writePluginKv(id: 'music', key: 'tuning_ui', value: payload);
+      }
+    } catch (_) {
+      // 同上：存不下不能把界面带崩。
+    }
+  }
 
   String _sigOf(TuningState s) => [
     s.enabled,
@@ -169,7 +264,7 @@ class _TuningPageState extends State<TuningPage> {
   ].join('|');
 
   void _load() {
-    final reply = readTuning();
+    final reply = widget.load?.call() ?? readTuning();
     if (!reply.ok || reply.state == null) {
       setState(() {
         _error = reply.error.isEmpty ? '读不到调音状态' : reply.error;
@@ -209,6 +304,14 @@ class _TuningPageState extends State<TuningPage> {
       );
     }
     _slots = slots;
+    if (!_slotRestored) {
+      // CMD-058：选中那个声道槽也要跨关窗记住（重开总跳回「全局」很烦）。
+      _slotRestored = true;
+      final saved = _readSlot();
+      if (saved != null && saved >= 0 && saved < slots.length) {
+        _slot = saved;
+      }
+    }
     if (_slot < 0 || _slot >= slots.length) {
       _slot = 0;
     }
@@ -243,25 +346,56 @@ class _TuningPageState extends State<TuningPage> {
     return out;
   }
 
+  /// 当前草稿快照（提交 / 关窗补提交共用）。
+  TuningDraft _draft() => TuningDraft(
+    preampDb: _preamp,
+    bassDb: _bass,
+    trebleDb: _treble,
+    delayMs: _delay,
+    filters: _slots[0],
+    graphicEq: _state?.graphicEq ?? const <Object?>[],
+    channelCopy: _copy,
+    convolution: _conv,
+    ifElse: _ifElsePayload(),
+  );
+
+  TuningReply _sendChain(TuningDraft draft) => setTuningChain(
+    preampDb: draft.preampDb,
+    bassDb: draft.bassDb,
+    trebleDb: draft.trebleDb,
+    filters: draft.filters,
+    graphicEq: draft.graphicEq,
+    delayMs: draft.delayMs,
+    channelCopy: draft.channelCopy,
+    convolution: draft.convolution,
+    ifElse: draft.ifElse,
+  );
+
+  /// 关窗补提交：只写宿主，不 setState（面板正在 dispose）。
+  void _flushPendingCommit() {
+    _dirty = false;
+    _debounce?.cancel();
+    final draft = _draft();
+    widget.onCommit?.call(draft);
+    _sendChain(draft);
+  }
+
   /// 提交整条链。`quiet` = 拖动中的节流提交（不每次喊「已保存」）。
   void _commit({bool quiet = false}) {
-    final reply = setTuningChain(
-      preampDb: _preamp,
-      bassDb: _bass,
-      trebleDb: _treble,
-      filters: _slots[0],
-      graphicEq: _state?.graphicEq ?? const <Object?>[],
-      delayMs: _delay,
-      channelCopy: _copy,
-      convolution: _conv,
-      ifElse: _ifElsePayload(),
-    );
+    _dirty = false;
+    _debounce?.cancel();
+    final draft = _draft();
+    widget.onCommit?.call(draft);
+    final reply = _sendChain(draft);
     if (!mounted) {
       return;
     }
     if (!reply.ok) {
       // 校验不过就**回滚界面**（链的合法性只由引擎兜底）。
       final message = reply.error;
+      if (!mounted) {
+        return;
+      }
       _load();
       setState(() {
         _error = message.isEmpty ? '保存失败' : message;
@@ -282,6 +416,7 @@ class _TuningPageState extends State<TuningPage> {
   }
 
   void _scheduleCommit() {
+    _dirty = true;
     _debounce?.cancel();
     _debounce = Timer(const Duration(milliseconds: 120), () => _commit(quiet: true));
   }
@@ -369,16 +504,12 @@ class _TuningPageState extends State<TuningPage> {
               style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
             ),
           const Spacer(),
-          TextButton.icon(
+          LunacButton(
+            label: '频响曲线…',
+            icon: Icons.show_chart,
+            tone: LunacButtonTone.ghost,
+            compact: true,
             onPressed: state == null ? null : _openCurve,
-            icon: const Icon(Icons.show_chart, size: 13),
-            label: const Text('频响曲线…', style: TextStyle(fontSize: 10.5)),
-            style: TextButton.styleFrom(
-              foregroundColor: LunacColors.textDim,
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-              minimumSize: Size.zero,
-              visualDensity: VisualDensity.compact,
-            ),
           ),
           const SizedBox(width: 8),
           Tooltip(
@@ -600,34 +731,50 @@ class _TuningPageState extends State<TuningPage> {
   }) {
     return SizedBox(
       height: 24,
-      child: TextButton(
-        onPressed: enabled ? onTap : null,
-        style: TextButton.styleFrom(
-          padding: const EdgeInsets.symmetric(horizontal: 8),
-          minimumSize: Size.zero,
-          visualDensity: VisualDensity.compact,
-          backgroundColor: active
-              ? LunacColors.accent.withValues(alpha: 0.18)
-              : null,
-          foregroundColor: active ? LunacColors.accent : LunacColors.textDim,
+      child: Center(
+        child: LunacButton(
+          label: label,
+          tone: active ? LunacButtonTone.primary : LunacButtonTone.secondary,
+          compact: true,
+          onPressed: enabled ? onTap : null,
         ),
-        child: Text(label, style: const TextStyle(fontSize: 10.5)),
       ),
     );
   }
 
-  Widget _smallButton(String label, VoidCallback onTap) {
-    return SizedBox(
-      height: 24,
-      child: TextButton(
-        onPressed: onTap,
-        style: TextButton.styleFrom(
-          padding: const EdgeInsets.symmetric(horizontal: 8),
-          minimumSize: Size.zero,
-          visualDensity: VisualDensity.compact,
-          foregroundColor: LunacColors.textDim,
+  /// 频段柱底部那两个 22×22 小图标键（开关 / 删除）。
+  ///
+  /// 不用 `IconButton`：它的最小触摸区是 48px，频段柱只有 74px 宽，
+  /// 两个并排会把 Row 撑出 16px 溢出。
+  Widget _bandIconButton({
+    required String tooltip,
+    required IconData icon,
+    required Color color,
+    required VoidCallback onPressed,
+  }) {
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        onTap: onPressed,
+        borderRadius: BorderRadius.circular(4),
+        child: SizedBox(
+          width: 22,
+          height: 22,
+          child: Icon(icon, size: 13, color: color),
         ),
-        child: Text(label, style: const TextStyle(fontSize: 10.5)),
+      ),
+    );
+  }
+
+  Widget _smallButton(String label, VoidCallback onTap) {    return SizedBox(
+      height: 24,
+      child: Center(
+        child: LunacButton(
+          label: label,
+          tone: LunacButtonTone.secondary,
+          compact: true,
+          onPressed: onTap,
+        ),
       ),
     );
   }
@@ -679,19 +826,12 @@ class _TuningPageState extends State<TuningPage> {
           const SizedBox(height: 4),
           Align(
             alignment: Alignment.centerLeft,
-            child: SizedBox(
-              height: 26,
-              child: TextButton.icon(
-                onPressed: _addBand,
-                icon: const Icon(Icons.add, size: 14),
-                label: const Text('加一段', style: TextStyle(fontSize: 10.5)),
-                style: TextButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  minimumSize: Size.zero,
-                  visualDensity: VisualDensity.compact,
-                  foregroundColor: LunacColors.textDim,
-                ),
-              ),
+            child: LunacButton(
+              label: '加一段',
+              icon: Icons.add,
+              tone: LunacButtonTone.secondary,
+              compact: true,
+              onPressed: _addBand,
             ),
           ),
         ],
@@ -853,33 +993,21 @@ class _TuningPageState extends State<TuningPage> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceEvenly,
             children: [
-              IconButton(
+              // 频段柱只有 74px 宽（可用 64px）：两个 IconButton 的最小
+              // 触摸区会把这个 Row 撑出 16px 溢出（CMD-058 的频段拖动测试
+              // 才第一次画到「有频段」的界面，此前没人看到）。用 22×22 的
+              // 小按钮替掉 IconButton 的默认 48px 触摸区。
+              _bandIconButton(
                 tooltip: filter.on ? '关掉这一段' : '打开这一段',
-                icon: Icon(
-                  Icons.power_settings_new,
-                  size: 13,
-                  color: filter.on
-                      ? LunacColors.accent
-                      : LunacColors.textMuted,
-                ),
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints.tightFor(
-                  width: 22,
-                  height: 22,
-                ),
-                visualDensity: VisualDensity.compact,
+                icon: Icons.power_settings_new,
+                color: filter.on ? LunacColors.accent : LunacColors.textMuted,
                 onPressed: () =>
                     _editBand(index, (f) => f.copyWith(on: !f.on)),
               ),
-              IconButton(
+              _bandIconButton(
                 tooltip: '删除这一段',
-                icon: Icon(Icons.delete_outline, size: 13, color: LunacColors.textMuted),
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints.tightFor(
-                  width: 22,
-                  height: 22,
-                ),
-                visualDensity: VisualDensity.compact,
+                icon: Icons.delete_outline,
+                color: LunacColors.textMuted,
                 onPressed: () => _removeBand(index),
               ),
             ],
@@ -903,6 +1031,12 @@ class _TuningPageState extends State<TuningPage> {
     });
     if (commit) {
       _commit();
+    } else {
+      // CMD-058：拖推子走的是 `commit: false`（每次 mousemove 都提交太吵）。
+      // 但这样一来 120ms 内的最后一次改动只有 `_debounce` 记着 —— 拖完立刻关窗，
+      // `dispose()` 里 `_dirty` 还是 false，补提交根本不会发生，回来就是旧值。
+      // 走 `_scheduleCommit()`：置 `_dirty` + 排节流提交，关窗兜底就接得上了。
+      _scheduleCommit();
     }
   }
 
@@ -1006,7 +1140,10 @@ class _TuningPageState extends State<TuningPage> {
     final active = index == _slot;
     final label = index == 0 ? '全局' : _channelName(index - 1);
     return InkWell(
-      onTap: () => setState(() => _slot = index),
+      onTap: () {
+        setState(() => _slot = index);
+        _writeSlot();
+      },
       child: Container(
         height: 26,
         padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -1248,9 +1385,13 @@ class _TuningPageState extends State<TuningPage> {
     });
   }
 
-  void _importPreset() {
-    final path = pickTuningPresetFile();
-    if (path == null) {
+  Future<void> _importPreset() async {
+    final path = await pickFileDialog(
+      context,
+      title: '导入调音预设',
+      filters: const [tuningPresetFileFilter],
+    );
+    if (!mounted || path == null) {
       return;
     }
     // **导入即应用**（与 v1 同口径）。
@@ -1336,9 +1477,13 @@ class _TuningPageState extends State<TuningPage> {
     });
   }
 
-  void _pickIr() {
-    final path = pickTuningIrFile();
-    if (path == null) {
+  Future<void> _pickIr() async {
+    final path = await pickFileDialog(
+      context,
+      title: '选择脉冲响应文件',
+      filters: const [impulseResponseFileFilter],
+    );
+    if (!mounted || path == null) {
       return;
     }
     setState(() => _conv = path);
@@ -1350,34 +1495,39 @@ class _TuningPageState extends State<TuningPage> {
     _commit();
   }
 
-  Future<String?> _askName({required String title, required String initial}) {
+  Future<String?> _askName({required String title, required String initial}) async {
     final controller = TextEditingController(text: initial);
-    return showDialog<String>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(title, style: const TextStyle(fontSize: 14)),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          style: const TextStyle(fontSize: 12),
-          decoration: const InputDecoration(
-            isDense: true,
-            hintText: '预设名',
+    try {
+      return await showDialog<String>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text(title, style: const TextStyle(fontSize: 14)),
+          content: TextField(
+            controller: controller,
+            autofocus: true,
+            style: const TextStyle(fontSize: 12),
+            decoration: lunacInputDecoration(hintText: '预设名'),
+            onSubmitted: (value) => Navigator.of(context).pop(value),
           ),
-          onSubmitted: (value) => Navigator.of(context).pop(value),
+          actions: [
+            LunacButton(
+              label: '取消',
+              tone: LunacButtonTone.secondary,
+              onPressed: () => Navigator.of(context).pop(),
+            ),
+            const SizedBox(width: 6),
+            LunacButton(
+              label: '确定',
+              tone: LunacButtonTone.primary,
+              onPressed: () => Navigator.of(context).pop(controller.text),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('取消', style: TextStyle(fontSize: 12)),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(controller.text),
-            child: const Text('确定', style: TextStyle(fontSize: 12)),
-          ),
-        ],
-      ),
-    );
+      );
+    } finally {
+      // 对话框关掉就把控制器收掉（每次「保存为预设 / 重命名」都新建一个）。
+      controller.dispose();
+    }
   }
 
   Future<bool?> _confirm(String title, String message) {
@@ -1387,13 +1537,16 @@ class _TuningPageState extends State<TuningPage> {
         title: Text(title, style: const TextStyle(fontSize: 14)),
         content: Text(message, style: const TextStyle(fontSize: 12)),
         actions: [
-          TextButton(
+          LunacButton(
+            label: '取消',
+            tone: LunacButtonTone.secondary,
             onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('取消', style: TextStyle(fontSize: 12)),
           ),
-          TextButton(
+          const SizedBox(width: 6),
+          LunacButton(
+            label: '覆盖',
+            tone: LunacButtonTone.danger,
             onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('覆盖', style: TextStyle(fontSize: 12)),
           ),
         ],
       ),
@@ -1731,39 +1884,19 @@ class _CurveDialogState extends State<_CurveDialog> {
                   ),
                   const Spacer(),
                   if (_zoom > 1.0)
-                    TextButton(
+                    LunacButton(
+                      label: '复位缩放（${_zoom.toStringAsFixed(1)}×）',
+                      tone: LunacButtonTone.ghost,
+                      compact: true,
                       onPressed: _resetZoom,
-                      style: TextButton.styleFrom(
-                        foregroundColor: LunacColors.textDim,
-                        padding: const EdgeInsets.symmetric(horizontal: 8),
-                        minimumSize: Size.zero,
-                        visualDensity: VisualDensity.compact,
-                      ),
-                      child: Text(
-                        '复位缩放（${_zoom.toStringAsFixed(1)}×）',
-                        style: const TextStyle(fontSize: 10.5),
-                      ),
                     ),
                   // 实时测量（v1 的两趟回环）：会出声约 6 秒，所以按钮上写明。
-                  TextButton.icon(
+                  LunacButton(
+                    label: _measuring ? '测量中…' : '实测（约 6 秒，会出声）',
+                    icon: Icons.mic_none,
+                    tone: LunacButtonTone.secondary,
+                    compact: true,
                     onPressed: _measuring ? null : _runMeasure,
-                    icon: _measuring
-                        ? const SizedBox(
-                            width: 12,
-                            height: 12,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.mic_none, size: 13),
-                    label: Text(
-                      _measuring ? '测量中…' : '实测（约 6 秒，会出声）',
-                      style: const TextStyle(fontSize: 10.5),
-                    ),
-                    style: TextButton.styleFrom(
-                      foregroundColor: LunacColors.textDim,
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
-                      minimumSize: Size.zero,
-                      visualDensity: VisualDensity.compact,
-                    ),
                   ),
                   IconButton(
                     tooltip: '关闭',
@@ -1976,7 +2109,7 @@ class _CurvePainter extends CustomPainter {
         canvas,
         measured.freqs,
         measured.db,
-        const Color(0xFF9490B4),
+        LunacColors.chartNeutral,
         const [1.5, 3],
         1.2,
       );
@@ -1984,7 +2117,7 @@ class _CurvePainter extends CustomPainter {
         canvas,
         measured.freqs,
         measured.chainDb,
-        const Color(0xFF8FC99A),
+        LunacColors.chartSuccess,
         const [5, 3],
         1.5,
       );
@@ -2191,10 +2324,8 @@ class _NumFieldState extends State<_NumField> {
           fontWeight: widget.big ? FontWeight.w600 : FontWeight.w400,
         ),
         textAlign: TextAlign.center,
-        decoration: const InputDecoration(
-          isDense: true,
-          contentPadding: EdgeInsets.symmetric(horizontal: 2, vertical: 2),
-          border: OutlineInputBorder(),
+        decoration: lunacInputDecoration(
+          contentPadding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
         ),
         onSubmitted: (_) => _submit(),
       ),

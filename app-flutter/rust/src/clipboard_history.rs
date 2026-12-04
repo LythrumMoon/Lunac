@@ -23,11 +23,9 @@ const MAX_TEXT_UNITS: usize = 2000;
 
 const CLIP_FILE: &str = "clipboard-history.json";
 
-/// 历史文件路径（与 v1 `history_dir().join("clipboard-history.json")` 同名）。
+/// 历史文件路径（CMD-047A：`<exe 根>/plugin-data/clipboard/clipboard-history.json`）。
 pub fn history_path(root: &Path) -> PathBuf {
-    root.join("ModuleData")
-        .join("history")
-        .join(CLIP_FILE)
+    crate::paths::plugin_data_of(root, "clipboard").join(CLIP_FILE)
 }
 
 /// 读全部条目（JSON 数组字符串；文件不存在 / 读坏 = `[]`）。

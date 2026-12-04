@@ -23,12 +23,13 @@
 //!
 //! 纪律：找不到引擎 / 子进程失败都返回**一句人话**，绝不 panic；单测不启动 ffmpeg。
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
@@ -133,19 +134,129 @@ fn exe_dir() -> Option<PathBuf> {
         .and_then(|p| p.parent().map(PathBuf::from))
 }
 
-/// 找 ffmpeg / soffice：**exe 根自带的副本 → PATH**（只找、不下载）。
+/// Windows：**不给子进程开控制台窗口**。
+///
+/// `where.exe` / `ffprobe` / `taskkill` 都是控制台程序。release 版的宿主是 GUI 进程
+/// （没有控制台），每次 `Command::output()` 都会弹一个黑窗口闪一下 —— 转换面板
+/// 每 300 ms 轮询一次进度，就能闪出一串窗口。`CREATE_NO_WINDOW`（0x08000000）让
+/// 系统给子进程一个「没有窗口」的控制台。
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// 给「只是问一句就退」的探测命令套上：不弹窗 + 走管道。
+#[cfg(target_os = "windows")]
+fn quiet_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+#[cfg(not(target_os = "windows"))]
+fn quiet_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    Command::new(program)
+}
+
+/// 找 ffmpeg / soffice：**市场装的插件副本 → exe 根自带 → PATH**（只找、不下载）。
 ///
 /// `pub(crate)`：`player.rs` 播放 `.webm` 时要借它找 ffmpeg 抽音轨
 /// （v2 的 rodio 走 symphonia，不认 webm 容器 ⇒ 那一小段必须转一次）。
+///
+/// **缓存只缓存命中**（CMD-050）：旧实现把 `None` 也缓存进 `OnceLock`，于是一次
+/// 「还没装引擎」的探测会**永久**钉住结果 —— 用户从市场下完 `convert` 插件、
+/// 文件已经躺在 `plugins/convert/ffmpeg/` 里，面板仍报「未找到 ffmpeg」，非要重启应用。
+/// 现在命中值带**存活校验**（文件还在就直接用，省掉 10–40 ms 的 `where.exe`），
+/// 未命中一律重新探测，所以「市场下完 ⇒ 立刻可用」成立。
 pub(crate) fn resolve_engine(name: &str) -> Option<PathBuf> {
-    let root = exe_dir().unwrap_or_else(|| PathBuf::from("."));
-    let exe = format!("{name}.exe");
-    for cand in [root.join(&exe), root.join("ffmpeg").join("bin").join(&exe)] {
-        if cand.is_file() {
-            return Some(cand);
+    static CACHE: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
+    probe_with_cache(CACHE.get_or_init(|| Mutex::new(HashMap::new())), name, || {
+        resolve_engine_uncached(name)
+    })
+}
+
+/// `resolve_engine` 的缓存策略本体：**只缓存命中**，且命中值要过 `is_file` 复核。
+///
+/// 抽成独立函数是为了能单测「先没有、后有了 ⇒ 立刻可用」这条行为（CMD-050）：
+/// `exe_dir()` 指向真实进程目录，测试改不了它。
+fn probe_with_cache(
+    cache: &Mutex<HashMap<String, PathBuf>>,
+    key: &str,
+    probe: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(key).cloned() {
+        if hit.is_file() {
+            return Some(hit);
         }
     }
-    let out = Command::new("where.exe").arg(name).output().ok()?;
+    let found = probe();
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    match &found {
+        Some(p) => {
+            guard.insert(key.to_string(), p.clone());
+        }
+        // 没找到就把旧记录删掉（被卸载的引擎不能留着顶替）。
+        None => {
+            guard.remove(key);
+        }
+    }
+    found
+}
+
+/// `base` 下**一层子目录**里再找 `<sub>/bin/<exe>`：市场里的压缩包解开后常带一层
+/// 版本目录（`ffmpeg-9.1-essentials_build/bin/ffmpeg.exe`），而清单的 `dest` 只到
+/// `ffmpeg` —— 不认识这一层就等于装完还是找不到。
+fn nested_bin_under(base: &Path, exe: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(base).ok()?;
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    dirs.into_iter()
+        .map(|d| d.join("bin").join(exe))
+        .find(|p| p.is_file())
+}
+
+/// 在**指定 exe 根**下找引擎（市场插件目录 → exe 根自带），**不查 PATH**。
+///
+/// 单独抽出来是为了能单测：`exe_dir()` 取的是真实进程目录，测试没法改，
+/// 而「市场安装后的形状」必须能被断言（CMD-050）。
+fn find_engine_in(root: &Path, name: &str) -> Option<PathBuf> {
+    let exe = format!("{name}.exe");
+
+    // 1) 市场装的 `convert` 插件：`plugins/convert/ffmpeg/`
+    //    平铺 / `bin\` / 一层版本目录（`ffmpeg-9.1-essentials_build/bin/`）。
+    if name == "ffmpeg" || name == "ffprobe" {
+        for base in [
+            crate::paths::plugin_dir(root, "convert").join("ffmpeg"),
+            crate::paths::legacy_plugin_dir(root, "convert").join("ffmpeg"),
+        ] {
+            for cand in [base.join(&exe), base.join("bin").join(&exe)] {
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+            if let Some(found) = nested_bin_under(&base, &exe) {
+                return Some(found);
+            }
+        }
+    }
+
+    // 2) exe 根自带的副本（安装器铺的）。
+    [root.join(&exe), root.join("ffmpeg").join("bin").join(&exe)]
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
+/// 真正的查找（不走缓存）：`find_engine_in` 之后才落到 PATH。
+fn resolve_engine_uncached(name: &str) -> Option<PathBuf> {
+    let root = exe_dir().unwrap_or_else(|| PathBuf::from("."));
+    if let Some(found) = find_engine_in(&root, name) {
+        return Some(found);
+    }
+
+    let out = quiet_command("where.exe").arg(name).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -157,19 +268,85 @@ pub(crate) fn resolve_engine(name: &str) -> Option<PathBuf> {
         .filter(|p| p.is_file())
 }
 
-/// LibreOffice 的「插件自带副本」在 v2 的等价位置：`<exe 根>/convert/libreoffice/`。
+/// LibreOffice 的「插件自带副本」位置（CMD-047A / CMD-050）：
+/// `<exe 根>/plugins/convert/libreoffice/` 优先，回退旧 `<exe 根>/Modules/convert/`、
+/// 再回退 `<exe 根>/convert/libreoffice/`（安装器可能还没更新，只读回退）。
+///
+/// 每一层都按真实解包形状找：扁平（`program/soffice.exe`）、固定名
+/// （`LibreOffice/program/soffice.exe`），以及**一层版本目录**
+/// （`libreoffice-24.8/program/soffice.exe`）—— 市场压缩包这几种都出现过。
 fn bundled_soffice(root: &Path) -> Option<PathBuf> {
-    let base = root.join("convert").join("libreoffice");
-    [
-        base.join("program").join("soffice.exe"),
-        base.join("LibreOffice").join("program").join("soffice.exe"),
-    ]
-    .into_iter()
-    .find(|p| p.is_file())
+    let bases = [
+        crate::paths::plugin_dir(root, "convert").join("libreoffice"),
+        crate::paths::legacy_plugin_dir(root, "convert").join("libreoffice"),
+        root.join("convert").join("libreoffice"),
+    ];
+    for base in bases {
+        if !base.is_dir() {
+            continue;
+        }
+        for cand in [
+            base.join("program").join("soffice.exe"),
+            base.join("LibreOffice").join("program").join("soffice.exe"),
+        ] {
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        // 一层版本目录：`<base>/<ver>/program/soffice.exe`。
+        if let Some(hit) = nested_bin_under_program(&base) {
+            return Some(hit);
+        }
+    }
+    None
 }
 
-/// 找 LibreOffice：自带副本 → PATH / exe 根 → 两个默认安装位置（v1 顺序）。
+/// `<base>/<sub>/program/soffice.exe`（按名字排序取第一个命中的子目录）。
+fn nested_bin_under_program(base: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(base).ok()?;
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        for cand in [
+            dir.join("program").join("soffice.exe"),
+            dir.join("LibreOffice").join("program").join("soffice.exe"),
+        ] {
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// 找 LibreOffice：**市场插件副本 → 自带副本 → PATH / exe 根 → 两个默认安装位置**。
+///
+/// 与 ffmpeg 同一条纪律（CMD-050）：**只缓存命中，未命中每次重探**，
+/// 否则「市场里装完 LibreOffice 仍要重启」的老毛病会回来。
 fn resolve_soffice() -> Option<PathBuf> {
+    static CACHE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        if hit.is_file() {
+            return Some(hit);
+        }
+    }
+    let found = resolve_soffice_uncached();
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if found.is_some() {
+        *guard = found.clone();
+    } else {
+        *guard = None;
+    }
+    found
+}
+
+/// 真正的 LibreOffice 查找（不走缓存）。
+fn resolve_soffice_uncached() -> Option<PathBuf> {
     if let Some(root) = exe_dir() {
         if let Some(p) = bundled_soffice(&root) {
             return Some(p);
@@ -331,8 +508,18 @@ pub fn parse_ffprobe_duration(text: &str) -> f64 {
         .unwrap_or(0.0)
 }
 
-/// 用 ffprobe 读媒体总时长（秒）。找不到 ffprobe / 读不到都返回 0 —— 此时进度是不确定态。
+/// 用 ffprobe 读媒体总时长（秒）。找不到 ffprobe / 读不到 / 超时都返回 0 ——
+/// 此时进度是不确定态（界面改成「已用时间」模式，不会卡在 0%）。
+///
+/// 两处必须做对（P2）：
+///   · **不弹窗**：release 宿主是 GUI 进程，`ffprobe` 是控制台程序，直接 `output()`
+///     会闪一个黑窗口。
+///   · **有界等待**：`output()` 是「等到进程退出为止」。碰到一个畸形的容器
+///     （或一个巨大的网络文件），ffprobe 可以读很久；而 `plan()` / 开始转换的路径
+///     都在等这个值。这里自己 spawn、轮询 `try_wait`、超 [`PROBE_TIMEOUT`] 就杀。
 fn probe_duration_secs(ffmpeg: &Path, src: &Path) -> f64 {
+    /// ffprobe 只读文件头，正常几十毫秒；给 8 秒已经很宽松。
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
     let probe = resolve_engine("ffprobe").or_else(|| {
         let sibling = ffmpeg.with_file_name("ffprobe.exe");
         sibling.is_file().then_some(sibling)
@@ -340,7 +527,7 @@ fn probe_duration_secs(ffmpeg: &Path, src: &Path) -> f64 {
     let Some(probe) = probe else {
         return 0.0;
     };
-    let out = Command::new(probe)
+    let spawned = quiet_command(probe)
         .args([
             "-v",
             "error",
@@ -351,11 +538,44 @@ fn probe_duration_secs(ffmpeg: &Path, src: &Path) -> f64 {
         ])
         .arg(src)
         .stdin(Stdio::null())
-        .output();
-    match out {
-        Ok(out) if out.status.success() => {
-            parse_ffprobe_duration(&String::from_utf8_lossy(&out.stdout))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = spawned else {
+        return 0.0;
+    };
+    // stdout 必须在等待期间被排空：ffprobe 一般只输出几十字节，但「输出很少」
+    // 不是「一定不会写满管道」的保证 —— 独立线程读，避免与 try_wait 死锁。
+    let reader = child.stdout.take().map(|stdout| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = BufReader::new(stdout).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if started.elapsed() > PROBE_TIMEOUT {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                break None;
+            }
         }
+    };
+    let stdout = reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    match status {
+        Some(status) if status.success() => parse_ffprobe_duration(&String::from_utf8_lossy(&stdout)),
         _ => 0.0,
     }
 }
@@ -384,7 +604,7 @@ pub fn progress_json() -> String {
 fn kill_pid(pid: u32) {
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("taskkill")
+        let _ = quiet_command("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -452,9 +672,7 @@ pub fn run(src: &str, target: &str, out_dir: &str) -> Result<String, String> {
     if kind == "pdf" {
         return run_pdf(&src_path, &target, &out_dir, &stem);
     }
-    if !targets_for_input(kind, &src_ext)
-        .iter()
-        .any(|t| *t == target)
+    if !targets_for_input(kind, &src_ext).contains(&target)
     {
         return Err(format!("不支持 {src_ext} → {target}"));
     }
@@ -466,7 +684,7 @@ pub fn run(src: &str, target: &str, out_dir: &str) -> Result<String, String> {
     // 总时长只用于算百分比；ffprobe 不在时 percent 恒 -1（面板显示不确定态）。
     let total_ms = (probe_duration_secs(&ffmpeg, &src_path) * 1000.0).round() as i64;
     cancel_flag().store(false, Ordering::SeqCst);
-    let mut child = Command::new(&ffmpeg)
+    let mut child = quiet_command(&ffmpeg)
         .args(ffmpeg_args(&src_path, &dst))
         .stdin(Stdio::null())
         // `-progress pipe:1` 读出来算百分比；读完即丢（见下面的读线程）。
@@ -563,7 +781,7 @@ fn run_pdf(src: &Path, target: &str, out_dir: &Path, stem: &str) -> Result<Strin
     ));
     std::fs::create_dir_all(&tmp).map_err(|e| format!("建临时目录失败：{e}"))?;
     let profile = tmp.join("profile");
-    let out = Command::new(&soffice)
+    let out = quiet_command(&soffice)
         .args(soffice_args(src, target, &tmp, &profile))
         .stdin(Stdio::null())
         .output()
@@ -754,6 +972,81 @@ pub fn pick_dir_with_title(title_text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn market_plugin_ffmpeg_flat_bin_and_nested_are_all_found() {
+        // CMD-050：市场装的 `convert` 插件三种解包形状都必须认。
+        let root = std::env::temp_dir().join(format!("lunac-convert-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let base = crate::paths::plugin_dir(&root, "convert").join("ffmpeg");
+
+        let touch = |p: &Path| {
+            std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            std::fs::write(p, b"stub").expect("write");
+        };
+        let nested = base
+            .join("ffmpeg-9.1-essentials_build")
+            .join("bin")
+            .join("ffmpeg.exe");
+        touch(&nested);
+
+        assert_eq!(find_engine_in(&root, "ffmpeg"), Some(nested.clone()));
+        // ffprobe 与 ffmpeg 同目录：同一层嵌套里也要找到。
+        let probe = nested.with_file_name("ffprobe.exe");
+        touch(&probe);
+        assert_eq!(find_engine_in(&root, "ffprobe"), Some(probe));
+
+        // 扁平 `ffmpeg/ffmpeg.exe` 与 `ffmpeg/bin/ffmpeg.exe` 同样认。
+        let flat = base.join("ffmpeg.exe");
+        touch(&flat);
+        assert_eq!(find_engine_in(&root, "ffmpeg"), Some(flat.clone()));
+
+        let in_bin = base.join("bin").join("ffmpeg.exe");
+        touch(&in_bin);
+        let _ = std::fs::remove_file(&flat);
+        assert_eq!(find_engine_in(&root, "ffmpeg"), Some(in_bin));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fresh_probe_succeeds_after_the_engine_appears() {
+        // CMD-050 的核心回归：负结果**不能**被缓存。
+        // 先探一次（没有）⇒ 再把文件放进去 ⇒ 同一个缓存下必须立刻命中。
+        let dir = std::env::temp_dir().join(format!("lunac-convert-reprobe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let engine = dir.join("ffmpeg.exe");
+        let cache: Mutex<HashMap<String, PathBuf>> = Mutex::new(HashMap::new());
+
+        assert_eq!(
+            probe_with_cache(&cache, "ffmpeg", || if engine.is_file() {
+                Some(engine.clone())
+            } else {
+                None
+            }),
+            None,
+            "文件还没出现时必须是 None"
+        );
+        std::fs::write(&engine, b"stub").expect("write");
+        assert_eq!(
+            probe_with_cache(&cache, "ffmpeg", || if engine.is_file() {
+                Some(engine.clone())
+            } else {
+                None
+            }),
+            Some(engine.clone()),
+            "文件出现后必须立刻命中（不重启应用）"
+        );
+
+        // 命中值被删掉之后要重新探测，不能返回一个不存在的路径。
+        let _ = std::fs::remove_file(&engine);
+        assert_eq!(
+            probe_with_cache(&cache, "ffmpeg", || None),
+            None,
+            "缓存里的路径失效后必须重新探测"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn kind_table_covers_the_four_families() {

@@ -1,4 +1,4 @@
-//! 对话历史（v2 自管）：`<exe 根>/ModuleData/history/chat.db`。
+//! 对话历史（v2 自管）：`<exe 根>/state/chat.db`。
 //!
 //! 2026-11-21 起从「整份 JSON 重写」改为 SQLite：upsert 只写一条会话，历史列表不再
 //! 每次保存都把 100 条会话完整序列化一遍。会话形状与 v1 `ChatSession` 同名同义
@@ -8,6 +8,7 @@
 //! 纪律：
 //!   · 一次 upsert 一条会话（按 `id` 覆盖），按 `updatedAt` 降序，最多保留 100 条；
 //!   · 单条消息截断到 20000 字、每会话最多 200 条（防无界增长）；
+//!   · 压缩快照（`compaction` 对象 + `kind:"compaction"` 的 steps）**永不裁剪**（CMD-045）；
 //!   · SQLite 开 WAL；旧 `chat-history.v2.json` 只在首次升级时导入一次。
 
 use std::path::{Path, PathBuf};
@@ -22,19 +23,37 @@ const MAX_MESSAGES_PER_SESSION: usize = 200;
 /// 单条消息最多保留的字符数。
 const MAX_MESSAGE_CHARS: usize = 20_000;
 
-/// 历史数据库路径。
+/// 一条 `kind:"compaction"` 的 step 最多保留的字符数（整份 JSON，含五段摘要 + 结论）。
+///
+/// 比普通消息宽得多：压缩卡片的正文就是「被丢掉那段的全部记忆」，截断它等于把摘要撕掉一半，
+/// 恢复会话时卡片还在、内容变残 —— 那比没有卡片更误导。它本身有上限（一次摘要 ~1k token），
+/// 这里只防一条恶意 / 异常的巨型 payload。
+const MAX_COMPACTION_STEP_CHARS: usize = 200_000;
+
+/// 每个会话最多保留的过程快照条数（超出按「保留压缩步骤 + 最近的普通步骤」裁剪）。
+///
+/// 原来是**无上限**的：长会话的 steps 会一路涨（每条思考 / 工具卡都进一条），
+/// 数据库与恢复时的解析时间都跟着线性涨。2000 条足够覆盖几十轮的长会话。
+const MAX_STEPS_PER_SESSION: usize = 2_000;
+
+/// 历史数据库路径（CMD-091：`<exe 根>/state/chat.db`）。
 pub fn db_path(root: &Path) -> PathBuf {
-    root.join("ModuleData").join("history").join("chat.db")
+    crate::paths::ai_history_dir(root).join("chat.db")
 }
 
 /// 旧版 JSON 路径（只用于一次性迁移）。
 pub fn history_path(root: &Path) -> PathBuf {
-    root.join("ModuleData")
-        .join("history")
-        .join("chat-history.v2.json")
+    crate::paths::ai_history_dir(root).join("chat-history.v2.json")
 }
 
 fn open(root: &Path) -> Result<Connection, String> {
+    match open_once(root) {
+        Ok(conn) => Ok(conn),
+        Err(reason) => rebuild_corrupt(root, &reason),
+    }
+}
+
+fn open_once(root: &Path) -> Result<Connection, String> {
     let path = db_path(root);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -59,6 +78,51 @@ fn open(root: &Path) -> Result<Connection, String> {
     .map_err(|e| format!("初始化历史数据库失败: {e}"))?;
     import_legacy_once(&conn, root)?;
     Ok(conn)
+}
+
+/// 库文件损坏（断电 / 磁盘错误 / 手工改坏）时挪到一边重建（与 `library::rebuild_corrupt` 同口径）。
+///
+/// 历史正文没有第二份：宁可空库重来，也不能让「保存 / 读取历史」永久报错，
+/// 用户还得手动删 `chat.db` 才能继续用。
+fn rebuild_corrupt(root: &Path, reason: &str) -> Result<Connection, String> {
+    let lower = reason.to_ascii_lowercase();
+    // 只有「确实是坏库」才重建；权限 / 磁盘满等问题换个空库也没用，原样报错。
+    let corrupt = lower.contains("not a database")
+        || lower.contains("malformed")
+        || lower.contains("file is encrypted")
+        || lower.contains("database disk image");
+    if !corrupt {
+        return Err(reason.to_string());
+    }
+    let path = db_path(root);
+    if !path.exists() {
+        return Err(reason.to_string());
+    }
+    let stamp = crate::cron::now_ms();
+    let backup = path.with_file_name(format!("chat.db.corrupt-{stamp}"));
+    std::fs::rename(&path, &backup).map_err(|e| {
+        format!(
+            "历史库损坏且无法备份（{}）: {e}；原始错误: {reason}",
+            path.display()
+        )
+    })?;
+    // WAL / SHM 跟着主文件一起挪走，避免新库误读旧日志。
+    for suffix in ["-wal", "-shm"] {
+        let from = path.with_file_name(format!("chat.db{suffix}"));
+        if from.exists() {
+            let to = backup.with_file_name(format!("chat.db.corrupt-{stamp}{suffix}"));
+            let _ = std::fs::rename(from, to);
+        }
+    }
+    crate::log::warn(format!(
+        "[lunac-history] 历史库损坏，已重建（备份：{}）：{reason}",
+        backup.display()
+    ));
+    eprintln!(
+        "[lunac-history] 历史库损坏，已重建（备份：{}）：{reason}",
+        backup.display()
+    );
+    open_once(root)
 }
 
 /// 旧 JSON 只在首次升级时导入一次；之后空库就是空库，不会反复导回已删会话。
@@ -126,7 +190,7 @@ pub fn load_json(root: &Path) -> String {
     // 每次进程只做一次：清孤儿索引；库超过 32 MiB 才 VACUUM。
     if MAINTENANCE.set(()).is_ok() {
         match crate::library::maintain(root) {
-            Ok(stats) => crate::log::info(&format!(
+            Ok(stats) => crate::log::info(format!(
                 "library: entries={} sessions={} tasks={} db={} bytes",
                 stats.entries, stats.sessions, stats.tasks, stats.db_bytes
             )),
@@ -165,6 +229,10 @@ pub fn upsert(root: &Path, session: &serde_json::Value) -> Result<(), String> {
     if let Err(reason) = crate::library::index_session(root, &session) {
         eprintln!("[lunac-history] 重建会话索引失败（{id}）: {reason}");
     }
+    // Stage 3B（CMD-089）：慢循环巩固同样是派生层，失败只记日志，绝不阻断会话保存。
+    if let Err(reason) = crate::mind_graph::consolidate_session_snapshot(root, &session) {
+        eprintln!("[lunac-history] 巩固会话认知快照失败（{id}）: {reason}");
+    }
     Ok(())
 }
 
@@ -180,6 +248,10 @@ pub fn delete(root: &Path, id: &str) -> Result<(), String> {
     if let Err(reason) = crate::library::remove_session(root, id) {
         eprintln!("[lunac-history] 删除会话索引失败（{id}）: {reason}");
     }
+    // Stage 3B（CMD-089）：删会话必须干净摘除 `ep:<id>` 及其全部边（0 悬空边）。
+    if let Err(reason) = crate::mind_graph::detach_prefix(root, &format!("ep:{id}")) {
+        eprintln!("[lunac-history] 摘除会话认知快照失败（{id}）: {reason}");
+    }
     Ok(())
 }
 
@@ -190,18 +262,29 @@ pub fn list_meta_json(root: &Path) -> String {
     };
     let Ok(mut stmt) = conn.prepare(
         "SELECT id, title, created_at, updated_at,
-                COALESCE(json_array_length(json_extract(payload, '$.messages')), 0)
+                COALESCE(json_array_length(json_extract(payload, '$.messages')), 0),
+                COALESCE(CAST(json_extract(payload, '$.workspace') AS TEXT), ''),
+                COALESCE(CAST(json_extract(payload, '$.status') AS TEXT), 'idle'),
+                CAST(COALESCE(json_extract(payload, '$.modifiedFiles'), '[]') AS TEXT)
            FROM sessions ORDER BY updated_at DESC",
     ) else {
         return "[]".to_string();
     };
     let Ok(rows) = stmt.query_map([], |row| {
+        // `modifiedFiles` 是 JSON 字符串数组；老会话 / 脏数据一律退回空数组，
+        // 别让一条坏 payload 把整行（乃至整个列表）吞掉。
+        let modified_raw = row.get::<_, String>(7)?;
+        let modified_files: Vec<String> =
+            serde_json::from_str(&modified_raw).unwrap_or_default();
         Ok(serde_json::json!({
             "id": row.get::<_, String>(0)?,
             "title": row.get::<_, String>(1)?,
             "createdAt": row.get::<_, i64>(2)?,
             "updatedAt": row.get::<_, i64>(3)?,
             "messageCount": row.get::<_, i64>(4)?,
+            "workspace": row.get::<_, String>(5)?,
+            "status": row.get::<_, String>(6)?,
+            "modifiedFiles": modified_files,
         }))
     }) else {
         return "[]".to_string();
@@ -402,7 +485,7 @@ fn snippet(content: &str, start_char: usize, needle_chars: usize) -> String {
         text = text.chars().take(200).collect();
     }
     if start > 0 {
-        text.insert_str(0, "…");
+        text.insert(0, '…');
     }
     if end < chars.len() {
         text.push('…');
@@ -410,6 +493,14 @@ fn snippet(content: &str, start_char: usize, needle_chars: usize) -> String {
     text
 }
 
+/// 会话裁剪：单条消息限长、会话限条数、过程快照限条数 —— **压缩快照除外**。
+///
+/// CMD-045 的核心修正是「压缩卡片的落盘不许被这三条上限撕坏」：
+///   · `messages` 的 200 条上限原样适用（对话正文照旧裁剪）；
+///   · `steps` 原来**没有条数上限**，现在给它一条（`MAX_STEPS_PER_SESSION`），
+///     但**先挑出压缩步骤再裁** —— 压缩步骤是整段历史的替代物，按「最近 N 条」裁掉它，
+///     界面上就只剩压缩后的对话、没有任何「这里被压缩过」的证据；
+///   · `compaction` 顶层快照（活跃会话的恢复源）原样保留，只做上限保护。
 fn trim_session(session: &mut serde_json::Value) {
     let Some(messages) = session
         .get_mut("messages")
@@ -444,6 +535,258 @@ fn trim_session(session: &mut serde_json::Value) {
             messages.remove(1);
         }
     }
+    trim_steps(session);
+    trim_compaction(session);
+}
+
+/// `steps` 的条数 / 长度上限，但**压缩步骤优先保留**。
+///
+/// 顺序很重要：先把 `kind:"compaction"` 的挑出来、把其余按「最近 N 条」裁掉、
+/// 再把压缩步骤按原序并回去。反过来做（先裁再挑）就只能在幸存者里找压缩步骤 ——
+/// 而它恰恰是最可能被裁掉的那一类（它位于会话中段，不是最新）。
+fn trim_steps(session: &mut serde_json::Value) {
+    let Some(steps) = session.get_mut("steps").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    for step in steps.iter_mut() {
+        // 专职子代理卡片（CMD-051）：`subagent` 是**结构化对象**，不能只按 `text` 截断
+        // 就撒手 —— 它里面的专职提示词 / 报告各自有自己的上限，超了只裁字段、不丢对象。
+        trim_subagent(step);
+        let Some(text) = step.get("text").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let limit = if is_compaction_step(step) {
+            MAX_COMPACTION_STEP_CHARS
+        } else {
+            MAX_MESSAGE_CHARS
+        };
+        if text.chars().count() > limit {
+            let kept: String = text.chars().take(limit).collect();
+            step["text"] = serde_json::Value::String(format!("{kept}…"));
+        }
+    }
+    let total = steps.len();
+    if total <= MAX_STEPS_PER_SESSION {
+        return;
+    }
+    let keep_regular = MAX_STEPS_PER_SESSION.saturating_sub(
+        steps.iter().filter(|step| is_compaction_step(step)).count(),
+    );
+    let mut kept: Vec<serde_json::Value> = Vec::with_capacity(MAX_STEPS_PER_SESSION);
+    let mut regular_seen = 0usize;
+    let mut regular_total = 0usize;
+    for step in steps.iter() {
+        if !is_compaction_step(step) {
+            regular_total += 1;
+        }
+    }
+    let drop_regular = regular_total.saturating_sub(keep_regular);
+    for step in steps.iter() {
+        if is_compaction_step(step) {
+            kept.push(step.clone());
+            continue;
+        }
+        // 丢掉最旧的 `drop_regular` 条普通步骤，其余原序保留。
+        if regular_seen < drop_regular {
+            regular_seen += 1;
+            continue;
+        }
+        regular_seen += 1;
+        kept.push(step.clone());
+    }
+    *steps = kept;
+}
+
+/// 这一条 step 是不是压缩卡片（`{"kind":"compaction", ...}`）。
+fn is_compaction_step(step: &serde_json::Value) -> bool {
+    step.get("kind").and_then(serde_json::Value::as_str) == Some("compaction")
+}
+
+/// 专职子代理卡片字段上限（CMD-051，与前端 `SubagentRun` 同口径）。
+const MAX_SUBAGENT_PROMPT_CHARS: usize = 4_000;
+const MAX_SUBAGENT_REPORT_CHARS: usize = 8_000;
+/// `subagent.steps` 最多留几条、每条多长（它是「第 N 步：Read」这种短句）。
+const MAX_SUBAGENT_STEPS: usize = 60;
+const MAX_SUBAGENT_STEP_CHARS: usize = 240;
+
+/// 结构化 `subagent` 对象的收口（CMD-051）。
+///
+/// **只裁超限字段，绝不整段丢掉对象**：它是 `toolUse` 卡片还原专职名字 / 提示词 / 工具 /
+/// 报告的唯一来源，丢了就等于「重开会话后这张卡片回到普通工具卡」。
+/// 不是对象 ⇒ 直接摘掉（脏数据不该被当成卡片读回去）。
+fn trim_subagent(step: &mut serde_json::Value) {
+    let Some(subagent) = step.get("subagent") else {
+        return;
+    };
+    if !subagent.is_object() {
+        if let Some(obj) = step.as_object_mut() {
+            obj.remove("subagent");
+        }
+        return;
+    }
+    let Some(obj) = step.get_mut("subagent").and_then(|v| v.as_object_mut()) else {
+        return;
+    };
+    for (key, limit) in [
+        ("customPrompt", MAX_SUBAGENT_PROMPT_CHARS),
+        ("report", MAX_SUBAGENT_REPORT_CHARS),
+        ("error", MAX_SUBAGENT_REPORT_CHARS),
+    ] {
+        let too_long = obj
+            .get(key)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.chars().count() > limit);
+        if too_long {
+            let kept: String = obj[key]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .take(limit)
+                .collect();
+            obj.insert(key.to_string(), serde_json::Value::String(format!("{kept}…")));
+        }
+    }
+    if let Some(steps) = obj.get_mut("steps").and_then(|v| v.as_array_mut()) {
+        for text in steps.iter_mut() {
+            let too_long = text
+                .as_str()
+                .is_some_and(|s| s.chars().count() > MAX_SUBAGENT_STEP_CHARS);
+            if too_long {
+                let kept: String = text
+                    .as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .take(MAX_SUBAGENT_STEP_CHARS)
+                    .collect();
+                *text = serde_json::Value::String(format!("{kept}…"));
+            }
+        }
+        if steps.len() > MAX_SUBAGENT_STEPS {
+            let drop = steps.len() - MAX_SUBAGENT_STEPS;
+            steps.drain(0..drop);
+        }
+    }
+}
+
+/// 顶层 `compaction` 快照（活跃会话的最后一次压缩）保底处理。
+///
+/// 它由前端在 `_persist()` 时写入，恢复会话时读回来渲染卡片 / 回灌摘要。
+/// 这里只做两件事：不是对象就删掉（脏数据不该被当成快照读回去）；
+/// 超过上限就截断 —— **不删**，因为删掉等于「这次会话从没压缩过」。
+fn trim_compaction(session: &mut serde_json::Value) {
+    let Some(compaction) = session.get("compaction") else {
+        return;
+    };
+    if !compaction.is_object() {
+        session.as_object_mut().map(|object| object.remove("compaction"));
+        return;
+    }
+    let original = compaction.to_string().chars().count();
+    if original <= MAX_COMPACTION_STEP_CHARS {
+        return;
+    }
+    // CMD-045R：以前是「按字符切掉尾巴再 `from_str` 解析」—— 截断后的 JSON 必然
+    // 不合法，于是每次都走进「解析失败 ⇒ 删掉」的分支：上限一到，压缩快照就凭空消失
+    // （卡片没了，恢复会话时也不再回灌摘要）。现在改为**在 JSON 内部裁字符串字段**，
+    // 结构（对象 / 数组 / 数字字段）一个不动，序列化结果永远是合法对象。
+    let mut value = compaction.clone();
+    shrink_compaction_strings(&mut value, MAX_COMPACTION_STEP_CHARS);
+    let kept = value.to_string().chars().count();
+    crate::log::warn(format!(
+        "[lunac-history] compaction 快照超过 {} 字，已裁短字符串字段（原本 {} 字，现 {} 字）",
+        MAX_COMPACTION_STEP_CHARS, original, kept
+    ));
+    session["compaction"] = value;
+}
+
+/// 压缩快照里**可以裁**的字符串槽：`summary` / `focus` / `sections` 各段 / `conclusions` 各条。
+///
+/// 只碰这四类 —— 其余键（`elided` / `dropped` / `pointersCount` / `compactedAtMs` / `seq`）
+/// 是数字，裁了会让前端统计错位，而它们本来就只有几个字符。
+fn walk_compaction_strings(value: &mut serde_json::Value, f: &mut dyn FnMut(&mut String)) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    for (key, slot) in object.iter_mut() {
+        match key.as_str() {
+            "summary" | "focus" => {
+                if let serde_json::Value::String(text) = slot {
+                    f(text);
+                }
+            }
+            "sections" => {
+                if let serde_json::Value::Object(sections) = slot {
+                    for text in sections.values_mut() {
+                        if let serde_json::Value::String(text) = text {
+                            f(text);
+                        }
+                    }
+                }
+            }
+            "conclusions" => {
+                if let serde_json::Value::Array(items) = slot {
+                    for item in items.iter_mut() {
+                        if let serde_json::Value::String(text) = item {
+                            f(text);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 把所有可裁字符串**等比例**压到合计 `budget` 字以内（每个非空槽至少留 1 字）。
+fn truncate_compaction_strings(value: &mut serde_json::Value, budget: usize) {
+    let mut lengths: Vec<usize> = Vec::new();
+    walk_compaction_strings(value, &mut |text| {
+        lengths.push(text.chars().count());
+    });
+    let total: usize = lengths.iter().sum();
+    if total <= budget {
+        return;
+    }
+    let mut index = 0usize;
+    walk_compaction_strings(value, &mut |text| {
+        let len = lengths.get(index).copied().unwrap_or(0);
+        index += 1;
+        if len == 0 {
+            return;
+        }
+        let keep = if budget == 0 {
+            0
+        } else {
+            (len.saturating_mul(budget) / total).max(1)
+        };
+        if keep < len {
+            *text = text.chars().take(keep).collect();
+        }
+    });
+}
+
+/// 让压缩对象的序列化长度落到 `limit` 字以内，且**始终是合法 JSON 对象**。
+///
+/// 「结构开销」先量出来（字符串全清空后的编码长度 = 键名 + 数字 + 标点），剩下的预算
+/// 按比例分给字符串。比例是估的（转义 / 取整都会让它略偏），所以外面套一层有界重试；
+/// 真到结构自己就顶满上限的极端情况，最后把字符串清空 —— 快照变空但仍是一个对象，
+/// 好过整条被删。
+fn shrink_compaction_strings(value: &mut serde_json::Value, limit: usize) {
+    let encoded = |v: &serde_json::Value| v.to_string().chars().count();
+    if encoded(value) <= limit {
+        return;
+    }
+    let mut probe = value.clone();
+    walk_compaction_strings(&mut probe, &mut |text| text.clear());
+    let mut budget = limit.saturating_sub(encoded(&probe));
+    for _ in 0..8 {
+        truncate_compaction_strings(value, budget);
+        if encoded(value) <= limit {
+            return;
+        }
+        budget /= 2;
+    }
+    walk_compaction_strings(value, &mut |text| text.clear());
 }
 
 #[cfg(test)]
@@ -501,6 +844,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// 坏库（断电 / 磁盘错误 / 手工改坏）不能变成「历史永久存不进去」：
+    /// 旧文件挪成 `chat.db.corrupt-<stamp>`，新库照常读写。
+    #[test]
+    fn corrupt_chat_db_is_backed_up_and_rebuilt() {
+        let root = temp_root("corrupt");
+        let path = db_path(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let garbage: &[u8] = b"GARBAGE-not-a-sqlite-file\x00\x01\x02";
+        std::fs::write(&path, garbage).unwrap();
+
+        // 保存一条会话：坏库应被自动重建，而不是报错退出。
+        upsert(&root, &session("healed", 10)).expect("坏库必须被自动重建，而不是永久失败");
+
+        let backups: Vec<PathBuf> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|candidate| {
+                candidate
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(|name| name.starts_with("chat.db.corrupt-"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "应留下且只留下一份备份: {backups:?}");
+        // 备份的是「坏掉的原始字节」，不是删掉就完事。
+        assert_eq!(std::fs::read(&backups[0]).unwrap().as_slice(), garbage);
+
+        // 新库干净可用：写入的会话能原样读回。
+        let loaded: serde_json::Value = serde_json::from_str(&load_json(&root)).unwrap();
+        let items = loaded.as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], "healed");
+        assert_eq!(items[0]["messages"][0]["content"], "你好");
+
+        // 再写一次也不会重复备份（库已经健康）。
+        upsert(&root, &session("healed", 20)).unwrap();
+        let backups_after = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|candidate| {
+                candidate
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(|name| name.starts_with("chat.db.corrupt-"))
+                    .unwrap_or(false)
+            })
+            .count();
+        assert_eq!(backups_after, 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn invalid_sessions_are_rejected_and_file_survives() {
         let root = temp_root("invalid");
@@ -531,6 +928,60 @@ mod tests {
         let one: serde_json::Value = serde_json::from_str(&session_json(&root, "a")).unwrap();
         assert_eq!(one["messages"].as_array().unwrap().len(), 2);
         assert_eq!(session_json(&root, "missing"), "null");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// CMD-097：历史列表元数据要带上工作区 / 状态 / 已改动文件，且老会话有安全默认值，
+    /// 全程不改 SQLite 表结构（只从 payload JSON 里取）。
+    #[test]
+    fn list_meta_exposes_workspace_status_and_modified_files() {
+        let root = temp_root("meta-extra");
+
+        let mut new_session = session("new", 20);
+        new_session["workspace"] = serde_json::json!(r"D:\cc\lunac-master");
+        new_session["status"] = serde_json::json!("resumable");
+        new_session["modifiedFiles"] = serde_json::json!([
+            r"D:\cc\lunac-master\app-flutter\lib\search\chat_model.dart",
+            r"D:\cc\lunac-master\docs\todo.md",
+        ]);
+        upsert(&root, &new_session).unwrap();
+
+        // 老会话没有这三个键：必须给出安全默认值，而不是整行消失。
+        upsert(&root, &session("legacy", 10)).unwrap();
+
+        let meta: serde_json::Value = serde_json::from_str(&list_meta_json(&root)).unwrap();
+        let rows = meta.as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+
+        assert_eq!(rows[0]["id"], "new");
+        assert_eq!(rows[0]["workspace"], r"D:\cc\lunac-master");
+        assert_eq!(rows[0]["status"], "resumable");
+        assert_eq!(
+            rows[0]["modifiedFiles"],
+            serde_json::json!([
+                r"D:\cc\lunac-master\app-flutter\lib\search\chat_model.dart",
+                r"D:\cc\lunac-master\docs\todo.md",
+            ])
+        );
+
+        assert_eq!(rows[1]["id"], "legacy");
+        assert_eq!(rows[1]["workspace"], "");
+        assert_eq!(rows[1]["status"], "idle");
+        assert_eq!(rows[1]["modifiedFiles"], serde_json::json!([]));
+
+        // 脏数据：modifiedFiles 不是数组时退回 []，状态 / 工作区也不崩。
+        let mut dirty = session("dirty", 30);
+        dirty["workspace"] = serde_json::json!(123);
+        dirty["status"] = serde_json::json!(null);
+        dirty["modifiedFiles"] = serde_json::json!("not-an-array");
+        upsert(&root, &dirty).unwrap();
+        let meta: serde_json::Value = serde_json::from_str(&list_meta_json(&root)).unwrap();
+        let first = &meta.as_array().unwrap()[0];
+        assert_eq!(first["id"], "dirty");
+        assert_eq!(first["workspace"], "123");
+        assert_eq!(first["status"], "idle");
+        assert_eq!(first["modifiedFiles"], serde_json::json!([]));
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -578,9 +1029,234 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// CMD-051：`toolUse` 步骤上的 `subagent` 对象必须**整段**活着穿过 `upsert` +
+    /// `session_json`（重开会话后卡片靠它还原名字 / 提示词 / 工具 / 报告 / 步骤）。
+    /// 同时钉住收口方向：超限字段只截断、对象不删。
     #[test]
-    fn first_user_question_survives_message_trim() {
-        let root = temp_root("keep-first-question");
+    fn subagent_payload_on_tool_use_step_round_trips() {
+        let root = temp_root("subagent-roundtrip");
+        let mut value = session("s1", 10);
+        let long_prompt: String = "指令".repeat(MAX_SUBAGENT_PROMPT_CHARS);
+        let long_report: String = "结论".repeat(MAX_SUBAGENT_REPORT_CHARS);
+        value["steps"] = serde_json::json!([
+            {"kind": "toolUse", "name": "Agent", "id": "tu-7", "detail": "{\"name\":\"SQL 迁移审计\"}",
+             "subagent": {
+                 "taskId": "task-7",
+                 "toolUseId": "tu-7",
+                 "name": "SQL 迁移审计",
+                 "role": "explore",
+                 "description": "审计迁移脚本",
+                 "customPrompt": long_prompt,
+                 "allowedTools": ["Read", "Glob", "Grep"],
+                 "reused": true,
+                 "steps": ["第 1 步：Glob", "第 2 步：Read"],
+                 "running": false,
+                 "elapsedMs": 4200,
+                 "partial": false,
+                 "error": "",
+                 "report": long_report,
+                 "background": false,
+             }},
+            {"kind": "toolResult", "id": "tu-7", "text": "报告已并入"},
+        ]);
+        upsert(&root, &value).unwrap();
+
+        let loaded: serde_json::Value = serde_json::from_str(&session_json(&root, "s1")).unwrap();
+        let steps = loaded["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 2, "两条步骤都要在");
+        let sub = &steps[0]["subagent"];
+        assert!(sub.is_object(), "subagent 对象不能丢：{sub}");
+        assert_eq!(sub["name"], "SQL 迁移审计");
+        assert_eq!(sub["role"], "explore");
+        assert_eq!(sub["taskId"], "task-7");
+        assert_eq!(sub["toolUseId"], "tu-7");
+        assert_eq!(sub["reused"], true);
+        assert_eq!(sub["allowedTools"], serde_json::json!(["Read", "Glob", "Grep"]));
+        assert_eq!(sub["steps"].as_array().unwrap().len(), 2);
+        assert_eq!(sub["elapsedMs"], 4200);
+        assert_eq!(sub["customPrompt"].as_str().unwrap().chars().count(), MAX_SUBAGENT_PROMPT_CHARS + 1,
+            "超限只截断到上限（多出来的那个字符是省略号）");
+        assert_eq!(sub["report"].as_str().unwrap().chars().count(), MAX_SUBAGENT_REPORT_CHARS + 1);
+        assert_eq!(steps[1]["text"], "报告已并入");
+
+        // 脏数据：`subagent` 不是对象 ⇒ 摘掉，不把非法形态读回前端。
+        let mut dirty = session("s2", 10);
+        dirty["steps"] = serde_json::json!([
+            {"kind": "toolUse", "name": "Agent", "id": "tu-8", "subagent": "not-an-object"},
+        ]);
+        upsert(&root, &dirty).unwrap();
+        let loaded: serde_json::Value = serde_json::from_str(&session_json(&root, "s2")).unwrap();
+        assert!(
+            loaded["steps"][0].get("subagent").is_none(),
+            "非对象的 subagent 必须被摘掉"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// CMD-045：压缩卡片（`compaction` 快照 + `kind:"compaction"` 步骤）必须原样落盘。
+    ///
+    /// 三个断言对应三个真实的丢法：消息裁剪把整段等价历史换成一张卡片后卡片不见、
+    /// steps 裁剪按「最近 N 条」把中段的卡片裁掉、单条消息限长把摘要掐断。
+    #[test]
+    fn compaction_snapshot_and_step_survive_trimming() {
+        let root = temp_root("compaction-survives");
+        let summary = "## Goal\n补 chat.db 的压缩快照\n## Instructions\n- 不许改 docs\n\
+                       ## Discoveries\ntrim_session 会把未知字段整段丢了\n\
+                       ## Accomplished\n已加保留逻辑\n## Relevant Files\n- chat_history.rs";
+        let mut value = session("c1", 10);
+        value["compaction"] = serde_json::json!({
+            "summary": summary,
+            "sections": { "goal": "补 chat.db 的压缩快照" },
+            "conclusions": ["trim_session 丢字段"],
+            "pointersCount": 3,
+            "elided": 2,
+            "dropped": 9,
+            "compactedAtMs": 1_700_000_000_000u64,
+            "seq": 42,
+        });
+        // 一张压缩卡片夹在很长的会话中段（远超 steps 上限），且它的正文长到
+        // 普通消息上限（20k）都装不下。
+        let long_summary = format!("{summary}\n{}", "尾注".repeat(20_000));
+        let mut steps: Vec<serde_json::Value> = Vec::new();
+        for i in 0..(MAX_STEPS_PER_SESSION / 2) {
+            steps.push(serde_json::json!({"kind": "thinking", "text": format!("前{i}")}));
+        }
+        steps.push(serde_json::json!({
+            "kind": "compaction",
+            "text": long_summary,
+            "summary": long_summary,
+            "sections": {"goal": "补 chat.db 的压缩快照"},
+            "conclusions": ["trim_session 丢字段"],
+            "pointersCount": 3,
+            "elided": 2,
+            "dropped": 9,
+            "compactedAtMs": 1_700_000_000_000u64,
+        }));
+        for i in 0..(MAX_STEPS_PER_SESSION / 2) {
+            steps.push(serde_json::json!({"kind": "thinking", "text": format!("后{i}")}));
+        }
+        value["steps"] = serde_json::json!(steps);
+        upsert(&root, &value).unwrap();
+
+        let loaded: serde_json::Value = serde_json::from_str(&load_json(&root)).unwrap();
+        let saved = &loaded[0];
+        // ① 顶层快照逐字段不丢。
+        let compaction = saved.get("compaction").expect("compaction 快照不能被裁掉");
+        assert_eq!(compaction["seq"], 42);
+        assert_eq!(compaction["pointersCount"], 3);
+        assert_eq!(compaction["sections"]["goal"], "补 chat.db 的压缩快照");
+        assert_eq!(compaction["conclusions"][0], "trim_session 丢字段");
+        // ② 中段那张卡片仍在（没被「最近 N 条」裁掉），且正文没被 20k 截断。
+        let saved_steps = saved["steps"].as_array().unwrap();
+        let card = saved_steps
+            .iter()
+            .find(|step| step["kind"] == "compaction")
+            .expect("压缩步骤必须活过 steps 裁剪");
+        let card_text = card["text"].as_str().unwrap();
+        assert_eq!(
+            card_text.chars().count(),
+            long_summary.chars().count(),
+            "压缩正文不能被普通消息的 20k 上限截断"
+        );
+        assert!(card_text.contains("## Relevant Files"));
+        // ③ steps 总量仍受上限约束（压缩步骤占 1 条，其余按最近取）。
+        assert_eq!(saved_steps.len(), MAX_STEPS_PER_SESSION);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 脏快照：不是对象的 `compaction` 必须被丢掉（否则恢复时解析出一个假快照）。
+    #[test]
+    fn non_object_compaction_snapshot_is_dropped() {
+        let root = temp_root("compaction-dirty");
+        let mut value = session("c2", 10);
+        value["compaction"] = serde_json::json!("这不是快照");
+        upsert(&root, &value).unwrap();
+        let loaded: serde_json::Value = serde_json::from_str(&load_json(&root)).unwrap();
+        assert!(
+            loaded[0].get("compaction").is_none(),
+            "非对象快照不该被保存：{}",
+            loaded[0]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// CMD-045R：超限的 `compaction` 必须**裁短字符串后留下**，而不是被删掉。
+    ///
+    /// 旧实现按字符切 JSON 尾巴再 `from_str`，必然解析失败 ⇒ 走「删掉」分支，
+    /// 于是一到上限压缩卡片整条消失。这里直接验 trim_compaction 的产出：
+    /// 仍是对象、数字字段原样、超长字符串变短、整份编码回落到上限内，且仍可解析。
+    #[test]
+    fn oversized_compaction_snapshot_is_shrunk_not_deleted() {
+        let mut value = session("c3", 10);
+        let big = "压".repeat(MAX_COMPACTION_STEP_CHARS / 2 + 1_000);
+        value["compaction"] = serde_json::json!({
+            "summary": big,
+            "sections": {"goal": big, "discoveries": big},
+            "conclusions": [big, big],
+            "focus": big,
+            "elided": 4,
+            "dropped": 9,
+            "pointersCount": 3,
+            "compactedAtMs": 1_700_000_000_000i64,
+            "seq": 42,
+        });
+        trim_compaction(&mut value);
+        let compaction = value
+            .get("compaction")
+            .expect("超限快照必须保留，不能被删掉");
+        assert!(compaction.is_object(), "保留下来的必须是 JSON 对象");
+        assert_eq!(compaction["elided"], 4);
+        assert_eq!(compaction["dropped"], 9);
+        assert_eq!(compaction["pointersCount"], 3);
+        assert_eq!(compaction["seq"], 42);
+        assert_eq!(compaction["compactedAtMs"], 1_700_000_000_000i64);
+        let encoded = compaction.to_string().chars().count();
+        assert!(
+            encoded <= MAX_COMPACTION_STEP_CHARS,
+            "裁完必须回到上限内，实际 {encoded}"
+        );
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&compaction.to_string()).is_ok(),
+            "裁完必须仍是合法 JSON"
+        );
+        let summary_len = compaction["summary"].as_str().unwrap_or("").chars().count();
+        assert!(
+            summary_len > 0 && summary_len < big.chars().count(),
+            "summary 要变短但不能被清空，实际 {summary_len}"
+        );
+        let goal_len = compaction["sections"]["goal"]
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .count();
+        assert!(
+            goal_len > 0,
+            "各段也要按比例留一部分，而不是整段清空"
+        );
+    }
+
+    /// 没超限的快照必须逐字节不变（上限保护不得误伤正常数据）。
+    #[test]
+    fn small_compaction_snapshot_is_untouched() {
+        let mut value = session("c4", 10);
+        let before = serde_json::json!({
+            "summary": "## Goal\n补快照",
+            "sections": {"goal": "补快照"},
+            "conclusions": ["结论一"],
+            "elided": 1,
+            "dropped": 2,
+            "pointersCount": 1,
+            "compactedAtMs": 1_700_000_000_000i64,
+            "focus": "只补快照",
+            "seq": 7,
+        });
+        value["compaction"] = before.clone();
+        trim_compaction(&mut value);
+        assert_eq!(value["compaction"], before, "正常尺寸的快照不该被动");
+    }
+
+    #[test]
+    fn first_user_question_survives_message_trim() {        let root = temp_root("keep-first-question");
         let mut messages = vec![serde_json::json!({
             "role": "user",
             "content": "最早的问题：设置窗口拖不动",
@@ -665,6 +1341,64 @@ mod tests {
         assert_eq!(messages.len(), MAX_MESSAGES_PER_SESSION);
         let last = messages.last().unwrap()["content"].as_str().unwrap();
         assert!(last.ends_with('…'));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Stage 3B（CMD-089）：保存会话顺手巩固 `ep:<id>`；删除会话干净摘除，0 悬空边。
+    #[test]
+    fn session_save_and_delete_keep_mind_graph_in_sync() {
+        let root = temp_root("mind-sync");
+        let mut value = session("mind-1", 10);
+        value["workspace"] = serde_json::json!("D:\\work\\proj");
+        value["steps"] = serde_json::json!([
+            {"kind": "user", "text": "修复构建"},
+            {"kind": "toolUse", "name": "Read", "detail": "{}"},
+            {"kind": "toolUse", "name": "Edit", "detail": "{}"},
+            {"kind": "toolUse", "name": "Grep", "detail": "{}"},
+            {"kind": "assistant", "text": "已完成"}
+        ]);
+        upsert(&root, &value).unwrap();
+
+        let db = crate::library::db_path(&root);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let episode: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mind_nodes WHERE id = 'ep:mind-1' AND kind = 'episode'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(episode, 1, "保存会话必须巩固出 ep:<id>");
+        let used: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mind_edges WHERE src_id = 'ep:mind-1' AND kind = 'used_tool'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(used, 3);
+        drop(conn);
+
+        delete(&root, "mind-1").unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mind_nodes WHERE substr(id, 1, 3) = 'ep:'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0, "删除会话必须摘除 episode 节点");
+        let dangling: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mind_edges
+                  WHERE src_id NOT IN (SELECT id FROM mind_nodes)
+                     OR dst_id NOT IN (SELECT id FROM mind_nodes)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(dangling, 0, "删除后不得留下悬空边");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -33,21 +33,55 @@ const MAX_KEY_CHARS: usize = 64;
 /// 下载地址的长度上限（挡住把整段 base64 塞进 URL 的花招）。
 const MAX_URL_CHARS: usize = 2048;
 
-/// 下载超时：技能正文是纯文本，给足但不无限等。
-const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
-
 /// 与 v1 导入同款的 UA —— 不少 raw 托管会对空 UA 直接 403。
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
                   (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
 /// 进程级复用（与 `translate.rs` 同一范式）。
+///
+/// 三件事必须一起做（P2）：
+///   1. **分档超时**：旧实现只有一个 `timeout(20s)`，它同时管「连上 TLS」和「收完内容」。
+///      于是「DNS 慢 / 对方挂起」和「对方一直慢吞吞地滴数据」共用同一份预算 ——
+///      后者可以把连接拖满整个超时，导入按钮就那么转着。现在连接 15s、整体 30s 分开。
+///   2. **重定向策略里也校 https**：`reqwest` 默认跟随 10 次重定向，`response.url()`
+///      只能在**已经跟完之后**看一眼 —— 中间那次 `https → http` 的明文请求早就发出去了，
+///      而发出的请求里带着我们的 UA 和整个 URL。现在策略在**每一次跳转前**拦下非 https
+///      目标（含相对跳转解析后的最终 scheme），请求根本不会落地。
+///   3. **响应体上限**：`read_capped` 是一层，但 `content_length` 缺失时的恶意服务器
+///      仍可以无限喂数据。`sync_channel` 那套在这里用不上，改用「读到上限就断开」
+///      —— 见 `read_capped`（它已经是边收边卡），这里再把 `content_length` 的检查
+///      提到策略层能覆盖的位置。
 static HTTP_CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
+
+/// 连接阶段预算：DNS + TCP + TLS 握手。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// 整次请求预算（含收完响应体）。
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// 最多跟随几次重定向（与 `reqwest` 默认一致，只是我们每次都要自己校验）。
+const MAX_REDIRECTS: usize = 10;
 
 fn http() -> Result<reqwest::blocking::Client, String> {
     HTTP_CLIENT
         .get_or_init(|| {
             reqwest::blocking::Client::builder()
-                .timeout(FETCH_TIMEOUT)
+                .connect_timeout(CONNECT_TIMEOUT)
+                .timeout(TOTAL_TIMEOUT)
+                // 注意：`reqwest::blocking::Client` 的 `redirect` 只接受 `reqwest::redirect::Policy`，
+                // 它的自定义闭包拿到 `Attempt`（含 `url` / `previous`），可以返回 `stop()`。
+                //   · `url.scheme() != "https"` ⇒ 立刻停（不发出这次明文请求）；
+                //   · 跳太多次 ⇒ 停（默认策略也会停，这里显式写出便于审计）。
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    let url = attempt.url();
+                    // 只认 https：明文 http 会被中间人塞任意提示词。
+                    if url.scheme() != "https" {
+                        eprintln!("[lunac-skills] 拒绝重定向到非 https：{url}");
+                        return attempt.stop();
+                    }
+                    if attempt.previous().len() > MAX_REDIRECTS {
+                        return attempt.stop();
+                    }
+                    attempt.follow()
+                }))
                 .build()
                 .map_err(|e| {
                     eprintln!("[lunac-skills] 初始化 HTTP 客户端失败: {e}");
@@ -57,48 +91,275 @@ fn http() -> Result<reqwest::blocking::Client, String> {
         .clone()
 }
 
-/// 技能目录：`<exe 根>/skills`。
+/// 用户技能目录（CMD-091）：`<exe 根>/extensions/local`。
+///
+/// 同一个目录里同时躺着技能（`<key>/SKILL.md`）、自定义工具（`<name>.json`）与
+/// 提示词（`prompts/<name>.md`）—— `mcp_config.rs` / `mcp_bridge.rs` 从这里读工具时
+/// **必须跳过 `curated.json`**（它是本模块的清单，不是工具定义）。
 pub fn skills_dir(root: &Path) -> PathBuf {
-    root.join("skills")
+    crate::paths::ai_extensions_dir(root)
 }
 
-/// 列出全部技能：`{ "entries": [...], "error": "…" }`。
+/// 8 个内置技能：`(key, SKILL.md 全文)`，由 `include_str!` 编进 lunac_core.dll。
 ///
-/// `entries[]`：`key` / `name` / `description` / `fork` / `bytes` / `valid`。
+/// CMD-048：安装目录里**不再需要** `agent-templates\skills\` 镜像，也不再需要
+/// `curated.json` 才能列出内置技能 —— 全新安装一个文件都没有，这 8 条照样列得出来。
+/// 正文真相源与 agent 侧同一批文件（`core-agent/src/builtin_skills.rs` 编的是同一份），
+/// 所以「界面上看到的正文」与「模型拿到的正文」不可能分叉。
+pub const BUILTIN_SKILLS: &[(&str, &str)] = &[
+    ("code-review", include_str!("../../../agent-templates/skills/code-review/SKILL.md")),
+    ("commit", include_str!("../../../agent-templates/skills/commit/SKILL.md")),
+    ("debug", include_str!("../../../agent-templates/skills/debug/SKILL.md")),
+    (
+        "mod-conflict",
+        include_str!("../../../agent-templates/skills/mod-conflict/SKILL.md"),
+    ),
+    (
+        "resource-hub",
+        include_str!("../../../agent-templates/skills/resource-hub/SKILL.md"),
+    ),
+    (
+        "stuck-guard",
+        include_str!("../../../agent-templates/skills/stuck-guard/SKILL.md"),
+    ),
+    (
+        "plugin-authoring",
+        include_str!("../../../agent-templates/skills/plugin-authoring/SKILL.md"),
+    ),
+    (
+        "sandbox-workspace",
+        include_str!("../../../agent-templates/skills/sandbox-workspace/SKILL.md"),
+    ),
+];
+
+/// 内置正文（没有就 `None`）。
+fn builtin_text(key: &str) -> Option<&'static str> {
+    BUILTIN_SKILLS
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, body)| *body)
+}
+
+/// 读一份技能的 `SKILL.md`：内置先命中编译进二进制的那份，再看用户目录。
+///
+/// 顺序**不许反过来**：内置只读，磁盘上同名目录（老安装残留 / 用户手抄的副本）
+/// 一旦优先，界面上就会显示一份「看着是内置、其实是本地副本」的正文。
+fn read_skill_text(root: &Path, key: &str) -> Option<String> {
+    if let Some(text) = builtin_text(key) {
+        return Some(text.to_string());
+    }
+    let primary = skills_dir(root).join(key).join("SKILL.md");
+    if let Ok(text) = std::fs::read_to_string(&primary) {
+        return Some(text);
+    }
+    std::fs::read_to_string(bundled_skill_dir(root).join(key).join("SKILL.md")).ok()
+}
+
+/// 内置默认技能的 key：编译进二进制的那 8 条（CMD-048）。
+///
+/// 判据只取「随包编译」这一侧：用户在 `skills/` 里自建的同名目录不算内置，
+/// 但同名时仍然按内置处理（列表里只会出现一条，见 `list_json`）。
+fn builtin_keys() -> BTreeSet<String> {
+    BUILTIN_SKILLS
+        .iter()
+        .map(|(key, _)| (*key).to_string())
+        .collect()
+}
+
+// ── 隐藏的内置技能（CMD-052A）────────────────────────────────────────
+//
+// 内置正文编在二进制里，物理删不掉。用户说「这条我不要」时只能**登记隐藏**：
+// `<exe 根>/extensions/local/.hidden-skills.json` 是一个 JSON 字符串数组，
+// 只存内置 key。agent 侧（`core-agent/src/skills.rs::load_with`）读同一份文件过滤，
+// 所以「设置里列出来的」与「模型拿到的」永远是同一批。
+
+/// 隐藏清单的文件名（与技能 / 工具同目录）。
+const HIDDEN_SKILLS_FILE: &str = ".hidden-skills.json";
+
+/// 「恢复默认技能」的伪 key：`delete_json` 收到它就把隐藏清单整个清空。
+///
+/// 这样不必新增 FFI 导出（`lib.rs` 不在本次改动范围），Dart 侧复用现成的
+/// `lunac_skills_delete` 通道就能恢复。
+pub const RESTORE_BUILTINS_KEY: &str = "__restore_builtins__";
+
+/// 隐藏清单路径。
+fn hidden_skills_path(root: &Path) -> PathBuf {
+    skills_dir(root).join(HIDDEN_SKILLS_FILE)
+}
+
+/// 已隐藏的内置 key。文件缺失 / 坏 JSON / 目录读不了一律当空集 ——
+/// 「恢复默认」比「技能凭空消失」安全。
+fn hidden_builtin_keys(root: &Path) -> BTreeSet<String> {
+    let builtin = builtin_keys();
+    let Ok(text) = std::fs::read_to_string(hidden_skills_path(root)) else {
+        return BTreeSet::new();
+    };
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&text) else {
+        return BTreeSet::new();
+    };
+    items
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|key| builtin.contains(*key))
+        .map(|key| key.to_string())
+        .collect()
+}
+
+/// 写隐藏清单：空集就删文件（不留一个 `[]` 的尾巴），非空走临时文件 + rename。
+fn write_hidden_builtin_keys(root: &Path, keys: &BTreeSet<String>) -> Result<(), String> {
+    let path = hidden_skills_path(root);
+    if keys.is_empty() {
+        return match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("清不掉 {}：{error}", path.display())),
+        };
+    }
+    let dir = skills_dir(root);
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("建不了技能目录（{}）：{error}", dir.display()))?;
+    let body = json!(keys.iter().cloned().collect::<Vec<_>>()).to_string();
+    let tmp = dir.join(".hidden-skills.json.tmp");
+    std::fs::write(&tmp, body).map_err(|error| format!("写不进 {}：{error}", tmp.display()))?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|error| format!("替换 {} 失败：{error}", path.display()))?;
+    Ok(())
+}
+
+// ── 插件自带的技能（v2 `ai.skills`）──────────────────────────────────
+
+/// 一个插件声明的技能：`(插件 id, 技能 key, SKILL.md 绝对路径)`。
+///
+/// 清单里写的是**相对插件目录**的路径（`ai.skills: ["skills/foo"]` 或直接指文件）。
+/// 只收启用中的插件（停用 = 它的技能也不该出现在列表里）。
+pub fn plugin_skill_dirs(root: &Path) -> Vec<(String, String, PathBuf)> {
+    let mut out: Vec<(String, String, PathBuf)> = Vec::new();
+    let plugins_root = crate::plugin_market::plugins_dir(root);
+    for item in crate::plugin_market::launchable_installed(&plugins_root) {
+        let Some(dir) = crate::plugin_market::resolve_plugin_dir(&plugins_root, &item.id) else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(dir.join(crate::plugin_market::MANIFEST_FILE)) else {
+            continue;
+        };
+        let Ok(manifest) = crate::plugin_market::parse_manifest(&text) else {
+            continue;
+        };
+        let Some(ai) = &manifest.ai else {
+            continue;
+        };
+        for rel in &ai.skills {
+            let Some(safe) = crate::plugin_market::dev_relative(rel) else {
+                continue;
+            };
+            let path = dir.join(safe);
+            // 目录形式（`…/foo/SKILL.md`）与文件形式（直接指 SKILL.md）都支持。
+            let skill_md = if path.is_dir() {
+                path.join("SKILL.md")
+            } else {
+                path
+            };
+            if !skill_md.is_file() {
+                continue;
+            }
+            // key = `<插件 id>/<相对目录名>`，避免和用户技能 / 别的插件撞名。
+            let key = match skill_md.parent().and_then(|p| p.file_name()) {
+                Some(name) => format!("{}/{}", manifest.id, name.to_string_lossy()),
+                None => manifest.id.clone(),
+            };
+            out.push((manifest.id.clone(), key, skill_md));
+        }
+    }
+    out
+}
+
+/// 插件技能条数上限（防止一个清单把列表撑爆）。
+const MAX_PLUGIN_SKILLS: usize = 32;
+
+/// 插件技能的列表条目（供 `list_json` 合并进来）。
+fn plugin_skill_entries(root: &Path) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    for (plugin_id, key, path) in plugin_skill_dirs(root).into_iter().take(MAX_PLUGIN_SKILLS) {
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let meta = frontmatter(&text);
+                out.push(json!({
+                    "key": key,
+                    "name": meta.name,
+                    "description": meta.description,
+                    "fork": meta.fork,
+                    "allowedTools": meta.allowed_tools,
+                    "sha256": sha256_hex(text.as_bytes()),
+                    "bytes": text.len(),
+                    "valid": true,
+                    "builtin": false,
+                    "plugin": plugin_id,
+                    "status": "plugin",
+                }));
+            }
+            Err(error) => {
+                crate::log::warn(format!(
+                    "插件技能读不了（{}）：{error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// 内置技能不可**改**：正文编在二进制里，改了下次升级就被覆盖（或干脆写不进去）。
+///
+/// 删除是另一码事（CMD-052A）：内置技能可以「不要」，走隐藏清单，见 [`delete_json`]。
+fn builtin_message(key: &str) -> String {
+    format!("默认内置技能不支持修改（{key}）")
+}
+
+/// 列出全部技能：`{ "entries": [...], "hiddenBuiltinCount": n, "error": "…" }`。
+///
+/// `entries[]`：`key` / `name` / `description` / `fork` / `bytes` / `valid` / `builtin` / `status`。
+/// 列表是**并集**：编译进二进制的内置技能 + `skills/` 里的用户技能（按 key 去重）。
+/// 内置技能被登记进 `.hidden-skills.json` 时跳过（CMD-052A：删不掉但可以「不要」），
+/// `hiddenBuiltinCount` 就是被跳过的条数 —— 界面据此显示「恢复默认技能」。
 /// 坏文件不隐藏（`valid=false`），排其它条目前面读到的第一个错误进 `error`。
 pub fn list_json(root: &Path) -> String {
     let dir = skills_dir(root);
-    if !dir.exists() {
-        return json!({ "entries": [], "error": "" }).to_string();
-    }
-    let mut keys: Vec<String> = Vec::new();
+    let mut keys: BTreeSet<String> = BTreeSet::new();
     let mut first_error = String::new();
     match std::fs::read_dir(&dir) {
         Ok(items) => {
             for item in items.flatten() {
-                let path = item.path();
-                if !path.is_dir() {
+                if !item.path().is_dir() {
                     continue;
                 }
-                let key = item.file_name().to_string_lossy().to_string();
-                keys.push(key);
+                keys.insert(item.file_name().to_string_lossy().to_string());
             }
         }
         Err(error) => {
-            return json!({
-                "entries": [],
-                "error": format!("读不了技能目录（{}）：{error}", dir.display()),
-            })
-            .to_string()
+            // 用户目录还不存在（全新安装）不算错误：8 个内置技能照样列得出来。
+            // 但目录存在却读不了（权限 / 被占用）要如实报，不能假装「只有内置技能」。
+            if dir.exists() {
+                return json!({
+                    "entries": [],
+                    "hiddenBuiltinCount": 0,
+                    "error": format!("读不了技能目录（{}）：{error}", dir.display()),
+                })
+                .to_string();
+            }
         }
     }
-    keys.sort();
+    let builtin = builtin_keys();
+    keys.extend(builtin.iter().cloned());
+    let hidden = hidden_builtin_keys(root);
 
     let mut entries = Vec::new();
     for key in keys {
-        let path = dir.join(&key).join("SKILL.md");
-        match std::fs::read_to_string(&path) {
-            Ok(text) => {
+        let is_builtin = builtin.contains(&key);
+        if is_builtin && hidden.contains(&key) {
+            continue;
+        }
+        match read_skill_text(root, &key) {
+            Some(text) => {
                 let meta = frontmatter(&text);
                 entries.push(json!({
                     "key": key,
@@ -110,11 +371,15 @@ pub fn list_json(root: &Path) -> String {
                     "sha256": sha256_hex(text.as_bytes()),
                     "bytes": text.len(),
                     "valid": true,
+                    "builtin": is_builtin,
+                    // 内置技能的状态恒为 `builtin`（随包编进二进制，不存在「没装」）；
+                    // 外部技能只看「正文读不读得到」，读得到就是 installed。
+                    "status": if is_builtin { "builtin" } else { "installed" },
                 }));
             }
-            Err(error) => {
+            None => {
                 if first_error.is_empty() {
-                    first_error = format!("{key}/SKILL.md 读不了：{error}");
+                    first_error = format!("{key}/SKILL.md 读不了");
                 }
                 entries.push(json!({
                     "key": key,
@@ -125,36 +390,49 @@ pub fn list_json(root: &Path) -> String {
                     "sha256": "",
                     "bytes": 0,
                     "valid": false,
+                    "builtin": is_builtin,
+                    "status": if is_builtin { "builtin" } else { "missing" },
                 }));
             }
         }
     }
-    json!({ "entries": entries, "error": first_error }).to_string()
+    // 插件自带的技能（v2 `ai.skills`）：`key` 带插件前缀，天然不与上面撞名。
+    entries.extend(plugin_skill_entries(root));
+    json!({
+        "entries": entries,
+        "hiddenBuiltinCount": hidden.len(),
+        "error": first_error,
+    })
+    .to_string()
 }
 
 // ── 「精选」索引（§待办 3-28.9 ①）────────────────────────────────────
 //
-// 清单随包分发在 `<exe 根>/skills/curated.json`（`scripts/build-release-v2.ps1` 生成：
-// 条目里的 `sha256` 由 `agent-templates/skills/<key>/SKILL.md` 现场算出）；正文镜像在
-// `<exe 根>/agent-templates/skills/<key>/`。这里只做三件事：
-//   · 解析清单（缺 key / 缺真实哈希的条目直接跳过，不做「看起来验证过」的假象）；
-//   · 与已装技能逐条比对（installed / outdated / missing）；
-//   · 安装**复用** `install_with` —— 哈希 / 危险扫描 / 权限 diff 一道闸都不绕。
+// 清单与技能同目录：`<exe 根>/extensions/local/curated.json`。
+// CMD-048 起内置正文**编进二进制**（`BUILTIN_SKILLS`），所以：
+//   · 安装包不再分发 `agent-templates\skills\` 镜像，也不再分发 `curated.json`；
+//   · 没有清单时 [`curated_json`] 如实报「没有精选清单」，界面不显示这一块；
+//   · 有清单（老安装残留 / 将来接远端市场）时，安装源是**编译进来的正文**，
+//     仍然按清单里的 `sha256` 逐字节校验 —— 哈希 / 危险扫描 / 权限 diff 一道闸都不绕。
 //
-// 边界如实记：这份清单是「随包 6 个官方技能」的哈希钉住版，不是远端市场；
+// 边界如实记：这份清单是「随包 8 个官方技能」的哈希钉住版，不是远端市场；
 // 远端条目的接入点就是同一份 schema（`url` + `sha256`），机制已就绪。
 
-const CURATED_FILE: &str = "curated.json";
+// 文件名与 `mcp_config::CURATED_MANIFEST` 同一份（清单不是工具）。
 const MAX_CURATED_ENTRIES: usize = 50;
 const CURATED_SCHEMA_VERSION: u64 = 1;
 
-/// 随包精选的正文镜像目录（只读，不随用户编辑变化）。
+/// 老安装残留的内置正文镜像目录（`<exe 根>\agent-templates\skills`）。
+///
+/// CMD-048 起内置正文编进二进制，安装包**不再分发**这个目录；这里只在
+/// 「磁盘上有用户自建的同名技能目录，且它不是内置 key」那条兜底路上用到，
+/// 读它是为了不把老安装里已经存在的外部技能当成坏文件。
 pub fn bundled_skill_dir(root: &Path) -> PathBuf {
     root.join("agent-templates").join("skills")
 }
 
 pub fn curated_manifest_path(root: &Path) -> PathBuf {
-    skills_dir(root).join(CURATED_FILE)
+    crate::paths::ai_curated_manifest(root)
 }
 
 struct CuratedRow {
@@ -171,7 +449,7 @@ fn is_sha256_hex(raw: &str) -> bool {
 fn load_curated(root: &Path) -> Result<(String, Vec<CuratedRow>), String> {
     let path = curated_manifest_path(root);
     let text = std::fs::read_to_string(&path)
-        .map_err(|_| "没有「精选」清单（随包分发的 skills/curated.json）".to_string())?;
+        .map_err(|_| "没有「精选」清单（curated.json 未随包分发）".to_string())?;
     let value: Value = serde_json::from_str(&text).map_err(|error| {
         eprintln!("[lunac-skills] 精选清单解析失败（{}）: {error}", path.display());
         "精选清单格式不对（随包文件可能已损坏）：请重新安装应用".to_string()
@@ -335,8 +613,8 @@ pub fn read_json(root: &Path, key: &str) -> String {
         return json!({ "ok": false, "key": key, "content": "", "error": reason }).to_string();
     }
     let path = skills_dir(root).join(key).join("SKILL.md");
-    match std::fs::read_to_string(&path) {
-        Ok(content) => {
+    match read_skill_text(root, key) {
+        Some(content) => {
             let meta = frontmatter(&content);
             json!({
                 "ok": true,
@@ -348,13 +626,13 @@ pub fn read_json(root: &Path, key: &str) -> String {
             })
             .to_string()
         }
-        Err(error) => json!({
+        None => json!({
             "ok": false,
             "key": key,
             "content": "",
             "sha256": "",
             "allowedTools": [],
-            "error": format!("读不了 {key}/SKILL.md：{error}"),
+            "error": format!("读不了 {}：文件不存在或不可读", path.display()),
         })
         .to_string(),
     }
@@ -362,6 +640,7 @@ pub fn read_json(root: &Path, key: &str) -> String {
 
 /// 写入一份技能（新建 / 覆盖同一个 key）：`{ ok, key, error }`。
 ///
+/// 内置技能一律拒绝（`默认内置技能不支持修改或删除`）：正文随包分发，改了会被下次升级覆盖。
 /// 成功后留一条审计行（`save` / 覆盖时 `overwrite=true`）—— 编辑器里改技能同样要能追溯。
 pub fn save_json(root: &Path, request: &Value) -> String {
     let key = request
@@ -374,6 +653,9 @@ pub fn save_json(root: &Path, request: &Value) -> String {
         .get("content")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    if check_key(&key).is_ok() && builtin_keys().contains(&key) {
+        return json!({ "ok": false, "key": key, "error": builtin_message(&key) }).to_string();
+    }
     let existed = skills_dir(root).join(&key).join("SKILL.md").exists();
     match write_skill_file(root, &key, content) {
         Ok(()) => {
@@ -452,20 +734,27 @@ fn install_with(root: &Path, request: &Value, fetch: &dyn Fn(&str) -> Result<Str
         return install_error(&key, true, &format!("技能 {key} 已存在：确认覆盖后再导入"));
     }
     let content = if bundled {
-        let mirror = bundled_skill_dir(root).join(&key).join("SKILL.md");
-        match std::fs::read_to_string(&mirror) {
-            Ok(text) => text,
-            Err(error) => {
-                // 原始错误只进 stderr（forbidden.md §禁用 6）：界面上只说「哪一步没成」。
-                eprintln!("[lunac-skills] 读随包精选镜像失败（{}）: {error}", mirror.display());
-                return install_error(
-                    &key,
-                    false,
-                    &format!(
-                        "随包精选里没有 {key} 的正文（{} 读不了）：请重新安装应用后再试",
-                        mirror.display()
-                    ),
-                );
+        // CMD-048：随包正文 = 编译进二进制的内置技能，磁盘上一个文件都不需要。
+        match builtin_text(&key) {
+            Some(text) => text.to_string(),
+            None => {
+                // 兜底：老安装的镜像目录里可能还有一份（非内置 key 的手工清单）。
+                let mirror = bundled_skill_dir(root).join(&key).join("SKILL.md");
+                match std::fs::read_to_string(&mirror) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        // 原始错误只进 stderr（forbidden.md §禁用 6）：界面上只说「哪一步没成」。
+                        eprintln!(
+                            "[lunac-skills] 随包正文缺失（内置无 {key}，镜像 {} 读不了）: {error}",
+                            mirror.display()
+                        );
+                        return install_error(
+                            &key,
+                            false,
+                            &format!("随包里没有 {key} 的正文：请重新安装应用后再试"),
+                        );
+                    }
+                }
             }
         }
     } else {
@@ -727,15 +1016,33 @@ fn install_error(key: &str, exists: bool, reason: &str) -> String {
 
 /// 下载地址只收 `https://`（明文 HTTP 会被中间人塞任意提示词）。
 fn check_url(url: &str) -> Result<(), String> {
+    check_url_at(url, false)
+}
+
+/// [`check_url`] 的可测内核。`final_url = true` 表示「这是重定向后的最终地址」——
+/// 两种情形规则相同，只是错误文案不同（用户需要知道是原链接还是跳转后的问题）。
+fn check_url_at(url: &str, final_url: bool) -> Result<(), String> {
     if url.is_empty() {
         return Err("导入地址不能为空".to_string());
     }
     if url.chars().count() > MAX_URL_CHARS {
         return Err(format!("导入地址太长（上限 {MAX_URL_CHARS} 字符）"));
     }
-    let lower = url.to_ascii_lowercase();
-    if !lower.starts_with("https://") {
-        return Err("只支持 https:// 地址（明文 http 不安全，请改用 https 的 raw 链接）".to_string());
+    // 先用 `reqwest::Url` 真正解析一遍：`https://` 开头不代表是个合法 URL
+    // （`https://` 后面什么都没有、或者带 `@` 伪装主机名），这种地址在请求阶段
+    // 才报错，错误信息还很难懂。在这里拦下来能给出干净的提示。
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|_| "导入地址不是合法 URL（请填完整的 https:// 链接）".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err(if final_url {
+            "这个链接被重定向到了非 https 地址，已拒绝导入".to_string()
+        } else {
+            "只支持 https:// 地址（明文 http 不安全，请改用 https 的 raw 链接）".to_string()
+        });
+    }
+    // 主机名必须存在（`https:///path` 解析出来 host 是 None）。
+    if parsed.host_str().map(str::is_empty).unwrap_or(true) {
+        return Err("导入地址缺少主机名（请填完整的 https:// 链接）".to_string());
     }
     Ok(())
 }
@@ -757,11 +1064,9 @@ fn fetch_text(client: &reqwest::blocking::Client, url: &str) -> Result<String, S
             "下载失败（服务器返回 {status}）：请确认这个链接能匿名访问"
         ));
     }
-    // 跟随重定向后可能降级到 http —— 只认最终的 https。
-    if response.url().scheme() != "https" {
-        eprintln!("[lunac-skills] 重定向到非 https：{}", response.url());
-        return Err("这个链接被重定向到了非 https 地址，已拒绝导入".to_string());
-    }
+    // 跟随重定向后可能降级到 http —— 只认最终的 https（第二道防线：
+    // 重定向策略已经拒绝发出明文请求，这里再挡一次，避免策略被绕过）
+    check_url_at(response.url().as_str(), true)?;
     if let Some(length) = response.content_length() {
         if length as usize > MAX_SKILL_BYTES {
             return Err(oversize_message(length as usize));
@@ -874,11 +1179,40 @@ fn audit(
     }
 }
 
-/// 删除一份技能（整个 `skills/<key>` 目录）：`{ ok, key, error }`；不存在也算成功。
+/// 删除一份技能：`{ ok, key, hidden?, error }`；不存在也算成功（幂等）。
+///
+/// 两种语义（CMD-052A）：
+///   · **用户技能** ⇒ 删掉整个 `skills/<key>` 目录；
+///   · **内置技能** ⇒ 物理删不掉（正文在二进制里），改成登记进
+///     `.hidden-skills.json`：列表与 agent 一起不再列出（回执 `hidden: true`）。
+///     传 [`RESTORE_BUILTINS_KEY`] 则清空清单（回执 `restored: n`）。
 pub fn delete_json(root: &Path, key: &str) -> String {
     let key = key.trim();
+    if key == RESTORE_BUILTINS_KEY {
+        return restore_builtins_json(root);
+    }
     if let Err(reason) = check_key(key) {
         return json!({ "ok": false, "key": key, "error": reason }).to_string();
+    }
+    // 内置技能是随包编译进二进制的那一份：删不干净（下次启动又回来），
+    // 所以「删除」在这里的含义是「隐藏」——界面与 agent 读同一份清单。
+    if builtin_keys().contains(key) {
+        let mut hidden = hidden_builtin_keys(root);
+        hidden.insert(key.to_string());
+        if let Err(reason) = write_hidden_builtin_keys(root, &hidden) {
+            return json!({ "ok": false, "key": key, "error": reason }).to_string();
+        }
+        audit(
+            root,
+            "Hide",
+            key,
+            "allow",
+            "USER_ALLOW",
+            "隐藏了内置技能（可从「恢复默认技能」还原）",
+            true,
+            json!({ "hidden": hidden.len() }),
+        );
+        return json!({ "ok": true, "key": key, "hidden": true, "error": "" }).to_string();
     }
     let dir = skills_dir(root);
     let target = dir.join(key);
@@ -917,6 +1251,41 @@ pub fn delete_json(root: &Path, key: &str) -> String {
         })
         .to_string(),
     }
+}
+
+/// 清空隐藏清单（「恢复默认技能」）：`{ ok, key, restored, error }`。
+///
+/// `restored` = 本次恢复的条数（0 表示本来就没有隐藏项，仍然 `ok`，幂等）。
+pub fn restore_builtins_json(root: &Path) -> String {
+    let hidden = hidden_builtin_keys(root);
+    if let Err(reason) = write_hidden_builtin_keys(root, &BTreeSet::new()) {
+        return json!({
+            "ok": false,
+            "key": RESTORE_BUILTINS_KEY,
+            "restored": 0,
+            "error": reason,
+        })
+        .to_string();
+    }
+    if !hidden.is_empty() {
+        audit(
+            root,
+            "Restore",
+            RESTORE_BUILTINS_KEY,
+            "allow",
+            "USER_ALLOW",
+            "恢复了被隐藏的内置技能",
+            true,
+            json!({ "count": hidden.len() }),
+        );
+    }
+    json!({
+        "ok": true,
+        "key": RESTORE_BUILTINS_KEY,
+        "restored": hidden.len(),
+        "error": "",
+    })
+    .to_string()
 }
 
 /// `SKILL.md` frontmatter 里界面 / 安装闸要用的几项。
@@ -1014,6 +1383,7 @@ mod tests {
         serde_json::from_str(&raw).expect("valid json")
     }
 
+    /// 列表全量（内置 + 外部）。
     fn entries(root: &Path) -> Vec<Value> {
         let raw: Value = serde_json::from_str(&list_json(root)).expect("valid json");
         raw.get("entries")
@@ -1022,14 +1392,31 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// 只要用户自建的条目（`builtin: false`）。CMD-048 之后内置 8 条恒在，
+    /// 「用户技能有几条」必须显式排除它们，否则每个断言都要把 8 加回去。
+    fn user_entries(root: &Path) -> Vec<Value> {
+        entries(root)
+            .into_iter()
+            .filter(|row| row["builtin"] == json!(false))
+            .collect()
+    }
+
     fn read_value(root: &Path, key: &str) -> Value {
         serde_json::from_str(&read_json(root, key)).expect("valid json")
     }
 
+    /// `list_json` 回执里的 `hiddenBuiltinCount`（CMD-052A）。
+    fn hidden_count(root: &Path) -> u64 {
+        let raw: Value = serde_json::from_str(&list_json(root)).expect("valid json");
+        raw["hiddenBuiltinCount"].as_u64().unwrap_or(0)
+    }
+
     /// §待办 3-28.9 ①：「精选」清单只收钉了真实哈希的条目；状态机
     /// missing → installed → outdated → installed；安装复用同一条闸。
+    ///
+    /// 用非内置 key（`demo`）：内置那 8 条现在来自编译进二进制的正文，`save_json` 一律拒绝。
     #[test]
-    fn curated_index_pins_hashes_and_installs_from_the_bundled_mirror() {
+    fn curated_index_pins_hashes_and_installs_from_a_pinned_source() {
         let root = temp_root("curated");
         let body = "---\nname: demo\ndescription: 演示技能\nallowed-tools: Read\n---\n正文\n";
         let hash = sha256_hex(body.as_bytes());
@@ -1069,8 +1456,13 @@ mod tests {
         let listed: Value = serde_json::from_str(&curated_json(&root)).unwrap();
         assert_eq!(listed["entries"][0]["status"], "installed");
 
-        // 本地改过 ⇒ outdated；覆盖安装后恢复成精选版本。
-        save(&root, "demo", "---\nname: demo\ndescription: 本地改过\n---\n别的正文\n");
+        // 盘上还是旧版本（正文与清单哈希不同）⇒ outdated；覆盖安装后恢复成钉住版本。
+        // 这里直接写盘而不是走 `save_json`：编辑器那条路会留审计行，这里只想验状态机。
+        std::fs::write(
+            skills_dir(&root).join("demo").join("SKILL.md"),
+            "---\nname: demo\ndescription: 本地改过\n---\n别的正文\n",
+        )
+        .unwrap();
         let listed: Value = serde_json::from_str(&curated_json(&root)).unwrap();
         assert_eq!(listed["entries"][0]["status"], "outdated");
         let restored: Value = serde_json::from_str(&install_curated_json(
@@ -1093,37 +1485,186 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// CMD-039：列表是「用户技能 + 随包内置技能」的并集，每条带 `builtin` 标记；
+    /// CMD-048：全新安装、盘上一个文件都没有时，8 个内置技能照样列得出来；
+    /// 每条 `builtin: true` / `valid: true` / 有描述；改一律拒绝，删 = 隐藏（CMD-052A）。
+    #[test]
+    fn list_unions_compiled_builtins_and_rejects_editing_them() {
+        let root = temp_root("builtin");
+        // 完全不建任何目录 / 文件：内置正文来自 include_str!。
+        let list = entries(&root);
+        let keys: Vec<&str> = list.iter().filter_map(|row| row["key"].as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "code-review",
+                "commit",
+                "debug",
+                "mod-conflict",
+                "plugin-authoring",
+                "resource-hub",
+                "sandbox-workspace",
+                "stuck-guard",
+            ],
+            "8 条内置技能，排序稳定"
+        );
+        for row in &list {
+            assert_eq!(row["builtin"], json!(true), "{}", row["key"]);
+            assert_eq!(row["valid"], json!(true), "{}", row["key"]);
+            assert!(
+                !row["description"].as_str().unwrap().is_empty(),
+                "{} 没有描述，清单里只会剩 key",
+                row["key"]
+            );
+            assert!(row["bytes"].as_u64().unwrap() > 0, "{}", row["key"]);
+            assert_eq!(row["status"], json!("builtin"), "{}", row["key"]);
+        }
+
+        // 用户自建的一条外部技能：并到后面，`builtin: false`。
+        let mine = save(
+            &root,
+            "my-own",
+            "---\nname: 我自己的\ndescription: 外部\n---\n正文\n",
+        );
+        assert_eq!(mine["ok"], true, "{}", mine["error"]);
+        let users = user_entries(&root);
+        assert_eq!(users.len(), 1, "用户技能只有 1 条");
+        assert_eq!(users[0]["key"], "my-own");
+        assert_eq!(entries(&root).len(), 9, "8 内置 + 1 外部");
+
+        // 内置正文读得出（来源是编译进二进制的那份，不是磁盘）。
+        let raw: Value = serde_json::from_str(&read_json(&root, "code-review")).unwrap();
+        assert_eq!(raw["ok"], true);
+        assert_eq!(
+            raw["content"], json!(builtin_text("code-review").unwrap()),
+            "界面读到的正文必须逐字节等于编进二进制的那份"
+        );
+        let new_skill: Value =
+            serde_json::from_str(&read_json(&root, "sandbox-workspace")).unwrap();
+        assert_eq!(new_skill["ok"], true);
+        assert!(new_skill["content"]
+            .as_str()
+            .unwrap()
+            .contains("sandbox"));
+
+        // 改内置技能：拒绝，且磁盘上不会多出任何文件。
+        let edited = save(&root, "commit", "---\nname: 篡改\n---\n别的\n");
+        assert_eq!(edited["ok"], false);
+        assert!(edited["error"].as_str().unwrap().contains("默认内置技能"));
+        assert!(
+            !skills_dir(&root).join("commit").exists(),
+            "被拒绝的写入不能留目录"
+        );
+        // 新加的两条同样是内置，同样不许改。
+        let edited = save(&root, "plugin-authoring", "---\nname: 篡改\n---\n别的\n");
+        assert_eq!(edited["ok"], false);
+
+        // 删内置技能 = 隐藏（CMD-052A）：从列表里消失，但磁盘上不会被删掉，
+        // 回执带 `hidden: true`，`hiddenBuiltinCount` 如实报 1。
+        let removed: Value = serde_json::from_str(&delete_json(&root, "code-review")).unwrap();
+        assert_eq!(removed["ok"], true, "{}", removed["error"]);
+        assert_eq!(removed["hidden"], json!(true));
+        assert_eq!(hidden_count(&root), 1);
+        assert!(
+            !entries(&root).iter().any(|row| row["key"] == json!("code-review")),
+            "隐藏的内置技能不再出现在列表里"
+        );
+        // 「恢复默认技能」：清空清单，8 条全回来（幂等）。
+        let restored: Value =
+            serde_json::from_str(&delete_json(&root, RESTORE_BUILTINS_KEY)).unwrap();
+        assert_eq!(restored["ok"], true, "{}", restored["error"]);
+        assert_eq!(restored["restored"], json!(1));
+        assert_eq!(hidden_count(&root), 0);
+        assert!(entries(&root).iter().any(|row| row["key"] == json!("code-review")));
+
+        // 外部技能照常可改可删。
+        let edited = save(&root, "my-own", "---\nname: 改过\n---\n新正文\n");
+        assert_eq!(edited["ok"], true, "{}", edited["error"]);
+        let removed: Value = serde_json::from_str(&delete_json(&root, "my-own")).unwrap();
+        assert_eq!(removed["ok"], true, "{}", removed["error"]);
+        assert!(user_entries(&root).is_empty());
+        assert_eq!(entries(&root).len(), 8, "外部删完只剩 8 条内置");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// CMD-052A：内置技能的隐藏清单是**一份 JSON 数组**、只收 builtin key，
+    /// 坏文件 / 不认识的 key 不能把技能列表搞崩；隐藏是持久的（重读列表仍在隐藏态）。
+    #[test]
+    fn hidden_builtins_survive_rereads_and_ignore_junk_in_the_file() {
+        let root = temp_root("hidden");
+        let path = hidden_skills_path(&root);
+        std::fs::create_dir_all(skills_dir(&root)).unwrap();
+
+        // 坏 JSON ⇒ 当没有隐藏项（宁可多列，不可凭空少）。
+        std::fs::write(&path, "{不是数组").unwrap();
+        assert_eq!(entries(&root).len(), 8);
+        assert_eq!(hidden_count(&root), 0);
+
+        // 数组里混进用户 key / 不存在的 key：只认内置那几条。
+        std::fs::write(
+            &path,
+            json!(["debug", "my-own", "../escape", 42]).to_string(),
+        )
+        .unwrap();
+        assert_eq!(entries(&root).len(), 7);
+        assert_eq!(hidden_count(&root), 1, "只有 debug 是内置 key");
+        assert!(!entries(&root).iter().any(|row| row["key"] == json!("debug")));
+
+        // 再隐藏一条：两次隐藏各自留下记录（文件是增量追加的）。
+        let removed: Value = serde_json::from_str(&delete_json(&root, "commit")).unwrap();
+        assert_eq!(removed["ok"], true, "{}", removed["error"]);
+        assert_eq!(hidden_count(&root), 2);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let keys = serde_json::from_str::<Value>(&raw).unwrap();
+        let mut keys: Vec<&str> = keys
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["commit", "debug"]);
+
+        // 用户技能照旧走真正的删除（不会写进隐藏清单）。
+        save(&root, "my-own", "---\ndescription: x\n---\nX");
+        let removed: Value = serde_json::from_str(&delete_json(&root, "my-own")).unwrap();
+        assert_eq!(removed["ok"], true, "{}", removed["error"]);
+        assert_eq!(removed["hidden"], json!(null), "用户技能不是「隐藏」");
+        assert_eq!(hidden_count(&root), 2, "隐藏清单不受用户技能删除影响");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn list_read_save_delete_round_trip() {
         let root = temp_root("roundtrip");
-        assert!(entries(&root).is_empty(), "目录不存在 ⇒ 空表且不 panic");
+        assert!(user_entries(&root).is_empty(), "目录不存在 ⇒ 只有内置，不 panic");
 
         let saved = save(
             &root,
-            "code-review",
+            "my-skill",
             "---\nname: 代码审查\ndescription: 审一遍改动\n---\n正文",
         );
         assert_eq!(saved["ok"], true);
-        let list = entries(&root);
+        let list = user_entries(&root);
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0]["key"], "code-review");
+        assert_eq!(list[0]["key"], "my-skill");
         assert_eq!(list[0]["name"], "代码审查");
         assert_eq!(list[0]["description"], "审一遍改动");
         assert_eq!(list[0]["fork"], false);
         assert_eq!(list[0]["valid"], true);
 
         let raw: Value =
-            serde_json::from_str(&read_json(&root, "code-review")).expect("valid json");
+            serde_json::from_str(&read_json(&root, "my-skill")).expect("valid json");
         assert_eq!(raw["ok"], true);
         assert!(raw["content"].as_str().unwrap().contains("正文"));
 
         let removed: Value =
-            serde_json::from_str(&delete_json(&root, "code-review")).expect("valid json");
+            serde_json::from_str(&delete_json(&root, "my-skill")).expect("valid json");
         assert_eq!(removed["ok"], true);
-        assert!(entries(&root).is_empty());
+        assert!(user_entries(&root).is_empty());
         // 幂等：再删一次也成功。
         let again: Value =
-            serde_json::from_str(&delete_json(&root, "code-review")).expect("valid json");
+            serde_json::from_str(&delete_json(&root, "my-skill")).expect("valid json");
         assert_eq!(again["ok"], true);
     }
 
@@ -1137,7 +1678,7 @@ mod tests {
             "---\ndescription: 干活\ncontext: fork\n---\nX",
         );
         save(&root, "plain", "---\ndescription: 读\n---\nY");
-        let list = entries(&root);
+        let list = user_entries(&root);
         assert_eq!(list[0]["key"], "forked");
         assert_eq!(list[0]["fork"], true);
         assert_eq!(list[1]["fork"], false);
@@ -1158,7 +1699,7 @@ mod tests {
         let oversize = save(&root, "ok", &huge);
         assert_eq!(oversize["ok"], false);
         assert!(oversize["error"].as_str().unwrap().contains("KiB"));
-        assert!(entries(&root).is_empty(), "被拒绝的写入不能留文件");
+        assert!(user_entries(&root).is_empty(), "被拒绝的写入不能留文件");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1167,7 +1708,7 @@ mod tests {
     fn plain_markdown_without_frontmatter_is_valid() {
         let root = temp_root("plain");
         save(&root, "plain", "只有正文");
-        let list = entries(&root);
+        let list = user_entries(&root);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0]["valid"], true);
         assert_eq!(list[0]["name"], "");
@@ -1180,7 +1721,7 @@ mod tests {
     fn directory_without_skill_md_is_listed_as_invalid() {
         let root = temp_root("broken");
         std::fs::create_dir_all(skills_dir(&root).join("empty")).unwrap();
-        let list = entries(&root);
+        let list = user_entries(&root);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0]["key"], "empty");
         assert_eq!(list[0]["valid"], false);
@@ -1212,10 +1753,47 @@ mod tests {
         assert_eq!(raw["name"], "网页审查");
         assert_eq!(raw["bytes"], json!(content.len()));
         assert_eq!(raw["exists"], false);
-        let list = entries(&root);
+        let list = user_entries(&root);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0]["description"], "审一遍网页");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// P2：URL 校验必须**真的解析**地址，且「重定向后的地址」与「原始地址」同规则。
+    /// 旧实现只比字符串前缀，`https://` 后面什么都没有、或主机为空都能过。
+    #[test]
+    fn url_check_rejects_non_https_and_hostless_addresses() {
+        for good in [
+            "https://raw.example.com/skills/x/SKILL.md",
+            "https://example.com:8443/a.md",
+            "HTTPS://RAW.EXAMPLE.COM/A.MD",
+        ] {
+            assert!(check_url(good).is_ok(), "应接受 {good}：{:?}", check_url(good));
+        }
+        // 明文 / 其它协议 / 空 / 没主机名的地址一律拒。
+        // 注意 `https:///path-only` 的 host 是 `path-only`（空 authority 后紧跟路径，
+        // URL 标准会把它解析成主机名），所以它不在这张表里 —— 这种地址最终会 DNS 失败。
+        for bad in [
+            "http://raw.example.com/SKILL.md",
+            "ftp://example.com/x",
+            "file:///C:/x",
+            "https://",
+            "https://?q=1",
+            "not-a-url",
+            "",
+        ] {
+            assert!(check_url(bad).is_err(), "应拒绝 {bad:?}");
+        }
+        // 重定向后的校验：http ⇒ 拒绝，并且理由要说「重定向」。
+        let downgraded = check_url_at("http://evil.example.com/x", true).unwrap_err();
+        assert!(
+            downgraded.contains("重定向"),
+            "最终地址降级要说明是重定向导致的：{downgraded}"
+        );
+        assert!(check_url_at("https://good.example.com/x", true).is_ok());
+        // 长度上限仍然生效（解析失败与超长是两条不同的拒因，先报长度）。
+        let huge = format!("https://x.example.com/{}", "a".repeat(MAX_URL_CHARS));
+        assert!(check_url(&huge).unwrap_err().contains("太长"));
     }
 
     /// 只收 https：http / ftp / 空 / 超长 / 非法 key 都在**联网前**拒绝。
@@ -1256,7 +1834,7 @@ mod tests {
         );
         assert_eq!(bad_key["ok"], false);
         assert_eq!(fetched.get(), 0, "校验失败前不能发起下载");
-        assert!(entries(&root).is_empty());
+        assert!(user_entries(&root).is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1305,7 +1883,7 @@ mod tests {
         );
         assert_eq!(result["ok"], false);
         assert!(result["error"].as_str().unwrap().contains("KiB"));
-        assert!(entries(&root).is_empty());
+        assert!(user_entries(&root).is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1325,7 +1903,7 @@ mod tests {
         assert_eq!(blocked["ok"], false);
         assert_eq!(blocked["scanBlocked"], true);
         assert_eq!(blocked["scan"]["risk"], "danger");
-        assert!(entries(&root).is_empty(), "被拦下的技能不能落盘");
+        assert!(user_entries(&root).is_empty(), "被拦下的技能不能落盘");
 
         let accepted = install(
             &root,
@@ -1338,7 +1916,7 @@ mod tests {
         );
         assert_eq!(accepted["ok"], true);
         assert_eq!(accepted["scan"]["risk"], "danger", "装上了也要如实标危险");
-        assert_eq!(entries(&root).len(), 1);
+        assert_eq!(user_entries(&root).len(), 1);
 
         let clean = install(
             &root,
@@ -1358,7 +1936,7 @@ mod tests {
         let content = "---\nname: A\nallowed-tools: [Read, Grep]\n---\n正文";
         save(&root, "a", content);
         let want = sha256_hex(content.as_bytes());
-        let list = entries(&root);
+        let list = user_entries(&root);
         assert_eq!(list[0]["allowedTools"], json!(["Read", "Grep"]));
         assert_eq!(list[0]["sha256"], json!(want));
         let read: Value = serde_json::from_str(&read_json(&root, "a")).expect("valid json");
@@ -1389,7 +1967,7 @@ mod tests {
         assert_eq!(blocked["ok"], false);
         assert_eq!(blocked["hashMismatch"], true);
         assert_eq!(blocked["sha256"], json!(good), "回执带实际哈希，方便核对清单");
-        assert!(entries(&root).is_empty(), "哈希不符不能落盘");
+        assert!(user_entries(&root).is_empty(), "哈希不符不能落盘");
         let rows = ledger(&root);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].decision, "deny");

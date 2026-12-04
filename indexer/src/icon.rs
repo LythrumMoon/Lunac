@@ -31,6 +31,8 @@ mod windows_impl {
     const ICON_SIZE: i32 = 32;
 
     #[repr(C)]
+    // 字段名与 win32 结构体逐字对齐（SHGetFileInfoW 按这个布局写内存），改名只会制造偏差。
+    #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
     struct SHFILEINFOW {
         hIcon: isize,
         iIcon: i32,
@@ -40,6 +42,7 @@ mod windows_impl {
     }
 
     #[repr(C)]
+    #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
     struct BITMAPINFOHEADER {
         biSize: u32,
         biWidth: i32,
@@ -55,6 +58,7 @@ mod windows_impl {
     }
 
     #[repr(C)]
+    #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
     struct ICONINFO {
         fIcon: i32,
         xHotspot: u32,
@@ -211,8 +215,8 @@ mod windows_impl {
         DrawIconEx(mem_dc, 0, 0, hicon, ICON_SIZE, ICON_SIZE, 0, 0, 0x0003);
 
         let byte_count = (ICON_SIZE * ICON_SIZE * 4) as usize;
-        let mut pixels: Vec<u8> = Vec::with_capacity(byte_count);
-        pixels.set_len(byte_count);
+        // 直接按 DIB 位拷贝出来的缓冲区，随后立刻整块覆盖，零值初化不额外开销。
+        let mut pixels: Vec<u8> = vec![0u8; byte_count];
         std::ptr::copy_nonoverlapping(pv_bits, pixels.as_mut_ptr(), byte_count);
 
         // Windows DIB 是 BGRA；PNG 要 RGBA。

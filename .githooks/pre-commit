@@ -1,0 +1,104 @@
+#!/usr/bin/env sh
+# .githooks/pre-commit -- fast local gate before a commit lands.
+#
+# Install (once per clone):
+#   git config core.hooksPath .githooks
+#
+# What it blocks (cheap checks only -- the slow full gate is scripts/verify-v2.ps1):
+#   1. staged edits under the frozen v1 Tauri tree `app/`  (override: LUNAC_ALLOW_V1=1)
+#   2. duplicate UTF-8 BOM on staged .ps1 / .nsi
+#   3. `Isolate.run(` in staged app-flutter/lib/search/*.dart
+#      (UI code must go through app-flutter/lib/platform/isolate_jobs.dart)
+#   4. `flutter analyze` over the staged .dart files of app-flutter/
+#
+# POSIX sh: no bashisms, no arrays, no <<< herestrings, no $'..' quoting.
+
+set -u
+
+ALLOW_V1="${LUNAC_ALLOW_V1:-0}"
+REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || {
+    echo "pre-commit: not inside a git work tree" >&2
+    exit 1
+}
+cd "$REPO_ROOT" || exit 1
+
+STATUS=0
+
+fail() {
+    echo "pre-commit: $1" >&2
+    STATUS=1
+}
+
+# Staged paths only: added / copied / modified / renamed (name-only, NUL safe enough
+# for our ASCII-heavy tree; filter through `cd` to normalise backslashes).
+STAGED=$(git diff --cached --name-only --diff-filter=ACMR)
+if [ -z "$STAGED" ]; then
+    exit 0
+fi
+
+# ---------------------------------------------------------------- 1. frozen v1 app/
+if [ "$ALLOW_V1" != "1" ]; then
+    V1_HITS=$(printf '%s\n' "$STAGED" | grep -E '^app/' || true)
+    if [ -n "$V1_HITS" ]; then
+        echo "pre-commit: staged changes under the frozen v1 tree app/ :" >&2
+        printf '  %s\n' $V1_HITS >&2
+        echo "pre-commit: v1 (Tauri) is frozen -- commit the v2 change instead," >&2
+        echo "pre-commit: or re-run with LUNAC_ALLOW_V1=1 if this is intentional." >&2
+        STATUS=1
+    fi
+fi
+
+# --------------------------------------------- 2./3. byte-level and source guards
+for path in $STAGED; do
+    case "$path" in
+        *.ps1|*.nsi)
+            # Read the staged blob (not the worktree copy) and look at the first 6 bytes.
+            HEAD_BYTES=$(git show ":$path" 2>/dev/null | od -An -tx1 -N6 | tr -d ' \n')
+            case "$HEAD_BYTES" in
+                efbbbfefbbbf*)
+                    fail "$path has a duplicate UTF-8 BOM (EF BB BF EF BB BF)"
+                    ;;
+            esac
+            ;;
+    esac
+
+    case "$path" in
+        app-flutter/lib/search/*.dart|app-flutter/lib/search/*/*.dart)
+            if git show ":$path" 2>/dev/null | grep -q 'Isolate\.run('; then
+                fail "$path calls Isolate.run( -- route it through platform/isolate_jobs.dart"
+            fi
+            ;;
+    esac
+done
+
+# ------------------------------------------------------------ 4. flutter analyze
+# Paths are re-based on app-flutter/ because flutter analyze runs from there.
+# A staged path may be missing from the worktree (staged add + local delete); analyze
+# reads disk, so those are dropped instead of failing spuriously.
+DART_FILES=""
+for path in $STAGED; do
+    case "$path" in
+        app-flutter/*.dart)
+            rel=${path#app-flutter/}
+            if [ -f "app-flutter/$rel" ]; then
+                DART_FILES="$DART_FILES $rel"
+            fi
+            ;;
+    esac
+done
+if [ -n "$DART_FILES" ]; then
+    if command -v flutter >/dev/null 2>&1; then
+        # Analyze only the changed files: a full-project analyze belongs in verify-v2.ps1.
+        # shellcheck disable=SC2086
+        if ! ( cd app-flutter && flutter analyze $DART_FILES ); then
+            fail "flutter analyze reported problems in the staged .dart files"
+        fi
+    else
+        echo "pre-commit: flutter not on PATH -- skipping analyze (run scripts/verify-v2.ps1)" >&2
+    fi
+fi
+
+if [ "$STATUS" -ne 0 ]; then
+    echo "pre-commit: blocked (fix the items above, or use git commit --no-verify)" >&2
+fi
+exit "$STATUS"

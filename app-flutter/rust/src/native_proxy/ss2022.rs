@@ -323,6 +323,16 @@ impl Ss2022Tunnel {
                 }
                 let salt_start = 9;
                 let salt_end = salt_start + self.cipher.key_len();
+                // **校验服务端时间戳**（P1，SIP022 §3.3）：响应头里的 8 字节时间戳必须
+                // 与本地时钟相差 ≤ 30 秒。不校验就等于放弃了「旧录制包重放」这一层
+                // 防护 —— 时间戳字段读出来却不用，只看了类型与 salt。
+                let timestamp = u64::from_be_bytes(plain[1..9].try_into().expect("8 字节时间戳"));
+                if now_secs().abs_diff(timestamp) > TIMESTAMP_SKEW {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "SS-2022 响应头时间戳偏差超过 30 秒（按重放处理）",
+                    ));
+                }
                 if plain[salt_start..salt_end] != self.request_salt[..] {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -687,9 +697,9 @@ impl UdpClient {
 
         let client_sid = self.client_sid;
         let session = self.session_for(sid)?;
-        if !session.window.check(packet_id) {
-            return Ok(None); // 重放 / 超窗口
-        }
+        // **先解密、验时间戳，再动重放窗口**（P1）：旧实现先 `window.check(packet_id)`
+        // 把窗口推上去，然后 `open_nonce` 才解密 —— 一个伪造的包就能把窗口顶掉，
+        // 让随后真正合法的包被判重放。顺序必须是「验 → 收」。
         let plain = session.key.open_nonce(&nonce, &packet[16..])?;
         if plain.len() < 1 + 8 + 8 + 2 + 1 + 2 {
             return Err("SS-2022 UDP 主头太短".to_string());
@@ -703,6 +713,10 @@ impl UdpClient {
         }
         if plain[9..17] != client_sid {
             return Err("SS-2022 UDP 响应里的客户端会话 ID 不匹配".to_string());
+        }
+        // 到这里才算「认证通过的包」，此时才占用重放窗口。
+        if !session.window.check(packet_id) {
+            return Ok(None); // 重放 / 超窗口
         }
         let padding = u16::from_be_bytes([plain[17], plain[18]]) as usize;
         let mut offset = 19 + padding;
@@ -731,7 +745,19 @@ impl UdpClient {
         if fresh {
             return Err("SS-2022 UDP 服务端在 60 秒内换了会话 ID（按 §3.2.4 拒绝）".to_string());
         }
-        let key = Key::new(self.cipher, &session_key(&self.psk, &sid))?;
+        self.install_session(sid);
+        Ok(&mut self.servers[0])
+    }
+
+    /// 接受一条新的服务端会话（**先建好密钥再插入**）。
+    ///
+    /// `Key::new` 失败（cipher 不被支持）时旧实现什么都不做就返回错误 —— 表面没问题，
+    /// 但调用方若在「已判定为全新会话」之后才失败，表里就留下一条半成品。这里把
+    /// 「构造 → 插入」放在同一个原子步骤里，失败则表完全不变。
+    fn install_session(&mut self, sid: [u8; 8]) {
+        let Ok(key) = Key::new(self.cipher, &session_key(&self.psk, &sid)) else {
+            return;
+        };
         self.servers.insert(
             0,
             ServerSession {
@@ -742,7 +768,6 @@ impl UdpClient {
             },
         );
         self.servers.truncate(2);
-        Ok(&mut self.servers[0])
     }
 }
 
@@ -803,6 +828,8 @@ mod tests {
     use std::thread;
 
     /// 服务端测试桩：按 SIP022 §3.2 拼一个服务端数据报。
+    // 这是照协议字段逐项拼包，入参与线上顺序一一对应。
+    #[allow(clippy::too_many_arguments)]
     fn server_reply(
         psk: &[u8],
         server_sid: [u8; 8],
@@ -918,11 +945,11 @@ mod tests {
             53,
             b"x",
         );
-        let error = client.open(&stale).err().expect("过期时间戳必须拒绝");
+        let error = client.open(&stale).expect_err("过期时间戳必须拒绝");
         assert!(error.contains("时间戳"), "{error}");
 
         let foreign = server_reply(&psk, [1u8; 8], 1, [9u8; 8], now_secs(), "1.1.1.1", 53, b"x");
-        let error = client.open(&foreign).err().expect("别的会话的包必须拒绝");
+        let error = client.open(&foreign).expect_err("别的会话的包必须拒绝");
         assert!(error.contains("会话 ID"), "{error}");
 
         // 先接受一个正常会话，紧接着换一个服务端会话 ID ⇒ 按 §3.2.4 拒绝。
@@ -947,16 +974,15 @@ mod tests {
             53,
             b"y",
         );
-        let error = client.open(&switched).err().expect("60 秒内换会话必须拒绝");
+        let error = client.open(&switched).expect_err("60 秒内换会话必须拒绝");
         assert!(error.contains("60 秒"), "{error}");
     }
 
     #[test]
     fn udp_rejects_chacha_methods_with_a_reason() {
         let psk32 = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
-        let error = UdpClient::new("2022-blake3-chacha20-poly1305", &psk32)
-            .err()
-            .expect("chacha 的 UDP 没有独立头定义");
+        let error = UdpClient::new("2022-blake3-chacha20-poly1305", &psk32).map(|_| ())
+            .expect_err("chacha 的 UDP 没有独立头定义");
         assert!(error.contains("chacha"), "{error}");
     }
 
@@ -994,18 +1020,17 @@ mod tests {
         // 无 padding 的写法也接受。
         assert_eq!(decode_psk("AAAAAAAAAAAAAAAAAAAAAA", 16).unwrap().len(), 16);
         // 长度不对要明确指出。
-        let error = decode_psk("AAAAAAAAAAAAAAAAAAAAAA==", 32).err().unwrap();
+        let error = decode_psk("AAAAAAAAAAAAAAAAAAAAAA==", 32).expect_err("必须失败");
         assert!(error.contains("长度不对"), "{error}");
         // 多用户写法在「单用户入口」明确拒绝（UDP 还没做 identity header）。
         let multi = "AAAAAAAAAAAAAAAAAAAAAA==:AAAAAAAAAAAAAAAAAAAAAA==";
-        let error = decode_psk(multi, 16).err().unwrap();
+        let error = decode_psk(multi, 16).expect_err("必须失败");
         assert!(error.contains("多用户"), "{error}");
         // 多用户本身能解码（TCP 走 decode_psks）。
         assert_eq!(decode_psks(multi, 16).unwrap().len(), 2);
         // 某一段坏了要指出是哪一段。
         let error = decode_psks("AAAAAAAAAAAAAAAAAAAAAA==:bbb", 16)
-            .err()
-            .unwrap();
+            .expect_err("必须失败");
         assert!(error.contains("第 2 段"), "{error}");
         // 非 base64。
         assert!(decode_psk("不是 base64", 16).is_err());
@@ -1262,9 +1287,8 @@ mod tests {
         use base64::Engine as _;
         let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
         let password = format!("{}:{}", encode(&[1u8; 16]), encode(&[2u8; 16]));
-        let error = UdpClient::new("2022-blake3-aes-128-gcm", &password)
-            .err()
-            .expect("多用户 UDP 必须报错");
+        let error = UdpClient::new("2022-blake3-aes-128-gcm", &password).map(|_| ())
+            .expect_err("多用户 UDP 必须报错");
         assert!(error.contains("UDP"), "{error}");
     }
 }

@@ -34,6 +34,11 @@ use serde_json::{json, Value};
 /// 单条工具输出的**内联预算**（字符）：超过就把全文落盘、只内联「头 + 尾 + 路径」。
 /// 旧实现是硬截断，超出部分对模型永久消失 —— 见 `apply_budget`。
 const SPILL_THRESHOLD: usize = 12_000;
+/// `Read` 单条结果的**内联预算**（字符）：与 CMD-084 的 800 行默认窗口对齐。
+/// 读大文件 400–800 行约 2–3 万字符，沿用 12k 会在 ~220 行处就落盘截断，模型只能再发
+/// 一次带 `offset` 的 Read（白烧一轮）。**只有 `Read` 用这个数**，其它工具仍是
+/// `SPILL_THRESHOLD`。
+const READ_SPILL_THRESHOLD: usize = 32_000;
 /// 预览保留的头部字符数
 const INLINE_HEAD_CHARS: usize = 8_000;
 /// 预览保留的尾部字符数（构建/报错的结论通常压在末尾，尾部比中部值钱）
@@ -45,6 +50,12 @@ const KEEP_DAYS: u64 = 7;
 const MAX_SPILL_BYTES: usize = 1_500_000;
 /// Read 一次最多返回的行数
 const MAX_READ_LINES: usize = 2000;
+/// Read **省略 `limit` 时**的默认窗口（CMD-084 P1-3）。
+///
+/// 200–400 行的小切片会让一个 ~1,200 行的中等文件要读 3–6 次；800 行能把常见的
+/// 「整份中等文件」压到 1–2 次读取。`limit` 显式给值时仍以 `MAX_READ_LINES` 为上限，
+/// 原有的逐行裁剪（`MAX_LINE_CHARS`）与字节门槛一并保留。
+const READ_DEFAULT_LINES: usize = 800;
 /// Glob / Grep 的结果条数上限
 const MAX_ENTRIES: usize = 200;
 /// 文本文件大小上限（超过视为二进制/不适合阅读）
@@ -54,6 +65,29 @@ const MAX_PIPE_BYTES: usize = 512 * 1024;
 /// Cmd 默认/最大超时（毫秒）
 const CMD_TIMEOUT_MS: u64 = 120_000;
 const CMD_MAX_TIMEOUT_MS: u64 = 600_000;
+
+/// **绝不传给 shell / 沙箱子进程**的宿主私有环境变量（CMD-068）。
+///
+/// `lunac.exe` 把它们注入 `agent.exe`（AI 配置路径、宿主 token、搜索 key、模型端点），
+/// 子代理（同样是 `agent.exe`）**合法地**需要它们，但 `Cmd` / `PowerShell` / `SandboxExec`
+/// 起的是用户的命令 —— 它们一旦继承 `LUNAC_AI_CONFIG`，随便一个旧测试二进制或脚本就能
+/// 改写用户**真实**的 `config/ai.json`（症状：退出对话后配置里冒出一个 `sk-new`）。
+/// 所以只在 shell / 沙箱这两条执行路径上剥掉，`Agent` 子代理那条路一个字都不动。
+pub(crate) const SHELL_STRIPPED_ENV_VARS: &[&str] = &[
+    "LUNAC_AI_CONFIG",
+    "LUNAC_AGENT_TOKEN",
+    "LUNAC_SEARCH_KEY",
+    "LUNAC_AGENT_BASE_URL",
+    "LUNAC_AGENT_MODEL",
+    "LUNAC_AGENT_EXTRA_HEADERS",
+];
+
+/// 串行化「临时改父进程环境变量」的用例（`tools.rs` 与 `sandbox_win.rs` 共用）。
+///
+/// 并行测试里两个用例同时 `set_var` / `remove_var` 会互相把对方的前提抹掉，
+/// 于是断言「子进程看不到」可能因为变量已被另一个用例删掉而假通过。
+#[cfg(test)]
+pub(crate) static ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// **Read 读到图片时的哨兵**（2026-10-05，用户要求「Read 遇图不要返回乱码」）。
 ///
@@ -194,6 +228,17 @@ pub struct Ctx {
     /// 为什么是 `Arc<Mutex<..>>`：与 `plan_phase` 同 —— `Ctx` 是 `Clone` 且要跨线程
     ///（只读并行批用 `&Ctx`、后台复盘 / 子代理拿克隆），值语义会各持一份。
     pub worktree: Arc<Mutex<Option<PathBuf>>>,
+    /// **会话级工作区覆盖**（2026-12-01，`SetWorkspace` 工具）。
+    ///
+    /// 用户批准模型切换工作区后，这里保存新的绝对路径。与 `cwd`（spawn 时常量）和
+    /// `worktree`（临时 git 隔离）是三件事：`effective_cwd` 的优先级是
+    /// **worktree > workspace > cwd**，所以进入 worktree 后仍以 worktree 为准；退出
+    /// worktree 才回到模型切换后的工作区。`guard` 也读同一份根，保证「切过去之后
+    /// 写权限边界跟着走」，不会出现「能解析路径但写不进去」。
+    ///
+    /// 为什么用 `Arc<Mutex<..>>`：与 `worktree` 完全相同 —— `Ctx` 是 `Clone` 且要跨线程，
+    /// 值语义会各持一份；主循环跨提问复用同一份 `Ctx`，所以切换在工作区会话内持续有效。
+    pub workspace: Arc<Mutex<Option<PathBuf>>>,
     /// **计划相位**（2026-09-20，原 backlog A7）：模型自己调 `EnterPlanMode` 声明
     /// 「只出计划、不动手」，`ExitPlanMode` 被用户批准后解除。
     ///
@@ -290,11 +335,34 @@ pub struct ShellControl {
     /// 退格这类由控制台完成的编辑动作**不会**生效（前端只做本地回显）。这是本轮明确选定的
     /// 边界（用户选「stdin 转发」而非「真 ConPTY」）。
     pub stdin: Mutex<Option<ChildStdin>>,
+    /// **回合级取消位**（CMD-053）：`Some` = 本次调用跟着 `TURN_CANCEL` 一起收手。
+    ///
+    /// 为什么不能只靠 `stop`：`stop` 只有「命令卡上那颗停止键」会置位，而用户按的是
+    /// **会话级的暂停**（`pause`）。`stop_foreground_shells()` 会顺手把所有前台控制块
+    /// 的 `stop` 也置位，但那条登记发生在 `run_one_tool` 里 —— 与 `TURN_CANCEL` 是
+    /// **两份**状态，中间那道注册窗口一旦错开，命令就再也看不见「用户已经停了」。
+    /// 拿回合取消位的**共享句柄**直接读，判据只剩一份真相源（`main::turn_cancelled()`）。
+    ///
+    /// `None`（单测 / 子代理 / 后台复盘）= 行为与改造前逐字节一致。
+    pub turn_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl ShellControl {
     pub fn new(tool_use_id: &str) -> Self {
         Self { tool_use_id: tool_use_id.to_string(), ..Default::default() }
+    }
+
+    /// 这条命令**现在该不该收手**（CMD-053）：把「命令卡停止键」与「回合级暂停」
+    /// 合成一个判据，`run_shell` 的每一拍只问这一处。
+    ///
+    /// 两处都不许漏：`stop` 是单条命令的意图，`turn_cancel` 是整个回合的意图 ——
+    /// 后者一旦置位，用户要的是「立刻停」，命令不该等到下一次安全点。
+    pub fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+            || self
+                .turn_cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Relaxed))
     }
 
     /// 装上子进程的 stdin 写端（`run_shell` spawn 成功之后立刻调用一次）。
@@ -359,7 +427,8 @@ pub fn defs(disallowed: &[String]) -> Vec<Value> {
         json!({
             "name": "Read",
             "description": "Read a UTF-8 text file from the local filesystem. Returns the \
-                content with 1-based line numbers. Use offset/limit for large files.",
+                content with 1-based line numbers. Reads up to 800 lines by default; use \
+                offset/limit for larger files.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -385,7 +454,9 @@ pub fn defs(disallowed: &[String]) -> Vec<Value> {
         json!({
             "name": "Edit",
             "description": "Replace an exact string in a file. Fails when old_string is missing \
-                or appears more than once (set replace_all to replace every occurrence).",
+                or appears more than once (set replace_all to replace every occurrence). When \
+                making 2+ edits to the same file, prefer a single ApplyPatch call over repeated \
+                Edit calls — it validates every hunk before writing.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -423,7 +494,9 @@ pub fn defs(disallowed: &[String]) -> Vec<Value> {
         json!({
             "name": "Cmd",
             "description": "Run a Windows cmd.exe command (cmd /C) in the working directory \
-                and return its combined output. Long-running commands are killed on timeout.",
+                and return its combined output. Long-running commands are killed on timeout. \
+                Do NOT pipe into interactive pagers (`| more`, `less`) — output is already \
+                captured non-interactively, and a pager will hang until the timeout.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -437,7 +510,9 @@ pub fn defs(disallowed: &[String]) -> Vec<Value> {
             "name": "PowerShell",
             "description": "Run a PowerShell command (powershell -NoProfile -Command) in the working \
                 directory and return its combined output. Use this instead of Cmd on Windows when \
-                you need cmdlets or .ps1 syntax. Long-running commands are killed on timeout.",
+                you need cmdlets or .ps1 syntax. Long-running commands are killed on timeout. \
+                Do NOT pipe into interactive pagers (`| more`, `less`) — output is already \
+                captured non-interactively, and a pager will hang until the timeout.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -642,17 +717,19 @@ pub fn defs(disallowed: &[String]) -> Vec<Value> {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["hotkey", "motion", "param", "expression", "artmeshColor"],
+                        "enum": ["hotkey", "motion", "param", "expression", "artmeshColor", "chain"],
                         "description": "hotkey = run a configured hotkey by its key string; \
                             motion = play a saved preset motion by name; param = set a model \
                             parameter; expression = switch an expression on or off; \
-                            artmeshColor = tint one ArtMesh (a part of the artwork) with a color."
+                            artmeshColor = tint one ArtMesh (a part of the artwork) with a color; \
+                            chain = play a saved action chain by name."
                     },
                     "name": {
                         "type": "string",
                         "description": "hotkey: the key string (e.g. \"Ctrl+Numpad1\"). motion: \
                             the preset name. param: the parameter id. expression: the \
-                            expression name. artmeshColor: the ArtMesh (drawable) id."
+                            expression name. artmeshColor: the ArtMesh (drawable) id. chain: \
+                            the saved action chain name."
                     },
                     "value": {
                         "type": "number",
@@ -667,17 +744,21 @@ pub fn defs(disallowed: &[String]) -> Vec<Value> {
         json!({
             "name": "Preview",
             "description": "Show something in the AI preview window (the workspace panel attached \
-                to the chat). Call this right after you launch an application so the user gets a \
-                \"预览: <app>\" tab, and use it to put a file or a URL in front of the user \
-                instead of dumping its contents into the reply. The preview cannot embed native \
-                windows: app tabs are bookmarks to the external window, while file / url tabs \
-                render inside the panel.",
+                to the chat). Call this automatically right after you launch a local desktop GUI \
+                application (so the user gets a \"预览: <app>\" tab). Use it to put a file or a URL \
+                in front of the user instead of dumping its contents into the reply. The preview \
+                pane is an editable workspace with a diff view and an embedded terminal: files \
+                opened here can be edited and saved in place, and a workspace tab follows the \
+                selected project. Do not pop it open for casual chat; for kind \"file\", call it \
+                only when an actual file was produced or the user asked to see one. The preview \
+                cannot embed native windows: app tabs are bookmarks to the external window, while \
+                file / url tabs render inside the panel.",
             "input_schema": {
                 "type": "object",
                 "properties": {
                     "title": { "type": "string", "description": "Tab title. For an app use \"预览: <应用名>\"." },
                     "kind": { "type": "string", "enum": ["app", "file", "url", "workspace"], "description": "app = a launched application (external window); file = a workspace file to render; url = a web page; workspace = focus the workspace tab." },
-                    "target": { "type": "string", "description": "App path or command for app; workspace-relative path for file; absolute http(s) URL for url. Leave empty for workspace." }
+                    "target": { "type": "string", "description": "For kind \"app\": the executable path (e.g. C:\\Program Files\\App\\app.exe), the process name (e.g. notepad.exe), or a substring of the window title -- it is matched against running windows, so any one of the three forms works. For kind \"file\": a workspace-relative path. For kind \"url\": an absolute http(s) URL. Leave empty for workspace." }
                 },
                 "required": ["title", "kind"]
             }
@@ -692,7 +773,9 @@ pub fn defs(disallowed: &[String]) -> Vec<Value> {
                 Nothing about earlier sessions is shown to you automatically, so this tool \
                 is the only way to read what was actually said. The local index is organized \
                 as date → conversation → task → operation, so you can narrow by tags / date / \
-                session / task and receive only the matched operations. Read-only and local: \
+                session / task and receive only the matched operations. Compaction summaries \
+                carry `[T<start>-T<end>]` trace headings; pass `turn_range` to jump back to \
+                exactly that slice instead of re-reading everything. Read-only and local: \
                 it never touches the network.",
             "input_schema": {
                 "type": "object",
@@ -709,6 +792,14 @@ pub fn defs(disallowed: &[String]) -> Vec<Value> {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Optional tag filter from the local library index (date → conversation → task → operation). Use tags you saw earlier or words from the current task; entries are matched by tag before full text."
+                    },
+                    "tag": {
+                        "type": "string",
+                        "description": "Optional single tag filter (shorthand for a one-item `tags`). Use it when you know exactly which label the earlier work carried."
+                    },
+                    "turn_range": {
+                        "type": "string",
+                        "description": "Optional assistant-turn range inside the matched session(s), e.g. \"12-18\" (inclusive) or \"12\" for one turn. Use the [T<start>-T<end>] headings from a compaction trace index to jump straight back to that slice."
                     },
                     "date": {
                         "type": "string",
@@ -769,7 +860,9 @@ pub fn defs(disallowed: &[String]) -> Vec<Value> {
                 so `prompt` must be completely self-contained. It can read and modify files, \
                 so make the task description precise. It cannot launch further subagents. \
                 SCALE IT: ONE subagent is the default; a job that needs one search, one file \
-                or one answer is cheaper done by yourself, so do not delegate it. Dispatch \
+                or one answer is cheaper done by yourself, so do not delegate it. When 2 or \
+                more INDEPENDENT subtasks exist, emit ALL of their Agent tool calls in the SAME \
+                assistant turn (parallel), never serially one-by-one across turns. Dispatch \
                 2-3 in the SAME message only when the tasks are truly independent AND each \
                 needs many tool calls (never more than 3 in one turn). Keep every wrap-up \
                 step — README, manifest / changelog, final summary, self-check conclusion — \
@@ -806,6 +899,19 @@ pub fn defs(disallowed: &[String]) -> Vec<Value> {
                         "type": "string",
                         "enum": crate::subagent_role::ROLE_VALUES,
                         "description": "Optional role that fixes the subagent's tool set and report contract. explore = read-only search (Read/Glob/Grep); coding = implementation (Read/Write/Edit/Cmd/PowerShell); review = review only (read + test commands, no edits); research = external facts (WebSearch/WebFetch/WebBrowser + read); general/omitted = current unrestricted behaviour."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Optional short specialist name (2-24 chars), e.g. \"SQL 迁移审计\" / \"前端性能诊断\". A named specialist is remembered for THIS session: call it again with the same name and omit system_prompt / role / allowed_tools to reuse its saved profile automatically (the task card then shows a reuse tag)."
+                    },
+                    "system_prompt": {
+                        "type": "string",
+                        "description": "Optional working instructions authored for this specialist (domain focus, checklist, report constraints; max 4000 chars). Appended AFTER the base safety rules and the role contract, so it can never override workspace locks, permissions, or base safety rules."
+                    },
+                    "allowed_tools": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional narrower tool whitelist for this specialist. Strictly intersected with the resolved role's tool set: it can only remove tools, never add one, and cannot re-enable Agent / bridge / write tools inside a read-only role."
                     }
                 },
                 "required": ["description", "prompt"]
@@ -906,6 +1012,25 @@ pub fn defs(disallowed: &[String]) -> Vec<Value> {
                 disk for you (or the user) to remove later with \"git worktree remove <path>\". \
                 Fails if you are not currently inside a worktree.",
             "input_schema": { "type": "object", "properties": {}, "required": [] }
+        }),
+        json!({
+            "name": "SetWorkspace",
+            "description": "Ask the user to switch your effective working directory to another \
+                existing folder (its project root). This always requires an approval card. After \
+                approval, relative paths, shell commands, Glob/Grep default roots, and the Lunac \
+                preview workspace all point at the new folder (the preview pane follows it and is \
+                editable, with diff and terminal). Use it only for local project / engineering \
+                work, when the current workspace is the wrong one; never for casual chat, \
+                creative writing, long-form output or abstract questions. It does not move, copy \
+                or delete files. If you are inside a git worktree, call ExitWorktree first.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute path (or a path relative to the current workspace) of an existing directory" },
+                    "reason": { "type": "string", "description": "One short sentence for the approval card: why this workspace is needed" }
+                },
+                "required": ["path"]
+            }
         }),
         json!({
             "name": "SendUserFile",
@@ -1260,6 +1385,146 @@ pub fn defs(disallowed: &[String]) -> Vec<Value> {
                 "required": ["golden", "actual"]
             }
         }),
+        // `ApplyPatch`（CMD-040，2026-12-29）：多文件、一次事务的补丁。
+        // 与「循环调 Edit」的区别是**原子性**：全量校验通过才落盘，任何一处不匹配就零写入。
+        json!({
+            "name": "ApplyPatch",
+            "description": "Apply one multi-file patch atomically, in the Codex apply_patch \
+                grammar. Use it instead of a chain of Edit calls when one logical change spans \
+                several files or several hunks. When making 2+ edits to the SAME file, prefer \
+                one ApplyPatch call over repeated Edit calls — it validates every hunk before \
+                writing. ALL-OR-NOTHING: the whole patch is validated \
+                against the current files first; if any hunk does not match (or matches more \
+                than once) NOTHING is written and you get the offending lines back. Text \
+                fidelity: each file keeps its own UTF-8 BOM (needed by .ps1 / .nsi), its own \
+                line endings (CRLF stays CRLF), and whether it ended with a newline. Grammar:\n\
+                *** Begin Patch\n\
+                *** Add File: path        (each content line prefixed with `+`; the file must \
+                not exist)\n\
+                *** Update File: path\n\
+                @@ optional context text   (disambiguates when the same lines occur twice)\n\
+                 unchanged context line (leading space)\n\
+                -line to remove\n\
+                +line to add\n\
+                *** Move to: new/path     (optional, right after Update File:)\n\
+                *** Delete File: path\n\
+                *** End Patch\n\
+                Paths are relative to the working directory. Hunk lines must match exactly \
+                (including indentation).",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "patch": { "type": "string", "description": "The complete patch text, starting with `*** Begin Patch` and ending with `*** End Patch`" }
+                },
+                "required": ["patch"]
+            }
+        }),
+        // `SandboxExec`（CMD-040，2026-12-29）：**内核判定**的命令执行。
+        // 与 `Cmd` 的差别不是参数，是判据来源：进程本身没有权限碰工作区之外的东西。
+        // 输出第一行的 `[sandbox: <level> | ...]` 是**实际生效**的级别（降级就写降级后的名字）。
+        json!({
+            "name": "SandboxExec",
+            "description": "Run a shell command inside a Windows kernel sandbox: an AppContainer \
+                (kernel-denied outside the granted roots; outbound network blocked by the kernel \
+                when network=false), falling back to a restricted token, and finally to a plain \
+                process tree. The first output line is \
+                `[sandbox: appcontainer|restricted_token|job_only | mode=... | net=... | exit=...]` \
+                and reports the level that ACTUALLY took effect - when it says job_only there is \
+                no filesystem or network isolation, so do not describe that run as sandboxed. \
+                Output is capped per stream; the process tree is killed on timeout or stop. \
+                Use `Cmd` when you need an unsandboxed shell with full user privileges.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Shell command, run as `cmd.exe /C <command>`" },
+                    "mode": { "type": "string", "enum": ["read-only", "workspace-write", "full-access"], "description": "Filesystem profile: read-only (writes denied), workspace-write (default: workspace + sandbox temp writable), full-access (no filesystem restriction)" },
+                    "network": { "type": "boolean", "description": "Allow outbound network. Enforced by the kernel only under appcontainer (default false)" },
+                    "cwd": { "type": "string", "description": "Working directory (defaults to the workspace root)" },
+                    "timeout_ms": { "type": "integer", "description": "Timeout in milliseconds (default 120000, max 600000)" }
+                },
+                "required": ["command"]
+            }
+        }),
+        // `ComputerUse`（CMD-041，2026-12-30）：**后台**操作网页。
+        // 与 `WebBrowser` 的区别是「常驻 + 可操作」：一次 start 之后会话还在，
+        // click / type / scroll 都作用在同一个页面上，且全程 `--headless=new`，不碰前台。
+        json!({
+            "name": "ComputerUse",
+            "description": "Drive a real browser in the BACKGROUND: `start` launches an \
+                offscreen headless Edge/Chrome with its own throwaway profile, and the session \
+                stays alive so `click` / `type` / `key` / `scroll` act on the same page across \
+                calls. Nothing touches the user's screen, cursor, keyboard, clipboard or their \
+                normal browser profile, and the user can watch (or take over) in the Preview \
+                window. Use `snapshot` to get numbered interactive elements `[e1] button \
+                \"Submit\" (x,y)` then pass `ref` (stale after the page changes - re-snapshot) \
+                or explicit `x`/`y`. `screenshot` returns the frame as an image. Up to 4 \
+                parallel sessions, each keyed by `session_id`. Always `close` when done.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "start", "navigate", "snapshot", "screenshot", "click", "type",
+                            "key", "scroll", "wait", "pause", "resume", "close"
+                        ],
+                        "description": "start = launch (or confirm) the session; navigate = go to \
+                            `url`; snapshot = title/url/text + numbered elements; screenshot = \
+                            capture the frame; click/type/key/scroll = interact; wait = sleep \
+                            100-5000 ms; pause/resume = flip the agent's own pause flag; close = \
+                            end the session and clean up"
+                    },
+                    "session_id": { "type": "string", "description": "Session key, [a-zA-Z0-9_-]{1,32} (default: \"default\")" },
+                    "url": { "type": "string", "description": "Target URL for navigate (http/https)" },
+                    "ref": { "type": "string", "description": "Element ref from the last snapshot, e.g. \"e3\" or \"[e3]\"" },
+                    "x": { "type": "number", "description": "Viewport X in CSS pixels (clamped to the viewport)" },
+                    "y": { "type": "number", "description": "Viewport Y in CSS pixels (clamped to the viewport)" },
+                    "button": { "type": "string", "enum": ["left", "right", "double"], "description": "Mouse button for click (default left)" },
+                    "text": { "type": "string", "description": "Text to insert for type" },
+                    "submit": { "type": "boolean", "description": "Press Enter after typing (default false)" },
+                    "key": { "type": "string", "enum": ["Enter", "Tab", "Escape", "Backspace", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"], "description": "Key to press for key" },
+                    "delta_x": { "type": "number", "description": "Horizontal scroll delta" },
+                    "delta_y": { "type": "number", "description": "Vertical scroll delta (positive scrolls down)" },
+                    "ms": { "type": "integer", "description": "Milliseconds for wait (clamped 100..5000)" }
+                },
+                "required": ["action"]
+            }
+        }),
+        // `DesktopUi`（CMD-093，Stage 4B）：UIA 语义手 —— 枚举顶层窗口 / 子控件 / 桌面快照，
+        // 以及唯一一个**可逆写**动作「切前台」。三件读动作与 `Read` 同级、自动放行；
+        // `focus_window` 会抢焦点、走审批卡，并且返回动作前后的 `PostStateDelta`。
+        // 只读档 / 计划相位下 `focus_window` 由 `write_blocked` 直接拒，读动作仍放行。
+        // 窗口句柄来自 `list_windows` / `inspect_controls` 结果里的 `hwnd`。
+        json!({
+            "name": "DesktopUi",
+            "description": "Inspect and focus native Windows desktop windows through the Win32/UIA \
+                window tree (no screenshots, no blind clicking). Actions: `list_windows` returns \
+                top-level windows (hwnd, title, class_name, pid, visible, bounds; optional \
+                case-insensitive `filter` on title/class; default limit 100). `inspect_controls` \
+                enumerates the child controls of one `hwnd` (class_name, text, bounds, enabled, \
+                visible; default limit 200). `snapshot` returns the foreground hwnd/title, the \
+                visible window count and a timestamp. `focus_window` brings one `hwnd` to the \
+                foreground (REVERSIBLE write, requires approval) and returns the before/after \
+                state delta; two consecutive zero-delta focus attempts return a short-circuit \
+                hint instead of letting you retry blindly. The three read actions are read-only \
+                and auto-allowed. Windows only.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list_windows", "inspect_controls", "snapshot", "focus_window"],
+                        "description": "list_windows = top-level window list; inspect_controls = \
+                            child controls of `hwnd`; snapshot = foreground + window count; \
+                            focus_window = bring `hwnd` to the foreground (reversible write)"
+                    },
+                    "filter": { "type": "string", "description": "Optional case-insensitive substring matched against title and class name (list_windows only)" },
+                    "hwnd": { "type": "integer", "description": "Window handle from a previous list_windows / inspect_controls result (required for inspect_controls and focus_window)" },
+                    "limit": { "type": "integer", "description": "Max items to return, 1-500 (default 100 for list_windows, 200 for inspect_controls)" }
+                },
+                "required": ["action"]
+            }
+        }),
     ];
 
     all.into_iter()
@@ -1289,28 +1554,52 @@ pub fn names(tools: &[Value]) -> Vec<String> {
 ///   ② `subagent_tool_defs()` 要把它们剔掉（子代理不接桥 ⇒ 留着就是保证失败）；
 ///   ③ 启动时的条件注册。
 /// **新增这类工具只改这个数组**，别在三处分别硬编码字符串。
-pub const BRIDGE_TOOLS: [&str; 11] = [
+pub const BRIDGE_TOOLS: [&str; 14] = [
     "SessionSearch",
     // 长期记忆的只读检索（§待办 3-9 B 项，2026-10-17）：走 `lunac/memory_read`，只读。
     "MemorySearch",
     // 资源库来源（A5，2026-10-18）：读列表 / 安装一条都走宿主（来源目录在宿主侧）。
     "ResourceHubSearch",
     "SourceInstall",
-    "ListMcpResourcesTool",
-    "ReadMcpResourceTool",
-    "ListMcpPromptsTool",
-    "GetMcpPromptTool",
+    "ListMcpResources",
+    "ReadMcpResource",
+    "ListMcpPrompts",
+    "GetMcpPrompt",
     "Remember",
     // 桌宠自我区（2026-10-13，人格地基）：两条都走宿主桥的 `lunac/pet_growth_write` /
     // `lunac/persona_suggestion_write`（**只追加**）。进这张表即自动：① 子代理里被剔掉
     // （见 `subagent_tool_defs`）；② 没桥时早退报同一句错（不静默失败）。
     "PetGrowth",
     "PetPersonaSuggest",
+    // 插件存储 / 工具链（CMD-052B，2026-12-29）：数据与可执行文件都在宿主的插件桶里
+    // （`plugin-data/<id>/kv.json`、`plugins/<id>/.toolchain`），agent 侧没有第二份实现。
+    // 进这张表 = ① 没桥就早退（不静默失败）、② 子代理里被剔掉。
+    // 审批**逐 action** 判（见 [`plugin_read_only_action`]），不能只看名字。
+    "PluginStorage",
+    "PluginToolchain",
+    // 桌宠模型数据（CMD-061）：别名表 / 动作参数链 / 动作链都放在**当前模型目录**里，
+    // 只有宿主知道那个目录（配置在 `<exe 根>/plugin-data/pet/`）⇒ 必须过桥。
+    "PetModelConfig",
 ];
+
+/// 把历史工具名归一化到当前的规范名（CMD-071）。
+///
+/// 四个 resources / prompts 读侧工具此前带冗余的 `Tool` 后缀；schema 与事件里已统一
+/// 去掉，但老会话、老提示词和用户脚本仍可能用旧名。**归一化只发生在分发层**——
+/// 规范名是唯一真相源，别名不会重新出现在工具表里。
+pub fn canonical_bridge_tool(name: &str) -> &str {
+    match name {
+        "ListMcpResourcesTool" => "ListMcpResources",
+        "ReadMcpResourceTool" => "ReadMcpResource",
+        "ListMcpPromptsTool" => "ListMcpPrompts",
+        "GetMcpPromptTool" => "GetMcpPrompt",
+        other => other,
+    }
+}
 
 /// 该工具是否必须走 MCP 桥（见 [`BRIDGE_TOOLS`]）。
 pub fn needs_bridge(name: &str) -> bool {
-    BRIDGE_TOOLS.contains(&name)
+    BRIDGE_TOOLS.contains(&canonical_bridge_tool(name))
 }
 
 /// `Remember` 的 schema（A4，长期记忆的**写入侧**）。**不进 `defs()`** —— 由 `main.rs`
@@ -1435,15 +1724,18 @@ pub fn persona_suggestion_tool() -> Value {
     })
 }
 
-/// `ListMcpResourcesTool` 的 schema（A3）。**不进 `defs()`** —— 它由 `main.rs`
+/// `ListMcpResources` 的 schema（A3）。**不进 `defs()`** —— 它由 `main.rs`
 /// 在「桥接上了用户工具」时才条件追加（理由见那里的注释）。
+///
+/// CMD-071：名字去掉冗余的 `Tool` 后缀；旧的 `ListMcpResourcesTool` 仍由
+/// [`canonical_bridge_tool`] 映射到同一个规范名，老会话 / 老提示词照常可用。
 pub fn list_resources_tool() -> Value {
     json!({
-        "name": "ListMcpResourcesTool",
+        "name": "ListMcpResources",
         "description": "List the MCP resources this app exposes. Right now that is the \
             user's own custom tool definition files (`tools\\*.json`) — one resource per \
             file. Use it when you need to know which user-defined tools exist, then \
-            ReadMcpResourceTool to look at one. Read-only and local: it never touches \
+            ReadMcpResource to look at one. Read-only and local: it never touches \
             the network. Returns an empty list when the user has no custom tools.",
         "input_schema": {
             "type": "object",
@@ -1453,12 +1745,12 @@ pub fn list_resources_tool() -> Value {
     })
 }
 
-/// `ReadMcpResourceTool` 的 schema（A3）。同上，条件注册。
+/// `ReadMcpResource` 的 schema（A3）。同上，条件注册。
 pub fn read_resource_tool() -> Value {
     json!({
-        "name": "ReadMcpResourceTool",
+        "name": "ReadMcpResource",
         "description": "Read one MCP resource by `uri` (get the URI from \
-            ListMcpResourcesTool). This is how you inspect a user-defined tool definition \
+            ListMcpResources). This is how you inspect a user-defined tool definition \
             when you need more than its schema — e.g. which shell command or HTTP endpoint \
             its handler actually uses. Only resources under this app's own tools directory \
             can be read; anything else is refused. Read-only and local.",
@@ -1467,7 +1759,7 @@ pub fn read_resource_tool() -> Value {
             "properties": {
                 "uri": {
                     "type": "string",
-                    "description": "Resource URI, exactly as returned by ListMcpResourcesTool (e.g. file:///C:/…/tools/deploy.json). A bare file name such as `deploy` also works."
+                    "description": "Resource URI, exactly as returned by ListMcpResources (e.g. file:///C:/…/tools/deploy.json). A bare file name such as `deploy` also works."
                 }
             },
             "required": ["uri"]
@@ -1475,7 +1767,7 @@ pub fn read_resource_tool() -> Value {
     })
 }
 
-/// `ListMcpPromptsTool` 的 schema（A13）。**不进 `defs()`** —— 由 `main.rs` 在
+/// `ListMcpPrompts` 的 schema（A13）。**不进 `defs()`** —— 由 `main.rs` 在
 /// 「桥接上了用户工具」时条件追加（理由同 resources 读侧：没桥就必然失败）。
 ///
 /// prompts 与 resources 的区别：**resources 是「给模型看的资料」，prompts 是
@@ -1483,11 +1775,11 @@ pub fn read_resource_tool() -> Value {
 /// 可直接执行的指令文本 —— 相当于用户预先备好的 slash 命令。
 pub fn list_prompts_tool() -> Value {
     json!({
-        "name": "ListMcpPromptsTool",
+        "name": "ListMcpPrompts",
         "description": "List the MCP prompts (reusable prompt templates) this app exposes. \
             They come from the user's own prompt files (`prompts\\*.md`) and are ready-made \
             instructions the user prepared for tasks they repeat. Use it to discover what is \
-            available, then GetMcpPromptTool to render one into concrete instructions. \
+            available, then GetMcpPrompt to render one into concrete instructions. \
             Read-only and local: it never touches the network. Returns an empty list when \
             the user has no prompt templates.",
         "input_schema": {
@@ -1498,11 +1790,11 @@ pub fn list_prompts_tool() -> Value {
     })
 }
 
-/// `GetMcpPromptTool` 的 schema（A13）。同上，条件注册。
+/// `GetMcpPrompt` 的 schema（A13）。同上，条件注册。
 pub fn get_prompt_tool() -> Value {
     json!({
-        "name": "GetMcpPromptTool",
-        "description": "Render one MCP prompt (get its name from ListMcpPromptsTool) into \
+        "name": "GetMcpPrompt",
+        "description": "Render one MCP prompt (get its name from ListMcpPrompts) into \
             concrete instructions, filling any `{{placeholders}}` with the `arguments` you \
             pass. Use this when the user asks for a task that matches one of the available \
             prompts — the returned text is the user's own prepared instructions. Read-only \
@@ -1512,7 +1804,7 @@ pub fn get_prompt_tool() -> Value {
             "properties": {
                 "name": {
                     "type": "string",
-                    "description": "Prompt name, exactly as returned by ListMcpPromptsTool."
+                    "description": "Prompt name, exactly as returned by ListMcpPrompts."
                 },
                 "arguments": {
                     "type": "object",
@@ -1522,6 +1814,202 @@ pub fn get_prompt_tool() -> Value {
             "required": ["name"]
         }
     })
+}
+
+/// `PluginStorage` 的 schema（CMD-052B，2026-12-29）。**不进 `defs()`** —— 由 `main.rs`
+/// 在宿主桥接通时条件追加（存储文件在宿主侧，没桥就是一件必然失败的工具）。
+///
+/// 只讲「做什么 / 哪个参数必填」，不抄宿主那边的配额数字之外的东西：配额超了宿主会回
+/// 一句带实际大小的人话，模型照抄给用户即可。
+pub fn plugin_storage_tool() -> Value {
+    json!({
+        "name": "PluginStorage",
+        "description": "Read or write the key-value store of ONE installed Lunac plugin (the \
+            host keeps it in `plugin-data/<plugin_id>/kv.json`; quotas: 256 KiB per plugin, \
+            64 KiB per value, 256 keys). `list` / `get` are read-only. `set` / `delete` / \
+            `clear` write to disk: they need user approval and are refused in read-only / \
+            plan mode. Use it when the user asks you to inspect or repair a plugin's saved \
+            settings. `set` replaces the whole value stored under that key.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "get", "set", "delete", "clear"],
+                    "description": "list = every key of that plugin; get = one key; set = write one key (needs value); delete = remove one key; clear = wipe the plugin's whole store."
+                },
+                "plugin_id": {
+                    "type": "string",
+                    "description": "Plugin id exactly as installed (letters / digits / . _ -, max 64 chars)."
+                },
+                "key": {
+                    "type": "string",
+                    "description": "Key name (required for get / set / delete; max 128 chars)."
+                },
+                "value": {
+                    "description": "Any JSON value to store (required for set; max 64 KiB once serialized)."
+                }
+            },
+            "required": ["action", "plugin_id"]
+        }
+    })
+}
+
+/// `PluginToolchain` 的 schema（CMD-052B）。同样**不进 `defs()`**、由 `main.rs` 条件追加。
+///
+/// `status` 只读；其余动作会下二进制 / 跑构建 / 停进程 —— 卡上要能看到这一层差别，
+/// 所以描述里把两类动作分开写。
+pub fn plugin_toolchain_tool() -> Value {
+    json!({
+        "name": "PluginToolchain",
+        "description": "Inspect or control the dev toolchain of ONE installed Lunac plugin \
+            (the `dev` section of its manifest: downloadable toolchains plus a build \
+            command). `status` is read-only. `grant` / `revoke` / `install` / `build` / \
+            `stop` change this machine (download executables, run the plugin's build, kill \
+            it): they need user approval and are refused in read-only / plan mode. \
+            `install` and `build` only work after the plugin's `dev` section is granted.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["status", "grant", "revoke", "install", "build", "stop"],
+                    "description": "status = what the plugin declares plus granted / running; grant = trust its dev section; revoke = drop that trust (also stops a running build); install = download its toolchains; build = run dev.build; stop = kill a running build."
+                },
+                "plugin_id": {
+                    "type": "string",
+                    "description": "Plugin id exactly as installed."
+                },
+                "purge": {
+                    "type": "boolean",
+                    "description": "revoke only: also delete the plugin's `.toolchain` directory (the downloaded toolchains)."
+                }
+            },
+            "required": ["action", "plugin_id"]
+        }
+    })
+}
+
+/// `PetModelConfig` 的 schema（CMD-061 Item 5）。同样**不进 `defs()`**、由 `main.rs` 条件追加。
+///
+/// 前四条只读（读模型目录下的三份旁挂 JSON）；写六条会改用户的模型文件夹，所以
+/// 描述里把两类分开写 —— 审批卡上要能一眼看出这次只读还是要写。
+pub fn pet_model_config_tool() -> Value {
+    json!({
+        "name": "PetModelConfig",
+        "description": "Read or edit the desktop pet model's own config that lives inside \
+            the currently loaded Live2D model folder (`<model>/lunac-live2d/`): per-parameter \
+            debug aliases / descriptions, per-motion parameter chains, and multi-motion action \
+            chains. `get_aliases` / `list_motions` / `list_motion_chains` / `list_chains` are \
+            read-only. `set_alias` / `delete_alias` / `save_motion_chain` / \
+            `delete_motion_chain` / `save_chain` / `delete_chain` write into the model folder: \
+            they need user approval and are refused in read-only / plan mode. Motion chains are \
+            keyed by motion name; action chains are keyed by chain name.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "get_aliases",
+                        "list_motions",
+                        "list_motion_chains",
+                        "list_chains",
+                        "set_alias",
+                        "delete_alias",
+                        "save_motion_chain",
+                        "delete_motion_chain",
+                        "save_chain",
+                        "delete_chain"
+                    ],
+                    "description": "get_aliases = the alias table; list_motions = *.motion3.json \
+                        names in the model folder; list_motion_chains / list_chains = the saved \
+                        chains; set_alias = set alias and/or description for one parameter \
+                        (empty both deletes it); delete_alias = drop one parameter's alias; \
+                        save_motion_chain / save_chain = create or replace one chain; \
+                        delete_motion_chain / delete_chain = remove one chain."
+                },
+                "param_id": {
+                    "type": "string",
+                    "description": "set_alias / delete_alias: the Cubism parameter id, e.g. \
+                        \"ParamAngleX\"."
+                },
+                "alias": {
+                    "type": "string",
+                    "description": "set_alias: the short user-facing name, e.g. \"左眼睁开\"."
+                },
+                "description": {
+                    "type": "string",
+                    "description": "set_alias: what this parameter does, e.g. \
+                        \"0=闭眼，1=完全睁开\"."
+                },
+                "name": {
+                    "type": "string",
+                    "description": "save_* / delete_*: the motion name (motion chains) or the \
+                        chain name (action chains)."
+                },
+                "loop": {
+                    "type": "boolean",
+                    "description": "save_*: whether the chain loops (default false)."
+                },
+                "steps": {
+                    "type": "array",
+                    "description": "save_*: the step list. Motion chain steps are \
+                        {kind:\"param\", paramId, targetValue, durationMs, delayMs, \
+                        easing, resetAfter} or {kind:\"expression\", name, enabled, durationMs, \
+                        delayMs}; action chain steps are {motion, delayMs}."
+                }
+            },
+            "required": ["action"]
+        }
+    })
+}
+
+/// 这三件桥工具的 action 是不是**只读**（`PluginStorage` 的 `list` / `get`、
+/// `PluginToolchain` 的 `status`、`PetModelConfig` 的四个 `list_*` / `get_aliases`）。
+///
+/// 为什么必须逐 action 判：同一件工具的两类 action 副作用完全不同 —— `list` 只是读一份
+/// 本机 JSON（与 `Read` 同级，白弹一张卡只会磨掉用户对卡的注意力），而 `build` 会在用户
+/// 机器上跑插件声明的构建命令。判不出来的一律按写类算（缺 action / 未知 action ⇒ false）：
+/// 宁可多问一次，也不能让「猜错」变成静默放行。
+pub fn plugin_read_only_action(name: &str, input: &Value) -> bool {
+    let action = input
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    match name {
+        "PluginStorage" => matches!(action, "list" | "get"),
+        "PluginToolchain" => action == "status",
+        "PetModelConfig" => matches!(
+            action,
+            "get_aliases" | "list_motions" | "list_motion_chains" | "list_chains"
+        ),
+        _ => false,
+    }
+}
+
+/// 这三件桥工具在当前 action 下要不要按**写类**拦（只读档 / 计划相位直接拒）。
+///
+/// 与 [`plugin_read_only_action`] 严格互补，但**只对这三个工具名成立** —— 别的工具名一律
+/// `false`（它们走 `tools::run` 里那条统一拦截，这里不重复判）。
+pub fn plugin_action_writes(name: &str, input: &Value) -> bool {
+    matches!(name, "PluginStorage" | "PluginToolchain" | "PetModelConfig")
+        && !plugin_read_only_action(name, input)
+}
+
+/// `DesktopUi`（CMD-093）当前 action 是否**只读**。
+///
+/// `list_windows` / `inspect_controls` / `snapshot` 只枚举窗口树、与 `Read` 同级 ⇒
+/// 自动放行；`focus_window` 会抢前台（可逆写）⇒ 走名字级审批。判据的真源在
+/// [`crate::uia_hand::action_effect`]，这里只做「是不是 DesktopUi」的窄化，避免
+/// 工具层与动作层各抄一张 action 表。缺 action / 未知 action ⇒ false（从严）。
+pub fn desktop_ui_read_only_action(name: &str, input: &Value) -> bool {
+    if name != "DesktopUi" {
+        return false;
+    }
+    let action = input.get("action").and_then(Value::as_str).unwrap_or("");
+    crate::uia_hand::action_effect(action).is_read_only()
 }
 
 /// 是否需要先过用户审批（P2 的 `can_use_tool`）。
@@ -1548,7 +2036,7 @@ pub fn needs_approval(name: &str) -> bool {
         "Write"
             | "Edit"
             // `NotebookEdit`（2026-10-11）**要问**：它是写类 —— 改的是磁盘上的 `.ipynb`。
-            // 与 `Edit` 同一条判据（编辑器侧凭据扫描见 main.rs 的 `written_payload`）。
+            // 与 `Edit` 同一条判据。
             | "NotebookEdit"
             | "Cmd"
             | "PowerShell"
@@ -1593,6 +2081,9 @@ pub fn needs_approval(name: &str) -> bool {
             // [`gated_in_read_only`]（只读档该拒、而不是「问了再做」）。
             | "EnterWorktree"
             | "ExitWorktree"
+            // `SetWorkspace`（2026-12-01）：切换 agent 的有效工作目录 + 预览根。
+            // 它不写磁盘，但会改变后续所有路径的边界，必须让用户在卡上明确同意。
+            | "SetWorkspace"
             // `ImageAnnotate`（§待办 3-19 第二步，2026-10-30）**要问**：它是**写类** ——
             // 在磁盘上生成一张新 PNG。判据与 `Write` 完全相同（那正是它做的事，只是内容
             // 由 GDI+ 画出来），只读档 / 计划相位下由 [`write_blocked`] 直接拒。
@@ -1627,6 +2118,35 @@ pub fn needs_approval(name: &str) -> bool {
             // 终究是用户对「一段程序要在我的机器上跑」的裁决 —— 与 `Agent` 同型：
             // 外层这次卡就是唯一的裁决点，卡上带着完整脚本正文。
             | "RunScript"
+            // `ApplyPatch`（CMD-040，2026-12-29）**要问**：它一次改多个文件，与 `Write` /
+            // `Edit` 同一条判据（写磁盘），只是把「一次一个」换成「一次一批」。
+            // 只读档 / 计划相位下由 `write_blocked` 直接拒（见 `apply_patch`），不问。
+            | "ApplyPatch"
+            // `SandboxExec`（CMD-040，2026-12-29）**要问**：它是**命令类**，与 `Cmd` /
+            // `PowerShell` 完全同级判据 —— 沙箱只是把它关的**更紧**，不改变「一条命令要
+            // 在用户机器上跑」这件事；卡上照常带 `bash_safety` 的危险命令清单。
+            | "SandboxExec"
+            // `ComputerUse`（CMD-041，2026-12-30）**要问**：它起一个**真浏览器**去访问真网址、
+            // 并且会往页面里写字、点按钮（可能是转账 / 下单 / 发帖）。判据与 `WebBrowser`
+            // 同源（外部出口），但更进一步：「点了什么」的结果在用户看来就是他的操作。
+            | "ComputerUse"
+            // 插件存储 / 工具链（CMD-052B，2026-12-29）在这里按**最坏的那一类 action** 记账：
+            // 这两件既有只读 action（`list` / `get` / `status`），也有写盘 / 下二进制 /
+            // 跑构建的 action。名字级的判据只能给「要问」，逐 action 的细分在
+            // [`plugin_read_only_action`] —— 调用方（main.rs 的 `needs_approval_with`）
+            // 先用它把只读 action 摘出去，才轮到这里。所以：**这两条不能删**，
+            // 删了 `set` / `build` 就静默免审批。
+            // `PetModelConfig`（CMD-061）同一条判据：四个 `list_*` / `get_aliases` 只读，
+            // 其余六个写进用户的模型文件夹。
+            | "PluginStorage"
+            | "PluginToolchain"
+            | "PetModelConfig"
+            // `DesktopUi`（CMD-093，Stage 4B）：四件里只有 `focus_window` 是写类（切前台，
+            // 可逆），但它会抢走用户正在用的焦点 ⇒ 必须让用户看见。**逐 action 判**：
+            // 三件读动作由 [`desktop_ui_read_only_action`] 在 main.rs 的
+            // `needs_approval_with` 里提前摘出去，不会白弹卡；这里按最坏那一类记账，
+            // 删掉这条会让 `focus_window` 静默免审批。
+            | "DesktopUi"
     )
 }
 
@@ -1644,7 +2164,7 @@ pub fn needs_approval(name: &str) -> bool {
 /// 置真、再给前端发一条状态事件 —— 既不碰本机也不改前端数据，比 `TodoWrite` 还轻
 /// （连面板都不重绘）。问它等于让用户批准「我要开始思考了」。
 /// 真正需要用户点头的是**出口**（`ExitPlanMode`），见上面的分支。
-
+///
 /// `Skill` **刻意不在这里**（2026-09-20 A5）：它两种模式的副作用完全不同 ——
 /// inline 是纯读 `SKILL.md`（不该弹卡），fork 才派生能写文件、跑命令的子代理（该弹卡），
 /// 而判据藏在**入参**（`skill` 指向哪个技能）里，只看名字判不出来。
@@ -1659,6 +2179,11 @@ pub fn needs_approval(name: &str) -> bool {
 ///   · `WebBrowser`（2026-10-23）—— 同 `WebFetch` 的外部出口，只是先跑 JS 再取页面；
 ///     它只写一个用完即删的临时浏览器 profile，不改用户文件
 ///   · `AskUserQuestion` —— 交互就是它的功能；不问等于拿不到答案
+///   · `SourceDiagnose`（CMD-028 P1-27）—— 向来源站点发**一次真实请求**（外部数据出口，
+///     与 `WebFetch` 同判据）。它在 `needs_approval` 里已经要问，但只读档 / 计划相位
+///     原来**静默放行**：`needs_approval` 的注释写着「与 WebFetch 同判据」，而实际漏了
+///     这一列 —— 用户以为计划相位什么都不发出去，诊断却把请求打出去了。
+///     同族的 `SourceInstall`（写持久文件）不必在这里：只读档下它被 `write_blocked` 拒。
 pub fn gated_in_read_only(name: &str) -> bool {
     matches!(
         name,
@@ -1673,6 +2198,18 @@ pub fn gated_in_read_only(name: &str) -> bool {
             // 与 `Agent` 同一条纪律 —— 「跑一段程序」这个决定在全档位都要用户点头；
             // 只读档若静默放行，等于把唯一的裁决点也省掉了。
             | "RunScript"
+            // `SandboxExec`（CMD-040，2026-12-29）：与 `Cmd` / `PowerShell` **同为命令类**，
+            // 只读档也照跑（`read-only` 档位正是它的正经用法）⇒ 必须走这张卡，
+            // 否则「只读档静默放行一条命令」就成了绕过审批的旁路。
+            | "SandboxExec"
+            // `ComputerUse`（CMD-041，2026-12-30）：与 `WebBrowser` 同一条外部出口判据，
+            // 而且它真的会**改**页面状态（点 / 打字）⇒ 计划相位也不许静默放行。
+            | "ComputerUse"
+            // `SetWorkspace`（2026-12-01）：切换后所有读写边界都变了；即使只读档
+            // 也必须让用户看到「要从 A 切到 B」这张卡。
+            | "SetWorkspace"
+            // `SourceDiagnose`（CMD-028 P1-27）：外部数据出口，见上。
+            | "SourceDiagnose"
     )
 }
 
@@ -1695,8 +2232,8 @@ pub fn gated_in_read_only(name: &str) -> bool {
 ///   · `SessionSearch` —— **只读，但同样串行**：它也走那条 stdio 通道
 ///     （`Bridge::request` 是单线程「发一条、按 id 等一条」，并发只会互相排队甚至错配）。
 ///     同理还有 `MemorySearch`（长期记忆检索）与 resources / prompts 读侧的
-///     `ListMcpResourcesTool` / `ReadMcpResourceTool`
-///     / `ListMcpPromptsTool` / `GetMcpPromptTool` 与写入侧的 `Remember`
+///     `ListMcpResources` / `ReadMcpResource`
+///     / `ListMcpPrompts` / `GetMcpPrompt` 与写入侧的 `Remember`
 ///     —— **判据是「要不要走桥」，不是「是不是只读」**（见 [`BRIDGE_TOOLS`]）。
 ///   · `AskUserQuestion` —— 要等人回答，并发弹问没有意义
 ///   · `ExitPlanMode` —— 同 `AskUserQuestion`：它的结果**就是**用户的那一次裁决，
@@ -1725,11 +2262,11 @@ pub fn parallel_safe(name: &str) -> bool {
     )
 }
 
-/// `SendUserFile` / `PushNotification`（A13，2026-10-11）**刻意不进**上面这张只读并行白名单：
-///   · 两件都要在 `main.rs` 的 `dispatch_tool` 里发 `system` 事件（卡片 / 通知），**串行执行**
-///     才能保证事件与周围工具卡的出现顺序确定（并行批在 worker 线程里跑）；
-///   · `PushNotification` 还要读写进程级节流时间戳（`LAST_PUSH_NOTIFICATION`），并发会绕过节流。
-/// 代价只是少一次并行 —— 它们的实际开销是 stat / 一次锁，可忽略。
+// `SendUserFile` / `PushNotification`（A13，2026-10-11）**刻意不进**上面这张只读并行白名单：
+//   · 两件都要在 `main.rs` 的 `dispatch_tool` 里发 `system` 事件（卡片 / 通知），**串行执行**
+//     才能保证事件与周围工具卡的出现顺序确定（并行批在 worker 线程里跑）；
+//   · `PushNotification` 还要读写进程级节流时间戳（`LAST_PUSH_NOTIFICATION`），并发会绕过节流。
+// 代价只是少一次并行 —— 它们的实际开销是 stat / 一次锁，可忽略。
 
 // ── 分发 ─────────────────────────────────────────────────────────
 
@@ -1755,6 +2292,43 @@ pub fn run(ctx: &Ctx, name: &str, input: &Value) -> Result<String, String> {
         "Edit" => edit(ctx, input),
         // NotebookEdit（2026-10-11）：写类 —— 按 cell 编辑 `.ipynb`，拦法与 `Edit` 同源。
         "NotebookEdit" => notebook_edit(ctx, input),
+        // ApplyPatch（CMD-040，2026-12-29）：多文件、一次事务。
+        // 拦法与写类同源：`write_blocked` 先挡只读档 / 计划相位；**每个涉及路径**再过
+        // `guard`（含 `Move to` 的目标 —— 否则「改到工作区外」只要写一条 Move 就绕过去了）。
+        // 两阶段原子由 `apply_patch::apply` 保证：校验不全过 ⇒ 磁盘一个字节都不动。
+        "ApplyPatch" => apply_patch(ctx, input),
+        // SandboxExec（CMD-040，2026-12-29）：命令类。判据不在命令文本上，在内核令牌上
+        // （AppContainer / 受限令牌 / job_only，三级如实降级）。实时输出与停止按钮走
+        // `tool_output` / `shell_control`，与 `Cmd` 同一套（`main.rs` 的注册表按名字放行）。
+        "SandboxExec" => sandbox_exec(ctx, input),
+        // ComputerUse（CMD-041，2026-12-30）：后台浏览器。与 `WebBrowser` 的分工是
+        // 「一次渲染 vs 一个活会话」；`main.rs` 会为首次落地发 `preview_open`，
+        // 让预览窗自动切到那一帧。会话号写进结果的收尾行，方便多会话时对账。
+        "ComputerUse" => {
+            let out = crate::computer_use::run(input)?;
+            let id = input
+                .get("session_id")
+                .and_then(Value::as_str)
+                .unwrap_or("default");
+            // 收尾行让模型一眼看到「还有几个会话活着」—— 忘了 close 就会一直占着内存。
+            Ok(format!(
+                "{out}\n[cu {id}; {} live session(s)]",
+                crate::computer_use::active_sessions()
+            ))
+        }
+        // DesktopUi（CMD-093，Stage 4B）：UIA 语义手。三件读动作（list_windows /
+        // inspect_controls / snapshot）只读、免审批；`focus_window` 是可逆写，只读档 /
+        // 计划相位按写类直接拒（读动作仍放行）。审批卡由 main.rs 逐 action 判，
+        // 见 `desktop_ui_read_only_action`。
+        "DesktopUi" => {
+            let action = input.get("action").and_then(Value::as_str).unwrap_or("");
+            if !crate::uia_hand::action_effect(action).is_read_only() {
+                if let Some(why) = write_blocked(ctx, "DesktopUi") {
+                    return Err(why);
+                }
+            }
+            crate::uia_hand::run(ctx, input)
+        }
         "Cmd" => cmd(ctx, input),
         "PowerShell" => powershell(ctx, input),
         "Glob" => glob(ctx, input),
@@ -1840,6 +2414,9 @@ pub fn run(ctx: &Ctx, name: &str, input: &Value) -> Result<String, String> {
             Some(why) => Err(why),
             None => exit_worktree(ctx),
         },
+        // SetWorkspace（2026-12-01）：不写磁盘，但改工作区边界；审批卡由 main.rs 的
+        // needs_approval 负责，这里只做「路径存在 + 不在 worktree 内」的落地校验。
+        "SetWorkspace" => set_workspace(ctx, input),
         other => Err(format!("Unknown tool: {other}")),
     }
 }
@@ -1850,7 +2427,7 @@ pub fn run(ctx: &Ctx, name: &str, input: &Value) -> Result<String, String> {
 pub fn summarize_args(input: &Value) -> String {
     let raw = input.to_string();
     let masked = crate::log::mask_secrets(&raw);
-    crate::log::truncate_chars(&masked, 400).replace('\r', " ").replace('\n', " ")
+    crate::log::truncate_chars(&masked, 400).replace(['\r', '\n'], " ")
 }
 
 // ── 路径解析与越界拦截 ───────────────────────────────────────────
@@ -1895,12 +2472,15 @@ fn resolve(ctx: &Ctx, raw: &str) -> PathBuf {
 /// （`<exe 根>\temp\worktrees`，见 [`worktree_root`]），那**不在 `cwd` 之内**，
 /// 由启动时并进的 `add_dirs` 放行（与 `output_dir` / `image_dir` 同法）；
 /// 原始工作区里的文件也照旧可达。
+/// 有效工作目录（相对路径解析 / shell 落点）：worktree 覆盖 > 会话工作区覆盖 > 进程 cwd。
 fn effective_cwd(ctx: &Ctx) -> PathBuf {
-    ctx.worktree
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .unwrap_or_else(|| ctx.cwd.clone())
+    if let Some(dir) = ctx.worktree.lock().ok().and_then(|g| g.clone()) {
+        return dir;
+    }
+    if let Some(dir) = ctx.workspace.lock().ok().and_then(|g| g.clone()) {
+        return dir;
+    }
+    ctx.cwd.clone()
 }
 
 // ── 子目录记忆懒加载的「触达判据」（2026-10-12，§待办 3-1a 子目录级）──────
@@ -1994,13 +2574,28 @@ pub fn eligible_subdir(cwd: &Path, dir: &Path) -> bool {
 }
 
 /// 工作区锁生效时，路径必须落在 cwd 或 `--add-dir` 之内。
+///
+/// CMD-028 P0-6：判据改用 [`path_is_within`]（Windows 大小写不敏感 + 剥 `\\?\` +
+/// canonicalize 已存在祖先）。原来两侧都走 `Path::starts_with`：
+///   · 用户配的 `--add-dir D:\Work` 与磁盘上真实的 `d:\work` 拼法不同时，**该放行的被拒**；
+///   · 反过来，`\\?\D:\Work\x` 这类 canonicalize 产物与 `D:\Work` 组件对不上时，
+///     前缀判断失效 —— 这条方向是**越界放行**，比前者严重得多。
 fn guard(ctx: &Ctx, path: &Path) -> Result<(), String> {
-    if !ctx.locked {
+    let switched = ctx
+        .workspace
+        .lock()
+        .ok()
+        .map(|g| g.is_some())
+        .unwrap_or(false);
+    // 起手没配工作区 = 全系统可访问；但模型通过 SetWorkspace 明确切到某个项目后，
+    // 即使原进程是「未锁」档，也把边界收到新工作区（否则预览是只读、agent 却能写满盘）。
+    if !ctx.locked && !switched {
         return Ok(());
     }
-    let inside = std::iter::once(&ctx.cwd)
+    let root = effective_cwd(ctx);
+    let inside = std::iter::once(&root)
         .chain(ctx.add_dirs.iter())
-        .any(|root| path.starts_with(root));
+        .any(|root| path_is_within(path, root));
     // 技能目录是**用户明确要 AI 能写**的那一个例外（见 `inside_skills_dir`）。
     if inside || inside_skills_dir(path) {
         Ok(())
@@ -2008,12 +2603,13 @@ fn guard(ctx: &Ctx, path: &Path) -> Result<(), String> {
         Err(format!(
             "Access denied: {} is outside the workspace ({})",
             path.display(),
-            ctx.cwd.display()
+            root.display()
         ))
     }
 }
 
-/// 路径是否落在**技能目录**之内（`LUNAC_SKILLS_DIR` = `<exe 根>\skills`）。
+/// 路径是否落在**技能目录**之内（CMD-047A：`LUNAC_AI_EXTENSIONS_DIR`，回退
+/// `LUNAC_SKILLS_DIR` = `<exe 根>\skills` / `<exe 根>\plugin-data\ai\extensions`）。
 ///
 /// **为什么单独开这道口子**（2026-10-06，q3 第 5 步）：用户 2026-10-05 明确要
 /// 「让 AI 在运行时自行查找或生成 skill，**动手前提醒用户**」。未锁工作区时这本来就成立
@@ -2027,33 +2623,124 @@ fn guard(ctx: &Ctx, path: &Path) -> Result<(), String> {
 /// 判据与 `guard` 主路径同一条口径：**词法规范化后按组件比**。`resolve` 已经去过 `.` / `..`，
 /// 所以 `<exe 根>\skills\..\config\ai.json` 会先被化成 `<exe 根>\config\ai.json`，落不进这里。
 fn inside_skills_dir(path: &Path) -> bool {
-    let Ok(raw) = std::env::var("LUNAC_SKILLS_DIR") else {
+    let Some(dir) = crate::extensions_dir() else {
         return false;
     };
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return false;
-    }
-    path_is_within(path, Path::new(raw))
+    path_is_within(path, &dir)
 }
 
 /// 「`path` 是否在 `root` 之内」的**纯判据**（抽出来是为了能单测，且不碰进程级环境变量）。
-/// 两边都过 [`normalize`]；空 `root` 一律 false（没配就等于不开这道口子）。
-fn path_is_within(path: &Path, root: &Path) -> bool {
-    let root = normalize(root);
-    !root.as_os_str().is_empty() && path.starts_with(&root)
+///
+/// CMD-028 P0-6：原来的实现是 `path.starts_with(normalize(root))` —— 在 Windows 上这是
+/// **三条真实的绕过**：
+///   ① **大小写**：`Path::starts_with` 逐组件做**字节**比较，而 NTFS 大小写不敏感。
+///      `--add-dir D:\Work` 配上真实存在的 `d:\work\secret.txt` ⇒ 判成「不在工作区」，
+///      于是 `guard` 该放行的拒绝了；反过来配 `d:\work`、给 `D:\WORK\x` 时，某些调用点
+///      把「不在」当「不受管」，就是**越界**。两种错方向都出现，所以不能靠字节比；
+///   ② **`\\?\` 前缀**：canonicalize 在 Windows 上返回 `\\?\D:\a\b`。
+///      一侧带前缀、另一侧不带（`D:\a\b`）时组件对不上 ⇒ 前缀判断直接失效；
+///   ③ **8.3 短名 / 符号链接**：`PROGRA~1` 与 `Program Files` 是同一目录，词法比不出来。
+///
+/// 处理口径（不引新依赖，全部在现有能力内）：
+///   · `\\?\UNC\srv\share` → `\\srv\share`、`\\?\D:\x` → `D:\x`（剥掉扩展前缀）；
+///   · 两边各取**已存在的最深祖先**做 `canonicalize`（这一步解决短名 / 符号链接 /
+///     大小写），再拼回不存在的尾巴（词法规范化）。路径多半还不存在（`Write` 的目标），
+///     所以不能直接 canonicalize 整条；
+///   · 最后逐组件 **ASCII 不区分大小写**比较（Windows 的卷语义；不做 Unicode 折叠 ——
+///     文件名比较上那会引入比它解决的问题更多的不确定性）。
+pub(crate) fn path_is_within(path: &Path, root: &Path) -> bool {
+    within_components(path, root)
+}
+
+/// `path_is_within` 的实现主体（纯函数）。
+fn within_components(path: &Path, root: &Path) -> bool {
+    let root = normalize(&strip_verbatim(root));
+    if root.as_os_str().is_empty() {
+        return false;
+    }
+    let path = normalize(&strip_verbatim(path));
+    // 先试词法（快路径，绝大多数调用点两边都存在且大小写一致）
+    if components_prefix_eq(&path, &root) {
+        return true;
+    }
+    // 再试「真实路径」：把两边各自**已存在的最深祖先** canonicalize 后重比一次。
+    let (rp, rr) = (canonical_prefix(&path), canonical_prefix(&root));
+    rp.as_deref()
+        .zip(rr.as_deref())
+        .map(|(p, r)| components_prefix_eq(p, r))
+        .unwrap_or(false)
+}
+
+/// 剥掉 Windows 的扩展长度前缀：`\\?\D:\a` → `D:\a`，`\\?\UNC\srv\s` → `\\srv\s`。
+fn strip_verbatim(p: &Path) -> PathBuf {
+    let s = p.as_os_str().to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    if let Some(rest) = s.strip_prefix(r"\??\") {
+        return PathBuf::from(rest);
+    }
+    p.to_path_buf()
+}
+
+/// 逐组件的**大小写不敏感**前缀比较。
+///
+/// 不用 `Path::starts_with`：它对 `OsStr` 做字节比较。这里按组件比、两边转成小写
+/// （Windows 文件名比较的既成口径）。
+fn components_prefix_eq(path: &Path, root: &Path) -> bool {
+    let p: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let r: Vec<String> = root
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    !r.is_empty() && p.len() >= r.len() && p[..r.len()] == r[..]
+}
+
+/// 把**已存在的最深祖先** canonicalize，再拼回不存在的尾巴。
+///
+/// 返回 `None` = 连根都不存在（那就没法谈「真实路径」，交给词法结果）。
+/// 为什么要它：`D:\PROGRA~1\x` 与 `D:\Program Files\x` 是同一个位置，
+/// 只有 `canonicalize` 能把它折成同一个字符串 —— 否则 8.3 短名就是一条绕过。
+fn canonical_prefix(p: &Path) -> Option<PathBuf> {
+    let mut cur = p.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&cur) {
+            let mut out = strip_verbatim(&real);
+            for t in tail.iter().rev() {
+                out.push(t);
+            }
+            return Some(normalize(&out));
+        }
+        let parent = cur.parent()?.to_path_buf();
+        {
+            let name = cur.file_name()?;
+            tail.push(name.to_os_string())
+        }
+        cur = parent;
+    }
 }
 
 // ── 读禁目录（2026-10-13，桌宠模型目录保护）─────────────────────────
 
 /// 路径是否落在任一**读禁目录**之内（命中返回该目录的归一化路径，供错误信息用）。
 ///
-/// 与 [`path_is_within`] **同源**（两边都过 [`normalize`]）—— **不新造第二套路径归一**
-/// （见 `forbidden.md` §禁用 62）。空目录项一律跳过。
+/// 与 [`path_is_within`] **同源**（大小写不敏感 + 剥 `\\?\` + canonicalize 已存在祖先）——
+/// **不新造第二套路径归一**（见 `forbidden.md` §禁用 62）。空目录项一律跳过。
+///
+/// CMD-028 P0-6 之前的实现是 `path.starts_with(normalize(root))`：`LUNAC_DENY_READ_DIRS`
+/// 里写的 `D:\ws\PetModels`、工具的 `Read` 传 `d:\ws\petmodels\a.txt`，字节不等 ⇒
+/// **禁读目录被整个绕过**。这条闸保护的是桌宠模型目录，绕过就真的读到用户私有文件了。
 fn in_deny_read_dirs(dirs: &[PathBuf], path: &Path) -> Option<PathBuf> {
     dirs.iter().find_map(|root| {
-        let root = normalize(root);
-        (!root.as_os_str().is_empty() && path.starts_with(&root)).then_some(root)
+        let normalized = normalize(&strip_verbatim(root));
+        (path_is_within(path, &normalized)).then_some(normalized)
     })
 }
 
@@ -2115,6 +2802,26 @@ pub(crate) fn lsp_root(ctx: &Ctx) -> PathBuf {
 
 // ── Read ─────────────────────────────────────────────────────────
 
+/// Compute the `[start, end)` line window for [`read`].
+///
+/// `limit` omitted ⇒ [`READ_DEFAULT_LINES`] (800, CMD-084 P1-3); explicit values are
+/// clamped to [`MAX_READ_LINES`]. Zero-based `start` is always clamped to the file length.
+fn read_window(input: &Value, total_lines: usize) -> (usize, usize) {
+    let offset = input
+        .get("offset")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .max(1) as usize;
+    let limit = input
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(READ_DEFAULT_LINES as u64)
+        .min(MAX_READ_LINES as u64) as usize;
+    let start = (offset - 1).min(total_lines);
+    let end = start.saturating_add(limit).min(total_lines);
+    (start, end)
+}
+
 fn read(ctx: &Ctx, input: &Value) -> Result<String, String> {
     let path = resolve(ctx, &str_arg(input, "file_path")?);
     guard_read(ctx, &path)?;
@@ -2146,22 +2853,17 @@ fn read(ctx: &Ctx, input: &Value) -> Result<String, String> {
             bytes.len() / 1024,
         ));
     }
-    let text = String::from_utf8_lossy(&bytes);
+    // CMD-028 P1-28：UTF-16 文本（`Set-Content -Encoding Unicode` 的默认产物）按
+    // UTF-8 读出来是「每个字符后面跟一个 NUL」的乱码。先认 BOM，再按无 BOM 的
+    // UTF-16LE 判一次（判据与 `is_binary` 同源，避免两处口径打架）。
+    let text = match detect_text_encoding(&bytes) {
+        TextEncoding::Utf16Le => decode_utf16(&bytes, false),
+        TextEncoding::Utf16Be => decode_utf16(&bytes, true),
+        TextEncoding::Utf8 => String::from_utf8_lossy(&bytes).into_owned(),
+    };
     let lines: Vec<&str> = text.lines().collect();
 
-    let offset = input
-        .get("offset")
-        .and_then(Value::as_u64)
-        .unwrap_or(1)
-        .max(1) as usize;
-    let limit = input
-        .get("limit")
-        .and_then(Value::as_u64)
-        .unwrap_or(MAX_READ_LINES as u64)
-        .min(MAX_READ_LINES as u64) as usize;
-
-    let start = (offset - 1).min(lines.len());
-    let end = start.saturating_add(limit).min(lines.len());
+    let (start, end) = read_window(input, lines.len());
 
     let mut out = String::new();
     for (i, line) in lines[start..end].iter().enumerate() {
@@ -2185,37 +2887,33 @@ fn read(ctx: &Ctx, input: &Value) -> Result<String, String> {
 // 这里按「规范化小写路径」哈希到 64 个分片锁之一：同文件必串行，不同文件互不影响。
 const WRITE_LOCK_SHARDS: usize = 64;
 
-fn write_lock_for(path: &Path) -> &'static Mutex<()> {
+/// 64 个分片锁本体（进程级、只初始化一次）。
+///
+/// 单拆出来是为了让 `apply_patch` 能按**分片下标**去重再加锁（CMD-100B）：两条不同路径
+/// 哈希到同一分片时，按路径去重挡不住「同一线程二次锁同一把 `Mutex`」的自死锁。
+fn write_lock_shards() -> &'static Vec<Mutex<()>> {
     static SHARDS: OnceLock<Vec<Mutex<()>>> = OnceLock::new();
-    let shards = SHARDS.get_or_init(|| (0..WRITE_LOCK_SHARDS).map(|_| Mutex::new(())).collect());
-    // 小写化：Windows 路径大小写不敏感，`C:\A.rs` 与 `c:\a.rs` 必须是同一把锁。
+    SHARDS.get_or_init(|| (0..WRITE_LOCK_SHARDS).map(|_| Mutex::new(())).collect())
+}
+
+/// 路径 → 分片下标（小写化后 FNV-1a）。
+///
+/// 小写化：Windows 路径大小写不敏感，`C:\A.rs` 与 `c:\a.rs` 必须是同一把锁。
+fn write_lock_shard_index(path: &Path) -> usize {
     let key = path.to_string_lossy().to_lowercase();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in key.as_bytes() {
         hash ^= *byte as u64;
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    &shards[(hash as usize) % WRITE_LOCK_SHARDS]
+    (hash as usize) % WRITE_LOCK_SHARDS
+}
+
+fn write_lock_for(path: &Path) -> &'static Mutex<()> {
+    &write_lock_shards()[write_lock_shard_index(path)]
 }
 
 // ── Write ────────────────────────────────────────────────────────
-
-/// 写入内容的静态安全分析（2026-09-20，原 backlog A6；规则集见 `content_safety.rs`）。
-///
-/// 命中就往返回文本里附一句，**如实告知模型**。为什么工具侧也要报一次：审批卡上那
-/// 份是给**用户**看的，模型看不到 —— 不报的话它不知道用户为什么被多问了一次，
-/// 下次还会照着写同样的东西。
-fn secret_note(text: &str) -> String {
-    let report = crate::content_safety::analyze(text);
-    if report.is_clean() {
-        return String::new();
-    }
-    format!(
-        "\n[static analysis flagged possible credentials in this content: {}. \
-         If it is a real secret, prefer an environment variable or a gitignored file.]",
-        report.summary()
-    )
-}
 
 /// 写入前的编码闸（2026-11-05，§待办 1-17 第 5 条）。
 ///
@@ -2225,18 +2923,26 @@ fn secret_note(text: &str) -> String {
 ///   · `neck-ab.cmd` 是 UTF-8 无 BOM，`cmd.exe` 按系统代码页 936 解码中文注释，
 ///     `if (...) else (...)` 解析崩溃、`ren` 一次都没执行，窗口一闪而过。
 ///
-/// 规则：任何写入一律去掉开头的 BOM；`.cmd` / `.bat` 的正文必须是纯 ASCII，
-/// 否则直接拒绝，并告诉模型把逻辑放进 `.mjs` / `.ps1`、`.cmd` 只留一行 ASCII 壳。
-fn normalize_write_content(path: &Path, content: &str) -> Result<String, String> {
-    let mut text = content;
-    if let Some(stripped) = text.strip_prefix('\u{feff}') {
-        text = stripped;
-    }
+/// 规则：任何写入一律去掉开头的 BOM —— **`BOM_EXT` 里的例外保留**；`.cmd` / `.bat` 的正文
+/// 必须是纯 ASCII，否则直接拒绝，并告诉模型把逻辑放进 `.mjs` / `.ps1`、`.cmd` 只留一行
+/// ASCII 壳。
+///
+/// CMD-028 P1-28：`.ps1` / `.nsi` 原来被「一律去 BOM」误伤 —— 而且与本项目自己的教训
+/// 直接冲突（见 `Cargo.toml` 里 ImageAnnotate 那段注释：2026-10-27 的中文乱码根因正是
+/// **PowerShell 5.1 按 GB2312 读无 BOM 的 .ps1**）。NSIS 的 `.nsi` 同样靠 BOM 判 UTF-8。
+/// 所以这几个扩展名：**输入的 BOM 原样保留**；不带 BOM 但含非 ASCII 时**补一个 BOM**
+/// （否则 Windows PowerShell 5.1 会按 936 解码，脚本里的中文一律变乱码）。
+pub(crate) fn normalize_write_content(path: &Path, content: &str) -> Result<String, String> {
+    const BOM: char = '\u{feff}';
+    let has_bom = content.starts_with(BOM);
+    let text = content.strip_prefix(BOM).unwrap_or(content);
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    // 需要 UTF-8 BOM 的扩展名（见上）
+    let wants_bom = matches!(ext.as_str(), "ps1" | "psm1" | "nsi" | "nsh");
     if matches!(ext.as_str(), "cmd" | "bat") {
         if let Some((i, ch)) = text.char_indices().find(|(_, c)| !c.is_ascii()) {
             return Err(format!(
@@ -2247,6 +2953,10 @@ fn normalize_write_content(path: &Path, content: &str) -> Result<String, String>
                 path.display()
             ));
         }
+    }
+    if wants_bom && (has_bom || !text.is_ascii()) {
+        // 原本有 BOM ⇒ 保留；原本没有但含非 ASCII ⇒ 补上（PowerShell 5.1 / NSIS 的判据）。
+        return Ok(format!("{BOM}{text}"));
     }
     Ok(text.to_string())
 }
@@ -2266,7 +2976,13 @@ fn write(ctx: &Ctx, input: &Value) -> Result<String, String> {
             fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
     }
-    fs::write(&path, content.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+    // CMD-028 P1-28：**原子写**（同目录临时文件 + rename）。
+    //
+    // `fs::write` 是先截断再写：进程在两步之间被打断（用户点停止 / 崩溃 / 断电），
+    // 磁盘上留下的是一个**空文件或半截文件** —— 而这正是 `Write` 最常见的用法
+    // （覆盖一个正在被 `cargo` / `node` 读的源码）。rename 于同卷是原子的，
+    // 读到旧版或新版，不会读到「什么都不剩」。
+    write_atomic(&path, content.as_bytes())?;
     Ok(format!(
         "Wrote {} bytes to {}",
         content.len(),
@@ -2274,16 +2990,59 @@ fn write(ctx: &Ctx, input: &Value) -> Result<String, String> {
     ))
 }
 
+/// 同目录临时文件 + `rename`（同卷 rename 是原子的）。
+///
+/// 临时文件名带进程 id + 纳秒：并行子代理写同一个目录时不会互相踩（`write_lock_for`
+/// 只保证同一个**目标路径**串行）。
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "out".to_string());
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_file_name(format!(".{file_name}.{}.{stamp}.tmp", std::process::id()));
+    let write_tmp = || -> Result<(), String> {
+        let mut f = fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        // 落盘再 rename：否则「rename 成功但内容仍在页缓存」，断电后可能只剩空文件。
+        f.sync_all().map_err(|e| format!("{}: {e}", tmp.display()))?;
+        Ok(())
+    };
+    if let Err(e) = write_tmp() {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // rename 失败（目标被独占打开）⇒ 清掉临时文件，并把原始错误交出去。
+            let _ = fs::remove_file(&tmp);
+            Err(format!("{}: {e}", path.display()))
+        }
+    }
+}
+
 // ── Edit ─────────────────────────────────────────────────────────
 
 /// `old_string` 没找到时的最近似行：取 `old` 里最长的一行（>= 8 字），在文件里按
 /// 空白折叠后匹配。命中就返回 1-based 行号 + 片段，让模型只重读这一小段。
+///
+/// 一行 >= 8 字都没有时（`fn f() {` 这种短签名片段很常见）退到「最长且 >= 3 字」的
+/// 非空行 —— 有提示总比一句干巴巴的 `not found` 强，而 >= 3 字的下限把 `}` / `);`
+/// 这类纯符号行挡在外面（它们几乎命中任意一行，等于误导）。
 fn nearest_line_hint(text: &str, old: &str) -> Option<(usize, String)> {
-    let needle = old
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.chars().count() >= 8)
-        .max_by_key(|line| line.chars().count())?;
+    let longest_at_least = |min: usize| {
+        old.lines()
+            .map(str::trim)
+            .filter(|line| line.chars().count() >= min)
+            .max_by_key(|line| line.chars().count())
+    };
+    let needle = longest_at_least(8).or_else(|| longest_at_least(3))?;
     let needle = needle.split_whitespace().collect::<Vec<_>>().join(" ");
     if needle.is_empty() {
         return None;
@@ -2318,7 +3077,22 @@ fn edit(ctx: &Ctx, input: &Value) -> Result<String, String> {
         .unwrap_or(false);
 
     let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let count = text.matches(&old).count();
+    // `Read` 是拿 `str::lines()` 渲染的（行尾的 `\r` 被吃掉），所以调用方给的多行
+    // `old_string` 一律是 LF；而 Windows 上的目标文件常是 CRLF ⇒ 直接匹配 0 次，
+    // 报出来的就是「old_string not found」。命中 0 次时用 CRLF 形态重试一次，
+    // 且 `new` 一起换成 CRLF —— 否则一次编辑就把目标段落混成混合行尾。
+    let mut old = old;
+    let mut new = new;
+    let mut count = text.matches(&old).count();
+    if count == 0 && !old.contains("\r\n") && old.contains('\n') && text.contains("\r\n") {
+        let old_crlf = old.replace('\n', "\r\n");
+        let crlf_count = text.matches(&old_crlf).count();
+        if crlf_count > 0 {
+            new = new.replace('\n', "\r\n");
+            old = old_crlf;
+            count = crlf_count;
+        }
+    }
     if count == 0 {
         // 2026-11-21 长跑：Edit 失败后模型会整文件重读再猜，140 次工具里最常见的浪费。
         // 这里直接给最近似的一行（行号 + 片段），让它只重读那一小段。
@@ -2343,10 +3117,8 @@ fn edit(ctx: &Ctx, input: &Value) -> Result<String, String> {
     let updated = normalize_write_content(&path, &updated)?;
     fs::write(&path, updated.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(format!(
-        "Edited {}: replaced {count} occurrence(s){}",
-        path.display(),
-        // 只扫**写进去的** `new` —— `old` 是被删掉的内容，扫它没有意义
-        secret_note(&new)
+        "Edited {}: replaced {count} occurrence(s)",
+        path.display()
     ))
 }
 
@@ -2423,13 +3195,13 @@ fn notebook_edit(ctx: &Ctx, input: &Value) -> Result<String, String> {
     }
     // cell 是否带 id（nbformat 4.5+ 要求；老 notebook 没有）—— 插入新 cell 时据此决定要不要
     // 生成 id，免得给老格式塞一个它不认的字段。
-    let uses_ids = doc.get("nbformat_minor").and_then(Value::as_u64).map_or(false, |m| m >= 5)
+    let uses_ids = doc.get("nbformat_minor").and_then(Value::as_u64).is_some_and(|m| m >= 5)
         || doc
             .get("cells")
             .and_then(Value::as_array)
-            .map_or(false, |a| a.iter().any(|c| c.get("id").is_some()));
+            .is_some_and(|a| a.iter().any(|c| c.get("id").is_some()));
 
-    let (summary, written) = {
+    let summary = {
         let cells = doc.get_mut("cells").and_then(Value::as_array_mut).ok_or_else(|| {
             format!("{} is not a Jupyter notebook (no \"cells\" array)", path.display())
         })?;
@@ -2437,13 +3209,10 @@ fn notebook_edit(ctx: &Ctx, input: &Value) -> Result<String, String> {
             NotebookMode::Delete => {
                 let i = locate_cell(cells, cell_id, cell_number, false, &path)?;
                 cells.remove(i);
-                (
-                    format!(
-                        "Deleted cell {i} from {} — {} cell(s) remain",
-                        path.display(),
-                        cells.len()
-                    ),
-                    String::new(),
+                format!(
+                    "Deleted cell {i} from {} — {} cell(s) remain",
+                    path.display(),
+                    cells.len()
                 )
             }
             NotebookMode::Replace => {
@@ -2459,26 +3228,20 @@ fn notebook_edit(ctx: &Ctx, input: &Value) -> Result<String, String> {
                         obj.insert("cell_type".into(), Value::String(ct.into()));
                     }
                 }
-                (
-                    format!(
-                        "Replaced the source of cell {i} in {} — {} cell(s) total",
-                        path.display(),
-                        cells.len()
-                    ),
-                    new_source.to_string(),
+                format!(
+                    "Replaced the source of cell {i} in {} — {} cell(s) total",
+                    path.display(),
+                    cells.len()
                 )
             }
             NotebookMode::Insert => {
                 let i = locate_cell(cells, cell_id, cell_number, true, &path)?;
                 let ct = cell_type.unwrap_or("code");
                 cells.insert(i, build_notebook_cell(ct, new_source, uses_ids));
-                (
-                    format!(
-                        "Inserted a {ct} cell at position {i} in {} — {} cell(s) total",
-                        path.display(),
-                        cells.len()
-                    ),
-                    new_source.to_string(),
+                format!(
+                    "Inserted a {ct} cell at position {i} in {} — {} cell(s) total",
+                    path.display(),
+                    cells.len()
                 )
             }
         }
@@ -2496,7 +3259,7 @@ fn notebook_edit(ctx: &Ctx, input: &Value) -> Result<String, String> {
         out.push('\n');
     }
     fs::write(&path, out.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(format!("{summary}{}", secret_note(&written)))
+    Ok(summary)
 }
 
 /// 解析目标 cell 的下标。`for_insert` 时允许等于 `cells.len()`（追加），且 `cell_id` 的
@@ -2668,6 +3431,203 @@ fn timeout_arg(input: &Value) -> u64 {
         .min(CMD_MAX_TIMEOUT_MS)
 }
 
+// ── ApplyPatch（CMD-040，2026-12-29）──────────────────────────────
+
+/// 多文件补丁：`{patch: "*** Begin Patch …"}`。
+///
+/// 校验顺序（任一不过 ⇒ **零写入**）：
+///   ① `write_blocked`（只读档 / 计划相位，与写类同源）；
+///   ② 语法解析（`apply_patch::parse`）；
+///   ③ **每一个**涉及路径过 `guard` —— 含 `Move to` 的目标：只查源路径的话，
+///      「改一个工作区里的文件、再 Move 到工作区外」就绕过了整道边界；
+///   ④ 两阶段执行（`apply_patch::apply`）：全部算完才落盘，落盘中途失败按原字节回滚。
+fn apply_patch(ctx: &Ctx, input: &Value) -> Result<String, String> {
+    if let Some(why) = write_blocked(ctx, "ApplyPatch") {
+        return Err(why);
+    }
+    let text = str_arg(input, "patch")?;
+    let patch = crate::apply_patch::parse(&text)?;
+    let base = effective_cwd(ctx);
+    for raw in patch.paths() {
+        guard(ctx, &resolve(ctx, &raw))?;
+    }
+    // 按**分片下标**去重取锁（CMD-100B）：如果直接按 `PathBuf` 去重，只能挡住「同一路径」，
+    // 挡不住「不同路径哈希到同一分片」—— 64 个分片下，一个多文件补丁只要 >= 2 个文件撞进
+    // 同一分片（`plugin_window.cpp` + `theme.dart` 就撞过），同一线程就会二次锁同一把
+    // `std::sync::Mutex` → 永久 0% CPU 自死锁。
+    // `BTreeSet<usize>` 既按分片去重，又给出**升序**：所有线程按同一顺序加锁，也不会有 AB-BA。
+    let shard_indices: std::collections::BTreeSet<usize> = patch
+        .paths()
+        .iter()
+        .map(|raw| write_lock_shard_index(&resolve(ctx, raw)))
+        .collect();
+    let shards = write_lock_shards();
+    let _locks: Vec<std::sync::MutexGuard<'static, ()>> = shard_indices
+        .iter()
+        .map(|index| {
+            shards[*index]
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        })
+        .collect();
+    let out = crate::apply_patch::apply(&patch, &base)?;
+    crate::log::info(format!("ApplyPatch {}", patch.paths().join(",")));
+    Ok(out)
+}
+
+// ── SandboxExec（CMD-040，2026-12-29）────────────────────────────
+
+/// 内核沙箱里跑一条命令。
+///
+/// 与 `Cmd` 的区别**不在命令文本上**：`bash_safety` 只看命令长什么样，这一件换的是
+/// 进程拿到手的令牌（AppContainer / 受限令牌 / job_only，见 `sandbox_win.rs`）。
+/// 输出第一行恒为 `[sandbox: <实际级别> | mode=… | net=… | exit=…]`，
+/// 第三行起是 `honesty_note()`（这一级到底管住了什么、没管住什么）——
+/// **降级必须让模型看见**，否则它会按「已经隔离」去描述这次运行。
+fn sandbox_exec(ctx: &Ctx, input: &Value) -> Result<String, String> {
+    let command = str_arg(input, "command")?;
+    let mode_raw = input
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("workspace-write");
+    let mode = crate::sandbox_win::SandboxMode::parse(mode_raw).ok_or_else(|| {
+        format!(
+            "invalid mode \"{mode_raw}\": use read-only, workspace-write or full-access"
+        )
+    })?;
+    let network = input
+        .get("network")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let timeout = input
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(CMD_TIMEOUT_MS)
+        .clamp(1_000, CMD_MAX_TIMEOUT_MS);
+    let cwd = match input.get("cwd").and_then(Value::as_str) {
+        Some(raw) if !raw.trim().is_empty() => Some(resolve(ctx, raw)),
+        _ => Some(effective_cwd(ctx)),
+    };
+    if let Some(dir) = cwd.as_ref() {
+        if !dir.is_dir() {
+            return Err(format!("cwd is not a directory: {}", dir.display()));
+        }
+    }
+
+    // 写类判定：只有 `read-only` 之外的两档才受「只读档 / 计划相位」拦（只读档**正好**
+    // 是这两道闸想要的语义，所以照跑 —— 那是沙箱自己关得住的东西）。
+    if mode != crate::sandbox_win::SandboxMode::ReadOnly {
+        if let Some(why) = write_blocked(ctx, "SandboxExec") {
+            return Err(why);
+        }
+    }
+
+    // 命令文本仍然过一遍 `bash_safety`：沙箱挡的是权限，挡不住「在权限范围之内删掉
+    // 整个工作区」。这一条只是**告警**（审批卡上已经给用户看过），不在这里拦。
+    let report = crate::bash_safety::analyze(&command);
+    if !report.dangerous.is_empty() {
+        crate::log::warn(format!(
+            "SandboxExec 危险命令（{}）：{}",
+            report.dangerous.join(" / "),
+            command.chars().take(120).collect::<String>()
+        ));
+    }
+    let workspace = match mode {
+        crate::sandbox_win::SandboxMode::WorkspaceWrite => Some(effective_cwd(ctx)),
+        // 只读档：工作区也要**可读**（不然连 `dir` 都跑不通）。
+        crate::sandbox_win::SandboxMode::ReadOnly => Some(effective_cwd(ctx)),
+        crate::sandbox_win::SandboxMode::FullAccess => None,
+    };
+    let spec = crate::sandbox_win::SandboxSpec::new(mode, network, workspace);
+    let sandbox = crate::sandbox_win::Sandbox::prepare(spec);
+
+    // 取消源：直接读这次调用的 `ShellControl`（前端「停止」位）+ 本回合取消位。
+    let cancel = PolledCancel {
+        ctl: ctx.shell_control.clone(),
+        turn: crate::turn_cancel_handle(),
+    };
+    // 实时输出（与 `Cmd` 同一套 sink，见 `Ctx::tool_output`）：沙箱是一次性抓完再切片的，
+    // 所以按行切给 sink —— 只影响「什么时候看见」，最终文本仍是同一份。
+    let sink = ctx.tool_output.clone();
+
+    let outcome = crate::sandbox_win::exec(
+        &sandbox,
+        &command,
+        cwd.as_deref(),
+        Duration::from_millis(timeout),
+        MAX_PIPE_BYTES,
+        &cancel,
+    )?;
+
+    // 实时回传：与 `Cmd` 同一套 sink（前端命令卡边跑边看）。
+    if let Some(sink) = sink.as_ref() {
+        for line in outcome.stdout.split_inclusive('\n') {
+            sink("stdout", line);
+        }
+        for line in outcome.stderr.split_inclusive('\n') {
+            sink("stderr", line);
+        }
+    }
+
+    let mut text = outcome.header(mode, network);
+    text.push('\n');
+    text.push_str(&sandbox.honesty_note());
+    text.push('\n');
+    // 降级到「没有内核边界」那一级时，头部的 `mode=` / `net=` 只是**请求的档位**，
+    // 没有任何东西在执行它 —— 这一句必须单独出现，否则模型会拿 `mode=read-only`
+    // 当既成事实（那一行本身是准确的，但它回答的是「要什么」，不是「关住了什么」）。
+    if !outcome.meta.level.is_kernel_confined() {
+        text.push_str(
+            "[sandbox] mode= and net= above are the REQUESTED profile; this level does not \
+             enforce either of them.\n",
+        );
+    }
+    if outcome.meta.truncated {
+        text.push_str(&format!(
+            "[output truncated at {MAX_PIPE_BYTES} bytes per stream; rerun with a narrower command]\n"
+        ));
+    }
+    if !outcome.stdout.is_empty() {
+        text.push_str(&outcome.stdout);
+        if !outcome.stdout.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    if !outcome.stderr.is_empty() {
+        text.push_str("[stderr]\n");
+        text.push_str(&outcome.stderr);
+        if !outcome.stderr.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    Ok(apply_budget("SandboxExec", text))
+}
+
+/// `SandboxExec` 的取消源：**直接轮询**这次调用的控制块。
+///
+/// 为什么不复用 `sandbox_win::ShellCancel`：`ShellControl.stop` 是 `AtomicBool`（不是
+/// `Arc<AtomicBool>`）—— 前端置位的是**那一个**原子量，拷贝一份读数永远不会变化。
+/// 所以这里持有 `Arc<ShellControl>` 的共享所有权、每次询问时现读（25ms 一次，代价可以忽略）。
+struct PolledCancel {
+    ctl: Option<Arc<ShellControl>>,
+    turn: Arc<AtomicBool>,
+}
+
+impl crate::sandbox_win::CancelFlag for PolledCancel {
+    fn stop(&self) -> bool {
+        // CMD-053：改用控制块的统一判据 —— 回合级取消位要么走控制块、要么走下面
+        // 那条 `turn`（两者指向同一份真相源），这里不能只读 `stop`。
+        self.ctl
+            .as_ref()
+            .map(|c| c.is_stopped())
+            .unwrap_or(false)
+    }
+
+    fn turn_cancelled(&self) -> bool {
+        self.turn.load(Ordering::Relaxed)
+    }
+}
+
 /// 起进程 → 读干输出 → 超时 kill → 拼结果文本。
 /// `label` = 命令原文（截断后给「待办清单」里的后台区显示）—— 只用于转后台那一条路，
 /// 其余情况一个字都不用。传进来而不是从 `cmd` 反推：`cmd` 是拼好的 `Command`，
@@ -2685,6 +3645,12 @@ fn run_shell(ctx: &Ctx, cmd: &mut Command, timeout: u64, label: &str) -> Result<
         .stdin(if interactive { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // CMD-068：宿主私有变量（尤其是 `LUNAC_AI_CONFIG`）不得随 shell 命令下传 ——
+    // 子进程（`cargo test` / 旧测试二进制 / 任意脚本）一旦拿到它，就能覆盖用户真实的
+    // `config/ai.json`。子代理走 `Agent` 工具，不经过这里。
+    for key in SHELL_STRIPPED_ENV_VARS {
+        cmd.env_remove(key);
+    }
     // CREATE_NO_WINDOW —— GUI 宿主下不加会闪黑框
     #[cfg(windows)]
     {
@@ -2710,6 +3676,14 @@ fn run_shell(ctx: &Ctx, cmd: &mut Command, timeout: u64, label: &str) -> Result<
     if let Some(c) = child.as_ref() {
         crate::log::info(format!("shell[{prog}] spawn pid={}", c.id()));
     }
+    // CMD-028 P1-26：把子进程挂进 Windows Job Object（进程树回收）。
+    //
+    // 为什么 `Child::kill()` 不够：它只杀**直接子进程**（`cmd` / `powershell`），而
+    // `npm run dev` 起的 `node`、`cargo build` 起的 `rustc` 全是孙进程 —— 超时 / 用户
+    // 点「停止」之后它们继续跑、继续占端口，而模型已经被告知「已终止」。
+    // `ProcessTree` 默认**武装**（`Drop` 时真杀整棵树），所以函数内提前 `return` 也不会漏；
+    // 正常跑完 / 转后台时显式 `disarm()`（那两个含义都不是「该杀」）。
+    let mut tree = child.as_ref().map(crate::process_tree::ProcessTree::attach);
     let out_pipe: Option<ChildStdout> = child.as_mut().and_then(|c| c.stdout.take());
     let err_pipe = child.as_mut().and_then(|c| c.stderr.take());
     // 交互式终端（2026-10-05）：把子进程 stdin 的写端交给控制块 —— 前端键入经
@@ -2737,8 +3711,14 @@ fn run_shell(ctx: &Ctx, cmd: &mut Command, timeout: u64, label: &str) -> Result<
         // 控制块只在 `run_one_tool` 里装（见 `Ctx::shell_control`）：单测 / 子代理 /
         // 后台复盘拿到的都是 `None`，走不到这里，行为与改造前逐字节一致。
         if let Some(ctl) = &ctx.shell_control {
-            if ctl.stop.load(Ordering::Relaxed) {
+            // CMD-053：判据收口到 `is_stopped()` —— 命令卡停止键与回合级暂停是
+            // **两个独立的意图源**，任一置位都必须立刻收掉整棵进程树。
+            if ctl.is_stopped() {
                 if let Some(c) = child.as_mut() {
+                    if let Some(t) = tree.as_ref() {
+                        // 整棵树：`cmd` 下面挂着的 `node` / `python` 也一起收掉。
+                        t.kill_all();
+                    }
                     let _ = c.kill();
                     let _ = c.wait();
                 }
@@ -2751,6 +3731,10 @@ fn run_shell(ctx: &Ctx, cmd: &mut Command, timeout: u64, label: &str) -> Result<
                 // 先置「已移交」，再交出去 —— `run_one_tool` 收尾时按它决定**不注销**
                 // 这张登记（见 `ShellControl::handed_off`）。
                 ctl.handed_off.store(true, Ordering::Relaxed);
+                // 后台是「**有意**留下」⇒ 解除武装，别让 `Drop` 在移交之后把它杀掉。
+                if let Some(t) = tree.as_mut() {
+                    t.disarm();
+                }
                 backgrounded = Some(crate::hand_off_to_background(crate::BackgroundJob {
                     child: child.take().expect("转后台时 child 必然还在"),
                     h_out: h_out.take(),
@@ -2769,6 +3753,10 @@ fn run_shell(ctx: &Ctx, cmd: &mut Command, timeout: u64, label: &str) -> Result<
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
                 if started.elapsed() > Duration::from_millis(timeout) {
+                    // 超时同样按整棵树收（见上面 `ProcessTree` 的注释）。
+                    if let Some(t) = tree.as_ref() {
+                        t.kill_all();
+                    }
                     let _ = c.kill();
                     let _ = c.wait();
                     timed_out = true;
@@ -2779,6 +3767,13 @@ fn run_shell(ctx: &Ctx, cmd: &mut Command, timeout: u64, label: &str) -> Result<
             Err(e) => return Err(format!("wait failed: {e}")),
         }
     };
+    // 命令**自己跑完了** ⇒ 解除武装：它启动的常驻服务是用户要的（ComfyUI / dev server），
+    // 不该因为「命令结束」被连带杀掉。下面那条 `hand_off_now` 分支另行处理。
+    if status.is_some() {
+        if let Some(t) = tree.as_mut() {
+            t.disarm();
+        }
+    }
 
     // ── 等读线程收尾：**有界**，且这一等期间仍然响应「停止 / 后台」（2026-10-03 修）────
     // 子进程退出 **≠** 输出读完：`drain` 要等管道 **EOF**。若命令里 **detached 启动了一个
@@ -2792,7 +3787,9 @@ fn run_shell(ctx: &Ctx, cmd: &mut Command, timeout: u64, label: &str) -> Result<
     let mut hand_off_now = false;
     loop {
         if let Some(ctl) = &ctx.shell_control {
-            if ctl.stop.load(Ordering::Relaxed) {
+            // CMD-053：同上 —— 回合级暂停在「等读线程收尾」这一拍也必须看得见，
+            // 否则子进程已退出、管道被攥着时用户按停仍旧毫无反应。
+            if ctl.is_stopped() {
                 stopped_by_user = true;
                 break;
             }
@@ -2822,6 +3819,10 @@ fn run_shell(ctx: &Ctx, cmd: &mut Command, timeout: u64, label: &str) -> Result<
     if hand_off_now {
         // 子进程**已退出**，这里移交的是「还没读完的两个读线程」（`child` 仍在手上、
         // 但 `try_wait` 已见过它退出，交给后台只是让收尾线程按同一套逻辑收口）。
+        // 解除武装：真凶是「管道被别的进程攥着」，不是这个已经退出的 `cmd`。
+        if let Some(t) = tree.as_mut() {
+            t.disarm();
+        }
         if let (Some(child), Some(ctl)) = (child.take(), ctx.shell_control.clone()) {
             ctl.handed_off.store(true, Ordering::Relaxed);
             backgrounded = Some(crate::hand_off_to_background(crate::BackgroundJob {
@@ -3029,7 +4030,7 @@ impl ScanStamp {
             files: Vec::with_capacity(files.len()),
         };
         for d in dirs {
-            if let Some(t) = fs::metadata(d).and_then(|m| m.modified()).ok() {
+            if let Ok(t) = fs::metadata(d).and_then(|m| m.modified()) {
                 stamp.dirs.push((d.clone(), t));
             }
         }
@@ -3115,6 +4116,20 @@ fn scan_cache_put(key: String, output: &str, stamp: ScanStamp) {
 
 // ── Glob ─────────────────────────────────────────────────────────
 
+/// 命中路径的输出形态：分隔符统一成**当前平台的原生分隔符**。
+///
+/// 模式串必须是 `/`（glob crate 的口径，`\` 在它那儿是转义符），而 `glob` 是按
+/// `Path::push` 拼出结果路径的 —— push 会补一个**原生**分隔符，于是 Windows 上会吐出
+/// `D:/cc\lunac-master\LICENSE` 这种混合形态。这里一次性换成原生分隔符。
+fn native_separators(path: &Path) -> String {
+    let raw = path.display().to_string();
+    if std::path::MAIN_SEPARATOR == '/' {
+        raw
+    } else {
+        raw.replace('/', std::path::MAIN_SEPARATOR_STR)
+    }
+}
+
 fn glob(ctx: &Ctx, input: &Value) -> Result<String, String> {
     let pattern = str_arg(input, "pattern")?;
     let base = match input.get("path").and_then(Value::as_str) {
@@ -3123,11 +4138,43 @@ fn glob(ctx: &Ctx, input: &Value) -> Result<String, String> {
     };
     guard_read(ctx, &base)?;
 
+    // 模式以分隔符结尾 ⇒ 调用方要的是**目录**（`*/` = 直接子目录）。glob 的模式本身
+    // 不吃结尾的分隔符（`*/` 一条也匹配不到），所以匹配时去掉它、改用 `is_dir()` 过滤；
+    // 命中路径因此不带结尾分隔符，与文件条目不会混淆。
+    let dirs_only = pattern.ends_with('/') || pattern.ends_with('\\');
+    let trimmed = pattern.trim_end_matches(['/', '\\']);
+    let body = if dirs_only && !trimmed.is_empty() {
+        trimmed
+    } else {
+        pattern.as_str()
+    };
+
+    // CMD-028 P0-7：**边界先判，再扫**。
+    //
+    // 两条独立的越界形态，必须在把模式交给 `glob::glob_with` 之前拦掉：
+    //   ① 绝对模式（`D:\other\**\*.txt`）：原来绝对模式是**原样**交给 glob 的，等于
+    //      绕过 `base` 与工作区锁，可以直接列用户整个磁盘；
+    //   ② `..` 段（`../../**/*`）：拼进 `base` 后会被 glob 词法展开到 base 之外。
+    // 判据：先词法规范化「base + 模式」，起点必须仍在 base 之内。
+    if Path::new(&pattern).is_absolute() || body.split(['/', '\\']).any(|s| s == "..") {
+        let probe = if Path::new(&pattern).is_absolute() {
+            normalize(&strip_verbatim(Path::new(body)))
+        } else {
+            normalize(&base.join(body))
+        };
+        if !path_is_within(&probe, &base) {
+            return Err(format!(
+                "Access denied: pattern {pattern} escapes the search root ({})",
+                base.display()
+            ));
+        }
+    }
+
     // glob crate 以 `/` 为分隔符、`\` 是转义符 —— 必须转成正斜杠
     let joined = if Path::new(&pattern).is_absolute() {
-        pattern.clone()
+        body.to_string()
     } else {
-        format!("{}/{}", base.display(), pattern)
+        format!("{}/{}", base.display(), body)
     }
     .replace('\\', "/");
 
@@ -3139,20 +4186,48 @@ fn glob(ctx: &Ctx, input: &Value) -> Result<String, String> {
     let entries = glob::glob_with(&joined, opts).map_err(|e| format!("bad pattern: {e}"))?;
 
     let mut hits: Vec<String> = Vec::new();
-    for entry in entries {
-        if let Ok(p) = entry {
-            if p.is_file() {
-                hits.push(p.display().to_string());
-                if hits.len() >= MAX_ENTRIES {
-                    break;
-                }
-            }
+    // 截断要**说出来**：以前 `break` 掉再排序，模型看到的是「一共就这么点」的假象。
+    let mut truncated = false;
+    // deny 命中数：**要报出来**。静默跳过会让模型误以为「目录里没有文件」，
+    // 而实际情况是「有，但不给你看」—— 这两件事对下一步决策完全不同。
+    let mut denied = 0usize;
+    for entry in entries.flatten() {
+        let matched = if dirs_only {
+            entry.is_dir()
+        } else {
+            entry.is_file()
+        };
+        if !matched {
+            continue;
         }
+        // 每一条命中都过读类闸（P0-7）：`glob` 的遍历由库完成，库不知道我们的 deny /
+        // 工作区锁，所以出口这里必须逐条复判 —— 否则 `**/*` 会把禁读目录里的文件名
+        // 直接列给模型。
+        if guard_read(ctx, &entry).is_err() {
+            denied += 1;
+            continue;
+        }
+        if hits.len() >= MAX_ENTRIES {
+            truncated = true;
+            break;
+        }
+        hits.push(native_separators(&entry));
     }
     if hits.is_empty() {
-        return Ok(format!("No files matched {pattern}"));
+        return Ok(match denied {
+            0 => format!("No files matched {pattern}"),
+            n => format!("No files matched {pattern}（{n} 条命中落在禁读目录 / 工作区之外，已跳过）"),
+        });
     }
     hits.sort();
+    if truncated {
+        hits.push(format!(
+            "... (truncated at {MAX_ENTRIES} entries; narrow the pattern or path)"
+        ));
+    }
+    if denied > 0 {
+        hits.push(format!("... ({denied} 条命中落在禁读目录 / 工作区之外，已跳过)"));
+    }
     Ok(hits.join("\n"))
 }
 
@@ -3181,6 +4256,16 @@ fn grep(ctx: &Ctx, input: &Value) -> Result<String, String> {
         .build()
         .map_err(|e| format!("bad regex: {e}"))?;
 
+    // CMD-028 P1-28：`--glob` 过滤模式**编译一次**（原来每个文件编译一次）。
+    let filter_pat = match filter.as_deref() {
+        Some(f) => Some((
+            glob::Pattern::new(&f.replace('\\', "/"))
+                .map_err(|e| format!("bad glob: {e}"))?,
+            f.contains('/') || f.contains('\\'),
+        )),
+        None => None,
+    };
+
     // 重复扫描复用（§待办 1-17 第 6 条）：key 只由「参数 + 基目录」决定；
     // 是否仍然有效由 `ScanStamp` 用目录 / 文件 mtime 判定（见文件头的注释）。
     let cache_key = format!(
@@ -3201,13 +4286,17 @@ fn grep(ctx: &Ctx, input: &Value) -> Result<String, String> {
     if base.is_file() {
         files.push(base.clone());
     } else {
-        walk(&base, 0, &mut files, &mut dirs);
+        // CMD-028 P0-7：deny 目录在**下沉之前**剪掉（见 `walk` 的注释）。
+        walk(&base, 0, &mut files, &mut dirs, &ctx.deny_read_dirs);
     }
 
     let mut hits: Vec<String> = Vec::new();
+    // 截断要**说出来**（CMD-028 P1-28）：原来的 `break 'files` 之后什么都不说，
+    // 模型会以为「就这么多命中」。凡是封顶的路径，输出里必须有痕迹。
+    let mut truncated = false;
     'files: for file in &files {
-        if let Some(f) = &filter {
-            if !filter_match(f, file, &base) {
+        if let Some((pat, has_sep)) = &filter_pat {
+            if !filter_match(pat, *has_sep, file, &base) {
                 continue;
             }
         }
@@ -3222,15 +4311,16 @@ fn grep(ctx: &Ctx, input: &Value) -> Result<String, String> {
         let text = String::from_utf8_lossy(&bytes);
         for (i, line) in text.lines().enumerate() {
             if re.is_match(line) {
+                if hits.len() >= MAX_ENTRIES {
+                    truncated = true;
+                    break 'files;
+                }
                 hits.push(format!(
                     "{}:{}:{}",
                     file.display(),
                     i + 1,
                     clip_line(line.trim_end(), MAX_GREP_LINE_CHARS)
                 ));
-                if hits.len() >= MAX_ENTRIES {
-                    break 'files;
-                }
             }
         }
     }
@@ -3238,7 +4328,13 @@ fn grep(ctx: &Ctx, input: &Value) -> Result<String, String> {
     let out = if hits.is_empty() {
         format!("No matches for {pattern}")
     } else {
-        hits.join("\n")
+        let mut s = hits.join("\n");
+        if truncated {
+            s.push_str(&format!(
+                "\n... (truncated at {MAX_ENTRIES} matches; narrow the pattern or add a glob filter)"
+            ));
+        }
+        s
     };
     scan_cache_put(cache_key, &out, ScanStamp::capture(&dirs, &files));
     Ok(out)
@@ -3252,6 +4348,10 @@ struct SearchHit {
     url: String,
     snippet: String,
 }
+
+/// 一个兜底抓取源：`(显示名, 抓取函数)`。
+#[cfg(test)]
+type SearchSource = (&'static str, fn(&str, usize) -> Result<Vec<SearchHit>, String>);
 
 /// 主源服务商（`LUNAC_SEARCH_PROVIDER`，小写比较）。
 ///
@@ -3842,7 +4942,9 @@ fn parse_baidu(html: &str, count: usize) -> Vec<SearchHit> {
                 .find(|&&s| s > start)
                 .map(|&s| s - start)
                 .unwrap_or(rest.len());
-            let area = head_chars(rest, end);
+            // `end` 是**字节**偏移（`starts` 来自 `find_iter`），必须按字节切；
+            // 当成字符数会把 area 伸进后面几块，本块缺 h3 时标题就串到下一块去了。
+            let area = head_bytes(rest, end);
             // `mu` 是容器自身的属性，紧跟在 class 之后（实测在首 300 字符内）
             let url = mu
                 .captures(head_chars(area, 600))
@@ -3876,6 +4978,18 @@ fn throttle_scrape() {
         }
         *last = Instant::now();
     }
+}
+
+/// 取前 n 个**字节**（回退到字符边界）。给「边界本身就是字节偏移」的场景用。
+fn head_bytes(s: &str, n: usize) -> &str {
+    if s.len() <= n {
+        return s;
+    }
+    let mut end = n;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// 取前 n 个字符（按 UTF-8 边界切 —— 结果页里全是中文，按字节切会 panic）
@@ -4557,11 +5671,13 @@ fn pet_control(input: &Value) -> Result<String, String> {
         return Err("PetControl needs both \"action\" and \"name\".".into());
     }
     match action {
-        "hotkey" | "motion" | "param" | "expression" | "artmeshColor" => {}
+        // `chain`（CMD-061）：播放一条用户存好的动作链（`host.html` 的 `runAiAction`
+        // 已经认 `chain`，以前这里不认 —— 模型调了等于白调）。
+        "hotkey" | "motion" | "param" | "expression" | "artmeshColor" | "chain" => {}
         other => {
             return Err(format!(
                 "Unsupported PetControl action \"{other}\" — use hotkey / motion / param / \
-                 expression / artmeshColor."
+                 expression / artmeshColor / chain."
             ))
         }
     }
@@ -4821,20 +5937,52 @@ pub fn push_notification(input: &Value) -> Result<(String, Value), String> {
 // 分支（`ExitWorktree` 只切回、不动磁盘）。
 
 /// 在 `dir` 下跑一次 git：成功返回 stdout（trim），失败返回 stderr（trim）。
+///
+/// CMD-028 P1-28：**清掉 git 的继承式环境变量**后才跑。`GIT_DIR` / `GIT_WORK_TREE` /
+/// `GIT_INDEX_FILE` 是 git 透传给子进程的，父进程里若有一个（用户从自己的 hook 里启动
+/// 过 agent、或者某个 shell 集成留下的），这里所有 `git` 调用都会指向**另一个仓库** ——
+/// `EnterWorktree` 会在错的仓里建 worktree，`ExitWorktree` 会在错的仓里 checkout。
+/// 症状是「凭空多出一个工作区 / 分支莫名其妙变了」，而日志里一切正常。
 fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.args(args).current_dir(dir).stdin(Stdio::null());
+    for k in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_COMMON_DIR",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+    ] {
+        cmd.env_remove(k);
+    }
+    // 明确的 `--git-dir` / `--work-tree` 反过来也要防：从环境里删掉之后再把工作目录钉死，
+    // 让「跑哪个仓」只由 `dir` 决定。
+    //
+    // ⚠️ **不要**设 `GIT_CEILING_DIRECTORIES=dir`：ceiling 是「向上搜索到此为止」的边界，
+    // 而 git 是在 `dir` **之上**找仓库，把它设成 `dir` 正好把 `dir` 自己的 `.git` 也挡在
+    // 外面（实测：`rev-parse --show-toplevel` 返回空、退出码非零）。真正的隔离靠上面
+    // 那几个 `env_remove`；`dir` 本身由 `current_dir` 钉死。
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW —— 同 Cmd / PowerShell，GUI 下不闪黑框
     }
-    let out = cmd
-        .output()
+    let child = cmd
+        .spawn()
         .map_err(|e| format!("failed to run git (is it installed?): {e}"))?;
+    // CMD-028 P1-26：`git` 会派生子进程（`git-remote-https`、编辑器、credential helper）。
+    // 默认武装 ⇒ 走得早也不漏；正常收尾时 `disarm()`。
+    let mut tree = crate::process_tree::ProcessTree::attach(&child);
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("failed to run git: {e}"))?;
     if out.status.success() {
+        tree.disarm();
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
+        tree.disarm();
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         Err(if err.is_empty() {
             format!("git {} failed", args.first().copied().unwrap_or(""))
@@ -4903,14 +6051,15 @@ fn enter_worktree(ctx: &Ctx, input: &Value) -> Result<String, String> {
         }
     }
     // 必须是 git 仓库（`rev-parse --show-toplevel` 在非仓库里失败）。
-    let toplevel = run_git(&ctx.cwd, &["rev-parse", "--show-toplevel"]).map_err(|e| {
+    let base = effective_cwd(ctx);
+    let toplevel = run_git(&base, &["rev-parse", "--show-toplevel"]).map_err(|e| {
         format!(
             "Not a git repository (or git is unavailable) at {}: {e}",
-            ctx.cwd.display()
+            base.display()
         )
     })?;
     if toplevel.is_empty() {
-        return Err(format!("Not a git repository at {}.", ctx.cwd.display()));
+        return Err(format!("Not a git repository at {}.", base.display()));
     }
     let dir = worktree_root().join(worktree_dir_name(&toplevel, name));
     if dir.exists() {
@@ -4924,7 +6073,7 @@ fn enter_worktree(ctx: &Ctx, input: &Value) -> Result<String, String> {
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
     let dir_s = dir.to_string_lossy().to_string();
-    run_git(&ctx.cwd, &["worktree", "add", "-b", name, &dir_s])
+    run_git(&base, &["worktree", "add", "-b", name, &dir_s])
         .map_err(|e| format!("git worktree add failed: {e}"))?;
     if let Ok(mut g) = ctx.worktree.lock() {
         *g = Some(dir.clone());
@@ -4946,7 +6095,7 @@ fn enter_worktree(ctx: &Ctx, input: &Value) -> Result<String, String> {
         dir.display(),
         name,
         toplevel,
-        ctx.cwd.display()
+        base.display()
     ))
 }
 
@@ -4964,23 +6113,145 @@ fn exit_worktree(ctx: &Ctx) -> Result<String, String> {
     if let Ok(mut g) = ctx.worktree.lock() {
         *g = None;
     }
+    let back = effective_cwd(ctx);
     crate::log::info(format!(
         "ExitWorktree：有效工作目录回到 {}（worktree {} 保留在磁盘，未删除）",
-        ctx.cwd.display(),
+        back.display(),
         cur.display()
     ));
     Ok(format!(
         "Left the worktree. Your effective working directory is back to:\n{}\n\
          The worktree at {} and its branch were LEFT ON DISK (nothing deleted). Remove it later \
          with `git worktree remove <path>` when you no longer need it.",
-        ctx.cwd.display(),
+        back.display(),
         cur.display()
     ))
 }
 
-/// 递归收集文本文件（跳过 SKIP_DIRS，深度与数量封顶）
-fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) {
+/// `SetWorkspace`（2026-12-01）：切换**会话级**工作区。
+///
+/// 这是模型唯一能改「自己工作区根」的入口，且每次都要用户审批（`needs_approval`）。
+/// 切换后 `effective_cwd` / `guard` / shell / Glob / Grep 全部跟着走；预览窗由宿主收到
+/// `system/workspace_changed` 后写入 `chat_settings`，下一拍轮询就会显示新项目（只读）。
+///
+/// 限制：
+///   · 必须在 worktree 外（worktree 的优先级更高，切了也看不出效果）；
+///   · 目标必须是**已存在的目录**（不替用户创建）；
+///   · 不做任何文件移动 / 复制 / 删除。
+/// `SetWorkspace` 的落点黑名单（CMD-064）：盘符根、应用数据目录、读禁目录。
+///
+/// 切换工作区会改变**后续所有写入**的边界：审批卡只让用户看「切到哪个目录」，
+/// 切完之后真正的 `Write` / `Edit` 发生在别处。所以模型绝不能把它切到整盘根
+///（`C:\` / `D:\`）或放凭据 / 插件的目录 —— 那等于把审批真正保护的对象挪走。
+fn workspace_target_blocked(real: &Path, deny_read_dirs: &[PathBuf]) -> Option<String> {
+    // 盘符根 / UNC 根：`D:\` 的 parent 是 None；这类落点等于「整盘可写」。
+    if real.parent().is_none() {
+        return Some(format!(
+            "Refusing to switch the workspace to a drive root ({}). \
+             Pick a specific project folder instead.",
+            real.display()
+        ));
+    }
+    // 应用自己的数据根：`config\`（含 API Key）、`Modules\`（旧插件）、`plugins\`、
+    // `plugin-data\`（插件 KV）。任一组件命中即拒（大小写不敏感，与 NTFS 同口径）。
+    const RESERVED: [&str; 4] = ["config", "modules", "plugins", "plugin-data"];
+    for component in real.components() {
+        let std::path::Component::Normal(name) = component else {
+            continue;
+        };
+        let name = name.to_string_lossy();
+        if RESERVED.iter().any(|r| name.eq_ignore_ascii_case(r)) {
+            return Some(format!(
+                "Refusing to switch the workspace into a reserved application directory ({}). \
+                 Pick a normal project folder instead.",
+                real.display()
+            ));
+        }
+    }
+    // 读禁目录（`LUNAC_DENY_READ_DIRS`，如桌宠模型目录）：切进去 = 让后续读绕过同一道闸。
+    if let Some(root) = in_deny_read_dirs(deny_read_dirs, real) {
+        return Some(format!(
+            "Refusing to switch the workspace into a read-blocked directory ({}).",
+            root.display()
+        ));
+    }
+    None
+}
+
+fn set_workspace(ctx: &Ctx, input: &Value) -> Result<String, String> {
+    if let Some(cur) = ctx.worktree.lock().ok().and_then(|g| g.clone()) {
+        return Err(format!(
+            "You are inside a git worktree at {} — call ExitWorktree before switching the workspace.",
+            cur.display()
+        ));
+    }
+    let raw = input
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if raw.is_empty() {
+        return Err("SetWorkspace needs a non-empty \"path\".".into());
+    }
+    let candidate = resolve(ctx, raw);
+    let real = candidate.canonicalize().map_err(|e| {
+        format!(
+            "Workspace path does not exist or cannot be resolved ({}): {e}",
+            candidate.display()
+        )
+    })?;
+    let real = strip_verbatim(&real);
+    if !real.is_dir() {
+        return Err(format!("Not a directory: {}", real.display()));
+    }
+    let current = effective_cwd(ctx);
+    let current_real = strip_verbatim(
+        &current.canonicalize().unwrap_or_else(|_| current.clone()),
+    );
+    if real == current_real {
+        return Err(format!("Already working in {}.", real.display()));
+    }
+    if let Some(reason) = workspace_target_blocked(&real, &ctx.deny_read_dirs) {
+        return Err(reason);
+    }
+    if let Ok(mut g) = ctx.workspace.lock() {
+        *g = Some(real.clone());
+    }
+    crate::log::info(format!(
+        "SetWorkspace：工作区从 {} 切到 {}（用户已批准）",
+        current.display(),
+        real.display()
+    ));
+    Ok(format!(
+        "Workspace switched to:\n{}\n\
+         The user approved this change. Relative paths, shell commands and Glob/Grep default \
+         roots now resolve inside this folder, and the Lunac preview workspace follows it \
+         (editable, with diff and terminal). Nothing was moved, copied or deleted. Call \
+         SetWorkspace again to switch elsewhere.",
+        real.display()
+    ))
+}
+
+/// 递归收集文本文件（跳过 `SKIP_DIRS`、跳过 `deny` 命中的子树、深度与数量封顶）。
+///
+/// CMD-028 P0-7：`deny` 在**下沉之前**判 —— 原先是「扫完再过滤」，于是 deny 目录里的
+/// **文件名与目录结构**仍然进了 `dirs` / 中间结果，而且一棵巨大的 deny 子树会先把
+/// `MAX_ENTRIES * 5` 的名额吃光，导致合法目录里的文件一个都扫不到（这既是安全问题，
+/// 也是「Grep 对某些项目永远没结果」这个老 bug 的根因）。
+///
+/// `deny` 为空时行为与旧版一致（零成本）。
+fn walk(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+    dirs: &mut Vec<PathBuf>,
+    deny: &[PathBuf],
+) {
     if depth > MAX_DEPTH || out.len() >= MAX_ENTRIES * 5 {
+        return;
+    }
+    // 本层就在 deny 里 ⇒ **整棵子树不进去**（不是「进去再丢掉」）
+    if in_deny_read_dirs(deny, dir).is_some() {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else { return };
@@ -4990,40 +6261,123 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_dir() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if SKIP_DIRS.contains(&name.as_str()) {
+            if SKIP_DIRS.iter().any(|d| name.eq_ignore_ascii_case(d)) {
                 continue;
             }
-            walk(&path, depth + 1, out, dirs);
+            walk(&path, depth + 1, out, dirs, deny);
         } else if ft.is_file() {
             out.push(path);
         }
     }
 }
 
-/// 文件过滤器：含 `/` 的按相对路径匹配，否则只比对文件名
-fn filter_match(filter: &str, path: &Path, base: &Path) -> bool {
-    let filter = filter.replace('\\', "/");
-    if filter.contains('/') {
+/// 文件过滤器：含 `/` 的按相对路径匹配，否则只比对文件名。
+///
+/// `pattern` 由调用方**预先编译**（CMD-028 P1-28）：原来每个文件都 `glob::Pattern::new`
+/// 一次 —— 1 万个文件就是 1 万次编译，是 `Grep --glob` 慢的主因。
+fn filter_match(pattern: &glob::Pattern, filter_has_sep: bool, path: &Path, base: &Path) -> bool {
+    if filter_has_sep {
         let rel = path
             .strip_prefix(base)
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        glob::Pattern::new(&filter)
-            .map(|p| p.matches(&rel))
-            .unwrap_or(false)
+        pattern.matches(&rel)
     } else {
-        let name = path.file_name().map(|s| s.to_string_lossy().to_string());
-        match (glob::Pattern::new(&filter), name) {
-            (Ok(p), Some(n)) => p.matches(&n),
-            _ => false,
+        match path.file_name() {
+            Some(n) => pattern.matches(&n.to_string_lossy()),
+            None => false,
         }
     }
 }
 
-/// 前 8KB 有 NUL 字节即视为二进制
+/// 前 8KB 判定「是不是二进制」。
+///
+/// CMD-028 P1-28：原来只要 8KB 里出现**一个** NUL 就算二进制 —— 于是
+///   · 偏移 9000 以后才有 NUL 的文件被判成文本，`Grep` 会把整段乱码行吐给模型；
+///   · UTF-16LE 文本（Windows 上 `Set-Content -Encoding Unicode` 的默认产物）里
+///     **每个 ASCII 字符后面都跟着一个 NUL** ⇒ 一律被判成二进制，`Grep` / `Read`
+///     在这些文件上永远静默无结果。用户看到的是「文件明明有这个词，工具说没有」。
+///
+/// 现在的判据（三条，按代价从低到高）：
+///   ① 样本更宽（32KB）；
+///   ② **先识别 UTF-16**（见 [`detect_text_encoding`]）⇒ 那是文本，不是二进制；
+///   ③ 其余的按「不可打印字节占比」判：> 30% 才算二进制。单个 NUL 不再一票否决
+///      （真实二进制里绝不会只有零星几个）。
 fn is_binary(bytes: &[u8]) -> bool {
-    bytes.iter().take(8192).any(|&b| b == 0)
+    const SAMPLE: usize = 32 * 1024;
+    let s = &bytes[..bytes.len().min(SAMPLE)];
+    if s.is_empty() {
+        return false;
+    }
+    if detect_text_encoding(s) != TextEncoding::Utf8 {
+        return false; // ② UTF-16（带 BOM 或结构上像）⇒ 文本
+    }
+    // ③ 不可打印占比（NUL / 控制字符，排除 \t \n \r 与 ESC）
+    let bad = s
+        .iter()
+        .filter(|&&b| (b < 0x09 || (b > 0x0d && b < 0x20)) || b == 0x7f)
+        .count();
+    bad * 100 > s.len() * 30
+}
+
+/// 文本编码的最小判别（只分「UTF-8 系」与两种 UTF-16）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextEncoding {
+    /// UTF-8 / ASCII / GBK 等单字节或变长编码：都按 lossy UTF-8 读（GBK 会变替换符，
+    /// 这是既有行为，不改）。
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+}
+
+/// 判别 UTF-16：① BOM；② 结构（一半字节是 NUL 且集中在固定的奇/偶位）。
+///
+/// ② 是必要的：Windows 上大量 UTF-16 文件**没有** BOM（`Out-File` 默认就带，
+/// 但 `[IO.File]::WriteAllText` 不带），而它们的形态极其好认 —— 拉丁字符的高字节是 0。
+/// 门槛设成「样本里 >= 8 个双字节单元且 NUL 占 90% 以上」，中文 UTF-16 文件不满足
+/// （中文字节基本没有 0），但那类文件通常有 BOM；没有 BOM 的中文 UTF-16 会落到
+/// `Utf8` 分支并显示为乱码 —— 如实保留这个边界，不当成「已支持」。
+fn detect_text_encoding(bytes: &[u8]) -> TextEncoding {
+    const SAMPLE: usize = 32 * 1024;
+    let s = &bytes[..bytes.len().min(SAMPLE)];
+    if s.starts_with(&[0xFF, 0xFE]) {
+        return TextEncoding::Utf16Le;
+    }
+    if s.starts_with(&[0xFE, 0xFF]) {
+        return TextEncoding::Utf16Be;
+    }
+    let total = s.len() / 2;
+    if total < 8 {
+        return TextEncoding::Utf8;
+    }
+    let odd_nuls = s.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+    let even_nuls = s.iter().step_by(2).filter(|&&b| b == 0).count();
+    // 「一半位置是 NUL」还不够 —— 全 NUL 的二进制文件也满足它（两边都是 100%）。
+    // UTF-16 文本的特征是**一个字节位几乎全是 NUL，另一位几乎都不是**。
+    if odd_nuls * 100 >= total * 90 && even_nuls * 100 <= total * 10 {
+        TextEncoding::Utf16Le
+    } else if even_nuls * 100 >= total * 90 && odd_nuls * 100 <= total * 10 {
+        TextEncoding::Utf16Be
+    } else {
+        TextEncoding::Utf8
+    }
+}
+
+/// UTF-16 → `String`（坏码点用替换符，绝不 panic）。BOM 一并吃掉。
+fn decode_utf16(bytes: &[u8], big_endian: bool) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| {
+            if big_endian {
+                u16::from_be_bytes([c[0], c[1]])
+            } else {
+                u16::from_le_bytes([c[0], c[1]])
+            }
+        })
+        .collect();
+    let start = usize::from(matches!(units.first(), Some(0xFEFF)));
+    String::from_utf16_lossy(&units[start..])
 }
 
 // ── RepoMap（零依赖正则符号表，2026-10-14）──────────────────────────
@@ -5411,11 +6765,14 @@ fn repo_map(ctx: &Ctx, input: &Value) -> Result<String, String> {
 /// `LUNAC_LOG_LEVEL=debug` 能在日志里翻到），长构建日志/整页抓取经常因此表现成
 /// 「像是什么都没输出」。
 ///
+/// 预算按工具名分流（`spill_threshold`）：`Read` 32k（对齐 800 行窗口），其余 12k。
+///
 /// 落盘失败（磁盘满 / 无权限）时仍按内联预算收口，只把末尾说明换成「已丢弃」——
 /// 宁可让模型知道内容不全，也不能把十几万字符塞进上下文。
 pub fn apply_budget(name: &str, body: String) -> String {
+    let limit = spill_threshold(name);
     let total = body.chars().count();
-    if total <= SPILL_THRESHOLD {
+    if total <= limit {
         return body;
     }
     let lines = body.lines().count().max(1);
@@ -5441,6 +6798,15 @@ pub fn apply_budget(name: &str, body: String) -> String {
         None => "[全文落盘失败，超出部分已丢弃]".to_string(),
     };
     preview(&body, total, lines, &note)
+}
+
+/// 按工具名取内联预算：`Read` 用 32k（匹配 800 行窗口），其余维持 12k。
+fn spill_threshold(name: &str) -> usize {
+    if name == "Read" {
+        READ_SPILL_THRESHOLD
+    } else {
+        SPILL_THRESHOLD
+    }
 }
 
 /// 落盘正文按字节封顶（切在字符边界上）。返回 (正文, 是否被砍)。
@@ -5492,15 +6858,18 @@ pub fn prepare_output_dir() -> PathBuf {
     dir
 }
 
-/// worktree 落点根：`<exe 根>\temp\worktrees`（2026-10-11，落点从工作区根改到数据根）。
-///
-/// 与 [`output_dir`] / `image::image_dir` 同法 —— **不新增环境变量**，从 `log::log_dir()`
-/// 的父目录派生（`LUNAC_LOG_DIR` 优先，否则回退 `<agent.exe 目录>\temp\logs`），取父目录即
-/// `<exe 根>\temp`。
+/// worktree 落点根（CMD-047A）：`LUNAC_WORKTREES_DIR` 优先（= `<exe 根>\sandbox\worktrees`），
+/// 回退从 `log::log_dir()` 的父目录派生的 `worktrees`（老宿主口径，`<exe 根>\temp\worktrees`）。
 ///
 /// **为什么不建在 `<cwd>\.lunac-worktrees`**：那会在用户仓库里显出一个未跟踪目录。改到
 /// 应用自己的数据根后，用户仓库保持干净（对应 `EnterWorktree` 的迁移，见 [`enter_worktree`]）。
 pub fn worktree_root() -> PathBuf {
+    if let Ok(raw) = std::env::var("LUNAC_WORKTREES_DIR") {
+        let raw = raw.trim();
+        if !raw.is_empty() {
+            return PathBuf::from(raw);
+        }
+    }
     crate::log::log_dir()
         .parent()
         .map(Path::to_path_buf)
@@ -5546,7 +6915,11 @@ fn purge_old(dir: &Path) {
 /// 落盘文件的进程内序号：只读工具并行后会**同一毫秒落多个文件**，毫秒精度不够用。
 static SPILL_SEQ: AtomicUsize = AtomicUsize::new(0);
 
-/// 全文写盘，返回路径；文件名 `{毫秒}-{序号}-{工具名}.txt`。
+/// 全文写盘，返回路径；文件名 `{毫秒}-{pid}-{序号}-{工具名}.txt`。
+///
+/// 文件名带 `pid`（CMD-046）：`main` / `pet` / `side` 三个 agent 进程共用同一个
+/// `temp/tool-outputs` 时，各自的进程内序号都从 0 开始、毫秒也常常撞上，光靠
+/// 毫秒+序号会互相覆盖（后写的胜出，读到一个**别的会话**的输出）。
 fn spill(name: &str, body: &str) -> Option<PathBuf> {
     let dir = output_dir();
     if let Err(e) = fs::create_dir_all(&dir) {
@@ -5558,7 +6931,7 @@ fn spill(name: &str, body: &str) -> Option<PathBuf> {
         .ok()?
         .as_millis();
     let seq = SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = dir.join(format!("{millis}-{seq}-{}.txt", safe_name(name)));
+    let path = dir.join(spill_file_name(millis, seq, name));
     match fs::write(&path, body) {
         Ok(()) => Some(path),
         Err(e) => {
@@ -5566,6 +6939,13 @@ fn spill(name: &str, body: &str) -> Option<PathBuf> {
             None
         }
     }
+}
+
+/// 落盘文件名：`{毫秒}-{pid}-{序号}-{工具名}.txt`。
+///
+/// 纯函数（不碰磁盘），所以「多进程不许撞名」这条可以被单测直接钉住。
+fn spill_file_name(millis: u128, seq: usize, name: &str) -> String {
+    format!("{millis}-{}-{seq}-{}.txt", std::process::id(), safe_name(name))
 }
 
 /// 工具名 → 文件名安全片段（MCP 工具名形如 `mcp__x`，仍统一过滤）
@@ -5705,7 +7085,7 @@ fn cron_merge_jobs(jobs: Vec<Value>, state_jobs: &Value, include_disabled: bool)
             );
             obj.insert(
                 "autoDisabled".into(),
-                pick("autoDisabled").unwrap_or_else(|| json!(false)),
+                pick("autoDisabled").unwrap_or(Value::Bool(false)),
             );
             obj.insert(
                 "todayRuns".into(),
@@ -5930,14 +7310,8 @@ fn cron_create(ctx: &Ctx, input: &Value) -> Result<String, String> {
             "prompt must be 1..{CRON_MAX_PROMPT_CHARS} characters (got {prompt_chars})"
         ));
     }
-    let report = crate::content_safety::analyze(&prompt);
-    if !report.is_clean() {
-        return Err(format!(
-            "prompt rejected: it contains credential-like content ({}). Cron prompts are stored \
-             on disk and replayed on every run, so they must not contain secrets.",
-            report.summary()
-        ));
-    }
+    // CMD-085：本地凭据扫描（`content_safety`）已删除；cron prompt 仍会落盘并每次重放，
+    // 但内容检查改由用户在审批卡上审阅（不再在工具侧做正则判定）。
 
     // 阶段 1 只支持 global（pet 作用域需要单发消息带 source:"pet"，留到阶段 2）。
     let scope = input.get("scope").and_then(Value::as_str).unwrap_or("global");
@@ -6251,14 +7625,8 @@ fn task_enqueue(ctx: &Ctx, input: &Value) -> Result<String, String> {
             "prompt must be 1..{TASK_MAX_PROMPT_CHARS} characters (got {prompt_chars})"
         ));
     }
-    let report = crate::content_safety::analyze(&prompt);
-    if !report.is_clean() {
-        return Err(format!(
-            "prompt rejected: it contains credential-like content ({}). Task prompts are stored \
-             on disk and replayed, so they must not contain secrets.",
-            report.summary()
-        ));
-    }
+    // CMD-085：本地凭据扫描（`content_safety`）已删除；任务 prompt 的内容检查改由用户
+    // 在审批卡上审阅。
 
     let max_rounds = input
         .get("maxRounds")
@@ -6437,6 +7805,340 @@ fn task_cancel(input: &Value) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    /// 落盘文件名必须同时带**毫秒 + pid + 进程内序号**。
+    ///
+    /// 三个 agent 进程（main / pet / side）共用同一个 `temp/tool-outputs`，各自的
+    /// 进程内序号都从 0 开始、毫秒也常撞：没有 pid 时后写的文件会覆盖前一个会话的
+    /// 输出，模型读到的就是「别人的工具结果」。
+    ///
+    /// 这里只验**纯函数**（不落盘、不改环境变量）：改 `LUNAC_LOG_DIR` 会污染同进程
+    /// 其它并行测试的落点，之前那样写过一次就直接把 `apply_budget` 的测试带红了。
+    #[test]
+    fn spill_filename_carries_pid_and_sequence() {
+        let pid = std::process::id().to_string();
+        let first = spill_file_name(1_700_000_000_000, 0, "Read");
+        let second = spill_file_name(1_700_000_000_000, 1, "Read");
+        assert_ne!(first, second, "同一毫秒的两次落盘不许撞名");
+
+        let parts: Vec<&str> = first.split('-').collect();
+        assert_eq!(parts.len(), 4, "文件名要是 {{millis}}-{{pid}}-{{seq}}-{{name}}.txt: {first}");
+        assert_eq!(parts[0], "1700000000000", "第一段是毫秒");
+        assert_eq!(parts[1], pid, "第二段必须是本进程 pid");
+        assert_eq!(parts[2], "0", "第三段是进程内序号");
+        assert_eq!(parts[3], "Read.txt");
+
+        // 工具名里的非法字符照旧过滤（MCP 工具名形如 `mcp__x`）。
+        assert_eq!(
+            spill_file_name(1, 2, "mcp__x/y"),
+            format!("1-{pid}-2-mcp__x_y.txt")
+        );
+    }
+
+    // ── CMD-028 P0-6：Windows 大小写不敏感路径守卫 ──────────────────
+
+    /// 三条都要钉住：大小写、`\\?\` 前缀、组件边界（`D:\a\bc` 不属于 `D:\a\b`）。
+    ///
+    /// 这是**门禁**，不是格式化：误判的两个方向都有实际后果 ——
+    /// 判「不在」会把该放行的拒掉，判「在」会放越界写。
+    #[test]
+    fn path_is_within_is_case_insensitive_and_prefix_safe() {
+        let root = Path::new(r"D:\Work\Proj");
+        // ① 大小写：NTFS 是大小写不敏感的
+        assert!(path_is_within(Path::new(r"D:\WORK\PROJ\src\a.rs"), root));
+        assert!(path_is_within(Path::new(r"d:\work\proj"), root), "根自身也算在内");
+        // ② 扩展长度前缀（canonicalize 在 Windows 上就返回这个形态）
+        assert!(path_is_within(Path::new(r"\\?\D:\Work\Proj\x.txt"), root));
+        assert!(
+            path_is_within(Path::new(r"D:\Work\Proj\x.txt"), Path::new(r"\\?\D:\Work\Proj")),
+            "反向（根带前缀、路径不带）同样要成立"
+        );
+        // ③ 组件边界：`Proj2` / `ProjX` 不是子树
+        assert!(!path_is_within(Path::new(r"D:\Work\Proj2\a.rs"), root));
+        assert!(!path_is_within(Path::new(r"D:\Work\ProjX"), root));
+        // ④ 空根 = 没配 ⇒ 一律不认（否则「没配」会变成「全放行」）
+        assert!(!path_is_within(Path::new(r"D:\Work\Proj\a"), Path::new("")));
+        // ⑤ 反斜杠 / 正斜杠混写归一后仍要成立
+        assert!(path_is_within(Path::new("D:/Work/Proj/a.rs"), root));
+    }
+
+    /// `deny_read_dirs` 的判据必须与 `guard()` **同源**（同一个 `path_is_within`）。
+    /// 原来两边各自 `starts_with`，`D:\ws\PetModels` vs `d:\ws\petmodels\model.json`
+    /// 就是一次完整的绕过。
+    #[test]
+    fn deny_read_dirs_is_case_insensitive() {
+        let deny = vec![
+            PathBuf::from(r"D:\ws\PetModels"),
+            PathBuf::from(r"D:\ws\Secrets"),
+        ];
+        let hit = in_deny_read_dirs(&deny, Path::new(r"d:\WS\petmodels\a\model.model3.json"));
+        assert!(hit.is_some(), "禁读目录必须大小写不敏感地命中");
+        assert!(in_deny_read_dirs(&deny, Path::new(r"D:\WS\SECRETS\k.txt")).is_some());
+        assert!(in_deny_read_dirs(&deny, Path::new(r"D:\ws\PetModelsX\k.txt")).is_none());
+        assert!(in_deny_read_dirs(&deny, Path::new(r"D:\ws\other\k.txt")).is_none());
+        // 空目录项被跳过，不产生「全命中」
+        assert!(in_deny_read_dirs(&[PathBuf::from("")], Path::new(r"D:\a\b")).is_none());
+    }
+
+    /// `guard()` 在工作区锁定下用同一套判据。
+    #[test]
+    fn guard_accepts_case_variants_of_the_workspace() {
+        let mut ctx = test_ctx();
+        ctx.locked = true;
+        ctx.cwd = PathBuf::from(r"D:\Work\Proj");
+        assert!(guard(&ctx, Path::new(r"d:\work\proj\src\lib.rs")).is_ok());
+        assert!(guard(&ctx, Path::new(r"D:\Work\Elsewhere\a.rs")).is_err());
+        // `--add-dir` 同样大小写不敏感
+        ctx.add_dirs = vec![PathBuf::from(r"D:\Shared")];
+        assert!(guard(&ctx, Path::new(r"d:\shared\a.rs")).is_ok());
+        // 未锁定 ⇒ 一律放行（默认档位，行为不变）
+        ctx.locked = false;
+        assert!(guard(&ctx, Path::new(r"D:\anywhere\a.rs")).is_ok());
+    }
+
+    // ── CMD-028 P0-7：Glob / Grep 边界 ─────────────────────────────
+
+    /// `..` 逃出搜索根：必须拒绝，且**不是**只靠「拼出来的字符串以 base 开头」判。
+    #[test]
+    fn glob_rejects_patterns_that_escape_the_root() {
+        let mut ctx = test_ctx();
+        ctx.cwd = std::env::temp_dir();
+        ctx.locked = true;
+        let err = glob(&ctx, &json!({ "pattern": "../../**/*.rs" })).unwrap_err();
+        assert!(err.contains("escapes the search root"), "实得：{err}");
+        // 绝对模式指向 workspace 之外
+        let err = glob(&ctx, &json!({ "pattern": r"C:\Windows\**\*.exe" })).unwrap_err();
+        assert!(err.contains("Access denied") || err.contains("escapes"), "实得：{err}");
+    }
+
+    /// deny 目录里的文件**不进** Glob 的结果（逐条出口复判）。
+    #[test]
+    fn glob_skips_deny_dirs_and_says_so() {
+        let dir = std::env::temp_dir().join(format!("lunac-glob-deny-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let secret = dir.join("private");
+        fs::create_dir_all(&secret).unwrap();
+        fs::write(secret.join("key.txt"), "x").unwrap();
+        fs::write(dir.join("open.txt"), "y").unwrap();
+
+        let mut ctx = test_ctx();
+        ctx.cwd = dir.clone();
+        ctx.deny_read_dirs = vec![secret.clone()];
+        let out = glob(&ctx, &json!({ "pattern": "**/*.txt" })).unwrap();
+        assert!(out.contains("open.txt"), "正常文件必须出现：{out}");
+        assert!(!out.contains("key.txt"), "禁读目录里的文件不该出现：{out}");
+        assert!(out.contains("禁读目录"), "跳过必须说出来：{out}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `walk` 在**下沉之前**剪掉 deny 子树：否则一棵巨大 deny 目录会把
+    /// `MAX_ENTRIES * 5` 的名额吃光，合法目录里的文件一个都扫不到。
+    #[test]
+    fn walk_prunes_deny_subtrees_before_descending() {
+        let dir = std::env::temp_dir().join(format!("lunac-walk-deny-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let blocked = dir.join("blocked");
+        fs::create_dir_all(blocked.join("deep")).unwrap();
+        for i in 0..20 {
+            fs::write(blocked.join("deep").join(format!("f{i}.txt")), "x").unwrap();
+        }
+        fs::write(dir.join("ok.txt"), "y").unwrap();
+
+        let mut files = Vec::new();
+        let mut dirs = Vec::new();
+        walk(&dir, 0, &mut files, &mut dirs, std::slice::from_ref(&blocked));
+        assert_eq!(files.len(), 1, "只该看到 ok.txt：{files:?}");
+        assert!(
+            !dirs.iter().any(|d| d.ends_with("blocked") || d.ends_with("deep")),
+            "被剪掉的子树不该出现在扫描目录表里：{dirs:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 截断必须**说出来**（原来 `break` 之后什么都不说，模型以为「就这么多命中」）。
+    #[test]
+    fn grep_reports_truncation() {
+        let dir = std::env::temp_dir().join(format!("lunac-grep-trunc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut body = String::new();
+        for _ in 0..(MAX_ENTRIES + 50) {
+            body.push_str("needle line\n");
+        }
+        fs::write(dir.join("big.txt"), body).unwrap();
+
+        let mut ctx = test_ctx();
+        ctx.cwd = dir.clone();
+        let out = grep(&ctx, &json!({ "pattern": "needle", "path": dir.display().to_string() }))
+            .unwrap();
+        assert!(out.contains("truncated at"), "截断必须可见：{}", &out[out.len().saturating_sub(200)..]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ── CMD-028 P1-27：只读档闸门 ─────────────────────────────────
+
+    /// `SourceDiagnose` 会向来源站点发真实请求 ⇒ 只读档 / 计划相位必须问一次。
+    #[test]
+    fn source_diagnose_is_gated_in_read_only() {
+        assert!(gated_in_read_only("SourceDiagnose"));
+        assert!(gated_in_read_only("WebFetch"));
+        // 纯本地只读工具不该被闸住（否则计划相位就没法看代码了）
+        assert!(!gated_in_read_only("Read"));
+        assert!(!gated_in_read_only("Grep"));
+    }
+
+    /// CMD-041：`ComputerUse` 的审批 / 档位契约。
+    ///
+    ///   · 要审批：它起真浏览器访问真网址、还会点按钮 / 打字（外部出口 + 真实操作）；
+    ///   · 只读档仍要问（与 `WebBrowser` 同一列）：计划相位不许静默把请求打出去；
+    ///   · 不进 `parallel_safe`：一个会话页面上的动作顺序有意义（点完再输入 ≠ 反过来），
+    ///     而且它共享一条 CDP 连接。
+    #[test]
+    fn computer_use_approval_and_gating() {
+        assert!(needs_approval("ComputerUse"), "ComputerUse 必须审批");
+        assert!(gated_in_read_only("ComputerUse"), "只读档 / 计划相位也要问");
+        assert!(!parallel_safe("ComputerUse"), "会话内的动作顺序有意义，必须串行");
+        // 同族的 `WebBrowser` 保持原判据（别因为新工具改旧行为）。
+        assert!(needs_approval("WebBrowser"));
+        assert!(gated_in_read_only("WebBrowser"));
+    }
+
+    /// SetWorkspace（2026-12-01）：切换边界必须审批；只读档也要问；不能并行。
+    #[test]
+    fn set_workspace_approval_and_gating() {
+        assert!(needs_approval("SetWorkspace"), "切换工作区必须审批");
+        assert!(gated_in_read_only("SetWorkspace"), "只读档也要看到这张卡");
+        assert!(!parallel_safe("SetWorkspace"), "切换是全局状态，必须串行");
+    }
+
+    // ── CMD-028 P1-28：UTF-8 BOM 与二进制判定 ─────────────────────
+
+    /// `.ps1` / `.nsi` 的 BOM 必须保留（PowerShell 5.1 靠它判编码，丢了就中文乱码）；
+    /// 没有 BOM 但含非 ASCII 时要**补一个**。
+    #[test]
+    fn write_preserves_bom_for_ps1_and_nsi() {
+        let ps1 = Path::new("setup.ps1");
+        let with_bom = "\u{feff}Write-Host '中文'\n".to_string();
+        assert_eq!(
+            normalize_write_content(ps1, &with_bom).unwrap(),
+            with_bom,
+            "带 BOM 的 .ps1 必须原样保留"
+        );
+        let out = normalize_write_content(ps1, "Write-Host '中文'\n").unwrap();
+        assert!(out.starts_with('\u{feff}'), "无 BOM 的含非 ASCII .ps1 必须补 BOM");
+        // 纯 ASCII 的 .ps1 不该被强行加 BOM（保持逐字节兼容）
+        assert_eq!(
+            normalize_write_content(ps1, "Write-Host 'hi'\n").unwrap(),
+            "Write-Host 'hi'\n"
+        );
+        // .nsi 同理
+        let nsi = Path::new("installer.nsi");
+        assert_eq!(
+            normalize_write_content(nsi, "\u{feff}Name \"安装\"\n").unwrap(),
+            format!("\u{feff}Name \"安装\"\n")
+        );
+        // 其它扩展名仍然一律去 BOM（既有行为）
+        assert_eq!(
+            normalize_write_content(Path::new("a.rs"), "\u{feff}fn main() {}\n").unwrap(),
+            "fn main() {}\n"
+        );
+        // .cmd 的非 ASCII 内容仍然拒绝
+        assert!(normalize_write_content(Path::new("run.cmd"), "echo 你好").is_err());
+    }
+
+    /// UTF-16LE 文本不能被判成二进制（`Set-Content -Encoding Unicode` 的默认产物）。
+    #[test]
+    fn utf16_text_is_not_binary() {
+        // "hello world" 的 UTF-16LE（无 BOM）
+        let le: Vec<u8> = "hello world"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        assert!(!is_binary(&le), "UTF-16LE 是文本");
+        let with_bom: Vec<u8> = std::iter::once(0xFFu8)
+            .chain(std::iter::once(0xFE))
+            .chain(le.iter().copied())
+            .collect();
+        assert!(!is_binary(&with_bom));
+        assert_eq!(detect_text_encoding(&with_bom), TextEncoding::Utf16Le);
+        assert_eq!(decode_utf16(&with_bom, false), "hello world");
+        // 高偏移处的 NUL 不再让整文件被判二进制（原来是 8KB 采样内的单个 NUL）
+        let mut mostly_text = vec![b'a'; 9000];
+        mostly_text.push(0);
+        assert!(!is_binary(&mostly_text), "零星 NUL 不该一票否决");
+        // 真二进制仍然要判出来：大量控制字节（真二进制绝不会是「零星几个」）
+        assert!(is_binary(&[0x01u8, 0x02, 0x03, 0x04].repeat(1024)));
+        // 全 NUL 的二进制（稀疏文件头部 / 零填充）同样要判出来
+        assert!(is_binary(&[0u8; 4096]));
+    }
+
+    /// 原子写：写完内容完整、同目录里不留临时文件。
+    #[test]
+    fn write_atomic_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!("lunac-write-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("out.txt");
+        fs::write(&target, "old-content").unwrap();
+        write_atomic(&target, b"new-content").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new-content");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "临时文件必须被 rename 掉：{leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `run_git` 必须清掉继承式 `GIT_*`：否则 `EnterWorktree` 会在**另一个仓**里动手。
+    ///
+    /// 断言的是「结果不再指向那个被塞进来的仓」，而不是「一定返回 `dir` 的路径」——
+    /// 后者取决于父进程 `GIT_DIR` 的形状（git 对 `GIT_DIR` + `env_remove` 的组合有
+    /// 自己的一套行为），而**本函数要保证的只是前者**：外部环境不能决定动哪个仓。
+    #[test]
+    fn run_git_ignores_inherited_git_dir() {
+        let dir = std::env::temp_dir().join(format!("lunac-git-env-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(true)
+        {
+            let _ = fs::remove_dir_all(&dir);
+            return; // 环境里没有 git ⇒ 这条用例无从验证（不假装通过）
+        }
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&dir)
+            .status();
+        if status.map(|s| !s.success()).unwrap_or(true) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        // 父进程环境里塞一个指向别处的 GIT_DIR。/ 内部就是「清掉 GIT_*」的 断言。
+        let elsewhere = std::env::temp_dir().join(format!("lunac-git-other-{}", std::process::id()));
+        std::env::set_var("GIT_DIR", &elsewhere);
+        let out = run_git(&dir, &["rev-parse", "--show-toplevel"]);
+        std::env::remove_var("GIT_DIR");
+        let elsewhere_s = elsewhere.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+        match out {
+            // 清掉了 ⇒ 不会拿到那个外部目录（可能报错、也可能返回 dir，两者都合格）
+            Ok(top) => assert!(
+                !top.to_ascii_lowercase().replace('/', "\\").starts_with(&elsewhere_s),
+                "必须无视继承来的 GIT_DIR，实得 {top}"
+            ),
+            // 报错也算「没有跟着 GIT_DIR 走」（本用例的判据是「不被外部环境劫持」）
+            Err(e) => assert!(
+                !e.to_ascii_lowercase().replace('/', "\\").contains(&elsewhere_s),
+                "错误信息里不该出现那个外部目录：{e}"
+            ),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// `AskUserQuestion` 的工具描述必须要求「先给一段可见上下文」（2026-11-03，§待办 1-10）。
     ///
     /// 工具描述是模型唯一能看到的调用纪律；措辞丢了，就等于没这条规则 —— 用户又会只看到
@@ -6472,17 +8174,155 @@ mod tests {
             deny_read_dirs: Vec::new(),
             // 单测默认不在 worktree 里（有效工作目录 = cwd）：`effective_cwd` 返回 `.`。
             worktree: Arc::new(Mutex::new(None)),
+            workspace: Arc::new(Mutex::new(None)),
             plan_phase: Arc::new(AtomicBool::new(false)),
             // 单测不装实时回传：drain 的行为回到「只读干管道」。
             // 实时控制（后台运行 / 停止）同样不装 —— `None` 时 `run_shell` 的循环里那
             // 两个标志一次都不会被读到，行为与改造前逐字节一致。
             tool_output: None,
             shell_control: None,
+            // CMD-053 的用例自己建一份 `Arc<AtomicBool>` 装进控制块，见
+            // `shell_control_is_stopped_honors_turn_cancel`。
             // 单测默认全局作用域；需要桌宠作用域时由用例自己摆（见 main.rs 的作用域注入）。
             memory_scope: MemoryScope::Global,
             // 单测默认不在任何技能命名空间里（技能 fork 才置位）。
             skill_scope: None,
         }
+    }
+
+    // ── CMD-053：回合级取消（`turn_cancel`）────────────────────────────
+
+    /// `is_stopped()` 必须**同时**看两个意图源：命令卡停止键（`stop`）与回合级暂停
+    /// （`turn_cancel`）。
+    ///
+    /// 退化形态很具体：只读 `stop` 时，用户按的是会话级暂停 —— 那条登记若是刚好在
+    /// 「插入 `SHELL_CONTROLS`」与「`run_shell` 第一拍」之间存在，命令就再也看不见
+    /// 「用户已经停了」，前端一路停在「正在停止…」。
+    #[test]
+    fn shell_control_is_stopped_honors_turn_cancel() {
+        let turn = Arc::new(AtomicBool::new(false));
+        let ctl = ShellControl {
+            tool_use_id: "t-turn".into(),
+            turn_cancel: Some(Arc::clone(&turn)),
+            ..Default::default()
+        };
+        assert!(!ctl.is_stopped(), "两个标志都没置位时必须放行");
+
+        // 只置回合取消位：`stop == false` 也必须立刻判定为「该收手」。
+        turn.store(true, Ordering::Relaxed);
+        assert!(!ctl.stop.load(Ordering::Relaxed), "这条用例的前提：stop 尚未置位");
+        assert!(ctl.is_stopped(), "turn_cancel 置位必须立刻生效（不看 stop）");
+        turn.store(false, Ordering::Relaxed);
+
+        // 只置命令卡停止键：既有行为不许回退。
+        ctl.stop.store(true, Ordering::Relaxed);
+        assert!(ctl.is_stopped(), "单条命令的停止键照旧生效");
+
+        // 没装取消位（单测 / 子代理 / 后台复盘）时只看 `stop`，行为与改造前一致。
+        let bare = ShellControl::new("t-bare");
+        assert!(!bare.is_stopped());
+        assert!(bare.turn_cancel.is_none(), "默认必须不装回合取消位");
+    }
+
+    /// `run_shell` 装了控制块 + 回合取消位之后，`turn_cancel` 一置位就必须**立刻**
+    /// 杀掉子进程并如实回一句「用户停了」，而不是等满 timeout。
+    #[test]
+    fn run_shell_exits_promptly_when_turn_cancel_is_set() {
+        let turn = Arc::new(AtomicBool::new(false));
+        let ctl = Arc::new(ShellControl {
+            tool_use_id: "t-run".into(),
+            turn_cancel: Some(Arc::clone(&turn)),
+            ..Default::default()
+        });
+        let mut ctx = test_ctx();
+        ctx.shell_control = Some(Arc::clone(&ctl));
+
+        // 一个保证跑得比测试长的命令（Windows 上没有 sleep 命令，`ping` 是最稳的等待）。
+        #[cfg(windows)]
+        let mut cmd = {
+            use std::os::windows::process::CommandExt;
+            let mut c = Command::new("cmd");
+            c.raw_arg("/C").raw_arg("ping -n 30 127.0.0.1 > nul");
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = Command::new("sh");
+            c.arg("-c").arg("sleep 30");
+            c
+        };
+
+        let t0 = Instant::now();
+        let ticker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            turn.store(true, Ordering::Relaxed);
+        });
+        let out = run_shell(&ctx, &mut cmd, 60_000, "cancel-probe").expect("被停也是一份结果");
+        ticker.join().unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "回合取消必须立刻结束命令，实测 {elapsed:?}（timeout 是 60s）"
+        );
+        assert!(
+            out.contains("stopped by the user"),
+            "结果文本要如实说「用户停了」，实测: {out}"
+        );
+    }
+
+    /// CMD-068：`Cmd` 子进程不许看到宿主的 `LUNAC_AI_CONFIG` / `LUNAC_AGENT_TOKEN`。
+    ///
+    /// 退化形态很具体：子进程拿到 `LUNAC_AI_CONFIG` ⇒ 它跑的任何 `cargo test` / 脚本里的
+    /// 旧二进制都会把 `sk-new` 写进**用户真实**的 `config/ai.json`，退出对话后才被发现。
+    #[cfg(windows)]
+    #[test]
+    fn cmd_strips_host_private_env_vars() {
+        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let config_marker = "cmd068-cmd-ai-config-marker";
+        let token_marker = "cmd068-cmd-token-marker";
+        std::env::set_var("LUNAC_AI_CONFIG", config_marker);
+        std::env::set_var("LUNAC_AGENT_TOKEN", token_marker);
+        let out = cmd(
+            &test_ctx(),
+            &json!({
+                "command": "echo CONFIG=[%LUNAC_AI_CONFIG%] TOKEN=[%LUNAC_AGENT_TOKEN%]",
+                "timeout": 30_000,
+            }),
+        );
+        std::env::remove_var("LUNAC_AI_CONFIG");
+        std::env::remove_var("LUNAC_AGENT_TOKEN");
+        let out = out.expect("Cmd should run");
+        assert!(!out.contains(config_marker), "LUNAC_AI_CONFIG leaked to Cmd: {out}");
+        assert!(!out.contains(token_marker), "LUNAC_AGENT_TOKEN leaked to Cmd: {out}");
+    }
+
+    /// CMD-068：`PowerShell` 子进程同样不许继承那两个宿主私有变量。
+    #[cfg(windows)]
+    #[test]
+    fn powershell_strips_host_private_env_vars() {
+        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let config_marker = "cmd068-ps-ai-config-marker";
+        let token_marker = "cmd068-ps-token-marker";
+        std::env::set_var("LUNAC_AI_CONFIG", config_marker);
+        std::env::set_var("LUNAC_AGENT_TOKEN", token_marker);
+        let out = powershell(
+            &test_ctx(),
+            &json!({
+                // 变量存在就打印 LEAKED（记得把两个值也打出来，便于定位是哪一条漏了）。
+                "command": "if ($env:LUNAC_AI_CONFIG -or $env:LUNAC_AGENT_TOKEN) { 'LEAKED ' + $env:LUNAC_AI_CONFIG + ' ' + $env:LUNAC_AGENT_TOKEN } else { 'CLEAN' }",
+                "timeout": 30_000,
+            }),
+        );
+        std::env::remove_var("LUNAC_AI_CONFIG");
+        std::env::remove_var("LUNAC_AGENT_TOKEN");
+        let out = out.expect("PowerShell should run");
+        assert!(
+            out.contains("CLEAN"),
+            "PowerShell 子进程应当看不到宿主私有变量，实测: {out}"
+        );
+        assert!(!out.contains("LEAKED"), "宿主私有变量漏进 PowerShell: {out}");
+        assert!(!out.contains(config_marker), "LUNAC_AI_CONFIG leaked to PowerShell: {out}");
+        assert!(!out.contains(token_marker), "LUNAC_AGENT_TOKEN leaked to PowerShell: {out}");
     }
 
     /// `join_within` 是「不无限等管道 EOF」的那把闸（2026-10-03）。三条都要钉住：
@@ -6553,6 +8393,48 @@ mod tests {
         assert!(
             !out.contains("\\\""),
             "PowerShell 的输出里出现了 MSVC 转义痕迹：{out}"
+        );
+    }
+
+    /// CMD-051：`Agent` 暴露三个可选的「专职子代理」字段，且都不在原 required 里
+    /// （老调用方只给 `description` + `prompt`，行为不变）。
+    #[test]
+    fn agent_schema_exposes_specialist_fields_as_optional() {
+        let all = defs(&[]);
+        let agent = all
+            .iter()
+            .find(|d| d["name"] == "Agent")
+            .expect("Agent 必须在内置工具表里");
+        assert_eq!(
+            agent.pointer("/input_schema/required"),
+            Some(&json!(["description", "prompt"])),
+            "三个新字段都不能进 required（向后兼容）"
+        );
+        let props = agent
+            .pointer("/input_schema/properties")
+            .and_then(Value::as_object)
+            .expect("Agent 必须有 properties");
+        for field in ["name", "system_prompt", "allowed_tools"] {
+            assert!(props.contains_key(field), "缺字段 {field}");
+        }
+        assert_eq!(props["name"]["type"], "string");
+        assert_eq!(props["system_prompt"]["type"], "string");
+        assert_eq!(props["allowed_tools"]["type"], "array");
+        assert_eq!(props["allowed_tools"]["items"]["type"], "string");
+        let name_doc = props["name"]["description"].as_str().unwrap_or("");
+        assert!(
+            name_doc.contains("reuse") && name_doc.contains("session"),
+            "模型得知道同名可以自动复用：{name_doc}"
+        );
+        let prompt_doc = props["system_prompt"]["description"].as_str().unwrap_or("");
+        assert!(
+            prompt_doc.contains("AFTER") && prompt_doc.contains("4000"),
+            "专属提示词必须写清「拼在基础规则之后」与上限：{prompt_doc}"
+        );
+        let tools_doc = props["allowed_tools"]["description"].as_str().unwrap_or("");
+        assert!(
+            tools_doc.contains("intersected") && tools_doc.contains("never add"),
+            "工具白名单必须写清「只能收窄」：{tools_doc}"
         );
     }
 
@@ -6632,9 +8514,29 @@ mod tests {
             names(&all).contains(&"TaskPhase".to_string()),
             "TaskPhase（任务分节锚点，2026-11-21）必须在内置工具表里"
         );
+        assert!(
+            names(&all).contains(&"ApplyPatch".to_string()),
+            "ApplyPatch（多文件原子补丁，CMD-040）必须在内置工具表里"
+        );
+        assert!(
+            names(&all).contains(&"SandboxExec".to_string()),
+            "SandboxExec（内核沙箱命令执行，CMD-040）必须在内置工具表里"
+        );
+        assert!(
+            names(&all).contains(&"ComputerUse".to_string()),
+            "ComputerUse（后台浏览器操作，CMD-041）必须在内置工具表里"
+        );
+        assert!(
+            names(&all).contains(&"SetWorkspace".to_string()),
+            "SetWorkspace（审批后切换工作区，2026-12-01）必须在内置工具表里"
+        );
+        assert!(
+            names(&all).contains(&"DesktopUi".to_string()),
+            "DesktopUi（UIA 语义手，CMD-093）必须在内置工具表里"
+        );
         assert_eq!(
-            total, 39,
-            "内置工具应为 39 件（33 件 + ImageMeasure + ImageAnnotate + Preview + Screenshot + ImageDiff + TaskPhase）"
+            total, 44,
+            "内置工具应为 44 件（43 件 + DesktopUi）"
         );
 
         let cut = defs(&["Agent".to_string()]);
@@ -6921,6 +8823,142 @@ mod tests {
         assert!(nearest_line_hint(text, "nothing like this at all").is_none());
     }
 
+    /// 提示的退档：`old` 里一行 >= 8 字都没有时（`fn f() {` 这种短签名），
+    /// 以前直接 `None`，模型拿不到任何线索；现在退到「最长且 >= 3 字」的行。
+    #[test]
+    fn edit_hint_falls_back_to_short_lines() {
+        let text = "fn f() {\n    body();\n}\n";
+        let (line, snippet) = nearest_line_hint(text, "fn f()\nx = 1")
+            .expect("所有行都短于 8 字时也必须给出提示");
+        assert_eq!(line, 1);
+        assert!(snippet.contains("fn f()"), "{snippet}");
+
+        // 只有纯符号行（`}` / `);`）时仍返回 None —— 它们几乎命中任意一行，等于误导
+        assert!(nearest_line_hint(text, "}\n)").is_none());
+    }
+
+    /// `Glob` 的目录模式（2026-11-21）：模式以 `/`（或 `\`）结尾 ⇒ 调用方要的是目录。
+    /// 以前 `p.is_file()` 无条件成立，`*/` 一律回 `No files matched`。
+    #[test]
+    fn glob_matches_directories_when_pattern_ends_with_slash() {
+        let dir = std::env::temp_dir().join(format!("lunac-glob-dirs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("tests")).unwrap();
+        fs::write(dir.join("README.md"), "x").unwrap();
+        let ctx = test_ctx();
+        let base = dir.to_str().unwrap();
+
+        let out = glob(&ctx, &json!({ "pattern": "*/", "path": base })).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "只该命中两个目录：{out}");
+        assert!(lines.iter().any(|l| l.ends_with("src")), "{out}");
+        assert!(lines.iter().any(|l| l.ends_with("tests")), "{out}");
+        assert!(!out.contains("README.md"), "目录模式不该列文件：{out}");
+
+        // 反斜杠形态同样被当成目录模式
+        let out = glob(&ctx, &json!({ "pattern": "*\\", "path": base })).unwrap();
+        assert_eq!(out.lines().count(), 2, "{out}");
+
+        // 不带结尾分隔符 ⇒ 仍是原来的「只列文件」口径（调用方 100% 兼容）
+        let files = glob(&ctx, &json!({ "pattern": "*", "path": base })).unwrap();
+        let names: Vec<&str> = files.lines().collect();
+        assert_eq!(names.len(), 1, "非目录模式只列文件：{files}");
+        assert!(names[0].ends_with("README.md"), "{files}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `Glob` 的两件输出纪律（2026-11-21）：① 分隔符统一成原生形态（Windows 上以前会
+    /// 吐出 `D:/cc\lunac-master\LICENSE` 这种混合路径）；② 到 `MAX_ENTRIES` 后**说出来**
+    /// 被截断了，而不是静默 `break`。
+    #[test]
+    fn glob_normalizes_separators_and_reports_truncation() {
+        let dir = std::env::temp_dir().join(format!("lunac-glob-trunc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let total = MAX_ENTRIES + 5;
+        for i in 0..total {
+            fs::write(dir.join(format!("f{i:03}.txt")), "x").unwrap();
+        }
+        let ctx = test_ctx();
+        let out = glob(&ctx, &json!({ "pattern": "*.txt", "path": dir.to_str().unwrap() })).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), MAX_ENTRIES + 1, "200 条 + 一行截断提示");
+        assert!(
+            lines[MAX_ENTRIES].contains(&format!("truncated at {MAX_ENTRIES}")),
+            "末行必须是截断提示：{out}"
+        );
+
+        let native_root = dir.display().to_string();
+        for line in &lines[..MAX_ENTRIES] {
+            assert!(
+                line.starts_with(&native_root),
+                "命中路径应当是 `<base><原生分隔符><文件名>`：{line} vs {native_root}"
+            );
+            if std::path::MAIN_SEPARATOR == '/' {
+                assert!(!line.contains('\\'), "不该混入反斜杠：{line}");
+            } else {
+                assert!(!line.contains('/'), "不该混入正斜杠：{line}");
+            }
+        }
+
+        // 未截断的正常匹配：一条一行，且照样是原生分隔符
+        let one = glob(&ctx, &json!({ "pattern": "f001.txt", "path": dir.to_str().unwrap() }))
+            .unwrap();
+        assert_eq!(one.lines().count(), 1, "{one}");
+        assert_eq!(one, dir.join("f001.txt").display().to_string());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `Edit` 的 CRLF 兼容（2026-11-21）：`Read` 用 `str::lines()` 渲染（`\r` 被吃掉），
+    /// 调用方给的多行 `old_string` 必然是 LF；目标是 CRLF 文件时以前恒回
+    /// `old_string not found`。修好后既命中，**也保留文件原有行尾**。
+    #[test]
+    fn edit_matches_lf_old_string_against_crlf_file_and_preserves_crlf() {
+        let dir = std::env::temp_dir().join(format!("lunac-edit-crlf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("main.rs");
+        fs::write(&file, "fn a() {\r\n    one();\r\n}\r\n").unwrap();
+        let ctx = test_ctx();
+
+        let receipt = edit(
+            &ctx,
+            &json!({
+                "file_path": file.to_str().unwrap(),
+                "old_string": "fn a() {\n    one();\n}",
+                "new_string": "fn a() {\n    one();\n    extra();\n}",
+            }),
+        )
+        .expect("LF 形态的 old_string 应当能命中 CRLF 文件");
+        assert!(receipt.contains("replaced 1 occurrence"), "{receipt}");
+
+        let after = fs::read_to_string(&file).unwrap();
+        assert!(after.contains("    extra();\r\n"), "新内容要落盘：{after:?}");
+        let bare_lf = after
+            .match_indices('\n')
+            .filter(|(i, _)| *i == 0 || after.as_bytes()[i - 1] != b'\r')
+            .count();
+        assert_eq!(bare_lf, 0, "编辑后不该出现裸 LF（行尾必须保持 CRLF）：{after:?}");
+
+        // 同样的 CRLF 重试也要守住「多处命中先报歧义」的旧口径
+        fs::write(&file, "fn a() {\r\n}\r\nfn a() {\r\n}\r\n").unwrap();
+        let why = edit(
+            &ctx,
+            &json!({
+                "file_path": file.to_str().unwrap(),
+                "old_string": "fn a() {\n}",
+                "new_string": "fn a() {\n    body();\n}",
+            }),
+        )
+        .expect_err("两处命中且没开 replace_all 必须报歧义");
+        assert!(why.contains("2 times"), "错误要说清命中次数：{why}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// `NotebookEdit`（2026-10-11）的口径：
     ///   · 在 `defs()` 里（无条件注册，与 `Edit` 同族）；
     ///   · **要审批**（写盘）、不进只读并行白名单、只读档不放行；
@@ -7005,6 +9043,106 @@ mod tests {
 
     /// worktree 目录名带**仓库前缀**（防跨仓库撞名，2026-10-11）：`<仓库目录名>-<name>`；
     /// 仓库根末段取不到时回退 `repo`。分支名不加前缀（分支是每仓库独立的 ref）。
+    /// SetWorkspace（2026-12-01）：切换后 effective_cwd / guard 都跟着走；
+    /// worktree 内拒绝切换（worktree 优先级更高）。
+    #[test]
+    fn set_workspace_switches_effective_cwd_and_guard() {
+        let base = std::env::temp_dir().join(format!(
+            "lunac-set-workspace-{}",
+            std::process::id()
+        ));
+        let from = base.join("from");
+        let to = base.join("to");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&from).unwrap();
+        fs::create_dir_all(&to).unwrap();
+
+        let mut ctx = test_ctx();
+        ctx.cwd = from.clone();
+        ctx.locked = true;
+
+        let text = set_workspace(&ctx, &json!({ "path": to.display().to_string() })).unwrap();
+        assert!(text.contains("Workspace switched"), "{text}");
+        let real_to = strip_verbatim(&to.canonicalize().unwrap());
+        assert_eq!(effective_cwd(&ctx), real_to, "相对路径必须解析到新工作区");
+        assert!(guard(&ctx, &real_to.join("a.txt")).is_ok(), "新工作区可写");
+        assert!(guard(&ctx, &from.join("b.txt")).is_err(), "旧工作区不再放行");
+
+        // 即使原进程是「未锁」档，模型主动切过去后也必须收边界。
+        ctx.locked = false;
+        assert!(
+            guard(&ctx, &from.join("c.txt")).is_err(),
+            "SetWorkspace 之后未锁档也要收边界"
+        );
+        ctx.locked = true;
+
+        // 已在目标目录：不重复切换，明确报错。
+        let again = set_workspace(&ctx, &json!({ "path": real_to.display().to_string() }))
+            .expect_err("同一目录应报 already");
+        assert!(again.contains("Already working"), "{again}");
+
+        // worktree 内：拒绝（否则看起来像切了、实际仍用 worktree）。
+        *ctx.worktree.lock().unwrap() = Some(from.clone());
+        let why = set_workspace(&ctx, &json!({ "path": real_to.display().to_string() }))
+            .expect_err("worktree 内必须拒绝");
+        assert!(why.contains("ExitWorktree"), "{why}");
+
+        // 不存在的目录：拒绝，且状态不变。
+        *ctx.worktree.lock().unwrap() = None;
+        let before = effective_cwd(&ctx);
+        let missing = set_workspace(&ctx, &json!({ "path": base.join("nope").display().to_string() }))
+            .expect_err("不存在的目录必须拒绝");
+        assert!(missing.contains("does not exist"), "{missing}");
+        assert_eq!(effective_cwd(&ctx), before);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// CMD-064：`SetWorkspace` 不许切到盘符根 / 应用数据目录 / 读禁目录 ——
+    /// 否则「批准切换」等于把后续写入的边界挪到凭据或整盘上。
+    #[test]
+    fn set_workspace_rejects_sensitive_targets() {
+        let base = std::env::temp_dir().join(format!(
+            "lunac-set-workspace-deny-{}",
+            std::process::id()
+        ));
+        let from = base.join("from");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&from).unwrap();
+
+        let mut ctx = test_ctx();
+        ctx.cwd = from.clone();
+        ctx.locked = true;
+
+        #[cfg(windows)]
+        {
+            let why = set_workspace(&ctx, &json!({ "path": r"D:\" }))
+                .expect_err("盘符根必须拒绝");
+            assert!(why.contains("drive root"), "{why}");
+        }
+
+        for reserved in ["config", "Modules", "plugins", "plugin-data"] {
+            let dir = base.join(reserved).join("proj");
+            fs::create_dir_all(&dir).unwrap();
+            let why = set_workspace(&ctx, &json!({ "path": dir.display().to_string() }))
+                .expect_err("保留目录必须拒绝");
+            assert!(why.contains("reserved"), "{why}");
+        }
+
+        let blocked = base.join("secret");
+        fs::create_dir_all(&blocked).unwrap();
+        ctx.deny_read_dirs = vec![blocked.clone()];
+        let why = set_workspace(&ctx, &json!({ "path": blocked.display().to_string() }))
+            .expect_err("读禁目录必须拒绝");
+        assert!(why.contains("read-blocked"), "{why}");
+        assert!(
+            ctx.workspace.lock().unwrap().is_none(),
+            "被拒绝时工作区状态必须不变"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn worktree_dir_name_prefixes_the_repo() {
         assert_eq!(worktree_dir_name("D:/a/b/myproj", "wt1"), "myproj-wt1");
@@ -7310,7 +9448,7 @@ mod tests {
         assert!(
             doc.pointer("/cells/0/id")
                 .and_then(Value::as_str)
-                .map_or(false, |s| !s.is_empty()),
+                .is_some_and(|s| !s.is_empty()),
             "用 id 的 notebook，新 cell 必须带 id"
         );
         assert_eq!(
@@ -7697,10 +9835,10 @@ mod tests {
     fn mcp_read_side_tools_are_bridge_only_and_conditional() {
         let all = defs(&[]);
         for n in [
-            "ListMcpResourcesTool",
-            "ReadMcpResourceTool",
-            "ListMcpPromptsTool",
-            "GetMcpPromptTool",
+            "ListMcpResources",
+            "ReadMcpResource",
+            "ListMcpPrompts",
+            "GetMcpPrompt",
         ] {
             assert!(
                 !names(&all).contains(&n.to_string()),
@@ -7710,6 +9848,18 @@ mod tests {
             assert!(!needs_approval(n), "{n} 只读本机自己的文件，与 Read 同级");
             assert!(!parallel_safe(n), "{n} 走单线程 stdio 桥，必须串行");
         }
+        // CMD-071：旧名（带 `Tool` 后缀）仍被识别并归一化到规范名 —— 老会话 / 老提示词
+        // 调 `*Tool` 时既不会被当成「未知工具」，也不会把别名重新塞回工具表。
+        for (old, new) in [
+            ("ListMcpResourcesTool", "ListMcpResources"),
+            ("ReadMcpResourceTool", "ReadMcpResource"),
+            ("ListMcpPromptsTool", "ListMcpPrompts"),
+            ("GetMcpPromptTool", "GetMcpPrompt"),
+        ] {
+            assert_eq!(canonical_bridge_tool(old), new);
+            assert!(needs_bridge(old), "旧名 {old} 必须继续命中桥");
+        }
+        assert_eq!(canonical_bridge_tool("Read"), "Read", "非桥工具原样返回");
         // 条件注册用的 schema 必须是一等公民形状
         for t in [
             list_resources_tool(),
@@ -7719,7 +9869,7 @@ mod tests {
         ] {
             assert!(t.get("name").and_then(Value::as_str).is_some(), "缺 name");
             assert!(t.get("description").and_then(Value::as_str).is_some(), "缺 description");
-            assert!(t.get("input_schema").map_or(false, Value::is_object), "缺 input_schema");
+            assert!(t.get("input_schema").is_some_and(Value::is_object), "缺 input_schema");
         }
         // `SessionSearch` / `MemorySearch` 是「走桥但在 defs() 里」的两个 —— 两边都要成立
         assert!(names(&all).contains(&"SessionSearch".to_string()));
@@ -7731,6 +9881,44 @@ mod tests {
         assert!(!parallel_safe("MemorySearch"), "走单线程 stdio 桥，必须串行");
         // 反向：普通内置工具不得被误判成走桥
         assert!(!needs_bridge("Read") && !needs_bridge("Agent"));
+    }
+
+    /// CMD-071：MCP 读侧工具改名后，**别名分发**必须继续工作。
+    ///
+    /// 四个规范名是工具表 / `system/init` 里唯一出现的名字；旧的 `*Tool` 只在分发层
+    /// 归一化（`canonical_bridge_tool`），因此老会话、老提示词和用户脚本无需改写。
+    #[test]
+    fn legacy_mcp_tool_names_dispatch_to_canonical_names() {
+        for (old, new) in [
+            ("ListMcpResourcesTool", "ListMcpResources"),
+            ("ReadMcpResourceTool", "ReadMcpResource"),
+            ("ListMcpPromptsTool", "ListMcpPrompts"),
+            ("GetMcpPromptTool", "GetMcpPrompt"),
+        ] {
+            assert_eq!(canonical_bridge_tool(old), new, "旧名必须归一化: {old}");
+            assert!(needs_bridge(old), "旧名必须仍能进入桥分发: {old}");
+            // 规范名本身保持在桥清单 / 工具 schema 里，别名不会反向污染。
+            assert!(BRIDGE_TOOLS.contains(&new));
+        }
+        let schema_names: Vec<String> = [
+            list_resources_tool(),
+            read_resource_tool(),
+            list_prompts_tool(),
+            get_prompt_tool(),
+        ]
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
+        .collect();
+        assert_eq!(
+            schema_names,
+            vec![
+                "ListMcpResources",
+                "ReadMcpResource",
+                "ListMcpPrompts",
+                "GetMcpPrompt",
+            ],
+            "schema 只暴露去掉 Tool 后缀的规范名"
+        );
     }
 
     /// `Remember`（A4 长期记忆的写入侧）的口径：**不在 `defs()` 里**（条件注册）、
@@ -7759,6 +9947,145 @@ mod tests {
             .cloned()
             .unwrap_or_default();
         assert!(required.contains(&json!("content")), "content 必填");
+    }
+
+    /// 桌宠模型数据（CMD-061）：**不在 `defs()` 里**（条件注册）、**必须走桥**、
+    /// 审批 / 只读档拦截都**逐 action** 判 —— 只读四条不许写盘，写六条按写类拦。
+    #[test]
+    fn pet_model_config_is_bridge_only_with_action_level_gating() {
+        let all = defs(&[]);
+        let name = "PetModelConfig";
+        assert!(
+            !names(&all).contains(&name.to_string()),
+            "{name} 不该出现在 defs() 里：模型目录只有宿主知道，没桥就是必然失败的工具"
+        );
+        assert!(BRIDGE_TOOLS.contains(&name), "{name} 必须进 BRIDGE_TOOLS");
+        assert!(needs_bridge(name), "{name} 必须走 MCP 桥");
+        assert!(needs_approval(name), "{name} 有写类 action ⇒ 名字级一律按要问记账");
+        assert!(!parallel_safe(name), "{name} 走单线程 stdio 桥，必须串行");
+
+        // 四条只读：免审批（`needs_approval_with` 先用这张表摘出去）+ 只读档放行。
+        for action in ["get_aliases", "list_motions", "list_motion_chains", "list_chains"] {
+            let input = json!({ "action": action });
+            assert!(plugin_read_only_action(name, &input), "{action} 应当只读");
+            assert!(!plugin_action_writes(name, &input), "{action} 不该按写类拦");
+        }
+        // 六条写：与只读表严格互补。
+        for action in [
+            "set_alias",
+            "delete_alias",
+            "save_motion_chain",
+            "delete_motion_chain",
+            "save_chain",
+            "delete_chain",
+        ] {
+            let input = json!({ "action": action, "name": "x", "param_id": "ParamAngleX" });
+            assert!(!plugin_read_only_action(name, &input), "{action} 不是只读");
+            assert!(plugin_action_writes(name, &input), "{action} 必须按写类拦");
+        }
+        // 缺 action / 未知 action ⇒ 按写类兜底（猜错的代价必须是「多问一次」）。
+        for input in [json!({}), json!({ "action": "nuke" })] {
+            assert!(!plugin_read_only_action(name, &input), "{input}");
+            assert!(plugin_action_writes(name, &input), "{input}");
+        }
+        // 别的工具名不因为这张表里多了一行而被误判。
+        assert!(!plugin_action_writes("Write", &json!({ "action": "set_alias" })));
+
+        // schema 是一等公民形状：只有 `action` 必填，枚举正好十条。
+        let tool = pet_model_config_tool();
+        assert_eq!(tool.get("name").and_then(Value::as_str), Some(name));
+        assert!(tool.get("description").and_then(Value::as_str).is_some(), "缺 description");
+        assert!(tool.get("input_schema").is_some_and(Value::is_object), "缺 input_schema");
+        assert_eq!(
+            tool.pointer("/input_schema/required").and_then(Value::as_array),
+            Some(&vec![json!("action")]),
+            "只有 action 必填"
+        );
+        let actions = tool
+            .pointer("/input_schema/properties/action/enum")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(actions.len(), 10, "十种 action：{actions:?}");
+        for action in ["get_aliases", "delete_chain"] {
+            assert!(actions.contains(&json!(action)), "{action} 应在枚举里");
+        }
+    }
+
+    /// 插件存储 / 工具链（CMD-052B）：**不在 `defs()` 里**（条件注册）、**必须走桥**、
+    /// 审批与只读档拦截都**逐 action** 判，schema 是一等公民形状。
+    #[test]
+    fn plugin_storage_and_toolchain_are_bridge_tools_with_action_level_gating() {
+        let all = defs(&[]);
+        for n in ["PluginStorage", "PluginToolchain"] {
+            assert!(
+                !names(&all).contains(&n.to_string()),
+                "{n} 不该出现在 defs() 里：插件桶在宿主侧，没桥就是必然失败的工具"
+            );
+            assert!(BRIDGE_TOOLS.contains(&n), "{n} 必须进 BRIDGE_TOOLS");
+            assert!(needs_bridge(n), "{n} 必须走 MCP 桥");
+            assert!(needs_approval(n), "{n} 有写类 action ⇒ 名字级一律按要问记账");
+            assert!(!parallel_safe(n), "{n} 走单线程 stdio 桥，必须串行");
+        }
+        // 只读 action：免审批 + 只读档放行。
+        for input in [
+            json!({ "action": "list", "plugin_id": "demo.kv" }),
+            json!({ "action": "get", "plugin_id": "demo.kv", "key": "theme" }),
+        ] {
+            assert!(plugin_read_only_action("PluginStorage", &input), "{input}");
+            assert!(!plugin_action_writes("PluginStorage", &input), "{input}");
+        }
+        let status = json!({ "action": "status", "plugin_id": "demo.tc" });
+        assert!(plugin_read_only_action("PluginToolchain", &status));
+        assert!(!plugin_action_writes("PluginToolchain", &status));
+        // 写类 action：只读档直接拒（审批由 main.rs 的 `needs_approval_with` 判）。
+        for input in [
+            json!({ "action": "set", "plugin_id": "demo.kv", "key": "theme", "value": 1 }),
+            json!({ "action": "delete", "plugin_id": "demo.kv", "key": "theme" }),
+            json!({ "action": "clear", "plugin_id": "demo.kv" }),
+            // 缺 action / 未知 action ⇒ 按写类兜底：猜错的代价必须是「多问一次」。
+            json!({ "plugin_id": "demo.kv" }),
+            json!({ "action": "nuke", "plugin_id": "demo.kv" }),
+        ] {
+            assert!(!plugin_read_only_action("PluginStorage", &input), "{input}");
+            assert!(plugin_action_writes("PluginStorage", &input), "{input}");
+        }
+        for action in ["grant", "revoke", "install", "build", "stop"] {
+            let input = json!({ "action": action, "plugin_id": "demo.tc" });
+            assert!(!plugin_read_only_action("PluginToolchain", &input), "{action}");
+            assert!(plugin_action_writes("PluginToolchain", &input), "{action}");
+        }
+        // 别的工具名永远不落进这张表（那些的拦截在 `tools::run` 那条路上）。
+        assert!(!plugin_action_writes("Write", &json!({})));
+        assert!(!plugin_action_writes("Read", &json!({})));
+        // schema：条件注册用的一等公民形状 + 必填项。
+        for (tool, required) in [
+            (plugin_storage_tool(), vec!["action", "plugin_id"]),
+            (plugin_toolchain_tool(), vec!["action", "plugin_id"]),
+        ] {
+            assert!(tool.get("name").and_then(Value::as_str).is_some(), "缺 name");
+            assert!(
+                tool.get("description").and_then(Value::as_str).is_some(),
+                "缺 description"
+            );
+            assert!(
+                tool.get("input_schema").is_some_and(Value::is_object),
+                "缺 input_schema"
+            );
+            let got = tool
+                .pointer("/input_schema/required")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for field in required {
+                assert!(got.contains(&json!(field)), "{field} 必填");
+            }
+        }
+        // `purge` 只属于 revoke，且是可选的布尔。
+        assert_eq!(
+            plugin_toolchain_tool().pointer("/input_schema/properties/purge/type"),
+            Some(&json!("boolean"))
+        );
     }
 
     /// 桌宠自我区（2026-10-13 人格地基）两件口径：**不在 `defs()` 里**（条件注册）、
@@ -7808,13 +10135,18 @@ mod tests {
                 "MemorySearch",
                 "ResourceHubSearch",
                 "SourceInstall",
-                "ListMcpResourcesTool",
-                "ReadMcpResourceTool",
-                "ListMcpPromptsTool",
-                "GetMcpPromptTool",
+                "ListMcpResources",
+                "ReadMcpResource",
+                "ListMcpPrompts",
+                "GetMcpPrompt",
                 "Remember",
                 "PetGrowth",
                 "PetPersonaSuggest",
+                // CMD-052B：插件存储 / 工具链（写的是插件桶，**不是**人格文件）。
+                "PluginStorage",
+                "PluginToolchain",
+                // CMD-061：桌宠模型数据（写的是模型目录里的旁挂 JSON，**不是**人格文件）。
+                "PetModelConfig",
             ],
             "走桥工具清单变更必须显式登记（AI 到宿主的每条路径都在这里）"
         );
@@ -7825,6 +10157,41 @@ mod tests {
     fn under_budget_is_untouched() {
         let s = "ok".repeat(1_000); // 2000 字符 < 12k
         assert_eq!(apply_budget("Cmd", s.clone()), s);
+    }
+
+    /// CMD-104（S-2）：`Read` 的内联预算提到 32k（匹配 800 行窗口），其余工具仍是 12k。
+    /// 20k 的 Read 结果必须原样内联；40k 的仍要落盘，且内联预览体积受控。
+    #[test]
+    fn read_budget_is_32k_while_other_tools_stay_at_12k() {
+        assert_eq!(spill_threshold("Read"), READ_SPILL_THRESHOLD);
+        assert_eq!(spill_threshold("Cmd"), SPILL_THRESHOLD);
+        assert_eq!(spill_threshold("Grep"), SPILL_THRESHOLD);
+        assert!(READ_SPILL_THRESHOLD > SPILL_THRESHOLD);
+
+        // 20k 的 Read 输出：逐字原样内联，不落盘、不加说明。
+        let inline = "x".repeat(20_000);
+        assert_eq!(apply_budget("Read", inline.clone()), inline);
+
+        // 同样 20k 交给别的工具：仍按 12k 收口（预算分流没波及别的工具）。
+        let other = apply_budget("Cmd", inline.clone());
+        assert_ne!(other, inline, "Cmd 的预算不许跟着 Read 一起放宽");
+        assert!(other.len() < inline.len(), "Cmd 超预算必须收口");
+
+        // 40k 的 Read 输出：仍然落盘，预览里带路径，内联体积受控。
+        let big = format!("READ_BUDGET_TEST{}", "y".repeat(40_000));
+        let out = apply_budget("Read", big.clone());
+        assert!(out.contains("output saved to"), "40k 必须落盘");
+        assert!(out.chars().count() < READ_SPILL_THRESHOLD, "内联体积仍受控");
+        // 清掉本次两次落盘（Cmd 的 20k、Read 的 40k），不留垃圾
+        if let Ok(entries) = fs::read_dir(output_dir()) {
+            for path in entries.flatten().map(|e| e.path()) {
+                if let Ok(text) = fs::read_to_string(&path) {
+                    if text == big || text == inline {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+        }
     }
 
     /// 超预算：头尾都留、省略量算得对、多字节字符不许切在半路（切错会 panic）
@@ -7933,7 +10300,7 @@ mod tests {
     #[ignore = "需要外网：真抓 Bing RSS / Bing HTML / 百度结果页"]
     fn fallback_scrapers_still_parse_live_pages() {
         let q = "Rust 异步编程";
-        let sources: [(&str, fn(&str, usize) -> Result<Vec<SearchHit>, String>); 3] = [
+        let sources: [SearchSource; 3] = [
             ("bing rss", bing_rss_search),
             ("bing html", bing_html_search),
             ("baidu", baidu_search),
@@ -7950,8 +10317,8 @@ mod tests {
         }
         for (name, r) in &results {
             match r {
-                Ok(n) => println!("[fallback-verify] {name}: OK {n} 条"),
-                Err(e) => println!("[fallback-verify] {name}: FAILED {e}"),
+                Ok(n) => olog!("[fallback-verify] {name}: OK {n} 条"),
+                Err(e) => olog!("[fallback-verify] {name}: FAILED {e}"),
             }
         }
 
@@ -8227,7 +10594,7 @@ mod tests {
         fs::write(&file, "needle\n").unwrap();
 
         let key = format!("test\u{1f}{}", root.display());
-        let stamp = ScanStamp::capture(&[root.clone()], &[file.clone()]);
+        let stamp = ScanStamp::capture(std::slice::from_ref(&root), std::slice::from_ref(&file));
         scan_cache_put(key.clone(), "OUT", stamp);
         assert_eq!(scan_cache_get(&key).as_deref(), Some("OUT"), "未变化应命中");
 
@@ -8236,7 +10603,7 @@ mod tests {
         assert!(scan_cache_get(&key).is_none(), "文件变了必须失效");
 
         // 目录里新增条目 ⇒ 目录 mtime 变 ⇒ 失效
-        let stamp = ScanStamp::capture(&[root.clone()], &[file.clone()]);
+        let stamp = ScanStamp::capture(std::slice::from_ref(&root), std::slice::from_ref(&file));
         scan_cache_put(key.clone(), "OUT", stamp);
         assert_eq!(scan_cache_get(&key).as_deref(), Some("OUT"));
         thread::sleep(Duration::from_millis(10)); // 避开文件系统时间戳的粗粒度
@@ -8285,6 +10652,42 @@ mod tests {
         assert!(fourth.contains("b.txt:1:needle again"), "{fourth}");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `PetControl` 的 `chain` 动作（CMD-061）：以前**不认**（模型调了等于白调），
+    /// 现在要与 `host.html` 的 `runAiAction` 对齐；其余非法值仍然拒。
+    #[test]
+    fn pet_control_accepts_the_chain_action() {
+        for (action, name) in [
+            ("chain", "打招呼"),
+            ("motion", "点头"),
+            ("hotkey", "Ctrl+Numpad1"),
+            ("param", "ParamAngleX"),
+            ("expression", "smile"),
+            ("artmeshColor", "ArtMesh1"),
+        ] {
+            assert!(
+                pet_control(&json!({ "action": action, "name": name })).is_ok(),
+                "{action} 应当被接受"
+            );
+        }
+        // schema 的枚举也得有 chain（否则模型根本不会传它）。
+        let all = defs(&[]);
+        let at = names(&all)
+            .iter()
+            .position(|n| n == "PetControl")
+            .expect("PetControl 必须在内置工具表里");
+        let tool = &all[at];
+        let actions = tool
+            .pointer("/input_schema/properties/action/enum")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert!(actions.contains(&json!("chain")), "schema 枚举要含 chain：{actions:?}");
+        // 非法 action 仍然拒，并且报错里点名合法值（含 chain）。
+        let bad = pet_control(&json!({ "action": "wiggle", "name": "x" })).expect_err("未知 action 必须拒");
+        assert!(bad.contains("chain"), "{bad}");
+        assert!(pet_control(&json!({ "action": "chain" })).is_err(), "缺 name 必须拒");
     }
 
     /// `Preview`（2026-11-14）：只校验入参、不碰本机 —— 与 `PetControl` 同一纪律。
@@ -8367,5 +10770,142 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text.lines().count(), 8, "丢更新：{text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CMD-100B：多文件 `ApplyPatch` 不能因「不同路径撞进同一分片锁」而自死锁。
+    ///
+    /// 线上故障形态：64 个分片，补丁按**路径**去重（而不是分片下标），只要两个不同文件
+    /// 哈希到同一分片，同一线程就会二次锁同一把 `Mutex` —— 不是报错，是永久 0% CPU 挂死。
+    /// 65 个文件由鸽笼原理**必然**产生至少一次分片碰撞，正好复现这条路径。
+    /// 整段跑在带超时的看门狗线程里：回归成死锁时测试失败，而不是把整个 `cargo test` 挂住。
+    #[test]
+    fn apply_patch_multi_file_shard_collision_never_deadlocks() {
+        let dir = std::env::temp_dir().join(format!(
+            "lunac-apply-patch-shards-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 65 个**不同**的绝对路径：> 64 个分片 ⇒ 鸽笼保证碰撞。
+        let files: Vec<PathBuf> = (0..65)
+            .map(|index| dir.join(format!("shard-{index:02}.txt")))
+            .collect();
+        let distinct_shards: std::collections::BTreeSet<usize> =
+            files.iter().map(|p| write_lock_shard_index(p)).collect();
+        assert!(
+            distinct_shards.len() < files.len(),
+            "测试前提不成立：65 个路径必须落在少于 65 个分片上"
+        );
+
+        // 一份补丁里 Add 全部 65 个文件（原来的 `apply_patch` 会在这里锁到同一分片两次）。
+        let mut patch = String::from("*** Begin Patch\n");
+        for (index, path) in files.iter().enumerate() {
+            patch.push_str(&format!(
+                "*** Add File: {}\n+line {index}\n",
+                path.display()
+            ));
+        }
+        patch.push_str("*** End Patch\n");
+        let input = json!({ "patch": patch });
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let ctx = test_ctx();
+            let _ = tx.send(apply_patch(&ctx, &input));
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("ApplyPatch 自死锁：30s 内没有返回（不同文件撞同一分片锁的回归）");
+        worker.join().unwrap();
+        result.expect("65 文件补丁必须整体成功");
+
+        // 65 个文件都必须落盘且内容正确 —— 死锁时这里一个都写不出来。
+        for (index, path) in files.iter().enumerate() {
+            let body = std::fs::read_to_string(path)
+                .unwrap_or_else(|e| panic!("{} 未写入：{e}", path.display()));
+            assert_eq!(body, format!("line {index}"), "{} 内容不对", path.display());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 百度结果块的边界是**字节**偏移，而 `head_chars` 的第二个参数是**字符数**。
+    /// 直接把它当字符数用会让 `area` 伸进后面几块：本块缺 `<h3>` 时，
+    /// 标题会被配成下一块的结果（中文页面上尤其明显）。
+    #[test]
+    fn baidu_block_area_stays_inside_its_own_result() {
+        let padding = "中文摘要".repeat(40); // 240 字符 ≈ 720 字节
+        let html = format!(
+            r#"<div class="result c-container" mu="https://a.example/1"><span>{padding}</span></div>"#,
+        ) + r#"<div class="result c-container" mu="https://b.example/2"><h3>第二块标题</h3></div>"#;
+        let hits = parse_baidu(&html, 10);
+        assert_eq!(hits.len(), 2, "hits={}", hits.len());
+        assert_eq!(hits[0].url, "https://a.example/1");
+        // 本块没有 h3 ⇒ 标题为空；绝不能把下一块的标题配过来。
+        assert_eq!(hits[0].title, "", "跨块串标题：{:?}", hits[0].title);
+        assert_eq!(hits[1].title, "第二块标题");
+    }
+
+    /// CMD-084 P1-3：省略 `limit` 时默认 800 行，显式值仍受 `MAX_READ_LINES` 夹住。
+    #[test]
+    fn read_defaults_to_800_lines_and_clamps_explicit_limits() {
+        assert_eq!(READ_DEFAULT_LINES, 800);
+        assert!(READ_DEFAULT_LINES < MAX_READ_LINES);
+        // 1,200 行的中等文件：默认窗口覆盖前 800 行（两次读完，而不是十次）。
+        assert_eq!(read_window(&json!({}), 1_200), (0, 800));
+        assert_eq!(
+            read_window(&json!({ "offset": 801 }), 1_200),
+            (800, 1_200)
+        );
+        // 显式 limit 照旧；超过硬上限被夹到 MAX_READ_LINES。
+        assert_eq!(
+            read_window(&json!({ "offset": 10, "limit": 50 }), 1_200),
+            (9, 59)
+        );
+        assert_eq!(
+            read_window(&json!({ "limit": 9_999 }), 10_000),
+            (0, MAX_READ_LINES)
+        );
+        // offset 越界只会得到空窗口，不会越界切片。
+        assert_eq!(read_window(&json!({ "offset": 5_000 }), 1_200), (1_200, 1_200));
+    }
+
+    /// CMD-084 P1-3 / P1-5 / P0-1：工具描述里的关键纪律必须真的存在。
+    #[test]
+    fn tool_descriptions_carry_batching_pager_and_parallel_guidance() {
+        let all = defs(&[]);
+        let desc = |name: &str| {
+            all.iter()
+                .find(|d| d.get("name").and_then(Value::as_str) == Some(name))
+                .and_then(|d| d.get("description"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        for name in ["Edit", "ApplyPatch"] {
+            let text = desc(name);
+            assert!(
+                text.contains("2+ edits") && text.contains("ApplyPatch"),
+                "{name} 必须提示「同一文件 2+ 处改动优先一次 ApplyPatch」：{text}"
+            );
+        }
+        for name in ["Cmd", "PowerShell"] {
+            let text = desc(name);
+            assert!(
+                text.contains("| more") && text.contains("less"),
+                "{name} 必须禁止交互式分页器：{text}"
+            );
+        }
+        let agent = desc("Agent");
+        assert!(
+            agent.contains("SAME assistant turn")
+                && agent.contains("parallel")
+                && agent.contains("never serially"),
+            "Agent 必须明确「2+ 独立子任务在同一回合并行发出」：{agent}"
+        );
+        assert!(
+            desc("Read").contains("800 lines"),
+            "Read 描述应说明默认 800 行"
+        );
     }
 }

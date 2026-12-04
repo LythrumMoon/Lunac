@@ -488,6 +488,12 @@ MusicPlaylistImport? importMusicPlaylist() {
   return raw == null ? null : MusicPlaylistImport.fromJson(raw);
 }
 
+/// 解析应用内选择器已经选好的播放列表路径（不再弹系统框）。
+MusicPlaylistImport? importMusicPlaylistFrom(String path) {
+  final raw = _mediaCallText('lunac_music_import_playlist_path', path);
+  return raw == null ? null : MusicPlaylistImport.fromJson(raw);
+}
+
 /// 弹多选框选音频文件（新建队列用）；取消 / 桥接缺失返回空表。
 List<String> pickMusicFiles() {
   final raw = _callString('lunac_music_pick_files');
@@ -1364,11 +1370,18 @@ abstract class MusicAudioEngine {
 /// 定时器接起来。不做反向回调（`NativeCallable` + 常驻端口）的理由：位置 / 时长 /
 /// 播放态的消费方只有界面，一个进度条不值得多一条跨语言线程模型。
 class RustMusicEngine implements MusicAudioEngine {
-  RustMusicEngine({this.pollInterval = const Duration(milliseconds: 250)}) {
+  RustMusicEngine({
+    this.pollInterval = const Duration(milliseconds: 250),
+    Future<PlayerReply> Function(String path, bool autoplay)? openPlayer,
+  }) : _openPlayer =
+           openPlayer ??
+           ((path, autoplay) => playerOpen(path, autoplay: autoplay)) {
     _ticker = Timer.periodic(pollInterval, (_) => unawaited(_poll()));
   }
 
   final Duration pollInterval;
+  final Future<PlayerReply> Function(String path, bool autoplay) _openPlayer;
+  Future<void> _openTail = Future<void>.value();
 
   final _position = StreamController<Duration>.broadcast();
   final _duration = StreamController<Duration?>.broadcast();
@@ -1395,18 +1408,35 @@ class RustMusicEngine implements MusicAudioEngine {
   Stream<void> get completedStream => _completed.stream;
 
   @override
-  Future<Duration?> open(String path) async {
-    // 先把音量交给 Rust：起播那一刻它就按这份值设好，晚一步会有一帧满音量。
-    playerVolume(_volume);
-    final reply = await playerOpen(path, autoplay: false);
-    if (!reply.ok) {
-      throw PlayerFailure(reply.error.isEmpty ? 'Rust 侧没有给出原因' : reply.error);
-    }
-    _path = path;
-    final state = reply.state ?? PlayerState.idle;
-    _last = state;
-    _emitAll(state, previous: PlayerState.idle, completed: false, force: true);
-    return state.duration == Duration.zero ? null : state.duration;
+  Future<Duration?> open(String path) {
+    final result = Completer<Duration?>();
+    // Decoder work runs in separate isolates. Without this queue, an earlier,
+    // slower open can acquire the Rust SESSION lock after a later selection and
+    // replace the track the UI currently shows.
+    _openTail = _openTail.then((_) async {
+      try {
+        if (_disposed) {
+          throw const PlayerFailure('播放器已关闭');
+        }
+        // 先把音量交给 Rust：起播那一刻它就按这份值设好，晚一步会有一帧满音量。
+        playerVolume(_volume);
+        final reply = await _openPlayer(path, false);
+        if (_disposed) {
+          throw const PlayerFailure('播放器已关闭');
+        }
+        if (!reply.ok) {
+          throw PlayerFailure(reply.error.isEmpty ? 'Rust 侧没有给出原因' : reply.error);
+        }
+        _path = path;
+        final state = reply.state ?? PlayerState.idle;
+        _last = state;
+        _emitAll(state, previous: PlayerState.idle, completed: false, force: true);
+        result.complete(state.duration == Duration.zero ? null : state.duration);
+      } catch (error, stackTrace) {
+        result.completeError(error, stackTrace);
+      }
+    });
+    return result.future;
   }
 
   @override
@@ -1466,6 +1496,10 @@ class RustMusicEngine implements MusicAudioEngine {
     _disposed = true;
     _ticker?.cancel();
     _ticker = null;
+    // An already-running decoder cannot be cancelled. Stop again after it has
+    // returned so it cannot recreate a session after panel teardown.
+    playerStop();
+    await _openTail;
     playerStop();
     await _position.close();
     await _duration.close();

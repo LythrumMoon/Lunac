@@ -1,9 +1,9 @@
 //! 预览区终端（Windows）。
 //!
 //! 口径（用户 2026-11-15：预览区做成「小 VSCode」，里面要有终端）：
-//!   · **优先真伪终端**：`CreatePseudoConsole` + 子进程（`pwsh` → `powershell.exe`），
-//!     这样 `cd` / 交互式程序 / 颜色都能用；
-//!   · **伪终端不可用时降级为管道模式**：`cmd.exe /Q /K` 的 stdin/stdout 走匿名管道，
+//!   · **优先真伪终端**：`CreatePseudoConsole` + 子进程（`powershell`：`pwsh` →
+//!     `powershell.exe`；`cmd`：`cmd.exe /K`），这样 `cd` / 交互式程序 / 颜色都能用；
+//!   · **伪终端不可用时降级为管道模式**：shell 的 stdin/stdout 走匿名管道，
 //!     逐行执行、状态（cwd / 变量）在同一进程里保留。功能少一截（没有全屏交互程序），
 //!     但任何 Windows 都能跑；界面上的标签会如实写「管道模式」。
 //!     （本机就是这一档：`CreatePseudoConsole` 在这台机器的 Windows 11 26100/26200 上
@@ -12,7 +12,7 @@
 //!   · **cwd = 沙箱盘**（与 agent 同一个受控工作目录），终端里改的文件和 AI 看到的是同一份；
 //!   · **单向缓冲**：输出由后台线程读进环形缓冲，Dart 每 120 ms 轮询一次
 //!     （C ABI 不能从工作线程回调进 Flutter engine，只能轮询）；
-//!   · 一个进程只开一个终端；关标签 / 重开前先关掉。
+//!   · 最多同时 8 个终端会话（默认 `id = default`）；同号重开前先干净关掉。
 //!
 //! 为什么手写而不用 `portable-pty`：本机 cargo registry 没有它的缓存（离线拉不到），
 //! 而 ConPTY 只需要 5 个 API，手写比引一个新依赖更可控。
@@ -58,11 +58,14 @@ fn drain_utf8(buffer: &std::sync::Mutex<VecDeque<u8>>) -> String {
 }
 
 #[cfg(windows)]
-pub use imp::{read_json, resize_json, start_json, stop_json, write_json};
+pub use imp::{
+    list_sessions_json, read_json, read_session_json, resize_json, shutdown, start_json,
+    stop_json, stop_session_json, write_json,
+};
 
 #[cfg(windows)]
 mod imp {
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, VecDeque};
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
     use std::path::{Path, PathBuf};
@@ -89,40 +92,198 @@ mod imp {
     /// 输出缓冲上限（超出丢最早的）：Dart 每 120 ms 排空一次，正常远到不了这里。
     const MAX_PENDING_BYTES: usize = 256 * 1024;
 
+    // ── 句柄所有权（P1-16）─────────────────────────────────────────────
+    //
+    // 旧实现把裸 `HANDLE` 存进 `Term`：`write_json` 在锁里取出句柄、放锁、再 `WriteFile`，
+    // 而另一个线程此时可以 `stop_json` → `close()` → `CloseHandle`。句柄被回收后
+    // 那个数字可能立刻被系统发给别的对象，「写到别人的输入管道里」是真实发生过的
+    // 一类事故（Windows 句柄复用周期极短）。
+    //
+    // 现在句柄由 [`OwnedHandle`] / [`OwnedPseudoConsole`] 独占，`Term` 里存 `Arc`：
+    //   · `Arc` 保证「还有人要用」时 `Drop` 不会关它（clone 出去的那份仍有效）；
+    //   · 内部 `Mutex<Option<HANDLE>>` 让 `close()` 与正在用的那次调用**互斥** ——
+    //     任何一次读写要么完整执行完，要么看到 `None` 得到「终端已关闭」的干净错误。
+    //
+    // 这两个包装只在本模块用，所以是私有类型。
+
+    /// 拥有一个 Win32 `HANDLE` 的 RAII 包装（`Arc` 共享）。
+    struct OwnedHandle {
+        /// `None` = 已关闭。持锁期间句柄一定有效 —— 这是与 `close()` 的互斥点。
+        slot: Mutex<Option<HANDLE>>,
+    }
+
+    // 句柄本身是进程级对象，不属于某个线程；`Mutex` 已保证并发访问安全。
+    unsafe impl Send for OwnedHandle {}
+    unsafe impl Sync for OwnedHandle {}
+
+    impl OwnedHandle {
+        fn new(handle: HANDLE) -> Arc<Self> {
+            Arc::new(Self {
+                slot: Mutex::new(Some(handle)),
+            })
+        }
+
+        /// 拿句柄做一件事。已关闭 ⇒ `Err`（调用方据此回一句可读的错，而不是写进野句柄）。
+        fn with<T>(&self, use_handle: impl FnOnce(HANDLE) -> T) -> Result<T, String> {
+            let guard = self.slot.lock().unwrap_or_else(|error| error.into_inner());
+            match guard.as_ref() {
+                Some(handle) => Ok(use_handle(*handle)),
+                None => Err("终端已关闭".to_string()),
+            }
+        }
+
+        /// 不解锁、直接拿原值（**只给读者线程自己那条连接用**：它必须在阻塞
+        /// `ReadFile` 期间不持锁，否则 `close()` 会被卡住读到数据为止）。
+        /// 读者线程与关闭方由 `close()` 里「先等线程结束再关」的次序保证不并发。
+        fn raw(&self) -> Option<HANDLE> {
+            let guard = self.slot.lock().unwrap_or_else(|error| error.into_inner());
+            *guard
+        }
+
+        /// 关掉（幂等：第二次调用什么都不做）。不持锁即可调用。
+        fn close(&self) {
+            let mut guard = self.slot.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(handle) = guard.take() {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+            }
+        }
+    }
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            // 最后一个 `Arc`：`get_mut` 不需要加锁，也没有并发调用方了。
+            let slot = self.slot.get_mut().unwrap_or_else(|error| error.into_inner());
+            if let Some(handle) = slot.take() {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+            }
+        }
+    }
+
+    /// 拥有一个 `HPCON`（伪终端会话句柄）的 RAII 包装（`Arc` 共享）。
+    /// 语义与 [`OwnedHandle`] 一致：`resize` 与 `close` 互斥。
+    struct OwnedPseudoConsole {
+        slot: Mutex<Option<HPCON>>,
+    }
+
+    unsafe impl Send for OwnedPseudoConsole {}
+    unsafe impl Sync for OwnedPseudoConsole {}
+
+    impl OwnedPseudoConsole {
+        fn new(pty: HPCON) -> Arc<Self> {
+            Arc::new(Self {
+                slot: Mutex::new(Some(pty)),
+            })
+        }
+
+        fn with<T>(&self, use_pty: impl FnOnce(HPCON) -> T) -> Result<T, String> {
+            let guard = self.slot.lock().unwrap_or_else(|error| error.into_inner());
+            match guard.as_ref() {
+                Some(pty) => Ok(use_pty(*pty)),
+                None => Err("终端已关闭".to_string()),
+            }
+        }
+
+        fn close(&self) {
+            let mut guard = self.slot.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(pty) = guard.take() {
+                unsafe {
+                    ClosePseudoConsole(pty);
+                }
+            }
+        }
+    }
+
+    impl Drop for OwnedPseudoConsole {
+        fn drop(&mut self) {
+            let slot = self.slot.get_mut().unwrap_or_else(|error| error.into_inner());
+            if let Some(pty) = slot.take() {
+                unsafe {
+                    ClosePseudoConsole(pty);
+                }
+            }
+        }
+    }
+
     struct Term {
         /// 伪终端句柄；`None` = 管道模式。
-        pty: Option<HPCON>,
-        input: HANDLE,
-        output: HANDLE,
-        process: HANDLE,
+        pty: Option<Arc<OwnedPseudoConsole>>,
+        input: Arc<OwnedHandle>,
+        output: Arc<OwnedHandle>,
+        process: Arc<OwnedHandle>,
         buffer: Arc<Mutex<VecDeque<u8>>>,
         alive: Arc<AtomicBool>,
         reader: Option<thread::JoinHandle<()>>,
         /// `conpty` / `pipes`（界面据此显示能力边界）。
         mode: &'static str,
+        /// `powershell` / `cmd`（CMD-072：同一套会话池支持两种 shell）。
+        shell: &'static str,
+        /// 子进程 PID（`list_sessions_json` 会上报，便于外部诊断）。
+        pid: u32,
+        /// 启动时的工作目录（绝对路径，回显给界面）。
+        cwd: String,
     }
 
-    // HPCON / HANDLE 是裸指针；句柄生命周期由本模块的全局锁串起来。
+    // 句柄的线程安全已由 `OwnedHandle` / `OwnedPseudoConsole` 内部保证，
+    // `Term` 本身只是这些 `Arc` 的容器。
     unsafe impl Send for Term {}
 
-    /// 读者线程需要拿走输出句柄：`HANDLE` 本身不是 `Send`，包一层显式声明。
-    #[derive(Clone, Copy)]
-    struct SendHandle(HANDLE);
+    /// 默认会话号（旧接口全部落到它上面）。
+    const DEFAULT_SESSION_ID: &str = "default";
+    /// 同时最多保留多少个终端会话。
+    const MAX_SESSIONS: usize = 8;
 
-    unsafe impl Send for SendHandle {}
+    /// 多会话终端：键是调用方给的 `id`。旧版的单槽位语义由 `default` 保持。
+    ///
+    /// 用 `OnceLock` 而不是 `Mutex<HashMap>::new()`：后者在当前工具链里不是
+    /// `const fn`，不能在 `static` 初始化器里直接调用。
+    static TERMS: std::sync::OnceLock<Mutex<HashMap<String, Term>>> = std::sync::OnceLock::new();
 
-    static TERM: Mutex<Option<Term>> = Mutex::new(None);
+    fn terms() -> &'static Mutex<HashMap<String, Term>> {
+        TERMS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// 取会话号（缺省 / 空白都落到 `default`）。
+    fn session_id_from(value: &Value) -> String {
+        value
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .unwrap_or(DEFAULT_SESSION_ID)
+            .to_string()
+    }
+
+    fn normalize_id(id: &str) -> String {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            DEFAULT_SESSION_ID.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
 
     fn error_json(message: &str) -> String {
         json!({ "ok": false, "error": message }).to_string()
     }
 
     /// 读者线程的主体：一直读输出端，直到管道断开。
-    fn read_loop(handle: SendHandle, buffer: Arc<Mutex<VecDeque<u8>>>, alive: Arc<AtomicBool>) {
+    ///
+    /// 读的是 `Arc<OwnedHandle>`（不是裸句柄）：即使主线程已把 `Term` 从槽里摘掉，
+    /// 这个 `Arc` 也保证句柄值不会被 `Drop` 回收；真正的 `CloseHandle` 由 `close()`
+    /// 在本线程 `is_finished()` 之后才做。
+    fn read_loop(handle: Arc<OwnedHandle>, buffer: Arc<Mutex<VecDeque<u8>>>, alive: Arc<AtomicBool>) {
         let mut chunk = [0u8; 8192];
         loop {
+            let Some(raw) = handle.raw() else {
+                alive.store(false, Ordering::SeqCst);
+                break;
+            };
             let mut read = 0u32;
-            let ok = unsafe { ReadFile(handle.0, Some(&mut chunk), Some(&mut read), None) };
+            let ok = unsafe { ReadFile(raw, Some(&mut chunk), Some(&mut read), None) };
             if ok.is_err() || read == 0 {
                 alive.store(false, Ordering::SeqCst);
                 break;
@@ -151,15 +312,25 @@ mod imp {
         path.is_file().then_some(path)
     }
 
-    /// 伪终端模式用的 shell：pwsh → Windows PowerShell。
+    /// shell 归一化：`cmd` / `cmd.exe`（大小写不敏感）⇒ `cmd`，其余（未知 / 空）⇒ `powershell`。
+    fn normalize_shell(value: Option<&str>) -> &'static str {
+        match value.map(str::trim) {
+            Some(raw) if raw.eq_ignore_ascii_case("cmd") || raw.eq_ignore_ascii_case("cmd.exe") => {
+                "cmd"
+            }
+            _ => "powershell",
+        }
+    }
+
+    /// 伪终端 / 管道模式用的 PowerShell：pwsh → Windows PowerShell。
     ///
     /// 带 `-NoExit`：ConPTY 下没有「交互式输入」的判定，进程必须自己赖着不退出。
-    fn conpty_shell() -> Option<(PathBuf, String)> {
+    fn powershell_shell() -> Option<(PathBuf, String)> {
         let candidates = [
             program_files_path("PowerShell\\7\\pwsh.exe"),
             system32_path("WindowsPowerShell\\v1.0\\powershell.exe"),
         ];
-        for exe in candidates.into_iter().flatten() {
+        if let Some(exe) = candidates.into_iter().flatten().next() {
             // 输出强制 UTF-8：中文系统的控制台默认是 OEM 代码页（GBK）。
             let command = format!(
                 "\"{}\" -NoLogo -NoExit -Command \"[Console]::OutputEncoding=[Text.Encoding]::UTF8\"",
@@ -170,20 +341,49 @@ mod imp {
         None
     }
 
-    /// 管道模式用的 shell：`cmd.exe /Q /K`。
-    ///
-    /// `/Q` 关掉命令回显、`/K` 保持进程；stdin 重定向后它会逐行读取并执行，
-    /// 提示符（`D:\…>`）会自己打出来 —— 这是失败降级档里最接近终端的行为。
-    fn pipe_shell() -> (PathBuf, String) {
+    /// `cmd.exe` 的启动命令行：`/Q` 关掉命令回显、`/K` 保持进程，
+    /// `chcp 65001` 让中文不乱码（ConPTY 与管道档共用）。
+    fn cmd_shell() -> (PathBuf, String) {
         let exe = system32_path("cmd.exe")
             .unwrap_or_else(|| PathBuf::from("C:\\Windows\\System32\\cmd.exe"));
         let command = format!("\"{}\" /Q /K chcp 65001>nul", exe.display());
         (exe, command)
     }
 
-    /// 起一个新的终端（已存在且还活着就复用）。
+    /// 伪终端模式用的 shell（CMD-072：`powershell` / `cmd` 二选一）。
+    fn conpty_shell(shell: &str) -> Option<(PathBuf, String)> {
+        if shell == "cmd" {
+            return Some(cmd_shell());
+        }
+        powershell_shell()
+    }
+
+    /// 管道模式用的 shell：`cmd.exe /Q /K` 或 PowerShell（stdin 逐行读）。
+    ///
+    /// 管道档没有伪终端，shell 必须自己从 stdin 读命令 —— 两者都满足；
+    /// 提示符（`D:\…>` / `PS D:\…>`）会自己打出来。
+    fn pipe_shell(shell: &str) -> (PathBuf, String) {
+        if shell == "cmd" {
+            return cmd_shell();
+        }
+        powershell_shell().unwrap_or_else(cmd_shell)
+    }
+
+    /// 起一个终端会话。
+    ///
+    /// 入参可带 `id`（缺省 `default`）、`cwd`、`cols` / `rows`、`shell`（`powershell` / `cmd`）。
+    /// 同号会话已在运行 ⇒ 先干净关掉再替换（不把旧进程留在后台）；
+    /// 会话数上限 8 个，满了拒绝新号（同号替换不受影响）。
     pub fn start_json(json_text: &str, exe_root: &Path) -> String {
         let value: Value = serde_json::from_str(json_text).unwrap_or(Value::Null);
+        let id = session_id_from(&value);
+        let shell = normalize_shell(value.get("shell").and_then(Value::as_str));
+        // 机器上真没有 PowerShell 就如实落到 cmd，别在响应里谎报 shell。
+        let shell = if shell == "powershell" && powershell_shell().is_none() {
+            "cmd"
+        } else {
+            shell
+        };
         let cols = value
             .get("cols")
             .and_then(Value::as_u64)
@@ -195,49 +395,95 @@ mod imp {
             .unwrap_or(30)
             .clamp(5, 200) as i16;
 
-        let mut slot = TERM.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(existing) = slot.as_ref() {
-            if existing.alive.load(Ordering::SeqCst) {
-                return json!({
-                    "ok": true, "reused": true, "mode": existing.mode, "error": ""
-                })
-                .to_string();
+        let default_cwd = {
+            let (dir, _) = crate::sandbox::preview_root(exe_root);
+            if dir.is_dir() {
+                dir
+            } else {
+                crate::sandbox::prepare(exe_root).unwrap_or_else(|_| exe_root.to_path_buf())
             }
-        }
-        if let Some(old) = slot.take() {
-            // 旧进程已经退出（读到 EOF）：先把句柄还回去再重开。
+        };
+        let cwd = match value.get("cwd").and_then(Value::as_str).map(str::trim) {
+            Some(raw) if !raw.is_empty() => {
+                let requested = PathBuf::from(raw);
+                if !requested.is_dir() {
+                    return json!({
+                        "ok": false,
+                        "id": id,
+                        "pid": 0,
+                        "cwd": raw,
+                        "mode": "",
+                        "shell": shell,
+                        "error": "工作目录不存在",
+                    })
+                    .to_string();
+                }
+                requested
+            }
+            _ => default_cwd,
+        };
+        let cwd_text = cwd.to_string_lossy().to_string();
+
+        let mut sessions = terms().lock().unwrap_or_else(|error| error.into_inner());
+        // 同号会话：先关掉旧的（无论活着还是已退出），保证「替换」是干净的。
+        if let Some(old) = sessions.remove(&id) {
             close(old);
         }
+        if sessions.len() >= MAX_SESSIONS {
+            return json!({
+                "ok": false,
+                "id": id,
+                "pid": 0,
+                "cwd": cwd_text,
+                "mode": "",
+                "shell": shell,
+                "error": format!("同时最多 {MAX_SESSIONS} 个终端会话"),
+            })
+            .to_string();
+        }
 
-        let cwd = crate::sandbox::prepare(exe_root).unwrap_or_else(|_| exe_root.to_path_buf());
         let mut warning = String::new();
-        let started = match start_conpty(cols, rows, &cwd) {
+        let started = match start_conpty(cols, rows, &cwd, shell) {
             Ok(term) => Ok(term),
             Err(reason) => {
                 warning = reason;
-                start_pipes(&cwd)
+                start_pipes(&cwd, shell)
             }
         };
         match started {
             Ok(term) => {
                 let mode = term.mode;
-                *slot = Some(term);
+                let pid = term.pid;
+                sessions.insert(id.clone(), term);
                 json!({
                     "ok": true,
-                    "reused": false,
+                    "id": id,
+                    "pid": pid,
+                    "cwd": cwd_text,
                     "mode": mode,
+                    "shell": shell,
+                    "reused": false,
                     "warning": warning,
                     "error": ""
                 })
                 .to_string()
             }
-            Err(reason) => error_json(&reason),
+            Err(reason) => json!({
+                "ok": false,
+                "id": id,
+                "pid": 0,
+                "cwd": cwd_text,
+                "mode": "",
+                "shell": shell,
+                "error": reason,
+            })
+            .to_string(),
         }
     }
 
     /// 伪终端档：ConPTY + 子进程。
-    fn start_conpty(cols: i16, rows: i16, cwd: &Path) -> Result<Term, String> {
-        let Some((shell, command_line)) = conpty_shell() else {
+    fn start_conpty(cols: i16, rows: i16, cwd: &Path, shell: &'static str) -> Result<Term, String> {
+        let Some((exe, command_line)) = conpty_shell(shell) else {
             return Err("找不到 PowerShell，已改用管道模式".into());
         };
         unsafe {
@@ -276,7 +522,7 @@ mod imp {
             let mut attribute_size = 0usize;
             let _ = InitializeProcThreadAttributeList(None, 1, None, &mut attribute_size);
             let unit = size_of::<usize>();
-            let units = ((attribute_size + unit - 1) / unit).max(1);
+            let units = attribute_size.div_ceil(unit).max(1);
             let mut attribute_storage = vec![0usize; units];
             let attributes =
                 LPPROC_THREAD_ATTRIBUTE_LIST(attribute_storage.as_mut_ptr() as *mut c_void);
@@ -302,7 +548,7 @@ mod imp {
             startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
             startup.lpAttributeList = attributes;
 
-            let shell_wide = wide(&shell.to_string_lossy());
+            let shell_wide = wide(&exe.to_string_lossy());
             let mut command_wide = wide(&command_line);
             let cwd_wide = wide(&cwd.to_string_lossy());
             let mut info: PROCESS_INFORMATION = zeroed();
@@ -336,14 +582,17 @@ mod imp {
                 input_write,
                 output_read,
                 info.hProcess,
+                info.dwProcessId,
+                cwd,
                 "conpty",
+                shell,
             ))
         }
     }
 
-    /// 管道档：`cmd.exe /Q /K` 的 stdin/stdout 走匿名管道（逐行执行，状态保留）。
-    fn start_pipes(cwd: &Path) -> Result<Term, String> {
-        let (shell, command_line) = pipe_shell();
+    /// 管道档：shell 的 stdin/stdout 走匿名管道（逐行执行，状态保留）。
+    fn start_pipes(cwd: &Path, shell: &'static str) -> Result<Term, String> {
+        let (exe, command_line) = pipe_shell(shell);
         // 子进程要继承这两端，其余句柄不继承。
         let attributes = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -370,7 +619,7 @@ mod imp {
             startup.hStdOutput = stdout_write;
             startup.hStdError = stdout_write;
 
-            let shell_wide = wide(&shell.to_string_lossy());
+            let shell_wide = wide(&exe.to_string_lossy());
             let mut command_wide = wide(&command_line);
             let cwd_wide = wide(&cwd.to_string_lossy());
             let mut info: PROCESS_INFORMATION = zeroed();
@@ -401,7 +650,10 @@ mod imp {
                 stdin_write,
                 stdout_read,
                 info.hProcess,
+                info.dwProcessId,
+                cwd,
                 "pipes",
+                shell,
             ))
         }
     }
@@ -411,18 +663,26 @@ mod imp {
         input: HANDLE,
         output: HANDLE,
         process: HANDLE,
+        pid: u32,
+        cwd: &Path,
         mode: &'static str,
+        shell: &'static str,
     ) -> Term {
         let buffer = Arc::new(Mutex::new(VecDeque::new()));
         let alive = Arc::new(AtomicBool::new(true));
+        let input = OwnedHandle::new(input);
+        let output = OwnedHandle::new(output);
+        let process = OwnedHandle::new(process);
         let reader = {
             let buffer = Arc::clone(&buffer);
             let alive = Arc::clone(&alive);
-            let read_handle = SendHandle(output);
+            // 读者线程拿到的是 `Arc`：主线程随后即使把 `Term` 摘出槽位，
+            // `Drop` 也不会关掉这个句柄（真正的关闭点在 `close()`）。
+            let read_handle = Arc::clone(&output);
             thread::spawn(move || read_loop(read_handle, buffer, alive))
         };
         Term {
-            pty,
+            pty: pty.map(OwnedPseudoConsole::new),
             input,
             output,
             process,
@@ -430,20 +690,23 @@ mod imp {
             alive,
             reader: Some(reader),
             mode,
+            shell,
+            pid,
+            cwd: cwd.to_string_lossy().to_string(),
         }
     }
 
     fn close(mut term: Term) {
-        unsafe {
-            // 先关伪终端：它的输出端一断，读者线程的 `ReadFile` 就会返回，
-            // 之后才能安全地把句柄关掉（读写与关句柄并发是未定义行为）。
-            if let Some(pty) = term.pty.take() {
-                ClosePseudoConsole(pty);
-            }
-            let _ = TerminateProcess(term.process, 0);
-            let _ = CloseHandle(term.process);
-            let _ = CloseHandle(term.input);
+        // 先关伪终端：它的输出端一断，读者线程的 `ReadFile` 就会返回。
+        if let Some(pty) = term.pty.take() {
+            pty.close();
         }
+        // 子进程：先终止再放句柄（`TerminateProcess` 之后进程对象仍可用到关句柄为止）。
+        let _ = term
+            .process
+            .with(|handle| unsafe { TerminateProcess(handle, 0) });
+        term.process.close();
+        term.input.close();
         if let Some(reader) = term.reader.take() {
             let mut waited = std::time::Duration::ZERO;
             while !reader.is_finished() && waited < std::time::Duration::from_secs(2) {
@@ -452,9 +715,7 @@ mod imp {
             }
             if reader.is_finished() {
                 let _ = reader.join();
-                unsafe {
-                    let _ = CloseHandle(term.output);
-                }
+                term.output.close();
             }
             // 读者线程卡住时**不关**输出句柄：让它随进程退出回收，
             // 总好过和阻塞中的 `ReadFile` 抢同一个句柄。
@@ -465,47 +726,66 @@ mod imp {
     ///
     /// 管道模式下 shell 不会回显输入（`/Q`），所以这里把写出去的字节也放进缓冲，
     /// 让界面看到的顺序和真终端一致（提示符 → 命令 → 输出）。
+    ///
+    /// **放锁后才写**（P1-16）：这里 `clone` 的是输入句柄的 `Arc`，不是裸句柄值。
+    /// 全局锁只用来取一份句柄所有权，`WriteFile` 全程在锁外跑 —— 期间
+    /// `stop_json` 可以正常进锁、摘走 `Term`，但它 `close()` 时要等这次写完之后
+    /// 才能关句柄（`OwnedHandle` 内部那把锁），所以写不会落到已回收的句柄上。
     pub fn write_json(json_text: &str) -> String {
         let value: Value = serde_json::from_str(json_text).unwrap_or(Value::Null);
+        let id = session_id_from(&value);
         let data = value
             .get("data")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let (handle, echo_buffer) = {
-            let slot = TERM.lock().unwrap_or_else(|error| error.into_inner());
-            match slot.as_ref() {
+        let (input, echo_buffer, missing) = {
+            let sessions = terms().lock().unwrap_or_else(|error| error.into_inner());
+            match sessions.get(&id) {
                 Some(term) if term.alive.load(Ordering::SeqCst) => (
-                    Some(term.input),
+                    Some(Arc::clone(&term.input)),
                     (term.mode == "pipes").then(|| Arc::clone(&term.buffer)),
+                    false,
                 ),
-                _ => (None, None),
+                Some(_) => (None, None, false),
+                None => (None, None, true),
             }
         };
-        let Some(handle) = handle else {
+        if missing {
+            return error_json(&format!("会话不存在：{id}"));
+        }
+        let Some(input) = input else {
             return error_json("终端没有在运行");
         };
         if data.is_empty() {
-            return json!({ "ok": true, "error": "" }).to_string();
+            return json!({ "ok": true, "id": id, "error": "" }).to_string();
         }
         let bytes = data.as_bytes();
-        let mut written = 0u32;
         // 阻塞写：一次按键只有几个字节，管道几乎不会满。
-        match unsafe { WriteFile(handle, Some(bytes), Some(&mut written), None) } {
-            Ok(()) => {
+        let written = input.with(|handle| {
+            let mut written = 0u32;
+            let result = unsafe { WriteFile(handle, Some(bytes), Some(&mut written), None) };
+            (result, written)
+        });
+        match written {
+            Ok((Ok(()), _)) => {
                 if let Some(buffer) = echo_buffer {
                     let mut guard = buffer.lock().unwrap_or_else(|error| error.into_inner());
                     guard.extend(bytes);
                 }
-                json!({ "ok": true, "error": "" }).to_string()
+                json!({ "ok": true, "id": id, "error": "" }).to_string()
             }
-            Err(error) => error_json(&format!("写入终端失败：{error}")),
+            Ok((Err(error), _)) => error_json(&format!("写入终端失败：{error}")),
+            Err(reason) => error_json(&format!("写入终端失败：{reason}")),
         }
     }
 
     /// 改终端尺寸（面板缩放时调；管道模式没有这个概念，直接返回成功）。
+    ///
+    /// 未知会话号报错；`default` 不存在时保持旧行为（`ok:true`，无终端不算失败）。
     pub fn resize_json(json_text: &str) -> String {
         let value: Value = serde_json::from_str(json_text).unwrap_or(Value::Null);
+        let id = session_id_from(&value);
         let cols = value
             .get("cols")
             .and_then(Value::as_u64)
@@ -516,59 +796,264 @@ mod imp {
             .and_then(Value::as_u64)
             .unwrap_or(30)
             .clamp(5, 200) as i16;
-        let pty = {
-            let slot = TERM.lock().unwrap_or_else(|error| error.into_inner());
-            match slot.as_ref() {
-                Some(term) if term.alive.load(Ordering::SeqCst) => term.pty,
-                _ => None,
+        let (pty, missing) = {
+            let sessions = terms().lock().unwrap_or_else(|error| error.into_inner());
+            match sessions.get(&id) {
+                Some(term) if term.alive.load(Ordering::SeqCst) => {
+                    (term.pty.as_ref().map(Arc::clone), false)
+                }
+                Some(_) => (None, false),
+                None => (None, true),
             }
         };
+        if missing && id != DEFAULT_SESSION_ID {
+            return error_json(&format!("会话不存在：{id}"));
+        }
         let Some(pty) = pty else {
-            return json!({ "ok": true, "error": "" }).to_string();
+            return json!({ "ok": true, "id": id, "error": "" }).to_string();
         };
-        match unsafe { ResizePseudoConsole(pty, COORD { X: cols, Y: rows }) } {
-            Ok(()) => json!({ "ok": true, "error": "" }).to_string(),
-            Err(error) => error_json(&format!("调整终端尺寸失败：{error}")),
+        // 同样是 `Arc`：`ResizePseudoConsole` 在锁外跑，`close()` 只能在其后关句柄。
+        match pty.with(|handle| unsafe { ResizePseudoConsole(handle, COORD { X: cols, Y: rows }) }) {
+            Ok(Ok(())) => json!({ "ok": true, "id": id, "error": "" }).to_string(),
+            Ok(Err(error)) => error_json(&format!("调整终端尺寸失败：{error}")),
+            Err(reason) => error_json(&format!("调整终端尺寸失败：{reason}")),
         }
     }
 
-    /// 取走待显示的输出（排空）。`alive=false` 表示 shell 已经退出。
-    pub fn read_json() -> String {
-        let (buffer, alive, mode) = {
-            let slot = TERM.lock().unwrap_or_else(|error| error.into_inner());
-            match slot.as_ref() {
-                Some(term) => (
-                    Some(Arc::clone(&term.buffer)),
+    /// 取走某个会话待显示的输出（排空）。`alive=false` 表示 shell 已经退出。
+    pub fn read_session_json(id: &str) -> String {
+        let id = normalize_id(id);
+        let found = {
+            let sessions = terms().lock().unwrap_or_else(|error| error.into_inner());
+            sessions.get(&id).map(|term| {
+                (
+                    Arc::clone(&term.buffer),
                     term.alive.load(Ordering::SeqCst),
                     term.mode,
-                ),
-                None => (None, false, ""),
-            }
+                    term.pid,
+                    term.cwd.clone(),
+                )
+            })
         };
-        let Some(buffer) = buffer else {
-            return json!({ "ok": true, "data": "", "alive": false, "mode": "" }).to_string();
+        let Some((buffer, alive, mode, pid, cwd)) = found else {
+            // 旧接口落在 `default` 上：没有终端时回「空输出」而不是错误。
+            if id == DEFAULT_SESSION_ID {
+                return json!({
+                    "ok": true,
+                    "id": id,
+                    "data": "",
+                    "alive": false,
+                    "mode": "",
+                    "error": "",
+                })
+                .to_string();
+            }
+            return json!({
+                "ok": false,
+                "id": id,
+                "data": "",
+                "alive": false,
+                "mode": "",
+                "error": "会话不存在",
+            })
+            .to_string();
         };
         let data = super::drain_utf8(&buffer);
-        json!({ "ok": true, "data": data, "alive": alive, "mode": mode }).to_string()
+        json!({
+            "ok": true,
+            "id": id,
+            "data": data,
+            "alive": alive,
+            "mode": mode,
+            "pid": pid,
+            "cwd": cwd,
+            "error": "",
+        })
+        .to_string()
     }
 
-    /// 关掉终端（关标签 / 重新开始前）。
-    pub fn stop_json() -> String {
+    /// 默认会话的旧接口（100% 向后兼容）。
+    pub fn read_json() -> String {
+        read_session_json(DEFAULT_SESSION_ID)
+    }
+
+    /// 关掉某个会话（关标签 / 重新开始前）。未知会话号报错。
+    pub fn stop_session_json(id: &str) -> String {
+        let id = normalize_id(id);
         let term = {
-            let mut slot = TERM.lock().unwrap_or_else(|error| error.into_inner());
-            slot.take()
+            let mut sessions = terms().lock().unwrap_or_else(|error| error.into_inner());
+            sessions.remove(&id)
         };
-        if let Some(term) = term {
+        match term {
+            Some(term) => {
+                close(term);
+                json!({ "ok": true, "id": id, "stopped": true, "error": "" }).to_string()
+            }
+            // 旧接口落在 `default` 上：本来就没有终端时也返回成功。
+            None if id == DEFAULT_SESSION_ID => {
+                json!({ "ok": true, "id": id, "stopped": false, "error": "" }).to_string()
+            }
+            None => json!({
+                "ok": false,
+                "id": id,
+                "stopped": false,
+                "error": "会话不存在",
+            })
+            .to_string(),
+        }
+    }
+
+    /// 默认会话的旧接口（100% 向后兼容）。
+    pub fn stop_json() -> String {
+        stop_session_json(DEFAULT_SESSION_ID)
+    }
+
+    /// 列出所有会话：`{ok, sessions:[{id,pid,cwd,alive,mode}]}`（按 id 排序）。
+    pub fn list_sessions_json() -> String {
+        let sessions = terms().lock().unwrap_or_else(|error| error.into_inner());
+        let mut ids: Vec<&String> = sessions.keys().collect();
+        ids.sort();
+        let items: Vec<Value> = ids
+            .into_iter()
+            .filter_map(|id| sessions.get(id).map(|term| (id, term)))
+            .map(|(id, term)| {
+                json!({
+                    "id": id,
+                    "pid": term.pid,
+                    "cwd": term.cwd,
+                    "alive": term.alive.load(Ordering::SeqCst),
+                    "mode": term.mode,
+                    "shell": term.shell,
+                })
+            })
+            .collect();
+        json!({ "ok": true, "sessions": items }).to_string()
+    }
+
+    /// 宿主退出：把所有会话都干净关掉（子进程不留在后台）。
+    pub fn shutdown() {
+        let terms: Vec<Term> = {
+            let mut sessions = terms().lock().unwrap_or_else(|error| error.into_inner());
+            sessions.drain().map(|(_, term)| term).collect()
+        };
+        for term in terms {
             close(term);
         }
-        json!({ "ok": true, "error": "" }).to_string()
     }
 
     #[cfg(test)]
     mod tests {
-        use super::{read_json, start_json, stop_json, write_json};
+        use super::*;
         use serde_json::Value;
         use std::time::{Duration, Instant};
+
+        /// 不真正起 shell 的会话壳：只验证会话表的记账 / 上限 / 未知号报错。
+        fn fake_term(pid: u32, cwd: &str) -> Term {
+            Term {
+                pty: None,
+                input: OwnedHandle::new(HANDLE(std::ptr::null_mut())),
+                output: OwnedHandle::new(HANDLE(std::ptr::null_mut())),
+                process: OwnedHandle::new(HANDLE(std::ptr::null_mut())),
+                buffer: Arc::new(Mutex::new(VecDeque::new())),
+                alive: Arc::new(AtomicBool::new(true)),
+                reader: None,
+                mode: "pipes",
+                shell: "powershell",
+                pid,
+                cwd: cwd.to_string(),
+            }
+        }
+
+        /// CMD-070A：多会话记账、8 个上限、未知会话号报错、旧默认接口兼容。
+        #[test]
+        fn multi_session_bookkeeping_and_unknown_ids() {
+            shutdown();
+            {
+                let mut sessions = terms().lock().unwrap_or_else(|error| error.into_inner());
+                for index in 0..MAX_SESSIONS {
+                    sessions.insert(
+                        format!("s{index}"),
+                        fake_term(1000 + index as u32, "C:\\tmp"),
+                    );
+                }
+            }
+
+            let listed: Value = serde_json::from_str(&list_sessions_json()).unwrap();
+            assert_eq!(listed["ok"], true);
+            let items = listed["sessions"].as_array().unwrap();
+            assert_eq!(items.len(), MAX_SESSIONS, "8 个会话都要列出来");
+            assert_eq!(items[0]["id"], "s0");
+            assert_eq!(items[7]["id"], "s7");
+            assert_eq!(items[0]["pid"].as_u64().unwrap(), 1000);
+            assert_eq!(items[0]["alive"], true);
+            assert_eq!(items[0]["mode"], "pipes");
+            assert_eq!(items[0]["shell"], "powershell");
+
+            // 满员 ⇒ 新会话号被拒（同号替换不受影响）。
+            let root = std::env::temp_dir().join("lunac-terminal-sessions");
+            let _ = std::fs::create_dir_all(&root);
+            let full: Value =
+                serde_json::from_str(&start_json(r#"{"id":"overflow"}"#, &root)).unwrap();
+            assert_eq!(full["ok"], false);
+            assert_eq!(full["id"], "overflow");
+            assert!(full["error"].as_str().unwrap().contains("8"));
+
+            let read: Value = serde_json::from_str(&read_session_json("s0")).unwrap();
+            assert_eq!(read["ok"], true);
+            assert_eq!(read["id"], "s0");
+            assert_eq!(read["alive"], true);
+
+            // 未知会话号：读 / 写 / 改尺寸 / 停都要如实报错。
+            for (label, value) in [
+                ("read", read_session_json("nope")),
+                ("write", write_json(r#"{"id":"nope","data":"x"}"#)),
+                (
+                    "resize",
+                    resize_json(r#"{"id":"nope","cols":100,"rows":30}"#),
+                ),
+                ("stop", stop_session_json("nope")),
+            ] {
+                let parsed: Value = serde_json::from_str(&value).unwrap();
+                assert_eq!(parsed["ok"], false, "{label} 的未知会话号必须报错");
+                assert!(
+                    parsed["error"].as_str().unwrap().contains("不存在"),
+                    "{label} 的错误应说明会话不存在：{parsed}"
+                );
+            }
+
+            // 停掉一个：列表少一个，重复停报错。
+            let stopped: Value = serde_json::from_str(&stop_session_json("s0")).unwrap();
+            assert_eq!(stopped["stopped"], true);
+            let listed: Value = serde_json::from_str(&list_sessions_json()).unwrap();
+            assert_eq!(listed["sessions"].as_array().unwrap().len(), MAX_SESSIONS - 1);
+            let again: Value = serde_json::from_str(&stop_session_json("s0")).unwrap();
+            assert_eq!(again["ok"], false);
+
+            // 旧默认接口的向后兼容：没有默认会话时读 / 停都算成功。
+            let legacy_read: Value = serde_json::from_str(&read_json()).unwrap();
+            assert_eq!(legacy_read["ok"], true);
+            assert_eq!(legacy_read["alive"], false);
+            let legacy_stop: Value = serde_json::from_str(&stop_json()).unwrap();
+            assert_eq!(legacy_stop["ok"], true);
+
+            shutdown();
+            let listed: Value = serde_json::from_str(&list_sessions_json()).unwrap();
+            assert!(listed["sessions"].as_array().unwrap().is_empty());
+        }
+
+        /// CMD-072：shell 归一化 —— `cmd`（大小写不敏感），其余一律 PowerShell。
+        #[test]
+        fn shell_names_are_normalized() {
+            assert_eq!(normalize_shell(Some("cmd")), "cmd");
+            assert_eq!(normalize_shell(Some("CMD")), "cmd");
+            assert_eq!(normalize_shell(Some(" cmd ")), "cmd");
+            assert_eq!(normalize_shell(Some("cmd.exe")), "cmd");
+            assert_eq!(normalize_shell(Some("powershell")), "powershell");
+            assert_eq!(normalize_shell(Some("PowerShell")), "powershell");
+            assert_eq!(normalize_shell(Some("")), "powershell");
+            assert_eq!(normalize_shell(Some("bash")), "powershell");
+            assert_eq!(normalize_shell(None), "powershell");
+        }
 
         /// 真起一个 shell，打一条命令，确认回显能从缓冲里读回来。
         ///
@@ -637,6 +1122,38 @@ pub fn read_json() -> String {
 pub fn stop_json() -> String {
     unsupported()
 }
+
+#[cfg(not(windows))]
+pub fn read_session_json(id: &str) -> String {
+    serde_json::json!({
+        "ok": false,
+        "id": id,
+        "data": "",
+        "alive": false,
+        "mode": "",
+        "error": "终端只在 Windows 上可用",
+    })
+    .to_string()
+}
+
+#[cfg(not(windows))]
+pub fn stop_session_json(id: &str) -> String {
+    serde_json::json!({
+        "ok": false,
+        "id": id,
+        "stopped": false,
+        "error": "终端只在 Windows 上可用",
+    })
+    .to_string()
+}
+
+#[cfg(not(windows))]
+pub fn list_sessions_json() -> String {
+    serde_json::json!({ "ok": true, "sessions": [] }).to_string()
+}
+
+#[cfg(not(windows))]
+pub fn shutdown() {}
 
 #[cfg(test)]
 mod unit_tests {

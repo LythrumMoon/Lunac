@@ -25,12 +25,14 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use serde_json::json;
 use serde_json::Value;
 
-/// 单侧行数超过它就不再跑 LCS（避免 O(n·m) 把界面卡住），退化为整块增删。
-const DIFF_MAX_LINES: usize = 1200;
+/// 编辑距离上限：`D` 超过它才退化为整块增删（Myers 是 O(N·D)，
+/// 4000 行以内的真实改动都能给出最小 diff）。
+const DIFF_MAX_EDIT_DISTANCE: usize = 4000;
 /// 返回给前端的最大行数（超出截断并置 `truncated`）。
 const DIFF_MAX_OUTPUT: usize = 4000;
 
@@ -57,10 +59,8 @@ fn key_for(path: &str, turn: u32) -> String {
 }
 
 fn store_dir() -> PathBuf {
-    crate::exe_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("temp")
-        .join("change-review")
+    let root = crate::exe_dir().unwrap_or_else(|| PathBuf::from("."));
+    crate::paths::change_review_dir(&root)
 }
 
 fn meta_path(store: &Path, key: &str) -> PathBuf {
@@ -155,11 +155,219 @@ fn snapshot_in(store: &Path, path: &str, turn: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// 一行差异：`same` / `add` / `del`。
-fn diff_text(old: &str, new: &str) -> (Vec<(char, String)>, usize, usize, bool) {
+/// 一行差异：符号（` ` / `-` / `+`）、文本、旧 / 新侧行号（1-based，缺侧为 `None`）。
+#[derive(Debug, Clone)]
+struct DiffLine {
+    sign: char,
+    text: String,
+    old_line: Option<u32>,
+    new_line: Option<u32>,
+}
+
+impl DiffLine {
+    fn same(text: &str, old_line: usize, new_line: usize) -> Self {
+        Self {
+            sign: ' ',
+            text: text.to_string(),
+            old_line: Some(old_line as u32),
+            new_line: Some(new_line as u32),
+        }
+    }
+
+    fn del(text: &str, old_line: usize) -> Self {
+        Self {
+            sign: '-',
+            text: text.to_string(),
+            old_line: Some(old_line as u32),
+            new_line: None,
+        }
+    }
+
+    fn add(text: &str, new_line: usize) -> Self {
+        Self {
+            sign: '+',
+            text: text.to_string(),
+            old_line: None,
+            new_line: Some(new_line as u32),
+        }
+    }
+}
+
+/// Myers 的「中间蛇」分治：只保留每条对角线的当前位置（O(N+M) 空间），
+/// 时间是 O((N+M)·D)。返回相遇点 `(x, y)`；`max_d` 内找不到就返回 `None`。
+///
+/// 旧实现是 O(n·m) 的 LCS DP —— 3,000 行的文件光表就是 9,000,000 格，
+/// 而单个字符改动会让整张表重算；Myers 只沿 `D` 条对角线走，同样的改动 `D=2`。
+fn diff_bisect(a: &[&str], b: &[&str], max_d: usize) -> Option<(usize, usize)> {
+    let n = a.len() as isize;
+    let m = b.len() as isize;
+    let delta = n - m;
+    let front = delta % 2 != 0;
+    let size = 2 * max_d + 3;
+    let offset = (max_d + 1) as isize;
+    let at = |k: isize| (offset + k) as usize;
+    let mut forward = vec![-1isize; size];
+    let mut reverse = vec![-1isize; size];
+    forward[at(1)] = 0;
+    reverse[at(1)] = 0;
+
+    for d in 0..=max_d as isize {
+        let mut k = -d;
+        while k <= d {
+            let index = at(k);
+            let mut x = if k == -d || (k != d && forward[index - 1] < forward[index + 1]) {
+                forward[index + 1]
+            } else {
+                forward[index - 1] + 1
+            };
+            let mut y = x - k;
+            while x < n && y < m && a[x as usize] == b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            forward[index] = x;
+            // 正走与反走交错时（`delta` 为奇数），检查是否已越过会合点。
+            if front && x >= 0 && x <= n && y >= 0 && y <= m {
+                let mirrored = delta - k;
+                if mirrored >= -d && mirrored <= d {
+                    let other = reverse[at(mirrored)];
+                    if other >= 0 && other <= n && x >= n - other {
+                        return Some((x as usize, y as usize));
+                    }
+                }
+            }
+            k += 2;
+        }
+
+        let mut k = -d;
+        while k <= d {
+            let index = at(k);
+            let mut x = if k == -d || (k != d && reverse[index - 1] < reverse[index + 1]) {
+                reverse[index + 1]
+            } else {
+                reverse[index - 1] + 1
+            };
+            let mut y = x - k;
+            while x < n && y < m && a[(n - 1 - x) as usize] == b[(m - 1 - y) as usize] {
+                x += 1;
+                y += 1;
+            }
+            reverse[index] = x;
+            if !front && x >= 0 && x <= n && y >= 0 && y <= m {
+                let mirrored = delta - k;
+                if mirrored >= -d && mirrored <= d {
+                    let other = forward[at(mirrored)];
+                    if other >= 0 && other <= n {
+                        let other_y = other - mirrored;
+                        if other >= n - x && other_y >= 0 && other_y <= m {
+                            return Some((other as usize, other_y as usize));
+                        }
+                    }
+                }
+            }
+            k += 2;
+        }
+    }
+    None
+}
+
+/// 在 `a` / `b` 的一个区间上递归求最小 diff，结果追加进 `out`。
+///
+/// 返回 `false` = 编辑距离超出 [`DIFF_MAX_EDIT_DISTANCE`]（调用方退化为整块增删）。
+fn diff_range(
+    a: &[&str],
+    b: &[&str],
+    a_off: usize,
+    b_off: usize,
+    depth: usize,
+    out: &mut Vec<DiffLine>,
+    edits: &mut usize,
+) -> bool {
+    // 分治深度上限（正常中间蛇是对半分的；这条只防病态输入把调用栈压穿）。
+    if depth > 256 {
+        return false;
+    }
+    let mut prefix = 0usize;
+    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    for (index, line) in a[..prefix].iter().enumerate() {
+        out.push(DiffLine::same(line, a_off + index + 1, b_off + index + 1));
+    }
+    let a = &a[prefix..];
+    let b = &b[prefix..];
+    let a_off = a_off + prefix;
+    let b_off = b_off + prefix;
+
+    let mut suffix = 0usize;
+    while suffix < a.len()
+        && suffix < b.len()
+        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let a_mid = &a[..a.len() - suffix];
+    let b_mid = &b[..b.len() - suffix];
+
+    if a_mid.is_empty() || b_mid.is_empty() {
+        for (index, line) in a_mid.iter().enumerate() {
+            *edits += 1;
+            if *edits > DIFF_MAX_EDIT_DISTANCE {
+                return false;
+            }
+            out.push(DiffLine::del(line, a_off + index + 1));
+        }
+        for (index, line) in b_mid.iter().enumerate() {
+            *edits += 1;
+            if *edits > DIFF_MAX_EDIT_DISTANCE {
+                return false;
+            }
+            out.push(DiffLine::add(line, b_off + index + 1));
+        }
+    } else {
+        let remaining = DIFF_MAX_EDIT_DISTANCE.saturating_sub(*edits);
+        let half = (remaining + 1) / 2;
+        let max_d = half.min((a_mid.len() + b_mid.len() + 2) / 2);
+        let Some((x, y)) = diff_bisect(a_mid, b_mid, max_d) else {
+            return false;
+        };
+        if x > a_mid.len() || y > b_mid.len() {
+            return false;
+        }
+        // 退化成「原地不动」会让递归永远不收敛，直接交给整块兜底。
+        if (x == 0 && y == 0) || (x == a_mid.len() && y == b_mid.len()) {
+            return false;
+        }
+        if !diff_range(&a_mid[..x], &b_mid[..y], a_off, b_off, depth + 1, out, edits) {
+            return false;
+        }
+        if !diff_range(
+            &a_mid[x..],
+            &b_mid[y..],
+            a_off + x,
+            b_off + y,
+            depth + 1,
+            out,
+            edits,
+        ) {
+            return false;
+        }
+    }
+
+    for index in 0..suffix {
+        let i = a.len() - suffix + index;
+        let j = b.len() - suffix + index;
+        out.push(DiffLine::same(a[i], a_off + i + 1, b_off + j + 1));
+    }
+    true
+}
+
+/// 逐行差异：符号 / 文本 / 旧侧行号 / 新侧行号。
+fn diff_text(old: &str, new: &str) -> (Vec<DiffLine>, usize, usize, bool) {
     let a: Vec<&str> = old.lines().collect();
     let b: Vec<&str> = new.lines().collect();
 
+    // 首尾公共行先剪掉：真实改动通常只占文件的一小段，Myers 只跑那一段。
     let mut prefix = 0usize;
     while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
         prefix += 1;
@@ -175,74 +383,56 @@ fn diff_text(old: &str, new: &str) -> (Vec<(char, String)>, usize, usize, bool) 
     let mid_a = &a[prefix..a.len() - suffix];
     let mid_b = &b[prefix..b.len() - suffix];
 
-    let mut lines: Vec<(char, String)> = Vec::new();
-    for line in &a[..prefix] {
-        lines.push((' ', (*line).to_string()));
+    let mut lines: Vec<DiffLine> = Vec::with_capacity(a.len().max(b.len()) + 8);
+    for (index, line) in a[..prefix].iter().enumerate() {
+        lines.push(DiffLine::same(line, index + 1, index + 1));
     }
-
-    let (mut added, mut removed) = (0usize, 0usize);
-    let coarse = mid_a.len() > DIFF_MAX_LINES || mid_b.len() > DIFF_MAX_LINES;
-    if coarse {
-        removed = mid_a.len();
-        added = mid_b.len();
-        for line in mid_a {
-            lines.push(('-', (*line).to_string()));
+    let kept = lines.len();
+    let mut edits = 0usize;
+    if !diff_range(mid_a, mid_b, prefix, prefix, 0, &mut lines, &mut edits) {
+        // `D` 太大：整段标成删除 + 新增（与旧实现同一兜底语义）。
+        lines.truncate(kept);
+        for (index, line) in mid_a.iter().enumerate() {
+            lines.push(DiffLine::del(line, prefix + index + 1));
         }
-        for line in mid_b {
-            lines.push(('+', (*line).to_string()));
-        }
-    } else {
-        // LCS DP：先算长度，再回溯出逐行结果。
-        let n = mid_a.len();
-        let m = mid_b.len();
-        let stride = m + 1;
-        let mut dp = vec![0u32; (n + 1) * stride];
-        for x in (0..n).rev() {
-            for y in (0..m).rev() {
-                dp[x * stride + y] = if mid_a[x] == mid_b[y] {
-                    dp[(x + 1) * stride + y + 1] + 1
-                } else {
-                    dp[(x + 1) * stride + y].max(dp[x * stride + y + 1])
-                };
-            }
-        }
-        let (mut x, mut y) = (0usize, 0usize);
-        while x < n && y < m {
-            if mid_a[x] == mid_b[y] {
-                lines.push((' ', mid_a[x].to_string()));
-                x += 1;
-                y += 1;
-            } else if dp[(x + 1) * stride + y] >= dp[x * stride + y + 1] {
-                lines.push(('-', mid_a[x].to_string()));
-                removed += 1;
-                x += 1;
-            } else {
-                lines.push(('+', mid_b[y].to_string()));
-                added += 1;
-                y += 1;
-            }
-        }
-        while x < n {
-            lines.push(('-', mid_a[x].to_string()));
-            removed += 1;
-            x += 1;
-        }
-        while y < m {
-            lines.push(('+', mid_b[y].to_string()));
-            added += 1;
-            y += 1;
+        for (index, line) in mid_b.iter().enumerate() {
+            lines.push(DiffLine::add(line, prefix + index + 1));
         }
     }
-
-    for line in &a[a.len() - suffix..] {
-        lines.push((' ', (*line).to_string()));
+    for index in 0..suffix {
+        let i = a.len() - suffix + index;
+        let j = b.len() - suffix + index;
+        lines.push(DiffLine::same(a[i], i + 1, j + 1));
     }
 
+    let added = lines.iter().filter(|line| line.sign == '+').count();
+    let removed = lines.iter().filter(|line| line.sign == '-').count();
     let truncated = lines.len() > DIFF_MAX_OUTPUT;
     if truncated {
         lines.truncate(DIFF_MAX_OUTPUT);
     }
     (lines, added, removed, truncated)
+}
+
+/// 文件的当前 mtime（epoch 毫秒；读不到为 0）。
+fn mtime_ms(path: &Path) -> u64 {
+    fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 改动文件的「最近修改时间」：当前文件优先，读不到就回落到快照 mtime。
+fn changed_ms(store: &Path, path: &str) -> u64 {
+    let live = mtime_ms(Path::new(path));
+    if live > 0 {
+        return live;
+    }
+    earliest(store, path)
+        .map(|snap| mtime_ms(&meta_path(store, &snap.key)))
+        .unwrap_or(0)
 }
 
 fn kind_of(sign: char) -> &'static str {
@@ -278,7 +468,14 @@ fn diff_in(store: &Path, path: &str) -> String {
     let (lines, added, removed, truncated) = diff_text(&old, &new);
     let rows: Vec<Value> = lines
         .into_iter()
-        .map(|(sign, text)| json!({ "kind": kind_of(sign), "text": text }))
+        .map(|line| {
+            json!({
+                "kind": kind_of(line.sign),
+                "text": line.text,
+                "old_line": line.old_line,
+                "new_line": line.new_line,
+            })
+        })
         .collect();
     json!({
         "ok": true,
@@ -287,6 +484,7 @@ fn diff_in(store: &Path, path: &str) -> String {
         "removed": removed,
         "truncated": truncated,
         "binary": false,
+        "modified_ms": changed_ms(store, path),
         "lines": rows,
     })
     .to_string()
@@ -643,13 +841,22 @@ pub fn revert_since(session: &str, kept: u32) -> String {
 pub fn pending(session: &str, path: &str) -> String {
     let path = path.trim();
     if path.is_empty() {
-        return json!({ "pending": false }).to_string();
+        return json!({ "pending": false, "modified_ms": 0 }).to_string();
     }
     let stores = match stores_for(session) {
         Ok(stores) => stores,
-        Err(e) => return json!({ "pending": false, "error": e }).to_string(),
+        Err(e) => {
+            return json!({ "pending": false, "modified_ms": 0, "error": e }).to_string()
+        }
     };
-    json!({ "pending": earliest_store(&stores, path).is_some() }).to_string()
+    match earliest_store(&stores, path) {
+        Some(store) => json!({
+            "pending": true,
+            "modified_ms": changed_ms(&store, path),
+        })
+        .to_string(),
+        None => json!({ "pending": false, "modified_ms": 0 }).to_string(),
+    }
 }
 
 /// 清掉已不存在会话的快照目录（v1 `prune_frames(keep)`）。
@@ -712,9 +919,27 @@ mod tests {
         assert_eq!(diff["ok"], true);
         assert_eq!(diff["added"], 2, "TWO + four");
         assert_eq!(diff["removed"], 1, "two");
+        assert!(
+            diff["modified_ms"].as_u64().unwrap() > 0,
+            "改动文件必须带 mtime（按最近修改排序用）"
+        );
         let rows = diff["lines"].as_array().unwrap();
         assert!(rows.iter().any(|r| r["kind"] == "del" && r["text"] == "two"));
         assert!(rows.iter().any(|r| r["kind"] == "add" && r["text"] == "four"));
+        assert!(
+            rows.iter().any(|r| r["kind"] == "del"
+                && r["text"] == "two"
+                && r["old_line"] == 2
+                && r["new_line"].is_null()),
+            "删除行必须带旧侧行号、新侧为 null"
+        );
+        assert!(
+            rows.iter().any(|r| r["kind"] == "add"
+                && r["text"] == "four"
+                && r["new_line"] == 4
+                && r["old_line"].is_null()),
+            "新增行必须带新侧行号、旧侧为 null"
+        );
 
         let reverted: Value = serde_json::from_str(&revert_in(&store, &path)).unwrap();
         assert_eq!(reverted["ok"], true);
@@ -794,6 +1019,80 @@ mod tests {
         let _ = fs::remove_dir_all(&store);
     }
 
+    /// Myers 的随机回归：小文件上 diff 必须能重建两侧，编辑数必须等于 LCS 最小距离，
+    /// 且每个 diff 行的行号必须严格自增、指向正确的文本。
+    #[test]
+    fn myers_matches_lcs_on_random_small_inputs() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |upper: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) as usize) % upper.max(1)
+        };
+        for _ in 0..120 {
+            let n = next(12);
+            let m = next(12);
+            let a: Vec<String> = (0..n).map(|_| format!("l{}", next(5))).collect();
+            let b: Vec<String> = (0..m).map(|_| format!("l{}", next(5))).collect();
+            let old = a.join("\n");
+            let new = b.join("\n");
+            let (lines, added, removed, truncated) = diff_text(&old, &new);
+            assert!(!truncated, "小文件不该截断");
+
+            // 最小编辑距离 = n + m - 2·LCS。
+            let mut lcs = vec![0usize; (n + 1) * (m + 1)];
+            for i in (0..n).rev() {
+                for j in (0..m).rev() {
+                    lcs[i * (m + 1) + j] = if a[i] == b[j] {
+                        lcs[(i + 1) * (m + 1) + j + 1] + 1
+                    } else {
+                        lcs[(i + 1) * (m + 1) + j].max(lcs[i * (m + 1) + j + 1])
+                    };
+                }
+            }
+            let minimal = n + m - 2 * lcs[0];
+            assert_eq!(added + removed, minimal, "diff 必须最小：a={a:?} b={b:?}");
+
+            // 逐行重建两侧，并核对行号 / 文本。
+            let (mut old_side, mut new_side) = (Vec::new(), Vec::new());
+            let (mut old_no, mut new_no) = (0usize, 0usize);
+            for line in &lines {
+                match line.sign {
+                    ' ' => {
+                        assert_eq!(line.old_line, Some(old_no as u32 + 1));
+                        assert_eq!(line.new_line, Some(new_no as u32 + 1));
+                        assert_eq!(a[old_no], line.text);
+                        assert_eq!(b[new_no], line.text);
+                        old_side.push(line.text.clone());
+                        new_side.push(line.text.clone());
+                        old_no += 1;
+                        new_no += 1;
+                    }
+                    '-' => {
+                        assert_eq!(line.old_line, Some(old_no as u32 + 1));
+                        assert_eq!(line.new_line, None);
+                        assert_eq!(a[old_no], line.text);
+                        old_side.push(line.text.clone());
+                        old_no += 1;
+                    }
+                    '+' => {
+                        assert_eq!(line.old_line, None);
+                        assert_eq!(line.new_line, Some(new_no as u32 + 1));
+                        assert_eq!(b[new_no], line.text);
+                        new_side.push(line.text.clone());
+                        new_no += 1;
+                    }
+                    other => panic!("未知 diff 符号 {other:?}"),
+                }
+            }
+            assert_eq!(old_side, a, "旧侧必须能完整重建");
+            assert_eq!(new_side, b, "新侧必须能完整重建");
+            assert_eq!(old_no, n);
+            assert_eq!(new_no, m);
+        }
+    }
+
     #[test]
     fn unknown_file_has_no_snapshot() {
         let store = temp_store();
@@ -806,8 +1105,67 @@ mod tests {
     fn line_diff_handles_prefix_and_suffix() {
         let (lines, added, removed, truncated) = diff_text("a\nb\nc\n", "a\nB\nc\n");
         assert_eq!((added, removed, truncated), (1, 1, false));
-        let text: Vec<String> = lines.into_iter().map(|(_, t)| t).collect();
+        let text: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
         assert_eq!(text, vec!["a", "b", "B", "c"]);
+        let numbers: Vec<(Option<u32>, Option<u32>)> =
+            lines.iter().map(|line| (line.old_line, line.new_line)).collect();
+        assert_eq!(
+            numbers,
+            vec![
+                (Some(1), Some(1)),
+                (Some(2), None),
+                (None, Some(2)),
+                (Some(3), Some(3)),
+            ]
+        );
+    }
+
+    /// CMD-072：3,000 行文件里两处单行改动，Myers 必须报最小 diff（4 行，不是 2,400 行）。
+    #[test]
+    fn myers_reports_minimal_diff_for_a_large_file() {
+        let mut old = String::new();
+        for index in 1..=3000 {
+            old.push_str(&format!("line {index}\n"));
+        }
+        let new = old
+            .replace("line 100\n", "line 100 edited\n")
+            .replace("line 2500\n", "line 2500 edited\n");
+
+        let (lines, added, removed, truncated) = diff_text(&old, &new);
+        assert_eq!((added, removed, truncated), (2, 2, false));
+        assert_eq!(lines.len(), 3002, "3,000 行 + 2 删 + 2 增");
+
+        let hunks: Vec<&DiffLine> = lines
+            .iter()
+            .filter(|line| line.sign != ' ')
+            .collect();
+        assert_eq!(hunks.len(), 4);
+        let deletes: Vec<&&DiffLine> = hunks.iter().filter(|line| line.sign == '-').collect();
+        let adds: Vec<&&DiffLine> = hunks.iter().filter(|line| line.sign == '+').collect();
+        assert_eq!(deletes.len(), 2);
+        assert_eq!(adds.len(), 2);
+        assert_eq!(
+            deletes.iter().map(|line| line.old_line).collect::<Vec<_>>(),
+            vec![Some(100), Some(2500)],
+            "删除行必须精确对齐旧侧行号"
+        );
+        assert!(deletes.iter().all(|line| line.new_line.is_none()));
+        assert_eq!(
+            adds.iter().map(|line| line.new_line).collect::<Vec<_>>(),
+            vec![Some(100), Some(2500)],
+            "新增行必须精确对齐新侧行号"
+        );
+        assert!(adds.iter().all(|line| line.old_line.is_none()));
+
+        // 未改动的行两侧行号一致（没有整体错位）。
+        let first_after = lines
+            .iter()
+            .find(|line| line.sign == ' ' && line.old_line == Some(101))
+            .expect("第 101 行必须作为未改动行出现");
+        assert_eq!(first_after.new_line, Some(101));
+        let last = lines.last().expect("至少有 3,000 行");
+        assert_eq!((last.old_line, last.new_line), (Some(3000), Some(3000)));
+        assert_eq!(last.text, "line 3000");
     }
 
     /// v1 `snapshots.rs` 的 per-session 隔离：每个会话一个仓，互相看不到。

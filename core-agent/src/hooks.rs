@@ -341,8 +341,10 @@ pub struct Item {
 }
 
 #[derive(Debug, PartialEq)]
+#[derive(Default)]
 pub enum Decision {
     /// 没有 hook 表态 —— 照原逻辑走
+    #[default]
     Pass,
     /// 有 hook 明确放行（只在 PreToolUse / PermissionRequest 上有意义）
     Allow,
@@ -350,11 +352,6 @@ pub enum Decision {
     Deny(String),
 }
 
-impl Default for Decision {
-    fn default() -> Self {
-        Decision::Pass
-    }
-}
 
 #[derive(Default)]
 pub struct Run {
@@ -499,51 +496,48 @@ fn absorb(run: &mut Run, out: RawOut, cmd: &Cmd, blocking: bool) {
         return;
     }
     let mut recognized = false;
-    match v.get("decision").and_then(Value::as_str) {
-        Some(d) => {
-            let d = d.trim().to_ascii_lowercase();
-            let reason = v
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            match d.as_str() {
-                "allow" => {
-                    recognized = true;
-                    run.items.push(Item {
-                        kind: "allow",
-                        text: if reason.is_empty() {
-                            "hook 允许本次调用".into()
-                        } else {
-                            truncate(&reason)
-                        },
-                        command: label.clone(),
-                    });
-                    if run.decision == Decision::Pass {
-                        run.decision = Decision::Allow;
-                    }
-                }
-                "deny" | "block" => {
-                    recognized = true;
-                    let reason = if reason.is_empty() {
-                        "blocked by hook".to_string()
+    if let Some(d) = v.get("decision").and_then(Value::as_str) {
+        let d = d.trim().to_ascii_lowercase();
+        let reason = v
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        match d.as_str() {
+            "allow" => {
+                recognized = true;
+                run.items.push(Item {
+                    kind: "allow",
+                    text: if reason.is_empty() {
+                        "hook 允许本次调用".into()
                     } else {
-                        reason
-                    };
-                    verdict(run, blocking, reason, label.clone());
-                }
-                other => {
-                    recognized = true;
-                    run.items.push(Item {
-                        kind: "error",
-                        text: format!("hook 的 decision=`{other}` 不认识（只认 allow / deny）—— 本次不拦"),
-                        command: label.clone(),
-                    });
+                        truncate(&reason)
+                    },
+                    command: label.clone(),
+                });
+                if run.decision == Decision::Pass {
+                    run.decision = Decision::Allow;
                 }
             }
+            "deny" | "block" => {
+                recognized = true;
+                let reason = if reason.is_empty() {
+                    "blocked by hook".to_string()
+                } else {
+                    reason
+                };
+                verdict(run, blocking, reason, label.clone());
+            }
+            other => {
+                recognized = true;
+                run.items.push(Item {
+                    kind: "error",
+                    text: format!("hook 的 decision=`{other}` 不认识（只认 allow / deny）—— 本次不拦"),
+                    command: label.clone(),
+                });
+            }
         }
-        None => {}
     }
     if let Some(ctx) = v
         .get("additionalContext")
@@ -633,6 +627,9 @@ fn run_one(cmd: &Cmd, event: &str, payload: &Value, cwd: &Path) -> Result<RawOut
         line.creation_flags(0x0800_0000);
     }
     let mut child = line.spawn().map_err(|e| e.to_string())?;
+    // CMD-028 P1-26：hook 同样是 `cmd /C`，它的孙进程也要能被一起收掉。
+    // 默认武装 ⇒ 函数提前 `return` 也不会漏；超时时显式 `kill_all()`。
+    let mut tree = crate::process_tree::ProcessTree::attach(&child);
 
     // payload 从**独立线程**灌进 stdin：`Write` 的正文可达几百 KB，而管道写满时
     // 若子进程压根不读 stdin 就会死锁（与 tools.rs 的 drain 是同一类陷阱）。
@@ -657,6 +654,8 @@ fn run_one(cmd: &Cmd, event: &str, payload: &Value, cwd: &Path) -> Result<RawOut
             Err(_) => break None,
         }
         if Instant::now() >= deadline {
+            // 整棵树：hook 脚本里起的孙进程也不能留在后台继续跑。
+            tree.kill_all();
             let _ = child.kill();
             let _ = child.wait();
             timed_out = true;
@@ -664,6 +663,8 @@ fn run_one(cmd: &Cmd, event: &str, payload: &Value, cwd: &Path) -> Result<RawOut
         }
         std::thread::sleep(Duration::from_millis(POLL_MS));
     };
+    // 正常退出（或者我们自己刚杀过）⇒ 解除武装，别让 `Drop` 在收尾之后再动一次手。
+    tree.disarm();
 
     let _ = writer.join();
     Ok(RawOut {

@@ -58,6 +58,12 @@ use super::transport::{BoxStream, Stream};
 /// 指令段固定字段。
 pub const VERSION: u8 = 1;
 pub const OPT_CHUNK_STREAM: u8 = 0x01;
+/// 单个 VMess 分块的长度字段上限（解码侧校验用）。
+///
+/// `len` 是 2 字节字段（≤ 65535），加上最多 63 字节明文填充：`65535 + 63` 是协议
+/// 允许的最大块尾位置，超过就必然是脏数据或恶意长度。
+const MAX_CHUNK_LEN: usize = 65535 + 63;
+
 /// 分块长度用 `SHAKE128(bodyIV)` 的字节流异或（v2fly `RequestOptionChunkMasking`）。
 pub const OPT_CHUNK_MASKING: u8 = 0x04;
 /// 每个分块后附 0..63 字节明文填充，长度同样取自那条 XOF（`RequestOptionGlobalPadding`）。
@@ -168,6 +174,12 @@ fn fnv1a32(data: &[u8]) -> u32 {
     hash
 }
 
+/// 定长随机字节。
+///
+/// **`N > 8` 时不能 `copy_from_slice`**（P1）：旧实现在取不到随机数时
+/// `out.copy_from_slice(&nanos.to_le_bytes()[..N.min(8)])` —— 目标 `out` 是 `N` 字节、
+/// 源是 8 字节，`N = 16`（body IV / 响应 V 等都用它）时长度不相等，直接 **panic**。
+/// 现在按字节循环填充，任意 `N` 都安全。
 fn random_bytes<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
     if getrandom::getrandom(&mut out).is_err() {
@@ -175,8 +187,11 @@ fn random_bytes<const N: usize>() -> [u8; N] {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
-            .unwrap_or(1);
-        out.copy_from_slice(&nanos.to_le_bytes()[..N.min(8)]);
+            .unwrap_or(1)
+            .to_le_bytes();
+        for (index, byte) in out.iter_mut().enumerate() {
+            *byte = nanos[index % nanos.len()];
+        }
     }
     out
 }
@@ -206,11 +221,16 @@ fn aes128_ecb_encrypt(key: &[u8; 16], block: &[u8; 16]) -> [u8; 16] {
     out
 }
 
-fn gcm_seal(key: &[u8; 16], nonce: &[u8; 12], plain: &[u8], aad: &[u8]) -> Vec<u8> {
-    let cipher = Aes128Gcm::new_from_slice(key).expect("AES-128-GCM key 长度固定 16 字节");
+/// AEAD 封装。
+///
+/// **错误必须往上抛**（P1）：旧实现 `.unwrap_or_default()` 在加密失败时返回**空
+/// Vec**，于是「一条没有密文的帧」被当成正常数据发出去 —— 对端只会看到一堆解不开
+/// 的字节并断开，而本地没有任何错误线索。
+fn gcm_seal(key: &[u8; 16], nonce: &[u8; 12], plain: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
+    let cipher = Aes128Gcm::new_from_slice(key).map_err(|e| format!("VMess 加密密钥非法：{e}"))?;
     cipher
         .encrypt(Nonce::from_slice(nonce), Payload { msg: plain, aad })
-        .unwrap_or_default()
+        .map_err(|_| "VMess AEAD 加密失败".to_string())
 }
 
 fn gcm_open(key: &[u8; 16], nonce: &[u8; 12], sealed: &[u8], aad: &[u8]) -> Option<Vec<u8>> {
@@ -379,13 +399,15 @@ fn seal_header_at(
         &len_nonce,
         &(header.len().min(u16::MAX as usize) as u16).to_be_bytes(),
         &auth,
-    );
+    )
+    .expect("AEAD 封装在固定长度密钥 / nonce 下不会失败");
 
     let body_key = kdf16(key, &[b"VMess Header AEAD Key", &auth, &nonce]);
     let body_nonce_full = kdf(key, &[b"VMess Header AEAD Nonce", &auth, &nonce]);
     let mut body_nonce = [0u8; 12];
     body_nonce.copy_from_slice(&body_nonce_full[..12]);
-    let sealed_header = gcm_seal(&body_key, &body_nonce, header, &auth);
+    let sealed_header =
+        gcm_seal(&body_key, &body_nonce, header, &auth).expect("AEAD 封装不会失败");
 
     let mut out = Vec::with_capacity(16 + sealed_len.len() + 8 + sealed_header.len());
     out.extend_from_slice(&auth);
@@ -442,6 +464,8 @@ pub fn instruction_section(
 /// 拼完整指令段（含随机 padding 与 FNV1a 校验和），命令由调用方给（`0x01=TCP` / `0x02=UDP`）。
 ///
 /// 字段顺序对齐官方文档：`Port` 在 `Address Type` **之前**（与 VLESS 相反）。
+// 协议字段是定长顺序排列的，逐个入参最贴近线上格式；打包成 struct 反而藏起顺序。
+#[allow(clippy::too_many_arguments)]
 pub fn instruction_section_cmd(
     body_iv: &[u8; 16],
     body_key: &[u8; 16],
@@ -534,7 +558,11 @@ impl LengthAuth {
         let plain = (total.saturating_sub(16) as u16).to_be_bytes();
         let nonce = chunk_nonce(&self.iv, self.counter);
         self.counter = self.counter.wrapping_add(1);
-        let sealed = gcm_seal(&self.key, &nonce, &plain, &[]);
+        // 长度字段是关键路径：失败在这里没法「返回错误」（调用方在写数据的中途），
+        // 所以保持 `expect`，但错误信息要指向真正的原因（密钥 / nonce 长度固定，
+        // 唯一可能的失败是 GCM 内部错误）。
+        let sealed = gcm_seal(&self.key, &nonce, &plain, &[])
+            .expect("VMess 长度字段的 AEAD 封装不会失败");
         let mut out = [0u8; 18];
         out.copy_from_slice(&sealed[..18]);
         out
@@ -568,7 +596,10 @@ impl BodyWriter {
     fn seal(&mut self, plain: &[u8]) -> Vec<u8> {
         let nonce = chunk_nonce(&self.iv, self.counter);
         self.counter = self.counter.wrapping_add(1);
-        let sealed = gcm_seal(&self.key, &nonce, plain, &[]);
+        // 数据体加密失败没有可用的错误通道（调用方处于 `Write::write` 中途），
+        // 保持 `expect`：密钥 / nonce 长度都是定值，不会失败。
+        let sealed = gcm_seal(&self.key, &nonce, plain, &[])
+            .expect("VMess 数据块的 AEAD 封装不会失败");
         // 上游顺序：先取填充长度，再编码长度字段（两条 XOF / 计数器互不影响）。
         let padding_len = self
             .mask
@@ -759,6 +790,17 @@ impl VmessTunnel {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "VMess 分块长度异常",
+                    ));
+                }
+                // 上限必须卡住（P1）：长度是**对端控的** u16（最大 65535），配上
+                // 「明文填充」最多 63 字节，理论上 `size_bytes + len` 不会溢出；但
+                // 一个离谱的长度会让 `read_buffer` 一直攒到对端发完为止 —— 这里直接
+                // 按协议上限（65535 + 63 + 18）判掉明显非法的值，避免无谓的内存增长
+                // 与「永远等在半个块上」。
+                if len > MAX_CHUNK_LEN {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("VMess 分块长度 {len} 超过协议上限（{MAX_CHUNK_LEN}）"),
                     ));
                 }
                 self.pending_len = Some((len, padding));
@@ -1059,7 +1101,7 @@ mod tests {
         mask: &mut ShakeMask,
         plain: &[u8],
     ) -> Vec<u8> {
-        let sealed = gcm_seal(key, &chunk_nonce(iv, counter), plain, &[]);
+        let sealed = gcm_seal(key, &chunk_nonce(iv, counter), plain, &[]).expect("测试密钥固定");
         let padding = mask.next_padding();
         let total = sealed.len() + padding;
         let mut out = Vec::with_capacity(2 + total);
@@ -1296,7 +1338,8 @@ mod tests {
             let header_key = kdf16(&response_key, &[b"AEAD Resp Header Key"]);
             let mut header_nonce = [0u8; 12];
             header_nonce.copy_from_slice(&kdf(&response_iv, &[b"AEAD Resp Header IV"])[..12]);
-            let sealed_header = gcm_seal(&header_key, &header_nonce, &payload, &[]);
+            let sealed_header =
+                gcm_seal(&header_key, &header_nonce, &payload, &[]).expect("测试密钥固定");
             let len_key = kdf16(&response_key, &[b"AEAD Resp Header Len Key"]);
             let mut len_nonce = [0u8; 12];
             len_nonce.copy_from_slice(&kdf(&response_iv, &[b"AEAD Resp Header Len IV"])[..12]);
@@ -1305,7 +1348,8 @@ mod tests {
                 &len_nonce,
                 &(payload.len() as u16).to_be_bytes(),
                 &[],
-            );
+            )
+            .expect("测试密钥固定");
             let mut out = Vec::new();
             out.extend_from_slice(&sealed_len);
             out.extend_from_slice(&sealed_header);
@@ -1535,7 +1579,7 @@ mod tests {
         length_auth: &mut LengthAuth,
         plain: &[u8],
     ) -> Vec<u8> {
-        let sealed = gcm_seal(key, &chunk_nonce(iv, counter), plain, &[]);
+        let sealed = gcm_seal(key, &chunk_nonce(iv, counter), plain, &[]).expect("测试密钥固定");
         let padding = mask.next_padding();
         let total = sealed.len() + padding;
         let mut out = Vec::with_capacity(18 + total);
@@ -1755,7 +1799,8 @@ mod tests {
         let header_key = kdf16(&response_key, &[b"AEAD Resp Header Key"]);
         let mut header_nonce = [0u8; 12];
         header_nonce.copy_from_slice(&kdf(&response_iv, &[b"AEAD Resp Header IV"])[..12]);
-        let sealed_header = gcm_seal(&header_key, &header_nonce, &payload, &[]);
+        let sealed_header =
+            gcm_seal(&header_key, &header_nonce, &payload, &[]).expect("测试密钥固定");
         let len_key = kdf16(&response_key, &[b"AEAD Resp Header Len Key"]);
         let mut len_nonce = [0u8; 12];
         len_nonce.copy_from_slice(&kdf(&response_iv, &[b"AEAD Resp Header Len IV"])[..12]);
@@ -1764,7 +1809,8 @@ mod tests {
             &len_nonce,
             &(payload.len() as u16).to_be_bytes(),
             &[],
-        );
+        )
+        .expect("测试密钥固定");
         let mut out = Vec::new();
         out.extend_from_slice(&sealed_len);
         out.extend_from_slice(&sealed_header);

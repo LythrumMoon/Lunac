@@ -357,11 +357,9 @@ impl ChainRuntime {
         // ③ 延迟（所有声道同量；环形缓冲：先读最老的、再写入当前）
         if self.delay_samples > 0 {
             let pos = self.delay_pos;
-            for ch in 0..self.channels {
+            for (ch, sample) in frame.iter_mut().enumerate() {
                 let buf = &mut self.delay_buf[ch];
-                let out = buf[pos];
-                buf[pos] = frame[ch];
-                frame[ch] = out;
+                std::mem::swap(&mut buf[pos], sample);
             }
             self.delay_pos = (pos + 1) % self.delay_samples;
         }

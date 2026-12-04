@@ -28,13 +28,13 @@ const MAX_TOTAL_CHARS: usize = 24_000;
 const MAX_PAGE_REFS: usize = 8;
 /// 页名上限（与 v1 `parse_memory_page` 一致：小写字母 / 数字 / `-` / `_`，不以分隔符开头）。
 const MAX_PAGE_CHARS: usize = 32;
-/// 技能级记忆的目录名（`ModuleData/memory/skills/<key>/`）。
+/// 技能级记忆的目录名（`plugin-data/ai/memory/skills/<key>/`）。
 const SKILLS_MEMORY_DIR: &str = "skills";
 /// 技能 key 上限（与 `skills.rs` 的目录名同口径）。
 const MAX_SKILL_KEY_CHARS: usize = 64;
 
 pub fn memory_dir(root: &Path) -> PathBuf {
-    root.join("ModuleData").join("memory")
+    crate::paths::ai_memory_dir(root)
 }
 
 /// 读全文；没有记忆文件 = 空串（全新安装的正常情况）。

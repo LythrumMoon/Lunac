@@ -20,6 +20,7 @@ import 'package:flutter/services.dart';
 
 import '../platform/memo.dart';
 import '../theme.dart';
+import '../widgets/lunac_controls.dart';
 
 /// 本次运行内的草稿（关闭面板再打开仍在；与 v1 的 localStorage 草稿同用途）。
 String _draftCache = '';
@@ -431,34 +432,28 @@ class _MemoPanelState extends State<MemoPanel> {
             const SizedBox(height: 8),
           ],
           Expanded(
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-              decoration: BoxDecoration(
-                color: LunacColors.background,
-                border: Border.all(color: LunacColors.border),
-                borderRadius: BorderRadius.circular(8),
+            // 多行编辑器：走共享输入装饰（6px 硬角 + 1px 发丝描边 + 内凹石墨底），
+            // 去掉外面那层自绘容器，避免双层描边；行高与字号保持原有的舒服版式。
+            child: TextField(
+              controller: _text,
+              maxLines: null,
+              expands: true,
+              textAlignVertical: TextAlignVertical.top,
+              style: TextStyle(
+                color: LunacColors.text,
+                fontSize: 13,
+                height: 1.6,
               ),
-              child: TextField(
-                controller: _text,
-                maxLines: null,
-                expands: true,
-                textAlignVertical: TextAlignVertical.top,
-                style: TextStyle(
-                  color: LunacColors.text,
-                  fontSize: 13,
-                  height: 1.6,
-                ),
-                cursorColor: LunacColors.accent,
-                onChanged: _onDraftChanged,
-                decoration: InputDecoration(
-                  isDense: true,
-                  border: InputBorder.none,
-                  hintText: _placeholder,
-                  hintStyle: TextStyle(
-                    color: LunacColors.textMuted,
-                    fontSize: 13,
-                  ),
-                ),
+              cursorColor: LunacColors.accent,
+              onChanged: _onDraftChanged,
+              decoration: lunacInputDecoration(
+                hintText: _placeholder,
+                fillColor: LunacColors.background,
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              ).copyWith(
+                // 正文编辑器比通用表单大一档，提示语跟着字号走。
+                hintStyle: TextStyle(color: LunacColors.textMuted, fontSize: 13),
               ),
             ),
           ),
@@ -708,29 +703,13 @@ class _MemoPanelState extends State<MemoPanel> {
               style: TextStyle(color: LunacColors.text, fontSize: 12),
               cursorColor: LunacColors.accent,
               onSubmitted: (_) => _commitTag(),
-              decoration: InputDecoration(
-                isDense: true,
-                filled: true,
+              decoration: lunacInputDecoration(
+                hintText: _tagPlaceholder,
                 fillColor: LunacColors.surface,
                 contentPadding:
                     const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                hintText: _tagPlaceholder,
-                hintStyle: TextStyle(
-                  color: LunacColors.textMuted,
-                  fontSize: 11,
-                ),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(6),
-                  borderSide: BorderSide(color: LunacColors.border),
-                ),
-                enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(6),
-                  borderSide: BorderSide(color: LunacColors.border),
-                ),
-                focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(6),
-                  borderSide: BorderSide(color: LunacColors.divider),
-                ),
+              ).copyWith(
+                hintStyle: TextStyle(color: LunacColors.textMuted, fontSize: 11),
               ),
             ),
           ),
@@ -897,42 +876,25 @@ class _MemoPanelState extends State<MemoPanel> {
     );
   }
 
+  /// 行内小按钮：统一走 [LunacButton]（6px 硬角 + 1px 发丝描边）。
+  ///
+  /// 文案与回调保持不变；`highlight`（主动作）落 primary 档，`danger`
+  /// （已上膛的「清空全部」/ 删除）落 danger 档，其余落 secondary 档。
   Widget _smallButton(
     String label, {
     required VoidCallback onPressed,
     bool highlight = false,
     bool danger = false,
   }) {
-    return SizedBox(
-      height: 26,
-      child: TextButton(
-        onPressed: onPressed,
-        style: TextButton.styleFrom(
-          foregroundColor: danger
-              ? LunacColors.danger
-              : highlight
-                  ? LunacColors.text
-                  : LunacColors.textDim,
-          backgroundColor: highlight
-              ? LunacColors.surfaceHover
-              : LunacColors.background,
-          side: BorderSide(
-            color: highlight ? LunacColors.divider : LunacColors.border,
-          ),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(5),
-          ),
-          padding: const EdgeInsets.symmetric(horizontal: 10),
-          minimumSize: Size.zero,
-          visualDensity: VisualDensity.compact,
-        ),
-        child: Text(
-          label,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: const TextStyle(fontSize: 11),
-        ),
-      ),
+    return LunacButton(
+      label: label,
+      tone: danger
+          ? LunacButtonTone.danger
+          : highlight
+              ? LunacButtonTone.primary
+              : LunacButtonTone.secondary,
+      compact: true,
+      onPressed: onPressed,
     );
   }
 

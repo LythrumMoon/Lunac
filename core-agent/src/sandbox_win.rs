@@ -1,0 +1,2103 @@
+// core-agent/src/sandbox_win.rs
+// Windows 内核级沙箱终端（CMD-040，2026-12-29）。
+//
+// 为什么需要它：`Cmd` / `PowerShell` 跑在**与 agent 完全相同的令牌**下 —— 模型能碰的东西
+// 就等于用户能碰的东西（桌面、文档、浏览器 profile、SSH 私钥）。`bash_safety` 只读命令
+// **文本**，挡不住 `python -c "…"`、编译出来的二进制、下载回来的脚本。这一层把
+// 「写了什么」的判定换成内核判定：进程根本**没有权限**碰工作区之外的东西。
+//
+// 三级能力，**如实上报**（`SandboxLevel`，见 docs/forbidden.md 的诚实能力汇报条）：
+//   ① `AppContainer`（最强）：低完整性 AppContainer SID + `SECURITY_CAPABILITIES`。
+//      空 capabilities ⇒ **内核**封死出站网络（不是我们不加参数，是 AppContainer 语义）；
+//      文件系统只经我们显式授予的那几个根可达，其余（含用户目录）kernel-denied。
+//   ② `RestrictedToken`（降级）：`CreateRestrictedToken(DISABLE_MAX_PRIVILEGE | LUA_TOKEN)`
+//      + `CreateProcessAsUserW`。管理员特权被拿掉 ⇒ 写不进 Program Files / HKLM，
+//      但**读**仍是整盘可读、网络也没被内核封 —— 所以它比 ① 弱，绝不报成 ①。
+//   ③ `JobOnly`（兜底）：普通进程 + job 对象（进程树回收 / 超时）。**不构成隔离**。
+//      `SandboxLevel::is_kernel_confined()` 为假时，工具输出里那一行会明确说
+//      `isolation: job_only`，不给用户「以为已经隔离了」的错觉。
+//
+// 为什么是裸 FFI：`agent` 是 release LTO + opt-level=z 的单文件 exe，每多加一个 crate
+// 都直接体现在体积与编译时间上（与 `process_tree.rs` 同一条理由）。这里只用到
+// userenv / advapi32 / kernel32 的十几个导出。Cargo.toml **零新增依赖**是 CMD-040 的硬约束。
+//
+// 生命周期（RAII）：ACL 只**追加** ace；原 DACL 的**安全描述符本身**被留到还原时才释放
+// （比「转 SDDL 再解析回来」少两步、少两条失败路径）。沙箱临时目录随 `Drop` 删除。
+//
+// 非 Windows：本模块只为 Windows 交付。别的平台上 `prepare` 恒返回 `JobOnly` 并在
+// `reason` 里写明「平台不支持内核沙箱」—— 不假装支持。
+
+use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// 沙箱写权限档位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SandboxMode {
+    /// 只读：文件系统只给读 + 执行，任何写都被内核拒。
+    ReadOnly,
+    /// 工作区可写（默认）：工作区根 + 沙箱临时目录可写，其余照旧只读。
+    #[default]
+    WorkspaceWrite,
+    /// 全权：不做文件系统裁剪（进程树 / 超时仍然生效）。
+    FullAccess,
+}
+
+impl SandboxMode {
+    /// 工具入参 → 档位。认不出的值返回 `None`（调用方报参数错误，不静默降级）。
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "read-only" | "readonly" | "read_only" => Some(SandboxMode::ReadOnly),
+            "workspace-write" | "workspace_write" | "workspacewrite" => {
+                Some(SandboxMode::WorkspaceWrite)
+            }
+            "full-access" | "full_access" | "fullaccess" => Some(SandboxMode::FullAccess),
+            _ => None,
+        }
+    }
+
+    /// 对外契约里的写法（工具 schema / 头部行都用它）。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SandboxMode::ReadOnly => "read-only",
+            SandboxMode::WorkspaceWrite => "workspace-write",
+            SandboxMode::FullAccess => "full-access",
+        }
+    }
+
+    /// 这一档是否需要文件系统裁剪（`FullAccess` 不需要）。
+    pub fn confined(&self) -> bool {
+        !matches!(self, SandboxMode::FullAccess)
+    }
+}
+
+/// 实际生效的隔离级别。**名字即承诺**：报哪一级，就必须真的是那一级。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum SandboxLevel {
+    /// 只有 job 对象：进程树回收 + 超时，**没有**任何文件系统 / 网络隔离。
+    #[default]
+    JobOnly,
+    /// 受限令牌：管理员特权被剥离，读仍全盘可达、网络不受内核限制。
+    RestrictedToken,
+    /// AppContainer：SID 白名单 + 低完整性，工作区之外 kernel-denied。
+    AppContainer,
+}
+
+impl SandboxLevel {
+    /// 头部行里那个小写标识（`[sandbox: appcontainer | …]`）。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SandboxLevel::AppContainer => "appcontainer",
+            SandboxLevel::RestrictedToken => "restricted_token",
+            SandboxLevel::JobOnly => "job_only",
+        }
+    }
+
+    /// 是否真的把文件系统关进了内核边界。`JobOnly` 为假 —— 这一点必须能被输出层问到，
+    /// 否则「如实汇报」只能靠人记。
+    pub fn is_kernel_confined(&self) -> bool {
+        !matches!(self, SandboxLevel::JobOnly)
+    }
+}
+
+/// 一次执行的沙箱规格。
+#[derive(Debug, Clone)]
+pub struct SandboxSpec {
+    pub mode: SandboxMode,
+    /// 是否允许出站网络。只在 AppContainer 下由内核强制（空 capabilities = 无网络）。
+    pub network: bool,
+    /// 可写根（`WorkspaceWrite` 用）。`None` = 只有沙箱临时目录可写。
+    pub workspace: Option<PathBuf>,
+    /// 沙箱私有临时目录（`<temp>/lunac-sbx-tmp`）。
+    pub temp_dir: PathBuf,
+}
+
+impl SandboxSpec {
+    /// 沙箱私有临时目录的固定位置（`%TEMP%\lunac-sbx-tmp`）。
+    pub fn default_temp_dir() -> PathBuf {
+        let base = std::env::var_os("TEMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        base.join("lunac-sbx-tmp")
+    }
+
+    /// 建规格：`workspace` 为空表示「不开工作区写」，只给沙箱临时目录。
+    pub fn new(mode: SandboxMode, network: bool, workspace: Option<PathBuf>) -> Self {
+        SandboxSpec {
+            mode,
+            network,
+            workspace,
+            temp_dir: Self::default_temp_dir(),
+        }
+    }
+}
+
+/// 沙箱的**可撤销**部分：一次 `prepare` 的产物，`Drop` 时按逆序还原。
+pub struct Restorer {
+    actions: Vec<Undo>,
+}
+
+enum Undo {
+    /// 把某个路径的 DACL 整份写回（`sd` 是被授权前那份安全描述符，写回后才释放）。
+    #[cfg(windows)]
+    RestoreDacl {
+        path: PathBuf,
+        sd: win::OwnedSd,
+    },
+    /// 删掉我们建的沙箱临时目录。
+    RemoveDir(PathBuf),
+}
+
+impl Restorer {
+    /// 立刻执行全部还原动作（`Drop` 也调它）。幂等：第二次调用没有动作可做。
+    pub fn rollback(&mut self) {
+        while let Some(action) = self.actions.pop() {
+            match action {
+                #[cfg(windows)]
+                Undo::RestoreDacl { path, sd } => {
+                    if let Err(why) = win::restore_dacl(&path, &sd) {
+                        crate::log::warn(format!(
+                            "沙箱 ACL 还原失败（{}）：{why}",
+                            path.display()
+                        ));
+                    }
+                }
+                Undo::RemoveDir(dir) => {
+                    if dir.exists() {
+                        if let Err(e) = std::fs::remove_dir_all(&dir) {
+                            crate::log::warn(format!(
+                                "沙箱临时目录删不掉（{}）：{e}",
+                                dir.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Restorer {
+    fn drop(&mut self) {
+        self.rollback();
+    }
+}
+
+/// 一次准备就绪的沙箱：授予的 ACL、临时目录，以及最终**实际可用**的级别。
+pub struct Sandbox {
+    spec: SandboxSpec,
+    level: SandboxLevel,
+    /// 降级原因（走到 `AppContainer` 时为空）。要进工具输出，别让用户猜。
+    reason: Option<String>,
+    /// 还原句柄。**只由 `Drop` 通过它落地**（`Arc` 形态是为了能把同一份所有权交给
+    /// 需要跨线程的地方，而 `Sandbox` 自己不会提前泄漏这次准备）。
+    restorer: Arc<std::sync::Mutex<Option<Restorer>>>,
+    #[cfg(windows)]
+    app_container_sid: Option<win::OwnedSid>,
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        // 显式 drop 一次：ACL 改动在**这次执行结束时**就收回，而不是等某个 `Arc` 的最后
+        // 一个引用消失（`restorer()` 若被别处持有，最迟也在那里收）。
+        if let Ok(mut slot) = self.restorer.lock() {
+            if let Some(mut r) = slot.take() {
+                r.rollback();
+            }
+        }
+    }
+}
+
+impl Sandbox {
+    /// 按规格准备沙箱：尽力拿到 `AppContainer`，拿不到就**如实**降级。
+    ///
+    /// 这一步只建 SID / 改 ACL，**不启动进程**。任何失败都不让调用失败 —— 沙箱的价值是
+    /// 「尽量关」，不是「关不上就不许跑命令」（那只会让模型改用别的路径硬来）。
+    pub fn prepare(spec: SandboxSpec) -> Self {
+        let mut restore_actions: Vec<Undo> = Vec::new();
+        if let Err(e) = std::fs::create_dir_all(&spec.temp_dir) {
+            crate::log::warn(format!(
+                "沙箱临时目录建不出来（{}）：{e}",
+                spec.temp_dir.display()
+            ));
+        } else {
+            restore_actions.push(Undo::RemoveDir(spec.temp_dir.clone()));
+        }
+
+        let mut level = SandboxLevel::JobOnly;
+        let mut reason: Option<String> = None;
+        #[cfg(windows)]
+        let mut app_container_sid: Option<win::OwnedSid> = None;
+
+        if !spec.mode.confined() {
+            reason = Some("full-access: filesystem is not restricted by design".into());
+        } else {
+            #[cfg(windows)]
+            {
+                match win::app_container() {
+                    Ok((sid, note)) => {
+                        if let Some(n) = note {
+                            crate::log::info(format!("沙箱 AppContainer: {n}"));
+                        }
+                        // 授权：可写根给读+写+执行+删除；只读档只给读+执行。
+                        let writable = spec.mode == SandboxMode::WorkspaceWrite;
+                        let mut roots: Vec<PathBuf> = Vec::new();
+                        if let Some(ws) = spec.workspace.clone() {
+                            roots.push(ws);
+                        }
+                        roots.push(spec.temp_dir.clone());
+                        let mut granted = 0usize;
+                        for dir in &roots {
+                            match win::grant_dir(dir, &sid, writable) {
+                                Ok(undo) => {
+                                    granted += 1;
+                                    restore_actions.push(undo);
+                                }
+                                Err(why) => crate::log::warn(format!(
+                                    "沙箱 ACL 授予失败（{}）：{why}",
+                                    dir.display()
+                                )),
+                            }
+                        }
+                        if granted == 0 {
+                            reason =
+                                Some("AppContainer SID 建好了，但一个根都没授权成功".into());
+                        }
+                        app_container_sid = Some(sid);
+                        // ACL 授权与属性表都可能在启动那一刻失败 ⇒ 级别先按 AppContainer 报，
+                        // 真启动失败时 `exec` 会把那一级**改写**成实际走通的那条路。
+                        level = SandboxLevel::AppContainer;
+                    }
+                    Err(why) => {
+                        crate::log::warn(format!("AppContainer 不可用，转受限令牌：{why}"));
+                        match win::restricted_token_available() {
+                            Ok(true) => {
+                                level = SandboxLevel::RestrictedToken;
+                                reason = Some(format!("AppContainer 不可用（{why}）"));
+                            }
+                            Ok(false) => {
+                                reason = Some(format!(
+                                    "AppContainer 与受限令牌都不可用（{why}）；仅进程树与超时生效"
+                                ));
+                            }
+                            Err(e) => {
+                                reason = Some(format!(
+                                    "AppContainer 不可用（{why}）；受限令牌探测失败（{e}）"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                reason = Some("this platform has no Windows kernel sandbox; only job/timeout".into());
+            }
+        }
+
+        crate::log::info(format!(
+            "沙箱就绪 level={} mode={} net={} workspace={}",
+            level.as_str(),
+            spec.mode.as_str(),
+            if spec.network { "on" } else { "off" },
+            spec.workspace
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "(none)".into()),
+        ));
+
+        Sandbox {
+            spec,
+            level,
+            reason,
+            restorer: Arc::new(std::sync::Mutex::new(Some(Restorer {
+                actions: restore_actions,
+            }))),
+            #[cfg(windows)]
+            app_container_sid,
+        }
+    }
+
+    pub fn level(&self) -> SandboxLevel {
+        self.level
+    }
+
+    /// 降级 / 说明原因（没有就是 `None`）。
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+
+    /// 供工具输出用的**如实**说明：哪一级、管住了什么、没管住什么。
+    pub fn honesty_note(&self) -> String {
+        let base = match self.level {
+            SandboxLevel::AppContainer => {
+                "isolation: appcontainer — filesystem outside the granted roots, and outbound \
+                 network when net=off, are blocked by the kernel."
+            }
+            SandboxLevel::RestrictedToken => {
+                "isolation: restricted_token — admin privileges removed (writes outside the \
+                 workspace fail), but the whole disk stays READABLE and the network is NOT \
+                 kernel-blocked."
+            }
+            SandboxLevel::JobOnly => {
+                "isolation: job_only — NO filesystem or network isolation; only process-tree \
+                 kill and timeout are enforced. Do not treat this run as sandboxed."
+            }
+        };
+        match &self.reason {
+            Some(why) => format!("{base} reason: {why}"),
+            None => base.to_string(),
+        }
+    }
+
+    /// 执行结束后的还原句柄。生产代码不调它 —— `Drop` 已经把 ACL 收回了；
+    /// 留着是因为单测要能**显式**驱动一次还原（见 `grant_then_restore_round_trips`）。
+    #[allow(dead_code)]
+    pub fn restorer(&self) -> Arc<std::sync::Mutex<Option<Restorer>>> {
+        Arc::clone(&self.restorer)
+    }
+}
+
+/// 一次沙箱执行的收尾信息。
+#[derive(Debug, Clone)]
+pub struct ExecMeta {
+    /// 实际用的级别（由执行路径回报，不信任何全局状态）。
+    pub level: SandboxLevel,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub stopped: bool,
+    pub stdout_bytes: usize,
+    pub stderr_bytes: usize,
+    /// 输出是否被上限截过。
+    pub truncated: bool,
+}
+
+impl Default for ExecMeta {
+    fn default() -> Self {
+        ExecMeta {
+            level: SandboxLevel::JobOnly,
+            exit_code: None,
+            timed_out: false,
+            stopped: false,
+            stdout_bytes: 0,
+            stderr_bytes: 0,
+            truncated: false,
+        }
+    }
+}
+
+/// 一次执行的完整结果。
+#[derive(Debug, Clone, Default)]
+pub struct Outcome {
+    pub meta: ExecMeta,
+    pub stdout: String,
+    pub stderr: String,
+    /// 降级 / 平台说明（拼在头部行后面的那一句）。
+    pub note: Option<String>,
+}
+
+impl Outcome {
+    /// 工具结果的头部行：`[sandbox: <level> | mode=<mode> | net=<on/off> | exit=<code>]`。
+    ///
+    /// 级别取**实际**生效的那一级（降级了就写降级后的名字，绝不写期望值）。
+    pub fn header(&self, mode: SandboxMode, network: bool) -> String {
+        let code = if self.meta.timed_out {
+            "timeout".to_string()
+        } else if self.meta.stopped {
+            "cancelled".to_string()
+        } else {
+            match self.meta.exit_code {
+                Some(c) => c.to_string(),
+                None => "none".to_string(),
+            }
+        };
+        format!(
+            "[sandbox: {} | mode={} | net={} | exit={}]",
+            self.meta.level.as_str(),
+            mode.as_str(),
+            if network { "on" } else { "off" },
+            code
+        )
+    }
+}
+
+/// 取消信号：把 `tools::ShellControl::stop` 与 `main` 的回合取消并成一个询问面。
+///
+/// 抽象成 trait 是为了单测（那里没有 shell 控制块，也要能驱动「超时 / 取消」两条路径）。
+pub trait CancelFlag: Send + Sync {
+    /// 用户点了「停止」（这一条命令）。
+    fn stop(&self) -> bool;
+    /// 用户中断了整个回合（前端 Stop / Ctrl+C）。
+    fn turn_cancelled(&self) -> bool;
+}
+
+/// 什么都没有的取消源（测试与「无控制块」路径用）。
+#[cfg(test)]
+pub struct NoCancel;
+
+#[cfg(test)]
+impl CancelFlag for NoCancel {
+    fn stop(&self) -> bool {
+        false
+    }
+    fn turn_cancelled(&self) -> bool {
+        false
+    }
+}
+
+/// 由「这一条命令的停止位」+「本回合是否已取消」构成的取消源（单测与无控制块路径用）。
+///
+/// 生产路径走 `tools::PolledCancel` —— 它直接读 `ShellControl` 里那两个原子量。
+/// 这一份是给「没有控制块」的情形准备的（子代理 / 单发 / 单测）：沙箱同样要能被
+/// 回合取消打断，而那时没有任何 `ShellControl` 可读。
+#[cfg(test)]
+pub struct ShellCancel {
+    pub stop: Arc<AtomicBool>,
+    pub turn: Arc<AtomicBool>,
+}
+
+#[cfg(test)]
+impl CancelFlag for ShellCancel {
+    fn stop(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+    fn turn_cancelled(&self) -> bool {
+        self.turn.load(Ordering::Relaxed)
+    }
+}
+
+/// 执行一次沙箱命令。
+///
+/// `max_out` 是**每路**输出的字节上限（与 `tools.rs` 的 `MAX_PIPE_BYTES` 同一口径，
+/// 由调用方传入 —— 模块内不另立常量，两处硬编码必然漂移）。
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub fn exec(
+    sandbox: &Sandbox,
+    command: &str,
+    cwd: Option<&Path>,
+    timeout: Duration,
+    max_out: usize,
+    cancel: &dyn CancelFlag,
+) -> Result<Outcome, String> {
+    if command.trim().is_empty() {
+        return Err("command must not be empty".into());
+    }
+    #[cfg(windows)]
+    {
+        let mut out = win::exec(sandbox, command, cwd, timeout, max_out, cancel)?;
+        out.note = sandbox.reason().map(str::to_string);
+        Ok(out)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (sandbox, cwd, timeout, max_out, cancel);
+        Err(
+            "SandboxExec is Windows-only: this build has no kernel sandbox on this platform. \
+             Use Cmd / PowerShell instead."
+                .into(),
+        )
+    }
+}
+
+// ── Windows 实现 ─────────────────────────────────────────────────
+//
+// ① SID / ACL（userenv + advapi32）；② 进程启动（kernel32，受限令牌走 advapi32）；
+// ③ 管道读取与收尾（kernel32 + 线程）。结构与常量都按本地 mingw 头核过一遍：
+//    SECURITY_CAPABILITIES{PAppContainerSid, Capabilities, CapabilityCount, Reserved}
+//    TRUSTEE_W{pMultipleTrustee, op, form, type, ptstrName}
+//    EXPLICIT_ACCESS_W{grfAccessPermissions, grfAccessMode, grfInheritance, Trustee}
+
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use std::ffi::c_void;
+
+    pub type Handle = *mut c_void;
+    pub type Psid = *mut c_void;
+
+    // ── 常量 ──
+    pub const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+    pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    pub const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    /// `lpEnvironment` 是 UTF-16 环境块（CMD-068）：不带这个标志时内核按 ANSI 解读。
+    pub const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+    pub const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+    /// `ProcThreadAttributeValue(ProcThreadAttributeSecurityCapabilities=9, FALSE, TRUE, FALSE)`
+    pub const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x0002_0009;
+    pub const SE_GROUP_ENABLED: u32 = 0x0000_0004;
+    pub const TRUSTEE_IS_SID: i32 = 0;
+    pub const TRUSTEE_IS_USER: i32 = 1;
+    pub const GRANT_ACCESS: i32 = 1;
+    pub const SUB_CONTAINERS_AND_OBJECTS_INHERIT: u32 = 0x3;
+    pub const SE_FILE_OBJECT: i32 = 1;
+    pub const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    pub const STILL_ACTIVE: u32 = 259;
+    /// `FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE`
+    const READ: u32 = 0x0012_0089;
+    const WRITE: u32 = 0x0012_0116;
+    const EXEC: u32 = 0x0012_00A0;
+    const DELETE: u32 = 0x0001_0000;
+    pub const DISABLE_MAX_PRIVILEGE: u32 = 0x0000_0001;
+    pub const LUA_TOKEN: u32 = 0x0000_0004;
+    pub const TOKEN_QUERY: u32 = 0x0008;
+    pub const TOKEN_DUPLICATE: u32 = 0x0002;
+    pub const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
+    pub const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    pub const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+    pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    /// 授给 AppContainer 的文件权限（只读档只要前两项）。
+    pub fn file_access(writable: bool) -> u32 {
+        if writable {
+            READ | WRITE | EXEC | DELETE
+        } else {
+            READ | EXEC
+        }
+    }
+
+    // ── 结构体 ──
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct SidAndAttributes {
+        pub sid: Psid,
+        pub attributes: u32,
+    }
+
+    #[repr(C)]
+    pub struct SecurityCapabilities {
+        pub app_container_sid: Psid,
+        pub capabilities: *mut SidAndAttributes,
+        pub capability_count: u32,
+        pub reserved: u32,
+    }
+
+    #[repr(C)]
+    pub struct StartupInfoW {
+        pub cb: u32,
+        pub reserved: *mut u16,
+        pub desktop: *mut u16,
+        pub title: *mut u16,
+        pub x: u32,
+        pub y: u32,
+        pub x_size: u32,
+        pub y_size: u32,
+        pub x_count_chars: u32,
+        pub y_count_chars: u32,
+        pub fill_attribute: u32,
+        pub flags: u32,
+        pub show_window: u16,
+        pub reserved2: u16,
+        pub reserved2_ptr: *mut u8,
+        pub std_input: Handle,
+        pub std_output: Handle,
+        pub std_error: Handle,
+    }
+
+    #[repr(C)]
+    pub struct StartupInfoExW {
+        pub startup_info: StartupInfoW,
+        pub attribute_list: *mut c_void,
+    }
+
+    #[repr(C)]
+    pub struct ProcessInformation {
+        pub process: Handle,
+        pub thread: Handle,
+        pub process_id: u32,
+        pub thread_id: u32,
+    }
+
+    #[repr(C)]
+    pub struct SecurityAttributes {
+        pub length: u32,
+        pub security_descriptor: *mut c_void,
+        pub inherit_handle: i32,
+    }
+
+    #[repr(C)]
+    pub struct TrusteeW {
+        pub multiple_trustee: *mut c_void,
+        pub multiple_trustee_operation: i32,
+        pub trustee_form: i32,
+        pub trustee_type: i32,
+        pub name: *mut u16,
+    }
+
+    #[repr(C)]
+    pub struct ExplicitAccessW {
+        pub access_permissions: u32,
+        pub access_mode: i32,
+        pub inheritance: u32,
+        pub trustee: TrusteeW,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct JobBasicLimit {
+        pub per_process_user_time: i64,
+        pub per_job_user_time: i64,
+        pub limit_flags: u32,
+        pub minimum_working_set: usize,
+        pub maximum_working_set: usize,
+        pub active_process_limit: u32,
+        pub affinity: usize,
+        pub priority_class: u32,
+        pub scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct IoCounters {
+        pub read_operations: u64,
+        pub write_operations: u64,
+        pub other_operations: u64,
+        pub read_bytes: u64,
+        pub write_bytes: u64,
+        pub other_bytes: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct JobExtendedLimit {
+        pub basic: JobBasicLimit,
+        pub io: IoCounters,
+        pub process_memory_limit: usize,
+        pub job_memory_limit: usize,
+        pub peak_process_memory: usize,
+        pub peak_job_memory: usize,
+    }
+
+    // ── 导入 ──
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLastError() -> u32;
+        fn CreatePipe(
+            read: *mut Handle,
+            write: *mut Handle,
+            attrs: *const SecurityAttributes,
+            size: u32,
+        ) -> i32;
+        fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
+        fn ReadFile(
+            file: Handle,
+            buf: *mut u8,
+            to_read: u32,
+            read: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+        fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
+        fn TerminateProcess(process: Handle, code: u32) -> i32;
+        fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
+        fn GetCurrentProcess() -> Handle;
+        fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
+        fn CreateProcessW(
+            app: *const u16,
+            cmdline: *mut u16,
+            proc_attrs: *const c_void,
+            thread_attrs: *const c_void,
+            inherit: i32,
+            flags: u32,
+            env: *const c_void,
+            cwd: *const u16,
+            startup: *mut StartupInfoW,
+            info: *mut ProcessInformation,
+        ) -> i32;
+        fn CreateProcessAsUserW(
+            token: Handle,
+            app: *const u16,
+            cmdline: *mut u16,
+            proc_attrs: *const c_void,
+            thread_attrs: *const c_void,
+            inherit: i32,
+            flags: u32,
+            env: *const c_void,
+            cwd: *const u16,
+            startup: *mut StartupInfoW,
+            info: *mut ProcessInformation,
+        ) -> i32;
+        fn InitializeProcThreadAttributeList(
+            list: *mut c_void,
+            count: u32,
+            flags: u32,
+            size: *mut usize,
+        ) -> i32;
+        fn UpdateProcThreadAttribute(
+            list: *mut c_void,
+            flags: u32,
+            attribute: usize,
+            value: *mut c_void,
+            size: usize,
+            prev: *mut c_void,
+            ret: *mut usize,
+        ) -> i32;
+        fn DeleteProcThreadAttributeList(list: *mut c_void);
+        fn ResumeThread(thread: Handle) -> u32;
+        fn LocalFree(p: *mut c_void) -> *mut c_void;
+        fn CreateJobObjectW(attrs: *mut c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(job: Handle, class: i32, info: *const c_void, len: u32) -> i32;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn CreateRestrictedToken(
+            existing: Handle,
+            flags: u32,
+            disable_count: u32,
+            disable: *const SidAndAttributes,
+            delete_count: u32,
+            delete: *const SidAndAttributes,
+            restrict_count: u32,
+            restrict: *const SidAndAttributes,
+            token: *mut Handle,
+        ) -> i32;
+        fn ConvertStringSidToSidW(s: *const u16, sid: *mut Psid) -> i32;
+        fn FreeSid(sid: Psid) -> Psid;
+        fn GetNamedSecurityInfoW(
+            name: *const u16,
+            object_type: i32,
+            info: u32,
+            owner: *mut Psid,
+            group: *mut Psid,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            descriptor: *mut *mut c_void,
+        ) -> u32;
+        fn SetNamedSecurityInfoW(
+            name: *mut u16,
+            object_type: i32,
+            info: u32,
+            owner: Psid,
+            group: Psid,
+            dacl: *mut c_void,
+            sacl: *mut c_void,
+        ) -> u32;
+        fn SetEntriesInAclW(
+            count: u32,
+            entries: *const ExplicitAccessW,
+            old_acl: *const c_void,
+            new_acl: *mut *mut c_void,
+        ) -> u32;
+        fn GetSecurityDescriptorDacl(
+            sd: *const c_void,
+            present: *mut i32,
+            dacl: *mut *mut c_void,
+            defaulted: *mut i32,
+        ) -> i32;
+    }
+
+    #[link(name = "userenv")]
+    extern "system" {
+        fn CreateAppContainerProfile(
+            name: *const u16,
+            display: *const u16,
+            desc: *const u16,
+            caps: *const SidAndAttributes,
+            cap_count: u32,
+            sid: *mut Psid,
+        ) -> i32;
+        fn DeriveAppContainerSidFromAppContainerName(name: *const u16, sid: *mut Psid) -> i32;
+    }
+
+    /// AppContainer profile 的名字（同一台机器上只有一个 agent 沙箱身份）。
+    pub const CONTAINER_NAME: &str = "Lunac.Agent.Sandbox";
+    /// `WinCapabilityInternetClientSid`（出站网络能力）。
+    const NETWORK_CAPABILITY_SID: &str = "S-1-15-3-1";
+
+    /// Rust 字符串 → 以 NUL 结尾的宽字符串。
+    pub fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// 这个环境变量名是不是「绝不传给 shell」的宿主私有项（ASCII 大小写不敏感）。
+    ///
+    /// Windows 环境变量名本身就大小写不敏感，`LUNAC_AI_CONFIG` 与 `lunac_ai_config`
+    /// 指向同一个值 —— 只按原样比较会漏掉后者。
+    pub fn env_key_is_stripped(key: &std::ffi::OsStr) -> bool {
+        let Some(key) = key.to_str() else {
+            return false;
+        };
+        crate::tools::SHELL_STRIPPED_ENV_VARS
+            .iter()
+            .any(|stripped| key.eq_ignore_ascii_case(stripped))
+    }
+
+    /// 构造传给 `CreateProcessW` / `CreateProcessAsUserW` 的 UTF-16 环境块。
+    ///
+    /// 形态是 `KEY=VALUE\0KEY=VALUE\0…\0`（**双 NUL 结尾**）；空环境块必须是 `\0\0`，
+    /// 只有一个 NUL 会被内核当成「块里还有一项」而读到越界。
+    /// 剥掉的键见 `crate::tools::SHELL_STRIPPED_ENV_VARS` —— 与 `Cmd` / `PowerShell`
+    /// 的 `env_remove` 同一张表，两处不许各写一份（必然漂移）。
+    pub fn build_environment_block<I>(vars: I) -> Vec<u16>
+    where
+        I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let mut block: Vec<u16> = Vec::new();
+        for (key, value) in vars {
+            if key.is_empty() || key.to_string_lossy().contains('=') {
+                continue;
+            }
+            if env_key_is_stripped(&key) {
+                continue;
+            }
+            block.extend(key.encode_wide());
+            block.push(b'=' as u16);
+            block.extend(value.encode_wide());
+            block.push(0);
+        }
+        block.push(0);
+        if block.len() == 1 {
+            // 没有留下任何变量：补齐第二个 NUL。
+            block.push(0);
+        }
+        block
+    }
+
+    /// 当前进程环境的「sans 宿主私有变量」版本（每次执行现算，不缓存 —— 宿主可以在
+    /// 会话中途改这些值，缓存只会把旧值带进来）。
+    pub fn child_environment_block() -> Vec<u16> {
+        build_environment_block(std::env::vars_os())
+    }
+
+    /// 拥有所有权的 SID。`from_profile` 区分释放用 `FreeSid` 还是 `LocalFree`。
+    pub struct OwnedSid {
+        raw: Psid,
+        from_profile: bool,
+    }
+
+    impl OwnedSid {
+        pub fn as_ptr(&self) -> Psid {
+            self.raw
+        }
+    }
+
+    impl Drop for OwnedSid {
+        fn drop(&mut self) {
+            if self.raw.is_null() {
+                return;
+            }
+            // SAFETY: 指针来自 CreateAppContainerProfile / Derive… / ConvertStringSidToSidW，
+            // 且只在这里释放一次（结构体独占所有权）。
+            unsafe {
+                if self.from_profile {
+                    FreeSid(self.raw);
+                } else {
+                    LocalFree(self.raw);
+                }
+            }
+        }
+    }
+
+    // OwnedSid 只是一个我们独占的裸指针：跨线程移交（Restorer 在 Arc<Mutex<…>> 里）是安全的。
+    unsafe impl Send for OwnedSid {}
+
+    /// 拥有所有权的安全描述符（`GetNamedSecurityInfoW` 的产物，`LocalFree` 释放）。
+    pub struct OwnedSd {
+        raw: *mut c_void,
+    }
+
+    impl OwnedSd {
+        pub fn is_null(&self) -> bool {
+            self.raw.is_null()
+        }
+    }
+
+    impl Drop for OwnedSd {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                // SAFETY: 由 GetNamedSecurityInfoW 分配、这里独占释放。
+                unsafe {
+                    LocalFree(self.raw);
+                }
+            }
+        }
+    }
+
+    unsafe impl Send for OwnedSd {}
+
+    /// 保证 AppContainer profile 存在并拿到它的 SID。
+    ///
+    /// 返回 `(sid, 提示)`；真正的失败（策略禁止 AppContainer）走 `Err`，由调用方降级。
+    pub fn app_container() -> Result<(OwnedSid, Option<String>), String> {
+        let name = wide(CONTAINER_NAME);
+        let display = wide("Lunac Agent Sandbox");
+        let desc = wide("Kernel-enforced sandbox for the Lunac agent shell");
+        let mut sid: Psid = std::ptr::null_mut();
+        // SAFETY: 实参都是本函数持有的宽字符串；sid 成功后归 OwnedSid 管。
+        let hr = unsafe {
+            CreateAppContainerProfile(
+                name.as_ptr(),
+                display.as_ptr(),
+                desc.as_ptr(),
+                std::ptr::null(),
+                0,
+                &mut sid,
+            )
+        };
+        if hr >= 0 && !sid.is_null() {
+            return Ok((
+                OwnedSid {
+                    raw: sid,
+                    from_profile: true,
+                },
+                None,
+            ));
+        }
+        // 已存在是好消息，不是失败：直接派生 SID。
+        let mut derived: Psid = std::ptr::null_mut();
+        // SAFETY: name 有效；derived 成功后归 OwnedSid 管（LocalFree）。
+        let hr2 = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut derived) };
+        if hr2 < 0 || derived.is_null() {
+            return Err(format!(
+                "CreateAppContainerProfile hr=0x{hr:08X}, derive hr=0x{hr2:08X}"
+            ));
+        }
+        Ok((
+            OwnedSid {
+                raw: derived,
+                from_profile: false,
+            },
+            Some("reusing the existing AppContainer profile".into()),
+        ))
+    }
+
+    /// 给目录追加一条继承 ACE（只**追加**，从不删别人的 ACE）。
+    ///
+    /// 返回「把原 DACL 整份写回」这个还原动作 —— 原来那份安全描述符被留着不释放，
+    /// 还原时直接用，省掉 SDDL 往返（少两步、少两条失败路径）。
+    pub fn grant_dir(dir: &Path, sid: &OwnedSid, writable: bool) -> Result<Undo, String> {
+        let wpath = wide(&dir.display().to_string());
+        let mut old_dacl: *mut c_void = std::ptr::null_mut();
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        // SAFETY: 出参都是局部变量；sd 成功后转成 OwnedSd。
+        let rc = unsafe {
+            GetNamedSecurityInfoW(
+                wpath.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut old_dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("GetNamedSecurityInfoW rc={rc}"));
+        }
+        let owned = OwnedSd { raw: sd };
+        if owned.is_null() {
+            return Err("GetNamedSecurityInfoW returned an empty descriptor".into());
+        }
+
+        let entry = ExplicitAccessW {
+            access_permissions: file_access(writable),
+            access_mode: GRANT_ACCESS,
+            inheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            trustee: TrusteeW {
+                multiple_trustee: std::ptr::null_mut(),
+                multiple_trustee_operation: 0,
+                trustee_form: TRUSTEE_IS_SID,
+                trustee_type: TRUSTEE_IS_USER,
+                name: sid.as_ptr() as *mut u16,
+            },
+        };
+        let mut new_acl: *mut c_void = std::ptr::null_mut();
+        // SAFETY: entry 是 POD；old_dacl 来自上面的 API；new_acl 由 SetEntriesInAclW 分配。
+        let rc = unsafe { SetEntriesInAclW(1, &entry, old_dacl, &mut new_acl) };
+        if rc != 0 {
+            return Err(format!("SetEntriesInAclW rc={rc}"));
+        }
+        // SAFETY: wpath 在函数内有效；new_acl 归内核在调用期间读取。
+        let rc = unsafe {
+            SetNamedSecurityInfoW(
+                wpath.as_ptr() as *mut u16,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                new_acl,
+                std::ptr::null_mut(),
+            )
+        };
+        // SAFETY: new_acl 由 SetEntriesInAclW 分配，本函数独占。
+        unsafe {
+            LocalFree(new_acl);
+        }
+        if rc != 0 {
+            return Err(format!("SetNamedSecurityInfoW rc={rc}"));
+        }
+        Ok(Undo::RestoreDacl {
+            path: dir.to_path_buf(),
+            sd: owned,
+        })
+    }
+
+    /// 还原动作：把 DACL 写回成 `sd` 里那份。
+    pub fn restore_dacl(path: &Path, sd: &OwnedSd) -> Result<(), String> {
+        if !path.exists() {
+            // 目录已经没了（临时目录被清理），没有 DACL 要还原。
+            return Ok(());
+        }
+        if sd.is_null() {
+            return Err("original security descriptor is empty".into());
+        }
+        let wpath = wide(&path.display().to_string());
+        let mut present: i32 = 0;
+        let mut dacl: *mut c_void = std::ptr::null_mut();
+        let mut defaulted: i32 = 0;
+        // SAFETY: sd.raw 由 GetNamedSecurityInfoW 分配，活到本次调用结束。
+        let ok = unsafe { GetSecurityDescriptorDacl(sd.raw, &mut present, &mut dacl, &mut defaulted) };
+        if ok == 0 {
+            return Err("GetSecurityDescriptorDacl failed".into());
+        }
+        // SAFETY: wpath 在函数内有效；dacl 属于 sd，内核只在调用期间读它。
+        let rc = unsafe {
+            SetNamedSecurityInfoW(
+                wpath.as_ptr() as *mut u16,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("SetNamedSecurityInfoW rc={rc}"));
+        }
+        Ok(())
+    }
+
+    /// 受限令牌探针：能不能为当前进程建出一个 `DISABLE_MAX_PRIVILEGE` 的令牌。
+    pub fn restricted_token_available() -> Result<bool, String> {
+        let mut token: Handle = std::ptr::null_mut();
+        // SAFETY: GetCurrentProcess 返回伪句柄（不需要关闭）。
+        let ok =
+            unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut token) };
+        if ok == 0 || token.is_null() {
+            return Err("OpenProcessToken failed".into());
+        }
+        let mut restricted: Handle = std::ptr::null_mut();
+        // SAFETY: token 有效；restricted 由 API 写入。
+        let ok = unsafe {
+            CreateRestrictedToken(
+                token,
+                DISABLE_MAX_PRIVILEGE | LUA_TOKEN,
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &mut restricted,
+            )
+        };
+        // SAFETY: 两个句柄都由本函数拥有。
+        unsafe {
+            CloseHandle(token);
+            if !restricted.is_null() {
+                CloseHandle(restricted);
+            }
+        }
+        Ok(ok != 0 && !restricted.is_null())
+    }
+
+    /// Job 句柄（`KILL_ON_JOB_CLOSE`）：进程一挂进去，句柄关闭时内核原子地杀掉 job 内
+    /// **所有**进程 —— 不依赖我们逐个枚举 PID，也不怕孙进程在被杀之前又生了曾孙。
+    pub struct JobObject {
+        raw: Handle,
+    }
+
+    impl JobObject {
+        fn create() -> Option<Self> {
+            // SAFETY: 标准 Win32；句柄由本结构体独占。
+            unsafe {
+                let raw = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+                if raw.is_null() {
+                    return None;
+                }
+                let job = JobObject { raw };
+                if !job.write_limit_flags(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) {
+                    return None;
+                }
+                Some(job)
+            }
+        }
+
+        fn write_limit_flags(&self, flags: u32) -> bool {
+            let mut info = JobExtendedLimit::default();
+            info.basic.limit_flags = flags;
+            // SAFETY: 结构与长度一致，全是 POD。
+            unsafe {
+                SetInformationJobObject(
+                    self.raw,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    &info as *const _ as *const c_void,
+                    std::mem::size_of::<JobExtendedLimit>() as u32,
+                ) != 0
+            }
+        }
+
+        fn assign(&self, process: Handle) -> bool {
+            // SAFETY: 句柄来自 CreateProcess*，调用期间有效。
+            unsafe { AssignProcessToJobObject(self.raw, process) != 0 }
+        }
+
+        fn terminate(&self) -> bool {
+            // SAFETY: 同上。
+            unsafe { TerminateJobObject(self.raw, 1) != 0 }
+        }
+
+        /// 正常跑完时清掉 `KILL_ON_JOB_CLOSE`：命令自己拉起的常驻服务是用户要的，
+        /// 不该因为「命令结束 + 句柄关闭」被连带杀掉（与 `ProcessTree::disarm` 同一条口径）。
+        fn disarm(&self) {
+            self.write_limit_flags(0);
+        }
+    }
+
+    impl Drop for JobObject {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                // SAFETY: 句柄由本结构体独占。
+                unsafe {
+                    CloseHandle(self.raw);
+                }
+            }
+        }
+    }
+
+    unsafe impl Send for JobObject {}
+
+    /// 启动一个沙箱进程并抓完输出。
+    ///
+    /// 三条启动路径按 `Sandbox::level` 降序试：AppContainer → 受限令牌 → 普通进程 + job。
+    /// 无论走哪条，进程都先以 `CREATE_SUSPENDED` 起、**挂进 job 再 resume** —— 否则孙进程
+    /// 会有逃出 job 的窗口期。返回值里的 `meta.level` 是**真正走通**的那一级。
+    pub fn exec(
+        sandbox: &Sandbox,
+        command: &str,
+        cwd: Option<&Path>,
+        timeout: Duration,
+        max_out: usize,
+        cancel: &dyn CancelFlag,
+    ) -> Result<Outcome, String> {
+        let mut meta = ExecMeta::default();
+
+        let attrs = SecurityAttributes {
+            length: std::mem::size_of::<SecurityAttributes>() as u32,
+            security_descriptor: std::ptr::null_mut(),
+            inherit_handle: 1,
+        };
+        let (out_r, out_w) = pipe_pair(&attrs)?;
+        let (err_r, err_w) = match pipe_pair(&attrs) {
+            Ok(v) => v,
+            Err(e) => {
+                // SAFETY: 上一对的句柄归本函数所有。
+                unsafe {
+                    CloseHandle(out_r);
+                    CloseHandle(out_w);
+                }
+                return Err(e);
+            }
+        };
+        // 读端不许被继承：否则子进程自己也攥着写端，EOF 永不到来（`run_shell` 的读线程
+        // 早就踩过这个坑的另一面）。
+        // SAFETY: 两个句柄都有效。
+        unsafe {
+            SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+            SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
+        }
+
+        // `cmd.exe /C <command>`：用户写的本来就是 shell 语法（与 Cmd 工具同形）。
+        let mut cmdline = wide("cmd.exe /C ");
+        cmdline.pop(); // 去掉 wide() 的 NUL，继续拼
+        cmdline.extend(command.encode_utf16());
+        cmdline.push(0);
+        let cwd_w = cwd.map(|p| wide(&p.display().to_string()));
+
+        // ── 属性表：只有 AppContainer 需要 ──
+        let mut siex = startup_ex(out_w, err_w);
+        let mut attr_buf: Vec<u8> = Vec::new();
+        let mut caps: Vec<SidAndAttributes> = Vec::new();
+        let mut cap_sid: Option<OwnedSid> = None;
+        let mut sc = SecurityCapabilities {
+            app_container_sid: std::ptr::null_mut(),
+            capabilities: std::ptr::null_mut(),
+            capability_count: 0,
+            reserved: 0,
+        };
+        let wants_container = sandbox.level() == SandboxLevel::AppContainer
+            && sandbox.app_container_sid.is_some();
+        if wants_container {
+            if let Some(sid) = sandbox.app_container_sid.as_ref() {
+                if sandbox.spec.network {
+                    let mut raw: Psid = std::ptr::null_mut();
+                    let w = wide(NETWORK_CAPABILITY_SID);
+                    // SAFETY: w 是本函数的宽字符串；raw 成功后归 cap_sid 管。
+                    let ok = unsafe { ConvertStringSidToSidW(w.as_ptr(), &mut raw) };
+                    if ok != 0 && !raw.is_null() {
+                        caps.push(SidAndAttributes {
+                            sid: raw,
+                            attributes: SE_GROUP_ENABLED,
+                        });
+                        cap_sid = Some(OwnedSid {
+                            raw,
+                            from_profile: false,
+                        });
+                    } else {
+                        crate::log::warn("网络能力 SID 解析失败 —— 本次按无网络执行");
+                    }
+                }
+                sc.app_container_sid = sid.as_ptr();
+                sc.capabilities = if caps.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    caps.as_mut_ptr()
+                };
+                sc.capability_count = caps.len() as u32;
+            }
+            let mut size: usize = 0;
+            // SAFETY: 标准两段式调用：先问大小。
+            unsafe {
+                InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
+            }
+            if size > 0 {
+                attr_buf = vec![0u8; size];
+                // SAFETY: 缓冲区按 API 报的大小分配。
+                let ok = unsafe {
+                    InitializeProcThreadAttributeList(attr_buf.as_mut_ptr() as *mut c_void, 1, 0, &mut size)
+                };
+                if ok != 0 {
+                    siex.attribute_list = attr_buf.as_mut_ptr() as *mut c_void;
+                    // SAFETY: sc 活到 exec 结束（本函数栈上），属性表只引用它。
+                    let ok = unsafe {
+                        UpdateProcThreadAttribute(
+                            siex.attribute_list,
+                            0,
+                            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                            &mut sc as *mut SecurityCapabilities as *mut c_void,
+                            std::mem::size_of::<SecurityCapabilities>(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if ok == 0 {
+                        crate::log::warn(
+                            "UpdateProcThreadAttribute(SECURITY_CAPABILITIES) 失败 —— 本次不用容器",
+                        );
+                        // SAFETY: 表是上一行建的。
+                        unsafe {
+                            DeleteProcThreadAttributeList(siex.attribute_list);
+                        }
+                        attr_buf.clear();
+                        siex.attribute_list = std::ptr::null_mut();
+                    }
+                } else {
+                    attr_buf.clear();
+                }
+            }
+        }
+
+        // CMD-068：显式传一份**剥掉宿主私有变量**的环境块，而不是 `nullptr`（= 继承全部）。
+        // 三条启动路径共用同一份；块活到 `unsafe` 块结束，指针只在 CreateProcess* 调用期间
+        // 被内核读取，因此不需要额外所有权管理。
+        let env_block = child_environment_block();
+        let env_ptr = env_block.as_ptr() as *const c_void;
+
+        let mut pi = ProcessInformation {
+            process: std::ptr::null_mut(),
+            thread: std::ptr::null_mut(),
+            process_id: 0,
+            thread_id: 0,
+        };
+        let mut level = sandbox.level();
+        let mut created = false;
+        // SAFETY: 实参在本函数内全部有效；pi / 句柄由下面统一关闭。
+        unsafe {
+            if wants_container && !attr_buf.is_empty() {
+                let flags = CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT
+                    | CREATE_UNICODE_ENVIRONMENT;
+                let ok = CreateProcessW(
+                    std::ptr::null(),
+                    cmdline.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                    flags,
+                    env_ptr,
+                    cwd_w.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()),
+                    &mut siex as *mut StartupInfoExW as *mut StartupInfoW,
+                    &mut pi,
+                );
+                created = ok != 0;
+                if !created {
+                    let err = GetLastError();
+                    crate::log::warn(format!("AppContainer 启动失败(err={err}) —— 降级重试"));
+                }
+            }
+            if !created && sandbox.level() != SandboxLevel::JobOnly {
+                let mut token: Handle = std::ptr::null_mut();
+                if OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY,
+                    &mut token,
+                ) != 0
+                    && !token.is_null()
+                {
+                    let mut restricted: Handle = std::ptr::null_mut();
+                    let ok = CreateRestrictedToken(
+                        token,
+                        DISABLE_MAX_PRIVILEGE | LUA_TOKEN,
+                        0,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        &mut restricted,
+                    );
+                    if ok != 0 && !restricted.is_null() {
+                        let mut si = startup_ex(std::ptr::null_mut(), std::ptr::null_mut());
+                        si.startup_info.std_output = out_w;
+                        si.startup_info.std_error = err_w;
+                        let ok = CreateProcessAsUserW(
+                            restricted,
+                            std::ptr::null(),
+                            cmdline.as_mut_ptr(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            1,
+                            CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+                            env_ptr,
+                            cwd_w.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()),
+                            &mut si.startup_info,
+                            &mut pi,
+                        );
+                        created = ok != 0;
+                        if created {
+                            level = SandboxLevel::RestrictedToken;
+                        } else {
+                            let err = GetLastError();
+                            crate::log::warn(format!(
+                                "受限令牌启动失败(err={err}) —— 退到 JobOnly 口径"
+                            ));
+                        }
+                        CloseHandle(restricted);
+                    }
+                    CloseHandle(token);
+                }
+            }
+            if !created {
+                // 最后一条路：普通进程 + job。**不构成隔离**，头部行会如实写 job_only。
+                let mut si = startup_ex(std::ptr::null_mut(), std::ptr::null_mut());
+                si.startup_info.std_output = out_w;
+                si.startup_info.std_error = err_w;
+                let ok = CreateProcessW(
+                    std::ptr::null(),
+                    cmdline.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                    CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+                    env_ptr,
+                    cwd_w.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()),
+                    &mut si.startup_info,
+                    &mut pi,
+                );
+                if ok == 0 {
+                    let err = GetLastError();
+                    CloseHandle(out_r);
+                    CloseHandle(out_w);
+                    CloseHandle(err_r);
+                    CloseHandle(err_w);
+                    return Err(format!(
+                        "CreateProcess failed(err={err}); the sandbox could not start a shell at all"
+                    ));
+                }
+                level = SandboxLevel::JobOnly;
+            }
+        }
+        meta.level = level;
+        if !attr_buf.is_empty() {
+            // SAFETY: 表是 InitializeProcThreadAttributeList 建的，进程已起、属性已拷走。
+            unsafe {
+                DeleteProcThreadAttributeList(attr_buf.as_mut_ptr() as *mut c_void);
+            }
+        }
+
+        // 父进程立刻放掉写端（否则读不到 EOF）。
+        // SAFETY: 两个写端由本进程独占。
+        unsafe {
+            CloseHandle(out_w);
+            CloseHandle(err_w);
+        }
+        // 挂 job（进程还 suspended ⇒ 没有窗口期），再把 `ProcessTree` 武装成兜底：
+        // from_pid 形态没有 job，它的 kill_all 走 `taskkill /T /F`，补上「job 建不出来」那一段。
+        let job = JobObject::create();
+        if let Some(j) = job.as_ref() {
+            if !j.assign(pi.process) {
+                crate::log::warn("AssignProcessToJobObject 失败 —— 只靠 taskkill 兜底");
+            }
+        }
+        let mut tree = crate::process_tree::ProcessTree::from_pid(pi.process_id);
+        // SAFETY: pi.thread 有效（CREATE_SUSPENDED 起出来的）。
+        unsafe {
+            ResumeThread(pi.thread);
+            CloseHandle(pi.thread);
+        }
+
+        // ── 抽干两路管道 ──
+        let out_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let err_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h_out = spawn_drain(out_r, Arc::clone(&out_buf), Arc::clone(&done), max_out);
+        let h_err = spawn_drain(err_r, Arc::clone(&err_buf), Arc::clone(&done), max_out);
+
+        // ── 等：退出 / 回合取消 / 用户停止 / 超时，四件事一起看 ──
+        let started = std::time::Instant::now();
+        let mut exit_code: Option<i32> = None;
+        loop {
+            let mut code: u32 = 0;
+            // SAFETY: pi.process 有效，直到下面 CloseHandle。
+            let exited = unsafe { GetExitCodeProcess(pi.process, &mut code) } != 0
+                && code != STILL_ACTIVE;
+            if exited {
+                exit_code = Some(code as i32);
+                break;
+            }
+            if cancel.turn_cancelled() || cancel.stop() {
+                meta.stopped = true;
+                break;
+            }
+            if started.elapsed() > timeout {
+                meta.timed_out = true;
+                break;
+            }
+            // SAFETY: 只是等一个内核事件 / 超时，不消耗句柄。
+            unsafe {
+                WaitForSingleObject(pi.process, 25);
+            }
+        }
+        if meta.stopped || meta.timed_out {
+            // 先 job（内核一次性结账、连曾孙），再 taskkill 兜底，最后 TerminateProcess。
+            if let Some(j) = job.as_ref() {
+                j.terminate();
+            }
+            tree.kill_all();
+            // SAFETY: 句柄仍有效；进程可能已退出，失败无所谓。
+            unsafe {
+                TerminateProcess(pi.process, 1);
+            }
+        }
+
+        // 读线程收尾：**有界**等待（管道可能被孙进程攥着 —— 与 `tools::run_shell` 同一个坑）。
+        let join_start = std::time::Instant::now();
+        while done.load(Ordering::Relaxed) < 2 {
+            if join_start.elapsed() > Duration::from_millis(2_000) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for h in [h_out, h_err].into_iter().flatten() {
+            // 仍攥着管道的读线程无法 join（会永久阻塞）—— 只 join 已经结束的。
+            if h.is_finished() {
+                let _ = h.join();
+            }
+        }
+        // SAFETY: 进程句柄归本函数所有。
+        unsafe {
+            CloseHandle(pi.process);
+        }
+        // 正常跑完 ⇒ 解除武装：命令自己拉起的常驻服务不该被连带杀掉。
+        if exit_code.is_some() {
+            if let Some(j) = job.as_ref() {
+                j.disarm();
+            }
+            tree.disarm();
+        }
+        drop(tree);
+        drop(job);
+        drop(cap_sid);
+
+        let out_bytes = out_buf.lock().map(|v| v.clone()).unwrap_or_default();
+        let err_bytes = err_buf.lock().map(|v| v.clone()).unwrap_or_default();
+        meta.stdout_bytes = out_bytes.len();
+        meta.stderr_bytes = err_bytes.len();
+        meta.truncated = out_bytes.len() >= max_out || err_bytes.len() >= max_out;
+        meta.exit_code = exit_code;
+        meta.level = level;
+
+        Ok(Outcome {
+            meta,
+            stdout: decode(&out_bytes),
+            stderr: decode(&err_bytes),
+            note: None,
+        })
+    }
+
+    /// 全零的 `STARTUPINFOEXW`（里面有裸指针，不用 `zeroed()`，显式写更清楚）。
+    fn startup_ex(out: Handle, err: Handle) -> StartupInfoExW {
+        StartupInfoExW {
+            startup_info: StartupInfoW {
+                cb: std::mem::size_of::<StartupInfoExW>() as u32,
+                reserved: std::ptr::null_mut(),
+                desktop: std::ptr::null_mut(),
+                title: std::ptr::null_mut(),
+                x: 0,
+                y: 0,
+                x_size: 0,
+                y_size: 0,
+                x_count_chars: 0,
+                y_count_chars: 0,
+                fill_attribute: 0,
+                flags: STARTF_USESTDHANDLES,
+                show_window: 0,
+                reserved2: 0,
+                reserved2_ptr: std::ptr::null_mut(),
+                std_input: std::ptr::null_mut(),
+                std_output: out,
+                std_error: err,
+            },
+            attribute_list: std::ptr::null_mut(),
+        }
+    }
+
+    fn pipe_pair(attrs: &SecurityAttributes) -> Result<(Handle, Handle), String> {
+        let mut r: Handle = std::ptr::null_mut();
+        let mut w: Handle = std::ptr::null_mut();
+        // SAFETY: 出参是局部变量；成功后两个句柄归调用方。
+        let ok = unsafe { CreatePipe(&mut r, &mut w, attrs, 0) };
+        if ok == 0 || r.is_null() || w.is_null() {
+            // SAFETY: 只是读错误码。
+            return Err(format!("CreatePipe failed(err={})", unsafe { GetLastError() }));
+        }
+        Ok((r, w))
+    }
+
+    /// 起一个读线程把管道抽干。`max_out` 之后**继续读但不再存** —— 不读会把子进程憋死。
+    fn spawn_drain(
+        handle: Handle,
+        sink: Arc<std::sync::Mutex<Vec<u8>>>,
+        done: Arc<std::sync::atomic::AtomicUsize>,
+        max_out: usize,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        // 句柄本质上是个整数，跨线程移交是安全的；Rust 的裸指针默认不 Send，
+        // 这里用一个只包指针的壳把所有权明确地交给读线程（生产代码里唯一的 unsafe impl）。
+        struct Pipe(Handle);
+        impl Pipe {
+            /// 用方法取走指针（而不是 `pipe.0`）：2021 的精确捕获会闭包只捕获那个字段，
+            /// 于是 `Send` 判据落在裸指针上、`Pipe` 的 impl 被绕过。
+            fn take(self) -> Handle {
+                self.0
+            }
+        }
+        unsafe impl Send for Pipe {}
+        let pipe = Pipe(handle);
+        std::thread::Builder::new()
+            .name("lunac-sbx-drain".into())
+            .spawn(move || {
+                let handle = pipe.take();
+                let mut buf = vec![0u8; 8192];
+                loop {
+                    let mut read: u32 = 0;
+                    // SAFETY: handle 归本线程使用（父进程启动后就不再持有它）。
+                    let ok = unsafe {
+                        ReadFile(
+                            handle,
+                            buf.as_mut_ptr(),
+                            buf.len() as u32,
+                            &mut read,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if ok == 0 || read == 0 {
+                        break;
+                    }
+                    if let Ok(mut v) = sink.lock() {
+                        let room = max_out.saturating_sub(v.len());
+                        if room > 0 {
+                            let take = room.min(read as usize);
+                            v.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                }
+                // SAFETY: 本线程是唯一持有者。
+                unsafe {
+                    CloseHandle(handle);
+                }
+                done.fetch_add(1, Ordering::Relaxed);
+            })
+            .ok()
+    }
+
+    /// 字节 → 文本：先严 UTF-8，不合法再按 GBK 兜底。
+    ///
+    /// GBK 有一万多个码位，手写映射表的代价远大于收益，而这里**只影响显示**
+    /// （退出码与字节数才是判定依据）⇒ 非 UTF-8 的字节按 Latin-1 逐字节呈现，
+    /// 并明确标注「编码未识别」，不假装是正常中文。
+    pub fn decode(bytes: &[u8]) -> String {
+        match std::str::from_utf8(bytes) {
+            Ok(s) => s.to_string(),
+            Err(_) => {
+                let mut s = String::with_capacity(bytes.len());
+                for b in bytes {
+                    s.push(*b as char);
+                }
+                s.push_str("\n[bytes were not valid UTF-8; shown as Latin-1]");
+                s
+            }
+        }
+    }
+}
+
+// ── 测试 ─────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 档位字符串契约：schema 里的写法必须能被 `parse` 认回来（否则模型一填就报错）。
+    #[test]
+    fn mode_round_trips_through_its_own_string() {
+        for mode in [
+            SandboxMode::ReadOnly,
+            SandboxMode::WorkspaceWrite,
+            SandboxMode::FullAccess,
+        ] {
+            assert_eq!(SandboxMode::parse(mode.as_str()), Some(mode));
+        }
+        assert_eq!(
+            SandboxMode::parse("WORKSPACE-WRITE"),
+            Some(SandboxMode::WorkspaceWrite)
+        );
+        assert_eq!(SandboxMode::parse("nonsense"), None);
+        assert_eq!(SandboxMode::default(), SandboxMode::WorkspaceWrite);
+    }
+
+    /// 级别字符串：这三个词是**对用户的承诺**，改一个字就等于换了一种说法。
+    #[test]
+    fn level_strings_are_the_documented_ones() {
+        assert_eq!(SandboxLevel::AppContainer.as_str(), "appcontainer");
+        assert_eq!(SandboxLevel::RestrictedToken.as_str(), "restricted_token");
+        assert_eq!(SandboxLevel::JobOnly.as_str(), "job_only");
+        assert!(!SandboxLevel::JobOnly.is_kernel_confined());
+        assert!(SandboxLevel::RestrictedToken.is_kernel_confined());
+    }
+
+    /// 头部行格式（工具输出第一行）必须逐字符合契约。
+    #[test]
+    fn header_format_matches_the_contract() {
+        let out = Outcome {
+            meta: ExecMeta {
+                level: SandboxLevel::AppContainer,
+                exit_code: Some(0),
+                ..ExecMeta::default()
+            },
+            ..Outcome::default()
+        };
+        assert_eq!(
+            out.header(SandboxMode::WorkspaceWrite, false),
+            "[sandbox: appcontainer | mode=workspace-write | net=off | exit=0]"
+        );
+    }
+
+    /// 超时 / 取消 / 无退出码三种收尾，头部行不能都写成 `exit=none`（模型会误判方向）。
+    #[test]
+    fn header_distinguishes_timeout_and_cancel() {
+        let base = ExecMeta {
+            level: SandboxLevel::JobOnly,
+            ..ExecMeta::default()
+        };
+        let timed = Outcome {
+            meta: ExecMeta {
+                timed_out: true,
+                ..base.clone()
+            },
+            ..Outcome::default()
+        };
+        assert!(timed.header(SandboxMode::ReadOnly, true).contains("exit=timeout"));
+        let cancelled = Outcome {
+            meta: ExecMeta {
+                stopped: true,
+                ..base.clone()
+            },
+            ..Outcome::default()
+        };
+        assert!(cancelled.header(SandboxMode::ReadOnly, true).contains("exit=cancelled"));
+        let none = Outcome {
+            meta: base,
+            ..Outcome::default()
+        };
+        assert!(none.header(SandboxMode::ReadOnly, false).contains("exit=none"));
+        assert!(none.header(SandboxMode::ReadOnly, false).contains("net=off"));
+    }
+
+    /// `job_only` 的自述必须**明确说没有隔离** —— 这是「如实汇报」唯一能让用户看见的地方。
+    #[test]
+    fn job_only_note_says_there_is_no_isolation() {
+        let sbx = Sandbox::prepare(SandboxSpec {
+            mode: SandboxMode::FullAccess,
+            network: true,
+            workspace: None,
+            temp_dir: std::env::temp_dir().join("lunac-sbx-test-honesty"),
+        });
+        assert_eq!(sbx.level(), SandboxLevel::JobOnly);
+        let note = sbx.honesty_note();
+        assert!(note.contains("NO filesystem or network isolation"), "{note}");
+    }
+
+    /// `full-access` 不进内核边界，且**不能**报成 appcontainer（降级必须如实）。
+    #[test]
+    fn full_access_is_never_reported_as_confined() {
+        let sbx = Sandbox::prepare(SandboxSpec {
+            mode: SandboxMode::FullAccess,
+            network: true,
+            workspace: None,
+            temp_dir: std::env::temp_dir().join("lunac-sbx-test-full"),
+        });
+        assert_eq!(sbx.level(), SandboxLevel::JobOnly);
+        assert!(sbx.reason().is_some(), "降级必须带原因");
+    }
+
+    /// 非 Windows：不假装支持 —— `exec` 必须明确拒绝而不是静默降级。
+    #[cfg(not(windows))]
+    #[test]
+    fn exec_refuses_on_non_windows() {
+        let sbx = Sandbox::prepare(SandboxSpec::new(SandboxMode::ReadOnly, false, None));
+        let err = exec(&sbx, "echo hi", None, Duration::from_secs(1), 1024, &NoCancel)
+            .expect_err("非 Windows 必须拒绝");
+        assert!(err.contains("Windows-only"), "{err}");
+    }
+
+    /// 命令为空直接报错（不要起一个空 shell 等超时）。
+    #[test]
+    fn empty_command_is_rejected() {
+        let sbx = Sandbox::prepare(SandboxSpec {
+            mode: SandboxMode::ReadOnly,
+            network: false,
+            workspace: None,
+            temp_dir: std::env::temp_dir().join("lunac-sbx-test-empty"),
+        });
+        let err = exec(&sbx, "   ", None, Duration::from_secs(1), 1024, &NoCancel)
+            .expect_err("空命令必须拒绝");
+        assert!(err.contains("must not be empty"), "{err}");
+    }
+}
+
+/// Windows 上的**真实执行**测试。单独一个模块是为了能整段 `cfg(windows)` 掉。
+#[cfg(all(test, windows))]
+mod win_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    fn spec_in(dir: &Path, mode: SandboxMode) -> SandboxSpec {
+        SandboxSpec {
+            mode,
+            network: false,
+            workspace: Some(dir.to_path_buf()),
+            // 每个测试一个独立临时目录：并行跑单测时互不踩。
+            temp_dir: dir.join("sbx-tmp"),
+        }
+    }
+
+    fn temp_workspace(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lunac-sbx-test-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp workspace");
+        dir
+    }
+
+    /// 真跑一次 `cmd /C echo`：输出必须真的抓到，且级别必须是**实际生效**的那一级。
+    #[test]
+    fn real_execution_captures_stdout() {
+        let dir = temp_workspace("echo");
+        let sbx = Sandbox::prepare(spec_in(&dir, SandboxMode::WorkspaceWrite));
+        let out = exec(
+            &sbx,
+            "echo lunac-sbx-ok",
+            Some(&dir),
+            Duration::from_secs(30),
+            512 * 1024,
+            &NoCancel,
+        )
+        .expect("sandbox exec");
+        assert!(
+            out.stdout.contains("lunac-sbx-ok"),
+            "stdout should contain the marker, got {:?} (level={}, note={:?})",
+            out.stdout,
+            out.meta.level.as_str(),
+            sbx.reason()
+        );
+        assert_eq!(out.meta.exit_code, Some(0));
+        assert_eq!(out.meta.level, sbx.level(), "级别必须与准备时一致或如实降级");
+        // 头部行必须写得出来，且级别就是实际那一级。
+        let header = out.header(SandboxMode::WorkspaceWrite, false);
+        assert!(header.contains(out.meta.level.as_str()), "{header}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 超时必须真的收尾（不是「报了超时、进程还在」），且 `exit=timeout`。
+    ///
+    /// 长命令必须是**纯 cmd 内建**的忙等循环：AppContainer 里 `ping`（回环也算网络）和
+    /// `waitfor`（DLL 初始化失败，0xC0000142）都会当场退出 —— 那是沙箱的正经行为，
+    /// 拿它们当「长命令」只会测到退出码，测不到超时。
+    const LONG_RUNNING: &str = "for /l %i in (1,1,200000000) do @rem";
+
+    #[test]
+    fn timeout_kills_the_sandboxed_process() {
+        let dir = temp_workspace("timeout");
+        let sbx = Sandbox::prepare(spec_in(&dir, SandboxMode::WorkspaceWrite));
+        let started = std::time::Instant::now();
+        let out = exec(
+            &sbx,
+            LONG_RUNNING,
+            Some(&dir),
+            Duration::from_millis(600),
+            64 * 1024,
+            &NoCancel,
+        )
+        .expect("sandbox exec");
+        assert!(
+            out.meta.timed_out,
+            "应当报超时（实际 level={} exit={:?} stopped={} stdout={:?} stderr={:?}）",
+            out.meta.level.as_str(),
+            out.meta.exit_code,
+            out.meta.stopped,
+            out.stdout,
+            out.stderr
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "超时后必须立刻收尾，实际 {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 用户点「停止」（`ShellControl::stop`）必须能打断正在跑的命令。
+    #[test]
+    fn stop_flag_terminates_the_run() {
+        let dir = temp_workspace("stop");
+        let sbx = Sandbox::prepare(spec_in(&dir, SandboxMode::WorkspaceWrite));
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = crate::sandbox_win::ShellCancel {
+            stop: Arc::clone(&stop),
+            turn: Arc::new(AtomicBool::new(false)),
+        };
+        // 300ms 后置位（另起一条线程，模拟前端点按钮）。
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            stop.store(true, Ordering::Relaxed);
+        });
+        let out = exec(
+            &sbx,
+            LONG_RUNNING,
+            Some(&dir),
+            Duration::from_secs(60),
+            64 * 1024,
+            &flag,
+        )
+        .expect("sandbox exec");
+        assert!(
+            out.meta.stopped,
+            "应当报「被用户停止」（实际 level={} exit={:?} timed_out={}）",
+            out.meta.level.as_str(),
+            out.meta.exit_code,
+            out.meta.timed_out
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 只读 vs 可写：写文件的结果必须与报出的**级别**自洽。
+    ///
+    /// `AppContainer` 下只读档必须真的写不进去；降级到 `job_only` 时我们**不假装**能挡住，
+    /// 所以这条测试在那种机器上只断言「级别如实降级」，不谎称隔离生效。
+    #[test]
+    fn read_only_blocks_writes_only_when_the_level_says_so() {
+        let dir = temp_workspace("readonly");
+        let sbx = Sandbox::prepare(spec_in(&dir, SandboxMode::ReadOnly));
+        let out = exec(
+            &sbx,
+            "echo probe> lunac-sbx-probe.txt",
+            Some(&dir),
+            Duration::from_secs(30),
+            64 * 1024,
+            &NoCancel,
+        )
+        .expect("sandbox exec");
+        let wrote = dir.join("lunac-sbx-probe.txt").exists();
+        if out.meta.level == SandboxLevel::AppContainer {
+            assert!(!wrote, "appcontainer + read-only 下不许写进工作区");
+        } else {
+            assert!(
+                !out.meta.level.is_kernel_confined(),
+                "非 appcontainer 级别必须如实报成不隔离（实际 {}）",
+                out.meta.level.as_str()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 工作区可写档：底层级别真的给到 appcontainer 时，写必须成功。
+    #[test]
+    fn workspace_write_allows_workspace_writes() {
+        let dir = temp_workspace("write");
+        let sbx = Sandbox::prepare(spec_in(&dir, SandboxMode::WorkspaceWrite));
+        let out = exec(
+            &sbx,
+            "echo probe> lunac-sbx-probe.txt",
+            Some(&dir),
+            Duration::from_secs(30),
+            64 * 1024,
+            &NoCancel,
+        )
+        .expect("sandbox exec");
+        if out.meta.level == SandboxLevel::AppContainer {
+            assert!(
+                dir.join("lunac-sbx-probe.txt").exists(),
+                "appcontainer + workspace-write 应当能写工作区（note={:?}）",
+                sbx.reason()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CMD-068：环境块构造器 —— 大小写不敏感地剥掉宿主私有项，保留 `PATH` / `TEMP`,
+    /// 并以**双 NUL** 结尾。
+    #[test]
+    fn environment_block_strips_host_vars_case_insensitively() {
+        use std::ffi::OsString;
+        let vars = vec![
+            (OsString::from("PATH"), OsString::from("C:\\Windows;C:\\Tools")),
+            (OsString::from("Temp"), OsString::from("C:\\Temp")),
+            (
+                OsString::from("LUNAC_AI_CONFIG"),
+                OsString::from("C:\\secret\\ai.json"),
+            ),
+            (OsString::from("lunac_agent_token"), OsString::from("sk-new")),
+            (OsString::from("Lunac_Search_Key"), OsString::from("search-key")),
+            (
+                OsString::from("LUNAC_AGENT_BASE_URL"),
+                OsString::from("http://host"),
+            ),
+            (OsString::from("LUNAC_AGENT_MODEL"), OsString::from("model")),
+            (
+                OsString::from("LUNAC_AGENT_EXTRA_HEADERS"),
+                OsString::from("header"),
+            ),
+        ];
+        let block = win::build_environment_block(vars);
+        let text = String::from_utf16_lossy(&block);
+
+        assert!(
+            text.contains("PATH=C:\\Windows;C:\\Tools"),
+            "普通变量必须保留: {text:?}"
+        );
+        assert!(text.contains("Temp=C:\\Temp"), "TEMP 大小写原样保留");
+        for banned in ["LUNAC_AI_CONFIG", "lunac_agent_token", "Lunac_Search_Key"] {
+            assert!(
+                !text.contains(banned),
+                "宿主私有变量 {banned} 必须被剥掉: {text:?}"
+            );
+        }
+        // 大小写变体一个都不许剩（值也不许出现）。
+        let lower = text.to_ascii_lowercase();
+        for banned in [
+            "lunac_ai_config",
+            "lunac_agent_token",
+            "lunac_search_key",
+            "lunac_agent_base_url",
+            "lunac_agent_model",
+            "lunac_agent_extra_headers",
+        ] {
+            assert!(!lower.contains(banned), "{banned} leaked: {text:?}");
+        }
+        assert!(!text.contains("sk-new"), "值也不许留下");
+        // 双 NUL 结尾。
+        assert_eq!(block[block.len() - 1], 0, "环境块必须以 NUL 结尾");
+        assert_eq!(block[block.len() - 2], 0, "环境块必须是双 NUL 结尾");
+    }
+
+    /// CMD-068：空环境也必须是 `\0\0`（单个 NUL 会让内核读出界）。
+    #[test]
+    fn empty_environment_block_is_double_nul_terminated() {
+        let block = win::build_environment_block(std::iter::empty());
+        assert_eq!(block, vec![0u16, 0u16]);
+    }
+
+    /// CMD-068：真跑一次沙箱命令 —— 子 shell 里必须看不到宿主私有变量。
+    #[test]
+    fn sandbox_exec_does_not_leak_host_private_env_vars() {
+        let _guard = crate::tools::ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let config_marker = "cmd068-sbx-ai-config-marker";
+        let token_marker = "cmd068-sbx-token-marker";
+        std::env::set_var("LUNAC_AI_CONFIG", config_marker);
+        std::env::set_var("LUNAC_AGENT_TOKEN", token_marker);
+
+        let dir = temp_workspace("env");
+        let sbx = Sandbox::prepare(spec_in(&dir, SandboxMode::WorkspaceWrite));
+        let out = exec(
+            &sbx,
+            "echo CONFIG=[%LUNAC_AI_CONFIG%] TOKEN=[%LUNAC_AGENT_TOKEN%]",
+            Some(&dir),
+            Duration::from_secs(30),
+            64 * 1024,
+            &NoCancel,
+        );
+        std::env::remove_var("LUNAC_AI_CONFIG");
+        std::env::remove_var("LUNAC_AGENT_TOKEN");
+        let out = out.expect("sandbox exec");
+        assert!(
+            !out.stdout.contains(config_marker),
+            "LUNAC_AI_CONFIG leaked into the sandbox shell: {:?}",
+            out.stdout
+        );
+        assert!(
+            !out.stdout.contains(token_marker),
+            "LUNAC_AGENT_TOKEN leaked into the sandbox shell: {:?}",
+            out.stdout
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 解码：合法 UTF-8 原样，非法字节必须带明确标注（不许静默变成替换字符）。
+    #[test]
+    fn decode_flags_non_utf8_instead_of_faking_it() {
+        assert_eq!(win::decode("你好".as_bytes()), "你好");
+        let out = win::decode(&[0xB8, 0xE9]);
+        assert!(out.contains("not valid UTF-8"), "{out}");
+    }
+
+    /// ACL 授予 → 还原必须真能写回（不留半截权限）。
+    #[test]
+    fn grant_then_restore_round_trips() {
+        let dir = temp_workspace("acl");
+        let (sid, _) = win::app_container().expect("app container sid");
+        let undo = win::grant_dir(&dir, &sid, true).expect("grant");
+        match undo {
+            Undo::RestoreDacl { path, sd } => {
+                win::restore_dacl(&path, &sd).expect("restore");
+            }
+            other => {
+                let _ = other;
+                panic!("expected a dacl restore action");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

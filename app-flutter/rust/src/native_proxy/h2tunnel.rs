@@ -308,7 +308,18 @@ fn runtime() -> &'static tokio::runtime::Runtime {
             .enable_all()
             .thread_name("lunac-h2")
             .build()
-            .expect("创建 HTTP/2 运行时失败")
+            // 与 `quic::runtime` 同口径：进程级故障也不 panic 穿出去，先落盘再降级成
+            // 单线程 runtime（同步 `block_on` 语义在 current_thread 上完全一样）。
+            .unwrap_or_else(|e| {
+                crate::crash::write("proxy-runtime", &format!("h2 runtime 构建失败：{e}"));
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap_or_else(|e2| {
+                        crate::crash::write("proxy-runtime", &format!("h2 兜底 runtime 也失败：{e2}"));
+                        panic!("h2 runtime 不可用：{e2}");
+                    })
+            })
     })
 }
 
@@ -324,10 +335,24 @@ async fn connect_async(node: &Node, extra: &ExtraTransport) -> Result<H2Stream, 
         .map_err(|e| format!("解析节点 {}:{} 失败：{e}", node.server, node.port))?
         .next()
         .ok_or_else(|| format!("节点 {}:{} 没有可用地址", node.server, node.port))?;
-    let tcp = tokio::time::timeout(DIAL_TIMEOUT, tokio::net::TcpStream::connect(addr))
+    // H2 / gRPC / XHTTP 也必须绕开 TUN：走 `transport::connect_tcp`，它在 TUN 开启时
+    // 会先钉物理网卡再 connect。这里在异步上下文里，所以先拿到阻塞 socket，
+    // 再 `set_nonblocking(true)` + `from_std` 交给 tokio。
+    let tcp = {
+        let (host, port) = (node.server.clone(), node.port);
+        let blocking = tokio::task::spawn_blocking(move || {
+            super::transport::connect_tcp(&host, port, DIAL_TIMEOUT)
+        })
         .await
-        .map_err(|_| format!("连接节点 {addr} 超时（{DIAL_TIMEOUT:?}）"))?
+        .map_err(|e| format!("连接节点 {addr} 的任务被取消：{e}"))?
         .map_err(|e| format!("连接节点 {addr} 失败：{e}"))?;
+        blocking
+            .set_nonblocking(true)
+            .map_err(|e| format!("连接节点 {addr} 后设置非阻塞失败：{e}"))?;
+        let std_stream = blocking;
+        tokio::net::TcpStream::from_std(std_stream)
+            .map_err(|e| format!("连接节点 {addr} 失败：{e}"))?
+    };
     let _ = tcp.set_nodelay(true);
 
     // h2 的 ALPN 必须协商出 `h2`：TLS 配置单独构造（不复用 `transport::wrap_tls`，
@@ -338,6 +363,17 @@ async fn connect_async(node: &Node, extra: &ExtraTransport) -> Result<H2Stream, 
         if node.tls.allow_insecure {
             builder.danger_accept_invalid_certs(true);
             builder.danger_accept_invalid_hostnames(true);
+        }
+        // 节点自带 CA 必须真正生效（P1）：旧实现把 `tls.ca` 读进来却只走系统根，
+        // 自建 CA 签的服务端证书在 h2 / grpc 上必然握手失败。
+        if !node.tls.ca.trim().is_empty() {
+            for cert in super::quic::rustls_pemfile_certs(&node.tls.ca) {
+                builder
+                    .add_root_certificate(
+                        native_tls::Certificate::from_der(cert.as_ref())
+                            .map_err(|e| format!("h2 的节点 CA 无效：{e}"))?,
+                    );
+            }
         }
         let connector = tokio_native_tls::TlsConnector::from(
             builder
@@ -364,8 +400,14 @@ async fn connect_async(node: &Node, extra: &ExtraTransport) -> Result<H2Stream, 
 /// `:authority`：h2 用配置里的 `host`（缺省 = 节点地址），grpc 用节点地址。
 fn authority_for(node: &Node, extra: &ExtraTransport) -> String {
     match extra {
+        // h2 用配置里的 `host`（伪装域名），没配就用节点地址。
         ExtraTransport::H2 { host, .. } if !host.trim().is_empty() => host.trim().to_string(),
-        _ => format!("{}:{}", node.server, node.port),
+        // XHTTP 同理（P1）：`host` 是伪装域名，配了就必须用它，否则 SNI / `:authority`
+        // 与 `Host:` 对不上，被 Cloudflare 一类的边缘直接拒。
+        ExtraTransport::XHttp { host, .. } if !host.trim().is_empty() => host.trim().to_string(),
+        // grpc 也用节点地址；IPv6 **必须带方括号**（P1），否则 `:authority` 变成
+        // `2001:db8::1:443` —— 主机与端口分不开，h2 直接判 `:authority` 非法。
+        _ => super::authority(&node.server, node.port),
     }
 }
 
@@ -642,15 +684,27 @@ fn read_varint(bytes: &[u8]) -> Option<(u64, usize)> {
     None
 }
 
+/// 单条 gRPC 消息正文的上限（16 MiB）。
+///
+/// 消息长度是**对端控的**：`len` 直接来自 4 字节头，`GRPC_HEADER + len` 在 32 位平台
+/// 会溢出、在 64 位平台会让 `raw` 无限攒（永远等不到那一块）—— 两者都是对端一句话
+/// 就能触发的故障（P1）。超上限按协议错误断开。
+const GRPC_MAX_MESSAGE: usize = 16 * 1024 * 1024;
+
 /// 从 `input` 里拆出所有「完整」的 gRPC 消息正文，追加到 `output`；
 /// 不完整的尾巴留在 `input` 里等下一块。返回拆出的条数。
-pub fn grpc_deframe(input: &mut Vec<u8>, output: &mut Vec<u8>) -> usize {
+pub fn grpc_deframe(input: &mut Vec<u8>, output: &mut Vec<u8>) -> Result<usize, String> {
     let mut count = 0;
     loop {
         if input.len() < GRPC_HEADER {
             break;
         }
         let len = u32::from_be_bytes([input[1], input[2], input[3], input[4]]) as usize;
+        if len > GRPC_MAX_MESSAGE {
+            return Err(format!(
+                "gRPC 消息长 {len} 超上限（{GRPC_MAX_MESSAGE}）"
+            ));
+        }
         if input.len() < GRPC_HEADER + len {
             break;
         }
@@ -658,7 +712,7 @@ pub fn grpc_deframe(input: &mut Vec<u8>, output: &mut Vec<u8>) -> usize {
         input.drain(..GRPC_HEADER + len);
         count += 1;
     }
-    count
+    Ok(count)
 }
 
 /// 一条 h2 / grpc 隧道（HTTP/2 流的阻塞外壳）。
@@ -714,8 +768,7 @@ impl H2Stream {
         let response = match resolved {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
+                return Err(io::Error::other(
                     format!("grpc 读响应头失败：{error}"),
                 ))
             }
@@ -727,8 +780,7 @@ impl H2Stream {
             }
         };
         if response.status() != http::StatusCode::OK {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
+            return Err(io::Error::other(
                 format!("grpc 服务端拒绝了请求：HTTP {}", response.status().as_u16()),
             ));
         }
@@ -759,7 +811,7 @@ impl H2Stream {
             let capacity = match polled {
                 Ok(Some(Ok(capacity))) => capacity,
                 Ok(Some(Err(e))) => {
-                    return Err(io::Error::new(io::ErrorKind::Other, e.to_string()))
+                    return Err(io::Error::other(e.to_string()))
                 }
                 Ok(None) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "h2 流已关闭")),
                 Err(_) => {
@@ -773,7 +825,7 @@ impl H2Stream {
             let chunk = data.split_to(take);
             self.send
                 .send_data(chunk, false)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+                .map_err(|e| io::Error::other(e.to_string()))?;
         }
         Ok(())
     }
@@ -785,7 +837,13 @@ impl H2Stream {
         }
         self.ensure_recv()?;
         let timeout = self.read_timeout.get();
-        let recv = self.recv.as_mut().expect("ensure_recv 已填好 recv");
+        let Some(recv) = self.recv.as_mut() else {
+            // `ensure_recv` 刚确认过，真跑不到这里；但接口是 `io::Result`，按错误返回即可，
+            // 不必为一个「不可达」的分支 panic 掉整条透传线程。
+            return Err(io::Error::other(
+                "h2 recv 流未就绪（内部状态异常）",
+            ));
+        };
         let result: Option<Result<Option<Bytes>, h2::Error>> = runtime().block_on(async {
             let next = async {
                 match recv.data().await {
@@ -810,7 +868,7 @@ impl H2Stream {
                 self.finished = true;
                 Ok(None)
             }
-            Some(Err(error)) => Err(io::Error::new(io::ErrorKind::Other, error.to_string())),
+            Some(Err(error)) => Err(io::Error::other(error.to_string())),
         }
     }
 
@@ -819,7 +877,9 @@ impl H2Stream {
         if self.grpc {
             self.raw.extend_from_slice(&chunk);
             let mut bodies = Vec::new();
-            grpc_deframe(&mut self.raw, &mut bodies);
+            // 解帧失败（消息长度离谱 / 超过上限）⇒ 按协议错误断开，而不是继续攒。
+            grpc_deframe(&mut self.raw, &mut bodies)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             let mut offset = 0;
             while offset < bodies.len() {
                 let Some((data, used)) = hunk_decode(&bodies[offset..]) else {
@@ -918,21 +978,29 @@ mod tests {
         let mut input = Vec::new();
         let mut output = Vec::new();
         input.extend_from_slice(&wire[..10]);
-        let first = grpc_deframe(&mut input, &mut output);
+        let first = grpc_deframe(&mut input, &mut output).expect("合法帧必须解得出来");
         assert_eq!(first, 1, "第一帧完整、第二帧不完整");
         assert_eq!(output, b"first");
         input.extend_from_slice(&wire[10..]);
-        let rest = grpc_deframe(&mut input, &mut output);
+        let rest = grpc_deframe(&mut input, &mut output).expect("合法帧必须解得出来");
         assert_eq!(rest, 2);
         assert_eq!(output, b"firstthird");
         assert!(input.is_empty());
+
+        // P1：离谱的消息长度必须报错，而不是让调用方无限攒内存 / 溢出。
+        let mut huge = Vec::new();
+        huge.extend_from_slice(&[0u8, 0, 0, 0, 0]);
+        huge[1..5].copy_from_slice(&(u32::MAX).to_be_bytes());
+        let mut sink = Vec::new();
+        let error = grpc_deframe(&mut huge, &mut sink).expect_err("超上限必须报错");
+        assert!(error.contains("超上限"), "{error}");
     }
 
     #[test]
     fn grpc_deframe_ignores_short_input() {
         let mut input = vec![0u8, 0, 0];
         let mut output = Vec::new();
-        assert_eq!(grpc_deframe(&mut input, &mut output), 0);
+        assert_eq!(grpc_deframe(&mut input, &mut output), Ok(0));
         assert!(output.is_empty());
         assert_eq!(input.len(), 3, "不完整的头必须留着");
     }
@@ -1104,7 +1172,9 @@ mod tests {
                         let _ = body.flow_control().release_capacity(chunk.len());
                         raw.extend_from_slice(&chunk);
                         let mut bodies = Vec::new();
-                        grpc_deframe(&mut raw, &mut bodies);
+                        if grpc_deframe(&mut raw, &mut bodies).is_err() {
+                            break;
+                        }
                         if bodies.is_empty() {
                             continue;
                         }

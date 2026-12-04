@@ -32,7 +32,13 @@ bool shouldAutoApprove({
   if (toolName == 'AskUserQuestion' ||
       toolName == 'ExitPlanMode' ||
       toolName == 'Screenshot' ||
-      toolName == 'RunScript') {
+      toolName == 'RunScript' ||
+      // 「切换工作区」改变的是**后续所有写入**的落点：自动档静默切到
+      // `C:\Windows` 之类的位置再写文件，等于绕开了审批本身（CMD-064）。
+      // `CronCreate` / `TaskEnqueue` 同理 —— 它们把副作用推迟到用户看不见的时刻。
+      toolName == 'SetWorkspace' ||
+      toolName == 'CronCreate' ||
+      toolName == 'TaskEnqueue') {
     return false;
   }
   switch (runMode) {

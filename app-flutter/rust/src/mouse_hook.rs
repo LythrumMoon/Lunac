@@ -58,7 +58,7 @@ fn is_target_event(n_code: i32, w_param: usize, alt_down: bool) -> bool {
 
 /// 把屏幕坐标打包进 `l_param`（x 低 32 位 / y 高 32 位），避免回调里加锁。
 fn pack_point(x: i32, y: i32) -> i64 {
-    (((y as u32 as i64) << 32) | (x as u32 as i64)) as i64
+    ((y as u32 as i64) << 32) | (x as u32 as i64)
 }
 
 /// [pack_point] 的逆运算（按**无符号**还原，负坐标也能原样回来）。
@@ -214,7 +214,7 @@ mod imp {
                 crate::log::info("mouse_hook: WH_MOUSE_LL 已安装（桌宠 Alt+右键 监听开）");
             }
             Ok(Err(e)) => {
-                crate::log::warn(&format!("mouse_hook: 安装失败 {e}"));
+                crate::log::warn(format!("mouse_hook: 安装失败 {e}"));
                 let _ = handle.join();
             }
             Err(_) => {

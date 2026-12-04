@@ -26,15 +26,28 @@ pub struct CatalogItem {
     pub keywords: &'static [&'static str],
 }
 
+/// 设置页的一行：id, icon, zh, en, uri, keywords。
+type SettingRow = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+);
+
+/// 系统动作的一行：id, icon, zh, en, keywords, danger。
+type ActionRow = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+    bool,
+);
+
 /// 设置页：id, icon, zh, en, uri, keywords。
-const SETTINGS: &[(
-    &str,
-    &str,
-    &str,
-    &str,
-    &str,
-    &[&str],
-)] = &[
+const SETTINGS: &[SettingRow] = &[
     (
         "set.display",
         "🖥",
@@ -374,7 +387,7 @@ const SETTINGS: &[(
 ];
 
 /// 系统动作：id, icon, zh, en, keywords, danger。
-const ACTIONS: &[(&str, &str, &str, &str, &[&str], bool)] = &[
+const ACTIONS: &[ActionRow] = &[
     (
         "act.lock",
         "🔐",

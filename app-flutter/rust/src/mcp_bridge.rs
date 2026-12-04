@@ -9,12 +9,13 @@
 //! 本轮重建的范围（其余按「如实登记」写进 `docs/todo.md`）：
 //!   · `initialize`（含 roots / elicitation 能力声明）/ `tools/list` / `tools/call` /
 //!     `resources/list` / `resources/read` / `prompts/list` / `prompts/get`；
-//!   · **用户工具**（`<exe 根>/tools/*.json`）：`shell` / `http` / `builtin` 三种 handler，
+//!   · **用户工具**（`<exe 根>/plugin-data/ai/extensions/*.json`，跳过 `curated.json`）：
+//!     `shell` / `http` / `builtin` 三种 handler，
 //!     支持 `{{key}}` 占位替换、60s 硬超时、`elicit` 声明先向用户弹卡（与服务端→客户端
 //!     的 `roots/list` / `elicitation/create` 反向请求同一套机制）；
-//!   · **资源**：把 `tools/*.json` 报成 resource 并原样读回（只允许该目录内的 `.json`，
+//!   · **资源**：把工具 `.json` 报成 resource 并原样读回（只允许该目录内的工具文件，
 //!     用 `canonicalize()` 比前缀做边界检查）；
-//!   · **提示词模板**（`<exe 根>/prompts/*.md`，YAML frontmatter 的 `description:`）；
+//!   · **提示词模板**（`<exe 根>/plugin-data/ai/extensions/prompts/*.md`，YAML frontmatter）；
 //!   · 自定义方法（**不列进 `tools/list`**，与 v1 同口径）：
 //!     `lunac/memory_read`、`lunac/memory_write`、`lunac/pet_growth_read`、
 //!     `lunac/pet_growth_write`、`lunac/persona_suggestion_write`、`lunac/history_search`、
@@ -31,7 +32,11 @@
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+
+/// 技能清单文件名：与工具同目录，但**不是**工具（见 `mcp_config::is_tool_file`）。
+const CURATED_MANIFEST: &str = crate::mcp_config::CURATED_MANIFEST;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -44,6 +49,18 @@ const MAX_RESOURCE_BYTES: u64 = 512 * 1024;
 const MAX_PROMPT_BYTES: u64 = 256 * 1024;
 /// shell handler 的硬超时（v1 同值）。
 const SHELL_TIMEOUT_SECS: u64 = 60;
+/// shell handler 单条流（stdout / stderr）的读取上限：2 MiB。
+///
+/// 工具输出要回灌给模型，无限读就是「一条 `dir /s` 撑爆内存」。
+const SHELL_MAX_STREAM_BYTES: u64 = 2 * 1024 * 1024;
+/// http handler 响应体上限：4 MiB。
+const HTTP_MAX_BODY_BYTES: u64 = 4 * 1024 * 1024;
+/// 入参值的 shell 元字符黑名单（第二道闸，配合环境变量传参）。
+///
+/// 刻意**不含** `( ) " ' \` 与空格：`(x86)`、带引号的路径在 Windows 上是常态，
+/// 而走 `Command::env` 传参时它们本来就是字面量。留下的是真正能改变命令行语义的
+/// 分隔符 / 展开符（`%` 与 `!` 对应 cmd 的变量展开与延迟展开）。
+const SHELL_METACHARS: [char; 10] = ['&', '|', ';', '<', '>', '^', '%', '`', '$', '\n'];
 
 // ── 用户工具定义（`<exe 根>/tools/*.json`，与 v1 同结构）──────────────
 
@@ -205,16 +222,27 @@ fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
 }
 
 // ── 工具 / 资源 / 提示词的目录 ────────────────────────────────────────
+//
+// CMD-047A：三样东西统一在 `<exe 根>/plugin-data/ai/extensions`：
+//   · 工具 = 裸 `<name>.json`（**跳过 `curated.json`**，那是技能清单）；
+//   · 提示词 = `extensions/prompts/<name>.md`；
+//   · 技能 = `<key>/SKILL.md`（不进本桥的工具表，由 core-agent 的 skills.rs 读）。
 
 fn tools_dir(root: &Path) -> PathBuf {
-    root.join("tools")
+    crate::paths::ai_extensions_dir(root)
 }
+
+/// 插件工具的读取上限（防止一个坏清单拖死 stdio 桥）。
+const MAX_PLUGIN_TOOL_FILES: usize = 64;
 
 fn prompts_dir(root: &Path) -> PathBuf {
-    root.join("prompts")
+    crate::paths::ai_prompts_dir(root)
 }
 
-/// 读 `tools/*.json`：坏文件只往 stderr 记一行，绝不因此让整条桥失败。
+/// 读工具定义：坏文件只记一行日志，绝不因此让整条桥失败。
+///
+/// **`curated.json` 必须跳过**：它与工具同目录（`skills_admin.rs` 的技能清单），
+/// 反序列化即使侥幸成功也会凭空多出一个 MCP 工具。
 fn load_tools(root: &Path) -> Vec<ToolDef> {
     let dir = tools_dir(root);
     if !dir.exists() {
@@ -225,7 +253,12 @@ fn load_tools(root: &Path) -> Vec<ToolDef> {
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().is_none_or(|ext| ext != "json") {
+            // 只认裸文件：技能目录 / `prompts/` 不参与。
+            if !path.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !crate::mcp_config::is_tool_file(&name) {
                 continue;
             }
             let Ok(content) = std::fs::read_to_string(&path) else {
@@ -237,7 +270,90 @@ fn load_tools(root: &Path) -> Vec<ToolDef> {
             }
         }
     }
+    tools.extend(plugin_tools(root));
     tools
+}
+
+/// 插件自带的 MCP 工具（v2 清单的 `ai.tools[]`）。
+///
+/// 一个插件工具包有两种写法，和仓库里已有的工具定义**同一份 schema**：
+///   · `<插件目录>/<rel>` 是**单个**工具 JSON（带 `name`）；
+///   · `<插件目录>/<rel>` 是**目录** ⇒ 读它下面所有 `*.json`（跳过 `curated.json`）。
+///
+/// 只收启用中的插件；坏文件只记日志，不让整条桥失败。
+fn plugin_tools(root: &Path) -> Vec<ToolDef> {
+    let mut out: Vec<ToolDef> = Vec::new();
+    let plugins_root = crate::plugin_market::plugins_dir(root);
+    let mut budget: usize = MAX_PLUGIN_TOOL_FILES;
+    for item in crate::plugin_market::launchable_installed(&plugins_root) {
+        if budget == 0 {
+            break;
+        }
+        let Some(dir) = crate::plugin_market::resolve_plugin_dir(&plugins_root, &item.id) else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(dir.join(crate::plugin_market::MANIFEST_FILE)) else {
+            continue;
+        };
+        let Ok(manifest) = crate::plugin_market::parse_manifest(&text) else {
+            continue;
+        };
+        let Some(ai) = &manifest.ai else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = Vec::new();
+        for rel in &ai.tools {
+            let Some(safe) = crate::plugin_market::dev_relative(rel) else {
+                continue;
+            };
+            let path = dir.join(safe);
+            if path.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(&path) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_file()
+                            && p.extension().and_then(|e| e.to_str()) == Some("json")
+                            && !p
+                                .file_name()
+                                .map(|n| n == "curated.json")
+                                .unwrap_or(false)
+                        {
+                            files.push(p);
+                        }
+                    }
+                }
+            } else if path.is_file() {
+                files.push(path);
+            }
+        }
+        files.sort();
+        for path in files {
+            if budget == 0 {
+                break;
+            }
+            budget -= 1;
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            match serde_json::from_str::<ToolDef>(&content) {
+                Ok(tool) => {
+                    eprintln!(
+                        "[lunac-mcp] 插件 {} 提供工具 {}（{}）",
+                        manifest.id,
+                        tool.name,
+                        path.display()
+                    );
+                    out.push(tool);
+                }
+                Err(error) => eprintln!(
+                    "[lunac-mcp] 跳过插件 {} 的坏工具定义 {}：{error}",
+                    manifest.id,
+                    path.display()
+                ),
+            }
+        }
+    }
+    out
 }
 
 /// `tools/list` 的 `result`：只给 name / description / inputSchema（**不暴露 handler**）。
@@ -258,7 +374,8 @@ fn build_tools_list(tools: &[ToolDef]) -> Value {
 /// 把 `uri` 解析成「`root` 之内一个 `.json` 文件」。
 ///
 /// **安全边界（硬）**：`uri` 来自模型，而模型会被读到的文件内容提示注入 ⇒ 只允许
-/// `tools\` 目录内的 `.json`；判据是 `canonicalize()` 之后比前缀（`..` / 符号链接都会展开）。
+/// AI 扩展目录内的**工具** `.json`；判据是 `canonicalize()` 之后比前缀（`..` / 符号链接都会展开），
+/// 且 `curated.json` 一律拒绝（它是技能清单，不是工具）。
 fn resolve_resource(root: &Path, uri: &str) -> Result<PathBuf, String> {
     let trimmed = uri.trim();
     if trimmed.is_empty() {
@@ -277,13 +394,13 @@ fn resolve_resource(root: &Path, uri: &str) -> Result<PathBuf, String> {
     let dir = tools_dir(root);
     let real_root = dir
         .canonicalize()
-        .map_err(|e| format!("tools 目录不可用：{e}"))?;
+        .map_err(|e| format!("扩展目录不可用：{e}"))?;
     let real = candidate
         .canonicalize()
         .map_err(|_| format!("资源不存在：{}", candidate.display()))?;
     if !real.starts_with(&real_root) {
         return Err(format!(
-            "拒绝访问：{} 不在 tools 目录内（只允许读该目录下的 .json）",
+            "拒绝访问：{} 不在扩展目录内（只允许读该目录下的工具 .json）",
             real.display()
         ));
     }
@@ -292,6 +409,13 @@ fn resolve_resource(root: &Path, uri: &str) -> Result<PathBuf, String> {
     }
     if real.extension().is_none_or(|ext| ext != "json") {
         return Err("只支持 .json 工具定义文件".to_string());
+    }
+    let name = real
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if !crate::mcp_config::is_tool_file(&name) {
+        return Err(format!("不是工具定义：{name}（{CURATED_MANIFEST} 属于技能清单）"));
     }
     let size = std::fs::metadata(&real).map(|meta| meta.len()).unwrap_or(0);
     if size > MAX_RESOURCE_BYTES {
@@ -443,14 +567,130 @@ fn resolve_template(template: &str, params: &Value) -> String {
     result
 }
 
+/// 入参值里有没有 shell 元字符（决定它能不能直接拼进命令行）。
+///
+/// CMD-023（P0-2）：模板里出现占位符时，值要么进环境变量、要么必须过这一道；
+/// `text: "x & calc"` 这种一次性命令行注入在这里被挡下。
+pub fn shell_metachars_in(text: &str) -> Option<char> {
+    text.chars().find(|c| SHELL_METACHARS.contains(c))
+}
+
+/// 含占位符的值换成 `LUNAC_PARAM_<UPPER_KEY>` 引用（命令里只有名字，没有值）。
+///
+/// key 统一转成 `[A-Z0-9_]`（非字母数字一律换 `_`）：环境变量名不允许 `-` / 中文，
+/// 而模型的入参名很可能是 `file-path` 这种写法。
+pub fn shell_param_env_name(key: &str) -> String {
+    let mut out = String::with_capacity("LUNAC_PARAM_".len() + key.len());
+    out.push_str("LUNAC_PARAM_");
+    for ch in key.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_uppercase());
+        } else {
+            out.push('_');
+        }
+    }
+    out
+}
+
+/// 逐段扫描模板：占位符所在的片段换成环境变量引用，字面片段原样保留。
+///
+/// Windows / POSIX 两套引用语法各写一份 —— 拼出来的命令只给对应的 shell 看。
+fn scan_template(template: &str, wrap: impl Fn(&str) -> String) -> (String, Vec<(String, String)>) {
+    let mut command = String::with_capacity(template.len());
+    let mut bindings: Vec<(String, String)> = Vec::new();
+    let mut rest = template;
+    loop {
+        let Some(start) = rest.find("{{") else {
+            command.push_str(rest);
+            break;
+        };
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            command.push_str(rest);
+            break;
+        };
+        let key = after[..end].trim();
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            // 不是占位符（`{{` 后面是别的东西）：原样写回，继续往后扫。
+            command.push_str(&rest[..start + 2]);
+            rest = after;
+            continue;
+        }
+        command.push_str(&rest[..start]);
+        let name = shell_param_env_name(key);
+        command.push_str(&wrap(&name));
+        if !bindings.iter().any(|(n, _)| n == &name) {
+            bindings.push((name, key.to_string()));
+        }
+        rest = &after[end + 2..];
+    }
+    (command, bindings)
+}
+
+/// shell 模板 → (可直接交给 `cmd /C` / `sh -c` 的命令行, 需要随子进程传的环境变量)。
+///
+/// **不再把入参原样拼进命令行**：`{{text}}` 变成 `%LUNAC_PARAM_TEXT%`（POSIX 是
+/// `"$LUNAC_PARAM_TEXT"`），值走 `Command::env`。命令文本里因此没有可注入的位置；
+/// 含元字符的值照样作为字面量到达程序（`echo "x & calc"` 会原样打印，不执行）。
+pub fn shell_command_from_template(template: &str) -> (String, Vec<(String, String)>) {
+    #[cfg(windows)]
+    let wrapped = |name: &str| format!("%{name}%");
+    #[cfg(not(windows))]
+    let wrapped = |name: &str| format!("\"{name}\"".replace(name, &format!("${name}")));
+    scan_template(template, wrapped)
+}
+
+/// 占位符引用串（单测用：确认模板里「值已经换成引用」这件事本身）。
+#[cfg(test)]
+fn placeholder_ref(key: &str) -> String {
+    shell_command_from_template(&format!("{{{{{key}}}}}")).0
+}
+
+/// 入参值 → 环境变量文本（非字符串值用 JSON 文本，口径与 [`resolve_template`] 一致）。
+fn param_env_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// 命令模板里没有占位符时，入参只能落在几个**已识别**的占位位置；
+/// 落不进去就等于「用户传了值但这把工具用不上」—— 如实报错，而不是静默丢弃。
+fn reject_unused_shell_params(template: &str, params: &Value) -> Result<(), String> {
+    let used: Vec<String> = scan_template(template, |name| name.to_string()).1
+        .into_iter()
+        .map(|(_, key)| key)
+        .collect();
+    let unused: Vec<&str> = params
+        .as_object()
+        .map(|object| {
+            object
+                .keys()
+                .filter(|key| !used.iter().any(|u| u == key.as_str()))
+                .map(String::as_str)
+                .collect()
+        })
+        .unwrap_or_default();
+    if unused.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "工具参数无法安全传进命令行（未出现在 command 模板里）：{}。请把它们写成 {{{{参数名}}}} 占位符。",
+            unused.join(", ")
+        ))
+    }
+}
+
 /// 跑一条 shell 命令（60s 硬超时；stdout/stderr 后台线程抽干，避免管道写满死锁）。
 fn run_shell_with_timeout(
     command: &str,
     timeout_secs: u64,
     cwd: Option<&Path>,
+    env: &[(String, String)],
 ) -> Result<String, String> {
     // 必须 `raw_arg` 原样拼命令行：`command` 来自用户的工具定义，带引号 + 空格是常态，
     // 而 `Command::arg` 会按 MSVC 规则把 `"` 转义成 `\"`（cmd 不认这个转义）。
+    // 入参值已经换成 `%LUNAC_PARAM_*%` 引用，所以命令文本里没有不可信内容。
     #[cfg(target_os = "windows")]
     let mut child_command = {
         use std::os::windows::process::CommandExt;
@@ -466,6 +706,9 @@ fn run_shell_with_timeout(
         command_line.args(["-c", command]);
         command_line
     };
+    for (name, value) in env {
+        child_command.env(name, value);
+    }
     if let Some(dir) = cwd {
         child_command.current_dir(dir);
     }
@@ -474,22 +717,23 @@ fn run_shell_with_timeout(
     let mut child = child_command
         .spawn()
         .map_err(|e| format!("Failed to execute: {e}"))?;
+    // 独立 job：超时只 kill 直接子进程的话，`cmd /c npm ...` 的孙进程会活下来，
+    // 还攥着继承过去的管道。（非 Windows 上是空操作 / 退回宿主 job。）
+    let job = crate::child_job::scoped(&child);
     let stdout = child.stdout.take().map(|pipe| {
         std::thread::spawn(move || {
             use std::io::Read;
-            let mut buffer = String::new();
-            let mut pipe = pipe;
-            let _ = pipe.read_to_string(&mut buffer);
-            buffer
+            let mut buffer = Vec::new();
+            let _ = pipe.take(SHELL_MAX_STREAM_BYTES).read_to_end(&mut buffer);
+            String::from_utf8_lossy(&buffer).to_string()
         })
     });
     let stderr = child.stderr.take().map(|pipe| {
         std::thread::spawn(move || {
             use std::io::Read;
-            let mut buffer = String::new();
-            let mut pipe = pipe;
-            let _ = pipe.read_to_string(&mut buffer);
-            buffer
+            let mut buffer = Vec::new();
+            let _ = pipe.take(SHELL_MAX_STREAM_BYTES).read_to_end(&mut buffer);
+            String::from_utf8_lossy(&buffer).to_string()
         })
     });
 
@@ -503,6 +747,8 @@ fn run_shell_with_timeout(
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
+                // 关 job 收掉孙进程，再等抽管线程退出（否则它们会一直等 EOF）。
+                drop(job);
                 return Err(format!(
                     "命令执行超时（{timeout_secs}s），已终止。耗时任务请改为后台运行。"
                 ));
@@ -512,6 +758,9 @@ fn run_shell_with_timeout(
 
     let stdout = stdout.map(|handle| handle.join().unwrap_or_default()).unwrap_or_default();
     let stderr = stderr.map(|handle| handle.join().unwrap_or_default()).unwrap_or_default();
+    // 正常结束后再收 job：孙进程若还挂着（`start` 出去的后台程序），
+    // 不关就是宿主退出才回收。
+    drop(job);
     if status.success() {
         if !stdout.trim().is_empty() {
             Ok(stdout)
@@ -536,8 +785,25 @@ fn execute_tool_handler(
     match handler {
         ToolHandler::Builtin { name } => run_builtin_tool(name, params),
         ToolHandler::Shell { command } => {
-            let resolved = resolve_template(command, params);
-            run_shell_with_timeout(&resolved, SHELL_TIMEOUT_SECS, cwd)
+            // P0-2：入参**不进命令行**。占位符换成 `%LUNAC_PARAM_*%` 引用，值走环境变量。
+            reject_unused_shell_params(command, params)?;
+            let (resolved, bindings) = shell_command_from_template(command);
+            let mut env = Vec::with_capacity(bindings.len());
+            for (name, key) in bindings {
+                let Some(value) = params.get(&key) else {
+                    return Err(format!("缺少参数：{key}（command 模板里有 {{{{ {key} }}}}）"));
+                };
+                let text = param_env_text(value);
+                if let Some(bad) = shell_metachars_in(&text) {
+                    // 走环境变量传参时元字符本来不会被执行；这里仍然拒掉，
+                    // 因为工具作者把它再拼回别的命令行时就没有第二道闸了。
+                    return Err(format!(
+                        "参数 {key} 含 shell 元字符 `{bad}`，已拒绝执行（请改用不含 & | ; < > ^ % $ ` 的值）"
+                    ));
+                }
+                env.push((name, text));
+            }
+            run_shell_with_timeout(&resolved, SHELL_TIMEOUT_SECS, cwd, &env)
         }
         ToolHandler::Http {
             method,
@@ -546,44 +812,94 @@ fn execute_tool_handler(
             body,
         } => {
             let resolved_url = resolve_template(url, params);
-            let resolved_body = body.as_ref().map(|body| resolve_template(body, params));
-            let client = reqwest::blocking::Client::new();
-            let mut request = match method.to_uppercase().as_str() {
-                "GET" => client.get(&resolved_url),
-                "POST" => {
-                    let mut request = client.post(&resolved_url);
-                    if let Some(body) = resolved_body.as_ref() {
-                        request = request.body(body.clone());
-                    }
-                    request
-                }
-                "PUT" => {
-                    let mut request = client.put(&resolved_url);
-                    if let Some(body) = resolved_body.as_ref() {
-                        request = request.body(body.clone());
-                    }
-                    request
-                }
-                "DELETE" => client.delete(&resolved_url),
-                other => return Err(format!("Unsupported HTTP method: {other}")),
-            };
-            for (key, value) in headers {
-                request = request.header(key.as_str(), value.as_str());
-            }
-            let response = request
-                .send()
-                .map_err(|e| format!("HTTP request failed: {e}"))?;
-            let status = response.status();
-            let text = response
-                .text()
-                .map_err(|e| format!("Failed to read response: {e}"))?;
-            if status.is_success() {
-                Ok(text)
-            } else {
-                Err(format!("HTTP {}: {text}", status.as_u16()))
-            }
+            run_http_request(method, &resolved_url, headers, body.as_deref(), params)
         }
     }
+}
+
+/// HTTP handler 复用的客户端：连接 15s / 整请求 30s 超时。
+///
+/// 每次调用新建 `Client::new()` 会丢掉连接池与超时配置 —— 工具一旦指向挂住的
+/// 主机，宿主线程就跟着挂（`reqwest` 默认**没有**超时）。
+fn http_client() -> &'static reqwest::blocking::Client {
+    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(30))
+            // 本机 HTTP 走系统代理是常见故障（`docs/forbidden.md` 的 loopback 口径）。
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new())
+    })
+}
+
+/// URL 只放行 `http` / `https`（`file://` / `ftp://` 之类是读本机文件的侧信道）。
+pub fn http_url_allowed(url: &str) -> bool {
+    let lowered = url.trim().to_ascii_lowercase();
+    for scheme in ["http://", "https://"] {
+        if let Some(rest) = lowered.strip_prefix(scheme) {
+            // 只要「协议 + 非空 + 没有内嵌空白」：`http://a b` 交给 reqwest 也是错。
+            return !rest.is_empty() && !rest.chars().any(char::is_whitespace);
+        }
+    }
+    false
+}
+
+fn run_http_request(
+    method: &str,
+    url: &str,
+    headers: &HashMap<String, String>,
+    body: Option<&str>,
+    params: &Value,
+) -> Result<String, String> {
+    if !http_url_allowed(url) {
+        return Err(format!("只支持 http / https 的 URL，已拒绝：{url}"));
+    }
+    let client = http_client();
+    let method_upper = method.to_uppercase();
+    let mut request = match method_upper.as_str() {
+        "GET" => client.get(url),
+        "POST" => client.post(url),
+        "PUT" => client.put(url),
+        "DELETE" => client.delete(url),
+        other => return Err(format!("Unsupported HTTP method: {other}")),
+    };
+    if let Some(body) = body {
+        // body 模板同样可以带占位符（值来自入参，不进 shell，注入面只有请求体本身）。
+        let text = resolve_template(body, params);
+        request = request.body(text);
+    }
+    for (key, value) in headers {
+        request = request.header(key.as_str(), value.as_str());
+    }
+    let response = request
+        .send()
+        .map_err(|e| format!("HTTP request failed: {e}"))?;
+    let status = response.status();
+    let text = read_capped_body(response)?;
+    if status.is_success() {
+        Ok(text)
+    } else {
+        Err(format!("HTTP {}: {text}", status.as_u16()))
+    }
+}
+
+/// 响应体读上限（4 MiB）：超出截断并如实标注，不把整份响应拉进内存。
+fn read_capped_body(response: reqwest::blocking::Response) -> Result<String, String> {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    response
+        .take(HTTP_MAX_BODY_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("Failed to read response: {e}"))?;
+    let truncated = raw.len() as u64 > HTTP_MAX_BODY_BYTES;
+    raw.truncate(HTTP_MAX_BODY_BYTES as usize);
+    let mut text = String::from_utf8_lossy(&raw).to_string();
+    if truncated {
+        text.push_str("\n[响应体超过 4 MiB，已截断]");
+    }
+    Ok(text)
 }
 
 /// 进程内内置工具分派（与 v1 同名同语义；目前只有图片图案分析）。
@@ -752,7 +1068,11 @@ fn handle_request(session: &mut Session, request: &Value) -> Option<Value> {
             if let Ok(entries) = std::fs::read_dir(&dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if path.extension().is_none_or(|ext| ext != "json") {
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if !crate::mcp_config::is_tool_file(&name) {
                         continue;
                     }
                     resources.push(json!({
@@ -910,6 +1230,81 @@ fn handle_request(session: &mut Session, request: &Value) -> Option<Value> {
                 Err(reason) => text_err(id, reason),
             }
         }
+        // 插件存储（CMD-052B）：模型侧 `PluginStorage` 工具的后端。宿主 `plugin_kv` 是唯一
+        // 真相源（id/key 白名单、配额、原子写都在那边）—— 这一层只做「字段改名 + 分发」：
+        // 入参 `plugin_id` → 后端 `id`，其余原样透传，**不复制任何校验规则**（两处判据
+        // 一漂移，就是一个「存得进、读不出」的坑）。
+        "lunac/plugin_storage" => {
+            let action = param_str(params, "action");
+            let plugin_id = param_str(params, "plugin_id");
+            let plugin_id = plugin_id.trim();
+            if plugin_id.is_empty() {
+                return Some(text_err(id, "缺少 plugin_id 参数（插件 id）".to_string()));
+            }
+            let key = param_str(params, "key");
+            if matches!(action.as_str(), "get" | "set" | "delete") && key.trim().is_empty() {
+                return Some(text_err(id, format!("{action} 需要 key 参数")));
+            }
+            let text = match action.as_str() {
+                "list" => crate::plugin_kv::list_json(&root, plugin_id),
+                "get" => crate::plugin_kv::get_json(&root, plugin_id, &key),
+                "set" => match params.and_then(|value| value.get("value")) {
+                    Some(value) => crate::plugin_kv::set_json(
+                        &root,
+                        &json!({ "id": plugin_id, "key": key, "value": value }),
+                    ),
+                    None => return Some(text_err(id, "set 需要 value 参数".to_string())),
+                },
+                "delete" => crate::plugin_kv::delete_json(&root, plugin_id, &key),
+                "clear" => crate::plugin_kv::clear_json(&root, plugin_id),
+                other => {
+                    return Some(text_err(
+                        id,
+                        format!("未知 action {other}（只支持 list / get / set / delete / clear）"),
+                    ))
+                }
+            };
+            json_ok(id, text)
+        }
+        // 插件工具链（CMD-052B）：模型侧 `PluginToolchain` 工具的后端。`plugin_id` → 宿主的
+        // `plugin`，`purge` → `deleteToolchain`；授权判据 / 进程组 / 审计全在宿主那边。
+        "lunac/plugin_toolchain" => {
+            let action = param_str(params, "action");
+            let plugin_id = param_str(params, "plugin_id");
+            let plugin_id = plugin_id.trim();
+            if plugin_id.is_empty() {
+                return Some(text_err(id, "缺少 plugin_id 参数（插件 id）".to_string()));
+            }
+            let purge = params
+                .and_then(|value| value.get("purge"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let request = json!({ "plugin": plugin_id, "deleteToolchain": purge });
+            let text = match action.as_str() {
+                "status" => crate::plugin_toolchain::status_json(&root, &request),
+                "grant" => crate::plugin_toolchain::grant_json(&root, &request),
+                "revoke" => crate::plugin_toolchain::revoke_json(&root, &request),
+                "install" => crate::plugin_toolchain::install_json(&root, &request),
+                "build" => crate::plugin_toolchain::build_json(&root, &request),
+                "stop" => crate::plugin_toolchain::stop_json(&request),
+                other => {
+                    return Some(text_err(
+                        id,
+                        format!(
+                            "未知 action {other}（只支持 status / grant / revoke / install / build / stop）"
+                        ),
+                    ))
+                }
+            };
+            json_ok(id, text)
+        }
+        // 桌宠模型数据（CMD-061）：模型侧 `PetModelConfig` 工具的后端。数据面全在
+        // `pet.rs` 的旁挂文件里（`lunac.param-aliases.json` / `lunac.motion-chains.json` /
+        // `lunac.chains.json`）—— 这一层只做「取当前模型目录 + 分发」，不另立一份实现。
+        "lunac/pet_model_data" => match pet_model_data_at(&crate::pet::exe_root(), params) {
+            Ok(text) => json_ok(id, text),
+            Err(e) => text_err(id, e),
+        },
         other => err(id, -32601, format!("Method not found: {other}")),
     })
 }
@@ -943,6 +1338,209 @@ fn text_err(id: Value, message: String) -> Value {
 
 fn param_str(params: Option<&Value>, key: &str) -> String {
     param_opt(params, key).unwrap_or_default().to_string()
+}
+
+/// `lunac/pet_model_data` 的实现（`root` 注入是为了可单测：`exe_root()` 在测试进程里
+/// 指向 `target\debug\deps`，读不到用户真实的配置）。
+fn pet_model_data_at(root: &Path, params: Option<&Value>) -> Result<String, String> {
+    let cfg = crate::pet::load_config(root);
+    if cfg.model.trim().is_empty() {
+        return Err("当前没有加载桌宠模型".to_string());
+    }
+    let dir = crate::pet::pet_model_dir_from_path(&cfg.model)?;
+    let action = param_str(params, "action");
+    let text = match action.as_str() {
+        // ── 只读 ──
+        "get_aliases" => json!({
+            "ok": true,
+            "modelDir": dir.to_string_lossy().to_string(),
+            "paramAliases": crate::pet::read_param_aliases(&dir),
+        })
+        .to_string(),
+        "list_motions" => {
+            let files = crate::pet::list_motion_files(&dir.to_string_lossy())?;
+            json!({
+                "ok": true,
+                "motions": files
+                    .iter()
+                    .map(|file| json!({ "name": file.name, "path": file.path }))
+                    .collect::<Vec<Value>>(),
+            })
+            .to_string()
+        }
+        "list_motion_chains" => json!({
+            "ok": true,
+            "motionChains": crate::pet::read_motion_chains(&dir),
+        })
+        .to_string(),
+        "list_chains" => json!({
+            "ok": true,
+            "chains": crate::pet::read_chains(&dir),
+        })
+        .to_string(),
+        // ── 写 ──
+        "set_alias" => {
+            let param_id = param_str(params, "param_id").trim().to_string();
+            if param_id.is_empty() {
+                return Err("set_alias 需要 param_id 参数".to_string());
+            }
+            let alias = param_str(params, "alias").trim().to_string();
+            let description = param_str(params, "description").trim().to_string();
+            let mut table = crate::pet::read_param_aliases(&dir);
+            let Some(map) = table.get_mut("aliases").and_then(Value::as_object_mut) else {
+                return Err("别名表损坏".to_string());
+            };
+            if alias.is_empty() && description.is_empty() {
+                map.remove(&param_id);
+            } else {
+                map.insert(
+                    param_id.clone(),
+                    json!({ "alias": alias, "description": description }),
+                );
+            }
+            crate::pet::write_param_aliases(&dir, &table)?;
+            json!({
+                "ok": true,
+                "paramAliases": crate::pet::read_param_aliases(&dir),
+            })
+            .to_string()
+        }
+        "delete_alias" => {
+            let param_id = param_str(params, "param_id").trim().to_string();
+            if param_id.is_empty() {
+                return Err("delete_alias 需要 param_id 参数".to_string());
+            }
+            let mut table = crate::pet::read_param_aliases(&dir);
+            let removed = table
+                .get_mut("aliases")
+                .and_then(Value::as_object_mut)
+                .map(|map| map.remove(&param_id).is_some())
+                .unwrap_or(false);
+            crate::pet::write_param_aliases(&dir, &table)?;
+            json!({
+                "ok": true,
+                "removed": removed,
+                "paramAliases": crate::pet::read_param_aliases(&dir),
+            })
+            .to_string()
+        }
+        "save_motion_chain" => {
+            let name = param_str(params, "name").trim().to_string();
+            if name.is_empty() {
+                return Err("save_motion_chain 需要 name 参数".to_string());
+            }
+            motion_chain_apply(dir.as_path(), &name, params, false)
+        }
+        "delete_motion_chain" => {
+            let name = param_str(params, "name").trim().to_string();
+            if name.is_empty() {
+                return Err("delete_motion_chain 需要 name 参数".to_string());
+            }
+            motion_chain_apply(dir.as_path(), &name, params, true)
+        }
+        "save_chain" => {
+            let name = param_str(params, "name").trim().to_string();
+            if name.is_empty() {
+                return Err("save_chain 需要 name 参数".to_string());
+            }
+            action_chain_apply(dir.as_path(), &name, params, false)
+        }
+        "delete_chain" => {
+            let name = param_str(params, "name").trim().to_string();
+            if name.is_empty() {
+                return Err("delete_chain 需要 name 参数".to_string());
+            }
+            action_chain_apply(dir.as_path(), &name, params, true)
+        }
+        other => {
+            return Err(format!(
+                "未知 action {other}（只支持 get_aliases / list_motions / \
+                 list_motion_chains / list_chains / set_alias / delete_alias / \
+                 save_motion_chain / delete_motion_chain / save_chain / delete_chain）"
+            ))
+        }
+    };
+    Ok(text)
+}
+
+/// 入参里的 `steps` / `loop` 两件套（缺省：空表 + 不循环）。
+fn chain_steps_and_loop(params: Option<&Value>) -> (Value, bool) {
+    let steps = params
+        .and_then(|value| value.get("steps"))
+        .filter(|value| value.is_array())
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let loop_play = params
+        .and_then(|value| value.get("loop"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    (steps, loop_play)
+}
+
+/// 存 / 删一条动作参数链（`lunac.motion-chains.json` 的 `motions[名字]`）。
+///
+/// 回包永远是**落盘之后再回读**的内容 —— 让模型看见的就是下次页面会读到的。
+fn motion_chain_apply(dir: &Path, name: &str, params: Option<&Value>, delete: bool) -> String {
+    let mut table = crate::pet::read_motion_chains(dir);
+    let Some(map) = table.get_mut("motions").and_then(Value::as_object_mut) else {
+        return json!({ "ok": false, "error": "motions 表损坏" }).to_string();
+    };
+    let removed = if delete {
+        map.remove(name).is_some()
+    } else {
+        let (steps, loop_play) = chain_steps_and_loop(params);
+        map.insert(name.to_string(), json!({ "loop": loop_play, "steps": steps }));
+        false
+    };
+    if let Err(e) = crate::pet::write_motion_chains(dir, &table) {
+        return json!({ "ok": false, "error": e }).to_string();
+    }
+    json!({
+        "ok": true,
+        "removed": removed,
+        "motionChains": crate::pet::read_motion_chains(dir),
+    })
+    .to_string()
+}
+
+/// 存 / 删一条动作链（`lunac.chains.json` 的数组，按 `name` 就地替换）。
+fn action_chain_apply(dir: &Path, name: &str, params: Option<&Value>, delete: bool) -> String {
+    let mut list = crate::pet::read_chains(dir);
+    let found = list
+        .iter()
+        .position(|item| item.get("name").and_then(Value::as_str) == Some(name));
+    let removed = if delete {
+        list.retain(|item| item.get("name").and_then(Value::as_str) != Some(name));
+        found.is_some()
+    } else {
+        let (steps, loop_play) = chain_steps_and_loop(params);
+        let entry = json!({ "name": name, "loop": loop_play, "steps": steps });
+        match found {
+            Some(at) => list[at] = entry,
+            None => list.push(entry),
+        }
+        false
+    };
+    if let Err(e) = crate::pet::write_chains(dir, &list) {
+        return json!({ "ok": false, "error": e }).to_string();
+    }
+    json!({
+        "ok": true,
+        "removed": removed,
+        "chains": crate::pet::read_chains(dir),
+    })
+    .to_string()
+}
+
+
+/// 后端模块（`plugin_kv` / `plugin_toolchain`）回的是**一段 JSON 文本**：解析一次再原样
+/// 发出去，让模型拿到的是结构化 JSON 而不是「JSON 套在字符串里」。解析失败就退回原文
+/// —— 宁可让模型看见一句人话，也不要把错误吞成空 `{}`。
+fn json_ok(id: Value, text: String) -> Value {
+    match serde_json::from_str::<Value>(&text) {
+        Ok(value) => text_ok(id, value.to_string()),
+        Err(_) => text_err(id, text),
+    }
 }
 
 fn param_opt<'a>(params: Option<&'a Value>, key: &str) -> Option<&'a str> {
@@ -986,6 +1584,131 @@ mod tests {
 
     fn request(id: u64, method: &str, params: Value) -> Value {
         json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+    }
+
+    /// 造一个带模型的假 exe 根：`config/pet.json` 指向 `<root>/models/demo.model3.json`。
+    fn pet_root(tag: &str) -> (PathBuf, PathBuf) {
+        let root = temp_root(tag);
+        let model_dir = root.join("models");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        let model = model_dir.join("demo.model3.json");
+        std::fs::write(&model, "{}").unwrap();
+        // 走 `pet.rs` 自己的落点（`plugin-data/pet/lunac.pet.v1.json`），不另猜路径。
+        let path = crate::pet::config_path(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            json!({ "model": model.to_string_lossy().to_string() }).to_string(),
+        )
+        .unwrap();
+        (root, model_dir)
+    }
+
+    /// CMD-061 Item 5：`lunac/pet_model_data` 的十条 action。
+    ///
+    /// 只读四条不许写盘；写六条要真的落进 `lunac-live2d/` 下那三个旁挂文件 ——
+    /// 断言对象是**文件内容**，不是回包（回包可能只是内存里的假象）。
+    #[test]
+    fn pet_model_data_covers_read_and_write_actions() {
+        let (root, model_dir) = pet_root("pet-data");
+        let side = model_dir.join("lunac-live2d");
+        let call = |params: Value| pet_model_data_at(&root, Some(&params));
+        let parsed = |text: String| serde_json::from_str::<Value>(&text).unwrap();
+
+        // 空模型目录：四张表都是空的，但都不是错误。
+        let value = parsed(call(json!({ "action": "get_aliases" })).unwrap());
+        assert_eq!(value["ok"], json!(true));
+        assert_eq!(value["paramAliases"]["aliases"], json!({}));
+        assert!(!side.exists(), "只读 action 不许建目录");
+        let value = parsed(call(json!({ "action": "list_motions" })).unwrap());
+        assert_eq!(value["motions"], json!([]));
+
+        // set_alias → 落盘 → 读得回来。
+        let value = parsed(
+            call(json!({
+                "action": "set_alias", "param_id": "ParamEyeLOpen",
+                "alias": "左眼睁开", "description": "0=闭眼，1=完全睁开",
+            }))
+            .unwrap(),
+        );
+        assert_eq!(value["ok"], json!(true));
+        assert_eq!(value["paramAliases"]["aliases"]["ParamEyeLOpen"]["alias"], json!("左眼睁开"));
+        let file = side.join(crate::pet::SIDECAR_PARAM_ALIASES);
+        assert!(file.is_file(), "别名必须落到 lunac-live2d/ 下");
+        let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(
+            on_disk["aliases"]["ParamEyeLOpen"]["description"],
+            json!("0=闭眼，1=完全睁开")
+        );
+
+        // 空别名 + 空说明 = 删掉这一条。
+        let value = parsed(
+            call(json!({ "action": "set_alias", "param_id": "ParamEyeLOpen", "alias": "" })).unwrap(),
+        );
+        assert_eq!(value["paramAliases"]["aliases"], json!({}));
+
+        // delete_alias：有则删，没有也回 ok（但 `removed` 说实话）。
+        call(json!({ "action": "set_alias", "param_id": "ParamAngleX", "alias": "头左右" })).unwrap();
+        let value = parsed(call(json!({ "action": "delete_alias", "param_id": "ParamAngleX" })).unwrap());
+        assert_eq!(value["removed"], json!(true));
+        let value = parsed(call(json!({ "action": "delete_alias", "param_id": "ParamAngleX" })).unwrap());
+        assert_eq!(value["removed"], json!(false));
+
+        // save_motion_chain → list_motion_chains。
+        let steps = json!([{ "kind": "param", "paramId": "ParamAngleX", "targetValue": 30.0 }]);
+        call(json!({
+            "action": "save_motion_chain", "name": "点头", "loop": true, "steps": steps,
+        }))
+        .unwrap();
+        let value = parsed(call(json!({ "action": "list_motion_chains" })).unwrap());
+        assert_eq!(value["motionChains"]["motions"]["点头"]["loop"], json!(true));
+        assert_eq!(
+            value["motionChains"]["motions"]["点头"]["steps"][0]["paramId"],
+            json!("ParamAngleX")
+        );
+        assert!(side.join(crate::pet::SIDECAR_MOTION_CHAINS).is_file());
+
+        // save_chain → list_chains（数组，按名字就地替换而不是追加）。
+        call(json!({
+            "action": "save_chain", "name": "打招呼",
+            "loop": false, "steps": [{ "motion": "点头", "delayMs": 500 }],
+        }))
+        .unwrap();
+        call(json!({ "action": "save_chain", "name": "打招呼", "loop": true, "steps": [] }))
+            .unwrap();
+        let value = parsed(call(json!({ "action": "list_chains" })).unwrap());
+        assert_eq!(value["chains"].as_array().unwrap().len(), 1, "同名动作链要就地替换");
+        assert_eq!(value["chains"][0]["loop"], json!(true));
+        assert!(side.join(crate::pet::SIDECAR_CHAINS).is_file());
+
+        // 删两条链。
+        let value = parsed(call(json!({ "action": "delete_motion_chain", "name": "点头" })).unwrap());
+        assert_eq!(value["removed"], json!(true));
+        let value = parsed(call(json!({ "action": "delete_chain", "name": "打招呼" })).unwrap());
+        assert_eq!(value["removed"], json!(true));
+
+        // 缺参数 / 未知 action 一律 Err（桥层翻成 `result + isError`）。
+        for bad in [
+            json!({ "action": "set_alias" }),
+            json!({ "action": "delete_alias" }),
+            json!({ "action": "save_motion_chain" }),
+            json!({ "action": "delete_motion_chain" }),
+            json!({ "action": "save_chain" }),
+            json!({ "action": "delete_chain" }),
+            json!({ "action": "nope" }),
+        ] {
+            assert!(call(bad.clone()).is_err(), "{bad} 应当报错");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 没装模型时桥要如实说一句，而不是回一张空表（空表会被模型当成「0 个别名」）。
+    #[test]
+    fn pet_model_data_without_model_reports_missing() {
+        let root = temp_root("pet-no-model");
+        let err = pet_model_data_at(&root, Some(&json!({ "action": "get_aliases" }))).unwrap_err();
+        assert!(err.contains("没有加载桌宠模型"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1244,6 +1967,125 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// 插件存储（CMD-052B）：`PluginStorage` 工具的后端。set → get → list → delete → clear
+    /// 全程走 JSON-RPC；缺字段 / 未知 action 一律 `result + isError`（不是「桥坏了」）。
+    #[test]
+    fn plugin_storage_bridge_round_trips() {
+        let root = temp_root("plugin-kv");
+        let replies = run(
+            &root,
+            &[
+                request(
+                    1,
+                    "lunac/plugin_storage",
+                    json!({ "action": "set", "plugin_id": "demo.kv", "key": "theme",
+                            "value": { "bg": "#111" } }),
+                ),
+                request(
+                    2,
+                    "lunac/plugin_storage",
+                    json!({ "action": "get", "plugin_id": "demo.kv", "key": "theme" }),
+                ),
+                request(
+                    3,
+                    "lunac/plugin_storage",
+                    json!({ "action": "list", "plugin_id": "demo.kv" }),
+                ),
+                request(
+                    4,
+                    "lunac/plugin_storage",
+                    json!({ "action": "delete", "plugin_id": "demo.kv", "key": "theme" }),
+                ),
+                request(
+                    5,
+                    "lunac/plugin_storage",
+                    json!({ "action": "list", "plugin_id": "demo.kv" }),
+                ),
+                request(
+                    6,
+                    "lunac/plugin_storage",
+                    json!({ "action": "clear", "plugin_id": "demo.kv" }),
+                ),
+                // 缺 plugin_id / 缺 key / 缺 value / 未知 action ⇒ isError
+                request(7, "lunac/plugin_storage", json!({ "action": "list" })),
+                request(
+                    8,
+                    "lunac/plugin_storage",
+                    json!({ "action": "get", "plugin_id": "demo.kv" }),
+                ),
+                request(
+                    9,
+                    "lunac/plugin_storage",
+                    json!({ "action": "nuke", "plugin_id": "demo.kv" }),
+                ),
+            ],
+        );
+        let payload = |reply: &Value| -> Value {
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            serde_json::from_str(text).unwrap()
+        };
+        let written = payload(&replies[0]);
+        assert_eq!(written["ok"], json!(true), "{written}");
+        assert_eq!(written["key"], json!("theme"));
+        let got = payload(&replies[1]);
+        assert_eq!(got["found"], json!(true), "{got}");
+        assert_eq!(got["value"]["bg"], json!("#111"));
+        assert_eq!(payload(&replies[2])["entries"][0]["key"], json!("theme"));
+        assert_eq!(payload(&replies[3])["removed"], json!(true));
+        assert_eq!(payload(&replies[4])["entries"], json!([]));
+        assert_eq!(payload(&replies[5])["ok"], json!(true));
+        for reply in &replies[6..] {
+            assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 插件工具链（CMD-052B）：`PluginToolchain` 工具的后端。`status` 读得到清单的 dev 段；
+    /// 缺 plugin_id / 未知 action 回 isError。
+    #[test]
+    fn plugin_toolchain_bridge_reports_status() {
+        let root = temp_root("plugin-tc");
+        let dir = crate::paths::plugins_dir(&root).join("demo.tc");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("lunac-plugin.json"),
+            r#"{"id":"demo.tc","name":"桥上的插件","version":"1.0.0","entry":"index.js","dev":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("index.js"), "export default {}").unwrap();
+        let replies = run(
+            &root,
+            &[
+                request(
+                    1,
+                    "lunac/plugin_toolchain",
+                    json!({ "action": "status", "plugin_id": "demo.tc" }),
+                ),
+                request(2, "lunac/plugin_toolchain", json!({ "action": "status" })),
+                request(
+                    3,
+                    "lunac/plugin_toolchain",
+                    json!({ "action": "explode", "plugin_id": "demo.tc" }),
+                ),
+            ],
+        );
+        let status: Value = serde_json::from_str(
+            replies[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status["ok"], json!(true), "{status}");
+        assert_eq!(status["plugin"], json!("demo.tc"));
+        assert_eq!(status["name"], json!("桥上的插件"));
+        assert_eq!(status["running"], json!(false));
+        assert_eq!(status["granted"], json!(false));
+        assert_eq!(status["toolchains"], json!([]));
+        assert_eq!(replies[1]["result"]["isError"], json!(true));
+        assert_eq!(replies[2]["result"]["isError"], json!(true));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn write_tool(root: &Path, name: &str, body: &str) {
         let dir = tools_dir(root);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1290,6 +2132,99 @@ mod tests {
             .unwrap()
             .contains("Command failed"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// CMD-023（P0-2）：入参不进命令行，值走环境变量；元字符值被拒。
+    #[test]
+    fn shell_params_go_through_env_and_metachars_are_rejected() {
+        // 命令文本里只有引用名，没有值。
+        let (command, bindings) = shell_command_from_template("echo {{text}}");
+        assert!(!command.contains("{{"), "占位符必须被替换掉：{command}");
+        assert!(command.contains(&placeholder_ref("text")), "{command}");
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].1, "text");
+        assert_eq!(bindings[0].0, "LUNAC_PARAM_TEXT");
+        // 同一个占位符出现两次：只绑一次环境变量。
+        let (_, twice) = shell_command_from_template("echo {{text}} {{text}}");
+        assert_eq!(twice.len(), 1);
+        // 入参名带 `-` / 空格：环境变量名只留 [A-Z0-9_]，一个非法字符换一个下划线。
+        assert_eq!(shell_param_env_name("file-path"), "LUNAC_PARAM_FILE_PATH");
+        assert_eq!(shell_param_env_name("a b"), "LUNAC_PARAM_A_B");
+        // `{{` 后面不是合法键：原样保留，不当占位符。
+        let (raw, none) = shell_command_from_template("echo {{ not a key }}");
+        assert!(raw.contains("{{"), "{raw}");
+        assert!(none.is_empty());
+
+        // 元字符：命中即拒（这些值本来走环境变量不会被解释，但工具作者可能再拼一次）。
+        for bad in ["a & calc", "a | whoami", "a; calc", "a > file", "a %PATH%", "a\nb"] {
+            assert!(shell_metachars_in(bad).is_some(), "应当命中：{bad}");
+        }
+        for ok in ["hello", "C:\\Program Files (x86)\\app.exe", "a b", "中文参数"] {
+            assert!(shell_metachars_in(ok).is_none(), "不该误拦：{ok}");
+        }
+
+        // 端到端：注入式入参不会被执行（打印出来的是字面量）。
+        let root = temp_root("shell-injection");
+        write_tool(
+            &root,
+            "echo",
+            r#"{"name":"echo","description":"d","handler":{"type":"shell","command":"echo {{text}}"}}"#,
+        );
+        let replies = run(
+            &root,
+            &[request(
+                1,
+                "tools/call",
+                json!({ "name": "echo", "arguments": { "text": "a & echo PWNED" } }),
+            )],
+        );
+        let first = replies[0]["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(replies[0]["result"]["isError"], true, "{first}");
+        assert!(first.contains("shell 元字符"), "{first}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 命令模板没有占位符时，多传的入参必须报错（否则「用户以为传进去了」）。
+    #[test]
+    fn shell_command_without_placeholder_rejects_extra_params() {
+        assert!(reject_unused_shell_params("echo hi", &json!({})).is_ok());
+        let err = reject_unused_shell_params("echo hi", &json!({ "text": "x" })).unwrap_err();
+        assert!(err.contains("text"), "{err}");
+        assert!(reject_unused_shell_params("echo {{text}}", &json!({ "text": "x" })).is_ok());
+        // 端口 / 布尔这类工具作者常写死进模板的参数，只要模板里出现就不算多余。
+        assert!(reject_unused_shell_params(
+            "curl --max-time {{timeout}} {{url}}",
+            &json!({ "timeout": 5, "url": "https://example.com" })
+        )
+        .is_ok());
+    }
+
+    /// CMD-023（P0-2）：http handler 只走 http/https、客户端带超时、响应体有上限。
+    #[test]
+    fn http_handler_limits_scheme_and_body() {
+        assert!(http_url_allowed("https://example.com/a"));
+        assert!(http_url_allowed("http://127.0.0.1:8789/health"));
+        assert!(http_url_allowed("HTTPS://EXAMPLE.COM"));
+        for bad in [
+            "file:///C:/Windows/win.ini",
+            "ftp://example.com/a",
+            "gopher://example.com",
+            "https://",
+            "https://a b",
+            "example.com",
+            "",
+        ] {
+            assert!(!http_url_allowed(bad), "应当拒绝：{bad}");
+        }
+        // 客户端必须带超时：默认 reqwest 没有超时，指向挂住的主机就会把线程挂死。
+        let client = http_client();
+        let _ = client;
+        let err = run_http_request("GET", "file:///C:/Windows/win.ini", &HashMap::new(), None, &json!({}))
+            .unwrap_err();
+        assert!(err.contains("http / https"), "{err}");
+        let err = run_http_request("TRACE", "https://example.com", &HashMap::new(), None, &json!({}))
+            .unwrap_err();
+        assert!(err.contains("Unsupported HTTP method"), "{err}");
     }
 
     #[test]

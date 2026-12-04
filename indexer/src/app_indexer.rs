@@ -2,17 +2,22 @@
 //
 // Scans Start Menu (and the custom app registry) for launchable entries.
 //
-// 应用列表的存储（2026-09 修订）：**落盘文件是唯一真相**
+// 应用列表的存储：**落盘文件是唯一真相**
 //   <exe 根>\temp\app-index-cache.json
-// 搜索路径只读这个文件 —— 不做目录扫描、不写盘、也不持有任何进程内状态，
+// 搜索路径只读「文件对应的内存副本」（见 `CACHE`）—— 不做目录扫描、不写盘，
 // 所以任何动作（窗口唤出/隐藏、切进插件、增删自定义启动项）都不会让搜索卡住。
-// 全量扫描只发生在「后台刷新」路径上，扫完原子写回文件。
+// 全量扫描只发生在「后台刷新」路径上，扫完原子写回文件（并同步内存副本）。
+//
+// 2026-11 修订（P1-14）：每次击键都要走 `search_apps` → `apps()`，旧实现每次都
+// `read_to_string` + `serde_json::from_str` 整个列表文件。现在磁盘只读一次，
+// 之后命中 `CACHE`；写盘（`write_cache`）是唯一的失效点。
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::RwLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// 落盘文件版本号；结构不兼容时直接丢弃（等后台重扫重建）。
@@ -23,15 +28,13 @@ const REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(30);
 /// 后台重建进行中标记，避免并发重复扫描 / 同时写同一个文件。
 static REFRESHING: AtomicBool = AtomicBool::new(false);
 
-/// 列表文件：<exe 根>\temp\app-index-cache.json（纯缓存，可随时重建，随卸载一并清除）。
+/// 列表文件：<exe 根>\cache\index\app-index-cache.json（纯缓存，可随时重建，随卸载一并清除）。
 fn scan_cache_path() -> PathBuf {
-    crate::storage::lunac_root_dir()
-        .join("temp")
-        .join("app-index-cache.json")
+    crate::storage::index_cache_dir().join("app-index-cache.json")
 }
 
 /// 落盘结构。`saved_ms` 只用来判断「结果有多旧、该不该后台重扫」。
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct PersistedScanCache {
     version: u32,
     saved_ms: u64,
@@ -55,10 +58,48 @@ fn read_cache() -> Option<PersistedScanCache> {
     Some(payload)
 }
 
+/// 进程内列表副本（P1-14）。
+///
+/// `None` = 还没有从磁盘读过；一旦读到有效文件就常驻，直到 `write_cache` 换掉它。
+/// 每次击键的 `search_apps` 因此只付一次 `Vec<AppEntry>` 克隆，不再付
+/// 「读文件 + 反序列化」一整轮 IO。
+static CACHE: RwLock<Option<PersistedScanCache>> = RwLock::new(None);
+
+/// 拿内存副本（没有就回落到磁盘一次，并把它填进缓冲）。
+fn cached() -> Option<PersistedScanCache> {
+    if let Ok(guard) = CACHE.read() {
+        if let Some(payload) = guard.as_ref() {
+            return Some(payload.clone());
+        }
+    }
+    let payload = read_cache()?;
+    if let Ok(mut guard) = CACHE.write() {
+        *guard = Some(payload.clone());
+    }
+    Some(payload)
+}
+
+/// 把新内容写进内存副本（`write_cache` 成功落盘后调用）。
+fn store_cache(apps: Vec<AppEntry>) {
+    let payload = PersistedScanCache {
+        version: SCAN_CACHE_VERSION,
+        saved_ms: now_ms(),
+        apps,
+    };
+    if let Ok(mut guard) = CACHE.write() {
+        *guard = Some(payload);
+    }
+}
+
 /// 当前应用列表 —— 搜索与列表命令的**唯一入口**。
-/// **永不阻塞**：只读文件，不扫描、不写盘、无进程内状态可失效。
+/// **永不阻塞**：正常情况下只读内存副本，只有进程内第一次调用会碰一次文件。
 pub fn apps() -> Vec<AppEntry> {
-    read_cache().map(|p| p.apps).unwrap_or_default()
+    cached().map(|p| p.apps).unwrap_or_default()
+}
+
+/// 列表新鲜度（内存副本优先，没有再问磁盘）。
+fn saved_ms() -> Option<u64> {
+    cached().map(|p| p.saved_ms)
 }
 
 /// 原子写：先写同目录临时文件再 rename 覆盖。
@@ -82,14 +123,27 @@ fn write_cache(apps: &[AppEntry]) {
     if fs::write(&tmp, json).is_err() {
         return;
     }
-    let _ = fs::rename(&tmp, &path);
+    if fs::rename(&tmp, &path).is_ok() {
+        // 落盘成功 → 内存副本换成新内容（搜索立刻看到，且不必回读文件）。
+        store_cache(apps.to_vec());
+    }
+}
+
+/// `REFRESHING` 的复位守卫：**任何**飞出后台扫描的 panic / 提前 return
+/// 都会在 Drop 里把标记清掉，不会留下「永远显示刷新中、再也不重扫」的假状态。
+struct RefreshingGuard;
+
+impl Drop for RefreshingGuard {
+    fn drop(&mut self) {
+        REFRESHING.store(false, Ordering::SeqCst);
+    }
 }
 
 /// 扫描结果比 `REFRESH_MIN_INTERVAL` 更旧（或压根没有文件）才后台重扫。
 /// 供启动与 Alt+Space 唤出路径调用，自身不阻塞。
 pub fn refresh_if_stale() {
-    let fresh = read_cache()
-        .map(|p| now_ms().saturating_sub(p.saved_ms) < REFRESH_MIN_INTERVAL.as_millis() as u64)
+    let fresh = saved_ms()
+        .map(|saved| now_ms().saturating_sub(saved) < REFRESH_MIN_INTERVAL.as_millis() as u64)
         .unwrap_or(false);
     if !fresh {
         refresh_in_background();
@@ -104,13 +158,20 @@ pub fn refresh_in_background() {
     {
         return;
     }
-    std::thread::spawn(|| {
-        // 启动扫盘降级（2026-10-09）：本线程切进 Windows 后台模式（CPU + I/O 优先级同时
-        // 下调），扫盘给游戏 / 前台应用让路。搜索路径不受影响 —— 它只读缓存文件。
-        crate::win_proc::enter_background_mode();
-        write_cache(&scan_all_uncached());
+    let spawned = std::thread::Builder::new()
+        .name("app-index-refresh".into())
+        .spawn(|| {
+            // 线上前先建守卫：扫描里 panic 也会复位 REFRESHING。
+            let _guard = RefreshingGuard;
+            // 启动扫盘降级（2026-10-09）：本线程切进 Windows 后台模式（CPU + I/O 优先级同时
+            // 下调），扫盘给游戏 / 前台应用让路。搜索路径不受影响 —— 它只读缓存。
+            crate::win_proc::enter_background_mode();
+            write_cache(&scan_all_uncached());
+        });
+    if spawned.is_err() {
+        // 线程没起来：标记必须现在就还回去，否则后续刷新永远被挡。
         REFRESHING.store(false, Ordering::SeqCst);
-    });
+    }
 }
 
 /// Check if a string contains any Chinese character
@@ -155,8 +216,8 @@ pub struct AppRegistry {
 // ── Registry path ─────────────────────────────────────────────────
 //
 // 自定义启动项属**业务数据**（不是缓存，丢了就是用户资产丢失），存
-// <exe 根>\ModuleData\custom\app_registry.json —— 与 storage.rs 的
-// history/memo 同一根，随卸载一并清除；旧版本曾放在 exe 同目录，首读自动迁移。
+// <exe 根>\runtime\launcher\app_registry.json（CMD-047A 六桶的 runtime 桶）。
+// 旧版曾放 <exe 根>\ModuleData\custom\ 与 exe 同目录，首读自动迁移。
 
 fn exe_dir() -> PathBuf {
     std::env::current_exe()
@@ -166,15 +227,15 @@ fn exe_dir() -> PathBuf {
 }
 
 fn registry_path() -> PathBuf {
-    crate::storage::module_data_dir()
-        .join("custom")
-        .join("app_registry.json")
+    crate::storage::app_registry_path()
 }
 
-/// 旧路径（exe 同目录，release 安装目录内/开发 target 目录内）。
+/// 旧路径（`ModuleData\custom\` 与 exe 同目录），按优先级排列。
 /// 只用于一次性迁移读取，不再写入。
-fn legacy_registry_path() -> PathBuf {
-    exe_dir().join("app_registry.json")
+fn legacy_registry_paths() -> Vec<PathBuf> {
+    let mut paths = crate::storage::legacy_registry_paths();
+    paths.push(exe_dir().join("app_registry.json"));
+    paths
 }
 
 // ── Registry I/O ──────────────────────────────────────────────────
@@ -187,9 +248,11 @@ pub fn load_registry() -> AppRegistry {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
     }
-    // 迁移：旧版 exe 同目录的 app_registry.json → ModuleData\custom\
-    let legacy = legacy_registry_path();
-    if legacy.exists() {
+    // 迁移：旧的 app_registry.json → runtime\launcher\app_registry.json
+    for legacy in legacy_registry_paths() {
+        if !legacy.exists() {
+            continue;
+        }
         if let Ok(json) = fs::read_to_string(&legacy) {
             if let Ok(reg) = serde_json::from_str::<AppRegistry>(&json) {
                 let _ = fs::create_dir_all(path.parent().expect("registry dir"));
@@ -204,8 +267,17 @@ pub fn load_registry() -> AppRegistry {
 fn save_registry(reg: &AppRegistry) {
     let path = registry_path();
     if let (Some(dir), Ok(json)) = (path.parent(), serde_json::to_string_pretty(reg)) {
-        let _ = fs::create_dir_all(dir);
-        let _ = fs::write(path, json);
+        if fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        // 原子写（P1-22）：直接 `fs::write` 在截断瞬间被读到就是「注册表空了」，
+        // 表现成用户的启动项凭空消失。临时文件 + rename 保证读方要么看到旧内容、
+        // 要么看到新内容。
+        let tmp = dir.join("app_registry.json.tmp");
+        if fs::write(&tmp, json).is_err() {
+            return;
+        }
+        let _ = fs::rename(&tmp, path);
     }
 }
 
@@ -362,7 +434,10 @@ fn source_priority(source: &str) -> u8 {
 /// Only returns executables (.exe, .lnk) — no folders.
 /// Custom apps are exceptions (user explicitly added them).
 ///
-/// 只读列表文件（`apps()`）—— 每次击键调用也不会扫描目录、不会写盘。
+/// 只读内存副本（`apps()`）—— 每次击键调用也不会扫描目录、不会写盘、不碰文件系统。
+/// 过滤条件里**不再有 `Path::is_dir()`**（P1-14）：那是每次击键、每个候选项一次
+/// 同步磁盘探测，几百个条目就是几百次 syscall；`walk_lnk` 只收 `.lnk`，
+/// `custom_apps()` 只收注册表里仍然存在的路径，列表本身已经不含目录。
 pub fn search_apps(query: &str, limit: usize) -> Vec<AppEntry> {
     if query.trim().is_empty() {
         return Vec::new();
@@ -373,14 +448,8 @@ pub fn search_apps(query: &str, limit: usize) -> Vec<AppEntry> {
     let mut scored: Vec<(AppEntry, i32)> = all
         .into_iter()
         .filter(|app| {
-            // All system apps are .lnk from Start Menu — no folder filtering needed
-            // Custom apps can be anything (user's choice)
-            if app.source == "custom" {
-                return true;
-            }
-            // Start Menu .lnk files must exist and be a file
-            let p = Path::new(&app.path);
-            !p.is_dir() && app.path.to_lowercase().ends_with(".lnk")
+            // Custom apps can be anything (user's choice)；系统项只可能是 Start Menu 的 .lnk。
+            app.source == "custom" || app.path.to_lowercase().ends_with(".lnk")
         })
         .map(|app| {
             let name = app.name.to_lowercase();
@@ -444,7 +513,7 @@ pub fn search_apps(query: &str, limit: usize) -> Vec<AppEntry> {
         .filter(|(_, s)| *s > 0)
         .collect();
 
-    scored.sort_by(|a, b| b.1.cmp(&a.1));
+    scored.sort_by_key(|(_, s)| std::cmp::Reverse(*s));
     scored.truncate(limit);
     scored.into_iter().map(|(app, _)| app).collect()
 }
@@ -648,5 +717,66 @@ mod tests {
             .iter()
             .any(|a| a.name == "WeChat" && a.source == "start_menu"));
         assert!(merged.iter().any(|a| a.name == "MyTool"));
+    }
+
+    /// P1-14：写入后搜索直接命中**内存副本**，把文件删掉也还能读到 —— 证明击键路径
+    /// 没有回读 `app-index-cache.json`。
+    #[test]
+    fn memory_cache_serves_search_after_the_file_is_gone() {
+        let _g = lock_files();
+        let mut list = apps();
+        list.push(mk("LunacMemCached", "custom"));
+        write_cache(&list);
+        assert!(apps().iter().any(|a| a.name == "LunacMemCached"));
+
+        // 文件删掉：若仍能读到，来源只可能是内存副本。
+        let _ = fs::remove_file(scan_cache_path());
+        assert!(
+            apps().iter().any(|a| a.name == "LunacMemCached"),
+            "内存副本没生效：搜索又回去读文件了"
+        );
+        assert!(
+            search_apps("lunacmem", 5)
+                .iter()
+                .any(|a| a.name == "LunacMemCached"),
+            "搜索路径必须走内存副本"
+        );
+
+        // 收尾：清掉测试条目，并把内存副本与磁盘重新对齐。
+        let cleaned: Vec<AppEntry> = apps()
+            .into_iter()
+            .filter(|a| a.name != "LunacMemCached")
+            .collect();
+        write_cache(&cleaned);
+        assert!(!apps().iter().any(|a| a.name == "LunacMemCached"));
+    }
+
+    /// P1-22：`RefreshingGuard` 在任何退出路径（含 panic）都要把 REFRESHING 复位。
+    #[test]
+    fn refreshing_guard_clears_the_flag_even_on_panic() {
+        // 先把标记置成「扫描中」，模拟后台线程已占位。
+        assert!(
+            REFRESHING
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok(),
+            "测试开始时 REFRESHING 应为 false"
+        );
+        let panicked = std::panic::catch_unwind(|| {
+            let _guard = RefreshingGuard;
+            assert!(REFRESHING.load(Ordering::SeqCst), "守卫建立时标记应仍为 true");
+            panic!("模拟后台扫描里 panic");
+        });
+        assert!(panicked.is_err());
+        assert!(
+            !REFRESHING.load(Ordering::SeqCst),
+            "panic 后 REFRESHING 必须被 Drop 复位，否则以后永远不重扫"
+        );
+
+        // 正常路径同样要复位。
+        {
+            REFRESHING.store(true, Ordering::SeqCst);
+            let _guard = RefreshingGuard;
+        }
+        assert!(!REFRESHING.load(Ordering::SeqCst));
     }
 }

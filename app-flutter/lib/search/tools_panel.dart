@@ -1,19 +1,22 @@
 // 工具编辑器面板（v1 `tool-editor` 插件的原生等价物）。
 //
 // 版式对齐 v1 `app/src/plugins/builtin/tool-editor.ts`：
-//   列表：顶行「已加载 N 个工具」+ 右侧「+ 新建工具」；每条是「🔧 / 名称 + 有效徽标 /
+//   列表：顶行「已加载 N 个工具」+ 右侧「+ 新建工具」；每条是「图标 / 名称 + 有效徽标 /
 //        描述」一行，右侧「编辑 / 删除」（删除为两段式确认，与 v1 同）；
 //   编辑器：标题「新建工具」或「编辑: <文件名>」+ 右侧「返回」→ JSON 文本区（等宽字体）→
 //         错误行 → 右下「保存 / 取消」。
-// 数据走 Rust：`<exe 根>/tools/*.json`，一份文件 = 一个工具定义（v1 同形）。
+// 数据走 Rust：`<exe 根>/plugin-data/ai/extensions/*.json`（与 AI 技能同一目录），
+// 一份文件 = 一个工具定义（v1 同形）。
 import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../platform/host_log.dart';
 import '../platform/mcp_config.dart';
 import '../theme.dart';
+import '../widgets/lunac_controls.dart';
 
 /// v1 `TOOL_TEMPLATE`：新建工具时预填的 JSON。
 const String _toolTemplate = '''{
@@ -138,9 +141,11 @@ class _ToolsPanelState extends State<ToolsPanel> {
     try {
       parsed = jsonDecode(content);
     } catch (e) {
+      // `forbidden.md` §59：异常原文进日志，界面只给一句人话。
+      hostLogWarn('[tools-panel] tool json decode failed: $e');
       setState(() {
         _messageError = true;
-        _message = '无效的 JSON: $e';
+        _message = '这个 JSON 解析不了：请检查括号、引号与逗号是否成对';
       });
       return;
     }
@@ -272,23 +277,11 @@ class _ToolsPanelState extends State<ToolsPanel> {
                 ),
               ),
               const Spacer(),
-              SizedBox(
-                height: 26,
-                child: TextButton(
-                  onPressed: _startNew,
-                  style: TextButton.styleFrom(
-                    foregroundColor: LunacColors.text,
-                    backgroundColor: LunacColors.surfaceHover,
-                    side: BorderSide(color: LunacColors.divider),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(5),
-                    ),
-                    padding: const EdgeInsets.symmetric(horizontal: 10),
-                    minimumSize: Size.zero,
-                    visualDensity: VisualDensity.compact,
-                  ),
-                  child: const Text('+ 新建工具', style: TextStyle(fontSize: 11)),
-                ),
+              LunacButton(
+                label: '+ 新建工具',
+                tone: LunacButtonTone.secondary,
+                compact: true,
+                onPressed: _startNew,
               ),
             ],
           ),
@@ -345,7 +338,8 @@ class _ToolsPanelState extends State<ToolsPanel> {
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         child: Row(
           children: [
-            const Text('🔧', style: TextStyle(fontSize: 14)),
+            // `forbidden.md` §12：图标一律用 `Icons`，不写 emoji。
+            Icon(Icons.build_outlined, size: 14, color: LunacColors.accent),
             const SizedBox(width: 8),
             Expanded(
               child: Column(
@@ -427,29 +421,21 @@ class _ToolsPanelState extends State<ToolsPanel> {
           ),
           const SizedBox(height: 8),
           Expanded(
-            child: Container(
-              decoration: BoxDecoration(
-                color: LunacColors.background,
-                border: Border.all(color: LunacColors.border),
-                borderRadius: BorderRadius.circular(6),
+            child: TextField(
+              controller: _editorText,
+              maxLines: null,
+              expands: true,
+              textAlignVertical: TextAlignVertical.top,
+              style: TextStyle(
+                color: LunacColors.text,
+                fontSize: 12,
+                height: 1.5,
+                fontFamily: 'Consolas',
               ),
-              child: TextField(
-                controller: _editorText,
-                maxLines: null,
-                expands: true,
-                textAlignVertical: TextAlignVertical.top,
-                style: TextStyle(
-                  color: LunacColors.text,
-                  fontSize: 12,
-                  height: 1.5,
-                  fontFamily: 'Consolas',
-                ),
-                cursorColor: LunacColors.accent,
-                decoration: const InputDecoration(
-                  isCollapsed: true,
-                  border: InputBorder.none,
-                  contentPadding: EdgeInsets.all(10),
-                ),
+              cursorColor: LunacColors.accent,
+              decoration: lunacInputDecoration(
+                fillColor: LunacColors.background,
+                contentPadding: const EdgeInsets.all(10),
               ),
             ),
           ),
@@ -494,6 +480,12 @@ class _ToolsPanelState extends State<ToolsPanel> {
     );
   }
 
+  /// 行内小按钮：统一走 [LunacButton]（6px 硬角 + 1px 发丝描边）。
+  ///
+  /// 文案、回调与两段式删除的「上膛」语义都保持不变；只是把原来手写的
+  /// `TextButton` 样式（含写死的 `Colors.white`）换成共享基元。
+  /// `filled`（删除已上膛）与 `danger` 在基元里同属 danger 档：红字 + 低透明红底，
+  /// 不再需要「实心红 + 白字」那种与主题脱钩的画法。
   Widget _smallButton(
     String label, {
     required VoidCallback onPressed,
@@ -501,44 +493,15 @@ class _ToolsPanelState extends State<ToolsPanel> {
     bool danger = false,
     bool filled = false,
   }) {
-    return SizedBox(
-      height: 26,
-      child: TextButton(
-        onPressed: onPressed,
-        style: TextButton.styleFrom(
-          foregroundColor: filled
-              ? Colors.white
-              : danger
-                  ? LunacColors.danger
-                  : highlight
-                      ? LunacColors.text
-                      : LunacColors.textDim,
-          backgroundColor: filled
-              ? LunacColors.danger
-              : highlight
-                  ? LunacColors.surfaceHover
-                  : LunacColors.background,
-          side: BorderSide(
-            color: filled
-                ? LunacColors.danger
-                : highlight
-                    ? LunacColors.divider
-                    : LunacColors.border,
-          ),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(4),
-          ),
-          padding: const EdgeInsets.symmetric(horizontal: 9),
-          minimumSize: Size.zero,
-          visualDensity: VisualDensity.compact,
-        ),
-        child: Text(
-          label,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: const TextStyle(fontSize: 10.5),
-        ),
-      ),
+    return LunacButton(
+      label: label,
+      tone: (danger || filled)
+          ? LunacButtonTone.danger
+          : highlight
+          ? LunacButtonTone.primary
+          : LunacButtonTone.secondary,
+      compact: true,
+      onPressed: onPressed,
     );
   }
 }

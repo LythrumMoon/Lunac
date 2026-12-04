@@ -618,6 +618,11 @@ void applySavedTheme() {
 
 Timer? _appearanceWatch;
 
+/// [stopAppearanceWatch] 停下的那份参数：`resumeAppearanceWatch` 靠它原样续跑
+/// （插件窗池化期间暂停时，不能把单测注入的 signature / onChanged 换掉）。
+({Duration interval, String Function()? signature, void Function()? onChanged})?
+_appearanceWatchArgs;
+
 /// 外观配置的「指纹」：任何一个会影响界面的字段变了都要重新应用。
 ///
 /// 用字符串比较而不是手写相等判断 —— 字段以后再加一个，这里只需补一项。
@@ -658,6 +663,7 @@ void startAppearanceWatch({
   void Function()? onChanged,
 }) {
   _appearanceWatch?.cancel();
+  _appearanceWatchArgs = (interval: interval, signature: signature, onChanged: onChanged);
   final read = signature ?? _appearanceSignature;
   final apply = onChanged ?? applySavedTheme;
   var last = read();
@@ -675,4 +681,29 @@ void startAppearanceWatch({
 void stopAppearanceWatch() {
   _appearanceWatch?.cancel();
   _appearanceWatch = null;
+}
+
+/// 池化期间暂停主题轮询，重新上线时用**原来的参数**续跑（CMD-024 P1-8）。
+///
+/// 插件窗被收进引擎池后这个 Dart 桩仍然活着，每秒读一次配置就成了纯空转；
+/// 但用户看不见它，暂停不会造成任何可见差异。
+void pauseAppearanceWatch() {
+  if (_appearanceWatch == null) {
+    return;
+  }
+  stopAppearanceWatch();
+}
+
+/// 恢复被 [pauseAppearanceWatch] 停掉的轮询；没停过就什么都不做（不会重置在跑的
+/// 那份 Timer，也不会覆盖主路径的默认参数）。
+void resumeAppearanceWatch() {
+  final args = _appearanceWatchArgs;
+  if (_appearanceWatch != null || args == null) {
+    return;
+  }
+  startAppearanceWatch(
+    interval: args.interval,
+    signature: args.signature,
+    onChanged: args.onChanged,
+  );
 }

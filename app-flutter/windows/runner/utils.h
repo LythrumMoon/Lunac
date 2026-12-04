@@ -28,4 +28,26 @@ std::vector<std::string> ClipboardFilePaths();
 // WM_DROPFILES 的 HDROP → UTF-8 完整路径，并释放句柄（DragFinish）。
 std::vector<std::string> TakeDropPaths(HDROP drop);
 
+// ── 多窗口共用的 Win32 小工具 ─────────────────────────────────────
+//
+// 2026-11-26（CMD-024）：`plugin_window.cpp` 与 `attachment_window.cpp` 各有一份
+// 一模一样的拷贝（透明背景 / DPI 缩放 / 工作区 / UTF-8 互转），合并到这里，
+// 以后只改一处。
+
+// 让窗口背景透明（ACCENT_ENABLE_TRANSPARENTGRADIENT + 全透明色）：
+// 面板自己画底色，窗口本身不能有一块不透明底。
+void MakeWindowTransparent(HWND hwnd);
+
+// 窗口所在显示器的缩放系数（96 DPI = 1.0）；拿不到时为 1.0。
+double DpiScaleOf(HWND hwnd);
+
+// 窗口所在显示器的工作区（物理像素；拿不到时退回 1280x720）。
+RECT WorkAreaOf(HWND hwnd);
+
+// UTF-8（Dart 侧）→ UTF-16（Win32 API）。
+std::wstring WideFromUtf8(const std::string& text);
+
+// UTF-16（Win32 API）→ UTF-8（回给 Dart）；内部委托 Utf8FromUtf16。
+std::string Utf8FromWide(const std::wstring& text);
+
 #endif  // RUNNER_UTILS_H_

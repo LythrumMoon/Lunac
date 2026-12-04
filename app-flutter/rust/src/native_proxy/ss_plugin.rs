@@ -41,6 +41,13 @@ const TLS_CLIENT_HELLO: usize = 138;
 /// 单帧载荷上限（`deobfs_app_data` 里 `frame->len > 16384 ⇒ OBFS_ERROR`）。
 const MAX_FRAME: usize = 16384;
 
+/// 待解缓冲（`pending`）的上限。
+///
+/// 三个相位（HTTP 响应头 / TLS 首段 / 应用数据帧）都可能「等一个永远不来的收尾」：
+/// 对端只要发一个永远不结束的头部，`pending` 就会一直涨（P1）。4 倍单帧上限足够
+/// 容纳任何合法分片，超过即判协议错误。
+const MAX_PENDING: usize = 4 * MAX_FRAME;
+
 /// `tls_client_hello_template.cipher_suites`（56 字节，逐字照抄）。
 const TLS_CIPHER_SUITES: [u8; 56] = [
     0xc0, 0x2c, 0xc0, 0x30, 0x00, 0x9f, 0xcc, 0xa9, 0xcc, 0xa8, 0xcc, 0xaa, 0xc0, 0x2b, 0xc0, 0x2f,
@@ -130,6 +137,11 @@ impl ObfsStream {
             match self.phase {
                 ReadPhase::HttpHeader => {
                     let Some(pos) = find_subsequence(&self.pending, b"\r\n\r\n") else {
+                        // 上限（P1）：头部没有结束时 `pending` 会一直攒 —— 对端只要
+                        // 永不发空行，这里就能吃掉内存。超过上限判协议错误。
+                        if self.pending.len() > MAX_PENDING {
+                            return Err(invalid("simple-obfs 的 HTTP 响应头超过上限"));
+                        }
                         return Ok(());
                     };
                     self.pending.drain(..pos + 4);
@@ -268,6 +280,11 @@ impl Read for ObfsStream {
                 return Ok(0);
             }
             self.pending.extend_from_slice(&chunk[..read]);
+            // `pending` 上限（P1）：任何一相（HTTP 头 / TLS 首段 / 帧）若一直等不到
+            // 收尾条件，这里就不能让它无限涨。16384 是单帧明文上限，留 4 倍余量。
+            if self.pending.len() > MAX_PENDING {
+                return Err(invalid("simple-obfs 的待解缓冲超过上限"));
+            }
             self.process()?;
         }
     }
@@ -511,8 +528,8 @@ mod tests {
                 host: "a.com".to_string(),
             },
         )
-        .err()
-        .expect("未知 obfs 必须报错");
+        .map(|_| ())
+        .expect_err("未知 obfs 必须报错");
         assert!(error.contains("obfs=quic"), "{error}");
 
         let tcp = TcpStream::connect(addr).unwrap();
@@ -524,8 +541,8 @@ mod tests {
                 host: "  ".to_string(),
             },
         )
-        .err()
-        .expect("缺 host 必须报错");
+        .map(|_| ())
+        .expect_err("缺 host 必须报错");
         assert!(error.contains("obfs-host"), "{error}");
     }
 
@@ -558,7 +575,7 @@ mod tests {
         )
         .unwrap();
         let mut buffer = [0u8; 8];
-        let error = obfs.read(&mut buffer).err().expect("坏帧必须报错");
+        let error = obfs.read(&mut buffer).expect_err("坏帧必须报错");
         assert!(error.to_string().contains("帧头"), "{error}");
         handle.join().unwrap();
     }

@@ -26,7 +26,9 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use super::server::Target;
@@ -38,6 +40,14 @@ const SESSION_IDLE: Duration = Duration::from_secs(60);
 /// 经节点的 TCP 型上游（Trojan）读超时：与透传期同量级。
 const NODE_READ_TIMEOUT: Duration = Duration::from_millis(5);
 
+/// 空转一轮后的让出时间。
+///
+/// 旧实现在这里用「控制连接 150 ms 阻塞读」当节拍器：每个数据报最多被拖延 150 ms
+/// （P0-2 的延迟来源），而且控制连接上有数据就完全不打盹。现在控制连接由
+/// [`watch_control`] 的后台线程守着，主循环用自己的 2 ms 节拍（只有真的什么都没读到
+/// 才睡，有流量时连续搬运）。
+const IDLE_TICK: Duration = Duration::from_millis(2);
+
 /// 处理一个 UDP ASSOCIATE 请求（`requested` 是客户端声明的接收地址，通常 0.0.0.0:0）。
 pub fn serve(client: &mut TcpStream, shared: &Shared, requested: Target) -> Result<(), String> {
     // `PROCESS-NAME` 规则：控制连接与数据报来自同一个进程，查一次就够。
@@ -46,9 +56,11 @@ pub fn serve(client: &mut TcpStream, shared: &Shared, requested: Target) -> Resu
     } else {
         None
     };
+    // 数据端口只在回环上服务（客户端与代理同机）；**上游** socket 必须绑到
+    // `0.0.0.0:0` / `[::]:0`，否则发往公网与 SS 节点的数据报根本出不去（P0-2）。
     let client_socket =
         UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("UDP ASSOCIATE 绑定失败：{e}"))?;
-    let up_socket = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("UDP 上游绑定失败：{e}"))?;
+    let up_socket = bind_upstream()?;
     client_socket
         .set_nonblocking(true)
         .map_err(|e| format!("UDP 非阻塞失败：{e}"))?;
@@ -74,9 +86,11 @@ pub fn serve(client: &mut TcpStream, shared: &Shared, requested: Target) -> Resu
     client
         .write_all(&reply)
         .map_err(|e| format!("UDP ASSOCIATE 应答失败：{e}"))?;
-    client
-        .set_read_timeout(Some(Duration::from_millis(150)))
-        .map_err(|e| format!("设置控制连接超时失败：{e}"))?;
+
+    // 控制连接的生命周期由后台线程盯着（见 `watch_control`）：主循环不再为它
+    // 阻塞 150 ms，UDP 转发恢复成「有包就搬」。
+    let control_closed = Arc::new(AtomicBool::new(false));
+    let watcher = watch_control(client, Arc::clone(&control_closed))?;
 
     let mut client_addr: Option<SocketAddr> = None;
     if requested.port != 0 {
@@ -92,20 +106,16 @@ pub fn serve(client: &mut TcpStream, shared: &Shared, requested: Target) -> Resu
     let mut packet = vec![0u8; 65535];
     let mut response = vec![0u8; 65535];
     loop {
-        // 控制连接一断就停（客户端靠它保活）。
-        let mut probe = [0u8; 1];
-        match client.read(&mut probe) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(ref e)
-                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {
-            }
-            Err(_) => break,
+        // 控制连接一断就停（客户端靠它保活）—— 看标志位，不阻塞读。
+        if control_closed.load(Ordering::Acquire) {
+            break;
         }
+        let mut did_work = false;
         // 客户端 → 上游
         loop {
             match client_socket.recv_from(&mut packet) {
                 Ok((len, from)) => {
+                    did_work = true;
                     client_addr = Some(from);
                     let Some((target, payload)) = parse_udp_datagram(&packet[..len]) else {
                         continue;
@@ -114,13 +124,12 @@ pub fn serve(client: &mut TcpStream, shared: &Shared, requested: Target) -> Resu
                     if route != super::Route::Node {
                         super::record_request(&target.host, target.port, route, detail);
                         if route == super::Route::Direct {
-                            if let Ok(addrs) = (target.host.as_str(), target.port).to_socket_addrs()
-                            {
-                                for addr in addrs {
-                                    let _ = up_socket.send_to(&payload, addr);
-                                    break;
+                            // 直连：从一个**能出网**的上游 socket 发出去，并且只在
+                            // `send_to` 真的成功后才计流量（失败不计，避免虚高）。
+                            if let Some(addr) = resolve_first(&target.host, target.port) {
+                                if up_socket.send_to(&payload, addr).is_ok() {
+                                    shared.up.fetch_add(payload.len() as u64, Ordering::Relaxed);
                                 }
-                                shared.up.fetch_add(payload.len() as u64, Ordering::Relaxed);
                             }
                         }
                         continue;
@@ -162,8 +171,12 @@ pub fn serve(client: &mut TcpStream, shared: &Shared, requested: Target) -> Resu
                     let mut drop_key = false;
                     if let Some(session) = sessions.get_mut(&key) {
                         session.last = Instant::now();
-                        if session.upstream.send(&target, &payload).is_err() {
-                            drop_key = true;
+                        match session.upstream.send(&target, &payload) {
+                            Ok(()) => {
+                                shared.up.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                            }
+                            // 会话已经废了：就地驱逐，下个数据报重新建（P0-2）。
+                            Err(_) => drop_key = true,
                         }
                     }
                     if drop_key {
@@ -177,10 +190,15 @@ pub fn serve(client: &mut TcpStream, shared: &Shared, requested: Target) -> Resu
         // 经节点的上游 → 客户端
         sessions.retain(|_, session| session.last.elapsed() < SESSION_IDLE);
         let destination = client_addr;
-        for session in sessions.values_mut() {
+        let mut dead_keys: Vec<(String, u16)> = Vec::new();
+        for (key, session) in sessions.iter_mut() {
             loop {
                 match session.upstream.recv() {
                     Ok(Some((host, port, payload))) => {
+                        did_work = true;
+                        // 收到回包就刷新活跃时间（否则「单向下行」的会话会被误回收）。
+                        session.last = Instant::now();
+                        shared.down.fetch_add(payload.len() as u64, Ordering::Relaxed);
                         let Some(destination) = destination else {
                             continue;
                         };
@@ -198,15 +216,21 @@ pub fn serve(client: &mut TcpStream, shared: &Shared, requested: Target) -> Resu
                             eprintln!("{line}");
                             warned.push(line);
                         }
+                        // 坏掉的会话立刻从表里摘掉，不再每轮都去读一个死流（P0-2）。
+                        dead_keys.push(key.clone());
                         break;
                     }
                 }
             }
         }
+        for key in dead_keys {
+            sessions.remove(&key);
+        }
         // 上游 → 客户端（直连）
         loop {
             match up_socket.recv_from(&mut response) {
                 Ok((len, from)) => {
+                    did_work = true;
                     let Some(header) = udp_header(from) else {
                         continue;
                     };
@@ -216,14 +240,98 @@ pub fn serve(client: &mut TcpStream, shared: &Shared, requested: Target) -> Resu
                     let mut frame = Vec::with_capacity(header.len() + len);
                     frame.extend_from_slice(&header);
                     frame.extend_from_slice(&response[..len]);
-                    let _ = client_socket.send_to(&frame, destination);
+                    if client_socket.send_to(&frame, destination).is_ok() {
+                        shared.down.fetch_add(len as u64, Ordering::Relaxed);
+                    }
                 }
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(_) => break,
             }
         }
+        // 只有这一轮真的什么都没搬到，才让出 CPU。
+        if !did_work {
+            thread::sleep(IDLE_TICK);
+        }
     }
+    // 收摊：让后台的观察线程也退出（它会在读返回时自然结束）。
+    control_closed.store(true, Ordering::Release);
+    let _ = watcher.join();
     Ok(())
+}
+
+/// 上游 UDP socket：`0.0.0.0:0`，带 IPv6 回退。
+///
+/// **不能**绑 `127.0.0.1:0` —— 那样 `send_to` 到公网地址会被路由层直接判成不可达
+/// （P0-2 的「UDP 永远不通」），SS / SS-2022 的节点地址若解析成 IPv6 也会失败。
+fn bind_upstream() -> Result<UdpSocket, String> {
+    match UdpSocket::bind("0.0.0.0:0") {
+        Ok(socket) => Ok(bind_physical(socket)),
+        Err(v4) => UdpSocket::bind("[::]:0")
+            .map(bind_physical)
+            .map_err(|v6| format!("UDP 上游绑定失败（{v4} / {v6}）")),
+    }
+}
+
+/// TUN 接管路由时把出站 UDP socket 钉到物理网卡（环路防护，见 `tun_win`）。
+///
+/// 不做这件事的后果：node 的 UDP 包会被 `0.0.0.0/1` 路由抓回 TUN，代理把自己的
+/// 出站包又喂给自己。TUN 未开启时 [`bind_outbound_udp`] 是空操作，行为零变化。
+fn bind_physical(socket: UdpSocket) -> UdpSocket {
+    #[cfg(windows)]
+    super::tun_win::bind_outbound_udp(&socket);
+    socket
+}
+
+/// 优先用 IPv4 绑定（双栈机器的 `[::]:0` 也能发 IPv4，但显式 v4 更省事）。
+fn bind_upstream_for(remote: SocketAddr) -> Result<UdpSocket, String> {
+    if remote.is_ipv4() {
+        bind_upstream()
+    } else {
+        UdpSocket::bind("[::]:0")
+            .map(bind_physical)
+            .map_err(|e| format!("SS UDP 绑定失败（IPv6）：{e}"))
+    }
+}
+
+/// 解析第一个可用地址（UDP 直连只发一枪，不重试整张表）。
+fn resolve_first(host: &str, port: u16) -> Option<SocketAddr> {
+    (host, port).to_socket_addrs().ok()?.next()
+}
+
+/// 用一条后台线程盯住 SOCKS5 控制连接：读到 EOF / 出错就置位 `closed`。
+///
+/// 控制连接上客户端按规范不会再发数据，`read` 会一直阻塞到连接关闭 —— 正好是我们要的
+/// 信号。这样主循环不必为了探活去阻塞 150 ms（P0-2）。
+fn watch_control(
+    client: &TcpStream,
+    closed: Arc<AtomicBool>,
+) -> Result<thread::JoinHandle<()>, String> {
+    let mut watcher = client
+        .try_clone()
+        .map_err(|e| format!("复制控制连接失败：{e}"))?;
+    thread::Builder::new()
+        .name("lunac-proxy-udp-ctl".to_string())
+        .spawn(move || {
+            let mut scratch = [0u8; 512];
+            loop {
+                match watcher.read(&mut scratch) {
+                    Ok(0) => break,
+                    // 客户端发了数据：继续收（不当地错误）。
+                    Ok(_) => continue,
+                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    // 控制连接被设过读超时的话，超时不是关闭。
+                    Err(ref e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            || e.kind() == io::ErrorKind::TimedOut =>
+                    {
+                        continue
+                    }
+                    Err(_) => break,
+                }
+            }
+            closed.store(true, Ordering::Release);
+        })
+        .map_err(|e| format!("启动控制连接观察线程失败：{e}"))
 }
 
 /// 一条「经节点」的 UDP 上游会话（按目标地址懒创建）。
@@ -236,6 +344,8 @@ struct NodeSession {
 ///
 /// SS 走一个独立 UDP socket（服务端按五元组回包，天然按目标隔离）；
 /// Trojan 走一条独立 TCP 流（UDP ASSOCIATE，按目标隔离）。
+// 变体体积差来自 SS-2022 的会话状态；`Upstream` 每个目标只存一份，不值得为它装箱。
+#[allow(clippy::large_enum_variant)]
 enum Upstream {
     Ss {
         socket: UdpSocket,
@@ -285,6 +395,33 @@ enum Upstream {
 }
 
 impl Upstream {
+    /// 把底层句柄都切到「短超时」形态（TUN 的单线程收发型会话需要）。
+    ///
+    /// SOCKS 路径本来就在 `serve` 里逐个设置过；这里集中一次，避免 TUN 分支
+    /// 漏掉某个协议的 socket 而卡住整条会话。拿不到设置接口的（QUIC 系）
+    /// 按「天然非阻塞」处理。
+    fn make_nonblocking(&self) -> Result<(), String> {
+        match self {
+            Self::Ss { socket, .. } => socket
+                .set_nonblocking(true)
+                .map_err(|e| format!("SS UDP 非阻塞失败：{e}")),
+            Self::Ss2022 { socket, .. } => socket
+                .set_nonblocking(true)
+                .map_err(|e| format!("SS-2022 UDP 非阻塞失败：{e}")),
+            Self::Trojan { stream, .. } => stream
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .map_err(|e| format!("UDP 读超时设置失败：{e}")),
+            // VLESS 的 UDP 是独立类型（不是 `BoxStream`），它没有暴露超时设置接口
+            // —— 收发都在自己的 `send` 里带超时，这里不动它。
+            Self::VlessUdp { .. }
+            | Self::VmessUdp { .. }
+            | Self::Uot { .. }
+            | Self::Xudp { .. }
+            | Self::Hysteria2 { .. }
+            | Self::Tuic { .. } => Ok(()),
+        }
+    }
+
     fn send(&mut self, target: &Target, payload: &[u8]) -> io::Result<()> {
         match self {
             Self::Ss {
@@ -415,6 +552,37 @@ impl Upstream {
     }
 }
 
+/// TUN 模式的 UDP 上游（TUN 路由要复用同一套协议实现，而不是重新写一遍）。
+///
+/// 与 `serve()` 的区别：没有 SOCKS 握手、没有客户端流，只暴露 `send` / `recv`
+/// 两个动作给 TUN 的会话线程驱动。`pub(super)` 是刻意的 —— 这是内部接口。
+pub(super) struct TunUpstream {
+    upstream: Upstream,
+}
+
+impl TunUpstream {
+    /// 发一个数据报（目标固定在构造时给的 `target`）。
+    pub fn send_public(&mut self, target: &Target, payload: &[u8]) -> io::Result<()> {
+        self.upstream.send(target, payload)
+    }
+
+    /// 收一个数据报；`Ok(None)` = 暂时没有。
+    pub fn recv_public(&mut self) -> io::Result<Option<(String, u16, Vec<u8>)>> {
+        self.upstream.recv()
+    }
+}
+
+/// 按已经判定的路由打开上游会话（TUN 用）。节点缺失 / 协议不支持都回中文原因。
+pub(super) fn open_upstream_for_tun(
+    shared: &Shared,
+    target: &Target,
+) -> Result<TunUpstream, String> {
+    let upstream = open_session(shared, target)?;
+    // 非阻塞是 TUN 会话线程的前提（它要在同一个线程里同时收发）。
+    upstream.make_nonblocking()?;
+    Ok(TunUpstream { upstream })
+}
+
 fn open_session(shared: &Shared, target: &Target) -> Result<Upstream, String> {
     let node = shared
         .active_node()
@@ -435,8 +603,8 @@ fn open_session(shared: &Shared, target: &Target) -> Result<Upstream, String> {
                 .map_err(|e| format!("解析节点地址失败：{e}"))?
                 .next()
                 .ok_or_else(|| "节点地址无解析结果".to_string())?;
-            let socket =
-                UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("SS UDP 绑定失败：{e}"))?;
+            // 与直连路径同一个口径：上游 socket 必须能出网（`0.0.0.0:0` / `[::]:0`）。
+            let socket = bind_upstream_for(node_addr)?;
             socket
                 .set_nonblocking(true)
                 .map_err(|e| format!("SS UDP 非阻塞失败：{e}"))?;
@@ -513,18 +681,21 @@ fn open_session(shared: &Shared, target: &Target) -> Result<Upstream, String> {
         Protocol::AnyTls { password } => {
             // AnyTLS 的 UDP 走 UoT v2：会话目标 = 魔法域名，真正的目标写在 UoT 请求里。
             // 会话走池（与 TCP 共用同一个池，UoT 只是又一条 stream）。
-            let key = anytls::session_key(
+            let key = anytls::session_key_with(
                 &node.server,
                 node.port,
                 &node.tls.sni,
                 node.transport(),
                 node.tls.allow_insecure,
                 password,
+                &node.tls.ca,
+                &node.tls.alpn.join(","),
             );
             let stream = anytls::connect_pooled(
                 &key,
                 || super::transport::connect_transport(&node),
                 password,
+                &node.server,
                 uot::MAGIC_ADDRESS,
                 0,
             )?;
@@ -552,6 +723,7 @@ fn open_session(shared: &Shared, target: &Target) -> Result<Upstream, String> {
                 password: password.clone(),
                 obfs: obfs.clone(),
                 obfs_password: obfs_password.clone(),
+                ca: node.tls.ca.clone(),
             };
             // 目标写在每条 `UDPMessage` 里；服务端没开 UDP 时这里如实报错（不静默丢包）。
             let session = super::hysteria2::connect_udp(&config)?;
@@ -571,6 +743,7 @@ fn open_session(shared: &Shared, target: &Target) -> Result<Upstream, String> {
                 uuid: uuid.clone(),
                 password: password.clone(),
                 udp_relay_mode: udp_relay_mode.clone(),
+                ca: node.tls.ca.clone(),
             };
             // 目标写在每条 `Packet` 里；`udp-relay-mode: quic` 在 `tuic.rs` 里如实报错。
             let session = super::tuic::connect_udp(&config)?;
@@ -1109,5 +1282,150 @@ mod tests {
         }
         println!("结果：{passed}/{} 通过", parsed.nodes.len());
         assert!(passed > 0, "一个节点都没通，先看上面的 FAIL 原因");
+    }
+
+    /// P0-2：上游 UDP socket 必须绑在「能出网」的地址上。
+    ///
+    /// 旧代码绑 `127.0.0.1:0`：发往公网的 `send_to` 会被判成不可达（`WSAENETUNREACH`
+    /// 一类的错误），于是「UDP 代理永远没有回包」。这里断言绑出来的地址是
+    /// `0.0.0.0:0` / `[::]:0`（未指定），而不是回环。
+    #[test]
+    fn upstream_socket_binds_to_an_unspecified_address() {
+        let v4 = bind_upstream().expect("IPv4 上游 socket 必须能绑上");
+        assert_eq!(v4.local_addr().unwrap().ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        assert_ne!(v4.local_addr().unwrap().port(), 0);
+
+        let v6 = bind_upstream_for("[2001:db8::1]:53".parse().unwrap())
+            .expect("IPv6 上游 socket 必须能绑上");
+        let bind = v6.local_addr().unwrap();
+        assert!(bind.is_ipv6(), "IPv6 目标必须用 IPv6 上游 socket：{bind}");
+        assert_eq!(bind.ip(), IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+
+        // IPv4 目标仍然走 0.0.0.0（双栈机器上 `[::]:0` 也能发 v4，但显式更省事）。
+        let v4_target = bind_upstream_for("1.1.1.1:53".parse().unwrap()).unwrap();
+        assert_eq!(
+            v4_target.local_addr().unwrap().ip(),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        );
+    }
+
+    /// P0-2：控制连接一断，转发必须立刻结束 —— 而且**不靠 150 ms 的阻塞探测**。
+    ///
+    /// 旧实现把 150 ms 的控制连接读当成节拍器：数据报最多被拖 150 ms。这里用
+    /// localhost DNS 往返把「转发延迟」卡到 150 ms 以内（旧实现光节拍就不够）。
+    #[test]
+    fn control_eof_stops_relay_without_a_150ms_stall() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize};
+
+        // 假 DNS 服务器：收到什么就原样回什么。
+        let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dns_addr = dns.local_addr().unwrap();
+        dns.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let dns_thread = thread::spawn(move || {
+            let mut buffer = [0u8; 2048];
+            if let Ok((len, peer)) = dns.recv_from(&mut buffer) {
+                let _ = dns.send_to(&buffer[..len], peer);
+            }
+        });
+
+        let shared = Arc::new(Shared {
+            nodes: Vec::new(),
+            rules: Vec::new(),
+            active: AtomicUsize::new(0),
+            alive: AtomicBool::new(true),
+            mode: AtomicU8::new(0),
+            sources: Vec::new(),
+            fallback_proxy: true,
+            up: AtomicU64::new(0),
+            down: AtomicU64::new(0),
+            geoip: None,
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let serve_shared = Arc::clone(&shared);
+        let handle = thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            // `serve` 只管数据转发：greeting 与 UDP ASSOCIATE 请求由这里代答（与
+            // `udp_round_trip_through_proxy` 里的假服务端同一口径）。
+            let mut greeting = [0u8; 3];
+            client.read_exact(&mut greeting).unwrap();
+            client.write_all(&[0x05, 0x00]).unwrap();
+            let mut request = [0u8; 10];
+            client.read_exact(&mut request).unwrap();
+            let _ = serve(
+                &mut client,
+                &serve_shared,
+                Target {
+                    host: "0.0.0.0".to_string(),
+                    port: 0,
+                },
+            );
+        });
+
+        // 控制连接：握手 + UDP ASSOCIATE。
+        let mut control = TcpStream::connect(proxy).unwrap();
+        control
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        control.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut method = [0u8; 2];
+        control.read_exact(&mut method).unwrap();
+        control
+            .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        let mut bind = [0u8; 10];
+        control.read_exact(&mut bind).unwrap();
+        let udp_port = u16::from_be_bytes([bind[8], bind[9]]);
+
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut frame = vec![0u8, 0u8, 0u8];
+        frame.extend_from_slice(&super::super::encode_target(
+            &dns_addr.ip().to_string(),
+            dns_addr.port(),
+        ));
+        let query = dns_query(0x4242);
+        frame.extend_from_slice(&query);
+        let started = Instant::now();
+        socket.send_to(&frame, ("127.0.0.1", udp_port)).unwrap();
+        let mut buffer = vec![0u8; 4096];
+        let (len, _) = socket.recv_from(&mut buffer).expect("UDP 回包超时");
+        let elapsed = started.elapsed();
+        let (_, answer) = parse_udp_datagram(&buffer[..len]).unwrap();
+        assert_eq!(answer, query, "直连 UDP 必须原样回来");
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "UDP 往返用了 {elapsed:?}：控制连接还在当 150 ms 节拍器"
+        );
+        // 流量计数：上行 + 下行都要记（旧代码直连路径的 down 从来不计）。
+        // 计数器在下行**交给客户端 socket 之后**才加（顺序保证了「客户端收到 ⇒ 必然
+        // 计数」，反过来不成立），所以这里给一个很短的等待窗口，避免和转发线程抢跑。
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && (shared.up.load(Ordering::Relaxed) < query.len() as u64
+                || shared.down.load(Ordering::Relaxed) < query.len() as u64)
+        {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            shared.up.load(Ordering::Relaxed) >= query.len() as u64,
+            "上行必须计数"
+        );
+        assert!(
+            shared.down.load(Ordering::Relaxed) >= query.len() as u64,
+            "下行必须计数（旧实现直连路径从不计 down）"
+        );
+
+        // 控制连接一断，`serve` 必须收摊（不再等 150 ms 的超时周期）。
+        drop(control);
+        let closed_at = Instant::now();
+        handle.join().unwrap();
+        assert!(
+            closed_at.elapsed() < Duration::from_secs(2),
+            "控制连接关闭后转发线程没有及时退出"
+        );
+        let _ = dns_thread.join();
     }
 }

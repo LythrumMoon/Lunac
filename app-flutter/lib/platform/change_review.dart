@@ -23,10 +23,21 @@ typedef _FreeDart = void Function(Pointer<Utf8>);
 
 /// diff 里的一行：`same` / `add` / `del`。
 class ChangeDiffLine {
-  const ChangeDiffLine({required this.kind, required this.text});
+  const ChangeDiffLine({
+    required this.kind,
+    required this.text,
+    this.oldLine,
+    this.newLine,
+  });
 
   final String kind;
   final String text;
+
+  /// 旧文件里的 1-based 行号（`add` 行为 null）。
+  final int? oldLine;
+
+  /// 新文件里的 1-based 行号（`del` 行为 null）。
+  final int? newLine;
 }
 
 /// 一个文件的净变更（快照 vs 当前磁盘）。
@@ -38,6 +49,7 @@ class ChangeDiff {
     this.removed = 0,
     this.truncated = false,
     this.binary = false,
+    this.modifiedMs = 0,
     this.error = '',
     this.lines = const [],
   });
@@ -50,8 +62,26 @@ class ChangeDiff {
   final int removed;
   final bool truncated;
   final bool binary;
+
+  /// 文件最后一次改动时间（毫秒；0 = 未知）。预览「AI 改动」按它倒序。
+  final int modifiedMs;
   final String error;
   final List<ChangeDiffLine> lines;
+
+  /// 兼容 `change_review.rs` 的 snake_case 与 Dart 侧常用的 camelCase。
+  static int _intOf(Map<String, dynamic> json, String snake, String camel) {
+    final value = json[snake] ?? json[camel];
+    return value is num ? value.toInt() : 0;
+  }
+
+  static int? _nullableIntOf(
+    Map<String, dynamic> json,
+    String snake,
+    String camel,
+  ) {
+    final value = json[snake] ?? json[camel];
+    return value is num ? value.toInt() : null;
+  }
 
   static ChangeDiff? fromJson(Object? json) {
     if (json is! Map<String, dynamic>) {
@@ -65,14 +95,17 @@ class ChangeDiff {
       removed: json['removed'] is int ? json['removed'] as int : 0,
       truncated: json['truncated'] == true,
       binary: json['binary'] == true,
+      modifiedMs: _intOf(json, 'modified_ms', 'modifiedMs'),
       error: json['error'] is String ? json['error'] as String : '',
       lines: [
         if (rawLines is List)
           for (final item in rawLines)
-            if (item is Map)
+            if (item is Map<String, dynamic>)
               ChangeDiffLine(
                 kind: item['kind'] is String ? item['kind'] as String : 'same',
                 text: item['text'] is String ? item['text'] as String : '',
+                oldLine: _nullableIntOf(item, 'old_line', 'oldLine'),
+                newLine: _nullableIntOf(item, 'new_line', 'newLine'),
               ),
       ],
     );

@@ -47,7 +47,7 @@ class Win32Window {
 
   // Returns the backing Window handle to enable clients to set icon and other
   // window properties. Returns nullptr if the window has been destroyed.
-  HWND GetHandle();
+  HWND GetHandle() const;
 
   // If true, closing this window will quit the application.
   void SetQuitOnClose(bool quit_on_close);
@@ -63,6 +63,10 @@ class Win32Window {
                                  UINT const message,
                                  WPARAM const wparam,
                                  LPARAM const lparam) noexcept;
+
+  // Dropping the hosted content without tearing the HWND down. Used when a
+  // window hides its child (plugin window pooling) instead of being destroyed.
+  void ClearChildContent() { child_content_ = nullptr; }
 
   // Called when CreateAndShow is called, allowing subclass window-related
   // setup. Subclasses should return false if setup fails.
@@ -91,6 +95,12 @@ class Win32Window {
   static void UpdateTheme(HWND const window);
 
   bool quit_on_close_ = false;
+
+  // Re-entrancy guard for Destroy(): destroying the HWND dispatches WM_DESTROY,
+  // whose handler calls Destroy() again. Without this the subclass OnDestroy()
+  // ran twice and the second pass touched half-torn-down members (release crash
+  // 0xC000041D on plugin-window close/reopen).
+  bool destroying_ = false;
 
   // window handle for top level window.
   HWND window_handle_ = nullptr;

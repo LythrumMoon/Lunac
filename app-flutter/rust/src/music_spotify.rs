@@ -1870,7 +1870,6 @@ mod tests {
             expires_at: 999,
             display_name: "someone".into(),
             avatar: "https://x/a.png".into(),
-            ..Default::default()
         };
         save_config(&root, &config).expect("save");
 

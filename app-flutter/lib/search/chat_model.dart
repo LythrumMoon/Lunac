@@ -9,6 +9,8 @@
 // 因此界面不会出现「同一段话说两遍」。
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
+
 // ── 上下文水位（§待办 3-28.8）─────────────────────────────────────────
 //
 // 三档的**真实数值**只有 agent 一处定义（`core-agent/src/main.rs` 的
@@ -150,7 +152,7 @@ FailureHint? failureHintFor({
     return FailureHint(
       step: '这次请求没有发出去（鉴权失败）',
       cause: '端点不接受当前的密钥 / 模型配置（或根本没配）',
-      next: '到「设置 → AI 模型」检查 Base URL / API Key / 模型名，保存后点「重试」',
+      next: '到「AI 设置 → 模型」检查 Base URL / API Key / 模型名，保存后点「重试」',
     );
   }
   if (has([
@@ -276,6 +278,405 @@ enum ChatEntryKind {
 
   /// `TaskPhase {state:"done", summary}`：该小待办的小总结，固定渲染在任务条/命令之后。
   taskPhaseDone,
+
+  /// 一次上下文压缩（CMD-045）：卡片**原地**落在时间线上，位置就是压缩发生的那一刻。
+  ///
+  /// 它不进 `messages`（压缩不是一次提问），但必须进 `entries` —— 否则「这一段被压缩了」
+  /// 这个事实在对话流里没有任何痕迹，用户只会看到历史突然从 A 跳到 B。
+  /// 摘要本体放在 `ChatEntry.compaction`（[CompactionRecord]），不塞进 `text`。
+  compaction,
+}
+
+/// 一次压缩的完整快照（CMD-045）。
+///
+/// 五段结构来自 agent 的 `SUMMARY_PROMPT`（OpenCode 形态）：`goal` / `instructions` /
+/// `discoveries` / `accomplished` / `relevantFiles`。前端**不解析**摘要正文去分段 ——
+/// 段是 agent 用 `parse_compaction_sections()` 切好的，这里只原样收着渲染。
+///
+/// 落盘形态就是 `toJson()`：`chat.db` 的会话里存一份顶层 `compaction`（活跃会话的恢复源）
+/// 加上一条 `kind:"compaction"` 的 step（时间线上的位置）。两者同源，
+/// 见 `ChatModel._appendCompaction()`。
+class CompactionRecord {
+  CompactionRecord({
+    this.summary = '',
+    this.sections = const {},
+    this.conclusions = const [],
+    this.elided = 0,
+    this.dropped = 0,
+    this.pointersCount = 0,
+    this.compactedAtMs = 0,
+    this.focus = '',
+    this.seq = 0,
+  });
+
+  /// 摘要正文（markdown，五段齐全）。空 = 这次只有瘦身、没有说话可留的摘要。
+  final String summary;
+
+  /// 段键 -> 段正文（`goal` / `instructions` / `discoveries` / `accomplished` /
+  /// `relevantFiles`）。缺失的段不会出现在这里（agent 只放非空段）。
+  final Map<String, String> sections;
+
+  /// 这次沉淀进结论索引的结论正文（给卡片展开后的「已沉淀结论」）。
+  final List<String> conclusions;
+
+  final int elided;
+  final int dropped;
+
+  /// 回注的指针条数（可重跑调用）。
+  final int pointersCount;
+
+  /// 压缩发生时刻（epoch 毫秒）。卡片折叠时显示它。
+  final int compactedAtMs;
+
+  /// `/compact <关注点>` 那段文字（没有就空）。只用于展示「按什么重点压缩的」。
+  final String focus;
+
+  /// 卡片在对话流里的位置序号（= `ChatEntry.seq`）。恢复时用它把卡片插回原处。
+  final int seq;
+
+  static const List<String> sectionOrder = [
+    'goal',
+    'instructions',
+    'discoveries',
+    'reasoningDigest',
+    'attempts',
+    'accomplished',
+    'relevantFiles',
+    'nextStep',
+    'coverage',
+  ];
+
+  static const Map<String, String> sectionTitles = {
+    'goal': '目标',
+    'instructions': '指令与约束',
+    'discoveries': '发现',
+    'reasoningDigest': '推理摘要',
+    'attempts': '尝试与失败',
+    'accomplished': '已完成与待办',
+    'relevantFiles': '相关文件',
+    'nextStep': '未决问题与下一步',
+    'coverage': '已读覆盖',
+  };
+
+  /// 有没有任何可展示的内容（全空 ⇒ 不插卡片，只留一条旁注）。
+  bool get isEmpty =>
+      summary.trim().isEmpty &&
+      sections.isEmpty &&
+      conclusions.isEmpty &&
+      elided == 0 &&
+      dropped == 0;
+
+  /// 折叠时那一行：`上下文已压缩：省略 2 个工具结果，丢弃 9 条早期消息`。
+  String get headline {
+    final parts = <String>[
+      if (elided > 0) '省略 $elided 个工具结果',
+      if (dropped > 0) '丢弃 $dropped 条早期消息',
+      if (pointersCount > 0) '保留 $pointersCount 条可重跑调用',
+      if (conclusions.isNotEmpty) '沉淀 ${conclusions.length} 条结论',
+    ];
+    if (parts.isEmpty) {
+      return '上下文已压缩';
+    }
+    return '上下文已压缩：${parts.join('，')}';
+  }
+
+  CompactionRecord copyWith({int? seq}) => CompactionRecord(
+    summary: summary,
+    sections: sections,
+    conclusions: conclusions,
+    elided: elided,
+    dropped: dropped,
+    pointersCount: pointersCount,
+    compactedAtMs: compactedAtMs,
+    focus: focus,
+    seq: seq ?? this.seq,
+  );
+
+  Map<String, Object?> toJson() => {
+    'summary': summary,
+    if (sections.isNotEmpty)
+      'sections': {
+        for (final entry in sections.entries) entry.key: entry.value,
+      },
+    if (conclusions.isNotEmpty) 'conclusions': conclusions,
+    'elided': elided,
+    'dropped': dropped,
+    'pointersCount': pointersCount,
+    'compactedAtMs': compactedAtMs,
+    if (focus.isNotEmpty) 'focus': focus,
+    'seq': seq,
+  };
+
+  /// 从 `system/context_compacted` 事件读（agent 的字段名是 camelCase 的
+  /// `pointersCount` / `compactedAtMs`）。
+  factory CompactionRecord.fromEvent(Map<String, dynamic> event) {
+    final sections = <String, String>{};
+    final rawSections = event['sections'];
+    if (rawSections is Map) {
+      for (final key in sectionOrder) {
+        final value = rawSections[key];
+        if (value is String && value.trim().isNotEmpty) {
+          sections[key] = value;
+        }
+      }
+    }
+    final conclusions = <String>[];
+    final rawConclusions = event['conclusions'];
+    if (rawConclusions is List) {
+      for (final item in rawConclusions) {
+        if (item is String && item.trim().isNotEmpty) {
+          conclusions.add(item);
+        }
+      }
+    }
+    return CompactionRecord(
+      summary: event['summary'] is String ? event['summary'] as String : '',
+      sections: sections,
+      conclusions: conclusions,
+      elided: _intOf(event['elided']),
+      dropped: _intOf(event['dropped']),
+      pointersCount: _intOf(event['pointersCount']),
+      compactedAtMs: _intOf(event['compactedAtMs']),
+      // CMD-045R：`toJson()` 一直写这两个，`fromEvent` 却从没读回来 ——
+      // 于是 `chat.db` 一轮往返之后关注点丢失、卡片位置退回 0（恢复时插到流首）。
+      // agent 省略 `focus` 时按空串处理（与 `toJson()` 的「空则不写」对称）。
+      focus: event['focus'] is String ? (event['focus'] as String).trim() : '',
+      seq: _intOf(event['seq']),
+    );
+  }
+
+  /// 从 `chat.db` 读回（`toJson()` 的逆）。
+  factory CompactionRecord.fromJson(dynamic json) {
+    if (json is! Map) {
+      return CompactionRecord();
+    }
+    return CompactionRecord.fromEvent(Map<String, dynamic>.from(json));
+  }
+
+  static int _intOf(dynamic value) {
+    if (value is int) {
+      return value;
+    }
+    if (value is num) {
+      return value.toInt();
+    }
+    return 0;
+  }
+}
+
+/// 一次专职子代理运行的快照（CMD-051）。
+///
+/// 挂在 `toolUse` 条目上（`ChatEntry.subagent`），是那张任务卡的**唯一**数据源：
+/// `tool_use` 到达时先用入参播种，`task_started` / `task_progress` / `task_done` /
+/// `tool_result` 再逐件补全。落盘走 [toJson]，重开会话由 [SubagentRun.fromJson] 还原。
+class SubagentRun {
+  SubagentRun({
+    this.taskId = '',
+    this.toolUseId = '',
+    this.name = '',
+    this.role = 'general',
+    this.description = '',
+    this.customPrompt = '',
+    this.allowedTools = const [],
+    this.reused = false,
+    this.steps = const [],
+    this.running = true,
+    this.elapsedMs = 0,
+    this.partial = false,
+    this.error = '',
+    this.report = '',
+    this.background = false,
+  });
+
+  final String taskId;
+  final String toolUseId;
+
+  /// 专职名字（模型给的 `name`，已规范化）；空 = 无名子代理，标题回落角色标签。
+  final String name;
+  final String role;
+  final String description;
+
+  /// 专属提示词（`system_prompt`，已由 agent 侧清洗并截到 4,000 字）。
+  final String customPrompt;
+  final List<String> allowedTools;
+
+  /// 这次是**复用**了会话里同名档案（折叠态显示「复用」小标签）。
+  final bool reused;
+
+  /// 已发生的工具步骤（`第 N 步：Read` 这种人话短句）。
+  final List<String> steps;
+  final bool running;
+  final int elapsedMs;
+
+  /// 撞了轮数 / 预算上限 ⇒ 报告是**部分**的。
+  final bool partial;
+
+  /// 失败原因（`error` 与 `report` 互斥：失败时没有报告）。
+  final String error;
+
+  /// 子代理的最终报告（`tool_result` 到达后填）。
+  final String report;
+  final bool background;
+
+  static const Map<String, String> _roleLabels = {
+    'explore': '探索',
+    'coding': '编码',
+    'review': '审查',
+    'research': '调研',
+    'general': '通用',
+  };
+
+  /// 保留的步骤条数上限（`task_progress` 每轮可能来两条，20 轮上限下留足余量）。
+  static const int _maxSteps = 60;
+
+  /// 卡片标题：有名字用名字，没有就用角色中文名（不是「Agent」）。
+  String get displayName {
+    final trimmed = name.trim();
+    if (trimmed.isNotEmpty) {
+      return trimmed;
+    }
+    return _roleLabels[role.trim().toLowerCase()] ?? '通用';
+  }
+
+  /// 能力标签：从工具集推断，**角色优先**（角色本身就是能力声明）。
+  ///
+  /// 工具侧判据只看「有没有任何一个能写 / 能跑命令」的成员 —— 与
+  /// `subagent_role.rs` 的白名单同口径，名字大小写不敏感。
+  String get capabilityLabel {
+    final r = role.trim().toLowerCase();
+    if (r == 'review') {
+      return '审查';
+    }
+    if (r == 'research') {
+      return '联网';
+    }
+    if (r == 'coding') {
+      return '可写';
+    }
+    const mutating = {
+      'write',
+      'edit',
+      'notebookedit',
+      'applypatch',
+      'cmd',
+      'powershell',
+    };
+    final canMutate = allowedTools.any(
+      (t) => mutating.contains(t.trim().toLowerCase()),
+    );
+    if (r == 'explore' || (allowedTools.isNotEmpty && !canMutate)) {
+      return '只读';
+    }
+    return '通用';
+  }
+
+  SubagentRun copyWith({
+    String? taskId,
+    String? toolUseId,
+    String? name,
+    String? role,
+    String? description,
+    String? customPrompt,
+    List<String>? allowedTools,
+    bool? reused,
+    List<String>? steps,
+    bool? running,
+    int? elapsedMs,
+    bool? partial,
+    String? error,
+    String? report,
+    bool? background,
+  }) => SubagentRun(
+    taskId: taskId ?? this.taskId,
+    toolUseId: toolUseId ?? this.toolUseId,
+    name: name ?? this.name,
+    role: role ?? this.role,
+    description: description ?? this.description,
+    customPrompt: customPrompt ?? this.customPrompt,
+    allowedTools: allowedTools ?? this.allowedTools,
+    reused: reused ?? this.reused,
+    steps: steps ?? this.steps,
+    running: running ?? this.running,
+    elapsedMs: elapsedMs ?? this.elapsedMs,
+    partial: partial ?? this.partial,
+    error: error ?? this.error,
+    report: report ?? this.report,
+    background: background ?? this.background,
+  );
+
+  Map<String, Object?> toJson() => {
+    'taskId': taskId,
+    'toolUseId': toolUseId,
+    'name': name,
+    'role': role,
+    'description': description,
+    'customPrompt': customPrompt,
+    'allowedTools': allowedTools,
+    'reused': reused,
+    'steps': steps,
+    'running': running,
+    'elapsedMs': elapsedMs,
+    'partial': partial,
+    'error': error,
+    'report': report,
+    'background': background,
+  };
+
+  /// 从 `chat.db` 读回。脏数据一律回落默认值，**不抛**：旧会话里可能有半截对象。
+  factory SubagentRun.fromJson(dynamic json) {
+    if (json is! Map) {
+      return SubagentRun();
+    }
+    String str(String key) {
+      final v = json[key];
+      return v is String ? v : '';
+    }
+
+    bool flag(String key, {bool fallback = false}) {
+      final v = json[key];
+      return v is bool ? v : fallback;
+    }
+
+    int number(String key) {
+      final v = json[key];
+      if (v is int) {
+        return v;
+      }
+      if (v is num) {
+        return v.toInt();
+      }
+      return 0;
+    }
+
+    return SubagentRun(
+      taskId: str('taskId'),
+      toolUseId: str('toolUseId'),
+      name: str('name'),
+      role: str('role').isEmpty ? 'general' : str('role'),
+      description: str('description'),
+      customPrompt: str('customPrompt'),
+      allowedTools: [
+        for (final t
+            in (json['allowedTools'] is List
+                ? json['allowedTools'] as List
+                : const []))
+          if (t is String && t.trim().isNotEmpty) t,
+      ],
+      reused: flag('reused'),
+      steps: [
+        for (final s
+            in (json['steps'] is List ? json['steps'] as List : const []))
+          if (s is String) s,
+      ],
+      // 缺字段的旧快照按「已结束」读：卡片不该因为恢复了会话就永远转圈。
+      running: flag('running', fallback: false),
+      elapsedMs: number('elapsedMs'),
+      partial: flag('partial'),
+      error: str('error'),
+      report: str('report'),
+      background: flag('background'),
+    );
+  }
 }
 
 class ChatEntry {
@@ -288,6 +689,7 @@ class ChatEntry {
     this.detail,
     this.input,
     this.analysis,
+    this.riskHint,
     this.handled = false,
     this.subtype,
     this.elicitMessage = '',
@@ -303,6 +705,14 @@ class ChatEntry {
     this.fileKind = 'other',
     this.fileSize = 0,
     this.filePreview = '',
+    this.askAnswers,
+    this.compaction,
+    this.subagent,
+    this.outputTokens = 0,
+    this.durationMs = 0,
+    this.inputTokens = 0,
+    this.cacheReadTokens = 0,
+    this.cacheCreateTokens = 0,
     this.seq = 0,
   });
 
@@ -316,6 +726,36 @@ class ChatEntry {
 
   /// 正文（用户消息 / 助手文本 / 思考 / 工具结果 / 提示 / 错误）。
   String text;
+
+  /// 压缩卡片的完整快照（只在 `kind == ChatEntryKind.compaction` 时有值）。
+  ///
+  /// 摘要本体放这里而不是 `text`：`text` 会被 `_maxEntryChars` / `stepsJson` 的正文预算
+  /// 按「一行旁注」的尺寸裁剪，而压缩摘要正是**唯一**不能被截断的那段。
+  CompactionRecord? compaction;
+
+  /// 专职子代理卡片（`kind == toolUse && toolName == 'Agent'` 时才有值）。
+  ///
+  /// 由 `_applyAssistant` 的 `tool_use` 播种，随后被 `task_*` 事件与 `tool_result` 补全；
+  /// 落盘 / 还原见 `stepsJson()` / `stepEntryOf()`。别的工具条目一律为 `null`。
+  SubagentRun? subagent;
+
+  /// 这一条**最终回答**所属回合的输出 tokens（CMD-080）。
+  ///
+  /// 只在回合收口时结算一次（见 `_applyResult`）；中间的小输出 / 思考块为 0。
+  /// 回答下方的动作条用它显示 `N tokens · X tok/s · 耗时`。
+  int outputTokens = 0;
+
+  /// 这一条最终回答所属回合的墙钟耗时（毫秒，0 = 老历史 / 尚未结算）。
+  int durationMs = 0;
+
+  /// 同回合的输入 / 缓存读 / 缓存写 tokens（只给动作条 tooltip 的明细）。
+  int inputTokens = 0;
+  int cacheReadTokens = 0;
+  int cacheCreateTokens = 0;
+
+  /// 输出速度（tokens / 秒）；耗时未知或为 0 时返回 null（不编一个假数字）。
+  double? get tokensPerSecond =>
+      durationMs > 0 ? outputTokens / (durationMs / 1000) : null;
 
   /// 工具名（`toolUse` / `approval`）。
   final String? toolName;
@@ -334,6 +774,11 @@ class ChatEntry {
   ///
   /// 只给审批卡上的「为什么问我」与账本原因码用；没有它就没法解释真实判定。
   final Map<String, dynamic>? analysis;
+
+  /// agent 的**审批前**本地安全预筛结论：`low` / `medium` / `high`（CMD-042）。
+  ///
+  /// 只在用户开了本地预筛且判出来了才有值；没值 = 卡上不显示徽标。
+  final String? riskHint;
 
   /// 审批是否已处理（处理过就不再显示按钮）。
   bool handled;
@@ -361,6 +806,11 @@ class ChatEntry {
   final String fileKind;
   final int fileSize;
   final String filePreview;
+
+  /// `AskUserQuestion`：用户提交的结构化答案（键 = 题目原文，值 = 字符串或字符串数组）。
+  ///
+  /// 只用于交互卡提交后的回执摘要与测试断言；不落盘（审批卡本来就不进历史）。
+  Map<String, Object?>? askAnswers;
 }
 
 /// elicitation 表单的一个字段（JSON Schema 子集：enum / boolean / number / string）。
@@ -413,6 +863,33 @@ class ChatMessage {
   /// `user` / `assistant`。
   final String role;
   final String content;
+}
+
+/// 一条**待发送**的用户消息（CMD-043）。
+///
+/// 生成中按「排队」发送时，这条消息不进对话流、也不写 stdin：先落在
+/// [ChatModel.queuedMessages] 里，由输入框上方的「待发送队列」卡片展示，
+/// 当前回合干净收口后才自动发出。这样活跃回合的 `turnIndex` / 任务抽屉
+/// 不会被一条提前插进来的提问打断。
+class QueuedChatMessage {
+  const QueuedChatMessage({
+    required this.id,
+    required this.text,
+    this.attachments = const [],
+    required this.createdAtMs,
+  });
+
+  /// 队列内唯一 id（取消 / 插话 / 放回编辑都按它寻址）。
+  final String id;
+
+  /// 已展开附件占位符的正文（与 `addUser` 收到的一致）。
+  final String text;
+
+  /// 附件绝对路径（去重后的顺序）。
+  final List<String> attachments;
+
+  /// 入队时刻（毫秒）。
+  final int createdAtMs;
 }
 
 /// 一条已在后台运行的命令（agent `system/background_started`）。
@@ -479,8 +956,31 @@ class BackgroundTask {
   /// 烧掉的加权单位（`task_done.spent`；只有后台子代理给）。
   int spent = 0;
 
-  /// 面板主文案（与 v1 一样用角色 + 标签）。
-  String get title => label.isEmpty ? id : label;
+  /// 专职名字（`agent_name`，CMD-051）；空 = 无名子代理。
+  String agentName = '';
+
+  /// 这次复用了会话里同名的专职档案。
+  bool reused = false;
+
+  /// 专职提示词（`custom_prompt`）。
+  String customPrompt = '';
+
+  /// 名称优先：有专职名字就显示名字，否则回落到 `description`。
+  String get title => agentName.trim().isNotEmpty
+      ? agentName.trim()
+      : (label.isEmpty ? id : label);
+
+  /// 能力标签，与 `SubagentRun.capabilityLabel` 同口径（角色优先）。
+  String get capabilityLabel {
+    final r = role.trim().toLowerCase();
+    return switch (r) {
+      'review' => '审查',
+      'research' => '联网',
+      'coding' => '可写',
+      'explore' => '只读',
+      _ => '通用',
+    };
+  }
 
   /// 收口后的状态词（跑着时为空）。
   String get statusText {
@@ -610,6 +1110,12 @@ class ChatModel {
   String? sessionId;
   DateTime? createdAt;
 
+  /// 这段对话是不是刚从 `chat.db` 恢复出来的（CMD-070B）。
+  ///
+  /// 恢复出来的历史保留旧版「一轮一条任务抽屉」的完整视图；用户在这之上继续提问
+  /// （`addUser`）后立刻转回实时视图（只画最新一轮 + 单行过程折叠）。
+  bool restored = false;
+
   /// 纯文本对话（历史落盘 / `set_history` 回灌用）。
   final List<ChatMessage> messages = <ChatMessage>[];
 
@@ -658,6 +1164,67 @@ class ChatModel {
     return found;
   }
 
+  /// 清单里**下一个要做**的待办标题（CMD-043）：进行中优先，其次待办，都没有 ⇒ null。
+  ///
+  /// 为什么要这个来源：`TaskPhase(done)` 关掉当前任务条之后、下一段工作开始时，
+  /// 模型可能还没发下一条 `TaskPhase(start)`。这段空档原先会退回用户提问的概括
+  /// （`taskTitle`），任务条会「闪一下用户的原话」；有了它就能**立刻**用待办清单
+  /// 里的下一项命名，标题从 Todo #1 直接跳到 Todo #2。
+  String? nextActiveTodoTitle() {
+    for (final status in const ['in_progress', 'pending']) {
+      for (final item in todos) {
+        if (item.status != status) {
+          continue;
+        }
+        final content = item.content.trim();
+        if (content.isNotEmpty) {
+          return content;
+        }
+      }
+    }
+    return null;
+  }
+
+  /// 生成中「排队」待发的用户消息（CMD-043）。
+  ///
+  /// 回合收口（`result` 且不是用户暂停）后由面板取走首条自动发送；
+  /// 用户停止 / 暂停时原样保留，等用户手动发。
+  final List<QueuedChatMessage> queuedMessages = <QueuedChatMessage>[];
+
+  int _nextQueuedId = 1;
+
+  /// 入队一条待发送消息。返回入队后的元素（界面按 `id` 寻址）。
+  QueuedChatMessage enqueueMessage(
+    String text, {
+    List<String> attachments = const [],
+  }) {
+    final item = QueuedChatMessage(
+      id: 'q${_nextQueuedId++}',
+      text: text,
+      attachments: List<String>.of(attachments),
+      createdAtMs: DateTime.now().millisecondsSinceEpoch,
+    );
+    queuedMessages.add(item);
+    return item;
+  }
+
+  /// 取走队首（自动发送用）；队列空 ⇒ null。
+  QueuedChatMessage? takeNextQueued() =>
+      queuedMessages.isEmpty ? null : queuedMessages.removeAt(0);
+
+  /// 按 id 取走一条（立即插话 / 放回输入框 / 取消都用它）。
+  QueuedChatMessage? removeQueued(String id) {
+    for (var i = 0; i < queuedMessages.length; i++) {
+      if (queuedMessages[i].id == id) {
+        return queuedMessages.removeAt(i);
+      }
+    }
+    return null;
+  }
+
+  /// 清空待发送队列。
+  void clearQueue() => queuedMessages.clear();
+
   /// 后台运行中的命令（v1 `backgroundCmds`）：只由 `background_started` /
   /// `background_done` 两条事件驱动，前端不自己推断「跑完没有」。
   final List<BackgroundCommand> backgroundCommands = <BackgroundCommand>[];
@@ -688,6 +1255,10 @@ class ChatModel {
 
   /// agent 的 `Preview` 工具事件（`system/preview_open`）：由面板取出后交给预览窗。
   final List<Map<String, dynamic>> previewRequests = <Map<String, dynamic>>[];
+
+  /// agent 的 `SetWorkspace` 结果（`system/workspace_changed`）：由面板取出后写入
+  /// `chat_settings`，让预览窗与下一次 agent 启动都跟随新工作区。
+  final List<String> workspaceChanges = <String>[];
 
   /// 是否有一轮正在跑（用户消息发出 → `result` 到达）。
   bool busy = false;
@@ -823,6 +1394,30 @@ class ChatModel {
 
   int _assistantSinceUser = 0;
 
+  /// 会话里最后一条用户提问（CMD-097）：中断 / 可续跑时随快照落盘，
+  /// 下次启动的会话栏据此提示「继续哪一句」。
+  String _lastUserPrompt = '';
+
+  /// 本会话改过的文件（绝对路径，按出现顺序去重）。
+  ///
+  /// 只认精确写类工具（`Write` / `Edit` / `NotebookEdit` / `ApplyPatch`），
+  /// 命令类工具不推断 —— 与 [changedFilesOf] / [writeToolPaths] 同一口径。
+  List<String> get modifiedFiles {
+    final seen = <String>{};
+    final files = <String>[];
+    for (final entry in entries) {
+      if (entry.kind != ChatEntryKind.toolUse) {
+        continue;
+      }
+      for (final path in writeToolPaths(entry)) {
+        if (path.isNotEmpty && seen.add(path.toLowerCase())) {
+          files.add(path);
+        }
+      }
+    }
+    return files;
+  }
+
   /// 单条**工具输出**上限：工具输出可能很大，界面只要尾部的关键信息。
   static const int _maxEntryChars = 4000;
 
@@ -838,8 +1433,11 @@ class ChatModel {
   void clear() {
     entries.clear();
     messages.clear();
+    restored = false;
     _pendingSteers.clear();
     _droppedSteer = null;
+    // 待发送队列是会话内的临时状态：换会话 / 新建对话时不能带到下一条会话。
+    clearQueue();
     todos.clear();
     turnTodos.clear();
     todoPhases.clear();
@@ -884,6 +1482,7 @@ class ChatModel {
     _compactNote = null;
     _planNote = null;
     _assistantSinceUser = 0;
+    _lastUserPrompt = '';
     promptTimeline.clear();
     systemChars = 0;
     systemSha = '';
@@ -895,9 +1494,13 @@ class ChatModel {
   /// 落一条用户提问。[steerInsert] = 这条是「立即插入」（进待确认队列，
   /// 由 `steer_inserted` / `steer_dropped` 二选一出队）。
   void addUser(String text, {bool steerInsert = false}) {
+    restored = false;
     final startingNewTurn = !busy;
     _addEntry(ChatEntry(kind: ChatEntryKind.user, text: text));
     messages.add(ChatMessage('user', text));
+    if (text.trim().isNotEmpty) {
+      _lastUserPrompt = text;
+    }
     if (steerInsert) {
       _pendingSteers.add(entries.last);
     }
@@ -956,10 +1559,7 @@ class ChatModel {
       (message) => message.role == 'user',
       orElse: () => kept.first,
     );
-    var base = firstUser.content.replaceAll(RegExp(r'\s+'), ' ').trim();
-    if (base.length > 60) {
-      base = '${base.substring(0, 60)}…';
-    }
+    var base = _sessionTitleBase(firstUser.content);
     if (base.isEmpty) {
       base = '未命名对话';
     }
@@ -985,7 +1585,14 @@ class ChatModel {
   }
 
   /// 历史落盘用的快照；还没有任何消息时返回 null。
-  Map<String, Object?>? historyJson() {
+  ///
+  /// [workspace] 写入当前绑定工作区（默认空串）；[markResumable] = true 表示
+  /// 应用退出 / 用户切走时这一轮仍未结束，落盘状态记为 `resumable` 并保留
+  /// [interruptedPrompt]，供左侧多会话栏「可断点续跑」使用（CMD-097）。
+  Map<String, Object?>? historyJson({
+    String workspace = '',
+    bool markResumable = false,
+  }) {
     final id = sessionId;
     if (id == null || messages.isEmpty) {
       return null;
@@ -994,14 +1601,15 @@ class ChatModel {
       (message) => message.role == 'user',
       orElse: () => messages.first,
     );
-    var title = firstUser.content.replaceAll(RegExp(r'\s+'), ' ').trim();
-    if (title.length > 60) {
-      title = '${title.substring(0, 60)}…';
-    }
+    var title = _sessionTitleBase(firstUser.content);
     if (title.isEmpty) {
       title = '未命名对话';
     }
     final steps = stepsJson();
+    // 顶层压缩快照（CMD-045）：活跃会话恢复时用它把卡片与摘要一次拿回来。
+    // 与 `steps` 里那张卡片同源 —— 前者是「最后一次压缩」，后者是「它落在时间线的哪一刻」。
+    final compaction = latestCompaction;
+    final resumable = markResumable || busy;
     return {
       'id': id,
       'title': title,
@@ -1014,7 +1622,16 @@ class ChatModel {
           {'role': message.role, 'content': message.content},
       ],
       if (steps.isNotEmpty) 'steps': steps,
+      if (compaction != null && !compaction.isEmpty)
+        'compaction': compaction.toJson(),
       if (turnDurationsMs.isNotEmpty) 'turnDurations': turnDurationsMs,
+      // CMD-097：工作区 / 状态 / 改动文件 / 中断提问（全部可选，老记录安全降级）。
+      'workspace': workspace,
+      'status': resumable
+          ? 'resumable'
+          : (pendingApprovals.isNotEmpty ? 'waiting_approval' : 'completed'),
+      'modifiedFiles': modifiedFiles,
+      'interruptedPrompt': resumable ? _lastUserPrompt : '',
       // §待办 3-28.12 ①：逐轮时间线 + 最新一次的 SYSTEM / CONTEXT 两个兼容字段
       // （老宿主只认这两个键）。两者同源：都取时间线的最后一条。
       if (promptTimeline.isNotEmpty) ...{
@@ -1044,6 +1661,7 @@ class ChatModel {
   List<Map<String, Object?>> stepsJson() {
     final chips = <Map<String, Object?>>[];
     var total = 0;
+    var budgetExhausted = false;
     for (final entry in entries.reversed) {
       if (entry.kind == ChatEntryKind.approval ||
           entry.kind == ChatEntryKind.file) {
@@ -1070,15 +1688,57 @@ class ChatModel {
             ? _clipTextStep(entry.text)
             : _clipStep(entry.text);
       }
+      // 压缩卡片（CMD-045）：摘要 / 五段 / 结论**必须逐字段落盘**，不能只存 `text`
+      // 那一行标题 —— 否则恢复会话后卡片还在、展开是空的，比没有卡片更误导。
+      final compaction = entry.compaction;
+      // 专职子代理卡片（CMD-051）：`subagent` 整块落盘，重开会话才能还原名字 / 提示词 /
+      // 工具 / 步骤 / 报告。它的字数由各自的字段上限管（见 chat_history.rs 的 `trim_subagent`）。
+      if (entry.subagent != null) {
+        chip['subagent'] = entry.subagent!.toJson();
+      }
+      // CMD-080：最终回答的动作条指标也随会话落盘 —— 否则切回历史后
+      // 「输出 tokens / tok/s / 耗时」全部消失，只剩两颗没有上下文的图标。
+      if (entry.outputTokens > 0 ||
+          entry.durationMs > 0 ||
+          entry.inputTokens > 0 ||
+          entry.cacheReadTokens > 0 ||
+          entry.cacheCreateTokens > 0) {
+        chip['outputTokens'] = entry.outputTokens;
+        chip['durationMs'] = entry.durationMs;
+        chip['inputTokens'] = entry.inputTokens;
+        chip['cacheReadTokens'] = entry.cacheReadTokens;
+        chip['cacheCreateTokens'] = entry.cacheCreateTokens;
+      }
+      if (entry.kind == ChatEntryKind.compaction && compaction != null) {
+        chip.addAll(compaction.toJson());
+        // `seq` 由 chip 自己写（上面按 `entry.kind.name` 已放进 kind），
+        // 这里补的是「这一张卡片在会话里的位置」，恢复时按它插回时间线。
+        chip['seq'] = entry.seq;
+        chips.add(chip);
+        continue;
+      }
       final size =
           '${chip['text'] ?? ''}'.length + '${chip['detail'] ?? ''}'.length;
       // 2026-11-20：用户提问永不因体积上限被丢。历史回写后「用户的问题消失」的根因
       // 之一就是这里按总量截断时把最早那条提问切掉了；过程块可以丢，任务锚点不行。
-      final isUser = entry.kind == ChatEntryKind.user;
-      if (!isUser && total + size > _maxStepsChars) {
-        break;
+      //
+      // 所以预算耗尽后只能 `continue`，**不能** `break`：这里是反向遍历，`break`
+      // 会连同更早的 `user` 条目一起退出循环，那些提问就再也不会被收集到。
+      //
+      // CMD-045：压缩卡片同样**永不按预算丢** —— 它是那一段历史的替代物，
+      // 按体积把它切掉就等于把「这里被压缩过」的证据抹了（摘要本身也已单独限长）。
+      final isProtected =
+          entry.kind == ChatEntryKind.user ||
+          entry.kind == ChatEntryKind.compaction;
+      if (!isProtected) {
+        if (budgetExhausted || total + size > _maxStepsChars) {
+          budgetExhausted = true;
+          continue;
+        }
       }
-      total += size;
+      if (!budgetExhausted) {
+        total += size;
+      }
       chips.add(chip);
     }
     var ordered = chips.reversed.toList();
@@ -1103,12 +1763,58 @@ class ChatModel {
     return start == 0 ? ordered : ordered.sublist(start);
   }
 
+  /// 会话标题的公共口径：压掉换行 / 多余空格，超过 60 个 **code point** 才截断。
+  ///
+  /// 不能用 `substring`（UTF-16 code unit）：第 60 个单元正好落在 emoji 的代理对
+  /// 中间时会留下孤立代理项，过 FFI 落盘后变成 U+FFFD。
+  static String _sessionTitleBase(String text) {
+    final flat = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final runes = flat.runes;
+    if (runes.length <= 60) {
+      return flat;
+    }
+    return '${String.fromCharCodes(runes.take(60))}…';
+  }
+
+  /// 取开头 [maxUnits] 个 UTF-16 单元，但绝不在代理对中间下刀。
+  ///
+  /// `substring(0, n)` 的 `n` 正好落在 emoji / CJK Ext B 的**高位代理**后面时，
+  /// 结果以孤立高位代理结尾，过 FFI 落盘后变成 U+FFFD。少一个字比留一个坏字好。
+  static String _safeTakeHead(String text, int maxUnits) {
+    if (text.length <= maxUnits) {
+      return text;
+    }
+    var end = maxUnits;
+    if (end > 0 && end < text.length) {
+      final unit = text.codeUnitAt(end - 1);
+      if (unit >= 0xD800 && unit <= 0xDBFF) {
+        end -= 1;
+      }
+    }
+    return text.substring(0, end);
+  }
+
+  /// 取结尾 [maxUnits] 个 UTF-16 单元，同样不切在代理对中间。
+  static String _safeTakeTail(String text, int maxUnits) {
+    if (text.length <= maxUnits) {
+      return text;
+    }
+    var start = text.length - maxUnits;
+    if (start > 0 && start < text.length) {
+      final unit = text.codeUnitAt(start);
+      if (unit >= 0xDC00 && unit <= 0xDFFF) {
+        start += 1;
+      }
+    }
+    return text.substring(start);
+  }
+
   /// 落盘时的工具输出截断（保留尾部：工具输出真正有用的是结尾）。
   static String _clipStep(String text) {
     if (text.length <= _maxEntryChars) {
       return text;
     }
-    return '…${text.substring(text.length - _maxEntryChars)}';
+    return '…${_safeTakeTail(text, _maxEntryChars)}';
   }
 
   /// 落盘时的思考 / 正文 / 提问截断：保留开头（对话过程从头读才有意义），
@@ -1117,8 +1823,26 @@ class ChatModel {
     if (text.length <= _maxTextStepChars) {
       return text;
     }
-    return '${text.substring(0, _maxTextStepChars)}…';
+    return '${_safeTakeHead(text, _maxTextStepChars)}…';
   }
+
+  /// 只给单元测试：验证落盘截断不会切在 UTF-16 代理对中间。
+  @visibleForTesting
+  static String clipStepForTest(String text) => _clipStep(text);
+
+  /// 只给单元测试：同上，正文 / 思考的头部截断。
+  @visibleForTesting
+  static String clipTextStepForTest(String text) => _clipTextStep(text);
+
+  /// 只给单元测试：头部安全截断（任意上限）。
+  @visibleForTesting
+  static String safeTakeHeadForTest(String text, int maxUnits) =>
+      _safeTakeHead(text, maxUnits);
+
+  /// 只给单元测试：尾部安全截断（任意上限）。
+  @visibleForTesting
+  static String safeTakeTailForTest(String text, int maxUnits) =>
+      _safeTakeTail(text, maxUnits);
 
   /// 恢复一份历史会话：界面条目与纯文本消息一起替换。
   ///
@@ -1170,6 +1894,14 @@ class ChatModel {
       _restoreMissingQuestions(messages);
     }
     _assistantSinceUser = messages.any((m) => m.role == 'assistant') ? 1 : 0;
+    // 恢复的会话同样记住最后一句提问：再次落盘时 interruptedPrompt 才有内容。
+    _lastUserPrompt = '';
+    for (final message in messages) {
+      if (message.role == 'user' && message.content.trim().isNotEmpty) {
+        _lastUserPrompt = message.content;
+      }
+    }
+    restored = true;
   }
 
   /// 把 `messages` 里有、`entries` 里没有的用户提问按顺序插回去。
@@ -1226,6 +1958,64 @@ class ChatModel {
     _addEntry(ChatEntry(kind: ChatEntryKind.notice, text: text));
   }
 
+  /// 中途掐掉当前回合的界面状态（CMD-053）。
+  ///
+  /// **为什么不能只靠 `result` 事件收口**：`_restartAgent()` 会 `stopAgent()` 杀掉
+  /// 那个进程，于是这一轮永远不会有 `result` 回来。`busy` 留在 `true` 的后果是整块
+  /// 界面死掉：输入栏换成「正在停止…」、发送变排队、任务抽屉永远转圈。
+  ///
+  /// 清的东西与 `_applyResult` 的正常收口**逐项对齐**（开着的助手 / 思考条目、准备好
+  /// 还没落座的工具卡、进行中的子代理），只少两件：不结账用量、不记回合耗时 ——
+  /// 那一轮没有回头路，凭空补一笔时长只会污染信息条。
+  ///
+  /// [notice] 非空时往对话流补一句旁注，让用户看见「这一轮是被谁掐的」，而不是
+  /// 一条半截回答突然失去下文。
+  void abortInFlight({String? notice}) {
+    busy = false;
+    _openAssistant = null;
+    _openThinking = null;
+    // 准备中的工具卡（§待办 3-28.17）：没有整包兜底时这些表不会自然清空，
+    // 留着会让下一轮的 delta 写进上一轮那张卡。
+    _draftToolCards.clear();
+    _toolJsonBuffers.clear();
+    _draftByIndex.clear();
+    // 进行中的子代理：进程都没了，它的 `task_done` 也不会再来。
+    // `SubagentRun.running` 是 final，只能换一份（同 `stepEntryOf` 的既有做法）。
+    for (var i = 0; i < entries.length; i++) {
+      final sub = entries[i].subagent;
+      if (sub == null || !sub.running) {
+        continue;
+      }
+      entries[i].subagent = sub.copyWith(running: false, error: '回合已中止');
+    }
+    // 回合已经结束 ⇒ 不可能还有能被认领的审批请求（同 `_applyResult`）。
+    invalidateApprovals('本轮已中止');
+    if (notice != null && notice.isNotEmpty) {
+      addNotice(notice);
+    }
+  }
+
+  /// CMD-079：`steer_dropped` / 其它「回合已结束」终态通知到达时强制收口。
+  ///
+  /// 后端明确说「回合已结束」，界面却还停在忙态，说明 `result` 在重启 / 审批回包
+  /// 的竞态里被吞掉了。这里把忙碌转圈与执行分节清干净（与 `_applyResult` 的条目
+  /// 收口逐项对齐，只不结账用量），让输入栏回到可发送状态。
+  ///
+  /// **有待处理审批时不动**：用户手上还有需要裁决的审批卡，此时清忙态会把
+  /// 审批入口一起藏掉（审批卡只在忙态 / dock 里出现），反而更糟。
+  void _finishStuckTurnAfterDrop() {
+    if (!busy || pendingApprovals.isNotEmpty) {
+      return;
+    }
+    busy = false;
+    _openAssistant = null;
+    _openThinking = null;
+    _draftToolCards.clear();
+    _toolJsonBuffers.clear();
+    _draftByIndex.clear();
+    _turnStartedAt = null;
+  }
+
   /// 已收到 `tool_result` 的 `tool_use_id`（活动面板判「还在跑」的唯一依据）。
   Set<String> get finishedToolIds {
     final ids = <String>{};
@@ -1274,10 +2064,51 @@ class ChatModel {
     return text;
   }
 
-  /// `/compact` 的占位旁注：立刻给一条反馈，压缩完成后原地改文字（与 v1 同口径）。
-  void markCompactRequested() {
-    _compactNote = ChatEntry(kind: ChatEntryKind.notice, text: '已请求压缩上下文，稍候…');
+  /// `/compact` 的占位旁注：立刻给一条反馈，压缩完成后原地换成压缩卡片。
+  ///
+  /// [focus] 是 `/compact <关注点>` 那段文字，只回显在占位里（「已请求压缩上下文（重点：xxx）」）——
+  /// agent 回事件时摘要本身已经反映了这个倾向，卡片不必再猜。
+  void markCompactRequested({String focus = ''}) {
+    final trimmed = focus.trim();
+    _compactNote = ChatEntry(
+      kind: ChatEntryKind.notice,
+      text: trimmed.isEmpty ? '已请求压缩上下文，稍候…' : '已请求压缩上下文（重点：$trimmed），稍候…',
+    );
     _addEntry(_compactNote!);
+  }
+
+  /// 把一张压缩卡片**原地**追加到对话流末尾（压缩发生的那一刻）。
+  ///
+  /// `seq` 在 `_addEntry` 里分配，因此卡片在条目序里占一个真实位置：恢复会话时
+  /// `stepEntryOf` 按 `seq` 把它插回同一条时间线，不会漂到末尾。
+  ChatEntry _appendCompaction(CompactionRecord record) {
+    final entry = ChatEntry(
+      kind: ChatEntryKind.compaction,
+      text: record.headline,
+      compaction: record.copyWith(seq: 0),
+    );
+    _addEntry(entry);
+    entry.compaction = record.copyWith(seq: entry.seq);
+    return entry;
+  }
+
+  /// 最近一次压缩的摘要正文（空 = 这次会话没压缩过）。
+  ///
+  /// 面板恢复会话时把它传给 `setHistoryPayload(compactionSummary:)` —— `chat.db` 里存的是
+  /// 压缩**后**的可见对话，摘要本身不在其中，不钉回去模型就会把确定过的事重做一遍。
+  String get latestCompactionSummary {
+    final record = latestCompaction;
+    return record?.summary.trim() ?? '';
+  }
+
+  /// 最近一次压缩的完整记录（没有就 null）。
+  CompactionRecord? get latestCompaction {
+    for (final entry in entries.reversed) {
+      if (entry.kind == ChatEntryKind.compaction && entry.compaction != null) {
+        return entry.compaction;
+      }
+    }
+    return null;
   }
 
   /// `/rewind`：删掉最近一轮用户提问及其后的条目，返回被删的提问文本（给输入框回填）。
@@ -1387,6 +2218,15 @@ class ChatModel {
         _applyControlRequest(event);
       case 'control_cancel_request':
         _cancelApproval(event['request_id']);
+      case 'error':
+        // CMD-064：桥接 / 进程层上报的致命错误（不是 `result` 收口）。不清忙态的话
+        // 输入栏会永远停在「正在停止…」——这里统一走 `addError`（它顺手 `busy = false`）。
+        final message = _strOf(event['message']).isNotEmpty
+            ? _strOf(event['message'])
+            : _strOf(event['error']).isNotEmpty
+            ? _strOf(event['error'])
+            : _strOf(event['text']);
+        addError(message.isEmpty ? 'agent 报告了一个错误（详见日志）' : message);
       case 'result':
         _applyResult(event);
     }
@@ -1500,27 +2340,84 @@ class ChatModel {
           '这条插入没赶上本轮（回合已结束），已撤回'
           '${retracted == null ? '' : '并放回输入框'} —— 请重新发送。',
         );
+        // CMD-079：`steer_dropped` 本身就证明**后端回合已经结束**。如果界面还停在
+        // 忙态（转圈 + 停止键）且没有待用户处理的审批，就立刻按回合收口落下忙态，
+        // 否则这一轮永远等不到后续事件，输入栏会一直卡在「生成中」。
+        _finishStuckTurnAfterDrop();
       case 'context_compacted':
-        // 手动 `/compact` 的占位旁注原地改成结果，其余情况补一条（与 v1 同口径）。
+        // 压缩卡片（CMD-045）：占位旁注**原地**变成一张卡片，其余情况在当前位置补一张。
+        //
+        // 为什么原地：用户点 `/compact` 的位置就是压缩在时间线上的位置。改成「补在末尾」
+        // 会让卡片落到压缩**之后**的对话下面，读起来像「刚才又压了一次」。
         final elided = _asInt(event['elided']);
         final dropped = _asInt(event['dropped']);
         elidedItems += elided;
         droppedItems += dropped;
         usageRevision++;
-        final text = '上下文已压缩：省略 $elided 个工具结果，丢弃 $dropped 条早期消息';
-        final note = _compactNote;
-        if (note != null) {
-          note.text = text;
-          _compactNote = null;
-        } else {
-          addNotice(text);
+        final record = CompactionRecord.fromEvent(event);
+        if (record.isEmpty) {
+          // 压不动（空历史 / 无可压缩内容）：只把占位改成一句结果，不插空卡片。
+          const text = '上下文已压缩：省略 0 个工具结果，丢弃 0 条早期消息';
+          final emptyNote = _compactNote;
+          if (emptyNote != null) {
+            emptyNote.text = text;
+            _compactNote = null;
+          } else {
+            addNotice(text);
+          }
+          break;
         }
+        final placeholder = _compactNote;
+        _compactNote = null;
+        if (placeholder != null) {
+          // 占位**换类型**：`ChatEntry.kind` 是 final，不能把 notice 改成 compaction，
+          // 只能在同一位置换一条新条目。位置（下标）必须守住 —— 那就是压缩发生的那一刻。
+          final at = entries.indexOf(placeholder);
+          final card = ChatEntry(
+            kind: ChatEntryKind.compaction,
+            text: record.headline,
+            compaction: record,
+          );
+          card.seq = placeholder.seq;
+          card.compaction = record.copyWith(seq: card.seq);
+          if (at >= 0) {
+            entries[at] = card;
+            break;
+          }
+        }
+        _appendCompaction(record);
       case 'budget_extended':
         addNotice('上下文已压缩，继续执行');
       case 'budget_exhausted':
         addNotice('本轮花费已达上限，AI 正在收尾作答');
       case 'rounds_exhausted':
         addNotice('本轮工具调用已达上限，AI 正在收尾作答');
+      // CMD-064：core-agent 的硬收口事件。它们代表「这一轮已经被强制收尾」，
+      // 各给一条能读懂原因的旁注；真正把忙态落下的是紧随其后的 `result`。
+      // 不认这些 subtype 时界面只看到对话突然停住，像卡死。
+      case 'no_progress_hard_stop':
+        addNotice('本轮已停止：连续 ${_asInt(event['rounds'])} 轮没有新证据（已完成的改动都保留）。');
+      case 'tool_fail_hard_stop':
+        final failedTool = _strOf(event['tool']);
+        addNotice(
+          '本轮已停止：${failedTool.isEmpty ? '同一个工具' : failedTool} 连续失败 '
+          '${_asInt(event['rounds'])} 轮（已完成的改动都保留）。',
+        );
+      case 'budget_hard_stop':
+        addNotice(
+          event['scope'] == 'task'
+              ? '本轮已停止：任务级成本预算用尽（已完成的改动都保留）。'
+              : '本轮已停止：本问花费达到上限（已完成的改动都保留）。',
+        );
+      case 'rounds_hard_stop':
+        addNotice('本轮已停止：工具调用达到 ${_asInt(event['rounds'])} 轮上限（已完成的改动都保留）。');
+      case 'hook_blocked':
+        // 正常路径是 `result.subtype=hook_blocked`（`_applyResult` 会按错误行收口）；
+        // 这里兜住把它发成 system 事件的实现，保证用户看得见「为什么没反应」。
+        final hookReason = _strOf(event['reason']);
+        addNotice(
+          '本轮被 hook 拦下：${hookReason.isEmpty ? '用户脚本拒绝了这次提问' : hookReason}',
+        );
       case 'plan_mode':
         _applyPlanMode(event['state'], event['reason']);
       case 'background_started':
@@ -1529,6 +2426,8 @@ class ChatModel {
         final id = event['id'] is String ? event['id'] as String : '';
         backgroundCommands.removeWhere((command) => command.id == id);
       case 'task_started':
+        // CMD-051：先把专职卡片接到这次 `Agent` 调用上（前台 / 后台都接）。
+        _applyTaskStarted(event);
         // §待办 3-28.7：只有 `background: true` 这一支进面板 —— 前台子代理已经有
         // 自己的 `Agent` 工具卡（结果回没回来决定「在跑 / 已回」），再列一遍就是两份状态。
         if (event['background'] != true) {
@@ -1541,17 +2440,21 @@ class ChatModel {
           break;
         }
         backgroundTasks.removeWhere((task) => task.id == startId);
-        backgroundTasks.add(
-          BackgroundTask(
-            id: startId,
-            label: event['description'] is String
-                ? event['description'] as String
-                : '',
-            role: event['role'] is String ? event['role'] as String : 'general',
-            startedMs: _asInt(event['started_ms']),
-          ),
+        final started = BackgroundTask(
+          id: startId,
+          label: event['description'] is String
+              ? event['description'] as String
+              : '',
+          role: event['role'] is String ? event['role'] as String : 'general',
+          startedMs: _asInt(event['started_ms']),
         );
+        started.agentName = _strOf(event['agent_name']);
+        started.reused = event['reused'] == true;
+        started.customPrompt = _strOf(event['custom_prompt']);
+        backgroundTasks.add(started);
       case 'task_progress':
+        // CMD-051：卡片上的「第 N 步」与工具名都跟着这两个事件走。
+        _applyTaskProgress(event);
         final progressId = event['task_id'] is String
             ? event['task_id'] as String
             : '';
@@ -1566,6 +2469,7 @@ class ChatModel {
           }
         }
       case 'task_done':
+        _applyTaskDone(event);
         final doneId = event['task_id'] is String
             ? event['task_id'] as String
             : '';
@@ -1580,6 +2484,9 @@ class ChatModel {
         task.running = false;
         task.elapsedMs = _asInt(event['ms']);
         task.spent = _asInt(event['spent']);
+        if (task.agentName.isEmpty) {
+          task.agentName = _strOf(event['agent_name']);
+        }
         final cancelled = event['cancelled'] == true;
         final ok = event['ok'] == true;
         final partial = event['partial'] == true;
@@ -1613,6 +2520,13 @@ class ChatModel {
         if (tab is Map) {
           previewRequests.add(Map<String, dynamic>.from(tab));
         }
+      case 'workspace_changed':
+        // `SetWorkspace` 已获用户批准并生效：面板把路径写进 chat_settings，
+        // 预览窗下一拍轮询就会显示新项目（只读）。
+        final path = event['path'];
+        if (path is String && path.trim().isNotEmpty) {
+          workspaceChanges.add(path.trim());
+        }
       case 'push_notification':
         _applyPushNotification(event['notification']);
       case 'mcp_config_changed':
@@ -1629,6 +2543,174 @@ class ChatModel {
             addNotice('附件被跳过：${names.join('、')}');
           }
         }
+    }
+  }
+
+  /// ── 专职子代理（CMD-051）────────────────────────────────────────
+  ///
+  /// 数据流只有一条：`tool_use` 播种 → `task_started` 认领 → `task_progress` 长步 →
+  /// `task_done` 收口 → `tool_result` 附报告。卡片与本模型的其它状态一样，
+  /// **只由事件驱动**，不自己推断谁在跑。
+
+  static String _strOf(dynamic value) => value is String ? value : '';
+
+  /// 入参 → [SubagentRun]（`name` / `role` / `description` / `system_prompt` /
+  /// `allowed_tools` / `background`）。`tool_use` 一到达就要能画出卡片。
+  SubagentRun _seedSubagent(
+    dynamic input, {
+    String? toolUseId,
+    SubagentRun? previous,
+  }) {
+    final map = input is Map ? input : const {};
+    return SubagentRun(
+      taskId: previous?.taskId ?? '',
+      toolUseId: toolUseId ?? previous?.toolUseId ?? '',
+      name: _strOf(map['name']),
+      role: _strOf(map['role']).isEmpty ? 'general' : _strOf(map['role']),
+      description: _strOf(map['description']),
+      customPrompt: _strOf(map['system_prompt']),
+      allowedTools: [
+        for (final t
+            in (map['allowed_tools'] is List
+                ? map['allowed_tools'] as List
+                : const []))
+          if (t is String && t.trim().isNotEmpty) t,
+      ],
+      reused: previous?.reused ?? false,
+      steps: previous?.steps ?? const [],
+      running: true,
+      elapsedMs: previous?.elapsedMs ?? 0,
+      partial: false,
+      error: '',
+      report: previous?.report ?? '',
+      background: map['background'] == true,
+    );
+  }
+
+  /// 找到这次 `task_*` 事件对应的专职卡片条目。
+  ///
+  /// 三级回落：`tool_use_id` → `task_id` → 最近一条**还没有 taskId** 的 `Agent` 卡片。
+  /// 最后一级是为了兼容不带 `tool_use_id` 的老 agent：同一回合内的派发按到达顺序落座。
+  ChatEntry? _subagentEntryFor(Map<String, dynamic> event) {
+    final toolUseId = _strOf(event['tool_use_id']);
+    final taskId = _strOf(event['task_id']);
+    ChatEntry? fallback;
+    for (final entry in entries) {
+      if (entry.subagent == null) {
+        continue;
+      }
+      if (toolUseId.isNotEmpty && entry.toolUseId == toolUseId) {
+        return entry;
+      }
+      if (taskId.isNotEmpty && entry.subagent!.taskId == taskId) {
+        return entry;
+      }
+      if (entry.subagent!.taskId.isEmpty) {
+        fallback ??= entry;
+      }
+    }
+    return fallback;
+  }
+
+  void _applyTaskStarted(Map<String, dynamic> event) {
+    final entry = _subagentEntryFor(event);
+    final run = entry?.subagent;
+    if (entry == null || run == null) {
+      return;
+    }
+    // 事件里的字段更权威（agent 已做过名字规范化 / 提示词清洗）；空值不覆盖播种值。
+    final name = _strOf(event['agent_name']);
+    final role = _strOf(event['role']);
+    final prompt = _strOf(event['custom_prompt']);
+    entry.subagent = run.copyWith(
+      taskId: _strOf(event['task_id']).isEmpty
+          ? run.taskId
+          : _strOf(event['task_id']),
+      name: name.isEmpty ? run.name : name,
+      role: role.isEmpty ? run.role : role,
+      reused: event['reused'] == true,
+      customPrompt: prompt.isEmpty ? run.customPrompt : prompt,
+      allowedTools: event['allowed_tools'] is List
+          ? [
+              for (final t in event['allowed_tools'] as List)
+                if (t is String && t.trim().isNotEmpty) t,
+            ]
+          : run.allowedTools,
+      running: true,
+    );
+  }
+
+  void _applyTaskProgress(Map<String, dynamic> event) {
+    final entry = _subagentEntryFor(event);
+    final run = entry?.subagent;
+    if (entry == null || run == null) {
+      return;
+    }
+    final step = _asInt(event['step']);
+    final round = _asInt(event['round']);
+    final tool = _strOf(event['tool']);
+    // 一条「第 N 步：Read」；轮首那条（`tool` 为空）记成「第 R 轮思考」而不是塞个空工具名。
+    final label = tool.isEmpty
+        ? '第 $round 轮：思考中'
+        : '第 ${step > 0 ? step : round} 步：$tool';
+    if (run.steps.isNotEmpty && run.steps.last == label) {
+      return;
+    }
+    final capped = [...run.steps, label];
+    if (capped.length > SubagentRun._maxSteps) {
+      capped.removeRange(0, capped.length - SubagentRun._maxSteps);
+    }
+    entry.subagent = run.copyWith(steps: capped, running: true);
+  }
+
+  void _applyTaskDone(Map<String, dynamic> event) {
+    final entry = _subagentEntryFor(event);
+    final run = entry?.subagent;
+    if (entry == null || run == null) {
+      return;
+    }
+    // 用户从活动面板停掉的那次（CMD-051R）：`ok` 可能仍是 false 且 `error` 为空，
+    // 光靠下面那条回落会显示成「子代理失败」—— 那不是失败，是用户自己收的手。
+    if (event['cancelled'] == true) {
+      entry.subagent = run.copyWith(
+        running: false,
+        elapsedMs: _asInt(event['ms']),
+        error: '已终止',
+        background: event['background'] == true || run.background,
+      );
+      return;
+    }
+    final ok = event['ok'] == true;
+    entry.subagent = run.copyWith(
+      running: false,
+      elapsedMs: _asInt(event['ms']),
+      partial: event['partial'] == true,
+      error: ok
+          ? ''
+          : (_strOf(event['error']).isEmpty ? '子代理失败' : _strOf(event['error'])),
+      background: event['background'] == true || run.background,
+    );
+  }
+
+  /// `tool_result` 落到某张专职卡片上：报告进 `subagent.report`，卡片收口。
+  void _attachSubagentReport(String toolUseId, String text, bool isError) {
+    for (final entry in entries) {
+      final run = entry.subagent;
+      if (run == null || entry.toolUseId != toolUseId) {
+        continue;
+      }
+      // 后台派发（CMD-051R）：`tool_result` 里只有一句「已派出」的 ack，不是报告。
+      // 把它当成结果是这张卡最显眼的错 —— 任务还在跑，卡片却收口了，报告位也被
+      // 一句 ack 占住（真正的好处要等 `task_done(background: true)` 或下一轮的回灌）。
+      if (run.background && !isError) {
+        return;
+      }
+      entry.subagent = run.copyWith(
+        running: false,
+        report: isError ? run.report : text,
+        error: isError ? text : run.error,
+      );
+      return;
     }
   }
 
@@ -1717,6 +2799,13 @@ class ChatModel {
         filePreview: file['preview'] is String ? file['preview'] as String : '',
       ),
     );
+    // AI 产出的文件也自动进入预览区（绝对路径原样引用，不复制）。
+    previewRequests.add({
+      'title': name is String && name.trim().isNotEmpty ? name : path,
+      'kind': 'file',
+      'target': path,
+      'auto': true,
+    });
   }
 
   /// `TodoWrite` 的完整清单：整体替换（同一轮内多次写入只留最后一次）。
@@ -2002,16 +3091,29 @@ class ChatModel {
           }
           if (draft != null) {
             draft.detail = compactJson(block['input']);
+            // CMD-051：流式阶段那张草稿卡也要立刻变成专职卡片（否则要等整包到达）。
+            if (name == 'Agent') {
+              draft.subagent = _seedSubagent(
+                block['input'],
+                toolUseId: id is String ? id : null,
+                previous: draft.subagent,
+              );
+            }
             break;
           }
-          _addEntry(
-            ChatEntry(
-              kind: ChatEntryKind.toolUse,
-              toolName: name,
-              toolUseId: id is String ? id : null,
-              detail: compactJson(block['input']),
-            ),
+          final entry = ChatEntry(
+            kind: ChatEntryKind.toolUse,
+            toolName: name,
+            toolUseId: id is String ? id : null,
+            detail: compactJson(block['input']),
           );
+          if (name == 'Agent') {
+            entry.subagent = _seedSubagent(
+              block['input'],
+              toolUseId: id is String ? id : null,
+            );
+          }
+          _addEntry(entry);
       }
     }
     if (texts.isNotEmpty) {
@@ -2059,6 +3161,10 @@ class ChatModel {
       }
       final text = _contentText(block['content']);
       final isError = block['is_error'] == true;
+      // CMD-051：`Agent` 的结果同时落进那张专职卡片（报告正文 + 收口）。
+      if (id != null) {
+        _attachSubagentReport(id, text, isError);
+      }
       final entry = _resultEntry(id);
       if (text.isNotEmpty) {
         if (entry.text.isNotEmpty) {
@@ -2132,6 +3238,10 @@ class ChatModel {
                 : null,
             analysis: request['analysis'] is Map
                 ? Map<String, dynamic>.from(request['analysis'] as Map)
+                : null,
+            // CMD-042：审批前本地预筛的危险度（没有就是没开预筛 / 没判出来）。
+            riskHint: request['risk_hint'] is String
+                ? request['risk_hint'] as String
                 : null,
           ),
         );
@@ -2281,18 +3391,18 @@ class ChatModel {
     busy = false;
     // 回合耗时（信息条显示用）：收口时结算一次，`clear` / 恢复历史各自维护这份表。
     final started = _turnStartedAt;
+    var durationMs = 0;
     if (started != null) {
-      turnDurationsMs.add(
-        DateTime.now()
-            .difference(started)
-            .inMilliseconds
-            .clamp(0, 86400000)
-            .toInt(),
-      );
+      durationMs = DateTime.now()
+          .difference(started)
+          .inMilliseconds
+          .clamp(0, 86400000)
+          .toInt();
+      turnDurationsMs.add(durationMs);
       _turnStartedAt = null;
     }
     // 先用「本轮权威值」结账，再收口条目：即使收尾异常（没有整包文本），金额也要记上。
-    _settleUsage(event['usage']);
+    final turnUsage = _settleUsage(event['usage']);
     // 回合收口：正常时 `_applyAssistant` 已经清过；异常收尾（没有整包）也要清，
     // 否则下一轮的增量会并进上一轮那条半截条目。
     _openAssistant = null;
@@ -2322,16 +3432,45 @@ class ChatModel {
     // 非流式（或模型只给了最终文本）时补一条助手消息。
     if (_assistantSinceUser == 0 && text is String && text.trim().isNotEmpty) {
       final finalText = text.trim();
-      _addEntry(ChatEntry(kind: ChatEntryKind.assistant, text: finalText));
+      final entry = ChatEntry(kind: ChatEntryKind.assistant, text: finalText);
+      _addEntry(entry);
       messages.add(ChatMessage('assistant', finalText));
       _assistantSinceUser = 1;
+      _attachTurnMetrics(entry, turnUsage, durationMs);
+      return;
     }
+    // CMD-080：把本轮输出 tokens / 耗时挂到最后一条最终回答上（动作条读它）。
+    // 中间的小输出不算「最终回答」—— 只认本回合最后一条 assistant。
+    if (turnUsage.output > 0 || durationMs > 0) {
+      for (final entry in entries.reversed) {
+        if (entry.kind == ChatEntryKind.assistant &&
+            entry.seq >= _turnStartSeq) {
+          _attachTurnMetrics(entry, turnUsage, durationMs);
+          break;
+        }
+      }
+    }
+  }
+
+  /// 把一轮的用量 / 耗时写到最终回答条目上（CMD-080）。
+  void _attachTurnMetrics(
+    ChatEntry entry,
+    ({int input, int cacheRead, int cacheCreate, int output, int requests})
+    usage,
+    int durationMs,
+  ) {
+    entry.outputTokens = usage.output;
+    entry.durationMs = durationMs;
+    entry.inputTokens = usage.input;
+    entry.cacheReadTokens = usage.cacheRead;
+    entry.cacheCreateTokens = usage.cacheCreate;
   }
 
   /// 一轮结束结账（v1 `addUsageToTotals`）：优先用 `result.usage`（权威值，含子代理 /
   /// 复盘），拿不到才退回本轮 `usage_delta` 的累计值 —— 回合被取消 / 被强杀时平台照计费，
   /// 账不能一条都不落。
-  void _settleUsage(Object? usage) {
+  ({int input, int cacheRead, int cacheCreate, int output, int requests})
+  _settleUsage(Object? usage) {
     var input = _turnInput;
     var read = _turnRead;
     var create = _turnCreate;
@@ -2368,6 +3507,13 @@ class ChatModel {
     _turnCreate = 0;
     _turnOutput = 0;
     _turnRequests = 0;
+    return (
+      input: input,
+      cacheRead: read,
+      cacheCreate: create,
+      output: output,
+      requests: requests,
+    );
   }
 
   /// 流式增量直接追加，**不做 4000 字截断**。
@@ -2532,6 +3678,67 @@ const Map<String, String> writeToolPathField = {
   'NotebookEdit': 'notebook_path',
 };
 
+/// `ApplyPatch` 补丁头里的文件路径（`Add` / `Update` / `Delete` / `Move to`）。
+///
+/// 只有补丁正文里明确写出的路径才算数；不给的路径不猜（猜错比不显示更糟）。
+List<String> applyPatchPaths(String? detail) {
+  if (detail == null || detail.trim().isEmpty) {
+    return const [];
+  }
+  String? patch;
+  try {
+    final value = jsonDecode(detail);
+    if (value is Map && value['patch'] is String) {
+      patch = value['patch'] as String;
+    }
+  } catch (_) {
+    return const [];
+  }
+  if (patch == null) {
+    return const [];
+  }
+  final out = <String>[];
+  for (final raw in patch.split('\n')) {
+    final line = raw.trimRight();
+    final file = RegExp(r'^\*\*\* (?:Add|Update|Delete) File: (.+)$')
+        .firstMatch(line);
+    final move = RegExp(r'^\*\*\* Move to: (.+)$').firstMatch(line);
+    final path = (file ?? move)?.group(1)?.trim();
+    if (path != null && path.isNotEmpty && !out.contains(path)) {
+      out.add(path);
+    }
+  }
+  return out;
+}
+
+/// 一个写类工具改到的文件路径（`Write` / `Edit` / `NotebookEdit` / `ApplyPatch`）。
+///
+/// 这是路径提取的**唯一入口**：调用侧一律用它，避免四处各写一份（口径漂移会让
+/// 「哪个文件被改了」在不同界面上不一致）。命令类工具不推断（见
+/// `writeToolPathField` 的说明）。
+List<String> writeToolPaths(ChatEntry tool) {
+  if (tool.toolName == 'ApplyPatch') {
+    return applyPatchPaths(tool.detail);
+  }
+  final field = writeToolPathField[tool.toolName];
+  if (field == null) {
+    return const [];
+  }
+  final path = toolArgPath(tool.detail, field);
+  return path == null ? const [] : [path];
+}
+
+/// 成功落盘的写类工具涉及的路径；失败 / 尚未执行（无结果）返回空。
+///
+/// 「是否真的写成功」只认 `tool_result`：`tool_use` 在工具执行前就到，
+/// 拿它当依据会把没批准的写入也标成已修改。
+List<String> successfulWritePaths(ChatEntry tool, ChatEntry? result) {
+  if (result == null || result.text.startsWith('⚠')) {
+    return const [];
+  }
+  return writeToolPaths(tool);
+}
+
 /// 从工具入参 JSON 里取那个路径字段（分片 / 非法 JSON 时返回 null）。
 String? toolArgPath(String? detail, String field) {
   if (detail == null || detail.isEmpty) {
@@ -2567,8 +3774,23 @@ ChatEntry? stepEntryOf(dynamic item) {
       continue;
     }
     switch (value) {
-      case ChatEntryKind.user:
       case ChatEntryKind.assistant:
+        // CMD-080：动作条指标随快照读回（老记录没有这几个键 ⇒ 全 0，动作条只显示图标）。
+        int metric(String key) {
+          final value = item[key];
+          return value is num ? value.toInt() : 0;
+        }
+
+        return ChatEntry(
+          kind: value,
+          text: text,
+          outputTokens: metric('outputTokens'),
+          durationMs: metric('durationMs'),
+          inputTokens: metric('inputTokens'),
+          cacheReadTokens: metric('cacheReadTokens'),
+          cacheCreateTokens: metric('cacheCreateTokens'),
+        );
+      case ChatEntryKind.user:
       case ChatEntryKind.thinking:
       case ChatEntryKind.notice:
       case ChatEntryKind.error:
@@ -2581,9 +3803,27 @@ ChatEntry? stepEntryOf(dynamic item) {
           toolName: name,
           toolUseId: id,
           detail: detail,
+          // CMD-051：专职卡片整块读回（缺失 = 老记录，卡片回落成普通工具卡）。
+          // CMD-051R：`running` **一律复位成 false** —— 快照可能是任务跑到一半时落的，
+          // 还原后没有任何事件会再来收口它，`running: true` 就会在界面上永远转下去。
+          subagent: item['subagent'] == null
+              ? null
+              : SubagentRun.fromJson(item['subagent']).copyWith(running: false),
         );
       case ChatEntryKind.toolResult:
         return ChatEntry(kind: value, toolUseId: id, text: text);
+      case ChatEntryKind.compaction:
+        // 压缩卡片（CMD-045）：正文 / 五段 / 结论全在同一个 chip 里
+        // （`stepsJson` 用 `CompactionRecord.toJson()` 平铺写入，所以这里原样读回）。
+        final record = CompactionRecord.fromJson(item);
+        if (record.isEmpty) {
+          return null;
+        }
+        return ChatEntry(
+          kind: value,
+          text: text.isEmpty ? record.headline : text,
+          compaction: record,
+        );
       default:
         return null;
     }
@@ -2674,6 +3914,7 @@ String? toolCategoryOf(String? toolName) {
       return 'create';
     case 'Edit':
     case 'NotebookEdit':
+    case 'ApplyPatch':
       return 'edit';
     case 'Read':
       return 'read';

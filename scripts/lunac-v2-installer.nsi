@@ -5,7 +5,7 @@
 ;   - The Flutter Windows bundle is shipped recursively (lunac.exe + DLLs + data\).
 ;   - agent.exe is built from core-agent (release) and packed next to lunac.exe.
 ;   - No bundled ext-plugins sections: v2 installs plugins from the market into
-;     Modules\ (never wiped on upgrade -- we only add/overwrite files here).
+;     extensions\market\ (never wiped on upgrade -- we only add/overwrite files here).
 ;
 ; Front-end (2026-11-22):
 ;   - Lunac dark palette (#16181B / #1B1E22 / accent #CFC8BB) on the MUI pages.
@@ -28,7 +28,12 @@
 
 Name "Lunac"
 BrandingText "Lunac"
-!define PRODUCT_VERSION "1.0.1"
+; `PRODUCT_VERSION` is never patched into this tracked file any more: the build passes
+; `makensis /DPRODUCT_VERSION=<x.y.z>` (CMD-025 P1-29). A missing define fails loudly
+; instead of silently shipping 1.0.1 under a newer file name.
+!ifndef PRODUCT_VERSION
+  !error "PRODUCT_VERSION is required: makensis /DPRODUCT_VERSION=<x.y.z>"
+!endif
 OutFile "Lunac-${PRODUCT_VERSION}-Setup.exe"
 InstallDir "$LOCALAPPDATA\Lunac"
 InstallDirRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Lunac" "InstallLocation"
@@ -147,20 +152,37 @@ Function InstallOptionsLeave
   ${NSD_GetState} $CreateDesktopShortcut $1
 FunctionEnd
 
+; ── Scoped process termination (CMD-025 P0-15) ────────────────────
+; `taskkill /f /im agent.exe` matched by name only, so it also killed every
+; unrelated agent.exe on the machine. Only images under $INSTDIR are ours;
+; lunac.exe is asked to close its window first so the tray app can flush.
+; `$$` keeps the PowerShell variables literal (NSIS would otherwise eat them).
+; The owned-path check reads `$$_.Path` (CMD-025R): Get-Process yields
+; System.Diagnostics.Process, which has no ExecutablePath -- that property only
+; exists on Win32_Process, so the old filter compared $null and stopped nothing.
+; The body is a macro so the installer and the uninstaller (un.*) share it.
+!macro STOP_LUNAC_BODY
+  DetailPrint "Stopping running Lunac..."
+  StrCpy $9 "$$dir = '$INSTDIR\'; $$ours = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $$path = ''; try { $$path = [string]$$_.Path } catch {}; ($$path.Length -gt 0) -and $$path.StartsWith($$dir, [StringComparison]::OrdinalIgnoreCase) }); foreach ($$p in $$ours) { if ($$p.ProcessName -eq 'lunac') { try { [void]$$p.CloseMainWindow(); [void]$$p.WaitForExit(5000) } catch {} } }; foreach ($$p in $$ours) { try { if (-not $$p.HasExited) { $$p.Kill(); [void]$$p.WaitForExit(3000) } } catch {} }"
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$9"'
+  Pop $0
+  Sleep 500
+!macroend
+
+Function StopLunacProcesses
+  !insertmacro STOP_LUNAC_BODY
+FunctionEnd
+
 Section "Install" SecCore
   SectionIn RO
   SetOutPath "$INSTDIR"
 
   ; lunac.exe stays resident in the tray; a running instance locks the files.
-  ; agent.exe is a child process -- /im only matches by name, so kill it too.
-  DetailPrint "Stopping running Lunac..."
-  nsExec::ExecToLog 'taskkill /f /im lunac.exe'
-  nsExec::ExecToLog 'taskkill /f /im agent.exe'
-  Sleep 1200
+  Call StopLunacProcesses
 
   ; Full Flutter bundle: lunac.exe, flutter_windows.dll, lunac_core.dll,
-  ; WebView2Loader.dll, native assets, data\ and Modules\ (pet engine).
-  ; File /r only adds/overwrites -- user-installed plugins under Modules\ survive.
+  ; WebView2Loader.dll, native assets, data\ and extensions\market\ (pet engine).
+  ; File /r only adds/overwrites -- user-installed plugins under extensions\market\ survive.
   File /r "LunacV2\*"
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -200,12 +222,21 @@ FunctionEnd
 Section "Uninstall"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Lunac"
 
-  DetailPrint "Stopping Lunac..."
-  nsExec::ExecToLog 'taskkill /f /im lunac.exe'
-  nsExec::ExecToLog 'taskkill /f /im agent.exe'
-  Sleep 1500
+  ; Only images under $INSTDIR are stopped (see STOP_LUNAC_BODY).
+  !insertmacro STOP_LUNAC_BODY
 
-  RMDir /r /REBOOTOK "$INSTDIR"
+  ; P0-15 (CMD-025) / CMD-091: no `RMDir /r /REBOOTOK "$INSTDIR"`. The 5+1
+  ; buckets config\, state\, extensions\ and workspace\ are user data -- an
+  ; upgrade or a downgrade used to wipe them. So the tree is never dropped:
+  ; everything the installer itself wrote is named explicitly here (data\ =
+  ; Flutter runtime, cache\ = rebuildable caches), and the user's own folders
+  ; are only touched after the confirmation below.
+  Delete "$INSTDIR\lunac.exe"
+  Delete "$INSTDIR\agent.exe"
+  Delete "$INSTDIR\*.dll"
+  Delete "$INSTDIR\uninstall.exe"
+  RMDir /r "$INSTDIR\data"
+  RMDir /r "$INSTDIR\cache"
 
   Delete "$SMPROGRAMS\Lunac\Lunac.lnk"
   Delete "$SMPROGRAMS\Lunac\Uninstall.lnk"
@@ -213,4 +244,30 @@ Section "Uninstall"
   Delete "$DESKTOP\Lunac.lnk"
 
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Lunac"
+
+  ; Silent (/S) runs are updater handoffs: never touch user data there.
+  ${IfNot} ${Silent}
+    MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "Also delete your Lunac data?$\r$\n$\r$\nThis removes config, state, extensions and workspace from $INSTDIR.$\r$\nKeep it if you plan to reinstall Lunac later." IDNO lunac_keep_data
+      ; Exactly these subdirectories -- never $INSTDIR itself. The first four
+      ; are the 5+1 user data buckets; the rest are pre-v3 leftovers that only
+      ; an upgraded install can still have.
+      RMDir /r "$INSTDIR\config"
+      RMDir /r "$INSTDIR\state"
+      RMDir /r "$INSTDIR\extensions"
+      RMDir /r "$INSTDIR\workspace"
+      RMDir /r "$INSTDIR\plugins"
+      RMDir /r "$INSTDIR\plugin-data"
+      RMDir /r "$INSTDIR\runtime"
+      RMDir /r "$INSTDIR\sandbox"
+      RMDir /r "$INSTDIR\Modules"
+      RMDir /r "$INSTDIR\ModuleData"
+      RMDir /r "$INSTDIR\skills"
+      RMDir /r "$INSTDIR\tools"
+      RMDir /r "$INSTDIR\prompts"
+    lunac_keep_data:
+  ${EndIf}
+
+  ; Leave the (now empty) install dir behind rather than deleting a folder the
+  ; user may have pointed at something larger.
 SectionEnd
+

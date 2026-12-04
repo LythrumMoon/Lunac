@@ -53,7 +53,7 @@ const CONTINUE_PROMPT: &str =
 static STARTED: AtomicBool = AtomicBool::new(false);
 
 pub fn dir(root: &Path) -> PathBuf {
-    root.join("ModuleData").join("tasks")
+    crate::paths::ai_tasks_dir(root)
 }
 
 pub fn queue_path(root: &Path) -> PathBuf {
@@ -305,7 +305,7 @@ fn claim(root: &Path, id: &str) -> Option<Value> {
         claimed = Some(item.clone());
         Ok(Value::Null)
     });
-    result.ok().and_then(|_| claimed)
+    result.ok().and(claimed)
 }
 
 /// 单条任务的最终结果。
@@ -483,6 +483,9 @@ fn run_round(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动 agent.exe 失败：{e}"))?;
+    // A timed-out agent can leave command descendants holding these pipe handles.
+    // A scoped Job kills the complete tree before we join the output readers.
+    let process_job = crate::child_job::scoped(&child);
     if let Some(mut stdin) = child.stdin.take() {
         let query = if round > 1 { CONTINUE_PROMPT } else { prompt };
         let _ = stdin.write_all(query.as_bytes());
@@ -518,6 +521,7 @@ fn run_round(
             Err(e) => return Err(format!("等待 agent.exe 失败：{e}")),
         }
     };
+    drop(process_job);
     let stdout_text = out_handle.join().unwrap_or_default();
     let stderr_text = err_handle.join().unwrap_or_default();
 
@@ -545,8 +549,8 @@ fn run_round(
         }
     }
 
-    // 证据落 `temp/logs/task-<id>-<epoch>.log`（失败也留），落盘前脱敏。
-    let log_dir = root.join("temp").join("logs");
+    // 证据落 `cache/logs/task-<id>-<epoch>.log`（失败也留），落盘前脱敏。
+    let log_dir = crate::paths::logs_dir(root);
     let _ = std::fs::create_dir_all(&log_dir);
     let log_path = log_dir.join(format!("task-{}-{}.log", id_of(item), now_ms()));
     let _ = std::fs::write(

@@ -116,6 +116,19 @@ impl XudpStream {
                 target = Some((host, port));
             }
             // dataLen 在 meta 之后；不够就留着整帧下次再解。
+            //
+            // **只有带 data 标志位的帧才有 dataLen**（P0-7）：`option & OPTION_DATA == 0`
+            // 的帧（保活 / 纯状态 / 错误上报）到 meta 就结束了，后面直接是下一帧的
+            // metaLen。旧实现对这类帧也去读 2 字节 dataLen，把下一帧的头当成 payload
+            // 长度 —— 之后整条流永久错位（表现为「连上了一会儿就全是乱码 / 直接断开」）。
+            if option & OPTION_DATA == 0 {
+                self.pending.drain(..2 + meta_len);
+                match status {
+                    STATUS_END => return Err("XUDP 会话已被对端关闭".to_string()),
+                    // KEEPALIVE / 其它无数据帧：跳过，接着解下一帧。
+                    _ => continue,
+                }
+            }
             if !self.fill(2 + meta_len + 2)? {
                 return Ok(None);
             }
@@ -129,12 +142,10 @@ impl XudpStream {
             let data = self.pending[data_start..data_start + data_len].to_vec();
             self.pending.drain(..data_start + data_len);
 
-            match status {
-                STATUS_END => return Err("XUDP 会话已被对端关闭".to_string()),
-                STATUS_KEEPALIVE => continue,
-                _ => {}
+            if status == STATUS_END {
+                return Err("XUDP 会话已被对端关闭".to_string());
             }
-            if option & OPTION_DATA == 0 {
+            if status == STATUS_KEEPALIVE {
                 continue;
             }
             let (host, port) = match target {
@@ -361,8 +372,46 @@ mod tests {
         });
         let mut xudp = XudpStream::new(stream);
         // 保活之后直接 EOF ⇒ 如实报「流被对端关闭」，而不是给出空数据报。
-        let error = xudp.recv().err().expect("EOF 必须报错");
+        let error = xudp.recv().expect_err("EOF 必须报错");
         assert!(error.contains("关闭"), "{error}");
+    }
+
+    /// P0-7：`option & OPTION_DATA == 0` 的帧**没有 dataLen**，后面直接是下一帧。
+    ///
+    /// 旧实现无条件读 2 字节 dataLen，把下一帧的 metaLen 当成 payload 长度，整条流
+    /// 从此错位。这里造「无数据 Keep 帧 + 真正的数据帧」：必须解出后者。
+    #[test]
+    fn a_frame_without_the_data_flag_has_no_data_len() {
+        let mut bytes = Vec::new();
+        // ① 无数据 Keep 帧：meta 之后**直接结束**（没有 dataLen）。
+        let mut meta = Vec::new();
+        meta.extend_from_slice(&SESSION_ID.to_be_bytes());
+        meta.push(STATUS_KEEP);
+        meta.push(0); // option = 0，无 data 位
+        bytes.extend_from_slice(&(meta.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(&meta);
+        // ② 紧跟一个带数据的 Keep 帧。
+        let mut meta = Vec::new();
+        meta.extend_from_slice(&SESSION_ID.to_be_bytes());
+        meta.push(STATUS_KEEP);
+        meta.push(OPTION_DATA);
+        meta.push(NETWORK_UDP);
+        meta.extend_from_slice(&53u16.to_be_bytes());
+        meta.extend_from_slice(&encode_address("9.9.9.9"));
+        bytes.extend_from_slice(&(meta.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(&meta);
+        bytes.extend_from_slice(&(4u16).to_be_bytes());
+        bytes.extend_from_slice(b"pong");
+
+        let stream: BoxStream = Box::new(CursorStream {
+            data: bytes,
+            pos: 0,
+        });
+        let mut xudp = XudpStream::new(stream);
+        let (host, port, payload) = xudp.recv().expect("必须能解出数据帧").expect("应有数据");
+        assert_eq!(host, "9.9.9.9");
+        assert_eq!(port, 53);
+        assert_eq!(payload, b"pong", "无数据帧不能吞掉下一帧的头");
     }
 
     struct CursorStream {

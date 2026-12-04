@@ -14,6 +14,7 @@ import 'package:flutter/services.dart';
 
 import '../platform/clipboard_history.dart';
 import '../theme.dart';
+import '../widgets/lunac_controls.dart';
 
 /// 剪贴板历史面板：搜索「剪贴板 / clipboard / 粘贴」进入。
 class ClipboardPanel extends StatefulWidget {
@@ -193,15 +194,11 @@ class _ClipboardPanelState extends State<ClipboardPanel> {
                 ),
               ),
               const Spacer(),
-              TextButton(
+              LunacButton(
+                label: '全部清空',
+                tone: LunacButtonTone.danger,
+                compact: true,
                 onPressed: _clearAll,
-                style: TextButton.styleFrom(
-                  foregroundColor: LunacColors.danger,
-                  visualDensity: VisualDensity.compact,
-                  minimumSize: Size.zero,
-                  padding: const EdgeInsets.symmetric(horizontal: 6),
-                ),
-                child: const Text('全部清空', style: TextStyle(fontSize: 10.5)),
               ),
             ],
           ),
@@ -219,61 +216,61 @@ class _ClipboardPanelState extends State<ClipboardPanel> {
 
   Widget _buildRow(ClipboardEntry entry) {
     final copied = _copied == entry.text;
-    return InkWell(
-      onTap: () => _copy(entry),
-      hoverColor: LunacColors.surfaceHover,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        child: Row(
-          children: [
-            Icon(
-              entry.isFile ? Icons.folder_outlined : Icons.article_outlined,
-              size: 15,
-              color: LunacColors.textMuted,
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+      child: Material(
+        color: LunacColors.background,
+        // 条目卡：8px 硬角 + 1px 发丝描边（与转换面板的文件卡同档）。
+        borderRadius: BorderRadius.circular(8),
+        child: InkWell(
+          onTap: () => _copy(entry),
+          borderRadius: BorderRadius.circular(8),
+          hoverColor: LunacColors.surfaceHover,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+            decoration: BoxDecoration(
+              border: Border.all(color: LunacColors.border),
+              borderRadius: BorderRadius.circular(8),
             ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                entry.preview,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: LunacColors.text,
-                  fontSize: 12.5,
+            child: Row(
+              children: [
+                Icon(
+                  entry.isFile ? Icons.folder_outlined : Icons.article_outlined,
+                  size: 15,
+                  color: LunacColors.textMuted,
                 ),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Text(
-              _metaText(entry),
-              style: TextStyle(
-                color: LunacColors.textDim,
-                fontSize: 10.5,
-              ),
-            ),
-            const SizedBox(width: 8),
-            SizedBox(
-              height: 22,
-              child: TextButton(
-                onPressed: () => _copy(entry),
-                style: TextButton.styleFrom(
-                  foregroundColor: LunacColors.text,
-                  backgroundColor: LunacColors.surfaceHover,
-                  side: BorderSide(color: LunacColors.divider),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(4),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    entry.preview,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: LunacColors.text,
+                      fontSize: 12.5,
+                    ),
                   ),
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  minimumSize: Size.zero,
-                  visualDensity: VisualDensity.compact,
                 ),
-                child: Text(
-                  copied ? '✓ 已复制' : '复制',
-                  style: const TextStyle(fontSize: 10.5),
+                const SizedBox(width: 8),
+                Text(
+                  _metaText(entry),
+                  style: TextStyle(
+                    color: LunacColors.textDim,
+                    fontSize: 10.5,
+                  ),
                 ),
-              ),
+                const SizedBox(width: 8),
+                LunacButton(
+                  label: copied ? '✓ 已复制' : '复制',
+                  tone: copied
+                      ? LunacButtonTone.primary
+                      : LunacButtonTone.secondary,
+                  compact: true,
+                  onPressed: () => _copy(entry),
+                ),
+              ],
             ),
-          ],
+          ),
         ),
       ),
     );

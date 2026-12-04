@@ -210,4 +210,31 @@ void main() {
   test('compact sends a raw compact line, not a user message', () {
     expect(compactPayload(), {'type': 'compact'});
   });
+
+  test('compact carries the /compact focus only when it is not blank', () {
+    // CMD-045：关注点只影响摘要倾向，不改五段结构；空白等于没给。
+    expect(compactPayload(focus: '滚动位置'), {
+      'type': 'compact',
+      'focus': '滚动位置',
+    });
+    expect(compactPayload(focus: '  '), {'type': 'compact'});
+    expect(compactPayload(focus: '\n'), {'type': 'compact'});
+    expect(compactPayload(focus: '  滚动位置  ')['focus'], '滚动位置');
+  });
+
+  test('set_history carries the compaction summary only when present', () {
+    final messages = [
+      {'role': 'user', 'content': '旧问题'},
+    ];
+    final plain = setHistoryPayload(messages);
+    expect(plain.containsKey('compaction_summary'), isFalse);
+    final withSummary = setHistoryPayload(
+      messages,
+      compactionSummary: '## Goal\n补快照',
+    );
+    expect(withSummary['compaction_summary'], '## Goal\n补快照');
+    expect(setHistoryPayload(messages, compactionSummary: '  ').containsKey(
+      'compaction_summary',
+    ), isFalse);
+  });
 }

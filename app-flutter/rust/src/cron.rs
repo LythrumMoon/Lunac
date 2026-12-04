@@ -66,7 +66,7 @@ fn state_guard() -> &'static std::sync::Mutex<()> {
 }
 
 pub fn dir(root: &Path) -> PathBuf {
-    root.join("ModuleData").join("tasks")
+    crate::paths::ai_tasks_dir(root)
 }
 
 pub fn definitions_path(root: &Path) -> PathBuf {
@@ -759,6 +759,10 @@ fn run_agent(root: &Path, job: &Job) -> Result<Outcome, String> {
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动 agent.exe 失败：{e}"))?;
+    // Keep the whole agent process tree scoped to this scheduled run. On timeout
+    // the agent may have grandchildren holding our output pipes open; dropping
+    // this job before joining the readers kills those stragglers too.
+    let process_job = crate::child_job::scoped(&child);
     // 写入 query 后关掉 stdin（drop）⇒ agent 读到 EOF，开始执行。
     if let Some(mut stdin) = child.stdin.take() {
         use std::io::Write as _;
@@ -795,18 +799,17 @@ fn run_agent(root: &Path, job: &Job) -> Result<Outcome, String> {
             Err(e) => return Err(format!("等待 agent.exe 失败：{e}")),
         }
     };
+    drop(process_job);
     let stdout_text = out_handle.join().unwrap_or_default();
     let stderr_text = err_handle.join().unwrap_or_default();
     // `--output-format stream-json`：最后一条 `{"type":"result",...}` 就是本轮收口。
     let parsed = stdout_text
         .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
-        .filter(|value| value.get("type").and_then(Value::as_str) == Some("result"))
-        .next_back()
+        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok()).rfind(|value| value.get("type").and_then(Value::as_str) == Some("result"))
         .unwrap_or(Value::Null);
-    // 日志落 `temp/logs/cron-<id>-<epoch>.log`（失败也留证据）。落盘前脱敏 ——
+    // 日志落 `cache/logs/cron-<id>-<epoch>.log`（失败也留证据）。落盘前脱敏 ——
     // agent 的 stdout 里可能带 key / token（与 v1 的 `mask_secrets` 同口径）。
-    let log_dir = root.join("temp").join("logs");
+    let log_dir = crate::paths::logs_dir(root);
     let _ = std::fs::create_dir_all(&log_dir);
     let log_path = log_dir.join(format!("cron-{}-{}.log", job.id, now_ms()));
     let _ = std::fs::write(
@@ -1084,7 +1087,7 @@ mod tests {
     fn temp_root(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("lunac-cron-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("ModuleData").join("tasks")).unwrap();
+        std::fs::create_dir_all(dir.join("state").join("apps").join("ai").join("tasks")).unwrap();
         dir
     }
 

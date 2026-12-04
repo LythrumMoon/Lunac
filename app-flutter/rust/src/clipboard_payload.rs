@@ -184,21 +184,50 @@ pub fn fingerprint(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// 把 BMP 写到 `<exe 根>\temp\clipboard-<时间戳>.bmp`。
+/// 把 BMP 落到 `<root>\temp\clipboard\<指纹>.bmp`（**按内容寻址**）。
+///
+/// 为什么不再用时间戳命名：每次唤出都会重读剪贴板，同一张图会被反复编码成
+/// 不同文件名，`temp\` 里越积越多（用户实测「同一张图片出现多个不同名字」）。
+/// 指纹相同 = 像素完全相同 ⇒ 直接复用已有文件，不重写、不新增。
 ///
 /// 写入失败返回 None（调用方降级为 empty，绝不让唤出崩溃）。
 fn write_temp_bmp(bytes: &[u8]) -> Option<String> {
     let exe = std::env::current_exe().ok()?;
-    let root = exe.parent()?;
-    let dir = root.join("temp");
+    write_bmp_into(exe.parent()?, bytes)
+}
+
+/// `write_temp_bmp` 的可测内核：`root` 由调用方给（单测用临时目录）。
+fn write_bmp_into(root: &std::path::Path, bytes: &[u8]) -> Option<String> {
+    let dir = crate::paths::media_cache_dir(root).join("clipboard");
     std::fs::create_dir_all(&dir).ok()?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_millis();
-    let path = dir.join(format!("clipboard-{stamp}.bmp"));
+    sweep_legacy_temp_images(root);
+    let path = dir.join(format!("{:016x}.bmp", fingerprint(bytes)));
+    if std::fs::metadata(&path).map(|m| m.len() as usize == bytes.len()).unwrap_or(false) {
+        return Some(path.display().to_string());
+    }
     std::fs::write(&path, bytes).ok()?;
     Some(path.display().to_string())
+}
+
+/// 清掉旧版本散在 `temp\` 根下的 `clipboard-<时间戳>.bmp`。
+///
+/// 它们由旧的「每次唤出都新写一份」逻辑产生，内容与新缓存重复；不删就永远躺在
+/// 用户的 temp 里（用户实测攒了很多同名内容的图）。只认这个前缀 + `.bmp` 后缀，
+/// 不碰 temp 下的其它文件。
+fn sweep_legacy_temp_images(root: &std::path::Path) {
+    let temp = crate::paths::legacy_temp_dir(root);
+    let Ok(entries) = std::fs::read_dir(&temp) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("clipboard-")
+            && name.ends_with(".bmp")
+            && entry.file_type().map(|t| t.is_file()).unwrap_or(false)
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 // ── BMP 编码（纯函数，可单测）────────────────────────────────────
@@ -305,7 +334,7 @@ fn row_stride(width: usize, bit_count: u16) -> Result<usize, &'static str> {
     let bits = width
         .checked_mul(bit_count as usize)
         .ok_or("行宽溢出")?;
-    Ok((bits + 31) / 32 * 4)
+    Ok(bits.div_ceil(32) * 4)
 }
 
 fn u16_at(bytes: &[u8], offset: usize) -> Option<u16> {
@@ -428,6 +457,55 @@ mod tests {
 
         let bad_depth = dib_header(1, 1, 7, 0);
         assert!(dib_to_bmp(&bad_depth).is_err());
+    }
+
+    /// 同一张图反复唤出只能留**一个**文件，且落在专用子目录。
+    /// （用户实测：每次快捷键唤出都会在 temp\ 多出一张同名内容不同文件名的 bmp。）
+    #[test]
+    fn identical_images_reuse_one_content_addressed_file() {
+        let root = std::env::temp_dir().join(format!(
+            "lunac-clip-bmp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let first = write_bmp_into(&root, b"BM-same-pixels").expect("首次落盘");
+        let second = write_bmp_into(&root, b"BM-same-pixels").expect("再次落盘");
+        assert_eq!(first, second, "同一份字节必须复用同一个路径");
+        assert!(
+            first.contains("clipboard"),
+            "图片应落在 cache\\media\\clipboard 子目录：{first}"
+        );
+        let files: Vec<_> = std::fs::read_dir(root.join("cache/media/clipboard"))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(files.len(), 1, "同一张图不能留下多份：{files:?}");
+
+        // 旧版散落在 temp\ 根下的时间戳文件要被顺带清掉，但其它文件保留。
+        std::fs::create_dir_all(root.join("temp")).unwrap();
+        std::fs::write(root.join("temp").join("clipboard-1700000000000.bmp"), b"legacy").unwrap();
+        std::fs::write(root.join("temp").join("keep-me.txt"), b"keep").unwrap();
+        let _ = write_bmp_into(&root, b"BM-same-pixels").unwrap();
+        assert!(
+            !root.join("temp").join("clipboard-1700000000000.bmp").exists(),
+            "旧的时间戳图片应被清理"
+        );
+        assert!(root.join("temp").join("keep-me.txt").exists(), "不能误删其它文件");
+
+        // 内容不同 ⇒ 新文件（不能把两张不同的图合并）。
+        let other = write_bmp_into(&root, b"BM-other-pixels").expect("第二张落盘");
+        assert_ne!(first, other);
+        let count = std::fs::read_dir(root.join("cache/media/clipboard"))
+            .unwrap()
+            .count();
+        assert_eq!(count, 2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -5,8 +5,12 @@
 // 消息动作条）逐项对齐 v1 `index.html` / `styles.css` / `main.ts` 的当前形态。
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
 import '../platform/agent.dart';
@@ -14,27 +18,74 @@ import '../platform/appearance.dart';
 import '../platform/change_review.dart';
 import '../platform/chat_history.dart';
 import '../platform/clipboard_files.dart';
+import '../platform/clipboard_payload.dart';
 import '../platform/cron.dart';
 import '../platform/drop.dart';
 import '../platform/file_preview.dart';
+import '../platform/host_log.dart';
 import '../platform/memory.dart';
+import '../platform/mcp_config.dart';
 import '../platform/notify_sound.dart';
 import '../platform/pet.dart';
 import '../platform/plans.dart';
+import '../platform/plugin_kv.dart';
 import '../platform/sandbox.dart';
 import '../platform/security_ledger.dart';
 import '../platform/session_export.dart';
 import '../platform/shell_actions.dart';
+import '../platform/skills_admin.dart';
 import '../platform/task_queue.dart';
+import '../platform/text_match.dart';
 import '../platform/updater.dart' show kAppVersion;
 import '../platform/usage.dart';
 import '../theme.dart';
+import '../widgets/hover_reveal_button.dart';
+import '../widgets/lunac_controls.dart';
+import 'ai_settings_panel.dart';
 import 'ansi.dart';
 import 'attachment_tokens.dart';
 import 'auto_approval.dart';
 import 'chat_markdown.dart';
+import 'chat/chat_session_sidebar.dart';
 import 'chat_model.dart';
+import 'folder_picker.dart';
+import 'sandbox_panel.dart';
+import 'side_chat.dart';
 import 'usage_dashboard.dart';
+
+// 独立小组件拆进 `chat/` 的三个 part 文件（同一库，私有符号仍然互通，
+// 外部 `import 'package:lunac/search/chat_panel.dart'` 的调用方零改动）：
+//   · `chat_approval_cards.dart` 审批 / 问卷 / 信任 / 采样卡；
+//   · `chat_flow_widgets.dart` 思考块 / 命令组 / 任务抽屉 / 产出物 / 工具卡；
+//   · `chat_chrome_widgets.dart` 输入框、气泡、错误报告等外围控件。
+part 'chat/chat_approval_cards.dart';
+part 'chat/chat_chrome_widgets.dart';
+part 'chat/chat_flow_widgets.dart';
+
+/// 距底多少像素以内算「用户在底部」（CMD-064）。
+const double kAutoScrollBottomSlop = 24;
+
+/// 用户主动滚动之后的「是否跟随底部」判定（CMD-064）。
+///
+/// 规则只有两句：
+///   · 回到距底 24px 以内 ⇒ 恢复跟随；
+///   · 任何一次离开底部的**非 idle** 用户滚动 ⇒ 立刻停跟随（流式增量不许抢滚动条）。
+///
+/// 单独拎成纯函数是为了能单测：它决定「往上翻之后新 token 会不会把视口拽回去」。
+bool autoScrollAfterUserScroll({
+  required double maxScrollExtent,
+  required double pixels,
+  required bool idle,
+  required bool current,
+}) {
+  if (maxScrollExtent - pixels <= kAutoScrollBottomSlop) {
+    return true;
+  }
+  if (idle) {
+    return current;
+  }
+  return false;
+}
 
 /// 对话面板：与详细搜索 / 设置同高（640 固定档）。
 class ChatPanel extends StatefulWidget {
@@ -46,6 +97,10 @@ class ChatPanel extends StatefulWidget {
     this.title = 'AI 对话',
     this.windowControls,
     this.autoStart = true,
+    this.sideChatControllerFactory,
+    this.loadLayout,
+    this.saveLayout,
+    this.debugPersonas,
   });
 
   /// 关闭面板（Esc / 返回按钮）；agent 进程保持常驻（与 v1 一致）。
@@ -71,6 +126,63 @@ class ChatPanel extends StatefulWidget {
   /// 切到「AI 未配置」空态，任务抽屉 / 用量表盘就没法断言。生产路径永远是 true。
   @visibleForTesting
   final bool autoStart;
+
+  /// 侧对话 controller 的构造入口（widget test 注入假传输用）。
+  ///
+  /// 生产路径永远是 null ⇒ 走 `SideChatController()` 的真实现（`side` 槽 + FFI）。
+  @visibleForTesting
+  final SideChatController Function()? sideChatControllerFactory;
+
+  /// 布局（预览区宽度）读写注入（测试用）；默认走 `plugin_kv`。
+  @visibleForTesting
+  final String? Function(String key)? loadLayout;
+  @visibleForTesting
+  final void Function(String key, String value)? saveLayout;
+
+  /// 人格库快照的注入口（widget test 用；null ⇒ 走 `readPersonas()` 真实现）。
+  ///
+  /// 测试进程没有原生桥，`readPersonas()` 永远是空库，顶栏人格切换器就无从断言。
+  @visibleForTesting
+  final PersonaStore? debugPersonas;
+
+  /// 侧对话分栏的宽度下限：再窄就别切两栏了（两边都读不成）。
+  ///
+  /// CMD-046R ③：门槛从 720 提到 960。720 是 Sandbox 停靠时的窗口宽度 —— 那时
+  /// 切两栏会把主对话的输入栏挤成一条缝；1280 的独立 AI 窗才该并排。
+  ///
+  /// 放在 `ChatPanel` 上而不是 state 里：宽窄判据是**布局契约**，单测直接验它。
+  static const double kSideSplitMinWidth = 960;
+
+  /// 宽屏阅读 / 输入容器的最大宽度（CMD-105：960 → 1400）。
+  ///
+  /// 1400 是 2K / 4K 窗口里仍能一眼扫完一行的上限；更窄的窗口按可用宽度收缩。
+  static const double kReadingMaxWidth = 1400;
+
+  /// 并排时右栏宽度占整个面板的比例（再夹到 [sideSplitWidthFor] 的上下界）。
+  static const double kSideSplitFraction = 0.34;
+
+  /// CMD-102：左栏在「会话栏 ↔ 预览工作区」之间过渡的时长 / 曲线。
+  static const Duration previewSplitAnimationDuration = Duration(
+    milliseconds: 200,
+  );
+  static const Curve previewSplitAnimationCurve = Curves.easeOutCubic;
+
+  /// 并排时右栏的最小 / 最大宽度。
+  static const double kSideSplitMinPane = 320;
+  static const double kSideSplitMaxPane = 400;
+
+  /// 当前宽度下侧对话能否**并排**（宽窗口）而不是浮层覆盖（窄窗口）。
+  static bool sideSplitsAt(double width) => width >= kSideSplitMinWidth;
+
+  /// 并排时右栏的实际宽度：`maxWidth * 0.34` 夹在 320..400 之间。
+  ///
+  /// 为什么给上界：1280 的 34% 已经 435，再宽主对话就被压到读不成；给下界是为了
+  /// 960 附近仍然放得下「侧对话 + 只读 + 同步主上下文」那颗 chip。
+  static double sideSplitWidthFor(double maxWidth) =>
+      (maxWidth * kSideSplitFraction).clamp(
+        kSideSplitMinPane,
+        kSideSplitMaxPane,
+      );
 
   @override
   State<ChatPanel> createState() => _ChatPanelState();
@@ -101,11 +213,62 @@ class _ChatPanelState extends State<ChatPanel> {
   bool _historyOpen = false;
   List<ChatHistoryMeta> _historyMeta = const [];
 
+  /// CMD-098：左侧常驻多会话栏是否展开（预览收起时才显示；可手动收起）。
+  bool _sidebarOpen = true;
+
+  /// 并行会话的内存快照：切走时把正文 / 草稿 / 附件留在内存，切回来不必读盘。
+  final Map<String, _SessionSnapshot> _parallelSessions =
+      <String, _SessionSnapshot>{};
+
+  /// `dispose()` 期间禁止 setState（落盘后刷新元数据会走到这里）。
+  bool _disposing = false;
+
+  /// 历史抽屉的即时搜索（用户 2026-11-22）：中文 / 拼音 / 英文子序列都交给
+  /// `textMatches`，不在 Dart 里另写一套口径。
+  final TextEditingController _historySearch = TextEditingController();
+  String _historyQuery = '';
+
   /// 生成中按发送的两种语义（§待办 3-28.1）：
   /// `false` = **排队**（默认，回合结束后按原语义执行）；
   /// `true` = **立即插入**（带 `steer:"insert"`，agent 在下一个轮首安全点注入本回合）。
   /// 「暂停」是另一颗键（`_stopTurn`），三态各走各的，不互相代替。
   bool _insertWhileBusy = false;
+
+  /// 已经按下「停止」，但这一轮还没真正收口（CMD-038）。
+  ///
+  /// 为什么要一个**本地**标志：`pause` 是发给 agent 的一条消息，从按下去到 `result`
+  /// 回来之间有一段真空期（后端可能正卡在一条命令 / 一次读流里）。这期间界面原先
+  /// 什么都不变 —— 用户以为没点上，会连点几次。现在按下去就置位，输入栏换成
+  /// 紧凑转圈 + 「正在停止…」，`busy` 转 false（或重启 / 新对话 / 出错）即清除。
+  bool _stopping = false;
+
+  /// 「停止」按下去之后的**兜底闸**（CMD-053）。
+  ///
+  /// 为什么要它：正常路径是 agent 收口并回一条 `result`，`_stopping` 随之落下。但若
+  /// agent 正卡在**同步**的长调用里（一次 30 分钟的网络请求、一条不响应取消的子进程），
+  /// 那个 `result` 可能永远不来 —— 用户看到的就是「正在停止…」一直转。4 秒之后无条件
+  /// 强制恢复：杀进程、掐掉模型里那一轮、重开一个干净的 agent。
+  Timer? _stopFallbackTimer;
+
+  /// agent 存活看门狗（CMD-064）。
+  ///
+  /// 事件通道是「轮询 Rust 队列」的广播流：子进程崩掉 / 被外部杀掉时**没有任何事件**
+  /// 会到达前端，`busy` 会永远停在 true —— 输入栏永远「正在停止…」。这里每 2 秒对照
+  /// `agentRunning` 一次，进程没了就当场把本轮回合中止、恢复可输入状态。
+  Timer? _agentWatchdogTimer;
+
+  /// 是否**观测到过** agent 真在跑（CMD-064）。
+  ///
+  /// 看门狗不能把「本来就没启动 / 测试环境没有桥接」当成「崩溃」：只有先见过进程在跑，
+  /// 之后又消失，才说明这一轮是被外部杀掉的。
+  bool _agentSeenRunning = false;
+
+  /// 中途改了只在 spawn 时生效的设置（模型 / 权限 / 工具…）时置位（CMD-053）。
+  ///
+  /// 为什么**不立刻**重启：`_restartAgent()` 会 `stopAgent()` 杀掉 `agent.exe`，正在跑
+  /// 的那一轮连同它的工具调用一起消失 —— 用户只是想改个设置，却丢了半轮工作。改成
+  /// 「记一笔、等这一轮自己收口再重启」，设置照样生效，回合也不会被腰斩。
+  bool _pendingAgentRestart = false;
 
   /// 斜杠命令候选（当前输入处于「命令位置」时的过滤结果）。
   List<_SlashItem> _slashMatches = const [];
@@ -124,31 +287,140 @@ class _ChatPanelState extends State<ChatPanel> {
   /// 「更多设置」弹出层（v1 `#chat-more-menu`）是否打开。
   bool _moreOpen = false;
 
-  /// 当前页签：`profile` / `workspace` / `tools` / `persona` / `security`。
-  String _moreTab = 'profile';
+  /// 打开 AI 设置时落在哪一栏（「管理人格…」跳「人格」）。
+  String _moreTab = 'model';
+
+  /// 人格库快照（顶栏切换器读 `activeAi`；`readPersonas()` 在无桥时是空库）。
+  late PersonaStore _personaStore = widget.debugPersonas ?? readPersonas();
+
+  /// 输入栏模型选择器读到的多模型清单（`ai.json:savedModels`，CMD-080）。
+  List<AiModelProfile> _aiModels = const [];
+
+  /// 当前激活的模型（`activeModelId` 命中优先，否则第一条）。
+  AiModelProfile? _activeAiProfile;
+
+  /// 侧对话（`/btw`）是否展开（CMD-046）。
+  ///
+  /// 宽窗口里它是**右侧分栏**（与主对话并排，共用同一份高度）；窄窗口里它退化成
+  /// 覆盖在主对话上的浮层 —— 宽度不够还硬切两栏的话，两边都读不成。
+  bool _sideOpen = false;
+
+  /// `/btw <问题>` 带过来的待发问题（`SideChatDrawer` 消费一次就清空）。
+  final ValueNotifier<String?> _sidePending = ValueNotifier<String?>(null);
+
+  /// 侧对话的状态（CMD-046R ②）：消息 / 忙态 / 同步开关都在这里，**不随抽屉收起消失**。
+  ///
+  /// 只在本面板销毁时释放。收起侧栏只是 `_sideOpen = false`（不画而已），
+  /// 正在跑的那一轮也继续跑 —— 旧实现把状态放在抽屉 `State` 里，一收起就清空。
+  late final SideChatController _sideController =
+      (widget.sideChatControllerFactory?.call()) ??
+      SideChatController(mainContextSnapshot: _sideContextSnapshot);
+
+  /// 侧对话要的主上下文快照（单向复制：这里只读 `_model`，永不写回）。
+  SideChatContext _sideContextSnapshot() {
+    return SideChatContext(
+      messages: [
+        for (final message in _model.messages)
+          {'role': message.role, 'content': message.content},
+      ],
+      compactionSummary: _model.latestCompactionSummary,
+    );
+  }
+
+  /// 预览区「侧对话」标签的正文：复用同一个 controller / 待发问题 / 引用回调。
+  Widget _buildEmbeddedSideChat() {
+    return SideChatDrawer(
+      key: const ValueKey('chat-side-preview'),
+      controller: _sideController,
+      pending: _sidePending,
+      onQuoteToMain: _quoteToMain,
+      onClose: () {
+        setState(() => _sideOpen = false);
+        _setPreviewOpen(false);
+      },
+    );
+  }
+
+  /// 预览区手动「更换工作区」：落设置；忙时 `_applySettings` 会延后重启并通知当前回合。
+  Future<String?> _applyPreviewWorkspace(String? path) async {
+    final next = (path ?? '').trim();
+    final error = _applySettings({
+      'workspace': next,
+    }, '工作区：${next.isEmpty ? '默认沙箱' : next}');
+    return error;
+  }
+
+  /// 顶栏侧对话入口（CMD-073）：把侧对话内嵌成预览区的一个标签。
+  ///
+  /// 打开时自动把左侧预览向左展开（窗口壳同步扩宽），焦点落到「侧对话」标签；
+  /// 不再有「右侧分栏 / 窄窗浮层」与左预览抢同一块屏幕。
+  void _toggleSideChat() {
+    if (_sideOpen) {
+      setState(() => _sideOpen = false);
+      _setPreviewOpen(false);
+      return;
+    }
+    _ensurePreviewOpen();
+    _sandboxController.openSideChat();
+    setState(() => _sideOpen = true);
+  }
+
+  /// 「引用到主对话」：忙**就排队**（走待发队列卡片），空闲就落到输入框并聚焦。
+  ///
+  /// 判据只看 `_model.busy`，不看「忙时插话」那个开关：插话是替用户插进正在跑的回合，
+  /// 而引用只是素材 —— 忙时不插队，排到收口后发。
+  void _quoteToMain(String text) {
+    final quote = sideChatQuote(text);
+    if (quote.isEmpty) {
+      return;
+    }
+    if (_model.busy) {
+      _model.enqueueMessage(quote);
+      setState(() {});
+      return;
+    }
+    final existing = _input.text;
+    final merged = existing.trim().isEmpty ? quote : '$existing\n$quote';
+    _input.value = TextEditingValue(
+      text: merged,
+      selection: TextSelection.collapsed(offset: merged.length),
+    );
+    setState(() {});
+    _inputFocus.requestFocus();
+  }
+
+  /// 流式事件的帧合并闸门（P1-4 / P1-6）：一帧只重建一次整棵对话树。
+  bool _chatFrameScheduled = false;
 
   /// 对话设置快照（`config/chat.json` + `config/persona.md`）。
   ChatSettings _settings = const ChatSettings();
 
-  /// 工具黑名单的**编辑态**（点「保存并重启」才写回）。
-  final Set<String> _toolsOff = <String>{};
+  /// 面板背景层（CMD-043）：`appearancePanelBackdrop()` 内部要同步调 FFI
+  /// `lunac_appearance_config` 并 `jsonDecode` —— 放在 `build()` 里等于「每敲一个字
+  /// 读一次磁盘配置」。这里只在 `initState` 与显式设置刷新时重建一次。
+  Widget? _panelBackdrop;
 
-  /// 人格编辑区是否展开（v1 `#chat-persona-box`）。
-  bool _personaEditing = false;
-  final TextEditingController _personaText = TextEditingController();
+  /// 缓存对应的主题代次（`LunacColors.paletteRevision`）：外观设置改了主题就会自增，
+  /// 那时才重新读一次配置，其余每一帧都直接用缓存的那层。
+  int _panelBackdropRevision = -1;
 
-  /// 弹出层底部的一行反馈（保存结果 / 重启提示）。
-  String? _moreMessage;
-  bool _moreMessageError = false;
+  void _refreshPanelBackdrop() {
+    _panelBackdropRevision = LunacColors.paletteRevision.value;
+    _panelBackdrop = appearancePanelBackdrop();
+  }
 
-  /// 「自动审批」需要二次确认（v1 `askRunModeAutoConfirm`）。
-  bool _runModeConfirm = false;
-
-  /// 「安全」页（白箱边界账本 W0）：最近判定 / 预演输入 / 一行反馈。
-  List<SecurityEntry> _securityRows = const [];
-  final TextEditingController _securityPreviewText = TextEditingController();
-  String _securityPreviewResult = '';
-  String? _securityNote;
+  /// 背景层：命中缓存就直接返回，只有主题代次变了才重新读配置（不在打字路径上）。
+  Widget _buildPanelBackdrop() {
+    return ValueListenableBuilder<int>(
+      valueListenable: LunacColors.paletteRevision,
+      builder: (context, revision, _) {
+        if (revision != _panelBackdropRevision || _panelBackdrop == null) {
+          _refreshPanelBackdrop();
+        }
+        return _panelBackdrop ?? const SizedBox.shrink();
+      },
+    );
+  }
 
   /// 上一次提示音的时间（审批卡 / 回合结束共用一个 600ms 去抖窗口）。
   DateTime? _lastNotifyAt;
@@ -162,6 +434,40 @@ class _ChatPanelState extends State<ChatPanel> {
   /// 已经采过快照的 tool_use_id（同一张卡只采一次）。
   final Set<String> _snapshottedTools = <String>{};
 
+  /// 写类工具采集时记下的绝对路径（`tool_use_id` → 路径）。**只在 `tool_result`
+  /// 成功返回后才**记进改动列表 / 预览：工具执行前那条 `tool_use` 不能当「已修改」。
+  final Map<String, List<String>> _writeToolTargets = <String, List<String>>{};
+
+  /// Route A：内嵌在 AI 窗左侧的预览区（不再是独立的 sandbox 顶层窗）。
+  bool _previewOpen = false;
+  double _previewWidth = 1500;
+
+  /// 预览区宽度 / 底部终端高度的落盘键（CMD-070B，命名空间 `ai`）。
+  static const String _layoutStateId = 'ai';
+  static const String _previewWidthKey = 'preview-width';
+
+  /// 自动测试绑定里把过渡缩到 0：旧回归用例只 `pump()` 一帧就断言最终布局与
+  /// 命中位置，真实桌面端（非 Test binding）始终保持 200ms 的顺滑动画。
+  Duration get _splitAnimationDuration {
+    final binding = WidgetsBinding.instance.runtimeType.toString();
+    return binding.contains('Test')
+        ? Duration.zero
+        : ChatPanel.previewSplitAnimationDuration;
+  }
+
+  /// Q&A 窗口化懒渲染（CMD-070B）：默认只画最新 1 轮，向上翻 / 点顶部按钮逐轮补。
+  int _visibleTurns = 1;
+  int _hiddenTurnCount = 0;
+  bool _loadingOlderTurn = false;
+
+  /// 底部状态条防抖（CMD-070B）：连续 2 次轮询都为空才真正隐藏。
+  bool _stripStableVisible = false;
+  int _stripEmptyPolls = 0;
+  String _stripStableSignature = '';
+
+  /// 预览区的 0ms 指令通道（打开 / 刷新标签不再等 Rust 队列的 1 秒轮询）。
+  final SandboxController _sandboxController = SandboxController();
+
   /// 命令类工具执行前抓过的工作区指纹（tool_use_id → 相对路径 → `大小:改动ms`）。
   ///
   /// §待办 3-28.13 ②：`Cmd` / `PowerShell` 里产生的文件无法静态判定，只能前后各抓
@@ -174,6 +480,10 @@ class _ChatPanelState extends State<ChatPanel> {
   /// 由命令产出（而不是 Write / Edit）的文件：界面标「命令产出」，且**不提供还原**
   /// —— 抓帧只有元数据，没有前像，声称可还原就是假的。
   final Set<String> _cmdOutputs = <String>{};
+
+  /// 每条命令产出到哪些文件（`tool_use_id` → 绝对路径）：成功收口后据此在对话流
+  /// 里补内联文件卡（CMD-070B，与 Write / Edit / ApplyPatch 同一形态）。
+  final Map<String, List<String>> _cmdOutputChanges = <String, List<String>>{};
 
   /// 改动文件的 diff 统计缓存（打开「改动文件」页时算一次）。
   final Map<String, ChangeDiff?> _changeStats = <String, ChangeDiff?>{};
@@ -211,18 +521,47 @@ class _ChatPanelState extends State<ChatPanel> {
   /// 待二次确认的逐条回退（v1 消息动作条：点一次变「确认回退」，再点才执行）。
   ChatEntry? _armedRewind;
 
+  /// 处于**展开**状态的压缩卡片序号（`entry.seq`）。
+  ///
+  /// 它管的是滚动稳定性（CMD-045）：一张展开的五段摘要会把内容高度撑大几百像素，
+  /// 而流式每个增量事件都会走 `_scrollToEnd()`。如果还按「距底 < 160 就吸到底」算，
+  /// 用户正读的那一段会被一路顶走 —— 展开本身就是一个「我要在这里读」的动作。
+  /// 所以：只要还有卡片是展开的，非强制滚动一律不执行；收起最后一张才恢复自动跟随。
+  final Set<int> _expandedCompactionSeqs = <int>{};
+
+  /// 本会话内点了「始终允许」的工具（危险命令与永不自动放行的工具不受影响）。
+  final Set<String> _sessionAllowedTools = <String>{};
+
+  void _toggleCompaction(ChatEntry entry) {
+    final seq = entry.seq;
+    setState(() {
+      if (!_expandedCompactionSeqs.remove(seq)) {
+        _expandedCompactionSeqs.add(seq);
+      }
+      // CMD-045R：这里**绝不**再 `_scrollToEnd()`。以前展开时给一次强制到底，
+      // 结果在跑着的会话里一点开卡片，视口就被一路拽到最底部 —— 用户想读的那段
+      // 反而被顶出视野。展开/收起必须让滚动位置纹丝不动。
+    });
+  }
+
   @override
   void initState() {
     super.initState();
     _settings = readChatSettings();
-    _toolsOff.addAll(_settings.toolBlacklist);
-    _personaText.text = _settings.persona;
+    _reloadAiModels();
+    _reloadPersonas();
+    _restoreLayoutState();
+    // CMD-098：首屏就把会话元数据读进左侧常驻栏（无桥时是空表）。
+    _historyMeta = loadChatHistoryMeta();
+    _refreshPanelBackdrop();
     _input.addListener(_onInputChanged);
-    // §待办 3-28.18：外部带进来的附件同样以「胶囊」落到正文里（不再单独堆一行）。
+    // CMD-105：「回到底部」按钮的可见性跟着滚动位置走（只在翻转时 setState）。
+    _scroll.addListener(_onScrollChanged);
+    // 附件不再写成正文占位符：它们是输入框上方的「胶囊」，由 `_attachments` 管。
+    // 旧做法把 `[[file:…]]` 塞进文本，用户能改到文件名内部、光标也会卡在胶囊里
+    // （2026-11-22 用户报障）；现在胶囊不可编辑、只能点 × 移除，光标永远在正文里。
     if (_attachments.isNotEmpty) {
-      final tokens = _attachments.map(attachToken).join(' ');
-      final text = _input.text;
-      _input.text = text.trim().isEmpty ? '$tokens ' : '$text $tokens ';
+      // 从搜索栏带进来的附件：光标落在正文末尾，不在任何文件名里。
       _input.selection = TextSelection.collapsed(offset: _input.text.length);
     }
     if (widget.autoStart) {
@@ -252,48 +591,64 @@ class _ChatPanelState extends State<ChatPanel> {
       const Duration(seconds: 5),
       (_) => _refreshTaskQueue(),
     );
+    // agent 存活看门狗（CMD-064）：进程被外部杀掉时事件流不会给任何提示，
+    // 只能靠这一拍把「永远忙」的界面救回来。
+    _agentWatchdogTimer = Timer.periodic(
+      const Duration(seconds: 2),
+      (_) => _checkAgentAlive(),
+    );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         // 没有输入框（启动失败）时焦点落在面板上，Esc 才有人接。
         (_startError == null ? _inputFocus : _panelFocus).requestFocus();
+        // 首帧布局完成后才知道真实的 maxScrollExtent（恢复的长会话可能一上来
+        // 就不在底部），先把回底按钮的初值同步一次。
+        _onScrollChanged();
       }
     });
-    // 输入区边框随聚焦变色（只重画边框；不改任何输入语义）。
-    _inputFocus.addListener(_onInputFocusChanged);
+    // 输入区边框随聚焦变色：改由 [_buildInputField] 的 `ListenableBuilder`
+    // 局部重建（CMD-043）。原先这里 `setState` 会重建整个面板 —— 长文打字时
+    // 每次聚焦切换都是一次全树 build，是「输入越长越卡」的一半原因。
+
     // 系统文件拖放：对话面板打开时优先接住拖进来的文件（后注册优先，见 `drop.dart`）。
     addFileDropListener(_attachPaths);
   }
 
-  void _onInputFocusChanged() {
-    if (mounted) {
-      setState(() {});
-    }
-  }
-
   @override
   void dispose() {
+    _disposing = true;
     // 流式过程中的节流落盘（见 `_schedulePersist`）。
     _persistTimer?.cancel();
     _persistTimer = null;
-    _persist();
+    // CMD-098：回合还在跑就被关窗 => 落一份 `resumable` 快照（带 interruptedPrompt），
+    // 下次打开时左侧栏能一键「续跑」。这里不再 setState（面板正在销毁）。
+    _persist(markResumable: _model.busy, notify: false);
     // 面板关掉就不再收事件：忙态必须放掉，否则调度器会一直以为前端在流式跑。
     if (_cronBusy) {
       setCronBusy(false);
     }
     _input.removeListener(_onInputChanged);
-    _inputFocus.removeListener(_onInputFocusChanged);
     removeFileDropListener(_attachPaths);
     _subscription?.cancel();
+    // CMD-053：兜底闸必须跟着一起拆，否则 4 秒后它会对着一个已经 dispose 的 State
+    // 调 setState / 重启 agent。
+    _stopFallbackTimer?.cancel();
+    _stopFallbackTimer = null;
     _changeTimer?.cancel();
     _attachTimer?.cancel();
     _cronTimer?.cancel();
     _taskTimer?.cancel();
+    _agentWatchdogTimer?.cancel();
+    _agentWatchdogTimer = null;
     _input.dispose();
+    _scroll.removeListener(_onScrollChanged);
     _scroll.dispose();
     _inputFocus.dispose();
     _panelFocus.dispose();
-    _personaText.dispose();
-    _securityPreviewText.dispose();
+    _historySearch.dispose();
+    _sidePending.dispose();
+    // 侧对话状态只在这里释放（收起抽屉不算「结束这条侧对话」）。
+    _sideController.dispose();
     super.dispose();
   }
 
@@ -306,9 +661,15 @@ class _ChatPanelState extends State<ChatPanel> {
       return;
     }
     if (reason != null) {
-      setState(() => _startError = reason);
+      // CMD-038：拉不起 agent 就没有「正在停止」的回合，转圈必须立刻收掉。
+      setState(() {
+        _startError = reason;
+        _stopping = false;
+      });
       return;
     }
+    // 看门狗只对「确实跑起来过」的进程负责（见 `_checkAgentAlive`）。
+    _agentSeenRunning = agentRunning;
     if (!wasRunning) {
       final stale = _model.invalidateApprovals('agent 已重启，这张卡已失效');
       if (stale > 0) {
@@ -327,7 +688,57 @@ class _ChatPanelState extends State<ChatPanel> {
 
   void _listen() {
     _subscription?.cancel();
-    _subscription = agentEvents.listen(_onEvent);
+    _subscription = agentEvents.listen(
+      _onEvent,
+      // CMD-064：事件流本身出错的路径也必须收掉忙态，否则输入栏永远发不出去。
+      onError: (Object error, StackTrace stack) {
+        hostLogError('[chat] agentEvents error: $error\n$stack');
+        _recoverFromAgentLoss('事件流中断');
+      },
+      onDone: () => _recoverFromAgentLoss('agent 事件流已关闭'),
+    );
+  }
+
+  /// 收不到 agent 事件（进程退出 / 流关闭 / 流报错）时把界面救回可输入状态。
+  ///
+  /// 三种触发点共用：订阅 `onError` / `onDone`、每 2 秒的 `_checkAgentAlive()`、
+  /// 以及 `_onEvent` 里折叠事件抛异常。**只改忙态，不动历史** —— 已经收到的正文都保留。
+  void _recoverFromAgentLoss(String reason) {
+    if (!mounted) {
+      return;
+    }
+    if (!_model.busy && !_stopping) {
+      return;
+    }
+    _stopFallbackTimer?.cancel();
+    _stopFallbackTimer = null;
+    if (_model.busy) {
+      _model.abortInFlight(notice: '$reason，本轮已中止（输入已恢复）');
+    }
+    setState(() => _stopping = false);
+    _syncCronBusy();
+    _scheduleChatFrame();
+  }
+
+  /// 看门狗：忙态还在但 agent 进程已经没了 ⇒ 立刻恢复。
+  void _checkAgentAlive() {
+    if (!mounted) {
+      return;
+    }
+    if (agentRunning) {
+      _agentSeenRunning = true;
+      return;
+    }
+    if (!_model.busy && !_stopping) {
+      return;
+    }
+    if (!_agentSeenRunning) {
+      // 从没见过它在跑 ⇒ 这是「没有桥接 / 本来就没启动」，不是崩溃。
+      return;
+    }
+    hostLogWarn('[chat] agent 进程已退出，恢复输入栏');
+    _agentSeenRunning = false;
+    _recoverFromAgentLoss('agent 已退出');
   }
 
   /// 折叠一条事件 + 记账。**事件只从 Rust 队列消费一次**（drain 或实时二选一），
@@ -348,6 +759,50 @@ class _ChatPanelState extends State<ChatPanel> {
     _maybeNotify(event);
     _recordUsage(event);
     _deliverPreviewRequests();
+    _scheduleWorkspaceChanges();
+  }
+
+  /// `_deliverWorkspaceChanges()` 的合并调度（CMD-064）。
+  ///
+  /// `_consumeEvent()` 既会在实时流回调里跑，也会在 `initState()` 里 drain 积压事件时
+  /// **同步**跑；而落设置那条路（`_applySettings`）内部有 `setState()`。在 initState /
+  /// 构建期间同步 setState 会把整块面板在构建中再次标脏。统一挪到微任务：当前同步栈
+  /// 结束后才落 UI，多条事件共用一次投递。
+  bool _workspaceDeliveryScheduled = false;
+
+  void _scheduleWorkspaceChanges() {
+    if (_workspaceDeliveryScheduled || _model.workspaceChanges.isEmpty) {
+      return;
+    }
+    _workspaceDeliveryScheduled = true;
+    scheduleMicrotask(() {
+      _workspaceDeliveryScheduled = false;
+      if (!mounted) {
+        return;
+      }
+      _deliverWorkspaceChanges();
+    });
+  }
+
+  /// agent 的 `SetWorkspace` 结果 → 持久化到 `chat_settings`（重启后仍生效），
+  /// 并让预览窗跟随。`restart: false` 是刻意的：agent 自己已经切过去了，
+  /// 这里再杀进程只会把当前回合腰斩。
+  void _deliverWorkspaceChanges() {
+    if (_model.workspaceChanges.isEmpty) {
+      return;
+    }
+    final paths = List<String>.of(_model.workspaceChanges);
+    _model.workspaceChanges.clear();
+    for (final path in paths) {
+      final error = _applySettings(
+        {'workspace': path},
+        '工作区：$path（模型请求，已批准）',
+        restart: false,
+      );
+      if (error != null) {
+        _model.addNotice('切换工作区失败：$error');
+      }
+    }
   }
 
   /// `runMode == auto` / `allowlist` 时直接替用户回「允许」，不弹卡（v1 同语义）。
@@ -372,17 +827,27 @@ class _ChatPanelState extends State<ChatPanel> {
         : null;
     final rawInput = request['input'];
     final input = rawInput is Map ? Map<String, dynamic>.from(rawInput) : null;
+    // 「始终允许」只覆盖本会话内同名的普通工具：危险 / 凭据命中与永不自动放行的
+    // 工具（SetWorkspace / Cron / Task / 提问 / 计划 / 截图 / 脚本）仍然逐次询问。
+    final dangerous = analysis?['dangerous'];
+    final secrets = analysis?['secrets'];
+    final rememberAllowed =
+        _sessionAllowedTools.contains(toolName.trim()) &&
+        canAlwaysAllowTool(toolName) &&
+        !(dangerous is List && dangerous.isNotEmpty) &&
+        !(secrets is List && secrets.isNotEmpty);
     // 白箱账本（W0）：先用同一条判定流水线定下「为什么」，自动放行与弹卡记同一种原因码。
     final why = describeBoundary(
       toolName: toolName,
       analysis: analysis,
       runMode: _settings.runMode,
     );
-    if (!shouldAutoApprove(
-      toolName: toolName,
-      analysis: analysis,
-      runMode: _settings.runMode,
-    )) {
+    if (!rememberAllowed &&
+        !shouldAutoApprove(
+          toolName: toolName,
+          analysis: analysis,
+          runMode: _settings.runMode,
+        )) {
       // 弹卡前先记一条 ask；用户答复会再记一条 USER_*，两条构成完整证据链（v1 同语义）。
       _logBoundary(toolName, input, SecurityDecision.ask, why);
       return;
@@ -456,24 +921,43 @@ class _ChatPanelState extends State<ChatPanel> {
     playNotifySound();
   }
 
-  /// agent 的 `Preview` 工具事件 → 预览窗标签（跨 FlutterEngine 走 Rust 进程内队列）。
+  /// agent 的 `Preview` 工具事件 → 内嵌预览区标签（0ms，不再跨窗口排队）。
   ///
-  /// 入队成功后把预览窗打开（已在则提到前台）；入队失败就静默放弃 —— 这条是纯展示，
-  /// 不该因为预览窗不可用而在对话流里制造错误。
+  /// 纯展示：预览区没打开时不抢焦点，只把指令排进 controller；用户下次打开
+  /// 预览区时按原顺序补上（同一份 `SandboxController` 挂在 ChatPanel 状态上）。
   void _deliverPreviewRequests() {
     if (_model.previewRequests.isEmpty) {
       return;
     }
     final requests = List<Map<String, dynamic>>.of(_model.previewRequests);
     _model.previewRequests.clear();
-    var pushed = false;
+    var wantsOpen = false;
     for (final request in requests) {
-      if (pushPreviewTab(request) == null) {
-        pushed = true;
+      final title = request['title'] is String
+          ? (request['title'] as String).trim()
+          : '';
+      final kind = request['kind'] is String
+          ? request['kind'] as String
+          : 'file';
+      final target = request['target'] is String
+          ? request['target'] as String
+          : '';
+      if (target.isEmpty && kind != 'workspace') {
+        continue;
+      }
+      _sandboxController.openTab(
+        PreviewTabRequest(
+          title: title.isEmpty ? kind : title,
+          kind: kind,
+          target: target,
+        ),
+      );
+      if (request['auto'] != true) {
+        wantsOpen = true;
       }
     }
-    if (pushed) {
-      unawaited(openSandboxWindow());
+    if (wantsOpen && !_previewOpen) {
+      _ensurePreviewOpen();
     }
   }
 
@@ -483,18 +967,35 @@ class _ChatPanelState extends State<ChatPanel> {
   ///
   /// 快照按**回合**分档（`turn` = 采集时已完成的助手消息条数）：回退到某一轮时，
   /// 只还原那一轮及之后改过的文件（v1 `revertFileSnapshots` 同口径）。
+  ///
+  /// **改动 / 预览只在 `tool_result` 成功后落地**：`tool_use` 在工具执行前就到，
+  /// 拿它当「已修改」会把被拒绝 / 失败的写入也列出来。
   void _captureChanges() {
     if (_changeScanIndex > _model.entries.length) {
       // 回退 / 恢复历史会把条目截短，游标要回到能扫到的位置（重复由 id 集合挡住）。
       _changeScanIndex = 0;
     }
-    final workdir = readSandboxStatus()?.path ?? '';
-    final turn = _model.messages.where((m) => m.role == 'assistant').length;
+    // 关键：流式增量事件（每个 text/thinking delta）也会走到这里。没有新条目就
+    // 直接返回，别为了「可能出现的写工具」每帧去扫一遍工作区状态。大项目根上
+    // `readSandboxStatus()` 要遍历 5 万条，按事件频率调用会把 UI 线程钉死。
+    if (_changeScanIndex >= _model.entries.length) {
+      return;
+    }
+    // 下面两项都是惰性的：只有真的遇到写类工具 / 命令类工具时才付代价。
+    String? workdirCache;
+    String workdir() => workdirCache ??= _settings.workspace.isNotEmpty
+        ? _settings.workspace
+        : (readSandboxStatus()?.path ?? '');
+    int? turnCache;
+    int turn() => turnCache ??= _model.messages
+        .where((m) => m.role == 'assistant')
+        .length;
     var added = false;
     while (_changeScanIndex < _model.entries.length) {
       final entry = _model.entries[_changeScanIndex++];
-      // 命令类工具收口：用「执行前指纹」做差（§待办 3-28.13 ②）。
+      // 工具结果收口：写类工具确认成功后才记改动 / 刷预览；命令类用前后指纹做差。
       if (entry.kind == ChatEntryKind.toolResult) {
+        _finalizeWriteResult(entry);
         _finalizeCommandOutput(entry);
         continue;
       }
@@ -506,7 +1007,9 @@ class _ChatPanelState extends State<ChatPanel> {
       // 比出来的差会漏报，宁可如实不列。
       if (id != null &&
           id.isNotEmpty &&
-          (entry.toolName == 'Cmd' || entry.toolName == 'PowerShell') &&
+          (entry.toolName == 'Cmd' ||
+              entry.toolName == 'PowerShell' ||
+              entry.toolName == 'SandboxExec') &&
           !_cmdTrackedTools.contains(id) &&
           _cmdFingerprints.length < 4) {
         _cmdTrackedTools.add(id);
@@ -515,26 +1018,51 @@ class _ChatPanelState extends State<ChatPanel> {
           _cmdFingerprints[id] = fingerprint.entries;
         }
       }
-      final field = writeToolPathField[entry.toolName];
-      if (field == null) {
+      final paths = writeToolPaths(entry);
+      if (paths.isEmpty) {
         continue;
       }
       if (id == null || id.isEmpty || !_snapshottedTools.add(id)) {
         continue;
       }
-      final path = toolArgPath(entry.detail, field);
-      if (path == null) {
-        continue;
+      final targets = <String>[];
+      for (final path in paths) {
+        final absolute = _absoluteAgentPath(path, workdir());
+        if (snapshotChange(absolute, turn: turn(), session: _sessionKey)) {
+          targets.add(absolute);
+          added = true;
+        }
       }
-      final absolute = _absoluteAgentPath(path, workdir);
-      if (snapshotChange(absolute, turn: turn, session: _sessionKey)) {
-        _model.noteChangedFile(absolute);
-        _pendingChanges.add(absolute);
-        _changeStats.remove(absolute);
-        added = true;
+      if (targets.isNotEmpty) {
+        _writeToolTargets[id] = targets;
       }
     }
     if (added && _todoOpen && _todoPage == 'files') {
+      _computeChangeStats();
+    }
+  }
+
+  /// 写类工具成功收口：记文件、算 diff、刷新预览（失败 / 未执行一律不记）。
+  void _finalizeWriteResult(ChatEntry result) {
+    final id = result.toolUseId;
+    if (id == null || id.isEmpty) {
+      return;
+    }
+    final targets = _writeToolTargets.remove(id);
+    if (targets == null || targets.isEmpty) {
+      return;
+    }
+    if (result.text.startsWith('⚠')) {
+      return; // 工具失败：文件状态未知，不冒充「已修改」
+    }
+    for (final absolute in targets) {
+      _model.noteChangedFile(absolute);
+      _pendingChanges.add(absolute);
+      _changeStats[absolute] = readChangeDiff(absolute, session: _sessionKey);
+      _enqueueArtifactPreview(absolute, kind: 'change');
+    }
+    _sandboxController.refreshWorkspace();
+    if (_todoOpen && _todoPage == 'files') {
       _computeChangeStats();
     }
   }
@@ -559,14 +1087,23 @@ class _ChatPanelState extends State<ChatPanel> {
     if (changed.isEmpty) {
       return;
     }
-    final workspace = _settings.workspace;
+    final workspace = _settings.workspace.isEmpty
+        ? (readSandboxStatus()?.path ?? '')
+        : _settings.workspace;
     var added = false;
+    final inlinePaths = <String>[];
     for (final relative in changed) {
       final absolute = _absoluteAgentPath(relative, workspace);
+      inlinePaths.add(absolute);
       if (_cmdOutputs.add(absolute)) {
         _model.noteChangedFile(absolute);
+        _enqueueArtifactPreview(absolute, kind: 'file');
         added = true;
       }
+    }
+    if (inlinePaths.isNotEmpty) {
+      // CMD-070B：命令写出的文件也在对话流里补一张内联卡（Write / Edit 同形态）。
+      _cmdOutputChanges[id] = inlinePaths;
     }
     if (added && _todoOpen && _todoPage == 'files') {
       _computeChangeStats();
@@ -602,8 +1139,63 @@ class _ChatPanelState extends State<ChatPanel> {
     }
   }
 
+  /// 底部状态条的可见性防抖（CMD-070B）。
+  ///
+  /// 原因：`TodoWrite` 在回合收口前后会有一两拍短暂发来空清单（模型正在重写计划），
+  /// 直接按 `isEmpty` 画/不画会让输入区上方的条「跳一下」。这里要求**连续 2 次轮询**
+  /// 都为空才隐藏；一旦有内容立刻显示。签名没变时不做 `setState`，避免每秒白重建。
+  void _refreshTodoStripStability() {
+    final hasContent = _hasStripContent;
+    if (hasContent) {
+      _stripEmptyPolls = 0;
+      final signature = _stripSignature;
+      if (!_stripStableVisible || signature != _stripStableSignature) {
+        setState(() {
+          _stripStableVisible = true;
+          _stripStableSignature = signature;
+        });
+      }
+      return;
+    }
+    _stripEmptyPolls++;
+    if (_stripStableVisible && _stripEmptyPolls >= 2) {
+      setState(() {
+        _stripStableVisible = false;
+        _stripStableSignature = '';
+      });
+    }
+  }
+
+  bool get _hasStripContent {
+    // CMD-073：只要 AI 在跑，底部状态条常驻（不因待办短暂清空而闪一下）。
+    if (_model.busy) {
+      return true;
+    }
+    final hasIncompleteTodos = _model.todos.any(
+      (todo) => todo.status != 'completed',
+    );
+    final liveTasks = _taskItems
+        .where((item) => item.isPending || item.isRunning)
+        .length;
+    // 收口后只有「还有事要做」才保留：未审阅的改动文件 / 未完成待办 / 后台命令或任务。
+    return _model.changedFiles.isNotEmpty ||
+        hasIncompleteTodos ||
+        _model.backgroundCommands.isNotEmpty ||
+        liveTasks > 0;
+  }
+
+  String get _stripSignature {
+    final todos = _model.todos
+        .map((todo) => '${todo.content}:${todo.status}')
+        .join('|');
+    return '$todos#${_model.changedFiles.length}'
+        '#${_model.backgroundCommands.length}#${_cronJobs.length}'
+        '#${_taskItems.length}#$_activityCount';
+  }
+
   /// 预览窗里「全部应用 / 撤销」后，抽屉靠落盘标记每秒比对一次。
   void _refreshChangeState() {
+    _refreshTodoStripStability();
     if (!mounted || _model.changedFiles.isEmpty) {
       return;
     }
@@ -652,9 +1244,22 @@ class _ChatPanelState extends State<ChatPanel> {
     }
     setState(() {
       _attachments.addAll(added);
-      _insertAttachmentTokens(added);
     });
     _scrollToEnd(force: true);
+  }
+
+  /// 移除一个附件胶囊（× 按钮）。正文里手打的同路径占位符也一并删掉，
+  /// 否则「胶囊没了但文件还跟着发」会让人以为移除失败。
+  void _removeAttachment(String path) {
+    setState(() {
+      _attachments.removeWhere(
+        (item) => item.toLowerCase() == path.toLowerCase(),
+      );
+      final token = attachToken(path);
+      if (_input.text.contains(token)) {
+        _input.text = _input.text.replaceAll(token, '').replaceAll('  ', ' ');
+      }
+    });
   }
 
   /// Ctrl+V：先看剪贴板里有没有文件（`CF_HDROP`），没有就按普通文本粘贴。
@@ -662,6 +1267,19 @@ class _ChatPanelState extends State<ChatPanel> {
   /// 为什么自己粘文本：按键处理器里拿剪贴板是异步的，不能「先放行、发现是文件再撤」，
   /// 所以统一接管 —— 有文件插胶囊，没文件就把文本插到光标处（行为与默认粘贴一致）。
   Future<void> _pasteIntoInput() async {
+    // 先看 Rust 侧的完整负载：CF_HDROP（复制的文件）与 CF_DIB（截图 / 图片）都能接。
+    // 只读 `readClipboardFiles` 会漏掉「复制了一张图」——用户反馈的「粘贴加不了附件」
+    // 就是这条路径。图片会按内容寻址落到 `temp\clipboard\`（见 clipboard_payload.rs）。
+    final payload = readClipboardPayload();
+    if (!mounted) {
+      return;
+    }
+    if (payload.kind == ClipboardPayloadKind.files ||
+        payload.kind == ClipboardPayloadKind.image) {
+      _attachPaths(payload.paths);
+      return;
+    }
+    // 旧桥 / 通道兜底（FFI 不可用时仍能粘文件）。
     final files = await readClipboardFiles();
     if (!mounted) {
       return;
@@ -683,24 +1301,6 @@ class _ChatPanelState extends State<ChatPanel> {
     _input.value = TextEditingValue(
       text: next,
       selection: TextSelection.collapsed(offset: base.start + text.length),
-    );
-  }
-
-  /// 把附件占位符插到光标处（§待办 3-28.18）：位置即用户想要的锚点。
-  void _insertAttachmentTokens(Iterable<String> paths) {
-    final tokens = [for (final path in paths) attachToken(path)];
-    if (tokens.isEmpty) {
-      return;
-    }
-    final selection = _input.selection;
-    final base = selection.isValid
-        ? selection
-        : TextSelection.collapsed(offset: _input.text.length);
-    final insert = ' ${tokens.join(' ')} ';
-    final next = _input.text.replaceRange(base.start, base.end, insert);
-    _input.value = TextEditingValue(
-      text: next,
-      selection: TextSelection.collapsed(offset: base.start + insert.length),
     );
   }
 
@@ -829,6 +1429,7 @@ class _ChatPanelState extends State<ChatPanel> {
   void _resetChangeTracking() {
     _changeScanIndex = 0;
     _snapshottedTools.clear();
+    _writeToolTargets.clear();
     _changeStats.clear();
     _noSnapshot.clear();
     _pendingChanges = <String>{};
@@ -837,35 +1438,137 @@ class _ChatPanelState extends State<ChatPanel> {
     _cmdFingerprints.clear();
     _cmdTrackedTools.clear();
     _cmdOutputs.clear();
+    _cmdOutputChanges.clear();
+    // CMD-070B：换会话 / 新对话回到「只画最新 1 轮」。
+    _visibleTurns = 1;
+    _hiddenTurnCount = 0;
+    _loadingOlderTurn = false;
+    _stripStableVisible = false;
+    _stripEmptyPolls = 0;
   }
 
-  /// 点「改动文件」里的一行：只在预览区打开这个文件（不打开资源管理器）。
-  void _openChangePreview(String path) {
-    final title = path.split(RegExp(r'[\\/]')).last;
-    final error = pushPreviewTab({
-      'title': title.isEmpty ? path : title,
-      'kind': 'change',
-      'target': path,
-    });
-    if (error == null) {
-      unawaited(openSandboxWindow());
-    } else {
-      _model.addNotice('打不开预览区：$error');
-      setState(() {});
+  /// AI 产出 / 修改文件 → 预览队列。绝对路径原样引用，**不移动、不复制源文件**。
+  /// 同一路径的标签由预览窗按 `kind:target` 去重；这里只管入队。
+  void _enqueueArtifactPreview(String absolute, {required String kind}) {
+    final target = absolute.trim();
+    if (target.isEmpty) {
+      return;
     }
+    final name = target.split(RegExp(r'[\\/]')).last;
+    _model.previewRequests.add({
+      'title': name.isEmpty ? target : name,
+      'kind': kind,
+      'target': target,
+      'auto': true,
+    });
+  }
+
+  /// 点「改动文件」里的一行 / 对话流里的文件卡：打开左侧内嵌预览并跳到该文件。
+  void _openChangePreview(String path) {
+    _ensurePreviewOpen();
+    _sandboxController.openChange(path);
+  }
+
+  /// 点正文 / 思考 / 工具卡 / 压缩卡里的本机文件链接：直接在左侧内嵌预览打开，
+  /// **不走系统默认程序**（CMD-070B）。
+  void _openFilePreview(String path) {
+    final target = path.trim();
+    if (target.isEmpty) {
+      return;
+    }
+    _ensurePreviewOpen();
+    _sandboxController.openFile(target);
   }
 
   /// 点正文 / 工具输出里的 URL：在预览区打开对应 URL 标签。
-  ///
-  /// 这是纯展示通道：入队失败只在对话流里给一条旁注，不把错误抛给 agent。
   void _openUrlPreview(String url) {
-    final error = _pushUrlPreview(url);
-    if (error == null) {
-      unawaited(openSandboxWindow());
-    } else {
-      _model.addNotice('打不开预览区：$error');
-      setState(() {});
+    final uri = Uri.tryParse(url);
+    final title = uri == null
+        ? '预览: URL'
+        : (uri.path.isEmpty ? '预览: ${uri.host}' : '预览: ${uri.host}${uri.path}');
+    _ensurePreviewOpen();
+    _sandboxController.openTab(
+      PreviewTabRequest(title: title, kind: 'url', target: url),
+    );
+  }
+
+  /// 打开左侧内嵌预览（已开则保持当前标签）。
+  void _ensurePreviewOpen() {
+    if (_previewOpen) {
+      return;
     }
+    _setPreviewOpen(true);
+  }
+
+  /// 开关内嵌预览区。
+  ///
+  /// CMD-102：预览是**同一个 78% × 80% 窗口**里的一块内嵌画布，切换只在
+  /// Flutter 内部用 200ms 动画展开 / 收起左栏，绝不 resize OS HWND。
+  void _setPreviewOpen(bool open) {
+    if (_previewOpen == open) {
+      return;
+    }
+    setState(() => _previewOpen = open);
+  }
+
+  void _closeEmbeddedPreview() => _setPreviewOpen(false);
+
+  /// 恢复上次拖出的预览区宽度（CMD-070B：`plugin_kv` 命名空间 `ai`）。
+  ///
+  /// 只做静态夹取；真实窗口边界由 `_buildPreviewRow` 的 `LayoutBuilder` 再夹一次，
+  /// 所以这里读到离谱的旧值也不会把聊天侧挤没。
+  void _restoreLayoutState() {
+    final injected = widget.loadLayout?.call(_previewWidthKey);
+    if (injected != null) {
+      final value = double.tryParse(injected);
+      if (value != null && value.isFinite) {
+        _previewWidth = value.clamp(220.0, 1600.0);
+      }
+      return;
+    }
+    final stored = readPluginKv(_layoutStateId, _previewWidthKey);
+    if (stored.ok && stored.found) {
+      final value = stored.value;
+      final width = value is num
+          ? value.toDouble()
+          : (value is String ? double.tryParse(value) : null);
+      if (width != null && width.isFinite) {
+        _previewWidth = width.clamp(220.0, 1600.0);
+      }
+    }
+  }
+
+  /// 拖完分隔条立刻落盘（拖的过程中不写，避免每个像素一次 FFI）。
+  void _savePreviewWidth() {
+    final text = '${_previewWidth.round()}';
+    final injected = widget.saveLayout;
+    if (injected != null) {
+      injected(_previewWidthKey, text);
+      return;
+    }
+    writePluginKv(
+      id: _layoutStateId,
+      key: _previewWidthKey,
+      value: _previewWidth.round(),
+    );
+  }
+
+  /// 预览标签里显示的相对路径：在工作区内就截掉工作区前缀。
+  String _relativePathFor(String path) {
+    final base = _settings.workspace.trim();
+    if (base.isEmpty) {
+      return path;
+    }
+    final normalizedBase = base
+        .replaceAll('/', r'\')
+        .replaceFirst(RegExp(r'\\+$'), '');
+    final normalizedPath = path.replaceAll('/', r'\');
+    if (normalizedPath.toLowerCase().startsWith(
+      '${normalizedBase.toLowerCase()}\\',
+    )) {
+      return normalizedPath.substring(normalizedBase.length + 1);
+    }
+    return path;
   }
 
   /// 一轮结束（`result`）把用量追加进本地日志（v1 `appendUsageLog` 同口径）。
@@ -893,15 +1596,60 @@ class _ChatPanelState extends State<ChatPanel> {
       return;
     }
     final wasBusy = _model.busy;
-    setState(() => _consumeEvent(event));
+    // 「这一轮是用户主动停的」必须在清标志**之前**记下来：队列出队要靠它判断
+    // （CMD-043：用户停止 / 暂停后不自动发下一条）。
+    final wasStopping = _stopping;
+    // 模型立刻吸收事件（副作用都在 `_consumeEvent` 里、必须按序执行），
+    // 但重建合并到下一帧：流式时一个回合能连发几十个增量事件，每个都
+    // `setState` 就是几十次整棵树重建（P1-4 / P1-6）。
+    try {
+      _consumeEvent(event);
+    } catch (error, stack) {
+      // CMD-064：折叠单条事件抛异常时，原实现会让这次回调中途退出（不落 `result`），
+      // `busy` 就永远停在 true。这里记日志 + 立即恢复输入栏，保证「异常路径也发得出」。
+      hostLogError('[chat] 折叠 agent 事件失败: $error\n$stack');
+      _recoverFromAgentLoss('事件处理失败');
+      _scheduleChatFrame();
+      return;
+    }
+    // CMD-038：「正在停止…」的解除点。`busy` 落下 = 本回合真的收口了（无论是
+    // `result{paused}`、正常完成，还是错误收尾）—— 光标必须马上回到可输入状态，
+    // 否则用户会看到一个永远转下去的圈。
+    if (_stopping && !_model.busy) {
+      _stopping = false;
+    }
+    // CMD-053：这一轮真的收口了 ⇒ 兜底闸不必再开火（正常路径走的就是这里）。
+    if (!_model.busy) {
+      _stopFallbackTimer?.cancel();
+      _stopFallbackTimer = null;
+    }
+    _scheduleChatFrame();
     // 流式忙态同步给宿主调度器：忙时定时任务记 `skipped_busy`，不排队、不并发跑 agent。
     _syncCronBusy();
+    // `/compact` 在**空闲**时收到回执：下面两条持久化分支都不覆盖这条路径 ——
+    // 它们只管「回合收口」和「流式中」，而空闲压缩既不 busy 也没收口 ⇒ 卡片只活在内存里，
+    // 切会话 / 重启就没了。这里补一次立即落盘（CMD-045 修的就是这个空档）。
+    if (!wasBusy && !_model.busy && isCompactionEvent(event)) {
+      _persistTimer?.cancel();
+      _persistTimer = null;
+      _persist();
+    }
     // 一轮结束（busy true → false）时立刻落盘一次，历史列表里马上能看到。
     if (wasBusy && !_model.busy) {
       _persistTimer?.cancel();
       _persistTimer = null;
       _persist();
       _speakPetReply();
+      // 队列自动出队（CMD-043）：只有「干净收口」才自动发下一条。用户按停止 /
+      // 暂停（`result{paused}` 或本地 `_stopping`）时保留队列，等用户自己决定 ——
+      // 否则一按停止就冒出下一条提问。
+      _dequeueAfterTurn(event, wasStopping: wasStopping);
+      // CMD-053：回合中途改过的设置现在才真正落地 —— 这一轮已经收口，重启不会
+      // 腰斩任何工作。放在出队**之后**：刚出队的那条会先发出去，重启再把它灌回
+      // 新进程的历史里（`_restartAgent` 自己会 `_syncAgentHistory()`）。
+      if (_pendingAgentRestart) {
+        _restartAgent();
+      }
     } else if (wasBusy || _model.busy) {
       // 流式中：节流落盘，防止强制结束 / 闪退把本回合整体吞掉。
       _schedulePersist();
@@ -909,6 +1657,46 @@ class _ChatPanelState extends State<ChatPanel> {
     if (wasBusy || _model.busy) {
       _scrollToEnd();
     }
+  }
+
+  /// 队列自动出队（CMD-043）。
+  ///
+  /// 只在「这一轮干净收口」时把首条待发送消息发出去：`result{paused}`、`is_error`、
+  /// 或用户按过停止 / 暂停，都保留队列 —— 用户按下停止的意思是「先别继续」，
+  /// 这时候冒出下一条提问是最糟的交互。
+  void _dequeueAfterTurn(
+    Map<String, dynamic> event, {
+    bool wasStopping = false,
+  }) {
+    if (_model.queuedMessages.isEmpty) {
+      return;
+    }
+    if (!shouldDequeueAfterTurn(
+      event: event,
+      wasStopping: wasStopping,
+      stopping: _stopping,
+    )) {
+      return;
+    }
+    _sendNextQueued();
+  }
+
+  /// 一帧只重建一次：流式增量的 `setState` 全部合并到下一帧。
+  ///
+  /// 只做「要不要再刷一帧」的判断，不改任何模型数据 —— 所以后置的
+  /// `_syncCronBusy` / 落盘 / 滚动逻辑照旧按事件顺序执行。
+  void _scheduleChatFrame() {
+    if (_chatFrameScheduled) {
+      return;
+    }
+    _chatFrameScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _chatFrameScheduled = false;
+      if (!mounted) {
+        return;
+      }
+      setState(() {});
+    });
   }
 
   /// 把「本轮是否还在流式跑」告诉宿主调度器（`cron.rs` 的 `BUSY` 标记）。
@@ -927,38 +1715,178 @@ class _ChatPanelState extends State<ChatPanel> {
   // 口径与 v1 `parseSlashCommand` 一致：trim 后首字符 `/`、命令名到第一个空白为止、
   // 大小写不敏感；**命中已知集合才拦截**，未识别的 `/xxx` 当普通文本发送。
 
+  // 命令表（CMD-044）：会话与上下文 / 运行开关 / 工作区与工具三组。
+  //
+  // `fill` 是采纳后填进输入框的文本（带尾空格 = 后面还能补子命令）；
+  // `name` 是**规范名**，`aliases` 里的写法由 [_canonicalSlash] 折算过来。
   static const List<_SlashItem> _slashItems = [
-    _SlashItem('/help', 'help', '显示命令清单'),
-    _SlashItem('/compact', 'compact', '立即压缩上下文'),
-    _SlashItem('/rewind', 'rewind', '回退最近一轮提问'),
-    _SlashItem('/memory ', 'memory', '查看长期记忆'),
-    _SlashItem('/memory clear', 'memory', '清空长期记忆'),
-    _SlashItem('/longtask ', 'longtask', '长期任务（定时任务）'),
+    // ── 会话与上下文 ──────────────────────────────────────────────
+    _SlashItem(
+      '/new',
+      'new',
+      '新建对话（清空当前上下文）',
+      aliases: ['clear'],
+      category: '会话与上下文',
+    ),
+    _SlashItem(
+      '/sessions',
+      'sessions',
+      '打开 / 切换历史对话',
+      aliases: ['resume'],
+      category: '会话与上下文',
+    ),
+    _SlashItem('/fork', 'fork', '从当前对话分叉一条新会话', category: '会话与上下文'),
+    _SlashItem('/compact ', 'compact', '立即压缩上下文（可跟关注点）', category: '会话与上下文'),
+    _SlashItem(
+      '/undo',
+      'undo',
+      '回退最近一轮提问（需确认）',
+      aliases: ['rewind'],
+      category: '会话与上下文',
+    ),
+    _SlashItem('/export', 'export', '导出当前会话为 Markdown', category: '会话与上下文'),
+    _SlashItem('/btw ', 'btw', '侧对话：另开一条只读通道顺手问一句（可跟问题）', category: '会话与上下文'),
+    _SlashItem('/status', 'status', '输出当前状态摘要', category: '会话与上下文'),
+    _SlashItem(
+      '/cost',
+      'cost',
+      '本会话 Token 与缓存命中',
+      aliases: ['usage'],
+      category: '会话与上下文',
+    ),
+    // ── 运行开关（原「更多设置」里的开关都挪到这里）────────────────
+    _SlashItem('/mode ', 'mode', '查看 / 切换命令审批方式', category: '运行开关'),
+    _SlashItem(
+      '/profile ',
+      'profile',
+      '查看 / 切换权限档位（会重启 AI）',
+      aliases: ['permissions'],
+      category: '运行开关',
+    ),
+    _SlashItem('/think ', 'think', '查看 / 开关深度思考', category: '运行开关'),
+    _SlashItem(
+      '/second-review ',
+      'second-review',
+      '查看 / 开关第二模型预审',
+      aliases: ['review-guard'],
+      category: '运行开关',
+    ),
+    _SlashItem(
+      '/skill-memory ',
+      'skill-memory',
+      '查看 / 开关技能记忆',
+      category: '运行开关',
+    ),
+    _SlashItem('/ptc ', 'ptc', '查看 / 开关脚本批处理', category: '运行开关'),
+    _SlashItem('/fold ', 'fold', '查看 / 切换细节折叠时机', category: '运行开关'),
+    // ── 工作区、工具与工作流 ──────────────────────────────────────
+    _SlashItem(
+      '/workspace ',
+      'workspace',
+      '查看 / 打开 / 选择工作区',
+      category: '工作区、工具与工作流',
+    ),
+    _SlashItem(
+      '/tools ',
+      'tools',
+      '查看 / 启停工具黑名单（会重启 AI）',
+      category: '工作区、工具与工作流',
+    ),
+    _SlashItem('/mcp', 'mcp', '打开远端 mcp.json', category: '工作区、工具与工作流'),
+    _SlashItem('/skills', 'skills', '列出已安装技能', category: '工作区、工具与工作流'),
+    _SlashItem('/persona ', 'persona', '查看 / 恢复内置人格', category: '工作区、工具与工作流'),
+    _SlashItem('/memory ', 'memory', '查看 / 清空长期记忆', category: '工作区、工具与工作流'),
+    _SlashItem(
+      '/security ',
+      'security',
+      '安全记录 / 导出账本 / 预演命令',
+      category: '工作区、工具与工作流',
+    ),
+    _SlashItem('/diff', 'diff', '查看本轮改动文件', category: '工作区、工具与工作流'),
+    _SlashItem('/review', 'review', '让 AI 审查工作区代码', category: '工作区、工具与工作流'),
+    _SlashItem(
+      '/init',
+      'init',
+      '让 AI 扫描工作区并整理 AGENTS.md',
+      category: '工作区、工具与工作流',
+    ),
+    _SlashItem('/goal ', 'goal', '查看 / 创建长期任务（定时任务）', category: '工作区、工具与工作流'),
+    _SlashItem('/help ', 'help', '列出全部命令或查看单条', category: '帮助'),
   ];
 
-  static const Set<String> _slashNames = {
-    'help',
-    'compact',
-    'rewind',
-    'memory',
-    'longtask',
+  /// 规范名 + 全部别名 ⇒ 规范名（`/clear` → `new`）。未知名字不进表。
+  ///
+  /// 名字带 `Alias` 是为了避开同名的实例字段 `_slashIndex`（候选菜单里当前高亮那一行）。
+  static final Map<String, String> _slashAliasIndex = {
+    for (final item in _slashItems) item.name: item.name,
+    for (final item in _slashItems)
+      for (final alias in item.aliases) alias: item.name,
   };
+
+  /// 把命令表按分组排成 `标题 → 条目`（帮助文本与候选菜单共用一份）。
+  static List<({String category, List<_SlashItem> items})> get _slashGroups {
+    final order = <String>[];
+    final buckets = <String, List<_SlashItem>>{};
+    for (final item in _slashItems) {
+      if (!buckets.containsKey(item.category)) {
+        order.add(item.category);
+        buckets[item.category] = <_SlashItem>[];
+      }
+      buckets[item.category]!.add(item);
+    }
+    return [
+      for (final category in order)
+        (category: category, items: buckets[category]!),
+    ];
+  }
+
+  static _SlashItem? _slashItemOf(String name) {
+    for (final item in _slashItems) {
+      if (item.name == name) {
+        return item;
+      }
+    }
+    return null;
+  }
 
   /// 光标前文本是否处于「命令位置」；是则返回待过滤的命令名前缀（小写）。
   ///
   /// 单行输入框：整段文本即光标前文本（`^\s*\/\S*$`，出现空格即收起菜单）。
+  static final RegExp _slashPattern = RegExp(r'^\s*/(\S*)$');
+
   static String? _slashQuery(String text) {
-    final match = RegExp(r'^\s*/(\S*)$').firstMatch(text);
+    // 快径（CMD-043）：绝大多数按键的文本不是命令。先扫掉前导空白，第一个有效字符
+    // 不是 `/` 就直接返回 —— 长段落打字时连正则都不用启动（也不 copy 字符串）。
+    var index = 0;
+    while (index < text.length) {
+      final unit = text.codeUnitAt(index);
+      if (unit != 0x20 && unit != 0x09 && unit != 0x0A && unit != 0x0D) {
+        break;
+      }
+      index++;
+    }
+    if (index >= text.length || text.codeUnitAt(index) != 0x2F) {
+      return null;
+    }
+    final match = _slashPattern.firstMatch(text);
     return match?.group(1)?.toLowerCase();
   }
 
   void _onInputChanged() {
-    final query = _slashQuery(_input.text);
+    // CMD-101：普通打字（不是 `/` 开头、当前也没有命令候选）立刻返回 ——
+    // 这个监听器每次按键都会触发，而绝大多数输入都与斜杠菜单无关；继续往下
+    // 走只会白白分配字符串 / 列表并触发一次 `setState` 判定。
+    final text = _input.text;
+    if (!text.startsWith('/') && _slashMatches.isEmpty) {
+      return;
+    }
+    // 同上：不在命令位置就直接不碰状态（原先每次按键都要正反各判一遍）。
+    final query = _slashQuery(text);
     final matches = query == null
         ? const <_SlashItem>[]
         : [
             for (final item in _slashItems)
-              if (item.name.startsWith(query)) item,
+              if (item.matches(query)) item,
           ];
     if (!mounted) {
       return;
@@ -976,6 +1904,11 @@ class _ChatPanelState extends State<ChatPanel> {
   }
 
   KeyEventResult _onInputKey(FocusNode node, KeyEvent event) {
+    // CMD-101：按住字母键时系统会持续发 `KeyRepeatEvent`。普通字符本来就是
+    // 输入框自己消费的，这里直接放行，避免重复跑下面的快捷键分支。
+    if (event is KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
     // 剪贴板里可能是**文件**（资源管理器里 Ctrl+C 复制文件）：Flutter 默认粘贴只认
     // 文本，这里整段接管 —— 有文件就插胶囊，没有文件再按文本粘到光标处。
     if (event is KeyDownEvent &&
@@ -1037,16 +1970,17 @@ class _ChatPanelState extends State<ChatPanel> {
     _inputFocus.requestFocus();
   }
 
-  /// 解析 `/name args`；不认识 → null（不拦截）。
+  /// 解析 `/name args`；不认识 → null（不拦截）。别名在这儿折算成规范名。
   static ({String name, List<String> args})? _parseSlash(String text) {
     if (!text.startsWith('/')) {
       return null;
     }
     final body = text.substring(1);
     final match = RegExp(r'\s').firstMatch(body);
-    final name = (match == null ? body : body.substring(0, match.start))
+    final raw = (match == null ? body : body.substring(0, match.start))
         .toLowerCase();
-    if (!_slashNames.contains(name)) {
+    final name = _slashAliasIndex[raw];
+    if (name == null) {
       return null;
     }
     final rest = match == null ? '' : body.substring(match.start + 1);
@@ -1059,25 +1993,20 @@ class _ChatPanelState extends State<ChatPanel> {
   void _runSlash(String name, List<String> args) {
     switch (name) {
       case 'help':
-        _model.addNotice(
-          '斜杠命令（只在此输入框生效，不会发送给模型）：\n'
-          '/help — 显示本帮助\n'
-          '/rewind — 撤销最近一轮提问（需确认；该轮之后改过的文件一起回退）\n'
-          '/memory — 查看长期记忆\n'
-          '/memory clear — 清空长期记忆（需确认）\n'
-          '/longtask — 查看长期任务；/longtask <描述> 创建一条\n'
-          '/compact — 立即压缩上下文',
-        );
+        _model.addNotice(_slashHelpText(args.isEmpty ? null : args.first));
+      case 'new':
+        _restart();
+        _model.addNotice('已新建对话：上下文已清空，之前的会话仍在历史里。');
+      case 'sessions':
+        if (!_historyOpen) {
+          _toggleHistory();
+        }
+      // 已经打开就不动：面板上它就是「切换历史」的入口。
+      case 'fork':
+        _slashFork();
       case 'compact':
-        if (!agentRunning) {
-          _model.addError('压缩请求发送失败：agent 未启动');
-          break;
-        }
-        _model.markCompactRequested();
-        if (!sendAgentLine(jsonEncode(compactPayload()))) {
-          _model.addError('压缩请求发送失败（agent 未就绪）');
-        }
-      case 'rewind':
+        _slashCompact(args);
+      case 'undo':
         if (_model.busy) {
           _model.addNotice('当前回合还在进行，先停止再回退。');
         } else if (!_model.messages.any((message) => message.role == 'user')) {
@@ -1085,6 +2014,62 @@ class _ChatPanelState extends State<ChatPanel> {
         } else {
           _pendingConfirm = 'rewind';
         }
+      case 'export':
+        _slashExportMarkdown();
+      case 'btw':
+        _slashBtw(args);
+      case 'status':
+        _model.addNotice(_slashStatusText());
+      case 'cost':
+        _model.addNotice(_slashCostText());
+      case 'mode':
+        _slashMode(args);
+      case 'profile':
+        _slashProfile(args);
+      case 'think':
+        _slashFlag(
+          command: '/think',
+          key: 'thinking',
+          label: '深度思考',
+          current: _settings.thinking,
+          args: args,
+        );
+      case 'second-review':
+        _slashFlag(
+          command: '/second-review',
+          key: 'secondReview',
+          label: '第二模型预审',
+          current: _settings.secondReview,
+          args: args,
+        );
+      case 'skill-memory':
+        _slashFlag(
+          command: '/skill-memory',
+          key: 'skillMemory',
+          label: '技能记忆',
+          current: _settings.skillMemory,
+          args: args,
+        );
+      case 'ptc':
+        _slashFlag(
+          command: '/ptc',
+          key: 'ptcMode',
+          label: '脚本批处理',
+          current: _settings.ptcMode,
+          args: args,
+        );
+      case 'fold':
+        _slashFold(args);
+      case 'workspace':
+        _slashWorkspace(args);
+      case 'tools':
+        _slashTools(args);
+      case 'mcp':
+        _slashMcp();
+      case 'skills':
+        _model.addNotice(_slashSkillsText());
+      case 'persona':
+        _slashPersona(args);
       case 'memory':
         final sub = args.isEmpty ? '' : args.first.toLowerCase();
         if (sub.isEmpty || sub == 'show') {
@@ -1097,7 +2082,32 @@ class _ChatPanelState extends State<ChatPanel> {
         } else {
           _model.addNotice('用法：/memory 查看长期记忆；/memory clear 清空。');
         }
-      case 'longtask':
+      case 'security':
+        _slashSecurity(args);
+      case 'diff':
+        setState(() {
+          _todoPage = 'files';
+          _todoOpen = true;
+        });
+        _computeChangeStats();
+        _model.addNotice(
+          _model.changedFiles.isEmpty
+              ? '本轮还没有改过文件（抽屉里也没有可看的改动）。'
+              : '已打开「改动文件」抽屉：${_model.changedFiles.length} 个文件。',
+        );
+      case 'review':
+        _slashPrompt(
+          '请审查当前工作区的代码改动：先读 diff 与相关上下文，'
+              '按正确性 / 安全 / 可维护性给出结构化问题清单，不要直接改文件。',
+          '审查请求',
+        );
+      case 'init':
+        _slashPrompt(
+          '请扫描当前工作区（结构、构建脚本、约定），然后创建或更新根目录的 AGENTS.md：'
+              '写清常用命令、目录职责与改动时必须遵守的约定。',
+          '工作区扫描请求',
+        );
+      case 'goal':
         // 定义在 `ModuleData/tasks/cron.json`，由 agent 的 `CronCreate` 写入、
         // 宿主调度器执行；本命令只负责「查看清单」与「代用户发起创建」。
         if (args.isEmpty) {
@@ -1111,22 +2121,472 @@ class _ChatPanelState extends State<ChatPanel> {
                 '· ${job.scheduleText} — ${job.prompt}'
                     '${job.enabled ? '' : '（已停用）'}',
             '',
-            '用法：/longtask <任务描述>（例如：/longtask 每天早上 9 点汇总昨天的改动）',
+            '用法：/goal <任务描述>（例如：/goal 每天早上 9 点汇总昨天的改动）',
           ];
           _model.addNotice(lines.join('\n'));
           break;
         }
-        final body = '请用 CronCreate 创建一个长期任务：${args.join(' ')}';
-        _model.addUser(body);
-        if (!sendAgentLine(jsonEncode(userMessagePayload(body)))) {
-          _model.addError('发送失败：agent 未启动（点击右上角「重试」）');
-        }
+        _slashPrompt('请用 CronCreate 创建一个长期任务：${args.join(' ')}', '创建请求');
     }
     setState(() {});
     _scrollToEnd(force: true);
   }
 
-  /// 二次确认后的实际执行（`/rewind` 与 `/memory clear`）。
+  /// `/help`：按分组列出全部命令；带参数时只讲那一条。
+  String _slashHelpText(String? topic) {
+    final lines = <String>['控制台命令（只在此输入框生效，不会发送给模型）：'];
+    final wanted = topic?.trim().toLowerCase().replaceFirst('/', '') ?? '';
+    if (wanted.isNotEmpty) {
+      final canonical = _slashAliasIndex[wanted];
+      final item = canonical == null ? null : _slashItemOf(canonical);
+      if (item == null) {
+        return '没有命令/$wanted。输入 /help 看全部命令。';
+      }
+      lines
+        ..add('')
+        ..add('/${item.name} — ${item.description}')
+        ..add('分组：${item.category}');
+      if (item.aliases.isNotEmpty) {
+        lines.add('别名：${item.aliases.map((a) => '/$a').join(' ')}');
+      }
+      return lines.join('\n');
+    }
+    for (final group in _slashGroups) {
+      lines
+        ..add('')
+        ..add('${group.category}：');
+      for (final item in group.items) {
+        final alias = item.aliases.isEmpty
+            ? ''
+            : '（${item.aliases.map((a) => '/$a').join(' ')}）';
+        lines.add('  ${item.fill.trim()} — ${item.description}$alias');
+      }
+    }
+    return lines.join('\n');
+  }
+
+  /// 开关类命令（`/think` `/second-review` `/skill-memory` `/ptc`）的统一口径：
+  /// 不带参数就报当前值，`on|off` 才真的写盘并重启 agent。
+  ///
+  /// **为什么必须重启**：这四项都在 spawn 时以环境变量传给 agent
+  /// （`LUNAC_SECOND_REVIEW` / `LUNAC_SKILL_MEMORY` / `LUNAC_PTC`），
+  /// 不重启就只是改了配置文件、行为没变 —— 那才是假命令。
+  void _slashFlag({
+    required String command,
+    required String key,
+    required String label,
+    required bool current,
+    required List<String> args,
+  }) {
+    final sub = args.isEmpty ? '' : args.first.toLowerCase();
+    if (sub.isEmpty) {
+      _model.addNotice('$label：${current ? '开' : '关'}。用法：$command on|off');
+      return;
+    }
+    if (sub != 'on' && sub != 'off') {
+      _model.addNotice('用法：$command [on|off]');
+      return;
+    }
+    final want = sub == 'on';
+    if (want == current) {
+      _model.addNotice('$label已经是${want ? '开' : '关'}，未改动。');
+      return;
+    }
+    final error = _applySettings({
+      key: want,
+    }, '$label已${want ? '开启' : '关闭'}（AI 已重启）');
+    _model.addNotice(error ?? '$label已${want ? '开启' : '关闭'}（AI 已重启）。');
+  }
+
+  /// `/mode`：命令审批方式。`auto` 必须显式带 `confirm` —— 与「AI 设置 · 权限」里的
+  /// 二次确认门同一条口径，只是换成打出来才算数。
+  void _slashMode(List<String> args) {
+    final sub = args.isEmpty ? '' : args.first.toLowerCase();
+    if (sub.isEmpty) {
+      _model.addNotice(
+        '命令审批方式：${_settings.runModeLabel}（${_settings.runModeHint}）\n'
+        '用法：/mode ask|allowlist|auto（切 auto 需 /mode auto confirm）',
+      );
+      return;
+    }
+    final next = switch (sub) {
+      'ask' || 'manual' => 'manual',
+      'allowlist' || 'white' => 'allowlist',
+      'auto' => 'auto',
+      _ => '',
+    };
+    if (next.isEmpty) {
+      _model.addNotice(
+        '用法：/mode ask|allowlist|auto（切 auto 需 /mode auto confirm）',
+      );
+      return;
+    }
+    if (next == 'auto' && !args.any((arg) => arg.toLowerCase() == 'confirm')) {
+      _model.addNotice('切到自动审批后工具调用不再询问。确认请再发一次：/mode auto confirm');
+      return;
+    }
+    if (next == _settings.runMode) {
+      _model.addNotice('命令审批方式已经是「${_settings.runModeLabel}」，未改动。');
+      return;
+    }
+    final error = _applySettings({
+      'runMode': next,
+    }, '命令审批方式：${_settings.runModeLabel}');
+    _model.addNotice(error ?? '命令审批方式已切到「${_settings.runModeLabel}」。');
+  }
+
+  /// `/profile`：权限档位。会重启 AI（agent 的边界在 spawn 时定）。
+  void _slashProfile(List<String> args) {
+    final sub = args.isEmpty ? '' : args.first.toLowerCase();
+    if (sub.isEmpty) {
+      _model.addNotice(
+        '权限：${_settings.profileLabel}\n'
+        '用法：/profile safe|project|full（只读 / 工作区 / 系统，保存后重启 AI）',
+      );
+      return;
+    }
+    final next = switch (sub) {
+      'safe' || 'read' || 'readonly' => 'safe',
+      'project' || 'workspace' => 'project',
+      'full' || 'system' => 'full',
+      _ => '',
+    };
+    if (next.isEmpty) {
+      _model.addNotice('用法：/profile safe|project|full');
+      return;
+    }
+    if (next == _settings.profile) {
+      _model.addNotice('权限已经是「${_settings.profileLabel}」，未改动。');
+      return;
+    }
+    final error = _applySettings({
+      'profile': next,
+    }, '权限：${_settings.profileLabel}（AI 已重启）');
+    _model.addNotice(error ?? '权限已切到「${_settings.profileLabel}」（AI 已重启）。');
+  }
+
+  /// `/fold`：折叠时机。与「AI 设置」里的同名开关同一出口 —— 纯界面偏好，**不重启 agent**。
+  void _slashFold(List<String> args) {
+    final sub = args.isEmpty ? '' : args.first.toLowerCase();
+    if (sub.isEmpty) {
+      _model.addNotice('细节折叠：${_settings.foldTimingLabel}。用法：/fold reply|next');
+      return;
+    }
+    final wanted = switch (sub) {
+      'reply' || 'end' => 'reply',
+      'next' || 'message' || 'nextmessage' => 'nextMessage',
+      _ => '',
+    };
+    if (wanted.isEmpty) {
+      _model.addNotice('用法：/fold reply|next（回复结束 / 下一条消息）');
+      return;
+    }
+    if (wanted == _settings.foldTiming) {
+      _model.addNotice('细节折叠已经是「${_settings.foldTimingLabel}」，未改动。');
+      return;
+    }
+    final error = _applySettings(
+      {'foldTiming': wanted},
+      wanted == 'nextMessage' ? '细节折叠：等下一条消息' : '细节折叠：回复结束',
+      restart: false,
+    );
+    _model.addNotice(error ?? '细节折叠已切到「${_settings.foldTimingLabel}」。');
+  }
+
+  /// `/workspace`：查看 / 打开 / 选择 / 恢复默认。
+  void _slashWorkspace(List<String> args) {
+    final sub = args.isEmpty ? '' : args.first.toLowerCase();
+    final path = _settings.workspace;
+    if (sub.isEmpty || sub == 'show') {
+      _model.addNotice(
+        '工作区：${path.isEmpty ? '未知路径' : path}'
+        '${_settings.workspaceConfigured ? '（已启用工作区锁）' : '（默认，未启用工作区锁）'}\n'
+        '用法：/workspace open|pick|reset',
+      );
+      return;
+    }
+    switch (sub) {
+      case 'open':
+        if (!openPath(path) && path.isNotEmpty) {
+          _model.addNotice('打开目录失败：$path');
+        }
+      case 'pick':
+        unawaited(_pickWorkspaceFromChat());
+      case 'reset':
+        if (!_settings.workspaceConfigured) {
+          _model.addNotice('当前已经是默认工作区，未改动。');
+          break;
+        }
+        final error = _applySettings({'workspace': ''}, '工作区：已恢复默认');
+        _model.addNotice(error ?? '工作区已恢复默认（AI 已重启）。');
+      default:
+        _model.addNotice('用法：/workspace open|pick|reset');
+    }
+  }
+
+  /// `/tools`：查看清单，或按名字启停黑名单（保存后重启 AI）。
+  void _slashTools(List<String> args) {
+    final candidates = _settings.toolCandidates;
+    final sub = args.isEmpty ? '' : args.first.toLowerCase();
+    if (candidates.isEmpty) {
+      _model.addNotice('工具清单不可用（Rust 桥未加载）。');
+      return;
+    }
+    if (sub.isEmpty || sub == 'list') {
+      final blacklist = _settings.toolBlacklist;
+      final on = [
+        for (final name in candidates)
+          if (!blacklist.contains(name)) name,
+      ];
+      final off = [
+        for (final name in candidates)
+          if (blacklist.contains(name)) name,
+      ];
+      _model.addNotice(
+        '工具（启用 ${on.length} / 禁用 ${off.length}）：\n'
+        '${on.join(' ')}\n'
+        '${off.isEmpty ? '' : '已禁用：${off.join(' ')}\n'}'
+        '用法：/tools enable <名称> | /tools disable <名称>',
+      );
+      return;
+    }
+    final name = args.length > 1 ? args[1] : '';
+    if ((sub != 'enable' && sub != 'disable') || name.isEmpty) {
+      _model.addNotice(
+        '用法：/tools list | /tools enable <名称> | /tools disable <名称>',
+      );
+      return;
+    }
+    // 名字大小写不敏感：用户从清单里抄过来常常首字母大写。
+    final match = candidates.firstWhere(
+      (candidate) => candidate.toLowerCase() == name.toLowerCase(),
+      orElse: () => '',
+    );
+    if (match.isEmpty) {
+      _model.addNotice('没有这个工具：$name。输入 /tools list 看清单。');
+      return;
+    }
+    final disable = sub == 'disable';
+    if (disable == _settings.toolBlacklist.contains(match)) {
+      _model.addNotice('$match 已经是${disable ? '禁用' : '启用'}状态，未改动。');
+      return;
+    }
+    final error = _applySettings({
+      'toolBlacklist': _blacklistWith(match, disable),
+    }, '已保存，AI Agent 已重启');
+    _model.addNotice(error ?? '已${disable ? '禁用' : '启用'} $match（AI 已重启）。');
+  }
+
+  /// 在现有黑名单上加减一个名字，保留用户手写、不在候选表里的名字。
+  List<String> _blacklistWith(String name, bool disable) {
+    final candidates = _settings.toolCandidates;
+    final next = <String>[
+      for (final entry in _settings.toolBlacklist)
+        if (!candidates.contains(entry)) entry,
+      for (final entry in candidates)
+        if (entry != name && _settings.toolBlacklist.contains(entry)) entry,
+      if (disable) name,
+    ];
+    return next;
+  }
+
+  /// `/workspace pick`：斜杠命令里选目录。选完仍走 `_applySettings` 那条路
+  /// （回合进行中会延后重启）。
+  Future<void> _pickWorkspaceFromChat() async {
+    final picked = await pickFolderDialog(
+      context,
+      title: '选择 AI 工作区目录',
+      initialPath: _settings.workspace,
+    );
+    if (picked == null || picked.isEmpty) {
+      return; // 用户取消
+    }
+    final error = _applySettings({'workspace': picked}, '工作区：$picked');
+    _model.addNotice(error ?? '工作区已切到 $picked（AI 已重启）。');
+  }
+
+  /// `/mcp`：把远端 `mcp.json` 准备好并打开。没有图形编辑器（写错一个字段整份失效）。
+  void _slashMcp() {
+    final result = ensureMcpConfigFile();
+    if (result.path.isEmpty) {
+      _model.addNotice('打不开 mcp.json：${result.error}');
+      return;
+    }
+    final opened = openPath(result.path);
+    _model.addNotice(
+      '${opened ? '已打开' : '配置文件在这里（打开失败，可手动定位）'}：${result.path}\n'
+      '项目级 .mcp.json 随工作区走，改完需重启 AI。',
+    );
+  }
+
+  /// `/skills`：列出已装技能（内置 + 外置）。
+  String _slashSkillsText() {
+    final snapshot = listSkills();
+    if (snapshot.error.isNotEmpty) {
+      return '技能清单不可用：${snapshot.error}';
+    }
+    if (snapshot.entries.isEmpty) {
+      return '还没有技能（目录：<exe 根>\\skills）。';
+    }
+    final lines = <String>['已安装技能 ${snapshot.entries.length} 个：'];
+    for (final entry in snapshot.entries) {
+      final tags = <String>[
+        if (entry.builtin) '内置',
+        if (entry.fork) '子代理',
+        if (!entry.valid) 'SKILL.md 读不了',
+      ];
+      lines.add(
+        '· ${entry.title}${tags.isEmpty ? '' : '（${tags.join(' / ')}）'}'
+        '${entry.description.isEmpty ? '' : ' — ${entry.description}'}',
+      );
+    }
+    return lines.join('\n');
+  }
+
+  /// `/persona`：查看或恢复内置人格（**不打印正文**，只给字数与哈希口径）。
+  void _slashPersona(List<String> args) {
+    final sub = args.isEmpty ? '' : args.first.toLowerCase();
+    if (sub.isEmpty || sub == 'show') {
+      final text = _settings.persona.trim();
+      _model.addNotice(
+        text.isEmpty
+            ? '人格：内置默认（没有自定义正文）。'
+            : '人格：自定义 ${text.length} 字（正文在「AI 设置 → 人格」里改，'
+                  '这里不打印）。',
+      );
+      return;
+    }
+    if (sub != 'reset') {
+      _model.addNotice('用法：/persona [show|reset]');
+      return;
+    }
+    final error = savePersona('');
+    if (error != null) {
+      _model.addNotice(error);
+      return;
+    }
+    setState(() => _settings = readChatSettings());
+    _restartAgent();
+    _model.addNotice('人格已恢复内置默认（AI 已重启）。');
+  }
+
+  /// `/security`：最近判定 / 导出账本 / 预演一条命令（只判定，不执行）。
+  void _slashSecurity(List<String> args) {
+    final sub = args.isEmpty ? '' : args.first.toLowerCase();
+    if (sub.isEmpty || sub == 'show') {
+      final rows = readRecentSecurityDecisions();
+      final lines = <String>[
+        '边界账本（最近 ${rows.length} 条，本地记录，不上传）：',
+        if (rows.isEmpty)
+          '（还没有记录）'
+        else
+          for (final row in rows.take(10))
+            '· ${row.ts.replaceFirst('T', ' ').replaceFirst('Z', '')} '
+                '${row.decision} ${row.tool} ${row.reasonCode}'
+                '${row.target.isEmpty ? '' : ' ${row.target}'}',
+        '',
+        '用法：/security show|export|check <命令>',
+      ];
+      _model.addNotice(lines.join('\n'));
+      return;
+    }
+    switch (sub) {
+      case 'export':
+        _model.addNotice(_exportSecurity());
+      case 'check':
+        final command = args.length > 1 ? args.sublist(1).join(' ') : '';
+        if (command.isEmpty) {
+          _model.addNotice('用法：/security check <命令>（只判定，不执行）');
+          return;
+        }
+        unawaited(_slashSecurityCheck(command));
+      default:
+        _model.addNotice('用法：/security show|export|check <命令>');
+    }
+  }
+
+  /// `/security check`：跑判定流水线并把结论写进对话流（**不执行命令**）。
+  Future<void> _slashSecurityCheck(String command) async {
+    const toolName = 'Cmd';
+    final scanned = await analyzeCommand(command);
+    if (!mounted) {
+      return;
+    }
+    final why = describeBoundary(
+      toolName: toolName,
+      analysis: scanned.analysis,
+      runMode: _settings.runMode,
+    );
+    final auto = shouldAutoApprove(
+      toolName: toolName,
+      analysis: scanned.analysis,
+      runMode: _settings.runMode,
+    );
+    _model.addNotice(
+      '判定：${auto ? '自动放行' : '会弹卡确认'} · ${why.code} · '
+      '${reasonTextFor(why.code, why.detail)}\n'
+      '命令：$command\n'
+      '${scanned.error == null ? '静态分析来自 agent（与审批同一套规则）。' : '静态分析不可用（${scanned.error}），只按运行方式判。'}',
+    );
+    setState(() {});
+    _scrollToEnd(force: true);
+  }
+
+  /// `/status`：一行一项的当前状态摘要（不猜：不知道的就写不知道）。
+  String _slashStatusText() {
+    final config = readAiConfig();
+    final provider = config['provider'] is String
+        ? config['provider'] as String
+        : '';
+    final model =
+        _model.modelName ??
+        (config['model'] is String ? config['model'] as String : '');
+    final water = _model.contextWaterLevel;
+    final waterText = water == null
+        ? '未知'
+        : '${(water * 100).toStringAsFixed(0)}%'
+              '（${_model.lastContextTokens} / ${_model.contextLimit} tokens）';
+    return [
+      '会话：${_model.sessionId ?? '未开始'}',
+      '模型：${model.isEmpty ? '未知' : model}'
+          '${provider.isEmpty ? '' : '（$provider）'}',
+      '权限：${_settings.profileLabel} · 审批：${_settings.runModeLabel}',
+      '工作区：${_settings.workspace.isEmpty ? '未知' : _settings.workspace}'
+          '${_settings.workspaceConfigured ? '' : '（默认）'}',
+      '思考：${_settings.thinking ? '开' : '关'}'
+          ' · 第二模型预审：${_settings.secondReview ? '开' : '关'}'
+          ' · 技能记忆：${_settings.skillMemory ? '开' : '关'}'
+          ' · 脚本批处理：${_settings.ptcMode ? '开' : '关'}',
+      '细节折叠：${_settings.foldTimingLabel}',
+      '上下文水位：$waterText',
+      'Token：命中 ${_model.hitTokens} / 未命中 ${_model.missTokens}'
+          ' · 输出 ${_model.totalOutputTokens}',
+    ].join('\n');
+  }
+
+  /// `/cost`：本会话的 token / 缓存命中（数字来自 `result.usage` 的累计）。
+  String _slashCostText() {
+    if (_model.requestCount <= 0 && _model.hitTokens + _model.missTokens == 0) {
+      return '本会话还没有用量记录（发一条消息后再看）。';
+    }
+    final input = _model.hitTokens + _model.missTokens;
+    final hitRate = input > 0
+        ? (_model.hitTokens * 100 / input).toStringAsFixed(1)
+        : '0.0';
+    final lines = <String>[
+      '本会话用量（${_model.requestCount} 次请求）：',
+      '输入 ${_model.inputTokens} / 输出 ${_model.outputTokens} tokens',
+      '缓存命中 ${_model.hitTokens}（$hitRate%）· 未命中 ${_model.missTokens}'
+          '（其中缓存写入 ${_model.cacheCreateTokens}）',
+      '条目裁剪 ${_model.elidedItems} · 丢弃 ${_model.droppedItems}',
+    ];
+    if (_model.subagentRequests > 0) {
+      lines.add('子代理$_subagentUsageLabel（其中）');
+    }
+    return lines.join('\n');
+  }
+
+  /// 二次确认后的实际执行（`/undo` 与 `/memory clear`）。
   void _confirmPending() {
     final pending = _pendingConfirm;
     if (pending == null) {
@@ -1202,8 +2662,32 @@ class _ChatPanelState extends State<ChatPanel> {
     if (body.isEmpty) {
       body = '请分析这些文件。';
     }
-    // 生成中的两种语义（§待办 3-28.1）：排队 vs 立即插入。
-    final steerInsert = _model.busy && _insertWhileBusy;
+    // 生成中按「排队」发送（CMD-043）：**不入对话流、不写 stdin** —— 先落到待发送
+    // 队列，由输入框上方的卡片展示；回合干净收口后才自动发出。原先这里直接
+    // `addUser` + `sendAgentLine`，会插进正在跑的回合、把任务抽屉的轮次打乱。
+    if (_model.busy && !_insertWhileBusy) {
+      _model.enqueueMessage(body, attachments: paths);
+      _input.clear();
+      _attachments.clear();
+      setState(() {});
+      return;
+    }
+    _dispatchMessage(body, paths, steerInsert: _model.busy && _insertWhileBusy);
+  }
+
+  /// 真正把一条消息交给模型与 agent（空闲发送 / 立即插话 / 队列自动出队共用）。
+  ///
+  /// 集中在这里的理由：队列出队必须与手发**完全同一条链路**（落盘、vision 缺省、
+  /// 失败提示一处都不能少），否则自动发出去的那条提问会漏写历史。
+  ///
+  /// [clearInput] = 这条消息来自输入框（手发）时为真；队列出队时为假 ——
+  /// 用户在这条消息排队期间可能又敲了新内容，自动发送**绝不能**把它清掉。
+  void _dispatchMessage(
+    String body,
+    List<String> paths, {
+    bool steerInsert = false,
+    bool clearInput = true,
+  }) {
     _model.addUser(body, steerInsert: steerInsert);
     // 先落盘再发：即使发送过程中进程被强制结束，用户这条提问也已经在历史里。
     _persist();
@@ -1221,16 +2705,284 @@ class _ChatPanelState extends State<ChatPanel> {
     );
     if (!sent) {
       _model.addError('发送失败：agent 未启动（点击右上角「重试」）');
+    } else {
+      _agentSeenRunning = true;
     }
-    _input.clear();
-    _attachments.clear();
-    setState(() {});
+    if (clearInput) {
+      _input.clear();
+      _attachments.clear();
+    }
+    if (mounted) {
+      setState(() {});
+    }
     _syncCronBusy();
     _scrollToEnd(force: true);
   }
 
+  /// 斜杠命令代用户发起的一条「请求」（`/review` `/init` `/goal <描述>`）。
+  ///
+  /// 走 [_dispatchMessage] 同一条链路：忙时进排队队列（不插进正在跑的回合），
+  /// 空闲时直接发。绝不绕过队列自己 `addUser` + `sendAgentLine`。
+  void _slashPrompt(String body, String label) {
+    if (_model.busy) {
+      _model.enqueueMessage(body);
+      _model.addNotice('回合进行中：$label已排入待发送队列，收口后自动发出。');
+      return;
+    }
+    _dispatchMessage(body, const []);
+  }
+
+  /// `/compact [关注点]`：立即压缩一次上下文。
+  ///
+  /// CMD-045 起协议带 `focus`（`{"type":"compact","focus":"…"}`）：那段文字只影响摘要
+  /// **倾向**（哪一段多写、哪些标识符必须留住），不改五段结构 —— 所以这里如实说
+  /// 「按 xxx 重点压缩」，不再让用户把它写进下一条提问。
+  void _slashCompact(List<String> args) {
+    if (!agentRunning) {
+      _model.addError('压缩请求发送失败：agent 未启动');
+      return;
+    }
+    final focus = compactionFocus(args);
+    _model.markCompactRequested(focus: focus);
+    if (!sendAgentLine(jsonEncode(compactPayload(focus: focus)))) {
+      _model.addError('压缩请求发送失败（agent 未就绪）');
+      return;
+    }
+  }
+
+  /// `/btw [问题]`：打开侧对话（CMD-046）。
+  ///
+  /// 为什么不在主对话里问：侧对话是一条**独立进程 + 严格只读**的通道 —— 它不进主
+  /// 线程的 history（不污染上下文），也不会因为主线正在跑回合而排队。带问题时面板
+  /// 打开后立刻发出去；不带问题时只打开面板等输入。
+  void _slashBtw(List<String> args) {
+    final question = btwQuestion(args);
+    final wasOpen = _sideOpen;
+    _ensurePreviewOpen();
+    _sandboxController.openSideChat();
+    setState(() => _sideOpen = true);
+    // 不带问题时只开面板：这是用户显式敲了命令行，一条旁注不算噪音。
+    // 带问题时**不**再往主对话刷 —— 那条回答会出现在侧栏里，主对话里再复述一遍
+    // 就是拿侧对话的引用污染主线（Dart 侧不改 `_model` 的原则）。
+    if (question.isEmpty) {
+      if (!wasOpen) {
+        _model.addNotice('已打开侧对话（只读）：顺手问一句，不会打断当前对话。');
+      }
+      return;
+    }
+    _sidePending.value = question;
+  }
+
+  /// `/export`：把当前会话导出成 Markdown，落在沙箱盘的 `exports/` 下。
+  ///
+  /// 为什么不像 `.jsonl` 那样走宿主：宿主的导出是**脱敏 + 截断**的轨迹格式，
+  /// 用作「贴给别人看」太重。这里只写正文（用户提问 / 回答 / 旁注与报错），
+  /// 落盘走预览根的既有闸门（`<exe 根>/sandbox/workspace`，同名不覆盖）。
+  void _slashExportMarkdown() {
+    final base = _slashMarkdownBase();
+    if (base == null) {
+      _model.addNotice('本会话还没有可导出的内容（先发一条消息）。');
+      return;
+    }
+    final text = _slashMarkdownText();
+    // 沙箱盘同名不覆盖 ⇒ 撞名就带序号重试（最多 20 次，超出如实报失败）。
+    var result = sandboxWriteFile('$base.md', text);
+    var attempt = 1;
+    while (!result.ok && result.error.contains('同名') && attempt < 20) {
+      result = sandboxWriteFile('$base-$attempt.md', text);
+      attempt++;
+    }
+    _model.addNotice(
+      result.ok ? '已导出 Markdown：${result.path}' : '导出失败：${result.error}',
+    );
+  }
+
+  /// 导出用的相对路径前缀（`exports/session-<id>-<本地时间>`）；没有内容时 null。
+  String? _slashMarkdownBase() {
+    final id = _model.sessionId;
+    if (id == null || _model.messages.isEmpty) {
+      return null;
+    }
+    final stamp = _model.createdAt ?? DateTime.now();
+    String two(int value) => value.toString().padLeft(2, '0');
+    return 'exports/session-$id-'
+        '${stamp.year}${two(stamp.month)}${two(stamp.day)}-'
+        '${two(stamp.hour)}${two(stamp.minute)}${two(stamp.second)}';
+  }
+
+  /// Markdown 正文：只写对话本身（不写工具入参 / 输出，避免把环境细节带出去）。
+  String _slashMarkdownText() {
+    final created = _model.createdAt;
+    final lines = <String>[
+      '# 会话 ${_model.sessionId ?? ''}',
+      '',
+      if (created != null) '导出时间：${DateTime.now().toString().split('.').first}',
+      if (created != null) '创建时间：${created.toString().split('.').first}',
+      if (_model.modelName != null) '模型：${_model.modelName}',
+      '',
+    ];
+    for (final entry in _model.entries) {
+      switch (entry.kind) {
+        case ChatEntryKind.user:
+          lines
+            ..add('## 我')
+            ..add('')
+            ..add(entry.text.trim())
+            ..add('');
+        case ChatEntryKind.assistant:
+          lines
+            ..add('## AI')
+            ..add('')
+            ..add(entry.text.trim())
+            ..add('');
+        case ChatEntryKind.notice:
+          lines
+            ..add('> ${entry.text.trim()}')
+            ..add('');
+        case ChatEntryKind.error:
+          lines
+            ..add('> 错误：${entry.text.trim()}')
+            ..add('');
+        case ChatEntryKind.compaction:
+          // 压缩卡片进 Markdown：它是那段被丢掉历史的**唯一**替身，
+          // 导出时不带它，读导出件的人会以为中间什么都没发生。
+          lines
+            ..add(
+              '> ${entry.text.trim().isEmpty ? '上下文已压缩' : entry.text.trim()}',
+            )
+            ..add('');
+        default:
+          // 思考 / 工具卡 / 审批卡 / 文件卡都不进 Markdown：它们属于过程证据，
+          // 已经由 `.jsonl` 轨迹导出负责。
+          break;
+      }
+    }
+    return '${lines.join('\n').trimRight()}\n';
+  }
+
+  /// `/fork`：从当前对话最后一条回答分叉一条新会话（原会话不动）。
+  void _slashFork() {
+    if (_model.busy) {
+      _model.addNotice('回合进行中，先停止再分叉。');
+      return;
+    }
+    ChatEntry? last;
+    for (final entry in _model.entries.reversed) {
+      if (entry.kind == ChatEntryKind.assistant &&
+          entry.text.trim().isNotEmpty) {
+        last = entry;
+        break;
+      }
+    }
+    if (last == null) {
+      _model.addNotice('还没有可分叉的回答（先聊一轮）。');
+      return;
+    }
+    _forkFrom(last);
+  }
+
+  /// 队列里的一条「立即插话发送」：出队后按当前忙态决定 steer / 普通发送。
+  ///
+  /// 只有队列里全是这一条时清空输入框；用户同时还在敲新内容时不能连坐。
+  void _steerQueued(QueuedChatMessage item) {
+    final removed = _model.removeQueued(item.id);
+    if (removed == null) {
+      return;
+    }
+    _dispatchMessage(
+      removed.text,
+      removed.attachments,
+      steerInsert: _model.busy,
+      clearInput: _model.queuedMessages.isEmpty && _input.text.isEmpty,
+    );
+  }
+
+  /// 队列里的一条「放回输入框编辑」：出队并还原正文与附件（不发送）。
+  void _editQueuedBack(QueuedChatMessage item) {
+    final removed = _model.removeQueued(item.id);
+    if (removed == null) {
+      return;
+    }
+    for (final path in removed.attachments) {
+      if (!_attachments.contains(path)) {
+        _attachments.add(path);
+      }
+    }
+    _input.value = TextEditingValue(
+      text: removed.text,
+      selection: TextSelection.collapsed(offset: removed.text.length),
+    );
+    setState(() {});
+    _inputFocus.requestFocus();
+  }
+
+  /// 队列里的一条「取消发送」。
+  void _cancelQueued(QueuedChatMessage item) {
+    if (_model.removeQueued(item.id) == null) {
+      return;
+    }
+    setState(() {});
+  }
+
+  /// 清空待发送队列。
+  void _clearQueued() {
+    if (_model.queuedMessages.isEmpty) {
+      return;
+    }
+    _model.clearQueue();
+    setState(() {});
+  }
+
+  /// 队列卡片上的「发送下一条」：手动发首条（停止 / 暂停后由用户决定）。
+  void _sendNextQueued() {
+    final item = _model.takeNextQueued();
+    if (item == null) {
+      return;
+    }
+    _dispatchMessage(
+      item.text,
+      item.attachments,
+      steerInsert: _model.busy,
+      // 队列消息不是输入框里的内容，不许把用户正在敲的草稿清掉。
+      clearInput: false,
+    );
+  }
+
   void _stopTurn() {
+    // CMD-038：按下去就**立刻**给反馈（不等后端收口）。原先这里只发一条 `pause`
+    // 就返回，界面在下一帧什么都没变 —— 用户以为没点上，连点几次。
+    if (_stopping) {
+      return; // 已经在停：重复点击不再重复发 pause
+    }
+    setState(() => _stopping = true);
     sendAgentLine(jsonEncode(pausePayload()));
+    // CMD-053 兜底：`pause` 只是**请求**，真正的收口在 `result`。若 agent 卡在一个
+    // 同步长调用里（30 分钟的网络请求 / 不响应取消的子进程），那条 `result` 可能永远
+    // 不来 —— 4 秒之后无条件恢复：杀掉那个进程、把模型里这一轮掐干净、重开一个。
+    // 这是「宁可多跑一次重启，也不能让界面永久卡死」的取舍。
+    _stopFallbackTimer?.cancel();
+    _stopFallbackTimer = Timer(const Duration(seconds: 4), () {
+      _stopFallbackTimer = null;
+      if (!mounted || !_stopping) {
+        return;
+      }
+      _forceStopRecover();
+    });
+  }
+
+  /// 停止 4 秒后仍未收口时的强制恢复（CMD-053）。
+  ///
+  /// 与 `_restartAgent()` 的差别只有一处顺序：先把 `_stopping` 落下再重启 ——
+  /// 否则 `_restartAgent` 里的 `abortInFlight` 与这里各清一半，界面会闪一下。
+  void _forceStopRecover() {
+    _pendingAgentRestart = false;
+    _model.abortInFlight(notice: '已强制停止当前回合');
+    setState(() => _stopping = false);
+    stopAgent();
+    _start();
+    if (_model.messages.isNotEmpty) {
+      _syncAgentHistory();
+    }
   }
 
   /// 面板内的一句即时提示（不写进对话流）。
@@ -1387,12 +3139,283 @@ class _ChatPanelState extends State<ChatPanel> {
     _send();
   }
 
+  /// 当前绑定的工作区（`config/chat.json:workspace`，空串 = 默认沙箱）。
+  String get _activeWorkspace => _settings.workspace.trim();
+
   /// 把当前会话落一次盘（按 `sessionId` 覆盖，幂等）。
-  void _persist() {
-    final snapshot = _model.historyJson();
-    if (snapshot != null) {
-      saveChatHistory(snapshot);
+  ///
+  /// [markResumable] = true 时即使这一刻模型不忙，也写 `status: resumable` +
+  /// `interruptedPrompt`（窗口关闭时由 `dispose()` 使用）。
+  void _persist({bool markResumable = false, bool notify = true}) {
+    final snapshot = _model.historyJson(
+      workspace: _activeWorkspace,
+      markResumable: markResumable,
+    );
+    if (snapshot == null) {
+      return;
     }
+    final saved = saveChatHistory(snapshot);
+    // CMD-098：每次落盘后刷新左侧栏 / 会话树的元数据（无桥时是空表）。
+    if (saved && notify) {
+      _reloadSessionMeta();
+    }
+  }
+
+  /// 重新读会话元数据；[notify] = false 时只更新字段（initState / dispose 用）。
+  void _reloadSessionMeta({bool notify = true}) {
+    final next = loadChatHistoryMeta();
+    if (!notify || !mounted || _disposing) {
+      _historyMeta = next;
+      return;
+    }
+    setState(() => _historyMeta = next);
+  }
+
+  /// 正在跑的会话 id：本进程里模型忙 = 当前会话；落盘状态 `running` 也算。
+  Set<String> get _runningSessionIds {
+    final ids = <String>{};
+    final current = _model.sessionId;
+    if (_model.busy && current != null && current.isNotEmpty) {
+      ids.add(current);
+    }
+    for (final meta in _historyMeta) {
+      if (meta.status == 'running') {
+        ids.add(meta.id);
+      }
+    }
+    return ids;
+  }
+
+  /// 当前回合的实时活动（CMD-102）。
+  ///
+  /// 只读 `ChatModel` 已有的 `busy` / `pendingApprovals` / `runningTools` /
+  /// `entries`，不新增状态源：侧栏与工作区会话树显示的动作永远和对话流一致。
+  String _currentSessionActivity() {
+    if (_model.pendingApprovals.isNotEmpty) {
+      return 'waiting_approval';
+    }
+    if (!_model.busy) {
+      return 'idle';
+    }
+    final running = _model.runningTools;
+    if (running.isNotEmpty) {
+      final name = (running.last.toolName ?? '').toLowerCase();
+      if (name.contains('write') ||
+          name.contains('edit') ||
+          name.contains('patch') ||
+          name.contains('notebook')) {
+        return 'editing';
+      }
+      if (name.contains('glob') ||
+          name.contains('grep') ||
+          name.contains('search') ||
+          name.contains('find') ||
+          name.contains('web') ||
+          name == 'read' ||
+          name.contains('list')) {
+        return 'searching';
+      }
+      if (name.contains('cmd') ||
+          name.contains('shell') ||
+          name.contains('powershell') ||
+          name.contains('bash') ||
+          name.contains('exec') ||
+          name.contains('terminal')) {
+        return 'running_cmd';
+      }
+      return 'thinking';
+    }
+    // 没有还在跑的工具：思考流 / 正文流都算「思考中」。
+    for (final entry in _model.entries.reversed) {
+      if (entry.kind == ChatEntryKind.thinking) {
+        return 'thinking';
+      }
+      if (entry.kind == ChatEntryKind.assistant && entry.text.trim().isNotEmpty) {
+        return 'thinking';
+      }
+      if (entry.kind == ChatEntryKind.user) {
+        break;
+      }
+    }
+    return 'thinking';
+  }
+
+  /// 分发给会话栏 / 工作区会话树的实时活动表（CMD-102）。
+  ///
+  /// 当前会话用真实回合状态；其它「运行中」会话没有本进程的模型对象，
+  /// 只能按后台运行给一个中性的 `thinking`。
+  Map<String, String> get _sessionActivities {
+    final ids = _runningSessionIds;
+    if (ids.isEmpty) {
+      return const {};
+    }
+    final current = _model.sessionId;
+    final currentActivity = _currentSessionActivity();
+    return {
+      for (final id in ids)
+        id: id == current ? currentActivity : 'thinking',
+    };
+  }
+
+  /// 把当前会话拍成内存快照（切走 / 新建前调用，草稿与附件一并保留）。
+  void _captureParallelSession() {
+    final id = _model.sessionId;
+    if (id == null || id.isEmpty || _model.messages.isEmpty) {
+      return;
+    }
+    final firstUser = _model.messages.firstWhere(
+      (message) => message.role == 'user',
+      orElse: () => _model.messages.first,
+    );
+    var title = firstUser.content.trim();
+    if (title.length > 32) {
+      title = '${title.substring(0, 32)}…';
+    }
+    if (title.isEmpty) {
+      title = '未命名对话';
+    }
+    _parallelSessions[id] = _SessionSnapshot(
+      session: ChatHistorySession(
+        id: id,
+        title: title,
+        createdAt: _model.createdAt,
+        updatedAt: DateTime.now(),
+        messages: [
+          for (final message in _model.messages)
+            ChatHistoryMessage(message.role, message.content),
+        ],
+        steps: _model.stepsJson(),
+        turnDurations: List<int>.of(_model.turnDurationsMs),
+        promptTimeline: List<PromptSnapshot>.of(_model.promptTimeline),
+        workspace: _activeWorkspace,
+        status: _model.busy ? 'running' : 'completed',
+        modifiedFiles: List<String>.of(_model.changedFiles),
+      ),
+      draft: _input.text,
+      attachments: List<String>.of(_attachments),
+    );
+  }
+
+  /// 左侧常驻会话栏（预览收起时贴在 `_buildPreviewRow()` 最左侧）。
+  Widget _buildSessionSidebar({double width = 224}) {
+    return ChatSessionSidebar(
+      sessions: _historyMeta,
+      activeSessionId: _model.sessionId,
+      runningSessionIds: _runningSessionIds,
+      sessionActivities: _sessionActivities,
+      onSelectSession: _selectSessionById,
+      onNewSession: _newSession,
+      onOpenSettings: _openAiSettings,
+      onResumeSession: _resumeSession,
+      onDeleteSession: _deleteSessionById,
+      onCollapse: () => setState(() => _sidebarOpen = false),
+      width: width,
+    );
+  }
+
+  /// 切换会话：优先用内存快照（草稿 / 附件 / 展开状态不丢），否则从 `chat.db` 读。
+  void _selectSessionById(String id) {
+    if (id.isEmpty || id == _model.sessionId) {
+      return;
+    }
+    if (_model.busy) {
+      _showTransient('回合进行中，先停止再切换会话');
+      return;
+    }
+    // 先落盘当前会话，再拍内存快照（快照只服务本次进程的快速切换）。
+    _persist(notify: false);
+    _captureParallelSession();
+    final cached = _parallelSessions[id];
+    if (cached != null) {
+      _applySessionSnapshot(cached);
+    } else {
+      final session = loadChatHistorySession(id);
+      if (session == null) {
+        _showTransient('读取历史会话失败（记录可能已被删除）');
+        return;
+      }
+      _restoreSession(session);
+    }
+    _reloadSessionMeta();
+  }
+
+  /// 把内存快照灌回模型（连同草稿与附件）。
+  void _applySessionSnapshot(_SessionSnapshot snapshot) {
+    _restoreSession(snapshot.session);
+    setState(() {
+      _input.text = snapshot.draft;
+      _input.selection = TextSelection.collapsed(
+        offset: snapshot.draft.length,
+      );
+      _attachments
+        ..clear()
+        ..addAll(snapshot.attachments);
+    });
+  }
+
+  /// 新对话（左侧栏 / 会话树的「+ 新对话」）：保留当前会话后清空模型。
+  void _newSession() {
+    if (_model.busy) {
+      _showTransient('回合进行中，先停止再新建对话');
+      return;
+    }
+    _persist(notify: false);
+    _captureParallelSession();
+    _restart();
+    _reloadSessionMeta();
+  }
+
+  /// 断点续跑：读回会话 + 中断提问，自动发一条干净的继续指令。
+  Future<void> _resumeSession(String id) async {
+    if (id.isEmpty) {
+      return;
+    }
+    if (_model.busy) {
+      if (id == _model.sessionId) {
+        return;
+      }
+      _showTransient('回合进行中，先停止再切换会话');
+      return;
+    }
+    if (id != _model.sessionId) {
+      _persist(notify: false);
+      _captureParallelSession();
+      final session = loadChatHistorySession(id);
+      if (session == null) {
+        _showTransient('读取历史会话失败（记录可能已被删除）');
+        return;
+      }
+      _restoreSession(session);
+    }
+    final session = loadChatHistorySession(id);
+    final prompt = session?.interruptedPrompt.trim() ?? '';
+    if (prompt.isEmpty) {
+      _reloadSessionMeta();
+      return;
+    }
+    final text = '请从上次中断处继续未完成的任务：$prompt';
+    setState(() {
+      _input.text = text;
+      _input.selection = TextSelection.collapsed(offset: text.length);
+    });
+    _send();
+    _reloadSessionMeta();
+  }
+
+  /// 删除会话（侧栏 / 树只传 id，元数据在这里查）。
+  void _deleteSessionById(String id) {
+    final meta = _historyMeta.firstWhere(
+      (item) => item.id == id,
+      orElse: () => ChatHistoryMeta(
+        id: id,
+        title: '未命名对话',
+        createdAt: null,
+        updatedAt: null,
+        messageCount: 0,
+      ),
+    );
+    _parallelSessions.remove(id);
+    _deleteSession(meta);
   }
 
   /// 流式期间节流落盘：900ms 内最多一次，避免每个 delta 都序列化 `steps`。
@@ -1437,209 +3460,512 @@ class _ChatPanelState extends State<ChatPanel> {
     speakPetVoice(reply);
   }
 
-  /// 打开沙箱盘预览窗（AI 的受控工作目录，`temp/transStorage`）。
+  /// 打开 / 收起工作区内嵌预览区（跟随项目选择；默认是 `<exe 根>/sandbox/workspace`）。
   ///
-  /// 窗口由宿主建（复用插件窗口基础设施，id = `sandbox`）；没有窗口宿主
-  /// （单测 / Linux）时如实提示，不假装打开了。
+  /// Route A：预览不再是独立的沙箱顶层窗，而是 AI 窗左侧的一块内嵌面板 ——
+  /// 独立窗里窗口本身向左扩，主搜索窗内嵌时只是在面板里多一栏。
   Future<void> _openSandbox() async {
-    // 同一颗按钮第二次点击 = 关闭预览窗（用户 2026-11-21 口径）。
-    if (await isSandboxWindowOpen()) {
-      await closeSandboxWindow();
-      return;
+    final opening = !_previewOpen;
+    _setPreviewOpen(opening);
+    if (opening) {
+      _sandboxController.refreshWorkspace();
     }
-    final opened = await openSandboxWindow();
-    if (opened || !mounted) {
-      return;
-    }
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      const SnackBar(
-        content: Text('沙箱预览窗不可用（当前环境没有窗口宿主）'),
-        duration: Duration(seconds: 2),
-      ),
-    );
   }
 
-  // ── 更多设置（v1 `#chat-more-menu` 的五页签）────────────────────────
+  // ── AI 设置面板（CMD-059）────────────────────────────────────────
   //
-  // 接有真实后端的五页：权限 / 工作区 / 工具 / 人格 / 安全（白箱边界账本 W0，
-  // 口径见 docs/sandbox-research.md §6）。v1 的「其他」（本地模型 / 阶段浮标 /
-  // 发送方式 / 定时任务）v2 还没有对应通道，不画空页签（登记在 docs/todo.md）。
+  // 原来的「更多设置」浮层四页（权限 / 工作区 / 工具 / 人格）已经搬进
+  // `AiSettingsPanel`（`ai_settings_panel.dart`）：它同时承接了原来「设置 → AI」的
+  // 模型 / 技能 / 用量与成本。对话面板这边只剩三件事：打开 / 关闭、保存后重读、
+  // 以及「什么时候允许重启 agent」—— 那个判断只有这里能做（CMD-053）。
 
-  static const List<String> _runModeOrder = ['manual', 'allowlist', 'auto'];
-  static const List<String> _profileOrder = ['safe', 'project', 'full'];
-
-  void _toggleMore() {
-    if (_moreOpen) {
-      setState(() {
-        _moreOpen = false;
-        _runModeConfirm = false;
-      });
-      return;
-    }
+  /// 打开 AI 设置（默认「模型」；顶栏「管理人格…」传 `persona`）。
+  void _openAiSettings({String tab = 'model'}) {
     setState(() {
       _settings = readChatSettings();
-      _toolsOff
-        ..clear()
-        ..addAll(_settings.toolBlacklist);
-      _personaText.text = _settings.persona;
-      _moreMessage = null;
-      _runModeConfirm = false;
-      // 停在「安全」页再打开菜单：记录可能又多了，重新读一次。
-      if (_moreTab == 'security') {
-        _securityRows = readRecentSecurityDecisions();
-      }
+      _moreTab = tab;
       _moreOpen = true;
     });
   }
 
   void _closeMore() {
-    setState(() {
-      _moreOpen = false;
-      _runModeConfirm = false;
-    });
+    setState(() => _moreOpen = false);
+  }
+
+  /// AI 设置浮层（CMD-063）：压暗遮罩 + 居中的 75% × 75% 卡片。
+  ///
+  /// 尺寸用**本面板**的 `constraints`（不是 `MediaQuery`）：对话面板既可能是 640 的
+  /// 内嵌档、也可能在 1280 的独立窗口里，按屏幕算会溢出或飘到面板外。
+  /// 夹取的下界是「实在放不下时的兜底」：窗口比 520×400 还小时按可用空间收，
+  /// 保证小窗里也不出 overflow。
+  Widget _buildAiSettingsOverlay() {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final maxW = constraints.maxWidth;
+        final maxH = constraints.maxHeight;
+        final width = (maxW * 0.75)
+            .clamp(math.min(520.0, maxW), maxW)
+            .toDouble();
+        final height = (maxH * 0.75)
+            .clamp(math.min(400.0, maxH), maxH)
+            .toDouble();
+        return Stack(
+          children: [
+            Positioned.fill(
+              child: GestureDetector(
+                key: const ValueKey('chat-ai-settings-barrier'),
+                behavior: HitTestBehavior.opaque,
+                onTap: _closeMore,
+                child: ColoredBox(color: LunacColors.scrim),
+              ),
+            ),
+            Center(
+              child: SizedBox(
+                width: width,
+                height: height,
+                child: AiSettingsPanel(
+                  key: const ValueKey('chat-ai-settings'),
+                  onClose: _closeMore,
+                  initialTab: _moreTab,
+                  debugPersonas: widget.debugPersonas,
+                  onSettingsChanged: _reloadChatSettings,
+                  onRequestAgentRestart: _requestAgentRestart,
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
   }
 
   void _reloadSettings() {
     _settings = readChatSettings();
-    _toolsOff
-      ..clear()
-      ..addAll(_settings.toolBlacklist);
-    _personaText.text = _settings.persona;
+    _refreshPanelBackdrop();
   }
 
-  /// 保存设置并重启 agent（这几项都只在 spawn 时生效，v1 同语义）。
-  void _applySettings(Map<String, Object?> patch, String okMessage) {
-    final error = saveChatSettings(patch);
-    if (error != null) {
-      setState(() {
-        _moreMessage = error;
-        _moreMessageError = true;
-      });
+  /// AI 设置面板改完配置后的回调：重读一遍（背景图 / 审批档位等都在里面）。
+  void _reloadChatSettings() {
+    if (!mounted) {
       return;
     }
-    setState(() {
-      _reloadSettings();
-      _moreMessage = okMessage;
-      _moreMessageError = false;
-      _runModeConfirm = false;
+    _reloadAiModels();
+    _reloadPersonas();
+    _reloadSettings();
+  }
+
+  /// 重读 `ai.json` 的多模型清单（输入栏选择器 / AI 设置保存后都走这里）。
+  void _reloadAiModels() {
+    final config = readAiConfig();
+    _aiModels = aiModelProfiles(config);
+    _activeAiProfile = activeAiModel(config);
+  }
+
+  /// 思考力度的中文名（输入栏 / 选择器共用；空 = 跟随 chat.json 旧开关）。
+  String _effortLabel(String effort) => switch (effort) {
+    'off' => '关闭',
+    'low' => '低',
+    'medium' => '中',
+    'high' => '高',
+    _ => _settings.thinking ? '中' : '关闭',
+  };
+
+  /// 输入栏当前模型名：保存的名字优先，其次模型 id；没配置时退回 `system/init`。
+  String get _activeModelLabel {
+    final profile = _activeAiProfile;
+    final name = profile?.name.trim() ?? '';
+    if (name.isNotEmpty) {
+      return name;
+    }
+    final model = profile?.model.trim() ?? '';
+    if (model.isNotEmpty) {
+      return model;
+    }
+    final reported = _model.modelName?.trim() ?? '';
+    return reported.isEmpty ? '未配置模型' : reported;
+  }
+
+  /// 保存当前激活模型 + 思考力度，并让下一回合生效（回合中则延后重启）。
+  void _saveActiveModel({String? effort}) {
+    final profile = _activeAiProfile;
+    if (profile == null) {
+      return;
+    }
+    final models = List<AiModelProfile>.of(_aiModels);
+    final nextEffort = effort ?? profile.thinkingEffort;
+    final index = models.indexWhere((item) => item.id == profile.id);
+    final updated = AiModelProfile(
+      id: profile.id,
+      name: profile.name,
+      provider: profile.provider,
+      url: profile.url,
+      key: profile.key,
+      model: profile.model,
+      thinkingEffort: nextEffort,
+      vision: profile.vision,
+    );
+    if (index >= 0) {
+      models[index] = updated;
+    } else {
+      models.add(updated);
+    }
+    final reason = saveAiConfig({
+      'savedModels': [for (final item in models) item.toJson()],
+      'activeModelId': updated.id,
+      // 顶层字段同步生效模型：老宿主 / 老配置文件仍读这四个键。
+      'provider': updated.provider,
+      'url': updated.url,
+      'key': updated.key,
+      'model': updated.model,
+      'thinkingEffort': updated.thinkingEffort,
     });
+    if (reason != null) {
+      _model.addError('切换模型失败：$reason');
+      if (mounted) {
+        setState(() {});
+      }
+      return;
+    }
+    _reloadAiModels();
+    _applyAiConfigRestart();
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  /// 切换模型 / 思考力度后的生效点：空闲立刻重启，回合中延后（CMD-053）。
+  void _applyAiConfigRestart() {
+    if (_model.busy) {
+      _pendingAgentRestart = true;
+      _showTransient('模型已保存，当前回合结束后自动重启生效');
+      return;
+    }
     _restartAgent();
   }
 
-  /// 重启常驻 agent（不换会话、不重开面板）。
-  void _restartAgent() {
-    stopAgent();
-    _start();
-  }
-
-  /// 选工作区目录（v1 语义：选了才启用工作区锁；切换会重启 agent）。
-  Future<void> _pickWorkspace() async {
-    final picked = pickWorkspaceDirectory();
-    if (picked.isEmpty) {
-      return; // 用户取消
-    }
-    _applySettings({'workspace': picked}, '工作区：$picked');
-  }
-
-  /// 恢复默认工作区（应用数据目录，不启用工作区锁）。
-  void _resetWorkspace() {
-    _applySettings({'workspace': ''}, '工作区：已恢复默认');
-  }
-
-  String _runModeLabel(String mode) => switch (mode) {
-    'manual' => '手动',
-    'auto' => '自动',
-    _ => '白名单',
-  };
-
-  String _profileLabel(String profile) => switch (profile) {
-    'safe' => '只读',
-    'full' => '系统',
-    _ => '工作区',
-  };
-
-  void _cycleRunMode() {
-    final index = _runModeOrder.indexOf(_settings.runMode);
-    final next = _runModeOrder[(index + 1) % _runModeOrder.length];
-    if (next == 'auto') {
-      setState(() => _runModeConfirm = true);
+  /// 点击输入栏模型选择器：列出 `savedModels`，每个模型带四档思考力度。
+  Future<void> _showInputModelPicker() async {
+    _reloadAiModels();
+    final profiles = _aiModels;
+    if (profiles.isEmpty) {
       return;
     }
-    _applySettings({'runMode': next}, '命令审批方式：${_runModeLabel(next)}');
+    final activeId = _activeAiProfile?.id ?? '';
+    await showDialog<void>(
+      context: context,
+      barrierColor: LunacColors.scrim,
+      builder: (dialogContext) {
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            final active = _activeAiProfile;
+            return AlertDialog(
+              key: const ValueKey('chat-model-picker'),
+              backgroundColor: LunacColors.surface,
+              contentPadding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
+              title: Text(
+                '模型与思考力度',
+                style: TextStyle(
+                  color: LunacColors.text,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              content: SizedBox(
+                width: 460,
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (final profile in profiles)
+                        _buildInputModelRow(
+                          profile,
+                          active: profile.id ==
+                              (active?.id.isNotEmpty == true
+                                  ? active!.id
+                                  : activeId),
+                          onActivate: () {
+                            setState(() {
+                              _activeAiProfile = profile;
+                            });
+                            _saveActiveModel();
+                            Navigator.of(dialogContext).pop();
+                          },
+                          onEffort: (effort) {
+                            setState(() {
+                              _activeAiProfile = profile;
+                            });
+                            _saveActiveModel(effort: effort);
+                            Navigator.of(dialogContext).pop();
+                          },
+                        ),
+                      const SizedBox(height: 4),
+                      Text(
+                        '切换后下一回合生效；回合进行中会在收口后自动重启。',
+                        style: TextStyle(
+                          color: LunacColors.textMuted,
+                          fontSize: 10.5,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(dialogContext).pop(),
+                  child: const Text('关闭'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
   }
 
-  void _cycleProfile() {
-    final index = _profileOrder.indexOf(_settings.profile);
-    final next = _profileOrder[(index + 1) % _profileOrder.length];
-    _applySettings({'profile': next}, '权限：${_profileLabel(next)}');
+  /// 模型选择器里的一行：模型名 / 供应商，四档思考力度与「当前」徽标同排。
+  Widget _buildInputModelRow(
+    AiModelProfile profile, {
+    required bool active,
+    required VoidCallback onActivate,
+    required ValueChanged<String> onEffort,
+  }) {
+    final name = profile.name.trim().isNotEmpty
+        ? profile.name.trim()
+        : (profile.model.trim().isEmpty ? profile.id : profile.model.trim());
+    final effort = profile.thinkingEffort;
+    return Container(
+      key: ValueKey('chat-model-option-${profile.id}'),
+      margin: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.fromLTRB(10, 8, 8, 8),
+      decoration: BoxDecoration(
+        color: active
+            ? LunacColors.accent.withValues(alpha: 0.10)
+            : LunacColors.background,
+        border: Border.all(
+          color: active ? LunacColors.accent : LunacColors.border,
+        ),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: InkWell(
+              borderRadius: BorderRadius.circular(6),
+              onTap: onActivate,
+              child: Row(
+                children: [
+                  Icon(
+                    active
+                        ? Icons.radio_button_checked
+                        : Icons.radio_button_unchecked,
+                    size: 14,
+                    color: active ? LunacColors.accent : LunacColors.textMuted,
+                  ),
+                  const SizedBox(width: 7),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: LunacColors.text,
+                            fontSize: 12,
+                            fontWeight: active
+                                ? FontWeight.w600
+                                : FontWeight.w400,
+                          ),
+                        ),
+                        Text(
+                          '${profile.provider.isEmpty ? '自定义' : profile.provider} · '
+                          '${_effortLabel(effort)}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: LunacColors.textMuted,
+                            fontSize: 10.5,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          // CMD-101：4 档力度与「当前」徽标在同一条水平线上，力度紧贴徽标左侧。
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final option in const [
+                ('off', '关闭'),
+                ('low', '低'),
+                ('medium', '中'),
+                ('high', '高'),
+              ])
+                Padding(
+                  padding: const EdgeInsets.only(left: 4),
+                  child: InkWell(
+                    key: ValueKey(
+                      'chat-model-effort-${profile.id}-${option.$1}',
+                    ),
+                    borderRadius: BorderRadius.circular(999),
+                    onTap: () => onEffort(option.$1),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: effort == option.$1
+                            ? LunacColors.accent.withValues(alpha: 0.18)
+                            : LunacColors.surface,
+                        border: Border.all(
+                          color: effort == option.$1
+                              ? LunacColors.accent
+                              : LunacColors.border,
+                        ),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        option.$2,
+                        style: TextStyle(
+                          color: effort == option.$1
+                              ? LunacColors.text
+                              : LunacColors.textDim,
+                          fontSize: 10.5,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              if (active) ...[
+                const SizedBox(width: 6),
+                Container(
+                  key: ValueKey('chat-model-active-${profile.id}'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 1,
+                  ),
+                  decoration: BoxDecoration(
+                    color: LunacColors.accent.withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    '当前',
+                    style: TextStyle(
+                      color: LunacColors.accent,
+                      fontSize: 10,
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ],
+      ),
+    );
   }
 
-  /// 折叠时机两档循环（§待办 3-28.17）。
+  /// AI 设置面板请求重启 agent（技能 / 人格 / 工具改动之后）。
   ///
-  /// **刻意不走 `_applySettings`**：那个出口每次都会 `_restartAgent()`，而折叠时机是
-  /// 纯界面偏好 —— 为它重启 agent 会白白掐掉正在跑的回合。这里只落盘 + 重读设置。
-  void _cycleFoldTiming() {
-    final next = _settings.foldTiming == 'nextMessage'
-        ? 'reply'
-        : 'nextMessage';
-    final error = saveChatSettings({'foldTiming': next});
-    if (error != null) {
-      setState(() {
-        _moreMessage = error;
-        _moreMessageError = true;
-      });
+  /// 交给 `_applySettings` 现有那条路：它已经处理了「回合进行中不杀 agent」。
+  void _requestAgentRestart({bool immediate = false, String? notice}) {
+    if (_model.busy) {
+      // CMD-053：回合进行中绝不腰斩 agent；设置保存在盘上，收口后自动重启。
+      _pendingAgentRestart = true;
+      _showTransient(notice ?? 'AI 设置已保存，回合结束后自动重启生效');
       return;
+    }
+    _restartAgent();
+    _showTransient(notice ?? 'AI 已重启');
+  }
+
+  /// 保存设置并重启 agent（这几项都只在 spawn 时生效，v1 同语义）。
+  ///
+  /// 返回 null = 成功（已落盘 + agent 已重启），否则是可读的失败原因。斜杠命令
+  /// （`/think` `/mode` `/profile` `/tools` …）拿这个返回值往对话流里回话 ——
+  /// 失败原因不写进界面状态，只回给命令。
+  String? _applySettings(
+    Map<String, Object?> patch,
+    String okMessage, {
+    bool restart = true,
+  }) {
+    final error = saveChatSettings(patch);
+    if (error != null) {
+      return error;
+    }
+    // CMD-053：回合进行中**不许**杀 agent。这些设置都只在 spawn 时读，所以「现在重启」
+    // 与「这一轮跑完再重启」的最终效果一模一样，但后者不会把用户正跑到一半的工作
+    // （工具调用、子代理、写了一半的文件）一起抹掉。等 `_onEvent` 看到 busy 落下再重启。
+    final defer = restart && _model.busy;
+    if (defer) {
+      _pendingAgentRestart = true;
     }
     setState(() {
       _reloadSettings();
-      _moreMessage = next == 'nextMessage' ? '细节折叠：等下一条消息' : '细节折叠：回复结束';
-      _moreMessageError = false;
     });
+    if (!restart) {
+      _model.addNotice(okMessage);
+      return null;
+    }
+    if (defer) {
+      _model.addNotice('设置已保存，将在当前回合结束后自动重启生效');
+      setState(() {});
+      return null;
+    }
+    _restartAgent();
+    return null;
   }
 
-  void _saveTools() {
-    final candidates = _settings.toolCandidates;
-    // 保留用户手写、但不在候选表里的名字（v1 也允许任意自定义名）。
-    final list = <String>[
-      for (final name in _toolsOff)
-        if (!candidates.contains(name)) name,
-      for (final name in candidates)
-        if (_toolsOff.contains(name)) name,
-    ];
-    _applySettings({'toolBlacklist': list}, '已保存，AI Agent 已重启');
-  }
-
-  void _savePersonaText({bool reset = false}) {
-    final text = reset ? '' : _personaText.text;
-    final error = savePersona(text);
-    if (error != null) {
-      setState(() {
-        _moreMessage = error;
-        _moreMessageError = true;
-      });
-      return;
+  /// 重启常驻 agent（不换会话、不重开面板）。
+  ///
+  /// CMD-053 的三条硬约束（缺一条就会留下卡死的界面）：
+  ///   · 先清 `_pendingAgentRestart` 与兜底闸 —— 这次重启本身就是它们的执行者，
+  ///     留着会让 4 秒后 / 下一轮收口时再重启一次；
+  ///   · `_model.busy` 还挂着时必须先 `abortInFlight()`：旧进程马上被杀，那条
+  ///     `result` 永不回来，`busy` 会**永久**留在 true（输入栏永远「正在停止…」）；
+  ///   · 新进程起来后把已有对话回灌给它，否则重启一次就等于把上下文清空。
+  void _restartAgent() {
+    // CMD-038：旧进程被杀，那条 `result{paused}` 永远不会回来了 —— 标志必须当场清。
+    _pendingAgentRestart = false;
+    _stopFallbackTimer?.cancel();
+    _stopFallbackTimer = null;
+    if (_model.busy) {
+      _model.abortInFlight(notice: '已重启 AI 会话');
     }
-    if (reset) {
-      _personaText.text = '';
+    stopAgent();
+    setState(() => _stopping = false);
+    _start();
+    // 新起的 `agent.exe` 手里没有任何上下文；不灌一次，用户既有的对话在模型眼里
+    // 就是「不存在」，下一条提问会像是第一次开口。
+    if (_model.messages.isNotEmpty) {
+      _syncAgentHistory();
     }
-    setState(() {
-      _settings = readChatSettings();
-      _moreMessage = reset ? '已恢复内置人格 · 重启 AI 后生效' : '已保存 · 重启 AI 后生效';
-      _moreMessageError = false;
-    });
   }
 
   /// 展开 / 收起历史列表（面板内切换，不新开窗口）。
   void _toggleHistory() {
     if (_historyOpen) {
-      setState(() => _historyOpen = false);
+      // 关掉就清空搜索词：下次打开回到完整列表，不会莫名其妙只剩几条。
+      _historySearch.clear();
+      setState(() {
+        _historyOpen = false;
+        _historyQuery = '';
+      });
+      // 回到对话流时列表是重新挂上的，滚动位置要等这一帧布局完再判定。
+      WidgetsBinding.instance.addPostFrameCallback((_) => _onScrollChanged());
       return;
     }
     setState(() {
       _historyMeta = loadChatHistoryMeta();
       _historyOpen = true;
       _moreOpen = false;
-      _runModeConfirm = false;
       _armedRewind = null;
     });
   }
@@ -1675,17 +4001,28 @@ class _ChatPanelState extends State<ChatPanel> {
       _seedChangedFilesFromSteps(session.steps);
       _historyOpen = false;
       _armedRewind = null;
+      // CMD-070B：恢复历史从最新 1 轮开始，向上翻再逐轮补。
+      _visibleTurns = 1;
+      _hiddenTurnCount = 0;
+      // CMD-045R：换会话同样清空展开集合。旧会话的 seq 若留在里面，新会话的滚动会被
+      // 一个根本不存在的展开卡片压住（非 force 滚动一路被 return 掉）。
+      _expandedCompactionSeqs.clear();
     });
     if (!agentRunning) {
       _start();
     }
     // 只换历史、不触发模型调用（协议见 docs/flutter-migration.md）。
+    //
+    // CMD-045：把恢复出来的**最后一次压缩摘要**一并带过去。`chat.db` 里存的是压缩后的
+    // 可见对话，摘要本身不在 messages 里 —— 不带过去，用户看到卡片、模型却完全不知道
+    // 那段历史，接着干活就把已确定过的事重做一遍。
+    final compactionSummary = _model.latestCompactionSummary;
     sendAgentLine(
       jsonEncode(
         setHistoryPayload([
           for (final message in session.messages)
             {'role': message.role, 'content': message.content},
-        ]),
+        ], compactionSummary: compactionSummary),
       ),
     );
     _scrollToEnd(force: true);
@@ -1703,6 +4040,12 @@ class _ChatPanelState extends State<ChatPanel> {
     )) {
       _model.noteChangedFile(path);
     }
+    // 历史会话也要把「AI 改过的文件」放回预览活动流（绝对路径原样引用）。
+    // 只补最近 8 个：恢复历史不是「把 200 个文件全读一遍」，那会把 UI 线程钉住。
+    for (final path in _model.changedFiles.take(8)) {
+      _enqueueArtifactPreview(path, kind: 'file');
+    }
+    _deliverPreviewRequests();
   }
 
   void _deleteSession(ChatHistoryMeta session) {
@@ -1738,6 +4081,8 @@ class _ChatPanelState extends State<ChatPanel> {
       });
       _start();
     }
+    // CMD-098：删除后重读一次元数据，左侧栏 / 会话树不会留下幽灵会话。
+    _reloadSessionMeta();
   }
 
   /// 会话轨迹（§待办 3-28.12）：把一条已落盘的会话拍平成 NDJSON 事件行，只读预览，
@@ -1756,17 +4101,6 @@ class _ChatPanelState extends State<ChatPanel> {
       return;
     }
     _showSessionTrace(session);
-  }
-
-  /// 当前会话的轨迹（§待办 3-28.12 ②）：**不要求先落盘 / 先聊完一轮** ——
-  /// 直接用内存里的 `historyJson()` 快照，进行中的回合也能看。
-  void _showCurrentTrace() {
-    final snapshot = _model.historyJson();
-    if (snapshot == null) {
-      _showTransient('本会话还没有可看的内容（先发一条消息）');
-      return;
-    }
-    _showTrace('轨迹：当前会话', snapshot);
   }
 
   void _showTrace(String title, Map<String, Object?> session) {
@@ -1914,11 +4248,10 @@ class _ChatPanelState extends State<ChatPanel> {
             ),
           ),
           actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(),
-              child: const Text('关闭'),
-            ),
-            TextButton(
+            LunacButton(label: '关闭', onPressed: () => Navigator.of(ctx).pop()),
+            LunacButton(
+              label: '导出 .jsonl',
+              tone: LunacButtonTone.primary,
               onPressed: trace.ok
                   ? () {
                       final result = exportSessionJsonl(session);
@@ -1930,7 +4263,6 @@ class _ChatPanelState extends State<ChatPanel> {
                       });
                     }
                   : null,
-              child: const Text('导出 .jsonl'),
             ),
           ],
         ),
@@ -2032,6 +4364,8 @@ class _ChatPanelState extends State<ChatPanel> {
     bool allow, {
     Map<String, Object?>? updatedInput,
     String? note,
+    String? message,
+    bool rememberTool = false,
   }) {
     final requestId = entry.requestId;
     if (requestId == null || entry.handled) {
@@ -2044,6 +4378,7 @@ class _ChatPanelState extends State<ChatPanel> {
           entry.toolUseId ?? '',
           allow: allow,
           updatedInput: updatedInput,
+          message: message,
         ),
       ),
     );
@@ -2051,11 +4386,18 @@ class _ChatPanelState extends State<ChatPanel> {
       // 不标记 handled：卡片留着，用户可以重试；否则会变成「点了没反应」。
       _model.addNotice('审批没有送达 agent（进程未启动或已退出），请点右上角「重试」后再试。');
       setState(() {});
+      // CMD-080：输入卡更高之后，旁注可能落在视口下沿之外；点完审批必须让用户
+      // 立刻看见「没送达」的反馈，所以这里主动滚到末尾一次。
+      _scrollToEnd(force: true);
       return;
+    }
+    if (allow && rememberTool && canAlwaysAllowTool(entry.toolName)) {
+      _sessionAllowedTools.add(entry.toolName!.trim());
     }
     setState(() {
       entry.handled = true;
-      final label = note ?? (allow ? '已允许' : '已拒绝');
+      final label =
+          note ?? (allow ? (rememberTool ? '已允许（本会话始终允许）' : '已允许') : '已拒绝');
       entry.detail = '${entry.detail ?? ''}\n$label'.trim();
     });
     // 白箱账本（W0）：用户点的那一下单独记一条（与弹卡前的 ask 组成完整链）。
@@ -2067,12 +4409,49 @@ class _ChatPanelState extends State<ChatPanel> {
     );
   }
 
+  /// `AskUserQuestion` 的结构化回包：`allow` + `updatedInput.answers`。
+  ///
+  /// `answers` 的键是题目原文、值是字符串或字符串数组（与 core-agent
+  /// `ask_user_question()` 的读取口径一致）。回执只显示用户的选择，不留原始 JSON。
+  void _respondAsk(ChatEntry entry, Map<String, Object?> answers) {
+    final requestId = entry.requestId;
+    if (requestId == null || entry.handled || answers.isEmpty) {
+      return;
+    }
+    final sent = sendAgentLine(
+      jsonEncode(
+        approvalResponse(
+          requestId,
+          entry.toolUseId ?? '',
+          allow: true,
+          updatedInput: {'answers': answers},
+        ),
+      ),
+    );
+    if (!sent) {
+      _model.addNotice('审批没有送达 agent（进程未启动或已退出），请点右上角「重试」后再试。');
+      setState(() {});
+      _scrollToEnd(force: true);
+      return;
+    }
+    setState(() {
+      entry.handled = true;
+      entry.askAnswers = answers;
+      entry.detail = '';
+    });
+    _logBoundary(entry.toolName ?? '', entry.input, SecurityDecision.allow, (
+      code: 'USER_ALLOW',
+      detail: '',
+    ));
+  }
+
   /// 批量答复一组命令审批（全部允许 / 全部取消）。
   ///
   /// agent 是**按序**逐个阻塞等回包的（见 core-agent `await_approval`），所以每一条都要答，
   /// 少答一条整批就会一直挂着。
   void _respondAll(Iterable<ChatEntry> targets, bool allow) {
     final label = allow ? '已允许' : '已拒绝';
+    var failed = false;
     for (final entry in targets) {
       final requestId = entry.requestId;
       if (requestId == null || entry.handled) {
@@ -2085,6 +4464,7 @@ class _ChatPanelState extends State<ChatPanel> {
       );
       if (!sent) {
         _model.addNotice('审批没有送达 agent（进程未启动或已退出），请点右上角「重试」后再试。');
+        failed = true;
         break;
       }
       entry.handled = true;
@@ -2098,6 +4478,9 @@ class _ChatPanelState extends State<ChatPanel> {
       );
     }
     setState(() {});
+    if (failed) {
+      _scrollToEnd(force: true);
+    }
   }
 
   /// 新对话：停掉旧进程 → 清空模型 → 重新拉起（v1 的「新会话」同语义）。
@@ -2110,18 +4493,117 @@ class _ChatPanelState extends State<ChatPanel> {
       _historyOpen = false;
       _startError = null;
       _armedRewind = null;
+      // CMD-038：新对话没有「正在停止」这回事（旧回合的收口事件已经不会被消费）。
+      _stopping = false;
+      // CMD-045R：展开集合是**按会话**的序号账本，新对话必须清空 —— 留着旧 seq
+      // 会让新会话里同号的卡片莫名是展开态，还会一直压住自动跟随滚动。
+      _expandedCompactionSeqs.clear();
     });
     _start();
   }
 
+  /// 用户是否正在「跟随底部」（CMD-064）。
+  ///
+  /// 流式增量每来一段都会 `_scrollToEnd()`。原来只有「距底 > 160px」才不跟随，
+  /// 于是用户往上翻 100px 读刚才那段时，下一个 token 就把他拽回底部。现在改成一道
+  /// 显式开关：用户任何一次**主动**滚动只要离开底部 > 24px 就立刻停跟随，直到他自己
+  /// 滚回底部 24px 以内才恢复。程序化 `animateTo` 不产生 `UserScrollNotification`，
+  /// 所以不会自己把自己关掉。
+  bool _autoScroll = true;
+
+  /// CMD-105：距底超过这么多像素就浮出「回到底部」按钮。
+  static const double _scrollToBottomRevealDistance = 120;
+
+  /// 对话流当前是否停在底部之外（驱动输入卡上方的浮动回底按钮）。
+  bool _showScrollToBottom = false;
+
+  /// `_scroll` 的监听：只在「露不露按钮」真的翻转时 setState，滚动过程中
+  /// 不重建整个面板。
+  void _onScrollChanged() {
+    if (!mounted || _disposing) {
+      return;
+    }
+    final show = _isAwayFromBottom();
+    if (show == _showScrollToBottom) {
+      return;
+    }
+    setState(() => _showScrollToBottom = show);
+  }
+
+  bool _isAwayFromBottom() {
+    if (!_scroll.hasClients) {
+      return false;
+    }
+    final position = _scroll.position;
+    if (!position.hasContentDimensions) {
+      return false;
+    }
+    return position.maxScrollExtent - position.pixels >
+        _scrollToBottomRevealDistance;
+  }
+
+  /// 「回到底部」：平滑滚到最新一条，并恢复自动跟随。
+  void _scrollToBottom() {
+    _autoScroll = true;
+    if (!_scroll.hasClients) {
+      return;
+    }
+    _scroll.animateTo(
+      _scroll.position.maxScrollExtent,
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
+    );
+  }
+
+  /// 用户主动滚动：离开底部即停跟随，回到 24px 内再恢复。
+  bool _onUserScroll(UserScrollNotification notification) {
+    if (notification.metrics.axis != Axis.vertical) {
+      return false;
+    }
+    // CMD-070B：滚到顶部附近就把上一轮 Q&A 补进来（位置由 `_loadOlderTurn` 守住）。
+    if (notification.metrics.pixels <= 24 && _hiddenTurnCount > 0) {
+      _loadOlderTurn();
+    }
+    _autoScroll = autoScrollAfterUserScroll(
+      maxScrollExtent: notification.metrics.maxScrollExtent,
+      pixels: notification.metrics.pixels,
+      idle: notification.direction == ScrollDirection.idle,
+      current: _autoScroll,
+    );
+    return false;
+  }
+
   void _scrollToEnd({bool force = false}) {
+    // 强制跳转（刚发消息 / 刚恢复 / 审批没送达）时先把当前滚动位置贴到**此刻**
+    // 的底部：新增的那一条下一帧就会落在视口内，而不是等动画跑完才被懒列表建出来。
+    // 对测试也友好：只 `pump()` 一帧的可视断言同样能看到最新旁注。
+    if (force && _scroll.hasClients) {
+      final position = _scroll.position;
+      if (position.hasContentDimensions) {
+        position.jumpTo(position.maxScrollExtent);
+      }
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_scroll.hasClients) {
         return;
       }
+      // 有展开的压缩卡片 ⇒ 用户正在那张卡片里读。流式增量每帧都会走到这里，
+      // 这时候跟着滚会把五段摘要一路顶出视口，展开就等于没展开。
+      // `force: true`（用户刚发消息 / 刚恢复会话）仍然照滚 —— 那是明确的跳转意图。
+      if (!force && _expandedCompactionSeqs.isNotEmpty) {
+        return;
+      }
+      // CMD-064：用户往上翻过 ⇒ 流式增量一律不跟随（见 `_onUserScroll`）。
+      if (!force && !_autoScroll) {
+        return;
+      }
       final position = _scroll.position;
       if (!force && position.maxScrollExtent - position.pixels > 160) {
-        return; // 用户正在往回翻，别抢滚动条
+        _autoScroll = false; // 用户正在往回翻，别抢滚动条
+        return;
+      }
+      if (position.maxScrollExtent - position.pixels <= kAutoScrollBottomSlop) {
+        _autoScroll = true;
       }
       _scroll.animateTo(
         position.maxScrollExtent,
@@ -2132,6 +4614,10 @@ class _ChatPanelState extends State<ChatPanel> {
   }
 
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    // CMD-101：按住键产生的重复事件一律放行（Esc / 方向键只需要在首次按下时处理）。
+    if (event is KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
     if (event is KeyDownEvent &&
         event.logicalKey == LogicalKeyboardKey.escape) {
       if (_armedRewind != null) {
@@ -2183,118 +4669,628 @@ class _ChatPanelState extends State<ChatPanel> {
           children: [
             // AI 对话背景：自定义背景图铺在面板内部（严格跟随本面板的圆角 / 裁剪），
             // 标题栏 / 输入栏 / 正文都浮在它上面。
-            Positioned.fill(child: appearancePanelBackdrop()),
-            Column(
-              children: [
-                _buildHeader(),
-                // 用户 2026-11-20 口径：耗时 / 失败 / 产出文件常驻对话顶端（不再在末尾）。
-                if (_startError == null &&
-                    !_historyOpen &&
-                    _model.entries.isNotEmpty)
-                  _buildTopStats(),
-                Expanded(child: _buildBody()),
-                if (_startError == null && !_historyOpen) _buildInputBar(),
-              ],
-            ),
-            // v1 的「更多」菜单是输入栏右上方弹出的浮层；点面板空白处关闭。
-            if (_moreOpen) ...[
-              Positioned.fill(
-                child: GestureDetector(
-                  behavior: HitTestBehavior.translucent,
-                  onTap: _closeMore,
-                ),
-              ),
-              Positioned(
-                left: 8,
-                right: 8,
-                bottom: 52,
-                child: Align(
-                  alignment: Alignment.bottomRight,
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(
-                      maxWidth: 336,
-                      maxHeight: 420,
-                    ),
-                    child: _buildMoreMenu(),
-                  ),
-                ),
-              ),
-            ],
+            Positioned.fill(child: _buildPanelBackdrop()),
+            _buildPreviewRow(),
+            // CMD-059：「更多设置」浮层没了，改挂整面 AI 设置面板（分类抽屉 +
+            // 模型 / 权限 / 工作区 / 工具 / 技能 / 人格 / 用量与成本）。
+            // CMD-063：从「铺满面板的整页」改成居中浮起的模态卡片（75% × 75%）+
+            // 一层可点关闭的压暗遮罩 —— 整页铺满时它跟主对话长得一样，用户分不清
+            // 自己还在不在对话里。
+            if (_moreOpen) Positioned.fill(child: _buildAiSettingsOverlay()),
           ],
         ),
       ),
     );
   }
 
-  Widget _buildHeader() {
-    final model = _model.modelName;
-    final usage = _model.inputTokens + _model.outputTokens;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(10, 8, 12, 6),
-      child: Row(
-        children: [
-          // 独立窗里「返回」= 关窗口，窗口栏的关闭键已经承担；内嵌时才画返回。
-          if (widget.windowControls == null) ...[
-            IconButton(
-              tooltip: '返回（Esc）',
-              icon: const Icon(Icons.arrow_back, size: 18),
-              color: LunacColors.textDim,
-              visualDensity: VisualDensity.compact,
-              onPressed: widget.onClose,
+  /// Route A：左侧内嵌预览区 + 主对话（预览关闭时只有主对话）。
+  ///
+  /// CMD-102：左侧只有一栏，宽度在「会话栏 12.5%」与「预览工作区 75%」之间用
+  /// 200ms `Curves.easeOutCubic` 平滑过渡；整个动画只在 Flutter 内部布局，
+  /// 不调用任何 OS 窗口扩缩 API。预览区宽度仍可拖（5px 分隔条），
+  /// 且始终给聊天侧留出可用宽度 —— 极窄窗口优先保住主对话，预览最多占 75%。
+  Widget _buildPreviewRow() {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final maxWidth = constraints.maxWidth;
+        final showRail = _sidebarOpen && maxWidth >= 760;
+        // 12.5%（2000 宽 ≈ 250px）；窄窗保底 200px，避免图标按钮挤成一条缝。
+        final railWidth = (maxWidth * 0.125).clamp(200.0, 280.0).toDouble();
+        final upper = math.max(
+          220.0,
+          // 预览最多 75%，同时给聊天侧留出至少 320px —— 输入卡的工具条在更窄的
+          // 主对话里会挤到溢出（1100 宽窗口下 75% 只剩 270px）。
+          math.min(maxWidth * 0.75, maxWidth - 320),
+        );
+        final previewWidth = _previewWidth.clamp(220.0, upper).toDouble();
+        // 没有左栏可动（窄窗且预览收起）：直接铺满主对话，不必套动画容器。
+        if (!_previewOpen && !showRail) {
+          return _buildMainWithSide();
+        }
+        final targetWidth = _previewOpen
+            ? previewWidth
+            : (showRail ? railWidth : 0.0);
+        final leftWidth = _previewOpen ? previewWidth : railWidth;
+        final Widget? left;
+        if (_previewOpen) {
+          left = RepaintBoundary(
+            child: SandboxPanel(
+              key: const ValueKey('chat-embedded-preview'),
+              embedded: true,
+              controller: _sandboxController,
+              onClose: _closeEmbeddedPreview,
+              aiBusy: _model.busy,
+              sideChatBuilder: _buildEmbeddedSideChat,
+              applyWorkspace: _applyPreviewWorkspace,
+              // CMD-098：预览展开时独立会话栏（0px）让位，会话改由工作区
+              // 左树的三级结构承载。
+              sessions: _historyMeta,
+              activeSessionId: _model.sessionId,
+              runningSessionIds: _runningSessionIds,
+              sessionActivities: _sessionActivities,
+              onSelectSession: _selectSessionById,
+              onNewSession: _newSession,
+              onResumeSession: _resumeSession,
+              onDeleteSession: _deleteSessionById,
             ),
-            const SizedBox(width: 2),
-          ],
-          Text(
-            widget.title,
-            style: TextStyle(
-              color: LunacColors.text,
-              fontSize: 14,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          if (model != null) ...[
-            const SizedBox(width: 8),
-            Text(
-              model,
-              style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
-            ),
-          ],
-          const Spacer(),
-          if (usage > 0)
-            Padding(
-              padding: const EdgeInsets.only(right: 8),
-              child: Text(
-                'tokens $usage',
-                style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
-              ),
-            ),
-          IconButton(
-            tooltip: '沙箱盘（AI 的工作目录）',
-            icon: const Icon(Icons.terminal, size: 17),
-            color: LunacColors.textDim,
-            visualDensity: VisualDensity.compact,
-            onPressed: _openSandbox,
-          ),
-          // 输入栏在 agent 起不来时整条隐藏（v2 的失败态），这时历史入口退到标题栏 ——
-          // 否则用户没有路打开「对话记录」。正常态下它和 v1 一样在输入栏里。
-          if (_startError != null && !_historyOpen)
-            IconButton(
-              tooltip: '聊天历史',
-              icon: const Icon(Icons.history, size: 17),
-              color: LunacColors.textDim,
-              visualDensity: VisualDensity.compact,
-              onPressed: _toggleHistory,
-            ),
-          if (widget.windowControls != null) ...[
-            const SizedBox(width: 4),
-            widget.windowControls!,
-          ],
-        ],
+          );
+        } else if (showRail) {
+          left = RepaintBoundary(
+            child: _buildSessionSidebar(width: railWidth),
+          );
+        } else {
+          left = null;
+        }
+        // CMD-105：主对话列与分隔条在进入动画前只建一次。`TweenAnimationBuilder`
+        // 每帧只改左侧 `SizedBox.width`，同一个 widget 实例命中 Flutter 的
+        // 「identical child ⇒ 跳过重建」快径，200ms 过渡里对话树 / 文件树都不重建。
+        final Widget mainPane = RepaintBoundary(
+          child: _buildMainWithSide(),
+        );
+        final Widget? splitter =
+            _previewOpen ? _buildPreviewSplitter() : null;
+        return TweenAnimationBuilder<double>(
+          tween: Tween<double>(end: targetWidth),
+          duration: _splitAnimationDuration,
+          curve: ChatPanel.previewSplitAnimationCurve,
+          builder: (context, animatedWidth, _) {
+            return Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SizedBox(
+                  width: animatedWidth,
+                  child: left == null
+                      ? null
+                      : ClipRect(
+                          // 固定约束：动画帧里子树的 constraints 不变，SandboxPanel
+                          // 的整棵文件树不会逐帧 re-layout，只被外层 ClipRect 揭开。
+                          child: OverflowBox(
+                            alignment: Alignment.centerLeft,
+                            minWidth: leftWidth,
+                            maxWidth: leftWidth,
+                            child: left,
+                          ),
+                        ),
+                ),
+                ?splitter,
+                Expanded(child: mainPane),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  /// 预览区与主对话之间的 5px 分隔条（左右拖改预览宽度）。
+  Widget _buildPreviewSplitter() {
+    return MouseRegion(
+      cursor: SystemMouseCursors.resizeLeftRight,
+      child: GestureDetector(
+        key: const ValueKey('chat-preview-splitter'),
+        behavior: HitTestBehavior.opaque,
+        onHorizontalDragUpdate: (details) {
+          if (!mounted) {
+            return;
+          }
+          setState(() {
+            _previewWidth = (_previewWidth + details.delta.dx).clamp(
+              220.0,
+              1600.0,
+            );
+          });
+        },
+        onHorizontalDragEnd: (_) => _savePreviewWidth(),
+        child: Container(
+          width: 5,
+          alignment: Alignment.center,
+          child: Container(width: 1, color: LunacColors.border),
+        ),
       ),
     );
   }
 
-  Widget _buildBody() {
+  /// 主对话列（CMD-073：侧对话已内嵌到左侧预览标签，不再与主对话分栏）。
+  Widget _buildMainWithSide() {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        // CMD-105：宽屏（> 1040）且没有展开预览时，正文 / 输入卡 / 用量条收进
+        // 1400px 的阅读宽度并居中；窄屏或预览展开时保持 100% 宽。
+        final centered = !_previewOpen && constraints.maxWidth > 1040;
+        // 矮窗口（主搜索窗上限 640 / 审批 dock 很高）退回紧凑输入卡：6 行的
+        // 大输入卡会把对话区挤到没有高度，这里以「还留得下正文」为先。
+        final tightHeight = constraints.maxHeight < 760;
+        // CMD-109：宽窗口径用**整个面板**的宽高判断（欢迎块自己的
+        // `LayoutBuilder` 拿到的只是扣掉标题栏 / 输入卡的正文区，不足以代表窗口）。
+        final opticalWelcome = !_previewOpen &&
+            constraints.maxWidth >= 640 &&
+            constraints.maxHeight >= 760;
+        Widget reading(Widget child, {bool fill = false}) {
+          if (!centered) {
+            return child;
+          }
+          return Align(
+            alignment: Alignment.topCenter,
+            child: SizedBox(
+              width: math.min(ChatPanel.kReadingMaxWidth, constraints.maxWidth),
+              height: fill ? double.infinity : null,
+              child: child,
+            ),
+          );
+        }
+
+        return RepaintBoundary(
+          child: Column(
+            children: [
+              _buildHeader(),
+              // 用户 2026-11-20 口径：耗时 / 失败 / 产出文件常驻对话顶端（不再在末尾）。
+              if (_startError == null &&
+                  !_historyOpen &&
+                  _model.entries.isNotEmpty)
+                _buildTopStats(),
+              Expanded(
+                child: reading(
+                  // CMD-105：滚离底部时浮出「回到底部」按钮，贴在输入卡正上方。
+                  Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      _buildBody(opticalWelcome: opticalWelcome),
+                      if (_showScrollToBottom &&
+                          !_historyOpen &&
+                          _model.entries.isNotEmpty)
+                        Positioned(
+                          right: 18,
+                          bottom: 10,
+                          child: _buildScrollToBottomButton(),
+                        ),
+                    ],
+                  ),
+                  fill: true,
+                ),
+              ),
+              // 待发送队列卡片（CMD-043）：紧贴输入栏上方，只在有排队消息时出现。
+              if (_startError == null &&
+                  !_historyOpen &&
+                  _model.queuedMessages.isNotEmpty)
+                reading(
+                  _QueuedMessagesCard(
+                    items: _model.queuedMessages,
+                    busy: _model.busy,
+                    paused: !_model.busy,
+                    onSteer: _steerQueued,
+                    onEditBack: _editQueuedBack,
+                    onCancel: _cancelQueued,
+                    onClear: _clearQueued,
+                    onSendNext: _sendNextQueued,
+                  ),
+                ),
+              if (_startError == null && !_historyOpen)
+                reading(_buildInputBar(tightHeight: tightHeight)),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  /// CMD-105：输入卡上方的圆形「回到底部」按钮。
+  Widget _buildScrollToBottomButton() {
+    return Tooltip(
+      message: '回到底部',
+      child: Material(
+        key: const ValueKey('chat-scroll-to-bottom'),
+        color: LunacColors.surfaceRaised,
+        elevation: 6,
+        shadowColor: Colors.black54,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(18),
+          side: BorderSide(
+            color: LunacColors.accent.withValues(alpha: 0.35),
+          ),
+        ),
+        child: InkWell(
+          customBorder: const CircleBorder(),
+          onTap: _scrollToBottom,
+          child: SizedBox(
+            width: 36,
+            height: 36,
+            child: Icon(
+              Icons.arrow_downward,
+              size: 16,
+              color: LunacColors.textDim,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 标题栏的侧对话入口：图标 + 「忙着但已收起」时的一颗小点。
+  ///
+  /// 那颗点只说明「侧对话还在回答」，不带任何统计数字（`forbidden.md` §60）——
+  /// 收起状态下用户唯一需要知道的就是「它有没有在跑」。
+  Widget _buildSideToggle() {
+    // 忙态点由 controller 驱动：本面板不重建时那颗点也得自己亮 / 灭。
+    // 图标必须在 builder 里建 —— 传成 `child` 的话 widget 实例不变，Flutter 会跳过重建。
+    return ListenableBuilder(
+      listenable: _sideController,
+      builder: (context, _) {
+        final accent = _sideOpen ? LunacColors.accent : LunacColors.textDim;
+        final showDot = _sideController.busy && !_sideOpen;
+        return Stack(
+          clipBehavior: Clip.none,
+          children: [
+            // CMD-105：和第 4 颗「预览」一样走悬停展开（静默只露图标，
+            // 悬停从左中点描边并展开「侧对话」标签）。
+            HoverRevealActionButton(
+              key: const ValueKey('chat-side-toggle'),
+              icon: Icons.splitscreen_outlined,
+              label: '侧对话',
+              tooltip: _sideOpen ? '收起侧对话（只读）' : '侧对话：顺手问一句（只读）',
+              active: _sideOpen,
+              iconColor: accent,
+              labelColor: _sideOpen ? LunacColors.accent : null,
+              onPressed: _toggleSideChat,
+            ),
+            if (showDot)
+              Positioned(
+                right: 4,
+                top: 2,
+                child: Container(
+                  key: const ValueKey('chat-side-busy-dot'),
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(
+                    color: LunacColors.accent,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
+
+  /// 顶栏左上角的人格切换器：`[badge] 当前 AI 人格 ▾`。
+  ///
+  /// 只列 `ai` / `both` 作用域的预设；`管理人格…` 直接把 AI 设置定位到「人格」栏。
+  Widget _buildPersonaSwitcher() {
+    final active = _personaStore.activeAi;
+    final name = active == null ? '' : active.name.trim();
+    final label = name.isEmpty ? '默认人格' : name;
+    return Builder(
+      builder: (buttonContext) => Tooltip(
+        message: '切换 AI 人格',
+        child: InkWell(
+          key: const ValueKey('chat-header-persona-switcher'),
+          borderRadius: BorderRadius.circular(6),
+          onTap: () => _openPersonaMenu(buttonContext),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.badge_outlined,
+                  size: 15,
+                  color: LunacColors.textDim,
+                ),
+                const SizedBox(width: 4),
+                Flexible(
+                  child: Text(
+                    label,
+                    key: const ValueKey('chat-header-persona-name'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: LunacColors.text,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+                Icon(
+                  Icons.arrow_drop_down,
+                  size: 16,
+                  color: LunacColors.textMuted,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openPersonaMenu(BuildContext buttonContext) async {
+    final presets = _personaStore.forScope('ai');
+    final activeId = _personaStore.activeAiId;
+    final box = buttonContext.findRenderObject() as RenderBox?;
+    final overlay =
+        Overlay.of(context).context.findRenderObject() as RenderBox?;
+    final position = box != null && overlay != null
+        ? RelativeRect.fromRect(
+            Rect.fromPoints(
+              box.localToGlobal(Offset.zero, ancestor: overlay),
+              box.localToGlobal(
+                box.size.bottomRight(Offset.zero),
+                ancestor: overlay,
+              ),
+            ),
+            Offset.zero & overlay.size,
+          )
+        : const RelativeRect.fromLTRB(16, 48, 16, 16);
+    final selected = await showMenu<String>(
+      context: context,
+      color: LunacColors.surface,
+      position: position,
+      items: [
+        for (final preset in presets)
+          PopupMenuItem<String>(
+            key: ValueKey('chat-header-persona-item-${preset.id}'),
+            value: 'persona:${preset.id}',
+            height: 34,
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 18,
+                  child: preset.id == activeId
+                      ? Icon(
+                          Icons.check,
+                          size: 14,
+                          color: LunacColors.accent,
+                        )
+                      : null,
+                ),
+                const SizedBox(width: 4),
+                Flexible(
+                  child: Text(
+                    preset.name.trim().isEmpty ? preset.id : preset.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: LunacColors.text, fontSize: 12),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                if (_personaEffortLabelOf(preset.thinkingEffort).isNotEmpty) ...[
+                  Text(
+                    '思考 ${_personaEffortLabelOf(preset.thinkingEffort)}',
+                    style: TextStyle(
+                      color: LunacColors.textMuted,
+                      fontSize: 10,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                ],
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 5,
+                    vertical: 1,
+                  ),
+                  decoration: BoxDecoration(
+                    color: LunacColors.accent.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    preset.scope == 'both' ? '通用' : 'AI',
+                    style: TextStyle(
+                      color: LunacColors.accent,
+                      fontSize: 9,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        if (presets.isEmpty)
+          PopupMenuItem<String>(
+            enabled: false,
+            height: 32,
+            child: Text(
+              '暂无人格预设',
+              style: TextStyle(color: LunacColors.textMuted, fontSize: 11.5),
+            ),
+          ),
+        const PopupMenuDivider(),
+        PopupMenuItem<String>(
+          key: const ValueKey('chat-header-persona-manage'),
+          value: 'manage',
+          height: 34,
+          child: Row(
+            children: [
+              Icon(
+                Icons.settings_outlined,
+                size: 14,
+                color: LunacColors.textDim,
+              ),
+              const SizedBox(width: 6),
+              Text(
+                '管理人格…',
+                style: TextStyle(color: LunacColors.text, fontSize: 12),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+    if (selected == null || !mounted) {
+      return;
+    }
+    if (selected == 'manage') {
+      _openAiSettings(tab: 'persona');
+      return;
+    }
+    final id = selected.substring('persona:'.length);
+    for (final preset in _personaStore.personas) {
+      if (preset.id == id) {
+        _activatePersonaPreset(preset);
+        return;
+      }
+    }
+  }
+
+  /// 切换 AI 人格：空对话直接重启生效；已有回合只提示「新对话生效」，
+  /// 绝不静默作废当前回合的 prompt cache。
+  void _activatePersonaPreset(PersonaPreset preset) {
+    final name = preset.name.trim().isEmpty ? preset.id : preset.name.trim();
+    if (_personaStore.activeAiId == preset.id) {
+      return;
+    }
+    final error = widget.debugPersonas == null
+        ? activatePersona(scope: 'ai', id: preset.id)
+        : null;
+    if (error != null) {
+      _showTransient('切换人格失败：$error');
+      return;
+    }
+    final store = widget.debugPersonas == null
+        ? readPersonas()
+        : PersonaStore(
+            activeAiId: preset.id,
+            activePetId: _personaStore.activePetId,
+            personas: _personaStore.personas,
+          );
+    final empty = _model.messages.isEmpty;
+    setState(() => _personaStore = store);
+    if (empty) {
+      if (widget.autoStart) {
+        _restartAgent();
+      }
+      _showTransient('已切换人格为「$name」');
+      return;
+    }
+    _showTransient('已切换人格为「$name」，新对话生效');
+  }
+
+  void _reloadPersonas() {
+    _personaStore = widget.debugPersonas ?? readPersonas();
+  }
+
+  /// 人格预设的默认思考力度（空 = 跟随模型，不额外显示）。
+  String _personaEffortLabelOf(String effort) => switch (effort.trim()) {
+    'off' => '关闭',
+    'low' => '低',
+    'medium' => '中',
+    'high' => '高',
+    _ => '',
+  };
+
+  Widget _buildHeader() {
+    // CMD-101：统一 40px 顶栏 + 整宽细分隔线，和左侧会话栏头对齐。
+    return Container(
+      key: const ValueKey('chat-header'),
+      height: 40,
+      padding: const EdgeInsets.only(left: 6, right: 6),
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: LunacColors.divider)),
+      ),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          // 内嵌预览把主对话压到 233px 时，标题让位给右侧图标按钮。
+          final compactTitle = constraints.maxWidth < 340;
+          return Row(
+            children: [
+              // 独立窗里「返回」= 关窗口，窗口栏的关闭键已经承担；内嵌时才画返回。
+              if (widget.windowControls == null) ...[
+                IconButton(
+                  tooltip: '返回（Esc）',
+                  icon: const Icon(Icons.arrow_back, size: 18),
+                  color: LunacColors.textDim,
+                  visualDensity: VisualDensity.compact,
+                  onPressed: widget.onClose,
+                ),
+                const SizedBox(width: 2),
+              ],
+              // CMD-101：标题用 Expanded 吃掉全部剩余宽度（不再是 Flexible + Spacer）。
+              // 旧写法中 Flexible 与 Spacer 各分一半剩余空间，Spacer 只填自己那一半，
+              // 右侧 6 颗按钮便被推到了「中间偏右」——按钮看起来居中的根因就在这里。
+              if (!compactTitle)
+                Expanded(
+                  child: Text(
+                    widget.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: LunacColors.text,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                )
+              else
+                const Spacer(),
+              // CMD-098：预览收起时，会话栏被手动收起 / 窄窗自动收起后，
+              // 标题栏这颗开关把它再打开（预览展开时由工作区会话树接管）。
+              if (!_previewOpen && !_historyOpen)
+                IconButton(
+                  key: const ValueKey('chat-session-rail-toggle'),
+                  tooltip: _sidebarOpen ? '收起会话栏' : '展开会话栏',
+                  icon: const Icon(Icons.view_sidebar_outlined, size: 17),
+                  color: _sidebarOpen ? LunacColors.accent : LunacColors.textDim,
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () => setState(() => _sidebarOpen = !_sidebarOpen),
+                ),
+              // CMD-105：预览入口也换成悬停展开按钮（静默 28px 图标，悬停
+              // 从左中点描边并让出「预览」二字）；展开态保持强调色高亮。
+              HoverRevealActionButton(
+                key: const ValueKey('chat-preview-toggle'),
+                icon: Icons.terminal,
+                label: '预览',
+                tooltip: _previewOpen ? '收起工作区预览' : '受控工作区（AI 的工作目录）',
+                active: _previewOpen,
+                iconColor:
+                    _previewOpen ? LunacColors.accent : LunacColors.textDim,
+                labelColor: _previewOpen ? LunacColors.accent : null,
+                onPressed: _openSandbox,
+              ),
+              // 输入栏在 agent 起不来时整条隐藏（v2 的失败态），这时历史入口退到
+              // 标题栏 —— 否则用户没有路打开「对话记录」。正常态下它和 v1 一样在
+              // 输入栏里。
+              if (_startError != null && !_historyOpen)
+                IconButton(
+                  tooltip: '聊天历史',
+                  icon: const Icon(Icons.history, size: 17),
+                  color: LunacColors.textDim,
+                  visualDensity: VisualDensity.compact,
+                  onPressed: _toggleHistory,
+                ),
+              // 侧对话入口（CMD-046）：标题栏常驻，和 `/btw` 同一条命令。
+              // 这里是**开关**（CMD-046R ③）：再点一次收起，不往主对话刷旁注。
+              if (!_historyOpen) _buildSideToggle(),
+              if (widget.windowControls != null) ...[
+                const SizedBox(width: 4),
+                widget.windowControls!,
+              ],
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildBody({bool opticalWelcome = false}) {
     if (_historyOpen) {
       return _buildHistory();
     }
@@ -2319,17 +5315,30 @@ class _ChatPanelState extends State<ChatPanel> {
               ),
               const SizedBox(height: 6),
               Text(
-                '需要 agent.exe；点搜索栏右侧圆钮 →「设置 → AI 模型」填 Base URL / API Key 后即可对话。',
+                '需要 agent.exe；点下方的「AI 设置」填 Base URL / API Key 后即可对话。',
                 textAlign: TextAlign.center,
                 style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
               ),
               const SizedBox(height: 12),
-              TextButton(
-                onPressed: _start,
-                style: TextButton.styleFrom(
-                  foregroundColor: LunacColors.accent,
-                ),
-                child: const Text('重试'),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  LunacButton(
+                    label: '重试',
+                    tone: LunacButtonTone.primary,
+                    onPressed: _start,
+                  ),
+                  // AI 没配置是最常见的启动失败：给一个直达「模型」栏的入口，
+                  // 而不是让用户自己去找设置在哪。
+                  const SizedBox(width: 8),
+                  LunacButton(
+                    key: const ValueKey('chat-start-ai-settings'),
+                    label: 'AI 设置',
+                    compact: true,
+                    tone: LunacButtonTone.secondary,
+                    onPressed: () => setState(() => _moreOpen = true),
+                  ),
+                ],
               ),
             ],
           ),
@@ -2339,17 +5348,20 @@ class _ChatPanelState extends State<ChatPanel> {
     // v1 的会话日志第一行永远是一条系统提示（`chat.new_conversation_msg`：
     // 「新对话 · {mode}」，`.chat-msg-system` 居中 / 0.72rem / text-dim / 0.6 透明）。
     if (_model.entries.isEmpty) {
-      return _buildSystemLine();
+      _hiddenTurnCount = 0;
+      return _buildWelcomeState(opticalOffset: opticalWelcome);
     }
     // v1 的工具结果并进对应的工具卡（`<details class="tool-card">` 里的 `tool-out`），
     // 不单独占一行；配对键就是 `tool_use_id`。
     final results = <String, ChatEntry>{};
     final toolIds = <String>{};
+    final toolById = <String, ChatEntry>{};
     for (final entry in _model.entries) {
       switch (entry.kind) {
         case ChatEntryKind.toolUse:
           if (entry.toolUseId != null) {
             toolIds.add(entry.toolUseId!);
+            toolById[entry.toolUseId!] = entry;
           }
         case ChatEntryKind.toolResult:
           if (entry.toolUseId != null) {
@@ -2367,19 +5379,25 @@ class _ChatPanelState extends State<ChatPanel> {
     // 后来的 TodoWrite 改名不会再改上一次任务的名字。
     final last = _model.entries.last;
     final lastText = _lastAssistantText();
-    // 每一轮独立选择分节模式：这一轮出现过 TaskPhase 就用显式锚点，否则退回
-    // TodoWrite 阶段（老会话 / 模型没调新工具时不能把整场都降级成「一轮一条」）。
-    final toolTurns = <int>{};
-    var scanTurn = -1;
-    for (final entry in _model.entries) {
-      if (entry.kind == ChatEntryKind.user) {
-        scanTurn++;
-      } else if (entry.kind == ChatEntryKind.taskPhaseStart) {
-        toolTurns.add(scanTurn);
-      }
-    }
 
     final blocks = <Widget>[];
+    // CMD-070B：与 `blocks` 平行的元数据（回合号 / 类型 / 步骤数）。
+    //   user    = 提问气泡（新回合开始）
+    //   final   = 回合的最终输出（有大总结 ⇔ 回合已完成）
+    //   process = 执行过程（任务抽屉：思考 / 命令 / 子任务）
+    //   artifact= 内联文件卡（产出物，不折进「执行过程」）
+    //   other   = 通知 / 压缩卡 / 审批
+    final blockTurns = <int>[];
+    final blockKinds = <String>[];
+    final blockSteps = <int>[];
+    var processTurn = 0;
+    void addBlock(Widget widget, String kind, {int steps = 0}) {
+      blocks.add(widget);
+      blockTurns.add(processTurn);
+      blockKinds.add(kind);
+      blockSteps.add(steps);
+    }
+
     final group = <ChatEntry>[];
     final approvals = <ChatEntry>[];
     final sectionBody = <Object>[];
@@ -2389,8 +5407,11 @@ class _ChatPanelState extends State<ChatPanel> {
     var sectionKey = 0;
     var sectionTitle = '';
     var sectionThinking = 0;
+    var sectionCompactions = 0;
     var sectionPending = 0;
     String? sectionSummary;
+    // 这条小总结是 `TaskPhase(done)` 显式给的（= 作者写的结论，不是模型顺口一句）。
+    var sectionSummaryExplicit = false;
     var sectionLive = false;
     // 当前分节是不是显式任务条（TaskPhase / TodoWrite 阶段）。false = 用户提问兜底，
     // 遇到第一个真正的待办时应「改名合并」而不是再开一条（避免多出空任务条）。
@@ -2402,7 +5423,6 @@ class _ChatPanelState extends State<ChatPanel> {
     var taskTitle = '';
     var currentPhaseId = 0;
     var turnHadSection = false;
-    var artifactsTurn = -1;
 
     void absorbGroup() {
       if (group.isEmpty) {
@@ -2418,7 +5438,9 @@ class _ChatPanelState extends State<ChatPanel> {
           ),
           tools: uses,
           results: results,
-          busy: _model.busy,
+          busy: sectionLive && _model.busy,
+          onOpenUrl: _openUrlPreview,
+          onOpenPath: _openFilePreview,
           // §待办 3-28.17：折叠时机取自对话设置（默认「回复结束」= 改造前行为）；
           // `userTurns` 是「下一条用户消息到达」这个时机的判据（用户条目数）。
           foldTiming: _settings.foldTiming,
@@ -2499,6 +5521,30 @@ class _ChatPanelState extends State<ChatPanel> {
       return children;
     }
 
+    /// 折叠态要显示的那一小段。**只读**：绝不从 `sectionBody` 里摘走任何一条。
+    ///
+    /// 优先级：显式小总结 > 本节最后一条非空助手正文。
+    /// 「全对话最后一条」（`lastText` = 大总结）只在**回合结束后**才排除 ——
+    /// 回合进行中它还是「模型刚说完的一句」，折叠的任务条下方必须看得到。
+    String sectionCollapsedPreview() {
+      final explicit = sectionSummary?.trim() ?? '';
+      if (explicit.isNotEmpty) {
+        return explicit;
+      }
+      for (var i = sectionBody.length - 1; i >= 0; i--) {
+        final item = sectionBody[i];
+        if (item is ChatEntry &&
+            item.kind == ChatEntryKind.assistant &&
+            item.text.trim().isNotEmpty) {
+          if (!_model.busy && identical(item, lastText)) {
+            continue;
+          }
+          return item.text.trim();
+        }
+      }
+      return '';
+    }
+
     void refreshSection() {
       if (sectionSlot < 0) {
         return;
@@ -2512,14 +5558,37 @@ class _ChatPanelState extends State<ChatPanel> {
         thinkingChars: sectionThinking,
         tools: sectionTools,
         pendingApprovals: livePending,
+        // `busy` 跟着**本节是否还在跑**走（不是「本节是否活跃」）：flush 之后
+        // `sectionSlot` 归 -1，这里就不会再被调用。
         busy: sectionLive && _model.busy,
-        forceOpen: sectionLive && _model.busy,
+        // 默认折叠（用户 2026-11-25 口径）：只有待审批会强制摊开，由 `_TaskDrawer._open`
+        // 自己判（`pendingApprovals > 0`）。执行期不再强制摊开 —— 折叠态靠
+        // `collapsedPreview` 展示最新一句，用户点过就按 `_manualOpen` 走。
+        forceOpen: false,
         summary: sectionSummary,
+        summaryExplicit: sectionSummaryExplicit,
+        // 折叠态预览是**算出来的**，不是从 children 里搬出来的 —— 展开时每条小输出
+        // 仍停在自己的时间位置上（`_TaskDrawer.children` 原序渲染）。
+        collapsedPreview: sectionCollapsedPreview(),
         children: sectionChildren(),
+      );
+      blockSteps[sectionSlot] = math.max(
+        1,
+        sectionTools.length +
+            (sectionThinking > 0 ? 1 : 0) +
+            sectionCompactions,
       );
     }
 
-    void flushSection() {
+    /// 收掉当前分节。
+    ///
+    /// [keepLive] 只给**末尾那条仍在跑的分节**用（`_buildBody` 每次重建都会 flush
+    /// 一次尾部）：它必须保持 `sectionLive`，标题右侧的转圈才不会在下一帧消失。
+    /// 历史 / 已完成的分节一律熄灯 —— 否则新一轮开始时，前面所有任务条都会跟着转。
+    void flushSection({bool keepLive = false}) {
+      if (!keepLive || !_model.busy) {
+        sectionLive = false;
+      }
       absorbGroup();
       absorbApprovals();
       if (sectionSlot < 0) {
@@ -2527,43 +5596,31 @@ class _ChatPanelState extends State<ChatPanel> {
         approvals.clear();
         return;
       }
-      // 没有显式小总结时：本节最后一条助手正文就是小总结；**全对话最后一条**除外
-      // （它是大总结，渲染在所有任务条之后）。
-      if (sectionSummary == null) {
-        for (var i = sectionBody.length - 1; i >= 0; i--) {
-          final item = sectionBody[i];
-          if (item is ChatEntry &&
-              item.kind == ChatEntryKind.assistant &&
-              item.text.trim().isNotEmpty &&
-              !identical(item, lastText)) {
-            sectionSummary = item.text.trim();
-            sectionBody.removeAt(i);
-            break;
-          }
-        }
-      }
-      sectionLive = false;
       refreshSection();
       sectionSlot = -1;
       sectionBody.clear();
       sectionTools.clear();
       sectionThinking = 0;
+      sectionCompactions = 0;
       sectionPending = 0;
       sectionSummary = null;
+      sectionSummaryExplicit = false;
       sectionExplicit = false;
     }
 
     void startSection(String title, {bool explicit = false}) {
       flushSection();
       sectionSlot = blocks.length;
-      blocks.add(const SizedBox.shrink());
+      addBlock(const SizedBox.shrink(), 'process');
       sectionKey = sectionSerial++;
       sectionTitle = title.trim().isEmpty ? '过程记录' : title.trim();
       sectionBody.clear();
       sectionTools.clear();
       sectionThinking = 0;
+      sectionCompactions = 0;
       sectionPending = 0;
       sectionSummary = null;
+      sectionSummaryExplicit = false;
       sectionLive = true;
       sectionExplicit = explicit;
       turnHadSection = true;
@@ -2579,16 +5636,28 @@ class _ChatPanelState extends State<ChatPanel> {
       refreshSection();
     }
 
-    void ensureSection() {
+    /// 新开一条任务条时用的标题（CMD-043）：
+    /// 1) 当前 `TodoPhase` 的标题（显式待办阶段）；
+    /// 2) 待办清单里下一个进行中 / 待办项（`TaskPhase(done)` 之后立刻接上 Todo #2）；
+    /// 3) 回合还在跑 ⇒ 中性的「执行过程」，**绝不**临时把用户原话当标题；
+    /// 4) 只有这一轮既没待办阶段、也不在跑时，才退回用户提问的概括。
+    String pendingSectionTitle(ChatEntry? entry) {
+      final phase =
+          _model.phaseById(currentPhaseId) ??
+          (entry == null ? null : _model.phaseForEntry(entry));
+      return sectionTitleFor(
+        phaseTitle: phase?.title ?? '',
+        nextTodoTitle: _model.nextActiveTodoTitle(),
+        busy: _model.busy,
+        taskTitle: taskTitle,
+      );
+    }
+
+    void ensureSection({ChatEntry? entry}) {
       if (sectionSlot >= 0) {
         return;
       }
-      final phase = _model.phaseById(currentPhaseId);
-      startSection(
-        phase != null && phase.title.trim().isNotEmpty
-            ? phase.title
-            : (taskTitle.isEmpty ? '过程记录' : taskTitle),
-      );
+      startSection(pendingSectionTitle(entry));
     }
 
     void flushGroup() {
@@ -2610,22 +5679,28 @@ class _ChatPanelState extends State<ChatPanel> {
     }
 
     void handleProcess(ChatEntry entry) {
-      if (!toolTurns.contains(turnIndex)) {
-        final pid = _model.phaseForEntry(entry)?.id ?? 0;
-        if (pid != currentPhaseId) {
-          currentPhaseId = pid;
-          final phase = _model.phaseById(pid);
-          final title = phase != null && phase.title.trim().isNotEmpty
-              ? phase.title
-              : (taskTitle.isEmpty ? '过程记录' : taskTitle);
-          if (sectionSlot >= 0 && !sectionExplicit) {
-            retitleSection(title);
-          } else {
-            startSection(title, explicit: true);
-          }
+      // CMD-043：这里原先用 `toolTurns.contains(turnIndex)` 把「这一轮调过 TaskPhase」
+      // 的回合整个跳过 —— 结果 `TaskPhase(done)` 关掉一条任务条之后，下一段工作
+      // 只能空等到下一条 `TaskPhase(start)`，期间标题退回用户原话。现在无论这一轮
+      // 有没有 TaskPhase，都按「阶段 -> 下一个待办 -> 中性标题」的顺序取名。
+      currentPhaseId = _model.phaseForEntry(entry)?.id ?? 0;
+      final title = pendingSectionTitle(entry);
+      if (sectionSlot >= 0) {
+        // 只在标题真的变了才改名：`retitleSection` 会把分节标成显式，
+        // 每帧重刷同一个标题会让后到的 `TaskPhase(start)` 另起一条重复任务条。
+        if (!sectionExplicit && title != sectionTitle) {
+          retitleSection(title);
         }
+      } else {
+        // 上一条任务条已被 `TaskPhase(done)` 关掉：立刻用下一个待办开新的一条，
+        // 而不是等 `ensureSection()` 把这段过程塞进「用户提问」兜底标题里。
+        final phase = _model.phaseById(currentPhaseId);
+        startSection(
+          title,
+          explicit: phase != null && phase.title.trim().isNotEmpty,
+        );
       }
-      ensureSection();
+      ensureSection(entry: entry);
     }
 
     void emitTrimmedTurn() {
@@ -2633,7 +5708,7 @@ class _ChatPanelState extends State<ChatPanel> {
         return;
       }
       turnHadSection = true;
-      blocks.add(
+      addBlock(
         _sectionBlock(
           results: results,
           sectionKey: sectionSerial++,
@@ -2646,14 +5721,62 @@ class _ChatPanelState extends State<ChatPanel> {
           summary: null,
           children: [_drawerEmpty('这一轮的过程记录已压缩，没有可展开的条目')],
         ),
+        'process',
+        steps: 1,
       );
     }
 
-    for (final entry in _model.entries) {
-      // 已被工具卡消费 ⇒ 跳过（不单独占行）。
+    // CMD-070B：每个「1 问 + 1 答」回合的最后一条正文 = 这一轮的答案。
+    // 以前只把**全对话最后一条**当大总结，历史回合的答案就被埋进折叠的任务抽屉里；
+    // 按回合取最后一条，Q&A 窗口化才能只靠滚动就看完每一轮的答复。
+    final answerIndexByTurn = <int, int>{};
+    var scanTurn = 0;
+    for (var i = 0; i < _model.entries.length; i++) {
+      final item = _model.entries[i];
+      if (item.kind == ChatEntryKind.assistant && item.text.trim().isNotEmpty) {
+        answerIndexByTurn[scanTurn] = i;
+      } else if (item.kind == ChatEntryKind.user) {
+        scanTurn++;
+      }
+    }
+    final lastTurnNumber = scanTurn;
+
+    for (var entryIndex = 0; entryIndex < _model.entries.length; entryIndex++) {
+      final entry = _model.entries[entryIndex];
+      // 已被工具卡消费 ⇒ 不单独占行；但写类工具**成功**时在流里补一张文件卡
+      // （顶层块，任务抽屉折叠着也看得到 —— 用户 2026-12-02 口径）。
       if (entry.kind == ChatEntryKind.toolResult &&
           entry.toolUseId != null &&
           toolIds.contains(entry.toolUseId)) {
+        final tool = toolById[entry.toolUseId!];
+        if (tool != null) {
+          final paths = successfulWritePaths(tool, entry);
+          // CMD-070B：命令类工具（Cmd / PowerShell / SandboxExec）收口时由
+          // `change_review` 前后指纹差检出新文件 / 改动文件，同样补内联卡。
+          final shellPaths =
+              _cmdOutputChanges[entry.toolUseId!] ?? const <String>[];
+          final changePaths = <String>[...paths, ...shellPaths];
+          if (changePaths.isNotEmpty) {
+            // 卡片要跟在「包含这次写操作」的任务条之后：先收掉当前分节。
+            flushGroup();
+            absorbApprovals();
+            flushSection();
+            for (final path in changePaths) {
+              final diff = _changeStats[path];
+              addBlock(
+                _InlineFileChangeCard(
+                  key: ValueKey('inline-change-$path'),
+                  path: path,
+                  relativePath: _relativePathFor(path),
+                  added: diff != null && diff.ok ? diff.added : null,
+                  removed: diff != null && diff.ok ? diff.removed : null,
+                  onOpen: () => _openChangePreview(path),
+                ),
+                'artifact',
+              );
+            }
+          }
+        }
         continue;
       }
       if (entry.kind == ChatEntryKind.taskPhaseStart) {
@@ -2673,28 +5796,49 @@ class _ChatPanelState extends State<ChatPanel> {
         if (finalEmitted) {
           continue;
         }
-        // 模型漏了 start 时：仍给小总结一个任务条（标题回落到用户提问），
-        // 而不是把这段结论丢掉。长跑里 15 轮出现了 5 次。
+        // 模型漏了 start 时：仍给小总结一个任务条（标题先试待办清单里的下一项，
+        // 再回落到用户提问），而不是把这段结论丢掉。长跑里 15 轮出现了 5 次。
         if (sectionSlot < 0) {
-          startSection(taskTitle.isEmpty ? '过程记录' : taskTitle);
+          startSection(pendingSectionTitle(entry));
         }
         sectionSummary = entry.text.trim().isEmpty ? null : entry.text.trim();
+        // `TaskPhase(done)` 给的是**显式**小总结：它是「作者写的结论」，与「模型顺口
+        // 说的一句」不同 —— 展开态要原样补在末尾，折叠态优先显示它。
+        sectionSummaryExplicit = sectionSummary != null;
         flushSection();
         continue;
       }
-      // 命令审批：连续的一段合并；已处理的直接消失。
-      if (entry.kind == ChatEntryKind.approval &&
-          entry.subtype == 'can_use_tool') {
-        if (entry.handled) {
+      // CMD-079：审批卡不再进滚动对话流 —— 待审批的卡统一停在输入框上方的固定
+      // dock（见 `_buildApprovalDock`）。已答复的 AskUserQuestion 只保留一张
+      // 可折叠的 `已回答` 下拉卡，并**按原始时间位置**嵌进这一回合的执行过程。
+      if (entry.kind == ChatEntryKind.approval) {
+        if (entry.subtype == 'can_use_tool' &&
+            entry.toolName == 'AskUserQuestion' &&
+            entry.handled &&
+            entry.askAnswers != null) {
+          handleProcess(entry);
+          flushGroup();
+          flushApprovals();
+          sectionBody.add(entry);
+          refreshSection();
           continue;
         }
-        handleProcess(entry);
-        flushGroup();
-        approvals.add(entry);
-        refreshSection();
+        // 表单 / MCP 信任 / 采样这类审批答复后仍留一行结论（不是命令审批，
+        // CMD-077 的既有口径）。待审批状态本身已经在上面的 dock 里。
+        if (entry.handled && entry.subtype != 'can_use_tool') {
+          addBlock(
+            _buildEntry(entry, results: results, streaming: false),
+            'other',
+          );
+        }
         continue;
       }
       if (entry.kind == ChatEntryKind.toolUse) {
+        // 去重（CMD-079）：AskUserQuestion 的 tool_use / tool_result 行不再混进
+        // 执行过程工具列表 —— 它只通过交互卡与 `已回答` 下拉卡出现。
+        if (entry.toolName == 'AskUserQuestion') {
+          continue;
+        }
         handleProcess(entry);
         flushApprovals();
         group.add(entry);
@@ -2706,9 +5850,14 @@ class _ChatPanelState extends State<ChatPanel> {
         emitTrimmedTurn();
         currentPhaseId = 0;
         turnIndex++;
+        processTurn++;
+        finalEmitted = false;
         taskTitle = summarizeTaskTitle(entry.text);
         turnHadSection = false;
-        blocks.add(_buildEntry(entry, results: results, streaming: false));
+        addBlock(
+          _buildEntry(entry, results: results, streaming: false),
+          'user',
+        );
         continue;
       }
       if (entry.kind == ChatEntryKind.thinking) {
@@ -2720,33 +5869,32 @@ class _ChatPanelState extends State<ChatPanel> {
           _ThinkingBlock(
             text: entry.text,
             streaming: _model.busy && identical(entry, last),
+            onOpenPath: _openFilePreview,
           ),
         );
         refreshSection();
         continue;
       }
       if (entry.kind == ChatEntryKind.assistant) {
-        // 大总结 = 全对话最后一条正文（不忙时）；其余正文都是过程 / 小总结，
-        // 收进当前任务分节，最后由该节的小总结槽位渲染。
-        if (identical(entry, lastText) && !_model.busy) {
+        // 大总结 = 这一轮的最后一条正文（历史回合总是；最后一轮只在收口后）。
+        // 其余正文都是过程 / 小总结，收进当前任务分节，最后由该节的小总结槽位渲染。
+        final isTurnAnswer = _model.restored
+            ? identical(entry, lastText) && !_model.busy
+            : answerIndexByTurn[processTurn] == entryIndex &&
+                  (processTurn < lastTurnNumber || !_model.busy);
+        if (isTurnAnswer) {
           flushSection();
           emitTrimmedTurn();
-          blocks.add(
+          addBlock(
             _buildEntry(
               entry,
               results: results,
               streaming: false,
               showActions: true,
             ),
+            'final',
           );
           finalEmitted = true;
-          if (turnIndex >= 0 && artifactsTurn != turnIndex) {
-            artifactsTurn = turnIndex;
-            final artifacts = _artifactsBlock(turnIndex, results);
-            if (artifacts != null) {
-              blocks.add(artifacts);
-            }
-          }
         } else {
           handleProcess(entry);
           flushGroup();
@@ -2756,31 +5904,190 @@ class _ChatPanelState extends State<ChatPanel> {
         }
         continue;
       }
+      // 压缩卡片（CMD-077）：嵌进**当前 Q&A 回合的执行过程**，停在压缩真正发生的
+      // 那个时间位置。回合收口后它会和思考 / 命令一起收进 `执行过程 · N 项` 一行，
+      // 展开那一轮即可看到；不再作为独立块漂在回合之外堆叠。
+      if (entry.kind == ChatEntryKind.compaction) {
+        handleProcess(entry);
+        flushGroup();
+        flushApprovals();
+        sectionCompactions += 1;
+        sectionBody.add(_buildEntry(entry, results: results, streaming: false));
+        refreshSection();
+        continue;
+      }
       // 通知 / 错误 / 文件卡：不埋进折叠抽屉，平铺在流里。
-      blocks.add(
+      addBlock(
         _buildEntry(
           entry,
           results: results,
           streaming: _model.busy && identical(entry, last),
         ),
+        'other',
       );
     }
-    flushSection();
+    flushSection(keepLive: !finalEmitted);
     emitTrimmedTurn();
-    if (turnIndex >= 0 && artifactsTurn != turnIndex) {
-      final artifacts = _artifactsBlock(turnIndex, results);
-      if (artifacts != null) {
-        blocks.add(artifacts);
-      }
+    return _buildTurnWindow(blocks, blockTurns, blockKinds, blockSteps);
+  }
+
+  /// Q&A 窗口化 + 已完成回合的单行过程折叠（CMD-070B）。
+  ///
+  /// 只渲染最近 [_visibleTurns] 个「1 问 + 1 答」回合；更早的回合由顶部按钮 / 向上
+  /// 滚动逐轮补。一个回合一旦有最终输出，它的所有执行过程块合并成**一行**
+  /// `执行过程 · N 项`，折叠态不挂载任何内部子树（零渲染）。
+  Widget _buildTurnWindow(
+    List<Widget> blocks,
+    List<int> blockTurns,
+    List<String> blockKinds,
+    List<int> blockSteps,
+  ) {
+    // 恢复出来的历史保持旧视图：所有回合都画、任务抽屉各自保留（既有回归测试
+    // 与用户「翻历史要看到完整过程」的口径）。用户在历史之上继续提问后
+    // `ChatModel.addUser` 会清掉 restored，立即切回下面的窗口化视图。
+    if (_model.restored) {
+      _hiddenTurnCount = 0;
+      return NotificationListener<UserScrollNotification>(
+        onNotification: _onUserScroll,
+        child: ListView.builder(
+          controller: _scroll,
+          padding: const EdgeInsets.fromLTRB(14, 4, 14, 10),
+          // CMD-080：输入卡多了一行工具条，视口略矮；多预建一屏，
+          // 保证「刚追加的旁注」即使贴在下沿也能立刻被读屏 / 测试看到。
+          scrollCacheExtent: const ScrollCacheExtent.pixels(600),
+          itemCount: blocks.length + 1,
+          itemBuilder: (context, index) => index == 0
+              ? _buildSystemLine()
+              : RepaintBoundary(child: blocks[index - 1]),
+        ),
+      );
     }
-    return ListView.builder(
-      controller: _scroll,
-      padding: const EdgeInsets.fromLTRB(14, 4, 14, 10),
-      // 第 0 行固定是「新对话 · 思考开 / 关」，与 v1 的日志同构（系统行永不消失）。
-      itemCount: blocks.length + 1,
-      itemBuilder: (context, index) =>
-          index == 0 ? _buildSystemLine() : blocks[index - 1],
+    final totalTurns = blockTurns.isEmpty ? 0 : blockTurns.reduce(math.max);
+    final effectiveTotal = totalTurns <= 0 ? 1 : totalTurns;
+    final visible = _visibleTurns.clamp(1, effectiveTotal);
+    final firstVisible = effectiveTotal - visible + 1;
+    _hiddenTurnCount = firstVisible - 1;
+
+    bool shows(int index) {
+      final turn = blockTurns[index];
+      if (turn <= 0) {
+        // 还没有任何提问时（纯旁注 / 恢复失败提示）一律显示；有提问后，首轮
+        // 未加载时把「提问之前」的块一起藏起来。
+        return effectiveTotal <= 1 || firstVisible <= 1;
+      }
+      return turn >= firstVisible;
+    }
+
+    // 已完成 = 所有「不在跑」的回合。正在跑的那一轮过程保持原样（用户要看到进度）；
+    // 历史回合即使没有显式大总结，也收成一行，避免长会话被旧过程刷屏。
+    final activeTurn = _model.busy ? totalTurns : -1;
+    final completed = <int>{
+      for (var i = 0; i < blockKinds.length; i++)
+        if (blockTurns[i] != activeTurn) blockTurns[i],
+    };
+    final processByTurn = <int, List<int>>{};
+    final firstProcess = <int, int>{};
+    for (var i = 0; i < blocks.length; i++) {
+      if (!shows(i) || blockKinds[i] != 'process') {
+        continue;
+      }
+      final turn = blockTurns[i];
+      firstProcess.putIfAbsent(turn, () => i);
+      processByTurn.putIfAbsent(turn, () => <int>[]).add(i);
+    }
+
+    final rows = <Widget>[];
+    for (var i = 0; i < blocks.length; i++) {
+      if (!shows(i)) {
+        continue;
+      }
+      final turn = blockTurns[i];
+      final mergeProcess =
+          blockKinds[i] == 'process' && completed.contains(turn);
+      if (mergeProcess) {
+        if (firstProcess[turn] != i) {
+          continue; // 同一回合的其余过程块都并进那一行
+        }
+        final indices = processByTurn[turn] ?? const <int>[];
+        var count = 0;
+        for (final index in indices) {
+          count += blockSteps[index];
+        }
+        rows.add(
+          _TurnProcessCollapse(
+            key: ValueKey('turn-process-$turn'),
+            itemCount: count,
+            children: [for (final index in indices) blocks[index]],
+          ),
+        );
+        continue;
+      }
+      // CMD-064：每条消息各自一个 repaint 边界 —— 流式 token 只重绘正在长的那条。
+      rows.add(RepaintBoundary(child: blocks[i]));
+    }
+
+    final leading = _hiddenTurnCount > 0 ? 1 : 0;
+    return NotificationListener<UserScrollNotification>(
+      onNotification: _onUserScroll,
+      child: ListView.builder(
+        controller: _scroll,
+        padding: const EdgeInsets.fromLTRB(14, 4, 14, 10),
+        scrollCacheExtent: const ScrollCacheExtent.pixels(600),
+        // 第 0 行固定是「新对话 · 思考开 / 关」，与 v1 的日志同构（系统行永不消失）。
+        itemCount: rows.length + 1 + leading,
+        itemBuilder: (context, index) {
+          if (index == 0) {
+            return _buildSystemLine();
+          }
+          if (leading == 1 && index == 1) {
+            return _buildOlderTurnsButton();
+          }
+          return rows[index - 1 - leading];
+        },
+      ),
     );
+  }
+
+  /// 顶部「加载更早对话（还有 N 轮）」：一次补 1 轮，不改变当前阅读位置。
+  Widget _buildOlderTurnsButton() {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Center(
+        child: LunacButton(
+          key: const ValueKey('load-older-turns'),
+          label: '加载更早对话（还有 $_hiddenTurnCount 轮）',
+          tone: LunacButtonTone.secondary,
+          compact: true,
+          onPressed: _loadOlderTurn,
+        ),
+      ),
+    );
+  }
+
+  /// 向历史方向补 1 个 Q&A 回合，并把滚动位置固定在用户正在读的那一行。
+  void _loadOlderTurn() {
+    if (_loadingOlderTurn || _hiddenTurnCount <= 0) {
+      return;
+    }
+    _loadingOlderTurn = true;
+    final position = _scroll.hasClients ? _scroll.position : null;
+    final oldPixels = position?.pixels;
+    final oldMax = position?.maxScrollExtent;
+    setState(() => _visibleTurns += 1);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _loadingOlderTurn = false;
+      if (!mounted || !_scroll.hasClients || oldPixels == null) {
+        return;
+      }
+      // 前面插入了一轮：把新增的高度补进 offset，视口内容保持不动。
+      final delta = _scroll.position.maxScrollExtent - (oldMax ?? 0);
+      if (delta <= 0) {
+        return;
+      }
+      _scroll.jumpTo(
+        (oldPixels + delta).clamp(0.0, _scroll.position.maxScrollExtent),
+      );
+    });
   }
 
   /// 全对话**最后一条**非空模型正文（只有它带复制 / 分叉，用户 2026-11-20 口径）。
@@ -2793,37 +6100,6 @@ class _ChatPanelState extends State<ChatPanel> {
       }
     }
     return found;
-  }
-
-  /// 某一轮的产出物块（§待办 3-28.13）；没有写类工具或拿不到路径时返回 null。
-  ///
-  /// 数据与「改动文件」抽屉同源：`_changeStats` 由 `readChangeDiff` 算，不另算一份。
-  Widget? _artifactsBlock(int turn, Map<String, ChatEntry> results) {
-    if (turn < 0) {
-      return null;
-    }
-    final tools = <ChatEntry>[];
-    var index = -1;
-    for (final entry in _model.entries) {
-      if (entry.kind == ChatEntryKind.user) {
-        index++;
-        continue;
-      }
-      if (index == turn && entry.kind == ChatEntryKind.toolUse) {
-        tools.add(entry);
-      }
-    }
-    final groups = groupToolsByCategory(tools);
-    final paths = changedFilesOf([...?groups['create'], ...?groups['edit']]);
-    if (paths.isEmpty) {
-      return null;
-    }
-    return _ArtifactsBlock(
-      key: ValueKey('artifacts-$turn'),
-      paths: paths,
-      diffStats: _changeStats,
-      onOpenFile: _openChangePreview,
-    );
   }
 
   /// 对话顶端常驻统计条（用户 2026-11-20 口径：耗时 / 失败 / 产出文件要一直在顶，
@@ -2921,22 +6197,123 @@ class _ChatPanelState extends State<ChatPanel> {
     );
   }
 
+  /// 空对话欢迎态（CMD-101）：居中标题 + 3 个低对比度快捷提示。
+  ///
+  /// 点一下只把文字填进输入框（不自动发送）；一旦有消息，这个欢迎态整体消失。
+  Widget _buildWelcomeState({bool opticalOffset = false}) {
+    const prompts = ['分析当前工作区', '排查报错并修复', '总结最近改动'];
+    final block = Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(24, 12, 24, 24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              '今天想让我做点什么？',
+              key: const ValueKey('chat-welcome-title'),
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: LunacColors.text,
+                fontSize: 20,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              '描述目标，或从一个快捷提示开始。',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: LunacColors.textMuted, fontSize: 12),
+            ),
+            const SizedBox(height: 18),
+            Wrap(
+              alignment: WrapAlignment.center,
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final prompt in prompts)
+                  InkWell(
+                    key: ValueKey('chat-quick-prompt-$prompt'),
+                    borderRadius: BorderRadius.circular(999),
+                    onTap: () => _fillQuickPrompt(prompt),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: LunacColors.surfaceRaised.withValues(alpha: 0.7),
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                          color: LunacColors.divider.withValues(alpha: 0.45),
+                        ),
+                      ),
+                      child: Text(
+                        prompt,
+                        style: TextStyle(
+                          color: LunacColors.textDim,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+    // CMD-109：宽窗（预览收起、宽高都够）把欢迎块整体下移 84px。底部少了
+    // 约 250px 的输入卡 + 用量条，纯居中会让标题「浮」在窗口上半部。
+    // 判定口径由 `_buildMainWithSide` 按**面板**宽高算好后传进来。
+    if (!opticalOffset) {
+      return block;
+    }
+    return Padding(
+      padding: const EdgeInsets.only(top: 84),
+      child: block,
+    );
+  }
+
+  /// 快捷提示：只填入输入框并聚焦，绝不替用户发送。
+  void _fillQuickPrompt(String prompt) {
+    _input.value = TextEditingValue(
+      text: prompt,
+      selection: TextSelection.collapsed(offset: prompt.length),
+    );
+    _inputFocus.requestFocus();
+  }
+
   Widget _buildHistory() {
     // v1 的对话记录是抽屉：顶部一行「对话记录」+ 右上角关闭（`#chat-drawer-header`）。
-    final body = _historyMeta.isEmpty
-        ? Center(
-            child: Text(
-              '暂无对话记录。开始对话后会自动保存到这里。',
-              textAlign: TextAlign.center,
-              style: TextStyle(color: LunacColors.textMuted, fontSize: 13),
-            ),
-          )
-        : ListView.builder(
-            padding: const EdgeInsets.fromLTRB(10, 2, 10, 8),
-            itemCount: _historyMeta.length,
-            itemBuilder: (context, index) =>
-                _buildHistoryRow(_historyMeta[index]),
-          );
+    // 2026-11-22：标题下加一条即时搜索（标题里含拼音 / 英文子序列都能命中），
+    // 过滤只在已读出的 metadata 上做，不重新扫盘。
+    final query = _historyQuery.trim();
+    final filtering = query.isNotEmpty;
+    final filtered = filterHistoryMeta(_historyMeta, query);
+    final Widget body;
+    if (_historyMeta.isEmpty) {
+      body = Center(
+        child: Text(
+          '暂无对话记录。开始对话后会自动保存到这里。',
+          textAlign: TextAlign.center,
+          style: TextStyle(color: LunacColors.textMuted, fontSize: 13),
+        ),
+      );
+    } else if (filtered.isEmpty) {
+      body = Center(
+        child: Text(
+          '没有匹配的对话记录',
+          textAlign: TextAlign.center,
+          style: TextStyle(color: LunacColors.textMuted, fontSize: 13),
+        ),
+      );
+    } else {
+      body = ListView.builder(
+        padding: const EdgeInsets.fromLTRB(10, 2, 10, 8),
+        itemCount: filtered.length,
+        itemBuilder: (context, index) => _buildHistoryRow(filtered[index]),
+      );
+    }
     return Column(
       children: [
         Padding(
@@ -2944,7 +6321,9 @@ class _ChatPanelState extends State<ChatPanel> {
           child: Row(
             children: [
               Text(
-                '对话记录',
+                filtering
+                    ? '对话记录 (${filtered.length}/${_historyMeta.length})'
+                    : '对话记录',
                 style: TextStyle(
                   color: LunacColors.text,
                   fontSize: 13,
@@ -2962,6 +6341,16 @@ class _ChatPanelState extends State<ChatPanel> {
             ],
           ),
         ),
+        if (_historyMeta.isNotEmpty)
+          _HistorySearchBar(
+            controller: _historySearch,
+            query: _historyQuery,
+            onChanged: (value) => setState(() => _historyQuery = value),
+            onClear: () {
+              _historySearch.clear();
+              setState(() => _historyQuery = '');
+            },
+          ),
         Expanded(child: body),
       ],
     );
@@ -3045,6 +6434,7 @@ class _ChatPanelState extends State<ChatPanel> {
           armed: identical(_armedRewind, entry),
           onRewind: () => _rewindTo(entry),
           onRetry: () => _retryFrom(entry),
+          onOpenImage: _openFilePreview,
         );
       case ChatEntryKind.assistant:
         return Padding(
@@ -3054,23 +6444,24 @@ class _ChatPanelState extends State<ChatPanel> {
             children: [
               // 轻量 markdown：标题 / 列表 / 表格 / 围栏代码 + 行内加粗、代码、
               // 本机路径小泡泡（v1 的 pre-wrap 会把 `**` 和 `|` 原样显示出来）。
-              ChatMarkdownView(text: entry.text, onOpenUrl: _openUrlPreview),
+              // CMD-064：整块正文单独成层，流式 token 重绘不会连带历史回答。
+              RepaintBoundary(
+                child: ChatMarkdownView(
+                  text: entry.text,
+                  onOpenUrl: _openUrlPreview,
+                ),
+              ),
               // v1 `.flow-actions`：回答下方的图标动作条（复制 / 分叉）。
-              // 2026-11-20（用户口径）：只有**全对话最后一条**总结正文才给这两颗键，
-              // 阶段小总结（一段思考之后的自动输出）不再出现。
+              // CMD-080：动作条改到**左对齐**并带上本轮输出 / 速度 / 耗时，
+              // 颜色用正文亮色；工具明细挂在 tooltip 上。
               if (showActions && entry.text.trim().isNotEmpty)
                 Align(
-                  alignment: Alignment.centerRight,
+                  alignment: Alignment.centerLeft,
                   child: Padding(
-                    padding: const EdgeInsets.only(top: 2),
-                    // §待办 3-28.6：从这条回答分叉（复制到这条为止的正文到新会话，
-                    // 原会话保持不变）。
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        _CopyButton(text: entry.text),
-                        _ForkButton(onTap: () => _forkFrom(entry)),
-                      ],
+                    padding: const EdgeInsets.only(top: 3, left: 1),
+                    child: _AnswerActions(
+                      entry: entry,
+                      onFork: () => _forkFrom(entry),
                     ),
                   ),
                 ),
@@ -3080,9 +6471,26 @@ class _ChatPanelState extends State<ChatPanel> {
       case ChatEntryKind.thinking:
         // v1 的思考块是 `<details>`：跑的时候展开（「思考中… (n 字)」），
         // 收尾后自动收起并改成「思考过程 (n 字)」，点开才看到正文。
-        return _ThinkingBlock(text: entry.text, streaming: streaming);
+        return _ThinkingBlock(
+          text: entry.text,
+          streaming: streaming,
+          onOpenPath: _openFilePreview,
+        );
       case ChatEntryKind.toolUse:
         {
+          // 专职子代理（CMD-051）：`Agent` 一旦带上卡片数据就不再走通用工具卡 ——
+          // 它有名字 / 能力 / 步骤 / 报告，塞进原始 JSON 卡里等于把这些信息藏起来。
+          final subagent = entry.subagent;
+          if (entry.toolName == 'Agent' && subagent != null) {
+            return KeyedSubtree(
+              key: ValueKey<String>('subagent-${entry.seq}'),
+              child: _SubagentTaskCard(
+                run: subagent,
+                suggestOpen:
+                    subagent.running || subagent.error.trim().isNotEmpty,
+              ),
+            );
+          }
           final id = entry.toolUseId;
           final result = id == null ? null : results[id];
           return _ToolCard(
@@ -3091,6 +6499,8 @@ class _ChatPanelState extends State<ChatPanel> {
             output: result?.text ?? '',
             running: result == null && _model.busy,
             toolUseId: id,
+            onOpenUrl: _openUrlPreview,
+            onOpenPath: _openFilePreview,
           );
         }
       case ChatEntryKind.toolResult:
@@ -3103,6 +6513,8 @@ class _ChatPanelState extends State<ChatPanel> {
           command: '',
           output: entry.text,
           running: false,
+          onOpenUrl: _openUrlPreview,
+          onOpenPath: _openFilePreview,
         );
       case ChatEntryKind.notice:
         return Padding(
@@ -3123,6 +6535,31 @@ class _ChatPanelState extends State<ChatPanel> {
       case ChatEntryKind.taskPhaseDone:
         // 分节锚点由 `_buildBody` 消费；单条渲染路径不会拿到它们。
         return const SizedBox.shrink();
+      case ChatEntryKind.compaction:
+        // 压缩卡片（CMD-045）：原地站在压缩发生的那一刻。
+        //
+        // `ValueKey('compaction-<seq>')` 不是装饰：卡片是**展开折叠**的有状态视图，
+        // 流式期间列表每帧重建，没有稳定 key 时框架会按位置复用 element，
+        // 展开的那张就会在「卡片被插入 / 相邻条目变化」时错位到别的卡片上。
+        final record = entry.compaction;
+        if (record == null) {
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: 3),
+            child: Text(
+              entry.text.isEmpty ? '上下文已压缩' : entry.text,
+              style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
+            ),
+          );
+        }
+        return KeyedSubtree(
+          key: ValueKey<String>('compaction-${entry.seq}'),
+          child: _CompactionCard(
+            record: record,
+            expanded: _expandedCompactionSeqs.contains(entry.seq),
+            onToggle: () => _toggleCompaction(entry),
+            onOpenPath: _openFilePreview,
+          ),
+        );
     }
   }
 
@@ -3204,21 +6641,19 @@ class _ChatPanelState extends State<ChatPanel> {
             ),
           Row(
             children: [
-              TextButton(
-                onPressed: () => openPath(entry.filePath),
-                style: TextButton.styleFrom(
-                  foregroundColor: LunacColors.accent,
-                  visualDensity: VisualDensity.compact,
-                ),
-                child: const Text('打开'),
+              LunacButton(
+                label: '打开',
+                tone: LunacButtonTone.primary,
+                compact: true,
+                onPressed: entry.filePath.isEmpty
+                    ? null
+                    : () => _openFilePreview(entry.filePath),
               ),
-              TextButton(
+              const SizedBox(width: 8),
+              LunacButton(
+                label: '在资源管理器中显示',
+                compact: true,
                 onPressed: () => revealInExplorer(entry.filePath),
-                style: TextButton.styleFrom(
-                  foregroundColor: LunacColors.textMuted,
-                  visualDensity: VisualDensity.compact,
-                ),
-                child: const Text('在资源管理器中显示'),
               ),
             ],
           ),
@@ -3285,6 +6720,34 @@ class _ChatPanelState extends State<ChatPanel> {
     }
     // §待办 3-28.3：计划卡可逐条改 —— 批准回包里带 `plan` + `edited: true`，
     // agent 把改后的那一份当成权威任务清单（core-agent 的 ExitPlanMode）。
+    if (entry.subtype == 'can_use_tool' &&
+        entry.toolName == 'AskUserQuestion') {
+      final questions = askUserQuestionsOf(entry.input);
+      if (questions.isNotEmpty) {
+        if (entry.handled) {
+          final answers = entry.askAnswers;
+          if (answers == null) {
+            return _handledCard(entry, '已取消提问', showDetail: false);
+          }
+          // CMD-079：已回答只留一张可折叠的 `已回答` 下拉卡（单页分页保留题目原文）。
+          return _AnsweredAskCard(
+            key: ValueKey(
+              'answered-ask-${entry.requestId ?? entry.toolUseId ?? 'ask'}',
+            ),
+            entry: entry,
+          );
+        }
+        return _AskUserQuestionCard(
+          key: ValueKey(entry.requestId ?? entry.toolUseId ?? 'ask'),
+          entry: entry,
+          questions: questions,
+          onSubmit: (answers) => _respondAsk(entry, answers),
+          onCancel: () => _respond(entry, false),
+        );
+      }
+    }
+    // §待办 3-28.3：计划卡可逐条改 —— 批准回包里带 `plan` + `edited: true`，
+    // agent 把改后的那一份当成权威任务清单（core-agent 的 ExitPlanMode）。
     if (entry.subtype == 'can_use_tool' && entry.toolName == 'ExitPlanMode') {
       if (entry.handled) {
         return _handledCard(entry, '计划');
@@ -3321,7 +6784,7 @@ class _ChatPanelState extends State<ChatPanel> {
   }
 
   /// 处理过的审批卡：只留标题与结论，不再占按钮。
-  Widget _handledCard(ChatEntry entry, String title) {
+  Widget _handledCard(ChatEntry entry, String title, {bool showDetail = true}) {
     return Container(
       margin: const EdgeInsets.symmetric(vertical: 6),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
@@ -3346,10 +6809,15 @@ class _ChatPanelState extends State<ChatPanel> {
               style: TextStyle(color: LunacColors.textDim, fontSize: 12),
             ),
           ),
-          Text(
-            entry.detail ?? '已处理',
-            style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
-          ),
+          if (showDetail)
+            Flexible(
+              child: Text(
+                entry.detail ?? '已处理',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
+              ),
+            ),
         ],
       ),
     );
@@ -3362,712 +6830,32 @@ class _ChatPanelState extends State<ChatPanel> {
       analysis: entry.analysis,
       runMode: _settings.runMode,
     );
-    return Container(
-      margin: const EdgeInsets.symmetric(vertical: 8),
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: LunacColors.background,
-        border: Border.all(color: LunacColors.accent),
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            '需要你的确认：${entry.toolName ?? '工具调用'}',
-            style: TextStyle(
-              color: LunacColors.text,
-              fontSize: 13,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          if ((entry.detail ?? '').isNotEmpty) ...[
-            const SizedBox(height: 6),
-            Text(
-              entry.detail!,
-              maxLines: 6,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: LunacColors.textDim,
-                fontSize: 12,
-                height: 1.45,
-              ),
-            ),
-          ],
-          const SizedBox(height: 6),
-          Text(
-            '为什么问我：${reasonTextFor(why.code, why.detail)}',
-            style: TextStyle(
-              color: LunacColors.textMuted,
-              fontSize: 10.5,
-              height: 1.4,
-            ),
-          ),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              TextButton(
-                onPressed: () => _respond(entry, true),
-                style: TextButton.styleFrom(
-                  foregroundColor: LunacColors.accent,
-                  visualDensity: VisualDensity.compact,
-                ),
-                child: const Text('允许'),
-              ),
-              TextButton(
-                onPressed: () => _respond(entry, false),
-                style: TextButton.styleFrom(
-                  foregroundColor: LunacColors.danger,
-                  visualDensity: VisualDensity.compact,
-                ),
-                child: const Text('拒绝'),
-              ),
-            ],
-          ),
-        ],
-      ),
+    final setWorkspace = entry.toolName == 'SetWorkspace';
+    return _ToolApprovalCard(
+      key: ValueKey(entry.requestId ?? entry.toolUseId ?? 'approval'),
+      entry: entry,
+      why: setWorkspace
+          ? '批准后相对路径、shell 命令、Glob/Grep 与预览窗切到目标目录；不会移动或删除文件。'
+          : reasonTextFor(why.code, why.detail),
+      workspace: _settings.workspace,
+      onAllow: () => _respond(entry, true),
+      onAlwaysAllow: canAlwaysAllowTool(entry.toolName)
+          ? () => _respond(entry, true, rememberTool: true)
+          : null,
+      onDeny: (reason) =>
+          _respond(entry, false, message: reason.isEmpty ? null : reason),
     );
   }
 
-  // ── 「更多设置」浮层内容（v1 `#chat-more-menu`）────────────────────
-
-  Widget _buildMoreMenu() {
-    return Container(
-      decoration: BoxDecoration(
-        color: LunacColors.surface,
-        border: Border.all(color: LunacColors.border),
-        borderRadius: BorderRadius.circular(10),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.42),
-            blurRadius: 18,
-            offset: const Offset(0, 6),
-          ),
-        ],
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(8, 7, 4, 5),
-            child: Row(
-              children: [
-                Expanded(child: _buildMoreTabs()),
-                IconButton(
-                  tooltip: '关闭',
-                  icon: const Icon(Icons.close, size: 14),
-                  color: LunacColors.textMuted,
-                  visualDensity: VisualDensity.compact,
-                  onPressed: _closeMore,
-                ),
-              ],
-            ),
-          ),
-          Divider(height: 1, color: LunacColors.divider),
-          Flexible(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
-              child: _buildMorePage(),
-            ),
-          ),
-          if (_moreMessage != null)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  _moreMessage!,
-                  style: TextStyle(
-                    color: _moreMessageError
-                        ? LunacColors.danger
-                        : LunacColors.textMuted,
-                    fontSize: 10.5,
-                  ),
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildMoreTabs() {
-    const tabs = <(String, String)>[
-      ('profile', '权限'),
-      ('workspace', '工作区'),
-      ('tools', '工具'),
-      ('persona', '人格'),
-      ('security', '安全'),
-    ];
-    return Wrap(
-      spacing: 4,
-      runSpacing: 4,
-      children: [
-        for (final (id, label) in tabs)
-          InkWell(
-            borderRadius: BorderRadius.circular(999),
-            onTap: () => setState(() {
-              _moreTab = id;
-              _moreMessage = null;
-              _runModeConfirm = false;
-              if (id == 'security') {
-                // 进页就读一次盘：记录可能在上一次会话里就写下了。
-                _securityRows = readRecentSecurityDecisions();
-                _securityNote = null;
-              }
-            }),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-              decoration: BoxDecoration(
-                color: _moreTab == id
-                    ? LunacColors.accent.withValues(alpha: 0.18)
-                    : Colors.transparent,
-                border: Border.all(
-                  color: _moreTab == id
-                      ? LunacColors.accent.withValues(alpha: 0.5)
-                      : LunacColors.border,
-                ),
-                borderRadius: BorderRadius.circular(999),
-              ),
-              child: Text(
-                label,
-                style: TextStyle(
-                  color: _moreTab == id
-                      ? LunacColors.text
-                      : LunacColors.textMuted,
-                  fontSize: 11,
-                ),
-              ),
-            ),
-          ),
-      ],
-    );
-  }
-
-  Widget _buildMorePage() {
-    switch (_moreTab) {
-      case 'workspace':
-        return _buildMoreWorkspacePage();
-      case 'tools':
-        return _buildMoreToolsPage();
-      case 'persona':
-        return _buildMorePersonaPage();
-      case 'security':
-        return _buildMoreSecurityPage();
-      default:
-        return _buildMoreProfilePage();
-    }
-  }
-
-  Widget _buildMoreProfilePage() {
-    final auto = _settings.runMode == 'auto';
-    final level = _runModeOrder.indexOf(_settings.runMode) + 1;
-    final modeColor = auto ? LunacColors.danger : LunacColors.accent;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        // 命令审批方式：图标 + 三格档位点阵 + 一句功能简述（v1 `.rm-dots` 同形）。
-        InkWell(
-          borderRadius: BorderRadius.circular(6),
-          onTap: _cycleRunMode,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 4),
-            child: Row(
-              children: [
-                Icon(
-                  auto ? Icons.gpp_bad_outlined : Icons.shield_outlined,
-                  size: 16,
-                  color: auto ? LunacColors.danger : LunacColors.textDim,
-                ),
-                const SizedBox(width: 8),
-                for (var i = 0; i < 3; i++)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 3),
-                    child: Container(
-                      width: 5,
-                      height: 5,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: i < level ? modeColor : LunacColors.border,
-                      ),
-                    ),
-                  ),
-                const SizedBox(width: 8),
-                Text(
-                  '命令审批方式：${_settings.runModeLabel}',
-                  style: TextStyle(color: LunacColors.text, fontSize: 12),
-                ),
-              ],
-            ),
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.only(left: 28, right: 4),
-          child: Text(
-            _settings.runModeHint,
-            style: TextStyle(
-              color: auto ? LunacColors.danger : LunacColors.textMuted,
-              fontSize: 10.5,
-              height: 1.35,
-            ),
-          ),
-        ),
-        if (_runModeConfirm) _buildRunModeConfirm(),
-        const SizedBox(height: 10),
-        // 权限（文件边界）：点一下循环 只读 → 工作区 → 系统（v1 同交互）。
-        Row(
-          children: [
-            SizedBox(
-              width: 92,
-              child: Text(
-                '权限',
-                style: TextStyle(color: LunacColors.textDim, fontSize: 12),
-              ),
-            ),
-            Tooltip(
-              message:
-                  '权限：${_settings.profileLabel} — 决定能否写文件、是否受工作区限制；'
-                  '切换会重启 Agent。',
-              child: _MoreTextButton(
-                label: _settings.profileLabel,
-                onTap: _cycleProfile,
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 10),
-        // 思考开关（v1 从「其他」页挪到「权限」页的两态开关）。
-        Row(
-          children: [
-            SizedBox(
-              width: 92,
-              child: Text(
-                '思考',
-                style: TextStyle(color: LunacColors.textDim, fontSize: 12),
-              ),
-            ),
-            _MoreToggle(
-              value: _settings.thinking,
-              onChanged: (value) => _applySettings({
-                'thinking': value,
-              }, value ? '思考已开启' : '思考已关闭'),
-            ),
-            const SizedBox(width: 8),
-            Text(
-              _settings.thinking ? '开' : '关',
-              style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
-            ),
-          ],
-        ),
-        const SizedBox(height: 10),
-        // 第二模型预审（§待办 3-28.14）：只 deny / escalate，永不 allow。
-        // 预审模型端点由环境变量决定（`LUNAC_SECOND_REVIEW_URL` 或 `LUNAC_LOCAL_MODEL_URL`）；
-        // 没配端点时 agent 只在日志里说明一句，然后照旧弹人工卡 —— 开关不会假装审过。
-        Row(
-          children: [
-            SizedBox(
-              width: 92,
-              child: Text(
-                '第二模型预审',
-                style: TextStyle(color: LunacColors.textDim, fontSize: 12),
-              ),
-            ),
-            _MoreToggle(
-              value: _settings.secondReview,
-              onChanged: (value) => _applySettings({
-                'secondReview': value,
-              }, value ? '第二模型预审已开启' : '第二模型预审已关闭'),
-            ),
-            const SizedBox(width: 8),
-            Text(
-              _settings.secondReview ? '开' : '关',
-              style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
-            ),
-          ],
-        ),
-        Padding(
-          padding: const EdgeInsets.only(left: 28, right: 4),
-          child: Text(
-            '只可能「拒绝」或「升级到人工卡」，永不自动放行；'
-            '需要预审模型端点（LUNAC_SECOND_REVIEW_URL / LUNAC_LOCAL_MODEL_URL），'
-            '没配时照旧弹卡。',
-            style: TextStyle(
-              color: LunacColors.textMuted,
-              fontSize: 10.5,
-              height: 1.35,
-            ),
-          ),
-        ),
-        const SizedBox(height: 10),
-        // 技能级记忆（§待办 3-28.10 ①）：只影响「技能 fork 出来的子代理」，
-        // 主对话前缀不动；开关关着时 agent 完全不碰技能记忆目录。
-        Row(
-          children: [
-            SizedBox(
-              width: 92,
-              child: Text(
-                '技能记忆',
-                style: TextStyle(color: LunacColors.textDim, fontSize: 12),
-              ),
-            ),
-            _MoreToggle(
-              value: _settings.skillMemory,
-              onChanged: (value) => _applySettings({
-                'skillMemory': value,
-              }, value ? '技能级记忆已开启' : '技能级记忆已关闭'),
-            ),
-            const SizedBox(width: 8),
-            Text(
-              _settings.skillMemory ? '开' : '关',
-              style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
-            ),
-          ],
-        ),
-        Padding(
-          padding: const EdgeInsets.only(left: 28, right: 4),
-          child: Text(
-            '打开后，某个技能跑在子代理里时会带上它自己的笔记，'
-            '它记下的东西也写回该技能（不动主对话的长期记忆）。'
-            '可在「技能」页查看与清空。',
-            style: TextStyle(
-              color: LunacColors.textMuted,
-              fontSize: 10.5,
-              height: 1.35,
-            ),
-          ),
-        ),
-        const SizedBox(height: 10),
-        // PTC / Code Mode（§待办 3-28.15）：关着时模型看不到 RunScript。
-        Row(
-          children: [
-            SizedBox(
-              width: 92,
-              child: Text(
-                '脚本批处理',
-                style: TextStyle(color: LunacColors.textDim, fontSize: 12),
-              ),
-            ),
-            _MoreToggle(
-              value: _settings.ptcMode,
-              onChanged: (value) => _applySettings({
-                'ptcMode': value,
-              }, value ? '脚本批处理已开启（RunScript 可用）' : '脚本批处理已关闭'),
-            ),
-            const SizedBox(width: 8),
-            Text(
-              _settings.ptcMode ? '开' : '关',
-              style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
-            ),
-          ],
-        ),
-        Padding(
-          padding: const EdgeInsets.only(left: 28, right: 4),
-          child: Text(
-            '开启后模型可用 RunScript 把多次只读调用写成一段脚本一次跑完；'
-            '每次调用仍逐次弹审批，超步数 / 超时 / 输出超限即终止。',
-            style: TextStyle(
-              color: LunacColors.textMuted,
-              fontSize: 10.5,
-              height: 1.35,
-            ),
-          ),
-        ),
-        const SizedBox(height: 10),
-        // 细节折叠时机（§待办 3-28.17）：两档，点一下切换并落盘。
-        // 「回复结束」= 改造前的行为；「下一条消息」= 回合跑完后过程还摊着，
-        // 直到用户发下一条才收起（长回合后能回头看命令输出）。
-        Row(
-          children: [
-            SizedBox(
-              width: 92,
-              child: Text(
-                '细节折叠',
-                style: TextStyle(color: LunacColors.textDim, fontSize: 12),
-              ),
-            ),
-            Tooltip(
-              message:
-                  '折叠时机：${_settings.foldTimingLabel} — 选「下一条消息」时，'
-                  '回合结束后命令组不会立刻收起，等你发下一条消息才折叠。',
-              child: _MoreTextButton(
-                label: _settings.foldTimingLabel,
-                onTap: _cycleFoldTiming,
-              ),
-            ),
-          ],
-        ),
-      ],
-    );
-  }
-
-  /// 自动审批的二次确认（v1 `askRunModeAutoConfirm`：就地问，不另开弹窗）。
-  Widget _buildRunModeConfirm() {
-    return Container(
-      margin: const EdgeInsets.only(left: 28, top: 5, right: 4),
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-      decoration: BoxDecoration(
-        color: LunacColors.danger.withValues(alpha: 0.08),
-        border: Border.all(color: LunacColors.danger.withValues(alpha: 0.4)),
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Wrap(
-        crossAxisAlignment: WrapCrossAlignment.center,
-        spacing: 6,
-        runSpacing: 4,
-        children: [
-          Text(
-            '切换到自动审批？工具调用将不再询问。',
-            style: TextStyle(color: LunacColors.danger, fontSize: 10.5),
-          ),
-          _MoreTextButton(
-            label: '开启自动审批',
-            onTap: () => _applySettings({'runMode': 'auto'}, '命令审批方式：自动'),
-          ),
-          _MoreTextButton(
-            label: '取消',
-            onTap: () => setState(() => _runModeConfirm = false),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildMoreWorkspacePage() {
-    final path = _settings.workspace;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Row(
-          children: [
-            Icon(Icons.folder_outlined, size: 14, color: LunacColors.textDim),
-            SizedBox(width: 8),
-            Text(
-              '工作区',
-              style: TextStyle(color: LunacColors.textDim, fontSize: 12),
-            ),
-          ],
-        ),
-        const SizedBox(height: 6),
-        Container(
-          padding: const EdgeInsets.all(8),
-          decoration: BoxDecoration(
-            color: LunacColors.background,
-            border: Border.all(color: LunacColors.border),
-            borderRadius: BorderRadius.circular(6),
-          ),
-          child: SelectableText(
-            path.isEmpty ? '未知路径' : path,
-            style: TextStyle(
-              color: LunacColors.textDim,
-              fontSize: 11,
-              height: 1.4,
-              fontFamily: 'Consolas',
-              fontFamilyFallback: ['Courier New', 'monospace'],
-            ),
-          ),
-        ),
-        const SizedBox(height: 8),
-        Row(
-          children: [
-            _MoreTextButton(
-              label: '打开目录',
-              onTap: () {
-                if (openPath(path)) {
-                  return;
-                }
-                setState(() {
-                  _moreMessage = '打开目录失败：$path';
-                  _moreMessageError = true;
-                });
-              },
-            ),
-            const SizedBox(width: 8),
-            _MoreTextButton(label: '选择文件夹', onTap: _pickWorkspace),
-            if (_settings.workspaceConfigured) ...[
-              const SizedBox(width: 8),
-              _MoreTextButton(label: '恢复默认', onTap: _resetWorkspace),
-            ],
-          ],
-        ),
-        const SizedBox(height: 8),
-        Text(
-          _settings.workspaceConfigured
-              ? '已选定工作区：agent 的文件读写被限制在这个目录内（越界直接拒绝，'
-                    '「系统」权限档会忽略该限制）；写入仍逐次走审批卡。切换会重启 Agent。'
-              : '当前是默认的应用数据目录（未启用工作区锁）：agent 可访问任意路径，'
-                    '写操作逐次询问。选择文件夹后会启用工作区锁，越界读写被直接拒绝。',
-          style: TextStyle(
-            color: LunacColors.textMuted,
-            fontSize: 10.5,
-            height: 1.4,
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildMoreToolsPage() {
-    final candidates = _settings.toolCandidates;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Text(
-          '工具黑名单（禁用后从请求中剔除，可减少缓存丢失；保存后 AI Agent 将重启）',
-          style: TextStyle(
-            color: LunacColors.textMuted,
-            fontSize: 10.5,
-            height: 1.4,
-          ),
-        ),
-        const SizedBox(height: 4),
-        if (candidates.isEmpty)
-          Padding(
-            padding: EdgeInsets.symmetric(vertical: 8),
-            child: Text(
-              '工具清单不可用（Rust 桥未加载）',
-              style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
-            ),
-          ),
-        for (final name in candidates) _buildToolRow(name),
-        const SizedBox(height: 8),
-        Row(
-          children: [_MoreTextButton(label: '保存并重启', onTap: _saveTools)],
-        ),
-      ],
-    );
-  }
-
-  Widget _buildToolRow(String name) {
-    final enabled = !_toolsOff.contains(name);
-    return InkWell(
-      borderRadius: BorderRadius.circular(4),
-      onTap: () => setState(() {
-        if (!_toolsOff.remove(name)) {
-          _toolsOff.add(name);
-        }
-      }),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
-        child: Row(
-          children: [
-            Icon(
-              enabled ? Icons.check : Icons.close,
-              size: 13,
-              color: enabled ? LunacColors.textMuted : LunacColors.danger,
-            ),
-            const SizedBox(width: 8),
-            Text(
-              name,
-              style: TextStyle(
-                color: enabled ? LunacColors.text : LunacColors.textMuted,
-                fontSize: 11.5,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildMorePersonaPage() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Row(
-          children: [
-            SizedBox(
-              width: 92,
-              child: Text(
-                '人格',
-                style: TextStyle(color: LunacColors.textDim, fontSize: 12),
-              ),
-            ),
-            _MoreTextButton(
-              label: _personaEditing ? '收起' : '编辑',
-              onTap: () => setState(() => _personaEditing = !_personaEditing),
-            ),
-          ],
-        ),
-        if (_personaEditing) ...[
-          const SizedBox(height: 8),
-          TextField(
-            controller: _personaText,
-            minLines: 5,
-            maxLines: 8,
-            maxLength: _settings.personaMaxChars,
-            buildCounter: (
-              context, {
-              required currentLength,
-              required isFocused,
-              maxLength,
-            }) => null,
-            style: TextStyle(
-              color: LunacColors.text,
-              fontSize: 11.5,
-              height: 1.45,
-            ),
-            cursorColor: LunacColors.accent,
-            decoration: InputDecoration(
-              isDense: true,
-              contentPadding: const EdgeInsets.all(8),
-              filled: true,
-              fillColor: LunacColors.background,
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(6),
-                borderSide: BorderSide(color: LunacColors.border),
-              ),
-              enabledBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(6),
-                borderSide: BorderSide(color: LunacColors.border),
-              ),
-              focusedBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(6),
-                borderSide: BorderSide(
-                  color: LunacColors.accent.withValues(alpha: 0.6),
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(height: 6),
-          Wrap(
-            spacing: 6,
-            runSpacing: 4,
-            children: [
-              _MoreTextButton(label: '保存', onTap: () => _savePersonaText()),
-              _MoreTextButton(
-                label: '恢复内置人格',
-                onTap: () => _savePersonaText(reset: true),
-              ),
-              _MoreTextButton(
-                label: '立即重启 AI',
-                onTap: () {
-                  _restartAgent();
-                  setState(() {
-                    _moreMessage = 'AI 已重启，新人格已生效';
-                    _moreMessageError = false;
-                  });
-                },
-              ),
-            ],
-          ),
-        ],
-      ],
-    );
-  }
-
-  // ── 安全页：白箱边界账本（W0）────────────────────────────────────
-
-  /// 刷新最近判定（同步读，默认 200 条；桥接缺失时返回空表）。
-  void _refreshSecurity() {
-    setState(() {
-      _securityRows = readRecentSecurityDecisions();
-      _securityNote = null;
-    });
-  }
+  // ── 安全（白箱边界账本 W0）──────────────────────────────────────
+  //
+  // CMD-044：原来那张「安全」页签挪进了 `/security [show|export|check <命令>]`。
+  // 这里只保留命令要用的两个动作，页面本身（列表 / 输入框 / 预演按钮）已经删掉。
 
   /// 导出复盘包（自包含 JSON：账本 + policy + 版本 / OS build，不含凭据）。
-  void _exportSecurity() {
+  ///
+  /// 返回一句给用户看的结果（成功是路径，失败是原因）。
+  String _exportSecurity() {
     final result = exportSecurityLedger(
       policy: {
         'runMode': _settings.runMode,
@@ -4080,221 +6868,135 @@ class _ChatPanelState extends State<ChatPanel> {
       },
       appVersion: kAppVersion,
     );
-    setState(() {
-      _securityNote = result.path != null
-          ? '已导出：${result.path}'
-          : (result.error ?? '导出失败');
-    });
+    return result.path != null
+        ? '已导出账本：${result.path}'
+        : '导出失败：${result.error ?? '未知原因'}';
   }
 
-  /// 判定预演：只跑判定流水线，**不执行**命令（v1 `doSecurityPreview` 同口径）。
+  /// 输入框上方的附件区（CMD-080）。
   ///
-  /// 静态分析来自 `agent.exe --analyze`（与真实审批同一套 `bash_safety`），所以命令原文里
-  /// 的危险 / 不可判定 / 可证只读都能在预演里出现；agent 不可用时如实说明「只按运行方式判」。
-  Future<void> _previewSecurity() async {
-    final command = _securityPreviewText.text.trim();
-    if (command.isEmpty) {
-      return;
-    }
-    const toolName = 'Cmd';
-    setState(() {
-      _securityPreviewResult = '正在分析…';
-      _securityNote = null;
-    });
-    final scanned = await analyzeCommand(command);
-    if (!mounted) {
-      return;
-    }
-    final why = describeBoundary(
-      toolName: toolName,
-      analysis: scanned.analysis,
-      runMode: _settings.runMode,
-    );
-    final auto = shouldAutoApprove(
-      toolName: toolName,
-      analysis: scanned.analysis,
-      runMode: _settings.runMode,
-    );
-    setState(() {
-      _securityPreviewResult =
-          '${auto ? '自动放行' : '会弹卡确认'} · ${why.code} · '
-          '${reasonTextFor(why.code, why.detail)}';
-      _securityNote = scanned.error == null
-          ? null
-          : '静态分析不可用（${scanned.error}），本次只按运行方式判';
-    });
-  }
-
-  Widget _buildMoreSecurityPage() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Text(
-          '边界账本 · 本地记录每次自动放行 / 人工确认 / 拒绝；不上传。',
-          style: TextStyle(
-            color: LunacColors.textMuted,
-            fontSize: 10.5,
-            height: 1.4,
-          ),
-        ),
-        const SizedBox(height: 6),
-        Wrap(
+  /// 图片 = 48px 圆角缩略图（`BoxFit.cover` + 细描边 + 右上角移除徽标），
+  /// 非图片仍是紧凑胶囊。点缩略图在左侧预览区打开原图。
+  Widget _buildAttachmentStrip() {
+    return Padding(
+      padding: const EdgeInsets.only(top: 4, bottom: 2),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: Wrap(
           spacing: 6,
-          runSpacing: 4,
+          runSpacing: 6,
           children: [
-            _MoreTextButton(label: '刷新', onTap: _refreshSecurity),
-            _MoreTextButton(label: '导出', onTap: _exportSecurity),
-          ],
-        ),
-        if (_securityNote != null)
-          Padding(
-            padding: const EdgeInsets.only(top: 6),
-            child: Text(
-              _securityNote!,
-              style: TextStyle(color: LunacColors.textDim, fontSize: 10.5),
-            ),
-          ),
-        const SizedBox(height: 6),
-        if (_securityRows.isEmpty)
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 8),
-            child: Text(
-              '还没有记录',
-              style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
-            ),
-          )
-        else
-          for (final row in _securityRows.take(200)) _buildSecurityRow(row),
-        const SizedBox(height: 10),
-        Text(
-          '判定预演',
-          style: TextStyle(color: LunacColors.textDim, fontSize: 12),
-        ),
-        const SizedBox(height: 4),
-        TextField(
-          controller: _securityPreviewText,
-          onSubmitted: (_) => unawaited(_previewSecurity()),
-          style: TextStyle(color: LunacColors.text, fontSize: 11.5),
-          cursorColor: LunacColors.accent,
-          decoration: InputDecoration(
-            isDense: true,
-            contentPadding: const EdgeInsets.all(8),
-            hintText: '粘贴一条命令（不会执行）',
-            hintStyle: TextStyle(color: LunacColors.textMuted, fontSize: 11),
-            filled: true,
-            fillColor: LunacColors.background,
-            border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(6),
-              borderSide: BorderSide(color: LunacColors.border),
-            ),
-            enabledBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(6),
-              borderSide: BorderSide(color: LunacColors.border),
-            ),
-            focusedBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(6),
-              borderSide: BorderSide(
-                color: LunacColors.accent.withValues(alpha: 0.6),
-              ),
-            ),
-          ),
-        ),
-        const SizedBox(height: 6),
-        Row(
-          children: [
-            _MoreTextButton(
-              label: '预演',
-              onTap: () => unawaited(_previewSecurity()),
-            ),
-          ],
-        ),
-        if (_securityPreviewResult.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.only(top: 6),
-            child: Text(
-              _securityPreviewResult,
-              style: TextStyle(
-                color: LunacColors.text,
-                fontSize: 11,
-                height: 1.4,
-              ),
-            ),
-          ),
-        const SizedBox(height: 6),
-        Text(
-          '预演只跑判定、不执行；静态分析来自 agent（与审批同一套规则），'
-          'agent 不可用时只按运行方式判。',
-          style: TextStyle(
-            color: LunacColors.textMuted,
-            fontSize: 10.5,
-            height: 1.4,
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildSecurityRow(SecurityEntry row) {
-    final time = row.ts.replaceFirst('T', ' ').replaceFirst('Z', '');
-    final color = switch (row.decision) {
-      'deny' => LunacColors.danger,
-      'ask' => LunacColors.textDim,
-      _ => LunacColors.accent,
-    };
-    return Tooltip(
-      message: row.target.isEmpty
-          ? row.scope
-          : '${row.target}${row.scope.isEmpty ? '' : '\n${row.scope}'}',
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 3),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 5,
-                    vertical: 1,
+            for (final path in _attachments)
+              if (chatAttachmentIsImage(path))
+                _ChatImageThumb(
+                  key: ValueKey('chat-attachment-thumb-$path'),
+                  path: path,
+                  onTap: () => _openFilePreview(path),
+                  onRemove: () => _removeAttachment(path),
+                )
+              else
+                InputChip(
+                  key: ValueKey('chat-attachment-capsule-$path'),
+                  avatar: Icon(
+                    Icons.insert_drive_file_outlined,
+                    size: 14,
+                    color: LunacColors.accent,
                   ),
-                  decoration: BoxDecoration(
-                    color: color.withValues(alpha: 0.12),
-                    border: Border.all(color: color.withValues(alpha: 0.4)),
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                  child: Text(
-                    row.reasonCode,
-                    style: TextStyle(color: color, fontSize: 9.5),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    time,
+                  label: Text(
+                    attachmentName(path),
+                    maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      color: LunacColors.textMuted,
-                      fontSize: 9.5,
-                      fontFamily: 'Consolas',
-                      fontFamilyFallback: ['Courier New', 'monospace'],
+                      color: LunacColors.accent,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
+                  tooltip: path,
+                  onDeleted: () => _removeAttachment(path),
+                  deleteIcon: const Icon(Icons.close, size: 13),
+                  deleteIconColor: LunacColors.accent,
+                  deleteButtonTooltipMessage: '移除附件',
+                  backgroundColor: LunacColors.accent.withValues(alpha: 0.10),
+                  side: BorderSide(
+                    color: LunacColors.accent.withValues(alpha: 0.28),
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  labelPadding: const EdgeInsets.symmetric(horizontal: 2),
+                  visualDensity: VisualDensity.compact,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 ),
-                Text(
-                  row.tool,
-                  style: TextStyle(color: LunacColors.textMuted, fontSize: 9.5),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildInputBar({bool tightHeight = false}) {
+    // 输入区整块独立成一个重绘层（CMD-043）：打字只重绘这一层，不牵连对话流
+    // 与背景图。`RenderRepaintBoundary` 还顺带把「一次按键 = 全树 re-layout」
+    // 压到只影响输入栏内部。
+    return RepaintBoundary(
+      child: Container(
+        key: const ValueKey('chat-input-bar'),
+        // CMD-105：外框不再画顶部分隔线 —— 对话画布与浮动输入卡之间
+        // 只靠输入卡自身的描边 / 底色分层，不再有一条横贯整宽的硬线。
+        padding: const EdgeInsets.fromLTRB(12, 6, 10, 8),
+        child: Column(
+          children: [
+            if (_hasStripContent || _stripStableVisible) _buildTodoStrip(),
+            // CMD-079：审批卡固定在「待办 / 改动」条与输入框之间的 v1 dock 槽位，
+            // 不再跟着对话流滚走（长会话里用户永远能看见正在等自己的审批）。
+            ..._buildApprovalDock(),
+            if (_pendingConfirm != null) _buildConfirmRow(),
+            if (!_slashHidden && _slashMatches.isNotEmpty) _buildSlashMenu(),
+            // CMD-080：附件缩略图现在住在深色输入卡内部、正文上方，与输入区一体。
+            _buildInputField(tightHeight: tightHeight),
+            // 底部一行（用户 2026-11-21 口径）：用量/成本表盘在左，上下文水位在右。
+            // CMD-080：这一条是**独立**的用量条，不和输入卡共用分隔线。
+            // CMD-101：给这条一点抬起的浅底 + 细描边，文字 / 进度条的对比度比裸
+            // 背景高一档；左右内边距与输入卡一致，左边缘自然对齐。
+            Container(
+              margin: const EdgeInsets.only(top: 4),
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+              decoration: BoxDecoration(
+                color: LunacColors.surfaceRaised.withValues(alpha: 0.55),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: LunacColors.divider.withValues(alpha: 0.5),
                 ),
-              ],
-            ),
-            Padding(
-              padding: const EdgeInsets.only(top: 2, left: 1),
-              child: Text(
-                row.reasonText,
-                style: TextStyle(
-                  color: LunacColors.textDim,
-                  fontSize: 10.5,
-                  height: 1.35,
-                ),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  // v1 `#status-bar` 的表盘：缓存命中率 + 累计 tokens；点开是独立浮层。
+                  UsageDashboard(
+                    session: UsageSessionStats(
+                      hit: _model.hitTokens,
+                      miss: _model.missTokens,
+                      output: _model.totalOutputTokens,
+                      elided: _model.elidedItems,
+                      dropped: _model.droppedItems,
+                      revision: _model.usageRevision,
+                    ),
+                  ),
+                  const Spacer(),
+                  // 上下文水位（§待办 3-28.8）：实测体积 / 预算，绿 / 黄 / 红三档。
+                  _ContextWaterBar(
+                    level: contextLevelOf(
+                      _model.contextWaterLevel,
+                      elideRatio: _model.elideRatio,
+                      dropRatio: _model.dropRatio,
+                    ),
+                    ratio: _model.contextWaterLevel,
+                    tokens: _model.lastContextTokens,
+                    limit: _model.contextLimit,
+                    elideRatio: _model.elideRatio,
+                    dropRatio: _model.dropRatio,
+                  ),
+                ],
               ),
             ),
           ],
@@ -4303,164 +7005,353 @@ class _ChatPanelState extends State<ChatPanel> {
     );
   }
 
-  Widget _buildInputBar() {
-    return Container(
-      padding: const EdgeInsets.fromLTRB(12, 6, 10, 8),
-      decoration: BoxDecoration(
-        border: Border(top: BorderSide(color: LunacColors.divider)),
-      ),
-      child: Column(
-        children: [
-          if (_model.todos.isNotEmpty ||
-              _model.changedFiles.isNotEmpty ||
-              _model.backgroundCommands.isNotEmpty ||
-              _cronJobs.isNotEmpty ||
-              _taskItems.isNotEmpty ||
-              _activityCount > 0)
-            _buildTodoStrip(),
-          if (_pendingConfirm != null) _buildConfirmRow(),
-          if (!_slashHidden && _slashMatches.isNotEmpty) _buildSlashMenu(),
-          // 输入框（2026-11-20 用户口径）：明显的边框 + 与面板底色不同的内部底色。
-          // 外层 `surface` 是面板底，输入区用 `background` 才能「看得出是一块输入区」；
-          // 聚焦时边框转主题色（rest 态仍是中性边框，不闪）。
-          Container(
-            decoration: BoxDecoration(
-              color: LunacColors.background,
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(
-                color: _inputFocus.hasFocus
-                    ? LunacColors.accent
-                    : LunacColors.border,
-                width: _inputFocus.hasFocus ? 1.2 : 1,
-              ),
-            ),
-            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-            child: Row(
-              children: [
-                // v1 输入栏左侧就是「新建对话」（`#chat-new-btn`）。
-                IconButton(
-                  tooltip: '新建对话',
-                  icon: const Icon(Icons.add_comment_outlined, size: 18),
-                  color: LunacColors.textDim,
-                  visualDensity: VisualDensity.compact,
-                  onPressed: _restart,
+  /// 深色输入卡（CMD-080 / CMD-101）：人格切换 / 附件 / 正文 / 底部工具条
+  /// 全部住在同一块抬起底色（surfaceRaised）里，用小分隔线分层。
+  ///
+  /// 外层 `RepaintBoundary`：打字只重绘输入卡本身，不牵连对话流 / 背景图。
+  Widget _buildInputField({bool tightHeight = false}) {
+    return RepaintBoundary(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          // CMD-109：宽窗（>= 640 且非矮窗）严格 6 行 —— `minLines ==
+          // maxLines == 6`，超过 6 行在输入框内部滚动（`ClampingScrollPhysics`），
+          // 不再撑到 8–10 行；预览展开 / 窄窗（< 640）退回 2 行起、6 行封顶；
+          // 矮窗口再退回 1 行起（旧的 168px 契约），保证对话区一定留得下来。
+          final compact = constraints.maxWidth < 640;
+          final minLines = tightHeight ? 1 : (compact ? 2 : 6);
+          final maxLines = 6;
+          final minHeight = tightHeight ? 28.0 : (compact ? 44.0 : 164.0);
+          final maxHeight = tightHeight ? 168.0 : (compact ? 168.0 : 260.0);
+          return ListenableBuilder(
+            listenable: _inputFocus,
+            builder: (context, _) {
+              final focused = _inputFocus.hasFocus;
+              return Container(
+                key: const ValueKey('chat-input-card'),
+                decoration: BoxDecoration(
+                  color: LunacColors.surfaceRaised,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: focused ? LunacColors.accent : LunacColors.border,
+                    width: focused ? 1.2 : 1,
+                  ),
                 ),
-                Expanded(
-                  child: TextField(
-                    controller: _input,
-                    focusNode: _inputFocus,
-                    style: TextStyle(color: LunacColors.text, fontSize: 13),
-                    cursorColor: LunacColors.accent,
-                    // 2026-11-21 用户口径：长文本按可视宽度自动换行，最多显示 8 行；
-                    // 超过 8 行后输入框内部滚动（第一行向上移），不再挤成一行。
-                    minLines: 1,
-                    maxLines: 8,
-                    keyboardType: TextInputType.multiline,
-                    textInputAction: TextInputAction.newline,
-                    decoration: InputDecoration(
-                      isDense: true,
-                      border: InputBorder.none,
-                      hintText: '随便问...',
-                      hintStyle: TextStyle(
-                        color: LunacColors.textMuted,
-                        fontSize: 13,
+                padding: const EdgeInsets.fromLTRB(8, 2, 6, 2),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    // (a) 人格快捷切换：输入卡左上角，左对齐。
+                    Padding(
+                      padding: const EdgeInsets.only(left: 2, top: 2, bottom: 2),
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: _buildPersonaSwitcher(),
                       ),
                     ),
-                  ),
-                ),
-                if (_model.busy)
-                  IconButton(
-                    tooltip: '停止生成',
-                    icon: const Icon(Icons.stop_circle_outlined, size: 18),
-                    color: LunacColors.textMuted,
-                    visualDensity: VisualDensity.compact,
-                    onPressed: _stopTurn,
-                  ),
-                // v1 的「更多」菜单按钮在输入栏里（`#chat-more-btn`，位于历史键左侧）。
-                IconButton(
-                  tooltip: '更多设置',
-                  icon: const Icon(Icons.more_horiz, size: 18),
-                  color: _moreOpen
-                      ? LunacColors.accent
-                      : (_settings.runMode == 'auto'
-                            ? LunacColors.danger
-                            : LunacColors.textDim),
-                  visualDensity: VisualDensity.compact,
-                  onPressed: _toggleMore,
-                ),
-                // v1 的「历史记录」按钮在输入栏里（`#chat-history-btn` 紧挨发送键）。
-                IconButton(
-                  tooltip: _historyOpen ? '返回对话' : '聊天历史',
-                  icon: Icon(
-                    _historyOpen ? Icons.chat_bubble_outline : Icons.history,
-                    size: 18,
-                  ),
-                  color: LunacColors.textDim,
-                  visualDensity: VisualDensity.compact,
-                  onPressed: _toggleHistory,
-                ),
-                // 生成中的「排队 ⇄ 立即插入」开关（§待办 3-28.1 的前端半边；
-                // 「暂停」是左边那颗停止键，三态各走各的）。
-                if (_model.busy)
-                  IconButton(
-                    tooltip: _insertWhileBusy
-                        ? '立即插入：改回「排队」'
-                        : '排队中（回合结束后发送）：改为「立即插入」',
-                    icon: Icon(
-                      _insertWhileBusy ? Icons.bolt : Icons.schedule,
-                      size: 18,
+                    _inputCardDivider(),
+                    // (b) 附件 / 图片缩略图：只有存在附件时才有这一层。
+                    if (_attachments.isNotEmpty) ...[
+                      _buildAttachmentStrip(),
+                      _inputCardDivider(),
+                    ],
+                    // (c) 正文：右侧不再挂「新建 / 设置 / 历史」三颗冗余图标。
+                    Row(
+                      key: const ValueKey('chat-input-row'),
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Expanded(
+                          child: ConstrainedBox(
+                            constraints: BoxConstraints(
+                              minHeight: minHeight,
+                              maxHeight: maxHeight,
+                            ),
+                            child: TextField(
+                              key: const ValueKey('chat-input-field'),
+                              controller: _input,
+                              focusNode: _inputFocus,
+                              style: TextStyle(
+                                color: LunacColors.text,
+                                fontSize: 13,
+                              ),
+                              cursorColor: LunacColors.accent,
+                              minLines: minLines,
+                              maxLines: maxLines,
+                              expands: false,
+                              scrollPhysics: const ClampingScrollPhysics(),
+                              keyboardType: TextInputType.multiline,
+                              textInputAction: TextInputAction.newline,
+                              decoration: InputDecoration.collapsed(
+                                hintText: '随便问...',
+                                hintStyle: TextStyle(
+                                  color: LunacColors.textMuted,
+                                  fontSize: 13,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
-                    color: _insertWhileBusy
-                        ? LunacColors.accent
-                        : LunacColors.textDim,
-                    visualDensity: VisualDensity.compact,
-                    onPressed: () =>
-                        setState(() => _insertWhileBusy = !_insertWhileBusy),
-                  ),
-                IconButton(
-                  tooltip: '发送',
-                  icon: const Icon(Icons.send, size: 18),
-                  color: LunacColors.accent,
-                  visualDensity: VisualDensity.compact,
-                  onPressed: _send,
+                    _inputCardDivider(),
+                    // (d) 底部工具条：`+` / 模型 / 审批 / 发送。
+                    _buildInputToolbar(),
+                  ],
                 ),
-              ],
+              );
+            },
+          );
+        },
+      ),
+    );
+  }
+
+  /// 输入卡内部的 0.5px 细线（CMD-101）。不用 `Divider`：它自带高度与主题缩进，
+  /// 这里只需要一条像素级的淡线。
+  Widget _inputCardDivider() {
+    return Container(
+      height: 0.5,
+      margin: const EdgeInsets.symmetric(vertical: 2),
+      // CMD-105：内部两条分层线再压淡一档 —— 只在聚焦时读得出「卡片分了区」。
+      color: LunacColors.divider.withValues(alpha: 0.14),
+    );
+  }
+
+  /// 输入卡底部工具条（CMD-080）：左侧 `+` 与模型/思考力度，右侧审批模式与发送/停止。
+  Widget _buildInputToolbar() {
+    return SizedBox(
+      key: const ValueKey('chat-input-toolbar'),
+      height: 24,
+      child: Row(
+        children: [
+          IconButton(
+            key: const ValueKey('chat-input-add-file'),
+            tooltip: '添加文件或图片',
+            icon: const Icon(Icons.add, size: 19),
+            color: LunacColors.textDim,
+            visualDensity: VisualDensity.compact,
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+            onPressed: _pickAttachments,
+          ),
+          const SizedBox(width: 2),
+          // 模型名是唯一可伸缩的一项：预览展开、窗口变窄时先压它，绝不把
+          // 「审批 / 发送」挤出右边界（720 内嵌档回归）。
+          Expanded(child: _buildInputModelSelector()),
+          if (_model.busy)
+            IconButton(
+              key: const ValueKey('chat-input-queue-mode'),
+              tooltip: _insertWhileBusy ? '立即插入：改回「排队」' : '排队中：改为「立即插入」',
+              icon: Icon(
+                _insertWhileBusy ? Icons.bolt : Icons.schedule,
+                size: 17,
+              ),
+              color: _insertWhileBusy
+                  ? LunacColors.accent
+                  : LunacColors.textDim,
+              visualDensity: VisualDensity.compact,
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+              onPressed: () =>
+                  setState(() => _insertWhileBusy = !_insertWhileBusy),
             ),
-          ),
-          // 底部一行（用户 2026-11-21 口径）：用量/成本表盘在左，上下文水位在右。
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              // v1 `#status-bar` 的表盘：缓存命中率 + 累计 tokens；点开是独立浮层。
-              UsageDashboard(
-                session: UsageSessionStats(
-                  hit: _model.hitTokens,
-                  miss: _model.missTokens,
-                  output: _model.totalOutputTokens,
-                  elided: _model.elidedItems,
-                  dropped: _model.droppedItems,
-                  revision: _model.usageRevision,
-                ),
-              ),
-              const Spacer(),
-              // 上下文水位（§待办 3-28.8）：实测体积 / 预算，绿 / 黄 / 红三档。
-              _ContextWaterBar(
-                level: contextLevelOf(
-                  _model.contextWaterLevel,
-                  elideRatio: _model.elideRatio,
-                  dropRatio: _model.dropRatio,
-                ),
-                ratio: _model.contextWaterLevel,
-                tokens: _model.lastContextTokens,
-                limit: _model.contextLimit,
-                elideRatio: _model.elideRatio,
-                dropRatio: _model.dropRatio,
-              ),
-            ],
-          ),
+          _buildRunModeSelector(),
+          const SizedBox(width: 4),
+          _buildSendButton(),
         ],
       ),
     );
+  }
+
+  /// 左侧「模型 · 思考力度」选择器：点开列出 `ai.json` 里的全部模型。
+  Widget _buildInputModelSelector() {
+    final effort = _effortLabel(_activeAiProfile?.thinkingEffort ?? '');
+    return Tooltip(
+      message: '模型与思考力度（保存到 config/ai.json）',
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          // CMD-101：窄窗（< 560px，含预览展开后的 233px 档）只保留模型名，
+          // 思考力度让位给右侧「审批 / 发送」，文字一律省略号收尾。
+          final compact = constraints.maxWidth < 560;
+          final label = compact
+              ? _activeModelLabel
+              : '$_activeModelLabel · $effort';
+          return InkWell(
+            key: const ValueKey('chat-input-model-selector'),
+            borderRadius: BorderRadius.circular(6),
+            onTap: _showInputModelPicker,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 4),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.memory,
+                    size: 13,
+                    color: LunacColors.textMuted,
+                  ),
+                  const SizedBox(width: 5),
+                  Flexible(
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: LunacColors.textDim,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 2),
+                  Icon(
+                    Icons.expand_more,
+                    size: 14,
+                    color: LunacColors.textMuted,
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  /// 右侧「命令审批模式」选择器：图标 + 模式名 + 一行说明。
+  Widget _buildRunModeSelector() {
+    final mode = _settings.runMode;
+    final auto = mode == 'auto';
+    final color = auto ? LunacColors.danger : LunacColors.textDim;
+    return PopupMenuButton<String>(
+      key: const ValueKey('chat-input-run-mode'),
+      tooltip: '命令审批方式',
+      padding: EdgeInsets.zero,
+      position: PopupMenuPosition.over,
+      color: LunacColors.surfaceHover,
+      onSelected: (value) {
+        final error = _applySettings(
+          {'runMode': value},
+          '命令审批方式：${_runModeLabelFor(value)}',
+        );
+        if (error != null) {
+          _model.addError('保存命令审批方式失败：$error');
+        }
+      },
+      itemBuilder: (context) => [
+        for (final item in _runModeMenuItems())
+          PopupMenuItem<String>(
+            key: ValueKey('chat-run-mode-${item.$1}'),
+            value: item.$1,
+            height: 54,
+            child: Row(
+              children: [
+                Icon(
+                  item.$3,
+                  size: 16,
+                  color: item.$1 == mode
+                      ? LunacColors.accent
+                      : LunacColors.textMuted,
+                ),
+                const SizedBox(width: 9),
+                Expanded(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        item.$2,
+                        style: TextStyle(
+                          color: LunacColors.text,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      Text(
+                        item.$4,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: LunacColors.textMuted,
+                          fontSize: 10.5,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (item.$1 == mode)
+                  Icon(Icons.check, size: 14, color: LunacColors.accent),
+              ],
+            ),
+          ),
+      ],
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 4),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              auto ? Icons.gpp_bad_outlined : Icons.shield_outlined,
+              size: 14,
+              color: color,
+            ),
+            const SizedBox(width: 4),
+            Text(
+              _runModeLabelFor(mode),
+              style: TextStyle(color: color, fontSize: 11.5),
+            ),
+            Icon(Icons.expand_more, size: 14, color: LunacColors.textMuted),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 发送 / 停止（同一位置互斥）。忙时点击 = 停止本回合。
+  Widget _buildSendButton() {
+    if (_stopping) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(horizontal: 6),
+        child: _StoppingIndicator(),
+      );
+    }
+    final busy = _model.busy;
+    return IconButton(
+      key: const ValueKey('chat-input-send'),
+      tooltip: busy ? '停止生成' : '发送',
+      icon: Icon(busy ? Icons.stop_circle_outlined : Icons.send, size: 18),
+      color: busy ? LunacColors.textMuted : LunacColors.accent,
+      visualDensity: VisualDensity.compact,
+      padding: EdgeInsets.zero,
+      constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+      onPressed: busy ? _stopTurn : _send,
+    );
+  }
+
+  String _runModeLabelFor(String mode) => switch (mode) {
+    'manual' => '手动',
+    'auto' => '自动',
+    _ => '白名单',
+  };
+
+  /// 命令审批模式的三档（值 / 名称 / 图标 / 一行说明）。
+  List<(String, String, IconData, String)> _runModeMenuItems() => const [
+    ('manual', '手动', Icons.pan_tool_outlined, '每次工具调用都先询问（含白名单命中）'),
+    ('allowlist', '白名单', Icons.shield_outlined, '只读操作自动放行，其余先询问'),
+    ('auto', '自动', Icons.gpp_bad_outlined, '不再询问；危险操作也会直接执行'),
+  ];
+
+  /// `+`：选文件 / 图片加入附件（与拖放 / 粘贴共用 `_attachPaths`）。
+  Future<void> _pickAttachments() async {
+    final picked = await pickFilesDialog(
+      context,
+      title: '添加文件或图片',
+      initialPath: _settings.workspace,
+    );
+    if (picked == null || !mounted) {
+      return;
+    }
+    _attachPaths(picked);
   }
 
   /// 活动面板要显示「有事在发生」的条数（在跑的工具 + 待审批 + 在跑的后台子代理）。
@@ -4495,38 +7386,112 @@ class _ChatPanelState extends State<ChatPanel> {
     required bool busy,
     required bool forceOpen,
     required String? summary,
+    bool summaryExplicit = false,
+    String collapsedPreview = '',
     required List<Widget> children,
   }) {
     final summaryText = summary?.trim() ?? '';
+    final preview = collapsedPreview.trim();
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 2),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          _TaskDrawer(
-            key: ValueKey('task-section-$sectionKey'),
-            title: title,
-            thinkingChars: thinkingChars,
-            tools: tools,
-            results: results,
-            busy: busy,
-            pendingApprovals: pendingApprovals,
-            forceOpen: forceOpen,
-            children: children.isEmpty && summaryText.isEmpty
-                ? [_drawerEmpty('这一轮的过程记录已压缩，没有可展开的条目')]
-                : children,
-          ),
-          if (summaryText.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(10, 4, 10, 6),
-              child: ChatMarkdownView(
-                text: summaryText,
-                onOpenUrl: _openUrlPreview,
+      child: _TaskDrawer(
+        key: ValueKey('task-section-$sectionKey'),
+        title: title,
+        thinkingChars: thinkingChars,
+        tools: tools,
+        results: results,
+        busy: busy,
+        pendingApprovals: pendingApprovals,
+        forceOpen: forceOpen,
+        // 折叠态：最新那句小输出贴在任务条正下方（用户 2026-11-25 口径）。
+        collapsedFooter: preview.isEmpty
+            ? null
+            : Padding(
+                padding: const EdgeInsets.fromLTRB(2, 0, 2, 0),
+                child: ChatMarkdownView(
+                  text: preview,
+                  onOpenUrl: _openUrlPreview,
+                ),
               ),
-            ),
-        ],
+        // 展开态：`TaskPhase(done)` 的显式结论补在末尾。它的正文**不在** `children`
+        // 里（不是对话流的一条 entry），所以同一个字符串不会被渲染两次。
+        explicitSummary: summaryExplicit && summaryText.isNotEmpty
+            ? Padding(
+                padding: const EdgeInsets.fromLTRB(0, 2, 0, 0),
+                child: ChatMarkdownView(
+                  text: summaryText,
+                  onOpenUrl: _openUrlPreview,
+                ),
+              )
+            : null,
+        children: children.isEmpty && preview.isEmpty
+            ? [_drawerEmpty('这一轮的过程记录已压缩，没有可展开的条目')]
+            : children,
       ),
     );
+  }
+
+  /// CMD-079：待审批卡的固定 dock（v1 槽位：待办条与输入框之间）。
+  ///
+  /// 多条 `can_use_tool` 仍合并成一张批量卡；交互问答 / 表单 / MCP 审批各自
+  /// 一张。整块有高度上限并可滚动，不会把输入框挤出窗口。
+  List<Widget> _buildApprovalDock() {
+    final pending = _model.pendingApprovals;
+    if (pending.isEmpty) {
+      return const <Widget>[];
+    }
+    final cards = <Widget>[];
+    final batch = <ChatEntry>[];
+    for (final entry in pending) {
+      final isAsk =
+          entry.subtype == 'can_use_tool' &&
+          entry.toolName == 'AskUserQuestion' &&
+          askUserQuestionsOf(entry.input).isNotEmpty;
+      if (entry.subtype == 'can_use_tool' && !isAsk) {
+        batch.add(entry);
+      } else {
+        cards.add(_buildApproval(entry));
+      }
+    }
+    if (batch.length == 1) {
+      cards.add(_buildApproval(batch.single));
+    } else if (batch.length > 1) {
+      cards.add(
+        _ApprovalGroup(
+          key: ValueKey(
+            'approval-dock-group-${batch.first.requestId ?? batch.length}',
+          ),
+          entries: batch,
+          onAllow: (entry) => _respond(entry, true),
+          onDeny: (entry) => _respond(entry, false),
+          onAllowAll: () => _respondAll(batch, true),
+          onDenyAll: () => _respondAll(batch, false),
+        ),
+      );
+    }
+    if (cards.isEmpty) {
+      return const <Widget>[];
+    }
+    final maxHeight = (MediaQuery.sizeOf(context).height * 0.5)
+        .clamp(160.0, 520.0)
+        .toDouble();
+    return [
+      ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: maxHeight),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.only(bottom: 6),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (var i = 0; i < cards.length; i++) ...[
+                if (i > 0) const SizedBox(height: 6),
+                cards[i],
+              ],
+            ],
+          ),
+        ),
+      ),
+    ];
   }
 
   Widget _buildTodoStrip() {
@@ -4551,20 +7516,11 @@ class _ChatPanelState extends State<ChatPanel> {
         ? '任务 ${cron.length + liveTasks}'
         : '定时 ${cron.length}';
     final page = switch (_todoPage) {
-      'activity' when activity > 0 || cron.isNotEmpty || liveTasks > 0 =>
-        'activity',
-      'files' when files.isNotEmpty => 'files',
-      'bg' when background.isNotEmpty => 'bg',
-      'tasks' when todos.isNotEmpty => 'tasks',
-      'trace' => 'trace',
-      _ =>
-        activity > 0 || cron.isNotEmpty || liveTasks > 0
-            ? 'activity'
-            : files.isNotEmpty
-            ? 'files'
-            : background.isNotEmpty
-            ? 'bg'
-            : 'tasks',
+      'activity' => 'activity',
+      'files' => 'files',
+      'bg' => 'bg',
+      'tasks' => 'tasks',
+      _ => 'tasks',
     };
     return Container(
       margin: const EdgeInsets.only(bottom: 6),
@@ -4595,9 +7551,6 @@ class _ChatPanelState extends State<ChatPanel> {
                 _drawerTab('files', '改动文件 ${files.length}'),
                 const SizedBox(width: 2),
                 _drawerTab('bg', '后台 ${background.length}'),
-                const SizedBox(width: 2),
-                // §待办 3-28.12 ②：当前会话的轨迹（不必先落盘 / 先聊完一轮）。
-                _drawerTab('trace', '轨迹'),
                 const Spacer(),
                 InkWell(
                   borderRadius: BorderRadius.circular(4),
@@ -4636,7 +7589,6 @@ class _ChatPanelState extends State<ChatPanel> {
                     for (final command in background)
                       _buildBackgroundRow(command),
                   ],
-                  'trace' => _buildTracePage(),
                   _ => [
                     if (todos.isEmpty) _drawerEmpty('暂无待办'),
                     for (final todo in todos) _buildTodoRow(todo),
@@ -4695,13 +7647,20 @@ class _ChatPanelState extends State<ChatPanel> {
           ),
       ],
       if (agents.isNotEmpty) ...[
-        _drawerSection('子代理${_subagentUsageLabel()}'),
+        _drawerSection('子代理$_subagentUsageLabel（其中）'),
         for (final agent in agents)
           _buildActivityRow(
             Icons.account_tree_outlined,
-            'Agent',
-            _oneLine(agent.detail ?? ''),
-            trailing: finished.contains(agent.toolUseId) ? '已回' : '在跑',
+            // CMD-051：有专职名字就显示名字，能力标签跟在后面（不再是清一色 `Agent`）。
+            agent.subagent == null
+                ? 'Agent'
+                : '${agent.subagent!.displayName}  ${agent.subagent!.capabilityLabel}',
+            _agentDetail(agent),
+            trailing: finished.contains(agent.toolUseId)
+                ? '已回'
+                : (agent.subagent != null && agent.subagent!.steps.isNotEmpty
+                      ? agent.subagent!.steps.last
+                      : '在跑'),
           ),
       ],
       if (background.isNotEmpty) ...[
@@ -4782,35 +7741,20 @@ class _ChatPanelState extends State<ChatPanel> {
             ),
           ],
           const SizedBox(width: 2),
-          TextButton(
+          LunacButton(
+            label: _cronToggling == job.id ? '…' : (job.enabled ? '停用' : '启用'),
+            compact: true,
+            tone: LunacButtonTone.secondary,
             onPressed: _cronToggling == null
                 ? () => _toggleCronEnabled(job)
                 : null,
-            style: TextButton.styleFrom(
-              foregroundColor: LunacColors.textMuted,
-              visualDensity: VisualDensity.compact,
-              minimumSize: const Size(0, 22),
-              padding: const EdgeInsets.symmetric(horizontal: 6),
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            ),
-            child: Text(
-              _cronToggling == job.id ? '…' : (job.enabled ? '停用' : '启用'),
-              style: const TextStyle(fontSize: 10.5),
-            ),
           ),
-          TextButton(
+          const SizedBox(width: 4),
+          LunacButton(
+            label: running ? '运行中…' : '运行',
+            compact: true,
+            tone: LunacButtonTone.primary,
             onPressed: canRun ? () => _runCronNow(job) : null,
-            style: TextButton.styleFrom(
-              foregroundColor: LunacColors.accent,
-              visualDensity: VisualDensity.compact,
-              minimumSize: const Size(0, 22),
-              padding: const EdgeInsets.symmetric(horizontal: 6),
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            ),
-            child: Text(
-              running ? '运行中…' : '运行',
-              style: const TextStyle(fontSize: 10.5),
-            ),
           ),
         ],
       ),
@@ -4868,21 +7812,12 @@ class _ChatPanelState extends State<ChatPanel> {
             Text(detail, style: TextStyle(color: color, fontSize: 10)),
           ],
           const SizedBox(width: 2),
-          TextButton(
+          LunacButton(
+            label: _taskCancelling == item.id ? '…' : '取消',
+            compact: true,
             onPressed: item.isPending && _taskCancelling == null
                 ? () => _cancelTask(item)
                 : null,
-            style: TextButton.styleFrom(
-              foregroundColor: LunacColors.textMuted,
-              visualDensity: VisualDensity.compact,
-              minimumSize: const Size(0, 22),
-              padding: const EdgeInsets.symmetric(horizontal: 6),
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            ),
-            child: Text(
-              _taskCancelling == item.id ? '…' : '取消',
-              style: const TextStyle(fontSize: 10.5),
-            ),
           ),
         ],
       ),
@@ -4901,7 +7836,7 @@ class _ChatPanelState extends State<ChatPanel> {
     final tokenText = tokens >= 1000
         ? '${(tokens / 1000).toStringAsFixed(1)}k'
         : '$tokens';
-    return ' · 累计 ${_model.subagentRequests} 次请求 / $tokenText tokens';
+    return '${_model.subagentRequests} 次请求 / $tokenText tokens';
   }
 
   /// 单行摘要：折叠换行、截到 80 字（面板宽度有限，长参数没有信息量）。
@@ -4937,7 +7872,16 @@ class _ChatPanelState extends State<ChatPanel> {
         children: [
           Icon(icon, size: 12, color: LunacColors.textMuted),
           const SizedBox(width: 6),
-          Text(name, style: TextStyle(color: LunacColors.text, fontSize: 11.5)),
+          // 专职名字可以到 24 字，抽屉只有 170px 高、窄窗更窄 ⇒ 名字必须能让位，
+          // 否则这一行会把 `Expanded` 的摘要挤爆（overflow）。
+          Flexible(
+            child: Text(
+              name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: LunacColors.text, fontSize: 11.5),
+            ),
+          ),
           if (detail.isNotEmpty) ...[
             const SizedBox(width: 6),
             Expanded(
@@ -4962,45 +7906,22 @@ class _ChatPanelState extends State<ChatPanel> {
     );
   }
 
-  /// 「轨迹」页（§待办 3-28.12 ②）：当前会话的 SYSTEM / CONTEXT 摘要 + 完整视图入口。
-  ///
-  /// 抽屉只有 170px 高，整段 NDJSON 放不下 —— 完整视图仍是 720×340 的对话框
-  /// （与历史行的「轨迹」同一份渲染 / 同一份导出）。
-  List<Widget> _buildTracePage() {
-    final hasBody = _model.messages.isNotEmpty;
-    final system = _model.systemSha.isEmpty
-        ? '未上报'
-        : '${_model.systemChars} 字符 · sha256 ${_model.systemHashShort}…';
-    final contextText = _model.contextPresent
-        ? '${_model.contextChars} 字符 · sha256 ${_model.contextHashShort}…'
-        : '本轮没有注入长期记忆';
-    return [
-      _drawerHint('SYSTEM：$system'),
-      _drawerHint('CONTEXT：$contextText'),
-      Row(
-        children: [
-          _drawerHint(
-            hasBody
-                ? '${_model.messages.length} 条消息 · '
-                      '${_model.stepsJson().length} 个过程步骤'
-                : '还没有内容',
-          ),
-          const Spacer(),
-          TextButton(
-            onPressed: hasBody ? _showCurrentTrace : null,
-            style: TextButton.styleFrom(
-              foregroundColor: LunacColors.textMuted,
-              visualDensity: VisualDensity.compact,
-              minimumSize: const Size(0, 22),
-              padding: const EdgeInsets.symmetric(horizontal: 6),
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            ),
-            child: const Text('打开完整轨迹', style: TextStyle(fontSize: 10.5)),
-          ),
-        ],
-      ),
-      if (!hasBody) _drawerEmpty('先发一条消息，轨迹才有东西可看'),
+  /// 活动面板里一条 `Agent` 的副标题：有专职卡片就用它的描述 / 复用标记，
+  /// 没有才回落到原始入参 JSON 的一行摘要（老的、没卡片数据的会话仍然是旧形态）。
+  String _agentDetail(ChatEntry entry) {
+    final run = entry.subagent;
+    if (run == null) {
+      return _oneLine(entry.detail ?? '');
+    }
+    final parts = [
+      if (run.reused) '复用',
+      if (run.background) '后台',
+      if (run.description.trim().isNotEmpty)
+        run.description.trim()
+      else
+        _oneLine(entry.detail ?? ''),
     ];
+    return parts.join(' · ');
   }
 
   Widget _drawerTab(String page, String label) {
@@ -5042,17 +7963,6 @@ class _ChatPanelState extends State<ChatPanel> {
   Widget _drawerEmpty(String text) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 8),
-      child: Text(
-        text,
-        style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
-      ),
-    );
-  }
-
-  /// 抽屉里的一行说明（比 `_drawerEmpty` 更紧凑；用于轨迹页的 SYSTEM / CONTEXT）。
-  Widget _drawerHint(String text) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 1),
       child: Text(
         text,
         style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
@@ -5214,7 +8124,8 @@ class _ChatPanelState extends State<ChatPanel> {
   Widget _buildBackgroundTaskRow(BackgroundTask task) {
     final running = task.running;
     final parts = <String>[
-      task.role,
+      // CMD-051：有专职名字就显示名字 + 能力（面板不再一律写 `Agent`）。
+      if (task.agentName.trim().isNotEmpty) task.capabilityLabel else task.role,
       if (running && task.round > 0) '第 ${task.round} 轮',
       if (running && task.startedMs > 0)
         '${((DateTime.now().millisecondsSinceEpoch - task.startedMs) / 1000).round()}s',
@@ -5240,6 +8151,13 @@ class _ChatPanelState extends State<ChatPanel> {
                 : LunacColors.textMuted,
           ),
           const SizedBox(width: 6),
+          if (task.reused) ...[
+            Text(
+              '复用',
+              style: TextStyle(color: LunacColors.textMuted, fontSize: 10),
+            ),
+            const SizedBox(width: 6),
+          ],
           Expanded(
             child: Text(
               task.title,
@@ -5250,9 +8168,13 @@ class _ChatPanelState extends State<ChatPanel> {
           ),
           if (parts.isNotEmpty) ...[
             const SizedBox(width: 6),
-            Text(
-              parts.join(' · '),
-              style: TextStyle(color: LunacColors.textMuted, fontSize: 10),
+            Flexible(
+              child: Text(
+                parts.join(' · '),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(color: LunacColors.textMuted, fontSize: 10),
+              ),
             ),
           ],
           const SizedBox(width: 6),
@@ -5321,6 +8243,66 @@ class _ChatPanelState extends State<ChatPanel> {
 
   /// 斜杠候选菜单：↑↓ 选择、Enter / Tab 采纳、Esc 收起、点条目采纳。
   Widget _buildSlashMenu() {
+    // CMD-044：命令涨到 27 条，菜单必须封顶 + 可滚动，否则会把输入框顶出面板。
+    // 240px ≈ 8 行（一行 27px），再多就滚动；分组标题也是可滚内容的一部分，
+    // 让用户看见「会话与上下文 / 运行开关 / …」的边界。
+    final rows = <Widget>[];
+    var lastCategory = '';
+    for (var index = 0; index < _slashMatches.length; index++) {
+      final item = _slashMatches[index];
+      if (item.category != lastCategory) {
+        lastCategory = item.category;
+        rows.add(
+          Padding(
+            padding: const EdgeInsets.fromLTRB(10, 5, 10, 2),
+            child: Text(
+              item.category,
+              style: TextStyle(
+                color: LunacColors.textMuted,
+                fontSize: 9.5,
+                letterSpacing: 0.4,
+              ),
+            ),
+          ),
+        );
+      }
+      rows.add(
+        InkWell(
+          onTap: () {
+            setState(() => _slashIndex = index);
+            _adoptSlash();
+          },
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            color: index == _slashIndex
+                ? LunacColors.surfaceHover
+                : Colors.transparent,
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 118,
+                  child: Text(
+                    item.fill.trim(),
+                    style: TextStyle(color: LunacColors.accent, fontSize: 12),
+                  ),
+                ),
+                Expanded(
+                  child: Text(
+                    item.description,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: LunacColors.textMuted,
+                      fontSize: 11,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
     return Container(
       margin: const EdgeInsets.only(bottom: 4),
       padding: const EdgeInsets.symmetric(vertical: 2),
@@ -5329,51 +8311,10 @@ class _ChatPanelState extends State<ChatPanel> {
         border: Border.all(color: LunacColors.border),
         borderRadius: BorderRadius.circular(8),
       ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          for (var index = 0; index < _slashMatches.length; index++)
-            InkWell(
-              onTap: () {
-                setState(() => _slashIndex = index);
-                _adoptSlash();
-              },
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 5,
-                ),
-                color: index == _slashIndex
-                    ? LunacColors.surfaceHover
-                    : Colors.transparent,
-                child: Row(
-                  children: [
-                    SizedBox(
-                      width: 110,
-                      child: Text(
-                        _slashMatches[index].fill.trim(),
-                        style: TextStyle(
-                          color: LunacColors.accent,
-                          fontSize: 12,
-                        ),
-                      ),
-                    ),
-                    Expanded(
-                      child: Text(
-                        _slashMatches[index].description,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: LunacColors.textMuted,
-                          fontSize: 11,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-        ],
+      constraints: const BoxConstraints(maxHeight: 240),
+      child: SingleChildScrollView(
+        primary: false,
+        child: Column(children: rows),
       ),
     );
   }
@@ -5399,811 +8340,17 @@ class _ChatPanelState extends State<ChatPanel> {
               style: TextStyle(color: LunacColors.textDim, fontSize: 11),
             ),
           ),
-          TextButton(
+          LunacButton(
+            label: '确认',
+            tone: LunacButtonTone.danger,
+            compact: true,
             onPressed: _confirmPending,
-            style: TextButton.styleFrom(
-              foregroundColor: LunacColors.danger,
-              visualDensity: VisualDensity.compact,
-            ),
-            child: const Text('确认'),
-          ),
-          TextButton(
-            onPressed: () => setState(() => _pendingConfirm = null),
-            style: TextButton.styleFrom(
-              foregroundColor: LunacColors.textMuted,
-              visualDensity: VisualDensity.compact,
-            ),
-            child: const Text('取消'),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// 斜杠命令候选的一条。
-class _SlashItem {
-  const _SlashItem(this.fill, this.name, this.description);
-
-  /// 采纳后填入输入框的内容（`/memory ` 带尾空格，方便接着补 `clear`）。
-  final String fill;
-  final String name;
-  final String description;
-}
-
-/// 计划审批卡（§待办 3-28.3）：逐条开关 + 一行备注，批准时把**改后**的计划交回 agent。
-///
-/// 与普通审批卡的区别：`ExitPlanMode` 的入参就是整份计划，批准前得能改。
-/// 关掉的步骤不会出现在回包里（`editedPlanText` 按 1..N 重排）；
-/// 全部关掉时批准键不可点 —— 交一份空计划出去等于让 agent 随便发挥。
-/// 键盘/焦点安全：卡片不设「回车即批准」，批准必须是一次明确的点击。
-class _PlanApprovalCard extends StatefulWidget {
-  const _PlanApprovalCard({
-    super.key,
-    required this.originalPlan,
-    required this.onApprove,
-    required this.onDeny,
-  });
-
-  /// 模型给出的原始计划全文。
-  final String originalPlan;
-
-  /// 批准：`edited` 是去掉关掉的步骤、重新编号后的正文；`note` 是那一行备注。
-  final void Function(String edited, String note) onApprove;
-  final VoidCallback onDeny;
-
-  @override
-  State<_PlanApprovalCard> createState() => _PlanApprovalCardState();
-}
-
-class _PlanApprovalCardState extends State<_PlanApprovalCard> {
-  late final List<PlanStep> _steps = planStepsOf(widget.originalPlan);
-  final TextEditingController _note = TextEditingController();
-
-  @override
-  void dispose() {
-    _note.dispose();
-    super.dispose();
-  }
-
-  int get _kept => _steps.where((step) => step.enabled).length;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      margin: const EdgeInsets.symmetric(vertical: 8),
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: LunacColors.background,
-        border: Border.all(color: LunacColors.accent),
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(
-                Icons.assignment_outlined,
-                size: 14,
-                color: LunacColors.accent,
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  '计划待批准',
-                  style: TextStyle(
-                    color: LunacColors.text,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-              Text(
-                '${_steps.length} 步 · 保留 $_kept 步',
-                style: TextStyle(color: LunacColors.textMuted, fontSize: 10.5),
-              ),
-            ],
-          ),
-          const SizedBox(height: 4),
-          Text(
-            '关掉的步骤不会交给 AI；批准后它会按下面的顺序执行。',
-            style: TextStyle(
-              color: LunacColors.textMuted,
-              fontSize: 10.5,
-              height: 1.4,
-            ),
-          ),
-          if (_steps.isEmpty)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 6),
-              child: Text(
-                '这份计划没有可拆分的步骤，将整体批准。',
-                style: TextStyle(color: LunacColors.textDim, fontSize: 12),
-              ),
-            ),
-          for (var i = 0; i < _steps.length; i++)
-            InkWell(
-              borderRadius: BorderRadius.circular(4),
-              onTap: () =>
-                  setState(() => _steps[i].enabled = !_steps[i].enabled),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 3, horizontal: 2),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Icon(
-                      _steps[i].enabled
-                          ? Icons.check_box_outlined
-                          : Icons.check_box_outline_blank,
-                      size: 15,
-                      color: _steps[i].enabled
-                          ? LunacColors.accent
-                          : LunacColors.textMuted,
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        _steps[i].title,
-                        style: TextStyle(
-                          color: _steps[i].enabled
-                              ? LunacColors.text
-                              : LunacColors.textMuted,
-                          fontSize: 12,
-                          height: 1.4,
-                          decoration: _steps[i].enabled
-                              ? null
-                              : TextDecoration.lineThrough,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          const SizedBox(height: 6),
-          TextField(
-            controller: _note,
-            style: TextStyle(color: LunacColors.text, fontSize: 12),
-            decoration: InputDecoration(
-              isDense: true,
-              hintText: '一行备注（可选，会一起交给 AI）',
-              hintStyle: TextStyle(
-                color: LunacColors.textMuted,
-                fontSize: 11.5,
-              ),
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: 8,
-                vertical: 8,
-              ),
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(6),
-                borderSide: BorderSide(color: LunacColors.border),
-              ),
-            ),
-            onChanged: (_) => setState(() {}),
-          ),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              TextButton(
-                onPressed: _kept == 0 && _note.text.trim().isEmpty
-                    ? null
-                    : () => widget.onApprove(
-                        editedPlanText(_steps, note: _note.text),
-                        _note.text,
-                      ),
-                style: TextButton.styleFrom(
-                  foregroundColor: LunacColors.accent,
-                  visualDensity: VisualDensity.compact,
-                ),
-                child: const Text('批准并执行'),
-              ),
-              TextButton(
-                onPressed: widget.onDeny,
-                style: TextButton.styleFrom(
-                  foregroundColor: LunacColors.danger,
-                  visualDensity: VisualDensity.compact,
-                ),
-                child: const Text('拒绝'),
-              ),
-              const Spacer(),
-              if (_kept < _steps.length)
-                Text(
-                  '已关掉 ${_steps.length - _kept} 步',
-                  style: TextStyle(
-                    color: LunacColors.textMuted,
-                    fontSize: 10.5,
-                  ),
-                ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// 审批卡外框：四类审批共用同一视觉（深底 + 描边）。
-class _ApprovalFrame extends StatelessWidget {
-  const _ApprovalFrame({
-    required this.title,
-    required this.children,
-    this.borderColor,
-  });
-
-  final String title;
-  final List<Widget> children;
-  final Color? borderColor;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      margin: const EdgeInsets.symmetric(vertical: 8),
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: LunacColors.background,
-        border: Border.all(color: borderColor ?? LunacColors.accent),
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            title,
-            style: TextStyle(
-              color: LunacColors.text,
-              fontSize: 13,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          const SizedBox(height: 8),
-          ...children,
-        ],
-      ),
-    );
-  }
-}
-
-/// elicitation 表单卡（MCP 服务端在 `tools/call` 前向用户收集输入）。
-///
-/// 回包复用审批通道：`updatedInput` 就是用户填的表单值（MCP 规范要的 `content`）。
-class _ElicitationCard extends StatefulWidget {
-  const _ElicitationCard({
-    required this.entry,
-    required this.onSubmit,
-    required this.onCancel,
-  });
-
-  final ChatEntry entry;
-  final ValueChanged<Map<String, Object?>> onSubmit;
-  final VoidCallback onCancel;
-
-  @override
-  State<_ElicitationCard> createState() => _ElicitationCardState();
-}
-
-class _ElicitationCardState extends State<_ElicitationCard> {
-  late final Map<String, TextEditingController> _text = {
-    for (final field in widget.entry.elicitFields)
-      if (field.type != 'boolean' && field.options.isEmpty)
-        field.key: TextEditingController(text: field.defaultValue ?? ''),
-  };
-  late final Map<String, String> _choice = {
-    for (final field in widget.entry.elicitFields)
-      if (field.options.isNotEmpty)
-        field.key: field.options.contains(field.defaultValue)
-            ? field.defaultValue!
-            : field.options.first,
-  };
-  late final Map<String, bool> _checked = {
-    for (final field in widget.entry.elicitFields)
-      if (field.type == 'boolean') field.key: field.defaultValue == 'true',
-  };
-
-  @override
-  void dispose() {
-    for (final controller in _text.values) {
-      controller.dispose();
-    }
-    super.dispose();
-  }
-
-  void _submit() {
-    final content = <String, Object?>{};
-    for (final field in widget.entry.elicitFields) {
-      if (field.type == 'boolean') {
-        content[field.key] = _checked[field.key] ?? false;
-      } else if (field.options.isNotEmpty) {
-        content[field.key] = _choice[field.key];
-      } else if (field.type == 'number' || field.type == 'integer') {
-        content[field.key] =
-            num.tryParse(_text[field.key]?.text.trim() ?? '') ?? 0;
-      } else {
-        content[field.key] = _text[field.key]?.text ?? '';
-      }
-    }
-    widget.onSubmit(content);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final message = widget.entry.elicitMessage;
-    return _ApprovalFrame(
-      title: message.isEmpty ? '需要你补充信息' : message,
-      children: [
-        for (final field in widget.entry.elicitFields) _buildField(field),
-        Row(
-          children: [
-            TextButton(
-              onPressed: _submit,
-              style: TextButton.styleFrom(
-                foregroundColor: LunacColors.accent,
-                visualDensity: VisualDensity.compact,
-              ),
-              child: const Text('提交'),
-            ),
-            TextButton(
-              onPressed: widget.onCancel,
-              style: TextButton.styleFrom(
-                foregroundColor: LunacColors.danger,
-                visualDensity: VisualDensity.compact,
-              ),
-              child: const Text('取消'),
-            ),
-          ],
-        ),
-      ],
-    );
-  }
-
-  Widget _buildField(ElicitField field) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 6),
-      child: Row(
-        children: [
-          SizedBox(
-            width: 120,
-            child: Text(
-              '${field.label}${field.required ? ' *' : ''}',
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(color: LunacColors.textDim, fontSize: 12),
-            ),
-          ),
-          Expanded(child: _buildControl(field)),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildControl(ElicitField field) {
-    if (field.type == 'boolean') {
-      return Align(
-        alignment: Alignment.centerLeft,
-        child: SizedBox(
-          height: 24,
-          child: Checkbox(
-            value: _checked[field.key] ?? false,
-            visualDensity: VisualDensity.compact,
-            materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            activeColor: LunacColors.accent,
-            onChanged: (value) =>
-                setState(() => _checked[field.key] = value ?? false),
-          ),
-        ),
-      );
-    }
-    if (field.options.isNotEmpty) {
-      return DropdownButtonHideUnderline(
-        child: DropdownButton<String>(
-          value: _choice[field.key],
-          isDense: true,
-          dropdownColor: LunacColors.surface,
-          style: TextStyle(color: LunacColors.text, fontSize: 12),
-          items: [
-            for (final option in field.options)
-              DropdownMenuItem(value: option, child: Text(option)),
-          ],
-          onChanged: (value) =>
-              setState(() => _choice[field.key] = value ?? _choice[field.key]!),
-        ),
-      );
-    }
-    final numeric = field.type == 'number' || field.type == 'integer';
-    return SizedBox(
-      height: 26,
-      child: TextField(
-        controller: _text[field.key],
-        style: TextStyle(color: LunacColors.text, fontSize: 12),
-        cursorColor: LunacColors.accent,
-        keyboardType: numeric ? TextInputType.number : TextInputType.text,
-        decoration: InputDecoration(
-          isDense: true,
-          filled: true,
-          fillColor: LunacColors.surfaceHover,
-          border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(6),
-            borderSide: BorderSide.none,
-          ),
-          hintText: field.description,
-          hintStyle: TextStyle(color: LunacColors.textMuted, fontSize: 11),
-          contentPadding: const EdgeInsets.symmetric(
-            horizontal: 8,
-            vertical: 6,
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// 项目 MCP 信任卡：`.mcp.json` 要在本机拉起这些命令，用户先点头。
-class _TrustCard extends StatelessWidget {
-  const _TrustCard({required this.entry, required this.onDecide});
-
-  final ChatEntry entry;
-
-  /// `(是否放行, 是否始终信任)`。
-  final void Function(bool allow, bool remember) onDecide;
-
-  @override
-  Widget build(BuildContext context) {
-    return _ApprovalFrame(
-      title: '项目要启动这些 MCP 服务器',
-      children: [
-        if (entry.trustProject.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 6),
-            child: Text(
-              entry.trustProject,
-              style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
-            ),
-          ),
-        for (final server in entry.trustServers)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 4),
-            child: Row(
-              children: [
-                Text(
-                  server.name.isEmpty ? '未命名' : server.name,
-                  style: TextStyle(
-                    color: LunacColors.text,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  server.transport,
-                  style: TextStyle(color: LunacColors.accent, fontSize: 10),
-                ),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    server.target,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(color: LunacColors.textDim, fontSize: 11),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        Padding(
-          padding: EdgeInsets.only(top: 2),
-          child: Text(
-            '这些命令会在本机运行，请确认来源可信。',
-            style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
-          ),
-        ),
-        Row(
-          children: [
-            TextButton(
-              onPressed: () => onDecide(true, false),
-              style: TextButton.styleFrom(
-                foregroundColor: LunacColors.accent,
-                visualDensity: VisualDensity.compact,
-              ),
-              child: const Text('仅本次'),
-            ),
-            TextButton(
-              onPressed: () => onDecide(true, true),
-              style: TextButton.styleFrom(
-                foregroundColor: LunacColors.accent,
-                visualDensity: VisualDensity.compact,
-              ),
-              child: const Text('始终信任'),
-            ),
-            TextButton(
-              onPressed: () => onDecide(false, false),
-              style: TextButton.styleFrom(
-                foregroundColor: LunacColors.danger,
-                visualDensity: VisualDensity.compact,
-              ),
-              child: const Text('拒绝'),
-            ),
-          ],
-        ),
-      ],
-    );
-  }
-}
-
-/// MCP sampling 授权卡：服务器要借本机模型；只有「允许（本会话）/ 拒绝」两档。
-class _SamplingCard extends StatelessWidget {
-  const _SamplingCard({required this.entry, required this.onDecide});
-
-  final ChatEntry entry;
-  final ValueChanged<bool> onDecide;
-
-  @override
-  Widget build(BuildContext context) {
-    return _ApprovalFrame(
-      title: 'MCP 服务器请求借用本机模型',
-      borderColor: entry.samplingViaHttp ? LunacColors.danger : null,
-      children: [
-        if (entry.samplingViaHttp)
-          Padding(
-            padding: EdgeInsets.only(bottom: 6),
-            child: Text(
-              '这条请求由服务器经 HTTP 主动推来，请确认来源。',
-              style: TextStyle(color: LunacColors.danger, fontSize: 11),
-            ),
-          ),
-        Text(
-          entry.samplingServer.isEmpty ? 'MCP' : entry.samplingServer,
-          style: TextStyle(
-            color: LunacColors.text,
-            fontSize: 12,
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-        const SizedBox(height: 2),
-        Text(
-          '消息 ${entry.samplingMessages} 条 · 最多 ${entry.samplingMaxTokens} tokens',
-          style: TextStyle(color: LunacColors.textDim, fontSize: 11),
-        ),
-        Padding(
-          padding: EdgeInsets.only(top: 4),
-          child: Text(
-            '允许后本会话内不再询问；重启后需重新确认。',
-            style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
-          ),
-        ),
-        Row(
-          children: [
-            TextButton(
-              onPressed: () => onDecide(true),
-              style: TextButton.styleFrom(
-                foregroundColor: LunacColors.accent,
-                visualDensity: VisualDensity.compact,
-              ),
-              child: const Text('允许（本会话）'),
-            ),
-            TextButton(
-              onPressed: () => onDecide(false),
-              style: TextButton.styleFrom(
-                foregroundColor: LunacColors.danger,
-                visualDensity: VisualDensity.compact,
-              ),
-              child: const Text('拒绝'),
-            ),
-          ],
-        ),
-      ],
-    );
-  }
-}
-
-/// 思考块（v1 `.think-block`）：跑的时候展开显示「思考中… (n 字)」，收尾后自动收起成
-/// 「思考过程 (n 字)」，点开才看正文 —— 与 v1 的 `<details>` + `dataset.done` 同口径。
-class _ThinkingBlock extends StatefulWidget {
-  const _ThinkingBlock({required this.text, required this.streaming});
-
-  final String text;
-
-  /// 这一块还在流式增长（只有最后一条思考条目会为真）。
-  final bool streaming;
-
-  @override
-  State<_ThinkingBlock> createState() => _ThinkingBlockState();
-}
-
-class _ThinkingBlockState extends State<_ThinkingBlock> {
-  /// null = 跟随 [widget.streaming]（运行中展开、收尾后收起）；用户点过就固定住。
-  bool? _manualOpen;
-
-  bool get _open => _manualOpen ?? widget.streaming;
-
-  @override
-  Widget build(BuildContext context) {
-    final count = widget.text.length;
-    final label = widget.streaming ? '思考中… ($count 字)' : '思考过程 ($count 字)';
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 3),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          InkWell(
-            borderRadius: BorderRadius.circular(6),
-            onTap: () => setState(() => _manualOpen = !_open),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    Icons.psychology_outlined,
-                    size: 14,
-                    color: LunacColors.textMuted,
-                  ),
-                  const SizedBox(width: 6),
-                  Text(
-                    label,
-                    style: TextStyle(
-                      color: LunacColors.textMuted,
-                      fontSize: 12,
-                    ),
-                  ),
-                  const SizedBox(width: 4),
-                  Icon(
-                    _open ? Icons.expand_less : Icons.expand_more,
-                    size: 14,
-                    color: LunacColors.textMuted,
-                  ),
-                ],
-              ),
-            ),
-          ),
-          if (_open)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(24, 2, 4, 4),
-              child: Text(
-                widget.text,
-                style: TextStyle(
-                  color: LunacColors.textMuted,
-                  fontSize: 12,
-                  height: 1.5,
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-}
-
-/// 批量命令审批卡（2026-11-14，用户要求）。
-///
-/// 形态：**一张**大卡片，顶部一行「N 个命令需要你的确认」+「全部允许 / 全部取消」；
-/// 下面每行一个命令 —— 工具名 + 省略成一行的命令原文 + ✓ / ×。
-/// 勾掉 / 叉掉某一条后，那一条从列表里消失（由外层过滤 `handled` 实现）。
-class _ApprovalGroup extends StatelessWidget {
-  const _ApprovalGroup({
-    super.key,
-    required this.entries,
-    required this.onAllow,
-    required this.onDeny,
-    required this.onAllowAll,
-    required this.onDenyAll,
-  });
-
-  final List<ChatEntry> entries;
-  final ValueChanged<ChatEntry> onAllow;
-  final ValueChanged<ChatEntry> onDeny;
-  final VoidCallback onAllowAll;
-  final VoidCallback onDenyAll;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      margin: const EdgeInsets.symmetric(vertical: 8),
-      padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
-      decoration: BoxDecoration(
-        color: LunacColors.background,
-        border: Border.all(color: LunacColors.accent),
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              Icon(Icons.shield_outlined, size: 14, color: LunacColors.accent),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  '${entries.length} 个命令需要你的确认',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: LunacColors.text,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 4),
-          Wrap(
-            spacing: 2,
-            alignment: WrapAlignment.end,
-            children: [
-              TextButton(
-                onPressed: onAllowAll,
-                style: TextButton.styleFrom(
-                  foregroundColor: LunacColors.accent,
-                  visualDensity: VisualDensity.compact,
-                ),
-                child: const Text('全部允许', style: TextStyle(fontSize: 12)),
-              ),
-              TextButton(
-                onPressed: onDenyAll,
-                style: TextButton.styleFrom(
-                  foregroundColor: LunacColors.danger,
-                  visualDensity: VisualDensity.compact,
-                ),
-                child: const Text('全部取消', style: TextStyle(fontSize: 12)),
-              ),
-            ],
-          ),
-          Divider(height: 10, color: LunacColors.divider),
-          for (final entry in entries) _buildRow(entry),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildRow(ChatEntry entry) {
-    final name = switch (entry.toolName) {
-      'Cmd' => '命令',
-      final other when other != null && other.isNotEmpty => other,
-      _ => '工具',
-    };
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 2),
-      child: Row(
-        children: [
-          SizedBox(
-            width: 66,
-            child: Text(
-              name,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(color: LunacColors.textDim, fontSize: 11.5),
-            ),
           ),
           const SizedBox(width: 6),
-          Expanded(
-            child: Tooltip(
-              message: entry.detail ?? '',
-              child: Text(
-                _approvalSummary(entry),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(color: LunacColors.textMuted, fontSize: 11.5),
-              ),
-            ),
-          ),
-          IconButton(
-            tooltip: '允许',
-            icon: const Icon(Icons.check, size: 16),
-            color: LunacColors.accent,
-            visualDensity: VisualDensity.compact,
-            constraints: const BoxConstraints(minWidth: 30, minHeight: 28),
-            padding: EdgeInsets.zero,
-            onPressed: () => onAllow(entry),
-          ),
-          IconButton(
-            tooltip: '取消',
-            icon: const Icon(Icons.close, size: 16),
-            color: LunacColors.danger,
-            visualDensity: VisualDensity.compact,
-            constraints: const BoxConstraints(minWidth: 30, minHeight: 28),
-            padding: EdgeInsets.zero,
-            onPressed: () => onDeny(entry),
+          LunacButton(
+            label: '取消',
+            compact: true,
+            onPressed: () => setState(() => _pendingConfirm = null),
           ),
         ],
       ),
@@ -6211,1377 +8358,30 @@ class _ApprovalGroup extends StatelessWidget {
   }
 }
 
-/// 审批行的一行摘要：命令类取 `command`，其余取第一个非空字符串值，最后压成一行。
-String _approvalSummary(ChatEntry entry) {
-  final detail = (entry.detail ?? '').trim();
-  if (detail.isEmpty) {
-    return '';
-  }
-  String oneLine(String text) => text.trim().replaceAll(RegExp(r'\s+'), ' ');
-  try {
-    final value = jsonDecode(detail);
-    if (value is Map) {
-      final command = value['command'];
-      if (command is String && command.trim().isNotEmpty) {
-        return oneLine(command);
-      }
-      for (final item in value.values) {
-        if (item is String && item.trim().isNotEmpty) {
-          return oneLine(item);
-        }
-      }
-    }
-  } catch (_) {
-    // 不是 JSON：原样压成一行。
-  }
-  return oneLine(detail);
-}
-
-/// 命令组（v1 `details.cmd-group`）：一段连续工具调用的折叠容器。
+/// 历史抽屉的过滤口径（`_buildHistory` 与单测共用）。
 ///
-/// 折叠态只留组头一行「已执行 N 条命令 · M 次失败」；运行中默认展开，回合结束后
-/// 自动收起（v1 的 `.flow-folded` 作用在组头上，而不是把工具卡整块藏掉）。
-class _ToolGroup extends StatefulWidget {
-  const _ToolGroup({
-    super.key,
-    required this.tools,
-    required this.results,
-    required this.busy,
-    this.foldTiming = 'reply',
-    this.userTurns = 0,
-  });
-
-  final List<ChatEntry> tools;
-  final Map<String, ChatEntry> results;
-
-  /// 当前回合是否还在跑（回合结束后自动收起）。
-  final bool busy;
-
-  /// `reply` / `nextMessage`（§待办 3-28.17：折叠时机）。
-  final String foldTiming;
-
-  /// 对话流里用户条目的数量 —— 「下一条用户消息到达」这个时机的判据。
-  final int userTurns;
-
-  @override
-  State<_ToolGroup> createState() => _ToolGroupState();
-}
-
-class _ToolGroupState extends State<_ToolGroup> {
-  late bool _open = _autoOpen;
-
-  /// 用户手动点过之后就尊重用户的选择，不再自动开合。
-  bool _manual = false;
-
-  ChatEntry? _resultOf(ChatEntry tool) {
-    final id = tool.toolUseId;
-    return id == null ? null : widget.results[id];
+/// 空查询原样返回；否则逐条用 `textMatches` 判定标题 —— 中文包含、拼音全拼 / 首字母、
+/// 英文子序列都由同一份 Rust 口径给出，Dart 这边不再另写一套匹配规则。
+/// 抽成顶层函数是为了让单测能直接验证口径，不必启动 `ChatPanel`。
+@visibleForTesting
+List<ChatHistoryMeta> filterHistoryMeta(
+  List<ChatHistoryMeta> meta,
+  String query,
+) {
+  final needle = query.trim();
+  if (needle.isEmpty) {
+    return meta;
   }
-
-  bool get _anyRunning =>
-      widget.tools.any((tool) => _resultOf(tool) == null) && widget.busy;
-
-  bool get _autoOpen => widget.busy || _anyRunning;
-
-  @override
-  void didUpdateWidget(covariant _ToolGroup oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (!_manual && !oldWidget.busy && widget.busy) {
-      _open = true; // 新的一轮开始：进行中摊开
-    } else if (!_manual && oldWidget.busy && !widget.busy) {
-      // 回合结束：`reply` 档立刻收起；`nextMessage` 档先留着（等下一条消息到达）。
-      _open = widget.foldTiming == 'nextMessage';
-    }
-    // 「下一条用户消息到达」：那一刻收起（新消息同时会让 busy 变真、上面先把 _open 置真，
-    // 所以这条判断必须放在它之后 —— 折叠时机优先于「进行中摊开」）。
-    if (!_manual &&
-        widget.foldTiming == 'nextMessage' &&
-        widget.userTurns > oldWidget.userTurns) {
-      _open = false;
-    }
-  }
-
-  bool _failed(ChatEntry tool) => (_resultOf(tool)?.text ?? '').startsWith('⚠');
-
-  /// 本组里**文件类工具**改过的文件（完整路径，按出现顺序去重）。
-  ///
-  /// 只认 `Write` / `Edit` / `NotebookEdit` 的精确路径；命令类不冒充（见
-  /// `chat_model.dart` 的 `writeToolPathField`）。用户要的就是「这一轮到底动了
-  /// 哪些文件」，猜错比不显示更糟。
-  List<String> get _changedFiles => changedFilesOf(widget.tools);
-
-  /// 组头末尾那一段文件文案：一个文件写名字，多个写「已修改 N 个文件」。
-  String get _filePart => changedFilesLabel(_changedFiles);
-
-  String get _label {
-    final n = widget.tools.length;
-    final other = widget.tools
-        .where(
-          (tool) => tool.toolName != 'Cmd' && tool.toolName != 'PowerShell',
-        )
-        .length;
-    final fails = widget.tools.where(_failed).length;
-    final base = other == 0 ? '已执行 $n 条命令' : '已执行 $n 个工具调用';
-    final head = fails > 0 ? '$base · $fails 次失败' : base;
-    final files = _filePart;
-    return files.isEmpty ? head : '$head · $files';
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final changed = _changedFiles;
-    final label = Text(
-      _label,
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: TextStyle(color: LunacColors.textDim, fontSize: 11),
-    );
-    return Container(
-      margin: const EdgeInsets.symmetric(vertical: 3),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          InkWell(
-            borderRadius: BorderRadius.circular(6),
-            onTap: () => setState(() {
-              _open = !_open;
-              _manual = true;
-            }),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-              decoration: BoxDecoration(
-                color: LunacColors.surfaceHover.withValues(alpha: 0.14),
-                borderRadius: BorderRadius.circular(6),
-              ),
-              child: Row(
-                children: [
-                  Icon(
-                    _open ? Icons.expand_more : Icons.chevron_right,
-                    size: 12,
-                    color: LunacColors.textMuted,
-                  ),
-                  const SizedBox(width: 4),
-                  Icon(Icons.terminal, size: 12, color: LunacColors.textMuted),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    // 文件多的组只显示「已修改 N 个文件」；完整路径放 tooltip。
-                    child: changed.isEmpty
-                        ? label
-                        : Tooltip(
-                            message: changed.join('\n'),
-                            waitDuration: const Duration(milliseconds: 400),
-                            child: label,
-                          ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          if (_open)
-            Container(
-              margin: const EdgeInsets.only(top: 3),
-              padding: const EdgeInsets.only(left: 8),
-              decoration: BoxDecoration(
-                border: Border(
-                  left: BorderSide(
-                    color: LunacColors.text.withValues(alpha: 0.10),
-                    width: 2,
-                  ),
-                ),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  for (final tool in widget.tools)
-                    _ToolCard(
-                      name: tool.toolName ?? '工具',
-                      command: tool.detail ?? '',
-                      output: _resultOf(tool)?.text ?? '',
-                      running: _resultOf(tool) == null && widget.busy,
-                      toolUseId: tool.toolUseId,
-                    ),
-                ],
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-}
-
-/// 工具类别 → 中文（回合信息条的六类，顺序见 `toolCategoryOrder`）。
-const Map<String, String> _kCategoryLabels = {
-  'create': '创建',
-  'edit': '编辑',
-  'read': '读取',
-  'search': '搜索',
-  'web': '网页',
-  'command': '命令',
-};
-
-/// 每类的计数文案（v1 `turnMetaText` 的「N 个文件 / N 条命令」）。
-String _categoryCountText(String category, int count) {
-  switch (category) {
-    case 'command':
-      return '执行 $count 条命令';
-    case 'web':
-      return '抓取 $count 个网页';
-    case 'search':
-      // Grep / Glob 是**次数**，不是命中的文件数 —— 不编造文件数（v1 口径的诚实降级）。
-      return '搜索 $count 次';
-    default:
-      return '${_kCategoryLabels[category] ?? category} $count 个文件';
-  }
-}
-
-/// 耗时文案：不到 1 秒给毫秒（短回合显示「0.0 秒」没有意义）。
-String _durationText(int ms) {
-  if (ms < 1000) {
-    return '$ms 毫秒';
-  }
-  return '${(ms / 1000).toStringAsFixed(1)} 秒';
-}
-
-/// 全对话统计（对话顶端常驻条用）。
-class _SessionStats {
-  const _SessionStats({
-    required this.durationMs,
-    required this.fails,
-    required this.created,
-    required this.edited,
-  });
-
-  final int? durationMs;
-  final int fails;
-  final int created;
-  final int edited;
-}
-
-/// 「待办任务大抽屉」（用户 2026-11-20 口径）。
-///
-/// 一个任务段把**思考过程 / 工具调用 / 命令执行 / 审批**收进同一个可折叠容器：
-///   · 默认折叠（思考进行中也不自动摊开，避免整页被过程刷屏）；
-///   · 有待审批的命令时强制摊开 —— 用户必须看得到确认入口；
-///   · 标题比正文大一号（正文 13 ⇒ 这里 14），点标题开合。
-class _TaskDrawer extends StatefulWidget {
-  const _TaskDrawer({
-    super.key,
-    required this.title,
-    required this.thinkingChars,
-    required this.tools,
-    required this.results,
-    required this.busy,
-    required this.pendingApprovals,
-    required this.children,
-    this.forceOpen = false,
-  });
-
-  /// 任务标题：该任务里主要内容的首行概括（不再用「任务 1 / 2」编号）。
-  final String title;
-
-  /// 本抽屉里的思考字数（标题摘要用）。
-  final int thinkingChars;
-
-  /// 本抽屉里的工具调用（与 `children` 同源，只用于统计）。
-  final List<ChatEntry> tools;
-  final Map<String, ChatEntry> results;
-
-  /// 当前回合是否还在跑（标题右侧的小进度点）。
-  final bool busy;
-
-  /// 待审批指令条数：> 0 时强制摊开。
-  final int pendingApprovals;
-
-  /// 抽屉内容（思考块 / 命令组 / 审批卡 / 产出物）。
-  final List<Widget> children;
-
-  /// 当前正在跑的任务分节：强制展开，让流式正文在任务条下方可见。
-  /// 用户手动点过之后仍以 `_manualOpen` 为准（本字段只在没点过时生效）。
-  final bool forceOpen;
-
-  @override
-  State<_TaskDrawer> createState() => _TaskDrawerState();
-}
-
-class _TaskDrawerState extends State<_TaskDrawer> {
-  /// null = 跟随默认（折叠）；用户点过就固定住。
-  bool? _manualOpen;
-
-  bool get _open =>
-      widget.pendingApprovals > 0 ||
-      (widget.forceOpen && _manualOpen == null) ||
-      (_manualOpen ?? false);
-
-  int get _fails => widget.tools.where((tool) {
-    final id = tool.toolUseId;
-    return id != null && (widget.results[id]?.text ?? '').startsWith('⚠');
-  }).length;
-
-  /// 只显示内容概括；空内容（只有过程块）才回落到「过程记录」。
-  String get _label =>
-      widget.title.trim().isEmpty ? '过程记录' : widget.title.trim();
-
-  /// 标题摘要：思考字数 + 六类计数 + 失败 / 待审批（与 `_categoryCountText` 同口径）。
-  String get _summary {
-    final parts = <String>[];
-    if (widget.thinkingChars > 0) {
-      parts.add('思考 ${widget.thinkingChars} 字');
-    }
-    final files = changedFilesOf(widget.tools).length;
-    if (files > 0) {
-      parts.add('$files 个文件');
-    }
-    final groups = groupToolsByCategory(widget.tools);
-    for (final category in toolCategoryOrder) {
-      final items = groups[category];
-      if (items == null || items.isEmpty) {
-        continue;
-      }
-      parts.add(_categoryCountText(category, items.length));
-    }
-    if (_fails > 0) {
-      parts.add('$_fails 次失败');
-    }
-    if (widget.pendingApprovals > 0) {
-      parts.add('${widget.pendingApprovals} 个待审批');
-    }
-    return parts.join(' · ');
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final summary = _summary;
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          InkWell(
-            borderRadius: BorderRadius.circular(8),
-            onTap: () => setState(() => _manualOpen = !_open),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-              decoration: BoxDecoration(
-                color: LunacColors.surfaceHover.withValues(alpha: 0.12),
-                border: Border.all(color: LunacColors.divider),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Row(
-                children: [
-                  Icon(
-                    _open ? Icons.expand_more : Icons.chevron_right,
-                    size: 14,
-                    color: LunacColors.textMuted,
-                  ),
-                  const SizedBox(width: 4),
-                  Icon(
-                    Icons.checklist_rtl,
-                    size: 14,
-                    color: LunacColors.textMuted,
-                  ),
-                  const SizedBox(width: 6),
-                  Text(
-                    _label,
-                    style: TextStyle(
-                      color: LunacColors.text,
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  if (summary.isEmpty)
-                    const Spacer()
-                  else ...[
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        summary,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: LunacColors.textDim,
-                          fontSize: 11.5,
-                        ),
-                      ),
-                    ),
-                  ],
-                  if (widget.busy) ...[
-                    const SizedBox(width: 6),
-                    SizedBox(
-                      width: 10,
-                      height: 10,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 1.4,
-                        color: LunacColors.accent,
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ),
-          if (_open)
-            Container(
-              margin: const EdgeInsets.only(top: 4),
-              padding: const EdgeInsets.only(left: 8),
-              decoration: BoxDecoration(
-                border: Border(
-                  left: BorderSide(
-                    color: LunacColors.text.withValues(alpha: 0.10),
-                    width: 2,
-                  ),
-                ),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: widget.children,
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-}
-
-/// 本轮产出物块（§待办 3-28.13）。
-///
-/// 2026-11-20：耗时 / 失败 / 六类计数搬到对话顶端统计条与任务抽屉头，这里只剩
-/// 「这一轮落盘了什么」：文件名（点开 diff）+ `+N −M` + 还原 / 打开。
-/// 数据与「改动文件」抽屉同源（同一份 `readChangeDiff` 结果）。
-class _ArtifactsBlock extends StatefulWidget {
-  const _ArtifactsBlock({
-    super.key,
-    required this.paths,
-    this.diffStats = const {},
-    this.onOpenFile,
-  });
-
-  /// 本轮写类工具（create / edit）改过的完整路径（`changedFilesOf` 去重后）。
-  final List<String> paths;
-
-  /// diff 摘要：键 = 完整路径，值 = `readChangeDiff` 结果；`ok=false` ⇒ 不编数字。
-  final Map<String, ChangeDiff?> diffStats;
-
-  /// 点文件名 → 在预览区打开 diff（对话流里不内联渲染 diff，用户 2026-11-14 口径）。
-  final void Function(String path)? onOpenFile;
-
-  @override
-  State<_ArtifactsBlock> createState() => _ArtifactsBlockState();
-}
-
-class _ArtifactsBlockState extends State<_ArtifactsBlock> {
-  /// 产出物：标题行只给总数与 diff 汇总，文件本身直接铺成可点击卡片。
-  ///
-  /// 用户 2026-11-21 口径：不再用「产出物 N 个文件 ▸」折一层，点文件卡片就是
-  /// 在预览区打开 diff；拿不到 diff 的文件也保留卡片并标「无快照 / 二进制」。
-  Widget _buildArtifacts(
-    List<String> paths,
-    int added,
-    int removed,
-    int measured,
-  ) {
-    final base = TextStyle(color: LunacColors.textDim, fontSize: 11);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: const EdgeInsets.only(top: 2, left: 2),
-          child: Text(
-            '产出物 ${paths.length} 个文件'
-            '${measured > 0 ? ' · +$added −$removed' : ''}',
-            style: base,
-          ),
-        ),
-        const SizedBox(height: 4),
-        Wrap(
-          spacing: 6,
-          runSpacing: 4,
-          children: [for (final path in paths) _buildArtifactChip(path)],
-        ),
-      ],
-    );
-  }
-
-  /// 一张文件卡片：图标 + 文件名 + diff 统计；点击在预览区打开。
-  Widget _buildArtifactChip(String path) {
-    final stat = widget.diffStats[path];
-    final hasStat = stat != null && stat.ok;
-    return Tooltip(
-      message: path,
-      waitDuration: const Duration(milliseconds: 400),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(6),
-        onTap: widget.onOpenFile == null
-            ? null
-            : () => widget.onOpenFile!(path),
-        child: Container(
-          constraints: const BoxConstraints(maxWidth: 260),
-          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
-          decoration: BoxDecoration(
-            color: LunacColors.surfaceHover.withValues(alpha: 0.55),
-            border: Border.all(color: LunacColors.border),
-            borderRadius: BorderRadius.circular(6),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                Icons.description_outlined,
-                size: 12,
-                color: LunacColors.textMuted,
-              ),
-              const SizedBox(width: 5),
-              Flexible(
-                child: Text(
-                  fileBaseName(path),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: LunacColors.text, fontSize: 11),
-                ),
-              ),
-              const SizedBox(width: 5),
-              Text(
-                hasStat
-                    ? '+${stat.added} −${stat.removed}'
-                    : (stat?.binary == true ? '二进制' : '无快照'),
-                style: TextStyle(color: LunacColors.textMuted, fontSize: 10),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    var added = 0;
-    var removed = 0;
-    var measured = 0;
-    for (final path in widget.paths) {
-      final stat = widget.diffStats[path];
-      if (stat == null || !stat.ok) {
-        continue;
-      }
-      added += stat.added;
-      removed += stat.removed;
-      measured++;
-    }
-    return Padding(
-      padding: const EdgeInsets.only(left: 2, right: 8, top: 2, bottom: 4),
-      child: _buildArtifacts(widget.paths, added, removed, measured),
-    );
-  }
-}
-
-/// 入队一条 URL 预览标签；返回 null = 入队成功，否则是失败原因。
-String? _pushUrlPreview(String url) {
-  final uri = Uri.tryParse(url);
-  final label = uri == null
-      ? '预览: URL'
-      : (uri.path.isEmpty ? '预览: ${uri.host}' : '预览: ${uri.host}${uri.path}');
-  return pushPreviewTab({'title': label, 'kind': 'url', 'target': url});
+  return [
+    for (final session in meta)
+      if (textMatches(session.title, needle)) session,
+  ];
 }
 
 /// 工具输出里的 URL：入队后把预览窗打开；失败不打扰对话流。
 void _openUrlFromTool(String url) {
   if (_pushUrlPreview(url) == null) {
     unawaited(openSandboxWindow());
-  }
-}
-
-/// 工具卡（v1 `.tool-card`）：summary = 图标 + 工具名 + 入参 + 状态（执行中 / 成功 /
-/// ✗ 工具失败: …）；展开才看完整入参与输出。结果按 `tool_use_id` 并进同一张卡。
-class _ToolCard extends StatefulWidget {
-  const _ToolCard({
-    required this.name,
-    required this.command,
-    required this.output,
-    required this.running,
-    this.toolUseId,
-  });
-
-  final String name;
-
-  /// 工具入参（v2 用紧凑 JSON 代替 v1 的可读参数行）。
-  final String command;
-
-  /// 工具输出；错误输出以 `⚠ ` 开头（见 `chat_model.dart` 的 tool_result 处理）。
-  final String output;
-
-  final bool running;
-
-  /// 命令类工具（Cmd / PowerShell）的 `tool_use_id`：运行中可下「后台运行 / 停止」指令。
-  final String? toolUseId;
-
-  @override
-  State<_ToolCard> createState() => _ToolCardState();
-}
-
-class _ToolCardState extends State<_ToolCard> {
-  bool _open = false;
-
-  /// 已点过「后台运行 / 停止」：这两个动作不可逆，点完就换成状态文字（v1 同口径）。
-  bool _background = false;
-  bool _stopped = false;
-
-  /// 终端（v1 xterm 卡的等价物）：可聚焦、逐键把字符经 `tool_control` 灌进子进程 stdin，
-  /// 运行中在输出尾部画一个闪烁光标块；输出增长时自动滚到底（用户往上翻时不打断）。
-  final FocusNode _termFocus = FocusNode(debugLabel: 'tool-terminal');
-  final ScrollController _termScroll = ScrollController();
-  Timer? _blink;
-  bool _cursorOn = true;
-  bool _termFocused = false;
-
-  /// 鼠标按住期间的输出快照（v1 xterm「选中时暂停输出」）。
-  String? _frozenOutput;
-
-  static const TextStyle _termBase = TextStyle(
-    fontSize: 11,
-    height: 1.4,
-    fontFamily: 'Consolas',
-    fontFamilyFallback: ['Courier New', 'monospace'],
-  );
-
-  @override
-  void initState() {
-    super.initState();
-    if (widget.running) {
-      _startBlink();
-    }
-  }
-
-  @override
-  void didUpdateWidget(covariant _ToolCard oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.running) {
-      _startBlink();
-    } else {
-      _stopBlink();
-    }
-    if (oldWidget.output != widget.output) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
-    }
-  }
-
-  @override
-  void dispose() {
-    _stopBlink();
-    _termFocus.dispose();
-    _termScroll.dispose();
-    super.dispose();
-  }
-
-  void _startBlink() {
-    if (_blink != null) {
-      return;
-    }
-    _blink = Timer.periodic(const Duration(milliseconds: 530), (_) {
-      if (mounted) {
-        setState(() => _cursorOn = !_cursorOn);
-      }
-    });
-  }
-
-  void _stopBlink() {
-    _blink?.cancel();
-    _blink = null;
-    if (!_cursorOn) {
-      _cursorOn = true;
-    }
-  }
-
-  void _scrollToBottom() {
-    if (_frozenOutput != null) {
-      // 用户正在拖选：不把视图拽走（v1 xterm 同口径）。
-      return;
-    }
-    if (!_termScroll.hasClients) {
-      return;
-    }
-    final position = _termScroll.position;
-    // 只在「本来就贴着底部」时跟着滚，避免用户向上翻看时被拽回。
-    if (position.maxScrollExtent - position.pixels < 40) {
-      position.jumpTo(position.maxScrollExtent);
-    }
-  }
-
-  /// 按下 = 冻结当前输出（之后的新输出不再替换文本，选区不会被打断）。
-  void _freezeTerminal() {
-    if (_frozenOutput != null) {
-      return;
-    }
-    setState(() => _frozenOutput = widget.output);
-  }
-
-  /// 松开 = 恢复实时输出，并把视图贴回底部（若本来就贴着底）。
-  void _resumeTerminal() {
-    if (_frozenOutput == null) {
-      return;
-    }
-    setState(() => _frozenOutput = null);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
-  }
-
-  bool get _failed => widget.output.startsWith('⚠');
-
-  /// 失败三要素（§待办 3-28.4）：认不出具体类别时也给通用三段（工具卡必须可行动）。
-  FailureHint? get _hint => _failed
-      ? failureHintFor(toolName: widget.name, text: widget.output)
-      : null;
-
-  /// 三要素的展示形态：标签加粗、值同色，收起状态下也常显（不用展开才看得到）。
-  Widget _failureHintBlock(FailureHint hint) => Padding(
-    padding: const EdgeInsets.fromLTRB(10, 0, 10, 7),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: _failureLines(hint),
-    ),
-  );
-
-  /// 只有命令类工具才有「跑一半可以打断」这回事（agent 侧同判据）。
-  bool get _shell => widget.name == 'Cmd' || widget.name == 'PowerShell';
-
-  bool get _showLive => widget.running && _shell && widget.toolUseId != null;
-
-  /// 运行中的命令卡就是 v1 的 xterm：能键入。
-  bool get _interactive => widget.running && _shell && widget.toolUseId != null;
-
-  void _sendControl(String action) {
-    final id = widget.toolUseId;
-    if (id == null) {
-      return;
-    }
-    sendAgentLine(jsonEncode(toolControlPayload(id, action)));
-    setState(() {
-      if (action == 'background') {
-        _background = true;
-      } else if (action == 'stop') {
-        _stopped = true;
-      }
-    });
-  }
-
-  /// 逐键输入（v1 xterm 的 `onData`）：键位映射见 `platform/agent.dart` 的
-  /// `terminalKeyData`（纯函数，单测覆盖）。
-  KeyEventResult _onTermKey(FocusNode node, KeyEvent event) {
-    final id = widget.toolUseId;
-    if (!_interactive || id == null || event is! KeyDownEvent) {
-      return KeyEventResult.ignored;
-    }
-    final data = terminalKeyData(
-      key: event.logicalKey,
-      character: event.character,
-    );
-    if (data == null) {
-      return KeyEventResult.ignored;
-    }
-    sendAgentLine(jsonEncode(toolControlPayload(id, 'stdin', data: data)));
-    return KeyEventResult.handled;
-  }
-
-  String get _stateText {
-    if (widget.running) {
-      if (_stopped) {
-        return '已停止';
-      }
-      if (_background) {
-        return '已在后台运行';
-      }
-      return '执行中';
-    }
-    if (!_failed) {
-      return '成功';
-    }
-    // 失败时**不把原始错误首行贴进标题**（状态码 / JSON 体，`forbidden.md` §禁用 59）：
-    // 具体原因与下一步由卡里的三要素给，原文留在展开后的输出里。
-    return '✗ 工具失败';
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final stateColor = _failed
-        ? LunacColors.danger
-        : (widget.running && _stopped
-              ? LunacColors.warning
-              : LunacColors.textMuted);
-    return Container(
-      margin: const EdgeInsets.symmetric(vertical: 3),
-      decoration: BoxDecoration(
-        color: LunacColors.background,
-        border: Border.all(
-          color: _failed ? LunacColors.danger : LunacColors.border,
-        ),
-        borderRadius: BorderRadius.circular(8),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          InkWell(
-            onTap: () => setState(() => _open = !_open),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-              child: Row(
-                children: [
-                  Icon(Icons.terminal, size: 13, color: LunacColors.textMuted),
-                  const SizedBox(width: 6),
-                  Text(
-                    widget.name,
-                    style: TextStyle(color: LunacColors.text, fontSize: 12),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      widget.command,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: LunacColors.textMuted,
-                        fontSize: 11,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Text(
-                    _stateText,
-                    style: TextStyle(color: stateColor, fontSize: 11),
-                  ),
-                  const SizedBox(width: 2),
-                  Icon(
-                    _open ? Icons.expand_less : Icons.expand_more,
-                    size: 14,
-                    color: LunacColors.textMuted,
-                  ),
-                ],
-              ),
-            ),
-          ),
-          // 失败三要素（§待办 3-28.4）：收起时也常显，展开只是看原始输出。
-          if (_hint != null) _failureHintBlock(_hint!),
-          // v1 `.tool-live`：只在命令还在跑时给「后台运行 / 停止」，点完换成状态文字。
-          if (_showLive)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(10, 0, 10, 7),
-              child: _background || _stopped
-                  ? Text(
-                      _background ? '已在后台运行' : '已停止',
-                      style: TextStyle(
-                        color: _stopped
-                            ? LunacColors.warning
-                            : LunacColors.textMuted,
-                        fontSize: 10.5,
-                      ),
-                    )
-                  : Row(
-                      children: [
-                        _ToolLiveButton(
-                          label: '后台运行',
-                          onTap: () => _sendControl('background'),
-                        ),
-                        const SizedBox(width: 6),
-                        _ToolLiveButton(
-                          label: '停止',
-                          danger: true,
-                          onTap: () => _sendControl('stop'),
-                        ),
-                      ],
-                    ),
-            ),
-          if (_open)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  if (widget.command.isNotEmpty)
-                    _mono(widget.command, LunacColors.textDim),
-                  if (widget.output.isNotEmpty) ...[
-                    const SizedBox(height: 6),
-                    // 命令类工具 = v1 的 xterm 卡（深色底 + 等宽）；其它工具仍是普通文本。
-                    if (_shell)
-                      _terminal(widget.output)
-                    else
-                      ConstrainedBox(
-                        constraints: const BoxConstraints(maxHeight: 220),
-                        child: SingleChildScrollView(
-                          child: _mono(widget.output, LunacColors.textMuted),
-                        ),
-                      ),
-                  ],
-                  // v1 xterm 可键入（经 `tool_control` 的 `stdin`）；键入区就在终端里，
-                  // 点击输出区后直接敲键盘，Enter 发送（不再有单独的输入行）。
-                ],
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  /// 命令输出区（v1 xterm 卡的视觉等价物：`#0b0b0c` + 等宽 + ANSI 着色）。
-  ///
-  /// 运行中：可聚焦、逐键 stdin、尾部闪烁光标块、输出增长自动滚到底；
-  /// 结束后：可选中复制（`SelectableText`）。
-  ///
-  /// **鼠标按住时暂停输出**（v1 xterm 的选区行为）：按下瞬间冻结当前文本，松开恢复 ——
-  /// 否则新输出会把正在拖选的文字换掉。
-  Widget _terminal(String output) {
-    final interactive = _interactive;
-    final shown = _frozenOutput ?? output;
-    final root = ansiSpansToTextSpan(parseAnsi(shown), base: _termBase);
-    final Widget body = interactive
-        ? Text.rich(
-            TextSpan(
-              children: [
-                root,
-                TextSpan(
-                  text: _cursorOn ? '▍' : ' ',
-                  style: TextStyle(color: LunacColors.accent),
-                ),
-              ],
-            ),
-          )
-        : SelectableText.rich(root);
-    final terminal = Container(
-      decoration: BoxDecoration(
-        color: LunacColors.terminal,
-        border: Border.all(
-          color: _termFocused ? LunacColors.accent : LunacColors.border,
-        ),
-        borderRadius: BorderRadius.circular(6),
-      ),
-      padding: const EdgeInsets.all(8),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          ConstrainedBox(
-            constraints: const BoxConstraints(maxHeight: 220),
-            child: Listener(
-              onPointerDown: (_) => _freezeTerminal(),
-              onPointerUp: (_) => _resumeTerminal(),
-              onPointerCancel: (_) => _resumeTerminal(),
-              child: SingleChildScrollView(
-                controller: _termScroll,
-                child: Align(alignment: Alignment.topLeft, child: body),
-              ),
-            ),
-          ),
-          if (_frozenOutput != null)
-            Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: Text(
-                '输出已暂停（松开鼠标继续）',
-                style: TextStyle(color: LunacColors.warning, fontSize: 9.5),
-              ),
-            ),
-          if (interactive)
-            Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: Text(
-                _termFocused ? '正在输入…（Enter 发送）' : '点击这里后直接键入（Enter 发送）',
-                style: TextStyle(
-                  color: _termFocused
-                      ? LunacColors.accent
-                      : LunacColors.textMuted,
-                  fontSize: 9.5,
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-    if (!interactive) {
-      return terminal;
-    }
-    return Focus(
-      focusNode: _termFocus,
-      onFocusChange: (focused) => setState(() => _termFocused = focused),
-      onKeyEvent: _onTermKey,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: () => _termFocus.requestFocus(),
-        child: terminal,
-      ),
-    );
-  }
-
-  Widget _mono(String text, Color color) {
-    return LinkifiedText(
-      text,
-      style: TextStyle(
-        color: color,
-        fontSize: 11,
-        height: 1.45,
-        fontFamily: 'Consolas',
-        fontFamilyFallback: const ['Courier New', 'monospace'],
-      ),
-      onOpenUrl: _openUrlFromTool,
-    );
-  }
-}
-
-/// v1 `.tool-live-btn`：工具卡里的小指令按钮（后台运行 / 停止）。
-class _ToolLiveButton extends StatelessWidget {
-  const _ToolLiveButton({
-    required this.label,
-    required this.onTap,
-    this.danger = false,
-  });
-
-  final String label;
-  final VoidCallback onTap;
-  final bool danger;
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      borderRadius: BorderRadius.circular(5),
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-        decoration: BoxDecoration(
-          color: LunacColors.surfaceHover.withValues(alpha: 0.5),
-          border: Border.all(
-            color: danger
-                ? LunacColors.danger.withValues(alpha: 0.5)
-                : LunacColors.border,
-          ),
-          borderRadius: BorderRadius.circular(5),
-        ),
-        child: Text(
-          label,
-          style: TextStyle(
-            color: danger ? LunacColors.danger : LunacColors.textDim,
-            fontSize: 10.5,
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// v1 `.chat-more-actions button`：细描边小按钮（设置 / 打开目录 / 保存并重启）。
-class _MoreTextButton extends StatelessWidget {
-  const _MoreTextButton({required this.label, required this.onTap});
-
-  final String label;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      borderRadius: BorderRadius.circular(5),
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-        decoration: BoxDecoration(
-          color: LunacColors.surfaceHover.withValues(alpha: 0.6),
-          border: Border.all(color: LunacColors.border),
-          borderRadius: BorderRadius.circular(5),
-        ),
-        child: Text(
-          label,
-          style: TextStyle(color: LunacColors.textDim, fontSize: 11),
-        ),
-      ),
-    );
-  }
-}
-
-/// v1 `.settings-toggle`：36×20 轨道 + 14px 圆点（对话「更多设置」里的思考开关）。
-class _MoreToggle extends StatelessWidget {
-  const _MoreToggle({required this.value, required this.onChanged});
-
-  final bool value;
-  final ValueChanged<bool> onChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: () => onChanged(!value),
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 120),
-        width: 36,
-        height: 20,
-        padding: const EdgeInsets.all(3),
-        decoration: BoxDecoration(
-          color: value
-              ? LunacColors.accent.withValues(alpha: 0.35)
-              : LunacColors.surfaceHover,
-          border: Border.all(
-            color: value ? LunacColors.accent : LunacColors.border,
-          ),
-          borderRadius: BorderRadius.circular(10),
-        ),
-        child: Align(
-          alignment: value ? Alignment.centerRight : Alignment.centerLeft,
-          child: Container(
-            width: 14,
-            height: 14,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: value ? LunacColors.accent : LunacColors.textMuted,
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// 用户气泡（v1 `.chat-msg-user`）：左留 1/6 空档、其余满宽；悬浮时右下角出现复制。
-/// 输入框控制器：把 `[[file:…]]` 渲染成可见胶囊（§待办 3-28.18）。
-///
-/// 内部文本仍是占位符（插入 / 删除 / 移动都按普通文字处理），只改**显示**。
-/// IME 组字区间存在时退回默认实现，避免中文输入被拆坏。
-class AttachmentTextEditingController extends TextEditingController {
-  AttachmentTextEditingController({super.text});
-
-  static final RegExp _pattern = RegExp(r'\[\[file:([^\]]+)\]\]');
-
-  @override
-  TextSpan buildTextSpan({
-    required BuildContext context,
-    TextStyle? style,
-    required bool withComposing,
-  }) {
-    if (!value.isComposingRangeValid || !withComposing) {
-      final spans = <InlineSpan>[];
-      var cursor = 0;
-      for (final match in _pattern.allMatches(text)) {
-        if (match.start > cursor) {
-          spans.add(TextSpan(text: text.substring(cursor, match.start)));
-        }
-        spans.add(
-          TextSpan(
-            text: ' ${attachmentName(match.group(1)!)} ',
-            style: TextStyle(
-              color: LunacColors.accent,
-              backgroundColor: LunacColors.accent.withValues(alpha: 0.14),
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-        );
-        cursor = match.end;
-      }
-      if (cursor < text.length) {
-        spans.add(TextSpan(text: text.substring(cursor)));
-      }
-      return TextSpan(style: style, children: spans);
-    }
-    return super.buildTextSpan(
-      context: context,
-      style: style,
-      withComposing: withComposing,
-    );
-  }
-}
-
-/// 用户气泡正文：`[Attached file] "path"` 在**原位**渲染成文件胶囊。
-class _AttachmentAwareText extends StatelessWidget {
-  const _AttachmentAwareText({required this.text, required this.style});
-
-  final String text;
-  final TextStyle style;
-
-  @override
-  Widget build(BuildContext context) {
-    final segments = splitAttachments(text);
-    if (segments.every((segment) => !segment.isFile)) {
-      return Text(text, style: style);
-    }
-    final spans = <InlineSpan>[];
-    for (final segment in segments) {
-      if (!segment.isFile) {
-        if (segment.text.isNotEmpty) {
-          spans.add(TextSpan(text: segment.text));
-        }
-        continue;
-      }
-      final path = segment.path!;
-      spans.add(
-        WidgetSpan(
-          alignment: PlaceholderAlignment.middle,
-          child: Tooltip(
-            message: path,
-            child: Container(
-              margin: const EdgeInsets.symmetric(horizontal: 2),
-              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-              decoration: BoxDecoration(
-                color: LunacColors.accent.withValues(alpha: 0.14),
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(
-                  color: LunacColors.accent.withValues(alpha: 0.25),
-                ),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    Icons.insert_drive_file_outlined,
-                    size: 11,
-                    color: LunacColors.accent,
-                  ),
-                  const SizedBox(width: 3),
-                  Text(
-                    attachmentName(path),
-                    style: TextStyle(
-                      color: LunacColors.accent,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      );
-    }
-    return Text.rich(TextSpan(style: style, children: spans));
-  }
-}
-
-class _UserBubble extends StatefulWidget {
-  const _UserBubble({
-    required this.text,
-    this.onRewind,
-    this.onRetry,
-    this.armed = false,
-  });
-
-  final String text;
-
-  /// 「回退到此处」：第一次点只上膛（`armed=true` 显示确认），第二次才执行。
-  final VoidCallback? onRewind;
-
-  /// 「重试」：回退到这条提问并原样重发。
-  final VoidCallback? onRetry;
-
-  /// 回退已上膛：动作条常驻并显示红色「确认回退」。
-  final bool armed;
-
-  @override
-  State<_UserBubble> createState() => _UserBubbleState();
-}
-
-class _UserBubbleState extends State<_UserBubble> {
-  bool _hovering = false;
-
-  @override
-  Widget build(BuildContext context) {
-    return FractionallySizedBox(
-      widthFactor: 5 / 6,
-      alignment: Alignment.centerRight,
-      child: MouseRegion(
-        onEnter: (_) => setState(() => _hovering = true),
-        onExit: (_) => setState(() => _hovering = false),
-        child: Container(
-          margin: const EdgeInsets.symmetric(vertical: 6),
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          decoration: BoxDecoration(
-            color: LunacColors.accent.withValues(alpha: 0.08),
-            border: Border.all(
-              color: LunacColors.accent.withValues(alpha: 0.15),
-            ),
-            borderRadius: BorderRadius.circular(10),
-          ),
-          child: Stack(
-            children: [
-              _AttachmentAwareText(
-                text: widget.text,
-                style: TextStyle(
-                  color: LunacColors.text,
-                  fontSize: 13,
-                  height: 1.5,
-                ),
-              ),
-              if (_hovering || widget.armed)
-                Positioned(
-                  right: 0,
-                  bottom: 0,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (widget.onRewind != null)
-                        widget.armed
-                            ? Tooltip(
-                                message: '再点一次确认回退（对话与该轮之后改过的文件一起回退）',
-                                child: InkWell(
-                                  borderRadius: BorderRadius.circular(4),
-                                  onTap: widget.onRewind,
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 6,
-                                      vertical: 2,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      border: Border.all(
-                                        color: LunacColors.danger.withValues(
-                                          alpha: 0.5,
-                                        ),
-                                      ),
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    child: Text(
-                                      '确认回退',
-                                      style: TextStyle(
-                                        color: LunacColors.danger,
-                                        fontSize: 10,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              )
-                            : _BubbleIconButton(
-                                tooltip: '回退到此处（移除其后消息，仅回退对话）',
-                                icon: Icons.undo,
-                                onTap: widget.onRewind!,
-                              ),
-                      if (widget.onRetry != null)
-                        _BubbleIconButton(
-                          tooltip: '重试此对话并重新发送',
-                          icon: Icons.refresh,
-                          onTap: widget.onRetry!,
-                        ),
-                      _CopyButton(text: widget.text, size: 18),
-                    ],
-                  ),
-                ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// 气泡动作条上的一枚小图标键（v1 `.msg-actions`）。
-class _BubbleIconButton extends StatelessWidget {
-  const _BubbleIconButton({
-    required this.tooltip,
-    required this.icon,
-    required this.onTap,
-  });
-
-  final String tooltip;
-  final IconData icon;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return Tooltip(
-      message: tooltip,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(4),
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.all(3),
-          child: Icon(icon, size: 14, color: LunacColors.textMuted),
-        ),
-      ),
-    );
   }
 }
 
@@ -7609,250 +8409,267 @@ List<Widget> _failureLines(FailureHint hint) {
   ];
 }
 
-/// 出错旁注（§待办 3-28.4 + `forbidden.md` §禁用 59）：
+// —— 测试钩子 ——————————————————————————————————————————————————————————————
+// `_TaskDrawer` / `_HistorySearchBar` 是私有类，widget 测试没法直接引用；这两个
+// 转发函数只做构造，不改变任何行为（`@visibleForTesting` 已经足够约束用途）。
+
+/// 构造一张「文件已改动」内联卡片（CMD-065：对话流里就地展示写类工具结果）。
+@visibleForTesting
+Widget debugInlineFileChangeCard({
+  required String path,
+  String? relativePath,
+  int? added,
+  int? removed,
+  VoidCallback? onOpen,
+}) => _InlineFileChangeCard(
+  path: path,
+  relativePath: relativePath ?? path,
+  added: added,
+  removed: removed,
+  onOpen: onOpen,
+);
+
+/// 成功写类工具涉及的文件（失败 / 未执行返回空）——内联卡片与改动记录的同一判据。
+@visibleForTesting
+List<String> debugSuccessfulWritePaths(ChatEntry tool, ChatEntry? result) =>
+    successfulWritePaths(tool, result);
+
+/// 构造一条任务抽屉：长标题的压缩行为由 `chat_panel_refactor_test.dart` 盯住。
+@visibleForTesting
+Widget debugTaskDrawer({
+  required String title,
+  int thinkingChars = 0,
+  bool busy = false,
+  int pendingApprovals = 0,
+  List<Widget> children = const [],
+  bool forceOpen = false,
+  Widget? collapsedFooter,
+  Widget? explicitSummary,
+}) => _TaskDrawer(
+  title: title,
+  thinkingChars: thinkingChars,
+  tools: const [],
+  results: const {},
+  busy: busy,
+  pendingApprovals: pendingApprovals,
+  forceOpen: forceOpen,
+  collapsedFooter: collapsedFooter,
+  explicitSummary: explicitSummary,
+  children: children,
+);
+
+/// 输入栏右侧的「正在停止…」条（CMD-038）。
 ///
-/// 能归类的失败显示三要素，**原始错误（状态码 / URL / JSON 体）默认收起** ——
-/// 它只在本机可见，点开才显示；认不出类别时原样显示那句话（不硬套模板）。
-class _ErrorReport extends StatefulWidget {
-  const _ErrorReport({required this.text});
-
-  final String text;
-
-  @override
-  State<_ErrorReport> createState() => _ErrorReportState();
-}
-
-class _ErrorReportState extends State<_ErrorReport> {
-  bool _open = false;
+/// 存在的理由：按下停止到后端真正收口之间有一段真空期（可能正卡在一条命令或一次
+/// 读流里）。这一段原先什么都不变，用户以为没点上。转圈 + 文案就是那段等待的凭据。
+class _StoppingIndicator extends StatelessWidget {
+  const _StoppingIndicator();
 
   @override
   Widget build(BuildContext context) {
-    final hint = failureHintFor(
-      toolName: '',
-      text: widget.text,
-      genericFallback: false,
-    );
-    if (hint == null) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 6),
-        child: Text(
-          widget.text,
-          style: TextStyle(
-            color: LunacColors.danger,
-            fontSize: 12,
-            height: 1.5,
-          ),
-        ),
-      );
-    }
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 6),
-      child: Container(
-        padding: const EdgeInsets.all(10),
-        decoration: BoxDecoration(
-          color: LunacColors.background,
-          border: Border.all(color: LunacColors.danger),
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            ..._failureLines(hint),
-            const SizedBox(height: 6),
-            InkWell(
-              onTap: () => setState(() => _open = !_open),
-              child: Text(
-                _open ? '收起原始信息' : '查看原始信息（只在本机显示）',
-                style: TextStyle(color: LunacColors.textMuted, fontSize: 10.5),
-              ),
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            width: 12,
+            height: 12,
+            child: CircularProgressIndicator(
+              strokeWidth: 1.6,
+              color: LunacColors.textDim,
             ),
-            if (_open)
-              Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: SelectableText(
-                  widget.text,
-                  style: TextStyle(
-                    color: LunacColors.textDim,
-                    fontSize: 11,
-                    height: 1.4,
-                    fontFamily: 'Consolas',
-                    fontFamilyFallback: const ['Courier New', 'monospace'],
-                  ),
-                ),
-              ),
-          ],
-        ),
+          ),
+          const SizedBox(width: 6),
+          Text(
+            '正在停止…',
+            style: TextStyle(color: LunacColors.textDim, fontSize: 12),
+          ),
+        ],
       ),
     );
   }
 }
 
-/// 上下文水位条（§待办 3-28.8）：常显「当前上下文占预算多少」。
+/// 这条事件是不是一次压缩回执（CMD-045）。
 ///
-/// 数值全部是**实测**：预算与两档阈值来自 `system/init`（agent 的
-/// `max_context_tokens` / `ELIDE_RATIO` / `DROP_RATIO`），当前体积来自
-/// `usage_delta` 的 `in + read + create`。不估算、不发额外请求。
+/// 存在的理由只有一个：`_onEvent` 里的持久化分支原本只覆盖「回合收口」和「流式中」，
+/// 而空闲时点 `/compact` 收到的 `system/context_compacted` 两者都不满足 ⇒ 卡片只活在
+/// 内存里，切会话 / 重启就没了。判据要写在一处，避免两条分支各写一遍再漂移。
+@visibleForTesting
+bool isCompactionEvent(Map<String, dynamic> event) =>
+    event['type'] == 'system' && event['subtype'] == 'context_compacted';
+
+/// `/compact <关注点>` 的参数原样拼回去（多词关注点靠空格连成一句）。
 ///
-/// `level == none`（老 agent 没上报预算 / 本会话还没发过请求）时**不占位** ——
-/// 画一根没有数据的条比不画更糟。
-class _ContextWaterBar extends StatelessWidget {
-  const _ContextWaterBar({
-    required this.level,
-    required this.ratio,
-    required this.tokens,
-    required this.limit,
-    required this.elideRatio,
-    required this.dropRatio,
+/// 单独提出来是因为它有一个容易写错的地方：`/compact` 无参数时必须是 `''`（
+/// 协议字段整个不发），而不是一个空格或 `''` 元素拼出来的空串。
+@visibleForTesting
+String compactionFocus(List<String> args) => args.join(' ').trim();
+
+/// 回合收口时队列该不该自动发下一条（CMD-043 的唯一判据，单测直接盯它）。
+///
+/// 用户停止 / 暂停的意思是「先别继续」，所以这三种情况一律保留队列：
+/// `result{subtype: paused}`、`result{is_error}`、以及本地按过停止键。
+@visibleForTesting
+bool shouldDequeueAfterTurn({
+  required Map<String, dynamic> event,
+  bool wasStopping = false,
+  bool stopping = false,
+}) {
+  if (wasStopping || stopping) {
+    return false;
+  }
+  if (event['type'] == 'result' &&
+      (event['subtype'] == 'paused' || event['is_error'] == true)) {
+    return false;
+  }
+  return true;
+}
+
+/// 任务条标题的取值顺序（CMD-043，`_ChatPanelState.pendingSectionTitle` 的唯一实现）。
+///
+/// 抽成顶层纯函数：这是「标题从 Todo #1 跳到 Todo #2 且从不闪用户原话」的核心口径，
+/// 单测必须能直接盯住它，不必启动 `ChatPanel`（那要有 Rust 桥）。
+@visibleForTesting
+String sectionTitleFor({
+  required String phaseTitle,
+  required String? nextTodoTitle,
+  required bool busy,
+  required String taskTitle,
+}) {
+  final phase = phaseTitle.trim();
+  if (phase.isNotEmpty) {
+    return phase;
+  }
+  final todo = nextTodoTitle?.trim() ?? '';
+  if (todo.isNotEmpty) {
+    return todo;
+  }
+  if (busy) {
+    return '执行过程';
+  }
+  return taskTitle.trim().isEmpty ? '过程记录' : taskTitle.trim();
+}
+
+/// 解析 `/name args` 的结果（CMD-038：旧的长任务命令已改名成 `/goal`，由测试盯住）。
+@visibleForTesting
+String? debugSlashCommandName(String text) =>
+    _ChatPanelState._parseSlash(text)?.name;
+
+/// 斜杠候选清单的补全文本（`/goal ` 等），用来钉住「旧命令不再出现」。
+@visibleForTesting
+List<String> get debugSlashCompletions => [
+  for (final item in _ChatPanelState._slashItems) item.fill.trim(),
+];
+
+/// 全部命令的规范名（CMD-044 的 27 条），用来钉住清单本身。
+@visibleForTesting
+List<String> get debugSlashCommandNames => [
+  for (final item in _ChatPanelState._slashItems) '/${item.name}',
+];
+
+/// 别名折算：`/clear` → `new`（未知名字原样返回 null）。
+@visibleForTesting
+String? debugSlashCanonical(String name) =>
+    _ChatPanelState._slashAliasIndex[name.toLowerCase().replaceFirst('/', '')];
+
+/// 某个命令在候选菜单里的分组标题（空串 = 没这条）。
+@visibleForTesting
+String debugSlashCategory(String name) =>
+    _ChatPanelState._slashItemOf(name)?.category ?? '';
+
+/// 构造历史抽屉的搜索条（占位文案 / 清空键的出现条件都在这条链路上）。
+@visibleForTesting
+Widget debugQueuedCard({
+  required List<QueuedChatMessage> items,
+  bool busy = true,
+  VoidCallback? onClear,
+  ValueChanged<QueuedChatMessage>? onSteer,
+  ValueChanged<QueuedChatMessage>? onEditBack,
+  ValueChanged<QueuedChatMessage>? onCancel,
+  VoidCallback? onSendNext,
+}) => _QueuedMessagesCard(
+  items: items,
+  busy: busy,
+  paused: !busy,
+  onSteer: onSteer ?? (_) {},
+  onEditBack: onEditBack ?? (_) {},
+  onCancel: onCancel ?? (_) {},
+  onClear: onClear ?? () {},
+  onSendNext: onSendNext ?? () {},
+);
+
+/// 构造用户气泡（CMD-043 ④：正文可拖选，动作按钮不在选区里）。
+@visibleForTesting
+Widget debugUserBubble({
+  required String text,
+  VoidCallback? onRewind,
+  ValueChanged<String>? onOpenImage,
+}) => _UserBubble(
+  text: text,
+  onRewind: onRewind,
+  onOpenImage: onOpenImage,
+);
+
+/// 构造最终回答的动作条（CMD-080：左对齐 + 输出 tokens / tok/s / 耗时）。
+@visibleForTesting
+Widget debugAnswerActions(ChatEntry entry, {VoidCallback? onFork}) =>
+    _AnswerActions(entry: entry, onFork: onFork ?? () {});
+
+/// 构造一张压缩卡片（CMD-045）。
+///
+/// `_CompactionCard` 是私有类，widget 测试没法直接引用；这个转发只做构造。
+@visibleForTesting
+Widget debugCompactionCard({
+  required CompactionRecord record,
+  required bool expanded,
+  VoidCallback? onToggle,
+}) => _CompactionCard(
+  record: record,
+  expanded: expanded,
+  onToggle: onToggle ?? () {},
+);
+
+/// 构造一张专职子代理任务卡（CMD-051）。
+///
+/// `_SubagentTaskCard` 是私有类；这里只做构造，展开 / 折叠仍由卡片自己的状态决定
+/// （`suggestOpen` 是它的初始建议值）。
+@visibleForTesting
+Widget debugSubagentTaskCard(SubagentRun run, {bool suggestOpen = true}) =>
+    _SubagentTaskCard(run: run, suggestOpen: suggestOpen);
+
+/// 构造输入框控制器（CMD-043 ③：长文本走无正则快径）。
+@visibleForTesting
+TextEditingController debugAttachmentController(String text) =>
+    AttachmentTextEditingController(text: text);
+
+/// 构造历史抽屉的搜索条（占位文案 / 清空键的出现条件都在这条链路上）。
+@visibleForTesting
+Widget debugHistorySearchBar({
+  required TextEditingController controller,
+  required String query,
+  required ValueChanged<String> onChanged,
+  required VoidCallback onClear,
+}) => _HistorySearchBar(
+  controller: controller,
+  query: query,
+  onChanged: onChanged,
+  onClear: onClear,
+);
+
+/// CMD-098：并行会话的内存快照（正文 / 草稿 / 附件）。
+///
+/// 只服务本次进程内的快速切换：真正跨重启的恢复仍以 `chat.db` 里的
+/// `ChatHistorySession` 为准。
+class _SessionSnapshot {
+  const _SessionSnapshot({
+    required this.session,
+    required this.draft,
+    required this.attachments,
   });
 
-  final ContextLevel level;
-  final double? ratio;
-  final int tokens;
-  final int limit;
-  final double elideRatio;
-  final double dropRatio;
-
-  @override
-  Widget build(BuildContext context) {
-    if (level == ContextLevel.none || ratio == null) {
-      return const SizedBox.shrink();
-    }
-    final percent = (ratio! * 100).floor();
-    final color = level == ContextLevel.drop
-        ? LunacColors.danger
-        : (level == ContextLevel.elide || level == ContextLevel.watch
-              ? LunacColors.warning
-              : LunacColors.success);
-    final hint = switch (level) {
-      ContextLevel.drop =>
-        '已过丢弃水位（${(dropRatio * 100).round()}%）：下一次请求会把旧消息换成摘要，前缀缓存整段作废',
-      ContextLevel.elide =>
-        '已过瘦身水位（${(elideRatio * 100).round()}%）：下一次请求可能压缩，会改写前缀缓存',
-      ContextLevel.watch => '接近压缩水位：下一次可能压缩，会改写前缀缓存',
-      _ => '离瘦身水位（${(elideRatio * 100).round()}%）还有余量',
-    };
-    final label = '上下文 $percent%';
-    return Tooltip(
-      message:
-          '$hint\n'
-          '实测 $tokens / $limit tokens（drop=${(dropRatio * 100).round()}% · '
-          'elide=${(elideRatio * 100).round()}%）',
-      waitDuration: const Duration(milliseconds: 400),
-      child: Padding(
-        padding: const EdgeInsets.only(left: 8),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(label, style: TextStyle(color: color, fontSize: 11)),
-            const SizedBox(width: 6),
-            // 40×4 的细条：宽度就是水位，不加过渡动画（每 500ms 一跳已经够平滑）。
-            SizedBox(
-              width: 40,
-              height: 4,
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(2),
-                child: LinearProgressIndicator(
-                  value: ratio,
-                  minHeight: 4,
-                  backgroundColor: LunacColors.border,
-                  valueColor: AlwaysStoppedAnimation<Color>(color),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// 「从此分叉」图标按钮（§待办 3-28.6）：把到这条回答为止的正文复制成一条新会话。
-///
-/// 与「回退到此处」相邻但语义相反 —— 回退销毁后面的内容，分叉保留原会话。
-class _ForkButton extends StatelessWidget {
-  const _ForkButton({required this.onTap});
-
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return IconButton(
-      tooltip: '从此分叉（原会话保持不变）',
-      icon: const Icon(Icons.call_split, size: 13),
-      color: LunacColors.textMuted,
-      visualDensity: VisualDensity.compact,
-      padding: EdgeInsets.zero,
-      constraints: const BoxConstraints(minWidth: 22, minHeight: 22),
-      onPressed: onTap,
-    );
-  }
-}
-
-/// 一个「复制」图标按钮（v1 `.msg-actions` / `.flow-actions` 的复制键）：
-/// 点了之后 1.2 秒内换成对勾，避免「点了没反应」。
-class _CopyButton extends StatefulWidget {
-  const _CopyButton({required this.text, this.size = 22});
-
-  final String text;
-  final double size;
-
-  @override
-  State<_CopyButton> createState() => _CopyButtonState();
-}
-
-class _CopyButtonState extends State<_CopyButton> {
-  bool _copied = false;
-  bool _hovering = false;
-  Timer? _timer;
-
-  @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
-  }
-
-  Future<void> _copy() async {
-    try {
-      await Clipboard.setData(ClipboardData(text: widget.text));
-    } catch (_) {
-      return; // 无剪贴板（极少见）：静默，不弹假成功。
-    }
-    if (!mounted) {
-      return;
-    }
-    setState(() => _copied = true);
-    _timer?.cancel();
-    _timer = Timer(const Duration(milliseconds: 1200), () {
-      if (mounted) {
-        setState(() => _copied = false);
-      }
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final alpha = _copied || _hovering ? 1.0 : 0.45;
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovering = true),
-      onExit: (_) => setState(() => _hovering = false),
-      child: GestureDetector(
-        onTap: _copy,
-        child: Tooltip(
-          message: _copied ? '已复制' : '复制',
-          child: SizedBox(
-            width: widget.size,
-            height: widget.size,
-            child: Icon(
-              _copied ? Icons.check : Icons.copy_rounded,
-              size: 13,
-              color: _copied
-                  ? LunacColors.accent
-                  : LunacColors.textDim.withValues(alpha: alpha),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
+  final ChatHistorySession session;
+  final String draft;
+  final List<String> attachments;
 }

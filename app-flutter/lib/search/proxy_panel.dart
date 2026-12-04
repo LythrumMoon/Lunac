@@ -7,7 +7,8 @@
 //   · 日志区：常驻展开、顶边可拖高，逐行显示「目标域名:端口 → 来源订阅 / 节点 / 直连 / 拒绝」。
 //
 // 能力边界（doc §禁用 1：不假装能力）：
-//   · TUN 引擎未实现 —— 开关点了会如实报错并回弹，文案不写「已支持」；
+//   · TUN 引擎已实现（CMD-037）：开关的真实状态来自 `lunac_proxy_tun_status`，
+//     未提权 / 缺 wintun.dll 时只显示当前该修的那一层，从不假装「已接管」；
 //   · 自定义服务器（ss / trojan / vless / vmess / anytls / hysteria2 / tuic）的字段 → 分享链接由 Rust 侧
 //     `lunac_proxy_custom_link` 拼装，并**用订阅同一个 `parse_link` 回读校验**；
 //     Dart 不复制协议编码（tuic 的表单是 UUID + 密码两个框）。
@@ -17,9 +18,11 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../platform/isolate_jobs.dart';
 import '../platform/plugin_kv.dart';
 import '../platform/proxy.dart';
 import '../theme.dart';
+import '../widgets/lunac_controls.dart';
 
 /// 规则名单的默认值（v1 `mihomo_config` 的国内默认清单同口径：黑名单 = 名单内直连）。
 const List<String> kDefaultRuleDomains = [
@@ -100,6 +103,8 @@ class ProxyPanelConfig {
     this.port = 7890,
     this.mode = 'rule',
     this.ruleMode = 'blacklist',
+    this.active = 0,
+    this.tunEnabled = false,
     List<String>? ruleDomains,
     List<String>? extraRules,
   }) : ruleDomains = List<String>.of(ruleDomains ?? kDefaultRuleDomains),
@@ -108,12 +113,25 @@ class ProxyPanelConfig {
   String linksText;
   int port;
 
+  /// TUN 模式（虚拟网卡全局接管）的期望状态。
+  ///
+  /// 只记「用户希望它开着」：真正能不能开还要看管理员权限与 `wintun.dll`，
+  /// 所以它与 `ProxyTunStatus.running` 是两件事，界面分别展示。
+  bool tunEnabled;
+
   /// `rule` 规则模式 / `global` 全局代理（面板只提供这两档）。
   String mode;
 
   /// `blacklist`（名单内直连）/ `whitelist`（名单内走代理）。
   String ruleMode;
   List<String> ruleDomains;
+
+  /// 用户选中的节点下标（P0-8 UI 侧）。
+  ///
+  /// **必须持久化**：不存的话「重启面板 / 重启引擎」总是回到第 0 个节点 ——
+  /// 用户选了香港节点，切一下面板又变回订阅里的第一条（往往是飞机场最慢的那条）。
+  /// 越界由 `parseProxyPanelConfig` 与 `_selectNode` 两侧夹住（节点表会变）。
+  int active;
 
   /// 用户自己写的路由规则（一行一条，Clash 语法；排在名单层之后、订阅规则之前）。
   List<String> extraRules;
@@ -153,6 +171,8 @@ class ProxyPanelConfig {
     'ruleMode': ruleMode,
     'ruleDomains': ruleDomains,
     'extraRules': extraRules,
+    'active': active,
+    'tunEnabled': tunEnabled,
   };
 
   ProxyPanelConfig copy() => ProxyPanelConfig(
@@ -162,6 +182,8 @@ class ProxyPanelConfig {
     ruleMode: ruleMode,
     ruleDomains: ruleDomains,
     extraRules: extraRules,
+    active: active,
+    tunEnabled: tunEnabled,
   );
 }
 
@@ -186,6 +208,7 @@ ProxyPanelConfig parseProxyPanelConfig(Object? json) {
     for (final item in (rules is List ? rules : const []))
       if (item is String && item.trim().isNotEmpty) item.trim(),
   ];
+  final active = json['active'];
   return ProxyPanelConfig(
     linksText: linksText is String ? linksText : '',
     port: port is int && port > 0 && port <= 65535 ? port : 7890,
@@ -195,17 +218,35 @@ ProxyPanelConfig parseProxyPanelConfig(Object? json) {
     ruleDomains: domains is List ? parsedDomains : kDefaultRuleDomains,
     // 自定义规则没有默认值：缺字段 / 空数组都等于「没有」。
     extraRules: parsedRules,
+    // 节点下标：负数 / 非数字一律回 0；上界由调用方按实际节点数再夹一次
+    // （存盘时的节点表与恢复时的节点表可能不一样）。
+    active: active is int && active > 0 ? active : 0,
+    // TUN 期望状态：缺字段 = 关（新装用户默认不接管全局流量）。
+    tunEnabled: json['tunEnabled'] == true,
   );
 }
 
 /// 把输入框拆成「分享链接」与「整段订阅」（可混着贴）。
 ///
 /// Clash / mihomo 的 YAML 是**多行结构**，按行拆再拼起来会把它拆坏（`proxies:` 与
-/// `- name:` 被粘成一行），所以只要看到 `proxies:` 就整段原样交给引擎。
+/// `- name:` 被粘成一行），所以只要看到 Clash 的顶层键就整段原样交给引擎。
+///
+/// **这是唯一的一份拆分逻辑**：`main.dart`（开机恢复）与面板（用户点「启动」）都调
+/// 它。两份各写一遍是本模块最容易漂的地方 —— 面板把非链接行当订阅正文交给引擎，
+/// 开机恢复却把它们直接丢掉，于是「面板里能启动的配置，重启后起不来」（P0-8）。
 ({List<String> links, String subscription}) splitProxyInput(String text) {
-  final isClash = text
-      .split(RegExp(r'\r?\n'))
-      .any((line) => line.trimLeft().startsWith('proxies:'));
+  // Clash 的任一顶层键都算（与 `clash.rs::looks_like_clash` 同口径）：
+  // 只有 rules / rule-providers 的规则订阅同样不能被按行拆散。
+  const clashKeys = [
+    'proxies:',
+    'proxy-groups:',
+    'rules:',
+    'rule-providers:',
+  ];
+  final isClash = text.split(RegExp(r'\r?\n')).any((line) {
+    final trimmed = line.trimLeft();
+    return clashKeys.any(trimmed.startsWith);
+  });
   if (isClash) {
     return (links: const <String>[], subscription: text.trim());
   }
@@ -214,16 +255,15 @@ ProxyPanelConfig parseProxyPanelConfig(Object? json) {
       .map((line) => line.trim())
       .where((line) => line.isNotEmpty)
       .toList();
-  return (
-    links: [
-      for (final line in lines)
-        if (line.contains('://')) line,
-    ],
-    subscription: [
-      for (final line in lines)
-        if (!line.contains('://')) line,
-    ].join(),
-  );
+  final links = [
+    for (final line in lines)
+      if (line.contains('://')) line,
+  ];
+  final subscription = [
+    for (final line in lines)
+      if (!line.contains('://')) line,
+  ].join();
+  return (links: links, subscription: subscription);
 }
 
 /// 代理面板：搜索「代理 / 系统代理 / proxy」进入。
@@ -289,6 +329,13 @@ class _ProxyPanelState extends State<ProxyPanel> {
   /// 服务器导入面板里的编辑框。
   late final TextEditingController _importController = TextEditingController();
 
+  /// 订阅地址输入框（点「拉取」走 Rust 侧 HTTP，见 `_importFromUrl`）。
+  late final TextEditingController _subscriptionUrlController =
+      TextEditingController();
+
+  /// 正在拉取订阅（按钮转圈 + 禁用重复点击）。
+  bool _fetchingSubscription = false;
+
   /// 自定义服务器表单（v1 `mihomo_node_add_custom` 的入口）。
   String _customKind = 'ss';
   late final TextEditingController _customName = TextEditingController();
@@ -319,6 +366,12 @@ class _ProxyPanelState extends State<ProxyPanel> {
   /// 最近一次动作失败的原因。
   String? _actionError;
 
+  /// Windows TUN 的真实状态（驱动 / 提权 / 会话）。`null` = 桥接不可用。
+  ProxyTunStatus? _tun;
+
+  /// TUN 相关动作是否在执行（装驱动要下载，几十秒）。
+  bool _tunBusy = false;
+
   final ScrollController _logScroll = ScrollController();
   Timer? _poll;
 
@@ -334,6 +387,7 @@ class _ProxyPanelState extends State<ProxyPanel> {
     _rulesController.text = _config.rulesText;
     _log = readProxyRequests(limit: 200);
     _sampleTraffic(force: true);
+    _refreshTunStatus();
     _poll = Timer.periodic(const Duration(seconds: 2), (_) => _pollTick());
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
@@ -349,6 +403,7 @@ class _ProxyPanelState extends State<ProxyPanel> {
     _logScroll.dispose();
     _panelFocus.dispose();
     _importController.dispose();
+    _subscriptionUrlController.dispose();
     _customName.dispose();
     _customServer.dispose();
     _customPort.dispose();
@@ -378,6 +433,11 @@ class _ProxyPanelState extends State<ProxyPanel> {
     writePluginKv(id: _kvId, key: _kvConfigKey, value: config.toJson());
   }
 
+  /// 把「内存里的 `_config`」写回本地存储（TUN 期望状态这类字段就地改完用它）。
+  void _saveLocalConfig() {
+    writePluginKv(id: _kvId, key: _kvConfigKey, value: _config.toJson());
+  }
+
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
     if (event is KeyDownEvent &&
         event.logicalKey == LogicalKeyboardKey.escape) {
@@ -394,12 +454,66 @@ class _ProxyPanelState extends State<ProxyPanel> {
     }
     final engine = readLocalProxyStatus();
     final requests = readProxyRequests(limit: 200);
-    setState(() {
-      _engine = engine;
-      _log = requests;
-      _sampleTraffic();
-    });
-    _scrollLogToEnd();
+    // 2 秒一轮的空转：状态 / 日志都没变就不重建（P1-4）。速率仍然照算，
+    // 只是没有新数据时不刷帧。
+    final changed =
+        !_sameEngine(_engine, engine) || !_sameRequests(_log, requests);
+    _engine = engine;
+    _log = requests;
+    final upRateBefore = _upRate;
+    final downRateBefore = _downRate;
+    _sampleTraffic();
+    // **速率变化也必须重绘**（P0-8 UI）：流量归零时累计计数器不再变，
+    // `_sameEngine` 于是返回 true —— 旧代码不 setState，屏上就永远停在
+    // 最后一次非零速率上（「速度显示冻住」）。速率是从两次采样的差值算出来的，
+    // 它与 `trafficUp/Down` 是两个独立变量，必须一起比。
+    final rateChanged =
+        _upRate != upRateBefore || _downRate != downRateBefore;
+    // TUN 状态每轮都异步刷一次：会话可能在别处被停掉（引擎停止会自动关 TUN），
+    // 界面必须跟上，否则开关会停在「已接管」的假状态上。
+    unawaited(_refreshTunStatus());
+    if (changed || rateChanged) {
+      setState(() {});
+      if (changed) {
+        _scrollLogToEnd();
+      }
+    }
+  }
+
+  /// 只比界面上会变的东西（是否在跑 / 端口 / 活跃连接 / 累计流量 / 错误行）。
+  bool _sameEngine(LocalProxyStatus? a, LocalProxyStatus? b) {
+    if (a == null || b == null) {
+      return a == b;
+    }
+    return a.supported == b.supported &&
+        a.running == b.running &&
+        a.port == b.port &&
+        a.active == b.active &&
+        a.mode == b.mode &&
+        a.trafficUp == b.trafficUp &&
+        a.trafficDown == b.trafficDown &&
+        a.error == b.error &&
+        a.nodes.length == b.nodes.length &&
+        a.skipped.length == b.skipped.length;
+  }
+
+  /// 请求日志逐条比对（主机 / 端口 / 去向 / 详情）。
+  bool _sameRequests(
+    List<ProxyRequestEntry> a,
+    List<ProxyRequestEntry> b,
+  ) {
+    if (a.length != b.length) {
+      return false;
+    }
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].host != b[i].host ||
+          a[i].port != b[i].port ||
+          a[i].route != b[i].route ||
+          a[i].detail != b[i].detail) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /// 用累计上下行字节算速率（第一次采样没有基准 ⇒ 速率 0）。
@@ -501,10 +615,14 @@ class _ProxyPanelState extends State<ProxyPanel> {
       _country = '';
       _countryError = '';
     });
-    final reply = startLocalProxy(
+    // 起引擎要在 Rust 侧解析整份订阅（可能上百条链接 / 几千行 YAML）并起监听，
+    // 同步调用会卡住 UI isolate 几百毫秒（面板不动、动画掉帧）。走后台 isolate。
+    final reply = await startLocalProxyInBackground(
       links: input.links,
       subscription: input.subscription,
       port: _config.port.clamp(1, 65535),
+      // 恢复「上次选中的节点」：节点表可能变了，按实际数量夹一次。
+      active: _config.active,
       mode: _config.mode,
       ruleMode: _config.ruleMode,
       ruleDomains: _config.ruleDomains,
@@ -592,6 +710,11 @@ class _ProxyPanelState extends State<ProxyPanel> {
       return;
     }
     _applyLocalReply(reply, fallback: '节点没有切过去');
+    if (reply.ok) {
+      // 记下选中项（**持久化**）：下次开面板 / 重启引擎要回到同一个节点，
+      // 而不是每次都被打回订阅里的第一条。
+      _saveConfig(_config.copy()..active = index);
+    }
     // 换了出口 ⇒ 旧的地区结论作废。
     setState(() {
       _country = '';
@@ -601,7 +724,8 @@ class _ProxyPanelState extends State<ProxyPanel> {
 
   Future<void> _probeNode(int index) async {
     setState(() => _delays[index] = '测速中…');
-    final reply = probeLocalProxyDelay(index);
+    // 节点不通时要等满超时 —— 必须离开 UI isolate，否则整块面板冻住。
+    final reply = await probeLocalProxyDelayInBackground(index);
     if (!mounted) {
       return;
     }
@@ -642,7 +766,8 @@ class _ProxyPanelState extends State<ProxyPanel> {
       _exitLoading = true;
       _countryError = '';
     });
-    final reply = probeExitCountry();
+    // 出口探测经节点发一次 HTTP 请求：同样必须离开 UI isolate。
+    final reply = await probeExitCountryInBackground();
     if (!mounted) {
       return;
     }
@@ -660,16 +785,125 @@ class _ProxyPanelState extends State<ProxyPanel> {
     });
   }
 
-  /// TUN 不是「已支持」：点了如实说明并保持关闭（doc §待办 3-27 未做清单）。
-  void _tapTun(bool wanted) {
-    if (!wanted) {
+  /// 刷新 TUN 真实状态（不提权、不装驱动、不开关会话，纯读）。
+  Future<void> _refreshTunStatus() async {
+    if (!mounted) {
       return;
     }
-    setState(
-      () => _actionError =
-          'TUN 本版未实现：需要 wintun 驱动 + 用户态 TCP/IP 栈，并且要先以管理员权限重启。'
-          '在此之前请用系统代理（规则模式 / 全局代理）。',
-    );
+    final status = await readTunStatusInBackground();
+    if (!mounted) {
+      return;
+    }
+    setState(() => _tun = status);
+  }
+
+  /// 开关 TUN。三层前置条件逐个拦：平台 → 提权 → 驱动，任何一层不满足都只说那一层。
+  Future<void> _tapTun(bool wanted) async {
+    if (_tunBusy) {
+      return;
+    }
+    final current = _tun;
+    if (current == null || !current.supported) {
+      setState(() {
+        _config.tunEnabled = false;
+        _actionError = 'TUN 模式仅在 Windows 上可用';
+      });
+      _saveLocalConfig();
+      return;
+    }
+    if (wanted) {
+      if (current.needsElevation) {
+        setState(() {
+          _config.tunEnabled = false;
+          _actionError = 'TUN 需要管理员权限：先点「以管理员身份重启」';
+        });
+        _saveLocalConfig();
+        return;
+      }
+      if (current.needsDriver) {
+        setState(() {
+          _config.tunEnabled = false;
+          _actionError = current.driverReason.trim().isEmpty
+              ? '缺少 wintun.dll：先点「安装 Wintun 驱动」'
+              : current.driverReason.trim();
+        });
+        _saveLocalConfig();
+        return;
+      }
+      // 引擎必须先跑：TUN 的每条连接都要经过 decide_route + dial。
+      if (_engine?.running != true) {
+        setState(() {
+          _config.tunEnabled = false;
+          _actionError = '请先启动本地代理服务，再打开 TUN';
+        });
+        _saveLocalConfig();
+        return;
+      }
+    }
+    setState(() {
+      _tunBusy = true;
+      _actionError = null;
+    });
+    final reply = wanted ? await startTunInBackground() : await stopTunInBackground();
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _tunBusy = false;
+      // 只有真开成了才记「期望开着」：否则下次进面板会试图恢复一个不存在的会话。
+      _config.tunEnabled = wanted && reply.ok;
+      _actionError = reply.ok
+          ? null
+          : (reply.error.trim().isEmpty ? 'TUN 操作失败' : reply.error.trim());
+    });
+    _saveLocalConfig();
+    await _refreshTunStatus();
+  }
+
+  /// 以管理员身份重启（UAC）。成功后本窗口会退出，所以这里只提示。
+  Future<void> _relaunchElevated() async {
+    if (_tunBusy) {
+      return;
+    }
+    final reply = relaunchProxyElevated();
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _actionError = reply.ok
+          ? '已请求以管理员身份重启：请在 UAC 弹窗里点「是」，随后在新窗口里再打开 TUN'
+          : (reply.error.trim().isEmpty ? '提权失败' : reply.error.trim());
+    });
+  }
+
+  /// 安装 `wintun.dll`（下载 + 校验 + 解包，全在后台 isolate）。
+  /// 装成功后**自动打开 TUN** —— 用户点这一下就是为了用上。
+  Future<void> _installTunDriver() async {
+    if (_tunBusy) {
+      return;
+    }
+    setState(() {
+      _tunBusy = true;
+      _actionError = null;
+    });
+    final reply = await installTunDriverInBackground();
+    if (!mounted) {
+      return;
+    }
+    if (!reply.ok) {
+      setState(() {
+        _tunBusy = false;
+        _actionError = reply.error.trim().isEmpty ? '安装 Wintun 驱动失败' : reply.error.trim();
+      });
+      await _refreshTunStatus();
+      return;
+    }
+    setState(() => _tunBusy = false);
+    await _refreshTunStatus();
+    // 装完驱动、引擎在跑、也已提权 ⇒ 直接接着开 TUN。
+    if (mounted && _engine?.running == true && (_tun?.ready ?? false)) {
+      await _tapTun(true);
+    }
   }
 
   /// 「服务器订阅更新」：引擎运行时不允许热更新（监听已按旧规则建立）。
@@ -696,6 +930,50 @@ class _ProxyPanelState extends State<ProxyPanel> {
     setState(() {
       _importController.text = text;
       _actionError = null;
+    });
+  }
+
+  /// 从**订阅地址**（http / https）拉正文填进导入框。
+  ///
+  /// 以前只能「把订阅正文复制到剪贴板再粘贴」：机场给的是链接，用户得先自己找地方
+  /// 打开、全选、复制。这里直接把链接丢给 Rust 侧去取（系统代理 / UA / 超时 /
+  /// 回环绕行都与规则集拉取同一套），UI 只负责填框。
+  Future<void> _importFromUrl() async {
+    final url = _subscriptionUrlController.text.trim();
+    if (url.isEmpty) {
+      setState(() => _actionError = '先填订阅地址（http:// 或 https://）');
+      return;
+    }
+    if (!url.toLowerCase().startsWith('http://') &&
+        !url.toLowerCase().startsWith('https://')) {
+      setState(() => _actionError = '订阅地址只支持 http:// 或 https://');
+      return;
+    }
+    setState(() {
+      _fetchingSubscription = true;
+      _actionError = null;
+    });
+    // 网络请求最长 20 秒：必须离开 UI isolate（见 `isolate_jobs.dart`）。
+    final reply = await fetchSubscriptionInBackground(url);
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _fetchingSubscription = false;
+      if (reply['ok'] == true) {
+        final text = reply['text'] is String ? reply['text'] as String : '';
+        if (text.trim().isEmpty) {
+          _actionError = '订阅内容是空的';
+        } else {
+          _importController.text = text;
+          _actionError = null;
+        }
+      } else {
+        final error = reply['error'];
+        _actionError = error is String && error.isNotEmpty
+            ? error
+            : '拉取订阅失败';
+      }
     });
   }
 
@@ -808,13 +1086,25 @@ class _ProxyPanelState extends State<ProxyPanel> {
   }
 
   Widget _buildPanel() {
-    return Column(
-      children: [
-        _buildToolbar(),
-        Expanded(child: _buildStage()),
-        _buildLogSplitter(),
-        SizedBox(height: _logHeight, child: _buildLog()),
-      ],
+    // 日志区高度要**按可用高度夹住**（P0-8 UI）：`_logHeight` 是可以拖到 420 的，
+    // 但面板被塞进很矮的窗口（或独立窗被拉到最小）时，420 会把「日志 + 分隔条」
+    // 顶出可视区 —— 上面 `Expanded(_buildStage())` 被压到 0，节点列表整块消失，
+    // 而且用户拖不回来。这里留出「至少 160 给主体」的余量。
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final maxLog = constraints.maxHeight.isFinite
+            ? (constraints.maxHeight - 160).clamp(_logMinHeight, _logMaxHeight)
+            : _logMaxHeight;
+        final height = _logHeight.clamp(_logMinHeight, maxLog);
+        return Column(
+          children: [
+            _buildToolbar(),
+            Expanded(child: _buildStage()),
+            _buildLogSplitter(maxLog),
+            SizedBox(height: height, child: _buildLog()),
+          ],
+        );
+      },
     );
   }
 
@@ -1302,28 +1592,114 @@ class _ProxyPanelState extends State<ProxyPanel> {
     );
   }
 
+  /// TUN 行：开关 + 状态徽标 +（需要时）一行动作按钮。
+  ///
+  /// 三层信息严格分开显示，不合并成一句含糊的话：
+  ///   1. 开关状态 = 会话**实际**是否在接管（`_tun.running`，不是用户的期望值）；
+  ///   2. 徽标 = 未提权 / 缺驱动 / 已接管 / 就绪；
+  ///   3. 动作按钮 = 该修哪一层（提权或装驱动），只显示当前真正需要的那一个。
   Widget _buildTunRow() {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.center,
+    final status = _tun;
+    final running = status?.running ?? false;
+    final toggleOn = running;
+    final canToggle =
+        !_busy &&
+        !_tunBusy &&
+        status != null &&
+        status.supported &&
+        !status.needsElevation &&
+        !status.needsDriver;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
       children: [
-        Text(
-          'TUN',
-          style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Text(
+              'TUN 模式（虚拟网卡全局接管）',
+              style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
+            ),
+            const SizedBox(width: 6),
+            Transform.scale(
+              scale: 0.7,
+              child: Switch(
+                value: toggleOn,
+                onChanged: canToggle && !_tunBusy ? _tapTun : null,
+                activeThumbColor: LunacColors.accent,
+              ),
+            ),
+            const SizedBox(width: 4),
+            _tunBadge(status),
+          ],
         ),
-        const SizedBox(width: 6),
-        Transform.scale(
-          scale: 0.7,
-          child: Switch(
-            value: false,
-            onChanged: _busy ? null : _tapTun,
-            activeThumbColor: LunacColors.accent,
+        if (status != null && status.supported) ...[
+          const SizedBox(height: 2),
+          Text(
+            status.summary,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              color: LunacColors.textMuted,
+              fontSize: 10,
+              height: 1.4,
+            ),
           ),
-        ),
-        Text(
-          '（未实现）',
-          style: TextStyle(color: LunacColors.textMuted, fontSize: 10),
-        ),
+        ],
+        if (status != null && status.supported && (status.needsElevation || status.needsDriver))
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                if (status.needsElevation)
+                  LunacButton(
+                    label: _tunBusy ? '处理中…' : '以管理员身份重启',
+                    tone: LunacButtonTone.secondary,
+                    onPressed: _tunBusy ? null : _relaunchElevated,
+                  )
+                else
+                  LunacButton(
+                    label: _tunBusy ? '安装中…' : '安装 Wintun 驱动',
+                    tone: LunacButtonTone.primary,
+                    onPressed: _tunBusy ? null : _installTunDriver,
+                  ),
+              ],
+            ),
+          ),
       ],
+    );
+  }
+
+  /// TUN 状态徽标：一个短词 + 对应色调，不写「已支持 / 未实现」这类空话。
+  Widget _tunBadge(ProxyTunStatus? status) {
+    late final String label;
+    late final Color color;
+    if (status == null || !status.supported) {
+      label = '不可用';
+      color = LunacColors.textMuted;
+    } else if (status.running) {
+      label = '已接管';
+      color = LunacColors.accent;
+    } else if (status.needsElevation) {
+      label = '需要提权';
+      color = LunacColors.danger;
+    } else if (status.needsDriver) {
+      label = '缺驱动';
+      color = LunacColors.danger;
+    } else {
+      label = '就绪';
+      color = LunacColors.textMuted;
+    }
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: LunacColors.surfaceHover,
+        border: Border.all(color: LunacColors.border),
+        borderRadius: BorderRadius.circular(3),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(color: color, fontSize: 9.5, height: 1.2),
+      ),
     );
   }
 
@@ -1349,13 +1725,37 @@ class _ProxyPanelState extends State<ProxyPanel> {
           _toolTitle('服务器导入', () => setState(() => _tool = _ToolPanel.none)),
           const SizedBox(height: 8),
           Text(
-            '粘贴订阅（整段 base64 / Clash YAML）或分享链接，一行一条。'
+            '粘贴订阅（整段 base64 / Clash YAML）或分享链接，一行一条；'
+            '也可以直接填订阅地址让宿主去拉。'
             '与引擎共用同一个解析器（`parse_link`），不在这里另写一套协议编码。',
             style: TextStyle(
               color: LunacColors.textMuted,
               fontSize: 10.5,
               height: 1.5,
             ),
+          ),
+          const SizedBox(height: 8),
+          // 订阅地址（http / https）→ 由 Rust 侧拉取后填进下面的输入框。
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _subscriptionUrlController,
+                  style: TextStyle(color: LunacColors.text, fontSize: 11),
+                  onSubmitted: _fetchingSubscription
+                      ? null
+                      : (_) => _importFromUrl(),
+                  decoration: _fieldDecoration(
+                    'https://example.com/sub?token=…（订阅地址）',
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              _button(
+                _fetchingSubscription ? '拉取中…' : '拉取订阅',
+                _fetchingSubscription ? null : _importFromUrl,
+              ),
+            ],
           ),
           const SizedBox(height: 8),
           TextField(
@@ -1372,7 +1772,7 @@ class _ProxyPanelState extends State<ProxyPanel> {
             children: [
               _button('从剪贴板导入', _importFromClipboard),
               const SizedBox(width: 8),
-              _button('保存到清单', _saveImport),
+              _button('保存到清单', _saveImport, primary: true),
             ],
           ),
           const SizedBox(height: 14),
@@ -1499,7 +1899,7 @@ class _ProxyPanelState extends State<ProxyPanel> {
           const SizedBox(height: 8),
           Row(
             children: [
-              _button('生成并加入清单', _addCustomServer),
+              _button('生成并加入清单', _addCustomServer, primary: true),
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
@@ -1596,7 +1996,10 @@ class _ProxyPanelState extends State<ProxyPanel> {
           Text(
             '一行一条，Clash 语法：DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR / '
             'IP-CIDR6 / PROCESS-NAME / GEOIP / MATCH（例如 `GEOIP,CN,DIRECT`）。'
-            '这一层排在名单层之后、订阅规则之前；`RULE-SET` 暂不支持，会在启动结果的跳过里写明。',
+            '策略位支持 `DIRECT` / `PROXY` / `REJECT`（`REJECT` 会直接断连，回 0x02）。'
+            '`RULE-SET` 也可以写：命中内联 `rule-providers` 时会就地展开；'
+            '引用不存在的规则集只会在启动结果的跳过里说明原因。'
+            '这一层排在名单层之后、订阅规则之前。',
             style: TextStyle(
               color: LunacColors.textMuted,
               fontSize: 10,
@@ -1635,7 +2038,7 @@ class _ProxyPanelState extends State<ProxyPanel> {
           const SizedBox(height: 10),
           Row(
             children: [
-              _button('保存', _saveSettings),
+              _button('保存', _saveSettings, primary: true),
               const SizedBox(width: 8),
               Text(
                 _running ? '运行中：保存后需重启服务' : '停止状态下保存后立即生效',
@@ -1694,7 +2097,7 @@ class _ProxyPanelState extends State<ProxyPanel> {
       height: 34,
       padding: const EdgeInsets.symmetric(horizontal: 8),
       decoration: BoxDecoration(
-        color: LunacColors.background,
+        color: LunacColors.surface,
         border: Border.all(color: LunacColors.border),
         borderRadius: BorderRadius.circular(6),
       ),
@@ -1731,58 +2134,33 @@ class _ProxyPanelState extends State<ProxyPanel> {
     );
   }
 
-  Widget _button(String label, VoidCallback? onPressed) {
-    return SizedBox(
-      height: 30,
-      child: OutlinedButton(
-        onPressed: _busy ? null : onPressed,
-        style: OutlinedButton.styleFrom(
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          side: BorderSide(color: LunacColors.border),
-          foregroundColor: LunacColors.text,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(6),
-          ),
-        ),
-        child: Text(label, style: const TextStyle(fontSize: 11)),
-      ),
+  /// 行内按钮：统一走 [LunacButton]（6px 硬角 + 1px 发丝描边）。
+  Widget _button(String label, VoidCallback? onPressed, {bool primary = false}) {
+    return LunacButton(
+      label: label,
+      tone: primary ? LunacButtonTone.primary : LunacButtonTone.secondary,
+      onPressed: _busy ? null : onPressed,
     );
   }
 
+  /// 输入框装饰统一取 `lunacInputDecoration`，只覆盖 hint 与字号相关的内距。
   InputDecoration _fieldDecoration(String hint) {
-    return InputDecoration(
-      isDense: true,
-      hintText: hint,
-      hintStyle: TextStyle(color: LunacColors.textMuted, fontSize: 11),
-      filled: true,
-      fillColor: LunacColors.background,
-      contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-      border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(6),
-        borderSide: BorderSide(color: LunacColors.border),
-      ),
-      enabledBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(6),
-        borderSide: BorderSide(color: LunacColors.border),
-      ),
-      focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(6),
-        borderSide: BorderSide(color: LunacColors.accent),
-      ),
-    );
+    return lunacInputDecoration(hintText: hint);
   }
 
   /// 日志区上边界：上下拖拽改高度，松手写回本地存储（v1 同口径）。
-  Widget _buildLogSplitter() {
+  Widget _buildLogSplitter([double maxHeight = _logMaxHeight]) {
     return MouseRegion(
       cursor: SystemMouseCursors.resizeUpDown,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onVerticalDragUpdate: (details) {
           setState(() {
+            // 拖动时用**当前可用高度**夹（与渲染同一个上界），否则在矮窗口里
+            // 拖完仍然会顶出主体。
             _logHeight = (_logHeight - details.delta.dy).clamp(
               _logMinHeight,
-              _logMaxHeight,
+              maxHeight,
             );
           });
         },

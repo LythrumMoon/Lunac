@@ -174,23 +174,29 @@ fn random_in(min: usize, max: usize) -> usize {
 }
 
 /// 服务端下发的方案只作用于「连到该服务器的客户端」的后续会话（上游同口径）。
-fn adopted() -> &'static Mutex<Option<PaddingScheme>> {
-    static ADOPTED: OnceLock<Mutex<Option<PaddingScheme>>> = OnceLock::new();
-    ADOPTED.get_or_init(|| Mutex::new(None))
+///
+/// **按服务器分表**（P0-5）：旧实现是一张全局单槽 —— A 服务器下发 paddingScheme 之后，
+/// 连 B 服务器的会话也会照着 A 的方案分包，B 端按自己的方案校验就直接断连
+/// （表现为「换节点后一个都不通，重启才好」）。
+fn adopted() -> &'static Mutex<HashMap<String, PaddingScheme>> {
+    static ADOPTED: OnceLock<Mutex<HashMap<String, PaddingScheme>>> = OnceLock::new();
+    ADOPTED.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn active_scheme() -> PaddingScheme {
+/// 取某台服务器当前生效的方案；没有就用默认方案。
+fn active_scheme(server: &str) -> PaddingScheme {
     adopted()
         .lock()
         .ok()
-        .and_then(|guard| guard.clone())
+        .and_then(|guard| guard.get(server).cloned())
         .unwrap_or_else(PaddingScheme::default_scheme)
 }
 
-fn adopt_scheme(raw: &[u8]) {
+/// 记下某台服务器下发的方案。
+fn adopt_scheme(server: &str, raw: &[u8]) {
     if let Some(scheme) = PaddingScheme::parse(raw) {
         if let Ok(mut guard) = adopted().lock() {
-            *guard = Some(scheme);
+            guard.insert(server.to_string(), scheme);
         }
     }
 }
@@ -212,7 +218,7 @@ pub fn auth_bytes(password: &str, padding0: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(34 + padding0);
     out.extend_from_slice(&sha256(password.as_bytes()));
     out.extend_from_slice(&(padding0 as u16).to_be_bytes());
-    out.extend(std::iter::repeat(0u8).take(padding0));
+    out.extend(std::iter::repeat_n(0u8, padding0));
     out
 }
 
@@ -299,6 +305,16 @@ impl SessionIo {
     }
 }
 
+/// 单条 stream 未读数据的上限（反压阈值）。
+///
+/// 旧实现是**无界** `VecDeque`：一条 stream 的对端猛推、本端不读，读线程就一直往里堆，
+/// 内存随「对端窗口」无限涨（一条坏隧道能把宿主吃光）。超过上限后 `push` 要等
+/// 消费者把水位降下去，反压经会话读线程传给 TLS/TCP 窗口。
+const STREAM_BUFFER_LIMIT: usize = 2 * 1024 * 1024;
+
+/// 反压时 `push` 的检查粒度：水位不降就小睡一轮再看。
+const BACKPRESSURE_TICK: Duration = Duration::from_millis(2);
+
 /// 一个 stream 的接收侧：服务端 `cmdPSH` 塞进队列，`cmdFIN` 置关闭位。
 struct StreamState {
     data: Mutex<VecDeque<u8>>,
@@ -315,21 +331,61 @@ impl StreamState {
         }
     }
 
-    fn push(&self, data: &[u8]) {
-        if let Ok(mut guard) = self.data.lock() {
-            guard.extend(data.iter().copied());
+    /// 塞入一段下行数据；超过 [`STREAM_BUFFER_LIMIT`] 时等消费者腾地方。
+    ///
+    /// 返回 `false` = stream 已关闭，数据被丢弃（调用方不必再管）。
+    fn push(&self, data: &[u8]) -> bool {
+        let mut guard = match self.data.lock() {
+            Ok(guard) => guard,
+            Err(_) => return false,
+        };
+        let mut written = 0usize;
+        loop {
+            if self.closed.load(Ordering::SeqCst) {
+                return false;
+            }
+            let room = STREAM_BUFFER_LIMIT.saturating_sub(guard.len());
+            if room > 0 {
+                let take = room.min(data.len() - written);
+                guard.extend(data[written..written + take].iter().copied());
+                written += take;
+                if written == data.len() {
+                    // **先落锁再通知**：消费者在 `wait` 前后都在锁内复核队列，通知不会
+                    // 落进「检查完为空、还没进 wait」的缝里（丢唤醒死锁）。
+                    drop(guard);
+                    self.wake.notify_all();
+                    return true;
+                }
+                continue;
+            }
+            // 水位满：等消费者 `pop` 之后的通知（带超时，堵死也不至于永久卡住）。
+            match self.wake.wait_timeout(guard, BACKPRESSURE_TICK) {
+                Ok((next, _)) => guard = next,
+                Err(_) => return false,
+            }
         }
-        self.wake.notify_all();
     }
 
+    /// 标记关闭并唤醒读者。
+    ///
+    /// **必须在锁内置位 + 通知**（P0-5）：`closed` 与 `data` 是同一份状态的两面，读者
+    /// 的判定顺序是「锁 → 队列为空 → 看 closed → wait」。若关闭方不持锁就把
+    /// `closed` 置位并 `notify_all`，通知可能发生在读者「看完 closed（还没置位）→
+    /// 即将 wait」之间，读者睡下去就再没人叫它 —— 典型丢唤醒死锁，表现为「流已经
+    /// 结束但读调用永不返回」。
     fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        if let Ok(guard) = self.data.lock() {
+            drop(guard);
+        }
         self.wake.notify_all();
     }
 }
 
 /// 一条 AnyTLS 会话：一条 TLS 连接上承载多个 stream（上游 `Session` 同语义）。
 struct Session {
+    /// 该会话连的服务器（`host:port` 的 host 部分）：服务端下发 paddingScheme 时按它分表。
+    server: String,
     io: Mutex<SessionIo>,
     streams: Mutex<HashMap<u32, Arc<StreamState>>>,
     next_sid: AtomicU32,
@@ -358,22 +414,29 @@ impl Session {
         let mut io = self
             .io
             .lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "AnyTLS 会话锁中毒"))?;
+            .map_err(|_| io::Error::other("AnyTLS 会话锁中毒"))?;
         io.write_conn(&bytes)
     }
 
     /// 新开一个 stream：SYN + PSH(目标地址) 走**同一次写**；会话的第一包再带上 settings。
     fn open_stream(&self, host: &str, port: u16) -> io::Result<(u32, Arc<StreamState>)> {
-        let sid = self.next_sid.fetch_add(1, Ordering::Relaxed);
+        // sid 是 32 位、写进帧头：**不能回绕到 0**（0 是控制帧保留值），也不会回绕 ——
+        // 但并发下要保证唯一且非零。按 `fetch_update` 跳过 0，上限处从 1 重新绕。
+        let sid = self
+            .next_sid
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(if current >= u32::MAX - 1 { 1 } else { current + 1 })
+            })
+            .unwrap_or(1);
         let state = Arc::new(StreamState::new());
         self.streams
             .lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "AnyTLS stream 表锁中毒"))?
+            .map_err(|_| io::Error::other("AnyTLS stream 表锁中毒"))?
             .insert(sid, Arc::clone(&state));
         let mut io = self
             .io
             .lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "AnyTLS 会话锁中毒"))?;
+            .map_err(|_| io::Error::other("AnyTLS 会话锁中毒"))?;
         let mut bytes = if io.first {
             io.first = false;
             frame(CMD_SETTINGS, 0, io.settings.as_bytes())
@@ -492,7 +555,7 @@ fn dispatch(session: &Arc<Session>, buffer: &mut Vec<u8>) -> bool {
             CMD_HEART_REQUEST => {
                 let _ = session.write_frame(CMD_HEART_RESPONSE, sid, &[]);
             }
-            CMD_UPDATE_PADDING_SCHEME => adopt_scheme(&data),
+            CMD_UPDATE_PADDING_SCHEME => adopt_scheme(&session.server, &data),
             // SYNACK 的错误文本由随后的 FIN / 关闭体现；serverSettings 当前没有可执行项。
             CMD_SYNACK | CMD_SERVER_SETTINGS => {}
             // cmdWaste / cmdSettings / cmdHeartResponse：数据已完整读出并丢弃。
@@ -516,13 +579,15 @@ impl Read for AnytlsStream {
             .state
             .data
             .lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "AnyTLS stream 锁中毒"))?;
+            .map_err(|_| io::Error::other("AnyTLS stream 锁中毒"))?;
         loop {
             if !guard.is_empty() {
                 let count = out.len().min(guard.len());
                 for slot in out.iter_mut().take(count) {
                     *slot = guard.pop_front().expect("len 已核对");
                 }
+                // 水位降下来了：叫醒可能正卡在反压里的 `push`。
+                self.state.wake.notify_all();
                 return Ok(count);
             }
             if self.state.closed.load(Ordering::SeqCst)
@@ -532,14 +597,22 @@ impl Read for AnytlsStream {
             }
             match self.read_timeout.get() {
                 None => {
+                    // **复查必须在锁内**：`close()` 是「持锁置位 + 通知」，所以这里
+                    // 要么看到 closed（不睡），要么在 wait 前释放锁、由 close 的通知
+                    // 叫醒（不丢唤醒）。
+                    if self.state.closed.load(Ordering::SeqCst)
+                        || self.session.closed.load(Ordering::SeqCst)
+                    {
+                        return Ok(0);
+                    }
                     guard = self.state.wake.wait(guard).map_err(|_| {
-                        io::Error::new(io::ErrorKind::Other, "AnyTLS stream 锁中毒")
+                        io::Error::other("AnyTLS stream 锁中毒")
                     })?;
                 }
                 Some(timeout) => {
                     let (next, result) =
                         self.state.wake.wait_timeout(guard, timeout).map_err(|_| {
-                            io::Error::new(io::ErrorKind::Other, "AnyTLS stream 锁中毒")
+                            io::Error::other("AnyTLS stream 锁中毒")
                         })?;
                     guard = next;
                     if result.timed_out()
@@ -576,7 +649,7 @@ impl Write for AnytlsStream {
             .session
             .io
             .lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "AnyTLS 会话锁中毒"))?;
+            .map_err(|_| io::Error::other("AnyTLS 会话锁中毒"))?;
         io.stream.flush()
     }
 }
@@ -591,19 +664,29 @@ impl Stream for AnytlsStream {
 
 impl Drop for AnytlsStream {
     fn drop(&mut self) {
-        if !self.state.closed.swap(true, Ordering::SeqCst) {
+        // 顺序要紧：先把本地状态关掉（锁内置位 + 通知，唤醒可能还在睡的读者），
+        // 再发 FIN、再摘 stream 表 —— 否则「表里已删、读者还在等」的窗口里没人通知。
+        self.state.close();
+        if !self.session.closed.load(Ordering::SeqCst) {
             let _ = self.session.write_frame(CMD_FIN, self.sid, &[]);
         }
-        self.state.wake.notify_all();
         if let Ok(mut map) = self.session.streams.lock() {
             map.remove(&self.sid);
         }
     }
 }
 
-/// 会话池的键：同一台服务器 + 同一份凭据 + 同一套 TLS 参数才可复用。
+/// 会话池的键：同一台服务器 + 同一份凭据 + 同一套 TLS / 传输参数才可复用。
+///
+/// **必须带上 `ca` / `alpn` / `insecure` / `transport`**（P0-5）：漏掉其中任何一个，
+/// 「同一 host:port 但换了 CA / ALPN」的第二条节点就会复用第一条的会话 —— 证书校验与
+/// 协商参数张冠李戴，表现是「切换节点后仍然走旧节点」或握手莫名失败。
 ///
 /// 密码只以 sha256 进键（与认证包同一个哈希，池里不出现明文副本）。
+///
+/// 保留这个「不带 ca/alpn」的入口只为兼容/测试；真正拨号一律走
+/// [`session_key_with`]，否则会漏掉 CA 与 ALPN 的区分。
+#[cfg(test)]
 pub fn session_key(
     server: &str,
     port: u16,
@@ -612,11 +695,38 @@ pub fn session_key(
     insecure: bool,
     password: &str,
 ) -> String {
+    session_key_with(server, port, sni, transport, insecure, password, "", "")
+}
+
+/// `session_key` 的完整版：额外把 `ca` 与 `alpn` 折进键里。
+// 参数都是键的组成维度，拆成 struct 只会把调用点变长，没有收窄语义。
+#[allow(clippy::too_many_arguments)]
+pub fn session_key_with(
+    server: &str,
+    port: u16,
+    sni: &str,
+    transport: &str,
+    insecure: bool,
+    password: &str,
+    ca: &str,
+    alpn: &str,
+) -> String {
     let digest = sha256(password.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    format!("{server}:{port}|{sni}|{transport}|{insecure}|{digest}")
+    // CA 可能是一大段 PEM：只把它的 sha256 前 16 位折进去，键不至于长到没法看。
+    let ca_digest = if ca.is_empty() {
+        String::from("-")
+    } else {
+        sha256(ca.as_bytes())[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    format!(
+        "{server}:{port}|{sni}|{transport}|{insecure}|{digest}|{ca_digest}|{alpn}"
+    )
 }
 
 fn pool() -> &'static Mutex<HashMap<String, Vec<Arc<Session>>>> {
@@ -672,8 +782,12 @@ pub fn close_all_sessions() {
 }
 
 /// 建一条新会话：认证 → 起读线程；`SYN` 留给 `open_stream`。
-fn start_session(mut stream: BoxStream, password: &str) -> Result<Arc<Session>, String> {
-    let scheme = active_scheme();
+fn start_session(
+    server: &str,
+    mut stream: BoxStream,
+    password: &str,
+) -> Result<Arc<Session>, String> {
+    let scheme = active_scheme(server);
     let padding0 = scheme
         .payload_sizes(0)
         .into_iter()
@@ -695,6 +809,7 @@ fn start_session(mut stream: BoxStream, password: &str) -> Result<Arc<Session>, 
         scheme.md5_hex()
     );
     let session = Arc::new(Session {
+        server: server.to_string(),
         io: Mutex::new(SessionIo {
             stream,
             scheme,
@@ -719,6 +834,7 @@ pub fn connect_pooled(
     key: &str,
     open: impl Fn() -> Result<BoxStream, String>,
     password: &str,
+    server: &str,
     host: &str,
     port: u16,
 ) -> Result<BoxStream, String> {
@@ -736,7 +852,7 @@ pub fn connect_pooled(
             Err(_) => drop_session(key, &session),
         }
     }
-    let session = start_session(open()?, password)?;
+    let session = start_session(server, open()?, password)?;
     if let Ok(mut guard) = pool().lock() {
         guard
             .entry(key.to_string())
@@ -847,6 +963,7 @@ mod tests {
                     .map_err(|e| format!("连不上测试服务端：{e}"))
             },
             password,
+            "mock-server",
             host,
             port,
         )
@@ -875,6 +992,11 @@ mod tests {
     /// 两个 stream 共用**一条**会话：只认证一次、只发一次 settings，sid 各自独立。
     #[test]
     fn two_streams_reuse_one_session_and_stay_isolated() {
+        // 会话池是进程级的，`stop_json()` 会把它整个关掉（见 `SESSION_POOL_LOCK`）。
+        super::super::tests::with_session_pool_lock(two_streams_reuse_one_session_body);
+    }
+
+    fn two_streams_reuse_one_session_body() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let key = format!("test-anytls-reuse-{addr}");
@@ -901,8 +1023,10 @@ mod tests {
                     }
                     CMD_PSH => {
                         // 每个 sid 的第一条 PSH 是目标地址 ⇒ 回一条可区分的内容。
-                        if !targets.contains_key(&sid) {
-                            targets.insert(sid, data);
+                        if let std::collections::hash_map::Entry::Vacant(slot) =
+                            targets.entry(sid)
+                        {
+                            slot.insert(data);
                             stream
                                 .write_all(&frame(CMD_PSH, sid, format!("hello-{sid}").as_bytes()))
                                 .unwrap();
@@ -1002,13 +1126,125 @@ mod tests {
 
     #[test]
     fn padding_scheme_from_server_is_adopted_for_later_sessions() {
-        adopt_scheme(b"stop=2\n0=4-4\n1=8-8");
-        let scheme = active_scheme();
+        adopt_scheme("a.example:443", b"stop=2\n0=4-4\n1=8-8");
+        let scheme = active_scheme("a.example:443");
         assert_eq!(scheme.stop(), 2);
         assert_eq!(scheme.payload_sizes(0), vec![PadItem::Size(4)]);
+
+        // **按服务器隔离**（P0-5）：A 服务器下发的方案不能污染 B 服务器。
+        let other = active_scheme("b.example:443");
+        assert_eq!(
+            other.stop(),
+            PaddingScheme::default_scheme().stop(),
+            "B 服务器必须还是默认方案（旧实现是全局单槽，会跟着 A 走）"
+        );
+
         // 复位，避免污染同进程其它用例。
         if let Ok(mut guard) = adopted().lock() {
-            *guard = None;
+            guard.clear();
         }
+    }
+
+    /// P0-5：`close()` 不能丢唤醒 —— 读者在睡眠中被唤醒一次就要返回 EOF。
+    #[test]
+    fn close_wakes_a_sleeping_reader_without_a_lost_signal() {
+        use std::sync::atomic::AtomicBool;
+
+        let state = Arc::new(StreamState::new());
+        let session_closed = Arc::new(AtomicBool::new(false));
+        let reader_state = Arc::clone(&state);
+        let reader_session = Arc::clone(&session_closed);
+        let started = Instant::now();
+        let reader = thread::spawn(move || {
+            let mut out = [0u8; 16];
+            let mut guard = reader_state.data.lock().unwrap();
+            loop {
+                if !guard.is_empty() {
+                    let count = out.len().min(guard.len());
+                    for slot in out.iter_mut().take(count) {
+                        *slot = guard.pop_front().unwrap();
+                    }
+                    return count;
+                }
+                if reader_state.closed.load(Ordering::SeqCst)
+                    || reader_session.load(Ordering::SeqCst)
+                {
+                    return 0usize;
+                }
+                guard = reader_state.wake.wait(guard).unwrap();
+            }
+        });
+        // 给读者一点时间躺进 wait，然后关闭：它必须被叫醒并返回 0。
+        thread::sleep(Duration::from_millis(30));
+        state.close();
+        let read = reader.join().expect("读者线程不能 panic");
+        assert_eq!(read, 0, "关闭后读必须立刻返回 EOF");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "关闭唤醒丢了：读者等了 {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// P0-5：`push` 的队列有上限（反压），不会无界吃内存。
+    #[test]
+    fn stream_buffer_is_capped_for_backpressure() {
+        let state = StreamState::new();
+        // 填满到上限。
+        let chunk = vec![0u8; 64 * 1024];
+        while state.data.lock().unwrap().len() < STREAM_BUFFER_LIMIT {
+            assert!(state.push(&chunk), "未关闭时 push 必须成功");
+        }
+        assert!(state.data.lock().unwrap().len() <= STREAM_BUFFER_LIMIT);
+
+        // 再推一大块：必须阻塞（这里用「消费者一边读一边推」验证最终一致，不真等满）。
+        let pusher_state = Arc::new(state);
+        let consumer = Arc::clone(&pusher_state);
+        let pusher = thread::spawn(move || {
+            let big = vec![1u8; 8 * 64 * 1024];
+            pusher_state.push(&big)
+        });
+        // 消费者读空一半，给 pusher 腾地方。
+        let mut drained = 0usize;
+        let mut buffer = vec![0u8; 128 * 1024];
+        while drained < 9 * 64 * 1024 {
+            let count = {
+                let mut guard = consumer.data.lock().unwrap();
+                let count = buffer.len().min(guard.len());
+                for slot in buffer.iter_mut().take(count) {
+                    *slot = guard.pop_front().unwrap();
+                }
+                count
+            };
+            if count == 0 {
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            drained += count;
+            consumer.wake.notify_all();
+        }
+        assert!(pusher.join().unwrap(), "关闭前 push 必须成功");
+        assert!(
+            consumer.data.lock().unwrap().len() <= STREAM_BUFFER_LIMIT,
+            "队列长度必须始终受上限约束"
+        );
+    }
+
+    /// P0-5：`session_key` 必须区分 CA 与 ALPN。
+    #[test]
+    fn session_key_distinguishes_ca_and_alpn() {
+        let base = session_key("h", 443, "sni", "tcp", false, "pw");
+        assert_eq!(
+            base,
+            session_key_with("h", 443, "sni", "tcp", false, "pw", "", ""),
+            "不带 ca/alpn 时两个入口必须一致"
+        );
+        let with_ca = session_key_with("h", 443, "sni", "tcp", false, "pw", "CA-PEM", "");
+        let with_alpn = session_key_with("h", 443, "sni", "tcp", false, "pw", "", "h2");
+        assert_ne!(base, with_ca, "换 CA 必须是不同的池键");
+        assert_ne!(base, with_alpn, "换 ALPN 必须是不同的池键");
+        assert_ne!(with_ca, with_alpn);
+        // 密码不能以明文出现。
+        assert!(!base.contains("pw"));
     }
 }

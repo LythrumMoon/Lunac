@@ -1,11 +1,11 @@
-// 平台薄层：AI 沙箱盘（预览窗的数据层 + 窗口通道）。
+// 平台薄层：AI 工作区预览（预览窗的数据层 + 窗口通道）。
 //
-// **口径**：这里的「沙箱」= agent 的受控工作目录 `<exe 根>/temp/transStorage`，
-// 边界来自 agent 启动参数（cwd + `--add-dir`），不是 OS 级隔离
-// （见 `docs/sandbox-research.md`）。所以界面上写「沙箱盘 / 受控工作目录」，
-// 并如实显示固定额度与真实用量 —— 不承诺「虚拟机」。
+// **口径**：预览根跟随 `chat_settings` 的工作区选择 —— 选了项目就显示项目（只读），
+// 否则显示 `<exe 根>/sandbox/workspace` 草稿区。真正的写边界在 agent 进程
+// （cwd + `--add-dir` + 工作区锁），不是 OS 级隔离（见 `docs/sandbox-research.md`）。
+// 所以界面上写「工作区 / 沙箱草稿」，不承诺「虚拟机」。
 //
-// 数据在 `rust/src/sandbox.rs`（只读统计 / 清单 / 预览 / 清空）；
+// 数据在 `rust/src/sandbox.rs`（只读统计 / 清单 / 预览 / 草稿区文件操作）；
 // 窗口是复用插件窗口基础设施的一个独立顶层窗（id = `sandbox`，不占「最多两个」的额度）。
 import 'dart:async';
 import 'dart:convert';
@@ -16,15 +16,15 @@ import 'package:flutter/services.dart';
 
 import 'native_bridge.dart';
 
-/// 沙箱盘状态。
+/// 预览根状态。
 class SandboxStatus {
   const SandboxStatus({
     this.path = '',
     this.exists = false,
     this.usedBytes = 0,
-    this.quotaBytes = 0,
     this.fileCount = 0,
     this.dirCount = 0,
+    this.readOnly = false,
     this.truncated = false,
     this.recent = const [],
     this.error = '',
@@ -33,9 +33,11 @@ class SandboxStatus {
   final String path;
   final bool exists;
   final int usedBytes;
-  final int quotaBytes;
   final int fileCount;
   final int dirCount;
+
+  /// `true` = 根是用户选的项目（只读）；`false` = 沙箱草稿区（可写）。
+  final bool readOnly;
 
   /// 统计超过预算（用量是「至少这么多」）。
   final bool truncated;
@@ -44,15 +46,45 @@ class SandboxStatus {
   final List<SandboxRecentItem> recent;
   final String error;
 
-  /// 用量占比（0–1；额度为 0 时返回 0）。
-  double get usageRatio {
-    if (quotaBytes <= 0) {
-      return 0;
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) {
+      return true;
     }
-    return (usedBytes / quotaBytes).clamp(0.0, 1.0).toDouble();
+    if (other is! SandboxStatus) {
+      return false;
+    }
+    if (path != other.path ||
+        exists != other.exists ||
+        usedBytes != other.usedBytes ||
+        fileCount != other.fileCount ||
+        dirCount != other.dirCount ||
+        readOnly != other.readOnly ||
+        truncated != other.truncated ||
+        error != other.error ||
+        recent.length != other.recent.length) {
+      return false;
+    }
+    for (var i = 0; i < recent.length; i++) {
+      if (recent[i] != other.recent[i]) {
+        return false;
+      }
+    }
+    return true;
   }
 
-  bool get overQuota => quotaBytes > 0 && usedBytes > quotaBytes;
+  @override
+  int get hashCode => Object.hash(
+    path,
+    exists,
+    usedBytes,
+    fileCount,
+    dirCount,
+    readOnly,
+    truncated,
+    error,
+    Object.hashAll(recent),
+  );
 
   static SandboxStatus fromJson(Map<String, dynamic> json) {
     int number(String key) {
@@ -64,9 +96,9 @@ class SandboxStatus {
       path: json['path'] is String ? json['path'] as String : '',
       exists: json['exists'] == true,
       usedBytes: number('usedBytes'),
-      quotaBytes: number('quotaBytes'),
       fileCount: number('fileCount'),
       dirCount: number('dirCount'),
+      readOnly: json['readOnly'] == true,
       truncated: json['truncated'] == true,
       recent: [
         for (final item in (json['recent'] as List? ?? const []))
@@ -90,6 +122,17 @@ class SandboxRecentItem {
   final String name;
   final int size;
   final int modifiedMs;
+
+  @override
+  bool operator ==(Object other) =>
+      other is SandboxRecentItem &&
+      path == other.path &&
+      name == other.name &&
+      size == other.size &&
+      modifiedMs == other.modifiedMs;
+
+  @override
+  int get hashCode => Object.hash(path, name, size, modifiedMs);
 
   static SandboxRecentItem? fromJson(Map<String, dynamic> json) {
     final path = json['path'];
@@ -131,25 +174,61 @@ class SandboxEntry {
     if (path is! String || path.isEmpty) {
       return null;
     }
-    final value = json['modifiedMs'];
+    // 兼容单层清单的 snake_case 字段（`is_dir` / `modified_ms`）。
+    final value = json['modifiedMs'] ?? json['modified_ms'];
     final size = json['size'];
     return SandboxEntry(
       path: path,
       name: json['name'] is String ? json['name'] as String : path,
-      isDir: json['isDir'] == true,
+      isDir: json['isDir'] == true || json['is_dir'] == true,
       size: size is num ? size.toInt() : 0,
       modifiedMs: value is num ? value.toInt() : 0,
     );
   }
 }
 
-/// 沙箱盘清单。
+/// 单层懒加载清单（预览树逐级展开用）。
+class SandboxDirListing {
+  const SandboxDirListing({
+    this.ok = false,
+    this.path = '',
+    this.rel = '',
+    this.readOnly = false,
+    this.entries = const [],
+    this.error = '',
+  });
+
+  final bool ok;
+  final String path;
+
+  /// 请求的相对路径（空串 = 根），始终用 `/` 分隔。
+  final String rel;
+  final bool readOnly;
+  final List<SandboxEntry> entries;
+  final String error;
+
+  static SandboxDirListing fromJson(Map<String, dynamic> json) {
+    return SandboxDirListing(
+      ok: json['ok'] == true,
+      path: json['path'] is String ? json['path'] as String : '',
+      rel: json['rel'] is String ? json['rel'] as String : '',
+      readOnly: json['readOnly'] == true || json['read_only'] == true,
+      entries: [
+        for (final item in (json['entries'] as List? ?? const []))
+          if (item is Map<String, dynamic>) ?SandboxEntry.fromJson(item),
+      ],
+      error: json['error'] is String ? json['error'] as String : '',
+    );
+  }
+}
+
+/// 预览根清单。
 class SandboxListing {
   const SandboxListing({
     this.path = '',
     this.entries = const [],
     this.usedBytes = 0,
-    this.quotaBytes = 0,
+    this.readOnly = false,
     this.truncated = false,
     this.error = '',
   });
@@ -157,7 +236,9 @@ class SandboxListing {
   final String path;
   final List<SandboxEntry> entries;
   final int usedBytes;
-  final int quotaBytes;
+
+  /// `true` = 根是用户选的项目（只读）；`false` = 沙箱草稿区（可写）。
+  final bool readOnly;
   final bool truncated;
   final String error;
 
@@ -174,7 +255,7 @@ class SandboxListing {
           if (item is Map<String, dynamic>) ?SandboxEntry.fromJson(item),
       ],
       usedBytes: number('usedBytes'),
-      quotaBytes: number('quotaBytes'),
+      readOnly: json['readOnly'] == true,
       truncated: json['truncated'] == true,
       error: json['error'] is String ? json['error'] as String : '',
     );
@@ -241,8 +322,6 @@ typedef _StringC = Pointer<Utf8> Function();
 typedef _StringDart = Pointer<Utf8> Function();
 typedef _TextStringC = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _TextStringDart = Pointer<Utf8> Function(Pointer<Utf8>);
-typedef _QuotaC = Pointer<Utf8> Function(Uint64);
-typedef _QuotaDart = Pointer<Utf8> Function(int);
 typedef _FreeC = Void Function(Pointer<Utf8>);
 typedef _FreeDart = void Function(Pointer<Utf8>);
 
@@ -270,13 +349,21 @@ SandboxListing? readSandboxListing() {
   return json == null ? null : SandboxListing.fromJson(json);
 }
 
+/// 只列一个目录的直接子项（空串 = 预览根；不递归、没有 2000 条上限）。
+///
+/// 预览树逐级展开用它：点开一层才取一层。桥接缺失返回 null。
+SandboxDirListing? listSandboxDir(String rel) {
+  final json = _decode(_call1('lunac_sandbox_list_dir', rel));
+  return json == null ? null : SandboxDirListing.fromJson(json);
+}
+
 /// 只读预览一个文件（相对路径）；桥接缺失返回 null。
 SandboxFile? readSandboxFile(String relativePath) {
   final json = _decode(_call1('lunac_sandbox_read', relativePath));
   return json == null ? null : SandboxFile.fromJson(json);
 }
 
-/// 清空沙箱盘（调用方负责二次确认）。
+/// 清空沙箱草稿区（调用方负责二次确认；项目根会返回 ok=false）。
 SandboxClearResult clearSandbox() {
   final json = _decode(_call0('lunac_sandbox_clear'));
   if (json == null) {
@@ -293,52 +380,6 @@ SandboxClearResult clearSandbox() {
     failed: number('failed'),
     error: json['error'] is String ? json['error'] as String : '',
   );
-}
-
-/// 设置固定额度的结果。
-class SandboxQuotaResult {
-  const SandboxQuotaResult({
-    this.ok = false,
-    this.quotaBytes = 0,
-    this.error = '',
-  });
-
-  final bool ok;
-
-  /// 夹取后真正落盘的额度（失败时是当前生效值）。
-  final int quotaBytes;
-  final String error;
-}
-
-/// 设置沙箱盘的固定额度（Rust 侧夹取到 64 MiB–8 GiB）。
-SandboxQuotaResult setSandboxQuota(int bytes) {
-  final library = openLunacNative().library;
-  if (library == null) {
-    return const SandboxQuotaResult(error: '不可用（rust 桥接未加载）');
-  }
-  Pointer<Utf8>? raw;
-  try {
-    raw = library.lookupFunction<_QuotaC, _QuotaDart>(
-      'lunac_sandbox_set_quota',
-    )(bytes);
-    if (raw == nullptr) {
-      return const SandboxQuotaResult(error: '设置额度没有返回结果');
-    }
-    final json = _decode(raw.toDartString());
-    if (json == null) {
-      return const SandboxQuotaResult(error: '设置额度的返回不是合法 JSON');
-    }
-    final quota = json['quotaBytes'];
-    return SandboxQuotaResult(
-      ok: json['ok'] == true,
-      quotaBytes: quota is num ? quota.toInt() : 0,
-      error: json['error'] is String ? json['error'] as String : '',
-    );
-  } catch (_) {
-    return const SandboxQuotaResult(error: '设置额度失败');
-  } finally {
-    _free(library, raw);
-  }
 }
 
 // ── 预览窗标签队列（AI 工具 → 聊天面板 → 预览窗）─────────────────
@@ -606,6 +647,206 @@ List<String> diffWorkspaceFingerprints(
   }
   out.sort();
   return out;
+}
+
+// ── 多会话终端（CMD-070A）────────────────────────────────────────
+//
+// 与 `platform/terminal.dart` 的旧接口并存：那边固定操作 `default` 会话；
+// 这里给预览区 / 多标签 UI 提供带 `id` 的会话级入口（Rust 侧最多 8 个）。
+
+/// 起一个终端会话的结果。
+class TerminalSessionStart {
+  const TerminalSessionStart({
+    this.ok = false,
+    this.id = 'default',
+    this.pid = 0,
+    this.cwd = '',
+    this.mode = '',
+    this.shell = 'powershell',
+    this.warning = '',
+    this.error = '',
+  });
+
+  final bool ok;
+  final String id;
+  final int pid;
+  final String cwd;
+
+  /// `conpty`（真伪终端）/ `pipes`（管道降级档）。
+  final String mode;
+
+  /// 启动的 shell（`powershell` / `cmd`，CMD-072）。
+  final String shell;
+
+  /// 降级原因（空 = 没降级）。
+  final String warning;
+  final String error;
+
+  bool get isPipe => mode == 'pipes';
+
+  static TerminalSessionStart fromRaw(String? text) {
+    if (text == null || text.isEmpty) {
+      return const TerminalSessionStart(error: '当前环境没有原生桥，终端不可用');
+    }
+    try {
+      final value = jsonDecode(text);
+      if (value is! Map<String, dynamic>) {
+        return const TerminalSessionStart(error: '终端的返回不是合法 JSON');
+      }
+      String textOf(String key) =>
+          value[key] is String ? value[key] as String : '';
+      final pid = value['pid'];
+      final shell = textOf('shell');
+      return TerminalSessionStart(
+        ok: value['ok'] == true,
+        id: textOf('id').isEmpty ? 'default' : textOf('id'),
+        pid: pid is num ? pid.toInt() : 0,
+        cwd: textOf('cwd'),
+        mode: textOf('mode'),
+        shell: shell.isEmpty ? 'powershell' : shell,
+        warning: textOf('warning'),
+        error: textOf('error'),
+      );
+    } catch (_) {
+      return const TerminalSessionStart(error: '启动终端失败');
+    }
+  }
+}
+
+/// 一次会话轮询拿到的输出。
+class TerminalSessionChunk {
+  const TerminalSessionChunk({
+    this.ok = false,
+    this.id = 'default',
+    this.data = '',
+    this.alive = false,
+    this.mode = '',
+    this.error = '',
+  });
+
+  final bool ok;
+  final String id;
+  final String data;
+  final bool alive;
+  final String mode;
+  final String error;
+
+  static TerminalSessionChunk fromJson(Map<String, dynamic> json) {
+    final id = json['id'];
+    return TerminalSessionChunk(
+      ok: json['ok'] == true,
+      id: id is String && id.isNotEmpty ? id : 'default',
+      data: json['data'] is String ? json['data'] as String : '',
+      alive: json['alive'] == true,
+      mode: json['mode'] is String ? json['mode'] as String : '',
+      error: json['error'] is String ? json['error'] as String : '',
+    );
+  }
+}
+
+/// 一个终端会话的摘要（`listTerminalSessions` 用）。
+class TerminalSessionInfo {
+  const TerminalSessionInfo({
+    this.id = 'default',
+    this.pid = 0,
+    this.cwd = '',
+    this.alive = false,
+    this.mode = '',
+    this.shell = 'powershell',
+  });
+
+  final String id;
+  final int pid;
+  final String cwd;
+  final bool alive;
+  final String mode;
+
+  /// 这个会话用的 shell（`powershell` / `cmd`，CMD-072）。
+  final String shell;
+
+  static TerminalSessionInfo fromJson(Map<String, dynamic> json) {
+    final pid = json['pid'];
+    final shell = json['shell'];
+    return TerminalSessionInfo(
+      id: json['id'] is String ? json['id'] as String : 'default',
+      pid: pid is num ? pid.toInt() : 0,
+      cwd: json['cwd'] is String ? json['cwd'] as String : '',
+      alive: json['alive'] == true,
+      mode: json['mode'] is String ? json['mode'] as String : '',
+      shell: shell is String && shell.isNotEmpty ? shell : 'powershell',
+    );
+  }
+}
+
+/// 起一个终端会话（同号会话已在运行会被干净替换）。
+///
+/// [shell] 只接受 `powershell` / `cmd`（大小写不敏感，其余回落 `powershell`）。
+TerminalSessionStart startTerminal({
+  String id = 'default',
+  String? cwd,
+  int cols = 120,
+  int rows = 30,
+  String shell = 'powershell',
+}) => TerminalSessionStart.fromRaw(
+  _call1(
+    'lunac_term_start',
+    jsonEncode({
+      'id': id,
+      'cwd': ?cwd,
+      'cols': cols,
+      'rows': rows,
+      'shell': shell,
+    }),
+  ),
+);
+
+/// 往指定会话写入按键 / 整行命令。
+bool writeTerminal(String data, {String id = 'default'}) => _okOf(
+  _call1('lunac_term_write', jsonEncode({'id': id, 'data': data})),
+);
+
+/// 改指定会话的终端尺寸（管道模式是空操作）。
+void resizeTerminal({
+  required int cols,
+  required int rows,
+  String id = 'default',
+}) {
+  _call1(
+    'lunac_term_resize',
+    jsonEncode({'id': id, 'cols': cols, 'rows': rows}),
+  );
+}
+
+/// 取走指定会话待显示的输出（排空）。
+TerminalSessionChunk readTerminal({String id = 'default'}) {
+  final json = _decode(_call1('lunac_term_read_session', id));
+  if (json == null) {
+    return const TerminalSessionChunk(error: '当前环境没有原生桥，终端不可用');
+  }
+  return TerminalSessionChunk.fromJson(json);
+}
+
+/// 关掉指定会话；返回是否成功。
+bool stopTerminal({String id = 'default'}) {
+  final json = _decode(_call1('lunac_term_stop_session', id));
+  return json != null && json['ok'] == true;
+}
+
+/// 列出全部终端会话（按 id 排序）。
+List<TerminalSessionInfo> listTerminalSessions() {
+  final json = _decode(_call0('lunac_term_list'));
+  if (json == null) {
+    return const [];
+  }
+  return [
+    for (final item in (json['sessions'] as List? ?? const []))
+      if (item is Map<String, dynamic>) TerminalSessionInfo.fromJson(item),
+  ];
+}
+
+bool _okOf(String? text) {
+  final json = _decode(text);
+  return json != null && json['ok'] == true;
 }
 
 String? _call0(String symbol) {

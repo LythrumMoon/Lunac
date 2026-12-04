@@ -1,7 +1,69 @@
-// core-agent/src/log.rs
+// 日志宏：写 stderr / stdout **但忽略失败**。
+//
+// 为什么不让 `elog!` 直接写：父进程（宿主 / 终端）关掉管道后，标准库的 print
+// 宏会 panic（实测 `failed printing to stderr: 管道正在被关闭 (os error 232)`，
+// 见 `agent-2026-11-20.log`）。日志写不出去不该让 agent 线程崩掉。
+#[macro_export]
+macro_rules! elog {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
+/// stdout 版本（MCP / `--print` 的协议输出）：同样忽略「管道已关闭」。
+#[macro_export]
+macro_rules! olog {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
+#[cfg(test)]
+mod print_macro_guard {
+    #[test]
+    fn production_code_does_not_use_panicking_print_macros() {
+        // 父进程关掉 stderr / stdout 管道后，`eprintln!` / `println!` 会 panic
+        // （实测 `failed printing to stderr: 管道正在被关闭 (os error 232)`）。
+        // 统一走 `elog!` / `olog!`（忽略写失败）。
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let bad_eprint = concat!("eprintln", "!(");
+                let bad_print = concat!("println", "!(");
+                for (index, line) in text.lines().enumerate() {
+                    let trimmed = line.trim_start();
+                    if trimmed.starts_with("//") {
+                        continue;
+                    }
+                    if trimmed.contains(bad_eprint) || trimmed.contains(bad_print) {
+                        offenders.push(format!("{}:{}", path.display(), index + 1));
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "请改用 elog! / olog!（写失败不 panic）：{offenders:?}"
+        );
+    }
+}
+
 // 极简落盘日志（零第三方依赖）。
 //
-// 为什么需要它：release 版是 GUI 子系统、没有控制台，`eprintln!` 全部丢失；
+// 为什么需要它：release 版是 GUI 子系统、没有控制台，`elog!` 全部丢失；
 // 宿主 src-tauri 只把 stderr 转发给前端，也不落盘 —— 一旦线上出问题（例如
 // 某个工具报错），事后没有任何东西可查。本模块把关键事件写到文件里。
 //
@@ -136,7 +198,7 @@ pub fn init(prefix: &str) {
     if let Err(e) = fs::create_dir_all(&dir) {
         // 打不开就彻底关掉，避免每行都尝试一次并刷屏
         MIN_LEVEL.store(0, Ordering::Relaxed);
-        eprintln!("[log] cannot create {}: {e}", dir.display());
+        elog!("[log] cannot create {}: {e}", dir.display());
         return;
     }
     purge_old(&dir);
@@ -204,7 +266,7 @@ fn ensure_open(dir: &Path) {
         Ok(f) => *guard = Some((date, f)),
         Err(e) => {
             MIN_LEVEL.store(0, Ordering::Relaxed);
-            eprintln!("[log] open {} failed: {e}", path.display());
+            elog!("[log] open {} failed: {e}", path.display());
         }
     }
 }
@@ -325,20 +387,36 @@ pub fn hash64(s: &str) -> u64 {
 
 /// 敏感键名：命中后其「值」整体打码。判据是键名后（可含空格）紧跟取值符
 /// （`:` / `=` / 引号），这样 `"max_tokens":8192` 里的 `token` 不会被误伤。
-const SECRET_KEYS: [&str; 9] = [
+///
+/// CMD-028 P1-27 补了四类**真实会带凭据出门**的键名：
+///   · `access_token` / `refresh_token` / `id_token` —— OAuth 三条都在 `mcp-tokens.json` 里，
+///     而我们恰恰会在授权失败时把响应体打进日志，`token` 单独一条匹配不到
+///     `access_token`（下划线不是取值符，`match_secret_key` 要求键后紧跟取值符）；
+///   · `client_secret`（同上，`secret` 也匹配不到）；
+///   · `code_verifier`（PKCE 的另一半，泄露即可兑换授权码）；
+///   · `x-api-key` / `api-key` 已在表里。
+const SECRET_KEYS: [&str; 16] = [
     "api_key",
     "apikey",
     "api-key",
+    "x-api-key",
     "search_key",
     "token",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "client_secret",
+    "code_verifier",
     "authorization",
     "password",
     "passwd",
     "secret",
+    "cookie",
 ];
 
 /// 打日志前抹掉明显的凭据。日志常被用户贴出来求助，密钥不能跟着出门。
-/// 覆盖三类：`sk-` 前缀的裸 key、`Bearer <token>`、`"api_key":"<value>"` 这类键值对。
+/// 覆盖四类：`sk-` 前缀的裸 key、`Bearer <token>`、`"api_key":"<value>"` 这类键值对，
+/// 以及 `?access_token=…` 这种**查询串形态**（URL 里的凭据同样不能进日志）。
 pub fn mask_secrets(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
@@ -388,7 +466,19 @@ pub fn mask_secrets(s: &str) -> String {
 }
 
 /// 从 `i` 起是否命中某个敏感键名（大小写不敏感），且其后紧跟取值符。
+/// 从 `i` 起是否命中某个敏感键名（大小写不敏感），且其后紧跟取值符。
+///
+/// 外加一条 CMD-028 P1-27：**键名前必须是边界**（串首 / 非标识符字符）。
+/// 否则 `my_token` / `not_a_secret` 这类名字会在 `token` / `secret` 那两位上命中，
+/// 把一整段正常文本抹成 `***` —— 脱敏过度会让日志失去求助价值，而这条规则的目的
+/// 是「密钥不能出门」，不是「把日志写成星号」。
 fn match_secret_key(chars: &[char], i: usize) -> Option<usize> {
+    // 边界：右邻不能是标识符字符（字母 / 数字 / 下划线）
+    let left_ok = i == 0
+        || !matches!(chars[i - 1], c if c.is_alphanumeric() || c == '_');
+    if !left_ok {
+        return None;
+    }
     for key in SECRET_KEYS {
         let klen = key.chars().count();
         if i + klen > chars.len() {
@@ -563,10 +653,12 @@ pub fn dump_api(
         return;
     }
     let path = dir.join("api-dump.jsonl");
+    // 一行 JSON + 换行**一次写完**（CMD-046）：两个 `write_all` 会让并发进程
+    // 把半行插中间，`api-dump.jsonl` 就出现解析不了的行。
+    let line_with_newline = format!("{line}\n");
     match OpenOptions::new().create(true).append(true).open(&path) {
         Ok(mut f) => {
-            let _ = f.write_all(line.as_bytes());
-            let _ = f.write_all(b"\n");
+            let _ = f.write_all(line_with_newline.as_bytes());
             let _ = f.flush();
         }
         Err(e) => warn(format!("API 转储写入失败（{}）：{e}", path.display())),

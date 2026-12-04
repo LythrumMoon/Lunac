@@ -220,7 +220,7 @@ mod tests {
     fn different_sizes_are_rejected_instead_of_scaled() {
         let a = temp_png("size-a.png", &::image::RgbaImage::from_pixel(4, 4, Rgba([1, 2, 3, 4])));
         let b = temp_png("size-b.png", &::image::RgbaImage::from_pixel(4, 5, Rgba([1, 2, 3, 4])));
-        let err = diff_at(&a, &b, 0).err().expect("尺寸不同必须报错");
+        let err = diff_at(&a, &b, 0).expect_err("尺寸不同必须报错");
         assert!(err.contains("4x4"), "{err}");
         assert!(err.contains("4x5"), "{err}");
         assert!(err.contains("never scales"), "{err}");
@@ -233,8 +233,7 @@ mod tests {
         let input = json!({"golden": "a.png"});
         assert!(require_path(&input, "actual").unwrap_err().contains("actual"));
         let missing = decode(Path::new("definitely-missing-lunac-image.png"))
-            .err()
-            .expect("不存在的文件必须报错");
+            .expect_err("不存在的文件必须报错");
         assert!(missing.contains("definitely-missing"), "{missing}");
     }
 }

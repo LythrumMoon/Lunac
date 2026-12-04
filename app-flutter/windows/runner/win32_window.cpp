@@ -176,12 +176,23 @@ LRESULT CALLBACK Win32Window::WndProc(HWND const window,
                                       LPARAM const lparam) noexcept {
   if (message == WM_NCCREATE) {
     auto window_struct = reinterpret_cast<CREATESTRUCT*>(lparam);
-    SetWindowLongPtr(window, GWLP_USERDATA,
-                     reinterpret_cast<LONG_PTR>(window_struct->lpCreateParams));
-
-    auto that = static_cast<Win32Window*>(window_struct->lpCreateParams);
-    EnableFullDpiSupportIfAvailable(window);
-    that->window_handle_ = window;
+    // A failed CreateWindow still sends WM_NCCREATE, and lpCreateParams may be
+    // null: never dereference it blindly.
+    if (window_struct != nullptr && window_struct->lpCreateParams != nullptr) {
+      SetWindowLongPtr(window, GWLP_USERDATA,
+                       reinterpret_cast<LONG_PTR>(window_struct->lpCreateParams));
+      auto that = static_cast<Win32Window*>(window_struct->lpCreateParams);
+      EnableFullDpiSupportIfAvailable(window);
+      that->window_handle_ = window;
+    }
+  } else if (message == WM_NCDESTROY) {
+    // The HWND is going away: drop the back-pointer so no later message (or a
+    // recycled handle) can dispatch into a half-destroyed object.
+    Win32Window* that = GetThisFromHandle(window);
+    ::SetWindowLongPtr(window, GWLP_USERDATA, 0);
+    if (that != nullptr) {
+      return that->MessageHandler(window, message, wparam, lparam);
+    }
   } else if (Win32Window* that = GetThisFromHandle(window)) {
     return that->MessageHandler(window, message, wparam, lparam);
   }
@@ -215,7 +226,9 @@ Win32Window::MessageHandler(HWND hwnd,
     }
     case WM_SIZE: {
       RECT rect = GetClientArea();
-      if (child_content_ != nullptr) {
+      // Pooled plugin windows keep a stale HWND around: never hand a destroyed
+      // handle to MoveWindow (that is an immediate invalid-window crash).
+      if (child_content_ != nullptr && ::IsWindow(child_content_) != FALSE) {
         // Size and position the child window.
         MoveWindow(child_content_, rect.left, rect.top, rect.right - rect.left,
                    rect.bottom - rect.top, TRUE);
@@ -224,7 +237,10 @@ Win32Window::MessageHandler(HWND hwnd,
     }
 
     case WM_ACTIVATE:
-      if (child_content_ != nullptr) {
+      // WA_INACTIVE means the window is losing activation: focusing the child
+      // there would steal focus back from the window that just took over.
+      if (LOWORD(wparam) != WA_INACTIVE && child_content_ != nullptr &&
+          ::IsWindow(child_content_) != FALSE) {
         SetFocus(child_content_);
       }
       return 0;
@@ -234,10 +250,17 @@ Win32Window::MessageHandler(HWND hwnd,
       return 0;
   }
 
-  return DefWindowProc(window_handle_, message, wparam, lparam);
+  return DefWindowProc(hwnd, message, wparam, lparam);
 }
 
 void Win32Window::Destroy() {
+  // DestroyWindow() dispatches WM_DESTROY synchronously, and that handler calls
+  // Destroy() again. Guard instead of relying on `window_handle_ == nullptr`
+  // (the message handler nulls it *before* re-entering).
+  if (destroying_) {
+    return;
+  }
+  destroying_ = true;
   OnDestroy();
 
   if (window_handle_) {
@@ -247,6 +270,7 @@ void Win32Window::Destroy() {
   if (g_active_window_count == 0) {
     WindowClassRegistrar::GetInstance()->UnregisterWindowClass();
   }
+  destroying_ = false;
 }
 
 Win32Window* Win32Window::GetThisFromHandle(HWND const window) noexcept {
@@ -271,7 +295,7 @@ RECT Win32Window::GetClientArea() {
   return frame;
 }
 
-HWND Win32Window::GetHandle() {
+HWND Win32Window::GetHandle() const {
   return window_handle_;
 }
 

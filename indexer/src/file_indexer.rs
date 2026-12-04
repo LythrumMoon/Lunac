@@ -34,10 +34,36 @@ const STALE_AFTER: Duration = Duration::from_secs(24 * 3600);
 const MAX_RESULTS: usize = 200;
 /// 模糊（子序列）/ 拼音兜底的查询长度上限：更长的查询靠模糊命中只会是噪声。
 const FUZZY_MAX_QUERY_LEN: usize = 12;
-/// 拼音兜底**每次搜索最多转换多少个文件名**。`pinyin` crate 的转换要分配字符串，
-/// 而索引上限是 30 万条 —— 不封顶的话每次击键都会在工作线程里白烧几十毫秒。
-/// 封顶后 `zjl` 这类拼音查询仍能命中（名字里带汉字的条目在索引里本来就占少数）。
+/// 拼音兜底**每次搜索最多转换多少个含汉字的文件名**。`pinyin` crate 的转换要分配
+/// 字符串，而索引上限是 30 万条 —— 不封顶的话每次击键都会在工作线程里白烧几十毫秒。
+///
+/// **只对「名字里真有汉字」的条目计数**（P1-19）：之前是不管有没有汉字都减一，
+/// 于是 3 万条英文文件名就能把预算吃干，中文文件名一条也搜不到。
 const PINYIN_SCAN_CAP: usize = 30_000;
+
+/// Windows 的 `FILE_ATTRIBUTE_REPARSE_POINT`：junction / 符号链接 / 云占位文件都带它。
+/// NTFS junction 会让目录遍历绕回父目录，把 30 万条预算凭空吃光。
+#[cfg(target_os = "windows")]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// 这份元数据是不是「重解析点」（junction / symlink / 云占位）—— 一律不进、不入索引。
+///
+/// 传 `fs::Metadata` 而不是 `DirEntry`：`DirEntry::metadata()` **不跟随**链接，
+/// 一次 stat 就能既判类型又判属性位，不必为每个目录项再探一次盘。
+///
+/// Windows 上必须看属性位而不能只看 `is_symlink()` —— NTFS junction（`mklink /J`，
+/// 以及 `C:\Documents and Settings` 这类系统挂载点）不是符号链接，`is_symlink()` 是 false，
+/// 但带 `FILE_ATTRIBUTE_REPARSE_POINT`。跟随它就会绕成环，把 30 万条预算白白吃光。
+#[cfg(target_os = "windows")]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
 
 /// 跳过的目录名（全部小写比较）。这些都是「扫了没用却极贵」的重目录。
 const SKIP_DIRS: &[&str] = &[
@@ -198,11 +224,9 @@ fn state() -> &'static RwLock<IndexState> {
     })
 }
 
-/// 缓存文件：<exe 根>\temp\file-index-cache.json（与 app-index-cache.json 同目录）。
+/// 缓存文件：<exe 根>\cache\index\file-index-cache.json（与 app-index-cache.json 同目录）。
 pub fn cache_path() -> PathBuf {
-    crate::storage::lunac_root_dir()
-        .join("temp")
-        .join("file-index-cache.json")
+    crate::storage::index_cache_dir().join("file-index-cache.json")
 }
 
 // ── 启动与刷新 ───────────────────────────────────────────────────
@@ -297,7 +321,12 @@ fn scan_and_save() {
             let dir_key = dir.to_string_lossy().to_string();
             for entry in rd.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
+                // `symlink_metadata`：**不跟随**链接判类型。junction / symlink 直接丢弃 ——
+                // 进去要么绕成环（同一个目录被反复遍历），要么被跟随到系统盘把预算吃光。
                 let Ok(meta) = entry.metadata() else { continue };
+                if is_reparse_point(&meta) {
+                    continue;
+                }
                 let is_dir = meta.is_dir();
                 if is_dir {
                     if depth < MAX_DEPTH && !skip_dir(&name) && !name.starts_with('.') {
@@ -349,13 +378,8 @@ fn scan_and_save() {
         dirs: dir_table,
         files,
     };
-    match serde_json::to_string(&payload) {
-        Ok(text) => {
-            if let Err(e) = write_atomic(&cache_path(), &text) {
-                crate::log::warn(format!("文件索引写盘失败: {e}"));
-            }
-        }
-        Err(e) => crate::log::warn(format!("文件索引序列化失败: {e}")),
+    if let Err(e) = write_json_atomic(&cache_path(), &payload) {
+        crate::log::warn(format!("文件索引写盘失败: {e}"));
     }
     // 落盘之后再把结果搬进内存（不 clone 整份索引 —— 几十万条 clone 一次是几十 MB）
     if let Ok(mut st) = state().write() {
@@ -386,13 +410,24 @@ fn scan_and_save() {
     ));
 }
 
-/// 原子写：先写临时文件再 rename，避免半个 JSON 被下次启动读进去。
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+/// 原子写：先流式写到临时文件（`BufWriter` + `serde_json::to_writer`）再 rename，
+/// 避免半个 JSON 被下次启动读进去。
+///
+/// 为什么不再 `to_string` 再 `fs::write`（P1-19）：30 万条索引序列化出来是几十 MB，
+/// `to_string` 先在整个 String 里摊一遍、`fs::write` 再拷一遍，峰值内存翻倍且全是
+/// 大块拷贝。流式写只多一个 8 KiB 的写缓冲，边序列化边落盘。
+fn write_json_atomic<T: Serialize>(path: &Path, payload: &T) -> std::io::Result<()> {
+    use std::io::Write;
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, text)?;
+    {
+        let file = fs::File::create(&tmp)?;
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+        serde_json::to_writer(&mut writer, payload).map_err(std::io::Error::other)?;
+        writer.flush()?;
+    }
     fs::rename(&tmp, path)
 }
 
@@ -563,18 +598,29 @@ fn score_subsequence(name: &str, q: &str) -> Option<i32> {
     Some(200 - (gaps as i32).min(80) - (total.min(80) as i32) / 4)
 }
 
-/// 拼音兜底打分：名字里有汉字时，用全拼 / 首字母各试一遍。
+/// 拼音兜底打分（**调用方已确认名字里有汉字**）：用全拼 / 首字母各试一遍。
 /// 分数落在 300 一档（低于「包含」的 500）：拼音是「猜用户想打什么」，不是直接匹配。
 ///
 /// **首字母整体比全拼低一档**（340 / 300）：「weixin」命中「微信截图」比「wx」命中更确定，
 /// 而 `wx` 这类两字母首字母几乎能匹配一大片中文名，不给它降档就会把全拼命中盖掉。
 ///
-/// 只对含汉字的条目生效（`has_chinese` 先判一次），所以纯英文文件名零开销。
+/// 只看整串命中时返回分数；整串不中但模糊命中时返回 `Some(260)`。
+/// 无汉字 ⇒ `None`（判据由调用方给，避免同一条目重复判一次 `has_chinese`）。
+#[allow(dead_code)] // 保留给「已知含汉字」的调用方；`rank` 走 `score_pinyin_cached`。
 fn score_pinyin(name: &str, q: &str) -> Option<i32> {
     if !crate::app_indexer::has_chinese(name) {
         return None;
     }
-    let tokens = crate::app_indexer::generate_pinyin_tokens(name);
+    score_pinyin_cached(name, q)
+}
+
+/// 同 [`score_pinyin`]，但**不重复判 `has_chinese`**，且拼音 token 只算一次（P1-19）。
+///
+/// 旧实现在兜底循环里对每个含汉字的候选跑三遍：`has_chinese` + `tokens()`（整串比较）
+/// 之后 `fuzzy_match()` 内部又调一次 `tokens()`（旧口径兜底）再自己切一遍音节。
+/// 现在一次 `tokens()` 出全拼 / 首字母，模糊那层复用同一份音节。
+fn score_pinyin_cached(name: &str, q: &str) -> Option<i32> {
+    let tokens = crate::pinyin::tokens(name);
     let mut best: Option<i32> = None;
     for (idx, t) in tokens.iter().enumerate() {
         // tokens[0] = 全拼，tokens[1]（若存在）= 首字母
@@ -590,11 +636,15 @@ fn score_pinyin(name: &str, q: &str) -> Option<i32> {
         };
         best = Some(best.map_or(s, |b: i32| b.max(s)));
     }
+    if best.is_some() {
+        return best;
+    }
     // 模糊拼音（逐音节前缀 / 跳音节）：确定度低于整串命中，再降一档。
-    if best.is_none() && crate::pinyin::fuzzy_match(name, q) {
+    // 整串没命中时才走，音节切分只在这一条路径上做一次。
+    if crate::pinyin::fuzzy_match_syllables(name, q) {
         return Some(260);
     }
-    best
+    None
 }
 
 /// 在给定集合上排序取前 N（纯函数，单测用）。`dirs` 提供目录表以拼回完整路径。
@@ -638,6 +688,7 @@ fn rank(
             && q_all.len() >= 2
             && q_all.len() <= FUZZY_MAX_QUERY_LEN
             && q_all.chars().all(|c| c.is_ascii_alphanumeric());
+        // 剩余拼音预算（只对真含汉字的条目扣，见 `PINYIN_SCAN_CAP`）。
         let mut pinyin_budget = PINYIN_SCAN_CAP;
         for (i, e) in entries.iter().enumerate() {
             if seen.contains(&i) {
@@ -669,9 +720,16 @@ fn rank(
                     None
                 }
             };
-            if score.is_none() && allow_pinyin && pinyin_budget > 0 {
+            // 预算**只对含汉字的条目扣**（P1-19）：旧实现在这里无条件 `-= 1`，
+            // 于是前 3 万条英文文件名就把预算花光，汉字文件名（数量本来就少）
+            // 一条都没机会转换 —— 拼音搜索在 30 万条索引上等于失效。
+            if score.is_none()
+                && allow_pinyin
+                && pinyin_budget > 0
+                && crate::app_indexer::has_chinese(&e.name)
+            {
                 pinyin_budget -= 1;
-                score = score_pinyin(&e.name, q_all);
+                score = score_pinyin_cached(&e.name, q_all);
             }
             if let Some(s) = score {
                 seen.insert(i);
@@ -680,29 +738,96 @@ fn rank(
         }
     }
 
-    // 同分时新修改的排前面（空查询=「最近文件」，就靠 modified 排序）
-    hits.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| entries[b.1].modified.cmp(&entries[a.1].modified))
-    });
-    hits.into_iter()
-        .take(limit)
-        .map(|(_, i)| {
-            let e = &entries[i];
-            let dir = dirs.get(e.dir as usize).map(String::as_str).unwrap_or("");
-            FileHit {
-                name: e.name.clone(),
-                path: join_path(dir, &e.name),
-                kind: e.kind.as_str().to_string(),
-                ext: if e.kind == Kind::Folder {
-                    String::new()
-                } else {
-                    extension_of(&e.name)
-                },
-                modified: e.modified,
+    top_k_hits(dirs, entries, hits, limit)
+}
+
+/// 从候选里挑出前 `limit` 条（P1-19）。
+///
+/// 旧实现是整表 `sort_by`：命中可能上万条（单字母查询），却只返回 200 条 ——
+/// `O(N log N)` 白排。这里换成大小为 `limit` 的**小顶堆**（堆顶 = 当前第 K 好的），
+/// 只保留「分数更高 / 同分更新」的条目，复杂度 `O(N log K)`。
+///
+/// 「同分时更新的排前面」必须和旧的 `sort_by` 完全一致（`score` 降序 →
+/// `modified` 降序），所以比较逻辑写在 [`Ranked`] 的 `Ord` 里，只有一份。
+fn top_k_hits(
+    dirs: &[String],
+    entries: &[FileEntry],
+    hits: Vec<(i32, usize)>,
+    limit: usize,
+) -> Vec<FileHit> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    // 小顶堆：堆顶是「当前保留集合里最差」的那条，新条目比它好就替换。
+    let mut heap: std::collections::BinaryHeap<Ranked> = std::collections::BinaryHeap::new();
+    for (score, index) in hits {
+        let item = Ranked {
+            score,
+            modified: entries[index].modified,
+            index,
+        };
+        if heap.len() < limit {
+            heap.push(item);
+        } else if let Some(worst) = heap.peek() {
+            // `Ord` 定义成「越差的越大」，所以堆顶是最差的那条；更小 = 更好。
+            if item < *worst {
+                heap.pop();
+                heap.push(item);
             }
-        })
+        }
+    }
+    // 堆里是无序的，最后只对这 `limit` 条排一次序（`Ord` 已经是「最好在前」）。
+    let mut kept: Vec<Ranked> = heap.into_vec();
+    kept.sort_unstable();
+    kept.into_iter()
+        .map(|item| build_hit(dirs, entries, item.index))
         .collect()
+}
+
+/// 排序键：分数降序 → 修改时间降序 → 原始下标升序（稳定排序的等价物）。
+///
+/// **`Ord` 的方向是「越好的越小」**：这样 `BinaryHeap`（最大堆）的堆顶就是
+/// 「当前保留集合里最差」的那条，容量满时拿它和新条目比，逻辑与
+/// 「全量排序后取前 K」完全等价，且 `sort_unstable()` 出来的顺序就是最终顺序。
+#[derive(PartialEq, Eq)]
+struct Ranked {
+    score: i32,
+    modified: u64,
+    index: usize,
+}
+
+impl Ord for Ranked {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // 分数低的算「大」（差）；同分时旧的算「大」；再同分时下标大的算「大」。
+        other
+            .score
+            .cmp(&self.score)
+            .then_with(|| other.modified.cmp(&self.modified))
+            .then_with(|| self.index.cmp(&other.index))
+    }
+}
+
+impl PartialOrd for Ranked {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// 单条命中 → 前端结构（路径与扩展名在这里才拼 / 推）。
+fn build_hit(dirs: &[String], entries: &[FileEntry], index: usize) -> FileHit {
+    let e = &entries[index];
+    let dir = dirs.get(e.dir as usize).map(String::as_str).unwrap_or("");
+    FileHit {
+        name: e.name.clone(),
+        path: join_path(dir, &e.name),
+        kind: e.kind.as_str().to_string(),
+        ext: if e.kind == Kind::Folder {
+            String::new()
+        } else {
+            extension_of(&e.name)
+        },
+        modified: e.modified,
+    }
 }
 
 fn join_path(dir: &str, name: &str) -> String {
@@ -968,6 +1093,111 @@ mod tests {
         let entries = vec![hit("微信截图.png", Kind::Image, 3)];
         assert_eq!(rank_names(&entries, "weixin", None), vec!["微信截图.png"]);
         assert_eq!(rank_names(&entries, "wx", None), vec!["微信截图.png"]);
+    }
+
+    /// P1-19 回归：**3 万条以上的纯 ASCII 条目**之后，汉字文件名仍要能被拼音搜到。
+    /// 旧实现无条件 `pinyin_budget -= 1`，前 3 万条英文名就把预算吃光 → 这条会失败。
+    #[test]
+    fn chinese_filename_is_found_after_thirty_thousand_ascii_entries() {
+        let mut entries: Vec<(String, FileEntry)> = (0..PINYIN_SCAN_CAP + 5_000)
+            .map(|i| hit(&format!("ascii-report-{i}.txt"), Kind::Document, 1))
+            .collect();
+        // 汉字条目排在**最后**：预算若被英文条目扣光，它就永远轮不到转换。
+        entries.push(hit("微信截图.png", Kind::Image, 2));
+        let dirs = vec![r"C:\a".to_string()];
+        let files: Vec<FileEntry> = entries.iter().map(|(_, e)| e.clone()).collect();
+
+        let hits = rank(&dirs, &files, "weixin", None, 10);
+        assert_eq!(hits.len(), 1, "拼音命中必须还在：{hits:?}");
+        assert_eq!(hits[0].name, "微信截图.png");
+        assert_eq!(hits[0].path, r"C:\a\微信截图.png");
+
+        // 首字母同样要命中（同一条目，预算已只对含汉字的条目扣）
+        let initials = rank(&dirs, &files, "wx", None, 10);
+        assert!(
+            initials.iter().any(|h| h.name == "微信截图.png"),
+            "首字母拼音也必须命中"
+        );
+    }
+
+    /// P1-19：Top-K 选出的顺序必须与「全量排序再截断」一致（含同分按 modified 倒序）。
+    #[test]
+    fn top_k_matches_a_full_sort_and_truncate() {
+        let entries: Vec<(String, FileEntry)> = (0..500)
+            .map(|i| hit(&format!("report-{i}.txt"), Kind::Document, (i % 7) as u64))
+            .collect();
+        let dirs = vec![r"C:\a".to_string()];
+        let files: Vec<FileEntry> = entries.iter().map(|(_, e)| e.clone()).collect();
+
+        for limit in [1usize, 3, 10, 200] {
+            // 参照实现：与旧 `rank` 完全相同的全量排序。
+            let raw = "report";
+            let tokens: Vec<&str> = raw.split_whitespace().collect();
+            let mut reference: Vec<(i32, usize)> = files
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| score_name(&e.name, &tokens).map(|s| (s, i)))
+                .collect();
+            reference.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| files[b.1].modified.cmp(&files[a.1].modified))
+            });
+            let expected: Vec<String> = reference
+                .into_iter()
+                .take(limit)
+                .map(|(_, i)| files[i].name.clone())
+                .collect();
+
+            let got: Vec<String> = rank(&dirs, &files, raw, None, limit)
+                .into_iter()
+                .map(|h| h.name)
+                .collect();
+            assert_eq!(got, expected, "limit={limit} 的 Top-K 与全量排序不一致");
+        }
+    }
+
+    /// 重解析点判定：普通目录 / 文件不算；`file_type()` 层面能认出符号链接。
+    #[test]
+    fn reparse_point_helper_flags_only_links() {
+        let base = std::env::temp_dir().join(format!("lunac-reparse-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("plain")).unwrap();
+        fs::write(base.join("plain").join("a.txt"), b"x").unwrap();
+
+        for entry in fs::read_dir(base.join("plain")).unwrap().flatten() {
+            let meta = entry.metadata().unwrap();
+            assert!(
+                !is_reparse_point(&meta),
+                "普通文件被误判成重解析点：{:?}",
+                entry.file_name()
+            );
+        }
+        // 普通的子目录同样不是重解析点。
+        let plain_meta = fs::metadata(base.join("plain")).unwrap();
+        assert!(!is_reparse_point(&plain_meta), "普通目录不是重解析点");
+
+        // 建一个目录符号链接（Windows 上要开发者模式 / 管理员，建不出来就跳过）。
+        let link = base.join("link");
+        let created = {
+            #[cfg(target_os = "windows")]
+            {
+                std::os::windows::fs::symlink_dir(base.join("plain"), &link).is_ok()
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                std::os::unix::fs::symlink(base.join("plain"), &link).is_ok()
+            }
+        };
+        if created {
+            let entry = fs::read_dir(&base)
+                .unwrap()
+                .flatten()
+                .find(|e| e.file_name().to_string_lossy() == "link")
+                .expect("刚建的链接必须在目录里");
+            let meta = entry.metadata().expect("DirEntry::metadata 不跟随链接");
+            assert!(is_reparse_point(&meta), "符号链接必须被判成重解析点");
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 
     /// 真机扫盘烟测（默认 `#[ignore]`，只在手动验索引时跑）：

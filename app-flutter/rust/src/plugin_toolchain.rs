@@ -17,7 +17,8 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -36,9 +37,14 @@ const MAX_OUTPUT_BYTES: usize = 8 * 1024;
 /// 下载超时（单次请求）。
 const DOWNLOAD_TIMEOUT_SEC: u64 = 900;
 /// 进程级复用的 HTTP 客户端（与 `skills_admin` / `translate` 同范式）。
+///
+/// Bug 6：**`redirect::Policy::none()`** —— 默认策略会跟随重定向，一个 https 地址可以
+/// 302 到 `http://127.0.0.1/` 或内网地址，从而绕过 `validate_public_https_url`。
+/// 下载本身也不需要重定向（作者直接给最终地址）；不跟随就不会被引到别处。
 static HTTP_CLIENT: LazyLock<Result<reqwest::blocking::Client, String>> = LazyLock::new(|| {
     reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(DOWNLOAD_TIMEOUT_SEC))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| {
             eprintln!("[lunac-toolchain] 初始化 HTTP 客户端失败: {e}");
@@ -46,14 +52,45 @@ static HTTP_CLIENT: LazyLock<Result<reqwest::blocking::Client, String>> = LazyLo
         })
 });
 
+/// Bug 13：正在下载的工具链（`profile.id`）。Stop 时置位，`download_to` 每块检查。
+static CANCEL_DOWNLOAD: LazyLock<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 注册一个下载取消开关（重复注册同一 id 会替换旧的）。
+fn register_download(profile_id: &str) -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut map) = CANCEL_DOWNLOAD.lock() {
+        map.insert(profile_id.to_string(), flag.clone());
+    }
+    flag
+}
+
+fn unregister_download(profile_id: &str) {
+    if let Ok(mut map) = CANCEL_DOWNLOAD.lock() {
+        map.remove(profile_id);
+    }
+}
+
+/// 请求取消该插件正在进行的工具链下载。
+fn cancel_downloads_of(plugin: &str) {
+    if let Ok(map) = CANCEL_DOWNLOAD.lock() {
+        for (key, flag) in map.iter() {
+            if key == plugin || key.starts_with(&format!("{plugin}\u{1}")) {
+                flag.store(true, AtomicOrdering::Relaxed);
+            }
+        }
+    }
+}
+
 /// 正在跑的构建（同一插件同时只允许一个）。
 ///
 /// 存 `child_job::Job` 就够了：它的 `Drop` 会 `CloseHandle` ⇒ `KILL_ON_JOB_CLOSE`
 /// 把整棵进程树收掉 ——「停止」= 删掉这个槽位。
 struct BuildSlot {
     /// 不读取，靠 `Drop` 关闭 Job Object 来回收整棵构建进程树。
+    /// `Arc` 与 `run_build` 共用同一份 job（Stop = 删槽位 ⇒ 最后一个引用落地 ⇒ 进程树被收）。
     #[allow(dead_code)]
-    job: crate::child_job::Job,
+    job: std::sync::Arc<crate::child_job::Job>,
 }
 
 static RUNNING: LazyLock<Mutex<HashMap<String, BuildSlot>>> =
@@ -67,7 +104,7 @@ fn now_ms() -> i64 {
 }
 
 fn ledger_path(root: &Path) -> PathBuf {
-    root.join("config").join("plugin-toolchain.json")
+    crate::paths::plugins_config_dir(root).join("toolchain.json")
 }
 
 /// 读账本；文件不存在 = 空账本（首次授权），**读坏 / 版本不符 ⇒ Err**（不静默清空）。
@@ -171,9 +208,73 @@ fn installed(source: &PluginSource, profile: &ToolchainProfile) -> bool {
     let Ok(marker) = serde_json::from_str::<Value>(&text) else {
         return false;
     };
-    let same = marker.get("sha256").and_then(Value::as_str) == Some(profile.sha256.trim());
+    // Bug 17：sha256 比较必须「大小写不敏感 + 去空白」—— 清单里写大写十六进制是合法的，
+    // 旧比较让这种插件永远显示「未安装」，点一次装一次。
+    let want = profile.sha256.trim();
+    let same = marker
+        .get("sha256")
+        .and_then(Value::as_str)
+        .map(|got| got.trim().eq_ignore_ascii_case(want))
+        .unwrap_or(false);
     let dest = source.dir.join(profile.dest.trim());
     same && dest.exists()
+}
+
+fn remove_path(path: &Path) -> std::io::Result<()> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if metadata.file_type().is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+/// Replace a previously installed file/directory without losing the old copy
+/// if the final rename fails (for example, a Windows executable is still open).
+fn replace_path(staged: &Path, dest: &Path, backup: &Path) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("建不了 {}：{e}", parent.display()))?;
+    }
+    if std::fs::symlink_metadata(backup).is_ok() {
+        return Err(format!(
+            "发现未清理的工具链备份 {}；为避免覆盖可恢复数据，已停止替换",
+            backup.display()
+        ));
+    }
+
+    let had_old = std::fs::symlink_metadata(dest).is_ok();
+    if had_old {
+        std::fs::rename(dest, backup)
+            .map_err(|e| format!("备份旧工具链 {} 失败：{e}", dest.display()))?;
+    }
+    if let Err(error) = std::fs::rename(staged, dest) {
+        let restore = if had_old {
+            std::fs::rename(backup, dest)
+                .map_err(|e| format!("；恢复旧工具链也失败：{e}"))
+                .err()
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        return Err(format!(
+            "移动工具链到 {} 失败：{error}{restore}",
+            dest.display()
+        ));
+    }
+    if had_old {
+        if let Err(error) = remove_path(backup) {
+            eprintln!(
+                "[lunac-toolchain] 新工具链已安装，但旧备份 {} 清理失败：{error}",
+                backup.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 fn dev_granted(source: &PluginSource, ledger: &Value) -> bool {
@@ -191,6 +292,11 @@ fn is_running(plugin: &str) -> bool {
         .lock()
         .map(|map| map.contains_key(plugin))
         .unwrap_or(false)
+}
+
+/// `build.command` 是不是「包内相对路径」（而不是白名单裸命令）。
+fn is_bare_relative(command: &str) -> bool {
+    command.contains('/') || command.contains('\\') || command.starts_with('.')
 }
 
 // ── 对外入口（JSON 进 / JSON 出，FFI 直连）────────────────────────
@@ -296,10 +402,16 @@ pub fn revoke_json(root: &Path, request: &Value) -> String {
         .get("deleteToolchain")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let source = match load_plugin(root, plugin) {
-        Ok(value) => value,
-        Err(reason) => return action_error(reason),
+    // Bug 17：撤销授权**必须能在插件目录 / 清单坏掉时也生效** —— 旧代码先 `load_plugin`
+    // 再改账本，于是「插件删了、授权还在」成了删不掉的孤儿（安全上更糟）。
+    // 这里先按 id 直接摘账本，能读到清单就再多做「删 .toolchain」这一步。
+    let key = match load_plugin(root, plugin) {
+        Ok(source) => source.manifest.id.clone(),
+        Err(_) => plugin.trim().to_string(),
     };
+    if key.is_empty() {
+        return action_error("缺少插件 id".to_string());
+    }
     let mut ledger = match read_ledger(root) {
         Ok(value) => value,
         Err(reason) => return action_error(reason),
@@ -307,16 +419,17 @@ pub fn revoke_json(root: &Path, request: &Value) -> String {
     let removed = ledger
         .get_mut("grants")
         .and_then(Value::as_object_mut)
-        .and_then(|grants| grants.remove(&source.manifest.id))
+        .and_then(|grants| grants.remove(&key))
         .is_some();
     if let Err(reason) = write_ledger(root, &ledger) {
         return action_error(reason);
     }
-    // 撤销必须**立刻**停掉在跑的构建（README 的硬要求）。
-    let stopped = stop_running(&source.manifest.id);
+    // 撤销必须**立刻**停掉在跑的构建与下载（README 的硬要求）。
+    cancel_downloads_of(&key);
+    let stopped = stop_running(&key);
     let mut deleted = false;
     if delete_toolchain {
-        let dir = toolchain_root(&source);
+        let dir = source_dir_of(root, &key).join(".toolchain");
         if dir.exists() {
             match std::fs::remove_dir_all(&dir) {
                 Ok(()) => deleted = true,
@@ -334,19 +447,25 @@ pub fn revoke_json(root: &Path, request: &Value) -> String {
         }
     }
     audit(&format!(
-        "toolchain: revoke {}{}{}",
-        source.manifest.id,
+        "toolchain: revoke {key}{}{}",
         if stopped { "（已停构建）" } else { "" },
         if deleted { "（已删 .toolchain）" } else { "" }
     ));
     json!({
         "ok": true,
+        "plugin": key,
         "removed": removed,
         "stopped": stopped,
         "deleted": deleted,
         "error": "",
     })
     .to_string()
+}
+
+/// 按 id 找插件目录（找不到就返回一个不可能存在的位置，供「删 .toolchain」判空）。
+fn source_dir_of(root: &Path, plugin: &str) -> PathBuf {
+    plugin_market::resolve_plugin_dir(&plugin_market::plugins_dir(root), plugin)
+        .unwrap_or_else(|| plugin_market::plugins_dir(root).join(plugin))
 }
 
 /// `{ plugin }` → 下载并安装全部工具链（需已授权；同步，前端用 `Isolate.run`）。
@@ -413,7 +532,40 @@ fn install_one(
     std::fs::create_dir_all(&root)
         .map_err(|e| format!("建不了 {}：{e}", root.display()))?;
     let temp = root.join(format!(".download-{}.tmp", profile.id));
-    let bytes = download_to(client, profile.url.trim(), &temp)?;
+    // 第 2 节：走 candidate_urls（主地址 → 作者镜像 → 自动 GitHub 国内直连回退）。
+    // 工具链是**可执行代码**，走任何镜像都必须有 sha256（清单校验已强制非空）。
+    let prefixes = plugin_market::github_prefixes(&plugin_market::exe_root_of(&source.dir));
+    let urls = plugin_market::candidate_urls(&profile.url, &profile.mirrors, &prefixes);
+    if urls.is_empty() {
+        return Err("没有可用的 https 下载地址".to_string());
+    }
+    let cancel_key = format!("{}\u{1}{}", source.manifest.id, profile.id);
+    let flag = register_download(&cancel_key);
+    let mut bytes = 0u64;
+    let mut last = String::from("下载失败");
+    for url in &urls {
+        plugin_market::require_sha_for_mirror(&profile.url, url, &profile.sha256)
+            .inspect_err(|_| {
+                unregister_download(&cancel_key);
+            })?;
+        match download_to(client, url, &temp, &flag) {
+            Ok(n) => {
+                bytes = n;
+                if url != profile.url.trim() {
+                    eprintln!("[lunac-toolchain] 工具链经镜像下载成功：{url}");
+                }
+                break;
+            }
+            Err(e) => {
+                last = format!("{url}：{e}");
+                bytes = 0;
+            }
+        }
+    }
+    unregister_download(&cancel_key);
+    if bytes == 0 {
+        return Err(format!("工具链下载全部失败（{}）：{last}", urls.len()));
+    }
     let actual = file_sha256(&temp)?;
     let want = profile.sha256.trim().to_ascii_lowercase();
     if actual != want {
@@ -425,35 +577,40 @@ fn install_one(
         ));
     }
     let dest = source.dir.join(profile.dest.trim());
+    let backup = root.join(format!(
+        ".backup-{}-{}-{}",
+        profile.id,
+        std::process::id(),
+        now_ms()
+    ));
     if profile.kind.trim() == "archive" {
         let staging = root.join(format!(".staging-{}", profile.id));
         if staging.exists() {
             let _ = std::fs::remove_dir_all(&staging);
         }
         let file = std::fs::File::open(&temp).map_err(|e| format!("读不了下载文件：{e}"))?;
-        plugin_market::extract_zip(std::io::BufReader::new(file), &staging, MAX_DOWNLOAD_BYTES)
-            .map_err(|e| format!("解压失败：{e}"))?;
+        if let Err(error) =
+            plugin_market::extract_zip(
+                std::io::BufReader::new(file),
+                &staging,
+                MAX_DOWNLOAD_BYTES,
+                plugin_market::MAX_DEP_EXTRACT_ENTRIES,
+            )
+        {
+            let _ = std::fs::remove_dir_all(&staging);
+            let _ = std::fs::remove_file(&temp);
+            return Err(format!("解压失败：{error}"));
+        }
         let _ = std::fs::remove_file(&temp);
-        if dest.exists() {
-            std::fs::remove_dir_all(&dest)
-                .map_err(|e| format!("替换旧工具链失败（{}）：{e}", dest.display()))?;
+        if let Err(error) = replace_path(&staging, &dest, &backup) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error);
         }
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("建不了 {}：{e}", parent.display()))?;
-        }
-        std::fs::rename(&staging, &dest)
-            .map_err(|e| format!("移动工具链到 {} 失败：{e}", dest.display()))?;
     } else {
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("建不了 {}：{e}", parent.display()))?;
+        if let Err(error) = replace_path(&temp, &dest, &backup) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(error);
         }
-        if dest.exists() {
-            let _ = std::fs::remove_file(&dest);
-        }
-        std::fs::rename(&temp, &dest)
-            .map_err(|e| format!("移动工具链到 {} 失败：{e}", dest.display()))?;
     }
     let marker = json!({
         "id": profile.id,
@@ -470,7 +627,12 @@ fn install_one(
 }
 
 /// 流式下载到 `path`，边写边卡上限（不等下完再判大小）。
-fn download_to(client: &reqwest::blocking::Client, url: &str, path: &Path) -> Result<u64, String> {
+fn download_to(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<u64, String> {
     plugin_market::validate_public_https_url(url)?;
     let mut response = client.get(url).send().map_err(|e| {
         eprintln!("[lunac-toolchain] 下载失败 {url}: {e}");
@@ -491,6 +653,12 @@ fn download_to(client: &reqwest::blocking::Client, url: &str, path: &Path) -> Re
     let mut chunk = [0u8; 64 * 1024];
     use std::io::Write;
     loop {
+        // Bug 13：每读一块看一次取消标志 —— 点「停止」能真的中断正在下载的工具链。
+        if cancel.load(AtomicOrdering::Relaxed) {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err("已取消下载".to_string());
+        }
         let read = response
             .read(&mut chunk)
             .map_err(|e| format!("下载中断：{e}"))?;
@@ -566,10 +734,14 @@ pub fn build_json(root: &Path, request: &Value) -> String {
     let Some(job) = crate::child_job::Job::create(crate::child_job::JobLimits::default()) else {
         return build_error("建不了进程组（Job Object）：构建已取消".to_string());
     };
+    // Bug 2：把**这个** build 自己的 job 传给 run_build —— 子进程必须落进槽位里那个
+    // job，否则「停止」只是删了个没人用的句柄，进程树照跑（旧代码丢给全局 job 了）。
+    // 槽位与 run_build 各持一份 `Arc`：表锁在构建开始时就能放开。
+    let job = std::sync::Arc::new(job);
     if let Ok(mut map) = RUNNING.lock() {
-        map.insert(id.clone(), BuildSlot { job });
+        map.insert(id.clone(), BuildSlot { job: job.clone() });
     }
-    let outcome = run_build(&source, &dev, &build, &program);
+    let outcome = run_build(&source, &dev, &build, &program, Some(&job));
     let stopped = !is_running(&id);
     if let Ok(mut map) = RUNNING.lock() {
         map.remove(&id);
@@ -620,7 +792,9 @@ pub fn stop_json(request: &Value) -> String {
     json!({ "ok": true, "stopped": stopped, "error": "" }).to_string()
 }
 
-fn stop_running(plugin: &str) -> bool {
+/// 停掉在跑的构建（整棵进程树）**并取消正在进行的下载**（供卸载 / 停用 / 撤销直接调用）。
+pub fn stop_running(plugin: &str) -> bool {
+    cancel_downloads_of(plugin);
     let slot = RUNNING.lock().ok().and_then(|mut map| map.remove(plugin));
     if let Some(slot) = slot {
         drop(slot);
@@ -700,6 +874,7 @@ fn run_build(
     dev: &DevSpec,
     build: &BuildSpec,
     program: &Path,
+    job: Option<&std::sync::Arc<crate::child_job::Job>>,
 ) -> Result<RunOutcome, String> {
     let cwd = if build.cwd.trim().is_empty() {
         source.dir.clone()
@@ -711,6 +886,9 @@ fn run_build(
     };
     // PATH 只放已装工具链的 binDir（README：不回落系统 PATH）。
     let path_env = build_path(source, dev);
+    // Bug 17 后半：没有任何工具链装好、且 `build.command` 是**裸命令**时，必须把继承来的
+    // PATH 清掉 —— 否则「不回落系统 PATH」只是口号，`node` 会从用户环境里被找到。
+    let strip_path = path_env.is_empty() && !is_bare_relative(build.command.trim());
     let is_script = matches!(
         program
             .extension()
@@ -743,6 +921,9 @@ fn run_build(
         .stderr(Stdio::piped());
     if !path_env.is_empty() {
         command.env("PATH", path_env);
+    } else if strip_path {
+        // 明显不走系统 PATH：子进程内 PATH 为空（Windows 上仍能起绝对路径程序）。
+        command.env_remove("PATH").env("PATH", "");
     }
     #[cfg(target_os = "windows")]
     {
@@ -754,7 +935,11 @@ fn run_build(
     let mut child = command
         .spawn()
         .map_err(|e| format!("起不了 {}：{e}", program.display()))?;
-    crate::child_job::assign(&child);
+    // Bug 2：优先落进**这次构建自己的** job（Stop 关掉它 = 收掉整棵进程树）。
+    match job {
+        Some(job) if job.assign(&child) => {}
+        _ => crate::child_job::assign(&child),
+    }
     let out_reader = child.stdout.take().map(spawn_reader);
     let err_reader = child.stderr.take().map(spawn_reader);
     let mut timed_out = false;
@@ -892,10 +1077,30 @@ mod tests {
     }
 
     fn write_plugin(root: &Path, id: &str, dev: &str) {
-        let dir = root.join("Modules").join(id);
+        let dir = crate::paths::plugins_dir(root).join(id);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("lunac-plugin.json"), manifest_text(id, dev)).unwrap();
         std::fs::write(dir.join("index.js"), "export default {}").unwrap();
+    }
+
+    #[test]
+    fn failed_toolchain_replace_restores_the_previous_install() {
+        let root = temp_root("replace-rollback");
+        let dest = root.join(".toolchain").join("node");
+        let backup = root.join(".toolchain").join(".backup-node");
+        let missing_stage = root.join(".toolchain").join(".staging-node");
+        std::fs::create_dir_all(&dest).expect("old install dir");
+        std::fs::write(dest.join("node.exe"), b"old version").expect("old executable");
+
+        let error = replace_path(&missing_stage, &dest, &backup)
+            .expect_err("missing staged directory must fail");
+        assert!(error.contains("移动工具链"), "{error}");
+        assert_eq!(
+            std::fs::read(dest.join("node.exe")).expect("old install remains"),
+            b"old version"
+        );
+        assert!(!backup.exists(), "successful rollback restores the old path");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -963,7 +1168,7 @@ mod tests {
         assert_eq!(status(&root, "tool-demo")["granted"], true);
 
         // 只改描述：指纹不变。
-        let dir = root.join("Modules").join("tool-demo");
+        let dir = crate::paths::plugins_dir(&root).join("tool-demo");
         let text = manifest_text("tool-demo", &dev()).replace("\"name\":\"tool-demo\"", "\"name\":\"改名\"");
         std::fs::write(dir.join("lunac-plugin.json"), text).unwrap();
         assert_eq!(status(&root, "tool-demo")["granted"], true, "改描述不该废授权");
@@ -1053,7 +1258,8 @@ mod tests {
         let profile = dev_of(&source).toolchains[0].clone();
         assert!(!installed(&source, &profile));
 
-        std::fs::create_dir_all(root.join("Modules/tool-demo/.toolchain/node")).unwrap();
+        std::fs::create_dir_all(crate::paths::plugins_dir(&root).join("tool-demo/.toolchain/node"))
+            .unwrap();
         std::fs::write(
             marker_path(&source, "node"),
             json!({ "sha256": profile.sha256 }).to_string(),

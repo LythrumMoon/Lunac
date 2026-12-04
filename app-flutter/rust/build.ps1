@@ -1,7 +1,8 @@
-# Build the Rust side as a cdylib.
-# Usage: powershell -File build.ps1 [-Profile debug|release]
-# Default = debug (dev loop). Release is only used by scripts\build-release-v2.ps1
-# (2026-11-19 user asked for a release installer; see docs\flutter-migration.md).
+﻿# Build the Rust side as a cdylib.
+# Usage: powershell -File build.ps1 [-Profile debug|release|profile]
+# Default = debug (dev loop). `release` and `profile` both run `cargo build --release`
+# (Flutter's --profile build links against target/release, see runner\CMakeLists.txt).
+# scripts\build-release-v2.ps1 passes -Profile Release.
 # ASCII only: PowerShell 5.1 decodes BOM-less UTF-8 as GBK.
 param(
     [string]$Profile = "debug"
@@ -18,7 +19,10 @@ if (Test-Path $mingwBin) {
 }
 
 $cargoArgs = @("build")
-if ($Profile -eq "release" -or $Profile -eq "Release") {
+# `release` 与 `profile` 都出 release 产物（case-insensitive）：CMakeLists.txt:51 对
+# 非 Debug 的 $<CONFIG> 一律从 target/release 取 DLL，Flutter 的 `--profile` 构建同理。
+$normalizedProfile = $Profile.ToLowerInvariant()
+if ($normalizedProfile -eq "release" -or $normalizedProfile -eq "profile") {
     $cargoArgs += "--release"
 }
 

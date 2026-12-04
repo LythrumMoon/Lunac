@@ -127,9 +127,13 @@ pub fn append(dir: &Path, scope: MemoryScope, rec: &DecideRecord) {
         return;
     }
     let path = path_for(dir, scope);
+    // 一行内容 + 换行**一次写完**（CMD-046）：多进程 / 多线程同时追加时，
+    // 分两次 `write_all` 会让别人插在中间，产出「半行 + 半行」的坏行。
+    let mut line_with_newline = masked;
+    line_with_newline.push('\n');
     match OpenOptions::new().create(true).append(true).open(&path) {
         Ok(mut f) => {
-            if let Err(e) = f.write_all(masked.as_bytes()).and_then(|_| f.write_all(b"\n")).and_then(|_| f.flush()) {
+            if let Err(e) = f.write_all(line_with_newline.as_bytes()).and_then(|_| f.flush()) {
                 log::warn(format!("决策账本写入失败（{}）：{e}", path.display()));
             }
         }

@@ -193,7 +193,7 @@ pub fn downsample_gray(img: &::image::RgbaImage, cols: u32, rows: u32) -> Vec<u8
                     n += 1;
                 }
             }
-            out[(gy * cols + gx) as usize] = if n > 0 { (sum / n) as u8 } else { 0 };
+            out[(gy * cols + gx) as usize] = sum.checked_div(n).unwrap_or(0) as u8;
         }
     }
     out
@@ -309,7 +309,7 @@ mod imp {
         bmi.bmiHeader.biHeight = -h;
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB.0 as u32;
+        bmi.bmiHeader.biCompression = BI_RGB.0;
 
         let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
         let lines = GetDIBits(
@@ -383,29 +383,25 @@ mod tests {
     #[test]
     fn bad_or_empty_rects_are_rejected_with_the_screen_size() {
         let err = resolve_rect(&json!({"mode": "rect"}), screen())
-            .err()
-            .expect("缺 rect 必须报错");
+            .expect_err("缺 rect 必须报错");
         assert!(err.contains("rect"), "{err}");
 
         let err = resolve_rect(
             &json!({"mode":"rect","rect":{"x":5000,"y":5000,"width":100,"height":100}}),
             screen(),
         )
-        .err()
-        .expect("完全在屏幕外必须报错");
+        .expect_err("完全在屏幕外必须报错");
         assert!(err.contains("1920x1080"), "{err}");
 
         let err = resolve_rect(
             &json!({"mode":"rect","rect":{"x":0,"y":0,"width":0,"height":10}}),
             screen(),
         )
-        .err()
-        .expect("零宽必须报错");
+        .expect_err("零宽必须报错");
         assert!(err.contains("positive"), "{err}");
 
         let err = resolve_rect(&json!({"mode": "window"}), screen())
-            .err()
-            .expect("未知 mode 必须报错");
+            .expect_err("未知 mode 必须报错");
         assert!(err.contains("screen"), "{err}");
     }
 
@@ -432,7 +428,7 @@ mod tests {
         let path = save_png(&img).expect("落盘失败");
         let meta = std::fs::metadata(&path).expect("文件不存在");
         assert!(meta.len() > 1024, "PNG 只有 {} 字节", meta.len());
-        println!("PASS 抓帧 {}x{} → {}", img.width(), img.height(), path.display());
+        olog!("PASS 抓帧 {}x{} → {}", img.width(), img.height(), path.display());
         let _ = std::fs::remove_file(&path);
     }
 }

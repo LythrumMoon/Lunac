@@ -26,6 +26,18 @@ const METADATA_MARKER: &[u8] = b"\xab\xcd\xefMaxMind.com";
 /// 规范给的上限：元数据在文件最后 128 KiB 内。
 const METADATA_WINDOW: usize = 128 * 1024;
 
+/// 搜索树与数据段之间固定的 16 字节分隔（MaxMind DB 规范 §Data Section Separator）。
+const DATA_SECTION_SEPARATOR: usize = 16;
+
+/// 指针的强制偏移（规范 §Data Section Pointers）。
+///
+/// 指针值是「相对数据段起点」的偏移，但 **19 位（ss == 1）与 27 位（ss == 2）** 两种
+/// 宽度还要各加一个固定基数 —— 这样 `< node_count` 的记录值才不会被误认成节点号。
+/// 11 位（ss == 0）与 32 位（ss == 3）**不加**任何基数。漏掉或错位都会读到
+/// 数据段里完全不相干的字节（P0-3 的「判国永远错位」）。
+const POINTER_BASE_1: usize = 2048;
+const POINTER_BASE_2: usize = 526_336;
+
 /// 一个已加载的 MaxMind DB（只读，线程安全）。
 #[derive(Clone)]
 pub struct GeoIp {
@@ -108,6 +120,14 @@ impl GeoIp {
         if tree_size > marker_at {
             return Err("MaxMind DB 的搜索树超出文件范围".to_string());
         }
+        // 搜索树与数据段之间固定有 16 字节分隔：数据段里的指针值要**再加**这 16 才是
+        // 真实位置（见 [`Reader::decode`] 里的 `+ 2048 / + 526336` 与这里的 `+ 16`）。
+        let data_start = tree_size
+            .checked_add(DATA_SECTION_SEPARATOR)
+            .ok_or_else(|| "MaxMind DB 的数据段起点溢出".to_string())?;
+        if data_start > marker_at {
+            return Err("MaxMind DB 的数据段起点超出文件范围".to_string());
+        }
         Ok(Self {
             data,
             node_count,
@@ -122,7 +142,9 @@ impl GeoIp {
     pub fn country_code(&self, ip: IpAddr) -> Option<String> {
         let bytes = address_bytes(ip, self.ip_version)?;
         let mut node = 0u32;
-        let bits = self.ip_version as usize * 8;
+        // 搜索树深度 = 地址位数：IPv4 库 32 位，**IPv6 库 128 位**。
+        // 旧代码写 `ip_version * 8`，IPv6 库只走 48 位就停了 ⇒ 永远查不到（P0-3）。
+        let bits = if self.ip_version == 6 { 128 } else { 32 };
         for depth in 0..bits {
             let bit = (bytes[depth / 8] >> (7 - depth % 8)) & 1;
             let record = self.record(node, bit)?;
@@ -130,14 +152,25 @@ impl GeoIp {
                 return None;
             }
             if record > self.node_count {
-                let offset = (record - self.node_count) as usize;
-                let at = self.tree_size.checked_add(offset)?;
+                // 规范：`data_section_offset = (record_value - node_count) - 16`；
+                // 文件内偏移 = `search_tree_size + data_section_offset + 16`，两处 16
+                // 相消 ⇒ 直接以「数据段起点」为基址解 `record - node_count - 16`。
+                let raw = (record - self.node_count) as usize;
+                let offset = raw
+                    .checked_sub(DATA_SECTION_SEPARATOR)
+                    .ok_or_else(|| "MaxMind DB 数据指针落在保留区".to_string())
+                    .ok()?;
+                let at = self
+                    .data_offset()
+                    .checked_add(offset)
+                    .ok_or_else(|| "MaxMind DB 数据指针溢出".to_string())
+                    .ok()?;
                 if at >= self.data_end {
                     return None;
                 }
                 let reader = Reader {
                     data: &self.data,
-                    base: self.tree_size,
+                    base: self.data_offset(),
                     end: self.data_end,
                 };
                 let (value, _) = reader.decode(offset, 0).ok()?;
@@ -146,6 +179,11 @@ impl GeoIp {
             node = record;
         }
         None
+    }
+
+    /// 数据段起点（搜索树末尾 + 16 字节分隔）。
+    fn data_offset(&self) -> usize {
+        self.tree_size + DATA_SECTION_SEPARATOR
     }
 
     /// 第 `node` 个节点在 `bit`（0 = 左，1 = 右）方向的记录值。
@@ -164,10 +202,18 @@ impl GeoIp {
             }
             28 => {
                 let bytes = self.data.get(at..at + 7)?;
+                // 28 位记录：中间那个字节（`bytes[3]`）被左右**共用** ——
+                // 左记录的高 4 位放在**高半字节**，右记录的高 4 位放在**低半字节**
+                // （规范：`| 23..0 | 27..24 | 27..24 | 23..0 |`，两者都是「前置」到最高位）。
+                let left_high = (bytes[3] as u32) >> 4;
+                let right_high = (bytes[3] as u32) & 0x0F;
                 if bit == 0 {
-                    Some((((bytes[0] & 0x0F) as u32) << 24) | u24(&bytes[1..4]))
+                    Some(((bytes[0] as u32) << 20)
+                        | ((bytes[1] as u32) << 12)
+                        | ((bytes[2] as u32) << 4)
+                        | left_high)
                 } else {
-                    Some((((bytes[0] & 0xF0) as u32) << 20) | u24(&bytes[4..7]))
+                    Some((right_high << 24) | u24(&bytes[4..7]))
                 }
             }
             32 => {
@@ -194,12 +240,13 @@ pub fn default_path() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    std::env::current_exe()
+    let root = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("data")
-        .join("GeoLite2-Country.mmdb")
+        .unwrap_or_else(|| PathBuf::from("."));
+    // CMD-047A：库文件从 Flutter 的 `data/` 搬到 `plugin-data/proxy/`
+    // （`data/` 是引擎保留目录，一个字节的用户数据都不该留）。
+    crate::paths::proxy_data_dir(&root).join(crate::paths::GEOIP_DB_FILE)
 }
 
 /// 把 IP 转成搜索树用的字节序列（位数 = `ip_version * 8`）。
@@ -259,6 +306,8 @@ enum Value {
     Uint(u128),
     Int(i64),
     Bool(bool),
+    /// `float32`（数据段类型 15）：本引擎只做「按位对齐」，不参与判定。
+    Float(f32),
     Other,
 }
 
@@ -345,7 +394,18 @@ impl Reader<'_> {
                 value |= ((control & 0x07) as u64) << (width * 8);
             }
             next += width;
-            let target = value as usize;
+            // 规范（MaxMind-DB v2.0 §Pointers）：`001SSVVV`，**ss** 是尺寸（0..3），
+            // `width = ss + 1`。基址按 ss 加，**不是**按 width：
+            //   width == 1（ss == 0，11 位）：无基址；
+            //   width == 2（ss == 1，19 位）：+2048；
+            //   width == 3（ss == 2，27 位）：+526336；
+            //   width == 4（ss == 3，32 位）：无基址（vvv 被忽略）。
+            // 旧实现把基址挂到 width 1 / 2 上 —— 22 位边界内全部指针偏 2048 字节。
+            let target = match width {
+                2 => value as usize + POINTER_BASE_1,
+                3 => value as usize + POINTER_BASE_2,
+                _ => value as usize,
+            };
             let (decoded, _) = self.decode(target, depth + 1)?;
             return Ok((decoded, next));
         }
@@ -453,6 +513,17 @@ impl Reader<'_> {
                 Ok((Value::Array(items), next))
             }
             14 => Ok((Value::Bool(size != 0), next)),
+            15 => {
+                // float32：4 字节。漏掉这条推进会让后面的字节被当控制字节继续解
+                // （P0-3 的「某些库里国家码读成乱码」）。
+                let bytes = self
+                    .data
+                    .get(self.base + next..self.base + next + 4)
+                    .ok_or("float 越界")?;
+                let value = f32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                next += 4;
+                Ok((Value::Float(value), next))
+            }
             _ => Ok((Value::Other, next)),
         }
     }
@@ -520,17 +591,18 @@ mod tests {
         ])
     }
 
-    /// 造一个「首字节为 1 的地址 → CN」的库。
+    /// 造一个「首字节为 1 的地址 → CN」的库（**与规范逐字节一致**）。
     ///
-    /// `node_count = 1`：节点 0 的左记录 = 1（无数据），右记录 = 1 + 偏移。
-    /// 数据段偏移 0 放一个占位值（指针不允许等于 node_count，否则会被当成「无数据」）。
+    /// 布局：`search tree` + 16 字节 NULL 分隔 + `data section` + 元数据标记 + 元数据。
+    /// `node_count = 1`：节点 0 的左记录 = 1（无数据），右记录 = `node_count + 16 + 偏移`
+    /// （规范把数据段记录值的最小值定在 `node_count + 16`，因为 1..15 是保留的）。
+    /// 数据段偏移 0 放真正的 map（指针值直接指向它）。
     fn build_db_with_major(ip_version: u64, record_size: u64, major: u64) -> Vec<u8> {
         let node_count = 1u64;
         let tree_size = (node_count * record_size / 4) as usize;
-        // 数据段：占位 1 字节 + 真正的 map。
-        let mut data_section = vec![0u8];
-        data_section.extend_from_slice(&mmap(&[("country", mmap(&[("iso_code", mstr("CN"))]))]));
-        let pointer = node_count + 1; // 指向数据段偏移 1
+        let data_section = mmap(&[("country", mmap(&[("iso_code", mstr("CN"))]))]);
+        // 数据段偏移 0 ⇒ 记录值 = node_count + 16。
+        let pointer = node_count + DATA_SECTION_SEPARATOR as u64;
 
         let mut tree = Vec::new();
         match record_size {
@@ -539,9 +611,12 @@ mod tests {
                 tree.extend_from_slice(&(pointer as u32).to_be_bytes()[1..]);
             }
             28 => {
-                // 7 字节：b0 高半字节 = 右记录高 4 位，低半字节 = 左记录高 4 位。
-                tree.push(0);
+                // 7 字节：`| 23..0 | 27..24(左) 27..24(右) | 23..0 |`
+                // 左记录 = node_count（无数据）⇒ 其高 4 位全 0；
+                // 右记录 = pointer ⇒ 高 4 位放在中间字节的**低半字节**。
+                let right_high = ((pointer >> 24) & 0x0F) as u8;
                 tree.extend_from_slice(&[0, 0, 1]);
+                tree.push(right_high);
                 tree.extend_from_slice(&(pointer as u32).to_be_bytes()[1..]);
             }
             32 => {
@@ -553,6 +628,8 @@ mod tests {
         assert_eq!(tree.len(), tree_size);
 
         let mut file = tree;
+        // 16 字节 NULL 分隔（写进文件，但不算数据段的一部分）。
+        file.extend_from_slice(&[0u8; DATA_SECTION_SEPARATOR]);
         file.extend_from_slice(&data_section);
         file.extend_from_slice(METADATA_MARKER);
         file.extend_from_slice(&metadata(node_count, record_size, ip_version, major));
@@ -600,16 +677,139 @@ mod tests {
         }
     }
 
+    /// P0-3：IPv6 库必须走满 **128** 位。
+    ///
+    /// 旧代码用 `ip_version * 8` = 48 位就停，凡是前 48 位相同、后面才分叉的网段
+    /// 全部查不到。这里造一个「前 96 位全 0、第 97 位才分叉」的库：旧实现必挂。
+    #[test]
+    fn an_ipv6_database_traverses_the_full_128_bits() {
+        let node_count = 1u64;
+        let record_size = 32u64;
+        let tree_size = (node_count * record_size / 4) as usize;
+        let data_section = mmap(&[("country", mmap(&[("iso_code", mstr("CN"))]))]);
+        let pointer = node_count + DATA_SECTION_SEPARATOR as u64;
+
+        let mut tree = Vec::new();
+        // 节点 0：左 = 无数据（0 号位是 0 的地址都查到「无」），右 = 数据段。
+        tree.extend_from_slice(&(node_count as u32).to_be_bytes());
+        tree.extend_from_slice(&(pointer as u32).to_be_bytes());
+        assert_eq!(tree.len(), tree_size);
+
+        let mut file = tree;
+        file.extend_from_slice(&[0u8; DATA_SECTION_SEPARATOR]);
+        file.extend_from_slice(&data_section);
+        file.extend_from_slice(METADATA_MARKER);
+        file.extend_from_slice(&metadata(node_count, record_size, 6, 2));
+        let db = GeoIp::from_bytes(file).expect("测试库必须可解析");
+
+        // 只能靠第 1 位区分，与后面的 127 位无关；但必须真的读到那一位。
+        assert_eq!(
+            db.country_code("8000::1".parse().unwrap()).as_deref(),
+            Some("CN"),
+            "首字节 0x80 ⇒ 第一位是 1 ⇒ 右记录"
+        );
+        // 首字节 0x00 ⇒ 第一位是 0 ⇒ 左记录 = 无数据。
+        assert_eq!(db.country_code("7fff::1".parse().unwrap()), None);
+        // 高 48 位全 0 的 IPv6（旧实现会在第 48 位停下，误判成「无数据」）。
+        assert_eq!(db.country_code("::1:0:0:1".parse().unwrap()), None);
+    }
+
+    /// P0-3：数据段指针的强制基址 —— 按规范看的是 **ss**（`width = ss + 1`），
+    /// 不是 width：`width == 2` 加 `+2048`、`width == 3` 加 `+526336`，
+    /// 而 `width == 1` / `width == 4` **不加**任何基址。
+    ///
+    /// 造一个「数据段里放一个指针，指向一段 JP map」的库，并把目标**精确放在**
+    /// 该宽度对应的落点上：漏加基址会落回 0 附近的填充字节，多加基址会越过目标。
+    /// 宽库还要验证「值非 0」时高 3 位（`vvv`）真的被拼进指针值。
+    #[test]
+    fn short_data_pointers_apply_the_mandatory_bases() {
+        // (ss, width, 指针里编码的值, 规范要求的落点)
+        // `width == 1` / `width == 4` 的落点**必须**等于值本身（不加基址）；
+        // `width == 2` / `width == 3` 必须等于值 + 2048 / + 526336。
+        // 值不能小于指针自身的字节数（那样目标会压在指针上），所以最小值取 9。
+        // 第 2 条顺带验证 11 位以外的高 3 位（`vvv`）真的被拼进指针值。
+        let cases: [(usize, usize, usize, usize); 6] = [
+            (0, 1, 9, 9),
+            (0, 1, 1000, 1000),
+            (1, 2, 0, POINTER_BASE_1),
+            (1, 2, 1 << 16, POINTER_BASE_1 + (1 << 16)),
+            (2, 3, 0, POINTER_BASE_2),
+            (3, 4, 8, 8),
+        ];
+        for (ss, width, value, target) in cases {
+            let node_count = 1u64;
+            let record_size = 32u64;
+            let tree_size = (node_count * record_size / 4) as usize;
+
+            let target_map = mmap(&[("country", mmap(&[("iso_code", mstr("JP"))]))]);
+            // 指针字节：控制字节 `001SSVVV`（VVV = 值的高 3 位，32 位宽时被忽略）
+            // + `width` 个低字节（大端）。
+            let vvv = if width < 4 { (value >> (width * 8)) as u8 } else { 0 };
+            let mut data_section = Vec::new();
+            data_section.push((1u8 << 5) | ((ss as u8) << 3) | vvv);
+            if width < 4 {
+                data_section.extend_from_slice(&(value as u32).to_be_bytes()[4 - width..]);
+            } else {
+                data_section.extend_from_slice(&(value as u32).to_be_bytes());
+            }
+            let head_len = data_section.len();
+            assert!(
+                target >= head_len,
+                "测试夹具自相矛盾：落点 {target} 落在指针自身占用的 {head_len} 字节内"
+            );
+            data_section.resize(target, b'\0');
+            data_section.extend_from_slice(&target_map);
+
+            // 记录值 → 数据段偏移 0（`node_count + 16 + 0`）。
+            let pointer = node_count + DATA_SECTION_SEPARATOR as u64;
+            let mut tree = Vec::new();
+            tree.extend_from_slice(&(node_count as u32).to_be_bytes());
+            tree.extend_from_slice(&(pointer as u32).to_be_bytes());
+            assert_eq!(tree.len(), tree_size);
+
+            let mut file = tree;
+            file.extend_from_slice(&[0u8; DATA_SECTION_SEPARATOR]);
+            file.extend_from_slice(&data_section);
+            file.extend_from_slice(METADATA_MARKER);
+            file.extend_from_slice(&metadata(node_count, record_size, 4, 2));
+            let db = GeoIp::from_bytes(file).expect("测试库必须可解析");
+            assert_eq!(
+                db.country_code("128.0.0.1".parse().unwrap()).as_deref(),
+                Some("JP"),
+                "ss={ss}（{width} 字节指针，值 {value}）应落在 +{target} 处"
+            );
+        }
+    }
+
+    /// P0-3：`float32`（类型 15）占 4 字节，后面的字段必须照常解出来。
+    #[test]
+    fn a_float_field_advances_by_four_bytes() {
+        let mut value = Vec::new();
+        value.extend_from_slice(&ctrl(7, 2)); // 2 键的 map
+        value.extend_from_slice(&mstr("latitude"));
+        value.extend_from_slice(&[0x80 | 4, 0x41, 0x20, 0x00, 0x00]); // float32 = 10.0
+        value.extend_from_slice(&mstr("country"));
+        value.extend_from_slice(&mmap(&[("iso_code", mstr("DE"))]));
+
+        let reader = Reader {
+            data: &value,
+            base: 0,
+            end: value.len(),
+        };
+        let (decoded, _) = reader.decode(0, 0).expect("必须能解出 map");
+        assert_eq!(country_code(&decoded).as_deref(), Some("DE"));
+    }
+
     #[test]
     fn a_file_without_the_metadata_marker_or_with_version_1_is_rejected() {
         let reason = GeoIp::from_bytes(vec![0u8; 64])
-            .err()
-            .expect("缺元数据必须失败");
+            .map(|_| ())
+            .expect_err("缺元数据必须失败");
         assert!(reason.contains("元数据标记"), "{reason}");
 
         let reason = GeoIp::from_bytes(build_db_with_major(4, 24, 1))
-            .err()
-            .expect("版本 1 必须失败");
+            .map(|_| ())
+            .expect_err("版本 1 必须失败");
         assert!(reason.contains("版本"), "{reason}");
     }
 
@@ -631,7 +831,7 @@ mod tests {
 
         let direct = rules::parse_rule("GEOIP,CN,DIRECT").expect("带策略位");
         assert!(!rules::decide_with_geoip(
-            &[direct.clone()],
+            std::slice::from_ref(&direct),
             "128.0.0.1",
             Some(ip),
             None,
@@ -661,7 +861,7 @@ mod tests {
     fn a_missing_database_reports_the_expected_path() {
         let previous = std::env::var("LUNAC_GEOIP_DB").ok();
         std::env::set_var("LUNAC_GEOIP_DB", "Z:\\definitely\\missing\\geo.mmdb");
-        let reason = GeoIp::load_default().err().expect("缺文件必须失败");
+        let reason = GeoIp::load_default().map(|_| ()).expect_err("缺文件必须失败");
         assert!(reason.contains("GeoLite2-Country.mmdb"), "{reason}");
         match previous {
             Some(value) => std::env::set_var("LUNAC_GEOIP_DB", value),

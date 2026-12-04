@@ -57,7 +57,7 @@ fn sink() -> &'static Mutex<Option<(String, File)>> {
     SINK.get_or_init(|| Mutex::new(None))
 }
 
-/// 日志目录：`LUNAC_LOG_DIR` 优先，否则 `<exe 根>\temp\logs`。
+/// 日志目录：`LUNAC_LOG_DIR` 优先，否则 `<exe 根>\cache\logs`（CMD-047A 缓存桶）。
 pub fn log_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("LUNAC_LOG_DIR") {
         let dir = dir.trim();
@@ -65,28 +65,33 @@ pub fn log_dir() -> PathBuf {
             return PathBuf::from(dir);
         }
     }
-    crate::exe_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("temp")
-        .join("logs")
+    let root = crate::exe_dir().unwrap_or_else(|| PathBuf::from("."));
+    crate::paths::logs_dir(&root)
 }
+
+/// 是否已完成一次性初始化（P3）。
+///
+/// 用 `Once` 而不是「`MIN_LEVEL != 0` 就算初始化过」：`LUNAC_LOG=off` 时
+/// `MIN_LEVEL` **本来就是 0**，旧实现于是每次都认为「还没初始化」，重复清过期文件、
+/// 重复装 panic hook（每装一次就多套一层 hook，panic 会被打印 N 次）。
+/// 而且 `init()` 现在被 `lunac_log_write` 隐式调用，可能来自任意线程 —— 需要真互斥。
+static INIT: std::sync::Once = std::sync::Once::new();
 
 /// 初始化（幂等）：解析级别 / 开关、清过期文件、装 panic hook。
 pub fn init(prefix: &str) {
     let _ = PREFIX.set(prefix.to_string());
-    if MIN_LEVEL.load(Ordering::Relaxed) != 0 {
-        return; // 已初始化
-    }
-    if let Some(level) = requested_level() {
-        MIN_LEVEL.store(level as u8, Ordering::Relaxed);
-    }
-    if MIN_LEVEL.load(Ordering::Relaxed) == 0 {
-        return; // `LUNAC_LOG=off`
-    }
-    let dir = log_dir();
-    let _ = fs::create_dir_all(&dir);
-    purge_old(&dir);
-    install_panic_hook();
+    INIT.call_once(|| {
+        if let Some(level) = requested_level() {
+            MIN_LEVEL.store(level as u8, Ordering::Relaxed);
+        }
+        if MIN_LEVEL.load(Ordering::Relaxed) == 0 {
+            return; // `LUNAC_LOG=off`
+        }
+        let dir = log_dir();
+        let _ = fs::create_dir_all(&dir);
+        purge_old(&dir);
+        install_panic_hook();
+    });
 }
 
 /// `LUNAC_LOG=off` ⇒ `None`；否则按 `LUNAC_LOG_LEVEL`（缺省 info）。
@@ -115,21 +120,38 @@ fn requested_level() -> Option<Level> {
 }
 
 fn install_panic_hook() {
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let location = info
-            .location()
-            .map(|loc| format!("{}:{}", loc.file(), loc.line()))
-            .unwrap_or_else(|| "(unknown)".to_string());
-        let payload = info
-            .payload()
-            .downcast_ref::<&str>()
-            .map(|text| text.to_string())
-            .or_else(|| info.payload().downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "(non-string panic)".to_string());
-        log(Level::Error, format!("panic @ {location}: {payload}"));
-        previous(info);
-    }));
+    // 只装一次：`crash::install_hooks` 里也有自己的 hook，这里只是「有日志时
+    // 顺便留一行」，重复安装会让同一次 panic 打印多遍。
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let location = info
+                .location()
+                .map(|loc| format!("{}:{}", loc.file(), loc.line()))
+                .unwrap_or_else(|| "(unknown)".to_string());
+            let payload = info
+                .payload()
+                .downcast_ref::<&str>()
+                .map(|text| text.to_string())
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "(non-string panic)".to_string());
+            log(Level::Error, format!("panic @ {location}: {payload}"));
+            previous(info);
+        }));
+    });
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ`（UTC）。闪退日志要能与正常日志按时间对齐。
+pub fn utc_stamp() -> String {
+    let (year, month, day, hour, minute, second) = now_utc();
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// `YYYYMMDD-HHMMSS`（UTC，文件名安全）。
+pub fn utc_file_stamp() -> String {
+    let (year, month, day, hour, minute, second) = now_utc();
+    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")
 }
 
 /// epoch 秒 → (年, 月, 日, 时, 分, 秒)，全 UTC。
@@ -329,7 +351,7 @@ mod tests {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
         assert!(name.ends_with("-2026-11-15.log"), "{name}");
         assert!(!name.starts_with('-'), "{name}");
-        assert!(path.ends_with(&file_name(
+        assert!(path.ends_with(file_name(
             PREFIX.get().map(String::as_str).unwrap_or("lunac"),
             "2026-11-15"
         )));

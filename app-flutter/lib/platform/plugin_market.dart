@@ -7,10 +7,16 @@
 // 调用方必须放进 `Isolate.run`；已装清单是本机扫目录（毫秒级），可以同步读。
 import 'dart:convert';
 import 'dart:ffi';
+import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
 
+import 'file_preview.dart';
 import 'native_bridge.dart';
+
+// 字节数格式化只有一份实现（`forbidden.md` §62）：这里转出去，让原本从本文件
+// 取 `formatByteSize` 的调用方（设置面板 / 单测）继续拿到同一个实现。
+export 'file_preview.dart' show formatByteSize;
 
 /// 市场索引里的一条（只描述「去哪下」）。
 class MarketIndexEntry {
@@ -76,6 +82,7 @@ class InstalledPlugin {
     required this.deps,
     required this.permissions,
     this.hasSidecar = false,
+    this.enabled = true,
   });
 
   final String id;
@@ -93,6 +100,9 @@ class InstalledPlugin {
 
   /// 清单声明了 `sidecar`（插件自带本机进程，可用任何语言写）。
   final bool hasSidecar;
+
+  /// 用户是否启用（`config/plugins/state.json`）。停用后不开窗、不起 sidecar。
+  final bool enabled;
 
   static InstalledPlugin? fromJson(Map<String, dynamic> json) {
     final id = json['id'];
@@ -118,6 +128,8 @@ class InstalledPlugin {
           if (p is String) p,
       ],
       hasSidecar: json['hasSidecar'] == true,
+      // 老桥接不带这个键：缺省视为启用，行为与 v2 之前一致。
+      enabled: json['enabled'] != false,
     );
   }
 }
@@ -283,6 +295,103 @@ class MarketPendingDownload {
   }
 }
 
+/// 市场源配置（`config/plugins/registry.json`）。
+class MarketRegistryConfig {
+  const MarketRegistryConfig({
+    this.indexUrl = '',
+    this.mirrorPrefixes = const [],
+    this.builtinPrefixes = true,
+    this.jsdelivrFallback = true,
+    this.ok = true,
+    this.error = '',
+  });
+
+  final String indexUrl;
+  final List<String> mirrorPrefixes;
+  final bool builtinPrefixes;
+  final bool jsdelivrFallback;
+  final bool ok;
+  final String error;
+
+  factory MarketRegistryConfig.fromJson(Map<String, dynamic> json) {
+    final cfg = json['config'];
+    final map = cfg is Map<String, dynamic> ? cfg : json;
+    return MarketRegistryConfig(
+      indexUrl: map['indexUrl'] is String ? map['indexUrl'] as String : '',
+      mirrorPrefixes: [
+        for (final p in (map['mirrorPrefixes'] as List? ?? const []))
+          if (p is String) p,
+      ],
+      builtinPrefixes: map['builtinPrefixes'] != false,
+      jsdelivrFallback: map['jsdelivrFallback'] != false,
+      ok: json['ok'] != false,
+      error: json['error'] is String ? json['error'] as String : '',
+    );
+  }
+}
+
+/// 插件窗口的打开回执（`ok` + 实际 url / port / error）。
+class PluginHostOpenResult {
+  const PluginHostOpenResult({
+    required this.ok,
+    this.id = '',
+    this.mode = '',
+    this.url = '',
+    this.bridge = '',
+    this.port,
+    this.error = '',
+  });
+
+  final bool ok;
+  final String id;
+  final String mode;
+  final String url;
+  final String bridge;
+  final int? port;
+  final String error;
+
+  static const PluginHostOpenResult unavailable = PluginHostOpenResult(
+    ok: false,
+    error: '不可用（rust 桥接未加载）',
+  );
+
+  factory PluginHostOpenResult.fromRaw(String? raw) {
+    if (raw == null) {
+      return unavailable;
+    }
+    return _decode(
+      raw,
+      (json) => PluginHostOpenResult(
+        ok: json['ok'] == true,
+        id: json['id'] is String ? json['id'] as String : '',
+        mode: json['mode'] is String ? json['mode'] as String : '',
+        url: json['url'] is String ? json['url'] as String : '',
+        bridge: json['bridge'] is String ? json['bridge'] as String : '',
+        port: json['port'] is int ? json['port'] as int : null,
+        error: json['error'] is String ? json['error'] as String : '',
+      ),
+      (reason) => PluginHostOpenResult(ok: false, error: reason),
+    );
+  }
+}
+
+/// 开窗入口：返回结构化回执（失败时 `error` 是人话，界面直接显示）。
+PluginHostOpenResult openPluginHost(String id) =>
+    PluginHostOpenResult.fromRaw(openPluginHostRaw(id));
+
+/// 读市场源配置。桥接缺失时 `ok = false` 且带原因。
+MarketRegistryConfig readMarketRegistry() {
+  final raw = readMarketRegistryRaw();
+  if (raw == null) {
+    return const MarketRegistryConfig(ok: false, error: '不可用（rust 桥接未加载）');
+  }
+  return _decode(
+    raw,
+    MarketRegistryConfig.fromJson,
+    (reason) => MarketRegistryConfig(ok: false, error: reason),
+  );
+}
+
 T _decode<T>(String raw, T Function(Map<String, dynamic>) build, T Function(String) fail) {
   try {
     final value = jsonDecode(raw);
@@ -305,6 +414,8 @@ typedef _FreeC = Void Function(Pointer<Utf8>);
 typedef _FreeDart = void Function(Pointer<Utf8>);
 typedef _Int1C = Pointer<Utf8> Function(Int32);
 typedef _Int1Dart = Pointer<Utf8> Function(int);
+typedef _String1IntC = Pointer<Utf8> Function(Pointer<Utf8>, Int32);
+typedef _String1IntDart = Pointer<Utf8> Function(Pointer<Utf8>, int);
 
 /// 已装插件（本机扫描；桥接缺失返回 null）。
 MarketInstalled? readInstalledPlugins() {
@@ -332,6 +443,85 @@ String? fetchMarketIndexRaw() => _callString0('lunac_market_index');
 /// 安装的原始 JSON（**阻塞网络 + 解压**，调用方放进后台 isolate）。
 String? installMarketPluginRaw(String url, String sha256) =>
     _callString2('lunac_market_install', url, sha256);
+
+/// 按 id 装市场里的一个插件（**阻塞：拉索引 + 下载 + 解压**，调用方放进后台 isolate）。
+///
+/// 面板用它做「一键装引擎」：`ocr` / `convert` / `pet` 这类插件的全部内容就是
+/// 市场索引里的一个包 + 包清单里的依赖，宿主不需要认插件名（下面那句 `mirrors`
+/// 是索引里作者声明的国内直连镜像，Rust 侧 `candidate_urls` 会按主地址 → 镜像 →
+/// GitHub 加速前缀的顺序逐个试）。
+///
+/// 返回与 `installMarketPlugin` 同形的 `{ok, id, error}` 原始 JSON；找不到条目时
+/// 返回一条人话原因（而不是抛异常）。
+String? installMarketPluginByIdRaw(String pluginId) {
+  final id = pluginId.trim();
+  if (id.isEmpty) {
+    return null;
+  }
+  final index = MarketIndex.fromRaw(fetchMarketIndexRaw());
+  if (index.error.isNotEmpty) {
+    return _actionJson(ok: false, id: id, error: index.error);
+  }
+  MarketIndexEntry? match;
+  for (final entry in index.entries) {
+    if (entry.id == id) {
+      match = entry;
+      break;
+    }
+  }
+  if (match == null) {
+    return _actionJson(
+      ok: false,
+      id: id,
+      error: '市场索引里没有 $id（可能还没发布，检查网络或市场源）',
+    );
+  }
+  // 包本体走 `lunac_market_install(url, sha256)`：C ABI 没有 mirrors 参数，
+  // 镜像/加速由 Rust 侧 `candidate_urls` 自动兜底（主地址 → GitHub 直连前缀）；
+  // 包清单里依赖各自的 `mirrors` 与 `sha256` 在解压后由 Rust 逐条走同一张候选表。
+  final raw = installMarketPluginRaw(match.url, match.sha256);
+  if (raw == null) {
+    return _actionJson(ok: false, id: id, error: '不可用（rust 桥接未加载）');
+  }
+  return raw;
+}
+
+/// 手拼一份 `{ok, id, error}`（与 Rust 侧回执同形，调用方只解析一次）。
+String _actionJson({
+  required bool ok,
+  required String id,
+  String error = '',
+}) => jsonEncode({'ok': ok, 'id': id, 'error': error});
+
+/// 上面那条的**后台版**：面板的「一键装引擎」直接 await 它。
+///
+/// 闭包建在**顶层函数**里，只捕获一个 id 字符串 —— 面板 State 里的 `Timer` /
+/// `FocusNode` 不会跟着进 isolate（`test/isolate_capture_test.dart` 守这条纪律）。
+Future<String?> installMarketPluginByIdInBackground(String pluginId) =>
+    Isolate.run(() => installMarketPluginByIdRaw(pluginId));
+
+/// 按 id 装市场插件的进度文字（给面板的一行状态用）：阶段 + 百分比。
+///
+/// 只读快照，不阻塞；`state.active == false` 返回 null（没在装）。
+String? marketInstallProgressText(MarketInstallState state) {
+  if (!state.active) {
+    return null;
+  }
+  const phases = {
+    'download': '下载中',
+    'verify': '校验中',
+    'extract': '解压中',
+    'deps': '装引擎文件',
+  };
+  final phase = phases[state.phase] ?? '安装中';
+  final fraction = state.fraction;
+  final percent = fraction == null ? '' : ' ${(fraction * 100).round()}%';
+  final step = state.count > 0 ? ' (${state.index}/${state.count})' : '';
+  final size = state.total > 0
+      ? ' ${formatByteSize(state.downloaded)}/${formatByteSize(state.total)}'
+      : '';
+  return '$phase$percent$step$size';
+}
 
 /// 卸载的原始 JSON（本机删目录，毫秒级；仍放在后台 isolate 里跑以免大目录卡界面）。
 String? uninstallMarketPluginRaw(String id) =>
@@ -369,6 +559,52 @@ bool cancelMarketDependency() =>
 String? installMarketDependenciesRaw(String id) =>
     _callString1('lunac_market_install_deps', id);
 
+/// 启用 / 停用已装插件（停用会立刻收掉它的 sidecar、构建与窗口）。
+///
+/// 返回原始 JSON `{ok, id, enabled, error}`；桥接缺失返回 null。
+String? setPluginEnabledRaw(String id, bool enabled) =>
+    _callString1Int('lunac_market_set_enabled', id, enabled ? 1 : 0);
+
+/// 从本地路径安装插件（目录或 `.zip`，**阻塞**：解压 + 依赖下载）。
+String? installLocalPluginRaw(String path) =>
+    _callString1('lunac_market_install_local', path);
+
+/// 读市场源配置（`indexUrl` / `mirrorPrefixes` …）。
+String? readMarketRegistryRaw() => _callString0('lunac_market_registry_get');
+
+/// 写市场源配置（JSON 字符串；校验失败不落盘）。
+String? writeMarketRegistryRaw(String json) =>
+    _callString1('lunac_market_registry_set', json);
+
+/// 打开插件窗口（`webview-local` / `webview-url` / `native-window`）。
+///
+/// 返回原始 JSON `{ok, id, mode, url, port, bridge, error}`。
+String? openPluginHostRaw(String id) => _callString1('lunac_plugin_host_open', id);
+
+/// 关掉一个插件窗口（幂等）。返回原始 JSON `{ok, id, closed}`。
+String? closePluginHostRaw(String id) =>
+    _callString1('lunac_plugin_host_close', id);
+
+/// 关掉全部插件窗口（退出应用前调）。
+bool closeAllPluginHosts() {
+  final library = openLunacNative().library;
+  if (library == null) {
+    return false;
+  }
+  try {
+    final call = library.lookupFunction<Void Function(), void Function()>(
+      'lunac_plugin_host_close_all',
+    );
+    call();
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/// 当前开着的插件窗口列表（原始 JSON）。
+String? listPluginHostsRaw() => _callString0('lunac_plugin_host_list');
+
 String? _callString0(String symbol) {
   final library = openLunacNative().library;
   if (library == null) {
@@ -403,6 +639,32 @@ String? _callInt1(String symbol, int value) {
   } catch (_) {
     return null;
   } finally {
+    _free(library, raw);
+  }
+}
+
+/// `(String, int32) → char*`（启用 / 停用）。
+String? _callString1Int(String symbol, String a, int value) {
+  final library = openLunacNative().library;
+  if (library == null) {
+    return null;
+  }
+  Pointer<Utf8>? arg;
+  Pointer<Utf8>? raw;
+  try {
+    final call = library.lookupFunction<_String1IntC, _String1IntDart>(symbol);
+    arg = a.toNativeUtf8();
+    raw = call(arg, value);
+    if (raw == nullptr) {
+      return null;
+    }
+    return raw.toDartString();
+  } catch (_) {
+    return null;
+  } finally {
+    if (arg != null) {
+      malloc.free(arg);
+    }
     _free(library, raw);
   }
 }
@@ -479,22 +741,8 @@ void _free(DynamicLibrary library, Pointer<Utf8>? pointer) {
 String percentText(double? fraction) =>
     fraction == null ? '' : '${(fraction * 100).floor()}%';
 
-/// 字节数的人话（1024 进制）。进度条上不需要精确到字节，最多两位小数。
-String formatByteSize(int bytes) {
-  if (bytes < 1024) {
-    return '$bytes B';
-  }
-  const units = ['KB', 'MB', 'GB', 'TB'];
-  var value = bytes / 1024;
-  var unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit++;
-  }
-  return value >= 100
-      ? '${value.round()} ${units[unit]}'
-      : '${value.toStringAsFixed(1)} ${units[unit]}';
-}
+/// 字节数的人话（1024 进制）。实现已统一到 [formatByteSize]（`forbidden.md` §62）。
+String formatByteSizeCompat(int bytes) => formatByteSize(bytes);
 
 /// URL 最后一段（包本体阶段还没有插件 id，用它当人话标识）。
 String urlTail(String url) {

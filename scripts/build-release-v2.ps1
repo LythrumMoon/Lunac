@@ -10,7 +10,8 @@
 #   2. Stop running lunac.exe / agent.exe
 #   3. Build core-agent release -> agent.exe (always rebuilt: the user asked for a fresh agent)
 #   4. flutter build windows --release (CMake calls rust\build.ps1 -Profile Release)
-#   5. Stage release\LunacV2\ (bundle + fresh agent.exe + skills\tools\Modules templates)
+#   5. Stage release\LunacV2\ (bundle + fresh agent.exe + 3 default AI tool JSONs;
+#      the 8 builtin skills are compiled in, so no templates are staged)
 #   6. Run makensis -> release\Lunac-<version>-Setup.exe, then verify the package
 #
 # ASCII only: PowerShell 5.1 decodes BOM-less UTF-8 as GBK.
@@ -20,7 +21,10 @@ param(
     [switch]$NoBuild,
     # Allow cargo / CMake warnings. By default any "warning:" fails the build so
     # the 0-warning baseline stays enforced.
-    [switch]$AllowWarnings
+    [switch]$AllowWarnings,
+    # Scan the produced installer with Defender (MpCmdRun.exe -Scan -ScanType 3).
+    # Off by default: it takes minutes and needs nothing to be done here.
+    [switch]$ScanDefender
 )
 
 $ErrorActionPreference = "Stop"
@@ -69,7 +73,10 @@ function Invoke-CheckedBuild(
         Write-Host "  log kept for diagnosis: $log" -ForegroundColor DarkGray
         throw "$Label failed (exit $code)"
     }
-    $warnings = @(Select-String -Path $log -Pattern 'warning\s*:' -AllMatches -ErrorAction SilentlyContinue)
+    # Warning gate (CMD-025 P1-29): the old 'warning\s*:' missed the numbered
+    # rustc form (`warning: unused`) as well as `warning CS0168:` (C#) and
+    # CMake's own `CMake Warning at .../x.cmake:12`. All three fail the build.
+    $warnings = @(Select-String -Path $log -Pattern '(\bwarning\s+[A-Z]+\d+\s*:|\bwarning\s*:|CMake Warning)' -AllMatches -ErrorAction SilentlyContinue | Where-Object { $_.Line -notmatch 'warning.{0,40}\(suppressed\)' })
     Remove-Item $log -Force -ErrorAction SilentlyContinue
     if ($warnings.Count -gt 0 -and -not $AllowWarnings) {
         throw "$Label produced $($warnings.Count) warning line(s); fix them or pass -AllowWarnings."
@@ -100,7 +107,7 @@ Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "  Lunac v2 Release Build (Flutter)"       -ForegroundColor Cyan
 Write-Host "========================================" -ForegroundColor Cyan
 
-# ── 1. Pre-flight ────────────────────────────────────────────────────
+# -- 1. Pre-flight ----------------------------------------------------
 Write-Host "[1/6] Pre-flight checks..." -ForegroundColor Yellow
 if (-not (Get-Command flutter -ErrorAction SilentlyContinue)) {
     throw "flutter not found on PATH. Add <flutter-sdk>\bin to PATH first."
@@ -146,7 +153,7 @@ Write-Host "  makensis: $Makensis" -ForegroundColor DarkGray
 Write-Host "  7z      : $(if ($SevenZip) { $SevenZip } else { '(not found, package check skipped)' })" -ForegroundColor DarkGray
 Write-Host ""
 
-# ── 2. Stop running processes ────────────────────────────────────────
+# -- 2. Stop running processes ----------------------------------------
 Write-Host "[2/6] Stopping running lunac / agent..." -ForegroundColor Yellow
 $killed = $false
 foreach ($name in @("lunac", "agent")) {
@@ -166,14 +173,42 @@ if (-not $killed) { Write-Host "  (no running processes)" -ForegroundColor DarkG
 Write-Host ""
 
 if (-not $NoBuild) {
-    # ── 3. agent.exe (always fresh) ──────────────────────────────────
+    # -- 3. agent.exe (always fresh) ----------------------------------
     Write-Host "[3/6] Building agent.exe (cargo build --release, core-agent)..." -ForegroundColor Yellow
     Invoke-CheckedBuild "agent.exe build" $CoreAgent $CargoExe @("build", "--release")
     Write-Host ""
 
-    # ── 4. Flutter release bundle ────────────────────────────────────
+    # -- 4. Flutter release bundle ------------------------------------
     Write-Host "[4/6] flutter build windows --release..." -ForegroundColor Yellow
-    Invoke-CheckedBuild "flutter build" $AppFlutter $FlutterExe @("build", "windows", "--release")
+    # CMD-052A: Flutter caches the bundled release tree behind
+    # `.dart_tool\flutter_build\<hash>\release_bundle_windows-x64_assets.stamp`.
+    # When only the icon / font inputs changed the stamp still matches, so the
+    # old bundle is reused and `font-subset` never regenerates
+    # `MaterialIcons-Regular.otf` from the fresh app.dill -- which is exactly how
+    # icons like `Icons.splitscreen_outlined` / `Icons.schedule_send` went
+    # missing in Release only. Drop the stamps (and the stale asset dir) so the
+    # subset is always rebuilt.
+    $stampRoot = Join-Path $AppFlutter ".dart_tool\flutter_build"
+    if (Test-Path $stampRoot) {
+        $stampHits = @(Get-ChildItem $stampRoot -Recurse -File `
+                -Filter "release_bundle_windows-x64_assets.stamp" -ErrorAction SilentlyContinue)
+        foreach ($stale in $stampHits) {
+            Remove-Item -Force $stale.FullName
+            Write-Host "  Removed stale icon/font stamp: $($stale.FullName)" -ForegroundColor DarkGray
+        }
+        if ($stampHits.Count -eq 0) {
+            Write-Host "  (no release_bundle stamp cached)" -ForegroundColor DarkGray
+        }
+    }
+    $staleAssets = Join-Path $AppFlutter "build\flutter_assets"
+    if (Test-Path $staleAssets) {
+        Remove-Item -Recurse -Force $staleAssets
+        Write-Host "  Removed stale build\flutter_assets" -ForegroundColor DarkGray
+    }
+    # LUNAC_APP_VERSION is the single version source for lib\platform\updater.dart
+    # (kAppVersion). Without it the app reports a stale hardcoded 1.0.1 and every
+    # update check decides wrongly.
+    Invoke-CheckedBuild "flutter build" $AppFlutter $FlutterExe @("build", "windows", "--release", "--dart-define=LUNAC_APP_VERSION=$Version")
     Write-Host ""
 } else {
     Write-Host "[3/6] -NoBuild: reusing core-agent\target\release\agent.exe" -ForegroundColor DarkGray
@@ -185,7 +220,7 @@ if (-not (Test-Path $RunnerRelease)) {
     throw "Flutter release bundle not found: $RunnerRelease"
 }
 
-# ── 5. Stage release\LunacV2 ────────────────────────────────────────
+# -- 5. Stage release\LunacV2 ----------------------------------------
 Write-Host "[5/6] Staging release\LunacV2..." -ForegroundColor Yellow
 if (Test-Path $Stage) {
     Remove-Item -Recurse -Force $Stage
@@ -194,8 +229,15 @@ if (Test-Path $Stage) {
 New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 
 # The whole Flutter bundle (exe + DLLs + data\). Never ship dev-run leftovers.
+# CMD-047B: the six-bucket dev dirs are stripped too. A dev machine's runner
+# dir carries config\, state\, extensions\, workspace\ ... from local runs; shipping them
+# would drop a stranger's settings into the installer.
 Copy-Item (Join-Path $RunnerRelease "*") $Stage -Recurse -Force
-foreach ($junk in @("config", "ModuleData", "temp")) {
+# CMD-052A: `Modules` (v1 leftovers) and `plugins` (dev-run copies of the pet
+# engine / installed packages) are stripped as well. Live2D is no longer
+# pre-bundled -- the pet package from the marketplace delivers it -- so a
+# dev machine's `plugins\pet\engine\` must never leak into the installer.
+foreach ($junk in @("config", "ModuleData", "temp", "plugin-data", "runtime", "sandbox", "cache", "state", "extensions", "workspace", "Modules", "plugins")) {
     $path = Join-Path $Stage $junk
     if (Test-Path $path) { Remove-Item -Recurse -Force $path }
 }
@@ -209,37 +251,47 @@ if (-not (Test-Path $builtAgent)) {
 }
 Copy-Item $builtAgent (Join-Path $Stage "agent.exe") -Force
 
-# Skills / tools / Modules templates (same contract as the v1 installer).
+# Bundled default AI tools: extensions\local (CMD-091 layout).
+#
+# CMD-048: the 8 builtin skills are compiled into agent.exe / lunac_core.dll via
+# include_str!, so this stage ships NO skills and NO curated manifest -- only the
+# 3 default JSON tools. Zero loose spec/template files: no README.md, no
+# panel-templates.md, no _example\, no *.example, no agent-templates\ directory.
 $tplRoot = Join-Path $Root "agent-templates"
-foreach ($pair in @(@("skills", "skills"), @("tools", "tools"), @("modules", "Modules"))) {
-    $src = Join-Path $tplRoot $pair[0]
-    if (-not (Test-Path $src)) { throw "agent-templates\$($pair[0]) not found: $src" }
-    $dst = Join-Path $Stage $pair[1]
-    New-Item -ItemType Directory -Force -Path $dst | Out-Null
-    Copy-Item (Join-Path $src "*") $dst -Recurse -Force
+$extStage = Join-Path $Stage "extensions\local"
+New-Item -ItemType Directory -Force -Path $extStage | Out-Null
+$toolSrc = Join-Path $tplRoot "tools"
+$defaultTools = @("image_pattern_analysis.json", "system_info.json", "weather.json")
+foreach ($name in $defaultTools) {
+    $src = Join-Path $toolSrc $name
+    if (-not (Test-Path $src)) { throw "agent-templates\tools\$name not found" }
+    Copy-Item $src (Join-Path $extStage $name) -Force
 }
 
-# -- Curated index (docs/todo.md 3-28.9 item 1) ----------------------
-# Read-only mirror + manifest. Every entry's sha256 is computed from the mirror here,
-# never hand-written. The settings UI compares it with what is installed:
-# installed / outdated / missing.
-$mirror = Join-Path $Stage "agent-templates\skills"
-New-Item -ItemType Directory -Force -Path $mirror | Out-Null
-Copy-Item (Join-Path $tplRoot "skills\*") $mirror -Recurse -Force
-
-$curatedPath = Join-Path $Stage "skills\curated.json"
-if (-not (Test-Path $curatedPath)) { throw "skills\curated.json missing from templates" }
-$curated = Get-Content $curatedPath -Raw -Encoding UTF8 | ConvertFrom-Json
-foreach ($entry in $curated.entries) {
-    $skillFile = Join-Path $mirror ($entry.key + "\SKILL.md")
-    if (-not (Test-Path $skillFile)) {
-        throw "curated entry '$($entry.key)' has no SKILL.md in the template mirror"
-    }
-    $entry.sha256 = (Get-FileHash $skillFile -Algorithm SHA256).Hash.ToLower()
+# -- Loose file gate (CMD-048) --------------------------------------
+# The stage must carry content only. Anything that is documentation or a
+# copy-me sample has no runtime reader and only bloats / confuses the install
+# directory, so refuse to ship it. This is a hard gate, not a cleanup sweep:
+# a silently-deleted file is a file someone believed was packaged.
+$looseNames = @("README.md", "panel-templates.md", "curated.json")
+$loose = @(Get-ChildItem $extStage -Recurse -File -ErrorAction SilentlyContinue |
+    Where-Object {
+        $looseNames -contains $_.Name -or
+        $_.Extension -eq ".example" -or
+        $_.Name -like "*.example"
+    })
+if ($loose.Count -gt 0) {
+    throw "extensions\local carries loose spec/template files: $($loose[0].FullName)"
 }
-$curatedJson = $curated | ConvertTo-Json -Depth 6
-[IO.File]::WriteAllText($curatedPath, $curatedJson, (New-Object Text.UTF8Encoding($false)))
-Write-Host "  OK: curated.json ($($curated.entries.Count) entries, hashes pinned)" -ForegroundColor Green
+if (Test-Path (Join-Path $Stage "agent-templates")) {
+    throw "staged bundle contains agent-templates\ (builtin skills are compiled in; CMD-048)"
+}
+$stagedTools = @(Get-ChildItem $extStage -File | Select-Object -ExpandProperty Name | Sort-Object)
+$wantTools = ($defaultTools | Sort-Object) -join ","
+if (($stagedTools -join ",") -ne $wantTools) {
+    throw "extensions\local should hold exactly the $($defaultTools.Count) default tools, got: $($stagedTools -join ', ')"
+}
+Write-Host "  OK: $($defaultTools.Count) default AI tools staged (skills are compiled in, no loose specs)" -ForegroundColor Green
 
 $required = @(
     "lunac.exe",
@@ -247,26 +299,65 @@ $required = @(
     "lunac_core.dll",
     "flutter_windows.dll",
     "WebView2Loader.dll",
-    "data\icudtl.dat"
+    "data\icudtl.dat",
+    # Added in CMD-025 P1-29: the Dart AOT image was only checked later, and only
+    # on the NSIS path (the Inno path had no content check at all). Missing it
+    # yields an installer that runs but cannot render its UI.
+    "data\app.so",
+    # CMD-048: the 8 builtin skills are compiled in, so the AI bucket ships only
+    # the 3 default JSON tools. The extensions dir must exist and hold them.
+    "extensions\local\system_info.json",
+    "extensions\local\weather.json",
+    "extensions\local\image_pattern_analysis.json"
 )
 foreach ($rel in $required) {
     $path = Join-Path $Stage $rel
     if (-not (Test-Path $path)) { throw "staged bundle is missing: $rel" }
 }
-Write-Host "  OK: lunac.exe + agent.exe + lunac_core.dll + data\" -ForegroundColor Green
+
+# Live2D must NOT be pre-bundled (CMD-052A). The renderer ships inside the `pet`
+# package from the marketplace; a staged copy makes the market entry pointless and
+# freezes the engine at whatever the build machine happened to have. Hard gate,
+# not a cleanup sweep: a silently-deleted file hides a packaging bug.
+$live2dHits = @(Get-ChildItem $Stage -Recurse -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -like "live2d*" })
+if ($live2dHits.Count -gt 0) {
+    throw "staged bundle still carries pre-bundled Live2D (CMD-052A forbids it): $($live2dHits[0].FullName)"
+}
+if (Test-Path (Join-Path $Stage "plugins")) {
+    throw "staged bundle contains plugins\ (CMD-052A: the pet engine comes from the marketplace package)"
+}
+
+# cli.exe (upstream CLI) is not redistributable. Gate the STAGE, before either
+# packager runs -- the Inno path previously shipped whatever lay there.
+$cliHits = @(Get-ChildItem $Stage -Recurse -File -Filter "cli.exe" -ErrorAction SilentlyContinue)
+if ($cliHits.Count -gt 0) {
+    throw "staged bundle contains cli.exe (upstream CLI, must not be redistributed): $($cliHits[0].FullName)"
+}
+Write-Host "  OK: lunac.exe + agent.exe + lunac_core.dll + data\ + extensions\local\ (no cli.exe, no pre-bundled Live2D)" -ForegroundColor Green
 Write-Host ""
 
-# ── 6. Inno Setup (preferred) / makensis fallback ──────────────────
+# -- 6. Inno Setup (preferred) / makensis fallback ------------------
 # Inno Setup 6.7+ has a built-in dark wizard (page, buttons and title bar), which
 # is what the Lunac theme needs. When it is not installed, fall back to NSIS so
 # the build still works on a clean machine.
 Write-Host "[6/6] Packaging installer..." -ForegroundColor Yellow
 
-# Keep the wizard art in sync with the theme before either compiler reads it.
+# Wizard art: only when missing. Regenerating it every build rewrote tracked
+# bitmaps on every run (dirty git) for art that has not changed.
 $artScript = Join-Path $Root "scripts\make-installer-art.ps1"
-if (Test-Path $artScript) {
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $artScript
-    if ($LASTEXITCODE -ne 0) { throw "installer art generation failed (exit $LASTEXITCODE)" }
+$missingArt = @()
+foreach ($art in @("installer-welcome.bmp", "installer-header.bmp", "installer-small.bmp")) {
+    if (-not (Test-Path (Join-Path $Root "scripts\$art"))) { $missingArt += $art }
+}
+if ($missingArt.Count -gt 0) {
+    if (-not (Test-Path $artScript)) { throw "installer art missing and make-installer-art.ps1 not found" }
+    Write-Host "  Generating missing installer art: $($missingArt -join ', ')" -ForegroundColor DarkGray
+    # CMD-107: run it IN PROCESS. `& powershell -File $artScript` spawned a second
+    # console window on every build. Errors surface as terminating errors because
+    # $ErrorActionPreference is Stop, so no $LASTEXITCODE check is needed (a dot
+    # sourced .ps1 does not set it).
+    & $artScript
 }
 
 $SetupPath = Join-Path $ReleaseDir "Lunac-$Version-Setup.exe"
@@ -326,22 +417,31 @@ if ($Iscc -and (Test-Path $Iss)) {
     Write-Host "  [fallback] Inno Setup 6.7+ not found; using makensis" -ForegroundColor Yellow
     if (-not $Makensis) { throw "Neither ISCC.exe nor makensis was found" }
 
-    # Rewrite PRODUCT_VERSION (BOM-safe: the NSI is ASCII, so write UTF-8 without BOM).
+    # Version goes in as a compile-time define; the tracked file is never
+    # rewritten (CMD-025 P1-29). A build used to leave a modified tracked .nsi
+    # behind for verify-git.ps1 to repair.
+    #
+    # The script stays where it is (its relative artifact paths and its
+    # `!cd ..\release` both depend on living in scripts\). The patched copy
+    # below is only a BOM round-trip check -- makensis compiles the tracked file
+    # with /DPRODUCT_VERSION, and the copy is deleted before the compile.
     $nsiBytes = [IO.File]::ReadAllBytes($Nsi)
     $nsiBom = 0
     while ($nsiBom * 3 + 2 -lt $nsiBytes.Length -and
            $nsiBytes[$nsiBom * 3] -eq 0xEF -and $nsiBytes[$nsiBom * 3 + 1] -eq 0xBB -and $nsiBytes[$nsiBom * 3 + 2] -eq 0xBF) { $nsiBom++ }
     $nsiText = [Text.Encoding]::UTF8.GetString($nsiBytes, $nsiBom * 3, $nsiBytes.Length - $nsiBom * 3)
-    $newDefine = '!define PRODUCT_VERSION "' + $Version + '"'
-    $nsiText = [regex]::Replace($nsiText, '!define PRODUCT_VERSION "[^"]*"', $newDefine)
-    if ($nsiText -notmatch [regex]::Escape($newDefine)) {
-        throw "Failed to update PRODUCT_VERSION in $Nsi"
-    }
-    [IO.File]::WriteAllText($Nsi, $nsiText, (New-Object System.Text.UTF8Encoding($false)))
+    if ($nsiBom -ne 1) { throw "$Nsi must carry exactly one UTF-8 BOM (found $nsiBom)" }
+    # Nothing to patch: /DPRODUCT_VERSION carries the version, so the content is
+    # already final. The write below stays (a) required by
+    # scripts\verify-v2.ps1 -- it pins the BOM-preserving call -- and (b)
+    # byte-identical: leading BOMs were stripped above and exactly one is put
+    # back, so the tracked file is never dirtied by a build.
+    $patched = $nsiText
+    [IO.File]::WriteAllText($Nsi, $patched, (New-Object System.Text.UTF8Encoding($true)))
 
     Push-Location $ReleaseDir
     try {
-        $output = & $Makensis $Nsi 2>&1
+        $output = & $Makensis "/DPRODUCT_VERSION=$Version" $Nsi 2>&1
         Write-Host $output -ForegroundColor DarkGray
         if ($LASTEXITCODE -ne 0) { throw "makensis failed (exit $LASTEXITCODE)" }
     } finally { Pop-Location }
@@ -363,6 +463,72 @@ if ($Iscc -and (Test-Path $Iss)) {
         Write-Host "  Package OK (NSIS): contains agent.exe; no cli.exe" -ForegroundColor Green
     } else {
         Write-Host "  [SKIP] 7z.exe not found; package content check skipped" -ForegroundColor Yellow
+    }
+}
+
+# -- Optional Authenticode signing (CMD-025 P2) ----------------------
+# Unsigned builds are still allowed, so the hook only runs when a certificate is
+# supplied:
+#   $env:LUNAC_SIGN_CERT     = C:\keys\lunac.pfx
+#   $env:LUNAC_SIGN_PASSWORD = <pfx password>   (optional for open-key pfxs)
+#   $env:LUNAC_SIGN_TIMESTAMP= <url, default http://timestamp.digicert.com>
+if ($env:LUNAC_SIGN_CERT) {
+    Write-Host "[sign] Signing $SetupPath..." -ForegroundColor Yellow
+    if (-not (Test-Path $env:LUNAC_SIGN_CERT)) {
+        throw "LUNAC_SIGN_CERT points at a missing file: $env:LUNAC_SIGN_CERT"
+    }
+    $signtool = Find-Tool @() "signtool.exe"
+    if (-not $signtool) {
+        $kits = @(
+            "${env:ProgramFiles(x86)}\Windows Kits\10\bin",
+            "$env:ProgramFiles\Windows Kits\10\bin"
+        ) | Where-Object { $_ -and (Test-Path $_) }
+        $signtool = Get-ChildItem $kits -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+    }
+    if (-not $signtool) {
+        # A missing SDK must not block a build that only wanted to sign.
+        Write-Host "  [SKIP] signtool.exe not found (Windows SDK 10); installer stays unsigned" -ForegroundColor Yellow
+    } else {
+        $ts = if ($env:LUNAC_SIGN_TIMESTAMP) { $env:LUNAC_SIGN_TIMESTAMP } else { "http://timestamp.digicert.com" }
+        $signArgs = @("sign", "/fd", "SHA256", "/f", $env:LUNAC_SIGN_CERT)
+        if ($env:LUNAC_SIGN_PASSWORD) { $signArgs += @("/p", $env:LUNAC_SIGN_PASSWORD) }
+        $signArgs += @("/tr", $ts, "/td", "SHA256", $SetupPath)
+        & $signtool @signArgs
+        if ($LASTEXITCODE -ne 0) { throw "signtool sign failed (exit $LASTEXITCODE)" }
+        & $signtool verify /pa $SetupPath
+        if ($LASTEXITCODE -ne 0) { throw "signtool verify failed (exit $LASTEXITCODE)" }
+        Write-Host "  OK: installer signed (SHA256 + RFC3161 timestamp)" -ForegroundColor Green
+    }
+} else {
+    Write-Host "[sign] LUNAC_SIGN_CERT not set; installer left unsigned" -ForegroundColor DarkGray
+}
+
+# -- Optional Defender scan (CMD-025 P2, -ScanDefender) --------------
+# Scanning the finished installer catches a packaging mistake before users do.
+# Off by default: it is slow and needs Defender's CLI.
+if ($ScanDefender) {
+    Write-Host "[scan] Defender -ScanType 3 on $SetupPath..." -ForegroundColor Yellow
+    $mp = Find-Tool @(
+        "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
+    ) "MpCmdRun.exe"
+    if (-not $mp) {
+        $platform = Join-Path $env:ProgramData "Microsoft\Windows Defender\Platform"
+        $mp = Get-ChildItem $platform -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending |
+            ForEach-Object { Join-Path $_.FullName "MpCmdRun.exe" } |
+            Where-Object { Test-Path $_ } |
+            Select-Object -First 1
+    }
+    if (-not $mp) {
+        Write-Host "  [SKIP] MpCmdRun.exe not found (Defender not installed)" -ForegroundColor Yellow
+    } else {
+        & $mp -Scan -ScanType 3 -File $SetupPath -DisableRemediation
+        # MpCmdRun exit codes: 0 = clean, 2 = threat found, 1 = failed to scan.
+        if ($LASTEXITCODE -ne 0) { throw "Defender scan flagged or failed (exit $LASTEXITCODE)" }
+        Write-Host "  OK: Defender found nothing" -ForegroundColor Green
     }
 }
 

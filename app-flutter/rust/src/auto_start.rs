@@ -512,13 +512,10 @@ mod imp {
                     1
                 }
             }
-            "delete" => {
-                if delete_logon_task().is_ok() {
+            "delete"
+                if delete_logon_task().is_ok() => {
                     0
-                } else {
-                    1
                 }
-            }
             _ => 1,
         }
     }

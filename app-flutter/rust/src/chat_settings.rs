@@ -40,7 +40,7 @@ fn run_mode_profile(mode: &str) -> &'static str {
 
 /// 工具黑名单候选（与 v1 `TOOL_BLACKLIST_CANDIDATES` 同名单；MCP 用户工具名运行期才知道，
 /// 不在此列）。
-pub const TOOL_CANDIDATES: [&str; 35] = [
+pub const TOOL_CANDIDATES: [&str; 37] = [
     "Read",
     "Write",
     "Edit",
@@ -76,6 +76,8 @@ pub const TOOL_CANDIDATES: [&str; 35] = [
     "WebBrowser",
     "ImageMeasure",
     "ImageAnnotate",
+    "ComputerUse",
+    "SetWorkspace",
 ];
 
 /// 对话设置（缺省值与 v1 一致：思考开、白名单、工作区档）。
@@ -128,6 +130,11 @@ pub fn config_path(root: &Path) -> PathBuf {
 
 pub fn persona_path(root: &Path) -> PathBuf {
     root.join("config").join("persona.md")
+}
+
+/// CMD-078：桌宠人格落点（与 `pet.rs::persona_path()` / `memory.rs` 同一份文件）。
+pub fn pet_persona_path(root: &Path) -> PathBuf {
+    root.join("config").join("pet-persona.md")
 }
 
 /// 生效中的工作区 + 「是否为用户选定」。
@@ -379,8 +386,8 @@ pub fn persona_text(root: &Path) -> String {
     fs::read_to_string(persona_path(root)).unwrap_or_default()
 }
 
-/// 校验 + 写人格。空文本合法：语义是「恢复内置人格」。
-pub fn save_persona(root: &Path, text: &str) -> Result<(), String> {
+/// 校验 + 写人格文件（空文本合法：语义是「恢复内置人格」）。
+fn write_persona_text(path: &Path, text: &str) -> Result<(), String> {
     let n = text.chars().count();
     if n > MAX_PERSONA_CHARS {
         return Err(format!(
@@ -390,11 +397,494 @@ pub fn save_persona(root: &Path, text: &str) -> Result<(), String> {
     if text.contains('\0') {
         return Err("人格文本不能含空字符（NUL）".to_string());
     }
-    let path = persona_path(root);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
     }
-    fs::write(&path, text).map_err(|e| format!("写不进 {}：{e}", path.display()))
+    fs::write(path, text).map_err(|e| format!("写不进 {}：{e}", path.display()))
+}
+
+/// 校验 + 写 AI 人格原文。
+pub fn save_persona(root: &Path, text: &str) -> Result<(), String> {
+    write_persona_text(&persona_path(root), text)
+}
+
+// ── CMD-078：多预设人格库（`config/personas.json`）─────────────────────
+//
+// 为什么要有这一层：`persona.md` / `pet-persona.md` 是 core-agent / pet.rs 的**唯一**
+// 读取口径，不能改；多预设只能落在旁边的 `personas.json`，再由宿主把「当前生效」
+// 的那一条编译成 role + prompt 同步回两个 .md。这样旧组件一行不用改，用户又能保存
+// 任意多条 AI / Pet 人格，并保证 AI 与桌宠互不串味。
+
+/// 人格作用域：AI / 桌宠 / 两者通用。
+pub const PERSONA_SCOPES: [&str; 3] = ["ai", "pet", "both"];
+
+/// 一个可保存的人格预设。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Persona {
+    pub id: String,
+    pub name: String,
+    /// `ai` / `pet` / `both`
+    pub scope: String,
+    /// 角色设定（编译时排在 prompt 前面）。
+    pub role: String,
+    /// 具体提示词正文。
+    pub prompt: String,
+    /// 可选思考力度：`off` / `low` / `medium` / `high` / 空。
+    pub thinking_effort: String,
+    /// 内置预设标记（供界面区分，不影响读写）。
+    pub builtin: bool,
+}
+
+impl Persona {
+    /// 写进 `persona.md` / `pet-persona.md` 的编译文本：role + 空行 + prompt，
+    /// 并按与 `.md` 同一上限截断（够长时不切开 UTF-8 字符）。
+    fn compiled_text(&self) -> String {
+        let mut text = String::new();
+        let role = self.role.trim();
+        let prompt = self.prompt.trim();
+        if !role.is_empty() {
+            text.push_str(role);
+        }
+        if !prompt.is_empty() {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(prompt);
+        }
+        truncate_chars(&text, MAX_PERSONA_CHARS)
+    }
+
+    fn matches_scope(&self, scope: &str) -> bool {
+        self.scope == scope || self.scope == "both"
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "scope": self.scope,
+            "role": self.role,
+            "prompt": self.prompt,
+            "thinkingEffort": self.thinking_effort,
+            "builtin": self.builtin,
+        })
+    }
+}
+
+/// 多预设人格库（`config/personas.json` 的内存形态）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct PersonaStore {
+    pub active_ai_id: String,
+    pub active_pet_id: String,
+    pub personas: Vec<Persona>,
+}
+
+impl PersonaStore {
+    fn active_ai(&self) -> Option<&Persona> {
+        self.personas
+            .iter()
+            .find(|p| p.id == self.active_ai_id && p.matches_scope("ai"))
+    }
+
+    fn active_pet(&self) -> Option<&Persona> {
+        self.personas
+            .iter()
+            .find(|p| p.id == self.active_pet_id && p.matches_scope("pet"))
+    }
+
+    fn normalize_active_ids(&mut self) {
+        let ai_ok = self
+            .personas
+            .iter()
+            .any(|p| p.id == self.active_ai_id && p.matches_scope("ai"));
+        if !ai_ok {
+            self.active_ai_id = self
+                .personas
+                .iter()
+                .find(|p| p.matches_scope("ai"))
+                .map(|p| p.id.clone())
+                .unwrap_or_default();
+        }
+        let pet_ok = self
+            .personas
+            .iter()
+            .any(|p| p.id == self.active_pet_id && p.matches_scope("pet"));
+        if !pet_ok {
+            self.active_pet_id = self
+                .personas
+                .iter()
+                .find(|p| p.matches_scope("pet"))
+                .map(|p| p.id.clone())
+                .unwrap_or_default();
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "activeAiId": self.active_ai_id,
+            "activePetId": self.active_pet_id,
+            "personas": self.personas.iter().map(Persona::to_json).collect::<Vec<_>>(),
+        })
+    }
+}
+
+pub fn personas_path(root: &Path) -> PathBuf {
+    root.join("config").join("personas.json")
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    text.chars().take(max).collect()
+}
+
+fn json_text(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+/// 3 条内置起始预设（全新安装 / `personas.json` 损坏时使用）。
+fn starter_personas() -> Vec<Persona> {
+    vec![
+        Persona {
+            id: "default-assistant".to_string(),
+            name: "通用助手".to_string(),
+            scope: "ai".to_string(),
+            role: "你是 Lunac 的通用 AI 助手。".to_string(),
+            prompt: "回答准确、简洁，先给结论再给必要细节；不确定时明确说明，不编造事实。"
+                .to_string(),
+            thinking_effort: String::new(),
+            builtin: true,
+        },
+        Persona {
+            id: "code-engineer".to_string(),
+            name: "代码工程师".to_string(),
+            scope: "ai".to_string(),
+            role: "你是一名严谨的软件工程师。".to_string(),
+            prompt: "先读懂现有代码与约束，再做最小改动；保持项目风格一致，完成后说明验证结果。"
+                .to_string(),
+            thinking_effort: String::new(),
+            builtin: true,
+        },
+        Persona {
+            id: "warm-pet".to_string(),
+            name: "温暖桌宠".to_string(),
+            scope: "pet".to_string(),
+            role: "你是 Lunac 的桌宠伙伴。".to_string(),
+            prompt: "用温暖、简短、口语化的方式回应，关心用户状态，不抢话题、不长篇大论。"
+                .to_string(),
+            thinking_effort: String::new(),
+            builtin: true,
+        },
+    ]
+}
+
+/// 解析一条人格（`id` 与合法 `scope` 必填；坏条目在加载时跳过、在保存时报错）。
+fn persona_from_value(value: &Value) -> Option<Persona> {
+    if !value.is_object() {
+        return None;
+    }
+    let id = json_text(value, "id");
+    if id.is_empty() {
+        return None;
+    }
+    let scope = json_text(value, "scope");
+    if !PERSONA_SCOPES.contains(&scope.as_str()) {
+        return None;
+    }
+    let name = {
+        let name = json_text(value, "name");
+        if name.is_empty() {
+            id.clone()
+        } else {
+            name
+        }
+    };
+    let role = value
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let prompt = value
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if role.contains('\0') || prompt.contains('\0') {
+        return None;
+    }
+    let thinking_effort = {
+        let effort = json_text(value, "thinkingEffort").to_ascii_lowercase();
+        if matches!(effort.as_str(), "off" | "low" | "medium" | "high") {
+            effort
+        } else {
+            String::new()
+        }
+    };
+    Some(Persona {
+        id,
+        name,
+        scope,
+        role,
+        prompt,
+        thinking_effort,
+        builtin: value
+            .get("builtin")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+/// 首次读时把旧版单文件人格迁移成一条预设（非空才迁移）。
+fn migrate_persona_file(root: &Path, id: &str, name: &str, scope: &str) -> Option<Persona> {
+    let raw = if scope == "pet" {
+        fs::read_to_string(pet_persona_path(root))
+    } else {
+        fs::read_to_string(persona_path(root))
+    }
+    .ok()?;
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some(Persona {
+        id: id.to_string(),
+        name: name.to_string(),
+        scope: scope.to_string(),
+        role: String::new(),
+        prompt: truncate_chars(text, MAX_PERSONA_CHARS),
+        thinking_effort: String::new(),
+        builtin: false,
+    })
+}
+
+/// 读 `personas.json`；缺失 / 无有效条目时播种 3 条内置预设，并迁移旧 `.md`。
+///
+/// 返回的 `bool` = 本次是否新播种（调用方据此决定是否落盘 + 同步 `.md`）。
+fn load_or_seed_personas(root: &Path) -> (PersonaStore, bool) {
+    let path = personas_path(root);
+    let existing = fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    if let Some(value) = existing {
+        let items = value
+            .get("personas")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut personas: Vec<Persona> = Vec::new();
+        for item in &items {
+            let Some(persona) = persona_from_value(item) else {
+                continue;
+            };
+            if personas.iter().any(|p| p.id == persona.id) {
+                continue;
+            }
+            personas.push(persona);
+        }
+        if !personas.is_empty() {
+            let mut store = PersonaStore {
+                active_ai_id: json_text(&value, "activeAiId"),
+                active_pet_id: json_text(&value, "activePetId"),
+                personas,
+            };
+            store.normalize_active_ids();
+            return (store, false);
+        }
+    }
+
+    // 全新安装（或文件损坏）：3 条内置预设 + 旧 .md 迁移。
+    let mut personas = starter_personas();
+    let mut active_ai_id = "default-assistant".to_string();
+    let mut active_pet_id = "warm-pet".to_string();
+    if let Some(persona) =
+        migrate_persona_file(root, "imported-ai", "已导入的 AI 人格", "ai")
+    {
+        active_ai_id = persona.id.clone();
+        personas.push(persona);
+    }
+    if let Some(persona) =
+        migrate_persona_file(root, "imported-pet", "已导入的桌宠人格", "pet")
+    {
+        active_pet_id = persona.id.clone();
+        personas.push(persona);
+    }
+    let mut store = PersonaStore {
+        active_ai_id,
+        active_pet_id,
+        personas,
+    };
+    store.normalize_active_ids();
+    (store, true)
+}
+
+fn write_personas_file(root: &Path, store: &PersonaStore) -> Result<(), String> {
+    let path = personas_path(root);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
+    }
+    let text = serde_json::to_string_pretty(&store.to_json())
+        .map_err(|e| format!("序列化人格库失败：{e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, text).map_err(|e| format!("写人格库失败（{}）：{e}", tmp.display()))?;
+    fs::rename(&tmp, &path)
+        .map_err(|e| format!("替换人格库失败（{}）：{e}", path.display()))
+}
+
+/// 把当前生效的 AI / Pet 人格同步回两个 `.md`（core-agent / pet.rs 的唯一口径）。
+fn sync_persona_files(root: &Path, store: &PersonaStore) -> Result<(), String> {
+    if let Some(persona) = store.active_ai() {
+        write_persona_text(&persona_path(root), &persona.compiled_text())?;
+    }
+    if let Some(persona) = store.active_pet() {
+        write_persona_text(&pet_persona_path(root), &persona.compiled_text())?;
+    }
+    Ok(())
+}
+
+/// 读人格库（JSON 字符串）；首次读取会播种 / 迁移并立即落盘。
+pub fn personas_json(root: &Path) -> String {
+    let (store, seeded) = load_or_seed_personas(root);
+    if seeded {
+        let _ = write_personas_file(root, &store);
+        let _ = sync_persona_files(root, &store);
+    }
+    serde_json::to_string(&store.to_json()).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// 保存整个（或部分）人格库：`personas` 给出时整体替换，`activeAiId` /
+/// `activePetId` 可就地切换。返回保存后的 JSON。
+pub fn save_personas(root: &Path, patch: &Value) -> Result<String, String> {
+    let object = patch
+        .as_object()
+        .ok_or_else(|| "人格库必须是 JSON 对象".to_string())?;
+    let mut store = load_or_seed_personas(root).0;
+
+    if let Some(items) = object.get("personas") {
+        let array = items
+            .as_array()
+            .ok_or_else(|| "personas 必须是数组".to_string())?;
+        if array.is_empty() {
+            return Err("至少保留一个人格预设".to_string());
+        }
+        let mut personas: Vec<Persona> = Vec::new();
+        for (index, item) in array.iter().enumerate() {
+            let persona = persona_from_value(item)
+                .ok_or_else(|| format!("第 {} 个人格格式非法（id / scope 必填）", index + 1))?;
+            if personas.iter().any(|p| p.id == persona.id) {
+                return Err(format!("人格 id 重复：{}", persona.id));
+            }
+            personas.push(persona);
+        }
+        store.personas = personas;
+    }
+
+    if let Some(id) = object.get("activeAiId").and_then(Value::as_str) {
+        let id = id.trim();
+        if !store
+            .personas
+            .iter()
+            .any(|p| p.id == id && p.matches_scope("ai"))
+        {
+            return Err(format!("activeAiId 不是可用的 AI 人格：{id}"));
+        }
+        store.active_ai_id = id.to_string();
+    }
+    if let Some(id) = object.get("activePetId").and_then(Value::as_str) {
+        let id = id.trim();
+        if !store
+            .personas
+            .iter()
+            .any(|p| p.id == id && p.matches_scope("pet"))
+        {
+            return Err(format!("activePetId 不是可用的桌宠人格：{id}"));
+        }
+        store.active_pet_id = id.to_string();
+    }
+
+    store.normalize_active_ids();
+    write_personas_file(root, &store)?;
+    sync_persona_files(root, &store)?;
+    // Stage 3B（CMD-089）：人格镜像只是认知库的派生层，失败只记日志，绝不阻断保存。
+    if let Err(reason) = crate::mind_graph::sync_personas_store(root, &store.to_json()) {
+        eprintln!("[lunac-settings] 同步人格认知库失败: {reason}");
+    }
+    Ok(store.to_json().to_string())
+}
+
+/// 激活一条人格：`{"scope":"ai"|"pet","id":"..."}`，也接受直接传
+/// `activeAiId` / `activePetId`。返回保存后的 JSON。
+pub fn activate_persona(root: &Path, patch: &Value) -> Result<String, String> {
+    let object = patch
+        .as_object()
+        .ok_or_else(|| "激活参数必须是 JSON 对象".to_string())?;
+    let mut store = load_or_seed_personas(root).0;
+    let mut changed = false;
+
+    if let Some(scope) = object.get("scope").and_then(Value::as_str) {
+        let id = object
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| "scope 需要同时提供 id".to_string())?;
+        let wanted = match scope.trim() {
+            "ai" => Some("ai"),
+            "pet" => Some("pet"),
+            _ => return Err("scope 必须是 ai / pet".to_string()),
+        };
+        let wanted = wanted.expect("matched above");
+        if !store
+            .personas
+            .iter()
+            .any(|p| p.id == id && p.matches_scope(wanted))
+        {
+            return Err(format!("没有可用的 {wanted} 人格：{id}"));
+        }
+        if wanted == "ai" {
+            store.active_ai_id = id.to_string();
+        } else {
+            store.active_pet_id = id.to_string();
+        }
+        changed = true;
+    }
+    if let Some(id) = object.get("activeAiId").and_then(Value::as_str) {
+        let id = id.trim();
+        if !store
+            .personas
+            .iter()
+            .any(|p| p.id == id && p.matches_scope("ai"))
+        {
+            return Err(format!("activeAiId 不是可用的 AI 人格：{id}"));
+        }
+        store.active_ai_id = id.to_string();
+        changed = true;
+    }
+    if let Some(id) = object.get("activePetId").and_then(Value::as_str) {
+        let id = id.trim();
+        if !store
+            .personas
+            .iter()
+            .any(|p| p.id == id && p.matches_scope("pet"))
+        {
+            return Err(format!("activePetId 不是可用的桌宠人格：{id}"));
+        }
+        store.active_pet_id = id.to_string();
+        changed = true;
+    }
+    if !changed {
+        return Err("激活参数需要 scope + id，或 activeAiId / activePetId".to_string());
+    }
+
+    store.normalize_active_ids();
+    write_personas_file(root, &store)?;
+    sync_persona_files(root, &store)?;
+    Ok(store.to_json().to_string())
 }
 
 #[cfg(test)]
@@ -536,7 +1026,7 @@ mod tests {
         let (effective, configured) = resolve_workspace(&dir, &load(&dir));
         assert!(!configured);
         assert!(
-            effective.ends_with("transStorage"),
+            effective.ends_with("workspace"),
             "回落应用数据目录：{}",
             effective.display()
         );
@@ -618,12 +1108,107 @@ mod tests {
             .as_str()
             .unwrap()
             .replace('\\', "/")
-            .ends_with("temp/transStorage"));
+            .ends_with("workspace/workspace"));
         assert_eq!(
             value["workspaceConfigured"], false,
             "没选过工作区 ⇒ 不启用工作区锁"
         );
         assert!(value["defaultWorkspace"].as_str().is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// CMD-078：全新目录读取人格库 ⇒ 3 条内置预设 + 两个 `.md` 自动播种。
+    #[test]
+    fn personas_seed_three_presets_and_sync_markdown_files() {
+        let dir = temp_dir("personas-seed");
+        let value: Value = serde_json::from_str(&personas_json(&dir)).unwrap();
+        let personas = value["personas"].as_array().expect("personas");
+        assert_eq!(personas.len(), 3, "缺省 3 条起始预设");
+        assert_eq!(value["activeAiId"], "default-assistant");
+        assert_eq!(value["activePetId"], "warm-pet");
+        assert!(
+            personas.iter().any(|p| p["id"] == "code-engineer"),
+            "代码工程师预设必须存在"
+        );
+        assert!(personas_path(&dir).is_file(), "首次读取要落 personas.json");
+        assert_eq!(
+            persona_text(&dir),
+            "你是 Lunac 的通用 AI 助手。\n\n回答准确、简洁，先给结论再给必要细节；不确定时明确说明，不编造事实。",
+            "AI 预设要同步进 persona.md"
+        );
+        assert!(
+            fs::read_to_string(pet_persona_path(&dir))
+                .unwrap()
+                .contains("桌宠伙伴"),
+            "Pet 预设要同步进 pet-persona.md"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// CMD-078：首次读取时把旧版单文件人格迁移成预设，不丢用户原文。
+    #[test]
+    fn personas_migrate_legacy_persona_files_on_first_read() {
+        let dir = temp_dir("personas-migrate");
+        fs::create_dir_all(dir.join("config")).unwrap();
+        fs::write(persona_path(&dir), "旧 AI 人格").unwrap();
+        fs::write(pet_persona_path(&dir), "旧 Pet 人格").unwrap();
+
+        let value: Value = serde_json::from_str(&personas_json(&dir)).unwrap();
+        assert_eq!(value["activeAiId"], "imported-ai");
+        assert_eq!(value["activePetId"], "imported-pet");
+        let personas = value["personas"].as_array().unwrap();
+        assert_eq!(personas.len(), 5, "3 条起始 + 2 条迁移");
+        assert_eq!(
+            persona_text(&dir),
+            "旧 AI 人格",
+            "迁移后不能改写原有人格原文"
+        );
+        assert_eq!(
+            fs::read_to_string(pet_persona_path(&dir)).unwrap(),
+            "旧 Pet 人格"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// CMD-078：保存 / 激活 / 编辑都会把当前生效人格同步回 `.md`，并按 8000 字截断。
+    #[test]
+    fn personas_save_and_activate_sync_compiled_text() {
+        let dir = temp_dir("personas-save");
+        let value: Value = serde_json::from_str(&personas_json(&dir)).unwrap();
+        let mut personas = value["personas"].as_array().unwrap().clone();
+        personas.push(json!({
+            "id": "custom-ai",
+            "name": "自定义",
+            "scope": "ai",
+            "role": "R",
+            "prompt": "P".repeat(MAX_PERSONA_CHARS + 500),
+            "thinkingEffort": "high",
+        }));
+        let saved = save_personas(
+            &dir,
+            &json!({ "personas": personas, "activeAiId": "custom-ai" }),
+        )
+        .expect("save");
+        let saved: Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(saved["activeAiId"], "custom-ai");
+        let compiled = fs::read_to_string(persona_path(&dir)).unwrap();
+        assert_eq!(compiled.chars().count(), MAX_PERSONA_CHARS, "同步时截断");
+        assert!(compiled.starts_with("R\n\nP"));
+        assert!(!persona_text(&dir).contains('\0'));
+
+        // 切回内置预设：persona.md 跟着换。
+        activate_persona(&dir, &json!({"scope": "ai", "id": "default-assistant"}))
+            .expect("activate");
+        assert!(persona_text(&dir).contains("通用 AI 助手"));
+
+        // 作用域不符 / 未知 id 必须拒绝，不能悄悄改成别的人格。
+        assert!(
+            activate_persona(&dir, &json!({"scope": "pet", "id": "code-engineer"}))
+                .is_err(),
+            "AI 专属人格不能激活成 Pet"
+        );
+        assert!(activate_persona(&dir, &json!({"scope": "ai", "id": "missing"})).is_err());
+        assert!(save_personas(&dir, &json!({"personas": []})).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

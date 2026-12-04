@@ -6,6 +6,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lunac/platform/tuning.dart';
 import 'package:lunac/search/tuning_page.dart';
 
 void main() {
@@ -23,6 +24,159 @@ void main() {
     expect(find.text('桥接不可用'), findsWidgets);
 
     // 卸掉这一页（`initState` 起了 1.2s 轮询，不换成别的东西会留一个 pending timer）。
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('关窗时补提交 120ms 内还没落盘的调音草稿', (tester) async {
+    final drafts = <TuningDraft>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 1200,
+            height: 700,
+            child: TuningPage(
+              onClose: () {},
+              load: () => const TuningReply(
+                ok: true,
+                error: '',
+                state: TuningState.empty,
+              ),
+              onCommit: drafts.add,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.byType(Slider), findsWidgets);
+
+    // 只触发 onChanged（不触发 onChangeEnd）：这就是「拖动中」的节流态。
+    final slider = tester.widget<Slider>(find.byType(Slider).first);
+    slider.onChanged!(1.5);
+    await tester.pump();
+    expect(drafts, isEmpty, reason: '120ms 内还没有提交');
+
+    // 在防抖窗口内关窗：dispose 必须把这次草稿补提交出去。
+    await tester.pumpWidget(const SizedBox());
+    expect(drafts, hasLength(1));
+    expect(drafts.single.preampDb, 1.5);
+  });
+
+  testWidgets('拖增益推子（commit: false）也标脏，并在 dispose 时补提交（CMD-058）', (
+    tester,
+  ) async {
+    final drafts = <TuningDraft>[];
+    // `TuningState.empty` 既没有 kinds 也没有频段，`_addBand` 加出来的段
+    // `usesGain == false`（增益推子是 null），拖不动。用一份真配置起手：
+    // 一个 peaking 段 = 频率 / 增益竖拉条 / Q / 类型。
+    const state = TuningState(
+      enabled: true,
+      preset: 'custom',
+      presets: [],
+      userPresets: [],
+      kinds: [TuningKind(name: 'peaking', usesGain: true, order: 2)],
+      preampDb: 0,
+      bassDb: 0,
+      trebleDb: 0,
+      filters: [
+        TuningFilter(kind: 'peaking', freqHz: 1000, gainDb: 0, q: 0.707),
+      ],
+      graphicEq: [],
+      delayMs: 0,
+      channelCopy: [],
+      convolution: null,
+      ifElse: [],
+      channels: 2,
+      condDb: [],
+      response: TuningResponse.empty,
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 1200,
+            height: 700,
+            child: TuningPage(
+              onClose: () {},
+              load: () => const TuningReply(ok: true, error: '', state: state),
+              onCommit: drafts.add,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    // 拖动中的增益推子 = `commit: false` 那条路（每次 mousemove 都走它）。
+    // 频段的增益推子包在 RotatedBox 里（前几根横推子不是），用这个区分。
+    final gainSlider = tester.widget<Slider>(
+      find
+          .descendant(
+            of: find.byType(RotatedBox),
+            matching: find.byType(Slider),
+          )
+          .first,
+    );
+    expect(gainSlider.min, -24);
+    expect(gainSlider.max, 24);
+    gainSlider.onChanged!(6.5);
+    await tester.pump();
+    expect(drafts, isEmpty, reason: '120ms 节流窗口里还没提交');
+
+    // 立刻关窗：dispose 必须把这次拖动补提交出去（旧实现 `_dirty` 还是 false，
+    // 这一下会丢，回来就是拖动前的值）。
+    await tester.pumpWidget(const SizedBox());
+    expect(drafts, hasLength(1));
+    expect(drafts.single.filters, isNotEmpty);
+    expect(drafts.single.filters.first.gainDb, closeTo(6.5, 1e-9));
+  });
+
+  testWidgets('声道槽选中项落盘，并在重开时还原（CMD-058）', (tester) async {
+    final saved = <Map<String, dynamic>>[];
+    Future<void> pumpPage() async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 1200,
+              height: 700,
+              child: TuningPage(
+                onClose: () {},
+                load: () => const TuningReply(
+                  ok: true,
+                  error: '',
+                  state: TuningState.empty,
+                ),
+                loadSlot: () => saved.isEmpty ? null : saved.last,
+                saveSlot: saved.add,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+    }
+
+    await pumpPage();
+    // 「扬声器声道」区第一行是「全局」，第二行起是 L / R 声道槽。
+    expect(find.text('全局'), findsWidgets);
+    final left = find.text('L');
+    expect(left, findsWidgets, reason: '要有声道槽可选');
+    await tester.tap(left.first);
+    await tester.pump();
+    expect(saved, isNotEmpty, reason: '切槽要落盘');
+    expect(saved.last['slot'], 1);
+
+    // 关窗时再存一次（最后一次真值）。
+    final countBeforeDispose = saved.length;
+    await tester.pumpWidget(const SizedBox());
+    expect(saved.length, greaterThan(countBeforeDispose));
+
+    // 重开：还是上次那个槽（不是跳回「全局」）。
+    await pumpPage();
+    expect(saved.last['slot'], 1);
     await tester.pumpWidget(const SizedBox());
     await tester.pump();
   });

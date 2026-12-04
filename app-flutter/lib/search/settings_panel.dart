@@ -15,34 +15,33 @@
 //     （提供商 / 模型 / 接口地址 / API 密钥），vision 恒开。
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
-import 'dart:isolate';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import '../platform/agent.dart';
-import '../platform/ai_provider.dart';
 import '../platform/appearance.dart';
-import '../platform/curl_import.dart';
 import '../platform/app_window.dart';
 import '../platform/auto_start.dart';
-import '../platform/cron.dart';
 import '../platform/hotkey.dart';
 import '../platform/index_status.dart';
-import '../platform/mcp_config.dart';
-import '../platform/memory.dart';
-import '../platform/plugin_kv.dart';
+import '../platform/isolate_jobs.dart';
 import '../platform/plugin_market.dart';
-import '../platform/plugin_toolchain.dart';
 import '../platform/plugin_window.dart';
 import '../platform/settings.dart';
 import '../platform/shell_actions.dart';
-import '../platform/skills_admin.dart';
 import '../platform/updater.dart';
-import '../platform/usage.dart';
 import '../theme.dart';
-import 'chat_model.dart';
+import '../widgets/lunac_controls.dart';
+import 'folder_picker.dart';
+
+// 三个分区与独立小组件拆进 `settings/` 的 part 文件（同一库，私有符号仍然互通，
+// 外部 `import 'package:lunac/search/settings_panel.dart'` 的调用方零改动）：
+//   · `settings_appearance_pane.dart` 风格分区（主题 / 背景 / 取色器）；
+//   · `settings_plugins_pane.dart` 插件市场列表；
+//   · `settings_widgets.dart` 市场行、次级按钮、AI 下拉、v1 开关等小组件。
+part 'settings/settings_appearance_pane.dart';
+part 'settings/settings_plugins_pane.dart';
+part 'settings/settings_widgets.dart';
 
 /// 设置面板：搜索栏右侧圆钮 / 「设置」结果项打开。
 ///
@@ -53,6 +52,7 @@ class SettingsPanel extends StatefulWidget {
     required this.onClose,
     this.onEngineChanged,
     this.onDrag,
+    this.onOpenPlugin,
   });
 
   /// 关闭面板（Esc / 返回按钮）。
@@ -67,17 +67,24 @@ class SettingsPanel extends StatefulWidget {
   /// 接过这条通道；null 时走平台默认的 `startWindowDrag`（单测可注入以断言命中）。
   final Future<void> Function()? onDrag;
 
+  /// 「内置插件」行的「打开」：交给主界面走它自己的打开通路
+  /// （`_openChat` / `_openPet` / `_openTranslate` …）。
+  ///
+  /// CMD-052A：内置插件没有安装目录、没有 sidecar，也谈不上「卸载」，
+  /// 所以这一行的按钮只有一个「打开」，由主界面决定打开哪个面板。
+  final ValueChanged<String>? onOpenPlugin;
+
   @override
   State<SettingsPanel> createState() => _SettingsPanelState();
 }
 
-/// 设置侧边栏的分类：**逐字取 v1 `i18n.ts` 的 `settings.sidebar_*`**
-/// （常规 / 风格 / AI / 搜索 / 插件）。v1 只有这五栏，没有「关于」——
-/// 版本与更新检查在 v1 里就摆在「常规」分区，v2 自 M5v 起同样并回「常规」。
+/// 设置侧边栏的分类（常规 / 风格 / 搜索 / 插件）。
+///
+/// CMD-059：v1 的「AI」栏整栏搬进了 AI 插件自己的 `AiSettingsPanel`
+/// （对话面板「AI 设置」），设置面板不再保留这一栏 —— 一个入口比两个好。
 const List<({String id, String label})> _settingsCategories = [
   (id: 'general', label: '常规'),
   (id: 'appearance', label: '风格'),
-  (id: 'ai', label: 'AI'),
   (id: 'search', label: '搜索'),
   (id: 'plugins', label: '插件'),
 ];
@@ -135,42 +142,6 @@ class _SettingsPanelState extends State<SettingsPanel> {
   String? _updateAutoMessage;
   bool _updateAutoError = false;
 
-  // ── 常规：定时任务（v1 阶段 1：只读列表 + 立即运行；定义由 agent 侧写）──
-  CronSnapshot _cron = readCronJobs();
-  String? _cronBusyId;
-  String? _cronMessage;
-  bool _cronMessageError = false;
-
-  /// 二次确认中的 job（「无人值守可写」必须点两次；3 秒后自动复位）。
-  String? _cronWriteConfirmId;
-  Timer? _cronConfirmTimer;
-
-  // ── AI：技能（v1「设置 · AI · 技能」组）：`<exe 根>/skills/<key>/SKILL.md` ──
-  //
-  // 只做「列出 / 新建 / 编辑 / 删除 + 重启生效」；key 白名单与大小上限在 Rust 侧。
-  SkillsSnapshot _skills = const SkillsSnapshot();
-  bool _skillsLoaded = false;
-  String? _skillMessage;
-  bool _skillMessageError = false;
-
-  // ── AI：技能级记忆（§待办 3-28.10 ①）：只读列表 + 预览 + 清空 ──
-  SkillMemoryList _skillMemories = const SkillMemoryList();
-  bool _skillMemoriesLoaded = false;
-
-  // ── AI：「精选」索引（§待办 3-28.9 ①）：随包哈希钉住的 6 个官方技能 ──
-  CuratedSnapshot _curated = const CuratedSnapshot();
-  bool _curatedLoaded = false;
-  String? _curatedBusyKey;
-
-  // ── AI：工具 (MCP)（v1 `#sp-ai` 第三组）：远端服务器配置文件的唯一入口 ──
-  String? _mcpMessage;
-  bool _mcpMessageError = false;
-
-  // ── AI：用量与成本（v1 `buildUsageCostSection`：打开价表 / 更新价格 / 候选确认）──
-  PricingState _pricing = readPricingState();
-  String? _costMessage;
-  bool _costError = false;
-
   // ── 关于：安装流程状态（下载进度 / 二次确认 / 失败原因）──
   bool _installing = false;
   double? _installProgress;
@@ -217,7 +188,6 @@ class _SettingsPanelState extends State<SettingsPanel> {
 
   FileIndexStatus? _indexStatus;
   Timer? _indexTimer;
-  Timer? _cronTimer;
 
   /// 已经点过「重建索引」、等 Rust 侧 `scanning` 接管。
   bool _rebuilding = false;
@@ -243,205 +213,10 @@ class _SettingsPanelState extends State<SettingsPanel> {
   /// 磁盘上还没下完的断点（重启后也能看到「继续下载 (n%)」）。
   List<MarketPendingDownload> _marketPending = const [];
 
-  // ── AI 模型（v1 config/ai.json 的精简四项）──
-  final Map<String, dynamic> _aiConfig = readAiConfig();
-  late String _aiProvider = _initialProvider();
-  late final TextEditingController _aiUrl = TextEditingController(
-    text: _aiString('url'),
-  );
-  late final TextEditingController _aiModel = TextEditingController(
-    text: _aiString('model'),
-  );
-  late final TextEditingController _aiKey = TextEditingController(
-    text: _aiString('key'),
-  );
-  bool _aiKeyVisible = false;
-  String? _aiMessage;
-  bool _aiError = false;
-  bool _aiTesting = false;
-
-  // ── AI 下拉的自定义 / 隐藏名单（v1 localStorage 的四个键）──
-  // v1：`lunac-custom-providers` / `lunac-hidden-providers` / `lunac-custom-models`
-  // / `lunac-hidden-models`；v2 没有 WebView，落 `config/ai.json` 的同名 camelCase 键。
-  late final List<String> _customProviders = _aiStringList('customProviders');
-  late final List<String> _hiddenProviders = _aiStringList('hiddenProviders');
-  late final Map<String, List<String>> _customModels = _aiModelMap(
-    'customModels',
-  );
-  late final Map<String, List<String>> _hiddenModels = _aiModelMap(
-    'hiddenModels',
-  );
-
-  List<String> _aiStringList(String key) {
-    final value = _aiConfig[key];
-    if (value is! List) {
-      return <String>[];
-    }
-    return [
-      for (final item in value)
-        if (item is String && item.trim().isNotEmpty) item.trim(),
-    ];
-  }
-
-  Map<String, List<String>> _aiModelMap(String key) {
-    final value = _aiConfig[key];
-    if (value is! Map) {
-      return <String, List<String>>{};
-    }
-    return {
-      for (final entry in value.entries)
-        if (entry.key is String && entry.value is List)
-          entry.key as String: [
-            for (final item in entry.value as List)
-              if (item is String && item.trim().isNotEmpty) item.trim(),
-          ],
-    };
-  }
-
-  /// 把四个名单落盘（只覆盖这四个键，`provider` / `key` 等由「保存」按钮管）。
-  void _persistAiLists() {
-    saveAiConfig({
-      'customProviders': _customProviders,
-      'hiddenProviders': _hiddenProviders,
-      'customModels': _customModels,
-      'hiddenModels': _hiddenModels,
-    });
-  }
-
-  /// 供应商下拉的选项：内置预设（去掉隐藏）+ 自定义供应商 + 当前值兜底。
-  List<_AiOption> get _providerOptions {
-    final out = <_AiOption>[];
-    for (final preset in aiProviderPresets) {
-      if (_hiddenProviders.contains(preset.key)) {
-        continue;
-      }
-      out.add(_AiOption(value: preset.key, label: preset.label));
-    }
-    for (final key in _customProviders) {
-      if (_hiddenProviders.contains(key) ||
-          aiProviderPresets.any((preset) => preset.key == key)) {
-        continue;
-      }
-      out.add(_AiOption(value: key, label: key));
-    }
-    if (!out.any((option) => option.value == _aiProvider)) {
-      out.add(_AiOption(value: _aiProvider, label: _aiProvider));
-    }
-    return out;
-  }
-
-  /// 模型下拉的选项：该供应商的常用模型（去掉隐藏）+ 自定义模型 + 当前值兜底。
-  List<_AiOption> get _modelOptions {
-    final out = <_AiOption>[];
-    final hidden = _hiddenModels[_aiProvider] ?? const <String>[];
-    for (final model in aiModelSuggestions[_aiProvider] ?? const <String>[]) {
-      if (hidden.contains(model)) {
-        continue;
-      }
-      out.add(_AiOption(value: model, label: model));
-    }
-    for (final model in _customModels[_aiProvider] ?? const <String>[]) {
-      if (hidden.contains(model) ||
-          out.any((option) => option.value == model)) {
-        continue;
-      }
-      out.add(_AiOption(value: model, label: model));
-    }
-    final current = _aiModel.text.trim();
-    if (current.isNotEmpty && !out.any((option) => option.value == current)) {
-      out.add(_AiOption(value: current, label: current));
-    }
-    return out;
-  }
-
-  /// × 删除：自定义项直接摘掉，内置项进隐藏名单（v1 同口径）。
-  void _deleteAiOption({required bool provider, required String value}) {
-    setState(() {
-      if (provider) {
-        if (aiProviderPresets.any((preset) => preset.key == value)) {
-          if (!_hiddenProviders.contains(value)) {
-            _hiddenProviders.add(value);
-          }
-        } else {
-          _customProviders.remove(value);
-        }
-      } else {
-        final presetModels =
-            aiModelSuggestions[_aiProvider] ?? const <String>[];
-        if (presetModels.contains(value)) {
-          final hidden = _hiddenModels.putIfAbsent(
-            _aiProvider,
-            () => <String>[],
-          );
-          if (!hidden.contains(value)) {
-            hidden.add(value);
-          }
-        } else {
-          _customModels[_aiProvider]?.remove(value);
-        }
-      }
-    });
-    _persistAiLists();
-    // 删掉的是当前选中项 ⇒ 回落到第一个剩余项（v1 `onDelete` 的同一段逻辑）。
-    if (provider && value == _aiProvider) {
-      final options = _providerOptions;
-      if (options.isNotEmpty) {
-        _selectAiProvider(options.first.value);
-      }
-    } else if (!provider && value == _aiModel.text.trim()) {
-      final options = _modelOptions;
-      setState(
-        () => _aiModel.text = options.isEmpty ? '' : options.first.value,
-      );
-    }
-  }
-
-  /// `__custom__` 新增：写入自定义名单并选中（命中内置项时从隐藏名单里恢复）。
-  void _addCustomAiOption({required bool provider, required String raw}) {
-    final value = raw.trim();
-    if (value.isEmpty) {
-      return;
-    }
-    setState(() {
-      if (provider) {
-        if (aiProviderPresets.any((preset) => preset.key == value)) {
-          _hiddenProviders.remove(value);
-        } else if (!_customProviders.contains(value)) {
-          _customProviders.add(value);
-        }
-      } else {
-        final list = _customModels.putIfAbsent(_aiProvider, () => <String>[]);
-        if (!list.contains(value)) {
-          list.add(value);
-        }
-        _hiddenModels[_aiProvider]?.remove(value);
-        _aiModel.text = value;
-      }
-    });
-    _persistAiLists();
-    if (provider) {
-      _selectAiProvider(value);
-    }
-  }
-
-  String _aiString(String key) {
-    final value = _aiConfig[key];
-    return value is String ? value : '';
-  }
-
-  String _initialProvider() {
-    final provider = _aiString('provider');
-    if (provider.isNotEmpty) {
-      return provider;
-    }
-    return 'deepseek';
-  }
-
   @override
   void initState() {
     super.initState();
     _refreshIndex();
-    _refreshCron();
     // 面板自己拿焦点：录制热键 / Esc 都靠它先收到按键（页面级 Focus 是祖先，收不到子级按键）。
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
@@ -453,27 +228,18 @@ class _SettingsPanelState extends State<SettingsPanel> {
       const Duration(seconds: 2),
       (_) => _refreshIndex(),
     );
-    // 定时任务的运行态由宿主调度线程写；5 秒轮询一次就够。
-    _cronTimer = Timer.periodic(
-      const Duration(seconds: 5),
-      (_) => _refreshCron(),
-    );
   }
 
   @override
   void dispose() {
     _indexTimer?.cancel();
-    _cronTimer?.cancel();
     _marketPoll?.cancel();
     _confirmInstallTimer?.cancel();
-    _cronConfirmTimer?.cancel();
     _panelFocus.dispose();
-    _aiUrl.dispose();
-    _aiModel.dispose();
-    _aiKey.dispose();
     _baseColor.dispose();
     _btnLineColor.dispose();
     _btnBgColor.dispose();
+    _overlayColor.dispose();
     super.dispose();
   }
 
@@ -482,905 +248,24 @@ class _SettingsPanelState extends State<SettingsPanel> {
     if (!mounted) {
       return;
     }
+    // 2 秒一轮的轮询：状态没变就不重建整块设置面板（P1-4 / P1-6）。
+    final same = _indexStatus == null
+        ? status == null
+        : status != null &&
+              _indexStatus!.count == status.count &&
+              _indexStatus!.scanning == status.scanning &&
+              _indexStatus!.truncated == status.truncated &&
+              _indexStatus!.savedMs == status.savedMs &&
+              _indexStatus!.notLoaded == status.notLoaded;
+    if (same && (!_rebuilding || (status != null && status.scanning))) {
+      return;
+    }
     setState(() {
       _indexStatus = status;
       if (status != null && !status.scanning) {
         _rebuilding = false;
       }
     });
-  }
-
-  // ── 定时任务（v1 阶段 1 口径：只读列表 + 立即运行 + 逐 job 可写授权）──
-
-  void _refreshCron() {
-    final snapshot = readCronJobs();
-    if (!mounted) {
-      return;
-    }
-    setState(() => _cron = snapshot);
-  }
-
-  // ── AI：技能（v1「设置 · AI · 技能」组）──────────────────────────────
-
-  /// 读技能列表（只在第一次进 AI 页与点「刷新」时读，不轮询）。
-  void _refreshSkills() {
-    final snapshot = listSkills();
-    if (!mounted) {
-      return;
-    }
-    setState(() {
-      _skills = snapshot;
-      _skillsLoaded = true;
-    });
-    _refreshSkillMemories();
-    _refreshCurated();
-  }
-
-  /// 读「精选」索引（§待办 3-28.9 ①）：随包清单 + 与本地已装技能的哈希比对。
-  void _refreshCurated() {
-    final snapshot = readCuratedSkills();
-    if (!mounted) {
-      return;
-    }
-    setState(() {
-      _curated = snapshot;
-      _curatedLoaded = true;
-    });
-  }
-
-  /// 从「精选」安装 / 恢复：被安全闸或权限 diff 拦下时用一句话确认后再放行。
-  ///
-  /// 判定不在前端：`permissionBlocked` / `scanBlocked` 都是 Rust 给的结论，
-  /// 这里只负责把理由念给用户听、再按原样重发一次。
-  Future<void> _installCurated(CuratedSkill entry) async {
-    if (_curatedBusyKey != null) {
-      return;
-    }
-    setState(() => _curatedBusyKey = entry.key);
-    try {
-      var result = installCuratedSkill(
-        key: entry.key,
-        overwrite: !entry.missing,
-      );
-      if (!result.ok &&
-          (result.permissionBlocked || result.scanBlocked) &&
-          mounted) {
-        final confirmed = await showDialog<bool>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            backgroundColor: LunacColors.background,
-            title: Text(
-              '安装「${entry.key}」需要确认',
-              style: TextStyle(color: LunacColors.text, fontSize: 13.5),
-            ),
-            content: SizedBox(
-              width: 480,
-              child: Text(
-                '${result.error}\n\n'
-                '${result.permissionBlocked ? '这会让技能拿到更多工具。' : '检查结果已标记为危险。'}'
-                '确认后才会落盘。',
-                style: TextStyle(
-                  color: LunacColors.textDim,
-                  fontSize: 12,
-                  height: 1.45,
-                ),
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(ctx).pop(false),
-                child: Text('取消', style: TextStyle(color: LunacColors.textDim)),
-              ),
-              TextButton(
-                onPressed: () => Navigator.of(ctx).pop(true),
-                child: Text(
-                  '仍要安装',
-                  style: TextStyle(color: LunacColors.danger),
-                ),
-              ),
-            ],
-          ),
-        );
-        if (confirmed != true) {
-          return;
-        }
-        result = installCuratedSkill(
-          key: entry.key,
-          overwrite: !entry.missing,
-          acceptScan: result.scanBlocked,
-          acceptPermissions: result.permissionBlocked,
-        );
-      }
-      if (!mounted) {
-        return;
-      }
-      setState(() {
-        _skillMessage = result.ok
-            ? '已从精选安装「${entry.key}」（${result.hashShort}）'
-            : '安装「${entry.key}」失败：${result.error}';
-        _skillMessageError = !result.ok;
-      });
-      _refreshSkills();
-    } finally {
-      if (mounted) {
-        setState(() => _curatedBusyKey = null);
-      }
-    }
-  }
-
-  /// 读技能级记忆清单（§待办 3-28.10 ①）：只列有内容的 `skills/<key>/MEMORY.md`。
-  void _refreshSkillMemories() {
-    final snapshot = readSkillMemories();
-    if (!mounted) {
-      return;
-    }
-    setState(() {
-      _skillMemories = snapshot;
-      _skillMemoriesLoaded = true;
-    });
-  }
-
-  /// 预览某个技能的记忆；对话框里可以直接清空（破坏性操作二次确认）。
-  Future<void> _showSkillMemory(String key) async {
-    final text = readSkillMemory(key);
-    if (!mounted) {
-      return;
-    }
-    await showDialog<void>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: LunacColors.background,
-        title: Text(
-          '技能记忆：$key',
-          style: TextStyle(color: LunacColors.text, fontSize: 13.5),
-        ),
-        content: SizedBox(
-          width: 560,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                text.ok ? text.text : '读取失败：${text.error}',
-                style: TextStyle(
-                  color: text.ok ? LunacColors.textDim : LunacColors.danger,
-                  fontSize: 11.5,
-                  height: 1.45,
-                ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                '这些笔记只注入「这个技能 fork 出来的子代理」，不进主对话前缀。',
-                style: TextStyle(color: LunacColors.textMuted, fontSize: 10.5),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: Text('关闭', style: TextStyle(color: LunacColors.textDim)),
-          ),
-          TextButton(
-            onPressed: () {
-              Navigator.of(ctx).pop();
-              unawaited(_clearSkillMemory(key));
-            },
-            child: Text('清空', style: TextStyle(color: LunacColors.danger)),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _clearSkillMemory(String key) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: LunacColors.background,
-        title: Text(
-          '清空技能记忆「$key」？',
-          style: TextStyle(color: LunacColors.text, fontSize: 13.5),
-        ),
-        content: Text(
-          '会删掉这个技能的全部私有笔记（不可恢复）。技能本身与全局长期记忆都不受影响。',
-          style: TextStyle(color: LunacColors.textDim, fontSize: 12),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: Text('取消', style: TextStyle(color: LunacColors.textDim)),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: Text('清空', style: TextStyle(color: LunacColors.danger)),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true) {
-      return;
-    }
-    final ok = clearSkillMemory(key);
-    if (!mounted) {
-      return;
-    }
-    setState(() {
-      _skillMessage = ok ? '已清空技能「$key」的记忆' : '清空失败（$key）';
-      _skillMessageError = !ok;
-    });
-    _refreshSkillMemories();
-  }
-
-  Future<void> _createSkill() async {
-    const template =
-        '---\nname: 新技能\ndescription: 一句话说明什么时候该用这个技能\n---\n\n'
-        '（正文：给模型的操作步骤 / 约束。需要长资料时放到同目录的其它文件里，'
-        '正文用相对路径引用。）\n';
-    await _showSkillEditor(key: '', content: template, keyEditable: true);
-  }
-
-  /// 从 raw URL 导入（v1 的「安装技能」）：只收 https；同名要二次确认才覆盖。
-  ///
-  /// 下载走 `Isolate.run`（Rust 侧是阻塞 reqwest，最长 20s），否则整个设置面板会卡住。
-  Future<void> _installSkillFromUrl() async {
-    final keyController = TextEditingController();
-    final urlController = TextEditingController();
-    final hashController = TextEditingController();
-    final submitted = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: LunacColors.background,
-        title: Text(
-          '从 URL 安装技能',
-          style: TextStyle(color: LunacColors.text, fontSize: 13.5),
-        ),
-        content: SizedBox(
-          width: 520,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              TextField(
-                controller: keyController,
-                style: TextStyle(color: LunacColors.text, fontSize: 12.5),
-                decoration: InputDecoration(
-                  isDense: true,
-                  labelText: 'key（目录名）',
-                  hintText: '只允许字母 / 数字 / _ / -，例如 code-review',
-                  hintStyle: TextStyle(
-                    color: LunacColors.textMuted,
-                    fontSize: 11,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: urlController,
-                style: TextStyle(color: LunacColors.text, fontSize: 12.5),
-                decoration: InputDecoration(
-                  isDense: true,
-                  labelText: 'SKILL.md 的 https 地址',
-                  hintText: 'https://raw.githubusercontent.com/…/SKILL.md',
-                  hintStyle: TextStyle(
-                    color: LunacColors.textMuted,
-                    fontSize: 11,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: hashController,
-                style: TextStyle(color: LunacColors.text, fontSize: 12.5),
-                decoration: InputDecoration(
-                  isDense: true,
-                  labelText: 'sha256（可选）',
-                  hintText: '清单里钉的 64 位十六进制；填了就必须完全一致',
-                  hintStyle: TextStyle(
-                    color: LunacColors.textMuted,
-                    fontSize: 11,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 10),
-              Text(
-                '只收 https 地址，单份正文上限 128 KiB。若同名技能已存在，会再问一次是否覆盖；'
-                '升级若扩大 allowed-tools 范围，还会再确认一次。',
-                style: TextStyle(
-                  color: LunacColors.textMuted,
-                  fontSize: 11,
-                  height: 1.5,
-                ),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('下载并安装'),
-          ),
-        ],
-      ),
-    );
-    final key = keyController.text.trim();
-    final url = urlController.text.trim();
-    final hash = hashController.text.trim();
-    keyController.dispose();
-    urlController.dispose();
-    hashController.dispose();
-    if (submitted != true || !mounted) {
-      return;
-    }
-    setState(() {
-      _skillMessageError = false;
-      _skillMessage = '正在下载 $url …';
-    });
-    var result = await Isolate.run(
-      () => installSkillFromUrl(key: key, url: url, sha256: hash),
-    );
-    if (!mounted) {
-      return;
-    }
-    // 用户确认过「覆盖同名技能」之后才置真：安全闸那一步重发时要把它带上，
-    // 否则用户点完「仍要安装」会再撞一次「同名已存在」。
-    var overwriteOk = false;
-    if (!result.ok && result.exists) {
-      final overwrite = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          backgroundColor: LunacColors.background,
-          title: Text(
-            '覆盖技能「$key」',
-            style: TextStyle(color: LunacColors.text, fontSize: 13.5),
-          ),
-          content: Text(
-            'skills\\$key 已存在，导入会整个替换它的 SKILL.md。'
-            '同目录下的其它资源文件不受影响。',
-            style: TextStyle(
-              color: LunacColors.textDim,
-              fontSize: 12,
-              height: 1.5,
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('取消'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(true),
-              child: const Text('覆盖'),
-            ),
-          ],
-        ),
-      );
-      if (overwrite != true || !mounted) {
-        setState(() => _skillMessage = null);
-        return;
-      }
-      overwriteOk = true;
-      result = await Isolate.run(
-        () => installSkillFromUrl(
-          key: key,
-          url: url,
-          overwrite: true,
-          sha256: hash,
-        ),
-      );
-      if (!mounted) {
-        return;
-      }
-    }
-    // 安全闸（§待办 3-28.9）：命中 danger 时 Rust 不落盘，先让用户看检查结果。
-    var scanAccepted = false;
-    if (!result.ok && result.scanBlocked) {
-      final proceed = await _confirmRiskyScan(key, result.scan);
-      if (proceed != true || !mounted) {
-        setState(() => _skillMessage = null);
-        return;
-      }
-      scanAccepted = true;
-      result = await Isolate.run(
-        () => installSkillFromUrl(
-          key: key,
-          url: url,
-          overwrite: overwriteOk,
-          acceptScan: true,
-          sha256: hash,
-        ),
-      );
-      if (!mounted) {
-        return;
-      }
-    }
-    // 权限 diff（§待办 3-28.9 ③）：升级扩大了 `allowed-tools` 必须再确认一次。
-    if (!result.ok && result.permissionBlocked) {
-      final proceed = await _confirmPermissionExpand(key, result.permissions);
-      if (proceed != true || !mounted) {
-        setState(() => _skillMessage = null);
-        return;
-      }
-      result = await Isolate.run(
-        () => installSkillFromUrl(
-          key: key,
-          url: url,
-          overwrite: overwriteOk,
-          acceptScan: scanAccepted,
-          sha256: hash,
-          acceptPermissions: true,
-        ),
-      );
-      if (!mounted) {
-        return;
-      }
-    }
-    setState(() {
-      _skillMessageError = !result.ok;
-      final scanNote = result.scan == null || result.scan!.clean
-          ? ''
-          : '，安全检查：${result.scan!.label}';
-      final hashNote = result.sha256.isEmpty
-          ? ''
-          : '，sha256 ${result.hashShort}…';
-      _skillMessage = result.ok
-          ? '已导入 ${result.name.isEmpty ? result.key : result.name}'
-                '（${result.bytes} 字节$scanNote$hashNote，重启 AI 后生效）'
-          : result.error;
-    });
-    if (result.ok) {
-      _refreshSkills();
-    }
-  }
-
-  /// 权限扩大的二次确认：把「新增了哪些工具 / 变成不限制」说清楚（§待办 3-28.9 ③）。
-  Future<bool?> _confirmPermissionExpand(
-    String key,
-    SkillPermissions? permissions,
-  ) {
-    final added = permissions?.added ?? const <String>[];
-    final detail = permissions == null
-        ? '这次升级扩大了工具权限。'
-        : permissions.unrestricted
-        ? '升级后不再限制工具名（任何工具都能用）。'
-        : '新增工具：${added.join('、')}。';
-    final kept = permissions?.removed ?? const <String>[];
-    return showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: LunacColors.background,
-        title: Text(
-          '升级会扩大技能「$key」的权限',
-          style: TextStyle(color: LunacColors.danger, fontSize: 13.5),
-        ),
-        content: SizedBox(
-          width: 460,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                detail,
-                style: TextStyle(
-                  color: LunacColors.text,
-                  fontSize: 12,
-                  height: 1.6,
-                ),
-              ),
-              if (kept.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                Text(
-                  '不再列出：${kept.join('、')}',
-                  style: TextStyle(
-                    color: LunacColors.textMuted,
-                    fontSize: 11.5,
-                    height: 1.6,
-                  ),
-                ),
-              ],
-              const SizedBox(height: 10),
-              Text(
-                '权限只影响这个技能在子代理里能调用哪些工具。只有你确认过才继续。',
-                style: TextStyle(
-                  color: LunacColors.textMuted,
-                  fontSize: 11,
-                  height: 1.5,
-                ),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('仍要升级'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  /// 危险技能的二次确认：把命中的行 / 原文 / 原因列出来，用户点了「仍要安装」才继续。
-  Future<bool?> _confirmRiskyScan(String key, SkillScan? scan) {
-    final findings = scan?.findings ?? const <SkillFinding>[];
-    return showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: LunacColors.background,
-        title: Text(
-          '这个技能包含危险操作',
-          style: TextStyle(color: LunacColors.danger, fontSize: 13.5),
-        ),
-        content: SizedBox(
-          width: 520,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text(
-                '技能正文会被模型照着做。下面这些行被判定为危险，'
-                '除非你确认这是你要的内容，否则不要安装。',
-                style: TextStyle(
-                  color: LunacColors.textDim,
-                  fontSize: 12,
-                  height: 1.5,
-                ),
-              ),
-              const SizedBox(height: 8),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 260),
-                child: ListView(
-                  shrinkWrap: true,
-                  children: [
-                    for (final finding in findings)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 6),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              '${finding.line > 0 ? '第 ${finding.line} 行 · ' : ''}'
-                              '${finding.why}',
-                              style: TextStyle(
-                                color: finding.danger
-                                    ? LunacColors.danger
-                                    : LunacColors.text,
-                                fontSize: 11.5,
-                                height: 1.4,
-                              ),
-                            ),
-                            if (finding.excerpt.isNotEmpty)
-                              Text(
-                                finding.excerpt,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  color: LunacColors.textMuted,
-                                  fontSize: 10.5,
-                                  fontFamily: 'Consolas',
-                                  fontFamilyFallback: const [
-                                    'Courier New',
-                                    'monospace',
-                                  ],
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消（不安装）'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: Text(
-              '仍要安装「$key」',
-              style: TextStyle(color: LunacColors.danger),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _editSkill(SkillEntry skill) async {
-    final read = readSkill(skill.key);
-    if (!read.ok) {
-      setState(() {
-        _skillMessageError = true;
-        _skillMessage = read.error.isEmpty ? '读不了 ${skill.key}' : read.error;
-      });
-      return;
-    }
-    await _showSkillEditor(
-      key: skill.key,
-      content: read.content,
-      keyEditable: false,
-    );
-  }
-
-  Future<void> _showSkillEditor({
-    required String key,
-    required String content,
-    required bool keyEditable,
-  }) async {
-    final keyController = TextEditingController(text: key);
-    final contentController = TextEditingController(text: content);
-    // 检查结果（局部状态）：只在对话框里显示，不落盘、不进 `_skillMessage` ——
-    // 用户可能改了正文再检查，面板那条消息会被下一次保存覆盖。
-    SkillScan? scan;
-    final saved = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          backgroundColor: LunacColors.background,
-          title: Text(
-            keyEditable ? '新建技能' : '编辑技能：$key',
-            style: TextStyle(color: LunacColors.text, fontSize: 13.5),
-          ),
-          content: SizedBox(
-            width: 520,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                TextField(
-                  controller: keyController,
-                  enabled: keyEditable,
-                  style: TextStyle(color: LunacColors.text, fontSize: 12.5),
-                  decoration: InputDecoration(
-                    isDense: true,
-                    labelText: 'key（目录名）',
-                    hintText: '只允许字母 / 数字 / _ / -，例如 code-review',
-                    hintStyle: TextStyle(
-                      color: LunacColors.textMuted,
-                      fontSize: 11,
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: contentController,
-                  minLines: 12,
-                  maxLines: 18,
-                  style: TextStyle(
-                    color: LunacColors.text,
-                    fontSize: 12,
-                    fontFamily: 'Consolas',
-                    fontFamilyFallback: const ['Courier New', 'monospace'],
-                  ),
-                  decoration: InputDecoration(
-                    isDense: true,
-                    border: const OutlineInputBorder(),
-                    labelText: 'SKILL.md',
-                  ),
-                ),
-                if (scan != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 8),
-                    child: Text(
-                      '安全检查：${scan!.label}'
-                      '${scan!.findings.isEmpty ? '' : ' —— ${scan!.summary}'}',
-                      style: TextStyle(
-                        color: scan!.danger
-                            ? LunacColors.danger
-                            : LunacColors.textMuted,
-                        fontSize: 11,
-                        height: 1.4,
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => setDialogState(() {
-                scan = scanSkill(contentController.text);
-              }),
-              child: const Text('检查'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('取消'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(true),
-              child: const Text('保存'),
-            ),
-          ],
-        ),
-      ),
-    );
-    final result = saved == true
-        ? saveSkill(
-            key: keyController.text.trim(),
-            content: contentController.text,
-          )
-        : null;
-    keyController.dispose();
-    contentController.dispose();
-    if (result == null || !mounted) {
-      return;
-    }
-    setState(() {
-      _skillMessageError = !result.ok;
-      _skillMessage = result.ok ? '已保存 ${result.key}' : result.error;
-    });
-    if (result.ok) {
-      _refreshSkills();
-    }
-  }
-
-  Future<void> _deleteSkill(SkillEntry skill) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: LunacColors.background,
-        title: Text(
-          '删除技能「${skill.title}」',
-          style: TextStyle(color: LunacColors.text, fontSize: 13.5),
-        ),
-        content: Text(
-          '整个目录 skills/${skill.key} 会被删掉（含里面的资源文件）。此操作不可撤销。',
-          style: TextStyle(
-            color: LunacColors.textDim,
-            fontSize: 12,
-            height: 1.5,
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: Text('删除', style: TextStyle(color: LunacColors.danger)),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true) {
-      return;
-    }
-    final result = deleteSkill(skill.key);
-    if (!mounted) {
-      return;
-    }
-    setState(() {
-      _skillMessageError = !result.ok;
-      _skillMessage = result.ok ? '已删除 ${skill.key}' : result.error;
-    });
-    if (result.ok) {
-      _refreshSkills();
-    }
-  }
-
-  /// 技能改完必须重启 agent 才重读（`LUNAC_SKILLS_DIR` 只在进程启动时读一次）。
-  void _restartAgentForSkills() {
-    stopAgent();
-    final reason = startAgent();
-    if (!mounted) {
-      return;
-    }
-    setState(() {
-      _skillMessageError = reason != null;
-      _skillMessage = reason ?? 'AI 已重启：技能清单已重读（正在进行的回合已结束）';
-    });
-  }
-
-  Future<void> _runCronJob(CronJob job) async {
-    setState(() {
-      _cronBusyId = job.id;
-      _cronMessage = null;
-    });
-    final result = await runCronJobNow(job.id);
-    if (!mounted) {
-      return;
-    }
-    setState(() {
-      _cronBusyId = null;
-      _cronMessageError = !result.ok;
-      _cronMessage = result.ok
-          ? '这一轮已跑完（${job.scheduleText}）'
-          : '运行失败：${result.error}';
-    });
-    _refreshCron();
-  }
-
-  /// 启用 / 停用一条定时任务（§待办 3-28.16 的前端入口）。
-  ///
-  /// 重新启用时 Rust 侧会同时清掉「自动停用」与连续失败计数并重排下一次 —— 界面上
-  /// 那句「已启用」不是空话，刷新后能看到新的「下次」时间。
-  Future<void> _toggleCronEnabled(CronJob job) async {
-    final enabled = !job.enabled;
-    setState(() {
-      _cronBusyId = job.id;
-      _cronMessage = null;
-    });
-    final result = await setCronEnabled(job.id, enabled);
-    if (!mounted) {
-      return;
-    }
-    setState(() {
-      _cronBusyId = null;
-      _cronMessageError = !result.ok;
-      _cronMessage = result.ok
-          ? (enabled ? '已启用定时任务；下次运行时刻已重排' : '已停用；调度器不再触发这一条')
-          : '切换失败：${result.error}';
-    });
-    _refreshCron();
-  }
-
-  void _toggleCronWrite(CronJob job) {
-    if (_cronWriteConfirmId != job.id) {
-      _cronConfirmTimer?.cancel();
-      setState(() {
-        _cronWriteConfirmId = job.id;
-        _cronMessageError = false;
-        _cronMessage = job.writeAccess
-            ? '再点一次「关」：定时任务将不再能改文件'
-            : '再点一次「开」：定时任务可在无人值守下改文件（自行承担风险）';
-      });
-      _cronConfirmTimer = Timer(const Duration(seconds: 3), () {
-        if (mounted) {
-          setState(() {
-            _cronWriteConfirmId = null;
-            _cronMessage = null;
-          });
-        }
-      });
-      return;
-    }
-    _cronConfirmTimer?.cancel();
-    final allow = !job.writeAccess;
-    setState(() {
-      _cronWriteConfirmId = null;
-      _cronMessage = null;
-    });
-    unawaited(
-      setCronWriteAccess(job.id, allow).then((result) {
-        if (!mounted) {
-          return;
-        }
-        setState(() {
-          _cronMessageError = !result.ok;
-          _cronMessage = result.ok
-              ? (allow ? '已允许无人值守写入' : '已关闭无人值守写入')
-              : '切换失败：${result.error}';
-        });
-        _refreshCron();
-      }),
-    );
-  }
-
-  String _cronStatusText(CronJob job) {
-    if (job.autoDisabled) {
-      return '连续失败已自动停用';
-    }
-    return switch (job.lastStatus) {
-      'ok' => '上次成功',
-      'failed' => '上次失败',
-      'skipped_busy' => '上次因忙碌跳过',
-      'skipped_missed' => '上次错过（超过 10 分钟未补跑）',
-      _ => '从未运行',
-    };
   }
 
   /// 下拉改选中项：只更新界面，等用户点「保存」才落盘（v1 同口径）。
@@ -1413,6 +298,11 @@ class _SettingsPanelState extends State<SettingsPanel> {
     });
   }
 
+  /// `setState` 是 `@protected`：`settings/` 下的 part 扩展方法在自己的作用域里调不到，
+  /// 统一经这一手转发（扩展里写 `_updateUi(() { ... })`）。名字不能再叫 `_update`
+  /// ——本类已有 `UpdateCheck? _update` 字段。
+  void _updateUi(VoidCallback fn) => setState(fn);
+
   void _rebuild() {
     if (!rebuildFileIndex()) {
       return;
@@ -1438,7 +328,7 @@ class _SettingsPanelState extends State<SettingsPanel> {
     if (mounted) {
       setState(() => _marketInstalled = installed);
     }
-    final raw = await Isolate.run(fetchMarketIndexRaw);
+    final raw = await fetchMarketIndexInBackground();
     if (!mounted) {
       return;
     }
@@ -1504,8 +394,9 @@ class _SettingsPanelState extends State<SettingsPanel> {
     });
     // 断点存在时这次是**续传**，不是从 0 开始（`.part` 在 temp/downloads）。
     _startMarketPoll();
-    final raw = await Isolate.run(
-      () => installMarketPluginRaw(entry.url, entry.sha256),
+    final raw = await installMarketPluginInBackground(
+      entry.url,
+      entry.sha256,
     );
     if (!mounted) {
       return;
@@ -1559,30 +450,6 @@ class _SettingsPanelState extends State<SettingsPanel> {
     _refreshMarketDownloads();
   }
 
-  /// 给已装插件补装清单里的依赖（下载 + 校验 + 落盘全在 Rust 侧）。
-  Future<void> _installMarketDeps(String id, String name) async {
-    if (_marketBusyId != null) {
-      return;
-    }
-    setState(() {
-      _marketBusyId = id;
-      _marketError = false;
-      _marketMessage = '正在给「$name」补装依赖…';
-    });
-    _startMarketPoll();
-    final raw = await Isolate.run(() => installMarketDependenciesRaw(id));
-    if (!mounted) {
-      return;
-    }
-    final result = MarketActionResult.fromRaw(raw, id);
-    setState(() {
-      _marketBusyId = null;
-      _marketError = !result.ok;
-      _marketMessage = result.ok ? '已给「$name」补装依赖' : result.error;
-    });
-    _refreshMarketDownloads();
-  }
-
   /// 这一条有没有磁盘上的断点（有就把按钮换成「继续下载 (n%)」）。
   MarketPendingDownload? _pendingForRow(_MarketRow row) {
     for (final p in _marketPending) {
@@ -1621,507 +488,190 @@ class _SettingsPanelState extends State<SettingsPanel> {
     });
   }
 
-  /// 插件存储（v1 `plugin_kv` 的等价物，§M5z-补69）：只读清单 + 清空。
+  /// 打开插件的窗口本体（`webview-local` / `webview-url` / `native-window`）。
   ///
-  /// 键值由插件自己写（宿主侧 API 见 `platform/plugin_kv.dart`）；这里给用户
-  /// 「它存了多少、能不能一键清空」—— 不提供编辑单个值的入口（那是插件的事）。
-  Future<void> _openPluginStorage(String pluginId, String pluginName) async {
-    final snapshot = listPluginKv(pluginId);
-    final cleared = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: LunacColors.background,
-        title: Text(
-          '插件存储：$pluginName',
-          style: TextStyle(color: LunacColors.text, fontSize: 13.5),
-        ),
-        content: SizedBox(
-          width: 460,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text(
-                snapshot.ok
-                    ? '${snapshot.entries.length} 个键 · ${snapshot.bytes} 字节'
-                          '（上限 256 KiB，文件 ModuleData\\plugins\\$pluginId\\kv.json）'
-                    : (snapshot.error.isEmpty ? '读不了插件存储' : snapshot.error),
-                style: TextStyle(
-                  color: snapshot.ok
-                      ? LunacColors.textMuted
-                      : LunacColors.danger,
-                  fontSize: 11,
-                  height: 1.5,
-                ),
-              ),
-              if (snapshot.ok && snapshot.entries.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                ConstrainedBox(
-                  constraints: const BoxConstraints(maxHeight: 240),
-                  child: ListView(
-                    shrinkWrap: true,
-                    children: [
-                      for (final entry in snapshot.entries)
-                        Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 1),
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: Text(
-                                  entry.key,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    color: LunacColors.text,
-                                    fontSize: 11.5,
-                                  ),
-                                ),
-                              ),
-                              Text(
-                                '${entry.bytes} B',
-                                style: TextStyle(
-                                  color: LunacColors.textMuted,
-                                  fontSize: 10,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('关闭'),
-          ),
-          TextButton(
-            onPressed: snapshot.ok && snapshot.entries.isNotEmpty
-                ? () => Navigator.of(ctx).pop(true)
-                : null,
-            child: Text('清空', style: TextStyle(color: LunacColors.danger)),
-          ),
-        ],
-      ),
-    );
-    if (cleared != true || !mounted) {
+  /// 「运行时」给的是 sidecar 控制台，这个按钮给的是插件**自己**的界面；
+  /// 清单 `ui.mode = none` 的插件没有窗口，如实说明而不是弹个空窗。
+  ///
+  /// CMD-052A：主界面给了 [SettingsPanel.onOpenPlugin] 就直接交给它 —— 它能开
+  /// 内置面板、也能按插件 id 开窗口，并且自己会把主窗降回非置顶；
+  /// 只有没有委托（单测 / 预览）时才退到「本面板直接开窗」。
+  Future<void> _openPluginHostWindow(String pluginId, String name) async {
+    final delegate = widget.onOpenPlugin;
+    if (delegate != null) {
+      delegate(pluginId);
       return;
     }
-    final result = clearPluginKv(pluginId);
+    final result = openPluginHost(pluginId);
+    // 插件窗起在下面会被主窗压住：主窗先降回非置顶再让用户看新窗。
+    unawaited(setMainWindowTopmost(false));
     if (!mounted) {
       return;
     }
     setState(() {
       _marketError = !result.ok;
-      _marketMessage = result.ok ? '已清空「$pluginName」的插件存储' : result.error;
+      _marketMessage = result.ok
+          ? '已打开「$name」（${result.mode}）'
+          : (result.error.isEmpty ? '打不开「$name」的窗口' : result.error);
     });
   }
 
-  /// 打开「开发工具链」对话框（轨道 H，`docs/todo.md` §M5z-补69）。
+  /// 让用户选「插件目录」或「插件 .zip」。
   ///
-  /// 授权 / 撤销由用户点（AI 只能改清单，不能自批）；安装与构建都同步阻塞，所以走
-  /// `Isolate.run` 不卡面板，「停止」随时可用（宿主 Drop Job Object ⇒ 整棵进程树被杀）。
-  ///
-  /// **这不是沙箱**：文案里原样写清楚（`forbidden.md` §禁用 1），不写「隔离环境」。
-  Future<void> _openPluginToolchain(String pluginId, String pluginName) async {
-    var status = readToolchainStatus(pluginId);
-    var note = '';
-    var noteError = false;
-    var busy = false;
-    var steps = const <ToolchainStep>[];
-    var output = '';
-    await showDialog<void>(
+  /// 只用一个对话框：v1 是「文件 / 文件夹」两个入口，用户每次都要先想一次自己手上
+  /// 是哪一种。这里先问一次，再把选择器开成对应的模式。
+  Future<String?> _pickPluginSource() async {
+    final asZip = await showDialog<bool>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) {
-          void report(String text, bool failed) {
-            setDialogState(() {
-              note = text;
-              noteError = failed;
-            });
-          }
-
-          void refresh() {
-            setDialogState(() {
-              status = readToolchainStatus(pluginId);
-            });
-          }
-
-          Future<void> runInstall() async {
-            setDialogState(() {
-              busy = true;
-              note = '正在下载工具链…（按清单里的 url 下载并校验 sha256，可点「停止」）';
-              noteError = false;
-              steps = const [];
-            });
-            final result = await Isolate.run(() => installToolchain(pluginId));
-            if (!ctx.mounted) {
-              return;
-            }
-            setDialogState(() {
-              busy = false;
-              steps = result.steps;
-              note = result.ok
-                  ? '工具链已装好（${result.steps.length} 条）'
-                  : result.error;
-              noteError = !result.ok;
-            });
-            refresh();
-          }
-
-          Future<void> runBuild() async {
-            setDialogState(() {
-              busy = true;
-              note = '正在构建…（可点「停止」）';
-              noteError = false;
-              output = '';
-            });
-            final result = await Isolate.run(() => buildToolchain(pluginId));
-            if (!ctx.mounted) {
-              return;
-            }
-            setDialogState(() {
-              busy = false;
-              output = result.output;
-              note = result.ok
-                  ? '构建成功（${(result.durationMs / 1000).toStringAsFixed(1)} 秒）'
-                  : result.error;
-              noteError = !result.ok;
-            });
-            refresh();
-          }
-
-          Future<void> runRevoke() async {
-            final deleteToolchain = await _confirmRevokeToolchain(
-              ctx,
-              pluginName,
-            );
-            if (deleteToolchain == null || !ctx.mounted) {
-              return;
-            }
-            final result = revokeToolchain(
-              pluginId,
-              deleteToolchain: deleteToolchain,
-            );
-            report(
-              result.ok
-                  ? '已撤销授权'
-                        '${result.stopped ? '，并停掉在跑的构建' : ''}'
-                        '${result.deleted ? '，已删除 .toolchain 目录' : ''}'
-                  : result.error,
-              !result.ok,
-            );
-            refresh();
-          }
-
-          /// 停止在跑的构建（宿主持有 Job Object，删槽位 = 整棵进程树被杀）。
-          void stopBuild() {
-            final result = stopToolchain(pluginId);
-            report(
-              result.stopped
-                  ? '已发出停止（整棵进程树）'
-                  : (result.error.isEmpty ? '没有在跑的构建' : result.error),
-              !result.ok,
-            );
-            refresh();
-          }
-
-          final toolchains = status.toolchains;
-          final build = status.build;
-          return AlertDialog(
-            backgroundColor: LunacColors.background,
-            title: Text(
-              '开发工具链：$pluginName',
-              style: TextStyle(color: LunacColors.text, fontSize: 13.5),
-            ),
-            content: SizedBox(
-              width: 640,
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    if (!status.ok)
-                      Text(
-                        status.error.isEmpty ? '读不了工具链状态' : status.error,
-                        style: TextStyle(
-                          color: LunacColors.danger,
-                          fontSize: 11.5,
-                        ),
-                      )
-                    else ...[
-                      Text(
-                        '装了工具链 = 本机可执行代码 + 构建期脚本执行 —— **这不是沙箱**，'
-                        '只给你信任的插件授权。落点：<插件目录>\\.toolchain\\<profile>\\'
-                        '（卸载插件时一起删掉）。',
-                        style: TextStyle(
-                          color: LunacColors.textMuted,
-                          fontSize: 11,
-                          height: 1.5,
-                        ),
-                      ),
-                      if (!status.hasDev)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 10),
-                          child: Text(
-                            '这个插件没有 dev 段：不需要工具链（轨道 L 只要 lunac-plugin.json + index.js）。',
-                            style: TextStyle(
-                              color: LunacColors.textMuted,
-                              fontSize: 11.5,
-                            ),
-                          ),
-                        ),
-                      const SizedBox(height: 10),
-                      Row(
-                        children: [
-                          if (!status.granted)
-                            _settingsButton(
-                              '授权',
-                              busy
-                                  ? null
-                                  : () {
-                                      final result = grantToolchain(pluginId);
-                                      report(
-                                        result.ok
-                                            ? '已授权：dev 段的工具链与构建命令现在可以跑了'
-                                            : result.error,
-                                        !result.ok,
-                                      );
-                                      if (result.ok) {
-                                        refresh();
-                                      }
-                                    },
-                            ),
-                          if (status.granted)
-                            _settingsButton('撤销', busy ? null : runRevoke),
-                          if (status.granted && toolchains.isNotEmpty)
-                            _settingsButton('下载工具链', busy ? null : runInstall),
-                          if (status.granted && build != null)
-                            _settingsButton('构建', busy ? null : runBuild),
-                          if (busy) _settingsButton('停止', stopBuild),
-                        ],
-                      ),
-                      for (final chain in toolchains) ...[
-                        const SizedBox(height: 10),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 8,
-                          ),
-                          decoration: BoxDecoration(
-                            color: LunacColors.background,
-                            border: Border.all(color: LunacColors.border),
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                children: [
-                                  Text(
-                                    chain.label,
-                                    style: TextStyle(
-                                      color: LunacColors.text,
-                                      fontSize: 12.5,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 6),
-                                  _skillBadge(
-                                    chain.kind == 'archive' ? '压缩包' : '单文件',
-                                    LunacColors.textMuted,
-                                  ),
-                                  const SizedBox(width: 4),
-                                  _skillBadge(
-                                    chain.installed ? '已安装' : '未安装',
-                                    chain.installed
-                                        ? LunacColors.accent
-                                        : LunacColors.textMuted,
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                '落点 ${chain.dest}'
-                                '${chain.binDir.isEmpty ? '' : ' · bin ${chain.binDir}'}'
-                                ' · sha256 ${chain.sha256.length > 12 ? chain.sha256.substring(0, 12) : chain.sha256}…',
-                                style: TextStyle(
-                                  color: LunacColors.textMuted,
-                                  fontSize: 10,
-                                ),
-                              ),
-                              Text(
-                                chain.url,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  color: LunacColors.textDim,
-                                  fontSize: 10,
-                                  fontFamily: 'Consolas',
-                                  fontFamilyFallback: const [
-                                    'Courier New',
-                                    'monospace',
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                      if (build != null) ...[
-                        const SizedBox(height: 10),
-                        Text(
-                          '构建：${build.label}'
-                          '${build.cwd.isEmpty ? '' : '（cwd ${build.cwd}）'}',
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: LunacColors.text,
-                            fontSize: 11.5,
-                            fontFamily: 'Consolas',
-                            fontFamilyFallback: const [
-                              'Courier New',
-                              'monospace',
-                            ],
-                          ),
-                        ),
-                      ],
-                      if (build == null && toolchains.isEmpty) ...[
-                        const SizedBox(height: 8),
-                        Text(
-                          '清单里只声明了工具链、没有构建命令：下载完由你自己在终端里跑。',
-                          style: TextStyle(
-                            color: LunacColors.textMuted,
-                            fontSize: 10.5,
-                          ),
-                        ),
-                      ],
-                      if (steps.isNotEmpty) ...[
-                        const SizedBox(height: 8),
-                        for (final step in steps)
-                          Text(
-                            '${step.ok ? '✓' : '✗'} ${step.id}'
-                            '${step.ok ? '（${formatByteSize(step.bytes)}）' : ''}'
-                            '${step.ok ? ' → ${step.dest}' : ''}',
-                            style: TextStyle(
-                              color: step.ok
-                                  ? LunacColors.textMuted
-                                  : LunacColors.danger,
-                              fontSize: 10.5,
-                            ),
-                          ),
-                      ],
-                      if (output.isNotEmpty) ...[
-                        const SizedBox(height: 8),
-                        Container(
-                          height: 150,
-                          padding: const EdgeInsets.all(8),
-                          decoration: BoxDecoration(
-                            color: LunacColors.surface,
-                            borderRadius: BorderRadius.circular(6),
-                            border: Border.all(color: LunacColors.divider),
-                          ),
-                          child: SingleChildScrollView(
-                            child: SelectableText(
-                              output,
-                              style: TextStyle(
-                                color: LunacColors.textDim,
-                                fontSize: 10,
-                                height: 1.4,
-                                fontFamily: 'Consolas',
-                                fontFamilyFallback: const [
-                                  'Courier New',
-                                  'monospace',
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                      if (note.isNotEmpty)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 8),
-                          child: Text(
-                            note,
-                            style: TextStyle(
-                              color: noteError
-                                  ? LunacColors.danger
-                                  : LunacColors.textMuted,
-                              fontSize: 11,
-                            ),
-                          ),
-                        ),
-                      Padding(
-                        padding: const EdgeInsets.only(top: 8),
-                        child: Text(
-                          '清单指纹：${status.fingerprint.length > 12 ? status.fingerprint.substring(0, 12) : status.fingerprint}'
-                          ' —— 改任何一个清单元件，旧授权都会失效。',
-                          style: TextStyle(
-                            color: LunacColors.textMuted,
-                            fontSize: 10,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(ctx).pop(),
-                child: const Text('关闭'),
-              ),
-            ],
-          );
-        },
-      ),
-    );
-  }
-
-  /// 撤销确认：返回 `null` = 取消；`false` = 只撤销授权；`true` = 连 `.toolchain\` 一起删。
-  ///
-  /// 删目录是**用户的选择**（README：撤销可选同时删除），不默认删 —— 重装一次要重新下载。
-  Future<bool?> _confirmRevokeToolchain(BuildContext ctx, String pluginName) {
-    return showDialog<bool>(
-      context: ctx,
-      builder: (dialogCtx) => AlertDialog(
+      builder: (ctx) => AlertDialog(
         backgroundColor: LunacColors.background,
         title: Text(
-          '撤销「$pluginName」的开发工具链授权',
+          '从本地安装插件',
           style: TextStyle(color: LunacColors.text, fontSize: 13.5),
         ),
-        content: SizedBox(
-          width: 460,
-          child: Text(
-            '撤销后立刻停掉在跑的构建，且必须重新授权才能再下载 / 构建。\n'
-            '`.toolchain\\` 里的文件要不要一起删？删掉之后重装需要重新下载。',
-            style: TextStyle(
-              color: LunacColors.textMuted,
-              fontSize: 11.5,
-              height: 1.55,
-            ),
-          ),
+        content: Text(
+          '选整包 .zip，还是选一个已经解开的插件目录？',
+          style: TextStyle(color: LunacColors.textMuted, fontSize: 12),
         ),
         actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogCtx).pop(),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(dialogCtx).pop(false),
-            child: const Text('只撤销授权'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(dialogCtx).pop(true),
-            child: Text('撤销并删除目录', style: TextStyle(color: LunacColors.danger)),
-          ),
+          _settingsButton('插件目录', () => Navigator.of(ctx).pop(false)),
+          _settingsButton('.zip 压缩包', () => Navigator.of(ctx).pop(true)),
         ],
       ),
     );
+    if (asZip == null || !mounted) {
+      return null;
+    }
+    if (asZip) {
+      return pickFileDialog(
+        context,
+        title: '选择插件 .zip',
+        filters: const [PathFileFilter('插件压缩包', ['zip'])],
+      );
+    }
+    return pickFolderDialog(context, title: '选择插件目录');
+  }
+
+  /// 从本地选一个插件目录或 `.zip` 安装（解压 + 依赖下载在后台 isolate）。
+  Future<void> _installLocalPlugin() async {
+    if (_marketBusyId != null) {
+      return;
+    }
+    final chosen = await _pickPluginSource();
+    if (chosen == null || chosen.trim().isEmpty) {
+      return;
+    }
+    setState(() {
+      _marketBusyId = 'local';
+      _marketError = false;
+      _marketMessage = '正在安装本地插件…';
+    });
+    final raw = await installLocalPluginInBackground(chosen);
+    if (!mounted) {
+      return;
+    }
+    final result = MarketActionResult.fromRaw(raw, '');
+    setState(() {
+      _marketBusyId = null;
+      _marketError = !result.ok;
+      _marketMessage = result.ok
+          ? '已安装本地插件${result.id.isEmpty ? '' : '「${result.id}」'}'
+          : (result.error.isEmpty ? '本地安装失败' : result.error);
+    });
+    if (result.ok) {
+      await _loadMarket();
+    }
+  }
+
+  /// 编辑市场源（索引地址 + 镜像前缀）。写盘前由 Rust 侧校验，失败原样显示。
+  Future<void> _editMarketRegistry() async {
+    final current = readMarketRegistry();
+    if (!current.ok) {
+      setState(() {
+        _marketError = true;
+        _marketMessage = current.error;
+      });
+      return;
+    }
+    final controller = TextEditingController(text: current.indexUrl);
+    final mirrors = TextEditingController(
+      text: current.mirrorPrefixes.join('\n'),
+    );
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: LunacColors.background,
+        title: Text(
+          '市场源',
+          style: TextStyle(color: LunacColors.text, fontSize: 13.5),
+        ),
+        content: SizedBox(
+          width: 520,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                '索引地址（留空 = 用内置默认）',
+                style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
+              ),
+              const SizedBox(height: 4),
+              TextField(
+                controller: controller,
+                style: TextStyle(color: LunacColors.text, fontSize: 12),
+                decoration: const InputDecoration(
+                  isDense: true,
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                '镜像前缀（每行一个，按顺序尝试）',
+                style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
+              ),
+              const SizedBox(height: 4),
+              TextField(
+                controller: mirrors,
+                maxLines: 4,
+                style: TextStyle(color: LunacColors.text, fontSize: 12),
+                decoration: const InputDecoration(
+                  isDense: true,
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          _settingsButton('取消', () => Navigator.of(ctx).pop(false)),
+          _settingsButton('保存', () => Navigator.of(ctx).pop(true)),
+        ],
+      ),
+    );
+    if (saved != true || !mounted) {
+      controller.dispose();
+      mirrors.dispose();
+      return;
+    }
+    final json = jsonEncode({
+      'indexUrl': controller.text.trim(),
+      'mirrorPrefixes': [
+        for (final line in mirrors.text.split('\n'))
+          if (line.trim().isNotEmpty) line.trim(),
+      ],
+    });
+    controller.dispose();
+    mirrors.dispose();
+    final result = MarketActionResult.fromRaw(
+      writeMarketRegistryRaw(json),
+      '',
+    );
+    setState(() {
+      _marketError = !result.ok;
+      _marketMessage = result.ok
+          ? '已保存市场源；点「重新扫描」生效'
+          : (result.error.isEmpty ? '保存失败' : result.error);
+    });
   }
 
   /// 卸载一条已装插件（整个目录删掉）。
@@ -2134,7 +684,7 @@ class _SettingsPanelState extends State<SettingsPanel> {
       _marketError = false;
       _marketMessage = '正在卸载「${plugin.name}」…';
     });
-    final raw = await Isolate.run(() => uninstallMarketPluginRaw(plugin.id));
+    final raw = await uninstallMarketPluginInBackground(plugin.id);
     if (!mounted) {
       return;
     }
@@ -2149,16 +699,21 @@ class _SettingsPanelState extends State<SettingsPanel> {
     }
   }
 
-  /// 三个来源合成一张表：已装（含坏包）→ 索引里本机还没有的。
+  /// 两个来源合成一张表：内置插件 → 已装（含坏包）→ 索引里本机还没有的。
   ///
+  /// 内置插件排最前面：它们随程序分发，不受盘上目录与索引影响。
   /// 版本号只判「不同」不判大小（索引里的版本是作者写的自由文本，比大小只会比出误报）。
   List<_MarketRow> _mergeMarketRows() {
-    final out = <_MarketRow>[];
+    final out = <_MarketRow>[..._builtinPluginRows()];
     final installed = _marketInstalled?.entries ?? const <InstalledPlugin>[];
     final index = _marketIndex?.entries ?? const <MarketIndexEntry>[];
     final indexById = {for (final e in index) e.id: e};
-    final seen = <String>{};
+    // 与内置插件同 id 时内置那条赢（不让外部包冒充内置插件，也不重复两行）。
+    final seen = <String>{for (final row in out) row.id};
     for (final p in installed) {
+      if (seen.contains(p.id)) {
+        continue;
+      }
       seen.add(p.id);
       final e = indexById[p.id];
       final hasNewer =
@@ -2177,6 +732,7 @@ class _SettingsPanelState extends State<SettingsPanel> {
           deps: p.deps,
           permissions: p.permissions,
           hasSidecar: p.hasSidecar,
+          enabled: p.enabled,
           url: hasNewer ? e.url : '',
           sha256: hasNewer ? e.sha256 : '',
           update: hasNewer,
@@ -2208,337 +764,41 @@ class _SettingsPanelState extends State<SettingsPanel> {
     return out;
   }
 
-  List<Widget> _buildMarketRows() {
-    final rows = <Widget>[];
-    final installed = _marketInstalled;
-    final message = _marketMessage;
-
-    // v1 `buildPluginsPane`：分组标题下先两行说明，列表末尾才是右对齐的「重新扫描」。
-    rows.add(_hint('插件是 Lunac 专用的拓展功能模块。'));
-    rows.add(
-      _hint(
-        '插件装在 <exe 根>\\Modules\\<id>。下载的是可执行代码，装谁 = 信任谁；'
-        '清单里声明了 sidecar 的插件，可以用任意语言写自己的进程 —— 点「运行时」起它、'
-        '看信任卡与事件；v2 不加载第三方 WebView（桌宠的 Live2D 除外）。',
-      ),
-    );
-    if (message != null) {
-      rows.add(
-        Padding(
-          padding: const EdgeInsets.only(top: 6),
-          child: Text(
-            message,
-            style: TextStyle(
-              color: _marketError ? LunacColors.danger : LunacColors.textMuted,
-              fontSize: 11,
-            ),
-          ),
-        ),
-      );
-    }
-    final progress = _marketProgressRow();
-    if (progress != null) {
-      rows.add(progress);
-    }
-    if (installed == null) {
-      rows.add(
-        Padding(
-          padding: EdgeInsets.only(top: 8),
-          child: Text(
-            '不可用（rust 桥接未加载）',
-            style: TextStyle(color: LunacColors.textMuted, fontSize: 12),
-          ),
-        ),
-      );
-      rows.add(_marketRescanRow());
-      return rows;
-    }
-    if (installed.error.isNotEmpty) {
-      rows.add(
-        Padding(
-          padding: const EdgeInsets.only(top: 6),
-          child: Text(
-            installed.error,
-            style: TextStyle(color: LunacColors.danger, fontSize: 11),
-          ),
-        ),
-      );
-    }
-    final indexError = _marketIndex?.error ?? '';
-    if (indexError.isNotEmpty) {
-      rows.add(
-        Padding(
-          padding: const EdgeInsets.only(top: 6),
-          child: Text(
-            indexError,
-            style: TextStyle(color: LunacColors.danger, fontSize: 11),
-          ),
-        ),
-      );
-    }
-
-    final merged = _mergeMarketRows();
-    if (merged.isEmpty && !_marketLoading) {
-      rows.add(
-        Padding(
-          padding: EdgeInsets.only(top: 8),
-          child: Text(
-            '市场里还没有可安装的插件',
-            style: TextStyle(color: LunacColors.textMuted, fontSize: 12),
-          ),
-        ),
-      );
-    }
-    for (final row in merged) {
-      rows.add(_buildMarketRowTile(row));
-    }
-    if (installed.dir.isNotEmpty) {
-      rows.add(_hint('插件目录：${installed.dir}'));
-    }
-    rows.add(_marketRescanRow());
-    return rows;
-  }
-
-  /// 安装进度条（v1「本次安装」那一行的等价物）：百分比 / 已下字节 / 暂停 / 取消。
+  /// 内置插件清单（CMD-052A）：随程序分发，盘上没有目录，所以不参与「已装 / 未装」。
   ///
-  /// 没有活动下载时若有断点，也如实说明「点下载会接着下」—— 不假装在跑。
-  Widget? _marketProgressRow() {
-    final st = _marketState;
-    if (!st.active) {
-      if (_marketPending.isEmpty) {
-        return null;
-      }
-      final names = _marketPending.map(_pendingName).join('、');
-      return Padding(
-        padding: const EdgeInsets.only(top: 6),
-        child: Text(
-          '有未完成的下载：$names —— 点对应行的「继续下载」接着下'
-          '（关面板 / 重启应用都不丢；服务端不支持 Range 时退化成从头下）',
-          style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
-        ),
-      );
-    }
-    final title = st.phase == 'extract'
-        ? '解压'
-        : switch (st.kind) {
-            'deps' when st.index > 0 => '依赖 ${st.index}/${st.count}',
-            'deps' => '依赖',
-            _ => '插件包',
-          };
-    final who = st.id.isNotEmpty ? st.id : urlTail(st.url);
-    final size = st.total > 0
-        ? '${formatByteSize(st.downloaded)} / ${formatByteSize(st.total)}'
-        : formatByteSize(st.downloaded);
-    final pct = percentText(st.fraction);
-    final label = st.paused
-        ? '$title · $who · 已暂停 · $size'
-        : '$title · $who · ${pct.isEmpty ? '下载中' : pct} · $size';
-    return Padding(
-      padding: const EdgeInsets.only(top: 8),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-        decoration: BoxDecoration(
-          color: LunacColors.background,
-          border: Border.all(color: LunacColors.border),
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    label,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: st.paused
-                          ? LunacColors.textMuted
-                          : LunacColors.text,
-                      fontSize: 12,
-                    ),
-                  ),
-                ),
-                _settingsButton(st.paused ? '继续' : '暂停', _toggleMarketPause),
-                _settingsButton('取消', _cancelMarketInstall),
-              ],
-            ),
-            const SizedBox(height: 6),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(2),
-              child: LinearProgressIndicator(
-                value: st.fraction,
-                minHeight: 4,
-                backgroundColor: LunacColors.border,
-                valueColor: AlwaysStoppedAnimation<Color>(LunacColors.accent),
-              ),
-            ),
-          ],
-        ),
+  /// `id` 与搜索结果的 id 同口径（`ai` / `clipboard-history` / `memo` …），
+  /// 「打开」按钮把它交回主界面，由 `_openBuiltinPlugin` 决定开哪个面板。
+  static const List<({String id, String name, String description})>
+  _builtinPlugins = [
+    (id: 'ai', name: 'AI 对话', description: '内置 AI 助手与多代理协作'),
+    (id: 'clipboard-history', name: '剪贴板历史', description: '浏览、搜索与粘贴历史剪贴板记录'),
+    (id: 'memo', name: '便签笔记', description: '轻量本地备忘录与全文检索'),
+    (id: 'quick-launch', name: '快捷启动', description: '自定义常用程序与网址快捷入口'),
+    (id: 'translate', name: '翻译', description: '划词与输入框即时翻译'),
+    (id: 'music', name: '音乐', description: '本地音乐播放与歌词浮窗'),
+    (id: 'proxy', name: '网络代理', description: '本地代理规则与流量分流控制'),
+    (id: 'tool-editor', name: 'AI 工具管理', description: '查看与管理 AI 扩展工具'),
+  ];
+
+  List<_MarketRow> _builtinPluginRows() => [
+    for (final p in _builtinPlugins)
+      _MarketRow(
+        id: p.id,
+        name: p.name,
+        description: p.description,
+        icon: '',
+        version: '',
+        installed: true,
+        valid: true,
+        error: '',
+        deps: 0,
+        permissions: const [],
+        url: '',
+        sha256: '',
+        update: false,
+        builtin: true,
       ),
-    );
-  }
-
-  Widget _buildMarketRowTile(_MarketRow row) {
-    final busy = _marketBusyId == row.id;
-    final pending = _pendingForRow(row);
-    final pendingPct = pending?.fraction;
-    final downloadLabel = pending != null
-        ? (pendingPct == null
-              ? '继续下载'
-              : '继续下载 (${(pendingPct * 100).floor()}%)')
-        : (row.update ? '更新' : (row.installed ? '重装' : '下载'));
-    final meta = <String>[
-      if (row.version.isNotEmpty) 'v${row.version}',
-      if (!row.installed) '可安装' else if (!row.valid) '已损坏' else '已安装',
-      if (row.deps > 0) '依赖 ${row.deps} 个',
-      if (row.permissions.isNotEmpty) '能力 ${row.permissions.join(' / ')}',
-    ].join(' · ');
-
-    return Padding(
-      padding: const EdgeInsets.only(top: 8),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-        decoration: BoxDecoration(
-          color: LunacColors.background,
-          border: Border.all(
-            color: row.installed && !row.valid
-                ? LunacColors.danger
-                : LunacColors.border,
-          ),
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: Row(
-          children: [
-            SizedBox(
-              width: 22,
-              child: Text(
-                row.icon.isEmpty ? '🧩' : row.icon,
-                textAlign: TextAlign.center,
-                style: const TextStyle(fontSize: 15),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    row.name,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(color: LunacColors.text, fontSize: 13),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    row.description.isEmpty ? meta : '${row.description}｜$meta',
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: LunacColors.textMuted,
-                      fontSize: 11,
-                    ),
-                  ),
-                  if (row.error.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 2),
-                      child: Text(
-                        row.error,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: LunacColors.danger,
-                          fontSize: 11,
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-            if (busy)
-              Padding(
-                padding: EdgeInsets.only(left: 8),
-                child: Text(
-                  '处理中…',
-                  style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
-                ),
-              ),
-            if (row.url.isNotEmpty)
-              _settingsButton(
-                downloadLabel,
-                _marketBusyId == null
-                    ? () => _installMarket(
-                        MarketIndexEntry(
-                          id: row.id,
-                          name: row.name,
-                          description: row.description,
-                          version: row.version,
-                          url: row.url,
-                          sha256: row.sha256,
-                          icon: row.icon,
-                          homepage: '',
-                          keywords: const [],
-                        ),
-                      )
-                    : null,
-              ),
-            if (row.installed && row.valid && row.deps > 0)
-              _settingsButton(
-                '补依赖',
-                _marketBusyId == null
-                    ? () => _installMarketDeps(row.id, row.name)
-                    : null,
-              ),
-            if (row.installed && row.valid && row.hasSidecar)
-              _settingsButton('运行时', () => _openPluginRuntime(row.id)),
-            if (row.installed && row.valid)
-              _settingsButton('存储', () => _openPluginStorage(row.id, row.name)),
-            if (row.installed && row.valid)
-              // 轨道 H 的入口：只有装了 & 清单有效的插件才有工具链可谈（没有 dev 段也进得去，
-              // 对话框会如实说「不需要工具链」）。
-              _settingsButton(
-                '工具链',
-                () => _openPluginToolchain(row.id, row.name),
-              ),
-            if (row.installed)
-              _settingsButton(
-                '卸载',
-                _marketBusyId == null
-                    ? () => _uninstallMarket(
-                        InstalledPlugin(
-                          id: row.id,
-                          name: row.name,
-                          description: row.description,
-                          version: row.version,
-                          icon: row.icon,
-                          homepage: '',
-                          dir: '',
-                          entryPath: '',
-                          valid: row.valid,
-                          error: row.error,
-                          deps: row.deps,
-                          permissions: row.permissions,
-                        ),
-                      )
-                    : null,
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  /// 市场底部的「重新扫描」（v1 是列表末尾右对齐的一行）。
-  Widget _marketRescanRow() {
-    return Row(
-      children: [
-        const Spacer(),
-        _settingsButton(
-          _marketLoading ? '拉取中…' : '重新扫描',
-          _marketLoading ? null : _loadMarket,
-        ),
-      ],
-    );
-  }
+  ];
 
   /// 切「自动更新」：写 `config/update.json` 的两个字段（同真同假），失败如实显示。
   void _toggleUpdateAuto(bool on) {
@@ -2553,113 +813,6 @@ class _SettingsPanelState extends State<SettingsPanel> {
         _updateAutoError = true;
       }
     });
-  }
-
-  /// 打开 `config/pricing.json`（缺文件时后端先落一份预置骨架再交给系统默认程序）。
-  void _openPricing() {
-    final path = ensurePricingFile();
-    if (path == null) {
-      setState(() {
-        _costError = true;
-        _costMessage = '定价表不可用（未加载 rust 桥接）';
-      });
-      return;
-    }
-    openPath(path);
-    setState(() {
-      _pricing = readPricingState();
-      _costError = false;
-      _costMessage = '已打开 $path';
-    });
-  }
-
-  /// 「更新价格」：把抓取任务交给常驻 agent（v1 `__lunac_agent_task` 同口径）。
-  ///
-  /// 只读档位下 agent 连 Write 都过不去 —— 与其发一条注定失败的提示词，不如在这里说清楚。
-  /// 结果只写进候选文件，用户回到这里点「确认写入」才覆盖正式表。
-  void _updatePrices() {
-    final prefs = readChatSettings();
-    if (prefs.profile == 'safe') {
-      setState(() {
-        _costError = true;
-        _costMessage = '当前安全档位是「只读」：agent 不能写文件，「更新价格」只在「项目」或「完整」档位下可用。';
-      });
-      return;
-    }
-    final state = readPricingState();
-    final wanted = <String>{
-      for (final day in readUsageRange())
-        for (final model in day.models)
-          if (model.model.isNotEmpty) model.model,
-    };
-    final current = _aiModel.text.trim();
-    if (current.isNotEmpty) {
-      wanted.add(current);
-    }
-    if (wanted.isEmpty) {
-      setState(() {
-        _costError = false;
-        _costMessage = '近 $costRangeDays 天没有用量记录。';
-      });
-      return;
-    }
-    final prompt = _costFetchPrompt(wanted, state.pendingPath);
-    final reason = startAgent();
-    if (reason != null ||
-        !sendAgentLine(jsonEncode(userMessagePayload(prompt)))) {
-      setState(() {
-        _costError = true;
-        _costMessage = '操作失败：${reason ?? 'agent 未就绪'}';
-      });
-      return;
-    }
-    setState(() {
-      _pricing = state;
-      _costError = false;
-      _costMessage = '已把抓取任务交给 agent：抓完回到这里点「确认写入」。';
-    });
-  }
-
-  /// 确认候选价格（先校验后覆盖；不合法一个字都不写）。
-  void _confirmPricing() {
-    final error = commitPricingPending(localDateKey(DateTime.now()));
-    setState(() {
-      _pricing = readPricingState();
-      _costError = error != null;
-      _costMessage = error ?? '已写入 pricing.json';
-    });
-  }
-
-  void _discardPricing() {
-    final error = discardPricingPending();
-    setState(() {
-      _pricing = readPricingState();
-      _costError = error != null;
-      _costMessage = error ?? '已放弃候选价格';
-    });
-  }
-
-  /// v1 `settings.cost_fetch_prompt` 的中文原文（只替换模型列表与候选文件路径）。
-  static String _costFetchPrompt(Set<String> models, String path) {
-    final list = models.map((model) => '- $model').join('\n');
-    return '帮我更新本地模型价格表。单价单位是「元 / 百万 token」，四类分别计价：'
-        'input（未命中缓存的输入）/ cache_read（命中缓存）/ cache_write（缓存写入）/ output（输出）。\n\n'
-        '请先用 WebSearch / WebFetch 查这些模型在**官方定价页**的最新单价：\n'
-        '$list\n\n'
-        '再用 Write 把结果写到这个文件：\n$path\n\n'
-        '格式（可以先 Read 现有的 config\\pricing.json 当样板）：\n'
-        '```json\n'
-        '{\n'
-        '  "models": {\n'
-        '    "<模型名>": { "input": 0, "cache_read": 0, "cache_write": 0, "output": 0, '
-        '"source_url": "<官方定价页 URL>", "updated_at": "YYYY-MM-DD" }\n'
-        '  }\n'
-        '}\n'
-        '```\n\n'
-        '要求：① **不要改 config\\pricing.json** —— 确认由我在设置面板里做；'
-        '② 沿用旧值的模型保持原来的 source_url / updated_at；③ 查不到的如实说明，不要编数字。\n\n'
-        '若官方定价页有**峰谷 / 分时价**，照现有 config\\pricing.json 里 `time_windows` 的写法补上：'
-        '基础四类价填**谷时（缺省）价**，`time_windows` 里填各时段生效的价（含 days / from / to）。';
   }
 
   /// 检查更新（手动触发）。失败如实显示原因，不假装「已是最新」。
@@ -2775,258 +928,6 @@ class _SettingsPanelState extends State<SettingsPanel> {
       _installing = false;
       _installProgress = null;
     });
-  }
-
-  // ── AI 模型 ────────────────────────────────────────────────────
-
-  /// 切供应商：端点按 v1 规则**直接覆盖**（自定义 / 未知供应商清空），模型只在
-  /// 「当前模型属于别的供应商」时才回落预设默认值（v1 `reloadModelSelector` 口径）。
-  void _selectAiProvider(String key) {
-    if (key == _aiProvider) {
-      return;
-    }
-    final preset = providerPreset(key);
-    setState(() {
-      _aiProvider = key;
-      _aiMessage = null;
-      _aiUrl.text = preset.url;
-      _aiModel.text = modelAfterProviderSwitch(
-        currentModel: _aiModel.text,
-        provider: key,
-      );
-    });
-  }
-
-  void _saveAi() {
-    final url = _aiUrl.text.trim();
-    final model = _aiModel.text.trim();
-    final key = _aiKey.text.trim();
-    if (url.isEmpty || model.isEmpty || key.isEmpty) {
-      setState(() {
-        _aiError = true;
-        _aiMessage = '接口地址 / 模型 / API 密钥都不能为空';
-      });
-      return;
-    }
-    // vision 与 v1 的精简口径一致：恒开，模型自己判断收不收图片。
-    final reason = saveAiConfig({
-      'provider': _aiProvider,
-      'url': url,
-      'key': key,
-      'model': model,
-      'vision': true,
-    });
-    setState(() {
-      _aiError = reason != null;
-      _aiMessage = reason ?? '已保存（点对话面板的「新对话」后生效）';
-    });
-  }
-
-  /// v1「命令添加」：粘贴一段 curl → 解析出供应商 / 地址 / 密钥 / 模型并填进输入框。
-  Future<void> _importCurl() async {
-    final controller = TextEditingController();
-    String? error;
-    final parsed = await showDialog<CurlParsed>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          backgroundColor: LunacColors.surface,
-          title: Text(
-            '粘贴 curl 命令',
-            style: TextStyle(
-              color: LunacColors.text,
-              fontSize: 13,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          content: SizedBox(
-            width: 520,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                TextField(
-                  controller: controller,
-                  minLines: 4,
-                  maxLines: 7,
-                  autofocus: true,
-                  style: TextStyle(
-                    color: LunacColors.textDim,
-                    fontSize: 11,
-                    fontFamily: 'Consolas',
-                  ),
-                  cursorColor: LunacColors.accent,
-                  decoration: InputDecoration(
-                    hintText: '粘贴完整的 curl 命令…',
-                    hintStyle: TextStyle(
-                      color: LunacColors.textMuted,
-                      fontSize: 11,
-                    ),
-                    filled: true,
-                    fillColor: LunacColors.background,
-                    contentPadding: const EdgeInsets.all(8),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(6),
-                      borderSide: BorderSide(color: LunacColors.border),
-                    ),
-                    enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(6),
-                      borderSide: BorderSide(color: LunacColors.border),
-                    ),
-                    focusedBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(6),
-                      borderSide: BorderSide(
-                        color: LunacColors.accent.withValues(alpha: 0.6),
-                      ),
-                    ),
-                  ),
-                ),
-                if (error != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 6),
-                    child: Text(
-                      error!,
-                      style: TextStyle(color: LunacColors.danger, fontSize: 11),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(),
-              child: const Text('取消'),
-            ),
-            TextButton(
-              onPressed: () {
-                final result = parseCurlConfig(controller.text);
-                if (!result.ok) {
-                  setDialogState(() => error = result.error);
-                  return;
-                }
-                Navigator.of(dialogContext).pop(result.parsed);
-              },
-              child: const Text('解析并添加'),
-            ),
-          ],
-        ),
-      ),
-    );
-    controller.dispose();
-    if (parsed == null || !mounted) {
-      return;
-    }
-    _applyCurl(parsed);
-  }
-
-  void _applyCurl(CurlParsed parsed) {
-    final notes = <String>[];
-    if (parsed.path.isNotEmpty && parsed.path != '/') {
-      notes.add('路径 ${parsed.path} 未采用（接口地址只取 origin）');
-    }
-    if (parsed.envKey.isNotEmpty) {
-      notes.add('curl 用的是环境变量 ${parsed.envKey}，请把真实密钥填进密钥框');
-    } else if (!parsed.hasKey) {
-      notes.add('没找到 Authorization 头：请自己填 API 密钥');
-    }
-    setState(() {
-      if (parsed.provider.isNotEmpty) {
-        _aiProvider = parsed.provider;
-      }
-      _aiUrl.text = parsed.baseUrl;
-      if (parsed.model.isNotEmpty) {
-        _aiModel.text = parsed.model;
-      }
-      if (parsed.apiKey.isNotEmpty) {
-        _aiKey.text = parsed.apiKey;
-      }
-      _aiError = false;
-      final head = parsed.model.isEmpty
-          ? '已填入供应商 / 地址 · 未解析到模型名，请选好模型再保存'
-          : '已填入：$_aiProvider';
-      _aiMessage = notes.isEmpty ? head : '$head · ${notes.join('；')}';
-    });
-  }
-
-  /// 测试连通（v1 `settings-test-ai-btn` 的等价物）：用**眼前这三项**打一次
-  /// `POST {接口地址}/chat/completions`，`max_tokens = 1`。
-  /// 只判断「能不能通」，不读正文 —— 失败文案写清是哪一步（密钥 / 路径 / 网络）。
-  Future<void> _testAi() async {
-    if (_aiTesting) {
-      return;
-    }
-    final url = _aiUrl.text.trim().replaceAll(RegExp(r'/+$'), '');
-    final model = _aiModel.text.trim();
-    final key = _aiKey.text.trim();
-    if (url.isEmpty || model.isEmpty || key.isEmpty) {
-      setState(() {
-        _aiError = true;
-        _aiMessage = '接口地址 / 模型 / API 密钥都不能为空';
-      });
-      return;
-    }
-    setState(() {
-      _aiTesting = true;
-      _aiMessage = '测试中...';
-    });
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 10);
-    try {
-      final request = await client
-          .postUrl(Uri.parse('$url/chat/completions'))
-          .timeout(const Duration(seconds: 15));
-      request.headers.contentType = ContentType.json;
-      request.headers.set('Authorization', 'Bearer $key');
-      request.write(
-        jsonEncode({
-          'model': model,
-          'messages': [
-            {'role': 'user', 'content': 'ping'},
-          ],
-          'max_tokens': 1,
-        }),
-      );
-      final response = await request.close().timeout(
-        const Duration(seconds: 20),
-      );
-      final code = response.statusCode;
-      // 把正文丢掉，否则连接不会被归还（长响应会把面板吊住）。
-      await response.drain<void>();
-      if (!mounted) {
-        return;
-      }
-      setState(() {
-        _aiTesting = false;
-        _aiError = code < 200 || code >= 300;
-        _aiMessage = _aiError ? _testAiErrorText(code) : '连接正常';
-      });
-    } catch (error) {
-      if (!mounted) {
-        return;
-      }
-      setState(() {
-        _aiTesting = false;
-        _aiError = true;
-        _aiMessage = '连接失败：$error';
-      });
-    } finally {
-      client.close(force: true);
-    }
-  }
-
-  /// HTTP 状态码 → 用户能据此动手的一句话（不贴原始 body）。
-  static String _testAiErrorText(int code) {
-    switch (code) {
-      case 401:
-      case 403:
-        return 'API 密钥无效（HTTP $code）';
-      case 404:
-        return '接口地址或模型不存在（HTTP 404）';
-      case 429:
-        return '请求过于频繁（HTTP 429），稍后再试';
-      default:
-        return '请求失败（HTTP $code）';
-    }
   }
 
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
@@ -3173,7 +1074,7 @@ class _SettingsPanelState extends State<SettingsPanel> {
       _autoStartBusy = true;
       _autoStartMessage = null;
     });
-    final reason = await Isolate.run(() => setAutoStart(enable));
+    final reason = await setAutoStartInBackground(enable);
     if (!mounted) {
       return;
     }
@@ -3326,10 +1227,6 @@ class _SettingsPanelState extends State<SettingsPanel> {
     if (id == 'plugins' && !_marketLoaded) {
       unawaited(_loadMarket());
     }
-    // 技能列表只读一次目录：第一次进 AI 页时加载（之后点「刷新」）。
-    if (id == 'ai' && !_skillsLoaded) {
-      _refreshSkills();
-    }
     // 离开插件页就别再轮询安装进度（定时器只在这一页活着）。
     if (id != 'plugins') {
       _marketPoll?.cancel();
@@ -3348,14 +1245,6 @@ class _SettingsPanelState extends State<SettingsPanel> {
         _section('主题颜色', _buildColorRows()),
         _section('主题包', _buildThemeRows()),
       ],
-      'ai' => [
-        _paneTitle('AI'),
-        _section('AI 模型', _buildAiRows()),
-        _section('技能', _buildSkillRows()),
-        // v1 `#sp-ai` 的第三组：远端 MCP 服务器（只给「打开配置文件」，不做图形编辑器）。
-        _section('工具 (MCP)', _buildMcpRows()),
-        _section('用量与成本', _buildCostRows()),
-      ],
       'search' => [
         _paneTitle('网页搜索'),
         _section(null, [_buildEngineRow()]),
@@ -3366,7 +1255,6 @@ class _SettingsPanelState extends State<SettingsPanel> {
         _paneTitle('常规'),
         _section(null, _buildGeneralRows()),
         _section(null, _buildUpdateRows()),
-        _section('定时任务（实验）', _buildCronRows()),
       ],
     };
     // 每次换分类都从顶部开始（滚动位置不跨分类保留）。
@@ -3440,6 +1328,29 @@ class _SettingsPanelState extends State<SettingsPanel> {
   Widget _label(String text) =>
       Text(text, style: TextStyle(color: LunacColors.textDim, fontSize: 12.5));
 
+  /// 数据根目录下的具体绝对路径：`<数据根>\<rel>`。
+  ///
+  /// 界面上不再出现安装目录占位符 —— 用户要的是「去哪儿找」。
+  /// 纯 Dart 测试里没有原生桥（`dataDirectory()` 返回 null），那时退回相对路径，
+  /// 也绝不回落到占位符。
+  String _dataPath(String rel) {
+    final dir = _dataDir;
+    return dir == null || dir.isEmpty ? rel : '$dir\\$rel';
+  }
+
+  /// 一条路径的可复制展示：单行省略 + Tooltip（长路径不撑破布局，也不丢信息）。
+  Widget _pathText(String path) {
+    return Tooltip(
+      message: path,
+      child: Text(
+        path,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
+      ),
+    );
+  }
+
   Widget _hint(String text) => Padding(
     padding: const EdgeInsets.only(top: 4),
     child: Text(
@@ -3449,420 +1360,8 @@ class _SettingsPanelState extends State<SettingsPanel> {
   );
 
   /// v1 `.settings-btn` 的等价物（细描边 + 极浅底的小按钮）。
-  Widget _settingsButton(String label, VoidCallback? onPressed) =>
-      _SettingsButton(label: label, onPressed: onPressed);
-
-  /// 「技能」分组（v1 `#sp-ai` 的技能组）：`<exe 根>/skills/<key>/SKILL.md`。
-  ///
-  /// 列表只读目录；新建 / 编辑 / 删除都走 Rust 的 key 白名单与大小上限。
-  /// 改完必须重启 agent —— `LUNAC_SKILLS_DIR` 只在进程启动时读一次。
-  List<Widget> _buildSkillRows() {
-    final rows = <Widget>[
-      Row(
-        children: [
-          _label('技能目录：<exe 根>\\skills'),
-          const Spacer(),
-          _settingsButton('刷新', _refreshSkills),
-          const SizedBox(width: 6),
-          _settingsButton('从 URL 安装', _installSkillFromUrl),
-          const SizedBox(width: 6),
-          _settingsButton('新建技能', _createSkill),
-        ],
-      ),
-      // 审计留痕的唯一出口就是白箱账本（不新开列表）：指一下路，避免用户以为没记账。
-      _hint(
-        '安装 / 保存 / 删除都会写一条审计行（角色 user、工具 Skills.Install / Save / Delete）：'
-        '在「更多设置 → 安全 → 最近决策」里能看到。',
-      ),
-      const SizedBox(height: 6),
-      _label('精选（随包、按哈希核对）'),
-    ];
-    // 「精选」索引（§待办 3-28.9 ①）：清单随包分发，每条的 sha256 由打包脚本钉住；
-    // 这里显示的是「本地已装版本与精选版本是否一致」，安装走同一条哈希 / 扫描 / 权限闸。
-    if (_curated.error.isNotEmpty) {
-      rows.add(_hint('读取精选清单失败：${_curated.error}'));
-    } else if (!_curatedLoaded) {
-      rows.add(_hint('正在读取精选清单…'));
-    } else if (_curated.entries.isEmpty) {
-      rows.add(_hint('精选清单里还没有可验证的条目（缺 sha256 的条目会被忽略）。'));
-    } else {
-      for (final entry in _curated.entries) {
-        rows.add(
-          Row(
-            children: [
-              SizedBox(
-                width: 130,
-                child: Text(
-                  entry.key,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: LunacColors.text, fontSize: 12),
-                ),
-              ),
-              Expanded(
-                child: Text(
-                  '${entry.statusLabel}'
-                  '${entry.sha256.isEmpty ? '' : ' · ${entry.hashShort}'}',
-                  style: TextStyle(
-                    color: entry.installed
-                        ? LunacColors.textMuted
-                        : LunacColors.textDim,
-                    fontSize: 11,
-                  ),
-                ),
-              ),
-              if (_curatedBusyKey == entry.key)
-                Text(
-                  '…',
-                  style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
-                )
-              else
-                _settingsButton(
-                  entry.actionLabel,
-                  entry.installed
-                      ? null
-                      : () => unawaited(_installCurated(entry)),
-                ),
-            ],
-          ),
-        );
-      }
-      rows.add(
-        _hint(
-          '精选来自随包镜像，不联网；${_curated.updated.isEmpty ? '' : '清单日期 ${_curated.updated}，'}'
-          '安装后会写 Skills.Install 审计行。',
-        ),
-      );
-    }
-    // §待办 3-28.11 的预算告警落点：同一份 `skills_listing`（agent 的 `system/init`），
-    // 数字不在前端重算 —— 这里只是把对话流里那条一次性旁注搬成常驻提示。
-    if (chatSession.skillOmitted > 0) {
-      rows.add(
-        _hint(
-          '清单超出预算：共 ${chatSession.skillTotal} 个技能，只有 '
-          '${chatSession.skillListed} 个进了模型提示词（其余 ${chatSession.skillOmitted} '
-          '个模型看不到）。缩短技能 frontmatter 的 description 即可全部列出。',
-        ),
-      );
-    }
-    if (_skills.error.isNotEmpty) {
-      rows.add(_hint(_skills.error));
-    }
-    if (!_skillsLoaded) {
-      rows.add(_hint('正在读取…'));
-      return rows;
-    }
-    if (_skills.entries.isEmpty) {
-      rows.add(_hint('还没有技能。一个技能 = 一个目录 + SKILL.md；模型只在需要时按需读取正文。'));
-    }
-    for (final skill in _skills.entries) {
-      rows.add(_buildSkillRow(skill));
-    }
-    // 技能级记忆（§待办 3-28.10 ①）：只列真有名目的技能；预览 / 清空都是用户显式动作。
-    rows.add(const SizedBox(height: 6));
-    rows.add(_label('技能记忆（${_skillMemories.items.length} 个）'));
-    if (_skillMemories.error.isNotEmpty) {
-      rows.add(_hint('读取技能记忆失败：${_skillMemories.error}'));
-    } else if (!_skillMemoriesLoaded) {
-      rows.add(_hint('正在读取…'));
-    } else if (_skillMemories.items.isEmpty) {
-      rows.add(
-        _hint(
-          '还没有技能记忆。开启「对话 → 更多设置 → 技能记忆」后，'
-          '技能跑在子代理里记下的笔记会出现在这里。',
-        ),
-      );
-    } else {
-      for (final entry in _skillMemories.items) {
-        rows.add(
-          Row(
-            children: [
-              SizedBox(
-                width: 160,
-                child: Text(
-                  entry.key,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: LunacColors.text, fontSize: 12),
-                ),
-              ),
-              Expanded(
-                child: Text(
-                  '${entry.chars} 字符',
-                  style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
-                ),
-              ),
-              _settingsButton(
-                '查看',
-                () => unawaited(_showSkillMemory(entry.key)),
-              ),
-              const SizedBox(width: 6),
-              _settingsButton(
-                '清空',
-                () => unawaited(_clearSkillMemory(entry.key)),
-              ),
-            ],
-          ),
-        );
-      }
-    }
-    if (_skillMessage != null) {
-      rows.add(
-        Text(
-          _skillMessage!,
-          style: TextStyle(
-            color: _skillMessageError
-                ? LunacColors.danger
-                : LunacColors.textDim,
-            fontSize: 11,
-          ),
-        ),
-      );
-    }
-    rows.add(
-      Row(
-        children: [
-          _hint('改动后需重启 AI 才生效（会结束正在进行的回合）。'),
-          const Spacer(),
-          _settingsButton('重启 AI', _restartAgentForSkills),
-        ],
-      ),
-    );
-    return rows;
-  }
-
-  /// 「工具 (MCP)」组（v1 `#sp-ai` 的第三组）：远端 MCP 服务器配置的唯一入口。
-  ///
-  /// 为什么只给「打开配置文件」：agent 的 `config\mcp.json` 是 `{ "servers": [...] }`，
-  /// 字段里既有 URL 也有静态头 / OAuth 选择，写错一个就让**整份**配置被忽略
-  /// （`core-agent/mcp.rs::parse_config`）。与其做半吊子表单，不如把文件交到编辑器里。
-  /// 项目级 `.mcp.json` 不在这里管 —— 它跟着工作区走，首次连接由对话里的信任卡把关。
-  List<Widget> _buildMcpRows() {
-    final rows = <Widget>[
-      Row(
-        children: [
-          _label('远端服务器：<exe 根>\\config\\mcp.json'),
-          const Spacer(),
-          _settingsButton('打开配置', _openMcpConfig),
-        ],
-      ),
-      _hint(
-        '项目级 .mcp.json 由每个工作区自带，首次连接会弹信任卡（不在这一页配）。'
-        '改完配置要「重启 AI」才生效；工具黑名单在「更多设置 → 权限」。',
-      ),
-    ];
-    if (_mcpMessage != null) {
-      rows.add(
-        Text(
-          _mcpMessage!,
-          style: TextStyle(
-            color: _mcpMessageError ? LunacColors.danger : LunacColors.textDim,
-            fontSize: 11,
-          ),
-        ),
-      );
-    }
-    return rows;
-  }
-
-  /// 打开（必要时先建）远端 MCP 配置文件；没有默认编辑器时如实给出路径。
-  void _openMcpConfig() {
-    final result = ensureMcpConfigFile();
-    if (result.path.isEmpty) {
-      setState(() {
-        _mcpMessage = result.error;
-        _mcpMessageError = true;
-      });
-      return;
-    }
-    final opened = openPath(result.path);
-    setState(() {
-      _mcpMessage = opened
-          ? '已打开：${result.path}（改完点上面的「重启 AI」才生效）'
-          : '配置文件在：${result.path}（系统没给出默认编辑器，请手动打开）';
-      _mcpMessageError = !opened;
-    });
-  }
-
-  Widget _buildSkillRow(SkillEntry skill) {
-    return Row(
-      children: [
-        Icon(
-          Icons.auto_awesome_outlined,
-          size: 13,
-          color: skill.valid ? LunacColors.textMuted : LunacColors.danger,
-        ),
-        const SizedBox(width: 6),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Text(
-                    skill.title,
-                    style: TextStyle(
-                      color: skill.valid
-                          ? LunacColors.text
-                          : LunacColors.danger,
-                      fontSize: 12.5,
-                    ),
-                  ),
-                  if (skill.fork) ...[
-                    const SizedBox(width: 6),
-                    _skillBadge('子代理', LunacColors.accent),
-                  ],
-                  if (!skill.valid) ...[
-                    const SizedBox(width: 6),
-                    _skillBadge('读不了', LunacColors.danger),
-                  ],
-                ],
-              ),
-              Text(
-                skill.description.isEmpty
-                    ? skill.key
-                    : '${skill.key} · ${skill.description}',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(width: 6),
-        _settingsButton('编辑', () => _editSkill(skill)),
-        const SizedBox(width: 4),
-        _settingsButton('删除', () => _deleteSkill(skill)),
-      ],
-    );
-  }
-
-  Widget _skillBadge(String text, Color color) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.16),
-        borderRadius: BorderRadius.circular(4),
-      ),
-      child: Text(text, style: TextStyle(color: color, fontSize: 9.5)),
-    );
-  }
-
-  /// 「定时任务（实验）」：只读列表 + 立即运行 + 逐 job 可写授权（v1 阶段 1 同口径）。
-  List<Widget> _buildCronRows() {
-    final rows = <Widget>[
-      Row(
-        children: [
-          _label(_cron.schedulerAlive ? '调度器：运行中' : '调度器：未运行'),
-          const Spacer(),
-          _settingsButton('刷新', _refreshCron),
-        ],
-      ),
-    ];
-    if (!_cron.ok) {
-      rows.add(
-        _label(switch (_cron.reason) {
-          'missing' => '还没有任务定义（ModuleData/tasks/cron.json 不存在）。',
-          'invalid' => 'cron.json 解析失败 —— 宿主不会替你清空，请先修好它。',
-          _ => '定时任务后端不可用（桥接未加载？）。',
-        }),
-      );
-      rows.add(
-        _hint(
-          '定义写在 ModuleData/tasks/cron.json；agent 侧 CronCreate 需要可配置工作区'
-          '（v2 尚未移植），先手工写文件也能被调度。',
-        ),
-      );
-    } else if (_cron.jobs.isEmpty) {
-      rows.add(_label('暂无定时任务。'));
-      rows.add(
-        _hint(
-          '定义写在 ModuleData/tasks/cron.json（形如 '
-          '{"version":1,"jobs":[{"id":"cron_x","prompt":"…",'
-          '"schedule":{"kind":"every","everyMinutes":60}}]}）。',
-        ),
-      );
-    } else {
-      for (final job in _cron.jobs) {
-        rows.add(
-          Container(
-            margin: const EdgeInsets.only(top: 10),
-            padding: const EdgeInsets.only(top: 8),
-            decoration: BoxDecoration(
-              border: Border(top: BorderSide(color: LunacColors.border)),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        job.scheduleText,
-                        style: TextStyle(
-                          color: LunacColors.text,
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                    _settingsButton(
-                      job.enabled ? '停用' : '启用',
-                      _cronBusyId == null
-                          ? () => _toggleCronEnabled(job)
-                          : null,
-                    ),
-                    const SizedBox(width: 6),
-                    _settingsButton(
-                      _cronBusyId == job.id ? '运行中…' : '立即运行',
-                      _cronBusyId == null ? () => _runCronJob(job) : null,
-                    ),
-                  ],
-                ),
-                if (job.prompt.isNotEmpty) _hint(job.prompt),
-                _hint(
-                  '${_cronStatusText(job)} · 已运行 ${job.runCount} 次 · '
-                  '失败 ${job.failureCount} 次'
-                  '${job.nextRunAtLocal.isEmpty ? '' : ' · 下次 ${job.nextRunAtLocal}'}'
-                  ' · 今日 ${job.todayRuns}/${job.maxRunsPerDay}',
-                ),
-                if (job.lastError.isNotEmpty) _hint('上次错误：${job.lastError}'),
-                Row(
-                  children: [
-                    _label('无人值守可写'),
-                    const Spacer(),
-                    _settingsButton(
-                      _cronWriteConfirmId == job.id
-                          ? (job.writeAccess ? '确认关闭？' : '确认开启？')
-                          : (job.writeAccess ? '已开（点两次确认）' : '关（点两次确认）'),
-                      () => _toggleCronWrite(job),
-                    ),
-                  ],
-                ),
-                _hint('开启后只放行 Write / Edit / NotebookEdit（写类三件）；命令类与联网工具照旧被裁。'),
-              ],
-            ),
-          ),
-        );
-      }
-    }
-    final message = _cronMessage;
-    if (message != null) {
-      rows.add(
-        Padding(
-          padding: const EdgeInsets.only(top: 6),
-          child: Text(
-            message,
-            style: TextStyle(
-              color: _cronMessageError
-                  ? LunacColors.danger
-                  : LunacColors.textDim,
-              fontSize: 11.5,
-            ),
-          ),
-        ),
-      );
-    }
-    return rows;
-  }
+  Widget _settingsButton(String label, VoidCallback? onPressed, {Key? key}) =>
+      _SettingsButton(key: key, label: label, onPressed: onPressed);
 
   /// 「常规」分区：热键设置 + 开机自启（v1 `buildGeneralPane` 的前两行）。
   List<Widget> _buildGeneralRows() {
@@ -3909,7 +1408,7 @@ class _SettingsPanelState extends State<SettingsPanel> {
           ),
         ],
       ),
-      _hint('点按钮后按「修饰键 + 主键」（至少一个修饰键，例如 Ctrl+Alt+Space）；Esc 取消录制。'),
+      _hint('点按钮后按组合键；Esc 取消。'),
       if (message != null)
         Padding(
           padding: const EdgeInsets.only(top: 4),
@@ -4002,10 +1501,10 @@ class _SettingsPanelState extends State<SettingsPanel> {
         );
       }
       if (info.dev) {
-        rows.add(_hint('当前是开发构建，不注册开机自启（否则开机可能弹黑窗 / 界面是旧的）；请用安装版开启。'));
+        rows.add(_hint('开发构建不注册自启动，请用安装版。'));
       }
       if (info.stale && info.enabled) {
-        rows.add(_hint('已注册的开机项指向的不是当前程序：点「修复」重建（会弹一次管理员确认）。'));
+        rows.add(_hint('开机项指向旧程序，点「修复」重建。'));
       }
     }
     if (message != null) {
@@ -4082,1269 +1581,8 @@ class _SettingsPanelState extends State<SettingsPanel> {
               ),
           ],
         ),
-        _hint('右键点击启动器中的 "Web Search" 可快速切换引擎。'),
+        _hint('右键启动器的 "Web Search" 可快速切换引擎。'),
       ],
-    );
-  }
-
-  /// 「风格 → 背景」：背景图来源 + 「自定义」四个滑块（v1 `buildAppearancePane` 第一段）。
-  ///
-  /// 背景图保存的是**盘上绝对路径**（v1 存 `convertFileSrc` 后的 asset URL）；
-  /// 由搜索结果区 / AI 对话面板内部的 [AppearanceBackdropImage] 负责画（不再铺整窗）。
-  List<Widget> _buildBackgroundRows() {
-    final rows = <Widget>[];
-    final path = _appearance.bgImage;
-    final hasImage = path != null && path.isNotEmpty;
-    final locked = _appearance.themeId != 'default';
-
-    rows.add(
-      Row(
-        children: [
-          _label('背景图片'),
-          const Spacer(),
-          Text(
-            hasImage ? '已设置' : '未设置',
-            style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
-          ),
-          const SizedBox(width: 8),
-          _settingsButton('选择图片', locked ? null : _pickBackground),
-          const SizedBox(width: 6),
-          _settingsButton(
-            _bgPanelOpen ? '自定义 ▴' : '自定义 ▾',
-            () => setState(() => _bgPanelOpen = !_bgPanelOpen),
-          ),
-          const SizedBox(width: 6),
-          _settingsButton('清除', hasImage ? _clearBackground : null),
-        ],
-      ),
-    );
-
-    if (_bgPanelOpen) {
-      rows.add(
-        _appearanceSliderRow(
-          '毛玻璃化',
-          _appearance.bgBlur,
-          0,
-          40,
-          display: '${_appearance.bgBlur.round()}px',
-          onChanged: (value) =>
-              _previewAppearance(_appearance.copyWith(bgBlur: value)),
-          onEnd: (value) => _persistAppearance({'bgBlur': value}),
-        ),
-      );
-      rows.add(
-        _appearanceSliderRow(
-          '饱和度',
-          _appearance.bgSaturate,
-          0,
-          200,
-          display: '${_appearance.bgSaturate.round()}%',
-          onChanged: (value) =>
-              _previewAppearance(_appearance.copyWith(bgSaturate: value)),
-          onEnd: (value) => _persistAppearance({'bgSaturate': value}),
-        ),
-      );
-      rows.add(
-        _appearanceSliderRow(
-          '背景透明度',
-          _appearance.bgOpacity,
-          0,
-          1,
-          onChanged: (value) =>
-              _previewAppearance(_appearance.copyWith(bgOpacity: value)),
-          onEnd: (value) => _persistAppearance({'bgOpacity': value}),
-        ),
-      );
-      rows.add(
-        _appearanceSliderRow(
-          '反光',
-          _appearance.sheen,
-          0,
-          1,
-          onChanged: (value) =>
-              _previewAppearance(_appearance.copyWith(sheen: value)),
-          onEnd: (value) => _persistAppearance({'sheen': value}),
-        ),
-      );
-    }
-    return rows;
-  }
-
-  /// 「风格 → 主题颜色」：恢复默认主题开关 + 四组「自定义 ▾」面板（v1 同序）。
-  ///
-  /// 配色只在「默认主题 + 未恢复默认」时可调；四条透明度滑块**不受锁定管辖**
-  /// （v1 2026-10-18 裁定：透明度不是配色）。
-  List<Widget> _buildColorRows() {
-    final rows = <Widget>[];
-    final locked = _appearance.themeId != 'default' || _appearance.tintBase;
-
-    rows.add(
-      Row(
-        children: [
-          _label('恢复默认主题'),
-          const Spacer(),
-          _V1Toggle(value: _appearance.tintBase, onChanged: _setTintBase),
-        ],
-      ),
-    );
-    if (_appearance.tintBase) {
-      rows.add(_hint('已恢复默认主题：配色暂不可调；四种透明度已写回默认值，仍可继续调整。'));
-    } else if (_appearance.themeId != 'default') {
-      rows.add(_hint('当前主题已锁定「主题颜色」与「背景图片」，切回「默认」才能自定义'));
-    }
-
-    // ① 底色：取色 + 底色透明度 + 饱和度 / 明度。
-    rows.add(
-      _customPanelRow(
-        '底色',
-        '底色自定义',
-        _basePanelOpen,
-        () => setState(() => _basePanelOpen = !_basePanelOpen),
-      ),
-    );
-    if (_basePanelOpen) {
-      rows.add(
-        _appearanceColorRow('底色', 'baseColor', _baseColor, enabled: !locked),
-      );
-      rows.add(
-        _appearanceSliderRow(
-          '底色透明度',
-          _appearance.surfaceAlpha,
-          0.3,
-          1,
-          onChanged: (value) =>
-              _previewAppearance(_appearance.copyWith(surfaceAlpha: value)),
-          onEnd: (value) => _persistAppearance({'surfaceAlpha': value}),
-        ),
-      );
-      rows.add(_colorAxisRow('底色饱和度', 'baseColor', true, enabled: !locked));
-      rows.add(_colorAxisRow('底色明度', 'baseColor', false, enabled: !locked));
-    }
-
-    // ② 按钮：线条（取色 + 透明度 + 饱和 / 明度）+ 背景（同）。
-    rows.add(
-      _customPanelRow(
-        '按钮颜色',
-        '按钮自定义',
-        _btnPanelOpen,
-        () => setState(() => _btnPanelOpen = !_btnPanelOpen),
-      ),
-    );
-    if (_btnPanelOpen) {
-      rows.add(
-        _appearanceColorRow(
-          '按钮线条',
-          'btnLineColor',
-          _btnLineColor,
-          enabled: !locked,
-        ),
-      );
-      rows.add(
-        _appearanceSliderRow(
-          '线条透明度',
-          _appearance.btnLineAlpha,
-          0,
-          1,
-          onChanged: (value) =>
-              _previewAppearance(_appearance.copyWith(btnLineAlpha: value)),
-          onEnd: (value) => _persistAppearance({'btnLineAlpha': value}),
-        ),
-      );
-      rows.add(_colorAxisRow('线条饱和度', 'btnLineColor', true, enabled: !locked));
-      rows.add(_colorAxisRow('线条明度', 'btnLineColor', false, enabled: !locked));
-      rows.add(
-        _appearanceColorRow(
-          '按钮背景',
-          'btnBgColor',
-          _btnBgColor,
-          enabled: !locked,
-        ),
-      );
-      rows.add(
-        _appearanceSliderRow(
-          '背景透明度',
-          _appearance.btnBgAlpha,
-          0,
-          1,
-          onChanged: (value) =>
-              _previewAppearance(_appearance.copyWith(btnBgAlpha: value)),
-          onEnd: (value) => _persistAppearance({'btnBgAlpha': value}),
-        ),
-      );
-      rows.add(_colorAxisRow('背景饱和度', 'btnBgColor', true, enabled: !locked));
-      rows.add(_colorAxisRow('背景明度', 'btnBgColor', false, enabled: !locked));
-    }
-
-    // ③ 文字：只调三档文字的明度偏移。
-    rows.add(
-      _customPanelRow(
-        '文字',
-        '文字自定义',
-        _textPanelOpen,
-        () => setState(() => _textPanelOpen = !_textPanelOpen),
-      ),
-    );
-    if (_textPanelOpen) {
-      rows.add(
-        _appearanceSliderRow(
-          '文字明度',
-          _appearance.textLight,
-          -100,
-          100,
-          display: _appearance.textLight.toStringAsFixed(0),
-          onChanged: (value) =>
-              _previewAppearance(_appearance.copyWith(textLight: value)),
-          onEnd: (value) => _persistAppearance({'textLight': value}),
-        ),
-      );
-    }
-
-    // ④ 按钮蒙版：一组取色 + 一条透明度（v1 2026-09-21 合并成「统一控制」）。
-    rows.add(
-      _customPanelRow(
-        '按钮蒙版',
-        '按钮蒙版自定义',
-        _otherPanelOpen,
-        () => setState(() => _otherPanelOpen = !_otherPanelOpen),
-      ),
-    );
-    if (_otherPanelOpen) {
-      rows.add(
-        _appearanceColorRow(
-          '蒙版颜色',
-          'overlayColor',
-          _overlayColor,
-          enabled: !locked,
-        ),
-      );
-      rows.add(
-        _appearanceSliderRow(
-          '蒙版透明度',
-          _appearance.overlayAlpha,
-          0,
-          1,
-          onChanged: (value) =>
-              _previewAppearance(_appearance.copyWith(overlayAlpha: value)),
-          onEnd: (value) => _persistAppearance({'overlayAlpha': value}),
-        ),
-      );
-    }
-
-    if (_appearanceMessage != null) {
-      rows.add(
-        Padding(
-          padding: const EdgeInsets.only(top: 2),
-          child: Text(
-            _appearanceMessage!,
-            style: TextStyle(
-              color: _appearanceError
-                  ? LunacColors.danger
-                  : LunacColors.textMuted,
-              fontSize: 11,
-            ),
-          ),
-        ),
-      );
-    }
-    rows.add(_hint('颜色留空 = 跟随主题；底色透明度在 v2 与原深底混合（没有桌面透视）。'));
-    return rows;
-  }
-
-  /// 「风格 → 主题包」：主题目录入口 + 一排主题泡泡框（点一下立即切换）。
-  List<Widget> _buildThemeRows() {
-    final themes = _themes;
-    final rows = <Widget>[
-      Row(
-        children: [
-          _label('主题目录'),
-          const Spacer(),
-          _settingsButton('打开目录', _openThemesDir),
-        ],
-      ),
-    ];
-
-    if (themes == null) {
-      rows.add(
-        Text(
-          '不可用（rust 桥接未加载）',
-          style: TextStyle(color: LunacColors.textMuted, fontSize: 12),
-        ),
-      );
-    } else if (themes.isEmpty) {
-      rows.add(
-        Text(
-          '未找到主题包（把 theme.json 放进主题目录后重新打开设置）',
-          style: TextStyle(color: LunacColors.textMuted, fontSize: 12),
-        ),
-      );
-    } else {
-      rows.add(const SizedBox(height: 6));
-      rows.add(
-        Wrap(
-          spacing: 6,
-          runSpacing: 6,
-          children: [for (final theme in themes) _themeBubble(theme)],
-        ),
-      );
-    }
-    return rows;
-  }
-
-  /// 一行「标签 + 自定义 ▾」（v1 `.ap-bg-custom` 的展开按钮）。
-  Widget _customPanelRow(
-    String label,
-    String buttonLabel,
-    bool open,
-    VoidCallback onTap,
-  ) {
-    return Row(
-      children: [
-        _label(label),
-        const Spacer(),
-        _settingsButton('$buttonLabel ${open ? '▴' : '▾'}', onTap),
-      ],
-    );
-  }
-
-  /// 选背景图：系统对话框 → 写 `bgImage` → 重套外观（背景层随色板版本重建）。
-  void _pickBackground() {
-    final path = pickBackgroundImage();
-    if (path == null) {
-      return;
-    }
-    final error = saveAppearanceConfig({'bgImage': path});
-    if (error == null) {
-      setState(() => _appearance = _appearance.copyWith(bgImage: path));
-      _applyAppearanceLocal();
-    }
-    setState(() {
-      _appearanceError = error != null;
-      _appearanceMessage = error;
-    });
-  }
-
-  /// 清除背景图（`bgImage: null`）。
-  void _clearBackground() {
-    final error = saveAppearanceConfig({'bgImage': null});
-    if (error == null) {
-      setState(() => _appearance = _appearance.copyWith(clearBgImage: true));
-      _applyAppearanceLocal();
-    }
-    setState(() {
-      _appearanceError = error != null;
-      _appearanceMessage = error;
-    });
-  }
-
-  /// v1「恢复默认主题」开关：打开时配色回主题自带值，四种透明度一次性写回默认值。
-  void _setTintBase(bool on) {
-    final patch = <String, Object?>{
-      'tintBase': on,
-      if (on) 'surfaceAlpha': 1.0,
-      if (on) 'btnLineAlpha': 1.0,
-      if (on) 'btnBgAlpha': 0.09,
-      if (on) 'overlayAlpha': 0.1,
-    };
-    final error = saveAppearanceConfig(patch);
-    if (error == null) {
-      _appearance = _appearance.copyWith(
-        tintBase: on,
-        surfaceAlpha: on ? 1 : _appearance.surfaceAlpha,
-        btnLineAlpha: on ? 1 : _appearance.btnLineAlpha,
-        btnBgAlpha: on ? 0.09 : _appearance.btnBgAlpha,
-        overlayAlpha: on ? 0.1 : _appearance.overlayAlpha,
-      );
-      _applyAppearanceLocal();
-    }
-    setState(() {
-      _appearanceError = error != null;
-      _appearanceMessage = error;
-    });
-  }
-
-  /// 「跟随态」下取色器该显示的色（v1 `resolvedSwatches` 的 v2 等价物）。
-  Color _resolvedSwatch(String field) {
-    switch (field) {
-      case 'baseColor':
-        return LunacColors.background;
-      case 'btnLineColor':
-        return LunacColors.border;
-      case 'btnBgColor':
-        return LunacColors.accent;
-      default:
-        return LunacColors.divider;
-    }
-  }
-
-  /// 当前槽位的实际颜色：用户写过就用用户的，否则用主题派生色。
-  Color _currentSwatch(String field) {
-    return parseThemeColor(_colorOf(field)) ?? _resolvedSwatch(field);
-  }
-
-  String _colorOf(String field) => switch (field) {
-    'baseColor' => _appearance.baseColor,
-    'btnLineColor' => _appearance.btnLineColor,
-    'btnBgColor' => _appearance.btnBgColor,
-    _ => _appearance.overlayColor,
-  };
-
-  /// 把颜色写回对应的输入框（HSV 轴滑块拖动时同步；避免回环不再触发输入框 onChanged）。
-  void _syncColorController(String field, String hex) {
-    final controller = switch (field) {
-      'baseColor' => _baseColor,
-      'btnLineColor' => _btnLineColor,
-      'btnBgColor' => _btnBgColor,
-      _ => _overlayColor,
-    };
-    if (controller.text != hex) {
-      controller.text = hex;
-    }
-  }
-
-  /// 一行「饱和度 / 明度」：从当前色取 HSV 轴，拖动即写回十六进制。
-  Widget _colorAxisRow(
-    String label,
-    String field,
-    bool saturation, {
-    bool enabled = true,
-  }) {
-    final hsv = HSVColor.fromColor(_currentSwatch(field));
-    final value = (saturation ? hsv.saturation : hsv.value) * 100;
-    return _appearanceSliderRow(
-      label,
-      value,
-      0,
-      100,
-      display: value.round().toString(),
-      onChanged: enabled
-          ? (next) {
-              final base = HSVColor.fromColor(_currentSwatch(field));
-              final updated = saturation
-                  ? base.withSaturation((next / 100).clamp(0.0, 1.0))
-                  : base.withValue((next / 100).clamp(0.0, 1.0));
-              final hex = _hexOf(updated.toColor());
-              _syncColorController(field, hex);
-              _setAppearanceColor(field, hex, persist: false);
-            }
-          : null,
-      onEnd: enabled
-          ? (_) => _persistAppearance({field: _colorOf(field)})
-          : null,
-    );
-  }
-
-  /// `Color` → `#RRGGBB`（丢弃 alpha）。
-  String _hexOf(Color color) {
-    final rgb = color.toARGB32() & 0xFFFFFF;
-    return '#${rgb.toRadixString(16).padLeft(6, '0').toUpperCase()}';
-  }
-
-  /// 按 id 找主题包（当前主题用于叠加自定义配色）。
-  ThemePackage? _themeById(String id) {
-    final themes = _themes;
-    if (themes == null) {
-      return null;
-    }
-    for (final theme in themes) {
-      if (theme.id == id) {
-        return theme;
-      }
-    }
-    return null;
-  }
-
-  /// 把「主题包 + 自定义配色」重新套到运行时色板上（即时预览）。
-  void _applyAppearanceLocal() {
-    applyAppearance(_themeById(_appearance.themeId), _appearance);
-  }
-
-  /// 应用一个主题包：先落盘（失败就不改色板），成功后覆盖运行时色板并重建。
-  void _applyTheme(ThemePackage theme) {
-    final error = setAppearanceTheme(theme.id);
-    if (error == null) {
-      _appearance = _appearance.copyWith(themeId: theme.id);
-      _applyAppearanceLocal();
-    }
-    setState(() {
-      _appearanceTheme = error == null ? theme.id : _appearance.themeId;
-      _appearanceError = error != null;
-      _appearanceMessage =
-          error ?? '已应用主题「${theme.name.isEmpty ? theme.id : theme.name}」';
-    });
-  }
-
-  /// 校验并应用一个颜色（空串 = 跟随主题）。非法写法只提示、不入盘、不改色板。
-  ///
-  /// [persist] = false 用于滑块拖动（即时预览，松手时由 `onEnd` 统一写盘）。
-  void _setAppearanceColor(String field, String raw, {bool persist = true}) {
-    final text = raw.trim();
-    final valid = text.isEmpty || RegExp(r'^#[0-9a-fA-F]{6}$').hasMatch(text);
-    if (!valid) {
-      setState(() {
-        _appearanceError = true;
-        _appearanceMessage = '颜色要写成 #RRGGBB（留空 = 跟随主题）';
-      });
-      return;
-    }
-    _appearance = _appearance.copyWith(
-      baseColor: field == 'baseColor' ? text : null,
-      btnLineColor: field == 'btnLineColor' ? text : null,
-      btnBgColor: field == 'btnBgColor' ? text : null,
-      overlayColor: field == 'overlayColor' ? text : null,
-    );
-    _applyAppearanceLocal();
-    if (!persist) {
-      return;
-    }
-    final error = saveAppearanceConfig({field: text});
-    setState(() {
-      _appearanceError = error != null;
-      _appearanceMessage = error;
-    });
-  }
-
-  /// 滑块即时预览（写盘只在松手时做，避免拖动过程刷爆磁盘）。
-  void _previewAppearance(AppearanceConfig next) {
-    setState(() => _appearance = next);
-    _applyAppearanceLocal();
-  }
-
-  void _persistAppearance(Map<String, Object?> patch) {
-    final error = saveAppearanceConfig(patch);
-    if (error == null) {
-      return;
-    }
-    setState(() {
-      _appearanceError = true;
-      _appearanceMessage = error;
-    });
-  }
-
-  /// 一行「颜色」：标签 + 十六进制输入 + 色块 + 「跟随主题」。
-  ///
-  /// 输入框留空时色块显示该槽位的主题派生色（v1 `resolvedSwatches` 的口径）。
-  /// 点色块 / ▾ 展开 v1 同款色板：饱和度-明度方块 + 色相条 + 预设色板。
-  Widget _appearanceColorRow(
-    String label,
-    String field,
-    TextEditingController controller, {
-    bool enabled = true,
-  }) {
-    final dot = _currentSwatch(field);
-    final open = _pickerOpen == field;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Row(
-          children: [
-            SizedBox(width: 58, child: _label(label)),
-            SizedBox(
-              width: 96,
-              height: 28,
-              child: TextField(
-                controller: controller,
-                enabled: enabled,
-                inputFormatters: [LengthLimitingTextInputFormatter(7)],
-                onChanged: (value) => _commitHexInput(field, value),
-                onTapOutside: (_) => _revertHexField(field, controller),
-                style: TextStyle(color: LunacColors.text, fontSize: 11.5),
-                cursorColor: LunacColors.accent,
-                decoration: InputDecoration(
-                  isDense: true,
-                  filled: true,
-                  fillColor: LunacColors.surface,
-                  hintText: '跟随主题',
-                  hintStyle: TextStyle(
-                    color: LunacColors.textMuted,
-                    fontSize: 11,
-                  ),
-                  contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 6,
-                  ),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(6),
-                    borderSide: BorderSide(color: LunacColors.border),
-                  ),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(6),
-                    borderSide: BorderSide(color: LunacColors.border),
-                  ),
-                  focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(6),
-                    borderSide: BorderSide(color: LunacColors.accent),
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(width: 6),
-            Tooltip(
-              message: open ? '收起色板' : '展开色板',
-              child: InkWell(
-                onTap: enabled
-                    ? () => setState(() => _pickerOpen = open ? null : field)
-                    : null,
-                borderRadius: BorderRadius.circular(6),
-                child: Container(
-                  width: 34,
-                  height: 26,
-                  decoration: BoxDecoration(
-                    color: dot,
-                    border: Border.all(color: LunacColors.border),
-                    borderRadius: BorderRadius.circular(6),
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(width: 4),
-            SizedBox(
-              width: 28,
-              height: 26,
-              child: TextButton(
-                onPressed: enabled
-                    ? () => setState(() => _pickerOpen = open ? null : field)
-                    : null,
-                style: TextButton.styleFrom(
-                  foregroundColor: LunacColors.textDim,
-                  padding: EdgeInsets.zero,
-                  minimumSize: Size.zero,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(6),
-                    side: BorderSide(color: LunacColors.border),
-                  ),
-                ),
-                child: Text(
-                  open ? '▴' : '▾',
-                  style: const TextStyle(fontSize: 10),
-                ),
-              ),
-            ),
-            const Spacer(),
-            _settingsButton(
-              '跟随主题',
-              enabled
-                  ? () {
-                      controller.clear();
-                      _pickerHue.remove(field);
-                      _setAppearanceColor(field, '');
-                    }
-                  : null,
-            ),
-          ],
-        ),
-        if (open) _colorPickerPanel(field, enabled: enabled),
-      ],
-    );
-  }
-
-  /// v1 口径：输入框里**合法**才提交（打字中间态静默忽略）；空串 = 跟随主题。
-  void _commitHexInput(String field, String raw) {
-    var text = raw.trim();
-    if (text.isEmpty) {
-      if (_colorOf(field).isNotEmpty) {
-        _pickerHue.remove(field);
-        _setAppearanceColor(field, '');
-      }
-      return;
-    }
-    if (!text.startsWith('#')) {
-      text = '#$text';
-    }
-    if (!RegExp(r'^#[0-9a-fA-F]{6}$').hasMatch(text)) {
-      return;
-    }
-    final parsed = parseThemeColor(text);
-    if (parsed != null) {
-      _pickerHue[field] = HSVColor.fromColor(parsed).hue;
-    }
-    _setAppearanceColor(field, text);
-  }
-
-  /// 失焦时把非法输入回滚成已存值（v1 `paint(false)`）。
-  void _revertHexField(String field, TextEditingController controller) {
-    final stored = _colorOf(field);
-    if (controller.text.trim() != stored) {
-      controller.text = stored;
-    }
-  }
-
-  /// 当前槽位色板的色相（用户拖过色相条就沿用那一档）。
-  double _hueOf(String field) =>
-      _pickerHue[field] ?? HSVColor.fromColor(_currentSwatch(field)).hue;
-
-  /// v1 `.ap-pick-panel`：SV 方块 + 色相条 + 预设色板。
-  Widget _colorPickerPanel(String field, {required bool enabled}) {
-    return Padding(
-      padding: const EdgeInsets.only(left: 58, top: 4),
-      child: Container(
-        key: ValueKey('appearance-picker-$field'),
-        padding: const EdgeInsets.all(6),
-        decoration: BoxDecoration(
-          border: Border.all(color: LunacColors.border),
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            _svSquare(field, enabled: enabled),
-            const SizedBox(height: 4),
-            _hueBar(field, enabled: enabled),
-            const SizedBox(height: 5),
-            _presetRow(field, enabled: enabled),
-          ],
-        ),
-      ),
-    );
-  }
-
-  /// 饱和度-明度方块（x = 饱和度，y = 明度；上亮下暗）。
-  Widget _svSquare(String field, {required bool enabled}) {
-    final hue = _hueOf(field);
-    final hsv = HSVColor.fromColor(_currentSwatch(field));
-    final saturation = hsv.saturation;
-    final value = hsv.value;
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final width = constraints.maxWidth;
-        void apply(Offset local) {
-          final s = (local.dx / width).clamp(0.0, 1.0);
-          final v = (1 - local.dy / 80).clamp(0.0, 1.0);
-          final hex = _hexOf(HSVColor.fromAHSV(1, hue, s, v).toColor());
-          _pickerHue[field] = hue;
-          _syncColorController(field, hex);
-          _setAppearanceColor(field, hex, persist: false);
-        }
-
-        return GestureDetector(
-          onPanDown: enabled ? (d) => apply(d.localPosition) : null,
-          onPanUpdate: enabled ? (d) => apply(d.localPosition) : null,
-          onPanEnd: enabled
-              ? (_) => _persistAppearance({field: _colorOf(field)})
-              : null,
-          child: SizedBox(
-            height: 80,
-            child: Stack(
-              children: [
-                Positioned.fill(
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: HSVColor.fromAHSV(1, hue, 1, 1).toColor(),
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                  ),
-                ),
-                Positioned.fill(
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(6),
-                      gradient: LinearGradient(
-                        colors: [Colors.white, Colors.white.withAlpha(0)],
-                      ),
-                    ),
-                  ),
-                ),
-                Positioned.fill(
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(6),
-                      gradient: LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        colors: [Colors.transparent, Colors.black],
-                      ),
-                    ),
-                  ),
-                ),
-                Positioned(
-                  left: saturation * width - 6,
-                  top: (1 - value) * 80 - 6,
-                  child: _pickerCursor(),
-                ),
-                Positioned.fill(
-                  child: IgnorePointer(
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(6),
-                        border: Border.all(color: LunacColors.border),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  /// 色相条（0° 在最左，红 → 紫红）。
-  Widget _hueBar(String field, {required bool enabled}) {
-    final hue = _hueOf(field);
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final width = constraints.maxWidth;
-        void apply(Offset local) {
-          final next = (local.dx / width).clamp(0.0, 1.0) * 360;
-          final hsv = HSVColor.fromColor(_currentSwatch(field));
-          _pickerHue[field] = next;
-          final hex = _hexOf(
-            HSVColor.fromAHSV(1, next, hsv.saturation, hsv.value).toColor(),
-          );
-          _syncColorController(field, hex);
-          _setAppearanceColor(field, hex, persist: false);
-        }
-
-        return GestureDetector(
-          onPanDown: enabled ? (d) => apply(d.localPosition) : null,
-          onPanUpdate: enabled ? (d) => apply(d.localPosition) : null,
-          onPanEnd: enabled
-              ? (_) => _persistAppearance({field: _colorOf(field)})
-              : null,
-          child: SizedBox(
-            height: 14,
-            child: Stack(
-              children: [
-                Positioned.fill(
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(7),
-                      gradient: LinearGradient(
-                        colors: [
-                          for (var i = 0; i <= 6; i++)
-                            HSVColor.fromAHSV(1, i * 60.0, 1, 1).toColor(),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-                Positioned(
-                  left: (hue / 360) * width - 6,
-                  top: 1,
-                  child: _pickerCursor(),
-                ),
-                Positioned.fill(
-                  child: IgnorePointer(
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(7),
-                        border: Border.all(color: LunacColors.border),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  /// 预设色板（v1 `colorPickerHtml` 里那 8 个）。
-  Widget _presetRow(String field, {required bool enabled}) {
-    return Wrap(
-      spacing: 5,
-      runSpacing: 4,
-      children: [
-        for (final hex in _appearancePresets)
-          InkWell(
-            key: ValueKey('appearance-preset-$hex'),
-            onTap: enabled
-                ? () {
-                    final parsed = parseThemeColor(hex);
-                    if (parsed != null) {
-                      _pickerHue[field] = HSVColor.fromColor(parsed).hue;
-                    }
-                    _syncColorController(field, hex);
-                    _setAppearanceColor(field, hex);
-                  }
-                : null,
-            borderRadius: BorderRadius.circular(4),
-            child: Container(
-              width: 18,
-              height: 18,
-              decoration: BoxDecoration(
-                color: parseThemeColor(hex) ?? LunacColors.surface,
-                border: Border.all(color: LunacColors.border),
-                borderRadius: BorderRadius.circular(4),
-              ),
-            ),
-          ),
-      ],
-    );
-  }
-
-  Widget _pickerCursor() {
-    return Container(
-      width: 12,
-      height: 12,
-      decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        border: Border.all(color: Colors.white, width: 2),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withAlpha(130),
-            blurRadius: 0,
-            spreadRadius: 1,
-          ),
-        ],
-      ),
-    );
-  }
-
-  /// 一行紧凑滑块（v1 `appearanceSliderRow`）。`onChanged` 为 null = 禁用（配色被锁）。
-  Widget _appearanceSliderRow(
-    String label,
-    double value,
-    double min,
-    double max, {
-    ValueChanged<double>? onChanged,
-    ValueChanged<double>? onEnd,
-    String? display,
-  }) {
-    return Row(
-      children: [
-        SizedBox(width: 58, child: _label(label)),
-        Expanded(
-          child: SliderTheme(
-            data: SliderTheme.of(context).copyWith(
-              trackHeight: 2,
-              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
-              overlayShape: SliderComponentShape.noOverlay,
-              activeTrackColor: LunacColors.accent,
-              inactiveTrackColor: LunacColors.border,
-              thumbColor: LunacColors.accent,
-            ),
-            child: SizedBox(
-              height: 22,
-              child: Slider(
-                value: value.clamp(min, max),
-                min: min,
-                max: max,
-                onChanged: onChanged,
-                onChangeEnd: onEnd,
-              ),
-            ),
-          ),
-        ),
-        SizedBox(
-          width: 42,
-          child: Text(
-            display ?? value.toStringAsFixed(2),
-            textAlign: TextAlign.right,
-            style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
-          ),
-        ),
-      ],
-    );
-  }
-
-  /// 一个主题泡泡框（v1 `.ap-theme`）：主色圆点 + 名称 + 内置徽标；点击即应用。
-  Widget _themeBubble(ThemePackage theme) {
-    final dot = parseThemeColor(theme.accent);
-    final active = theme.id == _appearanceTheme;
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      child: GestureDetector(
-        onTap: () => _applyTheme(theme),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-          decoration: BoxDecoration(
-            color: active ? LunacColors.surfaceHover : null,
-            border: Border.all(
-              color: active ? LunacColors.accent : LunacColors.border,
-            ),
-            borderRadius: BorderRadius.circular(999),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 8,
-                height: 8,
-                decoration: BoxDecoration(
-                  color: dot ?? LunacColors.textMuted,
-                  shape: BoxShape.circle,
-                ),
-              ),
-              const SizedBox(width: 6),
-              Text(
-                theme.name.isEmpty ? '默认' : theme.name,
-                style: TextStyle(
-                  color: active ? LunacColors.text : LunacColors.textDim,
-                  fontSize: 12,
-                ),
-              ),
-              if (theme.builtin && theme.id != 'default') ...[
-                const SizedBox(width: 6),
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 5,
-                    vertical: 1,
-                  ),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(999),
-                    border: Border.all(color: LunacColors.border),
-                  ),
-                  child: Text(
-                    '内置',
-                    style: TextStyle(
-                      color: LunacColors.textMuted,
-                      fontSize: 10,
-                    ),
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  /// 打开主题目录（Rust 侧不存在时会先创建，用户可直接往里放主题）。
-  void _openThemesDir() {
-    final dir = themesDirectory();
-    if (dir != null && dir.isNotEmpty) {
-      openPath(dir);
-    }
-  }
-
-  /// 「AI 模型」分组（v1 `buildAIPane`）：提供商 / 模型 / 接口地址 / API 密钥 + 测试连通 + 保存。
-  List<Widget> _buildAiRows() {
-    final message = _aiMessage;
-    return [
-      // v1 `settings.curl_btn`「命令添加」：粘贴 curl → 解析 → 填好下面四项。
-      Row(
-        children: [
-          _settingsButton('命令添加', _importCurl),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              '粘贴一段 curl，自动填好供应商 / 接口地址 / 密钥 / 模型',
-              style: TextStyle(color: LunacColors.textMuted, fontSize: 10.5),
-            ),
-          ),
-        ],
-      ),
-      const SizedBox(height: 8),
-      // 提供商：v1 的自定义下拉（每项可 × 删除、末尾「— 自定义供应商 —」内联新增）。
-      Row(
-        children: [
-          SizedBox(width: 58, child: _label('提供商')),
-          const Spacer(),
-          _AiDropdown(
-            tooltip: '供应商',
-            value: _aiProvider,
-            label: providerPreset(_aiProvider).label,
-            options: _providerOptions,
-            customLabel: '— 自定义供应商 —',
-            onPick: _selectAiProvider,
-            onDelete: (value) => _deleteAiOption(provider: true, value: value),
-            onCustom: (value) => _addCustomAiOption(provider: true, raw: value),
-          ),
-        ],
-      ),
-      const SizedBox(height: 6),
-      _fieldRow(
-        '模型',
-        _aiModel,
-        hint: '例如 deepseek-chat',
-        trailing: _modelDropdown(),
-      ),
-      const SizedBox(height: 6),
-      _fieldRow('接口地址', _aiUrl, hint: 'https://api.example.com'),
-      const SizedBox(height: 6),
-      _fieldRow(
-        'API 密钥',
-        _aiKey,
-        hint: 'sk-…',
-        obscure: !_aiKeyVisible,
-        trailing: IconButton(
-          tooltip: _aiKeyVisible ? '隐藏' : '显示',
-          icon: Icon(
-            _aiKeyVisible ? Icons.visibility_off : Icons.visibility,
-            size: 15,
-          ),
-          color: LunacColors.textMuted,
-          visualDensity: VisualDensity.compact,
-          onPressed: () => setState(() => _aiKeyVisible = !_aiKeyVisible),
-        ),
-      ),
-      const SizedBox(height: 8),
-      Row(
-        children: [
-          _settingsButton(
-            _aiTesting ? '测试中...' : '测试连通',
-            _aiTesting ? null : _testAi,
-          ),
-          const SizedBox(width: 8),
-          _settingsButton('保存', _saveAi),
-          if (message != null)
-            Expanded(
-              child: Padding(
-                padding: const EdgeInsets.only(left: 8),
-                child: Text(
-                  message,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: _aiError
-                        ? LunacColors.danger
-                        : LunacColors.textMuted,
-                    fontSize: 11,
-                  ),
-                ),
-              ),
-            ),
-        ],
-      ),
-      _hint('保存到 <exe 根>/config/ai.json；agent 只在启动时读配置，改完点对话面板的「新对话」生效。'),
-    ];
-  }
-
-  /// 「用量与成本」分组（v1 `buildUsageCostSection`）：打开价表 / 更新价格 + 候选确认。
-  ///
-  /// v1 把「逐日用量表格 + 计价」放在主界面表盘的展开面板里（能在对话中实时刷新），
-  /// 设置里只留这两个按钮与候选价确认 —— 这里按同一口径实现，不画第二份表格。
-  List<Widget> _buildCostRows() {
-    final rows = _pricing.hasPending
-        ? pricingPreviewRows(_pricing.text, _pricing.pendingText)
-        : const <({String model, String change})>[];
-    return [
-      Row(
-        children: [
-          _settingsButton('打开 pricing.json', _openPricing),
-          const SizedBox(width: 8),
-          _settingsButton('更新价格（让 agent 抓官方定价页）', _updatePrices),
-        ],
-      ),
-      if (_costMessage != null)
-        Padding(
-          padding: const EdgeInsets.only(top: 4),
-          child: Text(
-            _costMessage!,
-            style: TextStyle(
-              color: _costError ? LunacColors.danger : LunacColors.textMuted,
-              fontSize: 11,
-            ),
-          ),
-        ),
-      if (_pricing.hasPending) ...[
-        const SizedBox(height: 8),
-        _label('待确认的新价格'),
-        const SizedBox(height: 2),
-        if (rows.isEmpty)
-          _hint('候选价格读不懂（不是合法 JSON）—— 请让 agent 重写候选文件，或点「放弃」。')
-        else
-          for (final row in rows)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 2),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  SizedBox(
-                    width: 150,
-                    child: Text(
-                      row.model,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(color: LunacColors.text, fontSize: 12),
-                    ),
-                  ),
-                  Expanded(
-                    child: Text(
-                      row.change,
-                      style: TextStyle(
-                        color: LunacColors.textMuted,
-                        fontSize: 12,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-        const SizedBox(height: 6),
-        Row(
-          children: [
-            _settingsButton('确认写入', _confirmPricing),
-            const SizedBox(width: 8),
-            _settingsButton('放弃', _discardPricing),
-          ],
-        ),
-      ],
-      _hint(
-        '价格表在 <exe 根>/config/pricing.json（元 / 百万 token）；候选价写在沙箱盘，确认后才覆盖正式表。',
-      ),
-    ];
-  }
-
-  /// 一行「标签 + 输入框」；[trailing] 放显示 / 隐藏等小按钮。
-  Widget _fieldRow(
-    String label,
-    TextEditingController controller, {
-    String? hint,
-    bool obscure = false,
-    Widget? trailing,
-  }) {
-    return Row(
-      children: [
-        SizedBox(width: 58, child: _label(label)),
-        Expanded(
-          child: SizedBox(
-            height: 30,
-            child: TextField(
-              controller: controller,
-              obscureText: obscure,
-              style: TextStyle(color: LunacColors.text, fontSize: 12),
-              cursorColor: LunacColors.accent,
-              decoration: InputDecoration(
-                isDense: true,
-                filled: true,
-                fillColor: LunacColors.surface,
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 8,
-                  vertical: 6,
-                ),
-                hintText: hint,
-                hintStyle: TextStyle(
-                  color: LunacColors.textMuted,
-                  fontSize: 12,
-                ),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(6),
-                  borderSide: BorderSide(color: LunacColors.border),
-                ),
-                enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(6),
-                  borderSide: BorderSide(color: LunacColors.border),
-                ),
-                focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(6),
-                  borderSide: BorderSide(color: LunacColors.accent),
-                ),
-              ),
-            ),
-          ),
-        ),
-        ?trailing,
-      ],
-    );
-  }
-
-  /// 「模型」输入框右侧的常用模型下拉（v1 的模型下拉；输入框仍可手输任意名字）。
-  Widget _modelDropdown() {
-    final current = _aiModel.text.trim();
-    return _AiDropdown(
-      tooltip: '常用模型',
-      value: current,
-      label: current.isEmpty ? '选择模型' : current,
-      options: _modelOptions,
-      customLabel: '— 自定义 —',
-      width: 200,
-      onPick: (value) => setState(() => _aiModel.text = value),
-      onDelete: (value) => _deleteAiOption(provider: false, value: value),
-      onCustom: (value) => _addCustomAiOption(provider: false, raw: value),
     );
   }
 
@@ -5503,7 +1741,7 @@ class _SettingsPanelState extends State<SettingsPanel> {
           _V1Toggle(value: _updateAuto, onChanged: _toggleUpdateAuto),
         ],
       ),
-      _hint('开启后启动时自动检查，发现新版本会自动下载安装并重启应用。'),
+      _hint('开启后启动时自动检查并在有新版本时安装重启。'),
       if (_updateAutoMessage != null)
         Padding(
           padding: const EdgeInsets.only(top: 2),
@@ -5517,7 +1755,7 @@ class _SettingsPanelState extends State<SettingsPanel> {
             ),
           ),
         ),
-      _hint('安装包会下载到 ${dir ?? '数据目录'}/temp/update；静默安装会退出应用并由安装器重新拉起。'),
+      _hint('安装包下载到 ${dir ?? '数据目录'}/cache/update。'),
       const SizedBox(height: 6),
       Row(
         children: [
@@ -5533,398 +1771,8 @@ class _SettingsPanelState extends State<SettingsPanel> {
           ),
         ],
       ),
-      _hint('配置 / 索引缓存 / 使用频次都在这个目录下（config、temp、data）。'),
+      _hint('配置 / 索引缓存 / 使用频次都在这里。'),
     ];
-  }
-}
-
-/// 市场里的一行（已装 + 索引合并后的形状）。
-class _MarketRow {
-  const _MarketRow({
-    required this.id,
-    required this.name,
-    required this.description,
-    required this.icon,
-    required this.version,
-    required this.installed,
-    required this.valid,
-    required this.error,
-    required this.deps,
-    required this.permissions,
-    required this.url,
-    required this.sha256,
-    required this.update,
-    this.hasSidecar = false,
-  });
-
-  final String id;
-  final String name;
-  final String description;
-  final String icon;
-  final String version;
-
-  /// 盘上有目录（含坏包）。
-  final bool installed;
-
-  /// 清单与入口都通过校验。
-  final bool valid;
-
-  /// `valid == false` 时的原因。
-  final String error;
-
-  final int deps;
-  final List<String> permissions;
-
-  /// 清单声明了 `sidecar`（插件自带本机进程，可用任何语言写）。
-  final bool hasSidecar;
-
-  /// 索引给的 https zip 地址；空 = 索引里没有这条（只可能「卸载」）。
-  final String url;
-  final String sha256;
-
-  /// `url` 非空且版本不同 ⇒ 按钮写「更新」。
-  final bool update;
-}
-
-/// v1 `.settings-btn` / `.settings-install-btn` 的等价物：细描边 + 极浅底的小按钮。
-///
-/// v1 设置里的次按钮全都长这样（不是带强调色的文字按钮）；用同一个组件免得各处漂移。
-class _SettingsButton extends StatelessWidget {
-  const _SettingsButton({required this.label, this.onPressed});
-
-  final String label;
-  final VoidCallback? onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    final enabled = onPressed != null;
-    return Material(
-      color: LunacColors.surfaceHover.withValues(alpha: enabled ? 1 : 0.6),
-      borderRadius: BorderRadius.circular(6),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(6),
-        onTap: onPressed,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(6),
-            border: Border.all(color: LunacColors.border),
-          ),
-          child: Text(
-            label,
-            style: TextStyle(
-              color: enabled ? LunacColors.textDim : LunacColors.textMuted,
-              fontSize: 12,
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// 下拉的一项（值 + 展示名）。
-class _AiOption {
-  const _AiOption({required this.value, required this.label});
-
-  final String value;
-  final String label;
-}
-
-/// v1 `.custom-select` 的 Flutter 等价物（设置 → AI 的供应商 / 模型下拉）。
-///
-/// 与 Flutter 自带 `DropdownButton` 的差别就是 v1 的三件特有能力：
-///   · 每项右侧 `×`：自定义项从名单里摘掉、内置项进隐藏名单；
-///   · 末尾「— 自定义 —」：展开成**内联输入行**，回车 / 对勾写入并选中；
-///   · 当前值不在候选里也照样显示（配置文件来自别处时不丢选中项）。
-class _AiDropdown extends StatefulWidget {
-  const _AiDropdown({
-    required this.value,
-    required this.label,
-    required this.options,
-    required this.customLabel,
-    required this.onPick,
-    required this.onDelete,
-    required this.onCustom,
-    this.tooltip,
-    this.width = 180,
-  });
-
-  final String value;
-  final String label;
-  final List<_AiOption> options;
-  final String customLabel;
-  final ValueChanged<String> onPick;
-  final ValueChanged<String> onDelete;
-  final ValueChanged<String> onCustom;
-  final String? tooltip;
-  final double width;
-
-  @override
-  State<_AiDropdown> createState() => _AiDropdownState();
-}
-
-class _AiDropdownState extends State<_AiDropdown> {
-  final MenuController _controller = MenuController();
-  final TextEditingController _input = TextEditingController();
-  bool _custom = false;
-
-  @override
-  void dispose() {
-    _input.dispose();
-    super.dispose();
-  }
-
-  void _resetCustom() {
-    if (_custom) {
-      setState(() => _custom = false);
-    }
-    _input.clear();
-  }
-
-  void _close() {
-    _controller.close();
-    _resetCustom();
-  }
-
-  void _commitCustom() {
-    final value = _input.text.trim();
-    if (value.isEmpty) {
-      return;
-    }
-    widget.onCustom(value);
-    _close();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return MenuAnchor(
-      controller: _controller,
-      alignmentOffset: const Offset(0, 4),
-      onClose: _resetCustom,
-      style: MenuStyle(
-        backgroundColor: WidgetStatePropertyAll(LunacColors.surfaceHover),
-        padding: const WidgetStatePropertyAll(EdgeInsets.all(4)),
-        shape: WidgetStatePropertyAll(
-          RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(8),
-            side: BorderSide(color: LunacColors.border),
-          ),
-        ),
-      ),
-      menuChildren: [
-        if (_custom)
-          SizedBox(
-            width: widget.width,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: SizedBox(
-                      height: 28,
-                      child: TextField(
-                        controller: _input,
-                        autofocus: true,
-                        onSubmitted: (_) => _commitCustom(),
-                        style: TextStyle(color: LunacColors.text, fontSize: 12),
-                        cursorColor: LunacColors.accent,
-                        decoration: InputDecoration(
-                          isDense: true,
-                          hintText: '输入名称',
-                          hintStyle: TextStyle(
-                            color: LunacColors.textMuted,
-                            fontSize: 11,
-                          ),
-                          filled: true,
-                          fillColor: LunacColors.surface,
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 6,
-                          ),
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(6),
-                            borderSide: BorderSide(color: LunacColors.border),
-                          ),
-                          enabledBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(6),
-                            borderSide: BorderSide(color: LunacColors.border),
-                          ),
-                          focusedBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(6),
-                            borderSide: BorderSide(color: LunacColors.accent),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: '确定',
-                    icon: const Icon(Icons.check, size: 15),
-                    color: LunacColors.accent,
-                    visualDensity: VisualDensity.compact,
-                    onPressed: _commitCustom,
-                  ),
-                ],
-              ),
-            ),
-          )
-        else ...[
-          for (final option in widget.options)
-            // 用 InkWell 而不是 MenuItemButton：后者被按下会**自动关菜单**，
-            // 而 v1 的 × 删除后菜单要保持展开、末尾「— 自定义 —」要就地变输入行。
-            InkWell(
-              onTap: () {
-                widget.onPick(option.value);
-                _close();
-              },
-              borderRadius: BorderRadius.circular(6),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
-                child: SizedBox(
-                  width: widget.width,
-                  child: Row(
-                    children: [
-                      SizedBox(
-                        width: 16,
-                        child: option.value == widget.value
-                            ? Icon(
-                                Icons.check,
-                                size: 12,
-                                color: LunacColors.accent,
-                              )
-                            : null,
-                      ),
-                      Expanded(
-                        child: Text(
-                          option.label,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: option.value == widget.value
-                                ? LunacColors.text
-                                : LunacColors.textDim,
-                            fontSize: 12,
-                          ),
-                        ),
-                      ),
-                      GestureDetector(
-                        onTap: () => widget.onDelete(option.value),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 4),
-                          child: Icon(
-                            Icons.close,
-                            size: 12,
-                            color: LunacColors.textMuted,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          const Divider(height: 1),
-          InkWell(
-            onTap: () => setState(() => _custom = true),
-            borderRadius: BorderRadius.circular(6),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
-              child: SizedBox(
-                width: widget.width,
-                child: Text(
-                  widget.customLabel,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: LunacColors.textDim, fontSize: 12),
-                ),
-              ),
-            ),
-          ),
-        ],
-      ],
-      builder: (context, controller, child) {
-        final button = InkWell(
-          onTap: () =>
-              controller.isOpen ? controller.close() : controller.open(),
-          borderRadius: BorderRadius.circular(6),
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-            decoration: BoxDecoration(
-              color: LunacColors.surface,
-              border: Border.all(color: LunacColors.border),
-              borderRadius: BorderRadius.circular(6),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                ConstrainedBox(
-                  constraints: BoxConstraints(maxWidth: widget.width - 48),
-                  child: Text(
-                    widget.label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(color: LunacColors.text, fontSize: 12),
-                  ),
-                ),
-                const SizedBox(width: 4),
-                Icon(Icons.expand_more, size: 16, color: LunacColors.textMuted),
-              ],
-            ),
-          ),
-        );
-        final tooltip = widget.tooltip;
-        return tooltip == null
-            ? button
-            : Tooltip(message: tooltip, child: button);
-      },
-    );
-  }
-}
-
-/// v1 `.settings-toggle` 的等价物：36×20 轨道 + 14px 圆点（选中时滑到右侧、线条加亮）。
-class _V1Toggle extends StatelessWidget {
-  const _V1Toggle({required this.value, this.onChanged});
-
-  final bool value;
-
-  /// null = 禁用（开发构建不允许注册开机自启 / 正在处理中）。
-  final ValueChanged<bool>? onChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    final enabled = onChanged != null;
-    final trackAlpha = enabled ? (value ? 0.44 : 0.31) : (value ? 0.22 : 0.18);
-    return GestureDetector(
-      onTap: enabled ? () => onChanged!(!value) : null,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 180),
-        width: 36,
-        height: 20,
-        padding: const EdgeInsets.all(3),
-        decoration: BoxDecoration(
-          color: LunacColors.accent.withValues(alpha: trackAlpha),
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(
-            color: value
-                ? LunacColors.accent.withValues(alpha: enabled ? 1 : 0.4)
-                : Colors.transparent,
-          ),
-        ),
-        child: AnimatedAlign(
-          duration: const Duration(milliseconds: 180),
-          alignment: value ? Alignment.centerRight : Alignment.centerLeft,
-          child: Container(
-            width: 14,
-            height: 14,
-            decoration: BoxDecoration(
-              color: value ? LunacColors.accent : LunacColors.textDim,
-              shape: BoxShape.circle,
-            ),
-          ),
-        ),
-      ),
-    );
   }
 }
 

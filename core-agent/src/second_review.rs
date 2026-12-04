@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::http;
 use crate::decide;
 use crate::log;
 
@@ -94,16 +95,16 @@ impl Reviewer for HttpReview {
         // 远程端点也共用它 —— 预审本来就不该和主回合抢时间，忙就升级给人。
         let _guard = decide::try_acquire_local_channel()
             .ok_or_else(|| decide::BUSY_SKIP.to_string())?;
-        let client = reqwest::blocking::Client::builder()
-            .timeout(self.cfg.timeout)
-            // 与判定 / 安全预筛同因：回环端点会被系统代理劫持。
-            .no_proxy()
-            .build()
-            .map_err(|e| format!("建 HTTP client 失败：{e}"))?;
-        let url = format!(
-            "{}/v1/chat/completions",
-            self.cfg.base_url.trim_end_matches('/')
-        );
+        // CMD-028 P1-28：共享 HTTP 层。预审可能配远端（带 token），所以按**真实 URL** 判代理：
+        // 回环才 `.no_proxy()`，远端保留用户代理。这里不能直接用 `local_chat_completion`
+        // （它不带 Authorization），但 client 与 URL 拼接都走同一份实现。
+        let url = format!("{}/v1/chat/completions", self.cfg.base_url.trim_end_matches('/'));
+        let client = http::blocking_client_with(
+            http::Kind::LocalModel,
+            &url,
+            self.cfg.timeout,
+            None,
+        )?;
         let body = json!({
             "model": self.cfg.model,
             "messages": [
@@ -129,14 +130,8 @@ impl Reviewer for HttpReview {
         let v: Value = resp
             .json()
             .map_err(|e| format!("预审模型响应不是 JSON：{e}"))?;
-        let content = v
-            .get("choices")
-            .and_then(|c| c.get(0))
-            .and_then(|c| c.get("message"))
-            .and_then(|m| m.get("content"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| "响应里没有 choices[0].message.content".to_string())?;
-        parse_reply(content)
+        let content = http::local_chat_content(&v)?;
+        parse_reply(&content)
     }
 }
 

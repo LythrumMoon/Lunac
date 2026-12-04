@@ -1,119 +1,139 @@
-//! OCR 插件的宿主侧（移植 v1 `app/src-tauri/src/paddle_ocr.rs`）。
+//! OCR 插件的宿主侧（CMD-111：双轨引擎，PaddleOCR 已退役）。
 //!
-//! 引擎是 `ocr` 插件的 **`archive` 依赖**（v1 2026-09-30 起的部署口径）：
-//! 解压到 `<exe 根>\Modules\ocr\paddle-ocr\`；老版本装在 `<exe 根>\paddle-ocr\`
-//! 的那份仍然认（升级后 OCR 不突然失效）。引擎解包结构两种都支持：
-//!   A. 扁平：`root/PaddleOCR-json.exe`（`models/` 与 exe 同级）
-//!   B. 嵌套：`root/<子目录>/[<子目录>/]PaddleOCR-json.exe`
-//!      （兼容 `paddle-ocr/PaddleOCR-json/PaddleOCR-json_v1.4.1/` 这种解包）
+//! 两条轨道，都不需要用户下载任何外部引擎：
+//!   · **本地极速**（默认）：Windows 自带的 `Windows.Media.Ocr.OcrEngine`
+//!     （零安装、零下载、通常几十到一百多毫秒）；语言包缺失时自动降级到
+//!     「用户配置语言」。
+//!   · **高精度云端**：复用 `config/ai.json` 里的视觉模型（`reqwest::blocking`，
+//!     超时 45s）。**只读** `ai.json`，永不改写它。
 //!
-//! 协议（单图模式，v1 `paddle_ocr.rs:7-9`）：
-//!   `PaddleOCR-json.exe -image_path=<path> -config_path=<config> -ensure_ascii=false`
-//!   stdout → `{"code":100,"data":[{"text":"...","box":[...],"score":0.99}]}`
-//!   `code != 100` 时 `data` 是错误字符串。
+//! 轨道选择走 `lang` 参数的前缀（FFI 签名保持 100% 不变，老调用方传 `"chs"` 仍是本地）：
+//!   · `"chs"` / `"zh"` / `"en"` …        → 本地 WinRT，按语言码映射 BCP-47；
+//!   · `"vision"` / `"cloud"`             → 云端，语言沿用默认（简中）；
+//!   · `"vision:zh"` / `"cloud:en"`       → 云端 + 指定语言。
 //!
-//! 纪律：任何失败都降级成一句人话（不 panic）；失败文案只说「哪一步没成 +
-//! 用户能做什么」，原始 stderr / 解析细节只进日志。测试只测纯解析与临时目录里的
-//! 假发行结构，**不真的跑 PaddleOCR**（引擎约 300MB，识别要几秒）。
+//! 纪律：任何失败都降级成一句人话（不 panic）；原始错误只进日志。
 
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
+/// 云端识别的超时：一张图一次往返，45s 足够且不至于挂死面板。
+const VISION_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// 云端提示词：只做 OCR，不要解释。
+const VISION_PROMPT: &str =
+    "请把这张图片里的所有文字按阅读顺序逐行输出，保留原始换行与标点。\
+     只输出识别到的文字本身，不要任何解释、不要加引号、不要使用代码块。\
+     图里如果没有文字，输出空内容。";
+
+// ── 轨道与语言映射（纯函数，单测覆盖）─────────────────────────────
+
+/// 识别轨道。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Windows 自带的离线 WinRT 引擎。
+    Winrt,
+    /// 云端视觉模型（`config/ai.json`）。
+    Vision,
+}
+
+/// 解析 `lang`：返回（轨道，语言码）。`lang` 里的 `vision:` / `cloud:` 前缀即选云端。
+pub fn parse_mode(lang: &str) -> (Mode, &str) {
+    let lang = lang.trim();
+    for prefix in ["vision:", "cloud:"] {
+        if let Some(rest) = lang.strip_prefix(prefix) {
+            return (Mode::Vision, rest.trim());
+        }
+    }
+    let lower = lang.to_ascii_lowercase();
+    if lower == "vision" || lower == "cloud" {
+        return (Mode::Vision, "");
+    }
+    (Mode::Winrt, lang)
+}
+
+/// 语言码 → WinRT 的 BCP-47 标签。空 / 未知一律简中（与 v1 的默认口径一致）。
+pub fn bcp47_for_lang(lang: &str) -> &'static str {
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "cht" | "chinese_cht" | "traditional" | "zh-hant" | "zh-tw" => "zh-Hant-TW",
+        "en" | "english" | "en-us" => "en-US",
+        "ja" | "japan" | "japanese" | "jp" => "ja-JP",
+        "ko" | "korean" | "ko-kr" => "ko-KR",
+        "ru" | "russian" | "cyrillic" => "ru-RU",
+        "fr" | "french" => "fr-FR",
+        "de" | "german" => "de-DE",
+        "es" | "spanish" => "es-ES",
+        "it" | "italian" => "it-IT",
+        _ => "zh-Hans-CN", // chs / zh / auto / 空 / 未知
+    }
+}
+
+/// UTF-8 路径里去掉 Windows 的 `\\?\` 扩展前缀 —— `StorageFile` 只认标准路径。
 #[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
-
-/// 单图识别超时：首次加载模型在慢机器上要几秒，60s 足够且不至于挂死面板。
-const OCR_TIMEOUT: Duration = Duration::from_secs(60);
-
-// ── 引擎落点（v1 `paddle_ocr.rs:29-95`）────────────────────────────
-
-/// 引擎安装根目录：`<exe 根>\Modules\ocr\paddle-ocr`（与插件目录同源）。
-pub fn engine_root(exe_root: &Path) -> PathBuf {
-    exe_root.join("Modules").join("ocr").join("paddle-ocr")
-}
-
-/// 搜索顺序：正规落点优先，其次老版本落点（v1 `paddle_ocr_dir` 的 1、2）。
-pub fn search_paths(exe_root: &Path) -> Vec<PathBuf> {
-    vec![engine_root(exe_root), exe_root.join("paddle-ocr")]
-}
-
-/// 在给定目录下查找 `PaddleOCR-json.exe` **所在目录**，支持扁平与嵌套两种发行结构
-/// （嵌套最多两层，与 v1 `find_engine_dir` 完全一致）。
-pub fn find_engine_dir(root: &Path) -> Option<PathBuf> {
-    if root.join("PaddleOCR-json.exe").exists() {
-        return Some(root.to_path_buf());
-    }
-    for entry in std::fs::read_dir(root).ok()?.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        if path.join("PaddleOCR-json.exe").exists() {
-            return Some(path);
-        }
-        if let Ok(inner) = std::fs::read_dir(&path) {
-            for sub in inner.flatten() {
-                let sub_path = sub.path();
-                if sub_path.is_dir() && sub_path.join("PaddleOCR-json.exe").exists() {
-                    return Some(sub_path);
-                }
-            }
-        }
-    }
-    None
-}
-
-/// 按搜索顺序定位引擎目录；找不到返回 None。
-pub fn locate_engine(exe_root: &Path) -> Option<PathBuf> {
-    search_paths(exe_root)
-        .iter()
-        .find_map(|root| find_engine_dir(root))
-}
-
-/// PaddleOCR-json v1.4.1 支持的识别语言配置（v1 同表）。
-pub fn config_for_lang(lang: &str) -> &'static str {
-    match lang {
-        "cht" | "chinese_cht" | "traditional" => "models/config_chinese_cht.txt",
-        "en" | "english" => "models/config_en.txt",
-        "japan" | "japanese" | "ja" => "models/config_japan.txt",
-        "korean" | "ko" => "models/config_korean.txt",
-        "cyrillic" | "ru" | "russian" => "models/config_cyrillic.txt",
-        _ => "models/config_chinese.txt", // 默认中文（含中英混合）
+fn plain_windows_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    match text.strip_prefix(r"\\?\") {
+        Some(stripped) => stripped.to_string(),
+        None => text,
     }
 }
 
-/// 引擎是否就绪：能找到 exe 所在目录，且默认中文模型配置存在。
-#[cfg(test)]
-pub fn engine_installed(exe_root: &Path) -> bool {
-    locate_engine(exe_root)
-        .map(|dir| dir.join(config_for_lang("chs")).exists())
+/// 图片的 MIME（云端 data URL 用）；认不出的按 PNG。
+fn media_type_for(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "gif" => "image/gif",
+        _ => "image/png",
+    }
+}
+
+// ── 状态 ─────────────────────────────────────────────────────────
+
+/// 云端是否可用：只读 `config/ai.json`，有 key 就算可用（不真的发请求）。
+pub fn cloud_available(exe_root: &Path) -> bool {
+    crate::agent::load_config(exe_root)
+        .map(|(config, _)| !config.key.trim().is_empty())
         .unwrap_or(false)
 }
 
-/// `lunac_ocr_status` 的 JSON（面板用：已装 / 未装 + 搜索过的路径）。
+/// `lunac_ocr_status` 的 JSON。
+///
+/// 键与 PaddleOCR 时代保持兼容（`installed` / `enginePath` / `searchPaths`），
+/// 新增 `engine` / `modes` / `cloudAvailable`。Windows 上 WinRT 引擎是系统自带的，
+/// 所以 `installed` 恒为 true —— 面板不再被「请安装 PaddleOCR-json」拦住。
 pub fn status_json(exe_root: &Path) -> String {
-    let located = locate_engine(exe_root);
-    let installed = located
-        .as_ref()
-        .map(|dir| dir.join(config_for_lang("chs")).exists())
-        .unwrap_or(false);
+    let engine = if cfg!(target_os = "windows") {
+        "winrt"
+    } else {
+        ""
+    };
+    let installed = !engine.is_empty();
+    let modes: Vec<&str> = if installed {
+        vec!["winrt", "vision"]
+    } else {
+        vec!["vision"]
+    };
     serde_json::json!({
         "installed": installed,
-        "enginePath": located
-            .as_ref()
-            .map(|dir| dir.display().to_string())
-            .unwrap_or_default(),
-        "searchPaths": search_paths(exe_root)
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect::<Vec<_>>(),
+        "engine": engine,
+        "cloudAvailable": cloud_available(exe_root),
+        "modes": modes,
+        // 兼容老面板：不再有外部引擎目录，两个键保留但为空。
+        "enginePath": "",
+        "searchPaths": Vec::<String>::new(),
     })
     .to_string()
 }
 
-// ── 面板动作：选择图片 / 截屏识别（v1 `ocr.ts` 的两个按钮）──────────
+// ── 面板动作：选择图片 / 截屏识别 ────────────────────────────────
 
 /// 「选择文件」：系统单选框（图片过滤），返回选中路径；取消 = 空串。
 pub fn pick_image() -> String {
@@ -123,11 +143,7 @@ pub fn pick_image() -> String {
         .unwrap_or_default()
 }
 
-/// 「截屏识别」：拉起系统截图浮层，等剪贴板出现**新**图片。
-///
-/// v1 是宿主画一整块虚拟桌面的覆盖窗（`src-tauri/src/screenshot.rs`）；v2 还没有那扇窗，
-/// 这里改用 Win10/11 自带的截图浮层（`ms-screenclip:`，框选后默认复制到剪贴板），
-/// 拿到图后与 v1 `screenshot-overlay-done` 走同一条后续：落盘 bmp → OCR。
+/// 「截屏识别」：拉起系统截图浮层，等剪贴板出现**新**图片（v1 同一条后续流程）。
 ///
 /// 为什么不用「直接读剪贴板」：剪贴板里常常本来就有一张旧图，必须先记指纹基线，
 /// 只认**变化后**的那张，否则用户取消截屏也会识别一张不相干的图。
@@ -177,42 +193,7 @@ pub fn capture_screen(timeout: Duration) -> String {
     }
 }
 
-// ── stdout 解析（纯函数，单测覆盖）─────────────────────────────────
-
-/// 从 PaddleOCR-json 的 stdout 里取文本行。
-///
-/// 单图模式会先打印 init banner，再输出一行 JSON；取**最后一条**以 `{` 开头的行。
-/// 空 stdout = 未识别到文字（`Ok(vec![])`）；坏 JSON / 错误 code 都是 `Err`。
-pub fn parse_stdout(stdout: &str) -> Result<Vec<String>, String> {
-    let json_line = stdout
-        .lines()
-        .rev()
-        .find(|line| line.trim_start().starts_with('{'))
-        .unwrap_or("")
-        .trim();
-    if json_line.is_empty() {
-        return Ok(Vec::new());
-    }
-    let value: serde_json::Value = serde_json::from_str(json_line)
-        .map_err(|e| format!("OCR 引擎输出看不懂（JSON 解析失败：{e}）"))?;
-    let code = value.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
-    let data = value.get("data").cloned().unwrap_or(serde_json::Value::Null);
-    if code == 100 {
-        let blocks = data.as_array().cloned().unwrap_or_default();
-        return Ok(blocks
-            .iter()
-            .filter_map(|block| block.get("text").and_then(|v| v.as_str()))
-            .map(|text| text.to_string())
-            .collect());
-    }
-    // 错误：data 通常是字符串错误消息；不是字符串时给带 code 的兜底。
-    Err(match data.as_str() {
-        Some(message) if !message.trim().is_empty() => message.trim().to_string(),
-        _ => format!("OCR 引擎返回错误码 {code}"),
-    })
-}
-
-// ── 单图识别 ─────────────────────────────────────────────────────
+// ── 对外入口：单图识别 ───────────────────────────────────────────
 
 /// 识别一张图片里的文字。
 ///
@@ -223,227 +204,288 @@ pub fn recognize_image(exe_root: &Path, image_path: &str, lang: &str) -> Result<
         return Err("没有要识别的图片（请先加图片附件或从剪贴板取图）".to_string());
     }
     let image = Path::new(image_path);
-    if !image.exists() {
+    if !image.is_file() {
         return Err(format!(
             "图片不存在：{image_path}（可能已移动或删除，请重新取图）"
         ));
     }
-    let dir = locate_engine(exe_root).ok_or_else(|| {
-        format!(
-            "OCR 引擎未安装：请把 PaddleOCR-json 解压到 {}（含 PaddleOCR-json.exe 与 models/）",
-            engine_root(exe_root).display()
-        )
-    })?;
-    let config = dir.join(config_for_lang(lang));
-    if !config.exists() {
-        return Err(format!(
-            "OCR 引擎缺少模型配置：{}（引擎目录可能不完整，请重新安装引擎）",
-            config.display()
-        ));
+    let (mode, lang_code) = parse_mode(lang);
+    match mode {
+        Mode::Vision => recognize_vision(exe_root, image, lang_code),
+        Mode::Winrt => recognize_winrt(image, lang_code),
     }
-    run_engine(&dir, image_path, &config)
 }
 
-fn run_engine(dir: &Path, image_path: &str, config: &Path) -> Result<Vec<String>, String> {
-    let exe = dir.join("PaddleOCR-json.exe");
-    let mut cmd = Command::new(&exe);
-    // current_dir 必须是 exe 所在目录：配置里的模型路径是相对路径（v1 同口径）。
-    cmd.current_dir(dir)
-        .args([
-            &format!("-image_path={image_path}"),
-            &format!("-config_path={}", config.display()),
-            "-ensure_ascii=false", // 中文直接 UTF-8 输出，不做 \uXXXX 转义
-            "-cpu_threads=4",      // 限制线程数，减少内存占用
-            "-det_db_box_thresh=0.3",
-            "-det_db_thresh=0.3",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(target_os = "windows")]
-    {
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+// ── 轨道一：本地 WinRT ──────────────────────────────────────────
+
+#[cfg(target_os = "windows")]
+fn recognize_winrt(image: &Path, lang: &str) -> Result<Vec<String>, String> {
+    imp::recognize(image, bcp47_for_lang(lang))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn recognize_winrt(_image: &Path, _lang: &str) -> Result<Vec<String>, String> {
+    Err("本地 OCR 目前只支持 Windows；可以改用云端识别（lang 传 \"vision\"）".to_string())
+}
+
+#[cfg(target_os = "windows")]
+mod imp {
+    use std::path::Path;
+
+    use windows::core::HSTRING;
+    use windows::Globalization::Language;
+    use windows::Graphics::Imaging::BitmapDecoder;
+    use windows::Media::Ocr::OcrEngine;
+    use windows::Storage::{FileAccessMode, StorageFile};
+    use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+
+    /// WinRT 激活要求调用线程初始化 COM 套间；这里用 MTA 最省事，结束时成对 RoUninitialize。
+    pub fn recognize(image: &Path, bcp47: &str) -> Result<Vec<String>, String> {
+        let path = super::plain_windows_path(image);
+        let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
+        let result = run(&path, bcp47);
+        if initialized {
+            unsafe { RoUninitialize() };
+        }
+        result
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("启动 OCR 引擎失败：{e}（请检查引擎文件是否完整）"))?;
+    fn run(path: &str, bcp47: &str) -> Result<Vec<String>, String> {
+        let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path))
+            .and_then(|op| op.get())
+            .map_err(|e| format!("打不开图片（{e}）：请换一张常见的 png / jpg 图片"))?;
+        let stream = file
+            .OpenAsync(FileAccessMode::Read)
+            .and_then(|op| op.get())
+            .map_err(|e| format!("读取图片失败（{e}）"))?;
+        let decoder = BitmapDecoder::CreateAsync(&stream)
+            .and_then(|op| op.get())
+            .map_err(|e| format!("图片格式不支持（{e}）：请换一张 png / jpg 图片"))?;
+        let bitmap = decoder
+            .GetSoftwareBitmapAsync()
+            .and_then(|op| op.get())
+            .map_err(|e| format!("解码图片失败（{e}）"))?;
 
-    // 两个管道都自己读：不读的话输出超过管道缓冲会把子进程卡死，
-    // 进而被我们的超时误判成「识别超时」。
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let stdout_reader = std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        if let Some(pipe) = stdout.as_mut() {
-            let _ = pipe.read_to_end(&mut buffer);
-        }
-        buffer
-    });
-    let stderr_reader = std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        if let Some(pipe) = stderr.as_mut() {
-            let _ = pipe.read_to_end(&mut buffer);
-        }
-        buffer
-    });
+        let engine = create_engine(bcp47)?;
+        let ocr = engine
+            .RecognizeAsync(&bitmap)
+            .and_then(|op| op.get())
+            .map_err(|e| format!("系统 OCR 识别失败（{e}）"))?;
 
-    let deadline = Instant::now() + OCR_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!(
-                        "OCR 识别超时（超过 {} 秒）：请换一张更小的图片，或重装引擎",
-                        OCR_TIMEOUT.as_secs()
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("等待 OCR 引擎失败：{e}"));
+        let lines = ocr.Lines().map_err(|e| format!("读取识别结果失败（{e}）"))?;
+        let count = lines.Size().unwrap_or(0);
+        let mut out = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let line = lines
+                .GetAt(index)
+                .map_err(|e| format!("读取识别行失败（{e}）"))?;
+            let text = line
+                .Text()
+                .map(|value| value.to_string())
+                .unwrap_or_default();
+            if !text.trim().is_empty() {
+                out.push(text);
             }
         }
+        Ok(out)
     }
 
-    let status = child
-        .wait()
-        .map_err(|e| format!("读取 OCR 引擎退出状态失败：{e}"))?;
-    let stdout_bytes = stdout_reader.join().unwrap_or_default();
-    let stderr_bytes = stderr_reader.join().unwrap_or_default();
+    /// 优先按语言建引擎；该语言包没装时退回「用户配置语言」（系统已装的那几个）。
+    fn create_engine(bcp47: &str) -> Result<OcrEngine, String> {
+        let by_language = Language::CreateLanguage(&HSTRING::from(bcp47))
+            .ok()
+            .and_then(|language| OcrEngine::TryCreateFromLanguage(&language).ok());
+        if let Some(engine) = by_language {
+            return Ok(engine);
+        }
+        OcrEngine::TryCreateFromUserProfileLanguages().map_err(|_| {
+            "系统没有可用的 OCR 语言包：请在「设置 → 时间和语言 → 语言」里安装对应语言"
+                .to_string()
+        })
+    }
+}
 
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr_bytes);
-        let detail = stderr.trim();
-        eprintln!("[lunac-ocr] 引擎异常退出（{status}）：{detail}");
-        return Err(if detail.is_empty() {
-            "OCR 引擎异常退出：请确认图片能正常打开，或重装引擎".to_string()
-        } else {
-            format!("OCR 引擎异常退出：{detail}（请确认图片能正常打开，或重装引擎）")
+// ── 轨道二：云端视觉 ────────────────────────────────────────────
+
+fn recognize_vision(exe_root: &Path, image: &Path, lang: &str) -> Result<Vec<String>, String> {
+    use base64::Engine as _;
+
+    let (config, _) = crate::agent::load_config(exe_root).map_err(|e| {
+        eprintln!("[lunac-ocr] 读取 AI 配置失败: {e}");
+        "云端识别需要先配置 AI 模型（设置 → AI 模型）".to_string()
+    })?;
+    let key = config.key.trim().to_string();
+    if key.is_empty() {
+        return Err("云端识别需要先配置 AI 模型（设置 → AI 模型）".to_string());
+    }
+    let base = config.endpoint();
+    let base = base.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("云端识别需要先在设置里填好 AI 端点".to_string());
+    }
+    let endpoint = format!("{base}/v1/messages");
+
+    let bytes = std::fs::read(image).map_err(|e| format!("读取图片失败（{e}）"))?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let language = bcp47_for_lang(lang);
+    let prompt = format!("{VISION_PROMPT}\n优先语言：{language}");
+    let body = serde_json::json!({
+        "model": config.model,
+        "max_tokens": 4096,
+        "stream": false,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": media_type_for(image),
+                        "data": encoded,
+                    },
+                },
+                { "type": "text", "text": prompt },
+            ],
+        }],
+    });
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(VISION_TIMEOUT)
+        .build()
+        .map_err(|e| format!("初始化网络客户端失败（{e}）"))?;
+    let resp = client
+        .post(&endpoint)
+        .header("authorization", format!("Bearer {key}"))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .json(&body)
+        .send()
+        .map_err(|e| {
+            eprintln!("[lunac-ocr] 云端识别请求失败: {e}");
+            "云端识别连不上，请检查网络或 AI 配置".to_string()
+        })?;
+
+    let status = resp.status();
+    let raw = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        eprintln!("[lunac-ocr] 云端识别失败（HTTP {status}）: {raw}");
+        return Err(match status.as_u16() {
+            401 | 403 => "AI 凭据无效，请到设置里检查".to_string(),
+            404 => "AI 端点或模型名不对，请到设置里检查".to_string(),
+            429 => "请求太频繁，稍后再试".to_string(),
+            code if code >= 500 => "AI 服务暂时不可用，稍后再试".to_string(),
+            _ => "云端识别失败，请稍后再试".to_string(),
         });
     }
-
-    // 非 UTF-8 按 lossy 处理（引擎正常输出 UTF-8，个别模型文件损坏时不 panic）。
-    let stdout = String::from_utf8_lossy(&stdout_bytes);
-    parse_stdout(&stdout)
+    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+        eprintln!("[lunac-ocr] 云端识别响应不是合法 JSON: {e}");
+        "AI 返回的内容看不懂，稍后再试".to_string()
+    })?;
+    let text = value
+        .get("content")
+        .and_then(|v| v.as_array())
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .unwrap_or_default();
+    let text = text.trim().trim_start_matches("```").trim_end_matches("```");
+    Ok(text
+        .lines()
+        .map(|line| line.trim_end().to_string())
+        .filter(|line| !line.trim().is_empty())
+        .collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn temp_root(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("lunac-ocr-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp root");
-        dir
-    }
-
-    /// 造假发行结构：只放一个空 exe 文件，引擎定位只认文件名与目录层级。
-    fn write_fake_exe(dir: &Path) {
-        std::fs::create_dir_all(dir).expect("engine dir");
-        std::fs::write(dir.join("PaddleOCR-json.exe"), b"").expect("fake exe");
+    #[test]
+    fn mode_is_selected_by_lang_prefix() {
+        assert_eq!(parse_mode("chs"), (Mode::Winrt, "chs"));
+        assert_eq!(parse_mode(" zh "), (Mode::Winrt, "zh"));
+        assert_eq!(parse_mode("vision"), (Mode::Vision, ""));
+        assert_eq!(parse_mode("cloud"), (Mode::Vision, ""));
+        assert_eq!(parse_mode("vision:en"), (Mode::Vision, "en"));
+        assert_eq!(parse_mode("cloud:zh"), (Mode::Vision, "zh"));
+        assert_eq!(parse_mode(""), (Mode::Winrt, ""));
     }
 
     #[test]
-    fn parse_stdout_reads_the_last_json_line_after_banner() {
-        let stdout = "PaddleOCR-json init...\r\n\
-             {\"code\":100,\"data\":[\
-             {\"text\":\"第一行\",\"box\":[[1,2],[3,4]],\"score\":0.99},\
-             {\"text\":\"second\",\"box\":[[1,2],[3,4]],\"score\":0.88}]}";
-        assert_eq!(
-            parse_stdout(stdout).expect("valid"),
-            vec!["第一行".to_string(), "second".to_string()]
-        );
+    fn lang_codes_map_to_bcp47() {
+        assert_eq!(bcp47_for_lang("chs"), "zh-Hans-CN");
+        assert_eq!(bcp47_for_lang("zh"), "zh-Hans-CN");
+        assert_eq!(bcp47_for_lang("cht"), "zh-Hant-TW");
+        assert_eq!(bcp47_for_lang("EN"), "en-US");
+        assert_eq!(bcp47_for_lang("japan"), "ja-JP");
+        assert_eq!(bcp47_for_lang("ko"), "ko-KR");
+        // 未知 / 空都回落到简中（v1 的默认口径）。
+        assert_eq!(bcp47_for_lang(""), "zh-Hans-CN");
+        assert_eq!(bcp47_for_lang("klingon"), "zh-Hans-CN");
     }
 
     #[test]
-    fn parse_stdout_maps_error_code_to_readable_message() {
-        let stdout = r#"{"code":200,"data":"Image path does not exist."}"#;
-        assert_eq!(
-            parse_stdout(stdout).unwrap_err(),
-            "Image path does not exist."
-        );
-        // data 不是字符串时给带 code 的兜底，而不是 panic。
-        let odd = parse_stdout(r#"{"code":201}"#).unwrap_err();
-        assert!(odd.contains("201"), "unexpected: {odd}");
+    fn media_type_follows_extension() {
+        assert_eq!(media_type_for(Path::new("a.PNG")), "image/png");
+        assert_eq!(media_type_for(Path::new("a.jpg")), "image/jpeg");
+        assert_eq!(media_type_for(Path::new("a.webp")), "image/webp");
+        assert_eq!(media_type_for(Path::new("a.unknown")), "image/png");
     }
 
     #[test]
-    fn parse_stdout_handles_empty_data_and_empty_output() {
-        assert!(parse_stdout(r#"{"code":100,"data":[]}"#)
-            .expect("empty data")
-            .is_empty());
-        // 空 data 但 code=100：按「没识别到文字」处理。
-        assert!(parse_stdout(r#"{"code":100}"#)
-            .expect("missing data")
-            .is_empty());
-        assert!(parse_stdout("").expect("empty stdout").is_empty());
-        assert!(parse_stdout("init banner only\n").expect("banner").is_empty());
-    }
-
-    #[test]
-    fn parse_stdout_rejects_broken_json() {
-        assert!(parse_stdout("{not json").is_err());
-        assert!(parse_stdout(r#"{"code":100,"data":[{"text":123}]}"#)
-            .expect("non-string text is skipped")
-            .is_empty());
-    }
-
-    #[test]
-    fn find_engine_dir_supports_flat_layout() {
-        let root = temp_root("flat");
-        write_fake_exe(&root);
-        assert_eq!(find_engine_dir(&root), Some(root.clone()));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn find_engine_dir_supports_nested_layout() {
-        let root = temp_root("nested");
-        let nested = root
-            .join("PaddleOCR-json")
-            .join("PaddleOCR-json_v1.4.1");
-        write_fake_exe(&nested);
-        assert_eq!(find_engine_dir(&root), Some(nested));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn locate_engine_prefers_modules_and_falls_back_to_legacy() {
-        // 缺失：两条搜索路径都返回出来，定位结果为 None。
-        let root = temp_root("missing");
-        assert!(locate_engine(&root).is_none());
-        assert_eq!(search_paths(&root).len(), 2);
-        assert_eq!(
-            search_paths(&root)[0],
-            root.join("Modules").join("ocr").join("paddle-ocr")
-        );
-
-        // 老版本落点单独存在时也能找到。
-        let legacy = root.join("paddle-ocr").join("PaddleOCR-json");
-        write_fake_exe(&legacy);
-        assert_eq!(locate_engine(&root), Some(legacy));
-        // 引擎目录存在但缺默认中文配置 → 未就绪。
-        assert!(!engine_installed(&root));
-
-        // 正规落点优先于老版本。
-        let modules = engine_root(&root);
-        let versioned = modules.join("PaddleOCR-json_v1.4.1");
-        write_fake_exe(&versioned);
-        std::fs::create_dir_all(versioned.join("models")).unwrap();
-        std::fs::write(versioned.join("models").join("config_chinese.txt"), b"").unwrap();
-        assert_eq!(locate_engine(&root), Some(versioned));
-        assert!(engine_installed(&root));
-
+    fn status_reports_winrt_and_keeps_legacy_keys() {
+        let root = std::env::temp_dir().join(format!("lunac-ocr-status-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root);
         let status: serde_json::Value = serde_json::from_str(&status_json(&root)).unwrap();
-        assert_eq!(status["installed"], true);
-        assert_eq!(status["searchPaths"].as_array().unwrap().len(), 2);
+        for key in ["installed", "enginePath", "searchPaths", "engine", "modes"] {
+            assert!(status.get(key).is_some(), "缺少 {key}：{status}");
+        }
+        assert!(status.get("cloudAvailable").is_some());
+        assert!(status["modes"].is_array());
+        if cfg!(target_os = "windows") {
+            assert_eq!(status["installed"], true);
+            assert_eq!(status["engine"], "winrt");
+            assert_eq!(status["modes"].as_array().unwrap().len(), 2);
+        }
+        // 临时目录里没有 config/ai.json ⇒ 云端不可用（且绝不写文件）。
+        assert_eq!(status["cloudAvailable"], false);
+        assert!(!root.join("config").join("ai.json").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recognize_rejects_missing_input_without_panicking() {
+        let root = std::env::temp_dir();
+        assert!(recognize_image(&root, "  ", "chs").is_err());
+        let missing = root.join("lunac-ocr-does-not-exist.png");
+        let error = recognize_image(&root, &missing.display().to_string(), "chs").unwrap_err();
+        assert!(error.contains("图片不存在"), "unexpected: {error}");
+    }
+
+    /// WinRT 冒烟：生成一张带黑字的白底 PNG 走完整条管线。
+    /// 系统没装 OCR 语言包时会返回 Err —— 这里只要求**不 panic**，
+    /// 有引擎时必须能正常返回（空 / 一行都算对）。
+    #[test]
+    fn winrt_smoke_on_generated_png() {
+        let dir = std::env::temp_dir().join(format!("lunac-ocr-smoke-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("smoke.png");
+        let mut image = image::RgbImage::from_pixel(240, 80, image::Rgb([255, 255, 255]));
+        for y in 30..50 {
+            for x in 30..210 {
+                image.put_pixel(x, y, image::Rgb([0, 0, 0]));
+            }
+        }
+        image.save(&path).expect("write png");
+        match recognize_image(&dir, &path.display().to_string(), "chs") {
+            Ok(lines) => assert!(lines.len() <= 8, "unexpected lines: {lines:?}"),
+            Err(reason) => eprintln!("[lunac-ocr] WinRT 冒烟跳过（{reason}）"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -416,8 +416,24 @@ fn default_tuning_config() -> TuningConfig {
 /// 老配置（只有 `{enabled, preset}`）升级迁移：把预设展开成段。
 ///
 /// 不迁移的话，升级后用户一直在用的那条链会**静默消失**（界面亮着 preset、实际直通）。
+///
+/// CMD-058：只有「真的什么都没设」的老配置才展开预设。此前的判据只看
+/// `filters.is_empty()`，于是用户存下的 `{bass_db: 4.5, delay_ms: 15}`（参数段删光、
+/// 只剩五项效果器）会被整份替换成 `default_tuning_config()`，重开就是「设置回默认」。
 fn migrate_tuning(mut cfg: TuningConfig) -> TuningConfig {
     if !cfg.filters.is_empty() {
+        return cfg;
+    }
+    // 还有任何别的设置 ⇒ 这份配置是用户手改的（不是老版 `{enabled, preset}`），原样返回。
+    let untouched = cfg.preamp_db == 0.0
+        && cfg.bass_db == 0.0
+        && cfg.treble_db == 0.0
+        && cfg.graphic_eq.is_empty()
+        && cfg.delay_ms == 0.0
+        && cfg.channel_copy.is_empty()
+        && cfg.convolution.is_none()
+        && cfg.if_else.is_empty();
+    if !untouched {
         return cfg;
     }
     match filters_from_preset(&cfg.preset) {
@@ -426,7 +442,11 @@ fn migrate_tuning(mut cfg: TuningConfig) -> TuningConfig {
             cfg.filters = filters;
             cfg
         }
-        _ => default_tuning_config(),
+        // CMD-060 Item 8：回落也返回 `cfg`（不是 `default_tuning_config()`）。
+        // 摊开成默认值会把 `{enabled: true, preset: "flat", filters: []}` 的
+        // `enabled: true` 一起抹成默认的 `false` —— 用户重开就被静默关掉。
+        // 走到这里说明没有可展开的预设段，那就**原样保留**用户存下的字段。
+        _ => cfg,
     }
 }
 
@@ -1133,10 +1153,10 @@ fn picked(picked: Option<String>) -> String {
 pub fn pick_preset_json() -> String {
     #[cfg(windows)]
     {
-        return picked(pick_open_path(
+        picked(pick_open_path(
             "调音预设 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0\0",
             "导入调音预设",
-        ));
+        ))
     }
     #[cfg(not(windows))]
     {
@@ -1148,7 +1168,7 @@ pub fn pick_preset_json() -> String {
 pub fn pick_export_json() -> String {
     #[cfg(windows)]
     {
-        return picked(pick_save_path("tuning-preset.json", "json", "导出调音预设"));
+        picked(pick_save_path("tuning-preset.json", "json", "导出调音预设"))
     }
     #[cfg(not(windows))]
     {
@@ -1163,10 +1183,10 @@ pub fn pick_export_json() -> String {
 pub fn pick_ir_json() -> String {
     #[cfg(windows)]
     {
-        return picked(pick_open_path(
+        picked(pick_open_path(
             "脉冲响应 (*.wav)\0*.wav\0所有文件 (*.*)\0*.*\0\0",
             "选择脉冲响应",
-        ));
+        ))
     }
     #[cfg(not(windows))]
     {
@@ -1206,10 +1226,99 @@ mod tests {
         assert_eq!(cfg.filters.len(), 2);
         assert_eq!(cfg.preamp_db, -6.0);
         assert_eq!(cfg.filters[0].kind, "low_shelf");
-        // 认不出的 preset ⇒ 回落默认档
+        // 认不出的 preset ⇒ 没有可展开的段，配置原样留着（CMD-060 Item 8：
+        // 旧实现回落 `default_tuning_config()`，连 `enabled: true` 都会被抹掉）。
         let broken: TuningConfig =
             serde_json::from_str(r#"{ "enabled": true, "preset": "nope" }"#).unwrap();
-        assert_eq!(migrate_tuning(broken).preset, "flat");
+        let migrated = migrate_tuning(broken);
+        assert_eq!(migrated.preset, "nope", "preset 字符串不该被改写");
+        assert!(migrated.enabled, "回落也不能关掉 DSP");
+        assert!(migrated.filters.is_empty(), "认不出的预设展不开，保持空链");
+    }
+
+    #[test]
+    fn empty_filters_do_not_wipe_the_rest_of_the_config() {
+        // CMD-058：参数段被删光、只剩五项效果器的配置必须原样存活。
+        // 旧实现在这里回落 `default_tuning_config()`，用户看到的就是「设置回默认」。
+        let root = temp_root("keep-effects");
+        let cfg = TuningConfig {
+            enabled: true,
+            preset: "custom".into(),
+            preamp_db: -2.0,
+            bass_db: 4.5,
+            treble_db: 2.0,
+            filters: Vec::new(),
+            graphic_eq: Vec::new(),
+            delay_ms: 15.0,
+            channel_copy: Vec::new(),
+            convolution: None,
+            if_else: vec![TuningCondBlock {
+                channel: 0,
+                then: vec![TuningFilter {
+                    kind: "peaking".into(),
+                    freq_hz: 220.0,
+                    gain_db: Some(-3.0),
+                    q: Some(1.2),
+                    on: true,
+                }],
+                else_filters: Vec::new(),
+            }],
+        };
+        save_config(&root, &cfg).unwrap();
+        let loaded = load_config(&root);
+        assert!(loaded.enabled, "enabled 必须保住");
+        assert_eq!(loaded.preset, "custom");
+        assert_eq!(loaded.preamp_db, -2.0);
+        assert_eq!(loaded.bass_db, 4.5);
+        assert_eq!(loaded.treble_db, 2.0);
+        assert_eq!(loaded.delay_ms, 15.0);
+        assert!(loaded.filters.is_empty(), "空 filters 不能被预设悄悄填满");
+        assert_eq!(loaded.if_else.len(), 1, "if_else 必须保住");
+        assert_eq!(loaded.if_else[0].then.len(), 1);
+        assert_eq!(loaded.if_else[0].then[0].freq_hz, 220.0);
+        // 直接过一遍迁移（不落盘）也要保住
+        let migrated = migrate_tuning(serde_json::from_str::<TuningConfig>(
+            r#"{ "enabled": true, "preset": "custom", "preamp_db": -2.0,
+                 "bass_db": 4.5, "treble_db": 2.0, "filters": [], "delay_ms": 15.0 }"#,
+        )
+        .unwrap());
+        assert_eq!(migrated.preamp_db, -2.0);
+        assert_eq!(migrated.bass_db, 4.5);
+        assert_eq!(migrated.treble_db, 2.0);
+        assert_eq!(migrated.delay_ms, 15.0);
+        assert!(migrated.filters.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// CMD-060 Item 8：`migrate_tuning` 的回落分支必须返回**原配置**。
+    ///
+    /// `{enabled: true, preset: "flat"}` 没有可展开的预设段（`filters_from_preset("flat")`
+    /// 给的是空链），旧实现直接 `default_tuning_config()` —— 连 `enabled: true` 一起
+    /// 抹成 `false`，用户重开就被静默关掉。
+    #[test]
+    fn migrate_fallback_keeps_the_config_instead_of_resetting_it() {
+        // flat 预设：展开是空链 ⇒ 走回落分支。
+        let cfg: TuningConfig =
+            serde_json::from_str(r#"{ "enabled": true, "preset": "flat" }"#).unwrap();
+        let migrated = migrate_tuning(cfg);
+        assert!(migrated.enabled, "回落不能把 enabled 抹成 false");
+        assert_eq!(migrated.preset, "flat");
+        assert!(migrated.filters.is_empty());
+
+        // 认不出的 preset 同样保留其余字段（只丢掉「展开预设」这件事）。
+        let unknown: TuningConfig = serde_json::from_str(
+            r#"{ "enabled": true, "preset": "nope", "bass_db": 3.0, "delay_ms": 8.0 }"#,
+        )
+        .unwrap();
+        let migrated = migrate_tuning(unknown);
+        assert!(migrated.enabled, "未知 preset 也要保住 enabled");
+        assert_eq!(migrated.preset, "nope", "preset 字符串原样留着");
+        assert_eq!(migrated.bass_db, 3.0);
+        assert_eq!(migrated.delay_ms, 8.0);
+        // 老版 `{enabled, preset}` 仍然要展开（bass 两段）——回落放宽不等于取消迁移。
+        let legacy: TuningConfig =
+            serde_json::from_str(r#"{ "enabled": true, "preset": "bass" }"#).unwrap();
+        assert_eq!(migrate_tuning(legacy).filters.len(), 2);
     }
 
     #[test]

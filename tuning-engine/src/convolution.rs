@@ -456,8 +456,8 @@ mod tests {
         let got: Vec<f64> = signal.iter().map(|&x| c.process_sample(x)).collect();
 
         let lat = ir.len() - 1;
-        for n in 0..lat {
-            assert!(got[n].abs() < 1e-12, "前 {lat} 个输出应当是延迟（0），第 {n} 个不是");
+        for (n, value) in got.iter().take(lat).enumerate() {
+            assert!(value.abs() < 1e-12, "前 {lat} 个输出应当是延迟（0），第 {n} 个不是");
         }
         for n in 0..(signal.len() - lat) {
             assert!(

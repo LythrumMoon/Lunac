@@ -141,3 +141,28 @@ test("清单校验：合法 / 非法 id / 缺 capabilities", () => {
     (error: unknown) => error instanceof RspError && error.code === "parse",
   );
 });
+
+test("清单校验：rateLimit 必须是数值字段，不能通过 Number 强制转换", () => {
+  const base = {
+    rsp: 1,
+    id: "demo",
+    name: "Demo",
+    version: "1",
+    kind: ["comic"],
+    engine: "declarative",
+    entry: "rule.json",
+    capabilities: ["search"],
+  };
+  for (const rateLimit of [
+    { rps: "2", burst: 3 },
+    { rps: true, burst: 3 },
+    { rps: 2, burst: "3" },
+    { rps: 2, burst: false },
+  ]) {
+    assert.throws(
+      () => validateSourceManifest({ ...base, rateLimit }),
+      (error: unknown) => error instanceof RspError && error.code === "parse",
+      JSON.stringify(rateLimit),
+    );
+  }
+});

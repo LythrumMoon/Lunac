@@ -16,7 +16,7 @@ const MEMO_FILE: &str = "memo.json";
 
 /// 备忘录文件路径（与 v1 `ModuleData/memo/memo.json` 同名）。
 pub fn memo_path(root: &Path) -> PathBuf {
-    root.join("ModuleData").join("memo").join(MEMO_FILE)
+    crate::paths::plugin_data_of(root, "memo").join(MEMO_FILE)
 }
 
 /// 读全部条目（JSON 数组字符串；文件不存在 / 读坏 = `[]`）。
@@ -158,31 +158,58 @@ fn entry_id(entry: &serde_json::Value) -> Option<&str> {
 // 复用 `clipboard_payload` 的「CF_DIB → BMP」读取与编码（它已经处理了 CF_DIBV5、
 // 调色板 / 掩码、行对齐与坏头拒绝），这里只把临时文件挪进备忘录自己的图片目录。
 
+/// 备忘录标识能不能直接当目录名用。
+///
+/// 判据（P1-15）：
+///   · 非法字符（Windows 保留字符）；
+///   · **`..` / `.` 这类纯点段**：`memo_id` 会被拼进 `images/<id>/`，纯点段能穿过
+///     `create_dir_all` 把文件写到备忘录目录之外（`images/../..`）；
+///   · 空段、以点结尾的名字（Windows 会悄悄截掉结尾的点，于是 `a..` 落到 `a`）；
+///   · 太长（文件系统上限 255，这里留足余量）。
+fn check_memo_id(id: &str) -> Result<(), String> {
+    const MAX_ID_CHARS: usize = 64;
+    if id.is_empty() {
+        return Err("先保存为备忘录，再粘贴图片".to_string());
+    }
+    if id.chars().count() > MAX_ID_CHARS {
+        return Err("备忘录标识太长".to_string());
+    }
+    let bad_chars = id.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']);
+    let bad_component = id.split(['/', '\\']).any(|part| {
+        part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.trim_end_matches('.').is_empty()
+            || part.ends_with('.')
+            || part.ends_with(' ')
+    });
+    if bad_chars || bad_component {
+        return Err("备忘录标识不合法".to_string());
+    }
+    Ok(())
+}
+
 /// 把剪贴板里的图片存成 `<root>/ModuleData/memo/images/<id>/<ts>.bmp`。
 #[cfg(windows)]
 pub fn save_clipboard_image(root: &Path, memo_id: &str) -> Result<String, String> {
     let id = memo_id.trim();
-    if id.is_empty() {
-        return Err("先保存为备忘录，再粘贴图片".to_string());
-    }
-    if id.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
-        return Err("备忘录标识不合法".to_string());
-    }
+    check_memo_id(id)?;
     let staged = crate::clipboard_payload::save_image_now()
         .ok_or_else(|| "剪贴板里没有图片".to_string())?;
 
-    let dir = root.join("ModuleData").join("memo").join("images").join(id);
+    let dir = crate::paths::plugin_data_of(root, "memo")
+        .join("images")
+        .join(id);
     std::fs::create_dir_all(&dir).map_err(|error| format!("创建图片目录失败：{error}"))?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_millis())
         .unwrap_or(0);
     let path = dir.join(format!("{stamp}.bmp"));
-    // 同盘 rename；跨盘 / 占用时退回复制 + 删临时文件。
-    if std::fs::rename(&staged, &path).is_err() {
-        std::fs::copy(&staged, &path).map_err(|error| format!("写图片失败：{error}"))?;
-        let _ = std::fs::remove_file(&staged);
-    }
+    // **复制而不是搬走**：`staged` 现在是按内容寻址的共享缓存
+    // （`temp\clipboard\<指纹>.bmp`），同一张图可能同时被附件栏引用；
+    // 搬走会让另一个引用指向不存在的文件。
+    std::fs::copy(&staged, &path).map_err(|error| format!("写图片失败：{error}"))?;
     Ok(path.to_string_lossy().to_string())
 }
 
@@ -216,6 +243,33 @@ mod tests {
     fn read(root: &Path) -> Vec<serde_json::Value> {
         let value: serde_json::Value = serde_json::from_str(&load_json(root)).unwrap();
         value.as_array().unwrap().clone()
+    }
+
+    /// P1-15：`memo_id` 会被拼成目录名，`..` 这类纯点段必须干净拒绝
+    /// （否则 `create_dir_all("images/../..")` 能把图片写到备忘录目录之外）。
+    #[test]
+    fn memo_id_rejects_dot_segments_and_path_separators() {
+        for bad in [
+            "..",
+            ".",
+            "...",
+            "a/../b",
+            "a\\..",
+            "a..",   // Windows 会悄悄吃掉结尾的点
+            "a/b",
+            "a:b",
+            "",
+        ] {
+            assert!(check_memo_id(bad.trim()).is_err(), "必须拒绝 id={bad:?}");
+        }
+        // 结尾空格不在 id 里（`save_clipboard_image` 先 `trim()` 再用），
+        // 这里断言被 trim 之后的结果是合法的。
+        assert!(check_memo_id("a ".trim()).is_ok());
+        for good in ["memo-1", "2026-11-26T13-00", "笔记A", "a.b", "a_b"] {
+            assert!(check_memo_id(good).is_ok(), "应接受 id={good:?}");
+        }
+        // 超长也拒绝（文件系统目录名上限 255，这里给 64）。
+        assert!(check_memo_id(&"x".repeat(65)).is_err());
     }
 
     #[test]

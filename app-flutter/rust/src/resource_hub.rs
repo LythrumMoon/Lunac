@@ -41,11 +41,9 @@ fn is_safe_id(id: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
 }
 
-/// 来源目录：`<root>/ModuleData/resource-hub/sources`。
+/// 来源目录：`<root>/plugin-data/resource-hub/sources`（CMD-047A 插件数据桶）。
 pub fn sources_dir(root: &Path) -> PathBuf {
-    root.join("ModuleData")
-        .join("resource-hub")
-        .join("sources")
+    crate::paths::plugin_data_of(root, "resource-hub").join("sources")
 }
 
 /// 形状校验：返回 `Ok(manifest)` 或一句可读的拒绝原因。

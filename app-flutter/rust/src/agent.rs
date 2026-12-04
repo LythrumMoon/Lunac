@@ -28,6 +28,23 @@ const AGENT_EXE: &str = "agent.exe";
 /// 事件队列上限：Dart 侧极端卡顿时丢最旧的（聊天记录另有 UI 状态，不会因此丢内容）。
 const MAX_QUEUED_EVENTS: usize = 4000;
 
+/// 一条保存的模型配置（`config/ai.json` 的 `savedModels[]`）。
+///
+/// CMD-078：`ai.json` 升级成多模型存储，但**顶层 `provider` / `url` / `key` /
+/// `model` / `thinkingEffort` 永远保留**（老宿主、老配置文件、外部工具都还在读
+/// 那几个键）。`savedModels` 缺失时由顶层字段合成一条，读路径 100% 兼容。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AiModelProfile {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    pub url: String,
+    pub key: String,
+    pub model: String,
+    pub thinking_effort: String,
+    pub vision: bool,
+}
+
 /// AI 配置（`<exe 根>/config/ai.json`，与 v1 `storage::AiConfig` 字段同名）。
 #[derive(Debug, Clone, Default)]
 pub struct AiConfig {
@@ -38,6 +55,94 @@ pub struct AiConfig {
     pub agent_url: String,
     pub search_provider: String,
     pub search_key: String,
+    /// 当前生效的思考力度（`off` / `low` / `medium` / `high`；空 = 未配置）。
+    pub thinking_effort: String,
+    /// 全部已保存的模型（至少一条；缺失时由顶层字段合成）。
+    pub saved_models: Vec<AiModelProfile>,
+    /// 当前选中的模型 id（空 = 用第一条）。
+    pub active_model_id: String,
+}
+
+/// 从 JSON 值里读一个字段的原始字符串。
+fn text_field(value: &serde_json::Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+/// 思考力度字段：新写 `thinkingEffort`（camelCase），也容忍 `thinking_effort`。
+fn effort_field(value: &serde_json::Value) -> String {
+    let effort = text_field(value, "thinkingEffort");
+    if effort.is_empty() {
+        text_field(value, "thinking_effort")
+    } else {
+        effort
+    }
+}
+
+/// `savedModels[]` 解析：坏条目跳过，不因为一条脏数据丢掉整份配置。
+fn parse_saved_models(value: &serde_json::Value) -> Vec<AiModelProfile> {
+    let Some(items) = value.get("savedModels").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut models = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        if !item.is_object() {
+            continue;
+        }
+        let id = text_field(item, "id");
+        let model = AiModelProfile {
+            id: if id.is_empty() {
+                format!("model-{}", index + 1)
+            } else {
+                id
+            },
+            name: text_field(item, "name"),
+            provider: text_field(item, "provider"),
+            url: text_field(item, "url"),
+            key: text_field(item, "key"),
+            model: text_field(item, "model"),
+            thinking_effort: effort_field(item),
+            vision: item
+                .get("vision")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        };
+        // 同 id 只保留第一条，避免界面按 id 激活时命中重复项。
+        if models.iter().any(|m: &AiModelProfile| m.id == model.id) {
+            continue;
+        }
+        models.push(model);
+    }
+    models
+}
+
+impl AiConfig {
+    /// 顶层字段合成的模型条目（`savedModels` 缺失时的兼容路径）。
+    fn synthesized_model(&self) -> AiModelProfile {
+        AiModelProfile {
+            id: "default".to_string(),
+            name: self.model.clone(),
+            provider: self.provider.clone(),
+            url: self.url.clone(),
+            key: self.key.clone(),
+            model: self.model.clone(),
+            thinking_effort: self.thinking_effort.clone(),
+            vision: false,
+        }
+    }
+
+    /// 当前选中的模型（`activeModelId` 命中优先，否则第一条）。
+    pub fn active_model(&self) -> &AiModelProfile {
+        self.saved_models
+            .iter()
+            .find(|m| !self.active_model_id.is_empty() && m.id == self.active_model_id)
+            .or_else(|| self.saved_models.first())
+            .expect("savedModels is never empty after normalization")
+    }
 }
 
 impl AiConfig {
@@ -58,40 +163,144 @@ impl AiConfig {
     }
 }
 
+/// stdin 的独占所有权（P1-17）。
+///
+/// 为什么要从状态锁里拆出来：`writeln!` + `flush()` 是一次**写管道**的系统调用。
+/// 管道满了（agent 正在跑一条重工具、暂时不读 stdin）时它会阻塞，而旧实现是
+/// **握着整把状态锁**阻塞的 —— 那一刻 Darwin/Flutter 侧的 `lunac_agent_poll`
+/// （每几十毫秒一次）全部卡在 `state().lock()` 上，界面表现为「整个应用顿住」。
+///
+/// 现在这条管道有自己的锁：拿它 → 取走所有权 → **立刻放锁 → 才写**。
+/// 状态锁只在「换掉 stdin 所有权」的那一瞬间被持有。
 struct AgentState {
     child: Option<Child>,
-    stdin: Option<ChildStdin>,
+    job: Option<crate::child_job::Job>,
     events: VecDeque<String>,
+    /// 会话代次：每次 start / stop 都 +1。stdout 读线程只在代次仍匹配时入队，
+    /// 于是「上一轮残留的读线程」不会把尾巴事件塞进新会话。
+    generation: u64,
 }
 
-static STATE: OnceLock<Mutex<AgentState>> = OnceLock::new();
-
-fn state() -> &'static Mutex<AgentState> {
-    STATE.get_or_init(|| {
-        Mutex::new(AgentState {
+impl AgentState {
+    fn new() -> AgentState {
+        AgentState {
             child: None,
-            stdin: None,
+            job: None,
             events: VecDeque::new(),
-        })
-    })
+            generation: 0,
+        }
+    }
 }
 
-/// agent 是否在跑（已退出 / 未启动都算 false；顺手回收僵尸进程）。
-pub fn running() -> bool {
-    let Ok(mut guard) = state().lock() else {
-        return false;
-    };
-    match guard.child.as_mut() {
-        Some(child) => match child.try_wait() {
-            Ok(None) => true,
-            _ => {
-                guard.child = None;
-                guard.stdin = None;
-                false
-            }
-        },
-        None => false,
+// ── 多槽位（CMD-046：main / pet / side）─────────────────────────────
+//
+// 单进程单会话的老实现把「启动锁 / 状态 / stdin」各自做成一个全局单例，于是
+// 桌宠聊天、侧对话与主对话只能抢同一条管道（事件互相偷、history 互相污染）。
+// 现在按**槽位名**分成独立的 `AgentSlot`：每个槽一套锁 + 一套状态 + 一条 stdin，
+// 槽之间没有任何共享状态，可以并行跑各自的 agent.exe。
+//
+// 兼容性：所有老入口（`start` / `stop` / `running` / `send` / `poll`）就是
+// `"main"` 槽的薄封装，行为逐字节不变。
+
+pub const SLOT_MAIN: &str = "main";
+pub const SLOT_PET: &str = "pet";
+pub const SLOT_SIDE: &str = "side";
+
+/// 一个槽位的全部可变状态（锁粒度互不重叠：写管道时不握状态锁）。
+pub struct AgentSlot {
+    /// 槽位名（已归一化）。
+    pub name: String,
+    /// 启动/停止的互斥（P1-17 双启动竞态）：把「判活 + spawn + 落状态」整段串起来，
+    /// 否则两个线程同时看到「没在跑」就会各 spawn 一个，留下谁都不管的野进程。
+    start_lock: Mutex<()>,
+    /// stdin 的独占所有权。
+    input: Mutex<Option<ChildStdin>>,
+    state: Mutex<AgentState>,
+}
+
+impl AgentSlot {
+    fn new(name: &str) -> AgentSlot {
+        AgentSlot {
+            name: name.to_string(),
+            start_lock: Mutex::new(()),
+            input: Mutex::new(None),
+            state: Mutex::new(AgentState::new()),
+        }
     }
+
+    fn start_lock(&self) -> &Mutex<()> {
+        &self.start_lock
+    }
+
+    fn state(&self) -> &Mutex<AgentState> {
+        &self.state
+    }
+
+    /// 把 stdin 所有权交出去 / 关掉（`None` = 没有可写的管道）。
+    fn set_input(&self, stdin: Option<ChildStdin>) {
+        let mut guard = self.input.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = stdin;
+    }
+}
+
+/// 槽位名归一化：只认 `main` / `pet` / `side`，其余一律落到 `main`。
+///
+/// 为什么归一而不拒绝：C ABI 传进来的是 Dart 的 `Utf8`，乱码 / 空串不该变成
+/// 「agent 起不来」；落回 `main` 至少维持旧行为（同一条主对话）。
+pub fn normalize_slot(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        SLOT_PET => SLOT_PET,
+        SLOT_SIDE => SLOT_SIDE,
+        _ => SLOT_MAIN,
+    }
+}
+
+static SLOTS: OnceLock<Mutex<std::collections::HashMap<&'static str, &'static AgentSlot>>> =
+    OnceLock::new();
+
+fn slots() -> &'static Mutex<std::collections::HashMap<&'static str, &'static AgentSlot>> {
+    SLOTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 取槽位（首次访问时创建；`AgentSlot` 一经创建就不再移动）。
+pub fn slot(raw: &str) -> &'static AgentSlot {
+    let name = normalize_slot(raw);
+    let mut guard = slots().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(found) = guard.get(name) {
+        return found;
+    }
+    let created: &'static AgentSlot = Box::leak(Box::new(AgentSlot::new(name)));
+    guard.insert(name, created);
+    created
+}
+
+/// 入队一条事件；满了先丢**最旧的增量流事件**（`stream_event`），而不是盲丢队首。
+///
+/// 队首可能是 `control_request`（审批卡）/ `system/init`（会话元信息）/ `assistant`
+/// （完整消息）/ `result`（本轮结束、计费）—— 丢这些会让 UI 卡在「等审批」或
+/// 「等结束」的状态里；而 `stream_event` 只是逐字增量，正文另有 `assistant` 兜底。
+fn push_event(events: &mut VecDeque<String>, line: String, cap: usize) {
+    if events.len() >= cap {
+        match events.iter().position(|e| e.contains("\"stream_event\"")) {
+            Some(index) => {
+                events.remove(index);
+            }
+            None => {
+                events.pop_front();
+            }
+        }
+    }
+    events.push_back(line);
+}
+
+/// 代次匹配才入队（返回是否入队）。`gen` 是读线程创建时捕获的代次：
+/// start / stop 都会 +1，所以上一轮的读线程在这里立刻失效。
+fn enqueue_if_current(guard: &mut AgentState, gen: u64, line: &str) -> bool {
+    if guard.generation != gen {
+        return false;
+    }
+    push_event(&mut guard.events, line.to_string(), MAX_QUEUED_EVENTS);
+    true
 }
 
 /// 定位 `agent.exe`：环境变量（显式覆盖）→ 安装目录 / 资源目录 / 仓库开发产物里**最新**的那个。
@@ -141,16 +350,51 @@ pub fn find_agent_exe(root: &Path) -> Option<PathBuf> {
     best.map(|(_, picked)| picked)
 }
 
-/// 配置文件候选路径（按优先级）：`LUNAC_AI_CONFIG` → `<exe 根>/config/ai.json` →
+/// `LUNAC_AI_CONFIG` 只在「真正跑在宿主进程、且 root 就是 exe 根」时才可信。
+///
+/// 旧实现无条件认这个环境变量：`cargo test` 继承宿主 shell 环境，单测里
+/// `save_config(&temp_dir, …)` 会一路写到用户线上的 `D:\Lunac\config\ai.json`，
+/// 把真实凭据换成测试数据。因此：
+/// - `#[cfg(test)]` 下永远不认（单测只碰自己传进来的目录）；
+/// - 传入的 `root` 与 exe 目录不一致（显式目录 / 单测临时目录）时也不认。
+fn honor_ai_config_override(root: &Path) -> bool {
+    #[cfg(test)]
+    {
+        let _ = root;
+        false
+    }
+    #[cfg(not(test))]
+    {
+        paths_match(root, &crate::pet::exe_root())
+    }
+}
+
+/// 同一个目录的两种写法（`D:\a\b` / `d:\a\b\` / 相对路径）算相等。
+#[cfg(not(test))]
+fn paths_match(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// 配置文件候选路径（按优先级）：`LUNAC_AI_CONFIG` → `<root>/config/ai.json` →
 /// 逐级向上的 `config/ai.json`（开发时可直接把 v1 的配置放仓库根）。
+///
+/// 不满足 [`honor_ai_config_override`] 时只认 `<root>/config/ai.json`：显式传入的
+/// 目录（含单测临时目录）绝不回退到 exe 根 / 祖先目录里的线上配置。
 fn config_candidates(root: &Path) -> Vec<PathBuf> {
+    let primary = root.join("config").join("ai.json");
+    if !honor_ai_config_override(root) {
+        return vec![primary];
+    }
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(explicit) = std::env::var("LUNAC_AI_CONFIG") {
         if !explicit.trim().is_empty() {
             candidates.push(PathBuf::from(explicit.trim()));
         }
     }
-    candidates.push(root.join("config").join("ai.json"));
+    candidates.push(primary);
     let mut cursor = Some(root);
     for _ in 0..16 {
         let Some(dir) = cursor else {
@@ -165,11 +409,13 @@ fn config_candidates(root: &Path) -> Vec<PathBuf> {
     candidates
 }
 
-/// 保存时写到哪里：`LUNAC_AI_CONFIG`（显式覆盖）否则 `<exe 根>/config/ai.json`。
+/// 保存时写到哪里：宿主进程里 `LUNAC_AI_CONFIG`（显式覆盖）优先，否则 `<root>/config/ai.json`。
 fn write_config_path(root: &Path) -> PathBuf {
-    if let Ok(explicit) = std::env::var("LUNAC_AI_CONFIG") {
-        if !explicit.trim().is_empty() {
-            return PathBuf::from(explicit.trim());
+    if honor_ai_config_override(root) {
+        if let Ok(explicit) = std::env::var("LUNAC_AI_CONFIG") {
+            if !explicit.trim().is_empty() {
+                return PathBuf::from(explicit.trim());
+            }
         }
     }
     root.join("config").join("ai.json")
@@ -217,7 +463,36 @@ pub fn load_config(root: &Path) -> Result<(AiConfig, PathBuf), String> {
             agent_url: read("agent_url"),
             search_provider: read("search_provider"),
             search_key: read("search_key"),
+            thinking_effort: effort_field(&value),
+            saved_models: parse_saved_models(&value),
+            active_model_id: read("activeModelId"),
         };
+        if config.model.is_empty() {
+            config.model = "deepseek-flash".to_string();
+        }
+        // 多模型：`savedModels` 缺失（老配置）⇒ 用顶层字段合成一条。存在时由
+        // 选中的那条覆盖生效的 provider / url / key / model，空缺字段回落顶层。
+        if config.saved_models.is_empty() {
+            config.saved_models.push(config.synthesized_model());
+        }
+        let active = config.active_model().clone();
+        // 选中模型的有效字段覆盖顶层（顶层仍保留，供老宿主读取）。合成条目的字段
+        // 本就来自顶层，所以这条覆盖对老配置是无操作。
+        if !active.provider.is_empty() {
+            config.provider = active.provider.clone();
+        }
+        if !active.url.is_empty() {
+            config.url = active.url.clone();
+        }
+        if !active.key.is_empty() {
+            config.key = active.key.clone();
+        }
+        if !active.model.is_empty() {
+            config.model = active.model.clone();
+        }
+        if !active.thinking_effort.is_empty() {
+            config.thinking_effort = active.thinking_effort.clone();
+        }
         if config.model.is_empty() {
             config.model = "deepseek-flash".to_string();
         }
@@ -283,7 +558,46 @@ pub struct LaunchSpec {
     pub config_path: PathBuf,
     pub model: String,
     pub env: Vec<(&'static str, String)>,
+    /// 该 spec 属于哪个槽位（`main` / `pet` / `side`；CMD-046）。
+    pub slot: &'static str,
+    /// 该槽位的完整 CLI 参数（`start_slot` 直接照搬，测试据此断言只读闸）。
+    pub args: Vec<String>,
+    /// stdout 是否并行喂 VSCode SSE 桥（只有 `main` 槽为真）。
+    pub broadcast_vscode: bool,
 }
+
+/// 只读侧对话（`side` 槽）**必须裁掉**的工具：写盘 / 执行 / 出网 / 子代理 / 计划外副作用。
+///
+/// `--permission-mode plan` 是同一道闸的第一层，但 plan 档仍可能让某些工具进请求体；
+/// 名单是第二层，且它同时是「这份进程绝不可能改你的文件」的可测试证据。
+pub const SIDE_DISALLOWED: &[&str] = &[
+    "Write",
+    "Edit",
+    "NotebookEdit",
+    "ApplyPatch",
+    "Cmd",
+    "PowerShell",
+    "SandboxExec",
+    "ComputerUse",
+    "Screenshot",
+    "WebBrowser",
+    "RunScript",
+    "Agent",
+    "AskUserQuestion",
+    "CronCreate",
+    "CronDelete",
+    "CronList",
+    "TaskEnqueue",
+    "TaskCancel",
+    "TaskList",
+    "EnterWorktree",
+    "ExitWorktree",
+    "SetWorkspace",
+    "ImageAnnotate",
+    "ImageGen",
+    "SendUserFile",
+    "PetControl",
+];
 
 /// 记忆注入 A/B 开关的宿主侧读取：只在环境里有非空值时透传给 agent。
 ///
@@ -299,8 +613,48 @@ fn memory_mode_env() -> Option<String> {
     memory_mode_env_from(std::env::var("LUNAC_MEMORY_MODE").ok().as_deref())
 }
 
+/// 思考力度（CMD-078）：`off` / `low` / `medium` / `high`。
+///
+/// 优先用 `ai.json` 的 `thinkingEffort`（模型级，选中模型优先）；缺省时回到
+/// 旧的全局思考开关 `chat.json:thinking`：关 ⇒ `off`，开 ⇒ `medium`（= 旧行为
+/// 里 8192 的默认预算）。不认识的值也按旧开关走，绝不把「关」误读成「开」。
+pub fn thinking_effort_value(config: &AiConfig, prefs: &crate::chat_settings::ChatPrefs) -> String {
+    let configured = config.thinking_effort.trim().to_ascii_lowercase();
+    if matches!(configured.as_str(), "off" | "low" | "medium" | "high") {
+        return configured;
+    }
+    if prefs.thinking {
+        "medium".to_string()
+    } else {
+        "off".to_string()
+    }
+}
+
+/// 桌宠**当前模型目录**（CMD-035）：从 `<exe 根>\ModuleData\pet\lunac.pet.v1.json` 读
+/// `model`，取它的父目录。没有模型 / 文件缺失 / 坏 JSON ⇒ `None`（不设闸）。
+///
+/// 只读配置、不建目录、不写盘：agent 启动路径上不能因为桌宠没配过就多出副作用。
+fn pet_model_deny_dir(root: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(crate::pet::config_path(root)).ok()?;
+    let cfg: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let model = cfg.get("model")?.as_str()?.trim();
+    if model.is_empty() {
+        return None;
+    }
+    let dir = Path::new(model).parent()?;
+    let dir = dir.to_string_lossy().trim().to_string();
+    if dir.is_empty() {
+        None
+    } else {
+        Some(dir)
+    }
+}
+
 /// 组装 agent 子进程的工作目录与环境变量（启动失败的原因原样返回）。
-pub fn launch_spec(root: &Path) -> Result<LaunchSpec, String> {
+///
+/// 这是**所有槽位共用**的底座：凭据、工作区、技能目录、日志目录… 各槽位在
+/// [`launch_spec_for_slot`] 里再按需覆盖 / 摘除。参数（`args`）留空，由调用方填。
+fn base_spec(root: &Path) -> Result<LaunchSpec, String> {
     let exe = find_agent_exe(root)
         .ok_or_else(|| "找不到 agent.exe（先运行 scripts\\build-core.ps1 构建）".to_string())?;
     let (config, config_path) = load_config(root)?;
@@ -308,9 +662,8 @@ pub fn launch_spec(root: &Path) -> Result<LaunchSpec, String> {
 
     // 「更多设置」的持久化值（v1 的 localStorage 在 v2 落 `config/chat.json`）。
     let prefs = crate::chat_settings::load(root);
-    // 工作目录：用户选过工作区就用它（并启用工作区锁），否则用 `<exe 根>/temp/transStorage`
-    // （与 v1 `default_work_dir()` 一致）。`sandbox::prepare` 仍要跑一次 —— 沙箱预览窗
-    // 统计的是那块盘，两者互不影响。
+    // 工作目录：用户选过工作区就用它（并启用工作区锁），否则用
+    // `<exe 根>/workspace/workspace`（与 `sandbox::workdir` 同一真相源）。
     let _ = crate::sandbox::prepare(root)?;
     let (workdir, workspace_locked) = crate::chat_settings::resolve_workspace(root, &prefs);
 
@@ -325,9 +678,16 @@ pub fn launch_spec(root: &Path) -> Result<LaunchSpec, String> {
     env.push(("LUNAC_AGENT_TOKEN", config.key.clone()));
     env.push(("LUNAC_AGENT_MODEL", config.model.clone()));
     // 思考开关（v1 `set_thinking_mode`）：core-agent **只认 `off`**，其余值都算开。
+    // 保留给老 core-agent 的兼容变量；新 core-agent 优先读下面更细的力度档。
     env.push((
         "LUNAC_THINKING",
         if prefs.thinking { "on" } else { "off" }.to_string(),
+    ));
+    // CMD-078：思考力度（off / low / medium / high）。模型级 `thinkingEffort`
+    // 优先，缺省从旧的全局开关推出来（关 ⇒ off，开 ⇒ medium）。
+    env.push((
+        "LUNAC_THINKING_EFFORT",
+        thinking_effort_value(&config, &prefs),
     ));
     // 第二模型预审（§待办 3-28.14）：agent 启动时读一次；开关关 ⇒ 不产生任何请求。
     // 端点由 `LUNAC_SECOND_REVIEW_URL` / `LUNAC_LOCAL_MODEL_URL` 决定（agent 侧解析）。
@@ -349,7 +709,7 @@ pub fn launch_spec(root: &Path) -> Result<LaunchSpec, String> {
     ));
     env.push((
         "LUNAC_MEMORY_DIR",
-        root.join("ModuleData").join("memory").display().to_string(),
+        crate::paths::ai_memory_dir(root).display().to_string(),
     ));
     // 记忆注入 A/B（2026-11-21）：宿主若从环境继承了 `LUNAC_MEMORY_MODE` 就原样透传。
     // 不设置时 agent 默认 `full`（行为与改造前一致）；A/B 时设 `index` 再重启应用即可。
@@ -373,22 +733,47 @@ pub fn launch_spec(root: &Path) -> Result<LaunchSpec, String> {
     if !config.search_key.is_empty() {
         env.push(("LUNAC_SEARCH_KEY", config.search_key.clone()));
     }
-    // 目录类变量（与 v1 `agent_envs` 同路径口径；目录不存在时 agent 自己按空处理）。
-    let tasks = root.join("ModuleData").join("tasks");
-    let _ = std::fs::create_dir_all(&tasks);
+    // 目录类变量（CMD-047A：**显式注入**，agent 侧不再靠父目录反推）。
+    let tasks = crate::paths::ensure_dir(&crate::paths::ai_tasks_dir(root));
+    let extensions = crate::paths::ensure_dir(&crate::paths::ai_extensions_dir(root));
+    let plugins = crate::paths::ensure_dir(&crate::paths::plugins_dir(root));
+    let worktrees = crate::paths::ensure_dir(&crate::paths::worktrees_dir(root));
+    // 技能与自定义工具统一在 `extensions/local`；`LUNAC_SKILLS_DIR` 指向**完全相同的
+    // 路径**（100% 向后兼容：只重编 agent.exe 的老宿主也能按同一份口径读到）。
     env.push((
-        "LUNAC_SKILLS_DIR",
-        root.join("skills").display().to_string(),
+        "LUNAC_AI_EXTENSIONS_DIR",
+        extensions.display().to_string(),
+    ));
+    env.push(("LUNAC_SKILLS_DIR", extensions.display().to_string()));
+    // 插件安装目录同理：`LUNAC_MODULES_DIR` 与 `LUNAC_PLUGINS_DIR` 是同一个路径。
+    env.push(("LUNAC_PLUGINS_DIR", plugins.display().to_string()));
+    env.push(("LUNAC_MODULES_DIR", plugins.display().to_string()));
+    env.push(("LUNAC_ROOT_DIR", root.display().to_string()));
+    env.push((
+        "LUNAC_AI_CONFIG",
+        crate::paths::ai_config_path(root).display().to_string(),
     ));
     env.push((
-        "LUNAC_MODULES_DIR",
-        root.join("Modules").display().to_string(),
+        "LUNAC_SANDBOX_DIR",
+        crate::paths::sandbox_workspace_dir(root).display().to_string(),
+    ));
+    env.push(("LUNAC_WORKTREES_DIR", worktrees.display().to_string()));
+    env.push((
+        "LUNAC_CHECKPOINT_DIR",
+        crate::paths::ai_checkpoint_dir(root).display().to_string(),
     ));
     env.push(("LUNAC_CRON_DIR", tasks.display().to_string()));
     env.push(("LUNAC_TASKS_DIR", tasks.display().to_string()));
+    // 桌宠模型目录读禁（CMD-035 / 与 v1 `commands.rs` 同一口径）：把**当前**桌宠模型
+    // 目录作为 agent 的读禁目录注入，让 Read / Glob / Grep 拒读该目录。**只拦读、写不管**，
+    // 与工作区锁无关；空则不注入（= 不设闸）。⚠️ 策略级路径闸，**不是沙箱**：shell
+    // （Cmd / PowerShell）仍能读到、junction 也能绕过。**改后需重启 agent 才生效**。
+    if let Some(dir) = pet_model_deny_dir(root) {
+        env.push(("LUNAC_DENY_READ_DIRS", dir));
+    }
     env.push((
         "LUNAC_LOG_DIR",
-        root.join("temp").join("logs").display().to_string(),
+        crate::paths::logs_dir(root).display().to_string(),
     ));
 
     Ok(LaunchSpec {
@@ -398,16 +783,75 @@ pub fn launch_spec(root: &Path) -> Result<LaunchSpec, String> {
         config_path,
         model: config.model,
         env,
+        slot: SLOT_MAIN,
+        args: Vec::new(),
+        broadcast_vscode: true,
     })
 }
 
-/// 启动常驻 agent（幂等：已在运行直接返回 Ok）。
-pub fn start(root: &Path) -> Result<(), String> {
-    if running() {
-        return Ok(());
+/// 环境变量里取（已有同名键则覆盖，不重复追加）——槽位覆盖共用这一个出口。
+fn set_env(env: &mut Vec<(&'static str, String)>, key: &'static str, value: impl Into<String>) {
+    let value = value.into();
+    match env.iter_mut().find(|(name, _)| *name == key) {
+        Some(slot) => slot.1 = value,
+        None => env.push((key, value)),
     }
-    let spec = launch_spec(root)?;
+}
 
+fn drop_env(env: &mut Vec<(&'static str, String)>, key: &str) {
+    env.retain(|(name, _)| *name != key);
+}
+
+/// 必须**从继承环境里主动删掉**的变量（`cmd.env_remove`）。
+///
+/// 为什么 `drop_env` 不够：它只清 `spec.env` 这个待注入列表。宿主进程自己可能带着
+/// `LUNAC_MCP_FILE`（用户在终端里设过、或上一次运行的父进程导出的），子进程会
+/// **继承**它 —— 于是「桌宠 / 侧对话不连远端 MCP」这条隔离在真实机器上静默失效，
+/// 单测还全绿（测试里 `env` 是手搓的，压根没有继承这回事）。
+///
+/// 纯函数：只按槽位名给清单，不碰 `Command` / 进程环境，所以单测不需要 agent.exe。
+fn env_removals_for_slot(slot: &str) -> &'static [&'static str] {
+    match slot {
+        SLOT_PET | SLOT_SIDE => &["LUNAC_MCP_FILE"],
+        _ => &[],
+    }
+}
+
+/// 宿主 MCP 桥参数：`--mcp-server stdio:<本 exe>`（拿不到自身路径就不传 ——
+/// 少桥只少这些工具，对话本身不受影响）。
+fn mcp_server_args() -> Vec<String> {
+    match std::env::current_exe() {
+        Ok(host) => vec!["--mcp-server".to_string(), format!("stdio:{}", host.display())],
+        Err(_) => Vec::new(),
+    }
+}
+
+/// 某槽位的完整 CLI 参数。
+///
+/// `main`：完整能力（文件写入由双盒沙箱与审批卡约束，**不再**由遗留的
+/// `profile` 档位在 spawn 时一刀切）。
+/// `pet`：桌宠专用进程 —— 同样给完整能力（它要能读建模目录、写成长笔记），
+/// 因为它已经和 `main` 分进程了，不会互相抢事件。
+/// `side`：**严格只读** —— `--permission-mode plan` + 一份写/执行/出网/子代理全裁的
+/// `--disallowedTools`，且**没有** `--mcp-server`（桥工具会读记忆、写成长笔记）、
+/// **没有** `--permission-prompt-tool`（无人给它回审批，卡住就是死等）。
+fn args_for_slot(spec: &LaunchSpec) -> Vec<String> {
+    args_for_policy(
+        spec.slot,
+        &spec.prefs.tool_blacklist,
+        &spec.workdir.display().to_string(),
+        &mcp_server_args(),
+    )
+}
+
+/// 纯参数组装（不碰文件系统 / `current_exe`）：槽位策略的全部判据都在这里，
+/// 所以单测不需要 `agent.exe` 也能验「侧对话是不是真的只读」。
+fn args_for_policy(
+    slot: &str,
+    blacklist: &[String],
+    workdir: &str,
+    mcp_args: &[String],
+) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "--print".into(),
         "--verbose".into(),
@@ -416,42 +860,150 @@ pub fn start(root: &Path) -> Result<(), String> {
         "--output-format".into(),
         "stream-json".into(),
         "--include-partial-messages".into(),
-        "--permission-prompt-tool".into(),
-        "stdio".into(),
     ];
-    // 权限档（文件边界）与 v1 `cli_args_for_profile` 逐条一致：
-    //   safe → plan（只读）；project → acceptEdits + 工作目录；full → 跳过审批 + 工作目录。
-    match spec.prefs.profile.as_str() {
-        "safe" => {
-            args.push("--permission-mode".into());
-            args.push("plan".into());
+    if slot == SLOT_SIDE {
+        args.push("--permission-mode".into());
+        args.push("plan".into());
+        // variadic ⇒ 必须放最后：后面的任何非 `--` 值都会被当成工具名吞掉。
+        args.push("--disallowedTools".into());
+        args.extend(SIDE_DISALLOWED.iter().map(|name| (*name).to_string()));
+        // 侧对话连用户黑名单都不叠：名单越长越容易把只读工具误裁；它已经有全裁名单。
+        return args;
+    }
+    args.push("--permission-prompt-tool".into());
+    args.push("stdio".into());
+    // CMD-078：删除遗留 `profile`（只读 / 项目 / 本机）覆盖文件边界的逻辑。
+    // 文件边界统一由双盒沙箱 + 工作区锁 + 审批卡决定；这里只保留「允许改文件
+    // 的审批模式」并显式把工作区加进可写目录，与原来的 `project` 档一致。
+    args.push("--permission-mode".into());
+    args.push("acceptEdits".into());
+    args.push("--add-dir".into());
+    args.push(workdir.to_string());
+    if !blacklist.is_empty() {
+        args.push("--disallowedTools".into());
+        args.extend(blacklist.iter().cloned());
+    }
+    args.extend(mcp_args.iter().cloned());
+    args.push(".".into());
+    args
+}
+
+/// 按槽位组装完整的启动信息（环境 + 参数 + 桥广播开关）。
+///
+/// 隔离靠**显式注入**：`LUNAC_LOG_DIR` 指到 `cache/agent-<slot>/logs`，同时
+/// `LUNAC_WORKTREES_DIR` / `LUNAC_CHECKPOINT_DIR` 也逐槽显式给出 —— core-agent 不再
+/// 「从日志目录父目录往上猜」，每个槽的产物都落进自己的 `cache/agent-<slot>/` 子树。
+pub fn launch_spec_for_slot(root: &Path, raw_slot: &str) -> Result<LaunchSpec, String> {
+    let slot_name = normalize_slot(raw_slot);
+    let mut spec = base_spec(root)?;
+    apply_slot_env(&mut spec.env, root, slot_name);
+    spec.slot = slot_name;
+    spec.broadcast_vscode = slot_name == SLOT_MAIN;
+    spec.args = args_for_slot(&spec);
+    Ok(spec)
+}
+
+/// 槽位对**环境变量**的改写（纯函数：只动传进来的 `env`，不碰文件系统）。
+///
+/// 隔离靠显式注入：`LUNAC_LOG_DIR` 指到 `cache/agent-<slot>/logs`，worktree 根同步换成
+/// `<root>/cache/agent-<slot>/worktrees`（`LUNAC_WORKTREES_DIR`），所以每个槽的
+/// `tool-outputs/` / `images/` / 决策账本 / worktree 都留在自己的子树里。
+fn apply_slot_env(env: &mut Vec<(&'static str, String)>, root: &Path, slot: &str) {
+    match slot {
+        SLOT_MAIN => {
+            // 外部 MCP 服务器（BUG FIX）：`config/mcp.json` 与 `config/ai.json` 同目录，
+            // v2 之前没注入这个变量，于是「.mcp.json 里配好了却一个都连不上」。
+            let mcp = root.join("config").join("mcp.json");
+            set_env(env, "LUNAC_MCP_FILE", mcp.display().to_string());
+            // CMD-047B：main 槽的 agent 产物（`conclusions/` / `decisions/` /
+            // `tool-outputs/` / `review-last` / `images/`）也收进 `cache/agent-main/`，
+            // 与 pet / side 同一口径；宿主自身的日志仍留在 `cache/logs/`。
+            set_env(
+                env,
+                "LUNAC_LOG_DIR",
+                crate::paths::agent_slot_logs_dir(root, "main").display().to_string(),
+            );
         }
-        "full" => {
-            args.push("--dangerously-skip-permissions".into());
-            args.push("--add-dir".into());
-            args.push(spec.workdir.display().to_string());
+        SLOT_PET => {
+            // 桌宠专用进程：日志 / 落盘 / 决策全部搬进 `cache/agent-pet`，
+            // 关掉预审、PTC、技能记忆（这三样只为「改代码」服务，桌宠用不上，
+            // 开着只会多花 token）。MCP 桥保留 —— `PetControl` / `PetGrowth` /
+            // `Remember` 都走宿主那条 stdio 桥。
+            let slot_cache = crate::paths::agent_slot_cache_dir(root, "pet");
+            set_env(
+                env,
+                "LUNAC_LOG_DIR",
+                crate::paths::agent_slot_logs_dir(root, "pet").display().to_string(),
+            );
+            set_env(
+                env,
+                "LUNAC_WORKTREES_DIR",
+                slot_cache.join("worktrees").display().to_string(),
+            );
+            set_env(
+                env,
+                "LUNAC_CHECKPOINT_DIR",
+                slot_cache.join("sessions").display().to_string(),
+            );
+            set_env(env, "LUNAC_SECOND_REVIEW", "off");
+            set_env(env, "LUNAC_PTC", "off");
+            set_env(env, "LUNAC_SKILL_MEMORY", "off");
+            // 远端 MCP 一律不连：桌宠人格用不到，连上反而多一条凭据面。
+            drop_env(env, "LUNAC_MCP_FILE");
         }
         _ => {
-            args.push("--permission-mode".into());
-            args.push("acceptEdits".into());
-            args.push("--add-dir".into());
-            args.push(spec.workdir.display().to_string());
+            // 侧对话：严格只读。日志 / 落盘 / 账本 / worktree 全搬进 `cache/agent-side`，
+            // 记忆与本地判定一律关掉 —— 它只做「回答这个问题」，不留下任何痕迹。
+            let slot_cache = crate::paths::agent_slot_cache_dir(root, "side");
+            set_env(
+                env,
+                "LUNAC_LOG_DIR",
+                crate::paths::agent_slot_logs_dir(root, "side").display().to_string(),
+            );
+            set_env(
+                env,
+                "LUNAC_WORKTREES_DIR",
+                slot_cache.join("worktrees").display().to_string(),
+            );
+            set_env(
+                env,
+                "LUNAC_CHECKPOINT_DIR",
+                slot_cache.join("sessions").display().to_string(),
+            );
+            set_env(env, "LUNAC_MEMORY", "off");
+            set_env(env, "LUNAC_PTC", "off");
+            set_env(env, "LUNAC_SECOND_REVIEW", "off");
+            set_env(env, "LUNAC_SKILL_MEMORY", "off");
+            set_env(env, "LUNAC_LOCAL_DECIDE", "off");
+            drop_env(env, "LUNAC_MCP_FILE");
         }
     }
-    if !spec.prefs.tool_blacklist.is_empty() {
-        args.push("--disallowedTools".into());
-        args.extend(spec.prefs.tool_blacklist.iter().cloned());
+}
+
+/// `main` 槽的启动信息（老入口；`cron.rs` / `task_queue.rs` 用它拉同一套环境）。
+pub fn launch_spec(root: &Path) -> Result<LaunchSpec, String> {
+    launch_spec_for_slot(root, SLOT_MAIN)
+}
+
+/// 启动常驻 agent（`main` 槽；幂等：已在运行直接返回 Ok）。
+pub fn start(root: &Path) -> Result<(), String> {
+    start_slot(root, SLOT_MAIN)
+}
+
+/// 启动某个槽位的常驻 agent（幂等）。
+pub fn start_slot(root: &Path, raw_slot: &str) -> Result<(), String> {
+    let slot = slot(raw_slot);
+    // 整段串行化（P1-17）：判活、spawn、落状态之间不能让第二个调用挤进来。
+    let _start_guard = slot
+        .start_lock()
+        .lock()
+        .map_err(|_| "agent 启动锁损坏".to_string())?;
+    clean_dead_slot(slot);
+    if slot_running(slot) {
+        return Ok(());
     }
-    // 宿主 MCP 桥：agent 以 `<本 exe> --mcp-server` 拉起宿主进程，长期记忆 / 往期会话 /
-    // 桌宠成长笔记等桥工具都走这条 stdio 通道（v1 `mcp_server.rs` 同协议）。
-    //
-    // 主程序自己就是 MCP 服务端（`main.dart` 在 Flutter 初始化**之前**早退进这条分支）。
-    // 拿不到 current_exe 就不传 —— 少桥只少这些工具，对话本身不受影响。
-    if let Ok(host) = std::env::current_exe() {
-        args.push("--mcp-server".into());
-        args.push(format!("stdio:{}", host.display()));
-    }
-    args.push(".".into());
+    let spec = launch_spec_for_slot(root, slot.name.as_str())?;
+    let args = spec.args.clone();
 
     let mut cmd = Command::new(&spec.exe);
     cmd.args(&args)
@@ -467,6 +1019,11 @@ pub fn start(root: &Path) -> Result<(), String> {
     }
     for (key, value) in &spec.env {
         cmd.env(key, value);
+    }
+    // 继承环境里必须删掉的变量（见 `env_removals_for_slot`）：`spec.env` 只描述
+    // 「注入什么」，描述不了「不许带进什么」。
+    for key in env_removals_for_slot(slot.name.as_str()) {
+        cmd.env_remove(key);
     }
 
     eprintln!(
@@ -486,9 +1043,10 @@ pub fn start(root: &Path) -> Result<(), String> {
 
     let mut child = cmd.spawn().map_err(|e| {
         // release 没有控制台 ⇒ 这条必须落盘，否则「点了没反应」永远查不到原因。
-        crate::log::error(format!("agent.exe 启动失败：{e}"));
+        crate::log::error(format!("agent.exe 启动失败（{}）：{e}", spec.slot));
         format!("启动 agent.exe 失败: {e}")
     })?;
+    let process_job = crate::child_job::scoped(&child);
     let stdin = child
         .stdin
         .take()
@@ -500,6 +1058,25 @@ pub fn start(root: &Path) -> Result<(), String> {
     let stderr = child.stderr.take();
 
     // stdout：逐行入队（只收 JSON 行；错误 / 调试输出走 stderr）。
+    //
+    // 顺序是**先落状态（拿锁 + 换代次 + 清队列）再起读线程**：反过来的话，agent.exe
+    // 开局就吐的事件会赶在 `events.clear()` 之前进队、随后被清掉；而上一轮刚停掉的
+    // 读线程也可能在这时把最后一行塞进新会话。
+    let mut guard = slot
+        .state()
+        .lock()
+        .map_err(|_| "agent 状态锁损坏".to_string())?;
+    guard.generation = guard.generation.wrapping_add(1);
+    let gen = guard.generation;
+    // 上一轮残留的事件不能带进新会话。
+    guard.events.clear();
+    guard.child = Some(child);
+    guard.job = process_job;
+    drop(guard);
+    // stdin 走自己的锁：状态锁已经放了，写管道时不会再挡住轮询。
+    slot.set_input(Some(stdin));
+
+    let broadcast = spec.broadcast_vscode;
     std::thread::spawn(move || {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
@@ -507,15 +1084,20 @@ pub fn start(root: &Path) -> Result<(), String> {
             if !trimmed.starts_with('{') {
                 continue;
             }
-            if let Ok(mut guard) = state().lock() {
-                if guard.events.len() >= MAX_QUEUED_EVENTS {
-                    guard.events.pop_front();
-                }
-                guard.events.push_back(trimmed.to_string());
+            let current = match slot.state().lock() {
+                Ok(mut guard) => enqueue_if_current(&mut guard, gen, trimmed),
+                Err(_) => false,
+            };
+            if !current {
+                // 代次变了（已经 stop 或换了新会话）：别再往队列里写。
+                break;
             }
             // VSCode 扩展的 SSE 桥（v1 `cli_bridge::broadcast_output` 的等价物）：
             // 与 Dart 的 `lunac_agent_poll` 队列**并行**，两边互不抢占。
-            crate::vscode_bridge::broadcast(trimmed);
+            // 只有 `main` 槽广播 —— 桌宠 / 侧对话的事件不该出现在编辑器里。
+            if broadcast {
+                crate::vscode_bridge::broadcast(trimmed);
+            }
         }
     });
     // stderr：只进宿主日志，不进协议。
@@ -529,46 +1111,142 @@ pub fn start(root: &Path) -> Result<(), String> {
         });
     }
 
-    let mut guard = state()
-        .lock()
-        .map_err(|_| "agent 状态锁损坏".to_string())?;
-    // 上一轮残留的事件不能带进新会话。
-    guard.events.clear();
-    guard.child = Some(child);
-    guard.stdin = Some(stdin);
     Ok(())
 }
 
-/// 往 agent 的 stdin 写一条 JSON（自动补换行并 flush）。
+/// 往 agent 的 stdin 写一条 JSON（`main` 槽；自动补换行并 flush）。
 pub fn send(line: &str) -> Result<(), String> {
-    let mut guard = state().lock().map_err(|_| "agent 状态锁损坏".to_string())?;
-    let Some(stdin) = guard.stdin.as_mut() else {
+    send_slot(SLOT_MAIN, line)
+}
+
+/// 往某个槽位的 stdin 写一条 JSON（自动补换行并 flush）。
+///
+/// **阻塞只发生在写管道上**（P1-17）：这里拿的是该槽 stdin 自己的锁，状态锁一次都没碰。
+/// 管道写满时本次调用会等，但轮询（`poll_slot`）、读线程入队、`running_slot` 全都不受影响。
+pub fn send_slot(raw_slot: &str, line: &str) -> Result<(), String> {
+    let slot = slot(raw_slot);
+    let mut guard = slot.input.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(stdin) = guard.as_mut() else {
         return Err("agent 未启动".to_string());
     };
     if let Err(e) = writeln!(stdin, "{}", line.trim_end()).and_then(|_| stdin.flush()) {
-        guard.stdin = None;
+        // 管道断了：所有权就地释放（`ChildStdin` 的 Drop 会关句柄）。
+        *guard = None;
         return Err(format!("写入 agent 失败: {e}"));
     }
     Ok(())
 }
 
-/// 取走队首一条事件（没有则 None）。Dart 侧轮询用。
+/// 取走 `main` 槽队首一条事件（没有则 None）。Dart 侧轮询用。
 pub fn poll() -> Option<String> {
-    state().lock().ok()?.events.pop_front()
+    poll_slot(SLOT_MAIN)
 }
 
-/// 停掉 agent（退出应用 / 重启对话时调用）。
+/// 取走某个槽位队首一条事件（没有则 None）。
+pub fn poll_slot(raw_slot: &str) -> Option<String> {
+    slot(raw_slot).state().lock().ok()?.events.pop_front()
+}
+
+/// 停掉 `main` 槽的 agent（退出应用 / 重启对话时调用）。
 pub fn stop() {
-    let Ok(mut guard) = state().lock() else {
-        return;
+    stop_slot(SLOT_MAIN);
+}
+
+/// 停掉某个槽位的 agent。
+///
+/// **不在锁里 `wait()`**（P1-17）：`child.wait()` 要等子进程真的退出（它是被
+/// kill 的，但回收仍要走内核），期间拿着状态锁会让整个应用的轮询一起卡住。
+/// 现在锁里只做「换代次 + 把 child 与 job 取出来」，`wait()` 在锁外。
+pub fn stop_slot(raw_slot: &str) {
+    let slot = slot(raw_slot);
+    let (mut child, had_scoped_job) = {
+        let Ok(mut guard) = slot.state().lock() else {
+            return;
+        };
+        // 先换代次：正在退出的 stdout 读线程一旦发现代次不符就自行停手，不会把尾巴
+        // 事件写进下一次会话。
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.events.clear();
+        // Drop the kill-on-close job before waiting for the agent. This terminates
+        // helpers too and prevents them from keeping the agent's output pipes open.
+        let had_scoped_job = guard.job.take().is_some();
+        (guard.child.take(), had_scoped_job)
     };
-    guard.stdin = None;
-    if let Some(mut child) = guard.child.take() {
-        crate::log::info(format!("agent stop pid={}", child.id()));
-        let _ = child.kill();
+    // stdin 可能正被 `send` 握着；那把锁会先等这次写结束（最多一次管道写的时长）。
+    slot.set_input(None);
+    if let Some(mut child) = child.take() {
+        crate::log::info(format!("agent stop slot={} pid={}", slot.name, child.id()));
+        if !had_scoped_job {
+            // Scoped job creation/assignment can fail in nested-job environments.
+            let _ = child.kill();
+        }
         let _ = child.wait();
     }
-    guard.events.clear();
+}
+
+/// 停掉**所有**槽位（应用退出时调用）：`main` / `pet` / `side` 一个都不留。
+///
+/// 为什么要这个出口：三个槽各有一个子进程，任何一个漏掉都会在退出后留下
+/// 孤儿 agent.exe（还握着 config 目录）。Dart 侧 `stopAllAgents()` 调它。
+pub fn stop_all_slots() {
+    for name in [SLOT_MAIN, SLOT_PET, SLOT_SIDE] {
+        stop_slot(name);
+    }
+}
+
+/// agent 是否在跑（`main` 槽）。
+pub fn running() -> bool {
+    slot_running(slot(SLOT_MAIN))
+}
+
+/// 某个槽位是否在跑（已退出 / 未启动都算 false；顺手回收僵尸进程）。
+pub fn running_slot(raw_slot: &str) -> bool {
+    slot_running(slot(raw_slot))
+}
+
+fn slot_running(slot: &AgentSlot) -> bool {
+    let Ok(mut guard) = slot.state().lock() else {
+        return false;
+    };
+    match guard.child.as_mut() {
+        Some(child) => match child.try_wait() {
+            Ok(None) => true,
+            _ => {
+                guard.child = None;
+                // The agent may have exited while a helper still holds one of
+                // its inherited pipe handles; closing the scoped job kills that
+                // process tree as well.
+                guard.job = None;
+                drop(guard);
+                slot.set_input(None);
+                false
+            }
+        },
+        None => false,
+    }
+}
+
+/// 收掉「已经自己退出、但我们还留着记录」的会话（启动前清理）。
+fn clean_dead_slot(slot: &AgentSlot) {
+    let alive = {
+        let Ok(mut guard) = slot.state().lock() else {
+            return;
+        };
+        match guard.child.as_mut() {
+            Some(child) => match child.try_wait() {
+                Ok(None) => true,
+                _ => {
+                    guard.child = None;
+                    guard.job = None;
+                    false
+                }
+            },
+            None => false,
+        }
+    };
+    if !alive {
+        slot.set_input(None);
+    }
 }
 
 #[cfg(test)]
@@ -630,6 +1308,100 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// CMD-078：多模型存储 —— `savedModels` + `activeModelId` 生效，同时顶层字段
+    /// 保留（向后兼容）；缺失 `savedModels` 时用顶层字段合成一条。
+    #[test]
+    fn saved_models_are_backward_compatible_and_active_model_wins() {
+        let dir = temp_dir("models");
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        let path = dir.join("config").join("ai.json");
+
+        // 老配置：没有 savedModels ⇒ 合成一条，字段照旧。
+        std::fs::write(
+            &path,
+            r#"{"provider":"deepseek","url":"https://a.test/v1","key":"sk-a","model":"m-a","thinkingEffort":"low"}"#,
+        )
+        .unwrap();
+        let (config, _) = load_config(&dir).expect("legacy config must load");
+        assert_eq!(config.saved_models.len(), 1);
+        assert_eq!(config.active_model().id, "default");
+        assert_eq!(config.model, "m-a");
+        assert_eq!(config.thinking_effort, "low");
+
+        // 新配置：选中第二条；顶层字段仍是旧值但生效值来自 activeModel。
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "provider": "deepseek",
+                "url": "https://a.test/v1",
+                "key": "sk-a",
+                "model": "m-a",
+                "activeModelId": "two",
+                "savedModels": [
+                    { "id": "one", "name": "One", "provider": "deepseek", "url": "https://a.test/v1", "key": "sk-a", "model": "m-a", "thinkingEffort": "off", "vision": false },
+                    { "id": "two", "name": "Two", "provider": "openai", "url": "https://b.test/v1", "key": "sk-b", "model": "m-b", "thinkingEffort": "high", "vision": true }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (config, _) = load_config(&dir).expect("multi-model config must load");
+        assert_eq!(config.saved_models.len(), 2);
+        assert_eq!(config.active_model_id, "two");
+        assert_eq!(config.provider, "openai");
+        assert_eq!(config.model, "m-b");
+        assert_eq!(config.key, "sk-b");
+        assert_eq!(config.endpoint(), "https://b.test/anthropic");
+        assert_eq!(config.thinking_effort, "high");
+        assert!(config.saved_models[1].vision);
+
+        // 未知 activeModelId ⇒ 回落第一条（不启动一个没有凭据的 agent）。
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "provider": "deepseek",
+                "url": "https://a.test/v1",
+                "key": "sk-a",
+                "model": "m-a",
+                "activeModelId": "missing",
+                "savedModels": [
+                    { "id": "one", "provider": "deepseek", "url": "https://a.test/v1", "key": "sk-a", "model": "m-a" }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (config, _) = load_config(&dir).expect("fallback config must load");
+        assert_eq!(config.model, "m-a");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CMD-078：思考力度优先取模型配置，缺省从旧 `thinking` 开关推出来。
+    #[test]
+    fn thinking_effort_falls_back_to_legacy_thinking_switch() {
+        let mut prefs = crate::chat_settings::ChatPrefs::default();
+        let mut config = AiConfig::default();
+        assert_eq!(thinking_effort_value(&config, &prefs), "medium");
+
+        prefs.thinking = false;
+        assert_eq!(thinking_effort_value(&config, &prefs), "off");
+
+        prefs.thinking = true;
+        for effort in ["off", "low", "medium", "high", " HIGH "] {
+            config.thinking_effort = effort.to_string();
+            assert_eq!(
+                thinking_effort_value(&config, &prefs),
+                effort.trim().to_ascii_lowercase()
+            );
+        }
+
+        // 坏值 / 空值回落旧开关，不把「关」误读成「开」。
+        config.thinking_effort = "extreme".to_string();
+        assert_eq!(thinking_effort_value(&config, &prefs), "medium");
+        prefs.thinking = false;
+        assert_eq!(thinking_effort_value(&config, &prefs), "off");
+    }
+
     #[test]
     fn saved_config_merges_and_preserves_unknown_fields() {
         let dir = temp_dir("save");
@@ -667,6 +1439,33 @@ mod tests {
         // 非对象输入被拒绝，不写坏文件。
         assert!(save_config(&dir, &serde_json::json!([1, 2])).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `cargo test` 绝不许碰线上 `config/ai.json`：即使环境里设了 `LUNAC_AI_CONFIG`，
+    /// 显式传入的临时目录也必须只写 `<temp_dir>/config/ai.json`。
+    #[test]
+    fn save_config_ignores_env_override_for_explicit_root() {
+        let dir = temp_dir("isolation");
+        let outside = temp_dir("isolation-live");
+        let live = outside.join("live-ai.json");
+        // 模拟宿主编译期 / 宿主 shell 里带进来的覆盖路径（就是用户线上那份）。
+        std::env::set_var("LUNAC_AI_CONFIG", &live);
+        let saved = save_config(
+            &dir,
+            &serde_json::json!({"provider": "deepseek", "url": "https://api.deepseek.com", "key": "sk-test"}),
+        );
+        std::env::remove_var("LUNAC_AI_CONFIG");
+        saved.expect("save must succeed");
+        assert!(
+            dir.join("config").join("ai.json").is_file(),
+            "必须写进显式传入的 root"
+        );
+        assert!(!live.exists(), "不得写到 LUNAC_AI_CONFIG 指的那份线上配置");
+        let (config, path) = load_config(&dir).expect("saved config must load");
+        assert_eq!(config.key, "sk-test");
+        assert_eq!(path, dir.join("config").join("ai.json"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     /// 取「最新」的那份：安装目录里的旧副本 / target/release 的旧产物都不许顶掉新构建。
@@ -710,7 +1509,343 @@ mod tests {
         assert_eq!(memory_mode_env_from(Some("full")), Some("full".to_string()));
     }
 
-    /// 实跑：需要 `core-agent/target/{release,debug}/agent.exe`。
+    /// 队列满时先丢最旧的增量流事件：审批卡 / init / assistant / result 不许被挤掉。
+    #[test]
+    fn push_event_evicts_stream_delta_before_critical_events() {
+        let cap = 3;
+        let mut events: VecDeque<String> = VecDeque::new();
+        push_event(&mut events, r#"{"type":"stream_event","index":0}"#.to_string(), cap);
+        push_event(&mut events, r#"{"type":"system","subtype":"init"}"#.to_string(), cap);
+        push_event(
+            &mut events,
+            r#"{"type":"control_request","request_id":"r1"}"#.to_string(),
+            cap,
+        );
+        assert_eq!(events.len(), cap);
+
+        // 第 4 条进来时队首是增量流 ⇒ 踢它，控制请求留在队里。
+        push_event(&mut events, r#"{"type":"assistant"}"#.to_string(), cap);
+        assert_eq!(events.len(), cap);
+        assert!(
+            !events.iter().any(|e| e.contains("\"stream_event\"")),
+            "增量流应最先被淘汰: {events:?}"
+        );
+        assert!(events.iter().any(|e| e.contains("control_request")));
+        assert!(events.iter().any(|e| e.contains("\"init\"")));
+        assert!(events.iter().any(|e| e.contains("\"assistant\"")));
+
+        // 队列里已经没有增量流 ⇒ 退化为丢队首，长度仍被 cap 卡住。
+        push_event(&mut events, r#"{"type":"result"}"#.to_string(), cap);
+        assert_eq!(events.len(), cap);
+        assert!(events.iter().any(|e| e.contains("\"assistant\"")));
+        assert!(events.iter().any(|e| e.contains("\"result\"")));
+
+        // 新来的增量流先占位、随后自己先被踢，result 依然在。
+        push_event(&mut events, r#"{"type":"stream_event","index":1}"#.to_string(), cap);
+        push_event(&mut events, r#"{"type":"user"}"#.to_string(), cap);
+        assert!(!events.iter().any(|e| e.contains("\"stream_event\"")));
+        assert!(events.iter().any(|e| e.contains("\"result\"")));
+        assert_eq!(events.len(), cap);
+    }
+
+    /// 代次守卫：上一轮残留的读线程不许把事件塞进新会话队列。
+    #[test]
+    fn generation_guards_against_stale_event_enqueue() {
+        let mut state = AgentState {
+            child: None,
+            job: None,
+            events: VecDeque::new(),
+            generation: 7,
+        };
+        // 当前会话自己的读线程：入队成功。
+        assert!(enqueue_if_current(
+            &mut state,
+            7,
+            r#"{"type":"system","subtype":"init"}"#
+        ));
+        assert_eq!(state.events.len(), 1);
+        // 上一轮遗留的线程（gen=6）：被拒，队列原样不动。
+        assert!(!enqueue_if_current(&mut state, 6, r#"{"type":"result"}"#));
+        assert_eq!(state.events.len(), 1);
+        assert!(state.events[0].contains("\"init\""));
+
+        // stop() 换代次之后，连「自己的」线程也立刻停手。
+        state.generation = state.generation.wrapping_add(1);
+        assert!(!enqueue_if_current(
+            &mut state,
+            7,
+            r#"{"type":"assistant"}"#
+        ));
+        assert_eq!(state.events.len(), 1);
+
+        // 代次用 wrapping 递增：u64 回绕不会 panic。
+        state.generation = u64::MAX;
+        state.generation = state.generation.wrapping_add(1);
+        assert_eq!(state.generation, 0);
+        assert!(enqueue_if_current(&mut state, 0, r#"{"type":"user"}"#));
+    }
+
+    /// 桌宠模型目录读禁（CMD-035）：读 `ModuleData/pet/lunac.pet.v1.json` 的 `model`，
+    /// 取父目录。没有模型 / 没有配置文件 / 坏 JSON ⇒ 不设闸（`None`）。
+    #[test]
+    fn pet_model_deny_dir_uses_model_parent_and_tolerates_missing() {
+        let root = temp_dir("deny-read");
+        let cfg_path = crate::pet::config_path(&root);
+
+        // 没配过桌宠 ⇒ 不设闸。
+        assert_eq!(pet_model_deny_dir(&root), None);
+
+        // 模型路径的父目录就是读禁目录（不校验文件是否真的存在：配置口径与 v1 一致）。
+        let model = root.join("Models").join("hiyori").join("hiyori.model3.json");
+        std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cfg_path,
+            serde_json::json!({ "model": model.display().to_string() }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            pet_model_deny_dir(&root),
+            Some(
+                root.join("Models")
+                    .join("hiyori")
+                    .display()
+                    .to_string()
+            )
+        );
+
+        // 空 model ⇒ 不设闸；坏 JSON ⇒ 不设闸（不 panic）。
+        std::fs::write(&cfg_path, r#"{"model":"  "}"#).unwrap();
+        assert_eq!(pet_model_deny_dir(&root), None);
+        std::fs::write(&cfg_path, "{{{").unwrap();
+        assert_eq!(pet_model_deny_dir(&root), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 槽位名归一化：只认 main / pet / side，其余（含空串 / 乱码）落到 main。
+    #[test]
+    fn slot_names_normalize_to_the_three_known_slots() {
+        assert_eq!(normalize_slot("main"), SLOT_MAIN);
+        assert_eq!(normalize_slot(" pet "), SLOT_PET);
+        assert_eq!(normalize_slot("SIDE"), SLOT_SIDE);
+        assert_eq!(normalize_slot(""), SLOT_MAIN);
+        assert_eq!(normalize_slot("worker-2"), SLOT_MAIN);
+        // 同一槽位名拿到的是同一个实例（不是每次新开一套状态）。
+        assert!(std::ptr::eq(slot("pet"), slot(" PET ")));
+        assert!(!std::ptr::eq(slot("pet"), slot("side")));
+    }
+
+    fn env_of<'a>(env: &'a [(&'static str, String)], key: &str) -> Option<&'a str> {
+        env.iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// 三个槽位的启动策略：`main` 注入 MCP 文件、`pet` 隔离落盘、`side` 严格只读。
+    #[test]
+    fn launch_spec_for_slot_is_main_pet_and_side_specific() {
+        let dir = temp_dir("slots");
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        std::fs::write(
+            dir.join("config").join("ai.json"),
+            r#"{"provider":"deepseek","url":"https://api.deepseek.com/v1","key":"sk-test","model":"m"}"#,
+        )
+        .unwrap();
+
+        // 槽位策略是**纯函数**（不需要 agent.exe 也在）：这里直接验策略本身，
+        // 再单独验 `launch_spec_for_slot` 把它接好了。`base_spec` 要 agent.exe，
+        // 测试机器上不一定有，所以策略断言不能经过它。
+        let mcp_args = vec![
+            "--mcp-server".to_string(),
+            "stdio:C:/x/lunac.exe".to_string(),
+        ];
+
+        // ── main：完整能力 + LUNAC_MCP_FILE 注入（BUG FIX）。
+        let mut main_env: Vec<(&'static str, String)> = vec![
+            ("LUNAC_LOG_DIR", "L".to_string()),
+            ("LUNAC_MCP_FILE", "stale".to_string()),
+        ];
+        apply_slot_env(&mut main_env, &dir, SLOT_MAIN);
+        assert_eq!(
+            env_of(&main_env, "LUNAC_MCP_FILE"),
+            Some(
+                dir.join("config")
+                    .join("mcp.json")
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
+        );
+        // `set_env` 是覆盖不是追加：同一个键出现两次，最后一个胜出、前面的是未定义行为。
+        assert_eq!(
+            main_env
+                .iter()
+                .filter(|(name, _)| *name == "LUNAC_MCP_FILE")
+                .count(),
+            1,
+            "MCP 文件变量只能有一条"
+        );
+        // CMD-047B：main 槽的 agent 产物也收进 `cache/agent-main/`。
+        assert_eq!(
+            env_of(&main_env, "LUNAC_LOG_DIR"),
+            Some(
+                dir.join("cache")
+                    .join("agent-main")
+                    .join("logs")
+                    .display()
+                    .to_string()
+                    .as_str()
+            ),
+            "main 槽的日志 / 落盘输出要搬进 cache/agent-main"
+        );
+        let main_args = args_for_policy(SLOT_MAIN, &[], "W", &mcp_args);
+        assert!(main_args.contains(&"--mcp-server".to_string()));
+        assert!(main_args.contains(&"--permission-prompt-tool".to_string()));
+        assert!(!main_args.contains(&"--disallowedTools".to_string()));
+        assert_eq!(main_args.last().map(String::as_str), Some("."));
+        assert!(main_args.windows(2).any(|w| w == ["--add-dir", "W"]));
+        // CMD-078：遗留 profile 档不再决定权限模式；主槽固定 acceptEdits。
+        assert!(
+            main_args
+                .windows(2)
+                .any(|w| w == ["--permission-mode", "acceptEdits"]),
+            "主槽必须固定 acceptEdits（文件边界交给双盒沙箱）"
+        );
+        assert!(!main_args.contains(&"--dangerously-skip-permissions".to_string()));
+
+        // ── pet：独立进程 + 落盘隔离 + 桥保留、远端 MCP 断开。
+        let mut pet_env: Vec<(&'static str, String)> = vec![
+            ("LUNAC_MCP_FILE", "stale".to_string()),
+            ("LUNAC_SECOND_REVIEW", "on".to_string()),
+        ];
+        apply_slot_env(&mut pet_env, &dir, SLOT_PET);
+        assert_eq!(
+            env_of(&pet_env, "LUNAC_LOG_DIR"),
+            Some(
+                dir.join("cache")
+                    .join("agent-pet")
+                    .join("logs")
+                    .display()
+                    .to_string()
+                    .as_str()
+            ),
+            "桌宠的日志 / 落盘输出必须搬进 cache/agent-pet"
+        );
+        assert_eq!(env_of(&pet_env, "LUNAC_SECOND_REVIEW"), Some("off"));
+        assert_eq!(env_of(&pet_env, "LUNAC_PTC"), Some("off"));
+        assert_eq!(env_of(&pet_env, "LUNAC_SKILL_MEMORY"), Some("off"));
+        assert_eq!(env_of(&pet_env, "LUNAC_MCP_FILE"), None, "远端 MCP 不连");
+        let pet_args = args_for_policy(SLOT_PET, &[], "W", &mcp_args);
+        assert!(pet_args.contains(&"--mcp-server".to_string()), "宿主桥保留");
+
+        // ── side：严格只读。
+        let mut side_env: Vec<(&'static str, String)> = vec![
+            ("LUNAC_MCP_FILE", "stale".to_string()),
+            ("LUNAC_MEMORY", "on".to_string()),
+        ];
+        apply_slot_env(&mut side_env, &dir, SLOT_SIDE);
+        assert_eq!(
+            env_of(&side_env, "LUNAC_LOG_DIR"),
+            Some(
+                dir.join("cache")
+                    .join("agent-side")
+                    .join("logs")
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
+        );
+        for key in [
+            "LUNAC_MEMORY",
+            "LUNAC_PTC",
+            "LUNAC_SECOND_REVIEW",
+            "LUNAC_SKILL_MEMORY",
+            "LUNAC_LOCAL_DECIDE",
+        ] {
+            assert_eq!(env_of(&side_env, key), Some("off"), "{key} 必须关掉");
+        }
+        assert_eq!(env_of(&side_env, "LUNAC_MCP_FILE"), None, "侧对话不连远端 MCP");
+
+        // 只读闸：plan 档 + 一份写 / 执行 / 出网 / 子代理全裁的名单。
+        // 侧对话**不许**被用户的权限档放大成可写。
+        let side_args = args_for_policy(SLOT_SIDE, &[], "W", &mcp_args);
+        let mode = side_args
+            .iter()
+            .position(|a| a == "--permission-mode")
+            .expect("side must pin a permission mode");
+        assert_eq!(side_args[mode + 1], "plan", "侧对话只能是 plan 只读档");
+        assert!(!side_args.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(!side_args.contains(&"--mcp-server".to_string()));
+        assert!(!side_args.contains(&"--permission-prompt-tool".to_string()));
+        assert!(!side_args.contains(&"--checkpoint".to_string()));
+        // `--disallowedTools` 是 variadic ⇒ 必须是最后一个 flag，否则会把后面的值吞成工具名。
+        let cut = side_args
+            .iter()
+            .position(|a| a == "--disallowedTools")
+            .expect("side must disallow tools");
+        let disallowed = &side_args[cut + 1..];
+        assert_eq!(disallowed.len(), SIDE_DISALLOWED.len());
+        for tool in [
+            "Write",
+            "Edit",
+            "NotebookEdit",
+            "ApplyPatch",
+            "Cmd",
+            "PowerShell",
+            "SandboxExec",
+            "ComputerUse",
+            "Screenshot",
+            "WebBrowser",
+            "RunScript",
+            "Agent",
+            "AskUserQuestion",
+            "PetControl",
+            "SetWorkspace",
+        ] {
+            assert!(disallowed.iter().any(|d| d == tool), "{tool} 必须被裁掉");
+        }
+        // 只读工具不在名单里（它们仍可用）。
+        for tool in ["Read", "Glob", "Grep", "WebSearch"] {
+            assert!(!disallowed.iter().any(|d| d == tool), "{tool} 应保持可用");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CMD-046R ①：`drop_env` 只清待注入列表，清不掉**继承**环境。
+    ///
+    /// 所以隔离要两条一起验：`apply_slot_env` 把 `LUNAC_MCP_FILE` 从 `spec.env` 里删掉，
+    /// `env_removals_for_slot` 再把它交给 `cmd.env_remove` —— 少任何一条，
+    /// 宿主进程带着这个变量时桌宠 / 侧对话就会偷偷连上远端 MCP。
+    #[test]
+    fn pet_and_side_actively_remove_inherited_mcp_file() {
+        // `main` 不但不删，还要注入（远端 MCP 只为主对话服务）。
+        assert!(env_removals_for_slot(SLOT_MAIN).is_empty());
+
+        let dir = temp_dir("mcp-removal");
+        for slot in [SLOT_PET, SLOT_SIDE] {
+            assert!(
+                env_removals_for_slot(slot).contains(&"LUNAC_MCP_FILE"),
+                "{slot} 必须主动从继承环境里删掉 LUNAC_MCP_FILE"
+            );
+            // 两条隔离路径同时成立：待注入列表里没有，且被列进 env_remove 清单。
+            let mut env: Vec<(&'static str, String)> = vec![
+                ("LUNAC_MCP_FILE", "inherited-from-parent".to_string()),
+                ("LUNAC_LOG_DIR", "L".to_string()),
+            ];
+            apply_slot_env(&mut env, &dir, slot);
+            assert_eq!(
+                env_of(&env, "LUNAC_MCP_FILE"),
+                None,
+                "{slot} 的注入列表里不许有 MCP 文件变量"
+            );
+        }
+        // 归一化后的名字也走同一条清单（C ABI 传进来的可能是大写 / 带空格）。
+        assert!(env_removals_for_slot(normalize_slot(" SIDE ")).contains(&"LUNAC_MCP_FILE"));
+        assert!(env_removals_for_slot(normalize_slot("PET")).contains(&"LUNAC_MCP_FILE"));
+        assert!(env_removals_for_slot(normalize_slot("")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 用 `cargo test -- --ignored --nocapture` 手动跑；断言拿到第一行 JSON 事件
     /// （凭据是假的，只验证「spawn + stdout 行队列」这条管道）。
     #[test]

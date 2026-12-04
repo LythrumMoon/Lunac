@@ -129,7 +129,7 @@ struct Incoming {
 }
 
 fn security_dir(root: &Path) -> PathBuf {
-    root.join("ModuleData").join("security")
+    crate::paths::ai_security_dir(root)
 }
 
 fn export_dir(root: &Path) -> PathBuf {
@@ -221,31 +221,85 @@ pub(crate) fn utc_now() -> (String, String) {
 
 /// 敏感键名：命中后其「值」整体打码。判据是键名后（可含空格）紧跟取值符
 /// （`:` / `=` / 引号），这样 `"max_tokens":8192` 里的 `token` 不会被误伤。
-const SECRET_KEYS: [&str; 9] = [
+///
+/// 2026-11 扩充（P1-15）：补上 `cookie` / `set-cookie` / `x-api-key` / `auth` /
+/// `access_key` / `session_id` / `credential` / `private_key` 这些真实会出现在
+/// HTTP 头与配置文件里的键名。键名比较是「整词」的（见 `match_secret_key`），
+/// 所以 `Authorization` 与 `authorization` 等价，但 `tokenizer` 不会中招。
+const SECRET_KEYS: [&str; 19] = [
     "api_key",
     "apikey",
     "api-key",
+    "x-api-key",
     "search_key",
+    "access_key",
+    "access-key",
+    "secret",
     "token",
     "authorization",
+    "auth",
+    "cookie",
+    "set-cookie",
     "password",
     "passwd",
-    "secret",
+    "credential",
+    "private_key",
+    "private-key",
+    "session_id",
 ];
 
 /// 进盘前抹掉明显的凭据。账本会被用户导出求助，密钥不能跟着出门。
+///
+/// 处理顺序（先具体、后笼统，避免前面的分支把后面的模式吃掉）：
+///   1. 代理分享链接（`vmess://` 等）—— 整串是一条凭据，必须整体打码；
+///   2. 带凭据的 URL（`scheme://user:pass@host`）—— 抹掉 `user:pass`；
+///   3. 已知前缀的令牌（`ghp_` / `AKIA` / `AIza` / `eyJ` JWT）；
+///   4. 键名 + 取值符（含引号内的整段值，值里可以有空格）；
+///   5. `Bearer` 约定；
+///   6. 裸 `sk-`。
 pub fn mask_secrets(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < chars.len() {
-        // ① 键值对 / Bearer：保留键名与分隔符，值整体替换成 ***
+        // ⓪ 代理分享链接：整串替换（`vmess://` 的 base64 里就是服务器地址 + 密钥）。
+        if let Some(len) = match_share_uri(&chars, i) {
+            out.push_str("***");
+            i += len;
+            continue;
+        }
+        // ① URL 里的凭据段：`scheme://user:pass@` —— 保留 scheme，抹掉 user:pass。
+        if let Some((keep, skip)) = match_url_credentials(&chars, i) {
+            for _ in 0..keep {
+                out.push(chars[i]);
+                i += 1;
+            }
+            out.push_str("***@");
+            i += skip;
+            continue;
+        }
+        // ② 已知前缀的令牌（GitHub / AWS / Google / JWT）。
+        if let Some((prefix, start)) = match_token_prefix(&chars, i) {
+            out.push_str(prefix);
+            i = start;
+            i = token_end(&chars, i);
+            out.push_str("***");
+            continue;
+        }
+        // ③ 键值对 / Cookie 头 / Bearer：保留键名与分隔符，值整体替换成 ***
         if let Some(klen) = match_secret_key(&chars, i).or_else(|| match_bearer(&chars, i)) {
             for _ in 0..klen {
                 out.push(chars[i]);
                 i += 1;
             }
+            // 吃掉键名与值之间的分隔符。**同时记住最后吃掉的引号**：它就是值的
+            // 开引号 —— `"api_key": "sk-a b c"` 里这个引号一旦被当普通分隔符吃掉，
+            // 后面就分不清「值的边界在哪」，只能在第一个空格处截断（旧 bug）。
+            let mut opened: Option<char> = None;
             while i < chars.len() && matches!(chars[i], ' ' | ':' | '=' | '"' | '\'') {
+                if matches!(chars[i], '"' | '\'') {
+                    opened = Some(chars[i]);
+                }
                 out.push(chars[i]);
                 i += 1;
             }
@@ -260,12 +314,21 @@ pub fn mask_secrets(text: &str) -> String {
                     out.push(chars[i]);
                     i += 1;
                 }
+                // 方案词之后如果又出现引号，同样按「引号内的整体」处理。
+                if i < chars.len() && matches!(chars[i], '"' | '\'') {
+                    opened = Some(chars[i]);
+                    out.push(chars[i]);
+                    i += 1;
+                }
             }
-            i = value_end(&chars, i);
+            i = match opened {
+                Some(quote) => quoted_end(&chars, i, quote),
+                None => value_end(&chars, i),
+            };
             out.push_str("***");
             continue;
         }
-        // ② 裸 key（如命令行参数里的 sk-xxx）：保留 sk- 前缀便于辨认
+        // ④ 裸 key（如命令行参数里的 sk-xxx）：保留 sk- 前缀便于辨认
         if let Some(value_start) = sk_value_start(&chars, i) {
             while i < value_start {
                 out.push(chars[i]);
@@ -279,6 +342,146 @@ pub fn mask_secrets(text: &str) -> String {
         i += 1;
     }
     out
+}
+
+/// 代理分享链接前缀。命中就整串（到空白 / 引号为止）打码 ——
+/// `vmess://<base64>` 里含服务器地址与 UUID，等价于凭据。
+const SHARE_SCHEMES: [&str; 9] = [
+    "vmess://",
+    "vless://",
+    "ss://",
+    "ssr://",
+    "trojan://",
+    "hy2://",
+    "hysteria2://",
+    "tuic://",
+    "anytls://",
+];
+
+/// 从 `i` 起是否是一条分享链接；返回整条的字符长度。
+fn match_share_uri(chars: &[char], i: usize) -> Option<usize> {
+    // 前面必须是「边界」：避免把 `class://` 这类里头的一段当命中。
+    if i > 0 && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_') {
+        return None;
+    }
+    for scheme in SHARE_SCHEMES {
+        let len = scheme.chars().count();
+        if i + len > chars.len() {
+            continue;
+        }
+        let candidate: String = chars[i..i + len].iter().collect();
+        if !candidate.eq_ignore_ascii_case(scheme) {
+            continue;
+        }
+        // 链接体一直延伸到空白 / 引号 / 括号。
+        let mut j = i + len;
+        while j < chars.len()
+            && !chars[j].is_whitespace()
+            && !matches!(chars[j], '"' | '\'' | '<' | '>' | ')' | ']' | '}')
+        {
+            j += 1;
+        }
+        return Some(j - i);
+    }
+    None
+}
+
+/// `scheme://user:pass@` 里的凭据段。
+/// 返回 `(保留的字符数, 要跳过的字符数)`：保留到 `//` 之后，然后跳过 `user:pass@`。
+fn match_url_credentials(chars: &[char], i: usize) -> Option<(usize, usize)> {
+    // 只从「词的起点」开始找：前一个字符是字母数字 / `_` 说明我们在某个词中间，
+    // 否则 `xhttps://…` 也会被当成 scheme 开头。（判的是 `i - 1`，不是 `i` 自己 ——
+    // scheme 的首字母本来就是字母数字。）
+    if i > 0 && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_') {
+        return None;
+    }
+    if !chars[i].is_ascii_alphabetic() {
+        return None;
+    }
+    let mut j = i;
+    while j < chars.len() && (chars[j].is_ascii_alphanumeric() || "+-.".contains(chars[j])) {
+        j += 1;
+    }
+    // scheme 至少 2 个字符，且必须紧跟 `://`。
+    if j - i < 2 || j + 2 >= chars.len() {
+        return None;
+    }
+    if chars[j] != ':' || chars[j + 1] != '/' || chars[j + 2] != '/' {
+        return None;
+    }
+    // authority 段：从 `//` 之后到第一个 `/` / 空白 / 引号为止。
+    let authority_start = j + 3;
+    let mut k = authority_start;
+    while k < chars.len()
+        && !chars[k].is_whitespace()
+        && !matches!(chars[k], '/' | '"' | '\'' | '<' | '>' | ')' | ']' | '}')
+    {
+        k += 1;
+    }
+    let at = (authority_start..k).rev().find(|&idx| chars[idx] == '@')?;
+    let userinfo = &chars[authority_start..at];
+    // 没有 `:` 的 userinfo 也算凭据（有些地方只放 token）；只有「明显不是凭据」
+    // 的（空串）才放过。
+    if userinfo.is_empty() {
+        return None;
+    }
+    // 保留到 `://` 之后，跳过 userinfo + `@`。
+    Some((authority_start - i, at + 1 - authority_start))
+}
+
+/// 已知前缀的令牌（P1-15）。返回 `(要原样保留的前缀, 值的起始下标)`。
+///
+/// 前缀本身就是「这说明后面是密钥」的证据，保留它便于用户在求助时辨认类型：
+///   · `ghp_` / `gho_` / `ghu_` / `ghs_` / `ghr_` —— GitHub 个人 / OAuth / 用户 / 服务令牌
+///   · `github_pat_` —— GitHub 细粒度 PAT
+///   · `AKIA` —— AWS access key id（`ASIA` 是临时凭据，同形）
+///   · `AIza` —— Google API key
+///   · `eyJ` —— JWT 的 base64 头（`{"alg":…}` 的编码恒定以 `eyJ` 开头）
+fn match_token_prefix(chars: &[char], i: usize) -> Option<(&'static str, usize)> {
+    if i > 0 && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_') {
+        return None;
+    }
+    const PREFIXES: [&str; 10] = [
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "AKIA",
+        "ASIA",
+        "AIza",
+        "eyJ",
+    ];
+    for prefix in PREFIXES {
+        let len = prefix.chars().count();
+        if i + len > chars.len() {
+            continue;
+        }
+        let candidate: String = chars[i..i + len].iter().collect();
+        // 前缀本身按大小写不敏感匹配（用户可能把小写写进日志），回填时用常量原文 ——
+        // 这里产出的是日志，保留「这是哪类密钥」的类型提示就够了，不必还原大小写。
+        if !candidate.eq_ignore_ascii_case(prefix) {
+            continue;
+        }
+        // 前缀后必须紧跟「像令牌」的字符，避免把 `AKIA` 这种词本身当成令牌。
+        let after = i + len;
+        if after >= chars.len() || !(chars[after].is_ascii_alphanumeric() || chars[after] == '_') {
+            continue;
+        }
+        return Some((prefix, after));
+    }
+    None
+}
+
+/// 令牌体一直延伸到「不像令牌」的字符为止（含 JWT 的 `.` 分段）。
+fn token_end(chars: &[char], mut i: usize) -> usize {
+    while i < chars.len()
+        && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '_' | '-' | '.' | '/'))
+    {
+        i += 1;
+    }
+    i
 }
 
 fn match_secret_key(chars: &[char], i: usize) -> Option<usize> {
@@ -353,15 +556,41 @@ fn sk_value_start(chars: &[char], i: usize) -> Option<usize> {
     }
 }
 
-fn value_end(chars: &[char], mut i: usize) -> usize {
-    while i < chars.len() {
-        let c = chars[i];
+/// 值的结束位置。**引号内的整段值算一个整体**（P1-15）：
+/// `"api_key": "sk-abc def ghi"` 这种值里带空格，旧实现会在第一个空格就截断，
+/// 于是 `def ghi` 半截留在日志里。
+///
+/// 引号由调用方判定并传进来（键名分支在吃分隔符时才知道「值的开引号是哪个」），
+/// 这里只负责从 `i` 一路读到配对的引号（含转义 `\"`）。
+fn quoted_end(chars: &[char], i: usize, quote: char) -> usize {
+    let mut j = i;
+    while j < chars.len() {
+        if chars[j] == '\\' && j + 1 < chars.len() {
+            // 转义对整体跳过（`\"` 不算结束）。
+            j += 2;
+            continue;
+        }
+        if chars[j] == quote {
+            // 收尾引号也吞掉（由调用方补 `***`）。
+            return j + 1;
+        }
+        j += 1;
+    }
+    // 引号没闭合：退回到「按空白截断」，别把后文全吃掉。
+    value_end(chars, i)
+}
+
+/// 无引号值的结束位置：到空白 / 分隔符为止。
+fn value_end(chars: &[char], i: usize) -> usize {
+    let mut j = i;
+    while j < chars.len() {
+        let c = chars[j];
         if c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}' | ']' | ';') {
             break;
         }
-        i += 1;
+        j += 1;
     }
-    i
+    j
 }
 
 /// 递归脱敏一个 JSON 值（只处理字符串；数字 / 布尔 / null 原样）。
@@ -501,7 +730,11 @@ pub fn export(root: &Path, policy: &Value, app_version: &str) -> Result<PathBuf,
         "exportedAt": stamp,
         "appVersion": version,
         "osBuild": os_build(),
-        "policy": policy,
+        // policy 也必须脱敏（P1-15）：策略里可能嵌着 `{"apiKey": "..."}` 或
+        // 一条带凭据的 webhook URL —— 导出包是要交给别人的，不能因为它「看起来像
+        // 配置」就整块原样带走。`entries` 里的字段在 `append` 时已经抹过一遍，
+        // 这里再过一遍是纯粹的兜底（幂等）。
+        "policy": mask_json(policy),
         "days": KEEP_DAYS,
         "totalDays": shards(root).len(),
         "date": date,
@@ -648,7 +881,20 @@ fn prune(root: &Path, today: &str, keep_days: i64, max_total: u64) {
 
 /// 单个分片超过上限时，丢掉最旧的行，只保留最近的（不删整个文件 ——
 /// 今天的判定比「文件整洁」重要）。
+///
+/// **先看大小再读文件**（P1-15）：`append` 每写一条都会调这个函数，而分片上限是
+/// 32 MiB —— 旧实现无条件 `read_to_string`，等于每追加一行就把整个分片读进内存
+/// 再检查「其实没超」。一次会话里几百条判定就是几百次 32 MiB 读盘 + 32 MiB 分配。
+/// 先 `metadata().len()` 一眼，没超就直接返回（绝大多数情况下都是这条路）。
 fn trim_to_size(path: &Path, max_bytes: u64) {
+    // ① 先问大小：没超就一个字节都不读。
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if meta.len() <= max_bytes {
+        return;
+    }
+    // ② 真的超了才读（并且按「可能超过文件大小」预分配，避免反复扩容）。
     let Ok(text) = std::fs::read_to_string(path) else {
         return;
     };
@@ -702,8 +948,8 @@ mod tests {
     fn append_and_recent_round_trip() {
         let root = temp_root("roundtrip");
         let path = append(&root, "2026-11-15", &entry("ask", "ASK_DEFAULT")).expect("append");
-        assert!(path.ends_with("ModuleData\\security\\decisions-2026-11-15.ndjson")
-            || path.ends_with("ModuleData/security/decisions-2026-11-15.ndjson"));
+        assert!(path.ends_with("state\\apps\\ai\\security\\decisions-2026-11-15.ndjson")
+            || path.ends_with("state/apps/ai/security/decisions-2026-11-15.ndjson"));
         append(&root, "2026-11-15", &entry("allow", "USER_ALLOW")).expect("append");
 
         let rows = recent(&root, 10);
@@ -777,6 +1023,116 @@ mod tests {
         assert_eq!(mask_secrets("run --key sk-abcdef"), "run --key sk-***");
         // `max_tokens` 里的 token 不误伤（前面不是完整键名边界）
         assert_eq!(mask_secrets("\"max_tokens\":8192"), "\"max_tokens\":8192");
+    }
+
+    /// P1-15：新增的每一类模式都要真的被抹掉（这是「不会被误发出去」的唯一证据）。
+    #[test]
+    fn mask_secrets_covers_quoted_headers_and_known_token_shapes() {
+        // ① 引号内带空格的值必须整段抹掉（旧实现只抹到第一个空格）。
+        let quoted = mask_secrets(r#"{"api_key": "sk-abc def ghi", "keep": 1}"#);
+        assert!(!quoted.contains("def"), "引号内的值必须整段抹掉：{quoted}");
+        assert!(!quoted.contains("ghi"), "引号内的值必须整段抹掉：{quoted}");
+        assert!(quoted.contains("\"keep\": 1"), "非敏感字段要保留：{quoted}");
+
+        // ② Cookie / Set-Cookie / 其它常见头
+        for header in [
+            "Cookie: session=abc123; theme=dark",
+            "Set-Cookie: sid=deadbeef; HttpOnly",
+            "x-api-key: zzz999",
+            "auth=topsecret",
+        ] {
+            let masked = mask_secrets(header);
+            for leaked in ["abc123", "deadbeef", "zzz999", "topsecret"] {
+                assert!(!masked.contains(leaked), "{header} 里的值没抹掉：{masked}");
+            }
+        }
+
+        // ③ JWT / GitHub / AWS / Google 令牌
+        let jwt = "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl";
+        assert!(!mask_secrets(jwt).contains("eyJzdWIiOiIxIn0"), "{}", mask_secrets(jwt));
+        for (raw, leaked) in [
+            ("ghp_16CharsAndMoreSecret", "16CharsAndMoreSecret"),
+            ("gho_oAuthTokenValue", "oAuthTokenValue"),
+            ("ghu_userTokenValue", "userTokenValue"),
+            ("ghs_serverTokenValue", "serverTokenValue"),
+            ("github_pat_11ABCDEFG", "11ABCDEFG"),
+            ("AKIAIOSFODNN7EXAMPLE", "IOSFODNN7EXAMPLE"),
+            ("AIzaSyD-ExampleKey", "SyD-ExampleKey"),
+        ] {
+            let masked = mask_secrets(raw);
+            assert!(!masked.contains(leaked), "{raw} 没抹掉：{masked}");
+        }
+
+        // ④ URL 里的凭据段
+        let url = mask_secrets("fetch https://alice:hunter2@example.com/x");
+        assert!(!url.contains("hunter2"), "{url}");
+        assert!(!url.contains("alice"), "{url}");
+        assert!(url.contains("https://"), "scheme 要保留：{url}");
+        assert!(url.contains("example.com/x"), "主机与路径要保留：{url}");
+        // 不带凭据的 `word:` 不能误伤（这是最容易越界的一处）。
+        assert_eq!(mask_secrets("TYPE: note here"), "TYPE: note here");
+        assert_eq!(mask_secrets("https://example.com:8443/x"), "https://example.com:8443/x");
+
+        // ⑤ 代理分享链接整串打码
+        for raw in [
+            "vmess://eyJhZGQiOiIxLjIuMy40In0=",
+            "vless://uuid-here@host:443?type=ws",
+            "ss://YWVzLTI1Ni1nY206cGFzcw==@host:8388",
+            "ssr://c2VydmVyOmVuY3J5cHQ=",
+            "trojan://pwd@host:443",
+            "hy2://pwd@host:443",
+            "hysteria2://pwd@host:443",
+        ] {
+            let masked = mask_secrets(raw);
+            assert_eq!(masked, "***", "{raw} 应该整串被抹掉，实际：{masked}");
+        }
+
+        // ⑥ 普通文本不能被误伤
+        for safe in [
+            "Class:// is not a share link",
+            "git status && npm run build",
+            "tokenizer 与 max_tokens 都不是密钥",
+        ] {
+            assert_eq!(mask_secrets(safe), safe, "普通文本被误伤：{safe}");
+        }
+    }
+
+    /// P1-15：导出包里的 `policy` 也要脱敏。
+    #[test]
+    fn export_masks_the_policy_block() {
+        let root = temp_root("export-policy");
+        let path = export(
+            &root,
+            &json!({
+                "runMode": "allowlist",
+                "apiKey": "sk-should-not-leak",
+                "webhook": "https://bot:pw123456@hooks.example.com/x",
+                "providers": [{ "token": "ghp_leakedIntoPolicy" }],
+            }),
+            "0.9.45",
+        )
+        .expect("export");
+        let text = std::fs::read_to_string(&path).unwrap();
+        for leaked in ["sk-should-not-leak", "pw123456", "ghp_leakedIntoPolicy"] {
+            assert!(!text.contains(leaked), "policy 里的 {leaked} 漏了：{text}");
+        }
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["policy"]["runMode"], json!("allowlist"), "非敏感字段保留");
+        assert!(value["policy"]["apiKey"].as_str().unwrap().contains("***"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// P1-15：没超上限时 `trim_to_size` 不该读文件内容（先问 metadata）。
+    #[test]
+    fn trim_to_size_skips_reading_when_under_limit() {
+        let root = temp_root("trim-skip");
+        let path = security_dir(&root).join("decisions-2026-11-15.ndjson");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "keep-me\n").unwrap();
+        let before = std::fs::metadata(&path).unwrap().len();
+        trim_to_size(&path, MAX_FILE_BYTES);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), before, "没超上限不该被改写");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

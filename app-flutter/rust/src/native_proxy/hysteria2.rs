@@ -35,15 +35,17 @@
 //!     让服务端按它自己的 CC 自适应，与 v1 的 G6 结论一致）。
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 
 use super::quic::{
-    client_tls, connection_error_text, read_error_text, read_exact_error_text, resolve, runtime,
+    client_tls_with_ca, connection_error_text, read_error_text, read_exact_error_text, resolve,
+    runtime,
 };
 use super::transport::{BoxStream, Stream};
 
@@ -77,6 +79,8 @@ pub struct Hysteria2Config {
     /// `""` / `"salamander"` / `"gecko"`（其余混淆由 `clash.rs` 在解析期就拒掉）。
     pub obfs: String,
     pub obfs_password: String,
+    /// 节点自带的 CA（PEM）；空 = 只用系统根。
+    pub ca: String,
 }
 
 impl Hysteria2Config {
@@ -181,8 +185,11 @@ pub fn udp_message(
     out
 }
 
+/// 一条 `UDPMessage`：`(会话号, 分片号, 分片总数, 消息号, 地址, 载荷)`。
+type UdpMessage = (u32, u16, u8, u8, String, Vec<u8>);
+
 /// 解析 `UDPMessage`（服务端回来的 datagram）。字段越界一律拒收。
-pub fn parse_udp_message(bytes: &[u8]) -> Result<(u32, u16, u8, u8, String, Vec<u8>), String> {
+pub fn parse_udp_message(bytes: &[u8]) -> Result<UdpMessage, String> {
     if bytes.len() < 9 {
         return Err("UDPMessage 太短".to_string());
     }
@@ -271,8 +278,15 @@ pub fn gecko_frame(msg_id: u8, index: u8, total: u8, chunk: &[u8], padding: &[u8
     out
 }
 
+/// 一个 Gecko 分片：`(分片号, 分片总数, 消息号, 载荷)`。
+type GeckoFrame = (u8, u8, u8, Vec<u8>);
+
 /// 拆 Gecko 帧；不是分片帧（首字节高位为 0）时返回 `None`。
-pub fn parse_gecko_frame(packet: &[u8]) -> Result<Option<(u8, u8, u8, Vec<u8>)>, String> {
+///
+/// `total == 1` 也接受（P1）：短到只剩 1 字节的报文切不出 2 片，编码端会老实写
+/// `total = 1`。旧实现要求 `2..=8`，于是这种帧被判非法、整包丢弃 —— 短报文（比如
+/// 一个 1 字节的 QUIC 控制帧）在 Gecko 上永远收不到。
+pub fn parse_gecko_frame(packet: &[u8]) -> Result<Option<GeckoFrame>, String> {
     if packet.first().is_none_or(|first| first & 0x80 == 0) {
         return Ok(None);
     }
@@ -282,7 +296,7 @@ pub fn parse_gecko_frame(packet: &[u8]) -> Result<Option<(u8, u8, u8, Vec<u8>)>,
     let msg_id = packet[1];
     let index = packet[2] >> 4;
     let total = packet[2] & 0x0f;
-    if !(2..=8).contains(&total) || index >= total {
+    if total == 0 || total > 8 || index >= total {
         return Err("Gecko 分片编号非法".to_string());
     }
     let pad_len = u16::from_be_bytes([packet[3], packet[4]]) as usize;
@@ -293,13 +307,17 @@ pub fn parse_gecko_frame(packet: &[u8]) -> Result<Option<(u8, u8, u8, Vec<u8>)>,
     Ok(Some((msg_id, index, total, packet[start..].to_vec())))
 }
 
-/// 把一条长报文切成 `total` 片（2..=8），返回 `(index, chunk)`。
+/// 把一条长报文切成 `total` 片（1..=8），返回 `(index, chunk)`。
+///
+/// 片数**不会超过报文自己的字节数**：1 字节报文只会有 1 片（`total = 1`），
+/// 否则就会出现「声明 4 片却只发出 1 片」—— 接收端的重组表永远等不齐（P1）。
 pub fn gecko_split(packet: &[u8], total: u8) -> Vec<(u8, Vec<u8>)> {
-    let total = total.clamp(2, 8) as usize;
-    let chunk = packet.len().div_ceil(total);
-    if chunk == 0 {
+    if packet.is_empty() {
         return vec![(0, Vec::new())];
     }
+    let wanted = total.clamp(1, 8) as usize;
+    let total = wanted.min(packet.len()).max(1);
+    let chunk = packet.len().div_ceil(total);
     packet
         .chunks(chunk)
         .enumerate()
@@ -353,8 +371,7 @@ impl Read for Hysteria2Stream {
             None => Err(io::Error::new(io::ErrorKind::WouldBlock, "读超时")),
             Some(Ok(Some(read))) => Ok(read),
             Some(Ok(None)) => Ok(0),
-            Some(Err(error)) => Err(io::Error::new(
-                io::ErrorKind::Other,
+            Some(Err(error)) => Err(io::Error::other(
                 read_error_text(&error),
             )),
         }
@@ -366,7 +383,7 @@ impl Write for Hysteria2Stream {
         let send = &mut self.send;
         runtime()
             .block_on(async { send.write(buffer).await })
-            .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))
+            .map_err(|error| io::Error::other(error.to_string()))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -433,7 +450,7 @@ async fn handshake_async(config: &Hysteria2Config) -> Result<Handshake, String> 
         }
     };
     let mut endpoint =
-        quinn::Endpoint::client(bind).map_err(|e| format!("Hysteria2 绑定本地端口失败：{e}"))?;
+        super::quic::client_endpoint(bind).map_err(|e| format!("Hysteria2 绑定本地端口失败：{e}"))?;
     endpoint.set_default_client_config(client_config);
 
     let relay = if config.obfs_enabled() {
@@ -458,9 +475,11 @@ async fn handshake_async(config: &Hysteria2Config) -> Result<Handshake, String> 
         .map_err(|_| format!("Hysteria2 的 QUIC 握手超时（{HANDSHAKE_TIMEOUT:?}）"))?
         .map_err(|e| format!("Hysteria2 的 QUIC 握手失败：{e}"))?;
 
-    // 认证：`POST https://hysteria/auth`，成功 = 状态码 233；回包 `Hysteria-UDP` 决定能不能转发 UDP。
-    // 句柄要带出去并由调用方持有（见 `AuthHandle`：丢掉它 = 关掉这条 QUIC 连接）。
-    let (udp_enabled, auth) = authenticate(&conn, &config.password).await?;
+    // QUIC 连接建立 + **HTTP/3 认证**都要在同一份预算里收住（P1）：只给握手加超时，
+    // 对端完成 QUIC 握手却不再回应 `/auth` 时依然会挂死（认证是 h3 请求，没有内建超时）。
+    let (udp_enabled, auth) = tokio::time::timeout(HANDSHAKE_TIMEOUT, authenticate(&conn, &config.password))
+        .await
+        .map_err(|_| format!("Hysteria2 认证超时（{HANDSHAKE_TIMEOUT:?}）"))??;
     Ok(Handshake {
         endpoint,
         conn,
@@ -563,17 +582,12 @@ async fn connect_udp_async(config: &Hysteria2Config) -> Result<Hysteria2Udp, Str
         .spawn(move || {
             let mut reassembly = UdpReassembly::default();
             runtime().block_on(async move {
-                loop {
-                    match reader_conn.read_datagram().await {
-                        Ok(datagram) => {
-                            if let Some(item) = reassembly.push(&datagram) {
-                                if sender.send(item).is_err() {
-                                    break;
-                                }
-                            }
+                // 连接关闭 / 被 reset：收包线程收摊。
+                while let Ok(datagram) = reader_conn.read_datagram().await {
+                    if let Some(item) = reassembly.push(&datagram) {
+                        if sender.send(item).is_err() {
+                            break;
                         }
-                        // 连接关闭 / 被 reset：收包线程收摊。
-                        Err(_) => break,
                     }
                 }
             });
@@ -603,7 +617,7 @@ impl Hysteria2Udp {
             let bytes = bytes::Bytes::from(frame);
             runtime()
                 .block_on(self.conn.send_datagram_wait(bytes))
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
         }
         Ok(())
     }
@@ -630,8 +644,11 @@ pub fn udp_fragments(
     max_datagram: usize,
 ) -> Vec<Vec<u8>> {
     let header = udp_message(session, packet, 0, 1, address, &[]).len();
-    // 至少留 64 字节载荷，避免地址很长时退化成无限多片。
-    let budget = max_datagram.saturating_sub(header + 1).max(64);
+    // 预算必须由 `max_datagram` **夹住**（P1）：旧实现 `.max(64)` 可能把片撑得比
+    // datagram 上限还大——`max_datagram` 很小时每一片都发不出去（quinn 直接拒），
+    // 表面上是「UDP 完全不通」。上限优先，只有预算够才保留 64 字节的下限。
+    let raw = max_datagram.saturating_sub(header + 1);
+    let budget = if raw >= 64 { raw } else { raw.max(1) };
     if payload.len() <= budget {
         return vec![udp_message(session, packet, 0, 1, address, payload)];
     }
@@ -644,10 +661,13 @@ pub fn udp_fragments(
         .collect()
 }
 
+/// 一份待重组的分片集：`(分片总数, 各片载荷, 最早到达时刻)`。
+type ReassemblySlot = (u8, Vec<Option<Vec<u8>>>, std::time::Instant);
+
 /// 收包侧的分片重组（同一 `(SessionID, PacketID)` 收齐才交付；缺片整包丢弃）。
 #[derive(Default)]
 pub struct UdpReassembly {
-    pending: std::collections::HashMap<(u32, u16), (u8, Vec<Option<Vec<u8>>>, std::time::Instant)>,
+    pending: std::collections::HashMap<(u32, u16), ReassemblySlot>,
 }
 
 impl UdpReassembly {
@@ -701,7 +721,9 @@ fn random_u32() -> u32 {
 }
 
 fn build_tls(config: &Hysteria2Config) -> Result<rustls::ClientConfig, String> {
-    client_tls(config.insecure, &[ALPN.to_vec()])
+    // 节点自带 CA 必须真正用上（P1）：旧实现读进 `ca` 却只走系统根，自建 CA
+    // 签的服务端证书一律校验失败，用户只能被迫开 `insecure`。
+    client_tls_with_ca(config.insecure, &[ALPN.to_vec()], &config.ca)
 }
 
 /// HTTP/3 认证；返回「服务端是否开了 UDP」与**必须由调用方持有的**认证句柄。
@@ -998,28 +1020,64 @@ fn relay_to_client(
     }
 }
 
+/// 一份待重组的 Gecko 分片集：`(分片总数, 各片载荷, 最早到达时刻)`。
+type GeckoSlot = (u8, Vec<Option<Vec<u8>>>, Instant);
+
 /// Gecko 分片重组（按 `msgID` 收齐 `totalChunks` 片后按 `chunkIdx` 拼回）。
+///
+/// **必须有 TTL 与并发上限**（P1）：旧实现只有一张 `HashMap<u8, ..>`，条目攒满 256 个
+/// 不完整的 msgID 也不回收，而且每个条目最多 8 片 —— 对端只要不停换 msgID 发单片，
+/// 这张表就永远只增不减（内存泄漏 + 越跑越慢）。现在按「最早到达时刻」过期，并限制
+/// 同时进行中的 msgID 数量。
 #[derive(Default)]
 struct GeckoReassembly {
-    pending: std::collections::HashMap<u8, (u8, Vec<Option<Vec<u8>>>)>,
+    pending: HashMap<u8, GeckoSlot>,
 }
+
+/// 一个不完整 msgID 的最长滞留时间。
+const GECKO_TTL: Duration = Duration::from_secs(5);
+
+/// 同时进行中的 msgID 上限（超过就丢掉最早的那个）。
+const GECKO_MAX_PENDING: usize = 64;
+
 
 impl GeckoReassembly {
     fn push(&mut self, id: u8, index: u8, total: u8, chunk: Vec<u8>) -> Option<Vec<u8>> {
+        self.purge();
+        // `total == 1` 是合法的单片帧（短报文切不出两片）：直接交付。
+        if total <= 1 {
+            return Some(chunk);
+        }
         let entry = self
             .pending
             .entry(id)
-            .or_insert_with(|| (total, vec![None; total as usize]));
+            .or_insert_with(|| (total, vec![None; total as usize], Instant::now()));
         if entry.0 != total || index as usize >= entry.1.len() {
             self.pending.remove(&id);
             return None;
         }
         entry.1[index as usize] = Some(chunk);
         if entry.1.iter().any(|slot| slot.is_none()) {
+            // 表太满：丢掉最早开始的那条（与 TTL 同一口径，有界优先）。
+            if self.pending.len() > GECKO_MAX_PENDING {
+                if let Some(oldest) = self
+                    .pending
+                    .iter()
+                    .min_by_key(|(_, (_, _, at))| *at)
+                    .map(|(key, _)| *key)
+                {
+                    self.pending.remove(&oldest);
+                }
+            }
             return None;
         }
-        let (_, slots) = self.pending.remove(&id)?;
+        let (_, slots, _) = self.pending.remove(&id)?;
         Some(slots.into_iter().flatten().flatten().collect())
+    }
+
+    /// 清掉超过 [`GECKO_TTL`] 的半包。
+    fn purge(&mut self) {
+        self.pending.retain(|_, (_, _, at)| at.elapsed() < GECKO_TTL);
     }
 }
 
@@ -1141,10 +1199,61 @@ mod tests {
     fn gecko_rejects_bad_frames_and_passes_short_header() {
         // 短头包（首字节高位 0）→ None。
         assert!(parse_gecko_frame(&[0x12, 0x34]).expect("合法").is_none());
-        // 分片总数越界。
-        assert!(parse_gecko_frame(&[0x80, 1, 0x01, 0, 0]).is_err());
+        // 分片总数为 0 / 超 8、索引越界：都要拒。
+        assert!(parse_gecko_frame(&[0x80, 1, 0x00, 0, 0]).is_err());
+        assert!(parse_gecko_frame(&[0x80, 1, 0x09, 0, 0]).is_err());
         // 填充越界。
         assert!(parse_gecko_frame(&[0x80, 1, 0x24, 0xff, 0xff]).is_err());
+    }
+
+    /// P1：**1 字节报文**在 Gecko 上必须能原样往返。
+    ///
+    /// 旧实现把 `total` 夹到 `2..=8`，1 字节只切出 1 片却声明 `total = 4`（clamp 后），
+    /// 接收端永远等不齐 → 整包静默丢弃。现在切片的片数不超过字节数，`total = 1`
+    /// 由解析与重组都接受。
+    #[test]
+    fn a_one_byte_gecko_payload_survives_the_round_trip() {
+        let packet = [0x80u8];
+        let parts = gecko_split(&packet, 4);
+        assert_eq!(parts.len(), 1, "1 字节只能切出 1 片");
+        assert_eq!(parts[0].1, packet);
+
+        let frame = gecko_frame(9, parts[0].0, parts.len() as u8, &parts[0].1, &[]);
+        let (id, index, total, body) = parse_gecko_frame(&frame)
+            .expect("必须能解析")
+            .expect("是分片帧");
+        assert_eq!((id, index, total), (9, 0, 1));
+        assert_eq!(body, packet);
+        let mut assembly = GeckoReassembly::default();
+        assert_eq!(
+            assembly.push(id, index, total, body).expect("单片帧必须立刻交付"),
+            packet
+        );
+    }
+
+    /// P1：Gecko 重组表必须有 TTL 与并发上限（否则对端不停换 msgID 就能让它只增不减）。
+    #[test]
+    fn gecko_reassembly_expires_and_bounds_pending_entries() {
+        let mut assembly = GeckoReassembly::default();
+        for id in 0..200u8 {
+            // 每个 msgID 都只发第 1 片：永远凑不齐。
+            let _ = assembly.push(id, 0, 4, vec![id]);
+        }
+        assert!(
+            assembly.pending.len() <= GECKO_MAX_PENDING + 1,
+            "进行中的 msgID 必须有上限，实际 {}",
+            assembly.pending.len()
+        );
+
+        // TTL：把时间戳推回过去，`purge` 必须清掉。
+        let mut aged = GeckoReassembly::default();
+        let _ = aged.push(1, 0, 4, vec![0]);
+        assert_eq!(aged.pending.len(), 1);
+        for entry in aged.pending.values_mut() {
+            entry.2 = Instant::now() - GECKO_TTL - Duration::from_secs(1);
+        }
+        aged.purge();
+        assert!(aged.pending.is_empty(), "过半包的半包必须按 TTL 回收");
     }
 
     #[test]
@@ -1157,6 +1266,7 @@ mod tests {
             password: "pw".into(),
             obfs: "salamander".into(),
             obfs_password: "ob".into(),
+            ca: String::new(),
         };
         assert_eq!(config.server_name(), "node.example.com");
         assert!(config.obfs_enabled());

@@ -10,6 +10,7 @@
 
 import * as vscode from "vscode";
 import { resolveConfig, PROVIDERS } from "./providers";
+import { anthropicMessagesUrl, openAiChatCompletionsUrl } from "./endpoints";
 
 // ── System prompt ────────────────────────────────────────────────
 // Mirrors chat.rs SYSTEM_PROMPT
@@ -112,18 +113,7 @@ function buildMessages(request: vscode.ChatRequest): Message[] {
 }
 
 function openaiEndpoint(apiUrl: string): string {
-  let u = apiUrl.replace(/\/+$/, "");
-  if (u.endsWith("/chat/completions")) {
-    return u;
-  }
-  const last = u.split("/").pop() || "";
-  const isVersionSeg =
-    last.length >= 2 &&
-    /^v\d+$/i.test(last);
-  if (isVersionSeg) {
-    return `${u}/chat/completions`;
-  }
-  return `${u}/v1/chat/completions`;
+  return openAiChatCompletionsUrl(apiUrl);
 }
 
 // ── OpenAI-compatible streaming ──────────────────────────────────
@@ -254,7 +244,7 @@ async function streamAnthropic(
     body.system = systemPrompt;
   }
 
-  const anthUrl = `${config.apiUrl.replace(/\/+$/, "")}/v1/messages`;
+  const anthUrl = anthropicMessagesUrl(config.apiUrl);
 
   const controller = new AbortController();
   token.onCancellationRequested(() => controller.abort());

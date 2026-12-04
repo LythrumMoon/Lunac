@@ -59,7 +59,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-release-v2.ps1
 #   -Version 1.0.1 显式指定版本（并写回 app-flutter\pubspec.yaml）；-NoBuild 只重暂存 + 打包
 # 产物：release\Lunac-<version>-Setup.exe（暂存目录 release\LunacV2\）
 
-# v1（Tauri，遗留）：仅当明确要打旧版时才用
+# v1（Tauri，遗留且当前不能构建；按冻结纪律不修改）
 powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 
 # 一个插件：改源码 → 打 dev 与安装包两条路（顺序固定，不许跳步）

@@ -1,4 +1,6 @@
 // 平台薄层单测：版本比较、清单校验与 SHA-256 标准向量（不联网）。
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lunac/platform/sha256.dart';
 import 'package:lunac/platform/updater.dart';
@@ -44,6 +46,7 @@ void main() {
     expect(parseVersion(''), isNull);
     expect(parseVersion('abc'), isNull);
     expect(parseVersion('1.2.3.4'), isNull);
+    expect(parseVersion('9' * 100), isNull);
   });
 
   test('newer requires strictly greater and never guesses', () {
@@ -168,5 +171,27 @@ void main() {
     expect(onlyCheck.enabled, isFalse);
     expect(onlyInstall.enabled, isFalse);
     expect(off.enabled, isFalse);
+  });
+
+  test('installer staged under cache/update of the install dir', () {
+    // CMD-047B 六桶布局：下载落 `cache\update\Lunac-<version>-Setup.exe`，
+    // 不再是旧的 `temp\update`（`temp` 已从布局里撤掉）。
+    const root = r'C:\Lunac';
+    expect(
+      updateCacheDirectory(root),
+      ['C:\\Lunac', 'cache', 'update'].join(Platform.pathSeparator),
+    );
+    expect(
+      updateInstallerPath(root, '0.9.46'),
+      [
+        r'C:\Lunac',
+        'cache',
+        'update',
+        'Lunac-0.9.46-Setup.exe',
+      ].join(Platform.pathSeparator),
+    );
+    // 尾部分隔符不该产生双斜杠 —— 安装器拉起前要拼同一个路径。
+    expect(updateCacheDirectory('C:\\Lunac\\'), updateCacheDirectory(root));
+    expect(updateCacheDirectory(root), isNot(contains('temp')));
   });
 }

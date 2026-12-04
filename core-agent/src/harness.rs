@@ -1,0 +1,2498 @@
+//! Phase-1 Agent Harness primitives (CMD-083).
+//!
+//! Implements the DeepSeek-harness-inspired (dsh) building blocks described in
+//! `docs/unified-mind-architecture.md` with **zero new Cargo crates**:
+//!
+//! 1. [`SessionTracker`] — explicit 3-level `Session -> Turn -> Step` lifecycle.
+//! 2. [`SessionEvent`] + [`SessionLog`] — append-only, event-sourced JSONL trace
+//!    (optional file sink controlled by `LUNAC_SESSION_TRACE`) and [`SessionMetrics`]
+//!    summary for `D:\test` A/B benchmarking.
+//! 3. [`ToolPipeline`] / [`run_pipeline`] — deterministic 5-stage tool pipeline
+//!    (`PreExecute -> Guard -> Execute -> PostExecute -> FormatResult`).
+//! 4. [`ContextAssembler`] — immutable [`FrozenPrefix`] with a deterministic FNV-1a
+//!    fingerprint plus a non-accumulative per-turn [`TurnOverlay`].
+//! 5. [`SlowLoopQueue`] — bounded `CognitiveEvent` queue that only drains on
+//!    `Idle` / `Ended` boundaries (never mid-step).
+//!
+//! Hard invariants enforced here:
+//! - The fast loop never blocks on slow-loop work: queuing is O(1) and bounded.
+//! - The frozen prefix never mutates within a session; drift is reported, not "fixed".
+//! - `PostExecute` cannot inject a synchronous reflection loop: its closure returns `()`
+//!   and the only side effect the runner performs is pushing a read-only `CognitiveEvent`.
+//!
+//! Phase-1 deliberately ships a complete primitive surface (including pieces that the
+//! current `main.rs` wiring does not consume yet). Unit tests exercise all of it; the
+//! `dead_code` allowance keeps `cargo check --release` at zero warnings for the parts
+//! that later phases will wire in.
+#![allow(dead_code)]
+
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+
+/// Optional environment variable pointing at the JSONL trace file.
+pub const SESSION_TRACE_ENV: &str = "LUNAC_SESSION_TRACE";
+
+/// Bound of the slow-loop ring queue. Bounded on purpose: a broken slow loop must
+/// never grow memory without limit or back-pressure the fast loop.
+pub const SLOW_LOOP_CAPACITY: usize = 256;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Deterministic 64-bit FNV-1a. Used for prefix fingerprints (zero extra deps).
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Extract a stable, human-readable key for a tool invocation.
+///
+/// The key feeds repeat-read detection: the same `Read` target observed twice in one
+/// session means the model is re-reading the same evidence. Inputs without a common
+/// location field fall back to a deterministic hash of the JSON payload.
+pub fn target_key(tool: &str, input: &Value) -> String {
+    const KEYS: [&str; 8] = [
+        "file_path",
+        "path",
+        "notebook_path",
+        "pattern",
+        "command",
+        "url",
+        "query",
+        "target",
+    ];
+    for key in KEYS {
+        if let Some(value) = input.get(key).and_then(Value::as_str) {
+            if !value.trim().is_empty() {
+                return format!("{tool}:{value}");
+            }
+        }
+    }
+    let rendered = serde_json::to_string(input).unwrap_or_default();
+    format!("{tool}:#{:016x}", fnv1a_64(rendered.as_bytes()))
+}
+
+fn is_read_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "Read" | "Glob" | "Grep" | "NotebookRead" | "ListDir"
+    )
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CMD-100: unchanged-`Read` deduplication
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Stable identity of one `Read` range: path + offset + limit. Two calls with the same
+/// key are comparable only when the backing file also kept the same fingerprint.
+pub fn read_cache_key(input: &Value) -> Option<String> {
+    let path = input
+        .get("file_path")
+        .or_else(|| input.get("path"))
+        .and_then(Value::as_str)?
+        .trim();
+    if path.is_empty() {
+        return None;
+    }
+    let offset = input
+        .get("offset")
+        .map(Value::to_string)
+        .unwrap_or_default();
+    let limit = input.get("limit").map(Value::to_string).unwrap_or_default();
+    // `\u{1f}` (unit separator) cannot appear in a real Windows/POSIX path, so the key
+    // stays unambiguous even for paths that contain spaces or pipes.
+    Some(format!("{path}\u{1f}{offset}\u{1f}{limit}"))
+}
+
+/// File fingerprint captured after a successful `Read`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadFingerprint {
+    pub mtime_ms: u128,
+    pub len: u64,
+}
+
+/// Normalise a path for comparison: separators unified, case folded (Windows paths are
+/// case-insensitive), trailing separators dropped.
+fn normalize_path_for_match(raw: &str) -> String {
+    raw.replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+/// `true` when two spellings point at the same file: identical after normalisation, or
+/// one is the absolute form of the other (relative vs. absolute `Read` / `Write`).
+fn same_file_spelling(cached: &str, target: &str) -> bool {
+    let c = normalize_path_for_match(cached);
+    let t = normalize_path_for_match(target);
+    if c == t {
+        return true;
+    }
+    let suffix = |abs: &str, rel: &str| {
+        !rel.is_empty() && abs.len() > rel.len() && abs.ends_with(&format!("\\{rel}"))
+    };
+    suffix(&c, &t) || suffix(&t, &c)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Detachable heuristics (CMD-086, Bitter-Lesson Principle)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Master switch for the harness heuristics. `LUNAC_HARNESS_HEURISTICS=0|off|false|no`
+/// detaches **all** of them in one place, so a future model that no longer needs the
+/// crutches can run the loop without editing call sites.
+pub const HEURISTICS_ENV: &str = "LUNAC_HARNESS_HEURISTICS";
+
+/// One-line repeat-read hint appended to a `Read` result.
+///
+/// Kept short on purpose: it rides inside the existing `tool_result` text so the message
+/// count / block shape never changes (prefix-cache discipline).
+pub const REPEAT_READ_NUDGE: &str =
+    "[harness] 该文件本轮已重复读取多次，请直接复用上下文并用 ApplyPatch 合批修改。";
+
+/// Toggleable harness heuristics. Defaults: pagers stripped, nudges after 3 reads,
+/// unchanged `Read` results deduplicated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeuristicsConfig {
+    pub strip_interactive_pagers: bool,
+    pub repeat_read_nudge_threshold: usize,
+    /// CMD-100: when the exact same `Read` (path + offset + limit) sees an unchanged
+    /// file (same mtime + size), return a compact stub instead of the whole content.
+    pub dedup_unchanged_reads: bool,
+}
+
+impl Default for HeuristicsConfig {
+    fn default() -> Self {
+        Self {
+            strip_interactive_pagers: true,
+            repeat_read_nudge_threshold: 3,
+            dedup_unchanged_reads: true,
+        }
+    }
+}
+
+impl HeuristicsConfig {
+    /// Read `LUNAC_HARNESS_HEURISTICS` (pure parsing lives in [`Self::parse`]).
+    pub fn from_env() -> Self {
+        Self::parse(std::env::var(HEURISTICS_ENV).ok().as_deref())
+    }
+
+    /// `None` / empty / `1` / `on` / `true` => defaults.
+    /// `0` / `off` / `false` / `no` => fully detached (no stripping, no nudges, no dedup).
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("0") | Some("off") | Some("false") | Some("no") | Some("disabled") => Self {
+                strip_interactive_pagers: false,
+                repeat_read_nudge_threshold: 0,
+                dedup_unchanged_reads: false,
+            },
+            _ => Self::default(),
+        }
+    }
+
+    /// `true` when at least one heuristic is active.
+    pub fn enabled(&self) -> bool {
+        self.strip_interactive_pagers
+            || self.repeat_read_nudge_threshold > 0
+            || self.dedup_unchanged_reads
+    }
+}
+
+/// Strip a **trailing** interactive pager from a shell command.
+///
+/// Only the last unquoted pipe segment is considered, and only when it is exactly one
+/// of `more`, `more +0`, `less`, `less -R` (case-insensitive; whitespace-normalised).
+/// Normal pipes (`| findstr`, `| Select-String`, `| head`, …) are preserved byte for
+/// byte, as is any `|` inside single or double quotes.
+///
+/// Returns `(cleaned, modified)`.
+pub fn sanitize_shell_command(cmd: &str) -> (String, bool) {
+    let Some(pipe) = last_unquoted_pipe(cmd) else {
+        return (cmd.to_string(), false);
+    };
+    let tail = cmd[pipe + 1..]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let is_pager = matches!(tail.as_str(), "more" | "more +0" | "less" | "less -r");
+    if !is_pager {
+        return (cmd.to_string(), false);
+    }
+    let cleaned = cmd[..pipe].trim_end().to_string();
+    if cleaned.is_empty() {
+        // A command that is *only* a pager is not a tail we can safely remove.
+        return (cmd.to_string(), false);
+    }
+    (cleaned, true)
+}
+
+/// Byte index of the last `|` outside quotes.
+///
+/// No escape processing: Windows paths contain `\` and PowerShell escapes with `` ` ``,
+/// so treating `\` as an escape would mis-parse ordinary paths. Quote toggling alone is
+/// enough for pager detection.
+fn last_unquoted_pipe(cmd: &str) -> Option<usize> {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut last = None;
+    for (index, ch) in cmd.char_indices() {
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '|' if !in_single && !in_double => last = Some(index),
+            _ => {}
+        }
+    }
+    last
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Turn checkpoints (CMD-086)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Environment variable naming the cross-restart turn checkpoint file.
+pub const CHECKPOINT_ENV: &str = "LUNAC_CHECKPOINT_FILE";
+
+/// Durable snapshot of the current turn, written when `LUNAC_CHECKPOINT_FILE` is set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnCheckpoint {
+    pub session_id: String,
+    pub turn: u64,
+    pub last_completed_step: u64,
+    pub status: String,
+    pub workspace: String,
+    pub updated_ms: u64,
+}
+
+impl TurnCheckpoint {
+    pub fn new(
+        session_id: impl Into<String>,
+        turn: u64,
+        last_completed_step: u64,
+        status: impl Into<String>,
+        workspace: impl Into<String>,
+    ) -> Self {
+        Self {
+            session_id: session_id.into(),
+            turn,
+            last_completed_step,
+            status: status.into(),
+            workspace: workspace.into(),
+            updated_ms: now_ms(),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "session_id": self.session_id,
+            "turn": self.turn,
+            "last_completed_step": self.last_completed_step,
+            "status": self.status,
+            "workspace": self.workspace,
+            "updated_ms": self.updated_ms,
+        })
+    }
+
+    pub fn from_json(value: &Value) -> Option<Self> {
+        Some(Self {
+            session_id: value.get("session_id")?.as_str()?.to_string(),
+            turn: value.get("turn")?.as_u64()?,
+            last_completed_step: value.get("last_completed_step")?.as_u64()?,
+            status: value.get("status")?.as_str()?.to_string(),
+            workspace: value.get("workspace")?.as_str()?.to_string(),
+            updated_ms: value.get("updated_ms")?.as_u64()?,
+        })
+    }
+}
+
+/// Atomic checkpoint write: same-directory temp file, `sync_all`, then rename.
+///
+/// Windows cannot `rename` over an existing file, so the destination is removed first
+/// only on that error path (the temp file still holds the complete new snapshot).
+pub fn write_checkpoint(path: &Path, checkpoint: &TurnCheckpoint) -> io::Result<()> {
+    let rendered = serde_json::to_string_pretty(&checkpoint.to_json())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+    {
+        let mut file = fs::File::create(&temp)?;
+        file.write_all(rendered.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+    }
+    match fs::rename(&temp, path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let _ = fs::remove_file(path);
+            fs::rename(&temp, path)
+        }
+    }
+}
+
+/// Read a checkpoint written by [`write_checkpoint`].
+pub fn read_checkpoint(path: &Path) -> io::Result<TurnCheckpoint> {
+    let raw = fs::read_to_string(path)?;
+    let value: Value = serde_json::from_str(&raw)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    TurnCheckpoint::from_json(&value).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "checkpoint JSON missing required fields",
+        )
+    })
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Scenario-aware tool surface (CMD-084 P0-2)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Environment variable selecting the scenario-aware tool surface.
+pub const TOOL_PROFILE_ENV: &str = "LUNAC_TOOL_PROFILE";
+
+/// Tools kept when the host runs in `CodingCore` (coding-focused) mode.
+///
+/// Keep this list and `tools::defs()` PascalCase names in sync. Desktop-only tools
+/// (`PetControl`, `Preview`, `Image*`, `Screenshot`, `ComputerUse`, `DesktopUi`,
+/// `WebBrowser`, `Cron*`, `Task*`, `PushNotification`, `SendUserFile`,
+/// `AskUserQuestion`, `Enter/ExitPlanMode`, `Enter/ExitWorktree`, `ListPeers`,
+/// `SendMessage`, `SetWorkspace`, bridge/resource/plugin tools) are intentionally omitted.
+pub const CORE_TOOL_NAMES: [&str; 18] = [
+    "Read",
+    "Write",
+    "Edit",
+    "ApplyPatch",
+    "NotebookEdit",
+    "Glob",
+    "Grep",
+    "Cmd",
+    "PowerShell",
+    "SandboxExec",
+    "Agent",
+    "TodoWrite",
+    "TaskPhase",
+    "Skill",
+    "SessionSearch",
+    "MemorySearch",
+    "LSP",
+    "RepoMap",
+];
+
+/// Scenario-aware tool surface. `DesktopFull` is the default and keeps every tool
+/// (zero regression for the desktop GUI); `CodingCore` exposes only tools that make
+/// sense for headless coding agents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolProfile {
+    #[default]
+    DesktopFull,
+    CodingCore,
+}
+
+impl ToolProfile {
+    /// Read `LUNAC_TOOL_PROFILE`. Unknown values fall back to `DesktopFull` (fail-open:
+    /// a typo in the host config must never silently hide tools).
+    pub fn from_env() -> Self {
+        Self::parse(std::env::var(TOOL_PROFILE_ENV).ok().as_deref())
+    }
+
+    /// Pure parser: `coding` (or `core`) selects `CodingCore`; everything else,
+    /// including unset and `full`, selects `DesktopFull`.
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("coding") | Some("core") => ToolProfile::CodingCore,
+            _ => ToolProfile::DesktopFull,
+        }
+    }
+
+    /// Whether a tool is exposed in this profile.
+    pub fn allows(self, name: &str) -> bool {
+        match self {
+            ToolProfile::DesktopFull => true,
+            ToolProfile::CodingCore => CORE_TOOL_NAMES.contains(&name),
+        }
+    }
+
+    /// Filter a schema list in place. `DesktopFull` is a no-op so the desktop path
+    /// stays byte-for-byte identical to the pre-CMD-084 tool list.
+    pub fn retain(self, defs: &mut Vec<Value>) {
+        if self == ToolProfile::DesktopFull {
+            return;
+        }
+        defs.retain(|def| {
+            def.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| self.allows(name))
+        });
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 1. Three-level lifecycle
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Explicit lifecycle phase. `Idle` and `Ended` are the only slow-loop boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecyclePhase {
+    Idle,
+    TurnRunning,
+    StepStreaming,
+    ToolExecuting,
+    Compacting,
+    Ended,
+}
+
+impl LifecyclePhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LifecyclePhase::Idle => "idle",
+            LifecyclePhase::TurnRunning => "turn_running",
+            LifecyclePhase::StepStreaming => "step_streaming",
+            LifecyclePhase::ToolExecuting => "tool_executing",
+            LifecyclePhase::Compacting => "compacting",
+            LifecyclePhase::Ended => "ended",
+        }
+    }
+
+    /// Whether the slow loop is allowed to drain at this boundary.
+    pub fn is_slow_loop_boundary(self) -> bool {
+        matches!(self, LifecyclePhase::Idle | LifecyclePhase::Ended)
+    }
+}
+
+/// Aggregate session metrics for controlled-variable A/B benchmarks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionMetrics {
+    pub turns: u64,
+    pub steps: u64,
+    pub tool_calls: u64,
+    pub tool_failures: u64,
+    pub repeat_reads: u64,
+    pub compactions: u64,
+    pub prefix_drifts: u64,
+    /// Completed `Agent` subagent runs (CMD-084).
+    pub subagent_runs: u64,
+    /// Aggregate wall-clock time spent inside subagent runs (CMD-084).
+    pub subagent_wall_ms: u64,
+    pub total_input_tokens: u64,
+    pub total_cache_read_tokens: u64,
+    pub total_cache_create_tokens: u64,
+    pub total_output_tokens: u64,
+    pub wall_ms: u64,
+}
+
+impl SessionMetrics {
+    /// Prefix-cache hit ratio = `read / (input + read + create)`.
+    ///
+    /// Matches the ratio the existing agent log prints per request, so harness numbers
+    /// can be compared directly against historical `usage-*.jsonl` data.
+    pub fn cache_hit_ratio(&self) -> f64 {
+        let denominator = self
+            .total_input_tokens
+            .saturating_add(self.total_cache_read_tokens)
+            .saturating_add(self.total_cache_create_tokens);
+        if denominator == 0 {
+            0.0
+        } else {
+            self.total_cache_read_tokens as f64 / denominator as f64
+        }
+    }
+
+    /// Stable JSON shape for `D:\test` run comparisons.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "turns": self.turns,
+            "steps": self.steps,
+            "tool_calls": self.tool_calls,
+            "tool_failures": self.tool_failures,
+            "repeat_reads": self.repeat_reads,
+            "compactions": self.compactions,
+            "prefix_drifts": self.prefix_drifts,
+            "subagent_runs": self.subagent_runs,
+            "subagent_wall_ms": self.subagent_wall_ms,
+            "total_input_tokens": self.total_input_tokens,
+            "total_cache_read_tokens": self.total_cache_read_tokens,
+            "total_cache_create_tokens": self.total_cache_create_tokens,
+            "total_output_tokens": self.total_output_tokens,
+            "cache_hit_ratio": self.cache_hit_ratio(),
+            "wall_ms": self.wall_ms,
+        })
+    }
+}
+
+/// Explicit session -> turn -> step state machine with deterministic counters.
+#[derive(Debug)]
+pub struct SessionTracker {
+    pub session_id: String,
+    pub turn_index: u64,
+    pub step_index: u64,
+    pub phase: LifecyclePhase,
+    pub metrics: SessionMetrics,
+    read_keys: HashMap<String, u32>,
+}
+
+impl SessionTracker {
+    pub fn new(session_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            turn_index: 0,
+            step_index: 0,
+            phase: LifecyclePhase::Idle,
+            metrics: SessionMetrics::default(),
+            read_keys: HashMap::new(),
+        }
+    }
+
+    /// Start a new user turn. Turn indices are 1-based; step index restarts at 0.
+    pub fn begin_turn(&mut self) -> u64 {
+        self.turn_index = self.turn_index.saturating_add(1);
+        self.step_index = 0;
+        self.phase = LifecyclePhase::TurnRunning;
+        self.metrics.turns = self.turn_index;
+        // CMD-086: repeat-read detection is **per turn** (the nudge hint says so).
+        self.read_keys.clear();
+        self.turn_index
+    }
+
+    /// Start a model round inside the current turn. Step indices are 1-based.
+    pub fn begin_step(&mut self) -> u64 {
+        self.step_index = self.step_index.saturating_add(1);
+        self.phase = LifecyclePhase::StepStreaming;
+        self.metrics.steps = self.metrics.steps.saturating_add(1);
+        self.step_index
+    }
+
+    /// Mark the turn as compacting (used by explicit compaction boundaries).
+    pub fn begin_compaction(&mut self) {
+        self.phase = LifecyclePhase::Compacting;
+    }
+
+    /// Record a completed tool call. `target_key` drives repeat-read detection.
+    pub fn record_tool_call(
+        &mut self,
+        tool: &str,
+        target_key: &str,
+        ok: bool,
+        _elapsed_ms: u64,
+    ) {
+        self.phase = LifecyclePhase::ToolExecuting;
+        self.metrics.tool_calls = self.metrics.tool_calls.saturating_add(1);
+        if !ok {
+            self.metrics.tool_failures = self.metrics.tool_failures.saturating_add(1);
+        }
+        if is_read_tool(tool) && !target_key.is_empty() {
+            let seen = self.read_keys.entry(target_key.to_string()).or_insert(0);
+            *seen = seen.saturating_add(1);
+            if *seen > 1 {
+                self.metrics.repeat_reads = self.metrics.repeat_reads.saturating_add(1);
+            }
+        }
+    }
+
+    /// Record one model round's usage sample.
+    pub fn record_usage(&mut self, input: u64, cache_read: u64, cache_create: u64, output: u64) {
+        self.metrics.total_input_tokens = self.metrics.total_input_tokens.saturating_add(input);
+        self.metrics.total_cache_read_tokens = self
+            .metrics
+            .total_cache_read_tokens
+            .saturating_add(cache_read);
+        self.metrics.total_cache_create_tokens = self
+            .metrics
+            .total_cache_create_tokens
+            .saturating_add(cache_create);
+        self.metrics.total_output_tokens =
+            self.metrics.total_output_tokens.saturating_add(output);
+    }
+
+    /// Record one compaction event. `kind` is an audit label (`auto`, `manual`, ...).
+    pub fn record_compaction(&mut self, _kind: &str) {
+        self.phase = LifecyclePhase::Compacting;
+        self.metrics.compactions = self.metrics.compactions.saturating_add(1);
+    }
+
+    /// Close the current turn. The session stays alive in `Idle`.
+    pub fn end_turn(&mut self, _stop_reason: &str) {
+        self.phase = LifecyclePhase::Idle;
+        self.step_index = 0;
+    }
+
+    /// Terminal transition. No further turns are expected after this.
+    pub fn end_session(&mut self) {
+        self.phase = LifecyclePhase::Ended;
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 2. Append-only event-sourced session log
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Immutable structured event. Every lifecycle transition / tool stage / compaction /
+/// drift becomes exactly one JSONL line when a trace sink is configured.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SessionEvent {
+    SessionStarted {
+        session_id: String,
+    },
+    TurnStarted {
+        session_id: String,
+        turn: u64,
+    },
+    StepStarted {
+        session_id: String,
+        turn: u64,
+        step: u64,
+    },
+    ToolStage {
+        session_id: String,
+        turn: u64,
+        step: u64,
+        tool: String,
+        stage: String,
+        target_key: String,
+        ok: Option<bool>,
+        elapsed_ms: u64,
+    },
+    PrefixDriftDetected {
+        session_id: String,
+        expected: u64,
+        actual: u64,
+        chars: usize,
+    },
+    CompactionTriggered {
+        session_id: String,
+        turn: u64,
+        kind: String,
+    },
+    /// One completed `Agent` subagent run (CMD-084 telemetry).
+    SubagentFinished {
+        session_id: String,
+        role: String,
+        elapsed_ms: u64,
+        ok: bool,
+    },
+    TurnFinished {
+        session_id: String,
+        turn: u64,
+        stop_reason: String,
+        steps: u64,
+    },
+    SessionEnded {
+        session_id: String,
+        metrics: SessionMetrics,
+    },
+}
+
+impl SessionEvent {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            SessionEvent::SessionStarted { .. } => "session_started",
+            SessionEvent::TurnStarted { .. } => "turn_started",
+            SessionEvent::StepStarted { .. } => "step_started",
+            SessionEvent::ToolStage { .. } => "tool_stage",
+            SessionEvent::PrefixDriftDetected { .. } => "prefix_drift_detected",
+            SessionEvent::CompactionTriggered { .. } => "compaction_triggered",
+            SessionEvent::SubagentFinished { .. } => "subagent_finished",
+            SessionEvent::TurnFinished { .. } => "turn_finished",
+            SessionEvent::SessionEnded { .. } => "session_ended",
+        }
+    }
+
+    /// Stable JSON representation. One event -> one line.
+    pub fn to_json(&self) -> Value {
+        let mut value = match self {
+            SessionEvent::SessionStarted { session_id } => json!({
+                "type": self.kind(),
+                "session_id": session_id,
+            }),
+            SessionEvent::TurnStarted { session_id, turn } => json!({
+                "type": self.kind(),
+                "session_id": session_id,
+                "turn": turn,
+            }),
+            SessionEvent::StepStarted {
+                session_id,
+                turn,
+                step,
+            } => json!({
+                "type": self.kind(),
+                "session_id": session_id,
+                "turn": turn,
+                "step": step,
+            }),
+            SessionEvent::ToolStage {
+                session_id,
+                turn,
+                step,
+                tool,
+                stage,
+                target_key,
+                ok,
+                elapsed_ms,
+            } => json!({
+                "type": self.kind(),
+                "session_id": session_id,
+                "turn": turn,
+                "step": step,
+                "tool": tool,
+                "stage": stage,
+                "target_key": target_key,
+                "ok": ok,
+                "elapsed_ms": elapsed_ms,
+            }),
+            SessionEvent::PrefixDriftDetected {
+                session_id,
+                expected,
+                actual,
+                chars,
+            } => json!({
+                "type": self.kind(),
+                "session_id": session_id,
+                "expected": format!("{expected:016x}"),
+                "actual": format!("{actual:016x}"),
+                "chars": chars,
+            }),
+            SessionEvent::CompactionTriggered {
+                session_id,
+                turn,
+                kind,
+            } => json!({
+                "type": self.kind(),
+                "session_id": session_id,
+                "turn": turn,
+                "kind": kind,
+            }),
+            SessionEvent::SubagentFinished {
+                session_id,
+                role,
+                elapsed_ms,
+                ok,
+            } => json!({
+                "type": self.kind(),
+                "session_id": session_id,
+                "role": role,
+                "elapsed_ms": elapsed_ms,
+                "ok": ok,
+            }),
+            SessionEvent::TurnFinished {
+                session_id,
+                turn,
+                stop_reason,
+                steps,
+            } => json!({
+                "type": self.kind(),
+                "session_id": session_id,
+                "turn": turn,
+                "stop_reason": stop_reason,
+                "steps": steps,
+            }),
+            SessionEvent::SessionEnded {
+                session_id,
+                metrics,
+            } => json!({
+                "type": self.kind(),
+                "session_id": session_id,
+                "metrics": metrics.to_json(),
+            }),
+        };
+        if let Some(object) = value.as_object_mut() {
+            object.insert("ts_ms".into(), json!(now_ms()));
+        }
+        value
+    }
+}
+
+/// Append-only log. Disk is touched **only** when a sink path is configured; otherwise
+/// events stay in memory (zero disk overhead).
+#[derive(Debug, Clone)]
+pub struct SessionLog {
+    path: Option<PathBuf>,
+    events: Vec<SessionEvent>,
+}
+
+impl SessionLog {
+    /// Read `LUNAC_SESSION_TRACE`. Unset / empty => in-memory only.
+    pub fn from_env() -> Self {
+        match std::env::var(SESSION_TRACE_ENV) {
+            Ok(path) if !path.trim().is_empty() => Self::at(path),
+            _ => Self::disabled(),
+        }
+    }
+
+    /// In-memory only (no file sink).
+    pub fn disabled() -> Self {
+        Self {
+            path: None,
+            events: Vec::new(),
+        }
+    }
+
+    /// In-memory plus append-only JSONL sink at `path`.
+    pub fn at(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: Some(path.into()),
+            events: Vec::new(),
+        }
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.path.is_some()
+    }
+
+    /// Append one immutable event. When a sink is configured, a complete line is written
+    /// with a single `write_all` on an `append(true)` handle (one line per event).
+    pub fn append(&mut self, event: SessionEvent) {
+        if let Some(path) = &self.path {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+                let mut line =
+                    serde_json::to_string(&event.to_json()).unwrap_or_else(|_| "{}".into());
+                line.push('\n');
+                let _ = file.write_all(line.as_bytes());
+                let _ = file.flush();
+            }
+        }
+        self.events.push(event);
+    }
+
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    pub fn events(&self) -> &[SessionEvent] {
+        &self.events
+    }
+}
+
+/// Read a JSONL trace file back into values (test / benchmark helper).
+pub fn read_jsonl(path: &Path) -> Vec<Value> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 4. Prefix-cache-safe context assembly
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Result of comparing the observed prefix against the frozen baseline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefixCheck {
+    /// No baseline existed yet; this observation became the baseline.
+    Frozen,
+    /// Observed text matches the frozen prefix.
+    Stable,
+    /// Observed text drifted from the frozen prefix.
+    Drifted { expected: u64, actual: u64 },
+}
+
+/// Immutable session prefix (system prompt + persona + static tool schemas).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrozenPrefix {
+    text: String,
+    fingerprint: u64,
+}
+
+impl FrozenPrefix {
+    pub fn new(text: impl Into<String>) -> Self {
+        let text = text.into();
+        let fingerprint = fnv1a_64(text.as_bytes());
+        Self { text, fingerprint }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn fingerprint(&self) -> u64 {
+        self.fingerprint
+    }
+
+    pub fn len_chars(&self) -> usize {
+        self.text.chars().count()
+    }
+}
+
+/// Non-accumulative per-turn dynamic context. Cleared at every turn boundary; never
+/// mutates [`FrozenPrefix`] and never gets appended to the permanent message history.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnOverlay {
+    sections: Vec<(String, String)>,
+}
+
+impl TurnOverlay {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, kind: impl Into<String>, content: impl Into<String>) {
+        self.sections.push((kind.into(), content.into()));
+    }
+
+    pub fn clear(&mut self) {
+        self.sections.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sections
+            .iter()
+            .all(|(_, content)| content.trim().is_empty())
+    }
+
+    pub fn len(&self) -> usize {
+        self.sections.len()
+    }
+
+    /// Deterministic rendering (insertion order, blank sections skipped).
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        for (kind, content) in &self.sections {
+            if content.trim().is_empty() {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push('[');
+            out.push_str(kind);
+            out.push_str("]\n");
+            out.push_str(content);
+        }
+        out
+    }
+}
+
+/// Frozen prefix + turn overlay. `verify_prefix` never rewrites the baseline.
+#[derive(Debug, Clone)]
+pub struct ContextAssembler {
+    frozen: Option<FrozenPrefix>,
+    overlay: TurnOverlay,
+}
+
+impl ContextAssembler {
+    /// Start with an explicit baseline.
+    pub fn new(prefix: impl Into<String>) -> Self {
+        Self {
+            frozen: Some(FrozenPrefix::new(prefix)),
+            overlay: TurnOverlay::new(),
+        }
+    }
+
+    /// Start without a baseline; the first `verify_prefix` call freezes it.
+    pub fn unfrozen() -> Self {
+        Self {
+            frozen: None,
+            overlay: TurnOverlay::new(),
+        }
+    }
+
+    /// Freeze (or re-freeze explicitly at process start) the baseline.
+    pub fn freeze(&mut self, prefix: impl Into<String>) -> u64 {
+        let frozen = FrozenPrefix::new(prefix);
+        let fingerprint = frozen.fingerprint();
+        self.frozen = Some(frozen);
+        fingerprint
+    }
+
+    pub fn frozen(&self) -> Option<&FrozenPrefix> {
+        self.frozen.as_ref()
+    }
+
+    pub fn fingerprint(&self) -> Option<u64> {
+        self.frozen.as_ref().map(FrozenPrefix::fingerprint)
+    }
+
+    /// Clear the overlay at the turn boundary (non-accumulative rule).
+    pub fn begin_turn(&mut self) {
+        self.overlay.clear();
+    }
+
+    pub fn overlay_mut(&mut self) -> &mut TurnOverlay {
+        &mut self.overlay
+    }
+
+    pub fn overlay(&self) -> &TurnOverlay {
+        &self.overlay
+    }
+
+    pub fn render_overlay(&self) -> String {
+        self.overlay.render()
+    }
+
+    /// Compare `observed` with the frozen baseline.
+    ///
+    /// Lazy freeze: if no baseline exists yet, `observed` becomes it (returns `Frozen`).
+    /// The baseline is never silently updated after that; drift is reported up.
+    pub fn prefix_check(&mut self, observed: &str) -> PrefixCheck {
+        match &self.frozen {
+            None => {
+                self.frozen = Some(FrozenPrefix::new(observed));
+                PrefixCheck::Frozen
+            }
+            Some(frozen) if frozen.text == observed => PrefixCheck::Stable,
+            Some(frozen) => PrefixCheck::Drifted {
+                expected: frozen.fingerprint,
+                actual: fnv1a_64(observed.as_bytes()),
+            },
+        }
+    }
+
+    /// `true` when the prefix is stable (or was just frozen).
+    pub fn verify_prefix(&mut self, observed: &str) -> bool {
+        !matches!(
+            self.prefix_check(observed),
+            PrefixCheck::Drifted { .. }
+        )
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 5. Fast-loop / slow-loop isolation
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Read-only signal handed from the fast loop to the slow loop.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CognitiveEvent {
+    ToolObserved {
+        tool: String,
+        target_key: String,
+        ok: bool,
+    },
+    TurnCompleted {
+        turn: u64,
+        stop_reason: String,
+        steps: u64,
+    },
+    SessionCompleted {
+        session_id: String,
+        metrics: SessionMetrics,
+    },
+}
+
+/// Bounded ring queue. `drain_on_boundary` is the **only** way out, and it refuses to
+/// drain unless the lifecycle phase is `Idle` or `Ended` (anti-loop invariant).
+#[derive(Debug, Clone)]
+pub struct SlowLoopQueue {
+    capacity: usize,
+    items: VecDeque<CognitiveEvent>,
+    dropped: u64,
+}
+
+impl SlowLoopQueue {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            items: VecDeque::new(),
+            dropped: 0,
+        }
+    }
+
+    /// Non-blocking push. When full, the oldest item is dropped.
+    pub fn push(&mut self, event: CognitiveEvent) {
+        if self.items.len() >= self.capacity {
+            self.items.pop_front();
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        self.items.push_back(event);
+    }
+
+    /// Drain **only** at `Idle` / `Ended`. Mid-step calls return an empty vec and leave
+    /// queued items untouched.
+    pub fn drain_on_boundary(&mut self, phase: LifecyclePhase) -> Vec<CognitiveEvent> {
+        if !phase.is_slow_loop_boundary() {
+            return Vec::new();
+        }
+        self.items.drain(..).collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 3. Structured 5-stage tool pipeline
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Explicit stage ordering. The runner visits these in order and records each one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolStage {
+    PreExecute,
+    Guard,
+    Execute,
+    PostExecute,
+    FormatResult,
+}
+
+impl ToolStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ToolStage::PreExecute => "pre_execute",
+            ToolStage::Guard => "guard",
+            ToolStage::Execute => "execute",
+            ToolStage::PostExecute => "post_execute",
+            ToolStage::FormatResult => "format_result",
+        }
+    }
+}
+
+/// Deterministic guard outcome. Safety policy lives strictly in `Guard`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuardVerdict {
+    Allow,
+    Deny(String),
+    RequireApproval(String),
+}
+
+/// Normalized tool invocation handed to the pipeline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolExecutionRequest {
+    pub id: String,
+    pub tool: String,
+    pub target_key: String,
+    pub input: Value,
+}
+
+impl ToolExecutionRequest {
+    pub fn new(tool: impl Into<String>, target_key: impl Into<String>, input: Value) -> Self {
+        let tool = tool.into();
+        let target_key = target_key.into();
+        let id = format!("call-{:016x}", fnv1a_64(target_key.as_bytes()));
+        Self {
+            id,
+            tool,
+            target_key,
+            input,
+        }
+    }
+
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = id.into();
+        self
+    }
+}
+
+/// Pipeline outcome. `stages` is the exact visited prefix (useful for tests / audits).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolExecutionResult {
+    pub tool: String,
+    pub target_key: String,
+    pub ok: bool,
+    pub denied: bool,
+    pub requires_approval: bool,
+    pub output: String,
+    pub stages: Vec<ToolStage>,
+}
+
+fn emit_stage(
+    log: &mut SessionLog,
+    session_id: &str,
+    turn: u64,
+    step: u64,
+    request: &ToolExecutionRequest,
+    stage: ToolStage,
+    ok: Option<bool>,
+    elapsed_ms: u64,
+) {
+    log.append(SessionEvent::ToolStage {
+        session_id: session_id.to_string(),
+        turn,
+        step,
+        tool: request.tool.clone(),
+        stage: stage.as_str().to_string(),
+        target_key: request.target_key.clone(),
+        ok,
+        elapsed_ms,
+    });
+}
+
+/// Execute the five stages in order.
+///
+/// `PostExecute` **returns `()`**: it cannot inject a synchronous reflection loop or
+/// alter the result. The runner then pushes exactly one read-only [`CognitiveEvent`]
+/// into the slow-loop queue, which only drains on `Idle` / `Ended`.
+///
+/// `Guard(Deny)` / `Guard(RequireApproval)` short-circuit before `Execute`.
+pub fn run_pipeline<P, G, E, O, F>(
+    log: &mut SessionLog,
+    slow_loop: &mut SlowLoopQueue,
+    session_id: &str,
+    turn: u64,
+    step: u64,
+    request: &ToolExecutionRequest,
+    mut pre_execute: P,
+    mut guard: G,
+    mut execute: E,
+    mut post_execute: O,
+    mut format_result: F,
+) -> ToolExecutionResult
+where
+    P: FnMut(&ToolExecutionRequest),
+    G: FnMut(&ToolExecutionRequest) -> GuardVerdict,
+    E: FnMut(&ToolExecutionRequest) -> (bool, String),
+    O: FnMut(&ToolExecutionRequest, bool),
+    F: FnMut(&ToolExecutionRequest, bool, String) -> String,
+{
+    let started = Instant::now();
+    let mut stages = Vec::with_capacity(5);
+
+    // Stage 1: PreExecute
+    stages.push(ToolStage::PreExecute);
+    pre_execute(request);
+    emit_stage(
+        log,
+        session_id,
+        turn,
+        step,
+        request,
+        ToolStage::PreExecute,
+        None,
+        started.elapsed().as_millis() as u64,
+    );
+
+    // Stage 2: Guard
+    stages.push(ToolStage::Guard);
+    let verdict = guard(request);
+    let allowed = matches!(verdict, GuardVerdict::Allow);
+    emit_stage(
+        log,
+        session_id,
+        turn,
+        step,
+        request,
+        ToolStage::Guard,
+        Some(allowed),
+        started.elapsed().as_millis() as u64,
+    );
+    match verdict {
+        GuardVerdict::Allow => {}
+        GuardVerdict::Deny(reason) => {
+            return ToolExecutionResult {
+                tool: request.tool.clone(),
+                target_key: request.target_key.clone(),
+                ok: false,
+                denied: true,
+                requires_approval: false,
+                output: reason,
+                stages,
+            };
+        }
+        GuardVerdict::RequireApproval(reason) => {
+            return ToolExecutionResult {
+                tool: request.tool.clone(),
+                target_key: request.target_key.clone(),
+                ok: false,
+                denied: false,
+                requires_approval: true,
+                output: format!("approval required: {reason}"),
+                stages,
+            };
+        }
+    }
+
+    // Stage 3: Execute
+    stages.push(ToolStage::Execute);
+    let (ok, raw_output) = execute(request);
+    emit_stage(
+        log,
+        session_id,
+        turn,
+        step,
+        request,
+        ToolStage::Execute,
+        Some(ok),
+        started.elapsed().as_millis() as u64,
+    );
+
+    // Stage 4: PostExecute — read-only observation only.
+    stages.push(ToolStage::PostExecute);
+    post_execute(request, ok);
+    emit_stage(
+        log,
+        session_id,
+        turn,
+        step,
+        request,
+        ToolStage::PostExecute,
+        Some(ok),
+        started.elapsed().as_millis() as u64,
+    );
+    slow_loop.push(CognitiveEvent::ToolObserved {
+        tool: request.tool.clone(),
+        target_key: request.target_key.clone(),
+        ok,
+    });
+
+    // Stage 5: FormatResult
+    stages.push(ToolStage::FormatResult);
+    let output = format_result(request, ok, raw_output);
+    emit_stage(
+        log,
+        session_id,
+        turn,
+        step,
+        request,
+        ToolStage::FormatResult,
+        Some(ok),
+        started.elapsed().as_millis() as u64,
+    );
+
+    ToolExecutionResult {
+        tool: request.tool.clone(),
+        target_key: request.target_key.clone(),
+        ok,
+        denied: false,
+        requires_approval: false,
+        output,
+        stages,
+    }
+}
+
+/// Convenience runner bound to a trace context.
+#[derive(Debug)]
+pub struct ToolPipeline<'a> {
+    pub log: &'a mut SessionLog,
+    pub slow_loop: &'a mut SlowLoopQueue,
+    pub session_id: &'a str,
+    pub turn: u64,
+    pub step: u64,
+}
+
+impl<'a> ToolPipeline<'a> {
+    pub fn new(
+        log: &'a mut SessionLog,
+        slow_loop: &'a mut SlowLoopQueue,
+        session_id: &'a str,
+        turn: u64,
+        step: u64,
+    ) -> Self {
+        Self {
+            log,
+            slow_loop,
+            session_id,
+            turn,
+            step,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run<P, G, E, O, F>(
+        &mut self,
+        request: &ToolExecutionRequest,
+        pre_execute: P,
+        guard: G,
+        execute: E,
+        post_execute: O,
+        format_result: F,
+    ) -> ToolExecutionResult
+    where
+        P: FnMut(&ToolExecutionRequest),
+        G: FnMut(&ToolExecutionRequest) -> GuardVerdict,
+        E: FnMut(&ToolExecutionRequest) -> (bool, String),
+        O: FnMut(&ToolExecutionRequest, bool),
+        F: FnMut(&ToolExecutionRequest, bool, String) -> String,
+    {
+        run_pipeline(
+            self.log,
+            self.slow_loop,
+            self.session_id,
+            self.turn,
+            self.step,
+            request,
+            pre_execute,
+            guard,
+            execute,
+            post_execute,
+            format_result,
+        )
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Session-level facade used by `main.rs`
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Session-scoped facade. `main.rs` creates exactly one per agent process.
+#[derive(Debug)]
+pub struct SessionHarness {
+    pub tracker: SessionTracker,
+    pub log: SessionLog,
+    pub context: ContextAssembler,
+    pub slow_loop: SlowLoopQueue,
+    /// CMD-086: detachable heuristics (`LUNAC_HARNESS_HEURISTICS=0` disables them).
+    pub heuristics: HeuristicsConfig,
+    /// CMD-100: fingerprints of successfully read file ranges, keyed by
+    /// [`read_cache_key`]. Invalidated on every mutating tool call.
+    read_cache: HashMap<String, ReadFingerprint>,
+    started: Instant,
+}
+
+impl SessionHarness {
+    /// Create a harness, honouring `LUNAC_SESSION_TRACE` for the JSONL sink.
+    pub fn new(session_id: impl Into<String>) -> Self {
+        Self::with_heuristics(session_id, HeuristicsConfig::from_env())
+    }
+
+    /// Create a harness with explicit heuristics (tests / future per-model policy).
+    pub fn with_heuristics(session_id: impl Into<String>, heuristics: HeuristicsConfig) -> Self {
+        let session_id = session_id.into();
+        let mut log = SessionLog::from_env();
+        log.append(SessionEvent::SessionStarted {
+            session_id: session_id.clone(),
+        });
+        Self {
+            tracker: SessionTracker::new(session_id),
+            log,
+            context: ContextAssembler::unfrozen(),
+            slow_loop: SlowLoopQueue::new(SLOW_LOOP_CAPACITY),
+            heuristics,
+            read_cache: HashMap::new(),
+            started: Instant::now(),
+        }
+    }
+
+    /// Explicitly freeze the immutable session prefix.
+    pub fn freeze_prefix(&mut self, prefix: impl Into<String>) -> u64 {
+        self.context.freeze(prefix)
+    }
+
+    pub fn begin_turn(&mut self) -> u64 {
+        // Non-accumulative overlay: every turn starts from a clean slate.
+        self.context.begin_turn();
+        let turn = self.tracker.begin_turn();
+        self.log.append(SessionEvent::TurnStarted {
+            session_id: self.tracker.session_id.clone(),
+            turn,
+        });
+        turn
+    }
+
+    pub fn begin_step(&mut self) -> u64 {
+        let step = self.tracker.begin_step();
+        self.log.append(SessionEvent::StepStarted {
+            session_id: self.tracker.session_id.clone(),
+            turn: self.tracker.turn_index,
+            step,
+        });
+        step
+    }
+
+    pub fn record_tool_call(&mut self, tool: &str, target_key: &str, ok: bool, elapsed_ms: u64) {
+        self.tracker
+            .record_tool_call(tool, target_key, ok, elapsed_ms);
+        self.log.append(SessionEvent::ToolStage {
+            session_id: self.tracker.session_id.clone(),
+            turn: self.tracker.turn_index,
+            step: self.tracker.step_index,
+            tool: tool.to_string(),
+            stage: ToolStage::Execute.as_str().to_string(),
+            target_key: target_key.to_string(),
+            ok: Some(ok),
+            elapsed_ms,
+        });
+        self.slow_loop.push(CognitiveEvent::ToolObserved {
+            tool: tool.to_string(),
+            target_key: target_key.to_string(),
+            ok,
+        });
+    }
+
+    /// CMD-086: one-line hint when the same target was read `>= threshold` times this
+    /// turn. `None` when the heuristics are detached (`LUNAC_HARNESS_HEURISTICS=0`).
+    ///
+    /// Call **after** [`Self::record_tool_call`] so the current read is counted.
+    pub fn repeat_read_nudge(&self, target_key: &str) -> Option<&'static str> {
+        if self.heuristics.repeat_read_nudge_threshold == 0 || target_key.is_empty() {
+            return None;
+        }
+        let seen = *self.tracker.read_keys.get(target_key)?;
+        (seen >= self.heuristics.repeat_read_nudge_threshold as u32).then_some(REPEAT_READ_NUDGE)
+    }
+
+    /// CMD-100: compact stub when this exact `Read` range was already returned and the
+    /// file has not changed since (`mtime_ms` + `len` still match).
+    ///
+    /// `None` means "run the real `Read`": the range was never read, the file changed,
+    /// or the heuristic is detached (`LUNAC_HARNESS_HEURISTICS=0`).
+    pub fn check_unchanged_read(
+        &self,
+        key: &str,
+        path: &str,
+        mtime_ms: u128,
+        len: u64,
+    ) -> Option<String> {
+        if !self.heuristics.dedup_unchanged_reads {
+            return None;
+        }
+        let fingerprint = self.read_cache.get(key)?;
+        if fingerprint.mtime_ms != mtime_ms || fingerprint.len != len {
+            return None;
+        }
+        Some(format!(
+            "[未变更已读] {path}（与前文已读范围完全一致且文件未修改，共 {len} 字节；请直接复用前文内容，勿重复 Read）"
+        ))
+    }
+
+    /// CMD-100: remember the fingerprint of a successfully read range.
+    pub fn record_read_fingerprint(&mut self, key: String, mtime_ms: u128, len: u64) {
+        if !self.heuristics.dedup_unchanged_reads {
+            return;
+        }
+        self.read_cache.insert(key, ReadFingerprint { mtime_ms, len });
+    }
+
+    /// CMD-100: drop cached read fingerprints after a tool that may have changed files.
+    ///
+    /// `Write` / `Edit` / `NotebookEdit` evict only that file's ranges (or everything
+    /// when the path cannot be parsed). `ApplyPatch` / shell tools clear the whole map:
+    /// they can touch arbitrary files, so any cached range is untrustworthy.
+    pub fn invalidate_read_cache_for(&mut self, tool_name: &str, input: &Value) {
+        match tool_name {
+            "Write" | "Edit" | "NotebookEdit" => {
+                let path = input
+                    .get("file_path")
+                    .or_else(|| input.get("notebook_path"))
+                    .or_else(|| input.get("path"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty());
+                match path {
+                    Some(target) => {
+                        self.read_cache.retain(|key, _| {
+                            let cached_path = key
+                                .split('\u{1f}')
+                                .next()
+                                .unwrap_or_default();
+                            !same_file_spelling(cached_path, target)
+                        });
+                    }
+                    None => self.read_cache.clear(),
+                }
+            }
+            "ApplyPatch" | "Cmd" | "PowerShell" | "SandboxExec" => self.read_cache.clear(),
+            _ => {}
+        }
+    }
+
+    pub fn record_usage(&mut self, input: u64, cache_read: u64, cache_create: u64, output: u64) {
+        self.tracker
+            .record_usage(input, cache_read, cache_create, output);
+    }
+
+    /// Record a compaction and emit a `CompactionTriggered` trace event.
+    pub fn record_compaction(&mut self, kind: &str) {
+        self.tracker.record_compaction(kind);
+        self.log.append(SessionEvent::CompactionTriggered {
+            session_id: self.tracker.session_id.clone(),
+            turn: self.tracker.turn_index,
+            kind: kind.to_string(),
+        });
+    }
+
+    /// Record one completed `Agent` subagent run (CMD-084).
+    ///
+    /// Aggregates into [`SessionMetrics`] (`subagent_runs` / `subagent_wall_ms`) and
+    /// emits exactly one [`SessionEvent::SubagentFinished`] trace event. Called from
+    /// `main.rs` when an `Agent` tool call has finished (foreground path).
+    pub fn record_subagent_run(&mut self, role: &str, elapsed_ms: u64, ok: bool) {
+        self.tracker.metrics.subagent_runs =
+            self.tracker.metrics.subagent_runs.saturating_add(1);
+        self.tracker.metrics.subagent_wall_ms = self
+            .tracker
+            .metrics
+            .subagent_wall_ms
+            .saturating_add(elapsed_ms);
+        self.log.append(SessionEvent::SubagentFinished {
+            session_id: self.tracker.session_id.clone(),
+            role: role.to_string(),
+            elapsed_ms,
+            ok,
+        });
+    }
+
+    /// Verify the frozen prefix. Emits `PrefixDriftDetected` on drift.
+    /// Returns `true` when stable (or when this call froze the baseline).
+    pub fn verify_prefix(&mut self, observed: &str) -> bool {
+        match self.context.prefix_check(observed) {
+            PrefixCheck::Drifted { expected, actual } => {
+                self.tracker.metrics.prefix_drifts =
+                    self.tracker.metrics.prefix_drifts.saturating_add(1);
+                self.log.append(SessionEvent::PrefixDriftDetected {
+                    session_id: self.tracker.session_id.clone(),
+                    expected,
+                    actual,
+                    chars: observed.chars().count(),
+                });
+                false
+            }
+            PrefixCheck::Frozen | PrefixCheck::Stable => true,
+        }
+    }
+
+    pub fn end_turn(&mut self, stop_reason: &str) {
+        let turn = self.tracker.turn_index;
+        let steps = self.tracker.step_index;
+        self.tracker.end_turn(stop_reason);
+        self.log.append(SessionEvent::TurnFinished {
+            session_id: self.tracker.session_id.clone(),
+            turn,
+            stop_reason: stop_reason.to_string(),
+            steps,
+        });
+        self.slow_loop.push(CognitiveEvent::TurnCompleted {
+            turn,
+            stop_reason: stop_reason.to_string(),
+            steps,
+        });
+    }
+
+    /// Terminal transition. Writes the metrics summary when a trace sink is configured.
+    pub fn end_session(&mut self) {
+        let metrics = self.metrics();
+        self.tracker.metrics.wall_ms = metrics.wall_ms;
+        self.tracker.end_session();
+        self.log.append(SessionEvent::SessionEnded {
+            session_id: self.tracker.session_id.clone(),
+            metrics: metrics.clone(),
+        });
+        self.slow_loop.push(CognitiveEvent::SessionCompleted {
+            session_id: self.tracker.session_id.clone(),
+            metrics,
+        });
+    }
+
+    pub fn metrics(&self) -> SessionMetrics {
+        let mut metrics = self.tracker.metrics.clone();
+        metrics.wall_ms = self.started.elapsed().as_millis() as u64;
+        metrics
+    }
+
+    pub fn metrics_json(&self) -> Value {
+        self.metrics().to_json()
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Unit tests
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_trace_path(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "lunac-harness-{tag}-{}-{nanos}.jsonl",
+            std::process::id()
+        ))
+    }
+
+    fn temp_checkpoint_path(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "lunac-checkpoint-{tag}-{}-{nanos}.json",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn lifecycle_transitions_and_counters() {
+        let mut tracker = SessionTracker::new("sess-test");
+        assert_eq!(tracker.phase, LifecyclePhase::Idle);
+        assert_eq!(tracker.turn_index, 0);
+
+        assert_eq!(tracker.begin_turn(), 1);
+        assert_eq!(tracker.phase, LifecyclePhase::TurnRunning);
+        assert_eq!(tracker.step_index, 0);
+
+        assert_eq!(tracker.begin_step(), 1);
+        assert_eq!(tracker.phase, LifecyclePhase::StepStreaming);
+        assert_eq!(tracker.begin_step(), 2);
+
+        tracker.record_tool_call("Read", "Read:a.rs", true, 5);
+        assert_eq!(tracker.phase, LifecyclePhase::ToolExecuting);
+
+        tracker.end_turn("success");
+        assert_eq!(tracker.phase, LifecyclePhase::Idle);
+        assert_eq!(tracker.step_index, 0);
+
+        assert_eq!(tracker.begin_turn(), 2);
+        assert_eq!(tracker.turn_index, 2);
+        assert_eq!(tracker.begin_step(), 1);
+        assert_eq!(tracker.metrics.turns, 2);
+        assert_eq!(tracker.metrics.steps, 3);
+
+        tracker.end_session();
+        assert_eq!(tracker.phase, LifecyclePhase::Ended);
+    }
+
+    #[test]
+    fn metrics_cache_hit_ratio_and_repeat_reads() {
+        let mut tracker = SessionTracker::new("sess-metrics");
+        tracker.record_usage(100, 900, 0, 50);
+        assert!((tracker.metrics.cache_hit_ratio() - 0.9).abs() < f64::EPSILON);
+
+        tracker.record_usage(0, 0, 100, 0);
+        let ratio = tracker.metrics.cache_hit_ratio();
+        assert!((ratio - 900.0 / 1100.0).abs() < 1e-9, "ratio={ratio}");
+        assert_eq!(tracker.metrics.total_cache_create_tokens, 100);
+
+        tracker.record_tool_call("Read", "Read:a.rs", true, 1);
+        assert_eq!(tracker.metrics.repeat_reads, 0);
+        tracker.record_tool_call("Read", "Read:a.rs", true, 1);
+        assert_eq!(tracker.metrics.repeat_reads, 1);
+        tracker.record_tool_call("Read", "Read:b.rs", false, 1);
+        assert_eq!(tracker.metrics.repeat_reads, 1);
+        tracker.record_tool_call("Read", "Read:a.rs", true, 1);
+        assert_eq!(tracker.metrics.repeat_reads, 2);
+        // Non-read tools never count as repeat reads.
+        tracker.record_tool_call("Edit", "Edit:a.rs", true, 1);
+        tracker.record_tool_call("Edit", "Edit:a.rs", true, 1);
+        assert_eq!(tracker.metrics.repeat_reads, 2);
+
+        assert_eq!(tracker.metrics.tool_calls, 6);
+        assert_eq!(tracker.metrics.tool_failures, 1);
+        assert_eq!(tracker.metrics.repeat_reads, 2);
+
+        let json = tracker.metrics.to_json();
+        assert_eq!(json["turns"], 0);
+        assert_eq!(json["repeat_reads"], 2);
+        assert!(json["cache_hit_ratio"].as_f64().is_some());
+    }
+
+    #[test]
+    fn jsonl_append_and_replay_roundtrip() {
+        let path = temp_trace_path("replay");
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut log = SessionLog::at(&path);
+            assert!(log.enabled());
+            log.append(SessionEvent::SessionStarted {
+                session_id: "sess-jsonl".into(),
+            });
+            log.append(SessionEvent::TurnStarted {
+                session_id: "sess-jsonl".into(),
+                turn: 1,
+            });
+            log.append(SessionEvent::TurnFinished {
+                session_id: "sess-jsonl".into(),
+                turn: 1,
+                stop_reason: "success".into(),
+                steps: 2,
+            });
+            assert_eq!(log.len(), 3);
+            assert_eq!(log.events().len(), 3);
+        }
+
+        let lines = read_jsonl(&path);
+        assert_eq!(lines.len(), 3, "one JSON line per event");
+        assert_eq!(lines[0]["type"], "session_started");
+        assert_eq!(lines[1]["type"], "turn_started");
+        assert_eq!(lines[2]["type"], "turn_finished");
+        assert_eq!(lines[2]["stop_reason"], "success");
+        assert!(lines[0]["ts_ms"].as_u64().is_some());
+        let _ = std::fs::remove_file(&path);
+
+        // In-memory only: no sink, no path, still records.
+        let mut memory_only = SessionLog::disabled();
+        assert!(!memory_only.enabled());
+        memory_only.append(SessionEvent::SessionStarted {
+            session_id: "mem".into(),
+        });
+        assert_eq!(memory_only.len(), 1);
+        assert!(memory_only.path().is_none());
+    }
+
+    #[test]
+    fn pipeline_runs_five_stages_in_order() {
+        use std::cell::RefCell;
+
+        let mut log = SessionLog::disabled();
+        let mut slow = SlowLoopQueue::new(8);
+        let request = ToolExecutionRequest::new(
+            "Read",
+            "Read:a.rs",
+            json!({ "file_path": "a.rs" }),
+        );
+        let visited = RefCell::new(Vec::<&'static str>::new());
+
+        let result = run_pipeline(
+            &mut log,
+            &mut slow,
+            "sess-pipe",
+            1,
+            1,
+            &request,
+            |_req| visited.borrow_mut().push("pre"),
+            |_req| {
+                visited.borrow_mut().push("guard");
+                GuardVerdict::Allow
+            },
+            |_req| {
+                visited.borrow_mut().push("execute");
+                (true, "done".to_string())
+            },
+            |_req, ok| {
+                visited.borrow_mut().push("post");
+                assert!(ok);
+            },
+            |_req, ok, raw| {
+                visited.borrow_mut().push("format");
+                assert!(ok);
+                format!("OK:{raw}")
+            },
+        );
+
+        assert_eq!(
+            *visited.borrow(),
+            vec!["pre", "guard", "execute", "post", "format"]
+        );
+        assert!(result.ok);
+        assert!(!result.denied);
+        assert!(!result.requires_approval);
+        assert_eq!(result.output, "OK:done");
+        assert_eq!(
+            result.stages,
+            vec![
+                ToolStage::PreExecute,
+                ToolStage::Guard,
+                ToolStage::Execute,
+                ToolStage::PostExecute,
+                ToolStage::FormatResult,
+            ]
+        );
+        // Five `ToolStage` events recorded.
+        assert_eq!(log.len(), 5);
+        assert!(log
+            .events()
+            .iter()
+            .all(|event| matches!(event, SessionEvent::ToolStage { .. })));
+        // PostExecute emitted exactly one read-only slow-loop event.
+        assert_eq!(slow.len(), 1);
+        assert!(slow.is_empty() == false);
+        let drained = slow.drain_on_boundary(LifecyclePhase::Idle);
+        assert_eq!(drained.len(), 1);
+        assert!(matches!(
+            drained[0],
+            CognitiveEvent::ToolObserved { ok: true, .. }
+        ));
+    }
+
+    #[test]
+    fn pipeline_guard_deny_short_circuits_execute() {
+        let mut log = SessionLog::disabled();
+        let mut slow = SlowLoopQueue::new(4);
+        let request =
+            ToolExecutionRequest::new("Bash", "Bash:rm -rf /", json!({ "command": "rm -rf /" }));
+        let mut executed = false;
+
+        let result = run_pipeline(
+            &mut log,
+            &mut slow,
+            "sess-deny",
+            1,
+            1,
+            &request,
+            |_req| {},
+            |_req| GuardVerdict::Deny("blocked by safety".into()),
+            |_req| {
+                executed = true;
+                (true, "should not run".to_string())
+            },
+            |_req, _ok| {},
+            |_req, _ok, raw| raw,
+        );
+
+        assert!(!executed, "Guard(Deny) must never reach Execute");
+        assert!(!result.ok);
+        assert!(result.denied);
+        assert_eq!(result.output, "blocked by safety");
+        assert_eq!(result.stages, vec![ToolStage::PreExecute, ToolStage::Guard]);
+        // No slow-loop event for a denied call (only Execute results are observed).
+        assert!(slow.is_empty());
+
+        // RequireApproval also short-circuits before Execute.
+        let mut executed_approval = false;
+        let approval = run_pipeline(
+            &mut log,
+            &mut slow,
+            "sess-approval",
+            1,
+            1,
+            &request,
+            |_req| {},
+            |_req| GuardVerdict::RequireApproval("needs a human".into()),
+            |_req| {
+                executed_approval = true;
+                (true, "nope".to_string())
+            },
+            |_req, _ok| {},
+            |_req, _ok, raw| raw,
+        );
+        assert!(!executed_approval);
+        assert!(approval.requires_approval);
+        assert!(!approval.ok);
+    }
+
+    #[test]
+    fn frozen_prefix_stability_and_drift_detection() {
+        let mut assembler = ContextAssembler::new("system+persona+tools");
+        let baseline = assembler.fingerprint().expect("explicit baseline");
+        assert_ne!(baseline, 0);
+        assert!(assembler.verify_prefix("system+persona+tools"));
+        assert!(assembler.verify_prefix("system+persona+tools"));
+        assert!(!assembler.verify_prefix("system+persona+tools+mutated"));
+        // The baseline is never silently repaired.
+        assert_eq!(assembler.fingerprint(), Some(baseline));
+        assert!(assembler.verify_prefix("system+persona+tools"));
+
+        // Lazy freeze: first observation becomes the baseline.
+        let mut lazy = ContextAssembler::unfrozen();
+        assert_eq!(
+            lazy.prefix_check("first-prefix"),
+            PrefixCheck::Frozen
+        );
+        assert!(lazy.verify_prefix("first-prefix"));
+        assert_eq!(
+            lazy.prefix_check("second-prefix"),
+            PrefixCheck::Drifted {
+                expected: fnv1a_64(b"first-prefix"),
+                actual: fnv1a_64(b"second-prefix"),
+            }
+        );
+
+        // Harness-level drift is counted and traced.
+        let mut harness = SessionHarness::new("sess-drift");
+        assert!(harness.verify_prefix("stable-prefix"));
+        assert!(harness.verify_prefix("stable-prefix"));
+        assert_eq!(harness.tracker.metrics.prefix_drifts, 0);
+        assert!(!harness.verify_prefix("changed-prefix"));
+        assert_eq!(harness.tracker.metrics.prefix_drifts, 1);
+        assert!(harness
+            .log
+            .events()
+            .iter()
+            .any(|event| matches!(event, SessionEvent::PrefixDriftDetected { .. })));
+    }
+
+    #[test]
+    fn turn_overlay_is_non_accumulative() {
+        let mut assembler = ContextAssembler::new("frozen-prefix");
+        let frozen_before = assembler.frozen().cloned().expect("frozen");
+
+        assembler.begin_turn();
+        assembler
+            .overlay_mut()
+            .push("memory", "remembered fact from turn 1");
+        assembler
+            .overlay_mut()
+            .push("workspace", "delta from turn 1");
+        let first = assembler.render_overlay();
+        assert!(first.contains("remembered fact from turn 1"));
+        assert!(first.contains("delta from turn 1"));
+        assert_eq!(assembler.overlay().len(), 2);
+
+        // Next turn boundary clears the overlay completely.
+        assembler.begin_turn();
+        assert_eq!(assembler.overlay().len(), 0);
+        assert!(assembler.overlay().is_empty());
+        assert_eq!(assembler.render_overlay(), "");
+        assert!(!assembler.render_overlay().contains("turn 1"));
+
+        // Frozen prefix is untouched by overlay rendering.
+        assert_eq!(assembler.frozen().cloned(), Some(frozen_before));
+    }
+
+    #[test]
+    fn slow_loop_drains_only_on_idle_or_ended() {
+        let mut queue = SlowLoopQueue::new(8);
+        queue.push(CognitiveEvent::TurnCompleted {
+            turn: 1,
+            stop_reason: "success".into(),
+            steps: 1,
+        });
+        queue.push(CognitiveEvent::ToolObserved {
+            tool: "Read".into(),
+            target_key: "Read:a.rs".into(),
+            ok: true,
+        });
+        assert_eq!(queue.len(), 2);
+        assert!(queue.is_empty() == false);
+
+        // Mid-step / mid-turn: nothing leaves the queue.
+        for phase in [
+            LifecyclePhase::TurnRunning,
+            LifecyclePhase::StepStreaming,
+            LifecyclePhase::ToolExecuting,
+            LifecyclePhase::Compacting,
+        ] {
+            let drained = queue.drain_on_boundary(phase);
+            assert!(drained.is_empty(), "drained mid-step at {phase:?}");
+            assert_eq!(queue.len(), 2);
+        }
+
+        assert_eq!(queue.drain_on_boundary(LifecyclePhase::Idle).len(), 2);
+        assert!(queue.is_empty());
+
+        // `Ended` is also a boundary.
+        queue.push(CognitiveEvent::SessionCompleted {
+            session_id: "sess".into(),
+            metrics: SessionMetrics::default(),
+        });
+        assert_eq!(queue.drain_on_boundary(LifecyclePhase::Ended).len(), 1);
+
+        // Bounded ring: oldest item is dropped when full.
+        let mut bounded = SlowLoopQueue::new(2);
+        for turn in 1..=3 {
+            bounded.push(CognitiveEvent::TurnCompleted {
+                turn,
+                stop_reason: "success".into(),
+                steps: 0,
+            });
+        }
+        assert_eq!(bounded.len(), 2);
+        assert_eq!(bounded.dropped(), 1);
+        let items = bounded.drain_on_boundary(LifecyclePhase::Idle);
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items[0],
+            CognitiveEvent::TurnCompleted {
+                turn: 2,
+                stop_reason: "success".into(),
+                steps: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn harness_session_summary_and_target_keys() {        let mut harness = SessionHarness::new("sess-summary");
+        harness.begin_turn();
+        harness.begin_step();
+        harness.record_usage(1000, 9000, 0, 500);
+        harness.record_tool_call(
+            "Read",
+            &target_key("Read", &json!({ "file_path": "src/main.rs" })),
+            true,
+            12,
+        );
+        harness.record_tool_call(
+            "Read",
+            &target_key("Read", &json!({ "file_path": "src/main.rs" })),
+            true,
+            9,
+        );
+        harness.record_compaction("auto");
+        harness.end_turn("success");
+        harness.end_session();
+
+        let metrics = harness.metrics();
+        assert_eq!(metrics.turns, 1);
+        assert_eq!(metrics.steps, 1);
+        assert_eq!(metrics.tool_calls, 2);
+        assert_eq!(metrics.repeat_reads, 1);
+        assert_eq!(metrics.compactions, 1);
+        assert_eq!(metrics.total_input_tokens, 1000);
+        assert_eq!(metrics.total_cache_read_tokens, 9000);
+        assert_eq!(metrics.total_output_tokens, 500);
+        assert!((metrics.cache_hit_ratio() - 0.9).abs() < 1e-9);
+        assert!(metrics.wall_ms < 60_000);
+        assert_eq!(harness.tracker.phase, LifecyclePhase::Ended);
+
+        let json = harness.metrics_json();
+        assert_eq!(json["turns"], 1);
+        assert_eq!(json["repeat_reads"], 1);
+        assert_eq!(json["compactions"], 1);
+        assert!(json["cache_hit_ratio"].as_f64().unwrap() > 0.89);
+        assert!(harness
+            .log
+            .events()
+            .iter()
+            .any(|event| matches!(event, SessionEvent::SessionEnded { .. })));
+
+        // `target_key` extraction + deterministic fallback.
+        assert_eq!(
+            target_key("Read", &json!({ "file_path": "a.rs" })),
+            "Read:a.rs"
+        );
+        assert_eq!(
+            target_key("Bash", &json!({ "command": "cargo test" })),
+            "Bash:cargo test"
+        );
+        let fallback_a = target_key("Mystery", &json!({ "value": 1 }));
+        let fallback_b = target_key("Mystery", &json!({ "value": 1 }));
+        assert_eq!(fallback_a, fallback_b);
+        assert!(fallback_a.starts_with("Mystery:#"));
+    }
+
+    /// CMD-084 P0-2：DesktopFull 默认放行全部工具；CodingCore 只留核心编码工具。
+    #[test]
+    fn tool_profile_filters_desktop_only_tools_in_coding_core() {
+        assert_eq!(ToolProfile::parse(None), ToolProfile::DesktopFull);
+        assert_eq!(ToolProfile::parse(Some("")), ToolProfile::DesktopFull);
+        assert_eq!(ToolProfile::parse(Some("full")), ToolProfile::DesktopFull);
+        assert_eq!(ToolProfile::parse(Some("turbo")), ToolProfile::DesktopFull);
+        assert_eq!(ToolProfile::parse(Some("coding")), ToolProfile::CodingCore);
+        assert_eq!(ToolProfile::parse(Some(" CODING ")), ToolProfile::CodingCore);
+
+        for keep in ["Read", "ApplyPatch", "Agent", "SandboxExec", "LSP", "RepoMap"] {
+            assert!(ToolProfile::DesktopFull.allows(keep));
+            assert!(ToolProfile::CodingCore.allows(keep), "{keep} 必须保留");
+        }
+        for drop in [
+            "Preview",
+            "PetControl",
+            "ComputerUse",
+            // DesktopUi（CMD-093）：桌面窗口树只属于 DesktopFull；CodingCore 的 18 件
+            // 核心工具不碰用户桌面（测试见 `uia_hand::tests`，这里再钉一次名字漂移）。
+            "DesktopUi",
+            "WebBrowser",
+            "CronCreate",
+            "TaskEnqueue",
+            "Screenshot",
+            "SendUserFile",
+            "AskUserQuestion",
+            "EnterPlanMode",
+            "EnterWorktree",
+            "ListPeers",
+            "SendMessage",
+            "SetWorkspace",
+        ] {
+            assert!(ToolProfile::DesktopFull.allows(drop));
+            assert!(!ToolProfile::CodingCore.allows(drop), "{drop} 必须剔掉");
+        }
+
+        let mut defs = vec![
+            json!({ "name": "Read" }),
+            json!({ "name": "Preview" }),
+            json!({ "name": "ApplyPatch" }),
+            json!({ "name": "PetControl" }),
+            json!({ "name": "Agent" }),
+            json!({ "name": "ComputerUse" }),
+        ];
+        let before = defs.clone();
+        ToolProfile::DesktopFull.retain(&mut defs);
+        assert_eq!(defs, before, "DesktopFull 必须逐字节不变");
+        ToolProfile::CodingCore.retain(&mut defs);
+        let names: Vec<&str> = defs
+            .iter()
+            .filter_map(|d| d.get("name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(names, vec!["Read", "ApplyPatch", "Agent"]);
+
+        // 真实的 `tools::defs()` 也必须按同一份白名单收口（防止两处名字漂移）。
+        let real = crate::tools::defs(&[]);
+        let mut filtered = real.clone();
+        ToolProfile::CodingCore.retain(&mut filtered);
+        let real_names: Vec<String> = filtered
+            .iter()
+            .filter_map(|d| d.get("name").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        for keep in ["Read", "ApplyPatch", "Agent"] {
+            assert!(real_names.iter().any(|n| n == keep), "{keep} 必须保留");
+        }
+        for drop in ["Preview", "PetControl", "ComputerUse", "CronCreate"] {
+            assert!(real_names.iter().all(|n| n != drop), "{drop} 必须剔掉");
+        }
+        assert!(
+            filtered.len() < real.len(),
+            "CodingCore 必须真的缩小工具数组：{} vs {}",
+            filtered.len(),
+            real.len()
+        );
+    }
+
+    /// CMD-084 P0-1：子代理完成时聚合 `subagent_runs` / `subagent_wall_ms`
+    /// 并恰好发出一个 `subagent_finished` 事件。
+    #[test]
+    fn subagent_runs_are_aggregated_and_traced() {
+        let mut harness = SessionHarness::new("sess-subagent");
+        harness.record_subagent_run("explore", 1_200, true);
+        harness.record_subagent_run("coding", 3_400, false);
+
+        let metrics = harness.metrics();
+        assert_eq!(metrics.subagent_runs, 2);
+        assert_eq!(metrics.subagent_wall_ms, 4_600);
+        assert_eq!(metrics.to_json()["subagent_runs"], 2);
+        assert_eq!(metrics.to_json()["subagent_wall_ms"], 4_600);
+
+        let finished: Vec<&SessionEvent> = harness
+            .log
+            .events()
+            .iter()
+            .filter(|event| matches!(event, SessionEvent::SubagentFinished { .. }))
+            .collect();
+        assert_eq!(finished.len(), 2, "每次完成恰好一条事件");
+        assert_eq!(finished[0].kind(), "subagent_finished");
+        let json = finished[0].to_json();
+        assert_eq!(json["role"], "explore");
+        assert_eq!(json["elapsed_ms"], 1_200);
+        assert_eq!(json["ok"], true);
+        assert_eq!(finished[1].to_json()["ok"], false);
+    }
+
+    // ── CMD-086: detachable heuristics ──────────────────────────────────────
+
+    #[test]
+    fn heuristics_config_parses_detach_switch() {
+        assert_eq!(HeuristicsConfig::parse(None), HeuristicsConfig::default());
+        assert!(HeuristicsConfig::parse(Some("1")).strip_interactive_pagers);
+        assert_eq!(HeuristicsConfig::parse(Some("on")).repeat_read_nudge_threshold, 3);
+        for detach in ["0", "off", "FALSE", " no ", "disabled"] {
+            let cfg = HeuristicsConfig::parse(Some(detach));
+            assert!(!cfg.strip_interactive_pagers, "{detach:?} 必须关掉 pager 清理");
+            assert_eq!(cfg.repeat_read_nudge_threshold, 0);
+            assert!(!cfg.enabled());
+        }
+    }
+
+    #[test]
+    fn sanitize_shell_command_strips_trailing_pagers_only() {
+        for (raw, want) in [
+            ("Get-Content build.log | more", "Get-Content build.log"),
+            ("Get-Content build.log | more +0", "Get-Content build.log"),
+            ("Get-Content build.log | less", "Get-Content build.log"),
+            ("Get-Content build.log | less -R", "Get-Content build.log"),
+            ("cargo test | LESS -r", "cargo test"),
+            ("cargo test  |  more +0  ", "cargo test"),
+        ] {
+            let (cleaned, modified) = sanitize_shell_command(raw);
+            assert!(modified, "{raw:?} 应被清理");
+            assert_eq!(cleaned, want, "{raw:?}");
+        }
+
+        for normal in [
+            "Get-ChildItem | findstr target",
+            "Get-ChildItem | Select-String less",
+            "cargo test | head -20",
+            "echo \"a | less\"",
+            "echo 'a | more'",
+            "butterfly",
+        ] {
+            let (cleaned, modified) = sanitize_shell_command(normal);
+            assert!(!modified, "{normal:?} 不该被改写");
+            assert_eq!(cleaned, normal);
+        }
+    }
+
+    #[test]
+    fn repeat_read_nudge_fires_at_threshold_and_respects_detach() {
+        let mut harness = SessionHarness::with_heuristics(
+            "sess-nudge",
+            HeuristicsConfig {
+                strip_interactive_pagers: true,
+                repeat_read_nudge_threshold: 3,
+                dedup_unchanged_reads: true,
+            },
+        );
+        harness.begin_turn();
+        harness.begin_step();
+        let key = "Read:src/main.rs";
+        harness.record_tool_call("Read", key, true, 1);
+        assert_eq!(harness.repeat_read_nudge(key), None, "第 1 次不提示");
+        harness.record_tool_call("Read", key, true, 1);
+        assert_eq!(harness.repeat_read_nudge(key), None, "第 2 次不提示");
+        harness.record_tool_call("Read", key, true, 1);
+        assert_eq!(harness.repeat_read_nudge(key), Some(REPEAT_READ_NUDGE));
+
+        // A new turn resets per-turn read counts (hint says 「本轮」).
+        harness.end_turn("success");
+        harness.begin_turn();
+        harness.record_tool_call("Read", key, true, 1);
+        assert_eq!(harness.repeat_read_nudge(key), None);
+
+        // Detached heuristics never nudge, even after many reads.
+        let mut detached = SessionHarness::with_heuristics(
+            "sess-nudge-off",
+            HeuristicsConfig {
+                strip_interactive_pagers: false,
+                repeat_read_nudge_threshold: 0,
+                dedup_unchanged_reads: false,
+            },
+        );
+        detached.begin_turn();
+        for _ in 0..5 {
+            detached.record_tool_call("Read", key, true, 1);
+        }
+        assert_eq!(detached.repeat_read_nudge(key), None);
+    }
+
+    // ── CMD-086: turn checkpoints ───────────────────────────────────────────
+
+    #[test]
+    fn turn_checkpoint_round_trips_atomically() {
+        let path = temp_checkpoint_path("roundtrip");
+        let checkpoint = TurnCheckpoint::new("sess-cp", 7, 4, "running", "D:/cc/lunac-master");
+        write_checkpoint(&path, &checkpoint).expect("write checkpoint");
+
+        let read = read_checkpoint(&path).expect("read checkpoint");
+        assert_eq!(read, checkpoint);
+        assert_eq!(read.turn, 7);
+        assert_eq!(read.last_completed_step, 4);
+        assert_eq!(read.status, "running");
+        assert_eq!(read.workspace, "D:/cc/lunac-master");
+
+        // Overwrite in place must work on Windows (temp + rename path).
+        let updated = TurnCheckpoint::new("sess-cp", 8, 5, "completed", "D:/cc/lunac-master");
+        write_checkpoint(&path, &updated).expect("overwrite checkpoint");
+        assert_eq!(read_checkpoint(&path).expect("read updated"), updated);
+
+        // No temp file left behind.
+        let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+        assert!(!temp.exists(), "临时文件必须已被 rename 掉");
+
+        let _ = fs::remove_file(&path);
+    }
+
+    // ── CMD-100: unchanged-Read deduplication ────────────────────────────────
+
+    fn dedup_harness(dedup: bool) -> SessionHarness {
+        SessionHarness::with_heuristics(
+            "sess-dedup",
+            HeuristicsConfig {
+                strip_interactive_pagers: true,
+                repeat_read_nudge_threshold: 3,
+                dedup_unchanged_reads: dedup,
+            },
+        )
+    }
+
+    #[test]
+    fn unchanged_read_hits_stub_and_changes_bypass_it() {
+        let mut harness = dedup_harness(true);
+        let input = json!({ "file_path": "src/a.rs", "offset": 1, "limit": 200 });
+        let key = read_cache_key(&input).expect("key");
+        let other_range = read_cache_key(&json!({ "file_path": "src/a.rs", "offset": 400 }))
+            .expect("second key");
+        assert_ne!(key, other_range, "offset 必须进 key");
+
+        // First read: no fingerprint yet.
+        assert_eq!(harness.check_unchanged_read(&key, "src/a.rs", 100, 10), None);
+        harness.record_read_fingerprint(key.clone(), 100, 10);
+
+        // Second identical read with an unchanged file: compact stub.
+        let stub = harness
+            .check_unchanged_read(&key, "src/a.rs", 100, 10)
+            .expect("unchanged read must be deduplicated");
+        assert!(stub.contains("[未变更已读]"), "{stub}");
+        assert!(stub.contains("src/a.rs"), "{stub}");
+        assert!(stub.contains("10 字节"), "{stub}");
+        assert!(stub.chars().count() < 160, "stub 必须是一行短文本：{stub}");
+
+        // mtime change bypasses the stub.
+        assert_eq!(harness.check_unchanged_read(&key, "src/a.rs", 101, 10), None);
+        // size change bypasses the stub.
+        assert_eq!(harness.check_unchanged_read(&key, "src/a.rs", 100, 11), None);
+    }
+
+    #[test]
+    fn mutating_tools_invalidate_cached_reads() {
+        let input = json!({ "file_path": "src/a.rs" });
+        let keys: Vec<(String, &str)> = vec![
+            (read_cache_key(&input).unwrap(), "src/a.rs"),
+            (
+                read_cache_key(&json!({ "file_path": "src/keep.rs" })).unwrap(),
+                "src/keep.rs",
+            ),
+        ];
+        let seed = |h: &mut SessionHarness| {
+            for (key, _) in &keys {
+                h.record_read_fingerprint(key.clone(), 1, 1);
+            }
+        };
+
+        for tool in ["Write", "Edit", "NotebookEdit"] {
+            let mut harness = dedup_harness(true);
+            seed(&mut harness);
+            // Absolute vs. relative spelling must still evict the same file.
+            harness.invalidate_read_cache_for(tool, &json!({ "file_path": "D:/ws/src/a.rs" }));
+            assert_eq!(
+                harness.check_unchanged_read(&keys[0].0, keys[0].1, 1, 1),
+                None,
+                "{tool} 必须让同文件缓存失效"
+            );
+            assert!(
+                harness.check_unchanged_read(&keys[1].0, keys[1].1, 1, 1).is_some(),
+                "{tool} 不该误伤别的文件"
+            );
+        }
+
+        // Path cannot be parsed from the input: clear everything.
+        let mut harness = dedup_harness(true);
+        seed(&mut harness);
+        harness.invalidate_read_cache_for("Write", &json!({}));
+        assert_eq!(harness.check_unchanged_read(&keys[0].0, keys[0].1, 1, 1), None);
+        assert_eq!(harness.check_unchanged_read(&keys[1].0, keys[1].1, 1, 1), None);
+
+        for tool in ["Cmd", "PowerShell", "SandboxExec", "ApplyPatch"] {
+            let mut harness = dedup_harness(true);
+            seed(&mut harness);
+            harness.invalidate_read_cache_for(tool, &json!({ "command": "cargo test" }));
+            assert_eq!(
+                harness.check_unchanged_read(&keys[0].0, keys[0].1, 1, 1),
+                None,
+                "{tool} 之后所有文件都必须重新读"
+            );
+            assert_eq!(harness.check_unchanged_read(&keys[1].0, keys[1].1, 1, 1), None);
+        }
+    }
+
+    #[test]
+    fn detached_heuristics_disable_read_dedup() {
+        let detached = HeuristicsConfig::parse(Some("0"));
+        assert!(!detached.dedup_unchanged_reads);
+        assert!(!detached.enabled());
+
+        let mut harness = dedup_harness(false);
+        let input = json!({ "file_path": "src/a.rs" });
+        let key = read_cache_key(&input).unwrap();
+        // Even a recorded fingerprint must not produce a stub when detached.
+        harness.record_read_fingerprint(key.clone(), 1, 1);
+        assert_eq!(harness.check_unchanged_read(&key, "src/a.rs", 1, 1), None);
+    }
+}

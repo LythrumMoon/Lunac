@@ -54,6 +54,28 @@ void main() {
     expect(multiline.preview, 'line1 line2');
   });
 
+  test('preview truncation never splits a surrogate pair', () {
+    // 79 个 ASCII + 一个 emoji（UTF-16 两个 code unit）⇒ 第 80 个 code unit
+    // 落在代理对中间。按 code unit 截断会留下孤立高位代理，界面显示成方框。
+    final entry = ClipboardEntry(
+      clipType: 'text',
+      text: '${'a' * 79}\u{1F600}tail',
+      filePaths: const [],
+      time: 0,
+    );
+    final preview = entry.preview;
+    expect(preview.endsWith('…'), isTrue);
+    final body = preview.substring(0, preview.length - 1);
+    expect(
+      body.runes.any((rune) => rune >= 0xD800 && rune <= 0xDFFF),
+      isFalse,
+      reason: '不能留下孤立代理项',
+    );
+    // 截断发生在 code point 边界：79 个 a + 一个完整 emoji。
+    expect(body, '${'a' * 79}\u{1F600}');
+    expect(body.runes.length, 80);
+  });
+
   test('entries without usable text are dropped', () {
     expect(ClipboardEntry.fromJson(<String, dynamic>{'time': 1}), isNull);
     expect(

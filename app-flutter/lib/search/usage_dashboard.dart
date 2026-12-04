@@ -147,7 +147,11 @@ class _UsageDashboardState extends State<UsageDashboard> {
           child: Material(
             color: LunacColors.surface,
             elevation: 12,
-            borderRadius: BorderRadius.circular(8),
+            // 浮层外沿补一圈 1px 发丝描边：暗底上仅靠 elevation 与背景分不开。
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(8),
+              side: BorderSide(color: LunacColors.border),
+            ),
             clipBehavior: Clip.antiAlias,
             child: ConstrainedBox(
               constraints: BoxConstraints(
@@ -250,7 +254,7 @@ class _UsageDashboardState extends State<UsageDashboard> {
     final data = _data;
     return Container(
       margin: const EdgeInsets.only(bottom: 4),
-      padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
+      padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
       decoration: BoxDecoration(
         color: LunacColors.surface,
         border: Border.all(color: LunacColors.border),
@@ -366,7 +370,7 @@ class _UsageDashboardState extends State<UsageDashboard> {
             ),
           ],
         ),
-        const SizedBox(height: 4),
+        const SizedBox(height: 6),
         if (rows.isEmpty)
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 10),
@@ -440,7 +444,7 @@ class _UsageDashboardState extends State<UsageDashboard> {
               cell(headers[i], i, header: true),
           ],
         ),
-        Divider(height: 5, thickness: 0.5, color: LunacColors.border),
+        Divider(height: 6, thickness: 1, color: LunacColors.divider),
         for (final row in rows)
           Row(
             children: [
@@ -460,7 +464,7 @@ class _UsageDashboardState extends State<UsageDashboard> {
               cell(shareText(hasPrices, row.amount, totals.amount), 9),
             ],
           ),
-        const Divider(height: 5, thickness: 0.5),
+        Divider(height: 6, thickness: 1, color: LunacColors.divider),
         Row(
           children: [
             cell('合计', 0, bold: true, color: LunacColors.text),

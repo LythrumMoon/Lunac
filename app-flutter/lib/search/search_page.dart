@@ -12,21 +12,30 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../platform/agent.dart'
+    show
+        AgentSlotClient,
+        pausePayload,
+        readAiConfig,
+        userMessagePayload;
 import '../platform/app_window.dart';
 import '../platform/appearance.dart';
-import '../platform/attachment_window.dart';
 import '../platform/clipboard.dart';
+import '../platform/clipboard_payload.dart';
 import '../platform/drop.dart';
 import '../platform/file_preview.dart';
 import '../platform/icons.dart';
 import '../platform/index_status.dart';
 import '../platform/pet.dart';
+import '../platform/plugin_market.dart';
 import '../platform/plugin_window.dart';
 import '../platform/sandbox.dart';
 import '../platform/settings.dart';
+import '../platform/text_match.dart';
 import '../platform/shell_actions.dart';
 import '../platform/wake.dart';
 import '../theme.dart';
+import '../widgets/lunac_controls.dart';
 import 'attachment_chip.dart';
 import 'chat_panel.dart';
 import 'clipboard_panel.dart';
@@ -35,6 +44,7 @@ import 'drawer_metrics.dart';
 import 'memo_panel.dart';
 import 'music_panel.dart';
 import 'ocr_panel.dart';
+import 'pet_chat.dart';
 import 'pet_panel.dart';
 import 'proxy_panel.dart';
 import 'quick_launch_panel.dart';
@@ -70,6 +80,27 @@ const int _maxVisibleRows = 5;
 
 /// 详细搜索大界面的窗口高度（与 v1 的 `DETAIL_HEIGHT` 一致，固定档、不做高度动画）。
 const double _detailWindowHeight = 640;
+
+/// 当前打开的大面板（`forbidden.md` §41：面板互斥只用一个枚举表达）。
+///
+/// 十二个互斥面板 + 两个「以上都不是」的取值。切换面板必须走
+/// [_SearchPageState._setUiMode]，不要在别处直接赋值 —— 这样「切到 A 忘记关 B」
+/// 在类型层面就不可能发生（同一时刻只有一个值）。
+enum _UiMode {
+  none,
+  settings,
+  chat,
+  clipboard,
+  memo,
+  quickLaunch,
+  translate,
+  ocr,
+  convert,
+  music,
+  pet,
+  tools,
+  proxy,
+}
 
 /// 详细搜索的分类（与 v1 的六个 Tab 对齐）。
 enum _DetailTab {
@@ -152,6 +183,8 @@ class SearchPage extends StatefulWidget {
     this.onResize,
     this.onDrag,
     this.pollPetEvents = false,
+    this.clipboardFiles = readClipboardFilePaths,
+    this.clipboardPayloadReader = readClipboardPayload,
   });
 
   /// 数据源；null 时使用 Rust 薄层（`NativeSearchBackend`）。
@@ -188,6 +221,12 @@ class SearchPage extends StatefulWidget {
   ///
   /// 生产实例必须为 true；单测默认 false —— 常驻定时器会让 `pumpAndSettle` 永不收敛。
   final bool pollPetEvents;
+
+  /// Ctrl+V 时读剪贴板文件（CF_HDROP）；单测注入假实现，不碰 FFI。
+  final List<String> Function() clipboardFiles;
+
+  /// Ctrl+V 时读剪贴板完整负载（CF_DIB 截图走这里）；单测注入假实现。
+  final ClipboardPayload Function() clipboardPayloadReader;
 
   @override
   State<SearchPage> createState() => _SearchPageState();
@@ -226,8 +265,15 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
   /// 首次启动「只显示圆形按钮」的等待计时器。
   Timer? _revealDelayTimer;
 
-  /// 预热抽屉第二个 engine 的计时器（可取消，单测销毁时不留下 pending timer）。
-  Timer? _warmupTimer;
+  /// 内嵌附件抽屉向左扩出的逻辑宽度（0 = 收起）。
+  ///
+  /// CMD-078：抽屉和搜索栏现在在同一个 Flutter 引擎里（`Row` 的左列），窗口
+  /// 向左扩出同样宽度，搜索栏的屏幕坐标不动。这里记「原生实际施加的宽度」，
+  /// 靠近屏幕左缘被夹紧时布局跟着收缩，避免右侧内容被挤出窗口。
+  double _drawerShellWidth = 0;
+
+  /// 鼠标是否停在附件抽屉上（只有悬停时才显示顶部「清空」浮层）。
+  bool _drawerHovering = false;
 
   List<SearchResult> _results = const [];
 
@@ -241,25 +287,56 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
   bool _detailOpen = false;
   _DetailTab _detailTab = _DetailTab.all;
 
-  /// 设置面板是否打开（搜索栏右侧圆钮 / 「设置」结果项；与详细搜索互斥）。
-  bool _settingsOpen = false;
+  /// 当前打开的 640 档大面板（`forbidden.md` §41）。
+  ///
+  /// 以前这里是 12 个独立布尔（`_settingsOpen` / `_chatOpen` / …），每开一个面板
+  /// 都要把另外 11 个手动清零 —— 漏一个就同时开着两个面板。现在只有一个枚举，
+  /// 开面板 = [_setUiMode] 换值，关闭 = 换回 [_UiMode.none]，物理上不可能残留。
+  _UiMode _uiMode = _UiMode.none;
 
-  /// AI 对话面板是否打开（「AI 对话」/「AI 分析附件」入口）。
-  bool _chatOpen = false;
-  bool _clipboardOpen = false;
-  bool _memoOpen = false;
-  bool _quickOpen = false;
-  bool _translateOpen = false;
-  bool _ocrOpen = false;
-  bool _convertOpen = false;
-  bool _musicOpen = false;
-  bool _petOpen = false;
+  /// AI 对话面板是否打开。
+  bool get _chatOpen => _uiMode == _UiMode.chat;
 
-  /// 桌宠控制台是否在**独立窗口**里开着（2026-11-19）：与内嵌兜底的 `_petOpen` 互斥。
+  /// 其余面板的只读视图（写入口只有 [_setUiMode]）。
+  bool get _settingsOpen => _uiMode == _UiMode.settings;
+  bool get _clipboardOpen => _uiMode == _UiMode.clipboard;
+  bool get _memoOpen => _uiMode == _UiMode.memo;
+  bool get _quickOpen => _uiMode == _UiMode.quickLaunch;
+  bool get _translateOpen => _uiMode == _UiMode.translate;
+  bool get _ocrOpen => _uiMode == _UiMode.ocr;
+  bool get _convertOpen => _uiMode == _UiMode.convert;
+  bool get _musicOpen => _uiMode == _UiMode.music;
+  bool get _petOpen => _uiMode == _UiMode.pet;
+  bool get _toolsOpen => _uiMode == _UiMode.tools;
+  bool get _proxyOpen => _uiMode == _UiMode.proxy;
+
+  /// 面板切换的唯一入口：换值即互斥，不需要（也不可能）再去清别的标志位。
+  ///
+  /// 传 [_UiMode.none] 就是「关掉当前面板」。已经在目标状态时只 `setState`
+  /// 一次让调用方拿到一致的帧（重复打开同一面板由各 `_showXxxPanel` 自己挡）。
+  void _setUiMode(_UiMode next) {
+    if (_uiMode == next) {
+      return;
+    }
+    setState(() => _uiMode = next);
+  }
+
+  /// 桌宠控制台是否在**独立窗口**里开着（2026-11-19）：与内嵌兜底的
+  /// `_petOpen`（= `_uiMode == _UiMode.pet`）互斥。
   /// 独立窗口打开期间主窗不再轮询桌宠事件（窗口里的 `PetPanel` 自己轮询）。
   bool _petWindowOpen = false;
-  bool _toolsOpen = false;
-  bool _proxyOpen = false;
+
+  /// 桌宠气泡里的 AI 回合：把 agent 的正文增量转成 `sayPetDelta`
+  /// （桌宠输入行不再只能把问题甩回主窗）。
+  ///
+  /// CMD-046：走**独立的 `pet` 槽位进程**，不再和 AI 对话抢同一条 `lunac_agent_poll`
+  /// 队列 —— 否则桌宠回复的增量会被主对话读走（气泡空白），主对话的审批卡会被桌宠
+  /// 读走（卡片永不出现）。
+  final AgentSlotClient _petAgent = AgentSlotClient('pet');
+  StreamSubscription<Map<String, dynamic>>? _petChatSubscription;
+  bool _petChatActive = false;
+  bool _petChatSawDelta = false;
+  StringBuffer? _petChatText;
   String? _memoInitialId;
   String _translateQuery = '';
   List<String> _chatAttachments = const [];
@@ -273,6 +350,20 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
 
   /// 详细搜索里的文件类型过滤（null = 全部类型）。
   String? _detailFileKind;
+
+  /// 预览区的元信息缓存（P1-2）。
+  ///
+  /// 以前 `_buildDetailPreview()` 在 `build()` 里同步 `FileStat.statSync()` + 同步
+  /// FFI 抽图标 —— 选中行落在 OneDrive / 网络盘上时，每次重建都把 UI 线程钉在
+  /// 磁盘上。现在只在**选中路径变化**时起一次异步读取，结果按路径缓存，
+  /// `build()` 只读缓存。null = 还没读回来（界面画「读取中」）。
+  String? _previewCachePath;
+  FilePreviewInfo? _previewInfo;
+  bool _previewLoading = false;
+
+  /// 预览图标的异步缓存（同上；同一路径只抽一次，null = 图片或还没抽到）。
+  String? _previewIcon;
+  int _previewGen = 0;
 
   List<_DetailRow> _detailRows = const [];
   int _detailSelected = -1;
@@ -309,8 +400,8 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
     _selected = _results.isEmpty ? -1 : 0;
     // 结果区只在「搜索框被选中」时展开（用户 2026-11-08 裁决）。
     _inputFocus.addListener(_onFocusChanged);
-    // 附件抽屉是独立窗口：点它里面的 × 时由原生转回这里。
-    startAttachmentDrawerBridge(_removeAttachment, onClear: _clearAttachments);
+    // CMD-078：主窗显隐决定附件抽屉是否左扩（隐藏时立刻左缩复原）。
+    mainWindowVisible.addListener(_onMainWindowVisibility);
     // 插件窗与主窗的层级：主窗常驻置顶，有插件窗时让位（否则会把插件窗盖住）。
     _pluginClosedSubscription = pluginWindowClosed.listen((id) {
       if (id == 'pet' && mounted) {
@@ -349,15 +440,8 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _playReveal();
-      // 初始附件（例如单测注入）也要同步到独立抽屉窗口。
-      unawaited(syncAttachmentWindow(_attachments));
-      // 预热抽屉的第二个 engine（窗口宽 0 = 隐藏）：首次粘贴文件时不必现建
-      // 引擎，避免那一下卡顿。放在首帧之后，不拖慢主窗首帧与揭示动画。
-      _warmupTimer = Timer(const Duration(milliseconds: 600), () {
-        if (mounted) {
-          unawaited(warmUpAttachmentDrawer());
-        }
-      });
+      // 初始附件（例如单测注入 / 唤出时带入的剪贴板文件）也要展开抽屉。
+      _syncAttachmentDrawer();
     });
   }
 
@@ -367,14 +451,222 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
       return;
     }
     for (final event in pollPetEvents()) {
-      if (event.type == 'console') {
-        _openPet();
+      if (event.type == 'chat-open' && event.message != null) {
+        _openChat(query: event.message!);
         return;
+      }
+      if (event.type == 'pet-chat-send' && event.message != null) {
+        _sendPetChat(event.message!);
+        continue;
+      }
+      if (event.type == 'pet-chat-stop') {
+        _stopPetChat();
+        continue;
+      }
+      // 「看一眼屏幕」（CMD-035 Item 2）：宿主抓完图后把路径交过来，这里问 AI。
+      if (event.type == 'pet-look-screen' && event.message != null) {
+        _lookScreenChat(event.message!);
+        continue;
+      }
+      // 事件驱动的主动反应（CMD-062 Item 1）：宿主在「换了前台应用 / 离开很久刚回来 /
+      // 用户点了主动反应」时抓一张图并推这条。截图抓到就一起交给 AI（真的看得见屏幕），
+      // 抓不到（无头环境 / GDI 失败）就只发文字，功能不因此哑掉。
+      if (event.type == 'pet-proactive') {
+        final prompt = (event.message ?? '').trim();
+        if (prompt.isEmpty) {
+          continue;
+        }
+        final shot = (event.path ?? '').trim();
+        _sendPetChat(prompt, attachments: [if (shot.isNotEmpty) shot]);
+        continue;
       }
       if (event.type == 'error' && event.message != null) {
         _toast('桌宠：${event.message}');
       }
     }
+  }
+
+  /// 桌宠气泡里发来一句话：直接走同一条 agent 通道，正文增量流回气泡。
+  ///
+  /// 不再打开 AI 助手窗（v1 `sendToAI` 的同一条「桌宠发起」链路）；
+  /// 失败时用气泡说清楚原因，不让用户点了没反应。
+  ///
+  /// [attachments] 是随消息一起送的本地文件（目前只有主动反应 / 看一眼屏幕的截图）。
+  /// 以前这个参数根本不存在：截图路径只写进提示词文本，模型压根收不到图。
+  void _sendPetChat(String text, {List<String> attachments = const []}) {
+    if (_petChatActive) {
+      sayPetError('上一条还在回复，等它说完再问吧');
+      return;
+    }
+    if (!_petAgent.running) {
+      final error = _petAgent.start();
+      if (error != null) {
+        sayPetError('AI 未启动：$error');
+        return;
+      }
+    }
+    final vision = readAiConfig()['vision'] != false;
+    // `source: 'pet'` 让用量归因落到桌宠桶，不与主对话混在一起（v1 同口径）。
+    final sent = _petAgent.sendLine(
+      jsonEncode({
+        ...userMessagePayload(
+          text,
+          attachments: attachments,
+          vision: vision,
+        ),
+        'source': 'pet',
+      }),
+    );
+    if (!sent) {
+      sayPetError('发送失败：agent 没有应答');
+      return;
+    }
+    _petChatActive = true;
+    _petChatSawDelta = false;
+    _petChatText = StringBuffer();
+    _petChatSubscription?.cancel();
+    _petChatSubscription = _petAgent.events.listen(_onPetChatEvent);
+    _petAgent.startPolling();
+  }
+
+  /// 「看一眼屏幕」：宿主抓完图把路径交过来，这里把它当附件问一句（CMD-035 Item 2）。
+  ///
+  /// 与 `_sendPetChat` 走同一条 agent 通道，只是多带一张图；失败原因同样落回气泡。
+  void _lookScreenChat(String path) {
+    final trimmed = path.trim();
+    if (trimmed.isEmpty) {
+      return;
+    }
+    _sendPetChat(
+      '看一眼这张屏幕截图（$trimmed），说说你看到了什么、有什么想提醒我的。',
+      attachments: [trimmed],
+    );
+  }
+
+  /// agent 事件 → 气泡。只认正文增量与回合收口；工具卡 / 审批不往气泡里塞。
+  void _onPetChatEvent(Map<String, dynamic> event) {
+    if (!_petChatActive) {
+      return;
+    }
+    final delta = petChatDelta(event);
+    if (delta != null) {
+      _petChatSawDelta = true;
+      _petChatText?.write(delta);
+      sayPetDelta(delta);
+      return;
+    }
+    switch (event['type']) {
+      case 'assistant':
+        // `PetControl` 的 `tool_use` 只在这条整包消息里出现（增量流里是半截入参）：
+        // 桌宠轮里模型想动一下形象，就在这里把动作转给桌宠窗（CMD-035 Item 4）。
+        _dispatchPetControl(event['message']);
+        // 没开 partial messages 的 agent 只发整包：用整包兜底，避免气泡空白。
+        if (_petChatSawDelta) {
+          return;
+        }
+        final text = petAssistantText(event['message']);
+        if (text.trim().isNotEmpty) {
+          _petChatText?.write(text);
+          sayPet(text);
+        }
+      case 'result':
+        final message = petChatResultText(event);
+        if (petChatResultIsError(event)) {
+          sayPetError(message.isEmpty ? '本轮执行失败' : message);
+        } else if ((_petChatText?.isEmpty ?? true) && message.isNotEmpty) {
+          sayPet(message);
+        } else {
+          sayPetDone();
+        }
+        _speakPetReply();
+        _finishPetChat();
+      case 'error':
+        final message = '${event['message'] ?? event['error'] ?? ''}'.trim();
+        sayPetError(message.isEmpty ? 'AI 回复失败' : message);
+        _finishPetChat();
+    }
+  }
+
+  /// `PetControl` → 桌宠窗（CMD-035 Item 4）。
+  ///
+  /// agent 侧那个工具**不做任何事**，只回一句回执；真正的效果靠宿主读助手流里的
+  /// `tool_use` 后转过来。这里只认 `PetControl`，其它工具一律忽略（桌宠轮里它们
+  /// 会走 `tool_use` 卡片那条老路）。
+  void _dispatchPetControl(dynamic message) {
+    if (message is! Map) {
+      return;
+    }
+    final content = message['content'];
+    if (content is! List) {
+      return;
+    }
+    for (final block in content) {
+      if (block is! Map || block['type'] != 'tool_use') {
+        continue;
+      }
+      if (block['name'] != 'PetControl') {
+        continue;
+      }
+      final input = block['input'];
+      if (input is! Map) {
+        continue;
+      }
+      final action = '${input['action'] ?? ''}'.trim();
+      final name = '${input['name'] ?? ''}'.trim();
+      if (action.isEmpty || name.isEmpty) {
+        continue;
+      }
+      final rawValue = input['value'];
+      final value = rawValue is num ? rawValue.toDouble() : null;
+      final result = sendPetAiAction(action, name, value: value);
+      if (!result.ok) {
+        // 名字来自 AI、可能已过时，窗口也可能没开：只在日志里留痕，不打扰气泡。
+        debugPrint('桌宠动作未送达（$action $name）：${result.error}');
+      }
+    }
+  }
+
+  /// 一轮 AI 回复收口后自动朗读（CMD-035 Item 4）。
+  ///
+  /// 只在**语音开着**时才动：`readPetVoice()` 每次都要过一次桥接，所以先读状态再决定；
+  /// 朗读失败只落一行日志 —— 用户要的是气泡里的回答，不该被语音问题打断。
+  void _speakPetReply() {
+    final text = (_petChatText?.toString() ?? '').trim();
+    if (text.isEmpty) {
+      return;
+    }
+    final voice = readPetVoice();
+    if (!voice.enabled || voice.error != null) {
+      return;
+    }
+    // 气泡里可能很长：TTS 只读前一段（v1 同口径 500 字），太长既慢又吵。
+    final spoken = text.length > 500 ? '${text.substring(0, 500)}…' : text;
+    final result = speakPetVoice(spoken);
+    if (!result.ok) {
+      debugPrint('桌宠朗读失败：${result.error}');
+    }
+  }
+
+  /// 在桌宠里按停止：agent 在轮首安全点暂停，气泡给一句明确回执。
+  void _stopPetChat() {
+    if (!_petChatActive) {
+      return;
+    }
+    // 桌宠槽位：暂停当前回合 + 停轮询（进程留着，桌面常驻）。
+    if (_petAgent.running) {
+      _petAgent.sendLine(jsonEncode(pausePayload()));
+    }
+    _petAgent.stopPolling();
+    sayPet('已停止。');
+    _finishPetChat();
+  }
+
+  void _finishPetChat() {
+    _petChatSubscription?.cancel();
+    _petChatSubscription = null;
+    _petChatActive = false;
+    _petChatSawDelta = false;
+    _petChatText = null;
   }
 
   /// 预览窗右键「添加到对话」的兜底消费：对话没开着时才由主窗接手。
@@ -426,7 +718,7 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
   @override
   void dispose() {
     removeFileDropListener(_addAttachments);
-    stopAttachmentDrawerBridge();
+    mainWindowVisible.removeListener(_onMainWindowVisibility);
     pendingSearchQuery.removeListener(_applyPendingQuery);
     pendingAttachments.removeListener(_applyPendingAttachments);
     searchRefreshTick.removeListener(_onWakeRefresh);
@@ -434,11 +726,12 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
     _debounceTimer?.cancel();
     _shrinkTimer?.cancel();
     _revealDelayTimer?.cancel();
-    _warmupTimer?.cancel();
     _indexTimer?.cancel();
     _petPollTimer?.cancel();
     _attachPollTimer?.cancel();
     _pluginClosedSubscription?.cancel();
+    _petChatSubscription?.cancel();
+    _petAgent.dispose();
     _revealController.dispose();
     _controller.dispose();
     _scroll.dispose();
@@ -471,44 +764,10 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
     }
     // 与 v1 一致：大界面 / 各面板不跨「隐藏 → 唤出」存活，唤出后回到简洁搜索。
     _exitDetail(silent: true);
-    if (_settingsOpen) {
-      _settingsOpen = false;
-    }
-    if (_chatOpen) {
-      _chatOpen = false;
-    }
-    if (_clipboardOpen) {
-      _clipboardOpen = false;
-    }
-    if (_memoOpen) {
-      _memoOpen = false;
-      _memoInitialId = null;
-    }
-    if (_quickOpen) {
-      _quickOpen = false;
-    }
-    if (_translateOpen) {
-      _translateOpen = false;
-      _translateQuery = '';
-    }
-    if (_ocrOpen) {
-      _ocrOpen = false;
-    }
-    if (_convertOpen) {
-      _convertOpen = false;
-    }
-    if (_musicOpen) {
-      _musicOpen = false;
-    }
-    if (_petOpen) {
-      _petOpen = false;
-    }
-    if (_toolsOpen) {
-      _toolsOpen = false;
-    }
-    if (_proxyOpen) {
-      _proxyOpen = false;
-    }
+    // 一个枚举就够：换成 none 等于把所有面板一起关掉（不会漏掉某个布尔）。
+    _setUiMode(_UiMode.none);
+    _memoInitialId = null;
+    _translateQuery = '';
     // 待确认的「关最早窗口再开下一个」不跨唤出存活。
     _pendingLaunch = null;
     _runSearch();
@@ -551,6 +810,65 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
       return;
     }
     _addAttachments(paths);
+  }
+
+  /// 主窗显隐变化（CMD-078）：隐藏就左缩复原，唤出就按现有附件重新左扩。
+  void _onMainWindowVisibility() {
+    if (!mounted) {
+      return;
+    }
+    if (!mainWindowVisible.value) {
+      _drawerShellWidth = 0;
+      unawaited(collapseMainWindowLeft());
+      return;
+    }
+    _syncAttachmentDrawer();
+  }
+
+  /// 附件抽屉宽度：按最长文件名算（与旧独立抽屉同一口径）。
+  ///
+  /// 额外 4px 是给 `AttachmentChip` 的字体度量留的余量：`TextPainter` 的测量与
+  /// 实际排版在测试字体（Ahem）下会差零点几像素/字符，留余量才不会让内嵌
+  /// `Row` 在窄抽屉里溢出。
+  double get _inlineDrawerWidth =>
+      drawerPanelWidthFor(_attachments.map(fileNameOf)) + 4;
+
+  /// 实际布局宽度：优先用原生回执（被夹紧时更窄），否则用计算宽度。
+  double get _drawerLayoutWidth =>
+      _drawerShellWidth > 0 ? _drawerShellWidth : _inlineDrawerWidth;
+
+  /// 把窗口形态同步到「附件是否非空」。
+  ///
+  /// CMD-078：不再走第二个 engine 的 `AttachmentWindow` show/hide —— 抽屉就在
+  /// 本引擎的 `Row` 里，窗口只负责向左扩出同样的宽度。空列表 ⇒ 左缩复原
+  /// （左侧 0 像素多余视窗），非空 ⇒ 精确扩出抽屉宽度。
+  void _syncAttachmentDrawer() {
+    if (!mounted) {
+      return;
+    }
+    if (_attachments.isEmpty) {
+      _drawerShellWidth = 0;
+      if (_drawerHovering) {
+        setState(() => _drawerHovering = false);
+      }
+      unawaited(collapseMainWindowLeft());
+      return;
+    }
+    if (!mainWindowVisible.value) {
+      return;
+    }
+    final target = _inlineDrawerWidth;
+    // 原生会把左扩夹紧到显示器工作区；以它返回的实际宽度布局。
+    unawaited(
+      expandMainWindowLeft(target).then((applied) {
+        if (!mounted || applied <= 0) {
+          return;
+        }
+        if ((applied - _drawerShellWidth).abs() >= 0.5) {
+          setState(() => _drawerShellWidth = applied);
+        }
+      }),
+    );
   }
 
   // ── 查询 ───────────────────────────────────────────────────────
@@ -647,6 +965,9 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
 
   /// 读一次索引状态；从「未就绪 / 扫描中」变成「有数据且不在扫」时补跑一次查询
   /// （v1 同口径：首次进大界面时索引常常还没载入，不补跑就一直是空列表）。
+  ///
+  /// 每 2 秒一轮，但状态没变就不 `setState`（P1-2）：底栏那几行字没变，重建
+  /// 整个详细搜索界面的价值是零。
   void _refreshIndexStatus() {
     final status = readFileIndexStatus();
     if (!mounted || !_detailOpen) {
@@ -656,16 +977,34 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
         _indexStatus == null ||
         _indexStatus!.scanning ||
         _indexStatus!.notLoaded;
-    setState(() {
-      _indexStatus = status;
-      // Rust 侧已经不在扫 = 我们这边的「刚发起」标记也结束。
-      if (status != null && !status.scanning) {
-        _indexRefreshing = false;
-      }
-    });
+    final changed =
+        !_sameIndexStatus(_indexStatus, status) ||
+        (_indexRefreshing && status != null && !status.scanning);
+    if (changed) {
+      setState(() {
+        _indexStatus = status;
+        // Rust 侧已经不在扫 = 我们这边的「刚发起」标记也结束。
+        if (status != null && !status.scanning) {
+          _indexRefreshing = false;
+        }
+      });
+    }
     if (wasPending && status != null && !status.scanning && status.count > 0) {
       _runDetailSearch();
     }
+  }
+
+  /// 只比界面上会变的东西：条数 / 扫盘中 / 截断 / 上次落盘时间。
+  bool _sameIndexStatus(FileIndexStatus? a, FileIndexStatus? b) {
+    if (a == null || b == null) {
+      return a == b;
+    }
+    return a.count == b.count &&
+        a.scanning == b.scanning &&
+        a.truncated == b.truncated &&
+        a.savedMs == b.savedMs &&
+        a.roots.length == b.roots.length &&
+        a.roots.every(b.roots.contains);
   }
 
   /// 底栏刷新按钮 = 重建文件索引（后台扫盘，立即返回）。
@@ -947,7 +1286,7 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
     final rows = <SearchResult>[];
     for (final path in _attachments) {
       final name = fileNameOf(path);
-      if (needle.isNotEmpty && !name.toLowerCase().contains(needle)) {
+      if (needle.isNotEmpty && !textMatches(name, needle)) {
         continue;
       }
       rows.add(
@@ -998,7 +1337,7 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
       added = true;
     }
     if (added) {
-      unawaited(syncAttachmentWindow(_attachments));
+      _syncAttachmentDrawer();
       _runSearch();
     }
   }
@@ -1008,7 +1347,7 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
       return;
     }
     _attachments.removeAt(index);
-    unawaited(syncAttachmentWindow(_attachments));
+    _syncAttachmentDrawer();
     _runSearch();
   }
 
@@ -1018,7 +1357,7 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
       return;
     }
     _attachments.clear();
-    unawaited(syncAttachmentWindow(_attachments));
+    _syncAttachmentDrawer();
     _runSearch();
     _syncWindowHeight();
   }
@@ -1032,39 +1371,13 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
   bool _resultsOpen = false;
 
   /// 是否有任一 640 大面板打开（详细搜索也在内）。
-  bool get _anyPanelOpen =>
-      _detailOpen ||
-      _settingsOpen ||
-      _chatOpen ||
-      _clipboardOpen ||
-      _memoOpen ||
-      _quickOpen ||
-      _translateOpen ||
-      _ocrOpen ||
-      _convertOpen ||
-      _musicOpen ||
-      _petOpen ||
-      _toolsOpen ||
-      _proxyOpen;
+  bool get _anyPanelOpen => _detailOpen || _uiMode != _UiMode.none;
 
   /// 搜索栏锁定态：面板打开时输入框只读、不接收焦点（v1 `plugin-locked`）。
   ///
   /// 详细搜索除外：v1 大界面有独立的 `detail-input`，v2 则是复用这条搜索栏
   /// 做过滤（`_runDetailSearch` 读 `_controller.text`），锁上就没法搜索了。
-  bool get _searchBarLocked =>
-      _settingsOpen ||
-      _chatOpen ||
-      _clipboardOpen ||
-      _memoOpen ||
-      _quickOpen ||
-      _translateOpen ||
-      _ocrOpen ||
-      _convertOpen ||
-      _musicOpen ||
-      _petOpen ||
-      _toolsOpen ||
-      _proxyOpen ||
-      _pendingLaunch != null;
+  bool get _searchBarLocked => _uiMode != _UiMode.none || _pendingLaunch != null;
 
   /// 面板开合时同步平台层：失焦不隐藏 + 输入框让出焦点。
   void _syncPanelLock() {
@@ -1100,19 +1413,7 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
       // 「插件窗口已达上限」：搜索栏 + 一张确认卡片（不展开结果抽屉）。
       return _pageInsetY * 2 + _searchBarHeight + _confirmPanelHeight;
     }
-    if (_detailOpen ||
-        _settingsOpen ||
-        _chatOpen ||
-        _clipboardOpen ||
-        _memoOpen ||
-        _quickOpen ||
-        _translateOpen ||
-        _ocrOpen ||
-        _convertOpen ||
-        _musicOpen ||
-        _petOpen ||
-        _toolsOpen ||
-        _proxyOpen) {
+    if (_detailOpen || _uiMode != _UiMode.none) {
       // 详细搜索 / 设置 / 对话 / 剪贴板 / 备忘录 / 快捷启动 / 翻译 / OCR / 音乐 /
       // 工具编辑器 / 代理面板都是固定档（v1 DETAIL_HEIGHT）。
       return _detailWindowHeight;
@@ -1219,47 +1520,36 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
       return KeyEventResult.ignored;
     }
     // 剪贴板 / 备忘录 / 快捷启动 / 翻译 / OCR / 音乐 / 桌宠 / 工具编辑器 / 代理面板的
-    // Esc 兜底（焦点回到搜索框时）。
-    if (_clipboardOpen ||
-        _memoOpen ||
-        _quickOpen ||
-        _translateOpen ||
-        _convertOpen ||
-        _ocrOpen ||
-        _musicOpen ||
-        _petOpen ||
-        _toolsOpen ||
-        _proxyOpen) {
+    // Esc 兜底（焦点回到搜索框时）。枚举只有一个值，所以一次 switch 就关干净。
+    if (_uiMode != _UiMode.none) {
       if (event.logicalKey == LogicalKeyboardKey.escape) {
-        if (_clipboardOpen) {
-          _closeClipboard();
-        }
-        if (_memoOpen) {
-          _closeMemo();
-        }
-        if (_quickOpen) {
-          _closeQuickLaunch();
-        }
-        if (_translateOpen) {
-          _closeTranslate();
-        }
-        if (_convertOpen) {
-          _closeConvert();
-        }
-        if (_ocrOpen) {
-          _closeOcr();
-        }
-        if (_musicOpen) {
-          _closeMusic();
-        }
-        if (_petOpen) {
-          _closePet();
-        }
-        if (_toolsOpen) {
-          _closeTools();
-        }
-        if (_proxyOpen) {
-          _closeProxy();
+        switch (_uiMode) {
+          case _UiMode.none:
+            break;
+          case _UiMode.settings:
+            _closeSettings();
+          case _UiMode.chat:
+            _closeChat();
+          case _UiMode.clipboard:
+            _closeClipboard();
+          case _UiMode.memo:
+            _closeMemo();
+          case _UiMode.quickLaunch:
+            _closeQuickLaunch();
+          case _UiMode.translate:
+            _closeTranslate();
+          case _UiMode.ocr:
+            _closeOcr();
+          case _UiMode.convert:
+            _closeConvert();
+          case _UiMode.music:
+            _closeMusic();
+          case _UiMode.pet:
+            _closePet();
+          case _UiMode.tools:
+            _closeTools();
+          case _UiMode.proxy:
+            _closeProxy();
         }
         return KeyEventResult.handled;
       }
@@ -1277,13 +1567,20 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
       _removeAttachment(_attachments.length - 1);
       return KeyEventResult.handled;
     }
-    // Ctrl+V：剪贴板里是文件时加附件并吞掉；否则交给输入框做普通文本粘贴。
+    // Ctrl+V：剪贴板里是文件或截图时加附件并吞掉；否则交给输入框做普通文本粘贴。
+    // 只查 CF_HDROP 会漏掉「复制了一张图」——抽屉一直不出现就是这条路径（CMD-033）。
     if (event is KeyDownEvent &&
         event.logicalKey == LogicalKeyboardKey.keyV &&
         HardwareKeyboard.instance.isControlPressed) {
-      final files = readClipboardFilePaths();
+      final files = widget.clipboardFiles();
       if (files.isNotEmpty) {
         _addAttachments(files);
+        return KeyEventResult.handled;
+      }
+      final payload = widget.clipboardPayloadReader();
+      if (payload.kind == ClipboardPayloadKind.image &&
+          payload.paths.isNotEmpty) {
+        _addAttachments(payload.paths);
         return KeyEventResult.handled;
       }
     }
@@ -1443,22 +1740,26 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
     }
   }
 
-  /// 动作已执行（启动应用 / 打开目录 / Web 搜索）：清空查询并收起窗口（与 v1 一致）。
+  /// 动作已执行（启动应用 / 打开目录 / Web 搜索）：先立刻收窗口，再清空查询
+  /// 与附件（与 v1 一致）。
+  ///
+  /// 用户 2026-11-25：`hide` 必须**第一个**执行 —— 排在清附件 / 重建结果之后，
+  /// 窗口会在收起动画里闪一帧已经刷新的列表。
   void _afterExecuted() {
-    _detailOpen = false;
-    _indexTimer?.cancel();
-    _indexTimer = null;
-    _attachments.clear();
-    unawaited(syncAttachmentWindow(_attachments));
-    _controller.clear();
-    _debounceTimer?.cancel();
-    _runSearch();
     final hide = widget.onHide;
     if (hide != null) {
       hide();
     } else {
       hideMainWindow();
     }
+    _detailOpen = false;
+    _indexTimer?.cancel();
+    _indexTimer = null;
+    _attachments.clear();
+    _syncAttachmentDrawer();
+    _controller.clear();
+    _debounceTimer?.cancel();
+    _runSearch();
   }
 
   void _handleUiAction(SearchResult result) {
@@ -1475,10 +1776,32 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
         } else {
           quitApp();
         }
-      case 'ai':
-        _openChat();
       case 'settings':
         _openSettings();
+      default:
+        if (result.id.startsWith('memo:')) {
+          _openMemo(memoId: result.id.substring('memo:'.length));
+        } else if (result.id.startsWith('plugin:')) {
+          // 已装插件（Rust 搜索给的 id 形如 `plugin:<id>`）：点开就开它自己的窗口。
+          _launchInstalledPlugin(result.id.substring('plugin:'.length));
+        } else if (!_openBuiltinPlugin(result.id)) {
+          _toast('该动作尚未接入：${result.id}');
+        }
+    }
+  }
+
+  /// 内置插件 id → 打开通路；返回 true = 认识这个 id（CMD-052A）。
+  ///
+  /// 「搜索结果」与「设置 → 插件市场 · 内置插件」共用这一份口径：内置插件不是装出来的，
+  /// 没有安装目录、没有卸载，它们的开关都长在搜索页里。
+  ///
+  /// [query] 是搜索栏里的原文（翻译行要带进面板预填）。从设置里点「打开」没有查询词，
+  /// 缺省留空 —— 否则会把手上的旧查询词重新塞进翻译面板。
+  bool _openBuiltinPlugin(String id, {String? query}) {
+    switch (id) {
+      case 'ai':
+        // 原样保留结果项的语义：只开面板，不带附件（带附件那条是另一个入口）。
+        _openChat();
       case 'clipboard-history':
         _openClipboard();
       case 'memo':
@@ -1487,7 +1810,7 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
         _openQuickLaunch();
       case 'translate':
         // 搜索栏里的原文带进来（面板负责剥掉「翻译」调用词后预填）。
-        _openTranslate(query: _controller.text);
+        _openTranslate(query: query ?? _controller.text);
       case 'ocr':
         _openOcr();
       case 'convert':
@@ -1501,11 +1824,28 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
       case 'tool-editor':
         _openTools();
       default:
-        if (result.id.startsWith('memo:')) {
-          _openMemo(memoId: result.id.substring('memo:'.length));
-        } else {
-          _toast('该动作尚未接入：${result.id}');
-        }
+        return false;
+    }
+    return true;
+  }
+
+  /// 设置 → 插件市场「打开」按钮（CMD-052A）。
+  ///
+  /// 内置插件走主界面自己的面板；其余（已装 / `local-model` 之外的普通插件）按
+  /// 插件 id 直接开窗口 —— 面板不关心「怎么开」，只把 id 交出来。
+  ///
+  /// CMD-056 / CMD-056R：两条通路都要记一次「最近打开」—— 记录走 `runAction`，Rust
+  /// 侧只更新 recency 表就回 `uiHandled`，不会再开一次窗。键与 `lunac_search` 完全对齐：
+  /// 内置插件交裸 id（直接落 `lib.rs` 那条 `record_launch(recent_key); return 2;` 分支），
+  /// 已装插件是 `plugin:<id>` —— 用 `admin:<id>` 会多绕一层 `run_action_elevated`，
+  /// 用 `admin:plugin:<id>` 则记成一个搜索永远查不到的键。
+  void _openPluginFromSettings(String pluginId) {
+    final builtin = _openBuiltinPlugin(pluginId, query: '');
+    _backend.runAction(builtin ? pluginId : 'plugin:$pluginId');
+    // 设置面板会挡住内置插件面板 → 已装插件那条走 [_launchInstalledPlugin]，
+    // 由它先把设置收起来再开窗。
+    if (!builtin) {
+      unawaited(_launchInstalledPlugin(pluginId));
     }
   }
 
@@ -1517,17 +1857,7 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
       return;
     }
     _exitDetail(silent: true);
-    _chatOpen = false;
-    _clipboardOpen = false;
-    _memoOpen = false;
-    _quickOpen = false;
-    _translateOpen = false;
-    _convertOpen = false;
-    _ocrOpen = false;
-    _proxyOpen = false;
-    _toolsOpen = false;
-    _musicOpen = false;
-    setState(() => _settingsOpen = true);
+    _setUiMode(_UiMode.settings);
     _syncWindowHeight();
   }
 
@@ -1535,7 +1865,7 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
     if (!_settingsOpen) {
       return;
     }
-    setState(() => _settingsOpen = false);
+    _setUiMode(_UiMode.none);
     _runSearch();
     _syncWindowHeight();
     _focusInputAfterUnlock();
@@ -1565,19 +1895,9 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
       return;
     }
     _exitDetail(silent: true);
-    _settingsOpen = false;
-    _clipboardOpen = false;
-    _memoOpen = false;
-    _quickOpen = false;
-    _translateOpen = false;
-    _convertOpen = false;
-    _ocrOpen = false;
-    _proxyOpen = false;
-    _toolsOpen = false;
-    _musicOpen = false;
     _chatAttachments = attachments;
     _chatQuery = query;
-    setState(() => _chatOpen = true);
+    _setUiMode(_UiMode.chat);
     _syncWindowHeight();
   }
 
@@ -1585,7 +1905,7 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
     if (!_chatOpen) {
       return;
     }
-    setState(() => _chatOpen = false);
+    _setUiMode(_UiMode.none);
     _runSearch();
     _syncWindowHeight();
     _focusInputAfterUnlock();
@@ -1634,6 +1954,29 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
     }
   }
 
+  /// 从搜索结果启动已装插件（`ui.mode` 决定是回环 WebView 还是 native-window）。
+  ///
+  /// 与 [openPluginWindow] 不是一回事：那个开的是 Lunac 自己的插件窗（音乐 / 代理…），
+  /// 这里的窗口由 Rust 侧的 `plugin_host` 管，所以关窗 / 上限都在那边。
+  Future<void> _launchInstalledPlugin(String pluginId) async {
+    // CMD-056：设置面板是整窗独占的，它会盖住刚开的插件窗 —— 先收起来再开。
+    _closeSettings();
+    final result = openPluginHost(pluginId);
+    if (!mounted) {
+      return;
+    }
+    if (!result.ok) {
+      _toast(
+        result.error.isEmpty ? '打不开插件「$pluginId」' : result.error,
+      );
+      return;
+    }
+    // CMD-056：`plugin_host` 的窗口不是 Lunac 的插件窗（`pluginWindowCount` 数不到它），
+    // 所以这里必须**显式**把主窗降回非置顶 —— 以前走 `_syncMainTopmost()`，
+    // 它数到 0 个窗口反而把主窗重新顶到最上面，正好盖住刚开的插件窗。
+    unawaited(setMainWindowTopmost(false));
+  }
+
   /// 主窗置顶只在「没有插件窗」时成立：有插件窗时让位，否则 680 宽的主窗会盖住它。
   Future<void> _syncMainTopmost() async {
     final count = await pluginWindowCount();
@@ -1666,12 +2009,20 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
           closed.complete();
         }
       });
-      await closePluginWindow(pending.oldestId);
       try {
+        // 原生侧直接拒绝（`PlatformException`）时不再等 2 秒超时。
+        if (!await closePluginWindow(pending.oldestId)) {
+          if (mounted) {
+            _toast('关闭「${_pluginTitle(pending.oldestId)}」失败，请稍后重试');
+          }
+          return;
+        }
         await closed.future.timeout(const Duration(seconds: 2));
       } on TimeoutException {
         // 关窗没有回推（宿主异常）：不再硬开，如实提示。
-        _toast('关闭「${_pluginTitle(pending.oldestId)}」失败，请稍后重试');
+        if (mounted) {
+          _toast('关闭「${_pluginTitle(pending.oldestId)}」失败，请稍后重试');
+        }
         return;
       } finally {
         await subscription.cancel();
@@ -1697,17 +2048,7 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
       return;
     }
     _exitDetail(silent: true);
-    _settingsOpen = false;
-    _chatOpen = false;
-    _memoOpen = false;
-    _quickOpen = false;
-    _translateOpen = false;
-    _ocrOpen = false;
-    _convertOpen = false;
-    _proxyOpen = false;
-    _toolsOpen = false;
-    _musicOpen = false;
-    setState(() => _clipboardOpen = true);
+    _setUiMode(_UiMode.clipboard);
     _syncWindowHeight();
   }
 
@@ -1715,7 +2056,7 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
     if (!_clipboardOpen) {
       return;
     }
-    setState(() => _clipboardOpen = false);
+    _setUiMode(_UiMode.none);
     _runSearch();
     _syncWindowHeight();
     _focusInputAfterUnlock();
@@ -1724,18 +2065,8 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
   /// 打开备忘录面板（「备忘录」结果项 / 「编辑备忘录 · <标识>」）。
   void _openMemo({String? memoId}) {
     _exitDetail(silent: true);
-    _settingsOpen = false;
-    _chatOpen = false;
-    _clipboardOpen = false;
-    _quickOpen = false;
-    _translateOpen = false;
-    _convertOpen = false;
-    _ocrOpen = false;
-    _proxyOpen = false;
-    _toolsOpen = false;
-    _musicOpen = false;
     _memoInitialId = memoId;
-    setState(() => _memoOpen = true);
+    _setUiMode(_UiMode.memo);
     _syncWindowHeight();
   }
 
@@ -1743,10 +2074,8 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
     if (!_memoOpen) {
       return;
     }
-    setState(() {
-      _memoOpen = false;
-      _memoInitialId = null;
-    });
+    _memoInitialId = null;
+    _setUiMode(_UiMode.none);
     _runSearch();
     _syncWindowHeight();
     _focusInputAfterUnlock();
@@ -1758,18 +2087,8 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
       return;
     }
     _exitDetail(silent: true);
-    _settingsOpen = false;
-    _chatOpen = false;
-    _clipboardOpen = false;
-    _memoOpen = false;
-    _translateOpen = false;
-    _convertOpen = false;
-    _ocrOpen = false;
-    _proxyOpen = false;
-    _toolsOpen = false;
-    _musicOpen = false;
     _memoInitialId = null;
-    setState(() => _quickOpen = true);
+    _setUiMode(_UiMode.quickLaunch);
     _syncWindowHeight();
   }
 
@@ -1777,7 +2096,7 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
     if (!_quickOpen) {
       return;
     }
-    setState(() => _quickOpen = false);
+    _setUiMode(_UiMode.none);
     _runSearch();
     _syncWindowHeight();
     _focusInputAfterUnlock();
@@ -1789,18 +2108,8 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
       return;
     }
     _exitDetail(silent: true);
-    _settingsOpen = false;
-    _chatOpen = false;
-    _clipboardOpen = false;
-    _memoOpen = false;
-    _quickOpen = false;
-    _convertOpen = false;
-    _ocrOpen = false;
-    _proxyOpen = false;
-    _toolsOpen = false;
-    _musicOpen = false;
     _translateQuery = query;
-    setState(() => _translateOpen = true);
+    _setUiMode(_UiMode.translate);
     _syncWindowHeight();
   }
 
@@ -1808,10 +2117,8 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
     if (!_translateOpen) {
       return;
     }
-    setState(() {
-      _translateOpen = false;
-      _translateQuery = '';
-    });
+    _translateQuery = '';
+    _setUiMode(_UiMode.none);
     _runSearch();
     _syncWindowHeight();
     _focusInputAfterUnlock();
@@ -1835,17 +2142,7 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
       return;
     }
     _exitDetail(silent: true);
-    _settingsOpen = false;
-    _chatOpen = false;
-    _clipboardOpen = false;
-    _memoOpen = false;
-    _quickOpen = false;
-    _translateOpen = false;
-    _convertOpen = false;
-    _proxyOpen = false;
-    _toolsOpen = false;
-    _musicOpen = false;
-    setState(() => _ocrOpen = true);
+    _setUiMode(_UiMode.ocr);
     _syncWindowHeight();
   }
 
@@ -1853,7 +2150,7 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
     if (!_ocrOpen) {
       return;
     }
-    setState(() => _ocrOpen = false);
+    _setUiMode(_UiMode.none);
     _runSearch();
     _syncWindowHeight();
     _focusInputAfterUnlock();
@@ -1877,17 +2174,7 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
       return;
     }
     _exitDetail(silent: true);
-    _settingsOpen = false;
-    _chatOpen = false;
-    _clipboardOpen = false;
-    _memoOpen = false;
-    _quickOpen = false;
-    _translateOpen = false;
-    _ocrOpen = false;
-    _proxyOpen = false;
-    _toolsOpen = false;
-    _musicOpen = false;
-    setState(() => _convertOpen = true);
+    _setUiMode(_UiMode.convert);
     _syncWindowHeight();
   }
 
@@ -1895,7 +2182,7 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
     if (!_convertOpen) {
       return;
     }
-    setState(() => _convertOpen = false);
+    _setUiMode(_UiMode.none);
     _runSearch();
     _syncWindowHeight();
     _focusInputAfterUnlock();
@@ -1919,17 +2206,7 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
       return;
     }
     _exitDetail(silent: true);
-    _settingsOpen = false;
-    _chatOpen = false;
-    _clipboardOpen = false;
-    _memoOpen = false;
-    _quickOpen = false;
-    _translateOpen = false;
-    _ocrOpen = false;
-    _convertOpen = false;
-    _proxyOpen = false;
-    _toolsOpen = false;
-    setState(() => _musicOpen = true);
+    _setUiMode(_UiMode.music);
     _syncWindowHeight();
   }
 
@@ -1937,73 +2214,39 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
     if (!_musicOpen) {
       return;
     }
-    setState(() => _musicOpen = false);
+    _setUiMode(_UiMode.none);
     _runSearch();
     _syncWindowHeight();
     _focusInputAfterUnlock();
   }
 
-  /// 打开桌宠控制台（「桌宠」结果项；窗口 / 形象在 Rust 的 `lunac_pet_*`）。
+  /// 打开桌宠控制台（「桌宠」结果项）。
   ///
-  /// 2026-11-19 用户裁决：控制台与其余插件一致走**独立窗口** —— 主窗的搜索栏不允许
-  /// 出现在插件界面上。没有窗口宿主（单测 / Linux）时才回退到主窗内嵌面板。
-  ///
-  /// 与 v1 `pet.ts:3569-3577` 对齐：**配了 Live2D 模型而桌宠窗没开时，打开控制台直接拉起**
-  /// （模型装载时会自行应用已持久化的参数）。图片模式不自动拉起 —— v1 的判据就是
-  /// `loadConfig().model.trim()`。
+  /// 2026-11-22 用户口径：控制台在**桌宠自己的 WebView**里（形象 / 热键 / 调试），
+  /// 不再开第二个 Flutter 窗。没有原生宿主（单测 / Linux）时才回退内嵌面板。
   void _openPet() {
-    if (_petOpen || _petWindowOpen) {
-      return;
-    }
     _exitDetail(silent: true);
-    unawaited(_launchPetConsole());
-  }
-
-  Future<void> _launchPetConsole() async {
-    final result = await openPluginWindow('pet');
-    if (!mounted) {
+    final status = openPetConsole();
+    final unavailable = status.error?.contains('不可用') ?? false;
+    if (unavailable) {
+      _setUiMode(_UiMode.pet);
+      _syncWindowHeight();
       return;
     }
-    // 桌宠语音服务随插件一起拉起（模型已下载且 autoStart 开着时）。
+    if (status.error != null && mounted) {
+      _toast('桌宠：${status.error}');
+    }
+    // 桌宠语音服务随桌宠一起拉起（模型已下载且 autoStart 开着时）。
     if (readPetVoice().autoStart) {
       startPetVoiceService();
     }
-    switch (result) {
-      case PluginOpenResult.opened:
-        setState(() => _petWindowOpen = true);
-        unawaited(_syncMainTopmost());
-        _maybeShowPetWindow();
-        return;
-      case PluginOpenResult.unavailable:
-        // 测试环境 / 没有窗口宿主：退回主窗内嵌面板。
-        setState(() => _petOpen = true);
-        _syncWindowHeight();
-        _maybeShowPetWindow();
-        return;
-      case PluginOpenResult.limitReached:
-        _toast('最多同时打开两个插件窗口，先关掉一个再打开桌宠');
-        return;
-    }
-  }
-
-  /// 配了 Live2D 模型而形象窗没开时，顺手把它拉起来。
-  void _maybeShowPetWindow() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) {
-        return;
-      }
-      final config = readPetConfig();
-      if (config.isLive2D && !readPetStatus().open) {
-        showPetWindow();
-      }
-    });
   }
 
   void _closePet() {
     if (!_petOpen) {
       return;
     }
-    setState(() => _petOpen = false);
+    _setUiMode(_UiMode.none);
     _runSearch();
     _syncWindowHeight();
     _focusInputAfterUnlock();
@@ -2027,17 +2270,7 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
       return;
     }
     _exitDetail(silent: true);
-    _settingsOpen = false;
-    _chatOpen = false;
-    _clipboardOpen = false;
-    _memoOpen = false;
-    _quickOpen = false;
-    _translateOpen = false;
-    _ocrOpen = false;
-    _convertOpen = false;
-    _toolsOpen = false;
-    _musicOpen = false;
-    setState(() => _proxyOpen = true);
+    _setUiMode(_UiMode.proxy);
     _syncWindowHeight();
   }
 
@@ -2045,7 +2278,7 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
     if (!_proxyOpen) {
       return;
     }
-    setState(() => _proxyOpen = false);
+    _setUiMode(_UiMode.none);
     _runSearch();
     _syncWindowHeight();
     _focusInputAfterUnlock();
@@ -2057,17 +2290,7 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
       return;
     }
     _exitDetail(silent: true);
-    _settingsOpen = false;
-    _chatOpen = false;
-    _clipboardOpen = false;
-    _memoOpen = false;
-    _quickOpen = false;
-    _translateOpen = false;
-    _ocrOpen = false;
-    _convertOpen = false;
-    _proxyOpen = false;
-    _musicOpen = false;
-    setState(() => _toolsOpen = true);
+    _setUiMode(_UiMode.tools);
     _syncWindowHeight();
   }
 
@@ -2075,7 +2298,7 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
     if (!_toolsOpen) {
       return;
     }
-    setState(() => _toolsOpen = false);
+    _setUiMode(_UiMode.none);
     _runSearch();
     _syncWindowHeight();
     _focusInputAfterUnlock();
@@ -2192,23 +2415,34 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
     return null;
   }
 
+  /// 内容高度还没跟上窗口时，允许它按自然高度排版，超出部分由窗口裁掉。
+  ///
+  /// 窗口高度是异步 `setSize` 的：内容先长高、窗口下一帧才变高。若直接给紧约束，
+  /// 这一帧就会报 `RenderFlex overflowed`（debug 黄条，还会被闪退日志误记成错误）。
+  Widget _relaxedBody(Widget child) {
+    return ClipRect(
+      child: OverflowBox(
+        alignment: Alignment.topCenter,
+        maxHeight: double.infinity,
+        child: child,
+      ),
+    );
+  }
+
   // ── 构建 ───────────────────────────────────────────────────────
 
   @override
   Widget build(BuildContext context) {
     // 设置面板独占整窗（v1 同款：进设置后搜索栏整个消失），其余面板仍在搜索栏下方。
-    if (_settingsOpen) {
-      return Scaffold(
-        backgroundColor: Colors.transparent,
-        body: Padding(
-          padding: const EdgeInsets.symmetric(
-            horizontal: _pageInsetX,
-            vertical: _pageInsetY,
-          ),
-          child: _buildSettingsPanel(),
-        ),
-      );
-    }
+    // CMD-078：附件抽屉和主内容在同一个引擎的 `Row` 里 —— 抽屉非空时占用左列，
+    // 主内容（搜索栏 + 结果 / 面板）保持原宽度并锚定在原来的屏幕位置。
+    final main = _settingsOpen
+        ? _buildSettingsPanel()
+        : Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [_buildSearchRow(), _buildResultsSection()],
+          );
     return Scaffold(
       // 窗口面透明：只画「猫 / 搜索栏 / 结果区」，不铺整窗底色。
       backgroundColor: Colors.transparent,
@@ -2217,10 +2451,119 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
           horizontal: _pageInsetX,
           vertical: _pageInsetY,
         ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [_buildSearchRow(), _buildResultsSection()],
+        child: _relaxedBody(
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (_attachments.isNotEmpty) _buildInlineAttachmentDrawer(),
+              Expanded(child: main),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 内嵌附件抽屉：同一引擎、同一帧渲染的左侧列（CMD-078）。
+  ///
+  /// 视觉沿用旧独立抽屉：左端 12px 圆角、右端直角贴着搜索栏，面板高度按文件
+  /// 数算（超过上限后在面板内滚动）；鼠标悬停时才浮出顶部「清空全部」按钮。
+  /// 它不是独立窗口，所以窗口左扩 / 左缩只改原生几何，内容没有任何跨引擎同步。
+  Widget _buildInlineAttachmentDrawer() {
+    final width = _drawerLayoutWidth;
+    final height = drawerPanelHeightFor(_attachments.length);
+    return MouseRegion(
+      onEnter: (_) {
+        if (!_drawerHovering) {
+          setState(() => _drawerHovering = true);
+        }
+      },
+      onExit: (_) {
+        if (_drawerHovering) {
+          setState(() => _drawerHovering = false);
+        }
+      },
+      child: SizedBox(
+        width: width,
+        height: height,
+        child: ClipRRect(
+          // 左端圆角、右端贴着搜索栏（直角）。
+          borderRadius: const BorderRadius.horizontal(left: Radius.circular(12)),
+          // 最底层的纯色面板：抽屉是一整块面板，文件行画在它上面。
+          child: ColoredBox(
+            color: LunacColors.surface,
+            child: ClipRect(
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: kDrawerPanelPadding,
+                      vertical: kDrawerPanelPadding,
+                    ),
+                    child: SingleChildScrollView(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          for (var index = 0;
+                              index < _attachments.length;
+                              index++)
+                            SizedBox(
+                              height: kDrawerRowHeight,
+                              child: Align(
+                                alignment: Alignment.centerLeft,
+                                child: AttachmentChip(
+                                  name: fileNameOf(_attachments[index]),
+                                  onRemove: () => _removeAttachment(index),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  // 一键删除：鼠标不进入粘贴区时完全隐藏；进入后浮在顶部中间。
+                  Positioned(
+                    top: 2,
+                    left: 0,
+                    right: 0,
+                    child: IgnorePointer(
+                      ignoring: !_drawerHovering,
+                      child: AnimatedOpacity(
+                        opacity: _drawerHovering ? 1 : 0,
+                        duration: const Duration(milliseconds: 120),
+                        child: Center(
+                          child: Container(
+                            decoration: BoxDecoration(
+                              color: LunacColors.surfaceHover.withValues(
+                                alpha: 0.94,
+                              ),
+                              border: Border.all(color: LunacColors.border),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: IconButton(
+                              tooltip: '清空全部附件',
+                              icon: const Icon(Icons.close, size: 16),
+                              color: LunacColors.textDim,
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                              ),
+                              constraints: const BoxConstraints(
+                                minWidth: 30,
+                                minHeight: 24,
+                              ),
+                              onPressed: _clearAttachments,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
         ),
       ),
     );
@@ -2398,38 +2741,33 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
     if (_pendingLaunch != null) {
       return _buildPluginConfirmPanel();
     }
-    if (_chatOpen) {
-      return _buildChatPanel();
-    }
-    if (_clipboardOpen) {
-      return _buildClipboardPanel();
-    }
-    if (_quickOpen) {
-      return _buildQuickLaunchPanel();
-    }
-    if (_memoOpen) {
-      return _buildMemoPanel();
-    }
-    if (_translateOpen) {
-      return _buildTranslatePanel();
-    }
-    if (_convertOpen) {
-      return _buildConvertPanel();
-    }
-    if (_ocrOpen) {
-      return _buildOcrPanel();
-    }
-    if (_musicOpen) {
-      return _buildMusicPanel();
-    }
-    if (_petOpen) {
-      return _buildPetPanel();
-    }
-    if (_proxyOpen) {
-      return _buildProxyPanel();
-    }
-    if (_toolsOpen) {
-      return _buildToolsPanel();
+    switch (_uiMode) {
+      case _UiMode.none:
+      case _UiMode.settings:
+        // 设置面板走搜索栏下方的独立分区（见 `_buildSettingsPanel` 的调用处）。
+        break;
+      case _UiMode.chat:
+        return _buildChatPanel();
+      case _UiMode.clipboard:
+        return _buildClipboardPanel();
+      case _UiMode.quickLaunch:
+        return _buildQuickLaunchPanel();
+      case _UiMode.memo:
+        return _buildMemoPanel();
+      case _UiMode.translate:
+        return _buildTranslatePanel();
+      case _UiMode.convert:
+        return _buildConvertPanel();
+      case _UiMode.ocr:
+        return _buildOcrPanel();
+      case _UiMode.music:
+        return _buildMusicPanel();
+      case _UiMode.pet:
+        return _buildPetPanel();
+      case _UiMode.proxy:
+        return _buildProxyPanel();
+      case _UiMode.tools:
+        return _buildToolsPanel();
     }
     if (_detailOpen) {
       return _buildDetailPanel();
@@ -2569,23 +2907,16 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
             Row(
               mainAxisAlignment: MainAxisAlignment.end,
               children: [
-                TextButton(
+                LunacButton(
+                  label: '取消',
+                  tone: LunacButtonTone.secondary,
                   onPressed: _cancelPendingLaunch,
-                  style: TextButton.styleFrom(
-                    foregroundColor: LunacColors.textDim,
-                    visualDensity: VisualDensity.compact,
-                  ),
-                  child: const Text('取消'),
                 ),
                 const SizedBox(width: 8),
-                FilledButton(
+                LunacButton(
+                  label: '关闭$oldestTitle并继续',
+                  tone: LunacButtonTone.primary,
                   onPressed: () => unawaited(_confirmPendingLaunch()),
-                  style: FilledButton.styleFrom(
-                    backgroundColor: LunacColors.accent,
-                    foregroundColor: LunacColors.background,
-                    visualDensity: VisualDensity.compact,
-                  ),
-                  child: Text('关闭$oldestTitle并继续'),
                 ),
               ],
             ),
@@ -2622,6 +2953,8 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
         onEngineChanged: _runSearch,
         // 设置面板独占整窗，标题栏拖动也要能移动窗口（2026-11-20 用户报障）。
         onDrag: _startDrag,
+        // 「插件市场 · 内置插件」行的「打开」：由搜索页决定开哪个面板（CMD-052A）。
+        onOpenPlugin: _openPluginFromSettings,
       ),
     );
   }
@@ -2961,8 +3294,11 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
     if (path == null) {
       return const SizedBox.shrink();
     }
-    final info = readFilePreview(path);
-    final icon = info != null && info.isImage ? null : appIcon(path);
+    // 缓存里没有这条路径 ⇒ 异步起一次读取（`build()` 本身不做任何 I/O）。
+    _ensureDetailPreview(path);
+    final info = _previewCachePath == path ? _previewInfo : null;
+    final loading = _previewCachePath != path || _previewLoading;
+    final icon = _previewCachePath == path ? _previewIcon : null;
     return Container(
       width: _detailPreviewWidth,
       decoration: BoxDecoration(
@@ -2981,7 +3317,12 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
             style: TextStyle(color: LunacColors.text, fontSize: 13),
           ),
           const SizedBox(height: 6),
-          if (info == null)
+          if (loading)
+            Text(
+              '正在读取文件信息…',
+              style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
+            )
+          else if (info == null)
             Text(
               '文件不可用（已移动或删除）',
               style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
@@ -3004,6 +3345,46 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
         ],
       ),
     );
+  }
+
+  /// 选中路径变了才起读取：`stat` 与图标抽取都放到事件循环之后。
+  void _ensureDetailPreview(String path) {
+    if (_previewCachePath == path) {
+      return;
+    }
+    final gen = ++_previewGen;
+    _previewCachePath = path;
+    _previewInfo = null;
+    _previewIcon = null;
+    _previewLoading = true;
+    // 换行后立刻刷一帧，避免继续显示上一行的元信息。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && gen == _previewGen) {
+        setState(() {});
+      }
+    });
+    unawaited(_loadDetailPreview(path, gen));
+  }
+
+  Future<void> _loadDetailPreview(String path, int gen) async {
+    final info = await readFilePreviewAsync(path);
+    if (!mounted || gen != _previewGen) {
+      return;
+    }
+    setState(() {
+      _previewInfo = info;
+      _previewLoading = false;
+    });
+    if (info == null || info.isImage) {
+      return;
+    }
+    // 图标是同步 FFI（内部有串行 GDI 闸），放到事件循环之后再抽。
+    await Future<void>.value();
+    final icon = appIcon(path);
+    if (!mounted || gen != _previewGen || icon == null) {
+      return;
+    }
+    setState(() => _previewIcon = icon);
   }
 
   Widget _buildPreviewThumb(FilePreviewInfo? info, String? icon) {
@@ -3087,15 +3468,24 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
 
   Widget _previewAction(String label, VoidCallback onTap) {
     return Expanded(
-      child: TextButton(
-        onPressed: onTap,
-        style: TextButton.styleFrom(
-          foregroundColor: LunacColors.textDim,
-          padding: EdgeInsets.zero,
-          minimumSize: const Size(0, 26),
-          visualDensity: VisualDensity.compact,
+      // 三颗并排的发丝描边按钮之间留 2px 缝，避免两条 1px 边贴在一起变成 2px 粗线。
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 2),
+        child: TextButton(
+          onPressed: onTap,
+          style: TextButton.styleFrom(
+            foregroundColor: LunacColors.textDim,
+            backgroundColor: LunacColors.background,
+            side: BorderSide(color: LunacColors.border),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(6),
+            ),
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            minimumSize: const Size(0, 26),
+            visualDensity: VisualDensity.compact,
+          ),
+          child: Text(label, style: const TextStyle(fontSize: 11)),
         ),
-        child: Text(label, style: const TextStyle(fontSize: 11)),
       ),
     );
   }
@@ -3254,7 +3644,8 @@ class _ResultTileState extends State<_ResultTile> {
         onSecondaryTapDown: (details) =>
             widget.onSecondaryTap(details.globalPosition),
         child: Container(
-          color: highlight ? const Color(0x1FCFC8BB) : Colors.transparent,
+          // 行高亮 = 强调色的 12% 叠底（主题换色后自动跟随）。
+          color: highlight ? LunacColors.accent.withValues(alpha: 0.12) : Colors.transparent,
           padding: const EdgeInsets.symmetric(horizontal: 12),
           child: Row(
             children: [
@@ -3287,7 +3678,7 @@ class _ResultTileState extends State<_ResultTile> {
                           style: TextStyle(
                             // 危险动作（关机 / 重启）标红，提醒需要二次确认。
                             color: widget.danger
-                                ? const Color(0xFFE06C6C)
+                                ? LunacColors.danger
                                 : LunacColors.text,
                             fontSize: 14.5,
                             fontWeight: FontWeight.w500,

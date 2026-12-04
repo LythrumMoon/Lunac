@@ -98,7 +98,7 @@ description: 给「阅读」插件编写、校验、安装漫画 / 小说 / 番�
 - 不把第三方规则打进发行物；规则由用户自行导入。
 - 不上传用户的 Cookie / 凭据，不把登录态写进规则。
 - 优先声明式；JS 来源必须走宿主 QuickJS 沙箱（`engine.eval`），不跑未校验的远程 JS。
-- 不自己拼 `ModuleData\resource-hub\sources`，安装只走 `SourceInstall`（目录由宿主决定）。
+- 不自己拼 `plugin-data\resource-hub\` 的目录结构，安装只走 `SourceInstall`（目录由宿主决定）。
 
 ## 输出要求
 

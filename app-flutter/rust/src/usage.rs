@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -115,7 +116,7 @@ pub struct UsageDay {
 }
 
 fn usage_dir(root: &Path) -> PathBuf {
-    root.join("ModuleData").join("usage")
+    crate::paths::ai_usage_dir(root)
 }
 
 fn usage_log_path(root: &Path, date: &str) -> Result<PathBuf, String> {
@@ -142,6 +143,17 @@ fn validate_iso_date(date: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 追加写入的**进程内串行闸**。
+///
+/// 现在 `main` / `pet` / `side` 三个槽位各有自己的 Flutter engine，各自都会写这一份
+/// `usage-<date>.jsonl`。一次追加是「打开 + 写一行」两步，并发时两行的字节会交错，
+/// 产出的坏行会被读取侧整行丢掉（用量就静默少算）。锁只围着一次追加，代价可忽略。
+static APPEND_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn append_lock() -> &'static Mutex<()> {
+    APPEND_LOCK.get_or_init(|| Mutex::new(()))
+}
+
 /// 追加一条用量记录（只追加，失败由调用方忽略 —— 记账不该影响对话）。
 pub fn append(root: &Path, date: &str, record: &serde_json::Value) -> Result<(), String> {
     let path = usage_log_path(root, date)?;
@@ -149,6 +161,7 @@ pub fn append(root: &Path, date: &str, record: &serde_json::Value) -> Result<(),
         serde_json::from_value(record.clone()).map_err(|e| format!("用量记录不合法：{e}"))?;
     std::fs::create_dir_all(usage_dir(root)).map_err(|e| e.to_string())?;
     let line = serde_json::to_string(&parsed).map_err(|e| e.to_string())?;
+    let _serial = append_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -398,8 +411,10 @@ pub fn validate_pricing_text(text: &str) -> Result<(), String> {
                 .and_then(parse_hhmm)
                 .ok_or_else(|| format!("{what} 的 `to` 必须是 `HH:MM`（如 12:00）"))?;
             if from >= to {
+                // 建议的写法**必须能被本校验器接受**：`24:00` 会被 `parse_hhmm`
+                // 拒绝（hour > 23），所以这里给的是 `23:59` 收尾。
                 return Err(format!(
-                    "{what} 必须满足 `from` 早于 `to`（跨午夜请拆成两条，如 22:00-24:00 与 00:00-06:00）"
+                    "{what} 必须满足 `from` 早于 `to`（跨午夜请拆成两条，如 22:00-23:59 与 00:00-06:00）"
                 ));
             }
             if let Some(days) = window.get("days") {
@@ -592,6 +607,30 @@ mod tests {
         assert!(value["holidays"].as_array().is_some_and(|h| !h.is_empty()));
     }
 
+    /// 跨午夜时段的报错会给出「拆成两条」的写法；它必须本身能通过校验。
+    #[test]
+    fn overnight_window_guidance_is_itself_valid() {
+        let split = r#"{"models":{"m":{
+            "input":1,"cache_read":0,"cache_write":0,"output":1,
+            "time_windows":[
+                {"from":"22:00","to":"23:59","input":0.5,"cache_read":0,"cache_write":0,"output":0.5},
+                {"from":"00:00","to":"06:00","input":0.5,"cache_read":0,"cache_write":0,"output":0.5}
+            ]}}}"#;
+        validate_pricing_text(split).expect("拆成两条后必须合法");
+
+        let unsplit = r#"{"models":{"m":{
+            "input":1,"cache_read":0,"cache_write":0,"output":1,
+            "time_windows":[
+                {"from":"22:00","to":"06:00","input":1,"cache_read":0,"cache_write":0,"output":1}
+            ]}}}"#;
+        let error = validate_pricing_text(unsplit).expect_err("跨午夜单条必须被拒");
+        assert!(
+            !error.contains("24:00"),
+            "提示不能建议一个本校验器会拒绝的写法：{error}"
+        );
+        assert!(error.contains("23:59"), "{error}");
+    }
+
     #[test]
     fn pricing_round_trip_and_commit_requires_valid_pending() {
         let root = temp_root("pricing");
@@ -620,10 +659,10 @@ mod tests {
     }
 
     #[test]
-    fn pending_path_lives_in_the_sandbox_workdir() {
+    fn pending_path_lives_in_the_workspace_workdir() {
         let root = Path::new("D:\\Lunac");
         let pending = pending_path(root);
         assert!(pending.ends_with("lunac-pricing.pending.json"));
-        assert!(pending.display().to_string().contains("transStorage"));
+        assert!(pending.display().to_string().contains("workspace"));
     }
 }

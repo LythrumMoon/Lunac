@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::http;
 use crate::decide;
 use crate::log;
 
@@ -137,14 +138,6 @@ impl LocalExtract {
 
 impl Extractor for LocalExtract {
     fn extract(&self, input: &str) -> Result<Vec<String>, String> {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(self.cfg.timeout)
-            // 与 `decide::LocalHttp` 同因：这是**回环**端点，reqwest 在 Windows 上会读系统代理
-            // 且不认绕过表 ⇒ 必须显式禁代理（否则本地端点被塞给代理、连不上）。
-            .no_proxy()
-            .build()
-            .map_err(|e| format!("建 HTTP client 失败：{e}"))?;
-        let url = format!("{}/v1/chat/completions", self.cfg.base_url.trim_end_matches('/'));
         let body = serde_json::json!({
             "model": self.cfg.model,
             "messages": [
@@ -157,23 +150,9 @@ impl Extractor for LocalExtract {
             // **GBNF 输出约束**（见 `FACTS_GRAMMAR`）：把输出锁死成严格 JSON。
             "grammar": FACTS_GRAMMAR,
         });
-        let resp = client
-            .post(&url)
-            .json(&body)
-            .send()
-            .map_err(|e| format!("连不上本地模型（{url}）：{e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("本地模型 HTTP {}", resp.status()));
-        }
-        let v: Value = resp.json().map_err(|e| format!("本地模型响应不是 JSON：{e}"))?;
-        let content = v
-            .get("choices")
-            .and_then(|c| c.get(0))
-            .and_then(|c| c.get("message"))
-            .and_then(|m| m.get("content"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| "响应里没有 choices[0].message.content".to_string())?;
-        parse_facts(content)
+        // CMD-028 P1-28：共享 HTTP 层 —— 代理判定按真实 URL（回环才禁代理），client 复用。
+        let content = http::local_chat_completion(&self.cfg.base_url, &body, self.cfg.timeout)?;
+        parse_facts(&content)
     }
 }
 

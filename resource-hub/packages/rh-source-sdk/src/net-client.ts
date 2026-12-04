@@ -96,7 +96,14 @@ function stableHeaders(headers: Record<string, string> | undefined): string {
 }
 
 function cacheKey(init: HostRequestInit, method: string): string {
-  return [method, init.url, stableHeaders(init.headers), init.body ?? ""].join("\n");
+  return [
+    method,
+    init.url,
+    stableHeaders(init.headers),
+    init.body ?? "",
+    init.as ?? "text",
+    init.maxBytes ?? "",
+  ].join("\n");
 }
 
 /** 令牌桶：rps = 每秒补充的令牌，burst = 桶容量。 */

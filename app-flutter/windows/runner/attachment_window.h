@@ -73,6 +73,9 @@ class AttachmentWindow : public Win32Window {
   void SendFilesToDrawer();
 
   HWND main_window_ = nullptr;
+  // Liveness token for the drawer channel handler: the engine can deliver a
+  // call while the window is already being torn down (CMD-024).
+  std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
   std::unique_ptr<flutter::FlutterViewController> controller_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;
   flutter::MethodChannel<flutter::EncodableValue>* host_channel_ = nullptr;

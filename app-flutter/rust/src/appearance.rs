@@ -26,10 +26,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
-/// 内置默认主题的**编译期内嵌副本**（唯一真相源仍是 v1 的
-/// `app/src-tauri/themes/default/theme.json`；v2 与 v1 同仓库，直接引用同一份文件）。
-const DEFAULT_THEME_JSON: &str =
-    include_str!("../../../app/src-tauri/themes/default/theme.json");
+/// 内置默认主题的**编译期内嵌副本**。真相源已随 Gen-3 自举迁到 v2 自己的
+/// `app-flutter/assets/themes/default/theme.json`（v1 的 `app/` 已删除，
+/// CMD-111 起本文件不再引用它）。
+const DEFAULT_THEME_JSON: &str = include_str!("../../assets/themes/default/theme.json");
 
 // ── 系统主题 ─────────────────────────────────────────────────────
 
@@ -132,15 +132,15 @@ pub fn system_theme_json() -> String {
     serde_json::to_string(&system_theme()).unwrap_or_else(|_| "{}".to_string())
 }
 
-/// 列出 `<root>/themes` 下的全部主题（JSON 数组字符串；目录不存在 = 空表，**不创建**）。
+/// 列出 `<root>/runtime/themes` 下的全部主题（JSON 数组字符串；目录不存在 = 空表，**不创建**）。
 pub fn themes_json(root: &Path) -> String {
-    let list = scan_themes_in(&root.join("themes"));
+    let list = scan_themes_in(&crate::paths::themes_dir(root));
     serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string())
 }
 
 /// 主题目录绝对路径；**不存在则创建**（用户要从这里放自己的主题）。
 pub fn themes_dir(root: &Path) -> String {
-    let dir = root.join("themes");
+    let dir = crate::paths::themes_dir(root);
     if let Err(err) = std::fs::create_dir_all(&dir) {
         // 建不出来不阻断：仍把路径回给前端，用户至少能看到「该往哪放」。
         eprintln!(
@@ -533,7 +533,7 @@ pub fn save_config_patch(
             "themeId" => {
                 let id = item.as_str().ok_or("themeId 必须是字符串")?;
                 let known = id == "default"
-                    || scan_themes_in(&root.join("themes"))
+                    || scan_themes_in(&crate::paths::themes_dir(root))
                         .iter()
                         .any(|theme| theme.manifest.id == id);
                 target.insert(
@@ -889,7 +889,7 @@ mod tests {
     #[test]
     fn theme_json_has_the_contract_fields() {
         let root = temp_root("json");
-        let theme_dir = root.join("themes").join("t");
+        let theme_dir = root.join("state").join("themes").join("t");
         fs::create_dir_all(&theme_dir).unwrap();
         fs::write(
             theme_dir.join("theme.json"),
@@ -928,7 +928,7 @@ mod tests {
     #[test]
     fn shipped_theme_packs_parse_and_their_assets_are_present() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../app/src-tauri/themes");
+            .join("../assets/themes");
         let list = scan_themes_in(&root);
         let ids: Vec<&str> = list.iter().map(|theme| theme.manifest.id.as_str()).collect();
         assert!(ids.contains(&"default"), "缺内置默认主题：{ids:?}");
@@ -962,7 +962,7 @@ mod tests {
         let root = temp_root("theme-id");
         assert_eq!(theme_id(&root), "default", "缺文件 = 默认主题");
 
-        let theme_dir = root.join("themes").join("t");
+        let theme_dir = root.join("state").join("themes").join("t");
         fs::create_dir_all(&theme_dir).unwrap();
         fs::write(
             theme_dir.join("theme.json"),

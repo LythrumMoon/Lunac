@@ -23,11 +23,11 @@ use std::time::{Duration, SystemTime};
 use super::clash::RuleProvider;
 use super::ss::md5;
 
-/// 默认缓存目录：`<exe 根>/ModuleData/proxy/rulesets`（与其它模块的 `ModuleData` 同源）。
+/// 默认缓存目录：`<exe 根>/plugin-data/proxy/rulesets`（CMD-047A：代理插件的数据目录）。
 pub fn default_cache_dir() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            return dir.join("ModuleData").join("proxy").join("rulesets");
+            return crate::paths::proxy_data_dir(dir).join("rulesets");
         }
     }
     std::env::temp_dir().join("lunac-rulesets")
@@ -190,7 +190,8 @@ fn load_entries(provider: &RuleProvider, cache_dir: &Path) -> Result<Vec<String>
                 if let Some(dir) = cache.parent() {
                     let _ = std::fs::create_dir_all(dir);
                 }
-                let _ = std::fs::write(&cache, &text);
+                // 同步路径也要原子落盘（与后台刷新同一口径，见 `write_atomic`）。
+                let _ = write_atomic(&cache, text.as_bytes());
                 text
             }
         }
@@ -307,12 +308,44 @@ fn refresh_in_background(url: String, cache: PathBuf) {
                 if let Some(dir) = cache.parent() {
                     let _ = std::fs::create_dir_all(dir);
                 }
-                if let Err(error) = std::fs::write(&cache, text) {
+                // 原子落盘（P1）：旧实现直接 `fs::write` 覆盖 —— 后台刷新与「另一处
+                // 正在读这份缓存」撞上时，读方可能拿到**半截文件**（规则集解析失败、
+                // 引擎悄悄少了整组规则）。写临时文件再 `rename`，读方要么看到旧的
+                // 完整内容，要么看到新的完整内容。
+                if let Err(error) = write_atomic(&cache, text.as_bytes()) {
                     eprintln!("规则集缓存写入失败：{error}");
                 }
             }
             Err(reason) => eprintln!("规则集后台刷新失败：{reason}"),
         });
+}
+
+/// 原子写：同目录临时文件 + `rename`（同卷 rename 是原子的）。
+///
+/// 临时文件名带 pid + 纳秒，避免两个刷新线程互踩。
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let temp = dir.join(format!(
+        ".{}.{}.{}.tmp",
+        path.file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "ruleset".to_string()),
+        std::process::id(),
+        stamp
+    ));
+    std::fs::write(&temp, bytes)?;
+    match std::fs::rename(&temp, path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // Windows 上目标被占用时 rename 会失败：清掉临时文件，旧内容保持不动。
+            let _ = std::fs::remove_file(&temp);
+            Err(error)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -404,14 +437,18 @@ mod tests {
         let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = std::sync::Arc::clone(&hits);
         let body = "payload:\n  - '+.cdn.example'\n  - 'img.example'\n";
+        // 监听线程要**活到主线程用完为止**：早先的实现只等 5s 就退出，
+        // 600+ 测试并行跑时线程还没被调度到就已经超时，listener 被 drop ⇒
+        // 客户端两次尝试全部「connection refused」，本测试随机变红。
+        // 现在由 `done` 显式收尾，并留 60s 兜底防止线程永久挂着。
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = std::sync::Arc::clone(&done);
         let handle = thread::spawn(move || {
-            // 最多等 5s（测试失败时别把线程永远挂在 accept 上）。
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
             listener.set_nonblocking(true).unwrap();
-            loop {
-                if std::time::Instant::now() > deadline {
-                    return;
-                }
+            while !stop.load(std::sync::atomic::Ordering::SeqCst)
+                && std::time::Instant::now() < deadline
+            {
                 match listener.accept() {
                     Ok((mut socket, _)) => {
                         counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -423,10 +460,9 @@ mod tests {
                             body
                         );
                         let _ = socket.write_all(response.as_bytes());
-                        return;
                     }
                     Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
+                        thread::sleep(Duration::from_millis(5));
                     }
                     Err(_) => return,
                 }
@@ -455,11 +491,20 @@ mod tests {
             "{notes:?}"
         );
         // 第二次在 interval 内：只读缓存，不再发请求。
+        // 注意：一次 `fetch` 可能因连接在响应读完后关闭而由底层客户端重试一次，
+        // 所以这里比较「第二次前后有没有新增连接」，而不是假设第一次恰好只有 1 条。
+        let first_hits = hits.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(first_hits >= 1, "第一次应该真的发过请求");
         let (again, _) = expand(&rules, &providers, &dir);
         assert_eq!(again, expanded);
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let second_hits = hits.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            second_hits, first_hits,
+            "第二次在 interval 内不应再发请求（first={first_hits}, second={second_hits}）"
+        );
         let _ = std::fs::remove_file(cache_path(&dir, &providers["http"].url));
         let _ = std::fs::remove_dir(&dir);
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
         handle.join().unwrap();
     }
 

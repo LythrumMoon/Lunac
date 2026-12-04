@@ -36,6 +36,28 @@ pub fn name_for_local_port(port: u16) -> Option<String> {
     None
 }
 
+/// `name_for_peer` 带重试的版本（P1）。
+///
+/// 时间窗问题：连接刚建立时，客户端的本地端口可能**还没**出现在 `GetExtendedTcpTable`
+/// 里（内核表刷新有延迟），也可能 `OpenProcess` 因为进程刚起来 / 权限收紧而暂时失败。
+/// 旧实现只查一次，于是「刚启动的应用」经常识别不到进程名，`PROCESS-NAME` 规则随机失效。
+/// 这里做 3 次、间隔递增（0 / 5 / 15 ms），总开销上限约 20 ms —— 只在第一次判定失败时付。
+pub fn name_for_peer_retry(stream: &TcpStream) -> Option<String> {
+    const DELAYS: [u64; 3] = [0, 5, 15];
+    for (index, delay) in DELAYS.iter().enumerate() {
+        if *delay > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(*delay));
+        }
+        if let Some(name) = name_for_peer(stream) {
+            return Some(name);
+        }
+        if index + 1 == DELAYS.len() {
+            break;
+        }
+    }
+    None
+}
+
 #[cfg(not(windows))]
 pub fn name_for_local_port(_port: u16) -> Option<String> {
     None
@@ -78,9 +100,15 @@ fn pid_for_port(family: u32, port: u16) -> Option<u32> {
         size_of::<MIB_TCP6ROW_OWNER_PID>()
     };
     debug_assert!(buffer.len() >= 4 + count * row_size);
+    // 表是**快照**：读的过程中连接可能被拆掉，末尾几条行会「短一截」。
+    // 旧实现用 `get(...)?`，一遇到短行就整表放弃返回 `None`（P1）—— 哪怕目标
+    // 端口就在前面的行里。现在短行只是 break，前面已经比对过的结果照样有效。
+    let mut fallback: Option<u32> = None;
     for index in 0..count {
         let offset = 4 + index * row_size;
-        let bytes = buffer.get(offset..offset + row_size)?;
+        let Some(bytes) = buffer.get(offset..offset + row_size) else {
+            break;
+        };
         let (raw_port, pid) = if family == 2 {
             let row: MIB_TCPROW_OWNER_PID =
                 unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
@@ -91,11 +119,32 @@ fn pid_for_port(family: u32, port: u16) -> Option<u32> {
             (row.dwLocalPort, row.dwOwningPid)
         };
         // 结构体里的端口是**网络字节序**（netstat 那个 0x5000 写法）。
-        if u16::from_be(raw_port as u16) == port && pid != 0 {
+        //
+        // 另外必须看**状态**（P1）：`TCP_TABLE_OWNER_PID_ALL` 里既有 LISTEN 行也有
+        // TIME_WAIT / CLOSE_WAIT 行，同一个本地端口可能同时出现在多条记录里。
+        // 旧实现只比端口，于是「刚关掉的连接」的残行会被当成当前连接的属主 ——
+        // `PROCESS-NAME` 规则于是指向一个错的进程。这里要求状态是已建立（5 /
+        // ESTABLISHED）或监听（2 / LISTEN），并优先已建立。`MIB_TCP_STATE_*`：
+        // LISTEN = 2、ESTABLISHED = 5。
+        let state = if family == 2 {
+            let row: MIB_TCPROW_OWNER_PID = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
+            row.dwState
+        } else {
+            let row: MIB_TCP6ROW_OWNER_PID = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
+            row.dwState
+        };
+        let established = state == 5;
+        let listening = state == 2;
+        if u16::from_be(raw_port as u16) != port || pid == 0 || !(established || listening) {
+            continue;
+        }
+        // 已建立优先（同一个端口可能既有一行 LISTEN 又有一行 ESTABLISHED）。
+        if established {
             return Some(pid);
         }
+        fallback = Some(pid);
     }
-    None
+    fallback
 }
 
 #[cfg(windows)]

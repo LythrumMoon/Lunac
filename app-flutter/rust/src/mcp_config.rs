@@ -1,9 +1,14 @@
-//! 工具编辑器（v1 `tool-editor` 插件的原生等价物）：`<exe 根>/tools/*.json`。
+//! 工具编辑器（v1 `tool-editor` 插件的原生等价物）：
+//! `<exe 根>/plugin-data/ai/extensions/*.json`（CMD-047A 统一 AI 扩展目录）。
+//!
+//! 同一个目录里还躺着技能（`<key>/SKILL.md`）与提示词（`prompts/`）；只有工具是
+//! **裸 `.json` 文件**，所以扫描时必须跳过：
+//!   · `curated.json` —— 它属于 `skills_admin.rs` 的技能清单，**永远不得**当成 MCP 工具；
+//!   · 目录（技能 / `prompts/`）—— 只认裸文件。
 //!
 //! v1 的 `tool-editor.ts` 调的是 `list_tool_files` / `read_tool_file` /
 //! `save_tool_file` / `delete_tool_file`（`app/src-tauri/src/commands.rs:2603-2688`），
-//! 宿主侧真正落盘的位置是 `storage::lunac_root_dir().join("tools")` —— 也就是
-//! `<exe 根>\tools\`，**一份文件 = 一个工具定义**，格式与 `mcp_server::ToolDef` 一致：
+//! **一份文件 = 一个工具定义**，格式与 `mcp_server::ToolDef` 一致：
 //! `{ name, description, inputSchema?, handler: { type: "shell"|"http"|"builtin", ... } }`。
 //!
 //! 它**不是** core-agent 的 MCP **服务器**配置：`config/mcp.json`（远端 HTTP 服务器）与
@@ -17,9 +22,26 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-/// 工具定义目录（与 v1 `commands.rs::mcp_tools_dir` 同名：`<exe 根>/tools`）。
+/// 与技能清单同名、但**不是工具**的文件（必须跳过）。
+pub const CURATED_MANIFEST: &str = "curated.json";
+
+/// 工具定义目录（CMD-047A：`<exe 根>/plugin-data/ai/extensions`）。
 pub fn tools_dir(root: &Path) -> PathBuf {
-    root.join("tools")
+    crate::paths::ai_extensions_dir(root)
+}
+
+/// 这个文件名是否是一个**工具定义**（裸 `.json`，且不是技能清单）。
+///
+/// **点开头的一律不算**（CMD-052B）：`plugin-data/ai/extensions/` 里还躺着技能侧的
+/// 元数据（如 `.hidden-skills.json`），它是「哪些技能被隐藏」的登记簿、不是工具定义。
+/// 不挡掉的话，它会被当成一条**非法的自定义工具**列进面板（`valid=false` + 一句解析
+/// 失败），用户既删不掉也不明白为什么。判据取「点开头」而不是点名 `.hidden-skills.json`：
+/// 之后任何 `.` 开头的临时 / 隐藏文件都天然在这个口径里。
+pub fn is_tool_file(name: &str) -> bool {
+    name.len() > 5
+        && !name.starts_with('.')
+        && name.to_ascii_lowercase().ends_with(".json")
+        && !name.eq_ignore_ascii_case(CURATED_MANIFEST)
 }
 
 /// 读取全部工具定义（JSON：`{ "entries": [...], "error": "…" }`）。
@@ -137,7 +159,11 @@ fn read_entries(root: &Path) -> (Vec<Value>, String) {
         Ok(items) => {
             for item in items.flatten() {
                 let path = item.path();
-                if path.extension().map_or(false, |ext| ext == "json") {
+                if !path.is_file() {
+                    continue;
+                }
+                let name = item.file_name().to_string_lossy().to_string();
+                if is_tool_file(&name) {
                     paths.push(path);
                 }
             }
@@ -355,7 +381,7 @@ fn sanitize_name(name: &str) -> String {
     }
 }
 
-/// 只允许 `tools` 目录下的裸 `.json` 文件名（防目录穿越）。
+/// 只允许扩展目录下的裸 `.json` 文件名（防目录穿越），且不得占用 `curated.json`。
 fn check_filename(filename: &str) -> Result<(), String> {
     let bad = filename.is_empty()
         || filename == "."
@@ -363,10 +389,11 @@ fn check_filename(filename: &str) -> Result<(), String> {
         || filename.contains('/')
         || filename.contains('\\')
         || !filename.ends_with(".json")
-        || filename.eq_ignore_ascii_case(".json");
+        || filename.eq_ignore_ascii_case(".json")
+        || filename.eq_ignore_ascii_case(CURATED_MANIFEST);
     if bad {
         return Err(format!(
-            "文件名不合法（{filename}）：只能是 tools 目录下的 .json 文件名"
+            "文件名不合法（{filename}）：只能是扩展目录下的 .json 文件名，且不能用 {CURATED_MANIFEST}"
         ));
     }
     Ok(())
@@ -428,11 +455,60 @@ mod tests {
         .expect("save");
     }
 
-    /// 路径口径：`<root>/tools`（v1 `commands.rs:2686-2688`）。
+    /// 路径口径：`<root>/extensions/local`（CMD-091）。
     #[test]
-    fn tools_dir_is_root_tools() {
+    fn tools_dir_is_the_local_extensions_bucket() {
         let root = Path::new("D:/Lunac");
-        assert_eq!(tools_dir(root), root.join("tools"));
+        assert_eq!(
+            tools_dir(root),
+            root.join("extensions").join("local")
+        );
+    }
+
+    /// `curated.json` 是技能清单，**永远不得**被列成 MCP 工具。
+    #[test]
+    fn curated_manifest_is_never_listed_as_a_tool() {
+        let root = temp_root("curated");
+        save_shell(&root, "alpha.json", "alpha", "echo hi");
+        std::fs::create_dir_all(tools_dir(&root)).unwrap();
+        std::fs::write(
+            tools_dir(&root).join(CURATED_MANIFEST),
+            r#"{"schemaVersion":1,"entries":[]}"#,
+        )
+        .unwrap();
+        let (entries, _) = read(&root);
+        assert_eq!(entries.len(), 1, "只该列出 alpha.json：{entries:?}");
+        assert_eq!(entries[0]["filename"], "alpha.json");
+        assert!(!is_tool_file(CURATED_MANIFEST));
+        assert!(check_filename(CURATED_MANIFEST).is_err(), "不许把清单当工具写");
+        // 技能目录与 prompts/ 目录不是文件，天然被跳过。
+        std::fs::create_dir_all(tools_dir(&root).join("review")).unwrap();
+        std::fs::create_dir_all(tools_dir(&root).join("prompts")).unwrap();
+        let (entries, _) = read(&root);
+        assert_eq!(entries.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `.hidden-skills.json`（技能侧的隐藏登记簿）**不是工具定义**（CMD-052B）：
+    /// 扫描与 `is_tool_file` 两层都要挡掉 —— 否则面板里会多出一条永远非法的工具。
+    #[test]
+    fn dotted_metadata_files_are_not_tool_files() {
+        let root = temp_root("dotfile");
+        save_shell(&root, "alpha.json", "alpha", "echo hi");
+        std::fs::create_dir_all(tools_dir(&root)).unwrap();
+        std::fs::write(
+            tools_dir(&root).join(".hidden-skills.json"),
+            r#"{"hidden":["review"]}"#,
+        )
+        .unwrap();
+        let (entries, error) = read(&root);
+        assert!(error.is_empty(), "隐藏登记簿不该被当成坏工具读：{error}");
+        assert_eq!(entries.len(), 1, "只该列出 alpha.json：{entries:?}");
+        assert_eq!(entries[0]["filename"], "alpha.json");
+        assert!(!is_tool_file(".hidden-skills.json"));
+        assert!(!is_tool_file(".tmp.json"), "任何点开头的都不算工具定义");
+        assert!(is_tool_file("alpha.json"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

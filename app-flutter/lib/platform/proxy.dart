@@ -378,6 +378,138 @@ class ProxyExitReply {
   }
 }
 
+/// Windows TUN 模式的状态（`lunac_proxy_tun_status`）。
+///
+/// 三层信息一次给全，界面据此决定显示哪个按钮：
+///   · 未提权 → 显示「以管理员身份重启」；
+///   · 已提权但缺 `wintun.dll` → 显示「安装 Wintun 驱动」；
+///   · 都就绪 → 开关可用。
+class ProxyTunStatus {
+  const ProxyTunStatus({
+    this.supported = false,
+    this.running = false,
+    this.installed = false,
+    this.elevated = false,
+    this.needsElevation = false,
+    this.needsDriver = false,
+    this.adapter = '',
+    this.driverPath = '',
+    this.driverReason = '',
+    this.listenerPort = 0,
+    this.ifIndex = 0,
+    this.outboundIfIndex = 0,
+    this.error = '',
+  });
+
+  /// 本平台是否支持 TUN（只有 Windows 支持）。
+  final bool supported;
+
+  /// 会话是否在跑。
+  final bool running;
+
+  /// `wintun.dll` 是否已安装。
+  final bool installed;
+
+  /// 当前进程是否管理员。
+  final bool elevated;
+
+  /// 需要用户先提权。
+  final bool needsElevation;
+
+  /// 已提权但缺驱动。
+  final bool needsDriver;
+
+  final String adapter;
+  final String driverPath;
+  final String driverReason;
+  final int listenerPort;
+  final int ifIndex;
+
+  /// 被钉住的物理出口 `if_index`（环路防护）。`0` = 未钉。
+  final int outboundIfIndex;
+
+  /// 最后一次失败原因。
+  final String error;
+
+  /// 能不能直接开（平台支持 + 已提权 + 驱动在位）。
+  bool get ready => supported && elevated && installed && !running;
+
+  /// 开关能不能切（需要用户先处理提权 / 驱动）。
+  bool get blockedBySetup => supported && (needsElevation || needsDriver);
+
+  /// 一行状态文案（界面副标题用；不含 emoji）。
+  String get summary {
+    if (!supported) {
+      return 'TUN 模式仅在 Windows 上可用';
+    }
+    if (running) {
+      return '已接管全部流量（$adapter，出站接口 $outboundIfIndex）';
+    }
+    if (needsElevation) {
+      return '需要管理员权限才能创建虚拟网卡';
+    }
+    if (needsDriver) {
+      return driverReason.isNotEmpty ? driverReason : '缺少 wintun.dll';
+    }
+    return '虚拟网卡就绪，打开开关即接管全部流量';
+  }
+
+  /// 解析状态 JSON（纯函数，单测不加载 DLL）。
+  static ProxyTunStatus parse(String raw) {
+    Object? decoded;
+    try {
+      decoded = jsonDecode(raw);
+    } catch (_) {
+      return const ProxyTunStatus(error: 'TUN 状态不是合法 JSON');
+    }
+    if (decoded is! Map) {
+      return const ProxyTunStatus(error: 'TUN 状态格式不对');
+    }
+    String text(Object? value) => value is String ? value : '';
+    int number(Object? value) => value is int ? value : 0;
+    return ProxyTunStatus(
+      supported: decoded['supported'] == true,
+      running: decoded['running'] == true,
+      installed: decoded['installed'] == true,
+      elevated: decoded['elevated'] == true,
+      needsElevation: decoded['needsElevation'] == true,
+      needsDriver: decoded['needsDriver'] == true,
+      adapter: text(decoded['adapter']),
+      driverPath: text(decoded['driverPath']),
+      driverReason: text(decoded['driverReason']),
+      listenerPort: number(decoded['listenerPort']),
+      ifIndex: number(decoded['ifIndex']),
+      outboundIfIndex: number(decoded['outboundIfIndex']),
+      error: text(decoded['error']),
+    );
+  }
+}
+
+/// TUN 操作应答（开 / 关 / 装驱动 / 提权）。
+class ProxyTunReply {
+  const ProxyTunReply({required this.ok, this.error = ''});
+
+  final bool ok;
+  final String error;
+
+  static ProxyTunReply parse(String raw) {
+    Object? decoded;
+    try {
+      decoded = jsonDecode(raw);
+    } catch (_) {
+      return const ProxyTunReply(ok: false, error: 'TUN 应答不是合法 JSON');
+    }
+    if (decoded is! Map) {
+      return const ProxyTunReply(ok: false, error: 'TUN 应答格式不对');
+    }
+    final error = decoded['error'];
+    return ProxyTunReply(
+      ok: decoded['ok'] == true,
+      error: error is String ? error : '',
+    );
+  }
+}
+
 /// 自定义服务器 → 分享链接的结果（格式与校验全在 Rust）。
 class ProxyCustomLinkReply {
   const ProxyCustomLinkReply({
@@ -585,6 +717,36 @@ ProxyStatus? readProxyStatus() {
 }
 
 /// 开关 Windows 系统代理（同步阻塞；只碰注册表，耗时极短）。
+/// 启动时修复「系统代理还指着本机、引擎却已经没了」的残留。
+///
+/// 返回 `{repaired, running, server, system?}`；桥接不可用时返回 `{}`。
+Map<String, dynamic> repairStaleProxy() {
+  final raw = _invokeString('lunac_proxy_repair_stale');
+  if (raw == null || raw.isEmpty) {
+    return const {};
+  }
+  try {
+    final decoded = jsonDecode(raw);
+    return decoded is Map<String, dynamic> ? decoded : const {};
+  } catch (_) {
+    return const {};
+  }
+}
+
+/// 强制关闭系统代理（不依赖备份；只用于「代理指向本机、引擎又起不来」的兜底）。
+bool forceDisableSystemProxy() {
+  final raw = _invokeString('lunac_proxy_force_disable');
+  if (raw == null || raw.isEmpty) {
+    return false;
+  }
+  try {
+    final decoded = jsonDecode(raw);
+    return decoded is Map && decoded['ok'] == true;
+  } catch (_) {
+    return false;
+  }
+}
+
 ProxySetReply setSystemProxy({required bool enabled, String server = ''}) {
   final library = openLunacNative().library;
   if (library == null) {
@@ -719,16 +881,16 @@ LocalProxyReply startLocalProxy({
   String ruleMode = 'blacklist',
   List<String> ruleDomains = const [],
 }) {
-  final payload = jsonEncode({
-    'links': links,
-    'subscription': subscription,
-    'port': port,
-    'active': active,
-    'rules': rules,
-    'mode': mode,
-    'ruleMode': ruleMode,
-    'ruleDomains': ruleDomains,
-  });
+  final payload = buildLocalStartPayload(
+    links: links,
+    subscription: subscription,
+    port: port,
+    active: active,
+    rules: rules,
+    mode: mode,
+    ruleMode: ruleMode,
+    ruleDomains: ruleDomains,
+  );
   final raw = _invokeStringArg('lunac_proxy_local_start', payload);
   return raw == null
       ? const LocalProxyReply(ok: false, error: '引擎不可用（rust 桥接未加载）')
@@ -813,6 +975,120 @@ ProxyDelayReply probeLocalProxyDelay(int index) {
       ? const ProxyDelayReply(ok: false, error: '引擎不可用（rust 桥接未加载）')
       : ProxyDelayReply.parse(raw);
 }
+
+/// 读 Windows TUN 模式状态；桥接不可用时返回 null（面板显示「不可用」）。
+ProxyTunStatus? readTunStatus() {
+  final raw = _invokeString('lunac_proxy_tun_status');
+  return raw == null ? null : ProxyTunStatus.parse(raw);
+}
+
+/// 开启 TUN（需要管理员 + `wintun.dll` + 引擎已在跑）。
+ProxyTunReply startTun() {
+  final raw = _invokeString('lunac_proxy_tun_start');
+  return raw == null
+      ? const ProxyTunReply(ok: false, error: '引擎不可用（rust 桥接未加载）')
+      : ProxyTunReply.parse(raw);
+}
+
+/// 关闭 TUN（幂等；同时清掉残留路由）。
+ProxyTunReply stopTun() {
+  final raw = _invokeString('lunac_proxy_tun_stop');
+  return raw == null
+      ? const ProxyTunReply(ok: false, error: '引擎不可用（rust 桥接未加载）')
+      : ProxyTunReply.parse(raw);
+}
+
+/// 安装 `wintun.dll`（**阻塞：下载 + 校验 + 解包**）。
+///
+/// UI 侧必须走 `isolate_jobs.dart` 的 `installTunDriverInBackground`。
+ProxyTunReply installTunDriver() {
+  final raw = _invokeString('lunac_proxy_tun_install_driver');
+  return raw == null
+      ? const ProxyTunReply(ok: false, error: '引擎不可用（rust 桥接未加载）')
+      : ProxyTunReply.parse(raw);
+}
+
+/// 以管理员身份重启本程序（UAC）。用户点「否」时回 `ok:false`，不抛异常。
+ProxyTunReply relaunchProxyElevated() {
+  final raw = _invokeString('lunac_proxy_relaunch_elevated');
+  return raw == null
+      ? const ProxyTunReply(ok: false, error: '引擎不可用（rust 桥接未加载）')
+      : ProxyTunReply.parse(raw);
+}
+
+/// TUN 状态的**纯粹**入口（后台线程用）。返回原始 JSON 文本。
+String readTunStatusRaw() => _invokeString('lunac_proxy_tun_status') ?? '';
+
+/// 装驱动的**纯粹**入口（后台线程用）。返回原始 JSON 文本。
+String installTunDriverRaw() =>
+    _invokeString('lunac_proxy_tun_install_driver') ?? '';
+
+/// 开 TUN 的**纯粹**入口（后台线程用）。返回原始 JSON 文本。
+String startTunRaw() => _invokeString('lunac_proxy_tun_start') ?? '';
+
+/// 关 TUN 的**纯粹**入口（后台线程用）。返回原始 JSON 文本。
+String stopTunRaw() => _invokeString('lunac_proxy_tun_stop') ?? '';
+
+/// 拉取订阅地址（阻塞：网络）。
+///
+/// 返回（已解码的）`{ok, error, text}`；桥接不可用时 `ok = false`。
+/// **这是阻塞调用**（最多 20 秒超时），UI 侧必须走
+/// `isolate_jobs.dart` 里的 `fetchSubscriptionInBackground`。
+Map<String, dynamic> fetchSubscription(String url) {
+  final raw = _invokeStringArg('lunac_proxy_fetch_subscription', url);
+  if (raw == null) {
+    return const {
+      'ok': false,
+      'error': '引擎不可用（rust 桥接未加载）',
+      'text': '',
+    };
+  }
+  try {
+    final decoded = jsonDecode(raw);
+    return decoded is Map<String, dynamic>
+        ? decoded
+        : {'ok': false, 'error': '订阅响应格式非法', 'text': ''};
+  } catch (_) {
+    return {'ok': false, 'error': '订阅响应不是 JSON', 'text': ''};
+  }
+}
+
+/// 启动引擎的**纯粹**入口：只吃一个 JSON 字符串、只回一个 JSON 字符串。
+///
+/// 供 `isolate_jobs.dart` 的后台线程调用（闭包不能捕获 `this`，见该文件的注释）；
+/// UI 侧请用 `isolate_jobs.startLocalProxyInBackground`。
+String startLocalProxyRaw(String payload) =>
+    _invokeStringArg('lunac_proxy_local_start', payload) ?? '';
+
+/// 节点时延的**纯粹**入口（后台线程用）。返回原始 JSON 文本。
+String probeLocalProxyDelayRaw(int index) =>
+    _invokeUint('lunac_proxy_local_delay', index) ?? '';
+
+/// 出口地区的**纯粹**入口（后台线程用）。返回原始 JSON 文本。
+String probeExitCountryRaw() => _invokeString('lunac_proxy_exit_info') ?? '';
+
+/// 把 `startLocalProxy` 的入参打包成 JSON（与 FFI 的 payload 形状一致）。
+///
+/// UI 与后台线程都走这一个函数，避免两处字段名漂移（例如漏掉 `ruleDomains`）。
+String buildLocalStartPayload({
+  List<String> links = const [],
+  String subscription = '',
+  int port = 7890,
+  int active = 0,
+  List<String> rules = const [],
+  String mode = 'rule',
+  String ruleMode = 'blacklist',
+  List<String> ruleDomains = const [],
+}) => jsonEncode({
+  'links': links,
+  'subscription': subscription,
+  'port': port,
+  'active': active,
+  'rules': rules,
+  'mode': mode,
+  'ruleMode': ruleMode,
+  'ruleDomains': ruleDomains,
+});
 
 /// 节点清单（`lunac_proxy_nodes`）；不可用时返回空表。
 List<ProxyNode> readLocalProxyNodes() {

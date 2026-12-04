@@ -1,0 +1,4854 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+html,body{margin:0;padding:0;width:100%;height:100%;background:transparent;overflow:hidden;
+  -webkit-user-select:none;user-select:none;}
+#stage{position:fixed;inset:0;display:flex;align-items:flex-end;justify-content:center;cursor:grab;}
+#stage.dragging{cursor:grabbing;}
+/* Alt+左键拖动形象：光标提示 + 关掉过渡，拖动要跟手（有 transition 会拖出「橡皮筋」）。 */
+#stage.shaping{cursor:move;}
+#stage.shaping #l2d,#stage.shaping #img{transition:none!important;}
+#img{display:none;max-width:100%;max-height:100%;object-fit:contain;object-position:bottom center;
+  transform-origin:50% 100%;pointer-events:none;-webkit-user-drag:none;
+  filter:drop-shadow(0 6px 14px rgba(0,0,0,.35));}
+#l2d{position:absolute;inset:0;display:none;}
+#l2d canvas{display:block;}
+#empty{position:absolute;left:50%;bottom:38%;transform:translateX(-50%);text-align:center;
+  font:12px/1.7 system-ui,'Microsoft YaHei',sans-serif;color:rgba(240,240,240,.85);
+  background:rgba(32,32,36,.72);border:1px solid rgba(255,255,255,.16);border-radius:10px;
+  padding:9px 13px;display:none;backdrop-filter:blur(14px);}
+#empty span{font-size:11px;opacity:.75;}
+#err{position:fixed;left:8px;right:8px;bottom:8px;display:none;font:11px/1.55 system-ui,sans-serif;
+  color:#ff9a9a;background:rgba(30,30,34,.94);border:1px solid rgba(255,120,120,.42);
+  border-radius:8px;padding:6px 9px;word-break:break-all;}
+#bubble{position:fixed;left:8px;right:8px;top:8px;max-height:52%;overflow:hidden;display:none;
+  font:12px/1.6 system-ui,'Microsoft YaHei',sans-serif;color:#f3f0ea;
+  background:rgba(26,28,31,.92);border:1px solid rgba(255,255,255,.16);border-radius:10px;
+  padding:8px 11px;word-break:break-word;white-space:pre-wrap;
+  backdrop-filter:blur(12px);}
+#bubble.on{display:block;}
+#bubble.err{color:#ff9a9a;border-color:rgba(255,120,120,.45);}
+#bubble.thinking #bubbleText::after{content:'\2026';animation:bubbleBlink 1s steps(2,end) infinite;}
+@keyframes bubbleBlink{50%{opacity:.25}}
+/* 气泡里的 AI 对话栏（CMD-035 Item 1）：跟随气泡底边，气泡长高它就往下让。 */
+#chatbar{position:fixed;left:8px;right:8px;bottom:8px;display:flex;gap:6px;align-items:center;
+  padding:5px 6px;background:rgba(26,28,31,.92);border:1px solid rgba(255,255,255,.16);
+  border-radius:10px;backdrop-filter:blur(12px);font:12px/1.4 system-ui,'Microsoft YaHei',sans-serif;}
+#chatbar.on{display:flex;}
+#chatbar:not(.on){display:none;}
+#chatIn{flex:1;min-width:0;appearance:none;background:rgba(255,255,255,.06);color:#f3f0ea;
+  border:1px solid rgba(255,255,255,.14);border-radius:7px;padding:5px 8px;
+  font:12px/1.4 system-ui,'Microsoft YaHei',sans-serif;outline:none;}
+#chatIn:focus{border-color:rgba(207,200,187,.55);}
+#chatIn::placeholder{color:rgba(243,240,234,.42);}
+#chatbar button{appearance:none;flex:none;width:26px;height:26px;border:0;border-radius:7px;
+  background:rgba(255,255,255,.08);color:#e8e5df;cursor:pointer;font:13px/1 system-ui,sans-serif;
+  display:flex;align-items:center;justify-content:center;padding:0;}
+#chatbar button:hover{background:rgba(255,255,255,.16);}
+#chatbar button.on{background:rgba(255,120,120,.28);color:#ffd6d6;}
+#chatbar button[disabled]{opacity:.4;cursor:default;}
+/* 右下角缩放把手（CMD-035 Item 1）：只在鼠标进窗时可见。 */
+#resize{position:fixed;right:2px;bottom:2px;width:14px;height:14px;display:none;cursor:nwse-resize;
+  opacity:0;transition:opacity .15s;z-index:5;}
+#resize::after{content:'';position:absolute;right:3px;bottom:3px;width:8px;height:8px;
+  border-right:2px solid rgba(240,240,240,.55);border-bottom:2px solid rgba(240,240,240,.55);}
+body:hover #resize{display:block;opacity:1;}
+body.dragging #resize{display:none;}
+/* 8 方向原生缩放条（CMD-054）：6px 透明抓取区，方向由光标形状提示。
+   它们只是「告诉宿主按了哪条边」，真正的拖拽循环由 Win32 接管。 */
+.resize-edge{position:fixed;z-index:6;display:none;}
+body.edges-on .resize-edge{display:block;}
+.resize-edge.n{top:0;left:6px;right:6px;height:6px;cursor:ns-resize;}
+.resize-edge.s{bottom:0;left:6px;right:6px;height:6px;cursor:ns-resize;}
+.resize-edge.w{left:0;top:6px;bottom:6px;width:6px;cursor:ew-resize;}
+.resize-edge.e{right:0;top:6px;bottom:6px;width:6px;cursor:ew-resize;}
+.resize-edge.nw{left:0;top:0;width:10px;height:10px;cursor:nwse-resize;}
+.resize-edge.se{right:0;bottom:0;width:10px;height:10px;cursor:nwse-resize;}
+.resize-edge.ne{right:0;top:0;width:10px;height:10px;cursor:nesw-resize;}
+.resize-edge.sw{left:0;bottom:0;width:10px;height:10px;cursor:nesw-resize;}
+/* 右键菜单已换成宿主侧的 Win32 原生弹出菜单（CMD-062 Item 4）：
+   WebView 内自绘菜单会溢出桌宠窗的边界，贴边时被裁掉 / 点不到。 */
+
+
+/* ── 控制台（Item 5 / 6 / 12）：独立窗，深石墨底色，全自定义控件 ── */
+:root{--pb:#16181B;--pb2:#1B1E22;--pb3:#2A2D31;--pline:rgba(255,255,255,.14);
+  --pfg:#E8E5DF;--pfg2:#9a948a;--paccent:#CFC8BB;}
+/* 滚动条全局统一：4px 宽、2px 圆角、无边框，轨道透明（含下拉菜单内部）。 */
+::-webkit-scrollbar{width:4px;height:4px;}
+::-webkit-scrollbar-thumb{background:rgba(255,255,255,.18);border:0;border-radius:2px;}
+::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,.32);}
+::-webkit-scrollbar-track{background:transparent;}
+/* v1 的滑动轨道开关：所有开关都用它，禁掉 WebView2 原生 checkbox 外观。 */
+.settings-toggle{position:relative;display:inline-block;width:36px;height:20px;flex:none;cursor:pointer;
+  vertical-align:middle;}
+.settings-toggle input{position:absolute;opacity:0;width:0;height:0;margin:0;}
+.settings-toggle .track{position:absolute;inset:0;background:#2A2D31;
+  border:1px solid rgba(255,255,255,.14);border-radius:10px;transition:background .15s,border-color .15s;}
+.settings-toggle .thumb{position:absolute;top:3px;left:3px;width:14px;height:14px;border-radius:50%;
+  background:#8b8579;transition:transform .15s,background .15s;pointer-events:none;}
+.settings-toggle input:checked ~ .track{background:rgba(207,200,187,.2);border-color:#CFC8BB;}
+.settings-toggle input:checked ~ .thumb{transform:translateX(16px);background:#CFC8BB;}
+.settings-toggle input:focus-visible ~ .track{outline:1px solid rgba(207,200,187,.6);outline-offset:1px;}
+/* v1 的主题滑条（`pet-range` + `pet-val`）：控制台的缩放 / 旋转 / 偏移 / 调试参数 / 语音全用它。
+   轨道与滑块的配色走 :root 那套石墨色，不用 WebView2 的默认外观。 */
+.pet-range{appearance:none;-webkit-appearance:none;height:18px;background:transparent;cursor:pointer;
+  flex:1;min-width:110px;margin:0;}
+.pet-range::-webkit-slider-runnable-track{height:4px;border-radius:2px;
+  background:linear-gradient(to right,rgba(207,200,187,.85) 0,rgba(207,200,187,.85) var(--fill,50%),
+    #2A2D31 var(--fill,50%),#2A2D31 100%);border:1px solid rgba(255,255,255,.12);}
+.pet-range::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;width:11px;height:11px;
+  margin-top:-4.5px;border-radius:50%;background:#CFC8BB;border:0;
+  box-shadow:0 0 0 1px rgba(0,0,0,.45);}
+.pet-range:hover::-webkit-slider-thumb{background:#E8E5DF;}
+.pet-range:focus-visible::-webkit-slider-thumb{box-shadow:0 0 0 2px rgba(207,200,187,.45);}
+.pet-range:disabled{opacity:.4;cursor:default;}
+.pet-val{color:#CFC8BB;font-variant-numeric:tabular-nums;min-width:52px;text-align:right;flex:none;}
+.cons-field.range{min-width:260px;}
+.cons-field.range input.cons-in[type=number]{width:64px;}
+/* 调试页参数行：一行一个参数 = 名字 + 滑条 + 当前值。 */
+.dbg-row{display:flex;align-items:center;gap:8px;padding:2px 0;}
+.dbg-row .dbg-name{flex:none;width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  color:#b8b2a8;font-family:Consolas,monospace;font-size:11px;}
+.dbg-row .pet-val{min-width:56px;font-size:11px;}
+.dbg-empty{color:#8f8a80;font-size:11px;}
+.expr-wrap{display:flex;flex-wrap:wrap;gap:6px;max-height:150px;overflow:auto;}
+button.expr-btn{appearance:none;background:#16181B;color:#c9c3b8;border:1px solid rgba(255,255,255,.14);
+  border-radius:14px;padding:3px 10px;font:inherit;font-size:11px;cursor:pointer;}
+button.expr-btn:hover{border-color:rgba(207,200,187,.55);color:#E8E5DF;}
+button.expr-btn.on{background:rgba(207,200,187,.16);border-color:#CFC8BB;color:#CFC8BB;}
+/* 自定义下拉（页面里不许出现原生 select 控件）。 */
+.pet-select{position:relative;display:inline-block;min-width:150px;max-width:100%;}
+.pet-select-btn{position:relative;width:100%;text-align:left;background:#1B1E22;color:#E8E5DF;
+  border:1px solid rgba(255,255,255,.14);border-radius:6px;padding:5px 24px 5px 8px;
+  font:inherit;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.pet-select-btn:hover{border-color:rgba(255,255,255,.24);}
+.pet-select-btn::after{content:'';position:absolute;right:10px;top:50%;width:6px;height:6px;
+  margin-top:-4px;border-right:1px solid #9a948a;border-bottom:1px solid #9a948a;
+  transform:rotate(45deg);}
+.pet-select-menu{position:absolute;left:0;right:0;top:calc(100% + 4px);max-height:220px;overflow:auto;
+  display:none;background:#2A2D31;border:1px solid rgba(255,255,255,.14);border-radius:6px;
+  padding:3px;z-index:30;box-shadow:0 8px 22px rgba(0,0,0,.45);}
+.pet-select.open .pet-select-menu{display:block;}
+/* CMD-060 Item 4：菜单展开时改成 `position:fixed`，由 `placePetSelect`
+   按按钮的 `getBoundingClientRect()` 算位置 —— 否则 `.cons-list`（overflow:auto）
+   会把菜单裁掉，只有一条热键时尤其明显。 */
+.pet-select.open .pet-select-menu{position:fixed;left:auto;right:auto;top:auto;}
+.pet-select-opt{padding:4px 8px;border-radius:4px;cursor:pointer;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis;}
+.pet-select-opt:hover{background:rgba(255,255,255,.08);}
+.pet-select-opt.sel{color:#CFC8BB;}
+#console{position:fixed;inset:0;display:none;flex-direction:column;background:#16181B;color:#E8E5DF;
+  font:12px/1.55 system-ui,'Microsoft YaHei',sans-serif;overflow:hidden;
+  -webkit-user-select:auto;user-select:auto;}
+#console.on{display:flex;}
+body.console-mode{background:#16181B!important;cursor:default!important;}
+.cons-top{flex:none;border-bottom:1px solid rgba(255,255,255,.1);background:#1B1E22;}
+.cons-titlebar{display:flex;align-items:center;gap:8px;height:34px;padding:0 10px;
+  cursor:move;-webkit-user-select:none;user-select:none;}
+.cons-title{font-size:12px;letter-spacing:.4px;color:#D8D3C9;flex:1;}
+.cons-x{appearance:none;background:none;border:1px solid rgba(255,255,255,.14);color:#c9c3b8;
+  border-radius:6px;padding:0;width:26px;height:22px;flex:none;cursor:pointer;
+  display:inline-flex;align-items:center;justify-content:center;}
+.cons-x svg{display:block;pointer-events:none;}
+.cons-x:hover{border-color:rgba(255,120,120,.55);color:#ff9a9a;}
+.cons-body{padding:8px 10px 10px;display:flex;flex-direction:column;gap:8px;}
+.cons-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
+.cons-field{display:flex;align-items:center;gap:6px;flex:1;min-width:220px;}
+.cons-field.narrow{flex:none;min-width:0;}
+.cons-field label{color:#9a948a;white-space:nowrap;}
+input.cons-in,textarea.cons-in,select.cons-in{background:#16181B;color:#E8E5DF;border:1px solid rgba(255,255,255,.14);
+  border-radius:6px;padding:5px 7px;font:inherit;min-width:0;outline:none;}
+input.cons-in:focus,textarea.cons-in:focus,select.cons-in:focus{border-color:rgba(207,200,187,.65);}
+select.cons-in{flex:1;}
+#petPersonaPicker{flex:1;min-width:0;}
+#petPersonaPicker select{width:100%;}
+/* 「更换形象」跳进来时闪一下边框：焦点已经进去了，但要让人一眼看到是哪个框。 */
+input.cons-in.pulse{border-color:rgba(207,200,187,.9);box-shadow:0 0 0 2px rgba(207,200,187,.22);}
+.cons-field .cons-in{flex:1;}
+input.cons-in[type=number]{width:78px;flex:none;}
+/* 数字框一律不带 WebView2 / Chromium 的原生上下箭头：控制台的滑条已经有精确输入，
+   两个控件并排时箭头会把数字挤掉半个字（CMD-055 Item 2）。 */
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button{-webkit-appearance:none;margin:0;}
+input[type="number"]{appearance:textfield;-moz-appearance:textfield;}
+button.cons-btn{appearance:none;background:#1B1E22;color:#E8E5DF;border:1px solid rgba(255,255,255,.14);
+  border-radius:6px;padding:5px 11px;font:inherit;cursor:pointer;white-space:nowrap;}
+button.cons-btn:hover{background:#22262b;border-color:rgba(255,255,255,.26);}
+button.cons-btn.primary{border-color:rgba(207,200,187,.55);color:#CFC8BB;}
+button.cons-btn.danger{border-color:rgba(255,120,120,.45);color:#ff9a9a;}
+button.cons-btn:disabled{opacity:.45;cursor:default;}
+.cons-tabs{display:flex;gap:2px;padding:0 10px 8px;}
+.cons-tab{appearance:none;background:none;border:0;border-bottom:2px solid transparent;color:#8f8a80;
+  padding:6px 12px;font:inherit;cursor:pointer;}
+.cons-tab:hover{color:#cfc8bb;}
+.cons-tab.on{color:#E8E5DF;border-bottom-color:#CFC8BB;}
+/* CMD-055 Item 3.3：页签切换不再用 `display:none`（Blink 会把隐藏页里的
+   `<input type="range">` 布局树整个拆掉，切回来时滑块被重排到轨道起点）。
+   改成 position 叠放 + visibility：布局树始终存在，滑块位置不会被重置。 */
+.cons-pages{flex:1;position:relative;overflow:hidden;padding:0;}
+.cons-page{position:absolute;inset:0;display:flex;flex-direction:column;gap:10px;
+  padding:10px 12px 16px;visibility:hidden;pointer-events:none;overflow:hidden;}
+/* CMD-055R：`.cons-pages` 只是定位容器（不是 flex 容器），所以 `.cons-page.on`
+   用 `position:relative;flex:1` 撑不出高度 —— 参数一多就被裁掉、滚不动。
+   统一 absolute + inset:0，让当前页自己当滚动容器（也消掉页签切换时的定位翻转）。 */
+.cons-page.on{position:absolute;inset:0;visibility:visible;
+  pointer-events:auto;overflow:auto;}
+.cons-card{background:#1B1E22;border:1px solid rgba(255,255,255,.1);border-radius:8px;padding:9px 11px;
+  display:flex;flex-direction:column;gap:7px;}
+.cons-card h4{margin:0;font-size:11px;font-weight:500;color:#9a948a;letter-spacing:.5px;}
+.cons-item{display:flex;align-items:center;gap:8px;padding:4px 0;
+  border-bottom:1px solid rgba(255,255,255,.06);}
+.cons-item:last-child{border-bottom:0;}
+.cons-item .grow{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.cons-item .keys{font-family:Consolas,monospace;color:#CFC8BB;min-width:128px;}
+.cons-item.recording .keys{color:#ffd479;}
+.cons-hint{color:#8f8a80;font-size:11px;}
+.cons-list{max-height:230px;overflow:auto;display:flex;flex-direction:column;}
+.cons-empty{color:#8f8a80;padding:6px 0;}
+/* 动作播放进度（CMD-035）：引擎按 ~12Hz 报 curIndex/elapsedMs，这里只画一条。 */
+.cons-progress{height:3px;border-radius:2px;background:rgba(255,255,255,.09);overflow:hidden;
+  margin:2px 0 6px;display:none;}
+.cons-progress.on{display:block;}
+.cons-progress span{display:block;height:100%;width:0;background:#CFC8BB;transition:width .08s linear;}
+/* CMD-060 Item 7：语音页的「运行包状态」徽标与手动下载链接按钮。 */
+.voice-dl{margin-top:2px;}
+.voice-badge{flex:none;border:1px solid rgba(255,255,255,.16);border-radius:10px;padding:1px 9px;
+  color:#9a948a;font-size:11px;}
+.voice-badge.ok{border-color:rgba(150,220,160,.5);color:#9fe0a8;}
+.voice-badge.miss{border-color:rgba(255,170,120,.5);color:#ffb98a;}
+.cons-btn.link{border:0;background:none;color:#9fb8d8;padding:2px 4px;text-decoration:underline;}
+.cons-btn.link:hover{background:none;color:#cfe0f5;}
+.cons-item-idle{margin-left:auto;flex:none;display:flex;align-items:center;gap:4px;color:#9a948a;
+  font-size:10px;}
+
+/* ── 新增热键弹层（CMD-060 Item 5）：和 #picker 同一套遮罩 / 卡片观感 ── */
+#hotkeyModal{position:fixed;inset:0;display:none;align-items:center;justify-content:center;
+  background:rgba(10,11,13,.62);z-index:80;padding:20px;}
+#hotkeyModal.on{display:flex;}
+.hk-box{display:flex;flex-direction:column;width:100%;max-width:420px;max-height:100%;
+  background:#16181B;border:1px solid rgba(255,255,255,.14);border-radius:10px;overflow:hidden;
+  box-shadow:0 18px 48px rgba(0,0,0,.55);}
+.hk-head{display:flex;align-items:center;gap:8px;height:34px;padding:0 10px;flex:none;
+  background:#1B1E22;border-bottom:1px solid rgba(255,255,255,.1);}
+.hk-title{flex:1;color:#E8E5DF;font-size:12px;letter-spacing:.4px;}
+.hk-body{display:flex;flex-direction:column;gap:8px;padding:10px;}
+.hk-field{display:flex;align-items:center;gap:8px;}
+.hk-field>label{flex:none;width:64px;color:#9a948a;}
+.hk-field .cons-in,.hk-field .pet-select{flex:1;min-width:0;}
+.hk-field .pet-select{min-width:0;}
+.hk-foot{display:flex;justify-content:flex-end;gap:8px;padding:0 10px 10px;}
+
+/* ── CMD-061：动作 / 动作链 / 参数别名的四个弹层（与 #hotkeyModal 同一套观感）── */
+.hm{position:fixed;inset:0;display:none;align-items:center;justify-content:center;
+  background:rgba(10,11,13,.62);z-index:80;padding:20px;}
+.hm.on{display:flex;}
+.hm-box{display:flex;flex-direction:column;width:100%;max-width:560px;max-height:100%;
+  background:#16181B;border:1px solid rgba(255,255,255,.14);border-radius:10px;overflow:hidden;
+  box-shadow:0 18px 48px rgba(0,0,0,.55);}
+.hm-box.wide{max-width:680px;}
+.hm-box.narrow{max-width:420px;}
+.hm-head{display:flex;align-items:center;gap:8px;height:34px;padding:0 10px;flex:none;
+  background:#1B1E22;border-bottom:1px solid rgba(255,255,255,.1);}
+.hm-title{flex:1;color:#E8E5DF;font-size:12px;letter-spacing:.4px;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap;}
+.hm-body{display:flex;flex-direction:column;gap:8px;padding:10px;overflow:auto;min-height:0;}
+.hm-field{display:flex;align-items:center;gap:8px;}
+.hm-field>label{flex:none;width:74px;color:#9a948a;}
+.hm-field .cons-in,.hm-field .pet-select{flex:1;min-width:0;}
+.hm-foot{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:0 10px 10px;
+  flex:none;}
+.hm-foot .hm-left{margin-right:auto;display:flex;gap:8px;}
+/* 列表行内的图标按钮（深石墨底、零 emoji）：动作 / 动作链行共用。 */
+.icon-btn{appearance:none;flex:none;display:inline-flex;align-items:center;justify-content:center;
+  width:24px;height:24px;padding:0;border-radius:6px;cursor:pointer;font:inherit;
+  background:#1B1E22;border:1px solid rgba(255,255,255,.14);color:#c9c3b8;}
+.icon-btn:hover{background:#22262b;color:#E8E5DF;border-color:rgba(255,255,255,.26);}
+.icon-btn.on{border-color:rgba(207,200,187,.62);color:#CFC8BB;background:#24272B;}
+.icon-btn.danger:hover{border-color:rgba(255,120,120,.55);color:#ff9a9a;}
+.icon-btn svg{width:13px;height:13px;display:block;}
+.cons-item .row-actions{margin-left:auto;flex:none;display:flex;align-items:center;gap:5px;}
+.cons-item .sub{color:#8f8a80;font-size:10.5px;overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap;}
+/* 动作参数链的步骤卡片（编号 + 类型徽标 + 一行控件）。 */
+.step-card{display:flex;flex-direction:column;gap:6px;padding:7px 8px;border-radius:7px;
+  background:#1B1E22;border:1px solid rgba(255,255,255,.1);}
+.step-head{display:flex;align-items:center;gap:6px;}
+.step-no{flex:none;color:#8f8a80;font-size:10.5px;min-width:14px;}
+.step-badge{flex:none;border:1px solid rgba(207,200,187,.5);border-radius:4px;padding:0 5px;
+  color:#CFC8BB;font-size:9.5px;}
+.step-head .grow{flex:1;min-width:0;}
+.step-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}
+.step-row>label{flex:none;color:#9a948a;font-size:10.5px;min-width:44px;}
+.step-row .cons-in{flex:1;min-width:64px;}
+.step-row .pet-range{flex:2;min-width:80px;}
+.dbg-alias{flex:none;color:#CFC8BB;font-size:10.5px;max-width:96px;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap;}
+.dbg-alias-btn{width:20px;height:20px;}
+/* 调试页参数行：别名的说明太长时只留 tooltip，行内不换行。 */
+.hm-hint{color:#8f8a80;font-size:11px;}
+
+/* ── 应用内目录选择器（#picker）：与 Flutter 侧 folder_picker 同一套观感 ── */#picker{position:fixed;inset:0;display:none;align-items:center;justify-content:center;
+  background:rgba(10,11,13,.62);z-index:80;padding:20px;}
+#picker.on{display:flex;}
+.pk-box{display:flex;flex-direction:column;width:100%;max-width:760px;height:100%;max-height:520px;
+  background:#16181B;border:1px solid rgba(255,255,255,.14);border-radius:10px;overflow:hidden;
+  box-shadow:0 18px 48px rgba(0,0,0,.55);}
+.pk-head{display:flex;align-items:center;gap:8px;height:34px;padding:0 10px;flex:none;
+  background:#1B1E22;border-bottom:1px solid rgba(255,255,255,.1);}
+.pk-title{flex:1;color:#E8E5DF;font-size:12px;letter-spacing:.4px;}
+.pk-x{appearance:none;background:none;border:1px solid rgba(255,255,255,.14);color:#c9c3b8;
+  border-radius:6px;padding:2px 10px;font:inherit;cursor:pointer;}
+.pk-x:hover{border-color:rgba(255,120,120,.55);color:#ff9a9a;}
+.pk-bar{display:flex;align-items:center;gap:6px;padding:8px 10px 0;flex:none;}
+.pk-icon{appearance:none;background:#1B1E22;color:#c9c3b8;border:1px solid rgba(255,255,255,.14);
+  border-radius:6px;width:26px;height:26px;line-height:1;font:inherit;cursor:pointer;flex:none;}
+.pk-icon:hover{background:#22262b;color:#E8E5DF;}
+.pk-icon:disabled{opacity:.4;cursor:default;}
+/* CMD-062 Item 5：刷新改成 SVG 图标（原来写「刷新」两个汉字，26px 的方框装不下）。 */
+.pk-icon-svg{display:flex;align-items:center;justify-content:center;padding:0;}
+.pk-icon-svg svg{display:block;}
+.pk-in{flex:1;min-width:0;background:#16181B;color:#E8E5DF;border:1px solid rgba(255,255,255,.14);
+  border-radius:6px;padding:5px 8px;font:inherit;outline:none;}
+.pk-in:focus{border-color:rgba(207,200,187,.65);}
+.pk-btn{appearance:none;background:#1B1E22;color:#E8E5DF;border:1px solid rgba(255,255,255,.14);
+  border-radius:6px;padding:5px 11px;font:inherit;cursor:pointer;white-space:nowrap;flex:none;}
+.pk-btn:hover{background:#22262b;border-color:rgba(255,255,255,.26);}
+.pk-btn.primary{border-color:rgba(207,200,187,.55);color:#CFC8BB;}
+.pk-search{padding:6px 10px 0;}
+.pk-body{flex:1;display:flex;min-height:0;padding:8px 10px 0;}
+.pk-side{width:150px;flex:none;overflow:auto;padding-right:6px;}
+.pk-side h5{margin:6px 6px 3px;font-size:10px;font-weight:500;color:#8f8a80;letter-spacing:.4px;}
+.pk-side-row{display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:4px;cursor:pointer;
+  color:#c9c3b8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.pk-side-row:hover{background:rgba(255,255,255,.06);color:#E8E5DF;}
+.pk-side-row.on{background:#2A2D31;color:#E8E5DF;}
+.pk-split{width:1px;flex:none;background:rgba(255,255,255,.1);}
+.pk-list{flex:1;min-width:0;overflow:auto;padding:0 6px;}
+.pk-row{display:flex;align-items:center;gap:7px;padding:4px 7px;border-radius:4px;cursor:pointer;
+  border:1px solid transparent;color:#E8E5DF;}
+.pk-row:hover{background:rgba(255,255,255,.06);}
+.pk-row.on{background:#2A2D31;border-color:#CFC8BB;}
+.pk-row .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.pk-row .sub{color:#8f8a80;font-size:10px;white-space:nowrap;}
+.pk-row .badge{color:#CFC8BB;border:1px solid rgba(207,200,187,.5);border-radius:4px;
+  padding:0 4px;font-size:9px;}
+.pk-prev{width:190px;flex:none;overflow:auto;padding:0 4px 0 8px;}
+.pk-prev h6{margin:0 0 4px;font-size:12px;font-weight:600;color:#E8E5DF;word-break:break-all;}
+.pk-prev .pv-line{color:#9a948a;font-size:10px;word-break:break-all;margin-bottom:3px;}
+.pk-prev .pv-badge{display:inline-block;color:#CFC8BB;border:1px solid rgba(207,200,187,.5);
+  border-radius:4px;padding:1px 5px;font-size:9px;margin-top:4px;}
+.pk-empty{color:#8f8a80;padding:10px 6px;}
+.pk-foot{display:flex;align-items:center;gap:6px;padding:8px 10px;flex:none;
+  border-top:1px solid rgba(255,255,255,.1);}
+.pk-target{flex:1;min-width:0;color:#9a948a;font-size:10.5px;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap;}
+/* 控制台窄的时候先砍预览栏，再窄砍侧栏，列表始终留着。 */
+@media (max-width:620px){.pk-prev{display:none;}}
+@media (max-width:460px){.pk-side,.pk-split{display:none;}}
+</style></head><body>
+<div id="stage">
+  <div id="l2d"></div>
+  <img id="img" alt="" draggable="false">
+  <div id="empty">还没有形象<br><span>在控制台里选一张图片或一个 Live2D 模型</span></div>
+</div>
+<div id="err"></div>
+<div id="bubble"><span id="bubbleText"></span></div>
+<div id="chatbar">
+  <input id="chatIn" placeholder="跟桌宠说点什么…" spellcheck="false" autocomplete="off" maxlength="2000">
+  <button id="chatMic" title="语音输入（按住说话）">🎤</button>
+  <button id="chatStop" title="停止本轮回复" disabled>■</button>
+  <button id="chatClose" title="收起对话栏">×</button>
+</div>
+<div id="resize" title="拖动改窗口大小"></div>
+<div class="resize-edge n" data-edge="n"></div>
+<div class="resize-edge s" data-edge="s"></div>
+<div class="resize-edge w" data-edge="w"></div>
+<div class="resize-edge e" data-edge="e"></div>
+<div class="resize-edge nw" data-edge="nw"></div>
+<div class="resize-edge ne" data-edge="ne"></div>
+<div class="resize-edge sw" data-edge="sw"></div>
+<div class="resize-edge se" data-edge="se"></div>
+<div id="picker">
+  <div class="pk-box">
+    <div class="pk-head">
+      <span class="pk-title">选择模型文件夹</span>
+      <button class="pk-x" id="pkClose">关闭</button>
+    </div>
+    <div class="pk-bar">
+      <button class="pk-icon" id="pkBack" title="后退（鼠标侧键 / Alt+←）">←</button>
+      <button class="pk-icon" id="pkFwd" title="前进（鼠标侧键 / Alt+→）">→</button>
+      <button class="pk-icon pk-icon-svg" id="pkRefresh" title="刷新（F5）" aria-label="刷新">
+        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+          <path d="M13.5 8a5.5 5.5 0 1 1-1.7-3.97" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round"></path>
+          <path d="M13.6 1.9v3.3h-3.3" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></path>
+        </svg>
+      </button>
+      <input class="pk-in" id="pkPath" spellcheck="false" autocomplete="off">
+      <button class="pk-btn" id="pkGo">前往</button>
+    </div>
+    <div class="pk-search">
+      <input class="pk-in" id="pkSearch" placeholder="在当前目录里筛选文件夹">
+    </div>
+    <div class="pk-body">
+      <div class="pk-side" id="pkSide"></div>
+      <div class="pk-split"></div>
+      <div class="pk-list" id="pkList"></div>
+      <div class="pk-split"></div>
+      <div class="pk-prev" id="pkPreview"></div>
+    </div>
+    <div class="pk-foot">
+      <span class="pk-target" id="pkTarget"></span>
+      <button class="pk-btn" id="pkCancel">取消</button>
+      <button class="pk-btn primary" id="pkChoose">选择此文件夹</button>
+    </div>
+  </div>
+</div>
+<!-- CMD-060 Item 5：新增热键改成独立弹层（与 #picker 同一种遮罩口径）。 -->
+<div id="hotkeyModal">
+  <div class="hk-box">
+    <div class="hk-head">
+      <span class="hk-title">新增热键</span>
+      <button class="pk-x" id="hkModalClose">关闭</button>
+    </div>
+    <div class="hk-body">
+      <div class="hk-field">
+        <label>名称</label>
+        <input class="cons-in" id="inHotkeyName" placeholder="这个热键叫什么" spellcheck="false">
+      </div>
+      <div class="hk-field">
+        <label>动作类型</label>
+        <div class="pet-select" id="selHotkeyAction" data-value="motion">
+          <button class="pet-select-btn" type="button">动作</button>
+          <div class="pet-select-menu"></div>
+        </div>
+      </div>
+      <div class="hk-field">
+        <label>目标</label>
+        <div class="pet-select" id="selHotkeyTarget" data-value="">
+          <button class="pet-select-btn" type="button">（目标）</button>
+          <div class="pet-select-menu"></div>
+        </div>
+      </div>
+      <div class="hk-field">
+        <label>快捷键</label>
+        <button class="cons-btn keys" id="btnHotkeyRecord" type="button">（可选）点一下再按键</button>
+      </div>
+      <div class="cons-hint" id="hotkeyModalHint">快捷键留空也行：之后在列表里点一下补录。</div>
+    </div>
+    <div class="hk-foot">
+      <button class="cons-btn" id="btnHotkeyModalCancel">取消</button>
+      <button class="cons-btn primary" id="btnHotkeyModalAdd">添加</button>
+    </div>
+  </div>
+</div>
+<!-- CMD-061：新建动作（单按钮入口，物理参数默认包含、不再有开关）。 -->
+<div id="motionCreateModal" class="hm">
+  <div class="hm-box narrow">
+    <div class="hm-head">
+      <span class="hm-title">新建动作</span>
+      <button class="pk-x" id="hmMotionCreateClose">关闭</button>
+    </div>
+    <div class="hm-body">
+      <div class="hm-field">
+        <label>动作名称</label>
+        <input class="cons-in" id="inNewMotion" placeholder="xxx.motion3.json" spellcheck="false">
+      </div>
+      <div class="hm-field">
+        <label>时长（秒）</label>
+        <input class="cons-in" id="inMotionSec" type="number" min="0.2" max="600" step="0.1" value="2">
+      </div>
+      <div class="hm-field">
+        <label>默认幅度</label>
+        <input class="cons-in" id="inMotionVal" type="number" step="0.1" value="0">
+      </div>
+      <div class="hm-hint">创建后立刻存盘，并可以直接打开「参数链编辑器」补步骤；
+        物理参数（角度 / 呼吸 / 摆臂等）一定包含在内。</div>
+    </div>
+    <div class="hm-foot">
+      <button class="cons-btn" id="btnMotionCreateCancel">取消</button>
+      <button class="cons-btn primary" id="btnMotionCreateConfirm">创建</button>
+    </div>
+  </div>
+</div>
+
+<!-- CMD-061：动作参数链编辑器（重命名 / 删除也在页脚）。 -->
+<div id="motionEditModal" class="hm">
+  <div class="hm-box wide">
+    <div class="hm-head">
+      <span class="hm-title" id="hmMotionEditTitle">参数链编辑器</span>
+      <button class="pk-x" id="hmMotionEditClose">关闭</button>
+    </div>
+    <div class="hm-body">
+      <div class="hm-field">
+        <label>动作名称</label>
+        <input class="cons-in" id="inMotionRename" spellcheck="false">
+        <label class="settings-toggle" title="这条动作循环播放">
+          <input type="checkbox" id="ckMotionEditLoop"><span class="track"></span><span class="thumb"></span>
+        </label>
+        <span class="cons-hint">循环</span>
+      </div>
+      <div class="cons-row">
+        <button class="cons-btn" id="btnStepAddParam">+ 添加参数步骤</button>
+        <button class="cons-btn" id="btnStepAddExpr">+ 添加表情步骤</button>
+        <button class="cons-btn" id="btnStepPlay">试播</button>
+        <button class="cons-btn" id="btnStepStop">停止</button>
+      </div>
+      <div id="motionStepList" class="cons-list"></div>
+      <div class="hm-hint">参数步骤会按「持续时间」平滑地滑到目标值，停顿「延迟」后走下一步；
+        表情步骤切表情（持续 0 = 一直保持）。</div>
+    </div>
+    <div class="hm-foot">
+      <div class="hm-left">
+        <button class="cons-btn danger" id="btnMotionEditDelete">删除动作</button>
+      </div>
+      <button class="cons-btn" id="btnMotionEditCancel">取消</button>
+      <button class="cons-btn primary" id="btnMotionEditSave">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- CMD-061：动作链编辑器（重命名 / 删除 / 步骤排序 / 延迟 / 试播）。 -->
+<div id="chainEditModal" class="hm">
+  <div class="hm-box wide">
+    <div class="hm-head">
+      <span class="hm-title" id="hmChainEditTitle">动作链编辑器</span>
+      <button class="pk-x" id="hmChainEditClose">关闭</button>
+    </div>
+    <div class="hm-body">
+      <div class="hm-field">
+        <label>链名称</label>
+        <input class="cons-in" id="inChainRename" spellcheck="false">
+        <label class="settings-toggle" title="整条链循环">
+          <input type="checkbox" id="ckChainEditLoop"><span class="track"></span><span class="thumb"></span>
+        </label>
+        <span class="cons-hint">循环</span>
+      </div>
+      <div class="hm-field">
+        <label>延迟（ms）</label>
+        <input class="cons-in" id="inChainDelay" type="number" min="80" max="60000" step="20" value="1200">
+        <div class="pet-select" id="selChainStepMotion" data-value="">
+          <button class="pet-select-btn" type="button">（选动作）</button>
+          <div class="pet-select-menu"></div>
+        </div>
+      </div>
+      <div class="cons-row">
+        <button class="cons-btn" id="btnChainAddStep">+ 添加动作步骤</button>
+        <button class="cons-btn" id="btnChainPreview">试播</button>
+        <button class="cons-btn" id="btnChainPreviewStop">停止</button>
+      </div>
+      <div id="chainSteps" class="cons-list"></div>
+      <div class="hm-hint">每步按「延迟」停住再走下一步；链里的动作既可以是
+        *.motion3.json，也可以是带参数链的自定义动作。</div>
+    </div>
+    <div class="hm-foot">
+      <div class="hm-left">
+        <button class="cons-btn danger" id="btnChainEditDelete">删除链</button>
+      </div>
+      <button class="cons-btn" id="btnChainEditCancel">取消</button>
+      <button class="cons-btn primary" id="btnChainEditSave">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- CMD-061：单个调试参数的自定义别名 / 说明。 -->
+<div id="paramAliasModal" class="hm">
+  <div class="hm-box narrow">
+    <div class="hm-head">
+      <span class="hm-title" id="hmAliasTitle">参数别名</span>
+      <button class="pk-x" id="hmAliasClose">关闭</button>
+    </div>
+    <div class="hm-body">
+      <div class="hm-field">
+        <label>参数</label>
+        <input class="cons-in" id="inAliasParam" spellcheck="false" readonly>
+      </div>
+      <div class="hm-field">
+        <label>自定义别名</label>
+        <input class="cons-in" id="inAliasName" placeholder="例如：左眼睁开" spellcheck="false">
+      </div>
+      <div class="hm-field">
+        <label>参数说明</label>
+        <input class="cons-in" id="inAliasDesc" placeholder="说明这个参数是干什么的" spellcheck="false">
+      </div>
+      <div class="hm-hint">别名跟模型文件夹走（lunac-live2d/lunac.param-aliases.json），
+        AI 也能读写同一份表。两个框都清空 = 删掉这条别名。</div>
+    </div>
+    <div class="hm-foot">
+      <button class="cons-btn" id="btnAliasClear">清空</button>
+      <button class="cons-btn" id="btnAliasCancel">取消</button>
+      <button class="cons-btn primary" id="btnAliasSave">保存</button>
+    </div>
+  </div>
+</div>
+
+<div id="console">
+  <div class="cons-top">
+    <div class="cons-titlebar" id="consTitle">
+      <span class="cons-title">桌宠控制台</span>
+      <button class="cons-x" id="consClose" title="关闭" aria-label="关闭"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M3 3 L11 11 M11 3 L3 11"/></svg></button>
+    </div>
+    <div class="cons-body">
+      <div class="cons-row">
+        <div class="cons-field">
+          <label>模型文件夹</label>
+          <input class="cons-in" id="inFolder" placeholder="选择整个模型文件夹" spellcheck="false">
+          <button class="cons-btn primary" id="btnImport">导入</button>
+        </div>
+      </div>
+      <div class="cons-hint" id="importHint"></div>
+      <div class="cons-row">
+        <div class="cons-field range">
+          <label>缩放</label>
+          <input type="range" class="pet-range" id="rgScale" min="40" max="800" step="1" value="100"
+            aria-label="缩放（百分比 40..800）">
+          <input class="cons-in" id="inScale" type="number" min="0.4" max="8" step="0.01">
+        </div>
+        <div class="cons-field range">
+          <label>旋转</label>
+          <input type="range" class="pet-range" id="rgRotation" min="-180" max="180" step="1" value="0"
+            aria-label="旋转（度 −180..180）">
+          <input class="cons-in" id="inRotation" type="number" min="-180" max="180" step="1">
+        </div>
+      </div>
+      <div class="cons-row">
+        <div class="cons-field range">
+          <label>水平偏移</label>
+          <input type="range" class="pet-range" id="rgOffsetX" min="-400" max="400" step="1" value="0"
+            aria-label="水平偏移（像素）">
+          <input class="cons-in" id="inOffsetX" type="number" min="-400" max="400" step="1">
+        </div>
+        <div class="cons-field range">
+          <label>垂直偏移</label>
+          <input type="range" class="pet-range" id="rgOffsetY" min="-400" max="400" step="1" value="0"
+            aria-label="垂直偏移（像素）">
+          <input class="cons-in" id="inOffsetY" type="number" min="-400" max="400" step="1">
+        </div>
+      </div>
+    </div>
+    <div class="cons-tabs" id="consTabs">
+      <button class="cons-tab on" data-tab="debug">调试</button>
+      <button class="cons-tab" data-tab="hotkeys">热键</button>
+      <button class="cons-tab" data-tab="motions">动作</button>
+      <button class="cons-tab" data-tab="proactive">主动</button>
+      <button class="cons-tab" data-tab="voice">语音</button>
+      <button class="cons-tab" data-tab="persona">人格</button>
+    </div>
+  </div>
+  <div class="cons-pages">
+    <div class="cons-page on" data-page="debug">
+      <div class="cons-card">
+        <h4>参数（双击参数名恢复默认；点铅笔写别名 / 说明）</h4>
+        <div id="paramWrap">
+          <span class="dbg-empty" id="paramEmpty">模型载入后这里有它的参数滑条</span>
+        </div>
+        <div class="cons-hint" id="paramHint"></div>
+      </div>
+    </div>
+    <div class="cons-page" data-page="hotkeys">
+      <div class="cons-card">
+        <h4>热键（点快捷键录制，Esc 取消）</h4>
+        <div class="cons-row">
+          <button class="cons-btn primary" id="btnOpenHotkeyModal">新增热键</button>
+          <button class="cons-btn" id="btnHotkeysAllOff">全部关闭</button>
+          <span class="cons-hint">改完即时保存；热键表跟模型文件夹走（lunac-live2d/lunac.hotkeys.json）。</span>
+        </div>
+        <div class="cons-list" id="hotkeyList"></div>
+        <div class="cons-hint" id="hotkeyHint">动作类型共 8 种；文件夹里的 *.vtube.json 会在导入模型时自动带进来。</div>
+      </div>
+    </div>
+    <div class="cons-page" data-page="motions">
+      <div class="cons-card">
+        <h4>动作（点行内的播放 / 循环 / 编辑图标操作）</h4>
+        <div class="cons-row">
+          <button class="cons-btn primary" id="btnOpenMotionCreate">新建动作</button>
+          <span class="cons-hint">循环 / 编辑 / 停止都在每行右侧的图标里；物理参数默认就写进新动作。</span>
+        </div>
+        <div class="cons-progress" id="motionProgress"><span></span></div>
+        <div class="cons-list" id="motionList"></div>
+        <div class="cons-hint" id="motionHint">动作来自模型目录下的 *.motion3.json；「编辑」里有参数链。</div>
+      </div>
+      <div class="cons-card">
+        <h4>动作链（把多个动作串起来）</h4>
+        <div class="cons-row">
+          <button class="cons-btn primary" id="btnOpenChainCreate">新建动作链</button>
+          <span class="cons-hint">每行同样只有播放 / 循环 / 编辑三个图标（再点播放就是停止）。</span>
+        </div>
+        <div class="cons-list" id="chainList"></div>
+        <div class="cons-hint" id="chainHint">动作链保存在模型的 lunac-live2d/lunac.chains.json。</div>
+      </div>
+    </div>
+    <div class="cons-page" data-page="proactive">
+      <div class="cons-card">
+        <h4>主动反应</h4>
+        <div class="cons-row">
+          <label class="settings-toggle"><input type="checkbox" id="ckProactive"><span class="track"></span><span class="thumb"></span></label>
+          <span class="cons-hint">开启主动搭话（改完立刻生效，不用保存）</span>
+        </div>
+        <div class="cons-hint">由事件驱动：你切到别的应用、或离开很久再回来时，它会看一眼屏幕并主动开口。</div>
+        <div class="cons-hint">全屏应用 / 游戏 / 演示或录制中的时候它自动闭嘴，不会打扰你。</div>
+      </div>
+    </div>
+    <div class="cons-page" data-page="voice">
+      <div class="cons-card">
+        <h4>语音</h4>
+        <div class="cons-row">
+          <label class="settings-toggle"><input type="checkbox" id="ckVoice"><span class="track"></span><span class="thumb"></span></label>
+          <span class="cons-hint">朗读回复</span>
+        </div>
+        <div class="cons-row">
+          <div class="cons-field range">
+            <label>打字速度</label>
+            <input type="range" class="pet-range" id="rgSpeechRate" min="1" max="4" step="0.5" value="2"
+              aria-label="打字速度（单位/秒）">
+            <span class="pet-val" id="rgSpeechRateVal">2</span>
+          </div>
+        </div>
+        <div class="cons-row">
+          <div class="cons-field range">
+            <label>语音语速</label>
+            <input type="range" class="pet-range" id="rgVoiceSpeed" min="0.5" max="2" step="0.1" value="1"
+              aria-label="语音语速">
+            <span class="pet-val" id="rgVoiceSpeedVal">1.0</span>
+          </div>
+        </div>
+        <div class="cons-row">
+          <div class="cons-field range">
+            <label>语音音量</label>
+            <input type="range" class="pet-range" id="rgVoiceVolume" min="0" max="1" step="0.05" value="1"
+              aria-label="语音音量">
+            <span class="pet-val" id="rgVoiceVolumeVal">1.00</span>
+          </div>
+        </div>
+        <div class="cons-hint">三条互相独立：打字速度只影响气泡逐字，语速 / 音量只影响朗读。</div>
+        <div class="cons-row">
+          <div class="cons-field narrow"><label>引擎</label>
+            <div class="pet-select" id="selVoiceEngine" data-value="gpt_sovits">
+              <button class="pet-select-btn" type="button">GPT-SoVITS</button>
+              <div class="pet-select-menu"></div>
+            </div>
+          </div>
+          <div class="cons-field"><label>服务地址</label>
+            <input class="cons-in" id="inVoiceServer" placeholder="http://127.0.0.1:9880" spellcheck="false">
+          </div>
+        </div>
+        <div class="cons-row">
+          <div class="cons-field"><label>参考音频</label>
+            <input class="cons-in" id="inVoiceRefAudio" placeholder="点「选择」导入一个 wav" spellcheck="false">
+            <button class="cons-btn" id="btnPickVoiceAudio">选择</button>
+          </div>
+        </div>
+        <div class="cons-row">
+          <div class="cons-field"><label>参考文本</label>
+            <input class="cons-in" id="inVoiceRefText" placeholder="参考音频里说的那句话" spellcheck="false">
+          </div>
+        </div>
+        <div class="cons-row">
+          <div class="cons-field narrow"><label>采样步数</label>
+            <input class="cons-in" id="inVoiceSteps" type="number" min="1" max="32" value="4">
+          </div>
+          <div class="cons-field narrow"><label>语言</label>
+            <input class="cons-in" id="inVoiceLang" placeholder="all_zh" spellcheck="false">
+          </div>
+          <div class="cons-field narrow"><label>设备</label>
+            <input class="cons-in" id="inVoiceDevice" placeholder="vulkan / cpu" spellcheck="false">
+          </div>
+          <label class="settings-toggle"><input type="checkbox" id="ckVoiceAutoStart"><span class="track"></span><span class="thumb"></span></label>
+          <span class="cons-hint">自动拉起服务</span>
+        </div>
+        <div class="cons-hint" id="voiceHint">语音状态来自宿主（GPT-SoVITS 服务）。</div>
+        <div class="cons-row">
+          <button class="cons-btn primary" id="btnVoiceStart">启动服务</button>
+          <button class="cons-btn" id="btnVoiceStop">停止服务</button>
+          <button class="cons-btn" id="btnVoiceTest">试听</button>
+          <button class="cons-btn" id="btnVoiceSave">保存语音设置</button>
+        </div>
+        <!-- CMD-060 Item 7：运行包 / 模型状态 + 一键下载（GPT-SoVITS 资产是外部大包）。 -->
+        <div class="cons-card voice-dl">
+          <h4>GPT-SoVITS 运行包</h4>
+          <div class="cons-row">
+            <span class="voice-badge" id="voiceModelState">检查中…</span>
+            <span class="cons-hint" id="voiceModelDir"></span>
+          </div>
+          <div class="cons-row">
+            <button class="cons-btn primary" id="btnVoiceDownload">下载 GPT-SoVITS 模型</button>
+            <button class="cons-btn danger" id="btnVoiceDownloadCancel" style="display:none">取消</button>
+            <span class="cons-hint" id="voiceDownloadHint">缺运行包 / 模型时点这里，走插件市场的下载器（可断点续传）。</span>
+          </div>
+          <div class="cons-progress" id="voiceDownloadBar"><span></span></div>
+          <div class="cons-row">
+            <span class="cons-hint">手动下载：</span>
+            <button class="cons-btn link" id="btnVoiceGithub">GitHub</button>
+            <button class="cons-btn link" id="btnVoiceHf">HuggingFace</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="cons-page" data-page="persona">
+      <div class="cons-card">
+        <h4>人格</h4>
+        <div class="cons-row">
+          <label class="cons-hint" for="selPetPersona">人格预设</label>
+          <span id="petPersonaPicker"></span>
+        </div>
+        <textarea class="cons-in" id="tAreaPersona" rows="8" placeholder="核心人格（pet-persona.md）"></textarea>
+        <div class="cons-row">
+          <button class="cons-btn primary" id="btnSavePersona">保存人格</button>
+          <button class="cons-btn" id="btnRestartAi">重启 AI</button>
+          <span class="cons-hint" id="personaHint"></span>
+        </div>
+      </div>
+      <div class="cons-card">
+        <h4>成长建议（两步：先看，再决定接不接受）</h4>
+        <div class="cons-row">
+          <input class="cons-in" id="inGrowthTopic" placeholder="想让桌宠往哪方面长进（可留空）" spellcheck="false">
+          <button class="cons-btn primary" id="btnGrowthSuggest">生成建议</button>
+        </div>
+        <textarea class="cons-in" id="tAreaGrowth" rows="6" placeholder="建议出来后会出现在这里；确认无误再点「接受并入人格」。"></textarea>
+        <div class="cons-row">
+          <button class="cons-btn primary" id="btnGrowthAccept">接受并入人格</button>
+          <button class="cons-btn" id="btnGrowthDiscard">丢弃</button>
+          <span class="cons-hint" id="growthHint">并入前不会改动 pet-persona.md。</span>
+        </div>
+      </div>
+      <div class="cons-card">
+        <h4>记忆</h4>
+        <div class="cons-list" id="memoryList"></div>
+        <div class="cons-row">
+          <button class="cons-btn" id="btnRefreshMemory">刷新</button>
+          <button class="cons-btn danger" id="btnClearMemory">清空事实记忆</button>
+          <span class="cons-hint" id="clearMemoryHint"></span>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+'use strict';
+// ⚠️ 这必须是脚本第一行语义：后面所有共用代码（fsUrl / $ / post / 引擎初始化）都要在
+// 「显示窗还是控制台」这个判断之后才有意义，v1 的坑就是把它埋在中段、导致显示窗的
+// 消息监听先注册了一遍控制台分支。
+var IS_CONSOLE = new URLSearchParams(location.search).get('mode') === 'console';
+// ── 与宿主同源的资源地址（规则与 rust/src/pet.rs 的 hex_encode 一致）──
+var ENC = new TextEncoder();
+function fsUrl(p) {
+  var bytes = ENC.encode(p), out = '';
+  for (var i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0');
+  return 'https://lunac.pet/fs/' + out;
+}
+// v1 的引擎 bundle 在模块求值时会读这两个 Tauri 注入的成员：
+//   · convertFileSrc(绝对路径) → 走我们的自定义源（同源，fetch / 纹理都能过）；
+//   · invoke('list_expression_files') 我们没有宿主命令 ⇒ 明确拒绝，引擎会降级为
+//     「只用 model3.json 声明的表情」（见 live2d.ts 的 try/catch）。
+window.__TAURI_INTERNALS__ = {
+  convertFileSrc: fsUrl,
+  invoke: function () { return Promise.reject(new Error('lunac pet host: invoke 不可用')); }
+};
+
+var cfg = null;
+var enginePromise = null;
+var handle = null;
+var mountedKey = '';
+var motionGroup = '';
+/// 当前模型 model3.json 声明的表情清单（`[{name, file}]`）：引擎不导出表达式 getter。
+var modelExpressions = [];
+/// 挂载代际：每次 `applyModel` 自增；await 回来时代际变了就丢掉这次结果。
+var applySeq = 0;
+/// 动作清单变过（新建 / 改名 / 删除 / 恢复）后，下一次 `apply` 必须重挂模型。
+var reloadPending = false;
+var rafId = 0;
+var t0 = performance.now();
+var dragging = false;
+
+function post(o) { try { window.chrome.webview.postMessage(o); } catch (e) {} }
+function $(id) { return document.getElementById(id); }
+function showErr(msg) {
+  var el = $('err');
+  el.textContent = String(msg || '未知错误');
+  el.style.display = 'block';
+  post({ type: 'error', message: String(msg || '') });
+}
+function clearErr() { $('err').style.display = 'none'; }
+
+// ── 引擎（与 v1 完全同一份：Core 先注入，再动态 import 渲染器）──
+// 两个文件的加载失败必须**分开报**：用户修的时候通常只缺其中一个，
+// 一句「引擎加载失败」会让人两个都去翻。
+var ENGINE_HINT = '<exe>\\plugins\\pet\\engine\\';
+function loadEngine() {
+  if (enginePromise) return enginePromise;
+  enginePromise = new Promise(function (resolve, reject) {
+    var s = document.createElement('script');
+    s.src = 'https://lunac.pet/engine/live2dcubismcore.min.js';
+    s.async = false;
+    s.onload = function () { resolve(); };
+    s.onerror = function () {
+      reject(new Error('live2dcubismcore.min.js 加载失败（缺 ' + ENGINE_HINT +
+        'live2dcubismcore.min.js）'));
+    };
+    document.head.appendChild(s);
+  }).then(function () {
+    return import('https://lunac.pet/engine/live2d-engine.js').catch(function (e) {
+      throw new Error('live2d-engine.js 加载失败（缺 ' + ENGINE_HINT + 'live2d-engine.js）：' +
+        ((e && e.message) || e));
+    });
+  }).catch(function (e) {
+    // **必须是这一句**：被拒的 promise 一旦留在缓存里，之后每次换模型都拿到同一个
+    // 失败结果 —— 用户修好文件（或崩过一次后重挂）也永远起不来。
+    enginePromise = null;
+    throw e;
+  });
+  return enginePromise;
+}
+
+function stopBreath() { if (rafId) cancelAnimationFrame(rafId); rafId = 0; }
+function startBreath() {
+  stopBreath();
+  var img = $('img');
+  function tick(now) {
+    rafId = requestAnimationFrame(tick);
+    if (!cfg || cfg.model || !cfg.image) return;
+    var wobble = Math.sin((now - t0) / 1400) * 3;
+    // translate 放在 scale 之前 ⇒ 位移是屏幕像素（与 v1 imgTransform 同口径）。
+    img.style.transform = 'translate(' + cfg.offsetX + 'px,' + (cfg.offsetY + wobble) + 'px) scale(' + cfg.scale + ')';
+  }
+  rafId = requestAnimationFrame(tick);
+}
+
+function destroyModel() {
+  if (handle) { try { handle.destroy(); } catch (e) {} }
+  handle = null;
+  mountedKey = '';
+  motionGroup = '';
+  // 引擎实例没了，它上面的表情分层也一并消失：登记表必须清空，
+  // 否则「关一条表情热键」会去摘一个不存在的层，模型上真正挂着的那条摘不掉。
+  hotkeyExprLayers = {};
+  hotkeyExprSeq = {};
+  var l2d = $('l2d');
+  l2d.innerHTML = '';
+  l2d.style.display = 'none';
+}
+
+function applyImage(c) {
+  destroyModel();
+  $('empty').style.display = 'none';
+  var img = $('img');
+  img.src = fsUrl(c.image);
+  img.style.display = 'block';
+  img.style.transform = 'translate(' + c.offsetX + 'px,' + c.offsetY + 'px) scale(' + c.scale + ')';
+  startBreath();
+}
+
+async function applyModel(c, force) {
+  var l2d = $('l2d');
+  // `force`（「刷新模型」菜单）：跳过「同一个模型就不重挂」的短路，
+  // 强制把模型从盘上重新读一遍 —— 用户改了纹理 / 动作后靠这个生效。
+  if (!force && handle && mountedKey === c.model) {
+    // 同一个模型（只是拖滑条 / 改旋转）：不重挂，直接改参数。
+    try {
+      handle.setScale(c.scale);
+      handle.setOffset(c.offsetX, c.offsetY);
+      handle.setRotation(c.rotation);
+      // 「循环常驻」清单可以随时换，不用重挂模型。
+      if (handle.setIdleMotions) handle.setIdleMotions(c.idleMotions || []);
+    } catch (e) {}
+    return;
+  }
+  stopBreath();
+  $('img').style.display = 'none';
+  $('empty').style.display = 'none';
+  destroyModel();
+  l2d.style.display = 'block';
+  // 并发守卫：换模型时上一次挂载可能还没 await 回来（引擎 import 慢 / 纹理解码慢）。
+  // 用一次性的代际号作废旧的那次，避免两套模型同时挂进同一个 `#l2d`（花屏 / 双影）。
+  var token = ++applySeq;
+  var mod;
+  try {
+    mod = await loadEngine();
+  } catch (e) {
+    // CMD-062 Item 2：过时的失败不许收掉已经挂好的新模型。导入后连着两条 apply，
+    // 旧的那条 token 已作废，它再 `showErr` + 藏模型就是「导入了但形象没了」。
+    if (token !== applySeq) return;
+    // 引擎起不来要给用户看得懂的一句话（核心文件缺失是最常见的原因）。
+    showErr('Live2D 引擎加载失败：' + ((e && e.message) || e));
+    return;
+  }
+  if (token !== applySeq) return;
+  var h;
+  try {
+    h = await mod.mountLive2D(l2d, {
+    modelPath: c.model,
+    scale: c.scale,
+    offsetX: c.offsetX,
+    offsetY: c.offsetY,
+    rotation: c.rotation,
+    // 「预设动作」页扫到的 *.motion3.json：按清单顺序注入 `Lunac` 合成组，下标即行号。
+    // 引擎只认 `file` 字段（见 `live2d-engine.js` 的 `m.file`），缺了就整条丢掉。
+    extraMotions: c.extraMotions || [],
+    // CMD-055 Item 4：「循环常驻」动作清单要真的传进引擎，否则勾了没反应。
+    idleMotions: c.idleMotions || [],
+    // CMD-062 Item 3：模型目录里独立的 `*.exp3.json`（不在 model3.json 里登记的）
+    // 也要能挂上 —— 少这一项，页面上的「表情」列表点了一半是空的。
+    extraExpressions: c.extraExpressions || [],
+    // 动作进度回执：`playChain` 靠它排下一步（没有它就只能瞎等一个固定延时）。
+    onMotionProgress: function (index, elapsed) { onMotionProgress(index, elapsed); },
+    // 与 v1 缺省窗口下的参考模型区同值（pet-window-size 的 STAGE_W / STAGE_H）。
+    refStageW: 300,
+    refStageH: 400
+  });
+  } catch (e) {
+    // CMD-062 Item 2：同上 —— 作废的那次挂载失败，不许把新模型藏起来。
+    if (token !== applySeq) return;
+    showErr('模型挂载失败：' + ((e && e.message) || e));
+    l2d.style.display = 'none';
+    $('empty').style.display = 'block';
+    return;
+  }
+  if (token !== applySeq) {
+    // 这次挂载已经过时：立刻销毁，别让它留在页面上。
+    try { h.destroy(); } catch (e) {}
+    return;
+  }
+  handle = h;
+  mountedKey = c.model;
+  // CMD-055 Item 4：配置更新时把「循环常驻」清单同步给引擎（幂等，重复调用无害）。
+  try { if (h.setIdleMotions) h.setIdleMotions(c.idleMotions || []); } catch (e) {}
+  // 点击互动：优先用模型自己声明的第一个动作组（v1 靠热键播动作；这里给一个无控制台入口）。
+  motionGroup = '';
+  modelExpressions = [];
+  try {
+    var def = await (await fetch(fsUrl(c.model))).json();
+    var groups = Object.keys((def.FileReferences && def.FileReferences.Motions) || {});
+    if (groups.length) motionGroup = groups[0];
+    // 表情清单：引擎没导出 getter，只能从 model3.json 读（`Name` 缺省用文件名）。
+    var exps = (def.FileReferences && def.FileReferences.Expressions) || [];
+    if (Array.isArray(exps)) {
+      exps.forEach(function (e) {
+        if (!e) return;
+        if (typeof e === 'string') { modelExpressions.push({ name: e, file: e }); return; }
+        var file = e.File || e.file || '';
+        modelExpressions.push({ name: e.Name || e.name || file, file: file });
+      });
+    }
+  } catch (e) {}
+  if (token !== applySeq) return;
+  // 恢复该模型持久化的表情 / 参数（v1 同口径：按模型路径分键，切回旧模型时恢复它自己的）。
+  try {
+    var ex = (c.expressions && c.expressions[c.model]) || '';
+    if (ex) handle.setExpression(ex);
+    var ps = (c.params && c.params[c.model]) || {};
+    for (var id in ps) {
+      if (Object.prototype.hasOwnProperty.call(ps, id)) handle.setParameter(id, Number(ps[id]) || 0);
+    }
+  } catch (e) {}
+  // 参数置顶（控制台「调试」页记下的），模型刚载入时统一写一遍。
+  applyPins();
+  // 把这份模型的能力报给宿主：控制台的调试滑条 / 表情按钮都靠它生成
+  // （控制台自己没有引擎实例，只能拿副本）。
+  publishModelMeta(c.model);
+}
+
+/// 从引擎读一份「这个模型有哪些参数 / 表情 / 部件」，推给宿主再转给控制台。
+/// 读不到就报空表 —— 控制台会显示「模型载入后这里才有…」，不留空白页。
+function publishModelMeta(modelPath) {
+  var meta = { model: modelPath, parameters: [], expressions: [], parts: [], hasPhysics: false };
+  if (handle) {
+    try {
+      var ids = handle.listCoreIds() || {};
+      var ranges = ids.parameterRanges || {};
+      (ids.parameters || []).forEach(function (id) {
+        var r = ranges[id] || {};
+        meta.parameters.push({
+          id: id,
+          min: Number.isFinite(Number(r.min)) ? Number(r.min) : -1,
+          max: Number.isFinite(Number(r.max)) ? Number(r.max) : 1,
+          def: Number.isFinite(Number(r.def)) ? Number(r.def) : 0,
+          value: (function () { try { return Number(handle.getParameter(id)) || 0; } catch (e) { return 0; } })()
+        });
+      });
+      meta.parts = Array.isArray(ids.parts) ? ids.parts : [];
+      // 表情列表：引擎没有导出 getter，只能用上面从 model3.json 读到的清单。
+      meta.expressions = modelExpressions.slice();
+    } catch (e) {}
+  }
+  post({ type: 'model-meta', meta: meta });
+}
+
+function applyConfig(c) {
+  cfg = c;
+  clearErr();
+  // 控制台窗口**不挂** Live2D：它只负责 UI。之前没这道闸，控制台也会去 mount
+  // （同一份 host.html），两个窗各跑一套 WebGL 引擎 ⇒ 白耗 GPU，还会跟显示窗抢同一个
+  // `/fs/<hex>` 白名单时序，表现为「控制台一开，桌宠形象就黑」。
+  if (IS_CONSOLE) return;
+  // 穿透 / 置顶都会影响边缘抓取区是否该存在（穿透态下收不到鼠标事件）。
+  syncResizeEdges();
+  var hasModel = !!(c.model && c.model.trim());
+  var hasImage = !!(c.image && c.image.trim());
+  if (hasModel) {
+    // CMD-055 Item 4：动作清单变了必须重挂模型（`mountLive2D` 只在挂载时把
+    // `extraMotions` 注入 `'Lunac'` 组）。宿主在 motions-create / reset / rename /
+    // delete 之后会带 `reloadModel` 标记再发一次 `apply`，这里据此强制重挂。
+    var force = !!(c.reloadModel) || (reloadPending && mountedKey === c.model);
+    reloadPending = false;
+    applyModel(c, force).catch(function (e) { showErr('Live2D 载入失败：' + (e && e.message ? e.message : e)); });
+    return;
+  }
+  if (hasImage) { applyImage(c); return; }
+  destroyModel();
+  $('img').style.display = 'none';
+  $('empty').style.display = 'block';
+  stopBreath();
+}
+
+// ── 参数置顶（页面侧记录，模型载入后统一写回）──
+var pagePins = {};
+
+function applyPins() {
+  if (!handle) return;
+  // 配置里带来的置顶表（`lunac.params.json`，CMD-035）—— 与页面内记录合并，
+  // 页面内的优先（用户刚点的「置顶参数」还没回写时不许被旧盘值盖掉）。
+  // CMD-055 Item 4：宿主把这张表发在 `pinnedParams` 里（`params` 是参数字典，
+  // 塞数组进去会把它覆盖掉）。两个键都读，兼容旧宿主。
+  var savedParams = (cfg && (cfg.pinnedParams || cfg.params)) || [];
+  if (!Array.isArray(savedParams)) savedParams = [];
+  for (var i = 0; i < savedParams.length; i++) {
+    var item = savedParams[i] || {};
+    if (item.id && !Object.prototype.hasOwnProperty.call(pagePins, item.id)) {
+      pagePins[item.id] = Number(item.value) || 0;
+    }
+  }
+  for (var id in pagePins) {
+    if (Object.prototype.hasOwnProperty.call(pagePins, id)) {
+      try { handle.setParameter(id, Number(pagePins[id]) || 0); } catch (e) {}
+    }
+  }
+  // 配置里记下的「按模型置顶」也要在模型刚载入时铺一遍：
+  // 光有页面内记录的话，关掉桌宠再开出来就全丢了。
+  var saved = (cfg && cfg.debugPins) || {};
+  var mine = saved[cfg && cfg.model] || {};
+  for (var key in mine) {
+    if (Object.prototype.hasOwnProperty.call(mine, key)) {
+      try { handle.setParameter(key, Number(mine[key]) || 0); } catch (e) {}
+    }
+  }
+}
+
+// ── 交互：拖动窗口 / 点击播放动作 / 滚轮缩放 / 右键菜单 ──
+var downAt = null, moved = false;
+/// Alt+左键拖动 = **移动形象**（不是拖窗口）。v1 同口径：偏移一起落盘。
+var shapeDrag = null;
+var stage = $('stage');
+stage.addEventListener('mousedown', function (ev) {
+  if (ev.button !== 0) return;
+  // 边缘 / 角的抓取区压在 `#stage` 上：命中它们就交给缩放，绝不进入窗口拖动。
+  // （各抓取区自己也 `stopPropagation`，这里再挡一次是为了不依赖两个 handler 的注册顺序。）
+  if (ev.target && ev.target.closest && ev.target.closest('.resize-edge, #resize')) return;
+  if (ev.altKey && (handle || (cfg && cfg.image))) {
+    // Alt+左键：整窗拖动让位，改成挪形象（offsetX / offsetY）。
+    ev.preventDefault();
+    shapeDrag = {
+      x: ev.clientX,
+      y: ev.clientY,
+      ox: Number(cfg && cfg.offsetX) || 0,
+      oy: Number(cfg && cfg.offsetY) || 0
+    };
+    stage.classList.add('shaping');
+    return;
+  }
+  downAt = { x: ev.clientX, y: ev.clientY };
+  moved = false;
+});
+window.addEventListener('mousemove', function (ev) {
+  if (shapeDrag) {
+    var nx = Math.round(shapeDrag.ox + (ev.clientX - shapeDrag.x));
+    var ny = Math.round(shapeDrag.oy + (ev.clientY - shapeDrag.y));
+    if (cfg) { cfg.offsetX = nx; cfg.offsetY = ny; }
+    if (handle) { try { handle.setOffset(nx, ny); } catch (e) {} }
+    else if (cfg && cfg.image) {
+      $('img').style.transform = 'translate(' + nx + 'px,' + ny + 'px) scale(' + cfg.scale + ')';
+    }
+    return;
+  }
+  if (!downAt || moved) return;
+  if (Math.abs(ev.clientX - downAt.x) + Math.abs(ev.clientY - downAt.y) > 4) {
+    moved = true;
+    stage.classList.add('dragging');
+    post({ type: 'drag' });
+  }
+});
+window.addEventListener('mouseup', function () {
+  if (shapeDrag) {
+    shapeDrag = null;
+    stage.classList.remove('shaping');
+    // 松手才落盘：拖动过程中每帧写配置会把盘刷爆。
+    post({
+      type: 'scale',
+      value: Number(cfg && cfg.scale) || 1,
+      offsetX: Number(cfg && cfg.offsetX) || 0,
+      offsetY: Number(cfg && cfg.offsetY) || 0,
+      moved: true
+    });
+    return;
+  }
+  if (downAt && !moved && handle && motionGroup) {
+    try { handle.playMotion(motionGroup, 0); } catch (e) {}
+  }
+  downAt = null;
+  moved = false;
+  stage.classList.remove('dragging');
+});
+
+// ── 缩放：8 方向边缘 / 角 + 右下角把手（CMD-054）──
+// 页面算不出窗口外框，也不可能在光标移出窗口后继续收到 mousemove。所以这里只
+// 告诉宿主「用户按了哪条边」，由 Win32 用 `WM_NCLBUTTONDOWN` 接管整个拖拽循环。
+// `stopPropagation` 是必须的：不拦住的话 `#stage` 的移动拖动会把这几个像素抢走，
+// 表现为「拖边变成拖窗口」。
+(function wireResize() {
+  if (IS_CONSOLE) return;
+  function startEdge(edge, ev) {
+    if (!edge) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    post({ type: 'resize-edge', edge: edge });
+  }
+  Array.prototype.forEach.call(document.querySelectorAll('.resize-edge'), function (el) {
+    el.addEventListener('mousedown', function (ev) {
+      startEdge(el.getAttribute('data-edge'), ev);
+    });
+  });
+  var grip = $('resize');
+  if (grip) {
+    grip.addEventListener('mousedown', function (ev) { startEdge('se', ev); });
+  }
+})();
+
+// 边缘抓取区只在「能点、不穿透、非控制台」时出现：穿透态下页面收不到任何鼠标
+// 事件，留着这些 6px 覆盖层只会挡住渲染（并且光标形状会骗人）。
+function syncResizeEdges() {
+  var on = !IS_CONSOLE && !(cfg && cfg.clickThrough);
+  document.body.classList.toggle('edges-on', on);
+}
+
+// ── 渲染暂停（CMD-035 Item 1）：窗口被隐藏 / 最小化时停掉 WebGL 循环 ──
+// 不停的话一个看不见的桌宠会一直吃 GPU（笔记本上表现为风扇狂转 + 掉电）。
+// 引擎句柄的 `setRunning(false)` 会挂起 rAF 链，恢复时按原状态续跑。
+var hiddenPaused = false;
+function pauseRendering(paused) {
+  hiddenPaused = !!paused;
+  if (!handle) return;
+  try { handle.setRunning(!hiddenPaused); } catch (e) {}
+}
+document.addEventListener('visibilitychange', function () {
+  pauseRendering(document.hidden);
+});
+window.addEventListener('blur', function () {
+  // 宿主把窗口藏起来时 WebView 不一定收到 visibilitychange（WebView2 的已知差异），
+  // 补一条 blur 兜底；恢复靠 focus。
+  if (document.hidden) pauseRendering(true);
+});
+window.addEventListener('focus', function () {
+  if (hiddenPaused) pauseRendering(false);
+});
+
+// ── 缩放：普通滚轮 = 居中缩放；Alt+滚轮 = **以指针为锚**缩放（Item 9）──// 锚定公式：`ratio = next / oldScale`，`ox = dx - (dx - oldOx) * ratio`（y 同理），
+// 其中 dx / dy 是光标相对舞台中心的偏移。这样「光标下的那一点」缩放前后不动，
+// 与 v1 `zoomAtPointer` 的手感一致；scale 与 offset **一起**落盘，不是只存缩放。
+stage.addEventListener('wheel', function (ev) {
+  if (!cfg) return;
+  if (!cfg.model && !cfg.image) return;
+  ev.preventDefault();
+  var factor = ev.deltaY < 0 ? 1.1 : 1 / 1.1;
+  var oldScale = Number(cfg.scale) || 1;
+  var next = Math.round(Math.min(8, Math.max(0.4, oldScale * factor)) * 100) / 100;
+  if (next === oldScale) return;
+  var ratio = next / oldScale;
+  var ox = Number(cfg.offsetX) || 0;
+  var oy = Number(cfg.offsetY) || 0;
+  if (ev.altKey) {
+    var rect = stage.getBoundingClientRect();
+    var dx = ev.clientX - (rect.left + rect.width / 2);
+    var dy = ev.clientY - (rect.top + rect.height / 2);
+    ox = dx - (dx - ox) * ratio;
+    oy = dy - (dy - oy) * ratio;
+    ox = Math.round(ox * 100) / 100;
+    oy = Math.round(oy * 100) / 100;
+    cfg.offsetX = ox;
+    cfg.offsetY = oy;
+  }
+  cfg.scale = next;
+  if (handle) { handle.setScale(next); handle.setOffset(ox, oy); }
+  else if (cfg.image) {
+    var img = $('img');
+    img.style.transform = 'translate(' + ox + 'px,' + oy + 'px) scale(' + next + ')';
+  }
+  // scale 与 offset 都发（Alt 缩放时 offset 变了，只发 scale 会让下次 apply 回跳）。
+  post({ type: 'scale', value: next, offsetX: ox, offsetY: oy, atPointer: !!ev.altKey });
+}, { passive: false });
+
+// ── 气泡（AI 回复 / 主动搭话）：say / say-delta / say-done / say-error ──
+var bubbleText = '';
+var bubbleTimer = 0;
+var bubbleTickTimer = 0;
+// 打字机速度：`speechRate` 1..4（v1 同字段），28ms/字是 rate=2 的基准。
+function typeDelay() {
+  var rate = Number(cfg && cfg.speechRate);
+  if (!isFinite(rate) || rate <= 0) rate = 2;
+  rate = Math.max(1, Math.min(4, rate));
+  return Math.max(6, Math.round(28 * 2 / rate));
+}
+/// 气泡底边 / 对话栏顶边跟随：气泡是 `top:8px;max-height:52%`，长到多高就压多低
+/// 对话栏，两者永不重叠（v1 的 `bubble` 与输入框是同一个 flex 列）。
+function bubbleLayout() {
+  var bubble = $('bubble');
+  var bar = $('chatbar');
+  if (!bar) return;
+  var shown = bubble && bubble.classList.contains('on');
+  var h = shown ? Math.min(bubble.offsetHeight || 0, Math.round(window.innerHeight * 0.52)) : 0;
+  bar.style.bottom = '';
+  if (shown) {
+    // 气泡占住顶部 8px + 高度 + 6px 间隙；对话栏不许高过它。
+    var top = 8 + h + 6;
+    var room = window.innerHeight - top - 8;
+    bar.style.maxHeight = Math.max(30, room) + 'px';
+  } else {
+    bar.style.maxHeight = '';
+  }
+}
+function bubbleShow(text, cls) {
+  var el = $('bubble');
+  bubbleText = String(text == null ? '' : text);
+  $('bubbleText').textContent = bubbleText;
+  el.className = 'on' + (cls ? ' ' + cls : '');
+  bubbleLayout();
+}
+function bubbleClear(ms) {
+  if (bubbleTimer) clearTimeout(bubbleTimer);
+  bubbleTimer = 0;
+  if (!ms) {
+    if (bubbleTickTimer) { clearTimeout(bubbleTickTimer); bubbleTickTimer = 0; }
+    $('bubble').className = '';
+    $('bubbleText').textContent = '';
+    bubbleText = '';
+    bubbleLayout();
+    return;
+  }
+  bubbleTimer = setTimeout(function () { bubbleClear(0); }, ms);
+}
+function bubbleOn(m) {
+  if (m.type === 'say') {
+    // 整句：清掉旧内容再逐字吐出来（v1 的「打字机」，节奏受 speechRate 影响）。
+    bubbleShow('', 'thinking');
+    bubbleClear(0);
+    var text = String(m.text == null ? '' : m.text);
+    if (!text) { $('bubble').className = ''; bubbleLayout(); return; }
+    var at = 0;
+    bubbleShow('', '');
+    (function tick() {
+      if (at >= text.length) {
+        bubbleTimer = setTimeout(function () { bubbleClear(0); }, 9000);
+        return;
+      }
+      at += 1;
+      $('bubbleText').textContent = text.slice(0, at);
+      bubbleLayout();
+      bubbleTickTimer = setTimeout(tick, typeDelay());
+    })();
+    return;
+  }
+  if (m.type === 'say-delta') {
+    // 增量：追加到现有气泡；没有气泡就开一个（并进入「思考中」）。
+    if (!bubbleText) bubbleShow('', 'thinking');
+    bubbleText += String(m.text == null ? '' : m.text);
+    $('bubbleText').textContent = bubbleText;
+    $('bubble').className = 'on';
+    bubbleLayout();
+    if (bubbleTimer) { clearTimeout(bubbleTimer); bubbleTimer = 0; }
+    return;
+  }
+  if (m.type === 'say-done') {
+    if (!bubbleText) { bubbleClear(0); return; }
+    $('bubble').className = 'on';
+    bubbleLayout();
+    bubbleTimer = setTimeout(function () { bubbleClear(0); }, 9000);
+    return;
+  }
+  if (m.type === 'say-error') {
+    bubbleShow(String(m.text == null ? '出错了' : m.text), 'err');
+    bubbleTimer = setTimeout(function () { bubbleClear(0); }, 12000);
+    return;
+  }
+}
+window.addEventListener('resize', bubbleLayout);
+
+// ── 右键菜单（CMD-062 Item 4：宿主侧 Win32 原生弹出菜单） ──
+// 页面只负责「用户按了右键」这一个事实：菜单本体由 pet.rs 的
+// `TrackPopupMenuEx` 画在窗口坐标系里，因此它永远不会被桌宠窗的边界裁掉。
+// 点到菜单项后宿主直接把对应消息投回这个页面（`reload-model` / `reset-shape` …）。
+stage.addEventListener('contextmenu', function (ev) {
+  ev.preventDefault();
+  post({ type: 'context-menu' });
+});
+document.addEventListener('mousedown', function (ev) {
+  // 菜单是宿主画的原生菜单，页面里没有可点的东西；这里只保证点舞台时不残留旧气泡计时。
+  if (ev.target === stage && bubbleTimer) { bubbleClear(0); }
+});
+
+// ── 对话栏（CMD-035 Item 1）：输入 → 宿主事件队列 → Dart 的 `_sendPetChat` ──
+var chatRecording = false;
+function openChatBar() {
+  var bar = $('chatbar');
+  if (!bar) return;
+  bar.classList.add('on');
+  bubbleLayout();
+  try { $('chatIn').focus(); } catch (e) {}
+}
+function closeChatBar() {
+  var bar = $('chatbar');
+  if (!bar) return;
+  bar.classList.remove('on');
+  setChatBusy(false);
+  setMicState(false);
+  bubbleLayout();
+}
+/// 一轮回复进行中：停止键可用、输入框锁住（避免叠着问）。
+function setChatBusy(busy) {
+  var stop = $('chatStop');
+  if (stop) stop.disabled = !busy;
+  var bar = $('chatbar');
+  if (bar) bar.classList.toggle('busy', !!busy);
+}
+function setMicState(on) {
+  var mic = $('chatMic');
+  if (!mic) return;
+  chatRecording = !!on;
+  mic.classList.toggle('on', !!on);
+  mic.textContent = on ? '■' : '🎤';
+  mic.title = on ? '停止语音输入' : '语音输入（按住说话）';
+}
+function sendChatLine() {
+  var input = $('chatIn');
+  if (!input) return;
+  var text = String(input.value || '').trim();
+  if (!text) return;
+  input.value = '';
+  post({ type: 'pet-chat', text: text });
+  setChatBusy(true);
+}
+(function wireChatBar() {
+  if (IS_CONSOLE) return;
+  var input = $('chatIn');
+  if (!input) return;
+  input.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); sendChatLine(); }
+    if (ev.key === 'Escape') { ev.preventDefault(); closeChatBar(); }
+  });
+  $('chatClose').addEventListener('click', closeChatBar);
+  $('chatStop').addEventListener('click', function () {
+    post({ type: 'pet-chat-stop' });
+    setChatBusy(false);
+    bubbleShow('已停止。', '');
+    bubbleTimer = setTimeout(function () { bubbleClear(0); }, 4000);
+  });
+  // 麦克风：按下开始录、再按一次结束（点按式，避免穿透态下「按住」被窗口动画吃掉）。
+  var mic = $('chatMic');
+  mic.addEventListener('mousedown', function (ev) { ev.preventDefault(); });
+  mic.addEventListener('click', function () {
+    if (chatRecording) {
+      post({ type: 'voice-input-stop' });
+      setMicState(false);
+      return;
+    }
+    setMicState(true);
+    post({ type: 'voice-input-start' });
+  });
+})();
+
+// ── 宿主 → 页面 ──
+// CMD-055 Item 4：**显示窗专有的消息只在显示窗执行**。控制台加载的是同一份
+// host.html，之前这条监听器也照样跑：宿主广播一条 `motion` / `chain`，控制台
+// 也跟着执行一遍（重复播动作、重复 `post` 回执引来第二条消息）。控制台自己有
+// `consPost` 那条通道，这里直接整段跳过。
+window.chrome.webview.addEventListener('message', function (ev) {
+  if (IS_CONSOLE) return;
+  var m = ev.data;
+  if (typeof m === 'string') { try { m = JSON.parse(m); } catch (e) { return; } }
+  if (!m) return;
+  if (m.type === 'apply') {
+    // CMD-061：动作 / 动作链 / 参数链 / 别名跟着 `apply.config` 一起来 —— 显示窗要用
+    // 它们播链（`console-state` 只发给控制台，显示窗拿不到）。
+    var incoming = m.config || {};
+    // 显示窗也必须留一份配置：表情热键要按名字找 `*.exp3.json` 的 `file`
+    // （`extraExpressions` 只在这份配置里）。以前只有控制台分支写 `CONS.config`，
+    // 显示窗一直是 null ⇒ 每条表情热键都退回整模切表情，开第二个就把第一个顶掉。
+    CONS.config = incoming;
+    if (Array.isArray(incoming.motionList)) CONS.motions = incoming.motionList;
+    if (Array.isArray(incoming.chains)) CONS.chains = incoming.chains;
+    if (incoming.motionChains) CONS.motionChains = incoming.motionChains;
+    if (incoming.paramAliases) CONS.paramAliases = incoming.paramAliases;
+    if (Array.isArray(incoming.idleMotions)) CONS.idleMotions = incoming.idleMotions;
+    applyConfig(incoming);
+    return;
+  }
+  if (m.type === 'shape') {
+    // 宿主侧已落盘的联动值（Alt+拖动 / 控制台滑条）：只回填，不再回发 `scale`。
+    // CMD-055 Item 2：**只覆盖消息里真的带了的字段**。之前四个字段无条件写
+    // `Number(m.x) || 默认值`，控制台只发一个字段时另外三个会被拽回默认 ——
+    // 模型一闪就跳回原位（「部分 shape-preview 被清掉」的根因）。
+    if (cfg) {
+      if (m.scale !== undefined && m.scale !== null) cfg.scale = Number(m.scale) || 1;
+      if (m.offsetX !== undefined && m.offsetX !== null) cfg.offsetX = Number(m.offsetX) || 0;
+      if (m.offsetY !== undefined && m.offsetY !== null) cfg.offsetY = Number(m.offsetY) || 0;
+      if (m.rotation !== undefined && m.rotation !== null) cfg.rotation = Number(m.rotation) || 0;
+    }
+    if (handle && cfg) {
+      try { handle.setScale(cfg.scale); } catch (e) {}
+      try { handle.setOffset(cfg.offsetX, cfg.offsetY); } catch (e) {}
+      try { handle.setRotation(cfg.rotation); } catch (e) {}
+    }
+    return;
+  }
+  if (m.type === 'say' || m.type === 'say-delta' || m.type === 'say-done'
+      || m.type === 'say-error') { bubbleOn(m); return; }
+  if (m.type === 'context-menu' || m.type === 'alt-rclick') {
+    // 菜单本体在宿主（原生 Win32）：这条消息只是让页面知道「菜单开了」。
+    // 宿主点完菜单项会把具体动作（`reload-model` / `reset-shape` …）单发回来。
+    return;
+  }
+  if (m.type === 'debug') { applyDebug(m.action); return; }
+  if (m.type === 'coreIds') {
+    try {
+      post({ type: 'coreIds', ids: handle ? handle.listCoreIds() : null });
+    } catch (e) {
+      post({ type: 'coreIds', ids: null, error: String((e && e.message) || e) });
+    }
+    return;
+  }
+  if (m.type === 'motion') {
+    if (!handle) { post({ type: 'motion', ok: false, error: '模型还没载入' }); return; }
+    try {
+      // 合成组名与 v1 `MOTION_EXTRA_GROUP` 一致；index 即 `list_motion_files` 内的位置。
+      var idx = Number(m.index) || 0;
+      if (m.loop) {
+        // CMD-055 Item 4：循环得靠动作链（引擎的 `playMotion` 第三参只是重复次数，
+        // 单次调用没法「一直循环」）。`ms` 是预计时长，`hardMs` 多给 500ms 兜底，
+        // 免得时长算短了链就断在半路。
+        var durMs = Number(m.durationMs) || 2600;
+        if (typeof handle.playChain === 'function') {
+          handle.playChain([{ index: idx, ms: durMs, hardMs: durMs + 500 }], true);
+        } else {
+          handle.playMotion('Lunac', idx, 0);
+        }
+      } else if (typeof handle.playChain === 'function' && Number(m.times) > 1) {
+        handle.playChain([{ index: idx, ms: Number(m.durationMs) || 2600 }], true);
+      } else {
+        handle.playMotion('Lunac', idx, 1);
+      }
+      post({ type: 'motion', ok: true });
+    } catch (e) {
+      post({ type: 'motion', ok: false, error: String((e && e.message) || e) });
+    }
+    return;
+  }
+  if (m.type === 'motion-stop') {
+    // CMD-055 Item 4：停动作走引擎真实存在的接口。
+    // 旧代码摸 `handle.motionManager` —— 引擎压根没导出这个字段，`try` 把 TypeError
+    // 吃掉，于是「停止」永远没反应。
+    try {
+      if (handle && typeof handle.stopChain === 'function') handle.stopChain();
+      else if (handle && typeof handle.playMotion === 'function') handle.playMotion('Lunac', 0, 1);
+    } catch (e) {}
+    try { if (handle && typeof handle.setIdleMotions === 'function') handle.setIdleMotions([]); } catch (e) {}
+    post({ type: 'motion', ok: true, stopped: true });
+    return;
+  }
+  if (m.type === 'chain') {
+    // 动作链：`steps` 里每步 `{ group, index, delayMs }`，按序播；`loop` 决定整链循环。
+    // 用一个递增的代号作废上一轮（重新播链时旧链必须停，否则两轮同时推进）。
+    playChain(m.chain, !!m.loop, ++chainToken);
+    return;
+  }
+  if (m.type === 'chain-stop') {
+    chainToken += 1;
+    post({ type: 'chain', ok: true, stopped: true });
+    return;
+  }
+  if (m.type === 'pin-param') {
+    // 参数置顶：把值记进 pagePins，每帧由引擎加载完成后统一写回。
+    if (m.param) pagePins[m.param] = Number(m.value) || 0;
+    applyPins();
+    return;
+  }
+  // ── 口型同步（CMD-035 Item 4）：宿主按 ~30ms 推一个 0..1 的张口度 ──
+  if (m.type === 'mouth') {
+    if (!handle || typeof handle.setMouthOpen !== 'function') return;
+    var level = m.value === null || m.value === undefined ? null : Number(m.value);
+    try { handle.setMouthOpen(level === null || !isFinite(level) ? null : level); } catch (e) {}
+    return;
+  }
+  if (m.type === 'tts-done') {
+    // 朗读收尾：无论成功失败都合嘴，失败时用气泡说清楚（不让用户以为「点了没反应」）。
+    if (handle && typeof handle.setMouthOpen === 'function') {
+      try { handle.setMouthOpen(null); } catch (e) {}
+    }
+    if (m.ok === false && m.message) bubbleShow('语音：' + m.message, 'err');
+    return;
+  }
+  if (m.type === 'reload-model') {
+    // CMD-062 Item 4：「刷新模型」菜单项由宿主发来，走 `force=true` 完整重挂。
+    if (!cfg || (!cfg.model && !cfg.image)) {
+      showErr('还没有形象，先在控制台里导入模型');
+      return;
+    }
+    if (cfg.model) {
+      applyModel(cfg, true);
+    } else if (cfg.image) {
+      // 图片形象：换 ci 参数绕过 WebView 缓存，否则拿到的是旧纹理。
+      var rsImg = $('img');
+      var rsUrl = fsUrl(cfg.image);
+      rsImg.src = rsUrl + (rsUrl.indexOf('?') < 0 ? '?' : '&') + 'v=' + Date.now();
+      bubbleShow('已刷新形象', '');
+      bubbleTimer = setTimeout(function () { bubbleClear(0); }, 2000);
+    }
+    return;
+  }
+  if (m.type === 'shape-reset-local') {
+    // 「重置模型大小」：宿主已落盘，这里只把内存态与引擎对齐。
+    if (cfg) { cfg.scale = 1; cfg.offsetX = 0; cfg.offsetY = 0; cfg.rotation = 0; }
+    if (handle) {
+      try { handle.setScale(1); } catch (e) {}
+      try { handle.setOffset(0, 0); } catch (e) {}
+      try { handle.setRotation(0); } catch (e) {}
+    } else if (cfg && cfg.image) {
+      $('img').style.transform = 'translate(0px,0px) scale(1)';
+    }
+    return;
+  }
+  if (m.type === 'chat-busy') { setChatBusy(!!m.busy); return; }
+  if (m.type === 'chat-open') { openChatBar(); return; }
+  // 热键真的按下去了（CMD-062 Item 3）：宿主收到 `WM_HOTKEY` 就转发这一条，
+  // 动作由页面执行 —— 只有页面手里有引擎实例。
+  if (m.type === 'hotkey-run') {
+    runHotkeyAction(m.action || {});
+    return;
+  }
+  // 热键开 / 关（CMD-062 Item 3）：开 = 立刻套上；关 = 撤销它留下的效果。
+  // 表情 / 参数的「关」走分层撤销（见 `revertHotkeyAction`），动作 / 链走停链。
+  if (m.type === 'hotkey-toggle') {
+    var hkAction = m.action || {};
+    if (m.active) {
+      var kind = hkAction.type || '';
+      if (kind === 'expression') applyHotkeyExpression(String(hkAction.name || hkAction.target || ''));
+      else runHotkeyAction(hkAction);
+    } else {
+      revertHotkeyAction(hkAction);
+    }
+    return;
+  }
+  // AI 工具动作（CMD-035 Item 4）：`PetControl` → `ai-action`。解析不到就静默回执
+  // （名字来自 AI，可能已过时），页面不弹任何东西。
+  if (m.type === 'ai-action') {
+    var aiHit = runAiAction(String(m.action || ''), String(m.name || ''), m.value);
+    post({ type: 'ai-action', ok: !!aiHit, action: m.action, name: m.name });
+    return;
+  }
+  // 显示 / 隐藏变化（CMD-035 Item 1）：藏起来就停 WebGL 循环，再显示时续上。
+  if (m.type === 'visibility') { pauseRendering(!m.visible); return; }
+  // ── 控制台 → 显示窗：动作 / 动作链的播放与停止（CMD-061）──
+  // 控制台**不挂 Live2D**（没有 handle），所以这几个消息必须由显示窗接：
+  // 之前这里一条都没有，页面上的「播放 / 试播 / 停止」等于把消息扔进虚空。
+  if (m.type === 'motions-play') {
+    var playAt = Number(m.index);
+    var playMotion = isFinite(playAt) ? CONS.motions[playAt] : null;
+    if (!playMotion) return;
+    stopMotionChain();
+    playMotionEntry(playMotion, !!m.loop);
+    return;
+  }
+  if (m.type === 'motions-stop') { stopMotionChain(); return; }
+  if (m.type === 'chains-play') {
+    var chainAt = Number(m.index);
+    var picked = isFinite(chainAt) ? CONS.chains[chainAt] : null;
+    if (!picked) return;
+    playChain(picked, !!m.loop || !!picked.loop, ++chainToken);
+    return;
+  }
+  if (m.type === 'chains-play-steps') {
+    // 编辑器「试播」：直接播草稿步骤（不要求先存盘）。
+    playChain({ name: 'preview', loop: !!m.loop, steps: m.steps || [] }, !!m.loop, ++chainToken);
+    return;
+  }
+  if (m.type === 'chains-stop') { stopMotionChain(); return; }
+});
+
+// ── 动作链播放器（Item 7 / CMD-055 Item 4）──
+var chainToken = 0;
+/// 当前在播的链步骤（引擎的 `onMotionProgress` 回执据此提前推进下一步）。
+var chainWait = null;
+
+/// 引擎的动作进度回执（`mountLive2D` 的 `onMotionProgress`）。
+/// `elapsed >= ms` 就立刻推进一步 —— 之前每步只能瞎等一个固定延时，
+/// 动作短了会卡住、长了会叠着播。
+function onMotionProgress(index, elapsed) {
+  var wait = chainWait;
+  if (!wait) return;
+  if (Number(index) !== Number(wait.index)) return;
+  var ms = Number(wait.ms) || 0;
+  if (ms > 0 && Number(elapsed) >= ms) {
+    chainWait = null;
+    if (wait.timer) clearTimeout(wait.timer);
+    wait.next();
+  }
+}
+
+function playChain(chain, loop, token) {
+  if (!chain || !Array.isArray(chain.steps) || !chain.steps.length) return;
+  var steps = chain.steps;
+  var at = 0;
+  function step() {
+    if (token !== chainToken) return; // 被新的一轮取代
+    if (at >= steps.length) {
+      if (loop) { at = 0; } else { chainWait = null; return; }
+    }
+    var s = steps[at] || {};
+    // CMD-061 Item 4：一步既可以指向 **带参数链的自定义动作**（`motion` 名字 /
+    // `motionId`），也可以退回老的「`Lunac` 组 + 下标」。前者先跑动作自己的参数链，
+    // 跑完再按 `delayMs` 停住等下一步。
+    var named = String(s.motion || s.motionId || '').trim();
+    if (named) {
+      var entry = findMotionByName(named);
+      if (entry) {
+        at += 1;
+        var sub = motionChainOf(entry.name);
+        if (sub && (sub.steps || []).length) {
+          playMotionChain(entry, sub, false, token, function () {
+            if (token !== chainToken) return;
+            var holdMs = Math.max(0, Number(s.delayMs) || 0);
+            if (holdMs) setTimeout(function () { if (token === chainToken) step(); }, holdMs);
+            else step();
+          });
+          return;
+        }
+        var idx = CONS.motions.indexOf(entry);
+        if (idx >= 0) {
+          try { if (handle) handle.playMotion(s.group || 'Lunac', idx, 1); } catch (e) {}
+          var waitNamed = { index: idx, ms: Number(s.delayMs) || 1200, timer: 0, next: step };
+          waitNamed.timer = setTimeout(function () {
+            if (chainWait === waitNamed) { chainWait = null; step(); }
+          }, Math.max(80, Number(s.delayMs) || 1200));
+          chainWait = waitNamed;
+          return;
+        }
+        // 名字过时了：跳过这一步继续走（不整链卡死）。
+        step();
+        return;
+      }
+    }
+    var idx = Number(s.index) || 0;
+    // `ms` = 预计时长（进度回执据此提前推进）；`hardMs` = 硬超时（引擎没回执时兜底）。
+    var ms = Number(s.ms) || Number(s.delayMs) || 1200;
+    var hardMs = Number(s.hardMs) || (ms + 500);
+    try { if (handle) handle.playMotion(s.group || 'Lunac', idx, 1); } catch (e) {}
+    at += 1;
+    var wait = { index: idx, ms: ms, timer: 0, next: step };
+    wait.timer = setTimeout(function () {
+      // 硬超时：引擎没发进度 / 进度信号丢了也要往下走。
+      if (chainWait === wait) { chainWait = null; step(); }
+    }, Math.max(80, hardMs));
+    chainWait = wait;
+  }
+  step();
+}
+
+/// 按名字找动作（先精确、再忽略大小写）。动作清单来自模型目录的 *.motion3.json。
+function findMotionByName(name) {
+  var want = String(name == null ? '' : name).trim();
+  if (!want) return null;
+  var list = (CONS && CONS.motions) || [];
+  var lower = want.toLowerCase();
+  for (var i = 0; i < list.length; i++) {
+    var m = list[i] || {};
+    if (String(m.name || '') === want) return m;
+  }
+  for (var j = 0; j < list.length; j++) {
+    var n = list[j] || {};
+    if (String(n.name || '').toLowerCase() === lower) return n;
+  }
+  // 名字带不带 `.motion3.json` 都认（用户在弹层里两种都可能写）。
+  if (lower.slice(-13) === '.motion3.json') return findMotionByName(want.slice(0, -13));
+  return null;
+}
+
+// ── AI 工具动作桥（CMD-035 Item 4）：`PetControl` → `ai-action` → 这里 ──
+// agent 侧的 `PetControl` 只回一句回执（不碰本机）；真正的效果由 Dart 读到那条
+// `tool_use` 后广播 `ai-action` 过来。**词表**（热键键串 / 动作名 / 动作链名 / 参数 id /
+// 表情名）由 Dart 在桌宠轮里注入给模型，这里只负责把名字解析回动作、落到模型上。
+// 解析不到就静默（名字来自 AI，可能已过时）；没有模型时也静默，不打扰用户。
+var MOTION_EXTRA_GROUP = 'Lunac';
+function runAiAction(action, name, value) {
+  if (!handle) return false;
+  var want = String(name == null ? '' : name).trim();
+  if (!want && action !== 'auto') return false;
+  var lower = want.toLowerCase();
+  var motions = (cfg && cfg.extraMotions) || [];
+  function motionIndex() {
+    for (var i = 0; i < motions.length; i++) {
+      var m = motions[i] || {};
+      if (String(m.name || '').trim().toLowerCase() === lower) return i;
+    }
+    return -1;
+  }
+  function findHotkey(byKeys) {
+    var list = (CONS && CONS.hotkeys) || [];
+    for (var i = 0; i < list.length; i++) {
+      var hk = list[i] || {};
+      // 只有显式 `enabled: true` 的条目才算开着（下标热键的「关」= 不参与 AI 点播）。
+      if (hk.enabled !== true) continue;
+      var hay = byKeys ? hk.keys : hk.name;
+      if (String(hay || '').trim().toLowerCase() === lower) return hk;
+    }
+    return null;
+  }
+  function findChain() {
+    var list = (CONS && CONS.chains) || [];
+    for (var i = 0; i < list.length; i++) {
+      var chain = list[i] || {};
+      if (String(chain.id || '') === want) return chain;
+      if (String(chain.name || '').trim().toLowerCase() === lower) return chain;
+    }
+    return null;
+  }
+  try {
+    if (action === 'motion') {
+      var index = motionIndex();
+      if (index >= 0) {
+        // CMD-061 Item 4：动作若带参数链，AI 点播也走链（否则「点了没反应」）。
+        var picked = motions[index] || {};
+        var own = motionChainOf(picked.name);
+        if (own && (own.steps || []).length) {
+          playMotionChain(picked, own, !!own.loop, ++chainToken);
+          return true;
+        }
+        handle.playMotion(MOTION_EXTRA_GROUP, index, 1);
+        return true;
+      }
+      return false;
+    }
+    if (action === 'param') {
+      handle.setParameter(want, typeof value === 'number' ? value : 0);
+      return true;
+    }
+    if (action === 'expression') {
+      if (value === 0) handle.resetExpressions();
+      else handle.setExpression(want);
+      return true;
+    }
+    if (action === 'chain') {
+      var chain = findChain();
+      if (!chain) return false;
+      var steps = chain.steps || [];
+      if (!steps.length) return false;
+      playChain(chain, !!chain.loop, ++chainToken);
+      return true;
+    }
+    if (action === 'artmeshColor') {
+      // `value` 是打包成整数的 0xRRGGBB（`PetControl` 的 value 只有 number 一种形态）；
+      // 越界 / 缺省一律当白 = 原色（等价「取消染色」）。
+      var packed = typeof value === 'number' && isFinite(value) ? Math.floor(value) : 0xFFFFFF;
+      packed = Math.min(0xFFFFFF, Math.max(0, packed));
+      if (typeof handle.setDrawableColor !== 'function') return false;
+      handle.setDrawableColor(want, {
+        r: ((packed >> 16) & 255) / 255,
+        g: ((packed >> 8) & 255) / 255,
+        b: (packed & 255) / 255
+      });
+      return true;
+    }
+    if (action === 'hotkey') {
+      // 优先按键串（AI 侧标识），退而按热键名（AI 可能用了显示名）。
+      var hk = findHotkey(true) || findHotkey(false);
+      if (!hk) return false;
+      runHotkeyAction(hk.action || {});
+      return true;
+    }
+    if (action === 'auto') {
+      // 正文里的 `[名字]` 只带名字、不带类型：按「热键键串 → 动作名 → 动作链名 →
+      // 表情名」依次尝试，命中即止（都命中不了就静默）。
+      var hit = findHotkey(true);
+      if (hit) { runHotkeyAction(hit.action || {}); return true; }
+      var mi = motionIndex();
+      if (mi >= 0) { handle.playMotion(MOTION_EXTRA_GROUP, mi, 1); return true; }
+      var autoChain = findChain();
+      if (autoChain) {
+        playChain(autoChain, !!autoChain.loop, ++chainToken);
+        return true;
+      }
+      handle.setExpression(want); // 认不出的一律是空操作
+      return true;
+    }
+  } catch (e) {
+    return false;
+  }
+  return false;
+}
+
+/// 把一条热键的 `action` 落到模型上（AI 桥与「试一下」共用同一分支）。
+function runHotkeyAction(action) {
+  if (!action || typeof action !== 'object') return;
+  var kind = action.type || '';
+  if (kind === 'motion') {
+    var index = Number(action.index) || 0;
+    try { if (handle) handle.playMotion(action.group || MOTION_EXTRA_GROUP, index, 1); } catch (e) {}
+    return;
+  }
+  if (kind === 'expression') {
+    // 与开关同一路径：按层叠加，避免把别的表情热键顶掉。
+    applyHotkeyExpression(String(action.name || action.target || ''));
+    return;
+  }
+  if (kind === 'param') {
+    try {
+      if (handle) handle.setParameter(String(action.id || ''), Number(action.value) || 0);
+    } catch (e) {}
+    return;
+  }
+  if (kind === 'chain') {
+    var chains = (CONS && CONS.chains) || [];
+    var chain = chains[Number(action.index) || 0];
+    if (chain) playChain(chain, !!chain.loop, ++chainToken);
+    return;
+  }
+  // CMD-076 Item 4：开启穿透前必须确认（文案与宿主 / 控制台面板逐字一致）。
+  // 关闭不需要确认；取消就原地不动，绝不偷偷把 WS_EX_TRANSPARENT 加上。
+  if (kind === 'toggleThrough') {
+    var wasOn = !!(cfg && cfg.clickThrough);
+    if (!wasOn && !window.confirm('开启鼠标穿透后，按住 Alt + 鼠标右键可呼出桌宠菜单，确定开启吗？')) {
+      return;
+    }
+    post({ type: 'through', value: !wasOn, persist: true });
+    return;
+  }
+  // 剩下四种要动窗口 / 宿主：交回宿主执行（页面没有权限自己关窗口）。
+  post({ type: kind === 'quit' ? 'quit' : kind, text: action.text || '' });
+}
+
+/// 关掉某个热键时把它刚套上的状态撤回（CMD-062 Item 3）。
+///
+/// 只撤「有残留」的三类：表情（会一直挂着）、参数（被钉在一个值上）、动作 / 动作链
+/// （停链）。窗口类操作是瞬时事件，没有需要恢复的持久状态。
+function revertHotkeyAction(action) {
+  if (!handle || !action || typeof action !== 'object') return;
+  var kind = action.type || '';
+  try {
+    if (kind === 'expression') {
+      // 分层关掉：只摘自己那一层，别人（另一个热键 / 控制台选的表情）继续生效。
+      var layerName = String(action.name || action.target || '');
+      // 先把在途的 fetch 作废：否则慢一步回来的结果会把刚关掉的表情又糊上去。
+      if (layerName) hotkeyExprSeq[layerName] = (hotkeyExprSeq[layerName] || 0) + 1;
+      var hadLayer = !!(layerName && hotkeyExprLayers[layerName]);
+      if (hadLayer && typeof handle.setExpressionLayer === 'function') {
+        handle.setExpressionLayer(hotkeyExprLayers[layerName].key, null);
+        delete hotkeyExprLayers[layerName];
+      } else {
+        // 它当初是退回「整模互斥表情」上的（或没有分层能力）⇒ 只能整体清。
+        handle.resetExpressions();
+      }
+    } else if (kind === 'param') {
+      // 参数回到模型自己的默认值（引擎按 id 查 `parameters` 的 def），没有就写 0。
+      var id = String(action.id || '');
+      var def = 0;
+      var params = (handle.listCoreIds && handle.listCoreIds().parameters) || [];
+      for (var i = 0; i < params.length; i++) {
+        if (String((params[i] && params[i].id) || '') === id) {
+          def = Number(params[i].def) || 0;
+          break;
+        }
+      }
+      if (typeof handle.clearParameter === 'function') handle.clearParameter(id);
+      else handle.setParameter(id, def);
+    } else if (kind === 'motion' || kind === 'chain') {
+      if (typeof handle.stopChain === 'function') handle.stopChain();
+    }
+  } catch (e) {}
+}
+
+/// 表情热键的「层」登记表：名字 → `{ key, params }`。
+///
+/// 关掉时用它摘掉自己那一层，而不是 `resetExpressions()`（那个会把用户从控制台
+/// 选的表情一起清掉）。
+var hotkeyExprLayers = {};
+/// 每条表情热键的落地代际：`revertHotkeyAction` 会 +1 作废还没回来的 fetch。
+var hotkeyExprSeq = {};
+
+/// 模型目录（`cfg.model` 去掉文件名），给 model3.json 里的相对表情路径拼绝对路径。
+function modelDir() {
+  var m = String((cfg && cfg.model) || '');
+  if (!m) return '';
+  var cut = Math.max(m.lastIndexOf('\\'), m.lastIndexOf('/'));
+  return cut > 0 ? m.slice(0, cut + 1) : '';
+}
+
+/// 按名字找表情文件的**绝对路径**。找不到返回 `''`。
+///
+/// 三个来源依次尝试：`model3.json` 里登记的表情（相对路径）、模型目录里独立
+/// 的 `*.exp3.json`（配置的 `extraExpressions`，已经是绝对路径）、`model-meta`
+/// 的副本。名字比对忽略大小写和 `.exp3.json` 后缀 —— 热键里存的是显示名。
+function resolveExpressionFile(name) {
+  var want = String(name || '').trim();
+  if (!want) return '';
+  var lower = want.toLowerCase().replace(/\.exp3\.json$/, '');
+  function nameOf(v) {
+    return String(v || '').trim().toLowerCase().replace(/\.exp3\.json$/, '');
+  }
+  function abs(file) {
+    var f = String(file || '').trim();
+    if (!f) return '';
+    if (/^[a-zA-Z]:[\\/]/.test(f) || f.slice(0, 2) === '\\\\') return f;
+    return modelDir() + f.replace(/^[\\/]+/, '');
+  }
+  function look(list) {
+    for (var i = 0; i < list.length; i++) {
+      var item = list[i] || {};
+      if (nameOf(item.name || item.Name || item.id) !== lower) continue;
+      var f = abs(item.file || item.File || '');
+      if (f) return f;
+    }
+    return '';
+  }
+  var hit = look(modelExpressions);
+  if (hit) return hit;
+  hit = look((cfg && cfg.extraExpressions) || []);
+  if (hit) return hit;
+  hit = look((CONS && CONS.config && CONS.config.extraExpressions) || []);
+  if (hit) return hit;
+  return look((lastModelMeta && lastModelMeta.expressions) || []);
+}
+
+/// 把某条表情热键套上一层（CMD-062 Item 3）。
+///
+/// 引擎的 `setExpressionLayer(key, params)` 只吃**已解析的**参数表，不吃名字：
+/// 这里先按名字找到 `*.exp3.json` 的绝对路径，取回它的 `Parameters` 再交过去。
+/// 每一层按热键名登记 → 多条表情热键**叠加**生效（后开的不再顶掉先前那条）。
+/// 实在拿不到文件才退回整模表情切换（那种情况本来就只有一条能显示）。
+function applyHotkeyExpression(name) {
+  if (!handle || !name) return;
+  var seq = (hotkeyExprSeq[name] || 0) + 1;
+  hotkeyExprSeq[name] = seq;
+  var file = resolveExpressionFile(name);
+  if (!file || typeof handle.setExpressionLayer !== 'function') {
+    // 拿不到文件 ⇒ 退回老行为（整模表情），至少「开了」是有效果的。
+    try { handle.setExpression(name); } catch (e) {}
+    return;
+  }
+  fetch(fsUrl(file))
+    .then(function (res) { return res.json(); })
+    .then(function (doc) {
+      if (hotkeyExprSeq[name] !== seq) return; // 期间被关掉了
+      var params = (doc && doc.Parameters) || [];
+      if (!params.length) { try { handle.setExpression(name); } catch (e) {} return; }
+      var key = 'hk:' + name;
+      handle.setExpressionLayer(key, params);
+      hotkeyExprLayers[name] = { key: key, params: params };
+    })
+    .catch(function () {
+      if (hotkeyExprSeq[name] !== seq) return;
+      try { handle.setExpression(name); } catch (e) {}
+    });
+}
+
+// 模型调试（v1「模型调试」页的事件同义）：换表情 / 钉参数。
+// 引擎句柄与 v1 同一份（`live2d-engine.js`），方法名逐字一致。
+function applyDebug(a) {
+  if (!a || typeof a !== 'object') return;
+  if (!handle) { post({ type: 'debug', ok: false, error: '模型还没载入' }); return; }
+  try {
+    if (typeof a.expression === 'string') {
+      if (a.expression) handle.setExpression(a.expression);
+      else handle.resetExpressions();
+    }
+    if (a.param && typeof a.param.id === 'string' && a.param.id) {
+      handle.setParameter(a.param.id, Number(a.param.value) || 0);
+    }
+    post({ type: 'debug', ok: true });
+  } catch (e) {
+    post({ type: 'debug', ok: false, error: String((e && e.message) || e) });
+  }
+}
+
+// 页面准备好了：向宿主要当前配置（宿主也在 NavigationCompleted 时补发一次，双保险）。
+// ── 控制台模式（Item 5）：同一个页面的 `?mode=console` 分支 ──
+// `IS_CONSOLE` 在脚本第一行就已求值（见文件头），这里只做分支副作用。
+var CONS = { config: null, motions: [], chains: [], hotkeys: [], params: [], idleMotions: [],
+  voice: null, hotkeyStates: {}, files: null, progress: null,
+  personaPresets: [], activePetPersonaId: '', personaMaxChars: 8000,
+  // CMD-055 Item 3.2：用户拖过的参数值按 id 缓存。`model-meta` 会重复到达
+  // （重载模型 / 切页 / 宿主补发），每次都从 `value` / `def` 重铺的话，用户刚调的
+  // 滑条会被弹回 0 —— 这里以缓存为准。
+  coreIds: null, liveParams: {} };
+
+if (IS_CONSOLE) {
+  // **控制台不挂 Live2D**：`applyConfig` 里也拦了一道，这里再把舞台藏掉，
+  // 免得控制台窗口自己跑一套 WebGL 引擎。
+  var st = $('stage');
+  if (st) st.style.display = 'none';
+  document.body.classList.add('console-mode');
+  $('console').classList.add('on');
+  startConsole();
+}
+
+function consPost(o) { post(o); }
+
+/// 模型元数据 → 调试页的参数滑条（CMD-055 Item 3：表情 / 置顶参数卡片已从调试页删掉，
+/// 这里只留干净的参数调节表；`CONS.coreIds` 同时被热键目标下拉复用）。
+///
+/// 元数据由**显示窗**生成（只有它有引擎实例）：`parameters` 带 min/max/def，
+/// `expressions` 是 model3.json 里的表情清单，`parts` / `hasPhysics` 用来说明「影响范围」。
+/// 控制台自己**不挂引擎**，所以这里只渲染 + 回发指令（`debug-param`）。
+// 最近一次的 `model-meta`（改别名后就地重铺，不必等宿主重发）。
+var lastModelMeta = null;
+
+function renderModelMeta(meta) {
+  var pWrap = $('paramWrap');
+  if (!pWrap) return;
+  // 留一份最近一次的 `model-meta`：改别名后要就地重铺这张参数表（不重挂模型）。
+  if (meta && meta.model) lastModelMeta = meta;
+  pWrap.innerHTML = '';
+  if (!meta || !meta.model) {
+    pWrap.innerHTML = '<span class="dbg-empty">模型载入后这里有它的参数滑条</span>';
+    setHint('paramHint', '');
+    return;
+  }
+  // 物理输出参数每帧被物理写值：拖滑条看不到效果，所以默认跳过并给出提示。
+  // 清单来自配置（`physics_output_ids`），控制台不必自己去读 physics3.json。
+  var skip = {};
+  ((CONS.config && CONS.config.physicsOutputs) || []).forEach(function (id) { skip[id] = 1; });
+  var params = meta.parameters || [];
+  var pinned = (CONS.config && CONS.config.debugPins &&
+    CONS.config.debugPins[meta.model]) || {};
+  var shown = 0;
+  params.forEach(function (p, i) {
+    if (!p || !p.id) return;
+    if (skip[p.id]) return;
+    // 只给「有意义」的参数：范围退化 / 明显是内部量的（介于 min==max）跳过。
+    var min = Number(p.min);
+    var max = Number(p.max);
+    if (!isFinite(min) || !isFinite(max) || min === max) return;
+    var row = document.createElement('div');
+    row.className = 'dbg-row';
+    var name = document.createElement('span');
+    name.className = 'dbg-name';
+    // CMD-061 Item 3：有自定义别名就显示「别名 (ParamId)」，没有就只显示 id。
+    var aliasEntry = ((CONS.paramAliases && CONS.paramAliases.aliases) || {})[p.id] || null;
+    var aliasText = aliasEntry && aliasEntry.alias ? String(aliasEntry.alias) : '';
+    name.textContent = aliasText ? (aliasText + ' (' + p.id + ')') : p.id;
+    name.title = p.id + '（双击恢复默认 ' + fmt(Number(p.def) || 0, 2) + '）' +
+      (aliasEntry && aliasEntry.description ? '\n' + aliasEntry.description : '');
+    // 铅笔：给这个参数写别名 / 说明（落到模型目录的 lunac.param-aliases.json）。
+    var aliasBtn = iconBtn(ICON_EDIT, '编辑这个参数的别名 / 说明', 'dbg-alias-btn');
+    if (aliasText) aliasBtn.classList.add('on');
+    aliasBtn.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      openParamAlias(p.id);
+    });
+    var range = document.createElement('input');
+    range.type = 'range';
+    range.className = 'pet-range';
+    range.min = String(min);
+    range.max = String(max);
+    var span = max - min;
+    range.step = String(span > 4 ? 0.01 : (span > 0.4 ? 0.001 : 0.0001));
+    // 值来源优先级：用户拖过的缓存 > 置顶值 > 模型当前值 > 默认值。
+    // （CMD-055 Item 3.2：缺了第一档的话 `model-meta` 每次重铺都把用户调的值抹掉。）
+    var cur = CONS.liveParams[p.id] != null ? Number(CONS.liveParams[p.id])
+      : (pinned[p.id] != null ? Number(pinned[p.id])
+        : (isFinite(Number(p.value)) ? Number(p.value) : (Number(p.def) || 0)));
+    if (!isFinite(cur)) cur = Number(p.def) || 0;
+    range.value = String(cur);
+    CONS.liveParams[p.id] = cur;
+    // 数字框：与滑条同一个值的两种输入方式，框后面不再挂读数。
+    var box = document.createElement('input');
+    box.type = 'number';
+    box.className = 'cons-in';
+    box.min = String(min);
+    box.max = String(max);
+    box.step = range.step;
+    box.value = fmt(cur, 2);
+    // `echo` 为 false 时不动 `box.value`：打字过程中回写会重置光标、吞掉
+    // 还没打完的 `-` / `.` / 末尾小数点（CMD-055R）。
+    function push(v, echo) {
+      var clamped = Math.min(max, Math.max(min, Number(v)));
+      if (!isFinite(clamped)) clamped = Number(p.def) || 0;
+      CONS.liveParams[p.id] = clamped;
+      range.value = String(clamped);
+      syncRangeFill(range);
+      if (echo !== false) box.value = fmt(clamped, 2);
+      consPost({ type: 'debug-param', id: p.id, value: clamped });
+    }
+    range.addEventListener('input', function () { push(range.value); });
+    box.addEventListener('change', function () { push(box.value); });
+    box.addEventListener('blur', function () {
+      if (isPartialNumber(box.value) || !isFinite(Number(box.value))) {
+        box.value = fmt(Number(range.value), 2);
+      }
+    });
+    box.addEventListener('input', function () {
+      if (isPartialNumber(box.value)) return;
+      if (String(box.value).trim() === '') return;
+      push(box.value, false);
+    });
+    name.addEventListener('dblclick', function () { push(Number(p.def) || 0); });
+    row.appendChild(aliasBtn);
+    row.appendChild(name);
+    row.appendChild(range);
+    row.appendChild(box);
+    pWrap.appendChild(row);
+    // `--fill` 必须在进 DOM 之后再刷一次：Blink 插入子树时会按初始值重排滑条。
+    syncRangeFill(range);
+    shown += 1;
+  });
+  if (!shown) {
+    pWrap.innerHTML = '<span class="dbg-empty">这个模型没有可拖动调试的参数</span>';
+    setHint('paramHint', '');
+  } else {
+    setHint('paramHint', Object.keys(skip).length
+      ? ('已跳过 ' + Object.keys(skip).length +
+        ' 个物理输出参数（每帧由物理写值，拖动无效）')
+      : '双击参数名恢复它的默认值。');
+  }
+  // CMD-055 Item 4：`model-meta` 一到就填 `CONS.coreIds`，热键目标下拉与动作目标
+  // 下拉立刻重建 —— 不填的话「表情 / 参数」类热键的目标永远是空的。
+  if (meta && meta.model) {
+    CONS.coreIds = {
+      parameters: (meta.parameters || []).map(function (p) { return { id: p.id }; }),
+      expressions: meta.expressions || [],
+      motions: CONS.coreIds && CONS.coreIds.motions ? CONS.coreIds.motions : null
+    };
+    renderHotkeyTargets(
+      ($('selHotkeyAction') && $('selHotkeyAction').getAttribute('data-value')) || 'motion',
+      null);
+  }
+}
+
+function fmt(v, digits) { return Number(v).toFixed(digits == null ? 2 : digits); }
+
+/// CMD-055R：数字框在「还没打完」的中间态要放行，不能当成非法值弹回去。
+/// `""` / `"-"` / `"."` / `"-."` / 以 `"."` 结尾的串都算中间态。
+function isPartialNumber(text) {
+  var t = String(text == null ? '' : text).trim();
+  return t === '' || t === '-' || t === '.' || t === '-.' || /[.eE]$/.test(t);
+}
+
+/// 安全写一行提示（控制台删掉的卡片留下了历史引用，缺元素时不许炸掉整段脚本）。
+function setHint(id, text) {
+  var el = $(id);
+  if (el) el.textContent = String(text == null ? '' : text);
+}
+
+/// 控制台侧记一份「形象怎么摆」的当前值（滑条 / 数字框都从它派生）。
+/// 偏移滑条没有配对的数字框，所以单独存，`应用` 时一起提交。
+var SHAPE = { scale: 1, rotation: 0, ox: 0, oy: 0 };
+
+/// 把配置里的形象四件套回填到滑条 + 数字框 + 读数（控制台是唯一入口，写一处即可）。
+/// 缩放滑条用**百分比**（40..800 = 配置的 0.4..8），与 v1 的拉条手感一致。
+function fillShapeControls(c) {
+  var scale = Number(c.scale) || 1;
+  var rot = Number(c.rotation) || 0;
+  var ox = Number(c.offsetX) || 0;
+  var oy = Number(c.offsetY) || 0;
+  SHAPE = { scale: scale, rotation: rot, ox: ox, oy: oy };
+  // 拖动中的本地编辑不能被迟到的 `apply` 拽回去：只在没人在拖的时候回填。
+  if ($('rgScale')) { $('rgScale').value = String(Math.round(scale * 100)); syncRangeFill($('rgScale')); }
+  if ($('inScale')) $('inScale').value = fmt(scale, 2);
+  if ($('rgRotation')) { $('rgRotation').value = String(Math.round(rot)); syncRangeFill($('rgRotation')); }
+  if ($('inRotation')) $('inRotation').value = String(Math.round(rot));
+  if ($('rgOffsetX')) { $('rgOffsetX').value = String(Math.round(ox)); syncRangeFill($('rgOffsetX')); }
+  if ($('inOffsetX')) $('inOffsetX').value = String(Math.round(ox));
+  if ($('rgOffsetY')) { $('rgOffsetY').value = String(Math.round(oy)); syncRangeFill($('rgOffsetY')); }
+  if ($('inOffsetY')) $('inOffsetY').value = String(Math.round(oy));
+}
+
+/// CMD-055 Item 3.1：给**滑条元素本身**刷「已填充」比例。
+///
+/// 直接收元素（不是 id）：参数滑条在 `appendChild` 之前就要算一次 `--fill`，
+/// 那时候 `$('dbg_x')` 还查不到。`min`/`max` 用 `Number.isFinite` 判定 ——
+/// 旧写法 `Number(el.max) || 100` 在 `max === 0` 时会错把上限当成 100。
+function syncRangeFill(el) {
+  if (!el) return;
+  var min = Number(el.min);
+  var max = Number(el.max);
+  if (!Number.isFinite(min)) min = 0;
+  if (!Number.isFinite(max) || max === min) {
+    el.style.setProperty('--fill', '0%');
+    return;
+  }
+  var v = Number(el.value);
+  if (!Number.isFinite(v)) v = min;
+  var pct = ((v - min) / (max - min)) * 100;
+  pct = Math.max(0, Math.min(100, pct));
+  el.style.setProperty('--fill', Math.round(pct) + '%');
+}
+
+/// 给滑条赋值并刷新「已填充」比例与读数（`--fill` 驱动轨道渐变）。
+function setRange(id, value) {
+  var el = $(id);
+  if (!el) return;
+  var min = Number(el.min);
+  var max = Number(el.max);
+  if (!Number.isFinite(min)) min = 0;
+  if (!Number.isFinite(max)) max = 100;
+  var v = Math.min(max, Math.max(min, Number(value) || 0));
+  el.value = String(v);
+  syncRangeFill(el);
+  var label = $(id + 'Val');
+  if (label) {
+    if (id === 'rgSpeechRate') label.textContent = fmt(v, v % 1 ? 1 : 0);
+    else if (id === 'rgVoiceSpeed') label.textContent = fmt(v, 1);
+    else if (id === 'rgVoiceVolume') label.textContent = fmt(v, 2);
+    else label.textContent = String(Math.round(v));
+  }
+}
+
+// 按「值 → 显示名」填一个自定义下拉，并在选中时回调。
+// `selOptions` 只管画一遍；这里把「回填 + 回调」也收进来，页面里就不必各写一套。
+function fillPetSelect(id, values, labelOf, onPick, pickFirst) {
+  var sel = $(id);
+  if (!sel) return;
+  var items = values.map(function (value) {
+    return { value: value, label: labelOf ? labelOf(value) : String(value) };
+  });
+  var current = sel.getAttribute('data-value');
+  if (!current && pickFirst && items.length) {
+    current = items[0].value;
+    selSet(sel, current, items[0].label);
+  }
+  items.forEach(function (item) {
+    if (String(item.value) === String(current)) selSet(sel, item.value, item.label);
+  });
+  selOptions(sel, items, function (value) {
+    if (typeof onPick === 'function') onPick(value);
+  });
+}
+
+// ── 自定义下拉（零原生 select 控件）──
+function selSet(sel, value, label) {
+  sel.setAttribute('data-value', value == null ? '' : String(value));
+  sel.querySelector('.pet-select-btn').textContent = label || '（无）';
+}
+/// 把展开的菜单摆到按钮下方（CMD-060 Item 4）。
+///
+/// `position:fixed` + `getBoundingClientRect()`：这样菜单**脱离** `.cons-list`
+/// 的 `overflow:auto` 裁剪区，热键只有一条时也不会被切掉半截。
+/// 下方放不下就向上翻（`rect.bottom + 菜单高 > window.innerHeight - 8`）。
+function placePetSelect(sel) {
+  var btn = sel.querySelector('.pet-select-btn');
+  var menu = sel.querySelector('.pet-select-menu');
+  if (!btn || !menu) return;
+  var rect = btn.getBoundingClientRect();
+  menu.style.position = 'fixed';
+  menu.style.minWidth = Math.round(rect.width) + 'px';
+  menu.style.maxHeight = '220px';
+  var menuHeight = Math.min(menu.scrollHeight || 0, 220);
+  var top = rect.bottom + 4;
+  if (rect.bottom + menuHeight > window.innerHeight - 8 && menuHeight > 0) {
+    top = Math.max(8, rect.top - 4 - menuHeight);
+  }
+  menu.style.left = Math.round(rect.left) + 'px';
+  menu.style.width = Math.round(rect.width) + 'px';
+  menu.style.top = Math.round(top) + 'px';
+}
+function closePetSelects() {
+  Array.prototype.forEach.call(document.querySelectorAll('.pet-select.open'), function (o) {
+    o.classList.remove('open');
+  });
+}
+function selOptions(sel, items, onPick) {
+  var menu = sel.querySelector('.pet-select-menu');
+  menu.innerHTML = '';
+  items.forEach(function (it) {
+    var row = document.createElement('div');
+    row.className = 'pet-select-opt' + (String(it.value) === sel.getAttribute('data-value') ? ' sel' : '');
+    row.textContent = it.label;
+    row.addEventListener('click', function () {
+      selSet(sel, it.value, it.label);
+      sel.classList.remove('open');
+      onPick(it.value);
+    });
+    menu.appendChild(row);
+  });
+}
+Array.prototype.forEach.call(document.querySelectorAll('.pet-select'), function (sel) {
+  sel.querySelector('.pet-select-btn').addEventListener('click', function (ev) {
+    ev.stopPropagation();
+    var open = sel.classList.contains('open');
+    closePetSelects();
+    if (!open) {
+      sel.classList.add('open');
+      placePetSelect(sel);
+    }
+  });
+});
+document.addEventListener('click', closePetSelects);
+// 滚动 / 改窗口尺寸：`fixed` 的菜单不跟按钮走，直接收起来最省事。
+window.addEventListener('scroll', closePetSelects, true);
+window.addEventListener('resize', closePetSelects);
+
+// ── 页签 ──
+// CMD-055 Item 3.3：切回「调试」页时把每条滑条的 `value` 与 `--fill` 从
+// `CONS.liveParams` 重刷一遍。CSS 已经改成 visibility 叠放（布局树不再被拆），
+// 这一层是兜底：Blink 在某些合成路径下仍会把滑块的绘制位置算错。
+function resyncDebugRanges() {
+  var wrap = $('paramWrap');
+  if (!wrap) return;
+  Array.prototype.forEach.call(wrap.querySelectorAll('.dbg-row'), function (row) {
+    var range = row.querySelector('input[type="range"]');
+    var box = row.querySelector('input[type="number"]');
+    var label = row.querySelector('.dbg-name');
+    if (!range || !label) return;
+    var id = label.textContent;
+    var v = CONS.liveParams[id];
+    if (v != null && Number.isFinite(Number(v))) range.value = String(Number(v));
+    syncRangeFill(range);
+    if (box && document.activeElement !== box) box.value = fmt(Number(range.value), 2);
+  });
+}
+Array.prototype.forEach.call(document.querySelectorAll('.cons-tab'), function (tab) {
+  tab.addEventListener('click', function () {
+    var name = tab.getAttribute('data-tab');
+    Array.prototype.forEach.call(document.querySelectorAll('.cons-tab'), function (t) {
+      t.classList.toggle('on', t === tab);
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('.cons-page'), function (p) {
+      p.classList.toggle('on', p.getAttribute('data-page') === name);
+    });
+    if (name === 'debug') {
+      // 等一帧：页签刚可见时 offsetWidth 才是最终值。
+      requestAnimationFrame(resyncDebugRanges);
+    }
+  });
+});
+
+// ── 顶部：模型 / 缩放 / 位置 ──
+// CMD-055 Item 1：「浏览」和「导入」合成一个按钮 —— 点它先开应用内选择器，
+// 选完确认就立刻导入；输入框里手打过路径时按 Enter 直接导入那一条。
+function importFolder(dir) {
+  var text = String(dir || '').trim();
+  if (!text) { setHint('importHint', '先选一个模型文件夹'); return; }
+  $('inFolder').value = text;
+  setHint('importHint', '正在导入…');
+  consPost({ type: 'import-model-dir', dir: text });
+}
+$('btnImport').addEventListener('click', function () { pkOpen($('inFolder').value.trim()); });
+$('inFolder').addEventListener('keydown', function (ev) {
+  if (ev.key !== 'Enter') return;
+  ev.preventDefault();
+  importFolder($('inFolder').value);
+});
+
+// ── 缩放 / 旋转 / 水平偏移 / 垂直偏移 ──
+// CMD-055 Item 2：四个控件统一成「标签 + 拉条 + 数字文本框」，框后面不再挂读数
+// （`#rgScaleVal` 那四个已被删掉，数字框本身就是读数）。
+// 拖动 = 即时预览（不落盘），松手 / 改完数字框 = `set-config` 落盘。
+// 每次发出的 patch 都带**全部四个**当前值：只发一个字段的话，显示窗那边会把
+// 没带的字段当成缺省值，模型会被拽回原位（这就是之前 `shape-preview` 的 clobber）。
+function shapePatch(extra) {
+  var patch = {
+    scale: Math.round(SHAPE.scale * 100) / 100,
+    rotation: Math.round(SHAPE.rotation),
+    offsetX: Math.round(SHAPE.ox),
+    offsetY: Math.round(SHAPE.oy)
+  };
+  if (extra) for (var k in extra) if (Object.prototype.hasOwnProperty.call(extra, k)) patch[k] = extra[k];
+  return patch;
+}
+function postShape(persist) {
+  if (persist) consPost({ type: 'set-config', patch: shapePatch() });
+  else postShapeLive();
+}
+function postShapeLive() {
+  consPost({ type: 'shape-preview', shape: shapePatch() });
+}
+// 数字框 ↔ 滑条 ↔ SHAPE 三者同步的唯一入口。
+// `echo === false`：正在数字框里打字，不许回写 `box.value`（会重置光标、吞掉 `-`）。
+function applyShape(field, value, echo) {
+  var back = echo !== false;
+  if (field === 'scale') {
+    var s = Number(value);
+    if (!isFinite(s)) return;
+    SHAPE.scale = Math.round(Math.min(8, Math.max(0.4, s)) * 100) / 100;
+    $('rgScale').value = String(Math.round(SHAPE.scale * 100));
+    syncRangeFill($('rgScale'));
+    if (back) $('inScale').value = fmt(SHAPE.scale, 2);
+  } else if (field === 'rotation') {
+    var r = Number(value);
+    if (!isFinite(r)) return;
+    SHAPE.rotation = Math.round(Math.min(180, Math.max(-180, r)));
+    $('rgRotation').value = String(SHAPE.rotation);
+    syncRangeFill($('rgRotation'));
+    if (back) $('inRotation').value = String(SHAPE.rotation);
+  } else if (field === 'offsetX') {
+    var x = Number(value);
+    if (!isFinite(x)) return;
+    SHAPE.ox = Math.round(Math.min(400, Math.max(-400, x)));
+    $('rgOffsetX').value = String(SHAPE.ox);
+    syncRangeFill($('rgOffsetX'));
+    if (back) $('inOffsetX').value = String(SHAPE.ox);
+  } else if (field === 'offsetY') {
+    var y = Number(value);
+    if (!isFinite(y)) return;
+    SHAPE.oy = Math.round(Math.min(400, Math.max(-400, y)));
+    $('rgOffsetY').value = String(SHAPE.oy);
+    syncRangeFill($('rgOffsetY'));
+    if (back) $('inOffsetY').value = String(SHAPE.oy);
+  }
+}
+function bindShapeRange(id, field) {
+  var el = $(id);
+  if (!el) return;
+  el.addEventListener('input', function () {
+    applyShape(field, Number(el.value));
+    postShapeLive();
+  });
+  el.addEventListener('change', function () {
+    applyShape(field, Number(el.value));
+    postShape(true);
+  });
+}
+bindShapeRange('rgScale', 'scale');
+bindShapeRange('rgRotation', 'rotation');
+bindShapeRange('rgOffsetX', 'offsetX');
+bindShapeRange('rgOffsetY', 'offsetY');
+
+// 数字框：输入时（防抖）预览，`change`（失焦 / 回车）立刻落盘。
+function bindShapeBox(id, field) {
+  var el = $(id);
+  if (!el) return;
+  var timer = 0;
+  el.addEventListener('input', function () {
+    if (timer) clearTimeout(timer);
+    // 中间态（`""` / `"-"` / 末尾小数点）只等，不提交、不回写，让用户把数字打完。
+    if (isPartialNumber(el.value)) return;
+    applyShape(field, el.value, false);
+    timer = setTimeout(function () { timer = 0; postShapeLive(); }, 120);
+  });
+  el.addEventListener('change', function () {
+    if (timer) { clearTimeout(timer); timer = 0; }
+    // 中间态（例如清空后直接失焦）不要当 0 写进模型，恢复到当前生效值。
+    if (isPartialNumber(el.value)) { el.value = shapeText(field); return; }
+    applyShape(field, el.value);
+    postShape(true);
+  });
+  el.addEventListener('blur', function () {
+    if (isPartialNumber(el.value) || !isFinite(Number(el.value))) {
+      el.value = shapeText(field);
+    }
+  });
+}
+// 数字框该显示的干净文本（`change` / `blur` 落盘后用它格式化）。
+function shapeText(field) {
+  if (field === 'scale') return fmt(SHAPE.scale, 2);
+  if (field === 'rotation') return String(SHAPE.rotation);
+  if (field === 'offsetX') return String(SHAPE.ox);
+  return String(SHAPE.oy);
+}
+bindShapeBox('inScale', 'scale');
+bindShapeBox('inRotation', 'rotation');
+bindShapeBox('inOffsetX', 'offsetX');
+bindShapeBox('inOffsetY', 'offsetY');
+
+// ── 语音滑条：打字速度走 `set-config`（本插件配置），语速 / 音量走 `voice-set` ──
+function bindVoiceRange(id, patchOf, kind) {
+  var el = $(id);
+  if (!el) return;
+  el.addEventListener('input', function () { setRange(id, Number(el.value)); });
+  el.addEventListener('change', function () {
+    var v = Number(el.value);
+    setRange(id, v);
+    if (kind === 'config') consPost({ type: 'set-config', patch: patchOf(v) });
+    else consPost({ type: 'voice-set', patch: patchOf(v) });
+  });
+}
+bindVoiceRange('rgSpeechRate', function (v) { return { speechRate: v }; }, 'config');
+bindVoiceRange('rgVoiceSpeed', function (v) { return { speed: v }; }, 'voice');
+bindVoiceRange('rgVoiceVolume', function (v) { return { volume: v }; }, 'voice');
+$('consClose').addEventListener('click', function () { consPost({ type: 'close-console' }); });
+// 标题栏拖动 = 只拖控制台窗自己（v1 同语义：拖动期间不写桌宠位置）。
+(function () {
+  var bar = $('consTitle');
+  if (!bar) return;
+  var down = false;
+  bar.addEventListener('mousedown', function (ev) {
+    if (ev.button !== 0 || ev.target === $('consClose')) return;
+    down = true;
+  });
+  window.addEventListener('mousemove', function (ev) {
+    if (!down) return;
+    if (Math.abs(ev.movementX) + Math.abs(ev.movementY) < 1) return;
+    // CMD-055 Item 1：**先把 down 落回 false 再发消息**。宿主收到 `console-drag`
+    // 就 `ReleaseCapture` + `WM_NCLBUTTONDOWN(HTCAPTION)`，鼠标捕获被系统接管，
+    // 页面再也收不到 mouseup —— 之前 down 卡在 true，之后随便动鼠标都在拖窗口。
+    down = false;
+    consPost({ type: 'console-drag' });
+  });
+  window.addEventListener('mouseup', function () { down = false; });
+  window.addEventListener('blur', function () { down = false; });
+})();
+
+// ── 调试页 ──
+// 「置顶参数」卡片已按 CMD-055 Item 3 从调试页移除：参数置顶仍由配置里的
+// `debugPins`（双击参数名 / 宿主侧 lunac.params.json）维护，页面不再有这条入口。
+
+// ── 热键页：录制 ──
+var recording = null; // { row, hotkey }
+// 选中项 / 两步确认的临时态（CMD-035）：都是页面内状态，不落盘。
+var selectedHotkey = -1;
+var clearMemoryArmed = false;
+var MOD_ORDER = ['Ctrl', 'Shift', 'Alt'];
+function mainKeyOf(ev) {
+  var code = ev.code || '';
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+  if (/^Numpad[0-9]$/.test(code)) return code.slice(6);
+  if (/^F[0-9]{1,2}$/.test(code)) return code;
+  var map = {
+    Space: 'Space', Enter: 'Enter', Tab: 'Tab', Backspace: 'Backspace', Delete: 'Delete',
+    Insert: 'Insert', Home: 'Home', End: 'End', PageUp: 'PageUp', PageDown: 'PageDown',
+    ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right',
+    Minus: 'Minus', Equal: 'Equal', BracketLeft: 'BracketLeft', BracketRight: 'BracketRight',
+    Semicolon: 'Semicolon', Quote: 'Quote', Comma: 'Comma', Period: 'Period', Slash: 'Slash',
+    Backslash: 'Backslash', Backquote: 'Backquote'
+  };
+  return map[code] || '';
+}
+/// 把一次 keydown 折成 v1 的规范化按键串（`Ctrl+Shift+Numpad1`）。
+/// 纯函数，宿主侧有一份同样的实现（`pet::hotkey_from_event`），两边必须一致。
+function keysFromEvent(ev) {
+  var main = mainKeyOf(ev);
+  if (!main) return '';
+  var mods = [];
+  if (ev.ctrlKey) mods.push('Ctrl');
+  if (ev.shiftKey) mods.push('Shift');
+  if (ev.altKey) mods.push('Alt');
+  mods.sort(function (a, b) { return MOD_ORDER.indexOf(a) - MOD_ORDER.indexOf(b); });
+  return mods.concat([main]).join('+');
+}
+function renderHotkeys() {
+  var list = $('hotkeyList');
+  list.innerHTML = '';
+  if (!CONS.hotkeys.length) {
+    list.innerHTML = '<div class="cons-empty">还没有热键</div>';
+    return;
+  }
+  CONS.hotkeys.forEach(function (hk, index) {
+    var row = document.createElement('div');
+    row.className = 'cons-item' + (selectedHotkey === index ? ' sel' : '');
+    row.addEventListener('click', function () {
+      selectedHotkey = index;
+      renderHotkeys();
+      syncHotkeyEditor(hk);
+    });
+    var name = document.createElement('span');
+    name.className = 'grow';
+    name.textContent = hk.name || ('热键 ' + (index + 1));
+    // 动作类型（8 种）：下拉直接改这一条，改完即存（v1 的编辑手感）。
+    var kind = document.createElement('div');
+    kind.className = 'pet-select';
+    kind.setAttribute('data-value', hk.actionType || (hk.action && hk.action.type) || 'motion');
+    var kindBtn = document.createElement('button');
+    kindBtn.className = 'pet-select-btn';
+    kindBtn.type = 'button';
+    kindBtn.textContent = HOTKEY_ACTION_LABELS[kind.getAttribute('data-value')] ||
+      kind.getAttribute('data-value');
+    var kindMenu = document.createElement('div');
+    kindMenu.className = 'pet-select-menu';
+    HOTKEY_ACTION_KEYS.forEach(function (key) {
+      var opt = document.createElement('div');
+      opt.className = 'pet-select-opt' + (key === kind.getAttribute('data-value') ? ' sel' : '');
+      opt.textContent = HOTKEY_ACTION_LABELS[key];
+      opt.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        hk.actionType = key;
+        hk.action = hotkeyActionFor(key);
+        kind.classList.remove('open');
+        renderHotkeys();
+        saveHotkeys();
+      });
+      kindMenu.appendChild(opt);
+    });
+    kindBtn.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      var open = kind.classList.contains('open');
+      closePetSelects();
+      if (!open) {
+        kind.classList.add('open');
+        placePetSelect(kind);
+      }
+    });
+    kind.appendChild(kindBtn);
+    kind.appendChild(kindMenu);
+    var keys = document.createElement('button');
+    keys.className = 'cons-btn keys';
+    keys.type = 'button';
+    keys.setAttribute('data-hk-index', String(index));
+    keys.textContent = recording && recording.index === index ? '按下快捷键…' : (hk.keys || '未选用');
+    keys.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      // 录制：按钮进入「按下快捷键…」，下一次 keydown 填进去；Esc 取消。
+      recording = { index: index, row: row };
+      keys.textContent = '按下快捷键…';
+      row.classList.add('recording');
+    });
+    var toggle = document.createElement('label');
+    toggle.className = 'settings-toggle';
+    // CMD-060 Item 3：开关的点击**不能**冒泡到 row 的 click（那个会 renderHotkeys()，
+    // 把整个 list 重铺一遍 —— `change` 还没触发，行就被换掉了，开关永远点不动）。
+    // label 和内部 input 都挡：WebView 里 label 转发点击时两处都会走到。
+    toggle.addEventListener('click', function (ev) { ev.stopPropagation(); });
+    var cb = document.createElement('input');
+    cb.type = 'checkbox';
+    // 缺 `enabled` 一律显示为**关**（用户 2026-12-01）：导入进来的热键默认关闭，
+    // 开关只反映盘上那条的显式 `true`。
+    cb.checked = hk.enabled === true;
+    cb.addEventListener('click', function (ev) { ev.stopPropagation(); });
+    cb.addEventListener('change', function () {
+      hk.enabled = cb.checked;
+      // 用户 2026-12-01：开关只发**这一条**的补丁，不再整表回写。
+      //
+      // 以前这里是 `saveHotkeys()`（整表覆盖 + 宿主回推整表），任何一次旧快照
+      // 落盘都会把别条刚打开的开关抹掉 —— 表现就是「打开一个、另一个掉回去」。
+      // 宿主按 `id` / `keys` 找到盘上那条改 `enabled`，互不影响。
+      consPost({
+        type: 'hotkeys-set-enabled',
+        id: hk.id || '',
+        keys: hk.keys || '',
+        name: hk.name || '',
+        enabled: cb.checked,
+        action: hk.action || null
+      });
+    });
+    var track = document.createElement('span');
+    track.className = 'track';
+    var thumb = document.createElement('span');
+    thumb.className = 'thumb';
+    toggle.appendChild(cb);
+    toggle.appendChild(track);
+    toggle.appendChild(thumb);
+    var del = document.createElement('button');
+    del.className = 'cons-btn danger';
+    del.type = 'button';
+    del.textContent = '删除';
+    del.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      CONS.hotkeys.splice(index, 1);
+      recording = null;
+      if (selectedHotkey >= CONS.hotkeys.length) selectedHotkey = CONS.hotkeys.length - 1;
+      renderHotkeys();
+      saveHotkeys();
+    });
+    row.appendChild(name);
+    row.appendChild(kind);
+    row.appendChild(keys);
+    row.appendChild(toggle);
+    row.appendChild(del);
+    list.appendChild(row);
+  });
+}
+
+/// 换动作类型时给一条**合法**的 `action`（参数是对象，页面不能留半截）。
+function hotkeyActionFor(kind) {
+  if (kind === 'toggleThrough') return { type: 'toggleThrough' };
+  if (kind === 'console') return { type: 'console' };
+  if (kind === 'chat') return { type: 'chat', text: '' };
+  if (kind === 'quit') return { type: 'quit' };
+  if (kind === 'chain') return { type: 'chain', index: 0, loop: false };
+  if (kind === 'expression') return { type: 'expression', name: '' };
+  if (kind === 'param') return { type: 'param', id: '', value: 0 };
+  return { type: 'motion', group: 'Lunac', index: 0, loop: false };
+}
+
+/// 选中一条热键后，把它的类型 / 目标同步到「新增」那一排编辑器上。
+function syncHotkeyEditor(hk) {
+  var kind = hk.actionType || (hk.action && hk.action.type) || 'motion';
+  selSet($('selHotkeyAction'), kind, HOTKEY_ACTION_LABELS[kind] || kind);
+  renderHotkeyTargets(kind, hk);
+  $('inHotkeyName').value = hk.name || '';
+}
+
+/// 「目标」下拉随动作类型变：动作 / 表情 / 参数 / 动作链各有自己的取值空间。
+function renderHotkeyTargets(kind, entry) {
+  var sel = $('selHotkeyTarget');
+  if (!sel) return;
+  var items = [];
+  var current = '';
+  if (kind === 'motion') {
+    (CONS.motions || []).forEach(function (m, index) {
+      items.push({ value: String(index), label: '#' + index + ' ' + m.name });
+    });
+    var idx = entry && entry.action && entry.action.index;
+    current = idx === undefined || idx === null ? '' : String(idx);
+  } else if (kind === 'expression') {
+    var exprs = (CONS.coreIds && CONS.coreIds.expressions) || [];
+    var seen = {};
+    exprs.forEach(function (e) {
+      var v = typeof e === 'string' ? e : (e && (e.name || e.id)) || '';
+      if (!v || seen[v]) return;
+      seen[v] = true;
+      items.push({ value: v, label: v });
+    });
+    // CMD-060 Item 1：模型目录里**独立**的 `*.exp3.json`（`extraExpressions`）
+    // 模型自己没登记，也要能在这里选中。
+    (((CONS.config && CONS.config.extraExpressions) || [])).forEach(function (e) {
+      var v = (typeof e === 'string' ? e : (e && e.name) || '') || '';
+      if (!v || seen[v]) return;
+      seen[v] = true;
+      items.push({ value: v, label: v });
+    });
+    if (entry && entry.action && entry.action.name) current = entry.action.name;
+  } else if (kind === 'param') {
+    var params = (CONS.coreIds && CONS.coreIds.parameters) || [];
+    params.forEach(function (p) {
+      if (!p || !p.id) return;
+      items.push({ value: p.id, label: p.id });
+    });
+    if (entry && entry.action && entry.action.id) current = entry.action.id;
+  } else if (kind === 'chain') {
+    (CONS.chains || []).forEach(function (c, index) {
+      items.push({ value: String(index), label: c.name || ('链 ' + (index + 1)) });
+    });
+    var cidx = entry && entry.action && entry.action.index;
+    current = cidx === undefined || cidx === null ? '' : String(cidx);
+  } else {
+    items.push({ value: '', label: '（这一类不需要目标）' });
+  }
+  if (!items.length) items.push({ value: '', label: '（没有可选项）' });
+  var hit = items.filter(function (it) { return String(it.value) === String(current); })[0];
+  selSet(sel, hit ? hit.value : '', hit ? hit.label : (items[0] && items[0].label) || '（无）');
+  // CMD-055 Item 4：**选中目标必须回写**到当前那条热键上并落盘。
+  // 旧代码这里是空回调 `function () {}` —— 用户选了动作 / 表情 / 参数，
+  // 界面看着选了，实际那条热键的 `action` 一点没变，按下去还是原样。
+  selOptions(sel, items, function (value) {
+    // 编辑器那一排的即时值（新增热键时 `selectedHotkeyAction` 会读它）。
+    selSet(sel, value, (items.filter(function (it) {
+      return String(it.value) === String(value);
+    })[0] || {}).label || '（无）');
+    // 没有选中行 ⇒ 只是给「新增」挑目标，不动任何已存的热键。
+    if (selectedHotkey < 0 || !CONS.hotkeys[selectedHotkey]) return;
+    var hk = CONS.hotkeys[selectedHotkey];
+    var kind = $('selHotkeyAction').getAttribute('data-value') || 'motion';
+    var action = (hk.action && typeof hk.action === 'object') ? hk.action : hotkeyActionFor(kind);
+    action.type = kind;
+    if (kind === 'motion' || kind === 'chain') {
+      action.index = Number(value) || 0;
+    } else if (kind === 'expression') {
+      action.name = String(value || '');
+    } else if (kind === 'param') {
+      action.id = String(value || '');
+      if (action.value == null) action.value = 0;
+    }
+    hk.action = action;
+    hk.actionType = kind;
+    CONS.hotkeys[selectedHotkey] = hk;
+    renderHotkeys();
+    saveHotkeys();
+    setHint('hotkeyHint', '目标已改为 ' + (((items.filter(function (it) {
+      return String(it.value) === String(value);
+    })[0]) || {}).label || value || '（无）'));
+  });
+}
+// 编辑器里的「新增」按选中的类型 / 目标建一条。
+function selectedHotkeyAction() {
+  var kind = $('selHotkeyAction').getAttribute('data-value') || 'motion';
+  var target = $('selHotkeyTarget').getAttribute('data-value') || '';
+  var action = hotkeyActionFor(kind);
+  if (kind === 'motion' && target !== '') action.index = Number(target) || 0;
+  if (kind === 'chain' && target !== '') action.index = Number(target) || 0;
+  if (kind === 'expression' && target) action.name = target;
+  if (kind === 'param' && target) action.id = target;
+  return action;
+}
+function saveHotkeys() {
+  consPost({ type: 'hotkeys-save', hotkeys: CONS.hotkeys });
+}
+// 用户 2026-12-01：一次把开关全关掉。修复前导入的模型会在盘上留下一排亮着的开关
+// （那时候导入照搬 VTS 的 `IsActive`），一条条去关太难受。
+(function () {
+  var btn = $('btnHotkeysAllOff');
+  if (!btn) return;
+  btn.addEventListener('click', function () {
+    if (!CONS.hotkeys.length) { setHint('hotkeyHint', '还没有热键'); return; }
+    consPost({ type: 'hotkeys-set-all', enabled: false });
+  });
+})();
+document.addEventListener('keydown', function (ev) {
+  if (!IS_CONSOLE) return;
+  // CMD-076 Item 2：Esc 把**当前**热键的按键清空（显示「未选用」），立刻落盘，
+  // 宿主收到 `hotkeys-save` 后会投 `WM_PET_RELOAD_HOTKEYS` 注销旧的系统热键。
+  // 特别注意：这条路径**不许关控制台**（Esc 在别处是关闭，热键页里不是）。
+  if (recording) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (ev.key === 'Escape') {
+      if (recording.modal) {
+        MODAL_HOTKEY.keys = '';
+        recording = { modal: true };
+        var recBtn = $('btnHotkeyRecord');
+        if (recBtn) recBtn.textContent = '未选用';
+        setHint('hotkeyModalHint', '已清除按键（未选用）；点「添加」仍会创建一条无按键热键。');
+        return;
+      }
+      clearHotkeyKeys(recording.index, '已清除这条热键的按键（未选用），旧热键已注销');
+      return;
+    }
+    // 只按修饰键时先等着（用户还没按主键）。
+    if (ev.key === 'Control' || ev.key === 'Shift' || ev.key === 'Alt' || ev.key === 'Meta') return;
+    var keys = keysFromEvent(ev);
+    if (!keys) return;
+    // CMD-060 Item 3：录到就**立刻落盘**（旧代码只改内存，关掉控制台就丢）。
+    if (recording.modal) {
+      MODAL_HOTKEY.keys = keys;
+      recording = { modal: true };
+      $('btnHotkeyRecord').textContent = keys;
+      setHint('hotkeyModalHint', '快捷键：' + keys + '（点「添加」才会生效）');
+      return;
+    }
+    if (!CONS.hotkeys[recording.index]) { recording = null; return; }
+    CONS.hotkeys[recording.index].keys = keys;
+    recording = null;
+    renderHotkeys();
+    saveHotkeys();
+    return;
+  }
+  if (ev.key !== 'Escape') return;
+  // 没在录制时：焦点落在某条「按键」按钮上，或列表里选中了某条 —— Esc 同样清空它。
+  var page = document.querySelector('.cons-page[data-page="hotkeys"]');
+  if (!page || !page.classList.contains('on')) return;
+  var active = document.activeElement;
+  var tag = active && active.tagName ? String(active.tagName).toLowerCase() : '';
+  if (active && (tag === 'input' || tag === 'textarea' || active.isContentEditable)) return;
+  var index = -1;
+  if (active && active.getAttribute) {
+    var attr = active.getAttribute('data-hk-index');
+    if (attr !== null && attr !== '') index = Number(attr);
+  }
+  if (index < 0) index = selectedHotkey;
+  if (index < 0 || !CONS.hotkeys[index] || !CONS.hotkeys[index].keys) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  clearHotkeyKeys(index, '已清除按键（未选用），旧热键已注销');
+});
+
+/// 清空第 `index` 条热键的按键并落盘。宿主 `hotkeys-save` 写完会重注册，
+/// 旧组合因此被 `WM_PET_RELOAD_HOTKEYS` 注销 —— 不需要、也不许关控制台。
+function clearHotkeyKeys(index, note) {
+  if (index < 0 || !CONS.hotkeys[index]) { recording = null; return; }
+  CONS.hotkeys[index].keys = '';
+  recording = null;
+  renderHotkeys();
+  saveHotkeys();
+  setHint('hotkeyHint', note || '已清除按键（未选用）');
+}
+// ── 新增热键弹层（CMD-060 Item 5）：对话框里挑类型 / 目标，添加后立刻落盘 ──
+var MODAL_HOTKEY = { keys: '' };
+
+function openHotkeyModal() {
+  MODAL_HOTKEY = { keys: '' };
+  recording = null;
+  var name = $('inHotkeyName');
+  if (name) name.value = '';
+  var record = $('btnHotkeyRecord');
+  if (record) record.textContent = '（可选）点一下再按键';
+  selSet($('selHotkeyAction'), 'motion', HOTKEY_ACTION_LABELS.motion || '动作');
+  selectedHotkey = -1;
+  renderHotkeyTargets('motion', null);
+  setHint('hotkeyModalHint', '快捷键留空也行：之后在列表里点一下补录。');
+  var box = $('hotkeyModal');
+  if (box) box.classList.add('on');
+}
+
+function closeHotkeyModal() {
+  if (recording && recording.modal) recording = null;
+  var box = $('hotkeyModal');
+  if (box) box.classList.remove('on');
+}
+
+var btnOpenModal = $('btnOpenHotkeyModal');
+if (btnOpenModal) btnOpenModal.addEventListener('click', openHotkeyModal);
+var btnModalClose = $('hkModalClose');
+if (btnModalClose) btnModalClose.addEventListener('click', closeHotkeyModal);
+var btnModalCancel = $('btnHotkeyModalCancel');
+if (btnModalCancel) btnModalCancel.addEventListener('click', closeHotkeyModal);
+var btnRecord = $('btnHotkeyRecord');
+if (btnRecord) {
+  btnRecord.addEventListener('click', function () {
+    recording = { modal: true };
+    btnRecord.textContent = '按下快捷键…';
+  });
+}
+var btnModalAdd = $('btnHotkeyModalAdd');
+if (btnModalAdd) {
+  btnModalAdd.addEventListener('click', function () {
+    var nameEl = $('inHotkeyName');
+    var name = nameEl ? nameEl.value.trim() : '';
+    var kind = $('selHotkeyAction').getAttribute('data-value') || 'motion';
+    CONS.hotkeys.push({
+      id: 'hk' + Date.now().toString(36) + CONS.hotkeys.length,
+      name: name || ('热键 ' + (CONS.hotkeys.length + 1)),
+      keys: MODAL_HOTKEY.keys || '',
+      actionType: kind,
+      action: selectedHotkeyAction(),
+      // 新建的条目也默认关（与导入同口径）：开关由用户在列表里自己打开。
+      enabled: false
+    });
+    closeHotkeyModal();
+    selectedHotkey = CONS.hotkeys.length - 1;
+    renderHotkeys();
+    saveHotkeys();
+    setHint('hotkeyHint', '已加一条热键（列表里点快捷键可以补录 / 改）。');
+  });
+}
+
+// ── 动作页 ──
+var selectedMotion = -1;
+var selectedChain = -1;
+// CMD-061：行内图标的 SVG（深石墨风格，零 emoji，统一 13×13 描边）。
+var ICON_PLAY = '<svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" ' +
+  'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2.5 L11 7 L4 11.5 Z"/></svg>';
+var ICON_STOP = '<svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" ' +
+  'stroke-linecap="round" aria-hidden="true"><path d="M4 4 L10 10 M10 4 L4 10"/></svg>';
+var ICON_LOOP = '<svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" ' +
+  'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<path d="M2.5 6 L2.5 4.6 A2 2 0 0 1 4.5 2.6 L10 2.6"/><path d="M8.4 1 L10 2.6 L8.4 4.2"/>' +
+  '<path d="M11.5 8 L11.5 9.4 A2 2 0 0 1 9.5 11.4 L4 11.4"/><path d="M5.6 13 L4 11.4 L5.6 9.8"/>' +
+  '</svg>';
+var ICON_EDIT = '<svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" ' +
+  'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<path d="M9.2 2.4 L11.6 4.8 L5.2 11.2 L2.4 11.6 L2.8 8.8 Z"/><path d="M8.2 3.4 L10.6 5.8"/></svg>';
+var ICON_UP = '<svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" ' +
+  'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 11 L7 3"/><path d="M3.6 6.4 L7 3 L10.4 6.4"/></svg>';
+var ICON_DOWN = '<svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" ' +
+  'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 3 L7 11"/><path d="M3.6 7.6 L7 11 L10.4 7.6"/></svg>';
+var ICON_COPY = '<svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" ' +
+  'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<path d="M5 5 L11.5 5 L11.5 11.5 L5 11.5 Z"/><path d="M9 5 L9 2.5 L2.5 2.5 L2.5 9 L5 9"/></svg>';
+
+/// 造一个行内图标按钮（`label` 只作为 title / aria-label，不显示文字）。
+function iconBtn(icon, label, extraClass) {
+  var btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'icon-btn' + (extraClass ? ' ' + extraClass : '');
+  btn.innerHTML = icon;
+  btn.title = label;
+  btn.setAttribute('aria-label', label);
+  return btn;
+}
+
+/// 「这个动作现在是不是在循环」——「循环常驻」与「本动作参数链的 loop」是两个开关，
+/// 页面上只留一个语义：**任一为真即视为循环**（常驻是 CMD-035 的偏好，链是 CMD-061 的）。
+function motionLoopOn(name) {
+  if ((CONS.idleMotions || []).indexOf(name) >= 0) return true;
+  var entry = (CONS.motionChains && CONS.motionChains.motions && CONS.motionChains.motions[name]) || null;
+  return !!(entry && entry.loop);
+}
+
+/// 写动作的循环状态：两个开关一起写（想彻底关掉循环就得两处都关）。
+function setMotionLoop(name, on) {
+  var idle = (CONS.idleMotions || []).slice();
+  var at = idle.indexOf(name);
+  if (on && at < 0) idle.push(name);
+  if (!on && at >= 0) idle.splice(at, 1);
+  CONS.idleMotions = idle;
+  consPost({ type: 'idle-motion', name: name, on: on });
+  var chains = CONS.motionChains || { motions: {} };
+  chains.motions = chains.motions || {};
+  chains.motions[name] = chains.motions[name] || { loop: false, steps: [] };
+  chains.motions[name].loop = on;
+  consPost({ type: 'motion-chains-save', motionChains: chains });
+}
+
+function renderMotions() {
+  var list = $('motionList');
+  list.innerHTML = '';
+  if (!CONS.motions.length) {
+    list.innerHTML = '<div class="cons-empty">这个模型没有动作文件</div>';
+    return;
+  }
+  CONS.motions.forEach(function (m, index) {
+    var row = document.createElement('div');
+    row.className = 'cons-item' + (selectedMotion === index ? ' sel' : '');
+    row.style.cursor = 'pointer';
+    var label = document.createElement('span');
+    label.className = 'grow';
+    label.textContent = m.name + '  #' + index;
+    row.title = m.path || '';
+    // CMD-061 Item 2：行内只剩「播放 / 循环 / 编辑」三个图标。
+    var actions = document.createElement('div');
+    actions.className = 'row-actions';
+    var looped = motionLoopOn(m.name);
+    var playing = (CONS.playingMotion || '') === m.name;
+    var play = iconBtn(playing ? ICON_STOP : ICON_PLAY, playing ? '停止' : '播放', '');
+    var loop = iconBtn(ICON_LOOP, looped ? '循环：开（点一下关掉）' : '循环：关（点一下打开）',
+      looped ? 'on' : '');
+    var edit = iconBtn(ICON_EDIT, '编辑参数链');
+    play.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      if (playing) {
+        CONS.playingMotion = '';
+        consPost({ type: 'motions-stop' });
+        renderMotions();
+        return;
+      }
+      selectedMotion = index;
+      CONS.playingMotion = m.name;
+      playMotionEntry(m, looped);
+      renderMotions();
+    });
+    loop.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      setMotionLoop(m.name, !looped);
+      renderMotions();
+      setHint('motionHint', looped ? ('「' + m.name + '」循环已关') : ('「' + m.name + '」循环已开'));
+    });
+    edit.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      selectedMotion = index;
+      openMotionEdit(index);
+    });
+    actions.appendChild(play);
+    actions.appendChild(loop);
+    actions.appendChild(edit);
+    row.appendChild(label);
+    row.appendChild(actions);
+    row.addEventListener('click', function () {
+      selectedMotion = index;
+      renderMotions();
+    });
+    row.addEventListener('dblclick', function () {
+      selectedMotion = index;
+      playMotionEntry(m, looped);
+    });
+    list.appendChild(row);
+  });
+}
+/// 播一条动作：有存好的参数链就走链，否则按普通 motion3 播。
+///
+/// `loop` 由调用方给（页面用行的「循环」状态，动作链用链自己的 `loop`），
+/// 两边都不再读一个全局勾选框（CMD-061 Item 2 把那些控件删掉了）。
+// 用 function 声明（不是 `var f = function`）：上面的消息监听器在脚本解析早期就会
+// 注册，函数声明会被提升，避免「消息先到、函数还没赋值」的 TDZ 报错。
+function playMotionEntry(motion, loop) {
+  if (!motion) return;
+  var index = CONS.motions.indexOf(motion);
+  var chain = motionChainOf(motion.name);
+  if (chain && (chain.steps || []).length) {
+    playMotionChain(motion, chain, !!loop, ++chainToken);
+    return;
+  }
+  if (index < 0) return;
+  consPost({
+    type: 'motions-play',
+    index: index,
+    // 引擎侧的常驻循环由 `idleMotions` 清单驱动；这里只表达「这一次要循环」。
+    loop: !!loop,
+    durationMs: 2600
+  });
+}
+
+/// 动作名 → 它的参数链条目（`lunac.motion-chains.json` 的 `motions[名字]`）。
+function motionChainOf(name) {
+  var table = (CONS.motionChains && CONS.motionChains.motions) || null;
+  if (!table) return null;
+  return table[name] || null;
+}
+
+// ── 动作参数链播放（CMD-061 Item 4）──
+// 一条「参数链」= 若干步：`kind:"param"`（把某个参数按缓动滑到目标值 / 结束后复位）与
+// `kind:"expression"`（切表情，持续 0 = 保持）。**显示窗**才是唯一有引擎实例的地方，
+// 所以插值在这里跑（控制台没有 handle）。
+//
+// 与 `playChain`（多动作串联）分工：这里先按参数链播完**当前动作**，再把剩下的交给
+// `playChain`，于是两种链可以同一条队列里接力。
+var motionRaf = 0;
+
+function easingAt(kind, t) {
+  var p = Math.min(1, Math.max(0, Number(t) || 0));
+  if (kind === 'linear') return p;
+  if (kind === 'bounce') {
+    // 终点收得住的弹一下：三次方回弹，p=1 时恰好等于 1。
+    var b = 1 - Math.pow(1 - p, 3);
+    return b - Math.sin(p * Math.PI) * 0.12 * (1 - p);
+  }
+  // smooth（默认）：平滑起步收尾。
+  return p * p * (3 - 2 * p);
+}
+
+/// 停下来：取消 rAF、清掉步骤队列、停引擎动作。
+function stopMotionChain() {
+  chainToken += 1;
+  chainWait = null;
+  if (motionRaf) { cancelAnimationFrame(motionRaf); motionRaf = 0; }
+  // CMD-062 Item 3：引擎**没有** `stopAllMotions`（之前的调用被 try 吃掉，
+  // 于是「停止」永远没反应）。真实存在的是 `stopChain`。
+  try { if (handle && typeof handle.stopChain === 'function') handle.stopChain(); } catch (e) {}
+}
+
+/// 平滑把参数推到 `target`，持续 `ms` 毫秒，然后 `done`。
+function tweenParam(paramId, target, ms, easing, done) {
+  var from = Number(
+    (CONS.liveParams && CONS.liveParams[paramId] != null)
+      ? CONS.liveParams[paramId]
+      : target
+  );
+  if (!isFinite(from)) from = 0;
+  var span = Math.max(0, Number(ms) || 0);
+  if (!span) {
+    try { if (handle) handle.setParameter(paramId, target); } catch (e) {}
+    done();
+    return;
+  }
+  var t0 = 0;
+  function frame(now) {
+    if (!t0) t0 = now;
+    var p = Math.min(1, (now - t0) / span);
+    var v = from + (target - from) * easingAt(easing, p);
+    try { if (handle) handle.setParameter(paramId, v); } catch (e) {}
+    if (p < 1) { motionRaf = requestAnimationFrame(frame); return; }
+    motionRaf = 0;
+    done();
+  }
+  motionRaf = requestAnimationFrame(frame);
+}
+
+/// 播「当前动作」的参数链；`onDone` 里接后续（动作链的下一步）。
+function playMotionChain(motion, chain, loop, token, onDone) {
+  if (!chain || !Array.isArray(chain.steps) || !chain.steps.length) {
+    if (onDone) onDone();
+    return;
+  }
+  var steps = chain.steps;
+  var at = 0;
+  function step() {
+    if (token !== chainToken) return;
+    if (at >= steps.length) {
+      if (loop) { at = 0; } else {
+        if (onDone) { onDone(); return; }
+        return;
+      }
+    }
+    var s = steps[at] || {};
+    at += 1;
+    var delay = Math.max(0, Number(s.delayMs) || 0);
+    var after = function () {
+      if (token !== chainToken) return;
+      if (delay) setTimeout(function () { if (token === chainToken) step(); }, delay);
+      else step();
+    };
+    if (s.kind === 'expression') {
+      var name = String(s.name || '');
+      try {
+        // 没实例（控制台不挂 Live2D）就当空操作；链仍然按时往下走。
+        if (handle) {
+          if (s.enabled === false) handle.resetExpressions();
+          else if (name) handle.setExpression(name);
+        }
+      } catch (e) {}
+      var hold = Math.max(0, Number(s.durationMs) || 0);
+      if (hold) {
+        setTimeout(function () {
+          if (token !== chainToken) return;
+          try { if (handle) handle.resetExpressions(); } catch (e) {}
+          after();
+        }, hold);
+      } else {
+        after();
+      }
+      return;
+    }
+    // 参数步：先摆到「起点」再滑？不 —— 起点就是当前值，直接滑到 targetValue。
+    var id = String(s.paramId || '');
+    var target = Number(s.targetValue);
+    if (!isFinite(target)) target = 0;
+    if (!id) { after(); return; }
+    var before = CONS.liveParams ? CONS.liveParams[id] : null;
+    tweenParam(id, target, Number(s.durationMs) || 0, String(s.easing || 'smooth'), function () {
+      if (token !== chainToken) return;
+      if (CONS.liveParams) CONS.liveParams[id] = target;
+      if (s.resetAfter && before != null) {
+        var back = Number(before);
+        if (isFinite(back)) {
+          tweenParam(id, back, Math.max(120, Number(s.durationMs) || 0), 'smooth', after);
+          return;
+        }
+      }
+      after();
+    });
+  }
+  step();
+}
+
+/// 动作播放进度条（引擎按 ~12Hz 报 `{index, elapsedMs, totalMs}`，null = 播完了）。
+function renderMotionProgress(progress) {
+  var bar = $('motionProgress');
+  if (!bar) return;
+  var inner = bar.querySelector('span');
+  if (!progress || !(Number(progress.totalMs) > 0)) {
+    bar.classList.remove('on');
+    if (inner) inner.style.width = '0';
+    return;
+  }
+  bar.classList.add('on');
+  var pct = Math.max(0, Math.min(1, Number(progress.elapsedMs) / Number(progress.totalMs)));
+  if (inner) inner.style.width = Math.round(pct * 100) + '%';
+}
+/// 主动反应页回填（CMD-062 Item 1：只剩一个开关，历史数值字段不再有控件）。
+function renderProactive(cfg) {
+  var p = cfg || {};
+  var ck = $('ckProactive');
+  if (ck) ck.checked = !!p.enabled;
+}
+// 参数置顶列表卡片已从调试页移除（CMD-055 Item 3）：`CONS.params` 仍保留成最新值
+// （导入 / 置顶回执都会刷新它），只是不再有独立列表 UI。
+// 停止动作 / 停止链：工具栏上不再有按钮，改走行内的播放图标（再点一次 = 停），
+// 以及各编辑器的「停止」。
+function renderChains() {
+  var list = $('chainList');
+  list.innerHTML = '';
+  if (!CONS.chains.length) {
+    list.innerHTML = '<div class="cons-empty">还没有动作链</div>';
+    return;
+  }
+  CONS.chains.forEach(function (c, index) {
+    var row = document.createElement('div');
+    row.className = 'cons-item' + (selectedChain === index ? ' sel' : '');
+    row.style.cursor = 'pointer';
+    var label = document.createElement('span');
+    label.className = 'grow';
+    label.textContent = (c.name || ('链 ' + (index + 1))) + '  ' + ((c.steps || []).length + ' 步');
+    // CMD-061 Item 2：动作链行与动作行**同一套**三个图标（播放 / 循环 / 编辑）。
+    var actions = document.createElement('div');
+    actions.className = 'row-actions';
+    var loopOn = !!c.loop;
+    var playBtn = iconBtn(ICON_PLAY, '播放这条链');
+    var loopBtn = iconBtn(ICON_LOOP, loopOn ? '循环：开（点一下关掉）' : '循环：关（点一下打开）',
+      loopOn ? 'on' : '');
+    var editBtn = iconBtn(ICON_EDIT, '编辑动作链');
+    playBtn.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      selectedChain = index;
+      consPost({ type: 'chains-play', index: index, loop: loopOn });
+    });
+    loopBtn.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      c.loop = !loopOn;
+      // 循环状态改了就落盘（与「常驻循环」同一条纪律：不点保存也不丢）。
+      saveChains();
+      renderChains();
+      setHint('chainHint', c.loop ? ('「' + (c.name || '链') + '」会循环') : '循环已关');
+    });
+    editBtn.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      selectedChain = index;
+      openChainEdit(index);
+    });
+    actions.appendChild(playBtn);
+    actions.appendChild(loopBtn);
+    actions.appendChild(editBtn);
+    row.appendChild(label);
+    row.appendChild(actions);
+    row.addEventListener('click', function () {
+      selectedChain = index;
+      renderChains();
+    });
+    list.appendChild(row);
+  });
+}
+
+// ── 主动反应页（CMD-062 Item 1）：唯一开关，改了立刻落盘 ──
+$('ckProactive').addEventListener('change', function () {
+  consPost({ type: 'proactive-set', patch: { enabled: $('ckProactive').checked } });
+});
+
+// ── 语音页 ──
+$('ckVoice').addEventListener('change', function () {
+  consPost({ type: 'voice-set', patch: { enabled: $('ckVoice').checked } });
+});
+$('btnVoiceTest').addEventListener('click', function () {
+  consPost({ type: 'voice-speak', text: '你好，我是你的桌宠。' });
+});
+
+// ── 人格页 ──
+function personaCountText() {
+  var area = $('tAreaPersona');
+  if (!area) return;
+  var max = Number(CONS.personaMaxChars) || 8000;
+  $('personaHint').textContent = String(area.value || '').length + ' / ' + max;
+}
+
+function ensurePersonaSelect() {
+  var sel = $('selPetPersona');
+  if (sel) return sel;
+  var host = $('petPersonaPicker');
+  if (!host) return null;
+  sel = document.createElement('select');
+  sel.className = 'cons-in';
+  sel.id = 'selPetPersona';
+  sel.title = '选择要编辑的桌宠人格预设';
+  host.appendChild(sel);
+  return sel;
+}
+
+function renderPersonaPresets(m) {
+  var sel = ensurePersonaSelect();
+  if (!sel) return;
+  var list = Array.isArray(m.presets) ? m.presets : (CONS.personaPresets || []);
+  if (Array.isArray(m.presets)) CONS.personaPresets = m.presets;
+  var active = (m.activePetId == null ? CONS.activePetPersonaId : String(m.activePetId)) || '';
+  if (m.activePetId != null) CONS.activePetPersonaId = String(m.activePetId);
+  sel.innerHTML = '';
+  if (!list.length) {
+    var empty = document.createElement('option');
+    empty.value = '';
+    empty.textContent = '（还没有桌宠人格预设）';
+    sel.appendChild(empty);
+    sel.disabled = true;
+    return;
+  }
+  sel.disabled = false;
+  list.forEach(function (item) {
+    if (!item || item.id == null || item.id === '') return;
+    var option = document.createElement('option');
+    option.value = String(item.id);
+    option.textContent = item.name ? String(item.name) : String(item.id);
+    if (String(item.id) === active) option.selected = true;
+    sel.appendChild(option);
+  });
+  // 激活项不在可选项里（人格被删 / 数据未同步）：回落到第一项，别让下拉空着。
+  if (active && sel.value !== active) sel.selectedIndex = 0;
+}
+
+$('btnSavePersona').addEventListener('click', function () {
+  consPost({ type: 'persona-save', text: $('tAreaPersona').value });
+});
+var personaSelect = ensurePersonaSelect();
+if (personaSelect) {
+  personaSelect.addEventListener('change', function () {
+    var id = personaSelect.value;
+    if (!id) return;
+    consPost({ type: 'persona-activate', id: id });
+  });
+}
+$('tAreaPersona').addEventListener('input', personaCountText);
+$('btnRefreshMemory').addEventListener('click', function () { consPost({ type: 'memory-load' }); });
+$('btnClearMemory').addEventListener('click', function () {
+  // 两步确认（CMD-035 Item 4）：清空事实记忆不可撤销，第一次点击只换成确认态。
+  if (clearMemoryArmed) {
+    clearMemoryArmed = false;
+    var btn = $('btnClearMemory');
+    btn.textContent = '清空事实记忆';
+    btn.classList.remove('armed');
+    $('clearMemoryHint').textContent = '';
+    consPost({ type: 'memory-clear', kind: 'memory' });
+    return;
+  }
+  clearMemoryArmed = true;
+  var btn = $('btnClearMemory');
+  btn.textContent = '确认清空？';
+  btn.classList.add('armed');
+  $('clearMemoryHint').textContent = '再点一次就清空，10 秒内不点自动取消。';
+  setTimeout(function () {
+    if (!clearMemoryArmed) return;
+    clearMemoryArmed = false;
+    btn.textContent = '清空事实记忆';
+    btn.classList.remove('armed');
+    $('clearMemoryHint').textContent = '';
+  }, 10000);
+});
+
+// ── 热键页：8 种动作类型 / VTube 导入 / 试一下 / 恢复默认（CMD-035 Item 3）──
+var HOTKEY_ACTION_LABELS = {
+  motion: '动作', expression: '表情', param: '参数', chain: '动作链',
+  toggleThrough: '切换穿透', console: '打开控制台', chat: '说一句话', quit: '退出桌宠'
+};
+var HOTKEY_ACTION_KEYS = Object.keys(HOTKEY_ACTION_LABELS);
+fillPetSelect('selHotkeyAction', HOTKEY_ACTION_KEYS, function (key) {
+  return HOTKEY_ACTION_LABELS[key] || key;
+}, function (key) {
+  // 换类型就重置目标下拉的内容（每类目标的取值空间不一样）。
+  renderHotkeyTargets(key);
+});
+// CMD-060 Item 2：「从 VTube Studio 导入」/「试一下选中的」/「恢复默认」三个按钮已删除。
+// VTS 热键表现在由导入模型文件夹时自动带进来（见 pet.rs 的 `import_model_folder`）。
+// CMD-061：弹层开关与「循环」状态（新建动作 / 参数链 / 动作链 / 参数别名）。
+function openModal(id) { var el = $(id); if (el) el.classList.add('on'); }
+function closeModal(id) { var el = $(id); if (el) el.classList.remove('on'); }
+$('btnOpenMotionCreate').addEventListener('click', function () {
+  $('inNewMotion').value = '';
+  $('inMotionSec').value = '2';
+  $('inMotionVal').value = '0';
+  openModal('motionCreateModal');
+  $('inNewMotion').focus();
+});
+$('hmMotionCreateClose').addEventListener('click', function () { closeModal('motionCreateModal'); });
+$('btnMotionCreateCancel').addEventListener('click', function () { closeModal('motionCreateModal'); });
+$('btnMotionCreateConfirm').addEventListener('click', function () {
+  var name = $('inNewMotion').value.trim();
+  if (!name) { $('motionHint').textContent = '先给新动作起个名字'; return; }
+  if (!/\.motion3\.json$/.test(name)) name += '.motion3.json';
+  var ids = [];
+  // 参数 id 取「调试」页从引擎读到的那份参数表（没有就只建一个壳）。
+  ((CONS.coreIds && CONS.coreIds.parameters) || []).forEach(function (param) {
+    if (param && param.id) ids.push(param.id);
+  });
+  consPost({
+    type: 'motions-create',
+    name: name,
+    ids: ids.slice(0, 64),
+    duration: Number($('inMotionSec').value) || 2,
+    value: Number($('inMotionVal').value) || 0,
+    // CMD-061 Item 1：物理参数**恒定包含**（页面上已经没有那个开关了）。
+    includePhysics: true
+  });
+  closeModal('motionCreateModal');
+  $('motionHint').textContent = '正在生成 ' + name + '…';
+});
+// ── 动作参数链编辑器（CMD-061 Item 4）──
+// 草稿态：打开时把当前链**深拷贝**到 `MOTION_DRAFT`，保存才写回 `CONS.motionChains`；
+// 「取消」直接丢掉草稿。「试播」走与显示窗同一套插值，所以预览所见即所得。
+var MOTION_DRAFT = null;
+var MOTION_DRAFT_AT = -1;
+
+function openMotionEdit(index) {
+  var motion = CONS.motions[index];
+  if (!motion) return;
+  MOTION_DRAFT_AT = index;
+  var saved = motionChainOf(motion.name) || { loop: false, steps: [] };
+  MOTION_DRAFT = {
+    loop: !!saved.loop || (CONS.idleMotions || []).indexOf(motion.name) >= 0,
+    steps: JSON.parse(JSON.stringify(saved.steps || []))
+  };
+  $('hmMotionEditTitle').textContent = '参数链编辑器 — ' + motion.name;
+  $('inMotionRename').value = motion.name;
+  $('ckMotionEditLoop').checked = !!MOTION_DRAFT.loop;
+  renderMotionSteps();
+  openModal('motionEditModal');
+}
+
+/// 步骤卡片：编号 + 类型徽标 + 上移 / 下移 / 复制 / 删除。
+function renderMotionSteps() {
+  var box = $('motionStepList');
+  if (!box) return;
+  box.innerHTML = '';
+  var steps = (MOTION_DRAFT && MOTION_DRAFT.steps) || [];
+  if (!steps.length) {
+    box.innerHTML = '<div class="cons-empty">还没有步骤：点「+ 添加参数步骤」开始</div>';
+    return;
+  }
+  var params = paramOptionList();
+  var exprs = expressionOptionList();
+  steps.forEach(function (step, index) {
+    var isParam = step.kind !== 'expression';
+    var card = document.createElement('div');
+    card.className = 'step-card';
+    var head = document.createElement('div');
+    head.className = 'step-head';
+    var no = document.createElement('span');
+    no.className = 'step-no';
+    no.textContent = String(index + 1);
+    var badge = document.createElement('span');
+    badge.className = 'step-badge';
+    badge.textContent = isParam ? '参数' : '表情';
+    var grow = document.createElement('span');
+    grow.className = 'grow';
+    head.appendChild(no);
+    head.appendChild(badge);
+    head.appendChild(grow);
+    var up = iconBtn(ICON_UP, '上移');
+    var down = iconBtn(ICON_DOWN, '下移');
+    var dup = iconBtn(ICON_COPY, '复制这一步');
+    var del = iconBtn(ICON_STOP, '删除这一步', 'danger');
+    up.addEventListener('click', function () { moveDraftStep(index, -1); });
+    down.addEventListener('click', function () { moveDraftStep(index, 1); });
+    dup.addEventListener('click', function () {
+      MOTION_DRAFT.steps.splice(index + 1, 0, JSON.parse(JSON.stringify(step)));
+      renderMotionSteps();
+    });
+    del.addEventListener('click', function () {
+      MOTION_DRAFT.steps.splice(index, 1);
+      renderMotionSteps();
+    });
+    head.appendChild(up);
+    head.appendChild(down);
+    head.appendChild(dup);
+    head.appendChild(del);
+    card.appendChild(head);
+    if (isParam) {
+      card.appendChild(stepRow('参数', stepPick(params, step.paramId || '', function (id) {
+        step.paramId = id;
+      })));
+      // 目标值：滑条 + 数字框（同一个值两种输入方式），范围取该参数在引擎里的 min/max。
+      card.appendChild(stepRow('目标值', stepTarget(step)));
+      card.appendChild(stepRow('持续(ms)', stepInput(step, 'durationMs', 50, 0, 60000, 400)));
+      card.appendChild(stepRow('延迟(ms)', stepInput(step, 'delayMs', 20, 0, 60000, 0)));
+      card.appendChild(stepRow('缓动', stepSelect(step, 'easing',
+        [['smooth', '平滑'], ['linear', '线性'], ['bounce', '弹性']], 'smooth', null)));
+      card.appendChild(stepRow('复位', stepToggle(step, 'resetAfter', '走完回到起始值')));
+    } else {
+      card.appendChild(stepRow('表情', stepPick(exprs, step.name || '', function (name) {
+        step.name = name;
+      })));
+      card.appendChild(stepRow('开关', stepSelect(step, 'enabled',
+        [['on', '开启'], ['off', '关闭']], step.enabled === false ? 'off' : 'on',
+        function (value) { step.enabled = value !== 'off'; })));
+      card.appendChild(stepRow('持续(ms)', stepInput(step, 'durationMs', 50, 0, 60000, 0)));
+      card.appendChild(stepRow('延迟(ms)', stepInput(step, 'delayMs', 20, 0, 60000, 0)));
+    }
+    box.appendChild(card);
+  });
+}
+
+function moveDraftStep(index, delta) {
+  if (!MOTION_DRAFT) return;
+  var to = index + delta;
+  if (to < 0 || to >= MOTION_DRAFT.steps.length) return;
+  var moved = MOTION_DRAFT.steps.splice(index, 1)[0];
+  MOTION_DRAFT.steps.splice(to, 0, moved);
+  renderMotionSteps();
+}
+
+/// 目标值：滑条 + 数字框。范围取该参数在引擎里的 min/max（读不到就按 -1..1 兜底）。
+function stepTarget(step) {
+  var box = document.createElement('span');
+  box.style.display = 'flex';
+  box.style.alignItems = 'center';
+  box.style.gap = '6px';
+  box.style.flex = '2';
+  box.style.minWidth = '120px';
+  var meta = findParamMeta(step.paramId);
+  var min = meta && isFinite(Number(meta.min)) ? Number(meta.min) : -1;
+  var max = meta && isFinite(Number(meta.max)) ? Number(meta.max) : 1;
+  if (!(max > min)) { min = -1; max = 1; }
+  var span = max - min;
+  var range = document.createElement('input');
+  range.type = 'range';
+  range.className = 'pet-range';
+  range.min = String(min);
+  range.max = String(max);
+  range.step = String(span > 4 ? 0.01 : (span > 0.4 ? 0.001 : 0.0001));
+  var number = stepInput(step, 'targetValue', 0.1, min, max, 0);
+  var cur = Number(step.targetValue);
+  range.value = String(isFinite(cur) ? Math.min(max, Math.max(min, cur)) : 0);
+  range.addEventListener('input', function () {
+    var v = Number(range.value);
+    if (!isFinite(v)) return;
+    step.targetValue = v;
+    number.value = String(v);
+  });
+  number.addEventListener('input', function () {
+    var v = Number(number.value);
+    if (!isFinite(v)) return;
+    range.value = String(Math.min(max, Math.max(min, v)));
+  });
+  box.appendChild(range);
+  box.appendChild(number);
+  return box;
+}
+
+/// 参数 id → 引擎报上来的那条参数（含 min/max/def）。
+function findParamMeta(id) {
+  var list = (CONS.coreIds && CONS.coreIds.parameters) || [];
+  for (var i = 0; i < list.length; i++) {
+    if (list[i] && list[i].id === id) return list[i];
+  }
+  return null;
+}
+
+/// 一行 `标签 + 控件`（步骤卡片里反复出现的小结构）。
+function stepRow(label, control) {
+  var row = document.createElement('div');
+  row.className = 'step-row';
+  var lab = document.createElement('label');
+  lab.textContent = label;
+  row.appendChild(lab);
+  row.appendChild(control);
+  return row;
+}
+
+function stepInput(step, key, stepSize, min, max, fallback) {
+  var input = document.createElement('input');
+  input.className = 'cons-in';
+  input.type = 'number';
+  if (stepSize != null) input.step = String(stepSize);
+  if (min != null) input.min = String(min);
+  if (max != null) input.max = String(max);
+  if (fallback != null && step[key] == null) step[key] = fallback;
+  input.value = step[key] == null ? '' : String(step[key]);
+  input.addEventListener('input', function () {
+    var raw = input.value.trim();
+    if (raw === '' || raw === '-' || raw === '.' || raw === '-.') return;
+    var value = Number(raw);
+    if (!isFinite(value)) return;
+    step[key] = value;
+  });
+  input.addEventListener('blur', function () {
+    if (step[key] != null) input.value = String(step[key]);
+  });
+  return input;
+}
+
+function stepSelect(step, key, options, fallback, onPick) {
+  var sel = document.createElement('select');
+  sel.className = 'cons-in';
+  var current = step[key] == null ? fallback : String(step[key]);
+  options.forEach(function (pair) {
+    var opt = document.createElement('option');
+    opt.value = pair[0];
+    opt.textContent = pair[1];
+    if (pair[0] === current) opt.selected = true;
+    sel.appendChild(opt);
+  });
+  sel.addEventListener('change', function () {
+    if (onPick) onPick(sel.value);
+    else step[key] = sel.value;
+  });
+  return sel;
+}
+
+function stepToggle(step, key, label) {
+  var wrap = document.createElement('label');
+  wrap.className = 'settings-toggle';
+  wrap.title = label;
+  var cb = document.createElement('input');
+  cb.type = 'checkbox';
+  cb.checked = step[key] === true;
+  cb.addEventListener('change', function () { step[key] = cb.checked; });
+  var track = document.createElement('span');
+  track.className = 'track';
+  var thumb = document.createElement('span');
+  thumb.className = 'thumb';
+  wrap.appendChild(cb);
+  wrap.appendChild(track);
+  wrap.appendChild(thumb);
+  return wrap;
+}
+
+/// 参数 / 表情都用一个「原生 select + 展示名」的轻量选择器：候选可能几十个，
+/// `pet-select` 那种自定义下拉在弹层里会跟滚动打架，原生 select 反而更好用。
+function stepPick(options, current, onPick) {
+  var sel = document.createElement('select');
+  sel.className = 'cons-in';
+  var seen = {};
+  var all = [];
+  (options || []).forEach(function (id) {
+    var text = String(id == null ? '' : id);
+    if (!text || seen[text]) return;
+    seen[text] = 1;
+    all.push(text);
+  });
+  if (current && !seen[current]) all.unshift(current);
+  if (!current) {
+    var blank = document.createElement('option');
+    blank.value = '';
+    blank.textContent = '（未选择）';
+    blank.selected = true;
+    sel.appendChild(blank);
+  }
+  all.forEach(function (id) {
+    var opt = document.createElement('option');
+    opt.value = id;
+    // 参数显示「自定义别名 (ParamId)」，表情就是名字本身。
+    opt.textContent = id.indexOf('Param') === 0 ? paramLabel(id) : id;
+    if (id === current) opt.selected = true;
+    sel.appendChild(opt);
+  });
+  sel.addEventListener('change', function () {
+    if (sel.value) onPick(sel.value);
+  });
+  return sel;
+}
+
+/// 参数下拉的候选：引擎报上来的参数表 + 别名表里出现过的 id。
+function paramOptionList() {
+  var seen = {};
+  var out = [];
+  ((CONS.coreIds && CONS.coreIds.parameters) || []).forEach(function (p) {
+    var id = String((p && p.id) || '');
+    if (!id || seen[id]) return;
+    seen[id] = 1;
+    out.push(id);
+  });
+  var aliases = (CONS.paramAliases && CONS.paramAliases.aliases) || {};
+  Object.keys(aliases).forEach(function (id) {
+    if (!seen[id]) { seen[id] = 1; out.push(id); }
+  });
+  return out;
+}
+
+/// 参数 id → 「自定义别名 (ParamId)」的展示名（与调试页同一份数据）。
+function paramLabel(id) {
+  var alias = ((CONS.paramAliases && CONS.paramAliases.aliases) || {})[id] || null;
+  var name = alias && alias.alias ? String(alias.alias) : '';
+  return name ? (name + ' (' + id + ')') : id;
+}
+
+function expressionOptionList() {
+  var out = [];
+  ((CONS.coreIds && CONS.coreIds.expressions) || []).forEach(function (item) {
+    var name = typeof item === 'string' ? item : String((item && (item.name || item.id)) || '');
+    if (name && out.indexOf(name) < 0) out.push(name);
+  });
+  // CMD-060 Item 1：模型目录里独立的 `*.exp3.json`（模型自己没登记）也要能选。
+  ((CONS.config && CONS.config.extraExpressions) || []).forEach(function (item) {
+    var name = typeof item === 'string' ? item : String((item && (item.name || item.id)) || '');
+    if (name && out.indexOf(name) < 0) out.push(name);
+  });
+  return out;
+}
+
+$('btnStepAddParam').addEventListener('click', function () {
+  if (!MOTION_DRAFT) return;
+  var first = paramOptionList()[0] || '';
+  MOTION_DRAFT.steps.push({
+    kind: 'param', paramId: first, targetValue: 0,
+    durationMs: 400, delayMs: 0, easing: 'smooth', resetAfter: false
+  });
+  renderMotionSteps();
+});
+$('btnStepAddExpr').addEventListener('click', function () {
+  if (!MOTION_DRAFT) return;
+  MOTION_DRAFT.steps.push({
+    kind: 'expression', name: expressionOptionList()[0] || '',
+    enabled: true, durationMs: 0, delayMs: 0
+  });
+  renderMotionSteps();
+});
+$('btnStepPlay').addEventListener('click', function () {
+  var motion = (MOTION_DRAFT_AT >= 0 && CONS.motions[MOTION_DRAFT_AT]) || null;
+  if (!motion || !MOTION_DRAFT) return;
+  playMotionChain(motion, MOTION_DRAFT, false, ++chainToken);
+});
+$('btnStepStop').addEventListener('click', function () { stopMotionChain(); });
+
+// ── 调试参数别名（CMD-061 Item 3）──
+// 落点在模型目录的 `lunac-live2d/lunac.param-aliases.json`：AI 走 `PetModelConfig`
+// 读写的也是这一份，所以页面上写过的名字模型立刻能用。
+function openParamAlias(paramId) {
+  var entry = ((CONS.paramAliases && CONS.paramAliases.aliases) || {})[paramId] || null;
+  $('hmAliasTitle').textContent = '参数别名 — ' + paramId;
+  $('inAliasParam').value = paramId;
+  $('inAliasName').value = entry && entry.alias ? String(entry.alias) : '';
+  $('inAliasDesc').value = entry && entry.description ? String(entry.description) : '';
+  openModal('paramAliasModal');
+  $('inAliasName').focus();
+}
+
+function saveParamAlias(paramId, alias, description) {
+  var table = (CONS.paramAliases && CONS.paramAliases.aliases) || {};
+  var next = {};
+  Object.keys(table).forEach(function (id) { next[id] = table[id]; });
+  var name = String(alias || '').trim();
+  var desc = String(description || '').trim();
+  if (!name && !desc) delete next[paramId];
+  else next[paramId] = { alias: name, description: desc };
+  CONS.paramAliases = { aliases: next, updatedAt: Date.now() };
+  consPost({ type: 'param-aliases-save', paramAliases: CONS.paramAliases });
+}
+
+$('btnAliasSave').addEventListener('click', function () {
+  var paramId = $('inAliasParam').value;
+  if (!paramId) { closeModal('paramAliasModal'); return; }
+  saveParamAlias(paramId, $('inAliasName').value, $('inAliasDesc').value);
+  closeModal('paramAliasModal');
+  renderModelMeta(lastModelMeta);
+});
+$('btnAliasClear').addEventListener('click', function () {
+  var paramId = $('inAliasParam').value;
+  if (!paramId) { closeModal('paramAliasModal'); return; }
+  $('inAliasName').value = '';
+  $('inAliasDesc').value = '';
+  saveParamAlias(paramId, '', '');
+  closeModal('paramAliasModal');
+  renderModelMeta(lastModelMeta);
+});
+$('btnAliasCancel').addEventListener('click', function () { closeModal('paramAliasModal'); });
+$('hmAliasClose').addEventListener('click', function () { closeModal('paramAliasModal'); });
+
+// CMD-061：重命名入口挪进 `#motionEditModal`（改名同时搬走参数链 / 常驻循环的键）。
+function renameMotionKeys(fromFile, toFile) {
+  var from = String(fromFile || '').replace(/\.motion3\.json$/, '');
+  var to = String(toFile || '').replace(/\.motion3\.json$/, '');
+  if (!from || !to || from === to) return;
+  var idle = (CONS.idleMotions || []).slice();
+  var at = idle.indexOf(from);
+  if (at >= 0) {
+    idle[at] = to;
+    CONS.idleMotions = idle;
+    consPost({ type: 'idle-motion', name: to, on: true });
+  }
+  var table = (CONS.motionChains && CONS.motionChains.motions) || null;
+  if (table && table[from]) {
+    table[to] = table[from];
+    delete table[from];
+    consPost({ type: 'motion-chains-save', motionChains: CONS.motionChains });
+  }
+}
+$('btnMotionEditSave').addEventListener('click', function () {
+  var index = MOTION_DRAFT_AT;
+  var motion = (index >= 0 && CONS.motions[index]) || null;
+  if (!motion || !MOTION_DRAFT) { closeModal('motionEditModal'); return; }
+  // 改名（输入框里换了名字就先搬文件，再存参数链 —— 键跟着新名字走）。
+  var wantName = ($('inMotionRename').value || '').trim();
+  var current = String(motion.name || '');
+  if (wantName && wantName.replace(/\.motion3\.json$/, '') !== current.replace(/\.motion3\.json$/, '')) {
+    var from = (current + '.motion3.json').replace(/\.motion3\.json\.motion3\.json$/, '.motion3.json');
+    var to = wantName.indexOf('.motion3.json') >= 0 ? wantName : (wantName + '.motion3.json');
+    consPost({ type: 'motions-rename', from: from, to: to });
+    renameMotionKeys(from, to);
+  }
+  var keyName = wantName ? wantName.replace(/\.motion3\.json$/, '') : current.replace(/\.motion3\.json$/, '');
+  MOTION_DRAFT.loop = !!$('ckMotionEditLoop').checked;
+  CONS.motionChains = CONS.motionChains || { motions: {} };
+  CONS.motionChains.motions = CONS.motionChains.motions || {};
+  CONS.motionChains.motions[keyName] = {
+    loop: !!MOTION_DRAFT.loop,
+    steps: MOTION_DRAFT.steps || []
+  };
+  // 循环状态与「常驻循环」清单保持一致（行内只有一个循环图标）。
+  setMotionLoop(keyName, !!MOTION_DRAFT.loop);
+  consPost({ type: 'motion-chains-save', motionChains: CONS.motionChains });
+  closeModal('motionEditModal');
+  renderMotions();
+  $('motionHint').textContent = '已保存「' + keyName + '」的参数链（' +
+    (MOTION_DRAFT.steps || []).length + ' 步）';
+});
+$('btnMotionEditCancel').addEventListener('click', function () {
+  MOTION_DRAFT = null;
+  closeModal('motionEditModal');
+});
+$('hmMotionEditClose').addEventListener('click', function () {
+  MOTION_DRAFT = null;
+  closeModal('motionEditModal');
+});
+$('btnMotionEditDelete').addEventListener('click', function () {
+  var motion = (MOTION_DRAFT_AT >= 0 && CONS.motions[MOTION_DRAFT_AT]) || null;
+  if (!motion) { closeModal('motionEditModal'); return; }
+  consPost({ type: 'motions-delete', name: motion.name + '.motion3.json' });
+  closeModal('motionEditModal');
+  $('motionHint').textContent = '正在删除 ' + motion.name + '…';
+});
+
+// ── 动作链编辑器（CMD-061 Item 2：列表页只剩图标，编辑收进 `#chainEditModal`）──
+// 草稿态：与上一次的 `CONS.chains` 解耦，保存才写回并落盘。
+var CHAIN_DRAFT = null;
+var CHAIN_DRAFT_AT = -1;
+var CHAIN_STEP_PICK = '';
+
+function openChainEdit(index) {
+  var chain = CONS.chains[index];
+  if (!chain) return;
+  CHAIN_DRAFT_AT = index;
+  CHAIN_DRAFT = {
+    name: String(chain.name || ('动作链 ' + (index + 1))),
+    loop: !!chain.loop,
+    steps: JSON.parse(JSON.stringify(chain.steps || []))
+  };
+  CHAIN_STEP_PICK = '';
+  $('hmChainEditTitle').textContent = '动作链编辑器 — ' + CHAIN_DRAFT.name;
+  $('inChainRename').value = CHAIN_DRAFT.name;
+  $('ckChainEditLoop').checked = CHAIN_DRAFT.loop;
+  $('inChainDelay').value = '1200';
+  fillPetSelect('selChainStepMotion', (CONS.motions || []).map(function (m) { return m.name; }),
+    function (name) { return name; }, function (name) { CHAIN_STEP_PICK = name; });
+  $('selChainStepMotion').setAttribute('data-value', '');
+  $('selChainStepMotion').querySelector('.pet-select-btn').textContent = '（选动作）';
+  renderChainSteps();
+  openModal('chainEditModal');
+}
+
+$('btnOpenChainCreate').addEventListener('click', function () {
+  var name = '动作链 ' + (CONS.chains.length + 1);
+  CONS.chains.push({ name: name, loop: false, steps: [] });
+  saveChains();
+  renderChains();
+  openChainEdit(CONS.chains.length - 1);
+});
+
+function renderChainSteps() {
+  var box = $('chainSteps');
+  if (!box) return;
+  box.innerHTML = '';
+  var steps = (CHAIN_DRAFT && CHAIN_DRAFT.steps) || [];
+  if (!steps.length) {
+    box.innerHTML = '<div class="cons-empty">这条链还没有步骤：选个动作，点「+ 添加动作步骤」</div>';
+    return;
+  }
+  steps.forEach(function (step, index) {
+    var row = document.createElement('div');
+    row.className = 'cons-item';
+    var label = document.createElement('span');
+    label.className = 'grow';
+    var named = String(step.motion || '');
+    var motion = named ? findMotionByName(named) : (CONS.motions[Number(step.index)] || null);
+    var shown = (motion && motion.name) || named || ('动作 ' + (Number(step.index) || 0));
+    label.textContent = '#' + (index + 1) + '  ' + shown;
+    var delay = Number(step.delayMs) || 1200;
+    label.title = '停留 ' + delay + 'ms';
+    var sub = document.createElement('span');
+    sub.className = 'sub';
+    sub.textContent = delay + 'ms';
+    var actions = document.createElement('div');
+    actions.className = 'row-actions';
+    var up = iconBtn(ICON_UP, '上移');
+    var down = iconBtn(ICON_DOWN, '下移');
+    var del = iconBtn(ICON_STOP, '移除这一步', 'danger');
+    up.addEventListener('click', function () { moveChainStep(index, -1); });
+    down.addEventListener('click', function () { moveChainStep(index, 1); });
+    del.addEventListener('click', function () {
+      CHAIN_DRAFT.steps.splice(index, 1);
+      renderChainSteps();
+    });
+    actions.appendChild(up);
+    actions.appendChild(down);
+    actions.appendChild(del);
+    row.appendChild(label);
+    row.appendChild(sub);
+    row.appendChild(actions);
+    box.appendChild(row);
+  });
+}
+
+function moveChainStep(index, delta) {
+  if (!CHAIN_DRAFT) return;
+  var to = index + delta;
+  if (to < 0 || to >= CHAIN_DRAFT.steps.length) return;
+  var moved = CHAIN_DRAFT.steps.splice(index, 1)[0];
+  CHAIN_DRAFT.steps.splice(to, 0, moved);
+  renderChainSteps();
+}
+
+function saveChains() {
+  consPost({ type: 'chains-save', chains: CONS.chains });
+}
+$('btnChainAddStep').addEventListener('click', function () {
+  if (!CHAIN_DRAFT) return;
+  var named = CHAIN_STEP_PICK || '';
+  var motion = findMotionByName(named);
+  if (!motion) { $('chainHint').textContent = '先在下拉里选一个动作'; return; }
+  var index = CONS.motions.indexOf(motion);
+  CHAIN_DRAFT.steps.push({
+    // 名字 + 下标都写：名字抗重排（动作插队后下标会变），下标留给老引擎兜底。
+    motion: motion.name,
+    group: 'Lunac',
+    index: index,
+    delayMs: Math.max(80, Number($('inChainDelay').value) || 1200)
+  });
+  renderChainSteps();
+});
+// 动作链编辑器：保存 / 取消 / 删除 / 试播。
+$('btnChainEditSave').addEventListener('click', function () {
+  var index = CHAIN_DRAFT_AT;
+  var chain = (index >= 0 && CONS.chains[index]) || null;
+  if (!chain || !CHAIN_DRAFT) { closeModal('chainEditModal'); return; }
+  var name = ($('inChainRename').value || '').trim() || chain.name;
+  chain.name = name;
+  chain.loop = !!$('ckChainEditLoop').checked;
+  chain.steps = CHAIN_DRAFT.steps || [];
+  saveChains();
+  renderChains();
+  closeModal('chainEditModal');
+  $('chainHint').textContent = '已保存「' + name + '」（' + chain.steps.length + ' 步）';
+});
+$('btnChainEditCancel').addEventListener('click', function () {
+  CHAIN_DRAFT = null;
+  closeModal('chainEditModal');
+});
+$('hmChainEditClose').addEventListener('click', function () {
+  CHAIN_DRAFT = null;
+  closeModal('chainEditModal');
+});
+$('btnChainEditDelete').addEventListener('click', function () {
+  var index = CHAIN_DRAFT_AT;
+  if (index < 0 || !CONS.chains[index]) { closeModal('chainEditModal'); return; }
+  CONS.chains.splice(index, 1);
+  selectedChain = -1;
+  saveChains();
+  renderChains();
+  closeModal('chainEditModal');
+  $('chainHint').textContent = '已删除这条动作链';
+});
+// 试播：草稿也播（不必先存盘）——走的是显示窗里那条 `chains-play-steps`。
+$('btnChainPreview').addEventListener('click', function () {
+  if (!CHAIN_DRAFT) return;
+  consPost({
+    type: 'chains-play-steps',
+    steps: CHAIN_DRAFT.steps || [],
+    loop: !!$('ckChainEditLoop').checked
+  });
+});
+$('btnChainPreviewStop').addEventListener('click', function () { consPost({ type: 'chains-stop' }); });
+
+// ── 语音页：完整控制（CMD-035 Item 4）──
+function voicePatch() {
+  return {
+    enabled: $('ckVoice').checked,
+    engine: $('selVoiceEngine').dataset.value || 'gpt_sovits',
+    serverUrl: $('inVoiceServer').value.trim(),
+    referenceAudio: $('inVoiceRefAudio').value.trim(),
+    referenceText: $('inVoiceRefText').value.trim(),
+    sampleSteps: Number($('inVoiceSteps').value) || 4,
+    textLang: $('inVoiceLang').value.trim() || 'all_zh',
+    device: $('inVoiceDevice').value.trim(),
+    autoStart: $('ckVoiceAutoStart').checked,
+    speed: Number($('rgVoiceSpeed').value) || 1,
+    volume: Number($('rgVoiceVolume').value) || 1
+  };
+}
+$('btnVoiceSave').addEventListener('click', function () {
+  consPost({ type: 'voice-set', patch: voicePatch() });
+  $('voiceHint').textContent = '已保存语音设置。';
+});
+$('btnVoiceStart').addEventListener('click', function () {
+  consPost({ type: 'voice-start' });
+  $('voiceHint').textContent = '正在拉起 GPT-SoVITS 服务…';
+});
+$('btnVoiceStop').addEventListener('click', function () {
+  consPost({ type: 'voice-stop' });
+  $('voiceHint').textContent = '已请求停止服务。';
+});
+$('btnPickVoiceAudio').addEventListener('click', function () {
+  consPost({ type: 'voice-pick-audio' });
+});
+
+// ── GPT-SoVITS 运行包：状态徽标 / 一键下载 / 手动链接（CMD-060 Item 7）──
+/// 下载进度条：`state` 就是 `plugin_market::InstallState`（camelCase）。
+function renderVoiceDownload(state) {
+  var bar = $('voiceDownloadBar');
+  var hint = $('voiceDownloadHint');
+  var cancel = $('btnVoiceDownloadCancel');
+  var start = $('btnVoiceDownload');
+  var active = !!(state && state.active);
+  if (bar) {
+    var total = Number(state && state.total) || 0;
+    var done = Number(state && state.downloaded) || 0;
+    bar.classList.toggle('on', active);
+    var span = bar.querySelector('span');
+    if (span) span.style.width = total > 0 ? Math.min(100, Math.round(done * 100 / total)) + '%' : '0%';
+  }
+  if (cancel) cancel.style.display = active ? '' : 'none';
+  if (start) start.disabled = active;
+  if (hint && state) {
+    if (active) {
+      var pct = Number(state.total) > 0
+        ? Math.round(Number(state.downloaded) * 100 / Number(state.total)) + '%'
+        : '…';
+      hint.textContent = (state.phase === 'deps' ? '下载依赖 ' + (state.index || 1) + '/' + (state.count || 1)
+        : '下载中') + '：' + pct + (state.paused ? '（已暂停）' : '');
+    }
+  }
+}
+/// 运行包体检结果 → 徽标（`assetsReady` 决定能不能朗读）。
+function renderVoiceAssets(status) {
+  if (!status) return;
+  var badge = $('voiceModelState');
+  var dir = $('voiceModelDir');
+  var ready = status.assetsReady === true;
+  if (badge) {
+    badge.textContent = ready ? '已就绪' : '缺少运行包 / 模型';
+    badge.classList.toggle('ok', ready);
+    badge.classList.toggle('miss', !ready);
+  }
+  if (dir) dir.textContent = String(status.assetDir || '');
+}
+if ($('btnVoiceDownload')) {
+  $('btnVoiceDownload').addEventListener('click', function () {
+    consPost({ type: 'voice-download' });
+    setHint('voiceDownloadHint', '已开始下载；关掉控制台不会中断。');
+    renderVoiceDownload({ active: true, phase: 'deps', index: 1, count: 1, downloaded: 0, total: 0 });
+  });
+}
+if ($('btnVoiceDownloadCancel')) {
+  $('btnVoiceDownloadCancel').addEventListener('click', function () {
+    consPost({ type: 'voice-download-cancel' });
+    setHint('voiceDownloadHint', '已请求取消；半截文件保留，下次可以续传。');
+  });
+}
+// 手动下载入口：只发 https 链接给宿主（`voice-open-url` 会再校验一次）。
+if ($('btnVoiceGithub')) {
+  $('btnVoiceGithub').addEventListener('click', function () {
+    consPost({ type: 'voice-open-url', url: 'https://github.com/RVC-Boss/GPT-SoVITS' });
+  });
+}
+if ($('btnVoiceHf')) {
+  $('btnVoiceHf').addEventListener('click', function () {
+    consPost({ type: 'voice-open-url', url: 'https://huggingface.co/lj1995/GPT-SoVITS' });
+  });
+}
+// 滑条实时回填 + 落盘（打字速度走配置，语速 / 音量走语音设置）。
+$('rgSpeechRate').addEventListener('input', function () {
+  $('rgSpeechRateVal').textContent = $('rgSpeechRate').value;
+});
+$('rgSpeechRate').addEventListener('change', function () {
+  consPost({ type: 'speech-rate', value: Number($('rgSpeechRate').value) || 2 });
+});
+['rgVoiceSpeed', 'rgVoiceVolume'].forEach(function (id) {
+  var el = $(id);
+  if (!el) return;
+  el.addEventListener('input', function () {
+    var val = $(id + 'Val');
+    if (val) val.textContent = Number(el.value).toFixed(id === 'rgVoiceVolume' ? 2 : 1);
+  });
+  el.addEventListener('change', function () {
+    var patch = {};
+    patch[id === 'rgVoiceSpeed' ? 'speed' : 'volume'] = Number(el.value);
+    consPost({ type: 'voice-set', patch: patch });
+  });
+});
+
+// ── 人格页：成长建议两步走 + 重启 AI（CMD-035 Item 4）──
+var growthArmed = false;
+$('btnGrowthSuggest').addEventListener('click', function () {
+  growthArmed = false;
+  $('btnGrowthAccept').textContent = '接受并入人格';
+  $('growthHint').textContent = '正在生成建议…';
+  consPost({ type: 'growth-suggest', topic: ($('inGrowthTopic').value || '').trim() });
+});
+$('btnGrowthAccept').addEventListener('click', function () {
+  var text = ($('tAreaGrowth').value || '').trim();
+  if (!text) { $('growthHint').textContent = '还没有建议内容'; return; }
+  // 两步确认：第一次点击只提示，第二次才真写人格文件。
+  if (!growthArmed) {
+    growthArmed = true;
+    $('btnGrowthAccept').textContent = '确认并入？';
+    $('growthHint').textContent = '会把上面这段并进 pet-persona.md（可撤销 = 改回原样）。';
+    setTimeout(function () {
+      if (!growthArmed) return;
+      growthArmed = false;
+      $('btnGrowthAccept').textContent = '接受并入人格';
+      $('growthHint').textContent = '';
+    }, 10000);
+    return;
+  }
+  growthArmed = false;
+  $('btnGrowthAccept').textContent = '接受并入人格';
+  consPost({ type: 'persona-merge', suggestion: text });
+});
+$('btnGrowthDiscard').addEventListener('click', function () {
+  growthArmed = false;
+  $('tAreaGrowth').value = '';
+  $('btnGrowthAccept').textContent = '接受并入人格';
+  $('growthHint').textContent = '已丢弃这条建议，人格文件没有改动。';
+});
+$('btnRestartAi').addEventListener('click', function () {
+  consPost({ type: 'restart-ai' });
+  $('personaHint').textContent = '正在重启 AI…';
+});
+
+// ── 宿主 → 控制台 ──
+function consoleOn(m) {
+  if (m.type === 'apply') {
+    CONS.config = m.config || {};
+    var c = CONS.config;
+    // 滑条 / 数字框统一由 `fillShapeControls` 回填，避免两处各写一套。
+    fillShapeControls(c);
+    if (c.model) {
+      setHint('importHint', c.model + '   缩放 ' + fmt(Number(c.scale) || 1, 2) +
+        '   旋转 ' + Math.round(Number(c.rotation) || 0) + '°');
+    } else if (c.image) {
+      setHint('importHint', '图片形象：' + c.image);
+    } else {
+      setHint('importHint', '还没有形象：点「导入」选一个模型文件夹');
+    }
+    var p = (c.proactive && typeof c.proactive === 'object') ? c.proactive : {};
+    $('ckProactive').checked = !!p.enabled;
+    // CMD-062 Item 2：模型文件夹路径要回填。之前重开控制台这个框总是空的，用户
+    // 以为「配置丢了」。正在编辑这个框时不覆盖（否则会打断用户打字）。
+    var folderBox = $('inFolder');
+    if (folderBox && document.activeElement !== folderBox) {
+      var modelText = String(c.model || '').trim();
+      if (modelText) {
+        folderBox.value = modelText.replace(/[\\/][^\\/]+$/, '');
+      } else if (c.image) {
+        folderBox.value = String(c.image).replace(/[\\/][^\\/]+$/, '');
+      }
+    }
+    // 打字速度（`speechRate` 落在配置的 `extra` 里，v1 同名字段）。
+    if (c.speechRate != null) setRange('rgSpeechRate', Number(c.speechRate));
+    return;
+  }
+  if (m.type === 'shape-reset') {
+    fillShapeControls(m);
+    return;
+  }
+  // 显示窗的「更换形象」把用户送到这里：滚到模型输入框、选中内容、抢焦点。
+  // 不抢焦点用户就得自己再点一次输入框 ——「打开并聚焦」才是这个入口的语义。
+  if (m.type === 'focus-model') {
+    var folder = $('inFolder');
+    if (!folder) return;
+    try { folder.scrollIntoView({ block: 'center' }); } catch (e) {}
+    try { folder.focus(); folder.select(); } catch (e) {}
+    folder.classList.add('pulse');
+    setTimeout(function () { folder.classList.remove('pulse'); }, 900);
+    return;
+  }
+  if (m.type === 'model-meta') {
+    renderModelMeta(m.meta);
+    return;
+  }
+  if (m.type === 'console-state' || m.type === 'console-init') {
+    // 宿主一次性推的整包：拆成页面内部认的那几种 type 各走一遍。
+    consoleOn({ type: 'apply', config: m.config || {} });
+    consoleOn({ type: 'motions', files: m.motions || [] });
+    consoleOn({ type: 'chains', chains: m.chains || [] });
+    // CMD-061：动作参数链 + 调试参数别名（同一包里推过来）。
+    CONS.motionChains = m.motionChains || { motions: {}, updatedAt: 0 };
+    CONS.paramAliases = m.paramAliases || { aliases: {}, updatedAt: 0 };
+    // CMD-061：控制台也要有动作 / 动作链的清单（它自己播不了，但「播放」消息是按
+    // 下标发的，得先在本地把清单铺好）。之前 `console-state` 里没有这两份。
+    if (Array.isArray(m.motionList) && !(m.motions || []).length) CONS.motions = m.motionList;
+    consoleOn({ type: 'hotkeys', hotkeys: m.hotkeys || [] });
+    consoleOn({ type: 'voice', status: m.voice || {} });
+    consoleOn({ type: 'persona', text: m.persona || '', maxChars: m.personaMaxChars || 8000,
+      presets: m.personaPresets || [], activePetId: m.activePetPersonaId || '' });
+    var mem = m.memory;
+    var entries = (mem && (mem.entries || mem.memories)) || [];
+    consoleOn({ type: 'memory', entries: Array.isArray(entries) ? entries : [] });
+    // 主动反应 / 配额 / 参数置顶 / 常驻循环 都在同一包里（CMD-035）。
+    if (m.proactive) renderProactive(m.proactive);
+    if (m.params) CONS.params = m.params;
+    if (m.idleMotions) CONS.idleMotions = m.idleMotions;
+    if (m.hotkeyStates) CONS.hotkeyStates = m.hotkeyStates;
+    return;
+  }
+  if (m.type === 'proactive') { renderProactive(m.proactive || m); return; }
+  if (m.type === 'pin-param') {
+    // 置顶参数立即生效（CMD-035）：显示窗已经按 `applyPins` 铺过了，这里只留最新值。
+    if (Array.isArray(m.params)) CONS.params = m.params;
+    setHint('paramHint', m.ok === false
+      ? String(m.error || '置顶失败')
+      : ('已置顶 ' + (m.param || '') + ' = ' + (m.value == null ? 0 : m.value)));
+    return;
+  }
+  if (m.type === 'params-saved') {
+    if (Array.isArray(m.params)) CONS.params = m.params;
+    return;
+  }
+  if (m.type === 'idle-motions') {
+    CONS.idleMotions = m.idleMotions || [];
+    renderMotions();
+    return;
+  }
+  // CMD-061：宿主回执（保存动过盘的那两份旁挂文件）。
+  if (m.type === 'motion-chains') {
+    CONS.motionChains = m.motionChains || CONS.motionChains;
+    if (m.saved === false) setHint('motionHint', '参数链没写进模型目录（模型可能没加载）');
+    renderMotions();
+    return;
+  }
+  if (m.type === 'param-aliases') {
+    CONS.paramAliases = m.paramAliases || CONS.paramAliases;
+    if (m.saved === false) setHint('paramHint', '别名没写进模型目录（模型可能没加载）');
+    else if (lastModelMeta) renderModelMeta(lastModelMeta);
+    return;
+  }
+  if (m.type === 'motion-created') {
+    var created = m.result || {};
+    $('motionHint').textContent = created.ok
+      ? ('已新建动作（' + (created.curves || 0) + ' 条曲线，跳过物理参数 ' +
+        (created.skipped || 0) + ' 个）')
+      : ('新建失败：' + (created.error || '未知原因'));
+    return;
+  }
+  if (m.type === 'motion-renamed') {
+    var renamed = m.result || {};
+    $('motionHint').textContent = renamed.ok ? '已重命名' : ('重命名失败：' + (renamed.error || ''));
+    return;
+  }
+  if (m.type === 'debug-files') {
+    CONS.files = m.files || {};
+    var extra = [];
+    ((CONS.files.expression || []).length || 0) && extra.push('表情 ' + CONS.files.expression.length);
+    ((CONS.files.physics || []).length || 0) && extra.push('物理 ' + CONS.files.physics.length);
+    $('paramHint').textContent = extra.length
+      ? ('模型旁挂文件：' + extra.join('，'))
+      : '模型旁挂文件：没有 exp3 / cdi3';
+    return;
+  }
+  if (m.type === 'growth-suggest') {
+    // 第 1 步：把待处理的建议填进文本框（**不落盘**）。用户看完再点「接受并入人格」。
+    if (typeof m.suggestion === 'string' && m.suggestion.trim()) {
+      $('tAreaGrowth').value = m.suggestion;
+    }
+    $('growthHint').textContent = m.hint || '建议已就绪：看过没问题再点「接受并入人格」。';
+    return;
+  }
+  if (m.type === 'ai-restarted') {
+    $('personaHint').textContent = m.ok ? 'AI 已重启' : ('重启失败：' + (m.error || ''));
+    return;
+  }
+  if (m.type === 'hotkey-states') {
+    if (m.states) CONS.hotkeyStates = m.states;
+    return;
+  }
+  if (m.type === 'motion-progress') {
+    renderMotionProgress(m.progress || m);
+    return;
+  }
+  if (m.type === 'picked-dir') {
+    $('inFolder').value = m.dir || '';
+    return;
+  }
+  if (m.type === 'motions') {
+    CONS.motions = m.files || [];
+    if (selectedMotion >= CONS.motions.length) selectedMotion = -1;
+    renderMotions();
+    return;
+  }
+  if (m.type === 'chains') {
+    CONS.chains = m.chains || [];
+    if (selectedChain >= CONS.chains.length) selectedChain = -1;
+    renderChains();
+    return;
+  }
+  if (m.type === 'hotkeys') {
+    // 只有真的带了表才替换本地表：`hotkeys-set-enabled` 失败时的回执没有 `hotkeys`，
+    // 无脑 `= m.hotkeys || []` 会把列表清空。
+    if (Array.isArray(m.hotkeys)) CONS.hotkeys = m.hotkeys;
+    if (m.error) setHint('hotkeyHint', '热键没存上：' + String(m.error));
+    renderHotkeys();
+    return;
+  }
+  if (m.type === 'voice') {
+    var st = m.status || {};
+    var picked = m.picked || {};
+    CONS.voice = st;
+    $('ckVoice').checked = !!st.enabled;
+    // 三条滑条跟着宿主状态回填（速度 / 音量是 voice 的，打字速度是本插件配置）。
+    if (st.speed != null) setRange('rgVoiceSpeed', Number(st.speed));
+    if (st.volume != null) setRange('rgVoiceVolume', Number(st.volume));
+    // 引擎 / 服务地址 / 参考音频 / 参考文本 / 步数 / 语言 / 设备 / 自动拉起（CMD-035）。
+    // 只有一个引擎（CMD-052A 之后旧引擎整条下线），标签恒定 ——
+    // 留一条判断旧引擎名的分支只会显示一句永远不可能成真的文案。
+    if (st.engine) selSet($('selVoiceEngine'), st.engine, 'GPT-SoVITS');
+    if (st.serverUrl != null) $('inVoiceServer').value = st.serverUrl;
+    if (st.referenceAudio != null) $('inVoiceRefAudio').value = st.referenceAudio;
+    if (st.referenceText != null) $('inVoiceRefText').value = st.referenceText;
+    if (st.sampleSteps != null) $('inVoiceSteps').value = st.sampleSteps;
+    if (st.textLang != null) $('inVoiceLang').value = st.textLang;
+    if (st.device != null) $('inVoiceDevice').value = st.device;
+    if (st.autoStart != null) $('ckVoiceAutoStart').checked = !!st.autoStart;
+    if (picked.ok && picked.path) {
+      $('inVoiceRefAudio').value = picked.path;
+      $('voiceHint').textContent = '已选参考音频，记得点「保存语音设置」。';
+      return;
+    }
+    var started = m.started || null;
+    var stopped = m.stopped || null;
+    if (started) {
+      $('voiceHint').textContent = started.ok
+        ? '服务已拉起：' + (st.serverUrl || '')
+        : ('拉起失败：' + (started.error || '未知原因'));
+      return;
+    }
+    if (stopped) {
+      $('voiceHint').textContent = stopped.ok ? '服务已停止。' : ('停止失败：' + (stopped.error || ''));
+      return;
+    }
+    $('voiceHint').textContent = m.hint || st.reasonText || st.reason || '语音已就绪';
+    // 每条 `voice` 都顺手刷新运行包徽标（状态来自 `pet_voice::status_json`）。
+    renderVoiceAssets(st);
+    return;
+  }
+  if (m.type === 'voice-download-progress') {
+    renderVoiceDownload(m.state || {});
+    return;
+  }
+  if (m.type === 'voice-download-done') {
+    renderVoiceDownload({ active: false });
+    if ($('btnVoiceDownload')) $('btnVoiceDownload').disabled = false;
+    var dlHint = $('voiceDownloadHint');
+    if (dlHint) {
+      dlHint.textContent = m.ok
+        ? '下载完成：可以点「启动服务」了。'
+        : ('下载失败：' + String(m.error || '未知原因'));
+    }
+    return;
+  }
+  if (m.type === 'voice-download-cancelled') {
+    renderVoiceDownload({ active: false });
+    if ($('btnVoiceDownload')) $('btnVoiceDownload').disabled = false;
+    setHint('voiceDownloadHint', '已取消。');
+    return;
+  }
+  if (m.type === 'voice-open-url-done') {
+    if (!m.ok) setHint('voiceDownloadHint', String(m.error || '打不开链接'));
+    return;
+  }
+  if (m.type === 'persona') {
+    if (m.maxChars) CONS.personaMaxChars = Number(m.maxChars) || 8000;
+    renderPersonaPresets(m);
+    $('tAreaPersona').value = m.text || '';
+    personaCountText();
+    return;
+  }
+  if (m.type === 'memory') {
+    var list = $('memoryList');
+    list.innerHTML = '';
+    var entries = m.entries || [];
+    if (!entries.length) {
+      list.innerHTML = '<div class="cons-empty">还没有记忆</div>';
+      return;
+    }
+    entries.forEach(function (entry) {
+      var row = document.createElement('div');
+      row.className = 'cons-item';
+      var text = document.createElement('span');
+      text.className = 'grow';
+      text.textContent = entry;
+      var del = document.createElement('button');
+      del.className = 'cons-btn danger';
+      del.type = 'button';
+      del.textContent = '删除';
+      del.addEventListener('click', function () {
+        consPost({ type: 'memory-delete', kind: 'memory', text: entry });
+      });
+      row.appendChild(text);
+      row.appendChild(del);
+      list.appendChild(row);
+    });
+    return;
+  }
+  if (m.type === 'coreIds') {
+    // CMD-055 Item 4：把显示窗报上来的参数 / 表情 / 动作清单缓存下来，
+    // 热键「目标」下拉与动作目标下拉立刻据此重建（之前没人填这个缓存，
+    // 表情 / 参数类热键的目标下拉永远是空的）。
+    var ids = m.ids || {};
+    CONS.coreIds = {
+      parameters: ids.parameters || [],
+      expressions: ids.expressions || [],
+      motions: ids.motions || []
+    };
+    renderHotkeyTargets($('selHotkeyAction').getAttribute('data-value') || 'motion', null);
+    return;
+  }
+  if (m.type === 'motion-created' || m.type === 'motion-renamed' || m.type === 'motion-deleted') {
+    // 动作清单变了：下一次 `apply` 要重挂模型（宿主那边也会带 `reloadModel`，双保险）。
+    reloadPending = true;
+    if (m.result && m.result.ok === false && m.result.error) {
+      setHint('motionHint', '操作失败：' + m.result.error);
+    }
+    return;
+  }
+  if (m.type === 'motions') {
+    // 恢复默认动作的回执：清单变了，同样要重挂。
+    if (m.files && m.files.restored) reloadPending = true;
+    return;
+  }
+  if (m.type === 'say' || m.type === 'say-delta' || m.type === 'say-done' || m.type === 'say-error') {
+    bubbleOn(m);
+    return;
+  }
+  if (m.type === 'error') { setHint('importHint', String(m.message || '出错')); return; }
+  if (m.type === 'imported') {
+    setHint('importHint', m.ok ? ('已导入：' + m.model) : ('导入失败：' + (m.error || '')));
+    // CMD-060 Item 1：导入时文件夹里自带的 VTS 热键表已经落盘（`imported.hotkeys`
+    // 是条数）。顺手把热键页的列表补齐，不必等下一次 `hotkeys` 消息。
+    if (m.ok && m.hotkeys != null) {
+      consPost({ type: 'hotkeys-load' });
+      setHint('hotkeyHint', Number(m.hotkeys) > 0
+        ? ('已从文件夹的 .vtube.json 自动导入 ' + m.hotkeys + ' 条热键')
+        : '这个文件夹里没有 .vtube.json，热键表是空的');
+    }
+    return;
+  }
+  // 应用内选择器的目录列表：交给 picker 自己渲染。
+  if (pkOn(m)) return;
+}
+
+// ── 应用内目录选择器（#picker）：替代原生选目录框 ──
+var PK = { open: false, path: '', parent: '', quick: [], drives: [], dirs: [], models: [],
+  error: '', active: '', activeDir: false, history: [], forward: [] };
+
+function pkEsc(text) {
+  return String(text == null ? '' : text)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function pkOpen(startPath) {
+  PK.open = true;
+  PK.active = '';
+  PK.activeDir = false;
+  PK.history = [];
+  PK.forward = [];
+  $('pkSearch').value = '';
+  $('picker').classList.add('on');
+  consPost({ type: 'list-dir', path: startPath || '' });
+}
+
+function pkClose() {
+  PK.open = false;
+  $('picker').classList.remove('on');
+}
+
+function pkAsk(path) { consPost({ type: 'list-dir', path: path || '' }); }
+
+// 跳转并记历史（与资源管理器一致：新跳转截断前进栈）。
+function pkGoTo(path) {
+  var next = String(path || '');
+  if (next && next !== PK.path) {
+    if (PK.path) PK.history.push(PK.path);
+    PK.forward = [];
+  }
+  pkAsk(next);
+}
+
+function pkBack() {
+  if (!PK.history.length) return;
+  var prev = PK.history.pop();
+  if (PK.path) PK.forward.push(PK.path);
+  pkAsk(prev);
+}
+
+function pkForward() {
+  if (!PK.forward.length) return;
+  var next = PK.forward.pop();
+  if (PK.path) PK.history.push(PK.path);
+  pkAsk(next);
+}
+
+function pkRowHtml(label, sub, badge) {
+  return '<div class="nm">' + pkEsc(label) + '</div>' +
+    (sub ? '<span class="sub">' + pkEsc(sub) + '</span>' : '') +
+    (badge ? '<span class="badge">' + pkEsc(badge) + '</span>' : '');
+}
+
+function pkRender() {
+  // 左栏：快速访问 + 盘符。
+  var side = '';
+  var quick = PK.quick || [];
+  if (quick.length) {
+    side += '<h5>快速访问</h5>';
+    quick.forEach(function (item) {
+      var on = item.path === PK.path ? ' on' : '';
+      side += '<div class="pk-side-row' + on + '" data-quick="' + pkEsc(item.path) + '">' +
+        pkEsc(item.label) + '</div>';
+    });
+  }
+  if (PK.drives && PK.drives.length) {
+    side += '<h5>此电脑</h5>';
+    PK.drives.forEach(function (root) {
+      var on = root === PK.path ? ' on' : '';
+      side += '<div class="pk-side-row' + on + '" data-quick="' + pkEsc(root) + '">' +
+        pkEsc(root) + '</div>';
+    });
+  }
+  $('pkSide').innerHTML = side;
+  Array.prototype.forEach.call($('pkSide').querySelectorAll('[data-quick]'), function (row) {
+    row.addEventListener('click', function () { pkGoTo(row.getAttribute('data-quick')); });
+  });
+
+  // 中栏：子文件夹（按筛选词过滤）。
+  var query = $('pkSearch').value.trim().toLowerCase();
+  var dirs = (PK.dirs || []).filter(function (item) {
+    return !query || String(item.name).toLowerCase().indexOf(query) >= 0;
+  });
+  var list = '';
+  if (PK.error) {
+    list += '<div class="pk-empty">' + pkEsc(PK.error) + '</div>';
+  } else if (!dirs.length) {
+    list += '<div class="pk-empty">' +
+      (query ? '没有匹配的文件夹' : '没有子文件夹') + '</div>';
+  } else {
+    dirs.forEach(function (item) {
+      var on = item.path === PK.active ? ' on' : '';
+      var sub = item.itemCount ? (item.itemCount + ' 项') : '';
+      list += '<div class="pk-row' + on + '" data-dir="' + pkEsc(item.path) + '">' +
+        pkRowHtml(item.name, sub, item.hasModel ? '模型' : '') + '</div>';
+    });
+  }
+  (PK.models || []).forEach(function (name) {
+    list += '<div class="pk-row" data-model="' + pkEsc(name) + '">' +
+      pkRowHtml(name, '', '模型') + '</div>';
+  });
+  $('pkList').innerHTML = list;
+
+  function highlight(row, path, isDir, label) {
+    PK.active = path;
+    PK.activeDir = isDir;
+    Array.prototype.forEach.call($('pkList').querySelectorAll('.pk-row'), function (other) {
+      other.classList.remove('on');
+    });
+    row.classList.add('on');
+    var count = 0;
+    var hasModel = false;
+    if (isDir) {
+      (PK.dirs || []).forEach(function (item) {
+        if (item.path === path) { count = item.itemCount || 0; hasModel = !!item.hasModel; }
+      });
+    }
+    $('pkPreview').innerHTML = '<h6>' + pkEsc(label) + '</h6>' +
+      '<div class="pv-line">' + (isDir ? ('文件夹 · ' + count + ' 项') : '模型文件') + '</div>' +
+      '<div class="pv-line">' + pkEsc(path) + '</div>' +
+      (hasModel || !isDir ? '<div class="pv-badge">.model3.json</div>' : '');
+    pkUpdateFoot();
+  }
+  Array.prototype.forEach.call($('pkList').querySelectorAll('[data-dir]'), function (row) {
+    row.addEventListener('click', function () {
+      highlight(row, row.getAttribute('data-dir'), true,
+        row.querySelector('.nm').textContent);
+    });
+    row.addEventListener('dblclick', function () {
+      pkGoTo(row.getAttribute('data-dir'));
+    });
+  });
+  Array.prototype.forEach.call($('pkList').querySelectorAll('[data-model]'), function (row) {
+    row.addEventListener('click', function () {
+      // 模型文件本身选不了（只能选文件夹），高亮它所在的当前目录。
+      highlight(row, PK.path, false, row.querySelector('.nm').textContent);
+    });
+  });
+
+  $('pkPath').value = PK.path || '';
+  pkUpdateFoot();
+}
+
+// 底部：待选目录 = 高亮的子文件夹优先，否则当前目录（与 Flutter 侧同口径）。
+function pkTargetDir() {
+  return (PK.active && PK.activeDir) ? PK.active : PK.path;
+}
+
+function pkUpdateFoot() {
+  var target = pkTargetDir();
+  $('pkTarget').textContent = '将选择：' + (target || '（无）');
+  $('pkBack').disabled = !PK.history.length;
+  $('pkFwd').disabled = !PK.forward.length;
+  $('pkChoose').disabled = !target;
+}
+
+function pkOn(m) {
+  if (m.type !== 'dir-list') return false;
+  if (!PK.open) return true;
+  PK.path = String(m.path || '');
+  PK.parent = String(m.parent || '');
+  PK.quick = Array.isArray(m.quick) ? m.quick : [];
+  PK.drives = Array.isArray(m.drives) ? m.drives : [];
+  PK.dirs = Array.isArray(m.dirs) ? m.dirs : [];
+  PK.models = Array.isArray(m.models) ? m.models : [];
+  PK.error = String(m.error || '');
+  PK.active = '';
+  PK.activeDir = false;
+  $('pkPreview').innerHTML = '<div class="pv-line">选择一个文件夹以预览</div>';
+  pkRender();
+  return true;
+}
+
+// 上下键移动高亮：移动后预览跟着走，到边界夹住不回绕。
+function pkMove(delta) {
+  var rows = $('pkList').querySelectorAll('[data-dir]');
+  if (!rows.length) return;
+  var index = -1;
+  for (var i = 0; i < rows.length; i++) {
+    if (rows[i].classList.contains('on')) { index = i; break; }
+  }
+  var next = index < 0
+    ? (delta > 0 ? 0 : rows.length - 1)
+    : Math.max(0, Math.min(rows.length - 1, index + delta));
+  rows[next].click();
+  rows[next].scrollIntoView({ block: 'nearest' });
+}
+
+$('pkClose').addEventListener('click', pkClose);
+$('pkCancel').addEventListener('click', pkClose);
+$('pkBack').addEventListener('click', pkBack);
+$('pkFwd').addEventListener('click', pkForward);
+$('pkRefresh').addEventListener('click', function () { pkAsk(PK.path); });
+$('pkGo').addEventListener('click', function () { pkGoTo($('pkPath').value.trim()); });
+$('pkPath').addEventListener('keydown', function (ev) {
+  if (ev.key === 'Enter') { ev.preventDefault(); pkGoTo($('pkPath').value.trim()); }
+});
+$('pkSearch').addEventListener('input', function () { pkRender(); });
+$('pkChoose').addEventListener('click', function () {
+  var chosen = pkTargetDir();
+  if (!chosen) return;
+  $('inFolder').value = chosen;
+  pkClose();
+  consPost({ type: 'import-model-dir', dir: chosen });
+});
+
+// 选择器打开时的资源管理器键位（捕获阶段，别被输入框吃掉）。
+addEventListener('keydown', function (ev) {
+  if (!PK.open) return;
+  var typing = ev.target && (ev.target.id === 'pkPath' || ev.target.id === 'pkSearch');
+  if (ev.key === 'Escape') {
+    ev.preventDefault();
+    if (typing && ev.target.value) { ev.target.value = ''; pkRender(); return; }
+    pkClose();
+    return;
+  }
+  if (ev.altKey && ev.key === 'ArrowLeft') { ev.preventDefault(); pkBack(); return; }
+  if (ev.altKey && ev.key === 'ArrowRight') { ev.preventDefault(); pkForward(); return; }
+  if (ev.altKey && ev.key === 'ArrowUp') {
+    ev.preventDefault();
+    if (PK.parent) pkGoTo(PK.parent);
+    return;
+  }
+  if (ev.ctrlKey && (ev.key === 'f' || ev.key === 'F')) {
+    ev.preventDefault();
+    $('pkSearch').focus();
+    $('pkSearch').select();
+    return;
+  }
+  if (typing) return;
+  if (ev.key === 'Backspace') {
+    ev.preventDefault();
+    if (PK.parent) pkGoTo(PK.parent);
+    return;
+  }
+  // CMD-062 Item 5：F5 就地刷新当前目录（和 #pkRefresh 同一个动作）。
+  if (ev.key === 'F5') {
+    ev.preventDefault();
+    pkAsk(PK.path);
+    return;
+  }
+  if (ev.key === 'Enter') {
+    ev.preventDefault();
+    // Enter：高亮的子文件夹先进去，否则确认当前目录。
+    if (PK.active && PK.activeDir) pkGoTo(PK.active);
+    else $('pkChoose').click();
+    return;
+  }
+  if (ev.key === 'ArrowDown') { ev.preventDefault(); pkMove(1); return; }
+  if (ev.key === 'ArrowUp') { ev.preventDefault(); pkMove(-1); }
+}, true);
+
+// CMD-062 Item 5：鼠标侧键（后退 / 前进）。Chromium 把侧键报成 button 3 / 4，
+// 但 `mouseup` 不一定到、`auxclick` 只在 1/2 号键上触发，所以两个都挂、各带一次节流。
+var pkSideAt = 0;
+function pkOnSideButton(ev) {
+  if (!PK.open) return;
+  if (ev.button !== 3 && ev.button !== 4) return;
+  ev.preventDefault();
+  var now = Date.now();
+  if (now - pkSideAt < 250) return;
+  pkSideAt = now;
+  if (ev.button === 3) pkBack();
+  else pkForward();
+}
+addEventListener('mouseup', pkOnSideButton, true);
+addEventListener('auxclick', pkOnSideButton, true);
+
+function startConsole() {
+  // 控制台自己的页内窗口消息分发（与显示窗共用同一个 Rust handler）。
+  window.chrome.webview.addEventListener('message', function (ev) {
+    var m = ev.data;
+    if (typeof m === 'string') { try { m = JSON.parse(m); } catch (e) { return; } }
+    if (!m) return;
+    consoleOn(m);
+  });
+  // 只发 `console-ready` 一次握手：显示窗那条路径发的是 `{type:'ready'}`（含「换形象」语义），
+  // 控制台再发一遍会让宿主把它当成显示窗在申请配置回填 —— 两次 ready、两套回填。
+  consPost({ type: 'console-ready' });
+}
+
+// 显示窗才需要握手；控制台由 `startConsole` 走自己的消息。
+if (!IS_CONSOLE) post({ type: 'ready' });
+</script>
+</body></html>

@@ -820,6 +820,12 @@ fn handshake(
                         return Err(err("REALITY: CertificateVerify 过短"));
                     }
                     let sig_len = u16::from_be_bytes([body[2], body[3]]) as usize;
+                    // **签名长度必须 ≥ 1**（P1）：`sig_len == 0` 时下面切出空切片，
+                    // 验签必然失败，但报出来的是「验签失败」，掩盖了「对端根本没带签名」
+                    // 这个真问题。
+                    if sig_len < 1 {
+                        return Err(err("REALITY: CertificateVerify 签名长度非法（0）"));
+                    }
                     if body.len() < 4 + sig_len {
                         return Err(err("REALITY: CertificateVerify 签名长度越界"));
                     }
@@ -899,6 +905,11 @@ fn handshake(
     ))
 }
 
+/// 「对端发了 close_notify」的内部哨兵值：`read()` 见到它返回 `Ok(0)`。
+///
+/// TLS 1.3 的正常收尾是**加密的** `alert(close_notify)`；它不是错误，必须当成 EOF。
+const CLEAN_EOF: &str = "__lunac_reality_clean_eof__";
+
 /// 重建握手消息原始字节（类型 + 3 字节长度 + 正文）—— 进 transcript 的必须是这个形态。
 fn handshake_message_bytes(kind: u8, body: &[u8]) -> Vec<u8> {
     let mut raw = Vec::with_capacity(body.len() + 4);
@@ -925,7 +936,14 @@ impl RealityStream {
         if self.raw.len() < 5 {
             return Ok(false);
         }
+        // 记录长度是**对端控的**：TLS 1.3 上限 2^14 + 256，超出必是脏数据，早拒。
+        if self.raw[0] == CONTENT_APPLICATION_DATA && self.raw[1] != 0x03 {
+            return Err(err("REALITY: 记录版本不是 0x03xx"));
+        }
         let len = u16::from_be_bytes([self.raw[3], self.raw[4]]) as usize;
+        if len > MAX_RECORD + 2048 {
+            return Err(format!("REALITY: 记录长度 {len} 超过上限"));
+        }
         if self.raw.len() < 5 + len {
             return Ok(false);
         }
@@ -945,7 +963,21 @@ impl RealityStream {
                 self.plain.extend_from_slice(&plain);
                 Ok(true)
             }
-            CONTENT_ALERT => Err(format!("REALITY: 对端发来 alert（{}）", alert_text(&plain))),
+            CONTENT_CHANGE_CIPHER_SPEC => {
+                // 握手之后还发 CCS（TLS 1.3 允许用于防中间设备卡顿）—— 跳过，别当错误。
+                // 旧实现落到 `_ => return Err`，真机上出现过「记录解密好的连接被莫名拒掉」。
+                Ok(true)
+            }
+            CONTENT_ALERT => {
+                // **加密的 close_notify = 干净的 EOF**（P1）：服务端正常关连接时发的是
+                // 加密 alert(close_notify)。旧实现把它当错误（`对端发来 alert`），
+                // 于是每次「服务端优雅收尾」都变成代理侧报错。
+                if plain.len() >= 2 && plain[1] == 0 {
+                    Err(CLEAN_EOF.to_string())
+                } else {
+                    Err(format!("REALITY: 对端发来 alert（{}）", alert_text(&plain)))
+                }
+            }
             CONTENT_HANDSHAKE => {
                 // 握手之后的 NewSessionTicket / KeyUpdate：前一概忽略，后者我们没有实现
                 if plain.first() == Some(&HS_KEY_UPDATE) {
@@ -970,6 +1002,8 @@ impl Read for RealityStream {
             match self.poll_record() {
                 Ok(true) => continue,
                 Ok(false) => {}
+                // `close_notify` ⇒ 干净 EOF（读 0），不是错误。
+                Err(message) if message == CLEAN_EOF => return Ok(0),
                 Err(message) => return Err(io::Error::new(io::ErrorKind::InvalidData, message)),
             }
             let mut chunk = [0u8; 8192];
@@ -988,7 +1022,7 @@ impl Write for RealityStream {
         for chunk in data.chunks(MAX_RECORD) {
             self.write_keys
                 .seal(CONTENT_APPLICATION_DATA, chunk, &mut out)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+                .map_err(io::Error::other)?;
         }
         self.inner.write_all(&out)?;
         Ok(data.len())
@@ -1015,6 +1049,9 @@ pub fn connect(mut inner: BoxStream, node: &Node) -> Result<BoxStream, String> {
     if node.ws.is_some() || node.http.is_some() || node.extra.is_some() {
         return Err(err("REALITY: 只支持裸 TCP（不能与 ws / http / h2 叠用）"));
     }
+    // 握手期间的读超时（P1）：对端接了 TCP 却一个字节都不回时必须有上限。
+    // 握手完成后由 `transport::connect_transport` 清掉，避免影响长连接。
+    let _ = inner.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
     let (read_keys, write_keys) = handshake(&mut inner, node, reality)?;
     Ok(Box::new(RealityStream {
         inner,
@@ -1024,6 +1061,12 @@ pub fn connect(mut inner: BoxStream, node: &Node) -> Result<BoxStream, String> {
         plain: Vec::new(),
     }))
 }
+
+/// 握手阶段的读超时（P1）：对端接上 TCP 之后一直不说话时不能永久挂起。
+///
+/// 由 [`connect`] 设、握手完成后由调用方（`transport::connect_transport`）清掉；
+/// 这里只在握手期间兜一个上限，超时就报「握手超时」而不是让面板一直转圈。
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[cfg(test)]
 mod tests {
@@ -1201,7 +1244,7 @@ mod tests {
     fn der_tlv_reads_long_form_length() {
         // 0x30 0x81 0x80 + 128 字节：长形式长度
         let mut der = vec![0x30, 0x81, 0x80];
-        der.extend(std::iter::repeat(0x00).take(128));
+        der.extend(std::iter::repeat_n(0x00, 128));
         let (tag, start, len, next) = der_tlv(&der, 0).unwrap();
         assert_eq!((tag, start, len, next), (0x30, 3, 128, 131));
         // 截断必须报错而不是静默取 0

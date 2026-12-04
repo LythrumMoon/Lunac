@@ -50,6 +50,26 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// 诊断 / 并行开发用的实例名后缀（`LUNAC_SINGLE_SUFFIX=smoke`）。
+///
+/// 默认空 = 原来的单实例行为；设了它就能让 debug 构建与已安装的 Lunac 同时跑
+/// （运行时冒烟测试用，见 `docs/crash-logs.md` 的自测段）。
+#[cfg(target_os = "windows")]
+fn object_name(base: &str) -> String {
+    let suffix = std::env::var("LUNAC_SINGLE_SUFFIX").unwrap_or_default();
+    let cleaned: String = suffix
+        .trim()
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '.' || *ch == '_' || *ch == '-')
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}.{cleaned}")
+    }
+}
+
 /// 尝试成为唯一实例。`true` = 首个实例；`false` = 已有实例在跑（调用方 signal 后退出）。
 ///
 /// 创建失败（极端情况，如安全策略拦下）时**放行**：单实例是体验保护，
@@ -58,7 +78,8 @@ fn wide(s: &str) -> Vec<u16> {
 pub fn acquire() -> bool {
     use win::*;
 
-    let name = wide(MUTEX_NAME);
+    let mutex_name = object_name(MUTEX_NAME);
+    let name = wide(&mutex_name);
     let handle = unsafe { CreateMutexW(0, 0, name.as_ptr()) };
     if handle == 0 {
         eprintln!("[lunac-single] CreateMutexW 失败 → 放行（本次不做单实例限制）");
@@ -73,7 +94,7 @@ pub fn acquire() -> bool {
     MUTEX.store(handle, Ordering::SeqCst);
 
     // 唤出事件随首实例一起建：auto-reset（manual_reset=0），被 Wait 消费后系统自动复位。
-    let event_name = wide(EVENT_NAME);
+    let event_name = wide(&object_name(EVENT_NAME));
     let event = unsafe { CreateEventW(0, 0, 0, event_name.as_ptr()) };
     if event == 0 {
         eprintln!("[lunac-single] CreateEventW 失败 → 再次启动不会唤出窗口");
@@ -116,7 +137,7 @@ fn start_activate_listener() {
 pub fn signal_existing() -> bool {
     use win::*;
 
-    let name = wide(EVENT_NAME);
+    let name = wide(&object_name(EVENT_NAME));
     let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
     if event == 0 {
         return false;

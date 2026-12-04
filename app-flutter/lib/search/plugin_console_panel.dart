@@ -15,7 +15,9 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 
 import '../platform/plugin_runtime.dart';
+import '../platform/plugin_teardown.dart';
 import '../theme.dart';
+import '../widgets/lunac_controls.dart';
 
 /// 面板所属的 owner（关窗时按它收进程）。
 const String kPluginRuntimeOwner = 'plugin-console';
@@ -83,7 +85,10 @@ class _PluginConsolePanelState extends State<PluginConsolePanel> {
     _disposed = true;
     _timer?.cancel();
     // 面板关掉 = 它起的 sidecar 一并收掉（v1 契约 ⑥）。
-    widget.bridge.stopOwner(kPluginRuntimeOwner);
+    // CMD-056：只调一次 —— 关窗是「先拆引擎、再卸载面板」，把这条收工 Future
+    // 登记给 `plugin_window_main`，让它在通知原生关窗之前等 stopOwner 回执
+    // （否则引擎一拆，回执回来就是野指针）。以前还额外直接调了一遍，等于发了两次。
+    registerPluginTeardown(widget.bridge.stopOwner(kPluginRuntimeOwner));
     _method.dispose();
     _params.dispose();
     _httpMethod.dispose();
@@ -146,20 +151,27 @@ class _PluginConsolePanelState extends State<PluginConsolePanel> {
     if (_disposed) {
       return;
     }
+    // 一次 `setState` 写完所有字段：在 `setState` 回调里再调 `_note`（它自己也
+    // `setState`）就是嵌套 setState，调试期会直接抛断言。
+    final String? note;
+    final bool isError;
+    if (result.needsTrust) {
+      note = '这个插件要起自己的本机进程，请先确认下面的内容';
+      isError = false;
+    } else if (result.started) {
+      note = result.port == null
+          ? '已启动（stdio 通道）'
+          : '已启动（http 通道，端口 ${result.port}）';
+      isError = false;
+    } else {
+      note = result.error.isEmpty ? '启动失败' : result.error;
+      isError = true;
+    }
     setState(() {
       _busy = false;
       _pendingTrust = result.needsTrust ? result : null;
-      if (result.needsTrust) {
-        _note('这个插件要起自己的本机进程，请先确认下面的内容');
-      } else if (result.started) {
-        _note(
-          result.port == null
-              ? '已启动（stdio 通道）'
-              : '已启动（http 通道，端口 ${result.port}）',
-        );
-      } else {
-        _note(result.error.isEmpty ? '启动失败' : result.error, error: true);
-      }
+      _message = note;
+      _messageIsError = isError;
     });
     _load();
   }
@@ -195,7 +207,7 @@ class _PluginConsolePanelState extends State<PluginConsolePanel> {
       _note(reply.error, error: true);
       return;
     }
-    _note(remember ? '已信任并记住（写 config/plugin-trusted.json）' : '已信任（仅本次）');
+    _note(remember ? '已信任并记住（写 config/plugins/trusted.json）' : '已信任（仅本次）');
     setState(() => _pendingTrust = null);
     await _start();
   }
@@ -211,6 +223,24 @@ class _PluginConsolePanelState extends State<PluginConsolePanel> {
       _pendingTrust = null;
     });
     _note(reply.ok ? '已拒绝（本会话内不再询问）' : reply.error, error: !reply.ok);
+    _load();
+  }
+
+  /// 撤销已给的信任（落盘那份一起清掉，在跑的 sidecar 也会被收回）。
+  Future<void> _revoke() async {
+    setState(() => _busy = true);
+    final reply = await widget.bridge.revokeTrust(widget.pluginId);
+    if (_disposed) {
+      return;
+    }
+    setState(() {
+      _busy = false;
+      _pendingTrust = null;
+    });
+    _note(
+      reply.ok ? '已撤销信任（进程已收掉，下次启动会重新询问）' : reply.error,
+      error: !reply.ok,
+    );
     _load();
   }
 
@@ -394,6 +424,16 @@ class _PluginConsolePanelState extends State<PluginConsolePanel> {
               _button('停止', onPressed: _busy ? null : _stop, danger: true)
             else
               _button('启动', onPressed: _busy ? null : _start),
+          // 已信任的插件要能**收回**授权：撤销后 sidecar 立刻停，下次启动重新问。
+          if (status?.trusted == true)
+            Padding(
+              padding: const EdgeInsets.only(left: 6),
+              child: _button(
+                '撤销信任',
+                onPressed: _busy ? null : _revoke,
+                danger: true,
+              ),
+            ),
           // 独立窗：置顶 / 最小化 / 关闭 常驻右上角（用户 2026-11-20 口径）。
           if (widget.windowControls != null) ...[
             const SizedBox(width: 6),
@@ -737,23 +777,18 @@ class _PluginConsolePanelState extends State<PluginConsolePanel> {
     );
   }
 
+  /// 行内按钮：统一走 [LunacButton]（6px 硬角 + 1px 发丝描边）。
+  /// 文案 / 回调与禁用语义不变，只把原来手写的 `TextButton` 样式换成共享基元。
   Widget _button(
     String label, {
     VoidCallback? onPressed,
     bool danger = false,
   }) {
-    final color = danger ? LunacColors.danger : LunacColors.accent;
-    return TextButton(
+    return LunacButton(
+      label: label,
+      tone: danger ? LunacButtonTone.danger : LunacButtonTone.primary,
+      compact: true,
       onPressed: onPressed,
-      style: TextButton.styleFrom(
-        minimumSize: const Size(0, 26),
-        padding: const EdgeInsets.symmetric(horizontal: 10),
-        foregroundColor: color,
-        side: BorderSide(color: color.withValues(alpha: onPressed == null ? 0.2 : 0.5)),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
-        textStyle: const TextStyle(fontSize: 11),
-      ),
-      child: Text(label),
     );
   }
 
@@ -771,20 +806,7 @@ class _PluginConsolePanelState extends State<PluginConsolePanel> {
         fontSize: 11.5,
         fontFamily: mono ? 'Consolas' : null,
       ),
-      decoration: InputDecoration(
-        hintText: hint,
-        hintStyle: TextStyle(color: LunacColors.textMuted, fontSize: 10.5),
-        isDense: true,
-        contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
-        border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(6),
-          borderSide: BorderSide(color: LunacColors.border),
-        ),
-        enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(6),
-          borderSide: BorderSide(color: LunacColors.border),
-        ),
-      ),
+      decoration: lunacInputDecoration(hintText: hint),
     );
   }
 }

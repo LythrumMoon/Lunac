@@ -13,6 +13,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'platform/appearance.dart';
+import 'platform/host_log.dart';
 import 'search/attachment_chip.dart';
 import 'search/drawer_metrics.dart';
 import 'theme.dart';
@@ -22,6 +23,15 @@ const MethodChannel _channel = MethodChannel('lunac/attach');
 /// 第二个 engine 的实际入口在 `lib/main.dart`（entrypoint 必须落在根库），
 /// 那边转调这里。
 void runAttachmentDrawerApp() {
+  // 每个 engine 独立：日志 / 崩溃钩子各装一次（否则抽屉里的异常不会落盘）。
+  initHostLog();
+  WidgetsFlutterBinding.ensureInitialized();
+  installDartLogHooks();
+  // 2026-11-26（CMD-024 / P1-8）：抽屉也是独立 engine，图片缓存照样有默认的
+  // 100MB / 1000 张。它只画文件名与图标，压到 100 张 / 16MB 完全够用。
+  PaintingBinding.instance.imageCache
+    ..maximumSize = 100
+    ..maximumSizeBytes = 16 << 20;
   // 每个 engine 有独立的 Dart 静态区：主窗口选的主题要在各窗口自己再套一次。
   applySavedTheme();
   // 主窗设置里换主题 / 改配色后，抽屉不用重开也能跟上（v1 是同一个 WebView）。
@@ -182,7 +192,8 @@ class _DrawerPageState extends State<_DrawerPage>
       ),
       child: IconButton(
         tooltip: '清空全部附件',
-        icon: const Icon(Icons.delete_sweep_outlined, size: 16),
+        // 用户明确要求用「×」：与单个附件的删除按钮同形，含义是「全部关掉」。
+        icon: const Icon(Icons.close, size: 16),
         color: LunacColors.textDim,
         visualDensity: VisualDensity.compact,
         padding: const EdgeInsets.symmetric(horizontal: 6),

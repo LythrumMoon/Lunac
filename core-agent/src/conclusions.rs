@@ -149,6 +149,17 @@ fn dedup_key(c: &Conclusion) -> String {
     format!("{}\u{1}{}", c.status, c.conclusion)
 }
 
+/// 旧版机械瘦身遗留的占位结论标记（CMD-075）。
+///
+/// 这些条目零事实价值，还会诱导模型「re-run to recover」反复重读。新代码不再生成，
+/// 但索引是 append-only 的 —— 读盘时把历史遗留项一并滤掉，避免它们继续出现在检索 / UI 里。
+const LEGACY_ELIDED_PLACEHOLDER: &str = "consulted earlier (result elided; re-run to recover)";
+
+/// 是否是旧版机械瘦身遗留的占位结论。
+fn is_legacy_elided_placeholder(c: &Conclusion) -> bool {
+    c.conclusion.contains(LEGACY_ELIDED_PLACEHOLDER)
+}
+
 /// 读取某一作用域的全部结论（坏行跳过；只留最近 `MAX_LOAD_ENTRIES` 条）。
 pub fn load(dir: &Path, scope: MemoryScope) -> Vec<Conclusion> {
     let path = path_for(dir, scope);
@@ -163,7 +174,10 @@ pub fn load(dir: &Path, scope: MemoryScope) -> Vec<Conclusion> {
         }
         // 坏行（被截断 / 手改）一律跳过 —— 索引是锦上添花，读不出就当没有，绝不阻断主流程。
         if let Ok(c) = serde_json::from_str::<Conclusion>(line) {
-            out.push(c);
+            // CMD-075：历史遗留的占位结论不再参与检索 / 注入 / UI。
+            if !is_legacy_elided_placeholder(&c) {
+                out.push(c);
+            }
         }
     }
     if out.len() > MAX_LOAD_ENTRIES {
@@ -365,37 +379,6 @@ pub fn extract_from_dropped(dropped: &[Value], meta: &Meta) -> Vec<Conclusion> {
     out
 }
 
-/// 从被瘦身（elide）的可重现工具结果里抽「查过什么」的指针条目。
-///
-/// 传入的每个 `Value` 是一条**合成的 tool_use 消息**（工具名 + 入参）—— 由 `compact_history`
-/// 在把结果替换成占位串前抄下来。为什么也要抽：结果文本虽可重跑拿回，但「查过哪里」这个
-/// **指针**本身是有价值的（重跑时知道去哪跑）。`status=verified`（当时确实跑成了）。
-pub fn extract_from_elided(elided: &[Value], meta: &Meta) -> Vec<Conclusion> {
-    let mut out: Vec<Conclusion> = Vec::new();
-    for msg in elided {
-        let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
-            continue;
-        };
-        for block in blocks {
-            if block.get("type").and_then(Value::as_str) != Some("tool_use") {
-                continue;
-            }
-            let name = block.get("name").and_then(Value::as_str).unwrap_or("");
-            let input = block.get("input").cloned().unwrap_or(Value::Null);
-            let refs = refs_from_input(&input);
-            let args = crate::tools::summarize_args(&input);
-            out.push(meta.materialize(Partial {
-                status: STATUS_VERIFIED.to_string(),
-                conclusion: format!("{name} consulted earlier (result elided; re-run to recover)"),
-                keywords: extract_identifiers(&args),
-                refs,
-                reason: String::new(),
-            }));
-        }
-    }
-    out
-}
-
 /// `tool_result` 的文本（字符串或文本块数组），截断到 400 字 —— 只给失败原因用。
 fn tool_result_text(block: &Value) -> String {
     let joined = match block.get("content") {
@@ -493,7 +476,7 @@ fn urls_from_text(text: &str) -> Vec<Ref> {
             url.push(c);
         }
         let value = url
-            .trim_end_matches(|c: char| matches!(c, ',' | ';' | ':' | '.' | '!' | '?' | '(' | '[' | '{'))
+            .trim_end_matches([',', ';', ':', '.', '!', '?', '(', '[', '{'])
             .to_string();
         if is_url(&value) && !out.iter().any(|r| r.value == value) {
             out.push(Ref { kind: "url".to_string(), value: value.chars().take(200).collect() });
@@ -752,7 +735,7 @@ pub fn retrieve(
 
     let mut scored: Vec<(f64, Conclusion)> = entries
         .into_iter()
-        .zip(raw.into_iter())
+        .zip(raw)
         .map(|(e, r)| {
             let relevance = {
                 let bm25_norm = if max_raw > 0.0 { r / max_raw } else { 0.0 };
@@ -976,6 +959,33 @@ mod tests {
         let g = load(&dir, MemoryScope::Global);
         assert_eq!(g.len(), entries.len(), "重复项必须去重");
         assert!(load(&dir, MemoryScope::Pet).is_empty(), "按 scope 分家：global 不掺 pet");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CMD-075：旧版机械瘦身写进索引的占位结论在读取时被滤掉，真实结论原样保留。
+    #[test]
+    fn legacy_elided_placeholders_are_ignored_on_load() {
+        let dir = std::env::temp_dir().join(format!("lunac-concl-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let m = meta(MemoryScope::Global);
+        let real = m.materialize(Partial {
+            status: STATUS_VERIFIED.to_string(),
+            conclusion: "parse_args 的修复已在 src/main.rs 生效".to_string(),
+            keywords: vec!["src/main.rs".to_string()],
+            refs: vec![Ref { kind: "file".to_string(), value: "src/main.rs".to_string() }],
+            reason: String::new(),
+        });
+        let placeholder = m.materialize(Partial {
+            status: STATUS_VERIFIED.to_string(),
+            conclusion: "Read consulted earlier (result elided; re-run to recover)".to_string(),
+            keywords: Vec::new(),
+            refs: Vec::new(),
+            reason: String::new(),
+        });
+        append(&dir, MemoryScope::Global, &[real, placeholder]);
+        let loaded = load(&dir, MemoryScope::Global);
+        assert_eq!(loaded.len(), 1, "旧占位结论必须被过滤：{loaded:?}");
+        assert!(loaded[0].conclusion.contains("parse_args"), "真实结论必须保留");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -6,7 +6,7 @@
 //!
 //! ## 口径（单一真相源）
 //!
-//! · 路径 `<exe 根>/ModuleData/plugins/<id>/kv.json`，形状
+//! · 路径 `<exe 根>/state/apps/<id>/kv.json`，形状
 //!   `{"version":1,"values":{"<key>": <任意 JSON>}}`；
 //! · 写盘用**临时文件 + rename**（与 `mcp_config.rs` / `settings.rs` 同口径）——
 //!   写坏不会毁掉已有数据；读坏时**不静默清空**，而是拒绝并让用户决定（见 `read_store`）；
@@ -44,9 +44,9 @@ const VERSION: u64 = 1;
 /// 进程级互斥（宿主是单进程），比每个插件一把锁简单且没有泄漏。
 static KV_LOCK: Mutex<()> = Mutex::new(());
 
-/// 插件存储目录：`<exe 根>/ModuleData/plugins/<id>`。
+/// 插件存储目录：`<exe 根>/state/apps/<id>`（CMD-091 持久状态桶）。
 pub fn kv_dir(root: &Path, id: &str) -> PathBuf {
-    root.join("ModuleData").join("plugins").join(id)
+    crate::paths::plugin_data_of(root, id)
 }
 
 fn kv_path(root: &Path, id: &str) -> PathBuf {
@@ -62,7 +62,7 @@ pub fn get_json(root: &Path, id: &str, key: &str) -> String {
             .to_string();
     }
     let _guard = KV_LOCK.lock();
-    let values = match read_values(root, &id) {
+    let values = match read_values(root, id) {
         Ok(values) => values,
         Err(reason) => {
             return json!({ "ok": false, "key": key, "found": false, "value": Value::Null, "error": reason })
@@ -291,6 +291,9 @@ fn size_of(root: &Path, id: &str) -> usize {
 }
 
 /// 插件 id：`[A-Za-z0-9._-]`、≤64 字符、不许 `.` / `..`（挡住路径穿越）。
+///
+/// 与 `plugin_market::is_safe_id` **同一套判据**（大小写 / 字符集 / 长度 / 点号）。
+/// 市场里合法的 id 必须写不进「插件自己写不了 kv」这种缝 —— 改这里必须同时改 `plugin_market`。
 fn check_id(id: &str) -> Result<(), String> {
     if id.is_empty() {
         return Err("插件 id 不能为空".to_string());
@@ -298,18 +301,24 @@ fn check_id(id: &str) -> Result<(), String> {
     if id.chars().count() > MAX_ID_CHARS {
         return Err(format!("插件 id 太长（上限 {MAX_ID_CHARS} 字符）"));
     }
-    if id == "." || id == ".." {
+    if id == "." || id == ".." || id.starts_with('.') || id.contains("..") {
         return Err("插件 id 不合法".to_string());
     }
     if !id
         .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.')
+        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-' || ch == '.')
     {
         return Err(format!(
             "插件 id 只能包含字母 / 数字 / `.` / `_` / `-`（收到 {id}）"
         ));
     }
     Ok(())
+}
+
+/// 给 `plugin_market` 的等价性测试用：把私有的 id 校验露出来（**只限测试**）。
+#[cfg(test)]
+pub fn check_id_for_test(id: &str) -> Result<(), String> {
+    check_id(id)
 }
 
 /// 键：非空、≤128 字符、不含控制字符（键会原样进 JSON 与界面）。

@@ -17,6 +17,19 @@ class FlutterWindow : public Win32Window {
   explicit FlutterWindow(const flutter::DartProject& project);
   virtual ~FlutterWindow();
 
+  // CMD-078: single-engine attachment drawer.
+  //
+  // Grows the window leftwards by |extra_width_dip| so the search bar (and the
+  // results panel below it) keeps its exact screen position: |left| moves left
+  // by the same amount the width grows. The applied width is clamped to the
+  // monitor work area and returned in DIP (0 when nothing could be applied).
+  // Repeated calls replace the previous extra width instead of stacking it.
+  int ExpandLeft(int extra_width_dip);
+
+  // Restores the collapsed width from the current right edge (so a window that
+  // was dragged while the drawer was open still collapses sensibly).
+  void CollapseLeft();
+
  protected:
   // Win32Window:
   bool OnCreate() override;
@@ -28,6 +41,12 @@ class FlutterWindow : public Win32Window {
   // The project to run.
   flutter::DartProject project_;
 
+  // Liveness token for engine callbacks (`SetNextFrameCallback`). Capturing
+  // `this` by reference in the first-frame callback is a use-after-free: the
+  // engine can still deliver that frame while the window is being torn down.
+  // Callbacks capture the shared_ptr value and bail when it reads false.
+  std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
+
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
 
@@ -35,9 +54,10 @@ class FlutterWindow : public Win32Window {
   // Channel name / method name must match lib/platform/drop.dart.
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> drop_channel_;
 
-  // Attachment drawer bridge (main engine side). The drawer itself is a second
-  // window / engine, see attachment_window.h. Channel name must match
-  // lib/platform/attachment_window.dart.
+  // Legacy attachment bridge (main engine side). CMD-078 moved the drawer into
+  // this same engine, so `search_page.dart` no longer calls "set" / "warmUp";
+  // the channel and `attachment_window.h` stay only as a compatibility surface
+  // for older builds. Channel name must match lib/platform/attachment_window.dart.
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       attach_channel_;
 
@@ -63,6 +83,17 @@ class FlutterWindow : public Win32Window {
   // path list. Channel name must match lib/platform/clipboard_files.dart.
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       clipboard_channel_;
+
+  // CMD-078: window-shape bridge for the inline attachment drawer. Channel name
+  // must match lib/platform/app_window.dart.
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      app_window_channel_;
+
+  // Collapsed (drawer closed) window geometry, captured on the first expansion.
+  // Only |right| / width are authoritative: ExpandLeft / CollapseLeft anchor on
+  // the current right edge so the window can be dragged while expanded.
+  RECT collapsed_rect_ = {};
+  bool left_expanded_ = false;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

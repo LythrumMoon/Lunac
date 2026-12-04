@@ -18,7 +18,7 @@
 //!   = 清单写死的端口可连（第三方 http 服务不会说我们的握手行）；
 //! · `request` 走 stdio：`{"id":N,"method":"…","params":…}` → `{"id":N,"result":…}` /
 //!   `{"id":N,"error":{"message":"…"}}`；无 `id` 的行是主动推事件；
-//! · **信任门**：`config/plugin-trusted.json`，指纹 = `sha256(id + command + sha256)`
+//! · **信任门**：`config/plugins/trusted.json`，指纹 = `sha256(id + command + sha256)`
 //!   前 16 hex —— 命令或校验和一变，旧信任立即失效；
 //! · 进程绑 Panel 生命周期（`owner`），`stop_owner` 一次收掉；spawn 之后立刻进
 //!   Job Object（宿主崩溃时内核收掉，见 [`crate::child_job`]）；
@@ -55,8 +55,14 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 /// Windows `CREATE_NO_WINDOW`：不弹控制台（stdio 管道照常可用）。
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-/// 信任记录文件名（落在 `<exe 根>\config\`）。
-const TRUST_FILE: &str = "plugin-trusted.json";
+/// 信任记录文件名（落在 `<exe 根>\config\plugins\`）。
+///
+/// CMD-056：必须是 `trusted.json` —— `paths.rs`（`plugins_config_dir`）与
+/// `migration.rs` 的搬家表都按这个名字写。以前这里是 `plugin-trusted.json`，
+/// 于是用户授权后重开就又被问一次（读到的是另一个空文件）。
+const TRUST_FILE: &str = "trusted.json";
+/// 迁移前的旧文件名（同目录），读不到新文件时回退（CMD-056）。
+const LEGACY_TRUST_FILE: &str = "plugin-trusted.json";
 /// `restart = on-failure` 的最大重启次数（超出即如实报错，不无限重试）。
 const MAX_RESTARTS: u32 = 3;
 /// 每个插件保留的事件条数（轮询用，超出丢最旧的）。
@@ -65,6 +71,12 @@ const MAX_EVENTS: usize = 200;
 const MAX_METHOD_CHARS: usize = 128;
 
 /// 一条活着的 sidecar 会话（按插件 id 唯一）。
+///
+/// **`stdin` 不在这里**（P1-20）：往 sidecar 写一行是一次阻塞的系统调用，
+/// 管道满时（sidecar 正忙、暂不读 stdin）会卡住。旧实现是握着整张 `sessions()`
+/// 表锁卡住的 —— 那一刻所有插件/面板相关的调用（`status_json`、`events_json`、
+/// 别的插件的 `request`）全部堵死。现在管的管道有自己的锁（见 [`input_of`]），
+/// 表锁只负责「谁在跑」这张表的增删改。
 struct Session {
     /// 起它的 `owner`（面板 / 窗口）—— `stop_owner` 据此收进程。
     owner: String,
@@ -75,7 +87,6 @@ struct Session {
     /// 插件目录（重起时原样复用）。
     dir: PathBuf,
     child: Child,
-    stdin: ChildStdin,
     /// 独立 job（只有清单配置了资源上限时才存在；`Drop` 关闭句柄即收掉残留子进程）。
     job: Option<child_job::Job>,
     /// http 端口（stdio-only 时为 `None`）。
@@ -83,12 +94,84 @@ struct Session {
     next_id: u64,
     /// 已重启次数。
     attempts: u32,
+    /// 会话代际（Bug 16）：每次重起 +1。stdout / stderr 读线程带着自己那一代收尾，
+    /// 代际不匹配就什么都不做 —— 否则**旧读线程的 EOF 会把刚重起好的会话判死**。
+    ///
+    /// 会话里的这份是「出生代际」，只用于诊断与一致性检查（权威值在 `generations()`）。
+    #[allow(dead_code)]
+    generation: u64,
+}
+
+/// 每条会话的 stdin 所有权（按插件 id）。见 [`Session`] 上的说明。
+///
+/// 每个插件一把**固定**的 stdin 锁；进程内不同插件的管道各写各的，互不相干。
+type InputSlot = &'static Mutex<Option<ChildStdin>>;
+static INPUT_SLOTS: OnceLock<Mutex<HashMap<String, InputSlot>>> = OnceLock::new();
+
+/// 拿某个插件的 stdin 锁（**只锁这一条管道**，不锁 sessions 表）。
+/// 顺序纪律：任何时候都不允许在持 `sessions()` 锁时调用 `write_line`。
+fn input_of(plugin_id: &str) -> &'static Mutex<Option<ChildStdin>> {
+    let slots = INPUT_SLOTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = slots.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(plugin_id.to_string())
+        .or_insert_with(|| Box::leak(Box::new(Mutex::new(None))))
+}
+
+/// 把 stdin 所有权登记到该插件的槽位（`None` = 关掉/没有）。
+///
+/// 两个必须守住的细节：
+///  · 绝不在持 `sessions()` 时进入 → 锁序永远是 sessions → inputs，没有反向路径；
+///  · 换下来的**旧管道在槽位锁之外 drop**：`ChildStdin::drop` 要 `CloseHandle`，
+///    不是纯内存动作，握着槽位锁做它会拖住该插件的下一次写。
+fn set_input(plugin_id: &str, stdin: Option<ChildStdin>) {
+    let slot = input_of(plugin_id);
+    let old = {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *guard, stdin)
+    };
+    drop(old);
+}
+
+/// 把「刚重起出来的进程」登记回 `sessions()`。
+/// **调用时不能持 `sessions()` 锁**（否则又变成「表锁罩着管道」）。
+fn flush_pending_input(plugin_id: &str, pending: Option<ChildStdin>) {
+    set_input(plugin_id, pending);
+}
+
+/// 重起所需的一切（在表锁里取出、在锁外使用）。
+///
+/// Bug 4：退避 `sleep` + `spawn` + `wait_ready` **一律在 `sessions()` 之外**做，
+/// 否则一次重起会把整张表（也就是所有插件面板的轮询）锁死 3 秒。
+struct RestartPlan {
+    root: PathBuf,
+    dir: PathBuf,
+    spec: SidecarSpec,
+    attempts: u32,
+}
+
+/// 往会话的 stdin 写一行（**锁外阻塞**：只持有该管道自己的锁）。
+///
+/// 管道写满时这里会等（sidecar 正忙、暂时不读 stdin 是正常状况），但等的只是
+/// 这一条管道的那把锁 —— `sessions()` 表、其他插件、宿主轮询全都不受影响。
+fn write_line(plugin_id: &str, line: &str) -> Result<(), String> {
+    let slot = input_of(plugin_id);
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(stdin) = guard.as_mut() else {
+        return Err(format!("sidecar 未启动：{plugin_id}"));
+    };
+    if let Err(e) = writeln!(stdin, "{line}").and_then(|_| stdin.flush()) {
+        *guard = None;
+        return Err(format!("写 sidecar stdin 失败：{e}"));
+    }
+    Ok(())
 }
 
 /// 一次「起进程 + 等 ready」的产物（还没进 sessions 表）。
 struct Proc {
     child: Child,
-    stdin: ChildStdin,
+    /// 管道所有权：交由 [`set_input`] 登记到该插件的槽位（不进 `Session`）。
+    stdin: Option<ChildStdin>,
     job: Option<child_job::Job>,
     port: Option<u16>,
 }
@@ -136,6 +219,17 @@ fn exits() -> &'static Mutex<HashMap<String, String>> {
     S.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// 每个插件的会话代际（Bug 16）：重起一次 +1，旧读线程据此确认自己已过期。
+fn generations() -> &'static Mutex<HashMap<String, u64>> {
+    static S: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 当前代际（没起过 = 0）。
+fn current_generation(id: &str) -> u64 {
+    lock(generations()).get(id).copied().unwrap_or(0)
+}
+
 fn lock<T>(m: &'static Mutex<T>) -> MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -143,15 +237,35 @@ fn lock<T>(m: &'static Mutex<T>) -> MutexGuard<'static, T> {
 // ── 信任门 ────────────────────────────────────────────────────────────────
 
 fn trust_path(root: &Path) -> PathBuf {
-    root.join("config").join(TRUST_FILE)
+    crate::paths::plugins_config_dir(root).join(TRUST_FILE)
+}
+
+/// 旧位置的两个候选：`config/plugins/plugin-trusted.json`（同名目录里的旧名）与
+/// `config/plugin-trusted.json`（六桶布局之前的位置）。
+fn legacy_trust_paths(root: &Path) -> [PathBuf; 2] {
+    [
+        crate::paths::plugins_config_dir(root).join(LEGACY_TRUST_FILE),
+        crate::paths::config_dir(root).join(LEGACY_TRUST_FILE),
+    ]
 }
 
 /// 读信任记录。**任何失败都当「没有记录」**（读不出 / 坏掉一律按不信任）。
-fn load_trust(root: &Path) -> BTreeMap<String, Vec<String>> {
-    let Ok(text) = std::fs::read_to_string(trust_path(root)) else {
-        return BTreeMap::new();
-    };
-    serde_json::from_str(&text).unwrap_or_default()
+///
+/// CMD-056：新文件不存在时回退旧文件名；读到就原样返回，`grant()` 下次会写到
+/// 新路径上（不在读路径上偷偷搬家，读函数保持只读）。
+pub(crate) fn load_trust(root: &Path) -> BTreeMap<String, Vec<String>> {
+    if let Ok(text) = std::fs::read_to_string(trust_path(root)) {
+        return serde_json::from_str(&text).unwrap_or_default();
+    }
+    for legacy in legacy_trust_paths(root) {
+        if let Ok(text) = std::fs::read_to_string(&legacy) {
+            let map: BTreeMap<String, Vec<String>> = serde_json::from_str(&text).unwrap_or_default();
+            if !map.is_empty() {
+                return map;
+            }
+        }
+    }
+    BTreeMap::new()
 }
 
 fn is_persistently_trusted(root: &Path, id: &str, fp: &str) -> bool {
@@ -161,17 +275,90 @@ fn is_persistently_trusted(root: &Path, id: &str, fp: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// 指纹 = `sha256(id \x1f command \x1f sha256)` 的前 8 字节（16 hex）。
+/// 指纹 = `sha256(id \x1f command \x1f sha256 \x1f args \x1f cwd \x1f transport \x1f …)` 前 16 hex。
 ///
-/// 覆盖所有会改变行为的字段：**命令一变 / 校验和一变 ⇒ 旧信任立即失效**（重新弹卡）。
+/// Bug 3：旧指纹只看 `id / command / sha256`，于是**改 `args` / `cwd` / `transport` /
+/// `allowLocalPorts` 不会失效旧信任** —— 一个被改过的清单能沿用用户对旧清单的授权。
+/// 现在把每一个会改变行为的字段都算进去（含 `env`，按 key 排序稳定序列化）。
 pub fn fingerprint(plugin_id: &str, spec: &SidecarSpec) -> String {
     let mut h = Sha256::new();
-    h.update(plugin_id.trim().as_bytes());
-    h.update([0x1f]);
-    h.update(spec.command.trim().as_bytes());
-    h.update([0x1f]);
-    h.update(spec.sha256.trim().as_bytes());
+    let push = |h: &mut Sha256, value: &str| {
+        h.update(value.as_bytes());
+        h.update([0x1f]);
+    };
+    // 空串与显式写了缺省值语义相同（`""` == `stdio` / `ndjson` / `never`）：
+    // 归一之后再进指纹，否则作者补一个显式缺省值就会白白让用户重授权一次。
+    let norm = |value: &str, fallback: &str| {
+        let v = value.trim().to_lowercase();
+        if v.is_empty() {
+            fallback.to_string()
+        } else {
+            v
+        }
+    };
+    push(&mut h, plugin_id.trim());
+    push(&mut h, spec.command.trim());
+    push(&mut h, spec.sha256.trim());
+    push(&mut h, &norm(&spec.transport, "stdio"));
+    push(&mut h, &norm(&spec.protocol, "ndjson"));
+    push(&mut h, spec.cwd.trim());
+    push(&mut h, &spec.port.to_string());
+    push(&mut h, &norm(&spec.restart, "never"));
+    push(&mut h, if spec.allow_local_any { "any" } else { "own" });
+    for arg in &spec.args {
+        push(&mut h, arg);
+    }
+    h.update([0x1e]);
+    for port in &spec.allow_local_ports {
+        push(&mut h, &port.to_string());
+    }
+    h.update([0x1e]);
+    // BTreeMap 已经是有序的，直接迭代即可得到稳定序列。
+    for (k, v) in &spec.env {
+        push(&mut h, k);
+        push(&mut h, v);
+    }
     hex(&h.finalize())[..16].to_string()
+}
+
+/// 吊销一个插件的**持久**信任（卸载 / 停用 / 用户点「撤销信任」时调）。
+///
+/// 只摘 `config/plugins/trusted.json` 里这个 id 的指纹，并同步清掉本会话的信任；
+/// **返回被摘掉的指纹条数**（0 = 本来就没记录，幂等成功）。
+pub fn revoke_trust(root: &Path, plugin_id: &str) -> Result<usize, String> {
+    let id = plugin_id.trim();
+    if !plugin_market::is_safe_id(id) {
+        return Err(format!("插件 id 非法：{plugin_id}"));
+    }
+    let mut map = load_trust(root);
+    let mut removed = map.remove(id).map(|v| v.len()).unwrap_or(0);
+    // 目录名 ≠ 清单 id 时，按目录名再摘一次（幂等）。
+    if let Some(dir) = plugin_market::resolve_plugin_dir(&plugin_market::plugins_dir(root), id) {
+        let name = dir
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if !name.is_empty() && name != id {
+            removed += map.remove(&name).map(|v| v.len()).unwrap_or(0);
+        }
+    }
+    let path = trust_path(root);
+    // CMD-056：新文件不存在但旧文件在（刚迁移过来的用户）时也要落盘，
+    // 否则撤销只改了内存表，重启后旧文件里的授权又回来了。
+    let has_legacy = legacy_trust_paths(root).iter().any(|p| p.exists());
+    if path.exists() || has_legacy {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("建 config 目录失败：{e}"))?;
+        }
+        let text = serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?;
+        std::fs::write(&path, text).map_err(|e| format!("写信任记录失败：{e}"))?;
+    }
+    // 本会话的指纹一并失效（否则撤销后仍能起）。
+    if let Some(spec) = spec_for(root, id).ok().map(|(_, spec)| spec) {
+        let fp = fingerprint(id, &spec);
+        lock(session_trusted()).remove(&fp);
+    }
+    Ok(removed)
 }
 
 fn spec_for(root: &Path, plugin_id: &str) -> Result<(PathBuf, SidecarSpec), String> {
@@ -202,7 +389,7 @@ pub fn grant(root: &Path, plugin_id: &str, remember: bool) -> Result<(), String>
     if remember {
         let mut map = load_trust(root);
         let entry = map.entry(plugin_id.trim().to_string()).or_default();
-        if !entry.iter().any(|x| *x == fp) {
+        if !entry.contains(&fp) {
             entry.push(fp);
         }
         let path = trust_path(root);
@@ -210,7 +397,14 @@ pub fn grant(root: &Path, plugin_id: &str, remember: bool) -> Result<(), String>
             std::fs::create_dir_all(parent).map_err(|e| format!("建 config 目录失败：{e}"))?;
         }
         let text = serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?;
-        std::fs::write(&path, text).map_err(|e| format!("写信任记录失败：{e}"))?;
+        // Bug 16：临时文件 + rename —— 直接 `fs::write` 中途断电会留下写了一半的信任表，
+        // 下次读到坏 JSON 就按「全部不信任」处理，用户得把所有插件重新授权一遍。
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, text.as_bytes()).map_err(|e| format!("写信任记录失败：{e}"))?;
+        std::fs::rename(&tmp, &path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("落盘信任记录失败：{e}")
+        })?;
     } else {
         lock(session_trusted()).insert(fp);
     }
@@ -308,6 +502,14 @@ pub fn start(root: &Path, owner: &str, plugin_id: &str) -> Value {
             g.remove(id);
         }
     }
+    // Bug 16：新会话代际 = 旧代际 + 1（旧的读线程据此认出自己已经过期）。
+    // `spawn_proc` 内部读的是**已经写好的**代际，所以这里必须先落盘再 spawn。
+    let generation = {
+        let mut g = lock(generations());
+        let slot = g.entry(id.to_string()).or_insert(0);
+        *slot += 1;
+        *slot
+    };
 
     // 新一轮启动：先清掉上一轮的退出原因 / 事件 / 待回包，避免把旧日志带给面板。
     lock(exits()).remove(id);
@@ -315,7 +517,7 @@ pub fn start(root: &Path, owner: &str, plugin_id: &str) -> Value {
     reset_log(id);
 
     match spawn_proc(root, id, &spec, &dir) {
-        Ok(p) => {
+        Ok(mut p) => {
             let port = p.port;
             let transport = if spec.transport.trim().is_empty() {
                 "stdio".to_string()
@@ -331,13 +533,14 @@ pub fn start(root: &Path, owner: &str, plugin_id: &str) -> Value {
                     spec,
                     dir,
                     child: p.child,
-                    stdin: p.stdin,
-                    job: p.job,
+                    job: p.job.take(),
                     port,
                     next_id: 1,
                     attempts: 0,
-                },
-            );
+                    generation,
+                },            );
+            // 管道所有权在**放掉表锁之后**登记：登记过程只碰这一条管道的锁。
+            set_input(id, p.stdin.take());
             started(id, port)
         }
         Err(reason) => json!({
@@ -419,6 +622,8 @@ fn spawn_proc(root: &Path, id: &str, spec: &SidecarSpec, dir: &Path) -> Result<P
 
     let stdin = child.stdin.take().ok_or("拿不到 sidecar stdin")?;
     let stdout = child.stdout.take().ok_or("拿不到 sidecar stdout")?;
+    // Bug 16：读线程带上本次会话代际 —— 重起之后的旧线程不论读到什么 EOF 都不再作数。
+    let generation = current_generation(id);
     if let Some(se) = child.stderr.take() {
         let pid = id.to_string();
         std::thread::spawn(move || {
@@ -432,7 +637,13 @@ fn spawn_proc(root: &Path, id: &str, spec: &SidecarSpec, dir: &Path) -> Result<P
     }
 
     let (ready_tx, ready_rx) = mpsc::channel();
-    spawn_reader(id.to_string(), root.to_path_buf(), BufReader::new(stdout), ready_tx);
+    spawn_reader(
+        id.to_string(),
+        root.to_path_buf(),
+        BufReader::new(stdout),
+        ready_tx,
+        generation,
+    );
 
     let ready_port = match wait_ready(spec, &ready_rx) {
         Ok(p) => p,
@@ -457,7 +668,7 @@ fn spawn_proc(root: &Path, id: &str, spec: &SidecarSpec, dir: &Path) -> Result<P
 
     Ok(Proc {
         child,
-        stdin,
+        stdin: Some(stdin),
         job,
         port,
     })
@@ -504,34 +715,71 @@ fn tcp_port_open(port: u16) -> bool {
     .is_ok()
 }
 
-/// 会话活着检查 + `restart = on-failure` 的惰性重起（下一次调用时探测并重起）。
-fn ensure_alive(s: &mut Session, plugin_id: &str) -> Result<(), String> {
+/// 会话活着检查 + `restart = on-failure` 的惰性重起。
+///
+/// **本函数必须在持有 `sessions()` 锁时调用**（只读判定，不做任何阻塞动作）：
+/// 活着 ⇒ `Ok(None)`；已死且不重起 ⇒ `Err`；已死且该重起 ⇒ `Ok(Some(plan))`，
+/// 调用方**放掉表锁**后再拿 plan 去做 sleep + spawn + wait_ready（见 [`run_restart`]）。
+fn check_alive(s: &mut Session, plugin_id: &str) -> Result<Option<RestartPlan>, String> {
+    // `try_wait` 只是状态判定，不阻塞（sleep / spawn 全在锁外做）。
     if matches!(s.child.try_wait(), Ok(None)) {
-        return Ok(());
+        return Ok(None);
     }
     if s.spec.restart.trim() != "on-failure" {
-        return Err("sidecar 进程已退出（restart 非 on-failure，不自动重起）".into());
+        return Err(format!(
+            "sidecar 进程已退出（restart 非 on-failure，不自动重起）：{plugin_id}"
+        ));
     }
     if s.attempts >= MAX_RESTARTS {
         return Err(format!(
             "sidecar 进程已退出，且已重起 {MAX_RESTARTS} 次（放弃）"
         ));
     }
-    let backoff = Duration::from_millis(200 * (1u64 << s.attempts.min(4)));
+    Ok(Some(RestartPlan {
+        root: s.root.clone(),
+        dir: s.dir.clone(),
+        spec: s.spec.clone(),
+        attempts: s.attempts,
+    }))
+}
+
+/// 锁外执行一次重起：退避 sleep → spawn → 等 ready → 重新上锁换回新进程。
+///
+/// 返回新的 http 端口；失败时把原因原样带回（调用方决定是报错还是继续）。
+fn run_restart(plugin_id: &str, plan: RestartPlan) -> Result<Option<u16>, String> {
+    let backoff = Duration::from_millis(200 * (1u64 << plan.attempts.min(4)));
     eprintln!(
         "[lunac-plugin] {plugin_id} 进程已退出，{}ms 后重起（第 {} 次）",
         backoff.as_millis(),
-        s.attempts + 1
+        plan.attempts + 1
     );
+    // ① 锁外等待：这段时间里别的插件照样能 start / status / request。
     std::thread::sleep(backoff);
-    s.attempts += 1;
-    let p = spawn_proc(&s.root, plugin_id, &s.spec, &s.dir)?;
-    s.child = p.child;
-    s.stdin = p.stdin;
-    s.job = p.job; // 旧 job 句柄在这里被 drop（关闭即收掉旧进程树的残留）
-    s.port = p.port;
+    // ② 锁外 spawn + 等 ready（可能几百毫秒到几秒）。
+    let mut p = spawn_proc(&plan.root, plugin_id, &plan.spec, &plan.dir)?;
+    let stdin = p.stdin.take();
+    let port = p.port;
+    // ③ 重新上锁，只做交换（纯内存动作，不做 IO）。
+    {
+        let mut g = lock(sessions());
+        match g.get_mut(plugin_id) {
+            Some(s) => {
+                s.child = p.child;
+                s.job = p.job.take();
+                s.port = port;
+                s.attempts = plan.attempts + 1;
+            }
+            None => {
+                // 期间被 stop 掉了：新进程在这里立即收掉（Drop 关句柄 ⇒ KILL_ON_JOB_CLOSE）。
+                drop(p);
+                return Err(format!("sidecar 已停止，重起结果丢弃：{plugin_id}"));
+            }
+        }
+    }
+    // ④ 管道登记在锁外（只碰这一条管道自己的锁）。
+    flush_pending_input(plugin_id, stdin);
     lock(exits()).remove(plugin_id);
-    Ok(())
+    Ok(port)
 }
 
 /// stdout 读线程：解 NDJSON、分发回包 / 记录事件 / 处理握手 / 应答宿主请求。
@@ -545,9 +793,14 @@ fn spawn_reader<R: BufRead + Send + 'static>(
     root: PathBuf,
     reader: R,
     ready_tx: Sender<Result<Option<u16>, String>>,
+    generation: u64,
 ) {
     std::thread::spawn(move || {
         for line in reader.lines() {
+            // Bug 16：读到一半会话已经被重起过 ⇒ 本线程的数据全是上一代的，直接退出。
+            if current_generation(&plugin_id) != generation {
+                return;
+            }
             let Ok(line) = line else { break };
             let line = line.trim();
             if line.is_empty() {
@@ -573,10 +826,14 @@ fn spawn_reader<R: BufRead + Send + 'static>(
             }
             if id.is_none() {
                 if method == Some("ready") {
-                    let port = v
-                        .pointer("/params/port")
-                        .and_then(Value::as_u64)
-                        .map(|p| p as u16);
+                    // Bug 16：sidecar 上报的端口必须合法 —— 0 表示「没提供 http」，
+                    // 大于 u16 的值（比如恶意报 70000）必须当成**未上报**，而不是截断成
+                    // 一个不相干的端口号（旧代码 `p as u16` 会静默回绕）。
+                    let port = v.pointer("/params/port").and_then(|p| {
+                        p.as_u64()
+                            .filter(|n| *n > 0 && *n <= u16::MAX as u64)
+                            .map(|n| n as u16)
+                    });
                     let _ = ready_tx.send(Ok(port));
                     continue;
                 }
@@ -604,6 +861,11 @@ fn spawn_reader<R: BufRead + Send + 'static>(
             }
         }
         // EOF = 进程退出：唤醒所有等待方，记退出原因。
+        // Bug 16：**只有当前代际**才有权宣布「会话已退出」—— 否则旧会话的 EOF 会把
+        // 刚重起成功的新会话标成死掉，下一轮面板就把好好的进程再杀一遍。
+        if current_generation(&plugin_id) != generation {
+            return;
+        }
         let _ = ready_tx.send(Err("sidecar 进程未握手就退出了".into()));
         let waiters: Vec<Sender<Result<Value, String>>> = lock(pending())
             .get_mut(&plugin_id)
@@ -712,15 +974,19 @@ fn host_reply(raw: String) -> Result<Value, String> {
 }
 
 /// 把回执写回 sidecar 的 stdin（会话已不在就静默丢弃 —— 读线程此时本就在收尾）。
+///
+/// **先拿管道锁、再确认会话还在、然后放掉表锁写**（P1-20）：写管道可能阻塞，
+/// 绝不能握着 `sessions()` 写。顺序固定为 sessions → inputs，从不反向，不会死锁。
 fn write_to_session(plugin_id: &str, message: &Value) {
-    let mut guard = match sessions().lock() {
-        Ok(guard) => guard,
+    // 会话还在吗？（读一眼就放锁）
+    let alive = match sessions().lock() {
+        Ok(guard) => guard.contains_key(plugin_id),
         Err(_) => return,
     };
-    let Some(session) = guard.get_mut(plugin_id) else {
+    if !alive {
         return;
-    };
-    if let Err(error) = writeln!(session.stdin, "{message}").and_then(|_| session.stdin.flush()) {
+    }
+    if let Err(error) = write_line(plugin_id, &message.to_string()) {
         eprintln!("[lunac-plugin][{plugin_id}] 回 sidecar 失败：{error}");
     }
 }
@@ -738,23 +1004,31 @@ pub fn request(plugin_id: &str, method: &str, params: Value) -> Result<Value, St
     }
     let (tx, rx) = mpsc::channel();
     let req_id = {
-        let mut g = lock(sessions());
-        let s = g
-            .get_mut(id)
-            .ok_or_else(|| format!("sidecar 未启动：{id}"))?;
-        ensure_alive(s, id)?;
-        let n = s.next_id;
-        s.next_id += 1;
+        let n: u64;
+        // 表锁里只做状态判定与取号；重起（sleep/spawn/等 ready）在锁外做（Bug 4）。
+        let plan = {
+            let mut g = lock(sessions());
+            let s = g
+                .get_mut(id)
+                .ok_or_else(|| format!("sidecar 未启动：{id}"))?;
+            let plan = check_alive(s, id)?;
+            n = s.next_id;
+            s.next_id += 1;
+            plan
+        };
+        if let Some(plan) = plan {
+            run_restart(id, plan)?;
+        }
         lock(pending())
             .entry(id.to_string())
             .or_default()
             .insert(n, tx);
         let line = json!({ "id": n, "method": method, "params": params }).to_string();
-        if let Err(e) = writeln!(s.stdin, "{line}").and_then(|_| s.stdin.flush()) {
+        if let Err(e) = write_line(id, &line) {
             if let Some(m) = lock(pending()).get_mut(id) {
                 m.remove(&n);
             }
-            return Err(format!("写 sidecar stdin 失败：{e}"));
+            return Err(e);
         }
         n
     };
@@ -783,6 +1057,37 @@ fn port_allowed(own: Option<u16>, allow_any: bool, allow_ports: &[u16], target: 
     allow_ports.contains(&target)
 }
 
+/// 取（必要时先重起）某个会话的 http 端口。
+///
+/// **两段式**（P1-20）：
+///  1. 持表锁：读一次「进程还活着吗」，活着就直接拿端口走人；
+///  2. 已死：**放锁** 后再做退避 sleep + 重起，重新上锁把结果写回。
+///
+/// 旧实现直接在 `lock(sessions())` 里调 `ensure_alive` —— 里面有 `sleep(200ms~3.2s)`
+/// 和一次完整的「spawn + 等 ready 文件」，期间整张表被独占，其它插件的
+/// `status` / `events` / `request` 全部排队。现在只有真正的重起路径会经历这一段，
+/// 而且不持锁。
+fn session_port(id: &str) -> Result<Option<u16>, String> {
+    let plan = {
+        let mut g = lock(sessions());
+        match g.get_mut(id) {
+            Some(s) => {
+                // 活着 ⇒ 直接拿端口走人；已死 ⇒ 拿到重起计划（锁里不做阻塞动作）。
+                match check_alive(s, id)? {
+                    None => return Ok(s.port),
+                    Some(plan) => Some(plan),
+                }
+            }
+            None => return Ok(None),
+        }
+    };
+    // 锁外重起（含退避 sleep + spawn + 等 ready）。
+    let Some(plan) = plan else {
+        return Ok(None);
+    };
+    run_restart(id, plan)
+}
+
 /// 由**宿主**代插件请求 `127.0.0.1:<port>`（插件代码自己从不碰端口）。
 ///
 /// `port = None` 时用该插件自己 sidecar 的端口；给了就必须在授权范围内。
@@ -805,16 +1110,7 @@ pub fn http(
     if !is_trusted(root, id, &spec) {
         return Err("该插件的 sidecar 尚未被信任（先调 start 弹信任卡）".into());
     }
-    let own = {
-        let mut g = lock(sessions());
-        match g.get_mut(id) {
-            Some(s) => {
-                ensure_alive(s, id)?;
-                s.port
-            }
-            None => None,
-        }
-    };
+    let own = session_port(id)?;
     let target = port
         .or(own)
         .ok_or_else(|| "sidecar 未提供 http 端口（transport 不含 http？）".to_string())?;
@@ -832,6 +1128,11 @@ pub fn http(
     let url = format!("http://127.0.0.1:{target}{path}");
     let client = reqwest::blocking::Client::builder()
         .timeout(HTTP_TIMEOUT)
+        // 目标永远是回环地址（P1-20）：`reqwest` 默认会读 `HTTP_PROXY` / `HTTPS_PROXY`
+        // 环境变量，用户开了「系统代理」时这些变量往往存在，于是插件访问自己的
+        // 本机 sidecar 会被绕到外部代理上去 —— 表现为必然超时 / 407。
+        // 本机请求必须直连。
+        .no_proxy()
         .build()
         .map_err(|e| format!("Client error: {e}"))?;
     let mut rb = client.request(m, &url);
@@ -848,7 +1149,12 @@ pub fn http(
 
 fn kill(s: &mut Session) {
     let _ = s.child.kill();
-    let _ = s.child.wait();
+    // Bug 16：`wait()` 失败时（已被别人 wait 走 / 句柄异常）**仍要**放掉 job 与管道句柄，
+    // 否则这一代会话的 job 句柄一直活着，KILL_ON_JOB_CLOSE 不会触发，残留进程留在系统里。
+    let waited = s.child.wait().is_ok();
+    if !waited {
+        eprintln!("[lunac-plugin] 等待 sidecar 退出超时，仍按已停止处理（资源句柄全部放掉）");
+    }
     // 关闭独立 job 的句柄 —— KILL_ON_JOB_CLOSE 会收掉 sidecar 自己 fork 出的残留进程。
     s.job.take();
 }
@@ -863,11 +1169,23 @@ pub fn is_running(plugin_id: &str) -> bool {
 
 /// 收掉某个插件的 sidecar（面板关闭 / 卸载 / 插件自调 stop）。
 pub fn stop(plugin_id: &str) -> bool {
-    let mut g = lock(sessions());
-    match g.remove(plugin_id.trim()) {
+    let id = plugin_id.trim().to_string();
+    let removed = {
+        // 表锁只负责「摘掉记录」，`wait()` 不在锁里做（P1-20）。
+        lock(sessions()).remove(&id)
+    };
+    // 无论会话在不在，管道槽位都要清掉（否则下次启动前的写会打到死管道上）。
+    set_input(&id, None);
+    // Bug 16：代际再 +1 —— 存活的旧读线程立刻失效，不会把「已停止」误判成「刚退出」。
+    {
+        let mut g = lock(generations());
+        let slot = g.entry(id.clone()).or_insert(0);
+        *slot += 1;
+    }
+    match removed {
         Some(mut s) => {
             kill(&mut s);
-            eprintln!("[lunac-plugin] {} 已停止", plugin_id.trim());
+            eprintln!("[lunac-plugin] {id} 已停止");
             true
         }
         None => false,
@@ -876,27 +1194,35 @@ pub fn stop(plugin_id: &str) -> bool {
 
 /// **面板关闭 ⇒ 收进程**：按 `owner` 收掉它起的那些 sidecar。
 pub fn stop_owner(owner: &str) -> usize {
-    let mut g = lock(sessions());
-    let victims: Vec<String> = g
-        .iter()
-        .filter(|(_, s)| s.owner == owner)
-        .map(|(id, _)| id.clone())
-        .collect();
+    let victims: Vec<(String, Session)> = {
+        let mut g = lock(sessions());
+        let ids: Vec<String> = g
+            .iter()
+            .filter(|(_, s)| s.owner == owner)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| g.remove(&id).map(|s| (id, s)))
+            .collect()
+    };
     let mut count = 0;
-    for id in victims {
-        if let Some(mut s) = g.remove(&id) {
-            kill(&mut s);
-            count += 1;
-            eprintln!("[lunac-plugin] {id} 随 owner={owner} 关闭而停止");
-        }
+    for (id, mut s) in victims {
+        set_input(&id, None);
+        kill(&mut s);
+        count += 1;
+        eprintln!("[lunac-plugin] {id} 随 owner={owner} 关闭而停止");
     }
     count
 }
 
 /// 宿主退出：全量收掉。
 pub fn kill_all() {
-    let mut g = lock(sessions());
-    for (_, mut s) in g.drain() {
+    let all: Vec<(String, Session)> = {
+        let mut g = lock(sessions());
+        g.drain().collect()
+    };
+    for (id, mut s) in all {
+        set_input(&id, None);
         kill(&mut s);
     }
 }
@@ -1124,6 +1450,93 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_covers_args_env_cwd_and_port_grants() {
+        // Bug 3：旧指纹只看 id / command / sha256，改 args / cwd / 授权端口都能沿用旧信任。
+        let base = spec("bin/tool.exe", "");
+        let mut changed = Vec::new();
+
+        let mut s = base.clone();
+        s.args = vec!["--evil".to_string()];
+        changed.push(("args", s));
+
+        let mut s = base.clone();
+        s.cwd = "sub".to_string();
+        changed.push(("cwd", s));
+
+        let mut s = base.clone();
+        s.env.insert("PATH".to_string(), "C:/evil".to_string());
+        changed.push(("env", s));
+
+        let mut s = base.clone();
+        s.allow_local_any = true;
+        changed.push(("allowLocalAny", s));
+
+        let mut s = base.clone();
+        s.allow_local_ports = vec![11434];
+        changed.push(("allowLocalPorts", s));
+
+        let mut s = base.clone();
+        s.transport = "http".to_string();
+        changed.push(("transport", s));
+
+        let mut s = base.clone();
+        s.port = 8080;
+        changed.push(("port", s));
+
+        let mut s = base.clone();
+        s.restart = "on-failure".to_string();
+        changed.push(("restart", s));
+
+        let baseline = fingerprint("p", &base);
+        for (label, other) in changed {
+            assert_ne!(
+                baseline,
+                fingerprint("p", &other),
+                "{label} 变了指纹必须变（否则旧授权能沿用）"
+            );
+        }
+        // 同样的字段必须给出同样的指纹（不能掺进程 / 时间）。
+        let mut same = base.clone();
+        same.env.insert("A".to_string(), "1".to_string());
+        let mut same2 = base.clone();
+        same2.env.insert("A".to_string(), "1".to_string());
+        assert_eq!(fingerprint("p", &same), fingerprint("p", &same2));
+        // 显式写缺省值与不写必须同指纹（否则作者补一个 `"transport":"stdio"` 就让用户重授权）。
+        let mut explicit = base.clone();
+        explicit.transport = "stdio".to_string();
+        explicit.protocol = "ndjson".to_string();
+        explicit.restart = "never".to_string();
+        assert_eq!(fingerprint("p", &base), fingerprint("p", &explicit));
+    }
+
+    #[test]
+    fn revoke_trust_clears_persistent_and_session_grants() {
+        let root = temp_root("revoke");
+        write_plugin(
+            &root,
+            "demo",
+            r#"{"id":"demo","entry":"index.js","permissions":["process.spawn"],
+                "sidecar":{"command":"bin/demo.exe","transport":"stdio"}}"#,
+        );
+        grant(&root, "demo", true).expect("grant");
+        assert!(is_trusted(&root, "demo", &spec("bin/demo.exe", "")));
+        let removed = revoke_trust(&root, "demo").expect("revoke");
+        assert!(removed >= 1, "应当摘掉至少一条指纹");
+        assert!(
+            !is_trusted(&root, "demo", &spec("bin/demo.exe", "")),
+            "撤销后必须不再信任"
+        );
+        // 幂等：再撤一次不报错，返回 0。
+        assert_eq!(revoke_trust(&root, "demo").expect("revoke twice"), 0);
+        // 非法 id 必须报错。
+        assert!(revoke_trust(&root, "../evil").is_err());
+        // 插件目录已经不存在时也要能撤销（不留孤儿授权）。
+        std::fs::remove_dir_all(plugin_market::plugins_dir(&root).join("demo")).ok();
+        assert_eq!(revoke_trust(&root, "demo").expect("revoke orphan"), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn port_authorization_is_fail_closed() {
         assert!(port_allowed(Some(8080), false, &[], 8080));
         assert!(!port_allowed(Some(8080), false, &[], 11434));
@@ -1132,9 +1545,72 @@ mod tests {
         assert!(!port_allowed(None, false, &[], 11434));
     }
 
+    /// CMD-056：信任文件必须落在 `config/plugins/trusted.json` —— 与 `paths.rs` 与
+    /// `migration.rs` 的搬家表同一个名字。以前叫 `plugin-trusted.json`，于是用户
+    /// 授权后重开又被问一次（读到的是另一个空文件）。
     #[test]
-    fn trust_gate_round_trips_and_fails_closed_on_bad_file() {
-        let root = temp_root("trust");
+    fn trust_file_lives_at_config_plugins_trusted_json() {
+        let root = temp_root("trust-path");
+        assert_eq!(
+            trust_path(&root),
+            root.join("config").join("plugins").join("trusted.json")
+        );
+        write_plugin(
+            &root,
+            "demo",
+            r#"{"id":"demo","entry":"index.js","permissions":["process.spawn"],
+                "sidecar":{"command":"bin/demo.exe","transport":"stdio"}}"#,
+        );
+        grant(&root, "demo", true).expect("grant");
+        assert!(
+            trust_path(&root).is_file(),
+            "授权要落到新的信任文件上：{:?}",
+            trust_path(&root)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// CMD-056：读路径要从旧文件名回退（`config/plugins/plugin-trusted.json`，
+    /// 以及更早的 `config/plugin-trusted.json`），下一次保存写回新文件。
+    #[test]
+    fn trust_reader_falls_back_to_legacy_file_names() {
+        let root = temp_root("trust-legacy");
+        write_plugin(
+            &root,
+            "demo",
+            r#"{"id":"demo","entry":"index.js","permissions":["process.spawn"],
+                "sidecar":{"command":"bin/demo.exe","transport":"stdio"}}"#,
+        );
+        let fp = fingerprint("demo", &spec("bin/demo.exe", ""));
+        // 1) 同目录旧名。
+        let legacy_same_dir =
+            crate::paths::plugins_config_dir(&root).join("plugin-trusted.json");
+        std::fs::create_dir_all(legacy_same_dir.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_same_dir, format!(r#"{{"demo":["{fp}"]}}"#)).unwrap();
+        assert!(
+            is_trusted(&root, "demo", &spec("bin/demo.exe", "")),
+            "旧文件名里的授权必须还能读到"
+        );
+        assert!(!trust_path(&root).exists(), "读路径不应偷偷搬家");
+        // 再保存一次 → 落到新路径上（旧文件留着不影响）。
+        grant(&root, "demo", true).expect("grant");
+        assert!(trust_path(&root).is_file(), "保存要写新文件");
+
+        // 2) 六桶布局之前的位置 `config/plugin-trusted.json`。
+        let root2 = temp_root("trust-legacy-before-six-buckets");
+        let before = crate::paths::config_dir(&root2).join("plugin-trusted.json");
+        std::fs::create_dir_all(before.parent().unwrap()).unwrap();
+        std::fs::write(&before, format!(r#"{{"demo":["{fp}"]}}"#)).unwrap();
+        assert!(
+            is_trusted(&root2, "demo", &spec("bin/demo.exe", "")),
+            "迁移前位置的授权也要能读"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn trust_gate_round_trips_and_fails_closed_on_bad_file() {        let root = temp_root("trust");
         write_plugin(
             &root,
             "demo",
@@ -1197,7 +1673,14 @@ mod tests {
         let lines = "{\"method\":\"ready\",\"params\":{\"port\":8099}}\n\
                      {\"method\":\"event\",\"params\":{\"n\":1}}\n\
                      {\"id\":7,\"result\":{\"ok\":true}}\n";
-        spawn_reader(id.clone(), std::env::temp_dir(), std::io::Cursor::new(lines), ready_tx);
+        // 代际传「当前值」：这个假 reader 属于当下这一代，EOF 处理逻辑要照常走。
+        spawn_reader(
+            id.clone(),
+            std::env::temp_dir(),
+            std::io::Cursor::new(lines),
+            ready_tx,
+            current_generation(&id),
+        );
         let ready = ready_rx.recv_timeout(Duration::from_secs(2)).expect("ready");
         assert_eq!(ready, Ok(Some(8099)));
         let reply = rx.recv_timeout(Duration::from_secs(2)).expect("reply");

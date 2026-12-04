@@ -17,10 +17,18 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import '../platform/agent.dart' show startAgent, stopAgent;
+import '../platform/agent.dart'
+    show
+        PersonaPreset,
+        activatePersona,
+        readPersonas,
+        startAgent,
+        stopAgent;
 import '../platform/pet.dart';
+import '../platform/plugin_market.dart';
 import '../platform/shell_actions.dart';
 import '../theme.dart';
+import '../widgets/lunac_controls.dart';
 import 'folder_picker.dart';
 
 /// v1 控制台的六个页签（顺序与文案逐字取 `pet.ts` 的 `settingsHtml` + i18n）。
@@ -67,6 +75,8 @@ class _PetPanelState extends State<PetPanel> {
   // ── 六个页签（v1 同顺序；本版只有「桌宠人格」有后端）──
   String _tab = 'debug';
   PetPersona? _persona;
+  List<PersonaPreset> _petPersonas = const [];
+  String _activePetPersonaId = '';
   PetMemoryList? _memoryList;
   PetMemoryList? _growthList;
   PetMemoryList? _suggestList;
@@ -99,6 +109,13 @@ class _PetPanelState extends State<PetPanel> {
   bool _hotkeyBusy = false;
   int _hotkeySeq = 0;
 
+  /// 当前选中的热键行（CMD-076 Item 2：按 Esc 清空它的按键）。
+  int _selectedHotkey = -1;
+  late final FocusNode _hotkeyFocus = FocusNode(
+    debugLabel: 'pet-hotkey',
+    onKeyEvent: _onHotkeyKey,
+  );
+
   /// 语音朗读页（`config/pet-voice.json`）。
   PetVoiceStatus _voice = const PetVoiceStatus();
   late final TextEditingController _voiceText = TextEditingController();
@@ -121,6 +138,15 @@ class _PetPanelState extends State<PetPanel> {
   String? _voiceMessage;
   bool _voiceError = false;
   bool _voiceBusy = false;
+
+  /// 「从插件市场下载桌宠引擎与语音」的进行中状态（CMD-050）。
+  ///
+  /// 这个包带 Live2D Core + GPT-SoVITS 运行包（CMD-052A 之后不再带 ZipVoice），
+  /// 所以按钮放在语音卡片里，装完两处状态一起刷新。
+  bool _engineInstalling = false;
+  String? _engineInstallText;
+  Timer? _engineInstallTimer;
+  Future<String?>? _engineInstallJob;
   Map<String, dynamic>? _coreIds;
 
   // ── 模型调试页（v1 `data-pet-page="debug"`）──────────────────────
@@ -199,6 +225,12 @@ class _PetPanelState extends State<PetPanel> {
     _poll?.cancel();
     _armTimer?.cancel();
     _proactiveDebounce?.cancel();
+    _engineInstallTimer?.cancel();
+    // 引擎下载在后台 isolate 里跑：关面板不能把 isolate 拆掉（同 selftest / 语音服务）。
+    final installJob = _engineInstallJob;
+    if (installJob != null) {
+      unawaited(installJob.then((_) {}, onError: (Object _) {}));
+    }
     _personaText.dispose();
     _voiceText.dispose();
     _voiceServer.dispose();
@@ -210,6 +242,7 @@ class _PetPanelState extends State<PetPanel> {
     _proactivePoll.dispose();
     _proactiveGap.dispose();
     _proactiveDiff.dispose();
+    _hotkeyFocus.dispose();
     _panelFocus.dispose();
     super.dispose();
   }
@@ -258,6 +291,9 @@ class _PetPanelState extends State<PetPanel> {
   }
 
   void _loadPersona() {
+    // 先读人格库：全新安装时它会播种 `personas.json` 并同步 `pet-persona.md`，
+    // 之后再读正文才能拿到同一份「当前激活」内容。
+    final store = readPersonas();
     final persona = readPetPersona();
     if (!mounted) {
       return;
@@ -265,6 +301,8 @@ class _PetPanelState extends State<PetPanel> {
     setState(() {
       _persona = persona;
       _personaText.text = persona.text;
+      _petPersonas = store.forScope('pet');
+      _activePetPersonaId = store.activePetId;
       if (!persona.ok && persona.error.isNotEmpty) {
         _tabMessage = persona.error;
         _tabMessageError = true;
@@ -292,6 +330,19 @@ class _PetPanelState extends State<PetPanel> {
     if (error == null) {
       _loadPersona();
     }
+  }
+
+  void _activatePetPersona(String? id) {
+    if (id == null || id.isEmpty || id == _activePetPersonaId) {
+      return;
+    }
+    final error = activatePersona(scope: 'pet', id: id);
+    if (error != null) {
+      _tabToast(error, error: true);
+      return;
+    }
+    _loadPersona();
+    _tabToast('已切换桌宠人格');
   }
 
   void _clearPersona() {
@@ -385,7 +436,43 @@ class _PetPanelState extends State<PetPanel> {
     _syncStatus(setPetTopmost(on));
   }
 
-  void _toggleClickThrough(bool on) {
+  /// 穿透开关（CMD-076 Item 4）：**开启前必须确认**。
+  ///
+  /// 穿透开着时桌宠窗收不到任何鼠标事件，用户只能靠「Alt + 右键」把菜单叫回来；
+  /// 不先提醒一句，这个开关就等于把人锁在门外。关闭不需要确认。
+  Future<void> _toggleClickThrough(bool on) async {
+    if (on) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: LunacColors.surface,
+          title: Text(
+            '开启鼠标穿透',
+            style: TextStyle(color: LunacColors.text, fontSize: 13),
+          ),
+          content: Text(
+            '开启鼠标穿透后，按住 Alt + 鼠标右键可呼出桌宠菜单，确定开启吗？',
+            style: TextStyle(color: LunacColors.textDim, fontSize: 12),
+          ),
+          actions: [
+            LunacButton(
+              label: '取消',
+              tone: LunacButtonTone.secondary,
+              onPressed: () => Navigator.pop(ctx, false),
+            ),
+            const SizedBox(width: 6),
+            LunacButton(
+              label: '开启',
+              tone: LunacButtonTone.primary,
+              onPressed: () => Navigator.pop(ctx, true),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || confirmed != true) {
+        return;
+      }
+    }
     setState(() => _config = _config.copyWith(clickThrough: on));
     _syncStatus(setPetClickThrough(on));
     _toast(on ? '已开启鼠标穿透：桌宠不再吃鼠标事件（只能在这里关掉）' : '已关闭鼠标穿透');
@@ -414,33 +501,26 @@ class _PetPanelState extends State<PetPanel> {
   }
 
   Future<void> _import() async {
-    final path = pickPetShapeFile();
-    if (path == null) {
+    final dir = await pickFolderDialog(
+      context,
+      title: '选择 Live2D 模型文件夹（里面要有 *.model3.json）',
+    );
+    if (dir == null || dir.isEmpty || !mounted) {
       return;
     }
-    if (isLive2DModelPath(path)) {
-      final info = validatePetModel(path);
-      if (info == null || !info.ok) {
-        _toast('模型不可用：${info?.reason ?? '桥接不可用'}', error: true);
-        return;
-      }
-      setState(() {
-        _config = savePetConfig({'model': path, 'image': ''});
-        _modelInfo = info;
-        _syncDebugState();
-      });
-      _toast('已导入 Live2D 模型（${info.reason}）');
+    final result = importPetModelFolder(dir);
+    if (!result.ok) {
+      _toast(result.error.isEmpty ? '导入失败' : result.error, error: true);
       return;
     }
-    if (!isPetImagePath(path)) {
-      _toast('只支持 png / jpg / jpeg / webp / gif 或 *.model3.json', error: true);
-      return;
-    }
+    final info = validatePetModel(result.model);
     setState(() {
-      _config = savePetConfig({'model': '', 'image': path});
-      _modelInfo = null;
+      _config = readPetConfig();
+      _modelInfo = info;
+      _syncDebugState();
     });
-    _toast('已导入图片形象');
+    final extra = result.count > 1 ? '（共 ${result.count} 个，取第一个）' : '';
+    _toast('已导入模型文件夹$extra');
   }
 
   // ── 界面 ────────────────────────────────────────────────────────
@@ -556,20 +636,17 @@ class _PetPanelState extends State<PetPanel> {
     );
   }
 
+  /// 行内小动作（标题栏 / 卡片右上）：统一走 [LunacButton] 的 ghost 档。
   Widget _miniButton(String label, VoidCallback onPressed) {
-    return TextButton(
+    return LunacButton(
+      label: label,
+      tone: LunacButtonTone.ghost,
+      compact: true,
       onPressed: onPressed,
-      style: TextButton.styleFrom(
-        foregroundColor: LunacColors.accent,
-        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-        minimumSize: Size.zero,
-        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-        textStyle: const TextStyle(fontSize: 10.5),
-      ),
-      child: Text(label),
     );
   }
 
+  /// 主按钮：`primary` 填 accent，`active` 落 accent 描边（开关态），`danger` 走危险色。
   Widget _button(
     String label,
     VoidCallback onPressed, {
@@ -577,25 +654,16 @@ class _PetPanelState extends State<PetPanel> {
     bool danger = false,
     bool active = false,
   }) {
-    return FilledButton(
+    return LunacButton(
+      label: label,
+      tone: primary
+          ? LunacButtonTone.primary
+          : (danger
+                ? LunacButtonTone.danger
+                : (active
+                      ? LunacButtonTone.primary
+                      : LunacButtonTone.secondary)),
       onPressed: onPressed,
-      style: FilledButton.styleFrom(
-        backgroundColor: primary
-            ? LunacColors.accent
-            : (active
-                  ? LunacColors.accent.withValues(alpha: 0.18)
-                  : LunacColors.surfaceHover),
-        foregroundColor: primary
-            ? LunacColors.background
-            : (danger ? LunacColors.danger : LunacColors.text),
-        side: active && !primary
-            ? BorderSide(color: LunacColors.accent.withValues(alpha: 0.6))
-            : BorderSide.none,
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-        textStyle: const TextStyle(fontSize: 12.5),
-      ),
-      child: Text(label),
     );
   }
 
@@ -611,7 +679,7 @@ class _PetPanelState extends State<PetPanel> {
           _status.open ? _hide : _show,
           primary: true,
         ),
-        _button('更换模型…', _import),
+        _button('更换模型文件夹…', _import),
         if (hasShape) _button('取消配置', _clearShape),
         _button(
           _config.clickThrough ? '鼠标穿透：开' : '鼠标穿透：关',
@@ -690,7 +758,7 @@ class _PetPanelState extends State<PetPanel> {
           const SizedBox(height: 4),
           SelectableText(
             path.isEmpty
-                ? '点「更换模型…」选一张图片（png / jpg / webp / gif）或一个 *.model3.json'
+                ? '点「更换模型文件夹…」选择包含 *.model3.json 的整个模型文件夹'
                 : path,
             style: TextStyle(
               color: path.isEmpty ? LunacColors.textMuted : LunacColors.textDim,
@@ -923,29 +991,13 @@ class _PetPanelState extends State<PetPanel> {
               style: TextStyle(color: LunacColors.textDim, fontSize: 11),
             ),
           ),
-          TextButton(
+          LunacButton(
+            label: pr.enabled ? '开' : '关',
+            tone: pr.enabled
+                ? LunacButtonTone.primary
+                : LunacButtonTone.secondary,
+            compact: true,
             onPressed: () => _saveProactive(pr.copyWith(enabled: !pr.enabled)),
-            style: TextButton.styleFrom(
-              foregroundColor: pr.enabled
-                  ? LunacColors.text
-                  : LunacColors.textDim,
-              backgroundColor: pr.enabled
-                  ? LunacColors.surfaceHover
-                  : LunacColors.surface,
-              side: BorderSide(
-                color: pr.enabled ? LunacColors.divider : LunacColors.border,
-              ),
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
-              minimumSize: Size.zero,
-              visualDensity: VisualDensity.compact,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(999),
-              ),
-            ),
-            child: Text(
-              pr.enabled ? '开' : '关',
-              style: const TextStyle(fontSize: 11),
-            ),
           ),
         ],
       ),
@@ -986,25 +1038,10 @@ class _PetPanelState extends State<PetPanel> {
                 textAlign: TextAlign.center,
                 style: TextStyle(color: LunacColors.text, fontSize: 11),
                 cursorColor: LunacColors.accent,
-                decoration: InputDecoration(
-                  isDense: true,
-                  filled: true,
-                  fillColor: LunacColors.surfaceHover,
+                decoration: lunacInputDecoration(
                   contentPadding: const EdgeInsets.symmetric(
                     horizontal: 6,
                     vertical: 6,
-                  ),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(4),
-                    borderSide: BorderSide(color: LunacColors.border),
-                  ),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(4),
-                    borderSide: BorderSide(color: LunacColors.border),
-                  ),
-                  focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(4),
-                    borderSide: BorderSide(color: LunacColors.accent),
                   ),
                 ),
                 onChanged: (_) {
@@ -1164,20 +1201,19 @@ class _PetPanelState extends State<PetPanel> {
           autofocus: true,
           style: TextStyle(color: LunacColors.text, fontSize: 12),
           cursorColor: LunacColors.accent,
-          decoration: InputDecoration(
-            isDense: true,
-            hintText: '动作名',
-            hintStyle: TextStyle(color: LunacColors.textMuted, fontSize: 12),
-          ),
+          decoration: lunacInputDecoration(hintText: '动作名'),
         ),
         actions: [
-          TextButton(
+          LunacButton(
+            label: '取消',
+            tone: LunacButtonTone.secondary,
             onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
           ),
-          TextButton(
+          const SizedBox(width: 6),
+          LunacButton(
+            label: '确定',
+            tone: LunacButtonTone.primary,
             onPressed: () => Navigator.pop(ctx, controller.text.trim()),
-            child: const Text('确定'),
           ),
         ],
       ),
@@ -1214,13 +1250,16 @@ class _PetPanelState extends State<PetPanel> {
           style: TextStyle(color: LunacColors.textDim, fontSize: 12),
         ),
         actions: [
-          TextButton(
+          LunacButton(
+            label: '取消',
+            tone: LunacButtonTone.secondary,
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
           ),
-          TextButton(
+          const SizedBox(width: 6),
+          LunacButton(
+            label: '删除',
+            tone: LunacButtonTone.danger,
             onPressed: () => Navigator.pop(ctx, true),
-            child: Text('删除', style: TextStyle(color: LunacColors.danger)),
           ),
         ],
       ),
@@ -1367,23 +1406,11 @@ class _PetPanelState extends State<PetPanel> {
             const SizedBox(height: 6),
             Row(
               children: [
-                TextButton(
+                LunacButton(
+                  label: '新建动作（motion3 模板）',
+                  tone: LunacButtonTone.secondary,
+                  compact: true,
                   onPressed: _motionBusy ? null : _createMotion,
-                  style: TextButton.styleFrom(
-                    foregroundColor: LunacColors.text,
-                    backgroundColor: LunacColors.surfaceHover,
-                    side: BorderSide(color: LunacColors.divider),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 4,
-                    ),
-                    minimumSize: Size.zero,
-                    visualDensity: VisualDensity.compact,
-                  ),
-                  child: const Text(
-                    '新建动作（motion3 模板）',
-                    style: TextStyle(fontSize: 11),
-                  ),
                 ),
                 if (_motionBusy) ...[
                   const SizedBox(width: 8),
@@ -1407,34 +1434,13 @@ class _PetPanelState extends State<PetPanel> {
                     style: TextStyle(color: LunacColors.textDim, fontSize: 11),
                   ),
                 ),
-                TextButton(
+                LunacButton(
+                  label: _config.motionTemplateIncludePhysics ? '开' : '关',
+                  tone: _config.motionTemplateIncludePhysics
+                      ? LunacButtonTone.primary
+                      : LunacButtonTone.secondary,
+                  compact: true,
                   onPressed: _toggleMotionPhysics,
-                  style: TextButton.styleFrom(
-                    foregroundColor: _config.motionTemplateIncludePhysics
-                        ? LunacColors.text
-                        : LunacColors.textDim,
-                    backgroundColor: _config.motionTemplateIncludePhysics
-                        ? LunacColors.surfaceHover
-                        : LunacColors.surface,
-                    side: BorderSide(
-                      color: _config.motionTemplateIncludePhysics
-                          ? LunacColors.divider
-                          : LunacColors.border,
-                    ),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 4,
-                    ),
-                    minimumSize: Size.zero,
-                    visualDensity: VisualDensity.compact,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(999),
-                    ),
-                  ),
-                  child: Text(
-                    _config.motionTemplateIncludePhysics ? '开' : '关',
-                    style: const TextStyle(fontSize: 11),
-                  ),
                 ),
               ],
             ),
@@ -1515,15 +1521,13 @@ class _PetPanelState extends State<PetPanel> {
   }
 
   Widget _motionAction(String label, VoidCallback onTap, {Color? color}) {
-    return TextButton(
+    return LunacButton(
+      label: label,
+      tone: color == LunacColors.danger
+          ? LunacButtonTone.danger
+          : LunacButtonTone.ghost,
+      compact: true,
       onPressed: onTap,
-      style: TextButton.styleFrom(
-        foregroundColor: color ?? LunacColors.textDim,
-        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-        minimumSize: Size.zero,
-        visualDensity: VisualDensity.compact,
-      ),
-      child: Text(label, style: const TextStyle(fontSize: 10.5)),
     );
   }
 
@@ -1533,12 +1537,18 @@ class _PetPanelState extends State<PetPanel> {
   void _refreshHotkeys() {
     final model = _config.model.trim();
     if (model.isEmpty) {
-      setState(() => _hotkeys = const []);
+      setState(() {
+        _hotkeys = const [];
+        _selectedHotkey = -1;
+      });
       return;
     }
     final hotkeys = readPetHotkeys(model);
     setState(() {
       _hotkeys = hotkeys;
+      if (_selectedHotkey >= hotkeys.length) {
+        _selectedHotkey = hotkeys.isEmpty ? -1 : hotkeys.length - 1;
+      }
       _hotkeyMessage = null;
       _hotkeyError = false;
     });
@@ -1634,6 +1644,79 @@ class _PetPanelState extends State<PetPanel> {
     }
     final next = [..._hotkeys]..removeAt(index);
     _saveHotkeys(next, '已删除 1 条热键');
+    if (_selectedHotkey >= next.length) {
+      _selectedHotkey = next.isEmpty ? -1 : next.length - 1;
+    }
+  }
+
+  /// 热键页的 Esc（CMD-076 Item 2）：把选中那条的按键清空为「未选用」。
+  ///
+  /// 落盘走 [writePetHotkeys]，宿主写完会投 `WM_PET_RELOAD_HOTKEYS` 注销旧组合；
+  /// 这里**不关闭面板**。选中行没有按键时返回 ignored，让 Esc 继续走「关闭面板」。
+  KeyEventResult _onHotkeyKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent ||
+        event.logicalKey != LogicalKeyboardKey.escape) {
+      return KeyEventResult.ignored;
+    }
+    final index = _selectedHotkey;
+    if (index < 0 ||
+        index >= _hotkeys.length ||
+        _hotkeys[index].keys.isEmpty) {
+      return KeyEventResult.ignored;
+    }
+    _clearHotkeyKeys(index);
+    return KeyEventResult.handled;
+  }
+
+  /// 清空第 [index] 条热键的 `keys` 并保存（显示为「未选用」）。
+  void _clearHotkeyKeys(int index) {
+    if (index < 0 || index >= _hotkeys.length) {
+      return;
+    }
+    final hotkey = _hotkeys[index];
+    if (hotkey.keys.isEmpty) {
+      return;
+    }
+    final next = [..._hotkeys];
+    next[index] = PetHotkey(
+      id: hotkey.id,
+      name: hotkey.name,
+      keys: '',
+      action: hotkey.action,
+      enabled: hotkey.enabled,
+      flatActionType: hotkey.flatActionType,
+    );
+    _saveHotkeys(next, '已清除按键（未选用）');
+  }
+
+  /// 开关一条热键（用户 2026-11-22；2026-12-01 改成**单条补丁**）。
+  ///
+  /// 只改 `enabled`，不动按键 / 动作。宿主「读盘 → 改那一条 → 写盘」并把整表回执
+  /// 带回来：整表覆盖写盘时任何一次旧快照都会把别条刚打开的开关抹掉 ——
+  /// 那正是「打开一个、另一个掉回去」。
+  void _setHotkeyEnabled(int index, bool enabled) {
+    if (index < 0 || index >= _hotkeys.length) {
+      return;
+    }
+    final model = _config.model.trim();
+    if (model.isEmpty) {
+      return;
+    }
+    final result = setPetHotkeyEnabled(model, _hotkeys[index], enabled);
+    if (result.error != null) {
+      _hotkeyToast(result.error!, error: true);
+      _refreshHotkeys();
+      return;
+    }
+    final disk = result.hotkeys;
+    setState(() {
+      // 盘是唯一真相：拿回执的整表刷新，开关状态不会因为本地快照不同步而错位。
+      if (disk != null) {
+        _hotkeys = disk;
+      }
+      _hotkeyMessage = enabled ? '已启用这条热键' : '已停用这条热键';
+      _hotkeyError = false;
+    });
   }
 
   void _clearHotkeys() {
@@ -1643,9 +1726,38 @@ class _PetPanelState extends State<PetPanel> {
     _saveHotkeys(const [], '热键表已清空');
   }
 
+  /// 一次把开关全关掉（导入进来的热键默认关，老数据也能一键归零）。
+  void _disableAllHotkeys() {
+    if (_hotkeys.isEmpty) {
+      _hotkeyToast('这个模型还没有热键');
+      return;
+    }
+    final model = _config.model.trim();
+    if (model.isEmpty) {
+      return;
+    }
+    final result = setAllPetHotkeysEnabled(model, false);
+    if (result.error != null) {
+      _hotkeyToast(result.error!, error: true);
+      _refreshHotkeys();
+      return;
+    }
+    final disk = result.hotkeys;
+    setState(() {
+      if (disk != null) {
+        _hotkeys = disk;
+      }
+      _hotkeyMessage = '已把 ${disk?.length ?? _hotkeys.length} 条热键全部关闭';
+      _hotkeyError = false;
+    });
+  }
+
   Widget _buildHotkeyPage() {
     final model = _config.model.trim();
-    return Container(
+    return Focus(
+      focusNode: _hotkeyFocus,
+      onKeyEvent: _onHotkeyKey,
+      child: Container(
       margin: const EdgeInsets.only(top: 10),
       padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
       decoration: BoxDecoration(
@@ -1690,21 +1802,14 @@ class _PetPanelState extends State<PetPanel> {
             const SizedBox(height: 6),
             Row(
               children: [
-                TextButton(
+                LunacButton(
+                  label: '从模型导入表情',
+                  tone: LunacButtonTone.secondary,
+                  compact: true,
                   onPressed: _hotkeyBusy ? null : _importHotkeys,
-                  style: TextButton.styleFrom(
-                    foregroundColor: LunacColors.text,
-                    backgroundColor: LunacColors.surfaceHover,
-                    side: BorderSide(color: LunacColors.divider),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 4,
-                    ),
-                    minimumSize: Size.zero,
-                    visualDensity: VisualDensity.compact,
-                  ),
-                  child: const Text('从模型导入表情', style: TextStyle(fontSize: 11)),
                 ),
+                const SizedBox(width: 8),
+                _motionAction('全部关闭', _disableAllHotkeys),
                 const SizedBox(width: 8),
                 _motionAction(
                   '清空热键表',
@@ -1751,54 +1856,80 @@ class _PetPanelState extends State<PetPanel> {
               ),
           ],
         ],
+        ),
       ),
     );
   }
 
   /// 一行热键：名字 + 按键串 + 动作描述 + 删除。
+  ///
+  /// 点行 = 选中（CMD-076 Item 2）：焦点落到热键页上后按 Esc 清空这一条的按键。
   Widget _hotkeyRow(int index) {
     final hotkey = _hotkeys[index];
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 2),
-      child: Row(
-        children: [
-          SizedBox(
-            width: 22,
-            child: Text(
-              '${index + 1}',
-              style: TextStyle(color: LunacColors.textMuted, fontSize: 10),
+    final selected = _selectedHotkey == index;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () {
+        setState(() => _selectedHotkey = index);
+        _hotkeyFocus.requestFocus();
+      },
+      child: Container(
+        color: selected ? LunacColors.surface : null,
+        padding: const EdgeInsets.symmetric(vertical: 2),
+        child: Row(
+          children: [
+            SizedBox(
+              width: 22,
+              child: Text(
+                '${index + 1}',
+                style: TextStyle(color: LunacColors.textMuted, fontSize: 10),
+              ),
             ),
-          ),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  hotkey.name.isEmpty ? '（未命名）' : hotkey.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: LunacColors.text, fontSize: 11.5),
-                ),
-                Text(
-                  '${hotkey.keys.isEmpty ? '（无按键）' : hotkey.keys} · '
-                  '${hotkey.actionLabel}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: LunacColors.textMuted,
-                    fontSize: 10,
-                    height: 1.35,
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    hotkey.name.isEmpty ? '（未命名）' : hotkey.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: hotkey.enabled
+                          ? LunacColors.text
+                          : LunacColors.textMuted,
+                      fontSize: 11.5,
+                    ),
                   ),
-                ),
-              ],
+                  Text(
+                    '${hotkey.keys.isEmpty ? '未选用' : hotkey.keys} · '
+                    '${hotkey.actionLabel}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: LunacColors.textMuted,
+                      fontSize: 10,
+                      height: 1.35,
+                    ),
+                  ),
+                ],
+              ),
             ),
-          ),
-          _motionAction(
-            '删除',
-            () => _deleteHotkey(index),
-            color: LunacColors.danger,
-          ),
-        ],
+            // 开关（用户 2026-11-22：热键页只有删除键、缺开关按钮）。
+            Transform.scale(
+              scale: 0.72,
+              child: Switch(
+                value: hotkey.enabled,
+                activeThumbColor: LunacColors.accent,
+                onChanged: (value) => _setHotkeyEnabled(index, value),
+              ),
+            ),
+            _motionAction(
+              '删除',
+              () => _deleteHotkey(index),
+              color: LunacColors.danger,
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -1825,8 +1956,53 @@ class _PetPanelState extends State<PetPanel> {
     });
   }
 
-  void _voiceToast(String text, {bool error = false}) {
+  /// 一键从插件市场装 `pet` 包（Live2D Core + GPT-SoVITS 运行包，CMD-050 / CMD-052A）。
+  ///
+  /// 装完立刻重读语音状态与桌宠状态：Rust 侧的引擎探测只缓存命中，
+  /// 所以「下完就能用」，不需要重启 Lunac。
+  Future<void> _installPetEngine() async {
+    if (_engineInstalling) {
+      return;
+    }
+    setState(() {
+      _engineInstalling = true;
+      _engineInstallText = '准备下载…';
+    });
+    _engineInstallTimer?.cancel();
+    _engineInstallTimer = Timer.periodic(const Duration(milliseconds: 400), (_) {
+      final text = marketInstallProgressText(readMarketInstallState());
+      if (mounted && text != null && text != _engineInstallText) {
+        setState(() => _engineInstallText = text);
+      }
+    });
+
+    final job = installMarketPluginByIdInBackground('pet');
+    _engineInstallJob = job;
+    final raw = await job;
+    _engineInstallTimer?.cancel();
+    _engineInstallTimer = null;
     if (!mounted) {
+      return;
+    }
+    final result = MarketActionResult.fromRaw(raw, 'pet');
+    setState(() {
+      _engineInstalling = false;
+      _engineInstallText = null;
+    });
+    _refreshVoice();
+    setState(() => _status = readPetStatus());
+    _voiceToast(
+      result.ok ? '桌宠引擎与语音资产已装好' : '下载失败：${result.error}',
+      error: !result.ok,
+    );
+  }
+
+  /// 取消当前这次引擎下载（Rust 侧删断点，下一次从头来；幂等）。
+  void _cancelPetEngineDownload() {
+    cancelMarketDependency();
+  }
+
+  void _voiceToast(String text, {bool error = false}) {    if (!mounted) {
       return;
     }
     setState(() {
@@ -1907,12 +2083,17 @@ class _PetPanelState extends State<PetPanel> {
   }
 
   /// 「选择参考音频」：导入后立刻保存路径（参考文本仍需用户填写）。
-  void _pickVoiceAudio() {
+  Future<void> _pickVoiceAudio() async {
     if (_voiceBusy) {
       return;
     }
-    final path = pickPetVoiceAudio();
-    if (path == null || path.isEmpty) {
+    final path = await pickFileDialog(
+      context,
+      title: '选择参考音频',
+      initialPath: _voice.referenceAudio,
+      filters: const [referenceAudioFileFilter],
+    );
+    if (!mounted || path == null || path.isEmpty) {
       return;
     }
     _saveVoice({'referenceAudio': path}, '已导入参考音频');
@@ -2016,16 +2197,11 @@ class _PetPanelState extends State<PetPanel> {
                     style: TextStyle(color: LunacColors.textDim, fontSize: 11),
                   ),
                 ),
-                _button(
+                // 只有一个引擎（CMD-052A 删掉了 ZipVoice 通路）：这里只是取值展示，
+                // 不再放可点按钮 —— 省掉「点了没反应」的死选项。
+                Text(
                   'GPT-SoVITS',
-                  () => setState(() => _voiceEngine = 'gpt_sovits'),
-                  active: _voiceEngine == 'gpt_sovits',
-                ),
-                const SizedBox(width: 8),
-                _button(
-                  'ZipVoice（旧）',
-                  () => setState(() => _voiceEngine = 'zipvoice'),
-                  active: _voiceEngine == 'zipvoice',
+                  style: TextStyle(color: LunacColors.text, fontSize: 11.5),
                 ),
               ],
             ),
@@ -2095,30 +2271,11 @@ class _PetPanelState extends State<PetPanel> {
               controller: _voiceText,
               enabled: !_voiceBusy,
               style: TextStyle(color: LunacColors.text, fontSize: 11.5),
-              decoration: InputDecoration(
-                isDense: true,
+              decoration: lunacInputDecoration(
                 hintText: '例：今天也要好好工作呀',
-                hintStyle: TextStyle(
-                  color: LunacColors.textMuted,
-                  fontSize: 11.5,
-                ),
-                filled: true,
-                fillColor: LunacColors.surface,
                 contentPadding: const EdgeInsets.symmetric(
                   horizontal: 10,
                   vertical: 8,
-                ),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(6),
-                  borderSide: BorderSide(color: LunacColors.border),
-                ),
-                enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(6),
-                  borderSide: BorderSide(color: LunacColors.border),
-                ),
-                focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(6),
-                  borderSide: BorderSide(color: LunacColors.accent),
                 ),
               ),
             ),
@@ -2154,6 +2311,28 @@ class _PetPanelState extends State<PetPanel> {
                 ),
                 _miniButton('选择目录', _pickVoiceModelDir),
                 _miniButton('启动服务', _startVoiceService),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                _button(
+                  _engineInstalling ? '下载中…' : '从插件市场下载桌宠引擎与语音',
+                  _installPetEngine,
+                  primary: true,
+                ),
+                if (_engineInstalling) _miniButton('取消', _cancelPetEngineDownload),
+                if (_engineInstalling && _engineInstallText != null)
+                  Text(
+                    _engineInstallText!,
+                    style: TextStyle(
+                      color: LunacColors.textMuted,
+                      fontSize: 10,
+                    ),
+                  ),
               ],
             ),
             if (voice.engine != 'gpt_sovits')
@@ -2247,30 +2426,11 @@ class _PetPanelState extends State<PetPanel> {
                   keyboardType ??
                   const TextInputType.numberWithOptions(decimal: true),
               style: TextStyle(color: LunacColors.text, fontSize: 11),
-              decoration: InputDecoration(
-                isDense: true,
+              decoration: lunacInputDecoration(
                 hintText: hint,
-                hintStyle: TextStyle(
-                  color: LunacColors.textMuted,
-                  fontSize: 10.5,
-                ),
-                filled: true,
-                fillColor: LunacColors.surface,
                 contentPadding: const EdgeInsets.symmetric(
                   horizontal: 8,
                   vertical: 7,
-                ),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(6),
-                  borderSide: BorderSide(color: LunacColors.border),
-                ),
-                enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(6),
-                  borderSide: BorderSide(color: LunacColors.border),
-                ),
-                focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(6),
-                  borderSide: BorderSide(color: LunacColors.accent),
                 ),
               ),
             ),
@@ -2423,22 +2583,11 @@ class _PetPanelState extends State<PetPanel> {
     final active = reset
         ? _activeExpression.isEmpty
         : _activeExpression == name;
-    return TextButton(
+    return LunacButton(
+      label: reset ? '还原' : name,
+      tone: active ? LunacButtonTone.primary : LunacButtonTone.secondary,
+      compact: true,
       onPressed: () => _setExpression(name),
-      style: TextButton.styleFrom(
-        foregroundColor: active ? LunacColors.text : LunacColors.textDim,
-        backgroundColor: active
-            ? LunacColors.surfaceHover
-            : LunacColors.surface,
-        side: BorderSide(
-          color: active ? LunacColors.divider : LunacColors.border,
-        ),
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-        minimumSize: Size.zero,
-        visualDensity: VisualDensity.compact,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
-      ),
-      child: Text(reset ? '还原' : name, style: const TextStyle(fontSize: 11)),
     );
   }
 
@@ -2531,6 +2680,10 @@ class _PetPanelState extends State<PetPanel> {
     final persona = _persona;
     final maxChars = persona?.maxChars ?? 8000;
     final personaArmed = _armedClear == 'persona';
+    final activePetPersonaId =
+        _petPersonas.any((preset) => preset.id == _activePetPersonaId)
+        ? _activePetPersonaId
+        : null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -2562,6 +2715,49 @@ class _PetPanelState extends State<PetPanel> {
                   height: 1.4,
                 ),
               ),
+              if (_petPersonas.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Text(
+                      '人格预设',
+                      style: TextStyle(
+                        color: LunacColors.textMuted,
+                        fontSize: 11,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: DropdownButtonHideUnderline(
+                        child: DropdownButton<String>(
+                          value: activePetPersonaId,
+                          isDense: true,
+                          isExpanded: true,
+                          dropdownColor: LunacColors.surface,
+                          style: TextStyle(
+                            color: LunacColors.text,
+                            fontSize: 12,
+                          ),
+                          iconEnabledColor: LunacColors.textMuted,
+                          items: [
+                            for (final preset in _petPersonas)
+                              DropdownMenuItem<String>(
+                                value: preset.id,
+                                child: Text(
+                                  preset.name.isEmpty
+                                      ? preset.id
+                                      : preset.name,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                          ],
+                          onChanged: _activatePetPersona,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
               const SizedBox(height: 8),
               TextField(
                 controller: _personaText,
@@ -2575,30 +2771,11 @@ class _PetPanelState extends State<PetPanel> {
                   height: 1.5,
                 ),
                 cursorColor: LunacColors.accent,
-                decoration: InputDecoration(
-                  isDense: true,
-                  counterText: '',
+                decoration: lunacInputDecoration(
                   hintText: '写一段桌宠的人格设定…',
-                  hintStyle: TextStyle(
-                    color: LunacColors.textMuted,
-                    fontSize: 11.5,
-                  ),
-                  filled: true,
                   fillColor: LunacColors.surface,
                   contentPadding: const EdgeInsets.all(8),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(6),
-                    borderSide: BorderSide(color: LunacColors.border),
-                  ),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(6),
-                    borderSide: BorderSide(color: LunacColors.border),
-                  ),
-                  focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(6),
-                    borderSide: BorderSide(color: LunacColors.accent),
-                  ),
-                ),
+                ).copyWith(counterText: ''),
               ),
               const SizedBox(height: 4),
               Align(
@@ -2746,14 +2923,11 @@ class _PetPanelState extends State<PetPanel> {
                       ),
                     ),
                     if (allowAccept)
-                      TextButton(
+                      LunacButton(
+                        label: '接受',
+                        tone: LunacButtonTone.ghost,
+                        compact: true,
                         onPressed: () => _acceptSuggestion(entry),
-                        style: TextButton.styleFrom(
-                          foregroundColor: LunacColors.accent,
-                          visualDensity: VisualDensity.compact,
-                          padding: const EdgeInsets.symmetric(horizontal: 6),
-                        ),
-                        child: const Text('接受', style: TextStyle(fontSize: 11)),
                       ),
                     IconButton(
                       tooltip: '删除这一条',
@@ -2775,18 +2949,13 @@ class _PetPanelState extends State<PetPanel> {
               padding: const EdgeInsets.only(top: 8),
               child: Align(
                 alignment: Alignment.centerRight,
-                child: TextButton(
+                child: LunacButton(
+                  label: armed ? clearArmedNote : '清空',
+                  tone: armed
+                      ? LunacButtonTone.danger
+                      : LunacButtonTone.secondary,
+                  compact: true,
                   onPressed: () => _clearList(kind, clearArmedNote),
-                  style: TextButton.styleFrom(
-                    foregroundColor: armed
-                        ? LunacColors.danger
-                        : LunacColors.textDim,
-                    visualDensity: VisualDensity.compact,
-                  ),
-                  child: Text(
-                    armed ? clearArmedNote : '清空',
-                    style: const TextStyle(fontSize: 11),
-                  ),
                 ),
               ),
             ),

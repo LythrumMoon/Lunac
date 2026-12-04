@@ -4,7 +4,7 @@
 //! 为什么单独一层：JSON 快照（`chat-history.v2.json`）与 `MEMORY.md` 仍是**正文真相源**
 //! （agent 注入 / 用户直接看文件都依赖它们），但它们不适合「按标签 + 按任务只取一小段」。
 //! 本模块只做**索引**：正文一变就重建对应范围，检索时只返回命中的操作，不把整份历史
-//! 塞进上下文。索引与正文同根（`<exe 根>/ModuleData/library/library.db`），不跨机同步。
+//! 塞进上下文。索引与正文同根（`<exe 根>/state/mind.db`），不跨机同步。
 //!
 //! 结构照「图书馆」四层，字段与查询一一对应：
 //!   · `date`        —— 哪一天（本地时区 `YYYY-MM-DD`）；
@@ -31,10 +31,18 @@ const MAX_TAGS: usize = 12;
 /// 检索时最多从库里捞出的候选行数（先粗筛，再在内存里精排）。
 const MAX_CANDIDATES: usize = 4_000;
 
-/// 索引库路径：`<exe 根>/ModuleData/library/library.db`。
+/// 索引库路径：`<exe 根>/state/mind.db`（CMD-091 统一认知库落点）。
 pub fn db_path(root: &Path) -> PathBuf {
-    root.join("ModuleData").join("library").join("library.db")
+    crate::paths::library_dir(root).join("mind.db")
 }
+
+/// 记忆条目落库前的中间行：`(id, date, task_id, task_title, 正文, 标签, 序号)`。
+type MemoryRow = (String, String, String, String, String, Vec<String>, i64);
+
+/// 会话索引的一条操作：`(kind, role, text)`。
+type SessionOp = (String, String, String);
+/// 会话索引的一个任务：`(任务标题, 该任务的操作列表)`。
+type SessionTask = (String, Vec<SessionOp>);
 
 /// 一条命中（已带完整四层路径，调用方不需要再回查会话）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,7 +131,7 @@ fn rebuild_corrupt(root: &Path, reason: &str) -> Result<Connection, String> {
         return Err(reason.to_string());
     }
     let stamp = crate::cron::now_ms();
-    let backup = path.with_file_name(format!("library.db.corrupt-{stamp}"));
+    let backup = path.with_file_name(format!("mind.db.corrupt-{stamp}"));
     std::fs::rename(&path, &backup).map_err(|e| {
         format!(
             "检索库损坏且无法备份（{}）: {e}；原始错误: {reason}",
@@ -132,10 +140,10 @@ fn rebuild_corrupt(root: &Path, reason: &str) -> Result<Connection, String> {
     })?;
     // WAL / SHM 跟着主文件一起挪走，避免新库误读旧日志。
     for suffix in ["-wal", "-shm"] {
-        let from = path.with_file_name(format!("library.db{suffix}"));
+        let from = path.with_file_name(format!("mind.db{suffix}"));
         if from.exists() {
             let to = backup.with_file_name(format!(
-                "library.db.corrupt-{stamp}{suffix}"
+                "mind.db.corrupt-{stamp}{suffix}"
             ));
             let _ = std::fs::rename(from, to);
         }
@@ -388,7 +396,7 @@ pub fn sync_sessions(root: &Path, sessions: &[Value]) -> Result<(), String> {
         .filter(|id| !id.is_empty())
         .map(str::to_string)
         .collect();
-    for (stale, _) in known.iter() {
+    for stale in known.keys() {
         if !live.contains(stale) {
             let _ = conn.execute(
                 "DELETE FROM entries WHERE scope = ?1 AND session_id = ?2",
@@ -440,7 +448,7 @@ fn replace_memory_scope(
 ) -> Result<(), String> {
     let entries = memory_rows(text);
     let mut wanted: HashSet<String> = HashSet::new();
-    let mut rows: Vec<(String, String, String, String, String, Vec<String>, i64)> = Vec::new();
+    let mut rows: Vec<MemoryRow> = Vec::new();
     for (task_index, (page, bullets)) in entries.iter().enumerate() {
         let task_id = format!("{scope}:p{task_index}");
         let task_title = if page == "MEMORY" {
@@ -752,7 +760,7 @@ fn parse_tags(raw: &str) -> Vec<String> {
 ///
 /// 优先用前端已落盘的 `steps`（它含思考 / 工具），但**用户提问以 `messages` 为准**：
 /// 旧版 `steps` 可能因体积上限丢掉最早的提问，而「用户问了什么」不能从索引里消失。
-fn session_rows(session: &Value, title: &str) -> Vec<(String, Vec<(String, String, String)>)> {
+fn session_rows(session: &Value, title: &str) -> Vec<SessionTask> {
     let messages: Vec<&Value> = session
         .get("messages")
         .and_then(Value::as_array)
@@ -773,7 +781,7 @@ fn session_rows(session: &Value, title: &str) -> Vec<(String, Vec<(String, Strin
         .count();
     let use_steps = !steps.is_empty() && step_users >= message_users;
 
-    let mut tasks: Vec<(String, Vec<(String, String, String)>)> = Vec::new();
+    let mut tasks: Vec<SessionTask> = Vec::new();
     if use_steps {
         for step in steps {
             let kind = step
@@ -922,12 +930,11 @@ fn memory_rows(text: &str) -> Vec<(String, Vec<String>)> {
         }
         if let Some((_, body)) = current.as_mut() {
             let continuation = line.trim_start();
-            if line.starts_with(' ') || line.starts_with('\t') {
-                if !continuation.is_empty() {
+            if (line.starts_with(' ') || line.starts_with('\t'))
+                && !continuation.is_empty() {
                     body.push('\n');
                     body.push_str(continuation);
                 }
-            }
         }
     }
     flush(&mut rows, &mut current);
@@ -1068,7 +1075,7 @@ mod tests {
                 entry
                     .file_name()
                     .to_string_lossy()
-                    .starts_with("library.db.corrupt-")
+                    .starts_with("mind.db.corrupt-")
             })
             .count();
         assert_eq!(backups, 1, "损坏库应备份一份而不是静默删除");

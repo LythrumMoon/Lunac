@@ -18,7 +18,7 @@
 # 用法：
 #   powershell -ExecutionPolicy Bypass -File scripts\publish-release.ps1
 #   -Repo <owner/name>   换目标仓库（默认主仓 LythrumMoon/Lunac）
-#   -Version 0.9.8       指定版本（缺省读 app\package.json —— 与 build-release.ps1 同一个真相源）
+#   -Version 0.9.8       指定版本（缺省读 app-flutter\pubspec.yaml —— 与 build-release-v2.ps1 同一个真相源）
 #   -Notes "..."         更新说明；会进 latest.json 的 notes（设置面板上给用户看的就是它）
 #   -StageOnly           只生成 release\latest.json，不碰 GitHub（先看一眼，或本机没装 gh）
 
@@ -33,11 +33,15 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent (Split-Path -Parent $PSCommandPath)
 $ReleaseDir = "$Root\release"
 
-# ── 0. 版本：与 build-release.ps1 同源（app\package.json）────────────
+# ── 0. 版本：与 build-release-v2.ps1 同源（app-flutter\pubspec.yaml）──────
+# v1 的 app\package.json 已经冻结（Tauri 侧不再发版），从这里读会永远读到旧版本号。
 if (-not $Version) {
-  $pkg = "$Root\app\package.json"
-  if (-not (Test-Path $pkg)) { throw "找不到 $pkg —— 定不了版本号，请用 -Version 显式指定" }
-  $Version = (Get-Content $pkg -Raw | ConvertFrom-Json).version
+  $pubspec = "$Root\app-flutter\pubspec.yaml"
+  if (-not (Test-Path $pubspec)) { throw "找不到 $pubspec —— 定不了版本号，请用 -Version 显式指定" }
+  # 与 build-release-v2.ps1 同一条正则：version: x.y.z 或 version: x.y.z+N
+  $m = [regex]::Match([IO.File]::ReadAllText($pubspec), '(?m)^version:\s*([0-9]+\.[0-9]+\.[0-9]+)(?:\+[0-9]+)?')
+  if (-not $m.Success) { throw "无法从 $pubspec 读出 version: x.y.z(+N)" }
+  $Version = $m.Groups[1].Value
 }
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "版本号必须形如 x.y.z，收到：$Version" }
 

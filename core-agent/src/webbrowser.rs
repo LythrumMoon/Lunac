@@ -193,6 +193,10 @@ fn render(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("WebBrowser failed: cannot start {}: {e}", browser.display()))?;
+    // CMD-028 P1-26：headless Chrome/Edge 会派生子进程（renderer / gpu / utility）。
+    // 超时只 `Child::kill()` 的话，那些子进程会变成孤儿继续占内存 —— 这是「跑了几次
+    // WebBrowser 之后机器越来越慢」的真实成因之一。整棵树由 `ProcessTree` 收。
+    let tree = crate::process_tree::ProcessTree::attach(&child);
 
     // 必须**边跑边读**：DOM 动辄几百 KB，只等进程结束再读会顶满管道缓冲区、把双方卡死。
     let out_pipe = child.stdout.take();
@@ -206,6 +210,7 @@ fn render(
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    tree.kill_all();
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
@@ -213,12 +218,15 @@ fn render(
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => {
+                tree.kill_all();
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!("WebBrowser failed: wait on browser: {e}"));
             }
         }
     };
+    // 浏览器自己退了（或刚被我们杀掉）⇒ 表里已无进程，别让 `Drop` 再动一次手。
+    drop(tree);
 
     let dom = join_reader(out_reader);
     let stderr = join_reader(err_reader);
@@ -371,6 +379,8 @@ mod tests {
     }
 
     /// `wait_ms` 必须有上限（页面要等 JS 时也别让一次调用挂几分钟）。
+    // 断言把两个常量钉在一起，常量折叠是刻意的。
+    #[allow(clippy::assertions_on_constants)]
     #[test]
     fn wait_is_clamped_by_the_caller() {
         let big = 999_999u64.min(MAX_WAIT_MS);
@@ -411,7 +421,7 @@ mod tests {
     #[ignore = "需要本机 Edge/Chrome；手动跑（见注释里的命令）"]
     fn webbrowser_real_browser_smoke() {
         let Some(browser) = find_browser() else {
-            eprintln!("skip: 本机没有 Edge / Chrome");
+            elog!("skip: 本机没有 Edge / Chrome");
             return;
         };
         let profile = std::env::temp_dir().join(format!("lunac-wb-smoke-{}", std::process::id()));
@@ -426,7 +436,7 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&profile);
         let text = out.expect("应能渲染 data: URL");
-        eprintln!("WebBrowser smoke => {text}");
+        elog!("WebBrowser smoke => {text}");
         assert!(text.contains("Hello"), "{text}");
         assert!(text.contains("Title: T1"), "{text}");
         // 不该把残留的临时 profile 留在那儿（render 本身不清，run 负责清 —— 这里只确认路径已删）。

@@ -23,6 +23,21 @@ pub enum Role {
 /// `Agent.input_schema.role.enum` 的取值（与 [`Role::as_str`] 必须一致）。
 pub const ROLE_VALUES: [&str; 5] = ["general", "explore", "coding", "review", "research"];
 
+/// 只读 `explore` 子代理的**软收口**轮数：到此轮注入一次「开始收口」提醒。
+/// 只读探查不需要跑满整个轮数预算，早收口能直接省掉 4–8 分钟的链式思考
+/// （CMD-084，`D:\test` 4-Trial A/B 实测）。
+pub const EXPLORE_SOFT_ROUNDS: usize = 6;
+/// 只读 `explore` 子代理的**硬上限**轮数。
+pub const EXPLORE_HARD_ROUNDS: usize = 10;
+/// 通用 / 复核类子代理的软收口轮数（CMD-100 从 10 收紧到 8）。
+pub const LEAN_SOFT_ROUNDS: usize = 8;
+/// 通用 / 复核类子代理的硬上限轮数（CMD-100 从 15 收紧到 12）。
+pub const LEAN_HARD_ROUNDS: usize = 12;
+/// 实现类（`coding` / `research` / 自定义）子代理的软收口轮数。
+pub const DEFAULT_SOFT_ROUNDS: usize = 10;
+/// 实现类（`coding` / `research` / 自定义）子代理的硬上限轮数。
+pub const DEFAULT_HARD_ROUNDS: usize = 15;
+
 /// 各角色的工具白名单。`None` = 不裁（沿用 `subagent_tool_defs()` 的结果）。
 ///
 /// 只列**内置工具名**；桥工具（`mcp__*`）与 `Agent` 已在 `subagent_tool_defs()` 里剔除，
@@ -32,8 +47,8 @@ const CODING_TOOLS: [&str; 8] =
     ["Read", "Write", "Edit", "NotebookEdit", "Glob", "Grep", "Cmd", "PowerShell"];
 /// review 需要跑测试 / 看 diff，所以保留命令类；但**不给写类**（Write / Edit / NotebookEdit）。
 const REVIEW_TOOLS: [&str; 5] = ["Read", "Glob", "Grep", "Cmd", "PowerShell"];
-const RESEARCH_TOOLS: [&str; 6] =
-    ["Read", "Glob", "Grep", "WebSearch", "WebFetch", "WebBrowser"];
+const RESEARCH_TOOLS: [&str; 7] =
+    ["Read", "Glob", "Grep", "WebSearch", "WebFetch", "WebBrowser", "ComputerUse"];
 
 impl Role {
     /// 解析模型给的字符串。**大小写不敏感、未知值回落 `General`**（fail-open：
@@ -66,6 +81,21 @@ impl Role {
             Role::Coding => Some(&CODING_TOOLS),
             Role::Review => Some(&REVIEW_TOOLS),
             Role::Research => Some(&RESEARCH_TOOLS),
+        }
+    }
+
+    /// 默认轮数预算 `(soft, hard)`（CMD-084，CMD-100 再收紧）。
+    ///
+    /// **只读 `explore`**：6 轮软收口 / 10 轮硬上限，避免一次「查在哪」的审计把
+    /// 4–8 分钟花在链式思考上；**`general` / `review`** 只需读证据或复核，收紧到
+    /// 8 / 12（CMD-100 Trial 7&8：它们常在第 10 轮才收口，多出的 2 轮只重复读）；
+    /// **`coding` / `research`** 要真正改代码、跑测试或查外部资料，保持 10 / 15。
+    /// 调用方显式传 `max_rounds` 时仍以调用方为准 —— 这里只是「未显式覆盖」的默认值。
+    pub const fn round_caps(self) -> (usize, usize) {
+        match self {
+            Role::Explore => (EXPLORE_SOFT_ROUNDS, EXPLORE_HARD_ROUNDS),
+            Role::General | Role::Review => (LEAN_SOFT_ROUNDS, LEAN_HARD_ROUNDS),
+            Role::Coding | Role::Research => (DEFAULT_SOFT_ROUNDS, DEFAULT_HARD_ROUNDS),
         }
     }
 
@@ -104,7 +134,7 @@ impl Role {
     pub fn allows(self, tool: &str) -> bool {
         match self.allowed_tools() {
             None => true,
-            Some(list) => list.iter().any(|n| *n == tool),
+            Some(list) => list.contains(&tool),
         }
     }
 
@@ -115,13 +145,16 @@ impl Role {
             Role::Explore => {
                 "\nRole: explore. You are a read-only exploration subagent. Use Read / Glob / Grep \
 to locate code and collect facts. Do NOT modify files and do NOT run commands. Your report must \
-list the exact paths (and line ranges when useful), what you found, and what you could not verify."
+list the exact paths (and line ranges when useful), what you found, and what you could not verify. \
+Be compact: batch related reads into as few calls as possible, and return the final report \
+immediately once you have enough evidence."
             }
             Role::Coding => {
                 "\nRole: coding. You are the coding subagent. Implement the requested change, run the \
 relevant build/tests, and fix what you broke. You may use Write / Edit / Cmd / PowerShell. Your \
 report must contain: files changed, commands run with their results, tests passed/failed, and any \
-remaining risk or unverified behaviour."
+remaining risk or unverified behaviour. Be compact: batch related reads/edits into as few calls as \
+possible, and return the final report immediately once verification passes."
             }
             Role::Review => {
                 "\nRole: review. You are the review subagent. You may read code and run non-mutating \
@@ -130,13 +163,17 @@ not propose inline patches. Look for correctness bugs, contract violations and m
 report must list findings by severity with exact file:line evidence, and must END with a section \
 titled `## unverified` listing every claim you could not check as `- <file:line> — <why>` \
 (write `- none` if you checked everything). The main agent reads that section to decide whether \
-to rework."
+to rework. Be compact: batch related reads/commands into as few calls as possible, and return the \
+final report immediately once verification passes."
             }
             Role::Research => {
                 "\nRole: research. You are the research subagent. Use WebSearch / WebFetch / \
-WebBrowser for external facts and Read / Glob / Grep for local context. Do NOT modify files. \
-Your report must answer the question, cite the URLs or file paths you relied on, and separate \
-verified facts from guesses."
+WebBrowser for external facts, and ComputerUse when a page needs real interaction (login, \
+click, fill a form, or JavaScript-rendered UI) — ComputerUse drives a background browser and \
+shows it in the Preview window; close the session when done. Use Read / Glob / Grep for local \
+context. Do NOT modify files. Your report must answer the question, cite the URLs or file paths \
+you relied on, and separate verified facts from guesses. Be compact: batch related reads/searches \
+into as few calls as possible, and return the final report immediately once verification passes."
             }
         }
     }
@@ -282,6 +319,228 @@ pub fn review_receipt(report: &str) -> String {
     out
 }
 
+// ── 会话级「专职子代理」（CMD-051，2026-11-29）─────────────────────────
+//
+// 角色（`Role`）解决的是「工具集与报告契约」，但它只有五个枚举值，模型想派一个
+// 「SQL 迁移审计」这种一次性的专职子代理时无处安放：只能把要求全塞进 `prompt`，
+// 第二次派同一个专职代理又得重写一遍。
+//
+// 这一层把「名字 + 角色 + 专属提示词 + 工具白名单」存成**会话级档案**：
+//   · 同名再次派发、且不重写这些字段 ⇒ 自动复用上一份档案（`reused = true`）；
+//   · 重写其中任一字段 ⇒ 更新档案（`reused = false`）。
+//
+// **两条安全不变量在这一层之外的调用点落地**（`main.rs`）：
+//   ① 专属提示词永远拼在 `SUBAGENT_SYSTEM + role.prompt() + 技能` **之后**；
+//   ② `allowed_tools` 只做交集，绝不新增工具（不能给只读角色开出写类工具）。
+//
+// 档案**只活在一条会话里**：`StdinKind::SetHistory` 会调用 [`clear_specialists`]，
+// 否则切会话 / 恢复旧会话会把上一段对话的专职代理带过去。
+
+/// 一份专职子代理档案（键 = 规范化后的名字，见 [`sanitize_name`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecialistProfile {
+    pub name: String,
+    pub role: Role,
+    pub system_prompt: String,
+    pub allowed_tools: Vec<String>,
+}
+
+/// 名字字符上限（`Agent.input_schema.name` 同口径）。
+pub const MAX_SPECIALIST_NAME_CHARS: usize = 24;
+/// 专属提示词字符上限。
+pub const MAX_SPECIALIST_PROMPT_CHARS: usize = 4_000;
+/// 一条会话最多记住多少份档案（超出只影响「下次能否复用」，不影响本次派发）。
+pub const MAX_SPECIALIST_PROFILES: usize = 32;
+
+/// 一次 `Agent` 调用里的专职子代理入参（已从 JSON 摘出来，便于纯函数单测）。
+#[derive(Debug, Clone, Default)]
+pub struct SpecialistInput<'a> {
+    pub name: &'a str,
+    /// `Some` = 这次**显式**写了 `role`（决定要不要覆盖档案里的角色）。
+    pub role: Option<&'a str>,
+    pub system_prompt: &'a str,
+    pub allowed_tools: &'a [String],
+}
+
+/// 解析结果：调用点只认这一份（角色 / 提示词 / 工具白名单 / 是否复用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSpecialist {
+    pub name: String,
+    pub role: Role,
+    pub system_prompt: String,
+    pub allowed_tools: Vec<String>,
+    /// 这次是**复用**了档案里已有的专用提示词（没重新提供）。
+    pub reused: bool,
+}
+
+/// 名字规范化：去首尾空白、折叠内部空白、剥掉控制字符、按字符数截到 24。
+pub fn sanitize_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.chars().count() > MAX_SPECIALIST_NAME_CHARS {
+        cleaned.chars().take(MAX_SPECIALIST_NAME_CHARS).collect()
+    } else {
+        cleaned
+    }
+}
+
+/// 专属提示词清洗：保留 `\n` / `\t`（提示词是多行正文），其余控制字符一律剥掉，
+/// 按字符数截到 4,000。
+pub fn sanitize_prompt(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .collect();
+    if cleaned.chars().count() > MAX_SPECIALIST_PROMPT_CHARS {
+        cleaned.chars().take(MAX_SPECIALIST_PROMPT_CHARS).collect()
+    } else {
+        cleaned
+    }
+}
+
+/// 工具名清洗：去空白、丢空串、去重（大小写不敏感，保留首次出现的写法）。
+pub fn sanitize_tools(raw: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in raw {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if out
+            .iter()
+            .any(|seen| seen.eq_ignore_ascii_case(trimmed))
+        {
+            continue;
+        }
+        out.push(trimmed.to_string());
+    }
+    out
+}
+
+/// 纯解析：给定档案表 + 入参 ⇒ 本次要用的档案，并把档案表更新到最新。
+///
+/// 判定顺序（与 CMD-051 一致）：
+///   · 没写名字 ⇒ 不做任何缓存，行为与改造前一致；
+///   · 名字已存在 ⇒ 只覆盖**这次真的提供**的字段，其余继承；三者都没提供 ⇒ `reused = true`；
+///   · 名字是新的 ⇒ 只要带了任一自定义字段就存进档案表（满 32 份后不再新增）。
+pub fn resolve_specialist(
+    registry: &mut std::collections::HashMap<String, SpecialistProfile>,
+    input: &SpecialistInput<'_>,
+) -> ResolvedSpecialist {
+    let name = sanitize_name(input.name);
+    let prompt = sanitize_prompt(input.system_prompt);
+    let tools = sanitize_tools(input.allowed_tools);
+    // 显式写的 role 才算「提供」；空串 / 缺省一律当没写。
+    let explicit_role = input
+        .role
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map(Role::parse);
+    if name.is_empty() {
+        return ResolvedSpecialist {
+            name,
+            role: explicit_role.unwrap_or(Role::General),
+            system_prompt: prompt,
+            allowed_tools: tools,
+            reused: false,
+        };
+    }
+    let key = name.to_lowercase();
+    let cached = registry.get(&key).cloned();
+    let (role, system_prompt, allowed_tools, reused) = match cached {
+        Some(previous) => {
+            // CMD-051R：重复写**同一个** role 不算「重写档案」。模型第二次派同一个
+            // 专职代理时通常会照着上一次的调用再写一遍 `role: "explore"`，如果把它当成
+            // 「提供了新字段」，复用标记就永远亮不起来（每次都是 `reused = false`）。
+            // 只有角色**变了**才视为更新档案。
+            let role_same = explicit_role.is_none_or(|r| r == previous.role);
+            let reused = prompt.is_empty() && role_same && tools.is_empty();
+            (
+                explicit_role.unwrap_or(previous.role),
+                if prompt.is_empty() {
+                    previous.system_prompt.clone()
+                } else {
+                    prompt.clone()
+                },
+                if tools.is_empty() {
+                    previous.allowed_tools.clone()
+                } else {
+                    tools.clone()
+                },
+                reused,
+            )
+        }
+        None => (
+            explicit_role.unwrap_or(Role::General),
+            prompt.clone(),
+            tools.clone(),
+            false,
+        ),
+    };
+    // 写回档案：这次解析出的形态就是下次复用的形态（提示词微调 / 角色调整都留下来）。
+    let has_custom = !system_prompt.is_empty() || explicit_role.is_some() || !allowed_tools.is_empty();
+    if has_custom && (registry.contains_key(&key) || registry.len() < MAX_SPECIALIST_PROFILES) {
+        registry.insert(
+            key,
+            SpecialistProfile {
+                name: name.clone(),
+                role,
+                system_prompt: system_prompt.clone(),
+                allowed_tools: allowed_tools.clone(),
+            },
+        );
+    }
+    ResolvedSpecialist {
+        name,
+        role,
+        system_prompt,
+        allowed_tools,
+        reused,
+    }
+}
+
+/// 会话级档案表（`LazyLock`：`HashMap::new()` 不是 const fn，不能直接当 static 初值）。
+fn specialists() -> &'static std::sync::Mutex<std::collections::HashMap<String, SpecialistProfile>>
+{
+    static REGISTRY: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, SpecialistProfile>>,
+    > = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 用会话级档案表解析一次入参（`main.rs` 的唯一入口）。
+pub fn resolve_specialist_session(input: &SpecialistInput<'_>) -> ResolvedSpecialist {
+    match specialists().lock() {
+        Ok(mut map) => resolve_specialist(&mut map, input),
+        // 锁中毒：按「没有档案」继续 —— 派发不该因为缓存坏了就失败。
+        Err(poisoned) => resolve_specialist(&mut poisoned.into_inner(), input),
+    }
+}
+
+/// 清空会话档案表（`StdinKind::SetHistory` 调用）。
+///
+/// 切会话 / 从磁盘恢复旧会话都必须清：专职代理的名字与提示词属于**那一段对话**，
+/// 留着会让新对话里的同名派发悄悄继承上一段的要求。
+pub fn clear_specialists() {
+    match specialists().lock() {
+        Ok(mut map) => map.clear(),
+        Err(poisoned) => poisoned.into_inner().clear(),
+    }
+}
+
+/// 当前档案数（日志 / 单测用）。
+pub fn specialist_count() -> usize {
+    match specialists().lock() {
+        Ok(map) => map.len(),
+        Err(poisoned) => poisoned.into_inner().len(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,6 +569,7 @@ mod tests {
         assert!(Role::Review.allows("Cmd"));
         assert!(!Role::Review.allows("Write"), "review 不许改文件");
         assert!(Role::Research.allows("WebFetch"));
+        assert!(Role::Research.allows("ComputerUse"), "交互式网页研究必须能用 ComputerUse");
         assert!(!Role::Research.allows("Write"));
     }
 
@@ -321,6 +581,11 @@ mod tests {
         assert!(Role::General.prompt().is_empty(), "General 不追加提示词（旧行为）");
         for r in [Role::Explore, Role::Coding, Role::Review, Role::Research] {
             assert!(r.prompt().contains("report"), "{} 必须约定报告要求", r.as_str());
+            assert!(
+                r.prompt().contains("Be compact"),
+                "{} 必须提醒合批读取并在验证通过后立即收口",
+                r.as_str()
+            );
         }
     }
 
@@ -333,6 +598,22 @@ mod tests {
         for r in [Role::Explore, Role::Coding, Role::Review, Role::Research] {
             assert!(r.is_resident(), "{} 应该复用上一段会话", r.as_str());
         }
+    }
+
+    /// CMD-084 P0-1 + CMD-100：explore 6/10；general / review 收紧到 8/12；
+    /// coding / research 仍用实现类 10/15。
+    #[test]
+    fn subagent_round_caps_are_tighter_for_read_only_explore() {
+        assert_eq!(Role::Explore.round_caps(), (6, 10));
+        assert_eq!(Role::General.round_caps(), (8, 12));
+        assert_eq!(Role::Review.round_caps(), (8, 12));
+        for role in [Role::Coding, Role::Research] {
+            assert_eq!(role.round_caps(), (10, 15), "{} 用实现类预算", role.as_str());
+        }
+        assert!(
+            Role::Explore.round_caps().0 < Role::Explore.round_caps().1,
+            "软收口必须早于硬上限"
+        );
     }
 
     #[test]
@@ -414,5 +695,188 @@ mod tests {
                 r.as_str()
             );
         }
+    }
+
+    #[test]
+    fn specialist_is_created_reused_and_refined_by_name() {
+        let mut reg = std::collections::HashMap::new();
+        let created = resolve_specialist(
+            &mut reg,
+            &SpecialistInput {
+                name: "  SQL  迁移审计 ",
+                role: Some("explore"),
+                system_prompt: "只审计 SQL 迁移，报告按风险排序",
+                allowed_tools: &[],
+            },
+        );
+        assert_eq!(created.name, "SQL 迁移审计", "空白折叠 + 去首尾");
+        assert_eq!(created.role, Role::Explore);
+        assert!(!created.reused, "首次创建不是复用");
+        assert_eq!(reg.len(), 1);
+
+        // 同名、什么都不提供 ⇒ 继承全部字段并标记复用。
+        let reused = resolve_specialist(
+            &mut reg,
+            &SpecialistInput {
+                name: "sql 迁移审计",
+                ..Default::default()
+            },
+        );
+        assert!(reused.reused, "同名省略字段 = 复用档案");
+        assert_eq!(reused.role, Role::Explore, "大小写不敏感的名字同一个档案");
+        assert_eq!(reused.system_prompt, created.system_prompt);
+        assert_eq!(reg.len(), 1);
+
+        // 提供新提示词 ⇒ 更新档案，不算复用。
+        let refined = resolve_specialist(
+            &mut reg,
+            &SpecialistInput {
+                name: "SQL 迁移审计",
+                system_prompt: "第二版：只报 blocking 级别",
+                ..Default::default()
+            },
+        );
+        assert!(!refined.reused);
+        assert!(refined.system_prompt.contains("第二版"));
+        assert_eq!(
+            reg[&"sql 迁移审计".to_string()].system_prompt,
+            refined.system_prompt,
+            "新提示词要留在档案里，下次复用才拿到最新的"
+        );
+        assert_eq!(reg[&"sql 迁移审计".to_string()].role, Role::Explore, "角色继承不变");
+    }
+
+    #[test]
+    fn specialist_same_role_reuse_and_role_change_updates_profile() {
+        let mut reg = std::collections::HashMap::new();
+        let created = resolve_specialist(
+            &mut reg,
+            &SpecialistInput {
+                name: "迁移审计",
+                role: Some("explore"),
+                system_prompt: "只审计迁移，按风险排序",
+                allowed_tools: &[],
+            },
+        );
+        assert_eq!(created.role, Role::Explore);
+
+        // 同名 + **同一个 role** + 不给提示词 / 工具 ⇒ 仍然是复用。
+        let same_role = resolve_specialist(
+            &mut reg,
+            &SpecialistInput {
+                name: "迁移审计",
+                role: Some("explore"),
+                ..Default::default()
+            },
+        );
+        assert!(same_role.reused, "同名同角色 = 复用档案（不算重写）");
+        assert_eq!(same_role.role, Role::Explore);
+        assert_eq!(same_role.system_prompt, created.system_prompt);
+        assert_eq!(reg.len(), 1);
+
+        // 同名 + **不同 role** ⇒ 不是复用，并把档案里的角色改掉。
+        let changed = resolve_specialist(
+            &mut reg,
+            &SpecialistInput {
+                name: "迁移审计",
+                role: Some("coding"),
+                ..Default::default()
+            },
+        );
+        assert!(!changed.reused, "换角色 = 更新档案，不是复用");
+        assert_eq!(changed.role, Role::Coding);
+        assert_eq!(
+            reg[&"迁移审计".to_string()].role,
+            Role::Coding,
+            "新角色要写回档案"
+        );
+        assert_eq!(
+            reg[&"迁移审计".to_string()].system_prompt,
+            created.system_prompt,
+            "换角色不动专用提示词"
+        );
+
+        // 换回原角色也算「变了」。
+        let back = resolve_specialist(
+            &mut reg,
+            &SpecialistInput {
+                name: "迁移审计",
+                role: Some("explore"),
+                ..Default::default()
+            },
+        );
+        assert!(!back.reused);
+        assert_eq!(reg[&"迁移审计".to_string()].role, Role::Explore);
+    }
+
+    #[test]
+    fn specialist_without_name_never_touches_the_registry() {
+        let mut reg = std::collections::HashMap::new();
+        let plain = resolve_specialist(
+            &mut reg,
+            &SpecialistInput {
+                name: "   ",
+                system_prompt: "只是一次性的要求",
+                ..Default::default()
+            },
+        );
+        assert!(plain.name.is_empty());
+        assert_eq!(plain.role, Role::General, "没名字 = 改造前的无角色行为");
+        assert!(!plain.reused);
+        assert!(reg.is_empty(), "无名字不建档案");
+    }
+
+    #[test]
+    fn specialist_name_and_prompt_are_sanitized_and_capped() {
+        let long_name = "名".repeat(MAX_SPECIALIST_NAME_CHARS + 5);
+        assert_eq!(
+            sanitize_name(&long_name).chars().count(),
+            MAX_SPECIALIST_NAME_CHARS
+        );
+        assert_eq!(sanitize_name("a\u{0}b\tc\nd"), "abcd", "控制字符全剥掉");
+        let long_prompt = "字".repeat(MAX_SPECIALIST_PROMPT_CHARS + 100);
+        let cut = sanitize_prompt(&long_prompt);
+        assert_eq!(cut.chars().count(), MAX_SPECIALIST_PROMPT_CHARS);
+        let kept = sanitize_prompt("第一行\n\t第二行\u{7}");
+        assert_eq!(kept, "第一行\n\t第二行", "保留换行 / 制表符，剥掉其它控制字符");
+    }
+
+    #[test]
+    fn specialist_tool_list_is_deduplicated_case_insensitively() {
+        let tools = sanitize_tools(&[
+            "Read".to_string(),
+            " read ".to_string(),
+            "".to_string(),
+            "Grep".to_string(),
+        ]);
+        assert_eq!(tools, vec!["Read".to_string(), "Grep".to_string()]);
+    }
+
+    #[test]
+    fn specialist_registry_caps_at_32_profiles() {
+        let mut reg = std::collections::HashMap::new();
+        for i in 0..(MAX_SPECIALIST_PROFILES + 5) {
+            resolve_specialist(
+                &mut reg,
+                &SpecialistInput {
+                    name: &format!("s{i}"),
+                    system_prompt: "指令",
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(reg.len(), MAX_SPECIALIST_PROFILES, "上限之后不再新增（本次派发照常）");
+    }
+
+    #[test]
+    fn clear_specialists_drops_every_profile() {
+        let _ = resolve_specialist_session(&SpecialistInput {
+            name: "临时专职",
+            system_prompt: "只在这条会话里",
+            ..Default::default()
+        });
+        assert!(specialist_count() >= 1);
+        clear_specialists();
+        assert_eq!(specialist_count(), 0, "切会话必须清干净");
     }
 }

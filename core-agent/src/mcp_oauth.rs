@@ -109,6 +109,12 @@ pub fn load(path: &Path, key: &str) -> Option<Tokens> {
 
 /// 写一个服务器的令牌。**读-改-写**（不是整体覆盖）：多台服务器各自持有自己的那份，
 /// 整体覆盖会让「刚授权完 A、又授权 B」把 A 抹掉。
+///
+/// **原子写**（CMD-028 P0-5）：先写 `mcp-tokens.json.tmp`、再 `rename` 覆盖目标。
+/// 为什么非原子不行：`std::fs::write` 先截断再写 —— 如果进程在两步之间被打断
+/// （任务管理器结束 / 断电 / 后续写盘失败），磁盘上留下的是**半个 JSON**，
+/// `load_all` 的 `unwrap_or_default()` 会把它当成「没有任何令牌」⇒ 所有服务器一起掉线，
+/// 用户得逐个重新走浏览器授权。rename 要么成功要么什么都没变。
 pub fn store(path: &Path, key: &str, tokens: &Tokens) -> Result<(), String> {
     let mut all = load_all(path);
     all.insert(key.to_string(), tokens.clone());
@@ -116,7 +122,28 @@ pub fn store(path: &Path, key: &str, tokens: &Tokens) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("建目录失败: {e}"))?;
     }
     let text = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
-    std::fs::write(path, text).map_err(|e| format!("写令牌失败: {e}"))
+    write_atomic(path, &text)
+}
+
+/// 同目录临时文件 + rename（同卷 rename 是原子的；本函数只在同目录内移动）。
+fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    let tmp = path.with_extension("json.tmp");
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::File::create(&tmp).map_err(|e| format!("写令牌失败: {e}"))?;
+        f.write_all(text.as_bytes())
+            .map_err(|e| format!("写令牌失败: {e}"))?;
+        // 落盘再 rename：否则「rename 成功但内容还在页缓存里」，断电后可能只剩空文件。
+        f.sync_all().map_err(|e| format!("写令牌失败: {e}"))?;
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // 目标被占用（极罕见）时清掉临时文件，别在 config 目录里留垃圾。
+            let _ = std::fs::remove_file(&tmp);
+            Err(format!("写令牌失败: {e}"))
+        }
+    }
 }
 
 // ── 刷新（不弹浏览器的那条路）──────────────────────────────────────
@@ -128,14 +155,14 @@ pub fn ensure_fresh(path: &Path, key: &str, tokens: Tokens) -> Tokens {
     }
     match refresh(&tokens) {
         Ok(fresh) => {
-            eprintln!("[agent] MCP OAuth：{} 的令牌已刷新", key);
+            elog!("[agent] MCP OAuth：{} 的令牌已刷新", key);
             if let Err(e) = store(path, key, &fresh) {
-                eprintln!("[agent] MCP OAuth：刷新后的令牌写不进去（{e}）—— 本次会话仍然可用");
+                elog!("[agent] MCP OAuth：刷新后的令牌写不进去（{e}）—— 本次会话仍然可用");
             }
             fresh
         }
         Err(e) => {
-            eprintln!("[agent] MCP OAuth：令牌刷新失败（{e}）—— 继续用旧的，401 时再报");
+            elog!("[agent] MCP OAuth：令牌刷新失败（{e}）—— 继续用旧的，401 时再报");
             tokens
         }
     }
@@ -149,7 +176,10 @@ pub fn refresh(t: &Tokens) -> Result<Tokens, String> {
     if t.token_endpoint.is_empty() {
         return Err("令牌记录里没有 token_endpoint".into());
     }
-    let client = http_client()?;
+    // 记录里的 token_endpoint 同样来自远端元数据 —— 刷新这条路也要过同一道校验
+    // （`resource` 是我们的服务器 URL，回环服务器仍允许明文回环端点）。
+    validate_endpoint(&t.token_endpoint, &t.resource)?;
+    let client = http_client(&t.token_endpoint)?;
     let mut form: Vec<(&str, &str)> = vec![
         ("grant_type", "refresh_token"),
         ("refresh_token", rt),
@@ -210,6 +240,100 @@ fn merge_token_response(v: &Value, prev: &Tokens) -> Tokens {
     }
 }
 
+// ── 端点校验（CMD-028 P0-5，2026-12-27）────────────────────────────
+//
+// 为什么必须有这一层：`authorization_endpoint` / `registration_endpoint` /
+// `token_endpoint` 全都来自**远端服务器自己写的元数据**，我们对它们零信任。原来的代码一路
+// `reqwest::Url::parse` 之后就发请求 / 开浏览器，于是：
+//   · 一个被投毒的元数据能把我们引到 `http://127.0.0.1:8080/...`（打本机管理接口）
+//     或 `http://169.254.169.254/latest/meta-data/`（云元数据服务）—— 典型 SSRF；
+//   · `http://` 明文端点会把 client_secret / code_verifier 摆到链路上；
+//   · URL 里带 `%` / `"` / 控制字符时，`cmd /C start` 拼出来的命令行可被注入。
+//
+// 判据（三条，缺一不可）：
+//   ① 必须 `https://`；**唯一例外**是 `server_url` 自己就是回环（本机测试服务器），
+//      此时允许 `http://` 且目标也必须是回环；
+//   ② 远端的授权端点不许指向回环 / 私有（RFC1918）/ 链路本地（169.254/16）/
+//      IPv6 回环·ULA·链路本地 —— 那是 SSRF 的入口，不是合法的授权服务器；
+//   ③ 原文里不许出现 `%` `"` 与任何控制字符（浏览器命令行注入面）。
+
+/// 校验一个「由远端元数据给出」的端点 URL。
+///
+/// `server_url` 只用来判定「本次授权是否允许明文回环」—— 本机 MCP 服务器常跑
+/// `http://127.0.0.1:port`，它的授权服务器也可能在同一台机器上。
+pub fn validate_endpoint(endpoint: &str, server_url: &str) -> Result<(), String> {
+    let raw = endpoint.trim();
+    if raw.is_empty() {
+        return Err("端点为空".into());
+    }
+    // ③ 先在**原文**上查危险字符：`reqwest::Url::parse` 会顺手做百分号编码，
+    //    等解析完再查就永远查不到了。
+    for c in raw.chars() {
+        if c.is_control() || c == '%' || c == '"' {
+            return Err(format!("端点里含非法字符 {c:?}（拒绝打开 / 请求）"));
+        }
+    }
+    let u = reqwest::Url::parse(raw).map_err(|e| format!("端点不是合法 URL: {e}"))?;
+    let loopback_allowed = crate::http::is_loopback_url(server_url);
+    let host = u.host_str().unwrap_or("");
+    match u.scheme() {
+        "https" => {}
+        "http" if loopback_allowed && crate::http::is_loopback_url(raw) => {}
+        s => {
+            return Err(format!(
+                "端点必须用 https://（只有本机回环服务器才允许 http://），实际是 {s}://"
+            ))
+        }
+    }
+    if !loopback_allowed && host_is_internal(host) {
+        return Err(format!(
+            "端点指向内网 / 回环地址 {host} —— 远端服务器无权把我们引到本机或内网"
+        ));
+    }
+    Ok(())
+}
+
+/// 主机名是否指向「本机 / 内网 / 链路本地」。
+///
+/// 只做**字面量**判定：不解 DNS —— `evil.example.com` 把 A 记录指到 127.0.0.1 这种情况
+/// 只有真正请求时才暴露（那是 reqwest 层的事，且 DNS rebinding 本来就要连接期的 IP 校验
+/// 才能挡住）。这里挡的是「元数据里直接写内网 IP」这一最常见的一类。
+pub fn host_is_internal(host: &str) -> bool {
+    let h = host.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() {
+        return true;
+    }
+    if h == "localhost" || h == "::1" || h == "::" {
+        return true;
+    }
+    // IPv4 字面量
+    let parts: Vec<&str> = h.split('.').collect();
+    if parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok()) {
+        let o: Vec<u8> = parts.iter().filter_map(|p| p.parse::<u8>().ok()).collect();
+        return o[0] == 127                      // 回环
+            || o[0] == 10                       // RFC1918
+            || (o[0] == 172 && (16..=31).contains(&o[1])) // RFC1918
+            || (o[0] == 192 && o[1] == 168)     // RFC1918
+            || (o[0] == 169 && o[1] == 254)     // 链路本地（云元数据服务就在这）
+            || o[0] == 0;                       // 0.0.0.0/8
+    }
+    // IPv6 字面量（URL 里带方括号，这里已经去掉）
+    if h.contains(':') {
+        let first = h.split(':').next().unwrap_or("").trim();
+        // 回环 / 未指定
+        if h == "::1" {
+            return true;
+        }
+        // 链路本地 fe80::/10 与 ULA fc00::/7
+        if let Ok(seg) = u16::from_str_radix(&format!("{:0>4}", first), 16) {
+            return (0xfe80..=0xfebf).contains(&seg) || (0xfc00..=0xfdff).contains(&seg);
+        }
+        // 组播 / 其余保留段不在这里穷举：host 是字面量却又解析不出段 ⇒ 保守当内网
+        return true;
+    }
+    false
+}
+
 // ── 交互式授权（会开浏览器 & 阻塞）─────────────────────────────────
 
 /// 完整的交互式授权。**只有在「连服务器那一步」调它**。
@@ -230,7 +354,7 @@ pub fn authorize(server_url: &str, timeout: Duration) -> Result<Tokens, String> 
         .map_err(|e| format!("设置端口属性失败: {e}"))?;
 
     // 2) 发现：受保护资源元数据 → 授权服务器元数据
-    let client = http_client()?;
+    let client = http_client(server_url)?;
     let resource = discover_resource(&client, server_url)?;
     let meta = discover_as(&client, &resource.authorization_server)?;
     let auth_endpoint = meta
@@ -244,10 +368,18 @@ pub fn authorize(server_url: &str, timeout: Duration) -> Result<Tokens, String> 
         .ok_or("授权服务器元数据里没有 token_endpoint")?
         .to_string();
 
+    // CMD-028 P0-5：三个端点全部来自远端元数据 ⇒ 逐个校验后才允许请求 / 开浏览器。
+    // 顺序放在「读出来之后、做任何动作之前」：`auth_endpoint` 下一个消费者就是浏览器。
+    validate_endpoint(&auth_endpoint, server_url)?;
+    validate_endpoint(&token_endpoint, server_url)?;
+    if let Some(reg) = meta.get("registration_endpoint").and_then(Value::as_str) {
+        validate_endpoint(reg, server_url)?;
+    }
+
     // 3) 动态注册（RFC 7591）。没有 registration_endpoint 就没法自动拿 client_id
     //    —— 如实报错，让用户改用静态 headers，而不是绕一个半截的路。
     let (client_id, client_secret) = match meta.get("registration_endpoint").and_then(Value::as_str) {
-        Some(reg) => register_client(&client, reg, &redirect_uri)?,
+        Some(reg) => register_client(&client, reg, &redirect_uri, server_url)?,
         None => {
             return Err(
                 "这台授权服务器不支持动态客户端注册（没有 registration_endpoint）\
@@ -285,7 +417,7 @@ pub fn authorize(server_url: &str, timeout: Duration) -> Result<Tokens, String> 
     }
 
     // 6) 开浏览器
-    eprintln!("[agent] MCP OAuth：请在浏览器里完成授权（最多等 {}s）", timeout.as_secs());
+    elog!("[agent] MCP OAuth：请在浏览器里完成授权（最多等 {}s）", timeout.as_secs());
     open_in_browser(auth_url.as_str())?;
 
     // 7) 等回调
@@ -389,10 +521,15 @@ fn discover_as(client: &reqwest::blocking::Client, issuer: &str) -> Result<Value
 
 /// 动态客户端注册（RFC 7591）。公开客户端（`token_endpoint_auth_method: none`）+ PKCE。
 fn register_client(
-    client: &reqwest::blocking::Client,
+    _client: &reqwest::blocking::Client,
     endpoint: &str,
     redirect_uri: &str,
+    server_url: &str,
 ) -> Result<(String, Option<String>), String> {
+    // 端点已经在上游 `validate_endpoint` 过了一遍；这里再走一次是为了让本函数**单独可测**
+    // （也防住将来新增的调用点忘了校验）。
+    validate_endpoint(endpoint, server_url)?;
+    let client = crate::http::blocking_client(crate::http::Kind::OAuth, endpoint)?;
     let body = json!({
         "client_name": "Lunac",
         "redirect_uris": [redirect_uri],
@@ -499,11 +636,10 @@ fn handle_callback(mut stream: TcpStream, state: &str) -> Option<Result<String, 
 
 // ── 小工具 ─────────────────────────────────────────────────────────
 
-fn http_client() -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
-        .timeout(HTTP_TIMEOUT)
-        .build()
-        .map_err(|e| format!("建 HTTP client 失败: {e}"))
+/// OAuth 用的 HTTP 客户端。走共享层（`http.rs`）：代理按**真实端点**判定 ——
+/// 本机授权服务器（`http://127.0.0.1:…`）不能被系统代理劫持（CMD-028 P1-28）。
+fn http_client(url: &str) -> Result<reqwest::blocking::Client, String> {
+    crate::http::blocking_client_with(crate::http::Kind::OAuth, url, HTTP_TIMEOUT, None)
 }
 
 fn get_json(client: &reqwest::blocking::Client, url: &str) -> Result<Value, String> {
@@ -549,19 +685,49 @@ fn well_known(server_url: &str) -> Vec<String> {
     out
 }
 
-/// 用系统默认浏览器打开一个 URL。Windows 下必须走 `cmd /C start`，
-/// 且**拼命令行要用 `raw_arg`**（`arg` 会把引号按 MSVC 规则转义，含 `&` 的授权 URL 整条失败）。
+/// 用系统默认浏览器打开一个 URL。
+///
+/// **Windows 走 `ShellExecuteW("open")`**（CMD-028 P0-5）：原来用
+/// `cmd /C start "" "{url}"` 拼命令行，URL 里的 `"` / `&` / `^` 全都是 cmd 的元字符
+/// —— 授权 URL 的端点由上游元数据决定，等于把一段命令行交给它。`ShellExecuteW` 收的是
+/// **UTF-16 参数**，没有命令行解析这一层，注入面直接消失。
+/// （早期注释担心的「`&` 让整条失败」也是同一件事：这里 `&` 只是个普通字符。）
+///
+/// 用裸 FFI 而不是 `windows` crate 的 `Win32_UI_Shell`：本仓那套 feature 组没开
+/// `Win32_UI_Shell`，加 feature 会动 `Cargo.toml`（本次范围外）；这里只用一个导出，
+/// 手写声明更小也更明确。
 fn open_in_browser(url: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let mut cmd = std::process::Command::new("cmd");
-        cmd.arg("/C")
-            .raw_arg(format!("start \"\" \"{url}\""))
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        cmd.spawn().map_err(|e| format!("打不开浏览器: {e}"))?;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut core::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        const SW_SHOWNORMAL: i32 = 1;
+        let verb = to_wide("open");
+        let file = to_wide(url);
+        // SAFETY: 两个 UTF-16 缓冲区都是本函数内的局部 Vec，生命周期覆盖调用；
+        // 返回值 > 32 表示成功（ShellExecuteW 的历史约定）。
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if rc <= 32 {
+            return Err(format!("打不开浏览器（ShellExecuteW 返回 {rc}）"));
+        }
         Ok(())
     }
     #[cfg(not(windows))]
@@ -571,13 +737,19 @@ fn open_in_browser(url: &str) -> Result<(), String> {
     }
 }
 
+/// `&str` → NUL 结尾的 UTF-16（`ShellExecuteW` 要 `LPCWSTR`）。
+#[cfg(windows)]
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
 /// `n` 字节的密码学随机数 → base64url（无填充）。
 fn random_b64(n: usize) -> String {
     let mut buf = vec![0u8; n];
     // getrandom 失败是极罕见的环境问题；退回时间 + 地址熵（够本地环回流程用，
     // 但仍**不能**当密码学强度 —— 所以失败时留一行 warn）。
     if getrandom::getrandom(&mut buf).is_err() {
-        eprintln!("[agent] MCP OAuth：系统随机源不可用，退回到时间熵（本次授权仍是环回 + PKCE）");
+        elog!("[agent] MCP OAuth：系统随机源不可用，退回到时间熵（本次授权仍是环回 + PKCE）");
         let mut seed = now_secs()
             ^ (std::process::id() as u64).rotate_left(17)
             ^ (&buf as *const _ as u64);
@@ -719,5 +891,110 @@ mod tests {
         assert_eq!(percent_decode("a%2Fb+c"), "a/b c");
         assert_eq!(percent_decode("bad%"), "bad%");
         assert_eq!(percent_decode("plain"), "plain");
+    }
+
+    // ── CMD-028 P0-5：端点校验 ────────────────────────────────────
+
+    /// 远端服务器给出的端点：https + 公网主机才放行。
+    #[test]
+    fn endpoint_validation_accepts_public_https() {
+        let remote = "https://mcp.example.com/mcp";
+        for ep in [
+            "https://auth.example.com/authorize",
+            "https://auth.example.com:8443/token",
+            "https://as.example.com/register?x=1",
+        ] {
+            assert!(validate_endpoint(ep, remote).is_ok(), "{ep} 应放行");
+        }
+    }
+
+    /// 明文端点 / 内网端点 / 危险字符，一个都不许过。
+    #[test]
+    fn endpoint_validation_rejects_plaintext_internal_and_injection() {
+        let remote = "https://mcp.example.com/mcp";
+        for (ep, why) in [
+            ("http://auth.example.com/authorize", "远端明文"),
+            ("http://127.0.0.1:8080/authorize", "指向回环"),
+            ("https://127.0.0.1:8080/token", "https 但指向回环"),
+            ("https://169.254.169.254/latest/meta-data/", "云元数据（链路本地）"),
+            ("https://10.0.0.7/token", "RFC1918"),
+            ("https://192.168.1.1/token", "RFC1918"),
+            ("https://172.16.0.1/token", "RFC1918"),
+            ("https://172.32.0.1/token", "172.32 不在 RFC1918 内 —— 这个必须放行"),
+            ("https://[::1]/token", "IPv6 回环"),
+            ("https://[fd00::1]/token", "IPv6 ULA"),
+            ("https://[fe80::1]/token", "IPv6 链路本地"),
+            ("https://auth.example.com/a%2Fb", "百分号"),
+            ("https://auth.example.com/a\"b", "引号"),
+            ("https://auth.example.com/a\u{7}b", "控制字符"),
+            ("", "空"),
+        ] {
+            let ok = validate_endpoint(ep, remote).is_ok();
+            if why.contains("必须放行") {
+                assert!(ok, "{ep}（{why}）不该被拦");
+            } else {
+                assert!(!ok, "{ep}（{why}）必须被拦");
+            }
+        }
+    }
+
+    /// 本机 MCP 服务器（回环）时，明文回环端点要放行 —— 这是常见部署形态，
+    /// 但**只**对回环目标放行，不能借机连到公网明文。
+    #[test]
+    fn endpoint_validation_allows_http_only_for_loopback_servers() {
+        let local = "http://127.0.0.1:8801/mcp";
+        assert!(validate_endpoint("http://127.0.0.1:9000/authorize", local).is_ok());
+        assert!(validate_endpoint("http://localhost:9000/token", local).is_ok());
+        assert!(
+            validate_endpoint("http://auth.example.com/authorize", local).is_err(),
+            "本机服务器也不能用公网明文端点"
+        );
+    }
+
+    /// `host_is_internal` 的字面量判定（DNS 解析不在这一层，注释里已写明）。
+    #[test]
+    fn internal_host_detection_covers_the_private_ranges() {
+        for h in [
+            "localhost", "LOCALHOST.", "127.0.0.1", "127.9.9.9", "10.1.2.3", "172.16.0.1",
+            "172.31.255.255", "192.168.0.1", "169.254.169.254", "0.0.0.0", "::1", "::",
+            "fd00::1", "fe80::1",
+        ] {
+            assert!(host_is_internal(h), "{h} 应判为内网");
+        }
+        for h in [
+            "auth.example.com", "172.32.0.1", "8.8.8.8", "203.0.113.9", "2001:db8::1",
+        ] {
+            assert!(!host_is_internal(h), "{h} 不该判为内网");
+        }
+    }
+
+    /// 原子写：写完之后目标文件内容完整、临时文件不残留（半个 JSON 会让所有令牌一起失效）。
+    #[test]
+    fn store_writes_atomically_and_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!("lunac-oauth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mcp-tokens.json");
+        let t = Tokens {
+            access_token: "at-1".into(),
+            ..Default::default()
+        };
+        store(&path, "srv", &t).unwrap();
+        assert_eq!(load(&path, "srv").unwrap().access_token, "at-1");
+        // 再写第二个服务器：第一个必须还在（读-改-写）
+        let t2 = Tokens {
+            access_token: "at-2".into(),
+            ..Default::default()
+        };
+        store(&path, "srv2", &t2).unwrap();
+        assert_eq!(load(&path, "srv").unwrap().access_token, "at-1");
+        assert_eq!(load(&path, "srv2").unwrap().access_token, "at-2");
+        // 临时文件不该残留
+        let tmp = path.with_extension("json.tmp");
+        assert!(!tmp.exists(), "临时文件必须被 rename 掉");
+        // 落盘内容是合法 JSON（截断过一次就在这里红）
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(serde_json::from_str::<Value>(&text).is_ok(), "落盘必须是完整 JSON");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

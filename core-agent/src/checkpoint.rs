@@ -11,8 +11,7 @@
 //   · 默认**不写**（只有显式 `--checkpoint` / `--resume` 才落盘）—— 常驻 stdio 由宿主
 //     每次提问都重启进程，默认落盘既没意义也白占磁盘。
 //
-// 落点：`<exe 根>\ModuleData\tasks\sessions\`（S2 计划里的 `ModuleData\tasks\`；
-// 与 `temp\conclusions` 的「agent 自己的数据根」同一套推导），可用
+// 落点：`<exe 根>\plugin-data\ai\tasks\sessions\`（CMD-047A 六桶布局），可用
 // `LUNAC_CHECKPOINT_DIR` 覆盖（测试 / 便携场景）。
 //
 // 三条硬口径：
@@ -248,7 +247,9 @@ impl ApprovalContext {
     }
 }
 
-/// 检查点目录：`LUNAC_CHECKPOINT_DIR` 优先，否则 `<exe 根>\ModuleData\tasks\sessions`。
+/// 检查点目录：`LUNAC_CHECKPOINT_DIR` 优先，否则 `<exe 根>\plugin-data\ai\tasks\sessions`
+/// （CMD-047A 六桶布局；旧的 `<exe 根>\ModuleData\tasks\sessions` 与它同一个位置关系，
+/// 迁移由宿主的 `migration.rs` 负责）。
 pub fn dir() -> PathBuf {
     if let Ok(d) = std::env::var(DIR_ENV) {
         let d = d.trim();
@@ -260,7 +261,8 @@ pub fn dir() -> PathBuf {
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("ModuleData")
+        .join("plugin-data")
+        .join("ai")
         .join("tasks")
         .join("sessions")
 }

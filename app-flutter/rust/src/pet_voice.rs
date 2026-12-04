@@ -1,29 +1,30 @@
-//! 桌宠语音（v1 `app/src-tauri/src/tts_zipvoice.rs` 的**配置层**）。
+//! 桌宠语音（v1 `app/src-tauri/src/tts_zipvoice.rs` 的**配置层**，CMD-052A 之后只剩一个引擎）。
 //!
-//! **本版只做配置与资产体检，不做合成**：
-//!   · v1 的合成通路是 **ZipVoice 零样本克隆**（sherpa-onnx C API 运行期加载）；
-//!     运行库与模型（`sherpa-onnx-c-api.dll` / `onnxruntime.dll` / `encoder.int8.onnx` /
-//!     `decoder.int8.onnx` / `vocos_24khz.onnx`）是**外部资产**，要按 `Modules/pet/zipvoice/`
-//!     的布局手工放入或由插件清单下载 —— 属于「需要人工准备」的部分，按用户口径先跳过。
-//!   · 但**配置必须能读写**：v1 的 `config/pet-voice.json` 字段（`enabled` / `referenceAudio` /
-//!     `referenceText` / `numSteps` / `numThreads` / `speed` / `volume`）逐字保留，
-//!     这样资产一旦补齐、合成通路移植后，用户已有配置直接生效。
+//! **一个引擎：GPT-SoVITS（gsv.cpp）** —— 合成走本机 HTTP 服务（`server_url` 的 `/tts`），
+//! 运行包与模型是外部资产，解压在 `plugins/pet/gsv`（或配置里的 `modelDir`）。
+//! 旧的 ZipVoice / sherpa-onnx 通路已整条删除：引擎字段仍保留，但只认 `gpt_sovits`，
+//! 历史配置里的 `zipvoice` 在 [`PetVoiceConfig::normalize`] 里就地归一。
+//!
+//! **配置必须能读写**：v1 的 `config/pet-voice.json` 字段（`enabled` / `referenceAudio` /
+//! `referenceText` / `numSteps` / `numThreads` / `speed` / `volume`）逐字保留。
 //!
 //! 纪律：坏 JSON ⇒ 默认值；越界数值夹到区间（v1 `clamped_speed` / `clamped_volume` 同口径）。
-//! 资产体检要**认文件头**（PE 的 `MZ` / ONNX 的 protobuf 首字节），因为 v1 出过一次真实事故：
-//! `vocos_24khz.onnx` 被镜像站的 HTML 落地页顶掉，尺寸还对得上，喂进 ONNX Runtime 直接带走进程。
+//! 服务探测是**非阻塞**的（缓存 + 后台刷新）：UI 线程每次读状态都会走到这里，同步做 TCP
+//! 探测会把面板卡住。
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-/// 语音引擎：2026-11-21 起默认 GPT-SoVITS（V5 / gsv.cpp HTTP 服务）。
+/// 语音引擎：2026-11-21 起只有 GPT-SoVITS（V5 / gsv.cpp HTTP 服务）。
+///
+/// CMD-052A：旧的 ZipVoice 通路（sherpa-onnx 运行库 + 五个模型文件）整条下线，
+/// 老配置里的 `"zipvoice"` 在 [`PetVoiceConfig::normalize`] 里就地归一成这个值。
 pub const ENGINE_GSV: &str = "gpt_sovits";
-/// 旧引擎（ZipVoice）；v2 仍只保存配置，合成未移植。
-pub const ENGINE_ZIPVOICE: &str = "zipvoice";
 /// gsv.cpp 默认本地端口（`gsv_server --port 9880`）。
 pub const GSV_PORT_DEFAULT: u16 = 9880;
 const GSV_SAMPLE_STEPS_DEFAULT: i32 = 4;
@@ -46,7 +47,7 @@ const THREADS_RANGE: (i32, i32) = (1, 16);
 #[serde(rename_all = "camelCase", default)]
 pub struct PetVoiceConfig {
     pub enabled: bool,
-    /// `gpt_sovits`（默认）/ `zipvoice`。
+    /// 恒为 `gpt_sovits`（CMD-052A：ZipVoice 已下线，历史值在 `normalize` 里归一）。
     #[serde(default = "default_engine")]
     pub engine: String,
     /// GPT-SoVITS / gsv.cpp 的本地 HTTP 地址（`POST /tts`）。
@@ -60,7 +61,7 @@ pub struct PetVoiceConfig {
     pub text_lang: String,
     /// 参考音频绝对路径（空 = 未配置 ⇒ 不朗读）。
     pub reference_audio: String,
-    /// 参考音频对应的那句话（GSV / ZipVoice 都需要）。
+    /// 参考音频对应的那句话（`prompt_text`，合成时必需）。
     pub reference_text: String,
     /// 模型 / gsv.cpp 运行包所在目录（空 = `<exe>/Modules/pet/gsv`）。
     #[serde(default)]
@@ -141,10 +142,9 @@ impl Default for PetVoiceConfig {
 
 impl PetVoiceConfig {
     fn normalize(mut self) -> Self {
-        self.engine = match self.engine.trim().to_ascii_lowercase().as_str() {
-            ENGINE_ZIPVOICE => ENGINE_ZIPVOICE.to_string(),
-            _ => ENGINE_GSV.to_string(),
-        };
+        // 只有一个引擎：`zipvoice` 之类的历史值一律归一成 GPT-SoVITS，
+        // 免得界面上留一个点了没反应、状态里还写着「缺资产」的死选项。
+        self.engine = ENGINE_GSV.to_string();
         self.server_url = self.server_url.trim().trim_end_matches('/').to_string();
         if self.server_url.is_empty() {
             self.server_url = default_server_url();
@@ -222,23 +222,26 @@ pub fn save(root: &Path, config: &PetVoiceConfig) -> Result<(), String> {
     }
     let text = serde_json::to_string_pretty(config)
         .map_err(|e| format!("序列化语音配置失败：{e}"))?;
-    std::fs::write(&path, text).map_err(|e| format!("写 config/pet-voice.json 失败：{e}"))
+    // 落盘也走「临时文件 + rename」：`set_json` 是 UI 每次改动都会调的路径，
+    // 直接 `fs::write` 一旦被崩溃打断就是一个空/半截 JSON，下次读配置会把
+    // 用户的参考音色、模型目录、语速音量一起丢掉。
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &text).map_err(|e| format!("写 config/pet-voice.json 失败：{e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("替换 config/pet-voice.json 失败：{e}")
+    })
 }
 
 // ══════════════════════════════════════════════════════════════════
-//  资产体检（v1 `dir_assets_ready` 同口径，只认文件头）
+//  运行包 / 模型体检（只认 gsv.cpp 那一套；CMD-052A 删除了 ZipVoice 资产层）
 // ══════════════════════════════════════════════════════════════════
-
-/// 资产目录（旧 ZipVoice 布局，兼容读取）。
-pub fn assets_dir(root: &Path) -> PathBuf {
-    root.join("Modules").join("pet").join("zipvoice")
-}
 
 /// GPT-SoVITS 运行包 / 模型目录：用户可整目录替换（配置里的 `modelDir`）。
 pub fn model_dir(root: &Path, config: &PetVoiceConfig) -> PathBuf {
     let configured = config.model_dir.trim();
     if configured.is_empty() {
-        root.join("Modules").join("pet").join("gsv")
+        crate::paths::plugin_asset(root, "pet", "gsv")
     } else {
         PathBuf::from(configured)
     }
@@ -341,6 +344,8 @@ fn service_slot() -> &'static Mutex<Option<(Child, PathBuf)>> {
 pub fn start_service_json(root: &Path) -> String {
     let config = load(root);
     let dir = model_dir(root, &config);
+    // 顺手清掉上次会话遗留的朗读 wav（这里一定会被「打开桌宠」路径走到）。
+    let _ = purge_temp_wavs(root);
     if server_reachable(&config.server_url) {
         return serde_json::json!({ "ok": true, "already": true }).to_string();
     }
@@ -441,119 +446,56 @@ pub fn stop_service_json() -> String {
     serde_json::json!({ "ok": true }).to_string()
 }
 
-/// 必须存在的五个文件（相对资产目录）。
-const REQUIRED_ASSETS: [&str; 5] = [
-    "sherpa-onnx-c-api.dll",
-    "onnxruntime.dll",
-    "model/encoder.int8.onnx",
-    "model/decoder.int8.onnx",
-    "vocos_24khz.onnx",
-];
-
-fn starts_with(path: &Path, magic: &[u8]) -> bool {
-    use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut head = vec![0u8; magic.len()];
-    match file.read_exact(&mut head) {
-        Ok(()) => head == magic,
-        Err(_) => false,
-    }
-}
-
-/// PE 可执行文件（DLL）认 `MZ`；ONNX 是 protobuf，首字节是 field 1（`0x08`）。
-fn asset_ok(path: &Path) -> bool {
-    if path.extension().and_then(|ext| ext.to_str()) == Some("onnx") {
-        starts_with(path, &[0x08])
-    } else {
-        starts_with(path, b"MZ")
-    }
-}
-
-/// 缺哪些资产（空 = 齐备）。
-pub fn missing_assets(root: &Path) -> Vec<String> {
-    let dir = assets_dir(root);
-    REQUIRED_ASSETS
-        .iter()
-        .filter(|name| !asset_ok(&dir.join(name)))
-        .map(|name| (*name).to_string())
-        .collect()
-}
-
-/// 给面板的状态：配置 + 资产/服务体检 + **一句人话的原因**。
+/// 给面板的状态：配置 + 运行包/模型体检 + **一句人话的原因**。
+///
+/// CMD-052A：ZipVoice 那条腿（sherpa-onnx 运行库 + 五个模型文件）整条删除，
+/// 状态里只剩 GPT-SoVITS —— 不再有「资产齐备但合成未移植」这种半吊子状态。
 pub fn status_json(root: &Path) -> String {
     let config = load(root);
-    let gsv = config.engine == ENGINE_GSV;
+    // `PetVoiceConfig::normalize` 保证 `engine` 恒为 GPT-SoVITS，这里不再分支。
     let gsv_dir = model_dir(root, &config);
-    let model_files = if gsv { count_gguf(&gsv_dir, 4) } else { 0 };
-    let model_ready = if gsv {
-        find_launcher(&gsv_dir, 4).is_some() && model_files > 0
-    } else {
-        true
-    };
-    let server_ready = gsv && server_reachable(&config.server_url);
+    let model_files = count_gguf(&gsv_dir, 4);
+    let model_ready = find_launcher(&gsv_dir, 4).is_some() && model_files > 0;
+    // 非阻塞（P2）：UI 线程每次读状态都会走到这里，不能同步做 TCP 探测。
+    // 缓存过期时由后台线程刷新，本次先用上一次的结论（见 `server_ready_cached`）。
+    let server_ready = server_ready_cached(&config.server_url);
     let reference_file_ready =
         !config.reference_audio.is_empty() && Path::new(&config.reference_audio).is_file();
-    let missing = if gsv { Vec::new() } else { missing_assets(root) };
-    let assets_ready = if gsv { model_ready } else { missing.is_empty() };
-    let (reason, reason_text) = if gsv {
-        if !model_ready {
-            (
-                "model_missing",
-                format!(
-                    "资产目录里没找到运行包或模型：{}。点 GitHub / HuggingFace 下载并解压到这里。",
-                    gsv_dir.display()
-                ),
-            )
-        } else if !server_ready {
-            (
-                "gsv_server_unreachable",
-                format!(
-                    "GPT-SoVITS 服务未连通（{}）。打开桌宠会自动启动；也可点「启动服务」重试。",
-                    config.server_url
-                ),
-            )
-        } else if config.reference_audio.is_empty() {
-            (
-                "no_reference",
-                "服务已连通，但还没导入参考音色（3~10 秒录音 + 对应的那句话）。".to_string(),
-            )
-        } else if !reference_file_ready {
-            (
-                "reference_missing",
-                format!("参考音频文件不存在：{}", config.reference_audio),
-            )
-        } else if config.reference_text.is_empty() {
-            (
-                "no_reference_text",
-                "请填写参考录音里说的那句话（prompt_text，GPT-SoVITS 必需）。".to_string(),
-            )
-        } else {
-            ("ready", "GPT-SoVITS 已就绪，可以试听。".to_string())
-        }
-    } else if !assets_ready {
+    let (reason, reason_text) = if !model_ready {
         (
-            "assets_missing",
+            "model_missing",
             format!(
-                "语音资产缺失或损坏：{}。把 ZipVoice 运行库与模型放到 {} 后可用（本版暂未移植合成通路）。",
-                missing.join(" / "),
-                assets_dir(root).display()
+                "资产目录里没找到运行包或模型：{}。点 GitHub / HuggingFace 下载并解压到这里。",
+                gsv_dir.display()
+            ),
+        )
+    } else if !server_ready {
+        (
+            "gsv_server_unreachable",
+            format!(
+                "GPT-SoVITS 服务未连通（{}）。打开桌宠会自动启动；也可点「启动服务」重试。",
+                config.server_url
             ),
         )
     } else if config.reference_audio.is_empty() {
         (
             "no_reference",
-            "资产齐备，但还没导入参考音色（一段 3~10 秒的录音 + 对应的那句话）。".to_string(),
+            "服务已连通，但还没导入参考音色（3~10 秒录音 + 对应的那句话）。".to_string(),
+        )
+    } else if !reference_file_ready {
+        (
+            "reference_missing",
+            format!("参考音频文件不存在：{}", config.reference_audio),
+        )
+    } else if config.reference_text.is_empty() {
+        (
+            "no_reference_text",
+            "请填写参考录音里说的那句话（prompt_text，GPT-SoVITS 必需）。".to_string(),
         )
     } else {
-        (
-            "synthesis_not_ported",
-            "ZipVoice 资产齐备，但本版还没移植 ZipVoice 合成通路：配置会保存，合成暂不可用。".to_string(),
-        )
+        ("ready", "GPT-SoVITS 已就绪，可以试听。".to_string())
     };
     let can_speak = config.enabled
-        && gsv
         && model_ready
         && server_ready
         && reference_file_ready
@@ -576,19 +518,18 @@ pub fn status_json(root: &Path) -> String {
         "numThreads": config.num_threads,
         "speed": round2(config.speed),
         "volume": round2(config.volume),
-        "assetsReady": assets_ready,
+        "assetsReady": model_ready,
         "serverReady": server_ready,
-        "assetDir": if gsv {
-            gsv_dir.display().to_string()
-        } else {
-            assets_dir(root).display().to_string()
-        },
-        "missingAssets": if gsv && !model_ready {
-            vec![format!("{} 下缺少 gsv_server/Start 脚本或 .gguf 模型", gsv_dir.display())]
-        } else if gsv && !server_ready {
+        "assetDir": gsv_dir.display().to_string(),
+        "missingAssets": if !model_ready {
+            vec![format!(
+                "{} 下缺少 gsv_server/Start 脚本或 .gguf 模型",
+                gsv_dir.display()
+            )]
+        } else if !server_ready {
             vec!["gsv_server (HTTP 未连通)".to_string()]
         } else {
-            missing
+            Vec::<String>::new()
         },
         "speedMin": SPEED_MIN,
         "speedMax": SPEED_MAX,
@@ -619,7 +560,76 @@ fn server_reachable(url: &str) -> bool {
     })
 }
 
+/// 探测结果的缓存有效期。UI 每次 `set_json` / `status_json` 都会问一次，
+/// 而真正探测要建 TCP；15 秒的陈旧度对「服务起没起」这个判断完全够用。
+const PROBE_TTL: Duration = Duration::from_secs(15);
+
+/// 一次探测的结果 + 时间戳。
+#[derive(Clone)]
+struct ProbeCache {
+    url: String,
+    ready: bool,
+    at: std::time::Instant,
+}
+
+fn probe_cache() -> &'static Mutex<Option<ProbeCache>> {
+    static CACHE: OnceLock<Mutex<Option<ProbeCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// 是否已经有一个后台探测在跑（去重，别每次调用都 spawn 一个线程）。
+static PROBING: AtomicBool = AtomicBool::new(false);
+
+/// **非阻塞**的服务可达性判断（给 UI 线程用）。
+///
+/// 返回值可能是「上一次探测的结论」（最多 [`PROBE_TTL`] 之前）；过期就起一个后台
+/// 线程去刷新，绝不在这里等 TCP。
+fn server_ready_cached(url: &str) -> bool {
+    if let Some(cache) = probe_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        if cache.url == url && cache.at.elapsed() < PROBE_TTL {
+            return cache.ready;
+        }
+    }
+    // 需要刷新：只让一个线程去探（重复 spawn 只是白花线程）。
+    if !PROBING.swap(true, Ordering::SeqCst) {
+        let url = url.to_string();
+        std::thread::spawn(move || {
+            let ready = server_reachable(&url);
+            if let Ok(mut guard) = probe_cache().lock() {
+                *guard = Some(ProbeCache {
+                    url,
+                    ready,
+                    at: std::time::Instant::now(),
+                });
+            }
+            PROBING.store(false, Ordering::SeqCst);
+        });
+    }
+    // 本次先用旧结论（没有就是「未连通」这个保守值）。
+    // **URL 必须匹配**：换了服务地址后，上一个地址的 `ready=true` 不能沿用到新地址，
+    // 否则状态面板会对着一个没起来的服务显示「已连通」（测试里也会串态）。
+    probe_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|cache| cache.ready && cache.url == url)
+        .unwrap_or(false)
+}
+
 /// 局部更新（只改 patch 里出现的键，其余保留）。返回 `{ok, error, status}`。
+///
+/// **必须保持非阻塞**（P2）：这个函数由 UI 线程直接调用。`status_json` 里有
+/// `server_reachable`（一次 TCP 探测，最多等 300 ms × 每个解析出的地址）。
+/// 配置一保存、面板一开就探一次，服务没起时就是每次 300 ms 的卡顿。
+/// 这里改成「探测结果带缓存、过期就后台刷新」：
+///   · 缓存新鲜（[`PROBE_TTL`] 内）⇒ 直接用，零阻塞；
+///   · 缓存过期 ⇒ **本次**用旧值、后台线程去探（不阻塞调用方）；
+///   · 从没探过 ⇒ 同样先用「未连通」这个保守值，后台立刻探一次。
+/// 这样「保存配置」永远是毫秒级的，按钮状态最多晚一个 TTL 才更新。
 pub fn set_json(root: &Path, patch: &str) -> String {
     let mut current = load(root);
     let value: serde_json::Value = match serde_json::from_str(patch) {
@@ -716,13 +726,6 @@ pub fn speak_json(root: &Path, text: &str) -> String {
     if text.is_empty() {
         return serde_json::json!({ "ok": false, "error": "没有要朗读的文本" }).to_string();
     }
-    if config.engine != ENGINE_GSV {
-        return serde_json::json!({
-            "ok": false,
-            "error": "当前引擎不是 GPT-SoVITS（ZipVoice 合成通路尚未移植）",
-        })
-        .to_string();
-    }
     if config.reference_audio.is_empty() || !Path::new(&config.reference_audio).is_file() {
         return serde_json::json!({ "ok": false, "error": "参考音频未导入或文件不存在" })
             .to_string();
@@ -741,8 +744,14 @@ pub fn speak_json(root: &Path, text: &str) -> String {
     let root = root.to_path_buf();
     let text = text.to_string();
     std::thread::spawn(move || match synthesize_and_play(&root, &config, &text) {
-        Ok(path) => crate::log::info(format!("[pet-tts] 已播放：{}", path.display())),
-        Err(reason) => crate::log::warn(format!("[pet-tts] 合成/播放失败：{reason}")),
+        Ok(path) => {
+            crate::log::info(format!("[pet-tts] 已播放：{}", path.display()));
+            crate::pet::tts_done(true, "");
+        }
+        Err(reason) => {
+            crate::log::warn(format!("[pet-tts] 合成/播放失败：{reason}"));
+            crate::pet::tts_done(false, &reason);
+        }
     });
     serde_json::json!({ "ok": true, "queued": true }).to_string()
 }
@@ -753,12 +762,36 @@ fn synthesize_and_play(
     text: &str,
 ) -> Result<PathBuf, String> {
     let bytes = synthesize_wav(config, text)?;
-    let dir = root.join("temp").join("pet-tts");
+    let dir = crate::paths::media_cache_dir(root).join("pet-tts");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建朗读临时目录失败：{e}"))?;
     let path = dir.join(format!("pet-{}.wav", crate::cron::now_ms()));
     std::fs::write(&path, bytes).map_err(|e| format!("写朗读音频失败：{e}"))?;
-    play_wav(&path, config.volume)?;
+    // 播放结束后**删掉临时 wav**（P2）：旧实现只写不删，`temp/pet-tts` 一天能攒
+    // 几百 MB（每次朗读一条）。播放失败也要删 —— 那条文件再也不会被用到。
+    let played = play_wav_with_mouth(&path, config.volume);
+    let _ = std::fs::remove_file(&path);
+    played?;
     Ok(path)
+}
+
+/// 启动时清一遍朗读临时目录里**上一次会话留下的** `pet-*.wav`。
+///
+/// 只按文件名前缀匹配（`pet-<毫秒>.wav`），不碰目录里的其它东西；
+/// 单条读取失败一律忽略（可能正被别的实例占着）。
+fn purge_temp_wavs(root: &Path) -> usize {
+    let dir = crate::paths::media_cache_dir(root).join("pet-tts");
+    let Ok(read) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in read.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("pet-") && name.ends_with(".wav")
+            && std::fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
+    }
+    removed
 }
 
 fn synthesize_wav(config: &PetVoiceConfig, text: &str) -> Result<Vec<u8>, String> {
@@ -795,6 +828,156 @@ fn synthesize_wav(config: &PetVoiceConfig, text: &str) -> Result<Vec<u8>, String
     Ok(bytes.to_vec())
 }
 
+/// 口型同步的窗口长度（毫秒）：**~30ms 一格**，与引擎侧 `setMouthOpen` 的改写节拍对上。
+pub const MOUTH_STEP_MS: u64 = 30;
+
+/// 一段 WAV 里 PCM 声道的「响度包络」（CMD-035 口型同步）。
+///
+/// 返回**归一化到 0..1** 的 RMS 序列，每格 [`MOUTH_STEP_MS`]；解析不了（非 PCM / 损坏 /
+/// 空数据）⇒ 空 Vec（调用方据此静默跳过，不影响出声）。
+///
+/// 单声道 / 双声道都吃，8bit 与 16bit PCM 都吃（GPT-SoVITS 的默认输出是 16bit 单声道，
+/// 但 gsv.cpp 换过几次头部，宁可多认两种也不要在用户那儿静默没口型）。
+pub fn mouth_envelope(wav: &[u8]) -> Vec<f32> {
+    let Some(pcm) = PcmInfo::parse(wav) else {
+        return Vec::new();
+    };
+    if pcm.data.is_empty() || pcm.sample_rate == 0 || pcm.channels == 0 {
+        return Vec::new();
+    }
+    let frame_bytes = (pcm.bits / 8) as usize * pcm.channels as usize;
+    if frame_bytes == 0 {
+        return Vec::new();
+    }
+    let frames_per_step = (pcm.sample_rate as u64 * MOUTH_STEP_MS / 1000).max(1) as usize;
+    let frame_count = pcm.data.len() / frame_bytes;
+    if frame_count == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(frame_count / frames_per_step + 1);
+    let mut peak: f32 = 0.0;
+    for chunk in pcm.data.chunks(frames_per_step * frame_bytes) {
+        out.push(rms_of(chunk, pcm.bits, &mut peak));
+    }
+    // 归一化到这一段音频自己的峰值：TTS 的音量因人而异，用绝对刻度会让不同参考音频
+    // 一个满口型、一个几乎不动。峰值 0（纯静音）⇒ 全 0。
+    if peak > 0.0 {
+        for value in out.iter_mut() {
+            *value = (*value / peak).clamp(0.0, 1.0);
+        }
+    }
+    out
+}
+
+/// 一小段 PCM 的 RMS（线性幅度，未归一化）。`peak` 顺带记录本段的最大绝对值。
+fn rms_of(data: &[u8], bits: u16, peak: &mut f32) -> f32 {
+    let mut sum = 0.0f64;
+    let mut count = 0u32;
+    match bits {
+        16 => {
+            for pair in data.chunks_exact(2) {
+                let sample = i16::from_le_bytes([pair[0], pair[1]]) as f64 / 32768.0;
+                sum += sample * sample;
+                let abs = sample.abs() as f32;
+                if abs > *peak {
+                    *peak = abs;
+                }
+                count += 1;
+            }
+        }
+        8 => {
+            for byte in data {
+                let sample = (*byte as f64 - 128.0) / 128.0;
+                sum += sample * sample;
+                let abs = sample.abs() as f32;
+                if abs > *peak {
+                    *peak = abs;
+                }
+                count += 1;
+            }
+        }
+        _ => {}
+    }
+    if count == 0 {
+        return 0.0;
+    }
+    (sum / count as f64).sqrt() as f32
+}
+
+/// WAV 里定位 PCM 数据块所需的最小信息。
+struct PcmInfo<'a> {
+    channels: u16,
+    sample_rate: u32,
+    bits: u16,
+    data: &'a [u8],
+}
+
+impl<'a> PcmInfo<'a> {
+    fn parse(wav: &'a [u8]) -> Option<Self> {
+        if wav.len() < 44 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+            return None;
+        }
+        let mut channels = 0u16;
+        let mut sample_rate = 0u32;
+        let mut bits = 0u16;
+        let mut data: Option<&[u8]> = None;
+        let mut at = 12usize;
+        while at + 8 <= wav.len() {
+            let id = &wav[at..at + 4];
+            let len = u32::from_le_bytes([wav[at + 4], wav[at + 5], wav[at + 6], wav[at + 7]])
+                as usize;
+            let body_at = at + 8;
+            let body_end = body_at.saturating_add(len).min(wav.len());
+            if id == b"fmt " && len >= 16 && body_at + 16 <= wav.len() {
+                channels = u16::from_le_bytes([wav[body_at + 2], wav[body_at + 3]]);
+                sample_rate = u32::from_le_bytes([
+                    wav[body_at + 4],
+                    wav[body_at + 5],
+                    wav[body_at + 6],
+                    wav[body_at + 7],
+                ]);
+                bits = u16::from_le_bytes([wav[body_at + 14], wav[body_at + 15]]);
+            } else if id == b"data" {
+                data = Some(&wav[body_at..body_end]);
+                break;
+            }
+            // 块长度是奇数时有一字节填充（RIFF 规范）；块头本身也随之前进 8 字节。
+            at = body_at.saturating_add(len).saturating_add(len & 1);
+        }
+        Some(PcmInfo {
+            channels,
+            sample_rate,
+            bits,
+            data: data?,
+        })
+    }
+}
+
+/// 边播边推口型（CMD-035）：把 [`mouth_envelope`] 的每一格发给桌宠窗的模型。
+///
+/// 与播放**并行**跑（独立线程 + 截止时间），播完或超时都会补一条 `null` 把嘴合上；
+/// 窗口没开 / 引擎不支持 ⇒ 全程静默失败。**不做逐样本回调**：rodio 的 sink 在
+/// `sleep_until_end()` 期间拿不到播放位置，按墙钟推进与 `MOUTH_STEP_MS` 同精度。
+fn drive_mouth(envelope: &[f32], volume: f32) {
+    if envelope.is_empty() {
+        return;
+    }
+    let value = volume.clamp(VOLUME_MIN, VOLUME_MAX);
+    let step = Duration::from_millis(MOUTH_STEP_MS);
+    let started = std::time::Instant::now();
+    for (index, level) in envelope.iter().enumerate() {
+        // 按墙钟对齐：合成 / 播放启动抖动不会让包络越跑越偏。
+        let due = step * (index as u32 + 1);
+        let now = started.elapsed();
+        if due > now {
+            std::thread::sleep(due - now);
+        }
+        let _ = crate::pet::set_mouth_open(*level * value);
+    }
+    // 尾部必合：否则最后一口型会一直挂在模型上。
+    let _ = crate::pet::set_mouth_open(-1.0);
+}
+
 /// 用 rodio 播一段 WAV（一次性 sink，播完即弃；与音乐播放互不干扰）。
 fn play_wav(path: &Path, volume: f32) -> Result<(), String> {
     let file = std::fs::File::open(path).map_err(|e| format!("打开音频失败：{e}"))?;
@@ -807,6 +990,31 @@ fn play_wav(path: &Path, volume: f32) -> Result<(), String> {
     player.append(decoder);
     player.sleep_until_end();
     Ok(())
+}
+
+/// 播一段 WAV 并顺带驱动口型（CMD-035）。
+///
+/// 包络先从**文件字节**算出来（解码前，因为 `rodio::Decoder` 会吃掉 `File`），
+/// 播放与口型互不阻塞：口型线程出错只丢口型，出声照旧。
+fn play_wav_with_mouth(path: &Path, volume: f32) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("读取音频失败：{e}"))?;
+    let envelope = mouth_envelope(&bytes);
+    let mouth = if envelope.is_empty() {
+        None
+    } else {
+        let thread = std::thread::Builder::new()
+            .name("lunac-pet-mouth".to_string())
+            .spawn(move || drive_mouth(&envelope, volume));
+        thread.ok()
+    };
+    let played = play_wav(path, volume);
+    // 播放已结束：口型线程按墙钟自然收尾；这里只兜底一次「合嘴」。
+    let _ = crate::pet::set_mouth_open(-1.0);
+    if let Some(thread) = mouth {
+        // 播完后最多再等 1 格，绝不因为口型线程拖住删除临时文件。
+        let _ = thread.join();
+    }
+    played
 }
 
 #[cfg(test)]
@@ -850,9 +1058,66 @@ mod tests {
         assert_eq!(parsed.reference_text, "你好");
     }
 
+    /// 拼一段最小可解 WAV：16bit 单声道，`samples` 按给定幅度填充。
+    fn wav16(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
+        let data_len = (samples.len() * 2) as u32;
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes()); // fmt 块长度
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&1u16.to_le_bytes()); // 单声道
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // byte rate
+        out.extend_from_slice(&2u16.to_le_bytes()); // block align
+        out.extend_from_slice(&16u16.to_le_bytes()); // bits
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for sample in samples {
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        out
+    }
+
+    /// 口型包络：每格 ~30ms、归一化到自身峰值、静音段为 0、坏数据返回空。
     #[test]
-    fn broken_json_falls_back_to_defaults() {
-        let parsed = parse("{not json");
+    fn mouth_envelope_is_per_step_rms_normalized_to_peak() {
+        // 16kHz ⇒ 每格 480 个样本。
+        let frames_per_step = 16_000 * MOUTH_STEP_MS as usize / 1000;
+        assert_eq!(frames_per_step, 480);
+
+        // 第 1 格满幅、第 2 格静音、第 3 格半幅。
+        let mut samples = Vec::new();
+        samples.extend(std::iter::repeat_n(32767i16, frames_per_step));
+        samples.extend(std::iter::repeat_n(0i16, frames_per_step));
+        samples.extend(std::iter::repeat_n(16384i16, frames_per_step));
+        let envelope = mouth_envelope(&wav16(16_000, &samples));
+
+        assert_eq!(envelope.len(), 3);
+        assert!((envelope[0] - 1.0).abs() < 0.01, "满幅格应归一到 1: {envelope:?}");
+        assert_eq!(envelope[1], 0.0, "静音格必须是 0");
+        assert!(
+            (envelope[2] - 0.5).abs() < 0.02,
+            "半幅格应约为峰值的一半: {envelope:?}"
+        );
+
+        // 坏数据 / 空数据：一律空 Vec（调用方据此跳过口型，不出声照旧）。
+        assert!(mouth_envelope(b"").is_empty());
+        assert!(mouth_envelope(b"RIFFxxxxWAVE").is_empty());
+        assert!(mouth_envelope(&wav16(16_000, &[])).is_empty());
+    }
+
+    /// 全静音：峰值 0 ⇒ 全 0（不做除零）。
+    #[test]
+    fn mouth_envelope_of_silence_is_all_zero() {
+        let envelope = mouth_envelope(&wav16(8_000, &vec![0i16; 800]));
+        assert!(!envelope.is_empty());
+        assert!(envelope.iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn broken_json_falls_back_to_defaults() {        let parsed = parse("{not json");
         assert!(parsed.enabled);
         assert_eq!(parsed.speed, 1.0);
     }
@@ -860,11 +1125,13 @@ mod tests {
     #[test]
     fn save_and_load_round_trip() {
         let root = temp_root("round-trip");
-        let mut config = PetVoiceConfig::default();
-        config.enabled = false;
-        config.speed = 1.4;
-        config.volume = 0.35;
-        config.reference_text = "这是参考音色".to_string();
+        let config = PetVoiceConfig {
+            enabled: false,
+            speed: 1.4,
+            volume: 0.35,
+            reference_text: "这是参考音色".to_string(),
+            ..Default::default()
+        };
         save(&root, &config).unwrap();
         let loaded = load(&root);
         assert!(!loaded.enabled);
@@ -900,9 +1167,26 @@ mod tests {
         let reply: serde_json::Value = serde_json::from_str(&set_json(&root, &patch)).unwrap();
         assert_eq!(reply["ok"], true);
         assert_eq!(reply["status"]["modelFiles"], 1);
-        assert_eq!(reply["status"]["serverReady"], true);
-        assert_eq!(reply["status"]["reason"], "ready");
-        assert_eq!(reply["status"]["canSpeak"], true);
+        // 探测现在走「缓存 + 后台刷新」（P2：不让 UI 线程等 300ms TCP）。刚保存完
+        // 配置时缓存里还没有这个新 url，所以第一次读出来是「未连通」这个保守值 ——
+        // 这正是非阻塞的代价。等后台线程探完再读一次，必须是 ready。
+        // （`status_json` 自己也会触发刷新，所以两处都可以读。）
+        let mut ready = reply["status"]["serverReady"].as_bool().unwrap_or(false);
+        for _ in 0..200 {
+            if ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            let status: serde_json::Value = serde_json::from_str(&status_json(&root)).unwrap();
+            ready = status["serverReady"].as_bool().unwrap_or(false);
+        }
+        assert!(
+            ready,
+            "后台探测必须把「服务已起」这个结论刷进缓存（最多等 4 秒）"
+        );
+        let status: serde_json::Value = serde_json::from_str(&status_json(&root)).unwrap();
+        assert_eq!(status["reason"], "ready");
+        assert_eq!(status["canSpeak"], true);
         drop(listener);
     }
 
@@ -932,10 +1216,12 @@ mod tests {
             let _ = socket.write_all(&wav);
         });
 
-        let mut config = PetVoiceConfig::default();
-        config.server_url = format!("http://127.0.0.1:{port}");
-        config.reference_audio = "D:/ref.wav".to_string();
-        config.reference_text = "参考文本".to_string();
+        let config = PetVoiceConfig {
+            server_url: format!("http://127.0.0.1:{port}"),
+            reference_audio: "D:/ref.wav".to_string(),
+            reference_text: "参考文本".to_string(),
+            ..Default::default()
+        };
         let bytes = synthesize_wav(&config, "你好").unwrap();
         assert!(bytes.starts_with(b"RIFF"));
         let request = rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -947,85 +1233,41 @@ mod tests {
         handle.join().unwrap();
     }
 
+    /// CMD-052A：`zipvoice` 这个引擎名整体下线。老配置读进来必须**就地归一**成
+    /// GPT-SoVITS；状态里不再出现 `assets_missing` / `synthesis_not_ported`
+    /// 这类「ZipVoice 资产齐不齐」的判词，只剩 模型 → 服务 → 参考音色 三段。
     #[test]
-    fn zipvoice_assets_are_still_reported_for_legacy_configs() {
-        let root = temp_root("assets");
-        let dir = assets_dir(&root);
-        std::fs::create_dir_all(dir.join("model")).unwrap();
-        // 空目录：五个都缺。
-        assert_eq!(missing_assets(&root).len(), 5);
-
-        let mut pe = b"MZ".to_vec();
-        pe.extend_from_slice(&[0u8; 64]);
-        let mut onnx = vec![0x08u8];
-        onnx.extend_from_slice(&[0u8; 64]);
-        let write = |rel: &str, bytes: &[u8]| {
-            std::fs::write(dir.join(rel), bytes).unwrap();
-        };
-        write("sherpa-onnx-c-api.dll", &pe);
-        write("onnxruntime.dll", &pe);
-        write("model/encoder.int8.onnx", &onnx);
-        write("model/decoder.int8.onnx", &onnx);
-        // vocos 被 HTML 落地页顶掉（v1 真实事故形状）⇒ 仍算缺。
-        write("vocos_24khz.onnx", b"<!DOCTYPE html><html>");
-        assert_eq!(missing_assets(&root), vec!["vocos_24khz.onnx".to_string()]);
-
-        write("vocos_24khz.onnx", &onnx);
-        assert!(missing_assets(&root).is_empty());
-    }
-
-    #[test]
-    fn status_reports_reason_keys_in_v1_order() {
-        let root = temp_root("status");
-        // 旧引擎路径仍可读：显式选 zipvoice 后再检查资产。
+    fn legacy_zipvoice_config_normalizes_to_gpt_sovits() {
+        let root = temp_root("legacy-engine");
         let reply: serde_json::Value =
             serde_json::from_str(&set_json(&root, r#"{"engine":"zipvoice"}"#)).unwrap();
-        assert_eq!(reply["status"]["engine"], "zipvoice");
-        // ① 资产缺失 ⇒ assets_missing
-        let status: serde_json::Value =
-            serde_json::from_str(&status_json(&root)).expect("status 应是合法 JSON");
-        assert_eq!(status["reason"], "assets_missing");
-        assert_eq!(status["canSpeak"], false);
-        assert!(status["reasonText"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("资产"));
+        assert_eq!(reply["ok"], true, "{}", reply["error"]);
+        assert_eq!(reply["status"]["engine"], ENGINE_GSV);
+        assert_eq!(load(&root).engine, ENGINE_GSV, "落盘值也归一");
 
-        let dir = assets_dir(&root);
-        std::fs::create_dir_all(dir.join("model")).unwrap();
-        let mut pe = b"MZ".to_vec();
-        pe.extend_from_slice(&[0u8; 8]);
-        let mut onnx = vec![0x08u8];
-        onnx.extend_from_slice(&[0u8; 8]);
-        for rel in [
-            "sherpa-onnx-c-api.dll",
-            "onnxruntime.dll",
-            "model/encoder.int8.onnx",
-            "model/decoder.int8.onnx",
-            "vocos_24khz.onnx",
-        ] {
-            let bytes = if rel.ends_with(".onnx") {
-                onnx.clone()
-            } else {
-                pe.clone()
-            };
-            std::fs::write(dir.join(rel), bytes).unwrap();
-        }
-        // ② 资产齐备但没参考音色 ⇒ no_reference
+        // ① 没有运行包 / 模型 ⇒ model_missing（ZipVoice 那五个资产不再参与判定）
         let status: serde_json::Value = serde_json::from_str(&status_json(&root)).unwrap();
-        assert_eq!(status["reason"], "no_reference");
-        assert_eq!(status["assetsReady"], true);
+        assert_eq!(status["reason"], "model_missing");
+        assert_eq!(status["canSpeak"], false);
+        assert_eq!(status["assetsReady"], false);
+        assert!(
+            status["missingAssets"]
+                .as_array()
+                .is_some_and(|items| items.len() == 1),
+            "只报 gsv 这一条：{}",
+            status["missingAssets"]
+        );
 
-        // ③ 参考音色也有 ⇒ synthesis_not_ported（本版如实登记）
-        let reply: serde_json::Value = serde_json::from_str(&set_json(
-            &root,
-            r#"{"referenceAudio":"D:/ref.wav","referenceText":"参考","speed":1.6}"#,
-        ))
-        .unwrap();
-        assert_eq!(reply["ok"], true);
-        assert_eq!(reply["status"]["reason"], "synthesis_not_ported");
-        assert_eq!(reply["status"]["speed"], 1.6);
-        let saved = load(&root);
-        assert_eq!(saved.reference_audio, "D:/ref.wav");
+        // ② 补上 gsv 运行包 + 模型：资产判词翻成 true，接着卡在服务未连通。
+        let model = model_dir(&root, &load(&root));
+        std::fs::create_dir_all(model.join("models")).unwrap();
+        std::fs::write(model.join("Start.bat"), "@echo off\n").unwrap();
+        std::fs::write(model.join("models").join("a.gguf"), b"gguf").unwrap();
+        let status: serde_json::Value = serde_json::from_str(&status_json(&root)).unwrap();
+        assert_eq!(status["modelFiles"], 1);
+        assert_eq!(status["assetsReady"], true);
+        assert_eq!(status["reason"], "gsv_server_unreachable");
+        assert_eq!(status["serverReady"], false);
+        assert_eq!(status["canSpeak"], false);
     }
 }

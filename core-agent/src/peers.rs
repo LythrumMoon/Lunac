@@ -146,7 +146,7 @@ pub fn bus() -> &'static PeerBus {
 // 但有 [`enter`] 的 guard 负责还原），所以「本线程正在跑哪个 peer」是准确的。
 
 thread_local! {
-    static CURRENT: RefCell<Option<String>> = RefCell::new(None);
+    static CURRENT: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// 把本线程标记为「正在跑 `task_id`」，返回的 guard 在 drop 时还原上一层。

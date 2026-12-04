@@ -67,6 +67,19 @@ pub fn fuzzy_match(text: &str, query: &str) -> bool {
     if tokens(text).iter().any(|token| token.contains(&q)) {
         return true;
     }
+    fuzzy_match_syllables(text, &q)
+}
+
+/// [`fuzzy_match`] 的**下半段**：只做逐音节前缀 / 跳音节判定，不再算整串 token。
+///
+/// 拆出来是给调用方省一次转换（P1-19）：`file_indexer::score_pinyin_cached` 已经算过
+/// `tokens()`（整串命中）了，再调 `fuzzy_match` 会把同一份音节重切第二遍。
+/// 调用方负责先做「查询词全是 ASCII 字母且长度 ≥ 2」的门控（`fuzzy_match` 同款）。
+pub fn fuzzy_match_syllables(text: &str, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.len() < 2 || !q.chars().all(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
     for run in chinese_runs(text) {
         let syllables: Vec<String> = run
             .as_str()
@@ -129,7 +142,7 @@ fn syllable_sequence_matches(syllables: &[String], q: &[u8]) -> bool {
         let syllable = syllables[si].as_bytes();
         let max = syllable.len().min(q.len() - qi);
         for len in 1..=max {
-            if &syllable[..len] != &q[qi..qi + len] {
+            if syllable[..len] != q[qi..qi + len] {
                 break;
             }
             if walk(syllables, q, qi + len, si + 1, failed) {

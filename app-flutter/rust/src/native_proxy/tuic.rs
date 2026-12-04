@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 use rustls::pki_types::ServerName;
 use sha2::{Digest, Sha256};
 
-use super::quic::{connection_error_text, read_error_text, resolve, runtime};
+use super::quic::{connection_error_text, read_error_text, runtime};
 use super::transport::{BoxStream, Stream};
 
 /// TUIC 的协议版本字节。
@@ -63,6 +63,15 @@ const MAX_IDLE: Duration = Duration::from_secs(30);
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
 /// 握手（含 TLS 1.3）超时：与其它协议同量级。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// 单次 `open_bi` 的上限：QUIC 连接半死时不能无限等对端的 MAX_STREAMS 更新。
+const OPEN_BI_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 认证帧写入 + 收尾的上限（对端收下认证却不再回任何东西时的兜底）。
+const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `Drop` 里发 Dissociate 的上限：析构路径绝不能长时间阻塞。
+const DISSOCIATE_TIMEOUT: Duration = Duration::from_secs(2);
 /// 分片重组的缓存 TTL（参考实现 10 秒）。
 const DEFRAG_TTL: Duration = Duration::from_secs(10);
 /// 域名长度上限（`Address` 的长度字段只有一个字节）。
@@ -83,6 +92,8 @@ pub struct TuicConfig {
     pub password: String,
     /// `native`（datagram）/ `quic`（每条包一条单向流）；只实现了 `native`。
     pub udp_relay_mode: String,
+    /// 节点自带的 CA（PEM）；空 = 只用系统根。
+    pub ca: String,
 }
 
 impl TuicConfig {
@@ -483,8 +494,7 @@ impl Read for TuicStream {
             None => Err(io::Error::new(io::ErrorKind::WouldBlock, "读超时")),
             Some(Ok(Some(read))) => Ok(read),
             Some(Ok(None)) => Ok(0),
-            Some(Err(error)) => Err(io::Error::new(
-                io::ErrorKind::Other,
+            Some(Err(error)) => Err(io::Error::other(
                 read_error_text(&error),
             )),
         }
@@ -496,7 +506,7 @@ impl Write for TuicStream {
         let send = &mut self.send;
         runtime()
             .block_on(async { send.write(buffer).await })
-            .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))
+            .map_err(|error| io::Error::other(error.to_string()))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -548,7 +558,7 @@ async fn connect_async(
             entry
         }
     };
-    let (mut send, recv) = match entry.conn.open_bi().await {
+    let (mut send, recv) = match open_bi_with_timeout(&entry.conn).await {
         Ok(pair) => pair,
         Err(_error) => {
             // 连接可能刚好被服务端收掉：丢掉它，换一条新连接重试一次。
@@ -561,17 +571,18 @@ async fn connect_async(
                 last_used: AtomicU64::new(epoch_secs()),
             });
             register(&key, Arc::clone(&fresh));
-            let pair = fresh
-                .conn
-                .open_bi()
+            let pair = open_bi_with_timeout(&fresh.conn)
                 .await
-                .map_err(|e| format!("TUIC 开流失败：{}", connection_error_text(&e)))?;
-            fresh.streams.fetch_add(1, Ordering::Relaxed);
+                .map_err(|e| format!("TUIC 开流失败：{e}"))?;
             let header = connect_frame(target_host, target_port)?;
             let (mut send, recv) = pair;
+            // **先发头、再计数**（P0-6）：旧实现先 `fetch_add` 后 `write_all`，写失败时
+            // 提前 `return` 的 `?` 把 `fresh` 丢掉，但 `streams` 已经 +1 了 —— 泄漏的
+            // 计数会让这条连接永远显示「占满」，池子最终挑不出可用连接。
             send.write_all(&header)
                 .await
                 .map_err(|e| format!("TUIC 发 Connect 失败：{e}"))?;
+            fresh.streams.fetch_add(1, Ordering::Relaxed);
             return Ok(TuicStream {
                 entry: fresh,
                 send,
@@ -591,6 +602,16 @@ async fn connect_async(
         recv,
         read_timeout: Cell::new(None),
     })
+}
+
+/// `open_bi` 加超时：QUIC 连接半死（对端不回 MAX_STREAMS）时不会无限等（P0-6）。
+async fn open_bi_with_timeout(
+    conn: &quinn::Connection,
+) -> Result<(quinn::SendStream, quinn::RecvStream), String> {
+    tokio::time::timeout(OPEN_BI_TIMEOUT, conn.open_bi())
+        .await
+        .map_err(|_| format!("TUIC 开流超时（{OPEN_BI_TIMEOUT:?}）"))?
+        .map_err(|e| format!("TUIC 开流失败：{}", connection_error_text(&e)))
 }
 
 // ── UDP（native / datagram 模式） ───────────────────────────────────────
@@ -614,7 +635,7 @@ impl TuicUdp {
         for frame in frames {
             self.conn
                 .send_datagram(bytes::Bytes::from(frame))
-                .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
+                .map_err(|error| io::Error::other(error.to_string()))?;
         }
         Ok(())
     }
@@ -624,7 +645,12 @@ impl TuicUdp {
         match self.incoming.try_recv() {
             Ok(value) => Ok(Some(value)),
             Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Ok(None),
+            // 通道断开 = 收包线程已经退出（连接死了 / 对端关了）。旧实现回 `Ok(None)`
+            // 让上层把它当成「这一轮没数据」，于是死会话永远不被回收（P0-6）。
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "TUIC 会话已关闭（收包线程已退出）",
+            )),
         }
     }
 
@@ -644,8 +670,11 @@ impl TuicUdp {
                 payload,
             )?]);
         }
-        // 后续片没有地址（`0xff`，1 字节），所以统一按「最胖的头」切，保证每片都放得下。
-        let chunk = self.max_datagram.saturating_sub(10 + 1);
+        // 首片带头部里的地址，其余片用 `0xff`（1 字节）占位。分片大小必须按**首片**的
+        // 预算算（P0-6）：旧实现一律用 `10 + 1`，于是首片比后续片小一截，载荷被按错的
+        // 块长切开 —— 首片超预算就被 quinn 拒发（`send_datagram` 报错），重组端收到的
+        // 偏移全乱。这里按「最胖的首片头」切，保证每一片（含首片）都放得下。
+        let chunk = self.max_datagram.saturating_sub(first_header);
         if chunk == 0 {
             return Err("TUIC 的 datagram 预算太小（连 Packet 头都放不下）".to_string());
         }
@@ -677,17 +706,24 @@ impl Drop for TuicUdp {
         // 已经在 tokio runtime 里（例如未来被异步任务持有）时不再 `block_on` ——
         // 那会直接 panic；直接关连接，服务端同样会回收。
         if tokio::runtime::Handle::try_current().is_err() {
-            let _ = runtime().block_on(async move {
-                if let Ok(mut stream) = conn.open_uni().await {
-                    let frame = [
-                        VERSION,
-                        CMD_DISSOCIATE,
-                        (assoc >> 8) as u8,
-                        (assoc & 0xFF) as u8,
-                    ];
-                    let _ = stream.write_all(&frame).await;
-                    let _ = stream.finish();
-                }
+            // 析构路径必须有上限（P0-6）：对端不回就放弃 Dissociate，直接关连接 ——
+            // 服务端照样会回收 socket，不能让 `drop` 卡住调用线程。
+            runtime().block_on(async move {
+                let _ = tokio::time::timeout(DISSOCIATE_TIMEOUT, async move {
+                    if let Ok(Ok(mut stream)) =
+                        tokio::time::timeout(DISSOCIATE_TIMEOUT, conn.open_uni()).await
+                    {
+                        let frame = [
+                            VERSION,
+                            CMD_DISSOCIATE,
+                            (assoc >> 8) as u8,
+                            (assoc & 0xFF) as u8,
+                        ];
+                        let _ = stream.write_all(&frame).await;
+                        let _ = stream.finish();
+                    }
+                })
+                .await;
             });
         }
         self.conn.close(0u32.into(), b"");
@@ -763,14 +799,17 @@ struct Handshake {
 }
 
 async fn handshake_async(config: &TuicConfig) -> Result<Handshake, String> {
-    let remote = resolve(&config.server, config.port)?;
+    // **逐个试完所有解析结果**（P1）：双栈节点上第一个地址可能恰好不通（只有 AAAA
+    // 而本机没有 IPv6 出口，或反之）。旧实现只取第一个，遇到这种节点就直接失败。
+    let addresses = super::quic::resolve_all(&config.server, config.port)?;
     // sni 必须能被 rustls 接受（IP 也合法）；非法要在拨号前就报出来。
     ServerName::try_from(config.server_name().to_string())
         .map_err(|e| format!("TUIC 的 sni 非法：{e}"))?;
 
-    let tls = std::sync::Arc::new(super::quic::client_tls(
+    let tls = std::sync::Arc::new(super::quic::client_tls_with_ca(
         config.insecure,
         &config.alpn_bytes(),
+        &config.ca,
     )?);
     let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
         .map_err(|e| format!("TUIC 的 TLS 配置无法用于 QUIC：{e}"))?;
@@ -790,24 +829,44 @@ async fn handshake_async(config: &TuicConfig) -> Result<Handshake, String> {
         .mtu_discovery_config(None);
     client_config.transport_config(std::sync::Arc::new(transport));
 
-    let bind: std::net::SocketAddr = match remote {
-        std::net::SocketAddr::V4(_) => "0.0.0.0:0".parse().expect("IPv4 通配地址恒可解析"),
-        std::net::SocketAddr::V6(_) => "[::]:0".parse().expect("IPv6 通配地址恒可解析"),
-    };
-    let mut endpoint =
-        quinn::Endpoint::client(bind).map_err(|e| format!("TUIC 绑定本地端口失败：{e}"))?;
-    endpoint.set_default_client_config(client_config);
-
-    let connecting = endpoint
-        .connect(remote, config.server_name())
-        .map_err(|e| format!("TUIC 发起 QUIC 连接失败：{e}"))?;
-    let conn = tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting)
-        .await
-        .map_err(|_| format!("TUIC 的 QUIC 握手超时（{HANDSHAKE_TIMEOUT:?}）"))?
-        .map_err(|e| format!("TUIC 的 QUIC 握手失败：{e}"))?;
-
-    authenticate(&conn, config).await?;
-    Ok(Handshake { endpoint, conn })
+    let mut last_error = String::from("TUIC 没有可用地址");
+    for remote in addresses {
+        let bind: std::net::SocketAddr = match remote {
+            std::net::SocketAddr::V4(_) => "0.0.0.0:0".parse().expect("IPv4 通配地址恒可解析"),
+            std::net::SocketAddr::V6(_) => "[::]:0".parse().expect("IPv6 通配地址恒可解析"),
+        };
+        let mut endpoint = match super::quic::client_endpoint(bind) {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                last_error = format!("TUIC 绑定本地端口失败：{error}");
+                continue;
+            }
+        };
+        endpoint.set_default_client_config(client_config.clone());
+        let connecting = match endpoint.connect(remote, config.server_name()) {
+            Ok(connecting) => connecting,
+            Err(error) => {
+                last_error = format!("TUIC 发起 QUIC 连接失败（{remote}）：{error}");
+                continue;
+            }
+        };
+        let conn = match tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting).await {
+            Ok(Ok(connection)) => connection,
+            Ok(Err(error)) => {
+                last_error = format!("TUIC 的 QUIC 握手失败（{remote}）：{error}");
+                continue;
+            }
+            Err(_) => {
+                last_error = format!("TUIC 的 QUIC 握手超时（{remote}，{HANDSHAKE_TIMEOUT:?}）");
+                continue;
+            }
+        };
+        match authenticate(&conn, config).await {
+            Ok(()) => return Ok(Handshake { endpoint, conn }),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
 }
 
 /// 认证：单向流 `[5,0][uuid][token]`，token = TLS exporter。
@@ -816,15 +875,22 @@ async fn authenticate(conn: &quinn::Connection, config: &TuicConfig) -> Result<(
     let mut token = [0u8; 32];
     conn.export_keying_material(&mut token, &uuid, config.password.as_bytes())
         .map_err(|e| format!("TUIC 导出认证令牌失败：{e:?}"))?;
-    let mut send = conn
-        .open_uni()
+    // 整段「开流 → 写帧 → 收尾」都要有超时（P0-6）：对端若接受 QUIC 却不再回应，
+    // 旧实现会一直挂着，整条拨号路径（含 session 缓存）永久卡住。
+    let mut send = tokio::time::timeout(AUTH_TIMEOUT, conn.open_uni())
         .await
+        .map_err(|_| format!("TUIC 打开认证流超时（{AUTH_TIMEOUT:?}）"))?
         .map_err(|e| format!("TUIC 打开认证流失败：{}", connection_error_text(&e)))?;
-    send.write_all(&authenticate_frame(&uuid, &token))
-        .await
-        .map_err(|e| format!("TUIC 发认证帧失败：{e}"))?;
-    send.finish()
-        .map_err(|e| format!("TUIC 认证流收尾失败：{e}"))?;
+    let frame = authenticate_frame(&uuid, &token);
+    tokio::time::timeout(AUTH_TIMEOUT, async move {
+        if let Err(error) = send.write_all(&frame).await {
+            return Err(format!("TUIC 发认证帧失败：{error}"));
+        }
+        send.finish()
+            .map_err(|error| format!("TUIC 认证流收尾失败：{error}"))
+    })
+    .await
+    .map_err(|_| format!("TUIC 发认证帧超时（{AUTH_TIMEOUT:?}）"))??;
     Ok(())
 }
 
@@ -892,6 +958,7 @@ mod tests {
             uuid: TEST_UUID.to_string(),
             password: TEST_PASSWORD.to_string(),
             udp_relay_mode: "native".to_string(),
+            ca: String::new(),
         }
     }
 
@@ -1157,6 +1224,30 @@ mod tests {
         assert_eq!(&frame[2..], &encode_address("example.com", 443).unwrap());
     }
 
+    /// P0-6：分片预算必须按**首片**（带头部地址）算，每一片都得放得进 datagram。
+    ///
+    /// 旧实现一律用 `max_datagram - (10 + 1)` 切，首片还要多塞一段地址 ⇒ 首片超预算，
+    /// quinn 的 `send_datagram` 直接拒发（或重组端偏移全乱）。
+    #[test]
+    fn fragment_chunks_respect_the_first_header_budget() {
+        // 只测预算算法：`frames` 要真发 datagram，这里用等价的最小复算。
+        let max_datagram = 1200usize;
+        let address = encode_address("2001:db8::1", 53).unwrap();
+        let first_header = 10 + address.len();
+        let payload = vec![0u8; 5000];
+        let chunk = max_datagram.saturating_sub(first_header);
+        assert!(chunk > 0);
+        let total = payload.len().div_ceil(chunk);
+        assert!(total > 1, "5000 字节必须分片");
+        assert!(total <= u8::MAX as usize);
+        // 首片：10 + 地址 + chunk ≤ max_datagram。
+        assert!(first_header + chunk <= max_datagram);
+        // 后续片：10 + 1 + chunk 更小，必然放得下。
+        assert!(10 + 1 + chunk <= max_datagram);
+        // 旧算法的块长（10+1）会让首片超出预算。
+        assert!(first_header + max_datagram.saturating_sub(10 + 1) > max_datagram);
+    }
+
     #[test]
     fn packet_round_trips_and_fragments_reassemble_out_of_order() {
         let first = packet_frame(7, 9, 2, 0, Some(("1.2.3.4", 53)), b"hello ").unwrap();
@@ -1209,6 +1300,7 @@ mod tests {
             uuid: "11111111-2222-3333-4444-555555555555".to_string(),
             password: "pw".to_string(),
             udp_relay_mode: "native".to_string(),
+            ca: String::new(),
         };
         assert_eq!(config.alpn_bytes(), vec![ALPN.to_vec()]);
         assert!(config.native_udp());

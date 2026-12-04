@@ -321,6 +321,7 @@ mod tests {
             locked: false,
             deny_read_dirs: Vec::new(),
             worktree: Arc::new(Mutex::new(None)),
+            workspace: Arc::new(Mutex::new(None)),
             plan_phase: Arc::new(AtomicBool::new(false)),
             tool_output: None,
             shell_control: None,

@@ -71,6 +71,44 @@ rules:
       expect(split.links, ['ss://YWVzLTI1Ni1nY206cHc@a.com:1#A']);
       expect(split.subscription, 'dHVpYzovL3B3QGIuY29tOjI=');
     });
+
+    // P0-8：只有 rules / rule-providers 的规则订阅同样是 Clash YAML，
+    // 不能按行拆散（旧实现只认 `proxies:`，这类文本会被当链接列表解析）。
+    test('只有 rules 的 YAML 也整段保留', () {
+      const yaml = '''
+rule-providers:
+  ads:
+    type: inline
+    behavior: domain
+    payload:
+      - '+.ads.example'
+rules:
+  - RULE-SET,ads,REJECT
+  - MATCH,DIRECT
+''';
+      final split = splitProxyInput(yaml);
+      expect(split.links, isEmpty);
+      expect(split.subscription, yaml.trim());
+    });
+  });
+
+  group('面板配置的节点下标（P0-8）', () {
+    test('active 会存进 JSON 并能读回来', () {
+      final config = ProxyPanelConfig()..active = 3;
+      final restored = parseProxyPanelConfig(config.toJson());
+      expect(restored.active, 3, reason: '重启面板后必须回到同一个节点');
+    });
+
+    test('缺字段 / 负数 / 非数字都回落到 0', () {
+      expect(parseProxyPanelConfig({'port': 1080}).active, 0);
+      expect(parseProxyPanelConfig({'active': -5}).active, 0);
+      expect(parseProxyPanelConfig({'active': 'x'}).active, 0);
+      expect(parseProxyPanelConfig(null).active, 0);
+    });
+
+    test('copy() 带上 active', () {
+      expect((ProxyPanelConfig()..active = 2).copy().active, 2);
+    });
   });
   test('status parsing maps system, local and kernel', () {
     final status = parseProxyStatus(

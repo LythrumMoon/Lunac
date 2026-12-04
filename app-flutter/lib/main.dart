@@ -6,12 +6,14 @@
 //   · 平台差异只允许出现在 `lib/platform/` 与 `rust/` 两个薄层；本文件不得堆
 //     `Platform.isXxx` 的分支。
 //   · M1 出口：无边框 / 置顶 / 680×400 窗口 + 搜索框 + 结果列表 + 键盘导航 + 动作可执行。
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import 'platform/agent_status.dart';
+import 'platform/agent.dart' show stopAllAgents;
 import 'platform/app_window.dart';
 import 'platform/appearance.dart';
 import 'platform/auto_start.dart';
@@ -21,17 +23,23 @@ import 'platform/cron.dart';
 import 'platform/hotkey.dart';
 import 'platform/host_log.dart';
 import 'platform/mcp_bridge.dart';
+import 'platform/pet.dart';
+import 'platform/plugin_kv.dart';
 import 'platform/plugin_window.dart';
+import 'platform/proxy.dart';
 import 'platform/sandbox.dart';
 import 'platform/settings.dart';
+import 'platform/smoke.dart';
 import 'platform/task_queue.dart';
 import 'platform/tray.dart';
+import 'platform/tuning.dart';
 import 'platform/updater.dart';
 import 'platform/vscode_bridge.dart';
 import 'platform/wake.dart';
 import 'attachment_drawer_main.dart';
 import 'plugin_window_main.dart';
 import 'search/search_bridge.dart';
+import 'search/proxy_panel.dart' show splitProxyInput;
 import 'search/search_page.dart';
 import 'theme.dart';
 
@@ -50,6 +58,13 @@ void pluginWindowMain() => runPluginWindowApp();
 /// 唤出窗口：先读一次剪贴板负载（v1 在 `notify_window_shown` 里做同一件事），
 /// 文件 / 图片交给 `SearchPage` 加进附件栏，文本填进搜索框，再显示 / 切换窗口。
 Future<void> _handleWake({required bool toggle}) async {
+  // CMD-058：热键是「切换」。主窗已经在屏幕上时，这一下就是**收起** ——
+  // 此时不能再去读剪贴板、不能递增 `searchRefreshTick`（那会让搜索框重跑一次查询、
+  // 抢回焦点、连带一次改尺寸），否则收起窗口会在背后留下一串界面动作。
+  if (toggle && await isMainWindowVisible()) {
+    await hideMainWindow();
+    return;
+  }
   final payload = readClipboardPayload();
   switch (payload.kind) {
     case ClipboardPayloadKind.files:
@@ -93,6 +108,153 @@ void _recordClipboardHistory(String text) {
   }
 }
 
+/// 按代理插件保存的配置重新拉起引擎；失败就强制关掉系统代理。
+Future<void> _restartProxyFromSavedConfig() async {
+  // 先把上次留下的死代理关掉，再让「开启」去备份。
+  // 否则备份里存的还是 `127.0.0.1:<死端口>`，退出时又会被还原回去，
+  // 下次启动继续打不开任何网站。
+  forceDisableSystemProxy();
+  final saved = readPluginKv('proxy', 'config');
+  final value = saved.value;
+  if (!saved.ok || !saved.found || value is! Map) {
+    hostLogWarn('[proxy] 没有保存的代理配置，已关闭残留系统代理');
+    return;
+  }
+  final config = Map<String, dynamic>.from(value);
+  final text = (config['linksText'] is String)
+      ? (config['linksText'] as String).trim()
+      : '';
+  if (text.isEmpty) {
+    hostLogWarn('[proxy] 保存的配置没有节点，已关闭残留系统代理');
+    return;
+  }
+  // **与面板共用同一份拆分逻辑**（`splitProxyInput`）。旧实现在这里自己按 scheme
+  // 白名单筛链接，非链接行整段丢掉 —— 于是「面板里能启动、重启后起不来」：
+  // base64 订阅正文在那边会被当成 subscription 交给引擎，在这边却被丢弃。
+  final input = splitProxyInput(text);
+  final port = config['port'] is num
+      ? (config['port'] as num).toInt().clamp(1, 65535)
+      : 7890;
+  final activeRaw = config['active'] is num
+      ? (config['active'] as num).toInt()
+      : 0;
+  final active = activeRaw < 0 ? 0 : activeRaw;
+  final reply = startLocalProxy(
+    links: input.links,
+    subscription: input.subscription,
+    port: port,
+    active: active,
+    mode: config['mode'] is String ? config['mode'] as String : 'rule',
+    ruleMode: config['ruleMode'] is String
+        ? config['ruleMode'] as String
+        : 'blacklist',
+    ruleDomains: [
+      for (final item in (config['ruleDomains'] is List
+          ? config['ruleDomains'] as List
+          : const []))
+        if (item is String) item,
+    ],
+    rules: [
+      for (final item in (config['extraRules'] is List
+          ? config['extraRules'] as List
+          : const []))
+        if (item is String) item,
+    ],
+  );
+  final status = reply.status;
+  if (!reply.ok || status == null || status.port <= 0) {
+    forceDisableSystemProxy();
+    hostLogWarn(
+      '[proxy] 上次的代理引擎无法恢复，已关闭系统代理：${reply.error}',
+    );
+    return;
+  }
+  final system = setSystemProxy(
+    enabled: true,
+    server: 'http://127.0.0.1:${status.port}',
+  );
+  hostLogInfo(
+    '[proxy] 已恢复上次的代理引擎：port=${status.port} active=${status.active} system=${system.ok}',
+  );
+}
+
+/// 运行时冒烟（仅 `--dart-define=LUNAC_SMOKE=true` 的 debug 构建）：
+/// 改一个可辨认的调音值 → 打开音乐插件（插件自己播放并 6 秒后走正常关窗）→
+/// 关窗后读回调音值。全部写进宿主日志，供自动化断言。
+Future<void> _runMusicSmoke() async {
+  await Future<void>.delayed(const Duration(seconds: 2));
+  if (kSmokeMusicFile.isEmpty) {
+    hostLogError('[smoke] LUNAC_SMOKE_MUSIC 未设置，无法播放');
+    return;
+  }
+  final before = readTuning();
+  final state = before.state;
+  if (state == null) {
+    hostLogError('[smoke] 读不到调音状态：${before.error}');
+  } else {
+    final saved = setTuningChain(
+      preampDb: -3.5,
+      bassDb: state.bassDb,
+      trebleDb: state.trebleDb,
+      filters: state.filters,
+      graphicEq: state.graphicEq,
+      delayMs: state.delayMs,
+      channelCopy: state.channelCopy,
+      convolution: state.convolution,
+      ifElse: state.ifElse,
+    );
+    hostLogInfo(
+      '[smoke] tuning-before-open ok=${saved.ok} preamp=${saved.state?.preampDb}',
+    );
+  }
+  final opened = await openPluginWindow('music');
+  hostLogInfo('[smoke] open-music result=${opened.name}');
+  // 插件在 6s 后自动关窗；留足时间让原生销毁引擎、Dart 收尾。
+  await Future<void>.delayed(const Duration(seconds: 12));
+  final after = readTuning();
+  hostLogInfo(
+    '[smoke] tuning-after-close ok=${after.ok} preamp=${after.state?.preampDb}',
+  );
+  hostLogInfo('[smoke] finished');
+}
+
+/// 桌宠冒烟（仅 debug + `--dart-define=LUNAC_SMOKE_PET_IMAGE=...`）：
+/// 用指定图片显示桌宠 → （可选）自动退出。外部脚本在中间强杀 WebView2，
+/// 验证 `ProcessFailed` 自动重建。日志前缀 `[smoke]` / `[lunac-pet]`。
+Future<void> _runPetSmoke() async {
+  await Future<void>.delayed(const Duration(seconds: 3));
+  savePetConfig({
+    'model': kSmokePetModel,
+    'image': kSmokePetModel.isNotEmpty ? '' : kSmokePetImage,
+    'visible': true,
+  });
+  final shown = kSmokePetConsole
+      ? openPetConsole()
+      : showPetWindow();
+  hostLogInfo(
+    '[smoke] pet-show open=${shown.open} error=${shown.error ?? ''}',
+  );
+  // 窗口线程是异步起的：这里再读一次状态，日志里能看到真正的 open=true。
+  await Future<void>.delayed(const Duration(seconds: 2));
+  final status = readPetStatus();
+  hostLogInfo(
+    '[smoke] pet-status open=${status.open} error=${status.error ?? ''}',
+  );
+  if (!kSmokePetConsole) {
+    hostLogInfo('[smoke] pet-say ok=${sayPet('你好，我是 Lunac 桌宠。')}');
+  }
+  if (kSmokePetQuitAfter <= 0) {
+    return; // 留给外部强杀 WebView2 后检查自动重建。
+  }
+  await Future<void>.delayed(Duration(seconds: kSmokePetQuitAfter));
+  final quit = quitPetWindow();
+  hostLogInfo(
+    '[smoke] pet-quit open=${quit.open} error=${quit.error ?? ''}',
+  );
+  await Future<void>.delayed(const Duration(seconds: 3));
+  hostLogInfo('[smoke] pet-quit-wait-done');
+}
+
 /// 启动时静默自更新（v1 `update_check_silent`）：只有「自动更新开着 + 非开发构建 +
 /// 真有新版且下载校验通过」才会拉起安装器；交棒成功后退出，由安装器覆盖并重新拉起。
 Future<void> _autoUpdateOnStartup() async {
@@ -102,6 +264,8 @@ Future<void> _autoUpdateOnStartup() async {
   }
   final handedOver = await autoUpdateOnStartup(installDir: dir);
   if (handedOver) {
+    // 交给安装器：本进程正常退出，清掉会话标记（否则下次启动会误报闪退）。
+    shutdownHostLog();
     exit(0);
   }
 }
@@ -120,6 +284,13 @@ Future<void> main(List<String> args) async {
   }
   // 开机自启拉起时带 `--background`：静默进托盘（不闪窗），首次热键即用。
   final background = args.contains('--background');
+  // 单实例：第二个进程只负责把已有实例唤出，然后退出。
+  // **必须放在 `initHostLog()` 之前**：会话标记由它认领，第二个进程若先认领，
+  // 会把还在运行的主实例误报成「上次闪退」，退出时还会删掉主实例的标记。
+  if (!acquireSingleInstance()) {
+    signalExistingInstance();
+    exit(0);
+  }
   // 宿主落盘日志（v1 `temp\logs\lunac-*.log`）：release 没有控制台，启动失败 / 未捕获异常
   // 只能靠它留痕。放在所有可能失败的初始化之前，路径与轮转全在 Rust 侧。
   initHostLog();
@@ -134,19 +305,43 @@ Future<void> main(List<String> args) async {
   PaintingBinding.instance.imageCache
     ..maximumSize = 200
     ..maximumSizeBytes = 32 << 20;
-  // 单实例：第二个进程只负责把已有实例唤出，然后退出。
-  // 这里在首个 Flutter 帧之前结束，窗口还没显示，用户看不到闪一下。
-  if (!acquireSingleInstance()) {
-    signalExistingInstance();
-    exit(0);
+  // 只有主实例才碰系统代理：上次进程退出/崩溃时系统代理可能还指着本机端口，
+  // 而引擎已经没了，不修就会表现为「所有网站都连不上」（用户 2026-11-23 报
+  // YouTube 打不开）。放在单实例检查之后，第二个进程不会改完代理又马上退出。
+  final proxyRepair = repairStaleProxy();
+  if (proxyRepair['repaired'] == true) {
+    hostLogWarn(
+      '[proxy] 已清理残留系统代理：${proxyRepair['server'] ?? ''}',
+    );
+  } else if (proxyRepair['needs_start'] == true) {
+    // 上次系统代理还指着本机：优先按上次保存的节点重新拉起引擎，拉不起来再关掉，
+    // 绝不能让用户带着一个死代理上网（YouTube 等全部打不开）。
+    unawaited(_restartProxyFromSavedConfig());
   }
   await initMainWindow(visible: !background);
   // 插件独立窗口的 `closed` 回推（关掉最后一个时把主窗恢复置顶）。
   installPluginWindowBridge();
+  if (kSmokeMode) {
+    unawaited(_runMusicSmoke());
+  }
+  if (kSmokeMode && kSmokePetImage.isNotEmpty) {
+    unawaited(_runPetSmoke());
+  }
+  if (kSmokeMode && kSmokePetModel.isNotEmpty) {
+    unawaited(_runPetSmoke());
+  }
   // 沙箱盘预览窗通道（AI 助手窗里也要能打开，见 plugin_window_main.dart）。
   installSandboxWindowBridge();
   // 无边框窗口没有标题栏按钮：托盘是「显示 / 退出」的固定入口（Esc 隐藏后靠它唤回）。
   await initTray();
+  // 退出路径统一收掉所有槽位的 agent 进程（`main` / `pet` / `side`）。
+  // 原来只停 `main`：桌宠与侧对话是各自独立的子进程，漏掉就会在退出后留下孤儿。
+  // 叠加在托盘自己的清理上（它只管托盘图标），两者互不覆盖。
+  final trayCleanup = quitCleanup;
+  quitCleanup = () {
+    trayCleanup?.call();
+    stopAllAgents();
+  };
   // 预热应用 / 文件索引：Rust 侧起后台线程，首次输入时结果更快出现。
   warmUpSearchIndex();
   // 定时任务调度线程（幂等；只读 cron.json，用户不用它就没有任何行为）。

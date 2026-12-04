@@ -8,6 +8,8 @@
 // 只覆盖对话里真实出现的子集：标题 / 段落 / 无序与有序列表 / 引用 / 分隔线 /
 // 围栏代码块 / 管道表格 + 行内 `**粗体**`、`*斜体*`、`` `代码` ``、本机路径。
 // 不认识的语法一律按普通文本保留（不吞内容）。
+import 'dart:math' as math;
+
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
@@ -533,6 +535,26 @@ class _ChatMarkdownViewState extends State<ChatMarkdownView> {
       );
     }
 
+    // CMD-080：表格宽度与外侧圆角卡对不齐的根因是「只按内容宽度画」——
+    // 列都很短时 Table 比容器窄，右边就留出一条深色空带，表头底色也只铺到
+    // 最后一列。这里先量出每列的固有宽度（含左右 8px 内边距），再：
+    //   · 内容放得下 ⇒ 把剩余宽度补给最后一列，表格严格铺满容器；
+    //   · 内容放不下 ⇒ 保持固有列宽并允许横向滚动（不挤压 / 不截断文字）。
+    final headerStyle = base.copyWith(fontWeight: FontWeight.w600);
+    final widths = <double>[
+      for (final cell in table.header) _measureTableCell(cell, headerStyle),
+    ];
+    for (final line in table.rows) {
+      for (var c = 0; c < widths.length; c++) {
+        final cell = c < line.length ? line[c] : '';
+        final measured = _measureTableCell(cell, base);
+        if (measured > widths[c]) {
+          widths[c] = measured;
+        }
+      }
+    }
+    final intrinsicTotal = widths.fold<double>(0, (sum, width) => sum + width);
+
     return ClipRRect(
       borderRadius: BorderRadius.circular(6),
       child: DecoratedBox(
@@ -540,21 +562,50 @@ class _ChatMarkdownViewState extends State<ChatMarkdownView> {
           border: Border.all(color: LunacColors.border),
           borderRadius: BorderRadius.circular(6),
         ),
-        child: SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Table(
-            defaultColumnWidth: const IntrinsicColumnWidth(),
-            border: TableBorder(
-              horizontalInside: BorderSide(color: LunacColors.border),
-            ),
-            children: [
-              row(table.header, header: true),
-              for (final line in table.rows) row(line),
-            ],
-          ),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final available = math.max(0.0, constraints.maxWidth - 2);
+            final fills = intrinsicTotal <= available;
+            final columnWidths = <int, TableColumnWidth>{
+              for (var c = 0; c < widths.length; c++)
+                c: FixedColumnWidth(
+                  fills && c == widths.length - 1
+                      ? widths[c] + (available - intrinsicTotal)
+                      : widths[c],
+                ),
+            };
+            final body = Table(
+              defaultColumnWidth: const IntrinsicColumnWidth(),
+              columnWidths: columnWidths,
+              border: TableBorder(
+                horizontalInside: BorderSide(color: LunacColors.border),
+              ),
+              children: [
+                row(table.header, header: true),
+                for (final line in table.rows) row(line),
+              ],
+            );
+            if (fills) {
+              return body;
+            }
+            return SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: body,
+            );
+          },
         ),
       ),
     );
+  }
+
+  /// 单元格单行固有宽度（文字 + 左右各 8px 内边距）。
+  double _measureTableCell(String text, TextStyle style) {
+    final painter = TextPainter(
+      text: TextSpan(text: text, style: style),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+    )..layout();
+    return painter.maxIntrinsicWidth + 16;
   }
 
   List<InlineSpan> _inlineSpans(String source, TextStyle base) {
@@ -575,7 +626,10 @@ class _ChatMarkdownViewState extends State<ChatMarkdownView> {
             style: base.copyWith(
               fontFamily: 'Consolas',
               fontFamilyFallback: const ['Courier New', 'monospace'],
-              backgroundColor: LunacColors.surfaceHover,
+              // CMD-064：**半透明**底。不透明底会把 `SelectionArea` 画在字形后面的
+              // 选区高亮整段盖住 —— 在行内代码上拖动选择时看起来「没有选中」。
+              // 0.28 的 tint 仍能区分代码，又不遮选区。
+              backgroundColor: LunacColors.surfaceHover.withValues(alpha: 0.28),
             ),
           ),
           ChatInlineKind.url => TextSpan(

@@ -25,11 +25,19 @@ typedef _InitC = Void Function();
 typedef _InitDart = void Function();
 typedef _WriteC = Void Function(Uint32, Pointer<Utf8>);
 typedef _WriteDart = void Function(int, Pointer<Utf8>);
+typedef _CrashC = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>);
+typedef _CrashDart = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>);
+typedef _FreeC = Void Function(Pointer<Utf8>);
+typedef _FreeDart = void Function(Pointer<Utf8>);
+typedef _ShutdownC = Void Function();
+typedef _ShutdownDart = void Function();
 
 /// 日志是否已经初始化过（桥接库缺失时也置 true，避免每次写都重试查符号）。
 bool _initialized = false;
 /// 桥接可用但函数查不到（旧 DLL）：后续调用直接放弃。
 bool _unavailable = false;
+/// 旧 DLL 没有 `lunac_crash_log`：只停掉闪退日志，正常日志继续写。
+bool _crashUnavailable = false;
 
 /// 打开 Rust 侧 logger（幂等）。桥接不可用时静默返回 —— 骨架窗口仍要能起来。
 void initHostLog() {
@@ -62,6 +70,87 @@ void hostLogError(String message) => _write(_levelError, message);
 /// 写一条 DEBUG（`LUNAC_LOG_LEVEL` 没到 debug 时 Rust 侧会丢弃）。
 void hostLogDebug(String message) => _write(_levelDebug, message);
 
+/// 写一条**闪退日志**（`temp\logs\crash-*.log`），同时留一行 ERROR 在正常日志里。
+///
+/// `kind` 用稳定短词：`dart-uncaught` / `dart-flutter` / `isolate`。返回崩溃文件路径
+/// （空串 = 桥接不可用或写失败）。**绝不抛异常**：崩溃处理器自己崩掉就什么都没了。
+String reportCrash(String kind, String detail) {
+  _write(_levelError, '$kind: $detail');
+  if (!_initialized) {
+    initHostLog();
+  }
+  if (_unavailable || _crashUnavailable) {
+    return '';
+  }
+  final library = openLunacNative().library;
+  if (library == null) {
+    return '';
+  }
+  Pointer<Utf8>? kindText;
+  Pointer<Utf8>? detailText;
+  var path = '';
+  try {
+    final crash = library.lookupFunction<_CrashC, _CrashDart>(
+      'lunac_crash_log',
+    );
+    final free = library.lookupFunction<_FreeC, _FreeDart>(
+      'lunac_free_string',
+    );
+    kindText = kind.toNativeUtf8();
+    detailText = detail.toNativeUtf8();
+    final raw = crash(kindText, detailText);
+    if (raw != nullptr) {
+      path = raw.toDartString();
+      free(raw);
+    }
+  } catch (_) {
+    // 旧 DLL 没有这些符号：已经写过正常日志，到此为止。
+    _crashUnavailable = true;
+  } finally {
+    if (kindText != null) {
+      malloc.free(kindText);
+    }
+    if (detailText != null) {
+      malloc.free(detailText);
+    }
+  }
+  return path;
+}
+
+/// 正常退出时调用：删掉会话标记，避免下次启动误报「上次闪退」。
+void shutdownHostLog() {
+  if (!_initialized || _unavailable) {
+    return;
+  }
+  final library = openLunacNative().library;
+  if (library == null) {
+    return;
+  }
+  try {
+    library.lookupFunction<_ShutdownC, _ShutdownDart>('lunac_log_shutdown')();
+  } catch (_) {
+    // 旧桥没有这个符号：忽略。
+  }
+}
+
+/// 把 Flutter 错误附带的结构化信息（「The relevant error-causing widget was」等）
+/// 拼进闪退日志。否则只有一个 `RenderFlex overflowed`，根本不知道是哪个页面。
+String _flutterErrorInfo(FlutterErrorDetails details) {
+  try {
+    final collector = details.informationCollector;
+    if (collector == null) {
+      return '';
+    }
+    final buffer = StringBuffer();
+    for (final node in collector()) {
+      buffer.writeln(node.toString());
+    }
+    return buffer.toString();
+  } catch (_) {
+    return '';
+  }
+}
+
 /// 接管 Dart 侧无人接收的异常。
 ///
 /// 必须在 `WidgetsFlutterBinding.ensureInitialized()` **之后**调用：绑定初始化会重置
@@ -69,11 +158,12 @@ void hostLogDebug(String message) => _write(_levelDebug, message);
 void installDartLogHooks() {
   final previous = FlutterError.onError;
   FlutterError.onError = (details) {
-    _write(
-      _levelError,
+    reportCrash(
+      'dart-flutter',
       'flutter error: ${details.exceptionAsString()}'
       '${details.context == null ? '' : ' (${details.context})'}'
       '${details.library == null ? '' : ' lib=${details.library}'}'
+      '${_flutterErrorInfo(details)}'
       '${details.stack == null ? '' : '\n${details.stack}'}',
     );
     if (kDebugMode) {
@@ -83,7 +173,7 @@ void installDartLogHooks() {
     previous?.call(details);
   };
   PlatformDispatcher.instance.onError = (error, stack) {
-    _write(_levelError, 'uncaught: $error\n$stack');
+    reportCrash('dart-uncaught', 'uncaught: $error\n$stack');
     if (kDebugMode) {
       debugPrint('[host-log] uncaught: $error');
     }

@@ -1,4 +1,6 @@
 // M2 对话模型（stream-json 折叠）的纯 Dart 测试：不碰 FFI。
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lunac/platform/chat_history.dart';
 import 'package:lunac/search/chat_model.dart';
@@ -6,7 +8,67 @@ import 'package:lunac/search/chat_model.dart';
 ChatEntry lastOf(ChatModel model, ChatEntryKind kind) =>
     model.entries.lastWhere((entry) => entry.kind == kind);
 
+/// 一份完整的 `system/context_compacted`（CMD-045 的五段形态）。
+Map<String, dynamic> compactionEvent({int elided = 2, int dropped = 9}) => {
+  'type': 'system',
+  'subtype': 'context_compacted',
+  'elided': elided,
+  'dropped': dropped,
+  'summary':
+      '## Goal\n补 chat.db 的压缩快照\n'
+      '## Instructions\n- 不许改 docs\n'
+      '## Discoveries\ntrim_session 会把未知字段整段丢了\n'
+      '## Accomplished\n已加保留逻辑\n'
+      '## Relevant Files\n- app-flutter/rust/src/chat_history.rs',
+  'sections': {
+    'goal': '补 chat.db 的压缩快照',
+    'instructions': '- 不许改 docs',
+    'discoveries': 'trim_session 会把未知字段整段丢了',
+    'accomplished': '已加保留逻辑',
+    'relevantFiles': '- app-flutter/rust/src/chat_history.rs',
+  },
+  'conclusions': ['trim_session 丢字段'],
+  'pointersCount': 3,
+  'compactedAtMs': 1700000000000,
+};
+
 void main() {
+  test('system/workspace_changed queues the approved workspace path', () {
+    final model = ChatModel();
+    model.apply({
+      'type': 'system',
+      'subtype': 'workspace_changed',
+      'path': r'D:\cc\other-project',
+    });
+    expect(model.workspaceChanges, [r'D:\cc\other-project']);
+    model.workspaceChanges.clear();
+    model.apply({
+      'type': 'system',
+      'subtype': 'workspace_changed',
+      'path': '  ',
+    });
+    expect(model.workspaceChanges, isEmpty, reason: '空路径不该触发持久化');
+  });
+
+  test('user_file also queues an absolute preview tab', () {
+    final model = ChatModel();
+    model.apply({
+      'type': 'system',
+      'subtype': 'user_file',
+      'file': {
+        'path': r'D:\cc\lunac-master\out\report.md',
+        'name': 'report.md',
+        'kind': 'text',
+        'size': 12,
+      },
+    });
+    expect(model.previewRequests, hasLength(1));
+    final request = model.previewRequests.single;
+    expect(request['kind'], 'file');
+    expect(request['target'], r'D:\cc\lunac-master\out\report.md');
+    expect(request['auto'], isTrue);
+  });
+
   test(
     'stream deltas append and the whole assistant message replaces them',
     () {
@@ -346,6 +408,47 @@ void main() {
     expect(model.busy, isFalse);
   });
 
+  // CMD-064：错误 / 断流路径也必须把忙态落下，否则输入栏永远发不出去。
+  test('error event ends the turn so the input bar frees up', () {
+    final model = ChatModel()..addUser('q');
+    expect(model.busy, isTrue);
+    model.apply({'type': 'error', 'message': '连接已断开'});
+    expect(lastOf(model, ChatEntryKind.error).text, '连接已断开');
+    expect(model.busy, isFalse);
+  });
+
+  test(
+    'error event without a message still ends the turn with a readable line',
+    () {
+      final model = ChatModel()..addUser('q');
+      model.apply({'type': 'error'});
+      expect(model.busy, isFalse);
+      expect(lastOf(model, ChatEntryKind.error).text.trim(), isNotEmpty);
+    },
+  );
+
+  test('hard-stop system events surface a readable notice', () {
+    final model = ChatModel()..addUser('q');
+    for (final event in [
+      {'subtype': 'no_progress_hard_stop', 'rounds': 6},
+      {'subtype': 'tool_fail_hard_stop', 'tool': 'Cmd', 'rounds': 4},
+      {'subtype': 'budget_hard_stop', 'scope': 'turn'},
+      {'subtype': 'rounds_hard_stop', 'rounds': 40},
+      {'subtype': 'hook_blocked', 'reason': '用户脚本拒绝'},
+    ]) {
+      model.apply({'type': 'system', ...event});
+    }
+    final notices = [
+      for (final entry in model.entries)
+        if (entry.kind == ChatEntryKind.notice) entry.text,
+    ];
+    expect(notices.any((t) => t.contains('没有新证据')), isTrue);
+    expect(notices.any((t) => t.contains('Cmd 连续失败')), isTrue);
+    expect(notices.any((t) => t.contains('花费达到上限')), isTrue);
+    expect(notices.any((t) => t.contains('40 轮')), isTrue);
+    expect(notices.any((t) => t.contains('hook 拦下')), isTrue);
+  });
+
   test('non-streaming result text is shown as one assistant message', () {
     final model = ChatModel()..addUser('q');
     model.apply({
@@ -393,6 +496,19 @@ void main() {
       'assistant',
     ]);
     expect(messages.last['content'], '好的');
+  });
+
+  test('history title truncation never splits a surrogate pair', () {
+    // 59 个 ASCII + emoji：第 60 个 UTF-16 单元落在代理对中间。
+    final model = ChatModel()..addUser('${'a' * 59}\u{1F600} 后面还有很长的正文需要截断');
+    final title = model.historyJson()!['title'] as String;
+    expect(title.endsWith('…'), isTrue);
+    expect(
+      title.runes.any((rune) => rune >= 0xD800 && rune <= 0xDFFF),
+      isFalse,
+      reason: '标题不能带孤立代理项（落盘会变成 U+FFFD）',
+    );
+    expect(title, '${'a' * 59}\u{1F600}…');
   });
 
   test('task drawer titles summarize content instead of numbering', () {
@@ -575,23 +691,176 @@ void main() {
     expect(lastOf(model, ChatEntryKind.notice).text, contains('something_new'));
   });
 
-  test('manual compact reuses its placeholder note when the agent replies', () {
+  test('manual compact placeholder turns into a card in place (CMD-045)', () {
     final model = ChatModel()..addUser('q');
-    model.markCompactRequested();
+    model.markCompactRequested(focus: '滚动位置');
     final note = lastOf(model, ChatEntryKind.notice);
-    expect(note.text, contains('已请求压缩'));
+    expect(note.text, contains('滚动位置'));
 
+    final seqBefore = model.entries.length;
+    model.apply(compactionEvent());
+    // 占位变成卡片：位置不动（压缩发生处就是卡片该在的地方），notice 不再留一条。
+    final card = model.entries.where(
+      (entry) => entry.kind == ChatEntryKind.compaction,
+    );
+    expect(card.length, 1);
+    expect(model.entries.indexOf(card.first), seqBefore - 1);
+    final record = card.first.compaction!;
+    expect(record.sections['goal'], '补 chat.db 的压缩快照');
+    expect(record.sections['relevantFiles'], contains('chat_history.rs'));
+    expect(record.conclusions, ['trim_session 丢字段']);
+    expect(record.pointersCount, 3);
+    expect(record.compactedAtMs, 1700000000000);
+    // 卡片与「已请求压缩」占位是同一条（原地替换，不多留一条 notice）。
+    expect(card.first.text, contains('丢弃 9 条早期消息'));
+    expect(model.latestCompactionSummary, record.summary);
+  });
+
+  test('a compaction card without a placeholder still lands in place', () {
+    final model = ChatModel()..addUser('q');
+    model.apply({
+      'type': 'assistant',
+      'content': [
+        {'type': 'text', 'text': '回答'},
+      ],
+    });
+    model.apply(compactionEvent());
+    final kinds = [for (final entry in model.entries) entry.kind];
+    // 卡片在回答**之后**，不是被塞到最前面 / 丢掉。
+    expect(kinds.last, ChatEntryKind.compaction);
+  });
+
+  test('a no-op compaction does not insert an empty card', () {
+    final model = ChatModel()..addUser('q');
     model.apply({
       'type': 'system',
       'subtype': 'context_compacted',
-      'elided': 12,
-      'dropped': 5,
+      'elided': 0,
+      'dropped': 0,
     });
-    expect(note.text, '上下文已压缩：省略 12 个工具结果，丢弃 5 条早期消息');
-    // 原地改文字：占位与结果合并成同一条，不额外多一条。
     expect(
-      model.entries.where((entry) => entry.kind == ChatEntryKind.notice).length,
+      model.entries.any((entry) => entry.kind == ChatEntryKind.compaction),
+      isFalse,
+    );
+    // 但仍要有回执：压不动也是结果，不能静默。
+    expect(lastOf(model, ChatEntryKind.notice).text, contains('上下文已压缩'));
+  });
+
+  test('compaction survives the stepsJson round trip', () {
+    final model = ChatModel()..addUser('q');
+    model.markCompactRequested();
+    model.apply(compactionEvent());
+    final steps = model.stepsJson();
+    final chip = steps.firstWhere((step) => step['kind'] == 'compaction');
+    expect(chip['sections'], isA<Map>());
+    expect((chip['conclusions'] as List), ['trim_session 丢字段']);
+    expect(chip['pointersCount'], 3);
+    expect(chip['compactedAtMs'], 1700000000000);
+
+    final restored = ChatModel()
+      ..restore(
+        id: 'sess-c',
+        messages: const [ChatMessage('user', 'q')],
+        steps: steps,
+      );
+    final card = restored.entries.firstWhere(
+      (entry) => entry.kind == ChatEntryKind.compaction,
+    );
+    final record = card.compaction!;
+    expect(record.summary, contains('## Goal'));
+    expect(record.sections['instructions'], contains('不许改 docs'));
+    expect(record.sections['discoveries'], contains('trim_session'));
+    expect(record.conclusions, ['trim_session 丢字段']);
+    expect(record.elided, 2);
+    expect(record.dropped, 9);
+    expect(record.pointersCount, 3);
+    expect(restored.latestCompactionSummary, contains('补 chat.db 的压缩快照'));
+  });
+
+  test('focus and seq survive the CompactionRecord json round trip', () {
+    // CMD-045R：`toJson()` 一直写 focus / seq，`fromEvent()` 却从没读回来 ——
+    // 于是 chat.db 一轮往返之后关注点丢失、卡片位置退回 0。
+    final original = CompactionRecord(
+      summary: '## Goal\n修 focus 往返',
+      sections: const {'goal': '修 focus 往返'},
+      conclusions: const ['往返丢字段'],
+      elided: 3,
+      dropped: 8,
+      pointersCount: 2,
+      compactedAtMs: 1700000000123,
+      focus: '只修 focus',
+      seq: 17,
+    );
+    final restored = CompactionRecord.fromJson(original.toJson());
+    expect(restored.focus, '只修 focus');
+    expect(restored.seq, 17);
+    expect(restored.summary, original.summary);
+    expect(restored.elided, 3);
+    expect(restored.dropped, 8);
+    expect(restored.pointersCount, 2);
+    expect(restored.compactedAtMs, 1700000000123);
+    // 空关注点不写进 JSON（与 toJson 的「空则不写」对称），读回来仍是空串。
+    final noFocus = CompactionRecord.fromJson(
+      CompactionRecord(seq: 5).toJson(),
+    );
+    expect(noFocus.focus, '');
+    expect(noFocus.seq, 5);
+  });
+
+  test('fromEvent reads focus and seq from a context_compacted event', () {
+    final record = CompactionRecord.fromEvent({
+      ...compactionEvent(),
+      'focus': '  只修 focus  ',
+      'seq': 23,
+    });
+    expect(record.focus, '只修 focus', reason: 'focus 要 trim 后读入');
+    expect(record.seq, 23);
+    // agent 省略 focus（None / 空白）时必须落成空串，而不是 null / 脏值。
+    final withoutFocus = compactionEvent()..remove('focus');
+    expect(CompactionRecord.fromEvent(withoutFocus).focus, '');
+    expect(
+      CompactionRecord.fromEvent({...compactionEvent(), 'focus': ''}).focus,
+      '',
+    );
+    expect(
+      CompactionRecord.fromEvent({...compactionEvent(), 'focus': '   '}).focus,
+      '',
+    );
+  });
+
+  test('historyJson carries the compaction snapshot alongside steps', () {
+    final model = ChatModel()..addUser('q');
+    model.apply(compactionEvent());
+    final snapshot = model.historyJson();
+    expect(snapshot, isNotNull);
+    final compaction = snapshot!['compaction'] as Map;
+    expect(compaction['sections'], isA<Map>());
+    expect(compaction['pointersCount'], 3);
+    expect(compaction['seq'], isA<int>());
+    // steps 里也有一条同源卡片 —— 顶层是「最后一次压缩」，steps 是「它在时间线的哪一刻」。
+    expect(
+      (snapshot['steps'] as List)
+          .where((step) => step['kind'] == 'compaction')
+          .length,
       1,
+    );
+  });
+
+  test('a compacted card is not dropped by the steps size budget', () {
+    // 预算被超大正文吃光后，压缩卡片仍必须活下来 —— 它是那一段历史的替身。
+    final model = ChatModel()..addUser('q');
+    model.apply({
+      'type': 'assistant',
+      'content': [
+        {'type': 'thinking', 'thinking': '长' * 200000},
+      ],
+    });
+    model.apply(compactionEvent());
+    final steps = model.stepsJson();
+    expect(
+      steps.any((step) => step['kind'] == 'compaction'),
+      isTrue,
+      reason: '压缩卡片不能因体积预算被丢',
     );
   });
 
@@ -762,6 +1031,84 @@ void main() {
     );
     expect(model.takeDroppedSteer(), isNull);
     expect(lastOf(model, ChatEntryKind.notice).text, contains('没赶上本轮'));
+  });
+
+  // ── CMD-079：回合已结束但界面还停在忙态（转圈 + 停止键卡住）──────
+
+  test('control_response 之后的 result 一定落下忙态并收口审批', () {
+    final model = ChatModel()..addUser('需要我先确认');
+    model.apply({
+      'type': 'control_request',
+      'request_id': 'req-ask-result',
+      'request': {
+        'subtype': 'can_use_tool',
+        'tool_name': 'AskUserQuestion',
+        'tool_use_id': 'toolu-ask-result',
+        'input': {
+          'questions': [
+            {
+              'question': '选哪个？',
+              'options': [
+                {'label': 'A'},
+              ],
+            },
+          ],
+        },
+      },
+    });
+    expect(model.busy, isTrue);
+    expect(model.pendingApprovals, hasLength(1));
+
+    // 面板已经送出 `control_response`（模型里表现为这张卡被答复）。
+    final approval = model.pendingApprovals.single;
+    approval.handled = true;
+    approval.askAnswers = const {'选哪个？': 'A'};
+
+    model.apply({
+      'type': 'result',
+      'subtype': 'success',
+      'is_error': false,
+      'result': '好，按 A 做',
+    });
+
+    expect(model.busy, isFalse, reason: 'result 必须无条件把忙态落下');
+    expect(model.pendingApprovals, isEmpty);
+    expect(model.runningTools, isEmpty);
+    expect(lastOf(model, ChatEntryKind.assistant).text, '好，按 A 做');
+  });
+
+  test('steer_dropped 在无待审批时立刻恢复可发送状态', () {
+    final model = ChatModel()..addUser('第一问');
+    model.addUser('插入的话', steerInsert: true);
+    expect(model.busy, isTrue);
+    expect(model.pendingApprovals, isEmpty);
+
+    model.apply({'type': 'system', 'subtype': 'steer_dropped', 'chars': 4});
+
+    // 后端亲口说「回合已结束」⇒ 界面不能继续转圈等一个不会来的 result。
+    expect(model.busy, isFalse, reason: '不落下来输入栏会永远卡在「生成中」');
+    expect(model.takeDroppedSteer(), '插入的话');
+    expect(model.runningTools, isEmpty);
+  });
+
+  test('steer_dropped 有待审批时保留忙态，审批入口不被藏掉', () {
+    final model = ChatModel()..addUser('第一问');
+    model.addUser('插入的话', steerInsert: true);
+    model.apply({
+      'type': 'control_request',
+      'request_id': 'req-keep-busy',
+      'request': {
+        'subtype': 'can_use_tool',
+        'tool_name': 'Cmd',
+        'input': {'command': 'echo hi'},
+      },
+    });
+    expect(model.pendingApprovals, hasLength(1));
+
+    model.apply({'type': 'system', 'subtype': 'steer_dropped', 'chars': 4});
+
+    expect(model.busy, isTrue, reason: '还有审批要用户裁决时不能清忙态');
+    expect(model.pendingApprovals, hasLength(1));
   });
 
   test('init carries the context budget and thresholds from the agent', () {
@@ -1207,6 +1554,235 @@ void main() {
     expect(lastOf(model, ChatEntryKind.notice).text, contains('报告将在下一轮并入'));
   });
 
+  // ── 专职子代理（CMD-051）──────────────────────────────────────────
+
+  /// 生命周期：`tool_use` 播种 → `task_started` 认领 → `task_progress` 长步 →
+  /// `task_done` 收口 → `tool_result` 附报告。每一步都断言卡片上的**可见**结果。
+  test('specialist subagent card follows the whole event lifecycle', () {
+    final model = ChatModel()..addUser('审计一下迁移');
+    model.apply({
+      'type': 'assistant',
+      'message': {
+        'content': [
+          {
+            'type': 'tool_use',
+            'id': 'tu-1',
+            'name': 'Agent',
+            'input': {
+              'description': '审计迁移脚本',
+              'prompt': '自包含任务',
+              'name': 'SQL 迁移审计',
+              'role': 'explore',
+              'system_prompt': '只报 blocking 级别',
+              'allowed_tools': ['Read', 'Grep'],
+            },
+          },
+        ],
+      },
+    });
+    final card = lastOf(model, ChatEntryKind.toolUse);
+    final seeded = card.subagent!;
+    expect(seeded.name, 'SQL 迁移审计', reason: 'tool_use 一到就要有名字（卡片立刻可渲染）');
+    expect(seeded.role, 'explore');
+    expect(seeded.description, '审计迁移脚本');
+    expect(seeded.customPrompt, '只报 blocking 级别');
+    expect(seeded.allowedTools, ['Read', 'Grep']);
+    expect(seeded.running, isTrue);
+    expect(seeded.reused, isFalse);
+    expect(seeded.displayName, 'SQL 迁移审计');
+    expect(seeded.capabilityLabel, '只读');
+
+    model.apply({
+      'type': 'system',
+      'subtype': 'task_started',
+      'task_id': 'task-1',
+      'tool_use_id': 'tu-1',
+      'description': '审计迁移脚本',
+      'agent_name': 'SQL 迁移审计',
+      'role': 'explore',
+      'reused': true,
+      'custom_prompt': '只报 blocking 级别（会话档案）',
+      'allowed_tools': ['Read', 'Grep'],
+    });
+    final started = card.subagent!;
+    expect(started.taskId, 'task-1');
+    expect(started.reused, isTrue, reason: '同名复用必须在卡片上看得见');
+    expect(started.customPrompt, '只报 blocking 级别（会话档案）', reason: '事件里的提示词更权威');
+
+    model.apply({
+      'type': 'system',
+      'subtype': 'task_progress',
+      'task_id': 'task-1',
+      'tool_use_id': 'tu-1',
+      'round': 2,
+      'tool': 'Grep',
+      'step': 3,
+    });
+    expect(card.subagent!.steps, ['第 3 步：Grep']);
+    // 同一轮重复到达不重复记录（否则卡片会被刷成几十行一样的步）。
+    model.apply({
+      'type': 'system',
+      'subtype': 'task_progress',
+      'task_id': 'task-1',
+      'tool_use_id': 'tu-1',
+      'round': 2,
+      'tool': 'Grep',
+      'step': 3,
+    });
+    expect(card.subagent!.steps, hasLength(1));
+
+    model.apply({
+      'type': 'system',
+      'subtype': 'task_done',
+      'task_id': 'task-1',
+      'tool_use_id': 'tu-1',
+      'ok': true,
+      'partial': false,
+      'ms': 8400,
+    });
+    expect(card.subagent!.running, isFalse);
+    expect(card.subagent!.elapsedMs, 8400);
+    expect(card.subagent!.partial, isFalse);
+
+    model.apply({
+      'type': 'user',
+      'message': {
+        'content': [
+          {
+            'type': 'tool_result',
+            'tool_use_id': 'tu-1',
+            'content': '发现 2 处 blocking 风险',
+          },
+        ],
+      },
+    });
+    expect(card.subagent!.report, '发现 2 处 blocking 风险');
+    expect(card.subagent!.running, isFalse);
+    expect(card.subagent!.error, isEmpty);
+  });
+
+  /// 不带 `tool_use_id` 的老 agent：按 `task_id` / 「最近一张没认领的卡片」回落。
+  test('task events fall back to the latest unclaimed agent card', () {
+    final model = ChatModel()..addUser('q');
+    model.apply({
+      'type': 'assistant',
+      'message': {
+        'content': [
+          {
+            'type': 'tool_use',
+            'id': 'tu-9',
+            'name': 'Agent',
+            'input': {'description': '无名派发', 'prompt': 'p'},
+          },
+        ],
+      },
+    });
+    final card = lastOf(model, ChatEntryKind.toolUse);
+    expect(card.subagent!.displayName, '通用', reason: '没有名字回落角色标签，不写 Agent');
+    model.apply({
+      'type': 'system',
+      'subtype': 'task_started',
+      'task_id': 'task-77',
+      'description': '无名派发',
+      'role': 'coding',
+    });
+    expect(card.subagent!.taskId, 'task-77', reason: '没有 tool_use_id 也要认领到卡片');
+    expect(card.subagent!.capabilityLabel, '可写');
+    // 失败收口：错误进 error，卡片不再转圈。
+    model.apply({
+      'type': 'system',
+      'subtype': 'task_done',
+      'task_id': 'task-77',
+      'ok': false,
+      'partial': false,
+      'ms': 1000,
+    });
+    expect(card.subagent!.running, isFalse);
+    expect(card.subagent!.error, isNotEmpty);
+  });
+
+  /// 能力标签：角色优先，工具集兜底（有过任何写 / 命令类工具就不是「只读」）。
+  test('subagent capability label follows role first then tools', () {
+    SubagentRun make({
+      String role = 'general',
+      List<String> tools = const [],
+    }) => SubagentRun(role: role, allowedTools: tools);
+    expect(make(role: 'explore').capabilityLabel, '只读');
+    expect(make(role: 'review').capabilityLabel, '审查');
+    expect(make(role: 'research').capabilityLabel, '联网');
+    expect(make(role: 'coding').capabilityLabel, '可写');
+    expect(make().capabilityLabel, '通用');
+    expect(make(tools: ['Read', 'Grep']).capabilityLabel, '只读');
+    expect(
+      make(tools: ['Read', 'PowerShell']).capabilityLabel,
+      '通用',
+      reason: '带命令类工具就不是只读',
+    );
+    expect(SubagentRun(name: '  前端性能诊断 ').displayName, '前端性能诊断');
+    expect(SubagentRun(role: 'explore').displayName, '探索');
+  });
+
+  /// 落盘往返：`stepsJson()` → `stepEntryOf()` 必须把专职字段一字不差地还原。
+  test('subagent card survives stepsJson -> stepEntryOf round-trip', () {
+    final model = ChatModel()..addUser('q');
+    model.apply({
+      'type': 'assistant',
+      'message': {
+        'content': [
+          {
+            'type': 'tool_use',
+            'id': 'tu-5',
+            'name': 'Agent',
+            'input': {
+              'description': '审计',
+              'prompt': 'p',
+              'name': 'SQL 迁移审计',
+              'role': 'explore',
+              'system_prompt': '只报 blocking',
+            },
+          },
+        ],
+      },
+    });
+    final card = lastOf(model, ChatEntryKind.toolUse);
+    card.subagent = card.subagent!.copyWith(
+      taskId: 'task-5',
+      reused: true,
+      allowedTools: const ['Read', 'Grep'],
+      steps: const ['第 1 步：Grep', '第 2 步：Read'],
+      running: false,
+      elapsedMs: 2600,
+      report: '两处风险',
+    );
+
+    final json = model.stepsJson();
+    final entry = json.firstWhere(
+      (item) => item['kind'] == 'toolUse' && item['id'] == 'tu-5',
+    );
+    expect(entry['subagent'], isA<Map<String, Object?>>());
+
+    final restored = stepEntryOf(entry)!;
+    final run = restored.subagent!;
+    expect(run.taskId, 'task-5');
+    expect(run.name, 'SQL 迁移审计');
+    expect(run.role, 'explore');
+    expect(run.reused, isTrue);
+    expect(run.customPrompt, '只报 blocking');
+    expect(run.allowedTools, ['Read', 'Grep']);
+    expect(run.steps, ['第 1 步：Grep', '第 2 步：Read']);
+    expect(run.running, isFalse);
+    expect(run.elapsedMs, 2600);
+    expect(run.report, '两处风险');
+    // 老记录（没有 subagent 字段）必须仍然还原成普通工具卡，不是空卡片。
+    final legacy = stepEntryOf({
+      'kind': 'toolUse',
+      'name': 'Agent',
+      'id': 'tu-6',
+    })!;
+    expect(legacy.subagent, isNull);
+    expect(legacy.toolName, 'Agent');
+  });
+
   /// 被终止的后台子代理必须如实说「已终止」，不能显示成「已完成」。
   test('a cancelled background subagent reads as stopped', () {
     final model = ChatModel()..addUser('q');
@@ -1233,6 +1809,138 @@ void main() {
     expect(task.status, 'cancelled');
     expect(task.statusText, '已终止');
     expect(lastOf(model, ChatEntryKind.notice).text, contains('已终止'));
+  });
+
+  /// CMD-051R：后台派发的 `tool_result` 只是一句「已派出」的 ack，**不是报告**；
+  /// 卡片必须继续转圈、报告位必须留空，直到 `task_done(background: true)` 收口。
+  /// 用户中途停掉时 `task_done(cancelled: true)` 要写成「已终止」而不是「子代理失败」。
+  test(
+    'a background Agent ack is not the report and cancel reads as stopped',
+    () {
+      final model = ChatModel()..addUser('q');
+      model.apply({
+        'type': 'assistant',
+        'message': {
+          'content': [
+            {
+              'type': 'tool_use',
+              'id': 'tu-bg',
+              'name': 'Agent',
+              'input': {
+                'description': '后台审计迁移',
+                'prompt': 'p',
+                'name': '后台审计',
+                'role': 'explore',
+                'background': true,
+              },
+            },
+          ],
+        },
+      });
+      final card = lastOf(model, ChatEntryKind.toolUse);
+      expect(card.subagent!.background, isTrue);
+
+      model.apply({
+        'type': 'system',
+        'subtype': 'task_started',
+        'task_id': 'task-bg',
+        'tool_use_id': 'tu-bg',
+        'description': '后台审计迁移',
+        'role': 'explore',
+        'background': true,
+      });
+      expect(card.subagent!.running, isTrue);
+
+      // 这一句是 ack，不是结果。
+      model.apply({
+        'type': 'user',
+        'message': {
+          'content': [
+            {
+              'type': 'tool_result',
+              'tool_use_id': 'tu-bg',
+              'content':
+                  '[task-bg] background subagent started (role=explore).',
+            },
+          ],
+        },
+      });
+      expect(card.subagent!.running, isTrue, reason: '后台任务还在跑，卡片不许收口');
+      expect(card.subagent!.report, isEmpty, reason: 'ack 不能占住报告位');
+
+      // 用户从活动面板停掉它。
+      model.apply({
+        'type': 'system',
+        'subtype': 'task_done',
+        'task_id': 'task-bg',
+        'tool_use_id': 'tu-bg',
+        'ok': false,
+        'partial': false,
+        'ms': 4200,
+        'background': true,
+        'cancelled': true,
+        'spent': 0,
+      });
+      expect(card.subagent!.running, isFalse);
+      expect(card.subagent!.error, '已终止');
+      expect(card.subagent!.elapsedMs, 4200);
+    },
+  );
+
+  /// 前台那条路径不能被上面的闸门顺手关掉：非后台的 `tool_result` 照旧落报告并收口。
+  test('a foreground Agent tool_result still attaches the report', () {
+    final model = ChatModel()..addUser('q');
+    model.apply({
+      'type': 'assistant',
+      'message': {
+        'content': [
+          {
+            'type': 'tool_use',
+            'id': 'tu-fg',
+            'name': 'Agent',
+            'input': {'description': '前台审计', 'prompt': 'p', 'role': 'explore'},
+          },
+        ],
+      },
+    });
+    final card = lastOf(model, ChatEntryKind.toolUse);
+    model.apply({
+      'type': 'user',
+      'message': {
+        'content': [
+          {
+            'type': 'tool_result',
+            'tool_use_id': 'tu-fg',
+            'content': '[task-1] subagent report:\n\n两处风险',
+          },
+        ],
+      },
+    });
+    expect(card.subagent!.running, isFalse);
+    expect(card.subagent!.report, contains('两处风险'));
+  });
+
+  /// CMD-051R：快照可能落在任务跑到一半时，恢复后没有任何事件会再来收口它 ——
+  /// `stepEntryOf` 必须把 `running` 复位成 false，否则卡片永远转圈。
+  test('restoring a mid-run subagent snapshot clears running', () {
+    final saved = {
+      'kind': 'toolUse',
+      'name': 'Agent',
+      'id': 'tu-mid',
+      'subagent': {
+        'taskId': 'task-mid',
+        'toolUseId': 'tu-mid',
+        'name': '半截任务',
+        'role': 'coding',
+        'running': true,
+        'elapsedMs': 1200,
+        'report': '',
+      },
+    };
+    final run = stepEntryOf(saved)!.subagent!;
+    expect(run.taskId, 'task-mid');
+    expect(run.running, isFalse, reason: '历史会话不许永远转圈');
+    expect(run.elapsedMs, 1200, reason: '其余字段照旧还原');
   });
 
   /// §待办 3-28.17：工具卡在参数还没发完时就要有可读状态；
@@ -1907,5 +2615,496 @@ void main() {
     expect(legacy!.title, '未命名对话');
     expect(legacy.messageCount, 0);
     expect(legacy.createdAt, isNull);
+    // CMD-097：老数据没有工作区 / 状态 / 改动文件 ⇒ 安全默认值。
+    expect(legacy.workspace, '');
+    expect(legacy.status, 'idle');
+    expect(legacy.modifiedFiles, isEmpty);
   });
+
+  test('history metadata exposes workspace, status and modified files', () {
+    final meta = ChatHistoryMeta.fromJson({
+      'id': 's3',
+      'title': '多会话',
+      'createdAt': 1700000000000,
+      'updatedAt': 1700000100000,
+      'messageCount': 4,
+      'workspace': r'D:\cc\lunac-master',
+      'status': 'resumable',
+      'modifiedFiles': [
+        r'D:\cc\lunac-master\app-flutter\lib\search\chat_model.dart',
+        r'D:\cc\lunac-master\docs\todo.md',
+      ],
+    })!;
+    expect(meta.workspace, r'D:\cc\lunac-master');
+    expect(meta.status, 'resumable');
+    expect(meta.modifiedFiles, [
+      r'D:\cc\lunac-master\app-flutter\lib\search\chat_model.dart',
+      r'D:\cc\lunac-master\docs\todo.md',
+    ]);
+
+    // 脏字段：非字符串 / 非列表一律安全降级，不丢整行。
+    final dirty = ChatHistoryMeta.fromJson({
+      'id': 's4',
+      'workspace': 123,
+      'status': null,
+      'modifiedFiles': 'not-a-list',
+    })!;
+    expect(dirty.workspace, '');
+    expect(dirty.status, 'idle');
+    expect(dirty.modifiedFiles, isEmpty);
+  });
+
+  test('session snapshot parses resume metadata with legacy defaults', () {
+    final session = ChatHistorySession.fromJson({
+      'id': 's5',
+      'messages': [
+        {'role': 'user', 'content': '继续'},
+      ],
+      'workspace': r'D:\cc\lunac-master',
+      'status': 'resumable',
+      'modifiedFiles': [r'D:\cc\a.dart'],
+      'interruptedPrompt': '继续把 a.dart 改完',
+    })!;
+    expect(session.workspace, r'D:\cc\lunac-master');
+    expect(session.status, 'resumable');
+    expect(session.modifiedFiles, [r'D:\cc\a.dart']);
+    expect(session.interruptedPrompt, '继续把 a.dart 改完');
+
+    final legacy = ChatHistorySession.fromJson({
+      'id': 's6',
+      'messages': [
+        {'role': 'user', 'content': '老会话'},
+      ],
+    })!;
+    expect(legacy.workspace, '');
+    expect(legacy.status, 'idle');
+    expect(legacy.modifiedFiles, isEmpty);
+    expect(legacy.interruptedPrompt, '');
+  });
+
+  test('historyJson carries workspace, status, modified files and prompt', () {
+    final model = ChatModel()..addUser('把 a.dart 与 b.dart 改一下');
+    model.entries.add(
+      ChatEntry(
+        kind: ChatEntryKind.toolUse,
+        toolName: 'Edit',
+        toolUseId: 't1',
+        detail: jsonEncode({'file_path': r'D:\cc\a.dart'}),
+      ),
+    );
+    model.entries.add(
+      ChatEntry(
+        kind: ChatEntryKind.toolUse,
+        toolName: 'Write',
+        toolUseId: 't2',
+        detail: jsonEncode({'file_path': r'D:\cc\b.dart'}),
+      ),
+    );
+    // 同一路径（大小写不同）只保留第一次出现。
+    model.entries.add(
+      ChatEntry(
+        kind: ChatEntryKind.toolUse,
+        toolName: 'Edit',
+        toolUseId: 't3',
+        detail: jsonEncode({'file_path': r'd:\cc\A.dart'}),
+      ),
+    );
+    model.entries.add(
+      ChatEntry(
+        kind: ChatEntryKind.toolUse,
+        toolName: 'ApplyPatch',
+        toolUseId: 't4',
+        detail: jsonEncode({
+          'patch': '*** Begin Patch\n'
+              r'*** Update File: D:\cc\c.dart'
+              '\n*** End Patch',
+        }),
+      ),
+    );
+    // 只读 / 命令类工具不参与「改动文件」。
+    model.entries.add(
+      ChatEntry(
+        kind: ChatEntryKind.toolUse,
+        toolName: 'Read',
+        toolUseId: 't5',
+        detail: jsonEncode({'file_path': r'D:\cc\read.dart'}),
+      ),
+    );
+
+    expect(model.modifiedFiles, [
+      r'D:\cc\a.dart',
+      r'D:\cc\b.dart',
+      r'D:\cc\c.dart',
+    ]);
+
+    // 进行中：状态 resumable，中断提问 = 最后一句用户消息。
+    final running = model.historyJson(workspace: r'D:\cc\lunac-master')!;
+    expect(running['workspace'], r'D:\cc\lunac-master');
+    expect(running['status'], 'resumable');
+    expect(running['modifiedFiles'], [
+      r'D:\cc\a.dart',
+      r'D:\cc\b.dart',
+      r'D:\cc\c.dart',
+    ]);
+    expect(running['interruptedPrompt'], '把 a.dart 与 b.dart 改一下');
+
+    // 正常收口：completed，中断提问清空。
+    model.apply({'type': 'result', 'result': '好了'});
+    expect(model.busy, isFalse);
+    final done = model.historyJson()!;
+    expect(done['status'], 'completed');
+    expect(done['interruptedPrompt'], '');
+    expect(done['workspace'], '');
+
+    // 显式 markResumable：即使已收口也标「可续跑」并保留最后提问。
+    final forced = model.historyJson(markResumable: true)!;
+    expect(forced['status'], 'resumable');
+    expect(forced['interruptedPrompt'], '把 a.dart 与 b.dart 改一下');
+
+    // 待审批：不忙时也应显示 waiting_approval。
+    model.entries.add(
+      ChatEntry(kind: ChatEntryKind.approval, toolUseId: 'ap1'),
+    );
+    final waiting = model.historyJson()!;
+    expect(waiting['status'], 'waiting_approval');
+    expect(waiting['interruptedPrompt'], '');
+  });
+
+  // 2026-11-20：用户提问永不因体积上限被丢。过程快照按 2M 封顶时，反向遍历
+  // 遇到超限只能 `continue`，`break` 会把**更早**的提问一起退出循环、静默丢掉，
+  // 历史回写后就成了「用户的问题消失」。
+  test(
+    'stepsJson keeps the earliest user question when the budget overflows',
+    () {
+      final model = ChatModel()..addUser('最早的问题');
+      // 思考条目按 200k 单条上限存原文，11 条正好把 2M 的整会话预算撑爆。
+      final big = 'a' * 200000;
+      for (var index = 0; index < 11; index++) {
+        model.entries.add(ChatEntry(kind: ChatEntryKind.thinking, text: big));
+      }
+
+      final steps = model.stepsJson();
+
+      // 第一轮提问必须还在，并且仍然排在最前面（顺序没有被打乱）。
+      expect(steps.first['kind'], ChatEntryKind.user.name);
+      expect(steps.first['text'], '最早的问题');
+      // 超出预算的那一条过程块被丢掉，其余过程块照旧保留在提问之后。
+      expect(steps, hasLength(11));
+      expect(steps.skip(1).map((chip) => chip['kind']).toSet(), {
+        ChatEntryKind.thinking.name,
+      });
+      // `messages` 对齐逻辑没有被破坏：提问数与条目数一致，不会再多砍一段。
+      expect(steps.where((chip) => chip['kind'] == 'user'), hasLength(1));
+    },
+  );
+
+  // 2026-11-20：`substring` 按 UTF-16 单元切，落点正好在代理对中间时留下孤立
+  // 代理项，过 FFI 落盘变成 U+FFFD。两条截断路径都必须避开代理对边界。
+  test('clipping never leaves an unpaired UTF-16 surrogate', () {
+    // 正文 / 思考的头部截断（200000 单元）：第 200000 个单元是 emoji 的高位代理。
+    final head = 'a' * 199999 + '🚀' + '尾巴';
+    final clippedHead = ChatModel.clipTextStepForTest(head);
+    expect(hasLoneSurrogate(clippedHead), isFalse);
+    expect(clippedHead, '${'a' * 199999}…');
+
+    // 工具输出的尾部截断（4000 单元）：起点正好落在 emoji 的低位代理上。
+    final tail = 'xx${'🚀' * 2000}z';
+    final clippedTail = ChatModel.clipStepForTest(tail);
+    expect(hasLoneSurrogate(clippedTail), isFalse);
+    expect(clippedTail, '…${'🚀' * 1999}z');
+
+    // 任意上限整段扫一遍：任何切点都不许留孤立代理项。
+    const mixed = 'a🚀🎉b😀c';
+    for (var units = 0; units <= mixed.length; units++) {
+      expect(
+        hasLoneSurrogate(ChatModel.safeTakeHeadForTest(mixed, units)),
+        isFalse,
+        reason: 'head @$units',
+      );
+      expect(
+        hasLoneSurrogate(ChatModel.safeTakeTailForTest(mixed, units)),
+        isFalse,
+        reason: 'tail @$units',
+      );
+    }
+    // 短文本原样返回；边界切开时宁可少一个字，也不留半个 emoji。
+    expect(ChatModel.safeTakeHeadForTest('🚀', 4), '🚀');
+    expect(ChatModel.safeTakeTailForTest('🚀', 4), '🚀');
+    expect(ChatModel.safeTakeHeadForTest('🚀🚀', 3), '🚀');
+    expect(ChatModel.safeTakeTailForTest('🚀🚀', 3), '🚀');
+  });
+
+  // ── CMD-043 ① 任务条标题：`TaskPhase(done)` 之后立刻接下一个待办 ──────────
+
+  /// 造一条 `TodoWrite` 事件（模型只认这个名字来维护待办清单）。
+  Map<String, dynamic> todoWrite(String id, List<List<String>> rows) => {
+    'type': 'assistant',
+    'message': {
+      'content': [
+        {
+          'type': 'tool_use',
+          'id': id,
+          'name': 'TodoWrite',
+          'input': {
+            'todos': [
+              for (final row in rows) {'content': row[0], 'status': row[1]},
+            ],
+          },
+        },
+      ],
+    },
+  };
+
+  test('nextActiveTodoTitle 取进行中那一项，其次 pending，没有活动项时为 null', () {
+    final model = ChatModel()..addUser('做三件事');
+    expect(model.nextActiveTodoTitle(), isNull, reason: '还没写过待办清单');
+
+    model.apply(
+      todoWrite('t1', [
+        ['第一步：读代码', 'completed'],
+        ['第二步：改模型', 'pending'],
+        ['第三步：跑测试', 'in_progress'],
+      ]),
+    );
+    // 进行中优先（即使它在清单更靠后）。
+    expect(model.nextActiveTodoTitle(), '第三步：跑测试');
+
+    model.apply(
+      todoWrite('t2', [
+        ['第一步：读代码', 'completed'],
+        ['第二步：改模型', 'pending'],
+        ['第三步：跑测试', 'completed'],
+      ]),
+    );
+    expect(model.nextActiveTodoTitle(), '第二步：改模型', reason: '没有进行中时取 pending');
+
+    model.apply(
+      todoWrite('t3', [
+        ['第一步：读代码', 'completed'],
+        ['第二步：改模型', 'completed'],
+      ]),
+    );
+    expect(model.nextActiveTodoTitle(), isNull, reason: '全部完成时不猜标题');
+  });
+
+  /// 造一条 `TaskPhase` 事件（真实协议：`tool_use` + `name: TaskPhase`）。
+  Map<String, dynamic> taskPhase(String id, String state, {String text = ''}) =>
+      {
+        'type': 'assistant',
+        'message': {
+          'content': [
+            {
+              'type': 'tool_use',
+              'id': id,
+              'name': 'TaskPhase',
+              'input': state == 'start'
+                  ? {'state': 'start', 'title': text}
+                  : {'state': 'done', 'summary': text},
+            },
+          ],
+        },
+      };
+
+  test('TaskPhase(done) 之后标题不再回落到用户原话，而是下一个进行中待办', () {
+    // 场景：用户提问 → 待办 1（进行中）→ TaskPhase(start 待办 1) → 过程 →
+    // TaskPhase(done) → 待办 2 变成进行中 → 下一段过程。
+    // 标题必须从「待办 1」直接跳到「待办 2」，中间不出现用户提问的概括。
+    const prompt = '把三件事都做完，顺便把测试补上';
+    final model = ChatModel()..addUser(prompt);
+    model.apply(
+      todoWrite('t1', [
+        ['第一步：读代码', 'in_progress'],
+        ['第二步：改模型', 'pending'],
+      ]),
+    );
+    model.apply(taskPhase('p1', 'start', text: '第一步：读代码'));
+    expect(
+      model.entries.where(
+        (entry) => entry.kind == ChatEntryKind.taskPhaseStart,
+      ),
+      hasLength(1),
+    );
+    final firstTitle = model.todoPhases.last.title;
+    expect(firstTitle, isNotEmpty);
+    expect(firstTitle, isNot(summarizeTaskTitle(prompt)));
+
+    // 待办 1 收口。
+    model.apply(taskPhase('p2', 'done', text: '第一步完成'));
+    expect(
+      model.entries.where((entry) => entry.kind == ChatEntryKind.taskPhaseDone),
+      hasLength(1),
+    );
+
+    // 清单推进到待办 2：任务条的下一个标题就是它。
+    model.apply(
+      todoWrite('t2', [
+        ['第一步：读代码', 'completed'],
+        ['第二步：改模型', 'in_progress'],
+      ]),
+    );
+    expect(model.nextActiveTodoTitle(), '第二步：改模型');
+    // 旧阶段标题保持不变（用户 2026-11-21 口径：改一个待办不许改上一次的名字）。
+    expect(model.phaseById(1)?.title, firstTitle);
+  });
+
+  test('phaseForEntry 只把 startSeq 之后的条目归到该阶段', () {
+    final model = ChatModel()..addUser('做两件事');
+    model.addNotice('开场白');
+    model.apply(
+      todoWrite('t1', [
+        ['第一步', 'in_progress'],
+        ['第二步', 'pending'],
+      ]),
+    );
+    final phase = model.todoPhases.single;
+    final before = model.entries.firstWhere(
+      (entry) => entry.kind == ChatEntryKind.user,
+    );
+    final after = model.entries.last;
+    expect(model.phaseForEntry(before), isNull, reason: '阶段起点之前的条目不属于它');
+    expect(model.phaseForEntry(after)?.id, phase.id);
+  });
+
+  // ── CMD-043 ② 待发送队列（生成中排队，不入对话流）─────────────────────
+
+  test('排队消息只进队列，不进对话流、不占用轮次', () {
+    final model = ChatModel()..addUser('第一问');
+    final entryCount = model.entries.length;
+    final messageCount = model.messages.length;
+
+    final first = model.enqueueMessage('排队 A');
+    final second = model.enqueueMessage('排队 B', attachments: ['C:/tmp/b.txt']);
+    expect(model.queuedMessages.map((item) => item.text).toList(), [
+      '排队 A',
+      '排队 B',
+    ]);
+    expect(first.id, isNot(second.id), reason: 'id 必须唯一，界面按它寻址');
+    expect(second.attachments, ['C:/tmp/b.txt']);
+    // 关键：对话流与历史一条都不许多。
+    expect(model.entries.length, entryCount);
+    expect(model.messages.length, messageCount);
+    expect(model.busy, isTrue, reason: '队列不改变回合忙态');
+  });
+
+  test('队列出队按 FIFO，取消 / 放回按 id 寻址，清空一次到位', () {
+    final model = ChatModel()..addUser('第一问');
+    final a = model.enqueueMessage('A');
+    final b = model.enqueueMessage('B');
+    final c = model.enqueueMessage('C');
+
+    expect(model.removeQueued('missing'), isNull, reason: '找不到就如实返回 null');
+    expect(model.removeQueued(b.id)?.text, 'B');
+    expect(model.queuedMessages.map((item) => item.text).toList(), ['A', 'C']);
+
+    expect(model.takeNextQueued()?.id, a.id, reason: '自动出队取队首');
+    expect(model.takeNextQueued()?.id, c.id);
+    expect(model.takeNextQueued(), isNull, reason: '队列空了不能凭空造一条');
+
+    model.enqueueMessage('D');
+    model.clearQueue();
+    expect(model.queuedMessages, isEmpty);
+  });
+
+  test('换会话时队列必须清空（不能带到下一条会话）', () {
+    final model = ChatModel()..addUser('第一问');
+    model.enqueueMessage('这条属于旧会话');
+    model.clear();
+    expect(model.queuedMessages, isEmpty);
+  });
+
+  // ── CMD-053：中途掐掉当前回合（`abortInFlight`）────────────────────────
+
+  /// 重启 / 强制停止会把 agent 进程杀掉，那条 `result` 永远不会回来。
+  /// `abortInFlight()` 必须把界面状态清到与正常收口等价，否则输入栏永远「正在停止…」。
+  test('abortInFlight 清掉 busy / 打开的草稿 / 运行中的子代理', () {
+    final model = ChatModel()..addUser('审计一下');
+    expect(model.busy, isTrue);
+
+    // 半截流式正文 + 思考（两者都靠 `_openAssistant` / `_openThinking` 承接后续增量）
+    model.apply({
+      'type': 'stream_event',
+      'event': {
+        'type': 'content_block_start',
+        'index': 0,
+        'content_block': {'type': 'text', 'text': ''},
+      },
+    });
+    model.apply({
+      'type': 'stream_event',
+      'event': {
+        'type': 'content_block_delta',
+        'index': 0,
+        'delta': {'type': 'text_delta', 'text': '写到一半的答复'},
+      },
+    });
+    // 一张正在跑的子代理卡
+    model.apply({
+      'type': 'assistant',
+      'message': {
+        'content': [
+          {
+            'type': 'tool_use',
+            'id': 'tu-abort',
+            'name': 'Agent',
+            'input': {'description': '前台审计', 'prompt': 'p', 'role': 'explore'},
+          },
+        ],
+      },
+    });
+    final card = lastOf(model, ChatEntryKind.toolUse);
+    expect(card.subagent!.running, isTrue);
+
+    model.abortInFlight(notice: '已重启 AI 会话');
+
+    expect(model.busy, isFalse, reason: '不落下来界面就永久停在「正在停止…」');
+    // 子代理卡必须收口：进程没了，`task_done` 不会再来。
+    expect(card.subagent!.running, isFalse, reason: 'abort 之后卡片不许继续转圈');
+    // 旁注如实说明这一轮是被谁掐的。
+    expect(lastOf(model, ChatEntryKind.notice).text, '已重启 AI 会话');
+
+    // 打开着的草稿必须清掉：从这里再开始的一轮，增量不能写进上一轮那条半截条目。
+    final before = model.entries.length;
+    model.apply({
+      'type': 'stream_event',
+      'event': {
+        'type': 'content_block_start',
+        'index': 0,
+        'content_block': {'type': 'text', 'text': ''},
+      },
+    });
+    model.apply({
+      'type': 'stream_event',
+      'event': {
+        'type': 'content_block_delta',
+        'index': 0,
+        'delta': {'type': 'text_delta', 'text': '新一轮'},
+      },
+    });
+    expect(
+      model.entries.length,
+      greaterThan(before),
+      reason: '新一轮必须开一条新条目，不能续写被 abort 掉的那一条',
+    );
+    expect(lastOf(model, ChatEntryKind.assistant).text, '新一轮');
+  });
+}
+
+/// 是否有**孤立**的 UTF-16 代理项（高代理必须紧跟低代理，低代理不能单独出现）。
+bool hasLoneSurrogate(String text) {
+  for (var index = 0; index < text.length; index++) {
+    final unit = text.codeUnitAt(index);
+    if (unit >= 0xD800 && unit <= 0xDBFF) {
+      if (index + 1 >= text.length) {
+        return true;
+      }
+      final next = text.codeUnitAt(index + 1);
+      if (next < 0xDC00 || next > 0xDFFF) {
+        return true;
+      }
+      index++;
+    } else if (unit >= 0xDC00 && unit <= 0xDFFF) {
+      return true;
+    }
+  }
+  return false;
 }

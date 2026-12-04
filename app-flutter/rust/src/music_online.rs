@@ -66,11 +66,10 @@ pub fn norm_title(text: &str) -> String {
         match ch {
             '(' | '（' | '[' | '【' => depth += 1,
             ')' | '）' | ']' | '】' => depth -= 1,
-            _ if depth <= 0 => {
-                if ch.is_alphanumeric() {
+            _ if depth <= 0
+                && ch.is_alphanumeric() => {
                     out.extend(ch.to_lowercase());
                 }
-            }
             _ => {}
         }
     }

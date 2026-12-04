@@ -121,9 +121,9 @@ impl TranslateResult {
 
 // ── 译文缓存（SQLite，与 v1 同表结构）──────────────────────────────
 
-/// `<exe 根>/ModuleData/translate/cache.db`（v1 `translate.rs:158-161`）。
+/// `<exe 根>/plugin-data/translate/cache.db`（CMD-047A 插件数据桶）。
 pub fn cache_path(root: &Path) -> PathBuf {
-    root.join("ModuleData").join("translate").join("cache.db")
+    crate::paths::plugin_data_of(root, "translate").join("cache.db")
 }
 
 fn open_cache(root: &Path) -> Result<Connection, String> {

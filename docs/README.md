@@ -32,6 +32,14 @@
 > - [`theme-impression-design.md`](./theme-impression-design.md) —— 2026-10-18 默认主题「中性石墨 · 印象化」的人物描述、页面配色取向、icon / 动效转译与落地清单。可复用条款已并入 `ui-style.md`，本文只作取证。
 > - [`resource-hub-design.md`](./resource-hub-design.md) —— 2026-10-18 资源整合平台（漫画 / 小说 / 番剧 / 电视剧）设计：**Windows 只做 Lunac 拓展插件，iOS / Android 做共享内核的独立应用**；统一来源协议 RSP、声明式来源与三个适配器；iOS **暂不考虑 App Store**，只走 **LiveContainer + SideStore 自签名**（含 Windows 工作流与国内自建 Anisette 服务器方案）；Android 暂不走 Google Play；MIT、个人项目、非商用、无广告；另含 **AI 侧 / 插件侧并行开发计划**。Windows 插件、规则仓库与移动端共享内核已落地（见 §13.5）；移动端 Tauri 外壳 **2026-10-22 暂时移出待办**。公开仓库：[`lunac-rules`](https://github.com/LythrumMoon/lunac-rules) / [`lunac-reader-mobile`](https://github.com/LythrumMoon/lunac-reader-mobile)。
 > - [`architecture-overview.html`](./architecture-overview.html) —— 2026-10-18 单页架构速览（进程拓扑 / 前端分层 / 宿主模块 / AI 数据流 / 插件能力门 / 数据目录 / 资源库局势）。可直接用浏览器打开；**速览，不替代规范**。
+>
+> **v2 架构演进与专题设计（2026-11 ~ 2026-12，最新整理）**：
+> - [`unified-mind-architecture.md`](./unified-mind-architecture.md) —— **下一代总蓝图（重点）**：大脑（DeepSeek Harness + LNN/Titans 软件层转译 + `Node + Edge` 统一认知底座与 Edge 边界 4 条硬不变量 + 快慢双回路）+ 造手架构（四层手 + Windows UIA + 造手工厂与能力市场 `abi: 3` 重构）+ 面向未来模型与网络环境的 4 项韧性设计 + Stage 1–5 量化门禁。
+> - [`todo-next-gen.md`](./todo-next-gen.md) —— **下一代架构重点待办（Priority Track）**：按 Stage 1–5 追踪后端重构、双轨实机压力实验与达标复盘。
+> - [`gemini-command.md`](./gemini-command.md) —— Brain → Sub-Agent 治理指令账本（`CMD-001` ~ 最新，只读保护）。
+> - [`agent-flow-and-sandbox-research-2026-11-28.md`](./agent-flow-and-sandbox-research-2026-11-28.md) / [`agent-longrun-2026-11-21.md`](./agent-longrun-2026-11-21.md) / [`agent-loop-guard.md`](./agent-loop-guard.md) / [`context-compaction-2026-12-01.md`](./context-compaction-2026-12-01.md) / [`cache-hit-experiment.md`](./cache-hit-experiment.md) / [`ptc-research.md`](./ptc-research.md) —— Agent 沙箱、长跑、防回环、上下文压缩、缓存命中率与 PTC 专题研究。
+> - [`workspace-preview-2026-12-01.md`](./workspace-preview-2026-12-01.md) / [`file-picker.md`](./file-picker.md) / [`pet-architecture.md`](./pet-architecture.md) / [`pet-tts-gpt-sovits.md`](./pet-tts-gpt-sovits.md) —— v2 预览工作区、全局文件选择器与桌宠架构/语音文档。
+> - [`optimization-audit-2026-11-26.md`](./optimization-audit-2026-11-26.md) / [`crash-logs.md`](./crash-logs.md) / [`installer-architecture.md`](./installer-architecture.md) / [`pcb-eda-plugin-design.md`](./pcb-eda-plugin-design.md) —— 全仓优化审计、崩溃转储、安装包架构与独立 PCB/EDA 插件延后设计。
 
 ## 二、历史归档（`docs/archive/`，旧文件保留不删）
 

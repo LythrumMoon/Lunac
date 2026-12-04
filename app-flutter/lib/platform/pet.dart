@@ -33,6 +33,38 @@ typedef _ThreeStrArgDart = Pointer<Utf8> Function(
   Pointer<Utf8>,
   Pointer<Utf8>,
 );
+typedef _FourStrArgC = Pointer<Utf8> Function(
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+);
+typedef _FourStrArgDart = Pointer<Utf8> Function(
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+);
+typedef _TwoStrBoolArgC = Pointer<Utf8> Function(
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Bool,
+);
+typedef _TwoStrBoolArgDart = Pointer<Utf8> Function(
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  bool,
+);
+typedef _TwoStrDoubleArgC = Pointer<Utf8> Function(
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Double,
+);
+typedef _TwoStrDoubleArgDart = Pointer<Utf8> Function(
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  double,
+);
 typedef _BoolArgC = Pointer<Utf8> Function(Bool);
 typedef _BoolArgDart = Pointer<Utf8> Function(bool);
 typedef _UintArgC = Pointer<Utf8> Function(Uint32);
@@ -331,6 +363,7 @@ class PetEvent {
     this.type, {
     this.config,
     this.message,
+    this.path,
     this.coreIds,
     this.ok = false,
   });
@@ -339,6 +372,9 @@ class PetEvent {
   final String type;
   final PetConfig? config;
   final String? message;
+
+  /// `pet-proactive` 事件带的静默截图路径（抓屏失败时为空 / null，文字提问照发）。
+  final String? path;
 
   /// `coreIds` 事件：引擎的运行时参数表（`parameters / drawables / parts /
   /// parameterRanges / physicsInputs / physicsOutputs`）。
@@ -356,6 +392,7 @@ class PetEvent {
       return null;
     }
     final message = json['message'];
+    final path = json['path'];
     final ids = json['ids'];
     return PetEvent(
       type,
@@ -363,6 +400,7 @@ class PetEvent {
           ? null
           : PetConfig.fromJson(json['config']),
       message: message is String ? message : null,
+      path: path is String && path.isNotEmpty ? path : null,
       coreIds: ids is Map ? Map<String, dynamic>.from(ids) : null,
       ok: json['ok'] == true,
     );
@@ -551,6 +589,91 @@ class _Bridge {
     }
   }
 
+  String? callFourStringArgs(
+    String symbol,
+    String first,
+    String second,
+    String third,
+    String fourth,
+  ) {
+    Pointer<Utf8> raw = nullptr;
+    final a = first.toNativeUtf8();
+    final b = second.toNativeUtf8();
+    final c = third.toNativeUtf8();
+    final d = fourth.toNativeUtf8();
+    try {
+      final call = library.lookupFunction<_FourStrArgC, _FourStrArgDart>(
+        symbol,
+      );
+      raw = call(a, b, c, d);
+      if (raw == nullptr) {
+        return null;
+      }
+      return raw.toDartString();
+    } catch (_) {
+      return null;
+    } finally {
+      _free(raw);
+      malloc.free(a);
+      malloc.free(b);
+      malloc.free(c);
+      malloc.free(d);
+    }
+  }
+
+  String? callTwoStringArgsBool(
+    String symbol,
+    String first,
+    String second,
+    bool flag,
+  ) {
+    Pointer<Utf8> raw = nullptr;
+    final a = first.toNativeUtf8();
+    final b = second.toNativeUtf8();
+    try {
+      final call = library.lookupFunction<_TwoStrBoolArgC, _TwoStrBoolArgDart>(
+        symbol,
+      );
+      raw = call(a, b, flag);
+      if (raw == nullptr) {
+        return null;
+      }
+      return raw.toDartString();
+    } catch (_) {
+      return null;
+    } finally {
+      _free(raw);
+      malloc.free(a);
+      malloc.free(b);
+    }
+  }
+
+  String? callTwoStringArgsDouble(
+    String symbol,
+    String first,
+    String second,
+    double value,
+  ) {
+    Pointer<Utf8> raw = nullptr;
+    final a = first.toNativeUtf8();
+    final b = second.toNativeUtf8();
+    try {
+      final call = library
+          .lookupFunction<_TwoStrDoubleArgC, _TwoStrDoubleArgDart>(symbol);
+      raw = call(a, b, value);
+      if (raw == nullptr) {
+        return null;
+      }
+      return raw.toDartString();
+    } catch (_) {
+      return null;
+    } finally {
+      _free(raw);
+      malloc.free(a);
+      malloc.free(b);
+    }
+  }
+
   void _free(Pointer<Utf8> raw) {
     if (raw == nullptr) {
       return;
@@ -623,6 +746,57 @@ PetConfig savePetConfig(Map<String, Object?> patch) {
 PetStatus showPetWindow() =>
     PetStatus.fromJson(_decode(_bridge()?.callString('lunac_pet_show')));
 
+/// 显示桌宠并打开**站内控制台**（WebView 内嵌的形象 / 热键 / 调试页）。
+///
+/// 主窗「桌宠」入口与右键「打开控制台」的唯一落点；不再打开独立的 Flutter 面板
+/// （无原生宿主时才由调用方回退）。
+PetStatus openPetConsole() {
+  final bridge = _bridge();
+  if (bridge == null) {
+    return const PetStatus(open: false, error: '不可用（rust 桥接未加载）');
+  }
+  return PetStatus.fromJson(
+    _decode(bridge.callString('lunac_pet_open_console')),
+  );
+}
+
+/// 让桌宠气泡逐字说一句话（AI 回复 / 主动搭话用）。
+bool sayPet(String text) {
+  final bridge = _bridge();
+  if (bridge == null) {
+    return false;
+  }
+  return _decode(bridge.callStringArg('lunac_pet_say', text))['ok'] == true;
+}
+
+/// 流式回复的一段增量（追加到当前气泡，不重播逐字动画）。
+bool sayPetDelta(String text) {
+  final bridge = _bridge();
+  if (bridge == null) {
+    return false;
+  }
+  return _decode(bridge.callStringArg('lunac_pet_say_delta', text))['ok'] == true;
+}
+
+/// 流式回复结束（去掉「思考中」，保留已追加的文本）。
+bool sayPetDone() {
+  final bridge = _bridge();
+  if (bridge == null) {
+    return false;
+  }
+  return _decode(bridge.callString('lunac_pet_say_done'))['ok'] == true;
+}
+
+/// 流式回复失败（结束思考态并显示一句人话）。
+bool sayPetError(String text) {
+  final bridge = _bridge();
+  if (bridge == null) {
+    return false;
+  }
+  return _decode(bridge.callStringArg('lunac_pet_say_error', text))['ok'] ==
+      true;
+}
+
 /// 隐藏桌宠窗（保留渲染器）。
 PetStatus hidePetWindow() =>
     PetStatus.fromJson(_decode(_bridge()?.callString('lunac_pet_hide')));
@@ -674,6 +848,149 @@ List<PetEvent> pollPetEvents() {
   }
 }
 
+/// 新建一个「模板动作」（CMD-035）；`ids` 是要铺曲线的参数 id。
+({bool ok, String? error, int curves, int skipped}) createPetMotion(
+  String modelPath,
+  String name,
+  List<String> ids, {
+  double duration = 2.0,
+  double value = 0.0,
+  bool includePhysics = false,
+}) {
+  final bridge = _bridge();
+  if (bridge == null) {
+    return (ok: false, error: '不可用（rust 桥接未加载）', curves: 0, skipped: 0);
+  }
+  final text = bridge.callFourStringArgs(
+    'lunac_pet_motion_create',
+    modelPath,
+    name,
+    jsonEncode(ids),
+    jsonEncode({
+      'duration': duration,
+      'value': value,
+      'includePhysics': includePhysics,
+    }),
+  );
+  final json = _decode(text);
+  final ok = json['ok'] == true;
+  final error = json['error'];
+  return (
+    ok: ok,
+    error: ok ? null : (error is String && error.isNotEmpty ? error : '新建动作失败'),
+    curves: json['curves'] is int ? json['curves'] as int : 0,
+    skipped: json['skipped'] is int ? json['skipped'] as int : 0,
+  );
+}
+
+/// 单个动作的 `Meta`（动作页信息展示用）；失败返回 null。
+Map<String, dynamic>? readPetMotionMeta(String modelPath, String name) {
+  final bridge = _bridge();
+  if (bridge == null) {
+    return null;
+  }
+  final json = _decode(
+    bridge.callTwoStringArgs('lunac_pet_motion_meta', modelPath, name),
+  );
+  return json['ok'] == true ? json : null;
+}
+
+/// 读参数置顶表（`lunac.params.json`）。
+List<({String id, double value})> readPetParams(String modelPath) {
+  final bridge = _bridge();
+  if (bridge == null) {
+    return const [];
+  }
+  final json = _decode(bridge.callStringArg('lunac_pet_params', modelPath));
+  final list = json['params'];
+  if (list is! List) {
+    return const [];
+  }
+  return [
+    for (final item in list)
+      if (item is Map && item['id'] is String)
+        (
+          id: item['id'] as String,
+          value: item['value'] is num ? (item['value'] as num).toDouble() : 0.0,
+        ),
+  ];
+}
+
+/// 写参数置顶表；返回 `(ok, error)`。
+({bool ok, String? error}) savePetParams(
+  String modelPath,
+  List<({String id, double value})> params,
+) {
+  final bridge = _bridge();
+  if (bridge == null) {
+    return (ok: false, error: '不可用（rust 桥接未加载）');
+  }
+  final json = _decode(
+    bridge.callTwoStringArgs(
+      'lunac_pet_params_save',
+      modelPath,
+      jsonEncode([
+        for (final item in params) {'id': item.id, 'value': item.value},
+      ]),
+    ),
+  );
+  final ok = json['ok'] == true;
+  final error = json['error'];
+  return (
+    ok: ok,
+    error: ok ? null : (error is String && error.isNotEmpty ? error : '保存失败'),
+  );
+}
+
+/// 单个动作的「常驻循环」开关；返回写盘后的完整清单。
+List<String> setPetIdleMotion(String modelPath, String name, bool on) {
+  final bridge = _bridge();
+  if (bridge == null) {
+    return const [];
+  }
+  final json = _decode(
+    bridge.callTwoStringArgsBool('lunac_pet_idle_motion', modelPath, name, on),
+  );
+  final list = json['idleMotions'];
+  if (list is! List) {
+    return const [];
+  }
+  return [
+    for (final item in list)
+      if (item is String && item.isNotEmpty) item,
+  ];
+}
+
+/// AI 工具动作桥（CMD-035 Item 4）：把 `PetControl` 的一次调用交给桌宠窗执行。
+///
+/// `action` 是 `auto` / `hotkey` / `motion` / `param` / `expression` / `artmeshColor` /
+/// `chain`；`name` 是词表里的名字；`value` 只有 `param` / `artmeshColor` / `expression`
+/// 用得到（`null` = 不带值）。失败原因一律软返回，不抛。
+({bool ok, String? error}) sendPetAiAction(
+  String action,
+  String name, {
+  double? value,
+}) {
+  final bridge = _bridge();
+  if (bridge == null) {
+    return (ok: false, error: '不可用（rust 桥接未加载）');
+  }
+  final json = _decode(
+    bridge.callTwoStringArgsDouble(
+      'lunac_pet_ai_action',
+      action,
+      name,
+      value ?? double.nan,
+    ),
+  );
+  final ok = json['ok'] == true;
+  final error = json['error'];
+  return (
+    ok: ok,
+    error: ok ? null : (error is String && error.isNotEmpty ? error : '桌宠窗没开'),
+  );
+}
+
 /// 系统的「选择形象文件」对话框；取消 / 桥接不可用返回 null。
 String? pickPetShapeFile() {
   final path = _bridge()?.callString('lunac_pet_pick_file');
@@ -690,6 +1007,40 @@ PetModelInfo? validatePetModel(String path) {
     return null;
   }
   return PetModelInfo.fromJson(_decode(text));
+}
+
+/// 「导入整个模型文件夹」的结果（递归找 `*.model3.json`，校验并写回配置）。
+class PetModelImport {
+  const PetModelImport({
+    this.ok = false,
+    this.model = '',
+    this.error = '',
+    this.count = 0,
+  });
+
+  final bool ok;
+  final String model;
+  final String error;
+  final int count;
+
+  static PetModelImport fromJson(Map<String, dynamic> json) {
+    final count = json['count'];
+    return PetModelImport(
+      ok: json['ok'] == true,
+      model: json['model'] is String ? json['model'] as String : '',
+      error: json['error'] is String ? json['error'] as String : '',
+      count: count is num ? count.toInt() : 0,
+    );
+  }
+}
+
+/// 导入整个模型文件夹（**不要再让用户选单个 `.model3.json`**）。
+PetModelImport importPetModelFolder(String dir) {
+  final text = _bridge()?.callStringArg('lunac_pet_import_model_folder', dir);
+  if (text == null) {
+    return const PetModelImport(error: '桥接不可用');
+  }
+  return PetModelImport.fromJson(_decode(text));
 }
 
 /// 「模型调试」一条指令的结果。
@@ -826,10 +1177,11 @@ PetSideFile readPetSide(String modelPath, String kind) {
   return (path: path is String ? path : null, error: null);
 }
 
-/// 桌面宠语音状态（`config/pet-voice.json` + GPT-SoVITS / ZipVoice 体检）。
+/// 桌面宠语音状态（`config/pet-voice.json` + GPT-SoVITS 体检）。
 ///
-/// 默认引擎是 GPT-SoVITS：`serverUrl` 指向本机 gsv.cpp 的 `/tts` 服务；
+/// 只有一个引擎（`gpt_sovits`）：`serverUrl` 指向本机 gsv.cpp 的 `/tts` 服务；
 /// `canSpeak` 只有在服务连通、参考音频文件存在、参考文本非空时才为 true。
+/// 旧的 ZipVoice 通路在 CMD-052A 里整条删除，历史配置里的 `zipvoice` 由 Rust 侧归一。
 class PetVoiceStatus {
   const PetVoiceStatus({
     this.enabled = true,
@@ -890,8 +1242,8 @@ class PetVoiceStatus {
   final double volumeMin;
   final double volumeMax;
 
-  /// 机器可读原因：`gsv_server_unreachable` / `no_reference` / `reference_missing` /
-  /// `no_reference_text` / `ready` / 旧 ZipVoice 的 `assets_missing` 等。
+  /// 机器可读原因：`model_missing` / `gsv_server_unreachable` / `no_reference` /
+  /// `reference_missing` / `no_reference_text` / `ready`。
   final String reason;
 
   /// 面板直接展示的一句话。
@@ -1063,6 +1415,8 @@ class PetHotkey {
     required this.name,
     required this.keys,
     required this.action,
+    this.enabled = false,
+    this.flatActionType = '',
   });
 
   final String id;
@@ -1072,8 +1426,31 @@ class PetHotkey {
   final String keys;
   final Map<String, Object?> action;
 
-  String get actionType =>
-      action['type'] is String ? action['type'] as String : '';
+  /// 开关：只有显式 `true` 才算开着（用户 2026-12-01）。
+  ///
+  /// 缺省曾经是 `true`，于是导入进来的热键一进列表就全是开的；现在缺省关，
+  /// 开关只由用户自己在热键页打开。
+  final bool enabled;
+
+  /// 宿主 `normalize_hotkeys` 写下的显式动作类型（8 种之一，已收敛值域）。
+  /// 老数据没有这一列 ⇒ 空串，`actionType` 退回 `action['type']`。
+  final String flatActionType;
+
+  PetHotkey copyWith({bool? enabled}) => PetHotkey(
+    id: id,
+    name: name,
+    keys: keys,
+    action: action,
+    enabled: enabled ?? this.enabled,
+    flatActionType: flatActionType,
+  );
+
+  String get actionType {
+    if (flatActionType.isNotEmpty) {
+      return flatActionType;
+    }
+    return action['type'] is String ? action['type'] as String : '';
+  }
 
   /// 动作的一句话描述（面板列表用）。
   String get actionLabel {
@@ -1102,6 +1479,15 @@ class PetHotkey {
         return 'Part $id = $value';
       case 'physics':
         return action['enabled'] == true ? '物理：开' : '物理：关';
+      case 'toggleThrough':
+        return '切换鼠标穿透';
+      case 'console':
+        return '打开控制台';
+      case 'chat':
+        final line = text(action['text']);
+        return line.isEmpty ? '说一句话' : '说：$line';
+      case 'quit':
+        return '退出桌宠';
       default:
         return actionType.isEmpty ? '（无动作）' : actionType;
     }
@@ -1112,6 +1498,8 @@ class PetHotkey {
     'name': name,
     'keys': keys,
     'action': action,
+    if (flatActionType.isNotEmpty) 'actionType': flatActionType,
+    'enabled': enabled,
   };
 
   static List<PetHotkey> listFromJson(Object? value) {
@@ -1133,6 +1521,10 @@ class PetHotkey {
           id: item['id'] is String ? item['id'] as String : '',
           name: item['name'] is String ? item['name'] as String : '',
           keys: keys,
+          enabled: item['enabled'] == true,
+          flatActionType: item['actionType'] is String
+              ? item['actionType'] as String
+              : '',
           action: item['action'] is Map
               ? {
                   for (final entry in (item['action'] as Map).entries)
@@ -1165,6 +1557,10 @@ List<PetHotkey> readPetHotkeys(String modelPath) {
 }
 
 /// 写回热键表（`{version:1, model:<模型文件名>, hotkeys:[…]}`）；成功返回落点路径。
+///
+/// 热键表是**整表回写**，但 `enabled` 由宿主按盘上那条归一化（新条目一律关），
+/// 所以导入 / 删除 / 改动作类型都不会顺带改开关 —— 改开关请用
+/// [setPetHotkeyEnabled]。
 ({String? path, String? error}) writePetHotkeys(
   String modelPath,
   List<PetHotkey> hotkeys,
@@ -1176,6 +1572,69 @@ List<PetHotkey> readPetHotkeys(String modelPath) {
     'hotkeys': [for (final hotkey in hotkeys) hotkey.toJson()],
   });
   return writePetSide(modelPath, 'hotkeys', payload);
+}
+
+/// 只改一条热键的开关（用户 2026-12-01：开关之间不许互相覆盖）。
+///
+/// 宿主「读盘 → 改这一条 → 写盘」，所以面板拿着旧快照也不会把别条刚打开的开关
+/// 抹掉。成功时返回**落盘后的整表**，调用方拿它刷新界面即可（盘是唯一真相）。
+({List<PetHotkey>? hotkeys, String? error}) setPetHotkeyEnabled(
+  String modelPath,
+  PetHotkey hotkey,
+  bool enabled,
+) {
+  final bridge = _bridge();
+  if (bridge == null) {
+    return (hotkeys: null, error: '不可用（rust 桥接未加载）');
+  }
+  final value = _decode(
+    bridge.callTwoStringArgs(
+      'lunac_pet_hotkey_set_enabled',
+      modelPath,
+      jsonEncode({
+        'id': hotkey.id,
+        'keys': hotkey.keys,
+        'name': hotkey.name,
+        'enabled': enabled,
+        'action': hotkey.action,
+      }),
+    ),
+  );
+  if (value['ok'] != true) {
+    return (
+      hotkeys: null,
+      error: value['error'] is String ? value['error'] as String : '开关没存上',
+    );
+  }
+  return (hotkeys: PetHotkey.listFromJson(value['hotkeys']), error: null);
+}
+
+/// 整表改热键开关（`enabled:false` = 全部关闭），返回落盘后的整表。
+///
+/// 给「导入进来的热键全是开的」一个一次归零的口子：修复前导入照搬了 VTS 的
+/// `IsActive`，盘上会留一排亮着的开关。
+({List<PetHotkey>? hotkeys, String? error}) setAllPetHotkeysEnabled(
+  String modelPath,
+  bool enabled,
+) {
+  final bridge = _bridge();
+  if (bridge == null) {
+    return (hotkeys: null, error: '不可用（rust 桥接未加载）');
+  }
+  final value = _decode(
+    bridge.callTwoStringArgs(
+      'lunac_pet_hotkeys_set_all',
+      modelPath,
+      jsonEncode({'enabled': enabled}),
+    ),
+  );
+  if (value['ok'] != true) {
+    return (
+      hotkeys: null,
+      error: value['error'] is String ? value['error'] as String : '开关没存上',
+    );
+  }
+  return (hotkeys: PetHotkey.listFromJson(value['hotkeys']), error: null);
 }
 
 /// 导入时给条目自动分配的默认按键串（v1 `defaultKeysForIndex` 同口径）。

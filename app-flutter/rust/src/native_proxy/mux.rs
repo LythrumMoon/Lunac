@@ -180,7 +180,7 @@ impl Session {
         let mut io = self
             .io
             .lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "mux 会话锁中毒"))?;
+            .map_err(|_| io::Error::other("mux 会话锁中毒"))?;
         let result = io.write_all(bytes);
         if result.is_err() {
             // 写失败说明底层连接已经不可用：立刻把会话标成关闭，池里不会再捡到它。
@@ -201,13 +201,20 @@ impl Session {
             let mut streams = self
                 .streams
                 .lock()
-                .map_err(|_| io::Error::new(io::ErrorKind::Other, "mux stream 表锁中毒"))?;
+                .map_err(|_| io::Error::other("mux stream 表锁中毒"))?;
             if streams.len() >= MAX_STREAMS_PER_SESSION {
                 return Err(io::Error::new(io::ErrorKind::WouldBlock, "mux 会话已满"));
             }
+            // sid 写进帧头是 16 位；**0 是保留值**（控制帧），回绕时必须跳过（P0-5）。
+            // 旧实现 `fetch_add(1) as u16` 会回绕到 0，服务端把这条流当控制帧丢弃。
             let mut sid = self.next_sid.fetch_add(1, Ordering::Relaxed) as u16;
-            while streams.contains_key(&sid) {
+            let mut guard = 0usize;
+            while sid == 0 || streams.contains_key(&sid) {
                 sid = sid.wrapping_add(1);
+                guard += 1;
+                if guard > u16::MAX as usize {
+                    return Err(io::Error::other("mux 没有可用的 sid"));
+                }
             }
             streams.insert(sid, Arc::clone(&state));
             sid
@@ -287,7 +294,7 @@ fn dispatch(session: &Arc<Session>, buffer: &mut Vec<u8>) -> bool {
             return true;
         }
         let meta_len = u16::from_be_bytes([buffer[0], buffer[1]]) as usize;
-        if meta_len < 4 || meta_len > MAX_META_LEN {
+        if !(4..=MAX_META_LEN).contains(&meta_len) {
             return false;
         }
         if buffer.len() < 2 + meta_len {
@@ -366,7 +373,7 @@ impl Read for MuxStream {
             .state
             .data
             .lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "mux stream 锁中毒"))?;
+            .map_err(|_| io::Error::other("mux stream 锁中毒"))?;
         loop {
             if !guard.is_empty() {
                 let count = out.len().min(guard.len());
@@ -384,13 +391,13 @@ impl Read for MuxStream {
                 None => {
                     guard =
                         self.state.wake.wait(guard).map_err(|_| {
-                            io::Error::new(io::ErrorKind::Other, "mux stream 锁中毒")
+                            io::Error::other("mux stream 锁中毒")
                         })?;
                 }
                 Some(timeout) => {
                     let (next, result) =
                         self.state.wake.wait_timeout(guard, timeout).map_err(|_| {
-                            io::Error::new(io::ErrorKind::Other, "mux stream 锁中毒")
+                            io::Error::other("mux stream 锁中毒")
                         })?;
                     guard = next;
                     if result.timed_out()
@@ -427,7 +434,7 @@ impl Write for MuxStream {
             .session
             .io
             .lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "mux 会话锁中毒"))?;
+            .map_err(|_| io::Error::other("mux 会话锁中毒"))?;
         io.flush()
     }
 }
@@ -469,9 +476,54 @@ pub fn session_key(node: &Node) -> String {
     hasher.update(node.transport().as_bytes());
     hasher.update(b"|");
     hasher.update([node.tls.allow_insecure as u8]);
+    // `tls.enabled` / `ca` / `alpn` 必须进键（P0-5）：同一个 `host:port` 上「直连」与
+    // 「TLS」、或「换了一套 CA」的两个节点，底层连接根本不能互换 —— 漏掉它们就会
+    // 复用错误的会话（表现为握手失败或证书校验张冠李戴）。
+    hasher.update(b"|tls:");
+    hasher.update([node.tls.enabled as u8]);
+    hasher.update(b"|ca:");
+    hasher.update(node.tls.ca.as_bytes());
+    hasher.update(b"|alpn:");
     for alpn in &node.tls.alpn {
         hasher.update(alpn.as_bytes());
         hasher.update(b",");
+    }
+    // WS / HTTP 伪装层与各传输的自定义参数同理：参数不同 = 不同的会话。
+    hasher.update(b"|ws:");
+    if let Some(ws) = &node.ws {
+        hasher.update(ws.path.as_bytes());
+        hasher.update(b"|");
+        hasher.update(ws.host.as_bytes());
+    }
+    hasher.update(b"|http:");
+    if let Some(http) = &node.http {
+        hasher.update(http.method.as_bytes());
+        hasher.update(b"|");
+        hasher.update(http.path.as_bytes());
+        hasher.update(b"|");
+        hasher.update(http.host.as_bytes());
+    }
+    hasher.update(b"|extra:");
+    match &node.extra {
+        Some(super::ExtraTransport::H2 { host, path }) => {
+            hasher.update(b"h2|");
+            hasher.update(host.as_bytes());
+            hasher.update(b"|");
+            hasher.update(path.as_bytes());
+        }
+        Some(super::ExtraTransport::Grpc { service_name }) => {
+            hasher.update(b"grpc|");
+            hasher.update(service_name.as_bytes());
+        }
+        Some(super::ExtraTransport::XHttp { host, path, mode }) => {
+            hasher.update(b"xhttp|");
+            hasher.update(host.as_bytes());
+            hasher.update(b"|");
+            hasher.update(path.as_bytes());
+            hasher.update(b"|");
+            hasher.update(mode.as_bytes());
+        }
+        None => hasher.update(b"none"),
     }
     if let Some(reality) = &node.reality {
         hasher.update(b"|reality|");
@@ -801,6 +853,11 @@ mod tests {
     /// 两条 TCP 流复用同一条底层连接；第一条关掉不影响第二条。
     #[test]
     fn two_streams_share_one_connection_and_end_only_closes_its_own() {
+        // 会话池是进程级的，`stop_json()` 会把它整个关掉（见 `SESSION_POOL_LOCK`）。
+        super::super::tests::with_session_pool_lock(two_streams_share_one_connection_body);
+    }
+
+    fn two_streams_share_one_connection_body() {
         let accepted = Arc::new(AtomicUsize::new(0));
         let allow_second = Arc::new(AtomicBool::new(false));
         let second_seen = Arc::new(AtomicBool::new(false));

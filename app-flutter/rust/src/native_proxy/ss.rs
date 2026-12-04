@@ -264,7 +264,7 @@ impl SsTunnel {
             let key = self
                 .dec_key
                 .as_ref()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "SS 下行密钥缺失"))?;
+                .ok_or_else(|| io::Error::other("SS 下行密钥缺失"))?;
             key.open(self.dec_nonce, &self.incoming[..LEN_BLOCK])
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
         };
@@ -289,7 +289,7 @@ impl SsTunnel {
             let key = self
                 .dec_key
                 .as_ref()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "SS 下行密钥缺失"))?;
+                .ok_or_else(|| io::Error::other("SS 下行密钥缺失"))?;
             key.open(self.dec_nonce + 1, &self.incoming[LEN_BLOCK..total])
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
         };
@@ -342,7 +342,7 @@ impl Write for SsTunnel {
         let key = self
             .enc_key
             .as_ref()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "SS 上行密钥缺失"))?;
+            .ok_or_else(|| io::Error::other("SS 上行密钥缺失"))?;
         let mut written = 0;
         while written < data.len() {
             let end = (written + MAX_CHUNK).min(data.len());
@@ -350,11 +350,11 @@ impl Write for SsTunnel {
             let len_bytes = (chunk.len() as u16).to_be_bytes();
             let sealed_len = key
                 .seal(self.enc_nonce, &len_bytes)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+                .map_err(io::Error::other)?;
             self.enc_nonce += 1;
             let sealed_body = key
                 .seal(self.enc_nonce, chunk)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+                .map_err(io::Error::other)?;
             self.enc_nonce += 1;
             self.inner.write_all(&sealed_len)?;
             self.inner.write_all(&sealed_body)?;

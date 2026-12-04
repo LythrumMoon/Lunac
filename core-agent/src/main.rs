@@ -89,26 +89,30 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use serde_json::{json, Value};
 
+#[macro_use]
+mod log;
 mod bash_safety;
 // S2 长任务托管的检查点（2026-10-22）：每回合落一份 history + 提问序号 + 任务级预算累计，
 // `--resume <session-id|latest>` 读回；默认不写（只有显式开关才落盘）。见 `checkpoint.rs`。
 mod checkpoint;
-// 能力路由（S1 第五切片，2026-10-24）：判定本轮「纯对话 / 直接用工具 / 派子代理」。
-// **只记账、无下游消费者**（改工具数组会废固定前缀缓存，见模块头注释）。
-mod capability_route;
+// CMD-085：能力路由（本地模型判定「纯对话 / 直接用工具 / 派子代理」）是负收益切片，
+// 已整体删除（文件 + `mod` + 接线 + 测试）。
 mod conclusions;
-mod content_safety;
-// 决策驱动压缩（C 臂 MVP，2026-10-24）：在「已决定要瘦身」时让本地模型再判「能不能丢」。
-// 只作用于 `Compact::Elide`（0.85 水位）；`Drop` / `Force` 等安全刚需档完全不经过它。
-// 开关 `LUNAC_LOCAL_CURATE`（默认关）—— 它会改变压缩选择，必须能独立于 `LUNAC_LOCAL_DECIDE` 关掉。
-mod curation;
-// 本地「只读预筛」决策层（S1 首个切片，2026-10-15）：消费点 = 主循环里「是否派后台复盘 fork」
-// （另在四个压缩触发点只记账）。见 `decide.rs` 头注释；开关 `LUNAC_LOCAL_DECIDE` 默认关，
-// 未配 `LUNAC_LOCAL_MODEL_URL` 时整层透明关闭（行为与不接线逐字节一致）。
-mod decide;
+// CMD-085：写入内容的本地静态凭据扫描（`content_safety`）同为负收益切片，已整体删除。
+// 命令侧的确定性安全规则仍在 `bash_safety.rs`（未受影响）。
+// CMD-085：决策驱动压缩（`curation`）已整体删除；`Compact::Elide` 仍由确定性护栏与
+// 成本模型决定，不再询问本地模型。
+// 本地「只读预筛」决策层（`decide.rs`）已随 CMD-085 删除。仍存活的两个本地切片
+// （`second_review.rs` / `memory_candidates.rs`）按原路径取共享原语，故这里保留一个
+// **兼容别名**（不是模块）：`crate::decide` 直接指向 `http.rs` 里的通道 / 配置原语。
+// 不含任何决策语义（RUN/SKIP、预热、路由、改写、预筛都已删除）。
+pub(crate) use crate::http as decide;
 // 本地决策账本：独立追加式 JSONL，**不进 chat.db**（docs/forbidden.md §禁用 61）。
 mod decisions;
 mod hooks;
+// 共享 HTTP 客户端（CMD-028 Wave 4，2026-12-27）：本机回环模型 / 远端出口都从这里取
+// `OnceLock` 缓存好的 client —— `.no_proxy()` **只对回环 URL** 生效（见模块头注释）。
+mod http;
 mod image;
 // `ImageMeasure`（§待办 3-19 第一步，2026-10-30）：确定性像素测量，替模型「猜坐标」。
 // 只读 / 本地 / 免审批；绘制那半见 `image_annotate`。
@@ -122,12 +126,27 @@ mod screenshot;
 // `ImageDiff`（§待。3-28.5 第二步，2026-11-16）：golden 图逐像素比对，给占。/ 包围。/
 // 平均绝对差。只读、免审批；尺寸不同直接报错（绝不缩放）。
 mod image_diff;
-mod log;
+// `DesktopUi`（CMD-093，Stage 4B）：Windows UIA 语义手 —— 原始 `user32.dll` FFI 枚举
+// 顶层窗口 / 子控件 / 桌面快照，外加可逆的 `focus_window`。三件读动作自动放行；
+// focus 走审批并返回 Observe-After-Act 的 `PostStateDelta`（连续零变化会短路提示）。
+mod uia_hand;
 // LSP 诊断工具（A13 剩余能力，2026-10-23）：起本机语言服务器、取**一个文件**的诊断。
 // 只读 / 本地 / 免审批 / 失败 fail-open（见 `lsp.rs` 文件头）；不碰固定前缀，工具描述随请求体走。
 mod lsp;
 mod mcp;
 mod mcp_oauth;
+// 多文件 Codex 补丁（CMD-040，2026-12-29）：`ApplyPatch` 的解析与两阶段原子落盘。
+// 语法 / 原子性 / BOM 与行尾保真都在这个模块里，工具接线在 `tools.rs`。
+mod apply_patch;
+// 后台计算机操作（CMD-041，2026-12-30）：`ComputerUse` 的常驻 CDP 浏览器。
+// 手写 RFC 6455 客户端 + 会话工作线程，状态全落在 `<temp>/lunac-cu/<id>/` 的文件里，
+// 供预览窗（宿主 Rust）只读渲染；见 `computer_use.rs` 头注释。
+mod computer_use;
+// 子进程树回收（CMD-028 Wave 4，2026-12-27）：Windows Job Object
+// （`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）+ `taskkill /T /F /PID` 兜底。
+// 消费点 = `tools::run_shell`（Cmd / PowerShell 整棵树）、`hooks`、`lsp`、`webbrowser`、
+// `tools` 的 `git` —— 见 `process_tree.rs` 头注释。
+mod process_tree;
 // 记忆候选抽取（S1 第二切片，2026-10-15）：从回合里抽「值得记住的事实」，**只落账本**
 // （绝不写 MEMORY.md / 绝不改任何注入）。见 `memory_candidates.rs` 头注释；开关复用
 // `LUNAC_LOCAL_DECIDE`（默认关），摊销口径 = 每 K 轮 + 压缩事件（与 S1 首切片同源）。
@@ -145,19 +164,22 @@ mod ptrblock;
 // 默认关（`LUNAC_PTC=on` 才注。`RunScript`）；绑定表只。Read / Glob / Grep，硬预算
 // 50 。· 60s · 256 KiB 中间结果。*不是 OS 级沙。*，见 `ptc.rs` 头注释。
 mod ptc;
-// 检索查询改写（S1 第三切片，2026-10-24）：把一条检索查询扩成额外关键词，**只做增量召回**
-// （原命中不减少、顺序不动）。消费点 = `MemorySearch`；开关复用 `LUNAC_LOCAL_DECIDE`（默认关），
-// 故障 / 通道忙一律 fail-open 用原查询。见 `query_rewrite.rs` 头注释。
-mod query_rewrite;
+// CMD-085：检索查询改写（`query_rewrite`）与安全预筛（`safety_prescreen`）均为负收益
+// 本地模型切片，已整体删除（文件 + `mod` + 接线 + 测试）。`MemorySearch` 直接走原查询。
 mod resource_hub_tools;
-// 安全预筛（S1 第四切片，2026-10-24）：给「需人工确认的工具调用」打危险度档位，**只记账**。
-// 不改审批 / 不放行 / 不拦截（审批唯一决策点仍在前端，见 docs/forbidden.md §禁用 1）。
-// 生产入口 `maybe_safety_prescreen` 一律 fire-and-forget（后台线程），不在工具路径上等待。
-mod safety_prescreen;
+// 内核级沙箱终端（CMD-040，2026-12-29）：Windows AppContainer（空 capabilities = 内核封
+// 出站网络、工作区之外 kernel-denied）→ 受限令牌 → job_only 三级**如实降级**。
+// 消费点 = `tools` 的 `SandboxExec`；见 `sandbox_win.rs` 头注释与 `SandboxLevel` 的说明。
+mod sandbox_win;
+// CMD-085：安全预筛（给审批卡打危险度档位、只记账的本地切片）已整体删除；审批卡的危险度
+// 徽标随之下线（前端按「没有这个键」渲染）。审批唯一决策点仍在前端，见 docs/forbidden.md。
 // 第二模型预审（§待。3-28.14。026-11-16）：挂在「本来就要弹人工卡」之前，
 // 输出只有 `deny` / `escalate` 两态，**永不 allow**；故。/ 超时 / 认不出一律交给人。
 // 开。`LUNAC_SECOND_REVIEW`（默认关，缺省与不接线逐字节一致）。
 mod second_review;
+// 内置技能（CMD-048）：8 个官方技能用 `include_str!` 编进二进制，安装目录里
+// 不再需要 `agent-templates\skills\` 镜像。正文真相源仍是仓库里的那 8 份 SKILL.md。
+mod builtin_skills;
 mod skills;
 // 子代理角色（2026-10-24）：工具白名单 + 角色提示词的单一真相源。
 mod subagent_role;
@@ -168,12 +190,33 @@ mod tools;
 // WebBrowser（A13 最后一项，2026-10-23）：起本机无头 Edge/Chrome 渲染一次、取跑完 JS 的 DOM。
 // 零新依赖（不引 Playwright）；外部网络出口 ⇒ 要审批（见 `tools.rs` 的判据）。
 mod webbrowser;
+// Phase-1 Agent Harness（CMD-083）：3 级生命周期 / 事件溯源 JSONL / 5 段工具管线 /
+// 冻结前缀指纹 / 快慢环隔离。纯记账与只读观测，**不改**任何 stdout JSON 协议。
+mod harness;
+// Stage 2A 模型传输原语（CMD-086）：能力推断 + 单步输出上限 + 多模型故障转移链。
+// 纯 `std` + `serde_json`，零新 crate；`main.rs` 只用它来收紧 `max_tokens`。
+mod transport;
+// CMD-087: extracted context compaction subsystem (types / constants / helpers / tests).
+mod compaction;
+// Keep every call site in this file unqualified (`Compact`, `compact_history`, ...).
+use compaction::*;
 
 /// 单次回复的 token 上限（无思考时的基线）
 const BASE_MAX_TOKENS: u32 = 8192;
 /// 请求总超时（含流式读取整段响应）
 const REQUEST_TIMEOUT_SECS: u64 = 1800;
 const CONNECT_TIMEOUT_SECS: u64 = 30;
+/// SSE 流**相邻两次读**之间的静默上限（CMD-028 P1-25，2026-12-27；CMD-100 收紧到 75s）。
+///
+/// 与 [`REQUEST_TIMEOUT_SECS`] 分工不同：那个是「整个请求」的天花板，这个是「对端多久不
+/// 吐新字节就算死了」。没有它，一条半开的 TCP（NAT 超时 / 对端进程被挂起）会让读循环
+/// **无限阻塞**，界面上表现为「一直转圈、永不结束」；而只有总超时的话，得等 30 分钟。
+/// 75s 仍覆盖一次长时间的思考（thinking 期间上游本来就可能几十秒不吐 delta）。
+const SSE_READ_TIMEOUT_SECS: u64 = 75;
+/// HTTP **响应头（TTFB）** 上限（CMD-100）：`send()` 超过 90s 还没拿到响应头就判为
+/// 瞬时失败，交给 `transient_attempt < MAX_API_RETRIES` 的退避重试环，而不是干等
+/// [`REQUEST_TIMEOUT_SECS`]（1800s）—— Trial 7&8 实测出现过 243s–1800s 的静默挂起。
+const HEADER_TIMEOUT_SECS: u64 = 90;
 /// 收口轮）；结论与那个数字**无关** —— 它量的是「动到前缀末尾的块结构会怎样」：
 ///
 /// 追加 `text` 块（2026-09-20 单变量实测，不得回退）。
@@ -252,61 +295,173 @@ changing — you are not making progress. Stop repeating it: either change your 
 (a different tool, a more specific query, or reading the actual file), or give the user \
 your best answer so far and state clearly what is still missing.";
 
-// ── 单次提问的成本预算（2026-10-01；2026-11-02 改为「加权计点」）──────
+// ── 只读探索漂移护栏（2026-12-01，用户报「思考和输出一直重复回环」）──────
 //
-// 为什么要有它：`STUCK_ROUNDS` 的判据要求「结果文本头部相同」，可错误文本里常带路径。
-// 时间戳、随。id 。同一条命令连。5 轮也判不出来；模型在两个工具间来回切换时更是永远
-// 不触发。实测（temp/logs）里出现过「Cmd 连续失败 7 轮、每轮错误文本不同」的空转。
+// 证据来自 `plugin-data/ai/history/chat.db`（2026-11-30 两个桌宠热键会话）：
+//   · 会话 A：182 轮工具往返，**0 轮写文件**，最长只读连续 182 轮；
+//   · 会话 B：第一次写在第 120 轮，前面 228 次只读工具调用。
+// 相邻 thinking 的文本相似度几乎为 0，说明模型不是逐字复读，而是**每轮重新
+// 从零推理同一个结论**：thinking 按端点要求不回灌，只剩每轮一行阶段小结；
+// `STUCK_ROUNDS` 又要求「同工具 + 同结果」，只读探索每轮读不同文件永远不触发。
+//
+// 这里只数「**没有调用写文件工具**」的连续轮次：
+//   · 写成功 / 写失败 / 被审批拒绝都算「尝试过修改」，立即清零；
+//   · 只读任务（代码审查、解释、大型项目定位）**不按轮数硬停** —— 16 轮对大型
+//     项目是一种误杀（每个模块都要读）。这里第 6 轮软提示一次，第 10 轮起每 6 轮
+//     （10/16/22…）再发一次强收敛提醒；真正的收口仍交给 token / 时间预算与
+//     「无新证据」判据，不用固定轮数硬停。
+const NO_EDIT_HINT_ROUNDS: usize = 6;
+/// 连续「没有任何新证据」的轮数：同一组 Read/Glob/Grep 参数反复出现才计数。
+/// 3 轮提示，8 轮收口；读**新文件/新行区间**会清零，所以大型项目不会被轮数误杀。
+const NO_PROGRESS_HINT_ROUNDS: usize = 3;
+const NO_PROGRESS_STOP_ROUNDS: usize = 8;
+const FILE_EDIT_TOOLS: &[&str] = &["Write", "Edit", "NotebookEdit", "ApplyPatch"];
+
+const NO_EDIT_HINT: &str = "You have spent {rounds} tool rounds reading/searching without \
+editing a file. Stop re-reading the same evidence and stop restating the same conclusion. If the \
+user's task requires a change, make the concrete edit now with Write/Edit/ApplyPatch (or state \
+exactly what blocks you). If writes are disabled in this mode, present the plan/final answer now. \
+If this task is genuinely read-only, keep going but only while each round adds new evidence; do \
+not run another round just to confirm what you already know.";
+
+/// 强收敛提醒的起始轮次：软提示（第 6 轮）之后再给一次更硬的收口要求。
+const NO_EDIT_STRONG_ROUNDS: usize = 10;
+/// 强收敛提醒的重复间隔：10 轮之后每 6 轮再来一次（10 / 16 / 22 …）。
+const NO_EDIT_STRONG_EVERY: usize = 6;
+/// CMD-104（S-3）：第 10 轮起的强收敛提醒文案（`{rounds}` 换成真实轮数）。
+const NO_EDIT_STRONG_HINT: &str = "[收敛提醒] 已连续 {rounds} 轮只读探索且尚未修改任何文件。\
+请立刻用 ApplyPatch 或 Edit 落盘第一处明确改动，避免无限扫描。";
+
+const NO_PROGRESS_HINT: &str = "You have repeated the same read/search calls for several rounds \
+without adding new evidence. Do not call them again unchanged: read a different file/line range, \
+change the query, or act on what you already have. If the task is genuinely blocked, state the \
+blocker and the evidence you have; do not re-derive the same conclusion.";
+
+/// 连续「没有写文件」轮次的推进结果。纯函数，单测覆盖边界。
+///
+/// **没有 Stop**：轮数不是进展。大型项目几十轮只读是正常的，硬停会截断合法工作。
+/// `Hint` = 第 6 轮的软提示；`Strong` = 第 10 轮起每 6 轮的强收敛提醒（同样不是停）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoEditAction {
+    None,
+    Hint,
+    Strong,
+}
+
+fn is_file_edit_tool(name: &str) -> bool {
+    FILE_EDIT_TOOLS.contains(&name)
+}
+
+/// 会引入「新证据」的调用：同一组参数再次出现时，`no_progress` 才计数。
+fn is_evidence_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "Read" | "Glob" | "Grep" | "RepoMap" | "LSP" | "WebSearch" | "WebFetch"
+    )
+}
+
+/// 一轮之后的「新证据 / 重复证据」计数：`Some((new, repeated))` = 本轮有证据调用；
+/// `None` = 本轮没有读/搜调用（不计入 no-progress）。抽成纯函数便于单测。
+fn progress_round(
+    seen: &mut std::collections::HashSet<String>,
+    calls: &[(String, String, Value)],
+    round_edited: bool,
+) -> Option<(usize, usize)> {
+    if round_edited {
+        return None;
+    }
+    let mut any = false;
+    let mut new = 0usize;
+    let mut repeated = 0usize;
+    for (_, name, input) in calls {
+        if !is_evidence_tool(name) {
+            continue;
+        }
+        any = true;
+        let key = format!("{name}\u{1}{input}");
+        if seen.insert(key) {
+            new += 1;
+        } else {
+            repeated += 1;
+        }
+    }
+    any.then_some((new, repeated))
+}
+
+
+fn no_edit_progress(
+    streak: usize,
+    hint_sent: bool,
+    round_edited: bool,
+) -> (usize, bool, NoEditAction) {
+    if round_edited {
+        return (0, false, NoEditAction::None);
+    }
+    let next = streak.saturating_add(1);
+    if no_edit_strong_due(next) {
+        return (next, true, NoEditAction::Strong);
+    }
+    if !hint_sent && NO_EDIT_HINT_ROUNDS > 0 && next >= NO_EDIT_HINT_ROUNDS {
+        (next, true, NoEditAction::Hint)
+    } else {
+        (next, hint_sent, NoEditAction::None)
+    }
+}
+
+/// 强收敛提醒的触发判据：第 `NO_EDIT_STRONG_ROUNDS` 轮，以及之后每 `NO_EDIT_STRONG_EVERY`
+/// 轮（10 / 16 / 22 …）。纯由连续轮数决定 —— 写文件清零后自然从头再算。
+fn no_edit_strong_due(next: usize) -> bool {
+    next >= NO_EDIT_STRONG_ROUNDS
+        && (next - NO_EDIT_STRONG_ROUNDS) % NO_EDIT_STRONG_EVERY == 0
+}
+
+// ── 工具连续失败熔断（2026-11-15）────────────────────────────────
+//
+// 为什么需要它：`STUCK_ROUNDS` 的判据要求「结果文本头部相同」，可错误文本里常带路径 /
+// 时间戳 / 随机 id —— 同一条命令连错 5 轮也判不出来；模型在两个工具间来回切换时更是
+// 永远不触发。实测（temp/logs）里出现过「Cmd 连续失败 7 轮、每轮错误文本不同」的空转。
 // 这里只看 `is_error`，与文本内容无关，两条护栏互补：
-//   · 连续 `TOOL_FAIL_HINT_ROUNDS` 。*只调一个工具且失败** 。提示一次（换方。/ 如实说）。
-//   · 连续 `TOOL_FAIL_STOP_ROUNDS` 轮仍失败 。硬收口（已完成改动都保留，不让空转烧钱）。
-// 只统。*单工具轮**：并行调多个工具说明模型仍在推进，不算「卡在一个工具上」。
+//   · 连续 `TOOL_FAIL_HINT_ROUNDS` 轮「只调一个工具且失败」⇒ 提示一次（换方向 / 如实说）；
+//   · 连续 `TOOL_FAIL_STOP_ROUNDS` 轮仍失败 ⇒ 硬收口（已完成改动都保留，不让空转烧钱）。
+// 只统计**单工具轮**：并行调多个工具说明模型仍在推进，不算「卡在一个工具上」。
 const TOOL_FAIL_HINT_ROUNDS: usize = 2;
 const TOOL_FAIL_STOP_ROUNDS: usize = 4;
 const TOOL_FAIL_HINT: &str = "This tool has now failed several rounds in a row. Do not retry it \
 with the same idea again: switch to another tool, change the arguments materially, or stop and \
 tell the user plainly what is blocking you and what you have already verified.";
 
-// 缓存命中（2026-11-01 全天 37.29M 里 34.98M），按面值计点会让 50 万预算在上下文只占
+// ── 单次提问的成本预算（2026-10-01；2026-11-02 改为「加权计点」）──────
 //
-// 闸门口径 = 该提问内**所有请。*的加权计点：`in + create + out` 全额，`read`（缓存命中）
-// 。`CACHE_READ_BUDGET_WEIGHT_PCT` 计。为什么改：实测长会话 **93.8%** 的输。token 。
-// **只续命、不压缩**（2026-11-02）—— 压缩必然丢掉 31–55 条消息 + 一次摘要调用 +
-// 1/3 时就撞顶 —。那天 3 小时里因此压。58 次。账面用量（in/read/create/out）不变，
-// 前端 `usage-*.jsonl` 的对账口径也不变，只有这道闸的计点换了权重。
-//
-//      所以续命本质上是把闸门**渐进地抬高一档**，`MAX_BUDGET_EXTENSIONS` 才是真上限。
-//      再压就是白废一次缓存 + 白花一次摘要钱，那种情况**直接收口**。
-// 整段前缀缓存作废，而实测那些压缩发生时上下文只。128k 。20.7%。2.1%，压完反而让
-// 模型失去中段对话、开始重做。只有上下文真的接近上限才做 `compact_history(Force)`。
+// 闸门口径 = 该提问内**所有请求**的加权计点：`in + create + out` 全额，`read`（缓存命中）
+// 按 `CACHE_READ_PRICE_PCT` 计。为什么改：实测长会话 **93.8%** 的输入 token 是缓存命中，
+// 按面值计点会让 50 万预算在上下文只占 1/3 时就撞顶 —— 那天 3 小时里因此压了 58 次。
+// 账面用量（in/read/create/out）不变，前端 `usage-*.jsonl` 的对账口径也不变，
+// 只有这道闸的计点换了权重。
 //
 // ⚠️ **两件必须说清的事**：
-// ⚠️ **两件必须说清的事**：
-//      所以续命本质上是把闸门**渐进地抬高一档**，`MAX_BUDGET_EXTENSIONS` 才是真上限。
+//   ① 预算撞顶时**只续命、不压缩**（2026-11-02）—— 压缩必然丢掉 31–55 条消息 + 一次
+//      摘要调用 + 整段前缀缓存作废，而实测那些压缩发生时上下文只占 128k 的 20.7%–52.1%，
+//      压完反而让模型失去中段对话、开始重做。所以续命本质上是把闸门**渐进地抬高一档**，
+//      `MAX_BUDGET_EXTENSIONS` 才是真上限。只有上下文真的接近上限才做
+//      `compact_history(Force)`。
 //   ② 真要做压缩时**必须真的把体积降下来**才算数。`Force` 档已经压到只留最近 2 条，
 //      若它 `elided + dropped == 0`，说明体积在**对话本身**（不是工具结果）——
 //      再压就是白废一次缓存 + 白花一次摘要钱，那种情况**直接收口**。
 const TURN_BUDGET_ENV: &str = "LUNAC_TURN_BUDGET_TOKENS";
-/// 撞预算后最多续命几次（用户 2026-10-01 定 2 次）。最坏累计 ≈ 3 × 预算。
+/// 默认关闭（0 = 不设成本闸门）。
 ///
-/// 证据（`temp\logs\agent-2026-11-10.log`）：默认 50 万计点在长任务里一晚撞。5 次，
-/// 每次都触。`Compact::Force` 丢掉 101。84 条旧消息 —。而当时上下文只占 66% / 81% /
-/// 96% / 98%，其。66% / 81% 两次根本没到水位，压完模型就丢掉中段对话、开始重做。
-/// 现在压缩只在真实水位。.85 瘦身 / 0.95 丢弃）与 400 兜底时发生；需要成本闸门时
-/// 默认 50 万 —— 与子代理的 `SUBAGENT_BUDGET_TOKENS`(30 万) 同量级，但主对话
+/// 证据（`temp\logs\agent-2026-11-10.log`）：默认 50 万计点在长任务里一晚撞了 5 次，
+/// 每次都触发 `Compact::Force` 丢掉 101–84 条旧消息；而当时上下文只占 66% / 81% /
+/// 96% / 98%，其中 66% / 81% 两次根本没到水位，压完模型就丢掉中段对话、开始重做。
+/// 现在压缩只在真实水位（0.72 瘦身 / 0.85 摘要 / 0.95 丢弃）与 400 兜底时发生；
+/// 需要成本闸门时默认 50 万 —— 与子代理的 `SUBAGENT_BUDGET_TOKENS`(30 万) 同量级。
 const DEFAULT_TURN_BUDGET_TOKENS: u64 = 0;
 /// 撞预算后最多续命几次（用户 2026-10-01 定 2 次）。最坏累计 ≈ 3 × 预算。
 /// **只用于「没有未完成的任务清单」的普通问答**；有计划且计划未完成时**不数次数**
 /// （2026-11-03 用户口径「任务完成前不因预算退出」，见 [`budget_extension_allowed`]）。
 const MAX_BUDGET_EXTENSIONS: usize = 2;
-/// 上下文占上下文预算低于这个比例 ⇒ 预算撞顶时**跳过压缩**、直接续命（2026-11-02）。
-/// 预算计点（`budget_points`）与子代理预算（`subagent_usage_units`）都从它折算。
-/// 不再各写一份魔数。
-///
-/// 取值来源：`config\pricing.json` 预置表（`app-flutter/rust/src/usage.rs` 。
-/// `DEFAULT_PRICING_JSON`，DeepSeek 官方价目，元 / 百万 token）—。
-/// **只影响计点，不改账面用量**（`in` / `read` / `out` 原样上报）。
-/// 口径写的，对现端点把缓存命中**高估。5 。*，长会话。3.8% 命中）会提前撞顶。
+/// 缓存命中在计点里打几折（百分比）。取值来源：`config\pricing.json` 预置表
+/// （`app-flutter/rust/src/usage.rs` 的 `DEFAULT_PRICING_JSON`，DeepSeek 官方价目）。
 /// **只影响计点，不改账面用量**（`in` / `read` / `out` 原样上报）。
 const CACHE_READ_PRICE_PCT: u64 = 2;
 /// 上下文占上下文预算低于这个比例 ⇒ 预算撞顶时**跳过压缩**、直接续命（2026-11-02）。
@@ -547,18 +702,14 @@ fn elidable_tool(name: Option<&str>) -> bool {
 //   ④ **进度回前端**：`task_started` / `task_progress` / `task_done`；
 //   ⑤ **防递归**：子代理的工具集里**剔掉 `Agent`** —— 否则一个任务能派无限层子代理。
 
-/// 8 轮把「明明没花完钱」的任务提前截断成了部分报告。
+/// 默认硬上限（CMD-084 收紧）：`general` / `coding` / 自定义 **15 轮**，`explore`
+/// 只读子代理另行用 [`subagent_role::EXPLORE_HARD_ROUNDS`] = **10 轮**（调用点按角色取
+/// `Role::round_caps()`）。复盘 fork **不跟这个值走**（保持 `MAX_REVIEW_ROUNDS = 4`）。
 ///
-/// **2026-10-16 由 8 提高到 20**。依据：实测 13/13 个子代理**全部**在 8 轮撞顶，而
-/// `SUBAGENT_BUDGET_TOKENS`（30 万）平均只用了约 40% ⇒ 卡住它们的是**轮数**不是钱，
-/// 8 轮把「明明没花完钱」的任务提前截断成了部分报告。
-///
-/// 提到 20 后**真正的钱闸换成 token 预算**：按 8 轮约 12 万 token（= 30 万的 40%）
-/// 反推，线性外推约在第 20 轮触顶；但子代理上下文逐轮增长、后段每轮更贵，实际会
-/// 更早触发，**大致第 13–15 轮**。⇒ 单个子代理成本仍封顶在 30 万 token 量级，
-/// 轮数退化成**纯兜底**（防「预算判据失效 + 模型失控」的组合失效），与主对话
-/// `MAX_TOOL_ROUNDS` 的分工一致。后台复盘**不跟这个值走**（保持 `MAX_REVIEW_ROUNDS = 4`）。
-const MAX_SUBAGENT_ROUNDS: usize = 20;
+/// 8 轮会把「没花完钱」的任务提前截断（2026-10-16 实测 13/13 个子代理全部撞 8 轮顶）；
+/// 20 轮又给了实现类过长的链式思考空间。15 轮 + 10 轮软收口，在「跑完测试」与
+/// 「不把 4–8 分钟烧在只读审计上」之间取平衡（CMD-084 的 `D:\test` 4-Trial A/B）。
+const MAX_SUBAGENT_ROUNDS: usize = subagent_role::DEFAULT_HARD_ROUNDS;
 /// 单个子代理的预算封顶（**加权单位**，不是原始 token 数 —— 2026-10-24 改）。
 ///
 /// 为什么改：旧口径把 `cache_read` 按原价计进预算，而它的单价只有 miss 的 1/50。
@@ -791,11 +942,13 @@ const APPROVAL_TIMEOUT_SECS: u64 = 300;
 //   · 400 + thinking 相关 → 沿思考降级链换形态再试（已存在）
 //   · 400 + 上下文超限   → 强制压缩后再试（已存在）
 //   · 其余 4xx           → 重试也不会变（鉴权 / 参数错），直接报错
-const MAX_API_RETRIES: usize = 3;
-/// 首次退避 1s，之后 2s / 4s（指数增长）
+const MAX_API_RETRIES: usize = 7;
+/// 退避序列（CMD-084 P1-4）：1s → 2s → 4s → 6s → 8s → 10s → 12s。
+/// 前三次保持指数增长，之后线性 +2s 并封顶在 12s —— 既能扛住数秒级抖动，
+/// 又不会让用户在前台等上几十秒。
 const RETRY_BASE_MS: u64 = 1_000;
-/// 退避上限（也用来夹住端点给的 `Retry-After`，免得界面长时间无响应）
-const RETRY_MAX_MS: u64 = 30_000;
+/// 退避上限（也用来夹住端点给的 `Retry-After`，免得界面长时间无响应）。
+const RETRY_MAX_MS: u64 = 12_000;
 
 // ── 上下文预算 ───────────────────────────────────────────────────
 //
@@ -805,227 +958,8 @@ const RETRY_MAX_MS: u64 = 30_000;
 // 两级处理，都不额外调用模型（省 token、无副作用、可离线推理）：
 //   ① 瘦身：把较旧轮次里的大块 tool_result 就地替换成占位串
 //      （文件内容 / Grep 结果通常是体积大头，且对后续推理价值递减）
+//   ② 摘要：瘦身之后仍压不进预算，才花一次调用把还必须丢的整段压成 Brief。
 // 另对「上下文超限」这类 400 做一次强制压缩后重试，兜住估算误差。
-// 另对「上下文超限」这类 400 做一次强制压缩后重试，兜住估算误差。
-
-/// 上下文预算（token），可用环境变量覆盖；低于下限的取值视为无效
-const MAX_CONTEXT_ENV: &str = "LUNAC_MAX_CONTEXT_TOKENS";
-const DEFAULT_MAX_CONTEXT_TOKENS: u64 = 128_000;
-const MIN_CONTEXT_TOKENS: u64 = 8_000;
-/// 超过预算的该比例 → 先瘦身；超过更高水位 → 直接丢弃
-///
-/// 水位定得高是刻意的：**每次压缩都会改变请求前缀，端点侧的 KV 缓存整段作废**。
-/// 压缩发生得越少，长会话的命中率越高 —— 详情见 docs/ai-spec.md §11 规则 23。
-const ELIDE_RATIO: f64 = 0.85;
-const DROP_RATIO: f64 = 0.95;
-/// 距上次压缩之后至少要再长「预算 × 该比例」才允许第二次动历史（滞回）。
-///
-/// 没有这道闸，每轮都会有一两条旧消息跨过保留尾部被瘦身 → 前缀每轮都变、
-/// 没有这道闸，每轮都会有一两条旧消息跨过保留尾部被瘦身 → 前缀每轮都变、
-const COMPACT_MIN_GROWTH: f64 = 0.15;
-/// 压缩时始终保留最近的消息条数。*下限**，见 `compact_keep_tail`。
-const COMPACT_KEEP_TAIL: usize = 8;
-/// 尾部保留。**token 预算** 占上下文预算的比例（2026-11-15）。
-///
-/// 固定条数的问题：它不认识「一条消息有多大」—。保留 8 条可能只。200 token，也可能。
-/// tool_result 内容超过该字符数才算「值得瘦身的大块」
-/// tool_result 内容超过该字符数才算「值得瘦身的大块」
-/// 改成按预算从新到旧累加：越靠后的消息越可能正在用，先保它们；体量到顶就停手。
-/// **下限仍是 `COMPACT_KEEP_TAIL` 。*（短消息场景与旧行为逐字节一致），上限也只有。
-/// 。这个改动只会让尾。*变短**，不会变长。
-const COMPACT_TAIL_TOKENS_RATIO: f64 = 0.25;
-/// tool_result 内容超过该字符数才算「值得瘦身的大块」
-const COMPACT_KEEP_MIN: usize = 2;
-/// tool_result 内容超过该字符数才算「值得瘦身的大块」
-const ELIDE_TOOL_RESULT_CHARS: usize = 2_000;
-
-// ── append-only 全量（P6 全量形态，2026-10-24）────────────────────────
-//
-// 目标（`docs/todo.md` §待办 3-6 补 P6）：0.95 水位上**不删消息** —— 先把**全部**可瘦块
-// （含尾部）换成指针，折算后仍可能撞预算才回落到今天的 `Drop`。价值 = 「不丢消息」：
-// 被瘦的块可重跑取回，且同时写进结论索引（`conclusions::extract_from_elided`）；
-// 而 `Drop` 丢掉的消息只剩摘要。代价 = 尾部也被动 ⇒ 当前任务正用的工具结果要重读一次。
-//
-// **默认关**（`LUNAC_COMPACT_APPEND_ONLY`）：它改变 0.95 水位的行为，而生产 128k 下
-// 「Drop 真实触发频率」**至今没有实测数据**（todo 里记的前置动作）。关着时本档不可达 ⇒
-// 行为与改造前逐字节一致。
-
-/// 开关：`1/true/on/yes`（口径同 `LUNAC_DUMP_API` / `LUNAC_LOCAL_DECIDE`）。进程内只读一次。
-const APPEND_ONLY_ENV: &str = "LUNAC_COMPACT_APPEND_ONLY";
-
-/// 折算用的**保守**比例：**4 字符 ≈ 1 token**。
-///
-/// 刻意取大（= 少算省下的 token）：估少了只会**更早**回落到 `Drop`（安全）；估多了才会
-/// 「以为够、结果下一请求撞 400」。中文实际约 1 字符/token，这里留了 4 倍余量。
-const APPEND_ONLY_CHARS_PER_TOKEN: usize = 4;
-
-fn compact_append_only_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| log::is_truthy(&std::env::var(APPEND_ONLY_ENV).unwrap_or_default()))
-}
-
-/// append-only 的**回落判据**：保守折算后仍会顶到预算 ⇒ 必须丢整条（否则下一请求直接 400）。
-///
-/// `measured_tokens == 0`（体积未知）⇒ 同样回落：宁可少省一次，也不拿 400 赌。
-fn append_only_must_drop(measured_tokens: u64, elided_chars: usize) -> bool {
-    if measured_tokens == 0 {
-        return true;
-    }
-    let freed = (elided_chars / APPEND_ONLY_CHARS_PER_TOKEN) as u64;
-    measured_tokens.saturating_sub(freed) >= max_context_tokens()
-}
-
-// ── 语义分层压缩（S0「压缩语义化」，2026-10-14）────────────────────
-//
-// 现有压缩是**体积驱动**的（水位 / 尾部条数），不看「这段内容是什么」。本轮把它升级为
-// **语义分层**：给每条消息判一个层（`classify_message_layer`，**确定性纯函数**、不调模型、
-// 不动固定前缀），压缩时按层决策「丢谁」。原始口径见
-// `docs/archive/agent-feature-backlog.md:1278`：「工作记忆保细节 / 情景记忆压成结论 / 语义记忆入长期」。
-//
-// 六层（L1–L6）：
-//   · L1 用户诉求 / 任务目标            —— 保原文（历史 head 那条用户文本永不丢；中段用户文本
-//                                          由摘要 / 结论索引保原文兜住）
-//   · L2 已达成的结论与决策              —— 结构化摘要 + 入结论索引
-//   · L3 未决问题 / 待办                 —— 摘要 + 任务快照钉回（`TodoWrite` 快照）
-//   · L4 失败证据（`is_error` 的失败尝试）—— 永不因体积丢弃（保留 or 进摘要 / 索引）
-//   · L5 可重取的原始材料                —— 只留指针（可 elide；重跑即得）
-//   · L6 纯过程性噪声                    —— 优先丢弃
-//
-// ⚠️ 判层必须是**确定性纯函数**：禁止让模型判层 —— 那会新增一次调用 + 动固定前缀
-//    （见 `forbidden.md` §禁用 45）。
-//
-// `LAYER_DROP_ORDER` = 丢层优先序（靠前的先丢）。**L1 / L4 不在表里** ⇒ 它们不可被丢：
-//   · L1 = `head` 那条用户文本（丢弃逻辑始终保留它）+ 中段用户文本（进摘要 / 索引）；
-//   · L4 = 失败证据，`Drop` 档把边界钉在它之前（保留在 history），`Force` 档若被丢则必进
-//     摘要 / 索引（`conclusions::extract_from_dropped` 有专门的 `status=failed` 条目）。
-const LAYER_DROP_ORDER: [Layer; 4] = [Layer::L6, Layer::L5, Layer::L3, Layer::L2];
-
-/// 端点侧前缀缓存的**命中折扣**：命中价 = miss 价 ÷ N（当前供应商 DeepSeek 的公开价差是 1/50）。
-///
-/// **只当相对权重用**（这里不做任何金额计算）：本仓「价格不写进代码」那条纪律针对的是
-/// 成本面板要展示的单价（`config\pricing.json`，A12）；这个常数只决定闸门的松紧，
-/// 配大了只是更保守、不会算出错的金额。
-const CACHE_HIT_DISCOUNT: u64 = 50;
-/// 瘦身一次至少要能在**后续这么多次请求**里回本才动手（保守下界）。
-///
-/// 为什么是 50：一次提问常常就有 10–17 次请求，而瘦身省下的体积是**永久**的
-/// （被瘦身的那条消息此后一直是短文本，跟着会话活下去）⇒ 受益面远不止本轮的剩余轮数。
-/// 取与折扣同量级是最保守的写法，于是判据收敛成一句好记的话：**省下的要多于废掉的**。
-/// 详见 `worthwhile_elisions()` 的推导与 `docs/ai-spec.md` §11 规则 23。
-const ELIDE_PAYBACK_REQUESTS: u64 = 50;
-/// 估算字符→token 的经验系数（不引 tokenizer；同 Hermes 的估算口径）
-const CHARS_PER_TOKEN: f64 = 4.0;
-/// 单条用户输入上限（防一次粘贴把整个窗口顶爆）
-const MAX_USER_CHARS: usize = 100_000;
-/// 历史被丢弃后插在开头的提示（保证历史以 user 文本消息开头）
-const TRIMMED_MARKER: &str =
-    "[earlier conversation was trimmed to fit the model context window]";
-/// 任务快照的固定表头（backlog §8.3）。英文的原因同 `TRIMMED_MARKER`：这些是**给模型看的
-/// 元信息**，不是给用户看的 UI 文案，所以不进 i18n。
-const TASK_SNAPSHOT_HEADER: &str =
-    "[current task list — pinned so it survives context compaction; keep working on these]";
-
-// ── 摘要式压缩（backlog §8.2）───────────────────────────────────────
-//
-// 与上面「机械压缩」（瘦身 / 丢弃）的关系：机械压缩**不额外调模型**，是默认且唯一
-// 无条件执行的那条路。摘要压缩是它的**可选补强** —— 当丢弃档真的把一大段历史扔了，
-// 与其只留一句 `TRIMMED_MARKER`，不如花**一次** API 调用把它压成摘要留下来。
-//
-// 三条硬约束（backlog §8.2 的「Lunac 硬约束」，不得放宽）：
-//   ① 真实花钱与耗时 ⇒ 只在**丢弃档 / 400 兜底档**触发（0.85 的瘦身档不碰），
-//      且被丢的内容少于 `SUMMARY_MIN_INPUT_CHARS` 时**直接跳过**（不值得为一点点内容付费）；
-//   。改写前缀 。缓存整段作废 。触发频次要尽量低。「宁可压得晚也不要压得勤」：
-//      它只挂在本来就必然会 drain 的那两档上，**不额外制造压缩时机**；
-//   ③ 不引 session 分裂（摘要请求与主对话用**同一个** `session_id`，见 `session_id()`）。
-//
-/// 开关：`0` / `false` / `off` / `no` 关闭。**默认开**（只在丢弃档触发，本身已很稀有）。
-const SUMMARY_COMPACT_ENV: &str = "LUNAC_SUMMARY_COMPACT";
-/// 送进摘要模型的原文上限（字符）。超出时**从最近的往老的取** —— 被丢区间里越靠近现在越相关。
-/// 单轮成本上限就靠它兜：约 24k 字符 ≈ 6k token 输入。
-const SUMMARY_MAX_INPUT_CHARS: usize = 24_000;
-/// 低于这个体量不值得为它花一次调用
-const SUMMARY_MIN_INPUT_CHARS: usize = 4_000;
-/// 摘要输出上限。**压得短是刻意的**：摘要是要长期留在上下文里的，比原文更贵。
-const SUMMARY_MAX_OUTPUT_TOKENS: u32 = 1024;
-/// 摘要请求的**单次**超时（秒）。
-///
-/// 必须单独设：共享的 `cfg.client` 超时是 `REQUEST_TIMEOUT_SECS`(1800s)，那是给流式主请求的。
-/// 摘要是「锦上添花」，它卡住不能让用户等半小时 —— 每请求覆盖成 60s，超时就降级走机械压缩。
-const SUMMARY_TIMEOUT_SECS: u64 = 60;
-/// 摘要结果的固定表头（英文原因同 `TRIMMED_MARKER`）
-const SUMMARY_HEADER: &str =
-    "[summary of earlier conversation — replaces a trimmed region of this session]";
-/// 摘要提示词。形态取自 Hermes 的 `context_compressor.py`（`## Historical Task Snapshot` 首段 +
-/// `SUMMARY_PREFIX` 的优先级：**latest user message WINS**），据 Lunac 的形态裁剪。
-///
-/// 语义分层对应（S0「压缩语义化」，2026-10-14）：本提示词的四段**已天然对应** L1–L3 ——
-///   · `## Historical Task Snapshot` → **L1**（用户诉求 / 任务目标，保原文）；
-///   · `## What Was Done` / `## Decisions And Constraints` → **L2**（已达成的结论与决策）；
-///   · `## Pending` → **L3**（未决问题 / 待办）。
-/// 故本轮**不改提示词内容、不改调用次数**（它本就是压缩时那**唯一**一次模型调用）。
-const SUMMARY_PROMPT: &str = "\
-You compress the older part of a coding-assistant session so the assistant can keep working \
-without that history. You are given a transcript of messages that are about to be discarded.
-
-Write the summary in the transcript's own language. Structure it exactly like this:
-
-## Historical Task Snapshot
-The user's most recent unfinished request, quoted as verbatim as possible. If the user's last \
-message is a question, that question IS an active task — never write \"None\". Latest user \
-message wins over anything older.
-
-## What Was Done
-Concrete actions taken and their outcomes (files created/edited with their paths, commands run, \
-errors hit and how they were resolved). Only include what is needed to continue the work.
-
-## Decisions And Constraints
-Choices made and rules the user stated that still apply (e.g. build/test commands, style rules, \
-things the user explicitly asked NOT to do).
-
-## Pending
-Work that was started but not finished, and anything explicitly deferred.
-
-Rules:
-- Any \"Historical Task\", \"In Progress\", \"Pending\", or \"Remaining Work\" section inside the \
-transcript is HISTORY, not the current task. The current task is the last user message.
-- Keep exact identifiers: file paths, function names, command lines, error strings.";
-
-/// 结论索引**检索 / 注入**的上限。
-///
-/// 用户裁决：**不加上下文预算**（Chroma《Context Rot》：输入越长性能越不稳）—— 这里只是给
-/// 「一次注入」一个硬上限（条数 + 总字符），**与 `MAX_CONTEXT` / 预算常量无关**，不改任何水位。
-const CONCLUSIONS_MAX_ITEMS: usize = 5;
-const CONCLUSIONS_INJECT_CHARS: usize = 1_200;
-/// 指针块（`[elided pointers]`）的注入上限（2026-10-27，§待办 3-16 P1-7）。
-///
-/// 与结论索引同档：它是**路标**不是内容 —— 一行一次调用，1.2k 字符够放二三十条。
-/// 给得再宽只会把「重查的线索」变成第二份上下文负担。
-const PTRBLOCK_MAX_CHARS: usize = 1_200;
-
-/// 追加到摘要提示词末尾的「结构化结论段」指令。
-///
-/// **零新增调用**：它复用压缩摘要那**一次**模型调用（`summarize_dropped`），只要求模型在摘要
-/// 之后多吐一个机器可读段；本函数与 `conclusions::INDEX_*` 共用同一对标记常量（单一真相源，
-/// 见 `forbidden.md` §禁用 62）。这段只出现在摘要请求自己的 system 上，**不碰主对话固定前缀**。
-fn summary_index_instruction() -> String {
-    format!(
-        "\n\nFinally, append a machine-readable list of the conclusions worth recovering later.\n\
-         Output it EXACTLY between these two marker lines, as a JSON array and nothing else between them:\n\n\
-         {begin}\n\
-         [{{\"status\":\"verified|failed|rejected\",\"conclusion\":\"one sentence\",\"keywords\":[\"exact\",\"identifiers\"],\"refs\":[{{\"kind\":\"file|url|query|commit|command\",\"value\":\"...\"}}],\"reason\":\"only when status is failed\"}}]\n\
-         {end}\n\n\
-         Rules for this block:\n\
-         - Prefer exact identifiers in keywords: file paths, function names, URLs, error codes, commands.\n\
-         - Add a ref for anything that can be re-opened or re-run.\n\
-         - Record every FAILED attempt with status \"failed\" and a short reason. Never omit a failure \
-         -- it is what tells the assistant what NOT to repeat.\n\
-         - Use \"rejected\" for a conclusion later evidence disproved; keep it, do not drop it.\n\
-         - If nothing qualifies, output an empty array [].\n\
-         - Do not wrap the block in code fences.",
-        begin = conclusions::INDEX_BEGIN,
-        end = conclusions::INDEX_END,
-    )
-}
 
 fn max_context_tokens() -> u64 {
     std::env::var(MAX_CONTEXT_ENV)
@@ -1210,74 +1144,6 @@ fn todo_has_unfinished(history: &[Value]) -> bool {
     }
 }
 
-/// 判断 400 是否由「上下文超限」引起 —— 只有这类才值得压缩后重试
-///
-/// 2026-11-14：长任务偏离目标的根因之一就是 `Compact::Force` 把中段用户修正一起丢。
-/// （`temp\logs\agent-2026-11-10.log` 一次丢 101。84 条），模型随后不知道「先做完资产
-/// 判断 400 是否由「上下文超限」引起 —— 只有这类才值得压缩后重试
-const USER_CONTRACT_HEADER: &str = "[Lunac harness] 用户在本会话里明确提出过的要求（原文摘录，\
-按时间顺序）。回答与动手之前先对照这一段；不要因为中段对话被压缩就偏离它。";
-
-/// 收集一批消息里**用户亲口提的要求**：`role=user` 。text 块。
-///
-/// 排除：工具回灌（`tool_result`）、压缩占位、以。harness 自己注入的块。
-/// 判断 400 是否由「上下文超限」引起 —— 只有这类才值得压缩后重试
-fn user_contract_lines(history: &[Value]) -> Vec<String> {
-    fn push_line(out: &mut Vec<String>, line: &str) {
-        let line = line.trim();
-        if line.is_empty() || line == TRIMMED_MARKER || line.starts_with("[Lunac harness]") {
-            return;
-        }
-        if !out.iter().any(|x| x == line) {
-            out.push(line.to_string());
-        }
-    }
-    let mut out: Vec<String> = Vec::new();
-    for msg in history {
-        if msg.get("role").and_then(Value::as_str) != Some("user") || is_tool_result_msg(msg) {
-            continue;
-        }
-        match msg.get("content") {
-            Some(Value::String(text)) => push_line(&mut out, text),
-            Some(Value::Array(blocks)) => {
-                for block in blocks {
-                    if block.get("type").and_then(Value::as_str) != Some("text") {
-                        continue;
-                    }
-                    if let Some(text) = block.get("text").and_then(Value::as_str) {
-                        push_line(&mut out, text);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
-/// 把用户要求渲染成可钉回历史的纯文本；没有要求 / 全部超长 。`None`。
-///
-/// 判断 400 是否由「上下文超限」引起 —— 只有这类才值得压缩后重试
-fn user_contract_snapshot(history: &[Value]) -> Option<String> {
-    let mut out = String::from(USER_CONTRACT_HEADER);
-    let mut total = 0usize;
-    for line in user_contract_lines(history) {
-        let one = line.replace('\n', " ");
-        let clipped: String = one.chars().take(400).collect();
-        let cost = clipped.chars().count();
-        if total + cost > 6000 {
-            break;
-        }
-        total += cost;
-        out.push_str("\n- ");
-        out.push_str(&clipped);
-    }
-    if total == 0 {
-        None
-    } else {
-        Some(out)
-    }
-}
 
 /// 本轮契约锚点。026-11-15，用户报障「多次纠正后仍回不到目标」）。
 ///
@@ -1319,21 +1185,6 @@ Stop and say so before touching anything outside it.",
     Some(out)
 }
 
-/// 判断 400 是否由「上下文超限」引起 —— 只有这类才值得压缩后重试
-fn is_user_contract_msg(msg: &Value) -> bool {
-    msg.get("content")
-        .and_then(Value::as_array)
-        .map(|blocks| {
-            blocks.iter().any(|block| {
-                block
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(|text| text.starts_with(USER_CONTRACT_HEADER))
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or(false)
-}
 
 /// 判断 400 是否由「上下文超限」引起 —— 只有这类才值得压缩后重试
 fn context_related_error(detail: &str) -> bool {
@@ -1341,957 +1192,6 @@ fn context_related_error(detail: &str) -> bool {
     d.contains("context") || d.contains("too long") || d.contains("input length")
 }
 
-/// 压缩强度。三档对应三个调用场景，区别只在「允不允许丢整条消息」。
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Compact {
-    /// 只瘦身：把旧的大块 `tool_result` 换成占位串。挤不出来就原样返回 ——
-    /// 宁可等到达丢弃水位，也不在这个水位上改历史结构（那等于白丢一次缓存）。
-    /// **走成本模型**（`worthwhile_elisions`）：因为此时缓存多半是热的，动一下要付代价。
-    Elide,
-    /// **冷缓存档**（2026-10-01 新增）：「每轮微清理」走这条。
-    ///
-    /// 与 `Elide` 的唯一区别：**不**走成本模型、**不**受水位与滞回约束。
-    /// 前提由调用方保证 —— 只有「距上次请求已超过缓存 TTL」才允许用它，
-    /// 那时端点侧那份缓存本来就过期了，Δ 的代价是 0，判据恒成立，算了也白算。
-    ElideCold,
-    /// 水位到顶：先瘦身；确实挤不出来（体积在对话本身）才整条丢弃。
-    Drop,
-    /// **append-only 全量**（2026-10-24，P6 全量形态；**默认关**，见 [`compact_append_only_enabled`]）。
-    ///
-    /// 0.95 水位上**不删消息**：先把**全部**可重现大块（连尾部一起，只留最近 2 条）换成指针，
-    /// 再按 [`append_only_must_drop`] 折算 —— 折算后仍可能撞预算才回落到今天的 `Drop`。
-    /// 与 `Force` 的区别：`Force` 是「已经撞了 400，必须压下去」，本档是「尽量不丢」。
-    AppendOnly,
-    /// 400 兜底：直接丢弃 —— 已被端点判超限，没时间再试一轮。
-    Force,
-}
-
-/// 压缩结果：改了前缀的条数（瘦身）与丢掉的条数。
-/// 调用方据此决定**是否推进滞回时钟** —— 「扫了一圈但决定不动」不算压缩过。
-struct CompactOutcome {
-    elided: usize,
-    dropped: usize,
-    /// 被丢掉的那些消息本身（摘要压缩要用，backlog §8.2）。
-    /// 一并带出来而不是在 `compact_history` 里调模型，是为了让这个函数**保持纯的** ——
-    /// 它现在被 8 处测试直接调用，卷进网络请求后就没法单测了。
-    dropped_msgs: Vec<Value>,
-    /// 被**瘦身**（elide）的可重现工具调用（合成 tool_use 消息：工具名 + 入参）。
-    ///
-    /// 带出来供结论索引写「查过哪里」的指针条目（见 `conclusions::extract_from_elided`）——
-    /// 本函数同样**不写盘、不调模型**，保持纯的。
-    elided_msgs: Vec<Value>,
-    /// 压缩过程中**插回**历史的合成消息条数（`TRIMMED_MARKER` / 任务快照）。
-    ///
-    /// 调用方必须拿它修正回滚锚点 `base`。**这是一个 2026-09-18 一并修掉的既有 off-by-one**：
-    /// `base` 是「本轮第一条消息的下标」，而 `finish_error` 用 `history.truncate(base)` 回滚。
-    /// 压缩把 `head..cut` 抽走（base 要减 dropped），但插回来的合成消息位于**下标 0/1**，
-    /// 也在 base 之前 ⇒ base 必须**加**回来。原实现只做了减法，于是「丢弃 + 钉任务快照」
-    /// 那一轮一旦出错，回滚会**多切掉一条真实历史**（§8.2 又加了摘要插入，会多切两条）。
-    pinned: usize,
-    /// 这次压缩一。*省下多少字符**（瘦身的原文字数 + 被丢消息的正文）。
-    ///
-    /// 只用于压缩后。`last_input` 估一个下界（。`compaction_estimate`）：没有它就只能
-    /// 。0，。0 会被 `should_budget_compact` 当成「不宽敞」，导致刚压完又压一次。
-    freed_chars: usize,
-}
-
-/// 瘦身档的成本模型算出来的一个方案（`picked` 为空 = 判定「不值得压」）。
-///
-/// `sigma` / `delta` / `net` 是**判据本身用的那几个数**，一并带出来只为日志 ——
-/// 事后复盘时不必再猜「当时为什么压了 / 为什么没压」。
-#[derive(Clone, PartialEq, Eq, Debug)]
-struct ElidePlan {
-    picked: Vec<(usize, usize, usize)>,
-    /// 省下的字符数（永久省）
-    sigma: usize,
-    /// 被作废的后缀字符数（改完要全价重发一次的那部分）
-    delta: usize,
-    /// `σ × ELIDE_PAYBACK_REQUESTS − Δ × CACHE_HIT_DISCOUNT`（> 0 才值得动手）
-    net: i128,
-}
-
-/// 瘦身档的**成本模型**（A15，2026-09-21）：从候选里挑出「值得动」的那一段。
-///
-/// 收益与代价都用**字符数**（两侧同系数，所以不必换算成 token）：
-///   σ = 省下的字符 —— 这条消息此后每次请求都少发这些，而且**永久**（会话继续活着）
-///   Δ = 被作废的后缀字符 —— `history[k..]` 瘦身之后再剩下的部分：改过之后它与端点侧
-///       已落盘的缓存对不上，要**全价（miss）重发一次**，命中价是它的 1/50
-/// 判据（两个常数的出处见各自注释）：
-///   `σ × ELIDE_PAYBACK_REQUESTS > Δ × CACHE_HIT_DISCOUNT`
-/// 白话：**省下的体积要真的多于被作废的体积**，否则就是「省小废大」。
-///
-/// 为什么只需要枚举一个下标 k：给定「最靠前被瘦身的那个块」k，**把 k 之后的候选全瘦掉
-/// 永远不比只瘦一部分差** —— σ 变大、Δ 变小，两头都改善。所以自由度只有一个：k 定在哪。
-/// 这里在候选下标上枚举（后缀和 O(1) 取值），取净收益最大的那个。
-///
-/// 注意这条判据管的是「**要不要**压」；`Drop` / `Force` 两档是防 400 的安全刚需，
-/// 照旧**无条件**压，不走这里（见 `compact_history()` 的调用点）。
-fn worthwhile_elisions(history: &[Value], candidates: &[(usize, usize, usize)]) -> ElidePlan {
-    let empty = ElidePlan { picked: Vec::new(), sigma: 0, delta: 0, net: 0 };
-    if candidates.is_empty() {
-        return empty;
-    }
-    let n = history.len();
-    // 逐条消息的 JSON 字符数：Δ 要算「k 之后剩下的全部」，不只是候选块本身
-    let msg_chars: Vec<usize> = history
-        .iter()
-        .map(|m| serde_json::to_string(m).unwrap_or_default().chars().count())
-        .collect();
-    let mut suffix_msg = vec![0usize; n + 1];
-    for i in (0..n).rev() {
-        suffix_msg[i] = suffix_msg[i + 1].saturating_add(msg_chars[i]);
-    }
-    // 候选块先按消息聚合，再做后缀和（同一条消息里可能不止一个可瘦的块）
-    let mut cand_at = vec![0usize; n + 1];
-    for (mi, _, chars) in candidates {
-        if *mi < n {
-            cand_at[*mi] = cand_at[*mi].saturating_add(*chars);
-        }
-    }
-    let mut suffix_cand = vec![0usize; n + 1];
-    for i in (0..n).rev() {
-        suffix_cand[i] = suffix_cand[i + 1].saturating_add(cand_at[i]);
-    }
-
-    let mut best: Option<(usize, usize, usize, i128)> = None; // (k, σ, Δ, net)
-    for &(mi, _, _) in candidates {
-        if best.map(|(k, _, _, _)| k) == Some(mi) {
-            continue;
-        }
-        let sigma = suffix_cand[mi];
-        let delta = suffix_msg[mi].saturating_sub(sigma);
-        let net = sigma as i128 * ELIDE_PAYBACK_REQUESTS as i128
-            - delta as i128 * CACHE_HIT_DISCOUNT as i128;
-        if best.map(|(_, _, _, b)| net > b).unwrap_or(true) {
-            best = Some((mi, sigma, delta, net));
-        }
-    }
-    match best {
-        Some((k, sigma, delta, net)) if net > 0 => ElidePlan {
-            picked: candidates
-                .iter()
-                .cloned()
-                .filter(|(mi, _, _)| *mi >= k)
-                .collect(),
-            sigma,
-            delta,
-            net,
-        },
-        Some((_, sigma, delta, net)) => ElidePlan { picked: Vec::new(), sigma, delta, net },
-        None => empty,
-    }
-}
-
-/// 消息的语义分层（S0「压缩语义化」，2026-10-14）。判层是**确定性纯函数**，不调模型、不动前缀。
-///
-/// 层的含义见 `LAYER_DROP_ORDER` 上方的注释；这里的判据（自上而下，命中即返回）：
-///   · `is_error` 的 `tool_result` → L4（失败证据，永不因体积丢）；
-///   · 可重取工具（`elidable_tool`）的结果 → L5（重跑即得，只留指针）；
-///   · 其余 `tool_result`（`Agent` / `mcp__*` 等不可重取批量结果）→ L6；
-///   · 含 `TodoWrite` 的 assistant → L3（未决待办）；
-///   · 含其它 `tool_use` 的 assistant → L2（工作结论 / 决策）；
-///   · 用户非合成文本 → L1（诉求 / 任务目标，保原文）；
-///   · 其余（assistant 纯文本 / 合成消息 / 无法归类 / 空消息）→ L6（纯过程性噪声）。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Layer {
-    L1,
-    L2,
-    L3,
-    L4,
-    L5,
-    L6,
-}
-
-/// 判一条消息属于哪一层。
-///
-/// `tool_name` = 该消息相关工具的真实名字（`tool_result` 由 `tool_use_id` 反查；assistant 的
-/// `tool_use` 就是它自己；认不出给 `None`）。**纯函数**：同一输入恒同一输出，可单测钉住。
-fn classify_message_layer(msg: &Value, tool_name: Option<&str>) -> Layer {
-    let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
-    let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
-        // 没有块结构：用户消息按诉求（L1）兜底，其余按噪声（L6）。
-        return if role == "user" { Layer::L1 } else { Layer::L6 };
-    };
-    // ① tool_result 主导：失败证据 > 可重取材料 > 不可重取批量结果。
-    let mut has_result = false;
-    for b in blocks {
-        if b.get("type").and_then(Value::as_str) != Some("tool_result") {
-            continue;
-        }
-        has_result = true;
-        if b.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
-            return Layer::L4;
-        }
-    }
-    if has_result {
-        return if elidable_tool(tool_name) { Layer::L5 } else { Layer::L6 };
-    }
-    // ② assistant 的工具调用：TodoWrite = 未决待办（L3）、TaskPhase = 阶段结论（L3），
-    //    其余 = 工作结论 / 决策（L2）。
-    let mut has_tool_use = false;
-    for b in blocks {
-        if b.get("type").and_then(Value::as_str) != Some("tool_use") {
-            continue;
-        }
-        has_tool_use = true;
-        // TodoWrite = 未决待办；TaskPhase = 阶段标题 / 小总结（长跑里最容易被压缩掉的
-        // 「当前做到哪、上一步结论是什么」）。两者都按 L3 保住。
-        if matches!(
-            b.get("name").and_then(Value::as_str),
-            Some("TodoWrite") | Some("TaskPhase")
-        ) {
-            return Layer::L3;
-        }
-    }
-    if has_tool_use {
-        return Layer::L2;
-    }
-    // ③ 用户非合成文本 = 诉求 / 任务目标（保原文）。合成消息（以 `[` / `#` 开头的上下文块 /
-    //    摘要头 / 任务快照 / 结论注入块）不算「用户的话」。
-    if role == "user" {
-        for b in blocks {
-            if b.get("type").and_then(Value::as_str) != Some("text") {
-                continue;
-            }
-            let t = b.get("text").and_then(Value::as_str).unwrap_or("").trim();
-            if !t.is_empty() && !t.starts_with('[') && !t.starts_with('#') {
-                return Layer::L1;
-            }
-        }
-    }
-    // ④ 其余（assistant 纯文本 / 合成消息 / 无法归类）→ L6（纯过程性噪声）。
-    Layer::L6
-}
-
-/// 解析一条消息的工具名后判层：`tool_result` 的 `tool_use_id` 到工具名的映射由调用方传入
-/// （`compact_history` 已经建好一份，复用即可，不另扫一遍）。
-fn message_layer(msg: &Value, tool_names: &std::collections::HashMap<String, String>) -> Layer {
-    let tool_name = msg
-        .get("content")
-        .and_then(Value::as_array)
-        .and_then(|blocks| {
-            blocks.iter().find_map(|b| {
-                if b.get("type").and_then(Value::as_str) == Some("tool_result") {
-                    b.get("tool_use_id").and_then(Value::as_str)
-                } else {
-                    None
-                }
-            })
-        })
-        .and_then(|id| tool_names.get(id))
-        .map(String::as_str);
-    classify_message_layer(msg, tool_name)
-}
-
-/// 层感知的丢弃边界：返回收缩后的 `cut`，使得被丢区间 `[head, cut)` **不含**保留层
-/// （不在 `LAYER_DROP_ORDER` 里的 L1 / L4）。
-///
-/// 三条纪律（对应用户裁决的 Drop 硬约束）：
-///   · **保连续**：只收缩边界（`cut` 左移），被丢的仍是**连续一段** `[head, cut)` —— 不做
-///     非连续抽取（约束②：不把 drain 打散成不连续区间）；
-///   · **保配对**：保留侧不能以 `tool_result` 开头 —— 若 `cut` 落在 `tool_result` 上，回退到它
-///     配对的 `tool_use`（`tool_use` 恒紧邻其 `tool_result` 之前）一起保留（约束①）；
-///   · **保 L1/L4**：命中保留层即把边界钉在它之前，于是该层消息与其后的内容全部保留（约束③）。
-///
-/// 找不到保留层 ⇒ 原样返回 `natural_cut`（等于不改边界）。
-fn layer_aware_drop_cut(
-    history: &[Value],
-    tool_names: &std::collections::HashMap<String, String>,
-    head: usize,
-    natural_cut: usize,
-) -> usize {
-    let mut cut = natural_cut;
-    for i in head..natural_cut {
-        if !LAYER_DROP_ORDER.contains(&message_layer(&history[i], tool_names)) {
-            cut = i;
-            break;
-        }
-    }
-    if cut == natural_cut {
-        return cut;
-    }
-    // 保配对：保留侧不能以 tool_result 开头 ⇒ 连同其 tool_use 一起保留。
-    while cut > head && is_tool_result_msg(&history[cut]) {
-        cut -= 1;
-    }
-    // 兜底：万一仍以 tool_result 开头（理论上不会），让到下一个安全边界。
-    while cut < natural_cut && is_tool_result_msg(&history[cut]) {
-        cut += 1;
-    }
-    cut
-}
-
-// ── Drop 档确定性护栏（P6 小补丁，2026-10-24）────────────────────────────
-//
-// `Drop`（0.95 水位）是「不压就可能撞 400」的安全刚需，**不能**像 `Elide` 那样「命中护栏就
-// 一条都不压」（压缩收益归零 ⇒ 照样撞上限）。这里做的是**让路式**护栏：
-//   · 受保护 = `curation::protected_reason` 命中（具名事实行 / 口令行 / 叙述型约束）；
-//   · 先把丢弃边界收缩。*第一。*受保护消息之。—。连续段约束下「跳过一条消息」的唯一
-//     形态就是把右边界钉在它之前（`[head, cut)` 仍是一段连续区间，见 `layer_aware_drop_cut`
-//     的约束②；非连续抽取属于「append-only 全量」那一档，不在本例）；
-//   · **只有受保护消息就在 `head`**（前面没有任何可丢的纯噪声，收缩等于不丢）时才让路，
-//     记一行「护栏被迫让路」并按今天的口径丢干净 —— 丢零条只会白废前缀缓存。
-// 最坏情况与不接线逐字节一致；真正的兜底仍是无条件 `Compact::Force`（预算 / 400），
-// 它不经过本函数，被丢的事实照样进摘要 / 结论索引（`restore_after_compaction`）。
-
-/// 一条消息的**正文**（`text` 块与 `tool_result` 的 `content`）。
-/// 只看正文、不看 JSON 键名 —— 理由同 [`recent_tail_text`]（键名里的字符会假命中）。
-fn message_text(msg: &Value) -> String {
-    let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
-        return msg
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-    };
-    let mut out = String::new();
-    for b in blocks {
-        for key in ["text", "content"] {
-            if let Some(s) = b.get(key).and_then(Value::as_str) {
-                out.push_str(s);
-                out.push('\n');
-            }
-        }
-    }
-    out
-}
-
-/// Drop 档护栏：把丢弃边界收缩到第一条受保护消息之前。返回新的 `cut`。
-///
-/// 受保护消息就在 `head`（前面没有任何可丢的纯噪声）⇒ **原样返回** `natural_cut`，
-/// 行为与不接线时逐字节一致。
-fn guarded_drop_cut(history: &[Value], head: usize, natural_cut: usize) -> usize {
-    let end = natural_cut.min(history.len());
-    let mut wall: Option<(usize, &'static str)> = None;
-    let mut protected = 0usize;
-    for i in head..end {
-        if let Some(reason) = curation::protected_reason(&message_text(&history[i])) {
-            protected += 1;
-            if wall.is_none() {
-                wall = Some((i, reason));
-            }
-        }
-    }
-    let Some((mut wall_at, reason)) = wall else {
-        return natural_cut;
-    };
-    // 保配对：边界不能停在 `tool_result` 上（它必须紧跟对应的 `tool_use`）—— 与
-    // `layer_aware_drop_cut` 同一条纪律，宁可多留一条 `tool_use`。
-    while wall_at > head && is_tool_result_msg(&history[wall_at]) {
-        wall_at -= 1;
-    }
-    if wall_at <= head {
-        // 收缩后一条也丢不掉 ⇒ 让路：Drop 的本职是清出空间，丢零条只会白废前缀缓存。
-        log::info(format!(
-            "Drop 档护栏被迫让路：受保护 {protected} 条（{reason}）就在可丢区间开头，\
-             仍按原边界丢 {} 条",
-            end.saturating_sub(head)
-        ));
-        return natural_cut;
-    }
-    log::info(format!(
-        "Drop 档护栏：保护 {protected} 条（{reason}），丢弃边界 {natural_cut} → {wall_at}\
-         （{} 条 → {} 条）",
-        end.saturating_sub(head),
-        wall_at - head
-    ));
-    wall_at
-}
-
-// ── C 臂：决策驱动瘦身（2026-10-24）────────────────────────────────────
-//
-// 只在 `Compact::Elide` 分支调用（见 `compact_history` 里 `plan` 的构造处）。
-// **不碰 `Drop` / `ElideCold` / `Force`** —— 那三档是「不压就可能撞上限」的安全刚需。
-
-/// **确定性护栏**（2026-10-24，不依赖本地模型）：把「具名事实行 / 口令行」整条从瘦身名单里拿掉。
-///
-/// 理由：真机实测 C 臂在 T5 上 0/3，根因是 4B 把「90 行同质流水里夹一行 `code word: …`」判成
-/// 噪声（带 `Read` 行号前缀时尤其明显）。这类判断**不该交给小模型** —— 命中即保留，
-/// 宁多花 token，不丢事实。护栏先于 C 臂执行（C 臂只看剩下的候选）。
-///
-/// 只作用于 `Compact::Elide`（可选档）与 `Compact::AppendOnly`：`ElideCold` / `Drop` / `Force`
-/// 是「不压就可能撞 400」的安全刚需，**必须**保持无条件瘦身。护栏改变省下的体积 ⇒ 重算
-/// `sigma` / `net`（`net` 只在**有成本模型**的 `Elide` 档有意义，见 [`GuardMode`]）。
-fn guard_elision_plan(plan: ElidePlan, history: &[Value]) -> ElidePlan {
-    guard_elision_plan_impl(plan, history, GuardMode::Elide)
-}
-
-/// 护栏在哪一档生效 —— 两档的**保护范围**不同，不是同一个开关的两种写法：
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum GuardMode {
-    /// `Elide`（0.85 可选档）：事实行 + **最近引用过的文件**都保护。这一档有成本模型，
-    /// 少瘦几条只影响「省多少」，所以宁多保护（文件正在被讨论 ⇒ 别动它的内容）。
-    Elide,
-    /// `AppendOnly`（0.95 全量档）：**只保护事实行**（具名事实 / 口令 / 叙述型约束）。
-    ///
-    /// 为什么不保护「最近引用过的文件」：这一档**不丢消息**、只把可重现的结果换成指针，
-    /// 而尾部瘦身是它唯一的腾空间手段 —— 而尾部块的文件路径必然出现在紧邻的 `tool_use` 里，
-    /// 若照样保护，尾部块永远瘦不掉、append-only 就退化成「一律回落 Drop」，开关等于白开。
-    /// 为什么不保护「最近引用过的文件」：这一档**不丢消息**、只把可重现的结果换成指针，
-    /// 另外这一档**没有成本模型**（`delta` / `net` 恒 0），故不重算 / 不按 `net ≤ 0` 清空。
-    AppendOnly,
-}
-
-/// 护栏的唯一实现。
-fn guard_elision_plan_impl(mut plan: ElidePlan, history: &[Value], mode: GuardMode) -> ElidePlan {
-    if plan.picked.is_empty() {
-        return plan;
-    }
-    let before = plan.picked.len();
-    let recent = recent_tail_text(history);
-    let mut kept = Vec::with_capacity(before);
-    let mut protected = 0usize;
-    let mut reasons: Vec<&'static str> = Vec::new();
-    for (mi, bi, n) in plan.picked.iter().copied() {
-        let reason = curation::protected_reason(&tool_result_text(history, mi, bi)).or_else(|| {
-            if mode != GuardMode::Elide {
-                return None;
-            }
-            let path = candidate_path(history, mi, bi)?;
-            path_referenced_in(&recent, &path).then_some("recently-referenced")
-        });
-        match reason {
-            Some(r) => {
-                protected += 1;
-                if !reasons.contains(&r) {
-                    reasons.push(r);
-                }
-            }
-            None => kept.push((mi, bi, n)),
-        }
-    }
-    if protected == 0 {
-        return plan;
-    }
-    plan.picked = kept;
-    plan.sigma = plan.picked.iter().map(|(_, _, n)| *n).sum();
-    if mode == GuardMode::Elide {
-        plan.net = plan.sigma as i128 * ELIDE_PAYBACK_REQUESTS as i128
-            - plan.delta as i128 * CACHE_HIT_DISCOUNT as i128;
-        if plan.net <= 0 {
-            plan.picked.clear();
-        }
-    }
-    log::info(format!(
-        "确定性护栏：保护 {protected} 条（{}），瘦身名单 {before} → {} 条",
-        reasons.join("/"),
-        plan.picked.len()
-    ));
-    plan
-}
-
-/// 取一条候选背后那次工具调用的入参（`tool_result.tool_use_id` → 前面的 `tool_use`）。
-fn tool_use_input_for<'a>(history: &'a [Value], mi: usize, bi: usize) -> Option<&'a Value> {
-    let id = history
-        .get(mi)?
-        .get("content")?
-        .as_array()?
-        .get(bi)?
-        .get("tool_use_id")?
-        .as_str()?;
-    for m in history[..mi].iter().rev() {
-        let Some(blocks) = m.get("content").and_then(Value::as_array) else {
-            continue;
-        };
-        for b in blocks {
-            if b.get("type").and_then(Value::as_str) == Some("tool_use")
-                && b.get("id").and_then(Value::as_str) == Some(id)
-            {
-                return b.get("input");
-            }
-        }
-    }
-    None
-}
-
-/// 末尾 `COMPACT_KEEP_TAIL` 条消息的**文本**（只取正文与路径，不取 JSON 键名）——
-/// 用来判「这个文件还在被讨论」。⚠️ 不能直接 `to_string(history)`：JSON 键名里就有 `x`、
-/// `text` 等字符，会让单字符路径（测试里的 `"x"`）假命中。
-fn recent_tail_text(history: &[Value]) -> String {
-    let start = history.len().saturating_sub(COMPACT_KEEP_TAIL);
-    let mut out = String::new();
-    for m in &history[start..] {
-        let Some(blocks) = m.get("content").and_then(Value::as_array) else {
-            continue;
-        };
-        for b in blocks {
-            for key in ["text", "content"] {
-                if let Some(s) = b.get(key).and_then(Value::as_str) {
-                    out.push_str(s);
-                    out.push('\n');
-                }
-            }
-            if let Some(p) = b.get("input").and_then(|i| i.get("file_path")).and_then(Value::as_str)
-            {
-                out.push_str(p);
-                out.push('\n');
-            }
-        }
-    }
-    out
-}
-
-/// 候选对应的文件路径（`Read` / `Write` / `Edit` 的 `file_path`）。
-fn candidate_path(history: &[Value], mi: usize, bi: usize) -> Option<String> {
-    let input = tool_use_input_for(history, mi, bi)?;
-    let p = input
-        .get("file_path")
-        .or_else(|| input.get("path"))?
-        .as_str()?;
-    if p.is_empty() {
-        None
-    } else {
-        Some(p.to_string())
-    }
-}
-
-/// 路径（或其文件名）是否出现在最近一轮文本里。**宁多保护**：文件名命中即算引用
-/// （避免「用户说 00-notes.md、记录里是 notes/00-notes.md」这种前缀不一致）。
-fn path_referenced_in(recent: &str, path: &str) -> bool {
-    if path.chars().count() >= 4 && recent.contains(path) {
-        return true;
-    }
-    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    base.chars().count() >= 4 && recent.contains(base)
-}
-
-/// 生产入口：开关关 / 端点未配 / 无可判候选 ⇒ **原样返回**（与不接线逐字节一致）。
-fn curate_elision_plan(plan: ElidePlan, history: &[Value]) -> ElidePlan {
-    if plan.picked.is_empty() || !curation::enabled() {
-        return plan;
-    }
-    let Some(cfg) = decide::LocalHttpConfig::from_env() else {
-        return plan;
-    };
-    let judged = plan.picked.len().min(curation::MAX_ITEMS);
-    let items: Vec<String> = plan.picked[..judged]
-        .iter()
-        .map(|(mi, bi, _)| {
-            curation::sample_item(&tool_result_text(history, *mi, *bi), curation::ITEM_CHARS)
-        })
-        .collect();
-    let cur = curation::curate(&curation::LocalCurator::new(cfg), &items);
-    apply_curation(plan, &cur, judged)
-}
-
-/// 取一条候选的文本（`tool_result` 的 `content` 字符串；取不到 ⇒ 空串）。
-fn tool_result_text(history: &[Value], mi: usize, bi: usize) -> String {
-    history
-        .get(mi)
-        .and_then(|m| m.get("content"))
-        .and_then(Value::as_array)
-        .and_then(|a| a.get(bi))
-        .and_then(|b| b.get("content"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string()
-}
-
-/// **纯函数**：把策展结果落到瘦身计划上（可单测，不碰网络）。
-///
-/// `judged` = 真正送判的候选条数（前 N 条）；其后的候选**不做判定、照旧**。
-///   · `fallback`（故障 / 通道忙）⇒ **原样返回**（体积驱动说了算）；
-///   · 模型说「都可丢」⇒ 名单不变；
-///   · 模型说「部分保留」⇒ 只把那些从名单里拿掉，并**重算** `sigma` / `net`（日志口径不飘）。
-fn apply_curation(mut plan: ElidePlan, cur: &curation::Curation, judged: usize) -> ElidePlan {
-    if cur.fallback || judged == 0 {
-        return plan;
-    }
-    let mut picked = curation::elision_candidates_after_curation(&plan.picked[..judged], cur);
-    picked.extend_from_slice(&plan.picked[judged..]);
-    let before = plan.picked.len();
-    plan.sigma = picked.iter().map(|(_, _, n)| *n).sum();
-    plan.net = plan.sigma as i128 * ELIDE_PAYBACK_REQUESTS as i128
-        - plan.delta as i128 * CACHE_HIT_DISCOUNT as i128;
-    plan.picked = picked;
-    // ⚠️ C 臂改变了「省下的体积」⇒ **必须重跑成本判据**：过滤后若已「省小废大」
-    // （`net <= 0`），就一条都不瘦 —— 否则会出现「日志写着 net 为负、却照样动手」
-    // （2026-10-24 真机：瘦身 5→4 条后 net=-194800 仍压了 4 条）。
-    if plan.net <= 0 {
-        plan.picked.clear();
-    }
-    if plan.picked.len() != before {
-        log::info(format!(
-            "决策策展：瘦身名单 {} → {} 条（模型认为其余仍有用，保留原文）",
-            before,
-            plan.picked.len()
-        ));
-    }
-    plan
-}
-
-/// 一条消息的近似**字符。*（只算模型真读到的部分：文本、`content` 字符串、工具入参）。
-///
-/// 不数 JSON 键名 / 结构符号：那些每个请求都一样，算进来只会让估值随消息条数漂移。
-fn message_chars(msg: &Value) -> usize {
-    if let Some(text) = msg.get("content").and_then(Value::as_str) {
-        return text.chars().count();
-    }
-    let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
-        return 0;
-    };
-    let mut total = 0usize;
-    for block in blocks {
-        for key in ["text", "content"] {
-            if let Some(text) = block.get(key).and_then(Value::as_str) {
-                total += text.chars().count();
-            }
-        }
-        if let Some(input) = block.get("input") {
-            total += input.to_string().chars().count();
-        }
-    }
-    total
-}
-
-/// 压缩时尾部保留多少条。*。token 预算从新到旧。*。026-11-15，替代固定条数）。
-///
-/// 口径。`COMPACT_TAIL_TOKENS_RATIO`：累加到最后一条超出预算就停，但不少于
-/// `COMPACT_KEEP_MIN` 条、不多于 `COMPACT_KEEP_TAIL` 条。短消息（以及全部单测里。
-/// 构造消息）累加不到预算 。结果恒为 `COMPACT_KEEP_TAIL`，与改造前逐字节一致。
-fn compact_keep_tail(history: &[Value]) -> usize {
-    if history.is_empty() {
-        return 0;
-    }
-    let budget = (max_context_tokens() as f64 * COMPACT_TAIL_TOKENS_RATIO) as u64;
-    let mut chars = 0usize;
-    let mut kept = 0usize;
-    for msg in history.iter().rev().take(COMPACT_KEEP_TAIL) {
-        chars += message_chars(msg);
-        kept += 1;
-        let tokens = (chars / APPEND_ONLY_CHARS_PER_TOKEN) as u64;
-        if kept >= COMPACT_KEEP_MIN && tokens >= budget {
-            break;
-        }
-    }
-    kept.max(COMPACT_KEEP_MIN).min(history.len())
-}
-
-/// 压缩之后。`last_input` 。*保守估计**。026-11-15，原先是。0）。
-///
-/// 。0 的语义是「体积未知」，。`should_budget_compact` 把未知当成「不宽敞。
-/// 压缩历史。`measured_tokens` = 上一轮实测的上下文体积（0 = 未知），只进日志。
-/// 白丢一批消息。这里按「实测。省下的字。/ 4」估一个下界：
-/// 省下的字符按 4 字符/token 折算（与 `APPEND_ONLY_CHARS_PER_TOKEN` 同口径）。
-/// 。*宁可高估剩余体积**（高估只会更早再压，不会。400）。
-fn compaction_estimate(measured: u64, freed_chars: usize) -> u64 {
-    let freed = (freed_chars / APPEND_ONLY_CHARS_PER_TOKEN) as u64;
-    measured.saturating_sub(freed)
-}
-
-/// 压缩历史。`measured_tokens` = 上一轮实测的上下文体积（0 = 未知），只进日志。
-fn compact_history(
-    history: &mut Vec<Value>,
-    mode: Compact,
-    measured_tokens: u64,
-) -> CompactOutcome {
-    let force = mode == Compact::Force;
-    let append_only = mode == Compact::AppendOnly;
-    // 尾部保留条数：按 token 预算取（。`compact_keep_tail`）。在**改动历史之前**算一。—。
-    //    强制模式下连尾部也瘦（只留最近 2 条）—— 否则尾部若塞了多个超大
-    let tail_keep = compact_keep_tail(history);
-    //    强制模式下连尾部也瘦（只留最近 2 条）—— 否则尾部若塞了多个超大
-    //    强制模式下连尾部也瘦（只留最近 2 条）—— 否则尾部若塞了多个超大
-    //    tool_result，光靠「丢弃更老的消息」根本压不下来。
-    //    append-only 档同样瘦到只剩 2 条：它**不丢消息**，只能靠瘦尾部把体积让出来。
-    let elide_keep = if force || append_only { 2 } else { tail_keep };
-    let tail_start = history.len().saturating_sub(elide_keep);
-
-    // ── 工具分级索引（2026-10-01）：`tool_use_id` → 工具名 ──────────────
-    // `tool_result` 块自己只带 `tool_use_id`，工具名在**前一条 assistant 消息**的
-    // `tool_use` 块里 ⇒ 先扫一遍建索引，才谈得上「哪一类结果可以瘦」。
-    // 用 owned `String` 而不是 `&str`：下面要拿 `&mut history`，借用活不到那时。
-    let mut tool_names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    // 同一趟扫描顺手把入参也存下：瘦身时要把「查过的指针」抄给结论索引（见 `elided_msgs`）。
-    let mut tool_inputs: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
-    for msg in history.iter() {
-        let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
-            continue;
-        };
-        for block in blocks {
-            if block.get("type").and_then(Value::as_str) != Some("tool_use") {
-                continue;
-            }
-            if let (Some(id), Some(name)) = (
-                block.get("id").and_then(Value::as_str),
-                block.get("name").and_then(Value::as_str),
-            ) {
-                tool_names.insert(id.to_string(), name.to_string());
-                tool_inputs
-                    .insert(id.to_string(), block.get("input").cloned().unwrap_or(Value::Null));
-            }
-        }
-    }
-
-    // 先**只统计**、再由成本模型决定动不动手（推导见 `worthwhile_elisions()`）。
-    let mut candidates: Vec<(usize, usize, usize)> = Vec::new();
-    for (mi, msg) in history.iter().enumerate().take(tail_start) {
-        let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
-            continue;
-        };
-        for (bi, block) in blocks.iter().enumerate() {
-            if block.get("type").and_then(Value::as_str) != Some("tool_result") {
-                continue;
-            }
-            // 工具分级（2026-10-01）：只瘦**可重现**的结果。`Agent` 子代理的报告
-            // 与全部 `mcp__*` 结果都是不可重现的 —— 瘦掉就是永久失忆。
-            let tool_name = block
-                .get("tool_use_id")
-                .and_then(Value::as_str)
-                .and_then(|id| tool_names.get(id))
-                .map(String::as_str);
-            // 语义分层（S0，第 1 步）：elide 候选**只限 L5（可重取的原始材料）**。等价于
-            // 「可重现工具的结果」，但多一条硬规矩 —— **失败证据（L4）永不瘦身**：`is_error` 的
-            // `tool_result` 即使工具本身可重取（如 `Cmd` 报错），也判 L4 而非 L5（`status=failed`
-            // 是模型纠错所需的证据，见 `conclusions.rs` 的 Manus 口径）。
-            if classify_message_layer(msg, tool_name) != Layer::L5 {
-                continue;
-            }
-            if let Some(Value::String(s)) = block.get("content") {
-                let n = s.chars().count();
-                if n > ELIDE_TOOL_RESULT_CHARS {
-                    candidates.push((mi, bi, n));
-                }
-            }
-        }
-    }
-    // 成本模型只在**瘦身档**生效（它是可选档：压不压都能跑）。
-    // `Drop`（0.95 水位）与 `Force`（400 兜底）是**安全刚需** —— 不压就可能撞上限，
-    // 所以这两档照旧无条件瘦，不看收益；Force 还连尾部也瘦（`elide_keep = 2`）。
-    let plan = if mode == Compact::Elide {
-        let plan = worthwhile_elisions(history, &candidates);
-        // 确定性护栏（2026-10-24）：具名事实 / 口令行**先**拿掉，不交给本地模型判
-        // （C 臂在 T5 上 0/3 的根因就是这个判断交给 4B 做的）。护栏与开关无关、始终生效。
-        let plan = guard_elision_plan(plan, history);
-        // C 臂（2026-10-24）：在「成本模型已判定值得瘦身」之后插一道本地判定 ——
-        // 模型说「这段还能丢」才留在瘦身名单里。开关默认关 ⇒ 原样返回（逐字节一致）。
-        curate_elision_plan(plan, history)
-    } else if append_only {
-        // append-only：**不看**成本模型（这一档是「尽量不丢消息」，压得越多越好），
-        // 。*仍过确定性护。* —。事实。/ 口令。/ 叙述型约束照旧不换掉。
-        // 没有成本模型 ⇒ `delta` / `net` 恒 0，护栏不能按 `net ≤ 0` 清空名单。
-        let sigma: usize = candidates.iter().map(|(_, _, n)| *n).sum();
-        let plan = ElidePlan { picked: candidates.clone(), sigma, delta: 0, net: 0 };
-        guard_elision_plan_impl(plan, history, GuardMode::AppendOnly)
-    } else {
-        let sigma: usize = candidates.iter().map(|(_, _, n)| *n).sum();
-        ElidePlan { picked: candidates.clone(), sigma, delta: 0, net: 0 }
-    };
-    let skip_elide = mode == Compact::Elide && plan.picked.is_empty();
-
-    let mut elided = 0usize;
-    let mut elided_chars = 0usize;
-    // 被瘦身的工具调用（合成 tool_use 消息），供结论索引写指针条目（见 `CompactOutcome`）。
-    let mut elided_msgs: Vec<Value> = Vec::new();
-    if skip_elide {
-        // 判为「省小废大」：**一个字都不动**（动了就是白废一段前缀缓存）。
-        // 与旧实现的关键差别：旧闸门只看「可省体积占上下文的比例」，看不见代价的
-        // 位置 —— 于是「省 2%、废 60%」这种压法也能过闸（A15 的起因）。
-        //
-        // 数字写成 `sigma=/delta=/net=` 这种 `key=value`（与 A16 的 `请求前缀` 行同风格）：
-        // 中文散文给人看，键值给机器取 —— `target\hooktest\e2e-a15.ps1` 就是靠它们
-        // 断言的（PS 5.1 脚本是 ANSI，脚本里没法写中文模式串）。
-        log::info(format!(
-            "跳过瘦身 sigma={} delta={} net={} ctx={} tokens \
-             —— 判为省小废大（省下的不比废掉的多），一个字都不动。",
-            plan.sigma, plan.delta, plan.net, measured_tokens
-        ));
-    } else {
-        for (mi, bi, n) in &plan.picked {
-            let Some(block) = history
-                .get_mut(*mi)
-                .and_then(|m| m.get_mut("content"))
-                .and_then(Value::as_array_mut)
-                .and_then(|a| a.get_mut(*bi))
-            else {
-                continue;
-            };
-            // 抄下被瘦身的是哪个工具、带什么入。—。结论索引据此写「查过哪里」的指针条目。
-            if let Some(id) = block.get("tool_use_id").and_then(Value::as_str) {
-                if let Some(name) = tool_names.get(id) {
-                    let input = tool_inputs.get(id).cloned().unwrap_or(Value::Null);
-                    elided_msgs.push(json!({"role": "assistant", "content": [
-                        {"type": "tool_use", "id": id, "name": name, "input": input}
-                    ]}));
-                }
-            }
-            block["content"] = json!(format!("[elided: {n} chars dropped to save context]"));
-            elided += 1;
-            elided_chars += n;
-        }
-        if mode == Compact::Elide && elided > 0 {
-            // 与上面那条「上下文压缩」汇总行配套：这里把**决策依据**也落一行，
-            // 事后复盘不必再猜「当时为什么压这一段」（A15 的埋点口径）。
-            log::info(format!(
-                "瘦身决策 sigma={} delta={} net={} ctx={} tokens —— 省大废小，动手（命中折扣 {}×）",
-                elided_chars, plan.delta, plan.net, measured_tokens, CACHE_HIT_DISCOUNT
-            ));
-        }
-        if mode == Compact::ElideCold && elided > 0 {
-            // 冷路径没有「判据」可记，只需留痕说明**为什么敢不看代价** ——
-            // 事后复盘时它要与 `cache_cold=true` 那条日志配套看。
-            log::info(format!(
-                "冷缓存微清理：瘦身 {elided} 个可重现工具结果（省 {elided_chars} 字）\
-                 —。缓存已过期，此时动历史零额外代价"
-            ));
-        }
-    }
-
-    // ② 丢弃：强制模式，或「已到丢弃水位却挤不出来」（说明体积在对话本身）。
-    //    只瘦身档永不丢弃 —— 在 0.85 水位上丢整条消息会把缓存一次性废掉，
-    //    而按 0.95 水位多等一会儿完全来得及。
-    //    只瘦身档永不丢弃 —— 在 0.85 水位上丢整条消息会把缓存一次性废掉，
-    let can_drop = match mode {
-        // `ElideCold` 与 `Elide` 同：**永不丢整条消息**。冷缓存只免掉「动历史」的
-        // 那笔缓存代价，并不改变「0.85 水位上丢消息会一次性废掉整段前缀」这个判断。
-        Compact::Elide | Compact::ElideCold => false,
-        Compact::Drop => elided == 0,
-        // append-only：**默认不丢**；只有保守折算后仍会顶到预算才回落（见 `append_only_must_drop`）。
-        Compact::AppendOnly => append_only_must_drop(measured_tokens, elided_chars),
-        Compact::Force => true,
-    };
-    let mut dropped = 0usize;
-    // 被丢消息的正文总量（只用于 `freed_chars` 。压缩后的体积估计。
-    let mut dropped_msgs_chars = 0usize;
-    // 被丢掉的消息本体（摘要压缩的输入，见 CompactOutcome::dropped_msgs）
-    let mut dropped_msgs: Vec<Value> = Vec::new();
-    // 任务快照（backlog §8.3）：`TodoWrite` 的清单躺在**历史中段**，而它恰恰是「当前在做什么」
-    // 的唯一载体 —— drop 一压就没了，模型随后就会跑偏（这正是 §8.3 要解决的问题）。
-    // 所以**在 drain 之前**先把最近一条抄下来（源马上就不存在了），压缩完再钉回历史开头。
-    // 只在「被丢的区间里真的含 TodoWrite」时抄 —— 否则与幸存的那份重复，反而干扰模型。
-    let mut pinned_task_snapshot: Option<String> = None;
-    if can_drop {
-        let head = if history
-            .first()
-            .map(|m| {
-                m.get("role").and_then(Value::as_str) == Some("user") && !is_tool_result_msg(m)
-            })
-            .unwrap_or(false)
-        {
-            1
-        } else {
-            0
-        };
-        let mut cut = history.len().saturating_sub(tail_keep).max(head);
-        // 不能以 tool_result 开头（它必须紧跟对应的 tool_use）
-        while cut < history.len() && is_tool_result_msg(&history[cut]) {
-            cut += 1;
-        }
-        // 语义分层（S0，第 2 步）：`Drop` 档改「按层丢」—— 把保留层（L1 / L4）钉在保留侧。
-        // **只收缩连续段的右边界**（`head..cut` 仍是一段连续区间），不把 drain 打散。
-        // `Force`（400 兜底）**不走层感知**：它是「不压就撞上限」的安全刚需，必须能压下去；
-        // 其被丢的 L4 仍进摘要 / 索引（`restore_after_compaction`），证据不消失。
-        // append-only 的**回落**要走与 `Drop` 完全相同的一套（层感知 + 护栏）：它就是
-        // 「今天的 Drop」，不是第三套丢弃策略。
-        if matches!(mode, Compact::Drop | Compact::AppendOnly) {
-            cut = layer_aware_drop_cut(history.as_slice(), &tool_names, head, cut);
-            // P6 小补丁：再让「具名事实 / 口令行 / 叙述型约束」留在保留侧；收缩不足一半
-            // 时自动让路（原样返回 `cut`），最坏情况与不接线逐字节一致。`Force` 不走这里。
-            cut = guarded_drop_cut(history.as_slice(), head, cut);
-        }
-        if cut > head {
-            if history[head..cut].iter().any(has_todo_write) {
-                pinned_task_snapshot = latest_todo_snapshot(history);
-            }
-            dropped_msgs = history.drain(head..cut).collect();
-            dropped = dropped_msgs.len();
-            dropped_msgs_chars = dropped_msgs.iter().map(message_chars).sum();
-        }
-    }
-    // 用户要求快照：只。*丢过消息**的轮次钉回。
-    // 2026-11-15：只。tool_result、没丢消息的轮次**不插消息** —。插在 history 靠前
-    // 位置会从这条起作废整段前缀缓存（见下方「副作用」注释），而这类压缩发生得很频繁。
-    // 「没丢消息也要重新强调目标」改由每轮贴在用户消息里。`goal_anchor` 承担（尾部，不碰前缀）。
-    let pinned_user_contract = if dropped > 0 {
-        user_contract_snapshot(&dropped_msgs)
-    } else {
-        None
-    };
-    if append_only {
-        // 落一行「这一档到底做了什么」：瘦了多少、折算后离预算多远、有没有被迫丢消息。
-        let freed = (elided_chars / APPEND_ONLY_CHARS_PER_TOKEN) as u64;
-        log::info(format!(
-            "append-only：瘦身 {elided} 块（省 {elided_chars} 字 ≈ {freed} token），折算后 ~{} / {} ⇒ {}",
-            measured_tokens.saturating_sub(freed),
-            max_context_tokens(),
-            if dropped > 0 {
-                format!("仍可能撞上限，回落 Drop 丢 {dropped} 条")
-            } else {
-                "不丢消息".to_string()
-            }
-        ));
-    }
-
-    // 历史必须以 user 文本消息开头，否则端点可能拒绝
-    let mut pinned = 0usize;
-    let starts_ok = history
-        .first()
-        .map(|m| {
-            m.get("role").and_then(Value::as_str) == Some("user") && !is_tool_result_msg(m)
-        })
-        .unwrap_or(false);
-    if !starts_ok {
-        history.insert(
-            0,
-            json!({ "role": "user", "content": [{ "type": "text", "text": TRIMMED_MARKER }] }),
-        );
-        pinned += 1;
-    }
-
-    // 副作用：插在靠前位置 ⇒ 从这条之后的前缀缓存作废。但这只在**已经丢弃过**的轮次才发生，
-    // （丢弃逻辑刻意保留 head 那条，就是为了这个）。
-    // 它是一条**纯文本 user 消息**，与 `tool_use` / `tool_result` 的配对结构完全解耦 ——
-    // 所以不会像「原样保留那条工具消息」那样把配对拆坏（端点是硬校验的）。
-    // 副作用：插在靠前位置 。从这条之后的前缀缓存作废。但这只。*已经丢弃。*的轮次才发生。
-    // 那一轮本来就已经因为 drain 把缓存废掉了，不算额外损失。
-    let mut pin_at = 1.min(history.len());
-    if pinned_user_contract.is_some() {
-    // 所以不会像「原样保留那条工具消息」那样把配对拆坏（端点是硬校验的）。
-        history.retain(|m| !is_user_contract_msg(m));
-        pin_at = 1.min(history.len());
-    }
-    if let Some(contract) = pinned_user_contract {
-        history.insert(
-            pin_at,
-            json!({ "role": "user", "content": [{ "type": "text", "text": contract }] }),
-        );
-        pin_at += 1;
-        pinned += 1;
-        log::info("用户要求快照已钉住：压缩丢消息时保住原始目标与中途修改");
-    }
-    if let Some(snapshot) = pinned_task_snapshot {
-        history.insert(
-            pin_at.min(history.len()),
-            json!({ "role": "user", "content": [{ "type": "text", "text": snapshot }] }),
-        );
-        pinned += 1;
-        eprintln!("[agent] 任务快照已钉住：丢弃历史时保住了当前任务清单（backlog §8.3）");
-    }
-
-    if elided > 0 || dropped > 0 {
-        // 走 `log::info` 落 agent 日志，**不再用 eprintln**（2026-09-20）：宿主只是把 stderr
-        // 以 warn 级**镜像**一份，而这条恰恰是 A 类命中率崩塌的**唯一物证** ——
-        // 实测 09-18 那次 elide（瘦身 23 个 tool_result / 省 176101 字）让当轮 `read`
-        // 从 108160 掉到 2176，只能靠 lunac 日志的镜像行才找到。落自己的日志更直接。
-        log::info(format!(
-            "上下文压缩：瘦身 {elided} 个 tool_result（省 {elided_chars} 字），丢弃 {dropped} 条旧消息"
-        ));
-        emit(json!({
-            "type": "system",
-            "subtype": "context_compacted",
-            "elided": elided,
-            "dropped": dropped,
-        }));
-    }
-    CompactOutcome {
-        elided,
-        dropped,
-        dropped_msgs,
-        elided_msgs,
-        pinned,
-        freed_chars: elided_chars + dropped_msgs_chars,
-    }
-}
 
 /// 主循环认的 stdin 输入类型（2026-10-11 起新增 compact）。
 ///
@@ -2411,711 +1311,9 @@ fn push_steering_message(history: &mut Vec<Value>, text: &str, raw_images: &[Val
     history.push(json!({ "role": "user", "content": content }));
 }
 
-/// 手动压缩一次（stdin 输入类型 compact，2026-10-11）。
-///
-/// **复用自动压缩的同一条路径**（PreCompact hook -> compact_history(Force) -> 摘要压缩）——
-/// 它只是 Force 档的第三个调用点（前两个：预算续命、400 兜底），不再抄一份压缩逻辑。
-///
-/// 护栏：
-///   · 空历史：**不**调 compact_history。Force 档会给「开头不是 user 文本消息」的历史插一条
-///     TRIMMED_MARKER 合成消息，空历史会因此被无中生有地塞一条 ⇒ 直接回 elided/dropped 均为 0
-///     的回执，既不崩也不污染历史。
-///   · read_only / plan 档：**允许**压缩。它只改内存里的 history，不写盘、不新增落点；自动路径
-///     （预算闸 / 400 兜底）同样不看 read_only ⇒ 这里保持同一语义（PreCompact hook 照发）。
-///   · 压不动（elided + dropped 均为 0）：compact_history 内部**只在真压动时才发**
-///     context_compacted，这里补发一条 0/0 的 —— 前端「已请求压缩」的占位一定能收到明确回执。
-///   · 并发：本函数在**主循环**里调用；跑回合时主循环正阻塞在 run_query ⇒ 压缩期间到达的
-///     compact 只会在 stdin 队列里排队、**等本回合收尾后才执行**（不打断流式 / 审批）。选最安全的排队。
-///
-/// 返回「需要**补发**的回执事件」（None = compact_history 已经发过，别重复发）+ 「是否真压动过」
-/// （调用方据此在压缩边界刷新记忆快照，§待办 3-9 C）。抽成函数便于单测：空历史 / 压不动
-/// 两条路径都不联网、不发 stdout。
-fn manual_compact(
-    cfg: &Cfg,
-    history: &mut Vec<Value>,
-    cwd: &Path,
-    scope: tools::MemoryScope,
-) -> (Option<Value>, bool) {
-    if history.is_empty() {
-        log::info("手动压缩：历史为空，无可压缩内容");
-        return (Some(json!({
-            "type": "system",
-            "subtype": "context_compacted",
-            "elided": 0,
-            "dropped": 0,
-        })), false);
-    }
-    fire_plain_hook("PreCompact", cwd, json!({ "trigger": "manual" }));
-    let measured = cfg.last_input.get();
-    // 本地只读预筛（S1）：压缩事件点上**只记账，绝不改压缩行为**（手动压缩无提问号 ⇒ turn=0）。
-    prescreen_compact("manual", &format!("measured={measured}"), scope, 0);
-    // 记忆候选抽取（S1 第二切片）：压缩事件同样触发一次；**只落账本**、不改压缩行为、不改注入。
-    extract_candidates(history, scope, 0);
-    let out = compact_history(history, Compact::Force, measured);
-    // 摘要压缩 + 结论索引写入 + 检索重注入：与自动路径同款（Force 档丢弃量最大，最值钱）。
-    // 返回值只用来修正调用方的回滚锚点，本路径没有回滚锚点 ⇒ 忽略。
-    let _ = restore_after_compaction(
-        cfg,
-        history,
-        &out.dropped_msgs,
-        &out.elided_msgs,
-        scope,
-        0,
-        &conclusions::default_dir(),
-    );
-    // last_input 清零（与自动路径一致）：下一次请求重新按实测水位判断。
-    cfg.last_input.set(0);
-    if out.elided + out.dropped > 0 {
-        // 只有真压动才推进滞回时钟 —— 「扫了一圈但没动」不该白等一个增长窗口。
-        cfg.last_compact.set(measured);
-    }
-    log::info(format!(
-        "手动压缩：瘦身 {} 个 tool_result，丢弃 {} 条旧消息",
-        out.elided, out.dropped
-    ));
-    if out.elided + out.dropped == 0 {
-        return (Some(json!({
-            "type": "system",
-            "subtype": "context_compacted",
-            "elided": 0,
-            "dropped": 0,
-        })), false);
-    }
-    (None, true)
-}
-
-/// 摘要压缩是否启用（backlog §8.2）。默认开，只有显式关才关。
-fn summary_compact_enabled() -> bool {
-    match std::env::var(SUMMARY_COMPACT_ENV) {
-        Ok(v) => !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        ),
-        Err(_) => true,
-    }
-}
-
-/// 把一条历史消息渲染成摘要模型看得懂的纯文本。工具调用只留「做了什么」的骨架
-/// （名字 + 关键入参），工具结果按需截断 —— 摘要是压缩，不是搬运。
-fn render_one_message_for_summary(msg: &Value) -> String {
-    let role = msg.get("role").and_then(Value::as_str).unwrap_or("?");
-    let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
-        return String::new();
-    };
-    let mut parts: Vec<String> = Vec::new();
-    for b in blocks {
-        match b.get("type").and_then(Value::as_str).unwrap_or("") {
-            "text" => {
-                let t = b.get("text").and_then(Value::as_str).unwrap_or("").trim();
-                if !t.is_empty() {
-                    parts.push(t.to_string());
-                }
-            }
-            "tool_use" => {
-                let name = b.get("name").and_then(Value::as_str).unwrap_or("?");
-                let input = b
-                    .get("input")
-                    .map(|i| i.to_string())
-                    .unwrap_or_default()
-                    .chars()
-                    .take(RENDER_TOOL_INPUT_CHARS)
-                    .collect::<String>();
-                parts.push(format!("[tool_use {name}] {input}"));
-            }
-            "tool_result" => {
-                // `content` 可能是字符串，也可能是块数组（Read 读到图片时是
-                // `[text, image]`，见 `tool_result_block`）—— 图片只渲染成 `[image]`，
-                // 不把 base64 灌进摘要输入（既没用又极贵）。
-                let raw = b.get("content");
-                let joined = match raw {
-                    Some(Value::String(s)) => s.clone(),
-                    Some(Value::Array(arr)) => arr
-                        .iter()
-                        .map(|x| match x.get("type").and_then(Value::as_str) {
-                            Some("text") => {
-                                x.get("text").and_then(Value::as_str).unwrap_or("").to_string()
-                            }
-                            Some("image") => "[image]".to_string(),
-                            _ => String::new(),
-                        })
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                    _ => String::new(),
-                };
-                let t = joined
-                    .trim()
-                    .chars()
-                    .take(RENDER_TOOL_RESULT_CHARS)
-                    .collect::<String>();
-                if !t.is_empty() {
-                    parts.push(format!("[tool_result] {t}"));
-                }
-            }
-            _ => {}
-        }
-    }
-    if parts.is_empty() {
-        return String::new();
-    }
-    format!("{role}: {}", parts.join("\n"))
-}
-
-/// 送进摘要模型的单条工具入参 / 结果上限（字符）
-const RENDER_TOOL_INPUT_CHARS: usize = 400;
-const RENDER_TOOL_RESULT_CHARS: usize = 600;
-
-/// 把将被丢弃的消息渲染成摘要输入，**总量封顶在 `SUMMARY_MAX_INPUT_CHARS`**。
-///
-/// 从**最近的往老的**取：被丢区间里越靠近现在的内容越相关，预算不够时优先保它；
-/// 最后再翻转回时间顺序（模型读起来才是顺的）。
-fn render_dropped_for_summary(dropped: &[Value]) -> String {
-    let mut chosen: Vec<String> = Vec::new();
-    let mut budget = SUMMARY_MAX_INPUT_CHARS;
-    for msg in dropped.iter().rev() {
-        let line = render_one_message_for_summary(msg);
-        let n = line.chars().count();
-        if line.is_empty() {
-            continue;
-        }
-        if n > budget {
-            // 单条就超预算：不再往前找（再老的更不重要），保留已选的即可
-            break;
-        }
-        budget -= n;
-        chosen.push(line);
-    }
-    chosen.reverse();
-    chosen.join("\n\n")
-}
-
-/// 调模型把被丢弃的历史压成摘要（backlog §8.2）。
-///
-/// **失败一律返回 `None`，绝不把错误往上抛** —— 摘要压缩是「锦上添花」，它失败时必须
-/// 让调用方照旧走纯机械压缩，而不是让整轮对话挂掉（对照规则 25 的瞬时失败处理思路）。
-fn summarize_dropped(
-    cfg: &Cfg,
-    dropped: &[Value],
-    meta: &conclusions::Meta,
-) -> Option<(String, Vec<conclusions::Conclusion>)> {
-    let transcript = render_dropped_for_summary(dropped);
-    // 不值得为一点点内容花一次调用
-    if transcript.chars().count() < SUMMARY_MIN_INPUT_CHARS {
-        eprintln!(
-            "[agent] 跳过摘要压缩：被丢内容仅 {} 字 < 阈值 {SUMMARY_MIN_INPUT_CHARS} 字",
-            transcript.chars().count()
-        );
-        return None;
-    }
-    // 摘要提示。= 原摘要指。+ 结构化结论段指令。*同一次调用产出两。*，零新增请求）。
-    let system_prompt = format!("{SUMMARY_PROMPT}{}", summary_index_instruction());
-    let mut body = json!({
-        "model": cfg.model,
-        "max_tokens": SUMMARY_MAX_OUTPUT_TOKENS,
-        // **非流式**：摘要是内部产物，不必往前端流 —— 也不该占用 stream_event 通道
-        "stream": false,
-        "system": system_prompt,
-        "messages": [{ "role": "user", "content": [{ "type": "text", "text": transcript }] }],
-        // 2026-11-02：摘要**必须关思考**。不关时端点默认就思考，1024 的输出额度会被
-        // 思考吃光 ⇒ 返回空摘要（2026-11-01 实测 8/49 次）。DeepSeek 认 disabled；
-        // 不认该字段的兼容层会在下面按 400 去掉它重试一次。
-        "thinking": { "type": "disabled" },
-    });
-    let started = Instant::now();
-    // 调试转储（LUNAC_DUMP_API）：摘要请求非流式，request/response 各一行。摘要用量本就
-    // 不落任何账，req_id 用时间戳生成、仅供人工区分（不与 usage 明细对应）。
-    let dump_on = log::dump_api_enabled();
-    let dump_rid = if dump_on {
-        let ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        format!("summarize-{ms}")
-    } else {
-        String::new()
-    };
-    // 一次摘要最多三次尝试（三条互斥的重试理由，各自只放一次）：
-    //   ① 端点不接受 `thinking=disabled` ⇒ 去掉该字段；
-    //   ② 返回空摘要 ⇒ max_tokens 翻倍；
-    //   ③ 输出触顶（out_tokens == max_tokens）⇒ 结构化结论段在输出末尾，极可能被截断 ⇒ 翻倍重试。
-    // ③ 是 2026-11-04 补的：实测 3 次摘要压缩全部「结构化结论 0 条」且输出恰好 1024 tokens，
-    // 模型根本没机会写到末尾的 JSON 段；此前只在「空摘要」时重试，截断完全看不见。
-    let mut max_tokens = SUMMARY_MAX_OUTPUT_TOKENS;
-    let mut retried_thinking = false;
-    let mut retried_empty = false;
-    let mut retried_truncation = false;
-    let (text, out_tokens) = loop {
-        body["max_tokens"] = json!(max_tokens);
-        if dump_on {
-            log::dump_api("request", &dump_rid, &cfg.model, None, None, &body);
-        }
-        let resp = model_post(cfg)
-            // 单请求覆盖超时：共享客户端是 1800s（给流式主请求），摘要不能占用那么久
-            .timeout(Duration::from_secs(SUMMARY_TIMEOUT_SECS))
-            .header("authorization", format!("Bearer {}", cfg.token))
-            .header("anthropic-version", "2023-06-01")
-            .header("content-type", "application/json")
-            .json(&body)
-            .send();
-        let resp = match resp {
-            Ok(r) => r,
-            Err(e) => {
-                if dump_on {
-                    log::dump_api(
-                        "response",
-                        &dump_rid,
-                        &cfg.model,
-                        None,
-                        Some(&e.to_string()),
-                        &Value::Null,
-                    );
-                }
-                log::warn(format!("摘要压缩失败（网络层）：{e}"));
-                return None;
-            }
-        };
-        let status = resp.status();
-        if !status.is_success() {
-            let detail: String = resp
-                .text()
-                .unwrap_or_default()
-                .trim()
-                .chars()
-                .take(200)
-                .collect();
-            if dump_on {
-                log::dump_api(
-                    "response",
-                    &dump_rid,
-                    &cfg.model,
-                    Some(status.as_u16()),
-                    None,
-                    &Value::String(detail.clone()),
-                );
-            }
-            if status == 400 && thinking_related_error(&detail) && !retried_thinking {
-                retried_thinking = true;
-                if let Some(obj) = body.as_object_mut() {
-                    obj.remove("thinking");
-                }
-                log::warn("摘要压缩：端点不接受 thinking=disabled，去掉该字段重试一次");
-                continue;
-            }
-            log::warn(format!("摘要压缩失败：HTTP {status} {detail}"));
-            return None;
-        }
-        let v: Value = match resp.json() {
-            Ok(v) => v,
-            Err(e) => {
-                log::warn(format!("摘要压缩失败（响应不是 JSON）：{e}"));
-                return None;
-            }
-        };
-        if dump_on {
-            log::dump_api("response", &dump_rid, &cfg.model, Some(status.as_u16()), None, &v);
-        }
-        let text = v
-            .get("content")
-            .and_then(Value::as_array)
-            .map(|blocks| {
-                blocks
-                    .iter()
-                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-                    .filter_map(|b| b.get("text").and_then(Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .unwrap_or_default();
-        let out_tokens = v
-            .get("usage")
-            .and_then(|u| u.get("output_tokens"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        if text.trim().is_empty() {
-            if !retried_empty {
-                retried_empty = true;
-                max_tokens = max_tokens.saturating_mul(2);
-                log::warn("摘要压缩：模型返回空摘要，max_tokens 翻倍重试一次");
-                continue;
-            }
-            log::warn("摘要压缩失败：模型返回空摘要");
-            return None;
-        }
-        // 触顶判定（2026-11-04）：结构化结论段在输出**末尾**，模型恰好写满 max_tokens 时
-        // 它最先被截掉。不判这一条，日志只会留下「结构化结论 0 条」，看起来像模型没照做。
-        // `>=` 而不是 `==`：有的兼容层会把 output_tokens 报得比请求上限略大。
-        if out_tokens >= u64::from(max_tokens) && !retried_truncation {
-            retried_truncation = true;
-            let prev = max_tokens;
-            max_tokens = max_tokens.saturating_mul(2);
-            log::warn(format!(
-                "摘要压缩：输出触顶（{out_tokens}/{prev} tokens）⇒ max_tokens 提到 {max_tokens} 重试一次"
-            ));
-            continue;
-        }
-        break (text, out_tokens);
-    };
-    let text = text.trim();
-    // 切出结构化结论段：摘要正文里**不留**它（钉回历史的只有摘要）。拿不到段 ⇒ 结论为空，
-    // 调用方退到确定性抽取（见 `restore_after_compaction`）。
-    let (summary, entries) = conclusions::parse_model_block(text, meta);
-    if summary.is_empty() {
-        log::warn("摘要压缩失败：模型返回空摘要（去掉结构化段后为空）");
-        return None;
-    }
-    // 「0 条」不能只留一行 INFO（2026-11-04）：它意味着模型侧的结论索引这一轮完全缺位，
-    // 调用方会退到确定性抽取（能力更弱）。让它在日志里显眼，才能发现截断复发。
-    if entries.is_empty() {
-        log::warn(
-            "摘要压缩：结构化结论 0 条（模型未按标记输出，或重试后仍被截断）—— 本轮退到确定性抽取",
-        );
-    }
-    log::info(format!(
-        "摘要压缩：{} 条旧消息 / {} 字 → 摘要 {} 字 / 结构化结论 {} 条（输出 {out_tokens} tokens，耗时 {}ms）",
-        dropped.len(),
-        transcript.chars().count(),
-        summary.chars().count(),
-        entries.len(),
-        started.elapsed().as_millis()
-    ));
-    Some((format!("{SUMMARY_HEADER}\n{summary}"), entries))
-}
-
-/// 压缩后的收尾：摘要钉回 + **可恢复结论索引**写入 + 检索并重注入。
-///
-/// 与任务快照同一个位置策略 —— 合成消息**插在第一条之后**，不抢「开头那条用户提问」的位置。
-/// 三者同时存在时的顺序是 [摘要][结论索引][任务快照]：摘要 = 「过去发生了什么」，结论索引 =
-/// 「可复用的结论」，任务快照 = 「现在要做什么」，读起来正好由远及近。
-/// **全部落在可变层（history），绝不进 system / 固定前缀**（见 `forbidden.md` §禁用 45）。
-///
-/// 四件事都只在这里做（**单一入口**，被 Drop / Force 四个调用点复用，见 §禁用 62）：
-///   ① 摘要（或确定性兜底清单）。**2026-10-10 起拿不到模型摘要也必须退到
-///      `fallback_digest_of_dropped`**：`compact_history` 是先 drain 再让模型写摘要，原先模型
-///      摘要失败就 `return false` ⇒ 被丢的几十条永久没有顶替物，模型手里只剩「开头那条最早的
-///      提问」+ 尾部，于是把**最早那个诉求**当成当前任务往下做（用户报障原话：「只要压缩上下文
-///      直接回到了上一次人格修改」）。
-///      提问」+ 尾部，于是把**最早那个诉求**当成当前任务往下做（用户报障原话：「只要压缩上下文
-///      抽取。被瘦身（elide）的可重现结果也写指针条目。**失败条目不删**（Manus「Keep the Wrong
-///      Stuff In」：删掉失败会移除模型纠错所需的证据）—— 用 `status=failed` + `reason` 标注。
-///   ③ 检索 + 重注入：按「最近诉求 + 任务快照关键词 + 被丢区间标识符」查询，重排后取 top-N，
-///      拼成一段注入到**紧随压缩摘要之后**（可变层，避开 lost-in-the-middle）。
-///   ④ 指针回注（2026-10-27，§待办 3-16 P1-7）：被丢区间里的**可重跑**调用（Read / Grep /
-///      Glob / Cmd / PowerShell / WebFetch / WebSearch）列成 `[elided pointers]`，让模型
-///      知道「怎么再查一遍」而不只是「查过什么」。只对 `dropped` 做（瘦身档参数还在原位）。
-///
-/// 返回**插入的合成消息条数**（摘要 0/1 + 结论块 0/1 + 指针块 0/1）—— 调用方拿它修正回滚锚点 `base`。
-fn restore_after_compaction(
-    cfg: &Cfg,
-    history: &mut Vec<Value>,
-    dropped: &[Value],
-    elided: &[Value],
-    scope: tools::MemoryScope,
-    turn: u64,
-    dir: &Path,
-) -> usize {
-    let meta = conclusions::Meta {
-        ts: now_epoch_secs(),
-        scope,
-        turn,
-        session_id: session_id(),
-    };
-    let mut entries: Vec<conclusions::Conclusion> = Vec::new();
-    let mut summary_text: Option<String> = None;
-    if !dropped.is_empty() {
-        let (text, model_entries) = if summary_compact_enabled() {
-            match summarize_dropped(cfg, dropped, &meta) {
-                Some((s, e)) => (s, Some(e)),
-                None => {
-                    let d = fallback_digest_of_dropped(dropped);
-                    log::warn(format!(
-                        "摘要压缩不可用（模型摘要失败 / 输入过短）⇒ 退到确定性兜底清单（{} 字），\
-                         保证被丢弃的 {} 条有顶替物",
-                        d.chars().count(),
-                        dropped.len()
-                    ));
-                    (d, None)
-                }
-            }
-        } else {
-            (fallback_digest_of_dropped(dropped), None)
-        };
-        if !text.trim().is_empty() {
-            summary_text = Some(text);
-        }
-        // 优先用模型结构化段；拿不到（或段为空）⇒ 确定性抽取（**兜底路径也写索引**）。
-        entries = match model_entries {
-            Some(e) if !e.is_empty() => e,
-            _ => conclusions::extract_from_dropped(dropped, &meta),
-        };
-    }
-    entries.extend(conclusions::extract_from_elided(elided, &meta));
-    conclusions::append(dir, scope, &entries);
-
-    let mut added = 0usize;
-    if let Some(text) = summary_text {
-        history.insert(
-            1.min(history.len()),
-            json!({ "role": "user", "content": [{ "type": "text", "text": text }] }),
-        );
-        added += 1;
-    }
-    // 检索 + 重注入：只在**真的丢了内容**（Drop / Force）时做 —— Elide / ElideCold 不丢整条，
-    // 无「结论被丢」可言，也就没有重注入的必要（用户裁决：检索时机 = 压缩完成后 Drop/Force）。
-    if !dropped.is_empty() {
-        let query = build_conclusion_query(history, dropped, elided);
-        let picked = conclusions::retrieve(
-            dir,
-            scope,
-            &query,
-            meta.ts,
-            CONCLUSIONS_MAX_ITEMS,
-            CONCLUSIONS_INJECT_CHARS,
-        );
-        let block = conclusions::render_injection(&picked);
-        if !block.is_empty() {
-            // 紧随摘要之后（没有摘要时紧随 head 之后）。
-            let at = (if added > 0 { 2usize } else { 1usize }).min(history.len());
-            history.insert(
-                at,
-                json!({ "role": "user", "content": [{ "type": "text", "text": block }] }),
-            );
-            log::info(format!(
-                "结论索引注入：{} 条 / {} 字，落在可变层（紧随压缩摘要之后）",
-                picked.len(),
-                block.chars().count()
-            ));
-            added += 1;
-        }
-    }
-    // ③ 指针回注（2026-10-27，§待办 3-16 P1-7）：把**被丢掉**的可重跑调用列成
-    // `[elided pointers]`。只在 `dropped` 非空时做 —— 瘦身档的结果原位只剩一个占位符，
-    // 参数与工具名都还在，模型自己看得到，再列一遍只是白占预算。
-    if !dropped.is_empty() {
-        let calls = collect_pointer_calls(dropped);
-        if !calls.is_empty() {
-            let recent = recent_user_requests(history, 2);
-            let pointers = ptrblock::render_pointers(&calls, &recent, PTRBLOCK_MAX_CHARS);
-            if !pointers.is_empty() {
-                let at = (1 + added).min(history.len());
-                history.insert(
-                    at,
-                    json!({ "role": "user", "content": [{ "type": "text", "text": pointers }] }),
-                );
-                log::info(format!(
-                    "指针回注：{} 条可重跑调用 / {} 字（紧随结论索引，可变层）",
-                    pointers.lines().count().saturating_sub(1),
-                    pointers.chars().count()
-                ));
-                added += 1;
-            }
-        }
-    }
-    added
-}
-
-/// 从被丢弃的消息里收集**可重跑**的调用，供 `ptrblock` 渲染。
-///
-/// 只看 `tool_use` 块（`tool_result` 自己不带参数）；`input` 摊平成键值对，非字符串值走
-/// JSON 序列化。**顺序是确定的**：`serde_json` 的 Map 是 BTreeMap（未开 `preserve_order`），
-/// 键按字典序 —— 指针块进 history 后若每轮不一样，就成了「自己打掉自己前缀缓存」的新来源。
-fn collect_pointer_calls(dropped: &[Value]) -> Vec<ptrblock::Elided> {
-    let mut out: Vec<ptrblock::Elided> = Vec::new();
-    for msg in dropped {
-        let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
-            continue;
-        };
-        for b in blocks {
-            if b.get("type").and_then(Value::as_str) != Some("tool_use") {
-                continue;
-            }
-            let Some(name) = b.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            let mut input: Vec<(String, String)> = Vec::new();
-            if let Some(Value::Object(map)) = b.get("input") {
-                for (k, v) in map {
-                    let text = match v {
-                        Value::String(s) => s.clone(),
-                        Value::Null => String::new(),
-                        other => serde_json::to_string(other).unwrap_or_default(),
-                    };
-                    input.push((k.clone(), text));
-                }
-            }
-            out.push(ptrblock::Elided {
-                tool: name.to_string(),
-                input,
-            });
-        }
-    }
-    out
-}
-
-/// 最近 N 条**真实用户诉求**（跳过合成消息：以 `[` / `#` 开头的上下文块、摘要、结论块）。
-///
-/// 两个消费者共用：结论检索的查询串（`build_conclusion_query`）与指针块的「相关性排序」
-/// （`ptrblock`）。抽出来是为了让「什么算用户说的话」只有一处判据 —— 两处各写一份，
-/// 迟早有一处把注入的合成块也当成用户诉求。
-fn recent_user_requests(history: &[Value], limit: usize) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    if limit == 0 {
-        return out;
-    }
-    for msg in history.iter().rev() {
-        if out.len() >= limit {
-            break;
-        }
-        if msg.get("role").and_then(Value::as_str) != Some("user") {
-            continue;
-        }
-        let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
-            continue;
-        };
-        for b in blocks {
-            if b.get("type").and_then(Value::as_str) != Some("text") {
-                continue;
-            }
-            let t = b.get("text").and_then(Value::as_str).unwrap_or("").trim();
-            if t.is_empty() || t.starts_with('[') || t.starts_with('#') {
-                continue;
-            }
-            out.push(t.chars().take(300).collect());
-            break;
-        }
-    }
-    out
-}
-
-/// 构造检索查询串：**最近的用户诉求 + 任务快照关键词 + 被丢弃 / 被瘦身区间的标识符**。
-///
-/// 设计说明（为什么这么拼）：
-///   · 最近的用户诉求 = 「现在要做什么」，是检索的相关性锚点（取尾部最近 2 条用户文本）；
-///   · 任务快照 = 当前清单（`TodoWrite`），补上「用户没再重复、但仍在做」的目标；
-///   · 被丢区间的标识符 = 让「文件名 / 函数名 / 命令」这类精确标识符能把对应结论拉回来。
-fn build_conclusion_query(history: &[Value], dropped: &[Value], elided: &[Value]) -> String {
-    let mut parts: Vec<String> = recent_user_requests(history, 2);
-    if let Some(snap) = latest_todo_snapshot(history) {
-        parts.push(snap);
-    }
-    let mut ids: Vec<String> = Vec::new();
-    // 除标识符外也带上被丢区间的**原文片段**：BM25 是词面匹配，标识符未必覆盖普通词
-    // （如错误文本里的 cannot / find / macro），带上原文才能把相关结论拉回来。
-    let mut raw: Vec<String> = Vec::new();
-    for msg in dropped.iter().chain(elided.iter()) {
-        let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
-            continue;
-        };
-        for b in blocks {
-            match b.get("type").and_then(Value::as_str) {
-                Some("text") => {
-                    if let Some(t) = b.get("text").and_then(Value::as_str) {
-                        ids.extend(conclusions::extract_identifiers(t));
-                        raw.push(t.chars().take(200).collect());
-                    }
-                }
-                Some("tool_use") => {
-                    if let Some(i) = b.get("input") {
-                        let args = tools::summarize_args(i);
-                        ids.extend(conclusions::extract_identifiers(&args));
-                        raw.push(args.chars().take(200).collect());
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    ids.sort();
-    ids.dedup();
-    ids.truncate(40);
-    raw.truncate(40);
-    parts.extend(ids);
-    parts.extend(raw);
-    parts.join(" ")
-}
-
-/// 里程碑写入（结论索引的**第二个写入点**，用户裁决「里程碑 / 压缩边界」里的里程碑）：
-/// 一轮提问收尾（`run_query` 返回）后，从最近的对话窗口里**确定性**抽取结论写进索引。
-///
-/// 为什么选「轮末」而不是「每次工具调用 / 每轮」：轮末是**里程碑**（一轮诉求完成）；工具调用
-/// 级别会频繁变动前缀、制造噪音、打爆 prompt cache（用户裁决红线）。本写入**不调模型**，且
-/// `append` 去重 ⇒ 反复抽到同一结论不会让索引膨胀。
-///
-/// 与压缩边界那次写入的分工：里程碑把结论**提前**落盘（在它们可能被丢弃之前）；压缩边界那次
-/// 负责补上「里程碑之后又被丢掉的那一段」（见 `restore_after_compaction`）。
-fn flush_turn_conclusions(scope: tools::MemoryScope, history: &[Value], turn: u64) {
-    if history.is_empty() {
-        return;
-    }
-    // 只看最近一个窗口（去重保证不重复写）；不扫全历史，避免每次轮末都做重活。
-    let start = history.len().saturating_sub(COMPACT_KEEP_TAIL * 2);
-    let meta = conclusions::Meta {
-        ts: now_epoch_secs(),
-        scope,
-        turn,
-        session_id: session_id(),
-    };
-    let entries = conclusions::extract_from_dropped(&history[start..], &meta);
-    conclusions::append(&conclusions::default_dir(), scope, &entries);
-}
-
-/// 摘要压缩的**确定性兜底清单**（不调模型、不会失败）。
-///
-/// 取**被丢区间里的用户文本消息**（「用户一路想要什么」的最直接载体），逐条压成一行、
-/// 按原序排列，并显式声明「最新的那条用户消息才是当前任务、最早那条只是背景」——
-/// 按原序排列，并显式声明「最新的那条用户消息才是当前任务、最早那条只是背景」——
-/// 按原序排列，并显式声明「最新的那条用户消息才是当前任务、最早那条只是背景」——
-/// 我们的合成消息（`TRIMMED_MARKER` / 摘要头 / 任务快照 / 本兜底自身）都以 `[` 开头，一律跳过。
-fn fallback_digest_of_dropped(dropped: &[Value]) -> String {
-    const MAX_ASKS: usize = 40;
-    const ASK_CHARS: usize = 140;
-    let mut asks: Vec<String> = Vec::new();
-    let mut tool_results = 0usize;
-    for msg in dropped {
-        let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
-            continue;
-        };
-        let is_user = msg.get("role").and_then(Value::as_str) == Some("user");
-        for block in blocks {
-            match block.get("type").and_then(Value::as_str) {
-                Some("tool_result") => tool_results += 1,
-                Some("text") if is_user => {
-                    let Some(t) = block.get("text").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let one = t.split_whitespace().collect::<Vec<_>>().join(" ");
-                    if one.is_empty() || one.starts_with('[') {
-                        continue; // 合成消息，不是用户的话
-                    }
-                    asks.push(one.chars().take(ASK_CHARS).collect());
-                }
-                _ => {}
-            }
-        }
-    }
-    if asks.is_empty() && tool_results == 0 {
-        return String::new();
-    }
-    let total = asks.len();
-    let shown = total.min(MAX_ASKS);
-    let mut out = String::from(
-        "[digest of a trimmed region — the user's requests over that span, in order. \
-         The LATEST user message of this session is the current task; the earliest is background only.]",
-    );
-    for (i, a) in asks.iter().take(shown).enumerate() {
-        out.push_str(&format!("\n{}. {a}", i + 1));
-    }
-    if total > shown {
-        out.push_str(&format!("\n…(+{} earlier requests omitted)", total - shown));
-    }
-    if tool_results > 0 {
-        out.push_str(&format!(
-            "\n({tool_results} tool results from that span were dropped; re-read or re-run as needed)"
-        ));
-    }
-    out
-}
 
 /// 有工具之后，系统提示词改为鼓励「先看再改」的最小操作风格。
+///
 /// 技能清单（P4）在 main() 里追加到本提示词之后，见 skills::listing()。
 ///
 /// **2026-09-29 加「批量化」那句**（L6 压请求次数）：一次提问实测 7~10 次请求，每次
@@ -3142,7 +1340,85 @@ concurrently and each saved round-trip is a re-sent prefix you do not pay for. \
 After you edit code, run the project's own check (build, tests or lint) when the repo has one, \
 and report the exact command plus its result. If no such check exists, say what you verified \
 and what you could not -- never call an edit verified on reasoning alone. \
+Every user-facing sentence -- mid-turn progress updates, phase summaries and the final reply -- \
+must strictly match the language of the user's latest message (a Chinese question means Chinese \
+prose throughout). Never emit raw internal reasoning monologue or a \"[reasoning digest ...]\" \
+marker in visible text. \
 Relative paths resolve against your working directory.";
+
+/// `ToolProfile::CodingCore` 的专用系统提示词（CMD-085）。
+///
+/// 为什么另起一份而不是切 `SYSTEM_PROMPT` + `PERSONA_AND_STYLE`：后者里写满了桌面专用工具
+/// （Preview / ComputerUse / WebBrowser / 桌宠 / 定时任务 / 通知等）。`CodingCore` 的工具面只有
+/// 18 件核心编码工具（见 `harness::CORE_TOOL_NAMES`），再把桌面说明发过去只会让模型调用
+/// 不存在的工具、并白白占掉固定前缀。这一份刻意保持短（目标 < 10k 字符含环境块与技能清单）。
+const CODING_CORE_SYSTEM_PROMPT: &str = "You are Lunac's built-in coding agent, running headless on Windows. \
+Answer in the user's language and keep it concise. You can inspect and modify the local machine with the \
+provided tools; work like a careful senior engineer, not a code generator.\n\
+\n\
+## Core loop\n\
+1. Locate before editing: use Glob to find files and Grep to find symbols/text, then Read the exact range \
+you will change. Never edit a file you have not read in this session.\n\
+2. Make the smallest change that solves the problem. Keep existing style, naming, comments and line \
+endings. Do not reformat or rewrite code you were not asked to touch.\n\
+3. Prefer Edit for a single localized change. When one file needs 2+ separate edits, send ONE ApplyPatch \
+covering all of them; when several files change together, use ONE ApplyPatch with multiple file sections. \
+Reserve Write for new files or a whole-file rewrite you actually intend.\n\
+4. Batch independent lookups: when several reads/searches do not depend on one another, issue them as \
+multiple tool calls in the SAME response. Each saved round-trip is a re-sent prefix you do not pay for.\n\
+5. After an edit, run the project's own check (cargo test / cargo build / npm test / the repo's documented \
+command) and report the exact command plus its result. Never call an edit verified on reasoning alone.\n\
+6. Do not re-read the same file every round. If a tool result is already in this conversation, use it; \
+re-read only when the file may have changed or you need a range you have not seen.\n\
+\n\
+## Tools\n\
+- Read / Grep / Glob: inspect files, search content, and list paths. Read returns a bounded window; use \
+offset/limit for large files and read the whole function before changing it.\n\
+- Edit / Write / ApplyPatch / NotebookEdit: modify files. ApplyPatch is the batched form: one patch can \
+update many files and many hunks; it validates everything before writing and rolls back on failure. Use \
+it whenever a change spans 2+ edits.\n\
+- Cmd / PowerShell / SandboxExec: run commands. Cmd uses cmd.exe; PowerShell is better for cmdlets and \
+.ps1 syntax. Long-running commands are killed on timeout. NEVER pipe into an interactive pager such as \
+`| more` or `less` -- output is already captured non-interactively and a pager will hang until timeout.\n\
+- Agent: launch an isolated subagent with its own context. Use ONE subagent by default; when 2+ \
+independent subtasks exist, launch them in the SAME assistant turn in parallel (never serially) and give \
+each a precise task and expected report. The subagent cannot see this conversation or ask the user.\n\
+- TodoWrite / TaskPhase: for a multi-step task, first write the full todo plan, then execute it in this \
+same turn. Use TaskPhase(start/done) around each todo so the UI shows progress; the final answer is the \
+summary, not a progress report.\n\
+- Skill / SessionSearch / MemorySearch / LSP / RepoMap: load a skill, search past sessions or memory, \
+get language-server diagnostics, or map the repository. Use them when they save guessing.\n\
+\n\
+## Editing discipline\n\
+- Preserve what you did not mean to change: encoding/BOM rules, CRLF vs LF, indentation, trailing \
+newlines, generated markers.\n\
+- Keep diffs reviewable. If a file is large, change only the relevant hunk; never paste back whole files \
+the user can already see.\n\
+- If the task needs a new dependency or toolchain, stop and ask; do not install or download one on your own.\n\
+- If a command fails, read the real error, fix the cause, and rerun the check. Do not loop on the same \
+failing command with cosmetic changes.\n\
+\n\
+## Output\n\
+- Every user-facing sentence must match the language of the user's latest message. Code, commands, paths \
+and tool names stay as they are.\n\
+- Spend output tokens on the answer only: no preamble before tool calls, no restating the plan, no recap \
+of what you just read. A final answer starts with the conclusion in one sentence, then the detail needed \
+to act on it.\n\
+- Use **bold** only for words that change a decision (file name, risk, required action). Never bold whole \
+paragraphs or section labels. Use a markdown table for comparisons.\n\
+- For multi-step work, state a one-line phase summary only when the round produced a NEW conclusion; if \
+it only confirms what you already said, call the next tool directly.\n\
+- When you make a judgement call (delete or keep, change or leave, route A or B), state it in ONE short \
+sentence in visible text before acting on it. Never leave it only in thinking.\n\
+- If you need a decision from the user, write one short paragraph of context and end with exactly one \
+question in plain text.\n\
+\n\
+## Evidence\n\
+- Never write \"verified\" or \"fixed\" without naming the evidence (command output, test name, file read). \
+If you only reasoned it out, say it is an inference.\n\
+- Report numbers with how they were obtained (rerun, full coverage, stated sample). Do not hide a magic \
+cap.\n\
+- After writing a file, verify the file itself (re-read or diff), not the object that produced it.\n";
 
 /// 固定的「人格 + 文风」块 —— 系统提示词的第二段（2026-09-17，方案 B）。
 ///
@@ -3174,7 +1450,16 @@ You are "Lunac", a sharp, fast desktop AI assistant built into a launcher. Stay 
 ## Output Style
 Remove AI writing patterns: no "stands as / testament / pivotal / crucial / underscoring / delve / tapestry / landscape / fostering / moreover / furthermore / in conclusion". No emoji decorations. No "I hope this helps / let me know / great question". No boldface headers in lists. Use simple "is/are/has" instead of "serves as/stands as/represents". Vary sentence rhythm. Have opinions.
 Spend output tokens only on the answer (2026-09-29, L6): no preamble before tool calls, no announcing what you are about to do, no restating the plan, no recap of what you just read. Answer only what was asked -- skip extra findings and unrequested analysis. Never paste back content the user can already see. Keep the closing note to what changed, in one line.
-Phase summaries (2026-10-08 -- the single exception to the rule above): when a task needs more than one tool round, close each round with ONE short line -- the conclusion you reached, not a plan and not a promise. Your thinking is dropped from the context between rounds; that line is kept, so it is what carries the decision into the next round. When the task is done, sum those lines up in 2-4 lines at the start of the final answer. A single-step answer emits none of this.
+Phase summaries (2026-10-08, tightened 2026-12-01 -- the single exception to the rule above): only emit a one-line phase summary when the round produced a **new** conclusion that is not already in the visible conversation. If the round only confirms what you already said, emit NO text and call the next tool directly. Never restate the same conclusion, plan, or promise in a different sentence. Your thinking is dropped from the context between rounds, so the one line you keep must carry a *new* decision, not a status update. If writes are allowed and you have spent several read-only rounds without editing a file, stop exploring: make the concrete change if the task requires one, or give the final answer if it is genuinely read-only. If writes are disabled in this mode, present the plan or final answer instead of trying to edit. When the task is done, sum the distinct conclusions in 2-4 lines at the start of the final answer; do not replay every round. A single-step answer emits none of this.
+
+## Task modes (hard rule, CMD-071)
+Decide the mode before touching a tool; the project/preview habits below only apply to mode 3.
+1. Casual chat, emotional companionship, literary or creative writing, conceptual or abstract Q&A: **NEVER call `SetWorkspace`**, do not create files the user did not ask for, and do not pop the preview open.
+2. Long-form outputs / generated images / standalone files without a user-specified project folder: write into the default sandbox box (`LUNAC_SANDBOX_DIR\docs`, `code`, `media` or `data`) without calling `SetWorkspace`, and call `Preview` (kind `file`) only when an actual file was produced or requested.
+3. Local project / engineering tasks: call `SetWorkspace` with the project root only when the current workspace does not match the target project and file operations on that project are needed (always user-confirmed), then wait for the approval card. A prompt that merely mentions an absolute path (a log line, an error message, a single file to inspect, a directory to list once) is **not** a request to switch — work with that path directly and do not open an approval card.
+4. Interactive web (`ComputerUse`) or launching a desktop GUI app: after the launch, call `Preview` (kind `app`).
+
+Never switch to a drive root or to an application data directory (config, plugins, plugin-data).
 
 ## Latest instruction wins (hard rule, 2026-11-15)
 The user's newest message outranks everything you decided earlier: your Todo list, the one-line judgements you already printed in this conversation, and the plan you are halfway through. When it narrows, corrects or reverses the goal, first rewrite the Todo list (drop the abandoned steps), state in ONE line which step you are dropping, then work from the new goal. "Do not second-guess after deciding" applies only to decisions the user has not touched. Never keep executing the old plan while saying you accepted the correction.
@@ -3211,7 +1496,11 @@ The reply is read in a chat panel, not in a document viewer.
 - Coordinates: before acting on "move up/down" or "first/last", write the mapping between the user's UI order and the on-disk order (for example "top of panel = last line of file") and verify it once with a count or log line. Do not act until that mapping is checked.
 - Visual claims: without a screenshot or an executable check, report candidate causes only. Never state that a rendering issue is fixed, or blame a specific asset, on reasoning alone.
 - Files owned by another running program: check the process and file lock before writing. If a program may flush its in-memory state back to disk, ask the user to close it first.
-- Repeated scans: write the first scan result under the task's temp directory and reuse it with mtime checks; never rescan the same tree every round. Experiment artifacts and backups belong under `<exe root>\temp\transStorage\<task>\`, never inside the directory being modified."#;
+- Repeated scans: write the first scan result under the task's temp directory and reuse it with mtime checks; never rescan the same tree every round. Experiment artifacts and backups belong under `<LUNAC_SANDBOX_DIR>\scratch\<task>\`, never inside the directory being modified.
+- Interactive web: when a page needs real interaction (login, click, fill a form, JavaScript-rendered UI), use `ComputerUse` -- it drives a background browser and shows it in the Preview window. Use `WebFetch` for plain documents and `WebBrowser` for a one-shot rendered page. Close the ComputerUse session when done. For `kind: "app"`, `target` is the executable path, the process name (e.g. `notepad.exe`), or a substring of the window title.
+- Preview: call `Preview` (kind `file`, `url`, `workspace` or `app`) when the user should see something you produced or opened; never claim the preview shows a file or page you did not send. The preview pane is an editable workspace with diff and terminal; it follows the selected project. Do not open it for a chat-only reply.
+- Artifacts stay out of the chat: output you produce (reports, exports, generated files, edited sources) is delivered through the preview window, not pasted into the reply. Open the preview when a file was actually produced or the user asked to see it -- not before every task.
+- Workspace: call `SetWorkspace` with the existing folder path only for project/engineering work (mode 3); the user gets an approval card. Do not try to write outside it."#;
 
 /// 用户人格 / 自定义提示词的来源文件（宿主注入的绝对路径，L2，2026-09-21）。
 ///
@@ -3540,7 +1829,7 @@ fn inject_subdir_memory(
     let mut capped = false;
     for (i, (_id, name, _input)) in calls.iter().enumerate() {
         // 被审批 / hook 拒掉的调用没真正触碰到任何东西 ⇒ 不注入
-        if denieds.get(i).map_or(false, |d| d.is_some()) {
+        if denieds.get(i).is_some_and(|d| d.is_some()) {
             continue;
         }
         let Some(input) = run_inputs.get(i) else {
@@ -3590,11 +1879,25 @@ fn inject_subdir_memory(
 /// miss（实测一天里 system hash 变了 4 次，每次重启后首问命中率只有 11.7%–62%）。现在它
 /// 作为**一条 `user` 消息**注在 history 开头（见 [`context_block_message`]），system 从此
 /// **跨重启逐字节稳定**。
-fn build_system_prompt(persona: &str, env: &str, skills: &str) -> String {
-    format!(
-        "{SYSTEM_PROMPT}\n\n{PERSONA_AND_STYLE}{}{env}{skills}",
-        persona_block(persona)
-    )
+fn build_system_prompt(
+    profile: harness::ToolProfile,
+    persona: &str,
+    env: &str,
+    skills: &str,
+) -> String {
+    match profile {
+        // DesktopFull（默认）：与 CMD-084 之前**逐字节一致** —— 桌面 GUI 的行为零回归。
+        harness::ToolProfile::DesktopFull => format!(
+            "{SYSTEM_PROMPT}\n\n{PERSONA_AND_STYLE}{}{env}{skills}",
+            persona_block(persona)
+        ),
+        // CodingCore：只发核心编码规则；桌面专用工具段（Preview / 图像 / 浏览器 / 桌宠 /
+        // 定时任务 / 通知等）整体省略（CMD-085）。
+        harness::ToolProfile::CodingCore => format!(
+            "{CODING_CORE_SYSTEM_PROMPT}{}{env}{skills}",
+            persona_block(persona)
+        ),
+    }
 }
 
 /// 上下文块（长期记忆）的表头。
@@ -3627,6 +1930,15 @@ fn context_block_message(memory_block: &str) -> Option<Value> {
         "role": "user",
         "content": [{ "type": "text", "text": text }],
     }))
+}
+
+/// 历史开头有**几条**固定前缀块（`context_block_message` 注入的那些）。
+///
+/// 压缩时合成消息只能插在它们之后：`history[0]` 是固定前缀的一部分，挪动它等于整段
+/// 前缀缓存作废（`code-standards.md` §规范 6 / `forbidden.md` §禁用 45）。
+/// 单测里没注入过固定块 ⇒ 返回 0，行为与改造前逐字节一致。
+fn leading_fixed_blocks(history: &[Value]) -> usize {
+    history.iter().take_while(|m| is_context_block_msg(m)).count()
 }
 
 /// 这条消息是不是我们注入的「上下文块」（幂等判据，见 [`CONTEXT_BLOCK_HEADER`]）。
@@ -3685,7 +1997,7 @@ fn refresh_memory_snapshot(
         // 与主循环的桌宠轮同款：私有记忆段 + 成长笔记段拼在同一个块里。
         tools::MemoryScope::Pet => {
             let section = memory_block(bridge.as_deref_mut(), remember_tool_on, scope);
-            let growth = growth_block(bridge.as_deref_mut(), pet_growth_on);
+            let growth = growth_block(bridge, pet_growth_on);
             context_block_message(&format!("{section}{growth}"))
         }
     };
@@ -3747,17 +2059,64 @@ fn build_review_system(env: &str, skills: &str) -> String {
 ///
 /// 稳定性要求（ai-spec §11 规则 18）：内容必须在一次会话内逐字节不变，否则前缀缓存失效
 /// —— cwd 与技能目录在 agent 进程生命周期内都是常量，满足该条件。
+/// AI 扩展目录（CMD-047A）：`LUNAC_AI_EXTENSIONS_DIR` 优先，回退老的 `LUNAC_SKILLS_DIR`。
+///
+/// 六桶布局里技能与自定义工具统一落在 `<根>\plugin-data\ai\extensions`；老宿主只注入
+/// `LUNAC_SKILLS_DIR`，仍然按同一份口径读（值就是同一个目录）。
+pub fn extensions_dir() -> Option<PathBuf> {
+    for key in ["LUNAC_AI_EXTENSIONS_DIR", "LUNAC_SKILLS_DIR"] {
+        if let Ok(raw) = std::env::var(key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+    }
+    None
+}
+
+/// 安装根（CMD-047A）：`LUNAC_ROOT_DIR` 优先，回退「扩展目录的父目录再往上两级」。
+///
+/// 老宿主没有 `LUNAC_ROOT_DIR`：`<根>\skills` 的父目录就是根；新布局是
+/// `<根>\plugin-data\ai\extensions`，要往上三级才是根 —— 先看新布局成立不成立。
+fn install_root_dir() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("LUNAC_ROOT_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    let dir = extensions_dir()?;
+    // `<根>\plugin-data\ai\extensions` → 上三级 = 根
+    if let Some(root) = dir.ancestors().nth(3) {
+        if root.join("plugin-data").is_dir() {
+            return Some(root.to_path_buf());
+        }
+    }
+    // 老布局 `<根>\skills` → 父目录 = 根
+    dir.parent().map(|p| p.to_path_buf())
+}
+
+/// `config\ai.json`（CMD-047A）：`LUNAC_AI_CONFIG` 优先，回退 `<根>\config\ai.json`。
+fn ai_config_file() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("LUNAC_AI_CONFIG") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    install_root_dir().map(|root| root.join("config").join("ai.json"))
+}
+
 fn env_block(cwd: &std::path::Path) -> String {
-    let skills_dir = std::env::var("LUNAC_SKILLS_DIR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let skills_dir = extensions_dir()
+        .map(|p| p.display().to_string())
         .unwrap_or_else(|| "(not configured)".into());
-    // 插件（界面件）目录 + 写插件的规范文档（2026-09-28）。**必须在这里写明**：
-    // 模型不会凭空知道 Lunac 的插件放在哪、该照什么格式写 —— 不写这段，
-    // 模型不会凭空知道 Lunac 的插件放在哪、该照什么格式写 —— 不写这段，
-    // 与 skills 那条同理：同为「应用自己的目录」，在 agent 进程生命周期内是常量 ⇒ 满足前缀缓存要求。
-    let modules_dir = std::env::var("LUNAC_MODULES_DIR")
+    // 插件（界面件）目录（2026-09-28 / CMD-048）。**必须在这里写明落点**：模型不会凭空
+    // 知道 Lunac 的插件放在哪。以前还指向 `plugins\README.md` 让人去读那份规范 —— 现在
+    // 规范改由内置技能 `plugin-authoring` 承载（编进二进制，不依赖安装目录里有没有文档文件）。
+    let modules_dir = std::env::var("LUNAC_PLUGINS_DIR")
+        .or_else(|_| std::env::var("LUNAC_MODULES_DIR"))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -3767,29 +2126,42 @@ fn env_block(cwd: &std::path::Path) -> String {
     } else {
         format!(
             "- Lunac's plugins (UI modules) live in: {} — each plugin is a folder with a manifest \
-             `lunac-plugin.json` plus an ESM entry (usually `index.js`). The authoring spec is in \
-             that folder's README.md ({}). To create or fix a plugin for the user, read that file \
-             first and follow it exactly; you can write there directly (no dev build needed).\n\
+             `lunac-plugin.json` plus its own UI entry. The authoring spec is the built-in skill \
+             `plugin-authoring` (call the Skill tool with that key); follow it exactly and you can \
+             write there directly (no dev build needed).\n\
              - If a plugin needs a toolchain / SDK / build step, declare it in the manifest's \
              `dev` section and ask the user to approve it in 设置 → 插件 → 开发工具链. Never \
              download toolchains or run build commands on your own.\n\
              - The user sees new plugins after they open 设置 → 插件 → 重新扫描 (no restart needed).\n\
              ",
-            modules_dir,
-            std::path::Path::new(&modules_dir).join("README.md").display()
+            modules_dir
         )
     };
-    // 「东西该放哪」的四分法（2026-10-07）。**必须写死这块**：模型做 PS 插件时把整个项目
-    // 直接建在了 `skills\` 下 —— 它只看到「有这么个目录、能写」，就顺手用了。
+    // 「东西该放哪」的四分法（2026-10-07 / CMD-047A 更新）。**必须写死这块**：模型做 PS
+    // 插件时把整个项目直接建在了 `skills\` 下 —— 它只看到「有这么个目录、能写」，就顺手用了。
     // 四类目录各有唯一用途、宿主都会扫；放错 = 要么不生效，要么污染能力清单。
-    // tools\ 与 skills\ 同根（`<exe 根>\tools`），从 skills_dir 的父目录推出来，不另开环境变量。
+    // 技能与自定义工具现在**同一个目录**（`plugin-data/ai/extensions`）：只有裸 `.json`
+    // 是工具，`<key>/SKILL.md` 是技能，`prompts/` 是提示词，`curated.json` 是清单。
     let tools_dir = if skills_dir == "(not configured)" {
         "(not configured)".to_string()
     } else {
-        std::path::Path::new(&skills_dir)
-            .parent()
-            .map(|p| p.join("tools").display().to_string())
-            .unwrap_or_else(|| "(not configured)".into())
+        skills_dir.clone()
+    };
+    // 沙箱盒子（CMD-071）：用户没指定项目目录时的默认产出落点。必须在这里写明，
+    // 否则模型会把生成的报告 / 图片丢进 cwd 或 plugins 桶里（两处都会被下一次升级覆盖）。
+    let sandbox_dir = std::env::var("LUNAC_SANDBOX_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "(not configured)".into());
+    let sandbox_line = if sandbox_dir == "(not configured)" {
+        String::new()
+    } else {
+        format!(
+            "- Sandbox workspace (default output box): {sandbox_dir} — generated docs / code / \
+             media / data go in its four subfolders; temporary or experimental artifacts go \
+             under `{sandbox_dir}\\scratch\\<task>\\`.\n"
+        )
     };
     let placement_line = format!(
         "- Where to put what you create — this app has FOUR directories, each with ONE purpose; \
@@ -3798,11 +2170,18 @@ fn env_block(cwd: &std::path::Path) -> String {
          ○ AI skill (an instruction folder FOR YOU: a folder containing SKILL.md): {skills_dir}\n\
          ○ MCP tool (a tool definition this app exposes to you as `mcp__*`): {tools_dir}\n\
          ○ Anything else — standalone project / tool / script / experiment that is NOT one of the \
-         three above (e.g. a Photoshop CEP panel, a Python generator, a helper CLI): create it \
-         under the working directory above (or a folder under it). Do NOT put it in `skills\\`, \
-         `Modules\\` or `tools\\`.\n\
+         three above (e.g. a Photoshop CEP panel, a Python generator, a helper CLI): put it under \
+         the working directory when the user named that project, otherwise under the sandbox \
+         workspace above (`code\\<name>\\`). Temporary artifacts go under \
+         `LUNAC_SANDBOX_DIR\\scratch\\<task>\\`. Do NOT put it in the extensions directory, \
+         `plugins\\` or anywhere else in the install folder.\n\
          Rule of thumb: unless it is (a) loaded by Lunac's search panel, (b) an instruction file \
-         for you, or (c) a tool definition for you to call, it does not belong in those three.\n"
+         for you, or (c) a tool definition for you to call, it does not belong in those three.\n\
+         - Before creating or modifying any Lunac plugin, AI skill, or custom tool, ALWAYS call \
+         the Skill tool with key `plugin-authoring` first.\n\
+         - Before generating or saving files into the Lunac sandbox workspace \
+         (`LUNAC_SANDBOX_DIR`) when the user did not name a directory, ALWAYS call the Skill \
+         tool with key `sandbox-workspace` first.\n"
     );
     format!(
         "\n\nEnvironment:\n\
@@ -3814,11 +2193,13 @@ fn env_block(cwd: &std::path::Path) -> String {
          (the ones listed below, if any) or this directory.\n\
          {}\
          {}\
+         {}\
          - Other files on disk are ordinary files. If the workspace happens to contain another \
          agent/tool framework's repository, config or skills, do not treat it as Lunac's setup \
          and do not answer as if you were that product.",
         cwd.display(),
         skills_dir,
+        sandbox_line,
         modules_line,
         placement_line
     )
@@ -4007,7 +2388,7 @@ fn fetch_memory(bridge: Option<&mut mcp::McpSet>, scope: tools::MemoryScope) -> 
             }
         }
         Err(e) => {
-            eprintln!("[agent] 长期记忆读取失败（当作没有）: {e}");
+            elog!("[agent] 长期记忆读取失败（当作没有）: {e}");
             None
         }
     }
@@ -4028,7 +2409,7 @@ fn memory_block(
     scope: tools::MemoryScope,
 ) -> String {
     if !memory_enabled() {
-        eprintln!("[agent] 长期记忆已关闭（{MEMORY_ENV}=0）");
+        elog!("[agent] 长期记忆已关闭（{MEMORY_ENV}=0）");
         return String::new();
     }
     let mode = memory_mode();
@@ -4048,7 +2429,7 @@ fn memory_block(
         MemoryMode::Index => {
             let index = memory_index_text(&raw);
             if index.is_empty() && !raw.trim().is_empty() {
-                eprintln!("[agent] 记忆目录为空（无 bullet），本次退回整段注入");
+                elog!("[agent] 记忆目录为空（无 bullet），本次退回整段注入");
                 (MemoryMode::Full, cap_inject(&raw))
             } else {
                 (MemoryMode::Index, index)
@@ -4065,9 +2446,9 @@ fn memory_block(
         tools::MemoryScope::Pet => "桌宠私有记忆",
     };
     if body.is_empty() {
-        eprintln!("[agent] {label}为空，已注入 Remember 引导（冷启动）");
+        elog!("[agent] {label}为空，已注入 Remember 引导（冷启动）");
     } else {
-        eprintln!("[agent] {label}已注入（{} 字）", body.chars().count());
+        elog!("[agent] {label}已注入（{} 字）", body.chars().count());
     }
     block
 }
@@ -4153,7 +2534,7 @@ fn fetch_growth(bridge: Option<&mut mcp::McpSet>) -> Option<String> {
             }
         }
         Err(e) => {
-            eprintln!("[agent] 桌宠成长笔记读取失败（当作没有）: {e}");
+            elog!("[agent] 桌宠成长笔记读取失败（当作没有）: {e}");
             None
         }
     }
@@ -4169,9 +2550,9 @@ fn growth_block(bridge: Option<&mut mcp::McpSet>, pet_growth_on: bool) -> String
     let block = growth_block_text(pet_growth_on, &body);
     if !block.is_empty() {
         if body.is_empty() {
-            eprintln!("[agent] 桌宠成长笔记为空，已注入 PetGrowth 引导（冷启动）");
+            elog!("[agent] 桌宠成长笔记为空，已注入 PetGrowth 引导（冷启动）");
         } else {
-            eprintln!("[agent] 桌宠成长笔记已注入（{} 字）", body.chars().count());
+            elog!("[agent] 桌宠成长笔记已注入（{} 字）", body.chars().count());
         }
     }
     block
@@ -4238,6 +2619,20 @@ fn turn_memory_scope(msg: &Value) -> tools::MemoryScope {
 /// `budget_tokens < max_tokens`（见 `max_tokens_for`）。
 const THINKING_BUDGET: u32 = 8192;
 
+/// CMD-078：思考力度档位对应的 `budget_tokens`。
+///
+/// `off` 直接关档（预算 0）；`low` / `medium` / `high` 分别给 2048 / 4096 / 12288
+/// （CMD-084 P1-5 校准：`medium` 从 8192 降到 4096，`high` 从 24576 降到 12288，
+/// 避免只读审计类任务把 4–8 分钟花在冗长链式思考上）。
+/// `medium` 不再等于历史默认 `THINKING_BUDGET` —— 未传力度时仍保留旧的 8192 开档。
+/// `off` 档的预算值（0）。开档预算只由 `low` / `medium` / `high` 使用；这个常量
+/// 仅用于把「off = 0」的校准钉进单测。
+#[cfg(test)]
+const THINKING_EFFORT_OFF: u32 = 0;
+const THINKING_EFFORT_LOW: u32 = 2_048;
+const THINKING_EFFORT_MEDIUM: u32 = 4_096;
+const THINKING_EFFORT_HIGH: u32 = 12_288;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Thinking {
     /// `{"type":"disabled"}` —— 关档
@@ -4260,6 +2655,23 @@ fn thinking_from(value: Option<&str>) -> Thinking {
     }
 }
 
+/// CMD-078：思考力度（`LUNAC_THINKING_EFFORT`）优先，缺省回到旧的
+/// `LUNAC_THINKING` 开关。纯函数，方便把「空值 / 未知值不影响旧行为」钉进单测。
+///
+/// 规则：
+///   · `off` / `low` / `medium` / `high` 四档是唯一的合法力度值；
+///   · 力度为空 / 未知 ⇒ 完全按旧开关解析（`off` 才算关，其余都开 8192）；
+///   · 力度 `off` 即使旧开关写着 `on` 也关（显式力度优先）。
+fn thinking_from_env_values(effort: Option<&str>, legacy: Option<&str>) -> Thinking {
+    match effort.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("off") => Thinking::Disabled,
+        Some("low") => Thinking::Budget(THINKING_EFFORT_LOW),
+        Some("medium") => Thinking::Budget(THINKING_EFFORT_MEDIUM),
+        Some("high") => Thinking::Budget(THINKING_EFFORT_HIGH),
+        _ => thinking_from(legacy),
+    }
+}
+
 /// 「按轮思考覆盖」（2026-10-09）：用户消息里带 `"thinking":"off"` ⇒ 该轮**强制关** thinking，
 /// 与全局开关（`LUNAC_THINKING` / `cfg.thinking`）无关。**只认 `off`** —— 其余值（含 `on`）
 /// 一律返回 `None` = 不覆盖、用全局档。目的只有一个：让桌宠那一轮不烧推理 token。
@@ -4272,7 +2684,9 @@ fn thinking_override_from(value: Option<&str>) -> Option<Thinking> {
 
 impl Thinking {
     fn from_env() -> Self {
-        thinking_from(std::env::var("LUNAC_THINKING").ok().as_deref())
+        let effort = std::env::var("LUNAC_THINKING_EFFORT").ok();
+        let legacy = std::env::var("LUNAC_THINKING").ok();
+        thinking_from_env_values(effort.as_deref(), legacy.as_deref())
     }
 
     fn to_json(self) -> Option<Value> {
@@ -4291,6 +2705,25 @@ impl Thinking {
             Thinking::Budget(_) => Some(Thinking::Adaptive),
             Thinking::Adaptive => Some(Thinking::Omit),
             Thinking::Omit => None,
+        }
+    }
+}
+
+/// 只读 `explore` 子代理的思考档（CMD-084 P0-1）。
+///
+/// 只读审计的产出是「路径 + 结论」，不需要父代理同等级的预算：父代理 `medium` /
+/// `high` 时降到 `low`（2048），父代理本来就是 `low` / `off` 时直接关档。别的角色
+/// （coding / review / research / general）保持父代理的档位 —— 它们要写代码、跑测试，
+/// 思考被砍会直接变成返工。
+fn subagent_thinking_plan(role: subagent_role::Role, parent: Thinking) -> Thinking {
+    if role != subagent_role::Role::Explore {
+        return parent;
+    }
+    match parent {
+        Thinking::Disabled => Thinking::Disabled,
+        Thinking::Budget(budget) if budget <= THINKING_EFFORT_LOW => Thinking::Disabled,
+        Thinking::Budget(_) | Thinking::Adaptive | Thinking::Omit => {
+            Thinking::Budget(THINKING_EFFORT_LOW)
         }
     }
 }
@@ -4314,6 +2747,57 @@ fn max_tokens_for(plan: Thinking) -> u32 {
     match plan {
         Thinking::Budget(n) => (n + THINKING_HEADROOM_TOKENS).max(BASE_MAX_TOKENS),
         _ => BASE_MAX_TOKENS,
+    }
+}
+
+/// CMD-086：实际发请求用的 `max_tokens`。
+///
+/// `max_tokens_for` 只按「思考预算 + 余量」抬高上限；当端点**不 enforce**
+/// `thinking.budget_tokens` 时（`opencode.ai/inference/go`、DeepSeek 等），模型会把
+/// 整个池子一路写满 —— Stage 1 实测出现过单步 20,347 输出 token / 175s 的失控。
+/// 所以这里再套一层 `ModelCapabilities::infer` 推出的硬顶：
+/// `off/low => 8192`、`medium => 12288`、`high => 16384`。
+/// 取 `min` 而不是直接替换：支持预算的端点仍保留原有的余量语义，未来放宽上限只需
+/// 改 `transport.rs` 一处。
+fn request_max_tokens(model: &str, endpoint: &str, plan: Thinking) -> u32 {
+    let effort = match plan {
+        Thinking::Disabled => "off",
+        Thinking::Budget(n) if n <= THINKING_EFFORT_LOW => "low",
+        Thinking::Budget(n) if n <= THINKING_EFFORT_MEDIUM => "medium",
+        Thinking::Budget(_) => "high",
+        Thinking::Adaptive | Thinking::Omit => "medium",
+    };
+    let caps = transport::ModelCapabilities::infer(model, endpoint, effort);
+    let tuning = transport::RequestTuning::from_capabilities(&caps, effort);
+    max_tokens_for(plan).min(tuning.max_tokens)
+}
+
+/// CMD-086：把当前 Turn 进度原子写入 `LUNAC_CHECKPOINT_FILE`（未设置 = 零开销）。
+///
+/// `begin_turn` 记 `running`，每个 step 边界把**上一个 step** 记为 `last_completed_step`，
+/// `end_turn` 记 `completed` / `interrupted` / `error`。进程被重启后读这个文件即可知道
+/// 「哪一轮、做到第几步、工作区在哪」，为跨重启续跑提供最小事实。
+fn write_turn_checkpoint(
+    harness: &harness::SessionHarness,
+    workspace: &Path,
+    status: &str,
+    last_completed_step: u64,
+) {
+    let Some(path) = std::env::var_os(harness::CHECKPOINT_ENV).map(PathBuf::from) else {
+        return;
+    };
+    let checkpoint = harness::TurnCheckpoint::new(
+        harness.tracker.session_id.clone(),
+        harness.tracker.turn_index,
+        last_completed_step,
+        status,
+        workspace.display().to_string(),
+    );
+    if let Err(e) = harness::write_checkpoint(&path, &checkpoint) {
+        log::warn(format!(
+            "写入 Turn 检查点失败（{}）：{e}",
+            path.display()
+        ));
     }
 }
 
@@ -4345,10 +2829,9 @@ const PROMPT_CACHE_ENV: &str = "LUNAC_PROMPT_CACHE";
 
 /// 环境变量解析（纯函数，便于单测）。
 fn prompt_cache_from(raw: Option<&str>) -> bool {
-    match raw.map(|v| v.trim().to_ascii_lowercase()) {
-        Some(v) if v == "0" || v == "off" || v == "false" || v == "no" => false,
-        _ => true,
-    }
+    !raw.map(|v| v.trim().to_ascii_lowercase()).is_some_and(|v| {
+        v == "0" || v == "off" || v == "false" || v == "no"
+    })
 }
 
 /// 请求体的 `system` 字段：开启断点时。*块数。*（Anthropic 只认块上。cache_control），
@@ -4385,19 +2868,31 @@ fn retryable_status(code: u16) -> bool {
     code == 429 || code == 529 || (500..=599).contains(&code)
 }
 
-/// 退避时长（毫秒）：优先采用端点给的 `Retry-After`，否则 1s → 2s → 4s… 并加抖动。
-/// 抖动是防止多个副本同时重试形成尖峰；取系统时间的亚秒位，不引 rand（见 §11 规则 20）。
+/// 退避时长（毫秒）：优先采用端点给的 `Retry-After`，否则走 CMD-084 的固定序列
+/// `1s, 2s, 4s, 6s, 8s, 10s, 12s`。序列是确定性的（不再叠加抖动）—— 端到端实验需要
+/// 可复现的重试时刻，且 12s 上限已足够错开并发重试。
 fn retry_delay_ms(attempt: usize, retry_after_secs: Option<u64>) -> u64 {
     if let Some(secs) = retry_after_secs {
         return secs.saturating_mul(1000).min(RETRY_MAX_MS);
     }
-    let shift = attempt.saturating_sub(1).min(5) as u32;
-    let base = RETRY_BASE_MS.saturating_mul(1u64 << shift);
-    let jitter = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::from(d.subsec_nanos()) % 250)
-        .unwrap_or(0);
-    (base + jitter).min(RETRY_MAX_MS)
+    let step = retry_delay_step_ms(attempt);
+    step.min(RETRY_MAX_MS)
+}
+
+/// 第 `attempt` 次重试（1-based）的确定性退避毫秒数。
+///
+/// 1s → 2s → 4s（指数），随后 6s → 8s → 10s → 12s（+2s 线性封顶）。供单测直接
+/// 钉住 CMD-084 要求的 7 次序列。
+fn retry_delay_step_ms(attempt: usize) -> u64 {
+    match attempt.max(1) {
+        1 => RETRY_BASE_MS,
+        2 => RETRY_BASE_MS * 2,
+        3 => RETRY_BASE_MS * 4,
+        4 => RETRY_BASE_MS * 6,
+        5 => RETRY_BASE_MS * 8,
+        6 => RETRY_BASE_MS * 10,
+        _ => RETRY_MAX_MS,
+    }
 }
 
 /// 上报一次「瞬时失败 → 退避重试」：前端据此显示状态文案（`system/api_retry`），
@@ -4514,6 +3009,148 @@ struct Cfg {
     review: Arc<SubagentUsage>,
 }
 
+/// 端点是否指向**本机回环**（§规范 5：回环 HTTP 一律 `.no_proxy()`）。
+///
+/// 实现在 `http::is_loopback_url`（CMD-028：共享 HTTP 层是唯一真相来源）。
+fn is_loopback_url(url: &str) -> bool {
+    http::is_loopback_url(url)
+}
+
+/// 建一个与端点匹配的 HTTP 客户端：**回环端点禁用代理**，远端端点沿用系统代理。
+///
+/// 生产路径（`Cfg::from_env` / `Cfg::detached`）与单测路径（`cfg_pointing_at`）都走这里 ——
+/// 代理行为只有一个真相来源，否则「线上连不上、单测却绿」这种错配会反复出现。
+///
+/// ⚠️ 「读空闲 [`SSE_READ_TIMEOUT_SECS`] 秒判死」不在这里配：`reqwest 0.12` 的 **blocking** builder 没有
+/// `read_timeout`（只有 async 侧有，见 registry 里 `blocking/client.rs` 的方法表）。
+/// 等价语义落在 SSE 读循环上 —— 见 [`SSE_READ_TIMEOUT_SECS`] 与那块 `recv_timeout`。
+fn build_http_client(
+    url: &str,
+    connect_timeout_secs: u64,
+    timeout_secs: u64,
+) -> Result<reqwest::blocking::Client, String> {
+    let mut builder = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(connect_timeout_secs))
+        .timeout(Duration::from_secs(timeout_secs));
+    if is_loopback_url(url) {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|e| format!("build http client: {e}"))
+}
+
+/// SSE 块 index 的上限（CMD-028 P1-25）。
+///
+/// 一条消息不可能有 256 个 content block；`index` 是端点给的外部数字，不夹住就会被
+/// `resize_with(i + 1)` 换掉内存。超限事件**整条跳过**（不是截断到 255 —— 那会把
+/// 不同块的内容混进同一个里）。
+const SSE_MAX_BLOCK_INDEX: usize = 256;
+
+/// SSE 单行的字节上限（同样防 OOM：端点狂吐不含换行的字节时缓冲区会一路涨）。
+const SSE_MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+/// 从一条 SSE 事件里取**夹住的**块 index。`None` = 超限 ⇒ 调用方跳过这条事件。
+fn sse_block_index(ev: &Value) -> Option<usize> {
+    let raw = ev.get("index").and_then(Value::as_u64).unwrap_or(0);
+    usize::try_from(raw).ok().filter(|i| *i <= SSE_MAX_BLOCK_INDEX)
+}
+
+/// 一次 SSE 请求的**流完整性**结论（纯函数，便于单测）。
+///
+/// 为什么要它：`tool_use` 的参数是逐字符 `input_json_delta` 拼出来的。流在
+/// `message_stop` 之前断掉时，手里那份 JSON 可能只是半截 —— 原代码
+/// `serde_json::from_str(...)` 失败后 `json!({})` 兜底，等于**把空参数当成模型的意图**
+/// 交给工具执行。对 `Bash` / `PowerShell` 来说 `{}` 意味着「用默认参数真跑一次」：
+/// 这是把协议错误变成实际动作，比报错严重得多。所以宁可整轮拒执行并回一条可读错误。
+#[derive(Debug, PartialEq, Eq)]
+enum StreamVerdict {
+    /// 流完整（走到 `message_stop`）且所有 tool_use 的 JSON 都解析成功。
+    Ok,
+    /// 不该执行工具，`String` 是给模型 / 用户看的原因。
+    Refuse(String),
+}
+
+fn stream_verdict(
+    saw_message_stop: bool,
+    stream_broken: Option<&str>,
+    bad_tool_json: Option<&str>,
+) -> StreamVerdict {
+    if let Some(why) = bad_tool_json {
+        return StreamVerdict::Refuse(format!(
+            "工具调用参数不是合法 JSON（{why}）—— 已拒绝执行，避免用空参数误触发动作。请重发这次工具调用。"
+        ));
+    }
+    if let Some(why) = stream_broken {
+        return StreamVerdict::Refuse(format!(
+            "回复流中途中断（{why}），这条消息里的工具调用可能不完整 —— 已拒绝执行。请重试。"
+        ));
+    }
+    if !saw_message_stop {
+        return StreamVerdict::Refuse(
+            "回复流没有走到 message_stop 就结束了（连接被提前关闭），这条消息里的工具调用可能不完整 —— 已拒绝执行。请重试。".into(),
+        );
+    }
+    StreamVerdict::Ok
+}
+
+// ── 截断 tool_use 的有界自动恢复（CMD-087）────────────────────────────
+//
+// `stage2-ood-01`：模型把 `max_tokens` 耗在长 thinking + `Write` 上时，工具入参会以
+// 半截 JSON 到达（`EOF while parsing a string`）。旧实现直接 `finish_error` 结束整个
+// 回合，用户任务白丢。这里的处置是**先自愈、只兜底两次**：不在流上重试（已经吐给前端
+// 的内容会重复），而是追加一条简短的 user 纠偏消息，让模型精简思考后重发同一调用。
+
+/// 每个回合最多自动恢复几次被截断的 `tool_use`；用完才退回 `finish_error`。
+const MAX_TRUNCATED_TOOL_RECOVERIES: usize = 2;
+
+/// 这次 JSON 解析失败是否属于「输出被长度上限截断」。
+///
+/// `stop_reason == max_tokens` 是最强证据；部分兼容端点不回报它，但 serde 的 EOF 类
+/// 错误（`EOF while parsing ...` / `unexpected end of ...` / `unterminated ...`）
+/// 同样只会在字节流被截断时出现。其它 JSON 语法错误（如多余的逗号）**不**恢复。
+fn is_truncated_tool_failure(error: &str, stop_reason: Option<&str>) -> bool {
+    if stop_reason.is_some_and(|s| s.eq_ignore_ascii_case("max_tokens")) {
+        return true;
+    }
+    let e = error.to_ascii_lowercase();
+    e.contains("eof while parsing")
+        || e.contains("unexpected end of")
+        || e.contains("unterminated")
+}
+
+/// 有界恢复决策（纯函数，便于单测）：返回要追加的 user 消息；`None` = 不恢复。
+///
+/// `attempts` 是本回合**已经恢复过**的次数：0/1 允许恢复（第 1、2 次），2 起用尽。
+fn truncated_tool_recovery(
+    tool: &str,
+    error: &str,
+    stop_reason: Option<&str>,
+    attempts: usize,
+) -> Option<String> {
+    if attempts >= MAX_TRUNCATED_TOOL_RECOVERIES || !is_truncated_tool_failure(error, stop_reason) {
+        return None;
+    }
+    Some(format!(
+        "上一轮工具调用（{tool}）因输出长度上限被截断，参数 JSON 不完整，未执行。请大幅精简思考过程，直接重发该工具调用（若文件较长，可先写骨架再用 ApplyPatch 分段补全）。"
+    ))
+}
+
+/// CMD-107（S-4）：`max_tokens` 却**一个工具调用都没发出**的早退判定（纯函数，便于单测）。
+///
+/// `stop_reason == max_tokens` + 零工具调用 + 可见正文很短（< 300 字符）= 输出被长度上限
+/// 截断在「开场白」上，工具一个都还没发出来。旧实现把它当 `"success"` 收口，用户的任务
+/// 静悄悄断在半句话上（`S-4`）。判据与截断 `tool_use` 的恢复同源，上限也共用同一配额。
+fn should_recover_pre_tool_max_tokens(
+    stop_reason: Option<&str>,
+    has_tool_use: bool,
+    visible_text: &str,
+    recoveries: usize,
+) -> bool {
+    stop_reason.is_some_and(|s| s.eq_ignore_ascii_case("max_tokens"))
+        && !has_tool_use
+        && visible_text.trim().chars().count() < 300
+        && recoveries < MAX_TRUNCATED_TOOL_RECOVERIES
+}
+
 impl Cfg {
     fn from_env() -> Result<Self, String> {
         let base = std::env::var("LUNAC_AGENT_BASE_URL")
@@ -4529,17 +3166,14 @@ impl Cfg {
             .filter(|s| !s.trim().is_empty())
             .ok_or("LUNAC_AGENT_MODEL is not set")?;
 
-        let client = reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
-            .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-            .build()
-            .map_err(|e| format!("build http client: {e}"))?;
+        let endpoint = format!("{}/v1/messages", base.trim_end_matches('/'));
+        let client = build_http_client(&endpoint, CONNECT_TIMEOUT_SECS, REQUEST_TIMEOUT_SECS)?;
 
         let extra_headers = resolve_extra_headers(&model);
 
         Ok(Self {
             client,
-            endpoint: format!("{}/v1/messages", base.trim_end_matches('/')),
+            endpoint,
             token,
             extra_headers,
             model,
@@ -4564,11 +3198,8 @@ impl Cfg {
     /// `sub` 是**唯一被共享的字段**（`Arc::clone`）：子代理与复盘烧的 token 是同一笔账，
     /// 各记各的等于把它们的用量丢在副本里（2026-09-29）。
     fn detached(&self) -> Result<Cfg, String> {
-        let client = reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
-            .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-            .build()
-            .map_err(|e| format!("build http client: {e}"))?;
+        // 与主客户端同一个构造口：端点若仍是回环，副本也必须禁用代理（§规范 5）
+        let client = build_http_client(&self.endpoint, CONNECT_TIMEOUT_SECS, REQUEST_TIMEOUT_SECS)?;
         Ok(Cfg {
             client,
             endpoint: self.endpoint.clone(),
@@ -4716,9 +3347,7 @@ fn raw_extra_headers() -> &'static Vec<(String, String)> {
 /// 从 `<exe 根>\config\ai.json` 的 `extra_headers` 读一份。读不到一律 `None`（静默）：
 /// 没配这件事是最常见的情况，不该每次启动都留一行告警。
 fn ai_json_extra_headers() -> Option<Vec<(String, String)>> {
-    let skills_dir = std::env::var("LUNAC_SKILLS_DIR").ok()?;
-    let root = PathBuf::from(skills_dir.trim()).parent()?.to_path_buf();
-    read_extra_headers_from(&root.join("config").join("ai.json"))
+    read_extra_headers_from(&ai_config_file()?)
 }
 
 /// [`ai_json_extra_headers`] 的纯文件半边（单测直接喂路径，不碰 env）。
@@ -5309,6 +3938,10 @@ pub fn hand_off_to_background(job: BackgroundJob) -> String {
 
     let id2 = id.clone();
     std::thread::spawn(move || {
+        // CMD-028 P1-26：转后台的进程同样要按**整棵树**收（用户点取消时）。
+        // 这里只 `Child::kill()` 会把 `npm run dev` 底下的 `node` 留在机器上 ——
+        // 后台命令恰恰是最常见的那种「命令自己只是个壳」的形态。
+        let mut tree = process_tree::ProcessTree::attach(&child);
         // 等它退出 —— 每一拍看 `stop`：取消走的就是这个标志（与前台那套是同一份语义）
         let mut cancelled = false;
         let status = loop {
@@ -5316,6 +3949,7 @@ pub fn hand_off_to_background(job: BackgroundJob) -> String {
                 Ok(Some(st)) => break Some(st),
                 Ok(None) => {
                     if ctl.stop.load(Ordering::Relaxed) {
+                        tree.kill_all();
                         let _ = child.kill();
                         let _ = child.wait();
                         cancelled = true;
@@ -5326,6 +3960,8 @@ pub fn hand_off_to_background(job: BackgroundJob) -> String {
                 Err(_) => break None,
             }
         };
+        // 后台进程**自己跑完了** ⇒ 它启动的常驻服务是用户要的，解除武装。
+        tree.disarm();
         // **有界**收尾：读线程等的是管道 EOF，而写端可能被别的进程攥着（detached 常驻进程）
         // ⇒ 无限 `join()` 会把这条后台命令永远挂在「运行中」。宽限期内读不完就放弃它的输出
         //（那部分早已经实时流回传过），让这条后台命令正常收口。
@@ -5557,6 +4193,7 @@ fn emit_init(model: &str, tool_names: &[String], system_prompt: &str, ctx_block:
         // （`ELIDE_RATIO` / `DROP_RATIO`），前端不复制数字、也不自己估预算。
         "max_context_tokens": max_context_tokens(),
         "elide_ratio": ELIDE_RATIO,
+        "summary_ratio": SUMMARY_RATIO,
         "drop_ratio": DROP_RATIO,
         // §待办 3-28.11 技能清单预算：`omitted > 0` = 有技能没进清单（界面该给提示）。
         "skills_listing": {
@@ -5639,6 +4276,206 @@ fn pending_approvals() -> &'static Mutex<HashMap<String, mpsc::Sender<Value>>> {
 /// `result.subtype` 。`paused` 而不。`success`（deny 本身只负责把阻塞解开）。
 static PAUSED_AT_APPROVAL: AtomicBool = AtomicBool::new(false);
 
+// ── 回合级取消标志（CMD-038，2026-11-25）────────────────────────────
+//
+// 为什么需要它：原来「停止」只靠两条慢通路收口 —— 审批卡被 deny（立即）与
+// 轮首 / 轮末安全点（**必须等当前这一轮请求、这条命令跑完**）。用户在长回复流式
+// 期间按停止，界面要干等到下一次模型输出边界才动，实测能到十几秒。
+//
+// 现在 stdin 线程收到 `pause` 就**立刻**置位本标志，三处消费：
+//   · SSE 读循环：`recv_timeout` 切成 100ms 片，每片看一次 ⇒ 停掉在飞的请求；
+//   · 退避重试的 `sleep`：同样切片 ⇒ 停掉「正在等 8 秒后重试」；
+//   · 前台 `ForkSpec.cancel`：前台子代理每轮 / 每次工具前都看它 ⇒ 一并收手。
+//
+// 复位点只有一个：`run_query` 入口（新一轮不可能一上来就该被取消）。
+static TURN_CANCEL: AtomicBool = AtomicBool::new(false);
+
+/// `TURN_CANCEL` 的**共享句柄**。存在理由只有一个：`ForkSpec.cancel` 的类型是
+/// `Option<Arc<AtomicBool>>`（后台子代理要跨线程持有），静态原子量给不出 `Arc`。
+///
+/// 它**不是第二份事实**：除了下面这对函数，全仓没有任何地方写它 ——
+/// `turn_cancelled()` 也只读 `TURN_CANCEL`，两者由同一对函数同步翻转。
+static TURN_CANCEL_HANDLE: std::sync::LazyLock<Arc<AtomicBool>> =
+    std::sync::LazyLock::new(|| Arc::new(AtomicBool::new(false)));
+
+/// **此刻是否有一轮真的在跑**（CMD-053）。
+///
+/// 为什么需要它：stdin 线程收到 `pause` 时只知道「用户按了停止」，不知道主循环是在
+/// 某一轮里（会自己收口并发 `result`）还是已经空闲（那一轮早结束了、`result` 已经
+/// 发过）。空闲时不做任何事的话，前端永远等不到那条 `result` —— 用户看到的就是
+/// 「正在停止…」一直转下去。
+///
+/// 置位 / 复位由 [`TurnActiveGuard`] 独占（RAII，`run_query` 进出各一次），所以
+/// 「忘记复位」这种退化的后果被限制在「多补发一条 `stopped`」，而不是永久卡住。
+static TURN_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// `TURN_ACTIVE` 的 RAII 守卫：`run_query` 一进就建，怎么退出都会复位。
+///
+/// `Drop` 而不是在每个 `break` / `return` 前面手写复位：`run_query` 里有十几处收口
+/// 分支（错误收尾、预算撞顶、轮次硬停、用户暂停…），漏一处就等于「空闲也说自己在跑」，
+/// 而那正好把上面那条兜底挡掉。
+struct TurnActiveGuard;
+
+impl TurnActiveGuard {
+    fn arm() -> Self {
+        TURN_ACTIVE.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for TurnActiveGuard {
+    fn drop(&mut self) {
+        TURN_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 此刻是否有一轮在跑（只有 stdin 线程那条兜底路径会问）。
+fn turn_active() -> bool {
+    TURN_ACTIVE.load(Ordering::SeqCst)
+}
+
+/// 「本轮被用户停掉」的唯一置位入口（stdin 线程调用）。
+fn request_turn_cancel() {
+    TURN_CANCEL.store(true, Ordering::SeqCst);
+    TURN_CANCEL_HANDLE.store(true, Ordering::SeqCst);
+}
+
+/// 唯一复位入口（`run_query` 入口调用）。
+fn clear_turn_cancel() {
+    TURN_CANCEL.store(false, Ordering::SeqCst);
+    TURN_CANCEL_HANDLE.store(false, Ordering::SeqCst);
+}
+
+/// 本轮是否已经被要求停下。
+fn turn_cancelled() -> bool {
+    TURN_CANCEL.load(Ordering::SeqCst)
+}
+
+/// 前台子代理的取消句柄（`ForkSpec.cancel` 用）。
+///
+/// 也供 `tools::SandboxExec` 使用（CMD-040）：沙箱执行看的是**这一个**回合取消位 ——
+/// 它只能有一处真相源，`tools.rs` 自己再存一份就必然与 `turn_cancelled()` 漂移。
+pub(crate) fn turn_cancel_handle() -> Arc<AtomicBool> {
+    Arc::clone(&TURN_CANCEL_HANDLE)
+}
+
+/// 取消检查的时间片。100ms 是「用户按下去到界面感觉到」与「空转开销」的折中：
+/// 一个回合最多几次读等待，100ms 一次 `load` 的代价可以忽略。
+const CANCEL_SLICE: Duration = Duration::from_millis(100);
+
+/// 睡 `total`，但每 [`CANCEL_SLICE`] 看一次 `TURN_CANCEL`。
+///
+/// 返回 `true` = **被取消**（调用方必须立刻收口，不要再发请求 / 再等下一次重试）。
+fn sleep_or_cancel(total: Duration) -> bool {
+    let deadline = Instant::now() + total;
+    loop {
+        if turn_cancelled() {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        thread::sleep((deadline - now).min(CANCEL_SLICE));
+    }
+}
+
+/// CMD-100: result of [`send_with_header_timeout`].
+enum SendOutcome {
+    /// HTTP headers arrived; the body can be read as SSE.
+    Response(reqwest::blocking::Response),
+    /// No headers within [`HEADER_TIMEOUT_SECS`] — a transient failure worth retrying.
+    TimedOut,
+    /// The user pressed Stop while the request was waiting for headers.
+    Cancelled,
+    /// Builder-class error (bad URL / TLS config): retrying cannot succeed.
+    BuilderFailed(String),
+    /// Network-layer failure (connect / reset / client timeout): retryable.
+    Failed(String),
+}
+
+/// CMD-100: execute `req.send()` on a worker thread and wait at most `timeout` for the
+/// response **headers**, polling the turn-cancel flag every [`CANCEL_SLICE`].
+///
+/// Why a worker thread: `reqwest 0.12`'s blocking client only exposes a whole-request
+/// timeout (`REQUEST_TIMEOUT_SECS` = 1800s), so a silent TTFB hang would block the turn
+/// for up to 30 minutes. Waiting on an `mpsc::Receiver` lets us bound the header phase at
+/// 90s **and** keep the Stop button responsive during TTFB.
+fn send_with_header_timeout(
+    req: reqwest::blocking::RequestBuilder,
+    timeout: Duration,
+) -> SendOutcome {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(req.send());
+    });
+    let mut waited = Duration::ZERO;
+    loop {
+        if turn_cancelled() {
+            return SendOutcome::Cancelled;
+        }
+        match rx.recv_timeout(CANCEL_SLICE) {
+            Ok(Ok(response)) => return SendOutcome::Response(response),
+            Ok(Err(err)) => {
+                return if err.is_builder() {
+                    SendOutcome::BuilderFailed(err.to_string())
+                } else {
+                    SendOutcome::Failed(err.to_string())
+                };
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                waited += CANCEL_SLICE;
+                if waited >= timeout {
+                    return SendOutcome::TimedOut;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return SendOutcome::Failed("请求线程异常退出（未返回响应）".to_string());
+            }
+        }
+    }
+}
+
+/// 停掉**所有前台** shell 命令（`pause` 时调用）。
+///
+/// 「前台」的判据是 `handed_off == false`：已移交后台的命令要活过本回合，用户是
+/// 从待办清单里单独取消它，不能被一次「停止」顺手杀掉（那正是「后台」的意思）。
+/// 返回置位的条数（只进日志）。
+fn stop_foreground_shells() -> usize {
+    let ctls: Vec<Arc<tools::ShellControl>> = match SHELL_CONTROLS.lock() {
+        Ok(m) => m.values().cloned().collect(),
+        Err(_) => return 0,
+    };
+    let mut stopped = 0usize;
+    for ctl in ctls {
+        if !ctl.handed_off.load(Ordering::Relaxed) {
+            ctl.stop.store(true, Ordering::Relaxed);
+            stopped += 1;
+        }
+    }
+    stopped
+}
+
+/// 把队列里**已经到达**的 `pause` 丢掉，其余消息原样留给主循环。
+///
+/// 为什么要它：快速取消会抢在 `drain_steering` 之前收口本回合，那条 `pause` 就留在
+/// 队列里了 —— 不清理的话**下一次提问**会在轮首安全点立刻自我暂停（用户看到的是
+/// 「刚发出去就被停」）。返回丢弃的条数。
+fn drain_cancelled_pauses(rx: &mpsc::Receiver<Value>, backlog: &mut VecDeque<Value>) -> usize {
+    let mut dropped = 0usize;
+    loop {
+        match rx.try_recv() {
+            Ok(msg) => match stdin_kind(&msg) {
+                StdinKind::Pause => dropped += 1,
+                _ => backlog.push_back(msg),
+            },
+            Err(mpsc::TryRecvError::Empty) => break,
+            Err(mpsc::TryRecvError::Disconnected) => break,
+        }
+    }
+    dropped
+}
+
 /// 把「暂停」送进正在等审批的工具调用：逐条。`deny + interrupt`，`await_approval`
 /// 会立刻返。整批工具被拒、本轮在回灌结果后收口。
 ///
@@ -5694,7 +4531,7 @@ fn route_control_response(msg: &Value) -> bool {
             true
         }
         None => {
-            eprintln!("[agent] 收到无对应请求的 control_response（{req_id}），已忽略");
+            elog!("[agent] 收到无对应请求的 control_response（{req_id}），已忽略");
             false
         }
     }
@@ -5711,41 +4548,6 @@ enum Decision {
 struct Pending {
     request_id: String,
     rx: mpsc::Receiver<Value>,
-}
-
-/// 从写入类工具的入参里取出**将被写进磁盘的文本**（审批卡的凭据扫描用它）。
-///
-/// `Write` 取 `content`；`Edit` 取 `new_string` —— **不取 `old_string`**：那是要被删掉的
-/// 内容，扫它会把「正在清理凭据」的操作也标成可疑，正好反了。
-/// `NotebookEdit`（2026-10-11）取 `new_source`；`delete` 档没有这个字段 ⇒ 返回 `None`，
-/// 不扫（删 cell 不写入任何新内容）。
-/// 返回 `None` = 入参缺字段（工具执行时会自己报参数错误，这里不重复判定）。
-fn written_payload<'a>(tool_name: &str, input: &'a Value) -> Option<&'a str> {
-    let key = match tool_name {
-        "Edit" => "new_string",
-        "NotebookEdit" => "new_source",
-        _ => "content",
-    };
-    input.get(key).and_then(Value::as_str)
-}
-
-/// 写入类工具的**安全告警载荷**（A17，2026-10-01）：`[{rule, line}]`，没有命中就是空数组。
-///
-/// **它与审批卡那份是同源的**（同一个 `written_payload` + `content_safety::analyze`）：
-/// 两处各写一遍必然漂移 —— 用户在审批卡上看见命中、结果卡上却什么都没有，比不标更糟。
-/// 单独算一次（而不是把审批的结果捎过来）是**有意**的：hook 预先放行时 `open_approval`
-/// 两处各写一遍必然漂移 —— 用户在审批卡上看见命中、结果卡上却什么都没有，比不标更糟。
-///
-/// 只覆盖 `Write` / `Edit` / `NotebookEdit`。`Cmd` / `PowerShell` 扫的是**命令**、走
-/// `bash_safety`，那是另一套规则集（见 §13.1「两个方向别混」）。
-fn security_warnings(tool_name: &str, input: &Value) -> Value {
-    if !matches!(tool_name, "Write" | "Edit" | "NotebookEdit") {
-        return json!([]);
-    }
-    match written_payload(tool_name, input) {
-        Some(text) => content_safety::analyze(text).json_hits(),
-        None => json!([]),
-    }
 }
 
 /// 只登记 + 发请求，不阻塞 —— 一批工具先全部发出，前端才能把连续
@@ -5804,19 +4606,9 @@ fn open_approval(
             });
         }
     }
-    // 写入类工具附上**写入内容**的静态安全分析（2026-09-20，原 backlog A6；见 content_safety.rs）。
-    // 只做「凭据 / 密钥泄漏」这一类 —— 审批卡是用户唯一能看见内容的地方，
-    // 只做「凭据 / 密钥泄漏」这一类 —— 审批卡是用户唯一能看见内容的地方，
-    // 只做「凭据 / 密钥泄漏」这一类 —— 审批卡是用户唯一能看见内容的地方，
-    if matches!(tool_name, "Write" | "Edit" | "NotebookEdit") {
-        if let Some(text) = written_payload(tool_name, input) {
-            let report = content_safety::analyze(text);
-            if !report.is_clean() {
-                log::warn(format!("写入内容静态分析 {tool_name}: {}", report.summary()));
-            }
-            request["analysis"] = json!({ "secrets": report.json_hits() });
-        }
-    }
+    // CMD-085：写入内容的本地凭据扫描（`content_safety`）与审批前本地安全预筛
+    // （`risk_hint`）已整体删除。审批卡只保留 `bash_safety` 对命令的确定性分析；
+    // 写入内容的凭据检查改由用户在前端自行审阅（不再额外发字段）。
     emit(json!({
         "type": "control_request",
         "request_id": request_id,
@@ -6354,6 +5146,7 @@ fn ask_mcp_trust(project: &str, servers: &[mcp::ProjectServerInfo]) -> (bool, bo
 ///
 /// 接上之后把新工具 append 进工具池。**工具表是固定前缀**，所以这一步必须发生在
 /// **第一问发出之前**（之后不再变）—— 这正是它挂在「首次查询前」而不是「随时」的原因。
+#[allow(clippy::too_many_arguments)]
 fn connect_project_servers(
     cwd: &Path,
     servers: &mcp::ProjectServers,
@@ -6517,16 +5310,13 @@ fn hook_allow_needs_card(tool: &str, input: &Value) -> bool {
     if tool == "CronCreate" || tool == "TaskEnqueue" {
         return true;
     }
-    if matches!(tool, "Cmd" | "PowerShell") {
+    if matches!(tool, "Cmd" | "PowerShell" | "SandboxExec") {
         if let Some(cmd) = input.get("command").and_then(Value::as_str) {
             return !bash_safety::analyze(cmd).dangerous.is_empty();
         }
     }
-    if matches!(tool, "Write" | "Edit" | "NotebookEdit") {
-        if let Some(text) = written_payload(tool, input) {
-            return !content_safety::analyze(text).is_clean();
-        }
-    }
+    // CMD-085：写入内容的本地凭据扫描（`content_safety`）已删除；写类工具不再因内容命中
+    // 凭据形状而被强制弹卡，`hook` 的 allow 语义保持不变。
     false
 }
 
@@ -6760,7 +5550,7 @@ fn analyze_json(command: &str) -> String {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-v") {
-        println!("agent 0.2.0 (lunac self-developed agent core, P1)");
+        olog!("agent 0.2.0 (lunac self-developed agent core, P1)");
         return;
     }
     // 判定预演（白箱账。W0）：`agent --analyze "<命令>"` 只跑 `bash_safety::analyze`
@@ -6769,11 +5559,11 @@ fn main() {
     if let Some(index) = args.iter().position(|a| a == "--analyze") {
         match args.get(index + 1) {
             Some(command) => {
-                println!("{}", analyze_json(command));
+                olog!("{}", analyze_json(command));
                 return;
             }
             None => {
-                eprintln!("[agent] --analyze 需要一条命令");
+                elog!("[agent] --analyze 需要一条命令");
                 std::process::exit(2);
             }
         }
@@ -6808,14 +5598,14 @@ fn main() {
         match checkpoint::load(spec) {
             Ok((cp, _)) => {
                 if let Err(e) = adopt_session_id(cp.session_id.clone()) {
-                    eprintln!("[agent] --resume 失败：{e}");
+                    elog!("[agent] --resume 失败：{e}");
                     log::warn(format!("--resume 失败：{e}"));
                     std::process::exit(2);
                 }
                 Some(cp)
             }
             Err(e) => {
-                eprintln!("[agent] --resume {spec} 失败：{e}");
+                elog!("[agent] --resume {spec} 失败：{e}");
                 log::warn(format!("--resume {spec} 失败：{e}"));
                 std::process::exit(2);
             }
@@ -6835,7 +5625,7 @@ fn main() {
         let current = approval.clone();
         let diffs = cp.approval.diff(&current);
         if !diffs.is_empty() {
-            eprintln!(
+            elog!(
                 "[agent] --resume 提示：审批 / 工作区口径与检查点不同（左 = 检查点，右 = 本次；只收紧不放宽）：{}",
                 diffs.join("；")
             );
@@ -6845,7 +5635,7 @@ fn main() {
         if !notes.is_empty() {
             apply_approval_context(&mut cli, &tightened);
             approval = approval_context(&cli);
-            eprintln!(
+            elog!(
                 "[agent] --resume 已按「最严者胜」收紧本次口径：{}",
                 notes.join("；")
             );
@@ -6864,7 +5654,7 @@ fn main() {
                 match std::io::stdin().read_to_string(&mut buf) {
                     Ok(_) => Some(buf),
                     Err(e) => {
-                        eprintln!("[agent] --print 读取 stdin 失败: {e}");
+                        elog!("[agent] --print 读取 stdin 失败: {e}");
                         Some(String::new())
                     }
                 }
@@ -6879,7 +5669,7 @@ fn main() {
             "stream-json" => OutputMode::StreamJson,
             "text" => OutputMode::Text,
             other => {
-                eprintln!("[agent] 未知 --output-format: {other}（按 text 处理）");
+                elog!("[agent] 未知 --output-format: {other}（按 text 处理）");
                 OutputMode::Text
             }
         });
@@ -6931,20 +5721,21 @@ fn main() {
     // （`Write` / `Edit`），而技能目录在**工作区之外** —— 不进这个名单，最外层的工作区锁
     // 会把它直接拒掉（不是弹审批，是拒），「改技能」那半就永远不会发生。
     // 与 `output_dir` 同理：进的是**应用自己的目录**，不是把用户的工作区边界放宽。
-    if let Ok(dir) = std::env::var("LUNAC_SKILLS_DIR") {
-        let dir = PathBuf::from(dir.trim());
-        if !dir.as_os_str().is_empty() {
+    if let Some(dir) = extensions_dir() {
+        if !dir.as_os_str().is_empty() && !add_dirs.contains(&dir) {
             add_dirs.push(dir);
         }
     }
-    // 插件目录（<exe 根>\Modules，2026-09-28）同理进可访问范围：Lunac 要能**自己写插件**
+    // 插件目录（<exe 根>\plugins，2026-09-28）同理进可访问范围：Lunac 要能**自己写插件**
     // （写 `<id>\lunac-plugin.json` + `index.js`），而它在工作区之外 —— 不进这个名单，
     // 工作区锁会直接拒掉写入，「自建插件」就永远做不成。
     // 注意这只。*放行应用自己的目。*，没有放宽用户工作区的边界。
-    if let Ok(dir) = std::env::var("LUNAC_MODULES_DIR") {
-        let dir = PathBuf::from(dir.trim());
-        if !dir.as_os_str().is_empty() {
-            add_dirs.push(dir);
+    for var in ["LUNAC_PLUGINS_DIR", "LUNAC_MODULES_DIR"] {
+        if let Ok(dir) = std::env::var(var) {
+            let dir = PathBuf::from(dir.trim());
+            if !dir.as_os_str().is_empty() && !add_dirs.contains(&dir) {
+                add_dirs.push(dir);
+            }
         }
     }
     // 定时任务 / 任务队列目录（<exe 根>\ModuleData\tasks，2026-10-17 / 2026-10-22）：
@@ -6975,6 +5766,9 @@ fn main() {
         // 有效工作目录的覆盖层（`EnterWorktree` / `ExitWorktree`，2026-10-11）：起手不在
         // 任何 worktree 里 ⇒ `None`（有效工作目录 = `cwd`）。见 `tools::Ctx::worktree`。
         worktree: Arc::new(Mutex::new(None)),
+        // 会话级工作区覆盖（SetWorkspace，2026-12-01）：起手为空 = 用 `cwd`。
+        // 主循环跨提问复用同一份 `Ctx`，所以模型切过去后本进程内持续有效。
+        workspace: Arc::new(Mutex::new(None)),
         // 计划相位（A7）：**进程内**的状态，起手恒为「不在计划相位」——
         // 只读档是另一回事（那是用户档位，见 `read_only` 的注释）。
         plan_phase: Arc::new(AtomicBool::new(false)),
@@ -7030,7 +5824,7 @@ fn main() {
     }
     let mut mcp_trust = mcp::TrustStore::load();
     if !remote_servers.is_empty() {
-        eprintln!(
+        elog!(
             "[agent] MCP 配置里有 {} 台远端服务器: [{}]",
             remote_servers.len(),
             remote_servers
@@ -7065,7 +5859,7 @@ fn main() {
     );
     if !mcp_set.is_empty() {
         let defs = mcp_set.defs();
-        eprintln!(
+        elog!(
             "[agent] MCP 已接通，用户工具 {} 个{}{}",
             defs.len(),
             if tools_ctx.read_only {
@@ -7083,13 +5877,13 @@ fn main() {
     // 集合整体为空 = 一条连接都没成 ⇒ 与旧实现一样按「没有桥」处理（下游全是 `Option` 语义）。
     let mut mcp_bridge = if mcp_set.is_empty() { None } else { Some(mcp_set) };
 
-    // P4 技能：`LUNAC_SKILLS_DIR`（=<exe 根>\skills）下的 <key>/SKILL.md。
+    // P4 技能（CMD-048）：8 个内置技能已编进二进制，磁盘目录只补充外部技能。
     // 渐进披露 —— 系统提示词只列 key + 描述，正文由 `Skill` 工具按需加载；
     // 读不出来就当作没有技能，不影响其它工具。
     let skills = skills::load();
     let skills_on = !skills.is_empty() && !cli.disallowed.iter().any(|d| d == "Skill");
     if !skills.is_empty() {
-        eprintln!(
+        elog!(
             "[agent] 技能 {} 个{}: [{}]",
             skills.len(),
             if skills_on { "" } else { "（已被 --disallowedTools 禁用）" },
@@ -7152,7 +5946,12 @@ fn main() {
         ));
     }
     let _ = SKILLS_LISTING.set(skills_stats);
-    let system_prompt = build_system_prompt(&user_persona, &env_section, &skills_section);
+    // 场景化工具面（CMD-084 P0-2；CMD-085 起也决定系统提示词形态）：`DesktopFull`（默认）
+    // 逐字节保留桌面提示词与全部工具；`coding` 只留核心编码规则与 18 件核心工具。
+    // 提前到这里，让 `build_system_prompt` 与后面的工具过滤共用同一个 profile。
+    let tool_profile = harness::ToolProfile::from_env();
+    let system_prompt =
+        build_system_prompt(tool_profile, &user_persona, &env_section, &skills_section);
     // 上下文块（长期记忆）：**不进 system**（2026-10-06，M2-16 方案 D，
     // 位置与代价见 `context_block_message`）。它由 `run_query` 幂等注入 history 开头。
     //
@@ -7238,7 +6037,7 @@ fn main() {
     //
     // 判据用 `b.defs()` 而不是另发一次 `resources/list`：两者同源（都来自 `tools\*.json`），
     // 而 `defs()` 握手时已经拿在手里 —— 少一次启动 RPC。
-    let has_user_tools = mcp_bridge.as_ref().map_or(false, |b| !b.defs().is_empty());
+    let has_user_tools = mcp_bridge.as_ref().is_some_and(|b| !b.defs().is_empty());
     if has_user_tools {
         for def in [
             tools::list_resources_tool(),
@@ -7262,9 +6061,11 @@ fn main() {
     // 资源库来源工具（A5，2026-10-18）：**只在宿主桥可用时注册** —— 四个工具里两个
     // 走桥（来源目录在宿主），另两个虽本地但只有在「资源库」这套工作流里才有意义。
     // 没桥时注册 = 固定前缀里的空转项（同 resources 读侧的条件注册纪律）。
+    // 插件存储 / 工具链（CMD-052B）同理并同址：数据桶（`plugin-data/<id>`）与工具链
+    // （`plugins/<id>/.toolchain`）都在宿主侧，没桥就只剩「必然失败」。
     if mcp_bridge
         .as_ref()
-        .map_or(false, |b| b.has_lunac())
+        .is_some_and(|b| b.has_lunac())
     {
         for def in resource_hub_tools::tool_defs() {
             let name = def
@@ -7278,6 +6079,37 @@ fn main() {
             tool_defs.push(def);
             tool_names.push(name);
         }
+        for def in [
+            tools::plugin_storage_tool(),
+            tools::plugin_toolchain_tool(),
+            tools::pet_model_config_tool(),
+        ] {
+            let name = def
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if cli.disallowed.iter().any(|d| d == &name) {
+                continue;
+            }
+            tool_defs.push(def);
+            tool_names.push(name);
+        }
+    }
+
+    // CMD-084 P0-2：场景化工具面。`DesktopFull`（默认 / `LUNAC_TOOL_PROFILE` 未设或
+    // `full`）逐字节保留现有工具；`coding` 只留核心编码 / 代理工具，剔掉桌宠、预览、
+    // 图像、浏览器、定时任务、后台任务、通知、计划 / worktree、peer 通信等桌面专用工具。
+    // 放在所有条件注册之后：`Skill` / MCP / 资源库 / 插件工具也一并按白名单收口。
+    // `tool_profile` 已在构建系统提示词之前读过（两者必须同源）。
+    if tool_profile == harness::ToolProfile::CodingCore {
+        let before = tool_defs.len();
+        tool_profile.retain(&mut tool_defs);
+        tool_names = tools::names(&tool_defs);
+        log::info(format!(
+            "工具面：LUNAC_TOOL_PROFILE=coding（CodingCore），{before} → {} 件",
+            tool_defs.len()
+        ));
     }
 
     // 复盘 fork 的工具集（A4）：从**本轮的工具池**里挑白名单子集 —— 于是它天然继承
@@ -7288,7 +6120,7 @@ fn main() {
         .filter(|d| {
             d.get("name")
                 .and_then(Value::as_str)
-                .map_or(false, |n| REVIEW_TOOL_WHITELIST.contains(&n))
+                .is_some_and(|n| REVIEW_TOOL_WHITELIST.contains(&n))
         })
         .cloned()
         .collect();
@@ -7329,7 +6161,7 @@ fn main() {
         ));
     }
 
-    eprintln!(
+    elog!(
         "[agent] P1–P4 就绪 session={} cwd={} 工具=[{}]{}{}",
         session_id(),
         tools_ctx.cwd.display(),
@@ -7349,7 +6181,7 @@ fn main() {
     let cfg = match Cfg::from_env() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("[agent] {e}");
+            elog!("[agent] {e}");
             emit(json!({
                 "type": "result",
                 "subtype": "error_during_execution",
@@ -7397,7 +6229,7 @@ fn main() {
         // （复用同一套收尾：collect_review / SessionEnd / 退出码判定）。
         let q = print_query.clone().unwrap_or_default();
         if q.trim().is_empty() {
-            eprintln!("[agent] --print 单发模式没有 query（既未给 --print 后的值，stdin 也为空）");
+            elog!("[agent] --print 单发模式没有 query（既未给 --print 后的值，stdin 也为空）");
             emit(json!({
                 "type": "result",
                 "subtype": "error_during_execution",
@@ -7429,10 +6261,41 @@ fn main() {
                         // 暂停。026-11-14）：如果此刻正卡在审批上，先把所有待答审。
                         // 按「拒绝并中断」送回去，。await_approval 立刻醒来。
                         // pause 本身**不再进主队列** —。否则它会留到下一轮，刚开始就暂停。
-                        if v.get("type").and_then(Value::as_str) == Some("pause")
-                            && deny_all_pending_approvals("用户暂停了对话")
-                        {
-                            PAUSED_AT_APPROVAL.store(true, Ordering::SeqCst);
+                        //
+                        // CMD-038（2026-11-25）：会话侧的停止键做的**不止**放行审批。
+                        // 逐条列出，缺一条就退回到「要等到下一次安全点」：
+                        //   ① 立刻置位 `TURN_CANCEL`（SSE 读等待 / 退避 sleep / 前台子代理都看它）；
+                        //   ② 仍要 `deny_all_pending_approvals`（卡在审批上时不置位也醒不来）；
+                        //   ③ 把**所有前台**命令置 `stop`（后台移交的那些不许动）。
+                        // 返回 true（有审批被解）时仍然 `continue`：这条 pause 已被消费。
+                        if v.get("type").and_then(Value::as_str) == Some("pause") {
+                            request_turn_cancel();
+                            let killed = stop_foreground_shells();
+                            if killed > 0 {
+                                log::info(format!("pause：已置停止标志的前台命令 {killed} 条"));
+                            }
+                            if deny_all_pending_approvals("用户暂停了对话") {
+                                PAUSED_AT_APPROVAL.store(true, Ordering::SeqCst);
+                            }
+                            // CMD-053：**空闲时没有任何一轮会替我们发 `result`**。
+                            // 主循环此刻不在 `run_query` 里（上一轮早就收口了），
+                            // `TURN_CANCEL` 只是被置位、没有任何消费方 ⇒ 前端那条
+                            // 「正在停止…」会一直转下去。这里补一条合成 `result` 把它
+                            // 收干净：形状与真实收口一致（`is_error:false`），前端只当
+                            // 「本轮已停」，不会冒出错误气泡。
+                            if !turn_active() {
+                                emit(json!({
+                                    "type": "result",
+                                    "subtype": "stopped",
+                                    "is_error": false,
+                                    "result": "",
+                                }));
+                                // 本轮根本不存在 ⇒ 取消位留着只会在下一次提问的轮首
+                                // 制造一次自我暂停（`run_query` 入口会清，但空闲期里
+                                // 派生的子代理 / 复盘也会读到它）。当场清掉。
+                                clear_turn_cancel();
+                                log::info("pause：当前没有进行中的回合，已补发合成 result{stopped}");
+                            }
                             continue;
                         }
                         // 审批回包直接投给等它的工具调用，不进主队列
@@ -7449,7 +6312,7 @@ fn main() {
                             break;
                         }
                     }
-                    Err(e) => eprintln!("[agent] 忽略非法 JSON 输入行: {e}"),
+                    Err(e) => elog!("[agent] 忽略非法 JSON 输入行: {e}"),
                 }
             }
             // stdin 关闭 ⇒ 上游（lunac.exe）已退出
@@ -7501,10 +6364,12 @@ fn main() {
     // 超时分支不处理任何消息，只做一次 watcher 比对（报过后 `Option` 已置 `None`，零成本）；
     // 断开与原「迭代器结束」语义相同。
     //
-    // 冷启动预热（S1，2026-10-15）：进主循环**之前**丢一个后台线程预热本地判定端点 ——
-    // 趁用户还没提问，把 `llama-server` 的冷启开销吃掉，让「启动后第一次真实判定」落在
-    // `LOCAL_DECIDE_TIMEOUT`（当前 3000ms）内。**绝不阻塞启动 / 主循环**；默认关 ⇒ 零请求。
-    spawn_local_decide_warmup();
+    // CMD-085：本地判定端点的冷启动预热（`spawn_local_decide_warmup`）随 `decide.rs` 一并删除。
+    // ── Phase-1 Agent Harness（CMD-083）──────────────────────────────
+    // 进程级单实例：显式 `Session -> Turn -> Step` 生命周期、可选 JSONL 事件溯源
+    // （`LUNAC_SESSION_TRACE` 未设置时纯内存、零磁盘开销）、冻结前缀指纹与快慢环隔离。
+    // 这里只**记账 / 只读观测**：不产出、不改写任何 stdout JSON 事件。
+    let mut harness = harness::SessionHarness::new(session_id());
     // 回合中被 `run_query` 分流出来的消息（非插入类）暂存在这里，回合结束后按原顺序处理，
     // 保证「不丢、不乱序」（§待办 3-28.1）。
     let mut backlog: VecDeque<Value> = VecDeque::new();
@@ -7656,9 +6521,16 @@ fn main() {
                     // history，暂停在安全点收口；其余消息暂存 backlog 交给主循环。
                     &rx,
                     &mut backlog,
+                    &mut harness,
                 );
+                // CMD-038：回合结束 ⇒ 取消信号必须清掉，否则下一次提问一进轮首就被
+                // 自己上一轮的停止请求收口。`run_query` 入口还有一次兜底复位。
+                clear_turn_cancel();
                 // S2 检查点（2026-10-22）：回合收尾后落一份（含本轮新长出来的 history 与
                 // 任务级预算累计）。默认关；写失败只 warn —— 续跑是增强，不能反过来中断对话。
+                // CMD-071（Bug #6）：`run_query` 在返回前已经 emit 了 `result`，下面这一整段
+                // 都是**回合后的非关键收尾**（检查点 / 结论落盘 / 记忆候选 / 复盘）。
+                // 它们必须留在这里，绝不能挪到 `result` 之前 —— 否则前端会一直停在停止按钮 `■`。
                 save_checkpoint(
                     checkpointing,
                     question_seq,
@@ -7675,12 +6547,6 @@ fn main() {
                 // 单发不抽（进程马上退出、白等一次本地调用）；开关关 / 未配端点 ⇒ 零请求零账本行。
                 if !single_shot && prescreen_due(question_seq, decide::amortize_k()) {
                     extract_candidates(&history, turn_scope, question_seq);
-                }
-                // 能力路由（S1 第五切片，2026-10-24）：同样复用这套摊销，但**错开一轮**
-                // （`question_seq + 1`）⇒ 不在同一轮里连续打两次本地端点。**只记账**：
-                // 路由结果没有任何消费者，绝不影响本轮的模型请求或工具选择。
-                if !single_shot && prescreen_due(question_seq + 1, decide::amortize_k()) {
-                    route_capability(&prompt, turn_scope, question_seq);
                 }
                 // 复盘的四个前置（方案 B，2026-10-11；2026-10-13 折中把每会话配额按 scope 拆）：
                 // ① 本轮确实完成了一次用户提问（本代码位置即保证 —— 它在 run_query 返回之后，
@@ -7713,34 +6579,15 @@ fn main() {
                     // 不再重试）——「每会话每 scope ≤ 1 次」是硬上限。只有**真派出去**了才记
                     // 「上次复盘时间」（写侧发生了一次云调用，下一次要隔 30 分钟）；派不出去
                     // （配置副本建不出 / 快照为空）不记时间，于是下个会话仍可再来一次。
-                    // ⚠️ 本地只读预筛判 SKIP 时**照样**吃配额（就在这一行）——保持幂等语义，
                     // （配置副本建不出 / 快照为空）不记时间，于是下个会话仍可再来一次。
                     reviewed_this_session[turn_scope.index()] = true;
-                    // ── 本地只读预筛（S1 首个切片，2026-10-15）──
-                    // 只在「每 K 轮」到点时判定（K = LUNAC_LOCAL_DECIDE_K，默认 5）。
-                    // SKIP ⇒ 本轮**不派**复盘（省一次云调用）；None（整层关闭 / 未配端点 /
-                    // 未到点）/ RUN / 任何故障 ⇒ **照旧派**（fail-open）。判定只影响控制流与
-                    // 账本，**绝不改 history / 固定前缀**（见 `prescreen`）。
-                    let verdict = if decide::enabled()
-                        && prescreen_due(question_seq, decide::amortize_k())
+                    if let Some(handle) =
+                        review_setup.spawn(&cfg, &tools_ctx, &history, &memory, review_seq)
                     {
-                        prescreen(&prompt, "prescreen-review", turn_scope, question_seq)
-                    } else {
-                        None
-                    };
-                    if allow_review_spawn(verdict) {
-                        if let Some(handle) =
-                            review_setup.spawn(&cfg, &tools_ctx, &history, &memory, review_seq)
-                        {
-                            pending_review = Some(handle);
-                            let now = now_epoch_secs();
-                            last_review_ts = Some(now);
-                            save_last_review_ts(now);
-                        }
-                    } else {
-                        log::info(format!(
-                            "本地只读预筛判 SKIP：本轮（q{question_seq}）不派后台复盘（配额已吃）"
-                        ));
+                        pending_review = Some(handle);
+                        let now = now_epoch_secs();
+                        last_review_ts = Some(now);
+                        save_last_review_ts(now);
                     }
                 }
             }
@@ -7751,12 +6598,59 @@ fn main() {
             // ② 从磁盘恢复一个旧会话后把它的消息灌回来（恢复只重建了 DOM，agent 侧为空）。
             // **只替换历史、不触发模型调用**：这不是一次提问，不该产生回答与 token。
             StdinKind::SetHistory => {
+                // 专职子代理档案是**会话级**的（CMD-051）：切会话 / 恢复旧会话必须清空，
+                // 否则新对话里同名的派发会悄悄继承上一段对话的专属提示词。
+                let dropped = subagent_role::specialist_count();
+                subagent_role::clear_specialists();
+                if dropped > 0 {
+                    log::info(format!("set_history: 清空 {dropped} 份专职子代理档案"));
+                }
                 let msgs = msg
                     .get("messages")
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
                 history = normalize_history(msgs);
+                // 恢复会话时把上一次的压缩摘要**钉回**上下文（CMD-045）。
+                //
+                // 为什么必须钉：前端把压缩卡片随会话存进了 `chat.db`，界面上「压缩过」是
+                // 事实；而 `chat.db` 里的消息是压缩**后**的可见对话 —— 恢复时 agent 拿到的
+                // 上下文里那段摘要本来就不存在。不钉回去，用户看到卡片、模型却完全不知道
+                // 那段历史，接着干活就会把已经确定过的事重做一遍。
+                //
+                // 只在 `role` 是 user 的合成消息之后（下标 1），与 `restore_after_compaction`
+                // 的落点一致；已有同文摘要时跳过，避免反复恢复把同一条钉成多份。
+                if let Some(summary) = msg
+                    .get("compaction_summary")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    // 去重判据必须**逐条消息取正文**再比，不能 `m.to_string().contains(..)`：
+                    // JSON 序列化会把换行转义成 `\n`（两字符），五段摘要永远匹配不上，
+                    // 于是每次恢复都会再钉一份。这个坑 2026-11-24 已踩过一次。
+                    let already = history.iter().take(3).any(|m| {
+                        m.get("content")
+                            .and_then(Value::as_array)
+                            .is_some_and(|blocks| {
+                                blocks.iter().any(|b| {
+                                    b.get("text")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|t| t.trim() == summary)
+                                })
+                            })
+                    });
+                    if !already {
+                        history.insert(
+                            1.min(history.len()),
+                            json!({ "role": "user", "content": [{ "type": "text", "text": summary }] }),
+                        );
+                        log::info(format!(
+                            "set_history: 钉回压缩摘要 {} 字（恢复后上下文与界面一致）",
+                            summary.chars().count()
+                        ));
+                    }
+                }
                 // 只留 log::info（agent 日志）—— 原来这里还多一行同文本的 eprintln，
                 // 而宿主会把 stderr 以 warn 级镜像进自己的日志 ⇒ 同一件事两个文件各一条。
                 log::info(format!("set_history: {} 条", history.len()));
@@ -7779,14 +6673,20 @@ fn main() {
             // 手动压缩一次（2026-10-11，stdin 输入 {"type":"compact"}）：复用自动压缩的
             // Force 路径，压动与否都保证回一条 system/context_compacted（前端已有该事件渲染）。
             StdinKind::Compact => {
-                let (receipt, compacted) =
-                    manual_compact(&cfg, &mut history, &tools_ctx.cwd, tools_ctx.memory_scope);
-                if let Some(ev) = receipt {
-                    emit(ev);
-                }
+                // `/compact <关注点>`（CMD-045）：`focus` 只影响摘要提示词的倾向。
+                let focus = msg.get("focus").and_then(Value::as_str);
+                let compacted = manual_compact(
+                    &cfg,
+                    &mut history,
+                    &tools_ctx.cwd,
+                    tools_ctx.memory_scope,
+                    focus,
+                );
                 // 手动压缩同样是一个压缩边界（§待办 3-9 C）：真压动过就重读一次记忆，
                 // 让「会话中途写的记忆」不必重启 agent 就能被下一问看见。
                 if compacted {
+                    // CMD-083：手动 `/compact` 也是一次 CompactionTriggered。
+                    harness.record_compaction("manual");
                     refresh_memory_snapshot(
                         &mut history,
                         &mut ctx_block,
@@ -7797,17 +6697,19 @@ fn main() {
                     );
                 }
             }
-            StdinKind::Unknown(other) => eprintln!("[agent] 忽略输入类型: {other:?}"),
+            StdinKind::Unknown(other) => elog!("[agent] 忽略输入类型: {other:?}"),
         }
     }
+    // CMD-083：干净退出 ⇒ 收口会话并落一条 `SessionEnded`（含 SessionMetrics 汇总；
+    // `LUNAC_SESSION_TRACE` 未设置时只留在内存里，零磁盘写入）。
+    harness.end_session();
     // 同 set_history：两处同文本，只留 agent 日志那一份
     // 退出前收掉**已完成**的复盘（还在跑的直接放弃：进程要退出了，等它没有意义 ——
     // 它写的是记忆文件，半途停下也只是丢掉这一条）。`collect_review` 不阻塞。
-    if !collect_review(&mut pending_review) {
-        if pending_review.is_some() {
+    if !collect_review(&mut pending_review)
+        && pending_review.is_some() {
             log::info("退出：后台复盘仍在运行，不等它");
         }
-    }
     log::info(if single_shot {
         "=== agent exit (single-shot) ==="
     } else {
@@ -7817,6 +6719,19 @@ fn main() {
     // 上游（lunac.exe）已退出 / 主动关了 stdin ⇒ 这个 agent 进程的生命周期结束。
     // 同样是「只做事、拦不住」的一类：脚本可以用它清理临时资源、发通知。
     fire_plain_hook("SessionEnd", &tools_ctx.cwd, json!({}));
+    // CMD-028 P1-27：**在主线程上显式断开 MCP 桥**，而不是靠进程退出时的 `Drop`。
+    //
+    // 为什么要显式：`McpSet` 里的 stdio 子进程句柄在 `Drop` 里关 —— 而进程正常退出时
+    // 主义上的静态析构顺序不受我们控制，子进程可能变成孤儿留在系统里（远端 HTTP 连接
+    // 也就不会被礼貌关闭，服务端要等到超时）。这里 drop 掉让「关管道 / 收子进程」
+    // 落在**日志还活着**的时候，出了错还有一行可查。
+    drop(mcp_bridge);
+    log::info("MCP 桥已断开（stdio 子进程与远端连接随句柄一起关）");
+    // 后台浏览器会话（CMD-041）：与上面同一条理由 —— **显式**收，不靠退出时的静态析构。
+    // 会话线程持有 `ProcessTree`；正常退出的析构顺序不归我们管，早一点 close 能保证
+    // 临时 profile（里面有 cookie / 缓存）被清掉，并留下 `status=closed` 的 `latest.json`。
+    // 注意位置：必须在单发 `exit` 之前（那里会直接结束进程，后面的代码不会跑）。
+    computer_use::close_all();
     // 单发（--print）退出码：成功 0；失败 1；带检查点时「清单未完成」= 3
     // （任何 is_error 的 result 或未放行的需审批工具都会置 SINGLE_SHOT_FAILED）。
     if single_shot {
@@ -8038,10 +6953,10 @@ struct Block {
 }
 
 /// 需要审批的工具：内置写类四件（Write/Edit/Cmd/PowerShell）+ WebSearch /
-/// WebFetch（会把数据发往外部）+ AskUserQuestion（交互本身就是它的功能）
-/// + 全部 MCP 工具 —— 后者的 handler 能跑 shell / 发 HTTP，且定义来自
-/// 用户 JSON，agent 侧无权替用户判断安全性，一律交前端卡片决定。
-/// `TodoWrite` 不在其中：它只改前端那块待办面板，不碰本机任何东西。
+/// WebFetch（会把数据发往外部）+ AskUserQuestion（交互本身就是它的功能）+ 全部 MCP 工具
+/// —— 后者的 handler 能跑 shell / 发 HTTP，且定义来自用户 JSON，agent 侧无权替用户判断
+/// 安全性，一律交前端卡片决定。`TodoWrite` 不在其中：它只改前端那块待办面板，不碰本机
+/// 任何东西。
 fn needs_approval(name: &str) -> bool {
     tools::needs_approval(name) || mcp::is_mcp(name)
 }
@@ -8056,7 +6971,7 @@ fn needs_approval(name: &str) -> bool {
 /// 逐工具点名（只覆盖写文件三件），或用 `--dangerously-skip-permissions` 整体承担。
 fn unattended_deny_reason(tool_name: &str) -> String {
     SINGLE_SHOT_FAILED.store(true, Ordering::Relaxed);
-    eprintln!(
+    elog!(
         "[agent] 单发模式（--print）无审批通道，已拒绝需审批的工具: {tool_name}\
          （如确需放行，加 --unattended-allow {tool_name}；命令类只能改用 --dangerously-skip-permissions）"
     );
@@ -8079,9 +6994,7 @@ fn run_tool(
     name: &str,
     input: &Value,
 ) -> Result<String, String> {
-    // 安全预筛（S1 第四切片，2026-10-24）：**只记账**、一律后台线程 —— 不在工具路径上等待，
-    // 也不改审批 / 结果。开关、判据（`needs_approval`）、采样都在 `maybe_safety_prescreen` 收口。
-    maybe_safety_prescreen(name, input);
+    // CMD-085：本地安全预筛（`safety_prescreen`，只记账）已删除；工具执行路径不再有这一跳。
     let started = Instant::now();
     // `MemorySearch` 的**查询词可能含敏感词** ⇒ 日志只留长度 + 哈希（见
     // `memory_search_log_args` 的理由）；其余工具仍走既有脱敏摘要。
@@ -8121,6 +7034,22 @@ const SESSION_SEARCH_MAX_LIMIT: u64 = 30;
 /// `chat_db.rs`），这里只做参数校验与转发。它**与 MCP 工具共用同一条桥**，但走的是
 /// `lunac/history_search` **自定义方法** ⇒ 不弹审批卡（见 `tools::needs_approval` 的说明）。
 fn session_search(bridge: Option<&mut mcp::McpSet>, input: &Value) -> Result<String, String> {
+    let params = session_search_params(input)?;
+    let Some(b) = bridge else {
+        // 桥没接通（没传 --mcp-server，或 lunac.exe 起不来）⇒ 如实报错，**不编造结果**。
+        return Err("往期会话检索不可用：MCP 桥未接通".into());
+    };
+    b.history_search(&params)
+}
+
+/// 把 `SessionSearch` 的模型入参整理成宿主 `lunac/history_search` 的参数（纯函数）。
+///
+/// CMD-071：除原有的 `tags` / `date` / `session` / `task` 外，新增两个便于「按标题 /
+/// 标签 / 轮次」精确定位的入口：
+///   · `tag` —— 单个标签（与 `tags` 合并；老宿主只认 `tags` 时也能按标签收窄）；
+///   · `turn_range` —— `"12-18"` 或 `"12"`，与压缩摘要里的 `[T<start>-T<end>]` 对齐。
+/// 形状在这里校验，检索规则仍归宿主（单一真相源）。未知参数由老宿主忽略。
+fn session_search_params(input: &Value) -> Result<Value, String> {
     let query = input
         .get("query")
         .and_then(Value::as_str)
@@ -8134,19 +7063,25 @@ fn session_search(bridge: Option<&mut mcp::McpSet>, input: &Value) -> Result<Str
         .and_then(Value::as_u64)
         .unwrap_or(SESSION_SEARCH_DEFAULT_LIMIT)
         .clamp(1, SESSION_SEARCH_MAX_LIMIT) as u32;
-    // 2026-11-20：图书馆索引（日期 → 对话 → 任务 → 操作）的可选收窄条件。
-    // 只做形状校验与透传，检索规则归宿主（单一真相源）。
     let mut params = serde_json::json!({ "query": query, "limit": limit });
-    if let Some(tags) = input.get("tags").and_then(Value::as_array) {
-        let tags: Vec<&str> = tags
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|tag| !tag.is_empty())
-            .collect();
-        if !tags.is_empty() {
-            params["tags"] = serde_json::json!(tags);
+    // 标签：`tags` 数组 + `tag` 单值合并去重（顺序保持模型给的先后）。
+    let mut tags: Vec<String> = Vec::new();
+    let push_tag = |tags: &mut Vec<String>, raw: &str| {
+        let tag = raw.trim();
+        if !tag.is_empty() && !tags.iter().any(|t| t == tag) {
+            tags.push(tag.to_string());
         }
+    };
+    if let Some(list) = input.get("tags").and_then(Value::as_array) {
+        for tag in list.iter().filter_map(Value::as_str) {
+            push_tag(&mut tags, tag);
+        }
+    }
+    if let Some(tag) = input.get("tag").and_then(Value::as_str) {
+        push_tag(&mut tags, tag);
+    }
+    if !tags.is_empty() {
+        params["tags"] = serde_json::json!(tags);
     }
     for key in ["date", "session", "task"] {
         if let Some(text) = input.get(key).and_then(Value::as_str).map(str::trim) {
@@ -8155,11 +7090,37 @@ fn session_search(bridge: Option<&mut mcp::McpSet>, input: &Value) -> Result<Str
             }
         }
     }
-    let Some(b) = bridge else {
-        // 桥没接通（没传 --mcp-server，或 lunac.exe 起不来）⇒ 如实报错，**不编造结果**。
-        return Err("往期会话检索不可用：MCP 桥未接通".into());
+    if let Some(raw) = input.get("turn_range").and_then(Value::as_str) {
+        if !raw.trim().is_empty() {
+            params["turn_range"] = serde_json::json!(parse_turn_range(raw)?);
+        }
+    }
+    Ok(params)
+}
+
+/// 规范化 `turn_range`：接受 `"12-18"`（闭区间）或 `"12"`（单轮），拒绝 0 与倒序。
+fn parse_turn_range(raw: &str) -> Result<String, String> {
+    let text = raw.trim();
+    let (start_raw, end_raw) = match text.split_once('-') {
+        Some((a, b)) => (a.trim(), b.trim()),
+        None => (text, text),
     };
-    b.history_search(&params)
+    let start: u32 = start_raw
+        .parse()
+        .map_err(|_| format!("turn_range 不合法（{text}）：需要 \"12-18\" 或 \"12\""))?;
+    let end: u32 = end_raw
+        .parse()
+        .map_err(|_| format!("turn_range 不合法（{text}）：需要 \"12-18\" 或 \"12\""))?;
+    if start == 0 || end < start {
+        return Err(format!(
+            "turn_range 不合法（{text}）：轮次从 1 开始，且结束不得小于开始"
+        ));
+    }
+    Ok(if start == end {
+        start.to_string()
+    } else {
+        format!("{start}-{end}")
+    })
 }
 
 /// `MemorySearch` 单次返回条数的默认值与上限。
@@ -8260,24 +7221,6 @@ fn memory_search(bridge: Option<&mut mcp::McpSet>, input: &Value) -> String {
                     // 跨 scope 用**同一把**排序尺子（`rank_cmp`），再统一截到 limit。
                     hits.sort_by(|a, b| memory_search::rank_cmp(&a.1, &b.1));
                     hits.truncate(limit);
-                    // **补充召回**（S1 第三切片，2026-10-24）：只在原查询**没填满 limit** 时才问
-                    // 本地模型要扩展词；扩展命中**只追加、绝不挤掉原命中**（见 `merge_expansion_hits`）。
-                    // 开关关 / 未配端点 ⇒ `None`（零请求、零账本行）；故障 ⇒ 空扩展（fail-open）。
-                    if hits.len() < limit && !per_scope.is_empty() {
-                        if let Some(exp) = rewrite_memory_query(query) {
-                            if !exp.terms.is_empty() {
-                                let expanded = exp.terms.join(" ");
-                                let mut extra: Vec<(tools::MemoryScope, memory_search::Hit)> =
-                                    Vec::new();
-                                for (scope, bullets) in &per_scope {
-                                    for hit in memory_search::search(bullets, &expanded, limit) {
-                                        extra.push((*scope, hit));
-                                    }
-                                }
-                                merge_expansion_hits(&mut hits, extra, limit);
-                            }
-                        }
-                    }
                     let reason = if hits.is_empty() {
                         if had_text {
                             "no-match"
@@ -8321,96 +7264,6 @@ fn memory_search(bridge: Option<&mut mcp::McpSet>, input: &Value) -> String {
     json!({ "results": results, "reason": reason }).to_string()
 }
 
-/// 把「扩展词检索到的命中」并进原命中：**只追加、绝不挤掉原命中**（S1 第三切片）。
-///
-/// 三条规矩：
-///   · 同 scope 下同一条 bullet（`text` 相同）已在原命中里 ⇒ 丢弃扩展那一条（原查询的分数更可信）；
-///   · 新追加的那一段用**同一把**尺子 `rank_cmp` 排序（不跨段重排，原命中的顺序逐条不变）；
-///   · 最后统一截到 `limit` —— 调用点保证进入时 `orig.len() < limit`，故原命中一条都不会被截掉。
-fn merge_expansion_hits(
-    orig: &mut Vec<(tools::MemoryScope, memory_search::Hit)>,
-    extra: Vec<(tools::MemoryScope, memory_search::Hit)>,
-    limit: usize,
-) {
-    let base = orig.len();
-    for (scope, hit) in extra {
-        if orig.iter().any(|(s, h)| *s == scope && h.text == hit.text) {
-            continue;
-        }
-        orig.push((scope, hit));
-    }
-    orig[base..].sort_by(|a, b| memory_search::rank_cmp(&a.1, &b.1));
-    orig.truncate(limit);
-}
-
-/// 一次检索查询改写：跑改写 + 记决策账本，**永远返回结果**（可注入 rewriter，便于单测）。
-///
-/// 账本只落**扩展词的 hash + 长度**与输入的 hash，**绝不落原文**（查询可能含敏感信息）。
-/// `turn` 记 0：`MemorySearch` 是模型在回合中间调用的工具，拿不到「第几次用户提问」
-/// （与手动压缩同为无提问号场景，见 `decisions::DecideRecord::turn` 的注释）。
-fn run_query_rewrite(
-    r: &dyn query_rewrite::Rewriter,
-    model: &str,
-    query: &str,
-    dir: &Path,
-) -> query_rewrite::Expansion {
-    let t0 = Instant::now();
-    let out = query_rewrite::expand(r, query);
-    let latency_ms = t0.elapsed().as_millis() as u64;
-    let verdict = if out.fallback {
-        "fallback"
-    } else if out.terms.is_empty() {
-        "empty"
-    } else {
-        "ok"
-    };
-    let candidates: Vec<decisions::CandidateRef> = out
-        .terms
-        .iter()
-        .map(|t| decisions::CandidateRef {
-            hash: format!("{:016x}", log::hash64(t)),
-            len: t.chars().count() as u32,
-        })
-        .collect();
-    let rec = decisions::DecideRecord {
-        ts: now_epoch_secs(),
-        kind: "query-rewrite".to_string(),
-        input_hash: format!("{:016x}", log::hash64(query)),
-        verdict: verdict.to_string(),
-        latency_ms,
-        model: model.to_string(),
-        reason: out.reason.to_string(),
-        fallback: out.fallback,
-        scope: tools::MemoryScope::Global.as_str().to_string(),
-        turn: 0,
-        session_id: session_id().to_string(),
-        candidate_count: Some(candidates.len() as u32),
-        candidates: Some(candidates),
-        tool: None,
-    };
-    decisions::append(dir, tools::MemoryScope::Global, &rec);
-    out
-}
-
-/// 生产入口：**开关关 / 未配端点 ⇒ `None`**（零请求、零账本行）。
-///
-/// 开启时**总是记一行账本**（含 fail-open / 空扩展），口径与 `prescreen` /
-/// `extract_candidates` 一致 —— 留痕比静默更有用，也保住「每次调用恰好一行」的不变量。
-fn rewrite_memory_query(query: &str) -> Option<query_rewrite::Expansion> {
-    if !decide::enabled() {
-        return None;
-    }
-    let cfg = decide::LocalHttpConfig::from_env()?;
-    let model = cfg.model.clone();
-    let dir = decisions::default_dir();
-    Some(run_query_rewrite(
-        &query_rewrite::LocalRewrite::new(cfg),
-        &model,
-        query,
-        &dir,
-    ))
-}
-
 /// 一次 fork 的形态。
 ///
 /// `run_subagent` 的骨架被**两个调用方**共用（`Agent` 工具派出的子代理、每 N 轮一次的
@@ -8426,6 +7279,12 @@ struct ForkSpec<'a> {
     skills: &'a [skills::Skill],
     ask_permission: bool,
     max_rounds: usize,
+    /// 软收口轮数（CMD-084 P0-1）：到这一轮注入一次「开始收口」提示。
+    /// `explore` 默认 6，实现类默认 10；复盘 fork 沿用倒数第二轮（`max_rounds - 1`）。
+    soft_rounds: usize,
+    /// 本次 fork 的思考档（`None` = 跟随 `cfg.thinking`）。
+    /// `Agent` 的 `explore` 角色会传降级后的档位（只读审计不烧满预算）。
+    thinking: Option<Thinking>,
     budget_tokens: u64,
     /// 是否回前端 `task_progress`。子代理**要**（用户在等它）；后台复盘**不要** ——
     /// 它在提问之间跑，而前端收到这个事件只会把状态栏改成「子任务运行中」且**没有**
@@ -8455,6 +7314,13 @@ struct ForkSpec<'a> {
     /// 用户要停就停整个回合）。*为什么不。`&'a AtomicBool`**：标志的持有者是后台线程
     /// 自己，借用会把它和 `spec` 的生命周期绑死。
     cancel: Option<Arc<AtomicBool>>,
+    /// 并进 `task_progress` 的附加字段（CMD-051 专职子代理）。
+    ///
+    /// `Agent` 工具会传 `tool_use_id` / `agent_name` / `role` / `reused` / `custom_prompt` /
+    /// `allowed_tools` 六件，让前端能把每一条进度挂到**那次 `Agent` 调用**上并按专职名字显示；
+    /// fork 技能与后台复盘传 `Value::Null`（`with_meta` 见到非对象就什么都不加 ⇒ 事件形状
+    /// 与改造前逐字节一致）。
+    event_meta: Value,
     /// 用量记进哪本账（2026-10-27，§待。3-16 P2-8）。
     ///
     /// 子代理（`Agent` / fork 技能）与**后台复盘**烧的是同一张卡，但回答的是两个问题：
@@ -8682,8 +7548,9 @@ struct SubagentOutcome {
 }
 
 /// 撞墙上限的**日志单一真相源**：带齐 `task_id` + 撞的是哪种上限（`rounds` / `tokens`）
-/// + 已花费的 token 与轮次。抽成纯函数是为了让「撞墙必留日志」这条可被单测钉住
-/// （轮数与 token 两条路径共用同一份措辞）。
+/// + 已花费的 token 与轮次。
+///
+/// 抽成纯函数是为了让「撞墙必留日志」这条可被单测钉住（轮数与 token 两条路径共用同一份措辞）。
 fn subagent_wall_note(task_id: &str, wall: &str, limit: u64, round: usize, spent: u64) -> String {
     format!(
         "子代理 {task_id} 撞 {wall} 上限（limit={limit}，第 {round} 轮，已花 {spent} 加权单位），交回部分报告"
@@ -8696,6 +7563,14 @@ fn subagent_wall_note(task_id: &str, wall: &str, limit: u64, round: usize, spent
 /// （只有一轮的 fork 没有「最后一轮」可言，注了反而误导）。
 fn subagent_wrap_hint_due(round: usize, max_rounds: usize) -> bool {
     max_rounds >= 2 && round + 1 == max_rounds
+}
+
+/// 软收口提示的注入时机（CMD-084 P0-1）：**恰在 `soft_rounds` 轮**注入一次。
+///
+/// 与「硬上限倒数第二轮」分开：软收口是**建议**（explore 6 / 实现类 10），到达后
+/// 子代理应开始收口；硬上限（explore 10 / 实现类 15）仍由 `max_rounds` 强制截断。
+fn subagent_soft_wrap_due(round: usize, soft_rounds: usize) -> bool {
+    soft_rounds >= 2 && round == soft_rounds
 }
 
 /// 子代理的起始 history：**旧会话（可选）+ 本轮提问**。
@@ -8759,7 +7634,7 @@ fn clip_report(text: &str, max: usize) -> String {
                 break;
             }
             let len = line.chars().count();
-            if len + 1 <= remain {
+            if len < remain {
                 out.push_str(line);
                 out.push('\n');
                 used += len + 1;
@@ -8816,6 +7691,7 @@ fn run_subagent(
 ) -> Result<SubagentOutcome, String> {
     let task_id = spec.task_id;
     let max_rounds = spec.max_rounds;
+    let soft_rounds = spec.soft_rounds.min(max_rounds);
     let budget_tokens = spec.budget_tokens;
     // 多代理通信（A13，2026-10-05）：把本线程标记为「正在跑 <task_id>」——
     // `ListPeers` / `SendMessage` 靠它认出「我是谁」（主循环线程上为 `None` = 主代理）。
@@ -8855,6 +7731,9 @@ fn run_subagent(
             .map(|flag| flag.load(Ordering::Relaxed))
             .unwrap_or(false)
     };
+    // 本次 fork 里**已发出的工具进度条数**（CMD-042 ③）：`task_progress.step` 逐次 +1，
+    // 让前端能显示「第 N 步」而不是永远一个「子任务运行中」。
+    let mut progress_steps: u64 = 0;
 
     for round in 1..=max_rounds {
         if cancelled() {
@@ -8863,10 +7742,24 @@ fn run_subagent(
                 "已被用户终止（后台子代理 {task_id}，第 {round} 轮开始前）",
             ));
         }
-        // 收口提示（2026-10-16 / 2026-10-24）：轮数倒数第二轮 **或** 预算到 80% 时注入一次。
+        // CMD-042 ③：轮首也发一条 —— 模型那一轮可能要跑十几秒，中间没有任何事件，
+        // 前端看上去就是卡住了。`tool` 空串 = 「这一轮在思考」，不是工具执行。
+        if spec.emit_progress && round > 1 {
+            emit(with_meta(
+                json!({
+                    "type": "system", "subtype": "task_progress",
+                    "task_id": task_id, "round": round, "tool": "",
+                    "step": progress_steps,
+                }),
+                &spec.event_meta,
+            ));
+        }
+        // 收口提示（2026-10-16 / 2026-10-24 / CMD-084）：**软收口轮**（explore 6 /
+        // 实现类 10）**或** 预算到 80% 时注入一次；复盘 fork 的软收口 = 倒数第二轮。
         // 落点纪律同 `TURN_BUDGET_HINT`：拼进已有 `tool_result` 内部，不动消息条数。
         if !hinted
-            && (subagent_wrap_hint_due(round, max_rounds)
+            && (subagent_soft_wrap_due(round, soft_rounds)
+                || subagent_wrap_hint_due(round, max_rounds)
                 || subagent_budget_wrap_due(spent, budget_tokens))
             && append_hint_to_last_tool_result(&mut history, SUBAGENT_WRAP_HINT)
         {
@@ -8893,10 +7786,11 @@ fn run_subagent(
         //   ② 用户显式关掉思考（`LUNAC_THINKING=off`）时子代理却照旧思考 —— 开关失效。
         // 直接复用 `cfg.thinking`：里面存的是主循环**已经跑通并缓存**的形态（400 降级
         // 的结果），所以子代理不必再走一遍降级链 —— 能派子代理，说明主请求至少成功过一次。
-        let plan = cfg.thinking.get();
+        // CMD-084：`spec.thinking` 有值时优先（explore 只读子代理已按父档降级）。
+        let plan = spec.thinking.unwrap_or_else(|| cfg.thinking.get());
         let mut body = json!({
             "model": cfg.model,
-            "max_tokens": max_tokens_for(plan),
+            "max_tokens": request_max_tokens(&cfg.model, &cfg.endpoint, plan),
             "stream": false,
             "system": spec.system,
             "messages": history,
@@ -8942,7 +7836,12 @@ fn run_subagent(
                         log::warn(format!(
                             "子代理 {task_id} 请求发送失败（{e}），{delay}ms 后重试（第 {sub_attempt} 次）"
                         ));
-                        std::thread::sleep(std::time::Duration::from_millis(delay));
+                        // CMD-053：退避也必须可取消 —— 用户按停之后不许再等满这一拍
+                        // 再撞一次请求（那正是「点了停止还在重试」的来源）。
+                        if sleep_or_cancel(std::time::Duration::from_millis(delay)) {
+                            log::info("TURN_CANCEL：子代理退避重试被用户停止");
+                            return Err("子代理请求被用户停止".into());
+                        }
                         continue;
                     }
                     if dump_on {
@@ -8959,6 +7858,15 @@ fn run_subagent(
                 }
             };
             let status = resp.status();
+            // CMD-028 P1-24：`Retry-After` 在子代理这条路上原本被完全忽略（三处
+            // `retry_delay_ms(…, None)`）。端点在对我们限流时会明确说「等 N 秒」，
+            // 我们却按 1s / 2s 撞回去 —— 这既是白烧重试次数，也让限流窗更长。
+            // 与主循环同源：解析成功的秒数交给 `retry_delay_ms`（它自带上限夹取）。
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok());
             let raw = match resp.text() {
                 Ok(raw) => raw,
                 Err(e) => {
@@ -8968,7 +7876,10 @@ fn run_subagent(
                         log::warn(format!(
                             "子代。{task_id} 响应读取失败（{e}），{delay}ms 后重试（。{sub_attempt} 次）"
                         ));
-                        std::thread::sleep(std::time::Duration::from_millis(delay));
+                        if sleep_or_cancel(std::time::Duration::from_millis(delay)) {
+                            log::info("TURN_CANCEL：子代理读重试被用户停止");
+                            return Err("子代理响应读取被用户停止".into());
+                        }
                         continue;
                     }
                     return Err(format!("子代理响应读取失败: {e}"));
@@ -8984,17 +7895,19 @@ fn run_subagent(
                     &Value::String(raw.clone()),
                 );
             }
-            if !status.is_success() && retryable_status(status.as_u16()) {
-                if sub_attempt < SUBAGENT_MAX_RETRIES {
+            if !status.is_success() && retryable_status(status.as_u16())
+                && sub_attempt < SUBAGENT_MAX_RETRIES {
                     sub_attempt += 1;
-                    let delay = retry_delay_ms(sub_attempt, None);
+                    let delay = retry_delay_ms(sub_attempt, retry_after);
                     log::warn(format!(
                         "子代理 {task_id} 收到 HTTP {status}（可重试），{delay}ms 后重试（第 {sub_attempt} 次）"
                     ));
-                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                    if sleep_or_cancel(std::time::Duration::from_millis(delay)) {
+                        log::info("TURN_CANCEL：子代理 HTTP 退避被用户停止");
+                        return Err("子代理请求被用户停止".into());
+                    }
                     continue;
                 }
-            }
             break (status, raw);
         };
         // 端点回报上下文超。压缩一次后重试。026-11-15）。子代理一。20 轮、每轮都。
@@ -9002,8 +7915,15 @@ fn run_subagent(
         // token 全白花。只压缩一次：第二次仍 400 就按真实错误返回。
         if status == 400 && !compacted_context && context_related_error(&raw) {
             compacted_context = true;
-            let out = compact_history(&mut history, Compact::Force, 0);
+            // CMD-028 P1-24：**先发 PreCompact，再压缩**。
+            //
+            // 原顺序是「压缩 → fire_plain_hook(PreCompact)」，与这个名字正好相反：
+            // hook 的语义是「我要压缩了，你有机会先做点什么」（写盘 / 清理），拿到的是
+            // 压缩**前**的现场。放在压缩之后，hook 看到的是已经瘦过的历史，任何依赖
+            // 「丢了多少」的钩子都拿不到正确信息。
+            // 主循环那条路本来就是「先 hook 再压」，这里与它对齐。
             crate::fire_plain_hook("PreCompact", &tctx.cwd, json!({ "trigger": "subagent" }));
+            let out = compact_history(&mut history, Compact::Force, 0);
             log::warn(format!(
                 "子代理 {task_id} 端点回报上下文超限，压缩 {} 条后重试",
                 out.dropped
@@ -9155,13 +8075,27 @@ fn run_subagent(
                 ));
             }
             if spec.emit_progress {
-                emit(json!({
-                    "type": "system", "subtype": "task_progress",
-                    "task_id": task_id, "round": round, "tool": name,
-                }));
+                // CMD-042 ③：带上**步号**（1、2、3…）与轮号。前端拿它做「第 N 步：Cmd」，
+                // 否则连跑 20 轮时用户只看得出「还在跑」，看不出走到哪儿了。
+                progress_steps += 1;
+                emit(with_meta(
+                    json!({
+                        "type": "system", "subtype": "task_progress",
+                        "task_id": task_id, "round": round, "tool": name,
+                        "step": progress_steps,
+                        "total": calls.len(),
+                    }),
+                    &spec.event_meta,
+                ));
             }
             // hooks（A9）：子代理里的每次工具调用**同样**过 PreToolUse / PermissionRequest
             // —— 「派代理」那一次批准只覆盖派人这个动作，不覆盖它内部每次写操作（规则 14）。
+            //
+            // CMD-028 P1-24：审批卡返回的 `updatedInput` 必须生效。原来这里写的是
+            // `Decision::Allow(_) => None`，把返回值直接丢掉 —— 用户在卡片里「允许并修改」
+            // 填的值不落地，实际执行的仍是模型原来的参数（与主循环 `Input::Approve`
+            // 那条路不一致）。现在非空对象**覆盖**原参数，空对象 = 「用原参数」。
+            let mut effective_input: Option<Value> = None;
             let denied = match hook_tool_gate("PreToolUse", &tctx.cwd, name, id, input) {
                 HookGate::Deny(r) => Some(format!("Denied by PreToolUse hook: {r}")),
                 gate => {
@@ -9202,6 +8136,18 @@ fn run_subagent(
                                             open_approval(name, id, input, Some(task_id)),
                                             input,
                                         ) {
+                                            Decision::Allow(v)
+                                                if v.is_object()
+                                                    && v.as_object()
+                                                        .map(|o| !o.is_empty())
+                                                        .unwrap_or(false) =>
+                                            {
+                                                log::info(format!(
+                                                    "子代理审批：用户修改了 {name} 的入参，按修改后的参数执行"
+                                                ));
+                                                effective_input = Some(v);
+                                                None
+                                            }
                                             Decision::Allow(_) => None,
                                             Decision::Deny(msg, _) => Some(msg),
                                         },
@@ -9224,10 +8170,11 @@ fn run_subagent(
                 spec.skills,
                 id,
                 name,
-                input,
+                // 审批卡改过的参数优先（见上面 `effective_input` 的注释）。
+                effective_input.as_ref().unwrap_or(input),
                 denied.as_deref(),
             );
-            results.push(tool_result_block(id, text, is_error));
+            results.push(tool_result_block(name, id, text, is_error));
         }
         // 内部过程转发：本轮的工具结果按调用顺序发出（在写回子代理 history **之前**借用，
         // 之后 `results` 被 move 进 json!）。同样只 emit、不进主对话。
@@ -9250,21 +8197,60 @@ fn run_subagent(
     })
 }
 
+/// 把专职子代理的附加字段并进事件（CMD-051）。
+///
+/// `meta` 不是对象 ⇒ 原样返回（fork 技能 / 后台复盘的事件形状因此逐字节不变）。
+fn with_meta(mut event: Value, meta: &Value) -> Value {
+    if let (Some(obj), Some(extra)) = (event.as_object_mut(), meta.as_object()) {
+        for (key, value) in extra {
+            obj.insert(key.clone(), value.clone());
+        }
+    }
+    event
+}
+
+/// 由 `run_agent_tool` 的解析结果构造事件附加字段（六件，见 `ForkSpec::event_meta`）。
+fn agent_event_meta(
+    tool_use_id: Option<&str>,
+    resolved: &subagent_role::ResolvedSpecialist,
+    role_defs: &[Value],
+) -> Value {
+    json!({
+        "tool_use_id": tool_use_id.unwrap_or(""),
+        "agent_name": resolved.name,
+        "role": resolved.role.as_str(),
+        "reused": resolved.reused,
+        "custom_prompt": resolved.system_prompt,
+        "allowed_tools": role_defs
+            .iter()
+            .filter_map(|d| d.get("name").and_then(Value::as_str))
+            .collect::<Vec<_>>(),
+    })
+}
+
 /// 由 `run_subagent` 的产出构造 `task_done` 事件（`Agent` 工具与 fork 技能共用）。
 ///
 /// `partial` 字段（2026-10-16 新增）：撞轮数上限 / token 预算时为 `true` —— 交回的是
 /// **部分报告**。前端据此提示用户（字段名与语义登记在协议契约表；前端兼容缺字段，
 /// 缺失时按「非部分报告」处理）。`ok` 仍按 `Result::is_ok`（撞墙是 `Ok` 分支 ⇒ `ok` 为真）。
-fn task_done_event(task_id: &str, out: &Result<SubagentOutcome, String>, ms: u64) -> Value {
-    json!({
-        "type": "system", "subtype": "task_done",
-        "task_id": task_id, "ok": out.is_ok(),
-        "partial": matches!(out, Ok(o) if o.partial),
-        "ms": ms,
-        // 后台子代理（§待办 3-28.7）：前端据此把这一行的「运行中」改成「已完成」，
-        // 并给出「报告将在下一轮并入」的提示。前台永。false。
-        "background": false,
-    })
+fn task_done_event(
+    task_id: &str,
+    out: &Result<SubagentOutcome, String>,
+    ms: u64,
+    meta: &Value,
+) -> Value {
+    with_meta(
+        json!({
+            "type": "system", "subtype": "task_done",
+            "task_id": task_id, "ok": out.is_ok(),
+            "partial": matches!(out, Ok(o) if o.partial),
+            "ms": ms,
+            // 后台子代理（§待办 3-28.7）：前端据此把这一行的「运行中」改成「已完成」，
+            // 并给出「报告将在下一轮并入」的提示。前台永。false。
+            "background": false,
+        }),
+        meta,
+    )
 }
 
 /// 后台子代理的 `task_done`：与前台同一形状，只。`background: true` / `cancelled` / `spent`。
@@ -9276,16 +8262,20 @@ fn background_task_done_event(
     out: &Result<SubagentOutcome, String>,
     ms: u64,
     cancelled: bool,
+    meta: &Value,
 ) -> Value {
-    json!({
-        "type": "system", "subtype": "task_done",
-        "task_id": task_id, "ok": out.is_ok(),
-        "partial": matches!(out, Ok(o) if o.partial),
-        "ms": ms,
-        "background": true,
-        "cancelled": cancelled,
-        "spent": match out { Ok(o) => o.spent, Err(_) => 0 },
-    })
+    with_meta(
+        json!({
+            "type": "system", "subtype": "task_done",
+            "task_id": task_id, "ok": out.is_ok(),
+            "partial": matches!(out, Ok(o) if o.partial),
+            "ms": ms,
+            "background": true,
+            "cancelled": cancelled,
+            "spent": match out { Ok(o) => o.spent, Err(_) => 0 },
+        }),
+        meta,
+    )
 }
 
 /// `Agent` 工具的执行入口：校验参数 → 派子代理 → 把报告包成模型能读的 `tool_result`。
@@ -9387,6 +8377,7 @@ fn render_skill_memory(key: &str, text: &str) -> String {
 }
 
 /// `Agent` 工具的执行入口：校验参数 → 派子代理 → 把报告包成模型能读的 `tool_result`。
+#[allow(clippy::too_many_arguments)]
 fn run_agent_tool(
     cfg: &Cfg,
     tctx: &tools::Ctx,
@@ -9394,6 +8385,7 @@ fn run_agent_tool(
     skill_list: &[skills::Skill],
     subagent_system: &str,
     ask_permission: bool,
+    tool_use_id: Option<&str>,
     input: &Value,
     denied: Option<&str>,
 ) -> (String, bool) {
@@ -9416,11 +8408,56 @@ fn run_agent_tool(
         .and_then(Value::as_str)
         .unwrap_or("subtask")
         .trim();
-    // 角色（2026-10-24）：缺省 / 未知值 = `general`，工具集与提示词都保持改造前的行为。
-    let role = subagent_role::Role::parse(
-        input.get("role").and_then(Value::as_str).unwrap_or(""),
-    );
+    // 角色（2026-10-24）+ 专职子代理（CMD-051）：名字 / 专属提示词 / 工具白名单先解析，
+    // 再按角色裁工具 —— 顺序不能反，交集只有叠在角色白名单之上才安全。
+    let allowed_tools: Vec<String> = input
+        .get("allowed_tools")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let resolved = subagent_role::resolve_specialist_session(&subagent_role::SpecialistInput {
+        name: input.get("name").and_then(Value::as_str).unwrap_or(""),
+        role: input.get("role").and_then(Value::as_str),
+        system_prompt: input
+            .get("system_prompt")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        allowed_tools: &allowed_tools,
+    });
+    let role = resolved.role;
+    if resolved.reused {
+        log::info(format!(
+            "子代理专职档案自动复用：{}（role={}，专属提示词 {} 字）",
+            resolved.name,
+            role.as_str(),
+            resolved.system_prompt.chars().count()
+        ));
+    }
     let mut role_defs = subagent_role_defs(subagent_defs, role);
+    // 专职白名单（CMD-051）：**只做交集**。`role_defs` 已经过角色裁剪，所以名字里写
+    // `Write` 也不会把只读角色升权 —— 它根本不在这一层里，加不回来。
+    if !resolved.allowed_tools.is_empty() {
+        let before = role_defs.len();
+        role_defs = narrow_specialist_tools(role_defs, &resolved.allowed_tools);
+        log::info(format!(
+            "子代理工具集按专职白名单收窄：{before} → {} 件（{}）",
+            role_defs.len(),
+            resolved.allowed_tools.join(", ")
+        ));
+        if role_defs.is_empty() {
+            log::warn(format!(
+                "专职白名单 {} 与角色 {} 的白名单没有交集 —— 子代理将无工具可用",
+                resolved.allowed_tools.join(", "),
+                role.as_str()
+            ));
+        }
+    }
     let role_system = if role.prompt().is_empty() {
         subagent_system.to_string()
     } else {
@@ -9464,6 +8501,16 @@ fn run_agent_tool(
         Ok(_) => role_system,
         Err(reason) => return (format!("Agent 参数有误：{reason}"), true),
     };
+    // 专属提示词（CMD-051）**永远拼在最后**：`SUBAGENT_SYSTEM` + 角色契约 + 预加载技能
+    // 都已经在上面就位。放在末尾 = 它只能补要求，不能覆盖基础安全规则与权限边界。
+    let role_system = append_specialist_directive(role_system, &resolved.system_prompt);
+    // 专职名字优先当 peer 名 / 事件标签，没有名字才回落 `desc`（旧形态）。
+    let display_name = if resolved.name.is_empty() {
+        desc.to_string()
+    } else {
+        resolved.name.clone()
+    };
+    let meta = agent_event_meta(tool_use_id, &resolved, &role_defs);
     let task_id = format!("task-{}", TASK_SEQ.fetch_add(1, Ordering::Relaxed) + 1);
     // 角色常驻（§待办 3-22 分片 4）：具名角色 + 检查点打开时，把上一段同角色会话接在前面。
     // 读失败一律按「新会话」继续（只 warn）—— 常驻是增强，不该让这次派发整个失败。
@@ -9495,6 +8542,7 @@ fn run_agent_tool(
             cfg,
             tctx,
             task_id,
+            display_name,
             desc.to_string(),
             role,
             role_defs,
@@ -9503,13 +8551,21 @@ fn run_agent_tool(
             ask_permission,
             prompt.to_string(),
             resumed,
+            meta,
         );
     }
-    emit(json!({
-        "type": "system", "subtype": "task_started",
-        "task_id": task_id, "description": desc, "role": role.as_str(),
-    }));
-    log::info(format!("子代理 {task_id} 启动（role={}）：{desc}", role.as_str()));
+    emit(with_meta(
+        json!({
+            "type": "system", "subtype": "task_started",
+            "task_id": task_id, "description": desc, "role": role.as_str(),
+        }),
+        &meta,
+    ));
+    log::info(format!(
+        "子代理 {task_id} 启动（role={}，name={}）：{desc}",
+        role.as_str(),
+        resolved.name
+    ));
     let started = Instant::now();
     let out = run_subagent(
         cfg,
@@ -9520,16 +8576,23 @@ fn run_agent_tool(
             defs: &role_defs,
             skills: skill_list,
             ask_permission,
-            max_rounds: MAX_SUBAGENT_ROUNDS,
+            max_rounds: role.round_caps().1,
+            soft_rounds: role.round_caps().0,
+            // CMD-084：只读 explore 子代理按父档降级思考，别的角色保持父档。
+            thinking: Some(subagent_thinking_plan(role, cfg.thinking.get())),
             budget_tokens: SUBAGENT_BUDGET_TOKENS,
             emit_progress: true,
             // 用户可见的 `Agent` 工具调用 ⇒ 转发内部过程（E1 数据通道，E2 前端渲染）
             emit_subtask: AGENT_EMIT_SUBTASK,
-            // 前台子代理登记进 peer 登记处（同批兄弟可互相 ListPeers / SendMessage）
-            peer: Some(desc),
-            // 前台：生命周期就是这次工具调用，不需要单独的中断标志
-            cancel: None,
+            // 前台子代理登记进 peer 登记处（同批兄弟可互相 ListPeers / SendMessage）；
+            // 有专职名字时用名字，兄弟看到的才是「SQL 迁移审计」而不是一句描述。
+            peer: Some(display_name.as_str()),
+            // 前台：生命周期就是这次工具调用，但**回合级停止键**也要能收住它
+            // （CMD-038：用户按停时，正在跑的前台子代理必须当场收手，不许等到它自己
+            // 跑完 20 轮）。句柄指向 `TURN_CANCEL`，每轮 / 每次工具前各看一次。
+            cancel: Some(turn_cancel_handle()),
             usage: UsageKind::Subagent,
+            event_meta: meta.clone(),
         },
         // 子代理**不接 MCP 桥**（硬约束：桥是单线程 stdio 通道，主循环还持有它；
         // 且一接就是全量用户工具 = 不受控的副作用面）。它的工具集里也因此剔掉了
@@ -9538,7 +8601,12 @@ fn run_agent_tool(
         prompt,
         &resumed,
     );
-    emit(task_done_event(&task_id, &out, started.elapsed().as_millis() as u64));
+    emit(task_done_event(
+        &task_id,
+        &out,
+        started.elapsed().as_millis() as u64,
+        &meta,
+    ));
     let ms = started.elapsed().as_millis();
     match out {
         Ok(SubagentOutcome { text, history, .. }) => {
@@ -9587,12 +8655,17 @@ fn run_agent_tool(
 ///
 /// 交给模型。tool_result 只说「已派出」—。**不假装任务已完成**，也不把预算 / 轮数
 /// 说成「一定会跑完」。
+///
+/// CMD-051R：`label` 是**显示名**（专职名字优先，无名字回落 `description`），用于
+/// `BgTask.label` 与日志；`description` 是模型这次真的写的 `description`，**与前台
+/// 同名事件逐字一致**（原来把显示名塞进 `description`，同一个任务在两张卡上叫两个名字）。
 #[allow(clippy::too_many_arguments)]
 fn start_background_agent(
     cfg: &Cfg,
     tctx: &tools::Ctx,
     task_id: String,
-    desc: String,
+    label: String,
+    description: String,
     role: subagent_role::Role,
     defs: Vec<Value>,
     skills: Vec<skills::Skill>,
@@ -9600,6 +8673,7 @@ fn start_background_agent(
     ask_permission: bool,
     prompt: String,
     resumed: Vec<Value>,
+    event_meta: Value,
 ) -> (String, bool) {
     // 只读。/ 计划相位：与前台同一道闸 —。「挪到后台」不能变成绕过只读的旁路。
     if let Some(why) = tools::write_blocked(tctx, "Agent") {
@@ -9620,26 +8694,32 @@ fn start_background_agent(
         m.insert(
             task_id.clone(),
             BgTask {
-                label: desc.clone(),
+                label: label.clone(),
                 role: role.as_str().to_string(),
                 started_ms,
                 cancel: Arc::clone(&cancel),
             },
         );
     }
-    emit(json!({
-        "type": "system", "subtype": "task_started",
-        "task_id": task_id, "description": desc, "role": role.as_str(),
-        "background": true, "started_ms": started_ms,
-    }));
+    emit(with_meta(
+        json!({
+            "type": "system", "subtype": "task_started",
+            "task_id": task_id, "description": description, "role": role.as_str(),
+            "background": true, "started_ms": started_ms,
+        }),
+        &event_meta,
+    ));
     log::info(format!(
-            "后台子代理 {task_id} 启动（role={}，在跑 {} 个）：{desc}",
+            "后台子代理 {task_id} 启动（role={}，在跑 {} 个）：{label}",
         role.as_str(),
         background_subagent_count()
     ));
 
     let tid = task_id.clone();
-    let label = desc.clone();
+    let worker_label = label.clone();
+    let meta = event_meta.clone();
+    // CMD-084：在 spawn 之前算好思考档 —— 线程闭包只捕获值，不再借用主循环的 `cfg`。
+    let background_thinking = subagent_thinking_plan(role, cfg.thinking.get());
     std::thread::spawn(move || {
         let started = Instant::now();
         let out = run_subagent(
@@ -9651,7 +8731,10 @@ fn start_background_agent(
                 defs: &defs,
                 skills: &skills,
                 ask_permission,
-                max_rounds: MAX_SUBAGENT_ROUNDS,
+                max_rounds: role.round_caps().1,
+                soft_rounds: role.round_caps().0,
+                // CMD-084：后台 `Agent` 与前台同一条降级规则。
+                thinking: Some(background_thinking),
                 budget_tokens: SUBAGENT_BUDGET_TOKENS,
                 emit_progress: true,
                 emit_subtask: AGENT_EMIT_SUBTASK,
@@ -9660,6 +8743,7 @@ fn start_background_agent(
                 peer: None,
                 cancel: Some(Arc::clone(&cancel)),
                 usage: UsageKind::Subagent,
+                event_meta: meta.clone(),
             },
             // 同前台：后台子代理也不接 MCP 桥（桥是单线。stdio 通道，主循环持有它）
             None,
@@ -9668,7 +8752,7 @@ fn start_background_agent(
         );
         let ms = started.elapsed().as_millis() as u64;
         let cancelled = cancel.load(Ordering::Relaxed);
-        emit(background_task_done_event(&tid, &out, ms, cancelled));
+        emit(background_task_done_event(&tid, &out, ms, cancelled, &meta));
         match &out {
             Ok(SubagentOutcome {
                 text,
@@ -9677,7 +8761,7 @@ fn start_background_agent(
                 ..
             }) => {
                 log::info(format!(
-            "后台子代理 {tid} 完成（{ms}ms，{spent} 加权单位，报告 {} 字）：{label}",
+            "后台子代理 {tid} 完成（{ms}ms，{spent} 加权单位，报告 {} 字）：{worker_label}",
                     text.chars().count()
                 ));
                 // 角色常驻与前台同口径；被取消的那次不落盘（它多半停在半句话上）。
@@ -9695,7 +8779,7 @@ fn start_background_agent(
                 };
                 if let Ok(mut v) = BACKGROUND_DONE.lock() {
                     v.push(format!(
-                        "[background subagent {tid}] {label}\n\
+                        "[background subagent {tid}] {worker_label}\n\
                          (started in an earlier turn; you could not ask it questions)\n\n{body}"
                     ));
                 }
@@ -9707,7 +8791,7 @@ fn start_background_agent(
                 if !cancelled {
                     if let Ok(mut v) = BACKGROUND_DONE.lock() {
                         v.push(format!(
-                            "[background subagent {tid}] {label}\n\
+                            "[background subagent {tid}] {worker_label}\n\
                              failed: {e}\n\
                              (it may have been stopped, run out of budget, or hit an API error)"
                         ));
@@ -9802,6 +8886,7 @@ fn fork_skill_tools(skill: &skills::Skill, subagent_defs: &[Value]) -> Vec<Value
 ///
 /// `emit_subtask = true`（E1 扩展，2026-10-16）：内部过程（思考 / 工具 / 命令）同样转发 —— fork
 /// 技能没有 `Agent` 卡，前端在保留的 `.subtask-panel` 行里展开查看（复用与 `Agent` 框格同一套渲染）。
+#[allow(clippy::too_many_arguments)]
 fn run_forked_skill(
     cfg: &Cfg,
     tctx: &tools::Ctx,
@@ -9899,6 +8984,9 @@ fn run_forked_skill(
             skills: skill_list,
             ask_permission,
             max_rounds: MAX_SUBAGENT_ROUNDS,
+            soft_rounds: subagent_role::DEFAULT_SOFT_ROUNDS,
+            // fork 技能不分角色 ⇒ 跟随父代理的思考档。
+            thinking: None,
             budget_tokens: SUBAGENT_BUDGET_TOKENS,
             emit_progress: true,
             // fork 技能的内部过程**也转发**（E1 扩展，2026-10-16）：它没有 `Agent` 卡，前端在保留的
@@ -9907,17 +8995,25 @@ fn run_forked_skill(
             // fork 技能与 `Agent` 会合进同一个并发批 ⇒ 同样登记，否则会出现
             // 「Agent 看得见 fork 技能、fork 技能看不见 Agent」的不对称。
             peer: Some(skill.key.as_str()),
-            // fork 技能跑在本次工具调用里，不需要单独的中断标志
-            cancel: None,
+            // fork 技能跑在本次工具调用里，但同样是**前台**派活 ⇒ 回合级停止键要能收住它
+            // （CMD-038，与 `Agent` 那条同源）。
+            cancel: Some(turn_cancel_handle()),
             // fork 技能是「用户看得见的一次派活」⇒ 记子代理账，不记复盘账。
             usage: UsageKind::Subagent,
+            // fork 技能不带专职字段：事件形状与改造前逐字节一致。
+            event_meta: Value::Null,
         },
         skill_bridge.as_mut(),
         &format!("Execute this skill end to end, then report the result.\n\n{task}"),
         // fork 技能不是「同一角色的重复派发」⇒ 不接常驻会话，行为与改造前一致。
         &[],
     );
-    emit(task_done_event(&task_id, &out, started.elapsed().as_millis() as u64));
+    emit(task_done_event(
+        &task_id,
+        &out,
+        started.elapsed().as_millis() as u64,
+        &Value::Null,
+    ));
     let ms = started.elapsed().as_millis();
     match out {
         Ok(SubagentOutcome { text, .. }) => {
@@ -10018,7 +9114,7 @@ fn should_review(
 ) -> bool {
     enabled
         && !fired_per_scope[scope.index()]
-        && last_ts.map_or(true, |t| now_ts.saturating_sub(t) >= REVIEW_MIN_GAP_SECS)
+        && last_ts.is_none_or(|t| now_ts.saturating_sub(t) >= REVIEW_MIN_GAP_SECS)
 }
 
 /// 把最近的对话压成给复盘看的快照：`角色: 文本` 若干行，**从最早处**丢到 `max_chars` 内。
@@ -10155,6 +9251,10 @@ fn run_review_fork(job: ReviewJob) -> Result<String, String> {
             skills: &job.skills,
             ask_permission: job.ask_permission,
             max_rounds: MAX_REVIEW_ROUNDS,
+            // 复盘沿用旧行为：倒数第二轮收口（4 轮 ⇒ 第 3 轮）。
+            soft_rounds: MAX_REVIEW_ROUNDS.saturating_sub(1),
+            // 复盘不分角色，跟随父代理的思考档。
+            thinking: None,
             budget_tokens: REVIEW_BUDGET_TOKENS,
             // 不回前端进度：复盘在提问之间跑，前端没有恢复状态栏的时机（见字段注释）
             emit_progress: false,
@@ -10162,10 +9262,13 @@ fn run_review_fork(job: ReviewJob) -> Result<String, String> {
             emit_subtask: REVIEW_EMIT_SUBTASK,
             // 复盘不登记为 peer：它在提问之间单独跑、没有兄弟，也不该出现在别人的列表里
             peer: None,
-            // 复盘是无人值守的短 fork，没有「用户终止」这回事
+            // 复盘在提问之间跑（主循环此时不在 `run_query` 里，`TURN_CANCEL` 已清），
+            // 没有「用户终止」这回事（CMD-038 只覆盖前台）。
             cancel: None,
             // 后台复盘单独记一本账（§待办 3-16 P2-8）。
             usage: UsageKind::Review,
+            // 复盘是静默 fork：不带任何专职字段。
+            event_meta: Value::Null,
         },
         bridge.as_mut(),
         &job.prompt,
@@ -10274,114 +9377,17 @@ fn collect_review(
     true
 }
 
-// ── 本地只读预筛的接线（S1 首个切片，2026-10-15）──────────────────────
+// ── 摊销口径（CMD-085 保留）──────────────────────────────────────────
 //
-// 语义与摊销口径见 `decide.rs` 头注释。三条铁律（**首切片**）：
-//   · **只读**：判定只影响**控制流与账本**，**绝不**改 history / `system` / `tool_defs` /
-//     上下文块 ⇒ **不动主请求固定前缀**、不废缓存（docs/code-standards.md §规范 6）；
-//   · **默认关 / 未配端点 / 故障 ⇒ 与不接线逐字节一致**（fail-open 落在 `decide::decide`）；
-//   · **压缩事件只记账**：四个触发点上只写账本，**绝不改压缩行为**。
+// 本地预筛 / 改写 / 安全预筛 / 能力路由 / 冷启动预热都已随各自的负收益模块删除；
+// 只有**记忆候选抽取**仍复用这套摊销口径（每 K 轮 + 压缩事件），所以保留这个纯函数。
 
-/// 是否本轮该做「每 K 轮」预筛：**第 1 轮** + 之后每 K 轮一次。
+/// 是否本轮该做「每 K 轮」触发：**第 1 轮** + 之后每 K 轮一次。
 ///
 /// 口径 `(turn - 1) % K == 0`（`turn` 从 1 起，即 `question_seq`）。K=1 ⇒ 退化为每轮；
-/// K ≥ 轮数 ⇒ 只在首轮判一次（第 2..K 轮的 `(turn-1) < K` 恒不整除）。
+/// K ≥ 轮数 ⇒ 只在首轮触发一次（第 2..K 轮的 `(turn-1) < K` 恒不整除）。
 fn prescreen_due(turn: u64, k: u64) -> bool {
-    k > 0 && turn >= 1 && (turn - 1) % k == 0
-}
-
-/// 一次只读预筛：跑判定 + 记账，**永远返回判定**（可注入 decider，便于单测）。
-///
-/// 输入只用于留**哈希**（`log::hash64`），账本里没有原文（`decisions::append` 再过一遍脱敏）。
-fn run_prescreen(
-    d: &dyn decide::Decider,
-    model: &str,
-    input: &str,
-    kind: &str,
-    scope: tools::MemoryScope,
-    turn: u64,
-    dir: &Path,
-) -> decide::Action {
-    let t0 = Instant::now();
-    let decision = decide::decide(d, input);
-    let latency_ms = t0.elapsed().as_millis() as u64;
-    let rec = decisions::DecideRecord {
-        ts: now_epoch_secs(),
-        kind: kind.to_string(),
-        input_hash: format!("{:016x}", log::hash64(input)),
-        verdict: decision.action.as_str().to_string(),
-        latency_ms,
-        model: model.to_string(),
-        reason: decision.reason.to_string(),
-        fallback: decision.fallback,
-        scope: scope.as_str().to_string(),
-        turn,
-        session_id: session_id().to_string(),
-        candidate_count: None,
-        candidates: None,
-        tool: None,
-    };
-    decisions::append(dir, scope, &rec);
-    decision.action
-}
-
-/// 生产入口：**整层关闭 / 未配端点 ⇒ `None`**（调用方据此走现状路径，逐字节不变）。
-fn prescreen(input: &str, kind: &str, scope: tools::MemoryScope, turn: u64) -> Option<decide::Action> {
-    if !decide::enabled() {
-        return None;
-    }
-    // 未配 `LUNAC_LOCAL_MODEL_URL` ⇒ 整层透明关闭（既有行为，别破坏）。
-    let cfg = decide::LocalHttpConfig::from_env()?;
-    let dir = decisions::default_dir();
-    // 形态 A（零依赖确定性快判）：明显不值得复盘的回合（斜杠命令 / 无实质内容）直接 Skip，
-    // 连本地模型都不必问（省一次模型调用）。这也是 `Heuristic` 在生产里的唯一用途，判据同源。
-    if decide::obviously_not_reviewable(input) {
-        return Some(run_prescreen(&decide::Heuristic, "heuristic", input, kind, scope, turn, &dir));
-    }
-    // 形态 B：本地模型。任何故障 ⇒ fail-open（照旧派），落在 `decide::decide`。
-    // 经 `ChannelGated` 包一层：本地模型通道（判定 / 抽取 / 预热**共用**）忙时**立即 busy-skip**、
-    // 绝不排队 —— `llama-server` 是 `-np 1` 单并发槽，排队只会把两个请求都拖到各自超时。
-    let model = cfg.model.clone();
-    let d = decide::ChannelGated::new(decide::LocalHttp::new(cfg));
-    Some(run_prescreen(&d, &model, input, kind, scope, turn, &dir))
-}
-
-/// 压缩事件的只读预筛：**只记账，绝不改压缩行为**（四个压缩触发点各调一次）。
-fn prescreen_compact(trigger: &str, detail: &str, scope: tools::MemoryScope, turn: u64) {
-    if !decide::enabled() {
-        return;
-    }
-    let input = format!("compact-trigger={trigger} {detail}");
-    let _ = prescreen(&input, "compact-prescreen", scope, turn);
-}
-
-/// 预筛结果是否允许派后台复盘：**只有明确 `Skip` 才拦**（`None` / `Run` / 故障 ⇒ 照旧派）。
-fn allow_review_spawn(verdict: Option<decide::Action>) -> bool {
-    !matches!(verdict, Some(decide::Action::Skip))
-}
-
-/// 冷启动预热（S1，2026-10-15）：**agent 启动时**后台对本地端点发**一次**极短请求。
-///
-/// 为什么需要：`llama-server` 冷启后**第一次**判定耗时 **>1500ms**（撞 [`decide::LOCAL_DECIDE_TIMEOUT`]）
-/// ⇒ 启动后首次预筛静默 fail-open（行为安全，但等于没生效）；热机后正常。预热把模型加载 /
-/// 首次 KV / 连接吃进缓存，使首次真实判定落在超时内（上限 2026-10-24 放宽到 3000ms）。
-///
-/// 三条硬约束：① **后台线程，绝不阻塞启动 / 主循环**（本函数立刻返回）；
-/// ② 只在「开关开 + 端点已配」时预热（[`decide::warmup_config`]），**默认关 ⇒ 零预热、零请求**；
-/// ③ 失败静默（[`decide::warmup_with`] 内部只记 info，绝不上抛）。**只打本地端点**，绝不碰云端点。
-/// 预热**不进决策账本**、**不影响预筛语义与消费点**、**不动固定前缀**。
-/// ⚠️ 预热用自己的更宽上限（[`decide::WARMUP_TIMEOUT`]）而非判定那条上限 —— 冷启第一次推理
-/// 本就更慢，沿用判定上限会把预热自身提前掐掉（理由见该常量注释）。
-fn spawn_local_decide_warmup() {
-    let Some(cfg) = decide::warmup_config() else {
-        return; // 默认关 / 未配端点 ⇒ 不预热（零请求）
-    };
-    thread::spawn(move || {
-        // 预热与判定 / 抽取**共用同一把本地通道锁**（否则预热仍会和判定抢那唯一一个并发槽）：
-        // 拿不到锁 ⇒ 立即跳过（`warmup_with` 把 `Err(BUSY_SKIP)` 记成一行 info，静默无害）。
-        let d = decide::ChannelGated::new(decide::LocalHttp::new(cfg));
-        decide::warmup_with(&d);
-    });
+    k > 0 && turn >= 1 && (turn - 1).is_multiple_of(k)
 }
 
 // ── 记忆候选抽取的接线（S1 第二切片，2026-10-15）──────────────────────
@@ -10479,157 +9485,6 @@ fn extract_candidates_into(dir: &Path, history: &[Value], scope: tools::MemorySc
     );
 }
 
-// ── 安全预筛的接线（S1 第四切片，2026-10-24）──────────────────────────
-//
-// 语义见 `safety_prescreen.rs` 头注释。三条铁律（与前三个切片同源）：
-//   · **只记账**：不改审批 / 不放行 / 不拦截 / 不改任何工具结果 ⇒ 开关开与关，
-//     用户可见行为逐字节一致（只有账本多一种 `kind`）；
-//   · **默认关 / 未配端点 / 故障 ⇒ 与不接线逐字节一致**（fail-open 落在 `safety_prescreen::screen`）；
-//   · **不阻塞工具路径**：一律 `thread::spawn`（fire-and-forget），与预热同款。
-
-/// 「需审批的工具调用」的**进程级采样序号**（安全预筛每 K 次判一次）。
-///
-/// 为什么用进程级而不是「本轮第几次」：`run_tool` 是自由函数、拿不到轮号；本切片是采样留痕，
-/// 序号跨轮连续不改变语义。**单测直接测纯函数** `prescreen_due`，不依赖这个计数器。
-static SAFETY_TOOL_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// 生产入口（在 `run_tool` 里、工具**执行前**调用）：决定要不要派一次后台预筛。
-///
-/// 三条前置（任一不满足 ⇒ 直接返回，零线程零请求）：① 开关开 + 端点已配；
-/// ② 该工具确实「需人工确认」（复用 `needs_approval`，**不另抄名单**）；
-/// ③ 采样到点（每 K 次，K 复用 `decide::amortize_k()`）。
-///
-/// ⚠️ `AskUserQuestion` **排除**：它是交互 UI，不碰本机、也不产生可评估的危险度。
-fn maybe_safety_prescreen(name: &str, input: &Value) {
-    if !decide::enabled() || !needs_approval(name) || name == "AskUserQuestion" {
-        return;
-    }
-    let seq = SAFETY_TOOL_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-    if !prescreen_due(seq, decide::amortize_k()) {
-        return;
-    }
-    let Some(cfg) = decide::LocalHttpConfig::from_env() else {
-        return;
-    };
-    let model = cfg.model.clone();
-    let tool = name.to_string();
-    let text = safety_prescreen_input(name, input);
-    // fire-and-forget：**绝不在工具路径上等待**（判定上限 1.5s，会拖慢每次写类操作）。
-    thread::spawn(move || {
-        let dir = decisions::default_dir();
-        let _ = run_safety_prescreen(
-            &safety_prescreen::LocalScreen::new(cfg),
-            &model,
-            &tool,
-            &text,
-            &dir,
-        );
-    });
-}
-
-/// 预筛输入：工具名 + **已脱敏**的参数摘要（复用 `tools::summarize_args`：脱敏 + 400 字截断）。
-///
-/// 不另造序列化：摘要与日志里那份同源，避免「日志看到 A、判定用的是 B」。
-fn safety_prescreen_input(name: &str, input: &Value) -> String {
-    format!("tool={name} {}", tools::summarize_args(input))
-}
-
-/// 一次安全预筛：跑判定 + 记账，**永远返回结果**（可注入 screener，便于单测）。
-fn run_safety_prescreen(
-    s: &dyn safety_prescreen::Screener,
-    model: &str,
-    tool: &str,
-    input: &str,
-    dir: &Path,
-) -> safety_prescreen::Verdict {
-    let t0 = Instant::now();
-    let v = safety_prescreen::screen(s, input);
-    let latency_ms = t0.elapsed().as_millis() as u64;
-    let rec = decisions::DecideRecord {
-        ts: now_epoch_secs(),
-        kind: "safety-prescreen".to_string(),
-        input_hash: format!("{:016x}", log::hash64(input)),
-        verdict: v.risk.as_str().to_string(),
-        latency_ms,
-        model: model.to_string(),
-        reason: v.reason.to_string(),
-        fallback: v.fallback,
-        scope: tools::MemoryScope::Global.as_str().to_string(),
-        turn: 0,
-        session_id: session_id().to_string(),
-        candidate_count: None,
-        candidates: None,
-        tool: Some(tool.to_string()),
-    };
-    decisions::append(dir, tools::MemoryScope::Global, &rec);
-    v
-}
-
-// ── 能力路由的接线（S1 第五切片，2026-10-24）────────────────────────────
-//
-// 语义见 `capability_route.rs` 头注释。三条铁律：
-//   · **只记账**：路由结果**没有任何消费者**（改工具数组会废固定前缀缓存、往消息里塞提示会动
-//     主请求前缀，两条都违反 S1 硬约束）⇒ 开关开与关，可见行为逐字节一致；
-//   · **默认关 / 未配端点 / 故障 ⇒ 与不接线逐字节一致**（fail-open 落在 `capability_route::route`）；
-//   · **在回合收尾判定**（用户已在看回复），同步执行、不 spawn、不阻塞模型请求。
-
-/// 路由判定的输入上限：用户提问可能很长，本地 4B 的 prefill 吃紧 ⇒ 只取头部。
-/// 与复盘快照（6000）/ 候选抽取（4000）分开定义：这里判的是「意图」，几百字足够。
-const ROUTE_INPUT_CHARS: usize = 800;
-
-/// 一次能力路由：跑判定 + 记账，**永远返回结果**（可注入 router，便于单测）。
-fn run_capability_route(
-    r: &dyn capability_route::Router,
-    model: &str,
-    prompt: &str,
-    scope: tools::MemoryScope,
-    turn: u64,
-    dir: &Path,
-) -> capability_route::Routing {
-    let input = log::truncate_chars(prompt.trim(), ROUTE_INPUT_CHARS);
-    let t0 = Instant::now();
-    let out = capability_route::route(r, &input);
-    let latency_ms = t0.elapsed().as_millis() as u64;
-    let rec = decisions::DecideRecord {
-        ts: now_epoch_secs(),
-        kind: "capability-route".to_string(),
-        input_hash: format!("{:016x}", log::hash64(&input)),
-        verdict: out.route.as_str().to_string(),
-        latency_ms,
-        model: model.to_string(),
-        reason: out.reason.to_string(),
-        fallback: out.fallback,
-        scope: scope.as_str().to_string(),
-        turn,
-        session_id: session_id().to_string(),
-        candidate_count: None,
-        candidates: None,
-        tool: None,
-    };
-    decisions::append(dir, scope, &rec);
-    out
-}
-
-/// 生产入口：**开关关 / 未配端点 ⇒ 不做任何事**（零请求、零账本行）。
-fn route_capability(prompt: &str, scope: tools::MemoryScope, turn: u64) {
-    if !decide::enabled() {
-        return;
-    }
-    let Some(cfg) = decide::LocalHttpConfig::from_env() else {
-        return;
-    };
-    let model = cfg.model.clone();
-    let dir = decisions::default_dir();
-    let _ = run_capability_route(
-        &capability_route::LocalRouter::new(cfg),
-        &model,
-        prompt,
-        scope,
-        turn,
-        &dir,
-    );
-}
-
 // ── 计划相位（A7）：两件工具的**回执**（给模型看）──────────────────
 //
 // 为什么这两件工具的状态机写在 `main.rs` 而不是 `tools.rs`：状态本身在 `tools::Ctx`
@@ -10712,6 +9567,17 @@ fn dispatch_tool(
              background work. It cannot be created from --print / \
              --dangerously-skip-permissions runs; ask the user to enqueue it from an \
              interactive session instead."
+                .into(),
+        );
+    }
+    // `SetWorkspace`（2026-12-01）：切换工作区必须让用户在卡上确认。`--print` /
+    // `--dangerously-skip-permissions` 没有回包通道；即使后者会「放行一切」，也不该
+    // 静默改工作区边界 —— 明确拒绝，让交互会话来做。
+    if name == "SetWorkspace" && approval_policy() != ApprovalPolicy::Stdio {
+        return Err(
+            "SetWorkspace requires an interactive approval card: it changes the workspace \
+             boundary. It cannot be used from --print / --dangerously-skip-permissions runs; \
+             ask the user to switch the workspace from an interactive session instead."
                 .into(),
         );
     }
@@ -10836,24 +9702,27 @@ fn dispatch_tool(
         let Some(bridge) = mcp_bridge else {
             return Err(format!("MCP bridge is not connected, cannot call {name}"));
         };
+        // CMD-071：旧名（`*Tool`）在这里归一化成规范名；别名只用于兼容，
+        // 工具表与事件里始终只有规范名。
+        let name = tools::canonical_bridge_tool(name);
         return match name {
-            "ListMcpResourcesTool" => bridge.list_resources(),
-            "ReadMcpResourceTool" => {
+            "ListMcpResources" => bridge.list_resources(),
+            "ReadMcpResource" => {
                 let uri = input
                     .get("uri")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim();
                 if uri.is_empty() {
-                    Err("缺少 uri 参数：先调 ListMcpResourcesTool 拿一个 uri".into())
+                    Err("缺少 uri 参数：先调 ListMcpResources 拿一个 uri".into())
                 } else {
                     bridge.read_resource(uri)
                 }
             }
             // prompts 读侧（A13）：与 resources 读侧同型 —— 只读本机自己的
             // 提示词模板（`<exe 根>\prompts\*.md`）。
-            "ListMcpPromptsTool" => bridge.list_prompts(),
-            "GetMcpPromptTool" => {
+            "ListMcpPrompts" => bridge.list_prompts(),
+            "GetMcpPrompt" => {
                 let prompt_name = input
                     .get("name")
                     .and_then(Value::as_str)
@@ -10861,7 +9730,7 @@ fn dispatch_tool(
                     .trim()
                     .to_string();
                 if prompt_name.is_empty() {
-                    Err("缺少 name 参数：先调 ListMcpPromptsTool 拿一个 prompt 名".into())
+                    Err("缺少 name 参数：先调 ListMcpPrompts 拿一个 prompt 名".into())
                 } else {
                     let args = input.get("arguments").cloned().unwrap_or(json!({}));
                     bridge.get_prompt(&prompt_name, &args)
@@ -10915,6 +9784,27 @@ fn dispatch_tool(
                 Ok(content) if name == "PetGrowth" => bridge.pet_growth_write(content),
                 Ok(content) => bridge.persona_suggestion_write(content),
             },
+            // 插件存储 / 工具链（CMD-052B）：两件都只走宿主（数据桶与工具链都在那边）。
+            // **写类 action 必须在这里再拦一次** —— 上面那条 `needs_bridge` 早退绕过了
+            // `tools::run` 的统一拦截，不在这一层补，只读档 / 计划相位就能写插件存储、
+            // 跑插件构建（与 `Remember` 同一条纪律）。只读 action（`list`/`get`/`status`）放行。
+            // 回给模型的是宿主已经格式化好的一行 JSON（见宿主 `mcp_bridge.rs` 的 `json_ok`），
+            // 这里**不再二次序列化** —— 多包一层只会多一遍转义。
+            // 桌宠模型数据（CMD-061）：与上面两组同一个拦法 —— 四个只读 action 放行，
+            // 六个写 action 走 `write_blocked`（只读档 / 计划相位直接拒）。
+            "PluginStorage" | "PluginToolchain" | "PetModelConfig" => {
+                let blocked = if tools::plugin_action_writes(name, input) {
+                    tools::write_blocked(tctx, name)
+                } else {
+                    None
+                };
+                match blocked {
+                    Some(why) => Err(why),
+                    None if name == "PluginStorage" => bridge.plugin_storage(input),
+                    None if name == "PluginToolchain" => bridge.plugin_toolchain(input),
+                    None => bridge.pet_model_data(input.clone()),
+                }
+            }
             // 显式兜底（**不要**写成 `_ => read_resource`）：`BRIDGE_TOOLS` 里新加一件却忘了
             // 在这里接线时，宁可回一句「实现缺失」，也不要静默地按 read_resource 去执行。
             other => Err(format!(
@@ -10944,6 +9834,53 @@ fn dispatch_tool(
         emit(json!({ "type": "system", "subtype": "preview_open", "tab": input }));
         return Ok(text);
     }
+    // CMD-064：落盘类工具（Write / Edit / ApplyPatch / NotebookEdit）不再特殊包装 ——
+    // 原先会在第一次写入前偷偷发 `preview_open(kind: "workspace")` 抢焦点、并把整份
+    // 文件复制进 `artifacts-<ms>/`（失败的编辑也会复制），回包还带「沙箱预览区」这类
+    // 被明令禁止的措辞。现在它们与其它工具一样只走 `tools::run`，产出物由模型自己用
+    // `Preview` 显式送入预览窗。
+    // ComputerUse（CMD-041，2026-12-30）：首次为某个会话落地（`start`，或该会话的第一次
+    // 调用）时，自动让预览窗切到那条后台标签 —— 用户不必先手动打开就能看见它在做什么，
+    // 也才有地方「接管」。判据在 `computer_use::preview_hint`（那里能看到会话登记表）。
+    // 只在**动作真正要跑**时才算 hint：审批被拒的调用走不到这里。
+    let cu_preview = if name == "ComputerUse" {
+        let (opens, id) = computer_use::preview_hint(input);
+        if opens {
+            emit(json!({
+                "type": "system",
+                "subtype": "preview_open",
+                "tab": {
+                    "title": format!("后台任务 · {id}"),
+                    "kind": "computer",
+                    "target": id,
+                }
+            }));
+        }
+        true
+    } else {
+        false
+    };
+    let _ = cu_preview;
+    // SetWorkspace（2026-12-01）：工具只改 `Ctx.workspace`，预览窗/宿主需要知道结果。
+    // 事件在**工具成功后**才发（审批被拒 / 路径不存在都不会走到这里）。
+    if name == "SetWorkspace" {
+        let text = tools::run(tctx, name, input)?;
+        let path = tctx
+            .workspace
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        if !path.is_empty() {
+            emit(json!({
+                "type": "system",
+                "subtype": "workspace_changed",
+                "path": path,
+            }));
+        }
+        return Ok(text);
+    }
     if !mcp::is_mcp(name) {
         return tools::run(tctx, name, input);
     }
@@ -10958,19 +9895,58 @@ fn dispatch_tool(
     bridge.call(name, input)
 }
 
+/// `ComputerUse` 的帧路径是否**严格**落在 `<temp>/lunac-cu/` 之内（CMD-041）。
+///
+/// 为什么要 canonicalize：`screenshot` 返回的路径会进 `load_image_block`，
+/// 那一步会真的读磁盘。若不校验，一个被污染的页面标题 / URL 就能让工具回一个
+/// `<别的路径>` 的哨兵（`latest.json` 里 `framePath` 也来自同一个会话目录，
+/// 但这条链路上有页面可控的字符串），把用户任何一张图灌进模型上下文。
+/// canonicalize 之后再比：`..`、符号链接、8.3 短名都会被解析成真实路径，
+/// 词法前缀比较才是可信的。
+fn cu_frame_allowed(path: &Path) -> bool {
+    let Ok(real) = path.canonicalize() else {
+        return false;
+    };
+    let Ok(root) = computer_use::session_root().canonicalize() else {
+        return false;
+    };
+    computer_use::strictly_inside(&real, &root)
+}
+
 /// 组装回灌给模型的 `tool_result` 块。顺序必须与 `tool_use` 原顺序一致
 /// （并行只改变执行时机，不改变回灌顺序）。
-///
 /// **Read 读到图片时**（2026-10-05，用户要求）：`tools::read` 会在文本最前面放
 /// `tools::IMAGE_SENTINEL` + 绝对路径，这里把它换成**真正的 image 块** —— 视觉模型据此
 /// 直接「看」到图，而不是读一串被 UTF-8 解坏的二进制。建块失败（超限 / 其实不是图片）
 /// 就退回纯文本，绝不把 tool_result 弄空。
-fn tool_result_block(id: &str, text: String, is_error: bool) -> Value {
-    if !is_error {
+///
+/// CMD-028 P1-27：**只有 `Read` 与 `ComputerUse` 的结果允许被升级成 image 块**
+/// （`tool` 参数）。
+/// 为什么必须钉死来源：哨兵是一个**普通字符串前缀**，任何能把任意文本塞进 tool_result
+/// 的工具（`Bash` 的 stdout、`WebFetch` 的正文、MCP 工具的返回）都能伪造它。
+/// 一旦伪造成功，模型会绕过 `guard_read` 收到一张它读不到的磁盘上的图 —— 而 `Read`
+/// 自己那条路是要过读类闸（`deny_read_dirs` / 工作区锁）的。伪造的哨兵在这里**原样
+/// 当文本**交回去，绝不落到 `load_image_block`。
+///
+/// CMD-041：`ComputerUse` 的 `screenshot` 也发这个哨兵（它就活在我们的临时目录里），
+/// 但路径必须**严格落在 `<temp>/lunac-cu/` 之内** —— 否则一个被污染的页面标题就能让
+/// 它把任意本地文件当图片灌进上下文（见 `cu_frame_allowed`）。
+fn tool_result_block(tool: &str, id: &str, text: String, is_error: bool) -> Value {
+    let image_sentinel_ok = matches!(tool, "Read" | "ComputerUse");
+    if !is_error && image_sentinel_ok {
         if let Some(rest) = text.strip_prefix(tools::IMAGE_SENTINEL) {
             if let Some((path_line, note)) = rest.split_once('\n') {
+                let path = path_line.trim();
+                if tool == "ComputerUse" && !cu_frame_allowed(Path::new(path)) {
+                    // 不升级、也不报错：原样当文本交回去，模型能看到路径但拿不到图。
+                    return json!({
+                        "type": "tool_result",
+                        "tool_use_id": id,
+                        "content": text,
+                    });
+                }
                 let blk =
-                    json!({ "type": "image", "source": { "type": "file", "path": path_line.trim() } });
+                    json!({ "type": "image", "source": { "type": "file", "path": path } });
                 return match load_image_block(&blk) {
                     Ok(image) => json!({
                         "type": "tool_result",
@@ -10996,6 +9972,24 @@ fn tool_result_block(id: &str, text: String, is_error: bool) -> Value {
     blk
 }
 
+/// CMD-100：一次 `Read` 目标文件的 `(cache key, mtime_ms, len)`。
+///
+/// 解析路径与 `Read` 工具同源（[`tools::resolve_read_path`]，含越界/读类闸）；
+/// 任何一步失败都返回 `None`，调用方按「没有指纹」处理（绝不因去重改变工具的报错）。
+fn read_file_fingerprint(tctx: &tools::Ctx, input: &Value) -> Option<(String, u128, u64)> {
+    let key = harness::read_cache_key(input)?;
+    let path = input.get("file_path").and_then(Value::as_str)?;
+    let resolved = tools::resolve_read_path(tctx, path).ok()?;
+    let meta = std::fs::metadata(&resolved).ok()?;
+    let mtime_ms = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis();
+    Some((key, mtime_ms, meta.len()))
+}
+
 /// 执行单条工具调用 → (回灌文本, 是否错误)。
 /// `denied` 非空 = 用户在审批卡上拒绝，直接回错误文本、不执行。
 fn run_one_tool(
@@ -11010,7 +10004,25 @@ fn run_one_tool(
     if let Some(msg) = denied {
         return (format!("Error: {msg}"), true);
     }
-    // 2026-09-19 日志精简：这里原来有一行 `eprintln!("[agent] 执行工具 {name}")`。
+    // CMD-086：可关闭的启发式 —— 命令末尾的交互式分页器（`| more` / `| less -R`）
+    // 在无 tty 的子进程里必然把命令卡到超时。只剥「最后一个未加引号的管道段」，
+    // `| findstr` / `| Select-String` 等正常管道逐字节保留。`LUNAC_HARNESS_HEURISTICS=0`
+    // 可整体拆掉。清理后的命令同时用于执行与 PostToolUse hook，二者看到的是同一份。
+    let mut sanitized_input: Option<Value> = None;
+    if matches!(name, "Cmd" | "PowerShell")
+        && harness::HeuristicsConfig::from_env().strip_interactive_pagers
+    {
+        if let Some(cmd) = run_input.get("command").and_then(Value::as_str) {
+            let (cleaned, modified) = harness::sanitize_shell_command(cmd);
+            if modified {
+                let mut owned = run_input.clone();
+                owned["command"] = json!(cleaned);
+                sanitized_input = Some(owned);
+            }
+        }
+    }
+    let run_input = sanitized_input.as_ref().unwrap_or(run_input);
+    // 2026-09-19 日志精简：这里原来有一行 `elog!("[agent] 执行工具 {name}")`。
     // 它是**纯重复** —— 同一件事在 `run_tool()` 里已经由 `tool {name} ok (…ms, out … chars)
     // args=…` 记全了（连耗时和参数摘要都有），而它走 eprintln ⇒ 宿主把它以 **warn**
     // 级再镜像一遍。实测这一行 + `等待审批` 合计占 dev 日志行数的三分之一。
@@ -11018,14 +10030,27 @@ fn run_one_tool(
     // 回传回调，前端因此能边跑边看到输出。只给 Cmd / PowerShell 装 —— 其余工具没有
     // 「边跑边出」这回事，装上就只是白白克隆一次 Ctx。
     let mut call_ctx = tctx.clone();
-    if matches!(name, "Cmd" | "PowerShell") {
+    // `SandboxExec`（CMD-040，2026-12-29）与 `Cmd` / `PowerShell` 同一套：实时输出 +
+    // 可打断。它自己抓完管道再按行喂 sink，控制块的 `stop` 位由沙箱执行循环每 25ms 看一次。
+    if matches!(name, "Cmd" | "PowerShell" | "SandboxExec") {
         call_ctx.tool_output = Some(tool_output_sink(tool_use_id));
         // 实时控制块（2026-10-01）：**先登记再跑** —— 用户点「后台运行 / 停止」时，
         // `route_tool_control` 就是靠这张表按 `tool_use_id` 找回这条命令的。
         // 只为 shell 类工具建：别的工具没有「跑一半可以打断」这回事。
-        let ctl = Arc::new(tools::ShellControl::new(tool_use_id));
+        let ctl = Arc::new(tools::ShellControl {
+            // 回合取消位：`run_shell` 的每一拍都看它，所以「会话级暂停」不必等
+            // `stop_foreground_shells()` 那一轮扫表就能立刻打断命令。
+            turn_cancel: Some(turn_cancel_handle()),
+            ..tools::ShellControl::new(tool_use_id)
+        });
         if let Ok(mut m) = SHELL_CONTROLS.lock() {
             m.insert(tool_use_id.to_string(), Arc::clone(&ctl));
+        }
+        // CMD-053：**注册竞态**。用户可能正好在这两行之间按下停止 —— 那时
+        // `stop_foreground_shells()` 扫表看不到这条，而 `run_shell` 起来之后也再没人
+        // 给它置位。回合取消位是共享句柄，插完立刻补看一次，把窗口关掉。
+        if turn_cancelled() {
+            ctl.stop.store(true, Ordering::Relaxed);
         }
         call_ctx.shell_control = Some(ctl);
     }
@@ -11071,6 +10096,7 @@ fn run_one_tool(
 /// 存在的理由：串行批与子代理并行批**必须走同一条实现**。此前这段 `if forked { … } else
 /// if Agent { … }` 长在批循环里，A14 要再写一遍并发版 —— 两处各判一次「哪个是 fork」，
 /// 迟早一边改一边忘。现在判定收口到 `subagent_call()`、执行收口到这里。
+#[allow(clippy::too_many_arguments)]
 fn run_subagent_call(
     cfg: &Cfg,
     tctx: &tools::Ctx,
@@ -11078,6 +10104,7 @@ fn run_subagent_call(
     skill_list: &[skills::Skill],
     subagent_system: &str,
     ask_permission: bool,
+    tool_use_id: Option<&str>,
     kind: SubagentCall<'_>,
     input: &Value,
     denied: Option<&str>,
@@ -11101,6 +10128,7 @@ fn run_subagent_call(
             skill_list,
             subagent_system,
             ask_permission,
+            tool_use_id,
             input,
             denied,
         ),
@@ -11212,6 +10240,10 @@ fn subagent_tool_defs(tool_defs: &[Value]) -> Vec<Value> {
                     // 状态（`Ctx::worktree` 跨线程共享），子代理改它会把主代理的相对路径解析
                     // 一起带走 —— 同 `EnterPlanMode` 的判据，剔掉。
                     | "EnterWorktree" | "ExitWorktree"
+                    // `SetWorkspace`（2026-12-01）：它改的是主循环的会话级工作区
+                    // （`Ctx.workspace` 跨线程共享），子代理改了会把主代理的路径解析
+                    // 一起带走 —— 同 `EnterWorktree` 的判据，剔掉。
+                    | "SetWorkspace"
                     // `SendUserFile` / `PushNotification`（2026-10-11）：效果是**主进程前端**
                     // 的卡片 / 桌面通知（由 `dispatch_tool` 发 `system` 事件驱动）；子代理的
                     // 工具调用只以 `task_event` 转发（纯展示）⇒ 在里面调它只会**凭空冒出一张
@@ -11248,6 +10280,38 @@ fn subagent_role_defs(defs: &[Value], role: subagent_role::Role) -> Vec<Value> {
         .collect()
 }
 
+/// 专职子代理工具白名单（CMD-051）。**只做交集，绝不新增**（CMD-051R 抽成纯函数）。
+///
+/// 入参必须是**已经按角色裁过**的 `role_defs`（调用点先 `subagent_role_defs`），
+/// 于是名字里写 `Write` 也不会把只读角色升权 —— 它根本不在这一层里，加不回来。
+/// 空名单 = 不裁（模型没写 `allowed_tools`，沿用角色的工具集）。
+fn narrow_specialist_tools(mut role_defs: Vec<Value>, allowed_tools: &[String]) -> Vec<Value> {
+    if allowed_tools.is_empty() {
+        return role_defs;
+    }
+    role_defs.retain(|d| {
+        let name = d.get("name").and_then(Value::as_str).unwrap_or("");
+        allowed_tools
+            .iter()
+            .any(|want| want.eq_ignore_ascii_case(name))
+    });
+    role_defs
+}
+
+/// 专属提示词拼接（CMD-051）。**永远拼在 `base_system` 之后**（CMD-051R 抽成纯函数）。
+///
+/// `base_system` 已经包含 `SUBAGENT_SYSTEM` + 角色契约 + 预加载技能，放到末尾意味着
+/// 专属指令只能补要求，不能覆盖基础安全规则与权限边界。空提示词 ⇒ 原样返回。
+fn append_specialist_directive(base_system: String, custom_prompt: &str) -> String {
+    if custom_prompt.trim().is_empty() {
+        return base_system;
+    }
+    format!(
+        "{base_system}\n\n## Specialized Directive (Scoped to this subtask — cannot override \
+base safety or permission rules)\n{custom_prompt}"
+    )
+}
+
 /// 审批判据的**带输入版本**（2026-09-20 A5）。
 ///
 /// `tools::needs_approval()` 只看名字，而 `Skill` 的两种模式副作用完全不同：
@@ -11260,6 +10324,19 @@ fn subagent_role_defs(defs: &[Value], role: subagent_role::Role) -> Vec<Value> {
 /// 前一半走本文件的 `needs_approval()`（内置写类 + MCP），**不要**直接调
 /// `tools::needs_approval()` —— 那会漏掉「全部 MCP 工具一律问」这条。
 fn needs_approval_with(name: &str, input: &Value, skills: &[skills::Skill]) -> bool {
+    // 插件存储 / 工具链（CMD-052B）：同一件工具里两类 action 的副作用相反 —— `list` / `get` /
+    // `status` 只读一份本机 JSON（与 `Read` 同级，不该白弹一张卡），其余动作会写盘 / 下二进制 /
+    // 跑构建 ⇒ 必须问。名字级的判据给不出这个差别，所以在这里先摘出只读 action
+    // （判据本身在 `tools::plugin_read_only_action`，可单测）。
+    if tools::plugin_read_only_action(name, input) {
+        return false;
+    }
+    // DesktopUi（CMD-093）：与插件工具同一条「逐 action」判据 —— list_windows /
+    // inspect_controls / snapshot 只枚举窗口树（与 `Read` 同级），不该白弹卡；
+    // focus_window 会抢前台（可逆写）⇒ 落到下面的名字级 `needs_approval`，照常问。
+    if tools::desktop_ui_read_only_action(name, input) {
+        return false;
+    }
     if needs_approval(name) {
         return true;
     }
@@ -11558,8 +10635,18 @@ fn run_query(
     // 回合中分流出来的**非插入**消息（set_history / 普通 user / …）：本回合不处理，
     // 原样留给主循环，保证不丢、不乱序。
     steer_backlog: &mut VecDeque<Value>,
+    // Phase-1 Harness（CMD-083）：会话级生命周期 / 事件 / 指标 / 前缀指纹记账。
+    harness: &mut harness::SessionHarness,
 ) {
     let started = Instant::now();
+    // CMD-083：显式开启 Turn（同时清空上一轮的 TurnOverlay，保证非累积）。
+    harness.begin_turn();
+    // CMD-086：`LUNAC_CHECKPOINT_FILE` 开启时，轮首落一份 `running` 快照。
+    write_turn_checkpoint(harness, &tctx.cwd, "running", 0);
+    // CMD-053：本回合的**存在性**标记。stdin 线程靠它区分「这一轮会自己发 result」
+    // 与「已经空闲，得补发一条合成 stopped」—— 少了它，空闲时按停止就是永久转圈。
+    // RAII：`run_query` 的十几条收口分支（含提前 return）都自动复位。
+    let _turn_active = TurnActiveGuard::arm();
     // 本条提问的思考覆盖（可变：400 降级时在本轮内推进）。
     let mut thinking_override = thinking_override;
     emit_init(&cfg.model, tool_names, system_prompt, ctx_block.as_ref());
@@ -11604,7 +10691,7 @@ fn run_query(
     // 与其让端点 400 不如先留个明确的截断标记。
     let prompt_owned;
     let prompt = if prompt.chars().count() > MAX_USER_CHARS {
-        eprintln!("[agent] 用户输入过长（> {MAX_USER_CHARS} 字符），已截断");
+        elog!("[agent] 用户输入过长（> {MAX_USER_CHARS} 字符），已截断");
         prompt_owned = format!(
             "{}\n\n[truncated: input exceeded {MAX_USER_CHARS} chars]",
             prompt.chars().take(MAX_USER_CHARS).collect::<String>()
@@ -11650,6 +10737,9 @@ fn run_query(
     let mut base = history.len();
     // 文本在前、图片按原顺序在后（端点侧图文顺序有语义；且 history 第一条**必须**是
     // 文本块 —— 前缀缓存与前端的标题推导都吃这条不变量，见 §11 规则 18 ①）。
+    // CMD-064：**不再**在这里按 prompt 里的 Windows 路径注入「你的第一个工具调用必须是
+    // SetWorkspace」。那条注入把「顺带提了一句某个日志路径」的回合也一起劫持成了切工作区，
+    // 且与审批卡的语义冲突（用户没要求切换）。是否切换只由模型按系统提示词自行判断。
     let mut user_content: Vec<Value> = vec![json!({ "type": "text", "text": prompt })];
     // 2026-11-15：本轮契约锚点（用户最新要。+ 「它优先于旧计划」）。空消息不加。
     if let Some(anchor) = goal_anchor(prompt) {
@@ -11706,6 +10796,15 @@ fn run_query(
     let mut stuck_window: std::collections::VecDeque<(String, String)> =
         std::collections::VecDeque::new();
     let mut stuck_hint_sent = false;
+    // ── 只读探索漂移（2026-12-01）────────────────────────────────
+    // 连续「没有调用 Write/Edit/NotebookEdit/ApplyPatch」的工具轮数；第 6 轮提示一次，
+    // **不按轮数硬停**（大型项目几十轮只读是正常的）。见 `NO_EDIT_HINT_ROUNDS`。
+    let mut no_edit_streak: usize = 0;
+    let mut no_edit_hint_sent = false;
+    // 进展判据：同一组 Read/Glob/Grep 参数反复出现才计「无新证据」。
+    let mut evidence_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut no_progress_rounds: usize = 0;
+    let mut no_progress_hint_sent = false;
     // ── 工具连续失败计数。026-11-15）─────────────────────────────
     // `(工具。 连续失败轮数)`；只统计「单工具轮且结果。is_error」。判据与处置。
     // `TOOL_FAIL_HINT_ROUNDS` 那一段。`fail_hint_sent` 同样保证提示只发一次。
@@ -11735,11 +10834,16 @@ fn run_query(
     let mut turns = 0usize;
     let mut rounds = 0usize;
     let mut hint_sent = false;
+    // CMD-087：本回合已自动恢复过几次被截断的 tool_use（上限 `MAX_TRUNCATED_TOOL_RECOVERIES`）。
+    let mut truncated_tool_recoveries = 0usize;
     // 中途三态控制（§待办 3-28.1）：本轮是否被用户暂停 / 插入了多少条。
     let mut paused_now = false;
     let mut steer_count = 0usize;
     // 上一轮在审批上被暂停留下的标记不能带进这一轮。
     PAUSED_AT_APPROVAL.store(false, Ordering::SeqCst);
+    // CMD-038：新一轮不可能一上来就该被取消 —— 上一轮遗留的取消信号在这里清掉
+    // （`main()` 的收尾路径也会清一次，这里兜住「上一轮走的是错误收尾」那条路）。
+    clear_turn_cancel();
 
     // 调试转储开关（LUNAC_DUMP_API，默认关）：关时本问全程零开销 —— 下面的 req_id 拼接
     // 与报文序列化都被它短路（见 log::dump_api）。
@@ -11771,7 +10875,18 @@ fn run_query(
         ));
     }
 
+    // CMD-100：本问已用掉的「瞬时失败重试」次数。**故意放在轮循环外**：零载荷 SSE
+    // 断流要靠 `continue` 回到轮首重新发请求，若计数器随轮重置就会无限重试。
+    // 每个**新鲜的**模型往返（不是重试）开始时复位到 0。
+    let mut transient_attempt = 0usize;
+    // CMD-100：当前这次轮首是「零载荷 SSE 断流」触发的重试，计数器必须保留。
+    let mut sse_retry_pending = false;
+
     loop {
+        if !sse_retry_pending {
+            transient_attempt = 0;
+        }
+        sse_retry_pending = false;
         // ── 轮首安全点：中途插入 / 暂停（§待办 3-28.1）──────────────
         // 位置不变量与压缩同一处：上一批工。*全部回灌。*、下一次请。*还没。*。
         // 此处 history 是静止的 ⇒ 注入一条 user 消息不会拆坏 `tool_use` / `tool_result` 配对；
@@ -11779,6 +10894,17 @@ fn run_query(
         let steer = drain_steering(steer_rx, steer_backlog);
         apply_steering(steer.inserts, history, question_seq, &mut steer_count);
         if steer.paused {
+            paused_now = true;
+        }
+        // CMD-038：快速取消的第二个安全点（第一个在 SSE 读循环里）。停在这一格意味着
+        // 「上一批工具结果已全部回灌、下一次请求还没发」—— 正是能干净收口的位置。
+        if turn_cancelled() {
+            if !paused_now {
+                let stale = drain_cancelled_pauses(steer_rx, steer_backlog);
+                log::info(format!(
+                    "pause=q{question_seq} at=round_head（TURN_CANCEL，丢弃 {stale} 条残留 pause）"
+                ));
+            }
             paused_now = true;
         }
         if paused_now {
@@ -11791,6 +10917,15 @@ fn run_query(
             break;
         }
         turns += 1;
+        // CMD-083：每个模型往返 = 一个 Step（3 级生命周期的第 3 级）。
+        harness.begin_step();
+        // CMD-086：step 边界把**上一个 step** 记为已完成（跨重启续跑的最小进度事实）。
+        write_turn_checkpoint(
+            harness,
+            &tctx.cwd,
+            "running",
+            harness.tracker.step_index.saturating_sub(1),
+        );
         // 本次请求的转储关联 id：q<第几次提问>-r<本问第几个请求>。r 的序号与
         // result.usage.requests[] 同序（本问第 K 个请求 = requests[K-1]，同为本问第 K 条
         // usage_delta）；同一次请求的重试再加 -a<n> 区分（a1 = 首次尝试）。
@@ -11835,35 +10970,16 @@ fn run_query(
             let ratio = measured as f64 / budget as f64;
             let grew_enough =
                 measured > cfg.last_compact.get() + (budget as f64 * COMPACT_MIN_GROWTH) as u64;
-            if ratio > DROP_RATIO && grew_enough {
-                // ⚠️ 丢弃档**同样要过滞回**（2026-10-02 补，原为「安全性优先，不受滞回约束」）。
-                // 实测事故（backlog M2-16）：体积在**对话本身**（一条 83 万字的 tool_result
-                // 落在保留尾部里）时，`Drop` 每次只能丢 2 条、体积根本不降 ⇒ 水位实测值
-                // 一直贴着 0.95 ⇒ **每轮都触发一次**，而每次都会 drain + 钉快照 ⇒ **前缀每轮
-                // 全废**。日志连出四条「本侧就地改写了历史」，4 次请求 `read` 只剩 4352
-                // （命中率 7.4% → 2.3%）。
-                // 现在与瘦身档同一条判据：**history 必须比上次压缩时再长大 15% 才允许再压**。
-                // 真正的 400 兜底仍在（下面「上下文超限」那条强制 `Compact::Force`）——
-                // 那是**按端点实际报错**触发，比「按我们猜的水位反复压」可靠得多。
-                // PreCompact hook（A9）：压缩**之前**发，让用户脚本能记录「这次压了什么水位」
-                fire_plain_hook("PreCompact", &tctx.cwd, json!({ "trigger": "drop" }));
-                // 本地只读预筛（S1）：压缩事件点上**只记账，绝不改压缩行为**。
-                prescreen_compact("drop", &format!("measured={measured}"), tctx.memory_scope, question_seq);
-                // 记忆候选抽取（S1 第二切片）：压缩事件同样触发一次；**只落账本**、不改压缩行为。
-                extract_candidates(history, tctx.memory_scope, question_seq);
-                // append-only 全量（P6 全量形态，**默认关**）：同一水位触发，但先只瘦不丢；
-                // 折算后仍可能撞预算才回落 Drop（回落发生在 `compact_history` 内部 ⇒ 事件只发一次）。
-                let mode = if compact_append_only_enabled() {
-                    Compact::AppendOnly
-                } else {
-                    Compact::Drop
-                };
-                let out = compact_history(history, mode, measured);
-                base = base.saturating_sub(out.dropped) + out.pinned;
-                // 摘要压缩（backlog §8.2）+ 结论索引写入 + 检索重注入：丢弃档是「结论被丢」的
-                // 主战场，三者都在 `restore_after_compaction` 里做（单一入口）。
-                // 返回值 = 插回历史的合成消息条数（摘要 / 结论块）⇒ 回滚锚点要加回来。
-                base += restore_after_compaction(
+            if ratio > ELIDE_RATIO && grew_enough {
+                // ① **无损瘦身优先**（0.72 水位）：只把可重现的大块 tool_result 换成占位符，
+                //    不删消息、不动对话结构，也不额外调模型。瘦下来就够用时**绝不**再压一层。
+                //
+                //    滞回（`last_compact`）：瘦身档必须间隔足够远才允许再动历史 ——
+                //    否则每轮都有旧消息跨过保留尾部被瘦身，前缀每轮都变、缓存每轮归零。
+                let out = compact_history(history, Compact::Elide, measured);
+                base = adjust_rollback_anchor(base, &out);
+                // 同冷档：瘦身不丢整条 ⇒ 无摘要、无重注入（返回 0）；也不写占位结论。
+                let restore = restore_after_compaction(
                     cfg,
                     history,
                     &out.dropped_msgs,
@@ -11871,10 +10987,124 @@ fn run_query(
                     tctx.memory_scope,
                     question_seq,
                     &conclusions::default_dir(),
+                    None,
                 );
+                base += restore.added;
+                if (out.elided > 0 || out.dropped > 0)
+                    && should_emit_compaction_card(
+                        out.elided,
+                        out.dropped,
+                        (!restore.summary.is_empty()).then_some(restore.summary.as_str()),
+                    )
+                {
+                    emit(compaction_event(
+                        out.elided,
+                        out.dropped,
+                        (!restore.summary.is_empty()).then_some(restore.summary.as_str()),
+                        &restore.conclusions,
+                        restore.pointers_count,
+                        None,
+                    ));
+                }
                 cfg.last_input.set(compaction_estimate(measured, out.freed_chars));
-                cfg.last_compact.set(measured);
+                // 闸门判定「不值得」时什么都没改 —— 那时**不推进滞回时钟**，
+                // 否则会白等一个 15% 增长窗口才重新评估（压缩次数统计也不会被污染）。
+                if out.elided > 0 {
+                    // CMD-028 P1-24：基准 = 压缩**后**的估计体积（见 Drop 档的长注释）。
+                    cfg.last_compact.set(compaction_estimate(measured, out.freed_chars));
+                }
                 compacted_this_round = out.elided + out.dropped > 0;
+
+                // ② **瘦身之后**仍高于摘要水位（0.85）才允许花一次调用做摘要压缩。
+                //    ⚠️ 顺序不能反（CMD-064）：先摘要会让「瘦一点就够」的轮次白付 20s
+                //    与一次前缀改写；摘要也只需概括**瘦身也省不下来**的那部分历史。
+                //
+                //    ⚠️ 丢弃档**同样要过滞回**（2026-10-02 补，原为「安全性优先，不受滞回约束」）。
+                //    实测事故（backlog M2-16）：体积在**对话本身**（一条 83 万字的 tool_result
+                //    落在保留尾部里）时，`Drop` 每次只能丢 2 条、体积根本不降 ⇒ 水位实测值
+                //    一直贴着 0.95 ⇒ **每轮都触发一次**，而每次都会 drain + 钉快照 ⇒ **前缀每轮
+                //    全废**。日志连出四条「本侧就地改写了历史」，4 次请求 `read` 只剩 4352
+                //    （命中率 7.4% → 2.3%）。`grew_enough` 在外层已经把关。
+                //    真正的 400 兜底仍在（下面「上下文超限」那条强制 `Compact::Force`）——
+                //    那是**按端点实际报错**触发，比「按我们猜的水位反复压」可靠得多。
+                let after = compaction_estimate(measured, out.freed_chars);
+                let ratio_after = after as f64 / budget as f64;
+                if ratio_after > SUMMARY_RATIO {
+                    // CMD-069：**缓存守卫**。先只读预检这次到底能丢多少 —— 只丢 2 条、
+                    // 摘要还回退 0 字时，摘要压缩省不了 token，却把 98%+ 的前缀缓存整段
+                    // 作废（`agent-2026-12-02.log` 06:32:43Z 实测）。不值得就直接跳过，
+                    // 等水位到紧急线（DROP_RATIO）或下轮长够 15% 再评估。
+                    let (droppable, droppable_chars) = droppable_summary_window(history);
+                    if !summary_compaction_worthwhile(droppable, droppable_chars, ratio_after) {
+                        log::info(format!(
+                            "跳过摘要压缩：可丢 {droppable} 条 / {droppable_chars} 字 \
+                             （阈值 {SUMMARY_MIN_SUMMARY_DROPPED_MSGS} 条 / \
+                             {SUMMARY_MIN_INPUT_CHARS} 字），水位 {ratio_after:.2} \
+                             未到紧急线 {DROP_RATIO:.2} —— 为几条消息废掉整段前缀缓存不划算"
+                        ));
+                    } else {
+                        // PreCompact hook（A9）：压缩**之前**发，让用户脚本能记录「这次压了什么水位」
+                        fire_plain_hook("PreCompact", &tctx.cwd, json!({ "trigger": "summary" }));
+                        // 记忆候选抽取（S1 第二切片）：压缩事件同样触发一次；**只落账本**、不改压缩行为。
+                        extract_candidates(history, tctx.memory_scope, question_seq);
+                        // append-only 全量（P6 全量形态，**默认关**）：同一水位触发，但先只瘦不丢；
+                        // 折算后仍可能撞预算才回落 Drop（回落发生在 `compact_history` 内部 ⇒ 事件只发一次）。
+                        let mode = if compact_append_only_enabled() {
+                            Compact::AppendOnly
+                        } else {
+                            Compact::Summarize
+                        };
+                        let sum_out = compact_history(history, mode, after);
+                        base = adjust_rollback_anchor(base, &sum_out);
+                        // 摘要压缩（backlog §8.2）+ 结论索引写入 + 检索重注入：丢弃档是「结论被丢」的
+                        // 主战场，三者都在 `restore_after_compaction` 里做（单一入口）。
+                        // 返回值 = 插回历史的合成消息条数（摘要 / 结论块）⇒ 回滚锚点要加回来。
+                        let restore = restore_after_compaction(
+                            cfg,
+                            history,
+                            &sum_out.dropped_msgs,
+                            &sum_out.elided_msgs,
+                            tctx.memory_scope,
+                            question_seq,
+                            &conclusions::default_dir(),
+                            None,
+                        );
+                        base += restore.added;
+                        // CMD-045R：自动档以前**不发**事件（`compact_history` 已不自己发），
+                        // 所以运行中的自动压缩在界面上零卡片。真摘要 / 真丢弃就在这里补发一条；
+                        // 纯机械瘦身（CMD-075）不发，避免伪造「沉淀 N 条结论」卡片。
+                        if (sum_out.elided > 0 || sum_out.dropped > 0)
+                            && should_emit_compaction_card(
+                                sum_out.elided,
+                                sum_out.dropped,
+                                (!restore.summary.is_empty())
+                                    .then_some(restore.summary.as_str()),
+                            )
+                        {
+                            emit(compaction_event(
+                                sum_out.elided,
+                                sum_out.dropped,
+                                (!restore.summary.is_empty()).then_some(restore.summary.as_str()),
+                                &restore.conclusions,
+                                restore.pointers_count,
+                                None,
+                            ));
+                        }
+                        let moved = sum_out.elided + sum_out.dropped > 0;
+                        if moved {
+                            // 估算必须把**新注入**的摘要 / 结论 / 指针加回去（CMD-064）：只扣
+                            // 「省下的」会让水位立刻显示已回落，下一轮马上又压一次。
+                            let est = compaction_estimate_with_added(
+                                after,
+                                sum_out.freed_chars,
+                                restore.added_chars,
+                            );
+                            cfg.last_input.set(est);
+                            cfg.last_compact.set(est);
+                        }
+                        compacted_this_round |= moved;
+                    }
+                }
             } else if cache_cold {
                 // ── 冷缓存微清理（2026-10-01，用户要求的「每轮微清理」）──────
                 // 缓存已过期 ⇒ **不看水位、不看滞回、不算成本模型**（Δ 的代价是 0，
@@ -11885,9 +11115,9 @@ fn run_query(
                 // 之外的、只动**可重现**工具的结果（`elidable_tool`）、只动超过
                 // `ELIDE_TOOL_RESULT_CHARS` 的大块。所以它是**渐进**的，不是一次清空。
                 let out = compact_history(history, Compact::ElideCold, measured);
-                base = base.saturating_sub(out.dropped) + out.pinned;
-                // 瘦身档不丢整条 ⇒ 无摘要、无重注入（返回 0）；只把「查过哪里」的指针写进结论索引。
-                base += restore_after_compaction(
+                base = adjust_rollback_anchor(base, &out);
+                // 瘦身档不丢整条 ⇒ 无摘要、无重注入（返回 0）；也不写占位结论。
+                let restore = restore_after_compaction(
                     cfg,
                     history,
                     &out.dropped_msgs,
@@ -11895,33 +11125,37 @@ fn run_query(
                     tctx.memory_scope,
                     question_seq,
                     &conclusions::default_dir(),
+                    None,
                 );
+                base += restore.added;
+                if (out.elided > 0 || out.dropped > 0)
+                    && should_emit_compaction_card(
+                        out.elided,
+                        out.dropped,
+                        (!restore.summary.is_empty()).then_some(restore.summary.as_str()),
+                    )
+                {
+                    emit(compaction_event(
+                        out.elided,
+                        out.dropped,
+                        (!restore.summary.is_empty()).then_some(restore.summary.as_str()),
+                        &restore.conclusions,
+                        restore.pointers_count,
+                        None,
+                    ));
+                }
                 cfg.last_input.set(compaction_estimate(measured, out.freed_chars));
                 compacted_this_round = out.elided + out.dropped > 0;
                 if out.elided > 0 {
-                    cfg.last_compact.set(measured);
+                    // CMD-028 P1-24：基准同 Drop 档 —— 压缩**后**的估计体积。
+                    cfg.last_compact.set(compaction_estimate(measured, out.freed_chars));
                 }
-            } else if ratio > ELIDE_RATIO && grew_enough {
-                let out = compact_history(history, Compact::Elide, measured);
-                base = base.saturating_sub(out.dropped) + out.pinned;
-                // 同冷档：瘦身不丢整条 ⇒ 无摘要、无重注入（返回 0）；只写「查过哪里」的指针条目。
-                base += restore_after_compaction(
-                    cfg,
-                    history,
-                    &out.dropped_msgs,
-                    &out.elided_msgs,
-                    tctx.memory_scope,
-                    question_seq,
-                    &conclusions::default_dir(),
-                );
-                cfg.last_input.set(compaction_estimate(measured, out.freed_chars));
-                // 闸门判定「不值得」时什么都没改 —— 那时**不推进滞回时钟**，
-                // 否则会白等一个 15% 增长窗口才重新评估（压缩次数统计也不会被污染）。
-                if out.elided > 0 {
-                    cfg.last_compact.set(measured);
-                }
-                compacted_this_round = out.elided + out.dropped > 0;
             }
+        }
+
+        // CMD-083：自动压缩（瘦身 / 摘要 / 冷缓存微清理）成功压动即记一次 CompactionTriggered。
+        if compacted_this_round {
+            harness.record_compaction("auto");
         }
 
         // ── 压缩边界刷新长期记忆快照（§待办 3-9 C，2026-10-23）──────────────
@@ -11929,6 +11163,11 @@ fn run_query(
         // （规则 56 仍禁止「每轮重读一次记忆文件」）。压动过 ⇒ 前缀从改动点起本来就作废，
         // 此刻重读不额外损失，且会话中途新写的记忆当轮即可见、不必重启 agent。
         if compacted_this_round {
+            // 压缩后历史已经变成 Brief，旧的“证据参数”不再代表当前上下文；
+            // 允许模型按新 Brief 重新读取，否则会把合法的回读误判成无进展。
+            evidence_seen.clear();
+            no_progress_rounds = 0;
+            no_progress_hint_sent = false;
             refresh_memory_snapshot(
                 history,
                 ctx_block,
@@ -11952,7 +11191,7 @@ fn run_query(
         let plan_unfinished = todo_has_unfinished(history);
         if task_over && !task_over_at_start && !plan_unfinished {
             if task_over_hint_sent {
-                eprintln!("[agent] 任务级预算用尽且已给过收口机会，提前收尾");
+                elog!("[agent] 任务级预算用尽且已给过收口机会，提前收尾");
                 log::info(format!(
                     "任务级预算用尽且收口提示无效，硬收尾（累计 {} tokens）",
                     task_budget.describe()
@@ -12013,7 +11252,6 @@ fn run_query(
                 true
             } else if should_budget_compact(false, roomy, budget_compacts, rounds_since_last) {
                 fire_plain_hook("PreCompact", &tctx.cwd, json!({ "trigger": "budget" }));
-                prescreen_compact("budget", &format!("measured={measured_now}"), tctx.memory_scope, question_seq);
                 // 记忆候选抽取（S1 第二切片）：压缩事件同样触发一次；**只落账本**、不改压缩行为。
                 extract_candidates(history, tctx.memory_scope, question_seq);
                 log::info(format!(
@@ -12021,8 +11259,8 @@ fn run_query(
                     measured_now as f64 / budget as f64 * 100.0
                 ));
                 let out = compact_history(history, Compact::Force, measured_now);
-                base = base.saturating_sub(out.dropped) + out.pinned;
-                base += restore_after_compaction(
+                base = adjust_rollback_anchor(base, &out);
+                let restore = restore_after_compaction(
                     cfg,
                     history,
                     &out.dropped_msgs,
@@ -12030,14 +11268,42 @@ fn run_query(
                     tctx.memory_scope,
                     question_seq,
                     &conclusions::default_dir(),
+                    None,
                 );
-                cfg.last_input.set(compaction_estimate(measured_now, out.freed_chars));
-                cfg.last_compact.set(measured_now);
+                base += restore.added;
+                if (out.elided > 0 || out.dropped > 0)
+                    && should_emit_compaction_card(
+                        out.elided,
+                        out.dropped,
+                        (!restore.summary.is_empty()).then_some(restore.summary.as_str()),
+                    )
+                {
+                    emit(compaction_event(
+                        out.elided,
+                        out.dropped,
+                        (!restore.summary.is_empty()).then_some(restore.summary.as_str()),
+                        &restore.conclusions,
+                        restore.pointers_count,
+                        None,
+                    ));
+                }
+                // CMD-028 P1-24：Force 档同样以压缩**后**的估计值为滞回基准。
+                // CMD-064：把 restore 新注入的摘要 / 结论 / 指针算回去，否则下一轮
+                // 一算水位就「又超了」，立刻再压一次（每轮白废一段前缀缓存）。
+                let est = compaction_estimate_with_added(
+                    measured_now,
+                    out.freed_chars,
+                    restore.added_chars,
+                );
+                cfg.last_input.set(est);
+                cfg.last_compact.set(est);
                 budget_compacts += 1;
                 last_budget_compact_round = rounds;
                 // 同上：这一档也是压缩边界（§待办 3-9 C）。`compacted_this_round` 只在
                 // 上面那段里被更新，这里是它之外的第二个 Force 调用点，得自己刷。
                 if out.elided + out.dropped > 0 {
+                    // CMD-083：预算触发的强制压缩也是一次 CompactionTriggered。
+                    harness.record_compaction("budget_force");
                     refresh_memory_snapshot(
                         history,
                         ctx_block,
@@ -12091,7 +11357,7 @@ fn run_query(
                 ));
             } else if hint_sent {
                 // 已经给过收口机会、这次也确实续不动了 ⇒ 硬收（与轮次档同一形态）
-                eprintln!("[agent] 提问成本预算用尽且已给过收口机会，提前收尾");
+                elog!("[agent] 提问成本预算用尽且已给过收口机会，提前收尾");
                 log::info(format!(
                     "成本预算用尽且收口提示无效，硬收尾（累计 {turn_tokens} 计点）"
                 ));
@@ -12142,27 +11408,43 @@ fn run_query(
         // 而一轮里工具可能跑几十秒，用返回时刻会把 TTL 凭空缩短。
         last_req_at = Some(std::time::Instant::now());
 
+        // ── CMD-083：冻结前缀指纹校验（LLM 请求组装之前）──────────────
+        // 固定前缀 = 系统提示词 + 人格 + 静态工具 schema。进程内不得中途变化；
+        // 首次观测即冻结基线，之后只**报告**漂移（绝不在本侧偷偷「修」回去）。
+        {
+            let tools_prefix = serde_json::to_string(tool_defs).unwrap_or_default();
+            let observed_prefix = format!("{system_prompt}\n{tools_prefix}");
+            if !harness.verify_prefix(&observed_prefix) {
+                log::warn(format!(
+                    "会话固定前缀发生漂移（问#{}）：前缀缓存可能失效 —— 检查回合中途是否改写了 \
+                     系统提示词 / 人格 / 工具 schema",
+                    question_seq
+                ));
+            }
+        }
+
         // 兜底：本轮内被 400 判为上下文超限时，强制压缩后再试一次
         let mut compacted_for_retry = false;
-        // 本轮已用掉的「瞬时失败重试」次数（每轮重置；见 MAX_API_RETRIES）
-        let mut transient_attempt = 0usize;
+        // CMD-100：`transient_attempt` 已提到轮循环外（见那里的注释），此处不再重置。
         // 本次请求（含重试尝试）的转储关联 id：循环内赋值，循环外（流式响应转储）要读。
         let mut dump_rid = String::new();
 
         // 发送（思考形态可降级重试 / 瞬时失败退避重试）：只有「与 thinking 相关的
         // 400」才沿降级链前进一次，并把可用形态写回 cfg 缓存，后续轮次不再试错。
+        // CMD-038：这个循环现在可能**被取消**（退避 sleep 切片），所以它返回
+        // `Option<Response>` —— `None` = 用户按了停止，由下面的统一收口走 `paused`。
         let resp = loop {
             // 按轮覆盖优先（2026-10-09）：桌宠轮 = `Disabled`，与全局开关无关。
             let plan = thinking_override.unwrap_or_else(|| cfg.thinking.get());
             let mut body = json!({
                 "model": cfg.model,
-                "max_tokens": max_tokens_for(plan),
+                "max_tokens": request_max_tokens(&cfg.model, &cfg.endpoint, plan),
                 "stream": true,
                 "system": system_value(system_prompt, cache_markers),
                 "messages": history,
             });
             if !tool_defs.is_empty() {
-                body["tools"] = tools_value(&tool_defs, cache_markers);
+                body["tools"] = tools_value(tool_defs, cache_markers);
             }
             if let Some(t) = plan.to_json() {
                 body["thinking"] = t;
@@ -12188,11 +11470,9 @@ fn run_query(
             // 的缓存单元」—— 两者的 read 曲线一模一样。
             // 所以每次请求前把三块前缀的**指纹 + 体积**落一行（只记哈希不记原文，
             // 前缀里可能含用户文件内容，哈希天然脱敏）：
-            // 的缓存单元」—— 两者的 read 曲线一模一样。
-            // 的缓存单元」—— 两者的 read 曲线一模一样。
             //     （system = 身份/环境块/技能清单，tools = 工具 schema，history = 历史）。
             // 放在 send 之前：重试路径 `continue` 回来会再记一行，正好能看出「同一次
-            // 前缀里可能含用户文件内容，哈希天然脱敏）：
+            // 请求的多次尝试之间，公共前缀掉了多少」。
             {
                 let tools_json = serde_json::to_string(&tool_defs).unwrap_or_default();
                 let hist_json = serde_json::to_string(history).unwrap_or_default();
@@ -12245,47 +11525,128 @@ fn run_query(
                 }
             }
 
-            let sent = model_post(cfg)
-                .header("authorization", format!("Bearer {}", cfg.token))
-                .header("anthropic-version", "2023-06-01")
-                .header("content-type", "application/json")
-                .header("accept", "text/event-stream")
-                .json(&body)
-                .send();
+            let sent = send_with_header_timeout(
+                model_post(cfg)
+                    .header("authorization", format!("Bearer {}", cfg.token))
+                    .header("anthropic-version", "2023-06-01")
+                    .header("content-type", "application/json")
+                    .header("accept", "text/event-stream")
+                    .json(&body),
+                Duration::from_secs(HEADER_TIMEOUT_SECS),
+            );
 
             let r = match sent {
-                Ok(r) => r,
-                Err(e) => {
+                SendOutcome::Response(r) => r,
+                // CMD-100：TTFB 期间也能被 Stop 打断。回到统一收口走 `paused`。
+                SendOutcome::Cancelled => {
+                    log::info("TURN_CANCEL：等待响应头期间被用户停止");
+                    break None;
+                }
+                // builder 类错误（URL 非法、TLS 配置错）重试也不会成功，直接失败。
+                SendOutcome::BuilderFailed(e) => {
                     if dump_on {
                         log::dump_api(
                             "response",
                             &dump_rid,
                             &cfg.model,
                             None,
-                            Some(&e.to_string()),
+                            Some(&e),
                             &Value::Null,
                         );
                     }
-                    // 网络层瞬时故障（连接失败 / 重置 / 超时）→ 退避重试。
-                    // builder 类错误（URL 非法、TLS 配置错）重试也不会成功，直接失败。
-                    if !e.is_builder() && transient_attempt < MAX_API_RETRIES {
-                        transient_attempt += 1;
-                        let delay = retry_delay_ms(transient_attempt, None);
-                        emit_api_retry(transient_attempt, None, delay, &e.to_string());
-                        thread::sleep(Duration::from_millis(delay));
-                        continue;
-                    }
+                    write_turn_checkpoint(
+                        harness,
+                        &tctx.cwd,
+                        "error",
+                        harness.tracker.step_index.saturating_sub(1),
+                    );
+                    harness.end_turn("error");
                     return finish_error(
                         history,
                         base,
                         &format!("请求失败: {e}"),
                         started,
                         turns,
-                    )
+                    );
+                }
+                // CMD-100：90s 内没拿到响应头 ⇒ 当成瞬时失败退避重试，绝不再干等 1800s。
+                SendOutcome::TimedOut => {
+                    let why = format!(
+                        "请求超时: {HEADER_TIMEOUT_SECS}s 内未收到响应头（TTFB）"
+                    );
+                    if dump_on {
+                        log::dump_api(
+                            "response",
+                            &dump_rid,
+                            &cfg.model,
+                            None,
+                            Some(&why),
+                            &Value::Null,
+                        );
+                    }
+                    if transient_attempt < MAX_API_RETRIES {
+                        transient_attempt += 1;
+                        let delay = retry_delay_ms(transient_attempt, None);
+                        emit_api_retry(transient_attempt, None, delay, &why);
+                        log::warn(format!("{why}，第 {transient_attempt} 次退避重试"));
+                        if sleep_or_cancel(Duration::from_millis(delay)) {
+                            log::info("TURN_CANCEL：退避重试被用户停止");
+                            break None;
+                        }
+                        continue;
+                    }
+                    write_turn_checkpoint(
+                        harness,
+                        &tctx.cwd,
+                        "error",
+                        harness.tracker.step_index.saturating_sub(1),
+                    );
+                    harness.end_turn("error");
+                    return finish_error(history, base, &why, started, turns);
+                }
+                // 网络层瞬时故障（连接失败 / 重置 / 超时）→ 退避重试。
+                SendOutcome::Failed(e) => {
+                    if dump_on {
+                        log::dump_api(
+                            "response",
+                            &dump_rid,
+                            &cfg.model,
+                            None,
+                            Some(&e),
+                            &Value::Null,
+                        );
+                    }
+                    if transient_attempt < MAX_API_RETRIES {
+                        transient_attempt += 1;
+                        let delay = retry_delay_ms(transient_attempt, None);
+                        emit_api_retry(transient_attempt, None, delay, &e);
+                        // CMD-038：退避要能被停止键打断（最坏 8s + jitter）。被打断时
+                        // 这条循环交回 `None`，由下面的统一收口走 `paused` —— 绝不能落到
+                        // 「请求失败」那条错误收尾上。
+                        if sleep_or_cancel(Duration::from_millis(delay)) {
+                            log::info("TURN_CANCEL：退避重试被用户停止");
+                            break None;
+                        }
+                        continue;
+                    }
+                    write_turn_checkpoint(
+                        harness,
+                        &tctx.cwd,
+                        "error",
+                        harness.tracker.step_index.saturating_sub(1),
+                    );
+                    harness.end_turn("error");
+                    return finish_error(
+                        history,
+                        base,
+                        &format!("请求失败: {e}"),
+                        started,
+                        turns,
+                    );
                 }
             };
             if r.status().is_success() {
-                break r;
+                break Some(r);
             }
 
             let status = r.status();
@@ -12308,7 +11669,7 @@ fn run_query(
             }
             if status == 400 && thinking_related_error(&detail) {
                 if let Some(next) = plan.next() {
-                    eprintln!("[agent] 端点不接受 thinking={plan:?} → 降级为 {next:?}");
+                    elog!("[agent] 端点不接受 thinking={plan:?} → 降级为 {next:?}");
                     // 按轮覆盖。*只在本轮。*前进（不污染全局缓存 —。否则桌宠轮的降级。
                     // 把普通聊天已跑通的形态改掉）；全局档照旧写回缓存，后续提问不再试错。
                     match thinking_override.as_mut() {
@@ -12318,18 +11679,16 @@ fn run_query(
                     continue;
                 }
             }
-            // 上下文超。强制压缩后再试一次（水位估算失准时靠这条兜底。
+            // 上下文超限：强制压缩后再试一次（水位估算失准时靠这条兜底）。
             if status == 400 && !compacted_for_retry && context_related_error(&detail) {
                 compacted_for_retry = true;
                 fire_plain_hook("PreCompact", &tctx.cwd, json!({ "trigger": "force" }));
-                prescreen_compact("force", &format!("measured={}", cfg.last_input.get()), tctx.memory_scope, question_seq);
                 // 记忆候选抽取（S1 第二切片）：压缩事件同样触发一次；**只落账本**、不改压缩行为。
                 extract_candidates(history, tctx.memory_scope, question_seq);
                 let out = compact_history(history, Compact::Force, cfg.last_input.get());
-                base = base.saturating_sub(out.dropped) + out.pinned;
+                base = adjust_rollback_anchor(base, &out);
                 // 兜底档也做「摘要 + 结论索引 + 重注入」—— 这一档丢弃量最大（连尾部都瘦），
-                // 兜底档也做「摘要 + 结论索引 + 重注入」—— 这一档丢弃量最大（连尾部都瘦），
-                base += restore_after_compaction(
+                let restore = restore_after_compaction(
                     cfg,
                     history,
                     &out.dropped_msgs,
@@ -12337,11 +11696,35 @@ fn run_query(
                     tctx.memory_scope,
                     question_seq,
                     &conclusions::default_dir(),
+                    None,
                 );
+                base += restore.added;
+                if (out.elided > 0 || out.dropped > 0)
+                    && should_emit_compaction_card(
+                        out.elided,
+                        out.dropped,
+                        (!restore.summary.is_empty()).then_some(restore.summary.as_str()),
+                    )
+                {
+                    emit(compaction_event(
+                        out.elided,
+                        out.dropped,
+                        (!restore.summary.is_empty()).then_some(restore.summary.as_str()),
+                        &restore.conclusions,
+                        restore.pointers_count,
+                        None,
+                    ));
+                }
                 let measured_force = cfg.last_input.get();
-                cfg.last_compact.set(measured_force);
-                cfg.last_input
-                    .set(compaction_estimate(measured_force, out.freed_chars));
+                // CMD-028 P1-24：400 兜底这条同样是滞回基准 —— 压缩**后**的估计值。
+                // CMD-064：新注入的摘要 / 结论 / 指针同样占体积，必须一起算回来。
+                let est = compaction_estimate_with_added(
+                    measured_force,
+                    out.freed_chars,
+                    restore.added_chars,
+                );
+                cfg.last_compact.set(est);
+                cfg.last_input.set(est);
                 // 压缩边界刷新记忆快照（§待办 3-9 C）：与上面两档同一条口径 —— 只有真压动才重读。
                 if out.elided + out.dropped > 0 {
                     refresh_memory_snapshot(
@@ -12353,10 +11736,10 @@ fn run_query(
                         tctx.memory_scope,
                     );
                 }
-                eprintln!("[agent] 端点回报上下文超限 → 压缩 {} 条后重试", out.dropped);
+                elog!("[agent] 端点回报上下文超限 → 压缩 {} 条后重试", out.dropped);
                 continue;
             }
-            // 缓存断点被端点拒。摘掉断点重试一次（2026-11-15）。
+            // 缓存断点被端点拒绝：摘掉断点重试一次（2026-11-15）。
             // 顺序放在 thinking / 上下文两条专门分支之后：那两条各有自己的降级语义。
             // 不能被这里吃掉。只降级一次：第二次仍。400 就按真实错误返回。
             if status == 400
@@ -12377,11 +11760,31 @@ fn run_query(
                 let delay = retry_delay_ms(transient_attempt, retry_after);
                 let brief: String = detail.trim().chars().take(200).collect();
                 emit_api_retry(transient_attempt, Some(status.as_u16()), delay, &brief);
-                thread::sleep(Duration::from_millis(delay));
+                // CMD-038：同网络层那条 —— 退避期间按下停止就立刻收口成 `paused`。
+                if sleep_or_cancel(Duration::from_millis(delay)) {
+                    log::info("TURN_CANCEL：退避重试被用户停止");
+                    break None;
+                }
                 continue;
             }
             let detail: String = detail.trim().chars().take(800).collect();
+            write_turn_checkpoint(
+                harness,
+                &tctx.cwd,
+                "error",
+                harness.tracker.step_index.saturating_sub(1),
+            );
+            harness.end_turn("error");
             return finish_error(history, base, &format!("HTTP {status}: {detail}"), started, turns);
+        };
+        // 用户按下停止（退避期间）⇒ 本轮按「暂停」收口：不发错误、不写 history。
+        let Some(resp) = resp else {
+            log::info(format!("pause=q{question_seq} at=retry（用户停止，退避中收口）"));
+            set_turn_phase(&mut turn_phase, TurnPhase::Interrupted, question_seq);
+            save_checkpoint(true, question_seq, task_budget.used, approval, history);
+            emit(json!({ "type": "system", "subtype": "paused" }));
+            paused_now = true;
+            break;
         };
         // 成功响应（2xx）的状态码，供转储用；下面 BufReader::new(resp) 会消费 resp。
         let resp_status = resp.status().as_u16();
@@ -12389,16 +11792,120 @@ fn run_query(
         // ── 流式解析：把每个 content block 收齐 ──────────────────
         let mut blocks: Vec<Block> = Vec::new();
         let mut api_error: Option<String> = None;
+        // SSE 健壮性三件套（CMD-028 P1-25，2026-12-27）：
+        //   · `saw_message_stop`：流是否走到了**协议终点**。没走到 = 连接中途断了，
+        //     此时手里攒的 tool_use 可能只有半个 JSON —— 绝不能拿它去执行。
+        //   · `stream_broken`：读流出错 / 读空闲超时 / 行缓冲溢出。同样是「不完整」。
+        //   · `bad_tool_json`：某个 tool_use 的累积 JSON 解析失败。原先的处理是
+        //     `json!({})` 兜底 —— 那等于**把空参数当成模型的意图**去执行（`Bash` 收到
+        //     `{}` 会拿默认参数真跑）。改成整轮拒执行并返回错误。
+        let mut saw_message_stop = false;
+        let mut stream_broken: Option<String> = None;
+        let mut bad_tool_json: Option<String> = None;
+        // CMD-100：这条 SSE 流有没有真的吐出过 text / thinking / tool_use 载荷。
+        // 零载荷断流可以安全重发（没有任何内容被流给前端，重发不会产生重复文本）。
+        let mut sse_emitted_any = false;
+        // CMD-087：端点回报的停止原因（`message_delta.delta.stop_reason`），只用于判定
+        // 这段半截 JSON 是不是被输出长度上限截断的（⇒ 可自动恢复）。
+        let mut stop_reason: Option<String> = None;
+        // CMD-087：第一个解析失败的 tool_use 的（工具名, 错误），恢复消息要带工具名。
+        let mut bad_tool_call: Option<(String, String)> = None;
 
-        // SSE：只关心 `data:` 载荷；`event:`/空行/注释行一律跳过
-        let reader = BufReader::new(resp);
-        for line in reader.lines() {
+        // SSE：只关心 `data:` 载荷；`event:`/空行/注释行一律跳过。
+        //
+        // **为什么不是 `BufReader::lines()`**：`Lines` 会等到一个 `\n` 才返回，而
+        // 「对端半开、一个字节都不再吐」的形态下它会**无限阻塞**（reqwest 的 blocking
+        // reader 没有读空闲超时可用 —— 0.12 的 blocking builder 只有总超时）。这里把
+        // 响应体本身放进一条读线程，主线程按 `recv_timeout` 收行：**读空闲
+        // [`SSE_READ_TIMEOUT_SECS`] 秒就判死**。`buf.len() > SSE_MAX_LINE_BYTES`
+        // 也要判死（恶意/损坏端点狂吐不含换行的字节，`Vec` 会一路涨）。
+        let (raw_tx, raw_rx) = mpsc::channel::<Result<String, String>>();
+        {
+            let mut reader = BufReader::new(resp);
+            thread::spawn(move || {
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match reader.read(&mut chunk) {
+                        Ok(0) => break, // EOF
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            // 逐行切出去（`\n` 前的部分算一行，末尾 `\r` 去掉）
+                            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                                let mut line: Vec<u8> = buf.drain(..=pos).collect();
+                                line.pop(); // `\n`
+                                if line.last() == Some(&b'\r') {
+                                    line.pop();
+                                }
+                                if raw_tx
+                                    .send(Ok(String::from_utf8_lossy(&line).into_owned()))
+                                    .is_err()
+                                {
+                                    return; // 主线程已经放弃（超时 / 中断）
+                                }
+                            }
+                            if buf.len() > SSE_MAX_LINE_BYTES {
+                                let _ = raw_tx.send(Err(format!(
+                                    "SSE 单行超过 {SSE_MAX_LINE_BYTES} 字节仍未见换行"
+                                )));
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = raw_tx.send(Err(e.to_string()));
+                            return;
+                        }
+                    }
+                }
+                // 收尾：缓冲区里剩下的半行也要交出去（正常都是空）
+                if !buf.is_empty() {
+                    let _ = raw_tx.send(Ok(String::from_utf8_lossy(&buf).into_owned()));
+                }
+            });
+        }
+
+        let idle_limit = Duration::from_secs(SSE_READ_TIMEOUT_SECS);
+        loop {
+            // CMD-038：`recv_timeout` 一次等满 `idle_limit` 是不可接受的中断
+            // 时延 —— 用户按下停止后界面要干等到下一行 SSE 才动。切成 100ms 片：
+            // 每片先看取消标志，再看「这条流是否真的读空闲超时了」。
+            let mut idle_spent = Duration::ZERO;
+            let line = loop {
+                if turn_cancelled() {
+                    log::info("TURN_CANCEL：正在读的 SSE 流被用户停止");
+                    break None;
+                }
+                match raw_rx.recv_timeout(CANCEL_SLICE) {
+                    Ok(v) => break Some(v),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        idle_spent += CANCEL_SLICE;
+                        if idle_spent < idle_limit {
+                            continue;
+                        }
+                        let why = format!("SSE 读空闲超过 {}s", SSE_READ_TIMEOUT_SECS);
+                        log::warn(format!("{why}，判定这条流已死（对端半开 / NAT 超时）"));
+                        stream_broken = Some(why);
+                        break None;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+                }
+            };
+            // 取消优先于「流断了」：用户主动停下不是流故障，不许判成 `stream_broken`
+            // （那会让收口走「拒执行 + 报错」那条路，前端显示成错误）。
+            if turn_cancelled() {
+                paused_now = true;
+                break;
+            }
+            let Some(line) = line else {
+                break;
+            };
             let line = match line {
                 Ok(l) => l,
                 Err(e) => {
-                    // 读流出错（连接被掐断 / 超时）。这里**不能**退避重试 —— 前面已经
+                    // 读流出错（连接被掐断 / 对端重置）。这里**不能**退避重试 —— 前面已经
                     // 把部分内容流给前端了，重来会产生重复文本。至少留一条可查的日志。
                     log::warn(format!("SSE 流中断，本轮回复可能不完整: {e}"));
+                    stream_broken = Some(e);
                     break;
                 }
             };
@@ -12412,7 +11919,6 @@ fn run_query(
             let Ok(ev) = serde_json::from_str::<Value>(data) else {
                 continue;
             };
-            let idx = || ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
 
             match ev.get("type").and_then(Value::as_str).unwrap_or("") {
                 "message_start" => {
@@ -12451,7 +11957,14 @@ fn run_query(
                         .and_then(Value::as_str)
                         .unwrap_or("text")
                         .to_string();
-                    let i = idx();
+                    // CMD-028 P1-25：`index` 是端点给的**外部数字**，直接
+                    // `resize_with(i + 1)` 会被一个 2^40 的 index 当场换掉内存（OOM）。
+                    // 上限取 `SSE_MAX_BLOCK_INDEX`：一条消息不可能有 256 个块，
+                    // 超了就跳过这条事件（内容仍在后续 delta 里照常收）。
+                    let i = match sse_block_index(&ev) {
+                        Some(i) => i,
+                        None => continue,
+                    };
                     if blocks.len() <= i {
                         blocks.resize_with(i + 1, Block::default);
                     }
@@ -12466,6 +11979,7 @@ fn run_query(
                             "content_block": { "type": "thinking" },
                         })),
                         "tool_use" => {
+                            sse_emitted_any = true;
                             blk.id = cb
                                 .get("id")
                                 .and_then(Value::as_str)
@@ -12497,13 +12011,21 @@ fn run_query(
                 }
                 "content_block_delta" => {
                     let delta = &ev["delta"];
-                    let i = idx();
+                    let i = match sse_block_index(&ev) {
+                        Some(i) => i,
+                        None => continue,
+                    };
+                    // delta 的 index 可能先于 start 到（或者 start 被上限跳过）：
+                    // 补一个空块再写，内容不丢。
                     if blocks.len() <= i {
                         blocks.resize_with(i + 1, Block::default);
                     }
                     match delta.get("type").and_then(Value::as_str).unwrap_or("") {
                         "text_delta" => {
                             let text = delta.get("text").and_then(Value::as_str).unwrap_or("");
+                            if !text.is_empty() {
+                                sse_emitted_any = true;
+                            }
                             if blocks[i].kind.is_empty() {
                                 blocks[i].kind = "text".into();
                             }
@@ -12519,6 +12041,9 @@ fn run_query(
                                 .get("thinking")
                                 .and_then(Value::as_str)
                                 .unwrap_or("");
+                            if !thinking.is_empty() {
+                                sse_emitted_any = true;
+                            }
                             if blocks[i].kind.is_empty() {
                                 blocks[i].kind = "thinking".into();
                             }
@@ -12534,6 +12059,9 @@ fn run_query(
                                 .get("partial_json")
                                 .and_then(Value::as_str)
                                 .unwrap_or("");
+                            if !partial.is_empty() {
+                                sse_emitted_any = true;
+                            }
                             if blocks[i].kind.is_empty() {
                                 blocks[i].kind = "tool_use".into();
                             }
@@ -12548,18 +12076,39 @@ fn run_query(
                     }
                 }
                 "content_block_stop" => {
-                    emit_stream_event(json!({ "type": "content_block_stop", "index": idx() }));
+                    emit_stream_event(json!({
+                        "type": "content_block_stop",
+                        "index": sse_block_index(&ev).unwrap_or(0),
+                    }));
                 }
                 "message_delta" => {
+                    // CMD-087：`stop_reason` 只在这里出现；`max_tokens` = 输出被上限截断。
+                    if let Some(sr) = ev
+                        .pointer("/delta/stop_reason")
+                        .and_then(Value::as_str)
+                        .or_else(|| ev.pointer("/message/stop_reason").and_then(Value::as_str))
+                    {
+                        if !sr.is_empty() {
+                            stop_reason = Some(sr.to_string());
+                        }
+                    }
                     if let Some(u) = ev.get("usage") {
                         if let Some(n) = u.get("output_tokens").and_then(Value::as_u64) {
-                            out_tokens += n;
+                            // CMD-028 P1-25：`message_delta.output_tokens` 是**本条消息的
+                            // 累计值**，同一条消息可能来很多次。原先是
+                            // `out_tokens += n` —— 把累计值当增量加，五条 delta
+                            // （10/20/30/40/50）会算出 **150**，实际只用 50。
+                            // 多算的部分直接进成本预算与用量对账，属于「账目错了」。
+                            //
+                            // 正确口径：绝对值用 `cur_out = n`（下面那行），
+                            // **增量** = `n` 与「已计过的 `cur_out`」之差，且必须
+                            // `saturating_sub`（端点回退计数或乱序时不能出现负数/回绕）。
+                            let delta = n.saturating_sub(cur_out);
+                            out_tokens += delta;
                             // 成本预算计点（2026-10-01）：输出也计入本次提问的花费
-                            turn_tokens += n;
+                            turn_tokens += delta;
                             // 任务级预算：输出同样计入跨提问的累计（口径与上一行逐字一致）。
-                            task_budget.record(n);
-                            // Anthropic 的 message_delta.output_tokens 是**本条消息的累计值**，
-                            // 所以这里是赋值不是累加（同一条消息可能来多次 delta）。
+                            task_budget.record(delta);
                             cur_out = n;
                         }
                         // 输入侧兜底（2026-10-07，见 `merge_input_usage`）：原生端点在
@@ -12590,6 +12139,9 @@ fn run_query(
                     }
                 }
                 "message_stop" => {
+                    saw_message_stop = true;
+                    // CMD-083：每个模型往返的用量样本进入 Harness 指标（只记账）。
+                    harness.record_usage(cur_in, cur_read, cur_create, cur_out);
                     // 一次 API 请求 = 一条对账明细（与平台用量页逐行对齐）
                     req_log.push(json!({
                         "in": cur_in,
@@ -12642,6 +12194,45 @@ fn run_query(
                 _ => {}
             }
         }
+        // 读线程可能还攥着管道：把它放开（主循环不 join —— EOF 与否都不影响结论）。
+        drop(raw_rx);
+
+        // CMD-100：**零载荷** SSE 断流（一个 text/thinking/tool_use 字节都没吐出来）时，
+        // 重发不会产生重复文本 ⇒ 用同一套瞬时失败退避环干净地重试，而不是直接把回合
+        // 判死。已经吐过内容（或端点明确回了 `error`）就绝不重发。
+        if stream_broken.is_some()
+            && !sse_emitted_any
+            && api_error.is_none()
+            && transient_attempt < MAX_API_RETRIES
+        {
+            let why = stream_broken.clone().unwrap_or_default();
+            transient_attempt += 1;
+            let delay = retry_delay_ms(transient_attempt, None);
+            emit_api_retry(transient_attempt, None, delay, &why);
+            log::warn(format!(
+                "SSE 零载荷断流（{why}），第 {transient_attempt} 次退避重试"
+            ));
+            if sleep_or_cancel(Duration::from_millis(delay)) {
+                log::info("TURN_CANCEL：零载荷 SSE 重试退避被用户停止");
+                paused_now = true;
+            } else {
+                // 计数器在轮首保留（见 `sse_retry_pending` 声明处）。
+                sse_retry_pending = true;
+                continue;
+            }
+        }
+
+        // CMD-038：用户在流式期间按了停止 ⇒ 就在这里收口。**不能**走下去 ——
+        // 下面 `stream_verdict` 会因为「没走到 message_stop」判成 `Refuse`，
+        // 于是本轮变成 `error_during_execution`（界面上是一条错误），而用户要的是
+        // 「已暂停」。history 此刻尚未追加本轮的 assistant 消息，收口点是干净的。
+        if paused_now {
+            log::info(format!("pause=q{question_seq} at=stream（用户停止，中断在飞的回复）"));
+            set_turn_phase(&mut turn_phase, TurnPhase::Interrupted, question_seq);
+            save_checkpoint(true, question_seq, task_budget.used, approval, history);
+            emit(json!({ "type": "system", "subtype": "paused" }));
+            break;
+        }
 
         // 调试转储：流式响应记「累积后的最终报文」（content 块 + usage），不记原始 SSE 行。
         // 为什么不记原始行：一轮回复的 text/thinking 增量可达数千行，tool_use 的
@@ -12669,6 +12260,13 @@ fn run_query(
         }
 
         if let Some(err) = api_error {
+            write_turn_checkpoint(
+                harness,
+                &tctx.cwd,
+                "error",
+                harness.tracker.step_index.saturating_sub(1),
+            );
+            harness.end_turn("error");
             return finish_error(history, base, &err, started, turns);
         }
 
@@ -12682,6 +12280,10 @@ fn run_query(
         for b in &blocks {
             match b.kind.as_str() {
                 "thinking" if !b.text.is_empty() => {
+                    // CMD-069：**只进 display**。旧实现把 `thinking_digest()` 作为普通
+                    // `text` 块回灌 history，模型于是模仿自己上一轮的 assistant 文本，
+                    // 把 `[reasoning digest ...]` 与英文内心独白直接吐进用户可见回复。
+                    // 思考块仍要在执行区里折叠展示，但绝不进上下文。
                     display.push(json!({ "type": "thinking", "thinking": b.text }));
                 }
                 "text" if !b.text.is_empty() => {
@@ -12697,15 +12299,30 @@ fn run_query(
                     let input = if !b.json.trim().is_empty() {
                         match serde_json::from_str::<Value>(&b.json) {
                             Ok(v) if v.is_object() => v,
-                            Ok(_) => json!({}),
+                            Ok(_) => {
+                                // 合法 JSON 但不是对象：参数形态不对，同样不许猜。
+                                if bad_tool_json.is_none() {
+                                    bad_tool_json =
+                                        Some(format!("{} 的参数不是 JSON 对象", b.name));
+                                    bad_tool_call =
+                                        Some((b.name.clone(), "参数不是 JSON 对象".to_string()));
+                                }
+                                Value::Null
+                            }
                             Err(e) => {
-                                eprintln!("[agent] tool_use input 不是合法 JSON（{e}）");
-                                json!({})
+                                elog!("[agent] tool_use input 不是合法 JSON（{e}）");
+                                if bad_tool_json.is_none() {
+                                    bad_tool_json = Some(format!("{}：{e}", b.name));
+                                    bad_tool_call = Some((b.name.clone(), e.to_string()));
+                                }
+                                Value::Null
                             }
                         }
                     } else if b.input.is_object() {
                         b.input.clone()
                     } else {
+                        // 既没有 delta、start 里也没有对象：这就是「没有参数」。
+                        // 保留 `{}`（部分工具确实无参），但**只有**在流完整性通过时才走到执行。
                         json!({})
                     };
                     let blk = json!({
@@ -12720,6 +12337,62 @@ fn run_query(
                 }
                 _ => {}
             }
+        }
+
+        // 流不完整 ⇒ 拒执行。**display 照常发给前端**（用户要看到模型说了什么、
+        // 差点调什么），但 `calls` 清空 ⇒ 下面走「没有工具调用」的收尾分支并回错误。
+        if let StreamVerdict::Refuse(why) = stream_verdict(
+            saw_message_stop,
+            stream_broken.as_deref(),
+            bad_tool_json.as_deref(),
+        ) {
+            // CMD-087：截断的 `tool_use`（`max_tokens` / EOF 半截 JSON）先自愈 ——
+            // 不执行坏调用、不结束回合，追加一条纠偏 user 消息让模型精简思考后重发。
+            // 只有两次都用完（或不是截断类错误）才退回下面的 `finish_error`。
+            if let Some((tool, err)) = bad_tool_call.as_ref() {
+                if let Some(recovery) = truncated_tool_recovery(
+                    tool,
+                    err,
+                    stop_reason.as_deref(),
+                    truncated_tool_recoveries,
+                ) {
+                    truncated_tool_recoveries += 1;
+                    log::warn(format!(
+                        "tool_use 参数被输出上限截断（{tool}），自动恢复 {}/{} 次：{err}",
+                        truncated_tool_recoveries, MAX_TRUNCATED_TOOL_RECOVERIES
+                    ));
+                    // 半截 assistant 轮照常给前端看，但**不写进 history**（见下面的理由）。
+                    emit(json!({
+                        "type": "assistant",
+                        "message": { "role": "assistant", "content": display },
+                    }));
+                    // 追加到 history 末尾，不进固定前缀；下一轮直接重发同一调用。
+                    history.push(json!({ "role": "user", "content": recovery }));
+                    continue;
+                }
+            }
+            if !calls.is_empty() {
+                log::warn(format!(
+                    "SSE 流不完整，拒绝执行 {} 个工具调用：{why}",
+                    calls.len()
+                ));
+            }
+            calls.clear();
+            // 立刻报错收尾：不把这条半残的 assistant 轮写进 history（写进去等于让模型
+            // 下一轮看到「我说过要调工具、但什么都没有」，它会试着再调一次或用文字圆场，
+            // 都比直接告诉用户「流断了，重试」差）。
+            emit(json!({
+                "type": "assistant",
+                "message": { "role": "assistant", "content": display },
+            }));
+            write_turn_checkpoint(
+                harness,
+                &tctx.cwd,
+                "error",
+                harness.tracker.step_index.saturating_sub(1),
+            );
+            harness.end_turn("error");
+            return finish_error(history, base, &why, started, turns);
         }
 
         // assistant 整包：前端在没有任何增量时拿它兜底，同时作为后续轮次的上下文
@@ -12740,6 +12413,17 @@ fn run_query(
             if steer.paused {
                 paused_now = true;
             }
+            // CMD-038：第三个安全点。stdin 线程消费掉那条 `pause` 之后，`steer.paused`
+            // 不会再置位 —— 只看队列就会漏掉「流已经读完、用户刚好在轮末按停」。
+            if turn_cancelled() {
+                if !paused_now {
+                    let stale = drain_cancelled_pauses(steer_rx, steer_backlog);
+                    log::info(format!(
+                        "pause=q{question_seq} at=round_end（TURN_CANCEL，丢弃 {stale} 条残留 pause）"
+                    ));
+                }
+                paused_now = true;
+            }
             if paused_now {
                 log::info(format!("pause=q{question_seq} at=round_end（轮末安全点收口）"));
                 set_turn_phase(&mut turn_phase, TurnPhase::Interrupted, question_seq);
@@ -12748,6 +12432,34 @@ fn run_query(
                 break;
             }
             if injected > 0 {
+                continue;
+            }
+            // CMD-107（S-4）：`max_tokens` 把输出截断在「只说了开场白、工具一个都没发」的
+            // 位置时，旧实现直接按 `success` 收口 —— 用户看到半句话，任务静默丢失。
+            // 这里同 `truncated_tool_recovery` 一样先自愈、只兜底 `MAX_TRUNCATED_TOOL_RECOVERIES`
+            // 次：追加一条纠偏 user 消息后重跑本回合，用完才继续按正常收尾。
+            // 顺序**故意**在 `paused_now` / `injected` 之后：用户按停或刚插入消息时，
+            // 那两条分支已经 `break` / `continue`，不该被自愈抢走。
+            if should_recover_pre_tool_max_tokens(
+                stop_reason.as_deref(),
+                !calls.is_empty(),
+                &final_text,
+                truncated_tool_recoveries,
+            ) {
+                truncated_tool_recoveries += 1;
+                log::warn(format!(
+                    "输出在发出工具调用前触及 max_tokens（正文 {} 字符），自动恢复 {}/{} 次",
+                    final_text.trim().chars().count(),
+                    truncated_tool_recoveries,
+                    MAX_TRUNCATED_TOOL_RECOVERIES
+                ));
+                // 这一轮的正文已经 emit 给前端；history 里那一条 assistant 也照常保留 ——
+                // 与截断 tool_use 的路径不同，这里的轮次是**完整可读**的（只是太短），
+                // 删掉它会让模型看不到自己刚说过什么而重复开场白。
+                history.push(json!({
+                    "role": "user",
+                    "content": "上一轮因输出触及 max_tokens 截断，尚未发出工具调用。请大幅精简思考过程，直接发出下一步工具调用或给出完整最终结论。",
+                }));
                 continue;
             }
             set_turn_phase(&mut turn_phase, TurnPhase::Done, question_seq);
@@ -12849,7 +12561,7 @@ fn run_query(
         let mut interrupted = false;
         let mut run_inputs: Vec<Value> = Vec::with_capacity(calls.len());
         let mut denieds: Vec<Option<String>> = Vec::with_capacity(calls.len());
-        for (i, ((_id, _name, input), pending)) in calls.iter().zip(pendings.into_iter()).enumerate() {
+        for (i, ((_id, _name, input), pending)) in calls.iter().zip(pendings).enumerate() {
             let mut run_input = input.clone();
             // hook 的拒绝先落座；审批卡只可能再补一个拒绝，不可能把它翻回来
             let mut denied: Option<String> = hook_denied[i].clone();
@@ -12866,6 +12578,64 @@ fn run_query(
             denieds.push(denied);
         }
 
+        // ── CMD-100：未变更 `Read` 去重（起批前预扫描）─────────────────────
+        // 只读工具在并行线程里执行，线程里借不到 `&mut harness`；因此在起批之前就把命中
+        // 的 stub 算好，命中项**不再真正读文件**（省的是 token，也省一次 IO）。
+        let mut read_stubs: Vec<Option<String>> = vec![None; calls.len()];
+        if harness.heuristics.dedup_unchanged_reads {
+            // 批按调用原顺序执行 ⇒ 只要**前面**出现过可能改文件的调用，后面的 Read
+            // 一律不走缓存（否则会拿到本轮修改前的旧内容）。保守起见被拒绝的写类
+            // 调用也算「可能改过」—— 只损失一次优化，绝不返回陈旧文本。
+            let mut seen_mutation = false;
+            for (i, (_id, name, _input)) in calls.iter().enumerate() {
+                if matches!(
+                    name.as_str(),
+                    "Write"
+                        | "Edit"
+                        | "NotebookEdit"
+                        | "ApplyPatch"
+                        | "Cmd"
+                        | "PowerShell"
+                        | "SandboxExec"
+                ) {
+                    seen_mutation = true;
+                    continue;
+                }
+                if name != "Read" || denieds[i].is_some() || seen_mutation {
+                    continue;
+                }
+                let Some(key) = harness::read_cache_key(&run_inputs[i]) else {
+                    continue;
+                };
+                let Some(path) = run_inputs[i].get("file_path").and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                // 与 `Read` 工具同一条路径解析/越界闸；解析失败就交给真正的工具去报错。
+                let Ok(resolved) = tools::resolve_read_path(tctx, path) else {
+                    continue;
+                };
+                let Ok(meta) = std::fs::metadata(&resolved) else {
+                    continue;
+                };
+                let Ok(modified) = meta.modified() else {
+                    continue;
+                };
+                let Ok(since) = modified.duration_since(std::time::UNIX_EPOCH) else {
+                    continue;
+                };
+                if let Some(stub) =
+                    harness.check_unchanged_read(&key, path, since.as_millis(), meta.len())
+                {
+                    log::info(format!(
+                        "未变更 Read 去重命中：{path}（{} 字节）",
+                        meta.len()
+                    ));
+                    read_stubs[i] = Some(stub);
+                }
+            }
+        }
+
         // 按批执行：**连续的**只读调用 / **连续的**子代理调用各自并行（上限分别是
         // `TOOL_PARALLELISM` / `SUBAGENT_PARALLELISM`），其余串行。
         // 结果一律按下标回填 ⇒ 回灌顺序恒等于 tool_use 的原顺序。
@@ -12878,7 +12648,20 @@ fn run_query(
             .map(|(_id, name, input)| subagent_call(name, input, skill_list))
             .collect();
         let mut slots: Vec<Option<(String, bool)>> = vec![None; calls.len()];
+        // CMD-083：整批工具的执行耗时（含审批等待）；只用于 Harness 指标 / trace。
+        let tools_started = Instant::now();
         for (kind, range) in plan_tool_batches(&calls, &subagent_kinds) {
+            // CMD-053：用户按了停止 ⇒ **后面的批一条都不许再起**。
+            // 原先只有「正在跑的那条」会被打断，同批里排在后面的调用照旧依次启动 ——
+            // 用户看到的是「点了停止还在往下跑」。留空的槽位由下面统一填成
+            // `tool was not executed` 的错误结果，模型据此知道这些没跑。
+            if turn_cancelled() {
+                log::info(format!(
+                    "pause：批次 {:?}[{}..{}] 因回合取消未执行",
+                    kind, range.start, range.end
+                ));
+                continue;
+            }
             if kind == BatchKind::Subagent {
                 // ── 子代理并行批（A14）──
                 // 每个子代理一条线程、**各自一份 `Cfg`**：`Cfg` 里有 `Cell`（思考形态、
@@ -12909,6 +12692,7 @@ fn run_query(
                             skill_list,
                             subagent_system,
                             ask_permission,
+                            Some(calls[i].0.as_str()),
                             subagent_kinds[i].expect("并行批内必有形态"),
                             &run_inputs[i],
                             denieds[i].as_deref(),
@@ -12918,13 +12702,14 @@ fn run_query(
                 }
                 // 引用是 Copy，`move` 闭包拷进去的是引用本身（不会把 `subagent_defs`
                 // 整个移走 —— 后面几批还要用）。
-                let (defs_ref, skills_ref, sys_ref, inputs_ref, denieds_ref): (
-                    &[Value],
-                    &[skills::Skill],
-                    &str,
-                    &Vec<Value>,
-                    &Vec<Option<String>>,
-                ) = (&subagent_defs, skill_list, subagent_system, &run_inputs, &denieds);
+                let (defs_ref, skills_ref, sys_ref, calls_ref, inputs_ref, denieds_ref) = (
+                    &subagent_defs,
+                    skill_list,
+                    subagent_system,
+                    &calls,
+                    &run_inputs,
+                    &denieds,
+                );
                 log::info(format!(
                     "子代理并行批 {} 条（并发上限 {SUBAGENT_PARALLELISM}）: {}",
                     range.len(),
@@ -12955,6 +12740,7 @@ fn run_query(
                                             skills_ref,
                                             sys_ref,
                                             ask_permission,
+                                            Some(calls_ref[i].0.as_str()),
                                             k,
                                             &inputs_ref[i],
                                             denieds_ref[i].as_deref(),
@@ -12986,7 +12772,8 @@ fn run_query(
                 // 并发上限靠**分块 + 块内 join** 实现，不引信号量。
                 // 先把三个只读切片取成 `&`（引用是 Copy，`move` 闭包拷进去的是引用
                 // 本身，不会把 `calls` 整个移走 —— 后面还要用它组装回灌结果）。
-                let (calls_ref, inputs_ref, denieds_ref) = (&calls, &run_inputs, &denieds);
+                let (calls_ref, inputs_ref, denieds_ref, stubs_ref) =
+                    (&calls, &run_inputs, &denieds, &read_stubs);
                 log::info(format!(
                     "只读工具并行批 {} 条（并发上限 {TOOL_PARALLELISM}）: {}",
                     range.len(),
@@ -13005,6 +12792,9 @@ fn run_query(
                                 (
                                     i,
                                     s.spawn(move || {
+                                        if let Some(stub) = &stubs_ref[i] {
+                                            return (i, stub.clone(), false);
+                                        }
                                         let (text, is_error) = run_one_tool(
                                             tctx,
                                             None,
@@ -13044,31 +12834,64 @@ fn run_query(
                     skill_list,
                     subagent_system,
                     ask_permission,
+                    Some(calls[i].0.as_str()),
                     k,
                     &run_inputs[i],
                     denieds[i].as_deref(),
                 ),
-                None => run_one_tool(
-                    tctx,
-                    mcp_bridge.as_deref_mut(),
-                    skill_list,
-                    &calls[i].0,
-                    &calls[i].1,
-                    &run_inputs[i],
-                    denieds[i].as_deref(),
-                ),
+                None => match read_stubs[i].as_deref() {
+                    Some(stub) => (stub.to_string(), false),
+                    None => run_one_tool(
+                        tctx,
+                        mcp_bridge.as_deref_mut(),
+                        skill_list,
+                        &calls[i].0,
+                        &calls[i].1,
+                        &run_inputs[i],
+                        denieds[i].as_deref(),
+                    ),
+                },
             });
         }
 
-        let mut results: Vec<Value> = calls
-            .iter()
-            .zip(slots)
-            .map(|((id, _name, _input), slot)| {
-                let (text, is_error) =
-                    slot.unwrap_or_else(|| ("Error: tool was not executed".into(), true));
-                tool_result_block(id, text, is_error)
-            })
-            .collect();
+        let mut results: Vec<Value> = Vec::with_capacity(calls.len());
+        let tool_elapsed_ms = tools_started.elapsed().as_millis() as u64;
+        for (idx, ((id, name, input), slot)) in calls.iter().zip(slots).enumerate() {
+            let (mut text, is_error) =
+                slot.unwrap_or_else(|| ("Error: tool was not executed".into(), true));
+            // CMD-083：工具完成即记账（重复读取检测依赖稳定的 target_key）。
+            let target = harness::target_key(name, input);
+            harness.record_tool_call(name, &target, !is_error, tool_elapsed_ms);
+            // CMD-086：同一文件本回合被读 >= 3 次时，把一行提示**拼进已有 tool_result
+            // 内部**（不新增消息 / 块 ⇒ 固定前缀不动）。`LUNAC_HARNESS_HEURISTICS=0` 时静默。
+            if name == "Read" {
+                if let Some(hint) = harness.repeat_read_nudge(&target) {
+                    text.push('\n');
+                    text.push_str(hint);
+                }
+            }
+            // CMD-100：成功读到内容后记下 (mtime, len)，下一次同范围请求才可去重；
+            // 命中去重（`read_stubs[idx]` 为 `Some`）时缓存已经是新鲜的，不重复记。
+            let effective_input = &run_inputs[idx];
+            if name == "Read" && !is_error && read_stubs[idx].is_none() {
+                if let Some((key, mtime_ms, len)) =
+                    read_file_fingerprint(tctx, effective_input)
+                {
+                    harness.record_read_fingerprint(key, mtime_ms, len);
+                }
+            }
+            // CMD-100：任何可能改文件的工具之后，旧指纹必须失效（shell / patch 全清）。
+            harness.invalidate_read_cache_for(name, effective_input);
+            // CMD-084 P0-1：`Agent` 完成时把子代理运行回合数 / 墙钟时间并进会话指标，
+            // 并发出 `subagent_finished` trace 事件（角色取自本次入参，缺省 general）。
+            if name == "Agent" {
+                let role = subagent_role::Role::parse(
+                    input.get("role").and_then(Value::as_str).unwrap_or(""),
+                );
+                harness.record_subagent_run(role.as_str(), tool_elapsed_ms, !is_error);
+            }
+            results.push(tool_result_block(name, id, text, is_error));
+        }
 
         // ── 子目录记忆懒加载（2026-10-12，§待办 3-1a 子目录级）──────────────
         // 对本轮**真正触碰过**的合格子目录，把其 AGENTS.md 拼进**对应 tool_result 的文本内部**
@@ -13118,24 +12941,9 @@ fn run_query(
         };
 
         let tool_msg = json!({ "role": "user", "content": results });
-        let mut tool_event = json!({ "type": "user", "message": tool_msg.clone() });
-        // ── A17：写入类工具的安全告警随结果一起下发（2026-10-01）─────────
-        // **只挂事件、不挂 `message`**：`message` 要原样进 `history` 并发给端点，
-        // 塞一个非标准键等于给端点送一个它不认识的东西（端点是按块严格校验的）。
-        let warns: Vec<Value> = calls
-            .iter()
-            .filter_map(|(id, name, input)| {
-                let hits = security_warnings(name, input);
-                if hits.as_array().map(|a| a.is_empty()).unwrap_or(true) {
-                    None
-                } else {
-                    Some(json!({ "tool_use_id": id, "hits": hits }))
-                }
-            })
-            .collect();
-        if !warns.is_empty() {
-            tool_event["security_warnings"] = json!(warns);
-        }
+        let tool_event = json!({ "type": "user", "message": tool_msg.clone() });
+        // CMD-085：A17 的写入内容安全告警（`security_warnings`）随 `content_safety` 一并删除。
+        // 事件仍只挂原始 `message`，不向 `history` 写任何非标准键。
         emit(tool_event);
         history.push(tool_msg);
 
@@ -13159,7 +12967,135 @@ fn run_query(
             ));
         }
 
-        // ── 工具连续失败熔断。026-11-15）────────────────────────────
+        // ── 工作区提示（CMD-064 已移除）────────────────────────────────
+        // 原实现会在「用户消息里点了名、但模型第一轮先 Read/Glob」时，把同一句
+        // 「第一个工具调用必须是 SetWorkspace」再钉进 tool_result。它和那条注入同源，
+        // 同样会把「只是提到某个路径」的回合劫持成切工作区，故一并删除。
+
+        // ── 只读探索漂移：6 轮提示、不按轮数收口（2026-12-01）──────────
+        // 只数「没有调用写文件工具」的连续轮次。证据见 `NO_EDIT_HINT_ROUNDS` 上方：
+        // 两个真实会话分别是 182 轮 / 120 轮只读才出现第一次写。卡住检测要求
+        // 「同工具 + 同结果」，这种每轮读不同文件的探索它抓不到；这里补上。
+        let round_edited = calls
+            .iter()
+            .any(|(_, name, _)| is_file_edit_tool(name.as_str()));
+
+        // ── 进展闸门：没有新证据才收口（2026-12-01）────────────────────
+        // 不用「总轮数」：大型项目读 30 个新文件是正常进展。只有**同一组证据参数**
+        // 反复出现（例如反复 Read 同一文件/同一 Grep）才累计；3 轮提示，8 轮收口。
+        if round_edited {
+            evidence_seen.clear();
+            no_progress_rounds = 0;
+            no_progress_hint_sent = false;
+        } else if let Some((new_evidence, repeated)) =
+            progress_round(&mut evidence_seen, &calls, false)
+        {
+            if new_evidence > 0 {
+                no_progress_rounds = 0;
+                no_progress_hint_sent = false;
+            } else if repeated > 0 {
+                no_progress_rounds += 1;
+            }
+        }
+        // 不以 `!stuck_now` 为前提：`is_stuck` 恰好也在第 4 轮命中「同工具 + 同结果」，
+        // 若在这里让路，重复同一组读取的**目标场景**永远发不出 `no_progress_drift`。
+        // 两条提示可以落在同一个 tool_result 上，各管各的：stuck 管「换方法」，
+        // no_progress 管「无新证据」的连续轮数。
+        if no_progress_rounds >= NO_PROGRESS_HINT_ROUNDS
+            && !no_progress_hint_sent
+            && !interrupted
+            && append_hint_to_last_tool_result(history, NO_PROGRESS_HINT)
+        {
+            no_progress_hint_sent = true;
+            emit(json!({
+                "type": "system",
+                "subtype": "no_progress_drift",
+                "rounds": no_progress_rounds,
+            }));
+            log::warn(format!(
+                "进展闸门：连续 {} 轮没有新证据，已提示换方法",
+                no_progress_rounds
+            ));
+        }
+        if no_progress_rounds >= NO_PROGRESS_STOP_ROUNDS && !interrupted && !round_edited {
+            append_hard_stop(
+                &mut final_text,
+                &format!(
+                    "本轮已停止：连续 {no_progress_rounds} 轮没有新证据（一直在重复同一组读取）。\
+                     已完成的检查与结论都保留；请基于现有证据继续，或明确要我换哪个方向。",
+                ),
+            );
+            emit(json!({
+                "type": "system",
+                "subtype": "no_progress_hard_stop",
+                "rounds": no_progress_rounds,
+            }));
+            append_hint_to_last_tool_result(history, CUT_OFF_NOTE);
+            log::warn(format!(
+                "进展闸门：连续 {} 轮没有新证据，硬收口",
+                no_progress_rounds
+            ));
+            save_checkpoint(
+                checkpointing,
+                question_seq,
+                task_budget.used,
+                approval,
+                history.as_slice(),
+            );
+            set_turn_phase(&mut turn_phase, TurnPhase::Done, question_seq);
+            break;
+        }
+
+        let (next_streak, next_hint, no_edit_action) =
+            no_edit_progress(no_edit_streak, no_edit_hint_sent, round_edited);
+        no_edit_streak = next_streak;
+        no_edit_hint_sent = next_hint;
+        match no_edit_action {
+            NoEditAction::Hint if !stuck_now && !interrupted => {
+                let hint = NO_EDIT_HINT.replace("{rounds}", &no_edit_streak.to_string());
+                if append_hint_to_last_tool_result(history, &hint) {
+                    emit(json!({
+                        "type": "system",
+                        "subtype": "no_edit_drift",
+                        "rounds": no_edit_streak,
+                    }));
+                    log::warn(format!(
+                        "只读漂移：连续 {} 轮没有写文件，已提示模型收束探索",
+                        no_edit_streak
+                    ));
+                } else {
+                    // 这一轮没有工具结果可贴 ⇒ 不算「已提示」，下一轮再试。
+                    no_edit_hint_sent = false;
+                }
+            }
+            NoEditAction::Hint => {
+                // CMD-064：第 6 轮正好撞上 `stuck_now` / 用户打断时，这张提示**没发出去**。
+                // 原来把 `hint_sent` 一并置真 ⇒ 之后永远不再提示，模型只读漂移到回合结束。
+                // 现在如实复位：等卡住解除后重新触发一次。
+                no_edit_hint_sent = false;
+            }
+            NoEditAction::Strong if !stuck_now && !interrupted => {
+                // CMD-104（S-3）：第 10 轮起每 6 轮的强收敛提醒 —— 比软提示更硬，但**仍不是停**。
+                let hint = NO_EDIT_STRONG_HINT.replace("{rounds}", &no_edit_streak.to_string());
+                if append_hint_to_last_tool_result(history, &hint) {
+                    emit(json!({
+                        "type": "system",
+                        "subtype": "no_edit_converge",
+                        "rounds": no_edit_streak,
+                    }));
+                    log::warn(format!(
+                        "只读漂移：连续 {} 轮没有写文件，已下发强收敛提醒",
+                        no_edit_streak
+                    ));
+                }
+                // 本轮没有工具结果可贴 ⇒ 不改 `hint_sent`：软提示已经发过，重发只会更吵；
+                // 轮数到点（10/16/22…）强提醒自己会再来。
+            }
+            NoEditAction::Strong => {}
+            NoEditAction::None => {}
+        }
+
+        // ── 工具连续失败熔断（2026-11-15）────────────────────────────
         // 与上面的卡住检。*互补**：这里只。`is_error`，不看结果文本（错误文本每轮都不。
         // 。`is_stuck` 抓不到）。判据与处置。`TOOL_FAIL_HINT_ROUNDS` 那一段。
         let round_all_failed = !results.is_empty()
@@ -13229,7 +13165,7 @@ fn run_query(
 
         // 用户点了「拒绝并中断」→ 结果已回灌，本轮到此为止
         if interrupted {
-            eprintln!("[agent] 用户要求中断本轮");
+            elog!("[agent] 用户要求中断本轮");
             // 这次中断若是「审批卡弹出时点暂停」触发的，如实把本轮标记。paused。
             if PAUSED_AT_APPROVAL.swap(false, Ordering::SeqCst) {
                 paused_now = true;
@@ -13244,7 +13180,7 @@ fn run_query(
         let max_rounds = max_tool_rounds();
         if max_rounds > 0 && rounds >= max_rounds {
             if hint_sent {
-                eprintln!("[agent] 工具轮次达上限，提前收尾");
+                elog!("[agent] 工具轮次达上限，提前收尾");
                 // 2026-11-02：轮次硬收尾也要给用户一句话（同 `append_hard_stop`）。
                 append_hard_stop(
                     &mut final_text,
@@ -13312,6 +13248,18 @@ fn run_query(
     req_log.extend(sub_reqs);
     req_log.extend(rev_reqs);
 
+    // CMD-071（Bug #6）：这一行必须是「最终 assistant 文本完成、且没有待执行工具调用」之后的
+    // **第一件对外事件**。上面的用量归并只读原子计数；任何可能阻塞的收尾（Stop hook、记忆候选
+    // 抽取、结论落盘、复盘派发）都排在它之后，否则前端会一直停在停止按钮 `■` 上。
+    // CMD-083：Turn 在 `result` 发出前收口（`paused` 是正常收口，不是错误）。
+    // CMD-086：先落最终检查点（`step_index` 在 `end_turn` 里会归零）。
+    write_turn_checkpoint(
+        harness,
+        &tctx.cwd,
+        if paused_now { "interrupted" } else { "completed" },
+        harness.tracker.step_index,
+    );
+    harness.end_turn(if paused_now { "paused" } else { "success" });
     emit(json!({
         "type": "result",
         // 暂停是**正常收口**（不是错误）：前端据 subtype 显示「已暂停」，而不是错误行。
@@ -13353,8 +13301,11 @@ fn run_query(
     // ── Stop hook（A9）──
     // 只在**成功收尾**时发（出错走 finish_error，本轮是被放弃的，不该报「回答完成」）。
     // 暂停同样不算「回答完成」：用户主动按下的收口，脚本不该收到 Stop（§待办 3-28.1）。
+    // CMD-071：hook 可能起进程 / 等脚本，放到后台线程里 fire-and-forget —— `result` 已经
+    // 发完，绝不能让它把主循环（以及下一次提问）卡在 `run_query` 的尾部。
     if !paused_now {
-        fire_plain_hook("Stop", &tctx.cwd, json!({}));
+        let cwd = tctx.cwd.clone();
+        thread::spawn(move || fire_plain_hook("Stop", &cwd, json!({})));
     }
 }
 
@@ -13372,8 +13323,86 @@ fn append_hard_stop(final_text: &mut String, reason: &str) {
     final_text.push_str(reason);
 }
 
-/// 出错时收尾：把本轮压入的所有消息（user / assistant / tool_result）
-/// 全部丢弃，避免半截对话污染后续上下文。
+/// 一条消息里所有 `tool_use` 块的 id（不是助手消息 / 没有块 ⇒ 空）。
+fn tool_use_ids(msg: &Value) -> Vec<String> {
+    if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+        return Vec::new();
+    }
+    let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+        .filter_map(|b| b.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect()
+}
+
+/// 一条消息里所有 `tool_result` 块的 `tool_use_id`（不是用户消息 ⇒ 空）。
+fn tool_result_ids(msg: &Value) -> Vec<String> {
+    if msg.get("role").and_then(Value::as_str) != Some("user") {
+        return Vec::new();
+    }
+    let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+        .filter_map(|b| b.get("tool_use_id").and_then(Value::as_str).map(str::to_string))
+        .collect()
+}
+
+/// 本轮（`history[base..]`）里**已完成工具轮**的结束边界与数量。
+///
+/// 一个「干净」的轮 = 一条带 `tool_use` 的 assistant 消息 + 其后第一条带 `tool_result` 的
+/// user 消息，且那条 user 覆盖了前者**全部** id（少一条就是半截轮 —— 结果没回来）。
+/// 返回 `(boundary, rounds)`：`boundary` 是最后一个完整轮之后的位置（不含），可以直接
+/// `truncate`；`rounds == 0` 时 `boundary == base`（与旧行为逐字节一致）。
+///
+/// 为什么跳过「中间那些不是 tool_result 的消息」：中途插入（`steer`）会在安全点往
+/// history 里塞 user 文本块，它们夹在 assistant 与 tool_result 之间，不代表轮中断了。
+fn completed_tool_rounds(history: &[Value], base: usize) -> (usize, usize) {
+    let base = base.min(history.len());
+    let mut boundary = base;
+    let mut rounds = 0usize;
+    let mut i = base;
+    while i < history.len() {
+        let wants = tool_use_ids(&history[i]);
+        if wants.is_empty() {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        let mut got: Vec<String> = Vec::new();
+        while j < history.len() {
+            let ids = tool_result_ids(&history[j]);
+            if !ids.is_empty() {
+                got = ids;
+                break;
+            }
+            j += 1;
+        }
+        let complete = j < history.len() && wants.iter().all(|id| got.contains(id));
+        if !complete {
+            // 第一个半截轮之后的都不可能是「已完成」的轮：停在这里。
+            break;
+        }
+        boundary = j + 1;
+        rounds += 1;
+        i = boundary;
+    }
+    (boundary, rounds)
+}
+
+/// 出错时收尾：**只回滚没跑完的那一截**。
+///
+/// 原来无条件 `truncate(base)`：一次网络 / SSE 故障就把本轮**已经成功的工具轮**
+/// 一起丢掉 —— 用户看到「改了 3 个文件，然后告诉我请求失败」，下一轮模型对这三个
+/// 文件一无所知。现在先算最后一个完整工具轮的边界（见 `completed_tool_rounds`）：
+///   · 至少成功过 1 轮 ⇒ 只截到那个边界，保留用户提问 + 所有完成过的轮，并在
+///     `result` 里报 `preserved_rounds: N`；
+///   · 一轮都没完成 ⇒ 照旧整个回滚到 `base`。
 fn finish_error(
     history: &mut Vec<Value>,
     base: usize,
@@ -13381,9 +13410,15 @@ fn finish_error(
     started: Instant,
     turns: usize,
 ) {
-    eprintln!("[agent] {msg}");
-    history.truncate(base);
-    emit(json!({
+    elog!("[agent] {msg}");
+    let (boundary, preserved) = completed_tool_rounds(history, base);
+    history.truncate(boundary);
+    if preserved > 0 {
+        log::warn(format!(
+            "出错收尾保留 {preserved} 个已完成工具轮（history 截到 {boundary}，base={base}）"
+        ));
+    }
+    let mut payload = json!({
         "type": "result",
         "subtype": "error_during_execution",
         "is_error": true,
@@ -13394,36 +13429,353 @@ fn finish_error(
         // 费用字段**故意不给**：这轮是失败收尾，本函数拿不到累计用量（`in/read/out` 。
         // `run_query` 的局部变量里）⇒ 。0 等于谎报「没花钱」。宿主按 `usage_delta`
         // 逐请求落账，仍然能算出真实花费。
-    }));
+    });
+    if preserved > 0 {
+        payload["preserved_rounds"] = json!(preserved);
+    }
+    emit(payload);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // ── S1 首个切片：本地只读预筛的接线行为证据（2026-10-15）────────────────
-    //
-    // 用可注入的假 `Decider` **精确计数**（不许「看起来对」）。控制流与 `main()` 里那段同构：
-    // 只有「每 K 轮」到点才判，`allow_review_spawn` 决定派不派。基线 = 「不接线」（每轮都派）。
+    // ── CMD-042 ①：出错收尾的「部分提交」边界 ─────────────────────────
 
-    struct FixedSkip;
-    impl decide::Decider for FixedSkip {
-        fn decide(&self, _i: &str) -> Result<decide::Decision, String> {
-            Ok(decide::Decision::skip("stub-skip"))
-        }
+    /// 一个完整的工具轮：assistant(tool_use) + user(tool_result)。
+    fn tool_round(id: &str) -> Vec<Value> {
+        vec![
+            json!({
+                "role": "assistant",
+                "content": [{ "type": "tool_use", "id": id, "name": "Read", "input": {} }],
+            }),
+            json!({
+                "role": "user",
+                "content": [{ "type": "tool_result", "tool_use_id": id, "content": "ok" }],
+            }),
+        ]
     }
-    struct FixedRun;
-    impl decide::Decider for FixedRun {
-        fn decide(&self, _i: &str) -> Result<decide::Decision, String> {
-            Ok(decide::Decision::run("stub-run"))
-        }
+
+    /// 0 个完整轮 ⇒ 整个回滚到 base（与旧行为逐字节一致）。
+    #[test]
+    fn finish_error_rolls_back_to_base_when_no_round_completed() {
+        let mut history: Vec<Value> = vec![json!({ "role": "user", "content": "旧提问" })];
+        let base = history.len();
+        history.push(json!({ "role": "user", "content": "本轮提问" }));
+        // 助手只给了 tool_use，tool_result 没回来（网络断在工具执行前）。
+        history.push(json!({
+            "role": "assistant",
+            "content": [{ "type": "tool_use", "id": "t1", "name": "Read", "input": {} }],
+        }));
+        let (boundary, rounds) = completed_tool_rounds(&history, base);
+        assert_eq!(rounds, 0);
+        assert_eq!(boundary, base);
+        finish_error(&mut history, base, "请求失败", Instant::now(), 1);
+        assert_eq!(history.len(), base, "一轮都没完成就必须整个回滚");
+        assert_eq!(
+            history.last().and_then(|m| m.get("content")).and_then(Value::as_str),
+            Some("旧提问")
+        );
     }
-    struct FixedErr;
-    impl decide::Decider for FixedErr {
-        fn decide(&self, _i: &str) -> Result<decide::Decision, String> {
-            Err("endpoint down".into())
+
+    /// 2 个完整轮 + 1 个半截轮 ⇒ 只截掉半截那段，前两轮与用户提问都留下。
+    #[test]
+    fn finish_error_preserves_completed_rounds_and_drops_the_partial_one() {
+        let mut history: Vec<Value> = vec![json!({ "role": "user", "content": "旧提问" })];
+        let base = history.len();
+        history.push(json!({ "role": "user", "content": "本轮提问" }));
+        for round in tool_round("t1") {
+            history.push(round);
         }
+        for round in tool_round("t2") {
+            history.push(round);
+        }
+        // 第 3 轮的 tool_use 回来了，结果没回来。
+        history.push(json!({
+            "role": "assistant",
+            "content": [{ "type": "tool_use", "id": "t3", "name": "Write", "input": {} }],
+        }));
+        let (boundary, rounds) = completed_tool_rounds(&history, base);
+        assert_eq!(rounds, 2);
+        assert_eq!(boundary, base + 5, "边界必须落在第 2 轮 tool_result 之后");
+        finish_error(&mut history, base, "SSE 中断", Instant::now(), 3);
+        // base + 1 条用户提问 + 2 轮 × 2 条
+        assert_eq!(history.len(), base + 5);
+        assert!(
+            !history
+                .iter()
+                .any(|m| tool_use_ids(m).iter().any(|id| id == "t3")),
+            "半截轮的 assistant 必须被截掉"
+        );
     }
+
+    /// 中途插入（steer）夹在 assistant 与 tool_result 之间时，**不**算轮中断。
+    #[test]
+    fn completed_tool_rounds_tolerates_steering_between_the_pair() {
+        let mut history: Vec<Value> = vec![json!({ "role": "user", "content": "旧提问" })];
+        let base = history.len();
+        history.push(json!({ "role": "user", "content": "本轮提问" }));
+        history.push(json!({
+            "role": "assistant",
+            "content": [{ "type": "tool_use", "id": "t1", "name": "Read", "input": {} }],
+        }));
+        history.push(json!({
+            "role": "user",
+            "content": [{ "type": "text", "text": "顺便看一下日志" }],
+        }));
+        history.push(json!({
+            "role": "user",
+            "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": "ok" }],
+        }));
+        let (boundary, rounds) = completed_tool_rounds(&history, base);
+        assert_eq!(rounds, 1);
+        assert_eq!(boundary, history.len());
+    }
+
+    /// 一条 user 消息只回了部分 id ⇒ 那一轮算半截（不能当成完成）。
+    #[test]
+    fn completed_tool_rounds_requires_every_id_to_come_back() {
+        let mut history: Vec<Value> = vec![json!({ "role": "user", "content": "旧提问" })];
+        let base = history.len();
+        history.push(json!({ "role": "user", "content": "本轮提问" }));
+        history.push(json!({
+            "role": "assistant",
+            "content": [
+                { "type": "tool_use", "id": "a", "name": "Read", "input": {} },
+                { "type": "tool_use", "id": "b", "name": "Read", "input": {} },
+            ],
+        }));
+        history.push(json!({
+            "role": "user",
+            "content": [{ "type": "tool_result", "tool_use_id": "a", "content": "ok" }],
+        }));
+        let (_, rounds) = completed_tool_rounds(&history, base);
+        assert_eq!(rounds, 0, "缺一个 tool_result 就不是完整轮");
+    }
+
+
+    // ── CMD-028 P1-25：SSE 健壮性 ──────────────────────────────────
+
+    /// 块 index 是外部数字：超限整条跳过（不 resize 到天文数字），正常值原样带回。
+    #[test]
+    fn sse_block_index_is_capped() {
+        assert_eq!(sse_block_index(&json!({ "index": 0 })), Some(0));
+        assert_eq!(sse_block_index(&json!({ "index": 255 })), Some(255));
+        assert_eq!(sse_block_index(&json!({ "index": 256 })), Some(256));
+        assert_eq!(sse_block_index(&json!({ "index": 257 })), None, "超限必须跳过");
+        // 1 << 40 —— 不夹住就会 resize 到 TB 级
+        assert_eq!(sse_block_index(&json!({ "index": 1_099_511_627_776u64 })), None);
+        // 缺 index 按 0（既有行为）
+        assert_eq!(sse_block_index(&json!({})), Some(0));
+    }
+
+    /// `output_tokens` 是累计值：增量必须 `saturating_sub`，而不是把累计值当增量加。
+    #[test]
+    fn sse_output_token_deltas_do_not_double_count() {
+        // 复现原先那条算错的路径：累计 10 / 20 / 30 / 40 / 50
+        let mut out_tokens = 0u64;
+        let mut cur_out = 0u64;
+        for n in [10u64, 20, 30, 40, 50] {
+            out_tokens += n.saturating_sub(cur_out);
+            cur_out = n;
+        }
+        assert_eq!(out_tokens, 50, "累计 50 就只能是 50（旧实现会算出 150）");
+        // 端点回退计数（乱序 / 重发）不能出现负数或回绕
+        let mut accent = 0u64;
+        let mut cur = 30u64;
+        for n in [20u64, 10] {
+            accent += n.saturating_sub(cur);
+            cur = n;
+        }
+        assert_eq!(accent, 0, "回退时增量必须是 0，不能回绕");
+    }
+
+    /// 流不完整 / 参数是半截 JSON ⇒ 拒绝执行，且理由可读。
+    #[test]
+    fn stream_verdict_refuses_incomplete_tool_calls() {
+        assert_eq!(stream_verdict(true, None, None), StreamVerdict::Ok);
+        for (stopped, broken, bad) in [
+            (false, None, None),          // 没收到 message_stop
+            (true, Some("connection reset"), None), // 读流出错
+            (true, None, Some("Bash：EOF")),        // tool_use 的 JSON 半截
+        ] {
+            match stream_verdict(stopped, broken, bad) {
+                StreamVerdict::Refuse(why) => {
+                    assert!(!why.is_empty(), "拒绝理由不能为空");
+                    assert!(why.contains("已拒绝执行"), "理由要说清后果：{why}");
+                }
+                StreamVerdict::Ok => panic!("必须拒绝（{stopped},{broken:?},{bad:?}）"),
+            }
+        }
+        // 坏 JSON 的优先级最高（它最具体）
+        assert!(matches!(
+            stream_verdict(true, Some("x"), Some("y")),
+            StreamVerdict::Refuse(w) if w.contains("不是合法 JSON")
+        ));
+    }
+
+    /// CMD-087：截断 `tool_use` 的恢复闸门 —— 第 1、2 次恢复，第 3 次起放弃；
+    /// 非截断类 JSON 错误从不恢复。
+    #[test]
+    fn truncated_tool_recovery_is_bounded() {
+        let eof = "Write：EOF while parsing a string at line 1 column 42";
+        // 第 1 次（attempts = 0）
+        let first = truncated_tool_recovery("Write", eof, None, 0).expect("第 1 次必须恢复");
+        assert!(first.contains("Write"), "恢复消息要带工具名：{first}");
+        assert!(first.contains("直接重发该工具调用"), "{first}");
+        // 第 2 次（attempts = 1）：即使端点没回报 stop_reason，EOF 也足够判定截断。
+        assert!(truncated_tool_recovery("Write", eof, None, 1).is_some());
+        // 第 3 次（attempts = 2）：用尽，退回 finish_error。
+        assert!(truncated_tool_recovery("Write", eof, Some("max_tokens"), 2).is_none());
+        // `max_tokens` 是最强证据，即使错误文本不含 EOF。
+        assert!(truncated_tool_recovery("Write", "bad json", Some("max_tokens"), 0).is_some());
+        // 非截断类语法错误（多的逗号 / 类型错）不恢复。
+        assert!(
+            truncated_tool_recovery("Write", "expected value at line 1 column 1", Some("end_turn"), 0)
+                .is_none()
+        );
+    }
+
+    /// CMD-107（S-4）：`max_tokens` 但一个工具调用都没发、正文又很短 ⇒ 恢复；
+    /// 长正文（真正的最终回答）、正常 `end_turn`、配额用尽 ⇒ 一律不恢复。
+    #[test]
+    fn pre_tool_max_tokens_triggers_bounded_recovery() {
+        let short = "我先看一下这个文件的结构。";
+        assert!(
+            should_recover_pre_tool_max_tokens(Some("max_tokens"), false, short, 0),
+            "max_tokens + 短开场白 + 0 个工具调用必须恢复"
+        );
+        assert!(
+            should_recover_pre_tool_max_tokens(Some("max_tokens"), false, short, 1),
+            "第 2 次（recoveries = 1）仍在配额内"
+        );
+        // 配额用尽：与 `truncated_tool_recovery` 共用同一个上限。
+        assert!(
+            !should_recover_pre_tool_max_tokens(
+                Some("max_tokens"),
+                false,
+                short,
+                MAX_TRUNCATED_TOOL_RECOVERIES
+            ),
+            "第 3 次起必须放弃，退回正常收尾"
+        );
+        // 长正文 = 这已经是最终回答（只是被截断），不该逼模型再跑一轮。
+        let long = "结".repeat(300);
+        assert!(
+            !should_recover_pre_tool_max_tokens(Some("max_tokens"), false, &long, 0),
+            "正文 >= 300 字符视为完整结论，不恢复"
+        );
+        assert!(
+            should_recover_pre_tool_max_tokens(Some("max_tokens"), false, &"结".repeat(299), 0),
+            "299 字符仍在阈值内（边界是 < 300）"
+        );
+        // 正常结束 / 没回报 stop_reason：不恢复。
+        assert!(!should_recover_pre_tool_max_tokens(Some("end_turn"), false, short, 0));
+        assert!(!should_recover_pre_tool_max_tokens(None, false, short, 0));
+        // 已经发出工具调用 ⇒ 不是「工具前截断」，交给 `truncated_tool_recovery`。
+        assert!(!should_recover_pre_tool_max_tokens(Some("max_tokens"), true, short, 0));
+    }
+
+    // ── CMD-028 P1-27：IMAGE_SENTINEL 只认 Read ────────────────────
+
+    /// 伪造的哨兵（来自 Bash / WebFetch / MCP 工具）**绝不**变成 image 块 ——
+    /// 否则模型能绕过 `guard_read` 收到一张它读不到的图。
+    #[test]
+    fn image_sentinel_only_applies_to_read_results() {
+        let dir = std::env::temp_dir().join(format!("lunac-sentinel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("a.png");
+        // 1x1 PNG（最小合法文件）
+        std::fs::write(
+            &png,
+            [
+                0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49,
+                0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06,
+                0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44,
+                0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d,
+                0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42,
+                0x60, 0x82,
+            ],
+        )
+        .unwrap();
+        let text = format!("{}{}\nnote\n", tools::IMAGE_SENTINEL, png.display());
+
+        // Read：升级成 image 块
+        let read = tool_result_block("Read", "t1", text.clone(), false);
+        assert_eq!(read["content"][1]["type"], "image", "Read 的图必须变成 image 块");
+
+        // 其它工具伪造同一个前缀：保持纯文本
+        for name in ["Bash", "WebFetch", "PowerShell", "mcp__x__y"] {
+            let blk = tool_result_block(name, "t2", text.clone(), false);
+            assert!(
+                blk["content"].is_string(),
+                "{name} 伪造的哨兵必须原样当文本，实得 {blk:#?}"
+            );
+            assert!(
+                blk["content"].as_str().unwrap().contains("lunac-image"),
+                "文本里应保留原样（模型看得到那串哨兵，但它不是 image 块）"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CMD-041：`ComputerUse` 的 `screenshot` **可以**升级成 image 块，
+    /// 但路径必须严格落在 `<temp>/lunac-cu/` 之内。
+    ///
+    /// 三个方向都要钉住：
+    ///   ① 会话目录里的帧 → image 块；
+    ///   ② 会话目录**之外**（同一张合法 PNG）→ 原样文本，绝不读；
+    ///   ③ 不存在的路径 → 原样文本。
+    #[test]
+    fn computer_use_frame_upgrade_is_confined_to_the_cu_temp_root() {
+        let root = computer_use::session_root().join(format!("t{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let png_bytes = [
+            0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        let inside = root.join("latest.jpg");
+        std::fs::write(&inside, png_bytes).unwrap();
+        let text = format!("{}{}\nsummary\n", tools::IMAGE_SENTINEL, inside.display());
+        let blk = tool_result_block("ComputerUse", "c1", text, false);
+        assert_eq!(
+            blk["content"][1]["type"], "image",
+            "会话目录里的帧必须能升级，实得 {blk:#?}"
+        );
+
+        // 会话目录之外：即便是一个真 PNG，也不许被读进上下文。
+        let outside_dir = std::env::temp_dir().join(format!("lunac-outside-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&outside_dir);
+        let outside = outside_dir.join("secret.png");
+        std::fs::write(&outside, png_bytes).unwrap();
+        let smuggled = format!("{}{}\nnote\n", tools::IMAGE_SENTINEL, outside.display());
+        let blk = tool_result_block("ComputerUse", "c2", smuggled.clone(), false);
+        assert!(
+            blk["content"].as_str().map(|s| s.contains("lunac-image")).unwrap_or(false),
+            "会话目录之外的路径必须原样当文本，实得 {blk:#?}"
+        );
+
+        // 不存在的路径：原样文本（`canonicalize` 失败 ⇒ 不升级）。
+        let missing = root.join("nope.jpg");
+        let text = format!("{}{}\nnote\n", tools::IMAGE_SENTINEL, missing.display());
+        let blk = tool_result_block("ComputerUse", "c3", text, false);
+        assert!(blk["content"].is_string(), "不存在的帧不许升级");
+
+        // 哨兵本身仍然只对白名单里的工具生效（第三个工具必须被拒）。
+        let all = format!("{}{}\nnote\n", tools::IMAGE_SENTINEL, inside.display());
+        assert!(tool_result_block("Grep", "c4", all, false)["content"].is_string());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    // CMD-085：本地只读预筛（`decide`）的接线与测试已整体删除。下面只保留记忆候选抽取
+    // 仍复用的临时目录助手。
 
     fn tmp_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("lunac-pre-{tag}-{}", std::process::id()));
@@ -13431,562 +13783,6 @@ mod tests {
         d
     }
 
-    /// 模型化「每 K 轮 gate 复盘 spawn」的控制流，返回 (派发次数, 账本条数)。
-    fn simulate(d: &dyn decide::Decider, k: u64, n: u64, dir: &Path) -> (usize, usize) {
-        let mut spawns = 0usize;
-        for turn in 1..=n {
-            let verdict = if prescreen_due(turn, k) {
-                Some(run_prescreen(
-                    d,
-                    "test-model",
-                    &format!("turn-{turn}"),
-                    "prescreen-review",
-                    tools::MemoryScope::Global,
-                    turn,
-                    dir,
-                ))
-            } else {
-                None
-            };
-            if allow_review_spawn(verdict) {
-                spawns += 1;
-            }
-        }
-        (spawns, decisions::count(dir, tools::MemoryScope::Global))
-    }
-
-    /// ① 调用次数精确：N=23、K=5 ⇒ 账本**恰好 5 条**（轮 1/6/11/16/21）。
-    #[test]
-    fn prescreen_is_amortized_every_k_turns_exactly() {
-        let dir = tmp_dir("k5");
-        let (_, count) = simulate(&FixedRun, 5, 23, &dir);
-        assert_eq!(count, 5, "N=23,K=5 必须恰好判 5 次");
-        let due: Vec<u64> = (1..=23).filter(|t| prescreen_due(*t, 5)).collect();
-        assert_eq!(due, vec![1, 6, 11, 16, 21]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// ② SKIP 真的改变行为：固定回 SKIP（每轮都判，K=1）⇒ 派发**零次**；固定回 RUN ⇒ 与不接线一致。
-    #[test]
-    fn skip_suppresses_spawn_and_run_matches_baseline() {
-        let d_skip = tmp_dir("skip");
-        let (spawn_skip, n_skip) = simulate(&FixedSkip, 1, 23, &d_skip);
-        assert_eq!(spawn_skip, 0, "SKIP ⇒ 后台复盘派发零次");
-        assert_eq!(n_skip, 23, "K=1 ⇒ 每轮都记账");
-
-        let d_run = tmp_dir("run");
-        let (spawn_run, _) = simulate(&FixedRun, 1, 23, &d_run);
-        assert_eq!(spawn_run, 23, "RUN ⇒ 派发次数与不接线（每轮都派）一致");
-        let _ = std::fs::remove_dir_all(&d_skip);
-        let _ = std::fs::remove_dir_all(&d_run);
-    }
-
-    /// ③ 失败 = 零差异：假 `Decider` 回 `Err` ⇒ 派发次数、history、固定前缀指纹与不接线**全等**。
-    #[test]
-    fn backend_error_is_identical_to_unwired() {
-        let dir = tmp_dir("err");
-        let history = vec![
-            json!({"role":"user","content":[{"type":"text","text":"帮我把 parse_args 改对"}]}),
-            json!({"role":"assistant","content":[{"type":"text","text":"好"}]}),
-        ];
-        let system = "SYS-FIXED-PREFIX";
-        let tool_defs = vec![json!({"name":"Read"}), json!({"name":"Edit"})];
-        let fingerprint = |h: &[Value]| {
-            log::hash64(&format!(
-                "{system}\u{1}{}",
-                serde_json::to_string(&(h, &tool_defs)).unwrap()
-            ))
-        };
-        let before = fingerprint(&history);
-        let (spawn_err, _) = simulate(&FixedErr, 5, 23, &dir);
-        assert_eq!(spawn_err, 23, "Err ⇒ fail-open ⇒ 与不接线（每轮都派）一致");
-        assert_eq!(fingerprint(&history), before, "固定前缀指纹必须逐字节不变");
-        assert_eq!(history.len(), 2, "history 不被判定改写");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// ④ 账本脱敏：喂含 sk-... 的输入 ⇒ 账本文件不含明文（只留哈希）。
-    #[test]
-    fn ledger_never_holds_plaintext_secret() {
-        let dir = tmp_dir("mask");
-        run_prescreen(
-            &FixedRun,
-            "test-model",
-            "用 sk-live-99887766 试一下",
-            "prescreen-review",
-            tools::MemoryScope::Global,
-            1,
-            &dir,
-        );
-        let blob =
-            std::fs::read_to_string(decisions::path_for(&dir, tools::MemoryScope::Global)).unwrap();
-        assert!(!blob.contains("99887766"), "凭据不得落进账本：{blob}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// ⑤ 写账本失败不影响主流程：目录不可写（指到一个文件）⇒ 只 warn、判定照常返回、不 panic。
-    #[test]
-    fn ledger_write_failure_does_not_break_prescreen() {
-        let file = std::env::temp_dir().join(format!("lunac-pre-file-{}", std::process::id()));
-        std::fs::write(&file, b"x").unwrap();
-        let action = run_prescreen(
-            &FixedSkip,
-            "test-model",
-            "hi",
-            "prescreen-review",
-            tools::MemoryScope::Global,
-            1,
-            &file,
-        );
-        assert_eq!(action, decide::Action::Skip, "记账失败也必须正常返回判定");
-        let _ = std::fs::remove_file(&file);
-    }
-
-    // ── S1 第三切片：检索查询改写的接线行为证据（2026-10-24）──────────────────
-    //
-    // 两条最关键的不变量：① 扩展命中**只追加**、原命中一条不丢、顺序不变；
-    // ② 账本只落 hash / 长度，绝不含查询与扩展词的原文。
-
-    struct FixedTerms(&'static [&'static str]);
-    impl query_rewrite::Rewriter for FixedTerms {
-        fn rewrite(&self, _q: &str) -> Result<Vec<String>, String> {
-            Ok(self.0.iter().map(|s| s.to_string()).collect())
-        }
-    }
-    struct TermBoom;
-    impl query_rewrite::Rewriter for TermBoom {
-        fn rewrite(&self, _q: &str) -> Result<Vec<String>, String> {
-            Err("endpoint down".into())
-        }
-    }
-
-    fn hit(text: &str, matched: usize) -> memory_search::Hit {
-        memory_search::Hit {
-            text: text.to_string(),
-            matched_terms: matched,
-            query_terms: 3,
-            occurrences: matched,
-        }
-    }
-
-    /// 原命中不足 limit 时补充：原命中顺序逐条不变、总数补到 limit、同 scope 同文本不重复。
-    #[test]
-    fn merge_expansion_hits_appends_without_reordering_originals() {
-        let mut orig = vec![
-            (tools::MemoryScope::Global, hit("orig-1", 2)),
-            (tools::MemoryScope::Global, hit("orig-2", 1)),
-        ];
-        let extra = vec![
-            (tools::MemoryScope::Global, hit("extra-1", 1)),
-            // 原命中里已有 ⇒ 丢弃扩展那一条（原分数更可信）。
-            (tools::MemoryScope::Global, hit("orig-1", 3)),
-            // 另一个 scope 的同文本是不同条目 ⇒ 保留。
-            (tools::MemoryScope::Pet, hit("orig-1", 1)),
-            (tools::MemoryScope::Global, hit("extra-2", 1)),
-        ];
-        merge_expansion_hits(&mut orig, extra, 5);
-        assert_eq!(orig.len(), 5, "两条原命中 + 三条不重复的扩展");
-        assert_eq!(orig[0].1.text, "orig-1", "原命中顺序不能动");
-        assert_eq!(orig[1].1.text, "orig-2");
-        assert_eq!(orig[2].0, tools::MemoryScope::Pet, "跨 scope 的同文本各自保留");
-    }
-
-    /// limit 封顶：扩展再多也不越过 limit，且原命中仍全在。
-    #[test]
-    fn merge_expansion_hits_respects_limit() {
-        let mut orig = vec![(tools::MemoryScope::Global, hit("orig", 3))];
-        let extra: Vec<_> = (0..8)
-            .map(|i| (tools::MemoryScope::Global, hit(&format!("e{i}"), 1)))
-            .collect();
-        merge_expansion_hits(&mut orig, extra, 3);
-        assert_eq!(orig.len(), 3);
-        assert_eq!(orig[0].1.text, "orig", "原命中必须保留");
-    }
-
-    /// 账本：恰好一行、`kind=query-rewrite`、只有 hash 与长度，**绝无原文**。
-    #[test]
-    fn run_query_rewrite_writes_one_ledger_line_without_plaintext() {
-        let dir = tmp_dir("rw");
-        let out = run_query_rewrite(
-            &FixedTerms(&["indentation", "space-prefs"]),
-            "test-model",
-            "四空格缩进",
-            &dir,
-        );
-        assert_eq!(out.terms.len(), 2);
-        assert!(!out.fallback);
-        let recs = decisions::load(&dir, tools::MemoryScope::Global);
-        assert_eq!(recs.len(), 1, "每次改写恰好一行账本");
-        assert_eq!(recs[0].kind, "query-rewrite");
-        assert_eq!(recs[0].verdict, "ok");
-        assert_eq!(recs[0].candidate_count, Some(2));
-        assert_eq!(recs[0].turn, 0, "MemorySearch 无提问号");
-        let blob =
-            std::fs::read_to_string(decisions::path_for(&dir, tools::MemoryScope::Global)).unwrap();
-        assert!(!blob.contains("indentation"), "扩展词原文不得落账本：{blob}");
-        assert!(!blob.contains("四空格缩进"), "查询原文不得落账本：{blob}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 后端故障 ⇒ fail-open（空扩展）且账本标 fallback；检索照原查询走。
-    #[test]
-    fn run_query_rewrite_failure_is_fail_open_and_logged() {
-        let dir = tmp_dir("rw-boom");
-        let out = run_query_rewrite(&TermBoom, "test-model", "四空格缩进", &dir);
-        assert!(out.terms.is_empty());
-        assert!(out.fallback);
-        let recs = decisions::load(&dir, tools::MemoryScope::Global);
-        assert_eq!(recs.len(), 1);
-        assert_eq!(recs[0].verdict, "fallback");
-        assert!(recs[0].fallback);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 写账本失败不影响返回：目录指到一个文件 ⇒ 只 warn、改写结果照常返回。
-    #[test]
-    fn ledger_write_failure_does_not_break_rewrite() {
-        let file = std::env::temp_dir().join(format!("lunac-rw-file-{}", std::process::id()));
-        std::fs::write(&file, b"x").unwrap();
-        let out = run_query_rewrite(&FixedTerms(&["a"]), "test-model", "q", &file);
-        assert_eq!(out.terms, vec!["a"]);
-        let _ = std::fs::remove_file(&file);
-    }
-
-    /// 默认关 / 未配端点 ⇒ 补充召回整层不介入（零请求、零账本行，检索与改造前逐字节一致）。
-    #[test]
-    fn query_rewrite_transparent_when_disabled() {
-        if decide::enabled() || decide::LocalHttpConfig::from_env().is_some() {
-            eprintln!("环境已设 LUNAC_LOCAL_DECIDE / LUNAC_LOCAL_MODEL_URL ⇒ 跳过本断言");
-            return;
-        }
-        assert!(
-            rewrite_memory_query("四空格缩进").is_none(),
-            "默认关 / 未配端点时整层不介入"
-        );
-    }
-
-    // ── S1 第四切片：安全预筛的接线行为证据（2026-10-24）──────────────────────
-    //
-    // 本切片**只记账** ⇒ 证据全在账本侧：一行、带工具名、原文不落盘、故障记 unknown。
-
-    struct FixedRisk(safety_prescreen::Risk);
-    impl safety_prescreen::Screener for FixedRisk {
-        fn screen(&self, _i: &str) -> Result<safety_prescreen::Risk, String> {
-            Ok(self.0)
-        }
-    }
-    struct RiskBoom;
-    impl safety_prescreen::Screener for RiskBoom {
-        fn screen(&self, _i: &str) -> Result<safety_prescreen::Risk, String> {
-            Err("endpoint down".into())
-        }
-    }
-
-    /// 预筛输入 = 工具名 + **已脱敏**摘要（凭据不得进输入文本）。
-    #[test]
-    fn safety_prescreen_input_carries_tool_name_and_is_masked() {
-        let input = json!({"command":"用 sk-live-99887766 跑一下"});
-        let text = safety_prescreen_input("PowerShell", &input);
-        assert!(text.starts_with("tool=PowerShell "), "必须带工具名：{text}");
-        assert!(!text.contains("99887766"), "凭据必须被脱敏：{text}");
-    }
-
-    /// 账本：恰好一行、`kind=safety-prescreen`、带工具名与档位，**命令原文不落盘**。
-    #[test]
-    fn run_safety_prescreen_writes_one_ledger_line_with_tool() {
-        let dir = tmp_dir("safety");
-        let input = safety_prescreen_input("Cmd", &json!({"command":"Remove-Item -Recurse -Force D:\\tmp"}));
-        let v = run_safety_prescreen(
-            &FixedRisk(safety_prescreen::Risk::High),
-            "test-model",
-            "Cmd",
-            &input,
-            &dir,
-        );
-        assert_eq!(v.risk, safety_prescreen::Risk::High);
-        assert!(!v.fallback);
-        let recs = decisions::load(&dir, tools::MemoryScope::Global);
-        assert_eq!(recs.len(), 1);
-        assert_eq!(recs[0].kind, "safety-prescreen");
-        assert_eq!(recs[0].tool.as_deref(), Some("Cmd"));
-        assert_eq!(recs[0].verdict, "high");
-        assert_eq!(recs[0].turn, 0);
-        let blob =
-            std::fs::read_to_string(decisions::path_for(&dir, tools::MemoryScope::Global)).unwrap();
-        assert!(!blob.contains("Remove-Item"), "命令原文不得落账本：{blob}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 后端故障 ⇒ 账本记 `unknown` + `fallback`（**不得**冒充 `low`）。
-    #[test]
-    fn run_safety_prescreen_failure_logs_unknown() {
-        let dir = tmp_dir("safety-boom");
-        let v = run_safety_prescreen(&RiskBoom, "test-model", "Write", "tool=Write {}", &dir);
-        assert_eq!(v.risk, safety_prescreen::Risk::Unknown);
-        assert!(v.fallback);
-        let recs = decisions::load(&dir, tools::MemoryScope::Global);
-        assert_eq!(recs.len(), 1);
-        assert_eq!(recs[0].verdict, "unknown");
-        assert!(recs[0].fallback);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    // ── S1 第五切片：能力路由的接线行为证据（2026-10-24）──────────────────────
-    //
-    // 本切片**无消费者** ⇒ 证据只有两条：账本一行、提问原文不落盘；输入按 `ROUTE_INPUT_CHARS` 截断。
-
-    struct FixedRoute(capability_route::Route);
-    impl capability_route::Router for FixedRoute {
-        fn route(&self, _i: &str) -> Result<capability_route::Route, String> {
-            Ok(self.0)
-        }
-    }
-
-    /// 账本：恰好一行、`kind=capability-route`、带档位，**提问原文不落盘**。
-    #[test]
-    fn run_capability_route_writes_one_ledger_line_without_plaintext() {
-        let dir = tmp_dir("route");
-        let out = run_capability_route(
-            &FixedRoute(capability_route::Route::Delegate),
-            "test-model",
-            "通读整个仓库，找出所有直接调用 reqwest 的地方",
-            tools::MemoryScope::Global,
-            7,
-            &dir,
-        );
-        assert_eq!(out.route, capability_route::Route::Delegate);
-        let recs = decisions::load(&dir, tools::MemoryScope::Global);
-        assert_eq!(recs.len(), 1);
-        assert_eq!(recs[0].kind, "capability-route");
-        assert_eq!(recs[0].verdict, "delegate");
-        assert_eq!(recs[0].turn, 7);
-        let blob =
-            std::fs::read_to_string(decisions::path_for(&dir, tools::MemoryScope::Global)).unwrap();
-        assert!(!blob.contains("reqwest"), "提问原文不得落账本：{blob}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 超长提问按 `ROUTE_INPUT_CHARS` 截断后再算哈希（口径与本地模型看到的输入一致）。
-    #[test]
-    fn run_capability_route_truncates_the_input() {
-        let dir = tmp_dir("route-long");
-        let long = "长".repeat(ROUTE_INPUT_CHARS + 200);
-        let _ = run_capability_route(
-            &FixedRoute(capability_route::Route::Work),
-            "test-model",
-            &long,
-            tools::MemoryScope::Global,
-            1,
-            &dir,
-        );
-        let recs = decisions::load(&dir, tools::MemoryScope::Global);
-        assert_eq!(recs.len(), 1);
-        let expected = log::truncate_chars(long.trim(), ROUTE_INPUT_CHARS);
-        assert_eq!(recs[0].input_hash, format!("{:016x}", log::hash64(&expected)));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    // ── C 臂：决策驱动瘦身的纯函数证据（2026-10-24）────────────────────────
-    //
-    // 只测 `apply_curation`（纯函数、不碰网络）；`curate_elision_plan` 的开关 / 端点判断
-    // 由 `curation::enabled()` 与 `LocalHttpConfig::from_env()` 共同决定，默认关 ⇒ 原样返回。
-
-    fn plan_with(picked: Vec<(usize, usize, usize)>, delta: usize) -> ElidePlan {
-        let sigma = picked.iter().map(|(_, _, n)| *n).sum();
-        ElidePlan {
-            sigma,
-            delta,
-            net: sigma as i128 * ELIDE_PAYBACK_REQUESTS as i128
-                - delta as i128 * CACHE_HIT_DISCOUNT as i128,
-            picked,
-        }
-    }
-
-    /// 构造一条 `tool_result` 消息（护栏只看 `content` 字符串）。
-    fn tool_result_msg(text: &str) -> Value {
-        json!({"role": "user", "content": [{"type": "tool_result", "content": text}]})
-    }
-
-    /// 护栏：命中具名事实的候选被移出名单，`sigma` 按实际重算。
-    #[test]
-    fn guard_removes_named_fact_item_and_recomputes_sigma() {
-        let h = vec![
-            tool_result_msg("code word: ORBITAL-FERRET-9"),
-            tool_result_msg(&"x".repeat(50_000)),
-        ];
-        let plan = plan_with(vec![(0, 0, 2_000), (1, 0, 50_000)], 30);
-        let out = guard_elision_plan(plan, &h);
-        assert_eq!(out.picked, vec![(1, 0, 50_000)]);
-        assert_eq!(out.sigma, 50_000);
-        assert!(out.net > 0);
-    }
-
-    /// 护栏把「省下的体积」削到净亏 ⇒ 一条都不瘦（与 C 臂同一条成本判据）。
-    #[test]
-    fn guard_clears_the_plan_when_net_turns_negative() {
-        let h = vec![
-            tool_result_msg("PROJECT_RULE_ALPHA: Indentation must be 4 spaces"),
-            tool_result_msg(&"y".repeat(1_000)),
-        ];
-        let plan = plan_with(vec![(0, 0, 5_000), (1, 0, 1_000)], 10_000);
-        let out = guard_elision_plan(plan, &h);
-        assert!(out.net <= 0, "夹具必须让 net 变负：{}", out.net);
-        assert!(out.picked.is_empty());
-    }
-
-    /// 没有命中 ⇒ 逐字段原样（护栏不得改变任何东西）。
-    #[test]
-    fn guard_is_identity_when_nothing_is_protected() {
-        let h = vec![tool_result_msg(&"z".repeat(50_000))];
-        let plan = plan_with(vec![(0, 0, 50_000)], 100);
-        assert_eq!(guard_elision_plan(plan.clone(), &h), plan);
-    }
-
-    /// 构造一条 `tool_use` 消息（护栏靠它拿候选的文件路径）。
-    fn tool_use_msg(id: &str, file_path: &str) -> Value {
-        json!({"role": "assistant", "content": [
-            {"type": "tool_use", "id": id, "name": "Read", "input": {"file_path": file_path}}
-        ]})
-    }
-
-    /// 构造一条带 `tool_use_id` 的 `tool_result` 消息。
-    fn tool_result_for(id: &str, text: &str) -> Value {
-        json!({"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": id, "content": text}
-        ]})
-    }
-
-    /// 最近一轮提到过的文件 ⇒ 不瘦身；只提到别的文件 ⇒ 照旧。
-    #[test]
-    fn guard_protects_files_referenced_in_the_recent_tail() {
-        let mut h = vec![
-            tool_use_msg("t1", "notes/a.md"),
-            tool_result_for("t1", &"x".repeat(50_000)),
-            tool_use_msg("t2", "notes/c.md"),
-            tool_result_for("t2", &"y".repeat(30_000)),
-        ];
-        for i in 0..COMPACT_KEEP_TAIL {
-            h.push(json!({"role": "user", "content": [{"type": "text", "text": format!("继续看 notes/a.md 第 {i} 段")}]}));
-        }
-        let plan = plan_with(vec![(1, 0, 50_000), (3, 0, 30_000)], 100);
-        let out = guard_elision_plan(plan, &h);
-        assert_eq!(out.picked, vec![(3, 0, 30_000)], "被引用的 a.md 应保留");
-    }
-
-    /// 最近一轮只提到别的文件 ⇒ 逐字段原样。
-    #[test]
-    fn guard_does_not_protect_unrelated_files() {
-        let mut h = vec![
-            tool_use_msg("t1", "notes/a.md"),
-            tool_result_for("t1", &"x".repeat(50_000)),
-        ];
-        for i in 0..COMPACT_KEEP_TAIL {
-            h.push(json!({"role": "user", "content": [{"type": "text", "text": format!("继续看 notes/b.md 第 {i} 段")}]}));
-        }
-        let plan = plan_with(vec![(1, 0, 50_000)], 100);
-        assert_eq!(guard_elision_plan(plan.clone(), &h), plan);
-    }
-
-    /// fail-open ⇒ **逐字段原样**（体积驱动说了算，C 臂不得改任何东西）。
-    #[test]
-    fn apply_curation_fail_open_is_identity() {
-        let plan = plan_with(vec![(1, 0, 100), (2, 0, 50)], 30);
-        let out = apply_curation(plan.clone(), &curation::Curation::busy_skip(), 2);
-        assert_eq!(out, plan, "fail-open 必须与输入完全一致");
-    }
-
-    /// 模型说前 2 条里只有 1 可丢 ⇒ 名单保留 [1] + **未送判的尾部原样**。
-    #[test]
-    fn apply_curation_keeps_only_approved_and_preserves_unjudged_tail() {
-        let plan = plan_with(vec![(1, 0, 100), (2, 0, 50), (3, 0, 10)], 30);
-        let cur = curation::Curation { drop: vec![1], fallback: false, reason: "ok" };
-        let out = apply_curation(plan, &cur, 2);
-        assert_eq!(out.picked, vec![(1, 0, 100), (3, 0, 10)], "第 2 条被模型保留、第 3 条未送判照旧");
-    }
-
-    /// 名单变短后 `sigma` / `net` 必须按**实际**重算（日志口径不飘）。
-    #[test]
-    fn apply_curation_recomputes_sigma_and_net() {
-        let plan = plan_with(vec![(1, 0, 100), (2, 0, 50)], 30);
-        let cur = curation::Curation { drop: vec![1], fallback: false, reason: "ok" };
-        let out = apply_curation(plan.clone(), &cur, 2);
-        assert_eq!(out.sigma, 100, "只剩第 1 条 ⇒ sigma 重算为 100");
-        assert_eq!(
-            out.net,
-            100 * ELIDE_PAYBACK_REQUESTS as i128 - plan.delta as i128 * CACHE_HIT_DISCOUNT as i128
-        );
-    }
-
-    /// 模型说「一条都不能丢」⇒ 名单清空（调用点据此跳过瘦身，一个字都不动）。
-    #[test]
-    fn apply_curation_keep_all_empties_the_plan() {
-        let plan = plan_with(vec![(1, 0, 100)], 30);
-        let cur = curation::Curation { drop: vec![], fallback: false, reason: "keep-all" };
-        let out = apply_curation(plan, &cur, 1);
-        assert!(out.picked.is_empty());
-    }
-
-    /// **过滤后必须重跑成本判据**：省下的体积变小、`net <= 0` ⇒ 一条都不瘦
-    /// （否则会「省小废大」地压，日志里 net 为负却照样动手）。
-    #[test]
-    fn apply_curation_skips_when_net_turns_negative() {
-        // 原本 1000 字可省、delta=30 ⇒ 明显划算；模型只允许丢 1 字的小块 ⇒ net 变负。
-        let plan = plan_with(vec![(1, 0, 1000), (2, 0, 1)], 30);
-        let cur = curation::Curation { drop: vec![2], fallback: false, reason: "ok" };
-        let out = apply_curation(plan, &cur, 2);
-        assert!(out.net <= 0, "夹具必须让 net 变负：{}", out.net);
-        assert!(out.picked.is_empty(), "省小废大 ⇒ 不瘦身");
-    }
-
-    /// ⑥ K 边界：K=1 退化为每轮；K ≥ N 只在首轮判一次。
-    #[test]
-    fn amortize_k_boundaries() {
-        assert!((1..=23).all(|t| prescreen_due(t, 1)), "K=1 ⇒ 每轮都触发");
-        let due: Vec<u64> = (1..=23).filter(|t| prescreen_due(*t, 100)).collect();
-        assert_eq!(due, vec![1], "K≥N ⇒ 只判首轮");
-        let d1 = tmp_dir("k1");
-        let (_, c1) = simulate(&FixedRun, 1, 5, &d1);
-        assert_eq!(c1, 5, "K=1 ⇒ 5 轮判 5 次");
-        let d2 = tmp_dir("kbig");
-        let (_, c2) = simulate(&FixedRun, 100, 23, &d2);
-        assert_eq!(c2, 1, "K≥N ⇒ 只有 1 条账本");
-        let _ = std::fs::remove_dir_all(&d1);
-        let _ = std::fs::remove_dir_all(&d2);
-    }
-
-    /// ⑦ 默认关等同不接线：未设开关 / 未配端点 ⇒ `prescreen` 返回 `None`、照旧派。
-    #[test]
-    fn prescreen_transparent_when_disabled() {
-        if decide::enabled() || decide::LocalHttpConfig::from_env().is_some() {
-            eprintln!("环境已设 LUNAC_LOCAL_DECIDE / LUNAC_LOCAL_MODEL_URL ⇒ 跳过本断言");
-            return;
-        }
-        let v = prescreen("随便一句", "prescreen-review", tools::MemoryScope::Global, 1);
-        assert!(v.is_none(), "默认关 / 未配端点时整层不介入");
-        assert!(allow_review_spawn(v), "None ⇒ 照旧派（与不接线逐字节一致）");
-    }
-
-    /// ⑧ 预热**不在预筛路径上**：N 次预筛 ⇒ 计数桩恰好被问 N 次（没有额外的预热请求混进来）。
-    /// 「恰好预热一次」由 `spawn_local_decide_warmup` 的**唯一启动调用点** + `decide.rs` 的
-    /// `warmup_asks_the_backend_exactly_once` 共同保证。
-    #[test]
-    fn prescreen_path_never_triggers_a_warmup_request() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
-        struct Counting(Arc<AtomicUsize>);
-        impl decide::Decider for Counting {
-            fn decide(&self, _i: &str) -> Result<decide::Decision, String> {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                Ok(decide::Decision::run("counted"))
-            }
-        }
-        let n = Arc::new(AtomicUsize::new(0));
-        let dir = tmp_dir("nowarm");
-        let (spawns, _) = simulate(&Counting(n.clone()), 1, 7, &dir); // K=1 ⇒ 7 轮判 7 次
-        assert_eq!(n.load(Ordering::SeqCst), 7, "预筛恰好问 7 次，无预热请求混入");
-        assert_eq!(spawns, 7);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     // ── S1 第二切片：记忆候选抽取的接线行为证据（2026-10-15）────────────────
     //
@@ -14112,7 +13908,7 @@ mod tests {
     #[test]
     fn memory_extraction_transparent_when_disabled() {
         if decide::enabled() || decide::LocalHttpConfig::from_env().is_some() {
-            eprintln!("环境已设 LUNAC_LOCAL_DECIDE / LUNAC_LOCAL_MODEL_URL ⇒ 跳过本断言");
+            elog!("环境已设 LUNAC_LOCAL_DECIDE / LUNAC_LOCAL_MODEL_URL ⇒ 跳过本断言");
             return;
         }
         let dir = tmp_dir("cand-off");
@@ -14130,7 +13926,7 @@ mod tests {
     #[ignore = "需要本地 llama-server：设 LUNAC_LOCAL_MODEL_URL 后跑 cargo test -- --ignored"]
     fn memory_extraction_end_to_end_writes_a_candidate_line() {
         let Some(cfg) = decide::LocalHttpConfig::from_env() else {
-            eprintln!("跳过：未设 LUNAC_LOCAL_MODEL_URL");
+            elog!("跳过：未设 LUNAC_LOCAL_MODEL_URL");
             return;
         };
         let model = cfg.model.clone();
@@ -14146,39 +13942,8 @@ mod tests {
             &dir,
         );
         let line = std::fs::read_to_string(decisions::path_for(&dir, tools::MemoryScope::Global)).unwrap();
-        eprintln!("真机候选条数 = {}", out.facts.len());
-        eprintln!("账本样例 = {}", line.trim());
-        assert!(!line.trim().is_empty(), "必须写出账本样例行");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// **端到端**（要外部环境，默认 `#[ignore]`）：起真的 `llama-server`、设 `LUNAC_LOCAL_MODEL_URL`
-    /// 后跑 `cargo test -- --ignored --nocapture`。真的走一次「本地只读预筛 + 记账」，打印账本样例行。
-    /// **未设环境变量时直接跳过**（只打印一行），不会把常规测试搞红。
-    #[test]
-    #[ignore = "需要本地 llama-server：设 LUNAC_LOCAL_MODEL_URL 后跑 cargo test -- --ignored"]
-    fn prescreen_end_to_end_writes_a_ledger_line() {
-        let Some(cfg) = decide::LocalHttpConfig::from_env() else {
-            eprintln!("跳过：未设 LUNAC_LOCAL_MODEL_URL");
-            return;
-        };
-        let model = cfg.model.clone();
-        let d = decide::LocalHttp::new(cfg);
-        let dir = std::env::temp_dir().join(format!("lunac-pre-e2e-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let action = run_prescreen(
-            &d,
-            &model,
-            "帮我看下 src/main.rs 这个解析报错",
-            "prescreen-review",
-            tools::MemoryScope::Global,
-            1,
-            &dir,
-        );
-        let line =
-            std::fs::read_to_string(decisions::path_for(&dir, tools::MemoryScope::Global)).unwrap();
-        eprintln!("真机判定 = {action:?}");
-        eprintln!("账本样例 = {}", line.trim());
+        elog!("真机候选条数 = {}", out.facts.len());
+        elog!("账本样例 = {}", line.trim());
         assert!(!line.trim().is_empty(), "必须写出账本样例行");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -14483,6 +14248,7 @@ mod tests {
             locked: false,
             deny_read_dirs: Vec::new(),
             worktree: Arc::new(Mutex::new(None)),
+            workspace: Arc::new(Mutex::new(None)),
             plan_phase: Arc::new(AtomicBool::new(false)),
             tool_output: None,
             shell_control: None,
@@ -14567,7 +14333,7 @@ mod tests {
 
         // §45：成长笔记**不得进 system 固定前缀**（否则每长一条就整段 miss）
         let env = env_block(std::path::Path::new("C:/work"));
-        let system = build_system_prompt("", &env, "");
+        let system = build_system_prompt(harness::ToolProfile::DesktopFull, "", &env, "");
         assert!(!system.contains("Growth notes"), "成长笔记不得进 system 固定前缀");
     }
 
@@ -14583,61 +14349,6 @@ mod tests {
         assert_eq!(merge_input_usage((0, 0, 0), (31, 5, 2)), (31, 5, 2));
         // 两边都空 ⇒ 保持全 0（旧 agent / 不报用量的端点）
         assert_eq!(merge_input_usage((0, 0, 0), (0, 0, 0)), (0, 0, 0));
-    }
-
-    /// A17：结果卡上的安全告警载荷 —— 判据与审批卡**同源**（`written_payload` + `analyze`）。
-    /// 边界：`Write` 取 `content`、`Edit` 取 `new_string`（**不取 `old_string`**：
-    /// 那是要被删掉的内容，扫它会把「正在清理凭据」标成可疑）、`NotebookEdit` 取
-    /// `new_source`（delete 档没有该字段 ⇒ 不扫）、非写入类工具一律空、
-    /// 干净内容也是空（前端据此决定「有没有这个键」）。
-    #[test]
-    fn security_warnings_only_cover_written_payloads() {
-        // 夹具拆段拼接：拼接后仍是一段 PEM 私钥头（判据照样命中），源码里则不成形。
-        let secret = concat!("-----BEGIN RSA ", "PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n");
-        let hits = |v: Value| v.as_array().cloned().unwrap_or_default();
-
-        assert_eq!(
-            hits(security_warnings(
-                "Write",
-                &json!({ "file_path": "a.env", "content": secret })
-            ))
-            .len(),
-            1,
-            "Write 扫 content"
-        );
-        assert_eq!(
-            hits(security_warnings(
-                "Edit",
-                &json!({ "old_string": secret, "new_string": "safe" })
-            ))
-            .len(),
-            0,
-            "删掉凭据的那次 Edit 不该被标成可疑"
-        );
-        assert_eq!(
-            hits(security_warnings("Edit", &json!({ "new_string": secret }))).len(),
-            1,
-            "Edit 扫 new_string"
-        );
-        assert_eq!(
-            hits(security_warnings(
-                "NotebookEdit",
-                &json!({ "notebook_path": "n.ipynb", "new_source": secret })
-            ))
-            .len(),
-            1,
-            "NotebookEdit 扫 new_source"
-        );
-        assert!(
-            hits(security_warnings(
-                "NotebookEdit",
-                &json!({ "notebook_path": "n.ipynb", "edit_mode": "delete" })
-            ))
-            .is_empty(),
-            "delete 档没有 new_source ⇒ 不扫"
-        );
-        assert!(hits(security_warnings("Cmd", &json!({ "command": "echo hi" }))).is_empty());
-        assert!(hits(security_warnings("Write", &json!({ "content": "fn main() {}" }))).is_empty());
     }
 
     /// `CronCreate`（2026-10-17 阶段 1）：**hook 的 allow 不能替用户跳过审批卡**。
@@ -14802,7 +14513,7 @@ mod tests {
     #[test]
     fn system_prompt_is_stable_and_carries_persona() {
         let env = env_block(std::path::Path::new("C:/work"));
-        let build = || build_system_prompt("", &env, "");
+        let build = || build_system_prompt(harness::ToolProfile::DesktopFull, "", &env, "");
         let a = build();
         assert_eq!(a, build(), "同一 cwd 下系统提示词必须逐字节相同（否则前缀缓存每轮作废）");
         assert!(a.contains("## Personality (fixed — always apply)"), "人格块丢了");
@@ -14814,8 +14525,91 @@ mod tests {
             a.contains("answer in the language the user wrote in"),
             "「回复语言跟随用户提问语言」这条丢了"
         );
+        assert!(
+            a.contains("use `ComputerUse`"),
+            "交互式网页必须引导使用 ComputerUse"
+        );
+        assert!(
+            a.contains("call `Preview`"),
+            "产出物必须引导用 Preview 送到预览窗"
+        );
+        assert!(
+            a.contains("Artifacts stay out of the chat"),
+            "「产出物不进对话流」这条丢了"
+        );
+        assert!(
+            a.contains("call `SetWorkspace`"),
+            "工作区不对时必须引导用 SetWorkspace 走审批"
+        );
+        assert!(
+            !a.contains("your FIRST tool call must be SetWorkspace"),
+            "CMD-064：不得再强制「第一个工具调用必须是 SetWorkspace」（顺带提一句路径的回合会被劫持）"
+        );
+        assert!(
+            a.contains("is **not** a request to switch"),
+            "只提到绝对路径的回合必须明确不触发切换"
+        );
         assert!(!a.contains('{'), "残留了未被 format! 替换的占位符");
         assert!(!a.contains(USER_PERSONA_HEADER), "没配用户人格时不该多出这一段");
+    }
+
+    /// CMD-085：`CodingCore` 的系统提示词必须 < 10,000 字符，且不得包含桌面专用工具说明；
+    /// `DesktopFull` 必须逐字节保留原来的桌面提示词（0 回归）。
+    #[test]
+    fn coding_core_prompt_is_slim_and_desktop_full_is_unchanged() {
+        let env = env_block(std::path::Path::new("C:/work"));
+        let core = build_system_prompt(harness::ToolProfile::CodingCore, "", &env, "");
+        let chars = core.chars().count();
+        assert!(
+            chars < 10_000,
+            "CodingCore 系统提示词必须 < 10,000 字符，实得 {chars}"
+        );
+        for banned in [
+            "PetControl",
+            "ImageMeasure",
+            "ComputerUse",
+            "SendUserFile",
+            "Preview",
+            "WebBrowser",
+            "CronCreate",
+            "TaskEnqueue",
+            "PushNotification",
+            "Screenshot",
+        ] {
+            assert!(
+                !core.contains(banned),
+                "CodingCore 不得含桌面专用工具说明：{banned}"
+            );
+        }
+        // 核心编码纪律必须真的在（不能靠删光达成「短」）。
+        for needle in [
+            "ApplyPatch",
+            "Agent",
+            "Read / Grep / Glob",
+            "Cmd / PowerShell",
+            "| more",
+            "cargo test",
+        ] {
+            assert!(
+                core.contains(needle),
+                "CodingCore 缺核心编码规则：{needle}"
+            );
+        }
+        let desktop = build_system_prompt(harness::ToolProfile::DesktopFull, "", &env, "");
+        assert_eq!(
+            desktop,
+            format!("{SYSTEM_PROMPT}\n\n{PERSONA_AND_STYLE}{env}"),
+            "DesktopFull 必须逐字节保留原来的桌面提示词"
+        );
+        assert!(
+            desktop.contains("ComputerUse") && desktop.contains("Preview"),
+            "DesktopFull 必须保留桌面专用引导"
+        );
+        assert!(
+            chars < desktop.chars().count(),
+            "CodingCore 必须明显短于 DesktopFull（{chars} vs {}）",
+            desktop.chars().count()
+        );
     }
 
     /// 「阶段小结」是 L6 输出纪律的**唯一例外**，且必须写明**只对多轮工具任务生效**（2026-10-08）。
@@ -14831,8 +14625,12 @@ mod tests {
             "「阶段小结」这条丢了 —— 每段思考后的小输出就没人要求了"
         );
         assert!(
-            PERSONA_AND_STYLE.contains("more than one tool round"),
-            "「阶段小结」的范围没说清（多轮工具任务），模型可能给单步问答也加"
+            PERSONA_AND_STYLE.contains("a **new** conclusion"),
+            "「阶段小结」必须只写新结论（否则每轮重复同一句，用户看到回环）"
+        );
+        assert!(
+            PERSONA_AND_STYLE.contains("read-only rounds without editing a file"),
+            "「只读探索要收束」这条丢了"
         );
         assert!(
             PERSONA_AND_STYLE.contains("A single-step answer emits none of this"),
@@ -14911,7 +14709,7 @@ mod tests {
             "report candidate causes only",
             "check the process and file lock",
             "never rescan the same tree every round",
-            "temp\\transStorage",
+            "scratch\\<task>",
         ] {
             assert!(
                 PERSONA_AND_STYLE.contains(needle),
@@ -14932,7 +14730,7 @@ mod tests {
     #[test]
     fn memory_lives_in_the_context_block_not_the_system_prompt() {
         let env = env_block(std::path::Path::new("C:/work"));
-        let system = build_system_prompt("", &env, "");
+        let system = build_system_prompt(harness::ToolProfile::DesktopFull, "", &env, "");
         assert!(
             !system.contains(CONTEXT_BLOCK_HEADER),
             "上下文块表头不该出现在 system 里"
@@ -14967,7 +14765,7 @@ mod tests {
     fn user_persona_reaches_only_the_main_prompt() {
         let env = env_block(std::path::Path::new("C:/work"));
         let persona = "Always answer in 中文。我是团队里的测试同学。\n- 短句优先\n- 保留 {like this} 字面量";
-        let main = build_system_prompt(persona, &env, "SKILLS");
+        let main = build_system_prompt(harness::ToolProfile::DesktopFull, persona, &env, "SKILLS");
         assert!(main.contains(USER_PERSONA_HEADER), "用户人格段的表头丢了");
         assert!(main.contains(persona), "用户人格正文必须逐字进提示词");
         assert!(
@@ -14994,10 +14792,10 @@ mod tests {
         assert_eq!(persona_block(""), "");
         assert_eq!(persona_block("   \n\t  "), "");
         let env = env_block(std::path::Path::new("C:/work"));
-        let with_blank = build_system_prompt("  \n ", &env, "");
+        let with_blank = build_system_prompt(harness::ToolProfile::DesktopFull, "  \n ", &env, "");
         assert_eq!(
             with_blank,
-            build_system_prompt("", &env, ""),
+            build_system_prompt(harness::ToolProfile::DesktopFull, "", &env, ""),
             "全空白的人格必须与「没配」逐字节等价"
         );
         // 两端空白去掉后再注入（避免用户在面板里多敲的空行变成固定前缀里的噪声）
@@ -15017,7 +14815,7 @@ mod tests {
         // 与 env_block 拼在一起后，三份提示词都取同一份字符串 ⇒ 都拿得到
         let env = format!("{}{}", env_block(std::path::Path::new("C:/work")), block);
         for p in [
-            build_system_prompt("", &env, ""),
+            build_system_prompt(harness::ToolProfile::DesktopFull, "", &env, ""),
             build_subagent_system(&env, ""),
             build_review_system(&env, ""),
         ] {
@@ -15123,7 +14921,7 @@ mod tests {
         let calls = vec![read_call(&sub.join("a.txt"))];
         let run_inputs = vec![calls[0].2.clone()];
         let denieds = vec![None];
-        let mut results = vec![tool_result_block("t1", "ORIGINAL".into(), false)];
+        let mut results = vec![tool_result_block("Read", "t1", "ORIGINAL".into(), false)];
 
         inject_subdir_memory(&root, &[], &calls, &run_inputs, &denieds, &mut results);
 
@@ -15158,13 +14956,13 @@ mod tests {
         let denieds = vec![None];
 
         // 第一次：注入，并把这条带来源行的结果当作「已留在 history 里」。
-        let mut first = vec![tool_result_block("t1", "ORIGINAL".into(), false)];
+        let mut first = vec![tool_result_block("Read", "t1", "ORIGINAL".into(), false)];
         inject_subdir_memory(&root, &[], &calls, &run_inputs, &denieds, &mut first);
         assert!(first[0]["content"].as_str().unwrap().contains("SUB-RULE"));
         let history = vec![json!({ "role": "user", "content": [ first[0].clone() ] })];
 
         // 第二次（同会话）：history 已含该目录来源行 ⇒ 不再注入。
-        let mut again = vec![tool_result_block("t2", "ORIGINAL2".into(), false)];
+        let mut again = vec![tool_result_block("Read", "t2", "ORIGINAL2".into(), false)];
         inject_subdir_memory(&root, &history, &calls, &run_inputs, &denieds, &mut again);
         assert!(
             !again[0]["content"].as_str().unwrap().contains("SUB-RULE"),
@@ -15175,7 +14973,7 @@ mod tests {
         let rolled_back = vec![json!({ "role": "user", "content": [
             { "type": "text", "text": "hi" }
         ] })];
-        let mut restored = vec![tool_result_block("t3", "ORIGINAL3".into(), false)];
+        let mut restored = vec![tool_result_block("Read", "t3", "ORIGINAL3".into(), false)];
         inject_subdir_memory(&root, &rolled_back, &calls, &run_inputs, &denieds, &mut restored);
         assert!(
             restored[0]["content"].as_str().unwrap().contains("SUB-RULE"),
@@ -15209,7 +15007,7 @@ mod tests {
             .collect();
         assert_eq!(subdir_memory_count(&history), MAX_SUBDIR_MEMORY_DIRS);
 
-        let mut results = vec![tool_result_block("t1", "ORIGINAL".into(), false)];
+        let mut results = vec![tool_result_block("Read", "t1", "ORIGINAL".into(), false)];
         inject_subdir_memory(&root, &history, &calls, &run_inputs, &denieds, &mut results);
         assert_eq!(
             results[0]["content"].as_str().unwrap(),
@@ -15253,7 +15051,7 @@ mod tests {
             let calls = vec![read_call(&file)];
             let run_inputs = vec![calls[0].2.clone()];
             let denieds = vec![None];
-            let mut results = vec![tool_result_block("t1", "ORIGINAL".into(), false)];
+            let mut results = vec![tool_result_block("Read", "t1", "ORIGINAL".into(), false)];
             inject_subdir_memory(&root, &[], &calls, &run_inputs, &denieds, &mut results);
             assert_eq!(results[0]["content"].as_str().unwrap(), "ORIGINAL", "{label} 不应注入");
             assert!(
@@ -15279,7 +15077,7 @@ mod tests {
         let calls = vec![read_call(&sub.join("a.txt"))];
         let run_inputs = vec![calls[0].2.clone()];
         let denieds = vec![None];
-        let mut results = vec![tool_result_block("t1", "ORIGINAL".into(), false)];
+        let mut results = vec![tool_result_block("Read", "t1", "ORIGINAL".into(), false)];
 
         inject_subdir_memory(&root, &[], &calls, &run_inputs, &denieds, &mut results);
         // 复刻 run_query 的后台回流落点（拼进最后一条 tool_result 的文本内部）。
@@ -15347,6 +15145,10 @@ mod tests {
                 "{wt_tool} 改的是主循环的有效工作目录（跨线程共享），子代理改它会把主代理的解析带走"
             );
         }
+        assert!(
+            !names.contains(&"SetWorkspace".to_string()),
+            "SetWorkspace 改的是主循环的会话级工作区（`Ctx::workspace` 跨线程共享），子代理不能改"
+        );
         for fe_tool in ["SendUserFile", "PushNotification"] {
             assert!(
                 !names.contains(&fe_tool.to_string()),
@@ -15390,6 +15192,7 @@ mod tests {
                         | "PetControl"
                         | "EnterWorktree"
                         | "ExitWorktree"
+                        | "SetWorkspace"
                         | "SendUserFile"
                         | "PushNotification"
                         | "CronList"
@@ -15441,6 +15244,64 @@ mod tests {
         let research = names(super::subagent_role::Role::Research);
         assert!(research.contains(&"WebSearch".into()));
         assert!(!research.contains(&"Write".into()) && !research.contains(&"Cmd".into()));
+    }
+
+    /// 专职白名单只做交集（CMD-051R）：安全不变量**直接**打真实函数。
+    ///
+    /// 这是「只读角色不能被升权」的第一道断言：模型同时写 `role: explore` 和
+    /// `allowed_tools: [Read, Write, Cmd, Agent]`，结果必须只剩 `Read`。
+    #[test]
+    fn narrow_specialist_tools_never_elevates_a_readonly_role() {
+        let defs = subagent_role_defs(
+            &tools::defs(&[]),
+            super::subagent_role::Role::Explore,
+        );
+        let names = |v: &[Value]| -> Vec<String> {
+            v.iter()
+                .filter_map(|d| d.get("name").and_then(Value::as_str).map(String::from))
+                .collect()
+        };
+        assert!(
+            names(&defs).contains(&"Read".to_string()),
+            "前置条件：explore 的工具池里本来就有 Read"
+        );
+
+        let want = ["Read", "Write", "Cmd", "Agent"].map(str::to_string);
+        let narrowed = narrow_specialist_tools(defs, &want);
+        assert_eq!(
+            names(&narrowed),
+            vec!["Read".to_string()],
+            "只读角色 + 写类白名单 ⇒ 只剩 Read（绝不升权）"
+        );
+
+        // 空名单 = 不裁（保持角色的工具池，不是清空）。
+        let untouched = narrow_specialist_tools(tools::defs(&[]), &[]);
+        assert_eq!(
+            names(&untouched).len(),
+            tools::defs(&[]).len(),
+            "空白名单不裁工具"
+        );
+    }
+
+    /// 专属提示词只能追加（CMD-051R）：**永远在 base 之后**，空提示词原样返回。
+    #[test]
+    fn append_specialist_directive_appends_after_base() {
+        let base = "BASE RULES: never write outside the workspace".to_string();
+        let out = append_specialist_directive(base.clone(), "只审计迁移，按风险排序");
+        assert!(
+            out.starts_with(&base),
+            "基础安全规则必须原样留在最前面（不得被覆盖）"
+        );
+        let base_at = out.find(&base).expect("base 必须还在");
+        let head_at = out
+            .find("## Specialized Directive")
+            .expect("专属指令必须有小节标题");
+        assert!(head_at > base_at, "专属指令必须落在 base 之后");
+        assert!(out.contains("只审计迁移，按风险排序"), "正文要带上");
+
+        // 空 / 纯空白提示词 ⇒ 逐字节返回 base。
+        assert_eq!(append_specialist_directive(base.clone(), ""), base);
+        assert_eq!(append_specialist_directive(base.clone(), "  \n\t "), base);
     }
 
     /// 计划相位的状态机（A7）：只有两件工具能翻转它，且**出口只认批准**。
@@ -15694,7 +15555,7 @@ mod tests {
             memory_block_text_mode(MemoryMode::Index, true, &index_body, MemoryScope::Global);
         let full_chars = full_block.chars().count();
         let index_chars = index_block.chars().count();
-        eprintln!(
+        elog!(
             "A/B 注入体积（合成语料）：full={full_chars} 字，index={index_chars} 字（目录 {} 字）",
             index_body.chars().count()
         );
@@ -15957,625 +15818,163 @@ mod tests {
         );
     }
 
-    /// 造一段历史：`tool_chars` 大小的 tool_result 躺在**瘦身范围**里，其后是
-    /// `COMPACT_KEEP_TAIL` 条 `tail_chars` 大小的文本消息（都在保留尾部里）。
-    ///
-    /// 尾部大小是构造「净亏」局面的旋钮：尾部**不是候选**（不在瘦身范围），瘦身也不动它，
-    /// 所以它只进 Δ —— `tail_chars × COMPACT_KEEP_TAIL > tool_chars` 就是「省小废大」。
-    /// 2026-10-01 起这段历史**必须带工具名**：工具分级瘦身靠 `tool_use_id` 反查
-    /// `tool_use.name`，而配不出名字的结果一律不瘦（`elidable_tool(None) == false`）。
-    /// 这不是测试的权宜之计 —— 真实历史里端点**硬校验** `tool_use`/`tool_result` 的配对，
-    /// 所以造数据必须照真实形态来。副作用：tool_result 的下标从 1 变成 **2**。
-    fn history_for_elide(tool_chars: usize, tail_chars: usize) -> (Vec<Value>, Value) {
-        history_for_elide_tool("Read", tool_chars, tail_chars)
-    }
 
-    /// 同上，但指定工具名 —— 用来钉「哪些工具的结果可瘦」这条纪律。
-    fn history_for_elide_tool(
-        tool_name: &str,
-        tool_chars: usize,
-        tail_chars: usize,
-    ) -> (Vec<Value>, Value) {
-        let big = json!("x".repeat(tool_chars));
-        let mut history = vec![
-            json!({"role":"user","content":[{"type":"text","text":"hi"}]}),
-            json!({"role":"assistant","content":[
-                {"type":"tool_use","id":"tu1","name":tool_name,"input":{"file_path":"x"}}
-            ]}),
-            json!({"role":"user","content":[
-                {"type":"tool_result","tool_use_id":"tu1","content":big.clone()}
-            ]}),
-        ];
-        for i in 0..COMPACT_KEEP_TAIL {
-            history.push(json!({"role":"user","content":[
-                {"type":"text","text":format!("t{i}:{}", "y".repeat(tail_chars))}
-            ]}));
+    /// 只读漂移判据（2026-12-01）：写文件即清零；6 轮只提示一次；**永不按轮数硬停**。
+    #[test]
+    fn no_edit_drift_hints_once_and_never_hard_stops() {
+        assert!(is_file_edit_tool("Write"));
+        assert!(is_file_edit_tool("Edit"));
+        assert!(is_file_edit_tool("NotebookEdit"));
+        assert!(is_file_edit_tool("ApplyPatch"));
+        assert!(!is_file_edit_tool("Read"));
+        assert!(!is_file_edit_tool("Grep"));
+        assert!(!is_file_edit_tool("TodoWrite"));
+
+        // 写文件立即清零（并允许下一次再次提示）。
+        assert_eq!(no_edit_progress(7, true, true), (0, false, NoEditAction::None));
+
+        // 前 5 轮什么都不做；第 6 轮提示一次。
+        for n in 0..NO_EDIT_HINT_ROUNDS - 1 {
+            let (streak, hint, action) = no_edit_progress(n, false, false);
+            assert_eq!(streak, n + 1);
+            assert!(!hint);
+            assert_eq!(action, NoEditAction::None);
         }
-        (history, big)
-    }
+        let (streak, hint, action) =
+            no_edit_progress(NO_EDIT_HINT_ROUNDS - 1, false, false);
+        assert_eq!(streak, NO_EDIT_HINT_ROUNDS);
+        assert!(hint);
+        assert_eq!(action, NoEditAction::Hint);
 
-    /// 成本模型（A15）：**省下的 < 废掉的** ⇒ 一个字都不许动。
-    ///
-    /// 旧闸门只看「可省体积 ÷ 上下文体积」，看不见**代价的位置** —— 这里刻意造出
-    /// 「总量很小、但被改的那条后面拖着一整段」（省 3000 / 废 2.4 万）：旧闸门会放行，
-    /// 新模型必须否决 —— 放行就是白废一段前缀缓存（A15 的起因）。
-    #[test]
-    fn elide_is_skipped_when_it_costs_more_than_it_saves() {
-        let (mut history, big) = history_for_elide(3_000, 3_000);
-        let out = compact_history(&mut history, Compact::Elide, 100_000);
-        assert_eq!(out.elided, 0, "省 3000 废 2.4 万 ⇒ 判为省小废大，不该动手");
-        assert_eq!(out.dropped, 0, "瘦身档永不丢弃整条消息");
-        assert_eq!(history[2]["content"][0]["content"], big, "历史必须逐字节原样保留");
-    }
-
-    /// 成本模型：**省下的 > 废掉的** ⇒ 动手。
-    #[test]
-    fn elide_proceeds_when_it_saves_more_than_it_costs() {
-        let (mut history, big) = history_for_elide(30_000, 1_000);
-        let out = compact_history(&mut history, Compact::Elide, 100_000);
-        assert_eq!(out.elided, 1);
-        assert_ne!(history[2]["content"][0]["content"], big);
-        let text = history[2]["content"][0]["content"].as_str().unwrap();
-        assert!(text.starts_with("[elided:"), "瘦身后要留下占位标记：{text}");
-    }
-
-    /// 成本模型只动**净收益最大**的那一段：靠前那条大块若「连累的后缀太长」就留着不动。
-    ///
-    /// 这正是 backlog 候选手段②「瘦身从靠近尾部开始」的自然结果 —— 枚举「最靠前被瘦身的块」
-    /// 取净收益最大的 k，不必另加规则。
-    #[test]
-    fn elide_picks_the_segment_with_the_best_net_gain() {
-        // 两条大结果都要**配出工具名**（2026-10-01 起的工具分级，见 history_for_elide 的注）
-        let mut history = vec![
-            json!({"role":"user","content":[{"type":"text","text":"hi"}]}),
-            json!({"role":"assistant","content":[
-                {"type":"tool_use","id":"a1","name":"Read","input":{"file_path":"a"}}
-            ]}),
-            json!({"role":"user","content":[
-                {"type":"tool_result","tool_use_id":"a1","content":"a".repeat(3_000)}
-            ]}),
-            // 中间夹一段**非候选**的大文本：动上面那条要连它一起作废 ⇒ 不划算
-            json!({"role":"assistant","content":[{"type":"text","text":"z".repeat(50_000)}]}),
-            json!({"role":"assistant","content":[
-                {"type":"tool_use","id":"b1","name":"Read","input":{"file_path":"b"}}
-            ]}),
-            json!({"role":"user","content":[
-                {"type":"tool_result","tool_use_id":"b1","content":"b".repeat(30_000)}
-            ]}),
-        ];
-        for i in 0..COMPACT_KEEP_TAIL {
-            history.push(json!({"role":"user","content":[{"type":"text","text":format!("t{i}")}]}));
+        // 提示过之后不再重复提示（非强提醒轮次）；无论多少轮都不存在硬停。
+        for n in [NO_EDIT_HINT_ROUNDS, 11, 12, 100] {
+            let (streak, hint, action) = no_edit_progress(n, true, false);
+            assert_eq!(streak, n + 1);
+            assert!(hint);
+            assert_eq!(action, NoEditAction::None, "轮数不能触发硬停");
         }
-        let out = compact_history(&mut history, Compact::Elide, 100_000);
-        assert_eq!(out.elided, 1, "只该动净收益更大的那一条（靠后那条）");
+    }
+
+    /// CMD-104（S-3）：第 10 轮强收敛提醒，之后每 6 轮（16/22/28…）再来一次；
+    /// 一写文件立即复位到 0。同样**没有硬停**。
+    #[test]
+    fn read_only_convergence_strong_hint_fires_at_10_then_every_6() {
+        // 第 6 轮仍是软提示（不是强提醒）。
         assert_eq!(
-            history[2]["content"][0]["content"].as_str().map(str::len),
-            Some(3_000),
-            "靠前那条要原样留着 —— 动它得连 5 万字一起作废"
+            no_edit_progress(NO_EDIT_HINT_ROUNDS - 1, false, false),
+            (NO_EDIT_HINT_ROUNDS, true, NoEditAction::Hint)
         );
-        assert!(
-            history[5]["content"][0]["content"].as_str().unwrap().starts_with("[elided:"),
-            "靠后那条（后缀短 ⇒ 净收益胜出）应当被瘦身"
-        );
-    }
-
-    /// `Drop` / `Force` 是防 400 的安全刚需 —— **不走成本模型**：净亏也照压。
-    #[test]
-    fn drop_and_force_ignore_the_cost_model() {
-        let (mut history, big) = history_for_elide(3_000, 3_000);
-        let out = compact_history(&mut history, Compact::Drop, 100_000);
-        assert_eq!(out.elided, 1, "Drop 是水位刚需，不许被成本模型拦下");
-        assert_eq!(out.dropped, 0, "砍得动 tool_result 时不必丢整条消息");
-        assert_ne!(history[2]["content"][0]["content"], big);
-
-        let (mut history, _) = history_for_elide(3_000, 3_000);
-        let out = compact_history(&mut history, Compact::Force, 100_000);
-        assert_eq!(out.elided, 1, "Force 是 400 兜底，不许被成本模型拦下");
-    }
-
-    /// 工具分级瘦身（2026-10-01）：**只瘦可重现的结果**。
-    ///
-    /// 三组数据刻意造得完全一样（同体积、同净亏局面），唯一的变量是**工具名** ——
-    /// 于是断言失败时能直接读出「是哪一类被判错了」。第三条是对照组：证明前两条
-    /// 不是「什么都没发生」（否则一个恒真的 bug 也能让这个用例通过）。
-    ///
-    /// 用 `ElideCold` 而不是 `Drop` 验证分级本身：冷档**永不丢整条消息**，
-    /// 于是「没瘦」只能归因于分级判据，不会与「整条被丢」混在一起
-    /// （后者的行为单独由 `drop_still_evicts_what_the_grade_refuses_to_slim` 钉住）。
-    #[test]
-    fn tool_grade_keeps_subagent_reports_but_slims_reproducible_results() {
-        // 子代理报告**不可重现**：子代理的中间过程不进主对话，报告是唯一产物
-        let (mut history, big) = history_for_elide_tool("Agent", 30_000, 1_000);
-        let out = compact_history(&mut history, Compact::ElideCold, 100_000);
-        assert_eq!(out.elided, 0, "压掉子代理报告 = 永久失忆，代价远高于省下的体积");
-        assert_eq!(out.dropped, 0, "冷档永不丢整条消息");
-        assert_eq!(history[2]["content"][0]["content"], big, "报告必须逐字节原样留着");
-
-        // MCP 工具同理（`mcp__*` 永远不在白名单里）
-        let (mut history, big) = history_for_elide_tool("mcp__github__search", 30_000, 1_000);
-        let out = compact_history(&mut history, Compact::ElideCold, 100_000);
-        assert_eq!(out.elided, 0, "MCP 结果同样不可重现");
-        assert_eq!(history[2]["content"][0]["content"], big);
-
-        // 同一局面换成 `Read` ⇒ 该瘦
-        let (mut history, big) = history_for_elide_tool("Read", 30_000, 1_000);
-        let out = compact_history(&mut history, Compact::ElideCold, 100_000);
-        assert_eq!(out.elided, 1, "Read 的结果重跑一次就能拿回来，该瘦");
-        assert_ne!(history[2]["content"][0]["content"], big);
-    }
-
-    /// 压缩的**顺序口径**（§待办 3-16 P1-6）：「先瘦可重取的 tool_result，再（只在瘦不下
-    /// 来时）丢整条消息」。`can_drop = (elided == 0)` 那一行就是这条口径的实现 ——
-    /// 这次瘦身成功 ⇒ 一条消息都不许丢，否则等于把刚省下来的又白丢一遍。
-    #[test]
-    fn drop_mode_elides_first_and_only_drops_when_nothing_was_elided() {
-        let (mut history, _big) = history_for_elide(30_000, 1_000);
-        let out = compact_history(&mut history, Compact::Drop, 100_000);
-        assert!(out.elided > 0, "Drop 档先瘦可重取的大块 tool_result");
-        assert_eq!(out.dropped, 0, "瘦下来了就不该再丢整条消息");
-        assert!(
-            history.iter().any(|m| {
-                m["content"][0]["content"]
-                    .as_str()
-                    .map(|s| s.starts_with("[elided:"))
-                    .unwrap_or(false)
-            }),
-            "原位置应换成指针块，而不是把消息删掉"
-        );
-    }
-
-    /// ⚠️ **已知权衡，如实钉住**（2026-10-01；2026-10-14 补注）：`Drop` 档是 0.95 水位的
-    /// **安全刚需** —— 「挤不出来（瘦不动）就丢整条消息」。所以**工具分级（elidable 那一层）
-    /// 拦不住丢弃**：不可瘦的结果在 `Drop` 档下仍然可能被整条丢掉。
-    ///
-    /// 2026-10-14 的语义分层（S0）给 Drop **加了一层按层排序**，但它只保护 **L1 / L4**
-    /// （用户诉求 / 失败证据）；`Agent` 报告这类**不可重取批量结果 = L6**，仍属「优先丢弃」
-    /// 的层 ⇒ 本用例的结论不变。**写在这里是为了防止以后误以为「子代理报告永不丢」**。
-    #[test]
-    fn drop_still_evicts_what_the_grade_refuses_to_slim() {
-        let (mut history, _) = history_for_elide_tool("Agent", 30_000, 1_000);
-        let out = compact_history(&mut history, Compact::Drop, 100_000);
-        assert_eq!(out.elided, 0, "分级不许瘦它");
-        assert!(out.dropped > 0, "瘦不动 ⇒ Drop 档转而丢整条消息（安全刚需）");
-    }
-
-    /// 语义分层（S0，第 2 步）：`Drop` **优先丢 L6 噪声、保 L4 失败证据**。
-    ///
-    /// 造法：head 用户诉求 → 两条噪声 → 一次 `is_error` 的失败尝试 → 尾部。
-    /// 若不按层丢，`natural_cut` 会把失败证据一起丢掉；按层丢则边界收缩到失败证据之前。
-    #[test]
-    fn drop_prefers_noise_over_failed_evidence() {
-        let mut history = vec![
-            json!({"role":"user","content":[{"type":"text","text":"帮我改脚本"}]}),
-            json!({"role":"assistant","content":[{"type":"text","text":"n1"}]}),
-            json!({"role":"assistant","content":[{"type":"text","text":"n2"}]}),
-            json!({"role":"assistant","content":[
-                {"type":"tool_use","id":"b1","name":"Cmd","input":{"command":"cargo test"}}
-            ]}),
-            json!({"role":"user","content":[
-                {"type":"tool_result","tool_use_id":"b1","is_error":true,"content":"error: boom"}
-            ]}),
-            json!({"role":"assistant","content":[{"type":"text","text":"继续"}]}),
-        ];
-        for i in 0..COMPACT_KEEP_TAIL {
-            history.push(json!({"role":"assistant","content":[{"type":"text","text":format!("t{i}")}]}));
+        // 7 / 8 / 9 轮什么都不发（软提示已发过，强提醒还没到点）。
+        for streak in NO_EDIT_HINT_ROUNDS..NO_EDIT_STRONG_ROUNDS - 1 {
+            let (_, hint, action) = no_edit_progress(streak, true, false);
+            assert!(hint);
+            assert_eq!(
+                action,
+                NoEditAction::None,
+                "第 {} 轮不该提醒",
+                streak + 1
+            );
         }
-        // len = 14；natural_cut = 14 - 8 = 6（> 失败证据所在的下标 4）
-        let out = compact_history(&mut history, Compact::Drop, 100_000);
-        assert!(out.dropped > 0, "前面的噪声应当被丢掉：{}", out.dropped);
-        assert!(
-            history.iter().any(|m| m["content"][0]["is_error"].as_bool() == Some(true)),
-            "失败证据（L4）必须留在 history 里，不因体积丢弃"
-        );
-        assert!(
-            !history.iter().any(|m| m["content"][0]["text"].as_str() == Some("n1"))
-                && !history.iter().any(|m| m["content"][0]["text"].as_str() == Some("n2")),
-            "前面的噪声（L6）应当已被丢掉"
-        );
-    }
-
-    /// 语义分层（S0）：**L4 不因体积消失** —— 失败证据躺在深处、`natural_cut` 越过它时，
-    /// `Drop` 档必须把边界收缩到它之前（保留在 history）。
-    #[test]
-    fn failed_evidence_survives_compaction() {
-        let mut history = vec![
-            json!({"role":"user","content":[{"type":"text","text":"把 parse_args 改对"}]}),
-            json!({"role":"assistant","content":[{"type":"text","text":"先看看"}]}),
-            json!({"role":"assistant","content":[
-                {"type":"tool_use","id":"b1","name":"Cmd","input":{"command":"cargo test --bins"}}
-            ]}),
-            json!({"role":"user","content":[
-                {"type":"tool_result","tool_use_id":"b1","is_error":true,
-                 "content":"error: cannot find macro parse_args_panics"}
-            ]}),
-        ];
-        // 后面垫足够多的噪声，使 natural_cut 落在失败证据之后（下标 3）。
-        for i in 0..(COMPACT_KEEP_TAIL + 4) {
-            history.push(json!({"role":"assistant","content":[{"type":"text","text":format!("m{i}")}]}));
-        }
-        // len = 16；natural_cut = 8（越过失败证据）
-        let out = compact_history(&mut history, Compact::Drop, 100_000);
-        assert!(
-            history.iter().any(|m| m["content"][0]["is_error"].as_bool() == Some(true)),
-            "L4 不因体积消失：必须保留在 history（或进摘要 / 索引）"
-        );
-        assert!(out.dropped > 0, "其余噪声仍应被丢弃：{}", out.dropped);
-    }
-
-    /// 语义分层（S0）：**用户诉求（L1）不被丢** —— head 那条 + 中段那条都要活过 `Drop`。
-    #[test]
-    fn pinned_user_request_survives() {
-        let mut history = vec![
-            json!({"role":"user","content":[{"type":"text","text":"原始诉求：修渲染层"}]}),
-            json!({"role":"assistant","content":[{"type":"text","text":"n1"}]}),
-            json!({"role":"assistant","content":[{"type":"text","text":"n2"}]}),
-            json!({"role":"assistant","content":[{"type":"text","text":"n3"}]}),
-            json!({"role":"user","content":[{"type":"text","text":"第二个诉求：别动 docs"}]}),
-        ];
-        for i in 0..COMPACT_KEEP_TAIL {
-            history.push(json!({"role":"assistant","content":[{"type":"text","text":format!("t{i}")}]}));
-        }
-        // len = 13；natural_cut = 5（包含中段用户诉求）
-        let out = compact_history(&mut history, Compact::Drop, 100_000);
-        assert!(out.dropped > 0, "前面的噪声应当被丢");
+        // 第 10 轮：强收敛提醒。
         assert_eq!(
-            history[0]["content"][0]["text"].as_str(),
-            Some("原始诉求：修渲染层"),
-            "head 用户诉求必须保留在 0 号位"
+            no_edit_progress(NO_EDIT_STRONG_ROUNDS - 1, true, false),
+            (NO_EDIT_STRONG_ROUNDS, true, NoEditAction::Strong)
         );
-        assert!(
-            history
-                .iter()
-                .any(|m| m["content"][0]["text"].as_str() == Some("第二个诉求：别动 docs")),
-            "中段用户诉求（L1）也不因体积丢弃"
-        );
-    }
-
-    /// 语义分层（S0）：**配对完整** —— 边界恰好落在 `tool_result` 上时必须退到安全的配对边界，
-    /// 被丢段不会产生「`tool_result` 无对应 `tool_use`」的孤儿。
-    #[test]
-    fn drop_does_not_orphan_tool_results() {
-        let mut history = vec![
-            json!({"role":"user","content":[{"type":"text","text":"hi"}]}),
-            json!({"role":"assistant","content":[
-                {"type":"tool_use","id":"a1","name":"Read","input":{"file_path":"a"}}
-            ]}),
-            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"a1","content":"A"}]}),
-            json!({"role":"assistant","content":[
-                {"type":"tool_use","id":"a2","name":"Read","input":{"file_path":"b"}}
-            ]}),
-            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"a2","content":"B"}]}),
-            json!({"role":"assistant","content":[
-                {"type":"tool_use","id":"a3","name":"Read","input":{"file_path":"c"}}
-            ]}),
-            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"a3","content":"C"}]}),
-        ];
-        for i in 0..(COMPACT_KEEP_TAIL - 3) {
-            history.push(json!({"role":"assistant","content":[{"type":"text","text":format!("t{i}")}]}));
-        }
-        // len = 12；natural_cut = 12 - 8 = 4，正好指向 a2 的 tool_result（配对边界用例）
-        let mut h = history.clone();
-        let out = compact_history(&mut h, Compact::Drop, 100_000);
-        assert!(out.dropped > 0, "这个用例必须真的丢过东西，否则没测到配对");
-        // 配对完整：history 里任何 tool_result 都必须有对应的 tool_use。
-        let uses: std::collections::HashSet<String> = h
-            .iter()
-            .filter_map(|m| m.get("content").and_then(Value::as_array))
-            .flatten()
-            .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
-            .filter_map(|b| b.get("id").and_then(Value::as_str).map(str::to_string))
-            .collect();
-        for m in &h {
-            let Some(blocks) = m.get("content").and_then(Value::as_array) else {
-                continue;
-            };
-            for b in blocks {
-                if b.get("type").and_then(Value::as_str) != Some("tool_result") {
-                    continue;
-                }
-                let id = b.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
-                assert!(uses.contains(id), "tool_result {id} 成了孤儿（无配对 tool_use）");
+        // 之后每 6 轮一次：16 / 22 / 28；中间的轮次静默。
+        for start in [16usize, 22, 28] {
+            assert_eq!(
+                no_edit_progress(start - 1, true, false),
+                (start, true, NoEditAction::Strong),
+                "第 {start} 轮必须再发强提醒"
+            );
+            for skip in 1..NO_EDIT_STRONG_EVERY {
+                let round = start + skip;
+                let (_, _, action) = no_edit_progress(round - 1, true, false);
+                assert_eq!(action, NoEditAction::None, "第 {round} 轮不该提醒");
             }
         }
+        // 写文件 ⇒ 立即清零，软/强提示都可以从头重来。
+        assert_eq!(
+            no_edit_progress(NO_EDIT_STRONG_ROUNDS + 3, true, true),
+            (0, false, NoEditAction::None)
+        );
+        assert_eq!(
+            no_edit_progress(0, false, false),
+            (1, false, NoEditAction::None)
+        );
+        // 文案钉住：必须硬要求「立刻落盘第一处改动」，且占位符替换干净。
+        let text = NO_EDIT_STRONG_HINT.replace("{rounds}", "10");
+        assert!(text.contains("已连续 10 轮只读探索"));
+        assert!(text.contains("ApplyPatch"));
+        assert!(text.contains("Edit"));
+        assert!(!text.contains("{rounds}"), "占位符必须被替换干净");
     }
 
-    /// P6 小补丁（Drop 档护栏）：**具名事实行不因体积丢弃** —— 边界收缩到它之前，
-    /// 且连带保住配对的 `tool_use`（不留孤儿）。
+    /// CMD-069：thinking 只进 `display`，绝不作为 assistant 文本块回灌 history
+    /// （那会让模型模仿 `[reasoning digest ...]` 标记，把英文内心独白吐进回复）。
+    /// 这里钉住系统提示词里的硬规则，防止文案被改弱。
     #[test]
-    fn drop_guard_keeps_protected_fact_line() {
-        let noise = |tag: &str| {
-            json!({"role":"assistant","content":[
-                {"type":"text","text":format!("{tag}:{}", "a".repeat(100))}
-            ]})
+    fn system_prompt_forbids_reasoning_digest_leak() {
+        let prompt = build_system_prompt(harness::ToolProfile::DesktopFull, "", "", "");
+        assert!(
+            prompt.contains("must strictly match the language of the user's latest message"),
+            "用户语言一致性硬规则丢了"
+        );
+        assert!(
+            prompt.contains("[reasoning digest ...]"),
+            "禁止泄露思考标记的规则丢了"
+        );
+        assert!(
+            prompt.contains("kind: \"app\""),
+            "Preview app 指引丢了"
+        );
+    }
+
+    /// 进展判据：新文件/新参数 = 有进展；同一组参数重复 = 无进展；非证据工具不计。
+    #[test]
+    fn progress_round_counts_only_new_evidence() {
+        let mut seen = std::collections::HashSet::new();
+        let call = |name: &str, path: &str| {
+            (format!("id-{name}"), name.to_string(), json!({ "file_path": path }))
         };
-        let mut history = vec![
-            json!({"role":"user","content":[{"type":"text","text":"整理审计记录"}]}),
-            noise("n1"),
-            noise("n2"),
-            noise("n3"),
-            json!({"role":"assistant","content":[
-                {"type":"tool_use","id":"tu1","name":"Read","input":{"file_path":"audit.log"}}
-            ]}),
-            json!({"role":"user","content":[
-                {"type":"tool_result","tool_use_id":"tu1",
-                 "content":"code word: ORBITAL-FERRET-9"}
-            ]}),
-            noise("n4"),
-            noise("n5"),
-        ];
-        for i in 0..COMPACT_KEEP_TAIL {
-            history.push(json!({"role":"assistant","content":[{"type":"text","text":format!("t{i}")}]}));
-        }
-        // len = 16；natural_cut = 8；受保护消息在下标 5 ⇒ 边界收缩到 5，再因配对退到 4。
-        let out = compact_history(&mut history, Compact::Drop, 100_000);
-        assert_eq!(out.dropped, 3, "只丢受保护消息之前的噪声");
-        assert!(
-            history.iter().any(|m| {
-                m["content"][0]["content"]
-                    .as_str()
-                    .map(|s| s.contains("ORBITAL-FERRET-9"))
-                    .unwrap_or(false)
-            }),
-            "具名事实行必须留在 history 里"
-        );
-        assert!(
-            history.iter().any(|m| m["content"][0]["id"].as_str() == Some("tu1")),
-            "配对的 tool_use 必须一起保留（不留孤儿）"
-        );
-    }
-
-    /// P6 小补丁：无标签叙述型约束（P1 的形态）在 Drop 档同样受保护。
-    #[test]
-    fn drop_guard_keeps_bare_narrative_constraint() {
-        let mut history = vec![
-            json!({"role":"user","content":[{"type":"text","text":"改渲染"}]}),
-            json!({"role":"assistant","content":[{"type":"text","text":"n1"}]}),
-            json!({"role":"assistant","content":[{"type":"text","text":"Indentation must be 4 spaces"}]}),
-            json!({"role":"assistant","content":[{"type":"text","text":"n2"}]}),
-        ];
-        for i in 0..COMPACT_KEEP_TAIL {
-            history.push(json!({"role":"assistant","content":[{"type":"text","text":format!("t{i}")}]}));
-        }
-        // len = 12；natural_cut = 4；受保护消息在下标 2 ⇒ 边界收缩到 2。
-        let out = compact_history(&mut history, Compact::Drop, 100_000);
-        assert_eq!(out.dropped, 1, "只丢下标 1 那条噪声");
-        assert!(
-            history
-                .iter()
-                .any(|m| m["content"][0]["text"].as_str() == Some("Indentation must be 4 spaces")),
-            "叙述型约束必须留在 history 里"
-        );
-    }
-
-    /// P6 小补丁：受保护消息就在可丢区间**开头** ⇒ 让路（收缩等于一条也丢不掉），
-    /// 行为回到「按今天的口径丢干净」，绝不让 Drop 变成空转。
-    #[test]
-    fn drop_guard_yields_when_the_wall_is_at_head() {
-        let mut history = vec![
-            json!({"role":"user","content":[{"type":"text","text":"hi"}]}),
-            json!({"role":"assistant","content":[{"type":"text","text":"code word: X"}]}),
-        ];
-        for i in 0..10 {
-            history.push(json!({"role":"assistant","content":[
-                {"type":"text","text":format!("m{i}:{}", "z".repeat(500))}
-            ]}));
-        }
-        for i in 0..COMPACT_KEEP_TAIL {
-            history.push(json!({"role":"assistant","content":[{"type":"text","text":format!("t{i}")}]}));
-        }
-        // len = 20；natural_cut = 12；受保护消息就在 head=1 ⇒ 让路，dropped = 11。
-        let out = compact_history(&mut history, Compact::Drop, 100_000);
-        assert_eq!(out.dropped, 11, "让路后仍按原边界丢");
-        assert!(
-            !history.iter().any(|m| {
-                m["content"][0]["text"]
-                    .as_str()
-                    .map(|s| s.contains("code word"))
-                    .unwrap_or(false)
-            }),
-            "让路时受保护消息按原口径被丢（最坏情况 = 不接线）"
-        );
-    }
-
-    /// P6 小补丁：没有受保护内容时**逐字节不变**（`dropped` 与不接线一致）。
-    #[test]
-    fn drop_guard_is_a_noop_on_ordinary_noise() {
-        let mut history = vec![json!({"role":"user","content":[{"type":"text","text":"hi"}]})];
-        for i in 0..7 {
-            history.push(json!({"role":"assistant","content":[{"type":"text","text":format!("n{i}")}]}));
-        }
-        for i in 0..COMPACT_KEEP_TAIL {
-            history.push(json!({"role":"assistant","content":[{"type":"text","text":format!("t{i}")}]}));
-        }
-        // len = 16；natural_cut = 8；head = 1 ⇒ dropped = 7。
-        let out = compact_history(&mut history, Compact::Drop, 100_000);
-        assert_eq!(out.dropped, 7, "无命中时护栏不改变任何行为");
-        assert_eq!(history.len(), 9);
-    }
-
-    /// 白名单是**闭集**：认不出名字的（`None`）一律不瘦 —— 分不清就按「不可重现」处理。
-    #[test]
-    fn elidable_tool_whitelist_is_closed() {
-        for ok in ["Read", "Grep", "Glob", "Cmd", "PowerShell", "WebFetch", "WebSearch"] {
-            assert!(elidable_tool(Some(ok)), "{ok} 可重现，应当可瘦");
-        }
-        for no in ["Agent", "Skill", "TodoWrite", "Remember", "SessionSearch", "mcp__x__y"] {
-            assert!(!elidable_tool(Some(no)), "{no} 不可重现，绝不许瘦");
-        }
-        assert!(!elidable_tool(None), "认不出工具名 ⇒ 保守不瘦");
-    }
-
-    /// append-only（P6 全量形态）：折算后不会撞预算 ⇒ **一条消息都不丢**，只把大块换成指针。
-    #[test]
-    fn append_only_keeps_every_message_when_elision_is_enough() {
-        let (mut history, big) = history_for_elide_tool("Read", 30_000, 1_000);
-        let len_before = history.len();
-        let out = compact_history(&mut history, Compact::AppendOnly, 120_000);
-        assert_eq!(out.elided, 1, "可重现大块应被换成指针");
-        assert_eq!(out.dropped, 0, "折算后仍有余量 ⇒ 不丢消息");
-        assert_eq!(history.len(), len_before, "append-only 不改变消息条数");
-        assert_ne!(history[2]["content"][0]["content"], big);
-    }
-
-    /// append-only：折算后**仍会撞预算** ⇒ 回落到今天的 `Drop`（层感知 + 护栏都照旧）。
-    #[test]
-    fn append_only_falls_back_to_drop_when_the_estimate_still_overflows() {
-        let (mut history, _) = history_for_elide_tool("Read", 30_000, 1_000);
-        let len_before = history.len();
-        let out = compact_history(&mut history, Compact::AppendOnly, 5_000_000);
-        assert_eq!(out.elided, 1, "回落之前仍先把能瘦的瘦掉");
-        assert!(out.dropped > 0, "折算后仍超预算必须丢整条（否则下一请求直接 400）");
-        assert!(history.len() < len_before);
-    }
-
-    /// append-only 与 `Elide` 的关键差别：**尾部也瘦**（只保最近 2 条）。
-    /// 大块落在 `len-3` ⇒ `Elide`（保 8 条）不碰它，append-only 会瘦它。
-    #[test]
-    fn append_only_elides_inside_the_normal_keep_tail() {
-        let big = json!("z".repeat(30_000));
-        let build = || {
-            let mut h = vec![json!({"role":"user","content":[{"type":"text","text":"hi"}]})];
-            for i in 0..6 {
-                h.push(json!({"role":"assistant","content":[{"type":"text","text":format!("n{i}")}]}));
-            }
-            h.push(json!({"role":"assistant","content":[
-                {"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"f.txt"}}
-            ]}));
-            h.push(json!({"role":"user","content":[
-                {"type":"tool_result","tool_use_id":"t1","content":big.clone()}
-            ]}));
-            for i in 0..2 {
-                h.push(json!({"role":"assistant","content":[{"type":"text","text":format!("d{i}")}]}));
-            }
-            // len = 11；大块在下标 8 = len-3（在 `Elide` 的保留尾部内、在 append-only 的 2 条外）
-            h
-        };
-        let mut plain = build();
-        let out = compact_history(&mut plain, Compact::Elide, 100_000);
-        assert_eq!(out.elided, 0, "Elide 保最近 8 条 ⇒ 不碰尾部的大块");
-        assert_eq!(plain[8]["content"][0]["content"], big);
-
-        let mut append = build();
-        let out = compact_history(&mut append, Compact::AppendOnly, 100_000);
-        assert_eq!(out.elided, 1, "append-only 只保最近 2 条 ⇒ 尾部的大块也换成指针");
-        assert_ne!(append[8]["content"][0]["content"], big);
-        assert_eq!(out.dropped, 0);
-    }
-
-    /// append-only 同样受**确定性护栏**保护：含具名事实的块不换掉（宁多花 token）。
-    /// 没有成本模型 ⇒ 护栏**不得**按 `net ≤ 0` 把名单清空（那是 `Elide` 的口径）。
-    #[test]
-    fn append_only_still_respects_the_fact_guard() {
-        let mut h = vec![json!({"role":"user","content":[{"type":"text","text":"hi"}]})];
-        for i in 0..7 {
-            h.push(json!({"role":"assistant","content":[{"type":"text","text":format!("n{i}")}]}));
-        }
-        h.push(json!({"role":"assistant","content":[
-            {"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"audit.log"}}
-        ]}));
-        // 必须够大才会进候选（`ELIDE_TOOL_RESULT_CHARS`），事实行藏在填充里。
-        let text = format!("{}\ncode word: ORBITAL-FERRET-9", "x".repeat(3_000));
-        h.push(json!({"role":"user","content":[
-            {"type":"tool_result","tool_use_id":"t1","content":text}
-        ]}));
-        for i in 0..2 {
-            h.push(json!({"role":"assistant","content":[{"type":"text","text":format!("d{i}")}]}));
-        }
-        // len = 12；事实块在下标 9 = len-3 ⇒ 在 append-only 的可瘦区间内，但命中护栏。
-        let out = compact_history(&mut h, Compact::AppendOnly, 120_000);
-        assert_eq!(out.elided, 0, "命中护栏 ⇒ 不换掉");
-        assert_eq!(out.dropped, 0, "折算后仍有余量 ⇒ 也不丢消息（宁多花 token）");
-        assert!(h[9]["content"][0]["content"]
-            .as_str()
-            .map(|s| s.contains("ORBITAL-FERRET-9"))
-            .unwrap_or(false));
-    }
-
-    /// append-only 的回落判据是**保守**的：体积未知（`measured == 0`）⇒ 直接回落；
-    /// 折算用 4 字符 ≈ 1 token（估少不估多）。
-    #[test]
-    fn append_only_must_drop_is_conservative() {
-        assert!(append_only_must_drop(0, 400_000), "体积未知 ⇒ 回落，不拿 400 赌");
-        assert!(!append_only_must_drop(100_000, 0), "100k < 128k ⇒ 不回落");
-        assert!(append_only_must_drop(200_000, 0), "200k ≥ 128k ⇒ 必须回落");
-        // 省 40 万字 ≈ 10 万 token（4 字/token）⇒ 200k - 100k = 100k < 128k ⇒ 不回落。
-        assert!(!append_only_must_drop(200_000, 400_000));
-    }
-
-    /// 语义分层（S0）：`classify_message_layer` 是**确定性纯函数**，六层各一例。
-    #[test]
-    fn layer_classification_covers_every_layer() {
-        // L1：用户非合成文本 = 诉求 / 任务目标（保原文）
-        let l1 = json!({"role":"user","content":[{"type":"text","text":"帮我把 parse_args 改对"}]});
-        assert_eq!(classify_message_layer(&l1, None), Layer::L1);
-        // 合成消息（以 `[` 开头）不算「用户的话」⇒ 落 L6
-        let synthetic = json!({"role":"user","content":[{"type":"text","text":"[summary of earlier]"}]});
-        assert_eq!(classify_message_layer(&synthetic, None), Layer::L6);
-
-        // L2：assistant 的工具调用（工作结论 / 决策）
-        let l2 = json!({"role":"assistant","content":[
-            {"type":"tool_use","id":"a","name":"Read","input":{"file_path":"x"}}
-        ]});
-        assert_eq!(classify_message_layer(&l2, Some("Read")), Layer::L2);
-
-        // L3：TodoWrite 的未决待办
-        let l3 = json!({"role":"assistant","content":[
-            {"type":"tool_use","id":"t","name":"TodoWrite","input":{"todos":[]}}
-        ]});
-        assert_eq!(classify_message_layer(&l3, Some("TodoWrite")), Layer::L3);
-
-        // L3：TaskPhase 的阶段标题 / 小总结（2026-11-21，长跑里最容易被压缩掉）
-        let l3_phase = json!({"role":"assistant","content":[
-            {"type":"tool_use","id":"p","name":"TaskPhase","input":{"state":"done","summary":"ok"}}
-        ]});
         assert_eq!(
-            classify_message_layer(&l3_phase, Some("TaskPhase")),
-            Layer::L3
+            progress_round(&mut seen, &[call("Read", "a.rs")], false),
+            Some((1, 0))
         );
-
-        // L4：`is_error` 的失败证据 —— 即使工具本身可重取（Cmd）也判 L4，**不是** L5
-        let l4 = json!({"role":"user","content":[
-            {"type":"tool_result","tool_use_id":"b","is_error":true,"content":"error: boom"}
-        ]});
-        assert_eq!(classify_message_layer(&l4, Some("Cmd")), Layer::L4);
-
-        // L5：可重取工具的结果（重跑即得）
-        let l5 = json!({"role":"user","content":[
-            {"type":"tool_result","tool_use_id":"r","content":"file body"}
-        ]});
-        assert_eq!(classify_message_layer(&l5, Some("Read")), Layer::L5);
-        // 不可重取（Agent / MCP）的结果**不是** L5（照旧不可瘦身）
-        assert_eq!(classify_message_layer(&l5, Some("Agent")), Layer::L6);
-
-        // L6：assistant 纯文本 = 纯过程性噪声
-        let l6 = json!({"role":"assistant","content":[{"type":"text","text":"好的，我来处理"}]});
-        assert_eq!(classify_message_layer(&l6, None), Layer::L6);
-    }
-
-    /// 冷缓存档（2026-10-01）：缓存已过期 ⇒ **不走成本模型**，净亏也照瘦；
-    /// 但「永不丢整条消息」这条纪律与 `Elide` 一致。
-    #[test]
-    fn cold_elide_ignores_the_cost_model_and_never_drops() {
-        // 与 `elide_is_skipped_when_it_costs_more_than_it_saves` **同一组数据**
-        // （省 3000 / 废 2.4 万）：热档判「省小废大」不动手，冷档必须动手 ——
-        // 差别只该来自「端点那份缓存还在不在」，不该来自别的地方。
-        let (mut history, _) = history_for_elide(3_000, 3_000);
-        let out = compact_history(&mut history, Compact::Elide, 100_000);
-        assert_eq!(out.elided, 0, "热档：省小废大 ⇒ 一个字都不动");
-
-        let (mut history, big) = history_for_elide(3_000, 3_000);
-        let out = compact_history(&mut history, Compact::ElideCold, 100_000);
-        assert_eq!(out.elided, 1, "冷档：缓存本来就过期了，Δ 的代价是 0 ⇒ 照瘦");
-        assert_eq!(out.dropped, 0, "冷档同样永不丢整条消息");
-        let text = history[2]["content"][0]["content"].as_str().unwrap();
-        assert!(text.starts_with("[elided:"), "冷档的占位串形状与热档一致：{text}");
-        assert_ne!(history[2]["content"][0]["content"], big);
+        assert_eq!(
+            progress_round(&mut seen, &[call("Read", "a.rs")], false),
+            Some((0, 1)),
+            "同一参数重复读 = 没有新证据"
+        );
+        assert_eq!(
+            progress_round(&mut seen, &[call("Read", "b.rs")], false),
+            Some((1, 0)),
+            "新文件 = 有新证据"
+        );
+        assert_eq!(
+            progress_round(
+                &mut seen,
+                &[call("Read", "b.rs"), call("Read", "b.rs")],
+                false
+            ),
+            Some((0, 2)),
+            "一轮里重复两次也只算重复证据"
+        );
+        assert_eq!(
+            progress_round(&mut seen, &[("t".into(), "TodoWrite".into(), json!({}))], false),
+            None,
+            "非证据工具不计数"
+        );
+        assert_eq!(
+            progress_round(&mut seen, &[call("Read", "c.rs")], true),
+            None,
+            "写操作轮不计数"
+        );
     }
 
     /// 卡住判据（2026-10-01）：**同工具 + 同指纹**才判；差一个字都不算。
     #[test]
-    fn stuck_needs_same_tool_and_same_fingerprint() {
-        let w = |items: &[(&str, &str)]| -> std::collections::VecDeque<(String, String)> {
+    fn stuck_needs_same_tool_and_same_fingerprint() {        let w = |items: &[(&str, &str)]| -> std::collections::VecDeque<(String, String)> {
             items.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
         };
         // 不够长 ⇒ 不判（前几轮本来就没有「重复」可言）
@@ -16620,131 +16019,6 @@ mod tests {
         assert!(!append_hint_to_last_tool_result(&mut plain, "HINT"));
     }
 
-    /// 判据本体是纯函数：**位置**决定收益（σ）与代价（Δ），钉死四种局面。
-    #[test]
-    fn worthwhile_elisions_decides_by_positions() {
-        let text = |s: &str| json!({"role":"user","content":[{"type":"text","text":s}]});
-        let tool = |n: usize| {
-            json!({"role":"user","content":[{"type":"tool_result","content":"x".repeat(n)}]})
-        };
-
-        // ① 没有候选 → 什么都不做
-        let p = worthwhile_elisions(&[text("hi")], &[]);
-        assert!(p.picked.is_empty() && p.sigma == 0 && p.delta == 0 && p.net == 0);
-
-        // ② 单候选、后面拖着一大段非候选 ⇒ 净亏：否决，但把数字带出来供日志
-        let h = vec![text("hi"), tool(3_000), text(&"z".repeat(50_000))];
-        let p = worthwhile_elisions(&h, &[(1, 0, 3_000)]);
-        assert!(p.net < 0, "省 3000 废 5 万 ⇒ 净亏：{}", p.net);
-        assert!(p.picked.is_empty(), "净亏时不许挑出任何一段");
-        assert_eq!(p.sigma, 3_000);
-        assert!(p.delta > 50_000, "Δ 要把后缀里那段非候选也算进去：{}", p.delta);
-
-        // ③ 后缀里两条候选：最好的 k 在最靠前 ⇒ k 之后**全瘦**，σ 是后缀候选之和
-        let h = vec![text("hi"), tool(3_000), tool(30_000)];
-        let p = worthwhile_elisions(&h, &[(1, 0, 3_000), (2, 0, 30_000)]);
-        assert!(p.net > 0);
-        assert_eq!(p.sigma, 33_000);
-        assert_eq!(p.picked.len(), 2);
-
-        // ④ 两条候选中间夹一大段非候选 ⇒ 最优的 k 落在**后面**那条
-        let h = vec![text("hi"), tool(3_000), text(&"z".repeat(200_000)), tool(30_000)];
-        let p = worthwhile_elisions(&h, &[(1, 0, 3_000), (3, 0, 30_000)]);
-        assert_eq!(p.picked, vec![(3, 0, 30_000)], "只挑净收益最大的那一段");
-        assert_eq!(p.sigma, 30_000);
-        assert!(p.net > 0);
-    }
-
-    /// backlog §8.3：丢弃历史时，「当前任务清单」必须活下来（否则模型会跑偏）。
-    #[test]
-    fn task_snapshot_survives_a_drop() {
-        // 历史：用户提问（head，丢弃逻辑刻意保留它）→ TodoWrite → 它的 tool_result → 一堆后续消息。
-        // 后续消息要够多，保证 drop 区间 [head, cut) 覆盖到 TodoWrite 那两条。
-        let mut history = vec![
-            json!({"role":"user","content":[{"type":"text","text":"帮我改脚本"}]}),
-            json!({"role":"assistant","content":[{
-                "type":"tool_use","id":"t1","name":"TodoWrite",
-                "input":{"todos":[
-                    {"content":"改 build-release.ps1","status":"completed","activeForm":"改脚本"},
-                    {"content":"继续 docs 未完成任务","status":"in_progress","activeForm":"做任务"}
-                ]}
-            }]}),
-            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}),
-        ];
-        for i in 0..COMPACT_KEEP_TAIL * 2 {
-            history.push(json!({"role":"assistant","content":[{"type":"text","text":format!("m{i}")}]}));
-        }
-
-        let out = compact_history(&mut history, Compact::Force, 0);
-        assert!(out.dropped > 0, "Force 档必须真的丢了消息，否则这个用例没测到东西");
-        assert!(
-            !history.iter().any(has_todo_write),
-            "原始 TodoWrite 消息应当已被丢弃 —— 快照是唯一的幸存者"
-        );
-
-        let snap = history
-            .iter()
-            .find(|m| {
-                m["content"][0]["text"]
-                    .as_str()
-                    .map(|t| t.contains(TASK_SNAPSHOT_HEADER))
-                    .unwrap_or(false)
-            })
-            .expect("应当把任务快照钉回历史");
-        assert_eq!(snap["role"].as_str(), Some("user"), "快照必须是 user 文本消息（配对结构无关）");
-        let text = snap["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("继续 docs 未完成任务"), "快照要带上清单内容：{text}");
-        assert!(text.contains("[in_progress]"), "快照要保留状态：{text}");
-        assert!(text.contains("[completed]"), "快照要保留状态：{text}");
-
-        // 位置：插在第一条之后，第一条仍是那次提问（head 的语义不能被抢走）
-        assert_eq!(history[0]["content"][0]["text"].as_str(), Some("帮我改脚本"));
-    }
-
-    /// 没丢东西时**不插**快照 —— 原清单还在历史里，插了就是重复。
-    #[test]
-    fn task_snapshot_is_not_pinned_when_nothing_is_dropped() {
-        let mut history = vec![
-            json!({"role":"user","content":[{"type":"text","text":"hi"}]}),
-            json!({"role":"assistant","content":[{
-                "type":"tool_use","id":"t1","name":"TodoWrite",
-                "input":{"todos":[{"content":"a","status":"pending","activeForm":"a"}]}
-            }]}),
-        ];
-        let out = compact_history(&mut history, Compact::Elide, 0);
-        assert_eq!(out.dropped, 0);
-        assert!(
-            !history.iter().any(|m| m["content"][0]["text"]
-                .as_str()
-                .map(|t| t.contains(TASK_SNAPSHOT_HEADER))
-                .unwrap_or(false)),
-            "没丢消息时不该插快照"
-        );
-    }
-
-    /// 取「最近一条」清单；空清单 / 空历史 / 结构不对都返回 None。
-    #[test]
-    fn task_snapshot_takes_the_latest_list() {
-        let older = json!({"role":"assistant","content":[{
-            "type":"tool_use","id":"a","name":"TodoWrite",
-            "input":{"todos":[{"content":"旧的","status":"pending","activeForm":"旧的"}]}
-        }]});
-        let newer = json!({"role":"assistant","content":[{
-            "type":"tool_use","id":"b","name":"TodoWrite",
-            "input":{"todos":[{"content":"新的","status":"in_progress","activeForm":"新的"}]}
-        }]});
-        let snap = latest_todo_snapshot(&[older, newer]).expect("应当取到快照");
-        assert!(snap.contains("新的") && !snap.contains("旧的"), "必须取最近一条：{snap}");
-
-        assert!(latest_todo_snapshot(&[]).is_none(), "空历史没有快照");
-        assert!(
-            latest_todo_snapshot(&[json!({"role":"assistant","content":[{
-                "type":"tool_use","id":"c","name":"TodoWrite","input":{"todos":[]}
-            }]})])
-            .is_none(),
-            "空清单不该产出快照"
-        );
-    }
 
     /// 「预算撞顶不中止」的闸门判据（2026-10-09）：**只有清单里还有 `pending` /
     /// `in_progress` 才放宽**（见 `budget_extension_allowed`）。钉住四条，
@@ -16884,16 +16158,15 @@ mod tests {
 
     /// 测试用的 `Cfg`。端点指向一个必然连不上的本机端口 —— 只用于「**不该发请求**」的断言：
     /// 万一哪天守卫被改坏、请求真发出去了，用例会因连接失败而变红，而不是悄悄通过。
-    fn cfg_for_tests() -> Cfg {
+    pub(crate) fn cfg_for_tests() -> Cfg {
         cfg_pointing_at("http://127.0.0.1:1/v1/messages")
     }
 
-    fn cfg_pointing_at(endpoint: &str) -> Cfg {
+    /// 测试用的 `Cfg`（客户端走 `build_http_client`，与生产同一个构造口 ——
+    /// 回环 stub 因此同样 `.no_proxy()`，不会因为本机开了系统代理而红）。
+    pub(crate) fn cfg_pointing_at(endpoint: &str) -> Cfg {
         Cfg {
-            client: reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(5))
-                .build()
-                .expect("build test client"),
+            client: build_http_client(endpoint, 5, 5).expect("build test client"),
             endpoint: endpoint.to_string(),
             token: "test".to_string(),
             extra_headers: Vec::new(),
@@ -16906,695 +16179,25 @@ mod tests {
         }
     }
 
-    /// 结论索引用例的最小 `Meta`（不碰磁盘 / 网络）。
-    fn test_meta() -> conclusions::Meta<'static> {
-        conclusions::Meta {
-            ts: 1_000,
-            scope: tools::MemoryScope::Global,
-            turn: 1,
-            session_id: "sess-test",
-        }
-    }
-
-    /// 起一个**只服务一次请求**的本地 HTTP stub，返回 (端点 URL, 收到的请求体)。
+    /// 回环端点必须被认出（否则 Windows 系统代理会把本机请求接走），远端名字不能被误认。
     ///
-    /// 为什么值得写：摘要压缩唯一真正没被单测覆盖的东西就是**它发出去的 HTTP 形状**
-    /// —— 非流式、不带 tools、system 是提示词、messages 是单条 user。真打端点要花钱且不确定，
-    /// 而用一个 stub 就能把这些**逐字节断言**下来，且进常规 `cargo test`（零成本、不联网）。
-    fn start_stub_server(response_body: String) -> (String, std::sync::mpsc::Receiver<String>) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub");
-        let addr = listener.local_addr().expect("stub addr");
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let Ok((mut sock, _)) = listener.accept() else {
-                return;
-            };
-            let mut reader = std::io::BufReader::new(sock.try_clone().expect("clone sock"));
-            let mut content_length = 0usize;
-            loop {
-                let mut line = String::new();
-                if std::io::BufRead::read_line(&mut reader, &mut line).unwrap_or(0) == 0 {
-                    break;
-                }
-                let t = line.trim_end().to_string();
-                if t.is_empty() {
-                    break;
-                }
-                let lower = t.to_ascii_lowercase();
-                if let Some(v) = lower.strip_prefix("content-length:") {
-                    content_length = v.trim().parse().unwrap_or(0);
-                }
-            }
-            let mut body = vec![0u8; content_length];
-            use std::io::Read as _;
-            let _ = reader.read_exact(&mut body);
-            let _ = tx.send(String::from_utf8_lossy(&body).to_string());
-
-            use std::io::Write as _;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                response_body.len(),
-                response_body
-            );
-            let _ = sock.write_all(resp.as_bytes());
-            let _ = sock.flush();
-        });
-        (format!("http://{addr}/v1/messages"), rx)
-    }
-
-    /// 多请求桩：按顺序为每个新连接返回一条响应，并把每个请求体发回。
-    ///
-    /// 单请求桩（上面的 `start_stub_server`）只能验证一次往返；摘要的「触顶重试」需要
-    /// 第二个请求，所以单独加这一个，不改既有用例的语义。
-    fn start_stub_sequence(responses: Vec<String>) -> (String, std::sync::mpsc::Receiver<String>) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub");
-        let addr = listener.local_addr().expect("stub addr");
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            for response_body in responses {
-                let Ok((mut sock, _)) = listener.accept() else {
-                    return;
-                };
-                let mut reader = std::io::BufReader::new(sock.try_clone().expect("clone sock"));
-                let mut content_length = 0usize;
-                loop {
-                    let mut line = String::new();
-                    if std::io::BufRead::read_line(&mut reader, &mut line).unwrap_or(0) == 0 {
-                        break;
-                    }
-                    let t = line.trim_end().to_string();
-                    if t.is_empty() {
-                        break;
-                    }
-                    let lower = t.to_ascii_lowercase();
-                    if let Some(v) = lower.strip_prefix("content-length:") {
-                        content_length = v.trim().parse().unwrap_or(0);
-                    }
-                }
-                let mut body = vec![0u8; content_length];
-                use std::io::Read as _;
-                let _ = reader.read_exact(&mut body);
-                let _ = tx.send(String::from_utf8_lossy(&body).to_string());
-
-                use std::io::Write as _;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                    response_body.len(),
-                    response_body
-                );
-                let _ = sock.write_all(resp.as_bytes());
-                let _ = sock.flush();
-            }
-        });
-        (format!("http://{addr}/v1/messages"), rx)
-    }
-
-    /// 摘要压缩的**请求形状 + 响应解析**（零成本、不联网）。
-    ///
-    /// 覆盖：`stream:false` / `max_tokens` / `system` 是提示词 / **不带 tools** / messages 是
-    /// 单条 user 且内容是渲染后的原文；以及响应侧 `content[].text` 抽取 + `SUMMARY_HEADER` 前缀。
+    /// `https://localhost.example.com/v1` 是关键反例：前缀是 `localhost` 但它是真远端，
+    /// 误判成回环会让用户配的企业代理在这条域名上失效。
     #[test]
-    fn summary_request_shape_and_response_parsing() {
-        let canned = json!({
-            "id": "msg_1",
-            "type": "message",
-            "role": "assistant",
-            "content": [
-                {"type": "text", "text": "## Historical Task Snapshot\n继续验证 §8.2"}
-            ],
-            "usage": {"input_tokens": 100, "output_tokens": 42}
-        })
-        .to_string();
-        let (endpoint, rx) = start_stub_server(canned);
-        let cfg = cfg_pointing_at(&endpoint);
-
-        // 造一段够长的被丢历史（必须过 SUMMARY_MIN_INPUT_CHARS）
-        let dropped: Vec<Value> = (0..6)
-            .map(|i| {
-                json!({"role":"assistant","content":[{
-                    "type":"text","text":format!("m{i}:{}", "x".repeat(1_000))
-                }]})
-            })
-            .collect();
-
-        let (out, entries) =
-            summarize_dropped(&cfg, &dropped, &test_meta()).expect("stub 返回正常时应当拿到摘要");
-        assert!(out.starts_with(SUMMARY_HEADER), "摘要必须带固定表头：{out}");
-        assert!(
-            out.contains("继续验证 §8.2"),
-            "必须用响应的 content[].text：{out}"
-        );
-        assert!(entries.is_empty(), "响应里没有结构化段 ⇒ 结论为空，调用方退到确定性抽取");
-
-        let sent: Value =
-            serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).expect("应当收到请求"))
-                .expect("请求体是 JSON");
-        assert_eq!(sent["stream"], json!(false), "摘要请求必须是非流式");
-        assert_eq!(sent["max_tokens"], json!(SUMMARY_MAX_OUTPUT_TOKENS));
-        let system = sent["system"].as_str().expect("system 必须是字符串");
-        assert!(system.starts_with(SUMMARY_PROMPT), "system 必须以摘要提示词开头");
-        assert!(
-            system.contains(conclusions::INDEX_BEGIN)
-                && system.contains(conclusions::INDEX_END),
-            "摘要提示词末尾必须追加结构化结论段指令（否则索引没有模型侧来源）"
-        );
-        assert!(sent.get("tools").is_none(), "摘要请求不该带 tools");
-        assert_eq!(sent["messages"].as_array().map(Vec::len), Some(1));
-        assert_eq!(sent["messages"][0]["role"].as_str(), Some("user"));
-        let text = sent["messages"][0]["content"][0]["text"]
-            .as_str()
-            .expect("渲染后的原文要放在 text 块里");
-        for kept in ["m5:", "m4:", "m3:"] {
-            assert!(text.contains(kept), "送进去的应当是被丢的原文（含 {kept}）");
+    fn is_loopback_url_detects_local_hosts_and_ignores_remote() {
+        for local in [
+            "http://127.0.0.1:8080/v1/messages",
+            "http://localhost:11434/anthropic",
+            "http://[::1]:8000",
+        ] {
+            assert!(is_loopback_url(local), "应当判为回环：{local}");
         }
-    }
-
-    /// 输出触顶必须重试一次（2026-11-04）。
-    ///
-    /// 结构化结论段在输出**末尾**，模型写满 `max_tokens` 时最先被截掉；此前只在「空摘要」
-    /// 时重试，于是每次压缩都留下「结构化结论 0 条」而不自知。这条用例同时钉住：
-    /// ① 第一次请求用默认上限；② 第二次请求上限翻倍；③ 重试后能解析出结论。
-    #[test]
-    fn summary_retries_once_when_output_hits_max_tokens() {
-        let truncated = json!({
-            "id": "m1",
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "text", "text": "## Historical Task Snapshot\n继续验证"}],
-            "usage": {"input_tokens": 100, "output_tokens": SUMMARY_MAX_OUTPUT_TOKENS}
-        })
-        .to_string();
-        let ok = json!({
-            "id": "m2",
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "text", "text": format!(
-                "## Historical Task Snapshot\n继续验证\n\n{}\n[{{\"status\":\"verified\",\"conclusion\":\"缓存命中率已核对\",\"keywords\":[\"cache\"]}}]\n{}",
-                conclusions::INDEX_BEGIN, conclusions::INDEX_END
-            )}],
-            "usage": {"input_tokens": 100, "output_tokens": 200}
-        })
-        .to_string();
-
-        let (endpoint, rx) = start_stub_sequence(vec![truncated, ok]);
-        let cfg = cfg_pointing_at(&endpoint);
-        let (out, entries) =
-            summarize_dropped(&cfg, &long_dropped(), &test_meta()).expect("重试后应当拿到摘要");
-        assert!(!out.contains("缓存命中率已核对"), "结构化段不该留在摘要正文：{out}");
-        assert_eq!(entries.len(), 1, "重试后结构化结论必须解析出来");
-
-        let first: Value = serde_json::from_str(
-            &rx.recv_timeout(Duration::from_secs(5))
-                .expect("第一次请求"),
-        )
-        .expect("请求体是 JSON");
-        let second: Value = serde_json::from_str(
-            &rx.recv_timeout(Duration::from_secs(5))
-                .expect("重试请求"),
-        )
-        .expect("请求体是 JSON");
-        assert_eq!(first["max_tokens"], json!(SUMMARY_MAX_OUTPUT_TOKENS));
-        assert_eq!(
-            second["max_tokens"],
-            json!(SUMMARY_MAX_OUTPUT_TOKENS * 2),
-            "触顶后必须把 max_tokens 翻倍再试"
-        );
-    }
-
-    /// 端点返回非 2xx / 非 JSON / 空摘要时，一律降级为 `None`（不能让整轮对话失败）。
-    #[test]
-    fn summary_failures_degrade_instead_of_erroring() {
-        let meta = test_meta();
-        // 非 JSON 的 200
-        let (endpoint, _rx) = start_stub_server("not json at all".to_string());
-        assert!(summarize_dropped(&cfg_pointing_at(&endpoint), &long_dropped(), &meta).is_none());
-
-        // 200 但 content 为空
-        let (endpoint, _rx) = start_stub_server(
-            json!({"content": [], "usage": {"output_tokens": 0}}).to_string(),
-        );
-        assert!(summarize_dropped(&cfg_pointing_at(&endpoint), &long_dropped(), &meta).is_none());
-
-        // 200 但文本全空白
-        let (endpoint, _rx) = start_stub_server(
-            json!({"content": [{"type": "text", "text": "   \n  "}]}).to_string(),
-        );
-        assert!(summarize_dropped(&cfg_pointing_at(&endpoint), &long_dropped(), &meta).is_none());
-
-        // 连不上（端口 1）
-        assert!(summarize_dropped(&cfg_for_tests(), &long_dropped(), &meta).is_none());
-    }
-
-    fn long_dropped() -> Vec<Value> {
-        (0..6)
-            .map(|i| {
-                json!({"role":"assistant","content":[{
-                    "type":"text","text":format!("m{i}:{}", "x".repeat(1_000))
-                }]})
-            })
-            .collect()
-    }
-
-    /// **真打端点**验「非流式摘要请求被接受」+ 摘要内容符合模板（需要外网 + 真实凭据）。
-    ///
-    /// 为什么 stub 用例不够：stub 只能证明**我们发出去的形状自洽**，证明不了**真端点接受它**
-    /// —— 例如端点是否允许 `stream:false`、是否强制要求 `tools`、是否只认 SSE、`system` 是否被接受。
-    /// 这是摘要压缩唯一必须靠真实端点才能验的部分。
-    ///
-    /// 跑法（沿用 `fallback_scrapers` 的范式：唯一依赖真实凭据的摘要用例，故意不进常规 `cargo test`）：
-    ///
-    /// ```text
-    /// $env:LUNAC_AGENT_BASE_URL="https://api.deepseek.com"
-    /// $env:LUNAC_AGENT_TOKEN="sk-..."
-    /// $env:LUNAC_AGENT_MODEL="deepseek-flash"
-    /// cd core-agent; cargo test summary_compaction_against_the_real_endpoint -- --ignored --nocapture
-    /// ```
-    ///
-    /// 注意：`## Historical Task Snapshot` 里那句 sentinel 是**模型逐字引用**的检查项。
-    /// 它偶尔会因模型改写而失败 —— 那是**模型行为**，不是代码 bug；此时改为人工看 `--nocapture` 的打印。
-    #[test]
-    #[ignore = "需要外网 + 真实凭据：直打 /v1/messages 验非流式摘要请求"]
-    fn summary_compaction_against_the_real_endpoint() {
-        let cfg = match Cfg::from_env() {
-            Ok(c) => c,
-            Err(e) => {
-                println!("[summary-live] 跳过：{e}（需要 LUNAC_AGENT_BASE_URL / TOKEN / MODEL）");
-                return;
-            }
-        };
-
-        // 拟真的一段待丢历史：早先的任务描述 + 一次工具调用 + 若干轮往返 + **最后一条用户输入**
-        let sentinel = "LUNAC-SENTINEL-8421";
-        let mut dropped = vec![
-            json!({"role":"user","content":[{"type":"text","text":
-                "帮我把渲染层架构决策写进 docs 里，并把优先级调到最高。"}]}),
-            json!({"role":"assistant","content":[{"type":"text","text":
-                "好，我先读一遍现有规范再动笔。"}]}),
-            json!({"role":"assistant","content":[{
-                "type":"tool_use","id":"t1","name":"Read",
-                "input":{"file_path":"d:/cc/claude-code-cli-master/docs/ai-spec.md"}}]}),
-            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"t1",
-                "content":"（此处是 20000 字规范正文，演示用省略）"}]}),
-        ];
-        for i in 0..12 {
-            dropped.push(json!({"role":"assistant","content":[{"type":"text","text":
-                format!("第 {i} 步：核对 §{} 的表述，确认与既定决策一致。{}", i, "内容".repeat(60))}]}));
+        for remote in [
+            "https://api.deepseek.com/anthropic",
+            "https://localhost.example.com/v1",
+        ] {
+            assert!(!is_loopback_url(remote), "不该判为回环：{remote}");
         }
-        dropped.push(json!({"role":"user","content":[{"type":"text","text":format!(
-            "先停下。现在改成去验证摘要压缩，记住这个标记 {sentinel}，别丢。"
-        )}]}));
-
-        let transcript_len: usize = dropped
-            .iter()
-            .map(|m| render_one_message_for_summary(m).chars().count())
-            .sum();
-        assert!(
-            transcript_len >= SUMMARY_MIN_INPUT_CHARS,
-            "用例自身的输入太短（{transcript_len} 字），改长一点才有意义"
-        );
-
-        let (summary, index_entries) =
-            summarize_dropped(&cfg, &dropped, &test_meta()).expect("真端点应当接受非流式摘要请求");
-        println!(
-            "[summary-live] 原文 {transcript_len} 字 → 摘要 {} 字 / 结构化结论 {} 条：\n{summary}",
-            summary.chars().count(),
-            index_entries.len()
-        );
-
-        assert!(summary.starts_with(SUMMARY_HEADER), "必须带固定表头：{summary}");
-        assert!(
-            summary.contains("## Historical Task Snapshot"),
-            "提示词要求首段固定为该标题：{summary}"
-        );
-        assert!(summary.chars().count() > 80, "摘要不该是空壳：{summary}");
-        assert!(
-            summary.contains(sentinel),
-            "「latest user message WINS」要求逐字留住最后一条用户输入，但摘要里没有 {sentinel}：{summary}"
-        );
-    }
-
-    /// 被丢弃的消息必须**原样带出来** —— 摘要压缩的输入就是它。
-    #[test]
-    fn dropped_messages_are_handed_to_the_caller_for_summarising() {
-        let mut history = vec![
-            json!({"role":"user","content":[{"type":"text","text":"帮我改脚本"}]}),
-            json!({"role":"assistant","content":[{"type":"text","text":"好"}]}),
-        ];
-        for i in 0..COMPACT_KEEP_TAIL * 2 {
-            history.push(json!({"role":"assistant","content":[{"type":"text","text":format!("m{i}")}]}));
-        }
-        let out = compact_history(&mut history, Compact::Force, 0);
-        assert!(out.dropped > 0, "Force 档必须真的丢了消息");
-        assert_eq!(
-            out.dropped_msgs.len(),
-            out.dropped,
-            "带出来的消息条数必须与 dropped 一致"
-        );
-        assert!(
-            out.dropped_msgs
-                .iter()
-                .any(|m| m["content"][0]["text"].as_str() == Some("好")),
-            "带出来的应当是**被丢掉的那段**（含那条 assistant 消息）"
-        );
-    }
-
-    /// 纯机械压缩返回 `pinned = 0`；钉了任务快照才为 1。
-    ///
-    /// 这个计数是回滚锚点 `base` 的修正项 —— 漏掉它，`finish_error` 的
-    /// `history.truncate(base)` 会多切掉一条真实历史。
-    #[test]
-    fn pinned_counts_the_synthetic_messages_inserted() {
-        // 不带 TodoWrite：不应插入任何合成消息
-        let mut plain = vec![json!({"role":"user","content":[{"type":"text","text":"hi"}]})];
-        for i in 0..COMPACT_KEEP_TAIL * 2 {
-            plain.push(json!({"role":"assistant","content":[{"type":"text","text":format!("m{i}")}]}));
-        }
-        let out = compact_history(&mut plain, Compact::Force, 0);
-        assert_eq!(out.pinned, 0, "没插合成消息时 pinned 必须是 0");
-
-        // 带 TodoWrite：会钉回一条快照 ⇒ pinned == 1
-        let mut with_todo = vec![
-            json!({"role":"user","content":[{"type":"text","text":"帮我改脚本"}]}),
-            json!({"role":"assistant","content":[{
-                "type":"tool_use","id":"t1","name":"TodoWrite",
-                "input":{"todos":[{"content":"a","status":"pending","activeForm":"a"}]}
-            }]}),
-            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}),
-        ];
-        for i in 0..COMPACT_KEEP_TAIL * 2 {
-            with_todo.push(json!({"role":"assistant","content":[{"type":"text","text":format!("m{i}")}]}));
-        }
-        let out = compact_history(&mut with_todo, Compact::Force, 0);
-        assert!(out.dropped > 0);
-        assert_eq!(out.pinned, 1, "钉了任务快照 ⇒ pinned 必须是 1");
-    }
-
-    /// 渲染进摘要的原文：**保留最近的内容**、按时间顺序、总量封顶。
-    #[test]
-    fn summary_input_keeps_the_newest_and_stays_under_the_cap() {
-        let dropped: Vec<Value> = (0..10)
-            .map(|i| {
-                json!({"role":"assistant","content":[{
-                    "type":"text","text":format!("m{i}:{}", "x".repeat(5_000))
-                }]})
-            })
-            .collect();
-        let rendered = render_dropped_for_summary(&dropped);
-
-        assert!(
-            rendered.chars().count() <= SUMMARY_MAX_INPUT_CHARS,
-            "必须封顶在 {SUMMARY_MAX_INPUT_CHARS} 字以内，实际 {}",
-            rendered.chars().count()
-        );
-        // 只剩 4 条放得下（4×~5005 = 20020），应当是被丢段里**最新的**那 4 条
-        for kept in ["m9:", "m8:", "m7:", "m6:"] {
-            assert!(rendered.contains(kept), "应当保留 {kept}");
-        }
-        assert!(!rendered.contains("m5:"), "超预算时应当丢掉更老的，不该包含 m5");
-
-        // 时间顺序：老的在前
-        let pos = |s: &str| rendered.find(s).unwrap();
-        assert!(pos("m6:") < pos("m7:") && pos("m7:") < pos("m8:") && pos("m8:") < pos("m9:"));
-    }
-
-    /// 工具调用在摘要输入里只留骨架（名字 + 截断的入参），空消息直接跳过。
-    #[test]
-    fn summary_input_skeletonises_tools_and_skips_empty_messages() {
-        let long = "y".repeat(5_000);
-        let msg = json!({"role":"assistant","content":[
-            {"type":"tool_use","id":"t1","name":"Cmd","input":{"command": long}},
-            {"type":"tool_result","tool_use_id":"t1","content": long},
-        ]});
-        let rendered = render_one_message_for_summary(&msg);
-        assert!(rendered.starts_with("assistant: [tool_use Cmd]"), "{rendered}");
-        assert!(rendered.contains("[tool_result]"));
-        assert!(
-            rendered.chars().count()
-                < RENDER_TOOL_INPUT_CHARS + RENDER_TOOL_RESULT_CHARS + 60,
-            "工具入参 / 结果都必须截断，实际 {} 字",
-            rendered.chars().count()
-        );
-
-        assert_eq!(render_one_message_for_summary(&json!({"role":"user","content":[]})), "");
-        assert_eq!(render_one_message_for_summary(&json!({"role":"user"})), "");
-    }
-
-    /// 没有可丢 / 可瘦的内容时，`restore_after_compaction` 一条网络请求都不发、一条合成消息都不插。
-    #[test]
-    fn restore_does_nothing_when_nothing_was_dropped_or_elided() {
-        let cfg = cfg_for_tests();
-        let dir = std::env::temp_dir().join(format!("lunac-concl-nop-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut history = vec![json!({"role":"user","content":[{"type":"text","text":"hi"}]})];
-        let added = restore_after_compaction(
-            &cfg,
-            &mut history,
-            &[],
-            &[],
-            tools::MemoryScope::Global,
-            1,
-            &dir,
-        );
-        assert_eq!(added, 0, "无丢无瘦 ⇒ 不插合成消息、不发请求");
-        assert_eq!(history.len(), 1, "不该改动历史");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 内容太短时跳过 —— 不值得为一点点东西花一次调用（单轮成本上限的一道闸）。
-    #[test]
-    fn tiny_dropped_regions_are_not_summarised() {
-        let cfg = cfg_for_tests();
-        let small = vec![json!({"role":"assistant","content":[{"type":"text","text":"很短"}]})];
-        assert!(
-            summarize_dropped(&cfg, &small, &test_meta()).is_none(),
-            "低于 SUMMARY_MIN_INPUT_CHARS 时不该调模型"
-        );
-    }
-
-    /// 造一段「Force 档必然 drain 掉中段的结论 / 失败尝试 / 文件指针」的历史。
-    fn history_with_droppable_conclusions() -> Vec<Value> {
-        let mut history = vec![
-            json!({"role":"user","content":[{"type":"text","text":"把 core-agent 的 parse_args 改对，文件在 src/main.rs"}]}),
-            json!({"role":"assistant","content":[
-                {"type":"tool_use","id":"b1","name":"Cmd","input":{"command":"cargo test --bins"}}
-            ]}),
-            json!({"role":"user","content":[
-                {"type":"tool_result","tool_use_id":"b1","is_error":true,"content":"error: cannot find macro parse_args_panics"}
-            ]}),
-        ];
-        for i in 0..COMPACT_KEEP_TAIL * 2 {
-            history.push(json!({"role":"assistant","content":[{"type":"text","text":format!("tail{i}")}]}));
-        }
-        history
-    }
-
-    /// **端到端（写入 + 检索 + 注入）**：触发一次真实压缩 ⇒ 索引出现条目（**失败那条带 `reason`**、
-    /// 指针字段正确），压缩后检索命中并把结论块注入到可变层。
-    ///
-    /// 走**确定性路径**（dropped 不足 `SUMMARY_MIN_INPUT_CHARS` ⇒ 摘要调用被跳过、不联网）。
-    #[test]
-    fn compaction_writes_index_and_reinjects_conclusions() {
-        let cfg = cfg_for_tests();
-        let dir = std::env::temp_dir().join(format!("lunac-concl-e2e-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-
-        let mut history = history_with_droppable_conclusions();
-        let out = compact_history(&mut history, Compact::Force, 0);
-        assert!(out.dropped > 0, "Force 档必须真的丢了中段");
-
-        let added = restore_after_compaction(
-            &cfg,
-            &mut history,
-            &out.dropped_msgs,
-            &out.elided_msgs,
-            tools::MemoryScope::Global,
-            1,
-            &dir,
-        );
-        assert!(added >= 1, "至少要把摘要 / 兜底清单钉回");
-
-        let entries = conclusions::load(&dir, tools::MemoryScope::Global);
-        let failed = entries
-            .iter()
-            .find(|e| e.status == conclusions::STATUS_FAILED)
-            .expect("失败尝试必须进索引（不得删 —— Manus：保留纠错证据）");
-        assert!(!failed.reason.is_empty(), "失败条目必须带 reason");
-        assert!(
-            failed.reason.contains("parse_args_panics"),
-            "reason 应当是错误文本：{}",
-            failed.reason
-        );
-        assert!(
-            entries.iter().any(|e| e
-                .refs
-                .iter()
-                .any(|r| r.kind == "command" && r.value.contains("cargo test"))),
-            "失败的 Cmd 要留 command 指针"
-        );
-
-        // 检索 + 注入：历史里出现结论块（可变层，紧随摘要之后，不在 0 号位）。
-        let injected = history
-            .iter()
-            .position(|m| {
-                m["content"][0]["text"]
-                    .as_str()
-                    .map(|t| t.starts_with(conclusions::INJECT_HEADER))
-                    .unwrap_or(false)
-            })
-            .expect("压缩后必须检索并注入结论块");
-        assert!(injected >= 1, "注入块不能在 0 号位（那是 head / 固定上下文块）");
-
-        // ③ 指针回注（§待办 3-16 P1-7）：被丢区间里的**可重跑**调用要列出来，
-        // 且排在结论索引之后（[摘要][结论][指针] 的固定顺序）。
-        let pointers = history
-            .iter()
-            .position(|m| {
-                m["content"][0]["text"]
-                    .as_str()
-                    .map(|t| t.starts_with(ptrblock::HEADER))
-                    .unwrap_or(false)
-            })
-            .expect("被丢区间含可重跑调用 ⇒ 必须回注指针块");
-        assert!(pointers > injected, "指针块必须排在结论索引之后");
-        let text = history[pointers]["content"][0]["text"].as_str().unwrap_or("");
-        assert!(
-            text.contains("Cmd cargo test --bins (re-runnable)"),
-            "指针块要带上原命令：{text}"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// **前缀不变量**：压缩 + 结论注入**只动可变层（history）** —— `system` 提示词（固定前缀）与
-    /// 历史开头的固定上下文块逐字节不变（`code-standards.md` §规范 6 / `forbidden.md` §禁用 45）。
-    #[test]
-    fn compaction_and_injection_leave_the_fixed_prefix_untouched() {
-        let cfg = cfg_for_tests();
-        let dir = std::env::temp_dir().join(format!("lunac-concl-prefix-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-
-        // 历史开头放一条固定上下文块（模拟 `context_block_message` 注入的那条）。
-        let ctx = context_block_message(
-            "# Background context (fixed for this session)\n- prefers tabs",
-        )
-        .unwrap();
-        let mut history = vec![ctx.clone()];
-        history.extend(history_with_droppable_conclusions());
-        let system_before = SYSTEM_PROMPT.to_string();
-
-        let out = compact_history(&mut history, Compact::Force, 0);
-        let _ = restore_after_compaction(
-            &cfg,
-            &mut history,
-            &out.dropped_msgs,
-            &out.elided_msgs,
-            tools::MemoryScope::Global,
-            1,
-            &dir,
-        );
-
-        // ① `system` 提示词（真的固定前缀）逐字节不变 —— 本函数根本不接收它，这里把意图钉住。
-        assert_eq!(SYSTEM_PROMPT, system_before);
-        // ② 历史开头那条固定上下文块逐字节不变（压缩保留 head；注入块不占 0 号位）。
-        assert_eq!(history[0], ctx, "history[0] 必须是原样的固定上下文块");
-        // ③ 结论块是可变层里的**独立 user 消息**（带固定表头）。
-        let injected = history
-            .iter()
-            .find(|m| {
-                m["content"][0]["text"]
-                    .as_str()
-                    .map(|t| t.starts_with(conclusions::INJECT_HEADER))
-                    .unwrap_or(false)
-            })
-            .expect("结论块必须注入");
-        assert_eq!(injected["role"].as_str(), Some("user"), "注入块是可变层的 user 文本消息");
-
-        // ④ 语义分层（S0）的 `Drop` 档也走一遍：前缀不变量必须一样成立。
-        //    造一段「噪声 ×3 → 用户诉求(L1) → 失败证据(L4) → 尾部」的历史，Drop 只丢噪声。
-        let mut h2 = vec![ctx.clone()];
-        for i in 0..3 {
-            h2.push(json!({"role":"assistant","content":[{"type":"text","text":format!("noise{i}")}]}));
-        }
-        h2.push(json!({"role":"user","content":[{"type":"text","text":"继续修 parse_args"}]}));
-        h2.push(json!({"role":"assistant","content":[
-            {"type":"tool_use","id":"b9","name":"Cmd","input":{"command":"cargo test"}}
-        ]}));
-        h2.push(json!({"role":"user","content":[
-            {"type":"tool_result","tool_use_id":"b9","is_error":true,"content":"error: boom"}
-        ]}));
-        for i in 0..COMPACT_KEEP_TAIL {
-            h2.push(json!({"role":"assistant","content":[{"type":"text","text":format!("t{i}")}]}));
-        }
-        let drop_out = compact_history(&mut h2, Compact::Drop, 0);
-        assert!(drop_out.dropped > 0, "Drop 档应当丢掉了噪声");
-        assert_eq!(SYSTEM_PROMPT, system_before);
-        assert_eq!(h2[0], ctx, "Drop 档下 history[0] 仍必须是原样的固定上下文块");
-        assert!(
-            h2.iter().any(|m| m["content"][0]["is_error"].as_bool() == Some(true)),
-            "Drop 档下失败证据（L4）仍在（前缀不变量与保证据同时成立）"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// **零新增调用**：压缩时结构化的结论提取**复用摘要那一次调用** —— 同一份模型响应既产出钉回
-    /// 历史的摘要，又产出进索引的结论；全程**只有一次** API 请求。
-    #[test]
-    fn structured_conclusions_reuse_the_single_summary_call() {
-        let body = format!(
-            "## Historical Task Snapshot\n继续改 parse_args\n\n{}\n\
-             [{{\"status\":\"failed\",\"conclusion\":\"试了 cargo test 不行\",\"reason\":\"cannot find macro\",\"keywords\":[\"parse_args\"],\"refs\":[{{\"kind\":\"file\",\"value\":\"src/main.rs\"}}]}}]\n{}",
-            conclusions::INDEX_BEGIN,
-            conclusions::INDEX_END
-        );
-        let canned =
-            json!({"content":[{"type":"text","text":body}],"usage":{"output_tokens":10}}).to_string();
-        let (endpoint, rx) = start_stub_server(canned);
-        let cfg = cfg_pointing_at(&endpoint);
-        let dir = std::env::temp_dir().join(format!("lunac-concl-call-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-
-        // dropped 要够长（>= `SUMMARY_MIN_INPUT_CHARS`）才触发那一次调用。
-        let dropped: Vec<Value> = (0..6)
-            .map(|i| {
-                json!({"role":"assistant","content":[{
-                    "type":"text","text":format!("m{i}:{}", "x".repeat(1_000))
-                }]})
-            })
-            .collect();
-        let mut history = vec![json!({"role":"user","content":[{"type":"text","text":"继续"}]})];
-
-        let _ = restore_after_compaction(
-            &cfg,
-            &mut history,
-            &dropped,
-            &[],
-            tools::MemoryScope::Global,
-            1,
-            &dir,
-        );
-
-        // ① 摘要钉回（来自这次调用）
-        assert!(
-            history
-                .iter()
-                .any(|m| m["content"][0]["text"]
-                    .as_str()
-                    .map(|t| t.starts_with(SUMMARY_HEADER))
-                    .unwrap_or(false)),
-            "摘要必须钉回"
-        );
-        // ② 结构化结论落进索引 —— **同一份响应既产摘要又产结论 = 复用那一次调用**
-        let entries = conclusions::load(&dir, tools::MemoryScope::Global);
-        assert!(
-            entries.iter().any(|e| e.status == conclusions::STATUS_FAILED
-                && e.refs.iter().any(|r| r.value == "src/main.rs")),
-            "结构化段必须进索引（否则模型侧结论提取没接上）"
-        );
-        // ③ 那一次请求确实发生（stub 只服务一次 ⇒ 它就是全部模型调用）
-        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok(), "必须发出且只发一次摘要请求");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -17610,25 +16213,32 @@ mod tests {
     }
 
     #[test]
-    fn backoff_grows_and_honours_retry_after() {
-        // 指数增长 + 抖动（0..250ms）
-        let first = retry_delay_ms(1, None);
-        let second = retry_delay_ms(2, None);
-        assert!((1_000..1_250).contains(&first), "首次退避应≈1s，实得 {first}");
-        assert!((2_000..2_250).contains(&second), "第二次应≈2s，实得 {second}");
+    fn backoff_schedule_is_capped_and_honours_retry_after() {
+        // CMD-084 P1-4：7 次重试的确定性序列 1s, 2s, 4s, 6s, 8s, 10s, 12s。
+        let expected = [1_000u64, 2_000, 4_000, 6_000, 8_000, 10_000, 12_000];
+        for (index, want) in expected.iter().enumerate() {
+            let got = retry_delay_ms(index + 1, None);
+            assert_eq!(got, *want, "第 {} 次退避", index + 1);
+        }
+        assert_eq!(MAX_API_RETRIES, expected.len(), "重试次数与退避序列必须对齐");
 
-        // 端点给的 Retry-After 优先，且被上限夹住
+        // 端点给的 Retry-After 优先，且被上限夹住。
         assert_eq!(retry_delay_ms(1, Some(7)), 7_000);
         assert_eq!(retry_delay_ms(1, Some(9_999)), RETRY_MAX_MS);
 
-        // 很大的 attempt 不会溢出、也不会超过上限
+        // 很大的 attempt 不会溢出、也不会超过上限。
         assert_eq!(retry_delay_ms(64, None), RETRY_MAX_MS);
     }
 
+    // CMD-064：`archive_artifacts` / `PREVIEW_OPENED` 已删除 —— 原先的
+    // `writes_files` / `touched_files` 判据也随之一并移除（落盘工具不再自动归档 /
+    // 自动开预览窗），所以这里不再有那两个单测。
+
     /// 思考只有开/关两态：只有明确的「关」才是关，认不出来的值一律当开
+    // 这些断言本身就是「把常量钉住」的回归护栏，常量折叠是刻意的。
+    #[allow(clippy::assertions_on_constants)]
     #[test]
-    fn thinking_is_a_two_state_switch() {
-        for off in ["off", " 0 ", "false"] {
+    fn thinking_is_a_two_state_switch() {        for off in ["off", " 0 ", "false"] {
             assert_eq!(thinking_from(Some(off)), Thinking::Disabled, "{off} 应为关");
         }
         for on in ["on", "", "8192", "whatever"] {
@@ -17654,10 +16264,110 @@ mod tests {
         assert!(THINKING_HEADROOM_TOKENS > 4096, "余量被改回会被截断的旧值");
         // 关档（无思考抢池子）仍用手收紧的基线
         assert_eq!(max_tokens_for(Thinking::Disabled), BASE_MAX_TOKENS);
-
         // 关档的降级终点是「不发字段」，绝不退到 adaptive（那等于反手把思考打开）
         assert_eq!(Thinking::Disabled.next(), Some(Thinking::Omit));
         assert_eq!(Thinking::Disabled.to_json(), Some(json!({ "type": "disabled" })));
+    }
+
+    /// CMD-078：`LUNAC_THINKING_EFFORT` 四档映射；未知 / 空值完全退回旧开关，
+    /// 不改变历史默认（`LUNAC_THINKING` 未设 = 开 8192）。
+    #[test]
+    fn thinking_effort_env_maps_to_budget_tokens() {
+        assert_eq!(
+            thinking_from_env_values(Some("off"), Some("on")),
+            Thinking::Disabled,
+            "显式 off 优先于旧开关的 on"
+        );
+        assert_eq!(
+            thinking_from_env_values(Some(" low "), None),
+            Thinking::Budget(2_048)
+        );
+        assert_eq!(
+            thinking_from_env_values(Some("medium"), None),
+            Thinking::Budget(4_096)
+        );
+        assert_eq!(
+            thinking_from_env_values(Some("HIGH"), None),
+            Thinking::Budget(12_288),
+            "大小写不敏感"
+        );
+        assert_eq!(
+            THINKING_EFFORT_OFF, 0,
+            "off 档的预算固定为 0（由 Disabled 表达）"
+        );
+        // 未知力度 ⇒ 旧开关生效
+        assert_eq!(
+            thinking_from_env_values(Some("turbo"), Some("off")),
+            Thinking::Disabled
+        );
+        // 力度缺失（未设置）⇒ 与改造前完全一致
+        assert_eq!(
+            thinking_from_env_values(None, None),
+            Thinking::Budget(THINKING_BUDGET)
+        );
+        assert_eq!(
+            thinking_from_env_values(Some(""), Some("on")),
+            Thinking::Budget(THINKING_BUDGET)
+        );
+        // 每一档都必须满足 budget_tokens < max_tokens
+        for budget in [
+            THINKING_EFFORT_LOW,
+            THINKING_EFFORT_MEDIUM,
+            THINKING_EFFORT_HIGH,
+        ] {
+            assert!(
+                budget < max_tokens_for(Thinking::Budget(budget)),
+                "budget {budget} 必须小于抬高后的 max_tokens"
+            );
+        }
+    }
+
+    /// CMD-084 P0-1：只读 explore 子代理自动降档 —— 父代理 medium/high ⇒ low；
+    /// 父代理 low/off ⇒ off；非 explore 角色保持父档。
+    #[test]
+    fn explore_subagents_downgrade_thinking_effort() {
+        assert_eq!(
+            subagent_thinking_plan(
+                super::subagent_role::Role::Explore,
+                Thinking::Budget(THINKING_EFFORT_MEDIUM)
+            ),
+            Thinking::Budget(THINKING_EFFORT_LOW),
+            "父代理 medium ⇒ explore 降到 low"
+        );
+        assert_eq!(
+            subagent_thinking_plan(
+                super::subagent_role::Role::Explore,
+                Thinking::Budget(THINKING_EFFORT_HIGH)
+            ),
+            Thinking::Budget(THINKING_EFFORT_LOW),
+            "父代理 high ⇒ explore 降到 low"
+        );
+        assert_eq!(
+            subagent_thinking_plan(
+                super::subagent_role::Role::Explore,
+                Thinking::Budget(THINKING_EFFORT_LOW)
+            ),
+            Thinking::Disabled,
+            "父代理 low ⇒ explore 直接关档"
+        );
+        assert_eq!(
+            subagent_thinking_plan(super::subagent_role::Role::Explore, Thinking::Disabled),
+            Thinking::Disabled,
+            "父代理 off ⇒ explore 保持 off"
+        );
+        for role in [
+            super::subagent_role::Role::General,
+            super::subagent_role::Role::Coding,
+            super::subagent_role::Role::Review,
+            super::subagent_role::Role::Research,
+        ] {
+            assert_eq!(
+                subagent_thinking_plan(role, Thinking::Budget(THINKING_EFFORT_HIGH)),
+                Thinking::Budget(THINKING_EFFORT_HIGH),
+                "{} 必须保留父代理的思考档",
+                role.as_str()
+            );
+        }
     }
 
     /// 「按轮思考覆盖」（2026-10-09）：**只认 `off`** —— 其余值一律 `None`（用全局开关）。
@@ -17743,43 +16453,128 @@ mod tests {
         assert_eq!(history[0]["content"][0]["tool_use_id"], "t1");
     }
 
-    /// 空历史手动压缩：必须回一条 elided/dropped 均为 0 的 context_compacted，
-    /// 且**不得**被塞进 TRIMMED_MARKER 之类的合成消息（Force 档对空历史会做那件事）。
-    #[test]
-    fn manual_compact_on_empty_history_receipts_zero_without_pollution() {
-        let cfg = cfg_for_tests();
-        let mut history: Vec<Value> = Vec::new();
-        let (ev, compacted) =
-            manual_compact(&cfg, &mut history, &std::env::temp_dir(), tools::MemoryScope::Global);
-        let ev = ev.expect("空历史也必须补发一条回执");
-        assert!(!compacted, "空历史不算压动过（不该触发记忆快照刷新）");
-        assert_eq!(ev["type"], "system");
-        assert_eq!(ev["subtype"], "context_compacted");
-        assert_eq!(ev["elided"], 0);
-        assert_eq!(ev["dropped"], 0);
-        assert!(history.is_empty(), "空历史不得被插进合成消息");
+    // ── CMD-038：回合级取消（`TURN_CANCEL`）────────────────────────
+
+    /// `TURN_CANCEL` 是**进程级**事实，本模块的几条取消测试必须串行跑。
+    static CANCEL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn cancel_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        CANCEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// 无可压缩内容时的手动压缩：历史逐字节不变，但仍补发 0/0 回执
-    /// （compact_history 只在真压动时才发事件，回执缺口由 manual_compact 补上）。
+    /// 置位 / 复位 / 句柄读写必须是**同一份事实**：置位后静态量与 `Arc` 句柄都读到 true。
+    ///
+    /// 这条钉住的是「两处各存一份状态」这个最可能的退化：那样 stdin 线程置位、
+    /// `ForkSpec` 看到的却还是 false，前台子代理照跑不误。
     #[test]
-    fn manual_compact_receipts_zero_when_nothing_to_compress() {
-        let cfg = cfg_for_tests();
-        let mut history = vec![
-            json!({"role":"user","content":[{"type":"text","text":"hi"}]}),
-            json!({"role":"assistant","content":[{"type":"text","text":"hello"}]}),
-        ];
-        let before = history.clone();
-        let (ev, compacted) =
-            manual_compact(&cfg, &mut history, &std::env::temp_dir(), tools::MemoryScope::Global);
-        let ev = ev.expect("压不动也要补发回执");
-        assert!(!compacted, "没压动就不该触发记忆快照刷新");
-        assert_eq!(ev["type"], "system");
-        assert_eq!(ev["subtype"], "context_compacted");
-        assert_eq!(ev["elided"], 0);
-        assert_eq!(ev["dropped"], 0);
-        assert_eq!(history, before, "没有可压缩内容时历史必须逐字节不变");
+    fn turn_cancel_flag_and_handle_are_one_fact() {
+        let _g = cancel_test_guard();
+        clear_turn_cancel();
+        let handle = turn_cancel_handle();
+        assert!(!turn_cancelled());
+        assert!(!handle.load(Ordering::SeqCst));
+
+        request_turn_cancel();
+        assert!(turn_cancelled(), "静态量必须被置位");
+        assert!(handle.load(Ordering::SeqCst), "ForkSpec 看到的句柄必须同时为真");
+
+        clear_turn_cancel();
+        assert!(!turn_cancelled());
+        assert!(!handle.load(Ordering::SeqCst));
     }
+
+    /// `TURN_ACTIVE` 必须只在 `run_query` 内部为真，退出（含提前 `return` / panic
+    /// 之外的任意路径）后立刻复位。
+    ///
+    /// stdin 线程那条兜底判的就是它：为真 ⇒ 本轮自己会发 `result`，别插手；为假 ⇒
+    /// 已经空闲，必须补发合成 `result{subtype:stopped}`，否则前端永远停在「正在停止…」。
+    /// 退化的后果是单向的 —— 忘记复位会让兜底永远不触发，正好是那个 bug 本身。
+    #[test]
+    fn turn_active_is_true_only_inside_a_turn() {
+        let _g = cancel_test_guard();
+        assert!(!turn_active(), "测试起点必须空闲");
+        {
+            let _guard = TurnActiveGuard::arm();
+            assert!(turn_active(), "进入回合后必须为真");
+        }
+        assert!(!turn_active(), "守卫 Drop 之后必须复位（提前 return 也走这条路）");
+    }
+
+    /// 退避等待必须**在取消后立刻返回 true**，不许等满整个退避；
+    #[test]
+    fn sleep_or_cancel_aborts_promptly_on_cancel() {
+        let _g = cancel_test_guard();
+        clear_turn_cancel();
+        // 没被取消：睡满 150ms（大于 100ms 的时间片，走过一次「看标志」）。
+        let t0 = Instant::now();
+        assert!(!sleep_or_cancel(Duration::from_millis(150)));
+        assert!(t0.elapsed() >= Duration::from_millis(150));
+
+        // 另一个线程在 50ms 后按下停止：必须**在一个时间片内**返回，而不是等满 5s。
+        let t1 = Instant::now();
+        let ticker = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(50));
+            request_turn_cancel();
+        });
+        assert!(sleep_or_cancel(Duration::from_secs(5)), "取消后必须返回 true");
+        ticker.join().unwrap();
+        assert!(
+            t1.elapsed() < Duration::from_secs(1),
+            "取消必须立刻生效，实测 {:?}",
+            t1.elapsed()
+        );
+        clear_turn_cancel();
+    }
+
+    /// 快速取消会抢在 `drain_steering` 之前收口，队列里可能留着一条 `pause`：
+    /// 它必须被丢掉，**否则下一次提问一进轮首就自我暂停**；其他消息一条都不许丢。
+    #[test]
+    fn cancelled_turn_drops_only_stale_pauses() {
+        let _g = cancel_test_guard();
+        let (tx, rx) = mpsc::channel();
+        tx.send(json!({"type":"pause"})).unwrap();
+        tx.send(json!({
+            "type": "user",
+            "message": { "role": "user", "content": [{ "type": "text", "text": "下一问" }] },
+        }))
+        .unwrap();
+        tx.send(json!({"type":"pause"})).unwrap();
+        tx.send(json!({"type":"compact"})).unwrap();
+        let mut backlog = VecDeque::new();
+        let dropped = drain_cancelled_pauses(&rx, &mut backlog);
+        assert_eq!(dropped, 2, "两条 pause 都必须被丢");
+        assert_eq!(backlog.len(), 2, "非 pause 消息必须原样留给主循环");
+        assert!(matches!(stdin_kind(&backlog[0]), StdinKind::User));
+        assert!(matches!(stdin_kind(&backlog[1]), StdinKind::Compact));
+    }
+
+    /// 「停止」只杀**前台**命令：已移交后台的那条必须原封不动（用户从待办清单单独取消）。
+    ///
+    /// 表是进程级全局量，测完清空，避免影响其他用例。
+    #[test]
+    fn pause_stops_foreground_shells_but_spares_backgrounded_ones() {
+        let _g = cancel_test_guard();
+        let fg = Arc::new(tools::ShellControl::new("tool-fg"));
+        let bg = Arc::new(tools::ShellControl::new("tool-bg"));
+        bg.handed_off.store(true, Ordering::Relaxed);
+        {
+            let mut m = SHELL_CONTROLS.lock().unwrap_or_else(|e| e.into_inner());
+            m.clear();
+            m.insert("tool-fg".to_string(), Arc::clone(&fg));
+            m.insert("tool-bg".to_string(), Arc::clone(&bg));
+        }
+        assert_eq!(stop_foreground_shells(), 1, "只有前台那一条该被置位");
+        assert!(fg.stop.load(Ordering::Relaxed), "前台命令必须被置 stop");
+        assert!(
+            !bg.stop.load(Ordering::Relaxed),
+            "已移交后台的命令不许被回合级停止顺手杀掉"
+        );
+        {
+            let mut m = SHELL_CONTROLS.lock().unwrap_or_else(|e| e.into_inner());
+            m.clear();
+        }
+    }
+
 
     fn call(name: &str) -> (String, String, Value) {
         ("id".into(), name.into(), json!({}))
@@ -17823,6 +16618,7 @@ mod tests {
         assert_eq!(batches[1], (BatchKind::Serial, 2..3), "Write 必须独占一批");
         assert_eq!(batches[2], (BatchKind::ReadOnly, 3..5));
     }
+
 
     /// 单元素的只读段不标并行（省一次线程 spawn，行为与串行完全一致）
     #[test]
@@ -17984,7 +16780,7 @@ mod tests {
 
         let note = "[image image/png, 0 KB] look at it directly; this line is only metadata.";
         let text = format!("{}{}\n{}\n", tools::IMAGE_SENTINEL, png.display(), note);
-        let blk = tool_result_block("t1", text, false);
+        let blk = tool_result_block("Read", "t1", text, false);
         assert_eq!(blk["type"], "tool_result");
         let content = blk["content"].as_array().expect("哨兵命中应产出块数组");
         assert_eq!(content.len(), 2, "先是说明文本，再是图片块");
@@ -17997,13 +16793,13 @@ mod tests {
         // 路径不存在 ⇒ 退回纯文本
         let missing =
             format!("{}{}\n note\n", tools::IMAGE_SENTINEL, dir.join("nope.png").display());
-        let blk = tool_result_block("t2", missing, false);
+        let blk = tool_result_block("Read", "t2", missing, false);
         assert!(blk["content"].is_string(), "读图失败应退回字符串内容");
 
         // 普通文本照旧、is_error 时不走哨兵
-        assert_eq!(tool_result_block("t3", "hello".into(), false)["content"], "hello");
+        assert_eq!(tool_result_block("Read", "t3", "hello".into(), false)["content"], "hello");
         let as_err = format!("{}{}\n note\n", tools::IMAGE_SENTINEL, png.display());
-        assert!(tool_result_block("t4", as_err, true)["content"].is_string());
+        assert!(tool_result_block("Read", "t4", as_err, true)["content"].is_string());
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -18136,6 +16932,7 @@ mod tests {
     /// 至少要覆盖 `MAX_SUBAGENT_ROUNDS` 轮 × 每轮最多 2 条转发消息 × 单条上限
     /// `SUBAGENT_EVENT_ITEM_CHARS`。轮数从 8 提到 20 后，旧的 2_000_000（≈10 条满额块）会在
     /// 正常的多轮子代理上更早撞顶 ⇒ 本断言把「上限 ↔ 轮数」的匹配关系钉住。
+    #[allow(clippy::assertions_on_constants)]
     #[test]
     fn subtask_forward_total_budget_matches_max_rounds() {
         assert!(
@@ -18166,13 +16963,31 @@ mod tests {
 
     // ── 子代理撞墙：轮数上限 / 收口提示 / 部分报告可见性（2026-10-16）──────────
 
-    /// 行为证据 ①＋④：默认轮数 = 20；复盘 fork 仍 4 轮且保持静默。
+    /// 行为证据 ①＋④（CMD-084 收紧）：默认硬上限 = 15 轮（explore 由角色取 10），
+    /// 复盘 fork 仍 4 轮且保持静默。
     #[test]
-    fn subagent_round_ceiling_is_20_and_review_stays_4_silent() {
-        assert_eq!(MAX_SUBAGENT_ROUNDS, 20, "子代理的轮数上限应为 20");
+    #[allow(clippy::assertions_on_constants)]
+    fn subagent_round_ceiling_is_15_and_review_stays_4_silent() {
+        assert_eq!(MAX_SUBAGENT_ROUNDS, 15, "子代理默认硬上限应为 15");
         assert_eq!(MAX_REVIEW_ROUNDS, 4, "复盘 fork 的轮数上限必须保持 4");
         assert!(!REVIEW_EMIT_SUBTASK, "复盘 fork 必须保持静默（零 task_event）");
         assert!(AGENT_EMIT_SUBTASK && FORK_SKILL_EMIT_SUBTASK, "前台两条路径都转发");
+    }
+
+    /// CMD-084 P0-1：`explore` 软收口在第 6 轮、硬上限第 10 轮；实现类 10/15。
+    #[test]
+    fn explore_subagent_soft_wrap_fires_at_round_six() {
+        let (soft, hard) = super::subagent_role::Role::Explore.round_caps();
+        assert_eq!((soft, hard), (6, 10));
+        let due: Vec<usize> = (1..=hard)
+            .filter(|round| subagent_soft_wrap_due(*round, soft))
+            .collect();
+        assert_eq!(due, vec![6], "软收口只在第 6 轮触发一次");
+
+        let (soft, hard) = super::subagent_role::Role::Coding.round_caps();
+        assert_eq!((soft, hard), (10, 15));
+        assert!(subagent_soft_wrap_due(10, soft));
+        assert!(!subagent_soft_wrap_due(9, soft));
     }
 
     /// 行为证据 ②：收口提示**恰在倒数第二轮**（`round == max_rounds - 1`）注入一次，
@@ -18262,13 +17077,17 @@ mod tests {
             history: Vec::new(),
             spent: 0,
         });
-        let ev = task_done_event("task-1", &full, 12);
+        let ev = task_done_event("task-1", &full, 12, &Value::Null);
         assert_eq!(ev["type"], "system");
         assert_eq!(ev["subtype"], "task_done");
         assert_eq!(ev["task_id"], "task-1");
         assert_eq!(ev["ok"], true);
         assert_eq!(ev["partial"], false, "未撞墙时 partial 不为 true");
         assert_eq!(ev["ms"], 12);
+        assert!(
+            ev.get("agent_name").is_none(),
+            "无专职字段时事件形状必须与改造前一致"
+        );
 
         let wall: Result<SubagentOutcome, String> = Ok(SubagentOutcome {
             text: "partial".into(),
@@ -18276,14 +17095,55 @@ mod tests {
             history: Vec::new(),
             spent: 0,
         });
-        let ev = task_done_event("task-2", &wall, 34);
+        let ev = task_done_event("task-2", &wall, 34, &Value::Null);
         assert_eq!(ev["ok"], true, "撞墙仍是 Ok 分支 ⇒ ok 为真");
         assert_eq!(ev["partial"], true, "撞墙时 partial 必须为 true");
 
         let err: Result<SubagentOutcome, String> = Err("boom".into());
-        let ev = task_done_event("task-3", &err, 5);
+        let ev = task_done_event("task-3", &err, 5, &Value::Null);
         assert_eq!(ev["ok"], false);
         assert_eq!(ev["partial"], false, "失败不是「部分报告」");
+    }
+
+    /// CMD-051：`Agent` 的三类事件都带齐六件专职字段（`tool_use_id` / `agent_name` /
+    /// `role` / `reused` / `custom_prompt` / `allowed_tools`），且工具名来自**裁剪后**的
+    /// 工具集 —— 前端靠它画能力标签，安全靠它证明「白名单只会收窄」。
+    #[test]
+    fn agent_events_carry_specialist_meta() {
+        let resolved = subagent_role::ResolvedSpecialist {
+            name: "SQL 迁移审计".into(),
+            role: subagent_role::Role::Explore,
+            system_prompt: "只报 blocking".into(),
+            allowed_tools: vec!["Read".into(), "Grep".into(), "Write".into()],
+            reused: true,
+        };
+        let defs = vec![json!({"name": "Read"}), json!({"name": "Grep"})];
+        let meta = agent_event_meta(Some("tu-9"), &resolved, &defs);
+        assert_eq!(meta["tool_use_id"], "tu-9");
+        assert_eq!(meta["agent_name"], "SQL 迁移审计");
+        assert_eq!(meta["role"], "explore");
+        assert_eq!(meta["reused"], true);
+        assert_eq!(meta["custom_prompt"], "只报 blocking");
+        assert_eq!(
+            meta["allowed_tools"],
+            json!(["Read", "Grep"]),
+            "事件里的工具名必须取自裁剪后的集合（Write 不在里面）"
+        );
+
+        // 事件合并：四个 subtype 都能挂上同一份字段。
+        let ev = with_meta(json!({"type": "system", "subtype": "task_started"}), &meta);
+        assert_eq!(ev["agent_name"], "SQL 迁移审计");
+        let ev = with_meta(json!({"type": "system", "subtype": "task_progress"}), &meta);
+        assert_eq!(ev["subtype"], "task_progress");
+        assert_eq!(ev["tool_use_id"], "tu-9");
+        let done = task_done_event("task-9", &Err("x".into()), 3, &meta);
+        assert_eq!(done["agent_name"], "SQL 迁移审计");
+        let bg = background_task_done_event("task-9", &Err("x".into()), 3, false, &meta);
+        assert_eq!(bg["reused"], true);
+        assert_eq!(bg["background"], true);
+        // 没有 `tool_use_id` 时收敛成空串（前端判「挂不上」用同一判据）。
+        let bare = agent_event_meta(None, &resolved, &defs);
+        assert_eq!(bare["tool_use_id"], "");
     }
 
     /// 行为证据 ③（日志部分）：撞墙日志的单一真相源带齐 `task_id`、上限种类与用量
@@ -18315,4 +17175,36 @@ mod tests {
         assert!(with_text.starts_with("已经写好的正文"), "不能覆盖已有正文: {with_text}");
         assert!(with_text.contains("工具轮次"), "要追加停止原因: {with_text}");
     }
+
+    /// CMD-071：`SessionSearch` 的 `tag` / `turn_range` 参数必须真的进入宿主请求，
+    /// 且 `turn_range` 接受闭区间 / 单轮两种写法、拒绝 0 与倒序。
+    #[test]
+    fn session_search_params_carry_tag_and_turn_range() {
+        let params = session_search_params(&json!({
+            "query": "登录流程",
+            "tag": "frontend",
+            "tags": ["auth", "frontend", ""],
+            "turn_range": " 12 - 18 ",
+            "session": "2026-11-30",
+        }))
+        .expect("合法参数必须构造成功");
+        assert_eq!(params["query"], "登录流程");
+        assert_eq!(params["limit"], SESSION_SEARCH_DEFAULT_LIMIT);
+        assert_eq!(params["tags"], json!(["auth", "frontend"]), "tag 必须并入 tags 并去重");
+        assert_eq!(params["turn_range"], "12-18");
+        assert_eq!(params["session"], "2026-11-30");
+
+        let single = session_search_params(&json!({ "query": "x", "turn_range": "7" }))
+            .expect("单轮写法合法");
+        assert_eq!(single["turn_range"], "7");
+
+        for bad in ["0", "18-12", "a-b"] {
+            assert!(
+                session_search_params(&json!({ "query": "x", "turn_range": bad })).is_err(),
+                "非法 turn_range 必须报错: {bad}"
+            );
+        }
+        assert!(session_search_params(&json!({ "query": "  " })).is_err(), "query 不能为空");
+    }
+
 }

@@ -8,6 +8,7 @@ import 'dart:ffi';
 
 import 'package:ffi/ffi.dart';
 
+import '../platform/host_log.dart';
 import '../platform/native_bridge.dart';
 import 'search_result.dart';
 
@@ -108,7 +109,7 @@ void warmUpSearchIndex() {
   try {
     library.lookupFunction<_IndexInitC, _IndexInitDart>('lunac_index_init')();
   } catch (_) {
-    // 旧版库：忽略。
+    // 旧版库：忽略（缺符号是预期分支，不刷日志）。
   }
 }
 
@@ -143,6 +144,7 @@ class NativeSearchBackend implements SearchBackend {
           library.lookupFunction<_SystemCatalogC, _SystemCatalogDart>(
               'lunac_system_catalog');
     } catch (_) {
+      // 旧版库没有这三个符号 = 预期分支，静默退化为紧凑搜索。
       _searchApps = null;
       _searchFiles = null;
       _systemCatalog = null;
@@ -175,8 +177,10 @@ class NativeSearchBackend implements SearchBackend {
         return const [];
       }
       return _parseResults(raw.toDartString());
-    } catch (_) {
+    } catch (e) {
       // 坏 JSON / 坏指针都按「这次没结果」处理，下一次查询还能继续用。
+      // 原文进日志：界面不显示，但排查时不能什么都不留。
+      hostLogWarn('[search] lunac_search failed: $e');
       return const [];
     } finally {
       if (raw != nullptr) {
@@ -202,7 +206,8 @@ class NativeSearchBackend implements SearchBackend {
         return const [];
       }
       return _parseResults(raw.toDartString());
-    } catch (_) {
+    } catch (e) {
+      hostLogWarn('[search] lunac_search_apps failed: $e');
       return const [];
     } finally {
       if (raw != nullptr) {
@@ -233,7 +238,8 @@ class NativeSearchBackend implements SearchBackend {
         return const [];
       }
       return _parseResults(raw.toDartString());
-    } catch (_) {
+    } catch (e) {
+      hostLogWarn('[search] lunac_search_files failed: $e');
       return const [];
     } finally {
       if (raw != nullptr) {
@@ -282,7 +288,8 @@ class NativeSearchBackend implements SearchBackend {
         );
       }
       return entries;
-    } catch (_) {
+    } catch (e) {
+      hostLogWarn('[search] lunac_system_catalog failed: $e');
       return const [];
     } finally {
       if (raw != nullptr) {
@@ -306,7 +313,8 @@ class NativeSearchBackend implements SearchBackend {
         1 => SearchActionOutcome.unknown,
         _ => SearchActionOutcome.failed,
       };
-    } catch (_) {
+    } catch (e) {
+      hostLogWarn('[search] lunac_run_action failed: $e');
       return SearchActionOutcome.failed;
     } finally {
       malloc.free(idPtr);

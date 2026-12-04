@@ -115,7 +115,7 @@ pub fn measure(exe_root: &Path) -> Result<MeasuredResponse, String> {
             }
             let inter: Vec<f32> = mono
                 .iter()
-                .flat_map(|v| std::iter::repeat(*v as f32).take(channels as usize))
+                .flat_map(|v| std::iter::repeat_n(*v as f32, channels as usize))
                 .collect();
             if through_chain {
                 player.append(player::tuned_buffer(
@@ -202,14 +202,14 @@ fn make_sweep(rate: f64) -> Vec<f64> {
 /// 起一条采集线程，返回「就绪信号」与 join 句柄（句柄给出 mono 化的样本）。
 ///
 /// 就绪信号发的是 `Ok(())` **在 `Start()` 成功之后** —— 调用方据此才出声。
-#[cfg(windows)]
-fn spawn_capture(
-    secs: f64,
-    expected_rate: f64,
-) -> (
+/// 采集线程返回：就绪信号通道 + join 句柄（句柄给出 mono 化的样本）。
+type CaptureParts = (
     mpsc::Receiver<Result<(), String>>,
     std::thread::JoinHandle<Result<Vec<f64>, String>>,
-) {
+);
+
+#[cfg(windows)]
+fn spawn_capture(secs: f64, expected_rate: f64) -> CaptureParts {
     let (tx, rx) = mpsc::channel::<Result<(), String>>();
     let handle = std::thread::spawn(move || match capture_blocking(secs, expected_rate, &tx) {
         Ok(v) => Ok(v),
@@ -614,8 +614,8 @@ mod tests {
             n as f64
         };
         let quarter = seg / 4;
-        let f_early = count(lead, lead + quarter) as f64 / (quarter as f64 / rate);
-        let f_late = count(lead + seg - quarter, lead + seg) as f64 / (quarter as f64 / rate);
+        let f_early = count(lead, lead + quarter) / (quarter as f64 / rate);
+        let f_late = count(lead + seg - quarter, lead + seg) / (quarter as f64 / rate);
         assert!(
             f_late > f_early * 5.0,
             "扫频的频率没有随时间是上升的（前 {f_early:.0}Hz / 后 {f_late:.0}Hz）"

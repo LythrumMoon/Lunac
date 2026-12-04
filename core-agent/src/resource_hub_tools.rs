@@ -207,14 +207,14 @@ pub fn validate_source(source: &Value) -> Value {
                 ));
             }
         }
-        if !obj.get("list").map_or(false, Value::is_object) {
+        if !obj.get("list").is_some_and(Value::is_object) {
             errors.push(format!("rule.{section}.list 必须是选择器对象"));
         }
         let Some(fields) = obj.get("fields").filter(|v| v.is_object()) else {
             errors.push(format!("rule.{section}.fields 必须是非空对象"));
             continue;
         };
-        if fields.as_object().map_or(true, |f| f.is_empty()) {
+        if fields.as_object().is_none_or(|f| f.is_empty()) {
             errors.push(format!("rule.{section}.fields 不能为空"));
         }
         for (field, spec) in fields.as_object().into_iter().flatten() {
@@ -226,7 +226,7 @@ pub fn validate_source(source: &Value) -> Value {
             let selector = selector.unwrap();
             let has_one = ["css", "xpath", "jsonPath"]
                 .iter()
-                .any(|key| selector.get(*key).and_then(Value::as_str).map_or(false, |s| !s.trim().is_empty()));
+                .any(|key| selector.get(*key).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()));
             if !has_one {
                 errors.push(format!(
                     "rule.{section}.fields.{field}.selector 至少要写 css / xpath / jsonPath 之一"
@@ -414,11 +414,11 @@ pub fn diagnose(ctx: &crate::tools::Ctx, input: &Value) -> Result<Value, String>
                 selector
                     .and_then(|s| s.get("css"))
                     .and_then(Value::as_str)
-                    .map_or(false, |s| !s.trim().is_empty())
+                    .is_some_and(|s| !s.trim().is_empty())
                     || selector
                         .and_then(|s| s.get("xpath"))
                         .and_then(Value::as_str)
-                        .map_or(false, |s| !s.trim().is_empty())
+                        .is_some_and(|s| !s.trim().is_empty())
             })
         })
         .unwrap_or(false);
@@ -476,6 +476,51 @@ fn merged_headers(manifest: &Value, request: &Value) -> Vec<(String, String)> {
     out
 }
 
+/// 诊断请求的 SSRF 守卫（CMD-028 P1-27）。
+///
+/// 为什么必须有：诊断会替用户去打**来源站点自己声明的** `request.url` / `baseUrl`，
+/// 而那张规则（RSP）可能来自第三方。只校验**入口** URL 是不够的 —— 一个公网域名回
+/// `302 Location: http://169.254.169.254/latest/meta-data/` 或
+/// `http://127.0.0.1:8080/admin` 就把请求引到了本机 / 云元数据服务上，而我们的
+/// 「看起来一切正常」还会把响应体（含元数据凭据）如实带回来。
+///
+/// 两道：
+///   ① 入口 URL 判一次（`ensure_public_http_url`）；
+///   ② **每一跳重定向都判一次** —— 这就是 `Policy::custom` 的用途：它拿得到每一跳的
+///      `Attempt`，非公网目标直接 `error` 终止（reqwest 会把 `error` 变成请求失败，
+///      不会继续跟随）。上限仍是 3 跳。
+fn ensure_public_http_url(url: &str) -> Result<(), String> {
+    let u = reqwest::Url::parse(url).map_err(|e| format!("URL 不合法：{e}"))?;
+    match u.scheme() {
+        "http" | "https" => {}
+        s => return Err(format!("只允许 http / https，实际是 {s}")),
+    }
+    let host = u.host_str().ok_or("URL 里没有主机名")?;
+    if crate::mcp_oauth::host_is_internal(host) {
+        return Err(format!("目标 {host} 是本机 / 内网地址，诊断不向那里发请求"));
+    }
+    Ok(())
+}
+
+/// 重定向策略：每跳都要求「https（或回环以外的 http）+ 公网主机」。
+fn ssrf_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 3 {
+            return attempt.error("重定向超过 3 跳");
+        }
+        let next = attempt.url().clone();
+        let host = next.host_str().unwrap_or("").to_string();
+        if !matches!(next.scheme(), "http" | "https") {
+            return attempt.error("重定向到了非 http(s) 协议");
+        }
+        if crate::mcp_oauth::host_is_internal(&host) {
+            // 这一条是本函数存在的理由：入口是公网域名，但下一跳指向本机 / 内网。
+            return attempt.error(format!("重定向指向内网地址 {host}，已拒绝跟随"));
+        }
+        attempt.follow()
+    })
+}
+
 fn fetch_probe(
     url: &str,
     method: &str,
@@ -483,11 +528,24 @@ fn fetch_probe(
     body: Option<&str>,
     extra: &Value,
 ) -> Value {
-    let client = match reqwest::blocking::Client::builder()
-        .timeout(DIAGNOSE_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::limited(3))
-        .build()
-    {
+    // ① 入口先判（重定向守卫挡不住「一开始就填内网」的情况）。
+    if let Err(why) = ensure_public_http_url(url) {
+        return json!({
+            "ok": false,
+            "stage": "guard",
+            "url": url,
+            "errors": [why],
+            "hint": "来源规则的 request.url / baseUrl 必须是公网 http(s) 地址。",
+            "extra": extra,
+        });
+    }
+    // ② 客户端：共享 HTTP 层（代理按真实 URL 判定）+ **逐跳 SSRF 守卫**。
+    let client = match crate::http::blocking_client_with(
+        crate::http::Kind::Fetch,
+        url,
+        DIAGNOSE_TIMEOUT,
+        Some(|b| b.redirect(ssrf_redirect_policy())),
+    ) {
         Ok(c) => c,
         Err(e) => {
             return json!({

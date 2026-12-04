@@ -1,7 +1,9 @@
-// 沙箱盘：JSON 解码契约 + 面板空态（无桥接时如实显示不可用）。
+// 工作区预览：JSON 解码契约 + 面板空态（无桥接时如实显示不可用）。
 //
 // 统计 / 预览 / 清空的真实行为由 Rust 单测覆盖
 // （`app-flutter/rust/src/sandbox.rs`）。
+import 'dart:io';
+
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -10,33 +12,33 @@ import 'package:lunac/platform/sandbox.dart';
 import 'package:lunac/search/sandbox_panel.dart';
 import 'package:lunac/theme.dart';
 
+
 void main() {
-  test('status decodes usage, quota and the over-quota flag', () {
+  test('status decodes usage and the read-only flag', () {
     final status = SandboxStatus.fromJson(const {
-      'path': r'D:\Lunac\temp\transStorage',
+      'path': r'D:\Lunac\sandbox\workspace',
       'exists': true,
       'usedBytes': 256,
-      'quotaBytes': 512,
       'fileCount': 3,
       'dirCount': 1,
+      'readOnly': false,
       'truncated': false,
       'error': '',
     });
-    expect(status.path, endsWith('transStorage'));
+    expect(status.path, endsWith('workspace'));
     expect(status.exists, isTrue);
-    expect(status.usageRatio, 0.5);
-    expect(status.overQuota, isFalse);
-    final over = SandboxStatus.fromJson(const {
+    expect(status.usedBytes, 256);
+    expect(status.readOnly, isFalse);
+    final project = SandboxStatus.fromJson(const {
       'usedBytes': 600,
-      'quotaBytes': 512,
+      'readOnly': true,
     });
-    expect(over.usageRatio, 1.0);
-    expect(over.overQuota, isTrue);
+    expect(project.readOnly, isTrue);
   });
 
-  test('listing decodes nested entries and depth', () {
+  test('listing decodes nested entries and the read-only flag', () {
     final listing = SandboxListing.fromJson(const {
-      'path': r'D:\Lunac\temp\transStorage',
+      'path': r'D:\cc\lunac-master',
       'entries': [
         {'path': 'demo', 'name': 'demo', 'isDir': true, 'size': 0},
         {
@@ -48,12 +50,13 @@ void main() {
         },
       ],
       'usedBytes': 42,
-      'quotaBytes': 1024,
+      'readOnly': true,
     });
     expect(listing.entries, hasLength(2));
     expect(listing.entries[0].isDir, isTrue);
     expect(listing.entries[1].depth, 1);
     expect(listing.entries[1].size, 42);
+    expect(listing.readOnly, isTrue);
   });
 
   test('file preview decodes text / image / errors', () {
@@ -123,6 +126,98 @@ void main() {
     expect(diffWorkspaceFingerprints(after, after), isEmpty);
   });
 
+  testWidgets('project workspace is read-only: no clear or new-file actions', (
+    tester,
+  ) async {
+    const listing = SandboxListing(
+      path: r'D:\cc\lunac-master',
+      readOnly: true,
+      usedBytes: 42,
+      entries: [
+        SandboxEntry(
+          path: 'lib/main.dart',
+          name: 'main.dart',
+          isDir: false,
+          size: 42,
+          modifiedMs: 1700000000000,
+        ),
+      ],
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildLunacTheme(),
+        home: Scaffold(
+          body: SandboxPanel(
+            loadStatus: () => const SandboxStatus(
+              path: r'D:\cc\lunac-master',
+              exists: true,
+              usedBytes: 42,
+              fileCount: 1,
+              readOnly: true,
+            ),
+            loadListing: () => listing,
+            loadFile: (path) => const SandboxFile(
+              ok: true,
+              kind: 'text',
+              name: 'main.dart',
+              size: 42,
+              text: 'void main() {}',
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.text('项目 · 只读'), findsWidgets);
+    expect(find.text('清空'), findsNothing);
+    expect(find.text('确认清空'), findsNothing);
+    expect(find.text('main.dart'), findsOneWidget);
+  });
+
+  testWidgets('AI artifact tab uses the absolute source path and appears in the feed', (
+    tester,
+  ) async {
+    final dir = Directory.systemTemp.createTempSync('lunac-artifact-');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final file = File('${dir.path}${Platform.pathSeparator}out.txt')
+      ..writeAsStringSync('hello artifact');
+    final pending = <PreviewTabRequest>[
+      PreviewTabRequest(title: 'out.txt', kind: 'file', target: file.path),
+    ];
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildLunacTheme(),
+        home: Scaffold(
+          body: SandboxPanel(
+            loadStatus: () => const SandboxStatus(
+              path: r'D:\Unused',
+              exists: true,
+              usedBytes: 0,
+            ),
+            loadListing: () => const SandboxListing(
+              path: r'D:\Unused',
+              entries: [],
+            ),
+            pullTabs: () {
+              final out = List<PreviewTabRequest>.of(pending);
+              pending.clear();
+              return out;
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 1100));
+    expect(find.text('hello artifact'), findsOneWidget, reason: '直接读原文件');
+    expect(file.existsSync(), isTrue, reason: '预览不能移动/复制源文件');
+
+    await tester.tap(find.text('工作区').last);
+    await tester.pump();
+    expect(find.text('AI 产出与修改（1）'), findsOneWidget);
+    expect(find.text(file.path), findsOneWidget);
+  });
+
   testWidgets('panel lists recent files and previews one on tap', (
     tester,
   ) async {
@@ -138,7 +233,6 @@ void main() {
         ),
       ],
       usedBytes: 42,
-      quotaBytes: 1024,
     );
     final opened = <String>[];
     await tester.pumpWidget(
@@ -150,7 +244,6 @@ void main() {
               'path': r'D:\Lunac\temp\transStorage',
               'exists': true,
               'usedBytes': 42,
-              'quotaBytes': 1024,
               'fileCount': 1,
               'recent': [
                 {
@@ -201,9 +294,65 @@ void main() {
       ),
     );
     await tester.pump();
-    expect(find.text('沙箱盘'), findsOneWidget);
+    // `forbidden.md` #1：标题不叫「沙箱盘」，改叫「受控工作区」。
+    expect(find.text('受控工作区'), findsOneWidget);
     expect(find.text('不可用（rust 桥接未加载）'), findsWidgets);
     // 定时器（2 秒轮询）要随面板销毁一起取消，否则测试会报 pending timer。
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  // CMD-027 P1-3：抓帧定时器只在 `app` 标签激活时存在。
+  // 判据是「没有任何 pending timer」—— 非应用标签下如果还挂着 1.5s 周期定时器，
+  // `pumpWidget(SizedBox())` 之后测试框架会报 pending timer，这条用例就会红。
+  testWidgets('app capture poller only runs while the app tab is active', (
+    tester,
+  ) async {
+    var delivered = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildLunacTheme(),
+        home: Scaffold(
+          body: SandboxPanel(
+            loadStatus: () => SandboxStatus.fromJson(const {
+              'path': r'D:\Lunac\temp\transStorage',
+              'exists': true,
+              'usedBytes': 0,
+            }),
+            loadListing: () => const SandboxListing(
+              path: r'D:\Lunac\temp\transStorage',
+              entries: [],
+              usedBytes: 0,
+
+            ),
+            pullTabs: () {
+              if (delivered) {
+                return const [];
+              }
+              delivered = true;
+              return const [
+                PreviewTabRequest(
+                  title: '记事本',
+                  kind: 'app',
+                  target: 'notepad.exe',
+                ),
+              ];
+            },
+          ),
+        ),
+      ),
+    );
+    // 初始停在「工作区」标签：此时不该有抓帧定时器。
+    await tester.pump();
+    expect(find.text('预览: 记事本'), findsNothing);
+
+    // 1 秒轮询把 agent 的预览请求送进来 ⇒ 切到 app 标签，抓帧定时器才起来。
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('预览: 记事本'), findsWidgets);
+
+    // 切回「工作区」：定时器必须停掉（关掉面板时不留 pending timer）。
+    await tester.tap(find.text('工作区').first);
+    await tester.pump();
     await tester.pumpWidget(const SizedBox());
     await tester.pump();
   });
@@ -221,13 +370,12 @@ void main() {
               'path': r'D:\Lunac\temp\transStorage',
               'exists': true,
               'usedBytes': 0,
-              'quotaBytes': 1024,
             }),
             loadListing: () => const SandboxListing(
               path: r'D:\Lunac\temp\transStorage',
               entries: [],
               usedBytes: 0,
-              quotaBytes: 1024,
+
             ),
             // 只交一次，模拟 Rust 队列的 take 语义。
             pullTabs: () {
@@ -276,13 +424,12 @@ void main() {
               'path': r'D:\Lunac\temp\transStorage',
               'exists': true,
               'usedBytes': 0,
-              'quotaBytes': 1024,
             }),
             loadListing: () => const SandboxListing(
               path: r'D:\Lunac\temp\transStorage',
               entries: [],
               usedBytes: 0,
-              quotaBytes: 1024,
+
             ),
             pullTabs: () => const [],
           ),
@@ -316,13 +463,12 @@ void main() {
               'path': r'D:\Lunac\temp\transStorage',
               'exists': true,
               'usedBytes': 0,
-              'quotaBytes': 1024,
             }),
             loadListing: () => const SandboxListing(
               path: r'D:\Lunac\temp\transStorage',
               entries: [],
               usedBytes: 0,
-              quotaBytes: 1024,
+
             ),
             pullTabs: () {
               if (delivered) {
@@ -379,13 +525,12 @@ void main() {
               'path': r'D:\Lunac\temp\transStorage',
               'exists': true,
               'usedBytes': 0,
-              'quotaBytes': 1024,
             }),
             loadListing: () => const SandboxListing(
               path: r'D:\Lunac\temp\transStorage',
               entries: [],
               usedBytes: 0,
-              quotaBytes: 1024,
+
             ),
             // 一次塞满，触发标签条横向溢出。
             pullTabs: () {
@@ -433,6 +578,60 @@ void main() {
     await tester.pump();
 
     expect(position.pixels, greaterThan(0));
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('kind == computer 的预览请求开出实时画布标签（CMD-042）', (
+    tester,
+  ) async {
+    var delivered = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildLunacTheme(),
+        home: Scaffold(
+          body: SandboxPanel(
+            loadStatus: () => SandboxStatus.fromJson(const {
+              'path': r'D:\Lunac\temp\transStorage',
+              'exists': true,
+              'usedBytes': 0,
+            }),
+            loadListing: () => const SandboxListing(
+              path: r'D:\Lunac\temp\transStorage',
+              entries: [],
+              usedBytes: 0,
+
+            ),
+            pullTabs: () {
+              if (delivered) {
+                return const [];
+              }
+              delivered = true;
+              return const [
+                PreviewTabRequest(
+                  title: '后台浏览器',
+                  kind: 'computer',
+                  target: 'cu-7',
+                ),
+              ];
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+
+    // 标签出现，并被选中。
+    expect(find.text('后台浏览器'), findsWidgets);
+    final canvas = tester.widgetList<ComputerUseCanvas>(
+      find.byType(ComputerUseCanvas),
+    );
+    expect(canvas, hasLength(1));
+    expect(canvas.first.sessionId, 'cu-7');
+    // 标签图标用的是桌面窗口那个，不是文件夹。
+    expect(find.byIcon(Icons.desktop_windows_outlined), findsWidgets);
 
     await tester.pumpWidget(const SizedBox());
     await tester.pump();

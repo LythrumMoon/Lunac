@@ -27,7 +27,7 @@ const MAX_FIELD_CHARS: usize = 4_000;
 const MAX_PREVIEW_BYTES: usize = 256 * 1024;
 
 fn export_dir(root: &Path) -> PathBuf {
-    root.join("ModuleData").join("exports")
+    crate::paths::ai_exports_dir(root)
 }
 
 /// 只保留 `[A-Za-z0-9_-]`，其余一律换成 `_`（防路径拼串）。
@@ -516,13 +516,13 @@ mod tests {
     }
 
     #[test]
-    fn export_writes_a_jsonl_file_under_module_data() {
+    fn export_writes_a_jsonl_file_under_the_ai_exports_bucket() {
         let root = temp_root("write");
         let raw = export_json(&root, &session());
         let result: Value = serde_json::from_str(&raw).expect("json");
         assert_eq!(result["ok"], true, "{}", result["error"]);
         let path = PathBuf::from(result["path"].as_str().unwrap());
-        assert!(path.starts_with(root.join("ModuleData").join("exports")));
+        assert!(path.starts_with(root.join("state").join("apps").join("ai").join("exports")));
         assert!(path.to_string_lossy().ends_with(".jsonl"));
         assert!(
             !path.with_extension("jsonl.tmp").exists(),

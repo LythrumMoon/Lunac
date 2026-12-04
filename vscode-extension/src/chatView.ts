@@ -18,6 +18,7 @@ import { spawn, ChildProcessWithoutNullStreams } from "child_process";
 import { existsSync } from "fs";
 import { join } from "path";
 import { resolveConfig } from "./providers";
+import { agentBaseUrl } from "./endpoints";
 
 export function registerChatView(context: vscode.ExtensionContext) {
   const provider = new ChatViewProvider(context);
@@ -100,12 +101,12 @@ class CliAgentSession {
     let env: NodeJS.ProcessEnv = { ...process.env };
     try {
       const cfg = resolveConfig(provider);
-      const base = cfg.apiUrl.replace(/\/+$/, "");
-      // Providers whose agent endpoint is NOT base+"/anthropic" (e.g. Zhipu)
-      // are handled via lunac.apiUrl already pointing at that route.
+      // Same rule as the desktop host: drop a trailing `/v1` before appending
+      // `/anthropic`, otherwise defaults like `https://api.moonshot.cn/v1`
+      // become `.../v1/anthropic/v1/messages`.
       env = {
         ...process.env,
-        LUNAC_AGENT_BASE_URL: provider === "anthropic" ? base : `${base}/anthropic`,
+        LUNAC_AGENT_BASE_URL: agentBaseUrl(provider, cfg.apiUrl),
         LUNAC_AGENT_TOKEN: cfg.apiKey,
         LUNAC_AGENT_MODEL: cfg.model,
       };

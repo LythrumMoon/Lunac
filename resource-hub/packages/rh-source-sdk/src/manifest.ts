@@ -120,8 +120,10 @@ function readStringMap(value: unknown, field: string): Record<string, string> {
 function readRateLimit(value: unknown): { rps: number; burst: number } | undefined {
   if (value === undefined || value === null) return undefined;
   if (!isRecord(value)) fail("rateLimit 必须是对象");
-  const rps = Number(value.rps);
-  const burst = Number(value.burst);
+  if (typeof value.rps !== "number") fail("rateLimit.rps 必须是数值");
+  if (typeof value.burst !== "number") fail("rateLimit.burst 必须是数值");
+  const rps = value.rps;
+  const burst = value.burst;
   if (!Number.isFinite(rps) || rps <= 0) fail("rateLimit.rps 必须是正数");
   if (!Number.isFinite(burst) || burst <= 0) fail("rateLimit.burst 必须是正数");
   return { rps, burst };

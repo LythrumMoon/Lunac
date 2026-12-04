@@ -303,6 +303,8 @@ fn with_stderr(detail: &str, stderr: &str) -> String {
 }
 
 /// 组装工具返回的 JSON 文本（**恒为 JSON**，与 `CronList` / `TaskList` 同风格）。
+// 每个入参都是返回 JSON 的一个固定字段，逐个传与 schema 一一对应。
+#[allow(clippy::too_many_arguments)]
 fn report(
     path: &Path,
     language: Option<&str>,
@@ -627,6 +629,10 @@ fn respond<T: Transport>(t: &mut T, msg: &Value) -> std::io::Result<()> {
 /// stderr 也由后台线程收着，失败时把尾巴带给调用方（说明「为什么起不来」）。
 struct ProcClient {
     child: Child,
+    /// 进程树句柄（CMD-028 P1-26）。`node` 起的语言服务器**总是**带子进程
+    /// （tsserver / pyright 的工作进程），只杀 `cmd` / `node` 会把它们剩在机器上。
+    /// 一直武装到 `Drop`：LSP 客户端没有「正常留在后台」的语义。
+    tree: crate::process_tree::ProcessTree,
     stdin: ChildStdin,
     rx: Receiver<Value>,
     stderr: std::sync::Arc<std::sync::Mutex<String>>,
@@ -695,6 +701,7 @@ impl ProcClient {
             });
         }
         Ok(Self {
+            tree: crate::process_tree::ProcessTree::attach(&child),
             child,
             stdin,
             rx,
@@ -730,6 +737,8 @@ impl Drop for ProcClient {
         // 尽量走协议收尾（shutdown / exit），失败就直接杀 —— 绝不留孤儿进程。
         let _ = self.send(&json!({ "jsonrpc": "2.0", "id": 9_999, "method": "shutdown", "params": Value::Null }));
         let _ = self.send(&json!({ "jsonrpc": "2.0", "method": "exit", "params": Value::Null }));
+        // CMD-028 P1-26：先按整棵树收（`node` 的工作进程也一起），再兜底 kill 直接子进程。
+        self.tree.kill_all();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -1092,7 +1101,7 @@ mod tests {
     #[ignore = "需要本机可用 rust-analyzer；手动跑（见注释里的命令）"]
     fn lsp_real_server_smoke() {
         let Some(ra) = find_on_path("rust-analyzer") else {
-            eprintln!("skip: rust-analyzer 不在 PATH 上");
+            elog!("skip: rust-analyzer 不在 PATH 上");
             return;
         };
         // rustup 的 shim 在「工具链里没装 rust-analyzer 组件」时会直接报错退出 —— 先探一下。
@@ -1100,7 +1109,7 @@ mod tests {
         match probe {
             Ok(o) if o.status.success() => {}
             _ => {
-                eprintln!("skip: {} 不可用（可能是没装组件的 rustup shim）", ra.display());
+                elog!("skip: {} 不可用（可能是没装组件的 rustup shim）", ra.display());
                 return;
             }
         }
@@ -1124,7 +1133,7 @@ mod tests {
             &json!({ "file_path": file.to_str().unwrap(), "timeout": 90_000 }),
         )
         .expect("LSP 不得抛硬错误");
-        eprintln!("LSP smoke => {out}");
+        elog!("LSP smoke => {out}");
         let v: Value = serde_json::from_str(&out).expect("必须是 JSON");
         assert_eq!(v["reason"], "ok", "应拿到诊断（{out}）");
         assert!(
@@ -1145,6 +1154,7 @@ mod tests {
             locked: false,
             deny_read_dirs: Vec::new(),
             worktree: Arc::new(Mutex::new(None)),
+            workspace: Arc::new(Mutex::new(None)),
             plan_phase: Arc::new(AtomicBool::new(false)),
             tool_output: None,
             shell_control: None,

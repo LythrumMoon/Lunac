@@ -11,7 +11,7 @@
 //! REALITY（需要自写 TLS 1.3，`reality.rs`）。
 
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -28,11 +28,38 @@ pub trait Stream: Read + Write + Send {
         let _ = timeout;
         Ok(())
     }
+
+    /// 「读侧 / 写侧能不能拆成两个独立句柄」—— 透传能不能做到**真全双工**取决于它。
+    ///
+    /// 裸 `TcpStream` 可以（`try_clone` 得到指向同一 socket 的第二个句柄，读写互不阻塞）；
+    /// TLS / 协议包装 / WS 帧层都**不能**（它们有共享的加解密与帧状态，拆开会串数据）。
+    /// 默认 `None`，只有确实安全的类型才覆盖。
+    fn try_clone_stream(&self) -> Option<BoxStream> {
+        None
+    }
+
+    /// 半关闭写侧（默认不做：包装流的写侧不是 socket 本身）。
+    fn shutdown_write(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl Stream for TcpStream {
     fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         TcpStream::set_read_timeout(self, timeout)
+    }
+
+    fn try_clone_stream(&self) -> Option<BoxStream> {
+        TcpStream::try_clone(self)
+            .ok()
+            .map(|stream| Box::new(stream) as BoxStream)
+    }
+
+    /// 半关闭写侧：上行方向结束后让远端看到 EOF，同时保留读侧继续收尾巴。
+    ///
+    /// 只有「写侧就是 socket 本身」的流才允许；TLS / WS 一旦 shut 写侧就整条废了。
+    fn shutdown_write(&mut self) -> io::Result<()> {
+        self.shutdown(Shutdown::Write)
     }
 }
 
@@ -47,10 +74,20 @@ pub type BoxStream = Box<dyn Stream>;
 /// 拨号超时（v1 是 12s；这里保持同量级，失败要**快速**而不是挂死）。
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(12);
 
+/// 握手阶段（TLS / WS / HTTP / REALITY）的读超时上限。
+///
+/// 拨号成功后**必须**给每一层握手一个上限（P1）：对端接受 TCP 之后不再回一个字节
+/// （黑洞 / 中间设备拦 TLS）时，阻塞读会一直挂着 —— 面板上表现为「连接中」永远转，
+/// 而 `DIAL_TIMEOUT` 只覆盖 connect 本身。握手完成后由 [`connect_transport`] 清掉。
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
 pub fn connect_tcp(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
     let mut last = io::Error::new(io::ErrorKind::NotFound, "没有可用地址");
-    for addr in (host, port).to_socket_addrs()? {
-        match TcpStream::connect_timeout(&addr, timeout) {
+    for addr in dial_addresses(host, port)? {
+        // TUN 接管路由时必须先把 socket 钉到物理网卡再 connect（见 `connect_tcp_outbound`）。
+        // TUN 没开时走标准 `connect_timeout`：那条路径经过长期验证，不能因为多了个
+        // 可选功能就把它换掉（自造 socket 一旦行为有偏差，普通代理会整体失灵）。
+        match connect_tcp_auto(addr, timeout) {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
                 let _ = stream.set_read_timeout(None);
@@ -61,6 +98,218 @@ pub fn connect_tcp(host: &str, port: u16, timeout: Duration) -> io::Result<TcpSt
         }
     }
     Err(last)
+}
+
+/// 拨号地址列表。
+///
+/// TUN 接管后**不能**用 `to_socket_addrs()`：系统 DNS 已被我们改成 `198.18.0.2`，
+/// 拿去拨号的会是 `198.18.x.x` 这种假地址 —— 直连的路由会打到不存在的目标，拨节点
+/// 等于把节点域名指回自己的 TUN。所以这里走 [`tun_win::resolve_ipv4_direct`]，
+/// 直接问真实上游。TUN 没开时行为与原来**逐字一致**。
+fn dial_addresses(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    #[cfg(windows)]
+    if super::tun_win::is_tun_active() {
+        if host.parse::<std::net::IpAddr>().is_ok() {
+            // 已经是字面 IP：交给标准路径（该带方括号的会正常处理）。
+            return Ok((host, port).to_socket_addrs()?.collect());
+        }
+        let addresses = super::tun_win::resolve_ipv4_direct(host).map_err(|reason| {
+            io::Error::new(io::ErrorKind::NotFound, format!("解析 {host} 失败：{reason}"))
+        })?;
+        if addresses.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{host} 没有可用地址"),
+            ));
+        }
+        return Ok(addresses
+            .into_iter()
+            .map(|address| SocketAddr::from((address, port)))
+            .collect());
+    }
+    Ok((host, port).to_socket_addrs()?.collect())
+}
+
+/// 按「TUN 是否接管路由」二选一：
+///   · TUN 未开启 → 标准 [`TcpStream::connect_timeout`]（久经验证，零行为变化）；
+///   · TUN 已开启 → [`connect_tcp_outbound`]（先钉物理网卡再 connect，防环路）。
+///
+/// 这个分叉是**必须**的：TUN 关闭时绝不能用自造 socket 替换标准路径。
+fn connect_tcp_auto(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    #[cfg(windows)]
+    if super::tun_win::is_tun_active() {
+        return connect_tcp_outbound(addr, timeout);
+    }
+    TcpStream::connect_timeout(&addr, timeout)
+}
+
+#[cfg(test)]
+mod outbound_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// 自造 socket 的那条路必须和标准路径**行为一致**：连得上、能收发。
+    ///
+    /// 这条测试直接钉住 `connect_tcp_outbound`（不依赖 TUN 是否开启），因为它的最大
+    /// 风险是「自造 socket 与 std 的 socket 语义不同」。
+    #[test]
+    #[cfg(windows)]
+    fn the_outbound_socket_path_connects_and_transfers_data() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑本地端口");
+        let addr = listener.local_addr().expect("读端口");
+        let worker = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0u8; 4];
+                if stream.read_exact(&mut buffer).is_ok() {
+                    let _ = stream.write_all(&buffer);
+                }
+            }
+        });
+        let mut stream = connect_tcp_outbound(addr, Duration::from_secs(3)).expect("必须连得上");
+        stream.write_all(b"ping").expect("必须写得进去");
+        let mut out = [0u8; 4];
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("设读超时");
+        stream.read_exact(&mut out).expect("必须读回来");
+        assert_eq!(&out, b"ping");
+        let _ = worker.join();
+    }
+
+    /// TUN 关闭时 `connect_tcp` 必须走标准路径（不用自造 socket）。
+    #[test]
+    fn the_standard_path_is_used_when_tun_is_off() {
+        #[cfg(windows)]
+        {
+            super::super::tun_win::disarm_outbound();
+            assert!(!super::super::tun_win::is_tun_active());
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑本地端口");
+        let addr = listener.local_addr().expect("读端口");
+        let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&connected);
+        let worker = std::thread::spawn(move || {
+            if listener.accept().is_ok() {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
+        let stream = connect_tcp("127.0.0.1", addr.port(), Duration::from_secs(3))
+            .expect("标准路径必须连得上");
+        assert!(stream.set_nodelay(true).is_ok());
+        drop(stream);
+        let _ = worker.join();
+        assert!(connected.load(std::sync::atomic::Ordering::Acquire), "对端必须接受连接");
+    }
+}
+
+/// TUN 在接管路由时拨号：**先把 socket 钉到物理网卡，再 connect**。
+///
+/// 为什么不能「先连再钉」：`connect` 一旦发出去，内核就已经按当时的路由表选了出口 —
+/// TUN 的 `0.0.0.0/1` 路由会把这条连接直接送回我们自己的 TUN，代理就把包喂给自己了。
+/// 所以顺序必须是 create → `IP_UNICAST_IF` → connect，三件事不能拆开。
+///
+/// 只处理 IPv4（`IP_UNICAST_IF` 是 v4 选项）；IPv6 目的地与「TUN 未开启」都走普通
+/// 路径，行为与 [`connect_tcp`] 完全一致。
+#[cfg(windows)]
+fn connect_tcp_outbound(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    use std::os::windows::io::FromRawSocket;
+    use windows::Win32::Networking::WinSock::{
+        connect, getsockopt, WSAGetLastError, WSAPoll, WSASocketW, WSAPOLLFD, AF_INET,
+        INVALID_SOCKET, IPPROTO_TCP, POLLWRNORM, SOCKADDR, SOCKADDR_IN, SOL_SOCKET, SO_ERROR,
+        SOCK_STREAM, WSAEWOULDBLOCK,
+    };
+
+    let SocketAddr::V4(v4) = addr else {
+        return TcpStream::connect_timeout(&addr, timeout);
+    };
+    // `WSA_FLAG_OVERLAPPED`（0x1）是**必须**的：std 在 Windows 上建的 socket 全部带
+    // 这个标志，交回来的句柄没有它时 `try_clone` / 后续阻塞读会表现异常
+    // （实测：握手正常，透传阶段读超时）。
+    const WSA_FLAG_OVERLAPPED: u32 = 0x01;
+    let socket = unsafe {
+        WSASocketW(
+            AF_INET.0 as i32,
+            SOCK_STREAM.0,
+            IPPROTO_TCP.0,
+            None,
+            0,
+            WSA_FLAG_OVERLAPPED,
+        )
+    }
+    .map_err(|e| io::Error::other(format!("创建 socket 失败：{e}")))?;
+    if socket == INVALID_SOCKET {
+        return Err(io::Error::other("创建 socket 失败：句柄无效"));
+    }
+    // 句柄从这里交给 `TcpStream`，所有失败路径都由它的 `Drop` 负责关闭。
+    let stream = unsafe {
+        TcpStream::from_raw_socket(socket.0 as std::os::windows::io::RawSocket)
+    };
+
+    // 关键的一步：先绑物理出口（TUN 没开时这是空操作）。
+    super::tun_win::bind_outbound_ipv4_socket(socket.0 as usize);
+
+    stream.set_nonblocking(true)?;
+    let mut raw = SOCKADDR_IN {
+        sin_family: AF_INET,
+        sin_port: v4.port().to_be(),
+        ..Default::default()
+    };
+    // `S_addr` 的**内存字节序**必须就是点分顺序（网络序）。用 `from_ne_bytes`：它保证
+    // 把八位组按原顺序摆进内存；用 `from_be_bytes` 会得到 `1.0.0.127`（实测踩过）。
+    raw.sin_addr.S_un.S_addr = u32::from_ne_bytes(v4.ip().octets());
+    // SAFETY：`SOCKADDR` 与 `SOCKADDR_IN` 前 2 字节都是家族字段，winsock 只按族
+    // 解释后续字节，`namelen` 给出准确长度。
+    let sockaddr = unsafe { std::mem::transmute::<SOCKADDR_IN, SOCKADDR>(raw) };
+    let len = std::mem::size_of::<SOCKADDR_IN>() as i32;
+    let rc = unsafe { connect(socket, &sockaddr, len) };
+    if rc != 0 {
+        let code = unsafe { WSAGetLastError() };
+        // 非阻塞 connect：`WSAEWOULDBLOCK` 是「正在路上」，等它可写。
+        if code != WSAEWOULDBLOCK {
+            return Err(io::Error::other(format!("connect 立即失败（WSA {code:?}）")));
+        }
+    }
+
+    // 等可写（成功与失败都会在可写上体现），再用 `SO_ERROR` 取真实结果。
+    let mut poll = WSAPOLLFD {
+        fd: socket,
+        events: POLLWRNORM,
+        revents: POLLWRNORM,
+    };
+    let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
+    let ready = unsafe { WSAPoll(&raw mut poll, 1, millis) };
+    match ready {
+        0 => return Err(io::Error::new(io::ErrorKind::TimedOut, "connect 超时")),
+        n if n > 0 => {}
+        _ => return Err(io::Error::last_os_error()),
+    }
+    let mut so_error = 0i32;
+    let mut so_len = std::mem::size_of::<i32>() as i32;
+    let ok = unsafe {
+        getsockopt(
+            socket,
+            SOL_SOCKET,
+            SO_ERROR,
+            windows::core::PSTR((&raw mut so_error).cast()),
+            &raw mut so_len,
+        )
+    };
+    if ok != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if so_error != 0 {
+        return Err(io::Error::other(format!("connect 失败（WSA {so_error}）")));
+    }
+    stream.set_nonblocking(false)?;
+    let _ = stream.set_nodelay(true);
+    // std 在 Windows 上建的 socket 都带 `WSA_FLAG_OVERLAPPED`，交回来的句柄也必须带上：
+    // 非阻塞 → 阻塞 的切换不会重置它，但这里显式记录一次，便于日后排查。
+    Ok(stream)
+}
+
+#[cfg(not(windows))]
+fn connect_tcp_outbound(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    TcpStream::connect_timeout(&addr, timeout)
 }
 
 /// 包一层 TLS。`allow_insecure` 同时放宽证书链与主机名（v1 `skip-cert-verify` 同口径）。
@@ -152,9 +401,10 @@ pub fn connect_ws(
     };
     let host = if ws.host.trim().is_empty() {
         if port == 80 || port == 443 {
-            server.to_string()
+            super::strip_brackets(server).to_string()
         } else {
-            format!("{server}:{port}")
+            // IPv6 必须带方括号，否则 `Host:` 里的主机与端口分不开（P1）。
+            super::authority(server, port)
         }
     } else {
         ws.host.trim().to_string()
@@ -229,9 +479,9 @@ pub fn connect_http(
     };
     let host = if http.host.trim().is_empty() {
         if port == 80 || port == 443 {
-            server.to_string()
+            super::strip_brackets(server).to_string()
         } else {
-            format!("{server}:{port}")
+            super::authority(server, port)
         }
     } else {
         http.host.trim().to_string()
@@ -328,10 +578,15 @@ pub fn connect_transport(node: &Node) -> Result<BoxStream, String> {
     }
     let tcp = connect_tcp(&node.server, node.port, DIAL_TIMEOUT)
         .map_err(|e| format!("连接节点 {}:{} 失败：{e}", node.server, node.port))?;
+    // 握手阶段统一设读超时（P1）：TLS / WS / HTTP / REALITY 任一层的对端如果只是
+    // 「接了 TCP 却不说话」，阻塞读会永久挂起。整条传输建立完成后由下面清掉。
+    let _ = tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
     let stream: BoxStream = Box::new(tcp);
     // REALITY：**替换** TLS 层（不是叠加）—— 它自己要把认证写进 ClientHello。
     if node.reality.is_some() {
-        return super::reality::connect(stream, node);
+        let stream = super::reality::connect(stream, node)?;
+        let _ = stream.set_read_timeout(None);
+        return Ok(stream);
     }
     let stream = wrap_tls(stream, &node.tls, &node.server)?;
     if node.ws.is_some() && node.http.is_some() {
@@ -339,14 +594,27 @@ pub fn connect_transport(node: &Node) -> Result<BoxStream, String> {
     }
     if let Some(ws) = &node.ws {
         let tunnel = connect_ws(stream, ws, &node.server, node.port)?;
+        let _ = tunnel.set_read_timeout(None);
         return Ok(Box::new(tunnel));
     }
     if let Some(http) = &node.http {
         let tunnel = connect_http(stream, http, &node.server, node.port)?;
+        let _ = tunnel.set_read_timeout(None);
         return Ok(Box::new(tunnel));
     }
+    let _ = stream.set_read_timeout(None);
     Ok(stream)
 }
+
+/// WebSocket 单帧载荷上限（16 MiB）。
+///
+/// 帧头里的长度是**对端说了算**的：旧实现直接 `offset + length` 与 `Vec::with_capacity`
+/// 一起用，一个 `0x7FFFFFFFFFFFFFFF` 就能让 `offset + length` 整数溢出、或让分配直接
+/// OOM/panic（P1）。超过上限一律当协议错误断开。
+const WS_MAX_FRAME: u64 = 16 * 1024 * 1024;
+
+/// 读缓冲上限：帧数据收齐之前最多攒这么多（超过即判对端不守协议）。
+const WS_MAX_BUFFER: usize = WS_MAX_FRAME as usize + 64 * 1024;
 
 /// WebSocket 帧包装：写时加掩码，读时解帧（服务端帧不带掩码）。
 pub struct WsTunnel {
@@ -372,7 +640,7 @@ impl WsTunnel {
         }
         let mut mask = [0u8; 4];
         getrandom::getrandom(&mut mask)
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "生成掩码失败"))?;
+            .map_err(|_| io::Error::other("生成掩码失败"))?;
         frame.extend_from_slice(&mask);
         for (index, byte) in data.iter().enumerate() {
             frame.push(byte ^ mask[index % 4]);
@@ -410,19 +678,30 @@ impl WsTunnel {
         if masked {
             offset += 4;
         }
-        if buffer.len() < offset + length as usize {
+        // 长度是**对端说的**：先卡上限再算偏移，避免溢出 / 巨额分配（P1）。
+        if length > WS_MAX_FRAME {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("WebSocket 帧长 {length} 超上限（{WS_MAX_FRAME}）"),
+            ));
+        }
+        let length = length as usize;
+        let total = offset.checked_add(length).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "WebSocket 帧长度溢出")
+        })?;
+        if buffer.len() < total {
             return Ok(None);
         }
-        let mut data = buffer[offset..offset + length as usize].to_vec();
+        let mut data = buffer[offset..total].to_vec();
         if masked {
             let mask = &buffer[offset - 4..offset];
             for (index, byte) in data.iter_mut().enumerate() {
                 *byte ^= mask[index % 4];
             }
         }
-        self.read_buffer.drain(..offset + length as usize);
+        self.read_buffer.drain(..total);
         match opcode {
-            0x0 | 0x1 | 0x2 => {
+            0x0..=0x2 => {
                 self.payload.extend_from_slice(&data);
                 Ok(Some(()))
             }
@@ -469,6 +748,13 @@ impl Read for WsTunnel {
                 return Ok(0);
             }
             self.read_buffer.extend_from_slice(&chunk[..read]);
+            // 缓冲上限：对端一直发「声明很长却永远发不完」的帧时不能吃光内存。
+            if self.read_buffer.len() > WS_MAX_BUFFER {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("WebSocket 读缓冲超过 {WS_MAX_BUFFER} 字节"),
+                ));
+            }
         }
     }
 }
@@ -719,8 +1005,8 @@ mod tests {
             "127.0.0.1",
             addr.port(),
         )
-        .err()
-        .expect("403 必须拒绝");
+        .map(|_| ())
+        .expect_err("403 必须拒绝");
         assert!(error.contains("403"), "{error}");
         handle.join().unwrap();
     }

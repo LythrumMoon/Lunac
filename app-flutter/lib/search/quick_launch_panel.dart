@@ -16,7 +16,9 @@ import '../platform/app_window.dart';
 import '../platform/quick_launch.dart';
 import '../platform/shell_actions.dart';
 import '../theme.dart';
+import '../widgets/lunac_controls.dart';
 import 'attachment_chip.dart';
+import 'folder_picker.dart';
 
 /// v1 `quicklaunch.empty` 原文。
 const String _emptyText =
@@ -126,10 +128,14 @@ class _QuickLaunchPanelState extends State<QuickLaunchPanel> {
     return rows;
   }
 
-  /// 「添加启动项」：系统多选框 → 逐条注册 → 刷新列表。
-  void _pickAndAdd() {
-    final paths = pickLaunchFiles();
-    if (paths.isEmpty) {
+  /// 「添加启动项」：应用内多选 → 逐条注册 → 刷新列表。
+  Future<void> _pickAndAdd() async {
+    final paths = await pickFilesDialog(
+      context,
+      title: '添加启动项',
+      filters: const [programFileFilter, allFilesFilter],
+    );
+    if (!mounted || paths == null || paths.isEmpty) {
       return;
     }
     for (final path in paths) {
@@ -212,29 +218,12 @@ class _QuickLaunchPanelState extends State<QuickLaunchPanel> {
             ),
           ),
           const Spacer(),
-          SizedBox(
-            height: 26,
-            child: TextButton(
-              onPressed: _pickAndAdd,
-              style: TextButton.styleFrom(
-                foregroundColor: LunacColors.textDim,
-                backgroundColor: LunacColors.background,
-                side: BorderSide(color: LunacColors.border),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(5),
-                ),
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-                minimumSize: Size.zero,
-                visualDensity: VisualDensity.compact,
-              ),
-              child: const Row(
-                children: [
-                  Icon(Icons.add, size: 12),
-                  SizedBox(width: 4),
-                  Text('添加启动项', style: TextStyle(fontSize: 11)),
-                ],
-              ),
-            ),
+          LunacButton(
+            label: '添加启动项',
+            icon: Icons.add,
+            tone: LunacButtonTone.primary,
+            compact: true,
+            onPressed: _pickAndAdd,
           ),
         ],
       ),
@@ -318,13 +307,15 @@ class _QuickLaunchPanelState extends State<QuickLaunchPanel> {
               accent: row.registered,
             ),
             const SizedBox(width: 4),
+            // 纯图标移除键：`LunacButton` 要求文案标签，这里保留图标命中区
+            // （tooltip 文案不变），避免为它塞一个空标签。
             Tooltip(
               message: '移除该启动项（同时注销）',
               child: InkWell(
                 onTap: () => _remove(row),
-                borderRadius: BorderRadius.circular(4),
+                borderRadius: BorderRadius.circular(6),
                 child: Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                   child: Icon(
                     Icons.close,
                     size: 12,
@@ -339,19 +330,20 @@ class _QuickLaunchPanelState extends State<QuickLaunchPanel> {
     );
   }
 
+  /// 行徽标：注册项走强调色描边（「常驻」），本次会话走 1px 发丝描边。
   Widget _buildBadge(String label, {required bool accent}) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(999),
+        borderRadius: BorderRadius.circular(6),
         border: Border.all(
-          color: accent ? LunacColors.divider : LunacColors.border,
+          color: accent ? LunacColors.accent : LunacColors.border,
         ),
       ),
       child: Text(
         label,
         style: TextStyle(
-          color: accent ? LunacColors.textDim : LunacColors.textMuted,
+          color: accent ? LunacColors.text : LunacColors.textMuted,
           fontSize: 10,
         ),
       ),

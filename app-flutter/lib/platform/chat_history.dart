@@ -52,6 +52,9 @@ class ChatHistoryMeta {
     required this.createdAt,
     required this.updatedAt,
     required this.messageCount,
+    this.workspace = '',
+    this.status = 'idle',
+    this.modifiedFiles = const [],
   });
 
   final String id;
@@ -59,6 +62,15 @@ class ChatHistoryMeta {
   final DateTime? createdAt;
   final DateTime? updatedAt;
   final int messageCount;
+
+  /// 会话绑定的工作区绝对路径（CMD-097，老会话为空串）。
+  final String workspace;
+
+  /// 会话运行状态：`running` / `waiting_approval` / `resumable` / `completed` / `idle`。
+  final String status;
+
+  /// 本会话改过的文件（绝对路径，已去重；老会话为空列表）。
+  final List<String> modifiedFiles;
 
   static ChatHistoryMeta? fromJson(dynamic json) {
     if (json is! Map) {
@@ -79,6 +91,9 @@ class ChatHistoryMeta {
       messageCount: json['messageCount'] is num
           ? (json['messageCount'] as num).toInt()
           : 0,
+      workspace: json['workspace'] is String ? json['workspace'] as String : '',
+      status: json['status'] is String ? json['status'] as String : 'idle',
+      modifiedFiles: _stringList(json['modifiedFiles']),
     );
   }
 }
@@ -99,6 +114,10 @@ class ChatHistorySession {
     this.contextChars = 0,
     this.contextSha = '',
     this.promptTimeline = const [],
+    this.workspace = '',
+    this.status = 'idle',
+    this.modifiedFiles = const [],
+    this.interruptedPrompt = '',
   });
 
   final String id;
@@ -126,6 +145,18 @@ class ChatHistorySession {
   /// 老会话（只有 `system` / `context` 两个键）在这里合成**一条**快照 —— 不假装
   /// 有逐轮数据；新会话由 `ChatModel.historyJson()` 写完整的 `promptTimeline`。
   final List<PromptSnapshot> promptTimeline;
+
+  /// 会话绑定的工作区绝对路径（CMD-097，老会话为空串）。
+  final String workspace;
+
+  /// 会话状态：`running` / `waiting_approval` / `resumable` / `completed` / `idle`。
+  final String status;
+
+  /// 本会话改过的文件（绝对路径，已去重；老会话为空列表）。
+  final List<String> modifiedFiles;
+
+  /// 会话中断时用户最后一句提问（用于「可断点续跑」提示，老会话为空串）。
+  final String interruptedPrompt;
 
   static ChatHistorySession? fromJson(dynamic json) {
     if (json is! Map) {
@@ -178,12 +209,29 @@ class ChatHistorySession {
       contextChars: context is Map ? chars(context['chars']) : 0,
       contextSha: context is Map ? sha(context['sha256']) : '',
       promptTimeline: timeline,
+      workspace: json['workspace'] is String ? json['workspace'] as String : '',
+      status: json['status'] is String ? json['status'] as String : 'idle',
+      modifiedFiles: _stringList(json['modifiedFiles']),
+      interruptedPrompt: json['interruptedPrompt'] is String
+          ? json['interruptedPrompt'] as String
+          : '',
     );
   }
 
   static DateTime? _time(dynamic value) => value is int && value > 0
       ? DateTime.fromMillisecondsSinceEpoch(value)
       : null;
+}
+
+/// 读取 JSON 里的字符串数组；非数组 / 混入非字符串项时安全退回（CMD-097）。
+List<String> _stringList(dynamic value) {
+  if (value is! List) {
+    return const [];
+  }
+  return [
+    for (final item in value)
+      if (item is String) item,
+  ];
 }
 
 /// 读全部历史（按最后活动降序；文件不存在 = 空列表）。

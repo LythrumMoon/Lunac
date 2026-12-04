@@ -472,6 +472,16 @@ Future<PluginRuntimeReply> denyPluginSidecar(String pluginId) async {
   return _reply(raw);
 }
 
+/// 撤销插件的 sidecar 信任（落盘那份一起清掉，并收掉在跑的进程）。
+///
+/// 与「拒绝」不同：拒绝只是本会话内不再问，撤销是**把已给的授权收回**。
+Future<PluginRuntimeReply> revokePluginTrust(String pluginId) async {
+  final raw = await Isolate.run(
+    () => _call1('lunac_plugin_runtime_revoke', pluginId),
+  );
+  return _reply(raw);
+}
+
 /// stdio 请求（30s 超时）。
 Future<PluginRuntimeCall> requestPluginSidecar(
   String pluginId,
@@ -737,6 +747,9 @@ abstract class PluginRuntimeBridge {
 
   Future<PluginRuntimeReply> deny(String pluginId);
 
+  /// 撤销已给的信任（落盘那份一起清掉，并收掉在跑的 sidecar）。
+  Future<PluginRuntimeReply> revokeTrust(String pluginId);
+
   Future<PluginRuntimeCall> request(
     String pluginId,
     String method,
@@ -781,6 +794,10 @@ class NativePluginRuntimeBridge implements PluginRuntimeBridge {
   @override
   Future<PluginRuntimeReply> deny(String pluginId) =>
       denyPluginSidecar(pluginId);
+
+  @override
+  Future<PluginRuntimeReply> revokeTrust(String pluginId) =>
+      revokePluginTrust(pluginId);
 
   @override
   Future<PluginRuntimeCall> request(

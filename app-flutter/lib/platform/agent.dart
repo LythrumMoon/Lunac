@@ -14,6 +14,7 @@ import 'dart:ffi';
 import 'package:ffi/ffi.dart';
 import 'package:flutter/services.dart' show LogicalKeyboardKey;
 
+import 'host_log.dart';
 import 'native_bridge.dart';
 import 'paths.dart';
 
@@ -33,6 +34,16 @@ typedef _SetAiConfigC = Int32 Function(Pointer<Utf8>);
 typedef _SetAiConfigDart = int Function(Pointer<Utf8>);
 typedef _FreeC = Void Function(Pointer<Utf8>);
 typedef _FreeDart = void Function(Pointer<Utf8>);
+typedef _SlotStartC = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef _SlotStartDart = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef _SlotOneArgC = Void Function(Pointer<Utf8>);
+typedef _SlotOneArgDart = void Function(Pointer<Utf8>);
+typedef _SlotRunningC = Int32 Function(Pointer<Utf8>);
+typedef _SlotRunningDart = int Function(Pointer<Utf8>);
+typedef _SlotSendC = Int32 Function(Pointer<Utf8>, Pointer<Utf8>);
+typedef _SlotSendDart = int Function(Pointer<Utf8>, Pointer<Utf8>);
+typedef _SlotPollC = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef _SlotPollDart = Pointer<Utf8> Function(Pointer<Utf8>);
 
 /// 轮询间隔：40ms ≈ 25fps 的流式观感，队列空时开销可忽略。
 const Duration _pollInterval = Duration(milliseconds: 40);
@@ -70,7 +81,9 @@ String? startAgent() {
     final reason = raw.toDartString();
     return reason.isEmpty ? null : reason;
   } catch (e) {
-    return 'agent 启动失败（$e）';
+    // `forbidden.md` §59：异常原文只进日志，返回值给人话。
+    hostLogError('[agent] lunac_agent_start threw: $e');
+    return 'agent 启动失败（本机桥接调用出错，详见日志）';
   } finally {
     final pointer = raw;
     if (pointer != null && pointer != nullptr) {
@@ -281,15 +294,34 @@ String? terminalKeyData({
 }
 
 /// 手动压缩一次上下文（`/compact`；不是一次提问，不产生回答）。
-Map<String, Object?> compactPayload() => {'type': 'compact'};
+///
+/// `focus` 是 `/compact <关注点>` 那段文字（CMD-045）：它只影响这一次摘要请求的**倾向**
+/// （哪一段多写、哪些标识符必须留住），不改五段结构 —— 前端靠段结构渲染折叠卡片。
+/// 空 / 纯空白等于没给：不发这个字段，而不是发一个空串让 agent 自己去猜。
+Map<String, Object?> compactPayload({String focus = ''}) {
+  final trimmed = focus.trim();
+  return {
+    'type': 'compact',
+    if (trimmed.isNotEmpty) 'focus': trimmed,
+  };
+}
 
 /// 回灌 / 替换会话历史（v1 `set_history` 同形，不触发模型调用）。
 ///
 /// 恢复旧会话时先发这一条，agent 的上下文才和界面显示一致。
-Map<String, Object?> setHistoryPayload(List<Map<String, String>> messages) => {
-      'type': 'set_history',
-      'messages': messages,
-    };
+/// [compactionSummary] = 那次会话上一次压缩的摘要正文（CMD-045）：`chat.db` 里存的是
+/// 压缩**后**的可见对话，摘要本来就不在里面，不带过去模型就会把已经确定过的事重做一遍。
+Map<String, Object?> setHistoryPayload(
+  List<Map<String, String>> messages, {
+  String compactionSummary = '',
+}) {
+  final summary = compactionSummary.trim();
+  return {
+    'type': 'set_history',
+    'messages': messages,
+    if (summary.isNotEmpty) 'compaction_summary': summary,
+  };
+}
 
 // ── AI 配置（设置面板用）────────────────────────────────────────
 
@@ -320,6 +352,109 @@ Map<String, dynamic> readAiConfig() {
   }
 }
 
+/// 一条保存的模型配置（`ai.json` 的 `savedModels[]`，CMD-078）。
+///
+/// 字段与 Rust `agent::AiModelProfile` 一一对应；`thinkingEffort` 为
+/// `off` / `low` / `medium` / `high`（空 = 跟随旧全局开关）。
+class AiModelProfile {
+  const AiModelProfile({
+    required this.id,
+    this.name = '',
+    this.provider = '',
+    this.url = '',
+    this.key = '',
+    this.model = '',
+    this.thinkingEffort = '',
+    this.vision = false,
+  });
+
+  final String id;
+  final String name;
+  final String provider;
+  final String url;
+  final String key;
+  final String model;
+  final String thinkingEffort;
+  final bool vision;
+
+  factory AiModelProfile.fromJson(Map<String, dynamic> json) {
+    String text(String key) =>
+        json[key] is String ? (json[key] as String).trim() : '';
+    return AiModelProfile(
+      id: text('id'),
+      name: text('name'),
+      provider: text('provider'),
+      url: text('url'),
+      key: text('key'),
+      model: text('model'),
+      thinkingEffort: text('thinkingEffort'),
+      vision: json['vision'] == true,
+    );
+  }
+
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'name': name,
+    'provider': provider,
+    'url': url,
+    'key': key,
+    'model': model,
+    'thinkingEffort': thinkingEffort,
+    'vision': vision,
+  };
+}
+
+/// 解析多模型列表：`savedModels` 缺失时用顶层字段合成一条（与 Rust 同口径），
+/// 保证老 `ai.json`（只有 provider / url / key / model）读出来也有一条可选模型。
+List<AiModelProfile> aiModelProfiles(Map<String, dynamic> config) {
+  final raw = config['savedModels'];
+  final models = <AiModelProfile>[];
+  if (raw is List) {
+    for (final item in raw) {
+      if (item is! Map) {
+        continue;
+      }
+      final model = AiModelProfile.fromJson(Map<String, dynamic>.from(item));
+      if (model.id.isEmpty || models.any((m) => m.id == model.id)) {
+        continue;
+      }
+      models.add(model);
+    }
+  }
+  if (models.isNotEmpty) {
+    return models;
+  }
+  String text(String key) =>
+      config[key] is String ? (config[key] as String).trim() : '';
+  return [
+    AiModelProfile(
+      id: 'default',
+      name: text('model'),
+      provider: text('provider'),
+      url: text('url'),
+      key: text('key'),
+      model: text('model'),
+      thinkingEffort: text('thinkingEffort'),
+    ),
+  ];
+}
+
+/// 当前选中的模型（`activeModelId` 命中优先，否则第一条），
+/// 与 Rust `AiConfig::active_model()` 同口径。
+AiModelProfile activeAiModel(Map<String, dynamic> config) {
+  final models = aiModelProfiles(config);
+  final activeId = config['activeModelId'];
+  if (activeId is String && activeId.isNotEmpty) {
+    for (final model in models) {
+      if (model.id == activeId) {
+        return model;
+      }
+    }
+  }
+  return models.first;
+}
+
+
 /// 保存 AI 配置（与现有文件合并）。返回 null = 已保存，否则是可读原因。
 String? saveAiConfig(Map<String, Object?> config) {
   final library = openLunacNative().library;
@@ -338,7 +473,8 @@ String? saveAiConfig(Map<String, Object?> config) {
       _ => '写入 config/ai.json 失败',
     };
   } catch (e) {
-    return '保存失败（$e）';
+    hostLogError('[agent] lunac_set_ai_config threw: $e');
+    return '保存失败（本机桥接调用出错，详见日志）';
   } finally {
     if (pointer != null) {
       malloc.free(pointer);
@@ -549,7 +685,8 @@ String? saveChatSettings(Map<String, Object?> patch) {
     raw = save(pointer);
     return _readOk(raw);
   } catch (e) {
-    return '保存失败（$e）';
+    hostLogError('[agent] lunac_chat_set_settings threw: $e');
+    return '保存失败（本机桥接调用出错，详见日志）';
   } finally {
     if (pointer != null) {
       malloc.free(pointer);
@@ -589,9 +726,211 @@ String? savePersona(String text) {
   }
 }
 
+// ── 多预设人格库（CMD-078，`config/personas.json`）──────────────────
+
+/// 一个可保存的人格预设（与 Rust `chat_settings::Persona` 同字段）。
+class PersonaPreset {
+  const PersonaPreset({
+    required this.id,
+    this.name = '',
+    this.scope = 'ai',
+    this.role = '',
+    this.prompt = '',
+    this.thinkingEffort = '',
+    this.builtin = false,
+  });
+
+  final String id;
+  final String name;
+
+  /// `ai` / `pet` / `both`
+  final String scope;
+
+  /// 角色设定（编译进 `persona.md` 时排在 prompt 前）。
+  final String role;
+
+  /// 提示词正文。
+  final String prompt;
+
+  /// `off` / `low` / `medium` / `high` / 空（跟随全局开关）。
+  final String thinkingEffort;
+  final bool builtin;
+
+  factory PersonaPreset.fromJson(Map<String, dynamic> json) {
+    String text(String key) =>
+        json[key] is String ? json[key] as String : '';
+    return PersonaPreset(
+      id: text('id'),
+      name: text('name'),
+      scope: text('scope').isEmpty ? 'ai' : text('scope'),
+      role: text('role'),
+      prompt: text('prompt'),
+      thinkingEffort: text('thinkingEffort'),
+      builtin: json['builtin'] == true,
+    );
+  }
+
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'name': name,
+    'scope': scope,
+    'role': role,
+    'prompt': prompt,
+    'thinkingEffort': thinkingEffort,
+    'builtin': builtin,
+  };
+}
+
+/// 人格库快照（`{activeAiId,activePetId,personas:[...]}`）。
+class PersonaStore {
+  const PersonaStore({
+    this.activeAiId = '',
+    this.activePetId = '',
+    this.personas = const [],
+  });
+
+  final String activeAiId;
+  final String activePetId;
+  final List<PersonaPreset> personas;
+
+  PersonaPreset? get activeAi {
+    for (final persona in personas) {
+      if (persona.id == activeAiId && _appliesTo(persona, 'ai')) {
+        return persona;
+      }
+    }
+    return null;
+  }
+
+  PersonaPreset? get activePet {
+    for (final persona in personas) {
+      if (persona.id == activePetId && _appliesTo(persona, 'pet')) {
+        return persona;
+      }
+    }
+    return null;
+  }
+
+  /// 某个作用域可选的预设（`both` 同时出现在两边）。
+  List<PersonaPreset> forScope(String scope) =>
+      [for (final persona in personas) if (_appliesTo(persona, scope)) persona];
+
+  bool _appliesTo(PersonaPreset persona, String scope) =>
+      persona.scope == scope || persona.scope == 'both';
+
+  factory PersonaStore.fromJson(Map<String, dynamic> json) {
+    final raw = json['personas'];
+    return PersonaStore(
+      activeAiId: json['activeAiId'] is String
+          ? json['activeAiId'] as String
+          : '',
+      activePetId: json['activePetId'] is String
+          ? json['activePetId'] as String
+          : '',
+      personas: [
+        if (raw is List)
+          for (final item in raw)
+            if (item is Map)
+              PersonaPreset.fromJson(Map<String, dynamic>.from(item)),
+      ],
+    );
+  }
+
+  Map<String, Object?> toJson() => {
+    'activeAiId': activeAiId,
+    'activePetId': activePetId,
+    'personas': [for (final persona in personas) persona.toJson()],
+  };
+}
+
+/// 读人格库；没有桥接（单测 / 非 Windows）时返回空库。
+PersonaStore readPersonas() {
+  final library = openLunacNative().library;
+  if (library == null) {
+    return const PersonaStore();
+  }
+  Pointer<Utf8>? raw;
+  try {
+    raw = library.lookupFunction<_AiConfigC, _AiConfigDart>(
+      'lunac_personas_get',
+    )();
+    if (raw == nullptr) {
+      return const PersonaStore();
+    }
+    final value = jsonDecode(raw.toDartString());
+    return value is Map<String, dynamic>
+        ? PersonaStore.fromJson(value)
+        : const PersonaStore();
+  } catch (_) {
+    return const PersonaStore();
+  } finally {
+    final pointer = raw;
+    if (pointer != null && pointer != nullptr) {
+      _freeQuietly(library, pointer);
+    }
+  }
+}
+
+/// 保存人格库（整体替换 `personas` 或就地切换 active id）；null = 已保存。
+String? savePersonas(PersonaStore store) =>
+    _callPersonas('lunac_personas_save', store.toJson()).error;
+
+/// 激活一条人格（作用域 AI / Pet 分开，`both` 两边都能激活）；null = 已激活。
+String? activatePersona({required String scope, required String id}) =>
+    _callPersonas('lunac_personas_activate', {
+      'scope': scope,
+      'id': id,
+    }).error;
+
+/// 调 `lunac_personas_save` / `lunac_personas_activate`，把
+/// `{"ok":false,"error":"…"}` 转成人话，成功时返回保存后的库。
+({PersonaStore? store, String? error}) _callPersonas(
+  String symbol,
+  Map<String, Object?> payload,
+) {
+  final library = openLunacNative().library;
+  if (library == null) {
+    return (store: null, error: 'rust bridge not loaded');
+  }
+  Pointer<Utf8>? pointer;
+  Pointer<Utf8>? raw;
+  try {
+    final call = library.lookupFunction<_SetChatSettingsC, _SetChatSettingsDart>(
+      symbol,
+    );
+    pointer = jsonEncode(payload).toNativeUtf8();
+    raw = call(pointer);
+    if (raw == nullptr) {
+      return (store: null, error: '保存失败（空返回）');
+    }
+    final value = jsonDecode(raw.toDartString());
+    if (value is! Map) {
+      return (store: null, error: '保存失败（返回不可解析）');
+    }
+    if (value['ok'] == false) {
+      final error = value['error'];
+      return (
+        store: null,
+        error: error is String && error.isNotEmpty ? error : '保存失败',
+      );
+    }
+    return (store: PersonaStore.fromJson(Map<String, dynamic>.from(value)), error: null);
+  } catch (e) {
+    hostLogError('[agent] $symbol threw: $e');
+    return (store: null, error: '保存失败（本机桥接调用出错，详见日志）');
+  } finally {
+    if (pointer != null) {
+      malloc.free(pointer);
+    }
+    final result = raw;
+    if (result != null && result != nullptr) {
+      _freeQuietly(library, result);
+    }
+  }
+}
+
 /// `{"ok":true}` / `{"ok":false,"error":"…"}` → null / 一句人话。
-String? _readOk(Pointer<Utf8> raw) {
-  if (raw == nullptr) {
+String? _readOk(Pointer<Utf8> raw) {  if (raw == nullptr) {
     return '保存失败（空返回）';
   }
   try {
@@ -691,6 +1030,237 @@ Map<String, dynamic>? _decode(String text) {
     return value is Map<String, dynamic> ? value : null;
   } catch (_) {
     return null;
+  }
+}
+
+// ── 多槽位通道（CMD-046）────────────────────────────────────────
+//
+// `main` / `pet` / `side` 是三条**独立**的 agent 进程：各有自己的事件队列与 stdin。
+// 上面那些顶层函数（`startAgent` / `sendAgentLine` / `agentEvents` …）保持原样，
+// 仍然只跟 `main` 槽说话（老调用点一行都不用改）；下面这个类可以绑到任意槽位。
+//
+// 为什么桌宠要独立进程：旧实现里桌宠聊天和 AI 对话抢**同一条** `lunac_agent_poll`
+// 队列 —— 桌宠一轮回复的增量会被主对话读走（气泡空白），主对话的审批卡会被桌宠
+// 读走（卡片永不出现）。分进程之后两边彻底并行，谁也不偷谁的事件。
+
+/// 绑定了槽位名的 agent 客户端（`'pet'` / `'side'` / …）。
+class AgentSlotClient {
+  AgentSlotClient(this.slot);
+
+  /// 槽位名（Rust 侧只认 `main` / `pet` / `side`，其余归一成 `main`）。
+  final String slot;
+
+  final StreamController<Map<String, dynamic>> _slotEvents =
+      StreamController<Map<String, dynamic>>.broadcast();
+  Timer? _timer;
+  bool _draining = false;
+
+  /// 本槽位的事件流（每 40ms 从 `lunac_agent_slot_poll` 拉一次）。
+  Stream<Map<String, dynamic>> get events => _slotEvents.stream;
+
+  /// 启动本槽位（幂等）。返回 null = 已启动，否则是可读的失败原因。
+  String? start() {
+    final library = openLunacNative().library;
+    if (library == null) {
+      return 'rust bridge not loaded';
+    }
+    Pointer<Utf8>? slotPtr;
+    Pointer<Utf8>? raw;
+    try {
+      final call = library.lookupFunction<_SlotStartC, _SlotStartDart>(
+        'lunac_agent_slot_start',
+      );
+      slotPtr = slot.toNativeUtf8();
+      raw = call(slotPtr);
+      if (raw == nullptr) {
+        return 'agent 启动失败（空返回）';
+      }
+      final reason = raw.toDartString();
+      return reason.isEmpty ? null : reason;
+    } catch (e) {
+      // `forbidden.md` §59：异常原文只进日志，返回值给人话。
+      hostLogError('[agent:$slot] lunac_agent_slot_start threw: $e');
+      return 'agent 启动失败（本机桥接调用出错，详见日志）';
+    } finally {
+      if (slotPtr != null) {
+        malloc.free(slotPtr);
+      }
+      final result = raw;
+      if (result != null && result != nullptr) {
+        _freeQuietly(library, result);
+      }
+    }
+  }
+
+  /// 停掉本槽位（幂等）。
+  void stop() {
+    _timer?.cancel();
+    _timer = null;
+    final library = openLunacNative().library;
+    if (library == null) {
+      return;
+    }
+    Pointer<Utf8>? slotPtr;
+    try {
+      final call = library.lookupFunction<_SlotOneArgC, _SlotOneArgDart>(
+        'lunac_agent_slot_stop',
+      );
+      slotPtr = slot.toNativeUtf8();
+      call(slotPtr);
+    } catch (_) {
+      // 旧版库没有该符号：忽略。
+    } finally {
+      if (slotPtr != null) {
+        malloc.free(slotPtr);
+      }
+    }
+  }
+
+  /// 本槽位是否在运行。
+  bool get running {
+    final library = openLunacNative().library;
+    if (library == null) {
+      return false;
+    }
+    Pointer<Utf8>? slotPtr;
+    try {
+      final call = library.lookupFunction<_SlotRunningC, _SlotRunningDart>(
+        'lunac_agent_slot_running',
+      );
+      slotPtr = slot.toNativeUtf8();
+      return call(slotPtr) == 1;
+    } catch (_) {
+      return false;
+    } finally {
+      if (slotPtr != null) {
+        malloc.free(slotPtr);
+      }
+    }
+  }
+
+  /// 往本槽位的 stdin 写一行 JSON（Rust 补换行）。
+  bool sendLine(String line) {
+    final library = openLunacNative().library;
+    if (library == null) {
+      return false;
+    }
+    Pointer<Utf8>? slotPtr;
+    Pointer<Utf8>? linePtr;
+    try {
+      final call = library.lookupFunction<_SlotSendC, _SlotSendDart>(
+        'lunac_agent_slot_send',
+      );
+      slotPtr = slot.toNativeUtf8();
+      linePtr = line.toNativeUtf8();
+      return call(slotPtr, linePtr) == 0;
+    } catch (_) {
+      return false;
+    } finally {
+      if (slotPtr != null) {
+        malloc.free(slotPtr);
+      }
+      if (linePtr != null) {
+        malloc.free(linePtr);
+      }
+    }
+  }
+
+  /// 开始 40ms 轮询（有监听者 / 需要读事件时调用；重复调用无副作用）。
+  void startPolling() {
+    _timer ??= Timer.periodic(_pollInterval, (_) => _drainOnce());
+  }
+
+  /// 停止轮询（不杀进程）。
+  void stopPolling() {
+    _timer?.cancel();
+    _timer = null;
+  }
+
+  /// 立刻取走积压事件（面板刚打开时补齐上一段时间）。
+  void drain(void Function(Map<String, dynamic> event) handler) {
+    for (var i = 0; i < 2000; i++) {
+      final event = _popOnce();
+      if (event == null) {
+        return;
+      }
+      handler(event);
+    }
+  }
+
+  /// 释放本客户端的定时器与事件流。
+  void dispose() {
+    _timer?.cancel();
+    _timer = null;
+    unawaited(_slotEvents.close());
+  }
+
+  void _drainOnce() {
+    // 一轮的拉取不允许重入：回调里再触发一次会把事件顺序打乱。
+    if (_draining) {
+      return;
+    }
+    _draining = true;
+    try {
+      for (var i = 0; i < 200; i++) {
+        final event = _popOnce();
+        if (event == null) {
+          return;
+        }
+        _slotEvents.add(event);
+      }
+    } finally {
+      _draining = false;
+    }
+  }
+
+  Map<String, dynamic>? _popOnce() {
+    final library = openLunacNative().library;
+    if (library == null) {
+      return null;
+    }
+    Pointer<Utf8>? slotPtr;
+    Pointer<Utf8>? raw;
+    try {
+      final poll = library.lookupFunction<_SlotPollC, _SlotPollDart>(
+        'lunac_agent_slot_poll',
+      );
+      slotPtr = slot.toNativeUtf8();
+      raw = poll(slotPtr);
+      if (raw == nullptr) {
+        return null;
+      }
+      final text = raw.toDartString();
+      if (text.isEmpty) {
+        return null;
+      }
+      return _decode(text);
+    } catch (_) {
+      return null;
+    } finally {
+      if (slotPtr != null) {
+        malloc.free(slotPtr);
+      }
+      final result = raw;
+      if (result != null && result != nullptr) {
+        _freeQuietly(library, result);
+      }
+    }
+  }
+}
+
+/// 停掉**所有**槽位的 agent（应用退出时调用）。
+///
+/// 三槽各有一条子进程：漏掉任何一个都会在退出后留下孤儿 agent.exe。
+void stopAllAgents() {
+  final library = openLunacNative().library;
+  if (library == null) {
+    return;
+  }
+  try {
+    library.lookupFunction<_StopC, _StopDart>('lunac_agent_stop_all')();
+  } catch (_) {
+    // 旧版库没有该符号：退化成只停 main。
+    stopAgent();
   }
 }
 

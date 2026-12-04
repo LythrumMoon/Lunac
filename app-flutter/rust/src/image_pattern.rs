@@ -87,7 +87,7 @@ pub fn analyze(path: &str) -> Result<String, String> {
     }
     let avg_sat = sat_sum / n;
     let mut ranked: Vec<(u16, usize)> = color_buckets.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    ranked.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
     let main_colors: Vec<String> = ranked
         .iter()
         .take(5)
