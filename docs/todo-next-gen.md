@@ -82,3 +82,19 @@
   - `CMD-113`：`core-agent/src/ocr_image.rs` 新增原生 Windows WinRT `OcrImage` 工具（零新增 crate、离线输出正文与行级像素坐标框 `x/y/w/h`），纳入内置只读工具白名单（内置工具 45 件）。
   - `CMD-115`：Flutter 插件设置页接入 `CapabilityPack (abi: 3)` FFI 与能力包管理段（`capability_pack.dart` / `capability_pack_section.dart`），支持列出、本地原子安装（显示挂载节点/边回执）与原子卸载。
   - `CMD-116`（晋升 **Gen-5**）：`core-agent/src/tools.rs` + `main.rs` 落地后台命令运行中 `Start-Sleep`/`timeout`/`sleep` 轮询拦截护栏（`is_long_sleep_poll_command` + `set_background_probe`，`core-agent` `621/621` 全绿、0 warnings）。
+- [x] **S-6（已由 Gen-5 纯自举落地至 `v1.0.5`，`CMD-117`–`CMD-128`）**：
+  - `v1.0.2` (`CMD-117..118`)：`ExtDepProbeTracker` 升级 Option C（`3 -> Hint / 6 -> Strong / 10 (+6k) -> Handback`）；`lunac-rules` 并入 `lunac-plugins`；GitHub Release 真实热更新闭环验证（`v1.0.1 -> v1.0.2`）；预览工作区 Markdown 渲染。
+  - `v1.0.3` (`CMD-119..122`)：`Read` 拦截图片并引导 `OcrImage`/`ImageMeasure`；`_busyWatchdog` 修复停止按钮卡死；按需 `待办/后台` 胶囊；60fps 虚拟化 Markdown 表格与多语言 VS Code 风格代码高亮。
+  - `v1.0.4` (`CMD-123..126`)：独立非阻塞 `advisory_center`（左上角 `AI 助手` 动效提醒胶囊 + 悬浮跨栏分级汇总表）；`chat_markdown` 14.5px 高亮排版与可点击文件路径胶囊；零工具静默单文件 `pricing.json` 更新器；WCAG >= 4.5:1 自动对比度防瞎眼保护。
+  - `v1.0.5` (`CMD-127..128`)：前段 `<5ms` 自动分流意图编排器（`intent_orchestrator.dart`，5 秒悬停暂停收敛任务卡 + 连续追问自动合并）与 `PRICING_UPDATING` 原子防重入锁。
+
+---
+
+## Stage 6 — Gen-6 中段轨迹治理器 & 4 天自主运行（Gen-7 训练前置，已交接 Lunac Agent）
+
+> 详细分步指令与验收门槛见：[gemini-command.md](./gemini-command.md) 中的 `CMD-129`（`CMD-129A` / `CMD-129B` / `CMD-129C` / `CMD-129D`）。
+
+- [ ] **6.1 `CMD-129A` — `ConvergedPlan <-> TodoWrite` 单一事实源**：将前段 `IntentOrchestrator` 拆解出的微工单直接注入 `TodoWrite` 初始清单并同步驱动底部贴边待办栏，实现前段收敛与中段执行状态统一。
+- [ ] **6.2 `CMD-129B` — Per-Todo 节点上下文折叠/洗刷（根治后段智力下降）**：在 `core-agent/src/{compaction,main,harness}.rs` 实现确定性、零 LLM 调用的已完成子任务只读噪声折叠（保留改码 diff 与测试回执、冻结系统前缀 `prefix_drifts == 0`），每完成一个 Todo 释放 70%–80% 中间 `Read`/`Grep` 噪声。
+- [ ] **6.3 `CMD-129C` — `mind_graph` 大文件结构索引卡（根治步数膨胀）**：针对 `>= 1,500` 行或高频读取大文件（如 `chat_panel.dart`、`main.rs`），慢回路自动沉淀 `<= 25` 行符号/行号索引卡（`mtime_ms` 失效刷新），后续任务直达精确行号区间。
+- [ ] **6.4 `CMD-129D` — 4 天自主运行 Gen-7 遥测闭环与 `v1.0.6` 验收**：扩展 `harness-trace.jsonl`（10 MB 轮转）记录每回合 Todo 折叠节省、热点读文件与探针护栏命中数据，作为未来 **Gen-7** 演化分析的真实工作日志数据集。

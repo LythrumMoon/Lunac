@@ -232,11 +232,85 @@
 | E2E-110 | Gen-3 Pure Self-Bootstrap Release Build (`CMD-109`) + Host `D:\Lunac` Overwrite Install | `scripts/verify-v2.ps1 -Full` **13/13 checks passed** (0 warnings, 0 popups, `Lunac-1.0.1-Setup.exe` 24.5 MB, SHA-256 `9EB1A2E53EE7054B59A92820F72D29F62ED6F309CA1F3A579539AC4C3234BE3D`); silent overwrite-installed into host `D:\Lunac` (`data/app.so` `14:20:54`); `D:\Lunac\config\ai.json` SHA-256 preserved, live `GET http://127.0.0.1:8789/health` = `200 {"status":"idle"}`, `TODAY_LOG_ERRORS=0` | Done |
 
 | CMD-111 | `app-flutter/{rust/{Cargo.toml,src/{appearance,ocr}.rs},lib/{platform/ocr,search/ocr_panel}.dart}` | Pure Gen-3 Self-Bootstrap (`CMD-111A` + `CMD-111B` + `CMD-111C`, 0 external CLI, 91.7%–92.4% cache hit, 0% tool errors, 0 drifts): decoupled `appearance.rs` from archived v1 `app/` to `app-flutter/assets/themes/`; enabled WinRT OCR features in existing `windows = "0.61"` (0 new crates); upgraded `ocr.rs` & `ocr_panel.dart` to Dual-Track OCR (`本地极速 (WinRT)` zero-download native `Windows.Media.Ocr` + `高精度云端 (AI Vision)` reusing `config/ai.json` read-only), retiring mandatory PaddleOCR-json download (`appearance::tests` 11/11, `ocr::tests` 6/6 incl. real WinRT PNG smoke, `cargo check --release` 0 warnings, `flutter analyze` 0 issues, `ocr_test.dart` 6/6) | Done |
+| CMD-112..116 | `core-agent/src/{main,ocr_image,tools}.rs`, `app-flutter/{lib/{platform/{mind_graph,capability_pack},search/ai_settings/ai_settings_mind_pane,widgets/capability_pack_section}.dart}` | **Release `v1.0.1` (`4edd5e2`) — Gen-3->Gen-5 Self-Bootstrap**: `ExtDepProbeTracker` anti-rabbit-hole guard (`CMD-112`, Gen-4); native WinRT `OcrImage` tool (`CMD-113`, 45 built-in tools); Stage 3B Human Sovereignty Mind UI (`CMD-114`); `CapabilityPack (abi: 3)` Flutter FFI + UI (`CMD-115`); `S-5` background `Start-Sleep`/`timeout`/`sleep` poll guard (`CMD-116`, Gen-5, `core-agent` 621/621) | Done |
+| CMD-117..118 | `core-agent/src/main.rs`, `app-flutter/lib/search/{markdown_preview_view,sandbox_panel,chat/chat_session_sidebar}.dart` | **Release `v1.0.2` (`b21c181`)**: upgraded `ExtDepProbeTracker` to Option C (`3 -> Hint`, `6 -> Strong`, `10 (+6k) -> Handback`); merged `lunac-rules` into `LythrumMoon/lunac-plugins`; verified live GitHub Release auto-update (`v1.0.1 -> v1.0.2`); added Preview Workspace Markdown Preview (`markdown_preview_view.dart`) & restored static full-width Session Rail buttons | Done |
+| CMD-119..122 | `core-agent/src/{main,tools}.rs`, `app-flutter/lib/{search/{chat_panel,markdown_preview_view,sandbox_panel},widgets/code_editor}.dart` | **Release `v1.0.3` (`680837d`)**: image-tool routing (`Read` rejects images -> `OcrImage`/`ImageMeasure`, `cache/media/clipboard/` allowed, `core-agent` 623/623); fixed stuck Stop button (`_busyWatchdog` 2s idle reconciliation), on-demand `待办/后台` pills, centered scroll-to-bottom, moved `CapabilityPackSection` into AI Settings; 60fps virtualized Markdown tables + Preview tab drag-reorder + async Isolate diff; VS Code-style multi-language syntax highlighter + >50 KB viewport-virtualized viewer; included `pet.rs`/`host.html` startup hotkey fix | Done |
+| CMD-123..126 | `app-flutter/lib/search/{advisory_center,advisory_overlay,chat_markdown,chat_panel,ai_settings_panel,settings_appearance_pane,search_page}.dart`, `app-flutter/rust/src/{usage,lib}.rs`, `core-agent/src/main.rs` | **Release `v1.0.4` (`e519b9c`)**: isolated `advisory_center` + animated top-left `AI 助手` alert pill (resting count circle -> hover expands icon+count & cross-header severity table), 3s toast, paged questionnaire overlay; `chat_markdown` 14.5px bright text + 1.35 line height + clickable file pills; flush-docked `0px` todo/bg strip + in-place approval card; zero-tool silent single-file `pricing.json` updater (`lunac_pricing_silent_update`), wide Usage & Cost dashboard, unified Tools/Blacklist/MCP pane, WCAG >= 4.5:1 auto-contrast guard + live preview, auto-hide attachment drawer in Global Settings; host `D:\Lunac` reset to default dark theme | Done |
+| CMD-127..128 | `app-flutter/lib/search/{chat/intent_orchestrator,chat_panel}.dart`, `app-flutter/rust/src/usage.rs`, `app-flutter/test/intent_orchestrator_test.dart` | **Release `v1.0.5` (`74410e3`) — Current Live Host & GitHub Release**: built `<5ms` Auto-Triage Intent Orchestrator (`direct` vs `orchestrated`), 5s hover-pausable `ConvergedTaskCard`, automatic burst follow-up coalescing (`intent_orchestrator.dart` + `chat_panel.dart`); added atomic `PRICING_UPDATING` re-entrancy guard in `usage.rs` (`verify-v2.ps1 -Full` **13/13 passed**, 0 warnings, live host `D:\Lunac` upgraded cleanly, `ai.json` untouched, `0` ERRORs) | Done |
 
 ---
 
 ## 4. Active Command Queue
 
-> Sub-agents: Read the latest `OPEN` command assigned to you, execute it strictly within its listed file scope, run the required verification commands, and report back in your response. Do **not** edit this file to update status; Gemini 4 updates status after reviewing your diff and test output.
+> **Autonomous Handoff Notice (2026-12-05)**:
+> Starting from `v1.0.5` (`74410e3`), full autonomous execution is handed over to **Lunac Agent (Gen-5)** for the next 4 days.
+> Execute `CMD-129A -> CMD-129B -> CMD-129C -> CMD-129D` **strictly one sub-order at a time** (1–2 files per step, commit after each green sub-order) to preserve 90%+ prompt cache hit and avoid late-turn context bloat. After verifying each sub-order, Lunac Agent may mark its checklist item `[x]` below and record brief telemetry. All 4 days of real working logs (`harness-trace.jsonl` + turn telemetry) will serve as the pre-training/analysis dataset for **Gen-7**.
 
-*(No active OPEN commands — running full Release verification, milestone Git commit/push & host `D:\Lunac` overwrite install.)*
+### CMD-129 — Gen-6 Mid-Stage Trajectory Governor & 4-Day Gen-7 Telemetry Foundation (`Status: OPEN`)
+
+**Goal**: Complete Lunac's 3-stage cognitive loop by adding a deterministic **Mid-Stage Trajectory Governor** between the front-stage Intent Orchestrator (`v1.0.5`) and back-stage Output Formatting (`v1.0.4`), directly eliminating the two empirically observed Gen-5 bottlenecks:
+1. **Step inflation on giant files** (e.g., 8,700-line `chat_panel.dart`, 16,000-line `main.rs` causing 20–30+ exploratory `Read` calls).
+2. **Late-turn cognitive degradation** (60k–90k noisy intermediate `Read`/`Grep` tokens degrading reasoning quality by Step 15–25).
+
+**Hard Constraints (apply to all sub-orders)**:
+- Zero new Rust crates or Dart packages.
+- Zero emojis in code, UI, or docs.
+- Never modify `D:\Lunac\config\ai.json` or hardcode API keys/URLs.
+- Keep `CodingCore` (18 tools) and `DesktopFull` (45 tools) tool counts intact unless explicitly stated; preserve `LUNAC_HARNESS_HEURISTICS=0` detachability for all new mid-stage heuristics.
+- Every sub-order must pass its targeted unit tests + `cargo check --release` (0 warnings) / `flutter analyze` (0 issues); run full `scripts/verify-v2.ps1 -Full` before cutting `v1.0.6`.
+
+---
+
+#### [ ] `CMD-129A` — `ConvergedPlan <-> TodoWrite` Single Source of Truth (Frontend + Protocol)
+- **Target Files**:
+  - `app-flutter/lib/search/chat/intent_orchestrator.dart`
+  - `app-flutter/lib/search/chat_panel.dart`
+  - `app-flutter/test/intent_orchestrator_test.dart`
+- **Requirements**:
+  1. When `IntentOrchestrator` converges a multi-step or burst-coalesced user request into a `ConvergedPlan` with structured sub-tasks (`steps: List<String>`), emit a deterministic initial checklist block in the dispatched structured prompt instructing `core-agent` to initialize `TodoWrite` with those exact items (`pending` / first item `in_progress`) before making edits.
+  2. Pre-populate the docked on-demand todo strip in `chat_panel.dart` immediately on dispatch (showing the converged steps right away instead of waiting for the first `TodoWrite` SSE event), then reconcile seamlessly in-place when `core-agent` streams real `TodoWrite` status updates (`pending` / `in_progress` / `completed`).
+  3. Keep `direct` (short/simple) prompts 100% untouched (zero extra prompt tokens, zero todo strip noise).
+- **Verification**: `flutter analyze` (0 issues), `flutter test test/intent_orchestrator_test.dart test/chat_panel_refactor_test.dart`.
+
+---
+
+#### [ ] `CMD-129B` — Per-Todo Context Scrubbing / Folding in `core-agent` (Root Fix for Late-Turn Degradation)
+- **Target Files**:
+  - `core-agent/src/compaction.rs`
+  - `core-agent/src/main.rs`
+  - `core-agent/src/harness.rs`
+- **Requirements**:
+  1. Track the active `TodoWrite` item transitions inside the turn loop (`main.rs`) whenever `heuristics.enabled` is true (`LUNAC_HARNESS_HEURISTICS=0` disables it cleanly).
+  2. When a Todo item transitions from `in_progress` -> `completed` (and there are still remaining `pending` / `in_progress` items, and accumulated tool-result characters since the last milestone exceed a deterministic threshold, e.g. `>= 16_000` chars):
+     - In `compaction.rs`, add a deterministic, zero-LLM-call `fold_completed_todo_span(...)` helper that compacts bulky intermediate read-only tool outputs (`Read`, `Grep`, `Glob`, `ListDir`) belonging to the just-completed Todo span into a compact `<= 320`-char structured milestone stub (keeping all `Edit`/`Write`/`ApplyPatch` diff receipts and the final verification command result intact).
+     - Never mutate the frozen system prefix (preserve `prefix_drifts == 0` and high prompt-cache hit).
+  3. Emit a structured `SessionEvent` (`todo_scrubbed`: `completed_todo`, `folded_tool_results`, `chars_before`, `chars_after`) into `harness.rs` so Gen-7 telemetry can measure exact context savings.
+- **Verification**: Unit tests in `compaction.rs` + `harness.rs` (verifying read-only outputs fold, edit/test receipts survive, prefix hash unchanged, and `LUNAC_HARNESS_HEURISTICS=0` bypasses); `cargo test --manifest-path core-agent/Cargo.toml` + `cargo check --manifest-path core-agent/Cargo.toml --release` (0 warnings).
+
+---
+
+#### [ ] `CMD-129C` — Big-File Structure Index Cards in `mind_graph` (Root Fix for Step Inflation)
+- **Target Files**:
+  - `app-flutter/rust/src/mind_graph.rs`
+  - `core-agent/src/harness.rs` (or `core-agent/src/tools.rs` read-telemetry hook)
+- **Requirements**:
+  1. Add a deterministic, zero-LLM-call `build_file_structure_card(path: &str, content: &str) -> String` helper in `mind_graph.rs` (supporting `.rs` `fn`/`struct`/`impl`/`mod` and `.dart` `class`/`Widget`/`Future`/`void` top-level anchors with line numbers, capped at `<= 25` lines / `<= 1,200` chars).
+  2. In `mind_graph.rs`, add `upsert_file_structure_card(conn, project_scope, rel_path, mtime_ms, card)` storing a `Semantic` node (`id: "fmap:<project_hash>:<path_hash>"`, `scope: project:<hash>`, strictly obeying all 4 Edge Boundary Invariants) and automatically invalidating/refreshing when `mtime_ms` changes.
+  3. Trigger slow-loop indexing only when a file is large (`>= 1,500` lines) or repeatedly read (`>= 6` reads in a session) so small files never pollute `mind_graph`. When `mind_graph::retrieve` matches a query mentioning that filename/module, the compact line-number map is naturally surfaced so future turns jump straight to exact `Read(offset, limit)` ranges instead of scanning 20+ times.
+- **Verification**: Unit tests in `mind_graph.rs` (Rust + Dart anchor extraction, `mtime_ms` refresh, scope isolation, `<= 30ms` 200-node retrieval latency gate preserved); `cargo test --manifest-path app-flutter/rust/Cargo.toml mind_graph` + `cargo check --release` (0 warnings).
+
+---
+
+#### [ ] `CMD-129D` — 4-Day Gen-7 Telemetry Schema & Autonomous Release Gate (`v1.0.6`)
+- **Target Files**:
+  - `core-agent/src/harness.rs`
+  - `core-agent/src/main.rs`
+- **Requirements**:
+  1. Enrich `SessionMetrics::to_json()` and `harness-trace.jsonl` (`SessionEvent::SessionEnded`) with compact, privacy-safe Gen-7 trajectory metrics (no raw secrets/prompts):
+     - `todo_total`, `todo_completed`, `todo_scrub_count`, `todo_scrub_chars_saved`
+     - `read_total`, `repeat_read_hits`, `top_read_files` (top 3 relative paths + counts)
+     - `ext_dep_probe_hints`, `ext_dep_probe_strongs`, `ext_dep_probe_handbacks`
+     - `steps_total`, `cache_hit_ratio`, `tool_error_rate`
+  2. Ensure trace logs append cleanly under `cache/logs/harness-trace.jsonl` (rotated at 10 MB so 4 days of continuous autonomous work never bloats disk).
+  3. After `CMD-129A..D` are all green, run full `scripts/verify-v2.ps1 -Full` (13/13 checks, 0 warnings), verify `D:\Lunac\config\ai.json` SHA-256 unchanged, and optionally package `v1.0.6` for the remainder of the 4-day run.
+- **Verification**: `cargo test --manifest-path core-agent/Cargo.toml` + `scripts/verify-v2.ps1 -Full`.
