@@ -52,6 +52,7 @@ import 'chat_markdown.dart';
 import 'chat/chat_session_sidebar.dart';
 import 'chat_model.dart';
 import 'folder_picker.dart';
+import 'intent_orchestrator.dart';
 import 'sandbox_panel.dart';
 import 'side_chat.dart';
 import 'usage_dashboard.dart';
@@ -273,6 +274,11 @@ class _ChatPanelState extends State<ChatPanel> {
   /// 「进程活着但这一轮其实已经结束」（`result` 丢失）。只在原生 agent 模式下
   /// 生效 —— widget 测试注入的假传输没有真进程可查。
   Timer? _busyWatchdog;
+
+  /// 意图编排控制器（CMD-128）：空闲时的多意图输入先收敛成微工单卡片。
+  ///
+  /// 5 秒吞并窗口内继续输入会并进同一张卡（倒计时回到起点），归零才真正下发。
+  late final ConvergedPlanController _orchestrator;
 
   /// 「背后有没有真 agent 进程」的判据（CMD-120A2）。
   ///
@@ -586,6 +592,9 @@ class _ChatPanelState extends State<ChatPanel> {
     // CMD-124：提醒中心跟着面板一起建 / 一起拆（toast 计时器在 controller 里）。
     _advisory = AdvisoryCenterController();
     _advisory.addListener(_onAdvisoryChanged);
+    // CMD-128：编排控制器同样跟着面板一起建 / 一起拆（1s 倒计时在它内部）。
+    _orchestrator = ConvergedPlanController();
+    _orchestrator.addListener(_onOrchestratorChanged);
     // CMD-120A2：先记下「这一路有没有真 agent」（见 `_nativeAgentMode`）。
     _nativeAgentMode = widget.autoStart && agentRunning;
     _settings = readChatSettings();
@@ -705,11 +714,22 @@ class _ChatPanelState extends State<ChatPanel> {
     // CMD-124：提醒中心的 3 秒 toast 计时器必须跟着一起停。
     _advisory.removeListener(_onAdvisoryChanged);
     _advisory.dispose();
+    // CMD-128：编排的倒计时也要停，否则它会对着已销毁的 State 继续下发。
+    _orchestrator.removeListener(_onOrchestratorChanged);
+    _orchestrator.dispose();
     super.dispose();
   }
 
   /// 提醒状态一变就重画（toast 出现 / 消失、徽标计数）。
   void _onAdvisoryChanged() {
+    if (!mounted) {
+      return;
+    }
+    setState(() {});
+  }
+
+  /// 编排状态一变就重画（卡片出现 / 倒计时 / 消失）。
+  void _onOrchestratorChanged() {
     if (!mounted) {
       return;
     }
@@ -2793,6 +2813,34 @@ class _ChatPanelState extends State<ChatPanel> {
       _attachments.clear();
       setState(() {});
       return;
+    }
+    // CMD-128：空闲 + 非斜杠命令时先过一遍意图编排 —— 一句话里塞了好几件事
+    // 就先收敛成微工单卡片，别直接当成一条普通提问发出去。
+    if (!_model.busy && !text.startsWith('/')) {
+      // 已有一张待下发的卡片：这条补充并进同一张卡，倒计时回到起点。
+      if (_orchestrator.activePlan != null) {
+        _orchestrator.absorbFollowUp(body, paths);
+        _input.clear();
+        _attachments.clear();
+        setState(() {});
+        return;
+      }
+      if (classifyPromptIntent(body, attachmentCount: paths.length) ==
+          IntentTrack.orchestrated) {
+        _orchestrator.stage(
+          body,
+          paths,
+          onDispatch: (String prompt, List<String> files) {
+            if (mounted) {
+              _dispatchMessage(prompt, files);
+            }
+          },
+        );
+        _input.clear();
+        _attachments.clear();
+        setState(() {});
+        return;
+      }
     }
     _dispatchMessage(body, paths, steerInsert: _model.busy && _insertWhileBusy);
   }
@@ -7233,6 +7281,19 @@ class _ChatPanelState extends State<ChatPanel> {
               ),
             if (_pendingConfirm != null) _buildConfirmRow(),
             if (!_slashHidden && _slashMatches.isNotEmpty) _buildSlashMenu(),
+            // CMD-128：待收敛的微工单卡停在输入框正上方（5 秒内继续输入可并卡）。
+            if (_orchestrator.activePlan != null)
+              Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    maxWidth: ChatPanel.kReadingMaxWidth,
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: ConvergedTaskCard(controller: _orchestrator),
+                  ),
+                ),
+              ),
             // CMD-079 / CMD-124D3C：审批卡固定在「待办条与输入框之间」的 v1
             // dock 槽位，并且**原地取代输入框** —— 有卡在等裁决时不再把输入框
             // 塞在下面（两张大卡叠在窗口底部，谁都看不清哪块才是要处理的）。

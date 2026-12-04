@@ -662,7 +662,33 @@ fn strip_json_fences(raw: &str) -> String {
 /// 静默更新定价表：**无聊天窗、无本地文件 / shell 工具**，只发一条 tool-free 请求。
 ///
 /// 返回 `{"ok":bool,"updated":N,"error":"…"}`。失败一定是干净的 JSON（前端静默处理）。
+/// 同一时刻只允许一次更新在跑：重入直接返回 `ok:false`，不重复打网络请求。
+static PRICING_UPDATING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// RAII 闸门：离开作用域（含函数内提前 `return`）时一定把闸门放回 `false`。
+struct PricingUpdateGuard;
+
+impl Drop for PricingUpdateGuard {
+    fn drop(&mut self) {
+        PRICING_UPDATING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 pub fn silent_update_pricing_json(root: &Path) -> String {
+    if PRICING_UPDATING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return serde_json::json!({"ok": false, "updated": 0, "error": "正在更新价格表，请稍候"})
+            .to_string();
+    }
+    let _guard = PricingUpdateGuard;
     let fail = |reason: String| {
         serde_json::json!({ "ok": false, "updated": 0, "error": reason }).to_string()
     };
@@ -984,6 +1010,37 @@ mod tests {
         assert!(
             !path.with_file_name("pricing.json.tmp").exists(),
             "被拒的候选不得留下临时文件"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 闸门已被占用时，重入必须立刻返回 `ok:false`；守卫 drop 后闸门自动回到 `false`。
+    #[test]
+    fn silent_update_is_rejected_while_another_update_is_running() {
+        use std::sync::atomic::Ordering;
+
+        PRICING_UPDATING.store(true, Ordering::SeqCst);
+        let root = temp_root("pricing-guard");
+        let raw = silent_update_pricing_json(&root);
+        // 被拒的调用不得释放闸门，否则会两个更新同时跑。
+        assert!(
+            PRICING_UPDATING.load(Ordering::SeqCst),
+            "被拒的调用不得释放闸门"
+        );
+        PRICING_UPDATING.store(false, Ordering::SeqCst);
+
+        let value: serde_json::Value = serde_json::from_str(&raw).expect("必须是合法 JSON");
+        assert_eq!(value["ok"], serde_json::json!(false));
+        assert_eq!(value["updated"], serde_json::json!(0));
+        assert_eq!(value["error"], serde_json::json!("正在更新价格表，请稍候"));
+
+        // 提前 return 的路径同样靠 RAII 恢复闸门。
+        {
+            let _guard = PricingUpdateGuard;
+        }
+        assert!(
+            !PRICING_UPDATING.load(Ordering::SeqCst),
+            "守卫 drop 后闸门必须回到 false"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

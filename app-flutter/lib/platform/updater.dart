@@ -24,7 +24,7 @@ import 'sha256.dart';
 /// 默认值只给 `flutter run` / `flutter test` 这类没带 define 的构建兜底。
 const String kAppVersion = String.fromEnvironment(
   'LUNAC_APP_VERSION',
-  defaultValue: '1.0.4',
+  defaultValue: '1.0.5',
 );
 
 /// 版本清单的固定入口（GitHub「最新一个非预发布 Release」的资产）。
