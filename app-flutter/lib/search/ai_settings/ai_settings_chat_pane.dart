@@ -690,20 +690,35 @@ class _PersonaEditorDialogState extends State<_PersonaEditorDialog> {
 }
 
 extension _AiSettingsToolPane on _AiSettingsPanelState {
+  /// 「工具」栏（CMD-125B2）：三块可折叠卡片，纵向可滚，互不折叠联动。
+  List<Widget> _buildToolsRows() => [
+    _buildToolPane(),
+    const SizedBox(height: 12),
+    _buildBlacklistPane(),
+    const SizedBox(height: 12),
+    _buildMcpRows(),
+  ];
+
+  /// ①「内置工具与权限」：候选工具逐条开 / 关，关掉就等于进黑名单。
   Widget _buildToolPane() {
     final candidates = _settings.toolCandidates;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
+    return _AiSettingsCard(
+      key: const ValueKey('ai-tools-card'),
+      title: '内置工具与权限',
+      subtitle: candidates.isEmpty ? '' : '${candidates.length} 个',
+      expanded: _toolsCardExpanded,
+      onToggle: () => _rebuild(() => _toolsCardExpanded = !_toolsCardExpanded),
       children: [
         Text(
-          '工具黑名单（禁用后从请求中剔除，可减少缓存丢失；保存后 AI Agent 将重启）',
+          '关掉一个工具就是把它加进黑名单：请求里不再出现（缓存不易失效）。'
+          '「保存并重启」之后 AI 才看到新清单。',
           style: TextStyle(
             color: LunacColors.textMuted,
             fontSize: 10.5,
             height: 1.4,
           ),
         ),
-        const SizedBox(height: 4),
+        const SizedBox(height: 6),
         if (candidates.isEmpty)
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 8),
@@ -711,8 +726,9 @@ extension _AiSettingsToolPane on _AiSettingsPanelState {
               '工具清单不可用（Rust 桥未加载）',
               style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
             ),
-          ),
-        for (final name in candidates) _buildToolRow(name),
+          )
+        else
+          for (final name in candidates) _buildToolToggleRow(name),
         const SizedBox(height: 8),
         Row(
           children: [_MoreTextButton(label: '保存并重启', onTap: _saveTools)],
@@ -721,31 +737,47 @@ extension _AiSettingsToolPane on _AiSettingsPanelState {
     );
   }
 
-  Widget _buildToolRow(String name) {
+  /// 一行开 / 关：整行可点，右侧 M3 开关注明「无描边」，深色底不留一圈灰线。
+  Widget _buildToolToggleRow(String name) {
     final enabled = !_toolsOff.contains(name);
+    void setEnabled(bool on) => _rebuild(() {
+      if (on) {
+        _toolsOff.remove(name);
+      } else {
+        _toolsOff.add(name);
+      }
+    });
+
     return InkWell(
+      key: ValueKey('ai-tool-row-$name'),
       borderRadius: BorderRadius.circular(4),
-      onTap: () => _rebuild(() {
-        if (!_toolsOff.remove(name)) {
-          _toolsOff.add(name);
-        }
-      }),
+      onTap: () => setEnabled(!enabled),
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+        padding: const EdgeInsets.fromLTRB(2, 1, 0, 1),
         child: Row(
           children: [
-            Icon(
-              enabled ? Icons.check : Icons.close,
-              size: 13,
-              color: enabled ? LunacColors.textMuted : LunacColors.danger,
-            ),
-            const SizedBox(width: 8),
-            Text(
-              name,
-              style: TextStyle(
-                color: enabled ? LunacColors.text : LunacColors.textMuted,
-                fontSize: 11.5,
+            Expanded(
+              child: Text(
+                name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: enabled ? LunacColors.text : LunacColors.textMuted,
+                  fontSize: 11.5,
+                ),
               ),
+            ),
+            Switch(
+              key: ValueKey('ai-tool-switch-$name'),
+              value: enabled,
+              onChanged: setEnabled,
+              trackOutlineColor: const WidgetStatePropertyAll(
+                Colors.transparent,
+              ),
+              activeTrackColor: LunacColors.accent,
+              inactiveTrackColor: LunacColors.surfaceHover,
+              thumbColor: WidgetStatePropertyAll(LunacColors.text),
+              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
             ),
           ],
         ),
@@ -753,6 +785,99 @@ extension _AiSettingsToolPane on _AiSettingsPanelState {
     );
   }
 
+  /// ②「工具黑名单」：`toolBlacklist` 的内容本身 + 手写工具名的入口。
+  ///
+  /// 与①读写同一份 `_toolsOff`（保存时由 `_saveTools` 落盘），所以两处永远一致。
+  Widget _buildBlacklistPane() {
+    final names = _toolsOff.toList()..sort();
+    return _AiSettingsCard(
+      key: const ValueKey('ai-tools-blacklist-card'),
+      title: '工具黑名单',
+      subtitle: names.isEmpty ? '未禁用任何工具' : '${names.length} 个',
+      expanded: _blacklistCardExpanded,
+      onToggle: () =>
+          _rebuild(() => _blacklistCardExpanded = !_blacklistCardExpanded),
+      children: [
+        if (names.isEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: Text(
+              '没有被禁用的工具。',
+              style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
+            ),
+          )
+        else
+          for (final name in names) _buildBlacklistRow(name),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Expanded(child: _blacklistField()),
+            const SizedBox(width: 8),
+            _settingsButton('加入黑名单', _addBlacklistName),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildBlacklistRow(String name) {
+    return Padding(
+      key: ValueKey('ai-tool-blacklist-$name'),
+      padding: const EdgeInsets.fromLTRB(2, 1, 0, 1),
+      child: Row(
+        children: [
+          Icon(Icons.block, size: 13, color: LunacColors.danger),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: LunacColors.textMuted, fontSize: 11.5),
+            ),
+          ),
+          IconButton(
+            key: ValueKey('ai-tool-blacklist-remove-$name'),
+            tooltip: '移出黑名单',
+            icon: const Icon(Icons.close, size: 14),
+            color: LunacColors.textDim,
+            visualDensity: VisualDensity.compact,
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints.tightFor(width: 24, height: 24),
+            onPressed: () => _rebuild(() => _toolsOff.remove(name)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _blacklistField() => SizedBox(
+    height: _kAiRowHeight,
+    child: TextField(
+      key: const ValueKey('ai-tool-blacklist-input'),
+      controller: _blacklistInput,
+      style: TextStyle(color: LunacColors.text, fontSize: 12),
+      cursorColor: LunacColors.accent,
+      textAlignVertical: TextAlignVertical.center,
+      onSubmitted: (_) => _addBlacklistName(),
+      decoration: lunacInputDecoration(
+        hintText: '手动添加工具名（保存时一并写入）',
+        contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      ),
+    ),
+  );
+
+  /// 手写名字进黑名单：v1 也允许任意自定义名，保存时由 `_saveTools` 原样保留。
+  void _addBlacklistName() {
+    final name = _blacklistInput.text.trim();
+    if (name.isEmpty) {
+      return;
+    }
+    _rebuild(() {
+      _toolsOff.add(name);
+      _blacklistInput.clear();
+    });
+  }
 }
 
 // 浮层时代的小按钮跟着这两页一起搬过来：搬走四页后 `chat_chrome_widgets.dart`

@@ -3691,6 +3691,17 @@ pub extern "C" fn lunac_pricing_discard() -> *mut c_char {
     })
 }
 
+/// 静默更新定价表（CMD-126）：无聊天窗、零工具，只写 `config/pricing.json`。
+///
+/// 返回 `{"ok":bool,"updated":N,"error":"…"}`；失败也是一份干净的 JSON。
+#[no_mangle]
+pub extern "C" fn lunac_pricing_silent_update() -> *mut c_char {
+    ffi_str_guard("lunac_pricing_silent_update", || {
+        let root = exe_dir().unwrap_or_else(|| PathBuf::from("."));
+        to_c_string(usage::silent_update_pricing_json(&root))
+    })
+}
+
 /// 追加一条边界判定（白箱账本 W0）。入参 `{"date":"YYYY-MM-DD","entry":{…}}`。
 ///
 /// `ts` / `v` 由宿主生成，前端传入的一律忽略；返回 `{"ok":bool,"error":"…"}`。

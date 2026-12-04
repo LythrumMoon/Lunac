@@ -846,7 +846,10 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
     if (!mounted) {
       return;
     }
-    if (_attachments.isEmpty) {
+    // CMD-125A1：设置面板独占整窗时，浮动附件抽屉（`.bmp` 粘贴条）必须让位 ——
+    // 否则它会和设置内容并排、还把窗口左扩出去。这里按「没有附件」收缩，
+    // 关掉设置后由 [_closeSettings] 再同步回来。
+    if (_settingsOpen || _attachments.isEmpty) {
       _drawerShellWidth = 0;
       if (_drawerHovering) {
         setState(() => _drawerHovering = false);
@@ -1858,6 +1861,8 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
     }
     _exitDetail(silent: true);
     _setUiMode(_UiMode.settings);
+    // 抽屉让位要在切换之后立刻做：等到下一帧用户已经看见粘贴条闪一下了。
+    _syncAttachmentDrawer();
     _syncWindowHeight();
   }
 
@@ -1868,6 +1873,8 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
     _setUiMode(_UiMode.none);
     _runSearch();
     _syncWindowHeight();
+    // 回到搜索：有附件就要把抽屉（和窗口左扩）原样还回来。
+    _syncAttachmentDrawer();
     _focusInputAfterUnlock();
   }
 
@@ -2455,7 +2462,9 @@ class _SearchPageState extends State<SearchPage> with TickerProviderStateMixin {
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              if (_attachments.isNotEmpty) _buildInlineAttachmentDrawer(),
+              // CMD-125A1：设置面板期间即使附件非空也不画抽屉（与窗口收缩同步）。
+              if (!_settingsOpen && _attachments.isNotEmpty)
+                _buildInlineAttachmentDrawer(),
               Expanded(child: main),
             ],
           ),

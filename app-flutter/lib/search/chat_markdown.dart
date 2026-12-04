@@ -17,7 +17,7 @@ import '../platform/shell_actions.dart';
 import '../theme.dart';
 
 /// 行内元素类型。
-enum ChatInlineKind { text, bold, italic, code, path, url }
+enum ChatInlineKind { text, bold, italic, code, filePath, path, url }
 
 /// 一段行内内容。[text] 是**去掉标记后**的纯文本。
 class ChatInlineToken {
@@ -75,6 +75,33 @@ final RegExp _pathPattern = RegExp(
 /// `http(s)://…` 的 URL（模型常把接口地址直接写进正文，也可能是 `…/chat/completions`）。
 final RegExp _urlPattern = RegExp(r'https?://[^\s<>"`]+', caseSensitive: false);
 
+/// 反引号里的**工作区相对路径 / 文件名**：`app-flutter/rust/src/pet.rs`、`theme.dart`。
+/// 与函数符号区分：`resumeEnabledHotkeys()` 没有分隔符、也不带代码后缀，仍是普通代码。
+const String _codeFileExtensions =
+    'rs|dart|md|json|ps1|html|css|js|ts|tsx|jsx|py|toml|yaml|yml|txt|csv|sh|bat|'
+    'cfg|ini|svg|png|jpg|jpeg|gif|glb|kt|java|go|c|h|cpp|hpp';
+
+final RegExp _inlineFilePathPattern = RegExp(
+  r'^(?:[\w.\-]+[\\/])*[\w.\-]+\.(?:' + _codeFileExtensions + r')$',
+  caseSensitive: false,
+);
+
+final RegExp _pathSeparatorPattern = RegExp(r'[\\/]');
+
+/// 行内代码是否「看起来像文件路径」。空格 / 括号一律排除（那是命令或函数调用）。
+bool looksLikeInlineFilePath(String raw) {
+  final text = raw.trim();
+  if (text.isEmpty || text.contains(' ')) {
+    return false;
+  }
+  if (_inlineFilePathPattern.hasMatch(text)) {
+    return true;
+  }
+  return _pathSeparatorPattern.hasMatch(text) &&
+      !text.contains('(') &&
+      !text.contains(')');
+}
+
 /// 路径末尾常粘到的标点（中英文都要剥掉）。
 const String _pathTailPunctuation = '.,;:!?，。；：！？、）)】」』';
 
@@ -107,16 +134,19 @@ List<ChatInlineToken> parseChatInline(String source) {
       final end = source.indexOf('`', i + 1);
       if (end > i + 1) {
         final inner = source.substring(i + 1, end);
-        final whole = _pathPattern.matchAsPrefix(inner);
-        final isWholePath = whole != null && whole.end == inner.length;
-        final wholeUrl = _urlPattern.matchAsPrefix(inner);
-        final isWholeUrl = wholeUrl != null && wholeUrl.end == inner.length;
+        final trimmed = inner.trim();
+        final whole = _pathPattern.matchAsPrefix(trimmed);
+        final isWholePath = whole != null && whole.end == trimmed.length;
+        final wholeUrl = _urlPattern.matchAsPrefix(trimmed);
+        final isWholeUrl = wholeUrl != null && wholeUrl.end == trimmed.length;
         flush();
         tokens.add(
           isWholePath
-              ? ChatInlineToken(ChatInlineKind.path, _trimPathTail(inner))
+              ? ChatInlineToken(ChatInlineKind.path, _trimPathTail(trimmed))
               : isWholeUrl
-              ? ChatInlineToken(ChatInlineKind.url, _trimPathTail(inner))
+              ? ChatInlineToken(ChatInlineKind.url, _trimPathTail(trimmed))
+              : looksLikeInlineFilePath(trimmed)
+              ? ChatInlineToken(ChatInlineKind.filePath, trimmed)
               : ChatInlineToken(ChatInlineKind.code, inner),
         );
         i = end + 1;
@@ -351,6 +381,7 @@ class ChatMarkdownView extends StatefulWidget {
     required this.text,
     this.baseStyle,
     this.onOpenUrl,
+    this.onOpenFile,
   });
 
   final String text;
@@ -358,6 +389,9 @@ class ChatMarkdownView extends StatefulWidget {
 
   /// URL 点击：由对话面板转到预览区打开；null = 只显示为普通可选中文本。
   final void Function(String url)? onOpenUrl;
+
+  /// 文件路径点击：由对话面板转到预览区（工作区）打开；null = 只显示为高亮胶囊。
+  final void Function(String path)? onOpenFile;
 
   @override
   State<ChatMarkdownView> createState() => _ChatMarkdownViewState();
@@ -387,12 +421,21 @@ class _ChatMarkdownViewState extends State<ChatMarkdownView> {
     return recognizer;
   }
 
+  TapGestureRecognizer _fileRecognizer(String path) {
+    final recognizer = TapGestureRecognizer()
+      ..onTap = () => widget.onOpenFile?.call(path);
+    _recognizers.add(recognizer);
+    return recognizer;
+  }
+
   @override
   Widget build(BuildContext context) {
     _disposeRecognizers();
+    // CMD-124A：正文 14.5 / 行高 1.35（原来 13 / 1.55，垂直留白砍半），
+    // 主色用满亮度的 `LunacColors.text`，正文不再压暗。
     final style =
         widget.baseStyle ??
-        TextStyle(color: LunacColors.text, fontSize: 13, height: 1.55);
+        TextStyle(color: LunacColors.text, fontSize: 14.5, height: 1.35);
     final blocks = parseChatBlocks(widget.text);
     if (blocks.isEmpty) {
       return const SizedBox.shrink();
@@ -402,7 +445,8 @@ class _ChatMarkdownViewState extends State<ChatMarkdownView> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           for (var i = 0; i < blocks.length; i++) ...[
-            if (i > 0) const SizedBox(height: 8),
+            // 块间距 5px（原 8px）：更紧凑的密度。
+            if (i > 0) const SizedBox(height: 5),
             _blockWidget(blocks[i], style),
           ],
         ],
@@ -416,18 +460,18 @@ class _ChatMarkdownViewState extends State<ChatMarkdownView> {
         return Text.rich(TextSpan(children: _inlineSpans(block.text, base)));
       case ChatBlockKind.heading:
         final size = switch (block.level) {
-          1 => 15.5,
-          2 => 14.5,
-          3 => 13.5,
-          _ => base.fontSize ?? 13,
+          1 => 20.0,
+          2 => 17.0,
+          3 => 15.5,
+          _ => base.fontSize ?? 14.5,
         };
         return Padding(
-          padding: EdgeInsets.only(top: block.level <= 2 ? 2 : 0),
+          padding: EdgeInsets.only(top: block.level <= 2 ? 3 : 0),
           child: Text.rich(
             TextSpan(
               children: _inlineSpans(
                 block.text,
-                base.copyWith(fontSize: size, fontWeight: FontWeight.w600),
+                base.copyWith(fontSize: size, fontWeight: FontWeight.w700),
               ),
             ),
           ),
@@ -439,7 +483,8 @@ class _ChatMarkdownViewState extends State<ChatMarkdownView> {
           children: [
             for (var i = 0; i < block.items.length; i++)
               Padding(
-                padding: EdgeInsets.only(top: i == 0 ? 0 : 3),
+                // 列表项间距 2px（原 3px）。
+                padding: EdgeInsets.only(top: i == 0 ? 0 : 2),
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -449,7 +494,7 @@ class _ChatMarkdownViewState extends State<ChatMarkdownView> {
                         block.kind == ChatBlockKind.ordered ? '${i + 1}.' : '•',
                         style: base.copyWith(
                           color: LunacColors.textDim,
-                          height: 1.55,
+                          height: 1.35,
                         ),
                       ),
                     ),
@@ -497,8 +542,8 @@ class _ChatMarkdownViewState extends State<ChatMarkdownView> {
             child: Text(
               block.text,
               style: base.copyWith(
-                fontSize: 11.5,
-                height: 1.45,
+                fontSize: 12,
+                height: 1.35,
                 fontFamily: 'Consolas',
                 fontFamilyFallback: const ['Courier New', 'monospace'],
               ),
@@ -508,7 +553,7 @@ class _ChatMarkdownViewState extends State<ChatMarkdownView> {
       case ChatBlockKind.table:
         return _tableView(block.table!, base);
       case ChatBlockKind.divider:
-        return Divider(height: 12, color: LunacColors.border);
+        return Divider(height: 9, color: LunacColors.border);
     }
   }
 
@@ -521,7 +566,7 @@ class _ChatMarkdownViewState extends State<ChatMarkdownView> {
         children: [
           for (final cell in cells)
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
               child: Text.rich(
                 TextSpan(
                   children: _inlineSpans(
@@ -615,15 +660,21 @@ class _ChatMarkdownViewState extends State<ChatMarkdownView> {
           ChatInlineKind.text => TextSpan(text: token.text, style: base),
           ChatInlineKind.bold => TextSpan(
             text: token.text,
-            style: base.copyWith(fontWeight: FontWeight.w600),
+            // 加粗要一眼看出来：w700 + 满亮度白色。
+            style: base.copyWith(
+              fontWeight: FontWeight.w700,
+              color: LunacColors.text,
+            ),
           ),
           ChatInlineKind.italic => TextSpan(
             text: token.text,
             style: base.copyWith(fontStyle: FontStyle.italic),
           ),
+          // 普通行内代码 / 函数符号：等宽 + 函数色（暖黄），与文件路径明确区分。
           ChatInlineKind.code => TextSpan(
             text: token.text,
             style: base.copyWith(
+              color: LunacColors.codeFunction,
               fontFamily: 'Consolas',
               fontFamilyFallback: const ['Courier New', 'monospace'],
               // CMD-064：**半透明**底。不透明底会把 `SelectionArea` 画在字形后面的
@@ -631,6 +682,20 @@ class _ChatMarkdownViewState extends State<ChatMarkdownView> {
               // 0.28 的 tint 仍能区分代码，又不遮选区。
               backgroundColor: LunacColors.surfaceHover.withValues(alpha: 0.28),
             ),
+          ),
+          // 反引号包住的文件路径：主色胶囊 + 半透明底；传了 onOpenFile 点一下就
+          // 直达预览区 / 工作区。
+          ChatInlineKind.filePath => TextSpan(
+            text: token.text,
+            style: base.copyWith(
+              color: LunacColors.accent,
+              fontFamily: 'Consolas',
+              fontFamilyFallback: const ['Courier New', 'monospace'],
+              backgroundColor: LunacColors.accent.withValues(alpha: 0.14),
+            ),
+            recognizer: widget.onOpenFile == null
+                ? null
+                : _fileRecognizer(token.text),
           ),
           ChatInlineKind.url => TextSpan(
             text: token.text,
@@ -645,7 +710,7 @@ class _ChatMarkdownViewState extends State<ChatMarkdownView> {
           ),
           ChatInlineKind.path => WidgetSpan(
             alignment: PlaceholderAlignment.middle,
-            child: _PathChip(path: token.text),
+            child: _PathChip(path: token.text, onOpenFile: widget.onOpenFile),
           ),
         },
     ];
@@ -729,9 +794,12 @@ class _LinkifiedTextState extends State<LinkifiedText> {
 
 /// 本机路径的小泡泡：紧凑、可点击；点开失败时退回「在资源管理器里定位」。
 class _PathChip extends StatelessWidget {
-  const _PathChip({required this.path});
+  const _PathChip({required this.path, this.onOpenFile});
 
   final String path;
+
+  /// 传了就交给预览区打开；否则退回本机 `openPath` / 资源管理器。
+  final void Function(String path)? onOpenFile;
 
   @override
   Widget build(BuildContext context) {
@@ -740,6 +808,11 @@ class _PathChip extends StatelessWidget {
       child: InkWell(
         borderRadius: BorderRadius.circular(5),
         onTap: () {
+          final open = onOpenFile;
+          if (open != null) {
+            open(path);
+            return;
+          }
           if (!openPath(path)) {
             revealInExplorer(path);
           }
@@ -758,7 +831,7 @@ class _PathChip extends StatelessWidget {
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
               color: LunacColors.text,
-              fontSize: 12,
+              fontSize: 13,
               height: 1.35,
               fontFamily: 'Consolas',
               fontFamilyFallback: const ['Courier New', 'monospace'],

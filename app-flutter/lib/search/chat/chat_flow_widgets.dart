@@ -54,7 +54,9 @@ class _PreviewLinkedTextState extends State<_PreviewLinkedText> {
     final tokens = parseChatInline(widget.text);
     final hasLink = tokens.any(
       (token) =>
-          token.kind == ChatInlineKind.path || token.kind == ChatInlineKind.url,
+          token.kind == ChatInlineKind.path ||
+          token.kind == ChatInlineKind.filePath ||
+          token.kind == ChatInlineKind.url,
     );
     // 没有链接时走单段 `Text`：既省一层 TextSpan，也让 `find.text` / 复制保持原样。
     if (!hasLink) {
@@ -63,7 +65,9 @@ class _PreviewLinkedTextState extends State<_PreviewLinkedText> {
     final spans = <InlineSpan>[];
     for (final token in tokens) {
       switch (token.kind) {
-        case ChatInlineKind.path:
+        // 反引号包住的文件路径（`filePath`）与裸路径同口径：都是本机文件，都给主色胶囊
+        // + 点击进预览区（CMD-124C：`filePath` 漏了分支导致 switch 非穷尽编译失败）。
+        case ChatInlineKind.path || ChatInlineKind.filePath:
           final open = widget.onOpenPath;
           spans.add(
             WidgetSpan(
@@ -453,14 +457,6 @@ String _categoryCountText(String category, int count) {
     default:
       return '${_kCategoryLabels[category] ?? category} $count 个文件';
   }
-}
-
-/// 耗时文案：不到 1 秒给毫秒（短回合显示「0.0 秒」没有意义）。
-String _durationText(int ms) {
-  if (ms < 1000) {
-    return '$ms 毫秒';
-  }
-  return '${(ms / 1000).toStringAsFixed(1)} 秒';
 }
 
 /// 全对话统计（对话顶端常驻条用）。

@@ -1594,6 +1594,9 @@ Before calling AskUserQuestion, first write ONE short paragraph as normal text: 
 ## Readable answers (hard rule, 2026-11-05)
 The reply is read in a chat panel, not in a document viewer.
 - Make the first line the conclusion, in one sentence. Then give only the detail needed to act on it.
+- In final summaries, put **bold** on the key conclusion or decision, and wrap file paths and code \
+symbols in backticks (`app-flutter/rust/src/pet.rs`, `resumeEnabledHotkeys()`).
+- Prefer short structured lists or a compact pipe table over a flat prose wall when the answer has 3+ parts.
 - Use **bold** for the few words that change a decision (a file name, a risk, a required action). Never bold whole paragraphs, and never wrap a heading in **.
 - Never use **...** as a section label (for example **Not done** or **Current state**). Write that as a short natural sentence ("Not done:", "Current state:") or just start the next paragraph -- the chat renderer drops the asterisks, so a bold label only looks like a stray marker.
 - When the answer has tabular data (comparisons, per-part metrics, before/after), use a markdown pipe table instead of prose lists; keep cells short.

@@ -739,13 +739,13 @@ class _ModelEditorDialogState extends State<_ModelEditorDialog> {
 }
 
 extension _AiSettingsMcpPane on _AiSettingsPanelState {
-  /// 「工具 (MCP)」组（v1 `#sp-ai` 的第三组）：远端 MCP 服务器配置的唯一入口。
+  /// 「MCP 服务器」卡（v1 `#sp-ai` 的第三组）：远端 MCP 服务器配置的唯一入口。
   ///
   /// 为什么只给「打开配置文件」：agent 的 `config\mcp.json` 是 `{ "servers": [...] }`，
   /// 字段里既有 URL 也有静态头 / OAuth 选择，写错一个就让**整份**配置被忽略
   /// （`core-agent/mcp.rs::parse_config`）。与其做半吊子表单，不如把文件交到编辑器里。
   /// 项目级 `.mcp.json` 不在这里管 —— 它跟着工作区走，首次连接由对话里的信任卡把关。
-  List<Widget> _buildMcpRows() {
+  Widget _buildMcpRows() {
     final rows = <Widget>[
       Row(
         children: [
@@ -769,7 +769,13 @@ extension _AiSettingsMcpPane on _AiSettingsPanelState {
         ),
       );
     }
-    return rows;
+    return _AiSettingsCard(
+      key: const ValueKey('ai-mcp-card'),
+      title: 'MCP 服务器',
+      expanded: _mcpCardExpanded,
+      onToggle: () => _rebuild(() => _mcpCardExpanded = !_mcpCardExpanded),
+      children: rows,
+    );
   }
 
   /// 打开（必要时先建）远端 MCP 配置文件；没有默认编辑器时如实给出路径。
@@ -900,74 +906,42 @@ extension _AiSettingsCostPane on _AiSettingsPanelState {
         '基础四类价填**谷时（缺省）价**，`time_windows` 里填各时段生效的价（含 days / from / to）。';
   }
 
-  /// 「用量与成本」分组（v1 `buildUsageCostSection`）：打开价表 / 更新价格 + 候选确认。
+  /// 「用量与成本」仪表盘（CMD-125B1）：顶栏 + 4 张 KPI 卡 + 6 列明细表。
+  ///
+  /// 三段读的是**同一份**裁剪后的数据（`scopedUsageData`）：顶栏的状态、KPI 卡的数字
+  /// 与表格的行必须看同一段时间同一个模型，否则会出现「表格里没有的量却算进了总计」。
   List<Widget> _buildCostRows() {
-    final rows = _pricing.hasPending
+    final all = loadUsageCost();
+    final models = usageModels(all);
+    final model = models.contains(_costModel) ? _costModel : '';
+    final scoped = scopedUsageData(all, _costRange, model: model.isEmpty ? null : model);
+    final totals = sumUsageCost(scoped);
+    final rows = costRows(scoped, _costRange);
+    final hasPrices = all.hasPrices;
+    final preview = _pricing.hasPending
         ? pricingPreviewRows(_pricing.text, _pricing.pendingText)
         : const <({String model, String change})>[];
     return [
-      Row(
-        children: [
-          _settingsButton('打开 pricing.json', _openPricing),
-          const SizedBox(width: 8),
-          _settingsButton('更新价格（让 agent 抓官方定价页）', _updatePrices),
-        ],
-      ),
+      _buildCostToolbar(models, hasPrices, model),
       if (_costMessage != null)
         Padding(
           padding: const EdgeInsets.only(top: 4),
           child: Text(
             _costMessage!,
+            key: const ValueKey('ai-cost-message'),
             style: TextStyle(
               color: _costError ? LunacColors.danger : LunacColors.textMuted,
               fontSize: 11,
             ),
           ),
         ),
-      if (_pricing.hasPending) ...[
-        const SizedBox(height: 8),
-        _label('待确认的新价格'),
-        const SizedBox(height: 2),
-        if (rows.isEmpty)
-          _hint('候选价不是合法 JSON，请重抓或点「放弃」。')
-        else
-          for (final row in rows)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 2),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  SizedBox(
-                    width: 150,
-                    child: Text(
-                      row.model,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(color: LunacColors.text, fontSize: 12),
-                    ),
-                  ),
-                  Expanded(
-                    child: Text(
-                      row.change,
-                      style: TextStyle(
-                        color: LunacColors.textMuted,
-                        fontSize: 12,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-        const SizedBox(height: 6),
-        Row(
-          children: [
-            _settingsButton('确认写入', _confirmPricing),
-            const SizedBox(width: 8),
-            _settingsButton('放弃', _discardPricing),
-          ],
-        ),
-      ],
+      const SizedBox(height: 10),
+      _buildCostKpis(totals, hasPrices),
+      const SizedBox(height: 12),
+      _buildCostTable(rows, totals, hasPrices),
+      if (_pricing.hasPending) ..._buildPendingPricing(preview),
       Row(
+        key: const ValueKey('ai-cost-path'),
         children: [
           _label('价格表'),
           const SizedBox(width: 8),
@@ -975,5 +949,497 @@ extension _AiSettingsCostPane on _AiSettingsPanelState {
         ],
       ),
     ];
+  }
+
+  // ── a) 顶栏：模型筛选 / 价格表状态 / 两个按钮 / 时间范围 ─────────────
+
+  Widget _buildCostToolbar(List<String> models, bool hasPrices, String model) {
+    final scopedModels = _pricing.hasPending ? '待确认' : '';
+    final status = hasPrices
+        ? '价格表已就绪 ${_pricingModelCount()} 个模型'
+        : '价格表为空（未定价）';
+    return Wrap(
+      spacing: 8,
+      runSpacing: 6,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        _costModelFilter(models, model),
+        _statusPill(
+          key: const ValueKey('ai-cost-pricing-status'),
+          text: scopedModels.isEmpty ? status : '$status · 新价格$scopedModels',
+          ok: hasPrices,
+        ),
+        _settingsButton(
+          '打开 pricing.json',
+          _openPricing,
+          key: const ValueKey('ai-cost-open-pricing'),
+        ),
+        _settingsButton(
+          _costBusy ? '正在更新…' : '更新价格（静默）',
+          _costBusy ? null : _runSilentPricing,
+          key: const ValueKey('ai-cost-silent-update'),
+        ),
+        // 旧的「交给 agent 抓官方定价页」路径保留：它写的是**候选文件**，只读档位下
+        // 会被明确拒绝；静默更新则直接覆盖正式表。两条路并存，用户自己选。
+        _settingsButton(
+          '更新价格（让 agent 抓官方定价页）',
+          _costBusy ? null : _updatePrices,
+          key: const ValueKey('ai-cost-agent-update'),
+        ),
+        if (_costBusy)
+          Row(
+            key: const ValueKey('ai-cost-busy'),
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const SizedBox(
+                width: 11,
+                height: 11,
+                child: CircularProgressIndicator(strokeWidth: 1.6),
+              ),
+              const SizedBox(width: 6),
+              Text(
+                '正在静默抓取官方定价页…',
+                style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
+              ),
+            ],
+          ),
+        _costRangeSelector(),
+      ],
+    );
+  }
+
+  int _pricingModelCount() => parsePricing(_pricing.text)?.models.length ?? 0;
+
+  /// 模型筛选：候选来自**未裁剪**的那份，否则「选了某天 → 别的模型消失 → 切不回去」。
+  Widget _costModelFilter(List<String> models, String model) {
+    return Container(
+      key: const ValueKey('ai-cost-model-filter'),
+      height: 28,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      decoration: BoxDecoration(
+        color: LunacColors.surface,
+        border: Border.all(color: LunacColors.border),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: DropdownButtonHideUnderline(
+        child: DropdownButton<String>(
+          value: model,
+          isDense: true,
+          dropdownColor: LunacColors.surfaceHover,
+          borderRadius: BorderRadius.circular(6),
+          icon: Icon(Icons.expand_more, size: 15, color: LunacColors.textMuted),
+          style: TextStyle(color: LunacColors.text, fontSize: 11.5),
+          onChanged: (value) => _rebuild(() => _costModel = value ?? ''),
+          items: [
+            DropdownMenuItem(
+              value: '',
+              child: Text('全部模型', style: _costDropStyle(false)),
+            ),
+            for (final item in models)
+              DropdownMenuItem(
+                value: item,
+                child: Text(
+                  modelLabel(item),
+                  style: _costDropStyle(false),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  TextStyle _costDropStyle(bool selected) => TextStyle(
+    color: selected ? LunacColors.text : LunacColors.textDim,
+    fontSize: 11.5,
+  );
+
+  /// 时间范围：今天 / 近 7 天 / 近 30 天（同一时刻只选一档）。
+  Widget _costRangeSelector() {
+    const options = <({UsageRange range, String label})>[
+      (range: UsageRange.today(), label: '今天'),
+      (range: UsageRange(kind: UsageRangeKind.days, days: 7), label: '近 7 天'),
+      (range: UsageRange(kind: UsageRangeKind.days, days: 30), label: '近 30 天'),
+    ];
+    return Wrap(
+      key: const ValueKey('ai-cost-range'),
+      spacing: 4,
+      runSpacing: 4,
+      children: [
+        for (final option in options)
+          _costChip(
+            key: ValueKey('ai-cost-range-${option.range.value}'),
+            label: option.label,
+            selected: option.range.value == _costRange.value,
+            onTap: () => _rebuild(() {
+              _costRange = option.range;
+              _costMessage = null;
+            }),
+          ),
+      ],
+    );
+  }
+
+  // ── b) 4 张 KPI 摘要卡 ──────────────────────────────────────────
+
+  Widget _buildCostKpis(UsageTotals totals, bool hasPrices) {
+    final hitTotal = totals.hit + totals.miss;
+    final rate = hitTotal <= 0 ? '—' : '${(totals.hit / hitTotal * 100).toStringAsFixed(1)}%';
+    final cost = !hasPrices
+        ? '未定价'
+        : '${totals.exact ? '' : '≥ '}¥${fmtMoney(totals.amount)}';
+    return Wrap(
+      key: const ValueKey('ai-cost-kpis'),
+      spacing: 8,
+      runSpacing: 8,
+      children: [
+        _costKpiCard(
+          key: const ValueKey('ai-cost-kpi-hit-rate'),
+          label: '缓存命中率',
+          value: rate,
+          sub: '${fmtTokenCount(totals.hit)} / ${fmtTokenCount(totals.miss)}',
+          accent: true,
+        ),
+        _costKpiCard(
+          key: const ValueKey('ai-cost-kpi-requests'),
+          label: '请求次数',
+          value: '${totals.requests}',
+          sub: '次提问',
+        ),
+        _costKpiCard(
+          key: const ValueKey('ai-cost-kpi-output'),
+          label: '总输出',
+          value: fmtTokenCount(totals.output),
+          sub: 'token',
+        ),
+        _costKpiCard(
+          key: const ValueKey('ai-cost-kpi-cost'),
+          label: '估算成本',
+          value: cost,
+          sub: totals.unpriced.isEmpty
+              ? '按 pricing.json 计算'
+              : '未定价：${unpricedLabels(totals.unpriced).join('、')}',
+          warning: !hasPrices || totals.unpriced.isNotEmpty,
+        ),
+      ],
+    );
+  }
+
+  Widget _costKpiCard({
+    required Key key,
+    required String label,
+    required String value,
+    required String sub,
+    bool accent = false,
+    bool warning = false,
+  }) {
+    final valueColor = accent
+        ? LunacColors.accent
+        : (warning ? LunacColors.warning : LunacColors.text);
+    return Container(
+      key: key,
+      width: 168,
+      padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+      decoration: BoxDecoration(
+        color: LunacColors.surfaceRaised,
+        border: Border.all(color: LunacColors.border),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(color: LunacColors.textMuted, fontSize: 10.5),
+          ),
+          const SizedBox(height: 3),
+          Text(
+            value,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: valueColor,
+              fontSize: 16,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            sub,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(color: LunacColors.textDim, fontSize: 10.5),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ── c) 明细表（时间 / 请求 / 命中率 / 命中·未命中 / 输出 / 输出·请求 /[金额]）──
+
+  Widget _buildCostTable(
+    List<CostRow> rows,
+    UsageTotals totals,
+    bool hasPrices,
+  ) {
+    final hitTotal = totals.hit + totals.miss;
+    final totalRate = hitTotal <= 0
+        ? '—'
+        : '${(totals.hit / hitTotal * 100).toStringAsFixed(1)}%';
+    return Container(
+      key: const ValueKey('ai-cost-table'),
+      decoration: BoxDecoration(
+        color: LunacColors.surface,
+        border: Border.all(color: LunacColors.border),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _costTableRow(
+            cells: [
+              ('时间', true),
+              ('请求', false),
+              ('命中率', false),
+              ('命中 / 未命中', false),
+              ('输出', false),
+              ('输出 / 请求', false),
+              if (hasPrices) ('金额', false),
+            ],
+            header: true,
+          ),
+          if (rows.isEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+              child: Text(
+                '这段时间没有用量记录。',
+                key: const ValueKey('ai-cost-empty'),
+                style: TextStyle(color: LunacColors.textMuted, fontSize: 11.5),
+              ),
+            )
+          else
+            for (final row in rows)
+              _costTableRow(
+                cells: _costRowCells(row, hasPrices),
+                key: ValueKey('ai-cost-row-${row.label}'),
+              ),
+          _costTableRow(
+            key: const ValueKey('ai-cost-row-total'),
+            cells: [
+              ('合计', true),
+              ('${totals.requests}', false),
+              (totalRate, false),
+              ('${fmtTokenCount(totals.hit)} / ${fmtTokenCount(totals.miss)}', false),
+              (fmtTokenCount(totals.output), false),
+              (perRequestText(totals.output, totals.requests), false),
+              if (hasPrices)
+                (
+                  '${totals.exact ? '' : '≥ '}¥${fmtMoney(totals.amount)}',
+                  false,
+                ),
+            ],
+            total: true,
+          ),
+        ],
+      ),
+    );
+  }
+
+  List<(String, bool)> _costRowCells(CostRow row, bool hasPrices) {
+    final hitTotal = row.hit + row.miss;
+    final rate = hitTotal <= 0
+        ? '—'
+        : '${(row.hit / hitTotal * 100).toStringAsFixed(1)}%';
+    return [
+      (row.label, true),
+      ('${row.requests}', false),
+      (rate, false),
+      ('${fmtTokenCount(row.hit)} / ${fmtTokenCount(row.miss)}', false),
+      (fmtTokenCount(row.output), false),
+      (perRequestText(row.output, row.requests), false),
+      if (hasPrices) (amountText(hasPrices, row.amount, row.exact), false),
+    ];
+  }
+
+  Widget _costTableRow({
+    Key? key,
+    required List<(String, bool)> cells,
+    bool header = false,
+    bool total = false,
+  }) {
+    final color = header
+        ? LunacColors.textMuted
+        : (total ? LunacColors.text : LunacColors.textDim);
+    return Container(
+      key: key,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: total ? LunacColors.surfaceRaised : Colors.transparent,
+        // 合计行顶部一条高亮描边：它与上面的明细行是「汇总 ≠ 又一行数据」的分界。
+        border: total
+            ? Border(top: BorderSide(color: LunacColors.accent, width: 1))
+            : null,
+      ),
+      child: Row(
+        children: [
+          for (var i = 0; i < cells.length; i++)
+            Expanded(
+              flex: i == 0 ? 14 : (cells.length > 6 && i == 3 ? 16 : 11),
+              child: Text(
+                cells[i].$1,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: cells[i].$2 ? TextAlign.left : TextAlign.right,
+                style: TextStyle(
+                  color: color,
+                  fontSize: header ? 10.5 : 11.5,
+                  fontWeight: header || total ? FontWeight.w600 : FontWeight.w400,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  // ── 候选价格的确认（静默更新之外的交互路径，保留）──────────────────
+
+  List<Widget> _buildPendingPricing(List<({String model, String change})> preview) {
+    return [
+      const SizedBox(height: 10),
+      _label('待确认的新价格'),
+      const SizedBox(height: 2),
+      if (preview.isEmpty)
+        _hint('候选价不是合法 JSON，请重抓或点「放弃」。')
+      else
+        for (final row in preview)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 2),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SizedBox(
+                  width: 150,
+                  child: Text(
+                    row.model,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: LunacColors.text, fontSize: 12),
+                  ),
+                ),
+                Expanded(
+                  child: Text(
+                    row.change,
+                    style: TextStyle(color: LunacColors.textMuted, fontSize: 12),
+                  ),
+                ),
+              ],
+            ),
+          ),
+      const SizedBox(height: 6),
+      Row(
+        children: [
+          _settingsButton('确认写入', _confirmPricing),
+          const SizedBox(width: 8),
+          _settingsButton('放弃', _discardPricing),
+        ],
+      ),
+    ];
+  }
+
+  /// 静默更新价格（CMD-126）：无聊天窗、零工具，只写 `config/pricing.json`。
+  ///
+  /// 会联网抓官方定价页 ⇒ 走隔离线程（[runSilentPricingUpdate]）；结果只落在本栏的
+  /// 状态行上，**不弹任何聊天窗**，也不打断用户正在做的事。
+  Future<void> _runSilentPricing() async {
+    if (_costBusy) {
+      return;
+    }
+    _rebuild(() {
+      _costBusy = true;
+      _costError = false;
+      _costMessage = '正在静默更新价格…';
+    });
+    final result = await runSilentPricingUpdate();
+    if (!mounted) {
+      return;
+    }
+    _rebuild(() {
+      _costBusy = false;
+      _pricing = readPricingState();
+      _costError = !result.ok;
+      _costMessage = result.ok
+          ? (result.updated > 0
+                ? '已静默更新 ${result.updated} 个模型的单价'
+                : '价格表已是最新，没有需要更新的模型')
+          : (result.error.isEmpty ? '静默更新价格失败' : result.error);
+    });
+  }
+
+  /// 状态徽标（价格表就绪 / 未定价）：小圆点 + 一行字，不占按钮位。
+  Widget _statusPill({
+    required Key key,
+    required String text,
+    required bool ok,
+  }) {
+    final color = ok ? LunacColors.success : LunacColors.warning;
+    return Container(
+      key: key,
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        border: Border.all(color: color.withValues(alpha: 0.45)),
+        borderRadius: BorderRadius.circular(4),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 6,
+            height: 6,
+            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+          ),
+          const SizedBox(width: 5),
+          Text(text, style: TextStyle(color: color, fontSize: 10.5)),
+        ],
+      ),
+    );
+  }
+
+  Widget _costChip({
+    required Key key,
+    required String label,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      key: key,
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(4),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+        decoration: BoxDecoration(
+          color: selected
+              ? LunacColors.accent.withValues(alpha: 0.16)
+              : Colors.transparent,
+          border: Border.all(
+            color: selected ? LunacColors.accent : LunacColors.border,
+          ),
+          borderRadius: BorderRadius.circular(4),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: selected ? LunacColors.text : LunacColors.textDim,
+            fontSize: 11.5,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+          ),
+        ),
+      ),
+    );
   }
 }

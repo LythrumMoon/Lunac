@@ -727,10 +727,18 @@ class _CopyButtonState extends State<_CopyButton> {
 /// 用户要的是「读完这段回答，顺手复制 / 分叉，再看这轮花了多少」。
 /// 指标只在回合收口并结算过之后出现；老历史（无指标）只保留两颗图标。
 class _AnswerActions extends StatelessWidget {
-  const _AnswerActions({required this.entry, required this.onFork});
+  const _AnswerActions({
+    required this.entry,
+    required this.onFork,
+    this.fails = 0,
+  });
 
   final ChatEntry entry;
   final VoidCallback onFork;
+
+  /// 本回合失败的命令数（CMD-124D2）：失败数字并到这条末尾指标条上，
+  /// 对话顶端不再单独悬一条 `耗时 … · N 次失败`。
+  final int fails;
 
   @override
   Widget build(BuildContext context) {
@@ -744,6 +752,7 @@ class _AnswerActions extends StatelessWidget {
       if (entry.tokensPerSecond != null)
         '${entry.tokensPerSecond!.toStringAsFixed(1)} tok/s',
       if (entry.durationMs > 0) formatChatElapsed(entry.durationMs),
+      if (fails > 0) '$fails 次失败',
     ];
     return Row(
       key: ValueKey('chat-answer-actions-${entry.seq}'),

@@ -466,9 +466,10 @@ void main() {
 
     expect(find.textContaining('<exe 根>'), findsNothing);
     expect(find.text(r'config\mcp.json'), findsOneWidget);
-    // 「工具」栏同时给出黑名单与 MCP 两个入口。
+    // 「工具」栏三块卡片（CMD-125B2）：内置工具与权限 / 工具黑名单 / MCP 服务器。
+    expect(find.text('内置工具与权限'), findsOneWidget);
     expect(find.textContaining('工具黑名单'), findsOneWidget);
-    expect(find.text('工具 (MCP)'), findsOneWidget);
+    expect(find.text('MCP 服务器'), findsOneWidget);
 
     await openCategory(tester, 'cost');
     expect(find.text(r'config\pricing.json'), findsOneWidget);

@@ -16,9 +16,11 @@ void main() {
       ),
     );
 
-    expect(find.text('用量与成本'), findsOneWidget);
+    // CMD-124D2：底部状态栏不再写 `^ 用量与成本` 淡字，表盘自己就是入口。
+    expect(find.text('用量与成本'), findsNothing);
+    expect(find.byKey(const ValueKey('usage-dashboard-bar')), findsOneWidget);
 
-    await tester.tap(find.text('用量与成本'));
+    await tester.tap(find.byKey(const ValueKey('usage-dashboard-bar')));
     await tester.pumpAndSettle();
 
     // 面板内容出现在浮层里，且对话区不会被撑高（浮层挂在 Overlay 上）。

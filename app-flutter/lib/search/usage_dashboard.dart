@@ -184,6 +184,8 @@ class _UsageDashboardState extends State<UsageDashboard> {
         ? ' · 压缩：省略 ${widget.session.elided} 个工具结果、丢弃 ${widget.session.dropped} 条早期消息'
         : '';
     return InkWell(
+      // 无文字标签后，语义名与改写后的测试入口都靠它。
+      key: const ValueKey('usage-dashboard-bar'),
       onTap: _toggle,
       child: SizedBox(
         height: 20,
@@ -234,15 +236,15 @@ class _UsageDashboardState extends State<UsageDashboard> {
               style: TextStyle(color: LunacColors.textDim, fontSize: 11),
             ),
             const SizedBox(width: 6),
-            Icon(
-              _open ? Icons.keyboard_arrow_down : Icons.keyboard_arrow_up,
-              size: 14,
-              color: LunacColors.textMuted,
-            ),
-            Text(
-              '用量与成本',
-              style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
-            ),
+            // CMD-124D2：底部状态栏那颗 `^ 用量与成本` 淡字摘掉 —— 表盘本身
+            // （命中率条 / 百分比 / tokens）就是入口，点它照旧展开成本面板。
+            // 只在面板**已展开**时留一颗向下的箭头，作为「再点一下收起」的提示。
+            if (_open)
+              Icon(
+                Icons.keyboard_arrow_down,
+                size: 14,
+                color: LunacColors.textMuted,
+              ),
           ],
         ),
       ),

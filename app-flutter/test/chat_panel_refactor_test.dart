@@ -2364,8 +2364,14 @@ void main() {
       find.descendant(of: header, matching: find.textContaining('tokens')),
       findsNothing,
     );
+    // CMD-124D2：顶栏不再画 `widget.title` —— 左上角的 AI 助手胶囊已经写着
+    // 「AI 助手」，同名标题再画一遍就是同一行字出现两次。
     expect(
       find.descendant(of: header, matching: find.text('AI 对话')),
+      findsNothing,
+    );
+    expect(
+      find.descendant(of: header, matching: find.text('AI 助手')),
       findsOneWidget,
     );
     // CMD-101：人格切换器已经搬进输入卡，不再占顶栏。

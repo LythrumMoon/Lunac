@@ -42,6 +42,8 @@ import '../platform/usage.dart';
 import '../theme.dart';
 import '../widgets/hover_reveal_button.dart';
 import '../widgets/lunac_controls.dart';
+import 'advisory_center.dart';
+import 'advisory_overlay.dart';
 import 'ai_settings_panel.dart';
 import 'ansi.dart';
 import 'attachment_tokens.dart';
@@ -554,6 +556,18 @@ class _ChatPanelState extends State<ChatPanel> {
   /// 本会话内点了「始终允许」的工具（危险命令与永不自动放行的工具不受影响）。
   final Set<String> _sessionAllowedTools = <String>{};
 
+  /// AI 助手的「提醒 / 通知中心」（CMD-124）。
+  ///
+  /// 边界：只认它自己那份 `List<AdvisoryItem>`，**不碰** `ChatModel` 的审批 / 忙碌
+  /// 状态 —— 审批卡、忙碌指示与提醒徽标互不影响（零共享状态变量）。
+  late final AdvisoryCenterController _advisory;
+
+  /// 问卷式浮层是否展开。
+  bool _advisoryOpen = false;
+
+  /// 浮层展开时要直接跳到的严重程度（null ⇒ 从第一条开始）。
+  AdvisorySeverity? _advisoryInitialSeverity;
+
   void _toggleCompaction(ChatEntry entry) {
     final seq = entry.seq;
     setState(() {
@@ -569,6 +583,9 @@ class _ChatPanelState extends State<ChatPanel> {
   @override
   void initState() {
     super.initState();
+    // CMD-124：提醒中心跟着面板一起建 / 一起拆（toast 计时器在 controller 里）。
+    _advisory = AdvisoryCenterController();
+    _advisory.addListener(_onAdvisoryChanged);
     // CMD-120A2：先记下「这一路有没有真 agent」（见 `_nativeAgentMode`）。
     _nativeAgentMode = widget.autoStart && agentRunning;
     _settings = readChatSettings();
@@ -685,7 +702,18 @@ class _ChatPanelState extends State<ChatPanel> {
     _sidePending.dispose();
     // 侧对话状态只在这里释放（收起抽屉不算「结束这条侧对话」）。
     _sideController.dispose();
+    // CMD-124：提醒中心的 3 秒 toast 计时器必须跟着一起停。
+    _advisory.removeListener(_onAdvisoryChanged);
+    _advisory.dispose();
     super.dispose();
+  }
+
+  /// 提醒状态一变就重画（toast 出现 / 消失、徽标计数）。
+  void _onAdvisoryChanged() {
+    if (!mounted) {
+      return;
+    }
+    setState(() {});
   }
 
   void _start() {
@@ -4617,17 +4645,84 @@ class _ChatPanelState extends State<ChatPanel> {
   /// 对话流当前是否停在底部之外（驱动输入卡上方的浮动回底按钮）。
   bool _showScrollToBottom = false;
 
+  /// CMD-124D3C：滚到顶部自动补更早回合时的一次性闸门 —— 避免「一次滚动
+  /// 通知 = 连补好几轮」，也让 `_loadOlderTurn` 自己的 post-frame 先跑完
+  /// （它负责把阅读位置钉住），再由这里的回调决定还要不要继续补。
+  bool _autoLoadingEarlier = false;
+
+  /// CMD-124E：认定「已经贴到顶部」的像素容差（自动补更早回合用）。
+  static const double _earlierTurnsLoadSlop = 40;
+
   /// `_scroll` 的监听：只在「露不露按钮」真的翻转时 setState，滚动过程中
   /// 不重建整个面板。
   void _onScrollChanged() {
     if (!mounted || _disposing) {
       return;
     }
+    // CMD-124E：这里**不再**触发自动补历史 —— 控制器在首帧布局时就会回调一次
+    // （此时 `pixels == 0`、用户根本没有滚动），会被误判成「已经贴到顶部」而把
+    // 隐藏的回合一次补完。自动补只认用户真正向上的滚动信号
+    // （[_onEarlierTurnsScroll]）。
     final show = _isAwayFromBottom();
     if (show == _showScrollToBottom) {
       return;
     }
     setState(() => _showScrollToBottom = show);
+  }
+
+  /// 顶部自动加载：与「加载更早对话」按钮走同一条链路（[_loadOlderTurn]）。
+  ///
+  /// 只在「已经贴到顶部 40px 内且还有隐藏回合」时触发一次；回调里的递归
+  /// 调用保证一轮接一轮地补，直到补完或用户把视口挪离顶部。
+  void _maybeAutoLoadEarlier() {
+    if (_autoLoadingEarlier || _hiddenTurnCount <= 0 || !_scroll.hasClients) {
+      return;
+    }
+    final position = _scroll.position;
+    if (!position.hasContentDimensions ||
+        position.pixels > _earlierTurnsLoadSlop) {
+      return;
+    }
+    _autoLoadingEarlier = true;
+    // 先让 `_loadOlderTurn` 注册它自己的回调（清闸 + 补偏移），再注册这里的：
+    // 顺序反了就会在 `_loadingOlderTurn` 还没落下时重入，原地打转。
+    _loadOlderTurn();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _autoLoadingEarlier = false;
+      if (!mounted || _disposing) {
+        return;
+      }
+      _maybeAutoLoadEarlier();
+    });
+  }
+
+  /// CMD-124E：**只有用户真的往上滚**才自动补更早回合。
+  ///
+  /// 挂在滚动控制器上的判定会把首帧布局（`pixels == 0`、用户还没滚动）当成
+  /// 「贴到顶部」，默认只剩 1 轮的窗口化视图会立刻被补满。这里只认两种真正的
+  /// 向上滚动信号：
+  ///   · `ScrollUpdateNotification` 的负 `scrollDelta`（手指上划）；
+  ///   · 已经在顶部还继续上拖产生的负 `overscroll`（`pixels == 0` 的拖拽）。
+  /// 布局纠偏产生的 `delta == 0`、向下滚动 / 向下 overscroll 一律不触发。
+  bool _onEarlierTurnsScroll(ScrollNotification notification) {
+    if (_hiddenTurnCount <= 0 || notification.metrics.axis != Axis.vertical) {
+      return false;
+    }
+    if (notification.metrics.pixels > _earlierTurnsLoadSlop) {
+      return false;
+    }
+    final bool upward;
+    if (notification is ScrollUpdateNotification) {
+      upward = (notification.scrollDelta ?? 0) < 0;
+    } else if (notification is OverscrollNotification) {
+      upward = notification.overscroll < 0;
+    } else {
+      return false;
+    }
+    if (upward) {
+      _maybeAutoLoadEarlier();
+    }
+    return false;
   }
 
   bool _isAwayFromBottom() {
@@ -4660,10 +4755,8 @@ class _ChatPanelState extends State<ChatPanel> {
     if (notification.metrics.axis != Axis.vertical) {
       return false;
     }
-    // CMD-070B：滚到顶部附近就把上一轮 Q&A 补进来（位置由 `_loadOlderTurn` 守住）。
-    if (notification.metrics.pixels <= 24 && _hiddenTurnCount > 0) {
-      _loadOlderTurn();
-    }
+    // CMD-124E：补历史的触发搬到 [_onEarlierTurnsScroll]（只认向上的滚动增量）。
+    // 这里只负责「用户动了滚动条就停跟随」。
     _autoScroll = autoScrollAfterUserScroll(
       maxScrollExtent: notification.metrics.maxScrollExtent,
       pixels: notification.metrics.pixels,
@@ -4943,11 +5036,13 @@ class _ChatPanelState extends State<ChatPanel> {
           child: Column(
             children: [
               _buildHeader(),
-              // 用户 2026-11-20 口径：耗时 / 失败 / 产出文件常驻对话顶端（不再在末尾）。
+              // 用户 2026-11-20 口径：产出文件常驻对话顶端（不再在末尾）。
+              // CMD-124D2：耗时 / 失败搬回回合末尾的指标条 —— 顶部那条只剩产出，
+              // 不再在回答上方悬一条与正文无关的 `耗时 … · N 次失败`。
               if (_startError == null &&
                   !_historyOpen &&
                   _model.entries.isNotEmpty)
-                _buildTopStats(),
+                _buildOutputStrip(),
               Expanded(
                 child: reading(
                   // CMD-105：滚离底部时浮出「回到底部」按钮，贴在输入卡正上方。
@@ -4965,6 +5060,29 @@ class _ChatPanelState extends State<ChatPanel> {
                           right: 0,
                           bottom: 12,
                           child: Center(child: _buildScrollToBottomButton()),
+                        ),
+                      // CMD-124：提醒浮出件贴顶栏下沿浮着，**不参与布局** —— 用
+                      // `Positioned` 而不是往 Column 里塞，弹 toast 时正文一行不挪。
+                      if (_advisory.activeToast != null && !_advisoryOpen)
+                        Positioned(
+                          top: 6,
+                          left: 16,
+                          right: 16,
+                          child: Align(
+                            alignment: Alignment.topCenter,
+                            child: AdvisoryToastBanner(controller: _advisory),
+                          ),
+                        ),
+                      if (_advisoryOpen)
+                        Positioned(
+                          top: 6,
+                          left: 16,
+                          right: 16,
+                          child: AdvisoryQuestionnaireOverlay(
+                            controller: _advisory,
+                            initialSeverity: _advisoryInitialSeverity,
+                            onClose: () => setState(() => _advisoryOpen = false),
+                          ),
                         ),
                     ],
                   ),
@@ -5311,8 +5429,6 @@ class _ChatPanelState extends State<ChatPanel> {
       ),
       child: LayoutBuilder(
         builder: (context, constraints) {
-          // 内嵌预览把主对话压到 233px 时，标题让位给右侧图标按钮。
-          final compactTitle = constraints.maxWidth < 340;
           return Row(
             children: [
               // 独立窗里「返回」= 关窗口，窗口栏的关闭键已经承担；内嵌时才画返回。
@@ -5326,24 +5442,29 @@ class _ChatPanelState extends State<ChatPanel> {
                 ),
                 const SizedBox(width: 2),
               ],
+              // CMD-124：左上角「AI 助手」胶囊 —— 空态只是一行字，有提醒才长成
+              // 胶囊 + 徽标（悬停浮出按严重程度分类的跨表）。
+              AiHeaderAdvisoryButton(
+                controller: _advisory,
+                onOpenPanel: () => setState(() {
+                  _advisoryInitialSeverity = null;
+                  _advisoryOpen = !_advisoryOpen;
+                }),
+                onOpenSeverity: (severity) => setState(() {
+                  _advisoryInitialSeverity = severity;
+                  _advisoryOpen = true;
+                }),
+              ),
+              const SizedBox(width: 4),
               // CMD-101：标题用 Expanded 吃掉全部剩余宽度（不再是 Flexible + Spacer）。
               // 旧写法中 Flexible 与 Spacer 各分一半剩余空间，Spacer 只填自己那一半，
               // 右侧 6 颗按钮便被推到了「中间偏右」——按钮看起来居中的根因就在这里。
-              if (!compactTitle)
-                Expanded(
-                  child: Text(
-                    widget.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: LunacColors.text,
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                )
-              else
-                const Spacer(),
+              // CMD-124D2：`widget.title` 不再画 —— 左上角的 AI 助手胶囊已经写着
+              // 「AI 助手」，再跟一颗同名标题就是同一行字重复两遍。标题仍由调用方
+              // 传入（窗口标题 / 无障碍文案继续用它），只是不在这里成字。
+              // 占位换成 Spacer：宽窗时右侧按钮依旧贴右，窄窗（内嵌预览 233px）
+              // 行为完全不变，不再需要 compactTitle 分支。
+              const Spacer(),
               // CMD-098：预览收起时，会话栏被手动收起 / 窄窗自动收起后，
               // 标题栏这颗开关把它再打开（预览展开时由工作区会话树接管）。
               if (!_previewOpen && !_historyOpen)
@@ -6130,23 +6251,28 @@ class _ChatPanelState extends State<ChatPanel> {
     }
 
     final leading = _hiddenTurnCount > 0 ? 1 : 0;
-    return NotificationListener<UserScrollNotification>(
-      onNotification: _onUserScroll,
-      child: ListView.builder(
-        controller: _scroll,
-        padding: const EdgeInsets.fromLTRB(14, 4, 14, 10),
-        scrollCacheExtent: const ScrollCacheExtent.pixels(600),
-        // 第 0 行固定是「新对话 · 思考开 / 关」，与 v1 的日志同构（系统行永不消失）。
-        itemCount: rows.length + 1 + leading,
-        itemBuilder: (context, index) {
-          if (index == 0) {
-            return _buildSystemLine();
-          }
-          if (leading == 1 && index == 1) {
-            return _buildOlderTurnsButton();
-          }
-          return rows[index - 1 - leading];
-        },
+    // CMD-124E：自动补历史只由「用户向上滚到顶」触发（见 `_onEarlierTurnsScroll`），
+    // 首帧布局 / 被动滚动一律不补。
+    return NotificationListener<ScrollNotification>(
+      onNotification: _onEarlierTurnsScroll,
+      child: NotificationListener<UserScrollNotification>(
+        onNotification: _onUserScroll,
+        child: ListView.builder(
+          controller: _scroll,
+          padding: const EdgeInsets.fromLTRB(14, 4, 14, 10),
+          scrollCacheExtent: const ScrollCacheExtent.pixels(600),
+          // 第 0 行固定是「新对话 · 思考开 / 关」，与 v1 的日志同构（系统行永不消失）。
+          itemCount: rows.length + 1 + leading,
+          itemBuilder: (context, index) {
+            if (index == 0) {
+              return _buildSystemLine();
+            }
+            if (leading == 1 && index == 1) {
+              return _buildOlderTurnsButton();
+            }
+            return rows[index - 1 - leading];
+          },
+        ),
       ),
     );
   }
@@ -6205,25 +6331,18 @@ class _ChatPanelState extends State<ChatPanel> {
     return found;
   }
 
-  /// 对话顶端常驻统计条（用户 2026-11-20 口径：耗时 / 失败 / 产出文件要一直在顶，
-  /// 不再挂在每轮末尾）。
-  Widget _buildTopStats() {
+  /// 对话顶端常驻的**产出**条（用户 2026-11-20 口径：产出文件要一直看得见）。
+  ///
+  /// CMD-124D2：`耗时 …` / `N 次失败` 从这里摘掉 —— 它们属于「这一轮花了多少」，
+  /// 已经并进回合末尾的指标条（`N tokens · X tok/s · 耗时 · N 次失败`）。
+  Widget _buildOutputStrip() {
     final stats = _sessionStats();
-    final parts = <String>[];
-    if (stats.durationMs != null) {
-      parts.add('耗时 ${_durationText(stats.durationMs!)}');
-    }
-    if (stats.fails > 0) {
-      parts.add('${stats.fails} 次失败');
-    }
-    if (stats.created > 0) {
-      parts.add('创建 ${stats.created} 个文件');
-    }
-    if (stats.edited > 0) {
-      parts.add('修改 ${stats.edited} 个文件');
-    }
+    final parts = <String>[
+      if (stats.created > 0) '创建 ${stats.created} 个文件',
+      if (stats.edited > 0) '修改 ${stats.edited} 个文件',
+    ];
     if (parts.isEmpty) {
-      parts.add(_model.busy ? '任务进行中…' : '暂无产出');
+      return const SizedBox.shrink();
     }
     return Container(
       padding: const EdgeInsets.fromLTRB(14, 4, 14, 4),
@@ -6281,6 +6400,40 @@ class _ChatPanelState extends State<ChatPanel> {
       created: created,
       edited: edited,
     );
+  }
+
+  /// 这一轮（该条最终回答之前、上一个提问之后）失败的命令数。
+  ///
+  /// CMD-124D2：对话顶端那条 `耗时 … · N 次失败` 摘掉后，失败数字改挂在回合末尾的
+  /// 指标条上 —— 那里才有「这一轮花了多少」的上下文。
+  int _turnFails(ChatEntry answer) {
+    final results = <String, ChatEntry>{};
+    for (final entry in _model.entries) {
+      if (entry.kind == ChatEntryKind.toolResult && entry.toolUseId != null) {
+        results[entry.toolUseId!] = entry;
+      }
+    }
+    var fails = 0;
+    var withinTurn = false;
+    for (final entry in _model.entries) {
+      if (identical(entry, answer)) {
+        break;
+      }
+      if (entry.kind == ChatEntryKind.user) {
+        // 新的提问把窗口推到它自己那一轮：只数最后一个提问之后的命令。
+        withinTurn = true;
+        fails = 0;
+        continue;
+      }
+      if (!withinTurn || entry.kind != ChatEntryKind.toolUse) {
+        continue;
+      }
+      final id = entry.toolUseId;
+      if (id != null && (results[id]?.text ?? '').startsWith('⚠')) {
+        fails++;
+      }
+    }
+    return fails;
   }
 
   /// 会话开头的系统提示（v1 `.chat-msg-system`：居中 / 0.72rem / text-dim / 0.6 透明）。
@@ -6565,6 +6718,8 @@ class _ChatPanelState extends State<ChatPanel> {
                     child: _AnswerActions(
                       entry: entry,
                       onFork: () => _forkFrom(entry),
+                      // CMD-124D2：本回合的失败数并进这条指标，顶部不再单列。
+                      fails: _turnFails(entry),
                     ),
                   ),
                 ),
@@ -7041,6 +7196,22 @@ class _ChatPanelState extends State<ChatPanel> {
     // 输入区整块独立成一个重绘层（CMD-043）：打字只重绘这一层，不牵连对话流
     // 与背景图。`RenderRepaintBoundary` 还顺带把「一次按键 = 全树 re-layout」
     // 压到只影响输入栏内部。
+    //
+    // CMD-124D3C：待办条 / 审批卡 / 输入卡现在是**同一条无缝竖列** ——
+    // 状态条只画上缘圆角、输入卡只画下缘圆角、两层之间的 `margin` 归零，
+    // 中缝就是一条 1px 描边（不再有 6px 的浮层缝，也不再像两块独立卡片）。
+    final approvalCards = _buildApprovalDock();
+    // 只按「有没有内容」出现。「改动文件」页签已移除，所以 `changedFiles`
+    // 不再单独撑起这条（CMD-124C：那一栏归预览工作区）。
+    final showStrip =
+        _model.todos.isNotEmpty ||
+        _model.backgroundCommands.isNotEmpty ||
+        _model.backgroundTasks.isNotEmpty ||
+        _activityCount > 0 ||
+        _cronJobs.isNotEmpty ||
+        _taskItems.any((item) => item.isPending || item.isRunning);
+    // 输入卡是否贴在状态条下沿（审批卡占位时输入卡不出现，也就不对接）。
+    final dockedTop = showStrip && approvalCards.isEmpty;
     return RepaintBoundary(
       child: Container(
         key: const ValueKey('chat-input-bar'),
@@ -7051,28 +7222,39 @@ class _ChatPanelState extends State<ChatPanel> {
           children: [
             // CMD-120A2：纯按需 —— 整条没有任何内容就**不画**（不再借
             // `_stripStableVisible` 的防抖残影把一条空壳留在输入框上方）。
-            if (_activityCount > 0 ||
-                _cronJobs.isNotEmpty ||
-                _taskItems.any((item) => item.isPending || item.isRunning) ||
-                _model.todos.isNotEmpty ||
-                _model.backgroundTasks.isNotEmpty ||
-                _model.backgroundCommands.isNotEmpty ||
-                _model.changedFiles.isNotEmpty)
+            if (showStrip)
               Center(
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(
                     maxWidth: ChatPanel.kReadingMaxWidth,
                   ),
-                  child: _buildTodoStrip(),
+                  child: _buildTodoStrip(docked: dockedTop),
                 ),
               ),
-            // CMD-079：审批卡固定在「待办 / 改动」条与输入框之间的 v1 dock 槽位，
-            // 不再跟着对话流滚走（长会话里用户永远能看见正在等自己的审批）。
-            ..._buildApprovalDock(),
             if (_pendingConfirm != null) _buildConfirmRow(),
             if (!_slashHidden && _slashMatches.isNotEmpty) _buildSlashMenu(),
-            // CMD-080：附件缩略图现在住在深色输入卡内部、正文上方，与输入区一体。
-            _buildInputField(tightHeight: tightHeight),
+            // CMD-079 / CMD-124D3C：审批卡固定在「待办条与输入框之间」的 v1
+            // dock 槽位，并且**原地取代输入框** —— 有卡在等裁决时不再把输入框
+            // 塞在下面（两张大卡叠在窗口底部，谁都看不清哪块才是要处理的）。
+            if (approvalCards.isNotEmpty)
+              Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    maxWidth: ChatPanel.kReadingMaxWidth,
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      ...approvalCards,
+                      // 输入框让位之后，停止 / 暂停必须仍然可达。
+                      ?_buildApprovalStopRow(),
+                    ],
+                  ),
+                ),
+              )
+            else
+              // CMD-080：附件缩略图现在住在深色输入卡内部、正文上方，与输入区一体。
+              _buildInputField(tightHeight: tightHeight, dockedTop: dockedTop),
             // 底部一行（用户 2026-11-21 口径）：用量/成本表盘在左，上下文水位在右。
             // CMD-080：这一条是**独立**的用量条，不和输入卡共用分隔线。
             // CMD-101：给这条一点抬起的浅底 + 细描边，文字 / 进度条的对比度比裸
@@ -7124,11 +7306,40 @@ class _ChatPanelState extends State<ChatPanel> {
     );
   }
 
+  /// 审批卡独占输入区时的那一行：一句状态 + 停止 / 暂停键（CMD-124D3C）。
+  ///
+  /// 为什么必须有它：审批卡原地取代输入卡之后，底部工具条（含停止键）跟着
+  /// 输入框一起消失 —— 用户在等裁决时既发不出消息，也没法收手。忙态时
+  /// [_buildSendButton] 本身就是停止键，直接复用同一个入口。
+  Widget? _buildApprovalStopRow() {
+    if (!_model.busy && !_stopping) {
+      return null;
+    }
+    return Row(
+      children: [
+        Icon(Icons.hourglass_top, size: 13, color: LunacColors.textMuted),
+        const SizedBox(width: 5),
+        Expanded(
+          child: Text(
+            '等你裁决；期间可随时停止本回合',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(color: LunacColors.textMuted, fontSize: 11.5),
+          ),
+        ),
+        _buildSendButton(),
+      ],
+    );
+  }
+
   /// 深色输入卡（CMD-080 / CMD-101）：人格切换 / 附件 / 正文 / 底部工具条
   /// 全部住在同一块抬起底色（surfaceRaised）里，用小分隔线分层。
   ///
   /// 外层 `RepaintBoundary`：打字只重绘输入卡本身，不牵连对话流 / 背景图。
-  Widget _buildInputField({bool tightHeight = false}) {
+  ///
+  /// [dockedTop]（CMD-124D3C）= 正上方贴着待办条：只保留下缘圆角、并且不再
+  /// 画自己的顶边 —— 中缝交给待办条那 1px 描边，否则叠成 2px 的「双层线」。
+  Widget _buildInputField({bool tightHeight = false, bool dockedTop = false}) {
     return RepaintBoundary(
       child: LayoutBuilder(
         builder: (context, constraints) {
@@ -7145,15 +7356,30 @@ class _ChatPanelState extends State<ChatPanel> {
             listenable: _inputFocus,
             builder: (context, _) {
               final focused = _inputFocus.hasFocus;
+              final sideColor = focused
+                  ? LunacColors.accent
+                  : LunacColors.border;
+              final sideWidth = focused ? 1.2 : 1.0;
               return Container(
                 key: const ValueKey('chat-input-card'),
                 decoration: BoxDecoration(
                   color: LunacColors.surfaceRaised,
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(
-                    color: focused ? LunacColors.accent : LunacColors.border,
-                    width: focused ? 1.2 : 1,
-                  ),
+                  borderRadius: dockedTop
+                      ? const BorderRadius.vertical(
+                          bottom: Radius.circular(10),
+                        )
+                      : BorderRadius.circular(10),
+                  border: dockedTop
+                      ? Border(
+                          top: BorderSide.none,
+                          right: BorderSide(color: sideColor, width: sideWidth),
+                          bottom: BorderSide(
+                            color: sideColor,
+                            width: sideWidth,
+                          ),
+                          left: BorderSide(color: sideColor, width: sideWidth),
+                        )
+                      : Border.all(color: sideColor, width: sideWidth),
                 ),
                 padding: const EdgeInsets.fromLTRB(8, 2, 6, 2),
                 child: Column(
@@ -7613,7 +7839,10 @@ class _ChatPanelState extends State<ChatPanel> {
     ];
   }
 
-  Widget _buildTodoStrip() {
+  /// [docked]（CMD-124D3C）= 正下方紧接着输入卡：只画上缘圆角、下边不再
+  /// 留 6px 的浮层缝，让两层共用一条 1px 描边（`chat-input-card` 那边的
+  /// 顶边会一起让出来，见 `_buildInputField(dockedTop:)`）。
+  Widget _buildTodoStrip({bool docked = false}) {
     final todos = _model.todos;
     final files = _model.changedFiles;
     final background = _model.backgroundCommands;
@@ -7643,13 +7872,24 @@ class _ChatPanelState extends State<ChatPanel> {
       _ => 'tasks',
     };
     return Container(
-      margin: const EdgeInsets.only(bottom: 6),
       // CMD-120A2：皮质与输入卡保持一致（同底色 / 同描边 / 同圆角），
       // 让这条状态条看起来是输入区的延伸，而不是另一块浮层。
       decoration: BoxDecoration(
-        color: LunacColors.surfaceRaised,
-        border: Border.all(color: LunacColors.border),
-        borderRadius: BorderRadius.circular(10),
+        color: LunacColors.surface,
+        // 贴住输入卡时中缝只由**这一侧**画：输入卡的顶边让出来
+        // （见 `_buildInputField(dockedTop:)`），所以两层之间恰好是
+        // 1px 的 `LunacColors.border`，不会叠成 2px 的「双层线」。
+        border: docked
+            ? Border(
+                top: BorderSide.none,
+                right: BorderSide(color: LunacColors.border),
+                bottom: BorderSide(color: LunacColors.border),
+                left: BorderSide(color: LunacColors.border),
+              )
+            : Border.all(color: LunacColors.border),
+        borderRadius: docked
+            ? const BorderRadius.vertical(top: Radius.circular(10))
+            : BorderRadius.circular(10),
       ),
       clipBehavior: Clip.antiAlias,
       child: Column(
@@ -8742,8 +8982,11 @@ Widget debugUserBubble({
 
 /// 构造最终回答的动作条（CMD-080：左对齐 + 输出 tokens / tok/s / 耗时）。
 @visibleForTesting
-Widget debugAnswerActions(ChatEntry entry, {VoidCallback? onFork}) =>
-    _AnswerActions(entry: entry, onFork: onFork ?? () {});
+Widget debugAnswerActions(
+  ChatEntry entry, {
+  VoidCallback? onFork,
+  int fails = 0,
+}) => _AnswerActions(entry: entry, onFork: onFork ?? () {}, fails: fails);
 
 /// 构造一张压缩卡片（CMD-045）。
 ///

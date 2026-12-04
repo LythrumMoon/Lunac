@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -520,6 +521,236 @@ pub fn clear_pricing_pending(root: &Path) -> Result<(), String> {
     }
 }
 
+// ── 静默单文件更新（CMD-126：物理安全口径）────────────────────────────
+//
+// 为什么单独一条路：这条链路的输入是**模型返回的文本**。它的写盘目标必须在代码里
+// 写死成 `<root>/config/pricing.json`，函数签名**根本不接受路径参数** —— 路径穿越
+// 不是「被校验拦住了」，而是**压根没有那个入参可以塞**。请求体里 `tools: []` +
+// 无任何文件/命令工具，也让提示词注入读不到本地文件、跑不了命令。
+
+/// 单模型价格上限（元 / 百万 token）。`10000` 已远超任何官方定价，越界即视为脏数据。
+const MAX_PRICE_PER_MILLION: f64 = 10_000.0;
+
+/// 静默更新的网络超时（模型要把整张价表吐完，给足时间但仍然有界）。
+const PRICING_UPDATE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// 出现在定价表里的可疑键名（脚本 / 执行类）。命中一个就整份拒收。
+const FORBIDDEN_PRICING_KEYS: [&str; 8] = [
+    "script", "exec", "command", "cmd", "shell", "eval", "powershell", "bash",
+];
+
+/// 递归检查可疑键名（大小写不敏感）。
+fn reject_script_keys(what: &str, value: &serde_json::Value) -> Result<(), String> {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                let lower = key.to_ascii_lowercase();
+                if FORBIDDEN_PRICING_KEYS.contains(&lower.as_str()) {
+                    return Err(format!("{what} 含有不允许的键 `{key}`"));
+                }
+                reject_script_keys(&format!("{what}.{key}"), child)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Array(items) => {
+            for (i, child) in items.iter().enumerate() {
+                reject_script_keys(&format!("{what}[{i}]"), child)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// 严格校验一份**模型返回的**定价表 JSON：非空 `models`、价格有限且
+/// 落在 `0.0..=10_000.0`、不含脚本 / 执行类键名。
+fn validate_candidate_pricing(value: &serde_json::Value) -> Result<usize, String> {
+    let object = value.as_object().ok_or("顶层必须是一个对象")?;
+    reject_script_keys("顶层", value)?;
+    let models = object
+        .get("models")
+        .ok_or("缺少 `models`")?
+        .as_object()
+        .ok_or("`models` 必须是一个对象")?;
+    if models.is_empty() {
+        return Err("`models` 不能为空".to_string());
+    }
+    let mut count = 0usize;
+    for (name, entry) in models {
+        let entry = entry
+            .as_object()
+            .ok_or_else(|| format!("模型 `{name}` 的值必须是一个对象"))?;
+        validate_candidate_price_fields(&format!("模型 `{name}`"), entry)?;
+        if let Some(windows) = entry.get("time_windows") {
+            let array = windows
+                .as_array()
+                .ok_or_else(|| format!("模型 `{name}` 的 `time_windows` 必须是一个数组"))?;
+            for (i, window) in array.iter().enumerate() {
+                let what = format!("模型 `{name}` 的 `time_windows[{i}]`");
+                let window = window
+                    .as_object()
+                    .ok_or_else(|| format!("{what} 必须是一个对象"))?;
+                validate_candidate_price_fields(&what, window)?;
+            }
+        }
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// 四个价格字段：必须是有限数字且落在 `0.0..=10_000.0`。
+fn validate_candidate_price_fields(
+    what: &str,
+    entry: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    for field in ["input", "cache_read", "cache_write", "output"] {
+        let number = entry
+            .get(field)
+            .ok_or_else(|| format!("{what} 缺少 `{field}`"))?
+            .as_f64()
+            .ok_or_else(|| format!("{what} 的 `{field}` 必须是数字"))?;
+        if !number.is_finite() || !(0.0..=MAX_PRICE_PER_MILLION).contains(&number) {
+            return Err(format!(
+                "{what} 的 `{field}` 必须是 0 到 {MAX_PRICE_PER_MILLION} 之间的有限数字（当前 {number}）"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 校验并把候选价表**原子地**写成 `config/pricing.json`，返回更新的模型数。
+///
+/// 文件路径在函数内部拼死（`root.join("config").join("pricing.json")`），调用方
+/// **没有任何入参**可以把它指到别处 —— 路径穿越在这里是**物理不可能**，不是被拦。
+/// 写法：同目录 `.tmp` → flush → `rename`，中途失败不会留下半份价表。
+pub fn validate_and_apply_pricing_json(root: &Path, candidate_json: &str) -> Result<usize, String> {
+    let text = strip_json_fences(candidate_json);
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| format!("不是合法 JSON：{e}"))?;
+    let count = validate_candidate_pricing(&value)?;
+    let out = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
+    let path = pricing_path(root);
+    let parent = path.parent().ok_or("定价表路径没有父目录")?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let tmp = parent.join("pricing.json.tmp");
+    {
+        let mut file = std::fs::File::create(&tmp)
+            .map_err(|e| format!("写不了 {}：{e}", tmp.display()))?;
+        file.write_all(format!("{out}\n").as_bytes())
+            .map_err(|e| format!("写不了 {}：{e}", tmp.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("写不了 {}：{e}", tmp.display()))?;
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("替换 {} 失败：{e}", path.display())
+    })?;
+    Ok(count)
+}
+
+/// 去掉模型常见的 markdown 围栏（```json … ```）。
+fn strip_json_fences(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let body = trimmed
+        .strip_prefix("```")
+        .map(|rest| rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric()).trim_start())
+        .unwrap_or(trimmed);
+    let body = body.strip_suffix("```").unwrap_or(body);
+    body.trim().to_string()
+}
+
+/// 静默更新定价表：**无聊天窗、无本地文件 / shell 工具**，只发一条 tool-free 请求。
+///
+/// 返回 `{"ok":bool,"updated":N,"error":"…"}`。失败一定是干净的 JSON（前端静默处理）。
+pub fn silent_update_pricing_json(root: &Path) -> String {
+    let fail = |reason: String| {
+        serde_json::json!({ "ok": false, "updated": 0, "error": reason }).to_string()
+    };
+    let Ok((config, _)) = crate::agent::load_config(root) else {
+        return fail("AI 未配置：读不出 config/ai.json".to_string());
+    };
+    let key = config.key.trim().to_string();
+    if key.is_empty() {
+        return fail("AI 未配置：config/ai.json 缺少 key".to_string());
+    }
+    let base = config.endpoint();
+    let base = base.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return fail("AI 未配置：config/ai.json 缺少 url".to_string());
+    }
+    let schema = std::fs::read_to_string(pricing_path(root)).unwrap_or_default();
+    let prompt = format!(
+        "只输出一个 JSON 对象，不要解释、不要 markdown。字段与下面这份完全一致：\
+         顶层 `updated_at`(YYYY-MM-DD) + `models`（非空对象）；每个模型四项价格 \
+         `input` / `cache_read` / `cache_write` / `output`，单位元/百万 token，\
+         必须是 0 到 10000 之间的有限数字。可以带 `source_url` / `updated_at` / \
+         `time_windows`（`days` 1–7、`from`/`to` 为 HH:MM）。\n\
+         当前价表：\n{schema}"
+    );
+    let body = serde_json::json!({
+        "model": config.model,
+        "max_tokens": 8192,
+        "stream": false,
+        // 零工具：模型手里没有任何读文件 / 跑命令的能力，提示词注入也无从下手。
+        "tools": [],
+        "messages": [{ "role": "user", "content": [{ "type": "text", "text": prompt }] }],
+    });
+    let client = match reqwest::blocking::Client::builder()
+        .timeout(PRICING_UPDATE_TIMEOUT)
+        .build()
+    {
+        Ok(client) => client,
+        Err(e) => return fail(format!("初始化网络客户端失败（{e}）")),
+    };
+    let endpoint = format!("{base}/v1/messages");
+    let resp = match client
+        .post(&endpoint)
+        .header("authorization", format!("Bearer {key}"))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .json(&body)
+        .send()
+    {
+        Ok(resp) => resp,
+        Err(_) => return fail("连不上 AI 服务，请检查网络或 AI 配置".to_string()),
+    };
+    let status = resp.status();
+    let raw = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        return fail(match status.as_u16() {
+            401 | 403 => "AI 凭据无效，请到设置里检查".to_string(),
+            404 => "AI 端点或模型名不对，请到设置里检查".to_string(),
+            429 => "请求太频繁，稍后再试".to_string(),
+            code if code >= 500 => "AI 服务暂时不可用，稍后再试".to_string(),
+            code => format!("AI 服务返回 HTTP {code}"),
+        });
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return fail("AI 返回的内容不是合法 JSON".to_string());
+    };
+    let text = value
+        .get("content")
+        .and_then(|v| v.as_array())
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .unwrap_or_default();
+    if text.trim().is_empty() {
+        return fail("AI 没有返回任何价表内容".to_string());
+    }
+    match validate_and_apply_pricing_json(root, &text) {
+        Ok(updated) => {
+            serde_json::json!({ "ok": true, "updated": updated, "error": "" }).to_string()
+        }
+        Err(reason) => fail(format!("价表不合法（原文件未改动）：{reason}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -664,5 +895,96 @@ mod tests {
         let pending = pending_path(root);
         assert!(pending.ends_with("lunac-pricing.pending.json"));
         assert!(pending.display().to_string().contains("workspace"));
+    }
+
+    /// 合法候选：通过校验，且**只**写 `config/pricing.json`（没有别的文件被动过）。
+    #[test]
+    fn valid_candidate_updates_only_the_pricing_file() {
+        let root = temp_root("apply-ok");
+        let path = pricing_path(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, DEFAULT_PRICING_JSON).unwrap();
+        let candidate = r#"```json
+        {"updated_at":"2026-12-01","models":{"a":{"input":1.5,"cache_read":0.1,"cache_write":0.2,"output":3}}}
+        ```"#;
+        assert_eq!(
+            validate_and_apply_pricing_json(&root, candidate).expect("合法候选必须通过"),
+            1
+        );
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("\"a\""), "围栏要被剥掉、内容要落盘：{written}");
+        assert!(!written.contains("```"), "落盘的不能带围栏：{written}");
+        assert!(
+            !path.with_file_name("pricing.json.tmp").exists(),
+            "临时文件必须被 rename 掉"
+        );
+        // 只有 config/pricing.json 这一个文件：没有多出任何兄弟文件。
+        let names: Vec<String> = std::fs::read_dir(root.join("config"))
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .collect();
+        assert_eq!(names, vec!["pricing.json".to_string()]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 负数 / NaN / 超上限的价格一律拒收，且原文件一个字节都不动。
+    #[test]
+    fn bad_prices_are_rejected_without_touching_the_file() {
+        let root = temp_root("apply-bad-price");
+        let path = pricing_path(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, DEFAULT_PRICING_JSON).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        // 负数与超上限：能解析成数字，必须被**范围校验**拦住（报错要点名字段）。
+        for bad in ["-1", "10001"] {
+            let candidate = format!(
+                r#"{{"models":{{"m":{{"input":{bad},"cache_read":0,"cache_write":0,"output":1}}}}}}"#
+            );
+            let error = validate_and_apply_pricing_json(&root, &candidate)
+                .expect_err(&format!("非法价格 {bad} 必须被拒"));
+            assert!(error.contains("input"), "报错要说清哪个字段：{error}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "原文件不得改动");
+        }
+        // NaN / 无穷大在 JSON 里没有字面量：任何一种写法都必须在解析或范围校验被拒。
+        for bad in ["NaN", "1e309"] {
+            let candidate = format!(
+                r#"{{"models":{{"m":{{"input":{bad},"cache_read":0,"cache_write":0,"output":1}}}}}}"#
+            );
+            assert!(
+                validate_and_apply_pricing_json(&root, &candidate).is_err(),
+                "非法数字 {bad} 必须被拒"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "原文件不得改动");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 坏 JSON / 空 `models` / 脚本键都拒收，且不留下临时文件。
+    #[test]
+    fn malformed_or_empty_models_candidates_are_rejected_cleanly() {
+        let root = temp_root("apply-malformed");
+        let path = pricing_path(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, DEFAULT_PRICING_JSON).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        for candidate in [
+            "",
+            "{not json",
+            "{}",
+            r#"{"models":{}}"#,
+            r#"{"models":[]}"#,
+            r#"{"models":{"m":{"input":1,"cache_read":0,"cache_write":0,"output":1,"script":"calc.exe"}}}"#,
+        ] {
+            assert!(
+                validate_and_apply_pricing_json(&root, candidate).is_err(),
+                "必须拒收：{candidate}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        }
+        assert!(
+            !path.with_file_name("pricing.json.tmp").exists(),
+            "被拒的候选不得留下临时文件"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

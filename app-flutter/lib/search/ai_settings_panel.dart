@@ -28,6 +28,7 @@ import '../platform/settings.dart';
 import '../platform/shell_actions.dart';
 import '../platform/skills_admin.dart';
 import '../platform/usage.dart';
+import '../platform/usage_cost.dart';
 import '../theme.dart';
 import '../widgets/lunac_controls.dart';
 import 'ai_settings/ai_settings_mind_pane.dart';
@@ -177,14 +178,31 @@ class _AiSettingsPanelState extends State<AiSettingsPanel> {
   String? _costMessage;
   bool _costError = false;
 
+  /// 「用量与成本」仪表盘的时间范围（今天 / 近 7 天 / 近 30 天，CMD-125B1）。
+  UsageRange _costRange = const UsageRange.today();
+
+  /// 模型筛选（空串 = 全部模型）。
+  String _costModel = '';
+
+  /// 静默更新价格进行中（期间按钮禁用、状态行给内联进度）。
+  bool _costBusy = false;
+
   // ── 权限 / 工作区 / 工具 / 人格（原对话面板「更多设置」的四页）──
   ChatSettings _settings = readChatSettings();
 
   /// 工具页里被勾掉的工具（保存前只在内存里）。
   final Set<String> _toolsOff = {};
 
+  /// 「工具黑名单」卡片里手写工具名的输入框（CMD-125B2）。
+  final TextEditingController _blacklistInput = TextEditingController();
+
   /// 黑名单是否已经从配置回填过一次（之后的重读不再覆盖用户的当场勾选）。
   bool _toolsOffLoaded = false;
+
+  // ── 「工具」栏三块卡片的收起状态（CMD-125B2；默认全展开：进这一栏就是来看工具的）──
+  bool _toolsCardExpanded = true;
+  bool _blacklistCardExpanded = true;
+  bool _mcpCardExpanded = true;
 
   /// 人格库快照（`config/personas.json`，CMD-081 列表式「人格」栏）。
   late PersonaStore _personaStore = widget.debugPersonas ?? readPersonas();
@@ -222,6 +240,12 @@ class _AiSettingsPanelState extends State<AiSettingsPanel> {
       }
     }
     return _aiSettingsCategories.first.id;
+  }
+
+  @override
+  void dispose() {
+    _blacklistInput.dispose();
+    super.dispose();
   }
 
   /// 把「工具 / 人格」重读一遍（保存成功后立刻回填界面）。
@@ -351,11 +375,9 @@ class _AiSettingsPanelState extends State<AiSettingsPanel> {
   /// 右侧内容：单栏，纵向可滚，顶部一条保存结果提示。
   Widget _buildPane() {
     final List<Widget> rows = switch (_category) {
-      // MCP 从设置面板搬来后并入「工具」栏：两段都是「AI 能用什么」。
-      'tools' => [
-        _section('工具', [_buildToolPane()]),
-        _section('工具 (MCP)', _buildMcpRows()),
-      ],
+      // MCP 从设置面板搬来后并入「工具」栏：三段都是「AI 能用什么」。
+      // CMD-125B2：三块都换成可折叠卡片，标题行与「技能」卡同款。
+      'tools' => _buildToolsRows(),
       'skills' => _buildSkillsRows(),
       'persona' => [_section('人格', [_buildPersonaPane()])],
       'cost' => _buildCostRows(),

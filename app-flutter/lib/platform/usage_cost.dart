@@ -9,7 +9,12 @@
 //  ② 「更新价格」交给 agent 写候选文件，面板只做确认；
 //  ③ 金额在前端算（价格表随时会改，改完即时重算）。
 import 'dart:convert';
+import 'dart:ffi';
+import 'dart:isolate';
 
+import 'package:ffi/ffi.dart';
+
+import 'native_bridge.dart';
 import 'usage.dart';
 
 // ── 定价表 ────────────────────────────────────────────────────────
@@ -678,4 +683,77 @@ List<String> unpricedLabels(Set<String> unpriced) {
     for (final model in unpriced) model.isEmpty ? '未知模型' : model,
   ]..sort();
   return labels;
+}
+
+// ── 静默更新价格（CMD-126 / CMD-125B1）────────────────────────────
+
+/// `lunac_pricing_silent_update` 的结果：`updated` = 本次真正更新了多少个模型。
+typedef SilentPricingResult = ({bool ok, int updated, String error});
+
+typedef _SilentUpdateC = Pointer<Utf8> Function();
+typedef _SilentUpdateDart = Pointer<Utf8> Function();
+typedef _SilentFreeC = Void Function(Pointer<Utf8>);
+typedef _SilentFreeDart = void Function(Pointer<Utf8>);
+
+/// 在后台隔离线程里跑「静默更新价格」：无聊天窗、零工具，只写 `config/pricing.json`。
+///
+/// 会联网抓官方定价页，因此必须离开 UI 线程（`Isolate.run` 的闭包只允许写在本层，
+/// 与 `isolate_jobs.dart` 同一纪律）。桥接缺失（纯 Dart 测试 / 库没构建）⇒ 干净回执
+/// `ok:false, updated:0, error:'当前环境没有原生桥'`，绝不抛异常。
+Future<SilentPricingResult> runSilentPricingUpdate() async {
+  try {
+    return await Isolate.run(_silentPricingUpdateSync);
+  } catch (e) {
+    return (ok: false, updated: 0, error: '静默更新价格失败（$e）');
+  }
+}
+
+/// 同步本体（隔离线程里执行）：调 FFI，把返回的 JSON 解成 [SilentPricingResult]。
+SilentPricingResult _silentPricingUpdateSync() {
+  final library = openLunacNative().library;
+  if (library == null) {
+    return (ok: false, updated: 0, error: '当前环境没有原生桥');
+  }
+  Pointer<Utf8>? raw;
+  String? text;
+  try {
+    raw = library
+        .lookupFunction<_SilentUpdateC, _SilentUpdateDart>(
+          'lunac_pricing_silent_update',
+        )();
+    if (raw != nullptr) {
+      text = raw.toDartString();
+    }
+  } catch (_) {
+    text = null;
+  } finally {
+    if (raw != null && raw != nullptr) {
+      try {
+        library
+            .lookupFunction<_SilentFreeC, _SilentFreeDart>(
+              'lunac_free_string',
+            )(raw);
+      } catch (_) {
+        // 符号缺失时忽略。
+      }
+    }
+  }
+  if (text == null) {
+    return (ok: false, updated: 0, error: '当前环境没有原生桥');
+  }
+  Object? decoded;
+  try {
+    decoded = jsonDecode(text);
+  } catch (_) {
+    return (ok: false, updated: 0, error: '价格更新的返回格式不对');
+  }
+  if (decoded is! Map) {
+    return (ok: false, updated: 0, error: '价格更新的返回格式不对');
+  }
+  final error = decoded['error'];
+  return (
+    ok: decoded['ok'] == true,
+    updated: decoded['updated'] is num ? (decoded['updated'] as num).toInt() : 0,
+    error: error is String ? error : '',
+  );
 }

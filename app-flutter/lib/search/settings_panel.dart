@@ -157,6 +157,9 @@ class _SettingsPanelState extends State<SettingsPanel> {
   /// 当前生效的主题 id（点泡泡框即写盘 + 应用）。
   late String _appearanceTheme = _appearance.themeId;
   String? _appearanceMessage;
+
+  /// CMD-125A1：对比度守卫刚刚把「文字明度」推进过 —— 只在风格分区留一行提示。
+  bool _contrastAdjusted = false;
   bool _appearanceError = false;
 
   late final TextEditingController _baseColor = TextEditingController(

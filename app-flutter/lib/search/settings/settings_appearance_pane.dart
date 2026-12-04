@@ -1,5 +1,45 @@
 part of '../settings_panel.dart';
 
+// ── CMD-125A1：WCAG ≥ 4.5:1 对比度守卫 ────────────────────────────────
+
+/// 两个颜色的 WCAG 2.1 对比度，`(L1 + 0.05) / (L2 + 0.05)`，取值 1…21。
+///
+/// [Color.computeLuminance] 已经是 sRGB 相对亮度，亮的一侧恒做分子。
+double wcagContrastRatio(Color a, Color b) {
+  final la = a.computeLuminance();
+  final lb = b.computeLuminance();
+  final lighter = la > lb ? la : lb;
+  final darker = la > lb ? lb : la;
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+/// 「一定读得清」的两档文字色：深底配亮字、亮底配深字。
+const Color _wcagDarkText = Color(0xFF141418);
+const Color _wcagBrightText = Color(0xFFF2F4F8);
+
+/// AA 正文门槛（WCAG 2.1）。
+const double _wcagAaRatio = 4.5;
+
+/// 期望文字色在 [bg] 上读不清（< 4.5:1）时，换成该底色上可读的那一档。
+///
+/// 达标就原样返回 [desiredText]，用户选的颜色不会被悄悄换掉。
+Color ensureReadableTextColor(Color bg, Color desiredText) {
+  if (wcagContrastRatio(bg, desiredText) >= _wcagAaRatio) {
+    return desiredText;
+  }
+  final dark = wcagContrastRatio(bg, _wcagDarkText);
+  final bright = wcagContrastRatio(bg, _wcagBrightText);
+  return dark >= bright ? _wcagDarkText : _wcagBrightText;
+}
+
+/// 「文字明度」的渲染口径，与 `platform/appearance.dart` 的 `_shiftLightness` 同式。
+Color _shiftedLightness(Color color, double amount) {
+  final hsl = HSLColor.fromColor(color);
+  return hsl
+      .withLightness((hsl.lightness + amount / 200).clamp(0.0, 1.0))
+      .toColor();
+}
+
 /// 「风格」分区：主题包 / 背景图 / 四组取色器 / 调色板预设。
 extension _SettingsAppearancePane on _SettingsPanelState {
   /// 「风格 → 背景」：背景图来源 + 「自定义」四个滑块（v1 `buildAppearancePane` 第一段）。
@@ -92,6 +132,9 @@ extension _SettingsAppearancePane on _SettingsPanelState {
   List<Widget> _buildColorRows() {
     final rows = <Widget>[];
     final locked = _appearance.themeId != 'default' || _appearance.tintBase;
+
+    // CMD-125A1：先给一张实时小预览卡，用户改色时立刻看见「字还读不读得清」。
+    rows.add(_contrastPreviewCard());
 
     rows.add(
       Row(
@@ -209,9 +252,13 @@ extension _SettingsAppearancePane on _SettingsPanelState {
           display: _appearance.textLight.toStringAsFixed(0),
           onChanged: (value) =>
               _previewAppearance(_appearance.copyWith(textLight: value)),
-          onEnd: (value) => _persistAppearance({'textLight': value}),
+          onEnd: (value) => _setTextLight(value, persist: true),
         ),
       );
+    }
+    // 守卫改过明度就留一行提示：改底色 / 改明度都可能触发，所以放在面板外。
+    if (_contrastAdjusted) {
+      rows.add(_hint('对比度过低，已自动调整至可读范围'));
     }
 
     // ④ 按钮蒙版：一组取色 + 一条透明度（v1 2026-09-21 合并成「统一控制」）。
@@ -514,10 +561,17 @@ extension _SettingsAppearancePane on _SettingsPanelState {
       overlayColor: field == 'overlayColor' ? text : null,
     );
     _applyAppearanceLocal();
+    // CMD-125A1：底色换完就让守卫复核一遍文字可读性（可能连带推进文字明度）。
+    if (field == 'baseColor') {
+      _enforceContrast();
+    }
     if (!persist) {
       return;
     }
-    final error = saveAppearanceConfig({field: text});
+    final error = saveAppearanceConfig({
+      field: text,
+      if (field == 'baseColor') 'textLight': _appearance.textLight,
+    });
     _updateUi(() {
       _appearanceError = error != null;
       _appearanceMessage = error;
@@ -530,6 +584,55 @@ extension _SettingsAppearancePane on _SettingsPanelState {
     _applyAppearanceLocal();
   }
 
+  /// 某一档「文字明度」渲染出来的正文色（与 `applyAppearance` 同式）。
+  Color _textAtLightness(double light) =>
+      _shiftedLightness(LunacColors.text, light);
+
+  /// 对比度守卫：底色 / 文字明度更新后，正文读不清就把它推进到 ≥ 4.5:1。
+  ///
+  /// 达标时什么都不做（用户选的明度不会被悄悄改掉）；只改 `textLight`，
+  /// 因为底色是用户的取色结果，不该被反向覆盖。
+  void _enforceContrast() {
+    final bg = LunacColors.background;
+    if (wcagContrastRatio(bg, _textAtLightness(_appearance.textLight)) >=
+        _wcagAaRatio) {
+      if (_contrastAdjusted) {
+        _updateUi(() => _contrastAdjusted = false);
+      }
+      return;
+    }
+    // 以当前值为中心向两侧逐步试探，取第一个达标的明度（先试用户正在推的方向）。
+    double? readable;
+    for (var step = 8.0; step <= 200 && readable == null; step += 8) {
+      for (final candidate in [
+        _appearance.textLight + step,
+        _appearance.textLight - step,
+      ]) {
+        final clamped = candidate.clamp(-100.0, 100.0);
+        if (wcagContrastRatio(bg, _textAtLightness(clamped)) >= _wcagAaRatio) {
+          readable = clamped;
+          break;
+        }
+      }
+    }
+    if (readable == null) {
+      // 纯中间灰底：两档文字色都够不到 4.5:1，保持原值只提示。
+      _updateUi(() => _contrastAdjusted = true);
+      return;
+    }
+    _previewAppearance(_appearance.copyWith(textLight: readable));
+    _updateUi(() => _contrastAdjusted = true);
+  }
+
+  /// 「文字明度」滑块：先应用用户的值，再由守卫兜住可读性；[persist] 时写盘。
+  void _setTextLight(double value, {bool persist = false}) {
+    _previewAppearance(_appearance.copyWith(textLight: value));
+    _enforceContrast();
+    if (persist) {
+      _persistAppearance({'textLight': _appearance.textLight});
+    }
+  }
+
   void _persistAppearance(Map<String, Object?> patch) {
     final error = saveAppearanceConfig(patch);
     if (error == null) {
@@ -539,6 +642,66 @@ extension _SettingsAppearancePane on _SettingsPanelState {
       _appearanceError = true;
       _appearanceMessage = error;
     });
+  }
+
+  /// 实时小预览卡：同一份底色 / 正文 / 主色，改完配色当场看见读不读得清。
+  Widget _contrastPreviewCard() {
+    final bg = LunacColors.background;
+    final titleColor = ensureReadableTextColor(bg, LunacColors.text);
+    final bodyColor = ensureReadableTextColor(bg, LunacColors.textDim);
+    final buttonTextColor = ensureReadableTextColor(bg, LunacColors.accent);
+    final ratio = wcagContrastRatio(bg, titleColor);
+    return Container(
+      margin: const EdgeInsets.only(top: 2, bottom: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: LunacColors.border),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  '标题预览',
+                  style: TextStyle(
+                    color: titleColor,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  '正文预览 · 这样看清不清楚',
+                  style: TextStyle(color: bodyColor, fontSize: 10),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+            decoration: BoxDecoration(
+              color: LunacColors.accent,
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: Text(
+              '按钮',
+              style: TextStyle(color: buttonTextColor, fontSize: 10),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Text(
+            '${ratio.toStringAsFixed(1)}:1',
+            style: TextStyle(color: bodyColor, fontSize: 10),
+          ),
+        ],
+      ),
+    );
   }
 
   /// 一行「颜色」：标签 + 十六进制输入 + 色块 + 「跟随主题」。

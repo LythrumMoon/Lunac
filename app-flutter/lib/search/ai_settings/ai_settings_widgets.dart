@@ -26,6 +26,103 @@ class _AiOption {
   final String label;
 }
 
+/// 「工具」栏的可折叠卡片（CMD-125B2）：结构照抄「能力与技能」的「技能」卡。
+///
+/// 一段 = 一张卡：`surfaceRaised` 底 + 1px `border` 描边 + 圆角 4；
+/// 标题行沿用 `_section` 那套「主题色浅底 + 左侧 3px 色条」，整行 `InkWell`
+/// 都切换收起 / 展开，右侧 chevron 指示当前状态 —— 三块卡片夹在「模型」「人格」
+/// 之间时仍是一组的观感，只是多了收起能力。
+class _AiSettingsCard extends StatelessWidget {
+  const _AiSettingsCard({
+    super.key,
+    required this.title,
+    required this.expanded,
+    required this.onToggle,
+    required this.children,
+    this.subtitle = '',
+  });
+
+  final String title;
+
+  /// 标题行右侧的灰色小字（条数 / 空态说明）。
+  final String subtitle;
+
+  final bool expanded;
+  final VoidCallback onToggle;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: BoxDecoration(
+        color: LunacColors.surfaceRaised,
+        border: Border.all(color: LunacColors.border),
+        borderRadius: BorderRadius.circular(4),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Material(
+            color: LunacColors.accent.withValues(alpha: 0.14),
+            child: InkWell(
+              onTap: onToggle,
+              child: Container(
+                decoration: BoxDecoration(
+                  border: Border(
+                    left: BorderSide(width: 3, color: LunacColors.accent),
+                  ),
+                ),
+                padding: const EdgeInsets.fromLTRB(7, 3, 4, 3),
+                child: Row(
+                  children: [
+                    Text(
+                      title,
+                      style: TextStyle(
+                        color: LunacColors.text,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    if (subtitle.isNotEmpty) ...[
+                      const SizedBox(width: 6),
+                      Text(
+                        subtitle,
+                        style: TextStyle(
+                          color: LunacColors.textMuted,
+                          fontSize: 11,
+                        ),
+                      ),
+                    ],
+                    const Spacer(),
+                    Icon(
+                      expanded
+                          ? Icons.keyboard_arrow_up
+                          : Icons.keyboard_arrow_down,
+                      size: 18,
+                      color: LunacColors.textDim,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          if (expanded) ...[
+            const Divider(height: 1, thickness: 1),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 8, 10, 9),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: children,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
 /// v1 `.custom-select` 的 Flutter 等价物（设置 → AI 的供应商 / 模型下拉）。
 ///
 /// 与 Flutter 自带 `DropdownButton` 的差别就是 v1 的三件特有能力：

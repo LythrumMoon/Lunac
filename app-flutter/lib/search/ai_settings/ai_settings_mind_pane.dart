@@ -16,8 +16,13 @@
 import 'package:flutter/material.dart';
 
 import '../../platform/mind_graph.dart';
+import '../../platform/plugin_kv.dart';
 import '../../theme.dart';
 import '../../widgets/lunac_controls.dart';
+
+/// 通知浮窗开关的归属与键名（`plugin_kv` 的 `ai` 命名空间；与 `advisory_center` 同键）。
+const String _kMindPluginKvId = 'ai';
+const String _kAdvisoryNotificationsKvKey = 'advisory_notifications_enabled';
 
 /// 提案列表的筛选项（左到右：待审批 / 已批准 / 已拒绝 / 全部）。
 const List<({String id, String label})> _kMindFilters = [
@@ -49,6 +54,9 @@ class _AiSettingsMindPaneState extends State<AiSettingsMindPane> {
   /// 自举演进开关的当前值（`plugin_kv` 持久化，默认关闭）。
   bool _selfBootstrap = false;
 
+  /// 通知浮窗开关的当前值（`plugin_kv` 持久化，默认开启）。
+  bool _advisoryNotifications = true;
+
   /// 首屏读取中（读完之前不显示「没有待审提案」这类会误导人的空态）。
   bool _loading = true;
 
@@ -71,6 +79,7 @@ class _AiSettingsMindPaneState extends State<AiSettingsMindPane> {
       _client.fetchEmbedStats(),
       _client.listProposals(status: _filter),
       _client.getSelfBootstrapEnabled(),
+      _readAdvisoryNotifications(),
     ]);
     if (!mounted) {
       return;
@@ -80,8 +89,28 @@ class _AiSettingsMindPaneState extends State<AiSettingsMindPane> {
       _embed = values[1] as MindEmbedStats? ?? const MindEmbedStats(ok: false);
       _proposals = (values[2] as List<MindProposal>?) ?? const [];
       _selfBootstrap = values[3] == true;
+      _advisoryNotifications = values[4] != false;
       _loading = false;
     });
+  }
+
+  /// 读通知浮窗开关：没写过 / 桥接缺失都按「开启」（默认弹窗，用户才看得见提示）。
+  Future<bool> _readAdvisoryNotifications() async {
+    final reply = readPluginKv(_kMindPluginKvId, _kAdvisoryNotificationsKvKey);
+    if (!reply.ok || !reply.found) {
+      return true;
+    }
+    final value = reply.value;
+    if (value is bool) {
+      return value;
+    }
+    if (value is num) {
+      return value != 0;
+    }
+    if (value is String) {
+      return value.trim().toLowerCase() != 'false';
+    }
+    return true;
   }
 
   /// 只重读提案列表（切筛选时用，省掉两次统计查询）。
@@ -185,6 +214,28 @@ class _AiSettingsMindPaneState extends State<AiSettingsMindPane> {
       _message = enabled
           ? '已开启自举演进（实验性），下一次 AI 启动后生效'
           : '已关闭自举演进';
+    });
+  }
+
+  /// 通知浮窗开关：先跟手回填，再写盘（写失败不撤回，下一次读盘会纠正）。
+  Future<void> _toggleAdvisoryNotifications(bool enabled) async {
+    setState(() {
+      _advisoryNotifications = enabled;
+      _message = null;
+    });
+    writePluginKv(
+      id: _kMindPluginKvId,
+      key: _kAdvisoryNotificationsKvKey,
+      value: enabled,
+    );
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _messageError = false;
+      _message = enabled
+          ? '已开启通知浮窗：必须处理的事项会在顶部弹出 3 秒'
+          : '已关闭通知浮窗：记录仍静默保留在通知中心';
     });
   }
 
@@ -444,6 +495,49 @@ class _AiSettingsMindPaneState extends State<AiSettingsMindPane> {
   // ── ③ 自举演进模式（实验性，默认关闭）──────────────────────────
 
   Widget _buildBootstrapSection() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _switchCard(
+          icon: Icons.settings_suggest_outlined,
+          highlighted: _selfBootstrap,
+          title: '自举演进模式',
+          description:
+              '默认关闭：只跑单个 agent.exe 的用户不受任何影响。开启后会接入'
+              '自我诊断与迭代钩子，慢循环据此提出认知变更（仍然全部走人类审批），'
+              '属实验性能力。',
+          trailing: _plainSwitch(
+            key: const ValueKey('ai-mind-bootstrap-switch'),
+            value: _selfBootstrap,
+            onChanged: _toggleSelfBootstrap,
+          ),
+        ),
+        const SizedBox(height: 6),
+        _switchCard(
+          icon: Icons.notifications_active_outlined,
+          highlighted: _advisoryNotifications,
+          title: '自动弹出通知浮窗',
+          description:
+              '关闭后不再弹出顶部 3 秒浮窗，后台仍静默记录并在模型判定必须处理时'
+              '提供展开入口。',
+          trailing: _plainSwitch(
+            key: const ValueKey('ai-mind-advisory-switch'),
+            value: _advisoryNotifications,
+            onChanged: _toggleAdvisoryNotifications,
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 一行「图标 + 标题 / 说明 + 开关」的卡片（两张开关卡共用，版式严格一致）。
+  Widget _switchCard({
+    required IconData icon,
+    required bool highlighted,
+    required String title,
+    required String description,
+    required Widget trailing,
+  }) {
     return Container(
       padding: const EdgeInsets.fromLTRB(10, 8, 6, 8),
       decoration: BoxDecoration(
@@ -455,9 +549,9 @@ class _AiSettingsMindPaneState extends State<AiSettingsMindPane> {
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
           Icon(
-            Icons.settings_suggest_outlined,
+            icon,
             size: 16,
-            color: _selfBootstrap ? LunacColors.accent : LunacColors.textMuted,
+            color: highlighted ? LunacColors.accent : LunacColors.textMuted,
           ),
           const SizedBox(width: 8),
           Expanded(
@@ -465,7 +559,7 @@ class _AiSettingsMindPaneState extends State<AiSettingsMindPane> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  '自举演进模式',
+                  title,
                   style: TextStyle(
                     color: LunacColors.text,
                     fontSize: 12.5,
@@ -474,24 +568,37 @@ class _AiSettingsMindPaneState extends State<AiSettingsMindPane> {
                 ),
                 const SizedBox(height: 3),
                 Text(
-                  '默认关闭：只跑单个 agent.exe 的用户不受任何影响。开启后会接入'
-                  '自我诊断与迭代钩子，慢循环据此提出认知变更（仍然全部走人类审批），'
-                  '属实验性能力。',
+                  description,
                   style: TextStyle(color: LunacColors.textMuted, fontSize: 11),
                 ),
               ],
             ),
           ),
           const SizedBox(width: 6),
-          Switch(
-            key: const ValueKey('ai-mind-bootstrap-switch'),
-            value: _selfBootstrap,
-            onChanged: _toggleSelfBootstrap,
-            activeThumbColor: LunacColors.accent,
-            materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-          ),
+          trailing,
         ],
       ),
+    );
+  }
+
+  /// 无描边的 M3 开关：M3 默认给轨道画一圈 outline，深色底上像一条多余的灰线。
+  ///
+  /// `thumbColor` 与 `activeThumbColor` 互斥（同传会触发 assert），这里统一用
+  /// `WidgetStatePropertyAll`，轨道 / 拇指四态都由 token 决定。
+  Widget _plainSwitch({
+    required Key key,
+    required bool value,
+    required ValueChanged<bool> onChanged,
+  }) {
+    return Switch(
+      key: key,
+      value: value,
+      onChanged: onChanged,
+      trackOutlineColor: const WidgetStatePropertyAll(Colors.transparent),
+      activeTrackColor: LunacColors.accent,
+      inactiveTrackColor: LunacColors.surfaceHover,
+      thumbColor: WidgetStatePropertyAll(LunacColors.text),
+      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
     );
   }
 

@@ -106,6 +106,49 @@ void main() {
     await unpump(tester);
   });
 
+  // CMD-125A1：对比度守卫是纯函数，直接测口径（不依赖桥接）。
+  test('wcagContrastRatio：黑白 = 21:1，同色 = 1:1，且对调参数不变', () {
+    expect(
+      wcagContrastRatio(const Color(0xFF000000), const Color(0xFFFFFFFF)),
+      closeTo(21.0, 0.01),
+    );
+    expect(
+      wcagContrastRatio(const Color(0xFFFFFFFF), const Color(0xFF000000)),
+      closeTo(21.0, 0.01),
+    );
+    expect(
+      wcagContrastRatio(const Color(0xFF16181B), const Color(0xFF16181B)),
+      closeTo(1.0, 0.001),
+    );
+    // 深灰底 + 深字一定是低对比（守卫该介入的那一档）。
+    expect(
+      wcagContrastRatio(const Color(0xFF16181B), const Color(0xFF2A2C31)),
+      lessThan(4.5),
+    );
+  });
+
+  test('ensureReadableTextColor：达标原样返回，不达标换成该底色上读得清的那档', () {
+    const dark = Color(0xFF141418);
+    const bright = Color(0xFFF2F4F8);
+
+    // 深底 + 亮字：已经达标，用户选的色不能被换掉。
+    expect(ensureReadableTextColor(const Color(0xFF16181B), bright), bright);
+    // 亮底 + 亮字：读不清 ⇒ 换成深色，且结果真的 ≥ 4.5:1。
+    final onLight = ensureReadableTextColor(const Color(0xFFF4F5F7), bright);
+    expect(onLight, dark);
+    expect(
+      wcagContrastRatio(const Color(0xFFF4F5F7), onLight),
+      greaterThanOrEqualTo(4.5),
+    );
+    // 深底 + 深字：反向同理，换成亮色。
+    final onDark = ensureReadableTextColor(const Color(0xFF16181B), dark);
+    expect(onDark, bright);
+    expect(
+      wcagContrastRatio(const Color(0xFF16181B), onDark),
+      greaterThanOrEqualTo(4.5),
+    );
+  });
+
   testWidgets('Esc 关闭面板；返回按钮也关闭', (tester) async {
     var closed = 0;
     await tester.pumpWidget(
