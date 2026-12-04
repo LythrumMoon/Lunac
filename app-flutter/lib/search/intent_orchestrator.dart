@@ -42,6 +42,13 @@ const int kMaxSubtasks = 8;
 /// 默认吞并窗口（秒）。
 const int kConvergeCountdownSeconds = 5;
 
+/// 初始清单块（CMD-129A）的字符预算：超出就退成压缩写法，别让「让模型建清单」
+/// 这一步自己变成新的提示词膨胀源。
+const int kMaxTodoSeedBlockChars = 1200;
+
+/// 单条清单项的字符上限：清单是索引，不是正文，长条目在提示词里截断。
+const int kMaxTodoSeedItemChars = 120;
+
 final RegExp _slashCommand = RegExp(r'^/[A-Za-z][\w-]*');
 final RegExp _numberedDot = RegExp(r'(?<!\d)1\s*[.、)]');
 final RegExp _numberedDot2 = RegExp(r'(?<!\d)2\s*[.、)]');
@@ -110,6 +117,15 @@ class ConvergedPlan {
 
   /// 原始输入拼成的一段话（「原样直发」用）。
   String get rawText => rawMessages.where((String m) => m.trim().isNotEmpty).join('\n');
+
+  /// 下发给 `core-agent` 的确定性初始清单（CMD-129A）：只有启用的项。
+  ///
+  /// 顺序 = 卡片顺序，内容 = [ConvergedSubtask.body] 压平后的单行文本；
+  /// 这是 `TodoWrite` 的唯一事实源，前端预填的待办条也用同一份。
+  List<String> get seedTodoItems => <String>[
+    for (final s in subtasks)
+      if (s.enabled) _seedItemText(s.body),
+  ];
 }
 
 /// 按编号项 / 多行短横 / 多意图连接词拆成微工单（最多 [kMaxSubtasks] 条）。
@@ -165,6 +181,49 @@ String _titleOf(String text) {
   return '${flat.substring(0, 18)}…';
 }
 
+/// 清单项的规范写法：压成单行，超长截断（清单是索引，不是正文）。
+String _seedItemText(String text) {
+  final flat = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+  if (flat.length <= kMaxTodoSeedItemChars) {
+    return flat;
+  }
+  return '${flat.substring(0, kMaxTodoSeedItemChars - 1)}…';
+}
+
+/// 初始清单块（CMD-129A）：确定性、零随机，同样的计划永远得到同样的字节。
+///
+/// 作用：在派发结构化提示词时就把清单钉死，让 `core-agent` 先 `TodoWrite`
+/// 再动手，前端的待办条与后端清单因此同源，不再各写各的。
+String formatTodoSeedBlock(ConvergedPlan plan) {
+  final items = plan.seedTodoItems;
+  if (items.isEmpty) {
+    return '';
+  }
+  final kept = <String>[];
+  var used = 0;
+  for (final item in items) {
+    final cost = item.length + 8;
+    if (kept.isNotEmpty && used + cost > kMaxTodoSeedBlockChars) {
+      break;
+    }
+    kept.add(item);
+    used += cost;
+  }
+  final buffer = StringBuffer()
+    ..writeln('初始清单（动手前先调用 TodoWrite 建好，逐项推进，别改写措辞）：');
+  for (var i = 0; i < kept.length; i++) {
+    buffer.writeln(
+      '${i + 1}. [${i == 0 ? 'in_progress' : 'pending'}] ${kept[i]}',
+    );
+  }
+  if (kept.length < items.length) {
+    buffer.writeln('（其余 ${items.length - kept.length} 项按上面的顺序自行续写）');
+  }
+  buffer.writeln('- 每完成一项立刻把该项改成 completed 再动下一项；');
+  buffer.writeln('- 清单项与上面的微工单编号一一对应，不增不减。');
+  return buffer.toString().trim();
+}
+
 /// 把启用的微工单格式化成一段微工单提示词。
 String formatConvergedPrompt(ConvergedPlan plan) {
   final active = plan.subtasks.where((ConvergedSubtask s) => s.enabled).toList();
@@ -179,6 +238,12 @@ String formatConvergedPrompt(ConvergedPlan plan) {
     ..writeln('- 严格按编号顺序，一项一项做，做完一项再开始下一项；')
     ..writeln('- 每项完成后做一次验证（命令 / 读文件 / 跑测试），确认无误再继续；')
     ..writeln('- 最后给一份逐项结论，说明每项做了什么、验证结果如何。');
+  final seed = formatTodoSeedBlock(plan);
+  if (seed.isNotEmpty) {
+    buffer
+      ..writeln()
+      ..writeln(seed);
+  }
   return buffer.toString().trim();
 }
 
@@ -196,6 +261,12 @@ class ConvergedPlanController extends ChangeNotifier {
 
   Timer? _timer;
   void Function(String prompt, List<String> attachments)? _onDispatch;
+
+  /// 最近一次真正下发时钉住的清单项（CMD-129A）。
+  ///
+  /// `executeNow()` 是「先取消再派发」，回调触发时 [activePlan] 已经清空，
+  /// 所以派发前把清单快照留在这里，面板据此立刻预填待办条。
+  List<String> lastDispatchedTodoItems = const <String>[];
 
   /// 是否有待下发的计划。
   bool get hasPlan => activePlan != null;
@@ -321,6 +392,7 @@ class ConvergedPlanController extends ChangeNotifier {
     }
     final prompt = formatConvergedPrompt(plan);
     final attachments = List<String>.of(plan.attachments);
+    lastDispatchedTodoItems = List<String>.unmodifiable(plan.seedTodoItems);
     cancel();
     _onDispatch?.call(prompt, attachments);
   }
@@ -333,6 +405,8 @@ class ConvergedPlanController extends ChangeNotifier {
     }
     final raw = plan.rawText;
     final attachments = List<String>.of(plan.attachments);
+    // 原样直发不下清单：用户要的就是原文照发。
+    lastDispatchedTodoItems = const <String>[];
     cancel();
     _onDispatch?.call(raw, attachments);
   }

@@ -79,6 +79,72 @@ void main() {
     });
   });
 
+  // ── CMD-129A：ConvergedPlan <-> TodoWrite 单一事实源 ────────────────
+
+  group('todo seed block', () {
+    test('初始清单确定性：首项 in_progress、其余 pending、顺序同卡片', () {
+      final subtasks = splitIntoSubtasks('1. 改标题\n2. 加测试\n3. 跑分析');
+      final plan = ConvergedPlan(
+        rawMessages: <String>['1. 改标题\n2. 加测试\n3. 跑分析'],
+        attachments: const <String>[],
+        subtasks: subtasks,
+      );
+
+      expect(plan.seedTodoItems, <String>['改标题', '加测试', '跑分析']);
+
+      final seed = formatTodoSeedBlock(plan);
+      expect(seed, contains('初始清单'));
+      expect(seed, contains('1. [in_progress] 改标题'));
+      expect(seed, contains('2. [pending] 加测试'));
+      expect(seed, contains('3. [pending] 跑分析'));
+      // 同一份计划重复格式化必须逐字节相同（确定性，缓存友好）。
+      expect(formatTodoSeedBlock(plan), seed);
+
+      // 结构化提示词里带着清单块 —— 这是 core-agent 建 TodoWrite 的依据。
+      final prompt = formatConvergedPrompt(plan);
+      expect(prompt, contains('TodoWrite'));
+      expect(prompt, contains('1. [in_progress] 改标题'));
+    });
+
+    test('关掉的微工单不进清单，全关则不产生任何清单块', () {
+      final controller = ConvergedPlanController();
+      addTearDown(controller.dispose);
+      controller.stage(
+        '1. 改标题\n2. 加测试',
+        const <String>[],
+        onDispatch: (String _, List<String> _) {},
+      );
+      controller.toggleSubtask('sub-2');
+      final plan = controller.activePlan!;
+      expect(plan.seedTodoItems, <String>['改标题']);
+      expect(formatTodoSeedBlock(plan), isNot(contains('加测试')));
+
+      controller.toggleSubtask('sub-1');
+      expect(controller.activePlan!.seedTodoItems, isEmpty);
+      expect(formatTodoSeedBlock(controller.activePlan!), isEmpty);
+    });
+
+    test('清单块有字符预算：超长条目截断且预算内不无限膨胀', () {
+      final long = List<String>.filled(400, '很长的微工单项')
+          .reduce((String a, String b) => '$a$b');
+      final plan = ConvergedPlan(
+        rawMessages: <String>['x'],
+        attachments: const <String>[],
+        subtasks: <ConvergedSubtask>[
+          ConvergedSubtask(id: 'sub-1', title: '长', detail: long),
+          ConvergedSubtask(id: 'sub-2', title: '短', detail: '加测试'),
+        ],
+      );
+      final items = plan.seedTodoItems;
+      expect(items.first.length, lessThanOrEqualTo(kMaxTodoSeedItemChars));
+      expect(items.first.endsWith('…'), isTrue);
+      expect(
+        formatTodoSeedBlock(plan).length,
+        lessThan(kMaxTodoSeedBlockChars + 300),
+      );
+    });
+  });
+
   group('ConvergedPlanController', () {
     testWidgets('absorbFollowUp 合并文本 / 去重附件 / 重置倒计时', (
       WidgetTester tester,
@@ -118,6 +184,13 @@ void main() {
       expect(sent.single, contains('导出按钮'));
       expect(sentAttachments.single, <String>['a.png', 'b.png']);
       expect(controller.activePlan, isNull);
+      // 自动下发的那条同样钉住了清单（面板据此预填待办条）。
+      expect(controller.lastDispatchedTodoItems, <String>[
+        '改标题',
+        '加测试',
+        '另外加一个导出按钮',
+      ]);
+      expect(sent.single, contains('1. [in_progress] 改标题'));
     });
 
     testWidgets('暂停 / 继续 / 立即执行 / 原样直发 / 取消', (
@@ -173,6 +246,8 @@ void main() {
       controller.sendRawNow();
       expect(dispatched, 3);
       expect(lastPrompt, '1. 改标题\n2. 加测试');
+      // 原样直发不附带清单。
+      expect(controller.lastDispatchedTodoItems, isEmpty);
 
       // 取消：不发任何东西，且定时器停掉。
       controller.stage('1. 改标题', const <String>[], onDispatch: dispatch);

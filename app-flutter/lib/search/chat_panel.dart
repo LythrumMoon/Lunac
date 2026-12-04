@@ -280,6 +280,18 @@ class _ChatPanelState extends State<ChatPanel> {
   /// 5 秒吞并窗口内继续输入会并进同一张卡（倒计时回到起点），归零才真正下发。
   late final ConvergedPlanController _orchestrator;
 
+  /// 待办条上的清单是不是**前端预填的临时种子**（CMD-129A）。
+  ///
+  /// 编排派发时按收敛结果先画出来，等 `core-agent` 真发来 `TodoWrite` 就交棒；
+  /// 真实回合没给清单（预填只是等待期的占位）时也要能干净撤掉。
+  bool _todosSeededFromPlan = false;
+
+  /// 预填那一刻的清单签名（`content:status|…`），用来识别「真清单已到达」。
+  String _seededTodoSignature = '';
+
+  /// 预填之后是否真的见过回合在跑（真跑过才谈得上「空手收口」）。
+  bool _sawBusySinceSeed = false;
+
   /// 「背后有没有真 agent 进程」的判据（CMD-120A2）。
   ///
   /// 忙态看门狗与 initState 的对账只对原生 agent 模式负责：widget 测试里注入的
@@ -1279,6 +1291,8 @@ class _ChatPanelState extends State<ChatPanel> {
   /// 直接按 `isEmpty` 画/不画会让输入区上方的条「跳一下」。这里要求**连续 2 次轮询**
   /// 都为空才隐藏；一旦有内容立刻显示。签名没变时不做 `setState`，避免每秒白重建。
   void _refreshTodoStripStability() {
+    // CMD-129A：先把「预填 vs 真实清单」对账，再决定这条状态条画什么。
+    _reconcileSeededTodos();
     final hasContent = _hasStripContent;
     if (hasContent) {
       _stripEmptyPolls = 0;
@@ -1325,6 +1339,74 @@ class _ChatPanelState extends State<ChatPanel> {
     return '$todos#${_model.changedFiles.length}'
         '#${_model.backgroundCommands.length}#${_cronJobs.length}'
         '#${_taskItems.length}#$_activityCount';
+  }
+
+  /// 待办清单自身的签名（不含改动文件 / 后台命令等旁路内容）。
+  String get _todoOnlySignature =>
+      _model.todos.map((todo) => '${todo.content}:${todo.status}').join('|');
+
+  static String _seedSignatureOf(List<String> items) => <String>[
+    for (var i = 0; i < items.length; i++)
+      '${items[i]}:${i == 0 ? 'in_progress' : 'pending'}',
+  ].join('|');
+
+  /// CMD-129A：编排派发时按收敛清单**立刻**预填待办条。
+  ///
+  /// 之前这条条要等 `core-agent` 第一个 `TodoWrite` SSE 才出现，用户盯着空白
+  /// 输入区等十几秒；预填只是一份占位，真实清单到达即原地接管（见
+  /// [_reconcileSeededTodos]）。[items] 为空 = 这次派发没有清单，撤掉占位。
+  void _seedTodoStrip(List<String>? items) {
+    if (items == null || items.isEmpty) {
+      if (_todosSeededFromPlan) {
+        _todosSeededFromPlan = false;
+        _seededTodoSignature = '';
+        _sawBusySinceSeed = false;
+        _model.todos.clear();
+      }
+      return;
+    }
+    _seededTodoSignature = _seedSignatureOf(items);
+    _todosSeededFromPlan = true;
+    _sawBusySinceSeed = false;
+    _model.todos
+      ..clear()
+      ..addAll(<TodoItem>[
+        for (var i = 0; i < items.length; i++)
+          TodoItem(
+            content: items[i],
+            status: i == 0 ? 'in_progress' : 'pending',
+          ),
+      ]);
+    // 预填即内容：别让防抖把这条刚点亮的待办条按「空」轮询掉。
+    _stripEmptyPolls = 0;
+    _stripStableVisible = true;
+    _stripStableSignature = _stripSignature;
+  }
+
+  /// 预填与真实清单的对账：真 `TodoWrite` 一到就交棒，回合空手收口就撤占位。
+  void _reconcileSeededTodos() {
+    if (!_todosSeededFromPlan) {
+      return;
+    }
+    if (_todoOnlySignature != _seededTodoSignature) {
+      _todosSeededFromPlan = false;
+      _seededTodoSignature = '';
+      _sawBusySinceSeed = false;
+      return;
+    }
+    if (_model.busy) {
+      _sawBusySinceSeed = true;
+      return;
+    }
+    if (!_sawBusySinceSeed) {
+      return;
+    }
+    // 跑完一整轮都没发过 TodoWrite ⇒ 预填不是这次的真实计划，撤掉它。
+    _todosSeededFromPlan = false;
+    _seededTodoSignature = '';
+    _sawBusySinceSeed = false;
+    _model.todos.clear();
+    setState(() {});
   }
 
   /// 预览窗里「全部应用 / 撤销」后，抽屉靠落盘标记每秒比对一次。
@@ -2832,7 +2914,13 @@ class _ChatPanelState extends State<ChatPanel> {
           paths,
           onDispatch: (String prompt, List<String> files) {
             if (mounted) {
-              _dispatchMessage(prompt, files);
+              // CMD-129A：清单在 `executeNow` 里随提示词一起钉好，这里同时
+              // 把它交给面板预填待办条（同一份 items，前后端一个事实源）。
+              _dispatchMessage(
+                prompt,
+                files,
+                seedTodos: _orchestrator.lastDispatchedTodoItems,
+              );
             }
           },
         );
@@ -2857,7 +2945,11 @@ class _ChatPanelState extends State<ChatPanel> {
     List<String> paths, {
     bool steerInsert = false,
     bool clearInput = true,
+    List<String>? seedTodos,
   }) {
+    // CMD-129A：编排派发时把收敛出来的清单立刻钉到待办条上（不等第一个
+    // `TodoWrite` SSE），随后由真实清单原地接管。
+    _seedTodoStrip(seedTodos);
     _model.addUser(body, steerInsert: steerInsert);
     // 先落盘再发：即使发送过程中进程被强制结束，用户这条提问也已经在历史里。
     _persist();

@@ -261,7 +261,7 @@
 
 ---
 
-#### [ ] `CMD-129A` — `ConvergedPlan <-> TodoWrite` Single Source of Truth (Frontend + Protocol)
+#### [x] `CMD-129A` — `ConvergedPlan <-> TodoWrite` Single Source of Truth (Frontend + Protocol)
 - **Target Files**:
   - `app-flutter/lib/search/chat/intent_orchestrator.dart`
   - `app-flutter/lib/search/chat_panel.dart`

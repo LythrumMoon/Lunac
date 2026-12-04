@@ -2727,4 +2727,95 @@ void main() {
     chatSession.clear();
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  // ── CMD-129A：编排派发即预填待办条，真实 TodoWrite 原地接管 ──────────
+
+  testWidgets('编排派发后立刻出现收敛清单，真实 TodoWrite 到达即接管', (tester) async {
+    chatSession.clear();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 760,
+            height: 900,
+            child: ChatPanel(onClose: () {}, autoStart: false),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    // 多意图输入 ⇒ 落到微工单卡（CMD-128），倒计时走完才真正派发。
+    await tester.enterText(find.byType(TextField), '1. 改标题\n2. 加测试');
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(find.text('已自动整理为 2 项微工单'), findsOneWidget);
+    expect(find.text('待办'), findsNothing, reason: '派发前不该有待办条');
+
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    // 派发瞬间就有清单（不等第一个 TodoWrite SSE）。
+    expect(find.text('待办 0/2'), findsOneWidget);
+    await tester.tap(find.text('待办 0/2'));
+    await tester.pump();
+    expect(find.text('改标题'), findsOneWidget);
+    expect(find.text('加测试'), findsOneWidget);
+
+    // core-agent 真发来清单 ⇒ 原地换成真实清单，不叠加、不重复。
+    chatSession.apply({
+      'type': 'assistant',
+      'message': {
+        'role': 'assistant',
+        'content': [
+          {
+            'type': 'tool_use',
+            'id': 'todo-takeover',
+            'name': 'TodoWrite',
+            'input': {
+              'todos': [
+                {'content': '改标题（真实清单）', 'status': 'in_progress'},
+                {'content': '加测试', 'status': 'pending'},
+              ],
+            },
+          },
+        ],
+      },
+    });
+    await tester.pump(const Duration(seconds: 2));
+    expect(find.text('改标题（真实清单）'), findsOneWidget);
+    expect(find.text('改标题'), findsNothing, reason: '预填被真实清单替换');
+
+    chatSession.clear();
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('普通直发不预填待办条（direct 路径零噪声）', (tester) async {
+    chatSession.clear();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 760,
+            height: 900,
+            child: ChatPanel(onClose: () {}, autoStart: false),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    await tester.enterText(find.byType(TextField), '看一下这个报错');
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump(const Duration(seconds: 2));
+
+    expect(chatSession.messages.length, 1);
+    expect(find.textContaining('初始清单'), findsNothing);
+    expect(find.text('待办'), findsNothing);
+
+    chatSession.clear();
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 }
