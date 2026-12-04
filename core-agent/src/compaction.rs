@@ -1091,6 +1091,186 @@ pub(crate) fn elided_locator(name: &str, input: &Value) -> String {
     format!("[已折叠] {locator}")
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// CMD-129B：按 Todo 里程碑折叠已完成的只读探查块
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 折叠后里程碑桩的最大字符数（指令书的硬上限）。
+pub(crate) const TODO_FOLD_STUB_MAX_CHARS: usize = 320;
+
+/// 累计可折叠字符数达到它就允许折叠一次（确定性阈值，不看 token 估值）。
+pub(crate) const TODO_FOLD_MIN_CHARS: usize = 16_000;
+
+/// 可折叠的只读工具：这些结果**用同样的参数再跑一次就能拿回来**。
+/// `Cmd` / `PowerShell` / `SandboxExec` 故意不在内 —— 它们可能是验证命令，
+/// 那行的输出就是里程碑证据，必须原样留着。
+const TODO_FOLDABLE_TOOLS: &[&str] = &["Read", "Grep", "Glob", "ListDir"];
+
+/// 该工具的结果是否属于「可折叠的只读探查」。
+pub(crate) fn todo_foldable_tool(name: Option<&str>) -> bool {
+    name.map(|n| TODO_FOLDABLE_TOOLS.contains(&n)).unwrap_or(false)
+}
+
+/// 一次折叠的结果：改动了哪几条消息、省了多少字符。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct TodoFoldOutcome {
+    /// 被换成里程碑桩的 `tool_result` 块数。
+    pub folded_tool_results: usize,
+    pub chars_before: usize,
+    pub chars_after: usize,
+}
+
+impl TodoFoldOutcome {
+    pub(crate) fn chars_saved(&self) -> usize {
+        self.chars_before.saturating_sub(self.chars_after)
+    }
+
+    /// 真的动过历史才算一次有效折叠。
+    pub(crate) fn is_effective(&self) -> bool {
+        self.folded_tool_results > 0 && self.chars_saved() > 0
+    }
+}
+
+/// `tool_use_id -> 工具名`：`tool_result` 自己不带工具名，判类得先建这张表。
+fn tool_names_index(history: &[Value]) -> std::collections::HashMap<String, String> {
+    let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for msg in history {
+        let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+                continue;
+            }
+            if let (Some(id), Some(name)) = (
+                block.get("id").and_then(Value::as_str),
+                block.get("name").and_then(Value::as_str),
+            ) {
+                names.insert(id.to_string(), name.to_string());
+            }
+        }
+    }
+    names
+}
+
+/// 把 `[start, end)` 区间里可折叠的只读 `tool_result` 压成里程碑桩（零 LLM 调用）。
+///
+/// 三条硬约束（与 `compact_history` 同源）：
+///   1. **只改 `tool_result` 的正文**，绝不增删消息、绝不碰 `tool_use` 配对
+///      （否则端点直接判 400）；
+///   2. **写类回执与验证输出原样保留** —— `Edit` / `Write` / `ApplyPatch` /
+///      `NotebookEdit` 是「改了什么」的唯一证据，`Cmd` / `PowerShell` 是「验证过没有」
+///      的唯一证据，两者都不在可折叠集合里；
+///   3. **只动 `[start, end)` 这段回合内新增的消息**，冻结的系统前缀在区间之外，
+///      所以 `prefix_drifts` 恒不受影响。
+///
+/// `title` = 刚完成的那个待办，写进桩里让模型知道「这段是在干什么」。
+pub(crate) fn fold_completed_todo_span(
+    history: &mut [Value],
+    start: usize,
+    end: usize,
+    title: &str,
+) -> TodoFoldOutcome {
+    let mut outcome = TodoFoldOutcome::default();
+    let from = start.min(history.len());
+    let to = end.min(history.len());
+    if from >= to {
+        return outcome;
+    }
+    let tool_names = tool_names_index(history);
+    let stub_title = crate::log::truncate_chars(&title.replace(['\r', '\n'], " "), 60);
+    for msg in history.iter_mut().take(to).skip(from) {
+        let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for block in blocks.iter_mut() {
+            if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                continue;
+            }
+            let name = block
+                .get("tool_use_id")
+                .and_then(Value::as_str)
+                .and_then(|id| tool_names.get(id))
+                .map(String::as_str);
+            if !todo_foldable_tool(name) {
+                continue;
+            }
+            let Some(body) = block.get("content").and_then(Value::as_str) else {
+                continue;
+            };
+            // 已经是桩（或本来就很短）就别再动，避免桩里套桩。
+            if body.chars().count() <= TODO_FOLD_STUB_MAX_CHARS || body.starts_with("[里程碑]") {
+                continue;
+            }
+            let before = body.chars().count();
+            let stub = todo_milestone_stub(stub_title.as_str(), name.unwrap_or("工具"), before);
+            let after = stub.chars().count();
+            if let Some(obj) = block.as_object_mut() {
+                obj.insert("content".to_string(), Value::String(stub));
+            }
+            outcome.folded_tool_results += 1;
+            outcome.chars_before += before;
+            outcome.chars_after += after;
+        }
+    }
+    outcome
+}
+
+/// 里程碑桩本体：确定性、`<= TODO_FOLD_STUB_MAX_CHARS` 字符。
+///
+/// 刻意**不写「重跑即可恢复」**（CMD-086 的老教训：那种措辞会诱导模型把同一批文件
+/// 反复重读）。这里只声明「这段探查已随该待办收口」，把注意力推向下一个待办。
+pub(crate) fn todo_milestone_stub(title: &str, tool: &str, chars: usize) -> String {
+    let text = format!(
+        "[里程碑] 已完成「{title}」期间的 {tool} 探查输出（{chars} 字符）已随该待办收口折叠。\
+         该段结论已进入上文，勿重复展开；需要新证据请按当前待办直接定位。"
+    );
+    cap_chars(&text, TODO_FOLD_STUB_MAX_CHARS)
+}
+
+/// 精确封顶到 `max` 字符（含省略号本身）。
+///
+/// 不用 `log::truncate_chars`：那个会再追加 `…(truncated)` 后缀，结果反而超长，
+/// 与本命令「桩必须 <= 320 字符」的硬上限冲突。
+fn cap_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// 历史里可折叠只读结果的**累计字符数**（从 `start` 到末尾）。
+///
+/// 用它当折叠阈值的输入：只数「这个待办期间真正进过上下文的体积」，不数整段历史。
+pub(crate) fn foldable_chars_since(history: &[Value], start: usize) -> usize {
+    let tool_names = tool_names_index(history);
+    let mut total = 0usize;
+    for msg in history.iter().skip(start.min(history.len())) {
+        let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                continue;
+            }
+            let name = block
+                .get("tool_use_id")
+                .and_then(Value::as_str)
+                .and_then(|id| tool_names.get(id))
+                .map(String::as_str);
+            if !todo_foldable_tool(name) {
+                continue;
+            }
+            if let Some(body) = block.get("content").and_then(Value::as_str) {
+                total += body.chars().count();
+            }
+        }
+    }
+    total
+}
+
 /// 压缩历史。`measured_tokens` = 上一轮实测的上下文体积（0 = 未知），只进日志。
 pub(crate) fn compact_history(
     history: &mut Vec<Value>,
@@ -2813,6 +2993,162 @@ mod tests {
     /// 所以造数据必须照真实形态来。副作用：tool_result 的下标从 1 变成 **2**。
     fn history_for_elide(tool_chars: usize, tail_chars: usize) -> (Vec<Value>, Value) {
         history_for_elide_tool("Read", tool_chars, tail_chars)
+    }
+
+    // ── CMD-129B：按 Todo 里程碑折叠只读探查块 ────────────────────────
+
+    /// 造一段「一个待办期间」的历史：Read/Grep 的大块 + 一条 Edit 回执 + 一条验证命令。
+    fn todo_span_history() -> Vec<Value> {
+        vec![
+            json!({"role":"user","content":[{"type":"text","text":"做第一件事"}]}),
+            json!({"role":"assistant","content":[
+                {"type":"tool_use","id":"r1","name":"Read","input":{"file_path":"a.rs"}}
+            ]}),
+            json!({"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"r1","content":"R".repeat(9_000)}
+            ]}),
+            json!({"role":"assistant","content":[
+                {"type":"tool_use","id":"g1","name":"Grep","input":{"pattern":"x"}}
+            ]}),
+            json!({"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"g1","content":"G".repeat(8_000)}
+            ]}),
+            json!({"role":"assistant","content":[
+                {"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"a.rs"}}
+            ]}),
+            json!({"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"e1","content":"EDIT-RECEIPT-KEEP-ME"}
+            ]}),
+            json!({"role":"assistant","content":[
+                {"type":"tool_use","id":"c1","name":"PowerShell","input":{"command":"cargo test"}}
+            ]}),
+            json!({"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"c1","content":"VERIFY-RESULT-KEEP-ME"}
+            ]}),
+        ]
+    }
+
+    /// 只读探查块折成桩；写类回执与验证输出**原样保留**；消息条数与配对不变。
+    #[test]
+    fn fold_shrinks_read_only_probes_and_keeps_receipts() {
+        let mut history = todo_span_history();
+        let len_before = history.len();
+        let outcome = fold_completed_todo_span(&mut history, 1, len_before, "改标题");
+
+        assert_eq!(outcome.folded_tool_results, 2, "Read + Grep 两条可折叠");
+        assert!(outcome.is_effective(), "确实省了字符才算有效折叠");
+        assert_eq!(history.len(), len_before, "绝不增删消息（配对不能坏）");
+
+        for (idx, id) in [(2usize, "r1"), (4usize, "g1")] {
+            let body = history[idx]["content"][0]["content"].as_str().unwrap();
+            assert!(body.starts_with("[里程碑]"), "{id} 应换成里程碑桩");
+            assert!(
+                body.chars().count() <= TODO_FOLD_STUB_MAX_CHARS,
+                "{id} 桩必须 <= {TODO_FOLD_STUB_MAX_CHARS} 字符"
+            );
+        }
+        assert_eq!(
+            history[6]["content"][0]["content"].as_str().unwrap(),
+            "EDIT-RECEIPT-KEEP-ME"
+        );
+        assert_eq!(
+            history[8]["content"][0]["content"].as_str().unwrap(),
+            "VERIFY-RESULT-KEEP-ME"
+        );
+        assert_eq!(history[1]["content"][0]["name"].as_str().unwrap(), "Read");
+        assert_eq!(history[3]["content"][0]["name"].as_str().unwrap(), "Grep");
+    }
+
+    /// 区间之外（冻结前缀 / 更早待办）一律不碰。
+    #[test]
+    fn fold_only_touches_the_given_span() {
+        let mut history = vec![
+            json!({"role":"system","content":"SYSTEM-PREFIX-KEEP"}),
+            json!({"role":"assistant","content":[
+                {"type":"tool_use","id":"old","name":"Read","input":{"file_path":"old.rs"}}
+            ]}),
+            json!({"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"old","content":"O".repeat(9_000)}
+            ]}),
+        ];
+        history.extend_from_slice(&todo_span_history()[1..]);
+        let prefix_before = history[0].to_string();
+        let old_block = history[2]["content"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let span_end = history.len();
+        let outcome = fold_completed_todo_span(&mut history, 3, span_end, "第二件事");
+        assert_eq!(outcome.folded_tool_results, 2);
+        assert_eq!(history[0].to_string(), prefix_before, "系统前缀不能动");
+        assert_eq!(
+            history[2]["content"][0]["content"].as_str().unwrap(),
+            old_block,
+            "区间外的更早待办块不能动"
+        );
+    }
+
+    /// 已经折过的不再折（桩里套桩 = 纯浪费），空区间也不产出事件。
+    #[test]
+    fn fold_is_idempotent_and_ignores_empty_spans() {
+        let mut history = todo_span_history();
+        let len = history.len();
+        let first = fold_completed_todo_span(&mut history, 1, len, "改标题");
+        assert_eq!(first.folded_tool_results, 2);
+        let second = fold_completed_todo_span(&mut history, 1, len, "改标题");
+        assert_eq!(second.folded_tool_results, 0, "已折叠的不再折叠");
+        assert!(!second.is_effective());
+
+        let empty = fold_completed_todo_span(&mut history, 5, 5, "x");
+        assert!(!empty.is_effective());
+    }
+
+    /// 阈值输入只数「可折叠的只读结果」，写类回执与验证输出不计入。
+    #[test]
+    fn foldable_chars_counts_only_read_only_probes() {
+        let history = todo_span_history();
+        assert_eq!(
+            foldable_chars_since(&history, 0),
+            17_000,
+            "9k + 8k = 17k；回执 / 验证输出不计"
+        );
+        assert_eq!(foldable_chars_since(&history, history.len()), 0);
+    }
+
+    /// 里程碑桩确定性且带硬上限。
+    #[test]
+    fn milestone_stub_is_deterministic_and_capped() {
+        let a = todo_milestone_stub("改标题", "Read", 9_000);
+        let b = todo_milestone_stub("改标题", "Read", 9_000);
+        assert_eq!(a, b, "同输入恒同输出");
+        assert!(a.chars().count() <= TODO_FOLD_STUB_MAX_CHARS);
+        assert!(a.contains("改标题"));
+        assert!(!a.contains("重跑"), "桩里不许出现「重跑即可恢复」这类诱导措辞");
+
+        let long = todo_milestone_stub(&"长".repeat(500), "Read", 1);
+        assert!(long.chars().count() <= TODO_FOLD_STUB_MAX_CHARS);
+    }
+
+    /// 可折叠集合是闭集：写类回执 / 验证命令 / 未知工具都不许折。
+    #[test]
+    fn foldable_tool_whitelist_is_closed() {
+        for ok in ["Read", "Grep", "Glob", "ListDir"] {
+            assert!(todo_foldable_tool(Some(ok)), "{ok} 是可重现的只读探查");
+        }
+        for no in [
+            "Edit",
+            "Write",
+            "ApplyPatch",
+            "NotebookEdit",
+            "Cmd",
+            "PowerShell",
+            "Agent",
+            "TodoWrite",
+        ] {
+            assert!(!todo_foldable_tool(Some(no)), "{no} 绝不许折");
+        }
+        assert!(!todo_foldable_tool(None), "认不出工具名 ⇒ 保守不折");
     }
 
     /// 同上，但指定工具名 —— 用来钉「哪些工具的结果可瘦」这条纪律。

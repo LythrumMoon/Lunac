@@ -171,6 +171,9 @@ pub struct HeuristicsConfig {
     /// CMD-100: when the exact same `Read` (path + offset + limit) sees an unchanged
     /// file (same mtime + size), return a compact stub instead of the whole content.
     pub dedup_unchanged_reads: bool,
+    /// CMD-129B: fold bulky read-only tool output of a finished `TodoWrite` item into a
+    /// deterministic milestone stub (`>= TODO_FOLD_MIN_CHARS` accumulated first).
+    pub todo_span_folding: bool,
 }
 
 impl Default for HeuristicsConfig {
@@ -179,6 +182,7 @@ impl Default for HeuristicsConfig {
             strip_interactive_pagers: true,
             repeat_read_nudge_threshold: 3,
             dedup_unchanged_reads: true,
+            todo_span_folding: true,
         }
     }
 }
@@ -197,6 +201,7 @@ impl HeuristicsConfig {
                 strip_interactive_pagers: false,
                 repeat_read_nudge_threshold: 0,
                 dedup_unchanged_reads: false,
+                todo_span_folding: false,
             },
             _ => Self::default(),
         }
@@ -207,6 +212,7 @@ impl HeuristicsConfig {
         self.strip_interactive_pagers
             || self.repeat_read_nudge_threshold > 0
             || self.dedup_unchanged_reads
+            || self.todo_span_folding
     }
 }
 
@@ -489,6 +495,10 @@ pub struct SessionMetrics {
     pub subagent_runs: u64,
     /// Aggregate wall-clock time spent inside subagent runs (CMD-084).
     pub subagent_wall_ms: u64,
+    /// CMD-129B: how many finished Todo items had their read-only probes folded.
+    pub todo_scrubs: u64,
+    /// CMD-129B: exact characters saved by those folds.
+    pub todo_scrub_chars_saved: u64,
     pub total_input_tokens: u64,
     pub total_cache_read_tokens: u64,
     pub total_cache_create_tokens: u64,
@@ -525,6 +535,8 @@ impl SessionMetrics {
             "prefix_drifts": self.prefix_drifts,
             "subagent_runs": self.subagent_runs,
             "subagent_wall_ms": self.subagent_wall_ms,
+            "todo_scrubs": self.todo_scrubs,
+            "todo_scrub_chars_saved": self.todo_scrub_chars_saved,
             "total_input_tokens": self.total_input_tokens,
             "total_cache_read_tokens": self.total_cache_read_tokens,
             "total_cache_create_tokens": self.total_cache_create_tokens,
@@ -678,6 +690,17 @@ pub enum SessionEvent {
         turn: u64,
         kind: String,
     },
+    /// CMD-129B: one finished `TodoWrite` item's read-only probes were folded into a
+    /// milestone stub. Gen-7 telemetry reads `chars_before - chars_after` as the exact
+    /// context saving (no prompts, no file contents in the event).
+    TodoScrubbed {
+        session_id: String,
+        turn: u64,
+        completed_todo: String,
+        folded_tool_results: usize,
+        chars_before: usize,
+        chars_after: usize,
+    },
     /// One completed `Agent` subagent run (CMD-084 telemetry).
     SubagentFinished {
         session_id: String,
@@ -706,6 +729,7 @@ impl SessionEvent {
             SessionEvent::ToolStage { .. } => "tool_stage",
             SessionEvent::PrefixDriftDetected { .. } => "prefix_drift_detected",
             SessionEvent::CompactionTriggered { .. } => "compaction_triggered",
+            SessionEvent::TodoScrubbed { .. } => "todo_scrubbed",
             SessionEvent::SubagentFinished { .. } => "subagent_finished",
             SessionEvent::TurnFinished { .. } => "turn_finished",
             SessionEvent::SessionEnded { .. } => "session_ended",
@@ -775,6 +799,22 @@ impl SessionEvent {
                 "session_id": session_id,
                 "turn": turn,
                 "kind": kind,
+            }),
+            SessionEvent::TodoScrubbed {
+                session_id,
+                turn,
+                completed_todo,
+                folded_tool_results,
+                chars_before,
+                chars_after,
+            } => json!({
+                "type": self.kind(),
+                "session_id": session_id,
+                "turn": turn,
+                "completed_todo": completed_todo,
+                "folded_tool_results": folded_tool_results,
+                "chars_before": chars_before,
+                "chars_after": chars_after,
             }),
             SessionEvent::SubagentFinished {
                 session_id,
@@ -1628,6 +1668,35 @@ impl SessionHarness {
         });
     }
 
+    /// CMD-129B: one finished Todo item's read-only probes were folded.
+    ///
+    /// Emits `todo_scrubbed` (Gen-7 telemetry measures the exact saving) and folds the
+    /// same numbers into `SessionMetrics`. Call **after** the history was actually
+    /// rewritten, so the event can never claim a saving that did not happen.
+    pub fn record_todo_scrub(
+        &mut self,
+        completed_todo: &str,
+        folded_tool_results: usize,
+        chars_before: usize,
+        chars_after: usize,
+    ) {
+        let saved = chars_before.saturating_sub(chars_after) as u64;
+        self.tracker.metrics.todo_scrubs = self.tracker.metrics.todo_scrubs.saturating_add(1);
+        self.tracker.metrics.todo_scrub_chars_saved = self
+            .tracker
+            .metrics
+            .todo_scrub_chars_saved
+            .saturating_add(saved);
+        self.log.append(SessionEvent::TodoScrubbed {
+            session_id: self.tracker.session_id.clone(),
+            turn: self.tracker.turn_index,
+            completed_todo: completed_todo.to_string(),
+            folded_tool_results,
+            chars_before,
+            chars_after,
+        });
+    }
+
     /// Record one completed `Agent` subagent run (CMD-084).
     ///
     /// Aggregates into [`SessionMetrics`] (`subagent_runs` / `subagent_wall_ms`) and
@@ -2276,6 +2345,51 @@ mod tests {
         assert_eq!(finished[1].to_json()["ok"], false);
     }
 
+    // ── CMD-129B: todo_scrubbed telemetry ─────────────────────────────────
+
+    /// 一次折叠恰好发一条 `todo_scrubbed`，字段齐全且聚合进 `SessionMetrics`。
+    #[test]
+    fn todo_scrub_is_aggregated_and_traced() {
+        let mut harness = SessionHarness::new("sess-todo-scrub");
+        harness.begin_turn();
+        harness.record_todo_scrub("改标题", 2, 17_000, 640);
+        harness.record_todo_scrub("加测试", 1, 5_000, 320);
+
+        let metrics = harness.metrics();
+        assert_eq!(metrics.todo_scrubs, 2);
+        assert_eq!(metrics.todo_scrub_chars_saved, 21_040);
+        assert_eq!(metrics.to_json()["todo_scrubs"], 2);
+        assert_eq!(metrics.to_json()["todo_scrub_chars_saved"], 21_040);
+
+        let scrubbed: Vec<&SessionEvent> = harness
+            .log
+            .events()
+            .iter()
+            .filter(|event| matches!(event, SessionEvent::TodoScrubbed { .. }))
+            .collect();
+        assert_eq!(scrubbed.len(), 2, "每次折叠恰好一条事件");
+        assert_eq!(scrubbed[0].kind(), "todo_scrubbed");
+        let json = scrubbed[0].to_json();
+        assert_eq!(json["completed_todo"], "改标题");
+        assert_eq!(json["folded_tool_results"], 2);
+        assert_eq!(json["chars_before"], 17_000);
+        assert_eq!(json["chars_after"], 640);
+        assert!(json["ts_ms"].as_u64().is_some(), "事件必须带时间戳");
+    }
+
+    /// 折叠开关同样受 `LUNAC_HARNESS_HEURISTICS=0` 一条命令关掉。
+    #[test]
+    fn todo_span_folding_detaches_with_heuristics() {
+        assert!(HeuristicsConfig::parse(None).todo_span_folding);
+        assert!(HeuristicsConfig::parse(Some("on")).todo_span_folding);
+        assert!(!HeuristicsConfig::parse(Some("0")).todo_span_folding);
+        assert!(!HeuristicsConfig::parse(Some("off")).todo_span_folding);
+        assert!(
+            !HeuristicsConfig::parse(Some("0")).enabled(),
+            "关掉之后整个 heuristics 都不该认为自己是启用的"
+        );
+    }
+
     // ── CMD-086: detachable heuristics ──────────────────────────────────────
 
     #[test]
@@ -2328,6 +2442,7 @@ mod tests {
                 strip_interactive_pagers: true,
                 repeat_read_nudge_threshold: 3,
                 dedup_unchanged_reads: true,
+                todo_span_folding: true,
             },
         );
         harness.begin_turn();
@@ -2353,6 +2468,7 @@ mod tests {
                 strip_interactive_pagers: false,
                 repeat_read_nudge_threshold: 0,
                 dedup_unchanged_reads: false,
+                todo_span_folding: false,
             },
         );
         detached.begin_turn();
@@ -2398,6 +2514,7 @@ mod tests {
                 strip_interactive_pagers: true,
                 repeat_read_nudge_threshold: 3,
                 dedup_unchanged_reads: dedup,
+                todo_span_folding: true,
             },
         )
     }

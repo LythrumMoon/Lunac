@@ -792,6 +792,77 @@ fn elidable_tool(name: Option<&str>) -> bool {
     name.map(|n| ELIDABLE_TOOLS.contains(&n)).unwrap_or(false)
 }
 
+// ── Todo 里程碑折叠（CMD-129B）──────────────────────────────────────
+//
+// Empirically observed Gen-5 bottleneck: by step 15-25 the context is filled with
+// 60k-90k chars of intermediate `Read` / `Grep` output that is no longer needed once
+// the Todo item those probes belonged to is finished. Folding them keeps `Edit` /
+// `Write` / `ApplyPatch` receipts and the verification command outputs intact.
+
+/// What one `TodoWrite` payload says about the plan (pure, testable).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct TodoPlanState {
+    /// Items in the order the model wrote them (`(content, status)`).
+    items: Vec<(String, String)>,
+}
+
+impl TodoPlanState {
+    /// Parse a `TodoWrite` `input` payload. `None` when it is not a todo list at all.
+    fn parse(input: &Value) -> Option<Self> {
+        let list = input.get("todos")?.as_array()?;
+        Some(Self {
+            items: list
+                .iter()
+                .map(|item| {
+                    (
+                        item.get("content")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string(),
+                        item.get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("pending")
+                            .to_string(),
+                    )
+                })
+                .collect(),
+        })
+    }
+
+    /// Items still to do (`pending` or `in_progress`).
+    fn remaining(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|(_, status)| status != "completed")
+            .count()
+    }
+}
+
+/// The item that just moved `in_progress` -> `completed`, with remaining work behind it.
+///
+/// Returns the completed item's content. `None` when nothing completed, when the plan is
+/// finished (folding the last span buys nothing — the turn is about to end), or when the
+/// payload is unchanged. Deterministic: same two payloads always give the same answer.
+fn completed_todo_transition(prev: &TodoPlanState, next: &TodoPlanState) -> Option<String> {
+    if next.remaining() == 0 {
+        return None;
+    }
+    for (content, status) in &next.items {
+        if status != "completed" {
+            continue;
+        }
+        let was_running = prev
+            .items
+            .iter()
+            .any(|(c, s)| c == content && s == "in_progress");
+        if was_running {
+            return Some(content.clone());
+        }
+    }
+    None
+}
+
 // ── 子代理（A1：`Agent` 工具）────────────────────────────────────
 //
 // 模型调 `Agent` ⇒ 新开一个**空白消息数组**跑独立的工具循环，**只把最终文本**
@@ -10933,6 +11004,11 @@ fn run_query(
     let mut stuck_window: std::collections::VecDeque<(String, String)> =
         std::collections::VecDeque::new();
     let mut stuck_hint_sent = false;
+    // ── Todo 里程碑折叠（CMD-129B）────────────────────────────────────
+    // `todo_plan` = 最近一次 `TodoWrite` 的清单；`todo_span_start` = 当前待办开始时的
+    // history 长度（折叠只动这段新增消息，冻结前缀在它之前，`prefix_drifts` 恒为 0）。
+    let mut todo_plan: Option<TodoPlanState> = None;
+    let mut todo_span_start = history.len();
     // ── 只读探索漂移（2026-12-01）────────────────────────────────
     // 连续「没有调用 Write/Edit/NotebookEdit/ApplyPatch」的工具轮数；第 6 轮提示一次，
     // **不按轮数硬停**（大型项目几十轮只读是正常的）。见 `NO_EDIT_HINT_ROUNDS`。
@@ -13089,6 +13165,51 @@ fn run_query(
         emit(tool_event);
         history.push(tool_msg);
 
+        // ── Todo 里程碑折叠（CMD-129B）────────────────────────────────
+        // 位置：`history.push` 之后 ⇒ 这批结果已落座、**还没发出去过**，改它不废任何
+        // 缓存；`todo_span_start` 之前是更早的待办段与冻结前缀，一律不动。
+        // 判据：`in_progress -> completed` 且后面还有活，且本段累计可折叠字符过阈值。
+        if harness.heuristics.todo_span_folding {
+            if let Some((_, _, input)) = calls
+                .iter()
+                .find(|(_, n, _)| *n == "TodoWrite")
+            {
+                if let Some(next) = TodoPlanState::parse(input) {
+                    let completed = todo_plan
+                        .as_ref()
+                        .and_then(|prev| completed_todo_transition(prev, &next));
+                    if let Some(completed) = completed {
+                        let pending_chars =
+                            foldable_chars_since(history, todo_span_start);
+                        if pending_chars >= TODO_FOLD_MIN_CHARS {
+                            let span_end = history.len();
+                            let outcome = fold_completed_todo_span(
+                                history,
+                                todo_span_start,
+                                span_end,
+                                &completed,
+                            );
+                            if outcome.is_effective() {
+                                harness.record_todo_scrub(
+                                    &completed,
+                                    outcome.folded_tool_results,
+                                    outcome.chars_before,
+                                    outcome.chars_after,
+                                );
+                                log::info(format!(
+                                    "待办里程碑折叠：`{completed}` 收口，折叠 {} 条只读结果，省 {} 字符",
+                                    outcome.folded_tool_results,
+                                    outcome.chars_saved()
+                                ));
+                            }
+                            todo_span_start = history.len();
+                        }
+                    }
+                    todo_plan = Some(next);
+                }
+            }
+        }
+
         // ── 卡住检测 · 第 2 步：提示（2026-10-01）──────────────────
         // 落点：**刚 push、还没发出去过**的那条 `tool_result` —— 它不在任何已缓存
         // 前缀里，改它一个字都不废（见 `TOOL_BUDGET_HINT` 上方那条「零代价落点」）。
@@ -14616,6 +14737,56 @@ mod tests {
         assert_eq!(prefix_stability_break(0, 20), Some(0));
         // 空历史不产生除零 panic
         assert_eq!(prefix_stability_break(0, 0), None);
+    }
+
+    /// 子代理与复盘的账本**互不串账**（2026-10-27，§待办 3-16 P2-8）。
+    ///
+    /// CMD-129B：Todo 里程碑折叠的迁移判定（纯函数，钉住四条纪律）。
+    #[test]
+    fn todo_transition_requires_a_finished_item_and_remaining_work() {
+        let plan = |items: &[(&str, &str)]| TodoPlanState {
+            items: items
+                .iter()
+                .map(|(c, s)| (c.to_string(), s.to_string()))
+                .collect(),
+        };
+        let prev = plan(&[("改标题", "in_progress"), ("加测试", "pending")]);
+
+        // in_progress -> completed，后面还有待办 ⇒ 可以收口折叠。
+        let next = plan(&[("改标题", "completed"), ("加测试", "pending")]);
+        assert_eq!(
+            completed_todo_transition(&prev, &next),
+            Some("改标题".to_string())
+        );
+
+        // 全完成 ⇒ 回合马上结束，折叠没有意义。
+        let all_done = plan(&[("改标题", "completed"), ("加测试", "completed")]);
+        assert_eq!(completed_todo_transition(&prev, &all_done), None);
+
+        // 载荷没变（模型原地重写同一份清单）⇒ 不触发。
+        assert_eq!(completed_todo_transition(&prev, &prev), None);
+
+        // 直接 pending -> completed（跳过了 in_progress）不算一次迁移，按保守不折。
+        let jumped = plan(&[("改标题", "completed"), ("加测试", "pending")]);
+        let from_pending = plan(&[("改标题", "pending"), ("加测试", "pending")]);
+        assert_eq!(completed_todo_transition(&from_pending, &jumped), None);
+    }
+
+    /// 空的 / 非法的 `TodoWrite` 载荷一律解析成 `None`，绝不让折叠逻辑自己造清单。
+    #[test]
+    fn todo_plan_parsing_rejects_non_lists() {
+        assert_eq!(TodoPlanState::parse(&json!({})), None);
+        assert_eq!(TodoPlanState::parse(&json!({"todos": "nope"})), None);
+        assert_eq!(TodoPlanState::parse(&json!({"todos": []})).unwrap().remaining(), 0);
+
+        let parsed = TodoPlanState::parse(&json!({"todos": [
+            {"content": "  改标题  ", "status": "in_progress"},
+            {"content": "加测试"},
+        ]}))
+        .expect("合法清单");
+        assert_eq!(parsed.items[0], ("改标题".to_string(), "in_progress".to_string()));
+        assert_eq!(parsed.items[1].1, "pending", "缺 status 按 pending");
+        assert_eq!(parsed.remaining(), 2);
     }
 
     /// 子代理与复盘的账本**互不串账**（2026-10-27，§待办 3-16 P2-8）。

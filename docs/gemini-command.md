@@ -274,7 +274,7 @@
 
 ---
 
-#### [ ] `CMD-129B` — Per-Todo Context Scrubbing / Folding in `core-agent` (Root Fix for Late-Turn Degradation)
+#### [x] `CMD-129B` — Per-Todo Context Scrubbing / Folding in `core-agent` (Root Fix for Late-Turn Degradation)
 - **Target Files**:
   - `core-agent/src/compaction.rs`
   - `core-agent/src/main.rs`
