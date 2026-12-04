@@ -162,6 +162,11 @@ pub const HEURISTICS_ENV: &str = "LUNAC_HARNESS_HEURISTICS";
 pub const REPEAT_READ_NUDGE: &str =
     "[harness] 该文件本轮已重复读取多次，请直接复用上下文并用 ApplyPatch 合批修改。";
 
+/// CMD-129C: how many times one file must be read in a session before the slow loop
+/// builds a structural index card for it. Mirrors `mind_graph::FILE_CARD_REPEAT_READS`
+/// (kept as a literal here: `core-agent` does not depend on the `lunac_core` crate).
+pub const FILE_CARD_REPEAT_READS: usize = 6;
+
 /// Toggleable harness heuristics. Defaults: pagers stripped, nudges after 3 reads,
 /// unchanged `Read` results deduplicated.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +179,9 @@ pub struct HeuristicsConfig {
     /// CMD-129B: fold bulky read-only tool output of a finished `TodoWrite` item into a
     /// deterministic milestone stub (`>= TODO_FOLD_MIN_CHARS` accumulated first).
     pub todo_span_folding: bool,
+    /// CMD-129C: let the slow loop request a structural index card for files that are
+    /// large or read `>= FILE_CARD_REPEAT_READS` times in a session.
+    pub structure_cards: bool,
 }
 
 impl Default for HeuristicsConfig {
@@ -183,6 +191,7 @@ impl Default for HeuristicsConfig {
             repeat_read_nudge_threshold: 3,
             dedup_unchanged_reads: true,
             todo_span_folding: true,
+            structure_cards: true,
         }
     }
 }
@@ -202,6 +211,7 @@ impl HeuristicsConfig {
                 repeat_read_nudge_threshold: 0,
                 dedup_unchanged_reads: false,
                 todo_span_folding: false,
+                structure_cards: false,
             },
             _ => Self::default(),
         }
@@ -213,6 +223,7 @@ impl HeuristicsConfig {
             || self.repeat_read_nudge_threshold > 0
             || self.dedup_unchanged_reads
             || self.todo_span_folding
+            || self.structure_cards
     }
 }
 
@@ -1576,6 +1587,21 @@ impl SessionHarness {
         });
     }
 
+    /// CMD-129C: this file has now been read `>= FILE_CARD_REPEAT_READS` times.
+    ///
+    /// The slow loop uses exactly this signal (plus "the file is large") to decide that a
+    /// structural index card is worth building — small files that are read once or twice
+    /// never pollute `mind_graph`. Call **after** [`Self::record_tool_call`].
+    pub fn needs_structure_card(&self, target_key: &str) -> bool {
+        if !self.heuristics.structure_cards {
+            return false;
+        }
+        self.tracker
+            .read_keys
+            .get(target_key)
+            .is_some_and(|seen| *seen as usize >= FILE_CARD_REPEAT_READS)
+    }
+
     /// CMD-086: one-line hint when the same target was read `>= threshold` times this
     /// turn. `None` when the heuristics are detached (`LUNAC_HARNESS_HEURISTICS=0`).
     ///
@@ -2390,6 +2416,50 @@ mod tests {
         );
     }
 
+    // ── CMD-129C: structure-card trigger ──────────────────────────────────
+
+    /// 同一文件被读满 `FILE_CARD_REPEAT_READS` 次才值得建结构卡；关掉开关即静默。
+    #[test]
+    fn structure_card_trigger_needs_repeat_reads_and_respects_the_switch() {
+        let mut harness = SessionHarness::new("sess-fmap");
+        harness.begin_turn();
+        let key = "Read:src/big.rs";
+        for _ in 0..FILE_CARD_REPEAT_READS - 1 {
+            harness.record_tool_call("Read", key, true, 1);
+        }
+        assert!(!harness.needs_structure_card(key), "还没读满门槛");
+        harness.record_tool_call("Read", key, true, 1);
+        assert!(harness.needs_structure_card(key), "读满门槛就该建卡");
+        assert!(
+            !harness.needs_structure_card("Read:src/other.rs"),
+            "别的文件不算"
+        );
+
+        // 新回合重置 per-turn 计数 ⇒ 不误判。
+        harness.end_turn("success");
+        harness.begin_turn();
+        assert!(!harness.needs_structure_card(key));
+
+        // 开关关掉 ⇒ 永不动慢循环。
+        let mut detached = SessionHarness::with_heuristics(
+            "sess-fmap-off",
+            HeuristicsConfig::parse(Some("0")),
+        );
+        detached.begin_turn();
+        for _ in 0..(FILE_CARD_REPEAT_READS + 2) {
+            detached.record_tool_call("Read", key, true, 1);
+        }
+        assert!(!detached.needs_structure_card(key));
+    }
+
+    /// 结构卡开关同样跟着 `LUNAC_HARNESS_HEURISTICS=0` 一起关。
+    #[test]
+    fn structure_card_switch_is_part_of_the_heuristics_bundle() {
+        assert!(HeuristicsConfig::parse(None).structure_cards);
+        assert!(HeuristicsConfig::parse(Some("on")).structure_cards);
+        assert!(!HeuristicsConfig::parse(Some("0")).structure_cards);
+    }
+
     // ── CMD-086: detachable heuristics ──────────────────────────────────────
 
     #[test]
@@ -2443,6 +2513,7 @@ mod tests {
                 repeat_read_nudge_threshold: 3,
                 dedup_unchanged_reads: true,
                 todo_span_folding: true,
+                structure_cards: true,
             },
         );
         harness.begin_turn();
@@ -2469,6 +2540,7 @@ mod tests {
                 repeat_read_nudge_threshold: 0,
                 dedup_unchanged_reads: false,
                 todo_span_folding: false,
+                structure_cards: false,
             },
         );
         detached.begin_turn();
@@ -2515,6 +2587,7 @@ mod tests {
                 repeat_read_nudge_threshold: 3,
                 dedup_unchanged_reads: dedup,
                 todo_span_folding: true,
+                structure_cards: true,
             },
         )
     }

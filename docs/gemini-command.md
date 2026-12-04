@@ -289,7 +289,7 @@
 
 ---
 
-#### [ ] `CMD-129C` — Big-File Structure Index Cards in `mind_graph` (Root Fix for Step Inflation)
+#### [x] `CMD-129C` — Big-File Structure Index Cards in `mind_graph` (Root Fix for Step Inflation)
 - **Target Files**:
   - `app-flutter/rust/src/mind_graph.rs`
   - `core-agent/src/harness.rs` (or `core-agent/src/tools.rs` read-telemetry hook)
