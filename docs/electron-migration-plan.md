@@ -352,8 +352,9 @@ D:\cc\lunac-master\
     - References updated: `lunac-daemon/Cargo.toml`, `electron-builder.yml` (pet host + WebView2Loader), `src/main/{paths,petWindow}.ts`, `tests/{paths,petWindow,terminalEcho}.test.ts`, `scripts/build-release-v3.{ps1,sh}`; `README.md` and `docs/todo-next-gen.md` describe the v3 layout and Stage 7 cutover.
     - `cargo test --manifest-path lunac-daemon/Cargo.toml`: 39 unit + 4 integration tests pass (including EM-23 slots/trace); `npm run typecheck` exit 0; Vitest 40 files / 256 tests.
     - `scripts/verify-v3.ps1 -Full`: 14 checks passed, rebuilt NSIS + portable from the new crate path, packaged smoke `SMOKE_OK 200`, `config/ai.json` / `state/mind.db` / `state/chat.db` unchanged.
-    - Clean clone: `verify-v3.ps1 -Quick` green, Rust path metadata resolves, and v3 code/scripts contain zero references to `archive/app-flutter/`.
-    - Tag `v2.0.0` created on the cutover commit.
+    - Clean clone of tag `v2.0.0`: `npm ci` (Electron mirror) + `cargo build --release` for `agent.exe`, then `scripts/verify-v3.ps1 -Full` green - 14/14 checks, Vitest 40 files / 256 tests, daemon 39 unit + 4 integration tests, NSIS `102.9 MB` + portable `102.7 MB`, packaged `SMOKE_OK 200`, and `archive/app-flutter` references = 0 in runtime code/scripts.
+    - Follow-up `7b38394`: clean clone exposed `WebView2Loader.dll` being read from the wrong target; it is now taken from `lunac-daemon/target/release` (the real dependency target), and `v2.0.0` was moved to that fixed commit.
+    - Tag `v2.0.0` points at the fixed cutover commit (annotated).
   - **Verify**: Clean clone build & full `verify-v3` green with zero references to `archive/app-flutter/`.
 
 ---
@@ -368,3 +369,17 @@ D:\cc\lunac-master\
    - Never break `app-flutter/` compilation while both coexist (`EM-01..EM-23`).
    - Never kill host `lunac.exe` or ancestor PIDs from any test/build script.
 5. **Self-Updating State Machine**: After every green commit for `EM-xx`, check off `[x]` in Section 4 above and append `(<commit-hash>, verified)` on the item header so any future resumed session immediately knows the exact next `EM-xx`.
+
+---
+
+## 6. Post-Cutover Verification (2026-12-06)
+
+| Gate | Command / Environment | Result |
+| --- | --- | --- |
+| Windows clean clone, tag `v2.0.0` | `git clone --branch v2.0.0`; `npm ci` (Electron mirror); `cargo build --release` (core-agent); `scripts/verify-v3.ps1 -Full` | PASS - 14/14 checks, 40 Vitest files / 256 tests, 39 daemon unit + 4 integration tests, NSIS + portable rebuilt, `SMOKE_OK 200`, data files unchanged |
+| Linux native AppImage/deb | WSL distribution or Linux container | BLOCKED - `wsl -l -q` is empty and neither `docker` nor `podman` exists on this machine |
+| Linux layout via Windows electron-builder | `electron-builder --linux --dir --x64` | BLOCKED - Linux build needs Linux `agent` / `lunac-daemon` binaries and a Linux Electron dist; the current Windows `electronDist` cannot be renamed to the Linux entry point |
+
+Linux remains the only environment-gated release item. `scripts/build-release-v3.sh` static gates
+(AppImage + deb, x64/arm64, no host-killing) remain green; a native Linux runner is required to
+produce and smoke-test the AppImage/deb artifacts.
