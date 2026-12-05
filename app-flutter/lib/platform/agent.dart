@@ -62,11 +62,66 @@ FreeFn? _free;
 typedef PollFn = Pointer<Utf8> Function();
 typedef FreeFn = void Function(Pointer<Utf8>);
 
+/// 当前绑定的会话槽位名（`main` = 主会话；`chat<N>` = 并行会话）。
+///
+/// 面板切到哪条会话，这个值就换成那条会话的槽位 —— 于是所有老调用点（
+/// `startAgent` / `sendAgentLine` / `agentEvents` …）自动跟着换进程，不用逐处改。
+String _activeChatSlot = 'main';
+
+/// 当前会话槽位名（诊断用）。
+String get activeChatSlot => _activeChatSlot;
+
+/// 并行会话通道表（`chat<N>` → 通道）。`main` 不在表里，走老路径。
+final Map<String, AgentChannel> _chatChannels = <String, AgentChannel>{};
+
+/// 取（必要时创建）某个槽位的通道。
+AgentChannel chatChannelFor(String slot) =>
+    _chatChannels.putIfAbsent(slot, () => AgentChannel(slot));
+
+/// 把全局通道切到某个槽位。
+///
+/// 为什么是「切」而不是「加」：面板只有一个可见对话，同一时刻只会消费一条会话的
+/// 事件流；切走的那条会话**进程仍在跑**，事件由它自己的 [AgentChannel] 收进缓冲，
+/// 切回来再灌进流里 —— 既不丢输出，也不会串到当前会话（上下文不污染）。
+void bindChatSlot(String slot) {
+  final next = slot.trim().isEmpty ? 'main' : slot.trim();
+  if (next == _activeChatSlot) {
+    final current = _chatChannels[next];
+    if (current == null || current.active) {
+      return;
+    }
+  }
+  _chatChannels[_activeChatSlot]?.deactivate();
+  _activeChatSlot = next;
+  if (next != 'main') {
+    chatChannelFor(next).activate();
+  }
+}
+
+/// 释放某个并行槽位（会话删除 / 会话结束且不再需要隔离时）。
+void releaseChatSlot(String slot) {
+  final channel = _chatChannels.remove(slot);
+  if (channel == null) {
+    return;
+  }
+  channel.stop();
+  channel.dispose();
+  if (_activeChatSlot == slot) {
+    _activeChatSlot = 'main';
+  }
+}
+
 /// 一条 stream-json 事件（stdout 的一行 JSON）。
-Stream<Map<String, dynamic>> get agentEvents => _events.stream;
+Stream<Map<String, dynamic>> get agentEvents =>
+    _activeChatSlot == 'main'
+        ? _events.stream
+        : chatChannelFor(_activeChatSlot).events;
 
 /// 启动常驻 agent（幂等）。返回 null = 已启动；否则是可读的失败原因。
 String? startAgent() {
+  if (_activeChatSlot != 'main') {
+    return chatChannelFor(_activeChatSlot).start();
+  }
   final opened = openLunacNative();
   final library = opened.library;
   if (library == null) {
@@ -94,6 +149,10 @@ String? startAgent() {
 
 /// 停掉 agent（退出应用时调用；只关对话面板不调，保持常驻与 v1 一致）。
 void stopAgent() {
+  if (_activeChatSlot != 'main') {
+    chatChannelFor(_activeChatSlot).stop();
+    return;
+  }
   final library = openLunacNative().library;
   if (library == null) {
     return;
@@ -107,6 +166,9 @@ void stopAgent() {
 
 /// agent 是否在运行。
 bool get agentRunning {
+  if (_activeChatSlot != 'main') {
+    return chatChannelFor(_activeChatSlot).running;
+  }
   final library = openLunacNative().library;
   if (library == null) {
     return false;
@@ -123,6 +185,9 @@ bool get agentRunning {
 
 /// 往 agent 的 stdin 写一行 JSON（Rust 补换行）。
 bool sendAgentLine(String line) {
+  if (_activeChatSlot != 'main') {
+    return chatChannelFor(_activeChatSlot).sendLine(line);
+  }
   final library = openLunacNative().library;
   if (library == null) {
     return false;
@@ -1252,6 +1317,13 @@ class AgentSlotClient {
 ///
 /// 三槽各有一条子进程：漏掉任何一个都会在退出后留下孤儿 agent.exe。
 void stopAllAgents() {
+  // 并行会话通道先各自收掉（它们的进程同样属于本应用）。
+  for (final channel in _chatChannels.values.toList()) {
+    channel.stop();
+    channel.dispose();
+  }
+  _chatChannels.clear();
+  _activeChatSlot = 'main';
   final library = openLunacNative().library;
   if (library == null) {
     return;
@@ -1269,5 +1341,141 @@ void _freeQuietly(DynamicLibrary library, Pointer<Utf8> pointer) {
     library.lookupFunction<_FreeC, _FreeDart>('lunac_free_string')(pointer);
   } catch (_) {
     // 符号缺失时忽略。
+  }
+}
+
+/// 一条**并行会话**的独立 agent 通道（多会话物理隔离，2026-12-05）。
+///
+/// 与 [AgentSlotClient] 的分工：那个类只负责「绑一个槽位名 + 轮询事件」，从不关心
+/// 用户此刻看的是哪条会话；本类多两件事 ——
+///
+/// 1. **后台缓冲**：用户切走这条会话时，它仍然每 40ms 把 Rust 队列里的行取走，
+///    存进 [_pending]，而不是丢掉。切回来时一次性灌回事件流，输出一条不少。
+/// 2. **激活 / 停用**：只有 _active 的通道会把事件推进流（当前可见的那条会话）；
+///    其余通道只往 [_pending] 里攒。
+///
+/// 为什么必须分开攒：两个会话共用一个全局事件流时，A 的增量会被 B 读走 ——
+/// 这正是用户说的「上下文污染」与「更改文件交叉」。物理隔离要求每条会话有自己的
+/// 进程（Rust `chat<N>` 槽位）、自己的事件缓冲。
+class AgentChannel {
+  AgentChannel(this.slot) : _client = AgentSlotClient(slot);
+
+  /// 槽位名（`chat1` / `chat2` / …）。
+  final String slot;
+  final AgentSlotClient _client;
+  final StreamController<Map<String, dynamic>> _events =
+      StreamController<Map<String, dynamic>>.broadcast();
+
+  /// 未激活期间攒下的事件（切回来时按原序灌进流）。
+  final List<Map<String, dynamic>> _pending = <Map<String, dynamic>>[];
+  bool _active = false;
+  bool _draining = false;
+  Timer? _pumpTimer;
+
+  /// 这条通道是否正被面板消费。
+  bool get active => _active;
+
+  /// 缓冲里还有多少条没交给界面（诊断用）。
+  int get pendingCount => _pending.length;
+
+  /// 测试钩子：把一条事件交给本通道（走与真实路径相同的投递逻辑）。
+  ///
+  /// 为什么需要它：真实路径要拉起 `agent.exe` 再等它吐 `stream-json`，单测里做不到；
+  /// 而「缓冲 / 激活 / 不串台」这套契约只取决于 [_deliver]，不取决于事件来源。
+  void debugDeliver(Map<String, dynamic> event) => _deliver(event);
+
+  Stream<Map<String, dynamic>> get events => _events.stream;
+
+  /// 启动本会话的 agent（幂等）。返回 null = 已启动。
+  String? start() {
+    final reason = _client.start();
+    if (reason != null) {
+      return reason;
+    }
+    _startPump();
+    return null;
+  }
+
+  void stop() {
+    _pumpTimer?.cancel();
+    _pumpTimer = null;
+    _client.stop();
+  }
+
+  bool get running => _client.running;
+
+  bool sendLine(String line) => _client.sendLine(line);
+
+  /// 开始被面板消费：把攒下的事件按序灌进流，之后实时转发。
+  void activate() {
+    if (_active) {
+      return;
+    }
+    _active = true;
+    _startPump();
+    _flushPending();
+  }
+
+  /// 切走：停止推流，但**不停止轮询** —— 后台仍要把 Rust 队列里的行取走，
+  /// 否则那条会话的输出会堆在队列里（队列有上限，堆满就丢）。
+  void deactivate() {
+    _active = false;
+  }
+
+  void dispose() {
+    _pumpTimer?.cancel();
+    _pumpTimer = null;
+    _client.dispose();
+    if (!_events.isClosed) {
+      unawaited(_events.close());
+    }
+  }
+
+  /// 挂上后台泵：每个 40ms 把本槽位队列里的行收进 [_pending]（激活时直接推流）。
+  ///
+  /// 为什么不用 `AgentSlotClient.events`：那是一条**广播**流，谁监听谁收到，
+  /// 多条会话共用一个 client 时必然串台；而且没人监听时事件会被直接丢掉。
+  /// 这里改成「自己起定时器 + 逐条交给本通道」，每条会话的事件只进自己的缓冲。
+  void _startPump() {
+    _pumpTimer ??= Timer.periodic(_pollInterval, (_) => _pumpOnce());
+  }
+
+  void _pumpOnce() {
+    // 一轮拉取不允许重入：回调里再触发会把事件顺序打乱。
+    if (_draining) {
+      return;
+    }
+    _draining = true;
+    try {
+      _client.drain(_deliver);
+    } finally {
+      _draining = false;
+    }
+  }
+
+  void _deliver(Map<String, dynamic> event) {
+    if (_active) {
+      if (!_events.isClosed) {
+        _events.add(event);
+      }
+      return;
+    }
+    // 缓冲上限：切走的会话不该无限吃内存。超限丢**最旧**的（用户回来时看到的是
+    // 最近的进展，而不是一小时前的一段增量）。
+    if (_pending.length >= 4000) {
+      _pending.removeAt(0);
+    }
+    _pending.add(event);
+  }
+
+  void _flushPending() {
+    if (_pending.isEmpty || _events.isClosed) {
+      return;
+    }
+    final drained = List<Map<String, dynamic>>.of(_pending);
+    _pending.clear();
+    for (final event in drained) {
+      _events.add(event);
+    }
   }
 }

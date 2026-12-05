@@ -195,7 +195,7 @@ class ChatPanel extends StatefulWidget {
 
 class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
   /// 会话级单例：关面板再打开时对话还在（agent 也常驻）。
-  ChatModel get _model => chatSession;
+  ChatModel get _model => _activeModel;
   late final TextEditingController _input = AttachmentTextEditingController(
     text: widget.initialQuery,
   );
@@ -224,6 +224,31 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
   /// 并行会话的内存快照：切走时把正文 / 草稿 / 附件留在内存，切回来不必读盘。
   final Map<String, _SessionSnapshot> _parallelSessions =
       <String, _SessionSnapshot>{};
+
+  /// 多会话物理隔离（2026-12-05）：每条会话持有**自己的** [ChatModel]。
+  ///
+  /// 为什么必须按会话分模型：单例模型下，切走的会话收到的增量会被折进当前会话
+  /// 的正文 —— 那正是用户说的「上下文污染」与「更改文件交叉」。分模型之后，
+  /// 每条会话的正文 / 待办 / 改动文件各自独立，互不可见。
+  final Map<String, ChatModel> _models = <String, ChatModel>{};
+
+  /// 会话 id → 它独占的 agent 槽位（`chat<N>`）。
+  ///
+  /// 只有「需要同时跑」的会话才登记在这里；没有登记的会话共用 `main` 槽
+  /// （它们不并发，共用一条进程不产生污染，也省一条常驻子进程）。
+  final Map<String, String> _slotBySessionId = <String, String>{};
+
+  /// 已经在用的并行槽位（`chat1` / `chat2` …），删会话时回收。
+  final Set<String> _usedChatSlots = <String>{};
+
+  /// 下一个并行槽位编号（只增不减：复用旧名字会让旧进程的事件串进新会话）。
+  int _nextChatSlotNumber = 1;
+
+  /// 当前生效的模型（`_model` getter 返回它）。
+  ChatModel _activeModel = chatSession;
+
+  /// 当前生效的 agent 槽位（`main` 或 `chat<N>`）。
+  String _activeSlot = 'main';
 
   /// `dispose()` 期间禁止 setState（落盘后刷新元数据会走到这里）。
   bool _disposing = false;
@@ -739,6 +764,20 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
     // CMD-128：编排的倒计时也要停，否则它会对着已销毁的 State 继续下发。
     _orchestrator.removeListener(_onOrchestratorChanged);
     _orchestrator.dispose();
+    // 多会话物理隔离（2026-12-05）：并行会话的模型与通道也要在这里放掉 ——
+    // 面板都销毁了，没人会再来消费它们的事件；留着只会让每条会话各挂一条
+    // 40ms 定时器对着已销毁的 State 跑。语义上等价于 `stopAllAgents()` 的一部分，
+    // 但槽位名是我们自己分配的，只有这里知道该释放哪几条。
+    for (final entry in _models.entries) {
+      // 每条并行会话都按「它自己那一刻是否在跑」落一份快照，关窗后可续跑。
+      _persistModel(entry.value, markResumable: entry.value.busy);
+    }
+    for (final slot in _usedChatSlots) {
+      releaseChatSlot(slot);
+    }
+    _usedChatSlots.clear();
+    _models.clear();
+    _slotBySessionId.clear();
     super.dispose();
   }
 
@@ -3556,6 +3595,28 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
     setState(() => _historyMeta = next);
   }
 
+  /// 按**指定模型**落一份盘（并行会话用；`_persist` 只落当前模型）。
+  ///
+  /// 为什么要这个重载：切走的会话模型不在 `_model` 上，关窗时却必须一并落盘 ——
+  /// 否则那条会话在后台跑完的内容会随进程消失（用户切回来看到的还是旧快照）。
+  void _persistModel(
+    ChatModel model, {
+    bool markResumable = false,
+    bool notify = true,
+  }) {
+    final snapshot = model.historyJson(
+      workspace: _activeWorkspace,
+      markResumable: markResumable,
+    );
+    if (snapshot == null) {
+      return;
+    }
+    final saved = saveChatHistory(snapshot);
+    if (saved && notify) {
+      _reloadSessionMeta();
+    }
+  }
+
   /// 正在跑的会话 id：本进程里模型忙 = 当前会话；落盘状态 `running` 也算。
   Set<String> get _runningSessionIds {
     final ids = <String>{};
@@ -3703,13 +3764,17 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
     if (id.isEmpty || id == _model.sessionId) {
       return;
     }
-    if (_model.busy) {
-      _showTransient('回合进行中，先停止再切换会话');
-      return;
-    }
+    // 用户 2026-12-05 口径：当前会话在跑也可以切走 —— 它留在自己的槽位里继续跑，
+    // 切回来时把它「后台攒下的事件」一次性灌回界面（见 `AgentChannel._pending`）。
+    final wasBusy = _model.busy;
     // 先落盘当前会话，再拍内存快照（快照只服务本次进程的快速切换）。
     _persist(notify: false);
     _captureParallelSession();
+    if (wasBusy) {
+      _detachBusySessionForParallelRun();
+    }
+    // 目标会话如果本身就有一条独占槽位（之前被切走过且还在跑），回到它那条。
+    _rebindSlotForSession(id);
     final cached = _parallelSessions[id];
     if (cached != null) {
       _applySessionSnapshot(cached);
@@ -3722,6 +3787,27 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
       _restoreSession(session);
     }
     _reloadSessionMeta();
+  }
+
+  /// 把面板重新绑到某条会话的模型与槽位（它若已有独占槽位就回到那条）。
+  void _rebindSlotForSession(String id) {
+    final model = _models[id];
+    if (model != null) {
+      _activeModel = model;
+    } else if (_activeModel.sessionId == id) {
+      // 已经是当前模型（不动）。
+    } else {
+      // 还没为这条会话建过模型：给它一份干净的，历史由 `_restoreSession` 灌入。
+      _activeModel = ChatModel();
+    }
+    final slot = _slotBySessionId[id] ?? 'main';
+    _activeSlot = slot;
+    bindChatSlot(slot);
+    // 切回一条**还在跑**的并行会话：它后台攒下的事件由 `bindChatSlot` 灌回流里，
+    // 这里把进程状态也对齐一次（进程可能已经在后台退出了）。
+    if (slot != 'main' && !agentRunning) {
+      _start();
+    }
   }
 
   /// 把内存快照灌回模型（连同草稿与附件）。
@@ -3740,14 +3826,70 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
 
   /// 新对话（左侧栏 / 会话树的「+ 新对话」）：保留当前会话后清空模型。
   void _newSession() {
-    if (_model.busy) {
-      _showTransient('回合进行中，先停止再新建对话');
-      return;
-    }
+    // 用户 2026-12-05 口径：回合进行中**也**允许新建对话 —— 旧会话留在它自己的
+    // agent 进程里继续跑，新会话换一条独立槽位，两边上下文与改动文件互不可见。
+    final wasBusy = _model.busy;
     _persist(notify: false);
     _captureParallelSession();
+    if (wasBusy) {
+      _detachBusySessionForParallelRun();
+    }
+    _bindSlotForNewSession();
     _restart();
     _reloadSessionMeta();
+  }
+
+  /// 让「正在跑的那条会话」继续在自己独占的槽位里跑，面板不再消费它的事件。
+  ///
+  /// 只做三件事：把正在跑的进程**按它原来的槽位名**登记给这条会话、把它的模型
+  /// 存进 `_models`、把面板的当前模型换成一份全新的空模型。
+  ///
+  /// 为什么不是「先 stopAgent 再新开」：那会把正在跑的回合连根杀掉（用户要的正是
+  /// 让它跑完）。所以这里换的是**面板消费哪条通道**，不是进程的生死。
+  ///
+  /// 为什么不给旧会话「改名」到新槽位：Rust 的槽位就是进程的键，改名等于换一个
+  /// 空槽 —— 正在跑的那条进程会立刻变成没人认领的孤儿。旧会话就留在它原来的
+  /// 名字上（通常是 `main`），新会话去占一条新的 `chat<N>`。
+  void _detachBusySessionForParallelRun() {
+    final id = _model.sessionId;
+    if (id == null || id.isEmpty) {
+      return;
+    }
+    // 旧会话留占它**当前**的槽位（进程已经在那儿跑），把模型存档。
+    _slotBySessionId[id] = _activeSlot;
+    _models[id] = _model;
+    // 旧会话的通道继续在后台收事件（`deactivate` 只是不推给界面，轮询不停）。
+    if (_activeSlot != 'main') {
+      chatChannelFor(_activeSlot).deactivate();
+    }
+    _activeModel = ChatModel();
+  }
+
+  /// 给「即将新建的会话」挑一条槽位。
+  ///
+  /// `main` 没被别的会话占着就用 `main`：省一条常驻进程，也让绝大多数用户的
+  /// 行为与改动前完全一致（只有真的并发时才多开一条）。
+  void _bindSlotForNewSession() {
+    final mainTaken = _slotBySessionId.values.any((slot) => slot == 'main');
+    if (!mainTaken) {
+      _activeSlot = 'main';
+      bindChatSlot('main');
+      return;
+    }
+    final slot = _allocateChatSlot();
+    _usedChatSlots.add(slot);
+    _activeSlot = slot;
+    bindChatSlot(slot);
+  }
+
+  /// 分配一条新槽位名（只增不减，避免复用仍被旧进程占着的名字）。
+  String _allocateChatSlot() {
+    while (true) {
+      final slot = 'chat${_nextChatSlotNumber++}';
+      if (!_usedChatSlots.contains(slot)) {
+        return slot;
+      }
+    }
   }
 
   /// 断点续跑：读回会话 + 中断提问，自动发一条干净的继续指令。
@@ -3759,12 +3901,13 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
       if (id == _model.sessionId) {
         return;
       }
-      _showTransient('回合进行中，先停止再切换会话');
-      return;
+      // 用户 2026-12-05 口径：当前会话在跑也允许切走 —— 它留在自己的槽位里继续跑。
+      _detachBusySessionForParallelRun();
     }
     if (id != _model.sessionId) {
       _persist(notify: false);
       _captureParallelSession();
+      _rebindSlotForSession(id);
       final session = loadChatHistorySession(id);
       if (session == null) {
         _showTransient('读取历史会话失败（记录可能已被删除）');

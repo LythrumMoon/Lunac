@@ -243,22 +243,34 @@ impl AgentSlot {
     }
 }
 
-/// 槽位名归一化：只认 `main` / `pet` / `side`，其余一律落到 `main`。
+/// 槽位名归一化：`main` / `pet` / `side` 原样保留，`chat<N>` 也认，其余一律落到 `main`。
 ///
 /// 为什么归一而不拒绝：C ABI 传进来的是 Dart 的 `Utf8`，乱码 / 空串不该变成
 /// 「agent 起不来」；落回 `main` 至少维持旧行为（同一条主对话）。
-pub fn normalize_slot(raw: &str) -> &'static str {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        SLOT_PET => SLOT_PET,
-        SLOT_SIDE => SLOT_SIDE,
-        _ => SLOT_MAIN,
+///
+/// `chat<N>` 是多会话并行用的槽位（2026-12-05）：前一条会话还在跑时新开一条，
+/// 各自一条独立 `agent.exe`，彼此不知情、不抢 stdin、不共享产物目录 —— 物理隔离。
+/// 只认「chat + 纯数字」：乱码不该凭空造出一条没人管的孤儿进程。
+///
+/// 返回 `String` 而不是 `&'static str`：`chat3` 这种按需创建的显示名没法预先
+/// 煮进常量池；`main` / `pet` / `side` 三个固定名仍可直接和 `SLOT_*` 比。
+pub fn normalize_slot(raw: &str) -> String {
+    let name = raw.trim().to_ascii_lowercase();
+    match name.as_str() {
+        SLOT_MAIN => SLOT_MAIN.to_string(),
+        SLOT_PET => SLOT_PET.to_string(),
+        SLOT_SIDE => SLOT_SIDE.to_string(),
+        _ => match name.strip_prefix("chat") {
+            Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => name,
+            _ => SLOT_MAIN.to_string(),
+        },
     }
 }
 
-static SLOTS: OnceLock<Mutex<std::collections::HashMap<&'static str, &'static AgentSlot>>> =
+static SLOTS: OnceLock<Mutex<std::collections::HashMap<String, &'static AgentSlot>>> =
     OnceLock::new();
 
-fn slots() -> &'static Mutex<std::collections::HashMap<&'static str, &'static AgentSlot>> {
+fn slots() -> &'static Mutex<std::collections::HashMap<String, &'static AgentSlot>> {
     SLOTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -266,10 +278,10 @@ fn slots() -> &'static Mutex<std::collections::HashMap<&'static str, &'static Ag
 pub fn slot(raw: &str) -> &'static AgentSlot {
     let name = normalize_slot(raw);
     let mut guard = slots().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(found) = guard.get(name) {
+    if let Some(found) = guard.get(name.as_str()) {
         return found;
     }
-    let created: &'static AgentSlot = Box::leak(Box::new(AgentSlot::new(name)));
+    let created: &'static AgentSlot = Box::leak(Box::new(AgentSlot::new(name.as_str())));
     guard.insert(name, created);
     created
 }
@@ -558,8 +570,11 @@ pub struct LaunchSpec {
     pub config_path: PathBuf,
     pub model: String,
     pub env: Vec<(&'static str, String)>,
-    /// 该 spec 属于哪个槽位（`main` / `pet` / `side`；CMD-046）。
-    pub slot: &'static str,
+    /// 该 spec 属于哪个槽位（`main` / `pet` / `side` / `chat<N>`；CMD-046）。
+    ///
+    /// 从 `&'static str` 改成 `String`：`chat3` 这类多会话槽位名是按需生成的，
+    /// 不可能预先煮进常量池。三个固定名的调用点仍然直接传 `SLOT_*`。
+    pub slot: String,
     /// 该槽位的完整 CLI 参数（`start_slot` 直接照搬，测试据此断言只读闸）。
     pub args: Vec<String>,
     /// stdout 是否并行喂 VSCode SSE 桥（只有 `main` 槽为真）。
@@ -783,7 +798,7 @@ fn base_spec(root: &Path) -> Result<LaunchSpec, String> {
         config_path,
         model: config.model,
         env,
-        slot: SLOT_MAIN,
+        slot: SLOT_MAIN.to_string(),
         args: Vec::new(),
         broadcast_vscode: true,
     })
@@ -837,7 +852,7 @@ fn mcp_server_args() -> Vec<String> {
 /// **没有** `--permission-prompt-tool`（无人给它回审批，卡住就是死等）。
 fn args_for_slot(spec: &LaunchSpec) -> Vec<String> {
     args_for_policy(
-        spec.slot,
+        spec.slot.as_str(),
         &spec.prefs.tool_blacklist,
         &spec.workdir.display().to_string(),
         &mcp_server_args(),
@@ -896,9 +911,9 @@ fn args_for_policy(
 pub fn launch_spec_for_slot(root: &Path, raw_slot: &str) -> Result<LaunchSpec, String> {
     let slot_name = normalize_slot(raw_slot);
     let mut spec = base_spec(root)?;
-    apply_slot_env(&mut spec.env, root, slot_name);
+    apply_slot_env(&mut spec.env, root, slot_name.as_str());
+    spec.broadcast_vscode = slot_name.as_str() == SLOT_MAIN;
     spec.slot = slot_name;
-    spec.broadcast_vscode = slot_name == SLOT_MAIN;
     spec.args = args_for_slot(&spec);
     Ok(spec)
 }
@@ -950,6 +965,32 @@ fn apply_slot_env(env: &mut Vec<(&'static str, String)>, root: &Path, slot: &str
             set_env(env, "LUNAC_SKILL_MEMORY", "off");
             // 远端 MCP 一律不连：桌宠人格用不到，连上反而多一条凭据面。
             drop_env(env, "LUNAC_MCP_FILE");
+        }
+        // 多会话并行槽（`chat<N>`）：能力和 `main` 一样完整，但日志 / 落盘 / 账本 /
+        // worktree 全部搬进自己的 `cache/agent-chat<N>/`。
+        //
+        // 为什么必须单独一条分支：下面是 `side` 的「严格只读」兜底，`chat<N>` 若漏进
+        // `_`，新开的会话会变成一个写不了文件、连不上 MCP 的空壳 —— 而它本该和主会话
+        // 完全等价，只是不与主会话共享任何状态。
+        name if name.starts_with("chat") => {
+            let mcp = root.join("config").join("mcp.json");
+            set_env(env, "LUNAC_MCP_FILE", mcp.display().to_string());
+            let slot_cache = crate::paths::agent_slot_cache_dir(root, slot);
+            set_env(
+                env,
+                "LUNAC_LOG_DIR",
+                crate::paths::agent_slot_logs_dir(root, slot).display().to_string(),
+            );
+            set_env(
+                env,
+                "LUNAC_WORKTREES_DIR",
+                slot_cache.join("worktrees").display().to_string(),
+            );
+            set_env(
+                env,
+                "LUNAC_CHECKPOINT_DIR",
+                slot_cache.join("sessions").display().to_string(),
+            );
         }
         _ => {
             // 侧对话：严格只读。日志 / 落盘 / 账本 / worktree 全搬进 `cache/agent-side`，
@@ -1188,7 +1229,19 @@ pub fn stop_slot(raw_slot: &str) {
 ///
 /// 为什么要这个出口：三个槽各有一个子进程，任何一个漏掉都会在退出后留下
 /// 孤儿 agent.exe（还握着 config 目录）。Dart 侧 `stopAllAgents()` 调它。
+///
+/// 多会话槽（`chat<N>`，2026-12-05）是**按需创建**的，不在那三个常量里 ——
+/// 只遍历固定名就会把每个跑过的并行会话各留一个孤儿进程，所以这里以登记表为准。
 pub fn stop_all_slots() {
+    // 先把名字抄出来再停：`stop_slot` 内部会取同一把锁，持锁遍历会自锁。
+    let names: Vec<String> = {
+        let guard = slots().lock().unwrap_or_else(|e| e.into_inner());
+        guard.keys().cloned().collect()
+    };
+    for name in names {
+        stop_slot(name.as_str());
+    }
+    // 兜底：三个固定槽位即使还没登记也停一次（幂等，没进程就是空操作）。
     for name in [SLOT_MAIN, SLOT_PET, SLOT_SIDE] {
         stop_slot(name);
     }
@@ -1652,7 +1705,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// 槽位名归一化：只认 main / pet / side，其余（含空串 / 乱码）落到 main。
+    /// 槽位名归一化：main / pet / side + `chat<N>`，其余（含空串 / 乱码）落到 main。
     #[test]
     fn slot_names_normalize_to_the_three_known_slots() {
         assert_eq!(normalize_slot("main"), SLOT_MAIN);
@@ -1663,6 +1716,24 @@ mod tests {
         // 同一槽位名拿到的是同一个实例（不是每次新开一套状态）。
         assert!(std::ptr::eq(slot("pet"), slot(" PET ")));
         assert!(!std::ptr::eq(slot("pet"), slot("side")));
+    }
+
+    /// 多会话槽位（2026-12-05）：`chat<N>` 单独成槽，乱写的变体仍落回 main。
+    ///
+    /// 这一条守的是「物理隔离」的地基：如果 `chat1` 和 `chat2` 归一化到同一个
+    /// 槽位，两条会话就会共用一个 `agent.exe` —— 上下文互相污染，正是用户要避免的。
+    #[test]
+    fn chat_slots_are_distinct_and_junk_falls_back_to_main() {
+        assert_eq!(normalize_slot("chat1"), "chat1");
+        assert_eq!(normalize_slot(" CHAT12 "), "chat12");
+        // 两条会话必须落在不同槽位（不同进程）。
+        assert!(!std::ptr::eq(slot("chat1"), slot("chat2")));
+        // `chat` 后面必须是数字：`chat` / `chatx` / `chat1x` 一律落回 main，
+        // 免得乱码凭空造一条没人管的孤儿进程。
+        assert_eq!(normalize_slot("chat"), SLOT_MAIN);
+        assert_eq!(normalize_slot("chatx"), SLOT_MAIN);
+        assert_eq!(normalize_slot("chat1x"), SLOT_MAIN);
+        assert_eq!(normalize_slot("chat 1"), SLOT_MAIN);
     }
 
     fn env_of<'a>(env: &'a [(&'static str, String)], key: &str) -> Option<&'a str> {
@@ -1870,9 +1941,11 @@ mod tests {
             );
         }
         // 归一化后的名字也走同一条清单（C ABI 传进来的可能是大写 / 带空格）。
-        assert!(env_removals_for_slot(normalize_slot(" SIDE ")).contains(&"LUNAC_MCP_FILE"));
-        assert!(env_removals_for_slot(normalize_slot("PET")).contains(&"LUNAC_MCP_FILE"));
-        assert!(env_removals_for_slot(normalize_slot("")).is_empty());
+        assert!(env_removals_for_slot(&normalize_slot(" SIDE ")).contains(&"LUNAC_MCP_FILE"));
+        assert!(env_removals_for_slot(&normalize_slot("PET")).contains(&"LUNAC_MCP_FILE"));
+        assert!(env_removals_for_slot(&normalize_slot("")).is_empty());
+        // 多会话槽位（2026-12-05）：和 main 一样保留 MCP 桥，不是 side 那种全裁。
+        assert!(env_removals_for_slot(&normalize_slot("chat2")).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
