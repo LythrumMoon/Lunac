@@ -31,6 +31,33 @@
 
 ---
 
+## 2A. Telemetry Digest — read this before judging CMD-129 / CMD-130 results
+
+**`docs/telemetry-4day-2026-12-01.md` is the 4-day telemetry roll-up (2026-12-01 .. 2026-12-05)
+for the CMD-129 / CMD-130 plan window. Brain MUST read it before marking any of those commands
+`Done` or setting new thresholds.**
+
+Its most important caveat, repeated here because it invalidates naive readings of "4-day data":
+
+- `harness-trace.jsonl` (`core-agent/src/harness.rs` → `SessionLog`) **was never written during
+  this window**. `SessionLog::from_env()` only opens a file sink when `LUNAC_SESSION_TRACE` is
+  non-empty, and nothing in the repo sets it. So none of the Gen-7 counters
+  (`tool_calls`, `cache_hit_ratio`, `repeat_read_hits`, `todo_scrub_*`, and the newly added
+  `water_hold_*`) exist on disk for these 5 days.
+- Every number in that digest was counted from the plain-text logs under
+  `D:\Lunac\cache\agent-main\logs\` and `D:\Lunac\cache\logs\`, with the counting rules stated
+  in its section 1. Reproduce them before quoting them.
+- To make the next window actually measurable, export
+  `LUNAC_SESSION_TRACE=D:\Lunac\cache\logs\harness-trace.jsonl` before spawning the agent.
+
+Hardest measured finding there (section 3): on 2026-12-05 the CMD-069 cache guard skipped
+summary compaction **39 times across 117 continuous minutes**, water level sitting at
+0.89 -> 0.95 with **zero** compactions. The last 24 of those had 12 droppable messages but only
+5682 rendered chars, i.e. blocked solely by `SUMMARY_MIN_INPUT_CHARS = 8000`
+(`core-agent/src/compaction.rs`). Any threshold decision should be grounded in that number.
+
+---
+
 ## 3. Completed Baseline (2026-11-24)
 
 | ID | Scope | Summary | Status |
