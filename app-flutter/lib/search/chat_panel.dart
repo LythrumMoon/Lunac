@@ -729,6 +729,8 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
     // 流式过程中的节流落盘（见 `_schedulePersist`）。
     _persistTimer?.cancel();
     _persistTimer = null;
+    // CMD-131：还在队列里的快照必须写完再走（推迟写盘不能变成丢数据）。
+    _flushPendingPersists();
     // CMD-098：回合还在跑就被关窗 => 落一份 `resumable` 快照（带 interruptedPrompt），
     // 下次打开时左侧栏能一键「续跑」。这里不再 setState（面板正在销毁）。
     _persist(markResumable: _model.busy, notify: false);
@@ -3635,6 +3637,40 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
     }
   }
 
+  /// 待落盘的**快照**队列（CMD-131）。
+  ///
+  /// 整份历史序列化 + 写盘 + `loadChatHistoryMeta()` 都是同步 FFI。压在「新建对话」
+  /// 的点击栈里，用户就得等全部写完才看得到清空后的界面 —— 会话越长越像死机，这正是
+  /// 「新建对话卡很久」。现在点击栈里只做一次序列化（无磁盘 I/O），写盘和元数据重读
+  /// 推到首帧之后。
+  ///
+  /// 存快照而不是模型引用：`_restart` 会把 `_activeModel` 清空，存引用等于存一份空历史。
+  final List<Map<String, dynamic>> _pendingPersists = <Map<String, dynamic>>[];
+
+  void _queuePersistSnapshot(Map<String, dynamic> snapshot) {
+    _pendingPersists.add(snapshot);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _disposing) {
+        return;
+      }
+      _flushPendingPersists();
+      // 唯一的元数据刷新：`_flushPendingPersists` 内部不 notify，避免每次写盘
+      // 各读一遍全量历史。
+      _reloadSessionMeta();
+    });
+  }
+
+  void _flushPendingPersists() {
+    if (_pendingPersists.isEmpty) {
+      return;
+    }
+    final pending = List<Map<String, dynamic>>.of(_pendingPersists);
+    _pendingPersists.clear();
+    for (final snapshot in pending) {
+      saveChatHistory(snapshot);
+    }
+  }
+
   /// 正在跑的会话 id：本进程里模型忙 = 当前会话；落盘状态 `running` 也算。
   Set<String> get _runningSessionIds {
     final ids = <String>{};
@@ -3847,14 +3883,30 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
     // 用户 2026-12-05 口径：回合进行中**也**允许新建对话 —— 旧会话留在它自己的
     // agent 进程里继续跑，新会话换一条独立槽位，两边上下文与改动文件互不可见。
     final wasBusy = _model.busy;
-    _persist(notify: false);
+    // CMD-131：以前这里是同步 `_persist` + `_captureParallelSession` + `_restart`
+    // （`_restart` 里又一次 `_persist`），三次整份历史序列化 + 三次写盘 + 元数据重读
+    // 全压在点击栈里。会话越长点击越像死机。现在只把**当前模型登记进待落盘队列**，
+    // 写盘推到首帧之后；`_restart` 不再重复落盘（它落的是即将被清空的旧内容）。
+    final snapshot = _model.historyJson(
+      workspace: _activeWorkspace,
+      markResumable: _model.busy,
+    );
+    if (snapshot != null) {
+      _queuePersistSnapshot(snapshot);
+    }
     _captureParallelSession();
     if (wasBusy) {
       _detachBusySessionForParallelRun();
     }
     _bindSlotForNewSession();
-    _restart();
-    _reloadSessionMeta();
+    _restart(persist: false);
+    // 会话元数据也是同步 FFI（整份历史索引一次读完）。点击栈里只挂一次首帧后的刷新，
+    // 与落盘队列共用同一个 postFrame，避免「点一下就顿一下」。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !_disposing) {
+        _reloadSessionMeta();
+      }
+    });
   }
 
   /// 让「正在跑的那条会话」继续在自己独占的槽位里跑，面板不再消费它的事件。
@@ -5034,8 +5086,12 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
   }
 
   /// 新对话：停掉旧进程 → 清空模型 → 重新拉起（v1 的「新会话」同语义）。
-  void _restart() {
-    _persist();
+  void _restart({bool persist = true}) {
+    // CMD-131：`_newSession` 已经把当前模型排进待落盘队列，这里再同步写一遍
+    // 就是同一份内容落两次盘（而且是压在新会话首帧之前）。显式传 false。
+    if (persist) {
+      _persist();
+    }
     stopAgent();
     _resetChangeTracking();
     // CMD-130C：换会话 / 新建对话必须清掉缓存，否则上一会话的 Widget 子树与

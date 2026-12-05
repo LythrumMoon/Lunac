@@ -469,7 +469,15 @@ class _SandboxPanelState extends State<SandboxPanel>
     // 只有「工作区」。状态存 `ModuleData/plugins/sandbox/kv.json`（跨引擎可读）。
     _restorePreviewState();
     _restoreLayoutState();
-    _refresh();
+    // CMD-131：首帧**不再同步扫盘**。`_refresh()` 会串行跑两次同步 FFI
+    // （`lunac_sandbox_status` + `lunac_sandbox_listing`，后者要把工作区目录整个
+    // 走一遍），压在「展开预览工作区」的点击栈里 —— 目录越大越像卡死。推迟到首帧
+    // 之后：面板先按已恢复的标签画出来，扫描结果到了再 setState 填内容。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        _refresh();
+      }
+    });
     // 与详细搜索同频率：2 秒一轮，窗口关闭即停。
     _timer = Timer.periodic(const Duration(seconds: 2), (_) => _refresh());
     // agent 的 `Preview` 工具事件经 Rust 进程内队列转交；1 秒取一次。
