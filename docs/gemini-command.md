@@ -50,6 +50,11 @@ Its most important caveat, repeated here because it invalidates naive readings o
 - To make the next window actually measurable, export
   `LUNAC_SESSION_TRACE=D:\Lunac\cache\logs\harness-trace.jsonl` before spawning the agent.
 
+Section 8 covers the **later 2026-12-05 window** (this session): the "retry reverts the whole
+workspace" incident with its full evidence chain (file mtime vs. agent log timeline, section 8.3),
+and the parallel-session slot work in section 8.4. Read 8.3 before touching `_retryFrom`,
+`_revertFilesSince` or `change_review::restore_snap` — retry must never revert files.
+
 Hardest measured finding there (section 3): on 2026-12-05 the CMD-069 cache guard skipped
 summary compaction **39 times across 117 continuous minutes**, water level sitting at
 0.89 -> 0.95 with **zero** compactions. The last 24 of those had 12 droppable messages but only

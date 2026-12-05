@@ -215,3 +215,77 @@ exception code（或直接写一句「去事件日志查 pid=N」）。宿主 `a
 2. 决定第 3 节的选项 A / B / C，然后才动 `SUMMARY_MIN_INPUT_CHARS` 或加硬闸。
 3. CMD-130D 的有效性需要一个「无崩溃的 5 天窗口」来确认，本次数据不够。
 4. 第 6 节第 1、2 条需要真机观察或截图，代码通过测试不等于视觉效果到位。
+
+---
+
+## 8. 2026-12-05 下午追加窗口（本会话，13:30–15:25 本地时间）
+
+本节口径与第 1 节一致：**全部从纯文本日志与 git 元数据统计**，不是从
+`harness-trace.jsonl`（那份仍不存在，见第 1 节与第 7 节第 1 条）。
+
+### 8.1 体量
+
+| 指标 | 数值 | 统计方式 |
+| --- | --- | --- |
+| 本窗口提交 | 9 个（`ae0467c` … `e57a686`） | `git log --since` 后计数 |
+| `agent-2026-12-05.log` | 3221 行 / 1 025 585 字节，mtime 15:25:05 | `Measure-Object -Line` + `Get-ChildItem` |
+| `lunac-2026-12-05.log` | 105 行 / 24 511 字节 | 同上 |
+| `flutter test` | 791 → 795 → 801 → **804** passed（本窗口新增 13 条） | 每次改动后全量跑，四个点都是实测 |
+| `cargo test --lib` | 955 passed / 0 failed / 7 ignored | `cargo test --lib` |
+| `flutter analyze` | 每轮 0 issues | `flutter analyze` |
+
+### 8.2 崩溃标记：`crash-*.log` 全是测试产物
+
+本窗口新增 1 个 `crash-20261205-071839.log`。逐个查 `kind` 后确认：本轮 21 个
+`agent-main\logs\crash-*.log` **全部 `kind=ffi-panic`、正文 `test-str: boom-str`**，
+是 FFI panic 测试自己写的产物，不是 agent 真崩。第 4.3 节结论继续成立：拿这份目录
+当崩溃率指标会一直得到假阳性。
+
+### 8.3 本窗口最有价值发现：「重试」会回退整个工作区（已修 `e57a686`）
+
+唯一有完整因果链的事故，两端都有证据：
+
+| 时间 | 证据 | 内容 |
+| --- | --- | --- |
+| 06:46:49Z | `agent-2026-12-05.log:5055` | 我最后一次写盘的工具调用（`git commit`） |
+| **06:51:17Z** | **文件系统 mtime** | 8 个源文件被同一秒改写，整体退回 `a69bd5d` |
+| 06:53:35Z | `agent-2026-12-05.log:5187` | 我的下一次工具调用 —— 晚于覆写 |
+
+两者之间**没有任何 agent 工具调用**，所以覆写不是 agent 做的。唯一能在这个空档写盘
+的是用户按下的「重试」：
+
+```
+_retryFrom(entry)
+  -> _model.rewindTo(entry)      // 只该动对话
+  -> _revertFilesSince(kept)     // <- 实际也把文件按快照写回旧内容
+     -> lunac_change_revert_since
+        -> change_review::restore_snap   // fs::write(原文) 直接覆盖
+```
+
+`restore_snap` 的语义是「把这条路径写回本回合开始前的原文」，**不区分该文件是否已被
+用户提交进 git**，一律覆盖。按一次重试就丢掉一个版本。
+
+修法：`_retryFrom` 去掉 `_revertFilesSince`，只砍对话 + 作废回合渲染缓存 + 重发；
+文件还原入口保留在气泡「回退到此处」与 `/undo`（那两处语义确实是连文件一起回）。
+回归测试 `test/chat_retry_no_file_revert_test.dart` 用源码断言钉住。
+
+**方法论结论**：这次一开始被误判成「git 工作区回退」，因为只看 `git status` 没对时间线。
+凡遇到「文件自己变回去了」，第一步应把**文件 mtime 与 agent 最后一条写盘日志对齐**。
+
+### 8.4 并行会话（A1 物理隔离，`6c23cb1`）
+
+| 层 | 改动 | 验证 |
+| --- | --- | --- |
+| Rust 槽位 | `normalize_slot` 扩到 `chat<N>`；`apply_slot_env` 为并行槽单独分支（日志/落盘/worktree 独立）；`stop_all_slots` 改为以登记表为准，避免孤儿进程 | `cargo test --lib` 955 passed，新增 2 条断言 |
+| Dart 通道 | 新增 `bindChatSlot()` + `AgentChannel`（后台缓冲上限 4000 条） | `test/agent_chat_slot_test.dart` 6 条 |
+| 面板 | `_model` 从全局单例改成 `_activeModel`；忙时新建/切换不再被拒；`dispose` 落盘并行会话 | 全量 804 passed |
+
+**未验证（重要）**：两条并行会话的真实双进程并发没在实机跑过。6 条 Dart 测试锁的是
+通道契约（不串台、不丢事件），不是真实 `agent.exe` 的并发行为，属推理层。
+
+### 8.5 本窗口仍为空的数据
+
+- `harness-trace.jsonl` 仍不存在，本轮新增的三个 `water_hold_*` 字段**依旧没有落盘
+  样本**。第 3 节那 117 分钟仍是文本日志反推，不是指标直读。
+- 第 4.2 节 `0xC000041D`：本窗口无该崩溃记录，但没做过副窗口关闭的 GUI 点验，
+  只能算「未复现」，不能算「已修复」。
