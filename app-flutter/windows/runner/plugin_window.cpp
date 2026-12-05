@@ -1151,7 +1151,10 @@ bool PluginWindow::OnCreate() {
       });
 
   controller_->engine()->SetNextFrameCallback([this, alive, epoch = show_epoch_]() {
-    if (!*alive || GetHandle() == nullptr) {
+    // CMD-130D：`tearing_down_` 也要看 —— `GetHandle()` 在 `WM_NCDESTROY` 之后才
+    // 变空，而 controller 在那之前就已经 reset 了；这一帧回调此刻再去 Show() 就是
+    // 在一个已析构的 controller 上重绘（副窗关闭闪退的另一条来路）。
+    if (!*alive || tearing_down_ || GetHandle() == nullptr) {
       return;
     }
     // 帧是异步的：发起这一帧之后用户可能已经点 X（HideToPool → visible_ = false）
@@ -1261,7 +1264,8 @@ bool PluginWindow::Reopen(std::string id,
                           std::vector<std::string> attachments,
                           std::string query) {
   HWND hwnd = GetHandle();
-  if (hwnd == nullptr || destroyed_) {
+  // CMD-130D：收尾中的窗口不允许被池化复用（controller 正在拆）。
+  if (hwnd == nullptr || destroyed_ || tearing_down_) {
     return false;
   }
   id_ = std::move(id);
@@ -1359,6 +1363,11 @@ void PluginWindow::OnDestroy() {
   if (GetHandle() == nullptr && controller_ == nullptr) {
     return;
   }
+  // CMD-130D：从这一行起不再把任何 Win32 消息转给 controller。`DestroyWindow`
+  // 之后系统仍会派发 `WM_NCDESTROY` / `WM_ACTIVATE` / `WM_SIZE`，在正在析构的
+  // `FlutterViewController` 上处理它们就是 `flutter_windows.dll` 里那次
+  // 0xC0000005 / 0xC000041D（Impeller 路径下副窗关闭闪退）。
+  tearing_down_ = true;
   destroyed_ = true;
   *alive_ = false;
   HWND hwnd = GetHandle();
@@ -1400,6 +1409,13 @@ LRESULT PluginWindow::MessageHandler(HWND hwnd,
                                      UINT const message,
                                      WPARAM const wparam,
                                      LPARAM const lparam) noexcept {
+  // CMD-130D：收尾开始后，任何消息都不许再摸 controller ——
+  // 也不许走下面的 `WM_MOVE` / `WM_SHOWWINDOW` 分支去调 `PluginWindowManager::Sync*`
+  // （那些路径会解引用 `hwnd` 对应的窗口对象，而它此刻正在拆）。
+  // `WM_DESTROY` / `WM_NCDESTROY` 必须继续往下走，`Win32Window` 靠它们收尾。
+  if (tearing_down_ && message != WM_DESTROY && message != WM_NCDESTROY) {
+    return DefWindowProc(hwnd, message, wparam, lparam);
+  }
   switch (message) {
     // 文件拖放：把真实路径数组交给本窗口的 Dart 侧（对话输入框插附件胶囊）。
     case WM_DROPFILES: {
@@ -1520,7 +1536,11 @@ LRESULT PluginWindow::MessageHandler(HWND hwnd,
   // like FlutterWindow::MessageHandler does. Without this the plugin windows
   // never see keyboard / IME / drag-drop plumbing that the embedder expects to
   // receive through the top-level proc.
-  if (controller_ != nullptr && message != WM_DESTROY) {
+  //
+  // CMD-130D：`WM_NCDESTROY` 一并排除。它在初始化时也会来（`Win32Window` 把
+  // `hwnd` 清空的正是这一条），此时 controller 可能已经 reset，转发只会摸空指针。
+  if (controller_ != nullptr && !tearing_down_ && message != WM_DESTROY &&
+      message != WM_NCDESTROY) {
     std::optional<LRESULT> handled =
         controller_->HandleTopLevelWindowProc(hwnd, message, wparam, lparam);
     if (handled.has_value()) {

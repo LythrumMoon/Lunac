@@ -374,7 +374,7 @@
 
 ---
 
-#### [ ] `CMD-130D` — Harden Multi-Window Teardown (`flutter_windows.dll` `0xC000041D` Guard) & Full Release (`v1.0.6`)
+#### [x] `CMD-130D` — Harden Multi-Window Teardown (`flutter_windows.dll` `0xC000041D` Guard) & Full Release (`v1.0.6`)
 - **Target Files**:
   - `app-flutter/windows/runner/plugin_window.cpp`
 - **Requirements**:

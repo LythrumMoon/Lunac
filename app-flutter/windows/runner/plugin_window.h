@@ -181,6 +181,15 @@ class PluginWindow : public Win32Window {
   // 池化状态（CMD-022）。`visible_` = 用户看得见；`destroyed_` = 引擎已经拆掉。
   bool visible_ = false;
   bool destroyed_ = false;
+  // CMD-130D：收尾**已经开始**（`OnDestroy` 一进来就置位，早于 `destroyed_`）。
+  //
+  // 为什么需要独立一个标志：`destroyed_` 是在几项清理动作**之后**才置位的，而
+  // Win32 会在 `DestroyWindow` 过程中继续派发 `WM_NCDESTROY` / `WM_ACTIVATE` /
+  // `WM_SIZE`。这些消息一旦走到 `controller_->HandleTopLevelWindowProc()`，就是在
+  // 一个正在析构的 `FlutterViewController` 上调虚函数 —— Impeller 路径下表现为
+  // `flutter_windows.dll` 里的 `0xC0000005` / `0xC000041D`（副窗关闭时闪退）。
+  // 所以收尾一开闸就立刻封住消息入口，逐项清理仍在同一函数里顺序执行。
+  bool tearing_down_ = false;
   // 回调（引擎下一帧 / 通道）只捕获这个 shared_ptr 的**值**：对象被析构后
   // `*alive_` 变 false，迟到的回调据此直接退出，不去碰已释放的 this。
   std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);

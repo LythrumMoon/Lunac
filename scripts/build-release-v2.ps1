@@ -169,18 +169,21 @@ for ($depth = 0; $depth -lt 16 -and $curPid -gt 0; $depth++) {
 foreach ($name in @("lunac", "agent")) {
     $procs = Get-CimInstance Win32_Process -Filter "Name='$name.exe'" -ErrorAction SilentlyContinue
     foreach ($p in $procs) {
-        $pId = [int]$p.ProcessId
+        # NOT `$pId`: PowerShell variable names are case-insensitive, so that
+        # collides with the read-only automatic `$PID` ("Cannot overwrite
+        # variable PID") and aborted the whole release build at this line.
+        $procId = [int]$p.ProcessId
         $exe = if ($p.ExecutablePath) { $p.ExecutablePath.ToLowerInvariant() } else { "" }
-        if ($ancestorPids.Contains($pId)) {
-            Write-Host "  Skipped ancestor $name.exe (pid=$pId)" -ForegroundColor DarkGray
+        if ($ancestorPids.Contains($procId)) {
+            Write-Host "  Skipped ancestor $name.exe (pid=$procId)" -ForegroundColor DarkGray
             continue
         }
         if (-not $exe.StartsWith($repoPrefix)) {
-            Write-Host "  Skipped external host $name.exe (pid=$pId, path=$($p.ExecutablePath))" -ForegroundColor DarkGray
+            Write-Host "  Skipped external host $name.exe (pid=$procId, path=$($p.ExecutablePath))" -ForegroundColor DarkGray
             continue
         }
-        Stop-Process -Id $pId -Force -ErrorAction SilentlyContinue
-        Write-Host "  Stopped repo-local $name.exe (pid=$pId)" -ForegroundColor DarkGray
+        Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+        Write-Host "  Stopped repo-local $name.exe (pid=$procId)" -ForegroundColor DarkGray
         $killed = $true
     }
 }
