@@ -525,6 +525,15 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
 
   /// Q&A 窗口化懒渲染（CMD-070B）：默认只画最新 1 轮，向上翻 / 点顶部按钮逐轮补。
   int _visibleTurns = 1;
+
+  /// 恢复历史会话时的起始可见轮数（CMD-131）。
+  ///
+  /// 以前恢复会一次画**全部**回合，长会话切回来就要搭几百棵 Markdown 子树，切一次
+  /// 卡好几秒。现在与实时会话走同一条窗口路径，只是给一个比 1 宽松的起点：
+  /// 3 轮足够覆盖「刚看过的上下文」，更早的由顶部按钮逐轮补。
+  static const int _restoredInitialTurns = 3;
+  /// 窗口化的下界：恢复态至少画 [_restoredInitialTurns] 轮，实时会话仍是 1 轮。
+  int get _windowFloor => _model.restored ? _restoredInitialTurns : 1;
   int _hiddenTurnCount = 0;
   bool _loadingOlderTurn = false;
 
@@ -4541,8 +4550,9 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
       _seedChangedFilesFromSteps(session.steps);
       _historyOpen = false;
       _armedRewind = null;
-      // CMD-070B：恢复历史从最新 1 轮开始，向上翻再逐轮补。
-      _visibleTurns = 1;
+      // CMD-131：恢复历史同样窗口化，起点给 [_restoredInitialTurns] 轮
+      // （以前直接画全部回合 —— 长会话切回来的卡顿就出在这里）。
+      _visibleTurns = _restoredInitialTurns;
       _hiddenTurnCount = 0;
       // CMD-045R：换会话同样清空展开集合。旧会话的 seq 若留在里面，新会话的滚动会被
       // 一个根本不存在的展开卡片压住（非 force 滚动一路被 return 掉）。
@@ -5083,8 +5093,12 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
   /// 正在跑的那一回合压根不进缓存。
   String _flowRevision() {
     final expanded = _expandedCompactionSeqs.toList()..sort();
-    return '${_model.entries.length}'
-        '|${expanded.join('.')}'
+    // **不含 `entries.length`**：流式过程中它每个增量事件都会变，一旦进键，正在
+    // 长的那一轮每来一段 token 就把**所有已完成回合**的折叠行判成新内容并重建
+    // —— 长会话「跑起来 / 切回来就卡」的主因。缓存只服务 `mergeProcess` 那一行
+    // （折叠态、惰性子节点），内容只跟「哪些块被并进来」与展开集合有关，
+    // 与别处新增了多少条目无关。
+    return '${expanded.join('.')}'
         '|$_visibleTurns'
         '|${_model.restored}'
         '|$_changeStatsRevision'
@@ -5394,10 +5408,11 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
           math.min(maxWidth * 0.75, maxWidth - 320),
         );
         final previewWidth = _previewWidth.clamp(220.0, upper).toDouble();
-        // 没有左栏可动（窄窗且预览收起）：直接铺满主对话，不必套动画容器。
-        if (!_previewOpen && !showRail) {
-          return _buildMainWithSide();
-        }
+        // 预览收起且没有左栏时**不再**早退成「裸主对话」：那条捷径会让正文子树的
+        // 祖先链深度在开 / 合之间变化（Row > Expanded 有无一层的差别），Flutter 只能
+        // 把 ListView 整棵重挂，新的 `ScrollPosition` 从 0 开始 —— 用户看到的就是
+        // 「每次打开预览工作区，对话被强制滚到最上方」。始终走同一条 Row 结构后，
+        // `Expanded` 里的主对话会被 `updateChildren` 的从尾对齐规则原地复用。
         final targetWidth = _previewOpen
             ? previewWidth
             : (showRail ? railWidth : 0.0);
@@ -5516,14 +5531,18 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
         final opticalWelcome = !_previewOpen &&
             constraints.maxWidth >= 640 &&
             constraints.maxHeight >= 760;
+        // CMD-131：**祖先链深度必须恒定**。以前 `centered` 为 false 时这里直接返回
+        // `child`，为 true 时包成 `Align > SizedBox`；预览区一开一合就切换 `centered`，
+        // 正文的祖先链因此多 / 少两层，Flutter 只能把 ListView 整棵重挂 —— 新的
+        // `ScrollPosition` 从 0 起算，表现就是「打开预览工作区，对话被强制滚到最上方」。
+        // 现在两种情形走同一个形状，只改宽度，子树被原地复用、偏移量不丢。
         Widget reading(Widget child, {bool fill = false}) {
-          if (!centered) {
-            return child;
-          }
           return Align(
             alignment: Alignment.topCenter,
             child: SizedBox(
-              width: math.min(ChatPanel.kReadingMaxWidth, constraints.maxWidth),
+              width: centered
+                  ? math.min(ChatPanel.kReadingMaxWidth, constraints.maxWidth)
+                  : constraints.maxWidth,
               height: fill ? double.infinity : null,
               child: child,
             ),
@@ -6695,15 +6714,17 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
     // 不再走平铺捷径 —— 那条捷径会绕开下面的合并逻辑，重启后已完成回合的过程块
     // 又各自铺一片（用户 2026-12-05 口径：小任务一律折进「执行过程」一行）。
     // 用户在历史之上继续提问后 `ChatModel.addUser` 会清掉 restored。
-    final restoredView = _model.restored;
-    if (restoredView) {
-      _hiddenTurnCount = 0;
-    }
+    //
+    // CMD-131：**恢复态也窗口化**。以前这里把可见轮数直接设成总轮数，一条几百轮的
+    // 长会话切回来就要一次性搭几百棵 Markdown 子树 —— 用户报的「从新对话切回已开始
+    // 的会话卡很久」就是这个 O(全部回合)。现在与实时会话走同一条窗口路径，只是
+    // 起始轮数更大（[_restoredInitialTurns]），更早的回合由顶部按钮逐轮补。
     final totalTurns = blockTurns.isEmpty ? 0 : blockTurns.reduce(math.max);
     final effectiveTotal = totalTurns <= 0 ? 1 : totalTurns;
-    final visible = restoredView
-        ? effectiveTotal
-        : _visibleTurns.clamp(1, effectiveTotal);
+    // 恢复态给一个更大的起点（3 轮），实时会话仍是 1 轮：既不把长会话一次画完，
+    // 也不会让「刚切回来」只看到最后 1 轮而像是丢了上下文。
+    final visible =
+        math.max(_visibleTurns, _windowFloor).clamp(1, effectiveTotal);
     final firstVisible = effectiveTotal - visible + 1;
     _hiddenTurnCount = firstVisible - 1;
 
@@ -6752,7 +6773,11 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
         for (final index in indices) {
           count += blockSteps[index];
         }
-        final cacheKey = '${_model.sessionId ?? ''}:$turn:${_flowRevision()}';
+        // 键里带上「这一回合自己的过程块数 / 步骤数」：它们变了才说明这一行的内容
+        // 变了，用全局条目数当代理会把别的回合的新增也算进来（见 [_flowRevision]）。
+        final cacheKey =
+            '${_model.sessionId ?? ''}:$turn:${indices.length}:$count:'
+            '${_flowRevision()}';
         final cached = _turnWidgetCache[cacheKey];
         if (cached != null) {
           rows.add(cached);
@@ -6829,7 +6854,10 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
     final position = _scroll.hasClients ? _scroll.position : null;
     final oldPixels = position?.pixels;
     final oldMax = position?.maxScrollExtent;
-    setState(() => _visibleTurns += 1);
+    // 从**实际可见轮数**往上补，而不是从 `_visibleTurns` 这个账面值：
+    // 恢复态有 [_windowFloor] 这个下限，账面值可能停在 1 而实际已画 3 轮，
+    // 直接 `+1` 会补出一轮「看不出变化、按钮计数也不变」的空操作。
+    setState(() => _visibleTurns = math.max(_visibleTurns, _windowFloor) + 1);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _loadingOlderTurn = false;
       if (!mounted || !_scroll.hasClients || oldPixels == null) {
