@@ -7,6 +7,7 @@
 pub mod agent;
 pub mod core;
 pub mod mind;
+pub mod music;
 pub mod pet;
 pub mod sandbox;
 pub mod settings;
@@ -105,6 +106,9 @@ pub fn dispatch(root: &Path, method: &str, target: &str, body: &[u8]) -> Respons
     }
     if let Some(rest) = path.strip_prefix("/api/pet/") {
         return pet::dispatch(root, method, rest, target, body);
+    }
+    if let Some(rest) = path.strip_prefix("/api/music/") {
+        return music::dispatch(root, method, rest, target, body);
     }
     let query = query_param(target, "q").unwrap_or_default();
     match (method, path) {

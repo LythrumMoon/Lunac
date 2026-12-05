@@ -1,6 +1,6 @@
 # Lunac v3 Electron Migration Master Plan (Windows + Linux, Zero Rust Core Rewrite)
 
-> **Status**: ACTIVE (`EM-18` next)  
+> **Status**: ACTIVE (`EM-19` next)  
 > **Owner**: Autonomous Lunac Agent (sequential micro-work-order execution, 1 `EM-xx` per commit)  
 > **Reference Implementation**: `app-flutter/` (kept 100% intact and read-only as visual/behavioral spec until `EM-24` cutover)  
 > **Runtime Compatibility Guarantee**: 100% compatible with existing 5+1 runtime directory layout (`data / config / state / extensions / workspace / cache`), `config/ai.json`, `state/mind.db`, `state/chat.db`, and `core-agent` (`agent.exe`).
@@ -282,8 +282,9 @@ D:\cc\lunac-master\
     - Port Pet Console synced with Persona presets (`#selPetPersona`), proactive settings, voice/ASR, and startup hotkey resume.
   - **Verify**: `cargo test --manifest-path lunac-daemon/Cargo.toml pet`, `npm run typecheck`, open/close Pet window with 0 crashes.
 
-- [ ] **`EM-18` — Music Player & Spotify Sheet**
+- [x] **`EM-18` — Music Player & Spotify Sheet** (verified)
   - **Scope**: `lunac-daemon/src/routes/music.rs`, `app-electron/src/renderer/windows/plugins/MusicWindow.tsx`.
+  - **Verified**: `cargo test --manifest-path lunac-daemon/Cargo.toml music` (4/4); `npm run typecheck` (exit 0); `npx vitest run` (35 files / 230 tests passed) covering local/online tracks, playback controls, queues, lyrics seek, Spotify connect/config/playlists and persisted state.
   - **Requirements**: Local + online + Spotify playback controls, playlists, lyrics, persisted state across restarts.
   - **Verify**: `npm run typecheck` + Vitest tests.
 
