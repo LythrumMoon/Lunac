@@ -3081,10 +3081,20 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
             if (mounted) {
               // CMD-129A：清单在 `executeNow` 里随提示词一起钉好，这里同时
               // 把它交给面板预填待办条（同一份 items，前后端一个事实源）。
+              //
+              // CMD-127A：`prompt` 是内部提示词，气泡只显示清单；用户原话
+              // 只进悬浮浮窗（`lastDispatchedOriginal`）。
+              final orchestrated = _orchestrator.lastDispatchWasOrchestrated;
               _dispatchMessage(
                 prompt,
                 files,
                 seedTodos: _orchestrator.lastDispatchedTodoItems,
+                microOrder: orchestrated
+                    ? _orchestrator.lastDispatchedTodoItems
+                    : const <String>[],
+                microOriginal: orchestrated
+                    ? _orchestrator.lastDispatchedOriginal
+                    : '',
               );
             }
           },
@@ -3111,11 +3121,20 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
     bool steerInsert = false,
     bool clearInput = true,
     List<String>? seedTodos,
+    List<String> microOrder = const <String>[],
+    String microOriginal = '',
   }) {
     // CMD-129A：编排派发时把收敛出来的清单立刻钉到待办条上（不等第一个
     // `TodoWrite` SSE），随后由真实清单原地接管。
     _seedTodoStrip(seedTodos);
-    _model.addUser(body, steerInsert: steerInsert);
+    // CMD-127A：微工单派发时 `body` 是下发给模型的完整提示词，气泡只显示
+    // `microOrder` 清单，原始输入留给悬浮浮窗（用户 2026-12-05 口径）。
+    _model.addUser(
+      body,
+      steerInsert: steerInsert,
+      microOrder: microOrder,
+      microOriginal: microOriginal,
+    );
     // 先落盘再发：即使发送过程中进程被强制结束，用户这条提问也已经在历史里。
     _persist();
     // vision 缺省 = 开（与 v1 `storage::default_vision` 一致）。
@@ -7302,6 +7321,8 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
           onRewind: () => _rewindTo(entry),
           onRetry: () => _retryFrom(entry),
           onOpenImage: _openFilePreview,
+          microOrder: entry.microOrder,
+          microOriginal: entry.microOriginal,
         );
       case ChatEntryKind.assistant:
         return Padding(
@@ -8496,6 +8517,9 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
       _ => 'tasks',
     };
     return Container(
+      // 测试用的定位锚点：清单正文现在也会出现在微工单气泡里，
+      // 断言「待办条里有什么」必须能把它和气泡区分开。
+      key: const ValueKey('todo-strip'),
       // CMD-120A2：皮质与输入卡保持一致（同底色 / 同描边 / 同圆角），
       // 让这条状态条看起来是输入区的延伸，而不是另一块浮层。
       decoration: BoxDecoration(
@@ -9702,10 +9726,14 @@ Widget debugUserBubble({
   required String text,
   VoidCallback? onRewind,
   ValueChanged<String>? onOpenImage,
+  List<String> microOrder = const <String>[],
+  String microOriginal = '',
 }) => _UserBubble(
   text: text,
   onRewind: onRewind,
   onOpenImage: onOpenImage,
+  microOrder: microOrder,
+  microOriginal: microOriginal,
 );
 
 /// 构造最终回答的动作条（CMD-080：左对齐 + 输出 tokens / tok/s / 耗时）。

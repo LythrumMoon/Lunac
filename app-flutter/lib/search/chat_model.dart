@@ -715,6 +715,8 @@ class ChatEntry {
     this.cacheReadTokens = 0,
     this.cacheCreateTokens = 0,
     this.seq = 0,
+    this.microOrder = const <String>[],
+    this.microOriginal = '',
   });
 
   final ChatEntryKind kind;
@@ -727,6 +729,17 @@ class ChatEntry {
 
   /// 正文（用户消息 / 助手文本 / 思考 / 工具结果 / 提示 / 错误）。
   String text;
+
+  /// 微工单派发（CMD-127A）时下发给模型的清单项。
+  ///
+  /// 用户 2026-12-05 口径：微工单的**完整提示词是内部产物，不该在对话流里摊开**。
+  /// 气泡只按这份清单逐条显示；非空即表示这条提问来自编排派发，不是用户原话。
+  final List<String> microOrder;
+
+  /// 微工单派发前的**原始输入**（用户真正敲的话，未经格式化）。
+  ///
+  /// 只在气泡的悬浮浮窗里出现；落盘见 `stepsJson()`，还原见 `stepEntryOf()`。
+  final String microOriginal;
 
   /// 压缩卡片的完整快照（只在 `kind == ChatEntryKind.compaction` 时有值）。
   ///
@@ -1507,10 +1520,26 @@ class ChatModel {
 
   /// 落一条用户提问。[steerInsert] = 这条是「立即插入」（进待确认队列，
   /// 由 `steer_inserted` / `steer_dropped` 二选一出队）。
-  void addUser(String text, {bool steerInsert = false}) {
+  ///
+  /// [microOrder] 非空 = 这条提问来自微工单派发（CMD-127A）：`text` 是下发给模型的
+  /// 完整提示词，但它**不直接上屏**，气泡只显示清单项；[microOriginal] 是用户原本
+  /// 敲的话，只进悬浮浮窗。
+  void addUser(
+    String text, {
+    bool steerInsert = false,
+    List<String> microOrder = const <String>[],
+    String microOriginal = '',
+  }) {
     restored = false;
     final startingNewTurn = !busy;
-    _addEntry(ChatEntry(kind: ChatEntryKind.user, text: text));
+    _addEntry(
+      ChatEntry(
+        kind: ChatEntryKind.user,
+        text: text,
+        microOrder: List<String>.unmodifiable(microOrder),
+        microOriginal: microOriginal,
+      ),
+    );
     messages.add(ChatMessage('user', text));
     if (text.trim().isNotEmpty) {
       _lastUserPrompt = text;
@@ -1701,6 +1730,14 @@ class ChatModel {
         chip['text'] = keepHead
             ? _clipTextStep(entry.text)
             : _clipStep(entry.text);
+      }
+      // 微工单派发（CMD-127A）：清单与原始输入随条目落盘 —— 否则重开会话后
+      // 气泡退回成整段提示词，正是这条要消掉的那个样子。
+      if (entry.microOrder.isNotEmpty) {
+        chip['microOrder'] = entry.microOrder;
+      }
+      if (entry.microOriginal.isNotEmpty) {
+        chip['microOriginal'] = _clipTextStep(entry.microOriginal);
       }
       // 压缩卡片（CMD-045）：摘要 / 五段 / 结论**必须逐字段落盘**，不能只存 `text`
       // 那一行标题 —— 否则恢复会话后卡片还在、展开是空的，比没有卡片更误导。
@@ -3836,6 +3873,22 @@ ChatEntry? stepEntryOf(dynamic item) {
           cacheCreateTokens: metric('cacheCreateTokens'),
         );
       case ChatEntryKind.user:
+        // 微工单派发的气泡：清单 + 原始输入一起读回（缺键 = 老记录 / 普通提问）。
+        return ChatEntry(
+          kind: value,
+          text: text,
+          microOrder: item['microOrder'] is List
+              ? List<String>.unmodifiable(
+                  (item['microOrder'] as List)
+                      .whereType<String>()
+                      .map((String s) => s.trim())
+                      .where((String s) => s.isNotEmpty),
+                )
+              : const <String>[],
+          microOriginal: item['microOriginal'] is String
+              ? item['microOriginal'] as String
+              : '',
+        );
       case ChatEntryKind.thinking:
       case ChatEntryKind.notice:
       case ChatEntryKind.error:

@@ -307,6 +307,8 @@ class _UserBubble extends StatefulWidget {
     this.onRetry,
     this.onOpenImage,
     this.armed = false,
+    this.microOrder = const <String>[],
+    this.microOriginal = '',
   });
 
   final String text;
@@ -323,6 +325,15 @@ class _UserBubble extends StatefulWidget {
   /// 回退已上膛：动作条常驻并显示红色「确认回退」。
   final bool armed;
 
+  /// 微工单派发（CMD-127A）的清单项；非空 ⇒ 这条气泡换成「只显示清单」的形态。
+  ///
+  /// 用户 2026-12-05 口径：微工单的提示词是内部产物，一般在对话里**不提示给用户**，
+  /// 只列最后发给模型的清单；[text] 里那段完整提示词因此不上屏。
+  final List<String> microOrder;
+
+  /// 用户原始输入（未经格式化的原话），只在悬浮浮窗里出现。
+  final String microOriginal;
+
   @override
   State<_UserBubble> createState() => _UserBubbleState();
 }
@@ -330,31 +341,183 @@ class _UserBubble extends StatefulWidget {
 class _UserBubbleState extends State<_UserBubble> {
   bool _hovering = false;
 
+  /// 悬浮浮窗的锚点（挂在气泡左上角，浮窗往下展开）。
+  final LayerLink _link = LayerLink();
+  OverlayEntry? _originalEntry;
+
+  bool get _isMicro => widget.microOrder.isNotEmpty;
+
+  @override
+  void dispose() {
+    _hideOriginal();
+    super.dispose();
+  }
+
+  /// 弹出「原始消息」浮窗（微工单气泡专用）。
+  ///
+  /// 用 `Overlay` 而不是就地展开：浮窗不能改变对话流高度 —— 一改高度，列表视口
+  /// 就会重排、滚动位置跟着抖（见 `test/chat_viewport_test.dart` 的约定）。
+  void _showOriginal() {
+    if (_originalEntry != null || !_isMicro) {
+      return;
+    }
+    final overlay = Overlay.maybeOf(context);
+    if (overlay == null) {
+      return;
+    }
+    final raw = stripImageAttachments(widget.microOriginal);
+    if (raw.isEmpty) {
+      return;
+    }
+    final entry = OverlayEntry(
+      builder: (BuildContext _) => Positioned(
+        width: 420,
+        child: CompositedTransformFollower(
+          link: _link,
+          showWhenUnlinked: false,
+          targetAnchor: Alignment.topLeft,
+          followerAnchor: Alignment.bottomLeft,
+          offset: const Offset(0, -6),
+          child: Material(
+            color: Colors.transparent,
+            child: Container(
+              key: const ValueKey('user-bubble-original-popup'),
+              constraints: const BoxConstraints(maxHeight: 320),
+              padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+              decoration: BoxDecoration(
+                color: LunacColors.surfaceRaised,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: LunacColors.border),
+                boxShadow: const <BoxShadow>[
+                  BoxShadow(color: Color(0x40000000), blurRadius: 12),
+                ],
+              ),
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Text(
+                      '原始消息',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: LunacColors.textMuted,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    SelectionArea(
+                      child: Text(
+                        raw,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          height: 1.45,
+                          color: LunacColors.text,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    _originalEntry = entry;
+    overlay.insert(entry);
+  }
+
+  void _hideOriginal() {
+    _originalEntry?.remove();
+    _originalEntry = null;
+  }
+
+  /// 微工单气泡的正文：**只列清单**，不摊开下发给模型的那段提示词。
+  Widget _microOrderBody() {
+    return Column(
+      key: const ValueKey('user-bubble-micro-order'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        Text(
+          '微工单 · ${widget.microOrder.length} 项',
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w600,
+            color: LunacColors.textMuted,
+          ),
+        ),
+        const SizedBox(height: 4),
+        for (var i = 0; i < widget.microOrder.length; i++)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 1.5),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                SizedBox(
+                  width: 18,
+                  child: Text(
+                    '${i + 1}.',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      color: LunacColors.textMuted,
+                    ),
+                  ),
+                ),
+                Expanded(
+                  child: Text(
+                    widget.microOrder[i],
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      height: 1.45,
+                      color: LunacColors.text,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return FractionallySizedBox(
       widthFactor: 5 / 6,
       alignment: Alignment.centerRight,
-      child: MouseRegion(
-        onEnter: (_) => setState(() => _hovering = true),
-        onExit: (_) => setState(() => _hovering = false),
-        child: Container(
-          margin: const EdgeInsets.symmetric(vertical: 6),
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          decoration: BoxDecoration(
-            color: LunacColors.accent.withValues(alpha: 0.08),
-            border: Border.all(
-              color: LunacColors.accent.withValues(alpha: 0.15),
+      child: CompositedTransformTarget(
+        link: _link,
+        child: MouseRegion(
+          onEnter: (_) {
+            setState(() => _hovering = true);
+            // 微工单气泡：悬浮在清单上，浮窗里给出用户原话（含图片时已剔掉）。
+            _showOriginal();
+          },
+          onExit: (_) {
+            setState(() => _hovering = false);
+            _hideOriginal();
+          },
+          child: Container(
+            margin: const EdgeInsets.symmetric(vertical: 6),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: LunacColors.accent.withValues(alpha: 0.08),
+              border: Border.all(
+                color: LunacColors.accent.withValues(alpha: 0.15),
+              ),
+              borderRadius: BorderRadius.circular(10),
             ),
-            borderRadius: BorderRadius.circular(10),
-          ),
-          child: Stack(
+            child: Stack(
             children: [
               Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (chatImagePathsIn(widget.text).isNotEmpty) ...[
+                  // 微工单气泡不铺图片缩略图：图片本身在输入时就已展示过，
+                  // 这里再铺一次只会把清单挤下去（用户 2026-12-05 口径）。
+                  if (!_isMicro && chatImagePathsIn(widget.text).isNotEmpty) ...[
                     Wrap(
                       spacing: 6,
                       runSpacing: 6,
@@ -371,18 +534,21 @@ class _UserBubbleState extends State<_UserBubble> {
                     ),
                     const SizedBox(height: 6),
                   ],
-                  // 用户可以鼠标拖选自己这条提问里的任意一段并复制（CMD-043）：
-                  // `SelectionArea` 只包正文，动作按钮留在外面 —— 包进去按钮就选不中了。
-                  SelectionArea(
-                    child: _AttachmentAwareText(
-                      text: widget.text,
-                      style: TextStyle(
-                        color: LunacColors.text,
-                        fontSize: 13,
-                        height: 1.5,
+                  if (_isMicro)
+                    _microOrderBody()
+                  else
+                    // 用户可以鼠标拖选自己这条提问里的任意一段并复制（CMD-043）：
+                    // `SelectionArea` 只包正文，动作按钮留在外面 —— 包进去按钮就选不中了。
+                    SelectionArea(
+                      child: _AttachmentAwareText(
+                        text: widget.text,
+                        style: TextStyle(
+                          color: LunacColors.text,
+                          fontSize: 13,
+                          height: 1.5,
+                        ),
                       ),
                     ),
-                  ),
                 ],
               ),
               if (_hovering || widget.armed)
@@ -435,13 +601,18 @@ class _UserBubbleState extends State<_UserBubble> {
                           icon: Icons.refresh,
                           onTap: widget.onRetry!,
                         ),
-                      _CopyButton(text: widget.text, size: 18),
+                      // 微工单气泡上「复制」给的是清单，不是那段内部提示词。
+                      _CopyButton(
+                        text: _isMicro ? widget.microOrder.join('\n') : widget.text,
+                        size: 18,
+                      ),
                     ],
                   ),
                 ),
             ],
           ),
         ),
+      ),
       ),
     );
   }

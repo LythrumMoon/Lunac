@@ -268,6 +268,15 @@ class ConvergedPlanController extends ChangeNotifier {
   /// 所以派发前把清单快照留在这里，面板据此立刻预填待办条。
   List<String> lastDispatchedTodoItems = const <String>[];
 
+  /// 最近一次派发是不是按微工单下发（`executeNow` 为真，`sendRawNow` 为假）。
+  ///
+  /// 用户 2026-12-05 口径：只有编排派发的气泡才换成「只显示清单」的特殊形态；
+  /// 「原样直发」发的是用户自己的话，必须还是普通气泡。
+  bool lastDispatchWasOrchestrated = false;
+
+  /// 最近一次派发对应的**用户原始输入**（只进气泡的悬浮浮窗，不上屏）。
+  String lastDispatchedOriginal = '';
+
   /// 是否有待下发的计划。
   bool get hasPlan => activePlan != null;
 
@@ -393,6 +402,8 @@ class ConvergedPlanController extends ChangeNotifier {
     final prompt = formatConvergedPrompt(plan);
     final attachments = List<String>.of(plan.attachments);
     lastDispatchedTodoItems = List<String>.unmodifiable(plan.seedTodoItems);
+    lastDispatchWasOrchestrated = true;
+    lastDispatchedOriginal = plan.rawText;
     cancel();
     _onDispatch?.call(prompt, attachments);
   }
@@ -407,6 +418,8 @@ class ConvergedPlanController extends ChangeNotifier {
     final attachments = List<String>.of(plan.attachments);
     // 原样直发不下清单：用户要的就是原文照发。
     lastDispatchedTodoItems = const <String>[];
+    lastDispatchWasOrchestrated = false;
+    lastDispatchedOriginal = '';
     cancel();
     _onDispatch?.call(raw, attachments);
   }

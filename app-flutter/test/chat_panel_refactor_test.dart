@@ -2768,8 +2768,18 @@ void main() {
     expect(find.text('待办 0/2'), findsOneWidget);
     await tester.tap(find.text('待办 0/2'));
     await tester.pump();
-    expect(find.text('改标题'), findsOneWidget);
-    expect(find.text('加测试'), findsOneWidget);
+    // CMD-127A：清单文本现在**也会出现在用户气泡里**（气泡只显示清单）。
+    // 断言待办条自己那一份时要把范围限定在条内，否则数到的是气泡那一条。
+    final Finder strip = find.byKey(const ValueKey('todo-strip'));
+    expect(strip, findsOneWidget);
+    expect(
+      find.descendant(of: strip, matching: find.text('改标题')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: strip, matching: find.text('加测试')),
+      findsWidgets,
+    );
 
     // core-agent 真发来清单 ⇒ 原地换成真实清单，不叠加、不重复。
     chatSession.apply({
@@ -2792,8 +2802,15 @@ void main() {
       },
     });
     await tester.pump(const Duration(seconds: 2));
-    expect(find.text('改标题（真实清单）'), findsOneWidget);
-    expect(find.text('改标题'), findsNothing, reason: '预填被真实清单替换');
+    expect(
+      find.descendant(of: strip, matching: find.text('改标题（真实清单）')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: strip, matching: find.text('改标题')),
+      findsNothing,
+      reason: '预填被真实清单替换',
+    );
 
     chatSession.clear();
     await tester.pumpWidget(const SizedBox.shrink());

@@ -76,3 +76,50 @@ String attachmentName(String path) {
   final parts = path.split(RegExp(r'[\\/]')).where((item) => item.isNotEmpty);
   return parts.isEmpty ? path : parts.last;
 }
+
+/// 路径是不是图片（按扩展名，口径与用户气泡的缩略图判断一致）。
+bool chatAttachmentIsImagePath(String path) {
+  final lower = path.trim().toLowerCase();
+  for (final ext in const <String>[
+    '.png',
+    '.jpg',
+    '.jpeg',
+    '.gif',
+    '.bmp',
+    '.webp',
+    '.ico',
+    '.tif',
+    '.tiff',
+  ]) {
+    if (lower.endsWith(ext)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// 删掉正文里的**图片**附件胶囊，只留文字（用户 2026-12-05 口径）。
+///
+/// 用途：微工单气泡的「原始消息」浮窗 —— 图片另以缩略图呈现，浮窗里再铺一串
+/// `[Attached file] "…bmp"` 纯属噪音。非图片附件照旧保留：它们是用户读得懂的
+/// 上下文，删了就看不出这句话为什么这么写。
+String stripImageAttachments(String text) {
+  final buffer = StringBuffer();
+  var cursor = 0;
+  for (final match in _expandedPattern.allMatches(text)) {
+    if (match.start > cursor) {
+      buffer.write(text.substring(cursor, match.start));
+    }
+    final path = match.group(1)!.trim();
+    if (path.isEmpty || !chatAttachmentIsImagePath(path)) {
+      buffer.write(match.group(0)!);
+    }
+    cursor = match.end;
+  }
+  if (cursor < text.length) {
+    buffer.write(text.substring(cursor));
+  }
+  // 去掉图片后可能剩下空行 / 行尾空格，压一下但不动中间的空行结构。
+  final lines = buffer.toString().split('\n').map((String l) => l.trimRight());
+  return lines.join('\n').replaceAll(RegExp(r'\n{3,}'), '\n\n').trim();
+}
