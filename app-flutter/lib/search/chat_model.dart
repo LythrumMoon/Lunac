@@ -2030,6 +2030,29 @@ class ChatModel {
     _turnStartedAt = null;
   }
 
+  /// 收到 agent 的回合终态相位（`Executing → Done`）时收口。
+  ///
+  /// 与 `_finishStuckTurnAfterDrop` 的区别只有一条：**相位是 agent 自己说的终态事实**，
+  /// 比「steer 被丢弃」更硬，所以它连「有待处理审批」也照收 —— 那些审批是后台复盘
+  /// fork 的残留，不该把已经结束的回合重新算成进行中（2026-12-05 口径）。
+  /// 用量按逐请求累计结账（`result` 没来，那一笔就靠这里补）。
+  void _finishByPhase(String notice) {
+    if (!busy) {
+      return;
+    }
+    // `result` 没来 ⇒ 没有权威 usage，退回本轮 `usage_delta` 的累计值结账。
+    _settleUsage(null);
+    busy = false;
+    _openAssistant = null;
+    _openThinking = null;
+    _draftToolCards.clear();
+    _toolJsonBuffers.clear();
+    _draftByIndex.clear();
+    _turnStartedAt = null;
+    // 回合结束 ⇒ 残留审批一律作废（同 `_applyResult`，理由见那里）。
+    invalidateApprovals(notice);
+  }
+
   /// 已收到 `tool_result` 的 `tool_use_id`（活动面板判「还在跑」的唯一依据）。
   Set<String> get finishedToolIds {
     final ids = <String>{};
@@ -2248,6 +2271,16 @@ class ChatModel {
 
   void _applySystem(Map<String, dynamic> event) {
     switch (event['subtype']) {
+      // 回合相位（agent 的 `set_turn_phase` 每次变化都发）：`terminal` 为 true
+      // 表示这一轮真的结束了。**这是 `busy` 的第二条解除路径** —— `result` 走
+      // stdout，写丢掉的时候（管道满 / 句柄被换 / 宿主刚重启）界面上却完全看不出来，
+      // 于是一个已经做完的回合会永远显示「进行中」，用户只能重复发消息去撞它
+      // （用户 2026-12-05：已经到第 3 次）。相位事件与 `result` 同源但不同时机，
+      // 收口条件只看事实，不依赖那一条是否送达。
+      case 'turn_phase':
+        if (event['terminal'] == true && busy) {
+          _finishByPhase('回合已结束');
+        }
       case 'init':
         final model = event['model'];
         if (model is String && model.isNotEmpty) {
@@ -2547,16 +2580,12 @@ class ChatModel {
         // v2 还没有 MCP 配置界面 / 热重启；如实提示，不假装已生效。
         addNotice('MCP 配置已变更：重启 agent 后生效');
       case 'attachment_note':
-        final skipped = event['skipped'];
-        if (skipped is List && skipped.isNotEmpty) {
-          final names = [
-            for (final item in skipped)
-              if (item is Map && item['path'] is String) item['path'] as String,
-          ];
-          if (names.isNotEmpty) {
-            addNotice('附件被跳过：${names.join('、')}');
-          }
-        }
+        // 用户 2026-12-05 口径：这类「附件被跳过」不再往对话流里落提示。
+        // 常见的那条（剪贴板 BMP）已经由 agent 侧就地转成 PNG 发出去
+        // （core-agent `bmp_to_png`），所以真正走到这里的只剩端点不收的格式
+        // （TIFF / HEIC 之类）。它们的原因仍然逐条记在 agent 日志里
+        // （`push_steering_message` 的 `log::warn`），只是不打断对话流。
+        break;
     }
   }
 

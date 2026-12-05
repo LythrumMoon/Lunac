@@ -2967,6 +2967,62 @@ void main() {
 
   // ── CMD-130A 规范路径去重 ────────────────────────────────────────────
 
+  test('附件被跳过不再往对话流落提示（BMP 已由 agent 转码）', () {
+    // 用户 2026-12-05 口径：那张剪贴板 BMP 现在由 core-agent `bmp_to_png`
+    // 直接转 PNG 发出去，真正发不出的格式（TIFF/HEIC）也不再打断对话流。
+    final model = ChatModel()..addUser('看一下这张图');
+    final before = model.entries.length;
+    model.apply({
+      'type': 'system',
+      'subtype': 'attachment_note',
+      'skipped': [
+        {'path': r'D:\Lunac\cache\media\clipboard\x.bmp', 'reason': 'bmp'},
+        {'path': r'D:\tmp\y.tiff', 'reason': 'not a supported image'},
+      ],
+    });
+    expect(
+      model.entries.length,
+      before,
+      reason: '不该多出任何旁注条目',
+    );
+    expect(
+      model.entries.any(
+        (e) => e.kind == ChatEntryKind.notice && e.text.contains('跳过'),
+      ),
+      isFalse,
+    );
+  });
+
+  test('回合终态相位即使 result 丢了也把忙态收掉', () {
+    // 用户 2026-12-05：任务已经结束，界面还显示进行中，反复发同一句话才撞开（第 3 次）。
+    // 根因之一是 `result` 走 stdout，写丢掉时 UI 完全不知情；相位事件是第二条收口路径。
+    final model = ChatModel()..addUser('做一件事');
+    model.apply({'type': 'system', 'subtype': 'init', 'model': 'test-model'});
+    expect(model.busy, isTrue, reason: '提交提问后应当忙');
+
+    // 迟到审批：不该让已结束的回合复活（上一轮的修复，仍然要成立）。
+    model.apply({
+      'type': 'control_request',
+      'request_id': 'late-1',
+      'request': {'subtype': 'can_use_tool', 'tool_name': 'Remember'},
+    });
+    expect(model.busy, isTrue, reason: '回合进行中的审批不改忙态');
+
+    // 关键：**没有** `result`，只有相位终态。
+    model.apply({
+      'type': 'system',
+      'subtype': 'turn_phase',
+      'phase': 'Done',
+      'terminal': true,
+    });
+    expect(model.busy, isFalse, reason: 'phase=Done 必须收口');
+    expect(
+      model.pendingApprovals,
+      isEmpty,
+      reason: '回合结束 ⇒ 残留审批作废，不能继续把界面顶成进行中',
+    );
+  });
+
   test('同一文件的三种写法在 changedFiles 里只占一行', () {
     final model = ChatModel();
     const workspace = r'D:\cc\lunac-master';

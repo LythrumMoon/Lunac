@@ -7054,6 +7054,31 @@ pub(crate) fn image_media_type(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
+/// BMP → PNG（端点不收 BMP，但用户从剪贴板 / 截图工具拿到的常常就是 BMP）。
+///
+/// 与其把这张附件「跳过」并提示用户（用户 2026-12-05 口径：这条提示只该在**真发不出去**
+/// 的时候出现），不如就地转码：BMP 无损转 PNG 体积还更小。解码失败返回 `None`，
+/// 由调用方照旧如实上报原因。
+fn bmp_to_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    if !bytes.starts_with(b"BM") {
+        return None;
+    }
+    use ::image::ImageEncoder as _;
+    let img = ::image::load_from_memory_with_format(bytes, ::image::ImageFormat::Bmp)
+        .ok()?
+        .to_rgba8();
+    let mut png: Vec<u8> = Vec::new();
+    ::image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            ::image::ExtendedColorType::Rgba8,
+        )
+        .ok()?;
+    Some(png)
+}
+
 /// 一条 `image` 块里声明的路径（报错时用来指认是哪张图）。
 fn image_src_path(block: &Value) -> String {
     block
@@ -7104,8 +7129,18 @@ fn load_image_block(block: &Value) -> Result<Value, String> {
         ));
     }
     let bytes = std::fs::read(&path).map_err(|e| format!("read failed: {e}"))?;
-    let media =
-        image_media_type(&bytes).ok_or("not a PNG / JPEG / GIF / WebP (checked by magic bytes)")?;
+    // BMP 先转 PNG 再发（见 `bmp_to_png` 的注释），其它格式按魔数直发。
+    let (media, bytes) = match image_media_type(&bytes) {
+        Some(media) => (media, bytes),
+        None => match bmp_to_png(&bytes) {
+            Some(png) => ("image/png", png),
+            None => {
+                return Err(
+                    "not a PNG / JPEG / GIF / WebP / BMP (checked by magic bytes)".into(),
+                )
+            }
+        },
+    };
     Ok(json!({
         "type": "image",
         "source": {
@@ -10763,6 +10798,11 @@ impl TurnPhase {
         self == Self::Executing
     }
 
+    /// `Done` / `Interrupted` 是终态：到了这里这一轮不可能再产出任何东西。
+    fn is_terminal(self) -> bool {
+        matches!(self, Self::Done | Self::Interrupted)
+    }
+
     /// 合法迁移表（§待办 1-17 第 1 条）。`Done` / `Interrupted` 是终态。
     ///
     /// **不把 `Planning → Executing` 写进去**：一旦本轮被判为「先解释」，同一轮内
@@ -10802,6 +10842,28 @@ fn set_turn_phase(cur: &mut TurnPhase, next: TurnPhase, question_seq: u64) {
         ));
     }
     *cur = next;
+    // 相位事实同步给 UI（见 `emit_turn_phase`）：`result` 可能丢，这条路不依赖它。
+    emit_turn_phase(next, question_seq);
+}
+
+/// 回合相位事件（用户 2026-12-05：「任务已结束仍显示进行中」必须根本修复）。
+///
+/// 为什么需要它：UI 的 `busy` 只靠 `result` 解除，而 `result` 走 stdout，一旦那次写入
+/// 丢掉（管道瞬时满 / 句柄被换 / 宿主重启），这一轮就永远停在「进行中」，用户只能再发
+/// 一句去撞它 —— 这正是「重复发送 3 次」的成因。日志里「回合状态 q1: Executing → Done」
+/// 一直是对的，只是那个事实从来没到过 UI。
+///
+/// 现在相位每次变化都额外发一条 `turn_phase`，`Done` / `Interrupted` 自带终态语义，
+/// UI 拿到就能收口。它比 `result` 早一步（`set_turn_phase(Done)` 在 emit(result) 之前），
+/// 所以**不依赖** `result` 那条路是否成功。
+fn emit_turn_phase(phase: TurnPhase, question_seq: u64) {
+    let _ = question_seq;
+    emit(json!({
+        "type": "system",
+        "subtype": "turn_phase",
+        "phase": phase.as_str(),
+        "terminal": phase.is_terminal(),
+    }));
 }
 
 fn run_query(
@@ -14708,6 +14770,27 @@ mod tests {
 
     /// 会话 id（A11）：形态 `sess_<pid>_<毫秒>`，且**同进程内恒定**。
     ///
+    /// `TurnPhase::is_terminal` 是 UI 收口的唯一硬判据（见 `_finishByPhase`）：
+    /// 若把 `Executing` 误判成终态，正在跑的回合会被立刻掐掉；把 `Done` 漏判，
+    /// 「任务已结束仍显示进行中」就回来了（用户 2026-12-05 报告第 3 次）。
+    #[test]
+    fn turn_phase_terminal_set_is_exact() {
+        assert!(TurnPhase::Done.is_terminal());
+        assert!(TurnPhase::Interrupted.is_terminal());
+        for phase in [
+            TurnPhase::Idle,
+            TurnPhase::Planning,
+            TurnPhase::AwaitingUser,
+            TurnPhase::Executing,
+        ] {
+            assert!(
+                !phase.is_terminal(),
+                "{} 不是终态，UI 不能据此收口",
+                phase.as_str()
+            );
+        }
+    }
+
     /// 恒定这件事是硬要求：它要能和前端用量记录、agent 落盘日志对上「同一次运行」——
     /// 若每次取值都新生成（比如误用 `now()` 当场拼），那这些记录就永远对不上，
     /// 比用 `""` 还糟（看起来有值、实际无意义）。
@@ -17269,6 +17352,34 @@ mod tests {
         assert_eq!(image_media_type(b"BM......"), None, "BMP 不该被放行");
         assert_eq!(image_media_type(b"II*\0"), None, "TIFF 不该被放行");
         assert_eq!(image_media_type(b"not an image"), None);
+
+        // BMP 不再被「跳过」：读进来就转成 PNG 发给端点（用户 2026-12-05 口径）。
+        let mut bmp_path = std::env::temp_dir();
+        bmp_path.push(format!("lunac-bmp-{}.bmp", std::process::id()));
+        ::image::RgbaImage::from_pixel(6, 4, ::image::Rgba([12, 34, 56, 255]))
+            .save_with_format(&bmp_path, ::image::ImageFormat::Bmp)
+            .expect("写测试 BMP");
+        let bmp_block = json!({
+            "type": "image",
+            "source": { "type": "file", "path": bmp_path.to_string_lossy().to_string() },
+        });
+        let (bmp_blocks, bmp_notes) = collect_image_blocks(&[bmp_block]);
+        assert!(bmp_notes.is_empty(), "BMP 不该再产生「附件被跳过」");
+        assert_eq!(bmp_blocks.len(), 1);
+        assert_eq!(bmp_blocks[0]["source"]["media_type"], "image/png");
+        let converted = base64::engine::general_purpose::STANDARD
+            .decode(bmp_blocks[0]["source"]["data"].as_str().unwrap())
+            .unwrap();
+        assert!(
+            converted.starts_with(&[0x89, b'P', b'N', b'G']),
+            "转码后要是真 PNG"
+        );
+        assert_eq!(
+            ::image::load_from_memory(&converted).unwrap().to_rgba8(),
+            ::image::RgbaImage::from_pixel(6, 4, ::image::Rgba([12, 34, 56, 255])),
+            "像素要逐点一致（无损伤）"
+        );
+        let _ = std::fs::remove_file(&bmp_path);
 
         let dir = std::env::temp_dir().join(format!("lunac-img-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
