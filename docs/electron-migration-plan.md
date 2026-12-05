@@ -1,6 +1,6 @@
 # Lunac v3 Electron Migration Master Plan (Windows + Linux, Zero Rust Core Rewrite)
 
-> **Status**: ACTIVE (`EM-14` next)  
+> **Status**: ACTIVE (`EM-15` next)  
 > **Owner**: Autonomous Lunac Agent (sequential micro-work-order execution, 1 `EM-xx` per commit)  
 > **Reference Implementation**: `app-flutter/` (kept 100% intact and read-only as visual/behavioral spec until `EM-24` cutover)  
 > **Runtime Compatibility Guarantee**: 100% compatible with existing 5+1 runtime directory layout (`data / config / state / extensions / workspace / cache`), `config/ai.json`, `state/mind.db`, `state/chat.db`, and `core-agent` (`agent.exe`).
@@ -237,8 +237,9 @@ D:\cc\lunac-master\
     - Markdown Preview with virtualized tables, KaTeX, clickable anchors, and raw/preview toggle.
   - **Verify**: `npm run typecheck` + Vitest tests for missing-snapshot fallback and Markdown preview rendering.
 
-- [ ] **`EM-14` — Interactive Terminal (`xterm.js` + FitAddon + WebSocket PTY)**
+- [x] **`EM-14` — Interactive Terminal (`xterm.js` + FitAddon + WebSocket PTY)** (verified)
   - **Scope**: `app-electron/src/renderer/windows/preview/TerminalView.tsx`.
+  - **Verified**: `npm run typecheck` (exit 0); `npx vitest run` (28 files / 186 tests passed) with a real `lunac-daemon` PTY echo test (`echo lunac-em14-ok` over `/ws/terminal/:id`, 1.8s); `cargo test --manifest-path lunac-daemon/Cargo.toml` (17/17) after adding resize/input control frames.
   - **Requirements**:
     - Full ASCII + CJK IME + resize (`ResizeObserver` -> PTY cols/rows WS message) + copy/paste + theme-synced palette on both Windows ConPTY and Linux PTY.
   - **Verify**: `npm run typecheck` + automated PTY echo test via `lunac-daemon`.

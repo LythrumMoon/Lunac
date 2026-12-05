@@ -96,9 +96,30 @@ pub fn serve_ws(mut stream: TcpStream, id: &str, headers: &str, root: &Path) -> 
             }
             Ok(Some((0x1, payload))) => {
                 if let Ok(text) = String::from_utf8(payload) {
-                    let _ = terminal::write_json(
-                        &json!({ "id": id, "data": text }).to_string(),
-                    );
+                    let control = serde_json::from_str::<Value>(&text).ok();
+                    let mut handled = false;
+                    if let Some(value) = control {
+                        match value.get("type").and_then(Value::as_str) {
+                            Some("resize") => {
+                                let _ = terminal::resize_json(&value.to_string());
+                                handled = true;
+                            }
+                            Some("input") => {
+                                if let Some(data) = value.get("data").and_then(Value::as_str) {
+                                    let _ = terminal::write_json(
+                                        &json!({ "id": id, "data": data }).to_string(),
+                                    );
+                                }
+                                handled = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !handled {
+                        let _ = terminal::write_json(
+                            &json!({ "id": id, "data": text }).to_string(),
+                        );
+                    }
                 }
             }
             Ok(Some(_)) => {}

@@ -3074,3 +3074,39 @@ button {
   font-size: 12.5px;
   line-height: 1.5;
 }
+
+/* ------------------------------------------------------------------ */
+/* TerminalView                                                        */
+/* ------------------------------------------------------------------ */
+
+.lunac-terminal {
+  position: relative;
+  height: 100%;
+  min-height: 0;
+  padding: 6px;
+  background: var(--lunac-terminal);
+}
+
+.lunac-terminal[hidden] {
+  display: none;
+}
+
+.lunac-terminal__host {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+
+.lunac-terminal .xterm {
+  height: 100%;
+  padding: 0;
+}
+
+.lunac-terminal .xterm-viewport {
+  background: transparent !important;
+}
+
+.lunac-terminal .xterm-screen {
+  width: 100%;
+  height: 100%;
+}
