@@ -1,6 +1,6 @@
 # Lunac v3 Electron Migration Master Plan (Windows + Linux, Zero Rust Core Rewrite)
 
-> **Status**: ACTIVE (`EM-09` next)  
+> **Status**: ACTIVE (`EM-10` next)  
 > **Owner**: Autonomous Lunac Agent (sequential micro-work-order execution, 1 `EM-xx` per commit)  
 > **Reference Implementation**: `app-flutter/` (kept 100% intact and read-only as visual/behavioral spec until `EM-24` cutover)  
 > **Runtime Compatibility Guarantee**: 100% compatible with existing 5+1 runtime directory layout (`data / config / state / extensions / workspace / cache`), `config/ai.json`, `state/mind.db`, `state/chat.db`, and `core-agent` (`agent.exe`).
@@ -190,8 +190,9 @@ D:\cc\lunac-master\
     - Upward-scroll-only auto-load earlier turns + horizontally centered `Scroll to Bottom` button + bright `[Copy] [Fork] · tokens · tok/s · elapsed` answer footer.
   - **Verify**: `npm run typecheck` + Vitest tests (deduped drawer, lazy collapse DOM count = 0, clickable path pills).
 
-- [ ] **`EM-09` — Input Card, Intent Orchestrator (`ConvergedTaskCard`), Docked Strip & In-Place Approvals**
+- [x] **`EM-09` — Input Card, Intent Orchestrator (`ConvergedTaskCard`), Docked Strip & In-Place Approvals** (verified)
   - **Scope**: `app-electron/src/renderer/windows/chat/{ChatInputCard.tsx,IntentOrchestrator.ts,ConvergedTaskCard.tsx,DockedStatusStrip.tsx,ApprovalDock.tsx}`.
+  - **Verified**: `npm run typecheck` (exit 0); `npx vitest run` (18 files / 120 tests passed) covering orchestrator triage, 5s hover-pausable countdown, burst coalescing, deterministic TodoWrite seed, 6-line input card/BMP thumbs/effort pills/slash commands, dock pills, and tool + multi-page question approvals with Stop.
   - **Requirements**:
     - Raised input card (`minLines: 6` wide default, Persona quick-switcher top-left, image thumbnails incl. BMP support, bottom toolbar: `+`, Model + 4 inline Thinking Effort pills, Run Mode selector, Send/Stop button).
     - Port `<5ms` `IntentOrchestrator` (`direct` vs `orchestrated`), `5s` hover-pausable `ConvergedTaskCard`, automatic burst follow-up coalescing, checklist-only user bubble with hover-for-raw-prompt (`225d33c` parity), and `ConvergedPlan <-> TodoWrite` sync.
