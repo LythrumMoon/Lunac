@@ -1,6 +1,6 @@
 # Lunac v3 Electron Migration Master Plan (Windows + Linux, Zero Rust Core Rewrite)
 
-> **Status**: ACTIVE (`EM-07` next)  
+> **Status**: ACTIVE (`EM-08` next)  
 > **Owner**: Autonomous Lunac Agent (sequential micro-work-order execution, 1 `EM-xx` per commit)  
 > **Reference Implementation**: `app-flutter/` (kept 100% intact and read-only as visual/behavioral spec until `EM-24` cutover)  
 > **Runtime Compatibility Guarantee**: 100% compatible with existing 5+1 runtime directory layout (`data / config / state / extensions / workspace / cache`), `config/ai.json`, `state/mind.db`, `state/chat.db`, and `core-agent` (`agent.exe`).
@@ -171,8 +171,9 @@ D:\cc\lunac-master\
 
 ### Phase 2 — Core AI Workbench (100% Visual & Functional Parity)
 
-- [ ] **`EM-07` — Chat Store, Parallel Session Rail & Activity Indicators**
+- [x] **`EM-07` — Chat Store, Parallel Session Rail & Activity Indicators** (verified)
   - **Scope**: `app-electron/src/renderer/{stores/chatStore.ts,windows/chat/SessionSidebar.tsx}`.
+  - **Verified**: `npm run typecheck` (exit 0); `npx vitest run` (12 files / 80 tests passed) covering parallel slot non-crosstalk (distinct `chat1..N`, activity/file isolation, other sessions keep running), retry preserving modified files/count, and the 224px rail with 40px drag strip, activity glyphs, file chip, one-click resume and auto-collapse.
   - **Requirements**:
     - Port multi-session state machine (`running / waiting_approval / resumable / completed`), per-slot isolation (`chat0..N`), switching/creating sessions while another runs, and retry-without-reverting-files (`e57a686` parity).
     - Build `224px` `SessionSidebar.tsx` (`新建对话` & `AI 设置` below `40px` drag strip, live per-session task activity icons, file count chip, 1-click resume, auto-collapse `< 760px` or when Preview opens).
