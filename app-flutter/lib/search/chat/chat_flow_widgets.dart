@@ -459,21 +459,6 @@ String _categoryCountText(String category, int count) {
   }
 }
 
-/// 全对话统计（对话顶端常驻条用）。
-class _SessionStats {
-  const _SessionStats({
-    required this.durationMs,
-    required this.fails,
-    required this.created,
-    required this.edited,
-  });
-
-  final int? durationMs;
-  final int fails;
-  final int created;
-  final int edited;
-}
-
 /// 「待办任务大抽屉」（用户 2026-11-20 口径）。
 ///
 /// 一个任务段把**思考过程 / 工具调用 / 命令执行 / 审批**收进同一个可折叠容器：
