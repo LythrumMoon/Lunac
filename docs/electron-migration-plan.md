@@ -1,6 +1,6 @@
 # Lunac v3 Electron Migration Master Plan (Windows + Linux, Zero Rust Core Rewrite)
 
-> **Status**: ACTIVE (`EM-13` next)  
+> **Status**: ACTIVE (`EM-14` next)  
 > **Owner**: Autonomous Lunac Agent (sequential micro-work-order execution, 1 `EM-xx` per commit)  
 > **Reference Implementation**: `app-flutter/` (kept 100% intact and read-only as visual/behavioral spec until `EM-24` cutover)  
 > **Runtime Compatibility Guarantee**: 100% compatible with existing 5+1 runtime directory layout (`data / config / state / extensions / workspace / cache`), `config/ai.json`, `state/mind.db`, `state/chat.db`, and `core-agent` (`agent.exe`).
@@ -228,8 +228,9 @@ D:\cc\lunac-master\
     - Draggable reorderable tab bar + persistent open-tab state across preview hide/reopen + empty-state quick actions (`打开文件` / `打开终端`).
   - **Verify**: `npm run typecheck` + Vitest tests for tab reorder & tree navigation.
 
-- [ ] **`EM-13` — Monaco Code Editor, Red/Green Split Diff & Markdown Preview**
+- [x] **`EM-13` — Monaco Code Editor, Red/Green Split Diff & Markdown Preview** (verified)
   - **Scope**: `app-electron/src/renderer/windows/preview/{MonacoFileView.tsx,MonacoDiffView.tsx,MarkdownPreview.tsx}`.
+  - **Verified**: `npm run typecheck` (exit 0); `npx vitest run` (26 files / 178 tests passed) covering missing-snapshot fallback with banner, split/inline red-green diff + hunk nav, Markdown KaTeX/anchors/tasks/virtualized tables and raw/preview toggle.
   - **Requirements**:
     - Integrate Monaco Editor (multi-language highlighting, large-file smooth scroll, dirty state + Save/Discard) and Monaco DiffEditor (inline/split red-green diff + hunk prev/next navigation + `Edit / Diff` toggle).
     - **Unblock Guarantee**: When `change_review` returns `no_snapshot` for any readable file on disk, ALWAYS fall back cleanly to `MonacoFileView` / `MarkdownPreview` with a subtle top info banner (`暂无本次会话 Diff 快照，当前以文件视图展示`) — never block preview!
