@@ -1,6 +1,6 @@
 # Lunac v3 Electron Migration Master Plan (Windows + Linux, Zero Rust Core Rewrite)
 
-> **Status**: ACTIVE (`EM-02` next)  
+> **Status**: ACTIVE (`EM-03` next)  
 > **Owner**: Autonomous Lunac Agent (sequential micro-work-order execution, 1 `EM-xx` per commit)  
 > **Reference Implementation**: `app-flutter/` (kept 100% intact and read-only as visual/behavioral spec until `EM-24` cutover)  
 > **Runtime Compatibility Guarantee**: 100% compatible with existing 5+1 runtime directory layout (`data / config / state / extensions / workspace / cache`), `config/ai.json`, `state/mind.db`, `state/chat.db`, and `core-agent` (`agent.exe`).
@@ -116,8 +116,9 @@ D:\cc\lunac-master\
     - Cross-platform clean (`#[cfg(windows)]` guards where Win32-only modules exist so Linux `cargo check` compiles).
   - **Verify**: `cargo test --manifest-path lunac-daemon/Cargo.toml` + `cargo check --manifest-path app-flutter/rust/Cargo.toml` (0 warnings).
 
-- [ ] **`EM-02` — Daemon Routes: Core, Search, Settings, Appearance, AI Settings & Mind Graph**
+- [x] **`EM-02` — Daemon Routes: Core, Search, Settings, Appearance, AI Settings & Mind Graph** (verified)
   - **Scope**: `lunac-daemon/src/routes/{core.rs,settings.rs,mind.rs}`.
+  - **Verified**: `cargo test --manifest-path lunac-daemon/Cargo.toml` (13 unit + 1 real-endpoint `em02` integration test, `LUNAC_DATA_DIR` temp root); `RUSTFLAGS="-D warnings" cargo check --manifest-path app-flutter/rust/Cargo.toml` (0 warnings); `cargo test --manifest-path core-agent/Cargo.toml compaction` (73/73, 1 ignored).
   - **Requirements**:
     - Expose JSON endpoints wrapping existing `lunac_core` functions for:
       - Search / App launch / Recency / Clipboard / System catalog / Workspace picker;

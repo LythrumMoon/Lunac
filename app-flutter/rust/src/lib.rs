@@ -16,23 +16,23 @@ use std::sync::Once;
 
 use serde_json::json;
 
-mod agent;
-mod appearance;
-mod auto_start;
+pub mod agent;
+pub mod appearance;
+pub mod auto_start;
 // 能力市场 / 铸造厂（CMD-092，Stage 4A）：`abi: 3` 清单 + 原子安装 + 多镜像竞速 +
 // 认知图自动挂载。`pub` 是为了让宿主侧测试 / 诊断直接调用安装器。
 pub mod capability_pack;
 mod change_review;
 mod chat_history;
-mod chat_settings;
+pub mod chat_settings;
 mod child_job;
-mod clipboard;
-mod clipboard_history;
+pub mod clipboard;
+pub mod clipboard_history;
 mod clipboard_payload;
-mod convert;
+pub mod convert;
 mod crash;
 mod cron;
-mod hotkey;
+pub mod hotkey;
 mod image_pattern;
 mod library;
 // 统一认知库（CMD-088）：与 library.rs 共用同一个 SQLite WAL 库，新增
@@ -44,7 +44,7 @@ pub mod mind_graph;
 pub mod mind_embed;
 mod log;
 mod mcp_bridge;
-mod mcp_config;
+pub mod mcp_config;
 mod media_lib;
 mod memo;
 mod memory;
@@ -62,7 +62,7 @@ mod pet_voice;
 mod plan_archive;
 mod player;
 // 安装目录布局（CMD-047A）：六个顶层桶的唯一真相源，其余模块一律从 `paths::*` 取路径。
-mod paths;
+pub mod paths;
 mod plugin_market;
 // 插件存储（v1 `plugin_kv` 的 v2 等价物，docs/todo.md §M5z-补69）：
 // `<exe 根>/ModuleData/plugins/<id>/kv.json`，配额 + 原子写。
@@ -72,7 +72,7 @@ mod plugin_runtime;
 // 插件开发工具链（轨道 H，docs/todo.md §M5z-补69）：授权账本 + 安装 + 构建 + 停止。
 mod plugin_toolchain;
 mod proxy;
-mod recency;
+pub mod recency;
 mod resource_hub;
 // 后台 ComputerUse 会话的宿主侧视图（CMD-041，2026-12-30）：只**读**
 // `<temp>/lunac-cu/<id>/` 下的 latest.json / latest.jpg，并**写** control.json 与
@@ -82,12 +82,12 @@ mod sandbox;
 mod security_ledger;
 // 会话轨迹导出（docs/todo.md §待办 3-28.12）：会话 → NDJSON 事件行（脱敏 + 截断）。
 mod session_export;
-mod settings;
+pub mod settings;
 mod single_instance;
-mod skills_admin;
+pub mod skills_admin;
 // 技能安装前的安全闸（docs/todo.md §待办 3-28.9）：注入 / 凭据 / 危险命令的启发式扫描。
 mod skill_scan;
-mod system_catalog;
+pub mod system_catalog;
 // 通用后台任务队列（docs/todo.md §待办 3-28.16 ①，2026-11-16）：重建 v1 丢失的
 // `task_queue.rs` —— worker 只读档单发 agent，契约与 core-agent 的 TaskEnqueue 一致。
 mod task_queue;
@@ -95,7 +95,7 @@ mod terminal;
 mod translate;
 mod tuning;
 mod tuning_probe;
-mod usage;
+pub mod usage;
 mod vscode_bridge;
 
 /// ABI 版本：Dart 侧启动时校验，避免 DLL 与 Dart 代码错配时静默读错内存。

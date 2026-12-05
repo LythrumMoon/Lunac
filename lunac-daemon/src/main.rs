@@ -9,10 +9,12 @@
 //! `--parent-pid` process disappears.
 
 mod auth;
+mod routes;
 mod ws;
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -40,6 +42,8 @@ fn main() {
 fn run() -> Result<(), String> {
     let args = parse_args()?;
     let token = auth::new_token();
+    let root = routes::data_root();
+    routes::prepare(&root);
     let listener = TcpListener::bind(("127.0.0.1", args.port))
         .map_err(|e| format!("bind 127.0.0.1:{}: {e}", args.port))?;
     listener
@@ -70,8 +74,9 @@ fn run() -> Result<(), String> {
         match listener.accept() {
             Ok((stream, _peer)) => {
                 let token = token.clone();
+                let root = root.clone();
                 thread::spawn(move || {
-                    if let Err(err) = handle_connection(stream, &token) {
+                    if let Err(err) = handle_connection(stream, &token, &root) {
                         eprintln!("lunac-daemon: connection: {err}");
                     }
                 });
@@ -203,41 +208,86 @@ fn process_alive(pid: u32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
-fn read_request(stream: &mut TcpStream) -> io::Result<String> {
+struct HttpRequest {
+    method: String,
+    target: String,
+    headers: String,
+    body: Vec<u8>,
+}
+
+fn read_request(stream: &mut TcpStream) -> io::Result<HttpRequest> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut buffer = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
-    loop {
+    let header_end = loop {
         let read = stream.read(&mut chunk)?;
         if read == 0 {
-            break;
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed before headers",
+            ));
         }
         buffer.extend_from_slice(&chunk[..read]);
-        if buffer.windows(4).any(|window| window == b"\r\n\r\n".as_slice()) {
-            break;
+        if let Some(position) = find_header_end(&buffer) {
+            break position;
         }
         if buffer.len() > MAX_HEADER_BYTES {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "request headers too large"));
         }
-    }
-    Ok(String::from_utf8_lossy(&buffer).to_string())
-}
-
-fn parse_request(request: &str) -> Option<(String, String)> {
-    let first = request.lines().next()?;
-    let mut parts = first.split_whitespace();
-    let method = parts.next()?;
-    let target = parts.next()?;
-    let _version = parts.next()?;
-    let path = target.split('?').next().unwrap_or(target);
-    Some((method.to_ascii_uppercase(), path.to_string()))
-}
-
-fn header_section(request: &str) -> &str {
-    let Some((head, _body)) = request.split_once("\r\n\r\n") else {
-        return request;
     };
-    head.split_once("\r\n").map(|(_line, headers)| headers).unwrap_or("")
+
+    let headers = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+    let mut parts = headers
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing request method"))?
+        .to_ascii_uppercase();
+    let target = parts
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing request target"))?
+        .to_string();
+    let _version = parts
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP version"))?;
+
+    let content_length = content_length(&headers)?;
+    let body_start = header_end + 4;
+    let mut body = buffer.get(body_start..).unwrap_or(&[]).to_vec();
+    if body.len() < content_length {
+        let mut rest = vec![0u8; content_length - body.len()];
+        stream.read_exact(&mut rest)?;
+        body.extend_from_slice(&rest);
+    }
+    body.truncate(content_length);
+    Ok(HttpRequest { method, target, headers, body })
+}
+
+fn find_header_end(buffer: &[u8]) -> Option<usize> {
+    buffer.windows(4).position(|window| window == b"\r\n\r\n".as_slice())
+}
+
+fn content_length(headers: &str) -> io::Result<usize> {
+    for line in headers.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        let length = value
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid content-length"))?;
+        if length > 2 * 1024 * 1024 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "request body too large"));
+        }
+        return Ok(length);
+    }
+    Ok(0)
 }
 
 fn http_response(status: &str, body: &str) -> String {
@@ -256,9 +306,9 @@ fn write_response(stream: &mut TcpStream, status: &str, body: &str) -> io::Resul
     stream.write_all(http_response(status, body).as_bytes())
 }
 
-/// Handle one accepted TCP connection. Public so the EM-01 tests can drive the
-/// real HTTP/WS paths without starting a detached process.
-pub fn handle_connection(mut stream: TcpStream, token: &str) -> io::Result<()> {
+/// Handle one accepted TCP connection. Public so the EM-01/EM-02 tests can
+/// drive the real HTTP/WS paths without starting a detached process.
+pub fn handle_connection(mut stream: TcpStream, token: &str, root: &Path) -> io::Result<()> {
     let request = match read_request(&mut stream) {
         Ok(request) => request,
         Err(_) => {
@@ -267,32 +317,27 @@ pub fn handle_connection(mut stream: TcpStream, token: &str) -> io::Result<()> {
             return Ok(());
         }
     };
-    let Some((method, path)) = parse_request(&request) else {
-        write_response(&mut stream, "400 Bad Request", r#"{"error":"bad_request"}"#)?;
-        stream.shutdown(Shutdown::Both).ok();
-        return Ok(());
-    };
-    let headers = header_section(&request);
+    let path = routes::path_only(&request.target);
 
-    if !auth::authorized(headers, token) {
+    if !auth::authorized(&request.headers, token) {
         write_response(&mut stream, "401 Unauthorized", r#"{"error":"unauthorized"}"#)?;
         stream.shutdown(Shutdown::Both).ok();
         return Ok(());
     }
 
-    if method == "GET" && path == "/health" {
+    if request.method == "GET" && path == "/health" {
         write_response(&mut stream, "200 OK", r#"{"status":"idle"}"#)?;
         stream.shutdown(Shutdown::Both).ok();
         return Ok(());
     }
 
-    if method == "GET" && path == "/ws/events" {
-        if !ws::is_upgrade(headers) {
+    if request.method == "GET" && path == "/ws/events" {
+        if !ws::is_upgrade(&request.headers) {
             write_response(&mut stream, "400 Bad Request", r#"{"error":"websocket_upgrade_required"}"#)?;
             stream.shutdown(Shutdown::Both).ok();
             return Ok(());
         }
-        let key = ws::header_value(headers, "sec-websocket-key").unwrap_or("");
+        let key = ws::header_value(&request.headers, "sec-websocket-key").unwrap_or("");
         let accept = ws::accept_for(key);
         stream.write_all(ws::handshake_response(&accept).as_bytes())?;
         stream.write_all(&ws::text_frame(r#"{"type":"hello","status":"idle"}"#))?;
@@ -323,6 +368,13 @@ pub fn handle_connection(mut stream: TcpStream, token: &str) -> io::Result<()> {
         return Ok(());
     }
 
+    if path.starts_with("/api/") {
+        let response = routes::dispatch(root, &request.method, &request.target, &request.body);
+        write_response(&mut stream, response.status, &response.body)?;
+        stream.shutdown(Shutdown::Both).ok();
+        return Ok(());
+    }
+
     write_response(&mut stream, "404 Not Found", r#"{"error":"not_found"}"#)?;
     stream.shutdown(Shutdown::Both).ok();
     Ok(())
@@ -338,7 +390,7 @@ mod tests {
         let token = token.to_string();
         let handle = thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept");
-            handle_connection(stream, &token).expect("handle connection");
+            handle_connection(stream, &token, Path::new(".")).expect("handle connection");
         });
         (port, handle)
     }
