@@ -413,3 +413,72 @@ summary compaction **39 times across 117 continuous minutes**, water level sitti
   1. Audit `WM_CLOSE` / `WM_DESTROY` / `WM_NCDESTROY` in `plugin_window.cpp` to ensure `FlutterViewController` / message handlers are never invoked re-entrantly after teardown begins (guarding against `0xC0000005` / `0xC000041D` in `flutter_windows.dll` during secondary window close under Impeller OpenGLESSDF).
   2. After `CMD-129D` + `CMD-130A..D` are all committed, run `scripts/verify-v2.ps1 -Full` (13/13 checks, 0 warnings), verify `D:\Lunac\config\ai.json` SHA-256 unchanged, and report final readiness for `v1.0.6` release.
 - **Verification**: `scripts/verify-v2.ps1 -Full`.
+
+---
+
+### CMD-131 — Day-1 Telemetry-Driven Architecture Rethink: Zero-Crash Multi-Window Pool, Waterline Unstuck, Tiered Tool Prefix & Live Gen-7 Trace (`Status: OPEN`, Priority: P0)
+
+> **Evidence Base (2026-12-05 Day-1 Data)**:
+> 1. `v1.0.6.7` STILL crashed **4 times after `CMD-130D`** (`13:58 / 14:50 / 16:32 / 19:49`, dumping **4.06 GB** `.dmp`) at the exact same instruction: `flutter_windows.dll+0x1e220` (`0xC000041D` / `0xC0000005`) on secondary `PluginWindow` teardown under `Impeller (OpenGLESSDF)`.
+> 2. Context waterline stayed pinned at `0.89 -> 0.95` for **117 minutes** (`39` skipped compactions, `0` executed) because `SUMMARY_MIN_INPUT_CHARS = 8000` rejected `12 msgs / 5682 chars`.
+> 3. Every interactive session injects **65+ tools** + unchecked long-term memory (grew `2,332 -> 5,013` chars in 1 day), wasting ~10k+ prefix tokens & hurting tool accuracy.
+> 4. `LUNAC_SESSION_TRACE` was never exported by `agent.rs`, leaving `harness-trace.jsonl` at **0 bytes** for Day 1.
+>
+> Execute `CMD-131A -> CMD-131B -> CMD-131C -> CMD-131D` strictly **one sub-order at a time**, green tests + commit after each.
+
+---
+
+#### [x] `CMD-131A` — Eliminate `flutter_windows.dll+0x1e220` Crash & 1 GB Dump Bloat (Host Performance & Stability)
+- **Target Files**:
+  - `app-flutter/windows/runner/plugin_window.cpp`
+  - `app-flutter/windows/runner/flutter_window.cpp` (or `main.cpp` engine args)
+  - `app-flutter/rust/src/crash.rs` (minidump flags & retention)
+- **Requirements**:
+  1. **Hide-on-Close Window Pool (Stop Destroying Secondary Flutter Engines)**:
+     - For `PluginWindow` instances (`chat`, `music`, `convert`, etc.), closing the window hides it (`ShowWindow(hwnd, SW_HIDE)`) and notifies Dart to release heavy caches (turn widget cache / image cache) instead of destroying the secondary `FlutterViewController` / `FlutterEngine` mid-process. Only destroy engines cleanly on full host exit. This eliminates `flutter_windows.dll+0x1e220` multi-engine teardown UAF AND makes reopening `chat` instant (`0ms`).
+  2. **Switch Windows Flutter Rendering Backend Off Unstable Multi-Engine Impeller GL**:
+     - Pass `--no-enable-impeller` (or explicit Skia/ANGLE software-safe fallback flag supported by the bundled Flutter Windows engine) if multi-engine OpenGLESSDF instability persists, keeping GPU idle `< 1%` when hidden.
+  3. **Cap Minidump Size**:
+     - In `crash.rs`, switch `MiniDumpWriteDump` from `MiniDumpWithFullMemory` (~1 GB/file) to `MiniDumpNormal | MiniDumpWithThreadInfo` (~200 KB/file) and auto-prune `.dmp` files keeping only the latest 3.
+- **Verification**: `cargo test --manifest-path app-flutter/rust/Cargo.toml crash`, `flutter build windows --debug` (0 errors), open/close `chat` & `music` secondary windows 5× in a row with 0 `0xC000041D` crashes.
+
+---
+
+#### [ ] `CMD-131B` — Fix 117-Minute Context Waterline Deadlock & Enable Live Gen-7 Trace
+- **Target Files**:
+  - `core-agent/src/compaction.rs` (around line 905)
+  - `app-flutter/rust/src/agent.rs` (`apply_slot_env`)
+- **Requirements**:
+  1. **Waterline Guard Hybrid Fix (`compaction.rs:905`)**:
+     - Update `summary_compaction_worthwhile(droppable_msgs, rendered_chars, ratio)` to:
+       - Keep rejecting tiny noise (`droppable_msgs < 4 || rendered_chars < 1500` when `ratio < DROP_RATIO`),
+       - Lower normal threshold `SUMMARY_MIN_INPUT_CHARS` from `8000 -> 5000`,
+       - Add high-waterline override: `if ratio >= 0.90 && droppable_msgs >= 4 && rendered_chars >= 1500 { return true; }`.
+  2. **Enable `LUNAC_SESSION_TRACE` by Default (`agent.rs`)**:
+     - In `apply_slot_env`, export `LUNAC_SESSION_TRACE` pointing to `<cache>/logs/harness-trace.jsonl` (only if not already set in env) so Days 2–4 automatically record `cache_hit_ratio`, `repeat_read_hits`, `todo_scrub_*`, and `water_hold_*`.
+- **Verification**: Unit tests in `compaction.rs` (asserting `1 msg / 67 chars @ 0.90` still skipped, `12 msgs / 5682 chars @ 0.89` & `4 msgs / 1600 chars @ 0.91` trigger compaction) + `cargo test --manifest-path core-agent/Cargo.toml compaction` + `cargo test --manifest-path app-flutter/rust/Cargo.toml agent::`.
+
+---
+
+#### [ ] `CMD-131C` — Agent Architecture Rethink: Two-Tier Lazy Toolsets & Bounded Memory Injection
+- **Target Files**:
+  - `core-agent/src/tools.rs`
+  - `core-agent/src/main.rs`
+- **Requirements**:
+  1. **Two-Tier Tool Activation (Shrink Default Interactive Prefix by ~45%)**:
+     - Instead of dumping all 65+ tool JSON schemas into every interactive `DesktopFull` session, split tools into:
+       - **Tier-1 Always-Loaded Core (~22 tools)**: file/code/shell/search/git/todo/subagent/memory (`Read, Write, Edit, ApplyPatch, NotebookEdit, Cmd, PowerShell, SandboxExec, Glob, Grep, RepoMap, LSP, TodoWrite, TaskPhase, Agent, AskUserQuestion, WebSearch, WebFetch, Preview, SendUserFile, SessionSearch, MemorySearch`) + a lightweight **`LoadToolset(names: Vec<String>)`** meta-tool.
+       - **Tier-2 On-Demand Toolsets** (declared as a 5-line catalog in system prompt, loaded into the session tool list only when invoked via `LoadToolset` or matched by user intent): `pet` (`PetControl/PetGrowth/PetPersonaSuggest/PetModelConfig`), `desktop_ui` (`DesktopUi/ComputerUse/Screenshot`), `media_ocr` (`OcrImage/ImageMeasure/ImageAnnotate/ImageDiff`), `plugin_market` (`ResourceHub*/Source*/Plugin*`), `scheduler` (`Cron*/Task*`).
+     - Keep `CodingCore` (18 tools) and `LUNAC_TOOL_PROFILE=full` (legacy all-65 override) 100% intact.
+  2. **Bound Long-Term Memory Injection**:
+     - Cap auto-injected long-term memory in `main.rs` at `<= 2,400 chars` (top-ranked / most recent entries) so it never balloons unboundedly (`2,332 -> 5,013+ chars`).
+- **Verification**: Unit tests verifying default interactive profile starts with `<= 25` tool schemas, `LoadToolset(["media_ocr"])` dynamically exposes `OcrImage`, memory injection `<= 2400` chars, and `prefix_drifts == 0` when no toolset is loaded; `cargo test --manifest-path core-agent/Cargo.toml`.
+
+---
+
+#### [ ] `CMD-131D` — Day-2 Clean Verification & `v1.0.7` Release Gate
+- **Requirements**:
+  1. Run `scripts/verify-v2.ps1 -Full` (13/13 checks, 0 warnings).
+  2. Verify `D:\Lunac\cache\logs\harness-trace.jsonl` is created and populated after a real turn.
+  3. Verify `D:\Lunac\config\ai.json` SHA-256 unchanged, then report ready for `v1.0.7`.
+- **Verification**: `scripts/verify-v2.ps1 -Full`.

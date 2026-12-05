@@ -69,6 +69,9 @@ bool AttachmentWindow::OnCreate() {
   flutter::DartProject project(L"data");
   // Second entrypoint: lib/attachment_drawer_main.dart.
   project.set_dart_entrypoint("attachmentDrawerMain");
+  // CMD-131A：同主窗 / 插件窗，Impeller 用程序化开关关掉（环境变量开关在
+  // release 里不存在）。
+  project.set_impeller_switch(flutter::ImpellerSwitch::Disabled);
 
   controller_ = std::make_unique<flutter::FlutterViewController>(
       frame.right - frame.left, frame.bottom - frame.top, project);

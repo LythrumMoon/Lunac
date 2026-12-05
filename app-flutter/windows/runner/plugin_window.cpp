@@ -843,6 +843,10 @@ bool PluginWindow::OnCreate() {
   // Third entrypoint (main window / attachment drawer are the other two):
   // lib/plugin_window_main.dart.
   project.set_dart_entrypoint("pluginWindowMain");
+  // CMD-131A：副窗引擎也必须显式关 Impeller。release 构建里环境变量开关
+  // （`FLUTTER_ENGINE_SWITCH_n`）整段被编译掉，只有程序化开关有效；
+  // `flutter_windows.dll+0x1e220` 每次都崩在副窗 teardown 的 Impeller 路径上。
+  project.set_impeller_switch(flutter::ImpellerSwitch::Disabled);
 
   controller_ = std::make_unique<flutter::FlutterViewController>(
       frame.right - frame.left, frame.bottom - frame.top, project);

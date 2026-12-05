@@ -83,6 +83,11 @@ fn write_to_path(path: &std::path::Path, kind: &str, detail: &str) -> String {
 /// 整组，`.log` 和 `.dmp` 一起走），不会留下「只有 log 没有 dump」或反过来的半组。
 const CRASH_KEEP_DAYS: u64 = 14;
 const CRASH_KEEP_FILES: usize = 20;
+/// minidump 单独的更紧上限。
+///
+/// CMD-131A：即使把 dump 标志收窄到 `MiniDumpNormal | MiniDumpWithThreadInfo`，
+/// 也没理由留 20 份 —— 崩溃通常是同一个 bug 反复触发，最新 3 份足够复盘。
+const CRASH_KEEP_DUMPS: usize = 3;
 
 /// 清理过期崩溃文件，返回删掉的组数。失败一律忽略（清理不该影响崩溃记录本身）。
 pub fn cleanup_in(dir: &std::path::Path) -> usize {
@@ -123,25 +128,42 @@ pub fn cleanup_in(dir: &std::path::Path) -> usize {
     // 新的在前：文件名里的时间戳是定长、可直接字典序比较。
     groups.sort_by(|a, b| b.0.cmp(&a.0));
     let mut removed = 0;
+    // `.dmp` 单独再过一道「只留最新 3 份」的闸：日志按组保留 20 份没问题，
+    // 但 dump 是二进制大文件，留那么多只是白占磁盘。
+    let mut dumps_kept = 0usize;
     for (index, (_, files, mtime)) in groups.iter().enumerate() {
         let too_old = now
             .duration_since(*mtime)
             .map(|age| age > cutoff)
             .unwrap_or(false);
-        // 保留规则：**最近 14 天内**且**没超出最多 20 组**的都留下。
-        // 两条上限任一被突破才删（删的是整组：`.log` 与 `.dmp` 一起走，
-        // 不留「只有 log 没有 dump」的半组）。
-        let keep = index < CRASH_KEEP_FILES && !too_old;
-        if keep {
+        // 保留规则：**最近 14 天内**且**没超出最多 20 组**的组留下。
+        // 组一旦被淘汰，`.log` 与 `.dmp` 一起删（不留「只有 log 没有 dump」的半组）；
+        // 组留下但 dump 超出 `CRASH_KEEP_DUMPS` 时，只删该组的 `.dmp`，日志仍留 ——
+        // 一行崩溃抬头 + 异常码/偏移是排查的大部分价值，`.dmp` 只在需要看调用栈时才用。
+        let keep_group = index < CRASH_KEEP_FILES && !too_old;
+        // 组内的 `.dmp` 是否超编（只算组没被整组删掉的那些）。
+        let mut over_dump_quota = false;
+        if keep_group {
+            if files.iter().any(|p| p.extension().is_some_and(|e| e == "dmp")) {
+                dumps_kept += 1;
+                over_dump_quota = dumps_kept > CRASH_KEEP_DUMPS;
+            }
+        }
+        if keep_group && !over_dump_quota {
             continue;
         }
         let mut deleted = false;
         for path in files {
+            // 整组过期 ⇒ 全删；只是 dump 超编 ⇒ 只删这一组的 `.dmp`，日志留着。
+            if keep_group && path.extension().is_none_or(|e| e != "dmp") {
+                continue;
+            }
             if std::fs::remove_file(path).is_ok() {
                 deleted = true;
             }
         }
-        if deleted {
+        // 返回值只统计「整组被淘汰」的数量（dump 单删不算，日志还在）。
+        if deleted && !keep_group {
             removed += 1;
         }
     }
@@ -238,9 +260,16 @@ pub fn install_native_handler() {
         ) -> i32;
     }
 
-    /// `MiniDumpWithDataSegs | MiniDumpWithIndirectlyReferencedMemory`：够看栈与关键数据，
-    /// 又不会像 `MiniDumpWithFullMemory` 那样写出几个 GB。
-    const DUMP_FLAGS: u32 = 0x0000_0002 | 0x0000_0040;
+    /// `MiniDumpNormal | MiniDumpWithThreadInfo`：只留线程栈与线程信息（每个文件
+    /// **约 200 KB**），够定位崩在哪个模块的哪个偏移，又不会写出 1 GB。
+    ///
+    /// CMD-131A 修的是这里的常量本身：原值 `0x0000_0002` 被注释当成
+    /// `MiniDumpWithDataSegs`，但 Win32 的定义是
+    /// `MiniDumpNormal = 0x0`、`MiniDumpWithDataSegs = 0x1`、
+    /// **`MiniDumpWithFullMemory = 0x2`** —— 于是「以为写了 DataSegs、实际写了
+    /// 整进程内存」，一天 4 次崩溃就是 4 GB 的 `.dmp`。现在按真正的常量取
+    /// `MiniDumpNormal(0x0) | MiniDumpWithThreadInfo(0x1000)`。
+    const DUMP_FLAGS: u32 = 0x0000_0000 | 0x0000_1000;
     /// 让系统继续原来的处理（终止进程）。
     const EXCEPTION_EXECUTE_HANDLER: i32 = 1;
 
@@ -470,9 +499,23 @@ mod tests {
         );
         assert_eq!(
             left.iter().filter(|n| n.ends_with(".dmp")).count(),
-            20,
-            "minidump 要跟着日志成组清理，不能留半组"
+            CRASH_KEEP_DUMPS,
+            "minidump 有更紧的独立上限（只留最新 {CRASH_KEEP_DUMPS} 份）"
         );
+        // 被砍掉 dump 的那些组，`.log` 仍按 20 组上限保留 —— 不能连日志一起删。
+        assert_eq!(
+            left.iter()
+                .filter(|n| n.starts_with("crash-") && n.ends_with(".log"))
+                .count(),
+            20,
+            "dump 超编只删 .dmp，对应的 .log 要留着"
+        );
+        for i in 24 - CRASH_KEEP_DUMPS + 1..25 {
+            assert!(
+                left.contains(&format!("crash-20261101-{i:06}.dmp")),
+                "最新的 {CRASH_KEEP_DUMPS} 份 dump 必须都在（缺 {i}）"
+            );
+        }
         assert!(left.contains(&"lunac-2026-11-01.log".to_string()), "普通日志不归它管");
         assert!(left.contains(&"session.marker".to_string()), "会话标记不归它管");
         // 最新的那组必须还在。
