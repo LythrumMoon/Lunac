@@ -236,6 +236,38 @@ List<String> _tableCells(String line) {
 
 /// 把整段正文拆成块。空行只用来断段，不产出空块。
 List<ChatBlock> parseChatBlocks(String source) {
+  if (source.isEmpty) {
+    return const <ChatBlock>[];
+  }
+  // CMD-130C：解析结果按正文缓存 —— 滚动 / 展开 / 侧栏刷新都会重跑解析，
+  // 长回答一次几万字符，每帧重解析是纯浪费。命中就返回**同一份**不可变结果。
+  final cached = _blockCache[source];
+  if (cached != null) {
+    return cached;
+  }
+  final parsed = _parseChatBlocksUncached(source);
+  // 只缓存不太大的正文：流式长文每帧都变，缓存它只会不断淘汰别人。
+  if (source.length <= 20000) {
+    if (_blockCache.length >= _blockCacheMax) {
+      _blockCache.clear();
+    }
+    _blockCache[source] = parsed;
+  }
+  return parsed;
+}
+
+/// 解析缓存上限（条数）。超了整体清空 —— 简单的 O(1) 策略，不做 LRU 记账。
+const int _blockCacheMax = 64;
+final Map<String, List<ChatBlock>> _blockCache = <String, List<ChatBlock>>{};
+
+/// 清空 Markdown 解析缓存（换会话 / 新建对话 / 销毁时调用，避免跨会话留内存）。
+void clearChatMarkdownCache() => _blockCache.clear();
+
+/// 当前缓存条数（只看测试）。
+@visibleForTesting
+int get chatMarkdownCacheSize => _blockCache.length;
+
+List<ChatBlock> _parseChatBlocksUncached(String source) {
   final lines = source.replaceAll('\r\n', '\n').split('\n');
   final blocks = <ChatBlock>[];
   var i = 0;

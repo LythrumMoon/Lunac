@@ -675,14 +675,8 @@ class _TaskDrawerState extends State<_TaskDrawer> {
                   ),
                   if (widget.busy) ...[
                     const SizedBox(width: 8),
-                    SizedBox(
-                      width: 10,
-                      height: 10,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 1.5,
-                        color: LunacColors.accent,
-                      ),
-                    ),
+                    // CMD-130C：变频脉冲替代 60fps 转圈（见 `SteppedPulse`）。
+                    SteppedPulse(size: 10, color: LunacColors.accent),
                   ],
                 ],
               ),
@@ -732,14 +726,20 @@ class _TurnProcessCollapse extends StatefulWidget {
   const _TurnProcessCollapse({
     super.key,
     required this.itemCount,
-    required this.children,
+    this.childrenBuilder,
   });
 
   /// 这一回合执行过程里的步骤数（折叠行上的 N）。
   final int itemCount;
 
-  /// 执行过程条目（任务抽屉 / 思考 / 命令组），只在展开时挂载。
-  final List<Widget> children;
+  /// 执行过程条目（任务抽屉 / 思考 / 命令组）的**惰性**构造器（CMD-130C）。
+  ///
+  /// 折叠态下这个函数根本不会被调用 —— 调用方因此不必为了画一行标题去实例化
+  /// 上百个工具 Widget。
+  final List<Widget> Function()? childrenBuilder;
+
+  /// 已构造好的条目（老调用点 / 测试用）。给了 [childrenBuilder] 就忽略它。
+  List<Widget> _buildChildren() => childrenBuilder?.call() ?? const <Widget>[];
 
   @override
   State<_TurnProcessCollapse> createState() => _TurnProcessCollapseState();
@@ -807,7 +807,7 @@ class _TurnProcessCollapseState extends State<_TurnProcessCollapse> {
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: widget.children,
+                children: widget._buildChildren(),
               ),
             ),
         ],
@@ -1955,14 +1955,8 @@ class _SubagentTaskCardState extends State<_SubagentTaskCard> {
   /// 状态标记：跑着是细转圈，其余三态各一个确定性的字（不带颜文字 / emoji）。
   Widget _statusMark(SubagentRun run) {
     if (run.running) {
-      return SizedBox(
-        width: 12,
-        height: 12,
-        child: CircularProgressIndicator(
-          strokeWidth: 1.5,
-          color: LunacColors.accent,
-        ),
-      );
+      // CMD-130C：变频脉冲替代 60fps 转圈。
+      return SteppedPulse(size: 12, color: LunacColors.accent);
     }
     if (run.error.trim().isNotEmpty) {
       return Icon(Icons.close, size: 13, color: LunacColors.danger);

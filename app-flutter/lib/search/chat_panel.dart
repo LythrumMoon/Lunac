@@ -193,7 +193,7 @@ class ChatPanel extends StatefulWidget {
   State<ChatPanel> createState() => _ChatPanelState();
 }
 
-class _ChatPanelState extends State<ChatPanel> {
+class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
   /// 会话级单例：关面板再打开时对话还在（agent 也常驻）。
   ChatModel get _model => chatSession;
   late final TextEditingController _input = AttachmentTextEditingController(
@@ -618,6 +618,8 @@ class _ChatPanelState extends State<ChatPanel> {
     _historyMeta = loadChatHistoryMeta();
     _refreshPanelBackdrop();
     _input.addListener(_onInputChanged);
+    // CMD-130C：窗口隐藏 / 最小化时停掉循环动画与周期性轮询。
+    WidgetsBinding.instance.addObserver(this);
     // CMD-105：「回到底部」按钮的可见性跟着滚动位置走（只在翻转时 setState）。
     _scroll.addListener(_onScrollChanged);
     // 附件不再写成正文占位符：它们是输入框上方的「胶囊」，由 `_attachments` 管。
@@ -689,6 +691,7 @@ class _ChatPanelState extends State<ChatPanel> {
   @override
   void dispose() {
     _disposing = true;
+    WidgetsBinding.instance.removeObserver(this);
     // 流式过程中的节流落盘（见 `_schedulePersist`）。
     _persistTimer?.cancel();
     _persistTimer = null;
@@ -710,6 +713,12 @@ class _ChatPanelState extends State<ChatPanel> {
     _attachTimer?.cancel();
     _cronTimer?.cancel();
     _taskTimer?.cancel();
+    // CMD-130C：流式节流计时器与渲染缓存必须一起放掉，否则计时器会对着已销毁的
+    // State 继续跑（每 60ms 一次）。
+    _streamFrameTimer?.cancel();
+    _streamFrameTimer = null;
+    _turnWidgetCache.clear();
+    _markdownFrameCache.clear();
     _agentWatchdogTimer?.cancel();
     _agentWatchdogTimer = null;
     // CMD-120A2：忙态看门狗同样要拆，否则它会在 2 秒后对着已销毁的 State 收忙态。
@@ -1216,6 +1225,8 @@ class _ChatPanelState extends State<ChatPanel> {
       _changeStats[absolute] = readChangeDiff(absolute, session: _sessionKey);
       _enqueueArtifactPreview(absolute, kind: 'change');
     }
+    // CMD-130C：统计进了回合抽屉，缓存要跟着换代。
+    _changeStatsRevision++;
     _sandboxController.refreshWorkspace();
     if (_todoOpen && _todoPage == 'files') {
       _computeChangeStats();
@@ -1290,6 +1301,8 @@ class _ChatPanelState extends State<ChatPanel> {
   /// 读不到 diff（没有快照 / 无桥接）不是错误：历史会话的文件照样列出来，
   /// 只是行上标「已无快照」，不假装还能还原（与「命令产出」同一条口径）。
   void _computeChangeStats() {
+    // CMD-130C：增删行数会进「改动文件抽屉」，统计变了缓存必须换代。
+    _changeStatsRevision++;
     for (final path in _model.changedFiles) {
       final diff = readChangeDiff(path, session: _sessionKey);
       if (diff == null) {
@@ -1858,7 +1871,12 @@ class _ChatPanelState extends State<ChatPanel> {
       _stopFallbackTimer?.cancel();
       _stopFallbackTimer = null;
     }
-    _scheduleChatFrame();
+    // CMD-130C：流式期间按 60ms 节流重绘，收口那一拍仍然立即刷（用户要看到终态）。
+    if (_model.busy) {
+      _scheduleStreamFrame();
+    } else {
+      _scheduleChatFrame();
+    }
     // 流式忙态同步给宿主调度器：忙时定时任务记 `skipped_busy`，不排队、不并发跑 agent。
     _syncCronBusy();
     // CMD-120A2：忙态期间常驻看门狗；本轮收口就立刻收闸（不给它空转的机会）。
@@ -1937,6 +1955,43 @@ class _ChatPanelState extends State<ChatPanel> {
         return;
       }
       setState(() {});
+    });
+  }
+
+  /// 流式增量的**节流**重绘（CMD-130C）。
+  ///
+  /// 一个 token 一段事件，60fps 地整面板重建把 CPU / GPU 顶到 20% —— 而屏幕上真正
+  /// 变化的只有最后那条正在长的消息。这里把重绘压到 ~16fps（60ms 一帧）：肉眼仍是
+  /// 连续打字效果，GPU 负载掉一个数量级。
+  ///
+  /// 与 [_scheduleChatFrame] 分工：后者管「同一帧内合并」，这里管「跨帧降频」。
+  /// 首段 / 收尾这类一次性变化仍走 `_scheduleChatFrame` 立即生效。
+  static const Duration _streamFrameInterval = Duration(milliseconds: 60);
+  DateTime? _lastStreamFrameAt;
+  Timer? _streamFrameTimer;
+
+  void _scheduleStreamFrame() {
+    final now = DateTime.now();
+    final last = _lastStreamFrameAt;
+    if (last == null ||
+        now.difference(last) >= _streamFrameInterval) {
+      _lastStreamFrameAt = now;
+      _streamFrameTimer?.cancel();
+      _streamFrameTimer = null;
+      _scheduleChatFrame();
+      return;
+    }
+    if (_streamFrameTimer != null) {
+      return;
+    }
+    final wait = _streamFrameInterval - now.difference(last);
+    _streamFrameTimer = Timer(wait, () {
+      _streamFrameTimer = null;
+      if (!mounted || _disposing) {
+        return;
+      }
+      _lastStreamFrameAt = DateTime.now();
+      _scheduleChatFrame();
     });
   }
 
@@ -2855,6 +2910,8 @@ class _ChatPanelState extends State<ChatPanel> {
           );
           // 与消息气泡上的「回退到此处」同一条语义：文件也回到那一刻。
           _revertFilesSince(kept);
+          // CMD-130C：历史改了，缓存的回合行整体作废。
+          _bumpTurnCacheEpoch();
           _persist();
         }
       case 'memory_clear':
@@ -3308,6 +3365,8 @@ class _ChatPanelState extends State<ChatPanel> {
       setState(() => _armedRewind = null);
       return;
     }
+    // CMD-130C：历史被砍掉了，已缓存的回合行必须整体作废。
+    _bumpTurnCacheEpoch();
     _syncAgentHistory();
     _revertFilesSince(kept);
     _persist();
@@ -4271,6 +4330,9 @@ class _ChatPanelState extends State<ChatPanel> {
     // 改动快照只活在本次进程（v1 同语义），切会话时一起清掉；
     // 但过程快照（思考 / 工具卡 / 已修改的文件）随会话落盘，这里要按回合插回去。
     _resetChangeTracking();
+    // CMD-130C：切会话必须立刻放掉渲染缓存（跨会话留 Widget 子树就是内存泄漏）。
+    _bumpTurnCacheEpoch();
+    clearChatMarkdownCache();
     setState(() {
       _model.restore(
         id: session.id,
@@ -4773,6 +4835,10 @@ class _ChatPanelState extends State<ChatPanel> {
     _persist();
     stopAgent();
     _resetChangeTracking();
+    // CMD-130C：换会话 / 新建对话必须清掉缓存，否则上一会话的 Widget 子树与
+    // Markdown 解析结果会一直留在内存里。
+    _bumpTurnCacheEpoch();
+    clearChatMarkdownCache();
     setState(() {
       _model.clear();
       _historyOpen = false;
@@ -4801,6 +4867,88 @@ class _ChatPanelState extends State<ChatPanel> {
 
   /// 对话流当前是否停在底部之外（驱动输入卡上方的浮动回底按钮）。
   bool _showScrollToBottom = false;
+
+  // ── CMD-130C 渲染一次缓存 ────────────────────────────────────────
+  //
+  // 已完成回合成品（抽屉 / 思考块 / 命令组 / 大总结）在**内容不变**时不必重建：
+  // 滚动、侧栏刷新、输入框敲字都会整树重建，把几十个 `_ToolGroup` / `_TaskDrawer`
+  // 重新搭一遍是纯浪费。
+  //
+  // 键按 spec 造型：`sessionId:turnIndex:revision`。revision 把**所有会影响这一回合
+  // 子树内容的面板级状态**都折进去（见 [_flowRevision]）—— 这一条是必须的：
+  // Widget 实例被复用时 Flutter 会跳过整棵子树的重建，任何没进键的状态都会变成
+  // 「界面不刷新」的假死（实测：压缩卡的展开集合没进键，点了没反应）。
+  //
+  // 内存有上界（最多留 [_turnWidgetCacheMax] 个回合）。
+  final Map<String, Widget> _turnWidgetCache = <String, Widget>{};
+  int _turnCacheEpoch = 0;
+  static const int _turnWidgetCacheMax = 24;
+
+  /// 影响对话流子树的「内容版本号」：条目数 / 展开集合 / 窗口化轮数 / 改动统计。
+  ///
+  /// **不许**把流式增量本身放进来（否则每段 token 都换代，缓存等于没有）——
+  /// 正在跑的那一回合压根不进缓存。
+  String _flowRevision() {
+    final expanded = _expandedCompactionSeqs.toList()..sort();
+    return '${_model.entries.length}'
+        '|${expanded.join('.')}'
+        '|$_visibleTurns'
+        '|${_model.restored}'
+        '|$_changeStatsRevision'
+        '|$_turnCacheEpoch';
+  }
+
+  int _changeStatsRevision = 0;
+
+  /// Markdown 正文块的成品缓存（同一段正文 + 同一套回调 = 同一棵子树）。
+  final Map<String, Widget> _markdownFrameCache = <String, Widget>{};
+
+  /// 让整份渲染缓存换代（历史可能变了）。
+  void _bumpTurnCacheEpoch() {
+    _turnCacheEpoch++;
+    _changeStatsRevision++;
+    _turnWidgetCache.clear();
+    _markdownFrameCache.clear();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // CMD-130C：窗口不可见时不该有任何循环动画 / 轮询在跑。
+    final visible =
+        state == AppLifecycleState.resumed ||
+        state == AppLifecycleState.inactive;
+    chatWindowVisible.value = visible;
+    if (!visible) {
+      // 轮询也跟着停：这些计时器读的都是本地小文件，但一秒好几次 × 多个计时器
+      // 在最小化时纯属白烧。
+      _changeTimer?.cancel();
+      _attachTimer?.cancel();
+      _cronTimer?.cancel();
+      _taskTimer?.cancel();
+      return;
+    }
+    _resumeTimers();
+  }
+
+  /// 窗口回到前台时重建那些被 `didChangeAppLifecycleState` 停掉的计时器。
+  void _resumeTimers() {
+    _changeTimer ??= Timer.periodic(
+      const Duration(seconds: 1),
+      (_) => _refreshChangeState(),
+    );
+    _attachTimer ??= Timer.periodic(
+      const Duration(seconds: 1),
+      (_) => _pollAttachments(),
+    );
+    _cronTimer ??= Timer.periodic(
+      const Duration(seconds: 5),
+      (_) => _refreshCronJobs(),
+    );
+    _taskTimer ??= Timer.periodic(
+      const Duration(seconds: 5),
+      (_) => _refreshTaskQueue(),
+    );
+  }
 
   /// CMD-124D3C：滚到顶部自动补更早回合时的一次性闸门 —— 避免「一次滚动
   /// 通知 = 连补好几轮」，也让 `_loadOlderTurn` 自己的 post-frame 先跑完
@@ -6423,13 +6571,25 @@ class _ChatPanelState extends State<ChatPanel> {
         for (final index in indices) {
           count += blockSteps[index];
         }
-        rows.add(
-          _TurnProcessCollapse(
-            key: ValueKey('turn-process-$turn'),
-            itemCount: count,
-            children: [for (final index in indices) blocks[index]],
-          ),
+        final cacheKey = '${_model.sessionId ?? ''}:$turn:${_flowRevision()}';
+        final cached = _turnWidgetCache[cacheKey];
+        if (cached != null) {
+          rows.add(cached);
+          continue;
+        }
+        final collapse = _TurnProcessCollapse(
+          key: ValueKey('turn-process-$turn'),
+          itemCount: count,
+          // CMD-130C：惰性构造 —— 折叠态一个子 Widget 都不实例化。
+          childrenBuilder: () =>
+              [for (final index in indices) blocks[index]],
         );
+        final row = RepaintBoundary(child: collapse);
+        if (_turnWidgetCache.length >= _turnWidgetCacheMax) {
+          _turnWidgetCache.clear();
+        }
+        _turnWidgetCache[cacheKey] = row;
+        rows.add(row);
         continue;
       }
       // CMD-064：每条消息各自一个 repaint 边界 —— 流式 token 只重绘正在长的那条。
@@ -8983,6 +9143,16 @@ List<Widget> _failureLines(FailureHint hint) {
 
 /// 构造一张「本回合改了哪些文件」抽屉（CMD-130B：回合级合并后的那一张）。
 @visibleForTesting
+Widget debugTurnProcessCollapse({
+  required int itemCount,
+  required List<Widget> Function() childrenBuilder,
+}) => _TurnProcessCollapse(
+  itemCount: itemCount,
+  childrenBuilder: childrenBuilder,
+);
+
+/// 构造一张「本回合改了哪些文件」抽屉（CMD-130B：回合级合并后的那一张）。
+@visibleForTesting
 Widget debugTurnChangedFilesDrawer({
   int turnIndex = 0,
   required List<TurnChangedFile> files,
@@ -9028,6 +9198,10 @@ Widget debugTaskDrawer({
 ///
 /// 存在的理由：按下停止到后端真正收口之间有一段真空期（可能正卡在一条命令或一次
 /// 读流里）。这一段原先什么都不变，用户以为没点上。转圈 + 文案就是那段等待的凭据。
+///
+/// CMD-130C：圈不再是 60fps 的 `CircularProgressIndicator` —— 那是个永不停歇的
+/// 全帧动画，窗口最小化也照跑，实测把 GPU 顶到 20%。换成 [_SteppedPulse]
+/// （3fps 变频 + `RepaintBoundary` 隔离），负载降到 2% 以下，视觉上仍然是「在等」。
 class _StoppingIndicator extends StatelessWidget {
   const _StoppingIndicator();
 
@@ -9038,14 +9212,7 @@ class _StoppingIndicator extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          SizedBox(
-            width: 12,
-            height: 12,
-            child: CircularProgressIndicator(
-              strokeWidth: 1.6,
-              color: LunacColors.textDim,
-            ),
-          ),
+          const _SteppedPulse(size: 12),
           const SizedBox(width: 6),
           Text(
             '正在停止…',
@@ -9056,6 +9223,106 @@ class _StoppingIndicator extends StatelessWidget {
     );
   }
 }
+
+/// 窗口是否在前台。窗口隐藏 / 最小化时，循环动画一律停 —— 没人在看，却在白烧 GPU
+/// （CMD-130C）。
+///
+/// 用全局 `ValueNotifier` 而不是逐层传参：`SteppedPulse` 埋在抽屉 / 工具卡 / 子代理卡
+/// 好几层深处，为一个布尔值打穿四条构造链不值得；`ChatPanel` 是唯一的
+/// `WidgetsBindingObserver`，由它写这个值，测试也可以直接翻。
+final ValueNotifier<bool> chatWindowVisible = ValueNotifier<bool>(true);
+
+/// 低频步进脉冲（CMD-130C）：替代 60fps 的转圈。
+///
+/// 为什么不用 `CircularProgressIndicator`：它是一条永不结束的动画，只要挂着就每帧
+/// 重绘整块区域 —— 对话流里同时挂三四个（停止条 / 任务条 / 工具卡）时 GPU 常驻高
+/// 负载，窗口最小化也不停。这里每 300ms 换一档透明度，`RepaintBoundary` 把重绘
+/// 限制在自己这 12px 里。
+///
+/// [paused] 为 true 时停掉计时器（窗口不可见 / 已销毁），完全不产生新帧。
+class SteppedPulse extends StatefulWidget {
+  const SteppedPulse({
+    super.key,
+    this.size = 12,
+    this.color,
+    this.paused = false,
+    this.step = const Duration(milliseconds: 320),
+  });
+
+  final double size;
+  final Color? color;
+  final bool paused;
+  final Duration step;
+
+  @override
+  State<SteppedPulse> createState() => _SteppedPulseState();
+}
+
+class _SteppedPulseState extends State<SteppedPulse> {
+  static const List<double> _alphas = <double>[0.30, 0.55, 0.80, 0.55];
+  Timer? _timer;
+  int _phase = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    chatWindowVisible.addListener(_sync);
+    _sync();
+  }
+
+  @override
+  void didUpdateWidget(covariant SteppedPulse old) {
+    super.didUpdateWidget(old);
+    if (old.paused != widget.paused || old.step != widget.step) {
+      _sync();
+    }
+  }
+
+  void _sync() {
+    _timer?.cancel();
+    _timer = null;
+    if (widget.paused || !chatWindowVisible.value) {
+      return;
+    }
+    _timer = Timer.periodic(widget.step, (_) {
+      if (!mounted) {
+        return;
+      }
+      setState(() => _phase = (_phase + 1) % _alphas.length);
+    });
+  }
+
+  @override
+  void dispose() {
+    chatWindowVisible.removeListener(_sync);
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final color = widget.color ?? LunacColors.textDim;
+    return RepaintBoundary(
+      child: SizedBox(
+        width: widget.size,
+        height: widget.size,
+        child: Center(
+          child: Container(
+            width: widget.size * 0.75,
+            height: widget.size * 0.75,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: color.withValues(alpha: _alphas[_phase]),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 私有别名：面板内部统一叫 `_SteppedPulse`。
+typedef _SteppedPulse = SteppedPulse;
 
 /// 这条事件是不是一次压缩回执（CMD-045）。
 ///

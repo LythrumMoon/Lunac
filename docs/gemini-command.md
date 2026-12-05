@@ -355,7 +355,7 @@
 
 ---
 
-#### [ ] `CMD-130C` — Render-Once Session Cache & GPU Load Reduction (20% -> <2%, Zero Jank)
+#### [x] `CMD-130C` — Render-Once Session Cache & GPU Load Reduction (20% -> <2%, Zero Jank)
 - **Target Files**:
   - `app-flutter/lib/search/chat_panel.dart` (around lines 634–850, 1912–1925, 6108–6410, 8999)
   - `app-flutter/lib/search/chat/chat_flow_widgets.dart` (around lines 681, 1023, 1750)

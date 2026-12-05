@@ -719,7 +719,8 @@ void main() {
         ),
       );
 
-      final dot = find.byType(CircularProgressIndicator);
+      // CMD-130C：忙碌点从 60fps 转圈换成变频脉冲（SteppedPulse）。
+      final dot = find.byType(SteppedPulse);
       expect(dot, findsOneWidget, reason: 'busy 时必须有一颗进度点');
       final box = tester.getRect(find.byType(InkWell).first);
       final center = tester.getCenter(dot);
@@ -1578,7 +1579,8 @@ void main() {
     await tester.pump();
 
     // 修复前：`flushSection` 在 busy 期间不熄灯 ⇒ 历史任务条也转（会找到 ≥ 2 个）。
-    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    // CMD-130C：忙碌点换成变频脉冲（SteppedPulse），判据不变。
+    expect(find.byType(SteppedPulse), findsOneWidget);
 
     chatSession.clear();
     chatSession.busy = false;
@@ -2820,7 +2822,77 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  // ── CMD-130B 回合级多文件抽屉 ────────────────────────────────────
+  // ── CMD-130C 渲染一次 / GPU 负载 ──────────────────────────────────
+
+  test('Markdown 解析结果按正文缓存，正文变了才重解析', () {
+    clearChatMarkdownCache();
+    expect(chatMarkdownCacheSize, 0);
+
+    final first = parseChatBlocks('## 标题\n\n正文 **加粗**');
+    expect(chatMarkdownCacheSize, 1);
+    final second = parseChatBlocks('## 标题\n\n正文 **加粗**');
+    expect(identical(first, second), isTrue, reason: '同一段正文必须命中缓存（同一份结果）');
+
+    parseChatBlocks('另一段正文');
+    expect(chatMarkdownCacheSize, 2);
+
+    // 超长正文不缓存：流式长文每帧都变，缓存它只会不断淘汰别人。
+    parseChatBlocks('x' * 20001);
+    expect(chatMarkdownCacheSize, 2, reason: '>20000 字符不入缓存');
+
+    clearChatMarkdownCache();
+    expect(chatMarkdownCacheSize, 0);
+  });
+
+  testWidgets('折叠态的执行过程条不构造子条目（惰性）', (tester) async {
+    var builds = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: debugTurnProcessCollapse(
+            itemCount: 9,
+            childrenBuilder: () {
+              builds++;
+              return const [Text('不应被构造的条目')];
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.text('执行过程 · 9 项'), findsOneWidget);
+    expect(builds, 0, reason: '折叠态一个子条目都不许实例化');
+    expect(find.text('不应被构造的条目'), findsNothing);
+
+    await tester.tap(find.text('执行过程 · 9 项'));
+    await tester.pump();
+    expect(builds, 1);
+    expect(find.text('不应被构造的条目'), findsOneWidget);
+  });
+
+  testWidgets('窗口隐藏时低频脉冲停掉计时器，回前台再恢复', (tester) async {
+    chatWindowVisible.value = true;
+    await tester.pumpWidget(
+      const MaterialApp(home: Scaffold(body: Center(child: SteppedPulse()))),
+    );
+    await tester.pump();
+    expect(find.byType(RepaintBoundary), findsWidgets);
+    // 计时器在跑：推进 3 档会触发 setState（不抛错即说明计时器活着）。
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump(const Duration(milliseconds: 400));
+
+    chatWindowVisible.value = false;
+    await tester.pump();
+    // 隐藏后再推进时间：没有计时器在跑，pumpAndSettle 能一次收干净。
+    await tester.pumpAndSettle(const Duration(milliseconds: 100));
+    expect(tester.takeException(), isNull);
+
+    chatWindowVisible.value = true;
+    await tester.pump();
+    await tester.pumpWidget(const SizedBox.shrink());
+    chatWindowVisible.value = true;
+  });
 
   testWidgets('同一回合改同一个文件两次：只有一张抽屉、一行、一个 Review', (tester) async {
     await pumpAtWidth(
