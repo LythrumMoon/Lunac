@@ -24,7 +24,7 @@ win:
   extraResources:
     - from: ../lunac-daemon/target/release/lunac-daemon.exe
       to: lunac-daemon.exe
-    - from: ../crates/lunac-core/target/release/WebView2Loader.dll
+    - from: ../lunac-daemon/target/release/WebView2Loader.dll
       to: WebView2Loader.dll
     - from: ../crates/lunac-core/src/pet/host.html
       to: pet/host.html

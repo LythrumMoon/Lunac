@@ -27,7 +27,7 @@ function daemonEnvironment(root: string): NodeJS.ProcessEnv {
     Object.keys(process.env).find((key) => key.toUpperCase() === "PATH") ?? "PATH";
   const dllDirs = [
     path.dirname(daemonPath),
-    path.resolve(process.cwd(), "../crates/lunac-core/target/debug"),
+    path.resolve(process.cwd(), "../lunac-daemon/target/debug"),
     path.resolve(process.cwd(), "../mingw64/bin"),
   ];
   return {

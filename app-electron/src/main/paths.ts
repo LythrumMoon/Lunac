@@ -47,7 +47,7 @@ export function daemonEnv(
   const pathKey = Object.keys(baseEnv).find((key) => key.toUpperCase() === "PATH") ?? "PATH";
   const extra = [
     path.dirname(executable),
-    path.resolve(appPath, "../crates/lunac-core/target/debug"),
+    path.resolve(appPath, "../lunac-daemon/target/debug"),
     path.resolve(appPath, "../mingw64/bin"),
   ];
   const inherited = baseEnv[pathKey] ?? "";
