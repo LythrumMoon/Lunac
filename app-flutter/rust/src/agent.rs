@@ -924,8 +924,7 @@ pub fn launch_spec_for_slot(root: &Path, raw_slot: &str) -> Result<LaunchSpec, S
 /// `<root>/cache/agent-<slot>/worktrees`（`LUNAC_WORKTREES_DIR`），所以每个槽的
 /// `tool-outputs/` / `images/` / 决策账本 / worktree 都留在自己的子树里。
 fn apply_slot_env(env: &mut Vec<(&'static str, String)>, root: &Path, slot: &str) {
-    match slot {
-        SLOT_MAIN => {
+    match slot {        SLOT_MAIN => {
             // 外部 MCP 服务器（BUG FIX）：`config/mcp.json` 与 `config/ai.json` 同目录，
             // v2 之前没注入这个变量，于是「.mcp.json 里配好了却一个都连不上」。
             let mcp = root.join("config").join("mcp.json");
@@ -1019,6 +1018,24 @@ fn apply_slot_env(env: &mut Vec<(&'static str, String)>, root: &Path, slot: &str
             drop_env(env, "LUNAC_MCP_FILE");
         }
     }
+    // CMD-131B：Gen-7 遥测默认开。写进共享的 `cache/logs/harness-trace.jsonl`，
+    // 这样 `verify-v2` / 后续 4 天复盘都能读到真实的 `cache_hit_ratio` /
+    // `repeat_read_hits` / `todo_scrub_*` / `water_hold_*`。宿主显式给过
+    // `LUNAC_SESSION_TRACE` 时不覆盖（外部实验仍可指到自己的文件）。
+    if env.iter().all(|(key, _)| *key != "LUNAC_SESSION_TRACE")
+        && std::env::var_os("LUNAC_SESSION_TRACE").is_none()
+    {
+        set_env(
+            env,
+            "LUNAC_SESSION_TRACE",
+            session_trace_path(root).display().to_string(),
+        );
+    }
+}
+
+/// Gen-7 遥测文件的唯一落点：`<root>/cache/logs/harness-trace.jsonl`。
+fn session_trace_path(root: &Path) -> PathBuf {
+    crate::paths::logs_dir(root).join("harness-trace.jsonl")
 }
 
 /// `main` 槽的启动信息（老入口；`cron.rs` / `task_queue.rs` 用它拉同一套环境）。
@@ -2002,5 +2019,31 @@ mod tests {
 
         let line = line.expect("expected at least one JSON event");
         assert!(line.contains("\"type\""), "not a protocol event: {line}");
+    }
+
+    #[test]
+    fn session_trace_path_is_under_cache_logs() {
+        let root = Path::new("D:/Lunac");
+        let path = session_trace_path(root);
+        assert_eq!(path.file_name().and_then(|name| name.to_str()), Some("harness-trace.jsonl"));
+        let logs = path.parent().expect("logs dir");
+        assert_eq!(logs.file_name().and_then(|name| name.to_str()), Some("logs"));
+        assert_eq!(
+            logs.parent().and_then(|dir| dir.file_name()).and_then(|name| name.to_str()),
+            Some("cache")
+        );
+    }
+
+    #[test]
+    fn apply_slot_env_does_not_override_an_existing_trace_path() {
+        let root = Path::new("D:/Lunac");
+        let mut env = vec![("LUNAC_SESSION_TRACE", "custom.jsonl".to_string())];
+        apply_slot_env(&mut env, root, SLOT_MAIN);
+        assert_eq!(
+            env.iter()
+                .find(|(key, _)| *key == "LUNAC_SESSION_TRACE")
+                .map(|(_, value)| value.as_str()),
+            Some("custom.jsonl")
+        );
     }
 }

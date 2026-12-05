@@ -150,7 +150,25 @@ pub(crate) const SUMMARY_MAX_INPUT_CHARS: usize = 48_000;
 ///
 /// CMD-064：从 200 提到 8_000 —— 丢 1–3 条短消息触发一次 20s 的 LLM 摘要，
 /// 摘要本身还会把上下文**撑大**、把前缀缓存打到 0%，净收益为负。
-pub(crate) const SUMMARY_MIN_INPUT_CHARS: usize = 8_000;
+///
+/// CMD-131B：8_000 → 5_000。8_000 在真实会话里是**卡死水位**的直接原因：
+/// `agent-2026-12-05.log` 一手证据是一条会话连续 `39` 次
+/// `跳过摘要压缩：可丢 12 条 / 5682 字（阈值 6 条 / 8000 字），水位 0.85 -> 0.95`
+/// —— 5682 字明明有 12 条、内容也不算少，只是差 2318 字没够着阈值，于是
+/// **一次都没压**，水位在 0.89–0.95 之间空了 117 分钟。5_000 让这种形态能过，
+/// 同时仍拦住 CMD-064 关心的「几条短消息」形态（那是靠下面的
+/// `SUMMARY_MIN_DROP_FLOOR_CHARS` / 条数闸拦的，不是靠这个数）。
+pub(crate) const SUMMARY_MIN_INPUT_CHARS: usize = 5_000;
+/// 高水位覆盖档的下限：可丢条数 / 渲染字数。
+///
+/// CMD-131B：水位一旦到 `HIGH_WATERLINE_RATIO`，就**放弃「值不值得」的算计** ——
+/// 「省一次调用」和「水位顶到 0.95 之后每轮都 400 或直接丢光历史」不是同一量级的
+/// 代价。但「放弃算计」不等于「什么都压」：`< 4` 条或 `< 1500` 字仍是纯噪音
+/// （那正是 CMD-069 实测事故的形态：丢 2 条、摘要回退 0 字，却把前缀缓存打到 0%）。
+pub(crate) const SUMMARY_MIN_DROP_FLOOR_MSGS: usize = 4;
+pub(crate) const SUMMARY_MIN_DROP_FLOOR_CHARS: usize = 1_500;
+/// 高水位线：到这个水位就不再挑三拣四（`SUMMARY_RATIO` 是 0.85，`DROP_RATIO` 是 0.95）。
+pub(crate) const HIGH_WATERLINE_RATIO: f64 = 0.90;
 /// 至少丢掉这么多条消息才值得做摘要（与上面的字符阈值同时满足）。
 pub(crate) const SUMMARY_MIN_DROPPED_MSGS: usize = 4;
 /// CMD-069：**自动摘要压缩**（轮首 0.85 水位）的最少可丢条数。
@@ -902,12 +920,24 @@ pub(crate) fn droppable_summary_window(history: &[Value]) -> (usize, usize) {
 /// token 还不够重发一次前缀。因此正常水位下要求同时满足「>= 6 条」与
 /// 「渲染后 >= `SUMMARY_MIN_INPUT_CHARS`」；只有到紧急水位 `DROP_RATIO` 才放宽
 /// （那时不压可能直接 400，安全性优先）。
+///
+/// CMD-131B：加了一档**高水位覆盖**。三档从上到下判：
+///   1. `ratio >= DROP_RATIO`（0.95）—— 紧急线，无条件压，不压就是 400；
+///   2. `ratio >= HIGH_WATERLINE_RATIO`（0.90）且过了噪音地板（4 条 / 1500 字）
+///      —— 压。理由是实测死锁：0.90 以上还继续算计「省一次调用」毫无意义，
+///      因为水位不会自己降回去，每一轮都要重发同样大的前缀；
+///   3. 其余 —— 回到 CMD-069 的算计（6 条 且 5000 字）。
 pub(crate) fn summary_compaction_worthwhile(
     droppable_msgs: usize,
     rendered_chars: usize,
     ratio: f64,
 ) -> bool {
     if ratio >= DROP_RATIO {
+        return true;
+    }
+    let above_noise_floor = droppable_msgs >= SUMMARY_MIN_DROP_FLOOR_MSGS
+        && rendered_chars >= SUMMARY_MIN_DROP_FLOOR_CHARS;
+    if ratio >= HIGH_WATERLINE_RATIO && above_noise_floor {
         return true;
     }
     droppable_msgs >= SUMMARY_MIN_SUMMARY_DROPPED_MSGS
@@ -2760,7 +2790,8 @@ mod tests {
         assert_eq!(SUMMARY_RATIO, 0.85);
         // 丢 1–3 条短消息绝不值得一次摘要调用。
         assert!(SUMMARY_MIN_DROPPED_MSGS >= 4);
-        assert_eq!(SUMMARY_MIN_INPUT_CHARS, 8_000);
+        // CMD-131B：8_000 → 5_000。实测 12 条 / 5682 字被 8000 一直拦下。
+        assert_eq!(SUMMARY_MIN_INPUT_CHARS, 5_000);
 
         let budget = 100_000f64;
         // 0.80 预算：过瘦身水位、未过摘要水位 ⇒ 只瘦身、不调模型。
@@ -2786,9 +2817,19 @@ mod tests {
         // 事故形态：2 条 / 0 字正文 ⇒ 跳过。
         assert!(!summary_compaction_worthwhile(2, 0, SUMMARY_RATIO));
         // 条数不够，正文再大也跳过（缓存作废与正文大小无关）。
-        assert!(!summary_compaction_worthwhile(5, 50_000, 0.90));
-        // 条数够、正文不够 ⇒ 跳过。
-        assert!(!summary_compaction_worthwhile(6, SUMMARY_MIN_INPUT_CHARS - 1, 0.90));
+        // CMD-131B：这条只能在**高水位以下**验 —— 0.90 起进了覆盖档，5 条 / 50000 字
+        // 是「条数不多但正文很大」，那时该压（见 high_waterline_overrides_the_char_threshold）。
+        assert!(!summary_compaction_worthwhile(
+            5,
+            50_000,
+            HIGH_WATERLINE_RATIO - 0.01
+        ));
+        // CMD-131B：0.90 现在是高水位覆盖档，得降到它下面才能验「条数够、正文不够」。
+        assert!(!summary_compaction_worthwhile(
+            6,
+            SUMMARY_MIN_INPUT_CHARS - 1,
+            HIGH_WATERLINE_RATIO - 0.01
+        ));
         // 两个阈值同时满足才放行。
         assert!(summary_compaction_worthwhile(
             SUMMARY_MIN_SUMMARY_DROPPED_MSGS,
@@ -2798,6 +2839,40 @@ mod tests {
         // 紧急水位不再拦：安全性优先。
         assert!(summary_compaction_worthwhile(2, 0, DROP_RATIO));
         assert!(!summary_compaction_worthwhile(2, 0, DROP_RATIO - 0.01));
+    }
+
+    /// CMD-131B：0.90 以上不再被 `SUMMARY_MIN_INPUT_CHARS` 卡住（117 分钟死锁的根因）。
+    ///
+    /// 一手证据 `agent-2026-12-05.log` 03:40–05:34：连续 39 次
+    /// `跳过摘要压缩：可丢 12 条 / 5682 字（阈值 6 条 / 8000 字），水位 0.89 -> 0.95`。
+    /// 条数早就够了，只差 2318 字没够着 8000 ⇒ 一次都没压 ⇒ 水位停在 0.89–0.95。
+    #[test]
+    fn high_waterline_overrides_the_char_threshold() {
+        // 实测形态：12 条 / 5682 字。8000 阈值下必然被拒（旧行为），5000 + 高水位下放行。
+        assert!(
+            summary_compaction_worthwhile(12, 5_682, HIGH_WATERLINE_RATIO),
+            "0.90 水位 + 12 条 / 5682 字必须压，否则重演 117 分钟死锁"
+        );
+        // 高水位以下同一份内容仍走旧算计：5682 > 5000 ⇒ 过（阈值降到 5000 的直接效果）。
+        assert!(summary_compaction_worthwhile(12, 5_682, SUMMARY_RATIO));
+        // 高水位 + 条数够但正文是纯噪音 ⇒ 仍然拒绝（不放宽到「什么都压」）。
+        assert!(!summary_compaction_worthwhile(
+            SUMMARY_MIN_DROP_FLOOR_MSGS,
+            SUMMARY_MIN_DROP_FLOOR_CHARS - 1,
+            HIGH_WATERLINE_RATIO
+        ));
+        // 高水位 + 正文够但条数不足噪音地板 ⇒ 仍然拒绝。
+        assert!(!summary_compaction_worthwhile(
+            SUMMARY_MIN_DROP_FLOOR_MSGS - 1,
+            900_000,
+            HIGH_WATERLINE_RATIO
+        ));
+        // 刚好踩到噪音地板的两条边都必须放行（判据是 >=，不是 >）。
+        assert!(summary_compaction_worthwhile(
+            SUMMARY_MIN_DROP_FLOOR_MSGS,
+            SUMMARY_MIN_DROP_FLOOR_CHARS,
+            HIGH_WATERLINE_RATIO
+        ));
     }
 
     /// CMD-069：预检必须与 `compact_history` 的丢弃边界同口径 —— 只数可丢窗口，
