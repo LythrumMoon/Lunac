@@ -325,9 +325,9 @@ if (-not $NoBuild) {
     Invoke-Checked "agent.exe build" $CoreAgent $CargoExe @("build", "--release")
     Invoke-Checked "lunac-daemon build" $DaemonDir $CargoExe @("build", "--release")
 
-    $dll = Join-Path $Root "app-flutter\rust\target\release\WebView2Loader.dll"
+    $dll = Join-Path $Root "crates\lunac-core\target\release\WebView2Loader.dll"
     if (-not (Test-Path $dll)) {
-        $debugDll = Join-Path $Root "app-flutter\rust\target\debug\WebView2Loader.dll"
+        $debugDll = Join-Path $Root "crates\lunac-core\target\debug\WebView2Loader.dll"
         if (-not (Test-Path $debugDll)) { throw "WebView2Loader.dll not found (release or debug target)." }
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dll) | Out-Null
         Copy-Item $debugDll $dll -Force

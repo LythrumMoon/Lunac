@@ -5437,8 +5437,12 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
         decoration: BoxDecoration(
           color: LunacColors.surface,
           border: Border.all(color: LunacColors.border),
-          borderRadius: const BorderRadius.vertical(
-            bottom: Radius.circular(12),
+          // CMD-101：独立插件窗的外缘 10px 圆角（与 Win11 DWM 圆角同形）；
+          // 内嵌在主窗里时顶边与上层贴合，保持直角。预览 / 对话之间的竖向
+          // 粘合线（`chat-preview-splitter`）始终是直角，不跟着圆。
+          borderRadius: BorderRadius.vertical(
+            top: Radius.circular(widget.windowControls == null ? 0.0 : 10.0),
+            bottom: const Radius.circular(10),
           ),
         ),
         foregroundDecoration: BoxDecoration(
@@ -5785,7 +5789,7 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
     );
   }
 
-  /// 顶栏左上角的人格切换器：`[badge] 当前 AI 人格 ▾`。
+  /// 输入卡左上角的人格切换器：`[badge] 当前 AI 人格 ▾`（CMD-101 从顶栏搬入）。
   ///
   /// 只列 `ai` / `both` 作用域的预设；`管理人格…` 直接把 AI 设置定位到「人格」栏。
   Widget _buildPersonaSwitcher() {

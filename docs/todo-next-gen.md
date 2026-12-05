@@ -30,7 +30,7 @@
 
 ## Stage 3 — 统一认知底座（`Node + Edge`）与慢回路演化（Stage 3A 后端内核已完成）
 
-- [x] **3.1 `library.db` 升级为 `Node + Edge` 认知图谱（`CMD-088`）**：新增 `app-flutter/rust/src/mind_graph.rs`（零新 crate，与 `library.db` 共库向后兼容，FTS5 trigram 索引），统一 `Persona / Episode / Semantic / Procedure(Skill) / Capability(Tool)` 五类节点。
+- [x] **3.1 `library.db` 升级为 `Node + Edge` 认知图谱（`CMD-088`）**：新增 `crates/lunac-core/src/mind_graph.rs`（零新 crate，与 `library.db` 共库向后兼容，FTS5 trigram 索引），统一 `Persona / Episode / Semantic / Procedure(Skill) / Capability(Tool)` 五类节点。
 - [x] **3.2 落实 Edge 边界治理 4 条硬不变量（`CMD-088`）**：强类型 6 类有向边白名单、`ai`/`pet`/`project` 作用域防火墙、`allowed_tools` 权限单调不提权、LTC 动态时间常数 $\tau$ 衰减与 `contradicts` 截断（13/13 单测全绿，200 节点 + 400 边多跳检索 `<= 30ms`）。
 - [x] **3.3 后台慢回路沉淀接口与人类主权确认闸门（`CMD-088`）**：`consolidate_episode`（Titans 惊奇度 `>= 0.65` 写入 `mind_proposals`，永不静默篡改活跃人格/技能）+ `review_proposal_json` + 4 个 `ffi_str_guard` FFI 接口（338/338 100% 守卫覆盖）。
 - [x] **3.4 Stage 3B（前后端全链路已接通，`CMD-089`、`CMD-114`）**：`chat_history.rs` 保存/删除会话与 `chat_settings.rs` 保存人格已 fail-open 接通 `mind_graph`；AI 设置页新增「认知与演进」面板（`mind_graph.dart` / `ai_settings_mind_pane.dart`），落地人类主权提案审批 UI（`mind_proposals` 批准/拒绝）、端侧向量覆盖率与重建入口、以及默认关闭的可选自举演进开关。
@@ -98,3 +98,11 @@
 - [ ] **6.2 `CMD-129B` — Per-Todo 节点上下文折叠/洗刷（根治后段智力下降）**：在 `core-agent/src/{compaction,main,harness}.rs` 实现确定性、零 LLM 调用的已完成子任务只读噪声折叠（保留改码 diff 与测试回执、冻结系统前缀 `prefix_drifts == 0`），每完成一个 Todo 释放 70%–80% 中间 `Read`/`Grep` 噪声。
 - [ ] **6.3 `CMD-129C` — `mind_graph` 大文件结构索引卡（根治步数膨胀）**：针对 `>= 1,500` 行或高频读取大文件（如 `chat_panel.dart`、`main.rs`），慢回路自动沉淀 `<= 25` 行符号/行号索引卡（`mtime_ms` 失效刷新），后续任务直达精确行号区间。
 - [ ] **6.4 `CMD-129D` — 4 天自主运行 Gen-7 遥测闭环与 `v1.0.6` 验收**：扩展 `harness-trace.jsonl`（10 MB 轮转）记录每回合 Todo 折叠节省、热点读文件与探针护栏命中数据，作为未来 **Gen-7** 演化分析的真实工作日志数据集。
+
+---
+
+## Stage 7 - v3 Electron cutover (EM-24)
+
+- [x] **7.1 Source layout**: `app-flutter/rust` promoted to `crates/lunac-core`; the Dart/C++ Flutter shell moved to `archive/app-flutter/`. `lunac-daemon`, Electron build config and tests now resolve the shared core from the new crate path.
+- [x] **7.2 Release chain**: `scripts/build-release-v3.ps1` / `scripts/build-release-v3.sh` / `scripts/verify-v3.ps1` are the only release and verification entry points. The v2 Flutter scripts stay as historical references next to the archived shell.
+- [x] **7.3 v2.0.0 tag**: cutover commit tagged `v2.0.0`; clean-clone verification must not reference `archive/app-flutter/`.

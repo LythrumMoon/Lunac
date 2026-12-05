@@ -2,7 +2,18 @@
 
 Windows 桌面启动器 / 搜索工具。按全局热键唤出搜索栏，搜本机应用、内置插件与 AI 助手，回车直达。
 
-基于 **Tauri 2 + WebView2** 构建，常驻系统托盘，窗口高度由内容实测驱动。
+基于 **Electron 33 + React 19 + TypeScript** 的桌面壳，核心能力在共享 Rust crate `lunac_core`（`crates/lunac-core`），
+经本机 `lunac-daemon` 提供 HTTP/WS；Agent 后端为 `core-agent`（`agent.exe`）。
+
+源码布局（v3）：
+
+| 路径 | 内容 |
+|------|------|
+| `app-electron/` | Electron 主进程、preload、React 渲染层 |
+| `lunac-daemon/` | 本机 HTTP/WS 服务，封装 `lunac_core` |
+| `crates/lunac-core/` | 共享 Rust 核心（原 `app-flutter/rust`，已提升为独立 crate） |
+| `core-agent/` | Agent 后端 `agent.exe` |
+| `archive/app-flutter/` | v2 Flutter/Dart/C++ 壳，保留作历史参考，不参与 v3 构建 |
 
 ---
 
@@ -66,7 +77,7 @@ Windows 桌面启动器 / 搜索工具。按全局热键唤出搜索栏，搜本
 | 依赖 | 要求 | 说明 |
 |------|------|------|
 | Windows | 10 / 11（x64） | 仅支持 Windows |
-| WebView2 Runtime | 任意版本 | Win11 自带；Win10 若缺失由安装包自动补装 |
+| WebView2 Runtime | 不需要 | Electron 自带 Chromium；`WebView2Loader.dll` 仅供 `lunac_core` 链接，随安装包分发 |
 
 安装包为单文件 NSIS（当前用户级安装，不需要管理员权限）。所有缓存与业务数据落在 **exe 安装根目录**下，卸载时一并清除。
 
@@ -74,18 +85,22 @@ Windows 桌面启动器 / 搜索工具。按全局热键唤出搜索栏，搜本
 
 | 依赖 | 版本 | 用途 |
 |------|------|------|
-| Rust | stable | 编译宿主 `lunac.exe` 与 Agent 后端 `agent.exe` |
-| Node.js | ≥ 18 | 前端构建（TypeScript + Vite） |
-| NSIS | 3.x | 打安装包（仅发布时需要；`makensis` 需在 PATH 或默认安装路径） |
+| Rust | stable | 编译 `lunac-daemon`、`lunac_core` 与 `agent.exe` |
+| Node.js | ≥ 18 | Electron 主进程 / React 渲染层（Vite + TypeScript） |
+| NSIS | 3.x | electron-builder 打 NSIS 安装包时使用（首次会下载到本机缓存） |
 | 7-Zip | 任意 | 可选，仅用于发布脚本校验包内容 |
 
 常用命令：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\dev.ps1            # 开发模式（前端 dev server + Tauri）
-powershell -ExecutionPolicy Bypass -File build-release.ps1          # 打完整安装包（版本自动 +1）
-powershell -ExecutionPolicy Bypass -File scripts\build-plugins.ps1  # 打包可独立分发的插件（见下）
+powershell -ExecutionPolicy Bypass -File scripts\build-release-v3.ps1  # NSIS 安装包 + portable
+powershell -ExecutionPolicy Bypass -File scripts\verify-v3.ps1 -Full   # 静态门禁 + 测试 + 打包 + 数据保留
+cd app-electron; npm run build                                         # 仅构建 Electron 前端
 ```
+
+Linux 打包入口为 `scripts/build-release-v3.sh`（AppImage + deb，`--arch x64|arm64`）。
+v2 的 Flutter 构建脚本（`build-release-v2.ps1` / `verify-v2.ps1`）仅作历史参考，依赖已归档的
+`archive/app-flutter/`，不再是发布链路。
 
 插件的目录约定、清单字段与入口契约见 [Modules 插件开发规范](./agent-templates/modules/README.md)（安装后位于 `<exe 根>\Modules\README.md`）。
 
@@ -95,7 +110,9 @@ powershell -ExecutionPolicy Bypass -File scripts\build-plugins.ps1  # 打包可�
 
 | 组件 | 许可 / 说明 |
 |------|------|
-| [Tauri 2](https://tauri.app/) | MIT / Apache-2.0 |
+| [Electron](https://www.electronjs.org/) | MIT，v3 桌面壳（Chromium + Node） |
+| [React](https://react.dev/) | MIT，渲染层 |
+| [Tauri 2](https://tauri.app/) | MIT / Apache-2.0，仅用于已归档的 v2 Flutter 壳 |
 | [PaddleOCR-json](https://github.com/hiroi-sora/PaddleOCR-json) | 离线 OCR 引擎与 PP-OCRv4 模型，**单独下载，不随仓库分发** |
 | [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) | Apache-2.0，桌宠语音（ZipVoice）运行库，随插件 `archive` 依赖下载 |
 | [ONNX Runtime](https://github.com/microsoft/onnxruntime) | MIT，随桌宠语音资产分发（`onnxruntime.dll`） |
@@ -106,7 +123,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-plugins.ps1  # 打包可�
 | [pinyin-pro](https://github.com/zh-lx/pinyin-pro) | MIT，中文拼音 / 首字母匹配 |
 | [librespot](https://github.com/librespot-org/librespot) | MIT，Spotify 音频播放（运行时可选用，不随仓库分发） |
 | [LRCLIB](https://lrclib.net/) | 歌词数据来源（公开 API） |
-| WebView2 Runtime | Microsoft 分发，随系统或由安装包补装 |
+| WebView2 Loader | Microsoft 分发，随 v3 安装包携带 `WebView2Loader.dll`（供 Rust core 链接） |
 
 **本项目为个人项目，明确非商用。** 随桌宠语音资产下载的 ZipVoice 预训练权重为 **CC BY-NC 4.0**，
 **仅限非商业用途**：任何商业使用均需自行向权利方（k2-fsa / Next-gen Kaldi）取得授权，本项目的 MIT

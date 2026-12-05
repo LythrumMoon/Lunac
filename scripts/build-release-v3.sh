@@ -68,7 +68,7 @@ for path in \
   "$APPDIR/electron-builder.yml" \
   "$DAEMON_DIR/Cargo.toml" \
   "$AGENT_DIR/Cargo.toml" \
-  "$ROOT/app-flutter/rust/src/pet/host.html"
+  "$ROOT/crates/lunac-core/src/pet/host.html"
 do
   if [[ ! -e "$path" ]]; then
     echo "missing required path: $path" >&2

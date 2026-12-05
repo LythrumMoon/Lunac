@@ -29,7 +29,7 @@ use std::path::{Component, Path, PathBuf};
 /// 内置默认主题的**编译期内嵌副本**。真相源已随 Gen-3 自举迁到 v2 自己的
 /// `app-flutter/assets/themes/default/theme.json`（v1 的 `app/` 已删除，
 /// CMD-111 起本文件不再引用它）。
-const DEFAULT_THEME_JSON: &str = include_str!("../../assets/themes/default/theme.json");
+const DEFAULT_THEME_JSON: &str = include_str!("../assets/themes/default/theme.json");
 
 // ── 系统主题 ─────────────────────────────────────────────────────
 

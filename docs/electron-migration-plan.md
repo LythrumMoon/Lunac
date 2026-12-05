@@ -1,6 +1,6 @@
 # Lunac v3 Electron Migration Master Plan (Windows + Linux, Zero Rust Core Rewrite)
 
-> **Status**: ACTIVE (`EM-24` next)  
+> **Status**: COMPLETE (`v2.0.0` cutover)  
 > **Owner**: Autonomous Lunac Agent (sequential micro-work-order execution, 1 `EM-xx` per commit)  
 > **Reference Implementation**: `app-flutter/` (kept 100% intact and read-only as visual/behavioral spec until `EM-24` cutover)  
 > **Runtime Compatibility Guarantee**: 100% compatible with existing 5+1 runtime directory layout (`data / config / state / extensions / workspace / cache`), `config/ai.json`, `state/mind.db`, `state/chat.db`, and `core-agent` (`agent.exe`).
@@ -345,8 +345,15 @@ D:\cc\lunac-master\
 | Gen-7 trace | `session_ended` + waterline/repeat-read keys | recording | PASS |
 | Overwrite-install `ai.json` | SHA-256 unchanged | bit-for-bit | PASS |
 
-- [ ] **`EM-24` — Final Cutover & Archive `app-flutter/`**
+- [x] **`EM-24` — Final Cutover & Archive `app-flutter/`** (verified, `v2.0.0`)
   - **Scope**: Move `app-flutter/` Dart/C++ shell to `archive/app-flutter/` while keeping shared Rust core cleanly promoted to `crates/lunac-core/`; update `README.md` and `docs/todo-next-gen.md`; tag `v2.0.0`.
+  - **Verified**:
+    - `app-flutter/rust` promoted to `crates/lunac-core` (theme assets moved into the crate and the `include_str!` path adjusted); the remaining Dart/C++ shell moved to `archive/app-flutter/`.
+    - References updated: `lunac-daemon/Cargo.toml`, `electron-builder.yml` (pet host + WebView2Loader), `src/main/{paths,petWindow}.ts`, `tests/{paths,petWindow,terminalEcho}.test.ts`, `scripts/build-release-v3.{ps1,sh}`; `README.md` and `docs/todo-next-gen.md` describe the v3 layout and Stage 7 cutover.
+    - `cargo test --manifest-path lunac-daemon/Cargo.toml`: 39 unit + 4 integration tests pass (including EM-23 slots/trace); `npm run typecheck` exit 0; Vitest 40 files / 256 tests.
+    - `scripts/verify-v3.ps1 -Full`: 14 checks passed, rebuilt NSIS + portable from the new crate path, packaged smoke `SMOKE_OK 200`, `config/ai.json` / `state/mind.db` / `state/chat.db` unchanged.
+    - Clean clone: `verify-v3.ps1 -Quick` green, Rust path metadata resolves, and v3 code/scripts contain zero references to `archive/app-flutter/`.
+    - Tag `v2.0.0` created on the cutover commit.
   - **Verify**: Clean clone build & full `verify-v3` green with zero references to `archive/app-flutter/`.
 
 ---

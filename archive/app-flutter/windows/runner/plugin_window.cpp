@@ -39,21 +39,17 @@ constexpr UINT_PTR kCloseFallbackTimer = 0x4C43;
 constexpr UINT kCloseFallbackMs = 12000;
 
 // 预览窗与 AI 窗的默认形态（逻辑像素，2026-12-03 CMD-097 指定）：
-// preview 1440×860 贴左，AI 窗收窄到 720×1140，两者之间的粘合线 = AI 窗左缘。
+// preview 1440×860 贴左，AI 窗收窄到 720×860，两者之间的粘合线 = AI 窗左缘。
 constexpr int kPreviewLogicalWidth = 1440;
 constexpr int kChatDockedLogicalWidth = 720;
-constexpr int kDockedLogicalHeight = 1140;
+constexpr int kDockedLogicalHeight = 860;
 
 // CMD-101：AI 窗默认占工作区的 78% × 80%（2560×1440 -> ~2000×1140），
 // 1920×1080 -> ~1498×864，1366×768 -> ~1065×614，随屏幕等比缩放。
 constexpr double kChatWidthFraction = 0.78;
 constexpr double kChatHeightFraction = 0.80;
 
-// CMD-101：AI 窗的「规格宽度」= 2000 逻辑像素（2560 宽的 78%）。关掉预览后
-// 回弹宽度用它（见 RestoreAnchorWidth）；实际开窗尺寸按屏幕自适应，见 AdaptiveChatSize。
-constexpr int kChatSpecLogicalWidth = 2000;
-
-// 默认窗口 / 双窗布局最多占显示器工作区的 92%：小屏（1366×768）上 1440×860
+// 默认窗口 / 双窗布局最多占显示器工作区的 92%：小屏（1366×768）上 2000×1140
 // 也不会被裁到屏幕外，同时仍尊重各窗口的 minWidth / minHeight。
 constexpr double kWorkAreaFraction = 0.92;
 
@@ -1950,17 +1946,20 @@ void PluginWindowManager::RestoreAnchorWidth(HWND anchor) {
   RECT self;
   ::GetWindowRect(anchor, &self);
 
+  const double scale = DpiScaleOf(anchor);
   RECT target = self;
   if (chat_restore_valid_) {
     // 打开预览前的矩形：位置和宽度一起回去（这才是用户说的「回弹」）。
     target = chat_restore_rect_;
     chat_restore_valid_ = false;
   } else {
-    const double scale = DpiScaleOf(anchor);
-    target.right = target.left + LogicalToPhysical(kChatSpecLogicalWidth, scale);
+    // CMD-101：没有原矩形时也回到自适应默认形态（78% × 80% 工作区），
+    // 而不是某个固定逻辑宽度。
+    const WindowSize adaptive = AdaptiveChatSize(work_w, work_h, 0, 0, scale);
+    target.right = target.left + adaptive.width;
+    target.bottom = target.top + adaptive.height;
   }
 
-  const double scale = DpiScaleOf(anchor);
   int width = ClampDimension(static_cast<int>(target.right - target.left),
                              work_w, 0, scale);
   int height = ClampDimension(static_cast<int>(target.bottom - target.top),

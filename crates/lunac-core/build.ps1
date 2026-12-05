@@ -10,7 +10,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-# Repo root = app-flutter/rust/../..
+# Repo root = crates/lunac-core/../.. (same depth as the old app-flutter/rust)
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 # rustc needs the mingw tools on PATH on this machine; keep the path repo-relative.
 $mingwBin = Join-Path $repoRoot "mingw64\bin"

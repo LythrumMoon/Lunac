@@ -97,9 +97,9 @@ describe("pet window geometry", () => {
     const rustHost = resolvePetHostPath(
       "D:/app/app-electron",
       "",
-      (candidate) => candidate.replace(/\\/g, "/").endsWith("app-flutter/rust/src/pet/host.html"),
+      (candidate) => candidate.replace(/\\/g, "/").endsWith("crates/lunac-core/src/pet/host.html"),
     );
-    expect(rustHost).toContain("app-flutter");
+    expect(rustHost).toContain("lunac-core");
     expect(rustHost).toContain("host.html");
   });
 });

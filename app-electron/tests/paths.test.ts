@@ -56,7 +56,7 @@ describe("daemonEnv", () => {
     const key = Object.keys(env).find((name) => name.toUpperCase() === "PATH")!;
     const parts = (env[key] ?? "").split(path.delimiter);
     expect(parts[0]).toBe(path.dirname(exe));
-    expect(parts[1]).toBe(path.resolve(appPath, "../app-flutter/rust/target/debug"));
+    expect(parts[1]).toBe(path.resolve(appPath, "../crates/lunac-core/target/debug"));
     expect(parts[2]).toBe(path.resolve(appPath, "../mingw64/bin"));
     expect(parts).toContain("C:\\original");
     expect(env.LUNAC_DATA_DIR).toBe("D:/lunac-data");

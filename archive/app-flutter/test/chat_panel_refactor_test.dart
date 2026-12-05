@@ -2396,6 +2396,65 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('标题栏的操作键与窗口键严格贴在最右端（不再居中）', (tester) async {
+    chatSession.clear();
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(1040, 900);
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 1000,
+            height: 820,
+            child: ChatPanel(
+              onClose: () {},
+              autoStart: false,
+              windowControls: const SizedBox(
+                key: ValueKey('test-window-controls'),
+                width: 120,
+                height: 30,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    final header = tester.getRect(
+      find.byKey(const ValueKey('chat-header')),
+    );
+    final controls = tester.getRect(
+      find.byKey(const ValueKey('test-window-controls')),
+    );
+    // 顶栏左右各 6px 内边距：最后一颗窗口键必须贴住右内侧。
+    expect(controls.right, closeTo(header.right - 6, 0.5));
+    expect(controls.left, greaterThan(header.center.dx));
+
+    // 侧对话 / 预览 / 会话栏三颗操作键都在窗口键左侧，且与窗口键同一行。
+    for (final key in const [
+      'chat-side-toggle',
+      'chat-preview-toggle',
+      'chat-session-rail-toggle',
+    ]) {
+      final rect = tester.getRect(find.byKey(ValueKey(key)));
+      expect(
+        rect.right,
+        lessThanOrEqualTo(controls.left + 0.5),
+        reason: '$key 不许越过窗口键',
+      );
+      expect(
+        (rect.center.dy - controls.center.dy).abs(),
+        lessThan(2),
+        reason: '$key 必须与窗口键在同一行',
+      );
+    }
+
+    chatSession.clear();
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   // ── CMD-101：空对话欢迎态 + 快捷提示 ─────────────────────────────
 
   testWidgets('空对话：居中欢迎标题 + 3 个快捷提示，点一下填入输入框', (tester) async {

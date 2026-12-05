@@ -24,9 +24,9 @@ win:
   extraResources:
     - from: ../lunac-daemon/target/release/lunac-daemon.exe
       to: lunac-daemon.exe
-    - from: ../app-flutter/rust/target/release/WebView2Loader.dll
+    - from: ../crates/lunac-core/target/release/WebView2Loader.dll
       to: WebView2Loader.dll
-    - from: ../app-flutter/rust/src/pet/host.html
+    - from: ../crates/lunac-core/src/pet/host.html
       to: pet/host.html
 nsis:
   artifactName: Lunac-${version}-${os}-${arch}-setup.${ext}
@@ -53,5 +53,5 @@ linux:
   extraResources:
     - from: ../lunac-daemon/target/release/lunac-daemon
       to: lunac-daemon
-    - from: ../app-flutter/rust/src/pet/host.html
+    - from: ../crates/lunac-core/src/pet/host.html
       to: pet/host.html

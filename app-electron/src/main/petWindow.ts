@@ -107,7 +107,7 @@ export function resolvePetHostPath(
 ): string | null {
   const candidates = [
     path.resolve(appPath, "../resource-hub/pet/host.html"),
-    path.resolve(appPath, "../app-flutter/rust/src/pet/host.html"),
+    path.resolve(appPath, "../crates/lunac-core/src/pet/host.html"),
     path.resolve(appPath, "../pet/host.html"),
     path.resolve(appPath, "pet/host.html"),
     resourcesPath ? path.join(resourcesPath, "pet", "host.html") : "",

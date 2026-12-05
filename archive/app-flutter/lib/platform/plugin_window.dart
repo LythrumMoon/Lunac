@@ -2,8 +2,9 @@
 //
 // v1 的插件面板是**独立 WebView 窗**（`app/src-tauri/src/plugin_window.rs`）：
 // 音乐 1280×720 / 代理 1280×720（min 960×600）/ 文件转换 820×470（min 780×430）/
-// AI 助手 1440×860（min 720×420）。v2 把它们改成**独立 Flutter 窗口**（每个窗口
-// 一个 FlutterEngine，入口 `pluginWindowMain`），主页面不再用 640 档内嵌面板承载它们。
+// AI 助手 2000×1140（min 720×420，= 2560×1440 工作区的 78%×80%）。v2 把它们改成
+// **独立 Flutter 窗口**（每个窗口一个 FlutterEngine，入口 `pluginWindowMain`），
+// 主页面不再用 640 档内嵌面板承载它们。
 //
 // 通道分工：
 //   · `lunac/plugin-host`  —— 主引擎侧：open / close / list / oldest / count / closeAll，
@@ -44,6 +45,9 @@ const Map<String, PluginWindowSpec> kPluginWindowSpecs = {
   'chat': PluginWindowSpec(
     id: 'chat',
     title: 'AI 助手',
+    // CMD-101：默认 78% × 80% 工作区；2560×1440 上正好 ~2000×1140。
+    // 原生侧会按当前显示器工作区重新计算并夹进 92% 上限，这里的数值是
+    // 无监视器信息时的兜底规格。
     width: 2000,
     height: 1140,
     minWidth: 720,
