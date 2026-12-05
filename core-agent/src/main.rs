@@ -13205,6 +13205,16 @@ fn run_query(
                             todo_span_start = history.len();
                         }
                     }
+                    // CMD-129D：把最新一份计划的规模记进遥测（`todo_total` /
+                    // `todo_completed`）。放在这里而不是折叠成功之后 —— 遥测要的是
+                    // 「计划长什么样」，与这一跳有没有折叠无关。
+                    let total = next.items.len() as u64;
+                    let completed = next
+                        .items
+                        .iter()
+                        .filter(|(_, status)| status == "completed")
+                        .count() as u64;
+                    harness.record_todo_plan(total, completed);
                     todo_plan = Some(next);
                 }
             }
@@ -13381,6 +13391,7 @@ fn run_query(
                 };
                 let hint = template.replace("{rounds}", &ext_dep_streak.to_string());
                 if append_hint_to_last_tool_result(history, &hint) {
+                    harness.record_ext_dep_probe(if strong { "strong" } else { "hint" });
                     emit(json!({
                         "type": "system",
                         "subtype": "ext_dep_probe_drift",
@@ -13397,6 +13408,7 @@ fn run_query(
             ExtDepAction::Handback if !stuck_now && !interrupted => {
                 let hint = EXT_DEP_HANDBACK_HINT.replace("{rounds}", &ext_dep_streak.to_string());
                 if append_hint_to_last_tool_result(history, &hint) {
+                    harness.record_ext_dep_probe("handback");
                     emit(json!({
                         "type": "system",
                         "subtype": "ext_dep_probe_handback",

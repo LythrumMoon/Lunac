@@ -152,7 +152,18 @@ function Invoke-Step([string]$Name, [string]$WorkDir, [string[]]$Command, [switc
         $exe = $Command[0]
         $cmdArgs = @()
         if ($Command.Length -gt 1) { $cmdArgs = $Command[1..($Command.Length - 1)] }
-        & $exe @cmdArgs
+        # Native stderr must not be fatal. Under $ErrorActionPreference = "Stop",
+        # PowerShell 5.1 turns a native command's first stderr line into a terminating
+        # NativeCommandError -- `flutter.bat` prints "Flutter assets will be downloaded
+        # from ..." there, which aborted the whole verify run before $LASTEXITCODE was
+        # ever looked at. Success is judged by $LASTEXITCODE below, as intended.
+        $previousEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            & $exe @cmdArgs
+        } finally {
+            $ErrorActionPreference = $previousEap
+        }
         if ($LASTEXITCODE -ne 0) {
             if (-not $AllowFail) { throw "$Name failed (exit $LASTEXITCODE)" }
             $script:LastStepFailed = $true

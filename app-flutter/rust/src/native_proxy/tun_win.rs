@@ -67,6 +67,15 @@ const DIRECT_DNS_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 /// `CREATE_NO_WINDOW`：起 `netsh` 时不闪黑框。
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// 当前进程是否是 `cargo test` 起的测试二进制。
+///
+/// 判据统一收在 `lunac_indexer::app_indexer::is_test_process()` —— 提权的**副作用**
+/// 就在 `indexer` 里（`ShellExecuteW("runas")`），护栏要跟副作用待在同一处，
+/// 否则换个调用方（`system_catalog`、`core-agent`）又漏一遍。这里只做转调。
+pub(crate) fn is_cargo_test_binary() -> bool {
+    lunac_indexer::app_indexer::is_test_process()
+}
+
 // ─────────────────────────── 提权 ───────────────────────────
 
 /// 当前进程是否已是管理员（`TokenElevation`）。
@@ -99,6 +108,16 @@ pub fn is_elevated() -> bool {
 pub fn relaunch_elevated() -> Result<(), String> {
     use windows::core::HSTRING;
 
+    // 测试态**绝不提权**：`cargo test` 里 `current_exe()` 是测试二进制自己，
+    // `ShellExecute(runas)` 会把它以管理员身份重启一遍，后者再跑同一批测试、
+    // 再提权 —— 结果是桌面上无限弹窗（2026-12-06 实测事故）。
+    // 这里返回 Err 而不是 panic：调用方本来就按「正常失败」处理。
+    if cfg!(test)
+        || is_cargo_test_binary()
+        || std::env::var("LUNAC_NO_ELEVATION").as_deref() == Ok("1")
+    {
+        return Err("已禁用提权（测试态 / LUNAC_NO_ELEVATION=1）".to_string());
+    }
     if is_elevated() {
         return Err("当前已经是管理员权限，无需重启".to_string());
     }

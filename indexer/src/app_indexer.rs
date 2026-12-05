@@ -588,12 +588,76 @@ pub fn launch_app(path: &str) -> Result<(), String> {
 ///      自己拼参数，全程不经 `cmd.exe`。纪律与 `launch_app` 一致（前端可传任意
 ///      路径 —— 信任边界是「这是我们自己的 WebView 前端」，不是「任意 URI 都放行」）。
 ///
+/// 本进程是否是 `cargo test` 起的测试二进制（或显式禁用了提权）。
+///
+/// 三层判据，任一层命中即视为测试态：
+/// 1. `cfg!(test)` —— 本 crate 自己被编译成测试目标时；
+/// 2. `LUNAC_NO_ELEVATION=1` —— 人工/脚本显式关闭，也给将来留逃生阀；
+/// 3. 自身路径落在 `target/<profile>/deps/<crate>-<hash>.exe` —— 上层 crate
+///    （`lunac_core` / `core-agent` / 桌面壳）测试时的真实形态，这时 `cfg!(test)`
+///    在**本** crate 里恒为 false，只能靠路径认。
+///
+/// 这是不带网络、不带 IO 副作用的纯判断，调用它没有成本。
+pub fn is_test_process() -> bool {
+    if cfg!(test) || std::env::var("LUNAC_NO_ELEVATION").as_deref() == Ok("1") {
+        return true;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    if !dir
+        .file_name()
+        .map(|name| name.eq_ignore_ascii_case("deps"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let stem = exe
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    [
+        "lunac_core",
+        "core_agent",
+        "agent",
+        "lunac",
+        "app_indexer",
+        "indexer",
+    ]
+        .iter()
+        .any(|prefix| stem.starts_with(prefix))
+}
+
+/// **以管理员身份运行**（Windows 专用）：`ShellExecuteW` 的 `runas` verb 会走
+/// UAC 提权通道。两点必须清楚：
+///
+///   ① **这是全项目唯一一处「主动请求提权」的用户界面入口**（另一处是
+///      `auto_start.rs` 里创建登录计划任务，只在自启修复时用）。`runas` 的
+///      弹框就是用户的同意闸门 —— 用户点「否」时 `ShellExecuteW` 返回
+///      `SE_ERR_ACCESSDENIED (5)`，我们把错误原样回给前端提示，**不静默失败**。
+///   ② **不接受命令行字符串**：`file` 与 `params` 分开传入，`ShellExecuteW`
+///      自己拼参数，全程不经 `cmd.exe`。纪律与 `launch_app` 一致（前端可传任意
+///      路径 —— 信任边界是「这是我们自己的 WebView 前端」，不是「任意 URI 都放行」）。
+///
 /// 注意：本进程自身**不是**提升的（`asInvoker`，见 ai-spec §11 规则 29），
 /// 所以 UAC 一定会弹；这也意味着提权后的目标与我们**不在同一个权限上下文**里。
 #[cfg(target_os = "windows")]
 pub fn launch_elevated(file: &str, params: Option<&str>) -> Result<(), String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+
+    // 最后一道闸：测试态一律拒绝提权。
+    //
+    // 2026-12-06 事故：一条单测把 `current_exe()`（测试二进制自己）当应用路径，
+    // `runas` 把它以管理员身份重启，后者再跑同一批测试、再提权一次 —— 每层弹一个
+    // UAC 框，桌面上无限弹窗、机器被拖死。触发它的那条测试已经改成注入闭包
+    // （见 `lunac_core::run_action_with`），这里再兜一层，任何调用方都过不去。
+    if is_test_process() {
+        return Err(format!("已禁用提权（测试进程 / LUNAC_NO_ELEVATION=1）: {file}"));
+    }
 
     #[link(name = "shell32")]
     extern "system" {
@@ -778,5 +842,23 @@ mod tests {
             let _guard = RefreshingGuard;
         }
         assert!(!REFRESHING.load(Ordering::SeqCst));
+    }
+
+    /// 2026-12-06 事故回归：测试进程里 `launch_elevated` 必须**直接拒绝**。
+    ///
+    /// 事故链路：某条单测把 `current_exe()`（测试二进制自己）当应用路径传给
+    /// `runas`，Windows 以管理员身份重启了这个测试二进制，它再跑同一批测试、
+    /// 再提权一次 —— 桌面上每层弹一个 UAC 框，无限递归、机器被拖死。
+    /// 这条测试断言护栏在，且**一个进程都不起、一个 UAC 框都不弹**。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn launch_elevated_refuses_in_test_process() {
+        assert!(is_test_process(), "cargo test 起的进程必须被判为测试态");
+        let err = launch_elevated("C:\\Windows\\System32\\cmd.exe", None)
+            .expect_err("测试态下提权必须被拒绝");
+        assert!(
+            err.contains("已禁用提权"),
+            "错误信息要说清是被护栏拦下的，实际: {err}"
+        );
     }
 }

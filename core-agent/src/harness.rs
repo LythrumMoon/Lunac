@@ -41,6 +41,21 @@ pub const SESSION_TRACE_ENV: &str = "LUNAC_SESSION_TRACE";
 /// never grow memory without limit or back-pressure the fast loop.
 pub const SLOW_LOOP_CAPACITY: usize = 256;
 
+/// CMD-129D: how many re-read targets the trace records (`top_read_files`).
+///
+/// Capped at 3 on purpose: the metric answers "which files did the model keep coming
+/// back to", and the 4th+ entries add trace bytes without changing that answer.
+pub const TOP_READ_FILES: usize = 3;
+
+/// CMD-129D: hard ceiling for `cache/logs/harness-trace.jsonl` before it is rotated.
+///
+/// 4 days of autonomous work appends thousands of events; without a cap the file grows
+/// without limit and `read_jsonl` at the end of the run gets slower than the run itself.
+pub const TRACE_ROTATE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// How many rotated generations to keep (`harness-trace.jsonl.1` … `.3`).
+pub const TRACE_ROTATE_KEEP: usize = 3;
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -90,6 +105,38 @@ fn is_read_tool(tool: &str) -> bool {
         tool,
         "Read" | "Glob" | "Grep" | "NotebookRead" | "ListDir"
     )
+}
+
+/// Turn one `target_key` into a privacy-safe, workspace-relative path (CMD-129D).
+///
+/// `target_key` is `"<Tool>:<value>"`; the value is whatever the tool was pointed at
+/// (`Read` ⇒ a file path, `Grep` ⇒ a pattern, ...). Telemetry must never carry an
+/// absolute home directory, so an absolute path is folded to its last two components
+/// when it is not under the workspace root. Keys without a path-shaped value (the
+/// `"#<hash>"` fallback for inputs with no location field) yield an empty string and
+/// are simply not counted.
+pub fn read_path_from_key(tool: &str, key: &str) -> String {
+    let Some(value) = key.strip_prefix(tool).and_then(|rest| rest.strip_prefix(':')) else {
+        return String::new();
+    };
+    let value = value.trim();
+    if value.is_empty() || value.starts_with('#') {
+        return String::new();
+    }
+    let unified = value.replace('\\', "/");
+    let lower = unified.to_ascii_lowercase();
+    // Workspace-relative already: keep as-is (this is the common, useful case).
+    let looks_absolute = lower.starts_with('/') || lower.get(1..2) == Some(":");
+    if !looks_absolute {
+        return unified;
+    }
+    // Absolute: fold to the last two components so no user name leaks into the trace.
+    let parts: Vec<&str> = unified.split('/').filter(|p| !p.is_empty()).collect();
+    match parts.len() {
+        0 => String::new(),
+        1 => parts[0].to_string(),
+        n => format!("{}/{}", parts[n - 2], parts[n - 1]),
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -510,6 +557,20 @@ pub struct SessionMetrics {
     pub todo_scrubs: u64,
     /// CMD-129B: exact characters saved by those folds.
     pub todo_scrub_chars_saved: u64,
+    /// CMD-129D: items in the most recent `TodoWrite` plan.
+    pub todo_total: u64,
+    /// CMD-129D: items already `completed` in that plan.
+    pub todo_completed: u64,
+    /// CMD-129D: read-class tool calls (`Read` / `Grep` / `Glob` / `ListDir` / ...).
+    pub read_total: u64,
+    /// CMD-129D: the three most re-read targets, workspace-relative and count only.
+    pub top_read_files: Vec<(String, u64)>,
+    /// CMD-129D: external-dependency-probe soft nudges emitted.
+    pub ext_dep_probe_hints: u64,
+    /// CMD-129D: external-dependency-probe strong warnings emitted.
+    pub ext_dep_probe_strongs: u64,
+    /// CMD-129D: external-dependency-probe control handbacks emitted.
+    pub ext_dep_probe_handbacks: u64,
     pub total_input_tokens: u64,
     pub total_cache_read_tokens: u64,
     pub total_cache_create_tokens: u64,
@@ -534,6 +595,15 @@ impl SessionMetrics {
         }
     }
 
+    /// Share of tool calls that failed. `0.0` when there were no calls.
+    pub fn tool_error_rate(&self) -> f64 {
+        if self.tool_calls == 0 {
+            0.0
+        } else {
+            self.tool_failures as f64 / self.tool_calls as f64
+        }
+    }
+
     /// Stable JSON shape for `D:\test` run comparisons.
     pub fn to_json(&self) -> Value {
         json!({
@@ -548,11 +618,28 @@ impl SessionMetrics {
             "subagent_wall_ms": self.subagent_wall_ms,
             "todo_scrubs": self.todo_scrubs,
             "todo_scrub_chars_saved": self.todo_scrub_chars_saved,
+            // CMD-129D Gen-7 trajectory block. Same numbers as above under the names the
+            // 4-day run dashboards read; the older keys stay so existing reports parse.
+            "steps_total": self.steps,
+            "todo_total": self.todo_total,
+            "todo_completed": self.todo_completed,
+            "todo_scrub_count": self.todo_scrubs,
+            "read_total": self.read_total,
+            "repeat_read_hits": self.repeat_reads,
+            "top_read_files": self
+                .top_read_files
+                .iter()
+                .map(|(path, count)| json!({ "path": path, "count": count }))
+                .collect::<Vec<_>>(),
+            "ext_dep_probe_hints": self.ext_dep_probe_hints,
+            "ext_dep_probe_strongs": self.ext_dep_probe_strongs,
+            "ext_dep_probe_handbacks": self.ext_dep_probe_handbacks,
             "total_input_tokens": self.total_input_tokens,
             "total_cache_read_tokens": self.total_cache_read_tokens,
             "total_cache_create_tokens": self.total_cache_create_tokens,
             "total_output_tokens": self.total_output_tokens,
             "cache_hit_ratio": self.cache_hit_ratio(),
+            "tool_error_rate": self.tool_error_rate(),
             "wall_ms": self.wall_ms,
         })
     }
@@ -567,6 +654,9 @@ pub struct SessionTracker {
     pub phase: LifecyclePhase,
     pub metrics: SessionMetrics,
     read_keys: HashMap<String, u32>,
+    /// CMD-129D: per-path read counts across the whole session (drives
+    /// `top_read_files`). Values are already privacy-scrubbed relative paths.
+    read_hits: HashMap<String, u64>,
 }
 
 impl SessionTracker {
@@ -578,6 +668,7 @@ impl SessionTracker {
             phase: LifecyclePhase::Idle,
             metrics: SessionMetrics::default(),
             read_keys: HashMap::new(),
+            read_hits: HashMap::new(),
         }
     }
 
@@ -619,12 +710,37 @@ impl SessionTracker {
             self.metrics.tool_failures = self.metrics.tool_failures.saturating_add(1);
         }
         if is_read_tool(tool) && !target_key.is_empty() {
+            self.metrics.read_total = self.metrics.read_total.saturating_add(1);
+            let path = read_path_from_key(tool, target_key);
+            if !path.is_empty() {
+                let hits = self.read_hits.entry(path).or_insert(0);
+                *hits = hits.saturating_add(1);
+            }
             let seen = self.read_keys.entry(target_key.to_string()).or_insert(0);
             *seen = seen.saturating_add(1);
             if *seen > 1 {
                 self.metrics.repeat_reads = self.metrics.repeat_reads.saturating_add(1);
             }
         }
+    }
+
+    /// CMD-129D: the `n` most-read paths, count-descending then path-ascending so the
+    /// output is deterministic regardless of `HashMap` iteration order.
+    pub fn top_read_files(&self, n: usize) -> Vec<(String, u64)> {
+        let mut rows: Vec<(String, u64)> = self
+            .read_hits
+            .iter()
+            .map(|(path, count)| (path.clone(), *count))
+            .collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        rows.truncate(n);
+        rows
+    }
+
+    /// CMD-129D: snapshot the current `TodoWrite` plan shape into the metrics.
+    pub fn record_todo_plan(&mut self, total: u64, completed: u64) {
+        self.metrics.todo_total = total;
+        self.metrics.todo_completed = completed;
     }
 
     /// Record one model round's usage sample.
@@ -915,6 +1031,9 @@ impl SessionLog {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
+            // CMD-129D: rotate before writing so a 4-day run can never grow the trace
+            // without bound. Checked with a cheap metadata call, not by reading the file.
+            rotate_if_needed(path);
             if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
                 let mut line =
                     serde_json::to_string(&event.to_json()).unwrap_or_else(|_| "{}".into());
@@ -937,6 +1056,38 @@ impl SessionLog {
     pub fn events(&self) -> &[SessionEvent] {
         &self.events
     }
+}
+
+/// Rotate `path` to `path.1` (shifting `.1` → `.2`, …) once it reaches
+/// [`TRACE_ROTATE_BYTES`], keeping at most [`TRACE_ROTATE_KEEP`] generations.
+///
+/// Why rotate on the write path rather than a timer: the agent runs unattended for days,
+/// so the only reliable trigger is "the file I am about to append to is already big".
+/// The check is one `metadata()` call per event — a stat, not a read. Any IO error is
+/// swallowed: telemetry must never break the fast loop.
+fn rotate_if_needed(path: &Path) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if meta.len() < TRACE_ROTATE_BYTES {
+        return;
+    }
+    // Drop the oldest generation, then shift every other one up by one.
+    let oldest = rotated_path(path, TRACE_ROTATE_KEEP);
+    let _ = std::fs::remove_file(&oldest);
+    for generation in (1..TRACE_ROTATE_KEEP).rev() {
+        let from = rotated_path(path, generation);
+        let to = rotated_path(path, generation + 1);
+        let _ = std::fs::rename(&from, &to);
+    }
+    let _ = std::fs::rename(path, rotated_path(path, 1));
+}
+
+/// `harness-trace.jsonl` + `1` => `harness-trace.jsonl.1`.
+fn rotated_path(path: &Path, generation: usize) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{generation}"));
+    PathBuf::from(name)
 }
 
 /// Read a JSONL trace file back into values (test / benchmark helper).
@@ -1723,6 +1874,34 @@ impl SessionHarness {
         });
     }
 
+    /// CMD-129D: snapshot the `TodoWrite` plan shape (`todo_total` / `todo_completed`).
+    ///
+    /// Called whenever a `TodoWrite` payload is accepted; the numbers describe the
+    /// **latest** plan, not a sum across plans, so a re-planned turn reports the final
+    /// shape. No event is emitted — the per-item detail lives in `todo_scrubbed` and
+    /// `session_ended`.
+    pub fn record_todo_plan(&mut self, total: u64, completed: u64) {
+        self.tracker.record_todo_plan(total, completed);
+    }
+
+    /// CMD-129D: count one external-dependency-probe nudge by severity.
+    ///
+    /// `kind` is `"hint"` / `"strong"` / `"handback"`. Unknown labels are ignored so a
+    /// future nudge type cannot silently inflate an existing counter.
+    pub fn record_ext_dep_probe(&mut self, kind: &str) {
+        let metrics = &mut self.tracker.metrics;
+        match kind {
+            "hint" => metrics.ext_dep_probe_hints = metrics.ext_dep_probe_hints.saturating_add(1),
+            "strong" => {
+                metrics.ext_dep_probe_strongs = metrics.ext_dep_probe_strongs.saturating_add(1)
+            }
+            "handback" => {
+                metrics.ext_dep_probe_handbacks = metrics.ext_dep_probe_handbacks.saturating_add(1)
+            }
+            _ => {}
+        }
+    }
+
     /// Record one completed `Agent` subagent run (CMD-084).
     ///
     /// Aggregates into [`SessionMetrics`] (`subagent_runs` / `subagent_wall_ms`) and
@@ -1798,6 +1977,9 @@ impl SessionHarness {
     pub fn metrics(&self) -> SessionMetrics {
         let mut metrics = self.tracker.metrics.clone();
         metrics.wall_ms = self.started.elapsed().as_millis() as u64;
+        // CMD-129D: `top_read_files` is derived state (kept in the tracker so counting
+        // stays O(1) per call), materialised here so every snapshot/summary has it.
+        metrics.top_read_files = self.tracker.top_read_files(TOP_READ_FILES);
         metrics
     }
 
@@ -1813,6 +1995,138 @@ impl SessionHarness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CMD-129D: the Gen-7 block must appear in `SessionMetrics::to_json()` with the
+    /// exact key names the 4-day dashboards read, and the older keys must survive.
+    #[test]
+    fn session_metrics_json_carries_the_gen7_trajectory_block() {
+        let mut tracker = SessionTracker::new("sess-gen7");
+        tracker.begin_turn();
+        tracker.record_tool_call("Read", "Read:src/a.rs", true, 1);
+        tracker.record_tool_call("Read", "Read:src/a.rs", true, 1);
+        tracker.record_tool_call("Cmd", "Cmd:cargo test", false, 1);
+        tracker.record_todo_plan(4, 1);
+        tracker.metrics.todo_scrubs = 2;
+        tracker.metrics.todo_scrub_chars_saved = 5_000;
+        tracker.metrics.ext_dep_probe_hints = 1;
+        tracker.metrics.ext_dep_probe_strongs = 1;
+        tracker.metrics.ext_dep_probe_handbacks = 1;
+        // `top_read_files` 是派生字段，由 `SessionHarness::metrics()` 物化；这里直接用
+        // tracker 的快照，所以要自己填一次。
+        tracker.metrics.top_read_files = tracker.top_read_files(TOP_READ_FILES);
+
+        let json = tracker.metrics.to_json();
+        assert_eq!(json["steps_total"], 0, "steps_total 就是 steps 的别名");
+        assert_eq!(json["todo_total"], 4);
+        assert_eq!(json["todo_completed"], 1);
+        assert_eq!(json["todo_scrub_count"], 2, "todo_scrub_count = todo_scrubs");
+        assert_eq!(json["read_total"], 2, "只有 Read 类工具计入 read_total");
+        assert_eq!(json["repeat_read_hits"], 1);
+        assert_eq!(json["ext_dep_probe_hints"], 1);
+        assert_eq!(json["ext_dep_probe_strongs"], 1);
+        assert_eq!(json["ext_dep_probe_handbacks"], 1);
+        assert_eq!(json["tool_error_rate"], 1.0 / 3.0);
+        let top = json["top_read_files"].as_array().expect("top_read_files 是数组");
+        assert_eq!(top[0]["path"], "src/a.rs");
+        assert_eq!(top[0]["count"], 2);
+        // 旧键必须还在，否则既有的对比脚本会解析失败。
+        assert_eq!(json["todo_scrubs"], 2);
+        assert_eq!(json["repeat_reads"], 1);
+        assert!(json.get("cache_hit_ratio").is_some());
+    }
+
+    /// CMD-129D privacy: an absolute path outside the workspace must be folded to its
+    /// last two components — the trace must never carry a user name.
+    #[test]
+    fn read_paths_are_scrubbed_to_workspace_relative_form() {
+        assert_eq!(read_path_from_key("Read", "Read:src/a.rs"), "src/a.rs");
+        assert_eq!(
+            read_path_from_key("Read", "Read:src\\nested\\b.rs"),
+            "src/nested/b.rs"
+        );
+        assert_eq!(
+            read_path_from_key("Read", r"Read:C:\Users\alice\secret\c.rs"),
+            "secret/c.rs",
+            "绝对路径只能留最后两段，不能带出用户名"
+        );
+        assert_eq!(
+            read_path_from_key("Grep", "Grep:#0123456789abcdef"),
+            "",
+            "没有位置字段的哈希键不参与统计"
+        );
+    }
+
+    /// CMD-129D: `top_read_files` keeps at most 3 rows and breaks ties by path so the
+    /// output is byte-identical across runs.
+    #[test]
+    fn top_read_files_is_deterministic_and_capped() {
+        let mut tracker = SessionTracker::new("sess-top");
+        tracker.begin_turn();
+        for path in ["src/z.rs", "src/y.rs", "src/x.rs", "src/w.rs"] {
+            for _ in 0..3 {
+                tracker.record_tool_call("Read", &format!("Read:{path}"), true, 1);
+            }
+        }
+        for _ in 0..5 {
+            tracker.record_tool_call("Read", "Read:src/hot.rs", true, 1);
+        }
+        let top = tracker.top_read_files(TOP_READ_FILES);
+        assert_eq!(top.len(), 3);
+        assert_eq!(top[0], ("src/hot.rs".to_string(), 5));
+        assert_eq!(top[1], ("src/w.rs".to_string(), 3), "同分按路径升序");
+        assert_eq!(top[2], ("src/x.rs".to_string(), 3));
+    }
+
+    /// CMD-129D: the trace file rotates at the cap and keeps only 3 generations.
+    #[test]
+    fn trace_rotates_at_the_cap_and_keeps_three_generations() {
+        let path = temp_trace_path("rotate");
+        // 先把主文件写到刚好够格（不真写 10MB，直接造一个超阈值的文件）。
+        std::fs::write(&path, vec![b'x'; (TRACE_ROTATE_BYTES + 1) as usize]).unwrap();
+        let mut log = SessionLog::at(&path);
+        log.append(SessionEvent::SessionStarted {
+            session_id: "s1".to_string(),
+        });
+        assert!(
+            rotated_path(&path, 1).exists(),
+            "超过 10MB 必须先轮转再追加"
+        );
+        let rotated = std::fs::metadata(rotated_path(&path, 1)).unwrap();
+        assert_eq!(rotated.len(), TRACE_ROTATE_BYTES + 1);
+        let written = read_jsonl(&path);
+        assert_eq!(written.len(), 1, "轮转后新文件只应有这一条事件");
+        assert_eq!(written[0]["type"], "session_started");
+        // 连续轮转只保留 3 代，第 4 代被丢弃。
+        for generation in 2..=(TRACE_ROTATE_KEEP + 2) {
+            std::fs::write(&path, vec![b'y'; (TRACE_ROTATE_BYTES + 1) as usize]).unwrap();
+            log.append(SessionEvent::SessionStarted {
+                session_id: format!("s{generation}"),
+            });
+        }
+        assert!(rotated_path(&path, TRACE_ROTATE_KEEP).exists());
+        assert!(
+            !rotated_path(&path, TRACE_ROTATE_KEEP + 1).exists(),
+            "超过保留代数的最旧文件必须被删掉"
+        );
+        let _ = std::fs::remove_file(&path);
+        for generation in 1..=TRACE_ROTATE_KEEP {
+            let _ = std::fs::remove_file(rotated_path(&path, generation));
+        }
+    }
+
+    /// CMD-129D: an unknown nudge label must not inflate an existing counter.
+    #[test]
+    fn ext_dep_probe_counters_ignore_unknown_labels() {
+        let mut harness = SessionHarness::with_heuristics("sess-ext", HeuristicsConfig::parse(Some("0")));
+        harness.record_ext_dep_probe("hint");
+        harness.record_ext_dep_probe("strong");
+        harness.record_ext_dep_probe("handback");
+        harness.record_ext_dep_probe("something_new");
+        let metrics = harness.metrics();
+        assert_eq!(metrics.ext_dep_probe_hints, 1);
+        assert_eq!(metrics.ext_dep_probe_strongs, 1);
+        assert_eq!(metrics.ext_dep_probe_handbacks, 1);
+    }
 
     fn temp_trace_path(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()

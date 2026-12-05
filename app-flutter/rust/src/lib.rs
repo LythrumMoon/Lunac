@@ -4433,6 +4433,34 @@ pub extern "C" fn lunac_run_action(id: *const c_char) -> i32 {
 
 /// `lunac_run_action` 的本体（不在 `extern "C"` 里，所以可以正常 panic / 测试）。
 fn run_action_impl(id: *const c_char) -> i32 {
+    run_action_with(id, |path| {
+        // `cargo test` 里 `current_exe()` 是**测试二进制自己**：真提权会把整套测试
+        // 以管理员身份重启一遍，后者再提权 —— 桌面上无限弹窗（2026-12-06 事故）。
+        // 单测一律不走这里（它们注入自己的闭包），这一句是给漏网路径兜底。
+        if cfg!(test)
+            || crate::native_proxy::tun_win::is_cargo_test_binary()
+            || std::env::var("LUNAC_NO_ELEVATION").as_deref() == Ok("1")
+        {
+            return;
+        }
+        let _ = lunac_indexer::app_indexer::launch_elevated(path, None);
+    })
+}
+
+/// `lunac_run_action` 的本体，提权启动换成注入的闭包。
+///
+/// **为什么要这一层**（2026-12-06 实测事故）：原实现直接在 `run_action_impl` 里调
+/// `launch_elevated`，而单测 `elevated_launch_records_the_inner_key_without_admin_prefix`
+/// 传进来的路径是 `current_exe()` —— 也就是**测试二进制自己**。于是一条
+/// `admin:app:<test-exe>` 会真的走 UAC 把测试进程以管理员身份重启一遍，后者再跑同一批
+/// 测试、再提权一次：桌面上因此出现一串无限弹窗，机器被拖死。
+///
+/// 判据分两层：**记录逻辑**（recency 键）必须可在测试里验证，**副作用**（UAC 提权 /
+/// 起进程）绝不能在测试里发生。所以这里把副作用做成参数，测试注入一个只记账的闭包。
+fn run_action_with<F>(id: *const c_char, elevate: F) -> i32
+where
+    F: Fn(&str) + Send + 'static,
+{
     // CMD-023（P1-23）：这里是动作执行的入口，`recency` / `settings` 都得先初始化
     // 根目录 —— 否则首批动作的频次记录会落在 `.` 下面。
     ensure_data_root();
@@ -4493,9 +4521,7 @@ fn run_action_impl(id: *const c_char) -> i32 {
                 return 3;
             }
             let owned = path.to_string();
-            std::thread::spawn(move || {
-                let _ = lunac_indexer::app_indexer::launch_elevated(&owned, None);
-            });
+            std::thread::spawn(move || elevate(&owned));
             return 0;
         }
         // 兼容旧形态 `admin:<动作 id>`（详细搜索右键菜单在 M1w 时这么拼）。
@@ -6428,16 +6454,31 @@ mod tests {
     ///
     /// `lunac_search` 给的 id 是 `app:<path>`；两边键不一致就等于「从来没打开过」，
     /// 提权启动的应用永远排不回前面。
+    ///
+    /// **绝不真的提权**：这条测试曾经传 `current_exe()`，于是 UAC 把测试进程以管理
+    /// 员身份重启、递归无限弹窗（2026-12-06 实测事故）。现在副作用走注入闭包，
+    /// 这条只验「键怎么记」，一个进程都不起。
     #[test]
     fn elevated_launch_records_the_inner_key_without_admin_prefix() {
-        let path = std::env::current_exe()
-            .expect("test exe")
-            .to_string_lossy()
-            .to_string();
+        // 用一份真实存在的普通文件当「应用」：`run_action_impl` 只做 `exists()` 判据。
+        let dir = std::env::temp_dir().join(format!("lunac-elev-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("app.exe");
+        std::fs::write(&path, b"stub").expect("write stub");
+        let path = path.to_string_lossy().to_string();
+
         let action = format!("admin:app:{path}");
         let value = CString::new(action.as_str()).unwrap();
-        // 文件存在 ⇒ 0（启动类）；这里只关心记录的键。
-        assert_eq!(lunac_run_action(value.as_ptr()), 0);
+        let launched: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = launched.clone();
+        // 文件存在 ⇒ 0（启动类）；这里只关心记录的键与「提权目标是谁」。
+        assert_eq!(
+            run_action_with(value.as_ptr(), move |target: &str| {
+                sink.lock().unwrap().push(target.to_string());
+            }),
+            0
+        );
         assert!(
             recency::score(&format!("app:{path}")) > 0,
             "必须记成 app:<path>"
@@ -6447,6 +6488,15 @@ mod tests {
             0,
             "不能把带 admin: 前缀的键记进去"
         );
+        // 提权副作用只该拿到这一个目标（后台线程可能稍后才跑，给一点余量）。
+        for _ in 0..50 {
+            if !launched.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(launched.lock().unwrap().as_slice(), [path.clone()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// CMD-056：最近打开的应用即使相关性排在第 7 位以后，也要被置顶到前 6。

@@ -301,7 +301,7 @@
 
 ---
 
-#### [ ] `CMD-129D` — 4-Day Gen-7 Telemetry Schema & Autonomous Release Gate (`v1.0.6`)
+#### [x] `CMD-129D` — 4-Day Gen-7 Telemetry Schema & Autonomous Release Gate (`v1.0.6`)
 - **Target Files**:
   - `core-agent/src/harness.rs`
   - `core-agent/src/main.rs`
@@ -314,3 +314,70 @@
   2. Ensure trace logs append cleanly under `cache/logs/harness-trace.jsonl` (rotated at 10 MB so 4 days of continuous autonomous work never bloats disk).
   3. After `CMD-129A..D` are all green, run full `scripts/verify-v2.ps1 -Full` (13/13 checks, 0 warnings), verify `D:\Lunac\config\ai.json` SHA-256 unchanged, and optionally package `v1.0.6` for the remainder of the 4-day run.
 - **Verification**: `cargo test --manifest-path core-agent/Cargo.toml` + `scripts/verify-v2.ps1 -Full`.
+
+---
+
+### CMD-130 — Day-1 Dogfooding Critical Fixes: Preview Unblock, Multi-File Drawer Card, Render-Once GPU Cache & Window Teardown (`Status: OPEN`, Priority: P0)
+
+> **Context (2026-12-05)**: Note that `scripts/build-release-v2.ps1` has ALREADY been hotfixed so running `verify-v2.ps1 -Full` from inside host `D:\Lunac\lunac.exe` will **never** `taskkill` your own host or ancestor PIDs again. Execute `CMD-130A -> CMD-130B -> CMD-130C -> CMD-130D` strictly **one sub-order at a time** (1–2 files per step, green tests + commit after each sub-order).
+
+---
+
+#### [ ] `CMD-130A` — Unblock Preview Interception, Canonical Path Dedup & Stop Read-Only Pollution
+- **Target Files**:
+  - `app-flutter/rust/src/change_review.rs` (around line 448)
+  - `app-flutter/lib/search/sandbox_panel.dart` (around lines 3265–3355)
+  - `app-flutter/lib/search/chat_model.dart` (around lines 1245–1260)
+  - `app-flutter/lib/search/chat_panel.dart` (around lines 1219–1270)
+- **Root Causes & Exact Fixes**:
+  1. **Unblock `"没有改动快照（这个文件不是 AI 改的）"`**:
+     - In `change_review.rs:448`, normalize snapshot lookup keys on Windows (unified `\` + lowercase) and return `"code": "no_snapshot"` with neutral message `"暂无本次会话改动快照"`.
+     - In `sandbox_panel.dart:3270`, fix the broken fallback guard `if (hasFile && (diff == null || diff.error.isEmpty))` -> **change to `if (hasFile)`** so whenever the file exists on disk, Preview ALWAYS renders the normal syntax-highlighted / Markdown file view with a non-blocking top banner (`暂无本次会话 Diff 快照，当前以文件视图展示`), NEVER blocking preview with an error screen!
+  2. **Canonical Path Deduplication**:
+     - Add a shared `canonicalFileKey(String path, String workspace)` helper (resolve relative against `workspace`, unify `/ -> \`, lowercase on Windows) and use it in `chat_model.dart` `noteChangedFile()` and `sandbox_panel.dart` tab matching so the same file NEVER appears twice under different path spellings (`harness.rs` / `core-agent/src/harness.rs` / `D:\cc\...\harness.rs`).
+  3. **Stop Read-Only / Build-Touched File Pollution**:
+     - In `chat_panel.dart:1219-1257` (`_finalizeCommandOutput`), do NOT push shell-touched files into `_model.changedFiles` or auto-open them in Preview when they are inside build/cache dirs (`target/`, `build/`, `.git/`, `.dart_tool/`) or lack verified content hash changes (preventing `cargo test` / `app_indexer.rs` read-only files from polluting AI-changed files and Preview).
+- **Verification**: `cargo test --manifest-path app-flutter/rust/Cargo.toml change_review`, `flutter analyze` (0 issues), `flutter test test/chat_model_test.dart test/sandbox_panel_test.dart`.
+
+---
+
+#### [ ] `CMD-130B` — Antigravity-Style Turn-Level Multi-File Drawer Card (`TurnChangedFilesDrawer`)
+- **Target Files**:
+  - `app-flutter/lib/search/chat/chat_flow_widgets.dart`
+  - `app-flutter/lib/search/chat_panel.dart` (around lines 6112–6145 & 6363–6392)
+  - `app-flutter/test/chat_panel_refactor_test.dart`
+- **Requirements**:
+  1. Remove scattered per-tool-call `_InlineFileChangeCard` emission inside the `toolResult` loop (`chat_panel.dart:6128-6141`) which caused duplicate cards (`harness.rs` appearing twice) and duplicate `ValueKey` collisions.
+  2. Build a clean, zero-emoji `TurnChangedFilesDrawer` widget in `chat_flow_widgets.dart` rendered **once per turn** (directly below the turn's `执行过程 · N 项` collapse bar, using canonical path deduplication across the entire turn):
+     - **Header row**: `N files changed` + aggregate green `+X` / red `-Y` + collapse/expand chevron (`Icons.keyboard_arrow_down` / `right`) + right-aligned `Review` button (opens Preview Workspace on the first changed file's diff tab).
+     - **Body rows** (default expanded when `files.length <= 5`, collapsed when `> 5`): status badge (`M` / `A` / `D`), bold filename, muted relative directory path, right-aligned green `+added` / red `-removed`. Clicking any row opens that exact file in Preview Workspace.
+- **Verification**: `flutter analyze` (0 issues), `flutter test test/chat_panel_refactor_test.dart` (add test asserting editing the same file twice in 1 turn renders 1 deduplicated drawer row with `Review` button).
+
+---
+
+#### [ ] `CMD-130C` — Render-Once Session Cache & GPU Load Reduction (20% -> <2%, Zero Jank)
+- **Target Files**:
+  - `app-flutter/lib/search/chat_panel.dart` (around lines 634–850, 1912–1925, 6108–6410, 8999)
+  - `app-flutter/lib/search/chat/chat_flow_widgets.dart` (around lines 681, 1023, 1750)
+  - `app-flutter/lib/search/chat_markdown.dart`
+- **Requirements**:
+  1. **Session-Scoped Render-Once Cache (`_turnWidgetCache`)**:
+     - Cache built `Widget` subtrees for completed turns/entries (keyed by `sessionId:turnIndex:revision`) and parsed Markdown blocks in `chat_markdown.dart`, wrapped in `RepaintBoundary`.
+     - **Auto-clear** all caches immediately in `_switchSession()`, `_newSession()`, and `dispose()` so memory never leaks across sessions.
+  2. **Lazy Collapsed Process Bar**:
+     - Change `_TurnProcessCollapse` to accept a lazy `List<Widget> Function() childrenBuilder` instead of eagerly instantiating 100+ tool Widgets on every frame while collapsed.
+  3. **Tail-Only Streaming & 60ms Frame Throttle**:
+     - Throttle `_scheduleChatFrame()` streaming repaints to `60ms` (~16fps) instead of 60fps, and isolate the active streaming tail entry behind a `ValueNotifier<int>` + `ValueListenableBuilder` so token chunks do NOT rebuild completed turns, sidebar, header, or input card.
+  4. **Eliminate Continuous 60fps GPU Spinners**:
+     - Replace continuous 60fps `CircularProgressIndicator`s in active chat rows/bars with lightweight `RepaintBoundary`-isolated low-frequency (3–4fps stepped pulse) or static icons; pause non-critical periodic polling timers when the window is hidden/minimized.
+- **Verification**: `flutter analyze` (0 issues), `flutter test test/chat_panel_refactor_test.dart test/chat_markdown_test.dart`.
+
+---
+
+#### [ ] `CMD-130D` — Harden Multi-Window Teardown (`flutter_windows.dll` `0xC000041D` Guard) & Full Release (`v1.0.6`)
+- **Target Files**:
+  - `app-flutter/windows/runner/plugin_window.cpp`
+- **Requirements**:
+  1. Audit `WM_CLOSE` / `WM_DESTROY` / `WM_NCDESTROY` in `plugin_window.cpp` to ensure `FlutterViewController` / message handlers are never invoked re-entrantly after teardown begins (guarding against `0xC0000005` / `0xC000041D` in `flutter_windows.dll` during secondary window close under Impeller OpenGLESSDF).
+  2. After `CMD-129D` + `CMD-130A..D` are all committed, run `scripts/verify-v2.ps1 -Full` (13/13 checks, 0 warnings), verify `D:\Lunac\config\ai.json` SHA-256 unchanged, and report final readiness for `v1.0.6` release.
+- **Verification**: `scripts/verify-v2.ps1 -Full`.

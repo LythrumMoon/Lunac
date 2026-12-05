@@ -153,23 +153,38 @@ Write-Host "  makensis: $Makensis" -ForegroundColor DarkGray
 Write-Host "  7z      : $(if ($SevenZip) { $SevenZip } else { '(not found, package check skipped)' })" -ForegroundColor DarkGray
 Write-Host ""
 
-# -- 2. Stop running processes ----------------------------------------
-Write-Host "[2/6] Stopping running lunac / agent..." -ForegroundColor Yellow
+# -- 2. Stop repo-local running processes (never kill host D:\Lunac or self ancestors) --
+Write-Host "[2/6] Stopping repo-local lunac / agent..." -ForegroundColor Yellow
 $killed = $false
+$repoPrefix = ([IO.Path]::GetFullPath($Root).TrimEnd('\') + '\').ToLowerInvariant()
+# Walk current ancestor PID chain so an agent running inside Lunac never kills its own host.
+$ancestorPids = [System.Collections.Generic.HashSet[int]]::new()
+$curPid = $PID
+for ($depth = 0; $depth -lt 16 -and $curPid -gt 0; $depth++) {
+    [void]$ancestorPids.Add($curPid)
+    $parentInfo = Get-CimInstance Win32_Process -Filter "ProcessId=$curPid" -ErrorAction SilentlyContinue
+    if (-not $parentInfo -or -not $parentInfo.ParentProcessId -or $parentInfo.ParentProcessId -eq $curPid) { break }
+    $curPid = [int]$parentInfo.ParentProcessId
+}
 foreach ($name in @("lunac", "agent")) {
-    $proc = Get-Process -Name $name -ErrorAction SilentlyContinue
-    if ($proc) {
-        # taskkill writes to stderr when the process is already gone; do not let
-        # $ErrorActionPreference=Stop turn that into a fatal error.
-        $prevEap = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        taskkill /F /IM "$name.exe" 2>&1 | Out-Null
-        $ErrorActionPreference = $prevEap
-        Write-Host "  Killed $name.exe" -ForegroundColor DarkGray
+    $procs = Get-CimInstance Win32_Process -Filter "Name='$name.exe'" -ErrorAction SilentlyContinue
+    foreach ($p in $procs) {
+        $pId = [int]$p.ProcessId
+        $exe = if ($p.ExecutablePath) { $p.ExecutablePath.ToLowerInvariant() } else { "" }
+        if ($ancestorPids.Contains($pId)) {
+            Write-Host "  Skipped ancestor $name.exe (pid=$pId)" -ForegroundColor DarkGray
+            continue
+        }
+        if (-not $exe.StartsWith($repoPrefix)) {
+            Write-Host "  Skipped external host $name.exe (pid=$pId, path=$($p.ExecutablePath))" -ForegroundColor DarkGray
+            continue
+        }
+        Stop-Process -Id $pId -Force -ErrorAction SilentlyContinue
+        Write-Host "  Stopped repo-local $name.exe (pid=$pId)" -ForegroundColor DarkGray
         $killed = $true
     }
 }
-if (-not $killed) { Write-Host "  (no running processes)" -ForegroundColor DarkGray }
+if (-not $killed) { Write-Host "  (no repo-local processes to stop)" -ForegroundColor DarkGray }
 Write-Host ""
 
 if (-not $NoBuild) {
