@@ -1694,7 +1694,8 @@ void main() {
     await tester.pump();
 
     // CMD-130B：不再逐条铺内联卡，回合级抽屉里正好一行。
-    expect(find.text('改动文件'), findsOneWidget);
+    // 表头保留计数文字（用户 2026-12-05 口径更正）：只去掉 `Review` 键。
+    expect(find.text('1 files changed'), findsOneWidget);
     expect(find.text('a.dart'), findsOneWidget);
     // 2026-12-05 口径：表头不再有 `Review`，点行即开 diff。
     expect(find.text('Review'), findsNothing);
@@ -2930,7 +2931,7 @@ void main() {
     );
 
     // 两行（不是三行），文件名不重复。
-    expect(find.text('改动文件'), findsOneWidget);
+    expect(find.text('2 files changed'), findsOneWidget);
     expect(find.text('harness.rs'), findsOneWidget);
     expect(find.text('a.dart'), findsOneWidget);
     // 聚合统计取每文件最新一份：+9 -2 与 +1 -> +10 / -2（表头一处；-2 另在 harness 行上出现一次）。
@@ -2986,7 +2987,7 @@ void main() {
       debugTurnChangedFilesDrawer(turnIndex: 0, files: files(5)),
       width: 720,
     );
-    expect(find.text('改动文件'), findsOneWidget);
+    expect(find.text('5 files changed'), findsOneWidget);
     expect(find.text('f4.dart'), findsOneWidget, reason: '5 个以内默认展开');
 
     await pumpAtWidth(
@@ -2994,7 +2995,7 @@ void main() {
       debugTurnChangedFilesDrawer(turnIndex: 1, files: files(6)),
       width: 720,
     );
-    expect(find.text('改动文件'), findsOneWidget);
+    expect(find.text('6 files changed'), findsOneWidget);
     expect(find.text('f0.dart'), findsNothing, reason: '超过 5 个默认收起（零渲染）');
   });
 

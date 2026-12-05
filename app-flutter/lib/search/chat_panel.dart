@@ -5382,11 +5382,13 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
           child: Column(
             children: [
               _buildHeader(),
-              // 用户 2026-12-05 口径：顶端那条「创建 N 个文件 · 修改 N 个文件」状态条
-              // 删掉。它报的是**整个会话**的累计产出，和当前回合无关，读起来像是本轮
-              // 的改动；真正逐文件的清点在下方的「改动文件」抽屉里（按回合收一张，
-              // 带 +N -M 与 diff 入口），所以这条既是重复信息也是错位的上下文。
-              // 连带 `_sessionStats()` 一起移除 —— 它只服务这一条。
+              // 用户 2026-11-20 口径：产出文件常驻对话顶端（不再在末尾）。
+              // CMD-124D2：耗时 / 失败搬回回合末尾的指标条 —— 顶部那条只剩产出，
+              // 不再在回答上方悬一条与正文无关的 `耗时 … · N 次失败`。
+              if (_startError == null &&
+                  !_historyOpen &&
+                  _model.entries.isNotEmpty)
+                _buildOutputStrip(),
               Expanded(
                 child: reading(
                   // CMD-105：滚离底部时浮出「回到底部」按钮，贴在输入卡正上方。
@@ -6702,6 +6704,77 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
       }
     }
     return found;
+  }
+
+  /// 对话顶端常驻的**产出**条（用户 2026-11-20 口径：产出文件要一直看得见）。
+  ///
+  /// CMD-124D2：`耗时 …` / `N 次失败` 从这里摘掉 —— 它们属于「这一轮花了多少」，
+  /// 已经并进回合末尾的指标条（`N tokens · X tok/s · 耗时 · N 次失败`）。
+  Widget _buildOutputStrip() {
+    final stats = _sessionStats();
+    final parts = <String>[
+      if (stats.created > 0) '创建 ${stats.created} 个文件',
+      if (stats.edited > 0) '修改 ${stats.edited} 个文件',
+    ];
+    if (parts.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    return Container(
+      padding: const EdgeInsets.fromLTRB(14, 4, 14, 4),
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: LunacColors.divider)),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.insights_outlined, size: 12, color: LunacColors.textMuted),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              parts.join(' · '),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: LunacColors.textDim, fontSize: 11),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 全对话的耗时 / 失败 / 产出文件（与工具卡、抽屉头同一批 `ChatEntry`）。
+  _SessionStats _sessionStats() {
+    final results = <String, ChatEntry>{};
+    final tools = <ChatEntry>[];
+    for (final entry in _model.entries) {
+      if (entry.kind == ChatEntryKind.toolResult && entry.toolUseId != null) {
+        results[entry.toolUseId!] = entry;
+      } else if (entry.kind == ChatEntryKind.toolUse) {
+        tools.add(entry);
+      }
+    }
+    var fails = 0;
+    for (final tool in tools) {
+      final id = tool.toolUseId;
+      if (id != null && (results[id]?.text ?? '').startsWith('⚠')) {
+        fails++;
+      }
+    }
+    final created = changedFilesOf(
+      tools.where((tool) => toolCategoryOf(tool.toolName) == 'create'),
+    ).length;
+    final edited = changedFilesOf(
+      tools.where((tool) => toolCategoryOf(tool.toolName) == 'edit'),
+    ).length;
+    int? duration;
+    if (_model.turnDurationsMs.isNotEmpty) {
+      duration = _model.turnDurationsMs.fold<int>(0, (sum, ms) => sum + ms);
+    }
+    return _SessionStats(
+      durationMs: duration,
+      fails: fails,
+      created: created,
+      edited: edited,
+    );
   }
 
   /// 这一轮（该条最终回答之前、上一个提问之后）失败的命令数。

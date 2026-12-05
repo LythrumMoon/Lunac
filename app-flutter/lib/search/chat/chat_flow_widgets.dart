@@ -459,6 +459,21 @@ String _categoryCountText(String category, int count) {
   }
 }
 
+/// 全对话统计（对话顶端常驻条用）。
+class _SessionStats {
+  const _SessionStats({
+    required this.durationMs,
+    required this.fails,
+    required this.created,
+    required this.edited,
+  });
+
+  final int? durationMs;
+  final int fails;
+  final int created;
+  final int edited;
+}
+
 /// 「待办任务大抽屉」（用户 2026-11-20 口径）。
 ///
 /// 一个任务段把**思考过程 / 工具调用 / 命令执行 / 审批**收进同一个可折叠容器：
@@ -907,12 +922,12 @@ class _TurnChangedFilesDrawerState extends State<TurnChangedFilesDrawer> {
                       color: LunacColors.textMuted,
                     ),
                     const SizedBox(width: 6),
-                    // 表头不再报「N files changed」（用户 2026-12-05 口径）：AI 回复
-                    // 下方那句「修改了多少个文件」是重复噪音，明细在展开的行里。
-                    // 抽屉本体留着 —— 它仍是改动列表的入口。
+                    // 表头保留「N files changed」（用户 2026-12-05 口径更正）：这句
+                    // 计数要留着，只去掉右侧的 `Review` 键。
+                    // Flexible：窄窗里宁可省略也不溢出（表头只有一行，不能撑破）。
                     Flexible(
                       child: Text(
-                        '改动文件',
+                        '${files.length} files changed',
                         key: ValueKey(
                           'turn-changed-files-count-${widget.turnIndex}',
                         ),
