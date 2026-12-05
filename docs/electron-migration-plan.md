@@ -1,6 +1,6 @@
 # Lunac v3 Electron Migration Master Plan (Windows + Linux, Zero Rust Core Rewrite)
 
-> **Status**: ACTIVE (`EM-11` next)  
+> **Status**: ACTIVE (`EM-12` next)  
 > **Owner**: Autonomous Lunac Agent (sequential micro-work-order execution, 1 `EM-xx` per commit)  
 > **Reference Implementation**: `app-flutter/` (kept 100% intact and read-only as visual/behavioral spec until `EM-24` cutover)  
 > **Runtime Compatibility Guarantee**: 100% compatible with existing 5+1 runtime directory layout (`data / config / state / extensions / workspace / cache`), `config/ai.json`, `state/mind.db`, `state/chat.db`, and `core-agent` (`agent.exe`).
@@ -208,8 +208,9 @@ D:\cc\lunac-master\
     - Side Chat drawer (`side_chat.dart` parity).
   - **Verify**: `npm run typecheck` + Vitest tests for severity priority, hover-bridge state, and zero approval coupling.
 
-- [ ] **`EM-11` — Assemble `ChatWindow` & Smooth Split Transition with Preview**
+- [x] **`EM-11` — Assemble `ChatWindow` & Smooth Split Transition with Preview** (verified)
   - **Scope**: `app-electron/src/renderer/windows/chat/ChatWindow.tsx`.
+  - **Verified**: `npm run typecheck` (exit 0); `npx vitest run` (22 files / 150 tests passed) covering sidebar/stream/advisory/input-dock assembly, left preview + right chat split (200ms), scroll offset preserved across preview toggles, controlled/uncontrolled preview, welcome prompt chips and approval replacement.
   - **Requirements**:
     - Wire Sidebar + ChatStream + AdvisoryHeader + Input/Dock + smooth `200ms` CSS flex split with Preview pane preserving exact scroll offset across preview toggle (`b79da57` parity) and welcoming empty-state prompt chips.
   - **Verify**: `npm run typecheck` + `npm test`.

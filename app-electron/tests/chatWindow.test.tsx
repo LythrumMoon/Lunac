@@ -1,0 +1,218 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { AdvisoryStore } from "../src/renderer/stores/advisoryStore";
+import type { ChatSessionMeta } from "../src/renderer/stores/chatStore";
+import { ChatWindow, CHAT_SPLIT_MS, DEFAULT_PROMPT_CHIPS } from "../src/renderer/windows/chat/ChatWindow";
+import type { ChatTurn } from "../src/renderer/windows/chat/ChatStream";
+
+afterEach(cleanup);
+
+const session: ChatSessionMeta = {
+  id: "s1",
+  title: "Session one",
+  slot: "chat1",
+  status: "running",
+  activity: "thinking",
+  createdAt: 1,
+  updatedAt: 2,
+  messageCount: 2,
+  workspace: "D:/proj",
+  modifiedFiles: ["d:\\proj\\a.ts"],
+  interruptedPrompt: "",
+  retryCount: 0,
+};
+
+const turn: ChatTurn = {
+  id: "t1",
+  revision: 1,
+  answer: "Hello **world**",
+  completed: true,
+};
+
+function renderWindow(overrides: Partial<Parameters<typeof ChatWindow>[0]> = {}) {
+  return render(
+    <ChatWindow
+      sessionId="s1"
+      sessions={[session]}
+      activeSessionId="s1"
+      runningSessionIds={["s1"]}
+      turns={[turn]}
+      value="draft"
+      onChange={() => undefined}
+      {...overrides}
+    />,
+  );
+}
+
+describe("ChatWindow assembly", () => {
+  it("wires the sidebar, advisory pill, stream, dock and input card", () => {
+    const store = new AdvisoryStore();
+    const { container } = render(
+      <ChatWindow
+        sessionId="s1"
+        sessions={[session]}
+        activeSessionId="s1"
+        runningSessionIds={["s1"]}
+        activities={{ s1: "thinking" }}
+        turns={[turn]}
+        value="draft"
+        onChange={() => undefined}
+        advisoryStore={store}
+        dockProps={{ todoCount: 2, backgroundCount: 1, onToggle: () => undefined }}
+      />,
+    );
+    expect(container.querySelector(".lunac-session-rail")).not.toBeNull();
+    expect(container.querySelector(".lunac-chat-stream")).not.toBeNull();
+    expect(screen.getByTestId("advisory-plain")).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "消息" }).getAttribute("rows")).toBe("6");
+    expect(screen.getByRole("button", { name: /待办/ })).toBeTruthy();
+    expect(screen.getAllByText("AI 助手").length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("keeps a 200ms preview split and toggles it from the header", () => {
+    const onPreviewOpenChange = vi.fn();
+    const { container } = renderWindow({ onPreviewOpenChange });
+    const root = container.querySelector(".lunac-chat-window")!;
+    const preview = screen.getByTestId("chat-preview");
+    expect(CHAT_SPLIT_MS).toBe(200);
+    expect(root.getAttribute("data-preview-open")).toBe("false");
+    expect(preview.getAttribute("aria-hidden")).toBe("true");
+
+    fireEvent.click(screen.getByRole("button", { name: "预览" }));
+    expect(root.getAttribute("data-preview-open")).toBe("true");
+    expect(preview.getAttribute("aria-hidden")).toBe("false");
+    expect(onPreviewOpenChange).toHaveBeenCalledWith(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "关闭预览" }));
+    expect(root.getAttribute("data-preview-open")).toBe("false");
+    expect(onPreviewOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("preserves the exact chat scroll offset across a preview toggle", () => {
+    const { container } = renderWindow();
+    const stream = container.querySelector<HTMLElement>(".lunac-chat-stream")!;
+    stream.scrollTop = 420;
+    expect(stream.scrollTop).toBe(420);
+
+    fireEvent.click(screen.getByRole("button", { name: "预览" }));
+    const afterOpen = container.querySelector<HTMLElement>(".lunac-chat-stream")!;
+    expect(afterOpen).toBe(stream);
+    expect(afterOpen.scrollTop).toBe(420);
+
+    fireEvent.click(screen.getByRole("button", { name: "关闭预览" }));
+    expect(container.querySelector(".lunac-chat-stream")).toBe(stream);
+    expect(stream.scrollTop).toBe(420);
+  });
+
+  it("renders the preview content or the empty placeholder", () => {
+    const { rerender } = renderWindow({ preview: <div>file body</div> });
+    fireEvent.click(screen.getByRole("button", { name: "预览" }));
+    expect(screen.getByText("file body")).toBeTruthy();
+
+    rerender(
+      <ChatWindow
+        sessionId="s1"
+        sessions={[session]}
+        turns={[turn]}
+        value="draft"
+        onChange={() => undefined}
+        previewOpen
+      />,
+    );
+    expect(screen.getByText("AI 的产出物和修改文件会自动出现在这里")).toBeTruthy();
+  });
+
+  it("supports a controlled preview pane", () => {
+    const { container, rerender } = renderWindow({ previewOpen: true });
+    expect(
+      container.querySelector(".lunac-chat-window")?.getAttribute("data-preview-open"),
+    ).toBe("true");
+
+    rerender(
+      <ChatWindow
+        sessionId="s1"
+        sessions={[session]}
+        turns={[turn]}
+        value="draft"
+        onChange={() => undefined}
+        previewOpen={false}
+      />,
+    );
+    expect(
+      container.querySelector(".lunac-chat-window")?.getAttribute("data-preview-open"),
+    ).toBe("false");
+  });
+});
+
+describe("ChatWindow welcome state", () => {
+  it("shows prompt chips only for an empty turn list and empty input", () => {
+    const onSelectPrompt = vi.fn();
+    const { rerender } = renderWindow({ turns: [], value: "", onSelectPrompt });
+    expect(screen.getByTestId("chat-welcome")).toBeTruthy();
+    expect(screen.getByText("有什么可以帮你？")).toBeTruthy();
+    expect(DEFAULT_PROMPT_CHIPS).toHaveLength(3);
+    const chip = screen.getByRole("button", { name: DEFAULT_PROMPT_CHIPS[0] });
+    fireEvent.click(chip);
+    expect(onSelectPrompt).toHaveBeenCalledWith(DEFAULT_PROMPT_CHIPS[0]);
+
+    rerender(
+      <ChatWindow
+        sessionId="s1"
+        sessions={[session]}
+        turns={[]}
+        value="typing"
+        onChange={() => undefined}
+      />,
+    );
+    expect(screen.queryByTestId("chat-welcome")).toBeNull();
+
+    rerender(
+      <ChatWindow
+        sessionId="s1"
+        sessions={[session]}
+        turns={[turn]}
+        value=""
+        onChange={() => undefined}
+      />,
+    );
+    expect(screen.queryByTestId("chat-welcome")).toBeNull();
+  });
+
+  it("uses a custom chip list when provided", () => {
+    renderWindow({ turns: [], value: "", promptChips: ["A", "B"] });
+    expect(screen.getByRole("button", { name: "A" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "分析当前工作区" })).toBeNull();
+  });
+
+  it("fills the input when no prompt-selection handler is provided", () => {
+    const onChange = vi.fn();
+    renderWindow({ turns: [], value: "", onChange });
+    fireEvent.click(screen.getByRole("button", { name: DEFAULT_PROMPT_CHIPS[0] }));
+    expect(onChange).toHaveBeenCalledWith(DEFAULT_PROMPT_CHIPS[0]);
+  });
+});
+
+describe("ChatWindow approvals and side chat", () => {
+  it("replaces the input card with the approval dock while pending", () => {
+    const onApproval = vi.fn();
+    const onStop = vi.fn();
+    renderWindow({
+      running: true,
+      onStop,
+      onApproval,
+      approvals: [{ id: "a1", kind: "tool", title: "Run tests", command: "npm test" }],
+    });
+    expect(screen.queryByRole("textbox", { name: "消息" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "允许" }));
+    expect(onApproval).toHaveBeenCalledWith("a1", "allow");
+    fireEvent.click(screen.getByRole("button", { name: "停止" }));
+    expect(onStop).toHaveBeenCalledTimes(1);
+  });
+
+  it("mounts the side chat drawer when provided", () => {
+    renderWindow({ sideChat: <div data-testid="side-chat-slot">side</div> });
+    expect(screen.getByTestId("side-chat-slot")).toBeTruthy();
+  });
+});
