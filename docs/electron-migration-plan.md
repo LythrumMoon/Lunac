@@ -1,6 +1,6 @@
 # Lunac v3 Electron Migration Master Plan (Windows + Linux, Zero Rust Core Rewrite)
 
-> **Status**: ACTIVE (`EM-17` next)  
+> **Status**: ACTIVE (`EM-18` next)  
 > **Owner**: Autonomous Lunac Agent (sequential micro-work-order execution, 1 `EM-xx` per commit)  
 > **Reference Implementation**: `app-flutter/` (kept 100% intact and read-only as visual/behavioral spec until `EM-24` cutover)  
 > **Runtime Compatibility Guarantee**: 100% compatible with existing 5+1 runtime directory layout (`data / config / state / extensions / workspace / cache`), `config/ai.json`, `state/mind.db`, `state/chat.db`, and `core-agent` (`agent.exe`).
@@ -274,8 +274,9 @@ D:\cc\lunac-master\
 
 ### Phase 5 — Secondary Plugin Windows & Cross-Platform Pet
 
-- [ ] **`EM-17` — Desktop Pet Window (Direct `host.html` Reuse) & Pet Console**
+- [x] **`EM-17` — Desktop Pet Window (Direct `host.html` Reuse) & Pet Console** (verified)
   - **Scope**: `lunac-daemon/src/routes/pet.rs`, `app-electron/src/main/petWindow.ts`, `app-electron/src/renderer/windows/pet/PetConsole.tsx`.
+  - **Verified**: `cargo test --manifest-path lunac-daemon/Cargo.toml pet` (3/3); `npm run typecheck` (exit 0); `npx vitest run` (33 files / 219 tests passed) covering pet window geometry/click-through/controller and all six console tabs (persona, proactive, voice/ASR, hotkey resume).
   - **Requirements**:
     - Load existing `pet/host.html` + Live2D directly in a transparent click-through Electron `BrowserWindow` (eliminating WebView2 dependency — works identically on Windows & Linux!).
     - Port Pet Console synced with Persona presets (`#selPetPersona`), proactive settings, voice/ASR, and startup hotkey resume.

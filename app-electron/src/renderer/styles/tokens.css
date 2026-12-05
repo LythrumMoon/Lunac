@@ -4024,3 +4024,48 @@ button {
 .lunac-mind-proposal[data-severity="warning"] {
   border-left: 2px solid var(--lunac-warning);
 }
+
+/* ------------------------------------------------------------------ */
+/* PetConsole                                                          */
+/* ------------------------------------------------------------------ */
+
+.lunac-pet-console {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--lunac-surface);
+}
+
+.lunac-pet-console__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 40px;
+  min-height: 40px;
+  padding: 0 8px 0 12px;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-border);
+}
+
+.lunac-pet-console__title {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.lunac-pet-console__body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.lunac-pet-console__content {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.lunac-pet-console input[type="range"] {
+  width: 100%;
+  accent-color: var(--lunac-accent);
+}
