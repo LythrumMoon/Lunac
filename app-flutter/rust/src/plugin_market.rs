@@ -628,8 +628,16 @@ fn validate_ui(ui: &UiSpec) -> Result<(), String> {
 }
 
 /// 把 zip 里的条目名规范化成 root 下的路径；任何越界都返回 None。
+///
+/// **目录条目允许一个结尾斜杠**：zip 用 `dir/` 表示目录（7z 用属性位），
+/// `ffmpeg-9.1-essentials_build/` 这类名字若按「空段即越界」处理，整个包会被
+/// 判成「含越界路径」而回滚 —— ffmpeg 装不上的真实原因。只剥**一个**结尾斜杠：
+/// `a//` 仍会留下空段被拒，`../` 剥完仍是 `..` 被拒，判据没有被放宽。
 pub fn safe_join(root: &Path, name: &str) -> Option<PathBuf> {
-    let unified = name.replace('\\', "/");
+    let mut unified = name.replace('\\', "/");
+    if unified.len() > 1 && unified.ends_with('/') {
+        unified.truncate(unified.len() - 1);
+    }
     if unified.is_empty() || unified.starts_with('/') || unified.contains(':') {
         return None;
     }
@@ -3029,6 +3037,48 @@ mod tests {
         w.finish().unwrap().into_inner()
     }
 
+    /// 目录条目用 `add_directory` 写，条目的 `name()` 才会像真实压缩包那样以 `/` 结尾。
+    fn zip_bytes_with_dirs(dirs: &[&str], files: &[(&str, &str)]) -> Vec<u8> {
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for name in dirs {
+            w.add_directory(*name, opts).unwrap();
+        }
+        for (name, body) in files {
+            w.start_file(*name, opts).unwrap();
+            w.write_all(body.as_bytes()).unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    /// CMD-132 的端到端回归：ganD 的 ffmpeg 包首条就是 `ffmpeg-9.1-essentials_build/`，
+    /// 旧实现把它判成越界路径，整包回滚，界面上只显示「失败 第 1 条依赖」。
+    #[test]
+    fn extract_zip_accepts_archive_with_directory_entries() {
+        let root = tmp_root("zip-dirs");
+        let out = root.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let zip = zip_bytes_with_dirs(
+            &["ffmpeg-9.1-essentials_build/", "ffmpeg-9.1-essentials_build/bin/"],
+            &[("ffmpeg-9.1-essentials_build/bin/ffmpeg.exe", "stub")],
+        );
+        extract_zip(std::io::Cursor::new(zip), &out, 8 * 1024 * 1024, 1024)
+            .expect("带目录条目的压缩包必须能解开");
+        assert!(out
+            .join("ffmpeg-9.1-essentials_build")
+            .join("bin")
+            .join("ffmpeg.exe")
+            .is_file());
+        // 越界条目仍然要拒，且这次是**文件**条目，不能被尾斜杠宽容放过去。
+        let evil = zip_bytes_with_dirs(&["demo/"], &[("demo/../../evil.txt", "x")]);
+        assert!(
+            extract_zip(std::io::Cursor::new(evil), &out, 8 * 1024 * 1024, 1024).is_err(),
+            "越界条目必须照旧被拒"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
     fn good_manifest(id: &str) -> String {
         format!(
             r#"{{"id":"{id}","name":"Demo","description":"d","keywords":["demo"],"icon":"x","version":"1.0.0","entry":"index.js"}}"#
@@ -3205,6 +3255,30 @@ mod tests {
         assert!(safe_join(root, "index.js").is_some());
         assert!(safe_join(root, "bin/x.exe").is_some());
         for bad in ["../x", "a/../../b", "/abs", "C:/x", "a//b", "a/ "] {
+            assert!(safe_join(root, bad).is_none(), "应被拒：{bad}");
+        }
+    }
+
+    /// zip 的目录条目以 `/` 结尾（`ffmpeg-9.1-essentials_build/`）。
+    /// 旧实现把它当空段判越界，导致整个 ffmpeg 压缩包回滚 —— CMD-132 回归。
+    #[test]
+    fn safe_join_accepts_directory_entries_with_one_trailing_slash() {
+        let root = Path::new("C:/plugins/demo");
+        assert_eq!(
+            safe_join(root, "ffmpeg-9.1-essentials_build/"),
+            Some(root.join("ffmpeg-9.1-essentials_build"))
+        );
+        assert_eq!(
+            safe_join(root, "ffmpeg-9.1-essentials_build/bin/"),
+            Some(root.join("ffmpeg-9.1-essentials_build").join("bin"))
+        );
+        // 反斜杠形式的目录条目同样认。
+        assert_eq!(
+            safe_join(root, "a\\b\\"),
+            Some(root.join("a").join("b"))
+        );
+        // 剥掉一个结尾斜杠后仍是空 / 仍带空段 / 仍是 `..` 的，一律照旧拒绝。
+        for bad in ["/", "", "//", "a//", "../", "a/../", "C:/x/"] {
             assert!(safe_join(root, bad).is_none(), "应被拒：{bad}");
         }
     }
