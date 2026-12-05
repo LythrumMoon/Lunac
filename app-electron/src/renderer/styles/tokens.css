@@ -1661,3 +1661,470 @@ button {
   opacity: 0.45;
   cursor: default;
 }
+
+/* ------------------------------------------------------------------ */
+/* AdvisoryHeaderPill / AdvisoryOverlay                                */
+/* ------------------------------------------------------------------ */
+
+.lunac-advisory-pill__wrap {
+  position: relative;
+  display: inline-flex;
+  -webkit-app-region: no-drag;
+}
+
+.lunac-advisory-pill__plain {
+  color: var(--lunac-text-dim);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.lunac-advisory-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 7px 5px 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 13px;
+  cursor: pointer;
+  transition: color var(--lunac-motion-fast) var(--lunac-ease-out),
+    background-color var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-advisory-pill[data-hovered="true"] {
+  color: var(--lunac-text);
+  background: rgba(42, 45, 49, 0.55);
+}
+
+.lunac-advisory-pill[data-popping="true"] {
+  animation: lunac-advisory-pop 260ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+@keyframes lunac-advisory-pop {
+  0% {
+    transform: scale(0.62);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.lunac-advisory-pill__badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 5px;
+  border-radius: 999px;
+  color: var(--lunac-background);
+  transition: padding var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-advisory-pill__count {
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.1;
+}
+
+.lunac-advisory-table {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 6px);
+  z-index: 40;
+  min-width: 184px;
+  padding: 4px 0;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 10px;
+  background: var(--lunac-surface-raised);
+  box-shadow: 0 10px 22px rgba(0, 0, 0, 0.5);
+}
+
+.lunac-advisory-table__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-advisory-table__row:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+}
+
+.lunac-advisory-table__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.lunac-advisory-table__label {
+  flex: 1;
+}
+
+.lunac-advisory-table__count {
+  font-weight: 600;
+}
+
+.lunac-advisory-toast {
+  display: flex;
+  align-items: stretch;
+  overflow: hidden;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 10px;
+  background: var(--lunac-surface-raised);
+  box-shadow: 0 10px 22px rgba(0, 0, 0, 0.45);
+}
+
+.lunac-advisory-toast__rail {
+  width: 3px;
+  flex: none;
+}
+
+.lunac-advisory-toast__body {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px 6px;
+}
+
+.lunac-advisory-toast__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lunac-advisory-toast__title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--lunac-text);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-advisory-toast__detail {
+  margin-top: 2px;
+  overflow: hidden;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.lunac-advisory-toast__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 2px;
+  margin-top: 2px;
+}
+
+.lunac-advisory-toast__action {
+  padding: 3px 7px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-advisory-toast__action:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+}
+
+.lunac-advisory-questionnaire {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 6px auto 0;
+  padding: 10px 12px 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 12px;
+  background: var(--lunac-surface-raised);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
+  overflow-y: auto;
+}
+
+.lunac-advisory-questionnaire__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lunac-advisory-questionnaire__severity {
+  padding: 2px 7px;
+  border: var(--lunac-border-width) solid currentColor;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.lunac-advisory-questionnaire__count {
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+}
+
+.lunac-advisory-questionnaire__spacer {
+  flex: 1;
+}
+
+.lunac-advisory-questionnaire__pager {
+  min-width: 22px;
+  min-height: 22px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-advisory-questionnaire__pager:hover:not(:disabled) {
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-text);
+}
+
+.lunac-advisory-questionnaire__pager:disabled {
+  color: var(--lunac-text-muted);
+  opacity: 0.45;
+  cursor: default;
+}
+
+.lunac-advisory-questionnaire__pager-label {
+  padding: 0 6px;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+}
+
+.lunac-advisory-questionnaire__title {
+  margin: 0;
+  color: var(--lunac-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.lunac-advisory-questionnaire__detail {
+  color: var(--lunac-text-muted);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+
+.lunac-advisory-questionnaire__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.lunac-advisory-questionnaire__action {
+  padding: 3px 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 5px;
+  background: rgba(42, 45, 49, 0.5);
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-advisory-questionnaire__action:hover {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
+/* ------------------------------------------------------------------ */
+/* SideChatDrawer                                                      */
+/* ------------------------------------------------------------------ */
+
+.lunac-side-chat {
+  display: flex;
+  flex-direction: column;
+  width: 360px;
+  min-width: 0;
+  height: 100%;
+  border-left: var(--lunac-border-width) solid var(--lunac-border);
+  background: var(--lunac-surface);
+}
+
+.lunac-side-chat__header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 40px;
+  min-height: 40px;
+  padding: 0 6px 0 10px;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
+}
+
+.lunac-side-chat__title {
+  color: var(--lunac-text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.lunac-side-chat__readonly {
+  padding: 1px 5px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.4);
+  border-radius: 4px;
+  color: var(--lunac-accent);
+  font-size: 9px;
+  font-weight: 600;
+}
+
+.lunac-side-chat__spacer {
+  flex: 1;
+}
+
+.lunac-side-chat__tool {
+  padding: 2px 5px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.lunac-side-chat__tool:hover,
+.lunac-side-chat__tool[aria-pressed="true"] {
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+}
+
+.lunac-side-chat__error {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-border);
+  background: rgba(224, 108, 108, 0.12);
+  color: var(--lunac-danger);
+  font-size: 11.5px;
+}
+
+.lunac-side-chat__error span {
+  flex: 1;
+}
+
+.lunac-side-chat__error button {
+  border: 0;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.lunac-side-chat__messages {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px;
+}
+
+.lunac-side-chat__empty {
+  padding: 12px;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+  text-align: center;
+}
+
+.lunac-side-chat__message {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-bottom: 8px;
+}
+
+.lunac-side-chat__message[data-mine="true"] {
+  align-items: flex-end;
+}
+
+.lunac-side-chat__bubble {
+  max-width: 88%;
+  padding: 6px 9px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 8px;
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text);
+  font-size: 12.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+
+.lunac-side-chat__message[data-mine="true"] .lunac-side-chat__bubble {
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+}
+
+.lunac-side-chat__message[data-complete="false"] .lunac-side-chat__bubble {
+  color: var(--lunac-text-dim);
+}
+
+.lunac-side-chat__quote {
+  border: 0;
+  background: transparent;
+  color: var(--lunac-accent);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.lunac-side-chat__footer {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  padding: 8px;
+  border-top: var(--lunac-border-width) solid var(--lunac-divider);
+}
+
+.lunac-side-chat__input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  outline: none;
+  resize: none;
+  background: var(--lunac-background);
+  color: var(--lunac-text);
+  font-family: var(--lunac-font-ui);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.lunac-side-chat__send,
+.lunac-side-chat__stop {
+  height: 30px;
+  padding: 0 10px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.45);
+  border-radius: 6px;
+  background: rgba(var(--lunac-accent-rgb), 0.16);
+  color: var(--lunac-text);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-side-chat__send:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.lunac-side-chat__stop {
+  border-color: rgba(224, 108, 108, 0.5);
+  background: rgba(224, 108, 108, 0.14);
+  color: var(--lunac-danger);
+}

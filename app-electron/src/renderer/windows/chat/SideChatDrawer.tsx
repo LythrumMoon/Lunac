@@ -1,0 +1,400 @@
+/**
+ * Side Chat drawer (EM-10), ported from `side_chat.dart`.
+ *
+ * State lives in `SideChatController`, so closing the drawer only stops
+ * rendering: messages, the pending turn and sync state survive. The panel is
+ * visibly read-only and only offers quoting completed answers back to main.
+ */
+
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+
+export interface SideChatMessage {
+  text: string;
+  mine: boolean;
+  complete: boolean;
+}
+
+export interface SideChatContext {
+  messages: Array<{ role: string; content: string }>;
+  compactionSummary?: string;
+}
+
+export interface SideChatSnapshot {
+  messages: SideChatMessage[];
+  busy: boolean;
+  error: string | null;
+  syncMainContext: boolean;
+  contextSynced: boolean;
+  running: boolean;
+}
+
+export type SideChatSender = (text: string) => boolean;
+
+function safeHead(text: string, maxUnits: number): string {
+  if (text.length <= maxUnits) {
+    return text;
+  }
+  let end = maxUnits;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) {
+    end -= 1;
+  }
+  return `${text.slice(0, end)}…`;
+}
+
+/** Quote a side-chat answer back into the main composer (4000 UTF-16 units). */
+export function sideChatQuote(text: string): string {
+  const body = text.trim();
+  if (!body) {
+    return "";
+  }
+  const quoted = safeHead(body, 4000)
+    .split("\n")
+    .map((line) => line.replace(/\s+$/, ""))
+    .map((line) => (line ? `> ${line}` : ">"))
+    .join("\n");
+  return `侧对话引用：\n${quoted}`;
+}
+
+export class SideChatController {
+  private messages: SideChatMessage[] = [];
+  private pending: string | null = null;
+  private reply = "";
+  private error: string | null = null;
+  private syncMainContext = true;
+  private contextSynced = false;
+  private readonly listeners = new Set<() => void>();
+  private snapshot: SideChatSnapshot;
+  private sender: SideChatSender | null;
+  private readonly contextSnapshot?: () => SideChatContext | null;
+
+  constructor(options: {
+    sender?: SideChatSender;
+    contextSnapshot?: () => SideChatContext | null;
+  } = {}) {
+    this.sender = options.sender ?? null;
+    this.contextSnapshot = options.contextSnapshot;
+    this.snapshot = this.buildSnapshot();
+  }
+
+  getSnapshot = (): SideChatSnapshot => this.snapshot;
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  };
+
+  get busy(): boolean {
+    return this.pending !== null;
+  }
+
+  get running(): boolean {
+    return this.snapshot.running;
+  }
+
+  setSender(sender: SideChatSender | null): void {
+    this.sender = sender;
+  }
+
+  send(text: string, sender?: SideChatSender): boolean {
+    const body = text.trim();
+    if (!body || this.busy) {
+      return false;
+    }
+    const send = sender ?? this.sender;
+    if (send && !send(body)) {
+      this.error = "发送失败：侧对话没有应答";
+      this.commit();
+      return false;
+    }
+    if (this.syncMainContext && !this.contextSynced) {
+      this.contextSynced = Boolean(this.contextSnapshot?.());
+    }
+    this.error = null;
+    this.pending = body;
+    this.reply = "";
+    this.messages = [...this.messages, { text: body, mine: true, complete: true }];
+    this.commit();
+    return true;
+  }
+
+  /** Stream a delta from the side slot. */
+  receiveDelta(delta: string): void {
+    if (!this.pending) {
+      return;
+    }
+    this.reply += delta;
+    this.upsertReply(false);
+    this.commit();
+  }
+
+  /** Finalize the turn with the final text (or the accumulated delta). */
+  finish(text?: string): void {
+    if (!this.pending) {
+      return;
+    }
+    const finalText = (text ?? this.reply).trim();
+    if (finalText) {
+      this.upsertReply(true, finalText);
+    }
+    this.pending = null;
+    this.reply = "";
+    this.commit();
+  }
+
+  stop(): void {
+    if (!this.pending) {
+      return;
+    }
+    this.finish("（已停止）");
+  }
+
+  clear(): void {
+    this.messages = [];
+    this.pending = null;
+    this.reply = "";
+    this.error = null;
+    this.contextSynced = false;
+    this.commit();
+  }
+
+  setSyncMainContext(value: boolean): void {
+    if (this.syncMainContext === value) {
+      return;
+    }
+    this.syncMainContext = value;
+    if (!value) {
+      this.contextSynced = false;
+    }
+    this.commit();
+  }
+
+  syncContextNow(): boolean {
+    if (!this.contextSnapshot) {
+      return false;
+    }
+    const snapshot = this.contextSnapshot();
+    if (!snapshot) {
+      return false;
+    }
+    this.contextSynced = true;
+    this.commit();
+    return true;
+  }
+
+  clearError(): void {
+    if (!this.error) {
+      return;
+    }
+    this.error = null;
+    this.commit();
+  }
+
+  dispose(): void {
+    this.listeners.clear();
+  }
+
+  private upsertReply(complete: boolean, text?: string): void {
+    const body = text ?? this.reply;
+    const last = this.messages[this.messages.length - 1];
+    if (last && !last.mine) {
+      this.messages = [
+        ...this.messages.slice(0, -1),
+        { text: body, mine: false, complete },
+      ];
+    } else {
+      this.messages = [...this.messages, { text: body, mine: false, complete }];
+    }
+  }
+
+  private commit(): void {
+    this.snapshot = this.buildSnapshot();
+    for (const listener of this.listeners) {
+      listener();
+    }
+  }
+
+  private buildSnapshot(): SideChatSnapshot {
+    return {
+      messages: this.messages.map((message) => ({ ...message })),
+      busy: this.pending !== null,
+      error: this.error,
+      syncMainContext: this.syncMainContext,
+      contextSynced: this.contextSynced,
+      running: this.pending !== null,
+    };
+  }
+}
+
+export interface SideChatDrawerProps {
+  controller: SideChatController;
+  onClose?: () => void;
+  onSend?: SideChatSender;
+  onStop?: () => void;
+  onClear?: () => void;
+  onSync?: () => boolean | void;
+  onQuoteToMain?: (text: string) => void;
+  pending?: string | null;
+  onPendingConsumed?: () => void;
+}
+
+export function SideChatDrawer({
+  controller,
+  onClose,
+  onSend,
+  onStop,
+  onClear,
+  onSync,
+  onQuoteToMain,
+  pending,
+  onPendingConsumed,
+}: SideChatDrawerProps) {
+  const snapshot = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
+  const [input, setInput] = useState("");
+  const consumed = useRef<string | null>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!pending || pending.trim().length === 0 || consumed.current === pending) {
+      return;
+    }
+    consumed.current = pending;
+    controller.send(pending, onSend);
+    onPendingConsumed?.();
+  }, [pending, controller, onSend, onPendingConsumed]);
+
+  useEffect(() => {
+    const node = listRef.current;
+    if (node) {
+      node.scrollTop = node.scrollHeight;
+    }
+  }, [snapshot.messages.length, snapshot.busy]);
+
+  const send = () => {
+    const text = input.trim();
+    if (!text) {
+      return;
+    }
+    if (controller.send(text, onSend)) {
+      setInput("");
+    }
+  };
+
+  return (
+    <aside className="lunac-side-chat" aria-label="侧对话">
+      <header className="lunac-side-chat__header">
+        <span className="lunac-side-chat__title">侧对话</span>
+        <span className="lunac-side-chat__readonly">只读</span>
+        <span className="lunac-side-chat__spacer" />
+        <button
+          type="button"
+          className="lunac-side-chat__tool"
+          aria-pressed={snapshot.syncMainContext}
+          onClick={() => {
+            controller.setSyncMainContext(!snapshot.syncMainContext);
+            if (!snapshot.syncMainContext) {
+              onSync?.();
+            }
+          }}
+        >
+          同步主上下文
+        </button>
+        <button
+          type="button"
+          className="lunac-side-chat__tool"
+          onClick={() => {
+            controller.clear();
+            onClear?.();
+          }}
+        >
+          清空
+        </button>
+        <button
+          type="button"
+          className="lunac-side-chat__tool"
+          aria-label="关闭侧对话"
+          onClick={() => onClose?.()}
+        >
+          ×
+        </button>
+      </header>
+
+      {snapshot.error ? (
+        <div className="lunac-side-chat__error" role="alert">
+          <span>{snapshot.error}</span>
+          <button type="button" onClick={() => controller.clearError()}>
+            知道了
+          </button>
+        </div>
+      ) : null}
+
+      <div className="lunac-side-chat__messages" ref={listRef}>
+        {snapshot.messages.length === 0 ? (
+          <div className="lunac-side-chat__empty">不写文件、不跑命令；只回答这一句。</div>
+        ) : (
+          snapshot.messages.map((message, index) => (
+            <div
+              key={`${index}:${message.mine ? "me" : "ai"}`}
+              className="lunac-side-chat__message"
+              data-mine={message.mine ? "true" : "false"}
+              data-complete={message.complete ? "true" : "false"}
+            >
+              <div className="lunac-side-chat__bubble">{message.text}</div>
+              {!message.mine && message.complete ? (
+                <button
+                  type="button"
+                  className="lunac-side-chat__quote"
+                  onClick={() => onQuoteToMain?.(sideChatQuote(message.text))}
+                >
+                  引用到主对话
+                </button>
+              ) : null}
+            </div>
+          ))
+        )}
+      </div>
+
+      <footer className="lunac-side-chat__footer">
+        <textarea
+          className="lunac-side-chat__input"
+          aria-label="侧对话输入"
+          rows={2}
+          value={input}
+          placeholder="不写文件、不跑命令"
+          onChange={(event) => setInput(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.shiftKey) {
+              event.preventDefault();
+              if (!snapshot.busy) {
+                send();
+              }
+            }
+          }}
+        />
+        {snapshot.busy ? (
+          <button
+            type="button"
+            className="lunac-side-chat__stop"
+            aria-label="停止侧对话"
+            onClick={() => {
+              onStop?.();
+              controller.stop();
+            }}
+          >
+            停止
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="lunac-side-chat__send"
+            aria-label="发送侧对话"
+            disabled={!input.trim()}
+            onClick={send}
+          >
+            发送
+          </button>
+        )}
+      </footer>
+    </aside>
+  );
+}

@@ -1,6 +1,6 @@
 # Lunac v3 Electron Migration Master Plan (Windows + Linux, Zero Rust Core Rewrite)
 
-> **Status**: ACTIVE (`EM-10` next)  
+> **Status**: ACTIVE (`EM-11` next)  
 > **Owner**: Autonomous Lunac Agent (sequential micro-work-order execution, 1 `EM-xx` per commit)  
 > **Reference Implementation**: `app-flutter/` (kept 100% intact and read-only as visual/behavioral spec until `EM-24` cutover)  
 > **Runtime Compatibility Guarantee**: 100% compatible with existing 5+1 runtime directory layout (`data / config / state / extensions / workspace / cache`), `config/ai.json`, `state/mind.db`, `state/chat.db`, and `core-agent` (`agent.exe`).
@@ -199,8 +199,9 @@ D:\cc\lunac-master\
     - `0px` flush-docked on-demand `待办 / 后台` pills; in-place Approval & multi-page `AskUserQuestion` card keeping Stop button; slash commands (`/new`, `/sessions`, `/undo`, etc.).
   - **Verify**: `npm run typecheck` + Vitest tests for orchestrator triage, burst coalescing, and approval dock.
 
-- [ ] **`EM-10` — Isolated Advisory Center, Animated Top-Left `AI 助手` Pill & Side Chat**
+- [x] **`EM-10` — Isolated Advisory Center, Animated Top-Left `AI 助手` Pill & Side Chat** (verified)
   - **Scope**: `app-electron/src/renderer/{stores/advisoryStore.ts,windows/chat/{AdvisoryHeaderPill.tsx,AdvisoryOverlay.tsx,SideChatDrawer.tsx}}`.
+  - **Verified**: `npm run typecheck` (exit 0); `npx vitest run` (21 files / 140 tests passed) covering critical > warning > info priority, category merge, 3s pausable toast, 150ms hover bridge, questionnaire paging, zero approval/chat coupling, and Side Chat stream/quote/stop/clear/sync.
   - **Requirements**:
     - Strictly isolated `AdvisoryStore` (zero coupling to tool approvals).
     - Top-left `AI 助手` animated pill: plain text when clear -> pop-in warning icon + text button on first alert -> resting translucent highest-severity count circle -> hover expands icon+count + `150ms` hover-bridge cross-header multi-row severity table; `3s` floating toast; top paged questionnaire overlay.
