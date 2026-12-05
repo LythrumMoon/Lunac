@@ -1,6 +1,6 @@
 # Lunac v3 Electron Migration Master Plan (Windows + Linux, Zero Rust Core Rewrite)
 
-> **Status**: ACTIVE (`EM-16` next)  
+> **Status**: ACTIVE (`EM-17` next)  
 > **Owner**: Autonomous Lunac Agent (sequential micro-work-order execution, 1 `EM-xx` per commit)  
 > **Reference Implementation**: `app-flutter/` (kept 100% intact and read-only as visual/behavioral spec until `EM-24` cutover)  
 > **Runtime Compatibility Guarantee**: 100% compatible with existing 5+1 runtime directory layout (`data / config / state / extensions / workspace / cache`), `config/ai.json`, `state/mind.db`, `state/chat.db`, and `core-agent` (`agent.exe`).
@@ -256,8 +256,9 @@ D:\cc\lunac-master\
     - File paste/attachment drawer auto-hides whenever entering Global Settings (eliminating the Flutter regression permanently).
   - **Verify**: `npm run typecheck` + Vitest tests for keyboard nav & drawer auto-hide.
 
-- [ ] **`EM-16` — Global Settings (Appearance Live Preview) & AI Settings (5 Panes + Mind Graph)**
+- [x] **`EM-16` — Global Settings (Appearance Live Preview) & AI Settings (5 Panes + Mind Graph)** (verified)
   - **Scope**: `app-electron/src/renderer/windows/settings/{SettingsWindow.tsx,AppearancePane.tsx,AiSettingsWindow.tsx,ModelsPane.tsx,ToolsMcpPane.tsx,SkillsPacksPane.tsx,PersonasPane.tsx,UsageCostPane.tsx,MindGraphPane.tsx}`.
+  - **Verified**: `npm run typecheck` (exit 0); `npx vitest run` (31 files / 211 tests passed) covering all six AI panes, appearance live preview + contrast guard/reset, models CRUD, tools/blacklist/MCP, abi:3 pack receipts, persona counter/last guard, usage/pricing and mind proposals/reindex/bootstrap.
   - **Requirements**:
     - Appearance pane: background image picker, custom colors + WCAG >= 4.5:1 guard + live mini preview + 1-click Reset Default Theme.
     - AI Settings 5 categories:

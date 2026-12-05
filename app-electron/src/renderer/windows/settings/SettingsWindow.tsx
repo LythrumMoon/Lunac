@@ -1,0 +1,100 @@
+/**
+ * Global Settings window (EM-16): 常规 / 风格 / 搜索 / 插件 / AI categories with
+ * the live-preview Appearance pane.
+ */
+
+import { useState, type ReactNode } from "react";
+
+import { AiSettingsWindow, type AiSettingsWindowProps } from "./AiSettingsWindow";
+import { AppearancePane, type AppearancePaneProps } from "./AppearancePane";
+
+export type SettingsCategory = "general" | "appearance" | "search" | "plugins" | "ai";
+
+export const SETTINGS_CATEGORIES: ReadonlyArray<{ id: SettingsCategory; label: string }> = [
+  { id: "general", label: "常规" },
+  { id: "appearance", label: "风格" },
+  { id: "search", label: "搜索" },
+  { id: "plugins", label: "插件" },
+  { id: "ai", label: "AI" },
+];
+
+export interface SettingsWindowProps {
+  initialCategory?: SettingsCategory;
+  onClose?: () => void;
+  appearance?: AppearancePaneProps;
+  aiSettings?: AiSettingsWindowProps;
+  aiContent?: ReactNode;
+  generalContent?: ReactNode;
+  searchContent?: ReactNode;
+  pluginsContent?: ReactNode;
+}
+
+export function SettingsWindow({
+  initialCategory = "general",
+  onClose,
+  appearance = {},
+  aiSettings = {},
+  aiContent,
+  generalContent,
+  searchContent,
+  pluginsContent,
+}: SettingsWindowProps) {
+  const [category, setCategory] = useState<SettingsCategory>(initialCategory);
+
+  const placeholder = (title: string, body: string) => (
+    <section className="lunac-settings-pane">
+      <header className="lunac-settings-pane__head">
+        <h2>{title}</h2>
+      </header>
+      <div className="lunac-settings-pane__body">
+        <div className="lunac-settings-empty">{body}</div>
+      </div>
+    </section>
+  );
+
+  const content: Record<SettingsCategory, ReactNode> = {
+    general: generalContent ?? placeholder("常规", "启动、热键与更新"),
+    appearance: <AppearancePane {...appearance} />,
+    search: searchContent ?? placeholder("搜索", "默认搜索引擎"),
+    plugins: pluginsContent ?? placeholder("插件", "已安装插件与市场"),
+    ai: aiContent ?? <AiSettingsWindow {...aiSettings} />,
+  };
+
+  return (
+    <section className="lunac-settings-window" aria-label="设置">
+      <header className="lunac-settings-window__head">
+        <span className="lunac-settings-window__title">设置</span>
+        <span className="lunac-settings-pane__spacer" />
+        {onClose ? (
+          <button
+            type="button"
+            className="lunac-settings-window__close"
+            aria-label="关闭设置"
+            onClick={onClose}
+          >
+            ×
+          </button>
+        ) : null}
+      </header>
+      <div className="lunac-settings-window__body">
+        <nav className="lunac-settings-nav" aria-label="设置分类">
+          {SETTINGS_CATEGORIES.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className="lunac-settings-nav__item"
+              data-active={category === item.id ? "true" : "false"}
+              aria-current={category === item.id ? "page" : undefined}
+              onClick={() => setCategory(item.id)}
+            >
+              {item.label}
+            </button>
+          ))}
+        </nav>
+        <div className="lunac-settings-window__content" data-category={category}>
+          {content[category]}
+        </div>
+      </div>
+    </section>
+  );
+}
