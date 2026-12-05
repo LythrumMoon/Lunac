@@ -9,9 +9,11 @@ pub mod core;
 pub mod mind;
 pub mod music;
 pub mod pet;
+pub mod proxy;
 pub mod sandbox;
 pub mod settings;
 pub mod terminal;
+pub mod tuning;
 
 use std::path::{Path, PathBuf};
 use std::sync::Once;
@@ -109,6 +111,12 @@ pub fn dispatch(root: &Path, method: &str, target: &str, body: &[u8]) -> Respons
     }
     if let Some(rest) = path.strip_prefix("/api/music/") {
         return music::dispatch(root, method, rest, target, body);
+    }
+    if let Some(rest) = path.strip_prefix("/api/proxy/") {
+        return proxy::dispatch(root, method, rest, target, body);
+    }
+    if let Some(rest) = path.strip_prefix("/api/tuning/") {
+        return tuning::dispatch(root, method, rest, target, body);
     }
     let query = query_param(target, "q").unwrap_or_default();
     match (method, path) {

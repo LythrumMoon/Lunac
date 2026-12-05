@@ -4352,3 +4352,286 @@ button {
   flex: none;
   accent-color: var(--lunac-accent);
 }
+
+/* ------------------------------------------------------------------ */
+/* ProxyWindow                                                         */
+/* ------------------------------------------------------------------ */
+
+.lunac-proxy {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--lunac-surface);
+}
+
+.lunac-proxy__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 40px;
+  min-height: 40px;
+  padding: 0 8px 0 12px;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-border);
+}
+
+.lunac-proxy__body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.lunac-proxy__nodes {
+  width: 200px;
+  flex: none;
+  padding: 8px;
+  overflow-y: auto;
+  border-right: var(--lunac-border-width) solid var(--lunac-border);
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-proxy__nodes h3,
+.lunac-proxy__logs h3 {
+  margin: 0 0 6px;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+}
+
+.lunac-proxy__node {
+  display: block;
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-proxy__node[data-active="true"],
+.lunac-proxy__node:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+}
+
+.lunac-proxy__main {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 10px 14px;
+}
+
+.lunac-proxy__hero {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 12px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 10px;
+  background: var(--lunac-surface-raised);
+}
+
+.lunac-proxy__power {
+  width: 92px;
+  height: 92px;
+  flex: none;
+  border: 2px solid var(--lunac-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.lunac-proxy__power[data-running="true"] {
+  border-color: var(--lunac-success);
+  color: var(--lunac-success);
+  background: rgba(111, 207, 151, 0.1);
+}
+
+.lunac-proxy__meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+}
+
+.lunac-proxy__modes {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.lunac-proxy__modes button[data-active="true"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.45);
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-text);
+}
+
+.lunac-proxy__rules,
+.lunac-proxy__links {
+  width: 100%;
+  margin: 6px 0;
+  padding: 7px 9px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 6px;
+  outline: none;
+  resize: vertical;
+  background: var(--lunac-background);
+  color: var(--lunac-text);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.lunac-proxy__logs {
+  width: 220px;
+  flex: none;
+  padding: 8px;
+  overflow-y: auto;
+  border-left: var(--lunac-border-width) solid var(--lunac-border);
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-proxy__logs ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--lunac-text-muted);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+/* ------------------------------------------------------------------ */
+/* TuningWindow                                                        */
+/* ------------------------------------------------------------------ */
+
+.lunac-tuning {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--lunac-surface);
+}
+
+.lunac-tuning__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 40px;
+  min-height: 40px;
+  padding: 0 8px 0 12px;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-border);
+}
+
+.lunac-tuning__probe {
+  color: var(--lunac-success);
+  font-size: 10.5px;
+}
+
+.lunac-tuning__body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.lunac-tuning__left {
+  width: 180px;
+  flex: none;
+  padding: 8px;
+  overflow-y: auto;
+  border-right: var(--lunac-border-width) solid var(--lunac-border);
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-tuning__middle {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 10px 14px;
+}
+
+.lunac-tuning__right {
+  width: 220px;
+  flex: none;
+  padding: 8px;
+  overflow-y: auto;
+  border-left: var(--lunac-border-width) solid var(--lunac-border);
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-tuning__left h3,
+.lunac-tuning__right h3 {
+  margin: 0 0 6px;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+}
+
+.lunac-tuning__slider {
+  display: grid;
+  grid-template-columns: 64px 1fr 64px;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+}
+
+.lunac-tuning__slider input[type="range"] {
+  width: 100%;
+  accent-color: var(--lunac-accent);
+}
+
+.lunac-tuning__slider span:last-child {
+  text-align: right;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+}
+
+.lunac-tuning__eq {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 4px;
+  height: 150px;
+  margin: 10px 0;
+  padding: 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 6px;
+  background: var(--lunac-terminal);
+}
+
+.lunac-tuning__eq-bar {
+  display: flex;
+  flex: 1;
+  align-items: flex-end;
+  justify-content: center;
+  height: 100%;
+}
+
+.lunac-tuning__eq-bar input {
+  width: 110px;
+  height: 16px;
+  accent-color: var(--lunac-accent);
+  transform: rotate(-90deg) translateX(-50%);
+  transform-origin: center;
+}
+
+.lunac-tuning__channels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 10px;
+}
+
+.lunac-tuning__channels button[data-active="true"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.45);
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-text);
+}

@@ -1,0 +1,333 @@
+//! Network proxy state + safe system-proxy toggle.
+//!
+//! The daemon never touches OS proxy settings directly in this layer; it keeps a
+//! backup snapshot before enabling and restores it on disable, so a crash or a
+//! failed engine start cannot leave the machine without its original proxy.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Map, Value};
+
+use super::{body_json, Response};
+
+fn state_path(root: &Path) -> PathBuf {
+    root.join("ModuleData").join("proxy").join("proxy-state.json")
+}
+
+fn default_state() -> Value {
+    json!({
+        "config": {
+            "linksText": "",
+            "port": 7890,
+            "mode": "rule",
+            "ruleMode": "blacklist",
+            "active": 0,
+            "tunEnabled": false,
+            "ruleDomains": [],
+            "extraRules": []
+        },
+        "status": {
+            "running": false,
+            "tunRunning": false,
+            "exitCountry": "",
+            "uploadBps": 0,
+            "downloadBps": 0
+        },
+        "systemProxy": {
+            "enabled": false,
+            "server": "",
+            "backup": null
+        },
+        "logs": []
+    })
+}
+
+fn load_state(root: &Path) -> Value {
+    let raw = std::fs::read_to_string(state_path(root)).ok();
+    match raw.and_then(|text| serde_json::from_str::<Value>(&text).ok()) {
+        Some(Value::Object(map)) => {
+            let mut state = default_state();
+            merge_object(state.as_object_mut().unwrap(), &map);
+            state
+        }
+        _ => default_state(),
+    }
+}
+
+fn save_state(root: &Path, state: &Value) -> Result<(), String> {
+    let path = state_path(root);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let text = serde_json::to_string_pretty(state).map_err(|error| error.to_string())?;
+    std::fs::write(path, text).map_err(|error| error.to_string())
+}
+
+fn merge_object(target: &mut Map<String, Value>, patch: &Map<String, Value>) {
+    for (key, value) in patch {
+        match (target.get_mut(key), value) {
+            (Some(Value::Object(existing)), Value::Object(incoming)) => {
+                merge_object(existing, incoming);
+            }
+            _ => {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+/// Split pasted subscription / share-link text into non-empty unique lines.
+pub fn parse_proxy_links(text: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    text.lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter(|line| seen.insert(line.clone()))
+        .collect()
+}
+
+fn patch_config(root: &Path, body: &[u8]) -> Response {
+    let patch = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let Some(patch) = patch.as_object() else {
+        return Response::error("400 Bad Request", "body must be a JSON object");
+    };
+    let allowed = [
+        "linksText",
+        "port",
+        "mode",
+        "ruleMode",
+        "active",
+        "tunEnabled",
+        "ruleDomains",
+        "extraRules",
+    ];
+    if patch.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Response::error("400 Bad Request", "unknown proxy config field");
+    }
+    if let Some(port) = patch.get("port").and_then(Value::as_i64) {
+        if !(1..=65535).contains(&port) {
+            return Response::error("400 Bad Request", "port out of range");
+        }
+    }
+    if let Some(mode) = patch.get("mode").and_then(Value::as_str) {
+        if mode != "rule" && mode != "global" {
+            return Response::error("400 Bad Request", "mode must be rule or global");
+        }
+    }
+    let mut state = load_state(root);
+    let Some(config) = state.get_mut("config").and_then(Value::as_object_mut) else {
+        return Response::error("500 Internal Server Error", "proxy state is corrupt");
+    };
+    merge_object(config, patch);
+    if let Err(error) = save_state(root, &state) {
+        return Response::error("500 Internal Server Error", error);
+    }
+    Response::ok(json!({ "ok": true, "config": state["config"].clone() }))
+}
+
+/// Enable the simulated system proxy, preserving the previous value exactly once.
+fn enable_system_proxy(root: &Path, server: String) -> Response {
+    let mut state = load_state(root);
+    let Some(system) = state.get_mut("systemProxy").and_then(Value::as_object_mut) else {
+        return Response::error("500 Internal Server Error", "proxy state is corrupt");
+    };
+    if system.get("backup").map(Value::is_null).unwrap_or(true) {
+        let backup = json!({
+            "enabled": system.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+            "server": system.get("server").cloned().unwrap_or_else(|| json!("")),
+        });
+        system.insert("backup".to_string(), backup);
+    }
+    system.insert("enabled".to_string(), json!(true));
+    system.insert("server".to_string(), json!(server));
+    if let Err(error) = save_state(root, &state) {
+        return Response::error("500 Internal Server Error", error);
+    }
+    Response::ok(json!({ "ok": true, "systemProxy": state["systemProxy"].clone() }))
+}
+
+fn disable_system_proxy(root: &Path) -> Response {
+    let mut state = load_state(root);
+    let Some(system) = state.get_mut("systemProxy").and_then(Value::as_object_mut) else {
+        return Response::error("500 Internal Server Error", "proxy state is corrupt");
+    };
+    let backup = system.get("backup").cloned().unwrap_or(Value::Null);
+    if !backup.is_null() {
+        system.insert(
+            "enabled".to_string(),
+            backup.get("enabled").cloned().unwrap_or_else(|| json!(false)),
+        );
+        system.insert(
+            "server".to_string(),
+            backup.get("server").cloned().unwrap_or_else(|| json!("")),
+        );
+    } else {
+        system.insert("enabled".to_string(), json!(false));
+        system.insert("server".to_string(), json!(""));
+    }
+    system.insert("backup".to_string(), Value::Null);
+    if let Err(error) = save_state(root, &state) {
+        return Response::error("500 Internal Server Error", error);
+    }
+    Response::ok(json!({ "ok": true, "systemProxy": state["systemProxy"].clone() }))
+}
+
+pub fn dispatch(root: &Path, method: &str, rest: &str, _target: &str, body: &[u8]) -> Response {
+    let mut parts = rest.split('/');
+    let action = parts.next().unwrap_or("");
+    let sub = parts.next().unwrap_or("");
+    match (method, action, sub) {
+        ("GET", "state", _) => Response::ok(json!({ "ok": true, "state": load_state(root) })),
+        ("GET", "config", _) => {
+            let state = load_state(root);
+            Response::ok(json!({ "ok": true, "config": state["config"].clone() }))
+        }
+        ("POST", "config", _) => patch_config(root, body),
+        ("GET", "status", _) => {
+            let state = load_state(root);
+            Response::ok(json!({ "ok": true, "status": state["status"].clone() }))
+        }
+        ("GET", "logs", _) => {
+            let state = load_state(root);
+            Response::ok(json!({ "ok": true, "logs": state["logs"].clone() }))
+        }
+        ("POST", "logs", _) => {
+            let value = match body_json(body) {
+                Ok(value) => value,
+                Err(error) => return Response::error("400 Bad Request", error),
+            };
+            let Some(line) = value.get("line").and_then(Value::as_str) else {
+                return Response::error("400 Bad Request", "line is required");
+            };
+            let mut state = load_state(root);
+            let Some(logs) = state.get_mut("logs").and_then(Value::as_array_mut) else {
+                return Response::error("500 Internal Server Error", "proxy state is corrupt");
+            };
+            logs.push(json!({ "text": line, "at": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_millis())
+                .unwrap_or(0) }));
+            while logs.len() > 200 {
+                logs.remove(0);
+            }
+            if let Err(error) = save_state(root, &state) {
+                return Response::error("500 Internal Server Error", error);
+            }
+            Response::ok(json!({ "ok": true, "logs": state["logs"].clone() }))
+        }
+        ("POST", "start", _) => {
+            let mut state = load_state(root);
+            state["status"]["running"] = json!(true);
+            state["status"]["tunRunning"] = state["config"]["tunEnabled"].clone();
+            if let Err(error) = save_state(root, &state) {
+                return Response::error("500 Internal Server Error", error);
+            }
+            Response::ok(json!({ "ok": true, "status": state["status"].clone() }))
+        }
+        ("POST", "stop", _) => {
+            let mut state = load_state(root);
+            state["status"]["running"] = json!(false);
+            state["status"]["tunRunning"] = json!(false);
+            if let Err(error) = save_state(root, &state) {
+                return Response::error("500 Internal Server Error", error);
+            }
+            Response::ok(json!({ "ok": true, "status": state["status"].clone() }))
+        }
+        ("POST", "system-proxy", _) => {
+            let value = match body_json(body) {
+                Ok(value) => value,
+                Err(error) => return Response::error("400 Bad Request", error),
+            };
+            let enabled = value.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            if enabled {
+                let server = value
+                    .get("server")
+                    .and_then(Value::as_str)
+                    .unwrap_or("127.0.0.1:7890")
+                    .to_string();
+                enable_system_proxy(root, server)
+            } else {
+                disable_system_proxy(root)
+            }
+        }
+        _ => Response::error("404 Not Found", "unknown proxy action"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "lunac-proxy-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn parses_unique_link_lines() {
+        assert_eq!(
+            parse_proxy_links("ss://a\n# comment\nss://a\n  trojan://b  \n"),
+            vec!["ss://a".to_string(), "trojan://b".to_string()]
+        );
+    }
+
+    #[test]
+    fn merges_config_and_validates_ranges() {
+        let root = temp_root("config");
+        let response = dispatch(&root, "POST", "config", "", br#"{"port":1080,"mode":"global"}"#);
+        assert_eq!(response.status, "200 OK");
+        let state = load_state(&root);
+        assert_eq!(state["config"]["port"], 1080);
+        assert_eq!(state["config"]["mode"], "global");
+        let response = dispatch(&root, "POST", "config", "", br#"{"port":70000}"#);
+        assert_eq!(response.status, "400 Bad Request");
+        let response = dispatch(&root, "POST", "config", "", br#"{"bogus":1}"#);
+        assert_eq!(response.status, "400 Bad Request");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn system_proxy_backup_is_restored_on_disable() {
+        let root = temp_root("backup");
+        dispatch(
+            &root,
+            "POST",
+            "system-proxy",
+            "",
+            br#"{"enabled":true,"server":"127.0.0.1:7890"}"#,
+        );
+        let state = load_state(&root);
+        assert_eq!(state["systemProxy"]["enabled"], true);
+        assert_eq!(state["systemProxy"]["backup"]["enabled"], false);
+
+        dispatch(&root, "POST", "system-proxy", "", br#"{"enabled":false}"#);
+        let state = load_state(&root);
+        assert_eq!(state["systemProxy"]["enabled"], false);
+        assert!(state["systemProxy"]["backup"].is_null());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn start_stop_and_logs_roundtrip() {
+        let root = temp_root("runtime");
+        dispatch(&root, "POST", "start", "", b"{}");
+        dispatch(&root, "POST", "logs", "", br#"{"line":"example.com -> direct"}"#);
+        let state = load_state(&root);
+        assert_eq!(state["status"]["running"], true);
+        assert_eq!(state["logs"][0]["text"], "example.com -> direct");
+        dispatch(&root, "POST", "stop", "", b"{}");
+        assert_eq!(load_state(&root)["status"]["running"], false);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

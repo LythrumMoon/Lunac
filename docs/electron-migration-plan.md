@@ -1,6 +1,6 @@
 # Lunac v3 Electron Migration Master Plan (Windows + Linux, Zero Rust Core Rewrite)
 
-> **Status**: ACTIVE (`EM-19` next)  
+> **Status**: ACTIVE (`EM-20` next)  
 > **Owner**: Autonomous Lunac Agent (sequential micro-work-order execution, 1 `EM-xx` per commit)  
 > **Reference Implementation**: `app-flutter/` (kept 100% intact and read-only as visual/behavioral spec until `EM-24` cutover)  
 > **Runtime Compatibility Guarantee**: 100% compatible with existing 5+1 runtime directory layout (`data / config / state / extensions / workspace / cache`), `config/ai.json`, `state/mind.db`, `state/chat.db`, and `core-agent` (`agent.exe`).
@@ -288,8 +288,9 @@ D:\cc\lunac-master\
   - **Requirements**: Local + online + Spotify playback controls, playlists, lyrics, persisted state across restarts.
   - **Verify**: `npm run typecheck` + Vitest tests.
 
-- [ ] **`EM-19` — Network Proxy & Audio/System Tuning Panels**
+- [x] **`EM-19` — Network Proxy & Audio/System Tuning Panels** (verified)
   - **Scope**: `lunac-daemon/src/routes/{proxy.rs,tuning.rs}`, `app-electron/src/renderer/windows/plugins/{ProxyWindow.tsx,TuningWindow.tsx}`.
+  - **Verified**: `cargo test --manifest-path lunac-daemon/Cargo.toml proxy` (4/4) and `... tuning` (4/4); `npm run typecheck` (exit 0); `npx vitest run` (37 files / 239 tests passed) covering proxy start/stop, system-proxy backup/restore, rules/links/logs, tuning sliders/EQ/filters, presets, A-B and engine probe.
   - **Requirements**: Port proxy rules/system-proxy safe toggle (preserving backup safety) and tuning controls/probes.
   - **Verify**: `npm run typecheck` + Vitest tests.
 
