@@ -3543,21 +3543,30 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
     setState(() {});
   }
 
-  /// v1 消息动作条「重试」：回退到这条提问并原样重发。
+  /// v1 消息动作条「重试」：回退对话到这条提问并原样重发。
+  ///
+  /// **只动对话，不动磁盘上的文件**（用户 2026-12-05 口径更正）。
+  ///
+  /// 原先这里跟「回退到此处」共用一条路径，会顺手调 `_revertFilesSince(kept)` ——
+  /// 那一步把该回合之后改过的文件**按快照写回旧内容**。用户按一下「重试」，工作区
+  /// 就被整体倒回上一个版本，连已经提交进 git 的改动都被覆写。重试的语义是「这句话
+  /// 再问一次」，不是「撤销这次改动」，两者不该共用文件回退。
+  ///
+  /// 想还原文件仍然有明确入口：气泡上的「回退到此处」与 `/undo`，它们保持原行为。
   void _retryFrom(ChatEntry entry) {
     if (_model.busy) {
       _showTransient('回合进行中，先停止再重试');
       return;
     }
-    final kept = _keptAssistantCount(entry);
     final removed = _model.rewindTo(entry);
     if (removed == null) {
       setState(() => _armedRewind = null);
       return;
     }
+    // 历史被砍掉了，已缓存的回合行必须整体作废（否则界面还画着被删的那几轮）。
+    _bumpTurnCacheEpoch();
     _syncAgentHistory();
-    // v1 的「重试」也走同一条回退路径（`retryChat` → `rollbackChat`），文件一起还原。
-    _revertFilesSince(kept);
+    _persist();
     setState(() => _armedRewind = null);
     _input.text = removed;
     _send();

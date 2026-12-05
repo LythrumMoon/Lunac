@@ -314,7 +314,7 @@ class _UserBubble extends StatefulWidget {
   /// 「回退到此处」：第一次点只上膛（`armed=true` 显示确认），第二次才执行。
   final VoidCallback? onRewind;
 
-  /// 「重试」：回退到这条提问并原样重发。
+  /// 「重试」：把对话回退到这条提问并原样重发（**不动磁盘文件**）。
   final VoidCallback? onRetry;
 
   /// 点图片缩略图：把原图送到左侧预览区（null = 不可点，测试里的纯文本气泡）。
@@ -429,7 +429,9 @@ class _UserBubbleState extends State<_UserBubble> {
                               ),
                       if (widget.onRetry != null)
                         _BubbleIconButton(
-                          tooltip: '重试此对话并重新发送',
+                          // 用户 2026-12-05 口径：重试**不再**回退工作区文件，只把这句话
+                          // 重新发一次。写成「回退」会让人以为改过的文件也会被还原。
+                          tooltip: '重试此对话并重新发送（不改动工作区文件）',
                           icon: Icons.refresh,
                           onTap: widget.onRetry!,
                         ),
