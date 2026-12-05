@@ -295,11 +295,25 @@ fn http_response(status: &str, body: &str) -> String {
         "HTTP/1.1 {status}\r\n\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Allow-Headers: Authorization, Content-Type\r\n\
+         Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n\
          Connection: close\r\n\
          \r\n\
          {body}",
         body.as_bytes().len()
     )
+}
+
+fn cors_preflight_response() -> &'static str {
+    "HTTP/1.1 204 No Content\r\n\
+     Access-Control-Allow-Origin: *\r\n\
+     Access-Control-Allow-Headers: Authorization, Content-Type\r\n\
+     Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n\
+     Access-Control-Max-Age: 600\r\n\
+     Content-Length: 0\r\n\
+     Connection: close\r\n\
+     \r\n"
 }
 
 fn write_response(stream: &mut TcpStream, status: &str, body: &str) -> io::Result<()> {
@@ -319,7 +333,15 @@ pub fn handle_connection(mut stream: TcpStream, token: &str, root: &Path) -> io:
     };
     let path = routes::path_only(&request.target);
 
-    if !auth::authorized(&request.headers, token) {
+    // Browser renderers send a CORS preflight for Authorization/JSON calls.
+    // Preflights never carry the token, so answer them before authentication.
+    if request.method == "OPTIONS" {
+        stream.write_all(cors_preflight_response().as_bytes())?;
+        stream.shutdown(Shutdown::Both).ok();
+        return Ok(());
+    }
+
+    if !auth::authorized_request(&request.headers, &request.target, token) {
         write_response(&mut stream, "401 Unauthorized", r#"{"error":"unauthorized"}"#)?;
         stream.shutdown(Shutdown::Both).ok();
         return Ok(());

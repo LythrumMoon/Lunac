@@ -1,6 +1,6 @@
 # Lunac v3 Electron Migration Master Plan (Windows + Linux, Zero Rust Core Rewrite)
 
-> **Status**: ACTIVE (`EM-06` next)  
+> **Status**: ACTIVE (`EM-07` next)  
 > **Owner**: Autonomous Lunac Agent (sequential micro-work-order execution, 1 `EM-xx` per commit)  
 > **Reference Implementation**: `app-flutter/` (kept 100% intact and read-only as visual/behavioral spec until `EM-24` cutover)  
 > **Runtime Compatibility Guarantee**: 100% compatible with existing 5+1 runtime directory layout (`data / config / state / extensions / workspace / cache`), `config/ai.json`, `state/mind.db`, `state/chat.db`, and `core-agent` (`agent.exe`).
@@ -159,8 +159,9 @@ D:\cc\lunac-master\
     - Build `WindowHeader.tsx` (`40px` drag strip, unified min/pin/close controls, zero emojis).
   - **Verify**: `npm run typecheck` + Vitest tests for WCAG contrast guard & `HoverRevealButton`.
 
-- [ ] **`EM-06` — Typed Daemon Client (`daemonClient.ts`) & Live WebSocket Multiplexer**
+- [x] **`EM-06` — Typed Daemon Client (`daemonClient.ts`) & Live WebSocket Multiplexer** (verified)
   - **Scope**: `app-electron/src/renderer/api/{daemonClient.ts,wsClient.ts,types.ts,canonicalPath.ts}`.
+  - **Verified**: `npm run typecheck` (exit 0); `npx vitest run` (10 files / 62 tests passed) covering reconnect/backoff, per-slot isolation, 4000-event bound, buffer replay, `DaemonClient` requests and `canonicalPath`; `cargo test --manifest-path lunac-daemon/Cargo.toml` (14 unit + `em02` + `em03` + `em06` integration tests). Renderer WebSockets authenticate with `?token=` (WS only) and HTTP now answers CORS preflight, verified by `em06`.
   - **Requirements**:
     - Strongly typed HTTP + auto-reconnecting WebSocket client with per-slot event subscription and bounded buffer (4000 events max for background parallel slots, matching Flutter `AgentChannel`).
     - Canonical cross-platform path normalizer (`canonicalPath.ts`: Windows lowercase + `\`, POSIX preserve case + `/`).

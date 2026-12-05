@@ -60,11 +60,23 @@ pub fn bearer_token(headers: &str) -> Option<&str> {
     None
 }
 
-/// Constant-time token check.
-pub fn authorized(headers: &str, expected: &str) -> bool {
-    let Some(actual) = bearer_token(headers) else {
-        return false;
-    };
+/// Extract a `token` query parameter. Browser WebSockets cannot set an
+/// `Authorization` header, so the renderer passes the same loopback token in
+/// the URL instead; the value is never logged.
+pub fn query_token(target: &str) -> Option<&str> {
+    let query = target.split_once('?')?.1;
+    for pair in query.split('&') {
+        let Some((name, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if name == "token" && !value.is_empty() {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn constant_time_eq(actual: &str, expected: &str) -> bool {
     let a = actual.as_bytes();
     let b = expected.as_bytes();
     if a.len() != b.len() {
@@ -75,6 +87,28 @@ pub fn authorized(headers: &str, expected: &str) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+/// Constant-time `Authorization: Bearer` check.
+pub fn authorized(headers: &str, expected: &str) -> bool {
+    bearer_token(headers)
+        .map(|actual| constant_time_eq(actual, expected))
+        .unwrap_or(false)
+}
+
+/// Authorize a request from either the Bearer header or the `?token=` query.
+///
+/// The query form exists only for browser WebSocket upgrades; HTTP callers use
+/// the header. Both paths still compare in constant time.
+pub fn authorized_request(headers: &str, target: &str, expected: &str) -> bool {
+    if authorized(headers, expected) {
+        return true;
+    }
+    // Only WebSocket upgrades may authenticate through the query string.
+    target.starts_with("/ws/")
+        && query_token(target)
+            .map(|token| constant_time_eq(token, expected))
+            .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -93,6 +127,34 @@ mod tests {
         assert!(!authorized("Host: x\r\n\r\n", "abc123"));
         assert!(!authorized("Authorization: Basic abc123\r\n", "abc123"));
         assert!(!authorized("Authorization: Bearer abc124\r\n", "abc123"));
+    }
+
+    #[test]
+    fn websocket_query_token_is_accepted() {
+        assert_eq!(query_token("/ws/agent/chat1?token=abc123"), Some("abc123"));
+        assert_eq!(query_token("/ws/agent/chat1?x=1&token=abc123"), Some("abc123"));
+        assert_eq!(query_token("/ws/agent/chat1?token="), None);
+        assert_eq!(query_token("/health"), None);
+        assert!(authorized_request(
+            "Host: x\r\n\r\n",
+            "/ws/agent/chat1?token=abc123",
+            "abc123"
+        ));
+        assert!(!authorized_request(
+            "Host: x\r\n\r\n",
+            "/ws/agent/chat1?token=abc124",
+            "abc123"
+        ));
+        assert!(authorized_request(
+            "Authorization: Bearer abc123\r\n\r\n",
+            "/ws/agent/chat1",
+            "abc123"
+        ));
+        assert!(!authorized_request(
+            "Host: x\r\n\r\n",
+            "/health?token=abc123",
+            "abc123"
+        ));
     }
 
     #[test]

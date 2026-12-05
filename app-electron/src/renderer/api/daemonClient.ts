@@ -1,0 +1,178 @@
+/**
+ * Typed HTTP client for the loopback `lunac-daemon`.
+ *
+ * The daemon prints one `{port, token, pid}` handshake line; Electron's main
+ * process forwards it through the preload bridge. Every request carries the
+ * Bearer token. WebSocket URLs use `?token=` because the browser WebSocket API
+ * cannot set an Authorization header.
+ */
+
+import type {
+  AgentEventsResponse,
+  AgentMutationResponse,
+  AgentSendRequest,
+  AgentSlot,
+  AgentSlotsResponse,
+  AgentStatusResponse,
+  ApiErrorBody,
+  DaemonHandshake,
+  HealthResponse,
+} from "./types";
+
+export class DaemonError extends Error {
+  readonly status: number;
+  readonly body: unknown;
+
+  constructor(status: number, body: unknown, message?: string) {
+    super(message ?? `lunac-daemon request failed with ${status}`);
+    this.name = "DaemonError";
+    this.status = status;
+    this.body = body;
+  }
+}
+
+export interface DaemonClientOptions {
+  handshake: DaemonHandshake;
+  baseUrl?: string;
+  fetchImpl?: typeof fetch;
+}
+
+export interface RequestOptions {
+  method?: "GET" | "POST" | "PUT" | "DELETE";
+  body?: unknown;
+  signal?: AbortSignal;
+}
+
+export class DaemonClient {
+  readonly handshake: DaemonHandshake;
+  readonly baseUrl: string;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(options: DaemonClientOptions) {
+    this.handshake = options.handshake;
+    this.baseUrl = options.baseUrl ?? `http://127.0.0.1:${options.handshake.port}`;
+    this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  get token(): string {
+    return this.handshake.token;
+  }
+
+  private async request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${this.token}`,
+      Accept: "application/json",
+    };
+    const body = options.body === undefined ? undefined : JSON.stringify(options.body);
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+    }
+    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      method: options.method ?? "GET",
+      headers,
+      body,
+      signal: options.signal,
+    });
+    const text = await response.text();
+    let parsed: unknown = text;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        // Keep the raw text; the daemon always returns JSON on success.
+      }
+    }
+    if (!response.ok) {
+      const error = parsed as ApiErrorBody | undefined;
+      throw new DaemonError(
+        response.status,
+        parsed,
+        error && typeof error.error === "string" ? error.error : undefined,
+      );
+    }
+    return parsed as T;
+  }
+
+  health(signal?: AbortSignal): Promise<HealthResponse> {
+    return this.request<HealthResponse>("/health", { signal });
+  }
+
+  agentSlots(signal?: AbortSignal): Promise<AgentSlotsResponse> {
+    return this.request<AgentSlotsResponse>("/api/agent/slots", { signal });
+  }
+
+  agentStatus(slot: AgentSlot, signal?: AbortSignal): Promise<AgentStatusResponse> {
+    return this.request<AgentStatusResponse>(`/api/agent/${encodeURIComponent(slot)}/status`, {
+      signal,
+    });
+  }
+
+  agentStart(slot: AgentSlot, signal?: AbortSignal): Promise<AgentMutationResponse> {
+    return this.request<AgentMutationResponse>(`/api/agent/${encodeURIComponent(slot)}/start`, {
+      method: "POST",
+      signal,
+    });
+  }
+
+  agentStop(slot: AgentSlot, signal?: AbortSignal): Promise<AgentMutationResponse> {
+    return this.request<AgentMutationResponse>(`/api/agent/${encodeURIComponent(slot)}/stop`, {
+      method: "POST",
+      signal,
+    });
+  }
+
+  agentSend(
+    slot: AgentSlot,
+    payload: string | AgentSendRequest,
+    signal?: AbortSignal,
+  ): Promise<AgentMutationResponse> {
+    const body = typeof payload === "string" ? { line: payload } : payload;
+    return this.request<AgentMutationResponse>(`/api/agent/${encodeURIComponent(slot)}/send`, {
+      method: "POST",
+      body,
+      signal,
+    });
+  }
+
+  agentApproval(
+    slot: AgentSlot,
+    payload: AgentSendRequest,
+    signal?: AbortSignal,
+  ): Promise<AgentMutationResponse> {
+    return this.request<AgentMutationResponse>(
+      `/api/agent/${encodeURIComponent(slot)}/approval`,
+      { method: "POST", body: payload, signal },
+    );
+  }
+
+  agentResume(
+    slot: AgentSlot,
+    payload: string | AgentSendRequest,
+    signal?: AbortSignal,
+  ): Promise<AgentMutationResponse> {
+    const body = typeof payload === "string" ? { line: payload } : payload;
+    return this.request<AgentMutationResponse>(`/api/agent/${encodeURIComponent(slot)}/resume`, {
+      method: "POST",
+      body,
+      signal,
+    });
+  }
+
+  agentEvents(slot: AgentSlot, signal?: AbortSignal): Promise<AgentEventsResponse> {
+    return this.request<AgentEventsResponse>(`/api/agent/${encodeURIComponent(slot)}/events`, {
+      signal,
+    });
+  }
+}
+
+export function agentWsUrl(
+  handshake: DaemonHandshake,
+  slot: AgentSlot,
+  host = "127.0.0.1",
+): string {
+  return `ws://${host}:${handshake.port}/ws/agent/${encodeURIComponent(slot)}?token=${encodeURIComponent(handshake.token)}`;
+}
+
+export function eventsWsUrl(handshake: DaemonHandshake, host = "127.0.0.1"): string {
+  return `ws://${host}:${handshake.port}/ws/events?token=${encodeURIComponent(handshake.token)}`;
+}
