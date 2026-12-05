@@ -1,6 +1,6 @@
 # Lunac v3 Electron Migration Master Plan (Windows + Linux, Zero Rust Core Rewrite)
 
-> **Status**: ACTIVE (`EM-08` next)  
+> **Status**: ACTIVE (`EM-09` next)  
 > **Owner**: Autonomous Lunac Agent (sequential micro-work-order execution, 1 `EM-xx` per commit)  
 > **Reference Implementation**: `app-flutter/` (kept 100% intact and read-only as visual/behavioral spec until `EM-24` cutover)  
 > **Runtime Compatibility Guarantee**: 100% compatible with existing 5+1 runtime directory layout (`data / config / state / extensions / workspace / cache`), `config/ai.json`, `state/mind.db`, `state/chat.db`, and `core-agent` (`agent.exe`).
@@ -179,8 +179,9 @@ D:\cc\lunac-master\
     - Build `224px` `SessionSidebar.tsx` (`新建对话` & `AI 设置` below `40px` drag strip, live per-session task activity icons, file count chip, 1-click resume, auto-collapse `< 760px` or when Preview opens).
   - **Verify**: `npm run typecheck` + Vitest tests for parallel slot non-crosstalk & retry preservation.
 
-- [ ] **`EM-08` — High-Performance Chat Stream, Render-Once Markdown & Lazy Process Collapse**
+- [x] **`EM-08` — High-Performance Chat Stream, Render-Once Markdown & Lazy Process Collapse** (verified)
   - **Scope**: `app-electron/src/renderer/windows/chat/{ChatStream.tsx,ChatMarkdown.tsx,TurnProcessCollapse.tsx,TurnChangedFilesDrawer.tsx}`.
+  - **Verified**: `npm run typecheck` (exit 0); `npx vitest run` (15 files / 98 tests passed) covering clickable path pills, lazy collapse with 0 child DOM nodes when closed, canonical changed-file dedup, 60ms active-tail throttling, 1400px reading column, footer metrics, upward-only earlier-turn loading and Scroll to Bottom.
   - **Requirements**:
     - `1400px` centered wide reading column; `14.5px` bright Markdown (`line-height: 1.35`, `font-weight: 700` bold, clickable file-path pills opening Preview, native browser text selection).
     - Completed turns memoized (`React.memo` keyed by `turnId:rev`) and cleared on session switch/hide; active tail throttled at `60ms` (~16fps); zero 60fps spinning animations.

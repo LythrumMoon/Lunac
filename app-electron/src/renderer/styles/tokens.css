@@ -604,3 +604,380 @@ button {
   background: rgba(var(--lunac-accent-rgb), 0.14);
   color: var(--lunac-danger);
 }
+
+/* ------------------------------------------------------------------ */
+/* ChatStream / Markdown                                               */
+/* ------------------------------------------------------------------ */
+
+.lunac-chat-stream {
+  position: relative;
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.lunac-chat-stream__inner {
+  width: 100%;
+  margin: 0 auto;
+  padding: 16px 24px 96px;
+}
+
+.lunac-chat-turn {
+  margin: 0 0 18px;
+}
+
+.lunac-chat-turn__user {
+  margin: 0 0 10px 15%;
+  padding: 8px 12px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text);
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+
+.lunac-chat-turn__answer {
+  min-width: 0;
+}
+
+.lunac-chat-turn__footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+}
+
+.lunac-chat-turn__footer-action {
+  padding: 1px 6px;
+  border: var(--lunac-border-width) solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-accent);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.lunac-chat-turn__footer-action:hover {
+  border-color: var(--lunac-border);
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+}
+
+.lunac-chat-turn__stats {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-chat-stream__bottom {
+  position: sticky;
+  bottom: 12px;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.lunac-chat-stream__bottom-button {
+  padding: 5px 12px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.lunac-chat-stream__bottom-button:hover {
+  color: var(--lunac-text);
+  border-color: rgba(var(--lunac-accent-rgb), 0.4);
+}
+
+/* Markdown body: 14.5px / 1.35, bright 700 bold, native selection. */
+.lunac-md {
+  color: var(--lunac-text);
+  font-size: 14.5px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.lunac-md__p {
+  margin: 0 0 8px;
+  white-space: pre-wrap;
+}
+
+.lunac-md__heading {
+  margin: 14px 0 6px;
+  color: var(--lunac-text);
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.lunac-md h2.lunac-md__heading {
+  font-size: 18px;
+}
+
+.lunac-md h3.lunac-md__heading {
+  font-size: 16px;
+}
+
+.lunac-md strong {
+  color: var(--lunac-text);
+  font-weight: 700;
+}
+
+.lunac-md em {
+  font-style: italic;
+}
+
+.lunac-md__list {
+  margin: 0 0 8px;
+  padding-left: 22px;
+}
+
+.lunac-md__list li {
+  margin: 2px 0;
+}
+
+.lunac-md__pre {
+  margin: 8px 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-terminal);
+  color: var(--lunac-text);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 12.5px;
+  line-height: 1.35;
+}
+
+.lunac-md__pre code {
+  font: inherit;
+}
+
+.lunac-md__code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(42, 45, 49, 0.35);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 13px;
+}
+
+.lunac-md__quote {
+  margin: 8px 0;
+  padding: 2px 0 2px 10px;
+  border-left: 2px solid rgba(var(--lunac-accent-rgb), 0.4);
+  color: var(--lunac-text-dim);
+  white-space: pre-wrap;
+}
+
+.lunac-md__divider {
+  margin: 12px 0;
+  border: 0;
+  border-top: var(--lunac-border-width) solid var(--lunac-border);
+}
+
+.lunac-md__path {
+  display: inline-flex;
+  max-width: 300px;
+  overflow: hidden;
+  padding: 0 4px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 4px;
+  background: rgba(42, 45, 49, 0.35);
+  color: var(--lunac-accent);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 13px;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: baseline;
+  cursor: pointer;
+}
+
+.lunac-md__path:hover {
+  border-color: rgba(var(--lunac-accent-rgb), 0.5);
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+}
+
+.lunac-md__url {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--lunac-accent);
+  font: inherit;
+  text-decoration: underline;
+  text-decoration-color: rgba(var(--lunac-accent-rgb), 0.5);
+  cursor: pointer;
+}
+
+/* ------------------------------------------------------------------ */
+/* TurnProcessCollapse                                                 */
+/* ------------------------------------------------------------------ */
+
+.lunac-turn-process {
+  margin: 2px 0 8px;
+}
+
+.lunac-turn-process__bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.lunac-turn-process__bar:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.1);
+  color: var(--lunac-text-dim);
+}
+
+.lunac-turn-process__chevron {
+  transition: transform var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-turn-process[data-open="true"] .lunac-turn-process__chevron {
+  transform: rotate(90deg);
+}
+
+.lunac-turn-process__content {
+  margin: 4px 0 6px;
+  padding-left: 14px;
+  border-left: var(--lunac-border-width) solid var(--lunac-divider);
+  color: var(--lunac-text-dim);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+/* ------------------------------------------------------------------ */
+/* TurnChangedFilesDrawer                                              */
+/* ------------------------------------------------------------------ */
+
+.lunac-changed-files {
+  margin: 6px 0 4px;
+}
+
+.lunac-changed-files__header {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px;
+  border: var(--lunac-border-width) solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.lunac-changed-files__header:hover {
+  border-color: var(--lunac-border);
+  background: rgba(var(--lunac-accent-rgb), 0.08);
+}
+
+.lunac-changed-files__summary {
+  font-weight: 600;
+}
+
+.lunac-changed-files__add {
+  color: var(--lunac-success);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.lunac-changed-files__del {
+  color: var(--lunac-danger);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.lunac-changed-files__chevron {
+  color: var(--lunac-text-muted);
+  transition: transform var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-changed-files[data-open="true"] .lunac-changed-files__chevron {
+  transform: rotate(180deg);
+}
+
+.lunac-changed-files__list {
+  margin: 4px 0 0;
+  padding: 4px 0 0;
+  border-top: var(--lunac-border-width) solid var(--lunac-divider);
+  list-style: none;
+}
+
+.lunac-changed-files__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-changed-files__row:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.1);
+  color: var(--lunac-text);
+}
+
+.lunac-changed-files__badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border-radius: 3px;
+  font-size: 9.5px;
+  font-weight: 700;
+}
+
+.lunac-changed-files__badge[data-status="M"] {
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-accent);
+}
+
+.lunac-changed-files__badge[data-status="A"] {
+  background: rgba(111, 207, 151, 0.14);
+  color: var(--lunac-success);
+}
+
+.lunac-changed-files__badge[data-status="D"] {
+  background: rgba(224, 108, 108, 0.14);
+  color: var(--lunac-danger);
+}
+
+.lunac-changed-files__path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 11.5px;
+}
+
+.lunac-changed-files__stat {
+  display: inline-flex;
+  gap: 4px;
+  flex: none;
+}
