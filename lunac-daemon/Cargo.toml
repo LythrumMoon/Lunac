@@ -1,0 +1,13 @@
+[package]
+name = "lunac-daemon"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Loopback HTTP/WS daemon for the Electron migration; wraps the existing lunac_core crate."
+
+[dependencies]
+lunac_core = { path = "../app-flutter/rust" }
+serde_json = "1"
+sha1 = "0.10"
+base64 = "0.22"
+getrandom = "0.2"

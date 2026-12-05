@@ -135,6 +135,7 @@ pub fn client_tls(insecure: bool, alpn: &[Vec<u8>]) -> Result<rustls::ClientConf
 /// 带自定义 CA 的版本（P1）：节点里填了 `ca`（PEM，可能多张）时必须用它**追加**到
 /// 根证书池里，否则「自建 CA 签的服务端证书」一律校验失败 —— 旧实现把 `ca` 字段
 /// 读进来却从不使用，用户只能开 `insecure`（等于关掉校验）。
+#[allow(deprecated)] // rustls 0.23 的 ring provider 仍可用；PQ 迁移不在 EM-01 范围内。
 pub fn client_tls_with_ca(
     insecure: bool,
     alpn: &[Vec<u8>],

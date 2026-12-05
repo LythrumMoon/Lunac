@@ -8,7 +8,9 @@ description = "Lunac v2 的 Rust 侧薄层：把 Rust 能力经 C ABI 暴露给 
 [lib]
 name = "lunac_core"
 # cdylib：Windows 产出 lunac_core.dll，Linux 产出 liblunac_core.so，由 Dart FFI 加载。
-crate-type = ["cdylib"]
+# rlib：EM-01 起同时供 `lunac-daemon` 以普通 Rust 库依赖链接（Electron 迁移），
+#       不改变 FFI / cdylib 产物。
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # 搜索结果以 JSON 交给 Dart（键序不影响解析；这里不追求字节稳定，因为不进请求前缀）。
@@ -140,6 +142,11 @@ windows = { version = "0.61", features = [
     "Win32_Networking_WinSock",
     "Win32_NetworkManagement_Ndis",
     "Win32_System_Com",
+    # `tuning_probe.rs` 的 `IMMDevice::Activate` 在 windows 0.61 里被这两个 feature 包住。
+    # 单独 build `lunac_core` 时由其它依赖的 feature 并集带上；`lunac-daemon` 的独立
+    # lockfile 会再解析出 windows 0.62，并集不再覆盖 0.61 的这两个门，必须显式列上。
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
     "Win32_System_LibraryLoader",
     # 调音的**实时硬件测量**（2026-11-15，`tuning_probe.rs`）：WASAPI 回环采集
     # （IMMDeviceEnumerator / IAudioClient / IAudioCaptureClient）都在 `Media_Audio`。
