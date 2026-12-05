@@ -1,0 +1,384 @@
+# scripts/build-release-v3.ps1 -- build the Lunac v3 (Electron) Windows release.
+#
+# Usage (from anywhere):
+#   powershell -ExecutionPolicy Bypass -File scripts\build-release-v3.ps1
+#   powershell -ExecutionPolicy Bypass -File scripts\build-release-v3.ps1 -Version 2.0.0
+#   powershell -ExecutionPolicy Bypass -File scripts\build-release-v3.ps1 -NoBuild
+#
+# Steps:
+#   1. Pre-flight (node / npm / cargo) + version from app-electron\package.json#   2. Stop repo-local lunac / agent / lunac-daemon / electron processes only
+#   3. cargo build --release for core-agent (agent.exe) and lunac-daemon
+#   4. npm run build + electron-builder (NSIS installer + portable x64)
+#   5. Assert staged content (daemon + agent + pet host + default tools)
+#   6. Run the packaged app in --smoke mode against a v1-shaped data dir and
+#      prove config\ai.json / state\mind.db / state\chat.db are byte-identical.
+#
+# Safety: the process sweep walks this script's ancestor chain and only stops
+# executables that live under this repository. The live host install directory
+# and any ancestor process are never touched.
+#
+# If GitHub is unreachable, point electron-builder at a mirror before running:
+#   $env:ELECTRON_BUILDER_BINARIES_MIRROR = "https://npmmirror.com/mirrors/electron-builder-binaries/"
+#
+# ASCII only: PowerShell 5.1 decodes BOM-less UTF-8 as GBK.
+
+param(
+    [string]$Version = "",
+    [switch]$NoBuild,
+    # Skip the packaged-app data preservation smoke run.
+    [switch]$SkipSmoke
+)
+
+$ErrorActionPreference = "Stop"
+
+$Root = Split-Path -Parent (Split-Path -Parent $PSCommandPath)
+$AppDir = Join-Path $Root "app-electron"
+$DaemonDir = Join-Path $Root "lunac-daemon"
+$CoreAgent = Join-Path $Root "core-agent"
+$ReleaseDir = Join-Path $AppDir "release"
+$PkgPath = Join-Path $AppDir "package.json"
+$LockPath = Join-Path $AppDir "package-lock.json"
+
+# rustc needs the repo-local mingw toolchain on PATH.
+$mingwBin = Join-Path $Root "mingw64\bin"
+if (Test-Path $mingwBin) {
+    $env:PATH = $mingwBin + ";" + $env:PATH
+}
+
+function Test-UsableExe([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    $item = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
+    return ($item -and $item.Length -gt 0)
+}
+
+function Resolve-Cargo {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    $onPath = Get-Command "cargo.exe" -ErrorAction SilentlyContinue
+    if ($onPath) { $candidates.Add($onPath.Source) }
+    $candidates.Add((Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe"))
+    $toolchainRoot = Join-Path $env:USERPROFILE ".rustup\toolchains"
+    if (Test-Path $toolchainRoot) {
+        foreach ($dir in (Get-ChildItem -LiteralPath $toolchainRoot -Directory -ErrorAction SilentlyContinue)) {
+            $candidates.Add((Join-Path $dir.FullName "bin\cargo.exe"))
+        }
+    }
+    foreach ($candidate in $candidates) {
+        if (-not (Test-UsableExe $candidate)) { continue }
+        try {
+            $null = & $candidate --version 2>&1
+            if ($LASTEXITCODE -eq 0) { return $candidate }
+        } catch {
+            # Try the next candidate.
+        }
+    }
+    throw "cargo.exe is not usable (PATH shim is 0-byte and no rustup toolchain cargo was found)."
+}
+
+function Resolve-Rustc([string]$CargoExe) {
+    $toolchainRoot = Join-Path $env:USERPROFILE ".rustup\toolchains"
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if ($env:RUSTC) { $candidates.Add($env:RUSTC) }
+    $candidates.Add((Join-Path (Split-Path -Parent $CargoExe) "rustc.exe"))
+    if (Test-Path $toolchainRoot) {
+        foreach ($name in @("stable-x86_64-pc-windows-gnu", "stable-x86_64-pc-windows-msvc")) {
+            $candidates.Add((Join-Path $toolchainRoot ($name + "\bin\rustc.exe")))
+        }
+    }
+    foreach ($candidate in $candidates) {
+        if (-not (Test-UsableExe $candidate)) { continue }
+        try {
+            $null = & $candidate --version 2>&1
+            if ($LASTEXITCODE -eq 0) { return $candidate }
+        } catch {
+            # Try the next candidate.
+        }
+    }
+    return $null
+}
+
+function Invoke-Checked([string]$Label, [string]$WorkDir, [string]$Exe, [string[]]$CmdArgs) {
+    $log = Join-Path ([IO.Path]::GetTempPath()) ("lunac-v3-build-" + [guid]::NewGuid().ToString("N") + ".log")
+    $quoted = @()
+    foreach ($arg in $CmdArgs) {
+        if ($arg -match '\s') { $quoted += ('"' + $arg + '"') } else { $quoted += $arg }
+    }
+    $cmdLine = '"{0}" {1} > "{2}" 2>&1' -f $Exe, ($quoted -join ' '), $log
+    Push-Location $WorkDir
+    try {
+        cmd /c $cmdLine
+        $code = $LASTEXITCODE
+    } finally {
+        Pop-Location
+    }
+    if (Test-Path $log) {
+        Get-Content $log -Encoding UTF8 | ForEach-Object { Write-Host $_ }
+    }
+    if ($code -ne 0) {
+        Write-Host "  command: $cmdLine" -ForegroundColor DarkGray
+        Write-Host "  log kept for diagnosis: $log" -ForegroundColor DarkGray
+        throw "$Label failed (exit $code)"
+    }
+    Remove-Item $log -Force -ErrorAction SilentlyContinue
+}
+
+function Stop-RepoProcesses {
+    $repoPrefix = ([IO.Path]::GetFullPath($Root).TrimEnd('\') + '\').ToLowerInvariant()
+    $ancestorPids = [System.Collections.Generic.HashSet[int]]::new()
+    $curPid = $PID
+    for ($depth = 0; $depth -lt 16 -and $curPid -gt 0; $depth++) {
+        [void]$ancestorPids.Add($curPid)
+        $parentInfo = Get-CimInstance Win32_Process -Filter "ProcessId=$curPid" -ErrorAction SilentlyContinue
+        if (-not $parentInfo -or -not $parentInfo.ParentProcessId -or $parentInfo.ParentProcessId -eq $curPid) { break }
+        $curPid = [int]$parentInfo.ParentProcessId
+    }
+    $killed = $false
+    foreach ($name in @("lunac", "Lunac", "agent", "lunac-daemon", "electron")) {
+        $procs = Get-CimInstance Win32_Process -Filter "Name='$name.exe'" -ErrorAction SilentlyContinue
+        foreach ($p in $procs) {
+            $procId = [int]$p.ProcessId
+            $exe = if ($p.ExecutablePath) { $p.ExecutablePath.ToLowerInvariant() } else { "" }
+            if ($ancestorPids.Contains($procId)) {
+                Write-Host "  Skipped ancestor $name.exe (pid=$procId)" -ForegroundColor DarkGray
+                continue
+            }
+            if (-not $exe.StartsWith($repoPrefix)) {
+                Write-Host "  Skipped external host $name.exe (pid=$procId, path=$($p.ExecutablePath))" -ForegroundColor DarkGray
+                continue
+            }
+            Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+            Write-Host "  Stopped repo-local $name.exe (pid=$procId)" -ForegroundColor DarkGray
+            $killed = $true
+        }
+    }
+    if (-not $killed) { Write-Host "  (no repo-local processes to stop)" -ForegroundColor DarkGray }
+}
+
+function Assert-PackagedContent([string]$Version) {
+    $unpacked = Join-Path $ReleaseDir "win-unpacked"
+    if (-not (Test-Path $unpacked)) { throw "win-unpacked not produced: $unpacked" }
+
+    $required = @(
+        "Lunac.exe",
+        "agent.exe",
+        "resources\app.asar",
+        "resources\lunac-daemon.exe",
+        "resources\WebView2Loader.dll",
+        "resources\pet\host.html",
+        "extensions\local\system_info.json",
+        "extensions\local\weather.json",
+        "extensions\local\image_pattern_analysis.json"
+    )
+    foreach ($rel in $required) {
+        if (-not (Test-Path (Join-Path $unpacked $rel))) {
+            throw "packaged app is missing: $rel"
+        }
+    }
+    foreach ($junk in @("config", "state", "cache", "workspace", "data", "extensions\market")) {
+        if (Test-Path (Join-Path $unpacked $junk)) {
+            throw "packaged app leaked a runtime directory: $junk"
+        }
+    }
+
+    $setup = Join-Path $ReleaseDir ("Lunac-{0}-win-x64-setup.exe" -f $Version)
+    $portable = Join-Path $ReleaseDir ("Lunac-{0}-win-x64-portable.exe" -f $Version)
+    if (-not (Test-Path $setup)) { throw "NSIS installer not produced: $setup" }
+    if (-not (Test-Path $portable)) { throw "portable executable not produced: $portable" }
+    Write-Host "  OK: installer + portable + daemon/agent/pet/default tools staged" -ForegroundColor Green
+}
+
+function Invoke-PreservationCheck {
+    $unpacked = Join-Path $ReleaseDir "win-unpacked"
+    $exe = Join-Path $unpacked "Lunac.exe"
+    $fixture = Join-Path ([IO.Path]::GetTempPath()) ("lunac-v3-upgrade-" + [guid]::NewGuid().ToString("N"))
+    $log = Join-Path ([IO.Path]::GetTempPath()) ("lunac-v3-smoke-" + [guid]::NewGuid().ToString("N") + ".log")
+    $err = $log + ".err"
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    try {
+        foreach ($dir in @("data", "config", "state", "extensions", "workspace", "cache")) {
+            New-Item -ItemType Directory -Force -Path (Join-Path $fixture $dir) | Out-Null
+        }
+        [IO.File]::WriteAllText(
+            (Join-Path $fixture "config\ai.json"),
+            '{"key":"sk-preserve-upgrade","model":"keep-me"}',
+            $utf8
+        )
+        [IO.File]::WriteAllBytes((Join-Path $fixture "state\mind.db"), [byte[]](1..64))
+        [IO.File]::WriteAllBytes((Join-Path $fixture "state\chat.db"), [byte[]](65..128))
+        foreach ($rel in @("data\sentinel.txt", "extensions\sentinel.txt", "workspace\sentinel.txt", "cache\sentinel.txt")) {
+            [IO.File]::WriteAllText((Join-Path $fixture $rel), "v1-layout", $utf8)
+        }
+        $tracked = @(
+            "config\ai.json",
+            "state\mind.db",
+            "state\chat.db",
+            "data\sentinel.txt",
+            "extensions\sentinel.txt",
+            "workspace\sentinel.txt",
+            "cache\sentinel.txt"
+        )
+        $before = @{}
+        foreach ($rel in $tracked) {
+            $before[$rel] = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $fixture $rel)).Hash
+        }
+
+        $previousData = $env:LUNAC_DATA_DIR
+        $env:LUNAC_DATA_DIR = $fixture
+        try {
+            $proc = Start-Process -FilePath $exe -ArgumentList "--smoke" -PassThru -WindowStyle Hidden `
+                -RedirectStandardOutput $log -RedirectStandardError $err
+            if (-not $proc.WaitForExit(180000)) {
+                Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+                throw "packaged smoke run timed out after 180s"
+            }
+            $proc.WaitForExit()
+            $proc.Refresh()
+            $output = if (Test-Path $log) { Get-Content $log -Raw -ErrorAction SilentlyContinue } else { "" }
+            if ($output) { Write-Host $output.Trim() }
+            $code = $proc.ExitCode
+            if ($null -ne $code -and $code -ne 0) {
+                if (Test-Path $err) { Get-Content $err -ErrorAction SilentlyContinue | Write-Host }
+                throw "packaged smoke run failed (exit $code)"
+            }
+            if ($output -notmatch 'SMOKE_OK 200') {
+                if (Test-Path $err) { Get-Content $err -ErrorAction SilentlyContinue | Write-Host }
+                throw "packaged smoke did not report SMOKE_OK 200"
+            }
+        } finally {
+            if ($null -eq $previousData) {
+                Remove-Item Env:LUNAC_DATA_DIR -ErrorAction SilentlyContinue
+            } else {
+                $env:LUNAC_DATA_DIR = $previousData
+            }
+        }
+
+        foreach ($rel in $tracked) {
+            $after = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $fixture $rel)).Hash
+            if ($before[$rel] -ne $after) {
+                throw "silent-upgrade data changed: $rel"
+            }
+        }
+        foreach ($dir in @("data", "config", "state", "extensions", "workspace", "cache")) {
+            if (-not (Test-Path (Join-Path $fixture $dir))) {
+                throw "5+1 runtime bucket disappeared: $dir"
+            }
+        }
+        Write-Host "  OK: config\ai.json + state\mind.db + state\chat.db unchanged across packaged run" -ForegroundColor Green
+    } finally {
+        Remove-Item -Recurse -Force $fixture -ErrorAction SilentlyContinue
+        Remove-Item -Force $log, $err -ErrorAction SilentlyContinue
+    }
+}
+
+Write-Host ""
+Write-Host "========================================" -ForegroundColor Cyan
+Write-Host "  Lunac v3 Release Build (Electron)"      -ForegroundColor Cyan
+Write-Host "========================================" -ForegroundColor Cyan
+
+# -- 1. Pre-flight ----------------------------------------------------
+Write-Host "[1/6] Pre-flight checks..." -ForegroundColor Yellow
+$CargoExe = Resolve-Cargo
+$RustcExe = Resolve-Rustc $CargoExe
+if (-not $RustcExe) { throw "No usable rustc.exe found." }
+$env:RUSTC = $RustcExe
+$NpmExe = (Get-Command "npm.cmd" -ErrorAction SilentlyContinue).Source
+if (-not $NpmExe) { throw "npm.cmd not found on PATH." }
+$NodeExe = (Get-Command "node.exe" -ErrorAction SilentlyContinue).Source
+if (-not $NodeExe) { throw "node.exe not found on PATH." }
+if (-not (Test-Path (Join-Path $CoreAgent "Cargo.toml"))) { throw "core-agent not found: $CoreAgent" }
+if (-not (Test-Path (Join-Path $DaemonDir "Cargo.toml"))) { throw "lunac-daemon not found: $DaemonDir" }
+if (-not (Test-Path $PkgPath)) { throw "package.json not found: $PkgPath" }
+
+$pkgText = [IO.File]::ReadAllText($PkgPath)
+$pkgVersion = ([regex]::Match($pkgText, '"version"\s*:\s*"([0-9]+\.[0-9]+\.[0-9]+)"')).Groups[1].Value
+if (-not $pkgVersion) { throw "Cannot read version from $PkgPath" }
+if ($Version) {
+    if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "Version must look like x.y.z, got: $Version" }
+    if ($Version -ne $pkgVersion) {
+        Write-Host "  Version: $pkgVersion -> $Version (package.json + package-lock.json)" -ForegroundColor DarkGray
+        $pkgText = $pkgText -replace '("version"\s*:\s*")[^"]+(")', ('${1}' + $Version + '${2}')
+        [IO.File]::WriteAllText($PkgPath, $pkgText, (New-Object System.Text.UTF8Encoding($false)))
+        if (Test-Path $LockPath) {
+            $lockText = [IO.File]::ReadAllText($LockPath)
+            $lockText = $lockText -replace '("version"\s*:\s*")[^"]+(")', ('${1}' + $Version + '${2}')
+            [IO.File]::WriteAllText($LockPath, $lockText, (New-Object System.Text.UTF8Encoding($false)))
+        }
+        $pkgVersion = $Version
+    }
+} else {
+    Write-Host "  Version: $pkgVersion (from package.json; pass -Version to override)" -ForegroundColor DarkGray
+}
+$Version = $pkgVersion
+Write-Host "  cargo : $CargoExe" -ForegroundColor DarkGray
+Write-Host "  rustc : $RustcExe" -ForegroundColor DarkGray
+Write-Host "  node  : $NodeExe" -ForegroundColor DarkGray
+Write-Host ""
+
+# -- 2. Repo-scoped process stop --------------------------------------
+Write-Host "[2/6] Stopping repo-local processes..." -ForegroundColor Yellow
+Stop-RepoProcesses
+Write-Host ""
+
+# -- 3. Native binaries ----------------------------------------------
+if (-not $NoBuild) {
+    Write-Host "[3/6] cargo build --release (agent.exe + lunac-daemon.exe)..." -ForegroundColor Yellow
+    Invoke-Checked "agent.exe build" $CoreAgent $CargoExe @("build", "--release")
+    Invoke-Checked "lunac-daemon build" $DaemonDir $CargoExe @("build", "--release")
+
+    $dll = Join-Path $Root "app-flutter\rust\target\release\WebView2Loader.dll"
+    if (-not (Test-Path $dll)) {
+        $debugDll = Join-Path $Root "app-flutter\rust\target\debug\WebView2Loader.dll"
+        if (-not (Test-Path $debugDll)) { throw "WebView2Loader.dll not found (release or debug target)." }
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dll) | Out-Null
+        Copy-Item $debugDll $dll -Force
+        Write-Host "  Staged WebView2Loader.dll from the debug target" -ForegroundColor DarkGray
+    }
+} else {
+    Write-Host "[3/6] -NoBuild: reusing release binaries" -ForegroundColor DarkGray
+}
+foreach ($rel in @(
+    "core-agent\target\release\agent.exe",
+    "lunac-daemon\target\release\lunac-daemon.exe"
+)) {
+    if (-not (Test-Path (Join-Path $Root $rel))) { throw "missing release binary: $rel (run without -NoBuild)" }
+}
+Write-Host ""
+
+# -- 4. Electron build + packaging ------------------------------------
+if (-not $NoBuild) {
+    Write-Host "[4/6] npm run build + electron-builder (NSIS + portable x64)..." -ForegroundColor Yellow
+    if (-not (Test-Path (Join-Path $AppDir "node_modules"))) {
+        Invoke-Checked "npm install" $AppDir $NpmExe @("install", "--no-audit", "--no-fund")
+    }
+    Invoke-Checked "npm run build" $AppDir $NpmExe @("run", "build")
+    $builder = Join-Path $AppDir "node_modules\.bin\electron-builder.cmd"
+    if (-not (Test-Path $builder)) { throw "electron-builder not installed: $builder" }
+    Invoke-Checked "electron-builder win" $AppDir $builder @(
+        "--win", "nsis", "portable", "--x64", "--publish", "never"
+    )
+} else {
+    Write-Host "[4/6] -NoBuild: reusing app-electron\release" -ForegroundColor DarkGray
+}
+Write-Host ""
+
+# -- 5. Staged content gate -------------------------------------------
+Write-Host "[5/6] Verifying packaged content..." -ForegroundColor Yellow
+Assert-PackagedContent $Version
+Write-Host ""
+
+# -- 6. Data preservation gate ----------------------------------------
+if ($SkipSmoke) {
+    Write-Host "[6/6] -SkipSmoke: data preservation check skipped" -ForegroundColor Yellow
+} else {
+    Write-Host "[6/6] Packaged smoke against a v1-shaped data dir..." -ForegroundColor Yellow
+    Invoke-PreservationCheck
+}
+Write-Host ""
+
+$setup = Join-Path $ReleaseDir ("Lunac-{0}-win-x64-setup.exe" -f $Version)
+$portable = Join-Path $ReleaseDir ("Lunac-{0}-win-x64-portable.exe" -f $Version)
+Write-Host "========================================" -ForegroundColor Cyan
+Write-Host "  Build complete"                          -ForegroundColor Cyan
+Write-Host "  $setup"                                -ForegroundColor White
+Write-Host "  $portable"                             -ForegroundColor White
+Write-Host "========================================" -ForegroundColor Cyan

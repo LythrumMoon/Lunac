@@ -1,6 +1,6 @@
 # Lunac v3 Electron Migration Master Plan (Windows + Linux, Zero Rust Core Rewrite)
 
-> **Status**: ACTIVE (`EM-22` next)  
+> **Status**: ACTIVE (`EM-23` next)  
 > **Owner**: Autonomous Lunac Agent (sequential micro-work-order execution, 1 `EM-xx` per commit)  
 > **Reference Implementation**: `app-flutter/` (kept 100% intact and read-only as visual/behavioral spec until `EM-24` cutover)  
 > **Runtime Compatibility Guarantee**: 100% compatible with existing 5+1 runtime directory layout (`data / config / state / extensions / workspace / cache`), `config/ai.json`, `state/mind.db`, `state/chat.db`, and `core-agent` (`agent.exe`).
@@ -310,8 +310,9 @@ D:\cc\lunac-master\
 
 ### Phase 6 — Packaging, Cross-Platform Linux Build, Verification & Cutover
 
-- [ ] **`EM-22` — Unified Build & Packaging Pipeline (`Windows NSIS` + `Linux AppImage/deb`)**
+- [x] **`EM-22` — Unified Build & Packaging Pipeline (`Windows NSIS` + `Linux AppImage/deb`)** (verified on Windows; Linux static-checked)
   - **Scope**: `app-electron/electron-builder.yml`, `scripts/build-release-v3.ps1`, `scripts/build-release-v3.sh`, `scripts/verify-v3.ps1`.
+  - **Verified**: `scripts/verify-v3.ps1 -Full` (14 checks passed) produced `Lunac-2.0.0-win-x64-setup.exe` (102.9 MB) + `Lunac-2.0.0-win-x64-portable.exe` (102.7 MB) with `agent.exe`, `resources/lunac-daemon.exe`, `resources/WebView2Loader.dll`, `resources/pet/host.html` and `extensions/local/*.json` staged, no runtime buckets leaked; packaged `--smoke` reported `SMOKE_OK 200` and `config/ai.json` + `state/mind.db` + `state/chat.db` stayed byte-identical (SHA-256) over a v1-shaped 5+1 data dir. Same run: typecheck exit 0, Vitest 39 files / 254 tests, daemon 39 unit + 3 integration tests. Linux `build-release-v3.sh` static gates pass (AppImage + deb + x64/arm64, no host-killing); native Linux packaging was not executed here because this machine has no WSL distribution or container runtime.
   - **Requirements**:
     - Bundle `lunac-daemon` + `core-agent` (`agent.exe` / `agent`) + Electron app into clean portable + installer artifacts for Windows x64 and Linux x64/ARM64.
     - Keep `build-release-v3.ps1` strictly repo-scoped when stopping test processes (NEVER kill host `D:\Lunac` or ancestor PIDs!).

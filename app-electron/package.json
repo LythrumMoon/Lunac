@@ -1,8 +1,12 @@
 {
   "name": "lunac-electron",
-  "version": "0.1.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "Lunac v3 Electron shell (EM-04 scaffold)",
+  "description": "Lunac v3 Electron desktop shell",
+  "author": {
+    "name": "Lunac",
+    "email": "noreply@lunac.ai"
+  },
   "main": "dist/main/index.js",
   "scripts": {
     "dev": "vite",

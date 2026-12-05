@@ -3,20 +3,55 @@ productName: Lunac
 artifactName: Lunac-${version}-${os}-${arch}.${ext}
 directories:
   output: release
+# Use the Electron distribution installed with the dev dependencies instead of
+# downloading electron-v<version>-win32-x64.zip on every packaging run.
+electronDist: node_modules/electron/dist
 files:
   - dist/**/*
   - package.json
-extraResources:
-  - from: ../lunac-daemon/target/release/lunac-daemon.exe
-    to: lunac-daemon.exe
-    filter:
-      - "**/*"
 win:
   target:
     - nsis
+    - portable
   signAndEditExecutable: false
+  extraFiles:
+    - from: ../core-agent/target/release/agent.exe
+      to: agent.exe
+    - from: ../agent-templates/tools
+      to: extensions/local
+      filter:
+        - "*.json"
+  extraResources:
+    - from: ../lunac-daemon/target/release/lunac-daemon.exe
+      to: lunac-daemon.exe
+    - from: ../app-flutter/rust/target/release/WebView2Loader.dll
+      to: WebView2Loader.dll
+    - from: ../app-flutter/rust/src/pet/host.html
+      to: pet/host.html
+nsis:
+  artifactName: Lunac-${version}-${os}-${arch}-setup.${ext}
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Lunac
+portable:
+  artifactName: Lunac-${version}-${os}-${arch}-portable.${ext}
 linux:
   target:
     - AppImage
     - deb
   category: Utility
+  extraFiles:
+    - from: ../core-agent/target/release/agent
+      to: agent
+    - from: ../agent-templates/tools
+      to: extensions/local
+      filter:
+        - "*.json"
+  extraResources:
+    - from: ../lunac-daemon/target/release/lunac-daemon
+      to: lunac-daemon
+    - from: ../app-flutter/rust/src/pet/host.html
+      to: pet/host.html
