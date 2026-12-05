@@ -175,6 +175,52 @@ void main() {
     }
   });
 
+  // CMD-130A：没有 diff 快照时 Preview 必须**照常显示文件**，只加一条非阻断横幅。
+  // 修复前的守卫是 `hasFile && (diff == null || diff.error.isEmpty)` —— 恰恰把
+  // 「有 error 文案」这种最常见的情况挡在门外，用户看到的是满屏报错。
+  testWidgets('快照缺失时仍然渲染文件视图，不弹拦截错误页', (tester) async {
+    // 绝对路径走 `readAbsolutePreviewFile`（真读盘）：用一份真实临时文件。
+    final dir = Directory.systemTemp.createTempSync('lunac_nosnap_');
+    try {
+      final file = File(
+        '${dir.path}${Platform.pathSeparator}harness.rs',
+      );
+      file.writeAsStringSync('fn main() {}\n');
+
+      final controller = SandboxController();
+      await tester.pumpWidget(
+        embeddedHarness(
+          controller,
+          // Rust 侧 `no_snapshot` 的真实形状：ok=false + 中性文案。
+          loadChangeDiff: (_) => const ChangeDiff(
+            ok: false,
+            error: '暂无本次会话改动快照',
+          ),
+        ),
+      );
+      await tester.pump();
+
+      controller.openChange(file.path);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // 文件正文在：不是空白、不是错误页。
+      expect(find.textContaining('fn main()'), findsWidgets, reason: '必须显示文件内容');
+      // 非阻断横幅在。
+      expect(
+        find.byKey(const ValueKey('change-snapshot-missing')),
+        findsOneWidget,
+        reason: '提示降级为一条横幅，不占据整屏',
+      );
+      expect(find.textContaining('当前以文件视图展示'), findsOneWidget);
+      expect(find.text('没有改动快照'), findsNothing);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+    } finally {
+      dir.deleteSync(recursive: true);
+    }
+  });
+
   testWidgets('CodeSyntaxController：四种语言上色且字符 1:1 保留', (tester) async {
     await tester.pumpWidget(const MaterialApp(home: Text('ctx')));
     final context = tester.element(find.text('ctx'));

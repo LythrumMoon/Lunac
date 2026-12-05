@@ -2965,8 +2965,33 @@ void main() {
     expect(model.phaseForEntry(after)?.id, phase.id);
   });
 
-  // ── CMD-043 ② 待发送队列（生成中排队，不入对话流）─────────────────────
+  // ── CMD-130A 规范路径去重 ────────────────────────────────────────────
 
+  test('同一文件的三种写法在 changedFiles 里只占一行', () {
+    final model = ChatModel();
+    const workspace = r'D:\cc\lunac-master';
+
+    model.noteChangedFile(
+      r'D:\cc\lunac-master\core-agent\src\harness.rs',
+      workspace: workspace,
+    );
+    model.noteChangedFile(r'core-agent/src/harness.rs', workspace: workspace);
+    model.noteChangedFile('CORE-AGENT\\SRC\\harness.rs', workspace: workspace);
+
+    expect(model.changedFiles, hasLength(1), reason: '三种写法是同一个文件');
+    expect(model.changedFiles.single, r'D:\cc\lunac-master\core-agent\src\harness.rs');
+  });
+
+  test('确实不同的文件不会被合并', () {
+    final model = ChatModel();
+    const workspace = r'D:\cc\lunac-master';
+    model.noteChangedFile(r'src\a.rs', workspace: workspace);
+    model.noteChangedFile(r'src\b.rs', workspace: workspace);
+    model.noteChangedFile(r'other\a.rs', workspace: workspace);
+    expect(model.changedFiles, hasLength(3));
+  });
+
+  // ── CMD-043 ② 待发送队列（生成中排队，不入对话流）─────────────────────
   test('排队消息只进队列，不进对话流、不占用轮次', () {
     final model = ChatModel()..addUser('第一问');
     final entryCount = model.entries.length;

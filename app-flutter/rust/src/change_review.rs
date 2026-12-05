@@ -46,7 +46,23 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 }
 
 fn hash_key(path: &str) -> String {
-    format!("{:016x}", fnv1a64(path.to_lowercase().as_bytes()))
+    format!("{:016x}", fnv1a64(canonical_path(path).as_bytes()))
+}
+
+/// 快照查找用的规范路径键：统一分隔符 + 小写。
+///
+/// **为什么必须统一**（CMD-130A 实测）：同一个文件会在不同调用方手里出现三种写法
+/// —— `harness.rs`（工具回执行）、`core-agent/src/harness.rs`（工作区相对）、
+/// `D:\cc\...\harness.rs`（绝对）。旧的 `eq_ignore_ascii_case` 只抹平大小写，
+/// 反斜杠 / 正斜杠的差异仍然存在，于是「AI 明明改过这个文件」也查不到快照，
+/// Preview 只能弹「没有改动快照」。
+///
+/// 这里只做**键**的规范化，不碰磁盘上的真实路径 —— 读写文件仍走调用方给的原文。
+fn canonical_path(path: &str) -> String {
+    path.trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
 }
 
 /// 快照文件名前缀：`turn` 为 0（旧版本 / 未给回合）时沿用纯哈希名，便于迁移旧快照。
@@ -124,9 +140,36 @@ fn all_snaps(store: &Path) -> Vec<Snap> {
 
 /// 某个文件的所有快照（按回合升序）。
 fn snaps_for(store: &Path, path: &str) -> Vec<Snap> {
+    let wanted = canonical_path(path);
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let padded_wanted = format!("\\{wanted}");
     all_snaps(store)
         .into_iter()
-        .filter(|snap| snap.path().eq_ignore_ascii_case(path))
+        .filter(|snap| {
+            let candidate = canonical_path(snap.path());
+            if candidate.is_empty() {
+                return false;
+            }
+            if candidate == wanted {
+                return true;
+            }
+            // 绝对路径与相对路径指向同一文件（`D:\cc\x\harness.rs` vs
+            // `core-agent/src/harness.rs`）：允许一方是另一方的**路径尾**匹配，
+            // 但必须落在分隔符边界上，避免 `bar_harness.rs` 命中 `harness.rs`。
+            //
+            // 尾部匹配只在**较短的一侧带目录**时生效。裸文件名（`harness.rs`）
+            // 可能同时是 `a/harness.rs` 与 `b/harness.rs` 的尾巴 —— 一旦猜错，
+            // `revert` 会把改动写到另一个文件上。这种情况下宁可回
+            // `no_snapshot`（Preview 仍会正常显示文件）。
+            let padded_candidate = format!("\\{candidate}");
+            let candidate_suffix = candidate.contains('\\')
+                && padded_candidate.ends_with(&padded_wanted);
+            let wanted_suffix =
+                wanted.contains('\\') && padded_wanted.ends_with(&padded_candidate);
+            candidate_suffix || wanted_suffix
+        })
         .collect()
 }
 
@@ -445,11 +488,20 @@ fn kind_of(sign: char) -> &'static str {
 
 fn diff_in(store: &Path, path: &str) -> String {
     let Some(snap) = earliest(store, path) else {
-        return json!({ "ok": false, "error": "没有改动快照（这个文件不是 AI 改的）" }).to_string();
+        return json!({
+            "ok": false,
+            "code": "no_snapshot",
+            "error": "暂无本次会话改动快照",
+        })
+        .to_string();
     };
     let meta = &snap.meta;
     let old_bytes = fs::read(orig_path(store, &snap.key)).unwrap_or_default();
-    let new_bytes = fs::read(path).unwrap_or_default();
+    // 当前内容一律按**快照里记录的真实路径**读：调用方给的可能是工作区相对写法
+    // （`core-agent/src/harness.rs`），在当前工作目录下解析不到 —— 直接按它读会把
+    // 整份文件当成「全删」。
+    let live_path = snap.path().to_string();
+    let new_bytes = fs::read(&live_path).unwrap_or_default();
     if String::from_utf8(old_bytes.clone()).is_err() || String::from_utf8(new_bytes.clone()).is_err()
     {
         return json!({
@@ -484,7 +536,7 @@ fn diff_in(store: &Path, path: &str) -> String {
         "removed": removed,
         "truncated": truncated,
         "binary": false,
-        "modified_ms": changed_ms(store, path),
+        "modified_ms": changed_ms(store, &live_path),
         "lines": rows,
     })
     .to_string()
@@ -1235,5 +1287,43 @@ mod tests {
         assert!(keep.exists(), "还在的会话不能被删");
         assert!(!gone.exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 同一个文件用三种写法（工作区相对 / Windows 反斜杠 / 绝对路径）访问，必须命中同一份快照。
+    ///
+    /// CMD-130A 的实测症状：AI 明明改过 `harness.rs`，Preview 却报「没有改动快照」——
+    /// 因为快照是按绝对路径采的，而 Preview 查的是工作区相对路径。
+    #[test]
+    fn snapshot_lookup_matches_alternate_path_spellings() {
+        let store = temp_store();
+        let dir = store.join("core-agent").join("src");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("harness.rs");
+        fs::write(&file, "fn a() {}\n").unwrap();
+
+        let absolute = file.to_string_lossy().to_string();
+        snapshot_in(&store, &absolute, 1).unwrap();
+        fs::write(&file, "fn a() {}\nfn b() {}\n").unwrap();
+
+        for spelling in [
+            "core-agent/src/harness.rs",
+            "core-agent\\src\\harness.rs",
+            "CORE-AGENT/SRC/harness.rs",
+        ] {
+            let diff: Value = serde_json::from_str(&diff_in(&store, spelling)).unwrap();
+            assert_eq!(
+                diff["ok"], true,
+                "{spelling} 必须命中同一份快照，实际：{diff}"
+            );
+            assert_eq!(diff["added"], 1, "{spelling}");
+        }
+
+        // 后缀相同但不是同一个文件：不能误命中（必须落在分隔符边界上）。
+        let diff: Value = serde_json::from_str(&diff_in(&store, "other/harness.rs")).unwrap();
+        assert_eq!(diff["ok"], false);
+        assert_eq!(diff["code"], "no_snapshot");
+        assert_eq!(diff["error"], "暂无本次会话改动快照");
+
+        let _ = fs::remove_dir_all(&store);
     }
 }

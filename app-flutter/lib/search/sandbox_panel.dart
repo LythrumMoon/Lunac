@@ -28,6 +28,7 @@ import '../platform/shell_actions.dart';
 import '../theme.dart';
 import '../widgets/hover_reveal_button.dart';
 import '../widgets/lunac_controls.dart';
+import 'canonical_path.dart';
 import 'chat/chat_session_sidebar.dart';
 import 'code_editor.dart';
 import 'folder_picker.dart';
@@ -105,14 +106,14 @@ class SandboxController {
   void refreshWorkspace() => _run((panel) => panel._refresh());
 }
 
-/// Windows 路径去重键：大小写不敏感 + `/` 与 `\` 统一。
+/// Windows 路径去重键：大小写不敏感 + `/` 与 `\` 统一 + 相对路径按工作区解析。
 ///
 /// 同一个文件经不同来源（AI 绝对路径 / 浏览树相对路径 / 大小写不一的盘符）到达时，
-/// 不能再开第二个标签 —— 用户看到的是「同一个文件出现两遍」。
-String normalizePathKey(String path) => path
-    .trim()
-    .replaceAll('/', r'\')
-    .toLowerCase();
+/// 不能再开第二个标签 —— 用户看到的是「同一个文件出现两遍」。规则与
+/// `chat_model.noteChangedFile` 共用同一份实现（`canonical_path.dart`），否则
+/// 「列表里合并了、标签又开出两个」。
+String normalizePathKey(String path, [String workspace = '']) =>
+    canonicalFileKey(path, workspace);
 
 /// 截断到 1 MiB 时，末尾可能停在一个多字节 UTF-8 字符中间。把那段不完整的
 /// 序列去掉再解码，大文本文件就不会被误判成二进制。
@@ -1270,7 +1271,7 @@ class _SandboxPanelState extends State<SandboxPanel>
     final rows = <_AiChangeRow>[];
     final seen = <String>{};
     for (final tab in _artifactTabs) {
-      final key = normalizePathKey(tab.target);
+      final key = normalizePathKey(tab.target, _rootPath ?? '');
       if (!seen.add(key)) {
         continue;
       }
@@ -3267,7 +3268,10 @@ class _SandboxPanelState extends State<SandboxPanel>
       // 给一条中性说明 + 正常的文件视图。
       final file = _tabFiles[tab.id] ?? _readPreviewFile(tab.target);
       final hasFile = file != null && file.ok;
-      if (hasFile && (diff == null || diff.error.isEmpty)) {
+      // 只要文件还在盘上就渲染文件视图 + 一条非阻断横幅。
+      // 旧写法多挂了 `(diff == null || diff.error.isEmpty)`，恰恰把「有 error 文案」
+      // 这种最常见的情况挡在门外 —— 于是 Preview 直接变成一屏报错，而不是让用户看到文件。
+      if (hasFile) {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -4284,12 +4288,15 @@ class _SandboxPanelState extends State<SandboxPanel>
       setState(() => _activeTabId = 'workspace');
       return false;
     }
-    final targetKey = normalizePathKey(request.target);
+    // 标签匹配也带上工作区根：AI 给绝对路径、浏览树给相对路径时必须命中同一个标签。
+    final workspaceRoot = _rootPath ?? '';
+    final targetKey = normalizePathKey(request.target, workspaceRoot);
     var added = false;
     setState(() {
       _PreviewTab? existing;
       for (final tab in _tabs) {
-        final targetMatches = normalizePathKey(tab.target) == targetKey;
+        final targetMatches =
+            normalizePathKey(tab.target, workspaceRoot) == targetKey;
         if (!targetMatches) {
           continue;
         }
@@ -4308,7 +4315,7 @@ class _SandboxPanelState extends State<SandboxPanel>
         _tabs.removeWhere(
           (tab) =>
               tab.kind == 'file' &&
-              normalizePathKey(tab.target) == targetKey,
+              normalizePathKey(tab.target, workspaceRoot) == targetKey,
         );
       }
       if (existing != null) {

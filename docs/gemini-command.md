@@ -323,7 +323,7 @@
 
 ---
 
-#### [ ] `CMD-130A` — Unblock Preview Interception, Canonical Path Dedup & Stop Read-Only Pollution
+#### [x] `CMD-130A` — Unblock Preview Interception, Canonical Path Dedup & Stop Read-Only Pollution
 - **Target Files**:
   - `app-flutter/rust/src/change_review.rs` (around line 448)
   - `app-flutter/lib/search/sandbox_panel.dart` (around lines 3265–3355)

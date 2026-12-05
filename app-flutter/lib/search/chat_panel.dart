@@ -51,6 +51,7 @@ import 'auto_approval.dart';
 import 'chat_markdown.dart';
 import 'chat/chat_session_sidebar.dart';
 import 'chat_model.dart';
+import 'canonical_path.dart';
 import 'folder_picker.dart';
 import 'intent_orchestrator.dart';
 import 'sandbox_panel.dart';
@@ -1188,6 +1189,14 @@ class _ChatPanelState extends State<ChatPanel> {
     }
   }
 
+  /// agent 的工作区根：设置里的项目根优先，没有就回落到沙箱盘。
+  ///
+  /// 相对路径要解析成绝对路径、同一个文件的多种写法要合并，都拿它当基准
+  /// （CMD-130A 的 `canonicalFileKey`）。
+  String get _agentWorkspace => _settings.workspace.isEmpty
+      ? (readSandboxStatus()?.path ?? '')
+      : _settings.workspace;
+
   /// 写类工具成功收口：记文件、算 diff、刷新预览（失败 / 未执行一律不记）。
   void _finalizeWriteResult(ChatEntry result) {
     final id = result.toolUseId;
@@ -1202,7 +1211,7 @@ class _ChatPanelState extends State<ChatPanel> {
       return; // 工具失败：文件状态未知，不冒充「已修改」
     }
     for (final absolute in targets) {
-      _model.noteChangedFile(absolute);
+      _model.noteChangedFile(absolute, workspace: _agentWorkspace);
       _pendingChanges.add(absolute);
       _changeStats[absolute] = readChangeDiff(absolute, session: _sessionKey);
       _enqueueArtifactPreview(absolute, kind: 'change');
@@ -1239,13 +1248,21 @@ class _ChatPanelState extends State<ChatPanel> {
     var added = false;
     final inlinePaths = <String>[];
     for (final relative in changed) {
-      final absolute = _absoluteAgentPath(relative, workspace);
-      inlinePaths.add(absolute);
-      if (_cmdOutputs.add(absolute)) {
-        _model.noteChangedFile(absolute);
-        _enqueueArtifactPreview(absolute, kind: 'file');
-        added = true;
+      // 构建 / 缓存目录里的文件不是「AI 改的」：`cargo test`、`flutter build` 会往
+      // `target/`、`build/`、`.dart_tool/` 写几万个文件，全塞进「改动文件」会把用户
+      // 真正的改动淹掉，还会在 Preview 里刷出一堆标签（CMD-130A）。
+      if (isBuildOrCachePath(relative)) {
+        continue;
       }
+      final absolute = _absoluteAgentPath(relative, workspace);
+      final key = canonicalFileKey(absolute, workspace);
+      if (key.isEmpty || !_cmdOutputs.add(key)) {
+        continue;
+      }
+      inlinePaths.add(absolute);
+      _model.noteChangedFile(absolute, workspace: workspace);
+      _enqueueArtifactPreview(absolute, kind: 'file');
+      added = true;
     }
     if (inlinePaths.isNotEmpty) {
       // CMD-070B：命令写出的文件也在对话流里补一张内联卡（Write / Edit 同形态）。
@@ -4306,7 +4323,7 @@ class _ChatPanelState extends State<ChatPanel> {
       steps,
       resolve: (path) => _absoluteAgentPath(path, workdir),
     )) {
-      _model.noteChangedFile(path);
+      _model.noteChangedFile(path, workspace: workdir);
     }
     // 历史会话也要把「AI 改过的文件」放回预览活动流（绝对路径原样引用）。
     // 只补最近 8 个：恢复历史不是「把 200 个文件全读一遍」，那会把 UI 线程钉住。
@@ -8501,7 +8518,8 @@ class _ChatPanelState extends State<ChatPanel> {
         : '';
     final stat = _changeStats[path];
     final pending = _pendingChanges.contains(path);
-    final cmdOutput = _cmdOutputs.contains(path);
+    // `_cmdOutputs` 存的是规范路径键（三种写法合并成一条），这里必须用同一个键查。
+    final cmdOutput = _cmdOutputs.contains(canonicalFileKey(path, _agentWorkspace));
     final noSnapshot = _noSnapshot.contains(path);
     return InkWell(
       borderRadius: BorderRadius.circular(4),

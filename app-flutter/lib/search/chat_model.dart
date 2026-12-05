@@ -11,6 +11,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
+import 'canonical_path.dart';
 // ── 上下文水位（§待办 3-28.8）─────────────────────────────────────────
 //
 // 三档的**真实数值**只有 agent 一处定义（`core-agent/src/main.rs` 的
@@ -1246,11 +1247,24 @@ class ChatModel {
   /// 本次会话 AI 改过的文件（绝对路径，按首次出现顺序去重；v1 任务抽屉的「更改文件」页）。
   final List<String> changedFiles = <String>[];
 
-  /// 记一笔文件改动（同一路径只留一次）。
-  void noteChangedFile(String path) {
-    if (path.isNotEmpty && !changedFiles.contains(path)) {
-      changedFiles.add(path);
+  /// 规范路径键 -> 已记录的那一条（用于把三种写法合并成一行）。
+  final Map<String, String> _changedFileKeys = <String, String>{};
+
+  /// 记一笔文件改动（同一个文件的多种写法只留一次）。
+  ///
+  /// **为什么按规范键去重**（CMD-130A）：工具回执给的是 `harness.rs`，预览请求给的
+  /// 可能是 `core-agent/src/harness.rs`，另一个工具又给绝对路径 —— 三行都进列表，
+  /// 用户看到「同一个文件出现三遍」。键的规则见 `canonical_path.dart`。
+  void noteChangedFile(String path, {String workspace = ''}) {
+    if (path.isEmpty) {
+      return;
     }
+    final key = canonicalFileKey(path, workspace);
+    if (key.isEmpty || _changedFileKeys.containsKey(key)) {
+      return;
+    }
+    _changedFileKeys[key] = path;
+    changedFiles.add(path);
   }
 
   /// agent 的 `Preview` 工具事件（`system/preview_open`）：由面板取出后交给预览窗。
