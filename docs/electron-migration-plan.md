@@ -1,6 +1,6 @@
 # Lunac v3 Electron Migration Master Plan (Windows + Linux, Zero Rust Core Rewrite)
 
-> **Status**: ACTIVE (`EM-12` next)  
+> **Status**: ACTIVE (`EM-13` next)  
 > **Owner**: Autonomous Lunac Agent (sequential micro-work-order execution, 1 `EM-xx` per commit)  
 > **Reference Implementation**: `app-flutter/` (kept 100% intact and read-only as visual/behavioral spec until `EM-24` cutover)  
 > **Runtime Compatibility Guarantee**: 100% compatible with existing 5+1 runtime directory layout (`data / config / state / extensions / workspace / cache`), `config/ai.json`, `state/mind.db`, `state/chat.db`, and `core-agent` (`agent.exe`).
@@ -219,8 +219,9 @@ D:\cc\lunac-master\
 
 ### Phase 3 — Preview Workspace IDE (Monaco + Markdown + xterm.js)
 
-- [ ] **`EM-12` — Preview Shell, 3-Level Workspace Session Tree & Draggable Tabs**
+- [x] **`EM-12` — Preview Shell, 3-Level Workspace Session Tree & Draggable Tabs** (verified)
   - **Scope**: `app-electron/src/renderer/windows/preview/{PreviewPanel.tsx,WorkspaceTree.tsx,TabBar.tsx}`.
+  - **Verified**: `npm run typecheck` (exit 0); `npx vitest run` (24 files / 162 tests passed) covering the four locked left/bottom action menus, draggable tab reorder with a pinned workspace tab, tab close/empty quick actions, 3-level tree navigation, and persisted tabs across unmount/reopen.
   - **Requirements**:
     - Top-left 4 `HoverRevealButton` actions (`文件 / 终端 / 会话 / 侧栏`) with strict left/bottom dropdown alignment & `lockedExpanded`.
     - 3-level `WorkspaceSessionTree` (`Project -> Parallel Session -> Modified Files`) with `-`/`+` indicators and direct file open.
