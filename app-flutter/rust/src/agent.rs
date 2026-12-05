@@ -1211,7 +1211,8 @@ fn slot_running(slot: &AgentSlot) -> bool {
     match guard.child.as_mut() {
         Some(child) => match child.try_wait() {
             Ok(None) => true,
-            _ => {
+            other => {
+                log_agent_gone(slot, &other);
                 guard.child = None;
                 // The agent may have exited while a helper still holds one of
                 // its inherited pipe handles; closing the scoped job kills that
@@ -1226,6 +1227,34 @@ fn slot_running(slot: &AgentSlot) -> bool {
     }
 }
 
+/// Record **why** the backend disappeared.
+///
+/// Before this, a crashed `agent.exe` was indistinguishable from a clean stop:
+/// every path just cleared `child` and the only thing the user saw was the
+/// busy-watchdog closing the spinner ("agent 已无动静"). 2026-12-05 the backend
+/// died of an access violation (0xC0000005) in the middle of a parallel
+/// tool batch and nothing in the host log said so - the reason was only
+/// recoverable from the Windows application event log.
+fn log_agent_gone(slot: &AgentSlot, poll: &std::io::Result<Option<std::process::ExitStatus>>) {
+    match poll {
+        Ok(Some(status)) => {
+            // `Display` prints "exit code: N" / "signal: N" on Unix and
+            // "exit code: N" on Windows; the raw NTSTATUS of an access
+            // violation shows up as a large negative-free number (0xC0000005).
+            crate::log::warn(format!(
+                "agent 已退出 slot={} status={} (code={:?})",
+                slot.name,
+                status,
+                status.code()
+            ));
+        }
+        Ok(None) => {}
+        Err(e) => {
+            crate::log::warn(format!("查询 agent 退出状态失败 slot={}：{e}", slot.name));
+        }
+    }
+}
+
 /// 收掉「已经自己退出、但我们还留着记录」的会话（启动前清理）。
 fn clean_dead_slot(slot: &AgentSlot) {
     let alive = {
@@ -1235,7 +1264,8 @@ fn clean_dead_slot(slot: &AgentSlot) {
         match guard.child.as_mut() {
             Some(child) => match child.try_wait() {
                 Ok(None) => true,
-                _ => {
+                other => {
+                    log_agent_gone(slot, &other);
                     guard.child = None;
                     guard.job = None;
                     false

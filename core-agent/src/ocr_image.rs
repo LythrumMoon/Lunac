@@ -66,6 +66,7 @@ fn check_file(path: &Path) -> Result<(), String> {
 #[cfg(windows)]
 mod imp {
     use std::path::Path;
+    use std::sync::{Mutex, MutexGuard, Once};
 
     use serde_json::{json, Value};
     use windows::core::HSTRING;
@@ -73,7 +74,24 @@ mod imp {
     use windows::Graphics::Imaging::BitmapDecoder;
     use windows::Media::Ocr::{OcrEngine, OcrLine};
     use windows::Storage::{FileAccessMode, StorageFile};
-    use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+    use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+
+    /// 进程内只初始化一次 WinRT 套间。
+    ///
+    /// 为什么要 `Once`：agent 会把只读工具放进**并行批**里多条同跑（并发上限 4）。
+    /// 每次调用各自 `RoInitialize` 再 `RoUninitialize`，在同一进程里反复进出套间，
+    /// 会把后面还活着的 WinRT 对象一起拆掉 —— 2026-12-05 的进程级崩溃
+    /// （agent.exe, 0xC0000005, offset 0x371477）就发生在「并行批 2 条：OcrImage, OcrImage」。
+    static INIT: Once = Once::new();
+
+    /// 把 WinRT 调用串起来：`StorageFile` / `BitmapDecoder` / `OcrEngine` 的异步对象
+    /// 不保证跨线程并发安全，这里宁可牺牲并行也不能让后端整个消失。
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn winrt_gate() -> MutexGuard<'static, ()> {
+        // 前一次调用若 panic 把锁毒化了，这里直接接管 —— 崩过一次也要能继续用。
+        SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     pub fn ocr_file(path: &Path, language: Option<&str>) -> Result<Value, String> {
         // `StorageFile` 只认标准路径：先规范化，再去掉 `\\?\` 扩展前缀
@@ -83,15 +101,14 @@ mod imp {
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let plain = plain_windows_path(&canonical);
 
-        // WinRT 激活要求调用线程已初始化 COM 套间；MTA 最省事，结束时**成对**反初始化
-        // （只有我们自己初始化成功才反初始化 —— 线程本来就已初始化时会返回
-        // RPC_E_CHANGED_MODE，那就不能收走别人的套间）。
-        let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
-        let result = recognize(&plain, language);
-        if initialized {
-            unsafe { RoUninitialize() };
-        }
-        result
+        // WinRT 激活要求调用线程已初始化 COM 套间。MTA + 进程内只做一次，
+        // 且**永不** `RoUninitialize`：套间跟着进程活，短命线程退出时收走它
+        // 会把别人手里的 WinRT 对象变成野指针。
+        let _gate = winrt_gate();
+        INIT.call_once(|| {
+            let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+        });
+        recognize(&plain, language)
     }
 
     /// 去掉 Windows 的 `\\?\` 扩展前缀 —— `StorageFile` 只认标准路径。
@@ -300,6 +317,52 @@ mod tests {
         for line in lines {
             for key in ["text", "x", "y", "w", "h"] {
                 assert!(line.get(key).is_some(), "行里缺 {key}：{line}");
+            }
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 并发回归：并行批里同时来两条 `OcrImage` 不能把进程带走。
+    ///
+    /// 2026-12-05 agent.exe 当场 0xC0000005（宿主日志最后一行正是
+    /// 「只读工具并行批 2 条：OcrImage, OcrImage」）：当时每次调用各自
+    /// `RoInitialize` + `RoUninitialize`，把别的调用还活着的 WinRT 对象拆了。
+    /// 修法是进程内只初始化一次 + 全程串行；本测试就是那条崩溃的复现路径 ——
+    /// 若退回旧写法，跑这条会直接崩掉测试进程，而不是安静地返回 Err。
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_ocr_calls_do_not_kill_the_process() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "lunac-ocrimage-concurrent-{}-{seq}.png",
+            std::process::id()
+        ));
+        let mut image: ::image::RgbImage =
+            ::image::ImageBuffer::from_pixel(240, 80, ::image::Rgb([255, 255, 255]));
+        for y in 30..50 {
+            for x in 30..210 {
+                image.put_pixel(x, y, ::image::Rgb([0, 0, 0]));
+            }
+        }
+        image.save(&path).expect("写测试图");
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let target = path.clone();
+            handles.push(std::thread::spawn(move || ocr_file(&target, None)));
+        }
+        // 只要进程活着走到这里就已经是回归通过；再顺手确认结果不是「乱码般的 Err」。
+        for handle in handles {
+            match handle.join().expect("OCR 线程不该 panic") {
+                Ok(report) => assert_eq!(report["engine"], json!("winrt")),
+                // 没装 OCR 语言包的环境（CI）允许 Err，但必须是那句人话。
+                Err(message) => assert!(
+                    message.contains("OCR"),
+                    "并发调用返回了意外错误：{message}"
+                ),
             }
         }
 
