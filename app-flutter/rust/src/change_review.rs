@@ -25,6 +25,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 
 use serde_json::json;
@@ -75,8 +76,20 @@ fn key_for(path: &str, turn: u32) -> String {
 }
 
 fn store_dir() -> PathBuf {
-    let root = crate::exe_dir().unwrap_or_else(|| PathBuf::from("."));
+    let root = ROOT
+        .get()
+        .cloned()
+        .or_else(crate::exe_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
     crate::paths::change_review_dir(&root)
+}
+
+/// EM-03: the daemon supplies its data root explicitly instead of inheriting
+/// the host executable directory. The Flutter FFI path keeps the old fallback.
+static ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn init(root: PathBuf) {
+    let _ = ROOT.set(root);
 }
 
 fn meta_path(store: &Path, key: &str) -> PathBuf {

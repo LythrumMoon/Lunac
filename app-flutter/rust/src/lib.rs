@@ -22,8 +22,8 @@ pub mod auto_start;
 // 能力市场 / 铸造厂（CMD-092，Stage 4A）：`abi: 3` 清单 + 原子安装 + 多镜像竞速 +
 // 认知图自动挂载。`pub` 是为了让宿主侧测试 / 诊断直接调用安装器。
 pub mod capability_pack;
-mod change_review;
-mod chat_history;
+pub mod change_review;
+pub mod chat_history;
 pub mod chat_settings;
 mod child_job;
 pub mod clipboard;
@@ -78,10 +78,10 @@ mod resource_hub;
 // `<temp>/lunac-cu/<id>/` 下的 latest.json / latest.jpg，并**写** control.json 与
 // control_queue.jsonl。写那些文件的是 agent 进程，本模块不持有任何 CDP 连接。
 mod computer_use;
-mod sandbox;
+pub mod sandbox;
 mod security_ledger;
 // 会话轨迹导出（docs/todo.md §待办 3-28.12）：会话 → NDJSON 事件行（脱敏 + 截断）。
-mod session_export;
+pub mod session_export;
 pub mod settings;
 mod single_instance;
 pub mod skills_admin;
@@ -91,7 +91,7 @@ pub mod system_catalog;
 // 通用后台任务队列（docs/todo.md §待办 3-28.16 ①，2026-11-16）：重建 v1 丢失的
 // `task_queue.rs` —— worker 只读档单发 agent，契约与 core-agent 的 TaskEnqueue 一致。
 mod task_queue;
-mod terminal;
+pub mod terminal;
 mod translate;
 mod tuning;
 mod tuning_probe;

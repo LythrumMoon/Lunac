@@ -368,6 +368,24 @@ pub fn handle_connection(mut stream: TcpStream, token: &str, root: &Path) -> io:
         return Ok(());
     }
 
+    if let Some(slot) = path.strip_prefix("/ws/agent/") {
+        if !ws::is_upgrade(&request.headers) {
+            write_response(&mut stream, "400 Bad Request", r#"{"error":"websocket_upgrade_required"}"#)?;
+            stream.shutdown(Shutdown::Both).ok();
+            return Ok(());
+        }
+        return routes::agent::serve_ws(stream, slot, &request.headers);
+    }
+
+    if let Some(id) = path.strip_prefix("/ws/terminal/") {
+        if !ws::is_upgrade(&request.headers) {
+            write_response(&mut stream, "400 Bad Request", r#"{"error":"websocket_upgrade_required"}"#)?;
+            stream.shutdown(Shutdown::Both).ok();
+            return Ok(());
+        }
+        return routes::terminal::serve_ws(stream, id, &request.headers, root);
+    }
+
     if path.starts_with("/api/") {
         let response = routes::dispatch(root, &request.method, &request.target, &request.body);
         write_response(&mut stream, response.status, &response.body)?;

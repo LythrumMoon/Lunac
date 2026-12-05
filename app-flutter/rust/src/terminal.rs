@@ -443,11 +443,16 @@ mod imp {
         }
 
         let mut warning = String::new();
-        let started = match start_conpty(cols, rows, &cwd, shell) {
-            Ok(term) => Ok(term),
-            Err(reason) => {
-                warning = reason;
-                start_pipes(&cwd, shell)
+        let started = if std::env::var("LUNAC_TERMINAL_PIPES").ok().as_deref() == Some("1") {
+            // Deterministic test / CI path: skip ConPTY, use the pipe shell.
+            start_pipes(&cwd, shell)
+        } else {
+            match start_conpty(cols, rows, &cwd, shell) {
+                Ok(term) => Ok(term),
+                Err(reason) => {
+                    warning = reason;
+                    start_pipes(&cwd, shell)
+                }
             }
         };
         match started {

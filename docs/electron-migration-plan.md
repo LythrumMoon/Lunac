@@ -1,6 +1,6 @@
 # Lunac v3 Electron Migration Master Plan (Windows + Linux, Zero Rust Core Rewrite)
 
-> **Status**: ACTIVE (`EM-03` next)  
+> **Status**: ACTIVE (`EM-04` next)  
 > **Owner**: Autonomous Lunac Agent (sequential micro-work-order execution, 1 `EM-xx` per commit)  
 > **Reference Implementation**: `app-flutter/` (kept 100% intact and read-only as visual/behavioral spec until `EM-24` cutover)  
 > **Runtime Compatibility Guarantee**: 100% compatible with existing 5+1 runtime directory layout (`data / config / state / extensions / workspace / cache`), `config/ai.json`, `state/mind.db`, `state/chat.db`, and `core-agent` (`agent.exe`).
@@ -127,8 +127,9 @@ D:\cc\lunac-master\
       - Mind Graph (`retrieve`, `proposals`, `review_proposal`, `embed_stats`, `reindex`).
   - **Verify**: Integration tests in `lunac-daemon` hitting real endpoints against a temp `LUNAC_DATA_DIR` (`cargo test --manifest-path lunac-daemon/Cargo.toml`).
 
-- [ ] **`EM-03` — Daemon Routes & WS: Parallel Agent Slots, Chat History, Sandbox, ChangeReview & Terminal PTY**
+- [x] **`EM-03` — Daemon Routes & WS: Parallel Agent Slots, Chat History, Sandbox, ChangeReview & Terminal PTY** (verified)
   - **Scope**: `lunac-daemon/src/routes/{agent.rs,sandbox.rs,terminal.rs}`, `lunac-daemon/src/ws.rs`.
+  - **Verified**: `cargo test --manifest-path lunac-daemon/Cargo.toml` (13 unit + `em02` + `em03` real-endpoint/WS integration tests); `RUSTFLAGS="-D warnings" cargo check --manifest-path app-flutter/rust/Cargo.toml` (0 warnings); `cargo test --manifest-path core-agent/Cargo.toml compaction` (73/73, 1 ignored). Terminal WS test uses `LUNAC_TERMINAL_PIPES=1` for deterministic pipe-mode echo; production still prefers ConPTY.
   - **Requirements**:
     - Expose `chat_history` (list/get/upsert/delete/export) and parallel `agent` slots (`chat0..N`: start/send/stop/respond_approval/resume) streaming SSE events over `WS /ws/agent/:slot` (with `LUNAC_SESSION_TRACE` enabled by default).
     - Expose `sandbox` (tree/read/write/mkdir/rename/delete/workspace) & `change_review` (snapshot/diff/revert with canonical Windows/POSIX keys + structured `code: "no_snapshot"`).

@@ -4,9 +4,12 @@
 //! handlers wrap the existing `lunac_core` modules, passing an explicit data
 //! root so integration tests can run against a temporary directory.
 
+pub mod agent;
 pub mod core;
 pub mod mind;
+pub mod sandbox;
 pub mod settings;
+pub mod terminal;
 
 use std::path::{Path, PathBuf};
 use std::sync::Once;
@@ -55,6 +58,7 @@ pub fn prepare(root: &Path) {
     PREPARE.call_once(|| {
         lunac_core::settings::init(root.to_path_buf());
         lunac_core::recency::init(root.to_path_buf());
+        lunac_core::change_review::init(root.to_path_buf());
         lunac_indexer::init(root.to_path_buf());
     });
 }
@@ -83,6 +87,21 @@ pub fn parse_json_string_or(raw: &str) -> Value {
 
 pub fn dispatch(root: &Path, method: &str, target: &str, body: &[u8]) -> Response {
     let path = path_only(target);
+    if let Some(rest) = path.strip_prefix("/api/agent/") {
+        return agent::dispatch(root, method, rest, target, body);
+    }
+    if let Some(rest) = path.strip_prefix("/api/chat/") {
+        return agent::dispatch(root, method, rest, target, body);
+    }
+    if let Some(rest) = path.strip_prefix("/api/sandbox/") {
+        return sandbox::dispatch(root, method, rest, target, body);
+    }
+    if let Some(rest) = path.strip_prefix("/api/review/") {
+        return sandbox::review_dispatch(root, method, rest, target, body);
+    }
+    if let Some(rest) = path.strip_prefix("/api/terminal/") {
+        return terminal::dispatch(root, method, rest, target, body);
+    }
     let query = query_param(target, "q").unwrap_or_default();
     match (method, path) {
         ("GET", "/api/core/search") => core::search(root, &query),
