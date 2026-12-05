@@ -1,6 +1,6 @@
 # Lunac v3 Electron Migration Master Plan (Windows + Linux, Zero Rust Core Rewrite)
 
-> **Status**: ACTIVE (`EM-05` next)  
+> **Status**: ACTIVE (`EM-06` next)  
 > **Owner**: Autonomous Lunac Agent (sequential micro-work-order execution, 1 `EM-xx` per commit)  
 > **Reference Implementation**: `app-flutter/` (kept 100% intact and read-only as visual/behavioral spec until `EM-24` cutover)  
 > **Runtime Compatibility Guarantee**: 100% compatible with existing 5+1 runtime directory layout (`data / config / state / extensions / workspace / cache`), `config/ai.json`, `state/mind.db`, `state/chat.db`, and `core-agent` (`agent.exe`).
@@ -150,8 +150,9 @@ D:\cc\lunac-master\
     - Linux + Windows frameless window compatibility (`transparent: true` only for `launcher` and `pet`; opaque rounded for `chat`/plugins).
   - **Verify**: `npm run typecheck` (`tsc --noEmit`), `npm test` (`vitest run`), headless Electron smoke launch connecting to `lunac-daemon /health`.
 
-- [ ] **`EM-05` — Design Tokens, 3-Tier Dark Theme, WCAG >= 4.5:1 Contrast Guard & Shared Chrome**
+- [x] **`EM-05` — Design Tokens, 3-Tier Dark Theme, WCAG >= 4.5:1 Contrast Guard & Shared Chrome** (verified)
   - **Scope**: `app-electron/src/renderer/{styles/tokens.css,stores/themeStore.ts,utils/contrast.ts,components/{HoverRevealButton.tsx,WindowHeader.tsx,Toast.tsx}}`.
+  - **Verified**: `npm run typecheck` (tsc --noEmit, exit 0); `npx vitest run` (7 files / 41 tests passed) covering WCAG contrast math + auto-guard, theme overrides/reset, `HoverRevealButton` hover/locked/active/disabled states, 40px `WindowHeader` controls, and `Toast` auto-dismiss.
   - **Requirements**:
     - Port exact 3-tier dark surfaces (`surfaceNav`, `surface`, `surfaceRaised`), accent/status colors, borders (`0.5px` / `0.14` alpha dividers), and custom color overrides with WCAG >= 4.5:1 auto-contrast guard (`contrast.ts` + unit tests).
     - Build `HoverRevealButton.tsx` matching Flutter's `HoverRevealActionButton` (`28px` icon -> `180ms cubic-bezier(0.33, 1, 0.68, 1)` border trace + pill expand + `lockedExpanded` prop).

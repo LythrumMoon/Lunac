@@ -1,6 +1,11 @@
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 
+import "./styles/tokens.css";
+import { themeStore } from "./stores/themeStore";
+
+themeStore.applyToDocument();
+
 function App() {
   const [status, setStatus] = useState("connecting to lunac-daemon...");
   const [visible, setVisible] = useState(true);

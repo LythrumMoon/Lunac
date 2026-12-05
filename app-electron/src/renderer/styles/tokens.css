@@ -1,0 +1,333 @@
+/*
+ * EM-05 design tokens and shared chrome.
+ *
+ * Values mirror app-flutter/lib/theme.dart:
+ *   background #16181B / surface #1B1E22 / surfaceNav #141518
+ *   surfaceRaised #222429 / surfaceHover #2A2D31
+ *   accent #CFC8BB / text #F2F1EE / textDim #C2C3C4 / textMuted #8B8E92
+ *
+ * No emoji, no gradients-as-decoration, no light theme.
+ */
+
+:root {
+  color-scheme: dark;
+
+  /* 3-tier dark surfaces: nav -> body -> raised. */
+  --lunac-background: #16181b;
+  --lunac-surface-nav: #141518;
+  --lunac-surface: #1b1e22;
+  --lunac-surface-raised: #222429;
+  --lunac-surface-hover: #2a2d31;
+
+  /* Accent + status. */
+  --lunac-accent: #cfc8bb;
+  --lunac-accent-rgb: 207, 200, 187;
+  --lunac-text: #f2f1ee;
+  --lunac-text-dim: #c2c3c4;
+  --lunac-text-muted: #8b8e92;
+  --lunac-danger: #e06c6c;
+  --lunac-warning: #c6a86a;
+  --lunac-success: #6fcf97;
+  --lunac-info: #4fc1ff;
+  --lunac-terminal: #0b0b0c;
+  --lunac-scrim: rgba(0, 0, 0, 0.47);
+
+  /* 0.5px hairlines + 0.14 divider seam. */
+  --lunac-border-width: 0.5px;
+  --lunac-border: rgba(255, 255, 255, 0.12);
+  --lunac-divider: rgba(207, 200, 187, 0.14);
+
+  /* Geometry + motion. */
+  --lunac-radius: 8px;
+  --lunac-radius-sm: 6px;
+  --lunac-window-header-height: 40px;
+  --lunac-hover-reveal-height: 28px;
+  --lunac-hover-reveal-label-gap: 8px;
+  --lunac-hover-reveal-radius: 6px;
+  --lunac-ease-out: cubic-bezier(0.33, 1, 0.68, 1);
+  --lunac-motion-fast: 180ms;
+  --lunac-motion-base: 280ms;
+
+  --lunac-font-ui: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--lunac-background);
+  color: var(--lunac-text);
+  font-family: var(--lunac-font-ui);
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+}
+
+/* Shared scrollbar (same numbers as the Flutter theme). */
+::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(242, 241, 238, 0.18);
+  border: none;
+  border-radius: 2px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(242, 241, 238, 0.32);
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+  border: none;
+}
+
+/* ------------------------------------------------------------------ */
+/* HoverRevealButton                                                   */
+/* ------------------------------------------------------------------ */
+
+.lunac-hover-reveal {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: var(--lunac-hover-reveal-height);
+  width: var(--lunac-hover-reveal-height);
+  padding: 0;
+  border: 0;
+  border-radius: var(--lunac-hover-reveal-radius);
+  background: transparent;
+  color: var(--lunac-text-dim);
+  cursor: pointer;
+  overflow: hidden;
+  transition: width var(--lunac-motion-fast) var(--lunac-ease-out),
+    color var(--lunac-motion-fast) var(--lunac-ease-out),
+    background-color var(--lunac-motion-fast) var(--lunac-ease-out);
+  -webkit-app-region: no-drag;
+}
+
+.lunac-hover-reveal[data-expanded="true"] {
+  width: calc(
+    var(--lunac-hover-reveal-height) + var(--lunac-hover-reveal-label-gap) * 2 +
+      var(--lunac-hover-reveal-label-width, 0px)
+  );
+}
+
+.lunac-hover-reveal[data-active="true"] {
+  background: rgba(var(--lunac-accent-rgb), 0.16);
+}
+
+.lunac-hover-reveal:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.lunac-hover-reveal:focus-visible {
+  outline: 1px solid rgba(var(--lunac-accent-rgb), 0.65);
+  outline-offset: 1px;
+}
+
+.lunac-hover-reveal__icon {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--lunac-hover-reveal-height);
+  height: 100%;
+  flex: none;
+  transform: scale(1);
+  transition: transform var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-hover-reveal[data-expanded="true"] .lunac-hover-reveal__icon {
+  transform: scale(1.06);
+}
+
+.lunac-hover-reveal__label {
+  position: relative;
+  z-index: 1;
+  flex: none;
+  padding-right: var(--lunac-hover-reveal-label-gap);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.1;
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-hover-reveal[data-expanded="true"] .lunac-hover-reveal__label {
+  opacity: 1;
+}
+
+.lunac-hover-reveal__measure {
+  position: absolute;
+  left: -10000px;
+  top: 0;
+  visibility: hidden;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.1;
+  pointer-events: none;
+}
+
+/* Two half-frame traces start at the left midpoint and sweep right. */
+.lunac-hover-reveal__trace {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 50%;
+  opacity: 0;
+  pointer-events: none;
+  border: 1.1px solid rgba(var(--lunac-accent-rgb), 0.55);
+  clip-path: inset(0 100% 0 0);
+  transition: clip-path var(--lunac-motion-fast) var(--lunac-ease-out),
+    opacity var(--lunac-motion-fast) var(--lunac-ease-out),
+    border-color var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-hover-reveal__trace--top {
+  top: 0;
+  border-bottom: 0;
+  border-radius: var(--lunac-hover-reveal-radius)
+    var(--lunac-hover-reveal-radius) 0 0;
+}
+
+.lunac-hover-reveal__trace--bottom {
+  bottom: 0;
+  border-top: 0;
+  border-radius: 0 0 var(--lunac-hover-reveal-radius)
+    var(--lunac-hover-reveal-radius);
+}
+
+.lunac-hover-reveal[data-expanded="true"] .lunac-hover-reveal__trace,
+.lunac-hover-reveal[data-active="true"] .lunac-hover-reveal__trace {
+  opacity: 1;
+  clip-path: inset(0 0 0 0);
+}
+
+.lunac-hover-reveal[data-active="true"] .lunac-hover-reveal__trace {
+  border-color: rgba(var(--lunac-accent-rgb), 0.65);
+}
+
+/* ------------------------------------------------------------------ */
+/* WindowHeader                                                        */
+/* ------------------------------------------------------------------ */
+
+.lunac-window-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--lunac-window-header-height);
+  min-height: var(--lunac-window-header-height);
+  padding: 0 8px 0 12px;
+  background: var(--lunac-surface-nav);
+  border-bottom: var(--lunac-border-width) solid var(--lunac-border);
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+.lunac-window-header__title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--lunac-text-dim);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.lunac-window-header__controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 100%;
+  -webkit-app-region: no-drag;
+}
+
+/* ------------------------------------------------------------------ */
+/* Toast                                                               */
+/* ------------------------------------------------------------------ */
+
+.lunac-toast-viewport {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 40;
+  pointer-events: none;
+}
+
+.lunac-toast {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  max-width: 360px;
+  padding: 8px 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-left-width: 2px;
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+  pointer-events: auto;
+}
+
+.lunac-toast[data-severity="info"] {
+  border-left-color: var(--lunac-info);
+}
+
+.lunac-toast[data-severity="success"] {
+  border-left-color: var(--lunac-success);
+}
+
+.lunac-toast[data-severity="warning"] {
+  border-left-color: var(--lunac-warning);
+}
+
+.lunac-toast[data-severity="danger"] {
+  border-left-color: var(--lunac-danger);
+}
+
+.lunac-toast__message {
+  flex: 1;
+  min-width: 0;
+  color: var(--lunac-text);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.lunac-toast__dismiss {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  cursor: pointer;
+}
+
+.lunac-toast__dismiss:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-text);
+}
