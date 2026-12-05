@@ -46,7 +46,7 @@ mod log;
 mod mcp_bridge;
 pub mod mcp_config;
 mod media_lib;
-mod memo;
+pub mod memo;
 mod memory;
 // 安装目录布局（CMD-047A）：六个顶层桶的唯一真相源 + 一次性无损迁移。
 mod migration;
@@ -55,7 +55,7 @@ mod music;
 mod music_online;
 mod music_spotify;
 mod native_proxy;
-mod ocr;
+pub mod ocr;
 mod pet;
 mod pet_asr;
 mod pet_voice;

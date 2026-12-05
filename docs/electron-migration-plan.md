@@ -1,6 +1,6 @@
 # Lunac v3 Electron Migration Master Plan (Windows + Linux, Zero Rust Core Rewrite)
 
-> **Status**: ACTIVE (`EM-20` next)  
+> **Status**: ACTIVE (`EM-21` next)  
 > **Owner**: Autonomous Lunac Agent (sequential micro-work-order execution, 1 `EM-xx` per commit)  
 > **Reference Implementation**: `app-flutter/` (kept 100% intact and read-only as visual/behavioral spec until `EM-24` cutover)  
 > **Runtime Compatibility Guarantee**: 100% compatible with existing 5+1 runtime directory layout (`data / config / state / extensions / workspace / cache`), `config/ai.json`, `state/mind.db`, `state/chat.db`, and `core-agent` (`agent.exe`).
@@ -294,8 +294,9 @@ D:\cc\lunac-master\
   - **Requirements**: Port proxy rules/system-proxy safe toggle (preserving backup safety) and tuning controls/probes.
   - **Verify**: `npm run typecheck` + Vitest tests.
 
-- [ ] **`EM-20` — Dual-Track OCR, File Convert, Memo & Plugin Console**
+- [x] **`EM-20` — Dual-Track OCR, File Convert, Memo & Plugin Console** (verified)
   - **Scope**: `lunac-daemon/src/routes/tools_misc.rs`, `app-electron/src/renderer/windows/plugins/{OcrWindow.tsx,ConvertWindow.tsx,MemoWindow.tsx,PluginConsoleWindow.tsx}`.
+  - **Verified**: `cargo test --manifest-path lunac-daemon/Cargo.toml tools` (4/4); `npm run typecheck` (exit 0); `npx vitest run` (38 files / 247 tests passed) covering OCR track receipts/actions, convert tabs/targets/progress, memo draft/history/copy/delete/clear, and plugin console start/stop/stdio/HTTP/events.
   - **Requirements**: Dual-Track OCR (WinRT offline on Windows / cloud AI Vision on Windows & Linux), Convert, Memo, Plugin Console.
   - **Verify**: `npm run typecheck` + Vitest tests.
 

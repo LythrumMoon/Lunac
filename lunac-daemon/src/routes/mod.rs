@@ -13,6 +13,7 @@ pub mod proxy;
 pub mod sandbox;
 pub mod settings;
 pub mod terminal;
+pub mod tools_misc;
 pub mod tuning;
 
 use std::path::{Path, PathBuf};
@@ -117,6 +118,9 @@ pub fn dispatch(root: &Path, method: &str, target: &str, body: &[u8]) -> Respons
     }
     if let Some(rest) = path.strip_prefix("/api/tuning/") {
         return tuning::dispatch(root, method, rest, target, body);
+    }
+    if let Some(rest) = path.strip_prefix("/api/tools/") {
+        return tools_misc::dispatch(root, method, rest, target, body);
     }
     let query = query_param(target, "q").unwrap_or_default();
     match (method, path) {
