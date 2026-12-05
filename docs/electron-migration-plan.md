@@ -1,6 +1,6 @@
 # Lunac v3 Electron Migration Master Plan (Windows + Linux, Zero Rust Core Rewrite)
 
-> **Status**: ACTIVE (`EM-15` next)  
+> **Status**: ACTIVE (`EM-16` next)  
 > **Owner**: Autonomous Lunac Agent (sequential micro-work-order execution, 1 `EM-xx` per commit)  
 > **Reference Implementation**: `app-flutter/` (kept 100% intact and read-only as visual/behavioral spec until `EM-24` cutover)  
 > **Runtime Compatibility Guarantee**: 100% compatible with existing 5+1 runtime directory layout (`data / config / state / extensions / workspace / cache`), `config/ai.json`, `state/mind.db`, `state/chat.db`, and `core-agent` (`agent.exe`).
@@ -248,8 +248,9 @@ D:\cc\lunac-master\
 
 ### Phase 4 — Launcher Search Bar, Global Settings & AI Settings
 
-- [ ] **`EM-15` — Transparent Launcher Search Bar & Auto-Hide File Paste Drawer**
+- [x] **`EM-15` — Transparent Launcher Search Bar & Auto-Hide File Paste Drawer** (verified)
   - **Scope**: `app-electron/src/renderer/windows/launcher/{LauncherWindow.tsx,ResultList.tsx,PasteDrawer.tsx}`.
+  - **Verified**: `npm run typecheck` (exit 0); `npx vitest run` (30 files / 201 tests passed) covering Up/Down/Page/Home/End/Enter/Esc navigation, MRU ordering, inline calculator, paste/drop attachments and the drawer auto-hiding while Global Settings is open.
   - **Requirements**:
     - Transparent frameless launcher (`Alt+Space` toggle, instant app/file/clipboard/calculator/plugin search, keyboard navigation, MRU ordering).
     - File paste/attachment drawer auto-hides whenever entering Global Settings (eliminating the Flutter regression permanently).
