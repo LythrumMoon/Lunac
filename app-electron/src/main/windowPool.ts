@@ -1,6 +1,13 @@
 import type { BrowserWindowConstructorOptions } from "electron";
 
-export type WindowKind = "launcher" | "chat" | "settings" | "pet" | `plugin:${string}`;
+export type WindowKind =
+  | "launcher"
+  | "chat"
+  | "settings"
+  | "pet"
+  | "preview"
+  | "music"
+  | `plugin:${string}`;
 
 export interface WindowLike {
   show(): void;
@@ -12,6 +19,7 @@ export interface WindowLike {
   on(event: "close", listener: (event: { preventDefault(): void }) => void): void;
   webContents: {
     send(channel: string, payload: unknown): void;
+    executeJavaScript?(code: string): Promise<unknown>;
   };
 }
 
@@ -30,6 +38,8 @@ export function windowOptions(
     chat: { width: 1498, height: 864 },
     settings: { width: 980, height: 720 },
     pet: { width: 360, height: 520 },
+    preview: { width: 1180, height: 780 },
+    music: { width: 980, height: 680 },
   } as const;
   const dimensions = size[kind as keyof typeof size] ?? { width: 960, height: 720 };
   return {

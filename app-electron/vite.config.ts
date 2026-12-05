@@ -4,12 +4,13 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   root: __dirname,
+  base: "./",
   plugins: [react()],
   build: {
     outDir: resolve(__dirname, "dist/renderer"),
     emptyOutDir: true,
     rollupOptions: {
-      input: resolve(__dirname, "src/renderer/index.html"),
+      input: resolve(__dirname, "index.html"),
     },
   },
   test: {

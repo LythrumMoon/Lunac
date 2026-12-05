@@ -21,6 +21,18 @@ contextBridge.exposeInMainWorld("lunac", {
     ipcRenderer.on("window:visibility", listener);
     return () => ipcRenderer.removeListener("window:visibility", listener);
   },
+  openWindow: (kind: string): Promise<boolean> => ipcRenderer.invoke("lunac:window", "open", kind),
+  closeWindow: (kind: string): Promise<boolean> => ipcRenderer.invoke("lunac:window", "close", kind),
+  toggleWindow: (kind: string): Promise<boolean> => ipcRenderer.invoke("lunac:window", "toggle", kind),
+  onBenchmarkStream: (callback: (delta: string) => void): (() => void) => {
+    const listener = (_event: IpcRendererEvent, payload: { delta?: string }) => {
+      if (typeof payload?.delta === "string") {
+        callback(payload.delta);
+      }
+    };
+    ipcRenderer.on("benchmark:stream", listener);
+    return () => ipcRenderer.removeListener("benchmark:stream", listener);
+  },
   platform: process.platform,
   windowKind,
 });

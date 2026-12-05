@@ -16,10 +16,89 @@ import { daemonEnv, resolveDaemon } from "./paths";
 import { WindowPool, windowOptions, type WindowKind, type WindowLike } from "./windowPool";
 
 const isSmoke = process.argv.includes("--smoke");
+const isWindowBenchmark = process.argv.includes("--benchmark-windows");
+const isStreamBenchmark = process.argv.includes("--benchmark-stream");
+const isIdleBenchmark = process.argv.includes("--benchmark-idle");
 let daemon: DaemonProcess | null = null;
 let pool: WindowPool | null = null;
 let tray: Tray | null = null;
 let quitting = false;
+
+const WINDOW_KINDS = new Set(["launcher", "chat", "settings", "pet", "preview", "music"]);
+
+function isWindowKind(value: string): value is WindowKind {
+  return WINDOW_KINDS.has(value) || value.startsWith("plugin:");
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Benchmark markers go to a file so a GUI-subsystem Electron still reports. */
+function benchmarkLog(line: string): void {
+  console.log(line);
+  const target = process.env.LUNAC_BENCHMARK_OUT;
+  if (target) {
+    try {
+      fs.appendFileSync(target, `${line}\n`, "utf8");
+    } catch {
+      // A missing marker file must not crash the benchmark run.
+    }
+  }
+}
+
+async function runWindowBenchmark(active: WindowPool): Promise<void> {
+  active.hide("launcher");
+  const kinds: WindowKind[] = ["chat", "preview", "music", "pet"];
+  for (let round = 0; round < 20; round += 1) {
+    for (const kind of kinds) {
+      const window = active.open(kind);
+      await delay(250);
+      window.destroy();
+      await delay(50);
+    }
+  }
+  await delay(500);
+  benchmarkLog("BENCHMARK_WINDOWS_OK rounds=20 kinds=4");
+  app.quit();
+}
+
+async function runStreamBenchmark(active: WindowPool): Promise<void> {
+  active.hide("launcher");
+  active.open("chat");
+  await delay(3000);
+  const chat = active.get("chat");
+  const before = await chat?.webContents.executeJavaScript?.(
+    "document.body.innerText.length",
+  );
+  const diag = await chat?.webContents.executeJavaScript?.(
+    "JSON.stringify({title:document.title,kind:window.lunac?.windowKind??null,root:document.getElementById('root')?.innerHTML.length??-1,html:document.documentElement.outerHTML.slice(0,220)})",
+  );
+  benchmarkLog(`BENCHMARK_STREAM_DIAG ${String(diag ?? "unknown")}`);
+  benchmarkLog(`BENCHMARK_STREAM_DOM_BEFORE ${String(before ?? "unknown")}`);
+  benchmarkLog("BENCHMARK_STREAM_START");
+  const chunk = "流式输出基准测试 token stream 0123456789\n";
+  for (let i = 0; i < 600; i += 1) {
+    chat?.webContents.send("benchmark:stream", { delta: chunk });
+    await delay(35);
+  }
+  const after = await chat?.webContents.executeJavaScript?.(
+    "document.body.innerText.length",
+  );
+  benchmarkLog(`BENCHMARK_STREAM_DOM_AFTER ${String(after ?? "unknown")}`);
+  benchmarkLog("BENCHMARK_STREAM_END");
+  await delay(1000);
+  app.quit();
+}
+
+async function runIdleBenchmark(active: WindowPool): Promise<void> {
+  active.hide("launcher");
+  await delay(2000);
+  benchmarkLog("BENCHMARK_IDLE_START");
+  await delay(30000);
+  benchmarkLog("BENCHMARK_IDLE_END");
+  app.quit();
+}
 
 function resolveRoot(): string {
   const configured = process.env.LUNAC_ROOT_DIR ?? process.env.LUNAC_DATA_DIR;
@@ -122,6 +201,24 @@ async function bootstrap(): Promise<void> {
 
   ipcMain.handle("lunac:daemon", (): DaemonHandshake | null => daemon?.handshake ?? null);
   pool = createPool();
+  ipcMain.handle(
+    "lunac:window",
+    (_event, action: string, kind: string): boolean => {
+      if (!pool || !isWindowKind(kind)) {
+        return false;
+      }
+      if (action === "open") {
+        pool.open(kind);
+      } else if (action === "close") {
+        pool.hide(kind);
+      } else if (action === "toggle") {
+        pool.toggle(kind);
+      } else {
+        return false;
+      }
+      return true;
+    },
+  );
   tray = createTray();
 
   const combo = readHotkey(root);
@@ -129,9 +226,21 @@ async function bootstrap(): Promise<void> {
     console.warn(`global hotkey registration failed: ${combo}`);
   }
   pool.open("launcher");
+
+  if (isWindowBenchmark) {
+    void runWindowBenchmark(pool);
+  } else if (isStreamBenchmark) {
+    void runStreamBenchmark(pool);
+  } else if (isIdleBenchmark) {
+    void runIdleBenchmark(pool);
+  }
 }
 
-app.disableHardwareAcceleration();
+// Hardware acceleration stays on by default: EM-23 measures real GPU use. A
+// `--software-render` escape hatch remains for machines without a GPU.
+if (process.argv.includes("--software-render")) {
+  app.disableHardwareAcceleration();
+}
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();

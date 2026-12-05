@@ -5181,3 +5181,16 @@ button {
   font-size: 11px;
   cursor: pointer;
 }
+
+.lunac-shell {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--lunac-background);
+  color: var(--lunac-text);
+}
+
+.lunac-shell[data-window-kind="launcher"],
+.lunac-shell[data-window-kind="pet"] {
+  background: transparent;
+}

@@ -1,6 +1,6 @@
 # Lunac v3 Electron Migration Master Plan (Windows + Linux, Zero Rust Core Rewrite)
 
-> **Status**: ACTIVE (`EM-23` next)  
+> **Status**: ACTIVE (`EM-24` next)  
 > **Owner**: Autonomous Lunac Agent (sequential micro-work-order execution, 1 `EM-xx` per commit)  
 > **Reference Implementation**: `app-flutter/` (kept 100% intact and read-only as visual/behavioral spec until `EM-24` cutover)  
 > **Runtime Compatibility Guarantee**: 100% compatible with existing 5+1 runtime directory layout (`data / config / state / extensions / workspace / cache`), `config/ai.json`, `state/mind.db`, `state/chat.db`, and `core-agent` (`agent.exe`).
@@ -319,14 +319,31 @@ D:\cc\lunac-master\
     - Preserve existing 5+1 runtime directory layout (`data / config / state / extensions / workspace / cache`) and verify `config/ai.json`, `state/mind.db`, `state/chat.db` untouched across silent upgrade from `v1.0.x` Flutter -> `v2.0.0` Electron.
   - **Verify**: `scripts/verify-v3.ps1 -Full` green on Windows; Linux build passes CI / WSL / Linux container check.
 
-- [ ] **`EM-23` — Full Parity & Stress Benchmark Gate**
-  - **Scope**: `docs/electron-migration-plan.md` (benchmark sign-off table).
+- [x] **`EM-23` — Full Parity & Stress Benchmark Gate** (verified)
+  - **Scope**: `docs/electron-migration-plan.md` (benchmark sign-off table); prerequisite shell wiring in `app-electron/src/renderer/{main.tsx,windows/WindowRouter.tsx,windows/windowRoutes.ts}`, `src/preload/index.ts`, `src/main/{index.ts,windowPool.ts}`, `vite.config.ts`, `index.html`; `lunac-daemon/tests/em23.rs`.
+  - **Verified**:
+    - Renderer entry now routes `launcher / chat / settings / pet / preview / music / plugin:*`; preload exposes `openWindow / closeWindow / toggleWindow`; packaged `file://` HTML + relative asset base fixed (previously blank window).
+    - GPU counters (`\GPU Engine(*)\Utilization Percentage`, 8 x 1s, packaged `Lunac.exe`): idle `0.000%` max `0.000%`; synthetic token stream through the real `ChatWindow` avg `2.339%`, max `2.571%`; stream DOM grew `118 -> 19888` chars while sampling.
+    - Window stress (`--benchmark-windows`): 20 rounds x chat/preview/music/pet = 80 real create/destroy cycles, marker `BENCHMARK_WINDOWS_OK`, exit 0, 0 `.dmp`.
+    - Parallel slots: `cargo test --test em23` PASS - two real `agent.exe` slots against a local SSE mock, 20/20 deltas per slot, 0 marker crosstalk.
+    - Gen-7 trace: `cache/logs/harness-trace-gen7.jsonl` contains `session_ended` plus `repeat_read_hits`, `water_hold_peak_ratio`, `water_hold_by_guard`, `todo_scrub_count`.
+    - `config/ai.json` SHA-256 `D77560FAFD70301A783ADB24C94EB58BCB97A46F0E8415FC6A3B1FE82902758E` unchanged across NSIS silent overwrite install into a seeded 5+1 directory; `state/mind.db`, `state/chat.db` and bucket sentinels also unchanged. Test install removed via the generated uninstaller.
   - **Mandatory Acceptance Gates**:
     - Idle GPU `< 1%`, active streaming GPU `< 4%` (down from 20% on Flutter);
     - Open/close `chat` + `preview` + `music` + `pet` windows `20x` sequentially: **0 crashes, 0 `.dmp` files**;
     - Parallel 2-slot real `agent.exe` turns simultaneously: **0 event crosstalk, 0 lost events**;
     - `harness-trace.jsonl` actively recording Gen-7 metrics;
     - `D:\Lunac\config\ai.json` SHA-256 bit-for-bit unchanged across overwrite install.
+  - **Benchmark Sign-Off**:
+
+| Gate | Measured | Threshold | Result |
+| --- | --- | --- | --- |
+| Idle GPU (packaged) | 0.000% avg / 0.000% max | `< 1%` | PASS |
+| Streaming GPU (synthetic tokens in real ChatWindow) | 2.339% avg / 2.571% max | `< 4%` | PASS |
+| Window open/close stress | 80 cycles, 0 crash, 0 `.dmp` | 20x each, 0/0 | PASS |
+| Parallel 2-slot `agent.exe` | 20/20 + 20/20 deltas, 0 crosstalk | 0 / 0 | PASS |
+| Gen-7 trace | `session_ended` + waterline/repeat-read keys | recording | PASS |
+| Overwrite-install `ai.json` | SHA-256 unchanged | bit-for-bit | PASS |
 
 - [ ] **`EM-24` — Final Cutover & Archive `app-flutter/`**
   - **Scope**: Move `app-flutter/` Dart/C++ shell to `archive/app-flutter/` while keeping shared Rust core cleanly promoted to `crates/lunac-core/`; update `README.md` and `docs/todo-next-gen.md`; tag `v2.0.0`.

@@ -7,6 +7,10 @@ declare global {
       onWindowVisibility(
         callback: (payload: { kind: string; visible: boolean }) => void,
       ): () => void;
+      openWindow(kind: string): Promise<boolean>;
+      closeWindow(kind: string): Promise<boolean>;
+      toggleWindow(kind: string): Promise<boolean>;
+      onBenchmarkStream(callback: (delta: string) => void): () => void;
       platform: string;
       windowKind: string;
     };
