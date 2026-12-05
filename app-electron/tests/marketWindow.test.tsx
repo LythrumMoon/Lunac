@@ -1,0 +1,260 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import {
+  MarketWindow,
+  formatByteSize,
+  mergeMarketRows,
+  percentText,
+  progressTitle,
+  validateRegistry,
+  type MarketProgress,
+  type ResourceSource,
+} from "../src/renderer/windows/plugins/MarketWindow";
+
+afterEach(cleanup);
+
+const inactive: MarketProgress = {
+  active: false,
+  kind: "",
+  id: "",
+  phase: "",
+  downloaded: 0,
+  total: 0,
+  paused: false,
+};
+
+describe("market helpers", () => {
+  it("merges builtin, installed and index rows like the Flutter pane", () => {
+    const rows = mergeMarketRows(
+      [
+        { id: "tool", version: "2.0", url: "https://e/tool.zip", sha256: "abc" },
+        { id: "new", name: "New", version: "1.0", url: "https://e/new.zip" },
+      ],
+      [
+        { id: "memo", name: "Should lose to builtin" },
+        { id: "tool", name: "Tool", version: "1.0", valid: true },
+        { id: "broken", name: "Broken", valid: false, error: "bad manifest" },
+      ],
+      [{ id: "memo", name: "Memo", description: "builtin note" }],
+    );
+    expect(rows.map((row) => row.id)).toEqual(["memo", "tool", "broken", "new"]);
+    expect(rows[0].builtin).toBe(true);
+    expect(rows[1].update).toBe(true);
+    expect(rows[1].url).toBe("https://e/tool.zip");
+    expect(rows[1].sha256).toBe("abc");
+    expect(rows[2].installed).toBe(true);
+    expect(rows[2].valid).toBe(false);
+    expect(rows[2].error).toBe("bad manifest");
+    expect(rows[3].installed).toBe(false);
+  });
+
+  it("formats bytes, percentages and progress titles", () => {
+    expect(formatByteSize(0)).toBe("0 B");
+    expect(formatByteSize(512)).toBe("512 B");
+    expect(formatByteSize(1536)).toBe("1.5 KB");
+    expect(formatByteSize(2 * 1024 * 1024)).toBe("2.0 MB");
+    expect(percentText(1000, 250)).toBe("25%");
+    expect(percentText(0, 10)).toBe("");
+    expect(progressTitle({ ...inactive, phase: "extract" })).toBe("解压");
+    expect(progressTitle({ ...inactive, kind: "deps", index: 2, count: 3 })).toBe("依赖 2/3");
+    expect(progressTitle({ ...inactive, kind: "deps" })).toBe("依赖");
+    expect(progressTitle(inactive)).toBe("插件包");
+  });
+
+  it("validates registry entries before saving", () => {
+    expect(validateRegistry("", [])).toBeNull();
+    expect(validateRegistry("https://example.com/index.json", ["https://m.example.com/"])).toBeNull();
+    expect(validateRegistry("http://example.com/index.json", [])).toContain("https");
+    expect(validateRegistry("https://example.com/index.txt", [])).toContain(".json");
+    expect(validateRegistry("", ["https://m.example.com"])).toContain("镜像前缀");
+  });
+});
+
+describe("MarketWindow", () => {
+  it("renders merged rows, filters and row actions", () => {
+    const onInstall = vi.fn();
+    const onUninstall = vi.fn();
+    const onOpen = vi.fn();
+    const onRuntime = vi.fn();
+    render(
+      <MarketWindow
+        installedDir="D:/data/plugins"
+        builtinEntries={[{ id: "memo", name: "Memo", description: "builtin note" }]}
+        installedEntries={[
+          {
+            id: "tool",
+            name: "Tool",
+            version: "1.0",
+            valid: true,
+            hasSidecar: true,
+          },
+        ]}
+        indexEntries={[
+          { id: "tool", name: "Tool", version: "2.0", url: "https://e/tool.zip" },
+          { id: "new", name: "New Plugin", description: "fresh", url: "https://e/new.zip" },
+        ]}
+        onInstall={onInstall}
+        onUninstall={onUninstall}
+        onOpen={onOpen}
+        onRuntime={onRuntime}
+      />,
+    );
+    expect(screen.getByText("D:/data/plugins")).toBeTruthy();
+    expect(screen.getByText("装谁 = 信任谁。")).toBeTruthy();
+    expect(screen.getByText(/builtin note｜内置/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "可安装" }));
+    expect(screen.queryByText("Tool")).toBeNull();
+    const freshRow = screen.getByText("New Plugin").closest("li")!;
+    fireEvent.click(within(freshRow).getByRole("button", { name: "下载" }));
+    expect(onInstall).toHaveBeenCalledTimes(1);
+    expect(onInstall.mock.calls[0][0].id).toBe("new");
+
+    fireEvent.click(screen.getByRole("button", { name: "已安装" }));
+    const toolRow = screen.getByText("Tool").closest("li")!;
+    fireEvent.click(within(toolRow).getByRole("button", { name: "更新" }));
+    expect(onInstall.mock.calls[1][0].id).toBe("tool");
+    fireEvent.click(within(toolRow).getByRole("button", { name: "运行时" }));
+    expect(onRuntime).toHaveBeenCalledWith("tool");
+    fireEvent.click(within(toolRow).getByRole("button", { name: "卸载" }));
+    expect(onUninstall).toHaveBeenCalledWith("tool");
+
+    const memoRow = screen.getByText("Memo").closest("li")!;
+    fireEvent.click(within(memoRow).getByRole("button", { name: "打开" }));
+    expect(onOpen).toHaveBeenCalledWith("memo");
+  });
+
+  it("shows live progress, pause/cancel and resumable downloads", () => {
+    const onPause = vi.fn();
+    const onCancel = vi.fn();
+    const onInstall = vi.fn();
+    const { rerender } = render(
+      <MarketWindow
+        indexEntries={[{ id: "demo", name: "Demo", url: "https://e/demo.zip" }]}
+        progress={{
+          active: true,
+          kind: "deps",
+          id: "demo",
+          phase: "download",
+          downloaded: 1024 * 1024,
+          total: 2 * 1024 * 1024,
+          paused: false,
+          index: 2,
+          count: 3,
+        }}
+        onPause={onPause}
+        onCancel={onCancel}
+      />,
+    );
+    expect(screen.getByText(/依赖 2\/3 · demo · 50% · 1\.0 MB \/ 2\.0 MB/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "暂停" }));
+    expect(onPause).toHaveBeenCalledWith(true);
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <MarketWindow
+        indexEntries={[{ id: "demo", name: "Demo", url: "https://e/demo.zip" }]}
+        progress={{
+          active: true,
+          kind: "package",
+          id: "demo",
+          phase: "download",
+          downloaded: 512,
+          total: 0,
+          paused: true,
+        }}
+        onPause={onPause}
+      />,
+    );
+    expect(screen.getByText(/已暂停/)).toBeTruthy();
+
+    rerender(
+      <MarketWindow
+        indexEntries={[{ id: "demo", name: "Demo", url: "https://e/demo.zip" }]}
+        progress={inactive}
+        pending={[{ id: "demo", url: "https://e/demo.zip", downloaded: 500, total: 1000 }]}
+        onInstall={onInstall}
+      />,
+    );
+    expect(screen.getByText(/有未完成的下载：demo/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "继续下载 (50%)" }));
+    expect(onInstall).toHaveBeenCalled();
+    expect(onInstall.mock.calls[0][0].id).toBe("demo");
+  });
+
+  it("edits mirror / index registry and rescans", () => {
+    const onSaveRegistry = vi.fn();
+    const onRescan = vi.fn();
+    render(<MarketWindow onSaveRegistry={onSaveRegistry} onRescan={onRescan} />);
+    fireEvent.change(screen.getByLabelText("索引地址"), {
+      target: { value: "http://example.com/index.json" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存市场源" }));
+    expect(onSaveRegistry).not.toHaveBeenCalled();
+    expect(screen.getByText(/索引地址必须是 https/)).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("索引地址"), {
+      target: { value: "https://example.com/index.json" },
+    });
+    fireEvent.change(screen.getByLabelText("镜像前缀"), {
+      target: { value: "https://m.example.com/\nhttps://n.example.com/" },
+    });
+    fireEvent.click(screen.getByLabelText("jsDelivr 自动回退"));
+    fireEvent.click(screen.getByRole("button", { name: "保存市场源" }));
+    expect(onSaveRegistry).toHaveBeenCalledWith({
+      indexUrl: "https://example.com/index.json",
+      mirrorPrefixes: ["https://m.example.com/", "https://n.example.com/"],
+      builtinPrefixes: true,
+      jsdelivrFallback: false,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "重新扫描" }));
+    expect(onRescan).toHaveBeenCalledTimes(1);
+  });
+
+  it("lists and imports Resource Hub sources with validation", () => {
+    const onInstallSource = vi.fn();
+    const onDeleteSource = vi.fn();
+    const sources: ResourceSource[] = [
+      {
+        manifest: { id: "demo.source", name: "Demo Source", version: "1.0.0", engine: "builtin" },
+        installedAt: 0,
+      },
+    ];
+    render(
+      <MarketWindow
+        initialTab="sources"
+        sources={sources}
+        onInstallSource={onInstallSource}
+        onDeleteSource={onDeleteSource}
+      />,
+    );
+    expect(screen.getByText("Demo Source")).toBeTruthy();
+    expect(screen.getByText(/v1\.0\.0 · builtin/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "删除来源 Demo Source" }));
+    expect(onDeleteSource).toHaveBeenCalledWith("demo.source");
+
+    fireEvent.change(screen.getByLabelText("来源 JSON"), { target: { value: "{oops" } });
+    fireEvent.click(screen.getByRole("button", { name: "导入来源" }));
+    expect(screen.getByRole("alert").textContent).toContain("解析失败");
+
+    fireEvent.change(screen.getByLabelText("来源 JSON"), {
+      target: { value: '{"manifest":{"id":"x","name":"X","version":"1","engine":"builtin"}}' },
+    });
+    fireEvent.click(screen.getByLabelText("覆盖同名来源"));
+    fireEvent.click(screen.getByRole("button", { name: "导入来源" }));
+    expect(onInstallSource).toHaveBeenCalledWith(
+      { manifest: { id: "x", name: "X", version: "1", engine: "builtin" } },
+      true,
+    );
+
+    fireEvent.change(screen.getByLabelText("来源 JSON"), {
+      target: { value: '{"manifest":{"name":"No Id"}}' },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "导入来源" }));
+    expect(screen.getByRole("alert").textContent).toContain("manifest.id");
+  });
+});

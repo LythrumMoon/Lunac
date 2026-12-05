@@ -408,6 +408,15 @@ pub fn handle_connection(mut stream: TcpStream, token: &str, root: &Path) -> io:
         return routes::terminal::serve_ws(stream, id, &request.headers, root);
     }
 
+    if path == "/ws/market" {
+        if !ws::is_upgrade(&request.headers) {
+            write_response(&mut stream, "400 Bad Request", r#"{"error":"websocket_upgrade_required"}"#)?;
+            stream.shutdown(Shutdown::Both).ok();
+            return Ok(());
+        }
+        return routes::market::serve_ws(stream, &request.headers);
+    }
+
     if path.starts_with("/api/") {
         let response = routes::dispatch(root, &request.method, &request.target, &request.body);
         write_response(&mut stream, response.status, &response.body)?;

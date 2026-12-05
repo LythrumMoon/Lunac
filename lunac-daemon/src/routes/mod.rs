@@ -6,6 +6,7 @@
 
 pub mod agent;
 pub mod core;
+pub mod market;
 pub mod mind;
 pub mod music;
 pub mod pet;
@@ -121,6 +122,9 @@ pub fn dispatch(root: &Path, method: &str, target: &str, body: &[u8]) -> Respons
     }
     if let Some(rest) = path.strip_prefix("/api/tools/") {
         return tools_misc::dispatch(root, method, rest, target, body);
+    }
+    if let Some(rest) = path.strip_prefix("/api/market/") {
+        return market::dispatch(root, method, rest, target, body);
     }
     let query = query_param(target, "q").unwrap_or_default();
     match (method, path) {

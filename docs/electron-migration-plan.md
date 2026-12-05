@@ -1,6 +1,6 @@
 # Lunac v3 Electron Migration Master Plan (Windows + Linux, Zero Rust Core Rewrite)
 
-> **Status**: ACTIVE (`EM-21` next)  
+> **Status**: ACTIVE (`EM-22` next)  
 > **Owner**: Autonomous Lunac Agent (sequential micro-work-order execution, 1 `EM-xx` per commit)  
 > **Reference Implementation**: `app-flutter/` (kept 100% intact and read-only as visual/behavioral spec until `EM-24` cutover)  
 > **Runtime Compatibility Guarantee**: 100% compatible with existing 5+1 runtime directory layout (`data / config / state / extensions / workspace / cache`), `config/ai.json`, `state/mind.db`, `state/chat.db`, and `core-agent` (`agent.exe`).
@@ -300,8 +300,9 @@ D:\cc\lunac-master\
   - **Requirements**: Dual-Track OCR (WinRT offline on Windows / cloud AI Vision on Windows & Linux), Convert, Memo, Plugin Console.
   - **Verify**: `npm run typecheck` + Vitest tests.
 
-- [ ] **`EM-21` — Plugin Market & Resource Hub UI**
+- [x] **`EM-21` — Plugin Market & Resource Hub UI** (verified)
   - **Scope**: `lunac-daemon/src/routes/market.rs`, `app-electron/src/renderer/windows/plugins/MarketWindow.tsx`.
+  - **Verified**: `cargo test --manifest-path lunac-daemon/Cargo.toml market` (6/6); `npm run typecheck` (exit 0); `npx vitest run` (39 files / 254 tests passed) covering merged builtin/installed/index rows, mirror/index registry validation, install progress over WS with pause/cancel, resume-able pending downloads, atomic install/rollback and zip trailing-slash dir entries, plus Resource Hub import/delete.
   - **Requirements**: Mirror racing, atomic install/rollback progress over WS, zip trailing-slash safe extraction (`cf2e212` parity).
   - **Verify**: `npm run typecheck` + Vitest tests.
 

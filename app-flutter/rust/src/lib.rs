@@ -63,7 +63,7 @@ mod plan_archive;
 mod player;
 // 安装目录布局（CMD-047A）：六个顶层桶的唯一真相源，其余模块一律从 `paths::*` 取路径。
 pub mod paths;
-mod plugin_market;
+pub mod plugin_market;
 // 插件存储（v1 `plugin_kv` 的 v2 等价物，docs/todo.md §M5z-补69）：
 // `<exe 根>/ModuleData/plugins/<id>/kv.json`，配额 + 原子写。
 mod plugin_kv;
@@ -73,7 +73,7 @@ mod plugin_runtime;
 mod plugin_toolchain;
 mod proxy;
 pub mod recency;
-mod resource_hub;
+pub mod resource_hub;
 // 后台 ComputerUse 会话的宿主侧视图（CMD-041，2026-12-30）：只**读**
 // `<temp>/lunac-cu/<id>/` 下的 latest.json / latest.jpg，并**写** control.json 与
 // control_queue.jsonl。写那些文件的是 agent 进程，本模块不持有任何 CDP 连接。

@@ -9,6 +9,7 @@ description = "Loopback HTTP/WS daemon for the Electron migration; wraps the exi
 lunac_core = { path = "../app-flutter/rust" }
 lunac-indexer = { path = "../indexer" }
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
 url = "2"
 sha1 = "0.10"
 base64 = "0.22"
