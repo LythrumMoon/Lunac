@@ -341,7 +341,7 @@
 
 ---
 
-#### [ ] `CMD-130B` — Antigravity-Style Turn-Level Multi-File Drawer Card (`TurnChangedFilesDrawer`)
+#### [x] `CMD-130B` — Antigravity-Style Turn-Level Multi-File Drawer Card (`TurnChangedFilesDrawer`)
 - **Target Files**:
   - `app-flutter/lib/search/chat/chat_flow_widgets.dart`
   - `app-flutter/lib/search/chat_panel.dart` (around lines 6112–6145 & 6363–6392)

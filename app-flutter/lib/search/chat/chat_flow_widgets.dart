@@ -816,105 +816,316 @@ class _TurnProcessCollapseState extends State<_TurnProcessCollapse> {
   }
 }
 
-/// 对话流里的「文件已改动」内联卡片（用户 2026-12-02 口径）。
-///
-/// 成功写完一个文件就地铺一张小卡：图标 + 文件名 + 相对路径 + `+N −M`。
-/// 它**不是**任务抽屉的 children —— 抽屉折叠着也照样看得到；点一下打开左侧预览。
-class _InlineFileChangeCard extends StatelessWidget {
-  const _InlineFileChangeCard({
-    super.key,
+/// 一组改动文件里的一个文件（已按规范路径去重）。
+class TurnChangedFile {
+  const TurnChangedFile({
     required this.path,
     required this.relativePath,
     this.added,
     this.removed,
-    this.onOpen,
+    this.status = 'M',
   });
 
-  /// 完整路径（tooltip / 打开预览用）。
+  /// 完整路径（打开预览用）。
   final String path;
 
-  /// 工作区相对路径（工作区外退化成完整路径）。
+  /// 工作区相对路径（显示用；工作区外退化成完整路径）。
   final String relativePath;
 
   /// diff 统计；`null` = 拿不到快照（不编数字）。
   final int? added;
   final int? removed;
 
-  final VoidCallback? onOpen;
+  /// `M` 改动 / `A` 新增 / `D` 删除。
+  final String status;
+
+  String get name => fileBaseName(path);
+}
+
+/// 回合级的「本回合改了哪些文件」抽屉（用户 2026-12-05 口径）。
+///
+/// **为什么按回合收一张**：旧实现是每个工具回执就地铺一张内联卡 —— 同一个文件被
+/// 改两次就有两张卡（`harness.rs` 在流里出现两遍），`ValueKey` 也跟着撞。这里改成
+/// 整个回合只渲染一张，条目按规范路径合并。
+///
+/// 位置由调用方决定（现在紧跟该回合的 `执行过程 · N 项` 折叠条）。
+class TurnChangedFilesDrawer extends StatefulWidget {
+  const TurnChangedFilesDrawer({
+    super.key,
+    required this.turnIndex,
+    required this.files,
+    this.onReview,
+    this.onOpenPath,
+  });
+
+  /// 回合号（只用于生成稳定的测试 / 复用键）。
+  final int turnIndex;
+
+  /// 本回合改动过的文件（已去重；调用方负责顺序）。
+  final List<TurnChangedFile> files;
+
+  /// 右上角 `Review`：打开预览区里**第一个**改动文件的 diff 标签。
+  final VoidCallback? onReview;
+
+  /// 点某一行：打开那个文件的 diff。
+  final void Function(String path)? onOpenPath;
+
+  @override
+  State<TurnChangedFilesDrawer> createState() => _TurnChangedFilesDrawerState();
+}
+
+class _TurnChangedFilesDrawerState extends State<TurnChangedFilesDrawer> {
+  bool? _open;
+
+  /// 条目多时默认收起（长回合能一下刷出几十个文件，全铺开会把对话挤没）。
+  bool get _isOpen => _open ?? widget.files.length <= 5;
 
   @override
   Widget build(BuildContext context) {
-    final hasStat = added != null || removed != null;
+    final files = widget.files;
+    if (files.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    var added = 0;
+    var removed = 0;
+    var hasStat = false;
+    for (final file in files) {
+      if (file.added != null || file.removed != null) {
+        hasStat = true;
+        added += file.added ?? 0;
+        removed += file.removed ?? 0;
+      }
+    }
     return Padding(
-      padding: const EdgeInsets.only(left: 2, right: 8, top: 2, bottom: 2),
-      child: Tooltip(
-        message: path,
-        waitDuration: const Duration(milliseconds: 400),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(6),
-          onTap: onOpen,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-            decoration: BoxDecoration(
-              color: LunacColors.surfaceHover.withValues(alpha: 0.55),
-              border: Border.all(color: LunacColors.border),
-              borderRadius: BorderRadius.circular(6),
-            ),
-            child: Row(
-              children: [
-                Icon(
-                  Icons.description_outlined,
-                  size: 13,
-                  color: LunacColors.textMuted,
-                ),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        fileBaseName(path),
+      padding: const EdgeInsets.only(top: 3, bottom: 3),
+      child: Container(
+        decoration: BoxDecoration(
+          color: LunacColors.surfaceHover.withValues(alpha: 0.10),
+          border: Border.all(color: LunacColors.divider),
+          borderRadius: BorderRadius.circular(7),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            InkWell(
+              borderRadius: BorderRadius.circular(7),
+              onTap: () => setState(() => _open = !_isOpen),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(8, 5, 6, 5),
+                child: Row(
+                  children: [
+                    Icon(
+                      _isOpen ? Icons.expand_more : Icons.chevron_right,
+                      size: 14,
+                      color: LunacColors.textMuted,
+                    ),
+                    const SizedBox(width: 4),
+                    Icon(
+                      Icons.description_outlined,
+                      size: 13,
+                      color: LunacColors.textMuted,
+                    ),
+                    const SizedBox(width: 6),
+                    // Flexible：窄窗里宁可省略也不溢出（表头只有一行，不能撑破）。
+                    Flexible(
+                      child: Text(
+                        '${files.length} files changed',
+                        key: ValueKey(
+                          'turn-changed-files-count-${widget.turnIndex}',
+                        ),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                          color: LunacColors.text,
-                          fontSize: 11.5,
+                          color: LunacColors.textDim,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
                         ),
                       ),
+                    ),
+                    if (hasStat) ...[
+                      const SizedBox(width: 8),
                       Text(
-                        relativePath,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                        '+$added',
                         style: TextStyle(
-                          color: LunacColors.textMuted,
-                          fontSize: 10,
+                          color: LunacColors.success,
+                          fontSize: 11,
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        '-$removed',
+                        style: TextStyle(
+                          color: LunacColors.danger,
+                          fontSize: 11,
                         ),
                       ),
                     ],
+                    const Spacer(),
+                    // 不用 `TextButton`：它会被主题的 minimumSize 顶到几十像素宽，
+                    // 窄窗里直接把表头撑破（实测溢出 35px）。
+                    InkWell(
+                      key: ValueKey(
+                        'turn-changed-files-review-${widget.turnIndex}',
+                      ),
+                      borderRadius: BorderRadius.circular(4),
+                      onTap: widget.onReview,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 3,
+                        ),
+                        child: Text(
+                          'Review',
+                          style: TextStyle(
+                            color: LunacColors.textDim,
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            // 零渲染：收起时内部行根本不构建。
+            if (_isOpen)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(8, 0, 6, 5),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (final file in files) _row(file),
+                  ],
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _row(TurnChangedFile file) {
+    final hasStat = file.added != null || file.removed != null;
+    final statusColor = switch (file.status) {
+      'A' => LunacColors.success,
+      'D' => LunacColors.danger,
+      _ => LunacColors.textMuted,
+    };
+    final dir = _parentDir(file.relativePath);
+    return InkWell(
+      key: ValueKey('turn-changed-file-${widget.turnIndex}-${file.path}'),
+      borderRadius: BorderRadius.circular(4),
+      onTap: widget.onOpenPath == null
+          ? null
+          : () => widget.onOpenPath!(file.path),
+      child: Tooltip(
+        message: file.path,
+        waitDuration: const Duration(milliseconds: 400),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 2, horizontal: 2),
+          child: Row(
+            children: [
+              Container(
+                width: 14,
+                height: 14,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: statusColor.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(3),
+                ),
+                child: Text(
+                  file.status,
+                  style: TextStyle(
+                    color: statusColor,
+                    fontSize: 9,
+                    fontWeight: FontWeight.w700,
                   ),
                 ),
-                if (hasStat) ...[
-                  const SizedBox(width: 6),
-                  Text(
-                    '+${added ?? 0}',
+              ),
+              const SizedBox(width: 6),
+              Text(
+                file.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: LunacColors.text,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              if (dir.isNotEmpty) ...[
+                const SizedBox(width: 5),
+                Flexible(
+                  child: Text(
+                    dir,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      color: LunacColors.success,
-                      fontSize: 10.5,
+                      color: LunacColors.textMuted,
+                      fontSize: 10,
                     ),
                   ),
-                  const SizedBox(width: 4),
-                  Text(
-                    '−${removed ?? 0}',
-                    style: TextStyle(color: LunacColors.danger, fontSize: 10.5),
-                  ),
-                ],
+                ),
               ],
-            ),
+              const Spacer(),
+              if (hasStat) ...[
+                Text(
+                  '+${file.added ?? 0}',
+                  style: TextStyle(color: LunacColors.success, fontSize: 10),
+                ),
+                const SizedBox(width: 4),
+                Text(
+                  '-${file.removed ?? 0}',
+                  style: TextStyle(color: LunacColors.danger, fontSize: 10),
+                ),
+              ],
+            ],
           ),
         ),
       ),
     );
   }
+
+  /// 相对路径的目录部分（显示成弱化的灰色小字）。
+  static String _parentDir(String relativePath) {
+    final normalized = relativePath.replaceAll('/', r'\');
+    final cut = normalized.lastIndexOf(r'\');
+    return cut <= 0 ? '' : normalized.substring(0, cut);
+  }
+}
+
+/// 把一批改动文件按规范路径合并（同一文件只留一行，统计取最后一次）。
+///
+/// 输入顺序决定输出顺序（先出现的留下位置），`added` / `removed` 取**最新**一份 ——
+/// 同一回合里改了两次时，用户要看的是「这一回合最终改了多少」，不是第一跳的数字。
+List<TurnChangedFile> mergeTurnChangedFiles(
+  List<TurnChangedFile> files, {
+  String workspace = '',
+}) {
+  final index = <String, int>{};
+  final out = <TurnChangedFile>[];
+  for (final file in files) {
+    final key = canonicalFileKey(file.path, workspace);
+    if (key.isEmpty) {
+      continue;
+    }
+    final at = index[key];
+    if (at == null) {
+      index[key] = out.length;
+      out.add(file);
+      continue;
+    }
+    final previous = out[at];
+    out[at] = TurnChangedFile(
+      path: previous.path,
+      relativePath: previous.relativePath,
+      added: file.added ?? previous.added,
+      removed: file.removed ?? previous.removed,
+      status: file.status.isEmpty ? previous.status : file.status,
+    );
+  }
+  return out;
 }
 
 /// 入队一条 URL 预览标签；返回 null = 入队成功，否则是失败原因。

@@ -5805,6 +5805,36 @@ class _ChatPanelState extends State<ChatPanel> {
     var currentPhaseId = 0;
     var turnHadSection = false;
 
+    // CMD-130B：整个回合只渲染**一张**「本回合改了哪些文件」抽屉。
+    //
+    // 旧实现在每个工具回执处就地铺一张内联卡：同一个文件被改两次就是两张卡
+    // （`harness.rs` 在流里出现两遍），`ValueKey('inline-change-$path')` 也跟着撞。
+    // 现在先把它们攒起来，回合收口时按规范路径合并成一张。
+    var turnFiles = <TurnChangedFile>[];
+
+    /// 把本回合攒下的改动文件收成一张抽屉（放在回合最后的执行过程块之后）。
+    void flushTurnFiles() {
+      if (turnFiles.isEmpty) {
+        return;
+      }
+      final merged = mergeTurnChangedFiles(turnFiles, workspace: _agentWorkspace);
+      turnFiles = <TurnChangedFile>[];
+      if (merged.isEmpty) {
+        return;
+      }
+      final first = merged.first.path;
+      addBlock(
+        TurnChangedFilesDrawer(
+          key: ValueKey('turn-changed-files-$processTurn'),
+          turnIndex: processTurn,
+          files: merged,
+          onReview: () => _openChangePreview(first),
+          onOpenPath: _openChangePreview,
+        ),
+        'artifact',
+      );
+    }
+
     void absorbGroup() {
       if (group.isEmpty) {
         return;
@@ -6138,22 +6168,19 @@ class _ChatPanelState extends State<ChatPanel> {
               _cmdOutputChanges[entry.toolUseId!] ?? const <String>[];
           final changePaths = <String>[...paths, ...shellPaths];
           if (changePaths.isNotEmpty) {
-            // 卡片要跟在「包含这次写操作」的任务条之后：先收掉当前分节。
-            flushGroup();
-            absorbApprovals();
-            flushSection();
             for (final path in changePaths) {
               final diff = _changeStats[path];
-              addBlock(
-                _InlineFileChangeCard(
-                  key: ValueKey('inline-change-$path'),
+              // CMD-130B：先攒起来，回合收口时合成一张抽屉（不再逐条铺卡）。
+              turnFiles.add(
+                TurnChangedFile(
                   path: path,
                   relativePath: _relativePathFor(path),
                   added: diff != null && diff.ok ? diff.added : null,
                   removed: diff != null && diff.ok ? diff.removed : null,
-                  onOpen: () => _openChangePreview(path),
+                  status: diff != null && diff.ok
+                      ? (diff.existed ? 'M' : 'A')
+                      : 'M',
                 ),
-                'artifact',
               );
             }
           }
@@ -6228,6 +6255,7 @@ class _ChatPanelState extends State<ChatPanel> {
       }
       if (entry.kind == ChatEntryKind.user) {
         flushSection();
+        flushTurnFiles();
         emitTrimmedTurn();
         currentPhaseId = 0;
         turnIndex++;
@@ -6308,6 +6336,7 @@ class _ChatPanelState extends State<ChatPanel> {
       );
     }
     flushSection(keepLive: !finalEmitted);
+    flushTurnFiles();
     emitTrimmedTurn();
     return _buildTurnWindow(blocks, blockTurns, blockKinds, blockSteps);
   }
@@ -8952,20 +8981,18 @@ List<Widget> _failureLines(FailureHint hint) {
 // `_TaskDrawer` / `_HistorySearchBar` 是私有类，widget 测试没法直接引用；这两个
 // 转发函数只做构造，不改变任何行为（`@visibleForTesting` 已经足够约束用途）。
 
-/// 构造一张「文件已改动」内联卡片（CMD-065：对话流里就地展示写类工具结果）。
+/// 构造一张「本回合改了哪些文件」抽屉（CMD-130B：回合级合并后的那一张）。
 @visibleForTesting
-Widget debugInlineFileChangeCard({
-  required String path,
-  String? relativePath,
-  int? added,
-  int? removed,
-  VoidCallback? onOpen,
-}) => _InlineFileChangeCard(
-  path: path,
-  relativePath: relativePath ?? path,
-  added: added,
-  removed: removed,
-  onOpen: onOpen,
+Widget debugTurnChangedFilesDrawer({
+  int turnIndex = 0,
+  required List<TurnChangedFile> files,
+  VoidCallback? onReview,
+  void Function(String path)? onOpenPath,
+}) => TurnChangedFilesDrawer(
+  turnIndex: turnIndex,
+  files: files,
+  onReview: onReview,
+  onOpenPath: onOpenPath,
 );
 
 /// 成功写类工具涉及的文件（失败 / 未执行返回空）——内联卡片与改动记录的同一判据。

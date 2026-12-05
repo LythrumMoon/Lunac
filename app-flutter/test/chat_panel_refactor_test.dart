@@ -1657,7 +1657,7 @@ void main() {
     );
   });
 
-  testWidgets('成功 Write 在对话流里渲染文件卡；点它打开左侧内嵌预览并高亮按钮', (tester) async {
+  testWidgets('成功 Write 在回合抽屉里出现一行；点它打开左侧内嵌预览并高亮按钮', (tester) async {
     chatSession.clear();
     // 一个普通提问 + 一次成功写入。
     chatSession.apply({
@@ -1691,9 +1691,10 @@ void main() {
     );
     await tester.pump();
 
-    // 文件卡是顶层块（任务抽屉折叠也看得见）。
+    // CMD-130B：不再逐条铺内联卡，回合级抽屉里正好一行。
+    expect(find.text('1 files changed'), findsOneWidget);
     expect(find.text('a.dart'), findsOneWidget);
-    expect(find.text(r'C:\ws\a.dart'), findsOneWidget);
+    expect(find.text('Review'), findsOneWidget);
     expect(find.byType(SandboxPanel), findsNothing);
 
     await tester.tap(find.text('a.dart'));
@@ -2817,5 +2818,116 @@ void main() {
 
     chatSession.clear();
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  // ── CMD-130B 回合级多文件抽屉 ────────────────────────────────────
+
+  testWidgets('同一回合改同一个文件两次：只有一张抽屉、一行、一个 Review', (tester) async {
+    await pumpAtWidth(
+      tester,
+      debugTurnChangedFilesDrawer(
+        turnIndex: 3,
+        files: mergeTurnChangedFiles(const [
+          TurnChangedFile(
+            path: r'D:\ws\core-agent\src\harness.rs',
+            relativePath: r'core-agent\src\harness.rs',
+            added: 4,
+            removed: 1,
+          ),
+          // 同一文件的另一种写法 + 更晚的统计：必须并进上面那一条。
+          TurnChangedFile(
+            path: r'D:\ws\core-agent\src\harness.rs',
+            relativePath: r'core-agent\src\harness.rs',
+            added: 9,
+            removed: 2,
+          ),
+          TurnChangedFile(
+            path: r'D:\ws\lib\a.dart',
+            relativePath: r'lib\a.dart',
+            added: 1,
+            removed: 0,
+            status: 'A',
+          ),
+        ], workspace: r'D:\ws'),
+      ),
+      width: 720,
+    );
+
+    // 两行（不是三行），文件名不重复。
+    expect(find.text('2 files changed'), findsOneWidget);
+    expect(find.text('harness.rs'), findsOneWidget);
+    expect(find.text('a.dart'), findsOneWidget);
+    // 聚合统计取每文件最新一份：+9 -2 与 +1 -> +10 / -2（表头一处；-2 另在 harness 行上出现一次）。
+    expect(find.text('+10'), findsOneWidget);
+    expect(find.text('-2'), findsNWidgets(2));
+    // 状态徽标。
+    expect(find.text('M'), findsOneWidget);
+    expect(find.text('A'), findsOneWidget);
+    // 只有一个 Review。
+    expect(find.text('Review'), findsOneWidget);
+  });
+
+  testWidgets('抽屉在 5 个文件以内默认展开，超过 5 个默认收起', (tester) async {
+    List<TurnChangedFile> files(int count) => [
+      for (var index = 0; index < count; index++)
+        TurnChangedFile(
+          path: r'D:\ws\f' '$index.dart',
+          relativePath: 'f$index.dart',
+          added: 1,
+          removed: 0,
+        ),
+    ];
+
+    await pumpAtWidth(
+      tester,
+      debugTurnChangedFilesDrawer(turnIndex: 0, files: files(5)),
+      width: 720,
+    );
+    expect(find.text('5 files changed'), findsOneWidget);
+    expect(find.text('f4.dart'), findsOneWidget, reason: '5 个以内默认展开');
+
+    await pumpAtWidth(
+      tester,
+      debugTurnChangedFilesDrawer(turnIndex: 1, files: files(6)),
+      width: 720,
+    );
+    expect(find.text('6 files changed'), findsOneWidget);
+    expect(find.text('f0.dart'), findsNothing, reason: '超过 5 个默认收起（零渲染）');
+  });
+
+  testWidgets('Review 按钮与行点击各自打开对应文件的 diff', (tester) async {
+    final reviewed = <String>[];
+    await pumpAtWidth(
+      tester,
+      debugTurnChangedFilesDrawer(
+        turnIndex: 2,
+        files: const [
+          TurnChangedFile(
+            path: r'D:\ws\a.rs',
+            relativePath: r'a.rs',
+            added: 1,
+            removed: 0,
+          ),
+          TurnChangedFile(
+            path: r'D:\ws\b.rs',
+            relativePath: r'b.rs',
+            added: 2,
+            removed: 1,
+          ),
+        ],
+        onReview: () => reviewed.add('review'),
+        onOpenPath: (path) => reviewed.add(path),
+      ),
+      width: 720,
+    );
+
+    await tester.tap(find.text('Review'));
+    await tester.pump();
+    expect(reviewed, ['review'], reason: 'Review 只开第一个文件（由面板注入）');
+
+    await tester
+        .tap(find.byKey(const ValueKey(r'turn-changed-file-2-D:\ws\b.rs')));
+    await tester.pump();
+    expect(reviewed.last, r'D:\ws\b.rs');
   });
 }
