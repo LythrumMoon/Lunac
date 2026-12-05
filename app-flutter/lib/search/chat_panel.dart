@@ -6539,29 +6539,19 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
     List<String> blockKinds,
     List<int> blockSteps,
   ) {
-    // 恢复出来的历史保持旧视图：所有回合都画、任务抽屉各自保留（既有回归测试
-    // 与用户「翻历史要看到完整过程」的口径）。用户在历史之上继续提问后
-    // `ChatModel.addUser` 会清掉 restored，立即切回下面的窗口化视图。
-    if (_model.restored) {
+    // 恢复出来的历史只免掉**窗口化**（所有回合都画：翻历史要看到完整过程），
+    // 不再走平铺捷径 —— 那条捷径会绕开下面的合并逻辑，重启后已完成回合的过程块
+    // 又各自铺一片（用户 2026-12-05 口径：小任务一律折进「执行过程」一行）。
+    // 用户在历史之上继续提问后 `ChatModel.addUser` 会清掉 restored。
+    final restoredView = _model.restored;
+    if (restoredView) {
       _hiddenTurnCount = 0;
-      return NotificationListener<UserScrollNotification>(
-        onNotification: _onUserScroll,
-        child: ListView.builder(
-          controller: _scroll,
-          padding: const EdgeInsets.fromLTRB(14, 4, 14, 10),
-          // CMD-080：输入卡多了一行工具条，视口略矮；多预建一屏，
-          // 保证「刚追加的旁注」即使贴在下沿也能立刻被读屏 / 测试看到。
-          scrollCacheExtent: const ScrollCacheExtent.pixels(600),
-          itemCount: blocks.length + 1,
-          itemBuilder: (context, index) => index == 0
-              ? _buildSystemLine()
-              : RepaintBoundary(child: blocks[index - 1]),
-        ),
-      );
     }
     final totalTurns = blockTurns.isEmpty ? 0 : blockTurns.reduce(math.max);
     final effectiveTotal = totalTurns <= 0 ? 1 : totalTurns;
-    final visible = _visibleTurns.clamp(1, effectiveTotal);
+    final visible = restoredView
+        ? effectiveTotal
+        : _visibleTurns.clamp(1, effectiveTotal);
     final firstVisible = effectiveTotal - visible + 1;
     _hiddenTurnCount = firstVisible - 1;
 

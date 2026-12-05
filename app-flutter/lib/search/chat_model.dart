@@ -3232,9 +3232,14 @@ class ChatModel {
         ? event['request_id'] as String
         : null;
     // 四类审批共用一条通道，载荷形状不同（见 core-agent 的 open_* 函数）。
+    //
+    // 不再无条件 `busy = true`（用户 2026-12-05 口径）：回合收口后后台复盘 fork
+    // 迟到的 `Remember` 审批也会走这里，把刚结束的回合重新算成「正在跑」——
+    // 于是大总结已经渲染完、暂停键却停不下来（实测 05:10:17 result → 05:10:31
+    // 迟到审批 → 05:11:48 按暂停无效）。真正的审批都发生在回合进行中，那时
+    // `busy` 早已是 true，这里不置位不会有任何损失。
     switch (subtype) {
       case 'can_use_tool':
-        busy = true;
         _addEntry(
           ChatEntry(
             kind: ChatEntryKind.approval,
@@ -3260,7 +3265,6 @@ class ChatModel {
           ),
         );
       case 'elicitation':
-        busy = true;
         _addEntry(
           ChatEntry(
             kind: ChatEntryKind.approval,
@@ -3274,7 +3278,6 @@ class ChatModel {
           ),
         );
       case 'mcp_trust':
-        busy = true;
         _addEntry(
           ChatEntry(
             kind: ChatEntryKind.approval,
@@ -3288,7 +3291,6 @@ class ChatModel {
           ),
         );
       case 'mcp_sampling':
-        busy = true;
         _addEntry(
           ChatEntry(
             kind: ChatEntryKind.approval,

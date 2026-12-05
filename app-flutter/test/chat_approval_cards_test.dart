@@ -75,6 +75,40 @@ Finder findInputByHint(String hint) => find.byWidgetPredicate(
 Finder findNoteField() => findInputByHint('一行备注');
 
 void main() {
+  testWidgets('回合收口后迟到的审批不再把回合算成进行中', (tester) async {
+    // 用户 2026-12-05 口径：大总结已经渲染完，却因为后台复盘 fork 迟到的
+    // `Remember` 审批把 `busy` 又顶回 true，暂停键按下去停不下来
+    // （实测 05:10:17 result → 05:10:31 迟到审批 → 05:11:48 按暂停无效）。
+    seedSession('approval-late-after-result');
+    await pumpPanel(tester);
+
+    chatSession.apply({
+      'type': 'result',
+      'subtype': 'success',
+      'duration_ms': 1200,
+      'total_cost_usd': 0.0,
+      'usage': const <String, dynamic>{},
+    });
+    expect(chatSession.busy, isFalse);
+
+    pushApproval(
+      requestId: 'req-late-1',
+      request: {
+        'tool_name': 'Remember',
+        'tool_use_id': 'toolu-late-1',
+        'input': const <String, dynamic>{},
+      },
+    );
+    await tester.pump();
+
+    expect(
+      chatSession.busy,
+      isFalse,
+      reason: '已结束的回合不该被迟到的审批重新算成进行中',
+    );
+    await unpump(tester);
+  });
+
   testWidgets('审批前预筛的危险度渲染成中文徽标（CMD-042）', (tester) async {
     seedSession('approval-risk-high');
     pushApproval(

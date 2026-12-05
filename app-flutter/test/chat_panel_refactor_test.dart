@@ -2091,8 +2091,11 @@ void main() {
     );
     await tester.pump();
 
-    // 恢复视图不合并回合行，但压缩卡仍然藏在任务抽屉里（不是顶部独立块）。
+    // 恢复视图同样把回合收成「执行过程」一行（2026-12-05 口径），压缩卡仍藏在
+    // 任务抽屉里（不是顶部独立块）。
     expect(find.byIcon(Icons.compress), findsNothing);
+    await tester.tap(find.textContaining('执行过程 · '));
+    await tester.pump();
     await tester.tap(find.byIcon(Icons.checklist_rtl));
     await tester.pump();
     expect(find.byIcon(Icons.compress), findsOneWidget);

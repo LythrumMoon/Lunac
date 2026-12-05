@@ -84,11 +84,18 @@ void main() {
     );
     await pumpPanel(tester);
 
-    // 四个提问 / 阶段各占一条：两个提问 → 两个任务条。
-    expect(find.byIcon(Icons.checklist_rtl), findsNWidgets(2));
-    // 中间输出是该节的小总结，固定显示在任务条下方；最终正文仍平铺可见。
-    expect(find.text('中间输出'), findsOneWidget);
+    // 2026-12-05 口径：恢复出来的已完成回合同样收成「执行过程 · N 项」一行 ——
+    // 重启后不再把每个回合的过程块平铺出来（两个提问 → 两行折叠条）。
+    expect(find.textContaining('执行过程 · '), findsNWidgets(2));
+    expect(find.byIcon(Icons.checklist_rtl), findsNothing);
+    // 最终正文始终平铺。
     expect(find.text('最终答案'), findsOneWidget);
+
+    // 展开第一个回合的执行过程，里面才是任务抽屉与小总结。
+    await tester.tap(find.textContaining('执行过程 · ').first);
+    await tester.pump();
+    expect(find.byIcon(Icons.checklist_rtl), findsOneWidget);
+    expect(find.text('中间输出'), findsOneWidget);
     final summaryY = tester.getTopLeft(find.text('中间输出')).dy;
     final finalY = tester.getTopLeft(find.text('最终答案')).dy;
     expect(summaryY, lessThan(finalY), reason: '小总结应在大总结之前');
@@ -113,10 +120,61 @@ void main() {
     );
     await pumpPanel(tester);
 
-    expect(find.byIcon(Icons.checklist_rtl), findsNWidgets(2));
-    await tester.tap(find.byIcon(Icons.checklist_rtl).first);
+    // 两个回合各收成一行；过程被裁掉的那一轮展开后仍要有抽屉（不能只剩 1 个）。
+    expect(find.textContaining('执行过程 · '), findsNWidgets(2));
+    await tester.tap(find.textContaining('执行过程 · ').first);
+    await tester.pump();
+    expect(find.byIcon(Icons.checklist_rtl), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.checklist_rtl));
     await tester.pump();
     expect(find.text('这一轮的过程记录已压缩，没有可展开的条目'), findsOneWidget);
+  });
+
+  testWidgets('restored history collapses every completed turn into one row', (
+    tester,
+  ) async {
+    // 用户 2026-12-05 口径：重启 Lunac 后已完成回合同样要折进「执行过程」一行，
+    // 不再走 `_model.restored` 的平铺捷径（那条捷径绕开了合并逻辑）。
+    chatSession.restore(
+      id: 'test-restored-collapse',
+      messages: const [
+        ChatMessage('user', '第一件事'),
+        ChatMessage('assistant', '第一件完成。'),
+        ChatMessage('user', '第二件事'),
+        ChatMessage('assistant', '第二件完成。'),
+      ],
+      steps: const [
+        {'kind': 'user', 'text': '第一件事'},
+        {'kind': 'assistant', 'text': '中间一句一'},
+        {'kind': 'toolUse', 'name': 'Read', 'id': 'g1', 'detail': '{}'},
+        {'kind': 'assistant', 'text': '第一件完成。'},
+        {'kind': 'user', 'text': '第二件事'},
+        {'kind': 'assistant', 'text': '中间一句二'},
+        {'kind': 'assistant', 'text': '第二件完成。'},
+      ],
+    );
+    await pumpPanel(tester);
+
+    expect(
+      chatSession.restored,
+      isTrue,
+      reason: '这条用例的前提就是「刚重启、模型处于 restored 态」',
+    );
+    // 两个回合 → 两行折叠条；过程块一条都不平铺。
+    expect(find.textContaining('执行过程 · '), findsNWidgets(2));
+    expect(find.text('中间一句一'), findsNothing);
+    expect(find.text('中间一句二'), findsNothing);
+    // 折叠态只剩一行，不再受窗口化上限影响（历史全部可见）。
+    expect(find.textContaining('加载更早对话'), findsNothing);
+
+    // 展开第一回合：执行过程条 → 任务抽屉（两层都是默认折叠），过程条目回到原位。
+    await tester.tap(find.textContaining('执行过程 · ').first);
+    await tester.pump();
+    expect(find.byIcon(Icons.checklist_rtl), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.checklist_rtl));
+    await tester.pump();
+    expect(find.text('中间一句一'), findsOneWidget);
+    expect(find.text('中间一句二'), findsNothing);
   });
 
   testWidgets('preamble before the first TaskPhase merges into that bar', (
@@ -139,11 +197,15 @@ void main() {
     );
     await pumpPanel(tester);
 
+    expect(find.textContaining('执行过程 · '), findsOneWidget);
+    expect(find.text('第一步'), findsNothing);
+    await tester.tap(find.textContaining('执行过程 · '));
+    await tester.pump();
     expect(find.byIcon(Icons.checklist_rtl), findsOneWidget);
     expect(find.text('第一步'), findsOneWidget);
     expect(find.text('第一步完成'), findsOneWidget);
     expect(find.text('全部完成。'), findsOneWidget);
-    // 前言属于第一个任务的过程块，不单独成条（折叠时不可见）。
+    // 前言属于第一个任务的过程块，不单独成条（抽屉折叠时不可见）。
     expect(find.text('先说明一下。'), findsNothing);
 
     await tester.tap(find.byIcon(Icons.checklist_rtl));
@@ -168,6 +230,8 @@ void main() {
     );
     await pumpPanel(tester);
 
+    await tester.tap(find.textContaining('执行过程 · '));
+    await tester.pump();
     // 漏了 start 也要给结论一个任务条（标题回落到用户提问），不能把总结丢掉。
     expect(find.byIcon(Icons.checklist_rtl), findsOneWidget);
     expect(find.text('孤儿小总结'), findsOneWidget);
@@ -198,6 +262,8 @@ void main() {
     );
     await pumpPanel(tester);
 
+    await tester.tap(find.textContaining('执行过程 · '));
+    await tester.pump();
     final first = tester.getTopLeft(find.text('第一步')).dy;
     final summary1 = tester.getTopLeft(find.text('第一步完成')).dy;
     final second = tester.getTopLeft(find.text('第二步')).dy;
