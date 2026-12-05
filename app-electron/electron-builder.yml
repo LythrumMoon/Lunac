@@ -1,0 +1,22 @@
+appId: ai.lunac.desktop
+productName: Lunac
+artifactName: Lunac-${version}-${os}-${arch}.${ext}
+directories:
+  output: release
+files:
+  - dist/**/*
+  - package.json
+extraResources:
+  - from: ../lunac-daemon/target/release/lunac-daemon.exe
+    to: lunac-daemon.exe
+    filter:
+      - "**/*"
+win:
+  target:
+    - nsis
+  signAndEditExecutable: false
+linux:
+  target:
+    - AppImage
+    - deb
+  category: Utility

@@ -1,6 +1,6 @@
 # Lunac v3 Electron Migration Master Plan (Windows + Linux, Zero Rust Core Rewrite)
 
-> **Status**: ACTIVE (`EM-04` next)  
+> **Status**: ACTIVE (`EM-05` next)  
 > **Owner**: Autonomous Lunac Agent (sequential micro-work-order execution, 1 `EM-xx` per commit)  
 > **Reference Implementation**: `app-flutter/` (kept 100% intact and read-only as visual/behavioral spec until `EM-24` cutover)  
 > **Runtime Compatibility Guarantee**: 100% compatible with existing 5+1 runtime directory layout (`data / config / state / extensions / workspace / cache`), `config/ai.json`, `state/mind.db`, `state/chat.db`, and `core-agent` (`agent.exe`).
@@ -140,8 +140,9 @@ D:\cc\lunac-master\
 
 ### Phase 1 — Electron Multi-Window Shell & Design System
 
-- [ ] **`EM-04` — Scaffold `app-electron/` (Electron + Vite + React 19 + TS + Vitest)**
-  - **Scope**: `app-electron/{package.json,tsconfig.json,vite.config.ts,electron-builder.yml,src/main/{index.ts,windowPool.ts},src/preload/index.ts,src/renderer/main.tsx}`.
+- [x] **`EM-04` — Scaffold `app-electron/` (Electron + Vite + React 19 + TS + Vitest)** (verified)
+  - **Scope**: `app-electron/{package.json,tsconfig.json,vite.config.ts,electron-builder.yml,src/main/{index.ts,windowPool.ts,daemon.ts,paths.ts},src/preload/index.ts,src/renderer/main.tsx}`.
+  - **Verified**: `npm run typecheck` (tsc --noEmit, exit 0); `npx vitest run` (3 files / 11 tests passed, vitest 3.2.7); `npm run smoke` built main + preload + renderer, spawned `lunac-daemon` without extra env, and printed `SMOKE_OK 200 {"status":"idle"}` from the authenticated `/health` endpoint.
   - **Requirements**:
     - Spawn `lunac-daemon` in Electron main process, parse `{port, token}` handshake, pass to preload securely via `contextBridge` (`contextIsolation: true, nodeIntegration: false`).
     - Implement `WindowPool` in `src/main/windowPool.ts`: Hide-on-Close for `launcher`, `chat`, `settings`, `pet`, and secondary plugin windows (`0ms` reopen, notifies renderer `window:visibility` to clear heavy caches on hide; destroys only on app quit).

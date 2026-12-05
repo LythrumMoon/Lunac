@@ -1,0 +1,19 @@
+import { resolve } from "node:path";
+import react from "@vitejs/plugin-react";
+import { defineConfig } from "vitest/config";
+
+export default defineConfig({
+  root: __dirname,
+  plugins: [react()],
+  build: {
+    outDir: resolve(__dirname, "dist/renderer"),
+    emptyOutDir: true,
+    rollupOptions: {
+      input: resolve(__dirname, "src/renderer/index.html"),
+    },
+  },
+  test: {
+    environment: "node",
+    include: ["tests/**/*.test.ts"],
+  },
+});

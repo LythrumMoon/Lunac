@@ -18,6 +18,9 @@ node_modules/
 # ── 构建产物 ──────────────────────────────────────────────────
 app/dist/
 ui/dist/
+# Electron 桌面壳（app-electron）
+app-electron/dist/
+app-electron/release/
 # 磁盘插件（Modules\<id>\）的独立构建产物 —— 见 app/vite.plugins.config.ts + scripts/build-plugins.ps1
 app/plugin-dist/
 app/src-tauri/target/
