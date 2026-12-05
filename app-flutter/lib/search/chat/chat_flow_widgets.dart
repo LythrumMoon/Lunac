@@ -854,7 +854,6 @@ class TurnChangedFilesDrawer extends StatefulWidget {
     super.key,
     required this.turnIndex,
     required this.files,
-    this.onReview,
     this.onOpenPath,
   });
 
@@ -863,9 +862,6 @@ class TurnChangedFilesDrawer extends StatefulWidget {
 
   /// 本回合改动过的文件（已去重；调用方负责顺序）。
   final List<TurnChangedFile> files;
-
-  /// 右上角 `Review`：打开预览区里**第一个**改动文件的 diff 标签。
-  final VoidCallback? onReview;
 
   /// 点某一行：打开那个文件的 diff。
   final void Function(String path)? onOpenPath;
@@ -926,10 +922,12 @@ class _TurnChangedFilesDrawerState extends State<TurnChangedFilesDrawer> {
                       color: LunacColors.textMuted,
                     ),
                     const SizedBox(width: 6),
-                    // Flexible：窄窗里宁可省略也不溢出（表头只有一行，不能撑破）。
+                    // 表头不再报「N files changed」（用户 2026-12-05 口径）：AI 回复
+                    // 下方那句「修改了多少个文件」是重复噪音，明细在展开的行里。
+                    // 抽屉本体留着 —— 它仍是改动列表的入口。
                     Flexible(
                       child: Text(
-                        '${files.length} files changed',
+                        '改动文件',
                         key: ValueKey(
                           'turn-changed-files-count-${widget.turnIndex}',
                         ),
@@ -960,30 +958,10 @@ class _TurnChangedFilesDrawerState extends State<TurnChangedFilesDrawer> {
                         ),
                       ),
                     ],
-                    const Spacer(),
-                    // 不用 `TextButton`：它会被主题的 minimumSize 顶到几十像素宽，
-                    // 窄窗里直接把表头撑破（实测溢出 35px）。
-                    InkWell(
-                      key: ValueKey(
-                        'turn-changed-files-review-${widget.turnIndex}',
-                      ),
-                      borderRadius: BorderRadius.circular(4),
-                      onTap: widget.onReview,
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 3,
-                        ),
-                        child: Text(
-                          'Review',
-                          style: TextStyle(
-                            color: LunacColors.textDim,
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    ),
+
+                    // 表头不再有 `Review` 键（用户 2026-12-05 口径）：点整条表头就是
+                    // 开合，打开 diff 走下面每一行 —— 右上角那颗键在这个宽度里只是噪音，
+                    // 而且它的 `Spacer` 会把「N files changed」挤成一小坨。
                   ],
                 ),
               ),
@@ -1068,8 +1046,11 @@ class _TurnChangedFilesDrawerState extends State<TurnChangedFilesDrawer> {
                   ),
                 ),
               ],
-              const Spacer(),
+              // 「+N -M」紧跟在路径后面（用户 2026-12-05 口径）：原先这里先放
+              // `Spacer()`，把数字顶到最右侧，读起来像另一列的数据，和它所属的
+              // 那行路径断开了。改成正序排列，`Spacer` 挪到数字之后收尾。
               if (hasStat) ...[
+                const SizedBox(width: 6),
                 Text(
                   '+${file.added ?? 0}',
                   style: TextStyle(color: LunacColors.success, fontSize: 10),
@@ -1080,6 +1061,7 @@ class _TurnChangedFilesDrawerState extends State<TurnChangedFilesDrawer> {
                   style: TextStyle(color: LunacColors.danger, fontSize: 10),
                 ),
               ],
+              const Spacer(),
             ],
           ),
         ),

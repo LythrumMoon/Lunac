@@ -11188,6 +11188,13 @@ fn run_query(
             let ratio = measured as f64 / budget as f64;
             let grew_enough =
                 measured > cfg.last_compact.get() + (budget as f64 * COMPACT_MIN_GROWTH) as u64;
+            // 水位观测（2026-12-05，只观测不改阈值）：用户反复看到「上下文贴着水位
+            // 很久不动」。根因就是下面这道 15% 滞回 —— 过了 0.72 线但没比上次压缩时
+            // 再长 15% 预算，就整段什么都不做。这里把「被拦住」记进遥测，攒够数据
+            // 再决定要不要加「水位硬闸」，**本次不调阈值**。
+            if ratio > ELIDE_RATIO && !grew_enough {
+                harness.record_water_hold("hysteresis", ratio);
+            }
             if ratio > ELIDE_RATIO && grew_enough {
                 // ① **无损瘦身优先**（0.72 水位）：只把可重现的大块 tool_result 换成占位符，
                 //    不删消息、不动对话结构，也不额外调模型。瘦下来就够用时**绝不**再压一层。
@@ -11254,6 +11261,8 @@ fn run_query(
                     // 等水位到紧急线（DROP_RATIO）或下轮长够 15% 再评估。
                     let (droppable, droppable_chars) = droppable_summary_window(history);
                     if !summary_compaction_worthwhile(droppable, droppable_chars, ratio_after) {
+                        // 水位观测（2026-12-05）：第二处「过了线也不动」的闸门。
+                        harness.record_water_hold("guard", ratio_after);
                         log::info(format!(
                             "跳过摘要压缩：可丢 {droppable} 条 / {droppable_chars} 字 \
                              （阈值 {SUMMARY_MIN_SUMMARY_DROPPED_MSGS} 条 / \

@@ -571,6 +571,19 @@ pub struct SessionMetrics {
     pub ext_dep_probe_strongs: u64,
     /// CMD-129D: external-dependency-probe control handbacks emitted.
     pub ext_dep_probe_handbacks: u64,
+    /// 水位观测（2026-12-05，只观测不改阈值）：这一轮的水位**过了瘦身线**、却被
+    /// `grew_enough` 的 15% 滞回拦住、因此什么都没动的次数。
+    ///
+    /// 用户观测到「上下文长时间贴着水位不动」。原因就是这道滞回：必须比**上次压缩时**
+    /// 的体积再长 15% 预算才允许动手。这里只累计次数与水位，不动阈值 ——
+    /// 攒够数据再决定要不要加「水位硬闸」。
+    pub water_hold_by_hysteresis: u64,
+    /// 上述被拦住时观测到的**最高**水位，按千分比存整数
+    /// （`SessionMetrics` 派生 `Eq`，放不了 f64；`1000` = 水位 1.00）。
+    pub water_hold_peak_per_mille: u64,
+    /// 这一轮水位过了摘要线、却被 CMD-069 缓存守卫（`summary_compaction_worthwhile`）
+    /// 判为「不值得」而跳过的次数。
+    pub water_hold_by_guard: u64,
     pub total_input_tokens: u64,
     pub total_cache_read_tokens: u64,
     pub total_cache_create_tokens: u64,
@@ -634,6 +647,11 @@ impl SessionMetrics {
             "ext_dep_probe_hints": self.ext_dep_probe_hints,
             "ext_dep_probe_strongs": self.ext_dep_probe_strongs,
             "ext_dep_probe_handbacks": self.ext_dep_probe_handbacks,
+            // 水位观测（2026-12-05）：被 15% 滞回 / 缓存守卫拦住几次 + 最高水位。
+            "water_hold_by_hysteresis": self.water_hold_by_hysteresis,
+            // 千分比 → 水位（1.0 = 阈值线满）。整数存、浮点出，报告侧不用换算。
+            "water_hold_peak_ratio": self.water_hold_peak_per_mille as f64 / 1000.0,
+            "water_hold_by_guard": self.water_hold_by_guard,
             "total_input_tokens": self.total_input_tokens,
             "total_cache_read_tokens": self.total_cache_read_tokens,
             "total_cache_create_tokens": self.total_cache_create_tokens,
@@ -1835,6 +1853,29 @@ impl SessionHarness {
             .record_usage(input, cache_read, cache_create, output);
     }
 
+    /// 记一次「水位过了线却被拦住、什么都没动」（2026-12-05 水位观测，只观测不改阈值）。
+    ///
+    /// `reason` 取 `"hysteresis"`（被 `COMPACT_MIN_GROWTH` 的 15% 滞回拦住）或
+    /// `"guard"`（被 CMD-069 缓存守卫判为不值得而跳过）。`ratio` 是**当次实测**水位
+    /// （`input / budget`）—— 用户要看的正是「贴着多高、趴了多久」。
+    pub fn record_water_hold(&mut self, reason: &str, ratio: f64) {
+        let metrics = &mut self.tracker.metrics;
+        let per_mille = (ratio.max(0.0) * 1000.0).round() as u64;
+        match reason {
+            "hysteresis" => {
+                metrics.water_hold_by_hysteresis =
+                    metrics.water_hold_by_hysteresis.saturating_add(1);
+            }
+            "guard" => {
+                metrics.water_hold_by_guard = metrics.water_hold_by_guard.saturating_add(1);
+            }
+            _ => return,
+        }
+        if per_mille > metrics.water_hold_peak_per_mille {
+            metrics.water_hold_peak_per_mille = per_mille;
+        }
+    }
+
     /// Record a compaction and emit a `CompactionTriggered` trace event.
     pub fn record_compaction(&mut self, kind: &str) {
         self.tracker.record_compaction(kind);
@@ -2715,6 +2756,34 @@ mod tests {
         assert_eq!(json["chars_before"], 17_000);
         assert_eq!(json["chars_after"], 640);
         assert!(json["ts_ms"].as_u64().is_some(), "事件必须带时间戳");
+    }
+
+    // ── 2026-12-05: 水位观测（只观测，不改阈值） ──────────────────────────
+
+    /// 两道「过了线也不动」的闸门各自累计次数，水位取历史最高，且能出成 JSON。
+    ///
+    /// 用户看到的是「上下文长时间贴着水位不动」；这里只负责把这件事记下来 ——
+    /// 若哪天有人调了 `COMPACT_MIN_GROWTH` 或缓存守卫，报告里的数字必须跟着变。
+    #[test]
+    fn water_hold_counts_and_peak_are_recorded() {
+        let mut harness = SessionHarness::new("sess-water");
+        harness.begin_turn();
+        harness.record_water_hold("hysteresis", 0.74);
+        harness.record_water_hold("hysteresis", 0.81);
+        harness.record_water_hold("guard", 0.92);
+        harness.record_water_hold("guard", 0.88); // 更低的水位不该覆盖峰值
+        harness.record_water_hold("unknown", 0.99); // 未知 reason 一律忽略
+
+        let metrics = harness.metrics();
+        assert_eq!(metrics.water_hold_by_hysteresis, 2);
+        assert_eq!(metrics.water_hold_by_guard, 2);
+        assert_eq!(metrics.water_hold_peak_per_mille, 920);
+
+        let json = metrics.to_json();
+        assert_eq!(json["water_hold_by_hysteresis"], 2);
+        assert_eq!(json["water_hold_by_guard"], 2);
+        let peak = json["water_hold_peak_ratio"].as_f64().unwrap();
+        assert!((peak - 0.92).abs() < 1e-9, "峰值以水位（非千分比）出报告");
     }
 
     /// 折叠开关同样受 `LUNAC_HARNESS_HEURISTICS=0` 一条命令关掉。

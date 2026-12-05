@@ -74,6 +74,20 @@ bool isBuildOrCachePath(String path) {
     'node_modules',
     'ephemeral',
     '.idea',
+    // 下面这些不叫「构建目录」，但同样是**命令自己写出来的副作用**，不是 AI 的
+    // 改动（2026-12-05 口径：一回合只改 3 个文件，卡里却列出十几个）：
+    //   · `tool-outputs/` / `scratch/` / `conclusions/` —— 工具回执与实验产物落盘；
+    //   · `.cargo/` / `.rustup/` / `.pub-cache/` —— 包管理器缓存；
+    //   · `__pycache__` / `.venv` / `venv` —— Python 运行时。
+    'tool-outputs',
+    'scratch',
+    'conclusions',
+    '.cargo',
+    '.rustup',
+    '.pub-cache',
+    '__pycache__',
+    '.venv',
+    'venv',
   };
   final normalized = path.trim().replaceAll('/', r'\').toLowerCase();
   if (normalized.isEmpty) {

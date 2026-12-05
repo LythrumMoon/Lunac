@@ -1265,6 +1265,17 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
       if (isBuildOrCachePath(relative)) {
         continue;
       }
+      // 指纹只认 mtime + size：**读**一个文件也会刷新其中一项，`cargo test` 会重写
+      // 一堆清单 / 锁文件 / 数据库。判据因此要回到「这一轮真的写过它没有」：
+      //   · 写类工具（`Write` / `Edit` / `NotebookEdit` / `ApplyPatch`）在本轮写过它
+      //     ⇒ 已经是真实改动，走 `_finalizeWriteResult`，这里别重复记；
+      //   · 整轮没有任何写类工具碰过它 ⇒ 它只是被命令「动」了一下（编译 / 读 / 索引），
+      //     不进改动文件。
+      // 用户口径（2026-12-05）：一回合实际只改 3 个文件，卡里列了十几个 —— 多出来的
+      // 全是这一类。
+      if (!_touchedByWriteTool(relative, workspace)) {
+        continue;
+      }
       final absolute = _absoluteAgentPath(relative, workspace);
       final key = canonicalFileKey(absolute, workspace);
       if (key.isEmpty || !_cmdOutputs.add(key)) {
@@ -1294,6 +1305,36 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
       return path;
     }
     return '$workdir\\$normalized';
+  }
+
+  /// 本轮有没有写类工具真的写过 [relative]。
+  ///
+  /// 与 `chat_model.dart` 的 `writeToolPaths` 同一口径（那里是路径提取的唯一入口）：
+  /// 只认 `Write` / `Edit` / `NotebookEdit` / `ApplyPatch` 的精确路径，命令类不推断。
+  /// 比较一律过 `canonicalFileKey` —— 工具参数里的写法（相对 / 绝对 / 盘符大小写）
+  /// 和工作区指纹返回的相对路径不是同一个字符串。
+  bool _touchedByWriteTool(String relative, String workspace) {
+    if (workspace.isEmpty) {
+      return false;
+    }
+    final target = canonicalFileKey(
+      _absoluteAgentPath(relative, workspace),
+      workspace,
+    );
+    if (target.isEmpty) {
+      return false;
+    }
+    for (final entry in _model.entries) {
+      if (entry.kind != ChatEntryKind.toolUse) {
+        continue;
+      }
+      for (final path in writeToolPaths(entry)) {
+        if (canonicalFileKey(path, workspace) == target) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   /// 打开「改动文件」页时算一次增删行数（读盘 + LCS，别放在每帧里）。
@@ -5970,13 +6011,11 @@ class _ChatPanelState extends State<ChatPanel> with WidgetsBindingObserver {
       if (merged.isEmpty) {
         return;
       }
-      final first = merged.first.path;
       addBlock(
         TurnChangedFilesDrawer(
           key: ValueKey('turn-changed-files-$processTurn'),
           turnIndex: processTurn,
           files: merged,
-          onReview: () => _openChangePreview(first),
           onOpenPath: _openChangePreview,
         ),
         'artifact',
@@ -9156,12 +9195,10 @@ Widget debugTurnProcessCollapse({
 Widget debugTurnChangedFilesDrawer({
   int turnIndex = 0,
   required List<TurnChangedFile> files,
-  VoidCallback? onReview,
   void Function(String path)? onOpenPath,
 }) => TurnChangedFilesDrawer(
   turnIndex: turnIndex,
   files: files,
-  onReview: onReview,
   onOpenPath: onOpenPath,
 );
 

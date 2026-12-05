@@ -48,7 +48,10 @@ abstract final class LunacColors {
   static const Color _defaultCodeComment = Color(0xFF6A9955);
   static const Color _defaultCodeNumber = Color(0xFFB5CEA8);
   static const Color _defaultCodeType = Color(0xFF4EC9B0);
-  static const Color _defaultCodeFunction = Color(0xFFDCDCAA);
+  // VS Code Dark+ 里函数名是 #DCDCAA（灰黄），在石墨底上几乎是第二层灰 ——
+  // 用户看不清「这是个可调用的东西」。改成醒目蓝 #4FC1FF（VS Code Dark+ 的变量蓝），
+  // 与 `codeType` 的青绿拉开色相，和关键字紫、字符串橙也不撞。
+  static const Color _defaultCodeFunction = Color(0xFF4FC1FF);
   static const Color _defaultCodePunctuation = Color(0xFFB8BCC2);
   static const Color _defaultCodeDiffAddBg = Color(0x332EA043);
   static const Color _defaultCodeDiffDelBg = Color(0x33F85149);
