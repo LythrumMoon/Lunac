@@ -105,12 +105,14 @@ function resolveRoot(): string {
   if (configured) {
     return configured;
   }
-  const candidates = [
-    path.resolve(app.getAppPath(), ".."),
-    path.dirname(process.execPath),
-    process.cwd(),
-  ];
-  return candidates.find((candidate) => fs.existsSync(path.join(candidate, "config"))) ?? candidates[0];
+  const exeDir = path.dirname(process.execPath);
+  const candidates = app.isPackaged
+    ? [exeDir, path.resolve(app.getAppPath(), ".."), process.cwd()]
+    : [path.resolve(app.getAppPath(), ".."), exeDir, process.cwd()];
+  return (
+    candidates.find((candidate) => fs.existsSync(path.join(candidate, "config"))) ??
+    candidates[0]
+  );
 }
 
 function readHotkey(root: string): string {
@@ -221,6 +223,38 @@ async function bootstrap(): Promise<void> {
   }
 
   ipcMain.handle("lunac:daemon", (): DaemonHandshake | null => daemon?.handshake ?? null);
+  ipcMain.handle("lunac:data-dir", (): string => root);
+  ipcMain.handle(
+    "lunac:read-file-preview",
+    (_event, filePath: string): { kind: "text" | "image" | "binary"; content: string; size: number } => {
+      try {
+        if (!filePath || !fs.existsSync(filePath)) {
+          return { kind: "binary", content: "文件不存在", size: 0 };
+        }
+        const stat = fs.statSync(filePath);
+        const ext = path.extname(filePath).toLowerCase();
+        if ([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"].includes(ext) && stat.size <= 1024 * 1024) {
+          const mime = ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" : `image/${ext.slice(1)}`;
+          const b64 = fs.readFileSync(filePath).toString("base64");
+          return { kind: "image", content: `data:${mime};base64,${b64}`, size: stat.size };
+        }
+        const fd = fs.openSync(filePath, "r");
+        try {
+          const buf = Buffer.alloc(Math.min(4096, stat.size));
+          const read = fs.readSync(fd, buf, 0, buf.length, 0);
+          const slice = buf.subarray(0, read);
+          if (slice.includes(0)) {
+            return { kind: "binary", content: `二进制文件 (${Math.round(stat.size / 1024)} KB)`, size: stat.size };
+          }
+          return { kind: "text", content: slice.toString("utf8"), size: stat.size };
+        } finally {
+          fs.closeSync(fd);
+        }
+      } catch {
+        return { kind: "binary", content: "无法预览该文件", size: 0 };
+      }
+    },
+  );
   pool = createPool();
   ipcMain.handle(
     "lunac:window",
@@ -240,14 +274,41 @@ async function bootstrap(): Promise<void> {
       return true;
     },
   );
-  ipcMain.handle("lunac:resize-launcher", (_event, rawHeight: number): boolean => {
-    const win = pool?.get("launcher") as BrowserWindow | undefined;
-    if (!win || win.isDestroyed()) {
+  ipcMain.handle(
+    "lunac:resize-launcher",
+    (_event, rawHeight: number, rawWidth?: number): boolean => {
+      const win = pool?.get("launcher") as BrowserWindow | undefined;
+      if (!win || win.isDestroyed()) {
+        return false;
+      }
+      const clampedH = Math.max(68, Math.min(680, Math.round(Number(rawHeight) || 68)));
+      const clampedW = Math.max(680, Math.min(960, Math.round(Number(rawWidth) || 680)));
+      const [curW, curH] = win.getContentSize();
+      if (curW !== clampedW || curH !== clampedH) {
+        if (curW !== clampedW) {
+          const bounds = win.getBounds();
+          const deltaW = clampedW - curW;
+          // Left-expanding drawer: shift x left when widening so the main search bar stays anchored.
+          win.setBounds({
+            x: Math.max(0, bounds.x - deltaW),
+            y: bounds.y,
+            width: clampedW,
+            height: clampedH,
+          });
+        } else {
+          win.setContentSize(clampedW, clampedH);
+        }
+      }
+      return true;
+    },
+  );
+  ipcMain.handle("lunac:register-hotkey", (_event, combo: string): boolean => {
+    const trimmed = String(combo || "").trim();
+    if (!trimmed) {
       return false;
     }
-    const clamped = Math.max(68, Math.min(620, Math.round(Number(rawHeight) || 68)));
-    win.setContentSize(680, clamped);
-    return true;
+    globalShortcut.unregisterAll();
+    return globalShortcut.register(trimmed, () => pool?.toggle("launcher"));
   });
   tray = createTray();
 

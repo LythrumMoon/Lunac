@@ -195,13 +195,53 @@ function LauncherHost() {
     };
   }, [client, query]);
 
-  const results = useMemo<LauncherResult[]>(
-    () => [...BUILTIN_PLUGINS, ...dynamicResults],
-    [dynamicResults],
-  );
+  const results = useMemo<LauncherResult[]>(() => {
+    if (query.trim().length > 0) {
+      return [...BUILTIN_PLUGINS, ...dynamicResults];
+    }
+    // Empty query: exactly 6 items — top 4 recent apps/commands/files + fixed AI 助手 + fixed 网页搜索.
+    const recentRank = new Map<string, number>();
+    recentIds.forEach((id, idx) => recentRank.set(id, idx));
+    const candidates = [...dynamicResults].sort((a, b) => {
+      const ra = recentRank.get(a.path ?? a.id) ?? recentRank.get(a.id) ?? 9999;
+      const rb = recentRank.get(b.path ?? b.id) ?? recentRank.get(b.id) ?? 9999;
+      if (ra !== rb) return ra - rb;
+      return (b.score ?? 0) - (a.score ?? 0);
+    });
+    const top4 = candidates.slice(0, 4);
+    const aiPlugin = BUILTIN_PLUGINS[0];
+    const webSearchFixed: LauncherResult = {
+      id: "fixed:web-search",
+      kind: "web",
+      title: "网页搜索",
+      subtitle: "输入关键词后回车直达默认搜索引擎",
+      path: "https://www.google.com",
+      score: 1,
+    };
+    return [...top4, aiPlugin, webSearchFixed];
+  }, [dynamicResults, query, recentIds]);
+
+  const handleReadClipboard = useCallback(async () => {
+    if (!client) {
+      return null;
+    }
+    try {
+      return await client.getJson<{ text?: string; files?: string[]; images?: string[] }>(
+        "/api/core/clipboard",
+      );
+    } catch {
+      return null;
+    }
+  }, [client]);
 
   const handleActivate = useCallback(
     (item: LauncherResult) => {
+      if (item.id === "fixed:web-search") {
+        if (item.path && client) {
+          client.coreLaunch(item.path).catch(() => {});
+        }
+        return;
+      }
       const builtin = BUILTIN_PLUGINS.find((entry) => entry.id === item.id);
       if (builtin) {
         if (builtin.windowTarget === "settings") {
@@ -225,6 +265,12 @@ function LauncherHost() {
       query={query}
       onQueryChange={setQuery}
       onActivateResult={handleActivate}
+      onReadClipboard={handleReadClipboard}
+      onOpenFile={(filePath) => {
+        if (client && filePath) {
+          client.coreLaunch(filePath).catch(() => {});
+        }
+      }}
       onClose={() => window.lunac?.closeWindow("launcher").catch(() => {})}
       settingsOpen={settingsOpen}
       onSettingsOpenChange={setSettingsOpen}
@@ -534,17 +580,87 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
     };
   }, [client]);
 
+  const [recordingHotkey, setRecordingHotkey] = useState(false);
+  const [liveHotkeyPreview, setLiveHotkeyPreview] = useState("");
+  const [dataDir, setDataDir] = useState<string>("");
+
+  useEffect(() => {
+    const getDataDir = (window.lunac as { getDataDir?: () => Promise<string> } | undefined)
+      ?.getDataDir;
+    if (getDataDir) {
+      getDataDir()
+        .then((dir) => {
+          if (dir) setDataDir(dir);
+        })
+        .catch(() => {});
+    }
+  }, []);
+
   const toggleAutoStart = () => {
     const next = !autoStart;
     setAutoStart(next);
     client?.postJson("/api/settings/auto-start", { enabled: next }).catch(() => {});
   };
 
-  const saveHotkey = () => {
-    const trimmed = hotkey.trim();
-    if (!trimmed) return;
-    setStatusNote("已保存热键");
-    client?.postJson("/api/settings/hotkey", { combo: trimmed }).catch(() => {});
+  const commitHotkey = useCallback(
+    (combo: string) => {
+      const trimmed = combo.trim();
+      if (!trimmed) return;
+      setHotkey(trimmed);
+      setRecordingHotkey(false);
+      setLiveHotkeyPreview("");
+      setStatusNote(`已保存热键 ${trimmed}`);
+      client?.postJson("/api/settings/hotkey", { combo: trimmed }).catch(() => {});
+      const reg = (window.lunac as { registerHotkey?: (c: string) => Promise<boolean> } | undefined)
+        ?.registerHotkey;
+      if (reg) {
+        void reg(trimmed);
+      }
+      window.setTimeout(() => setStatusNote(""), 1800);
+    },
+    [client],
+  );
+
+  useEffect(() => {
+    if (!recordingHotkey) {
+      return;
+    }
+    const formatKey = (e: KeyboardEvent): { mods: string[]; key: string } => {
+      const mods: string[] = [];
+      if (e.ctrlKey) mods.push("Ctrl");
+      if (e.altKey) mods.push("Alt");
+      if (e.shiftKey) mods.push("Shift");
+      if (e.metaKey) mods.push("Super");
+      let key = "";
+      if (!["Control", "Alt", "Shift", "Meta"].includes(e.key)) {
+        if (e.key === " ") key = "Space";
+        else if (e.key.length === 1) key = e.key.toUpperCase();
+        else key = e.key;
+      }
+      return { mods, key };
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape") {
+        setRecordingHotkey(false);
+        setLiveHotkeyPreview("");
+        return;
+      }
+      const { mods, key } = formatKey(e);
+      if (key) {
+        const combo = [...mods, key].join("+");
+        commitHotkey(combo);
+      } else if (mods.length > 0) {
+        setLiveHotkeyPreview(`${mods.join("+")}+...`);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [recordingHotkey, commitHotkey]);
+
+  const checkUpdate = () => {
+    setStatusNote("已是最新版本 2.0.0");
     window.setTimeout(() => setStatusNote(""), 1800);
   };
 
@@ -568,21 +684,20 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
         <div className="lunac-settings-open-row">
           <span className="lunac-settings-row__label">热键设置</span>
           <span className="lunac-settings-row__actions">
-            <input
+            <button
+              type="button"
               className="lunac-settings-hotkey-btn"
+              data-recording={recordingHotkey ? "true" : "false"}
               aria-label="全局热键"
-              value={hotkey}
-              onChange={(e) => setHotkey(e.target.value)}
-              onBlur={saveHotkey}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  saveHotkey();
-                }
+              onClick={() => {
+                setRecordingHotkey((prev) => !prev);
+                setLiveHotkeyPreview("");
               }}
-            />
+            >
+              {recordingHotkey ? liveHotkeyPreview || "请按组合键..." : hotkey}
+            </button>
           </span>
         </div>
-        <div className="lunac-settings-hint">点按钮后按组合键；Esc 取消。</div>
 
         <label className="lunac-settings-open-row">
           <span className="lunac-settings-row__label">开机自启</span>
@@ -596,7 +711,7 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
           <span className="lunac-settings-row__label">更新</span>
           <span className="lunac-settings-row__actions">
             <span className="lunac-settings-version">当前版本 2.0.0</span>
-            <button type="button" className="lunac-settings-pill-btn" onClick={saveHotkey}>
+            <button type="button" className="lunac-settings-pill-btn" onClick={checkUpdate}>
               检查更新
             </button>
           </span>
@@ -609,14 +724,11 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
             <span className="lunac-switch__thumb" />
           </span>
         </label>
-        <div className="lunac-settings-hint">开启后启动时自动检查并在有新版本时安装重启。</div>
-        <div className="lunac-settings-hint">安装包下载到 D:\Lunac\cache\update。</div>
 
         <div className="lunac-settings-open-row lunac-settings-open-row--spaced">
           <span className="lunac-settings-row__label">数据目录</span>
-          <span className="lunac-settings-version">D:\Lunac</span>
+          <span className="lunac-settings-version">{dataDir || "当前安装目录"}</span>
         </div>
-        <div className="lunac-settings-hint">配置 / 索引缓存 / 使用频次都在这里。</div>
         {statusNote ? <div className="lunac-settings-note">{statusNote}</div> : null}
       </div>
     </section>

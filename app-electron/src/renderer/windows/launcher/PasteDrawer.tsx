@@ -1,13 +1,23 @@
 /**
- * Auto-hide file paste drawer (EM-15).
+ * Auto-hide left-expanding file attachment drawer with single-expand bubble preview (EM-15 / VP-11).
  *
- * Files pasted/dropped onto the launcher appear here; the drawer must disappear
- * the moment Global Settings opens (the Flutter regression this replaces).
+ * - Hidden completely when `files.length === 0` or `settingsOpen === true`.
+ * - Each file renders as a bubble card; clicking a bubble expands its small-file
+ *   preview and automatically collapses any previously expanded bubble.
+ * - Fixed-height bottom dock renders only while files are attached.
  */
+
+import { useEffect, useState } from "react";
 
 export interface FileLike {
   name: string;
   path?: string;
+}
+
+export interface FilePreviewPayload {
+  kind: "text" | "image" | "binary";
+  content: string;
+  size: number;
 }
 
 export interface PasteDrawerProps {
@@ -47,12 +57,53 @@ export function PasteDrawer({
   onClear,
   onOpenFile,
 }: PasteDrawerProps) {
-  // Entering Global Settings always hides the drawer, regardless of file count.
+  const [expandedIndex, setExpandedIndex] = useState<number | null>(null);
+  const [previews, setPreviews] = useState<Record<string, FilePreviewPayload>>({});
+
+  useEffect(() => {
+    if (expandedIndex !== null && expandedIndex >= files.length) {
+      setExpandedIndex(null);
+    }
+  }, [expandedIndex, files.length]);
+
+  useEffect(() => {
+    if (expandedIndex === null) {
+      return;
+    }
+    const target = files[expandedIndex];
+    if (!target || previews[target]) {
+      return;
+    }
+    const readPreview = (
+      window.lunac as { readFilePreview?: (p: string) => Promise<FilePreviewPayload> } | undefined
+    )?.readFilePreview;
+    if (!readPreview) {
+      return;
+    }
+    let cancelled = false;
+    readPreview(target)
+      .then((payload) => {
+        if (!cancelled) {
+          setPreviews((prev) => ({ ...prev, [target]: payload }));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [expandedIndex, files, previews]);
+
+  // Entering Global Settings or having no files always hides the drawer and bottom dock.
   if (settingsOpen || files.length === 0) {
     return null;
   }
+
   return (
-    <aside className="lunac-paste-drawer" data-testid="paste-drawer" aria-label="文件附件">
+    <aside
+      className="lunac-paste-drawer lunac-paste-drawer--left"
+      data-testid="paste-drawer"
+      aria-label="文件附件"
+    >
       <header className="lunac-paste-drawer__head">
         <span className="lunac-paste-drawer__title">附件 {files.length}</span>
         <span className="lunac-paste-drawer__spacer" />
@@ -61,36 +112,84 @@ export function PasteDrawer({
           className="lunac-paste-drawer__clear"
           aria-label="清空全部附件"
           title="清空全部附件"
-          onClick={() => onClear?.()}
+          onClick={() => {
+            setExpandedIndex(null);
+            onClear?.();
+          }}
         >
           ×
         </button>
       </header>
       <div className="lunac-paste-drawer__list">
-        {files.map((path, index) => (
-          <div key={`${index}:${path}`} className="lunac-paste-drawer__file">
-            <button
-              type="button"
-              className="lunac-paste-drawer__open"
-              title={path}
-              onClick={() => onOpenFile?.(path)}
+        {files.map((path, index) => {
+          const isExpanded = expandedIndex === index;
+          const preview = previews[path];
+          return (
+            <div
+              key={`${index}:${path}`}
+              className="lunac-paste-drawer__bubble"
+              data-expanded={isExpanded ? "true" : "false"}
             >
-              <span className="lunac-paste-drawer__badge" aria-hidden="true">
-                F
-              </span>
-              <span className="lunac-paste-drawer__name">{fileName(path)}</span>
-            </button>
-            <button
-              type="button"
-              className="lunac-paste-drawer__remove"
-              aria-label={`移除附件 ${fileName(path)}`}
-              onClick={() => onRemove?.(index)}
-            >
-              ×
-            </button>
-          </div>
-        ))}
+              <div className="lunac-paste-drawer__file">
+                <button
+                  type="button"
+                  className="lunac-paste-drawer__open"
+                  title={path}
+                  aria-expanded={isExpanded}
+                  onClick={() => {
+                    setExpandedIndex((current) => (current === index ? null : index));
+                    onOpenFile?.(path);
+                  }}
+                >
+                  <span className="lunac-paste-drawer__badge" aria-hidden="true">
+                    F
+                  </span>
+                  <span className="lunac-paste-drawer__name">{fileName(path)}</span>
+                </button>
+                <button
+                  type="button"
+                  className="lunac-paste-drawer__remove"
+                  aria-label={`移除附件 ${fileName(path)}`}
+                  onClick={() => {
+                    if (expandedIndex === index) setExpandedIndex(null);
+                    onRemove?.(index);
+                  }}
+                >
+                  ×
+                </button>
+              </div>
+              {isExpanded ? (
+                <div className="lunac-paste-drawer__preview" data-testid="paste-bubble-preview">
+                  {preview?.kind === "image" ? (
+                    <img
+                      className="lunac-paste-drawer__preview-img"
+                      src={preview.content}
+                      alt={fileName(path)}
+                    />
+                  ) : (
+                    <pre className="lunac-paste-drawer__preview-text">
+                      {preview ? preview.content : path}
+                    </pre>
+                  )}
+                </div>
+              ) : null}
+            </div>
+          );
+        })}
       </div>
+      <footer className="lunac-paste-drawer__dock" data-testid="paste-drawer-dock">
+        <span>已附加 {files.length} 项</span>
+        <button
+          type="button"
+          className="lunac-paste-drawer__dock-clear"
+          onClick={() => {
+            setExpandedIndex(null);
+            onClear?.();
+          }}
+        >
+          清空
+        </button>
+      </footer>
     </aside>
   );
 }

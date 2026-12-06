@@ -16,6 +16,13 @@ const windowKind = kindArg ? kindArg.slice("--lunac-window-kind=".length) : "lau
 
 contextBridge.exposeInMainWorld("lunac", {
   getDaemon: (): Promise<DaemonHandshake | null> => ipcRenderer.invoke("lunac:daemon"),
+  getDataDir: (): Promise<string> => ipcRenderer.invoke("lunac:data-dir"),
+  readFilePreview: (
+    filePath: string,
+  ): Promise<{ kind: "text" | "image" | "binary"; content: string; size: number }> =>
+    ipcRenderer.invoke("lunac:read-file-preview", filePath),
+  registerHotkey: (combo: string): Promise<boolean> =>
+    ipcRenderer.invoke("lunac:register-hotkey", combo),
   onWindowVisibility: (callback: (payload: WindowVisibility) => void): (() => void) => {
     const listener = (_event: IpcRendererEvent, payload: WindowVisibility) => callback(payload);
     ipcRenderer.on("window:visibility", listener);
@@ -24,8 +31,8 @@ contextBridge.exposeInMainWorld("lunac", {
   openWindow: (kind: string): Promise<boolean> => ipcRenderer.invoke("lunac:window", "open", kind),
   closeWindow: (kind: string): Promise<boolean> => ipcRenderer.invoke("lunac:window", "close", kind),
   toggleWindow: (kind: string): Promise<boolean> => ipcRenderer.invoke("lunac:window", "toggle", kind),
-  resizeLauncher: (height: number): Promise<boolean> =>
-    ipcRenderer.invoke("lunac:resize-launcher", height),
+  resizeLauncher: (height: number, width?: number): Promise<boolean> =>
+    ipcRenderer.invoke("lunac:resize-launcher", height, width),
   onBenchmarkStream: (callback: (delta: string) => void): (() => void) => {
     const listener = (_event: IpcRendererEvent, payload: { delta?: string }) => {
       if (typeof payload?.delta === "string") {

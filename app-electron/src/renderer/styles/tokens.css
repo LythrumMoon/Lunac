@@ -5401,6 +5401,31 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   background: transparent;
   color: var(--lunac-text);
   cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+
+.lunac-launcher__settings-view {
+  height: 580px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.lunac-launcher__settings-view .lunac-settings-window {
+  height: 100%;
+  min-height: 0;
+}
+
+.lunac-launcher__settings-view .lunac-settings-window__body {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.lunac-launcher__settings-view .lunac-settings-window__content {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .lunac-settings-window__back:hover {
@@ -5584,39 +5609,31 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   background-position: 0 0;
   image-rendering: pixelated;
   pointer-events: none;
-  animation-iteration-count: infinite;
   filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.45));
 }
 
-.lunac-mascot[data-paused="true"] .lunac-mascot__sheet {
-  animation-play-state: paused !important;
-}
-
-@keyframes lunac-sheet-4 {
+@keyframes lunac-sheet-step {
   from { background-position-x: 0; }
-  to { background-position-x: -320px; }
-}
-
-@keyframes lunac-sheet-6 {
-  from { background-position-x: 0; }
-  to { background-position-x: -600px; }
+  to { background-position-x: var(--sheet-end, -320px); }
 }
 
 .lunac-mascot__sprite {
   display: block;
-  height: 46px;
-  width: auto;
+  width: 80px;
+  height: 56px;
+  object-fit: contain;
+  object-position: bottom center;
   image-rendering: pixelated;
   pointer-events: none;
   filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.45));
 }
 
 .lunac-mascot[data-state="idle_blink"] {
-  animation: lunac-cat-breathe 3.6s steps(4) infinite;
+  transform: none;
 }
 
 .lunac-mascot[data-state="focus_alert"] {
-  transform: translateY(-1px) scale(1.02);
+  transform: none;
 }
 
 .lunac-mascot[data-state="stretch"] {
@@ -6048,4 +6065,119 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   flex: 1;
   min-height: 0;
   overflow: hidden;
+}
+
+
+/* ── v3 Left-Expanding Attachment Drawer + Single-Expand Bubble Preview ── */
+.lunac-launcher-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.lunac-launcher-main {
+  position: relative;
+  flex: none;
+}
+
+.lunac-launcher-main > .lunac-mascot {
+  top: -50px;
+  left: 16px;
+}
+
+.lunac-paste-drawer--left {
+  width: 240px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  max-height: 410px;
+  border: 1px solid var(--lunac-border);
+  border-radius: 12px;
+  background: var(--lunac-surface);
+  overflow: hidden;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.38);
+}
+
+.lunac-paste-drawer--left .lunac-paste-drawer__list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lunac-paste-drawer__bubble {
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  overflow: hidden;
+  transition: border-color 120ms ease;
+}
+
+.lunac-paste-drawer__bubble[data-expanded="true"] {
+  border-color: rgba(207, 200, 187, 0.35);
+  background: rgba(255, 255, 255, 0.055);
+}
+
+.lunac-paste-drawer__preview {
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  padding: 6px 8px;
+  max-height: 140px;
+  overflow: auto;
+  background: rgba(0, 0, 0, 0.22);
+}
+
+.lunac-paste-drawer__preview-text {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--lunac-text-muted);
+  white-space: pre-wrap;
+  word-break: break-all;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+.lunac-paste-drawer__preview-img {
+  display: block;
+  max-width: 100%;
+  max-height: 120px;
+  border-radius: 4px;
+  object-fit: contain;
+}
+
+.lunac-paste-drawer__dock {
+  height: 34px;
+  min-height: 34px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 10px;
+  border-top: 1px solid var(--lunac-border);
+  background: rgba(0, 0, 0, 0.24);
+  font-size: 11.5px;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-paste-drawer__dock-clear {
+  border: 0;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+
+.lunac-paste-drawer__dock-clear:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--lunac-text);
+}
+
+.lunac-settings-hotkey-btn[data-recording="true"] {
+  border-color: var(--lunac-accent);
+  color: var(--lunac-accent);
+  background: rgba(207, 200, 187, 0.12);
 }

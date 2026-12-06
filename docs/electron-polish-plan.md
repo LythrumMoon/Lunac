@@ -77,3 +77,30 @@
   3. **Minimal Thinking Status Pill (Zero Raw Reasoning)**:
      - Bottom-center frosted status capsule (`rgba(20,20,24,0.82)`, `backdrop-filter: blur(8px)`) showing a pulsing dot + **`AI 正在思考…`** between actions (strictly never displaying raw reasoning text), switching to **`正在点击…` / `正在滚动…` / `正在加载…`** during actions, with a right-aligned **`手动接管 / 停止`** button.
   4. **Zero Idle Overhead**: Mount overlay only while a browser task is active and tear down immediately on idle (`< 0.3%` active GPU, `0%` idle).
+
+
+---
+
+### `VP-08` · Preview Workspace Right-Edge Pull Tab & Window-Expansion `[PLANNED]`
+- **Goal**: Replace cramped in-window workspace splitting with a clean right-edge pull tab (preserving the left session sidebar) that expands the Electron window width outward on open instead of squeezing the chat stream.
+- **Details**:
+  1. Right-edge pull tab shows real-time status (`N 文件改动` + currently running command) even while collapsed.
+  2. Opening the preview workspace expands the Electron window width first (checking `screen.getDisplayMatching(bounds).workArea` and shifting `x` left if near the right monitor edge; only falling back to in-window split if hitting max monitor width).
+
+---
+
+### `VP-09` · Antigravity-Style Compact Action Stream & Top Workspace Universal Search `[PLANNED]`
+- **Goal**: Declutter the AI chat stream and add a VSCode/Antigravity-style top universal command/search bar in the workspace.
+- **Details**:
+  1. Collapse raw thinking blocks and verbose shell output into compact single-line action rows (e.g. `已分析 compaction.rs (L669-L694)`, `已修改 library.rs (+208/-7)`, `已运行 cargo test`), while keeping click-to-expand raw output / jump-to-diff.
+  2. Add a top workspace universal search bar (`Ctrl+P`) aggregating 4 instant sources: session titles (`chat.db`), workspace files (`file-index`), built-in commands/panels (`Review / Open File / Terminal / Browser / Side Question`), and modified file line hunks (`change_review` -> direct jump to Monaco Diff line).
+
+---
+
+### `VP-10` · Self-Bootstrap (`mind_proposals`) Root Fix, Continuous Surprise & Dual-Pane Diff Review `[PLANNED]`
+- **Goal**: Fix the two verified `mind_graph.rs` bugs (discrete 4-tier `0.70/0.85` surprise lock and 320-char raw user transcript clipping) and upgrade self-bootstrap into a Diff review workflow + pre-execution conflict sanity-check.
+- **Details**:
+  1. Extend `mind_proposals` with structured fields: `target_path`, `before_text`, `after_text` (true model-distilled suggestion), `rationale`, and `source_excerpt` (kept separate from suggestion body).
+  2. Replace discrete `SessionFacts::surprise()` tiers with continuous semantic novelty + correction/recovery weight + cross-task reuse score.
+  3. Build an independent dual-pane review panel: left pane toggles original target rule vs source conversation excerpt; right pane renders a clear Monaco Diff suggestion area with `采纳写入 / 微调采纳 / 驳回`.
+  4. Combine with Agent pre-execution 3-line conflict sanity-check and anti-pattern rule extraction on user corrections.
