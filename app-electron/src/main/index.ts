@@ -5,6 +5,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  screen,
   Tray,
 } from "electron";
 import fs from "node:fs";
@@ -18,6 +19,7 @@ import {
   readPendingExtensions,
   resolveDaemon,
 } from "./paths";
+import { ChatWindowExpansion } from "./windowExpansion";
 import { WindowPool, windowOptions, type WindowKind, type WindowLike } from "./windowPool";
 
 const isSmoke = process.argv.includes("--smoke");
@@ -275,6 +277,20 @@ async function bootstrap(): Promise<void> {
     },
   );
   pool = createPool();
+  const chatExpansion = new ChatWindowExpansion({
+    workAreaFor: (bounds) => screen.getDisplayMatching(bounds).workArea,
+  });
+  ipcMain.handle(
+    "lunac:expand-chat-window",
+    (_event, expanded: boolean): boolean => {
+      const win = pool?.get("chat") as BrowserWindow | undefined;
+      if (!win || win.isDestroyed()) {
+        chatExpansion.reset();
+        return false;
+      }
+      return chatExpansion.setExpanded(win, Boolean(expanded)).expanded;
+    },
+  );
   ipcMain.handle(
     "lunac:window",
     (_event, action: string, kind: string): boolean => {

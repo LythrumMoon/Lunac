@@ -1,16 +1,24 @@
 /**
- * Full AI window assembly (EM-11).
+ * Full AI window assembly (EM-11 / VP-08).
  *
- * Sidebar | 1400px chat stream | preview split, with the advisory pill in the
+ * Sidebar | chat stream | preview workspace, with the advisory pill in the
  * 40px header, the flush dock + input card at the bottom, and optional side
- * chat. The preview split animates via flex-basis for 200ms; the chat stream is
- * never unmounted by a toggle, so its exact scrollTop survives.
+ * chat. A right-edge pull tab toggles the preview workspace, shows live
+ * modified-file / running-command status, and asks Electron to grow the
+ * window outward instead of squeezing the stream. The preview split animates
+ * via flex-basis for 200ms; the chat stream is never unmounted by a toggle, so
+ * its exact scrollTop survives.
  */
 
 import { useState, type ReactNode } from "react";
 
 import type { AdvisorySeverity, AdvisoryStore } from "../../stores/advisoryStore";
-import type { ChatSessionMeta, SessionActivity } from "../../stores/chatStore";
+import {
+  activityForSession,
+  sessionActivityLabel,
+  type ChatSessionMeta,
+  type SessionActivity,
+} from "../../stores/chatStore";
 import { AdvisoryHeaderPill } from "./AdvisoryHeaderPill";
 import { ApprovalDock, type ApprovalRequest } from "./ApprovalDock";
 import {
@@ -81,6 +89,10 @@ export interface ChatWindowProps {
   onPreviewOpenChange?: (open: boolean) => void;
   preview?: ReactNode;
   previewTitle?: string;
+  /** Overrides the pull-tab file badge; defaults to the active session's modified files. */
+  modifiedFileCount?: number;
+  /** Overrides the pull-tab command status; defaults to the active session activity. */
+  runningCommand?: string | null;
 
   title?: string;
   pinned?: boolean;
@@ -127,6 +139,8 @@ export function ChatWindow({
   onPreviewOpenChange,
   preview,
   previewTitle: _previewTitle = "预览",
+  modifiedFileCount,
+  runningCommand,
   title = "AI 助手",
   pinned = false,
   onTogglePin,
@@ -140,6 +154,25 @@ export function ChatWindow({
   const open = previewOpen ?? internalOpen;
   const empty = turns.length === 0 && value.trim().length === 0;
 
+  const activeId = activeSessionId ?? sessionId;
+  const activeSession = sessions.find((item) => item.id === activeId) ?? null;
+  const activity =
+    activeSession !== null
+      ? activityForSession(activeSession, activities)
+      : (activities[activeId] ?? (running ? "thinking" : null));
+  const fileCount = Math.max(
+    0,
+    Math.trunc(modifiedFileCount ?? activeSession?.modifiedFiles.length ?? 0),
+  );
+  const commandStatus =
+    runningCommand !== undefined
+      ? runningCommand
+      : activity
+        ? sessionActivityLabel(activity)
+        : running
+          ? sessionActivityLabel("thinking")
+          : null;
+
   if (!visible) {
     return null;
   }
@@ -149,6 +182,10 @@ export function ChatWindow({
       setInternalOpen(next);
     }
     onPreviewOpenChange?.(next);
+    // Ask the shell to grow the window outward; a false result means the
+    // work area is already maxed out, so the in-window split is the fallback.
+    const request = window.lunac?.expandChatWindow?.(next);
+    request?.catch(() => {});
   };
 
   const headerLeading = (
@@ -199,20 +236,6 @@ export function ChatWindow({
             data-preview-open={open ? "true" : "false"}
             style={{ transitionDuration: `${CHAT_SPLIT_MS}ms` }}
           >
-            <aside
-              className="lunac-chat-window__preview"
-              aria-hidden={open ? "false" : "true"}
-              data-testid="chat-preview"
-            >
-              <div className="lunac-chat-window__preview-body lunac-chat-window__preview-body--flush">
-                {preview ?? (
-                  <div className="lunac-chat-window__preview-empty">
-                    AI 的产出物和修改文件会自动出现在这里
-                  </div>
-                )}
-              </div>
-            </aside>
-
             <main className="lunac-chat-window__main">
               <div className="lunac-chat-window__stream-wrap">
                 <ChatStream
@@ -280,7 +303,68 @@ export function ChatWindow({
                 )}
               </div>
             </main>
+
+            <aside
+              id="lunac-chat-preview"
+              className="lunac-chat-window__preview"
+              aria-hidden={open ? "false" : "true"}
+              data-testid="chat-preview"
+            >
+              <div className="lunac-chat-window__preview-body lunac-chat-window__preview-body--flush">
+                {preview ?? (
+                  <div className="lunac-chat-window__preview-empty">
+                    AI 的产出物和修改文件会自动出现在这里
+                  </div>
+                )}
+              </div>
+            </aside>
           </div>
+
+          <button
+            type="button"
+            className="lunac-chat-window__pull-tab"
+            data-testid="chat-preview-pull-tab"
+            data-open={open ? "true" : "false"}
+            aria-expanded={open}
+            aria-controls="lunac-chat-preview"
+            aria-label={open ? "收起预览工作区" : "展开预览工作区"}
+            onClick={() => setOpen(!open)}
+          >
+            <span className="lunac-chat-window__pull-tab-grip" aria-hidden="true">
+              <svg width="10" height="10" viewBox="0 0 24 24">
+                <path
+                  d="M9 5l7 7l-7 7"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </span>
+            <span className="lunac-chat-window__pull-tab-label">预览</span>
+            {fileCount > 0 ? (
+              <span
+                className="lunac-chat-window__pull-tab-files"
+                data-testid="pull-tab-files"
+                title={`${fileCount} 个文件已修改`}
+              >
+                {fileCount}
+              </span>
+            ) : null}
+            {commandStatus ? (
+              <span
+                className="lunac-chat-window__pull-tab-command"
+                data-testid="pull-tab-command"
+                title={commandStatus}
+              >
+                <span className="lunac-chat-window__pull-tab-dot" aria-hidden="true" />
+                <span className="lunac-chat-window__pull-tab-command-text">
+                  {commandStatus}
+                </span>
+              </span>
+            ) : null}
+          </button>
         </div>
 
         {sideChat}

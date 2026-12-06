@@ -2179,10 +2179,12 @@ button {
 }
 
 .lunac-chat-window__workspace {
+  position: relative;
   display: flex;
   flex: 1;
   min-width: 0;
   min-height: 0;
+  padding-right: 22px;
 }
 
 .lunac-chat-window__split {
@@ -2277,7 +2279,7 @@ button {
   min-width: 0;
   overflow: hidden;
   opacity: 0;
-  border-right: var(--lunac-border-width) solid transparent;
+  border-left: var(--lunac-border-width) solid transparent;
   background: var(--lunac-surface);
   transition: flex-basis 200ms var(--lunac-ease-out),
     width 200ms var(--lunac-ease-out), opacity 200ms var(--lunac-ease-out),
@@ -2288,7 +2290,7 @@ button {
   flex: 0 0 44%;
   width: 44%;
   opacity: 1;
-  border-right-color: var(--lunac-border);
+  border-left-color: var(--lunac-border);
 }
 
 .lunac-chat-window__preview-head {
@@ -2344,6 +2346,131 @@ button {
   height: 100%;
   color: var(--lunac-text-muted);
   font-size: 11.5px;
+}
+
+/* Right-edge pull tab: always visible, shows live file/command status. */
+.lunac-chat-window__pull-tab {
+  position: absolute;
+  top: 50%;
+  right: 0;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  width: 22px;
+  max-height: calc(100% - 28px);
+  padding: 8px 0;
+  overflow: hidden;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-right: 0;
+  border-radius: 9px 0 0 9px;
+  background: rgba(27, 30, 34, 0.94);
+  color: var(--lunac-text-muted);
+  cursor: pointer;
+  transform: translateY(-50%);
+  transition: background-color var(--lunac-motion-fast) var(--lunac-ease-out),
+    border-color var(--lunac-motion-fast) var(--lunac-ease-out),
+    color var(--lunac-motion-fast) var(--lunac-ease-out);
+  -webkit-app-region: no-drag;
+}
+
+.lunac-chat-window__pull-tab:hover,
+.lunac-chat-window__pull-tab[data-open="true"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.45);
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text);
+}
+
+.lunac-chat-window__pull-tab:focus-visible {
+  outline: 1px solid rgba(var(--lunac-accent-rgb), 0.65);
+  outline-offset: -1px;
+}
+
+.lunac-chat-window__pull-tab-grip {
+  display: inline-flex;
+  flex: none;
+  color: var(--lunac-text-muted);
+  transition: transform var(--lunac-motion-fast) var(--lunac-ease-out),
+    color var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-chat-window__pull-tab:hover .lunac-chat-window__pull-tab-grip,
+.lunac-chat-window__pull-tab[data-open="true"] .lunac-chat-window__pull-tab-grip {
+  color: var(--lunac-accent);
+}
+
+.lunac-chat-window__pull-tab[data-open="true"] .lunac-chat-window__pull-tab-grip {
+  transform: rotate(180deg);
+}
+
+.lunac-chat-window__pull-tab-label {
+  flex: none;
+  color: var(--lunac-text-dim);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.16em;
+  writing-mode: vertical-rl;
+}
+
+.lunac-chat-window__pull-tab-files {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 3px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.4);
+  border-radius: 999px;
+  background: rgba(var(--lunac-accent-rgb), 0.16);
+  color: var(--lunac-accent);
+  font-size: 9px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.lunac-chat-window__pull-tab-command {
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  min-height: 0;
+  color: var(--lunac-accent);
+  font-size: 9.5px;
+  line-height: 1.2;
+}
+
+.lunac-chat-window__pull-tab-command-text {
+  max-height: 132px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  writing-mode: vertical-rl;
+}
+
+.lunac-chat-window__pull-tab-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--lunac-accent);
+  box-shadow: 0 0 0 3px rgba(var(--lunac-accent-rgb), 0.12);
+  animation: lunac-pull-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes lunac-pull-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scale(0.82);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
 }
 
 /* ------------------------------------------------------------------ */
