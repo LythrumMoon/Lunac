@@ -1,8 +1,17 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { LauncherWindow } from "../src/renderer/windows/launcher/LauncherWindow";
+import {
+  CatMascot,
+  MASCOT_CALM_CYCLE_MAX_MS,
+  MASCOT_CALM_CYCLE_MIN_MS,
+  MASCOT_RHYTHM,
+  getMascotSheetConfig,
+  type MascotMode,
+  type MascotState,
+} from "../src/renderer/windows/launcher/CatMascot";
 import { PasteDrawer } from "../src/renderer/windows/launcher/PasteDrawer";
 import type { LauncherResult } from "../src/renderer/windows/launcher/ResultList";
 
@@ -221,5 +230,186 @@ describe("LauncherWindow settings + attachments", () => {
     expect(screen.getAllByRole("button", { name: "清空全部附件" })).toHaveLength(1);
     expect(screen.queryByText("已附加 2 项")).toBeNull();
     expect(screen.queryByText("清空")).toBeNull();
+  });
+});
+
+describe("CatMascot calm biological rhythm", () => {
+  const states: MascotState[] = [
+    "idle_blink",
+    "focus_alert",
+    "stretch",
+    "loaf_sleep",
+    "groom_paw",
+    "pet_purr",
+    "launch_hop",
+  ];
+  const modes: Array<Exclude<MascotMode, "off">> = ["cat", "neko-girl"];
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  function mascotElement(container: HTMLElement): HTMLElement {
+    return container.querySelector<HTMLElement>(".lunac-mascot")!;
+  }
+
+  it("keeps every 4/6-frame sprite cycle inside the calm 2.8-3.6s window", () => {
+    for (const mode of modes) {
+      for (const state of states) {
+        const config = getMascotSheetConfig(mode, state);
+        if (config.frames === 1) {
+          continue;
+        }
+        expect(config.durationMs).toBeGreaterThanOrEqual(MASCOT_CALM_CYCLE_MIN_MS);
+        expect(config.durationMs).toBeLessThanOrEqual(MASCOT_CALM_CYCLE_MAX_MS);
+        const perFrame = config.durationMs / config.frames;
+        expect(perFrame).toBeGreaterThanOrEqual(500);
+        expect(perFrame).toBeLessThanOrEqual(700);
+      }
+    }
+  });
+
+  it("renders the calm cycle duration on the sprite sheet", () => {
+    vi.useFakeTimers();
+    const { container } = render(<CatMascot modeOverride="cat" />);
+    fireEvent.click(mascotElement(container));
+    const sheet = container.querySelector<HTMLElement>(".lunac-mascot__sheet")!;
+    expect(sheet.style.animationDuration).toBe(`${MASCOT_CALM_CYCLE_MIN_MS}ms`);
+  });
+
+  it("waits a random 20-35s before its single idle action", () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const { container } = render(<CatMascot modeOverride="cat" />);
+    const mascot = mascotElement(container);
+    expect(mascot.dataset.paused).toBe("true");
+    act(() => {
+      vi.advanceTimersByTime(MASCOT_RHYTHM.idleActionMinMs - 1);
+    });
+    expect(mascot.dataset.paused).toBe("true");
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(mascot.dataset.state).toBe("idle_blink");
+    expect(mascot.dataset.paused).toBe("false");
+  });
+
+  it("can wait the full 35s upper bound", () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0.999);
+    const { container } = render(<CatMascot modeOverride="cat" />);
+    const mascot = mascotElement(container);
+    const delay =
+      MASCOT_RHYTHM.idleActionMinMs +
+      0.999 * (MASCOT_RHYTHM.idleActionMaxMs - MASCOT_RHYTHM.idleActionMinMs);
+    act(() => {
+      vi.advanceTimersByTime(delay - 1);
+    });
+    expect(mascot.dataset.state).toBe("idle_blink");
+    expect(mascot.dataset.paused).toBe("true");
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(mascot.dataset.state).toBe("groom_paw");
+  });
+
+  it.each([
+    [0.5, "idle_blink"],
+    [0.85, "stretch"],
+    [0.95, "groom_paw"],
+  ] as const)("maps an idle roll of %s to %s", (roll, expected) => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random")
+      .mockReturnValueOnce(0)
+      .mockReturnValueOnce(roll)
+      .mockReturnValue(0);
+    const { container } = render(<CatMascot modeOverride="cat" />);
+    act(() => {
+      vi.advanceTimersByTime(MASCOT_RHYTHM.idleActionMinMs);
+    });
+    expect(mascotElement(container).dataset.state).toBe(expected);
+  });
+
+  it("perks ears on focus entry and repeats every 8-12s while typing", () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const { container } = render(<CatMascot focused typing modeOverride="cat" />);
+    const mascot = mascotElement(container);
+    expect(mascot.dataset.state).toBe("focus_alert");
+    expect(mascot.dataset.paused).toBe("false");
+    act(() => {
+      vi.advanceTimersByTime(MASCOT_CALM_CYCLE_MIN_MS);
+    });
+    expect(mascot.dataset.paused).toBe("true");
+    act(() => {
+      vi.advanceTimersByTime(
+        MASCOT_RHYTHM.typingPerkMinMs - MASCOT_CALM_CYCLE_MIN_MS - 1,
+      );
+    });
+    expect(mascot.dataset.paused).toBe("true");
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(mascot.dataset.paused).toBe("false");
+  });
+
+  it("uses the 12s upper bound for the typing ear perk", () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0.999);
+    const { container } = render(<CatMascot focused typing modeOverride="cat" />);
+    const mascot = mascotElement(container);
+    const delay =
+      MASCOT_RHYTHM.typingPerkMinMs +
+      0.999 * (MASCOT_RHYTHM.typingPerkMaxMs - MASCOT_RHYTHM.typingPerkMinMs);
+    act(() => {
+      vi.advanceTimersByTime(MASCOT_CALM_CYCLE_MIN_MS);
+    });
+    act(() => {
+      vi.advanceTimersByTime(delay - MASCOT_CALM_CYCLE_MIN_MS - 1);
+    });
+    expect(mascot.dataset.paused).toBe("true");
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(mascot.dataset.paused).toBe("false");
+  });
+
+  it("enters loaf_sleep after 90s idle and replays a gentle cycle every 20s", () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const { container } = render(<CatMascot modeOverride="cat" />);
+    const mascot = mascotElement(container);
+    act(() => {
+      vi.advanceTimersByTime(MASCOT_RHYTHM.sleepAfterMs + 25);
+    });
+    expect(mascot.dataset.state).toBe("loaf_sleep");
+    expect(mascot.dataset.paused).toBe("false");
+    act(() => {
+      vi.advanceTimersByTime(MASCOT_CALM_CYCLE_MIN_MS);
+    });
+    expect(mascot.dataset.paused).toBe("true");
+    act(() => {
+      vi.advanceTimersByTime(MASCOT_RHYTHM.sleepCycleMs - MASCOT_CALM_CYCLE_MIN_MS);
+    });
+    expect(mascot.dataset.paused).toBe("false");
+  });
+
+  it("still purrs with a heart on direct click", () => {
+    vi.useFakeTimers();
+    const { container } = render(<CatMascot modeOverride="cat" />);
+    const mascot = mascotElement(container);
+    fireEvent.click(mascot);
+    expect(mascot.dataset.state).toBe("pet_purr");
+    expect(container.querySelector(".lunac-mascot__heart")).not.toBeNull();
+    act(() => {
+      vi.advanceTimersByTime(MASCOT_RHYTHM.heartMs);
+    });
+    expect(container.querySelector(".lunac-mascot__heart")).toBeNull();
+    act(() => {
+      vi.advanceTimersByTime(MASCOT_CALM_CYCLE_MIN_MS - MASCOT_RHYTHM.heartMs);
+    });
+    expect(mascot.dataset.state).toBe("idle_blink");
   });
 });

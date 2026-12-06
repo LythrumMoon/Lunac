@@ -6256,24 +6256,28 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   transform: none;
 }
 
+.lunac-mascot[data-state="idle_blink"][data-paused="false"] {
+  animation: lunac-cat-sway 2.8s ease-in-out 1;
+}
+
 .lunac-mascot[data-state="focus_alert"] {
   transform: none;
 }
 
 .lunac-mascot[data-state="stretch"] {
-  animation: lunac-cat-stretch 1.8s ease-in-out 1;
+  animation: lunac-cat-stretch 2.8s ease-in-out 1;
 }
 
 .lunac-mascot[data-state="loaf_sleep"] {
-  animation: lunac-cat-sleep 4.2s steps(3) infinite;
+  animation: lunac-cat-sleep 5.6s ease-in-out infinite;
 }
 
 .lunac-mascot[data-state="groom_paw"] {
-  animation: lunac-cat-groom 1.6s steps(4) 1;
+  animation: lunac-cat-groom 2.8s steps(4) 1;
 }
 
 .lunac-mascot[data-state="pet_purr"] {
-  animation: lunac-cat-purr 0.28s steps(2) infinite;
+  animation: lunac-cat-purr 1.2s steps(2) infinite;
 }
 
 .lunac-mascot[data-state="launch_hop"] {
@@ -6291,6 +6295,12 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
 @keyframes lunac-cat-breathe {
   0%, 100% { transform: scaleY(1); }
   50% { transform: scaleY(1.025); }
+}
+
+@keyframes lunac-cat-sway {
+  0%, 100% { transform: rotate(0deg); }
+  35% { transform: rotate(-1.2deg) translateY(-1px); }
+  70% { transform: rotate(1deg); }
 }
 
 @keyframes lunac-cat-sleep {
@@ -6329,7 +6339,7 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   font-weight: 700;
   color: rgba(234, 211, 122, 0.85);
   font-family: monospace;
-  animation: lunac-float-up 2.2s steps(5) infinite;
+  animation: lunac-float-up 3.6s steps(5) infinite;
 }
 
 .lunac-mascot__heart {
