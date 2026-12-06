@@ -1,0 +1,150 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
+
+import { ChatWindow } from "../src/renderer/windows/chat/ChatWindow";
+import { SideChatController, SideChatDrawer } from "../src/renderer/windows/chat/SideChatDrawer";
+import type { ChatTurn } from "../src/renderer/windows/chat/ChatStream";
+import { PreviewPanel } from "../src/renderer/windows/preview/PreviewPanel";
+import type { WorkspaceProject } from "../src/renderer/windows/preview/WorkspaceTree";
+
+afterEach(cleanup);
+
+const projects: WorkspaceProject[] = [
+  {
+    id: "p1",
+    name: "lunac",
+    workspace: "D:/work/lunac",
+    sessions: [
+      {
+        id: "s1",
+        title: "Session A",
+        files: [
+          { path: "D:/work/lunac/a.ts", status: "M", additions: 2, deletions: 1 },
+          { path: "D:/work/lunac/b.ts", status: "A", additions: 4, deletions: 0 },
+        ],
+      },
+    ],
+  },
+];
+
+const turn: ChatTurn = {
+  id: "t1",
+  revision: 1,
+  answer: "main answer",
+  completed: true,
+};
+
+describe("Batch C P1 unified preview top bar", () => {
+  it("keeps the three window controls in the chat header and the preview toolbar at the preview top", () => {
+    const { container } = render(
+      <ChatWindow
+        sessionId="s1"
+        turns={[turn]}
+        value="draft"
+        onChange={() => undefined}
+        previewOpen
+        preview={<PreviewPanel storageKey={null} projects={projects} />}
+      />,
+    );
+    const chatColumn = container.querySelector(".lunac-chat-window__chat-column");
+    expect(chatColumn).not.toBeNull();
+    const header = chatColumn!.querySelector(".lunac-window-header");
+    expect(header).not.toBeNull();
+    for (const name of ["置顶", "最小化", "关闭"]) {
+      expect(within(header as HTMLElement).getByRole("button", { name })).toBeTruthy();
+    }
+
+    const preview = screen.getByTestId("chat-preview");
+    expect(preview.classList.contains("lunac-chat-window__preview")).toBe(true);
+    // Controls must not migrate into the preview pane.
+    expect(preview.querySelector(".lunac-window-header")).toBeNull();
+    // The preview's own 40px top row holds the four actions + search.
+    const top = preview.querySelector(".lunac-preview-panel__top");
+    expect(top).not.toBeNull();
+    for (const name of ["文件", "终端", "会话", "侧栏"]) {
+      expect(within(top as HTMLElement).getByRole("button", { name })).toBeTruthy();
+    }
+    const search = within(top as HTMLElement).getByRole("button", { name: "全局搜索" });
+    expect(search.closest(".lunac-preview-panel__search")).not.toBeNull();
+  });
+});
+
+describe("Batch C P2 workspace tree, tabs and terminal drawer", () => {
+  it("offers only 会话 and 所有文件 views", () => {
+    render(<PreviewPanel projects={projects} storageKey={null} defaultSidebarVisible />);
+    const tree = document.querySelector(".lunac-workspace-tree") as HTMLElement;
+    expect(within(tree).getByRole("tab", { name: "会话" })).toBeTruthy();
+    expect(within(tree).getByRole("tab", { name: "所有文件" })).toBeTruthy();
+    expect(within(tree).queryByText(/AI 改动/)).toBeNull();
+
+    fireEvent.click(within(tree).getByRole("tab", { name: "所有文件" }));
+    expect(within(tree).getByRole("button", { name: /a\.ts/ })).toBeTruthy();
+    expect(within(tree).getByRole("button", { name: /b\.ts/ })).toBeTruthy();
+  });
+
+  it("collapses the file tree from its own header", () => {
+    render(<PreviewPanel projects={projects} storageKey={null} defaultSidebarVisible />);
+    fireEvent.click(screen.getByRole("button", { name: "收起文件树" }));
+    expect(document.querySelector(".lunac-workspace-tree")).toBeNull();
+  });
+
+  it("keeps the editor visible and opens the terminal as a bottom drawer", () => {
+    render(<PreviewPanel projects={projects} storageKey={null} />);
+    fireEvent.click(screen.getByRole("button", { name: "终端" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "打开终端" }));
+
+    expect(screen.getByRole("tab", { name: "终端" })).toBeTruthy();
+    expect(document.querySelector(".lunac-preview-terminal")).not.toBeNull();
+    // The workspace view is not replaced by the terminal.
+    expect(screen.getByText("AI 的产出物和修改文件会自动出现在这里")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "关闭终端面板" }));
+    expect(document.querySelector(".lunac-preview-terminal")).toBeNull();
+    // The terminal tab survives and re-opens the drawer.
+    fireEvent.click(screen.getByRole("tab", { name: "终端" }));
+    expect(document.querySelector(".lunac-preview-terminal")).not.toBeNull();
+  });
+});
+
+describe("Batch C P3 side chat isolation", () => {
+  it("never writes side-chat state into the main transcript or composer", () => {
+    const controller = new SideChatController();
+    const { container } = render(
+      <ChatWindow
+        sessionId="s1"
+        turns={[turn]}
+        value="main draft"
+        onChange={() => undefined}
+        sideChat={<SideChatDrawer controller={controller} onClose={() => undefined} />}
+      />,
+    );
+    const mainStream = container.querySelector(".lunac-chat-stream") as HTMLElement;
+    const mainInput = screen.getByRole("textbox", { name: "消息" }) as HTMLTextAreaElement;
+    const sideInput = screen.getByRole("textbox", { name: "侧对话输入" });
+
+    fireEvent.change(sideInput, { target: { value: "side question" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送侧对话" }));
+
+    expect(controller.getSnapshot().messages.map((message) => message.text)).toContain(
+      "side question",
+    );
+    expect(mainInput.value).toBe("main draft");
+    expect(mainStream.textContent).not.toContain("side question");
+    controller.dispose();
+  });
+
+  it("keeps side-chat history after the drawer closes", () => {
+    const controller = new SideChatController();
+    const first = render(<SideChatDrawer controller={controller} onClose={() => undefined} />);
+    fireEvent.change(screen.getByRole("textbox", { name: "侧对话输入" }), {
+      target: { value: "remember me" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "发送侧对话" }));
+    first.unmount();
+
+    render(<SideChatDrawer controller={controller} onClose={() => undefined} />);
+    expect(screen.getByText("remember me")).toBeTruthy();
+    controller.dispose();
+  });
+});

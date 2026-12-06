@@ -1,6 +1,7 @@
 /**
- * Preview shell (EM-12): four top-left hover actions, workspace session tree,
- * draggable tabs and persistent open-tab state across hide/reopen.
+ * Preview shell (EM-12 / BF-P2): header actions with a centered universal
+ * search, collapsible workspace tree with 会话 / 所有文件 views, browser-style
+ * tabs and an embedded bottom terminal drawer.
  */
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -32,6 +33,12 @@ export const WORKSPACE_TAB: PreviewTab = {
   title: "工作区",
   kind: "workspace",
   target: "",
+};
+const TERMINAL_TAB: PreviewTab = {
+  id: "terminal",
+  title: "终端",
+  kind: "app",
+  target: "terminal",
 };
 const ALLOWED_KINDS: PreviewTabKind[] = ["workspace", "file", "app", "url"];
 
@@ -147,6 +154,8 @@ export interface PreviewPanelProps {
   /** Ctrl+P binding (default on). */
   searchShortcut?: boolean;
   renderTab?: (tab: PreviewTab) => ReactNode;
+  /** Mounts the real terminal inside the embedded bottom drawer. */
+  renderTerminal?: (visible: boolean) => ReactNode;
   className?: string;
 }
 
@@ -220,6 +229,7 @@ export function PreviewPanel({
   onRunSearchCommand,
   searchShortcut = true,
   renderTab,
+  renderTerminal,
   className,
 }: PreviewPanelProps) {
   const bootstrap = useRef<PreviewTabState | null>(null);
@@ -240,6 +250,7 @@ export function PreviewPanel({
   const [menu, setMenu] = useState<PreviewAction | null>(null);
   const [sidebarVisible, setSidebarVisible] = useState(defaultSidebarVisible);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [terminalOpen, setTerminalOpen] = useState(false);
 
   const openSearch = () => {
     if (onOpenSearch) {
@@ -276,11 +287,24 @@ export function PreviewPanel({
     }
   }, [activeId, storageKey, tabs]);
 
+  // A persisted terminal tab never replaces the editor: it opens the drawer.
+  useEffect(() => {
+    if (activeId === TERMINAL_TAB.id) {
+      setTerminalOpen(true);
+      setActiveId(WORKSPACE_TAB.id);
+    }
+  }, [activeId]);
+
   if (!visible) {
     return null;
   }
 
-  const activeTab = tabs.find((tab) => tab.id === activeId) ?? tabs[0];
+  const terminalTab = tabs.find((tab) => tab.id === TERMINAL_TAB.id);
+  const terminalVisible = terminalOpen && Boolean(terminalTab);
+  const activeTab =
+    tabs.find((tab) => tab.id === activeId && tab.id !== TERMINAL_TAB.id) ??
+    tabs.find((tab) => tab.kind === "workspace") ??
+    tabs[0];
 
   const openFile = (path: string, title?: string) => {
     const id = `file:${path.replace(/\\/g, "/").toLowerCase()}`;
@@ -299,21 +323,31 @@ export function PreviewPanel({
   };
 
   const openTerminal = () => {
-    setTabs((current) => {
-      if (current.some((tab) => tab.id === "terminal")) {
-        return current;
-      }
-      return [...current, { id: "terminal", title: "终端", kind: "app", target: "terminal" }];
-    });
-    setActiveId("terminal");
+    setTabs((current) =>
+      current.some((tab) => tab.id === TERMINAL_TAB.id)
+        ? current
+        : [...current, { ...TERMINAL_TAB }],
+    );
+    setTerminalOpen(true);
     onOpenTerminal?.();
     setMenu(null);
+  };
+
+  const toggleTerminal = () => {
+    if (!terminalTab) {
+      openTerminal();
+      return;
+    }
+    setTerminalOpen((value) => !value);
   };
 
   const closeTab = (id: string) => {
     const tab = tabs.find((entry) => entry.id === id);
     if (!tab || tab.kind === "workspace") {
       return;
+    }
+    if (id === TERMINAL_TAB.id) {
+      setTerminalOpen(false);
     }
     const index = tabs.findIndex((entry) => entry.id === id);
     const next = tabs.filter((entry) => entry.id !== id);
@@ -482,8 +516,13 @@ export function PreviewPanel({
         <div className="lunac-preview-panel__actions">
           {(["file", "terminal", "session", "sidebar"] as PreviewAction[]).map(actionButton)}
         </div>
-        <span className="lunac-preview-panel__spacer" />
-        <UniversalSearchTrigger onPressed={openSearch} />
+        <div className="lunac-preview-panel__search">
+          <UniversalSearchTrigger
+            onPressed={openSearch}
+            className="lunac-preview-panel__search-trigger"
+            label="搜索会话、文件、命令与改动"
+          />
+        </div>
       </header>
 
       <div className="lunac-preview-panel__body">
@@ -492,6 +531,7 @@ export function PreviewPanel({
             projects={projects}
             onOpenFile={(path) => openFile(path)}
             onSelectSession={(sessionId) => onOpenSession?.(sessionId)}
+            onCollapse={() => setSidebarVisible(false)}
           />
         ) : null}
 
@@ -500,66 +540,96 @@ export function PreviewPanel({
             <TabBar
               tabs={tabs}
               activeTabId={activeId}
-              onSelect={setActiveId}
+              onSelect={(id) => {
+                if (id === TERMINAL_TAB.id) {
+                  setTerminalOpen((value) => !value);
+                  return;
+                }
+                setActiveId(id);
+              }}
               onClose={closeTab}
               onReorder={reorder}
             />
-            <div className="lunac-preview-panel__mode-switch" role="group" aria-label="工作区与终端切换">
+            <div className="lunac-preview-panel__tab-actions">
               <button
                 type="button"
-                aria-label="切换至工作区"
-                aria-pressed={activeId !== "terminal"}
-                className="lunac-preview-panel__mode-btn"
-                data-active={activeId !== "terminal" ? "true" : "false"}
-                onClick={() => setActiveId(WORKSPACE_TAB.id)}
+                className="lunac-preview-panel__terminal-toggle"
+                aria-label="终端面板"
+                aria-pressed={terminalVisible}
+                data-active={terminalVisible ? "true" : "false"}
+                title={terminalVisible ? "收起终端" : "展开终端"}
+                onClick={toggleTerminal}
               >
-                工作区
-              </button>
-              <button
-                type="button"
-                aria-label="切换至终端"
-                aria-pressed={activeId === "terminal"}
-                className="lunac-preview-panel__mode-btn"
-                data-active={activeId === "terminal" ? "true" : "false"}
-                onClick={openTerminal}
-              >
-                <span className="lunac-preview-panel__term-dot" data-live={tabs.some((t) => t.id === "terminal") ? "true" : "false"} />
-                终端
+                <ActionIcon action="terminal" />
+                <span>终端</span>
               </button>
             </div>
           </div>
-          <div className="lunac-preview-panel__content">
-            {activeTab.kind === "workspace" ? (
-              <div className="lunac-preview-panel__empty">
-                <div className="lunac-preview-panel__empty-text">
-                  AI 的产出物和修改文件会自动出现在这里
+
+          <div className="lunac-preview-panel__editor">
+            <div className="lunac-preview-panel__content">
+              {activeTab.kind === "workspace" ? (
+                <div className="lunac-preview-panel__empty">
+                  <div className="lunac-preview-panel__empty-text">
+                    AI 的产出物和修改文件会自动出现在这里
+                  </div>
+                  <div className="lunac-preview-panel__empty-actions">
+                    <button
+                      type="button"
+                      className="lunac-preview-panel__quick"
+                      onClick={() => {
+                        onOpenPicker?.();
+                      }}
+                    >
+                      打开文件
+                    </button>
+                    <button
+                      type="button"
+                      className="lunac-preview-panel__quick"
+                      onClick={openTerminal}
+                    >
+                      打开终端
+                    </button>
+                  </div>
                 </div>
-                <div className="lunac-preview-panel__empty-actions">
+              ) : renderTab ? (
+                renderTab(activeTab)
+              ) : (
+                <div className="lunac-preview-panel__file-placeholder">
+                  {activeTab.target || activeTab.title}
+                </div>
+              )}
+            </div>
+
+            {terminalVisible ? (
+              <section className="lunac-preview-terminal" aria-label="内嵌终端">
+                <header className="lunac-preview-terminal__head">
+                  <span className="lunac-preview-terminal__dot" aria-hidden="true" />
+                  <span className="lunac-preview-terminal__title">终端</span>
+                  <span className="lunac-preview-terminal__shell">PowerShell</span>
+                  <span className="lunac-preview-terminal__spacer" />
                   <button
                     type="button"
-                    className="lunac-preview-panel__quick"
-                    onClick={() => {
-                      onOpenPicker?.();
-                    }}
+                    className="lunac-preview-terminal__action"
+                    aria-label="关闭终端面板"
+                    title="关闭终端面板"
+                    onClick={() => setTerminalOpen(false)}
                   >
-                    打开文件
+                    ×
                   </button>
-                  <button
-                    type="button"
-                    className="lunac-preview-panel__quick"
-                    onClick={openTerminal}
-                  >
-                    打开终端
-                  </button>
+                </header>
+                <div className="lunac-preview-terminal__body">
+                  {renderTerminal ? (
+                    renderTerminal(true)
+                  ) : (
+                    <div className="lunac-preview-terminal__hint">
+                      <span className="lunac-preview-terminal__prompt">PS D:\workspace&gt;</span>
+                      <span className="lunac-preview-terminal__cursor" aria-hidden="true" />
+                    </div>
+                  )}
                 </div>
-              </div>
-            ) : renderTab ? (
-              renderTab(activeTab)
-            ) : (
-              <div className="lunac-preview-panel__file-placeholder">
-                {activeTab.target || activeTab.title}
-              </div>
-            )}
+              </section>
+            ) : null}
           </div>
         </div>
       </div>

@@ -53,6 +53,9 @@ export interface ChatInputCardProps {
   onRunModeChange?: (mode: RunMode) => void;
   /** Opens the universal workspace search from the input toolbar. */
   onOpenSearch?: () => void;
+  /** Toggles the independent side-question drawer. */
+  sideChatOpen?: boolean;
+  onOpenSideChat?: () => void;
   minLines?: number;
 }
 
@@ -147,6 +150,8 @@ export function ChatInputCard({
   runMode = "allowlist",
   onRunModeChange,
   onOpenSearch,
+  sideChatOpen = false,
+  onOpenSideChat,
   minLines = 6,
 }: ChatInputCardProps) {
   const [personaOpen, setPersonaOpen] = useState(false);
@@ -467,6 +472,34 @@ export function ChatInputCard({
             >
               <circle cx="11" cy="11" r="6.5" />
               <path d="M16 16l5 5" />
+            </svg>
+          </button>
+        ) : null}
+
+        {onOpenSideChat ? (
+          <button
+            type="button"
+            className="lunac-input-card__icon-button"
+            aria-label="侧对话"
+            aria-pressed={sideChatOpen}
+            data-active={sideChatOpen ? "true" : "false"}
+            title={sideChatOpen ? "关闭侧对话（只读）" : "侧对话：顺手问一句（只读）"}
+            onClick={onOpenSideChat}
+          >
+            <svg
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M4 5h16v11H9l-5 4z" />
+              <path d="M8 9h8" />
+              <path d="M8 12h5" />
             </svg>
           </button>
         ) : null}

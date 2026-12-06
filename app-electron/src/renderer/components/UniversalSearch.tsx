@@ -295,12 +295,15 @@ export interface UniversalSearchTriggerProps {
   onPressed: () => void;
   disabled?: boolean;
   className?: string;
+  /** Visible placeholder text; the accessible name stays `全局搜索`. */
+  label?: string;
 }
 
 export function UniversalSearchTrigger({
   onPressed,
   disabled = false,
   className,
+  label = "搜索",
 }: UniversalSearchTriggerProps) {
   return (
     <button
@@ -326,7 +329,7 @@ export function UniversalSearchTrigger({
         <circle cx="11" cy="11" r="7" />
         <path d="M16.5 16.5L21 21" />
       </svg>
-      <span className="lunac-universal-search-trigger__label">搜索</span>
+      <span className="lunac-universal-search-trigger__label">{label}</span>
       <kbd className="lunac-universal-search-trigger__hint">Ctrl+P</kbd>
     </button>
   );

@@ -275,16 +275,17 @@ export function ChatWindow({
 
   return (
     <section className="lunac-chat-window" data-preview-open={open ? "true" : "false"}>
-      <WindowHeader
-        // The leading advisory pill already carries the `AI 助手` label; keep a
-        // custom title but do not print the default twice.
-        title={title === "AI 助手" ? "" : title}
-        leading={headerLeading}
-        pinned={pinned}
-        onTogglePin={onTogglePin}
-        onMinimize={onMinimize}
-        onClose={onClose}
-      />
+      <div className="lunac-chat-window__chat-column">
+        <WindowHeader
+          // The leading advisory pill already carries the `AI 助手` label; keep a
+          // custom title but do not print the default twice.
+          title={title === "AI 助手" ? "" : title}
+          leading={headerLeading}
+          pinned={pinned}
+          onTogglePin={onTogglePin}
+          onMinimize={onMinimize}
+          onClose={onClose}
+        />
 
       <div className="lunac-chat-window__body">
         <SessionSidebar
@@ -439,26 +440,27 @@ export function ChatWindow({
                 ) : null}
               </button>
             </main>
-
-            <aside
-              id="lunac-chat-preview"
-              className="lunac-chat-window__preview"
-              aria-hidden={open ? "false" : "true"}
-              data-testid="chat-preview"
-            >
-              <div className="lunac-chat-window__preview-body lunac-chat-window__preview-body--flush">
-                {preview ?? (
-                  <div className="lunac-chat-window__preview-empty">
-                    AI 的产出物和修改文件会自动出现在这里
-                  </div>
-                )}
-              </div>
-            </aside>
           </div>
         </div>
-
-        {sideChat}
       </div>
+      </div>
+
+      <aside
+        id="lunac-chat-preview"
+        className="lunac-chat-window__preview"
+        aria-hidden={open ? "false" : "true"}
+        data-testid="chat-preview"
+      >
+        <div className="lunac-chat-window__preview-body lunac-chat-window__preview-body--flush">
+          {preview ?? (
+            <div className="lunac-chat-window__preview-empty">
+              AI 的产出物和修改文件会自动出现在这里
+            </div>
+          )}
+        </div>
+      </aside>
+
+      {sideChat}
 
       {advisoryStore ? (
         <div className="lunac-chat-window__advisories" data-testid="advisory-layer">

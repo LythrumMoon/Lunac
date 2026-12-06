@@ -37,6 +37,7 @@ import {
   FilePickerModal,
   type FilePickerListing,
 } from "./chat/FilePickerModal";
+import { SideChatController, SideChatDrawer } from "./chat/SideChatDrawer";
 import { LauncherWindow, type LauncherDetailScope } from "./launcher/LauncherWindow";
 import {
   buildEmptyQueryResults,
@@ -50,6 +51,7 @@ import { ProxyWindow } from "./plugins/ProxyWindow";
 import { ToolboxWindow } from "./plugins/ToolboxWindow";
 import { TuningWindow } from "./plugins/TuningWindow";
 import { PreviewPanel } from "./preview/PreviewPanel";
+import { TerminalView } from "./preview/TerminalView";
 import type { WorkspaceProject } from "./preview/WorkspaceTree";
 import { AiSettingsWindow } from "./settings/AiSettingsWindow";
 import { SettingsWindow } from "./settings/SettingsWindow";
@@ -460,6 +462,23 @@ function ChatHost() {
   const [activeModelId, setActiveModelId] = useState("");
   const [thinkingEffort, setThinkingEffort] = useState<ThinkingEffort>("medium");
   const [runMode, setRunMode] = useState<RunMode>("allowlist");
+  const [sideChatOpen, setSideChatOpen] = useState(false);
+
+  // The side-question session owns its own controller/transcript; it only ever
+  // reads a snapshot of the main turns and never writes back into them.
+  const turnsRef = useRef(turns);
+  turnsRef.current = turns;
+  const sideControllerRef = useRef<SideChatController | null>(null);
+  if (sideControllerRef.current === null) {
+    sideControllerRef.current = new SideChatController({
+      contextSnapshot: () => ({
+        messages: turnsRef.current
+          .filter((turn) => typeof turn.user === "string" && turn.user.trim().length > 0)
+          .map((turn) => ({ role: "user", content: turn.user as string })),
+      }),
+    });
+  }
+  const sideController = sideControllerRef.current;
 
   const searchItems = useMemo(
     () =>
@@ -896,6 +915,64 @@ function ChatHost() {
     }
   }, [turns, send]);
 
+  useEffect(() => {
+    sideController.setSender((text) => {
+      if (!client) {
+        return false;
+      }
+      client
+        .agentStart("side")
+        .catch(() => {})
+        .finally(() => {
+          client
+            .agentSend("side", {
+              line: JSON.stringify({
+                type: "user",
+                message: { role: "user", content: text },
+              }),
+            })
+            .catch(() => sideController.finish("（侧对话发送失败）"));
+        });
+      return true;
+    });
+    return () => sideController.setSender(null);
+  }, [client, sideController]);
+
+  useEffect(() => {
+    if (!sideChatOpen || !handshake || typeof WebSocket === "undefined") {
+      return;
+    }
+    // The side slot has its own socket and transcript: main chat events never
+    // flow through here and side events never touch `turns`.
+    const ws = new WebSocket(agentWsUrl(handshake, "side"));
+    ws.onmessage = (event) => {
+      try {
+        const parsed = JSON.parse(String(event.data)) as Record<string, unknown>;
+        const ev = (parsed.event as Record<string, unknown> | undefined) ?? parsed;
+        const text =
+          typeof ev.delta === "string"
+            ? ev.delta
+            : typeof ev.text === "string"
+              ? ev.text
+              : "";
+        if (text) {
+          sideController.receiveDelta(text);
+        }
+        if (ev.type === "result" || ev.type === "turn_end" || ev.subtype === "success") {
+          sideController.finish(typeof ev.result === "string" ? ev.result : undefined);
+        }
+      } catch {
+        // ignore malformed frame
+      }
+    };
+    return () => {
+      ws.onmessage = null;
+      ws.close();
+    };
+  }, [handshake, sideChatOpen, sideController]);
+
+  useEffect(() => () => sideController.dispose(), [sideController]);
+
   return (
     <>
       <ChatWindow
@@ -935,12 +1012,27 @@ function ChatHost() {
           onThinkingEffortChange: handleEffort,
           runMode,
           onRunModeChange: handleRunMode,
+          sideChatOpen,
+          onOpenSideChat: () => setSideChatOpen((open) => !open),
         }}
         searchItems={searchItems}
         onSearchSelect={onSearchSelect}
         advisoryStore={advisoryStore}
         onRetryError={retryLast}
         preview={<PreviewHost modifiedFiles={activeModifiedFiles} />}
+        sideChat={
+          sideChatOpen ? (
+            <SideChatDrawer
+              controller={sideController}
+              onClose={() => setSideChatOpen(false)}
+              onStop={() => client?.agentStop("side").catch(() => {})}
+              onSync={() => sideController.syncContextNow()}
+              onQuoteToMain={(text) =>
+                setValue((current) => (current ? `${current}\n${text}` : text))
+              }
+            />
+          ) : null
+        }
         onClose={() => window.lunac?.closeWindow("chat").catch(() => {})}
       />
 
@@ -1008,7 +1100,7 @@ function PetHost() {
 }
 
 function PreviewHost({ modifiedFiles = [] }: { modifiedFiles?: readonly string[] }) {
-  const { client } = useDaemonConnection();
+  const { handshake, client } = useDaemonConnection();
   const [projects, setProjects] = useState<WorkspaceProject[]>([]);
   const [hunks, setHunks] = useState<ChangeReviewFile[]>([]);
 
@@ -1102,7 +1194,23 @@ function PreviewHost({ modifiedFiles = [] }: { modifiedFiles?: readonly string[]
     };
   }, [client]);
 
-  return <PreviewPanel projects={projects} searchHunks={hunks} />;
+  return (
+    <PreviewPanel
+      projects={projects}
+      searchHunks={hunks}
+      renderTerminal={
+        handshake
+          ? () => (
+              <TerminalView
+                sessionId="preview"
+                handshake={handshake}
+                className="lunac-preview-terminal__xterm"
+              />
+            )
+          : undefined
+      }
+    />
+  );
 }
 
 const SEARCH_ENGINES = [

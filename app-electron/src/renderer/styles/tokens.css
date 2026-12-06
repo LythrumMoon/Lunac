@@ -1323,6 +1323,11 @@ button {
   color: var(--lunac-text);
 }
 
+.lunac-input-card__icon-button[data-active="true"] {
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-accent);
+}
+
 .lunac-input-card__efforts {
   display: inline-flex;
   gap: 2px;
@@ -2274,10 +2279,20 @@ button {
 .lunac-chat-window {
   position: relative;
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
   height: 100%;
   min-height: 0;
   background: var(--lunac-background);
+}
+
+/* The chat column owns the window header, so the pin/minimize/close controls
+   stay pinned to the chat/preview divider instead of the preview's far edge. */
+.lunac-chat-window__chat-column {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
 }
 
 .lunac-chat-window__advisories {
@@ -2478,7 +2493,7 @@ button {
     border-color 200ms var(--lunac-ease-out);
 }
 
-.lunac-chat-window__split[data-preview-open="true"] .lunac-chat-window__preview {
+.lunac-chat-window[data-preview-open="true"] .lunac-chat-window__preview {
   flex: 0 0 44%;
   width: 44%;
   opacity: 1;
@@ -2695,21 +2710,53 @@ button {
   background: var(--lunac-surface);
 }
 
+/* Same 40px height and exact background as the window header: when Preview is
+   open this row visually continues the top bar to the right of the divider. */
 .lunac-preview-panel__top {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 40px;
-  min-height: 40px;
+  height: var(--lunac-window-header-height);
+  min-height: var(--lunac-window-header-height);
   padding: 0 8px;
-  border-bottom: var(--lunac-border-width) solid var(--lunac-border);
-  background: var(--lunac-surface);
+  border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
+  background: var(--lunac-surface-nav);
+  -webkit-app-region: drag;
 }
 
 .lunac-preview-panel__actions {
   display: flex;
   align-items: center;
   gap: 4px;
+  -webkit-app-region: no-drag;
+}
+
+.lunac-preview-panel__search {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  display: flex;
+  width: 450px;
+  max-width: calc(100% - 156px);
+  transform: translate(-50%, -50%);
+  -webkit-app-region: no-drag;
+}
+
+.lunac-preview-panel__search-trigger {
+  width: 100%;
+  height: 28px;
+  justify-content: flex-start;
+  border-radius: 8px;
+}
+
+.lunac-preview-panel__search-trigger .lunac-universal-search-trigger__label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .lunac-preview-panel__action {
@@ -2828,40 +2875,59 @@ button {
   font-size: 12px;
 }
 
+/* Browser-style file tabs: rounded top corners, active tab merges into the
+   editor below, one hairline between neighbours. */
 .lunac-preview-tabs {
   display: flex;
-  align-items: stretch;
-  gap: 2px;
-  height: 40px;
-  min-height: 40px;
-  padding: 0 6px;
+  align-items: flex-end;
+  gap: 1px;
+  height: 100%;
+  min-height: 0;
+  padding: 4px 6px 0;
   overflow-x: auto;
-  border-bottom: var(--lunac-border-width) solid var(--lunac-border);
-  background: var(--lunac-surface);
+  overflow-y: hidden;
+  background: var(--lunac-surface-nav);
 }
 
 .lunac-preview-tab {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
+  height: calc(100% - 4px);
   min-width: 0;
-  max-width: 180px;
-  padding: 0 8px;
-  border-bottom: 2px solid transparent;
-  color: var(--lunac-text-dim);
+  max-width: 190px;
+  padding: 0 8px 0 10px;
+  border: var(--lunac-border-width) solid transparent;
+  border-bottom: 0;
+  border-radius: 7px 7px 0 0;
+  color: var(--lunac-text-muted);
   font-size: 11.5px;
   cursor: grab;
   user-select: none;
+  transition: background-color var(--lunac-motion-fast) var(--lunac-ease-out),
+    color var(--lunac-motion-fast) var(--lunac-ease-out);
 }
 
 .lunac-preview-tab:hover {
-  background: rgba(var(--lunac-accent-rgb), 0.08);
+  background: rgba(var(--lunac-accent-rgb), 0.07);
+  color: var(--lunac-text-dim);
 }
 
 .lunac-preview-tab[data-active="true"] {
-  border-bottom-color: var(--lunac-accent);
-  background: var(--lunac-surface-hover);
+  border-color: var(--lunac-border);
+  background: var(--lunac-surface);
   color: var(--lunac-text);
+}
+
+.lunac-preview-tab[data-active="true"]::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1px;
+  background: var(--lunac-surface);
 }
 
 .lunac-preview-tab__title {
@@ -2893,13 +2959,81 @@ button {
 }
 
 .lunac-workspace-tree {
+  display: flex;
+  flex-direction: column;
   width: 240px;
   flex: none;
   min-height: 0;
-  overflow-y: auto;
-  padding: 4px 0;
+  overflow: hidden;
   border-right: var(--lunac-border-width) solid var(--lunac-border);
   background: var(--lunac-surface-nav);
+}
+
+.lunac-workspace-tree__head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 34px;
+  min-height: 34px;
+  padding: 0 4px 0 8px;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
+}
+
+.lunac-workspace-tree__tabs {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.lunac-workspace-tree__tab {
+  height: 24px;
+  padding: 0 9px;
+  border: var(--lunac-border-width) solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.lunac-workspace-tree__tab:hover {
+  color: var(--lunac-text-dim);
+}
+
+.lunac-workspace-tree__tab[data-active="true"] {
+  border-color: var(--lunac-border);
+  background: rgba(var(--lunac-accent-rgb), 0.1);
+  color: var(--lunac-text);
+}
+
+.lunac-workspace-tree__collapse {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  cursor: pointer;
+}
+
+.lunac-workspace-tree__collapse:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+}
+
+.lunac-workspace-tree__content {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 0;
 }
 
 .lunac-workspace-tree__empty {
@@ -2937,6 +3071,10 @@ button {
 
 .lunac-workspace-tree__file {
   padding-left: 38px;
+}
+
+.lunac-workspace-tree__file--flat {
+  padding-left: 10px;
 }
 
 .lunac-workspace-tree__indicator {
@@ -6708,14 +6846,16 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   cursor: default;
 }
 
-/* Preview flush body + right-pinned Workspace | Terminal switcher */
+/* Preview flush body, browser tab strip + embedded terminal drawer */
 .lunac-chat-window__preview-body--flush {
   padding: 0;
 }
 
 .lunac-preview-panel__tabstrip {
   display: flex;
-  align-items: center;
+  align-items: stretch;
+  height: 36px;
+  min-height: 36px;
   border-bottom: 1px solid var(--lunac-border);
   background: var(--lunac-surface-nav);
 }
@@ -6726,47 +6866,151 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   border-bottom: 0;
 }
 
-.lunac-preview-panel__mode-switch {
-  display: inline-flex;
+.lunac-preview-panel__tab-actions {
+  display: flex;
   align-items: center;
-  gap: 2px;
-  margin: 0 8px;
-  padding: 2px;
-  border-radius: 7px;
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid rgba(255, 255, 255, 0.07);
   flex: none;
+  padding: 0 6px;
+  border-left: 1px solid var(--lunac-divider);
 }
 
-.lunac-preview-panel__mode-btn {
+.lunac-preview-panel__terminal-toggle {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 22px;
-  padding: 0 9px;
-  border: 0;
-  border-radius: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border: var(--lunac-border-width) solid transparent;
+  border-radius: 6px;
   background: transparent;
   color: var(--lunac-text-muted);
-  font-size: 11.5px;
+  font-size: 11px;
   cursor: pointer;
 }
 
-.lunac-preview-panel__mode-btn[data-active="true"] {
-  background: rgba(255, 255, 255, 0.12);
-  color: #f4f4f5;
-  font-weight: 500;
+.lunac-preview-panel__terminal-toggle:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.08);
+  color: var(--lunac-text-dim);
 }
 
-.lunac-preview-panel__term-dot {
-  width: 6px;
-  height: 6px;
+.lunac-preview-panel__terminal-toggle[data-active="true"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.35);
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+}
+
+.lunac-preview-panel__editor {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.lunac-preview-terminal {
+  display: flex;
+  flex: 0 0 38%;
+  flex-direction: column;
+  min-height: 120px;
+  max-height: 60%;
+  border-top: 1px solid var(--lunac-border);
+  background: var(--lunac-terminal);
+}
+
+.lunac-preview-terminal__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 4px 0 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-preview-terminal__dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.25);
+  background: var(--lunac-success);
+  box-shadow: 0 0 0 3px rgba(111, 207, 151, 0.12);
 }
 
-.lunac-preview-panel__term-dot[data-live="true"] {
-  background: #4ade80;
+.lunac-preview-terminal__title {
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.lunac-preview-terminal__shell {
+  color: var(--lunac-text-muted);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 10px;
+}
+
+.lunac-preview-terminal__spacer {
+  flex: 1;
+}
+
+.lunac-preview-terminal__action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.lunac-preview-terminal__action:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+}
+
+.lunac-preview-terminal__body {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  padding: 6px;
+}
+
+.lunac-preview-terminal__hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  padding: 0 4px;
+  color: var(--lunac-text-dim);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 12px;
+}
+
+.lunac-preview-terminal__prompt {
+  color: var(--lunac-success);
+}
+
+.lunac-preview-terminal__cursor {
+  width: 7px;
+  height: 14px;
+  background: var(--lunac-text-dim);
+  animation: lunac-terminal-blink 1.1s steps(1) infinite;
+}
+
+@keyframes lunac-terminal-blink {
+  0%,
+  49% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0;
+  }
 }
 
 /* Unified Toolbox 3-tab shell */
