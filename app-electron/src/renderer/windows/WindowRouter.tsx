@@ -619,42 +619,60 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
       <header className="lunac-settings-pane__head">
         <h2>常规</h2>
       </header>
-      <div className="lunac-settings-pane__body">
-        <div className="lunac-settings-group">
-          <div className="lunac-settings-group__title">启动与系统</div>
-          <label className="lunac-settings-row">
-            <span className="lunac-settings-row__meta">
-              <span className="lunac-settings-row__label">开机自动启动</span>
-              <span className="lunac-settings-row__desc">登录系统后后台静默驻留托盘</span>
-            </span>
-            <input type="checkbox" checked={autoStart} onChange={toggleAutoStart} />
-          </label>
-          <div className="lunac-settings-row">
-            <span className="lunac-settings-row__meta">
-              <span className="lunac-settings-row__label">呼出全局热键</span>
-              <span className="lunac-settings-row__desc">默认 Alt+Space，保存后生效</span>
-            </span>
-            <span className="lunac-settings-row__actions">
-              <input
-                className="lunac-settings-input"
-                aria-label="全局热键"
-                value={hotkey}
-                onChange={(e) => setHotkey(e.target.value)}
-              />
-              <button type="button" className="lunac-btn" onClick={saveHotkey}>
-                保存
-              </button>
-            </span>
-          </div>
-          <label className="lunac-settings-row">
-            <span className="lunac-settings-row__meta">
-              <span className="lunac-settings-row__label">自动检查更新</span>
-              <span className="lunac-settings-row__desc">启动时检查 GitHub Release 新版本</span>
-            </span>
-            <input type="checkbox" checked={autoUpdate} onChange={toggleAutoUpdate} />
-          </label>
-          {statusNote ? <div className="lunac-settings-note">{statusNote}</div> : null}
+      <div className="lunac-settings-pane__body lunac-settings-pane__body--open">
+        <div className="lunac-settings-open-row">
+          <span className="lunac-settings-row__label">热键设置</span>
+          <span className="lunac-settings-row__actions">
+            <input
+              className="lunac-settings-hotkey-btn"
+              aria-label="全局热键"
+              value={hotkey}
+              onChange={(e) => setHotkey(e.target.value)}
+              onBlur={saveHotkey}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  saveHotkey();
+                }
+              }}
+            />
+          </span>
         </div>
+        <div className="lunac-settings-hint">点按钮后按组合键；Esc 取消。</div>
+
+        <label className="lunac-settings-open-row">
+          <span className="lunac-settings-row__label">开机自启</span>
+          <span className="lunac-switch" data-checked={autoStart ? "true" : "false"}>
+            <input type="checkbox" checked={autoStart} onChange={toggleAutoStart} />
+            <span className="lunac-switch__thumb" />
+          </span>
+        </label>
+
+        <div className="lunac-settings-open-row">
+          <span className="lunac-settings-row__label">更新</span>
+          <span className="lunac-settings-row__actions">
+            <span className="lunac-settings-version">当前版本 2.0.0</span>
+            <button type="button" className="lunac-settings-pill-btn" onClick={saveHotkey}>
+              检查更新
+            </button>
+          </span>
+        </div>
+
+        <label className="lunac-settings-open-row">
+          <span className="lunac-settings-row__label">自动更新</span>
+          <span className="lunac-switch" data-checked={autoUpdate ? "true" : "false"}>
+            <input type="checkbox" checked={autoUpdate} onChange={toggleAutoUpdate} />
+            <span className="lunac-switch__thumb" />
+          </span>
+        </label>
+        <div className="lunac-settings-hint">开启后启动时自动检查并在有新版本时安装重启。</div>
+        <div className="lunac-settings-hint">安装包下载到 D:\Lunac\cache\update。</div>
+
+        <div className="lunac-settings-open-row lunac-settings-open-row--spaced">
+          <span className="lunac-settings-row__label">数据目录</span>
+          <span className="lunac-settings-version">D:\Lunac</span>
+        </div>
+        <div className="lunac-settings-hint">配置 / 索引缓存 / 使用频次都在这里。</div>
+        {statusNote ? <div className="lunac-settings-note">{statusNote}</div> : null}
       </div>
     </section>
   );

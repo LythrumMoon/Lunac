@@ -240,7 +240,10 @@ export function ChatWindow({
                 />
                 {empty ? (
                   <div className="lunac-chat-window__welcome" data-testid="chat-welcome">
-                    <div className="lunac-chat-window__welcome-title">有什么可以帮你？</div>
+                    <div className="lunac-chat-window__welcome-title">今天想让我做点什么？</div>
+                    <div className="lunac-chat-window__welcome-sub">
+                      描述目标，或从一个快速提示开始。
+                    </div>
                     <div className="lunac-chat-window__prompt-chips">
                       {promptChips.map((prompt) => (
                         <button

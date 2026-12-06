@@ -63,18 +63,30 @@ export function SettingsWindow({
   return (
     <section className="lunac-settings-window" aria-label="设置">
       <header className="lunac-settings-window__head">
-        <span className="lunac-settings-window__title">设置</span>
-        <span className="lunac-settings-pane__spacer" />
         {onClose ? (
           <button
             type="button"
-            className="lunac-settings-window__close"
+            className="lunac-settings-window__back"
             aria-label="关闭设置"
             onClick={onClose}
           >
-            ×
+            <svg
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M19 12H5M12 19l-7-7 7-7" />
+            </svg>
           </button>
         ) : null}
+        <span className="lunac-settings-window__title">设置</span>
+        <span className="lunac-settings-pane__spacer" />
       </header>
       <div className="lunac-settings-window__body">
         <nav className="lunac-settings-nav" aria-label="设置分类">

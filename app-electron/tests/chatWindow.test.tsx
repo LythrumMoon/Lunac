@@ -151,7 +151,7 @@ describe("ChatWindow welcome state", () => {
     const onSelectPrompt = vi.fn();
     const { rerender } = renderWindow({ turns: [], value: "", onSelectPrompt });
     expect(screen.getByTestId("chat-welcome")).toBeTruthy();
-    expect(screen.getByText("有什么可以帮你？")).toBeTruthy();
+    expect(screen.getByText("今天想让我做点什么？")).toBeTruthy();
     expect(DEFAULT_PROMPT_CHIPS).toHaveLength(3);
     const chip = screen.getByRole("button", { name: DEFAULT_PROMPT_CHIPS[0] });
     fireEvent.click(chip);

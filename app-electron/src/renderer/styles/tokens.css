@@ -5298,3 +5298,260 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   color: var(--lunac-text-muted);
   font-size: 12px;
 }
+
+/* ── Flutter v1.0.5 1:1 Visual Parity Overrides (VP-02 / VP-03) ── */
+.lunac-launcher {
+  gap: 0;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: #1b1b1e;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.52);
+  overflow: hidden;
+}
+
+.lunac-launcher__searchbar {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 0 14px 0 18px;
+  box-shadow: none;
+}
+
+.lunac-launcher__input {
+  font-size: 15px;
+  color: #f2f2f4;
+}
+
+.lunac-launcher__settings {
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.lunac-launcher__avatar {
+  display: block;
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  object-fit: cover;
+}
+
+.lunac-launcher__results {
+  max-height: calc(5 * 56px);
+  border: 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 0;
+  background: transparent;
+}
+
+.lunac-launcher__row {
+  border-left: 0;
+  padding: 0 16px;
+  gap: 14px;
+}
+
+.lunac-launcher__row[data-selected="true"] {
+  border-left: 0;
+  background: rgba(255, 255, 255, 0.075);
+}
+
+.lunac-launcher__badge {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  border: 0;
+  background: rgba(255, 255, 255, 0.065);
+  color: #e6e6ea;
+}
+
+.lunac-launcher__title {
+  font-size: 15px;
+  font-weight: 600;
+  color: #f3f3f5;
+}
+
+.lunac-launcher__empty {
+  border: 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 0;
+  background: transparent;
+}
+
+.lunac-launcher__settings-view {
+  border: 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 0;
+  padding: 0;
+}
+
+/* Settings v1.0.5 open layout + 3px left white bar + M3 pill switch */
+.lunac-settings-window__back {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  margin-right: 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--lunac-text);
+  cursor: pointer;
+}
+
+.lunac-settings-window__back:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.lunac-settings-nav {
+  padding: 8px 0;
+}
+
+.lunac-settings-nav__item {
+  position: relative;
+  border-radius: 0;
+  padding: 10px 18px;
+  text-align: left;
+  font-size: 13.5px;
+}
+
+.lunac-settings-nav__item[data-active="true"] {
+  background: rgba(255, 255, 255, 0.06);
+  color: #f5f5f7;
+  font-weight: 600;
+}
+
+.lunac-settings-nav__item[data-active="true"]::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: #f0f0f2;
+}
+
+.lunac-settings-pane__body--open {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 20px 24px;
+}
+
+.lunac-settings-open-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 38px;
+  cursor: pointer;
+}
+
+.lunac-settings-open-row--spaced {
+  margin-top: 12px;
+}
+
+.lunac-settings-hint {
+  color: var(--lunac-text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+  margin-top: -2px;
+  margin-bottom: 6px;
+}
+
+.lunac-settings-version {
+  color: var(--lunac-text-muted);
+  font-size: 12.5px;
+}
+
+.lunac-settings-hotkey-btn {
+  width: 96px;
+  height: 32px;
+  padding: 0 10px;
+  text-align: center;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.04);
+  color: #f2f2f4;
+  font-size: 12.5px;
+}
+
+.lunac-settings-pill-btn {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.04);
+  color: #f2f2f4;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.lunac-settings-pill-btn:hover {
+  background: rgba(255, 255, 255, 0.10);
+}
+
+.lunac-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 42px;
+  height: 24px;
+  border-radius: 999px;
+  border: 1.5px solid rgba(255, 255, 255, 0.35);
+  background: rgba(255, 255, 255, 0.08);
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.lunac-switch input {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  margin: 0;
+  cursor: pointer;
+}
+
+.lunac-switch__thumb {
+  width: 16px;
+  height: 16px;
+  margin-left: 3px;
+  border-radius: 999px;
+  background: #d4d4d8;
+  transition: transform 140ms ease, background 140ms ease;
+}
+
+.lunac-switch[data-checked="true"] {
+  border-color: rgba(255, 255, 255, 0.65);
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.lunac-switch[data-checked="true"] .lunac-switch__thumb {
+  transform: translateX(17px);
+  background: #ffffff;
+}
+
+/* Chat v1.0.5 seamless input card & welcome subtitle */
+.lunac-chat-window__welcome-sub {
+  color: var(--lunac-text-muted);
+  font-size: 12px;
+  margin-top: 4px;
+  margin-bottom: 14px;
+}
+
+.lunac-input-card {
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: #202024;
+  padding: 6px 12px 8px;
+}
+
+.lunac-input-card__textarea {
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  padding: 8px 2px !important;
+}

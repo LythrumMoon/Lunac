@@ -337,7 +337,7 @@ export function LauncherWindow({
           aria-label="搜索"
           autoFocus
           value={query}
-          placeholder="搜索应用、文件、剪贴板…"
+          placeholder="搜索应用、文件与命令"
           onChange={(event) => setQuery(event.target.value)}
           onKeyDown={onKeyDown}
           onPaste={handlePaste}
@@ -349,20 +349,14 @@ export function LauncherWindow({
           title="设置"
           onClick={() => setSettings(true)}
         >
-          <svg
-            width="18"
-            height="18"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
-          >
-            <circle cx="12" cy="12" r="3" />
-            <path d="M19 12a7 7 0 0 0-.1-1l2-1.6l-2-3.4l-2.4 1a7 7 0 0 0-1.7-1V3h-4v2.9a7 7 0 0 0-1.7 1L6 5.9L4 9.3L6 11a7 7 0 0 0 0 2l-2 1.6l2 3.4l2.4-1a7 7 0 0 0 1.7 1V21h4v-2.9a7 7 0 0 0 1.7-1l2.4 1l2-3.4l-2-1.6a7 7 0 0 0 .1-1z" />
-          </svg>
+          <img
+            className="lunac-launcher__avatar"
+            src="./tray_icon.png"
+            alt=""
+            width={34}
+            height={34}
+            draggable={false}
+          />
         </button>
       </div>
 
