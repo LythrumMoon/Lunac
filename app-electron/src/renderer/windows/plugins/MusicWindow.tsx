@@ -4,7 +4,7 @@
  *
  * The centrepiece is a polar hit-tested vinyl record: the inner spindle is
  * inert, the cover disc edits the playlist artwork and the outer grooves
- * toggle the liner-notes tracklist. A brass tonearm parks whenever the
+ * toggle the liner-notes tracklist. A brushed-silver tonearm parks whenever the
  * tracklist is open and drops back onto the record when playback resumes.
  */
 
@@ -529,7 +529,7 @@ export function MusicWindow({
   const rippleTimers = useRef(new Map<number, number>());
   const switchTimer = useRef<number | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  const gradientId = `lunac-vinyl-gold-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  const gradientId = `lunac-vinyl-silver-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const titlePathId = `lunac-vinyl-title-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
 
   useEffect(() => themeStore.subscribe(() => setBackgroundImage(themeStore.backgroundImage)), []);
@@ -1171,9 +1171,9 @@ export function MusicWindow({
               <svg className="lunac-music__vinyl-title" viewBox="0 0 400 400" aria-hidden="true">
                 <defs>
                   <linearGradient id={gradientId} x1="0%" y1="100%" x2="100%" y2="0%">
-                    <stop offset="0%" stopColor="#c99a4a" />
-                    <stop offset="55%" stopColor="#e6cf98" />
-                    <stop offset="100%" stopColor="#c99a4a" />
+                    <stop offset="0%" stopColor="#8496ab" />
+                    <stop offset="55%" stopColor="#cdd6e0" />
+                    <stop offset="100%" stopColor="#8496ab" />
                   </linearGradient>
                   <path id={titlePathId} d="M 53 303 A 180 180 0 0 1 20 200" fill="none" />
                 </defs>
