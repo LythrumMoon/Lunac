@@ -44,6 +44,9 @@ fn run() -> Result<(), String> {
     let token = auth::new_token();
     let root = routes::data_root();
     routes::prepare(&root);
+    // Strategy 1: queued upstream extensions drain in the background; startup
+    // never waits on the network.
+    routes::market::kick_pending_installs(&root);
     let listener = TcpListener::bind(("127.0.0.1", args.port))
         .map_err(|e| format!("bind 127.0.0.1:{}: {e}", args.port))?;
     listener

@@ -1,0 +1,50 @@
+# installer-v3
+
+Standalone Rust + WebView2 installer for the Lunac v3 Windows build.
+
+## Shape
+
+- `src/lib.rs` - headless install logic (layout, migration, payload, preferences,
+  pending upstream extensions) with unit tests.
+- `src/main.rs` - frameless 640x460 WebView2 window; the only Windows UI code.
+- `src/ui/index.html` - the four-page dark wizard (inline CSS / JS).
+
+The installer follows CMD-091:
+
+- `resources/` holds the engine (`Lunac.exe`, `agent.exe`, `lunac-daemon.exe`,
+  `WebView2Loader.dll`, `locales/`).
+- Five top-level data buckets: `config/`, `state/`, `extensions/`, `workspace/`,
+  `cache/`.
+- `config/ai.json` is never overwritten, even by a payload that contains one.
+
+## Build
+
+```
+cargo build --release
+```
+
+The WebView2 runtime must be present on the machine (Windows 10/11 ships it).
+
+## Payload
+
+The installer reads a payload directory or zip from:
+
+1. `--payload <path>` (or `--payload=<path>`),
+2. `LUNAC_PAYLOAD`,
+3. `payload/` or `payload.zip` next to the installer executable.
+
+Without a payload the wizard still creates the layout and preferences, which is
+useful for UI development.
+
+## Strategy 1 upstream extensions
+
+Checked extensions are only queued in `config/plugins/pending-install.json`.
+The installer performs no network access. On first launch the daemon reads the
+file and downloads entries that carry a URL in the background; the Electron
+shell exposes the remaining queued items over IPC (`lunac:pending-extensions`).
+
+## Tests
+
+```
+cargo test
+```

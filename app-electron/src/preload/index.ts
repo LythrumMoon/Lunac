@@ -17,6 +17,8 @@ const windowKind = kindArg ? kindArg.slice("--lunac-window-kind=".length) : "lau
 contextBridge.exposeInMainWorld("lunac", {
   getDaemon: (): Promise<DaemonHandshake | null> => ipcRenderer.invoke("lunac:daemon"),
   getDataDir: (): Promise<string> => ipcRenderer.invoke("lunac:data-dir"),
+  getPendingExtensions: (): Promise<{ id: string; name?: string; status?: string }[]> =>
+    ipcRenderer.invoke("lunac:pending-extensions"),
   readFilePreview: (
     filePath: string,
   ): Promise<{ kind: "text" | "image" | "binary"; content: string; size: number }> =>

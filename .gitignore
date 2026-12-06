@@ -30,6 +30,8 @@ app/src-tauri/target-check/
 app/src-tauri/gen/
 # 自研 agent 核心（core-agent）的编译产物
 core-agent/target/
+# WebView2 安装器（installer-v3）的编译产物
+installer-v3/target/
 # 共享索引库（indexer）的编译产物
 indexer/target/
 # 调音插件的 DSP 引擎内核（tuning-engine）的编译产物

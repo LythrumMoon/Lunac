@@ -12,7 +12,12 @@ import os from "node:os";
 import path from "node:path";
 
 import { DaemonProcess, healthUrl, type DaemonHandshake } from "./daemon";
-import { daemonEnv, resolveDaemon } from "./paths";
+import {
+  daemonEnv,
+  ensureDataLayout,
+  readPendingExtensions,
+  resolveDaemon,
+} from "./paths";
 import { WindowPool, windowOptions, type WindowKind, type WindowLike } from "./windowPool";
 
 const isSmoke = process.argv.includes("--smoke");
@@ -209,6 +214,19 @@ async function bootstrap(): Promise<void> {
   Menu.setApplicationMenu(null);
   const root = resolveRoot();
 
+  // CMD-091: create the five top-level buckets and lift stray
+  // `resources/{cache,state}` without ever overwriting existing data.
+  const layout = ensureDataLayout(root);
+  if (layout.moved.length > 0 || layout.skipped.length > 0) {
+    console.log(
+      `layout migration: moved ${layout.moved.length}, kept ${layout.skipped.length} existing file(s)`,
+    );
+  }
+  const pendingExtensions = readPendingExtensions(root);
+  if (pendingExtensions.length > 0) {
+    console.log(`queued upstream extensions: ${pendingExtensions.length}`);
+  }
+
   if (isSmoke) {
     await runSmoke(root);
     return;
@@ -224,6 +242,7 @@ async function bootstrap(): Promise<void> {
 
   ipcMain.handle("lunac:daemon", (): DaemonHandshake | null => daemon?.handshake ?? null);
   ipcMain.handle("lunac:data-dir", (): string => root);
+  ipcMain.handle("lunac:pending-extensions", () => pendingExtensions);
   ipcMain.handle(
     "lunac:read-file-preview",
     (_event, filePath: string): { kind: "text" | "image" | "binary"; content: string; size: number } => {

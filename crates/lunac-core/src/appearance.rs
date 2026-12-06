@@ -927,8 +927,7 @@ mod tests {
     /// **M6 打包时要把这个目录拷到 `<exe 根>/themes`**（本测试同时是那条打包要求的依据）。
     #[test]
     fn shipped_theme_packs_parse_and_their_assets_are_present() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../assets/themes");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/themes");
         let list = scan_themes_in(&root);
         let ids: Vec<&str> = list.iter().map(|theme| theme.manifest.id.as_str()).collect();
         assert!(ids.contains(&"default"), "缺内置默认主题：{ids:?}");

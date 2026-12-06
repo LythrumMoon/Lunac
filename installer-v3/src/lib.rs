@@ -1,0 +1,666 @@
+//! Headless install logic for the Lunac v3 Windows installer.
+//!
+//! The WebView2 wizard in `main.rs` is only presentation: every filesystem
+//! decision lives here so it can be unit-tested without a window. Layout rules
+//! follow CMD-091: `resources/` holds the engine, five top-level buckets hold
+//! user / app data, and `config/ai.json` is never overwritten.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const PRODUCT_NAME: &str = "Lunac";
+pub const PRODUCT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The five canonical top-level data buckets (CMD-091).
+pub const TOP_LEVEL_BUCKETS: [&str; 5] = ["config", "state", "extensions", "workspace", "cache"];
+
+/// Extra directories the daemon and market expect inside those buckets.
+pub const NESTED_DIRECTORIES: [&str; 4] = [
+    "extensions/local",
+    "extensions/market",
+    "config/plugins",
+    "workspace/workspace",
+];
+
+/// Two-line CMD-091 preview shown on the location page.
+pub const LAYOUT_PREVIEW: [&str; 2] = [
+    "resources/   engine: Lunac.exe  agent.exe  lunac-daemon.exe  WebView2Loader.dll  locales/",
+    "config/  state/  extensions/  workspace/  cache/   5 top-level data buckets",
+];
+
+/// Files that are never replaced by a payload, even on upgrade.
+pub const PROTECTED_PAYLOAD_PATHS: [&str; 1] = ["config/ai.json"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallMode {
+    Fresh,
+    Upgrade,
+}
+
+impl InstallMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            InstallMode::Fresh => "全新安装",
+            InstallMode::Upgrade => "升级安装",
+        }
+    }
+}
+
+/// User data the installer detects and promises to keep.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PreservedData {
+    pub ai_config: bool,
+    pub chat_db: bool,
+    pub mind_db: bool,
+    pub memory_dir: bool,
+}
+
+impl PreservedData {
+    pub fn any(self) -> bool {
+        self.ai_config || self.chat_db || self.mind_db || self.memory_dir
+    }
+
+    /// Human-readable list for page 1 (only existing items).
+    pub fn labels(self) -> Vec<&'static str> {
+        let mut labels = Vec::new();
+        if self.ai_config {
+            labels.push("config/ai.json");
+        }
+        if self.chat_db {
+            labels.push("state/chat.db");
+        }
+        if self.mind_db {
+            labels.push("state/mind.db");
+        }
+        if self.memory_dir {
+            labels.push("state/memory/");
+        }
+        labels
+    }
+}
+
+/// Inspect the target directory for data worth keeping.
+pub fn preserved_data(root: &Path) -> PreservedData {
+    PreservedData {
+        ai_config: root.join("config").join("ai.json").is_file(),
+        chat_db: root.join("state").join("chat.db").is_file(),
+        mind_db: root.join("state").join("mind.db").is_file(),
+        memory_dir: root.join("state").join("memory").is_dir(),
+    }
+}
+
+/// Fresh install vs upgrade. Any preserved data or existing bucket means upgrade.
+pub fn detect_mode(root: &Path) -> InstallMode {
+    if preserved_data(root).any() {
+        return InstallMode::Upgrade;
+    }
+    let has_bucket = TOP_LEVEL_BUCKETS
+        .iter()
+        .any(|bucket| root.join(bucket).is_dir());
+    if has_bucket {
+        InstallMode::Upgrade
+    } else {
+        InstallMode::Fresh
+    }
+}
+
+/// Create the five top-level buckets plus the nested directories the app uses.
+pub fn ensure_layout(root: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(root)?;
+    for bucket in TOP_LEVEL_BUCKETS {
+        fs::create_dir_all(root.join(bucket))?;
+    }
+    for relative in NESTED_DIRECTORIES {
+        fs::create_dir_all(root.join(relative))?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MigrationReport {
+    /// Files moved from `resources/<bucket>` to the top-level bucket.
+    pub moved: Vec<String>,
+    /// Files left alone because the destination already existed.
+    pub skipped: Vec<String>,
+    /// Whether a loose `<root>/agent.exe` was removed.
+    pub removed_agent_exe: bool,
+}
+
+/// Step 3 of the install: lift stray `resources/{cache,state}` and delete the
+/// legacy loose `agent.exe`. Existing destination files always win.
+pub fn migrate_legacy(root: &Path) -> std::io::Result<MigrationReport> {
+    let mut report = MigrationReport::default();
+    for bucket in ["cache", "state"] {
+        let from = root.join("resources").join(bucket);
+        let to = root.join(bucket);
+        merge_move(root, &from, &to, &mut report)?;
+    }
+    let loose_agent = root.join("agent.exe");
+    if loose_agent.is_file() {
+        fs::remove_file(&loose_agent)?;
+        report.removed_agent_exe = true;
+    }
+    Ok(report)
+}
+
+fn merge_move(
+    root: &Path,
+    from: &Path,
+    to: &Path,
+    report: &mut MigrationReport,
+) -> std::io::Result<()> {
+    let entries = match fs::read_dir(from) {
+        Ok(entries) => entries,
+        Err(_) => return Ok(()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let source = entry.path();
+        let destination = to.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            merge_move(root, &source, &destination, report)?;
+        } else if file_type.is_file() {
+            if destination.exists() {
+                report.skipped.push(relative_text(root, &source));
+                continue;
+            }
+            fs::create_dir_all(to)?;
+            match fs::rename(&source, &destination) {
+                Ok(()) => {}
+                Err(_) => {
+                    fs::copy(&source, &destination)?;
+                    fs::remove_file(&source)?;
+                }
+            }
+            report.moved.push(relative_text(root, &source));
+        } else {
+            // Symlinks are deliberately left untouched.
+            report.skipped.push(relative_text(root, &source));
+        }
+    }
+    // Only remove the source directory when it is empty.
+    if fs::read_dir(from).map(|mut it| it.next().is_none()).unwrap_or(false) {
+        let _ = fs::remove_dir(from);
+    }
+    Ok(())
+}
+
+fn relative_text(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('/', "\\")
+}
+
+/// Initial preferences written only when the matching file does not exist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preferences {
+    pub hotkey: String,
+    /// `cat` / `girl` / `off`.
+    pub mascot_mode: String,
+    /// `google` / `bing` / `baidu`.
+    pub search_engine: String,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            hotkey: "Alt+Space".to_string(),
+            mascot_mode: "cat".to_string(),
+            search_engine: "google".to_string(),
+        }
+    }
+}
+
+/// Write initial preferences without replacing existing user choices.
+/// Returns the relative paths that were actually created.
+pub fn write_preferences(root: &Path, prefs: &Preferences) -> std::io::Result<Vec<String>> {
+    fs::create_dir_all(root.join("config"))?;
+    let mut written = Vec::new();
+    let files: [(&str, serde_json::Value); 3] = [
+        (
+            "config/hotkey.json",
+            serde_json::json!({ "combo": prefs.hotkey }),
+        ),
+        (
+            "config/search.json",
+            serde_json::json!({ "engine": prefs.search_engine }),
+        ),
+        (
+            "config/mascot.json",
+            serde_json::json!({ "mode": prefs.mascot_mode }),
+        ),
+    ];
+    for (relative, value) in files {
+        let path = root.join(relative);
+        if path.exists() {
+            continue;
+        }
+        let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string());
+        fs::write(&path, text)?;
+        written.push(relative.replace('/', "\\"));
+    }
+    Ok(written)
+}
+
+/// One upstream extension offered on page 3 (Strategy 1: queue only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtensionChoice {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+}
+
+/// Built-in upstream catalog. URLs stay empty on purpose: the installer never
+/// touches the network, and the daemon only downloads entries that have a URL.
+pub const UPSTREAM_EXTENSIONS: &[ExtensionChoice] = &[
+    ExtensionChoice {
+        id: "web-search",
+        name: "联网搜索",
+        description: "Google / Bing / 百度网页搜索兜底",
+    },
+    ExtensionChoice {
+        id: "code-review",
+        name: "代码审查",
+        description: "提交前的审查与修复建议",
+    },
+    ExtensionChoice {
+        id: "resource-hub",
+        name: "资源中心",
+        description: "从资源中心安装技能与工具",
+    },
+    ExtensionChoice {
+        id: "weather",
+        name: "天气工具",
+        description: "内置 weather 工具",
+    },
+    ExtensionChoice {
+        id: "image-pattern",
+        name: "图像模式分析",
+        description: "内置 image_pattern_analysis 工具",
+    },
+    ExtensionChoice {
+        id: "commit",
+        name: "提交助手",
+        description: "规范化提交信息",
+    },
+];
+
+/// `<root>/config/plugins/pending-install.json`.
+pub fn pending_install_path(root: &Path) -> PathBuf {
+    root.join("config").join("plugins").join("pending-install.json")
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// Merge selected extension ids into `pending-install.json`. Existing entries
+/// (including their status) are preserved; the schema matches
+/// `lunac_core::pending_install`.
+pub fn write_pending_install(root: &Path, selected: &[String]) -> std::io::Result<PathBuf> {
+    let path = pending_install_path(root);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default(),
+        Err(_) => serde_json::Value::Null,
+    };
+    if !file.is_object() {
+        file = serde_json::json!({ "version": 1, "updatedAt": now_secs(), "items": [] });
+    }
+    let object = file.as_object_mut().expect("object ensured above");
+    object.insert("version".to_string(), serde_json::json!(1));
+    object.insert("updatedAt".to_string(), serde_json::json!(now_secs()));
+    if !object.get("items").map(|items| items.is_array()).unwrap_or(false) {
+        object.insert("items".to_string(), serde_json::json!([]));
+    }
+    let items = object
+        .get_mut("items")
+        .and_then(|items| items.as_array_mut())
+        .expect("items ensured above");
+    for id in selected {
+        let Some(choice) = UPSTREAM_EXTENSIONS.iter().find(|choice| choice.id == id) else {
+            continue;
+        };
+        let exists = items
+            .iter()
+            .any(|item| item.get("id").and_then(|value| value.as_str()) == Some(choice.id));
+        if exists {
+            continue;
+        }
+        items.push(serde_json::json!({
+            "id": choice.id,
+            "name": choice.name,
+            "source": "upstream",
+            "url": "",
+            "sha256": "",
+            "status": "pending",
+            "error": "",
+            "requestedAt": now_secs(),
+        }));
+    }
+    let text = serde_json::to_string_pretty(&file).unwrap_or_else(|_| "{}".to_string());
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, text)?;
+    fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PayloadReport {
+    pub files: usize,
+    /// Protected files left untouched (for example an existing config/ai.json).
+    pub protected: Vec<String>,
+}
+
+/// Extract the payload into `<root>/cache/staging`, then merge it into the
+/// install root. `config/ai.json` is never replaced. A `None` payload means
+/// "layout only" (useful for development runs without packaged binaries).
+pub fn install_payload(root: &Path, payload: Option<&Path>) -> Result<PayloadReport, String> {
+    let Some(payload) = payload else {
+        return Ok(PayloadReport::default());
+    };
+    if !payload.exists() {
+        return Err(format!("payload not found: {}", payload.display()));
+    }
+    let staging = root
+        .join("cache")
+        .join("staging")
+        .join(format!("installer-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging).map_err(|error| format!("create staging: {error}"))?;
+    let result = (|| -> Result<PayloadReport, String> {
+        let mut report = PayloadReport::default();
+        if payload.is_dir() {
+            copy_tree(payload, &staging, &mut report)?;
+        } else {
+            extract_zip(payload, &staging, &mut report)?;
+        }
+        merge_payload(&staging, &staging, root, &mut report)?;
+        Ok(report)
+    })();
+    let _ = fs::remove_dir_all(&staging);
+    result
+}
+
+fn copy_tree(from: &Path, to: &Path, report: &mut PayloadReport) -> Result<(), String> {
+    for entry in fs::read_dir(from).map_err(|error| format!("read {}: {error}", from.display()))? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let source = entry.path();
+        let destination = to.join(entry.file_name());
+        let file_type = entry.file_type().map_err(|error| error.to_string())?;
+        if file_type.is_dir() {
+            fs::create_dir_all(&destination).map_err(|error| error.to_string())?;
+            copy_tree(&source, &destination, report)?;
+        } else if file_type.is_file() {
+            fs::create_dir_all(to).map_err(|error| error.to_string())?;
+            fs::copy(&source, &destination).map_err(|error| {
+                format!("copy {} -> {}: {error}", source.display(), destination.display())
+            })?;
+            report.files += 1;
+        }
+    }
+    Ok(())
+}
+
+fn extract_zip(zip_path: &Path, to: &Path, report: &mut PayloadReport) -> Result<(), String> {
+    let file = fs::File::open(zip_path)
+        .map_err(|error| format!("open {}: {error}", zip_path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|error| format!("read zip {}: {error}", zip_path.display()))?;
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|error| format!("zip entry {index}: {error}"))?;
+        let Some(relative) = entry.enclosed_name() else {
+            return Err(format!("zip entry escapes the install root: {}", entry.name()));
+        };
+        if relative.components().any(|part| matches!(part, Component::ParentDir)) {
+            return Err(format!("zip entry escapes the install root: {}", entry.name()));
+        }
+        let destination = to.join(&relative);
+        if entry.is_dir() {
+            fs::create_dir_all(&destination).map_err(|error| error.to_string())?;
+            continue;
+        }
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let mut output = fs::File::create(&destination)
+            .map_err(|error| format!("create {}: {error}", destination.display()))?;
+        std::io::copy(&mut entry, &mut output)
+            .map_err(|error| format!("extract {}: {error}", destination.display()))?;
+        output.flush().map_err(|error| error.to_string())?;
+        report.files += 1;
+    }
+    Ok(())
+}
+
+fn merge_payload(
+    base: &Path,
+    from: &Path,
+    to: &Path,
+    report: &mut PayloadReport,
+) -> Result<(), String> {
+    for entry in fs::read_dir(from).map_err(|error| format!("read {}: {error}", from.display()))? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let source = entry.path();
+        let destination = to.join(entry.file_name());
+        let file_type = entry.file_type().map_err(|error| error.to_string())?;
+        if file_type.is_dir() {
+            fs::create_dir_all(&destination).map_err(|error| error.to_string())?;
+            merge_payload(base, &source, &destination, report)?;
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        let relative = source.strip_prefix(base).unwrap_or(&source);
+        let relative_key = relative.to_string_lossy().replace('\\', "/");
+        if PROTECTED_PAYLOAD_PATHS.contains(&relative_key.as_str()) && destination.exists() {
+            report.protected.push(relative_key);
+            continue;
+        }
+        if destination.is_dir() {
+            continue;
+        }
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        match fs::rename(&source, &destination) {
+            Ok(()) => {}
+            Err(_) => {
+                fs::copy(&source, &destination).map_err(|error| {
+                    format!("copy {} -> {}: {error}", source.display(), destination.display())
+                })?;
+                fs::remove_file(&source).map_err(|error| error.to_string())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Uninstall helper written next to the app. Default behaviour keeps
+/// `config/` and `state/`; `-RemoveUserData` deletes them too.
+pub fn uninstall_script() -> String {
+    r#"param([switch]$RemoveUserData)
+$ErrorActionPreference = "SilentlyContinue"
+$root = Split-Path -Parent $MyInvocation.MyCommand.Path
+Get-Process Lunac, lunac-daemon, agent | Where-Object { $_.Path -and $_.Path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force
+Get-ChildItem -LiteralPath $root -Force | Where-Object { $_.Name -notin @("config", "state", "uninstall.ps1") } | Remove-Item -Recurse -Force
+if ($RemoveUserData) {
+    Remove-Item -LiteralPath (Join-Path $root "config"), (Join-Path $root "state") -Recurse -Force
+}
+Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Lunac" -Name * -Force
+Remove-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Lunac" -Force
+"#.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "lunac-installer-{tag}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn ensure_layout_creates_the_five_buckets() {
+        let temp = TempDir::new("layout");
+        ensure_layout(&temp.0).unwrap();
+        for bucket in TOP_LEVEL_BUCKETS {
+            assert!(temp.0.join(bucket).is_dir(), "missing bucket {bucket}");
+        }
+        assert!(temp.0.join("extensions/local").is_dir());
+        assert!(temp.0.join("extensions/market").is_dir());
+        assert!(temp.0.join("config/plugins").is_dir());
+    }
+
+    #[test]
+    fn migrate_lifts_resources_cache_and_state_without_overwriting() {
+        let temp = TempDir::new("migrate");
+        fs::create_dir_all(temp.0.join("resources/cache/nested")).unwrap();
+        fs::create_dir_all(temp.0.join("resources/state")).unwrap();
+        fs::create_dir_all(temp.0.join("cache")).unwrap();
+        fs::create_dir_all(temp.0.join("state")).unwrap();
+        fs::write(temp.0.join("resources/cache/old.bin"), "old").unwrap();
+        fs::write(temp.0.join("resources/cache/nested/deep.bin"), "deep").unwrap();
+        fs::write(temp.0.join("resources/state/mind.db"), "stray").unwrap();
+        fs::write(temp.0.join("cache/old.bin"), "keep-me").unwrap();
+        fs::write(temp.0.join("state/mind.db"), "real-mind").unwrap();
+        fs::write(temp.0.join("agent.exe"), "legacy").unwrap();
+
+        let report = migrate_legacy(&temp.0).unwrap();
+
+        assert_eq!(fs::read_to_string(temp.0.join("cache/old.bin")).unwrap(), "keep-me");
+        assert_eq!(fs::read_to_string(temp.0.join("state/mind.db")).unwrap(), "real-mind");
+        assert_eq!(
+            fs::read_to_string(temp.0.join("cache/nested/deep.bin")).unwrap(),
+            "deep"
+        );
+        assert!(report.moved.iter().any(|path| path.ends_with("deep.bin")));
+        assert!(report.skipped.iter().any(|path| path.ends_with("old.bin")));
+        assert!(report.removed_agent_exe);
+        assert!(!temp.0.join("agent.exe").exists());
+    }
+
+    #[test]
+    fn payload_never_overwrites_ai_config() {
+        let temp = TempDir::new("payload");
+        let root = temp.0.join("install");
+        let payload = temp.0.join("payload");
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::create_dir_all(payload.join("config")).unwrap();
+        fs::write(root.join("config/ai.json"), r#"{"key":"real"}"#).unwrap();
+        fs::write(payload.join("config/ai.json"), r#"{"key":"template"}"#).unwrap();
+        fs::write(payload.join("Lunac.exe"), "stub").unwrap();
+
+        let report = install_payload(&root, Some(&payload)).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(root.join("config/ai.json")).unwrap(),
+            r#"{"key":"real"}"#
+        );
+        assert_eq!(fs::read_to_string(root.join("Lunac.exe")).unwrap(), "stub");
+        assert_eq!(report.protected, vec!["config/ai.json".to_string()]);
+        assert!(!root.join("cache/staging").join(format!("installer-{}", std::process::id())).exists());
+    }
+
+    #[test]
+    fn zip_entries_escaping_the_root_are_rejected() {
+        let temp = TempDir::new("zip-escape");
+        let zip_path = temp.0.join("payload.zip");
+        {
+            let cursor = std::io::Cursor::new(Vec::new());
+            let mut writer = zip::ZipWriter::new(cursor);
+            writer
+                .start_file("../evil.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"evil").unwrap();
+            let cursor = writer.finish().unwrap();
+            fs::write(&zip_path, cursor.into_inner()).unwrap();
+        }
+        let error = install_payload(&temp.0.join("root"), Some(&zip_path)).unwrap_err();
+        assert!(error.contains("escapes"), "{error}");
+        assert!(!temp.0.join("evil.txt").exists());
+    }
+
+    #[test]
+    fn pending_install_lists_selected_extensions_without_duplicates() {
+        let temp = TempDir::new("pending");
+        let selected = vec!["web-search".to_string(), "commit".to_string()];
+        let path = write_pending_install(&temp.0, &selected).unwrap();
+        assert_eq!(path, temp.0.join("config/plugins/pending-install.json"));
+
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let items = value["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["id"], "web-search");
+        assert_eq!(items[0]["status"], "pending");
+        assert_eq!(items[1]["id"], "commit");
+
+        write_pending_install(&temp.0, &selected).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["items"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn existing_preferences_are_kept() {
+        let temp = TempDir::new("prefs");
+        fs::create_dir_all(temp.0.join("config")).unwrap();
+        fs::write(temp.0.join("config/hotkey.json"), r#"{"combo":"Ctrl+K"}"#).unwrap();
+
+        let written = write_preferences(&temp.0, &Preferences::default()).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(temp.0.join("config/hotkey.json")).unwrap(),
+            r#"{"combo":"Ctrl+K"}"#
+        );
+        assert!(!written.iter().any(|path| path.ends_with("hotkey.json")));
+        assert!(written.iter().any(|path| path.ends_with("search.json")));
+    }
+
+    #[test]
+    fn mode_is_upgrade_when_user_data_exists() {
+        let temp = TempDir::new("mode");
+        assert_eq!(detect_mode(&temp.0), InstallMode::Fresh);
+        fs::create_dir_all(temp.0.join("config")).unwrap();
+        fs::write(temp.0.join("config/ai.json"), "{}").unwrap();
+        assert_eq!(detect_mode(&temp.0), InstallMode::Upgrade);
+        assert_eq!(preserved_data(&temp.0).labels(), vec!["config/ai.json"]);
+    }
+
+    #[test]
+    fn layout_preview_is_exactly_two_lines() {
+        assert_eq!(LAYOUT_PREVIEW.len(), 2);
+        assert!(LAYOUT_PREVIEW[0].starts_with("resources/"));
+        assert!(LAYOUT_PREVIEW[1].contains("config/"));
+    }
+}

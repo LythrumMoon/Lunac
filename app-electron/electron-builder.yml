@@ -16,13 +16,13 @@ win:
     - portable
   signAndEditExecutable: false
   extraFiles:
-    - from: ../core-agent/target/release/agent.exe
-      to: agent.exe
     - from: ../agent-templates/tools
       to: extensions/local
       filter:
         - "*.json"
   extraResources:
+    - from: ../core-agent/target/release/agent.exe
+      to: agent.exe
     - from: ../lunac-daemon/target/release/lunac-daemon.exe
       to: lunac-daemon.exe
     - from: ../lunac-daemon/target/release/WebView2Loader.dll
@@ -50,13 +50,13 @@ linux:
     - deb
   category: Utility
   extraFiles:
-    - from: ../core-agent/target/release/agent
-      to: agent
     - from: ../agent-templates/tools
       to: extensions/local
       filter:
         - "*.json"
   extraResources:
+    - from: ../core-agent/target/release/agent
+      to: agent
     - from: ../lunac-daemon/target/release/lunac-daemon
       to: lunac-daemon
     - from: ../crates/lunac-core/src/pet/host.html

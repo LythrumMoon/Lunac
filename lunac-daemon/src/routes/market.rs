@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -318,6 +319,53 @@ fn cancel() -> Response {
     Response::ok(json!({ "ok": true }))
 }
 
+// ── Strategy 1 pending upstream extensions ─────────────────────────
+
+/// Snapshot of `config/plugins/pending-install.json` for the Electron shell.
+fn pending_installs(root: &Path) -> Response {
+    let file = lunac_core::pending_install::load_file(root);
+    Response::ok(json!({
+        "ok": true,
+        "version": file.version,
+        "updatedAt": file.updated_at,
+        "items": file.items,
+    }))
+}
+
+/// First-launch background drain. Never blocks startup and never touches the
+/// network when nothing queued a URL. Items without a URL stay pending so the
+/// UI can surface them.
+pub fn kick_pending_installs(root: &Path) {
+    let queued: Vec<_> = lunac_core::pending_install::pending(root)
+        .into_iter()
+        .filter(|item| !item.url.trim().is_empty())
+        .collect();
+    if queued.is_empty() {
+        return;
+    }
+    let root = root.to_path_buf();
+    thread::spawn(move || {
+        for item in queued {
+            if lunac_core::plugin_market::install_busy() {
+                break;
+            }
+            let plugins = plugins_root(&root);
+            let result =
+                lunac_core::plugin_market::install_from_url(&item.url, &item.sha256, &plugins);
+            match result {
+                Ok(id) => {
+                    let _ = lunac_core::pending_install::mark(&root, &item.id, "installed", "");
+                    publish(json!({ "type": "pending", "id": item.id, "installed": id }).to_string());
+                }
+                Err(error) => {
+                    let _ = lunac_core::pending_install::mark(&root, &item.id, "failed", &error);
+                    publish(json!({ "type": "pending", "id": item.id, "error": error }).to_string());
+                }
+            }
+        }
+    });
+}
+
 // ── dispatch ────────────────────────────────────────────────────────
 
 pub fn dispatch(root: &Path, method: &str, rest: &str, _target: &str, body: &[u8]) -> Response {
@@ -329,6 +377,7 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, _target: &str, body: &[u8
         ("POST", "enable") => set_enabled(root, body),
         ("GET", "registry") => registry_response(root),
         ("POST", "registry") => save_registry(root, body),
+        ("GET", "pending") => pending_installs(root),
         ("GET", "installing") => match serde_json::to_value(progress_snapshot()) {
             Ok(progress) => Response::ok(json!({ "ok": true, "progress": progress })),
             Err(error) => Response::error("500 Internal Server Error", error.to_string()),

@@ -160,7 +160,7 @@ function Assert-PackagedContent([string]$Version) {
 
     $required = @(
         "Lunac.exe",
-        "agent.exe",
+        "resources\agent.exe",
         "resources\app.asar",
         "resources\lunac-daemon.exe",
         "resources\WebView2Loader.dll",

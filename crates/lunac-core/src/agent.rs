@@ -315,18 +315,26 @@ fn enqueue_if_current(guard: &mut AgentState, gen: u64, line: &str) -> bool {
     true
 }
 
-/// 定位 `agent.exe`：环境变量（显式覆盖）→ 安装目录 / 资源目录 / 仓库开发产物里**最新**的那个。
+/// 定位 `agent.exe`：环境变量（显式覆盖）→ `resources/agent.exe`（CMD-091 正式布局）
+/// → 安装目录 / 仓库开发产物里**最新**的那个。
+///
+/// `resources/agent.exe` 无条件优先：打包后的安装目录里它才是随版本更新的那一份，
+/// 根目录的 `agent.exe` 只是 dev / 旧布局回退。
 ///
 /// 2026-11-15 改口径：以前是「安装目录优先、仓库产物 release 优先」，于是两份旧产物
 /// （安装目录里手工拷的副本、`target/release` 停在几个月前）会静默顶掉刚构建好的
 /// `target/debug/agent.exe` —— 用户看到的就是「明明修过，行为还是旧的」。
-/// 现在改为**按 mtime 取最新**（`LUNAC_AGENT_EXE` 仍然无条件优先）。
+/// 现在在回退路径里**按 mtime 取最新**（`LUNAC_AGENT_EXE` 仍然无条件优先）。
 pub fn find_agent_exe(root: &Path) -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("LUNAC_AGENT_EXE") {
         let path = PathBuf::from(explicit.trim());
         if path.is_file() {
             return Some(path);
         }
+    }
+    let packaged = root.join("resources").join(AGENT_EXE);
+    if packaged.is_file() {
+        return Some(packaged);
     }
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     let mut consider = |candidate: PathBuf| {
@@ -781,7 +789,7 @@ fn base_spec(root: &Path) -> Result<LaunchSpec, String> {
     env.push(("LUNAC_TASKS_DIR", tasks.display().to_string()));
     // 桌宠模型目录读禁（CMD-035 / 与 v1 `commands.rs` 同一口径）：把**当前**桌宠模型
     // 目录作为 agent 的读禁目录注入，让 Read / Glob / Grep 拒读该目录。**只拦读、写不管**，
-    // 与工作区锁无关；空则不注入（= 不设闸）。⚠️ 策略级路径闸，**不是沙箱**：shell
+    // 与工作区锁无关；空则不注入（= 不设闸）。注意：这是策略级路径闸，**不是沙箱**：shell
     // （Cmd / PowerShell）仍能读到、junction 也能绕过。**改后需重启 agent 才生效**。
     if let Some(dir) = pet_model_deny_dir(root) {
         env.push(("LUNAC_DENY_READ_DIRS", dir));
@@ -1596,6 +1604,23 @@ mod tests {
         std::fs::create_dir_all(repo_debug.parent().unwrap()).unwrap();
         std::fs::write(&repo_debug, b"stub").unwrap();
         assert_eq!(find_agent_exe(&nested), Some(repo_debug));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CMD-091：`resources/agent.exe` 是正式布局，根目录的散装副本只作回退。
+    #[test]
+    fn agent_exe_prefers_the_packaged_resources_copy() {
+        let dir = temp_dir("find-resources");
+        let root_exe = dir.join(AGENT_EXE);
+        std::fs::write(&root_exe, b"legacy").unwrap();
+        let packaged = dir.join("resources").join(AGENT_EXE);
+        std::fs::create_dir_all(packaged.parent().unwrap()).unwrap();
+        // 故意让根目录副本“更新”：mtime 不得改变正式布局的优先级。
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&packaged, b"packaged").unwrap();
+        std::fs::write(&root_exe, b"legacy-newer").unwrap();
+
+        assert_eq!(find_agent_exe(&dir), Some(packaged));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

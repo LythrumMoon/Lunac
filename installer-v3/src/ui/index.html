@@ -1,0 +1,541 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lunac 安装程序</title>
+<style>
+  :root {
+    --window: #16181b;
+    --surface: #1b1e22;
+    --elevated: #222429;
+    --accent: #cfc8bb;
+    --text: #f2f1ee;
+    --muted: #9a968d;
+    --line: rgba(242, 241, 238, 0.10);
+    --danger: #e08b84;
+    --ok: #9fc7a4;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; width: 640px; height: 460px; overflow: hidden; }
+  body {
+    background: var(--window);
+    color: var(--text);
+    font: 13px/1.5 "Segoe UI", "Microsoft YaHei UI", sans-serif;
+    user-select: none;
+  }
+  .app { display: flex; flex-direction: column; width: 640px; height: 460px; border: 1px solid var(--line); }
+  .titlebar {
+    height: 44px; flex: 0 0 44px; display: flex; align-items: center; gap: 10px;
+    padding: 0 8px 0 16px; border-bottom: 1px solid var(--line); background: var(--window);
+  }
+  .titlebar .brand { display: flex; align-items: center; gap: 8px; flex: 1; cursor: default; }
+  .monogram {
+    width: 22px; height: 22px; border-radius: 7px; background: var(--accent); color: #16181b;
+    display: grid; place-items: center; font-weight: 700; font-size: 12px;
+  }
+  .brand-name { font-weight: 600; letter-spacing: .4px; }
+  .brand-version { color: var(--muted); font-size: 11px; }
+  .win-btn {
+    width: 30px; height: 30px; border: 0; border-radius: 8px; background: transparent;
+    color: var(--muted); font-size: 14px; cursor: pointer;
+  }
+  .win-btn:hover { background: var(--elevated); color: var(--text); }
+  main { flex: 1; min-height: 0; padding: 18px 22px 8px; overflow-y: auto; }
+  main::-webkit-scrollbar { width: 8px; }
+  main::-webkit-scrollbar-thumb { background: #2c2f34; border-radius: 8px; }
+  footer {
+    flex: 0 0 58px; display: flex; align-items: center; gap: 10px;
+    padding: 0 22px; border-top: 1px solid var(--line); background: var(--window);
+  }
+  .dots { display: flex; gap: 6px; flex: 1; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: #34373c; transition: all .15s; }
+  .dot.active { background: var(--accent); width: 18px; border-radius: 4px; }
+  .btn {
+    height: 32px; padding: 0 16px; border-radius: 10px; border: 1px solid var(--line);
+    background: var(--surface); color: var(--text); font: inherit; cursor: pointer;
+  }
+  .btn:hover { background: var(--elevated); }
+  .btn.primary { background: var(--accent); color: #16181b; border-color: transparent; font-weight: 600; }
+  .btn.primary:hover { filter: brightness(1.06); }
+  .btn.ghost { background: transparent; }
+  .btn:disabled { opacity: .45; cursor: default; }
+  .hidden { display: none !important; }
+  h1 { font-size: 25px; line-height: 1.25; margin: 0 0 6px; font-weight: 650; }
+  h2 { font-size: 17px; margin: 0 0 8px; }
+  p { margin: 0; }
+  .muted { color: var(--muted); }
+  .hint { color: var(--muted); font-size: 11.5px; margin-top: 10px; }
+  .hero { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; margin-bottom: 16px; }
+  .hero .logo {
+    width: 54px; height: 54px; border-radius: 16px; background: var(--accent); color: #16181b;
+    display: grid; place-items: center; font-size: 26px; font-weight: 800; margin-bottom: 10px;
+  }
+  .card {
+    background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
+    padding: 14px 16px;
+  }
+  .card-title { font-weight: 600; margin-bottom: 8px; }
+  .preserved { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 6px; }
+  .preserved li { display: flex; align-items: center; gap: 8px; color: var(--text); }
+  .preserved li::before {
+    content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--ok); flex: 0 0 6px;
+  }
+  .field { margin-bottom: 13px; }
+  .field > label { display: block; color: var(--muted); font-size: 11.5px; margin-bottom: 6px; letter-spacing: .3px; }
+  .path-row { display: flex; gap: 8px; }
+  .path-row input {
+    flex: 1; min-width: 0; height: 32px; border-radius: 10px; border: 1px solid var(--line);
+    background: var(--surface); color: var(--text); padding: 0 12px; font: 12px Consolas, monospace;
+  }
+  .layout-preview {
+    margin-top: 10px; padding: 10px 12px; border-radius: 10px; background: #101215;
+    border: 1px solid var(--line); font: 11px/1.7 Consolas, "Cascadia Mono", monospace;
+    color: #c9c3b7; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .switch-list { margin-top: 12px; display: grid; gap: 2px; }
+  .switch-row {
+    display: flex; align-items: center; gap: 12px; padding: 8px 10px; border-radius: 10px;
+  }
+  .switch-row:hover { background: rgba(255,255,255,.02); }
+  .switch-row .grow { flex: 1; min-width: 0; }
+  .switch-title { font-size: 13px; }
+  .switch-sub { color: var(--muted); font-size: 11px; }
+  .pill {
+    position: relative; width: 44px; height: 24px; border-radius: 999px; border: 1px solid var(--line);
+    background: #2a2d32; cursor: pointer; transition: background .15s; flex: 0 0 44px;
+  }
+  .pill::after {
+    content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px;
+    border-radius: 50%; background: #8b877f; transition: all .15s;
+  }
+  .pill[aria-checked="true"] { background: var(--accent); border-color: transparent; }
+  .pill[aria-checked="true"]::after { left: 23px; background: #16181b; }
+  .segmented { display: flex; gap: 4px; padding: 3px; background: var(--surface); border: 1px solid var(--line); border-radius: 11px; width: fit-content; }
+  .segmented button {
+    height: 26px; padding: 0 14px; border: 0; border-radius: 8px; background: transparent;
+    color: var(--muted); font: inherit; font-size: 12px; cursor: pointer;
+  }
+  .segmented button.active { background: var(--elevated); color: var(--text); }
+  .hotkey {
+    height: 32px; min-width: 160px; padding: 0 14px; border-radius: 10px; border: 1px dashed var(--line);
+    background: var(--surface); color: var(--text); font: 12px Consolas, monospace; cursor: pointer;
+  }
+  .hotkey.recording { border-color: var(--accent); color: var(--accent); }
+  .extensions { display: grid; gap: 2px; max-height: 108px; overflow-y: auto; padding-right: 2px; }
+  .ext-row { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 8px; cursor: pointer; }
+  .ext-row:hover { background: rgba(255,255,255,.025); }
+  .ext-box {
+    width: 16px; height: 16px; border-radius: 5px; border: 1px solid #4a4d53; flex: 0 0 16px;
+    display: grid; place-items: center; font-size: 10px; color: #16181b;
+  }
+  .ext-row.checked .ext-box { background: var(--accent); border-color: var(--accent); }
+  .ext-row.checked .ext-box::after { content: ""; width: 6px; height: 3px; border-left: 2px solid #16181b; border-bottom: 2px solid #16181b; transform: rotate(-45deg) translateY(-1px); }
+  .ext-name { font-size: 12.5px; }
+  .ext-desc { color: var(--muted); font-size: 11px; }
+  .steps { display: grid; gap: 7px; }
+  .step { display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-radius: 9px; background: var(--surface); border: 1px solid transparent; }
+  .step .status { width: 16px; height: 16px; border-radius: 50%; border: 1px solid #44474d; flex: 0 0 16px; display: grid; place-items: center; font-size: 9px; color: #16181b; }
+  .step.running { border-color: rgba(207, 200, 187, .35); }
+  .step.running .status { border-color: var(--accent); border-top-color: transparent; animation: spin .8s linear infinite; }
+  .step.done .status { background: var(--ok); border-color: var(--ok); }
+  .step.done .status::after { content: ""; width: 6px; height: 3px; border-left: 2px solid #16181b; border-bottom: 2px solid #16181b; transform: rotate(-45deg) translateY(-1px); }
+  .step.error .status { background: var(--danger); border-color: var(--danger); }
+  .step.error .status::after { content: "!"; color: #16181b; font-weight: 700; }
+  .step .label { font-size: 12.5px; flex: 1; }
+  .step .detail { color: var(--muted); font-size: 10.5px; max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .done { margin-top: 16px; text-align: center; }
+  .done-mark {
+    width: 48px; height: 48px; border-radius: 50%; background: var(--ok); color: #16181b;
+    display: grid; place-items: center; font-weight: 800; margin: 0 auto 10px;
+  }
+  .error-panel { margin-top: 14px; padding: 12px 14px; border-radius: 10px; border: 1px solid rgba(224,139,132,.35); background: rgba(224,139,132,.08); }
+  .error-copy { color: var(--danger); font-size: 12px; word-break: break-word; margin-bottom: 10px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="titlebar" id="titlebar">
+    <div class="brand">
+      <div class="monogram">L</div>
+      <span class="brand-name">Lunac</span>
+      <span class="brand-version" id="title-version"></span>
+    </div>
+    <button class="win-btn" id="minimize" title="最小化">-</button>
+    <button class="win-btn" id="close" title="关闭">x</button>
+  </header>
+
+  <main>
+    <section data-page="1">
+      <div class="hero">
+        <div class="logo">L</div>
+        <h1>欢迎使用 Lunac</h1>
+        <p class="muted">版本 <span id="version">3.0.0</span> · <span id="mode-label">正在检测安装环境</span></p>
+      </div>
+      <div class="card">
+        <div class="card-title" id="mode-title">安装检测</div>
+        <p class="muted" id="mode-copy">正在检查目标目录中的已有数据。</p>
+        <ul class="preserved" id="preserved-list"></ul>
+        <p class="hint">安装只会写入你选择的目录。已有的 config/ai.json、chat.db、mind.db 与 memory/ 会被保留。</p>
+      </div>
+    </section>
+
+    <section data-page="2" class="hidden">
+      <div class="field">
+        <label>安装位置</label>
+        <div class="path-row">
+          <input id="root" readonly>
+          <button class="btn ghost" id="browse">浏览</button>
+        </div>
+        <p class="hint" id="free-space">可用空间：--</p>
+      </div>
+      <div class="field">
+        <label>CMD-091 目录布局</label>
+        <div class="layout-preview">
+          <div id="layout-1"></div>
+          <div id="layout-2"></div>
+        </div>
+      </div>
+      <div class="switch-list">
+        <div class="switch-row" data-option="desktopShortcut">
+          <div class="grow"><div class="switch-title">创建桌面快捷方式</div><div class="switch-sub">在桌面放置 Lunac 启动图标</div></div>
+          <button class="pill" role="switch" aria-checked="true"></button>
+        </div>
+        <div class="switch-row" data-option="startMenuShortcut">
+          <div class="grow"><div class="switch-title">创建开始菜单快捷方式</div><div class="switch-sub">在开始菜单程序列表中显示</div></div>
+          <button class="pill" role="switch" aria-checked="true"></button>
+        </div>
+        <div class="switch-row" data-option="autoStart">
+          <div class="grow"><div class="switch-title">开机自启</div><div class="switch-sub">登录后自动运行 Lunac</div></div>
+          <button class="pill" role="switch" aria-checked="false"></button>
+        </div>
+      </div>
+    </section>
+
+    <section data-page="3" class="hidden">
+      <div class="field">
+        <label>全局热键</label>
+        <button class="hotkey" id="hotkey">Alt+Space</button>
+      </div>
+      <div class="field">
+        <label>桌宠形态</label>
+        <div class="segmented" data-group="mascot">
+          <button data-value="cat" class="active">黑猫形态</button>
+          <button data-value="girl">黑猫少女</button>
+          <button data-value="off">关闭</button>
+        </div>
+      </div>
+      <div class="field">
+        <label>默认搜索引擎</label>
+        <div class="segmented" data-group="search">
+          <button data-value="google" class="active">Google</button>
+          <button data-value="bing">Bing</button>
+          <button data-value="baidu">Baidu</button>
+        </div>
+      </div>
+      <div class="field">
+        <label>上游扩展（可跳过，安装后异步下载）</label>
+        <div class="extensions" id="extensions"></div>
+      </div>
+    </section>
+
+    <section data-page="4" class="hidden">
+      <div class="steps" id="steps">
+        <div class="step" data-step="0"><span class="status"></span><span class="label">停止正在运行的 Lunac 进程</span><span class="detail"></span></div>
+        <div class="step" data-step="1"><span class="status"></span><span class="label">创建 CMD-091 五桶目录</span><span class="detail"></span></div>
+        <div class="step" data-step="2"><span class="status"></span><span class="label">迁移 resources/{cache,state} 并清理旧 agent.exe</span><span class="detail"></span></div>
+        <div class="step" data-step="3"><span class="status"></span><span class="label">解压程序文件（Lunac.exe / DLL / locales / resources）</span><span class="detail"></span></div>
+        <div class="step" data-step="4"><span class="status"></span><span class="label">写入初始偏好与 pending-install.json</span><span class="detail"></span></div>
+        <div class="step" data-step="5"><span class="status"></span><span class="label">创建快捷方式与卸载项</span><span class="detail"></span></div>
+      </div>
+      <div class="done hidden" id="done-panel">
+        <div class="done-mark">OK</div>
+        <h2>安装完成</h2>
+        <p class="muted" id="done-copy">Lunac 已准备就绪。</p>
+        <p style="margin-top:14px"><button class="btn primary" id="launch">立即启动 Lunac</button></p>
+      </div>
+      <div class="error-panel hidden" id="error-panel">
+        <p class="error-copy" id="error-copy"></p>
+        <button class="btn" id="retry">返回重试</button>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="dots" id="dots">
+      <span class="dot active"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span>
+    </div>
+    <button class="btn ghost hidden" id="back">上一步</button>
+    <button class="btn primary" id="next">下一步</button>
+  </footer>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  var $ = function (selector) { return document.querySelector(selector); };
+  var all = function (selector) { return Array.prototype.slice.call(document.querySelectorAll(selector)); };
+  var bridge = window.chrome && window.chrome.webview ? window.chrome.webview : null;
+  var state = {
+    page: 1,
+    root: "",
+    mode: "fresh",
+    version: "3.0.0",
+    defaultsApplied: false,
+    installing: false,
+    recordingHotkey: false,
+    options: {
+      desktopShortcut: true,
+      startMenuShortcut: true,
+      autoStart: false,
+      keepUserData: true,
+      hotkey: "Alt+Space",
+      mascot: "cat",
+      search: "google",
+      extensions: { "web-search": true, "code-review": true, "resource-hub": true }
+    }
+  };
+
+  function post(message) {
+    if (bridge) { bridge.postMessage(message); }
+  }
+
+  function bytes(value) {
+    var units = ["B", "KB", "MB", "GB", "TB"];
+    var index = 0;
+    var number = Number(value) || 0;
+    while (number >= 1024 && index < units.length - 1) { number /= 1024; index += 1; }
+    return number.toFixed(index === 0 ? 0 : 1) + " " + units[index];
+  }
+
+  function showPage(page) {
+    state.page = page;
+    all("main > section").forEach(function (section) {
+      section.classList.toggle("hidden", Number(section.getAttribute("data-page")) !== page);
+    });
+    all("#dots .dot").forEach(function (dot, index) {
+      dot.classList.toggle("active", index === page - 1);
+    });
+    $("#back").classList.toggle("hidden", page === 1 || page === 4);
+    $("#next").classList.toggle("hidden", page === 4);
+    $("#next").textContent = page === 3 ? "开始安装" : "下一步";
+  }
+
+  function renderState(message) {
+    state.root = message.root || state.root;
+    state.mode = message.mode || "fresh";
+    state.version = message.version || state.version;
+    $("#root").value = state.root;
+    $("#version").textContent = state.version;
+    $("#title-version").textContent = state.version;
+    $("#mode-label").textContent = message.modeLabel || (state.mode === "upgrade" ? "升级安装" : "全新安装");
+    $("#free-space").textContent = "可用空间：" + bytes(message.freeBytes);
+    $("#layout-1").textContent = (message.layout && message.layout[0]) || "";
+    $("#layout-2").textContent = (message.layout && message.layout[1]) || "";
+
+    var preserved = message.preserved || [];
+    var list = $("#preserved-list");
+    list.innerHTML = "";
+    if (preserved.length === 0) {
+      $("#mode-title").textContent = "全新安装";
+      $("#mode-copy").textContent = "目标目录中没有检测到旧数据，将进行一次干净的全新安装。";
+    } else {
+      $("#mode-title").textContent = "升级安装";
+      $("#mode-copy").textContent = "检测到已有 Lunac 数据，以下内容将被保留：";
+      preserved.forEach(function (label) {
+        var item = document.createElement("li");
+        item.textContent = label;
+        list.appendChild(item);
+      });
+    }
+
+    if (Array.isArray(message.extensions)) {
+      renderExtensions(message.extensions);
+    }
+    if (!state.defaultsApplied && message.defaults) {
+      state.defaultsApplied = true;
+      state.options.hotkey = message.defaults.hotkey || state.options.hotkey;
+      state.options.mascot = message.defaults.mascot || state.options.mascot;
+      state.options.search = message.defaults.search || state.options.search;
+      state.options.desktopShortcut = message.defaults.desktopShortcut !== false;
+      state.options.startMenuShortcut = message.defaults.startMenuShortcut !== false;
+      state.options.autoStart = message.defaults.autoStart === true;
+      state.options.keepUserData = message.defaults.keepUserData !== false;
+      syncControls();
+    }
+  }
+
+  function renderExtensions(items) {
+    var box = $("#extensions");
+    box.innerHTML = "";
+    items.forEach(function (item) {
+      var row = document.createElement("div");
+      row.className = "ext-row" + (state.options.extensions[item.id] ? " checked" : "");
+      row.setAttribute("data-id", item.id);
+      var mark = document.createElement("span");
+      mark.className = "ext-box";
+      var text = document.createElement("div");
+      var name = document.createElement("div");
+      name.className = "ext-name";
+      name.textContent = item.name;
+      var desc = document.createElement("div");
+      desc.className = "ext-desc";
+      desc.textContent = item.description;
+      text.appendChild(name);
+      text.appendChild(desc);
+      row.appendChild(mark);
+      row.appendChild(text);
+      row.addEventListener("click", function () {
+        state.options.extensions[item.id] = !state.options.extensions[item.id];
+        row.classList.toggle("checked", !!state.options.extensions[item.id]);
+      });
+      box.appendChild(row);
+    });
+  }
+
+  function syncControls() {
+    $("#hotkey").textContent = state.options.hotkey;
+    all(".switch-row").forEach(function (row) {
+      var key = row.getAttribute("data-option");
+      var pill = row.querySelector(".pill");
+      pill.setAttribute("aria-checked", state.options[key] ? "true" : "false");
+    });
+    all(".segmented").forEach(function (group) {
+      var key = group.getAttribute("data-group");
+      Array.prototype.slice.call(group.querySelectorAll("button")).forEach(function (button) {
+        button.classList.toggle("active", button.getAttribute("data-value") === state.options[key]);
+      });
+    });
+  }
+
+  function collectOptions() {
+    var extensions = Object.keys(state.options.extensions).filter(function (id) {
+      return state.options.extensions[id];
+    });
+    return {
+      root: state.root,
+      hotkey: state.options.hotkey,
+      mascot: state.options.mascot,
+      search: state.options.search,
+      desktopShortcut: state.options.desktopShortcut,
+      startMenuShortcut: state.options.startMenuShortcut,
+      autoStart: state.options.autoStart,
+      keepUserData: state.options.keepUserData,
+      extensions: extensions
+    };
+  }
+
+  function startInstall() {
+    if (state.installing) { return; }
+    state.installing = true;
+    all(".step").forEach(function (step) {
+      step.classList.remove("running", "done", "error");
+      step.querySelector(".detail").textContent = "";
+    });
+    $("#done-panel").classList.add("hidden");
+    $("#error-panel").classList.add("hidden");
+    post({ type: "install", options: collectOptions() });
+  }
+
+  function progress(message) {
+    var step = document.querySelector('.step[data-step="' + message.step + '"]');
+    if (!step) { return; }
+    step.classList.remove("running", "done", "error");
+    if (message.status) { step.classList.add(message.status); }
+    step.querySelector(".detail").textContent = message.message || "";
+  }
+
+  function done(message) {
+    state.installing = false;
+    if (message.ok) {
+      $("#done-panel").classList.remove("hidden");
+      $("#done-copy").textContent = message.launch
+        ? "Lunac 已安装完成，可以立即启动。"
+        : "Lunac 已安装完成。未找到 Lunac.exe，请检查安装包内容。";
+      $("#launch").classList.toggle("hidden", !message.launch);
+    } else {
+      $("#error-panel").classList.remove("hidden");
+      $("#error-copy").textContent = message.error || "安装失败，请重试。";
+    }
+  }
+
+  function handle(message) {
+    if (!message || typeof message !== "object") { return; }
+    if (message.type === "state") { renderState(message); }
+    else if (message.type === "progress") { progress(message); }
+    else if (message.type === "done") { done(message); }
+  }
+
+  $("#browse").addEventListener("click", function () { post({ type: "pick-dir" }); });
+  $("#next").addEventListener("click", function () {
+    if (state.page === 3) { showPage(4); startInstall(); }
+    else if (state.page < 4) { showPage(state.page + 1); }
+  });
+  $("#back").addEventListener("click", function () {
+    if (state.page > 1 && state.page < 4) { showPage(state.page - 1); }
+  });
+  $("#retry").addEventListener("click", function () { showPage(3); });
+  $("#launch").addEventListener("click", function () { post({ type: "launch" }); });
+  $("#close").addEventListener("click", function () { post({ type: "close" }); });
+  $("#minimize").addEventListener("click", function () { post({ type: "minimize" }); });
+  $("#titlebar").addEventListener("mousedown", function (event) {
+    if (event.target.closest("button")) { return; }
+    post({ type: "drag" });
+  });
+
+  all(".switch-row").forEach(function (row) {
+    row.addEventListener("click", function () {
+      var key = row.getAttribute("data-option");
+      state.options[key] = !state.options[key];
+      syncControls();
+    });
+  });
+
+  all(".segmented").forEach(function (group) {
+    group.addEventListener("click", function (event) {
+      var button = event.target.closest("button[data-value]");
+      if (!button) { return; }
+      state.options[group.getAttribute("data-group")] = button.getAttribute("data-value");
+      syncControls();
+    });
+  });
+
+  $("#hotkey").addEventListener("click", function () {
+    state.recordingHotkey = true;
+    $("#hotkey").classList.add("recording");
+    $("#hotkey").textContent = "请按下组合键（Esc 取消）";
+  });
+
+  document.addEventListener("keydown", function (event) {
+    if (!state.recordingHotkey) { return; }
+    event.preventDefault();
+    if (event.key === "Escape") {
+      state.recordingHotkey = false;
+      $("#hotkey").classList.remove("recording");
+      $("#hotkey").textContent = state.options.hotkey;
+      return;
+    }
+    if (["Control", "Alt", "Shift", "Meta"].indexOf(event.key) !== -1) { return; }
+    var parts = [];
+    if (event.ctrlKey) { parts.push("Ctrl"); }
+    if (event.altKey) { parts.push("Alt"); }
+    if (event.shiftKey) { parts.push("Shift"); }
+    if (event.metaKey) { parts.push("Win"); }
+    var key = event.key;
+    if (key === " ") { key = "Space"; }
+    else if (key.length === 1) { key = key.toUpperCase(); }
+    parts.push(key);
+    state.options.hotkey = parts.join("+");
+    state.recordingHotkey = false;
+    $("#hotkey").classList.remove("recording");
+    $("#hotkey").textContent = state.options.hotkey;
+  });
+
+  if (bridge) { bridge.addEventListener("message", function (event) { handle(event.data); }); }
+  showPage(1);
+  post({ type: "ready" });
+})();
+</script>
+</body>
+</html>

@@ -63,6 +63,8 @@ mod plan_archive;
 mod player;
 // 安装目录布局（CMD-047A）：六个顶层桶的唯一真相源，其余模块一律从 `paths::*` 取路径。
 pub mod paths;
+// Strategy 1：安装器只排队，首次启动后由守护进程异步下载上游扩展。
+pub mod pending_install;
 pub mod plugin_market;
 // 插件存储（v1 `plugin_kv` 的 v2 等价物，docs/todo.md §M5z-补69）：
 // `<exe 根>/ModuleData/plugins/<id>/kv.json`，配额 + 原子写。
