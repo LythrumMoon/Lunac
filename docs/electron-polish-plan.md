@@ -81,7 +81,7 @@
 
 ---
 
-### `VP-08` · Preview Workspace Right-Edge Pull Tab & Window-Expansion `[PLANNED]`
+### `VP-08` · Preview Workspace Right-Edge Pull Tab & Window-Expansion `[DONE: d972864]`
 - **Goal**: Replace cramped in-window workspace splitting with a clean right-edge pull tab (preserving the left session sidebar) that expands the Electron window width outward on open instead of squeezing the chat stream.
 - **Details**:
   1. Right-edge pull tab shows real-time status (`N 文件改动` + currently running command) even while collapsed.
@@ -89,7 +89,7 @@
 
 ---
 
-### `VP-09` · Antigravity-Style Compact Action Stream & Top Workspace Universal Search `[PLANNED]`
+### `VP-09` · Antigravity-Style Compact Action Stream & Top Workspace Universal Search `[DONE: f9e7d42]`
 - **Goal**: Declutter the AI chat stream and add a VSCode/Antigravity-style top universal command/search bar in the workspace.
 - **Details**:
   1. Collapse raw thinking blocks and verbose shell output into compact single-line action rows (e.g. `已分析 compaction.rs (L669-L694)`, `已修改 library.rs (+208/-7)`, `已运行 cargo test`), while keeping click-to-expand raw output / jump-to-diff.
@@ -97,10 +97,26 @@
 
 ---
 
-### `VP-10` · Self-Bootstrap (`mind_proposals`) Root Fix, Continuous Surprise & Dual-Pane Diff Review `[PLANNED]`
+### `VP-10` · Self-Bootstrap (`mind_proposals`) Root Fix, Continuous Surprise & Dual-Pane Diff Review `[DONE: e80389c]`
 - **Goal**: Fix the two verified `mind_graph.rs` bugs (discrete 4-tier `0.70/0.85` surprise lock and 320-char raw user transcript clipping) and upgrade self-bootstrap into a Diff review workflow + pre-execution conflict sanity-check.
 - **Details**:
   1. Extend `mind_proposals` with structured fields: `target_path`, `before_text`, `after_text` (true model-distilled suggestion), `rationale`, and `source_excerpt` (kept separate from suggestion body).
   2. Replace discrete `SessionFacts::surprise()` tiers with continuous semantic novelty + correction/recovery weight + cross-task reuse score.
   3. Build an independent dual-pane review panel: left pane toggles original target rule vs source conversation excerpt; right pane renders a clear Monaco Diff suggestion area with `采纳写入 / 微调采纳 / 驳回`.
   4. Combine with Agent pre-execution 3-line conflict sanity-check and anti-pattern rule extraction on user corrections.
+
+
+---
+
+### `VP-11` · Electron v3 Install Directory Filesystem Alignment (CMD-091 5-Bucket Spec) `[DONE: 6094ec6]`
+- **Audit Finding (`D:\Lunac-2`)**:
+  1. Because `resolveRoot()` previously resolved `path.resolve(app.getAppPath(), "..")` -> `D:\Lunac-2\resources`, `lunac-daemon` wrote `cache/` and `state/` **inside `D:\Lunac-2\resources\`** instead of top-level `D:\Lunac-2\`.
+  2. `agent.exe` was placed loose at `D:\Lunac-2\agent.exe` instead of inside the read-only engine directory `D:\Lunac-2\resources\` alongside `lunac-daemon.exe`.
+  3. Top-level canonical buckets `config/`, `state/`, `extensions/`, `workspace/`, `cache/` were incomplete or misplaced.
+- **Target Layout (`<root>` = `D:\Lunac-2`, strict CMD-091 `paths.rs` parity)**:
+  - **5 User/Runtime Top-Level Buckets**: `<root>/config/`, `<root>/state/`, `<root>/extensions/{market,local}/`, `<root>/workspace/`, `<root>/cache/`.
+  - **Read-Only Engine Directory (`<root>/resources/`)**: `app.asar`, `assets/`, `pet/`, `lunac-daemon.exe`, `agent.exe`, `WebView2Loader.dll`, `elevate.exe` — **never** any user/runtime `state/` or `cache/`.
+- **Implementation Scope (for OpenCode CLI)**:
+  1. Update `app-electron/electron-builder.yml` & `scripts/build-release-v3.ps1` so `agent.exe` packages into `resources/agent.exe` (not root), and `app-electron/src/main/paths.ts` + `crates/lunac-core/src/agent.rs` resolve `agent.exe` from `resources/` first.
+  2. On startup (`app-electron/src/main/index.ts`), ensure the 5 canonical top-level buckets (`config`, `state`, `extensions/local`, `extensions/market`, `workspace`, `cache`) exist under `<root>`, and migrate any stray `<root>/resources/{cache,state}` up to `<root>/{cache,state}` cleanly.
+  3. Cleanly restructure `D:\Lunac-2` on next build/deploy (never touching `D:\Lunac\config\ai.json`).
