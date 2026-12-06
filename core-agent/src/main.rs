@@ -11081,6 +11081,9 @@ fn run_query(
     // 第 3 轮软提示、第 6 轮强提醒、第 10 轮起每 6 轮交还控制权（CMD-117）。
     // 见 `EXT_DEP_HINT_ROUNDS` / `EXT_DEP_HANDBACK_ROUNDS`。
     let mut ext_dep_streak: usize = 0;
+    // 2026-12-06：同类报错循环熔断状态（防连续 14 轮死磕同一个环境报错）。
+    let mut same_error_fp: Option<String> = None;
+    let mut same_error_streak: usize = 0;
     // 进展判据：同一组 Read/Glob/Grep 参数反复出现才计「无新证据」。
     let mut evidence_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut no_progress_rounds: usize = 0;
@@ -11246,18 +11249,21 @@ fn run_query(
         let measured = cfg.last_input.get();
         // 本轮是否真压动过 —— 预算续命拿它避免「重复压一次、压不动了误判成压不动」
         let mut compacted_this_round = false;
+        // 2026-12-06（实测缓存反杀 Bug 修复）：只有真正**丢弃/折叠了历史头部**（`dropped > 0`）
+        // 才刷新 `history[0]` 的长期记忆快照。纯 `Elide`（中后段瘦身 1–2 个 tool_result）
+        // 绝不能原地改写 `history[0]`，否则会把前 200+ 条消息的 KV 前缀缓存打成 0%。
+        let mut prefix_reset_this_round = false;
         if measured > 0 {
             let ratio = measured as f64 / budget as f64;
             let grew_enough =
                 measured > cfg.last_compact.get() + (budget as f64 * COMPACT_MIN_GROWTH) as u64;
-            // 水位观测（2026-12-05，只观测不改阈值）：用户反复看到「上下文贴着水位
-            // 很久不动」。根因就是下面这道 15% 滞回 —— 过了 0.72 线但没比上次压缩时
-            // 再长 15% 预算，就整段什么都不做。这里把「被拦住」记进遥测，攒够数据
-            // 再决定要不要加「水位硬闸」，**本次不调阈值**。
-            if ratio > ELIDE_RATIO && !grew_enough {
+            // 2026-12-06：高水位线（>= 0.90）突破滞回闸，防「上次微瘦身把 last_compact 钉在 0.83
+            // 导致 0.83+0.15=0.98 之前一直被滞回挡住、直接撞 400」的死锁。
+            let urgent_waterline = ratio >= HIGH_WATERLINE_RATIO;
+            if ratio > ELIDE_RATIO && !grew_enough && !urgent_waterline {
                 harness.record_water_hold("hysteresis", ratio);
             }
-            if ratio > ELIDE_RATIO && grew_enough {
+            if (ratio > ELIDE_RATIO && grew_enough) || urgent_waterline {
                 // ① **无损瘦身优先**（0.72 水位）：只把可重现的大块 tool_result 换成占位符，
                 //    不删消息、不动对话结构，也不额外调模型。瘦下来就够用时**绝不**再压一层。
                 //
@@ -11392,6 +11398,7 @@ fn run_query(
                             cfg.last_compact.set(est);
                         }
                         compacted_this_round |= moved;
+                        prefix_reset_this_round |= sum_out.dropped > 0;
                     }
                 }
             } else if cache_cold {
@@ -11447,16 +11454,15 @@ fn run_query(
             harness.record_compaction("auto");
         }
 
-        // ── 压缩边界刷新长期记忆快照（§待办 3-9 C，2026-10-23）──────────────
-        // 只在**本轮真压动过**时重读：没压动 ⇒ 前缀逐字节未变，重读只会白废一次缓存
-        // （规则 56 仍禁止「每轮重读一次记忆文件」）。压动过 ⇒ 前缀从改动点起本来就作废，
-        // 此刻重读不额外损失，且会话中途新写的记忆当轮即可见、不必重启 agent。
+        // ── 压缩边界刷新长期记忆快照（§待办 3-9 C，2026-12-06 收紧）──────────────
+        // 仅在真正**折叠/丢弃了历史前段**（`prefix_reset_this_round`）时重读记忆：
+        // 纯 `Elide`（中后段瘦身几个 tool_result）绝不改写 `history[0]`，保住前段 KV 缓存。
         if compacted_this_round {
-            // 压缩后历史已经变成 Brief，旧的“证据参数”不再代表当前上下文；
-            // 允许模型按新 Brief 重新读取，否则会把合法的回读误判成无进展。
             evidence_seen.clear();
             no_progress_rounds = 0;
             no_progress_hint_sent = false;
+        }
+        if prefix_reset_this_round {
             refresh_memory_snapshot(
                 history,
                 ctx_block,
@@ -13493,6 +13499,50 @@ fn run_query(
             }
             ExtDepAction::Handback => {}
             ExtDepAction::None => {}
+        }
+
+        // ── 同类错误循环熔断（2026-12-06，对应 12-05 `[171..184]` 14 轮重复报错）──
+        let cur_err_fp = extract_last_error_fingerprint(history);
+        let (next_err_fp, next_err_streak, err_action) = same_error_loop_progress(
+            same_error_fp.as_deref(),
+            same_error_streak,
+            cur_err_fp.as_deref(),
+        );
+        same_error_fp = next_err_fp;
+        same_error_streak = next_err_streak;
+        match err_action {
+            SameErrorAction::PivotHint if !stuck_now && !interrupted => {
+                let hint = SAME_ERROR_PIVOT_HINT.replace("{rounds}", &same_error_streak.to_string());
+                if append_hint_to_last_tool_result(history, &hint) {
+                    emit(json!({
+                        "type": "system",
+                        "subtype": "same_error_loop",
+                        "rounds": same_error_streak,
+                        "action": "pivot",
+                    }));
+                    log::warn(format!(
+                        "同类报错循环：连续 {} 轮命中相同错误指纹，已提示切换策略",
+                        same_error_streak
+                    ));
+                }
+            }
+            SameErrorAction::Handback if !stuck_now && !interrupted => {
+                let hint =
+                    SAME_ERROR_HANDBACK_HINT.replace("{rounds}", &same_error_streak.to_string());
+                if append_hint_to_last_tool_result(history, &hint) {
+                    emit(json!({
+                        "type": "system",
+                        "subtype": "same_error_loop",
+                        "rounds": same_error_streak,
+                        "action": "handback",
+                    }));
+                    log::warn(format!(
+                        "同类报错循环：连续 {} 轮命中相同错误指纹，已要求停止空转并向用户汇报卡点",
+                        same_error_streak
+                    ));
+                }
+            }
+            SameErrorAction::PivotHint | SameErrorAction::Handback | SameErrorAction::None => {}
         }
 
         // ── 工具连续失败熔断（2026-11-15）────────────────────────────

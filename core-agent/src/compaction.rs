@@ -30,13 +30,13 @@ pub(crate) const SUMMARY_RATIO: f64 = 0.85;
 pub(crate) const COMPACT_MIN_GROWTH: f64 = 0.15;
 /// 压缩时始终保留最近的消息条数（**下限**，见 `compact_keep_tail`）。
 pub(crate) const COMPACT_KEEP_TAIL: usize = 8;
-/// 尾部保留的 **token 预算** 占上下文预算的比例（2026-11-15）。
+/// 尾部保留的 **token 预算** 占上下文预算的比例（2026-12-06 收紧：0.25 → 0.15）。
 ///
 /// 固定条数的问题：它不认识「一条消息有多大」—— 保留 8 条可能只占 200 token，也可能
 /// 直接吃掉半个窗口。改成按预算从新到旧累加：越靠后的消息越可能正在用，先保它们；
 /// 体量到顶就停手。**下限仍是 `COMPACT_KEEP_TAIL` 条**（短消息场景与旧行为逐字节一致），
-/// 上限也只有它 —— 这个改动只会让尾部变短，不会变长。
-pub(crate) const COMPACT_TAIL_TOKENS_RATIO: f64 = 0.25;
+/// 上限也只有它 —— 压到 0.15 让摘要折叠后水位真正跌回 15%–25% 低位（对齐 OpenCode 体验）。
+pub(crate) const COMPACT_TAIL_TOKENS_RATIO: f64 = 0.15;
 /// 尾部至少保留的条数（token 预算再小也不少于它）。
 pub(crate) const COMPACT_KEEP_MIN: usize = 2;
 /// tool_result 内容超过该字符数才算「值得瘦身的大块」。
@@ -889,25 +889,12 @@ pub(crate) fn droppable_summary_window(history: &[Value]) -> (usize, usize) {
     while cut < history.len() && is_tool_result_msg(&history[cut]) {
         cut += 1;
     }
-    // 层感知与护栏都要 `tool_use_id -> 工具名` 的索引；这里只建名字表，不建入参表。
-    let mut tool_names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for msg in history {
-        let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
-            continue;
-        };
-        for block in blocks {
-            if block.get("type").and_then(Value::as_str) != Some("tool_use") {
-                continue;
-            }
-            if let (Some(id), Some(name)) = (
-                block.get("id").and_then(Value::as_str),
-                block.get("name").and_then(Value::as_str),
-            ) {
-                tool_names.insert(id.to_string(), name.to_string());
-            }
-        }
-    }
-    cut = layer_aware_drop_cut(history, &tool_names, head, cut);
+    // 2026-12-06（实测根因修复）：`Summarize` 预检**不再**走 `layer_aware_drop_cut`！
+    // 2026-12-05 一手日志证实：多轮会话只要前期出现第 2 条用户消息（L1）或任意一次工具报错（L4），
+    // `layer_aware_drop_cut` 就会把 `cut` 永久钉死在 `head + 1`，导致 237 条消息 / 116k token 的
+    // 会话连续 60+ 次报「可丢 1 条」而死锁在高水位。摘要压缩本身已通过 9 段结构化摘要
+    // （`## Goal` / `## Instructions` / `## Attempts and failures`）+ `pinned_user_contract` +
+    // `conclusions::extract_from_dropped` + `mind.db` 归档完整保留 L1/L4，无需靠不准丢原消息来保。
     let Some(window) = history.get(head..cut) else {
         return (0, 0);
     };
@@ -1516,13 +1503,14 @@ pub(crate) fn compact_history(
         // 其被丢的 L4 仍进摘要 / 索引（`restore_after_compaction`），证据不消失。
         // append-only 的**回落**要走与 `Drop` 完全相同的一套（层感知 + 护栏）：它就是
         // 「今天的 Drop」，不是第三套丢弃策略。
-        if matches!(
-            mode,
-            Compact::Drop | Compact::AppendOnly | Compact::Summarize
-        ) {
+        // 语义分层（S0，第 2 步）：仅无摘要的机械 `Drop` / `AppendOnly` 走层感知钉死边界；
+        // `Summarize` 与 `Force` **不走** `layer_aware_drop_cut`：
+        //   · 2026-12-05 一手日志实锤：`Summarize` 走层感知会被早期 L1/L4 钉死在「可丢 1 条」，
+        //     全天 0 次摘要成功；
+        //   · `Summarize` 被丢的 L1/L4 会完整进 9 段结构化摘要 + `pinned_user_contract` +
+        //     `conclusions::extract_from_dropped` + `mind.db` 阶段归档，证据不消失且水位一步跌回低位。
+        if matches!(mode, Compact::Drop | Compact::AppendOnly) {
             cut = layer_aware_drop_cut(history.as_slice(), &tool_names, head, cut);
-            // CMD-085：本地事实行护栏（`curation`）已删除；这一档只保留层感知边界。
-            // 真正的兜底仍是无条件 `Compact::Force`（预算 / 400）。
         }
         if cut > head {
             if history[head..cut].iter().any(has_todo_write) {
@@ -1722,6 +1710,106 @@ pub(crate) fn manual_compact(
     }
     moved
 }
+
+/// 2026-12-06（实测 `[171..184]` 连续 14 轮撞同一个 `untrusted mount point` 报错的根因修复）：
+/// 同类错误循环熔断器 —— 纯函数，不调模型、不动固定前缀。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SameErrorAction {
+    None,
+    PivotHint,
+    Handback,
+}
+
+/// 从最近一条 `tool_result` 中提取归一化错误指纹（仅当 `is_error == true` 时返回 `Some`）。
+///
+/// 归一化规则：取首条有意义的报错行，去掉数字（行号/时间戳/PID）与多余空白，压到 120 字符内，
+/// 使「同类报错反复换临时路径或时间戳出现」能稳定命中同一指纹。
+pub(crate) fn extract_last_error_fingerprint(history: &[Value]) -> Option<String> {
+    let last = history.last()?;
+    if !is_tool_result_msg(last) {
+        return None;
+    }
+    let blocks = last.get("content").and_then(Value::as_array)?;
+    for b in blocks.iter().rev() {
+        if b.get("type").and_then(Value::as_str) != Some("tool_result") {
+            continue;
+        }
+        if !b.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
+        let raw = match b.get("content") {
+            Some(Value::String(s)) => s.as_str(),
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .find_map(|x| x.get("text").and_then(Value::as_str))
+                .unwrap_or(""),
+            _ => "",
+        };
+        let first_line = raw
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with("[system:"))
+            .unwrap_or("");
+        if first_line.is_empty() {
+            continue;
+        }
+        let mut norm = String::with_capacity(first_line.len().min(120));
+        let mut prev_space = false;
+        for ch in first_line.chars() {
+            if ch.is_ascii_digit() {
+                continue;
+            }
+            if ch.is_whitespace() {
+                if !prev_space {
+                    norm.push(' ');
+                    prev_space = true;
+                }
+            } else {
+                norm.push(ch.to_ascii_lowercase());
+                prev_space = false;
+            }
+            if norm.chars().count() >= 120 {
+                break;
+            }
+        }
+        let cleaned = norm.trim().to_string();
+        if !cleaned.is_empty() {
+            return Some(cleaned);
+        }
+    }
+    None
+}
+
+/// 同类报错连续计数推进：
+/// - 连续 3 轮同指纹 → `PivotHint`（强制换策略，不再重复同一试错）；
+/// - 连续 6 轮起每 3 轮 → `Handback`（要求停止空转、向用户汇报环境卡点与已核实事实）。
+pub(crate) fn same_error_loop_progress(
+    last_fp: Option<&str>,
+    streak: usize,
+    current_fp: Option<&str>,
+) -> (Option<String>, usize, SameErrorAction) {
+    let Some(cur) = current_fp.filter(|s| !s.is_empty()) else {
+        return (None, 0, SameErrorAction::None);
+    };
+    let next_streak = if last_fp == Some(cur) { streak + 1 } else { 1 };
+    let action = if next_streak == 3 {
+        SameErrorAction::PivotHint
+    } else if next_streak >= 6 && (next_streak - 6) % 3 == 0 {
+        SameErrorAction::Handback
+    } else {
+        SameErrorAction::None
+    };
+    (Some(cur.to_string()), next_streak, action)
+}
+
+pub(crate) const SAME_ERROR_PIVOT_HINT: &str = "\
+[system: You have hit the exact same tool error {rounds} rounds in a row. \
+STOP retrying the same approach or minor variations of it. Either switch to a fundamentally \
+different strategy, or report the concrete environmental/code blocker clearly to the user.]";
+
+pub(crate) const SAME_ERROR_HANDBACK_HINT: &str = "\
+[system: Same tool error has repeated {rounds} consecutive rounds. \
+Stop looping immediately, summarize the verified facts and exact blocker, and hand control back to the user.]";
 
 /// 摘要压缩是否启用（backlog §8.2）。默认开，只有显式关才关。
 pub(crate) fn summary_compact_enabled() -> bool {
@@ -4974,5 +5062,89 @@ core-agent/src/main.rs
         ] {
             assert!(prompt.contains(heading), "摘要提示词缺少 {heading}");
         }
+    }
+
+    /// 2026-12-05 一手实测回归（死锁陷阱 #1）：
+    /// 多轮会话早期存在第 2 条用户消息（L1）与早期工具报错（L4 `is_error=true`）时，
+    /// `droppable_summary_window` 与 `Compact::Summarize` 绝不能被钉死在「可丢 1 条」！
+    #[test]
+    fn summarize_does_not_deadlock_on_early_l1_user_or_l4_error() {
+        let mut history: Vec<Value> = vec![
+            json!({"role":"user","content":[{"type":"text","text":"初始任务 CMD-129"}]}),
+            json!({"role":"assistant","content":[{"type":"tool_use","id":"e1","name":"PowerShell","input":{"command":"broken"}}]}),
+            // 早期 L4 失败证据（原本会立刻钉死 layer_aware_drop_cut！）
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"e1","is_error":true,"content":"error 448: untrusted mount point"}]}),
+            json!({"role":"assistant","content":[{"type":"text","text":"遇到挂载点报错，继续尝试"}]}),
+            // 早期第 2 条用户消息（L1，原本同样会钉死 layer_aware_drop_cut！）
+            json!({"role":"user","content":[{"type":"text","text":"请不要删除产出条，只删除 Review"}]}),
+        ];
+        for i in 0..18 {
+            let id = format!("t{i}");
+            history.push(json!({"role":"assistant","content":[{"type":"tool_use","id":id,"name":"Read","input":{"path":format!("src/f{i}.rs")}}]}));
+            history.push(json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"x".repeat(400)}]}));
+        }
+
+        let (droppable, chars) = droppable_summary_window(&history);
+        assert!(
+            droppable >= 25,
+            "多轮含 L1/L4 历史必须能整段折叠，不能被钉死在 1 条，实际 droppable={droppable}"
+        );
+        assert!(chars >= SUMMARY_MIN_INPUT_CHARS, "rendered chars={chars}");
+
+        let out = compact_history(&mut history, Compact::Summarize, 115_000);
+        assert!(
+            out.dropped >= 25,
+            "Summarize 必须真正排空前段历史让水位回落，实际 dropped={}",
+            out.dropped
+        );
+        // 验证早期 L4 报错仍在 dropped_msgs 中（供摘要与 conclusions 抽取，证据不丢失）
+        assert!(
+            out.dropped_msgs.iter().any(|m| m.to_string().contains("untrusted mount point")),
+            "被折叠的 L4 失败证据必须交给摘要/结论抽取层"
+        );
+        // 验证尾部保持精瘦，水位一步跌回低位
+        assert!(history.len() <= COMPACT_KEEP_TAIL + 4, "after len={}", history.len());
+    }
+
+    /// 2026-12-05 一手实测回归（死循环陷阱 #2）：
+    /// 对应 `[171..184]` 连续 14 轮命中同一个 `untrusted mount point` 报错：
+    /// 第 3 轮触发切换策略提示，第 6 轮触发交还控制权，中间成功一轮立刻清零。
+    #[test]
+    fn same_error_loop_breaks_at_3_and_handbacks_at_6() {
+        let mut fp: Option<String> = None;
+        let mut streak: usize = 0;
+
+        let err_r1 = vec![json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"a1","is_error":true,"content":"Error 448 at 19:52:01: untrusted mount point (.plugin_symlinks)"}]})];
+        let err_r2 = vec![json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"a2","is_error":true,"content":"Error 448 at 19:52:19: untrusted mount point (.plugin_symlinks)"}]})];
+
+        let f1 = extract_last_error_fingerprint(&err_r1);
+        let f2 = extract_last_error_fingerprint(&err_r2);
+        assert!(f1.is_some());
+        assert_eq!(f1, f2, "去掉时间戳/数字后同类报错必须归一化到同一指纹");
+
+        let mut actions = Vec::new();
+        for _ in 0..6 {
+            let (nfp, ns, act) = same_error_loop_progress(fp.as_deref(), streak, f1.as_deref());
+            fp = nfp;
+            streak = ns;
+            actions.push(act);
+        }
+        assert_eq!(
+            actions,
+            vec![
+                SameErrorAction::None,
+                SameErrorAction::None,
+                SameErrorAction::PivotHint,
+                SameErrorAction::None,
+                SameErrorAction::None,
+                SameErrorAction::Handback,
+            ]
+        );
+
+        // 成功一轮（无报错）立刻清零
+        let (nfp, ns, act) = same_error_loop_progress(fp.as_deref(), streak, None);
+        assert!(nfp.is_none());
+        assert_eq!(ns, 0);
+        assert_eq!(act, SameErrorAction::None);
     }
 }
