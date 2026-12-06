@@ -6,6 +6,9 @@
   --lunac-gold: #c99a4a;
   --lunac-gold-light: #e6cf98;
   --lunac-vinyl-size: clamp(240px, min(42vh, 34vw), 380px);
+  /* Clear lane for the parked tonearm: its right edge sits 34% of the vinyl
+     size past the record, plus a breathing gap and its drop shadow. */
+  --lunac-tonearm-lane: calc(var(--lunac-vinyl-size) * 0.34 + 16px);
   position: relative;
   isolation: isolate;
   overflow: hidden;
@@ -477,7 +480,7 @@
 
 .lunac-music__liner {
   position: absolute;
-  left: calc(33.333% + (var(--lunac-vinyl-size) / 2) + 18px);
+  left: calc(33.333% + (var(--lunac-vinyl-size) / 2) + var(--lunac-tonearm-lane));
   right: 16px;
   top: 118px;
   bottom: 16px;
@@ -1421,7 +1424,7 @@
   }
 
   .lunac-music__liner {
-    left: calc(26% + (var(--lunac-vinyl-size) / 2) + 10px);
+    left: calc(26% + (var(--lunac-vinyl-size) / 2) + var(--lunac-tonearm-lane));
     top: 108px;
   }
 
