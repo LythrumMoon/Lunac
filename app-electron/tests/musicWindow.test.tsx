@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -28,6 +30,16 @@ const lyrics: MusicLyricLine[] = [
   { timeMs: 1_000, text: "line two" },
   { timeMs: 2_000, text: "line three" },
 ];
+
+const musicCss = readFileSync(
+  resolve(process.cwd(), "src/renderer/styles/music.css"),
+  "utf8",
+);
+
+function cssBlock(selector: string): string {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return musicCss.match(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`))?.[1] ?? "";
+}
 
 beforeEach(() => window.localStorage.clear());
 afterEach(() => {
@@ -188,15 +200,69 @@ describe("MusicWindow Spotify sheet", () => {
     expect(onConfig).toHaveBeenCalledWith("my-id", 51789);
   });
 
-  it("switches to online tracks", () => {
-    render(<MusicWindow tracks={tracks} onlineTracks={online} storageKey={null} />);
-    fireEvent.click(screen.getByRole("tab", { name: "在线" }));
-    expect(screen.getByText("Online C")).toBeTruthy();
+  it("shows exactly the three source tabs and opens the tuning panel", () => {
+    const { container } = render(<MusicWindow tracks={tracks} storageKey={null} />);
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+      "本地",
+      "调音",
+      "Spotify",
+    ]);
+
+    fireEvent.click(screen.getByRole("tab", { name: "调音" }));
+    expect(container.querySelector(".lunac-tuning")).toBeTruthy();
     expect(screen.queryByText("Song A")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "关闭调音" }));
+    expect(container.querySelector(".lunac-tuning")).toBeNull();
+    expect(screen.getByText("Song A")).toBeTruthy();
+  });
+});
+
+describe("MusicWindow chrome", () => {
+  it("renders the unified pin/minimize/close controls", () => {
+    const onTogglePin = vi.fn();
+    const onMinimize = vi.fn();
+    const onClose = vi.fn();
+    const { container } = render(
+      <MusicWindow
+        storageKey={null}
+        pinned
+        onTogglePin={onTogglePin}
+        onMinimize={onMinimize}
+        onClose={onClose}
+      />,
+    );
+    expect(container.querySelector(".lunac-window-header__controls")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "置顶" }));
+    fireEvent.click(screen.getByRole("button", { name: "最小化" }));
+    fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+    expect(onTogglePin).toHaveBeenCalledTimes(1);
+    expect(onMinimize).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });
 
 describe("Vintage vinyl geometry", () => {
+  it("drops the tonearm clockwise onto the outer groove and parks it vertical", () => {
+    const parked = cssBlock('.lunac-music__tonearm[data-parked="true"]');
+    const playing = cssBlock('.lunac-music__tonearm[data-parked="false"]');
+    expect(parked).toMatch(/rotate\(0deg\)/);
+    const angle = Number(playing.match(/rotate\((-?\d+(?:\.\d+)?)deg\)/)?.[1]);
+    expect(angle).toBeGreaterThanOrEqual(28);
+    expect(angle).toBeLessThanOrEqual(32);
+    expect(playing).not.toMatch(/rotate\(-/);
+  });
+
+  it("keeps the floating console in the moonlight-silver palette", () => {
+    expect(cssBlock(".lunac-music__nowbar")).toMatch(/220,\s*226,\s*234/);
+    expect(cssBlock(".lunac-music__ctl")).toMatch(/#8496ab/i);
+    expect(cssBlock(".lunac-music__volume::-webkit-slider-runnable-track")).toMatch(/#dce2ea/i);
+    expect(cssBlock(".lunac-music__volume::-webkit-slider-thumb")).toMatch(/#b5bfcc/i);
+    expect(cssBlock(".lunac-music__now-title")).toMatch(/#dce2ea/i);
+    expect(cssBlock(".lunac-music__now-artist")).toMatch(/#b5bfcc/i);
+    expect(cssBlock(".lunac-music__timecode")).toMatch(/#dce2ea/i);
+  });
+
   it("splits the record into spindle, cover and groove polar zones", () => {
     expect(vinylZoneAt(0)).toBe("spindle");
     expect(vinylZoneAt(0.05)).toBe("spindle");

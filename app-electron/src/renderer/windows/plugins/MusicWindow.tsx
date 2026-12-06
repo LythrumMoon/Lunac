@@ -22,12 +22,14 @@ import {
 
 import tonearmUrl from "../../assets/music-tonearm.png";
 import vinylCenterUrl from "../../assets/music-vinyl-center.png";
+import { WindowHeader } from "../../components/WindowHeader";
 import "../../styles/music.css";
 import { miniPlayerSize } from "../../../shared/musicLayout";
 import { themeStore } from "../../stores/themeStore";
+import { TuningWindow } from "./TuningWindow";
 
 export type PlayMode = "off" | "shuffle" | "repeat_all" | "repeat_one";
-export type MusicSource = "local" | "online" | "spotify";
+export type MusicSource = "local" | "online" | "tuning" | "spotify";
 
 export interface MusicTrack {
   path: string;
@@ -190,6 +192,12 @@ const MODE_LABEL: Record<PlayMode, string> = {
   repeat_all: "列表循环",
   repeat_one: "单曲循环",
 };
+
+const SOURCE_TABS: ReadonlyArray<{ id: MusicSource; label: string }> = [
+  { id: "local", label: "本地" },
+  { id: "tuning", label: "调音" },
+  { id: "spotify", label: "Spotify" },
+];
 
 export function nextQueueName(queues: readonly MusicQueue[]): string {
   let index = 1;
@@ -446,6 +454,9 @@ export interface MusicWindowProps {
   onSpotifyConfig?: (clientId: string, port: number) => void;
   onSeek?: (positionMs: number) => void;
   onRefresh?: () => void;
+  pinned?: boolean;
+  onTogglePin?: () => void;
+  onMinimize?: () => void;
   onClose?: () => void;
 }
 
@@ -480,6 +491,9 @@ export function MusicWindow({
   onSpotifyConfig,
   onSeek,
   onRefresh,
+  pinned = false,
+  onTogglePin,
+  onMinimize,
   onClose,
 }: MusicWindowProps) {
   const stored = useMemo(() => {
@@ -948,37 +962,34 @@ export function MusicWindow({
         />
       ))}
 
-      <header className="lunac-music__head">
-        <div className="lunac-music__brand" aria-hidden="true">
-          <span className="lunac-music__brand-mark" />
-          <span>LUNAC · 唱片机</span>
-        </div>
-        <div className="lunac-music__tabs" role="tablist" aria-label="音乐来源">
-          {(["local", "online", "spotify"] as MusicSource[]).map((item) => (
-            <button
-              key={item}
-              type="button"
-              role="tab"
-              aria-selected={source === item}
-              data-active={source === item ? "true" : "false"}
-              onClick={() => setSource(item)}
-            >
-              {item === "local" ? "本地音乐" : item === "online" ? "在线" : "Spotify"}
-            </button>
-          ))}
-        </div>
-        <span className="lunac-settings-pane__spacer" />
-        {onClose ? (
-          <button
-            type="button"
-            className="lunac-music__close"
-            aria-label="关闭音乐"
-            onClick={onClose}
-          >
-            <IconClose />
-          </button>
-        ) : null}
-      </header>
+      <WindowHeader
+        pinned={pinned}
+        onTogglePin={onTogglePin}
+        onMinimize={onMinimize}
+        onClose={onClose}
+        leading={
+          <>
+            <div className="lunac-music__brand" aria-hidden="true">
+              <span className="lunac-music__brand-mark" />
+              <span>LUNAC · 唱片机</span>
+            </div>
+            <div className="lunac-music__tabs" role="tablist" aria-label="音乐来源">
+              {SOURCE_TABS.map(({ id, label }) => (
+                <button
+                  key={id}
+                  type="button"
+                  role="tab"
+                  aria-selected={source === id}
+                  data-active={source === id ? "true" : "false"}
+                  onClick={() => setSource(id)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </>
+        }
+      />
 
       {miniPlayer ? (
         <div className="lunac-music__mini" data-testid="music-mini-player">
@@ -1031,6 +1042,10 @@ export function MusicWindow({
               </button>
             </div>
           </div>
+        </div>
+      ) : source === "tuning" ? (
+        <div className="lunac-music__tuning" data-testid="music-tuning">
+          <TuningWindow onClose={() => setSource("local")} />
         </div>
       ) : source === "spotify" ? (
         <div className="lunac-music__body">
