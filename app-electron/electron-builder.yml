@@ -10,6 +10,7 @@ files:
   - dist/**/*
   - package.json
 win:
+  icon: build/icon.ico
   target:
     - nsis
     - portable
@@ -28,6 +29,10 @@ win:
       to: WebView2Loader.dll
     - from: ../crates/lunac-core/src/pet/host.html
       to: pet/host.html
+    - from: assets/tray_icon.png
+      to: assets/tray_icon.png
+    - from: assets/app_icon.ico
+      to: assets/app_icon.ico
 nsis:
   artifactName: Lunac-${version}-${os}-${arch}-setup.${ext}
   oneClick: false
@@ -39,6 +44,7 @@ nsis:
 portable:
   artifactName: Lunac-${version}-${os}-${arch}-portable.${ext}
 linux:
+  icon: build/icon.png
   target:
     - AppImage
     - deb

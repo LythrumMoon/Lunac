@@ -66,6 +66,11 @@ pub fn prepare(root: &Path) {
         lunac_core::recency::init(root.to_path_buf());
         lunac_core::change_review::init(root.to_path_buf());
         lunac_indexer::init(root.to_path_buf());
+        if !lunac_indexer::app_indexer::is_test_process() {
+            lunac_indexer::app_indexer::refresh_in_background();
+            lunac_indexer::file_indexer::init();
+            lunac_indexer::file_indexer::refresh_in_background();
+        }
     });
 }
 

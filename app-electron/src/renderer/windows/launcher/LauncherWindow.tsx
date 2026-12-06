@@ -181,6 +181,7 @@ export function LauncherWindow({
     uniqueFilePaths(defaultAttachedFiles),
   );
   const inputRef = useRef<HTMLInputElement>(null);
+  const rootRef = useRef<HTMLElement | null>(null);
 
   const query = controlledQuery ?? internalQuery;
   const settingsOpen = controlledSettings ?? internalSettings;
@@ -196,6 +197,25 @@ export function LauncherWindow({
   useEffect(() => {
     inputRef.current?.focus();
   }, []);
+
+  useEffect(() => {
+    const node = rootRef.current;
+    const resize = (window.lunac as { resizeLauncher?: (h: number) => Promise<boolean> } | undefined)
+      ?.resizeLauncher;
+    if (!node || !resize || typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const pushHeight = () => {
+      const h = Math.ceil(node.getBoundingClientRect().height);
+      if (h > 0) {
+        void resize(h);
+      }
+    };
+    pushHeight();
+    const observer = new ResizeObserver(pushHeight);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [settingsOpen, visibleResults.length, attachedFiles.length]);
 
   const setQuery = (value: string) => {
     if (controlledQuery === undefined) {
@@ -289,6 +309,7 @@ export function LauncherWindow({
 
   return (
     <section
+      ref={rootRef}
       className={className ? `lunac-launcher ${className}` : "lunac-launcher"}
       style={{ width: LAUNCHER_WIDTH }}
       onDragOver={(event) => event.preventDefault()}

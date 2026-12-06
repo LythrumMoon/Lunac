@@ -51,7 +51,8 @@ export class DaemonClient {
   constructor(options: DaemonClientOptions) {
     this.handshake = options.handshake;
     this.baseUrl = options.baseUrl ?? `http://127.0.0.1:${options.handshake.port}`;
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl =
+      options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
   }
 
   get token(): string {
@@ -162,6 +163,72 @@ export class DaemonClient {
     return this.request<AgentEventsResponse>(`/api/agent/${encodeURIComponent(slot)}/events`, {
       signal,
     });
+  }
+
+  getJson<T = Record<string, unknown>>(path: string, signal?: AbortSignal): Promise<T> {
+    return this.request<T>(path, { method: "GET", signal });
+  }
+
+  postJson<T = Record<string, unknown>>(
+    path: string,
+    body?: unknown,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    return this.request<T>(path, { method: "POST", body, signal });
+  }
+
+  coreSearch(query: string, signal?: AbortSignal): Promise<{
+    ok?: boolean;
+    query?: string;
+    web?: { title?: string; url?: string };
+    apps?: Array<{ name: string; path: string; icon?: string; source?: string }>;
+    system?: Array<{
+      id: string;
+      kind?: string;
+      titleZh?: string;
+      titleEn?: string;
+      target?: string;
+      keywords?: string[];
+    }>;
+  }> {
+    return this.getJson(`/api/core/search?q=${encodeURIComponent(query)}`, signal);
+  }
+
+  coreRecency(signal?: AbortSignal): Promise<{ ok?: boolean; entries?: Record<string, number> }> {
+    return this.getJson("/api/core/recency", signal);
+  }
+
+  coreLaunch(path: string, signal?: AbortSignal): Promise<{ ok?: boolean; path?: string }> {
+    return this.postJson("/api/core/launch", { path }, signal);
+  }
+
+  coreWorkspace(signal?: AbortSignal): Promise<{ ok?: boolean; path?: string; locked?: boolean }> {
+    return this.getJson("/api/core/workspace", signal);
+  }
+
+  chatHistoryList(signal?: AbortSignal): Promise<{ ok?: boolean; sessions?: Array<Record<string, unknown>> }> {
+    return this.getJson("/api/chat/history", signal);
+  }
+
+  settingsSnapshot(signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return this.getJson("/api/settings", signal);
+  }
+
+  aiSettings(signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return this.getJson("/api/ai/settings", signal);
+  }
+
+  aiModels(signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return this.getJson("/api/ai/models", signal);
+  }
+
+  aiPersonas(signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return this.getJson("/api/ai/personas", signal);
+  }
+
+  sandboxTree(rel = "", signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const suffix = rel ? `?path=${encodeURIComponent(rel)}` : "";
+    return this.getJson(`/api/sandbox/tree${suffix}`, signal);
   }
 }
 

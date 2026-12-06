@@ -126,12 +126,37 @@ function readHotkey(root: string): string {
   return "Alt+Space";
 }
 
+function resolveAssetIcon(filename: string): Electron.NativeImage {
+  const candidates = [
+    path.join(process.resourcesPath ?? "", "assets", filename),
+    path.join(app.getAppPath(), "assets", filename),
+    path.join(__dirname, "../../assets", filename),
+    path.join(process.cwd(), "assets", filename),
+  ];
+  for (const candidate of candidates) {
+    if (candidate && fs.existsSync(candidate)) {
+      const img = nativeImage.createFromPath(candidate);
+      if (!img.isEmpty()) {
+        return img;
+      }
+    }
+  }
+  return nativeImage.createFromDataURL(
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==",
+  );
+}
+
 function createPool(): WindowPool {
   const preload = path.join(__dirname, "../preload/index.js");
+  const windowIcon = resolveAssetIcon(process.platform === "win32" ? "app_icon.ico" : "tray_icon.png");
   return new WindowPool({
     isQuitting: () => quitting,
     createWindow: (kind: WindowKind): WindowLike => {
-      const window = new BrowserWindow(windowOptions(kind, preload));
+      const opts = windowOptions(kind, preload);
+      if (!windowIcon.isEmpty()) {
+        opts.icon = windowIcon;
+      }
+      const window = new BrowserWindow(opts);
       const renderer = process.env.VITE_DEV_SERVER_URL;
       if (renderer) {
         void window.loadURL(renderer);
@@ -144,11 +169,7 @@ function createPool(): WindowPool {
 }
 
 function createTray(): Tray {
-  // A 1x1 opaque accent pixel; Windows scales it to the tray slot. EM-05 swaps
-  // this for the shared design-system tray asset.
-  const icon = nativeImage.createFromDataURL(
-    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==",
-  );
+  const icon = resolveAssetIcon("tray_icon.png");
   const tray = new Tray(icon);
   tray.setToolTip("Lunac");
   tray.setContextMenu(
@@ -219,6 +240,15 @@ async function bootstrap(): Promise<void> {
       return true;
     },
   );
+  ipcMain.handle("lunac:resize-launcher", (_event, rawHeight: number): boolean => {
+    const win = pool?.get("launcher") as BrowserWindow | undefined;
+    if (!win || win.isDestroyed()) {
+      return false;
+    }
+    const clamped = Math.max(68, Math.min(620, Math.round(Number(rawHeight) || 68)));
+    win.setContentSize(680, clamped);
+    return true;
+  });
   tray = createTray();
 
   const combo = readHotkey(root);

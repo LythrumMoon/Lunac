@@ -6,6 +6,13 @@ export default defineConfig({
   root: __dirname,
   base: "./",
   plugins: [react()],
+  server: {
+    proxy: {
+      "/api": "http://127.0.0.1:18789",
+      "/health": "http://127.0.0.1:18789",
+      "/ws": { target: "ws://127.0.0.1:18789", ws: true },
+    },
+  },
   build: {
     outDir: resolve(__dirname, "dist/renderer"),
     emptyOutDir: true,
