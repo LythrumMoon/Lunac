@@ -1412,6 +1412,8 @@ fn find_target_rule(conn: &Connection, scope: &str, title: &str) -> Result<Optio
 struct SessionFacts {
     user_prompts: Vec<String>,
     final_summary: String,
+    /// 上游记忆候选蒸馏出的持久事实（`session.distilledFacts` / `facts` 数组）。
+    distilled_facts: Vec<String>,
     used_tools: Vec<String>,
     applied_skills: Vec<String>,
     failed_and_recovered: bool,
@@ -1473,6 +1475,8 @@ impl SessionFacts {
                 }
             }
         }
+
+        facts.distilled_facts = session_distilled_facts(session);
 
         let mut tools: BTreeSet<String> = BTreeSet::new();
         let mut skills: BTreeSet<String> = BTreeSet::new();
@@ -1561,18 +1565,26 @@ impl SessionFacts {
         rules
     }
 
-    /// 完整建议正文：反模式规则 + 助手最终结论。**不**做 320 字符截断。
+    /// 完整建议正文：反模式规则 + 蒸馏事实（优先）或助手最终结论。**不**做 320 字符截断。
+    ///
+    /// 有 `distilledFacts` 时只输出短 bullet，**不再**把整段 `final_summary` 倒进提案；
+    /// 没有事实时才退回摘要，最后才走离线摘取的**短规则 bullet** 兜底。
     fn proposal_after_text(&self) -> String {
         let mut lines = self.anti_pattern_rules();
-        let summary = normalize_text(&self.final_summary);
-        if !summary.is_empty() {
-            lines.push(format!("规则：{summary}"));
+        if !self.distilled_facts.is_empty() {
+            for fact in &self.distilled_facts {
+                lines.push(format!("- {}", normalize_text(fact)));
+            }
+        } else {
+            let summary = normalize_text(&self.final_summary);
+            if !summary.is_empty() {
+                lines.push(format!("规则：{summary}"));
+            }
         }
         if lines.is_empty() {
-            lines.push(format!(
-                "规则：{}",
-                crate::mind_embed::distill_offline_summary(&self.body())
-            ));
+            for bullet in concise_rule_bullets(&self.body()) {
+                lines.push(format!("- {bullet}"));
+            }
         }
         lines.join("\n")
     }
@@ -1651,6 +1663,47 @@ impl SessionFacts {
         }
         clip_chars(&format!("会话 {id}"), SESSION_TITLE_CHARS)
     }
+}
+
+/// 把一段离线摘要拆成句子（中英文标点 + 换行都算边界）。
+fn split_rule_sentences(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut buffer = String::new();
+    for ch in text.chars() {
+        buffer.push(ch);
+        if matches!(ch, '。' | '！' | '？' | '；' | '!' | '?' | ';' | '\n' | '.') {
+            let sentence = buffer.trim();
+            if !sentence.is_empty() {
+                out.push(sentence.to_string());
+            }
+            buffer.clear();
+        }
+    }
+    let tail = buffer.trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+/// 离线兜底的**短规则 bullet**：最多 3 条、每条 <= 120 字符，绝不返回多段散文。
+fn concise_rule_bullets(text: &str) -> Vec<String> {
+    let summary = crate::mind_embed::distill_offline_summary(text);
+    let mut out: Vec<String> = Vec::new();
+    for sentence in split_rule_sentences(&summary) {
+        let sentence = normalize_text(&sentence);
+        if sentence.chars().count() < 4 {
+            continue;
+        }
+        let bullet = clip_chars(&sentence, 120);
+        if !out.contains(&bullet) {
+            out.push(bullet);
+        }
+        if out.len() >= 3 {
+            break;
+        }
+    }
+    out
 }
 
 fn clip_chars(text: &str, max: usize) -> String {
@@ -1979,6 +2032,40 @@ fn session_messages(session: &Value) -> Vec<&Value> {
         .and_then(Value::as_array)
         .map(|items| items.iter().collect())
         .unwrap_or_default()
+}
+
+/// 从会话快照里读上游蒸馏事实：`distilledFacts` / `distilled_facts` / `facts` 数组。
+///
+/// 元素可以是字符串，也可以是带 `text` / `fact` / `content` / `value` 字段的对象
+/// （不同写入端的历史形状都兼容）。去重、限长、最多 12 条。
+fn session_distilled_facts(session: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for key in ["distilledFacts", "distilled_facts", "facts"] {
+        let Some(items) = session.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        for item in items {
+            let raw = match item {
+                Value::String(text) => Some(text.as_str()),
+                Value::Object(map) => ["text", "fact", "content", "value"]
+                    .iter()
+                    .find_map(|field| map.get(*field).and_then(Value::as_str)),
+                _ => None,
+            };
+            let Some(raw) = raw else {
+                continue;
+            };
+            let text = clip_chars(&normalize_text(raw), 300);
+            if text.chars().count() < 4 || out.contains(&text) {
+                continue;
+            }
+            out.push(text);
+            if out.len() >= 12 {
+                return out;
+            }
+        }
+    }
+    out
 }
 
 fn step_kind(step: &Value) -> &str {
@@ -3961,6 +4048,76 @@ enum ChatTrack { direct, orchestrated }
         let stored = list_proposals(&root, "approved").unwrap();
         assert_eq!(stored[0]["afterText"], json!("规则：微调后的发布流程"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 记忆候选蒸馏事实进入提案：crisp bullet 取代整段 final_summary，且去重。
+    #[test]
+    fn consolidate_session_snapshot_prefers_distilled_facts_in_after_text() {
+        let root = temp_root("session-distilled");
+        let long_summary = format!(
+            "这是一段很长的最终总结，不应该整段倒进提案。{}",
+            "补充说明：继续复述上下文。".repeat(20)
+        );
+        let session = json!({
+            "id": "sess-distill",
+            "title": "发布脚本",
+            "workspace": "D:\\work\\lunac",
+            "distilledFacts": [
+                "提交前必须跑完整回归。",
+                {"text": "绝不修改 config/ai.json。"},
+                "提交前必须跑完整回归。"
+            ],
+            "steps": [
+                {"kind": "user", "text": "发布脚本失败了，重来一次"},
+                {"kind": "toolUse", "name": "Read", "detail": "{\"path\":\"a.ps1\"}"},
+                {"kind": "toolResult", "text": "error: not found"},
+                {"kind": "toolUse", "name": "Edit", "detail": "{\"path\":\"a.ps1\"}"},
+                {"kind": "toolResult", "text": "ok"},
+                {"kind": "assistant", "text": long_summary}
+            ],
+            "messages": []
+        });
+        consolidate_session_snapshot(&root, &session).unwrap();
+        let proposals = list_proposals(&root, "pending").unwrap();
+        let proposal = &proposals.as_array().unwrap()[0];
+        let after = proposal["afterText"].as_str().unwrap();
+        assert!(after.contains("- 提交前必须跑完整回归。"), "{after}");
+        assert!(after.contains("- 绝不修改 config/ai.json。"), "{after}");
+        assert!(
+            !after.contains("这是一段很长的最终总结"),
+            "有蒸馏事实时不得再倒 final_summary：{after}"
+        );
+        assert_eq!(
+            after.matches("提交前必须跑完整回归").count(),
+            1,
+            "重复事实必须去重：{after}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 离线兜底必须是**短规则 bullet**（<= 3 条、每条 <= 120 字符），而不是多段散文。
+    #[test]
+    fn proposal_after_text_offline_fallback_is_short_bullets() {
+        let facts = SessionFacts {
+            user_prompts: vec![format!(
+                "目标：修复发布脚本。先复现问题，再修改路径拼接。最后跑完整回归。\
+                 注意缓存前缀，不要每轮都改历史。{}",
+                "补充：继续解释背景。".repeat(40)
+            )],
+            ..SessionFacts::default()
+        };
+        let after = facts.proposal_after_text();
+        let lines: Vec<&str> = after.lines().collect();
+        assert!(!lines.is_empty());
+        assert!(lines.len() <= 3, "兜底最多 3 条 bullet：{after}");
+        for line in lines {
+            assert!(line.starts_with("- "), "每行都必须是 bullet：{line}");
+            assert!(
+                line.chars().count() <= 122,
+                "bullet 必须短：{} 字符",
+                line.chars().count()
+            );
+        }
     }
 
     /// 旧库迁移：原地 ALTER TABLE 补列，老行保留、默认值可读、重复打开幂等。

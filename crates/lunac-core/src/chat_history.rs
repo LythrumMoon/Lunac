@@ -332,6 +332,44 @@ pub fn search_text(root: &Path, query: &str, limit: usize) -> String {
     search_text_filtered(root, query, &[], None, None, None, limit)
 }
 
+/// `SessionSearch` 的检索范围：对话正文、情景检查点，或两者一起。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchScope {
+    Chat,
+    Checkpoint,
+    All,
+}
+
+impl SearchScope {
+    /// 解析可选的 `scope` 参数（缺省 / 空串 = `all`，兼容老调用方）。
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("all") => Ok(SearchScope::All),
+            Some("chat") => Ok(SearchScope::Chat),
+            Some("checkpoint") => Ok(SearchScope::Checkpoint),
+            Some(other) => Err(format!(
+                "scope 不合法（{other}）：需要 chat / checkpoint / all"
+            )),
+        }
+    }
+
+    fn scopes(self) -> &'static [&'static str] {
+        match self {
+            SearchScope::Chat => &[crate::library::CHAT_SCOPE],
+            SearchScope::Checkpoint => &[crate::library::CHECKPOINT_SCOPE],
+            SearchScope::All => &[
+                crate::library::CHAT_SCOPE,
+                crate::library::CHECKPOINT_SCOPE,
+            ],
+        }
+    }
+}
+
 /// 带过滤条件的检索（字段与 `SessionSearch` 的可选参数一一对应）。
 #[allow(clippy::too_many_arguments)]
 pub fn search_text_filtered(
@@ -342,6 +380,30 @@ pub fn search_text_filtered(
     session: Option<&str>,
     task: Option<&str>,
     limit: usize,
+) -> String {
+    search_text_filtered_in(
+        root,
+        query,
+        tags,
+        date,
+        session,
+        task,
+        limit,
+        SearchScope::Chat,
+    )
+}
+
+/// [`search_text_filtered`] 的 scope 可调版本（`SessionSearch` 的 `scope` 参数入口）。
+#[allow(clippy::too_many_arguments)]
+pub fn search_text_filtered_in(
+    root: &Path,
+    query: &str,
+    tags: &[String],
+    date: Option<&str>,
+    session: Option<&str>,
+    task: Option<&str>,
+    limit: usize,
+    scope: SearchScope,
 ) -> String {
     if query.trim().is_empty() && tags.is_empty() {
         return "No past message matched \"\".\n\
@@ -358,7 +420,7 @@ pub fn search_text_filtered(
         limit,
         scope: crate::library::CHAT_SCOPE,
     };
-    let hits = match crate::library::search(root, &request) {
+    let hits = match crate::library::search_scopes(root, &request, scope.scopes()) {
         Ok(hits) => hits,
         Err(reason) => {
             return format!(
@@ -424,9 +486,14 @@ fn render_hits(query: &str, hits: &[crate::library::Hit]) -> String {
                 } else {
                     hit.session_title.trim()
                 };
+                let kind = if hit.scope == crate::library::CHECKPOINT_SCOPE {
+                    " [checkpoint]"
+                } else {
+                    ""
+                };
                 groups.push((
                     key,
-                    format!("## {} · {}  [{age}]", hit.date, session_title),
+                    format!("## {} · {}  [{age}]{kind}", hit.date, session_title),
                     Vec::new(),
                 ));
                 groups.len() - 1
@@ -1310,6 +1377,66 @@ mod tests {
         let tags = crate::library::extract_tags("设置界面打开时标题栏拖不动");
         let filtered = search_text_filtered(&root, "", &tags, None, None, None, 10);
         assert!(filtered.contains("设置界面打开时标题栏拖不动"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn search_scope_can_include_checkpoints_alongside_chat() {
+        let root = temp_root("search-checkpoint-scope");
+        let value = serde_json::json!({
+            "id": "s1",
+            "title": "长程迁移",
+            "createdAt": 1_700_000_000_000u64,
+            "updatedAt": 1_700_000_000_000u64,
+            "messages": [{"role": "user", "content": "迁移时保留旧检查点"}],
+        });
+        upsert(&root, &value).unwrap();
+        crate::library::archive_checkpoint(
+            &root,
+            "s1",
+            "长程迁移",
+            "压缩归档",
+            "## Goal\n迁移时保留旧检查点",
+            &[],
+            None,
+        )
+        .unwrap();
+
+        let chat_only = search_text_filtered_in(
+            &root,
+            "旧检查点",
+            &[],
+            None,
+            None,
+            None,
+            10,
+            SearchScope::Chat,
+        );
+        assert!(!chat_only.contains("[checkpoint]"), "{chat_only}");
+        let all = search_text_filtered_in(
+            &root,
+            "旧检查点",
+            &[],
+            None,
+            None,
+            None,
+            10,
+            SearchScope::All,
+        );
+        assert!(all.contains("[checkpoint]"), "all 必须并列返回情景卡片：{all}");
+        let explicit = search_text_filtered_in(
+            &root,
+            "旧检查点",
+            &[],
+            None,
+            None,
+            None,
+            10,
+            SearchScope::Checkpoint,
+        );
+        assert!(explicit.contains("[checkpoint]"), "{explicit}");
+        assert!(SearchScope::parse(Some("bogus")).is_err());
+        assert_eq!(SearchScope::parse(None).unwrap(), SearchScope::All);
         let _ = std::fs::remove_dir_all(&root);
     }
 

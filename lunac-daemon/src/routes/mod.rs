@@ -182,6 +182,7 @@ pub fn dispatch(root: &Path, method: &str, target: &str, body: &[u8]) -> Respons
         ("GET", "/api/mind/embed-stats") => mind::embed_stats(root),
         ("POST", "/api/mind/reindex") => mind::reindex(root),
         ("GET", "/api/mind/stats") => mind::stats(root),
+        ("GET", "/api/mind/checkpoints") => mind::checkpoints(root, target),
 
         _ => Response::error("404 Not Found", "not_found"),
     }

@@ -11,7 +11,7 @@
 //   · 默认**不写**（只有显式 `--checkpoint` / `--resume` 才落盘）—— 常驻 stdio 由宿主
 //     每次提问都重启进程，默认落盘既没意义也白占磁盘。
 //
-// 落点：`<exe 根>\plugin-data\ai\tasks\sessions\`（CMD-047A 六桶布局），可用
+// 落点：`<exe 根>\state\checkpoints\`（CMD-091 统一状态目录），可用
 // `LUNAC_CHECKPOINT_DIR` 覆盖（测试 / 便携场景）。
 //
 // 三条硬口径：
@@ -247,24 +247,23 @@ impl ApprovalContext {
     }
 }
 
-/// 检查点目录：`LUNAC_CHECKPOINT_DIR` 优先，否则 `<exe 根>\plugin-data\ai\tasks\sessions`
-/// （CMD-047A 六桶布局；旧的 `<exe 根>\ModuleData\tasks\sessions` 与它同一个位置关系，
-/// 迁移由宿主的 `migration.rs` 负责）。
+/// 检查点目录：`LUNAC_CHECKPOINT_DIR` 优先，否则 `<exe 根>\state\checkpoints`
+/// （CMD-091 统一状态目录；旧的 `plugin-data\ai\tasks\sessions` 由宿主的
+/// `migration.rs` 迁入，不再作为默认落点）。
 pub fn dir() -> PathBuf {
-    if let Ok(d) = std::env::var(DIR_ENV) {
-        let d = d.trim();
-        if !d.is_empty() {
-            return PathBuf::from(d);
-        }
-    }
-    std::env::current_exe()
+    let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("plugin-data")
-        .join("ai")
-        .join("tasks")
-        .join("sessions")
+        .unwrap_or_else(|| PathBuf::from("."));
+    resolve_dir(std::env::var(DIR_ENV).ok().as_deref(), &exe_dir)
+}
+
+/// [`dir`] 的纯函数内核：覆盖值非空即生效，否则落到 exe 同级的 `state/checkpoints`。
+fn resolve_dir(override_value: Option<&str>, exe_dir: &Path) -> PathBuf {
+    if let Some(value) = override_value.map(str::trim).filter(|value| !value.is_empty()) {
+        return PathBuf::from(value);
+    }
+    exe_dir.join("state").join("checkpoints")
 }
 
 /// 写一份检查点（用当前时刻）。返回落盘路径。
@@ -518,6 +517,25 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).expect("create temp checkpoint dir");
         d
+    }
+
+    #[test]
+    fn default_dir_is_canonical_state_checkpoints_and_override_wins() {
+        let exe = PathBuf::from("D:\\apps\\lunac");
+        let default = resolve_dir(None, &exe);
+        assert_eq!(default, exe.join("state").join("checkpoints"));
+        assert!(
+            !default.to_string_lossy().contains("plugin-data"),
+            "默认落点必须是 CMD-091 的 state/checkpoints：{}",
+            default.display()
+        );
+        assert_eq!(resolve_dir(Some("   "), &exe), default, "空白覆盖值不算覆盖");
+        let custom = PathBuf::from("D:\\tmp\\checkpoints");
+        assert_eq!(
+            resolve_dir(Some("D:\\tmp\\checkpoints"), &exe),
+            custom,
+            "LUNAC_CHECKPOINT_DIR 覆盖必须保持生效"
+        );
     }
 
     #[test]

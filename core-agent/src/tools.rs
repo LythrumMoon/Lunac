@@ -812,6 +812,11 @@ pub fn defs(disallowed: &[String]) -> Vec<Value> {
                     "task": {
                         "type": "string",
                         "description": "Optional task title / id substring inside that conversation. Each task is one user question."
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["chat", "checkpoint", "all"],
+                        "description": "Optional search scope: chat = raw conversation operations; checkpoint = episodic compaction checkpoints (long-running plans, instructions and failures archived across compactions); all (default) = both. Recalled checkpoints are refreshed so they stay active instead of decaying to cold."
                     }
                 },
                 "required": ["query"]

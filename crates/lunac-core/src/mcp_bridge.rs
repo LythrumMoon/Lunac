@@ -1131,9 +1131,13 @@ fn handle_request(session: &mut Session, request: &Value) -> Option<Value> {
                         .collect()
                 })
                 .unwrap_or_default();
+            let scope = match crate::chat_history::SearchScope::parse(param_opt(params, "scope")) {
+                Ok(scope) => scope,
+                Err(reason) => return Some(text_err(id, reason)),
+            };
             text_ok(
                 id,
-                crate::chat_history::search_text_filtered(
+                crate::chat_history::search_text_filtered_in(
                     &root,
                     &query,
                     &tags,
@@ -1141,6 +1145,7 @@ fn handle_request(session: &mut Session, request: &Value) -> Option<Value> {
                     param_opt(params, "session"),
                     param_opt(params, "task"),
                     limit,
+                    scope,
                 ),
             )
         }
@@ -1873,6 +1878,48 @@ mod tests {
         assert!(hit.contains("vless"), "大小写不敏感：{hit}");
         let miss = replies[1]["result"]["content"][0]["text"].as_str().unwrap();
         assert!(miss.starts_with("No past message matched"), "{miss}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn history_search_scope_checkpoint_recalls_and_reheats_cards() {
+        let root = temp_root("history-checkpoint");
+        crate::library::archive_checkpoint(
+            &root,
+            "s-cp",
+            "长程迁移",
+            "压缩归档",
+            "## Goal\n迁移 Electron v3 时保留旧检查点",
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(crate::library::decay_checkpoints(&root, 0, 2).unwrap(), 1);
+        let replies = run(
+            &root,
+            &[request(
+                1,
+                "lunac/history_search",
+                json!({ "query": "旧检查点", "scope": "checkpoint" }),
+            )],
+        );
+        let hit = replies[0]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(hit.contains("[checkpoint]"), "{hit}");
+        assert!(
+            !crate::library::active_checkpoint_catalog(&root, "s-cp", 10)
+                .unwrap()
+                .is_empty(),
+            "召回必须 touch 卡片"
+        );
+        let bad = run(
+            &root,
+            &[request(
+                2,
+                "lunac/history_search",
+                json!({ "query": "x", "scope": "bogus" }),
+            )],
+        );
+        assert_eq!(bad[0]["result"]["isError"], true);
         let _ = std::fs::remove_dir_all(&root);
     }
 

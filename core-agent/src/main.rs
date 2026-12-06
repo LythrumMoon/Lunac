@@ -7333,6 +7333,16 @@ fn session_search_params(input: &Value) -> Result<Value, String> {
             }
         }
     }
+    // 检索范围：chat / checkpoint / all。形状在这里只做非空转发，取值语义归宿主
+    // （`SearchScope::parse`，单一真相源）；老宿主忽略未知参数 = 保持 chat 语义。
+    if let Some(scope) = input
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|scope| !scope.is_empty())
+    {
+        params["scope"] = serde_json::json!(scope);
+    }
     if let Some(raw) = input.get("turn_range").and_then(Value::as_str) {
         if !raw.trim().is_empty() {
             params["turn_range"] = serde_json::json!(parse_turn_range(raw)?);
@@ -9647,10 +9657,37 @@ fn prescreen_due(turn: u64, k: u64) -> bool {
 /// （**同一套机制**，不另写一份 history 序列化）。
 const CANDIDATE_TRANSCRIPT_CHARS: usize = 4_000;
 
+/// 记忆候选事件的纯构造函数（可单测，不碰 stdout）。
+///
+/// 只有**非空且通过凭据闸门**的事实才发事件；事件携带蒸馏后的短句原文（供慢循环
+/// 巩固成提案），账本仍只落 hash + 长度。
+fn memory_candidates_event(
+    out: &memory_candidates::Extraction,
+    scope: tools::MemoryScope,
+    turn: u64,
+) -> Option<Value> {
+    if out.facts.is_empty() {
+        return None;
+    }
+    let facts = memory_candidates::durable_facts_for_event(&out.facts);
+    if facts.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "type": "system",
+        "subtype": "memory_candidates",
+        "facts": facts,
+        "count": facts.len(),
+        "scope": scope.as_str(),
+        "turn": turn,
+    }))
+}
+
 /// 一次记忆候选抽取：跑抽取 + 记账，**永远返回结果**（可注入 extractor，便于单测）。
 ///
-/// **只落账本、不落原文**：每候选只换算成 `hash` + `len`（见 `decisions::CandidateRef`）；
-/// 输入只留 `hash`（`log::hash64`）。账本再过一遍 `decisions::append` 的脱敏。
+/// **账本只落引用、事件只落蒸馏事实**：每候选在账本里只换算成 `hash` + `len`
+/// （见 `decisions::CandidateRef`）；输入只留 `hash`（`log::hash64`）。非空事实经
+/// [`memory_candidates_event`] 走 `system/memory_candidates` 事件，凭据一律过滤。
 fn run_memory_extraction(
     e: &dyn memory_candidates::Extractor,
     model: &str,
@@ -9694,6 +9731,9 @@ fn run_memory_extraction(
         tool: None,
     };
     decisions::append(dir, scope, &rec);
+    if let Some(event) = memory_candidates_event(&out, scope, turn) {
+        emit(event);
+    }
     out
 }
 
@@ -11299,12 +11339,12 @@ fn run_query(
                         None,
                     ));
                 }
-                cfg.last_input.set(compaction_estimate(measured, out.freed_chars));
+                cfg.last_input.set(compaction_estimate(measured, out.freed));
                 // 闸门判定「不值得」时什么都没改 —— 那时**不推进滞回时钟**，
                 // 否则会白等一个 15% 增长窗口才重新评估（压缩次数统计也不会被污染）。
                 if out.elided > 0 {
                     // CMD-028 P1-24：基准 = 压缩**后**的估计体积（见 Drop 档的长注释）。
-                    cfg.last_compact.set(compaction_estimate(measured, out.freed_chars));
+                    cfg.last_compact.set(compaction_estimate(measured, out.freed));
                 }
                 compacted_this_round = out.elided + out.dropped > 0;
 
@@ -11320,7 +11360,7 @@ fn run_query(
                 //    （命中率 7.4% → 2.3%）。`grew_enough` 在外层已经把关。
                 //    真正的 400 兜底仍在（下面「上下文超限」那条强制 `Compact::Force`）——
                 //    那是**按端点实际报错**触发，比「按我们猜的水位反复压」可靠得多。
-                let after = compaction_estimate(measured, out.freed_chars);
+                let after = compaction_estimate(measured, out.freed);
                 let ratio_after = after as f64 / budget as f64;
                 if ratio_after > SUMMARY_RATIO {
                     // CMD-069：**缓存守卫**。先只读预检这次到底能丢多少 —— 只丢 2 条、
@@ -11391,8 +11431,8 @@ fn run_query(
                             // 「省下的」会让水位立刻显示已回落，下一轮马上又压一次。
                             let est = compaction_estimate_with_added(
                                 after,
-                                sum_out.freed_chars,
-                                restore.added_chars,
+                                sum_out.freed,
+                                restore.added_volume,
                             );
                             cfg.last_input.set(est);
                             cfg.last_compact.set(est);
@@ -11440,11 +11480,11 @@ fn run_query(
                         None,
                     ));
                 }
-                cfg.last_input.set(compaction_estimate(measured, out.freed_chars));
+                cfg.last_input.set(compaction_estimate(measured, out.freed));
                 compacted_this_round = out.elided + out.dropped > 0;
                 if out.elided > 0 {
                     // CMD-028 P1-24：基准同 Drop 档 —— 压缩**后**的估计体积。
-                    cfg.last_compact.set(compaction_estimate(measured, out.freed_chars));
+                    cfg.last_compact.set(compaction_estimate(measured, out.freed));
                 }
             }
         }
@@ -11587,8 +11627,8 @@ fn run_query(
                 // 一算水位就「又超了」，立刻再压一次（每轮白废一段前缀缓存）。
                 let est = compaction_estimate_with_added(
                     measured_now,
-                    out.freed_chars,
-                    restore.added_chars,
+                    out.freed,
+                    restore.added_volume,
                 );
                 cfg.last_input.set(est);
                 cfg.last_compact.set(est);
@@ -12015,8 +12055,8 @@ fn run_query(
                 // CMD-064：新注入的摘要 / 结论 / 指针同样占体积，必须一起算回来。
                 let est = compaction_estimate_with_added(
                     measured_force,
-                    out.freed_chars,
-                    restore.added_chars,
+                    out.freed,
+                    restore.added_volume,
                 );
                 cfg.last_compact.set(est);
                 cfg.last_input.set(est);
@@ -14302,6 +14342,39 @@ mod tests {
         assert_eq!(c.hash, format!("{:016x}", log::hash64("用户偏好 4 空格缩进")));
         assert_eq!(c.len, "用户偏好 4 空格缩进".chars().count() as u32);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ② 事件出口：非空持久事实进 `system/memory_candidates`，凭据 / 空列表不发事件。
+    #[test]
+    fn memory_candidate_event_carries_only_durable_facts() {
+        let out = memory_candidates::Extraction {
+            facts: vec![
+                "用户偏好 4 空格缩进".into(),
+                "password: hunter2".into(),
+            ],
+            fallback: false,
+            reason: "ok",
+        };
+        let event = memory_candidates_event(&out, tools::MemoryScope::Global, 7).unwrap();
+        assert_eq!(event["type"], "system");
+        assert_eq!(event["subtype"], "memory_candidates");
+        assert_eq!(event["count"], 1);
+        assert_eq!(event["facts"][0], "用户偏好 4 空格缩进");
+        assert_eq!(event["turn"], 7);
+        assert_eq!(event["scope"], "global");
+
+        let only_credentials = memory_candidates::Extraction {
+            facts: vec!["API key sk-live-1".into()],
+            fallback: false,
+            reason: "ok",
+        };
+        assert!(memory_candidates_event(&only_credentials, tools::MemoryScope::Global, 1).is_none());
+        let empty = memory_candidates::Extraction {
+            facts: Vec::new(),
+            fallback: false,
+            reason: "empty-facts",
+        };
+        assert!(memory_candidates_event(&empty, tools::MemoryScope::Global, 1).is_none());
     }
 
     /// ③ **绝不落原文**：即便模型把**输入原文**当候选返回，账本里也搜不到那个独特字符串

@@ -75,3 +75,65 @@ pub fn stats(root: &Path) -> Response {
         "stats": super::parse_json_string_or(&mind_graph::stats_json(root)),
     }))
 }
+
+/// `GET /api/mind/checkpoints?session=<id>`：当前会话仍活跃的情景检查点目录。
+///
+/// 只返回 `status = active` 的卡片（`superseded` / `cold` 已被
+/// `active_checkpoint_catalog` 过滤），供前端展示「这次长任务还记得哪些章节」。
+pub fn checkpoints(root: &Path, target: &str) -> Response {
+    let session = query_param(target, "session").unwrap_or_default();
+    let session = session.trim();
+    if session.is_empty() {
+        return Response::error("400 Bad Request", "session is required");
+    }
+    match lunac_core::active_checkpoint_catalog(root, session, 50) {
+        Ok(items) => {
+            let catalog: Vec<Value> = items
+                .into_iter()
+                .map(|(id, title, tags)| json!({ "id": id, "title": title, "tags": tags }))
+                .collect();
+            Response::ok(json!({
+                "ok": true,
+                "session": session,
+                "active_checkpoint_catalog": catalog,
+            }))
+        }
+        Err(error) => Response::error("500 Internal Server Error", error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoints_route_returns_the_active_catalog() {
+        let root = std::env::temp_dir().join(format!(
+            "lunac-daemon-mind-cp-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let id = lunac_core::archive_checkpoint(
+            &root,
+            "sess-cp",
+            "长程迁移",
+            "压缩归档",
+            "## Goal\n迁移 Electron v3",
+            &[],
+            None,
+        )
+        .unwrap();
+        let response = checkpoints(&root, "/api/mind/checkpoints?session=sess-cp");
+        assert_eq!(response.status, "200 OK");
+        let value: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(value["ok"], json!(true));
+        assert_eq!(value["session"], json!("sess-cp"));
+        assert_eq!(value["active_checkpoint_catalog"][0]["id"], json!(id));
+        assert_eq!(value["active_checkpoint_catalog"][0]["title"], json!("压缩归档"));
+
+        let missing = checkpoints(&root, "/api/mind/checkpoints");
+        assert!(missing.status.starts_with("400"), "缺 session 必须 400");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

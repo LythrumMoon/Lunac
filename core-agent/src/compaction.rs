@@ -62,6 +62,66 @@ pub(crate) const APPEND_ONLY_ENV: &str = "LUNAC_COMPACT_APPEND_ONLY";
 /// 「以为够、结果下一请求撞 400」。中文实际约 1 字符/token，这里留了 4 倍余量。
 pub(crate) const APPEND_ONLY_CHARS_PER_TOKEN: usize = 4;
 
+/// CJK 码点判定（与 `mind_graph::is_cjk` 同口径：汉字 / 假名 / 谚文 / 兼容区）。
+pub(crate) fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2FA1F
+            | 0x3040..=0x30FF
+            | 0xAC00..=0xD7AF
+    )
+}
+
+/// 一段文本的体量：总字符数 + 其中 CJK 字符数。
+///
+/// 只带这两个数就够做 CJK 感知的保守折算：ASCII 4 字符/token、CJK 2 字符/token。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TextVolume {
+    pub(crate) chars: usize,
+    pub(crate) cjk: usize,
+}
+
+impl TextVolume {
+    pub(crate) fn of(text: &str) -> Self {
+        let mut volume = Self::default();
+        volume.push(text);
+        volume
+    }
+
+    pub(crate) fn push(&mut self, text: &str) {
+        for ch in text.chars() {
+            self.chars += 1;
+            if is_cjk_char(ch) {
+                self.cjk += 1;
+            }
+        }
+    }
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.chars = self.chars.saturating_add(other.chars);
+        self.cjk = self.cjk.saturating_add(other.cjk);
+    }
+
+    /// 保守 token 估计：两侧都向上取整（宁可高估剩余体积，也不拿 400 赌）。
+    pub(crate) fn tokens(self) -> u64 {
+        let ascii = self.chars.saturating_sub(self.cjk) as u64;
+        let cjk = self.cjk as u64;
+        ascii.div_ceil(APPEND_ONLY_CHARS_PER_TOKEN as u64).saturating_add(cjk.div_ceil(2))
+    }
+}
+
+/// CJK 感知的保守 token 估计器：ASCII 4 字符/token、CJK 2 字符/token。
+///
+/// 生产路径用 [`TextVolume::tokens`]（同一口径，只是输入已经是计数）；这个
+/// 文本入口保留给单测直接钉住估计器行为。
+#[cfg(test)]
+pub(crate) fn estimate_tokens_cjk_aware(text: &str) -> u64 {
+    TextVolume::of(text).tokens()
+}
+
 pub(crate) fn compact_append_only_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| log::is_truthy(&std::env::var(APPEND_ONLY_ENV).unwrap_or_default()))
@@ -443,11 +503,9 @@ pub(crate) struct CompactOutcome {
     /// 判据：`base -= min(dropped, base.saturating_sub(first_dropped))`
     ///（只减「确实落在 base 之前的那部分」）。
     pub(crate) first_dropped: Option<usize>,
-    /// 这次压缩一。*省下多少字符**（瘦身的原文字数 + 被丢消息的正文）。
-    ///
-    /// 只用于压缩后。`last_input` 估一个下界（。`compaction_estimate`）：没有它就只能
-    /// 。0，。0 会被 `should_budget_compact` 当成「不宽敞」，导致刚压完又压一次。
-    pub(crate) freed_chars: usize,
+    /// 这次压缩一共**省下多少正文**（瘦身的原文字数 + 被丢消息的正文），
+    /// 带 CJK 字符数，供 [`compaction_estimate`] 做保守 token 折算。
+    pub(crate) freed: TextVolume,
 }
 
 /// `restore_after_compaction` 的结果（CMD-045）。
@@ -457,8 +515,8 @@ pub(crate) struct CompactOutcome {
 /// 事件必须在 restore 之后发，就是因为它们在这里才存在。
 pub(crate) struct CompactionRestore {
     pub(crate) added: usize,
-    /// 插回历史的合成消息**正文总量**（字符）：估算压缩后体积时加回去（CMD-064）。
-    pub(crate) added_chars: usize,
+    /// 插回历史的合成消息**正文体量**（字符 + CJK）：估算压缩后体积时加回去（CMD-064）。
+    pub(crate) added_volume: TextVolume,
     /// 钉回历史的那段摘要正文（空 = 这次没有摘要，只有瘦身）。
     pub(crate) summary: String,
     /// 这次写入索引的结论正文（给前端渲染「沉淀结论」）。
@@ -838,6 +896,28 @@ pub(crate) fn message_chars(msg: &Value) -> usize {
     total
 }
 
+/// [`message_chars`] 的 CJK 感知版本：同样的取数范围，额外数出 CJK 字符。
+pub(crate) fn message_volume(msg: &Value) -> TextVolume {
+    if let Some(text) = msg.get("content").and_then(Value::as_str) {
+        return TextVolume::of(text);
+    }
+    let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
+        return TextVolume::default();
+    };
+    let mut volume = TextVolume::default();
+    for block in blocks {
+        for key in ["text", "content"] {
+            if let Some(text) = block.get(key).and_then(Value::as_str) {
+                volume.push(text);
+            }
+        }
+        if let Some(input) = block.get("input") {
+            volume.push(&input.to_string());
+        }
+    }
+    volume
+}
+
 /// 压缩时尾部保留多少条（按 token 预算从新到旧累加；2026-11-15 替代固定条数）。
 ///
 /// 口径见 `COMPACT_TAIL_TOKENS_RATIO`：累加到最后一条超出预算就停，但不少于
@@ -934,12 +1014,11 @@ pub(crate) fn summary_compaction_worthwhile(
 /// 压缩之后的 `last_input` 保守估计（2026-11-15 引入；原先固定写 0）。
 ///
 /// 0 的语义是「体积未知」，`should_budget_compact` 把未知当成「不宽敞」，会导致
-/// 刚压完又压一次。这里按「实测体积 − 省下的字符 / 4」估一个下界：
-/// 省下的字符按 4 字符/token 折算（与 `APPEND_ONLY_CHARS_PER_TOKEN` 同口径）。
+/// 刚压完又压一次。这里按「实测体积 − 省下文本的保守 token 估计」估一个下界：
+/// ASCII 4 字符/token、CJK 2 字符/token（[`TextVolume::tokens`]）。
 /// **宁可高估剩余体积**（高估只会更早再压，不会撞 400）。
-pub(crate) fn compaction_estimate(measured: u64, freed_chars: usize) -> u64 {
-    let freed = (freed_chars / APPEND_ONLY_CHARS_PER_TOKEN) as u64;
-    measured.saturating_sub(freed)
+pub(crate) fn compaction_estimate(measured: u64, freed: TextVolume) -> u64 {
+    measured.saturating_sub(freed.tokens())
 }
 
 /// 压缩之后估计体积（含**新注入**的摘要 / 结论 / 指针块）。
@@ -948,11 +1027,10 @@ pub(crate) fn compaction_estimate(measured: u64, freed_chars: usize) -> u64 {
 /// 加回来：只扣省下的会让水位立刻显示已回落，下一轮马上又压一次（CMD-064）。
 pub(crate) fn compaction_estimate_with_added(
     measured: u64,
-    freed_chars: usize,
-    added_chars: usize,
+    freed: TextVolume,
+    added: TextVolume,
 ) -> u64 {
-    let added = (added_chars / APPEND_ONLY_CHARS_PER_TOKEN) as u64;
-    compaction_estimate(measured, freed_chars).saturating_add(added)
+    compaction_estimate(measured, freed).saturating_add(added.tokens())
 }
 
 /// 压缩之后修正回滚锚点 `base`（CMD-028 P1-24；原来四处各自抄了一遍算术）。
@@ -1389,6 +1467,7 @@ pub(crate) fn compact_history(
 
     let mut elided = 0usize;
     let mut elided_chars = 0usize;
+    let mut elided_volume = TextVolume::default();
     // 被瘦身的工具调用（合成 tool_use 消息），供结论索引写指针条目（见 `CompactOutcome`）。
     let mut elided_msgs: Vec<Value> = Vec::new();
     if skip_elide {
@@ -1429,6 +1508,9 @@ pub(crate) fn compact_history(
                 None
             };
             // 原位只留「原来是什么」的事实定位串，绝不写 `re-run to recover`。
+            if let Some(old) = block.get("content").and_then(Value::as_str) {
+                elided_volume.push(old);
+            }
             block["content"] = json!(locator.unwrap_or_else(|| "[已折叠] tool output".to_string()));
             elided += 1;
             elided_chars += n;
@@ -1468,8 +1550,8 @@ pub(crate) fn compact_history(
     let mut dropped = 0usize;
     // 被丢掉区间的起点（= 下面的 `head`；调用方据此修正回滚锚点，见 `CompactOutcome`）。
     let mut first_dropped: Option<usize> = None;
-    // 被丢消息的正文总量（只用于 `freed_chars` 。压缩后的体积估计。
-    let mut dropped_msgs_chars = 0usize;
+    // 被丢消息的正文体量（只用于 `freed` 。压缩后的体积估计。
+    let mut dropped_volume = TextVolume::default();
     // 被丢掉的消息本体（摘要压缩的输入，见 CompactOutcome::dropped_msgs）
     let mut dropped_msgs: Vec<Value> = Vec::new();
     // 任务快照（backlog §8.3）：`TodoWrite` 的清单躺在**历史中段**，而它恰恰是「当前在做什么」
@@ -1519,7 +1601,9 @@ pub(crate) fn compact_history(
             dropped_msgs = history.drain(head..cut).collect();
             dropped = dropped_msgs.len();
             first_dropped = Some(head);
-            dropped_msgs_chars = dropped_msgs.iter().map(message_chars).sum();
+            for msg in &dropped_msgs {
+                dropped_volume.merge(message_volume(msg));
+            }
         }
     }
     // 用户要求快照：只。*丢过消息**的轮次钉回。
@@ -1609,6 +1693,8 @@ pub(crate) fn compact_history(
         // （Drop / AppendOnly / ElideCold / Elide / 预算 Force / 400 兜底）**全部**在
         // `restore_after_compaction` 之后调一次 `compaction_event`，那是唯一事件出口。
     }
+    let mut freed = elided_volume;
+    freed.merge(dropped_volume);
     CompactOutcome {
         elided,
         dropped,
@@ -1616,7 +1702,7 @@ pub(crate) fn compact_history(
         elided_msgs,
         pinned,
         first_dropped,
-        freed_chars: elided_chars + dropped_msgs_chars,
+        freed,
     }
 }
 /// 手动压缩一次（stdin 输入类型 compact，2026-10-11）。
@@ -1680,7 +1766,7 @@ pub(crate) fn manual_compact(
         // CMD-028 P1-24：基准取压缩**后**的估计体积（`measured` 在手动压缩前往往已经
         // 归零 / 过时，直接拿它会给出一个偏小的基准，反而更容易反复压）。
         cfg.last_compact
-            .set(compaction_estimate(measured, out.freed_chars));
+            .set(compaction_estimate(measured, out.freed));
     }
     log::info(format!(
         "手动压缩：瘦身 {} 个 tool_result，丢弃 {} 条旧消息{}",
@@ -2221,14 +2307,14 @@ pub(crate) fn restore_after_compaction(
     conclusions::append(dir, scope, &entries);
 
     let mut added = 0usize;
-    let mut added_chars = 0usize;
+    let mut added_volume = TextVolume::default();
     if let Some(text) = summary_text.as_deref() {
         history.insert(
             1.min(history.len()),
             json!({ "role": "user", "content": [{ "type": "text", "text": text }] }),
         );
         added += 1;
-        added_chars += text.chars().count();
+        added_volume.push(text);
     }
     let mut pointers_count = 0usize;
     // 检索 + 重注入：只在**真的丢了内容**（Drop / Force）时做 —— Elide / ElideCold 不丢整条，
@@ -2257,7 +2343,7 @@ pub(crate) fn restore_after_compaction(
                 block.chars().count()
             ));
             added += 1;
-            added_chars += block.chars().count();
+            added_volume.push(&block);
         }
     }
     // ③ 指针回注（2026-10-27，§待办 3-16 P1-7）：把**被丢掉**的可重跑调用列成
@@ -2280,14 +2366,14 @@ pub(crate) fn restore_after_compaction(
                     pointers.chars().count()
                 ));
                 added += 1;
-                added_chars += pointers.chars().count();
+                added_volume.push(&pointers);
                 pointers_count = calls.len();
             }
         }
     }
     CompactionRestore {
         added,
-        added_chars,
+        added_volume,
         summary: summary_text.unwrap_or_default(),
         conclusions: entries.iter().map(|e| e.conclusion.clone()).collect(),
         pointers_count,
@@ -2828,9 +2914,9 @@ mod tests {
         let budget = max_context_tokens() as f64;
         let frozen = budget * 0.95; // 触发 Drop 档的水位
         let measured = frozen as u64; // 压缩前实测
-        // 省下 40% 预算的字符（按 4 字符/token 折算，与 `compaction_estimate` 同口径）
+        // 省下 40% 预算的字符（ASCII 4 字符/token，与 `compaction_estimate` 同口径）
         let freed_chars = (budget * 0.40 * APPEND_ONLY_CHARS_PER_TOKEN as f64) as usize;
-        let after = compaction_estimate(measured, freed_chars);
+        let after = compaction_estimate(measured, TextVolume { chars: freed_chars, cjk: 0 });
         assert!(after < measured, "压缩后的估计值必须低于压缩前");
 
         // 滞回判据本体（与 `_ =>` 分支里那一行逐字同口径）
@@ -2860,8 +2946,11 @@ mod tests {
     /// 压缩后的估计体积不能为负（`saturating_sub`），且 0 表示「未知」这一语义不受影响。
     #[test]
     fn compaction_estimate_saturates() {
-        assert_eq!(compaction_estimate(10, 1_000_000), 0);
-        assert_eq!(compaction_estimate(0, 0), 0);
+        assert_eq!(
+            compaction_estimate(10, TextVolume { chars: 1_000_000, cjk: 0 }),
+            0
+        );
+        assert_eq!(compaction_estimate(0, TextVolume::default()), 0);
     }
 
     /// CMD-064：**瘦身必须先于摘要**，且摘要只在瘦身之后仍高于 0.85 时才触发。
@@ -2889,7 +2978,7 @@ mod tests {
 
         // 瘦身省下 15% 预算之后，连瘦身水位都不到了 ⇒ 也不可能进摘要分支。
         let freed_chars = (budget * 0.15 * APPEND_ONLY_CHARS_PER_TOKEN as f64) as usize;
-        let after = compaction_estimate(measured, freed_chars);
+        let after = compaction_estimate(measured, TextVolume { chars: freed_chars, cjk: 0 });
         assert!(
             (after as f64 / budget) < ELIDE_RATIO,
             "瘦身之后应回落到水位以下：{after}"
@@ -2990,6 +3079,30 @@ mod tests {
         assert!(!summary_compaction_worthwhile(count, 0, SUMMARY_RATIO));
     }
 
+    /// CJK 感知估计器：ASCII 4 字符/token、CJK 2 字符/token，两侧都保守向上取整。
+    #[test]
+    fn cjk_aware_estimator_counts_chinese_at_two_chars_per_token() {
+        assert_eq!(estimate_tokens_cjk_aware("abcd"), 1);
+        assert_eq!(estimate_tokens_cjk_aware("abcde"), 2, "ASCII 必须向上取整");
+        assert_eq!(estimate_tokens_cjk_aware("中文"), 1);
+        assert_eq!(estimate_tokens_cjk_aware("中文字"), 2, "CJK 必须向上取整");
+        // 8 ASCII = 2 token；4 CJK = 2 token。
+        assert_eq!(estimate_tokens_cjk_aware("abcdefgh中文中文"), 4);
+        assert_eq!(estimate_tokens_cjk_aware(""), 0);
+
+        // 同一批字符数：中文的估计体积必须是英文的 2 倍（保守方向）。
+        let ascii = TextVolume::of(&"a".repeat(400));
+        let cjk = TextVolume::of(&"中".repeat(400));
+        assert_eq!(ascii.tokens(), 100);
+        assert_eq!(cjk.tokens(), 200);
+        assert_eq!(compaction_estimate(1_000, cjk), 800, "中文会话水位必须准确回落");
+        assert_eq!(
+            compaction_estimate_with_added(1_000, cjk, ascii),
+            900,
+            "新注入正文同样按 CJK 感知折算"
+        );
+    }
+
     /// CMD-064：摘要 / 结论 / 指针这些**新注入**的正文必须算回压缩后的体积，
     /// 否则水位立刻显示回落，下一轮马上又压一次。
     #[test]
@@ -2998,16 +3111,15 @@ mod tests {
         let measured = (budget * 0.90) as u64;
         let freed_chars = (budget * 0.30 * APPEND_ONLY_CHARS_PER_TOKEN as f64) as usize;
         let added_chars = (budget * 0.10 * APPEND_ONLY_CHARS_PER_TOKEN as f64) as usize;
-        let plain = compaction_estimate(measured, freed_chars);
-        let with_added = compaction_estimate_with_added(measured, freed_chars, added_chars);
+        let freed = TextVolume { chars: freed_chars, cjk: 0 };
+        let added = TextVolume { chars: added_chars, cjk: 0 };
+        let plain = compaction_estimate(measured, freed);
+        let with_added = compaction_estimate_with_added(measured, freed, added);
         assert!(
             with_added > plain,
             "注入的摘要正文必须抬高压缩后体积（plain={plain}, with_added={with_added}）"
         );
-        assert_eq!(
-            with_added - plain,
-            (added_chars / APPEND_ONLY_CHARS_PER_TOKEN) as u64
-        );
+        assert_eq!(with_added - plain, added.tokens());
     }
 
     /// 回滚锚点：**只有落在 base 之前的那部分丢弃**才让 base 变小。
@@ -3024,7 +3136,7 @@ mod tests {
             elided_msgs: Vec::new(),
             pinned: 0,
             first_dropped: Some(2),
-            freed_chars: 0,
+            freed: TextVolume::default(),
         };
         assert_eq!(adjust_rollback_anchor(10, &out), 7);
         // 同样 3 条，但起点在 base 之后（base = 2）⇒ 一条都不该从 base 里扣

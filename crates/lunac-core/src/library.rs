@@ -49,6 +49,8 @@ type SessionTask = (String, Vec<SessionOp>);
 /// 一条命中（已带完整四层路径，调用方不需要再回查会话）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
+    pub id: String,
+    pub scope: String,
     pub date: String,
     pub session_id: String,
     pub session_title: String,
@@ -653,8 +655,26 @@ pub fn clear_scope(root: &Path, scope: &str) -> Result<(), String> {
 }
 
 /// 检索。先按 scope / 日期 / 对话 / 任务粗筛，再按标签 + 关键词 + 优先级精排。
+#[allow(dead_code)]
 pub fn search(root: &Path, query: &Query<'_>) -> Result<Vec<Hit>, String> {
+    search_scopes(root, query, &[query.scope])
+}
+
+/// 在多个 scope 上检索（`chat` + `checkpoint` 的情景召回入口）。
+///
+/// 每条命中的 `checkpoint` 卡片都会经过 [`touch_checkpoint`] 刷新活跃度，
+/// 避免刚被召回的情景记忆被日常衰减误降为 `cold`。
+pub fn search_scopes(
+    root: &Path,
+    query: &Query<'_>,
+    scopes: &[&str],
+) -> Result<Vec<Hit>, String> {
     let conn = open(root)?;
+    let scopes: Vec<&str> = if scopes.is_empty() {
+        vec![query.scope]
+    } else {
+        scopes.to_vec()
+    };
     let terms = query_terms(query.text);
     // FTS5 trigram 对 <3 字符无法建索引；短查询继续走后面的 LIKE 路径。
     let fts_ids: Option<HashSet<i64>> = if terms.join("").chars().count() >= 3 {
@@ -681,11 +701,19 @@ pub fn search(root: &Path, query: &Query<'_>) -> Result<Vec<Hit>, String> {
         None
     };
     let mut sql = String::from(
-        "SELECT date, session_id, session_title, task_id, task_title, role, kind, text,
-                tags, priority, created_at, entries.rowid
-           FROM entries WHERE scope = ?",
+        "SELECT id, scope, date, session_id, session_title, task_id, task_title, role, kind,
+                text, tags, priority, created_at, entries.rowid
+           FROM entries WHERE scope IN (",
     );
-    let mut values: Vec<SqlValue> = vec![SqlValue::Text(query.scope.to_string())];
+    let mut values: Vec<SqlValue> = Vec::new();
+    for (index, scope) in scopes.iter().enumerate() {
+        if index > 0 {
+            sql.push(',');
+        }
+        sql.push('?');
+        values.push(SqlValue::Text((*scope).to_string()));
+    }
+    sql.push(')');
     if let Some(date) = query.date.map(str::trim).filter(|v| !v.is_empty()) {
         sql.push_str(" AND date = ?");
         values.push(SqlValue::Text(date.to_string()));
@@ -706,22 +734,24 @@ pub fn search(root: &Path, query: &Query<'_>) -> Result<Vec<Hit>, String> {
     let mut stmt = conn.prepare(&sql).map_err(|e| format!("准备检索失败: {e}"))?;
     let rows = stmt
         .query_map(params_from_iter(values.iter()), |row| {
-            let tags: String = row.get(8)?;
+            let tags: String = row.get(10)?;
             Ok((
                 Hit {
-                    date: row.get(0)?,
-                    session_id: row.get(1)?,
-                    session_title: row.get(2)?,
-                    task_id: row.get(3)?,
-                    task_title: row.get(4)?,
-                    role: row.get(5)?,
-                    kind: row.get(6)?,
-                    text: row.get(7)?,
+                    id: row.get(0)?,
+                    scope: row.get(1)?,
+                    date: row.get(2)?,
+                    session_id: row.get(3)?,
+                    session_title: row.get(4)?,
+                    task_id: row.get(5)?,
+                    task_title: row.get(6)?,
+                    role: row.get(7)?,
+                    kind: row.get(8)?,
+                    text: row.get(9)?,
                     tags: parse_tags(&tags),
-                    priority: row.get(9)?,
-                    created_at: row.get::<_, i64>(10)? as u64,
+                    priority: row.get(11)?,
+                    created_at: row.get::<_, i64>(12)? as u64,
                 },
-                row.get::<_, i64>(11)?,
+                row.get::<_, i64>(13)?,
             ))
         })
         .map_err(|e| format!("读取检索结果失败: {e}"))?;
@@ -774,7 +804,17 @@ pub fn search(root: &Path, query: &Query<'_>) -> Result<Vec<Hit>, String> {
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| b.1.created_at.cmp(&a.1.created_at))
     });
-    Ok(scored.into_iter().take(limit).map(|(_, hit)| hit).collect())
+    let hits: Vec<Hit> = scored.into_iter().take(limit).map(|(_, hit)| hit).collect();
+    drop(stmt);
+    drop(conn);
+    // 召回到的情景卡片必须刷新活跃度：active/cold 衰减看的是「最近是否被用过」，
+    // 只看归档时间会把仍被反复召回的长程方案误降为 cold。
+    for hit in &hits {
+        if hit.scope == CHECKPOINT_SCOPE {
+            let _ = touch_checkpoint(root, &hit.id);
+        }
+    }
+    Ok(hits)
 }
 
 /// 标签提取：英文 / 数字词（≥ 2 位）与中文连续片段（≤ 16 字），去重、限 12 个。
@@ -1528,6 +1568,64 @@ mod tests {
         let cat_reheated = active_checkpoint_catalog(&root, "sess-cp", 10).unwrap();
         assert_eq!(cat_reheated.len(), 2);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 情景召回闭环：多 scope 检索同时返回 chat + checkpoint，命中 checkpoint 时
+    /// `touch_checkpoint` 把 cold 卡片重新激活；显式 `checkpoint` scope 只返回卡片。
+    #[test]
+    fn checkpoint_search_recalls_reheats_and_mixes_with_chat_hits() {
+        let root = temp_root("checkpoint-recall");
+        let _ = std::fs::remove_dir_all(&root);
+        index_session(&root, &session("s1", 1_700_000_000_000)).unwrap();
+        let cp = archive_checkpoint(
+            &root,
+            "s1",
+            "设置窗口拖动",
+            "压缩归档：拖拽层修复",
+            "## Goal\n设置界面标题栏拖不动",
+            &[],
+            None,
+        )
+        .unwrap();
+        // 先衰减成 cold：召回必须能把它重新加热。
+        assert_eq!(decay_checkpoints(&root, 0, 2).unwrap(), 1);
+        assert!(
+            active_checkpoint_catalog(&root, "s1", 10).unwrap().is_empty(),
+            "衰减后卡片应为 cold"
+        );
+
+        let query = |scope: &'static str| Query {
+            text: "拖不动",
+            tags: &[],
+            date: None,
+            session: None,
+            task: None,
+            limit: 10,
+            scope,
+        };
+        let mixed = search_scopes(
+            &root,
+            &query(CHAT_SCOPE),
+            &[CHAT_SCOPE, CHECKPOINT_SCOPE],
+        )
+        .unwrap();
+        assert!(mixed.iter().any(|hit| hit.scope == CHAT_SCOPE), "chat 命中不能丢");
+        assert!(
+            mixed
+                .iter()
+                .any(|hit| hit.scope == CHECKPOINT_SCOPE && hit.id == cp),
+            "checkpoint 命中必须与 chat 并列返回"
+        );
+        assert_eq!(
+            active_checkpoint_catalog(&root, "s1", 10).unwrap().len(),
+            1,
+            "召回命中必须 touch，把 cold 卡片重新激活"
+        );
+
+        let only_cp = search_scopes(&root, &query(CHECKPOINT_SCOPE), &[CHECKPOINT_SCOPE]).unwrap();
+        assert!(!only_cp.is_empty());
+        assert!(only_cp.iter().all(|hit| hit.scope == CHECKPOINT_SCOPE));
         let _ = std::fs::remove_dir_all(&root);
     }
 

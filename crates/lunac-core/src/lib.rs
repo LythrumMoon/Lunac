@@ -35,6 +35,9 @@ mod cron;
 pub mod hotkey;
 mod image_pattern;
 mod library;
+// 情景检查点（daemon 的 `/api/mind/checkpoints` 读侧）：只暴露这两个入口，
+// `library` 模块本身仍保持私有。
+pub use library::{active_checkpoint_catalog, archive_checkpoint};
 // 统一认知库（CMD-088）：与 library.rs 共用同一个 SQLite WAL 库，新增
 // `mind_nodes` / `mind_edges` / `mind_proposals`。`pub` 是为了让慢循环 / FFI
 // 之外的宿主侧调用也能直接使用这些 API。

@@ -206,6 +206,58 @@ fn parse_facts(content: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// 这条候选是否像凭据 / 密钥（事件出口的最后一道脱敏闸）。
+///
+/// 抽取 prompt 已经明令排除凭据，但模型输出不能当信任边界：命中任一高信号标记就丢弃，
+/// **绝不**把原文写进 `system/memory_candidates` 事件。
+pub fn looks_like_credential(fact: &str) -> bool {
+    let lower = fact.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "api key",
+        "api_key",
+        "apikey",
+        "secret",
+        "token=",
+        "token:",
+        "access token",
+        "refresh token",
+        "authorization:",
+        "bearer ",
+        "private key",
+        "credential",
+        "密码",
+        "密钥",
+        "令牌",
+        "凭据",
+        "口令",
+    ];
+    if MARKERS.iter().any(|marker| lower.contains(marker)) {
+        return true;
+    }
+    ["sk-", "ghp_", "gho_", "xoxb-", "xoxp-", "akia", "-----begin"]
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+/// 事件出口：只保留可长期记忆的事实，过滤凭据、空白与重复项。
+pub fn durable_facts_for_event(facts: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for fact in facts {
+        let text = fact.trim();
+        if text.is_empty() || looks_like_credential(text) {
+            continue;
+        }
+        let text = log::truncate_chars(text, MAX_FACT_CHARS);
+        if !out.iter().any(|existing| existing == &text) {
+            out.push(text);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,5 +393,29 @@ mod tests {
         let ok = extract(&ChannelGated::new(Fixed(vec!["x"])), "y");
         assert_eq!(ok.facts, vec!["x"]);
         assert!(!ok.fallback, "通道空闲时不产生 busy-skip");
+    }
+
+    /// 事件出口：正常事实保留、凭据 / 密钥 / 空白 / 重复项一律丢弃。
+    #[test]
+    fn durable_facts_for_event_drops_credentials_and_duplicates() {
+        let facts = vec![
+            "用户偏好 4 空格缩进".to_string(),
+            "API key: sk-live-123456".to_string(),
+            "数据库密码是 hunter2".to_string(),
+            "  ".to_string(),
+            "用户偏好 4 空格缩进".to_string(),
+            "项目用 cargo clippy 零告警".to_string(),
+            "bearer eyJhbGciOi".to_string(),
+        ];
+        assert_eq!(
+            durable_facts_for_event(&facts),
+            vec![
+                "用户偏好 4 空格缩进".to_string(),
+                "项目用 cargo clippy 零告警".to_string()
+            ]
+        );
+        assert!(looks_like_credential("ghp_abcdef"));
+        assert!(looks_like_credential("私钥口令"));
+        assert!(!looks_like_credential("提交前跑完整回归"));
     }
 }
