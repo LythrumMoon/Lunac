@@ -7,9 +7,10 @@
 #
 # Steps:
 #   1. Pre-flight (node / npm / cargo) + version from app-electron\package.json#   2. Stop repo-local lunac / agent / lunac-daemon / electron processes only
-#   3. cargo build --release for core-agent (agent.exe) and lunac-daemon
+#   3. cargo build --release for core-agent (agent.exe), lunac-daemon, installer-v3
 #   4. npm run build + electron-builder (NSIS installer + portable x64)
-#   5. Assert staged content (daemon + agent + pet host + default tools)
+#   5. Stage installer-v3 (payload.zip + Lunac-<version>-win-x64-installer.exe)
+#      and assert staged content (daemon + agent + pet host + default tools)
 #   6. Run the packaged app in --smoke mode against a v1-shaped data dir and
 #      prove config\ai.json / state\mind.db / state\chat.db are byte-identical.
 #
@@ -35,6 +36,7 @@ $Root = Split-Path -Parent (Split-Path -Parent $PSCommandPath)
 $AppDir = Join-Path $Root "app-electron"
 $DaemonDir = Join-Path $Root "lunac-daemon"
 $CoreAgent = Join-Path $Root "core-agent"
+$InstallerDir = Join-Path $Root "installer-v3"
 $ReleaseDir = Join-Path $AppDir "release"
 $PkgPath = Join-Path $AppDir "package.json"
 $LockPath = Join-Path $AppDir "package-lock.json"
@@ -154,6 +156,26 @@ function Stop-RepoProcesses {
     if (-not $killed) { Write-Host "  (no repo-local processes to stop)" -ForegroundColor DarkGray }
 }
 
+function New-InstallerArtifacts([string]$Version) {
+    $unpacked = Join-Path $ReleaseDir "win-unpacked"
+    if (-not (Test-Path $unpacked)) { throw "win-unpacked not produced: $unpacked" }
+    $built = Join-Path $InstallerDir "target\release\lunac-installer.exe"
+    if (-not (Test-Path $built)) { throw "installer-v3 release binary not found: $built (run without -NoBuild)" }
+
+    $installer = Join-Path $ReleaseDir ("Lunac-{0}-win-x64-installer.exe" -f $Version)
+    $payload = Join-Path $ReleaseDir "payload.zip"
+    Copy-Item -LiteralPath $built -Destination $installer -Force
+    if (Test-Path $payload) { Remove-Item -LiteralPath $payload -Force }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::CreateFromDirectory(
+        $unpacked,
+        $payload,
+        [IO.Compression.CompressionLevel]::Optimal,
+        $false
+    )
+    Write-Host ("  Staged {0} + payload.zip (adjacent payload)" -f (Split-Path -Leaf $installer)) -ForegroundColor DarkGray
+}
+
 function Assert-PackagedContent([string]$Version) {
     $unpacked = Join-Path $ReleaseDir "win-unpacked"
     if (-not (Test-Path $unpacked)) { throw "win-unpacked not produced: $unpacked" }
@@ -184,7 +206,27 @@ function Assert-PackagedContent([string]$Version) {
     $portable = Join-Path $ReleaseDir ("Lunac-{0}-win-x64-portable.exe" -f $Version)
     if (-not (Test-Path $setup)) { throw "NSIS installer not produced: $setup" }
     if (-not (Test-Path $portable)) { throw "portable executable not produced: $portable" }
+
+    $installer = Join-Path $ReleaseDir ("Lunac-{0}-win-x64-installer.exe" -f $Version)
+    $payload = Join-Path $ReleaseDir "payload.zip"
+    if (-not (Test-Path $installer)) { throw "installer-v3 executable not produced: $installer" }
+    if ((Get-Item -LiteralPath $installer).Length -le 0) { throw "installer-v3 executable is empty: $installer" }
+    if (-not (Test-Path $payload)) { throw "installer-v3 payload not produced: $payload" }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::OpenRead($payload)
+    try {
+        $entries = @{}
+        foreach ($entry in $archive.Entries) {
+            $entries[$entry.FullName.Replace('/', '\')] = $true
+        }
+        foreach ($rel in @("Lunac.exe", "resources\app.asar", "resources\agent.exe", "resources\lunac-daemon.exe")) {
+            if (-not $entries.ContainsKey($rel)) { throw "installer payload is missing: $rel" }
+        }
+    } finally {
+        $archive.Dispose()
+    }
     Write-Host "  OK: installer + portable + daemon/agent/pet/default tools staged" -ForegroundColor Green
+    Write-Host "  OK: installer-v3 executable + payload.zip (double-click runnable)" -ForegroundColor Green
 }
 
 function Invoke-PreservationCheck {
@@ -287,6 +329,7 @@ $NodeExe = (Get-Command "node.exe" -ErrorAction SilentlyContinue).Source
 if (-not $NodeExe) { throw "node.exe not found on PATH." }
 if (-not (Test-Path (Join-Path $CoreAgent "Cargo.toml"))) { throw "core-agent not found: $CoreAgent" }
 if (-not (Test-Path (Join-Path $DaemonDir "Cargo.toml"))) { throw "lunac-daemon not found: $DaemonDir" }
+if (-not (Test-Path (Join-Path $InstallerDir "Cargo.toml"))) { throw "installer-v3 not found: $InstallerDir" }
 if (-not (Test-Path $PkgPath)) { throw "package.json not found: $PkgPath" }
 
 $pkgText = [IO.File]::ReadAllText($PkgPath)
@@ -321,9 +364,10 @@ Write-Host ""
 
 # -- 3. Native binaries ----------------------------------------------
 if (-not $NoBuild) {
-    Write-Host "[3/6] cargo build --release (agent.exe + lunac-daemon.exe)..." -ForegroundColor Yellow
+    Write-Host "[3/6] cargo build --release (agent.exe + lunac-daemon.exe + installer-v3)..." -ForegroundColor Yellow
     Invoke-Checked "agent.exe build" $CoreAgent $CargoExe @("build", "--release")
     Invoke-Checked "lunac-daemon build" $DaemonDir $CargoExe @("build", "--release")
+    Invoke-Checked "installer-v3 build" $InstallerDir $CargoExe @("build", "--release")
 
     $dll = Join-Path $Root "lunac-daemon\target\release\WebView2Loader.dll"
     if (-not (Test-Path $dll)) {
@@ -338,7 +382,8 @@ if (-not $NoBuild) {
 }
 foreach ($rel in @(
     "core-agent\target\release\agent.exe",
-    "lunac-daemon\target\release\lunac-daemon.exe"
+    "lunac-daemon\target\release\lunac-daemon.exe",
+    "installer-v3\target\release\lunac-installer.exe"
 )) {
     if (-not (Test-Path (Join-Path $Root $rel))) { throw "missing release binary: $rel (run without -NoBuild)" }
 }
@@ -361,8 +406,9 @@ if (-not $NoBuild) {
 }
 Write-Host ""
 
-# -- 5. Staged content gate -------------------------------------------
-Write-Host "[5/6] Verifying packaged content..." -ForegroundColor Yellow
+# -- 5. Installer staging + content gate ------------------------------
+Write-Host "[5/6] Staging installer-v3 + verifying packaged content..." -ForegroundColor Yellow
+New-InstallerArtifacts $Version
 Assert-PackagedContent $Version
 Write-Host ""
 
@@ -377,8 +423,12 @@ Write-Host ""
 
 $setup = Join-Path $ReleaseDir ("Lunac-{0}-win-x64-setup.exe" -f $Version)
 $portable = Join-Path $ReleaseDir ("Lunac-{0}-win-x64-portable.exe" -f $Version)
+$installer = Join-Path $ReleaseDir ("Lunac-{0}-win-x64-installer.exe" -f $Version)
+$payload = Join-Path $ReleaseDir "payload.zip"
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "  Build complete"                          -ForegroundColor Cyan
 Write-Host "  $setup"                                -ForegroundColor White
 Write-Host "  $portable"                             -ForegroundColor White
+Write-Host "  $installer (double-click; uses adjacent payload.zip)" -ForegroundColor White
+Write-Host "  $payload"                              -ForegroundColor White
 Write-Host "========================================" -ForegroundColor Cyan

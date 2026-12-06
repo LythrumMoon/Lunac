@@ -36,6 +36,17 @@ The installer reads a payload directory or zip from:
 Without a payload the wizard still creates the layout and preferences, which is
 useful for UI development.
 
+## Release packaging
+
+`scripts/build-release-v3.ps1` builds this crate in release mode and stages two
+files in `app-electron/release/`:
+
+- `Lunac-<version>-win-x64-installer.exe`
+- `payload.zip` (the contents of `win-unpacked/`)
+
+The executable resolves `payload.zip` from its own directory, so the staged
+installer is directly double-click runnable after the release build.
+
 ## Strategy 1 upstream extensions
 
 Checked extensions are only queued in `config/plugins/pending-install.json`.
