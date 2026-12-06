@@ -68,3 +68,29 @@ export interface ApiErrorBody {
   error?: string;
   [key: string]: unknown;
 }
+
+/** One `mind_proposals` row as exposed by `/api/mind/proposals`. */
+export interface MindProposal {
+  id: string;
+  kind?: string;
+  scope?: string;
+  title?: string;
+  body?: string;
+  sourceEpisodeId?: string;
+  surprise?: number;
+  status?: string;
+  createdMs?: number;
+  targetPath?: string;
+  beforeText?: string;
+  afterText?: string;
+  rationale?: string;
+  sourceExcerpt?: string;
+  novelty?: number;
+}
+
+/** The daemon nests the core JSON string: `{ok, proposals: {ok, proposals: [...]}}`. */
+export interface MindProposalsEnvelope {
+  ok?: boolean;
+  proposals?: MindProposal[] | { ok?: boolean; proposals?: MindProposal[]; error?: string };
+  error?: string;
+}

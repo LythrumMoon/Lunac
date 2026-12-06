@@ -17,6 +17,8 @@ import type {
   ApiErrorBody,
   DaemonHandshake,
   HealthResponse,
+  MindProposal,
+  MindProposalsEnvelope,
 } from "./types";
 
 export class DaemonError extends Error {
@@ -224,6 +226,36 @@ export class DaemonClient {
 
   aiPersonas(signal?: AbortSignal): Promise<Record<string, unknown>> {
     return this.getJson("/api/ai/personas", signal);
+  }
+
+  /** Flattens the daemon's nested proposal envelope into a plain list. */
+  async mindProposals(status = "pending", signal?: AbortSignal): Promise<MindProposal[]> {
+    const envelope = await this.getJson<MindProposalsEnvelope>(
+      `/api/mind/proposals?status=${encodeURIComponent(status)}`,
+      signal,
+    );
+    const inner = envelope.proposals;
+    if (Array.isArray(inner)) {
+      return inner;
+    }
+    return Array.isArray(inner?.proposals) ? inner.proposals : [];
+  }
+
+  mindReview(
+    id: string,
+    approve: boolean,
+    text?: string,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    return this.postJson("/api/mind/review", { id, approve, text }, signal);
+  }
+
+  mindEmbedStats(signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return this.getJson("/api/mind/embed-stats", signal);
+  }
+
+  mindReindex(signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return this.postJson("/api/mind/reindex", undefined, signal);
   }
 
   sandboxTree(rel = "", signal?: AbortSignal): Promise<Record<string, unknown>> {

@@ -61,8 +61,10 @@ const SESSION_TITLE_CHARS: usize = 120;
 const VECTOR_SIM_FLOOR: f32 = 0.12;
 /// Hybrid RRF 的标准平滑常数。
 const RRF_K: f32 = 60.0;
-/// 慢循环提案正文的最大字符数（与 `mind_embed` 的蒸馏上限一致）。
-const PROPOSAL_BODY_CHARS: usize = 320;
+/// 提案来源摘录（原始对话片段）的最大字符数。`after_text` 不套用这个上限。
+const SOURCE_EXCERPT_CHARS: usize = 1_200;
+/// 语义新颖度一次最多对比多少个既有节点（按最近创建排序）。
+const NOVELTY_SCAN_LIMIT: usize = 512;
 
 const NODE_COLUMNS: &str = "id, kind, scope, title, body, effect_class, tau_hours, surprise, \
                             confidence, hit_count, promoted, created_ms, last_hit_ms";
@@ -293,6 +295,20 @@ pub struct RelatedEdge {
     pub weight: f64,
 }
 
+/// 一条提案的结构化审阅内容：Diff 审阅、人类裁决与写入都看同一份事实。
+///
+/// `before_text` 是目标规则的原文，`after_text` 是完整的建议正文（**不**截断到
+/// 320 字符），`source_excerpt` 单独保存触发它的原始对话片段。
+#[derive(Clone, Debug, Default)]
+struct ProposalContent {
+    target_path: String,
+    before_text: String,
+    after_text: String,
+    rationale: String,
+    source_excerpt: String,
+    novelty: f64,
+}
+
 /// 巩固报告。
 #[derive(Clone, Debug, Serialize)]
 pub struct ConsolidationReport {
@@ -375,7 +391,13 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             source_episode_id TEXT NOT NULL,
             surprise          REAL NOT NULL,
             status            TEXT NOT NULL,
-            created_ms        INTEGER NOT NULL
+            created_ms        INTEGER NOT NULL,
+            target_path       TEXT NOT NULL DEFAULT '',
+            before_text       TEXT NOT NULL DEFAULT '',
+            after_text        TEXT NOT NULL DEFAULT '',
+            rationale         TEXT NOT NULL DEFAULT '',
+            source_excerpt    TEXT NOT NULL DEFAULT '',
+            novelty           REAL NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS mind_proposals_status ON mind_proposals(status);
 
@@ -424,7 +446,47 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         END;
         "#,
     )
-    .map_err(|e| format!("初始化认知库失败: {e}"))
+    .map_err(|e| format!("初始化认知库失败: {e}"))?;
+    migrate_proposal_columns(conn)
+}
+
+/// 结构化提案字段的向后兼容迁移：旧库原地 `ALTER TABLE`，老行保留默认空串。
+fn migrate_proposal_columns(conn: &Connection) -> Result<(), String> {
+    for (column, ddl) in [
+        ("target_path", "target_path TEXT NOT NULL DEFAULT ''"),
+        ("before_text", "before_text TEXT NOT NULL DEFAULT ''"),
+        ("after_text", "after_text TEXT NOT NULL DEFAULT ''"),
+        ("rationale", "rationale TEXT NOT NULL DEFAULT ''"),
+        ("source_excerpt", "source_excerpt TEXT NOT NULL DEFAULT ''"),
+        ("novelty", "novelty REAL NOT NULL DEFAULT 0"),
+    ] {
+        ensure_column(conn, "mind_proposals", column, ddl)?;
+    }
+    Ok(())
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> Result<(), String> {
+    let exists = {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .map_err(|e| format!("读取 {table} 结构失败: {e}"))?;
+        let mut rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| format!("读取 {table} 结构失败: {e}"))?;
+        let mut exists = false;
+        for name in rows.by_ref() {
+            if name.map_err(|e| format!("读取 {table} 结构失败: {e}"))? == column {
+                exists = true;
+                break;
+            }
+        }
+        exists
+    };
+    if !exists {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {ddl}"))
+            .map_err(|e| format!("迁移 {table}.{column} 失败: {e}"))?;
+    }
+    Ok(())
 }
 
 // ── 校验 / 边界规则 ───────────────────────────────────────────────────
@@ -1150,14 +1212,14 @@ pub fn consolidate_episode(
     root: &Path,
     episode: &EpisodeInput,
 ) -> Result<ConsolidationReport, String> {
-    consolidate_episode_with_body(root, episode, None)
+    consolidate_episode_with_content(root, episode, None)
 }
 
-/// `proposal_body` 由慢循环调用方显式传入紧凑摘要；`None` 时现场蒸馏。
-fn consolidate_episode_with_body(
+/// `content` 由会话慢循环显式传入结构化审阅内容；`None` 时从 episode 现场推导。
+fn consolidate_episode_with_content(
     root: &Path,
     episode: &EpisodeInput,
-    proposal_body: Option<&str>,
+    content: Option<&ProposalContent>,
 ) -> Result<ConsolidationReport, String> {
     let mut conn = open(root)?;
     let now = episode.now_ms.unwrap_or_else(now_ms);
@@ -1233,22 +1295,50 @@ fn consolidate_episode_with_body(
             .optional()
             .map_err(|e| format!("读取认知提案失败: {e}"))?;
         if status.as_deref() != Some("pending") {
-            // 慢循环提案只保留紧凑摘要：全量正文留在 episode 节点里。
-            let body = match proposal_body {
-                Some(text) => clip_chars(text.trim(), PROPOSAL_BODY_CHARS),
-                None => crate::mind_embed::distill_offline_summary(&episode.body),
+            // 结构化提案：建议正文完整入库，原始对话只进 source_excerpt。
+            let derived;
+            let content = match content {
+                Some(content) => content,
+                None => {
+                    derived = ProposalContent {
+                        target_path: proposal_target_path(&episode.scope, "semantic", &episode.title),
+                        before_text: find_target_rule(&tx, &episode.scope, &episode.title)?
+                            .unwrap_or_default(),
+                        after_text: episode.body.trim().to_string(),
+                        rationale: format!(
+                            "慢循环巩固：惊喜度 {:.2} 超过 {:.2} 闸门，建议沉淀为可复用认知。",
+                            episode.surprise, SURPRISE_GATE
+                        ),
+                        source_excerpt: clip_chars(episode.body.trim(), SOURCE_EXCERPT_CHARS),
+                        novelty: episode.surprise,
+                    };
+                    &derived
+                }
+            };
+            let body = if content.after_text.trim().is_empty() {
+                crate::mind_embed::distill_offline_summary(&episode.body)
+            } else {
+                content.after_text.trim().to_string()
             };
             tx.execute(
                 "INSERT INTO mind_proposals
-                 (id, kind, scope, title, body, source_episode_id, surprise, status, created_ms)
-                 VALUES (?1, 'semantic', ?2, ?3, ?4, ?5, ?6, 'pending', ?7)
+                 (id, kind, scope, title, body, source_episode_id, surprise, status, created_ms,
+                  target_path, before_text, after_text, rationale, source_excerpt, novelty)
+                 VALUES (?1, 'semantic', ?2, ?3, ?4, ?5, ?6, 'pending', ?7,
+                         ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT(id) DO UPDATE SET
                     scope = excluded.scope,
                     title = excluded.title,
                     body = excluded.body,
                     surprise = excluded.surprise,
                     status = 'pending',
-                    created_ms = excluded.created_ms",
+                    created_ms = excluded.created_ms,
+                    target_path = excluded.target_path,
+                    before_text = excluded.before_text,
+                    after_text = excluded.after_text,
+                    rationale = excluded.rationale,
+                    source_excerpt = excluded.source_excerpt,
+                    novelty = excluded.novelty",
                 params![
                     id,
                     episode.scope,
@@ -1257,6 +1347,12 @@ fn consolidate_episode_with_body(
                     episode_id,
                     episode.surprise,
                     now,
+                    content.target_path,
+                    content.before_text,
+                    content.after_text,
+                    content.rationale,
+                    content.source_excerpt,
+                    content.novelty,
                 ],
             )
             .map_err(|e| format!("写入认知提案失败: {e}"))?;
@@ -1284,6 +1380,29 @@ fn reinforce_node(conn: &Connection, id: &str, now: i64) -> Result<(), String> {
     )
     .map_err(|e| format!("强化认知节点失败: {e}"))?;
     Ok(())
+}
+
+/// 提案目标的稳定路径：作用域 + 种类 + 标题哈希。
+fn proposal_target_path(scope: &str, kind: &str, title: &str) -> String {
+    format!(
+        "mind://{}/{}/{}",
+        scope.trim(),
+        kind.trim(),
+        short_hash(title.trim())
+    )
+}
+
+/// 同作用域同标题的既有规则正文；没有就是「新规则」。
+fn find_target_rule(conn: &Connection, scope: &str, title: &str) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT body FROM mind_nodes
+          WHERE scope = ?1 AND title = ?2
+          ORDER BY promoted DESC, hit_count DESC LIMIT 1",
+        params![scope, title],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|e| format!("读取目标规则失败: {e}"))
 }
 
 // ── 会话快照 -> 慢循环巩固（Stage 3B / CMD-089）─────────────────────
@@ -1384,19 +1503,114 @@ impl SessionFacts {
         facts
     }
 
-    /// Titans 惊喜分数：完全确定、无 I/O，纯看会话形状。
-    fn surprise(&self) -> f64 {
-        let mut score: f64 = 0.30;
-        if self.used_tools.len() >= 3 {
-            score += 0.20;
+    /// Titans 连续惊喜分数：语义新颖度 + 纠正/恢复权重 + 工具/技能多样性。
+    ///
+    /// 刻意**不再**是 4 档离散加分（旧的 `0.70/0.85` 锁死）：三项都是连续量，
+    /// 同样的会话形状在不同语义新颖度下会得到不同分数。
+    fn surprise(&self, semantic_novelty: f64) -> f64 {
+        let novelty = semantic_novelty.clamp(0.0, 1.0);
+        let correction = if self.user_correction {
+            1.0
+        } else if self.failed_and_recovered {
+            0.6
+        } else {
+            0.0
+        };
+        let signals = (self.used_tools.len() + self.applied_skills.len()) as f64;
+        // 饱和曲线：0 个信号 = 0，1 个 = 0.28，3 个 = 0.63，6 个 = 0.86。
+        let diversity = 1.0 - (-signals / 3.0).exp();
+        (0.55 * novelty + 0.30 * correction + 0.15 * diversity).clamp(0.0, 1.0)
+    }
+
+    /// 用户纠正时抽取的简洁反模式规则（只描述模式，不复述原始提示词）。
+    fn anti_pattern_rules(&self) -> Vec<String> {
+        if !self.user_correction {
+            return Vec::new();
         }
-        if self.failed_and_recovered || self.user_correction {
-            score += 0.20;
+        let lower = self
+            .user_prompts
+            .iter()
+            .map(|prompt| prompt.to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut rules: Vec<String> = Vec::new();
+        if ["重来", "失败", "retry", "again"]
+            .iter()
+            .any(|marker| lower.contains(marker))
+        {
+            rules.push("反模式：失败后原样重试。".to_string());
+        }
+        if ["不对", "错了", "wrong", "incorrect"]
+            .iter()
+            .any(|marker| lower.contains(marker))
+        {
+            rules.push("反模式：事实未核对就下结论。".to_string());
+        }
+        if ["改成", "应该", "instead", "actually"]
+            .iter()
+            .any(|marker| lower.contains(marker))
+        {
+            rules.push("反模式：沿用旧方案不做替换。".to_string());
+        }
+        if rules.is_empty() {
+            rules.push("反模式：重复已被用户纠正的做法。".to_string());
+        }
+        if !self.used_tools.is_empty() {
+            rules.push(format!("复核：{}。", self.used_tools.join(" / ")));
+        }
+        rules
+    }
+
+    /// 完整建议正文：反模式规则 + 助手最终结论。**不**做 320 字符截断。
+    fn proposal_after_text(&self) -> String {
+        let mut lines = self.anti_pattern_rules();
+        let summary = normalize_text(&self.final_summary);
+        if !summary.is_empty() {
+            lines.push(format!("规则：{summary}"));
+        }
+        if lines.is_empty() {
+            lines.push(format!(
+                "规则：{}",
+                crate::mind_embed::distill_offline_summary(&self.body())
+            ));
+        }
+        lines.join("\n")
+    }
+
+    /// 触发提案的原始对话摘录：唯一允许出现原始用户提示词的地方。
+    fn source_excerpt(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(prompt) = self.user_prompts.last() {
+            let prompt = normalize_text(prompt);
+            if !prompt.is_empty() {
+                parts.push(format!("用户：{prompt}"));
+            }
+        }
+        let summary = normalize_text(&self.final_summary);
+        if !summary.is_empty() {
+            parts.push(format!("助手：{summary}"));
+        }
+        clip_chars(&parts.join("\n"), SOURCE_EXCERPT_CHARS)
+    }
+
+    fn rationale(&self, novelty: f64, surprise: f64) -> String {
+        let mut reasons = vec![format!("语义新颖度 {novelty:.2}")];
+        if self.user_correction {
+            reasons.push("用户纠正".to_string());
+        }
+        if self.failed_and_recovered {
+            reasons.push("失败后恢复".to_string());
+        }
+        if !self.used_tools.is_empty() {
+            reasons.push(format!("{} 个工具", self.used_tools.len()));
         }
         if !self.applied_skills.is_empty() {
-            score += 0.15;
+            reasons.push(format!("{} 个技能", self.applied_skills.len()));
         }
-        score.clamp(0.0, 1.0)
+        format!(
+            "惊喜度 {surprise:.2}（{}），超过 {SURPRISE_GATE:.2} 闸门，建议沉淀为可复用规则。",
+            reasons.join("，")
+        )
     }
 
     fn body(&self) -> String {
@@ -1444,6 +1658,102 @@ fn clip_chars(text: &str, max: usize) -> String {
         return text.to_string();
     }
     text.chars().take(max).collect()
+}
+
+/// 折叠空白并去首尾，保证同一段文字永远同一形状。
+fn normalize_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2FA1F
+            | 0x3040..=0x30FF
+            | 0xAC00..=0xD7AF
+    )
+}
+
+/// 语义对比用的 token 集合：ASCII / 其它字母数字按词，CJK 按单字 + 相邻双字。
+fn semantic_tokens(text: &str) -> HashSet<String> {
+    let mut tokens: HashSet<String> = HashSet::new();
+    let mut word = String::new();
+    let mut previous_cjk: Option<char> = None;
+    let flush_word = |word: &mut String, tokens: &mut HashSet<String>| {
+        if !word.is_empty() {
+            tokens.insert(std::mem::take(word));
+        }
+    };
+    for ch in text.to_lowercase().chars() {
+        if is_cjk(ch) {
+            flush_word(&mut word, &mut tokens);
+            tokens.insert(ch.to_string());
+            if let Some(previous) = previous_cjk {
+                tokens.insert(format!("{previous}{ch}"));
+            }
+            previous_cjk = Some(ch);
+        } else if ch.is_alphanumeric() {
+            previous_cjk = None;
+            word.push(ch);
+        } else {
+            flush_word(&mut word, &mut tokens);
+            previous_cjk = None;
+        }
+    }
+    flush_word(&mut word, &mut tokens);
+    tokens
+}
+
+fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let intersection = a.intersection(b).count() as f64;
+    let union = a.union(b).count() as f64;
+    if union <= 0.0 {
+        0.0
+    } else {
+        intersection / union
+    }
+}
+
+/// 语义新颖度 = `1 - max Jaccard(候选, 既有节点)`，天然落在 `0.0..=1.0`。
+///
+/// `exclude_id` 用于跳过同一会话上一轮写下的 episode 节点，避免重复保存时
+/// 「自己和自己 100% 相似」把惊喜度打到 0。
+fn semantic_novelty(conn: &Connection, text: &str, exclude_id: &str) -> Result<f64, String> {
+    let target = semantic_tokens(text);
+    if target.is_empty() {
+        return Ok(1.0);
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, title, body FROM mind_nodes
+              ORDER BY created_ms DESC LIMIT ?1",
+        )
+        .map_err(|e| format!("准备语义新颖度查询失败: {e}"))?;
+    let rows = stmt
+        .query_map(params![NOVELTY_SCAN_LIMIT as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|e| format!("读取语义新颖度候选失败: {e}"))?;
+    let mut max_similarity: f64 = 0.0;
+    for row in rows {
+        let (id, title, body) = row.map_err(|e| format!("读取语义新颖度候选失败: {e}"))?;
+        if id == exclude_id {
+            continue;
+        }
+        let candidate = semantic_tokens(&format!("{title} {body}"));
+        max_similarity = max_similarity.max(jaccard(&target, &candidate));
+    }
+    Ok((1.0 - max_similarity).clamp(0.0, 1.0))
 }
 
 /// 稳定的 32-bit FNV-1a 短哈希（8 位十六进制）：同一个工作区路径永远同一个 project 作用域。
@@ -1795,6 +2105,25 @@ fn session_scope(session: &Value) -> String {
     }
 }
 
+/// 提案目标：优先落在本次用到的技能节点上，否则用同标题规则 / 新语义路径。
+fn session_proposal_target(
+    facts: &SessionFacts,
+    conn: &Connection,
+    scope: &str,
+    title: &str,
+) -> Result<(String, String), String> {
+    if let Some(skill) = facts.applied_skills.first() {
+        let node_id = format!("skill:{skill}");
+        let before = load_node(conn, &node_id)?
+            .map(|node| node.body)
+            .unwrap_or_default();
+        return Ok((format!("mind://global/procedure/{node_id}"), before));
+    }
+    let target_path = proposal_target_path(scope, "semantic", title);
+    let before = find_target_rule(conn, scope, title)?.unwrap_or_default();
+    Ok((target_path, before))
+}
+
 /// 工具 / 技能节点放在 `global`：它们不是敏感人格，任何作用域都能通过边引用。
 fn ensure_related_nodes(
     conn: &Connection,
@@ -1855,13 +2184,20 @@ pub fn consolidate_session_snapshot(
     let id = session_id_of(session)?;
     let facts = SessionFacts::collect(session);
     let scope = session_scope(session);
-    let surprise = facts.surprise();
+    let title = facts.title(session, id);
     let episode_id = format!("ep:{id}");
     let now = now_ms();
 
     // 先保证边两端都存在，再清掉本 episode 的旧边（工具集合可能变少）。
     let conn = open(root)?;
     ensure_related_nodes(&conn, &facts.used_tools, &facts.applied_skills, now)?;
+    let novelty = semantic_novelty(
+        &conn,
+        &format!("{title} {}", facts.body()),
+        &episode_id,
+    )?;
+    let surprise = facts.surprise(novelty);
+    let (target_path, before_text) = session_proposal_target(&facts, &conn, &scope, &title)?;
     clear_episode_edges(&conn, &episode_id)?;
     drop(conn);
 
@@ -1882,19 +2218,25 @@ pub fn consolidate_session_snapshot(
     }
 
     let body = facts.body();
-    // 慢循环提案正文由离线蒸馏器压缩到 <= 320 字；完整事实仍留在 episode 节点里。
-    let proposal_body = crate::mind_embed::distill_offline_summary(&body);
+    let content = ProposalContent {
+        target_path,
+        before_text,
+        after_text: facts.proposal_after_text(),
+        rationale: facts.rationale(novelty, surprise),
+        source_excerpt: facts.source_excerpt(),
+        novelty,
+    };
     let episode = EpisodeInput {
         id: episode_id.clone(),
         scope,
-        title: facts.title(session, id),
+        title,
         body,
         surprise,
         confidence: 0.7,
         related,
         now_ms: Some(now),
     };
-    let report = consolidate_episode_with_body(root, &episode, Some(&proposal_body))?;
+    let report = consolidate_episode_with_content(root, &episode, Some(&content))?;
 
     // 会话被编辑到低惊喜后，旧的 pending 提案不能继续悬着。
     if !report.gated {
@@ -2032,10 +2374,12 @@ fn list_proposals(root: &Path, status_filter: &str) -> Result<Value, String> {
     let conn = open(root)?;
     let filter = status_filter.trim().to_ascii_lowercase();
     let sql = if filter.is_empty() || filter == "all" {
-        "SELECT id, kind, scope, title, body, source_episode_id, surprise, status, created_ms
+        "SELECT id, kind, scope, title, body, source_episode_id, surprise, status, created_ms,
+                target_path, before_text, after_text, rationale, source_excerpt, novelty
            FROM mind_proposals ORDER BY created_ms DESC"
     } else {
-        "SELECT id, kind, scope, title, body, source_episode_id, surprise, status, created_ms
+        "SELECT id, kind, scope, title, body, source_episode_id, surprise, status, created_ms,
+                target_path, before_text, after_text, rationale, source_excerpt, novelty
            FROM mind_proposals WHERE status = ?1 ORDER BY created_ms DESC"
     };
     let mut stmt = conn
@@ -2052,6 +2396,12 @@ fn list_proposals(root: &Path, status_filter: &str) -> Result<Value, String> {
             "surprise": row.get::<_, f64>(6)?,
             "status": row.get::<_, String>(7)?,
             "createdMs": row.get::<_, i64>(8)?,
+            "targetPath": row.get::<_, String>(9)?,
+            "beforeText": row.get::<_, String>(10)?,
+            "afterText": row.get::<_, String>(11)?,
+            "rationale": row.get::<_, String>(12)?,
+            "sourceExcerpt": row.get::<_, String>(13)?,
+            "novelty": row.get::<_, f64>(14)?,
         }))
     };
     let mut items = Vec::new();
@@ -2075,13 +2425,28 @@ fn list_proposals(root: &Path, status_filter: &str) -> Result<Value, String> {
 
 /// Human Sovereignty Gate：`approve=true` 原子晋升为活跃节点，`false` 干净拒绝。
 pub fn review_proposal_json(root: &Path, proposal_id: &str, approve: bool) -> String {
-    match review_proposal(root, proposal_id, approve) {
+    review_proposal_with_text_json(root, proposal_id, approve, None)
+}
+
+/// 带「微调采纳」的审批：`edited_text` 非空时以它作为写入正文，并回写 `after_text`。
+pub fn review_proposal_with_text_json(
+    root: &Path,
+    proposal_id: &str,
+    approve: bool,
+    edited_text: Option<&str>,
+) -> String {
+    match review_proposal(root, proposal_id, approve, edited_text) {
         Ok(value) => value.to_string(),
         Err(reason) => json!({ "ok": false, "error": reason }).to_string(),
     }
 }
 
-fn review_proposal(root: &Path, proposal_id: &str, approve: bool) -> Result<Value, String> {
+fn review_proposal(
+    root: &Path,
+    proposal_id: &str,
+    approve: bool,
+    edited_text: Option<&str>,
+) -> Result<Value, String> {
     let id = proposal_id.trim();
     if id.is_empty() {
         return Err("提案 id 不能为空".to_string());
@@ -2116,13 +2481,15 @@ fn review_proposal(root: &Path, proposal_id: &str, approve: bool) -> Result<Valu
     if status != "pending" {
         return Err(format!("提案已处理（当前状态 {status}），不能重复审批"));
     }
+    let edited = edited_text.map(str::trim).filter(|text| !text.is_empty());
     if approve {
+        let final_body = edited.map(str::to_string).unwrap_or(body);
         let node = NodeInput {
             id: id.to_string(),
             kind,
             scope,
             title,
-            body,
+            body: final_body.clone(),
             effect_class: "read_only".to_string(),
             tau_hours: DEFAULT_TAU_HOURS,
             surprise,
@@ -2130,11 +2497,21 @@ fn review_proposal(root: &Path, proposal_id: &str, approve: bool) -> Result<Valu
             promoted: true,
         };
         upsert_node_in(&tx, &node, now)?;
-        tx.execute(
-            "UPDATE mind_proposals SET status = 'approved' WHERE id = ?1",
-            params![id],
-        )
-        .map_err(|e| format!("审批提案失败: {e}"))?;
+        if edited.is_some() {
+            tx.execute(
+                "UPDATE mind_proposals
+                    SET status = 'approved', body = ?2, after_text = ?2
+                  WHERE id = ?1",
+                params![id, final_body],
+            )
+            .map_err(|e| format!("审批提案失败: {e}"))?;
+        } else {
+            tx.execute(
+                "UPDATE mind_proposals SET status = 'approved' WHERE id = ?1",
+                params![id],
+            )
+            .map_err(|e| format!("审批提案失败: {e}"))?;
+        }
     } else {
         tx.execute(
             "UPDATE mind_proposals SET status = 'rejected' WHERE id = ?1",
@@ -2921,13 +3298,13 @@ enum ChatTrack { direct, orchestrated }
         let pending = list_proposals(&root, "pending").unwrap();
         assert_eq!(pending.as_array().map(Vec::len), Some(1));
 
-        let approved = review_proposal(&root, &proposal_id, true).unwrap();
+        let approved = review_proposal(&root, &proposal_id, true, None).unwrap();
         assert_eq!(approved["ok"], json!(true));
         assert_eq!(approved["status"], json!("approved"));
         let promoted = load_node(&open(&root).unwrap(), &proposal_id).unwrap();
         assert!(promoted.is_some_and(|node| node.promoted));
         assert!(
-            review_proposal(&root, &proposal_id, true).is_err(),
+            review_proposal(&root, &proposal_id, true, None).is_err(),
             "重复审批必须失败"
         );
 
@@ -2936,7 +3313,7 @@ enum ChatTrack { direct, orchestrated }
         episode.body = "未经证实的假设".to_string();
         let rejected_report = consolidate_episode(&root, &episode).unwrap();
         let rejected_id = rejected_report.proposal_id.unwrap();
-        let rejected = review_proposal(&root, &rejected_id, false).unwrap();
+        let rejected = review_proposal(&root, &rejected_id, false, None).unwrap();
         assert_eq!(rejected["status"], json!("rejected"));
         assert!(load_node(&open(&root).unwrap(), &rejected_id)
             .unwrap()
@@ -3049,7 +3426,7 @@ enum ChatTrack { direct, orchestrated }
 
         let report = consolidate_session_snapshot(&root, &session).unwrap();
         assert_eq!(report.episode_id, "ep:sess-1");
-        // 0.30 + 0.20(>=3 工具) + 0.20(失败后恢复) + 0.15(技能) = 0.85
+        // 连续惊喜度：新颖度 + 纠正/恢复 + 工具/技能多样性，不再锁死在旧的 0.85 档。
         assert!(report.gated, "高惊喜会话必须触发提案闸门");
         assert!(report.proposal_id.is_some());
 
@@ -3059,7 +3436,16 @@ enum ChatTrack { direct, orchestrated }
             .expect("会话必须落成 episode 节点");
         assert_eq!(episode.kind, "episode");
         assert!(episode.scope.starts_with("project:"), "工作区非空必须是 project 作用域");
-        assert!((episode.surprise - 0.85).abs() < 1e-9, "surprise={}", episode.surprise);
+        assert!(
+            episode.surprise > SURPRISE_GATE,
+            "连续惊喜度必须超过闸门，实际 {}",
+            episode.surprise
+        );
+        assert!(
+            (episode.surprise - 0.85).abs() > 1e-6,
+            "不能再锁死在旧的 0.85 档位，实际 {}",
+            episode.surprise
+        );
         assert!(episode.body.contains("工具：Edit, Grep, Read"));
         assert!(episode.body.contains("技能：release"));
 
@@ -3422,6 +3808,209 @@ enum ChatTrack { direct, orchestrated }
             !all.contains(&"ai:denied".to_string()),
             "活跃 contradicts 边必须截断节点"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ── VP-10：连续惊喜度 + 结构化提案 ─────────────────────────────
+
+    /// 连续打分：新颖度单调、分数各不相同，且不再只落在旧的 4 档。
+    #[test]
+    fn continuous_surprise_has_variance_and_no_four_tier_lock() {
+        let facts = SessionFacts {
+            used_tools: vec!["Read".to_string(), "Edit".to_string(), "Grep".to_string()],
+            applied_skills: vec!["release".to_string()],
+            failed_and_recovered: true,
+            user_correction: true,
+            ..SessionFacts::default()
+        };
+        let scores: Vec<f64> = (0..=10)
+            .map(|step| facts.surprise(step as f64 / 10.0))
+            .collect();
+        for pair in scores.windows(2) {
+            assert!(pair[1] > pair[0], "新颖度提高时分数必须严格提高: {scores:?}");
+        }
+        let distinct: BTreeSet<String> =
+            scores.iter().map(|score| format!("{score:.6}")).collect();
+        assert_eq!(distinct.len(), scores.len(), "每个新颖度都必须给出不同分数");
+        let old_tiers = [0.30, 0.50, 0.70, 0.85];
+        let outside = scores
+            .iter()
+            .filter(|score| !old_tiers.iter().any(|tier| (**score - tier).abs() < 1e-9))
+            .count();
+        assert!(outside >= 5, "不能只落在旧的 4 档: {scores:?}");
+
+        let plain = SessionFacts::default();
+        assert!(
+            facts.surprise(0.8) > plain.surprise(0.8),
+            "纠正 / 恢复 / 多样性必须加权"
+        );
+        let one_tool = SessionFacts {
+            used_tools: vec!["Read".to_string()],
+            ..SessionFacts::default()
+        };
+        let two_tools = SessionFacts {
+            used_tools: vec!["Read".to_string(), "Edit".to_string()],
+            ..SessionFacts::default()
+        };
+        assert!(
+            two_tools.surprise(0.5) > one_tool.surprise(0.5),
+            "工具多样性必须连续加分"
+        );
+    }
+
+    /// 语义新颖度：相似文本低、部分重叠居中、无关文本高，且能排除自身。
+    #[test]
+    fn semantic_novelty_is_continuous_against_existing_nodes() {
+        let root = temp_root("novelty");
+        upsert_node(
+            &root,
+            &node(
+                "n1",
+                "semantic",
+                "ai",
+                "发布流程",
+                "发布前先跑完整测试并检查构建产物",
+            ),
+        )
+        .unwrap();
+        let conn = open(&root).unwrap();
+        let same = semantic_novelty(
+            &conn,
+            "发布流程：发布前先跑完整测试并检查构建产物",
+            "ep:x",
+        )
+        .unwrap();
+        let partial = semantic_novelty(&conn, "发布流程：发布前先跑测试", "ep:x").unwrap();
+        let fresh = semantic_novelty(&conn, "桌宠喂食时间记录", "ep:x").unwrap();
+        assert!(same < 0.2, "几乎相同的文本必须高度相似: {same}");
+        assert!(
+            same < partial && partial < fresh,
+            "新颖度必须连续: {same} / {partial} / {fresh}"
+        );
+        assert!(fresh > 0.9, "无关文本必须高新颖: {fresh}");
+        let self_excluded = semantic_novelty(
+            &conn,
+            "发布流程：发布前先跑完整测试并检查构建产物",
+            "n1",
+        )
+        .unwrap();
+        assert!(self_excluded > same, "同一 id 必须从对比里排除");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 结构化提案：before / after / source 分离，after 不截断、不含原始提示词。
+    #[test]
+    fn structured_proposal_fields_keep_before_after_and_source_separate() {
+        let root = temp_root("proposal-structured");
+        let long_summary = format!(
+            "已修复发布脚本并跑通测试。{}",
+            "补充：先复现再修改，最后跑完整回归。".repeat(20)
+        );
+        let session = json!({
+            "id": "sess-structured",
+            "title": "修复发布脚本",
+            "workspace": "D:\\work\\lunac",
+            "steps": [
+                {"kind": "user", "text": "不对，发布脚本失败了，重来一次"},
+                {"kind": "toolUse", "name": "Read", "detail": "{\"path\":\"a.ps1\"}"},
+                {"kind": "toolResult", "text": "error: not found"},
+                {"kind": "toolUse", "name": "Edit", "detail": "{\"path\":\"a.ps1\"}"},
+                {"kind": "toolUse", "name": "Skill", "detail": "{\"skill\":\"release\"}"},
+                {"kind": "toolResult", "text": "ok"},
+                {"kind": "assistant", "text": long_summary}
+            ],
+            "messages": []
+        });
+        consolidate_session_snapshot(&root, &session).unwrap();
+        let proposals = list_proposals(&root, "pending").unwrap();
+        let proposal = &proposals.as_array().unwrap()[0];
+        assert_eq!(
+            proposal["targetPath"],
+            json!("mind://global/procedure/skill:release")
+        );
+        assert!(proposal["beforeText"]
+            .as_str()
+            .unwrap()
+            .contains("release"));
+        let after = proposal["afterText"].as_str().unwrap();
+        assert!(after.contains("反模式"), "纠正必须抽出反模式规则: {after}");
+        assert!(after.chars().count() > 320, "after_text 不能被 320 截断");
+        assert!(!after.contains("重来一次"), "原始用户提示词不能进 after_text");
+        assert!(!after.contains("不对"), "原始用户提示词不能进 after_text");
+        let source = proposal["sourceExcerpt"].as_str().unwrap();
+        assert!(
+            source.contains("重来一次"),
+            "原始提示词只进 source_excerpt: {source}"
+        );
+        assert!(proposal["rationale"]
+            .as_str()
+            .unwrap()
+            .contains("语义新颖度"));
+        let novelty = proposal["novelty"].as_f64().unwrap();
+        assert!((0.0..=1.0).contains(&novelty));
+
+        // 微调采纳：编辑后的正文写回 after_text 并晋升为活跃节点。
+        let id = proposal["id"].as_str().unwrap();
+        let reviewed =
+            review_proposal(&root, id, true, Some("规则：微调后的发布流程")).unwrap();
+        assert_eq!(reviewed["status"], json!("approved"));
+        let conn = open(&root).unwrap();
+        let promoted = load_node(&conn, id).unwrap().unwrap();
+        assert_eq!(promoted.body, "规则：微调后的发布流程");
+        drop(conn);
+        let stored = list_proposals(&root, "approved").unwrap();
+        assert_eq!(stored[0]["afterText"], json!("规则：微调后的发布流程"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 旧库迁移：原地 ALTER TABLE 补列，老行保留、默认值可读、重复打开幂等。
+    #[test]
+    fn proposal_schema_migrates_legacy_rows_in_place() {
+        let root = temp_root("proposal-migrate");
+        let path = crate::library::db_path(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE mind_proposals (
+                    id TEXT PRIMARY KEY, kind TEXT NOT NULL, scope TEXT NOT NULL,
+                    title TEXT NOT NULL, body TEXT NOT NULL,
+                    source_episode_id TEXT NOT NULL, surprise REAL NOT NULL,
+                    status TEXT NOT NULL, created_ms INTEGER NOT NULL);
+                 INSERT INTO mind_proposals
+                    (id, kind, scope, title, body, source_episode_id, surprise, status, created_ms)
+                 VALUES ('prop:legacy', 'semantic', 'ai', '旧提案', '旧正文', 'ep:old', 0.8, 'pending', 1);",
+            )
+            .unwrap();
+        }
+        // 第一次打开补齐列，第二次打开必须幂等（不能重复 ALTER）。
+        let _ = open(&root).unwrap();
+        let conn = open(&root).unwrap();
+        let columns: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(mind_proposals)").unwrap();
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1)).unwrap();
+            rows.flatten().collect()
+        };
+        for column in [
+            "target_path",
+            "before_text",
+            "after_text",
+            "rationale",
+            "source_excerpt",
+            "novelty",
+        ] {
+            assert!(
+                columns.iter().any(|name| name == column),
+                "缺少迁移列 {column}"
+            );
+        }
+        drop(conn);
+        let proposals = list_proposals(&root, "pending").unwrap();
+        let legacy = &proposals.as_array().unwrap()[0];
+        assert_eq!(legacy["id"], json!("prop:legacy"));
+        assert_eq!(legacy["afterText"], json!(""));
+        assert_eq!(legacy["targetPath"], json!(""));
+        assert_eq!(legacy["novelty"], json!(0.0));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

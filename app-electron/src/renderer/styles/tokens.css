@@ -4025,6 +4025,155 @@ button {
   border-left: 2px solid var(--lunac-warning);
 }
 
+.lunac-mind-proposals {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.lunac-mind-proposal[data-selected="true"] {
+  background: var(--lunac-surface-hover);
+}
+
+.lunac-mind-proposal__main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-mind-proposal__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+}
+
+.lunac-mind-proposal__path {
+  max-width: 320px;
+  overflow: hidden;
+  color: var(--lunac-text-dim);
+  font-family: Consolas, "Cascadia Code", monospace;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-mind-proposal__diff {
+  color: var(--lunac-success);
+}
+
+.lunac-mind-proposal__novelty {
+  color: var(--lunac-accent);
+}
+
+.lunac-mind-review {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface);
+}
+
+.lunac-mind-review__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.lunac-mind-review__head h3 {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-mind-review__switch {
+  display: flex;
+  gap: 2px;
+}
+
+.lunac-mind-review__switch button {
+  padding: 3px 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.lunac-mind-review__switch button[data-active="true"] {
+  border-color: var(--lunac-accent);
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text);
+}
+
+.lunac-mind-review__panes {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
+  gap: 8px;
+  min-height: 0;
+}
+
+.lunac-mind-review__left,
+.lunac-mind-review__right {
+  min-width: 0;
+}
+
+.lunac-mind-review__left {
+  padding: 6px 8px;
+  border: var(--lunac-border-width) solid var(--lunac-divider);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-mind-review__left pre {
+  margin: 0;
+  color: var(--lunac-text-dim);
+  font-family: Consolas, "Cascadia Code", monospace;
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.lunac-mind-review__rationale {
+  margin: 0;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.lunac-mind-review__editor {
+  width: 100%;
+  min-height: 96px;
+  padding: 6px 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-nav);
+  color: var(--lunac-text);
+  font-family: Consolas, "Cascadia Code", monospace;
+  font-size: 11px;
+  resize: vertical;
+}
+
+.lunac-mind-review__actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+}
+
 /* ------------------------------------------------------------------ */
 /* PetConsole                                                          */
 /* ------------------------------------------------------------------ */

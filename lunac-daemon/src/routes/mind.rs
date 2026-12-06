@@ -44,7 +44,11 @@ pub fn review(root: &Path, body: &[u8]) -> Response {
         return Response::error("400 Bad Request", "id is required");
     };
     let approve = value.get("approve").and_then(Value::as_bool).unwrap_or(false);
-    let result = mind_graph::review_proposal_json(root, id, approve);
+    let edited = value
+        .get("text")
+        .or_else(|| value.get("afterText"))
+        .and_then(Value::as_str);
+    let result = mind_graph::review_proposal_with_text_json(root, id, approve, edited);
     Response::ok(json!({
         "ok": true,
         "result": super::parse_json_string_or(&result),

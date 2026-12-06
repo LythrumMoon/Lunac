@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AppearancePane } from "../src/renderer/windows/settings/AppearancePane";
@@ -230,6 +230,82 @@ describe("MindGraphPane", () => {
     expect(await screen.findByText("嵌入已重建")).toBeTruthy();
     fireEvent.click(bootstrap);
     expect(onBootstrap).toHaveBeenCalledWith(true);
+  });
+
+  it("renders compact cards and a dual-pane diff review panel", () => {
+    const onApprove = vi.fn();
+    render(
+      <MindGraphPane
+        monacoLoader={null}
+        proposals={[
+          {
+            id: "p1",
+            title: "发布流程规则",
+            targetPath: "mind://global/procedure/skill:release",
+            beforeText: "技能流程：release",
+            afterText: "反模式：失败后原样重试。\n规则：发布前先跑完整测试。",
+            rationale: "语义新颖度 0.91",
+            sourceExcerpt: "用户：不对，重来一次",
+            novelty: 0.91,
+          },
+        ]}
+        onApprove={onApprove}
+      />,
+    );
+    expect(screen.getByText(/91% 新颖/)).toBeTruthy();
+    expect(
+      screen.getAllByText("mind://global/procedure/skill:release").length,
+    ).toBeGreaterThan(0);
+    expect(screen.getByText("+2/-1")).toBeTruthy();
+    expect(screen.getByText("语义新颖度 0.91")).toBeTruthy();
+
+    const left = screen.getByLabelText("左侧对照");
+    expect(within(left).getByText("技能流程：release")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "来源摘录" }));
+    expect(within(left).getByText("用户：不对，重来一次")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "采纳写入" }));
+    expect(onApprove).toHaveBeenCalledWith("p1", undefined);
+  });
+
+  it("supports tweak-and-approve and reject from the review panel", () => {
+    const onApprove = vi.fn();
+    const onReject = vi.fn();
+    render(
+      <MindGraphPane
+        monacoLoader={null}
+        proposals={[
+          {
+            id: "p1",
+            title: "提案一",
+            targetPath: "mind://a",
+            beforeText: "旧规则",
+            afterText: "新规则",
+            rationale: "理由一",
+          },
+          {
+            id: "p2",
+            title: "提案二",
+            targetPath: "mind://b",
+            beforeText: "旧规则二",
+            afterText: "新规则二",
+            rationale: "理由二",
+          },
+        ]}
+        onApprove={onApprove}
+        onReject={onReject}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "微调采纳" }));
+    fireEvent.change(screen.getByLabelText("微调建议"), {
+      target: { value: "微调后的规则" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "确认微调" }));
+    expect(onApprove).toHaveBeenCalledWith("p1", "微调后的规则");
+
+    fireEvent.click(screen.getByRole("button", { name: "审阅提案 提案二" }));
+    fireEvent.click(screen.getByRole("button", { name: "驳回" }));
+    expect(onReject).toHaveBeenCalledWith("p2");
   });
 });
 
