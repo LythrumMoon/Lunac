@@ -11,7 +11,12 @@
 
 import { useEffect, useRef, useState } from "react";
 
-import catSpriteUrl from "../../assets/mascot-cat.png";
+import catIdleUrl from "../../assets/mascot-cat.png";
+import catFocusSheet from "../../assets/mascot-cat-focus.png";
+import catGroomSheet from "../../assets/mascot-cat-groom.png";
+import catSleepSheet from "../../assets/mascot-cat-sleep.png";
+import catStretchSheet from "../../assets/mascot-cat-stretch.png";
+import girlIdleSheet from "../../assets/mascot-girl-idle.png";
 
 export type MascotMode = "off" | "cat" | "neko-girl";
 export type MascotState =
@@ -155,25 +160,63 @@ export function CatMascot({
     }, 1200);
   };
 
+  const sheetConfig = (() => {
+    if (mode === "neko-girl") {
+      return { url: girlIdleSheet, frames: 6, width: 100, height: 56, duration: "2.1s" };
+    }
+    switch (state) {
+      case "focus_alert":
+      case "launch_hop":
+        return { url: catFocusSheet, frames: 4, width: 80, height: 56, duration: "1.4s" };
+      case "stretch":
+        return { url: catStretchSheet, frames: 4, width: 80, height: 56, duration: "1.8s" };
+      case "loaf_sleep":
+        return { url: catSleepSheet, frames: 4, width: 80, height: 56, duration: "2.4s" };
+      case "groom_paw":
+      case "pet_purr":
+        return { url: catGroomSheet, frames: 4, width: 80, height: 56, duration: "1.5s" };
+      default:
+        return { url: catIdleUrl, frames: 1, width: 92, height: 46, duration: "3.6s" };
+    }
+  })();
+
   return (
     <div
       className="lunac-mascot"
       data-mode={mode}
       data-state={state}
+      data-frames={sheetConfig.frames}
       data-bounce={bouncing ? "true" : "false"}
       data-paused={visible ? "false" : "true"}
       onClick={handlePet}
-      title={mode === "neko-girl" ? "黑猫少女挂件" : "黑猫挂件"}
+      title={mode === "neko-girl" ? "黑猫少女挂件（点击互动）" : "黑猫挂件（点击互动）"}
       aria-hidden="true"
+      style={{ width: sheetConfig.width, height: sheetConfig.height }}
     >
       {heartVisible ? <span className="lunac-mascot__heart" /> : null}
       {state === "loaf_sleep" ? <span className="lunac-mascot__zzz">z</span> : null}
-      <img
-        className="lunac-mascot__sprite"
-        src={catSpriteUrl}
-        alt=""
-        draggable={false}
-      />
+      {sheetConfig.frames > 1 ? (
+        <div
+          className="lunac-mascot__sheet"
+          style={{
+            width: sheetConfig.width,
+            height: sheetConfig.height,
+            backgroundImage: `url("${sheetConfig.url}")`,
+            backgroundSize: `${sheetConfig.width * sheetConfig.frames}px ${sheetConfig.height}px`,
+            animationName:
+              sheetConfig.frames === 6 ? "lunac-sheet-6" : "lunac-sheet-4",
+            animationDuration: sheetConfig.duration,
+            animationTimingFunction: `steps(${sheetConfig.frames})`,
+          }}
+        />
+      ) : (
+        <img
+          className="lunac-mascot__sprite"
+          src={sheetConfig.url}
+          alt=""
+          draggable={false}
+        />
+      )}
     </div>
   );
 }

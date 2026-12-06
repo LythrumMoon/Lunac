@@ -64,3 +64,16 @@
 - **Requirements**:
   - Rebuild `lunac-daemon.exe` & `app-electron` via `scripts/verify-v3.ps1 -Full`.
   - Install/stage into `D:\Lunac-2` and verify real-machine launch with live apps, plugins, chat, preview, and settings (keeping `D:\Lunac\config\ai.json` untouched).
+
+---
+
+## `VP-07` — Built-in Preview Browser Pane + Visual Pointer & Minimal Thinking HUD (`Status: PENDING`)
+- **Scope**: `app-electron/src/renderer/windows/preview/{PreviewPanel.tsx,BrowserPreviewTab.tsx,browserHudScript.ts}`, `core-agent/src/tools.rs` (browser action/thinking status events).
+- **Requirements**:
+  1. **Built-in Browser Tab**: Embed controlled `WebBrowser` sessions directly inside a Preview Workspace tab using Electron `<webview>` / `WebContentsView` (no stray external browser windows).
+  2. **Visual Pointer Overlay (Shadow DOM, `pointer-events: none`)**:
+     - Smoothly glide a custom SVG pointer (`260ms cubic-bezier(0.22, 1, 0.36, 1)`) to the target element's center `(x, y)` before each click/hover/type action.
+     - Render a `450ms` click ripple + `1.5px` target element highlight box on click, and a tiny `"正在输入…"` micro-pill during text input.
+  3. **Minimal Thinking Status Pill (Zero Raw Reasoning)**:
+     - Bottom-center frosted status capsule (`rgba(20,20,24,0.82)`, `backdrop-filter: blur(8px)`) showing a pulsing dot + **`AI 正在思考…`** between actions (strictly never displaying raw reasoning text), switching to **`正在点击…` / `正在滚动…` / `正在加载…`** during actions, with a right-aligned **`手动接管 / 停止`** button.
+  4. **Zero Idle Overhead**: Mount overlay only while a browser task is active and tear down immediately on idle (`< 0.3%` active GPU, `0%` idle).

@@ -5560,7 +5560,7 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
 .lunac-launcher-stage {
   position: relative;
   margin: 0 auto;
-  padding-top: 40px;
+  padding-top: 52px;
 }
 
 .lunac-launcher-stage[data-settings="true"] {
@@ -5572,11 +5572,34 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   top: 2px;
   left: 16px;
   z-index: 10;
-  height: 46px;
   cursor: pointer;
   user-select: none;
   transform-origin: bottom center;
   transition: transform 140ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.lunac-mascot__sheet {
+  display: block;
+  background-repeat: no-repeat;
+  background-position: 0 0;
+  image-rendering: pixelated;
+  pointer-events: none;
+  animation-iteration-count: infinite;
+  filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.45));
+}
+
+.lunac-mascot[data-paused="true"] .lunac-mascot__sheet {
+  animation-play-state: paused !important;
+}
+
+@keyframes lunac-sheet-4 {
+  from { background-position-x: 0; }
+  to { background-position-x: -320px; }
+}
+
+@keyframes lunac-sheet-6 {
+  from { background-position-x: 0; }
+  to { background-position-x: -600px; }
 }
 
 .lunac-mascot__sprite {
