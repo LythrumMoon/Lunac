@@ -17,6 +17,7 @@ import {
 } from "react";
 
 import { ChatMarkdown } from "./ChatMarkdown";
+import type { ClassifiedChatError } from "./errorClassification";
 import { TurnChangedFilesDrawer, type ChangedFile } from "./TurnChangedFilesDrawer";
 import { TurnProcessCollapse } from "./TurnProcessCollapse";
 
@@ -57,6 +58,8 @@ export interface ChatTurn {
   tokensPerSecond?: number;
   elapsedMs?: number;
   completed?: boolean;
+  /** Classified failure shown as a friendly, expandable card. */
+  error?: ClassifiedChatError;
 }
 
 export interface ChatStreamProps {
@@ -71,6 +74,7 @@ export interface ChatStreamProps {
   onOpenDiff?: (path: string, line?: number) => void;
   onCopy?: (turn: ChatTurn) => void;
   onFork?: (turn: ChatTurn) => void;
+  onRetryError?: () => void;
 }
 
 /** Crisp one-line label for an action row. */
@@ -356,6 +360,80 @@ function formatElapsed(ms: number | undefined): string {
   return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
 }
 
+export interface ChatErrorCardProps {
+  error: ClassifiedChatError;
+  onRetry?: () => void;
+}
+
+/**
+ * Friendly failure card: category + plain explanation + suggestion first, raw
+ * stderr / HTTP body only inside the "技术详情" fold.
+ */
+export function ChatErrorCard({ error, onRetry }: ChatErrorCardProps) {
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  return (
+    <div className="lunac-chat-error" data-testid="chat-error-card" data-category={error.category}>
+      <div className="lunac-chat-error__head">
+        <span className="lunac-chat-error__icon" aria-hidden="true">
+          <svg
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <path d="M12 3l9 17H3z" />
+            <path d="M12 9v5" />
+            <path d="M12 17h.01" />
+          </svg>
+        </span>
+        <span className="lunac-chat-error__title">{error.title}</span>
+        {onRetry ? (
+          <button
+            type="button"
+            className="lunac-chat-error__retry"
+            onClick={onRetry}
+            aria-label="重试"
+          >
+            重试
+          </button>
+        ) : null}
+      </div>
+      <p className="lunac-chat-error__text">{error.explanation}</p>
+      <p className="lunac-chat-error__suggestion">{error.suggestion}</p>
+      {error.technical ? (
+        <div className="lunac-chat-error__details">
+          <button
+            type="button"
+            className="lunac-chat-error__details-toggle"
+            aria-expanded={detailsOpen}
+            onClick={() => setDetailsOpen((open) => !open)}
+          >
+            技术详情
+            <svg
+              width="10"
+              height="10"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              aria-hidden="true"
+            >
+              <path d={detailsOpen ? "M6 15l6-6l6 6" : "M6 9l6 6l6-6"} />
+            </svg>
+          </button>
+          {detailsOpen ? (
+            <pre className="lunac-chat-error__technical">{error.technical}</pre>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 interface TurnViewProps {
   turn: ChatTurn;
   sessionId: string;
@@ -364,9 +442,18 @@ interface TurnViewProps {
   onOpenDiff?: (path: string, line?: number) => void;
   onCopy?: (turn: ChatTurn) => void;
   onFork?: (turn: ChatTurn) => void;
+  onRetryError?: () => void;
 }
 
-function TurnView({ turn, onOpenFile, onOpenUrl, onOpenDiff, onCopy, onFork }: TurnViewProps) {
+function TurnView({
+  turn,
+  onOpenFile,
+  onOpenUrl,
+  onOpenDiff,
+  onCopy,
+  onFork,
+  onRetryError,
+}: TurnViewProps) {
   const answer = useThrottledText(turn.answer, !turn.completed);
   const actions = turnActions(turn);
   const stats: string[] = [];
@@ -389,6 +476,7 @@ function TurnView({ turn, onOpenFile, onOpenUrl, onOpenDiff, onCopy, onFork }: T
       data-completed={turn.completed ? "true" : "false"}
     >
       {turn.user ? <div className="lunac-chat-turn__user">{turn.user}</div> : null}
+      {turn.error ? <ChatErrorCard error={turn.error} onRetry={onRetryError} /> : null}
       {turn.processCount && turn.processCount > 0 ? (
         <TurnProcessCollapse count={turn.processCount}>{turn.process}</TurnProcessCollapse>
       ) : null}
@@ -432,7 +520,8 @@ const MemoizedTurn = memo(
     previous.turn.id === next.turn.id &&
     previous.turn.revision === next.turn.revision &&
     previous.sessionId === next.sessionId &&
-    previous.onOpenDiff === next.onOpenDiff,
+    previous.onOpenDiff === next.onOpenDiff &&
+    previous.onRetryError === next.onRetryError,
 );
 
 export function ChatStream({
@@ -447,6 +536,7 @@ export function ChatStream({
   onOpenDiff,
   onCopy,
   onFork,
+  onRetryError,
 }: ChatStreamProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const lastScrollTop = useRef(0);
@@ -511,6 +601,7 @@ export function ChatStream({
               onOpenDiff={onOpenDiff}
               onCopy={onCopy}
               onFork={onFork}
+              onRetryError={onRetryError}
             />
           ) : (
             <TurnView
@@ -522,6 +613,7 @@ export function ChatStream({
               onOpenDiff={onOpenDiff}
               onCopy={onCopy}
               onFork={onFork}
+              onRetryError={onRetryError}
             />
           ),
         )}

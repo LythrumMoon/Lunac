@@ -154,6 +154,41 @@ fn em02_routes_run_against_a_temp_data_root() {
     let (status, _) = request(&daemon, "POST", "/api/core/workspace/pick", None, true);
     assert_eq!(status, 409, "interactive picker is shell-owned");
 
+    // File picker listing (A3): defaults to the workspace and carries quick paths.
+    let (status, fs_list) = request(&daemon, "GET", "/api/core/fs/list", None, true);
+    assert_eq!(status, 200, "{fs_list}");
+    assert!(fs_list["path"].is_string());
+    assert!(fs_list["entries"].is_array());
+    assert!(fs_list["quick"].is_array());
+
+    // Chat settings (A5): approval mode persists and moves the permission profile.
+    let (status, chat) = request(
+        &daemon,
+        "POST",
+        "/api/ai/chat-settings",
+        Some(r#"{"runMode":"auto"}"#),
+        true,
+    );
+    assert_eq!(status, 200, "{chat}");
+    assert_eq!(chat["chat"]["runMode"], "auto");
+    assert_eq!(chat["chat"]["profile"], "full");
+    let (status, _) = request(
+        &daemon,
+        "POST",
+        "/api/ai/chat-settings",
+        Some(r#"{"runMode":"bogus"}"#),
+        true,
+    );
+    assert_eq!(status, 400, "invalid run modes are rejected");
+    let (status, _) = request(
+        &daemon,
+        "POST",
+        "/api/ai/chat-settings",
+        Some(r#"{"runMode":"allowlist"}"#),
+        true,
+    );
+    assert_eq!(status, 200);
+
     let (status, _) = request(&daemon, "GET", "/api/core/clipboard", None, true);
     assert_eq!(status, 200);
 

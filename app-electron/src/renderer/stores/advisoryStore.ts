@@ -14,6 +14,10 @@ export interface AdvisoryItem {
   severity: AdvisorySeverity;
   title: string;
   detail?: string;
+  /** Actionable next step shown above the technical fold. */
+  suggestion?: string;
+  /** Raw command / stderr / response body, hidden behind "技术详情". */
+  technicalDetails?: string;
   actionLabel?: string;
   onAction?: () => void;
   count: number;
@@ -81,6 +85,8 @@ export function mergeAdvisory(existing: AdvisoryItem, newer: AdvisoryItem): Advi
     severity: newer.severity,
     title: newer.title,
     detail: newer.detail,
+    suggestion: newer.suggestion ?? existing.suggestion,
+    technicalDetails: newer.technicalDetails ?? existing.technicalDetails,
     actionLabel: newer.actionLabel ?? existing.actionLabel,
     onAction: newer.onAction ?? existing.onAction,
     count: existing.count + 1,

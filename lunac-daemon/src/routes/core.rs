@@ -7,7 +7,7 @@ use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
-use super::{body_json, Response};
+use super::{body_json, query_param, Response};
 use lunac_core::{chat_settings, clipboard, paths, recency, settings, system_catalog};
 use lunac_indexer::{app_indexer, file_indexer};
 
@@ -177,6 +177,116 @@ pub fn launch(body: &[u8]) -> Response {
         }
         Err(error) => Response::error("500 Internal Server Error", error),
     }
+}
+
+/// Home directory without pulling in a platform crate.
+fn home_dir() -> std::path::PathBuf {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default()
+}
+
+fn expand_home(raw: &str) -> std::path::PathBuf {
+    let home = home_dir();
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return home;
+    }
+    for prefix in ["~/", "~\\"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return home.join(rest);
+        }
+    }
+    std::path::PathBuf::from(trimmed)
+}
+
+/// Directory listing for the chat file picker (`/api/core/fs/list?path=...`).
+///
+/// An empty path starts at the active chat workspace; `~` expands to the user
+/// home. The response carries the parent path and a few quick locations so the
+/// renderer never has to guess platform paths.
+pub fn fs_list(root: &Path, target: &str) -> Response {
+    let requested = query_param(target, "path").unwrap_or_default();
+    let explicit = !requested.trim().is_empty();
+    let prefs = chat_settings::load(root);
+    let (workspace, _) = chat_settings::resolve_workspace(root, &prefs);
+    let start = if explicit {
+        expand_home(&requested)
+    } else {
+        workspace.clone()
+    };
+    let mut dir = start.canonicalize().unwrap_or(start);
+    if !dir.is_dir() && !explicit {
+        // The configured workspace may not have been created yet; the picker
+        // still needs a usable starting point, so fall back to the home dir.
+        let home = home_dir();
+        if home.is_dir() {
+            dir = home;
+        }
+    }
+    if !dir.is_dir() {
+        return Response::error(
+            "400 Bad Request",
+            format!("不是可读取的目录：{}", dir.display()),
+        );
+    }
+    let read = match std::fs::read_dir(&dir) {
+        Ok(read) => read,
+        Err(error) => {
+            return Response::error(
+                "400 Bad Request",
+                format!("读取目录失败（{}）：{error}", dir.display()),
+            )
+        }
+    };
+    let mut entries: Vec<Value> = Vec::new();
+    for entry in read.flatten().take(2_000) {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let meta = entry.metadata().ok();
+        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        entries.push(json!({
+            "name": name,
+            "path": path.to_string_lossy(),
+            "isDir": is_dir,
+            "size": meta.and_then(|m| if m.is_file() { Some(m.len()) } else { None }),
+        }));
+    }
+    entries.sort_by(|a, b| {
+        let a_dir = a.get("isDir").and_then(Value::as_bool).unwrap_or(false);
+        let b_dir = b.get("isDir").and_then(Value::as_bool).unwrap_or(false);
+        b_dir.cmp(&a_dir).then_with(|| {
+            let a_name = a.get("name").and_then(Value::as_str).unwrap_or("");
+            let b_name = b.get("name").and_then(Value::as_str).unwrap_or("");
+            a_name.to_lowercase().cmp(&b_name.to_lowercase())
+        })
+    });
+    entries.truncate(500);
+
+    let home = home_dir();
+    let mut quick: Vec<Value> = Vec::new();
+    let mut push_quick = |label: &str, path: &Path| {
+        if path.is_dir() && !quick.iter().any(|item| item.get("path").and_then(Value::as_str) == Some(path.to_string_lossy().as_ref())) {
+            quick.push(json!({ "label": label, "path": path.to_string_lossy() }));
+        }
+    };
+    push_quick("工作区", &workspace);
+    push_quick("主目录", &home);
+    push_quick("桌面", &home.join("Desktop"));
+    push_quick("文档", &home.join("Documents"));
+    push_quick("下载", &home.join("Downloads"));
+
+    Response::ok(json!({
+        "ok": true,
+        "path": dir.to_string_lossy(),
+        "parent": dir.parent().map(|p| p.to_string_lossy().to_string()),
+        "entries": entries,
+        "quick": quick,
+    }))
 }
 
 pub fn workspace(root: &Path) -> Response {

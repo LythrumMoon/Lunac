@@ -180,4 +180,38 @@ describe("ChatWindow preview pull tab", () => {
     fireEvent.click(screen.getByTestId("chat-preview-pull-tab"));
     expect(container.querySelector(".lunac-session-rail")).toBe(sidebar);
   });
+
+  it("auto-hides and disables the sidebar toggle while preview is open", () => {
+    const { container } = renderWindow();
+    const toggle = screen.getByRole("button", { name: "隐藏会话栏" });
+    expect((toggle as HTMLButtonElement).disabled).toBe(false);
+    expect(
+      container.querySelector(".lunac-session-rail")?.getAttribute("data-hidden"),
+    ).toBe("false");
+
+    fireEvent.click(screen.getByTestId("chat-preview-pull-tab"));
+    const disabled = screen.getByRole("button", { name: "显示会话栏" });
+    expect((disabled as HTMLButtonElement).disabled).toBe(true);
+    expect(disabled.getAttribute("data-disabled")).toBe("true");
+    // Still mounted, only visually hidden: the chat scroll/session state survives.
+    expect(
+      container.querySelector(".lunac-session-rail")?.getAttribute("data-hidden"),
+    ).toBe("true");
+  });
+
+  it("anchors the pull tab to the chat edge and shows the icon+count capsule", () => {
+    const { container } = renderWindow();
+    expect(
+      container.querySelector(".lunac-chat-window__main .lunac-chat-window__pull-tab"),
+    ).not.toBeNull();
+    const capsule = screen.getByTestId("pull-tab-capsule");
+    expect(capsule.contains(screen.getByTestId("pull-tab-files"))).toBe(true);
+    expect(capsule.contains(screen.getByTestId("pull-tab-command"))).toBe(true);
+
+    const tab = screen.getByTestId("chat-preview-pull-tab");
+    expect(tab.getAttribute("data-open")).toBe("false");
+    fireEvent.click(tab);
+    expect(tab.getAttribute("data-open")).toBe("true");
+    expect(tab.getAttribute("aria-expanded")).toBe("true");
+  });
 });

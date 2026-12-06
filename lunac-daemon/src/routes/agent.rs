@@ -43,6 +43,15 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
             Response::ok(json!({ "ok": true, "slot": slot }))
         }
         ("POST", "send") => send(&slot, body, false),
+        // Ask a live agent to drop cached HTTP clients / DNS results without
+        // restarting the whole conversation (used when the AI window closes or
+        // the proxy configuration changes).
+        ("POST", "network-refresh") => {
+            match agent::send_slot(&slot, "{\"type\":\"network_refresh\"}") {
+                Ok(()) => Response::ok(json!({ "ok": true, "slot": slot })),
+                Err(error) => Response::error("409 Conflict", error),
+            }
+        }
         ("POST", "approval") => send(&slot, body, true),
         ("POST", "resume") => {
             if !agent::running_slot(&slot) {

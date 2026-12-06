@@ -13,13 +13,30 @@ import {
   type ChangeReviewLine,
   type UniversalSearchItem,
 } from "../components/UniversalSearch";
+import { AdvisoryStore } from "../stores/advisoryStore";
 import type { ChatSessionMeta } from "../stores/chatStore";
+import {
+  advisoryFromAgentEvent,
+  type AdvisoryInput,
+} from "./chat/agentAdvisories";
 import { ChatWindow } from "./chat/ChatWindow";
 import {
   actionsFromAgentEvent,
   mergeChatActions,
   type ChatTurn,
 } from "./chat/ChatStream";
+import type {
+  InputAttachment,
+  ModelOption,
+  PersonaOption,
+  RunMode,
+  ThinkingEffort,
+} from "./chat/ChatInputCard";
+import { classifyChatError } from "./chat/errorClassification";
+import {
+  FilePickerModal,
+  type FilePickerListing,
+} from "./chat/FilePickerModal";
 import { LauncherWindow, type LauncherDetailScope } from "./launcher/LauncherWindow";
 import {
   buildEmptyQueryResults,
@@ -34,6 +51,7 @@ import { ToolboxWindow } from "./plugins/ToolboxWindow";
 import { TuningWindow } from "./plugins/TuningWindow";
 import { PreviewPanel } from "./preview/PreviewPanel";
 import type { WorkspaceProject } from "./preview/WorkspaceTree";
+import { AiSettingsWindow } from "./settings/AiSettingsWindow";
 import { SettingsWindow } from "./settings/SettingsWindow";
 import { pluginIdOf, routeWindow } from "./windowRoutes";
 
@@ -420,6 +438,28 @@ function ChatHost() {
   const [value, setValue] = useState("");
   const [running, setRunning] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
+  const [advisoryStore] = useState(
+    () =>
+      new AdvisoryStore({
+        load: (key) =>
+          typeof localStorage === "undefined" ? null : localStorage.getItem(key),
+        save: (key, item) => {
+          if (typeof localStorage !== "undefined") {
+            localStorage.setItem(key, JSON.stringify(item));
+          }
+        },
+      }),
+  );
+  const [aiSettingsOpen, setAiSettingsOpen] = useState(false);
+  const [filePickerOpen, setFilePickerOpen] = useState(false);
+  const [workspacePath, setWorkspacePath] = useState("");
+  const [attachments, setAttachments] = useState<InputAttachment[]>([]);
+  const [personas, setPersonas] = useState<PersonaOption[]>([]);
+  const [models, setModels] = useState<ModelOption[]>([]);
+  const [activePersonaId, setActivePersonaId] = useState("");
+  const [activeModelId, setActiveModelId] = useState("");
+  const [thinkingEffort, setThinkingEffort] = useState<ThinkingEffort>("medium");
+  const [runMode, setRunMode] = useState<RunMode>("allowlist");
 
   const searchItems = useMemo(
     () =>
@@ -443,6 +483,216 @@ function ChatHost() {
       setActiveSessionId(item.sessionId);
     }
   }, []);
+
+  const pushAdvisory = useCallback(
+    (input: AdvisoryInput) => advisoryStore.push(input),
+    [advisoryStore],
+  );
+
+  const pushClassifiedError = useCallback(
+    (title: string, raw: unknown) => {
+      const classified = classifyChatError(raw instanceof Error ? raw.message : String(raw));
+      pushAdvisory({
+        id: `chat:${title}`,
+        categoryKey: `chat:${title}`,
+        severity: "warning",
+        title,
+        detail: classified.explanation,
+        suggestion: classified.suggestion,
+        technicalDetails: classified.technical,
+      });
+    },
+    [pushAdvisory],
+  );
+
+  const saveChatSetting = useCallback(
+    (patch: Record<string, unknown>, title: string) => {
+      client
+        ?.postJson("/api/ai/chat-settings", patch)
+        .then(() => {
+          pushAdvisory({
+            id: `settings:${title}`,
+            categoryKey: `settings:${title}`,
+            severity: "info",
+            title: `${title}已保存`,
+            detail: "新一轮对话会使用最新设置。",
+          });
+        })
+        .catch((error) => pushClassifiedError(`${title}未保存`, error));
+    },
+    [client, pushAdvisory, pushClassifiedError],
+  );
+
+  const saveModelSetting = useCallback(
+    (patch: Record<string, unknown>, title: string) => {
+      client
+        ?.postJson("/api/ai/models", patch)
+        .then(() => {
+          pushAdvisory({
+            id: `settings:${title}`,
+            categoryKey: `settings:${title}`,
+            severity: "info",
+            title: `${title}已保存`,
+            detail: "下一次启动 agent 时会带上最新配置。",
+          });
+        })
+        .catch((error) => pushClassifiedError(`${title}未保存`, error));
+    },
+    [client, pushAdvisory, pushClassifiedError],
+  );
+
+  const handlePersona = useCallback(
+    (id: string) => {
+      setActivePersonaId(id);
+      client
+        ?.postJson("/api/ai/personas/activate", { scope: "ai", id })
+        .then(() =>
+          pushAdvisory({
+            id: "settings:persona",
+            categoryKey: "settings:persona",
+            severity: "info",
+            title: "人格已切换",
+            detail: "下一次启动 agent 时会加载新人格。",
+          }),
+        )
+        .catch((error) => pushClassifiedError("人格未保存", error));
+    },
+    [client, pushAdvisory, pushClassifiedError],
+  );
+
+  const handleModel = useCallback(
+    (id: string) => {
+      setActiveModelId(id);
+      saveModelSetting({ activeModelId: id }, "模型");
+    },
+    [saveModelSetting],
+  );
+
+  const handleEffort = useCallback(
+    (effort: ThinkingEffort) => {
+      setThinkingEffort(effort);
+      saveModelSetting({ thinkingEffort: effort }, "思考力度");
+    },
+    [saveModelSetting],
+  );
+
+  const handleRunMode = useCallback(
+    (mode: RunMode) => {
+      setRunMode(mode);
+      saveChatSetting({ runMode: mode }, "审批方式");
+    },
+    [saveChatSetting],
+  );
+
+  const loadPickerEntries = useCallback(
+    async (path: string): Promise<FilePickerListing> => {
+      if (!client) {
+        return { path, entries: [], quick: [] };
+      }
+      const res = await client.getJson<{
+        ok?: boolean;
+        path?: string;
+        parent?: string | null;
+        entries?: Array<{ name?: string; path?: string; isDir?: boolean; size?: number }>;
+        quick?: Array<{ label?: string; path?: string }>;
+      }>(`/api/core/fs/list?path=${encodeURIComponent(path)}`);
+      return {
+        path: res.path ?? path,
+        parent: res.parent ?? null,
+        entries: (res.entries ?? [])
+          .filter((entry) => typeof entry.path === "string")
+          .map((entry) => ({
+            name: entry.name ?? entry.path!,
+            path: entry.path!,
+            isDir: Boolean(entry.isDir),
+            size: typeof entry.size === "number" ? entry.size : undefined,
+          })),
+        quick: (res.quick ?? [])
+          .filter((entry) => typeof entry.path === "string")
+          .map((entry) => ({ label: entry.label ?? entry.path!, path: entry.path! })),
+      };
+    },
+    [client],
+  );
+
+  useEffect(() => {
+    if (!client) {
+      return;
+    }
+    let cancelled = false;
+    Promise.all([
+      client.aiSettings().catch(() => ({} as Record<string, unknown>)),
+      client.coreWorkspace().catch(() => ({ path: "" })),
+    ])
+      .then(([snapshot, workspace]) => {
+        if (cancelled) {
+          return;
+        }
+        setWorkspacePath(typeof workspace.path === "string" ? workspace.path : "");
+        const modelsRaw = (snapshot.models ?? {}) as Record<string, unknown>;
+        const savedModels = Array.isArray(modelsRaw.savedModels)
+          ? (modelsRaw.savedModels as Array<Record<string, unknown>>)
+          : [];
+        const modelOptions = savedModels
+          .filter((entry) => typeof entry.id === "string")
+          .map((entry) => ({
+            id: String(entry.id),
+            name: String(entry.name || entry.model || entry.id),
+          }));
+        setModels(modelOptions);
+        setActiveModelId(
+          typeof modelsRaw.activeModelId === "string"
+            ? modelsRaw.activeModelId
+            : modelOptions[0]?.id ?? "",
+        );
+        const personasRaw = (snapshot.personas ?? {}) as Record<string, unknown>;
+        const personaList = Array.isArray(personasRaw.personas)
+          ? (personasRaw.personas as Array<Record<string, unknown>>)
+          : [];
+        setPersonas(
+          personaList
+            .filter(
+              (entry) =>
+                typeof entry.id === "string" &&
+                (entry.scope === "ai" || entry.scope === "both" || entry.scope === undefined),
+            )
+            .map((entry) => ({ id: String(entry.id), name: String(entry.name || entry.id) })),
+        );
+        setActivePersonaId(
+          typeof personasRaw.activeAiId === "string" ? personasRaw.activeAiId : "",
+        );
+        const chat = (snapshot.chat ?? {}) as Record<string, unknown>;
+        setRunMode(chat.runMode === "manual" || chat.runMode === "auto" ? chat.runMode : "allowlist");
+        const effort =
+          typeof modelsRaw.thinkingEffort === "string"
+            ? modelsRaw.thinkingEffort.toLowerCase()
+            : "";
+        setThinkingEffort(
+          effort === "off" || effort === "low" || effort === "high" ? effort : "medium",
+        );
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [client]);
+
+  useEffect(() => {
+    const refresh = () => {
+      client?.postJson("/api/agent/chat0/network-refresh").catch(() => {});
+    };
+    const off = window.lunac?.onWindowVisibility?.((payload) => {
+      if (payload.kind === "chat" && !payload.visible) {
+        refresh();
+      }
+    });
+    return () => {
+      off?.();
+      // Destroyed/hidden AI surface: let the agent rebuild HTTP clients and
+      // re-resolve DNS on its next request instead of restarting all of Lunac.
+      refresh();
+    };
+  }, [client]);
 
   useEffect(() => {
     if (!client) {
@@ -551,6 +801,10 @@ function ChatHost() {
             return [...current, { id: `turn-${Date.now()}`, revision: 0, answer: text }];
           });
         }
+        const advisory = advisoryFromAgentEvent(ev);
+        if (advisory) {
+          advisoryStore.push(advisory);
+        }
         const actions = actionsFromAgentEvent(ev);
         if (actions.length > 0) {
           setTurns((current) => {
@@ -570,10 +824,22 @@ function ChatHost() {
         }
         if (ev.type === "result" || ev.type === "turn_end" || ev.subtype === "success") {
           setRunning(false);
+          const failed =
+            ev.type === "result" && ev.subtype !== "success" && ev.subtype !== "paused";
+          const classified = failed
+            ? classifyChatError(
+                typeof ev.result === "string" && ev.result.trim()
+                  ? ev.result
+                  : "请求未完成",
+              )
+            : undefined;
           setTurns((current) => {
             if (current.length === 0) return current;
             const last = current[current.length - 1];
-            return [...current.slice(0, -1), { ...last, completed: true }];
+            return [
+              ...current.slice(0, -1),
+              { ...last, completed: true, error: classified ?? last.error },
+            ];
           });
         }
       } catch {
@@ -623,32 +889,117 @@ function ChatHost() {
     client?.agentStop("chat0").catch(() => {});
   }, [client]);
 
+  const retryLast = useCallback(() => {
+    const last = [...turns].reverse().find((turn) => turn.user);
+    if (last?.user) {
+      send(last.user);
+    }
+  }, [turns, send]);
+
   return (
-    <ChatWindow
-      sessionId={activeSessionId}
-      sessions={sessions}
-      activeSessionId={activeSessionId}
-      runningSessionIds={running ? [activeSessionId] : []}
-      sidebarProps={{
-        onNewSession: () => {
-          const nextId = `session-${Date.now()}`;
-          setActiveSessionId(nextId);
-          setTurns([]);
-        },
-        onSelectSession: (id) => setActiveSessionId(id),
-        onOpenSettings: () => window.lunac?.openWindow("settings").catch(() => {}),
-      }}
-      turns={turns}
-      value={value}
-      onChange={setValue}
-      onSend={send}
-      onStop={stop}
-      running={running}
-      searchItems={searchItems}
-      onSearchSelect={onSearchSelect}
-      preview={<PreviewHost modifiedFiles={activeModifiedFiles} />}
-      onClose={() => window.lunac?.closeWindow("chat").catch(() => {})}
-    />
+    <>
+      <ChatWindow
+        sessionId={activeSessionId}
+        sessions={sessions}
+        activeSessionId={activeSessionId}
+        runningSessionIds={running ? [activeSessionId] : []}
+        sidebarProps={{
+          onNewSession: () => {
+            const nextId = `session-${Date.now()}`;
+            setActiveSessionId(nextId);
+            setTurns([]);
+          },
+          onSelectSession: (id) => setActiveSessionId(id),
+          onOpenSettings: () => setAiSettingsOpen(true),
+        }}
+        turns={turns}
+        value={value}
+        onChange={setValue}
+        onSend={send}
+        onStop={stop}
+        running={running}
+        inputProps={{
+          attachments,
+          onAddAttachment: () => setFilePickerOpen(true),
+          onRemoveAttachment: (id) =>
+            setAttachments((current) =>
+              current.filter((attachment) => (attachment.id ?? attachment.path) !== id),
+            ),
+          personas,
+          activePersonaId,
+          onSelectPersona: handlePersona,
+          models,
+          activeModelId,
+          onSelectModel: handleModel,
+          thinkingEffort,
+          onThinkingEffortChange: handleEffort,
+          runMode,
+          onRunModeChange: handleRunMode,
+        }}
+        searchItems={searchItems}
+        onSearchSelect={onSearchSelect}
+        advisoryStore={advisoryStore}
+        onRetryError={retryLast}
+        preview={<PreviewHost modifiedFiles={activeModifiedFiles} />}
+        onClose={() => window.lunac?.closeWindow("chat").catch(() => {})}
+      />
+
+      {aiSettingsOpen ? (
+        <div
+          className="lunac-ai-settings-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label="AI 设置"
+        >
+          <AiSettingsWindow
+            onClose={() => setAiSettingsOpen(false)}
+            modelsPane={{
+              models: models.map((item) => ({
+                id: item.id,
+                name: item.name,
+                provider: "Lunac",
+                model: item.name,
+              })),
+              activeModelId,
+              onSetActive: handleModel,
+            }}
+            personasPane={{
+              personas: personas.map((item) => ({
+                id: item.id,
+                name: item.name,
+                scope: "ai" as const,
+                prompt: "",
+              })),
+              activeAiId: activePersonaId,
+              onActivateAi: handlePersona,
+            }}
+          />
+        </div>
+      ) : null}
+
+      <FilePickerModal
+        open={filePickerOpen}
+        initialPath={workspacePath}
+        quickPaths={workspacePath ? [{ label: "工作区", path: workspacePath }] : []}
+        loadEntries={loadPickerEntries}
+        onClose={() => setFilePickerOpen(false)}
+        onAttach={(entries) =>
+          setAttachments((current) => {
+            const seen = new Set(current.map((item) => item.path.toLowerCase()));
+            const next = [...current];
+            for (const entry of entries) {
+              const key = entry.path.toLowerCase();
+              if (seen.has(key)) {
+                continue;
+              }
+              seen.add(key);
+              next.push({ id: entry.path, path: entry.path, name: entry.name });
+            }
+            return next;
+          })
+        }
+      />
+    </>
   );
 }
 

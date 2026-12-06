@@ -25,6 +25,8 @@ export interface SessionSidebarProps {
   runningSessionIds?: readonly string[];
   activities?: Record<string, SessionActivity>;
   collapsed?: boolean;
+  /** Keeps the rail mounted but visually hidden (used while Preview is open). */
+  hidden?: boolean;
   previewOpen?: boolean;
   width?: number;
   onSelectSession?: (id: string) => void;
@@ -231,6 +233,7 @@ export function SessionSidebar({
   runningSessionIds = [],
   activities = {},
   collapsed = false,
+  hidden = false,
   previewOpen = false,
   width = RAIL_WIDTH,
   onSelectSession,
@@ -251,6 +254,8 @@ export function SessionSidebar({
       style={{ width: `${width}px` }}
       aria-label="会话"
       data-testid="session-rail"
+      data-hidden={hidden ? "true" : "false"}
+      aria-hidden={hidden}
     >
       <header className="lunac-session-rail__header" style={{ display: onCollapse ? undefined : "none" }}>
         <span className="lunac-session-rail__spacer" />

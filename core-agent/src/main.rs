@@ -1120,11 +1120,8 @@ const APPROVAL_TIMEOUT_SECS: u64 = 300;
 //   · 400 + 上下文超限   → 强制压缩后再试（已存在）
 //   · 其余 4xx           → 重试也不会变（鉴权 / 参数错），直接报错
 const MAX_API_RETRIES: usize = 7;
-/// 退避序列（CMD-084 P1-4）：1s → 2s → 4s → 6s → 8s → 10s → 12s。
-/// 前三次保持指数增长，之后线性 +2s 并封顶在 12s —— 既能扛住数秒级抖动，
-/// 又不会让用户在前台等上几十秒。
-const RETRY_BASE_MS: u64 = 1_000;
 /// 退避上限（也用来夹住端点给的 `Retry-After`，免得界面长时间无响应）。
+/// 基础序列由 `http::backoff_delay_ms` 给出：500ms → 1s → 2s → 4s（带抖动）。
 const RETRY_MAX_MS: u64 = 12_000;
 
 // ── 上下文预算 ───────────────────────────────────────────────────
@@ -1381,6 +1378,8 @@ enum StdinKind<'a> {
     Compact,
     /// 暂停当前回合（§待办 3-28.1）：只在**轮首安全点**生效，不在工具批中途打断。
     Pause,
+    /// 丢弃缓存的 HTTP client / DNS 结果（AI 窗口关闭或代理配置变化）。
+    NetworkRefresh,
     Unknown(Option<&'a str>),
 }
 
@@ -1391,6 +1390,7 @@ fn stdin_kind(msg: &Value) -> StdinKind<'_> {
         Some("control_response") => StdinKind::ControlResponse,
         Some("compact") => StdinKind::Compact,
         Some("pause") => StdinKind::Pause,
+        Some("network_refresh") => StdinKind::NetworkRefresh,
         other => StdinKind::Unknown(other),
     }
 }
@@ -3064,31 +3064,14 @@ fn retryable_status(code: u16) -> bool {
     code == 429 || code == 529 || (500..=599).contains(&code)
 }
 
-/// 退避时长（毫秒）：优先采用端点给的 `Retry-After`，否则走 CMD-084 的固定序列
-/// `1s, 2s, 4s, 6s, 8s, 10s, 12s`。序列是确定性的（不再叠加抖动）—— 端到端实验需要
-/// 可复现的重试时刻，且 12s 上限已足够错开并发重试。
+/// 退避时长（毫秒）：优先采用端点给的 `Retry-After`，否则走 A6 的指数退避
+/// `500ms → 1s → 2s → 4s`（带可复现抖动，4s 封顶）。上限 12s 只用于夹住
+/// `Retry-After`，避免界面长时间无响应。
 fn retry_delay_ms(attempt: usize, retry_after_secs: Option<u64>) -> u64 {
     if let Some(secs) = retry_after_secs {
         return secs.saturating_mul(1000).min(RETRY_MAX_MS);
     }
-    let step = retry_delay_step_ms(attempt);
-    step.min(RETRY_MAX_MS)
-}
-
-/// 第 `attempt` 次重试（1-based）的确定性退避毫秒数。
-///
-/// 1s → 2s → 4s（指数），随后 6s → 8s → 10s → 12s（+2s 线性封顶）。供单测直接
-/// 钉住 CMD-084 要求的 7 次序列。
-fn retry_delay_step_ms(attempt: usize) -> u64 {
-    match attempt.max(1) {
-        1 => RETRY_BASE_MS,
-        2 => RETRY_BASE_MS * 2,
-        3 => RETRY_BASE_MS * 4,
-        4 => RETRY_BASE_MS * 6,
-        5 => RETRY_BASE_MS * 8,
-        6 => RETRY_BASE_MS * 10,
-        _ => RETRY_MAX_MS,
-    }
+    crate::http::backoff_delay_ms(attempt).min(RETRY_MAX_MS)
 }
 
 /// 上报一次「瞬时失败 → 退避重试」：前端据此显示状态文案（`system/api_retry`），
@@ -5907,6 +5890,15 @@ fn main() {
             "--unattended-allow 只在单发（--print）下生效：常驻模式有审批卡，参数已忽略",
         );
     }
+    // A5：宿主设置里的「完全自动」审批方式。手动 / 白名单仍走 control 审批通道，
+    // 由前端按各自规则决定放行还是弹卡。
+    if std::env::var("LUNAC_RUN_MODE")
+        .map(|value| value.trim().eq_ignore_ascii_case("auto"))
+        .unwrap_or(false)
+    {
+        set_approval_policy(ApprovalPolicy::UnattendedAllow);
+        log::warn("LUNAC_RUN_MODE=auto：审批按无人值守放行");
+    }
     // 落盘目录（<exe 根>\temp\tool-outputs）必须进可访问范围：单条工具输出超预算时
     // 全文落在那里，模型要自己 Read/Grep 取回 —— 工作区锁会拦工作区外的路径。
     let output_dir = tools::prepare_output_dir();
@@ -6904,6 +6896,13 @@ fn main() {
                         tools_ctx.memory_scope,
                     );
                 }
+            }
+            // AI 窗口关闭 / 代理配置变化：丢掉缓存的 HTTP client 与 DNS 结果。
+            // 正在跑的请求各自持有旧 client，不受影响；下一次请求重新解析。
+            StdinKind::NetworkRefresh => {
+                http::refresh_clients();
+                log::info("network_refresh：已丢弃缓存的 HTTP client / DNS 结果");
+                emit(json!({ "type": "system", "subtype": "network_refreshed" }));
             }
             StdinKind::Unknown(other) => elog!("[agent] 忽略输入类型: {other:?}"),
         }
@@ -13908,6 +13907,8 @@ fn finish_error(
             "出错收尾保留 {preserved} 个已完成工具轮（history 截到 {boundary}，base={base}）"
         ));
     }
+    // A6：同一份失败同时给出「人话」与原始细节，前端卡片默认只展示前者。
+    let report = http::classify_error(msg);
     let mut payload = json!({
         "type": "result",
         "subtype": "error_during_execution",
@@ -13915,6 +13916,10 @@ fn finish_error(
         "duration_ms": started.elapsed().as_millis() as u64,
         "num_turns": turns,
         "result": msg,
+        "error_category": report.category.as_str(),
+        "error_summary": report.summary,
+        "error_suggestion": report.suggestion,
+        "technical_details": report.technical,
         "session_id": session_id(),
         // 费用字段**故意不给**：这轮是失败收尾，本函数拿不到累计用量（`in/read/out` 。
         // `run_query` 的局部变量里）⇒ 。0 等于谎报「没花钱」。宿主按 `usage_delta`
@@ -16972,20 +16977,24 @@ mod tests {
 
     #[test]
     fn backoff_schedule_is_capped_and_honours_retry_after() {
-        // CMD-084 P1-4：7 次重试的确定性序列 1s, 2s, 4s, 6s, 8s, 10s, 12s。
-        let expected = [1_000u64, 2_000, 4_000, 6_000, 8_000, 10_000, 12_000];
-        for (index, want) in expected.iter().enumerate() {
+        // A6：500ms → 1s → 2s → 4s（带抖动），之后封顶 4s。
+        for (index, base) in [500u64, 1_000, 2_000, 4_000].iter().enumerate() {
             let got = retry_delay_ms(index + 1, None);
-            assert_eq!(got, *want, "第 {} 次退避", index + 1);
+            let slack = base / 8 + 1;
+            assert!(
+                got >= base - slack && got <= base + slack,
+                "第 {} 次退避应在 {base}ms 附近，实际 {got}",
+                index + 1
+            );
         }
-        assert_eq!(MAX_API_RETRIES, expected.len(), "重试次数与退避序列必须对齐");
+        assert_eq!(MAX_API_RETRIES, 7, "重试次数保持不变");
 
         // 端点给的 Retry-After 优先，且被上限夹住。
         assert_eq!(retry_delay_ms(1, Some(7)), 7_000);
         assert_eq!(retry_delay_ms(1, Some(9_999)), RETRY_MAX_MS);
 
-        // 很大的 attempt 不会溢出、也不会超过上限。
-        assert_eq!(retry_delay_ms(64, None), RETRY_MAX_MS);
+        // 很大的 attempt 不会溢出、也不会超过 4s 量级。
+        assert!(retry_delay_ms(64, None) <= 4_500);
     }
 
     // CMD-064：`archive_artifacts` / `PREVIEW_OPENED` 已删除 —— 原先的
@@ -17165,6 +17174,10 @@ mod tests {
         assert!(matches!(
             stdin_kind(&json!({"type":"pause"})),
             StdinKind::Pause
+        ));
+        assert!(matches!(
+            stdin_kind(&json!({"type":"network_refresh"})),
+            StdinKind::NetworkRefresh
         ));
         assert!(matches!(
             stdin_kind(&json!({"type":"foo"})),

@@ -653,6 +653,26 @@ pub fn thinking_effort_value(config: &AiConfig, prefs: &crate::chat_settings::Ch
     }
 }
 
+/// 用户设置 → agent 环境变量（人格 / 模型 / 思考力度 / 审批方式）。
+///
+/// 单独抽成纯函数，是为了让「设置面板保存后到底有没有进 agent」有可断言的证据：
+/// `base_spec` 把它逐条注入，单测不需要 `agent.exe` 也能钉住这四个键。
+pub fn settings_env(
+    root: &Path,
+    config: &AiConfig,
+    prefs: &crate::chat_settings::ChatPrefs,
+) -> Vec<(&'static str, String)> {
+    vec![
+        ("LUNAC_AGENT_MODEL", config.model.clone()),
+        ("LUNAC_THINKING_EFFORT", thinking_effort_value(config, prefs)),
+        (
+            "LUNAC_PERSONA_FILE",
+            crate::chat_settings::persona_path(root).display().to_string(),
+        ),
+        ("LUNAC_RUN_MODE", prefs.run_mode.clone()),
+    ]
+}
+
 /// 桌宠**当前模型目录**（CMD-035）：从 `<exe 根>\ModuleData\pet\lunac.pet.v1.json` 读
 /// `model`，取它的父目录。没有模型 / 文件缺失 / 坏 JSON ⇒ `None`（不设闸）。
 ///
@@ -699,31 +719,23 @@ fn base_spec(root: &Path) -> Result<LaunchSpec, String> {
     // 凭据 / 端点（v1 `configure_agent_env` 的三个必填项）。
     env.push(("LUNAC_AGENT_BASE_URL", config.endpoint()));
     env.push(("LUNAC_AGENT_TOKEN", config.key.clone()));
-    env.push(("LUNAC_AGENT_MODEL", config.model.clone()));
     // 思考开关（v1 `set_thinking_mode`）：core-agent **只认 `off`**，其余值都算开。
-    // 保留给老 core-agent 的兼容变量；新 core-agent 优先读下面更细的力度档。
+    // 保留给老 core-agent 的兼容变量；新 core-agent 优先读更细的力度档。
     env.push((
         "LUNAC_THINKING",
         if prefs.thinking { "on" } else { "off" }.to_string(),
     ));
-    // CMD-078：思考力度（off / low / medium / high）。模型级 `thinkingEffort`
-    // 优先，缺省从旧的全局开关推出来（关 ⇒ off，开 ⇒ medium）。
-    env.push((
-        "LUNAC_THINKING_EFFORT",
-        thinking_effort_value(&config, &prefs),
-    ));
+    // 模型 / 思考力度 / 人格 / 审批方式：统一由 `settings_env` 注入，保证面板上的
+    // 每项设置都有同一条进入 agent 的路径。
+    env.extend(settings_env(root, &config, &prefs));
     // 第二模型预审（§待办 3-28.14）：agent 启动时读一次；开关关 ⇒ 不产生任何请求。
     // 端点由 `LUNAC_SECOND_REVIEW_URL` / `LUNAC_LOCAL_MODEL_URL` 决定（agent 侧解析）。
     env.push((
         "LUNAC_SECOND_REVIEW",
         if prefs.second_review { "on" } else { "off" }.to_string(),
     ));
-    // 用户人格 / 自定义提示词：无条件给路径（文件不存在 = 只用内置人格）。
+    // 用户人格 / 自定义提示词由 `settings_env` 注入路径（文件不存在 = 只用内置人格）。
     // agent 启动时读一次，所以面板保存后要重启 agent 才生效（v1 同语义）。
-    env.push((
-        "LUNAC_PERSONA_FILE",
-        crate::chat_settings::persona_path(root).display().to_string(),
-    ));
     // 技能级记忆（§待办 3-28.10 ①）：开关 + 落点目录。关着时 agent 不读也不写技能命名空间
     // （`Remember` 照旧写本轮作用域那一份），行为与改造前逐字节一致。
     env.push((
@@ -859,21 +871,38 @@ fn mcp_server_args() -> Vec<String> {
 /// `--disallowedTools`，且**没有** `--mcp-server`（桥工具会读记忆、写成长笔记）、
 /// **没有** `--permission-prompt-tool`（无人给它回审批，卡住就是死等）。
 fn args_for_slot(spec: &LaunchSpec) -> Vec<String> {
-    args_for_policy(
+    args_for_policy_mode(
         spec.slot.as_str(),
         &spec.prefs.tool_blacklist,
         &spec.workdir.display().to_string(),
         &mcp_server_args(),
+        &spec.prefs.run_mode,
     )
 }
 
 /// 纯参数组装（不碰文件系统 / `current_exe`）：槽位策略的全部判据都在这里，
 /// 所以单测不需要 `agent.exe` 也能验「侧对话是不是真的只读」。
+#[cfg(test)]
 fn args_for_policy(
     slot: &str,
     blacklist: &[String],
     workdir: &str,
     mcp_args: &[String],
+) -> Vec<String> {
+    args_for_policy_mode(slot, blacklist, workdir, mcp_args, "allowlist")
+}
+
+/// 审批方式真正影响 agent 参数的那一层：
+///   · `auto`（完全自动）⇒ 不再挂审批通道，并显式 skip-permissions；
+///   · `manual` / `allowlist` ⇒ 保留 `--permission-prompt-tool stdio`，由前端决定
+///     逐次询问还是白名单自动放行。
+/// 侧对话永远只读，不受审批方式影响。
+fn args_for_policy_mode(
+    slot: &str,
+    blacklist: &[String],
+    workdir: &str,
+    mcp_args: &[String],
+    run_mode: &str,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "--print".into(),
@@ -893,8 +922,12 @@ fn args_for_policy(
         // 侧对话连用户黑名单都不叠：名单越长越容易把只读工具误裁；它已经有全裁名单。
         return args;
     }
-    args.push("--permission-prompt-tool".into());
-    args.push("stdio".into());
+    if run_mode == "auto" {
+        args.push("--dangerously-skip-permissions".into());
+    } else {
+        args.push("--permission-prompt-tool".into());
+        args.push("stdio".into());
+    }
     // CMD-078：删除遗留 `profile`（只读 / 项目 / 本机）覆盖文件边界的逻辑。
     // 文件边界统一由双盒沙箱 + 工作区锁 + 审批卡决定；这里只保留「允许改文件
     // 的审批模式」并显式把工作区加进可写目录，与原来的 `project` 档一致。
@@ -1508,6 +1541,55 @@ mod tests {
         assert_eq!(thinking_effort_value(&config, &prefs), "medium");
         prefs.thinking = false;
         assert_eq!(thinking_effort_value(&config, &prefs), "off");
+    }
+
+    /// A5：人格 / 模型 / 思考力度 / 审批方式都必须有同一条进入 agent 的路径。
+    #[test]
+    fn settings_env_carries_persona_model_effort_and_run_mode() {
+        let dir = temp_dir("settings-env");
+        let mut config = AiConfig::default();
+        config.model = "lunac-pro".to_string();
+        config.thinking_effort = "high".to_string();
+        let mut prefs = crate::chat_settings::ChatPrefs::default();
+        prefs.run_mode = "auto".to_string();
+        let env = settings_env(&dir, &config, &prefs);
+        assert_eq!(env_of(&env, "LUNAC_AGENT_MODEL"), Some("lunac-pro"));
+        assert_eq!(env_of(&env, "LUNAC_THINKING_EFFORT"), Some("high"));
+        assert_eq!(env_of(&env, "LUNAC_RUN_MODE"), Some("auto"));
+        assert_eq!(
+            env_of(&env, "LUNAC_PERSONA_FILE"),
+            Some(
+                crate::chat_settings::persona_path(&dir)
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A5：审批方式决定是否挂审批通道；侧对话始终只读。
+    #[test]
+    fn run_mode_controls_the_approval_channel() {
+        let mcp: Vec<String> = Vec::new();
+        let auto = args_for_policy_mode(SLOT_MAIN, &[], "W", &mcp, "auto");
+        assert!(auto.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(!auto.contains(&"--permission-prompt-tool".to_string()));
+        for mode in ["manual", "allowlist"] {
+            let args = args_for_policy_mode(SLOT_MAIN, &[], "W", &mcp, mode);
+            assert!(
+                args.contains(&"--permission-prompt-tool".to_string()),
+                "{mode} 仍要保留审批通道"
+            );
+            assert!(
+                !args.contains(&"--dangerously-skip-permissions".to_string()),
+                "{mode} 不该绕过审批"
+            );
+        }
+        let side = args_for_policy_mode(SLOT_SIDE, &[], "W", &mcp, "auto");
+        assert!(side
+            .windows(2)
+            .any(|pair| pair == ["--permission-mode", "plan"]));
     }
 
     #[test]

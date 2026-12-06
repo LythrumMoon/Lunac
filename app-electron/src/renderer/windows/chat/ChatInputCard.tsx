@@ -51,8 +51,16 @@ export interface ChatInputCardProps {
   onThinkingEffortChange?: (effort: ThinkingEffort) => void;
   runMode?: RunMode;
   onRunModeChange?: (mode: RunMode) => void;
+  /** Opens the universal workspace search from the input toolbar. */
+  onOpenSearch?: () => void;
   minLines?: number;
 }
+
+export const RUN_MODE_DESCRIPTIONS: Readonly<Record<RunMode, string>> = {
+  allowlist: "白名单内的工具自动放行，其余写入与命令仍逐次询问。",
+  manual: "每一次写入、命令与网络访问都会先询问你。",
+  auto: "完全自动执行，不再逐次询问；请只在可信工作区使用。",
+};
 
 export const THINKING_EFFORTS: ReadonlyArray<{ id: ThinkingEffort; label: string }> = [
   { id: "off", label: "关" },
@@ -62,9 +70,9 @@ export const THINKING_EFFORTS: ReadonlyArray<{ id: ThinkingEffort; label: string
 ];
 
 export const RUN_MODES: ReadonlyArray<{ id: RunMode; label: string }> = [
-  { id: "manual", label: "手动" },
   { id: "allowlist", label: "白名单" },
-  { id: "auto", label: "自动" },
+  { id: "manual", label: "逐次询问" },
+  { id: "auto", label: "完全自动" },
 ];
 
 export const SLASH_COMMANDS: readonly SlashCommand[] = [
@@ -138,20 +146,16 @@ export function ChatInputCard({
   onThinkingEffortChange,
   runMode = "allowlist",
   onRunModeChange,
+  onOpenSearch,
   minLines = 6,
 }: ChatInputCardProps) {
   const [personaOpen, setPersonaOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
+  const [runModeOpen, setRunModeOpen] = useState(false);
   const slashMatches = useMemo(() => matchSlashCommands(value), [value]);
   const persona = personas.find((item) => item.id === activePersonaId);
   const model = models.find((item) => item.id === activeModelId);
   const runModeLabel = RUN_MODES.find((item) => item.id === runMode)?.label ?? "白名单";
-
-  const cycleRunMode = () => {
-    const index = RUN_MODES.findIndex((item) => item.id === runMode);
-    const next = RUN_MODES[(index + 1) % RUN_MODES.length];
-    onRunModeChange?.(next.id);
-  };
 
   const send = () => {
     if (!value.trim()) {
@@ -443,6 +447,30 @@ export function ChatInputCard({
           ))}
         </div>
 
+        {onOpenSearch ? (
+          <button
+            type="button"
+            className="lunac-input-card__icon-button"
+            aria-label="全局搜索"
+            title="全局搜索 (Ctrl+P)"
+            onClick={onOpenSearch}
+          >
+            <svg
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              aria-hidden="true"
+            >
+              <circle cx="11" cy="11" r="6.5" />
+              <path d="M16 16l5 5" />
+            </svg>
+          </button>
+        ) : null}
+
         <span className="lunac-input-card__spacer" />
 
         <button
@@ -451,7 +479,8 @@ export function ChatInputCard({
           data-mode={runMode}
           aria-label={`运行方式 ${runModeLabel}`}
           title={`运行方式：${runModeLabel}`}
-          onClick={cycleRunMode}
+          aria-expanded={runModeOpen}
+          onClick={() => setRunModeOpen(true)}
         >
           <svg
             width="13"
@@ -480,6 +509,56 @@ export function ChatInputCard({
           </svg>
           <span>{runModeLabel}</span>
         </button>
+
+        {runModeOpen ? (
+          <div className="lunac-v2-modal-backdrop" onClick={() => setRunModeOpen(false)}>
+            <div
+              className="lunac-v2-modal"
+              role="menu"
+              aria-label="审批方式"
+              onClick={(event) => event.stopPropagation()}
+            >
+              <div className="lunac-v2-modal__title">审批方式</div>
+              <div className="lunac-v2-modal__list">
+                {RUN_MODES.map((mode) => (
+                  <button
+                    key={mode.id}
+                    type="button"
+                    role="menuitem"
+                    className="lunac-v2-modal__item lunac-v2-modal__item--stacked"
+                    data-active={mode.id === runMode ? "true" : "false"}
+                    aria-label={mode.label}
+                    onClick={() => {
+                      onRunModeChange?.(mode.id);
+                      setRunModeOpen(false);
+                    }}
+                  >
+                    <span className="lunac-v2-modal__radio" />
+                    <span className="lunac-v2-modal__name">{mode.label}</span>
+                    <span className="lunac-v2-modal__desc">
+                      {RUN_MODE_DESCRIPTIONS[mode.id]}
+                    </span>
+                    {mode.id === runMode ? (
+                      <span className="lunac-v2-modal__badge">当前</span>
+                    ) : null}
+                  </button>
+                ))}
+              </div>
+              <div className="lunac-v2-modal__hint">
+                审批方式会写入本机配置，并在下一轮对话重新加载后生效。
+              </div>
+              <div className="lunac-v2-modal__foot">
+                <button
+                  type="button"
+                  className="lunac-v2-modal__close"
+                  onClick={() => setRunModeOpen(false)}
+                >
+                  关闭
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
 
         {running ? (
           <button

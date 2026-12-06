@@ -58,6 +58,8 @@ describe("ChatInputCard", () => {
     expect(onEffort).toHaveBeenCalledWith("high");
 
     fireEvent.click(screen.getByRole("button", { name: "运行方式 白名单" }));
+    expect(screen.getByRole("menu", { name: "审批方式" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("menuitem", { name: "完全自动" }));
     expect(onRunMode).toHaveBeenCalledWith("auto");
   });
 

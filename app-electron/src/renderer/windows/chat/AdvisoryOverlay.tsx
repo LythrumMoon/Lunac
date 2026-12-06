@@ -198,6 +198,15 @@ export function AdvisoryQuestionnaireOverlay({
       {item.detail ? (
         <div className="lunac-advisory-questionnaire__detail">{item.detail}</div>
       ) : null}
+      {item.suggestion ? (
+        <div className="lunac-advisory-questionnaire__suggestion">{item.suggestion}</div>
+      ) : null}
+      {item.technicalDetails ? (
+        <details className="lunac-advisory-questionnaire__technical">
+          <summary>技术详情</summary>
+          <pre>{item.technicalDetails}</pre>
+        </details>
+      ) : null}
       <footer className="lunac-advisory-questionnaire__actions">
         {item.actionLabel && item.onAction ? (
           <button

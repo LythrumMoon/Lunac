@@ -23,8 +23,8 @@
 // 挂的是「思考形态降级」与每请求可变的总超时，与这里的固定用途不同类。但它同样调
 // `is_loopback_url` 判定代理（唯一真相源）。
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// 端点是否指向**本机回环**（`no_proxy` 的唯一判据）。
@@ -101,16 +101,30 @@ fn slot(kind: Kind, loopback: bool) -> usize {
 
 /// 8 个槽位。存 `Result` 而不是 `Client`：**失败也要记住**，否则每次调用都要重试一次
 /// TLS / 解析器初始化（那是几百毫秒级的，正好吃掉判定预算）。
-static SLOTS: [OnceLock<Result<reqwest::blocking::Client, String>>; 8] = [
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
+///
+/// 每个槽位带一个 epoch：`refresh_clients()` 只递增全局 epoch，下一次取用时发现
+/// 版本不一致就重建 —— DNS / 代理配置变化（或 AI 窗口关闭）不需要重启整个进程。
+static SLOTS: [Mutex<Option<(u64, Result<reqwest::blocking::Client, String>)>>; 8] = [
+    Mutex::new(None),
+    Mutex::new(None),
+    Mutex::new(None),
+    Mutex::new(None),
+    Mutex::new(None),
+    Mutex::new(None),
+    Mutex::new(None),
+    Mutex::new(None),
 ];
+
+/// 当前 client 缓存代次。`refresh_clients()` 递增它。
+static CLIENT_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// 丢弃所有缓存的 HTTP client（连同它们内部的 DNS / 连接池）。
+///
+/// 在 AI 窗口关闭、代理设置变化、或 agent 收到 `network_refresh` 时调用：下一次
+/// 请求会重新建 client、重新解析 DNS，用户不必重启整个 Lunac。
+pub fn refresh_clients() {
+    CLIENT_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
 
 /// 结构性配置（重定向策略等），每个槽位只建一次，故用一个闭包参数表达。
 type Configure = fn(reqwest::blocking::ClientBuilder) -> reqwest::blocking::ClientBuilder;
@@ -155,7 +169,18 @@ pub fn blocking_client_with(
 ) -> Result<reqwest::blocking::Client, String> {
     let loopback = is_loopback_url(url);
     if cfg.is_none() && timeout == default_timeout(kind) {
-        return SLOTS[slot(kind, loopback)].get_or_init(|| build(kind, loopback, timeout, None)).clone();
+        let epoch = CLIENT_EPOCH.load(Ordering::Acquire);
+        let mut guard = SLOTS[slot(kind, loopback)]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((cached_epoch, cached)) = guard.as_ref() {
+            if *cached_epoch == epoch {
+                return cached.clone();
+            }
+        }
+        let built = build(kind, loopback, timeout, None);
+        *guard = Some((epoch, built.clone()));
+        return built;
     }
     build(kind, loopback, timeout, cfg)
 }
@@ -335,6 +360,158 @@ impl LocalHttpConfig {
     }
 }
 
+// ── 错误分类 / 指数退避（A6）────────────────────────────────────
+
+/// 用户能理解的错误大类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorCategory {
+    /// 网络 / DNS / 代理 / TLS。
+    NetworkDns,
+    /// 模型鉴权、配额、限流。
+    ModelAuthQuota,
+    /// 工具执行、权限、路径。
+    ToolExecution,
+    /// 归不进上面三类。
+    Unknown,
+}
+
+impl ErrorCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ErrorCategory::NetworkDns => "network_dns",
+            ErrorCategory::ModelAuthQuota => "model_auth_quota",
+            ErrorCategory::ToolExecution => "tool_execution",
+            ErrorCategory::Unknown => "unknown",
+        }
+    }
+}
+
+/// 分类后的错误：先说人话，原始 stderr / 命令留在 `technical`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorReport {
+    pub category: ErrorCategory,
+    pub summary: &'static str,
+    pub suggestion: &'static str,
+    pub technical: String,
+}
+
+/// 按关键词分类（大小写不敏感，先命中先算）。顺序与前端 `errorClassification`
+/// 保持一致：网络类必须先于「工具」类，否则 “connection timed out” 会被路径规则吃掉。
+pub fn classify_error(raw: &str) -> ErrorReport {
+    let technical = raw.trim().to_string();
+    let haystack = technical.to_lowercase();
+    let hit = |needles: &[&str]| needles.iter().any(|needle| haystack.contains(needle));
+
+    let category = if hit(&[
+        "dns",
+        "name resolution",
+        "getaddrinfo",
+        "enotfound",
+        "eai_again",
+        "connection refused",
+        "connection reset",
+        "econnrefused",
+        "econnreset",
+        "etimedout",
+        "timed out",
+        "timeout",
+        "超时",
+        "network",
+        "网络",
+        "proxy",
+        "代理",
+        "certificate",
+        "tls",
+        "连不上",
+        "无法连接",
+    ]) {
+        ErrorCategory::NetworkDns
+    } else if hit(&[
+        "401",
+        "403",
+        "429",
+        "unauthorized",
+        "invalid api key",
+        "invalid_api_key",
+        "authentication",
+        "鉴权",
+        "api key",
+        "quota",
+        "rate limit",
+        "限流",
+        "额度",
+        "余额",
+        "overloaded",
+        "529",
+        "model not found",
+    ]) {
+        ErrorCategory::ModelAuthQuota
+    } else if hit(&[
+        "tool",
+        "工具",
+        "permission denied",
+        "eacces",
+        "access denied",
+        "权限",
+        "enoent",
+        "no such file",
+        "路径",
+        "文件不存在",
+        "command failed",
+        "exit code",
+        "stderr",
+    ]) {
+        ErrorCategory::ToolExecution
+    } else {
+        ErrorCategory::Unknown
+    };
+
+    let (summary, suggestion) = match category {
+        ErrorCategory::NetworkDns => (
+            "网络/DNS 连接异常",
+            "检查网络与代理设置后重试；改过代理配置可关闭并重开 AI 窗口刷新连接。",
+        ),
+        ErrorCategory::ModelAuthQuota => (
+            "模型鉴权/配额/限流",
+            "确认密钥与模型配置，稍后重试或切换到其它模型。",
+        ),
+        ErrorCategory::ToolExecution => (
+            "工具执行/权限/路径异常",
+            "展开技术详情查看命令与输出，确认路径和权限后重试。",
+        ),
+        ErrorCategory::Unknown => (
+            "请求未完成",
+            "稍后重试；持续失败请展开技术详情并反馈给维护者。",
+        ),
+    };
+    ErrorReport {
+        category,
+        summary,
+        suggestion,
+        technical,
+    }
+}
+
+/// 指数退避（A6）：500ms → 1s → 2s → 4s，随后封顶 4s，叠加 ±12.5% 抖动。
+///
+/// 抖动由 attempt 决定（同一进程内可复现），避免多个并发重试在同一毫秒撞车，
+/// 也让单测不必依赖随机数。
+pub fn backoff_delay_ms(attempt: usize) -> u64 {
+    const BASE_MS: u64 = 500;
+    const MAX_MS: u64 = 4_000;
+    let shift = attempt.saturating_sub(1).min(3) as u32;
+    let exponential = BASE_MS.saturating_mul(1u64 << shift).min(MAX_MS);
+    let span = (exponential / 8).max(1);
+    let seed = (attempt as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .rotate_left(17);
+    let offset = seed % span;
+    exponential
+        .saturating_sub(span / 2)
+        .saturating_add(offset)
+        .min(MAX_MS + MAX_MS / 8)
+}
+
 // ── 测试 ─────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -398,6 +575,58 @@ mod tests {
             Some(|b| b.redirect(reqwest::redirect::Policy::limited(3))),
         );
         assert!(c.is_ok());
+    }
+
+    /// A6：三类错误各自归类，原始文本原样保留给「技术详情」。
+    #[test]
+    fn errors_are_classified_into_friendly_categories() {
+        let network = classify_error("connect error: failed to lookup address (getaddrinfo ENOTFOUND api.test)");
+        assert_eq!(network.category, ErrorCategory::NetworkDns);
+        assert_eq!(network.summary, "网络/DNS 连接异常");
+        assert!(network.technical.contains("ENOTFOUND"));
+
+        let model = classify_error("HTTP 429 Too Many Requests: rate limit exceeded");
+        assert_eq!(model.category, ErrorCategory::ModelAuthQuota);
+
+        let auth = classify_error("401 Unauthorized: invalid api key");
+        assert_eq!(auth.category, ErrorCategory::ModelAuthQuota);
+
+        let tool = classify_error("Bash failed with exit code 1: permission denied (EACCES)");
+        assert_eq!(tool.category, ErrorCategory::ToolExecution);
+
+        let unknown = classify_error("something odd happened");
+        assert_eq!(unknown.category, ErrorCategory::Unknown);
+        assert_eq!(unknown.summary, "请求未完成");
+    }
+
+    /// A6：500ms 起步、指数增长、4s 封顶，抖动不改变量级。
+    #[test]
+    fn backoff_is_exponential_jittered_and_capped() {
+        let first = backoff_delay_ms(1);
+        assert!((430..=570).contains(&first), "第一次约 500ms，实际 {first}");
+        for attempt in 2..=4 {
+            let value = backoff_delay_ms(attempt);
+            let base = 500u64 << (attempt - 1);
+            assert!(
+                value >= base - base / 8 && value <= base + base / 8 + 1,
+                "attempt={attempt} 应在 {base}ms 附近，实际 {value}"
+            );
+        }
+        assert_eq!(backoff_delay_ms(99), backoff_delay_ms(99), "抖动必须可复现");
+        assert!(backoff_delay_ms(99) <= 4_500, "4s 封顶");
+        assert!(backoff_delay_ms(1) < backoff_delay_ms(2));
+        assert!(backoff_delay_ms(2) < backoff_delay_ms(3));
+    }
+
+    /// 刷新只换代次：后续请求仍能正常建 client（旧 client 由使用者自然释放）。
+    #[test]
+    fn refresh_clients_rebuilds_the_cache_without_panicking() {
+        let before = blocking_client(Kind::Fetch, "https://example.com/");
+        assert!(before.is_ok());
+        refresh_clients();
+        let after = blocking_client(Kind::Fetch, "https://example.com/");
+        assert!(after.is_ok());
+        refresh_clients();
     }
 
     /// 响应解包：缺 `choices` / `content` 时给可读错误，不 panic。

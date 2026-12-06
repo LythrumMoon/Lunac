@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AdvisoryStore } from "../src/renderer/stores/advisoryStore";
@@ -70,6 +70,31 @@ describe("ChatWindow assembly", () => {
     expect(screen.getByRole("textbox", { name: "消息" }).getAttribute("rows")).toBe("6");
     expect(screen.getByRole("button", { name: /待办/ })).toBeTruthy();
     expect(screen.getAllByText("AI 助手").length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("mounts the unified advisory center and opens the questionnaire from the pill", () => {
+    const store = new AdvisoryStore({ toastDurationMs: 60_000 });
+    renderWindow({ advisoryStore: store });
+    expect(screen.getByTestId("advisory-layer")).toBeTruthy();
+
+    act(() => {
+      store.push({
+        id: "net-1",
+        categoryKey: "network",
+        severity: "warning",
+        title: "网络波动",
+        detail: "连接超时",
+        suggestion: "检查代理后重试",
+        technicalDetails: "ETIMEDOUT 127.0.0.1:443",
+      });
+    });
+    expect(screen.getByTestId("advisory-toast")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("advisory-pill"));
+    expect(screen.getByTestId("advisory-questionnaire")).toBeTruthy();
+    expect(screen.getByText("技术详情")).toBeTruthy();
+    expect(screen.getByText("检查代理后重试")).toBeTruthy();
+    store.dispose();
   });
 
   it("keeps a 200ms preview split and toggles it from the header", () => {

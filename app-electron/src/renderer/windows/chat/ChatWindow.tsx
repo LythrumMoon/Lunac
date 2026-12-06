@@ -14,10 +14,13 @@ import { useState, type ReactNode } from "react";
 
 import {
   UniversalSearch,
-  UniversalSearchTrigger,
   type UniversalSearchItem,
 } from "../../components/UniversalSearch";
 import type { AdvisorySeverity, AdvisoryStore } from "../../stores/advisoryStore";
+import {
+  AdvisoryQuestionnaireOverlay,
+  AdvisoryToast,
+} from "./AdvisoryOverlay";
 import {
   activityForSession,
   sessionActivityLabel,
@@ -68,6 +71,7 @@ export interface ChatWindowProps {
   onOpenDiff?: (path: string, line?: number) => void;
   onCopy?: (turn: ChatTurn) => void;
   onFork?: (turn: ChatTurn) => void;
+  onRetryError?: () => void;
 
   /** Universal workspace search items; the trigger is hidden when omitted. */
   searchItems?: readonly UniversalSearchItem[];
@@ -134,6 +138,7 @@ export function ChatWindow({
   onOpenDiff,
   onCopy,
   onFork,
+  onRetryError,
   searchItems,
   onSearchSelect,
   searchOpen,
@@ -171,8 +176,12 @@ export function ChatWindow({
 }: ChatWindowProps) {
   const [internalOpen, setInternalOpen] = useState(defaultPreviewOpen);
   const [internalSearchOpen, setInternalSearchOpen] = useState(defaultSearchOpen);
+  const [sidebarHidden, setSidebarHidden] = useState(false);
+  const [advisoryPanelOpen, setAdvisoryPanelOpen] = useState(false);
+  const [advisorySeverity, setAdvisorySeverity] = useState<AdvisorySeverity | undefined>();
   const open = previewOpen ?? internalOpen;
   const searchIsOpen = searchOpen ?? internalSearchOpen;
+  const sidebarVisible = !sidebarHidden && !open;
   const empty = turns.length === 0 && value.trim().length === 0;
 
   const activeId = activeSessionId ?? sessionId;
@@ -218,33 +227,58 @@ export function ChatWindow({
 
   const headerLeading = (
     <div className="lunac-chat-window__leading">
+      <button
+        type="button"
+        className="lunac-chat-window__sidebar-toggle"
+        aria-label={sidebarVisible ? "隐藏会话栏" : "显示会话栏"}
+        aria-pressed={!sidebarVisible}
+        aria-disabled={open}
+        disabled={open}
+        data-disabled={open ? "true" : "false"}
+        title={open ? "预览打开时自动收起会话栏" : sidebarVisible ? "隐藏会话栏" : "显示会话栏"}
+        onClick={() => setSidebarHidden((hidden) => !hidden)}
+      >
+        <svg
+          width="15"
+          height="15"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.9"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <rect x="3" y="4" width="18" height="16" rx="2" />
+          <path d="M9 4v16" />
+          {sidebarVisible ? <path d="M15 9l-3 3l3 3" /> : <path d="M13 9l3 3l-3 3" />}
+        </svg>
+      </button>
       {advisoryStore ? (
         <AdvisoryHeaderPill
           store={advisoryStore}
-          onOpenPanel={onOpenAdvisoryPanel}
-          onOpenSeverity={onOpenAdvisorySeverity}
+          onOpenPanel={() => {
+            setAdvisoryPanelOpen(true);
+            onOpenAdvisoryPanel?.();
+          }}
+          onOpenSeverity={(severity) => {
+            setAdvisorySeverity(severity);
+            setAdvisoryPanelOpen(true);
+            onOpenAdvisorySeverity?.(severity);
+          }}
         />
-      ) : null}
-      {searchItems ? (
-        <UniversalSearchTrigger onPressed={() => setSearchOpen(true)} />
-      ) : null}
-      <button
-        type="button"
-        className="lunac-chat-window__preview-toggle"
-        aria-label="预览"
-        aria-pressed={open}
-        data-active={open ? "true" : "false"}
-        onClick={() => setOpen(!open)}
-      >
-        预览
-      </button>
+      ) : (
+        <span className="lunac-chat-window__ai-label">AI 助手</span>
+      )}
     </div>
   );
 
   return (
     <section className="lunac-chat-window" data-preview-open={open ? "true" : "false"}>
       <WindowHeader
-        title={title}
+        // The leading advisory pill already carries the `AI 助手` label; keep a
+        // custom title but do not print the default twice.
+        title={title === "AI 助手" ? "" : title}
         leading={headerLeading}
         pinned={pinned}
         onTogglePin={onTogglePin}
@@ -259,6 +293,7 @@ export function ChatWindow({
           activeSessionId={activeSessionId}
           runningSessionIds={runningSessionIds}
           activities={activities}
+          hidden={!sidebarVisible}
         />
 
         <div className="lunac-chat-window__workspace">
@@ -280,6 +315,7 @@ export function ChatWindow({
                   onOpenDiff={onOpenDiff}
                   onCopy={onCopy}
                   onFork={onFork}
+                  onRetryError={onRetryError}
                 />
                 {empty ? (
                   <div className="lunac-chat-window__welcome" data-testid="chat-welcome">
@@ -330,10 +366,78 @@ export function ChatWindow({
                       onSend={onSend}
                       onStop={onStop}
                       running={running}
+                      onOpenSearch={searchItems ? () => setSearchOpen(true) : undefined}
                     />
                   </>
                 )}
               </div>
+
+              <button
+                type="button"
+                className="lunac-chat-window__pull-tab"
+                data-testid="chat-preview-pull-tab"
+                data-open={open ? "true" : "false"}
+                aria-expanded={open}
+                aria-controls="lunac-chat-preview"
+                aria-label="预览"
+                onClick={() => setOpen(!open)}
+              >
+                <span className="lunac-chat-window__pull-tab-grip" aria-hidden="true">
+                  <svg width="10" height="10" viewBox="0 0 24 24">
+                    <path
+                      d="M9 5l7 7l-7 7"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                </span>
+                <span className="lunac-chat-window__pull-tab-label">预览</span>
+                {fileCount > 0 || commandStatus ? (
+                  <span
+                    className="lunac-chat-window__pull-tab-capsule"
+                    data-testid="pull-tab-capsule"
+                  >
+                    {fileCount > 0 ? (
+                      <span
+                        className="lunac-chat-window__pull-tab-chip"
+                        data-testid="pull-tab-files"
+                        title={`${fileCount} 个文件已修改`}
+                      >
+                        <svg
+                          width="9"
+                          height="9"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          aria-hidden="true"
+                        >
+                          <path d="M6 3h8l4 4v14H6z" />
+                          <path d="M14 3v4h4" />
+                        </svg>
+                        <span>{fileCount}</span>
+                      </span>
+                    ) : null}
+                    {commandStatus ? (
+                      <span
+                        className="lunac-chat-window__pull-tab-chip lunac-chat-window__pull-tab-chip--command"
+                        data-testid="pull-tab-command"
+                        title={commandStatus}
+                      >
+                        <span className="lunac-chat-window__pull-tab-dot" aria-hidden="true" />
+                        <span className="lunac-chat-window__pull-tab-command-text">
+                          {commandStatus}
+                        </span>
+                      </span>
+                    ) : null}
+                  </span>
+                ) : null}
+              </button>
             </main>
 
             <aside
@@ -351,56 +455,24 @@ export function ChatWindow({
               </div>
             </aside>
           </div>
-
-          <button
-            type="button"
-            className="lunac-chat-window__pull-tab"
-            data-testid="chat-preview-pull-tab"
-            data-open={open ? "true" : "false"}
-            aria-expanded={open}
-            aria-controls="lunac-chat-preview"
-            aria-label={open ? "收起预览工作区" : "展开预览工作区"}
-            onClick={() => setOpen(!open)}
-          >
-            <span className="lunac-chat-window__pull-tab-grip" aria-hidden="true">
-              <svg width="10" height="10" viewBox="0 0 24 24">
-                <path
-                  d="M9 5l7 7l-7 7"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              </svg>
-            </span>
-            <span className="lunac-chat-window__pull-tab-label">预览</span>
-            {fileCount > 0 ? (
-              <span
-                className="lunac-chat-window__pull-tab-files"
-                data-testid="pull-tab-files"
-                title={`${fileCount} 个文件已修改`}
-              >
-                {fileCount}
-              </span>
-            ) : null}
-            {commandStatus ? (
-              <span
-                className="lunac-chat-window__pull-tab-command"
-                data-testid="pull-tab-command"
-                title={commandStatus}
-              >
-                <span className="lunac-chat-window__pull-tab-dot" aria-hidden="true" />
-                <span className="lunac-chat-window__pull-tab-command-text">
-                  {commandStatus}
-                </span>
-              </span>
-            ) : null}
-          </button>
         </div>
 
         {sideChat}
       </div>
+
+      {advisoryStore ? (
+        <div className="lunac-chat-window__advisories" data-testid="advisory-layer">
+          <AdvisoryToast store={advisoryStore} />
+          {advisoryPanelOpen ? (
+            <AdvisoryQuestionnaireOverlay
+              key={advisorySeverity ?? "all"}
+              store={advisoryStore}
+              initialSeverity={advisorySeverity}
+              onClose={() => setAdvisoryPanelOpen(false)}
+            />
+          ) : null}
+        </div>
+      ) : null}
 
       {searchItems ? (
         <UniversalSearch

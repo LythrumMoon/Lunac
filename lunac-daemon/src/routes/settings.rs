@@ -240,6 +240,22 @@ pub fn ai_mcp_save(root: &Path, body: &[u8]) -> Response {
     }
 }
 
+/// Persist chat preferences (run mode, thinking switch, workspace guard…).
+/// The agent reads these at launch, so a saved value reaches the next turn.
+pub fn ai_chat_settings_save(root: &Path, body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    match chat_settings::save_patch(root, &value) {
+        Ok(_) => Response::ok(json!({
+            "ok": true,
+            "chat": json_or_empty(&chat_settings::snapshot_json(root)),
+        })),
+        Err(error) => Response::error("400 Bad Request", error),
+    }
+}
+
 pub fn ai_blacklist(root: &Path) -> Response {
     let snapshot = json_or_empty(&chat_settings::snapshot_json(root));
     Response::ok(json!({
