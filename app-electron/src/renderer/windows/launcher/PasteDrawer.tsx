@@ -106,19 +106,6 @@ export function PasteDrawer({
     >
       <header className="lunac-paste-drawer__head">
         <span className="lunac-paste-drawer__title">附件 {files.length}</span>
-        <span className="lunac-paste-drawer__spacer" />
-        <button
-          type="button"
-          className="lunac-paste-drawer__clear"
-          aria-label="清空全部附件"
-          title="清空全部附件"
-          onClick={() => {
-            setExpandedIndex(null);
-            onClear?.();
-          }}
-        >
-          ×
-        </button>
       </header>
       <div className="lunac-paste-drawer__list">
         {files.map((path, index) => {
@@ -178,16 +165,32 @@ export function PasteDrawer({
         })}
       </div>
       <footer className="lunac-paste-drawer__dock" data-testid="paste-drawer-dock">
-        <span>已附加 {files.length} 项</span>
         <button
           type="button"
           className="lunac-paste-drawer__dock-clear"
+          aria-label="清空全部附件"
+          title="清空全部附件"
           onClick={() => {
             setExpandedIndex(null);
             onClear?.();
           }}
         >
-          清空
+          <svg
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M4 7h16" />
+            <path d="M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+            <path d="M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12" />
+            <path d="M10 11v6M14 11v6" />
+          </svg>
         </button>
       </footer>
     </aside>

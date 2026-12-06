@@ -739,6 +739,7 @@ pub fn search(query: &str) -> Vec<CatalogItem> {
                     .keywords
                     .iter()
                     .any(|k| k.to_lowercase().contains(&needle))
+                || lunac_indexer::pinyin::fuzzy_match(item.title_zh, &needle)
         })
         .collect()
 }

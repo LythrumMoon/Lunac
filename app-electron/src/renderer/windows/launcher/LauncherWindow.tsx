@@ -151,11 +151,33 @@ export interface LauncherWindowProps {
   onDropFiles?: (files: string[]) => void;
   onOpenFile?: (path: string) => void;
   onReadClipboard?: () => Promise<{ text?: string; files?: string[]; images?: string[] } | null>;
+  onLoadIcon?: (path: string) => Promise<string | null>;
+  onRevealResult?: (result: LauncherResult) => void;
+  onSendToAi?: (result: LauncherResult) => void;
+  onRemoveRecent?: (result: LauncherResult) => void;
+  onDetailedSearchChange?: (active: boolean, scope: LauncherDetailScope) => void;
+  defaultDetailedSearch?: boolean;
+  defaultDetailScope?: LauncherDetailScope;
   settingsOpen?: boolean;
   defaultSettingsOpen?: boolean;
   onSettingsOpenChange?: (open: boolean) => void;
   settingsContent?: ReactNode;
   className?: string;
+}
+
+export type LauncherDetailScope = "all" | "files" | "apps" | "commands";
+
+const DETAIL_SCOPES: ReadonlyArray<{ id: LauncherDetailScope; label: string }> = [
+  { id: "all", label: "全部" },
+  { id: "files", label: "文件" },
+  { id: "apps", label: "应用" },
+  { id: "commands", label: "命令" },
+];
+
+interface ContextMenuState {
+  x: number;
+  y: number;
+  result: LauncherResult;
 }
 
 export function LauncherWindow({
@@ -172,6 +194,13 @@ export function LauncherWindow({
   onDropFiles,
   onOpenFile,
   onReadClipboard,
+  onLoadIcon,
+  onRevealResult,
+  onSendToAi,
+  onRemoveRecent,
+  onDetailedSearchChange,
+  defaultDetailedSearch = false,
+  defaultDetailScope = "all",
   settingsOpen: controlledSettings,
   defaultSettingsOpen = false,
   onSettingsOpenChange,
@@ -180,6 +209,10 @@ export function LauncherWindow({
 }: LauncherWindowProps) {
   const [internalQuery, setInternalQuery] = useState(defaultQuery);
   const [internalSettings, setInternalSettings] = useState(defaultSettingsOpen);
+  const [detailedSearch, setDetailedSearch] = useState(defaultDetailedSearch);
+  const [detailScope, setDetailScope] = useState<LauncherDetailScope>(defaultDetailScope);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [clipboardText, setClipboardText] = useState("");
   const [selected, setSelected] = useState(0);
   const [inputFocused, setInputFocused] = useState(true);
   const [launchPulse, setLaunchPulse] = useState(0);
@@ -189,6 +222,9 @@ export function LauncherWindow({
   const inputRef = useRef<HTMLInputElement>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const rootRef = useRef<HTMLElement | null>(null);
+  const attachedRef = useRef(attachedFiles);
+  const lastClipboardFingerprint = useRef("");
+  const dismissedClipboard = useRef<Set<string>>(new Set());
 
   const query = controlledQuery ?? internalQuery;
   const settingsOpen = controlledSettings ?? internalSettings;
@@ -220,7 +256,7 @@ export function LauncherWindow({
   }, [settingsOpen]);
 
   const hasDrawer = !settingsOpen && attachedFiles.length > 0;
-  const totalWidth = hasDrawer ? LAUNCHER_WIDTH + 248 : LAUNCHER_WIDTH;
+  const totalWidth = hasDrawer ? LAUNCHER_WIDTH + 240 : LAUNCHER_WIDTH;
 
   useEffect(() => {
     const resize = (
@@ -267,9 +303,112 @@ export function LauncherWindow({
 
   const setFiles = (next: string[]) => {
     const unique = uniqueFilePaths(next);
+    attachedRef.current = unique;
     setAttachedFiles(unique);
     onAttachedFilesChange?.(unique);
   };
+
+  const setDetailed = (active: boolean, scope: LauncherDetailScope = detailScope) => {
+    setDetailedSearch(active);
+    onDetailedSearchChange?.(active, scope);
+  };
+
+  const setScope = (scope: LauncherDetailScope) => {
+    setDetailScope(scope);
+    onDetailedSearchChange?.(detailedSearch, scope);
+  };
+
+  const dismissClipboard = () => {
+    if (lastClipboardFingerprint.current) {
+      dismissedClipboard.current.add(lastClipboardFingerprint.current);
+    }
+    setClipboardText("");
+  };
+
+  useEffect(() => {
+    if (!onReadClipboard || settingsOpen) {
+      return;
+    }
+    let cancelled = false;
+    const poll = async () => {
+      const native = await onReadClipboard();
+      if (cancelled || !native) {
+        return;
+      }
+      const files = uniqueFilePaths([...(native.files ?? []), ...(native.images ?? [])]);
+      const text = (native.text ?? "").trim();
+      const fingerprint = JSON.stringify({ files, text });
+      if (fingerprint === lastClipboardFingerprint.current) {
+        return;
+      }
+      lastClipboardFingerprint.current = fingerprint;
+      if (dismissedClipboard.current.has(fingerprint)) {
+        return;
+      }
+      if (files.length > 0) {
+        setFiles([...attachedRef.current, ...files]);
+        return;
+      }
+      if (text) {
+        setClipboardText(text);
+      }
+    };
+    void poll();
+    const onFocus = () => {
+      void poll();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void poll();
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+    const offVisibility = (
+      window.lunac as
+        | {
+            onWindowVisibility?: (
+              callback: (payload: { kind: string; visible: boolean }) => void,
+            ) => () => void;
+          }
+        | undefined
+    )?.onWindowVisibility?.((payload) => {
+      if (payload.kind === "launcher" && payload.visible) {
+        void poll();
+      }
+    });
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+      offVisibility?.();
+    };
+  }, [onReadClipboard, settingsOpen]);
+
+  useEffect(() => {
+    if (!contextMenu) {
+      return;
+    }
+    const onPointerDown = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (!target?.closest(".lunac-context-menu")) {
+        setContextMenu(null);
+      }
+    };
+    const onMenuKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setContextMenu(null);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onMenuKey, true);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onMenuKey, true);
+    };
+  }, [contextMenu]);
 
   const activate = () => {
     const result = visibleResults[selected];
@@ -313,6 +452,10 @@ export function LauncherWindow({
         event.preventDefault();
         if (settingsOpen) {
           setSettings(false);
+        } else if (detailedSearch) {
+          setDetailed(false);
+        } else if (query.trim().length > 0) {
+          setQuery("");
         } else {
           onClose?.();
         }
@@ -335,14 +478,16 @@ export function LauncherWindow({
         setFiles([...attachedFiles, ...domPaths]);
         return;
       }
-      // Electron 33 strips File.path; ask native Win32 clipboard via daemon first, falling back to DOM names.
+      // Electron 33 strips File.path: ask the native Win32 clipboard via the
+      // daemon. Only real on-disk paths are attached; a bare "image.png" must
+      // never reach the drawer because its preview would fail with 文件不存在.
       if (onReadClipboard) {
         void onReadClipboard().then((native) => {
           const nativeFiles = [...(native?.files ?? []), ...(native?.images ?? [])];
-          setFiles([...attachedFiles, ...(nativeFiles.length > 0 ? nativeFiles : domPaths)]);
+          if (nativeFiles.length > 0) {
+            setFiles([...attachedFiles, ...nativeFiles]);
+          }
         });
-      } else {
-        setFiles([...attachedFiles, ...domPaths]);
       }
       return;
     }
@@ -375,6 +520,14 @@ export function LauncherWindow({
     }
   };
 
+  const copyPath = async (text: string) => {
+    try {
+      await navigator.clipboard?.writeText(text);
+    } catch {
+      // Clipboard permission can be denied; the menu still closes.
+    }
+  };
+
   return (
     <div
       ref={stageRef}
@@ -382,13 +535,23 @@ export function LauncherWindow({
       style={{ width: totalWidth }}
       data-settings={settingsOpen ? "true" : "false"}
       data-drawer={hasDrawer ? "true" : "false"}
+      data-detailed={detailedSearch ? "true" : "false"}
     >
-      <div className="lunac-launcher-row">
+      <div className="lunac-launcher-row" data-drawer={hasDrawer ? "true" : "false"}>
         <PasteDrawer
           files={attachedFiles}
           settingsOpen={settingsOpen}
-          onRemove={(index) => setFiles(attachedFiles.filter((_, position) => position !== index))}
-          onClear={() => setFiles([])}
+          onRemove={(index) => {
+            const next = attachedFiles.filter((_, position) => position !== index);
+            if (next.length === 0) {
+              dismissClipboard();
+            }
+            setFiles(next);
+          }}
+          onClear={() => {
+            dismissClipboard();
+            setFiles([]);
+          }}
           onOpenFile={onOpenFile}
         />
         <div className="lunac-launcher-main" style={{ width: LAUNCHER_WIDTH }}>
@@ -407,6 +570,7 @@ export function LauncherWindow({
             onDragOver={(event) => event.preventDefault()}
             onDrop={handleDrop}
             data-settings={settingsOpen ? "true" : "false"}
+            data-detailed={detailedSearch ? "true" : "false"}
           >
             {!settingsOpen ? (
               <div className="lunac-launcher__searchbar" style={{ height: SEARCH_BAR_HEIGHT }}>
@@ -436,6 +600,7 @@ export function LauncherWindow({
                   onChange={(event) => setQuery(event.target.value)}
                   onKeyDown={onKeyDown}
                   onPaste={handlePaste}
+                  onDoubleClick={() => setDetailed(!detailedSearch)}
                 />
                 <button
                   type="button"
@@ -452,6 +617,64 @@ export function LauncherWindow({
                     height={30}
                     draggable={false}
                   />
+                </button>
+              </div>
+            ) : null}
+
+            {detailedSearch && !settingsOpen ? (
+              <div className="lunac-launcher__detailbar" data-testid="launcher-detail-bar">
+                <span className="lunac-launcher__detail-badge">详细搜索</span>
+                <div
+                  className="lunac-launcher__detail-scopes"
+                  role="group"
+                  aria-label="详细搜索范围"
+                >
+                  {DETAIL_SCOPES.map((scope) => (
+                    <button
+                      key={scope.id}
+                      type="button"
+                      className="lunac-launcher__detail-scope"
+                      aria-pressed={detailScope === scope.id}
+                      data-active={detailScope === scope.id ? "true" : "false"}
+                      onClick={() => setScope(scope.id)}
+                    >
+                      {scope.label}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  className="lunac-launcher__detail-exit"
+                  aria-label="退出详细搜索"
+                  onClick={() => setDetailed(false)}
+                >
+                  Esc
+                </button>
+              </div>
+            ) : null}
+
+            {clipboardText && !settingsOpen ? (
+              <div className="lunac-launcher__clipboard" data-testid="launcher-clipboard-text">
+                <span className="lunac-launcher__clipboard-label">剪贴板</span>
+                <span className="lunac-launcher__clipboard-text" title={clipboardText}>
+                  {clipboardText}
+                </span>
+                <button
+                  type="button"
+                  className="lunac-launcher__clipboard-action"
+                  onClick={() => {
+                    setQuery(query ? `${query} ${clipboardText}` : clipboardText);
+                    setClipboardText("");
+                  }}
+                >
+                  粘贴
+                </button>
+                <button
+                  type="button"
+                  className="lunac-launcher__clipboard-action"
+                  onClick={dismissClipboard}
+                >
+                  忽略
                 </button>
               </div>
             ) : null}
@@ -475,11 +698,79 @@ export function LauncherWindow({
                   setLaunchPulse((count) => count + 1);
                   onActivateResult?.(item);
                 }}
+                onContextMenu={(result, position) =>
+                  setContextMenu({ ...position, result })
+                }
+                onLoadIcon={onLoadIcon}
               />
             )}
           </section>
         </div>
       </div>
+      {contextMenu ? (
+        <div
+          className="lunac-context-menu"
+          role="menu"
+          aria-label="结果操作"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className="lunac-context-menu__item"
+            onClick={() => {
+              onActivateResult?.(contextMenu.result);
+              setContextMenu(null);
+            }}
+          >
+            打开
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="lunac-context-menu__item"
+            onClick={() => {
+              onRevealResult?.(contextMenu.result);
+              setContextMenu(null);
+            }}
+          >
+            打开所在目录
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="lunac-context-menu__item"
+            onClick={() => {
+              void copyPath(contextMenu.result.path ?? contextMenu.result.title);
+              setContextMenu(null);
+            }}
+          >
+            复制路径
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="lunac-context-menu__item"
+            onClick={() => {
+              onSendToAi?.(contextMenu.result);
+              setContextMenu(null);
+            }}
+          >
+            发送到 AI 助手
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="lunac-context-menu__item"
+            onClick={() => {
+              onRemoveRecent?.(contextMenu.result);
+              setContextMenu(null);
+            }}
+          >
+            从最近记录移除
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }

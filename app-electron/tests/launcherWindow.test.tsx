@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { LauncherWindow } from "../src/renderer/windows/launcher/LauncherWindow";
@@ -49,6 +49,44 @@ describe("LauncherWindow keyboard navigation", () => {
     render(<LauncherWindow results={results} onClose={onClose} />);
     fireEvent.keyDown(screen.getByRole("textbox", { name: "搜索" }), { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("Esc clears a non-empty query before closing the window", () => {
+    const onClose = vi.fn();
+    render(<LauncherWindow results={results} onClose={onClose} />);
+    const input = screen.getByRole("textbox", { name: "搜索" });
+    fireEvent.change(input, { target: { value: "notes" } });
+    expect((input as HTMLInputElement).value).toBe("notes");
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect((input as HTMLInputElement).value).toBe("");
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("toggles detailed search on double-click and exits with Escape", () => {
+    render(<LauncherWindow results={results} />);
+    const input = screen.getByRole("textbox", { name: "搜索" });
+    fireEvent.doubleClick(input);
+    expect(screen.getByTestId("launcher-detail-bar")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "退出详细搜索" })).toBeTruthy();
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.queryByTestId("launcher-detail-bar")).toBeNull();
+    fireEvent.doubleClick(input);
+    expect(screen.getByTestId("launcher-detail-bar")).toBeTruthy();
+    fireEvent.doubleClick(input);
+    expect(screen.queryByTestId("launcher-detail-bar")).toBeNull();
+  });
+
+  it("opens the result context menu and closes it on Escape", () => {
+    render(<LauncherWindow results={results} />);
+    fireEvent.contextMenu(screen.getAllByRole("option")[0]);
+    expect(screen.getByRole("menu")).toBeTruthy();
+    expect(screen.getByText("打开所在目录")).toBeTruthy();
+    expect(screen.getByText("发送到 AI 助手")).toBeTruthy();
+    expect(screen.getByText("从最近记录移除")).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull();
   });
 
   it("orders by MRU and filters as the user types", () => {
@@ -142,5 +180,46 @@ describe("LauncherWindow settings + attachments", () => {
     });
     expect(onDropFiles).toHaveBeenCalledWith(["D:/dropped.txt"]);
     expect(screen.getByText("dropped.txt")).toBeTruthy();
+  });
+
+  it("hides the file-system subtitle on app rows", () => {
+    render(
+      <LauncherWindow
+        results={[
+          { id: "app:code", kind: "app", title: "Code", subtitle: "C:/apps/Code.exe" },
+          { id: "file:notes", kind: "file", title: "notes.md", subtitle: "C:/docs/notes.md" },
+        ]}
+      />,
+    );
+    expect(screen.queryByText("C:/apps/Code.exe")).toBeNull();
+    expect(screen.getByText("C:/docs/notes.md")).toBeTruthy();
+  });
+
+  it("auto-attaches real clipboard file paths once per fingerprint", async () => {
+    const read = vi.fn().mockResolvedValue({ files: ["D:/clip/a.txt"] });
+    render(<LauncherWindow results={results} onReadClipboard={read} />);
+    expect(await screen.findByText("a.txt")).toBeTruthy();
+    window.dispatchEvent(new Event("focus"));
+    await waitFor(() => expect(read.mock.calls.length).toBeGreaterThanOrEqual(2));
+    expect(screen.getAllByText("a.txt")).toHaveLength(1);
+  });
+
+  it("offers plain clipboard text for quick paste and dismissal", async () => {
+    const read = vi.fn().mockResolvedValue({ text: "hello clipboard" });
+    render(<LauncherWindow results={results} onReadClipboard={read} />);
+    const strip = await screen.findByTestId("launcher-clipboard-text");
+    expect(strip.textContent).toContain("hello clipboard");
+    fireEvent.click(screen.getByText("粘贴"));
+    expect((screen.getByRole("textbox", { name: "搜索" }) as HTMLInputElement).value).toBe(
+      "hello clipboard",
+    );
+    expect(screen.queryByTestId("launcher-clipboard-text")).toBeNull();
+  });
+
+  it("keeps a single clear-all control in the drawer dock", () => {
+    render(<PasteDrawer files={["D:/a.txt", "D:/b.txt"]} />);
+    expect(screen.getAllByRole("button", { name: "清空全部附件" })).toHaveLength(1);
+    expect(screen.queryByText("已附加 2 项")).toBeNull();
+    expect(screen.queryByText("清空")).toBeNull();
   });
 });

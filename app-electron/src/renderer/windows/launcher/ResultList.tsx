@@ -3,6 +3,10 @@
  * kind badges. No emoji; icons are short monochrome kind letters.
  */
 
+import { useEffect, useState } from "react";
+
+import { pinyinFuzzyMatch } from "./pinyin";
+
 export type LauncherResultKind =
   | "app"
   | "file"
@@ -72,11 +76,114 @@ export function filterLauncherResults(
     return ordered;
   }
   return ordered.filter((result) => {
-    const haystack = [result.title, result.subtitle ?? "", result.path ?? "", ...(result.keywords ?? [])]
-      .join(" ")
-      .toLowerCase();
-    return haystack.includes(needle);
+    const fields = [
+      result.title,
+      result.subtitle ?? "",
+      result.path ?? "",
+      ...(result.keywords ?? []),
+    ];
+    const haystack = fields.join(" ").toLowerCase();
+    if (haystack.includes(needle)) {
+      return true;
+    }
+    // Pinyin: full pinyin, initials and fuzzy syllable subsequence. The Rust
+    // daemon uses the same rules, so a query that matches there also matches
+    // the rows it returned.
+    return fields.some((field) => pinyinFuzzyMatch(field, needle));
   });
+}
+
+function baseName(path: string): string {
+  const parts = path.replace(/\\/g, "/").split("/").filter(Boolean);
+  return parts[parts.length - 1] ?? path;
+}
+
+export const FIXED_AI_RESULT: LauncherResult = {
+  id: "plugin:chat",
+  kind: "plugin",
+  title: "AI 助手",
+  subtitle: "多会话代码智能体、预览工作区与 AI 设置",
+  keywords: ["ai", "chat", "agent", "zs", "助手"],
+  score: 120,
+};
+
+export const FIXED_WEB_RESULT: LauncherResult = {
+  id: "fixed:web-search",
+  kind: "web",
+  title: "网页搜索",
+  subtitle: "输入关键词后回车直达默认搜索引擎",
+  path: "https://www.google.com",
+  score: 1,
+};
+
+/**
+ * Empty-query layout: top 4 are strictly the most recently opened items
+ * (apps/files/commands the user actually opened), then the fixed AI and web
+ * rows. Untouched system settings never enter the top 4; if recency has fewer
+ * than 4 entries we fall back to indexed apps only.
+ */
+export function buildEmptyQueryResults(
+  recentIds: readonly string[],
+  knownResults: readonly LauncherResult[],
+  builtins: readonly LauncherResult[] = [],
+): LauncherResult[] {
+  const known = new Map<string, LauncherResult>();
+  for (const item of [...builtins, ...knownResults]) {
+    known.set(item.id, item);
+    if (item.path) {
+      known.set(`app:${item.path}`, item);
+      known.set(`file:${item.path}`, item);
+    }
+  }
+  const aiBase = builtins.find((item) => item.id === "plugin:chat") ?? FIXED_AI_RESULT;
+  const ai = { ...aiBase, score: -1 };
+  const web = { ...FIXED_WEB_RESULT, score: -2 };
+
+  const resolved: LauncherResult[] = [];
+  const seen = new Set<string>();
+  for (const id of recentIds) {
+    let item = known.get(id);
+    if (!item && (id.startsWith("app:") || id.startsWith("file:"))) {
+      const path = id.slice(id.indexOf(":") + 1);
+      item = {
+        id,
+        kind: id.startsWith("app:") ? "app" : "file",
+        title: baseName(path),
+        path,
+      };
+    } else if (!item && id.startsWith("plugin:")) {
+      item = builtins.find((entry) => entry.id === id);
+    } else if (!item && (id.startsWith("setting:") || id.startsWith("action:"))) {
+      const target = id.slice(id.indexOf(":") + 1);
+      item = knownResults.find(
+        (entry) => entry.path === target || entry.id === target || entry.id.endsWith(`:${target}`),
+      );
+    }
+    // AI and web are always pinned at the bottom; do not duplicate them on top.
+    if (!item || seen.has(item.id) || item.id === "plugin:chat" || item.id === "fixed:web-search") {
+      continue;
+    }
+    resolved.push(item);
+    seen.add(item.id);
+    if (resolved.length >= 4) {
+      break;
+    }
+  }
+
+  if (resolved.length < 4) {
+    for (const app of knownResults) {
+      if (app.kind !== "app" || seen.has(app.id)) {
+        continue;
+      }
+      resolved.push(app);
+      seen.add(app.id);
+      if (resolved.length >= 4) {
+        break;
+      }
+    }
+  }
+
+  return [...resolved.slice(0, 4), ai, web];
 }
 
 export function moveSelection(index: number, delta: number, count: number): number {
@@ -100,14 +207,53 @@ export interface ResultListProps {
   selectedIndex: number;
   onSelect: (index: number) => void;
   onActivate?: (result: LauncherResult) => void;
+  onContextMenu?: (result: LauncherResult, position: { x: number; y: number }) => void;
+  onLoadIcon?: (path: string) => Promise<string | null>;
   emptyText?: string;
 }
 
-function renderResultIcon(result: LauncherResult) {
-  if (result.icon && result.icon.trim().length > 0) {
-    const src = result.icon.startsWith("data:")
-      ? result.icon
-      : `data:image/png;base64,${result.icon}`;
+interface ResultIconProps {
+  result: LauncherResult;
+  onLoadIcon?: (path: string) => Promise<string | null>;
+}
+
+function ResultIcon({ result, onLoadIcon }: ResultIconProps) {
+  const [icon, setIcon] = useState<string | undefined>(result.icon);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setIcon(result.icon);
+    setFailed(false);
+  }, [result.icon, result.path]);
+
+  useEffect(() => {
+    if (icon || failed || result.kind !== "app" || !result.path || !onLoadIcon) {
+      return;
+    }
+    let cancelled = false;
+    onLoadIcon(result.path)
+      .then((value) => {
+        if (cancelled) {
+          return;
+        }
+        if (value) {
+          setIcon(value);
+        } else {
+          setFailed(true);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setFailed(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [icon, failed, result.kind, result.path, onLoadIcon]);
+
+  if (icon && icon.trim().length > 0) {
+    const src = icon.startsWith("data:") ? icon : `data:image/png;base64,${icon}`;
     return (
       <img
         className="lunac-launcher__app-icon"
@@ -116,6 +262,10 @@ function renderResultIcon(result: LauncherResult) {
         width={22}
         height={22}
         draggable={false}
+        onError={() => {
+          setIcon(undefined);
+          setFailed(true);
+        }}
       />
     );
   }
@@ -240,6 +390,8 @@ export function ResultList({
   selectedIndex,
   onSelect,
   onActivate,
+  onContextMenu,
+  onLoadIcon,
   emptyText = "没有匹配结果",
 }: ResultListProps) {
   if (results.length === 0) {
@@ -249,7 +401,7 @@ export function ResultList({
     <div className="lunac-launcher__results" role="listbox" aria-label="搜索结果">
       {results.map((result, index) => (
         <div
-          key={result.id}
+          key={`${result.id}:${index}`}
           role="option"
           aria-selected={index === selectedIndex}
           className="lunac-launcher__row"
@@ -261,13 +413,21 @@ export function ResultList({
             onSelect(index);
             onActivate?.(result);
           }}
+          onContextMenu={(event) => {
+            if (!onContextMenu) {
+              return;
+            }
+            event.preventDefault();
+            onSelect(index);
+            onContextMenu(result, { x: event.clientX, y: event.clientY });
+          }}
         >
           <span className="lunac-launcher__badge" data-kind={result.kind} aria-hidden="true">
-            {renderResultIcon(result)}
+            <ResultIcon result={result} onLoadIcon={onLoadIcon} />
           </span>
           <span className="lunac-launcher__text">
             <span className="lunac-launcher__title">{result.title}</span>
-            {result.subtitle ? (
+            {result.kind !== "app" && result.subtitle ? (
               <span className="lunac-launcher__subtitle">{result.subtitle}</span>
             ) : null}
           </span>

@@ -132,10 +132,18 @@ pub fn dispatch(root: &Path, method: &str, target: &str, body: &[u8]) -> Respons
         return market::dispatch(root, method, rest, target, body);
     }
     let query = query_param(target, "q").unwrap_or_default();
+    let kind = query_param(target, "kind").unwrap_or_default();
+    let limit = query_param(target, "limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(40);
+    let icon_path = query_param(target, "path").unwrap_or_default();
     match (method, path) {
         ("GET", "/api/core/search") => core::search(root, &query),
         ("GET", "/api/core/recency") => core::recency(root),
-        ("GET", "/api/core/clipboard") => core::clipboard(),
+        ("POST", "/api/core/recency/remove") => core::recency_remove(body),
+        ("GET", "/api/core/clipboard") => core::clipboard(root),
+        ("GET", "/api/core/icon") => core::icon(&icon_path),
+        ("GET", "/api/core/files") => core::files(&query, &kind, limit),
         ("GET", "/api/core/system-catalog") => core::system_catalog(&query),
         ("GET", "/api/core/workspace") => core::workspace(root),
         ("POST", "/api/core/launch") => core::launch(body),

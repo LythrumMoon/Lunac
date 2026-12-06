@@ -1,16 +1,24 @@
 //! Core launcher endpoints: search, launch, recency, clipboard, system catalog
 //! and workspace selection.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
 use super::{body_json, Response};
-use lunac_core::{chat_settings, clipboard, paths, settings, system_catalog};
-use lunac_indexer::app_indexer;
+use lunac_core::{chat_settings, clipboard, paths, recency, settings, system_catalog};
+use lunac_indexer::{app_indexer, file_indexer};
 
 pub fn search(_root: &Path, query: &str) -> Response {
-    let apps: Vec<Value> = app_indexer::search_apps(query, 12)
+    let trimmed = query.trim();
+    let entries = if trimmed.is_empty() {
+        app_indexer::apps().into_iter().take(12).collect::<Vec<_>>()
+    } else {
+        app_indexer::search_apps(query, 12)
+    };
+    let apps: Vec<Value> = entries
         .into_iter()
         .map(|app| {
             json!({
@@ -58,13 +66,68 @@ pub fn recency(root: &Path) -> Response {
     Response::ok(json!({ "ok": true, "entries": entries }))
 }
 
-pub fn clipboard() -> Response {
+pub fn clipboard(root: &Path) -> Response {
     Response::ok(json!({
         "ok": true,
         "text": clipboard::text(),
         "files": clipboard::file_paths(),
-        "images": clipboard::image_files(),
+        "images": clipboard::staged_image_files(root),
     }))
+}
+
+static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+
+/// Shell icon for one path, returned as a PNG data URL. Extracting an icon hits
+/// GDI and is serialized inside the indexer, so successful and failed lookups
+/// are cached for the process lifetime.
+pub fn icon(path: &str) -> Response {
+    let key = path.trim();
+    if key.is_empty() {
+        return Response::error("400 Bad Request", "path is required");
+    }
+    let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(value) = cache.lock().ok().and_then(|map| map.get(key).cloned()) {
+        return Response::ok(json!({ "ok": value.is_some(), "icon": value }));
+    }
+    let extracted = lunac_indexer::icon::extract_icon_base64(key);
+    if let Ok(mut map) = cache.lock() {
+        map.insert(key.to_string(), extracted.clone());
+    }
+    Response::ok(json!({ "ok": extracted.is_some(), "icon": extracted }))
+}
+
+/// Detailed-search file hits (name search over the file index).
+pub fn files(query: &str, kind: &str, limit: usize) -> Response {
+    let kind_filter = if kind.trim().is_empty() { None } else { Some(kind.trim()) };
+    let items: Vec<Value> = file_indexer::search(query.trim(), kind_filter, limit.clamp(1, 200))
+        .into_iter()
+        .map(|hit| {
+            json!({
+                "id": format!("file:{}", hit.path),
+                "title": hit.name,
+                "subtitle": hit.path,
+                "path": hit.path,
+                "kind": "file",
+                "fileKind": hit.kind,
+            })
+        })
+        .collect();
+    Response::ok(json!({ "ok": true, "items": items }))
+}
+
+pub fn recency_remove(body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let Some(id) = value.get("id").and_then(Value::as_str).map(str::trim) else {
+        return Response::error("400 Bad Request", "id is required");
+    };
+    if id.is_empty() {
+        return Response::error("400 Bad Request", "id is empty");
+    }
+    recency::remove(id);
+    Response::ok(json!({ "ok": true, "id": id }))
 }
 
 pub fn system_catalog(query: &str) -> Response {
@@ -98,8 +161,20 @@ pub fn launch(body: &[u8]) -> Response {
     if path.is_empty() {
         return Response::error("400 Bad Request", "path is empty");
     }
+    let recent_id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
     match app_indexer::launch_app(path) {
-        Ok(()) => Response::ok(json!({ "ok": true, "path": path })),
+        Ok(()) => {
+            // Keep the launcher's recency table in sync with what the user
+            // actually opened (the Flutter path used to own this via FFI).
+            let key = recent_id.unwrap_or_else(|| format!("app:{path}"));
+            recency::record(&key);
+            Response::ok(json!({ "ok": true, "path": path, "id": key }))
+        }
         Err(error) => Response::error("500 Internal Server Error", error),
     }
 }

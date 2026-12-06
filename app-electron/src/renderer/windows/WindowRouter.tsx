@@ -20,8 +20,11 @@ import {
   mergeChatActions,
   type ChatTurn,
 } from "./chat/ChatStream";
-import { LauncherWindow } from "./launcher/LauncherWindow";
-import type { LauncherResult } from "./launcher/ResultList";
+import { LauncherWindow, type LauncherDetailScope } from "./launcher/LauncherWindow";
+import {
+  buildEmptyQueryResults,
+  type LauncherResult,
+} from "./launcher/ResultList";
 import { PetConsole } from "./pet/PetConsole";
 import { MarketWindow } from "./plugins/MarketWindow";
 import { MusicWindow } from "./plugins/MusicWindow";
@@ -40,7 +43,7 @@ const BUILTIN_PLUGINS: ReadonlyArray<LauncherResult & { windowTarget: string }> 
     kind: "plugin",
     title: "AI 助手",
     subtitle: "多会话代码智能体、预览工作区与 AI 设置",
-    keywords: ["ai", "chat", "agent", "preview", "diff", "terminal", "助手", "对话", "预览", "终端"],
+    keywords: ["ai", "chat", "agent", "preview", "diff", "terminal", "助手", "对话", "预览", "终端", "zs"],
     score: 120,
     windowTarget: "chat",
   },
@@ -49,7 +52,7 @@ const BUILTIN_PLUGINS: ReadonlyArray<LauncherResult & { windowTarget: string }> 
     kind: "plugin",
     title: "桌面宠物",
     subtitle: "Live2D 桌宠控制台与人格同步",
-    keywords: ["pet", "live2d", "桌宠", "宠物"],
+    keywords: ["pet", "live2d", "桌宠", "宠物", "dp", "zhuochong", "zmcw"],
     score: 105,
     windowTarget: "pet-console",
   },
@@ -125,12 +128,16 @@ function LauncherHost() {
   const { client } = useDaemonConnection();
   const [query, setQuery] = useState("");
   const [dynamicResults, setDynamicResults] = useState<LauncherResult[]>([]);
+  const [fileResults, setFileResults] = useState<LauncherResult[]>([]);
   const [recentIds, setRecentIds] = useState<string[]>([]);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [detailedSearch, setDetailedSearch] = useState(false);
+  const [detailScope, setDetailScope] = useState<LauncherDetailScope>("all");
+  const iconCache = useRef(new Map<string, string | null>());
 
-  useEffect(() => {
+  const loadRecency = useCallback(() => {
     if (!client) {
-      return;
+      return () => {};
     }
     let cancelled = false;
     client
@@ -149,6 +156,8 @@ function LauncherHost() {
       cancelled = true;
     };
   }, [client]);
+
+  useEffect(() => loadRecency(), [loadRecency]);
 
   useEffect(() => {
     if (!client) {
@@ -205,31 +214,71 @@ function LauncherHost() {
     };
   }, [client, query]);
 
-  const results = useMemo<LauncherResult[]>(() => {
-    if (query.trim().length > 0) {
-      return [...BUILTIN_PLUGINS, ...dynamicResults];
+  useEffect(() => {
+    if (!client || !detailedSearch || !query.trim() || detailScope === "apps" || detailScope === "commands") {
+      setFileResults([]);
+      return;
     }
-    // Empty query: exactly 6 items — top 4 recent apps/commands/files + fixed AI 助手 + fixed 网页搜索.
-    const recentRank = new Map<string, number>();
-    recentIds.forEach((id, idx) => recentRank.set(id, idx));
-    const candidates = [...dynamicResults].sort((a, b) => {
-      const ra = recentRank.get(a.path ?? a.id) ?? recentRank.get(a.id) ?? 9999;
-      const rb = recentRank.get(b.path ?? b.id) ?? recentRank.get(b.id) ?? 9999;
-      if (ra !== rb) return ra - rb;
-      return (b.score ?? 0) - (a.score ?? 0);
-    });
-    const top4 = candidates.slice(0, 4);
-    const aiPlugin = BUILTIN_PLUGINS[0];
-    const webSearchFixed: LauncherResult = {
-      id: "fixed:web-search",
-      kind: "web",
-      title: "网页搜索",
-      subtitle: "输入关键词后回车直达默认搜索引擎",
-      path: "https://www.google.com",
-      score: 1,
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      client
+        .getJson<{
+          ok?: boolean;
+          items?: Array<{ title?: string; subtitle?: string; path?: string; fileKind?: string }>;
+        }>(`/api/core/files?q=${encodeURIComponent(query.trim())}&limit=30`)
+        .then((res) => {
+          if (cancelled) {
+            return;
+          }
+          setFileResults(
+            (res.items ?? [])
+              .filter((item) => item.path || item.title)
+              .map((item) => ({
+                id: `file:${item.path ?? item.title}`,
+                kind: "file" as const,
+                title: item.title ?? item.path ?? "",
+                subtitle: item.subtitle ?? item.path,
+                path: item.path,
+                keywords: item.fileKind ? [item.fileKind] : [],
+                score: 40,
+              })),
+          );
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setFileResults([]);
+          }
+        });
+    }, 80);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
     };
-    return [...top4, aiPlugin, webSearchFixed];
-  }, [dynamicResults, query, recentIds]);
+  }, [client, detailedSearch, detailScope, query]);
+
+  const results = useMemo<LauncherResult[]>(() => {
+    if (query.trim().length === 0) {
+      return buildEmptyQueryResults(recentIds, dynamicResults, BUILTIN_PLUGINS);
+    }
+    let merged: LauncherResult[] = [
+      ...BUILTIN_PLUGINS,
+      ...dynamicResults,
+      ...(detailedSearch ? fileResults : []),
+    ];
+    if (detailedSearch) {
+      if (detailScope === "files") {
+        merged = fileResults;
+      } else if (detailScope === "apps") {
+        merged = [...BUILTIN_PLUGINS, ...dynamicResults.filter((item) => item.kind === "app")];
+      } else if (detailScope === "commands") {
+        merged = [
+          ...BUILTIN_PLUGINS,
+          ...dynamicResults.filter((item) => item.kind === "action" || item.kind === "web"),
+        ];
+      }
+    }
+    return merged;
+  }, [detailScope, detailedSearch, dynamicResults, fileResults, query, recentIds]);
 
   const handleReadClipboard = useCallback(async () => {
     if (!client) {
@@ -244,11 +293,39 @@ function LauncherHost() {
     }
   }, [client]);
 
+  const handleLoadIcon = useCallback(
+    async (path: string): Promise<string | null> => {
+      if (iconCache.current.has(path)) {
+        return iconCache.current.get(path) ?? null;
+      }
+      if (!client) {
+        return null;
+      }
+      try {
+        const res = await client.getJson<{ icon?: string | null }>(
+          `/api/core/icon?path=${encodeURIComponent(path)}`,
+        );
+        const icon = res.icon ?? null;
+        iconCache.current.set(path, icon);
+        return icon;
+      } catch {
+        iconCache.current.set(path, null);
+        return null;
+      }
+    },
+    [client],
+  );
+
   const handleActivate = useCallback(
     (item: LauncherResult) => {
+      const recencyId = item.id.startsWith("sys:")
+        ? item.path?.startsWith("ms-settings:")
+          ? `setting:${item.path}`
+          : `action:${item.path ?? item.id.slice(4)}`
+        : item.id;
       if (item.id === "fixed:web-search") {
         if (item.path && client) {
-          client.coreLaunch(item.path).catch(() => {});
+          client.coreLaunch(item.path, "web-home").catch(() => {});
         }
         return;
       }
@@ -262,8 +339,46 @@ function LauncherHost() {
         return;
       }
       if (item.path && client) {
-        client.coreLaunch(item.path).catch(() => {});
+        client
+          .coreLaunch(item.path, recencyId)
+          .then(() => {
+            loadRecency();
+          })
+          .catch(() => {});
       }
+    },
+    [client, loadRecency],
+  );
+
+  const handleReveal = useCallback(
+    (item: LauncherResult) => {
+      const target = item.path;
+      if (!target || !client || /^https?:/i.test(target)) {
+        return;
+      }
+      const slash = Math.max(target.lastIndexOf("\\"), target.lastIndexOf("/"));
+      const directory = slash > 0 ? target.slice(0, slash) : target;
+      client.coreLaunch(directory).catch(() => {});
+    },
+    [client],
+  );
+
+  const handleSendToAi = useCallback((item: LauncherResult) => {
+    const payload = item.path ?? item.title;
+    void navigator.clipboard?.writeText(payload).catch(() => {});
+    window.lunac?.openWindow("chat").catch(() => {});
+  }, []);
+
+  const handleRemoveRecent = useCallback(
+    (item: LauncherResult) => {
+      setRecentIds((current) =>
+        current.filter(
+          (entry) =>
+            entry !== item.id &&
+            (!item.path || (entry !== `app:${item.path}` && entry !== `file:${item.path}`)),
+        ),
+      );
+      client?.postJson("/api/core/recency/remove", { id: item.id }).catch(() => {});
     },
     [client],
   );
@@ -276,6 +391,14 @@ function LauncherHost() {
       onQueryChange={setQuery}
       onActivateResult={handleActivate}
       onReadClipboard={handleReadClipboard}
+      onLoadIcon={handleLoadIcon}
+      onRevealResult={handleReveal}
+      onSendToAi={handleSendToAi}
+      onRemoveRecent={handleRemoveRecent}
+      onDetailedSearchChange={(active, scope) => {
+        setDetailedSearch(active);
+        setDetailScope(scope);
+      }}
       onOpenFile={(filePath) => {
         if (client && filePath) {
           client.coreLaunch(filePath).catch(() => {});

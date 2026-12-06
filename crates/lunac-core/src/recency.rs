@@ -123,6 +123,22 @@ pub fn score(id: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// 从最近打开表里移除一条（启动器右键「从最近记录移除」）。
+pub fn remove(id: &str) {
+    let Some(usage) = USAGE.get() else {
+        return;
+    };
+    let Ok(mut map) = usage.lock() else {
+        return;
+    };
+    if map.remove(id).is_none() {
+        return;
+    }
+    if let Some(root) = ROOT.get() {
+        save(root, &map);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

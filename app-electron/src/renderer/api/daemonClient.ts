@@ -200,8 +200,12 @@ export class DaemonClient {
     return this.getJson("/api/core/recency", signal);
   }
 
-  coreLaunch(path: string, signal?: AbortSignal): Promise<{ ok?: boolean; path?: string }> {
-    return this.postJson("/api/core/launch", { path }, signal);
+  coreLaunch(
+    path: string,
+    id?: string,
+    signal?: AbortSignal,
+  ): Promise<{ ok?: boolean; path?: string; id?: string }> {
+    return this.postJson("/api/core/launch", id ? { path, id } : { path }, signal);
   }
 
   coreWorkspace(signal?: AbortSignal): Promise<{ ok?: boolean; path?: string; locked?: boolean }> {
