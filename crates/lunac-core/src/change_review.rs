@@ -665,19 +665,70 @@ fn restore_snap(store: &Path, snap: &Snap) -> Result<(usize, usize), ()> {
     }
 }
 
+/// 2026-12-06（实测 `[75]` 重试回退 4 个 commit 事故修复）：
+/// 检查目标文件是否位于 Git 仓库中且相对 `HEAD` **干净（已提交、无未提交改动）**。
+/// 只要文件当前磁盘内容已经进过 `git commit`，重试触发的 `revert_since` 绝不能用陈旧的
+/// 提交前 `.orig` 快照把已提交代码覆盖回退。非 Git 目录或未跟踪/有未提交改动的文件返回 `false`。
+fn is_committed_clean_in_git(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let mut cur = Some(parent);
+    let mut repo_root: Option<&Path> = None;
+    while let Some(dir) = cur {
+        if dir.join(".git").exists() {
+            repo_root = Some(dir);
+            break;
+        }
+        cur = dir.parent();
+    }
+    let Some(root) = repo_root else {
+        return false;
+    };
+    let tracked = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "--error-unmatch", "--"])
+        .arg(path)
+        .output();
+    let Ok(out) = tracked else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["status", "--porcelain", "--"])
+        .arg(path)
+        .output();
+    let Ok(st) = status else {
+        return false;
+    };
+    st.status.success() && st.stdout.is_empty()
+}
+
 /// 只还原 `turn >= kept` 的快照（v1 `revertFileSnapshots`）。
 ///
 /// 按回合**倒序**逐条写回：同一文件被多轮改过时，最后落在**回退点那一刻**的内容；
 /// 被还原过的那几条快照随即删除，但更早回合的快照保留（那部分改动没被回退）。
+/// 若目标文件已在 Git `HEAD` 中提交且工作区干净，则跳过覆盖并清理过期快照，防误回退已提交成果。
 fn revert_since_in(store: &Path, kept: u32) -> String {
     let mut doomed: Vec<Snap> = all_snaps(store)
         .into_iter()
         .filter(|snap| snap.turn >= kept)
         .collect();
     doomed.sort_by(|a, b| b.turn.cmp(&a.turn).then_with(|| a.key.cmp(&b.key)));
-    let (mut restored, mut deleted, mut failed) = (0usize, 0usize, 0usize);
+    let (mut restored, mut deleted, mut failed, mut skipped_committed) = (0usize, 0usize, 0usize, 0usize);
     let mut paths: Vec<String> = Vec::new();
     for snap in doomed {
+        let target_path = Path::new(snap.path());
+        if target_path.is_file() && is_committed_clean_in_git(target_path) {
+            skipped_committed += 1;
+            let _ = drop_snapshot(store, &snap.key);
+            continue;
+        }
         match restore_snap(store, &snap) {
             Ok((r, d)) => {
                 restored += r;
@@ -696,6 +747,7 @@ fn revert_since_in(store: &Path, kept: u32) -> String {
         "restored": restored,
         "deleted": deleted,
         "failed": failed,
+        "skippedCommitted": skipped_committed,
         "paths": paths,
         "error": if failed == 0 { String::new() } else { format!("{failed} 条快照还原失败") },
     })
@@ -1338,5 +1390,73 @@ mod tests {
         assert_eq!(diff["error"], "暂无本次会话改动快照");
 
         let _ = fs::remove_dir_all(&store);
+    }
+
+    /// 2026-12-05 一手实测回归（`[75]` 点击重试回退 4 个 git commit 事故）：
+    /// 文件在快照之后已经被 `git commit` 且工作区相对 HEAD 干净时，
+    /// `revert_since_in` 绝不能用陈旧的 `.orig` 快照把已提交内容覆盖回退；
+    /// 同时未提交的脏文件必须照常正常还原。
+    #[test]
+    fn revert_since_skips_committed_clean_git_files_preventing_commit_wipe() {
+        let root = temp_store();
+        let repo = root.join("repo");
+        let store = root.join("snaps");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&store).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .expect("git must be available");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        git(&["init"]);
+        git(&["config", "user.email", "test@lunac.local"]);
+        git(&["config", "user.name", "Lunac Test"]);
+
+        let file_committed = repo.join("committed.txt");
+        let file_dirty = repo.join("dirty.txt");
+        fs::write(&file_committed, "v1\n").unwrap();
+        fs::write(&file_dirty, "orig-dirty\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "initial"]);
+
+        // 回合 2 采快照（记录提交前的内容）
+        snapshot_in(&store, &file_committed.to_string_lossy(), 2).unwrap();
+        snapshot_in(&store, &file_dirty.to_string_lossy(), 2).unwrap();
+
+        // 模拟 agent 改完两个文件，且把 committed.txt 正式 commit 了；dirty.txt 仍是未提交改动
+        fs::write(&file_committed, "v2-committed\n").unwrap();
+        git(&["add", "committed.txt"]);
+        git(&["commit", "-m", "feat: commit work"]);
+        fs::write(&file_dirty, "uncommitted-edit\n").unwrap();
+
+        // 模拟用户点重试触发 revert_since(kept = 2)
+        let res: Value = serde_json::from_str(&revert_since_in(&store, 2)).unwrap();
+        assert_eq!(res["ok"], true, "res={res}");
+        assert_eq!(res["skippedCommitted"], 1, "已提交文件必须被跳过保护：{res}");
+        assert_eq!(res["restored"], 1, "未提交脏文件必须照常回滚：{res}");
+
+        assert_eq!(
+            fs::read_to_string(&file_committed).unwrap(),
+            "v2-committed\n",
+            "已提交到 Git HEAD 的成果绝不能被重试快照覆盖！"
+        );
+        assert_eq!(
+            fs::read_to_string(&file_dirty).unwrap(),
+            "orig-dirty\n",
+            "未提交的脏改动仍应被安全回滚"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

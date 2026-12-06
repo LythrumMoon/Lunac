@@ -23,6 +23,8 @@ use serde_json::Value;
 
 /// 对话历史在索引里的 scope（与记忆的 `global` / `pet` / `skill:<key>` 分开）。
 pub const CHAT_SCOPE: &str = "chat";
+/// 上下文压缩阶段归档卡片在索引里的 scope（情景记忆层：压缩落库 + 标签目录按需召回）。
+pub const CHECKPOINT_SCOPE: &str = "checkpoint";
 
 /// 单条操作写进索引时的正文上限（与前端 `stepsJson` 的单条上限同量级）。
 const MAX_TEXT_CHARS: usize = 4_000;
@@ -188,6 +190,15 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             key   TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+        -- 情景记忆卡片生命周期（active | superseded | cold）与艾宾浩斯/LRU 命中衰减元数据。
+        CREATE TABLE IF NOT EXISTS checkpoint_meta (
+            entry_id      TEXT PRIMARY KEY,
+            status        TEXT NOT NULL DEFAULT 'active',
+            superseded_by TEXT NOT NULL DEFAULT '',
+            hit_count     INTEGER NOT NULL DEFAULT 0,
+            last_hit_at   INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS checkpoint_meta_status ON checkpoint_meta(status);
         -- 全文检索：CJK 必须用 trigram（unicode61 会把中文整段当一个 token）。
         CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
             text, task_title, tags,
@@ -262,14 +273,34 @@ fn index_session_in(conn: &mut Connection, session: &Value) -> Result<(), String
     let tx = conn
         .transaction()
         .map_err(|e| format!("打开索引事务失败: {e}"))?;
-    tx.execute(
-        "DELETE FROM entries WHERE scope = ?1 AND session_id = ?2",
-        params![CHAT_SCOPE, id],
-    )
-    .map_err(|e| format!("清理旧索引失败: {e}"))?;
+    // 2026-12-06（154 MB mind.db 膨胀根因修复）：改全量 DELETE+INSERT 为**增量差量同步**。
+    // 原先每次保存会话都会删光该会话 1,700+ 行再全量重插，触发 trigram FTS5 触发器数千次，
+    // 一天下来在 entries_fts_data 里堆出 150+ MB 死段。现在仅写入新增或正文变化的行。
+    let mut existing: HashMap<String, String> = HashMap::new();
+    {
+        let mut stmt = tx
+            .prepare("SELECT id, text FROM entries WHERE scope = ?1 AND session_id = ?2")
+            .map_err(|e| format!("读取旧索引失败: {e}"))?;
+        let found = stmt
+            .query_map(params![CHAT_SCOPE, id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("遍历旧索引失败: {e}"))?;
+        for item in found {
+            let (eid, etext) = item.map_err(|e| format!("解析旧索引失败: {e}"))?;
+            existing.insert(eid, etext);
+        }
+    }
+    let mut seen: HashSet<String> = HashSet::new();
     for (task_index, (task_title, ops)) in rows.iter().enumerate() {
         let task_id = format!("{id}:t{task_index}");
         for (op_index, (kind, role, text)) in ops.iter().enumerate() {
+            let entry_id = format!("{CHAT_SCOPE}:{id}:t{task_index}:o{op_index}");
+            let clipped = clip(text);
+            seen.insert(entry_id.clone());
+            if existing.get(&entry_id).is_some_and(|old| old == &clipped) {
+                continue;
+            }
             let operation_id = format!("{task_id}:o{op_index}");
             let tags = extract_tags(&format!("{task_title} {kind} {text}"));
             tx.execute(
@@ -278,7 +309,7 @@ fn index_session_in(conn: &mut Connection, session: &Value) -> Result<(), String
                   operation_id, ordinal, role, kind, text, tags, priority, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
-                    format!("{CHAT_SCOPE}:{id}:t{task_index}:o{op_index}"),
+                    entry_id,
                     CHAT_SCOPE,
                     date,
                     id,
@@ -289,13 +320,97 @@ fn index_session_in(conn: &mut Connection, session: &Value) -> Result<(), String
                     op_index as i64,
                     role,
                     kind,
-                    clip(text),
+                    clipped,
                     serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string()),
                     priority(role, kind),
                     updated as i64,
                 ],
             )
             .map_err(|e| format!("写检索索引失败: {e}"))?;
+        }
+    }
+    for old_id in existing.keys() {
+        if !seen.contains(old_id) {
+            tx.execute("DELETE FROM entries WHERE id = ?1", params![old_id])
+                .map_err(|e| format!("清理过期索引行失败: {e}"))?;
+        }
+    }
+    // 2026-12-06：若会话带有非空结构化压缩摘要，幂等归档为情景记忆卡片（scope="checkpoint"），
+    // 供后续按标签召回与长期任务衰减，避免同一 compactedAtMs 重复落库。
+    if let Some(comp) = session.get("compaction").and_then(Value::as_object) {
+        let summary = comp
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !summary.is_empty() {
+            let compacted_at = comp
+                .get("compactedAtMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(updated);
+            let cp_id = format!("{CHECKPOINT_SCOPE}:{id}:{compacted_at}");
+            let exists: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM entries WHERE id = ?1",
+                    params![cp_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            if exists == 0 {
+                let goal = comp
+                    .get("sections")
+                    .and_then(|s| s.get("goal"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&title);
+                let mut tags = extract_tags(&format!("{goal} {summary}"));
+                if summary.contains("## Instructions") && !tags.iter().any(|x| x == "instructions") {
+                    tags.push("instructions".to_string());
+                }
+                if summary.contains("## Attempts and failures") && !tags.iter().any(|x| x == "failure") {
+                    tags.push("failure".to_string());
+                }
+                if !tags.iter().any(|x| x == "checkpoint") {
+                    tags.push("checkpoint".to_string());
+                }
+                tags.truncate(MAX_TAGS);
+                let ord: i64 = tx
+                    .query_row(
+                        "SELECT COALESCE(MAX(ordinal), -1) + 1 FROM entries WHERE scope = ?1 AND session_id = ?2",
+                        params![CHECKPOINT_SCOPE, id],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(0);
+                let task_id = format!("{id}:cp{ord}");
+                let (cp_date, _) = crate::cron::local_stamp(compacted_at);
+                let _ = tx.execute(
+                    "INSERT OR REPLACE INTO entries
+                     (id, scope, date, session_id, session_title, task_id, task_title,
+                      operation_id, ordinal, role, kind, text, tags, priority, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'system', 'checkpoint', ?10, ?11, 90, ?12)",
+                    params![
+                        cp_id,
+                        CHECKPOINT_SCOPE,
+                        cp_date,
+                        id,
+                        title,
+                        task_id,
+                        goal,
+                        format!("{task_id}:o0"),
+                        ord,
+                        clip(summary),
+                        serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string()),
+                        compacted_at as i64,
+                    ],
+                );
+                let _ = tx.execute(
+                    "INSERT OR REPLACE INTO checkpoint_meta
+                     (entry_id, status, superseded_by, hit_count, last_hit_at)
+                     VALUES (?1, 'active', '', 0, ?2)",
+                    params![cp_id, compacted_at as i64],
+                );
+            }
         }
     }
     tx.execute(
@@ -363,8 +478,13 @@ pub fn maintain(root: &Path) -> Result<Stats, String> {
         params![CHAT_SCOPE],
     )
     .map_err(|e| format!("清理空会话索引失败: {e}"))?;
+    // 2026-12-06：日常维护同步执行情景记忆衰减（7 天未命中且命中 < 2 次的普通卡片降级为 cold；
+    // instructions/failure 红线卡片豁免）。
+    let _ = decay_checkpoints(root, 7 * 24 * 3600 * 1000, 2);
     let before = stats_in(&conn, root)?;
     if before.db_bytes > 32 * 1024 * 1024 {
+        // 先合并回收 FTS5 trigram 死段，再 VACUUM 回收物理页。
+        let _ = conn.execute("INSERT INTO entries_fts(entries_fts) VALUES('optimize')", []);
         conn.execute_batch("PRAGMA optimize; VACUUM;")
             .map_err(|e| format!("整理检索库失败: {e}"))?;
         return stats_in(&conn, root);
@@ -957,6 +1077,171 @@ fn provenance_date(text: &str) -> Option<String> {
     .then(|| date.to_string())
 }
 
+/// 将一次上下文压缩的结构化摘要归档到 `mind.db`（情景记忆层 `scope = "checkpoint"`）。
+///
+/// 返回新归档的 `entry_id`。若传入 `supersedes`，会把旧归档标记为 `superseded`，
+/// 避免过时方案继续出现在热上下文的章节目录中。
+#[allow(dead_code)]
+pub fn archive_checkpoint(
+    root: &Path,
+    session_id: &str,
+    session_title: &str,
+    task_title: &str,
+    summary: &str,
+    extra_tags: &[String],
+    supersedes: Option<&str>,
+) -> Result<String, String> {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        return Err("归档摘要不能为空".to_string());
+    }
+    let mut conn = open(root)?;
+    let now = crate::cron::now_ms();
+    let (date, _) = crate::cron::local_stamp(now);
+    let ordinal: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(ordinal), -1) + 1 FROM entries WHERE scope = ?1 AND session_id = ?2",
+            params![CHECKPOINT_SCOPE, session_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    let entry_id = format!("{CHECKPOINT_SCOPE}:{session_id}:cp{ordinal}:{now}");
+    let task_id = format!("{session_id}:cp{ordinal}");
+
+    let mut tags = extract_tags(&format!("{task_title} {trimmed}"));
+    for t in extra_tags {
+        let clean = t.trim().to_ascii_lowercase();
+        if !clean.is_empty() && !tags.iter().any(|x| x == &clean) && tags.len() < MAX_TAGS {
+            tags.push(clean);
+        }
+    }
+    if !tags.iter().any(|x| x == "checkpoint") && tags.len() < MAX_TAGS {
+        tags.push("checkpoint".to_string());
+    }
+
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("打开归档事务失败: {e}"))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO entries
+         (id, scope, date, session_id, session_title, task_id, task_title,
+          operation_id, ordinal, role, kind, text, tags, priority, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'system', 'checkpoint', ?10, ?11, 90, ?12)",
+        params![
+            entry_id,
+            CHECKPOINT_SCOPE,
+            date,
+            session_id,
+            session_title,
+            task_id,
+            task_title,
+            format!("{task_id}:o0"),
+            ordinal,
+            clip(trimmed),
+            serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string()),
+            now as i64,
+        ],
+    )
+    .map_err(|e| format!("写入情景归档失败: {e}"))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO checkpoint_meta
+         (entry_id, status, superseded_by, hit_count, last_hit_at)
+         VALUES (?1, 'active', '', 0, ?2)",
+        params![entry_id, now as i64],
+    )
+    .map_err(|e| format!("写入归档元数据失败: {e}"))?;
+    if let Some(old_id) = supersedes.filter(|s| !s.trim().is_empty()) {
+        let _ = tx.execute(
+            "UPDATE checkpoint_meta SET status = 'superseded', superseded_by = ?1 WHERE entry_id = ?2",
+            params![entry_id, old_id],
+        );
+    }
+    tx.commit().map_err(|e| format!("提交情景归档失败: {e}"))?;
+    Ok(entry_id)
+}
+
+/// 命中一条情景归档时刷新其活跃度（`hit_count += 1`、`last_hit_at = now`），防误衰减。
+#[allow(dead_code)]
+pub fn touch_checkpoint(root: &Path, entry_id: &str) -> Result<(), String> {
+    let conn = open(root)?;
+    let now = crate::cron::now_ms() as i64;
+    conn.execute(
+        "UPDATE checkpoint_meta
+         SET hit_count = hit_count + 1, last_hit_at = ?1,
+             status = CASE WHEN status = 'cold' THEN 'active' ELSE status END
+         WHERE entry_id = ?2",
+        params![now, entry_id],
+    )
+    .map_err(|e| format!("刷新归档命中失败: {e}"))?;
+    Ok(())
+}
+
+/// 长期任务衰减：把超龄且低命中的 `active` 归档降级为 `cold`（移出热目录，不物理删除）。
+///
+/// 含 `instructions` 或 `failure` 标签的红线/踩坑归档豁免衰减，防止模型重复踩坑。
+pub fn decay_checkpoints(
+    root: &Path,
+    max_age_ms: u64,
+    min_hits_to_stay_warm: i64,
+) -> Result<usize, String> {
+    let conn = open(root)?;
+    let cutoff = crate::cron::now_ms().saturating_sub(max_age_ms) as i64;
+    let changed = conn
+        .execute(
+            "UPDATE checkpoint_meta
+             SET status = 'cold'
+             WHERE status = 'active'
+               AND last_hit_at <= ?1
+               AND hit_count < ?2
+               AND entry_id NOT IN (
+                   SELECT id FROM entries
+                   WHERE scope = ?3
+                     AND (tags LIKE '%\"instructions\"%' OR tags LIKE '%\"failure\"%')
+               )",
+            params![cutoff, min_hits_to_stay_warm, CHECKPOINT_SCOPE],
+        )
+        .map_err(|e| format!("执行情景归档衰减失败: {e}"))?;
+    Ok(changed)
+}
+
+/// 读取当前会话的「热目录索引」（仅 `status = 'active'`，过滤 `superseded` 与 `cold`）。
+/// 返回 `(entry_id, task_title, tags)`，用于拼进热上下文的极薄书架索引。
+#[allow(dead_code)]
+pub fn active_checkpoint_catalog(
+    root: &Path,
+    session_id: &str,
+    limit: usize,
+) -> Result<Vec<(String, String, Vec<String>)>, String> {
+    let conn = open(root)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT e.id, e.task_title, e.tags
+             FROM entries e
+             JOIN checkpoint_meta m ON m.entry_id = e.id
+             WHERE e.scope = ?1
+               AND e.session_id = ?2
+               AND m.status = 'active'
+             ORDER BY e.ordinal DESC
+             LIMIT ?3",
+        )
+        .map_err(|e| format!("查询活跃归档目录失败: {e}"))?;
+    let rows = stmt
+        .query_map(params![CHECKPOINT_SCOPE, session_id, limit as i64], |row| {
+            let id: String = row.get(0)?;
+            let title: String = row.get(1)?;
+            let tags_json: String = row.get(2)?;
+            let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+            Ok((id, title, tags))
+        })
+        .map_err(|e| format!("读取活跃归档目录失败: {e}"))?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item.map_err(|e| format!("解析归档目录行失败: {e}"))?);
+    }
+    out.reverse();
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1135,5 +1420,140 @@ mod tests {
         assert!(tags.contains(&"transformer".to_string()));
         assert!(tags.len() <= MAX_TAGS);
         assert_eq!(tags.iter().filter(|tag| *tag == "rust").count(), 1);
+    }
+
+    /// 2026-12-05 一手实测回归（154 MB mind.db 膨胀陷阱）：
+    /// 会话追加新消息后重新 `index_session`，未变更的旧行 `rowid` 必须保持不变，
+    /// 证明没有整会话 DELETE+INSERT 导致 trigram FTS5 死段爆炸。
+    #[test]
+    fn index_session_incremental_sync_preserves_unchanged_rowids() {
+        let root = temp_root("incremental-sync");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut session = serde_json::json!({
+            "id": "sess-inc",
+            "title": "增量同步测试",
+            "updatedAt": 1_796_400_000_000u64,
+            "messages": [
+                {"role": "user", "text": "第一问：检查压缩水位"},
+                {"role": "assistant", "text": "第一答：发现 L4 钉死截断"}
+            ]
+        });
+        index_session(&root, &session).unwrap();
+
+        let conn = open(&root).unwrap();
+        let before_rowid: i64 = conn
+            .query_row(
+                "SELECT rowid FROM entries WHERE id = 'chat:sess-inc:t0:o0'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        drop(conn);
+
+        session["updatedAt"] = serde_json::json!(1_796_400_060_000u64);
+        session["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"role": "user", "text": "第二问：补上单元测试"}));
+        index_session(&root, &session).unwrap();
+
+        let conn = open(&root).unwrap();
+        let after_rowid: i64 = conn
+            .query_row(
+                "SELECT rowid FROM entries WHERE id = 'chat:sess-inc:t0:o0'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            before_rowid, after_rowid,
+            "未变更的旧消息行不得被删插重写（否则 trigram FTS5 会极速膨胀）"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 情景记忆归档、覆盖（superseded）、低命中衰减（cold）与红线/失败豁免衰减闭环。
+    #[test]
+    fn checkpoint_archival_supersede_and_decay_exempts_instructions_and_failure() {
+        let root = temp_root("checkpoint-lifecycle");
+        let _ = std::fs::remove_dir_all(&root);
+
+        let cp_old = archive_checkpoint(
+            &root,
+            "sess-cp",
+            "长程迁移",
+            "旧方案：继续优化 Flutter",
+            "## Goal\n优化 Flutter 渲染",
+            &["flutter".to_string()],
+            None,
+        )
+        .unwrap();
+        let cp_rule = archive_checkpoint(
+            &root,
+            "sess-cp",
+            "长程迁移",
+            "红线与踩坑记录",
+            "## Instructions\n绝不修改 ai.json\n## Attempts and failures\nImpeller 崩溃",
+            &["instructions".to_string(), "failure".to_string()],
+            None,
+        )
+        .unwrap();
+        let cp_new = archive_checkpoint(
+            &root,
+            "sess-cp",
+            "长程迁移",
+            "新方案：切到 Electron v3",
+            "## Goal\n迁移 Electron v3",
+            &["electron".to_string()],
+            Some(&cp_old),
+        )
+        .unwrap();
+
+        // 热目录应过滤被 superseded 的 cp_old，只留 cp_rule + cp_new
+        let cat = active_checkpoint_catalog(&root, "sess-cp", 10).unwrap();
+        let ids: Vec<&str> = cat.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert!(!ids.contains(&cp_old.as_str()), "被覆盖的旧方案不能留在热目录");
+        assert!(ids.contains(&cp_rule.as_str()));
+        assert!(ids.contains(&cp_new.as_str()));
+
+        // 执行衰减（max_age_ms = 0）：低命中普通卡片 cp_new 降为 cold，红线/失败卡片 cp_rule 豁免
+        let decayed = decay_checkpoints(&root, 0, 2).unwrap();
+        assert_eq!(decayed, 1, "仅 cp_new 应降级为 cold，cp_rule 必须豁免");
+        let cat_after = active_checkpoint_catalog(&root, "sess-cp", 10).unwrap();
+        assert_eq!(cat_after.len(), 1);
+        assert_eq!(cat_after[0].0, cp_rule);
+
+        // 召回命中后 touch_checkpoint 可把 cold 卡片重新激活
+        touch_checkpoint(&root, &cp_new).unwrap();
+        let cat_reheated = active_checkpoint_catalog(&root, "sess-cp", 10).unwrap();
+        assert_eq!(cat_reheated.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `index_session` 自动幂等归档 `session.compaction.summary` 为情景卡片。
+    #[test]
+    fn index_session_auto_archives_compaction_summary_idempotently() {
+        let root = temp_root("auto-checkpoint");
+        let _ = std::fs::remove_dir_all(&root);
+        let session = serde_json::json!({
+            "id": "sess-auto-cp",
+            "title": "自动归档测试",
+            "updatedAt": 1_796_454_797_963u64,
+            "compaction": {
+                "compactedAtMs": 1_796_454_797_963u64,
+                "summary": "## Goal\n修压缩水位\n## Instructions\n绝不修改 ai.json\n## Attempts and failures\n旧阈值 8000 死锁",
+                "sections": { "goal": "修压缩水位" }
+            },
+            "messages": [{"role": "user", "text": "修压缩水位"}]
+        });
+        index_session(&root, &session).unwrap();
+        index_session(&root, &session).unwrap();
+
+        let cat = active_checkpoint_catalog(&root, "sess-auto-cp", 10).unwrap();
+        assert_eq!(cat.len(), 1, "重复保存同一压缩快照不得产生重复归档");
+        assert!(cat[0].2.contains(&"instructions".to_string()));
+        assert!(cat[0].2.contains(&"failure".to_string()));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
