@@ -21,6 +21,7 @@ import {
 } from "./paths";
 import { ChatWindowExpansion } from "./windowExpansion";
 import { WindowPool, windowOptions, type WindowKind, type WindowLike } from "./windowPool";
+import { dockedQueueBounds, miniPlayerSize } from "../shared/musicLayout";
 
 const isSmoke = process.argv.includes("--smoke");
 const isWindowBenchmark = process.argv.includes("--benchmark-windows");
@@ -31,7 +32,15 @@ let pool: WindowPool | null = null;
 let tray: Tray | null = null;
 let quitting = false;
 
-const WINDOW_KINDS = new Set(["launcher", "chat", "settings", "pet", "preview", "music"]);
+const WINDOW_KINDS = new Set([
+  "launcher",
+  "chat",
+  "settings",
+  "pet",
+  "preview",
+  "music",
+  "music-queue",
+]);
 
 function isWindowKind(value: string): value is WindowKind {
   return WINDOW_KINDS.has(value) || value.startsWith("plugin:");
@@ -162,6 +171,23 @@ function createPool(): WindowPool {
     isQuitting: () => quitting,
     createWindow: (kind: WindowKind): WindowLike => {
       const opts = windowOptions(kind, preload);
+      if (kind === "music-queue") {
+        const parent = pool?.get("music");
+        if (parent instanceof BrowserWindow && !parent.isDestroyed()) {
+          const parentBounds = parent.getBounds();
+          const display = screen.getDisplayMatching(parentBounds);
+          const docked = dockedQueueBounds(
+            parentBounds,
+            {
+              width: typeof opts.width === "number" ? opts.width : 320,
+              height: typeof opts.height === "number" ? opts.height : 420,
+            },
+            display.workArea,
+          );
+          opts.x = docked.x;
+          opts.y = docked.y;
+        }
+      }
       if (!windowIcon.isEmpty()) {
         opts.icon = windowIcon;
       }
@@ -337,6 +363,19 @@ async function bootstrap(): Promise<void> {
       return true;
     },
   );
+  ipcMain.handle("lunac:resize-music-window", (_event, mini: boolean): boolean => {
+    const win = pool?.get("music") as BrowserWindow | undefined;
+    if (!win || win.isDestroyed()) {
+      return false;
+    }
+    const display = screen.getDisplayMatching(win.getBounds());
+    const size = mini ? miniPlayerSize(display.workAreaSize) : { width: 980, height: 680 };
+    win.setContentSize(
+      Math.min(size.width, display.workAreaSize.width),
+      Math.min(size.height, display.workAreaSize.height),
+    );
+    return true;
+  });
   ipcMain.handle("lunac:register-hotkey", (_event, combo: string): boolean => {
     const trimmed = String(combo || "").trim();
     if (!trimmed) {

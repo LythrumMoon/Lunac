@@ -3,13 +3,20 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  MUSIC_STATE_KEY,
   MusicWindow,
   decodeMusicState,
+  encodeMusicState,
+  miniPlayerSize,
+  vinylTrackLabel,
+  vinylZoneAt,
+  vinylZoneAtPoint,
   type MusicLyricLine,
   type MusicQueue,
   type MusicTrack,
   type SpotifySession,
 } from "../src/renderer/windows/plugins/MusicWindow";
+import { MusicQueueWindow } from "../src/renderer/windows/plugins/MusicQueueWindow";
 
 const tracks: MusicTrack[] = [
   { path: "D:/a.flac", title: "Song A", artist: "Artist", album: "Album", durationMs: 65_000 },
@@ -23,7 +30,25 @@ const lyrics: MusicLyricLine[] = [
 ];
 
 beforeEach(() => window.localStorage.clear());
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  delete (window as unknown as { lunac?: unknown }).lunac;
+});
+
+function mockVinylRect(element: HTMLElement): void {
+  vi.spyOn(element, "getBoundingClientRect").mockReturnValue({
+    left: 0,
+    top: 0,
+    width: 200,
+    height: 200,
+    right: 200,
+    bottom: 200,
+    x: 0,
+    y: 0,
+    toJSON: () => ({}),
+  } as DOMRect);
+}
 
 function nowTitle(container: HTMLElement): string {
   return container.querySelector(".lunac-music__now-title")?.textContent ?? "";
@@ -168,5 +193,176 @@ describe("MusicWindow Spotify sheet", () => {
     fireEvent.click(screen.getByRole("tab", { name: "在线" }));
     expect(screen.getByText("Online C")).toBeTruthy();
     expect(screen.queryByText("Song A")).toBeNull();
+  });
+});
+
+describe("Vintage vinyl geometry", () => {
+  it("splits the record into spindle, cover and groove polar zones", () => {
+    expect(vinylZoneAt(0)).toBe("spindle");
+    expect(vinylZoneAt(0.05)).toBe("spindle");
+    expect(vinylZoneAt(0.051)).toBe("cover");
+    expect(vinylZoneAt(0.3)).toBe("cover");
+    expect(vinylZoneAt(0.301)).toBe("grooves");
+    expect(vinylZoneAt(0.65)).toBe("grooves");
+
+    const rect = { left: 0, top: 0, width: 200, height: 200 };
+    expect(vinylZoneAtPoint(100, 100, rect)).toBe("spindle");
+    expect(vinylZoneAtPoint(100, 120, rect)).toBe("cover");
+    expect(vinylZoneAtPoint(100, 180, rect)).toBe("grooves");
+  });
+
+  it("labels liner tracks A1..A12 then B1", () => {
+    expect(vinylTrackLabel(0)).toBe("A1");
+    expect(vinylTrackLabel(11)).toBe("A12");
+    expect(vinylTrackLabel(12)).toBe("B1");
+    expect(vinylTrackLabel(24)).toBe("C1");
+  });
+
+  it("derives the 800x120 mini-player size proportionally with clamps", () => {
+    expect(miniPlayerSize({ width: 2560, height: 1440 })).toEqual({ width: 800, height: 120 });
+    expect(miniPlayerSize({ width: 1920, height: 1080 })).toEqual({ width: 600, height: 96 });
+    expect(miniPlayerSize({ width: 1024, height: 768 })).toEqual({ width: 520, height: 96 });
+  });
+});
+
+describe("Vintage vinyl interactions", () => {
+  it("keeps the spindle inert, edits the cover at 30% and toggles the sheet at 65%", () => {
+    render(<MusicWindow tracks={tracks} storageKey={null} />);
+    const vinyl = screen.getByTestId("music-vinyl");
+    mockVinylRect(vinyl);
+
+    fireEvent.click(vinyl, { clientX: 100, clientY: 100 });
+    expect(screen.queryByLabelText("选择歌单封面")).toBeNull();
+    expect(screen.getByRole("listbox", { name: "曲目" })).toBeTruthy();
+
+    fireEvent.click(vinyl, { clientX: 100, clientY: 120 });
+    expect(screen.getByLabelText("选择歌单封面")).toBeTruthy();
+
+    fireEvent.click(vinyl, { clientX: 100, clientY: 180 });
+    expect(screen.queryByRole("listbox", { name: "曲目" })).toBeNull();
+    expect(screen.queryByLabelText("选择歌单封面")).toBeNull();
+
+    fireEvent.click(vinyl, { clientX: 100, clientY: 180 });
+    expect(screen.getByRole("listbox", { name: "曲目" })).toBeTruthy();
+  });
+
+  it("spawns background ripples but suppresses tracks, buttons and the spindle", () => {
+    const { container } = render(<MusicWindow tracks={tracks} storageKey={null} />);
+    const surface = container.querySelector(".lunac-music") as HTMLElement;
+    const count = () => container.querySelectorAll(".lunac-music__ripple").length;
+
+    fireEvent.pointerDown(surface, { clientX: 40, clientY: 40 });
+    expect(count()).toBe(1);
+
+    fireEvent.pointerDown(screen.getByText("Song A"), { clientX: 20, clientY: 20 });
+    expect(count()).toBe(1);
+
+    fireEvent.pointerDown(screen.getByTestId("vinyl-spindle"), { clientX: 20, clientY: 20 });
+    expect(count()).toBe(1);
+
+    fireEvent.pointerDown(screen.getByRole("button", { name: "播放模式" }), {
+      clientX: 20,
+      clientY: 20,
+    });
+    expect(count()).toBe(1);
+  });
+
+  it("parks the tonearm for the liner sheet and drops it back for playback", () => {
+    const queues: MusicQueue[] = [{ id: "q1", name: "Favorites", paths: ["D:/b.flac"] }];
+    const { container } = render(
+      <MusicWindow tracks={tracks} queues={queues} storageKey={null} />,
+    );
+    const tonearm = screen.getByTestId("music-tonearm");
+    const vinyl = screen.getByTestId("music-vinyl");
+    mockVinylRect(vinyl);
+
+    expect(tonearm.getAttribute("data-parked")).toBe("true");
+
+    fireEvent.doubleClick(screen.getByText("Song B"));
+    expect(tonearm.getAttribute("data-parked")).toBe("false");
+    expect(vinyl.getAttribute("data-spinning")).toBe("true");
+
+    fireEvent.click(screen.getByRole("button", { name: /Favorites/ }));
+    expect(tonearm.getAttribute("data-parked")).toBe("true");
+    expect(screen.getByRole("listbox", { name: "曲目" })).toBeTruthy();
+
+    const stackNames = Array.from(container.querySelectorAll(".lunac-music__stack-item")).map(
+      (element) => element.getAttribute("aria-label"),
+    );
+    expect(stackNames[0]).toContain("Favorites");
+  });
+
+  it("selects on single click, plays and collapses on double click, and opens the context menu", () => {
+    const onPlay = vi.fn();
+    render(<MusicWindow tracks={tracks} storageKey={null} onPlayTrack={onPlay} />);
+
+    const songB = screen.getByText("Song B");
+    fireEvent.click(songB);
+    expect(onPlay).not.toHaveBeenCalled();
+    expect(songB.closest("button")?.getAttribute("data-selected")).toBe("true");
+
+    fireEvent.doubleClick(songB);
+    expect(onPlay).toHaveBeenCalledWith(tracks[1]);
+    expect(screen.queryByRole("listbox", { name: "曲目" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /全部曲目/ }));
+    const row = screen.getByText("Song A").closest("button") as HTMLButtonElement;
+    fireEvent.contextMenu(row, { clientX: 12, clientY: 18 });
+    expect(screen.getByRole("menu", { name: "曲目操作" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("menuitem", { name: "播放" }));
+    expect(onPlay).toHaveBeenLastCalledWith(tracks[0]);
+  });
+
+  it("switches to the mini-player layout with two lyric lines and opens the queue window", () => {
+    const openWindow = vi.fn().mockResolvedValue(true);
+    (window as unknown as { lunac: unknown }).lunac = {
+      openWindow,
+      closeWindow: vi.fn().mockResolvedValue(true),
+      toggleWindow: vi.fn().mockResolvedValue(true),
+      onWindowVisibility: () => () => {},
+      platform: "win32",
+      windowKind: "music",
+    };
+    const { container } = render(
+      <MusicWindow
+        tracks={tracks}
+        lyrics={lyrics}
+        storageKey={null}
+        playback={{
+          path: "D:/a.flac",
+          title: "Song A",
+          positionMs: 1_500,
+          volume: 0.8,
+          mode: "off",
+          playing: true,
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "迷你播放器" }));
+    expect(container.querySelector(".lunac-music")?.getAttribute("data-mini")).toBe("true");
+    expect(screen.getByTestId("mini-lyric-current").textContent).toBe("line two");
+    expect(screen.getByTestId("mini-lyric-next").textContent).toBe("line three");
+
+    fireEvent.click(screen.getByRole("button", { name: "播放队列" }));
+    expect(openWindow).toHaveBeenCalledWith("music-queue");
+  });
+});
+
+describe("MusicQueueWindow", () => {
+  it("renders the persisted queue, marks the playing track and removes entries", () => {
+    window.localStorage.setItem(
+      MUSIC_STATE_KEY,
+      encodeMusicState({
+        playback: { path: "D:/b.flac", title: "Song B" },
+        queues: [{ id: "q1", name: "Saved", paths: ["D:/a.flac", "D:/b.flac"] }],
+        activeQueue: "q1",
+      }),
+    );
+    render(<MusicQueueWindow />);
+    expect(screen.getByText("Saved")).toBeTruthy();
+    expect(screen.getByLabelText("正在播放")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "从队列移除 a" }));
+    expect(screen.queryByText("a")).toBeNull();
   });
 });

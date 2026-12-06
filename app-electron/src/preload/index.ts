@@ -35,6 +35,8 @@ contextBridge.exposeInMainWorld("lunac", {
   toggleWindow: (kind: string): Promise<boolean> => ipcRenderer.invoke("lunac:window", "toggle", kind),
   resizeLauncher: (height: number, width?: number): Promise<boolean> =>
     ipcRenderer.invoke("lunac:resize-launcher", height, width),
+  resizeMusicWindow: (mini: boolean): Promise<boolean> =>
+    ipcRenderer.invoke("lunac:resize-music-window", mini),
   expandChatWindow: (expanded: boolean): Promise<boolean> =>
     ipcRenderer.invoke("lunac:expand-chat-window", expanded),
   onBenchmarkStream: (callback: (delta: string) => void): (() => void) => {

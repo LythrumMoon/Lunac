@@ -46,6 +46,7 @@ import {
 import { PetConsole } from "./pet/PetConsole";
 import { MarketWindow } from "./plugins/MarketWindow";
 import { MusicWindow } from "./plugins/MusicWindow";
+import { MusicQueueWindow } from "./plugins/MusicQueueWindow";
 import { PluginConsoleWindow } from "./plugins/PluginConsoleWindow";
 import { ProxyWindow } from "./plugins/ProxyWindow";
 import { ToolboxWindow } from "./plugins/ToolboxWindow";
@@ -1551,6 +1552,8 @@ export function WindowRouter({ kind, pluginId }: { kind: string; pluginId?: stri
       return <PreviewHost />;
     case "music":
       return <MusicWindow />;
+    case "music-queue":
+      return <MusicQueueWindow />;
     case "plugin-console":
       return <PluginHost id={pluginId ?? pluginIdOf(kind)} />;
     case "memo":

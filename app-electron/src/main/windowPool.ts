@@ -7,6 +7,7 @@ export type WindowKind =
   | "pet"
   | "preview"
   | "music"
+  | "music-queue"
   | `plugin:${string}`;
 
 export interface WindowLike {
@@ -40,6 +41,7 @@ export function windowOptions(
     pet: { width: 360, height: 520 },
     preview: { width: 1180, height: 780 },
     music: { width: 980, height: 680 },
+    "music-queue": { width: 320, height: 420 },
   } as const;
   const dimensions = size[kind as keyof typeof size] ?? { width: 960, height: 720 };
   return {

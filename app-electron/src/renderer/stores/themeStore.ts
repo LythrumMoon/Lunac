@@ -28,6 +28,20 @@ export interface ThemeTokens {
 
 export type ThemeOverrides = Partial<ThemeTokens>;
 
+/** Custom full-bleed background shared with the Music window's frosted glass. */
+export const BACKGROUND_IMAGE_KEY = "lunac.appearance.backgroundImage";
+
+function readStoredBackgroundImage(): string | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  try {
+    return window.localStorage.getItem(BACKGROUND_IMAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
 /** 3-tier graphite palette, copied from app-flutter/lib/theme.dart. */
 export const defaultThemeTokens: ThemeTokens = {
   background: "#16181b",
@@ -107,10 +121,31 @@ export function tokensToCssVariables(tokens: ThemeTokens): Record<string, string
 
 export class ThemeStore {
   private overrides: ThemeOverrides = {};
+  private backgroundImageValue: string | null = readStoredBackgroundImage();
   private listeners = new Set<(resolved: ResolvedTheme) => void>();
 
   get resolved(): ResolvedTheme {
     return resolveTheme(this.overrides);
+  }
+
+  get backgroundImage(): string | null {
+    return this.backgroundImageValue;
+  }
+
+  setBackgroundImage(image: string | null): void {
+    this.backgroundImageValue = image;
+    if (typeof window !== "undefined") {
+      try {
+        if (image) {
+          window.localStorage.setItem(BACKGROUND_IMAGE_KEY, image);
+        } else {
+          window.localStorage.removeItem(BACKGROUND_IMAGE_KEY);
+        }
+      } catch {
+        // Storage may be disabled or full; the in-memory value still applies.
+      }
+    }
+    this.commit();
   }
 
   subscribe(listener: (resolved: ResolvedTheme) => void): () => void {

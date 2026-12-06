@@ -9,6 +9,8 @@ describe("windowRoutes", () => {
     expect(routeWindow("settings")).toBe("settings");
     expect(routeWindow("pet")).toBe("pet-console");
     expect(routeWindow("preview")).toBe("preview");
+    expect(routeWindow("music")).toBe("music");
+    expect(routeWindow("music-queue")).toBe("music-queue");
     expect(routeWindow("plugin:music")).toBe("music");
     expect(routeWindow("plugin:memo")).toBe("memo");
     expect(routeWindow("plugin:ocr")).toBe("ocr");

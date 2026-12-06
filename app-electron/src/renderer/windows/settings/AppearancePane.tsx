@@ -3,7 +3,7 @@
  * mini preview, background image picker and one-click reset.
  */
 
-import { useState } from "react";
+import { useRef, useState, type ChangeEvent } from "react";
 
 import {
   readMascotMode,
@@ -12,6 +12,7 @@ import {
 } from "../launcher/CatMascot";
 import {
   resolveTheme,
+  themeStore,
   type ThemeOverrides,
   type ThemeTokens,
 } from "../../stores/themeStore";
@@ -43,9 +44,35 @@ export function AppearancePane({
   onReset,
 }: AppearancePaneProps) {
   const [overrides, setOverrides] = useState<ThemeOverrides>(initialOverrides);
-  const [image, setImage] = useState(backgroundImage);
+  const [image, setImage] = useState(backgroundImage ?? themeStore.backgroundImage);
   const [mascotMode, setMascotMode] = useState<MascotMode>(() => readMascotMode());
+  const backgroundInput = useRef<HTMLInputElement>(null);
   const resolved = resolveTheme(overrides);
+
+  const pickBackground = () => {
+    if (onPickBackground) {
+      onPickBackground();
+      return;
+    }
+    backgroundInput.current?.click();
+  };
+
+  const readBackgroundFile = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) {
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result !== "string") {
+        return;
+      }
+      setImage(reader.result);
+      themeStore.setBackgroundImage(reader.result);
+    };
+    reader.readAsDataURL(file);
+  };
 
   const update = (key: keyof ThemeTokens, value: string) => {
     if (!/^#[0-9a-f]{6}$/i.test(value.trim())) {
@@ -60,6 +87,7 @@ export function AppearancePane({
   const reset = () => {
     setOverrides({});
     setImage(null);
+    themeStore.setBackgroundImage(null);
     const result = resolveTheme({});
     onChange?.(result.tokens, []);
     onReset?.();
@@ -85,10 +113,18 @@ export function AppearancePane({
               <span className="lunac-appearance-pane__no-background">未选择背景图</span>
             )}
             <span className="lunac-settings-pane__spacer" />
+            <input
+              ref={backgroundInput}
+              type="file"
+              accept="image/*"
+              aria-label="选择背景图片文件"
+              hidden
+              onChange={readBackgroundFile}
+            />
             <button
               type="button"
               className="lunac-settings-button"
-              onClick={() => onPickBackground?.()}
+              onClick={pickBackground}
             >
               选择图片
             </button>
@@ -98,6 +134,7 @@ export function AppearancePane({
               disabled={!image}
               onClick={() => {
                 setImage(null);
+                themeStore.setBackgroundImage(null);
                 onClearBackground?.();
               }}
             >

@@ -10,6 +10,7 @@ export type RoutedWindow =
   | "pet-console"
   | "preview"
   | "music"
+  | "music-queue"
   | "memo"
   | "ocr"
   | "convert"
@@ -41,6 +42,7 @@ export function routeWindow(kind: string): RoutedWindow | null {
       return "pet-console";
     case "preview":
     case "music":
+    case "music-queue":
       return kind;
     default:
       break;
