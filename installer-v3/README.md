@@ -38,14 +38,18 @@ useful for UI development.
 
 ## Release packaging
 
-`scripts/build-release-v3.ps1` builds this crate in release mode and stages two
-files in `app-electron/release/`:
+`scripts/build-release-v3.ps1` builds this crate in release mode and stages
+three files in `app-electron/release/`:
 
 - `Lunac-<version>-win-x64-installer.exe`
+- `WebView2Loader.dll` (the WebView2 loader, staged beside the installer
+  executable; keep the two together)
 - `payload.zip` (the contents of `win-unpacked/`)
 
 The executable resolves `payload.zip` from its own directory, so the staged
-installer is directly double-click runnable after the release build.
+installer is directly double-click runnable after the release build. The
+release script also asserts that the adjacent `WebView2Loader.dll` exists and
+is non-empty, since the installer cannot start without it.
 
 ## Strategy 1 upstream extensions
 

@@ -9,8 +9,9 @@
 #   1. Pre-flight (node / npm / cargo) + version from app-electron\package.json#   2. Stop repo-local lunac / agent / lunac-daemon / electron processes only
 #   3. cargo build --release for core-agent (agent.exe), lunac-daemon, installer-v3
 #   4. npm run build + electron-builder (NSIS installer + portable x64)
-#   5. Stage installer-v3 (payload.zip + Lunac-<version>-win-x64-installer.exe)
-#      and assert staged content (daemon + agent + pet host + default tools)
+#   5. Stage installer-v3 (payload.zip + Lunac-<version>-win-x64-installer.exe
+#      + adjacent WebView2Loader.dll) and assert staged content (daemon + agent
+#      + pet host + default tools)
 #   6. Run the packaged app in --smoke mode against a v1-shaped data dir and
 #      prove config\ai.json / state\mind.db / state\chat.db are byte-identical.
 #
@@ -165,6 +166,20 @@ function New-InstallerArtifacts([string]$Version) {
     $installer = Join-Path $ReleaseDir ("Lunac-{0}-win-x64-installer.exe" -f $Version)
     $payload = Join-Path $ReleaseDir "payload.zip"
     Copy-Item -LiteralPath $built -Destination $installer -Force
+
+    # The installer is itself a WebView2 app, so WebView2Loader.dll must sit
+    # beside the executable (the same DLL is also shipped in resources\ for the
+    # daemon). Prefer the daemon release target that electron-builder consumes.
+    $loader = Join-Path $ReleaseDir "WebView2Loader.dll"
+    $loaderSource = Join-Path $Root "lunac-daemon\target\release\WebView2Loader.dll"
+    if (-not (Test-Path $loaderSource)) {
+        $loaderSource = Join-Path $unpacked "resources\WebView2Loader.dll"
+    }
+    if (-not (Test-Path $loaderSource)) {
+        throw "WebView2Loader.dll not found (daemon release target or win-unpacked\resources)."
+    }
+    Copy-Item -LiteralPath $loaderSource -Destination $loader -Force
+
     if (Test-Path $payload) { Remove-Item -LiteralPath $payload -Force }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [IO.Compression.ZipFile]::CreateFromDirectory(
@@ -173,7 +188,7 @@ function New-InstallerArtifacts([string]$Version) {
         [IO.Compression.CompressionLevel]::Optimal,
         $false
     )
-    Write-Host ("  Staged {0} + payload.zip (adjacent payload)" -f (Split-Path -Leaf $installer)) -ForegroundColor DarkGray
+    Write-Host ("  Staged {0} + WebView2Loader.dll + payload.zip (adjacent payload)" -f (Split-Path -Leaf $installer)) -ForegroundColor DarkGray
 }
 
 function Assert-PackagedContent([string]$Version) {
@@ -211,6 +226,9 @@ function Assert-PackagedContent([string]$Version) {
     $payload = Join-Path $ReleaseDir "payload.zip"
     if (-not (Test-Path $installer)) { throw "installer-v3 executable not produced: $installer" }
     if ((Get-Item -LiteralPath $installer).Length -le 0) { throw "installer-v3 executable is empty: $installer" }
+    $loader = Join-Path $ReleaseDir "WebView2Loader.dll"
+    if (-not (Test-Path $loader)) { throw "installer-v3 companion DLL not produced: $loader" }
+    if ((Get-Item -LiteralPath $loader).Length -le 0) { throw "installer-v3 companion DLL is empty: $loader" }
     if (-not (Test-Path $payload)) { throw "installer-v3 payload not produced: $payload" }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = [IO.Compression.ZipFile]::OpenRead($payload)
@@ -219,14 +237,14 @@ function Assert-PackagedContent([string]$Version) {
         foreach ($entry in $archive.Entries) {
             $entries[$entry.FullName.Replace('/', '\')] = $true
         }
-        foreach ($rel in @("Lunac.exe", "resources\app.asar", "resources\agent.exe", "resources\lunac-daemon.exe")) {
+        foreach ($rel in @("Lunac.exe", "resources\app.asar", "resources\agent.exe", "resources\lunac-daemon.exe", "resources\WebView2Loader.dll")) {
             if (-not $entries.ContainsKey($rel)) { throw "installer payload is missing: $rel" }
         }
     } finally {
         $archive.Dispose()
     }
     Write-Host "  OK: installer + portable + daemon/agent/pet/default tools staged" -ForegroundColor Green
-    Write-Host "  OK: installer-v3 executable + payload.zip (double-click runnable)" -ForegroundColor Green
+    Write-Host "  OK: installer-v3 executable + WebView2Loader.dll + payload.zip (double-click runnable)" -ForegroundColor Green
 }
 
 function Invoke-PreservationCheck {
