@@ -17,6 +17,9 @@ import catGroomSheet from "../../assets/mascot-cat-groom.png";
 import catSleepSheet from "../../assets/mascot-cat-sleep.png";
 import catStretchSheet from "../../assets/mascot-cat-stretch.png";
 import girlIdleSheet from "../../assets/mascot-girl-idle.png";
+import girlFocusSheet from "../../assets/mascot-girl-focus.png";
+import girlSleepSheet from "../../assets/mascot-girl-sleep.png";
+import girlStretchSheet from "../../assets/mascot-girl-stretch.png";
 
 export type MascotMode = "off" | "cat" | "neko-girl";
 export type MascotState =
@@ -162,7 +165,20 @@ export function CatMascot({
 
   const sheetConfig = (() => {
     if (mode === "neko-girl") {
-      return { url: girlIdleSheet, frames: 6, width: 100, height: 56, duration: "2.1s" };
+      switch (state) {
+        case "focus_alert":
+        case "launch_hop":
+          return { url: girlFocusSheet, frames: 4, width: 100, height: 56, duration: "1.4s" };
+        case "stretch":
+          return { url: girlStretchSheet, frames: 4, width: 100, height: 56, duration: "1.8s" };
+        case "loaf_sleep":
+          return { url: girlSleepSheet, frames: 4, width: 100, height: 56, duration: "2.6s" };
+        case "pet_purr":
+          return { url: girlSleepSheet, frames: 4, width: 100, height: 56, duration: "1.4s" };
+        case "groom_paw":
+        default:
+          return { url: girlIdleSheet, frames: 6, width: 100, height: 56, duration: "2.1s" };
+      }
     }
     switch (state) {
       case "focus_alert":
