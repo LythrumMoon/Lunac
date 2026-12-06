@@ -24,11 +24,32 @@ export const CHAT_READING_WIDTH = 1400;
 export const ACTIVE_TAIL_THROTTLE_MS = 60;
 const BOTTOM_BUTTON_DISTANCE = 120;
 
+/**
+ * One compact action line. `raw` keeps the verbose tool / thinking text for
+ * click-to-expand; `diffPath` / `diffLine` make edit lines jump to the diff.
+ */
+export type ChatActionKind = "analyze" | "edit" | "run" | "think";
+
+export interface ChatAction {
+  id: string;
+  kind: ChatActionKind;
+  target: string;
+  raw?: string;
+  additions?: number;
+  deletions?: number;
+  diffPath?: string;
+  diffLine?: number;
+}
+
 export interface ChatTurn {
   id: string;
   revision: number;
   user?: string;
   answer: string;
+  /** Verbose reasoning, default-collapsed into one action line. */
+  thinking?: string;
+  /** Structured tool actions, default-collapsed one-line summaries. */
+  actions?: ChatAction[];
   process?: ReactNode;
   processCount?: number;
   files?: ChangedFile[];
@@ -47,8 +68,241 @@ export interface ChatStreamProps {
   onLoadEarlier?: () => void;
   onOpenFile?: (path: string) => void;
   onOpenUrl?: (url: string) => void;
+  onOpenDiff?: (path: string, line?: number) => void;
   onCopy?: (turn: ChatTurn) => void;
   onFork?: (turn: ChatTurn) => void;
+}
+
+/** Crisp one-line label for an action row. */
+export function formatActionSummary(action: ChatAction): string {
+  switch (action.kind) {
+    case "analyze":
+      return `已分析 ${action.target}`;
+    case "edit": {
+      const hasCounts = action.additions !== undefined || action.deletions !== undefined;
+      const counts = hasCounts
+        ? ` (+${Math.max(0, action.additions ?? 0)}/-${Math.max(0, action.deletions ?? 0)})`
+        : "";
+      return `已修改 ${action.target}${counts}`;
+    }
+    case "run":
+      return `已运行 ${action.target}`;
+    case "think":
+      return `已思考 ${action.target}`;
+    default:
+      return action.target;
+  }
+}
+
+/** First meaningful line of a thinking block, clipped for a single row. */
+export function summarizeThinking(text: string, maxLength = 80): string {
+  const first = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (!first) {
+    return "";
+  }
+  if (first.length <= maxLength) {
+    return first;
+  }
+  return `${first.slice(0, Math.max(0, maxLength - 3)).trimEnd()}...`;
+}
+
+/** Thinking first, then explicit tool actions. */
+export function turnActions(turn: ChatTurn): ChatAction[] {
+  const actions: ChatAction[] = [];
+  const thinking = turn.thinking?.trim();
+  if (thinking) {
+    actions.push({
+      id: `${turn.id}:thinking`,
+      kind: "think",
+      target: summarizeThinking(thinking),
+      raw: turn.thinking,
+    });
+  }
+  actions.push(...(turn.actions ?? []));
+  return actions;
+}
+
+function toolTarget(input: Record<string, unknown>, fallback: string): string {
+  for (const key of ["file_path", "path", "command", "query", "url", "pattern"]) {
+    const value = input[key];
+    if (typeof value === "string" && value.trim()) {
+      return value.trim();
+    }
+  }
+  return fallback;
+}
+
+function actionKindForTool(name: string): ChatActionKind {
+  const tool = name.toLowerCase();
+  if (
+    tool.includes("edit") ||
+    tool.includes("write") ||
+    tool.includes("patch") ||
+    tool.includes("replace")
+  ) {
+    return "edit";
+  }
+  if (
+    tool.includes("bash") ||
+    tool.includes("shell") ||
+    tool.includes("cmd") ||
+    tool.includes("terminal") ||
+    tool === "run"
+  ) {
+    return "run";
+  }
+  return "analyze";
+}
+
+/**
+ * Fold a stream-json `tool_use` block into an action. Accepts the raw event,
+ * a `content_block`, or an assistant message carrying content blocks.
+ */
+export function actionsFromAgentEvent(event: Record<string, unknown>): ChatAction[] {
+  const blocks: Record<string, unknown>[] = [];
+  const contentBlock = event.content_block;
+  if (contentBlock && typeof contentBlock === "object") {
+    blocks.push(contentBlock as Record<string, unknown>);
+  }
+  const message = event.message;
+  if (message && typeof message === "object") {
+    const content = (message as Record<string, unknown>).content;
+    if (Array.isArray(content)) {
+      for (const block of content) {
+        if (block && typeof block === "object") {
+          blocks.push(block as Record<string, unknown>);
+        }
+      }
+    }
+  }
+  if (event.type === "tool_use") {
+    blocks.push(event);
+  }
+
+  const actions: ChatAction[] = [];
+  blocks.forEach((block, index) => {
+    if (block.type !== "tool_use") {
+      return;
+    }
+    const name = typeof block.name === "string" ? block.name : "Tool";
+    const input =
+      block.input && typeof block.input === "object"
+        ? (block.input as Record<string, unknown>)
+        : {};
+    const target = toolTarget(input, name);
+    const kind = actionKindForTool(name);
+    const id =
+      typeof block.id === "string" && block.id
+        ? block.id
+        : `tool:${name}:${target}:${index}`;
+    actions.push({
+      id,
+      kind,
+      target,
+      raw: JSON.stringify(input, null, 2),
+      diffPath: kind === "edit" && typeof input.file_path === "string" ? input.file_path : undefined,
+    });
+  });
+  return actions;
+}
+
+/** Append actions without duplicating an id already present on the turn. */
+export function mergeChatActions(
+  existing: readonly ChatAction[] | undefined,
+  incoming: readonly ChatAction[],
+): ChatAction[] {
+  const merged = [...(existing ?? [])];
+  const seen = new Set(merged.map((action) => action.id));
+  for (const action of incoming) {
+    if (seen.has(action.id)) {
+      continue;
+    }
+    seen.add(action.id);
+    merged.push(action);
+  }
+  return merged;
+}
+
+export interface ActionStreamProps {
+  actions: readonly ChatAction[];
+  onOpenDiff?: (path: string, line?: number) => void;
+}
+
+/** Antigravity-style compact action stream: one line per action, click to expand. */
+export function ActionStream({ actions, onOpenDiff }: ActionStreamProps) {
+  const [openIds, setOpenIds] = useState<ReadonlySet<string>>(() => new Set());
+  if (actions.length === 0) {
+    return null;
+  }
+  const toggle = (id: string) => {
+    setOpenIds((current) => {
+      const next = new Set(current);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  };
+  return (
+    <div className="lunac-action-stream" data-testid="action-stream">
+      {actions.map((action) => {
+        const open = openIds.has(action.id);
+        return (
+          <div
+            key={action.id}
+            className="lunac-action-row"
+            data-kind={action.kind}
+            data-open={open ? "true" : "false"}
+          >
+            <button
+              type="button"
+              className="lunac-action-row__summary"
+              aria-expanded={open}
+              aria-label={`${formatActionSummary(action)}${open ? "，收起" : "，展开"}`}
+              onClick={() => toggle(action.id)}
+            >
+              <span className="lunac-action-row__dot" aria-hidden="true" />
+              <span className="lunac-action-row__text">{formatActionSummary(action)}</span>
+              <svg
+                className="lunac-action-row__chevron"
+                width="10"
+                height="10"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M9 6l6 6l-6 6" />
+              </svg>
+            </button>
+            {action.diffPath ? (
+              <button
+                type="button"
+                className="lunac-action-row__diff"
+                aria-label={`查看差异 ${action.target}`}
+                onClick={() => onOpenDiff?.(action.diffPath!, action.diffLine)}
+              >
+                差异
+              </button>
+            ) : null}
+            {open && action.raw ? (
+              <pre className="lunac-action-row__raw" data-testid={`action-raw-${action.id}`}>
+                {action.raw}
+              </pre>
+            ) : null}
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 /**
@@ -107,12 +361,14 @@ interface TurnViewProps {
   sessionId: string;
   onOpenFile?: (path: string) => void;
   onOpenUrl?: (url: string) => void;
+  onOpenDiff?: (path: string, line?: number) => void;
   onCopy?: (turn: ChatTurn) => void;
   onFork?: (turn: ChatTurn) => void;
 }
 
-function TurnView({ turn, onOpenFile, onOpenUrl, onCopy, onFork }: TurnViewProps) {
+function TurnView({ turn, onOpenFile, onOpenUrl, onOpenDiff, onCopy, onFork }: TurnViewProps) {
   const answer = useThrottledText(turn.answer, !turn.completed);
+  const actions = turnActions(turn);
   const stats: string[] = [];
   if (turn.tokens !== undefined) {
     stats.push(`${Math.max(0, Math.round(turn.tokens))} tokens`);
@@ -136,6 +392,7 @@ function TurnView({ turn, onOpenFile, onOpenUrl, onCopy, onFork }: TurnViewProps
       {turn.processCount && turn.processCount > 0 ? (
         <TurnProcessCollapse count={turn.processCount}>{turn.process}</TurnProcessCollapse>
       ) : null}
+      <ActionStream actions={actions} onOpenDiff={onOpenDiff} />
       <div className="lunac-chat-turn__answer">
         <ChatMarkdown text={answer} onOpenFile={onOpenFile} onOpenUrl={onOpenUrl} />
       </div>
@@ -174,7 +431,8 @@ const MemoizedTurn = memo(
   (previous, next) =>
     previous.turn.id === next.turn.id &&
     previous.turn.revision === next.turn.revision &&
-    previous.sessionId === next.sessionId,
+    previous.sessionId === next.sessionId &&
+    previous.onOpenDiff === next.onOpenDiff,
 );
 
 export function ChatStream({
@@ -186,6 +444,7 @@ export function ChatStream({
   onLoadEarlier,
   onOpenFile,
   onOpenUrl,
+  onOpenDiff,
   onCopy,
   onFork,
 }: ChatStreamProps) {
@@ -249,6 +508,7 @@ export function ChatStream({
               sessionId={sessionId}
               onOpenFile={onOpenFile}
               onOpenUrl={onOpenUrl}
+              onOpenDiff={onOpenDiff}
               onCopy={onCopy}
               onFork={onFork}
             />
@@ -259,6 +519,7 @@ export function ChatStream({
               sessionId={sessionId}
               onOpenFile={onOpenFile}
               onOpenUrl={onOpenUrl}
+              onOpenDiff={onOpenDiff}
               onCopy={onCopy}
               onFork={onFork}
             />

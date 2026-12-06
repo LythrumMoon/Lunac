@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AdvisoryStore } from "../src/renderer/stores/advisoryStore";
 import type { ChatSessionMeta } from "../src/renderer/stores/chatStore";
+import { buildUniversalSearchItems } from "../src/renderer/components/UniversalSearch";
 import { ChatWindow, CHAT_SPLIT_MS, DEFAULT_PROMPT_CHIPS } from "../src/renderer/windows/chat/ChatWindow";
 import type { ChatTurn } from "../src/renderer/windows/chat/ChatStream";
 
@@ -214,5 +215,36 @@ describe("ChatWindow approvals and side chat", () => {
   it("mounts the side chat drawer when provided", () => {
     renderWindow({ sideChat: <div data-testid="side-chat-slot">side</div> });
     expect(screen.getByTestId("side-chat-slot")).toBeTruthy();
+  });
+});
+
+describe("ChatWindow universal search", () => {
+  const searchItems = buildUniversalSearchItems({
+    sessions: [{ id: "s1", title: "Session one", workspace: "D:/proj" }],
+  });
+
+  it("opens the search overlay from the header and selects a session", () => {
+    const onSearchSelect = vi.fn();
+    renderWindow({ searchItems, onSearchSelect });
+    fireEvent.click(screen.getByRole("button", { name: "全局搜索" }));
+    expect(screen.getByRole("dialog", { name: "全局搜索" })).toBeTruthy();
+
+    fireEvent.click(within(screen.getByRole("listbox")).getByText("Session one"));
+    expect(onSearchSelect).toHaveBeenCalledWith(
+      expect.objectContaining({ source: "session", sessionId: "s1" }),
+    );
+  });
+
+  it("supports a controlled search overlay", () => {
+    const onSearchOpenChange = vi.fn();
+    renderWindow({ searchItems, searchOpen: true, onSearchOpenChange });
+    expect(screen.getByRole("dialog", { name: "全局搜索" })).toBeTruthy();
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Escape" });
+    expect(onSearchOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("hides the trigger when no search items are supplied", () => {
+    renderWindow();
+    expect(screen.queryByRole("button", { name: "全局搜索" })).toBeNull();
   });
 });

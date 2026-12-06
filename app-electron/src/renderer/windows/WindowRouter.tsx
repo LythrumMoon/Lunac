@@ -7,9 +7,19 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { DaemonClient, agentWsUrl } from "../api/daemonClient";
 import type { DaemonHandshake } from "../api/types";
+import {
+  buildUniversalSearchItems,
+  type ChangeReviewFile,
+  type ChangeReviewLine,
+  type UniversalSearchItem,
+} from "../components/UniversalSearch";
 import type { ChatSessionMeta } from "../stores/chatStore";
 import { ChatWindow } from "./chat/ChatWindow";
-import type { ChatTurn } from "./chat/ChatStream";
+import {
+  actionsFromAgentEvent,
+  mergeChatActions,
+  type ChatTurn,
+} from "./chat/ChatStream";
 import { LauncherWindow } from "./launcher/LauncherWindow";
 import type { LauncherResult } from "./launcher/ResultList";
 import { PetConsole } from "./pet/PetConsole";
@@ -288,6 +298,29 @@ function ChatHost() {
   const [running, setRunning] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
 
+  const searchItems = useMemo(
+    () =>
+      buildUniversalSearchItems({
+        sessions: sessions.map((session) => ({
+          id: session.id,
+          title: session.title,
+          workspace: session.workspace,
+        })),
+      }),
+    [sessions],
+  );
+
+  const activeModifiedFiles = useMemo(
+    () => sessions.find((session) => session.id === activeSessionId)?.modifiedFiles ?? [],
+    [sessions, activeSessionId],
+  );
+
+  const onSearchSelect = useCallback((item: UniversalSearchItem) => {
+    if (item.source === "session" && item.sessionId) {
+      setActiveSessionId(item.sessionId);
+    }
+  }, []);
+
   useEffect(() => {
     if (!client) {
       return;
@@ -395,6 +428,23 @@ function ChatHost() {
             return [...current, { id: `turn-${Date.now()}`, revision: 0, answer: text }];
           });
         }
+        const actions = actionsFromAgentEvent(ev);
+        if (actions.length > 0) {
+          setTurns((current) => {
+            const last = current[current.length - 1];
+            if (!last) {
+              return current;
+            }
+            return [
+              ...current.slice(0, -1),
+              {
+                ...last,
+                revision: last.revision + 1,
+                actions: mergeChatActions(last.actions, actions),
+              },
+            ];
+          });
+        }
         if (ev.type === "result" || ev.type === "turn_end" || ev.subtype === "success") {
           setRunning(false);
           setTurns((current) => {
@@ -471,7 +521,9 @@ function ChatHost() {
       onSend={send}
       onStop={stop}
       running={running}
-      preview={<PreviewHost />}
+      searchItems={searchItems}
+      onSearchSelect={onSearchSelect}
+      preview={<PreviewHost modifiedFiles={activeModifiedFiles} />}
       onClose={() => window.lunac?.closeWindow("chat").catch(() => {})}
     />
   );
@@ -481,9 +533,57 @@ function PetHost() {
   return <PetConsole />;
 }
 
-function PreviewHost() {
+function PreviewHost({ modifiedFiles = [] }: { modifiedFiles?: readonly string[] }) {
   const { client } = useDaemonConnection();
   const [projects, setProjects] = useState<WorkspaceProject[]>([]);
+  const [hunks, setHunks] = useState<ChangeReviewFile[]>([]);
+
+  useEffect(() => {
+    if (!client || modifiedFiles.length === 0) {
+      setHunks([]);
+      return;
+    }
+    let cancelled = false;
+    const paths = modifiedFiles.slice(0, 24);
+    Promise.all(
+      paths.map(async (path) => {
+        try {
+          const diff = await client.getJson<{
+            ok?: boolean;
+            lines?: Array<{
+              kind?: string;
+              text?: string;
+              old_line?: number | null;
+              new_line?: number | null;
+            }>;
+          }>(`/api/review/diff?session=&path=${encodeURIComponent(path)}`);
+          if (!diff?.ok || !Array.isArray(diff.lines)) {
+            return null;
+          }
+          const lines: ChangeReviewLine[] = diff.lines.map((line) => ({
+            kind: line.kind,
+            text: line.text,
+            oldLine: line.old_line ?? undefined,
+            newLine: line.new_line ?? undefined,
+          }));
+          return { path, lines } satisfies ChangeReviewFile;
+        } catch {
+          return null;
+        }
+      }),
+    ).then((entries) => {
+      if (!cancelled) {
+        setHunks(
+          entries.filter(
+            (entry): entry is { path: string; lines: ChangeReviewLine[] } => entry !== null,
+          ),
+        );
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, modifiedFiles]);
 
   useEffect(() => {
     if (!client) {
@@ -528,7 +628,7 @@ function PreviewHost() {
     };
   }, [client]);
 
-  return <PreviewPanel projects={projects} />;
+  return <PreviewPanel projects={projects} searchHunks={hunks} />;
 }
 
 const SEARCH_ENGINES = [

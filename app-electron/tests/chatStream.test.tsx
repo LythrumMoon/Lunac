@@ -11,9 +11,16 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   ACTIVE_TAIL_THROTTLE_MS,
+  ActionStream,
   CHAT_READING_WIDTH,
   ChatStream,
+  actionsFromAgentEvent,
+  formatActionSummary,
+  mergeChatActions,
+  summarizeThinking,
+  turnActions,
   useThrottledText,
+  type ChatAction,
   type ChatTurn,
 } from "../src/renderer/windows/chat/ChatStream";
 
@@ -163,5 +170,94 @@ describe("ChatStream", () => {
     expect(button).toBeTruthy();
     fireEvent.click(button);
     expect(scrollTo).toHaveBeenCalledWith({ top: 1000, behavior: "smooth" });
+  });
+});
+
+describe("compact action stream", () => {
+  const actions: ChatAction[] = [
+    { id: "a1", kind: "analyze", target: "src/app.ts", raw: "Read src/app.ts (120 lines)" },
+    {
+      id: "a2",
+      kind: "edit",
+      target: "src/app.ts",
+      additions: 3,
+      deletions: 1,
+      raw: "--- old\n+++ new",
+      diffPath: "src/app.ts",
+      diffLine: 12,
+    },
+    { id: "a3", kind: "run", target: "npm test", raw: "PASS 42 tests" },
+  ];
+
+  it("formats crisp single-line summaries", () => {
+    expect(formatActionSummary(actions[0])).toBe("已分析 src/app.ts");
+    expect(formatActionSummary(actions[1])).toBe("已修改 src/app.ts (+3/-1)");
+    expect(formatActionSummary(actions[2])).toBe("已运行 npm test");
+    expect(formatActionSummary({ id: "t", kind: "think", target: "plan" })).toBe("已思考 plan");
+    expect(
+      formatActionSummary({ id: "e", kind: "edit", target: "a.ts" }),
+    ).toBe("已修改 a.ts");
+  });
+
+  it("collapses raw text by default and expands on click", () => {
+    render(<ActionStream actions={actions} />);
+    expect(screen.getByText("已分析 src/app.ts")).toBeTruthy();
+    expect(screen.queryByTestId("action-raw-a1")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /已分析 src\/app\.ts/ }));
+    expect(screen.getByTestId("action-raw-a1").textContent).toContain("Read src/app.ts");
+    fireEvent.click(screen.getByRole("button", { name: /已分析 src\/app\.ts/ }));
+    expect(screen.queryByTestId("action-raw-a1")).toBeNull();
+  });
+
+  it("jumps to the diff from edit lines", () => {
+    const onOpenDiff = vi.fn();
+    render(<ActionStream actions={actions} onOpenDiff={onOpenDiff} />);
+    fireEvent.click(screen.getByRole("button", { name: "查看差异 src/app.ts" }));
+    expect(onOpenDiff).toHaveBeenCalledWith("src/app.ts", 12);
+  });
+
+  it("default-collapses thinking inside a chat turn", () => {
+    const turn: ChatTurn = {
+      id: "t2",
+      revision: 0,
+      answer: "done",
+      completed: true,
+      thinking: "First line of reasoning\nsecond line",
+    };
+    render(<ChatStream sessionId="s1" turns={[turn]} />);
+    expect(screen.getByText("已思考 First line of reasoning")).toBeTruthy();
+    expect(screen.queryByTestId("action-raw-t2:thinking")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /已思考 First line of reasoning/ }));
+    expect(screen.getByTestId("action-raw-t2:thinking").textContent).toContain("second line");
+  });
+
+  it("summarizes and merges tool actions without duplicates", () => {
+    expect(summarizeThinking("\n  first  \nsecond", 80)).toBe("first");
+    expect(summarizeThinking("x".repeat(20), 10)).toBe("xxxxxxx...");
+    const turn: ChatTurn = {
+      id: "t3",
+      revision: 0,
+      answer: "",
+      thinking: "hmm",
+      actions: [{ id: "x", kind: "run", target: "ls" }],
+    };
+    expect(turnActions(turn).map((action) => action.id)).toEqual(["t3:thinking", "x"]);
+
+    const parsed = actionsFromAgentEvent({
+      type: "tool_use",
+      id: "tool-1",
+      name: "Edit",
+      input: { file_path: "src/a.ts", old_string: "a", new_string: "b" },
+    });
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0]).toMatchObject({
+      id: "tool-1",
+      kind: "edit",
+      target: "src/a.ts",
+      diffPath: "src/a.ts",
+    });
+    const merged = mergeChatActions([parsed[0]], parsed);
+    expect(merged).toHaveLength(1);
   });
 });

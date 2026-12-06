@@ -12,6 +12,11 @@
 
 import { useState, type ReactNode } from "react";
 
+import {
+  UniversalSearch,
+  UniversalSearchTrigger,
+  type UniversalSearchItem,
+} from "../../components/UniversalSearch";
 import type { AdvisorySeverity, AdvisoryStore } from "../../stores/advisoryStore";
 import {
   activityForSession,
@@ -60,8 +65,16 @@ export interface ChatWindowProps {
   onLoadEarlier?: () => void;
   onOpenFile?: (path: string) => void;
   onOpenUrl?: (url: string) => void;
+  onOpenDiff?: (path: string, line?: number) => void;
   onCopy?: (turn: ChatTurn) => void;
   onFork?: (turn: ChatTurn) => void;
+
+  /** Universal workspace search items; the trigger is hidden when omitted. */
+  searchItems?: readonly UniversalSearchItem[];
+  onSearchSelect?: (item: UniversalSearchItem) => void;
+  searchOpen?: boolean;
+  defaultSearchOpen?: boolean;
+  onSearchOpenChange?: (open: boolean) => void;
 
   value: string;
   onChange: (value: string) => void;
@@ -118,8 +131,14 @@ export function ChatWindow({
   onLoadEarlier,
   onOpenFile,
   onOpenUrl,
+  onOpenDiff,
   onCopy,
   onFork,
+  searchItems,
+  onSearchSelect,
+  searchOpen,
+  defaultSearchOpen = false,
+  onSearchOpenChange,
   value,
   onChange,
   onSend,
@@ -151,7 +170,9 @@ export function ChatWindow({
   visible = true,
 }: ChatWindowProps) {
   const [internalOpen, setInternalOpen] = useState(defaultPreviewOpen);
+  const [internalSearchOpen, setInternalSearchOpen] = useState(defaultSearchOpen);
   const open = previewOpen ?? internalOpen;
+  const searchIsOpen = searchOpen ?? internalSearchOpen;
   const empty = turns.length === 0 && value.trim().length === 0;
 
   const activeId = activeSessionId ?? sessionId;
@@ -188,6 +209,13 @@ export function ChatWindow({
     request?.catch(() => {});
   };
 
+  const setSearchOpen = (next: boolean) => {
+    if (searchOpen === undefined) {
+      setInternalSearchOpen(next);
+    }
+    onSearchOpenChange?.(next);
+  };
+
   const headerLeading = (
     <div className="lunac-chat-window__leading">
       {advisoryStore ? (
@@ -196,6 +224,9 @@ export function ChatWindow({
           onOpenPanel={onOpenAdvisoryPanel}
           onOpenSeverity={onOpenAdvisorySeverity}
         />
+      ) : null}
+      {searchItems ? (
+        <UniversalSearchTrigger onPressed={() => setSearchOpen(true)} />
       ) : null}
       <button
         type="button"
@@ -246,6 +277,7 @@ export function ChatWindow({
                   onLoadEarlier={onLoadEarlier}
                   onOpenFile={onOpenFile}
                   onOpenUrl={onOpenUrl}
+                  onOpenDiff={onOpenDiff}
                   onCopy={onCopy}
                   onFork={onFork}
                 />
@@ -369,6 +401,15 @@ export function ChatWindow({
 
         {sideChat}
       </div>
+
+      {searchItems ? (
+        <UniversalSearch
+          open={searchIsOpen}
+          items={searchItems}
+          onClose={() => setSearchOpen(false)}
+          onSelect={(item) => onSearchSelect?.(item)}
+        />
+      ) : null}
     </section>
   );
 }

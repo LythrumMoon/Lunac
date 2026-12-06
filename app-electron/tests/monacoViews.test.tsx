@@ -153,4 +153,17 @@ describe("MonacoDiffView", () => {
     expect(screen.getByTestId("monaco-fallback")).toBeTruthy();
     expect(screen.queryByTestId("diff-fallback")).toBeNull();
   });
+
+  it("jumps to the hunk containing focusLine", () => {
+    render(
+      <MonacoDiffView
+        path="a.ts"
+        original={"a\nb\nc\nd\ne"}
+        modified={"a\nX\nc\nd\nY"}
+        focusLine={5}
+        monacoLoader={null}
+      />,
+    );
+    expect(screen.getByText("2 / 2")).toBeTruthy();
+  });
 });

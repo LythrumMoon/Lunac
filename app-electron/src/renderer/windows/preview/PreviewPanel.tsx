@@ -3,9 +3,18 @@
  * draggable tabs and persistent open-tab state across hide/reopen.
  */
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { HoverRevealButton } from "../../components/HoverRevealButton";
+import {
+  UniversalSearch,
+  UniversalSearchTrigger,
+  buildUniversalSearchItems,
+  useUniversalSearchShortcut,
+  type BuiltinCommandId,
+  type ChangeReviewFile,
+  type UniversalSearchItem,
+} from "../../components/UniversalSearch";
 import {
   TabBar,
   reorderPreviewTabs,
@@ -128,6 +137,15 @@ export interface PreviewPanelProps {
   onOpenPicker?: () => void;
   onOpenTerminal?: () => void;
   onOpenSession?: (sessionId: string) => void;
+  /** Modified file line hunks (change_review) indexed by universal search. */
+  searchHunks?: readonly ChangeReviewFile[];
+  /** Hunk selection: jump straight to this line in the Monaco diff. */
+  onOpenDiff?: (path: string, line?: number) => void;
+  /** Delegates the top-bar search trigger to an outer shell overlay. */
+  onOpenSearch?: () => void;
+  onRunSearchCommand?: (command: BuiltinCommandId) => void;
+  /** Ctrl+P binding (default on). */
+  searchShortcut?: boolean;
   renderTab?: (tab: PreviewTab) => ReactNode;
   className?: string;
 }
@@ -196,6 +214,11 @@ export function PreviewPanel({
   onOpenPicker,
   onOpenTerminal,
   onOpenSession,
+  searchHunks,
+  onOpenDiff,
+  onOpenSearch,
+  onRunSearchCommand,
+  searchShortcut = true,
   renderTab,
   className,
 }: PreviewPanelProps) {
@@ -216,6 +239,36 @@ export function PreviewPanel({
   const [activeId, setActiveId] = useState(bootstrap.current.active);
   const [menu, setMenu] = useState<PreviewAction | null>(null);
   const [sidebarVisible, setSidebarVisible] = useState(defaultSidebarVisible);
+  const [searchOpen, setSearchOpen] = useState(false);
+
+  const openSearch = () => {
+    if (onOpenSearch) {
+      onOpenSearch();
+    } else {
+      setSearchOpen(true);
+    }
+  };
+  useUniversalSearchShortcut(openSearch, searchShortcut && visible);
+
+  const searchItems = useMemo(
+    () =>
+      buildUniversalSearchItems({
+        sessions: projects.flatMap((project) =>
+          project.sessions.map((session) => ({
+            id: session.id,
+            title: session.title,
+            workspace: project.workspace,
+          })),
+        ),
+        files: projects.flatMap((project) =>
+          project.sessions.flatMap((session) =>
+            session.files.map((file) => ({ path: file.path })),
+          ),
+        ),
+        hunks: searchHunks,
+      }),
+    [projects, searchHunks],
+  );
 
   useEffect(() => {
     if (storageKey) {
@@ -272,6 +325,69 @@ export function PreviewPanel({
 
   const reorder = (from: number, to: number) => {
     setTabs((current) => reorderPreviewTabs(current, from, to));
+  };
+
+  const handleSearchSelect = (item: UniversalSearchItem) => {
+    if (item.source === "session" && item.sessionId) {
+      onOpenSession?.(item.sessionId);
+      return;
+    }
+    if (item.source === "file" && item.path) {
+      openFile(item.path);
+      return;
+    }
+    if (item.source === "hunk" && item.path) {
+      if (onOpenDiff) {
+        onOpenDiff(item.path, item.line);
+      } else {
+        openFile(item.path);
+      }
+      return;
+    }
+    if (item.source !== "command" || !item.command) {
+      return;
+    }
+    if (onRunSearchCommand) {
+      onRunSearchCommand(item.command);
+      return;
+    }
+    switch (item.command) {
+      case "review":
+        setActiveId(WORKSPACE_TAB.id);
+        break;
+      case "open-file":
+        onOpenPicker?.();
+        break;
+      case "terminal":
+        openTerminal();
+        break;
+      case "browser": {
+        const target = activeTab.target;
+        if (!target) {
+          break;
+        }
+        const id = `url:${target}`;
+        setTabs((current) =>
+          current.some((tab) => tab.id === id)
+            ? current
+            : [
+                ...current,
+                {
+                  id,
+                  title: `预览 ${tabTitleFromPath(target)}`,
+                  kind: "url",
+                  target,
+                },
+              ],
+        );
+        setActiveId(id);
+        break;
+      }
+      case "side-question":
+        break;
+      default:
+        break;
+    }
   };
 
   const sessions = projects.flatMap((project) =>
@@ -367,6 +483,7 @@ export function PreviewPanel({
           {(["file", "terminal", "session", "sidebar"] as PreviewAction[]).map(actionButton)}
         </div>
         <span className="lunac-preview-panel__spacer" />
+        <UniversalSearchTrigger onPressed={openSearch} />
       </header>
 
       <div className="lunac-preview-panel__body">
@@ -446,6 +563,15 @@ export function PreviewPanel({
           </div>
         </div>
       </div>
+
+      {!onOpenSearch ? (
+        <UniversalSearch
+          open={searchOpen}
+          items={searchItems}
+          onClose={() => setSearchOpen(false)}
+          onSelect={handleSearchSelect}
+        />
+      ) : null}
     </section>
   );
 }

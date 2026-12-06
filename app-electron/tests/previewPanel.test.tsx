@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PreviewPanel, WORKSPACE_TAB } from "../src/renderer/windows/preview/PreviewPanel";
 import type { PreviewTab } from "../src/renderer/windows/preview/TabBar";
 import type { WorkspaceProject } from "../src/renderer/windows/preview/WorkspaceTree";
+import type { ChangeReviewFile } from "../src/renderer/components/UniversalSearch";
 
 const projects: WorkspaceProject[] = [
   {
@@ -211,5 +212,65 @@ describe("PreviewPanel workspace tree and empty state", () => {
     fireEvent.click(screen.getByRole("button", { name: "打开终端" }));
     expect(onOpenTerminal).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("tab", { name: "终端" })).toBeTruthy();
+  });
+});
+
+describe("PreviewPanel universal search", () => {
+  const hunks: ChangeReviewFile[] = [
+    {
+      path: "D:/work/lunac/a.ts",
+      lines: [
+        { kind: "same", text: "untouched", oldLine: 1, newLine: 1 },
+        { kind: "add", text: "const changed = 1;", newLine: 7 },
+      ],
+    },
+  ];
+
+  it("opens from the top bar and from Ctrl+P", () => {
+    render(<PreviewPanel projects={projects} storageKey={null} />);
+    fireEvent.click(screen.getByRole("button", { name: "全局搜索" }));
+    expect(screen.getByRole("dialog", { name: "全局搜索" })).toBeTruthy();
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    fireEvent.keyDown(window, { key: "p", ctrlKey: true });
+    expect(screen.getByRole("dialog", { name: "全局搜索" })).toBeTruthy();
+  });
+
+  it("searches sessions, files, commands and hunks, then jumps to the diff line", () => {
+    const onOpenDiff = vi.fn();
+    render(
+      <PreviewPanel
+        projects={projects}
+        storageKey={null}
+        searchHunks={hunks}
+        onOpenDiff={onOpenDiff}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "全局搜索" }));
+    const input = screen.getByRole("combobox", { name: "全局搜索输入" });
+
+    fireEvent.change(input, { target: { value: "Session A" } });
+    expect(screen.getByText("Session A")).toBeTruthy();
+
+    fireEvent.change(input, { target: { value: "b.ts" } });
+    expect(screen.getByText("b.ts")).toBeTruthy();
+
+    fireEvent.change(input, { target: { value: "Terminal" } });
+    expect(screen.getByText("Terminal")).toBeTruthy();
+
+    fireEvent.change(input, { target: { value: "changed" } });
+    fireEvent.click(screen.getByText("+const changed = 1;"));
+    expect(onOpenDiff).toHaveBeenCalledWith("D:/work/lunac/a.ts", 7);
+  });
+
+  it("delegates the trigger to an outer shell when asked", () => {
+    const onOpenSearch = vi.fn();
+    render(
+      <PreviewPanel projects={projects} storageKey={null} onOpenSearch={onOpenSearch} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "全局搜索" }));
+    expect(onOpenSearch).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 });

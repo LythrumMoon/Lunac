@@ -6457,3 +6457,288 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   color: var(--lunac-accent);
   background: rgba(207, 200, 187, 0.12);
 }
+
+/* ------------------------------------------------------------------ */
+/* VP-09 Compact Action Stream                                         */
+/* ------------------------------------------------------------------ */
+
+.lunac-action-stream {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 4px 0 8px;
+}
+
+.lunac-action-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  flex-wrap: wrap;
+}
+
+.lunac-action-row__summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  max-width: 100%;
+  height: 24px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-action-row__summary:hover {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--lunac-text-dim);
+}
+
+.lunac-action-row__dot {
+  width: 5px;
+  height: 5px;
+  flex: none;
+  border-radius: 999px;
+  background: var(--lunac-accent);
+  opacity: 0.7;
+}
+
+.lunac-action-row[data-kind="edit"] .lunac-action-row__dot {
+  background: var(--lunac-success);
+}
+
+.lunac-action-row[data-kind="run"] .lunac-action-row__dot {
+  background: var(--lunac-info);
+}
+
+.lunac-action-row[data-kind="think"] .lunac-action-row__dot {
+  background: var(--lunac-warning);
+}
+
+.lunac-action-row__text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-action-row__chevron {
+  flex: none;
+  opacity: 0.55;
+  transition: transform var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-action-row[data-open="true"] .lunac-action-row__chevron {
+  transform: rotate(90deg);
+}
+
+.lunac-action-row__diff {
+  height: 22px;
+  padding: 0 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-accent);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.lunac-action-row__diff:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+}
+
+.lunac-action-row__raw {
+  flex-basis: 100%;
+  margin: 2px 0 4px 20px;
+  padding: 8px 10px;
+  max-height: 220px;
+  overflow: auto;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-nav);
+  color: var(--lunac-text-dim);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ------------------------------------------------------------------ */
+/* VP-09 Universal Workspace Search                                    */
+/* ------------------------------------------------------------------ */
+
+.lunac-universal-search-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+
+.lunac-universal-search-trigger:hover {
+  border-color: rgba(var(--lunac-accent-rgb), 0.36);
+  background: rgba(var(--lunac-accent-rgb), 0.08);
+  color: var(--lunac-text);
+}
+
+.lunac-universal-search-trigger__hint,
+.lunac-universal-search__hint {
+  padding: 1px 5px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--lunac-text-muted);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.lunac-universal-search {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 12vh;
+  pointer-events: none;
+}
+
+.lunac-universal-search__backdrop {
+  position: absolute;
+  inset: 0;
+  border: 0;
+  background: var(--lunac-scrim);
+  cursor: default;
+  pointer-events: auto;
+}
+
+.lunac-universal-search__panel {
+  position: relative;
+  z-index: 1;
+  width: min(680px, 88vw);
+  max-height: 62vh;
+  display: flex;
+  flex-direction: column;
+  border: var(--lunac-border-width) solid rgba(255, 255, 255, 0.16);
+  border-radius: 12px;
+  background: var(--lunac-surface-raised);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
+  overflow: hidden;
+  pointer-events: auto;
+}
+
+.lunac-universal-search__field {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 46px;
+  padding: 0 14px;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-border);
+  color: var(--lunac-text-muted);
+  flex: none;
+}
+
+.lunac-universal-search__input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--lunac-text);
+  font-size: 13.5px;
+}
+
+.lunac-universal-search__input::placeholder {
+  color: var(--lunac-text-muted);
+}
+
+.lunac-universal-search__results {
+  margin: 0;
+  padding: 6px;
+  list-style: none;
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.lunac-universal-search__result {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border: var(--lunac-border-width) solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--lunac-text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-universal-search__result[data-active="true"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.22);
+  background: rgba(var(--lunac-accent-rgb), 0.09);
+}
+
+.lunac-universal-search__badge {
+  flex: none;
+  min-width: 38px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  text-align: center;
+}
+
+.lunac-universal-search__badge[data-source="command"] {
+  color: var(--lunac-accent);
+}
+
+.lunac-universal-search__badge[data-source="hunk"] {
+  color: var(--lunac-success);
+}
+
+.lunac-universal-search__text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.lunac-universal-search__title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+}
+
+.lunac-universal-search__subtitle {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+}
+
+.lunac-universal-search__empty {
+  padding: 18px 12px;
+  color: var(--lunac-text-muted);
+  font-size: 12px;
+  text-align: center;
+}
+

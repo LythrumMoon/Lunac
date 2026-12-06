@@ -108,6 +108,31 @@ export function countDiffHunks(rows: readonly DiffRow[]): number {
   return hunks;
 }
 
+/** First line number of every changed region (new side, falling back to old). */
+export function diffHunkStartLines(rows: readonly DiffRow[]): number[] {
+  const starts: number[] = [];
+  let inside = false;
+  for (const row of rows) {
+    const changed = row.kind !== "same";
+    if (changed && !inside) {
+      starts.push(row.rightNo ?? row.leftNo ?? 1);
+    }
+    inside = changed;
+  }
+  return starts;
+}
+
+/** Which hunk contains `line` (0-based); the last hunk at or before it. */
+export function hunkIndexForLine(rows: readonly DiffRow[], line: number): number {
+  let target = 0;
+  diffHunkStartLines(rows).forEach((start, index) => {
+    if (start <= line) {
+      target = index;
+    }
+  });
+  return target;
+}
+
 export interface MonacoDiffViewProps {
   path: string;
   original: string;
@@ -116,6 +141,8 @@ export interface MonacoDiffViewProps {
   inline?: boolean;
   dirty?: boolean;
   missingSnapshot?: boolean;
+  /** Jump to the hunk containing this line (1-based), e.g. from universal search. */
+  focusLine?: number;
   banner?: string;
   monacoLoader?: MonacoLoader | null;
   onChange?: (value: string) => void;
@@ -134,6 +161,7 @@ export function MonacoDiffView({
   inline = false,
   dirty = false,
   missingSnapshot = false,
+  focusLine,
   banner = NO_SNAPSHOT_BANNER,
   monacoLoader = loadMonaco,
   onChange,
@@ -149,6 +177,13 @@ export function MonacoDiffView({
   const [monacoReady, setMonacoReady] = useState(false);
   const rows = computeLineDiff(original, modified);
   const hunks = countDiffHunks(rows);
+
+  useEffect(() => {
+    if (focusLine === undefined) {
+      return;
+    }
+    setHunkIndex(hunkIndexForLine(computeLineDiff(original, modified), focusLine));
+  }, [focusLine, original, modified]);
 
   useEffect(() => {
     if (missingSnapshot || mode !== "diff" || !monacoLoader) {
