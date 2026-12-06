@@ -18,20 +18,20 @@ mod win {
     use std::thread;
 
     use lunac_installer::{
-        detect_mode, ensure_layout, install_payload, migrate_legacy, preserved_data,
-        uninstall_script, write_pending_install, write_preferences, ExtensionChoice, InstallMode,
-        Preferences, LAYOUT_PREVIEW, PRODUCT_NAME, PRODUCT_VERSION, UPSTREAM_EXTENSIONS,
+        detect_mode, ensure_layout, has_embedded_zip, install_payload, migrate_legacy,
+        preserved_data, uninstall_script, write_pending_install, write_preferences, ExtensionChoice,
+        InstallMode, Preferences, LAYOUT_PREVIEW, PRODUCT_NAME, PRODUCT_VERSION, UPSTREAM_EXTENSIONS,
     };
     use serde_json::{json, Value};
     use webview2_com::Microsoft::Web::WebView2::Win32::{
-        CreateCoreWebView2Environment, ICoreWebView2, ICoreWebView2Controller,
+        ICoreWebView2, ICoreWebView2Controller, ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,
         ICoreWebView2Environment,
     };
     use webview2_com::{
         CoTaskMemPWSTR, CreateCoreWebView2ControllerCompletedHandler,
         CreateCoreWebView2EnvironmentCompletedHandler, WebMessageReceivedEventHandler,
     };
-    use windows::core::{Interface, HSTRING, PCWSTR, PWSTR};
+    use windows::core::{Interface, HSTRING, PCSTR, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
         COLORREF, E_POINTER, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
     };
@@ -41,7 +41,7 @@ mod win {
         CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER,
         COINIT_APARTMENTTHREADED,
     };
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     use windows::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
         KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -60,6 +60,11 @@ mod win {
     };
 
     const HTML: &str = include_str!("ui/index.html");
+    /// WebView2Loader.dll baked into the installer by build.rs. It is written to
+    /// %TEMP% at runtime and loaded with LoadLibraryW, so the executable has no
+    /// PE import for it and works when moved away from any companion DLL.
+    const WEBVIEW2_LOADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/WebView2Loader.dll"));
+    const WEBVIEW2_LOADER_DIR: &str = "lunac-installer-v3";
     const WINDOW_WIDTH: i32 = 640;
     const WINDOW_HEIGHT: i32 = 460;
     const WINDOW_CLASS: &str = "LunacInstallerV3";
@@ -269,10 +274,7 @@ mod win {
         let environment: ICoreWebView2Environment = {
             let (tx, rx) = mpsc::channel();
             CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
-                Box::new(|handler| unsafe {
-                    CreateCoreWebView2Environment(&handler)
-                        .map_err(webview2_com::Error::WindowsError)
-                }),
+                Box::new(create_environment),
                 Box::new(move |error, environment| {
                     error?;
                     let _ = tx.send(
@@ -303,6 +305,68 @@ mod win {
         rx.recv()
             .map_err(|_| "WebView2 controller channel closed".to_string())?
             .map_err(|error| format!("WebView2 controller: {error}"))
+    }
+
+    type CreateEnvironmentFn =
+        unsafe extern "system" fn(*mut std::ffi::c_void) -> windows::core::HRESULT;
+    type CreateEnvironmentWithOptionsFn = unsafe extern "system" fn(
+        PCWSTR,
+        PCWSTR,
+        *mut std::ffi::c_void,
+        *mut std::ffi::c_void,
+    ) -> windows::core::HRESULT;
+
+    /// Call WebView2Loader.dll through GetProcAddress instead of a static
+    /// import, so lunac-installer.exe has no PE dependency on the DLL.
+    fn create_environment(
+        handler: ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,
+    ) -> webview2_com::Result<()> {
+        let dll = ensure_webview2_loader().map_err(webview2_com::Error::CallbackError)?;
+        let wide = wide_string(&dll.display().to_string());
+        let module = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }
+            .map_err(webview2_com::Error::WindowsError)?;
+        let raw = Interface::as_raw(&handler);
+        unsafe {
+            if let Some(proc) = GetProcAddress(
+                module,
+                PCSTR(b"CreateCoreWebView2EnvironmentWithOptions\0".as_ptr()),
+            ) {
+                let create: CreateEnvironmentWithOptionsFn = std::mem::transmute(proc);
+                return create(PCWSTR::null(), PCWSTR::null(), std::ptr::null_mut(), raw)
+                    .ok()
+                    .map_err(webview2_com::Error::WindowsError);
+            }
+            if let Some(proc) =
+                GetProcAddress(module, PCSTR(b"CreateCoreWebView2Environment\0".as_ptr()))
+            {
+                let create: CreateEnvironmentFn = std::mem::transmute(proc);
+                return create(raw)
+                    .ok()
+                    .map_err(webview2_com::Error::WindowsError);
+            }
+        }
+        Err(webview2_com::Error::CallbackError(
+            "WebView2Loader.dll does not export CreateCoreWebView2Environment".to_string(),
+        ))
+    }
+
+    /// Extract the embedded WebView2Loader.dll to %TEMP%, reusing an identical
+    /// copy so repeated runs do not rewrite the file.
+    fn ensure_webview2_loader() -> Result<PathBuf, String> {
+        let dir = std::env::temp_dir().join(WEBVIEW2_LOADER_DIR);
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| format!("create {}: {error}", dir.display()))?;
+        let path = dir.join("WebView2Loader.dll");
+        let up_to_date = std::fs::read(&path)
+            .ok()
+            .as_deref()
+            .map(|bytes| bytes == WEBVIEW2_LOADER)
+            .unwrap_or(false);
+        if !up_to_date {
+            std::fs::write(&path, WEBVIEW2_LOADER)
+                .map_err(|error| format!("write {}: {error}", path.display()))?;
+        }
+        Ok(path)
     }
 
     fn resize_webview(hwnd: HWND, controller: &ICoreWebView2Controller) {
@@ -668,13 +732,20 @@ mod win {
                 return Some(PathBuf::from(path));
             }
         }
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        let exe = std::env::current_exe().ok();
+        let exe_dir = exe
+            .as_ref()
+            .and_then(|path| path.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from("."));
         for candidate in [exe_dir.join("payload"), exe_dir.join("payload.zip")] {
             if candidate.exists() {
                 return Some(candidate);
+            }
+        }
+        // Self-extracting installer: the payload zip is appended to this exe.
+        if let Some(exe) = exe {
+            if has_embedded_zip(&exe) {
+                return Some(exe);
             }
         }
         None

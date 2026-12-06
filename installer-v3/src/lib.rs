@@ -411,6 +411,17 @@ fn copy_tree(from: &Path, to: &Path, report: &mut PayloadReport) -> Result<(), S
     Ok(())
 }
 
+/// Whether `path` is a readable zip archive, including a zip appended to an
+/// executable stub (self-extracting installer). The zip crate locates the
+/// central directory from the end of the file, so a prepended PE header is
+/// ignored.
+pub fn has_embedded_zip(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    zip::ZipArchive::new(file).is_ok()
+}
+
 fn extract_zip(zip_path: &Path, to: &Path, report: &mut PayloadReport) -> Result<(), String> {
     let file = fs::File::open(zip_path)
         .map_err(|error| format!("open {}: {error}", zip_path.display()))?;
@@ -608,6 +619,57 @@ mod tests {
         let error = install_payload(&temp.0.join("root"), Some(&zip_path)).unwrap_err();
         assert!(error.contains("escapes"), "{error}");
         assert!(!temp.0.join("evil.txt").exists());
+    }
+
+    #[test]
+    fn appended_zip_after_a_pe_stub_is_detected_and_installed() {
+        let temp = TempDir::new("sfx");
+        let exe = temp.0.join("installer.exe");
+        let mut stub = Vec::new();
+        stub.extend_from_slice(b"MZ");
+        stub.resize(0x3c, 0);
+        stub.extend_from_slice(&0x40u32.to_le_bytes()); // e_lfanew
+        stub.resize(0x40, 0);
+        stub.extend_from_slice(b"PE\0\0");
+        stub.extend_from_slice(&[0xAA; 96]);
+
+        let plain = temp.0.join("plain.exe");
+        fs::write(&plain, &stub).unwrap();
+        assert!(!has_embedded_zip(&plain));
+
+        {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for (name, bytes) in [
+                ("Lunac.exe", &b"exe-bytes"[..]),
+                ("resources/app.asar", &b"asar-bytes"[..]),
+                ("resources/locales/zh-CN.pak", &b"locale-bytes"[..]),
+            ] {
+                writer
+                    .start_file(name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                writer.write_all(bytes).unwrap();
+            }
+            let zip = writer.finish().unwrap().into_inner();
+            let mut file = fs::File::create(&exe).unwrap();
+            file.write_all(&stub).unwrap();
+            file.write_all(&zip).unwrap();
+        }
+
+        assert!(has_embedded_zip(&exe));
+
+        let root = temp.0.join("root");
+        let report = install_payload(&root, Some(&exe)).unwrap();
+
+        assert_eq!(report.files, 3);
+        assert_eq!(fs::read_to_string(root.join("Lunac.exe")).unwrap(), "exe-bytes");
+        assert_eq!(
+            fs::read_to_string(root.join("resources/app.asar")).unwrap(),
+            "asar-bytes"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("resources/locales/zh-CN.pak")).unwrap(),
+            "locale-bytes"
+        );
     }
 
     #[test]

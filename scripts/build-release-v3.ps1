@@ -9,9 +9,9 @@
 #   1. Pre-flight (node / npm / cargo) + version from app-electron\package.json#   2. Stop repo-local lunac / agent / lunac-daemon / electron processes only
 #   3. cargo build --release for core-agent (agent.exe), lunac-daemon, installer-v3
 #   4. npm run build + electron-builder (NSIS installer + portable x64)
-#   5. Stage installer-v3 (payload.zip + Lunac-<version>-win-x64-installer.exe
-#      + adjacent WebView2Loader.dll) and assert staged content (daemon + agent
-#      + pet host + default tools)
+#   5. Stage installer-v3 as one self-contained Lunac-<version>-win-x64-installer.exe
+#      (installer stub + appended payload.zip; WebView2Loader.dll is embedded in
+#      the stub) and assert staged content (daemon + agent + pet host + tools)
 #   6. Run the packaged app in --smoke mode against a v1-shaped data dir and
 #      prove config\ai.json / state\mind.db / state\chat.db are byte-identical.
 #
@@ -164,31 +164,49 @@ function New-InstallerArtifacts([string]$Version) {
     if (-not (Test-Path $built)) { throw "installer-v3 release binary not found: $built (run without -NoBuild)" }
 
     $installer = Join-Path $ReleaseDir ("Lunac-{0}-win-x64-installer.exe" -f $Version)
-    $payload = Join-Path $ReleaseDir "payload.zip"
-    Copy-Item -LiteralPath $built -Destination $installer -Force
+    $staging = Join-Path ([IO.Path]::GetTempPath()) ("lunac-v3-sfx-" + [guid]::NewGuid().ToString("N"))
+    $payload = Join-Path $staging "payload.zip"
+    New-Item -ItemType Directory -Force -Path $staging | Out-Null
+    try {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::CreateFromDirectory(
+            $unpacked,
+            $payload,
+            [IO.Compression.CompressionLevel]::Optimal,
+            $false
+        )
 
-    # The installer is itself a WebView2 app, so WebView2Loader.dll must sit
-    # beside the executable (the same DLL is also shipped in resources\ for the
-    # daemon). Prefer the daemon release target that electron-builder consumes.
-    $loader = Join-Path $ReleaseDir "WebView2Loader.dll"
-    $loaderSource = Join-Path $Root "lunac-daemon\target\release\WebView2Loader.dll"
-    if (-not (Test-Path $loaderSource)) {
-        $loaderSource = Join-Path $unpacked "resources\WebView2Loader.dll"
+        # Single-file SFX: the installer stub followed by the payload zip. The
+        # zip central directory stays at the end of the file, so the installer
+        # can read its own executable as a zip archive. Stream both parts so a
+        # large payload never has to fit in memory.
+        $output = [IO.File]::Open($installer, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try {
+            foreach ($part in @($built, $payload)) {
+                $input = [IO.File]::Open($part, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+                try {
+                    $input.CopyTo($output, 1048576)
+                } finally {
+                    $input.Dispose()
+                }
+            }
+        } finally {
+            $output.Dispose()
+        }
+    } finally {
+        Remove-Item -Recurse -Force $staging -ErrorAction SilentlyContinue
     }
-    if (-not (Test-Path $loaderSource)) {
-        throw "WebView2Loader.dll not found (daemon release target or win-unpacked\resources)."
-    }
-    Copy-Item -LiteralPath $loaderSource -Destination $loader -Force
 
-    if (Test-Path $payload) { Remove-Item -LiteralPath $payload -Force }
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    [IO.Compression.ZipFile]::CreateFromDirectory(
-        $unpacked,
-        $payload,
-        [IO.Compression.CompressionLevel]::Optimal,
-        $false
-    )
-    Write-Host ("  Staged {0} + WebView2Loader.dll + payload.zip (adjacent payload)" -f (Split-Path -Leaf $installer)) -ForegroundColor DarkGray
+    # The release folder must hold only the standalone installer: drop
+    # companion files staged by older builds.
+    foreach ($stale in @("payload.zip", "WebView2Loader.dll")) {
+        $path = Join-Path $ReleaseDir $stale
+        if (Test-Path -LiteralPath $path) {
+            Remove-Item -LiteralPath $path -Force
+            Write-Host ("  Removed stale companion {0}" -f $stale) -ForegroundColor DarkGray
+        }
+    }
+    Write-Host ("  Staged {0} (installer + appended payload.zip, no companion files)" -f (Split-Path -Leaf $installer)) -ForegroundColor DarkGray
 }
 
 function Assert-PackagedContent([string]$Version) {
@@ -223,28 +241,53 @@ function Assert-PackagedContent([string]$Version) {
     if (-not (Test-Path $portable)) { throw "portable executable not produced: $portable" }
 
     $installer = Join-Path $ReleaseDir ("Lunac-{0}-win-x64-installer.exe" -f $Version)
-    $payload = Join-Path $ReleaseDir "payload.zip"
     if (-not (Test-Path $installer)) { throw "installer-v3 executable not produced: $installer" }
     if ((Get-Item -LiteralPath $installer).Length -le 0) { throw "installer-v3 executable is empty: $installer" }
-    $loader = Join-Path $ReleaseDir "WebView2Loader.dll"
-    if (-not (Test-Path $loader)) { throw "installer-v3 companion DLL not produced: $loader" }
-    if ((Get-Item -LiteralPath $loader).Length -le 0) { throw "installer-v3 companion DLL is empty: $loader" }
-    if (-not (Test-Path $payload)) { throw "installer-v3 payload not produced: $payload" }
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $archive = [IO.Compression.ZipFile]::OpenRead($payload)
-    try {
-        $entries = @{}
-        foreach ($entry in $archive.Entries) {
-            $entries[$entry.FullName.Replace('/', '\')] = $true
+    # Standalone means no companion DLL or payload next to the executable.
+    foreach ($companion in @("WebView2Loader.dll", "payload.zip")) {
+        $path = Join-Path $ReleaseDir $companion
+        if (Test-Path -LiteralPath $path) {
+            throw "installer-v3 must be standalone but $companion sits beside it: $path"
         }
-        foreach ($rel in @("Lunac.exe", "resources\app.asar", "resources\agent.exe", "resources\lunac-daemon.exe", "resources\WebView2Loader.dll")) {
-            if (-not $entries.ContainsKey($rel)) { throw "installer payload is missing: $rel" }
+    }
+    # The installer is stub + appended payload.zip. .NET Framework cannot read a
+    # zip with a prepended stub, so copy the appended tail out and open that.
+    $stub = Join-Path $InstallerDir "target\release\lunac-installer.exe"
+    $stubLength = (Get-Item -LiteralPath $stub).Length
+    $installerLength = (Get-Item -LiteralPath $installer).Length
+    if ($installerLength -le $stubLength) { throw "installer-v3 has no appended payload: $installer" }
+    $tempZip = Join-Path ([IO.Path]::GetTempPath()) ("lunac-v3-payload-" + [guid]::NewGuid().ToString("N") + ".zip")
+    try {
+        $input = [IO.File]::OpenRead($installer)
+        try {
+            $input.Seek($stubLength, [IO.SeekOrigin]::Begin) | Out-Null
+            $output = [IO.File]::Open($tempZip, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try {
+                $input.CopyTo($output)
+            } finally {
+                $output.Dispose()
+            }
+        } finally {
+            $input.Dispose()
+        }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $archive = [IO.Compression.ZipFile]::OpenRead($tempZip)
+        try {
+            $entries = @{}
+            foreach ($entry in $archive.Entries) {
+                $entries[$entry.FullName.Replace('/', '\')] = $true
+            }
+            foreach ($rel in @("Lunac.exe", "resources\app.asar", "resources\agent.exe", "resources\lunac-daemon.exe", "resources\WebView2Loader.dll")) {
+                if (-not $entries.ContainsKey($rel)) { throw "installer payload is missing: $rel" }
+            }
+        } finally {
+            $archive.Dispose()
         }
     } finally {
-        $archive.Dispose()
+        Remove-Item -Force $tempZip -ErrorAction SilentlyContinue
     }
     Write-Host "  OK: installer + portable + daemon/agent/pet/default tools staged" -ForegroundColor Green
-    Write-Host "  OK: installer-v3 executable + WebView2Loader.dll + payload.zip (double-click runnable)" -ForegroundColor Green
+    Write-Host "  OK: installer-v3 is one standalone executable (embedded payload + WebView2Loader)" -ForegroundColor Green
 }
 
 function Invoke-PreservationCheck {
@@ -442,11 +485,9 @@ Write-Host ""
 $setup = Join-Path $ReleaseDir ("Lunac-{0}-win-x64-setup.exe" -f $Version)
 $portable = Join-Path $ReleaseDir ("Lunac-{0}-win-x64-portable.exe" -f $Version)
 $installer = Join-Path $ReleaseDir ("Lunac-{0}-win-x64-installer.exe" -f $Version)
-$payload = Join-Path $ReleaseDir "payload.zip"
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "  Build complete"                          -ForegroundColor Cyan
 Write-Host "  $setup"                                -ForegroundColor White
 Write-Host "  $portable"                             -ForegroundColor White
-Write-Host "  $installer (double-click; uses adjacent payload.zip)" -ForegroundColor White
-Write-Host "  $payload"                              -ForegroundColor White
+Write-Host "  $installer (standalone single file; no companion files)" -ForegroundColor White
 Write-Host "========================================" -ForegroundColor Cyan
