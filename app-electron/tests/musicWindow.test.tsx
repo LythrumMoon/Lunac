@@ -94,7 +94,7 @@ describe("MusicWindow local player", () => {
     expect(screen.getByText("Song B")).toBeTruthy();
     expect(screen.queryByText("Song A")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "新建歌单" }));
+    fireEvent.click(screen.getByRole("button", { name: "创建新歌单" }));
     expect(screen.getByRole("button", { name: /歌单 1/ })).toBeTruthy();
   });
 
@@ -290,6 +290,24 @@ describe("Vintage vinyl interactions", () => {
       (element) => element.getAttribute("aria-label"),
     );
     expect(stackNames[0]).toContain("Favorites");
+  });
+
+  it("stacks playlist vinyls left-to-right and lifts the hovered one", () => {
+    const queues: MusicQueue[] = [
+      { id: "q1", name: "One", paths: [] },
+      { id: "q2", name: "Two", paths: [] },
+      { id: "q3", name: "Three", paths: [] },
+    ];
+    const { container } = render(
+      <MusicWindow tracks={tracks} queues={queues} storageKey={null} />,
+    );
+    const items = Array.from(
+      container.querySelectorAll<HTMLElement>(".lunac-music__stack-item"),
+    );
+    expect(items.map((item) => Number(item.style.zIndex))).toEqual([4, 3, 2, 1]);
+
+    fireEvent.mouseOver(items[2]);
+    expect(Number(items[2].style.zIndex)).toBe(14);
   });
 
   it("selects on single click, plays and collapses on double click, and opens the context menu", () => {

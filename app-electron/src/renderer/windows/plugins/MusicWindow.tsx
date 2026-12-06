@@ -521,6 +521,7 @@ export function MusicWindow({
   const [miniPlayer, setMiniPlayer] = useState(false);
   const [playNext, setPlayNext] = useState<MusicTrack[]>([]);
   const [hiddenPaths, setHiddenPaths] = useState<string[]>([]);
+  const [hoveredPlaylist, setHoveredPlaylist] = useState<string | null>(null);
   const [backgroundImage, setBackgroundImage] = useState<string | null>(
     () => themeStore.backgroundImage,
   );
@@ -1141,7 +1142,7 @@ export function MusicWindow({
       ) : (
         <div className="lunac-music__stage">
           <div className="lunac-music__playlist-stack" role="group" aria-label="歌单">
-            {orderedPlaylists.map((playlist) => (
+            {orderedPlaylists.map((playlist, index) => (
               <button
                 key={playlist.id || "all"}
                 type="button"
@@ -1151,15 +1152,22 @@ export function MusicWindow({
                 data-active={activeQueue === playlist.id ? "true" : "false"}
                 title={playlist.name}
                 onClick={() => switchPlaylist(playlist.id)}
-                style={{ backgroundImage: `url("${playlist.cover ?? vinylCenterUrl}")` }}
+                onMouseEnter={() => setHoveredPlaylist(playlist.id)}
+                onMouseLeave={() => setHoveredPlaylist(null)}
+                onFocus={() => setHoveredPlaylist(playlist.id)}
+                onBlur={() => setHoveredPlaylist(null)}
+                style={{
+                  backgroundImage: `url("${playlist.cover ?? vinylCenterUrl}")`,
+                  zIndex:
+                    hoveredPlaylist === playlist.id
+                      ? orderedPlaylists.length + 10
+                      : orderedPlaylists.length - index,
+                }}
               >
                 <span className="lunac-music__stack-hole" aria-hidden="true" />
                 <span className="lunac-music__stack-label">{playlist.name}</span>
               </button>
             ))}
-            <button type="button" className="lunac-music__stack-add" onClick={addQueue}>
-              新建歌单
-            </button>
           </div>
 
           <div className="lunac-music__point-a">

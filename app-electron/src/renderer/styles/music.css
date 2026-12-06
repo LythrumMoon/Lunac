@@ -193,7 +193,6 @@
 
 .lunac-music__stack-item:hover,
 .lunac-music__stack-item:focus-visible {
-  z-index: 20;
   transform: translateY(-8px) scale(1.06);
   box-shadow:
     0 14px 30px rgba(0, 0, 0, 0.7),
@@ -201,7 +200,6 @@
 }
 
 .lunac-music__stack-item[data-active="true"] {
-  z-index: 10;
   box-shadow:
     0 0 0 2px rgba(205, 214, 224, 0.65),
     0 12px 28px rgba(0, 0, 0, 0.65);
@@ -237,23 +235,6 @@
 .lunac-music__stack-item:focus-visible .lunac-music__stack-label,
 .lunac-music__stack-item[data-active="true"] .lunac-music__stack-label {
   opacity: 1;
-}
-
-.lunac-music__stack-add {
-  margin-left: 18px;
-  padding: 6px 12px;
-  border: 1px solid rgba(132, 150, 171, 0.35);
-  border-radius: 999px;
-  background: rgba(132, 150, 171, 0.08);
-  color: #b9c3cf;
-  font-size: 10.5px;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.lunac-music__stack-add:hover {
-  background: rgba(132, 150, 171, 0.18);
-  color: #e2e8ef;
 }
 
 .lunac-music__point-a {
