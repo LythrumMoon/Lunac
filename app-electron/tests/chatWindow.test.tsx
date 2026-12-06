@@ -85,7 +85,7 @@ describe("ChatWindow assembly", () => {
     expect(preview.getAttribute("aria-hidden")).toBe("false");
     expect(onPreviewOpenChange).toHaveBeenCalledWith(true);
 
-    fireEvent.click(screen.getByRole("button", { name: "关闭预览" }));
+    fireEvent.click(screen.getByRole("button", { name: "预览" }));
     expect(root.getAttribute("data-preview-open")).toBe("false");
     expect(onPreviewOpenChange).toHaveBeenCalledWith(false);
   });
@@ -101,7 +101,7 @@ describe("ChatWindow assembly", () => {
     expect(afterOpen).toBe(stream);
     expect(afterOpen.scrollTop).toBe(420);
 
-    fireEvent.click(screen.getByRole("button", { name: "关闭预览" }));
+    fireEvent.click(screen.getByRole("button", { name: "预览" }));
     expect(container.querySelector(".lunac-chat-stream")).toBe(stream);
     expect(stream.scrollTop).toBe(420);
   });

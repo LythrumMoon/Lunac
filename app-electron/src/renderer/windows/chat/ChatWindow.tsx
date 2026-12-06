@@ -126,7 +126,7 @@ export function ChatWindow({
   defaultPreviewOpen = false,
   onPreviewOpenChange,
   preview,
-  previewTitle = "预览",
+  previewTitle: _previewTitle = "预览",
   title = "AI 助手",
   pinned = false,
   onTogglePin,
@@ -204,19 +204,7 @@ export function ChatWindow({
               aria-hidden={open ? "false" : "true"}
               data-testid="chat-preview"
             >
-              <header className="lunac-chat-window__preview-head">
-                <span className="lunac-chat-window__preview-title">{previewTitle}</span>
-                <span className="lunac-chat-window__preview-spacer" />
-                <button
-                  type="button"
-                  className="lunac-chat-window__preview-close"
-                  aria-label="关闭预览"
-                  onClick={() => setOpen(false)}
-                >
-                  ×
-                </button>
-              </header>
-              <div className="lunac-chat-window__preview-body">
+              <div className="lunac-chat-window__preview-body lunac-chat-window__preview-body--flush">
                 {preview ?? (
                   <div className="lunac-chat-window__preview-empty">
                     AI 的产出物和修改文件会自动出现在这里

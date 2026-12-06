@@ -6,6 +6,11 @@
 import { useState } from "react";
 
 import {
+  readMascotMode,
+  writeMascotMode,
+  type MascotMode,
+} from "../launcher/CatMascot";
+import {
   resolveTheme,
   type ThemeOverrides,
   type ThemeTokens,
@@ -39,6 +44,7 @@ export function AppearancePane({
 }: AppearancePaneProps) {
   const [overrides, setOverrides] = useState<ThemeOverrides>(initialOverrides);
   const [image, setImage] = useState(backgroundImage);
+  const [mascotMode, setMascotMode] = useState<MascotMode>(() => readMascotMode());
   const resolved = resolveTheme(overrides);
 
   const update = (key: keyof ThemeTokens, value: string) => {
@@ -163,6 +169,37 @@ export function AppearancePane({
             <span className="lunac-appearance-pane__preview-accent" style={{ color: resolved.tokens.accent }}>
               强调链接
             </span>
+          </div>
+        </section>
+
+        <section className="lunac-settings-group" aria-label="搜索栏挂件">
+          <div className="lunac-settings-group__title">搜索栏像素挂件</div>
+          <div className="lunac-settings-chips" role="radiogroup" aria-label="搜索栏挂件形态">
+            {(
+              [
+                { id: "off", label: "关闭" },
+                { id: "cat", label: "黑猫形态" },
+                { id: "neko-girl", label: "黑猫少女" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                role="radio"
+                aria-checked={mascotMode === opt.id}
+                className="lunac-settings-chip"
+                data-active={mascotMode === opt.id ? "true" : "false"}
+                onClick={() => {
+                  setMascotMode(opt.id);
+                  writeMascotMode(opt.id);
+                }}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <div className="lunac-settings-hint">
+            黑猫与黑猫少女共用 8 状态习性动画引擎，窗口隐藏时自动停帧（0% GPU）。
           </div>
         </section>
       </div>

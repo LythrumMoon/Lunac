@@ -72,12 +72,12 @@ describe("LauncherWindow keyboard navigation", () => {
 });
 
 describe("LauncherWindow asks for transparent 680px shell", () => {
-  it("uses the 680px width and 68px search bar", () => {
+  it("uses the 680px width and 50px search bar", () => {
     const { container } = render(<LauncherWindow results={results} />);
     const root = container.querySelector<HTMLElement>(".lunac-launcher")!;
     expect(root.style.width).toBe("680px");
     expect(root.querySelector<HTMLElement>(".lunac-launcher__searchbar")!.style.height).toBe(
-      "68px",
+      "50px",
     );
   });
 });
@@ -116,13 +116,12 @@ describe("LauncherWindow settings + attachments", () => {
       />,
     );
     expect(screen.getByTestId("paste-drawer")).toBeTruthy();
-    const input = screen.getByRole("textbox", { name: "搜索" });
     fireEvent.click(screen.getByRole("button", { name: "设置" }));
     expect(screen.queryByTestId("paste-drawer")).toBeNull();
     expect(screen.getByTestId("launcher-settings")).toBeTruthy();
     expect(screen.getByText("settings body")).toBeTruthy();
 
-    fireEvent.keyDown(input, { key: "Escape" });
+    fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByTestId("launcher-settings")).toBeNull();
     expect(screen.getByTestId("paste-drawer")).toBeTruthy();
   });

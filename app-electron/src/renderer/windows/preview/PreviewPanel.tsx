@@ -367,7 +367,6 @@ export function PreviewPanel({
           {(["file", "terminal", "session", "sidebar"] as PreviewAction[]).map(actionButton)}
         </div>
         <span className="lunac-preview-panel__spacer" />
-        <span className="lunac-preview-panel__title">预览</span>
       </header>
 
       <div className="lunac-preview-panel__body">
@@ -380,13 +379,38 @@ export function PreviewPanel({
         ) : null}
 
         <div className="lunac-preview-panel__main">
-          <TabBar
-            tabs={tabs}
-            activeTabId={activeId}
-            onSelect={setActiveId}
-            onClose={closeTab}
-            onReorder={reorder}
-          />
+          <div className="lunac-preview-panel__tabstrip">
+            <TabBar
+              tabs={tabs}
+              activeTabId={activeId}
+              onSelect={setActiveId}
+              onClose={closeTab}
+              onReorder={reorder}
+            />
+            <div className="lunac-preview-panel__mode-switch" role="group" aria-label="工作区与终端切换">
+              <button
+                type="button"
+                aria-label="切换至工作区"
+                aria-pressed={activeId !== "terminal"}
+                className="lunac-preview-panel__mode-btn"
+                data-active={activeId !== "terminal" ? "true" : "false"}
+                onClick={() => setActiveId(WORKSPACE_TAB.id)}
+              >
+                工作区
+              </button>
+              <button
+                type="button"
+                aria-label="切换至终端"
+                aria-pressed={activeId === "terminal"}
+                className="lunac-preview-panel__mode-btn"
+                data-active={activeId === "terminal" ? "true" : "false"}
+                onClick={openTerminal}
+              >
+                <span className="lunac-preview-panel__term-dot" data-live={tabs.some((t) => t.id === "terminal") ? "true" : "false"} />
+                终端
+              </button>
+            </div>
+          </div>
           <div className="lunac-preview-panel__content">
             {activeTab.kind === "workspace" ? (
               <div className="lunac-preview-panel__empty">

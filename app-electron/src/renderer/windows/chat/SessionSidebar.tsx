@@ -252,21 +252,7 @@ export function SessionSidebar({
       aria-label="会话"
       data-testid="session-rail"
     >
-      <header className="lunac-session-rail__header">
-        <svg
-          width="14"
-          height="14"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          aria-hidden="true"
-        >
-          <path d="M4 5h16v11H9l-5 4z" />
-        </svg>
-        <span>会话</span>
+      <header className="lunac-session-rail__header" style={{ display: onCollapse ? undefined : "none" }}>
         <span className="lunac-session-rail__spacer" />
         {onCollapse ? (
           <button

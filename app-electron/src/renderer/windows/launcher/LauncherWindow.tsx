@@ -18,6 +18,8 @@ import {
   type ReactNode,
 } from "react";
 
+import trayIconUrl from "../../assets/tray_icon.png";
+import { CatMascot } from "./CatMascot";
 import { PasteDrawer, filePathsFromFiles, uniqueFilePaths } from "./PasteDrawer";
 import {
   MAX_VISIBLE_ROWS,
@@ -29,7 +31,7 @@ import {
 } from "./ResultList";
 
 export const LAUNCHER_WIDTH = 680;
-export const SEARCH_BAR_HEIGHT = 68;
+export const SEARCH_BAR_HEIGHT = 50;
 
 export function evaluateCalculator(expression: string): string | null {
   const text = expression.replace(/\s+/g, "");
@@ -177,6 +179,8 @@ export function LauncherWindow({
   const [internalQuery, setInternalQuery] = useState(defaultQuery);
   const [internalSettings, setInternalSettings] = useState(defaultSettingsOpen);
   const [selected, setSelected] = useState(0);
+  const [inputFocused, setInputFocused] = useState(true);
+  const [launchPulse, setLaunchPulse] = useState(0);
   const [attachedFiles, setAttachedFiles] = useState<string[]>(() =>
     uniqueFilePaths(defaultAttachedFiles),
   );
@@ -197,6 +201,20 @@ export function LauncherWindow({
   useEffect(() => {
     inputRef.current?.focus();
   }, []);
+
+  useEffect(() => {
+    if (!settingsOpen) {
+      return;
+    }
+    const onGlobalKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setSettings(false);
+      }
+    };
+    window.addEventListener("keydown", onGlobalKey);
+    return () => window.removeEventListener("keydown", onGlobalKey);
+  }, [settingsOpen]);
 
   useEffect(() => {
     const node = rootRef.current;
@@ -241,6 +259,7 @@ export function LauncherWindow({
   const activate = () => {
     const result = visibleResults[selected];
     if (result) {
+      setLaunchPulse((count) => count + 1);
       onActivateResult?.(result);
     }
   };
@@ -308,84 +327,105 @@ export function LauncherWindow({
   };
 
   return (
-    <section
-      ref={rootRef}
-      className={className ? `lunac-launcher ${className}` : "lunac-launcher"}
+    <div
+      className="lunac-launcher-stage"
       style={{ width: LAUNCHER_WIDTH }}
-      onDragOver={(event) => event.preventDefault()}
-      onDrop={handleDrop}
       data-settings={settingsOpen ? "true" : "false"}
     >
-      <div className="lunac-launcher__searchbar" style={{ height: SEARCH_BAR_HEIGHT }}>
-        <svg
-          className="lunac-launcher__search-icon"
-          width="16"
-          height="16"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-          aria-hidden="true"
-        >
-          <circle cx="11" cy="11" r="7" />
-          <path d="M16.5 16.5L21 21" />
-        </svg>
-        <input
-          ref={inputRef}
-          className="lunac-launcher__input"
-          aria-label="搜索"
-          autoFocus
-          value={query}
-          placeholder="搜索应用、文件与命令"
-          onChange={(event) => setQuery(event.target.value)}
-          onKeyDown={onKeyDown}
-          onPaste={handlePaste}
+      {!settingsOpen ? (
+        <CatMascot
+          focused={inputFocused}
+          typing={query.trim().length > 0}
+          launchPulse={launchPulse}
+          visible={!settingsOpen}
         />
-        <button
-          type="button"
-          className="lunac-launcher__settings"
-          aria-label="设置"
-          title="设置"
-          onClick={() => setSettings(true)}
-        >
-          <img
-            className="lunac-launcher__avatar"
-            src="./tray_icon.png"
-            alt=""
-            width={34}
-            height={34}
-            draggable={false}
+      ) : null}
+      <section
+        ref={rootRef}
+        className={className ? `lunac-launcher ${className}` : "lunac-launcher"}
+        style={{ width: LAUNCHER_WIDTH }}
+        onDragOver={(event) => event.preventDefault()}
+        onDrop={handleDrop}
+        data-settings={settingsOpen ? "true" : "false"}
+      >
+        {!settingsOpen ? (
+          <div className="lunac-launcher__searchbar" style={{ height: SEARCH_BAR_HEIGHT }}>
+            <svg
+              className="lunac-launcher__search-icon"
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              aria-hidden="true"
+            >
+              <circle cx="11" cy="11" r="7" />
+              <path d="M16.5 16.5L21 21" />
+            </svg>
+            <input
+              ref={inputRef}
+              className="lunac-launcher__input"
+              aria-label="搜索"
+              autoFocus
+              value={query}
+              placeholder="搜索应用、文件与命令"
+              onFocus={() => setInputFocused(true)}
+              onBlur={() => setInputFocused(false)}
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={onKeyDown}
+              onPaste={handlePaste}
+            />
+            <button
+              type="button"
+              className="lunac-launcher__settings"
+              aria-label="设置"
+              title="设置"
+              onClick={() => setSettings(true)}
+            >
+              <img
+                className="lunac-launcher__avatar"
+                src={trayIconUrl}
+                alt=""
+                width={30}
+                height={30}
+                draggable={false}
+              />
+            </button>
+          </div>
+        ) : null}
+
+        <PasteDrawer
+          files={attachedFiles}
+          settingsOpen={settingsOpen}
+          onRemove={(index) => setFiles(attachedFiles.filter((_, position) => position !== index))}
+          onClear={() => setFiles([])}
+          onOpenFile={onOpenFile}
+        />
+
+        {settingsOpen ? (
+          <div className="lunac-launcher__settings-view" data-testid="launcher-settings">
+            {settingsContent ?? "全局设置"}
+          </div>
+        ) : (
+          <ResultList
+            results={visibleResults}
+            selectedIndex={selected}
+            onSelect={(index) => {
+              setSelected(index);
+              const result = visibleResults[index];
+              if (result) {
+                onSelectResult?.(result);
+              }
+            }}
+            onActivate={(item) => {
+              setLaunchPulse((count) => count + 1);
+              onActivateResult?.(item);
+            }}
           />
-        </button>
-      </div>
-
-      <PasteDrawer
-        files={attachedFiles}
-        settingsOpen={settingsOpen}
-        onRemove={(index) => setFiles(attachedFiles.filter((_, position) => position !== index))}
-        onClear={() => setFiles([])}
-        onOpenFile={onOpenFile}
-      />
-
-      {settingsOpen ? (
-        <div className="lunac-launcher__settings-view" data-testid="launcher-settings">
-          {settingsContent ?? "全局设置"}
-        </div>
-      ) : (
-        <ResultList
-          results={visibleResults}
-          selectedIndex={selected}
-          onSelect={(index) => {
-            setSelected(index);
-            const result = visibleResults[index];
-            if (result) {
-              onSelectResult?.(result);
-            }
-          }}
-          onActivate={onActivateResult}
-        />
-      )}
-    </section>
+        )}
+      </section>
+    </div>
   );
 }

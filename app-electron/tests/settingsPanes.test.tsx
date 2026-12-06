@@ -234,12 +234,12 @@ describe("MindGraphPane", () => {
 });
 
 describe("Settings windows", () => {
-  it("navigates global settings and AI settings categories", () => {
+  it("navigates global settings categories without AI tab", () => {
     render(<SettingsWindow initialCategory="appearance" />);
     expect(screen.getByTestId("appearance-preview")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "AI" }));
-    expect(screen.getByRole("region", { name: "AI 设置" })).toBeTruthy();
-    expect(screen.getByRole("heading", { name: "模型" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "AI" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "常规" }));
+    expect(screen.getByRole("heading", { name: "常规" })).toBeTruthy();
   });
 
   it("switches all six AI panes", () => {

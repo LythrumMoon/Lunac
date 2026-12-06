@@ -13,13 +13,11 @@ import type { ChatTurn } from "./chat/ChatStream";
 import { LauncherWindow } from "./launcher/LauncherWindow";
 import type { LauncherResult } from "./launcher/ResultList";
 import { PetConsole } from "./pet/PetConsole";
-import { ConvertWindow } from "./plugins/ConvertWindow";
 import { MarketWindow } from "./plugins/MarketWindow";
-import { MemoWindow } from "./plugins/MemoWindow";
 import { MusicWindow } from "./plugins/MusicWindow";
-import { OcrWindow } from "./plugins/OcrWindow";
 import { PluginConsoleWindow } from "./plugins/PluginConsoleWindow";
 import { ProxyWindow } from "./plugins/ProxyWindow";
+import { ToolboxWindow } from "./plugins/ToolboxWindow";
 import { TuningWindow } from "./plugins/TuningWindow";
 import { PreviewPanel } from "./preview/PreviewPanel";
 import type { WorkspaceProject } from "./preview/WorkspaceTree";
@@ -31,19 +29,10 @@ const BUILTIN_PLUGINS: ReadonlyArray<LauncherResult & { windowTarget: string }> 
     id: "plugin:chat",
     kind: "plugin",
     title: "AI 助手",
-    subtitle: "多会话代码与桌面智能体工作台",
-    keywords: ["ai", "chat", "agent", "助手", "对话"],
+    subtitle: "多会话代码智能体、预览工作区与 AI 设置",
+    keywords: ["ai", "chat", "agent", "preview", "diff", "terminal", "助手", "对话", "预览", "终端"],
     score: 120,
     windowTarget: "chat",
-  },
-  {
-    id: "plugin:preview",
-    kind: "plugin",
-    title: "预览工作区",
-    subtitle: "Monaco 代码编辑、Diff 审阅与终端",
-    keywords: ["preview", "sandbox", "code", "diff", "terminal", "预览", "终端"],
-    score: 110,
-    windowTarget: "preview",
   },
   {
     id: "plugin:pet",
@@ -57,9 +46,9 @@ const BUILTIN_PLUGINS: ReadonlyArray<LauncherResult & { windowTarget: string }> 
   {
     id: "plugin:music",
     kind: "plugin",
-    title: "音乐播放器",
-    subtitle: "本地音乐、在线播放与 Spotify",
-    keywords: ["music", "spotify", "音乐", "播放"],
+    title: "音乐",
+    subtitle: "本地/在线播放器、Spotify 与音频调优 EQ",
+    keywords: ["music", "spotify", "tuning", "eq", "audio", "音乐", "播放", "调优", "调频", "音频"],
     score: 100,
     windowTarget: "music",
   },
@@ -73,58 +62,14 @@ const BUILTIN_PLUGINS: ReadonlyArray<LauncherResult & { windowTarget: string }> 
     windowTarget: "plugin:proxy",
   },
   {
-    id: "plugin:tuning",
+    id: "plugin:toolbox",
     kind: "plugin",
-    title: "音频与系统调优",
-    subtitle: "EQ 均衡器、滤波器与探测面板",
-    keywords: ["tuning", "eq", "audio", "调优", "音频"],
+    title: "效率工具箱",
+    subtitle: "双轨文字识别 OCR、格式转换与随手便签",
+    keywords: ["toolbox", "ocr", "convert", "memo", "note", "工具箱", "识别", "转换", "便签"],
     score: 90,
-    windowTarget: "plugin:tuning",
-  },
-  {
-    id: "plugin:ocr",
-    kind: "plugin",
-    title: "双轨文字识别 OCR",
-    subtitle: "本地 WinRT 极速识别与高精度云端",
-    keywords: ["ocr", "text", "识别", "截图"],
-    score: 88,
-    windowTarget: "plugin:ocr",
-  },
-  {
-    id: "plugin:convert",
-    kind: "plugin",
-    title: "格式转换",
-    subtitle: "图片、音频、视频与文档批量转换",
-    keywords: ["convert", "ffmpeg", "转换"],
-    score: 85,
-    windowTarget: "plugin:convert",
-  },
-  {
-    id: "plugin:memo",
-    kind: "plugin",
-    title: "随手便签",
-    subtitle: "快速记录与历史剪贴归档",
-    keywords: ["memo", "note", "便签", "笔记"],
-    score: 82,
-    windowTarget: "plugin:memo",
-  },
-  {
-    id: "plugin:market",
-    kind: "plugin",
-    title: "能力市场与插件",
-    subtitle: "镜像竞速安装与资源中心",
-    keywords: ["market", "plugin", "pack", "市场", "插件"],
-    score: 80,
-    windowTarget: "plugin:market",
-  },
-  {
-    id: "plugin:settings",
-    kind: "action",
-    title: "全局设置",
-    subtitle: "外观主题、快捷键、AI 模型与认知图谱",
-    keywords: ["settings", "config", "theme", "设置", "主题"],
-    score: 78,
-    windowTarget: "settings",
+    iconKey: "plugin:ocr",
+    windowTarget: "plugin:toolbox",
   },
 ];
 
@@ -730,9 +675,22 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
           ))}
         </div>
         <div className="lunac-settings-group">
-          <div className="lunac-settings-group__title">已安装能力包（{packs.length}）</div>
+          <div className="lunac-settings-group__title">能力市场与已安装能力包（{packs.length}）</div>
+          <div className="lunac-settings-row">
+            <span className="lunac-settings-row__meta">
+              <span className="lunac-settings-row__label">能力市场</span>
+              <span className="lunac-settings-row__desc">镜像竞速安装插件、技能包与外部依赖</span>
+            </span>
+            <button
+              type="button"
+              className="lunac-btn"
+              onClick={() => window.lunac?.openWindow("plugin:market").catch(() => {})}
+            >
+              打开市场
+            </button>
+          </div>
           {packs.length === 0 ? (
-            <div className="lunac-settings-note">暂无外部能力包，可在「能力市场与插件」中安装。</div>
+            <div className="lunac-settings-note">暂无外部能力包。</div>
           ) : (
             packs.map((pack) => (
               <div key={pack.id} className="lunac-settings-row">
@@ -759,13 +717,16 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
 }
 
 function PluginHost({ id }: { id: string }) {
+  if (id === "toolbox") {
+    return <ToolboxWindow initialTab="ocr" />;
+  }
   switch (routeWindow(`plugin:${id}`)) {
     case "memo":
-      return <MemoWindow />;
+      return <ToolboxWindow initialTab="memo" />;
     case "ocr":
-      return <OcrWindow />;
+      return <ToolboxWindow initialTab="ocr" />;
     case "convert":
-      return <ConvertWindow />;
+      return <ToolboxWindow initialTab="convert" />;
     case "proxy":
       return <ProxyWindow />;
     case "tuning":

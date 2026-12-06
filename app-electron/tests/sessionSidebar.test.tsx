@@ -87,7 +87,7 @@ describe("SessionSidebar layout", () => {
     expect(rail.getAttribute("aria-label")).toBe("会话");
     expect(rail.children[0].className).toContain("lunac-session-rail__header");
     expect(rail.children[1].className).toContain("lunac-session-rail__actions");
-    expect(screen.getByText("会话")).toBeTruthy();
+    expect(screen.queryByText("会话")).toBeNull();
     expect(screen.getByRole("button", { name: "新建对话" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "AI 设置" })).toBeTruthy();
   });

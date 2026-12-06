@@ -162,19 +162,34 @@ export function ChatInputCard({
 
   return (
     <section className="lunac-input-card" aria-label="对话输入">
-      <div className="lunac-input-card__top">
+      <div className="lunac-input-card__top lunac-input-card__top--divided">
+        <span className="lunac-input-card__spacer" />
         <div className="lunac-input-card__menu-wrap">
           <button
             type="button"
-            className="lunac-input-card__persona"
+            className="lunac-input-card__persona lunac-ag-pill"
             aria-label="人格"
             aria-expanded={personaOpen}
             onClick={() => setPersonaOpen((open) => !open)}
           >
-            <span>{persona?.name ?? "人格"}</span>
             <svg
-              width="10"
-              height="10"
+              width="13"
+              height="13"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.9"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="12" cy="8" r="4" />
+              <path d="M5 20a7 7 0 0 1 14 0" />
+            </svg>
+            <span className="lunac-ag-pill__primary">{persona?.name ?? "人格"}</span>
+            <svg
+              width="11"
+              height="11"
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
@@ -185,29 +200,52 @@ export function ChatInputCard({
             </svg>
           </button>
           {personaOpen ? (
-            <div className="lunac-input-card__menu" role="menu">
-              {personas.length === 0 ? (
-                <span className="lunac-input-card__menu-empty">暂无预设</span>
-              ) : (
-                personas.map((item) => (
+            <div className="lunac-v2-modal-backdrop" onClick={() => setPersonaOpen(false)}>
+              <div
+                className="lunac-v2-modal"
+                role="menu"
+                aria-label="选择人格"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="lunac-v2-modal__title">人格预设</div>
+                <div className="lunac-v2-modal__list">
+                  {personas.length === 0 ? (
+                    <span className="lunac-input-card__menu-empty">暂无预设</span>
+                  ) : (
+                    personas.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        role="menuitem"
+                        className="lunac-v2-modal__item"
+                        data-active={item.id === activePersonaId ? "true" : "false"}
+                        onClick={() => {
+                          onSelectPersona?.(item.id);
+                          setPersonaOpen(false);
+                        }}
+                      >
+                        <span className="lunac-v2-modal__radio" />
+                        <span className="lunac-v2-modal__name">{item.name}</span>
+                        {item.id === activePersonaId ? (
+                          <span className="lunac-v2-modal__badge">当前</span>
+                        ) : null}
+                      </button>
+                    ))
+                  )}
+                </div>
+                <div className="lunac-v2-modal__foot">
                   <button
-                    key={item.id}
                     type="button"
-                    role="menuitem"
-                    data-active={item.id === activePersonaId ? "true" : "false"}
-                    onClick={() => {
-                      onSelectPersona?.(item.id);
-                      setPersonaOpen(false);
-                    }}
+                    className="lunac-v2-modal__close"
+                    onClick={() => setPersonaOpen(false)}
                   >
-                    {item.name}
+                    关闭
                   </button>
-                ))
-              )}
+                </div>
+              </div>
             </div>
           ) : null}
         </div>
-        <span className="lunac-input-card__spacer" />
       </div>
 
       {attachments.length > 0 ? (
@@ -266,7 +304,7 @@ export function ChatInputCard({
         aria-label="消息"
         rows={minLines}
         value={value}
-        placeholder="输入消息，Enter 发送，Shift+Enter 换行"
+        placeholder="随便问..."
         onChange={(event) => onChange(event.target.value)}
         onKeyDown={(event) => {
           if (event.key === "Enter" && !event.shiftKey) {
@@ -302,33 +340,89 @@ export function ChatInputCard({
         <div className="lunac-input-card__menu-wrap">
           <button
             type="button"
-            className="lunac-input-card__model"
+            className="lunac-input-card__model lunac-ag-pill"
             aria-label="模型"
             aria-expanded={modelOpen}
             onClick={() => setModelOpen((open) => !open)}
           >
-            {model?.name ?? "模型"}
+            <svg
+              className="lunac-ag-pill__sparkle"
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="currentColor"
+              aria-hidden="true"
+            >
+              <path d="M12 2l2.6 7.4L22 12l-7.4 2.6L12 22l-2.6-7.4L2 12l7.4-2.6z" />
+            </svg>
+            <span className="lunac-ag-pill__primary">{model?.name ?? "模型"}</span>
+            <span className="lunac-ag-pill__secondary">
+              {THINKING_EFFORTS.find((e) => e.id === thinkingEffort)?.label ?? "中"}
+            </span>
+            <svg
+              width="11"
+              height="11"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              aria-hidden="true"
+            >
+              <path d="M6 9l6 6l6-6" />
+            </svg>
           </button>
           {modelOpen ? (
-            <div className="lunac-input-card__menu" role="menu">
-              {models.length === 0 ? (
-                <span className="lunac-input-card__menu-empty">暂无模型</span>
-              ) : (
-                models.map((item) => (
+            <div className="lunac-v2-modal-backdrop" onClick={() => setModelOpen(false)}>
+              <div
+                className="lunac-v2-modal"
+                role="menu"
+                aria-label="模型与思考力度"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="lunac-v2-modal__title">模型与思考力度</div>
+                <div className="lunac-v2-modal__list">
+                  {models.length === 0 ? (
+                    <span className="lunac-input-card__menu-empty">暂无模型</span>
+                  ) : (
+                    models.map((item) => (
+                      <div
+                        key={item.id}
+                        className="lunac-v2-modal__row"
+                        data-active={item.id === activeModelId ? "true" : "false"}
+                      >
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="lunac-v2-modal__item-main"
+                          data-active={item.id === activeModelId ? "true" : "false"}
+                          onClick={() => {
+                            onSelectModel?.(item.id);
+                            setModelOpen(false);
+                          }}
+                        >
+                          <span className="lunac-v2-modal__radio" />
+                          <span className="lunac-v2-modal__name">{item.name}</span>
+                        </button>
+                        {item.id === activeModelId ? (
+                          <span className="lunac-v2-modal__badge">当前</span>
+                        ) : null}
+                      </div>
+                    ))
+                  )}
+                </div>
+                <div className="lunac-v2-modal__hint">
+                  切换后下一回合生效；回合进行中会在收口后自动重启。
+                </div>
+                <div className="lunac-v2-modal__foot">
                   <button
-                    key={item.id}
                     type="button"
-                    role="menuitem"
-                    data-active={item.id === activeModelId ? "true" : "false"}
-                    onClick={() => {
-                      onSelectModel?.(item.id);
-                      setModelOpen(false);
-                    }}
+                    className="lunac-v2-modal__close"
+                    onClick={() => setModelOpen(false)}
                   >
-                    {item.name}
+                    关闭
                   </button>
-                ))
-              )}
+                </div>
+              </div>
             </div>
           ) : null}
         </div>
@@ -349,36 +443,78 @@ export function ChatInputCard({
           ))}
         </div>
 
+        <span className="lunac-input-card__spacer" />
+
         <button
           type="button"
-          className="lunac-input-card__run-mode"
+          className="lunac-input-card__run-mode lunac-run-mode-pill"
+          data-mode={runMode}
           aria-label={`运行方式 ${runModeLabel}`}
           title={`运行方式：${runModeLabel}`}
           onClick={cycleRunMode}
         >
-          {runModeLabel}
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            {runMode === "auto" ? (
+              <path d="M13 2L4 14h7l-1 8 9-12h-7z" />
+            ) : runMode === "manual" ? (
+              <>
+                <rect x="5" y="11" width="14" height="10" rx="2" />
+                <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+              </>
+            ) : (
+              <>
+                <path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6l7-3z" />
+                <path d="M9 12l2 2 4-4" />
+              </>
+            )}
+          </svg>
+          <span>{runModeLabel}</span>
         </button>
-
-        <span className="lunac-input-card__spacer" />
 
         {running ? (
           <button
             type="button"
-            className="lunac-input-card__stop"
+            className="lunac-input-card__stop lunac-icon-submit"
             aria-label="停止"
+            title="停止"
             onClick={onStop}
           >
-            停止
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <rect x="5" y="5" width="14" height="14" rx="2.5" />
+            </svg>
           </button>
         ) : (
           <button
             type="button"
-            className="lunac-input-card__send"
+            className="lunac-input-card__send lunac-icon-submit"
             aria-label="发送"
+            title="发送"
             disabled={!value.trim()}
             onClick={send}
           >
-            发送
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.3"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M12 19V5M5 12l7-7 7 7" />
+            </svg>
           </button>
         )}
       </div>

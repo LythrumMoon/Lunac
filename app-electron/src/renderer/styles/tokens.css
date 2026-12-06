@@ -5555,3 +5555,474 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   box-shadow: none !important;
   padding: 8px 2px !important;
 }
+
+/* ── v3 Mascot, Antigravity Pills, v2 Modals, Preview Switcher & Toolbox ── */
+.lunac-launcher-stage {
+  position: relative;
+  margin: 0 auto;
+  padding-top: 40px;
+}
+
+.lunac-launcher-stage[data-settings="true"] {
+  padding-top: 0;
+}
+
+.lunac-mascot {
+  position: absolute;
+  top: 2px;
+  left: 16px;
+  z-index: 10;
+  height: 46px;
+  cursor: pointer;
+  user-select: none;
+  transform-origin: bottom center;
+  transition: transform 140ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.lunac-mascot__sprite {
+  display: block;
+  height: 46px;
+  width: auto;
+  image-rendering: pixelated;
+  pointer-events: none;
+  filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.45));
+}
+
+.lunac-mascot[data-state="idle_blink"] {
+  animation: lunac-cat-breathe 3.6s steps(4) infinite;
+}
+
+.lunac-mascot[data-state="focus_alert"] {
+  transform: translateY(-1px) scale(1.02);
+}
+
+.lunac-mascot[data-state="stretch"] {
+  animation: lunac-cat-stretch 1.8s ease-in-out 1;
+}
+
+.lunac-mascot[data-state="loaf_sleep"] {
+  animation: lunac-cat-sleep 4.2s steps(3) infinite;
+}
+
+.lunac-mascot[data-state="groom_paw"] {
+  animation: lunac-cat-groom 1.6s steps(4) 1;
+}
+
+.lunac-mascot[data-state="pet_purr"] {
+  animation: lunac-cat-purr 0.28s steps(2) infinite;
+}
+
+.lunac-mascot[data-state="launch_hop"] {
+  transform: translateY(-6px) scale(0.96, 1.06);
+}
+
+.lunac-mascot[data-bounce="true"] {
+  animation: lunac-cat-bounce 180ms ease-out 1;
+}
+
+.lunac-mascot[data-paused="true"] {
+  animation-play-state: paused !important;
+}
+
+@keyframes lunac-cat-breathe {
+  0%, 100% { transform: scaleY(1); }
+  50% { transform: scaleY(1.025); }
+}
+
+@keyframes lunac-cat-sleep {
+  0%, 100% { transform: translateY(1px) scaleY(0.97); }
+  50% { transform: translateY(0) scaleY(1.01); }
+}
+
+@keyframes lunac-cat-stretch {
+  0%, 100% { transform: scale(1, 1); }
+  45% { transform: scale(1.12, 0.90) translateX(2px); }
+  70% { transform: scale(1.08, 0.94); }
+}
+
+@keyframes lunac-cat-groom {
+  0%, 100% { transform: rotate(0deg); }
+  35% { transform: rotate(-4deg) translateY(-1px); }
+  70% { transform: rotate(3deg); }
+}
+
+@keyframes lunac-cat-purr {
+  0% { transform: translateX(-0.5px); }
+  100% { transform: translateX(0.5px); }
+}
+
+@keyframes lunac-cat-bounce {
+  0% { transform: scale(1.08, 0.90); }
+  55% { transform: scale(0.96, 1.06) translateY(-2px); }
+  100% { transform: scale(1, 1); }
+}
+
+.lunac-mascot__zzz {
+  position: absolute;
+  top: -8px;
+  right: 2px;
+  font-size: 10px;
+  font-weight: 700;
+  color: rgba(234, 211, 122, 0.85);
+  font-family: monospace;
+  animation: lunac-float-up 2.2s steps(5) infinite;
+}
+
+.lunac-mascot__heart {
+  position: absolute;
+  top: -8px;
+  right: 8px;
+  width: 6px;
+  height: 6px;
+  background: #f472b6;
+  box-shadow: 6px 0 0 #f472b6, 0 6px 0 #f472b6, 6px 6px 0 #f472b6, 3px 9px 0 #f472b6;
+  transform: scale(0.65);
+  animation: lunac-float-up 0.9s steps(4) forwards;
+}
+
+@keyframes lunac-float-up {
+  0% { opacity: 0; transform: translateY(4px) scale(0.6); }
+  30% { opacity: 1; }
+  100% { opacity: 0; transform: translateY(-12px) scale(0.75); }
+}
+
+.lunac-launcher__settings {
+  width: 32px;
+  height: 32px;
+}
+
+.lunac-launcher__avatar {
+  width: 30px;
+  height: 30px;
+}
+
+/* AI Input Card: divided top strip + Antigravity pills + v2 centered modals */
+.lunac-input-card__top--divided {
+  padding-bottom: 6px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.lunac-ag-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.055);
+  color: #f0f0f3;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.lunac-ag-pill:hover {
+  background: rgba(255, 255, 255, 0.11);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+.lunac-ag-pill__sparkle {
+  color: #7cc4fa;
+}
+
+.lunac-ag-pill__primary {
+  font-weight: 500;
+  color: #f3f3f6;
+}
+
+.lunac-ag-pill__secondary {
+  color: rgba(255, 255, 255, 0.52);
+  font-size: 12px;
+}
+
+.lunac-run-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: rgba(96, 165, 250, 0.10);
+  color: #93c5fd;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.lunac-run-mode-pill[data-mode="ask"] {
+  background: rgba(251, 191, 36, 0.12);
+  color: #fcd34d;
+}
+
+.lunac-run-mode-pill[data-mode="auto"] {
+  background: rgba(248, 113, 113, 0.13);
+  color: #fca5a5;
+}
+
+.lunac-icon-submit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 999px;
+  border: 0;
+  cursor: pointer;
+}
+
+.lunac-input-card__send.lunac-icon-submit {
+  background: #f4f4f5;
+  color: #141417;
+}
+
+.lunac-input-card__send.lunac-icon-submit:disabled {
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.35);
+  cursor: default;
+}
+
+.lunac-input-card__stop.lunac-icon-submit {
+  background: rgba(239, 68, 68, 0.9);
+  color: #ffffff;
+}
+
+/* v2-style centered modal dialog for Model & Persona */
+.lunac-v2-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.lunac-v2-modal {
+  width: min(480px, 92vw);
+  padding: 18px 20px 14px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #1d1d21;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.lunac-v2-modal__title {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: #f3f3f5;
+}
+
+.lunac-v2-modal__list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 300px;
+  overflow-y: auto;
+}
+
+.lunac-v2-modal__row,
+.lunac-v2-modal__item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  background: rgba(255, 255, 255, 0.03);
+  color: #f0f0f2;
+  cursor: pointer;
+  text-align: left;
+}
+
+.lunac-v2-modal__row[data-active="true"],
+.lunac-v2-modal__item[data-active="true"] {
+  border-color: rgba(255, 255, 255, 0.36);
+  background: rgba(255, 255, 255, 0.07);
+}
+
+.lunac-v2-modal__item-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0;
+  text-align: left;
+}
+
+.lunac-v2-modal__radio {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  border: 1.5px solid rgba(255, 255, 255, 0.45);
+  flex: none;
+}
+
+[data-active="true"] > .lunac-v2-modal__radio,
+[data-active="true"] .lunac-v2-modal__radio {
+  border-color: #ffffff;
+  background: radial-gradient(circle, #ffffff 38%, transparent 45%);
+}
+
+.lunac-v2-modal__name {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.lunac-v2-modal__badge {
+  margin-left: auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.09);
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 11px;
+}
+
+.lunac-v2-modal__hint {
+  font-size: 11.5px;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-v2-modal__foot {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.lunac-v2-modal__close {
+  padding: 6px 14px;
+  border-radius: 8px;
+  border: 0;
+  background: transparent;
+  color: #e4e4e7;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.lunac-v2-modal__close:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+/* Preview flush body + right-pinned Workspace | Terminal switcher */
+.lunac-chat-window__preview-body--flush {
+  padding: 0;
+}
+
+.lunac-preview-panel__tabstrip {
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid var(--lunac-border);
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-preview-panel__tabstrip > .lunac-preview-tabs {
+  flex: 1;
+  min-width: 0;
+  border-bottom: 0;
+}
+
+.lunac-preview-panel__mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin: 0 8px;
+  padding: 2px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  flex: none;
+}
+
+.lunac-preview-panel__mode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-preview-panel__mode-btn[data-active="true"] {
+  background: rgba(255, 255, 255, 0.12);
+  color: #f4f4f5;
+  font-weight: 500;
+}
+
+.lunac-preview-panel__term-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.25);
+}
+
+.lunac-preview-panel__term-dot[data-live="true"] {
+  background: #4ade80;
+}
+
+/* Unified Toolbox 3-tab shell */
+.lunac-toolbox {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background: var(--lunac-background);
+}
+
+.lunac-toolbox__head {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  height: 44px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--lunac-border);
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-toolbox__title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--lunac-text);
+}
+
+.lunac-toolbox__tabs {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.lunac-toolbox__tab {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.lunac-toolbox__tab[data-active="true"] {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.08);
+  color: #f4f4f5;
+  font-weight: 500;
+}
+
+.lunac-toolbox__body {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}

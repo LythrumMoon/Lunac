@@ -15,7 +15,6 @@ export const SETTINGS_CATEGORIES: ReadonlyArray<{ id: SettingsCategory; label: s
   { id: "appearance", label: "风格" },
   { id: "search", label: "搜索" },
   { id: "plugins", label: "插件" },
-  { id: "ai", label: "AI" },
 ];
 
 export interface SettingsWindowProps {
