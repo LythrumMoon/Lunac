@@ -86,6 +86,16 @@ describe("FilePickerModal", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("chooses the current folder in directory mode for project binding", async () => {
+    const { onAttach, onClose } = renderPicker({ directoryMode: true });
+    await screen.findByText("a.ts");
+    fireEvent.click(screen.getByRole("button", { name: "选择当前文件夹" }));
+    expect(onAttach).toHaveBeenCalledWith([
+      expect.objectContaining({ path: "D:/ws", name: "ws", isDir: true }),
+    ]);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it("shows a readable error when the directory cannot be read", async () => {
     renderPicker({
       loadEntries: vi.fn(async () => {

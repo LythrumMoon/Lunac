@@ -33,6 +33,12 @@ contextBridge.exposeInMainWorld("lunac", {
   openWindow: (kind: string): Promise<boolean> => ipcRenderer.invoke("lunac:window", "open", kind),
   closeWindow: (kind: string): Promise<boolean> => ipcRenderer.invoke("lunac:window", "close", kind),
   toggleWindow: (kind: string): Promise<boolean> => ipcRenderer.invoke("lunac:window", "toggle", kind),
+  minimizeWindow: (kind: string): Promise<boolean> =>
+    ipcRenderer.invoke("lunac:window-minimize", kind),
+  togglePinWindow: (kind: string): Promise<boolean> =>
+    ipcRenderer.invoke("lunac:window-pin", kind),
+  isWindowPinned: (kind: string): Promise<boolean> =>
+    ipcRenderer.invoke("lunac:window-pinned", kind),
   resizeLauncher: (height: number, width?: number): Promise<boolean> =>
     ipcRenderer.invoke("lunac:resize-launcher", height, width),
   resizeMusicWindow: (mini: boolean): Promise<boolean> =>

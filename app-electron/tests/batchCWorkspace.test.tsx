@@ -59,50 +59,58 @@ describe("Batch C P1 unified preview top bar", () => {
     expect(preview.classList.contains("lunac-chat-window__preview")).toBe(true);
     // Controls must not migrate into the preview pane.
     expect(preview.querySelector(".lunac-window-header")).toBeNull();
-    // The preview's own 40px top row holds the four actions + search.
+    // The preview's own 40px top row holds the three actions + search.
     const top = preview.querySelector(".lunac-preview-panel__top");
     expect(top).not.toBeNull();
-    for (const name of ["文件", "终端", "会话", "侧栏"]) {
+    for (const name of ["文件", "终端", "会话"]) {
       expect(within(top as HTMLElement).getByRole("button", { name })).toBeTruthy();
     }
+    expect(within(top as HTMLElement).queryByRole("button", { name: "侧栏" })).toBeNull();
     const search = within(top as HTMLElement).getByRole("button", { name: "全局搜索" });
     expect(search.closest(".lunac-preview-panel__search")).not.toBeNull();
   });
 });
 
 describe("Batch C P2 workspace tree, tabs and terminal drawer", () => {
-  it("offers only 会话 and 所有文件 views", () => {
+  it("offers the flat 会话文件 / 项目文件 segmented switch", () => {
     render(<PreviewPanel projects={projects} storageKey={null} defaultSidebarVisible />);
     const tree = document.querySelector(".lunac-workspace-tree") as HTMLElement;
-    expect(within(tree).getByRole("tab", { name: "会话" })).toBeTruthy();
-    expect(within(tree).getByRole("tab", { name: "所有文件" })).toBeTruthy();
-    expect(within(tree).queryByText(/AI 改动/)).toBeNull();
+    expect(within(tree).getByRole("tab", { name: "会话文件" })).toBeTruthy();
+    expect(within(tree).getByRole("tab", { name: "项目文件" })).toBeTruthy();
+    expect(within(tree).queryByText("当前工作区文件")).toBeNull();
 
-    fireEvent.click(within(tree).getByRole("tab", { name: "所有文件" }));
-    expect(within(tree).getByRole("button", { name: /a\.ts/ })).toBeTruthy();
-    expect(within(tree).getByRole("button", { name: /b\.ts/ })).toBeTruthy();
+    fireEvent.click(within(tree).getByRole("tab", { name: "项目文件" }));
+    expect(within(tree).getByRole("button", { name: /lunac/ })).toBeTruthy();
   });
 
-  it("collapses the file tree from its own header", () => {
+  it("collapses the file tree from the tab-bar toggle", () => {
     render(<PreviewPanel projects={projects} storageKey={null} defaultSidebarVisible />);
-    fireEvent.click(screen.getByRole("button", { name: "收起文件树" }));
+    fireEvent.click(screen.getByTestId("preview-tree-toggle"));
     expect(document.querySelector(".lunac-workspace-tree")).toBeNull();
   });
 
-  it("keeps the editor visible and opens the terminal as a bottom drawer", () => {
+  it("keeps the editor visible and opens a multi-tab bottom terminal drawer", () => {
     render(<PreviewPanel projects={projects} storageKey={null} />);
     fireEvent.click(screen.getByRole("button", { name: "终端" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "打开终端" }));
 
-    expect(screen.getByRole("tab", { name: "终端" })).toBeTruthy();
+    expect(screen.queryByRole("tab", { name: "终端" })).toBeNull();
     expect(document.querySelector(".lunac-preview-terminal")).not.toBeNull();
+    expect(screen.getByRole("tab", { name: "终端 1" })).toBeTruthy();
     // The workspace view is not replaced by the terminal.
     expect(screen.getByText("AI 的产出物和修改文件会自动出现在这里")).toBeTruthy();
 
+    fireEvent.click(screen.getByRole("button", { name: "新建终端" }));
+    expect(screen.getByRole("tab", { name: "终端 2" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "终端 2" }).getAttribute("aria-selected")).toBe("true");
+
+    fireEvent.click(screen.getByRole("button", { name: "关闭 终端 2" }));
+    expect(screen.queryByRole("tab", { name: "终端 2" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "终端 1" }).getAttribute("aria-selected")).toBe("true");
+
     fireEvent.click(screen.getByRole("button", { name: "关闭终端面板" }));
     expect(document.querySelector(".lunac-preview-terminal")).toBeNull();
-    // The terminal tab survives and re-opens the drawer.
-    fireEvent.click(screen.getByRole("tab", { name: "终端" }));
+    // Terminals survive closing the drawer; the toolbar re-opens them.
+    fireEvent.click(screen.getByRole("button", { name: "终端" }));
     expect(document.querySelector(".lunac-preview-terminal")).not.toBeNull();
   });
 });

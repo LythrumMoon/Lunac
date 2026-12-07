@@ -72,7 +72,7 @@ const sessions: ChatSessionMeta[] = [
 ];
 
 describe("SessionSidebar layout", () => {
-  it("renders the 224px rail, 40px header, actions before the list", () => {
+  it("renders the 250px rail, 40px header and bottom action footer", () => {
     render(
       <SessionSidebar
         sessions={sessions}
@@ -83,10 +83,11 @@ describe("SessionSidebar layout", () => {
     );
     const rail = screen.getByTestId("session-rail");
     expect(rail.style.width).toBe(`${SESSION_RAIL_WIDTH}px`);
-    expect(rail.style.width).toBe("224px");
+    expect(rail.style.width).toBe("250px");
     expect(rail.getAttribute("aria-label")).toBe("会话");
     expect(rail.children[0].className).toContain("lunac-session-rail__header");
-    expect(rail.children[1].className).toContain("lunac-session-rail__actions");
+    expect(rail.lastElementChild?.className).toContain("lunac-session-rail__actions");
+    expect(rail.lastElementChild?.tagName).toBe("FOOTER");
     expect(screen.queryByText("会话")).toBeNull();
     expect(screen.getByRole("button", { name: "新建对话" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "AI 设置" })).toBeTruthy();

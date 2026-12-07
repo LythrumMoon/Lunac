@@ -5,6 +5,7 @@
 //! root so integration tests can run against a temporary directory.
 
 pub mod agent;
+pub mod computer;
 pub mod core;
 pub mod market;
 pub mod mind;
@@ -112,6 +113,9 @@ pub fn dispatch(root: &Path, method: &str, target: &str, body: &[u8]) -> Respons
     }
     if let Some(rest) = path.strip_prefix("/api/terminal/") {
         return terminal::dispatch(root, method, rest, target, body);
+    }
+    if let Some(rest) = path.strip_prefix("/api/computer-use/") {
+        return computer::dispatch(root, method, rest, target, body);
     }
     if let Some(rest) = path.strip_prefix("/api/pet/") {
         return pet::dispatch(root, method, rest, target, body);

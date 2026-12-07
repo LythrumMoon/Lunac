@@ -20,7 +20,14 @@ import {
   resolveDaemon,
 } from "./paths";
 import { ChatWindowExpansion } from "./windowExpansion";
-import { WindowPool, windowOptions, type WindowKind, type WindowLike } from "./windowPool";
+import {
+  CHAT_WINDOW_SIZE,
+  WindowPool,
+  clampChatWindowSize,
+  windowOptions,
+  type WindowKind,
+  type WindowLike,
+} from "./windowPool";
 import { dockedQueueBounds, miniPlayerSize } from "../shared/musicLayout";
 
 const isSmoke = process.argv.includes("--smoke");
@@ -171,6 +178,14 @@ function createPool(): WindowPool {
     isQuitting: () => quitting,
     createWindow: (kind: WindowKind): WindowLike => {
       const opts = windowOptions(kind, preload);
+      if (kind === "chat") {
+        const display = screen.getPrimaryDisplay();
+        const clamped = clampChatWindowSize(CHAT_WINDOW_SIZE, display.workArea);
+        opts.width = clamped.width;
+        opts.height = clamped.height;
+        opts.x = display.workArea.x + Math.max(0, Math.floor((display.workArea.width - clamped.width) / 2));
+        opts.y = display.workArea.y + Math.max(0, Math.floor((display.workArea.height - clamped.height) / 2));
+      }
       if (kind === "music-queue") {
         const parent = pool?.get("music");
         if (parent instanceof BrowserWindow && !parent.isDestroyed()) {
@@ -280,7 +295,7 @@ async function bootstrap(): Promise<void> {
         }
         const stat = fs.statSync(filePath);
         const ext = path.extname(filePath).toLowerCase();
-        if ([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"].includes(ext) && stat.size <= 1024 * 1024) {
+        if ([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"].includes(ext) && stat.size <= 8 * 1024 * 1024) {
           const mime = ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" : `image/${ext.slice(1)}`;
           const b64 = fs.readFileSync(filePath).toString("base64");
           return { kind: "image", content: `data:${mime};base64,${b64}`, size: stat.size };
@@ -315,6 +330,36 @@ async function bootstrap(): Promise<void> {
         return false;
       }
       return chatExpansion.setExpanded(win, Boolean(expanded)).expanded;
+    },
+  );
+  ipcMain.handle(
+    "lunac:window-minimize",
+    (_event, kind: string): boolean => {
+      const win = pool?.get(kind as WindowKind) as BrowserWindow | undefined;
+      if (!win || win.isDestroyed()) {
+        return false;
+      }
+      win.minimize();
+      return true;
+    },
+  );
+  ipcMain.handle(
+    "lunac:window-pin",
+    (_event, kind: string): boolean => {
+      const win = pool?.get(kind as WindowKind) as BrowserWindow | undefined;
+      if (!win || win.isDestroyed()) {
+        return false;
+      }
+      const next = !win.isAlwaysOnTop();
+      win.setAlwaysOnTop(next);
+      return next;
+    },
+  );
+  ipcMain.handle(
+    "lunac:window-pinned",
+    (_event, kind: string): boolean => {
+      const win = pool?.get(kind as WindowKind) as BrowserWindow | undefined;
+      return win && !win.isDestroyed() ? win.isAlwaysOnTop() : false;
     },
   );
   ipcMain.handle(

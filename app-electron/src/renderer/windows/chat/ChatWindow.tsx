@@ -10,7 +10,7 @@
  * its exact scrollTop survives.
  */
 
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
 import {
   UniversalSearch,
@@ -116,6 +116,11 @@ export interface ChatWindowProps {
   onTogglePin?: () => void;
   onMinimize?: () => void;
   onClose?: () => void;
+  /** Opens the directory picker that binds the active project workspace. */
+  onAddProject?: () => void;
+  /** Right-edge side-chat pull tab. */
+  onOpenSideChat?: () => void;
+  sideChatOpen?: boolean;
 
   promptChips?: readonly string[];
   onSelectPrompt?: (prompt: string) => void;
@@ -170,6 +175,9 @@ export function ChatWindow({
   onTogglePin,
   onMinimize,
   onClose,
+  onAddProject,
+  onOpenSideChat,
+  sideChatOpen: controlledSideChatOpen,
   promptChips = DEFAULT_PROMPT_CHIPS,
   onSelectPrompt,
   visible = true,
@@ -179,10 +187,31 @@ export function ChatWindow({
   const [sidebarHidden, setSidebarHidden] = useState(false);
   const [advisoryPanelOpen, setAdvisoryPanelOpen] = useState(false);
   const [advisorySeverity, setAdvisorySeverity] = useState<AdvisorySeverity | undefined>();
+  const [fallbackPinned, setFallbackPinned] = useState(pinned);
   const open = previewOpen ?? internalOpen;
   const searchIsOpen = searchOpen ?? internalSearchOpen;
   const sidebarVisible = !sidebarHidden && !open;
   const empty = turns.length === 0 && value.trim().length === 0;
+  const sideOpen = controlledSideChatOpen ?? inputProps?.sideChatOpen ?? false;
+  const openSideChat = onOpenSideChat ?? inputProps?.onOpenSideChat;
+  const pinActive = onTogglePin ? pinned : fallbackPinned;
+
+  useEffect(() => {
+    setFallbackPinned(pinned);
+  }, [pinned]);
+
+  const togglePin =
+    onTogglePin ??
+    (() => {
+      const bridge = window.lunac;
+      const kind = bridge?.windowKind ?? "chat";
+      const request = bridge?.togglePinWindow?.(kind);
+      if (request) {
+        request.then((next) => setFallbackPinned(next)).catch(() => undefined);
+      } else {
+        setFallbackPinned((current) => !current);
+      }
+    });
 
   const activeId = activeSessionId ?? sessionId;
   const activeSession = sessions.find((item) => item.id === activeId) ?? null;
@@ -224,6 +253,31 @@ export function ChatWindow({
     }
     onSearchOpenChange?.(next);
   };
+
+  const headerActions = onAddProject ? (
+    <button
+      type="button"
+      className="lunac-chat-window__add-project"
+      aria-label="添加项目"
+      title="添加项目文件夹"
+      onClick={onAddProject}
+    >
+      <svg
+        width="13"
+        height="13"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        aria-hidden="true"
+      >
+        <path d="M12 5v14" />
+        <path d="M5 12h14" />
+      </svg>
+      <span>添加项目</span>
+    </button>
+  ) : null;
 
   const headerLeading = (
     <div className="lunac-chat-window__leading">
@@ -281,8 +335,9 @@ export function ChatWindow({
           // custom title but do not print the default twice.
           title={title === "AI 助手" ? "" : title}
           leading={headerLeading}
-          pinned={pinned}
-          onTogglePin={onTogglePin}
+          actions={headerActions}
+          pinned={pinActive}
+          onTogglePin={togglePin}
           onMinimize={onMinimize}
           onClose={onClose}
         />
@@ -367,78 +422,107 @@ export function ChatWindow({
                       onSend={onSend}
                       onStop={onStop}
                       running={running}
-                      onOpenSearch={searchItems ? () => setSearchOpen(true) : undefined}
                     />
                   </>
                 )}
               </div>
 
-              <button
-                type="button"
-                className="lunac-chat-window__pull-tab"
-                data-testid="chat-preview-pull-tab"
-                data-open={open ? "true" : "false"}
-                aria-expanded={open}
-                aria-controls="lunac-chat-preview"
-                aria-label="预览"
-                onClick={() => setOpen(!open)}
-              >
-                <span className="lunac-chat-window__pull-tab-grip" aria-hidden="true">
-                  <svg width="10" height="10" viewBox="0 0 24 24">
-                    <path
-                      d="M9 5l7 7l-7 7"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
-                </span>
-                <span className="lunac-chat-window__pull-tab-label">预览</span>
-                {fileCount > 0 || commandStatus ? (
-                  <span
-                    className="lunac-chat-window__pull-tab-capsule"
-                    data-testid="pull-tab-capsule"
+              <div className="lunac-chat-window__pull-tabs" aria-label="侧边面板">
+                {searchItems ? (
+                  <button
+                    type="button"
+                    className="lunac-chat-window__pull-tab"
+                    data-testid="chat-search-pull-tab"
+                    data-open={searchIsOpen ? "true" : "false"}
+                    aria-expanded={searchIsOpen}
+                    aria-label="搜索"
+                    title="全局搜索 (Ctrl+P)"
+                    onClick={() => setSearchOpen(!searchIsOpen)}
                   >
-                    {fileCount > 0 ? (
-                      <span
-                        className="lunac-chat-window__pull-tab-chip"
-                        data-testid="pull-tab-files"
-                        title={`${fileCount} 个文件已修改`}
-                      >
-                        <svg
-                          width="9"
-                          height="9"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="2"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          aria-hidden="true"
-                        >
-                          <path d="M6 3h8l4 4v14H6z" />
-                          <path d="M14 3v4h4" />
-                        </svg>
-                        <span>{fileCount}</span>
-                      </span>
-                    ) : null}
-                    {commandStatus ? (
-                      <span
-                        className="lunac-chat-window__pull-tab-chip lunac-chat-window__pull-tab-chip--command"
-                        data-testid="pull-tab-command"
-                        title={commandStatus}
-                      >
-                        <span className="lunac-chat-window__pull-tab-dot" aria-hidden="true" />
-                        <span className="lunac-chat-window__pull-tab-command-text">
-                          {commandStatus}
-                        </span>
-                      </span>
-                    ) : null}
-                  </span>
+                    <span className="lunac-chat-window__pull-tab-label">搜索</span>
+                  </button>
                 ) : null}
-              </button>
+                {openSideChat ? (
+                  <button
+                    type="button"
+                    className="lunac-chat-window__pull-tab"
+                    data-testid="chat-side-chat-pull-tab"
+                    data-open={sideOpen ? "true" : "false"}
+                    aria-pressed={sideOpen}
+                    aria-label="侧对话"
+                    title={sideOpen ? "关闭侧对话（只读）" : "侧对话：顺手问一句（只读）"}
+                    onClick={openSideChat}
+                  >
+                    <span className="lunac-chat-window__pull-tab-label">侧对话</span>
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="lunac-chat-window__pull-tab"
+                  data-testid="chat-preview-pull-tab"
+                  data-open={open ? "true" : "false"}
+                  aria-expanded={open}
+                  aria-controls="lunac-chat-preview"
+                  aria-label="预览"
+                  onClick={() => setOpen(!open)}
+                >
+                  <span className="lunac-chat-window__pull-tab-grip" aria-hidden="true">
+                    <svg width="10" height="10" viewBox="0 0 24 24">
+                      <path
+                        d="M9 5l7 7l-7 7"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                  </span>
+                  <span className="lunac-chat-window__pull-tab-label">预览</span>
+                  {fileCount > 0 || commandStatus ? (
+                    <span
+                      className="lunac-chat-window__pull-tab-capsule"
+                      data-testid="pull-tab-capsule"
+                    >
+                      {fileCount > 0 ? (
+                        <span
+                          className="lunac-chat-window__pull-tab-chip"
+                          data-testid="pull-tab-files"
+                          title={`${fileCount} 个文件已修改`}
+                        >
+                          <svg
+                            width="9"
+                            height="9"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            aria-hidden="true"
+                          >
+                            <path d="M6 3h8l4 4v14H6z" />
+                            <path d="M14 3v4h4" />
+                          </svg>
+                          <span>{fileCount}</span>
+                        </span>
+                      ) : null}
+                      {commandStatus ? (
+                        <span
+                          className="lunac-chat-window__pull-tab-chip lunac-chat-window__pull-tab-chip--command"
+                          data-testid="pull-tab-command"
+                          title={commandStatus}
+                        >
+                          <span className="lunac-chat-window__pull-tab-dot" aria-hidden="true" />
+                          <span className="lunac-chat-window__pull-tab-command-text">
+                            {commandStatus}
+                          </span>
+                        </span>
+                      ) : null}
+                    </span>
+                  ) : null}
+                </button>
+              </div>
             </main>
           </div>
         </div>

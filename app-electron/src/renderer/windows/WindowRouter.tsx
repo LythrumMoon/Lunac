@@ -25,13 +25,15 @@ import {
   mergeChatActions,
   type ChatTurn,
 } from "./chat/ChatStream";
-import type {
-  InputAttachment,
-  ModelOption,
-  PersonaOption,
-  RunMode,
-  ThinkingEffort,
+import {
+  type InputAttachment,
+  type ModelOption,
+  type PersonaOption,
+  type RunMode,
+  type ThinkingEffort,
+  type TokenUsage,
 } from "./chat/ChatInputCard";
+import { IDLE_TOKEN_USAGE, tokenUsageFromEvent } from "./chat/tokenUsage";
 import { classifyChatError } from "./chat/errorClassification";
 import {
   FilePickerModal,
@@ -51,6 +53,7 @@ import { PluginConsoleWindow } from "./plugins/PluginConsoleWindow";
 import { ProxyWindow } from "./plugins/ProxyWindow";
 import { ToolboxWindow } from "./plugins/ToolboxWindow";
 import { TuningWindow } from "./plugins/TuningWindow";
+import type { ComputerUseDataSource, ComputerUseSession } from "./preview/ComputerUsePanel";
 import { PreviewPanel } from "./preview/PreviewPanel";
 import { TerminalView } from "./preview/TerminalView";
 import type { WorkspaceProject } from "./preview/WorkspaceTree";
@@ -455,7 +458,10 @@ function ChatHost() {
   );
   const [aiSettingsOpen, setAiSettingsOpen] = useState(false);
   const [filePickerOpen, setFilePickerOpen] = useState(false);
+  const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [workspacePath, setWorkspacePath] = useState("");
+  const [pinned, setPinned] = useState(false);
+  const [tokenUsage, setTokenUsage] = useState<TokenUsage>(IDLE_TOKEN_USAGE);
   const [attachments, setAttachments] = useState<InputAttachment[]>([]);
   const [personas, setPersonas] = useState<PersonaOption[]>([]);
   const [models, setModels] = useState<ModelOption[]>([]);
@@ -503,6 +509,44 @@ function ChatHost() {
       setActiveSessionId(item.sessionId);
     }
   }, []);
+
+  useEffect(() => {
+    const bridge = window.lunac;
+    if (!bridge?.isWindowPinned) {
+      return;
+    }
+    let active = true;
+    bridge
+      .isWindowPinned(bridge.windowKind ?? "chat")
+      .then((value) => {
+        if (active) {
+          setPinned(Boolean(value));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const togglePinned = useCallback(() => {
+    const bridge = window.lunac;
+    const kind = bridge?.windowKind ?? "chat";
+    const request = bridge?.togglePinWindow?.(kind);
+    if (request) {
+      request.then((next) => setPinned(Boolean(next))).catch(() => {});
+    } else {
+      setPinned((current) => !current);
+    }
+  }, []);
+
+  const startNewSession = useCallback(() => {
+    setActiveSessionId(`session-${Date.now()}`);
+    setTurns([]);
+    setTokenUsage(IDLE_TOKEN_USAGE);
+  }, []);
+
+  const openAiSettings = useCallback(() => setAiSettingsOpen(true), []);
 
   const pushAdvisory = useCallback(
     (input: AdvisoryInput) => advisoryStore.push(input),
@@ -633,6 +677,32 @@ function ChatHost() {
       };
     },
     [client],
+  );
+
+  const bindProject = useCallback(
+    (path: string) => {
+      const target = path.trim();
+      if (!target) {
+        return;
+      }
+      setWorkspacePath(target);
+      if (!client) {
+        return;
+      }
+      client
+        .postJson("/api/sandbox/workspace", { path: target })
+        .then(() => {
+          pushAdvisory({
+            id: "workspace:project",
+            categoryKey: "workspace:project",
+            severity: "info",
+            title: "已添加项目",
+            detail: `${target} 已绑定为当前会话工作区。`,
+          });
+        })
+        .catch((error) => pushClassifiedError("添加项目失败", error));
+    },
+    [client, pushAdvisory, pushClassifiedError],
   );
 
   useEffect(() => {
@@ -821,6 +891,7 @@ function ChatHost() {
             return [...current, { id: `turn-${Date.now()}`, revision: 0, answer: text }];
           });
         }
+        setTokenUsage((current) => tokenUsageFromEvent(ev, current));
         const advisory = advisoryFromAgentEvent(ev);
         if (advisory) {
           advisoryStore.push(advisory);
@@ -982,13 +1053,9 @@ function ChatHost() {
         activeSessionId={activeSessionId}
         runningSessionIds={running ? [activeSessionId] : []}
         sidebarProps={{
-          onNewSession: () => {
-            const nextId = `session-${Date.now()}`;
-            setActiveSessionId(nextId);
-            setTurns([]);
-          },
+          onNewSession: startNewSession,
           onSelectSession: (id) => setActiveSessionId(id),
-          onOpenSettings: () => setAiSettingsOpen(true),
+          onOpenSettings: openAiSettings,
         }}
         turns={turns}
         value={value}
@@ -1013,14 +1080,27 @@ function ChatHost() {
           onThinkingEffortChange: handleEffort,
           runMode,
           onRunModeChange: handleRunMode,
-          sideChatOpen,
-          onOpenSideChat: () => setSideChatOpen((open) => !open),
+          tokenUsage,
         }}
         searchItems={searchItems}
         onSearchSelect={onSearchSelect}
         advisoryStore={advisoryStore}
         onRetryError={retryLast}
-        preview={<PreviewHost modifiedFiles={activeModifiedFiles} />}
+        pinned={pinned}
+        onTogglePin={togglePinned}
+        onAddProject={() => setProjectPickerOpen(true)}
+        sideChatOpen={sideChatOpen}
+        onOpenSideChat={() => setSideChatOpen((open) => !open)}
+        preview={
+          <PreviewHost
+            modifiedFiles={activeModifiedFiles}
+            projectRoot={workspacePath}
+            loadDirectory={(path) => loadPickerEntries(path).then((listing) => listing.entries)}
+            onNewSession={startNewSession}
+            onOpenSettings={openAiSettings}
+            onSelectSession={(id) => setActiveSessionId(id)}
+          />
+        }
         sideChat={
           sideChatOpen ? (
             <SideChatDrawer
@@ -1071,6 +1151,24 @@ function ChatHost() {
       ) : null}
 
       <FilePickerModal
+        open={projectPickerOpen}
+        title="添加项目"
+        initialPath={workspacePath}
+        quickPaths={workspacePath ? [{ label: "当前工作区", path: workspacePath }] : []}
+        loadEntries={loadPickerEntries}
+        multiSelect={false}
+        allowFolders
+        directoryMode
+        onClose={() => setProjectPickerOpen(false)}
+        onAttach={(entries) => {
+          const target = entries.find((entry) => entry.isDir) ?? entries[0];
+          if (target) {
+            bindProject(target.path);
+          }
+        }}
+      />
+
+      <FilePickerModal
         open={filePickerOpen}
         initialPath={workspacePath}
         quickPaths={workspacePath ? [{ label: "工作区", path: workspacePath }] : []}
@@ -1100,10 +1198,56 @@ function PetHost() {
   return <PetConsole />;
 }
 
-function PreviewHost({ modifiedFiles = [] }: { modifiedFiles?: readonly string[] }) {
+interface PreviewHostProps {
+  modifiedFiles?: readonly string[];
+  projectRoot?: string;
+  loadDirectory?: (path: string) => Promise<Array<{ name: string; path: string; isDir: boolean }>>;
+  onNewSession?: () => void;
+  onOpenSettings?: () => void;
+  onSelectSession?: (sessionId: string) => void;
+}
+
+function PreviewHost({
+  modifiedFiles = [],
+  projectRoot = "",
+  loadDirectory,
+  onNewSession,
+  onOpenSettings,
+  onSelectSession,
+}: PreviewHostProps) {
   const { handshake, client } = useDaemonConnection();
   const [projects, setProjects] = useState<WorkspaceProject[]>([]);
   const [hunks, setHunks] = useState<ChangeReviewFile[]>([]);
+
+  const computerUse = useMemo<ComputerUseDataSource | undefined>(() => {
+    if (!client) {
+      return undefined;
+    }
+    return {
+      list: async () => {
+        const response = await client.getJson<{
+          ok?: boolean;
+          sessions?: ComputerUseSession[];
+        }>("/api/computer-use/list");
+        return (response.sessions ?? []).filter(
+          (session): session is ComputerUseSession =>
+            typeof session === "object" &&
+            session !== null &&
+            typeof (session as { sessionId?: unknown }).sessionId === "string",
+        );
+      },
+      frame: (sessionId) =>
+        client.getJson<ComputerUseSession>(
+          `/api/computer-use/frame?session=${encodeURIComponent(sessionId)}`,
+        ),
+      control: (sessionId, action) =>
+        client.postJson("/api/computer-use/control", { session: sessionId, ...action }),
+      readImage: async (path) => {
+        const preview = await window.lunac?.readFilePreview?.(path);
+        return preview?.kind === "image" ? preview.content : null;
+      },
+    };
+  }, [client]);
 
   useEffect(() => {
     if (!client || modifiedFiles.length === 0) {
@@ -1193,18 +1337,25 @@ function PreviewHost({ modifiedFiles = [] }: { modifiedFiles?: readonly string[]
     return () => {
       cancelled = true;
     };
-  }, [client]);
+  }, [client, projectRoot]);
 
   return (
     <PreviewPanel
       projects={projects}
+      projectRoot={projectRoot}
+      loadDirectory={loadDirectory}
       searchHunks={hunks}
+      onOpenSession={onSelectSession}
+      onNewSession={onNewSession}
+      onOpenSettings={onOpenSettings}
+      computerUse={computerUse}
       renderTerminal={
         handshake
-          ? () => (
+          ? (visible, terminalId) => (
               <TerminalView
-                sessionId="preview"
+                sessionId={terminalId}
                 handshake={handshake}
+                visible={visible}
                 className="lunac-preview-terminal__xterm"
               />
             )

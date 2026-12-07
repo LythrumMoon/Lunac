@@ -139,7 +139,8 @@ describe("EM-14 terminal PTY echo", () => {
               // Ignore non-JSON frames.
             }
           };
-          socket!.send("echo lunac-em14-ok\r");
+          // Same frame TerminalView emits: explicit input control JSON.
+          socket!.send(JSON.stringify({ type: "input", data: "echo lunac-em14-ok\r" }));
         });
 
         expect(output).toMatch(/lunac-em14-ok/);

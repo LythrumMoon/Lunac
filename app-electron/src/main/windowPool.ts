@@ -29,6 +29,27 @@ export interface WindowPoolOptions {
   isQuitting(): boolean;
 }
 
+/** v2 reference AI window size before per-display clamping. */
+export const CHAT_WINDOW_SIZE = { width: 2000, height: 1150 } as const;
+
+export interface WorkAreaLike {
+  width: number;
+  height: number;
+}
+
+/** Keep the AI window inside 92% of the current display's work area. */
+export function clampChatWindowSize(
+  size: { width: number; height: number },
+  workArea: WorkAreaLike,
+): { width: number; height: number } {
+  const maxWidth = Math.max(640, Math.floor(workArea.width * 0.92));
+  const maxHeight = Math.max(480, Math.floor(workArea.height * 0.92));
+  return {
+    width: Math.min(size.width, maxWidth),
+    height: Math.min(size.height, maxHeight),
+  };
+}
+
 export function windowOptions(
   kind: WindowKind,
   preload: string,
@@ -36,7 +57,7 @@ export function windowOptions(
   const transparent = kind === "launcher" || kind === "pet";
   const size = {
     launcher: { width: 680, height: 400 },
-    chat: { width: 1498, height: 864 },
+    chat: CHAT_WINDOW_SIZE,
     settings: { width: 980, height: 720 },
     pet: { width: 360, height: 520 },
     preview: { width: 1180, height: 780 },

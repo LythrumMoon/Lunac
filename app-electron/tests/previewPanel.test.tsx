@@ -44,14 +44,15 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("PreviewPanel top actions", () => {
-  it("renders four hover actions with left/bottom locked dropdowns", () => {
+  it("renders three toolbar actions with the file dropdown anchored left/bottom", () => {
     const onOpenPicker = vi.fn();
     render(
       <PreviewPanel projects={projects} storageKey={null} onOpenPicker={onOpenPicker} />,
     );
-    for (const label of ["文件", "终端", "会话", "侧栏"]) {
+    for (const label of ["文件", "终端", "会话"]) {
       expect(screen.getByRole("button", { name: label })).toBeTruthy();
     }
+    expect(screen.queryByRole("button", { name: "侧栏" })).toBeNull();
     const fileButton = screen.getByRole("button", { name: "文件" });
     fireEvent.click(fileButton);
     expect(fileButton.getAttribute("data-locked")).toBe("true");
@@ -62,7 +63,7 @@ describe("PreviewPanel top actions", () => {
     expect(screen.queryByRole("menu")).toBeNull();
   });
 
-  it("opens recent files, terminals and sessions from their menus", () => {
+  it("opens recent files, the terminal drawer and the Computer Use panel", () => {
     const onOpenFile = vi.fn();
     const onOpenTerminal = vi.fn();
     const onOpenSession = vi.fn();
@@ -83,21 +84,24 @@ describe("PreviewPanel top actions", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "终端" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "打开终端" }));
     expect(onOpenTerminal).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("tab", { name: "终端" })).toBeTruthy();
+    expect(screen.queryByRole("tab", { name: "终端" })).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "会话" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Session A" }));
-    expect(onOpenSession).toHaveBeenCalledWith("s1");
+    expect(screen.getByTestId("computer-use-panel")).toBeTruthy();
+    expect(screen.getByText("暂无活动的 Computer Use 会话")).toBeTruthy();
   });
 
-  it("toggles the workspace tree from the sidebar menu", () => {
+  it("toggles the workspace tree from the tab-bar button", () => {
     render(<PreviewPanel projects={projects} storageKey={null} />);
     expect(document.querySelector(".lunac-workspace-tree")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "侧栏" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "切换工作区树" }));
+    const toggle = screen.getByTestId("preview-tree-toggle");
+    expect(toggle.closest(".lunac-preview-panel__tabstrip")).not.toBeNull();
+    fireEvent.click(toggle);
     expect(document.querySelector(".lunac-workspace-tree")).not.toBeNull();
+    expect(toggle.getAttribute("data-active")).toBe("true");
+    fireEvent.click(toggle);
+    expect(document.querySelector(".lunac-workspace-tree")).toBeNull();
   });
 });
 
@@ -166,7 +170,7 @@ describe("PreviewPanel tabs", () => {
 });
 
 describe("PreviewPanel workspace tree and empty state", () => {
-  it("navigates the 3-level tree and opens a file leaf", () => {
+  it("navigates the flat session view and opens a file leaf", () => {
     const onOpenFile = vi.fn();
     const onOpenSession = vi.fn();
     render(
@@ -178,20 +182,17 @@ describe("PreviewPanel workspace tree and empty state", () => {
         onOpenSession={onOpenSession}
       />,
     );
-    const projectRow = screen.getByRole("button", { name: /lunac/ });
-    expect(projectRow.textContent).toContain("-");
-    fireEvent.click(projectRow);
-    expect(projectRow.textContent).toContain("+");
-    expect(screen.queryByRole("button", { name: /Session A/ })).toBeNull();
-
-    fireEvent.click(projectRow);
-    fireEvent.click(screen.getByRole("button", { name: /Session A/ }));
+    const tree = document.querySelector(".lunac-workspace-tree") as HTMLElement;
+    const sessionRow = screen.getByRole("button", { name: /Session A/ });
+    expect(screen.queryByText("当前工作区文件")).toBeNull();
+    fireEvent.click(sessionRow);
     expect(onOpenSession).toHaveBeenCalledWith("s1");
-    fireEvent.click(screen.getByRole("button", { name: /Session A/ }));
+    fireEvent.click(sessionRow);
 
     fireEvent.click(screen.getByRole("button", { name: /a\.ts/ }));
     expect(onOpenFile).toHaveBeenCalledWith("D:/work/lunac/a.ts");
     expect(screen.getByRole("tab", { name: "a.ts" })).toBeTruthy();
+    expect(tree).not.toBeNull();
   });
 
   it("offers empty-state quick actions for file and terminal", () => {
@@ -211,7 +212,8 @@ describe("PreviewPanel workspace tree and empty state", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "打开终端" }));
     expect(onOpenTerminal).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("tab", { name: "终端" })).toBeTruthy();
+    expect(screen.queryByRole("tab", { name: "终端" })).toBeNull();
+    expect(document.querySelector(".lunac-preview-terminal")).not.toBeNull();
   });
 });
 

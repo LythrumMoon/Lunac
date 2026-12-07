@@ -17,7 +17,7 @@ import {
   type SessionStatus,
 } from "../../stores/chatStore";
 
-const RAIL_WIDTH = 224;
+const RAIL_WIDTH = 250;
 
 export interface SessionSidebarProps {
   sessions: ChatSessionMeta[];
@@ -285,52 +285,6 @@ export function SessionSidebar({
         ) : null}
       </header>
 
-      <div className="lunac-session-rail__actions">
-        <button
-          type="button"
-          className="lunac-session-rail__action"
-          aria-label="新建对话"
-          onClick={onNewSession}
-        >
-          <svg
-            width="15"
-            height="15"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            aria-hidden="true"
-          >
-            <path d="M12 5v14" />
-            <path d="M5 12h14" />
-          </svg>
-          <span>新建对话</span>
-        </button>
-        <button
-          type="button"
-          className="lunac-session-rail__action"
-          aria-label="AI 设置"
-          onClick={onOpenSettings}
-        >
-          <svg
-            width="15"
-            height="15"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            aria-hidden="true"
-          >
-            <circle cx="5" cy="12" r="1" />
-            <circle cx="12" cy="12" r="1" />
-            <circle cx="19" cy="12" r="1" />
-          </svg>
-          <span>AI 设置</span>
-        </button>
-      </div>
-
       <div className="lunac-session-rail__divider" />
 
       {sessions.length === 0 ? (
@@ -422,6 +376,52 @@ export function SessionSidebar({
           })}
         </div>
       )}
+
+      <footer className="lunac-session-rail__actions" aria-label="会话操作">
+        <button
+          type="button"
+          className="lunac-session-rail__action"
+          aria-label="新建对话"
+          onClick={onNewSession}
+        >
+          <svg
+            width="15"
+            height="15"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            aria-hidden="true"
+          >
+            <path d="M12 5v14" />
+            <path d="M5 12h14" />
+          </svg>
+          <span>新建对话</span>
+        </button>
+        <button
+          type="button"
+          className="lunac-session-rail__action"
+          aria-label="AI 设置"
+          onClick={onOpenSettings}
+        >
+          <svg
+            width="15"
+            height="15"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            aria-hidden="true"
+          >
+            <circle cx="8" cy="12" r="3" />
+            <path d="M11 12h9" />
+            <path d="M17 9v6" />
+          </svg>
+          <span>AI 设置</span>
+        </button>
+      </footer>
     </aside>
   );
 }

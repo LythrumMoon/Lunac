@@ -84,9 +84,10 @@ pub fn serve_ws(mut stream: TcpStream, id: &str, headers: &str, root: &Path) -> 
         "ok": true,
     }).to_string()))?;
     stream.set_read_timeout(Some(Duration::from_millis(50)))?;
+    let mut input_buffer: Vec<u8> = Vec::new();
 
     loop {
-        match ws::read_client_frame(&mut stream) {
+        match ws::read_client_frame_buffered(&mut stream, &mut input_buffer) {
             Ok(Some((0x8, _))) => {
                 stream.write_all(&ws::close_frame()).ok();
                 break;

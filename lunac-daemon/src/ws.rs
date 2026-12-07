@@ -86,6 +86,83 @@ fn frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Parse one complete client frame from a growing buffer.
+///
+/// The caller may feed partial reads; an incomplete frame returns `Ok(None)`
+/// and stays buffered. This is what keeps a read timeout from swallowing the
+/// first half of a WebSocket frame (and with it a user's keystroke).
+fn parse_client_frame(buffer: &mut Vec<u8>) -> io::Result<Option<(u8, Vec<u8>)>> {
+    if buffer.len() < 2 {
+        return Ok(None);
+    }
+    let opcode = buffer[0] & 0x0f;
+    let masked = buffer[1] & 0x80 != 0;
+    let mut header_len = 2usize;
+    let mut len = u64::from(buffer[1] & 0x7f);
+    if len == 126 {
+        if buffer.len() < 4 {
+            return Ok(None);
+        }
+        len = u64::from(u16::from_be_bytes([buffer[2], buffer[3]]));
+        header_len = 4;
+    } else if len == 127 {
+        if buffer.len() < 10 {
+            return Ok(None);
+        }
+        len = u64::from_be_bytes([
+            buffer[2], buffer[3], buffer[4], buffer[5], buffer[6], buffer[7], buffer[8], buffer[9],
+        ]);
+        header_len = 10;
+    }
+    if len > 1024 * 1024 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "websocket frame too large"));
+    }
+    let mask_len = if masked { 4 } else { 0 };
+    let total = header_len + mask_len + len as usize;
+    if buffer.len() < total {
+        return Ok(None);
+    }
+    let mask_start = header_len;
+    let payload_start = header_len + mask_len;
+    let mut payload = buffer[payload_start..total].to_vec();
+    if masked {
+        let mask = [
+            buffer[mask_start],
+            buffer[mask_start + 1],
+            buffer[mask_start + 2],
+            buffer[mask_start + 3],
+        ];
+        for (index, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[index % 4];
+        }
+    }
+    buffer.drain(..total);
+    Ok(Some((opcode, payload)))
+}
+
+/// Read one client frame without losing a partially received frame.
+///
+/// Terminal keystrokes arrive as tiny masked text frames, but a timed read can
+/// split one across two `read` calls. Keep the unfinished bytes in `buffer`
+/// for the next poll instead of dropping input.
+pub fn read_client_frame_buffered(
+    stream: &mut TcpStream,
+    buffer: &mut Vec<u8>,
+) -> io::Result<Option<(u8, Vec<u8>)>> {
+    if let Some(frame) = parse_client_frame(buffer)? {
+        return Ok(Some(frame));
+    }
+    let mut chunk = [0u8; 4096];
+    match stream.read(&mut chunk) {
+        Ok(0) => Ok(None),
+        Ok(read) => {
+            buffer.extend_from_slice(&chunk[..read]);
+            parse_client_frame(buffer)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Read one client frame, unmasking it. Returns `Ok(None)` on a clean EOF.
 pub fn read_client_frame(stream: &mut TcpStream) -> io::Result<Option<(u8, Vec<u8>)>> {
     let mut head = [0u8; 2];
@@ -159,5 +236,30 @@ mod tests {
         assert_eq!(encoded[1], 126);
         assert_eq!(&encoded[2..4], &[0, 130]);
         assert_eq!(encoded.len(), 4 + 130);
+    }
+
+    #[test]
+    fn buffered_parser_waits_for_a_split_frame_then_unmasks_it() {
+        // A masked client text frame: "中文".
+        let payload = "中文".as_bytes();
+        let mask = [0x12, 0x34, 0x56, 0x78];
+        let mut frame = vec![0x81, 0x80 | payload.len() as u8];
+        frame.extend_from_slice(&mask);
+        frame.extend(
+            payload
+                .iter()
+                .enumerate()
+                .map(|(index, byte)| byte ^ mask[index % 4]),
+        );
+
+        let mut buffer = frame[..3].to_vec();
+        assert!(parse_client_frame(&mut buffer).unwrap_or(None).is_none());
+        buffer.extend_from_slice(&frame[3..]);
+        let (opcode, decoded) = parse_client_frame(&mut buffer)
+            .unwrap_or(None)
+            .expect("complete frame should parse");
+        assert_eq!(opcode, 0x1);
+        assert_eq!(String::from_utf8(decoded).unwrap_or_default(), "中文");
+        assert!(buffer.is_empty());
     }
 }

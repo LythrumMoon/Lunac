@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  CHAT_WINDOW_SIZE,
   WindowPool,
+  clampChatWindowSize,
   windowOptions,
   type WindowKind,
   type WindowLike,
@@ -147,5 +149,20 @@ describe("WindowPool", () => {
     expect(chat.webPreferences?.contextIsolation).toBe(true);
     expect(chat.webPreferences?.nodeIntegration).toBe(false);
     expect(chat.webPreferences?.preload).toBe("preload.js");
+  });
+
+  it("uses the v2 2000x1150 chat size and clamps to 92% of the work area", () => {
+    const chat = windowOptions("chat", "preload.js");
+    expect(chat.width).toBe(2000);
+    expect(chat.height).toBe(1150);
+    expect(CHAT_WINDOW_SIZE).toEqual({ width: 2000, height: 1150 });
+    expect(clampChatWindowSize(CHAT_WINDOW_SIZE, { width: 3840, height: 2160 })).toEqual({
+      width: 2000,
+      height: 1150,
+    });
+    expect(clampChatWindowSize(CHAT_WINDOW_SIZE, { width: 1920, height: 1040 })).toEqual({
+      width: 1766,
+      height: 956,
+    });
   });
 });

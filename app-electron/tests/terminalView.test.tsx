@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { DaemonHandshake } from "../src/renderer/api/types";
 import {
   TerminalView,
+  encodeTerminalInput,
   isCopyShortcut,
   isPasteShortcut,
   terminalWsUrl,
@@ -137,7 +138,15 @@ describe("terminal helpers", () => {
   it("recognises copy/paste shortcuts", () => {
     expect(isCopyShortcut({ ctrlKey: true, shiftKey: true, key: "C" })).toBe(true);
     expect(isPasteShortcut({ ctrlKey: true, shiftKey: true, key: "v" })).toBe(true);
+    expect(isPasteShortcut({ ctrlKey: true, shiftKey: false, key: "v" })).toBe(true);
     expect(isCopyShortcut({ ctrlKey: true, shiftKey: false, key: "c" })).toBe(false);
+  });
+
+  it("encodes every onData chunk as an explicit input control frame", () => {
+    expect(JSON.parse(encodeTerminalInput("中文\r"))).toEqual({
+      type: "input",
+      data: "中文\r",
+    });
   });
 });
 
@@ -154,7 +163,7 @@ describe("TerminalView", () => {
     );
 
     sockets[0].emitOpen();
-    expect(terminal.focused).toBe(1);
+    expect(terminal.focused).toBeGreaterThanOrEqual(1);
     expect(sockets[0].sent[0]).toContain('"type":"resize"');
     expect(sockets[0].sent[0]).toContain('"cols":80');
 
@@ -162,7 +171,10 @@ describe("TerminalView", () => {
     expect(terminal.written.join("")).toContain("lunac-em14-ok");
 
     terminal.emitData("echo hi\r");
-    expect(sockets[0].sent).toContain("echo hi\r");
+    expect(sockets[0].sent).toContain(encodeTerminalInput("echo hi\r"));
+
+    terminal.emitData("中文输入");
+    expect(sockets[0].sent).toContain(encodeTerminalInput("中文输入"));
 
     sockets[0].emitMessage(JSON.stringify({ type: "exit" }));
     expect(terminal.written.join("")).toContain("进程已退出");
@@ -200,6 +212,16 @@ describe("TerminalView", () => {
     ).toBe(false);
     expect(writeText).toHaveBeenCalledWith("selected");
 
+    // Plain Ctrl+C copies only when there is a selection; otherwise the shell
+    // receives the interrupt.
+    expect(
+      terminal.keyHandler?.({ type: "keydown", ctrlKey: true, shiftKey: false, key: "c" } as KeyboardEvent),
+    ).toBe(false);
+    terminal.selection = "";
+    expect(
+      terminal.keyHandler?.({ type: "keydown", ctrlKey: true, shiftKey: false, key: "c" } as KeyboardEvent),
+    ).toBe(true);
+
     expect(
       terminal.keyHandler?.({ type: "keydown", ctrlKey: true, shiftKey: true, key: "V" } as KeyboardEvent),
     ).toBe(false);
@@ -207,7 +229,22 @@ describe("TerminalView", () => {
       await Promise.resolve();
     });
     expect(readText).toHaveBeenCalled();
-    expect(sockets[0].sent).toContain("pasted");
+    expect(sockets[0].sent).toContain(encodeTerminalInput("pasted"));
+  });
+
+  it("focuses the terminal on open and on container click", async () => {
+    const { terminal, sockets } = setup();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    sockets[0].emitOpen();
+    expect(terminal.focused).toBeGreaterThanOrEqual(1);
+
+    const section = document.querySelector(".lunac-terminal") as HTMLElement;
+    expect(section.tabIndex).toBe(0);
+    const before = terminal.focused;
+    fireEvent.mouseDown(section);
+    expect(terminal.focused).toBe(before + 1);
   });
 
   it("disposes the terminal and closes the socket on unmount", async () => {

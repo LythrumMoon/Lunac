@@ -37,6 +37,8 @@ export interface FilePickerModalProps {
   onAttach: (entries: FilePickerEntry[]) => void;
   multiSelect?: boolean;
   allowFolders?: boolean;
+  /** Adds a "choose current folder" action for project binding. */
+  directoryMode?: boolean;
 }
 
 function splitPath(path: string): string[] {
@@ -106,6 +108,7 @@ export function FilePickerModal({
   onAttach,
   multiSelect = true,
   allowFolders = true,
+  directoryMode = false,
 }: FilePickerModalProps) {
   const [path, setPath] = useState(initialPath);
   const [listing, setListing] = useState<FilePickerListing | null>(null);
@@ -377,6 +380,24 @@ export function FilePickerModal({
             已选择 {selected.size} 项
           </span>
           <span className="lunac-file-picker__spacer" />
+          {directoryMode && path ? (
+            <button
+              type="button"
+              className="lunac-file-picker__attach"
+              onClick={() => {
+                onAttach([
+                  {
+                    name: crumbs[crumbs.length - 1] ?? path,
+                    path,
+                    isDir: true,
+                  },
+                ]);
+                onClose();
+              }}
+            >
+              选择当前文件夹
+            </button>
+          ) : null}
           <button type="button" className="lunac-v2-modal__close" onClick={onClose}>
             取消
           </button>

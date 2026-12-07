@@ -82,7 +82,7 @@ pub mod resource_hub;
 // 后台 ComputerUse 会话的宿主侧视图（CMD-041，2026-12-30）：只**读**
 // `<temp>/lunac-cu/<id>/` 下的 latest.json / latest.jpg，并**写** control.json 与
 // control_queue.jsonl。写那些文件的是 agent 进程，本模块不持有任何 CDP 连接。
-mod computer_use;
+pub mod computer_use;
 pub mod sandbox;
 mod security_ledger;
 // 会话轨迹导出（docs/todo.md §待办 3-28.12）：会话 → NDJSON 事件行（脱敏 + 截断）。

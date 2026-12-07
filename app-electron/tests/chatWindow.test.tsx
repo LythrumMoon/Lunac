@@ -251,7 +251,7 @@ describe("ChatWindow universal search", () => {
   it("opens the search overlay from the header and selects a session", () => {
     const onSearchSelect = vi.fn();
     renderWindow({ searchItems, onSearchSelect });
-    fireEvent.click(screen.getByRole("button", { name: "全局搜索" }));
+    fireEvent.click(screen.getByRole("button", { name: "搜索" }));
     expect(screen.getByRole("dialog", { name: "全局搜索" })).toBeTruthy();
 
     fireEvent.click(within(screen.getByRole("listbox")).getByText("Session one"));
@@ -270,6 +270,6 @@ describe("ChatWindow universal search", () => {
 
   it("hides the trigger when no search items are supplied", () => {
     renderWindow();
-    expect(screen.queryByRole("button", { name: "全局搜索" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "搜索" })).toBeNull();
   });
 });

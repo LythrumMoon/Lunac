@@ -96,7 +96,12 @@ export function isCopyShortcut(event: Pick<KeyboardEvent, "ctrlKey" | "shiftKey"
 }
 
 export function isPasteShortcut(event: Pick<KeyboardEvent, "ctrlKey" | "shiftKey" | "key">): boolean {
-  return event.ctrlKey && event.shiftKey && event.key.toLowerCase() === "v";
+  return event.ctrlKey && event.key.toLowerCase() === "v";
+}
+
+/** xterm onData -> the daemon's explicit `{type:"input"}` control frame. */
+export function encodeTerminalInput(data: string): string {
+  return JSON.stringify({ type: "input", data });
 }
 
 async function defaultTerminalFactory(theme: TerminalTheme): Promise<TerminalHandle> {
@@ -269,8 +274,8 @@ export function TerminalView({
       };
 
       unsubscribeData = handle.onData((data) => {
-        if (socket && socket.readyState === OPEN) {
-          socket.send(data);
+        if (data && socket && socket.readyState === OPEN) {
+          socket.send(encodeTerminalInput(data));
         }
       });
 
@@ -278,19 +283,24 @@ export function TerminalView({
         if (event.type !== "keydown") {
           return true;
         }
-        if (isCopyShortcut(event)) {
+        // Ctrl+C with a selection copies like a native terminal; without one it
+        // stays the shell interrupt. Ctrl+Shift+C always copies.
+        const plainCopy =
+          event.ctrlKey && !event.shiftKey && event.key.toLowerCase() === "c";
+        if (isCopyShortcut(event) || plainCopy) {
           const selection = handle?.getSelection?.() ?? "";
           if (selection) {
             void navigator.clipboard?.writeText(selection).catch(() => undefined);
+            return false;
           }
-          return false;
+          return !isCopyShortcut(event);
         }
         if (isPasteShortcut(event)) {
           void navigator.clipboard
             ?.readText()
             .then((text) => {
               if (text && socket && socket.readyState === OPEN) {
-                socket.send(text);
+                socket.send(encodeTerminalInput(text));
               }
             })
             .catch(() => undefined);
@@ -335,12 +345,28 @@ export function TerminalView({
     handleRef.current?.setTheme?.(theme);
   }, [theme]);
 
+  useEffect(() => {
+    if (visible && ready) {
+      handleRef.current?.focus();
+    }
+  }, [ready, visible]);
+
+  const focusTerminal = () => {
+    handleRef.current?.focus();
+  };
+
   return (
     <section
       className={className ? `lunac-terminal ${className}` : "lunac-terminal"}
       data-ready={ready ? "true" : "false"}
       data-visible={visible ? "true" : "false"}
       hidden={!visible}
+      tabIndex={0}
+      role="group"
+      aria-label="终端"
+      onMouseDown={focusTerminal}
+      onClick={focusTerminal}
+      onCompositionEnd={focusTerminal}
     >
       <div ref={hostRef} className="lunac-terminal__host" data-testid="terminal-host" />
     </section>

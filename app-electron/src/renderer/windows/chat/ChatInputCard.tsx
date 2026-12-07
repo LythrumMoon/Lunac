@@ -32,6 +32,32 @@ export interface SlashCommand {
   description: string;
 }
 
+export interface TokenUsage {
+  used: number;
+  limit?: number;
+}
+
+export const DEFAULT_CONTEXT_LIMIT = 200_000;
+
+export function contextUsagePercent(usage?: TokenUsage): number {
+  if (!usage || usage.used <= 0) {
+    return 0;
+  }
+  const limit = Math.max(1, Math.trunc(usage.limit ?? DEFAULT_CONTEXT_LIMIT));
+  return Math.max(0, Math.min(100, Math.round((usage.used / limit) * 100)));
+}
+
+export function formatTokenCount(value: number): string {
+  const count = Math.max(0, Math.trunc(Number.isFinite(value) ? value : 0));
+  if (count < 1000) {
+    return String(count);
+  }
+  if (count < 1_000_000) {
+    return `${(count / 1000).toFixed(count < 100_000 ? 1 : 0)}k`;
+  }
+  return `${(count / 1_000_000).toFixed(1)}m`;
+}
+
 export interface ChatInputCardProps {
   value: string;
   onChange: (value: string) => void;
@@ -56,6 +82,8 @@ export interface ChatInputCardProps {
   /** Toggles the independent side-question drawer. */
   sideChatOpen?: boolean;
   onOpenSideChat?: () => void;
+  /** Real session token usage shown under the composer. */
+  tokenUsage?: TokenUsage;
   minLines?: number;
 }
 
@@ -149,9 +177,7 @@ export function ChatInputCard({
   onThinkingEffortChange,
   runMode = "allowlist",
   onRunModeChange,
-  onOpenSearch,
-  sideChatOpen = false,
-  onOpenSideChat,
+  tokenUsage,
   minLines = 6,
 }: ChatInputCardProps) {
   const [personaOpen, setPersonaOpen] = useState(false);
@@ -161,6 +187,9 @@ export function ChatInputCard({
   const persona = personas.find((item) => item.id === activePersonaId);
   const model = models.find((item) => item.id === activeModelId);
   const runModeLabel = RUN_MODES.find((item) => item.id === runMode)?.label ?? "白名单";
+  const usagePercent = contextUsagePercent(tokenUsage);
+  const usageUsed = Math.max(0, Math.trunc(tokenUsage?.used ?? 0));
+  const usageLimit = Math.max(1, Math.trunc(tokenUsage?.limit ?? DEFAULT_CONTEXT_LIMIT));
 
   const send = () => {
     if (!value.trim()) {
@@ -323,6 +352,31 @@ export function ChatInputCard({
         }}
       />
 
+      <div
+        className="lunac-input-card__usage"
+        data-testid="composer-usage-bar"
+        data-percent={usagePercent}
+        aria-label={`上下文用量 ${usagePercent}%`}
+        title={`上下文用量 ${formatTokenCount(usageUsed)} / ${formatTokenCount(usageLimit)}`}
+      >
+        <div className="lunac-input-card__usage-track" aria-hidden="true">
+          <span
+            className="lunac-input-card__usage-fill"
+            style={{ width: `${usagePercent}%` }}
+          />
+        </div>
+        <span className="lunac-input-card__usage-percent">{usagePercent}%</span>
+        <span className="lunac-input-card__usage-count">
+          {formatTokenCount(usageUsed)}
+          {usageUsed > 0 ? (
+            <span className="lunac-input-card__usage-limit">
+              {" / "}
+              {formatTokenCount(usageLimit)}
+            </span>
+          ) : null}
+        </span>
+      </div>
+
       <div className="lunac-input-card__toolbar">
         <button
           type="button"
@@ -451,58 +505,6 @@ export function ChatInputCard({
             </button>
           ))}
         </div>
-
-        {onOpenSearch ? (
-          <button
-            type="button"
-            className="lunac-input-card__icon-button"
-            aria-label="全局搜索"
-            title="全局搜索 (Ctrl+P)"
-            onClick={onOpenSearch}
-          >
-            <svg
-              width="15"
-              height="15"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              aria-hidden="true"
-            >
-              <circle cx="11" cy="11" r="6.5" />
-              <path d="M16 16l5 5" />
-            </svg>
-          </button>
-        ) : null}
-
-        {onOpenSideChat ? (
-          <button
-            type="button"
-            className="lunac-input-card__icon-button"
-            aria-label="侧对话"
-            aria-pressed={sideChatOpen}
-            data-active={sideChatOpen ? "true" : "false"}
-            title={sideChatOpen ? "关闭侧对话（只读）" : "侧对话：顺手问一句（只读）"}
-            onClick={onOpenSideChat}
-          >
-            <svg
-              width="15"
-              height="15"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M4 5h16v11H9l-5 4z" />
-              <path d="M8 9h8" />
-              <path d="M8 12h5" />
-            </svg>
-          </button>
-        ) : null}
 
         <span className="lunac-input-card__spacer" />
 
