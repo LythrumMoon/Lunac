@@ -532,7 +532,8 @@
 .lunac-tuning__band {
   position: relative;
   display: flex;
-  width: clamp(52px, 4.6vw, 76px);
+  width: clamp(60px, 4.8vw, 78px);
+  min-width: 54px;
   flex: none;
   flex-direction: column;
   align-items: center;
@@ -552,9 +553,20 @@
 
 .lunac-tuning__band-freq {
   height: 22px;
-  padding: 0 2px;
+  padding: 2px 3px;
   font-size: 9px;
+  font-variant-numeric: tabular-nums;
   text-align: center;
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+
+.lunac-tuning__band-freq::-webkit-outer-spin-button,
+.lunac-tuning__band-freq::-webkit-inner-spin-button,
+.lunac-tuning__band-values input::-webkit-outer-spin-button,
+.lunac-tuning__band-values input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
 }
 
 .lunac-tuning__fader {
@@ -648,9 +660,9 @@
 
 .lunac-tuning__band-values label {
   display: grid;
-  grid-template-columns: 14px minmax(0, 1fr);
+  grid-template-columns: 12px minmax(0, 1fr);
   align-items: center;
-  gap: 2px;
+  gap: 1px;
 }
 
 .lunac-tuning__band-values label span {
@@ -661,9 +673,12 @@
 
 .lunac-tuning__band-values input {
   height: 21px;
-  padding: 0 3px;
+  padding: 2px 3px;
   font-size: 9px;
+  font-variant-numeric: tabular-nums;
   text-align: center;
+  appearance: textfield;
+  -moz-appearance: textfield;
 }
 
 .lunac-tuning__band-kind {

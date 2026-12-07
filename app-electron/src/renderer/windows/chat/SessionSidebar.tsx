@@ -287,95 +287,97 @@ export function SessionSidebar({
 
       <div className="lunac-session-rail__divider" />
 
-      {sessions.length === 0 ? (
-        <div className="lunac-session-rail__empty">暂无历史会话</div>
-      ) : (
-        <div className="lunac-session-rail__list" role="list">
-          {sessions.map((session) => {
-            const status: SessionStatus =
-              runningSessionIds.includes(session.id) && session.status !== "waiting_approval"
-                ? "running"
-                : session.status;
-            const activity = activityForSession(session, activities);
-            const active = session.id === activeSessionId;
-            return (
-              <div
-                key={session.id}
-                role="listitem"
-                className="lunac-session-rail__row"
-                data-session-id={session.id}
-                data-status={status}
-                data-active={active ? "true" : "false"}
-                tabIndex={0}
-                onClick={() => onSelectSession?.(session.id)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    onSelectSession?.(session.id);
-                  }
-                }}
-              >
-                <div className="lunac-session-rail__row-top">
-                  {status === "running" || status === "waiting_approval" ? (
-                    <span
-                      className="lunac-session-rail__dot"
-                      data-tone={status === "waiting_approval" ? "warning" : "accent"}
-                      aria-hidden="true"
-                    />
-                  ) : null}
-                  <ActivityGlyph activity={activity} />
-                  <span className="lunac-session-rail__title" title={session.title}>
-                    {session.title || "未命名对话"}
-                  </span>
-                  <button
-                    type="button"
-                    className="lunac-session-rail__delete"
-                    aria-label={`删除会话 ${session.title}`}
-                    title="删除会话"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      onDeleteSession?.(session.id);
-                    }}
-                  >
-                    ×
-                  </button>
-                </div>
-                <StatusLine session={session} status={status} onResume={onResumeSession} />
-                {session.workspace || session.modifiedFiles.length > 0 ? (
-                  <div className="lunac-session-rail__workspace">
-                    {session.workspace ? (
-                      <>
-                        <svg
-                          width="11"
-                          height="11"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="2"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          aria-hidden="true"
-                        >
-                          <path d="M3 6h7l2 2h9v11H3z" />
-                        </svg>
-                        <span className="lunac-session-rail__workspace-name">
-                          {sessionWorkspaceName(session.workspace)}
-                        </span>
-                      </>
+      <div className="lunac-session-rail__scroll">
+        {sessions.length === 0 ? (
+          <div className="lunac-session-rail__empty">暂无历史会话</div>
+        ) : (
+          <div className="lunac-session-rail__list" role="list">
+            {sessions.map((session) => {
+              const status: SessionStatus =
+                runningSessionIds.includes(session.id) && session.status !== "waiting_approval"
+                  ? "running"
+                  : session.status;
+              const activity = activityForSession(session, activities);
+              const active = session.id === activeSessionId;
+              return (
+                <div
+                  key={session.id}
+                  role="listitem"
+                  className="lunac-session-rail__row"
+                  data-session-id={session.id}
+                  data-status={status}
+                  data-active={active ? "true" : "false"}
+                  tabIndex={0}
+                  onClick={() => onSelectSession?.(session.id)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      onSelectSession?.(session.id);
+                    }
+                  }}
+                >
+                  <div className="lunac-session-rail__row-top">
+                    {status === "running" || status === "waiting_approval" ? (
+                      <span
+                        className="lunac-session-rail__dot"
+                        data-tone={status === "waiting_approval" ? "warning" : "accent"}
+                        aria-hidden="true"
+                      />
                     ) : null}
-                    <span className="lunac-session-rail__spacer" />
-                    {session.modifiedFiles.length > 0 ? (
-                      <span className="lunac-session-rail__files">
-                        {session.modifiedFiles.length} 文件
-                      </span>
-                    ) : null}
+                    <ActivityGlyph activity={activity} />
+                    <span className="lunac-session-rail__title" title={session.title}>
+                      {session.title || "未命名对话"}
+                    </span>
+                    <button
+                      type="button"
+                      className="lunac-session-rail__delete"
+                      aria-label={`删除会话 ${session.title}`}
+                      title="删除会话"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onDeleteSession?.(session.id);
+                      }}
+                    >
+                      ×
+                    </button>
                   </div>
-                ) : null}
-              </div>
-            );
-          })}
-        </div>
-      )}
+                  <StatusLine session={session} status={status} onResume={onResumeSession} />
+                  {session.workspace || session.modifiedFiles.length > 0 ? (
+                    <div className="lunac-session-rail__workspace">
+                      {session.workspace ? (
+                        <>
+                          <svg
+                            width="11"
+                            height="11"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            aria-hidden="true"
+                          >
+                            <path d="M3 6h7l2 2h9v11H3z" />
+                          </svg>
+                          <span className="lunac-session-rail__workspace-name">
+                            {sessionWorkspaceName(session.workspace)}
+                          </span>
+                        </>
+                      ) : null}
+                      <span className="lunac-session-rail__spacer" />
+                      {session.modifiedFiles.length > 0 ? (
+                        <span className="lunac-session-rail__files">
+                          {session.modifiedFiles.length} 文件
+                        </span>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
 
       <footer className="lunac-session-rail__actions" aria-label="会话操作">
         <button

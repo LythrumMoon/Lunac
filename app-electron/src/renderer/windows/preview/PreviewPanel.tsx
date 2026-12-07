@@ -625,6 +625,7 @@ export function PreviewPanel({
             label="搜索会话、文件、命令与改动"
           />
         </div>
+        <div className="lunac-preview-panel__top-tail" aria-hidden="true" />
       </header>
 
       <div className="lunac-preview-panel__body">
