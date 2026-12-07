@@ -8,6 +8,9 @@
   --lunac-deep-shadow: #4c5b6d;
   --lunac-glow: rgba(132, 150, 171, 0.22);
   --lunac-vinyl-size: clamp(240px, min(42vh, 34vw), 380px);
+  /* Left stage inset: at a 1015px window the vinyl disc starts ~85px from
+     the window edge (clamp floor keeps it tappable on narrow windows). */
+  --lunac-stage-pad: clamp(56px, 8.4vw, 110px);
   /* Clear lane for the parked tonearm: its right edge sits 34% of the vinyl
      size past the record, plus a breathing gap and its drop shadow. */
   --lunac-tonearm-lane: calc(var(--lunac-vinyl-size) * 0.34 + 16px);
@@ -145,6 +148,7 @@
 /* Stage / Point A --------------------------------------------------- */
 
 .lunac-music__stage {
+  position: relative;
   flex: 1;
   min-height: 0;
   overflow: hidden;
@@ -243,12 +247,12 @@
 
 .lunac-music__point-a {
   position: absolute;
-  left: 33.333%;
+  left: var(--lunac-stage-pad);
   top: 50%;
   z-index: 4;
   width: var(--lunac-vinyl-size);
   height: var(--lunac-vinyl-size);
-  transform: translate(-50%, -50%);
+  transform: translateY(-50%);
 }
 
 .lunac-music__vinyl-scene {
@@ -356,7 +360,8 @@
   object-fit: cover;
 }
 
-.lunac-music__vinyl-spindle {
+.lunac-music__vinyl-spindle,
+.lunac-music__spindle {
   position: absolute;
   left: 45%;
   top: 45%;
@@ -364,10 +369,46 @@
   height: 10%;
   border-radius: 50%;
   cursor: default;
-  background: radial-gradient(circle at 35% 30%, #d8dde4, #9ca5b0 45%, #525a65 70%, #23282f 100%);
+  /* Precision CNC spindle cap: dark chamfered bevel, lathe rings, conic
+     brushed-steel sheen and a crisp inner reflection. */
+  background:
+    radial-gradient(circle at 50% 50%, #050607 0 6%, transparent 7%),
+    radial-gradient(circle at 36% 28%, rgba(255, 255, 255, 0.95) 0 9%, rgba(231, 236, 242, 0.6) 24%, transparent 46%),
+    repeating-radial-gradient(circle at 50% 50%, rgba(255, 255, 255, 0.16) 0 0.5px, rgba(0, 0, 0, 0.16) 0.5px 1px, transparent 1px 2px),
+    conic-gradient(
+      from 215deg,
+      #f7f9fc 0deg,
+      #c3ccd7 32deg,
+      #8d98a5 74deg,
+      #eef2f7 118deg,
+      #87919e 162deg,
+      #d5dce5 208deg,
+      #6f7a87 252deg,
+      #e8edf3 300deg,
+      #f7f9fc 360deg
+    );
   box-shadow:
-    0 0 0 2px rgba(0, 0, 0, 0.55),
-    0 0 12px rgba(205, 214, 224, 0.35);
+    inset 0 0 0 1.5px rgba(8, 10, 12, 0.82),
+    inset 0 1px 1px rgba(255, 255, 255, 0.55),
+    inset 0 -1px 2px rgba(0, 0, 0, 0.55),
+    0 0 0 1px rgba(205, 214, 224, 0.32),
+    0 2px 5px rgba(0, 0, 0, 0.65),
+    0 0 12px rgba(205, 214, 224, 0.28);
+}
+
+.lunac-music__vinyl-spindle::after,
+.lunac-music__spindle::after {
+  content: "";
+  position: absolute;
+  inset: 18%;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle at 38% 30%,
+    rgba(255, 255, 255, 0.85),
+    rgba(190, 200, 212, 0.24) 58%,
+    transparent 74%
+  );
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.22);
 }
 
 .lunac-music__tonearm {
@@ -468,9 +509,11 @@
 
 .lunac-music__liner {
   position: absolute;
-  left: calc(33.333% + (var(--lunac-vinyl-size) / 2) + var(--lunac-tonearm-lane));
+  /* Right panel starts after the record and the parked tonearm lane; it then
+     flexes into the space freed by shifting the stage left. */
+  left: calc(var(--lunac-stage-pad) + var(--lunac-vinyl-size) + var(--lunac-tonearm-lane));
   right: 16px;
-  top: 118px;
+  top: 110px;
   bottom: 16px;
   z-index: 5;
   display: flex;
@@ -718,6 +761,160 @@
   color: #8b95a2;
   font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
   font-size: 10px;
+}
+
+/* Now-playing lyrics panel (default when liner notes close) ------------- */
+
+.lunac-music__now-playing {
+  position: absolute;
+  /* Same right-hand bay as the liner notes, incl. the parked-tonearm lane. */
+  left: calc(var(--lunac-stage-pad) + var(--lunac-vinyl-size) + var(--lunac-tonearm-lane));
+  right: 16px;
+  top: 110px;
+  bottom: 16px;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid rgba(132, 150, 171, 0.28);
+  border-left: 3px solid rgba(205, 214, 224, 0.7);
+  border-radius: 14px;
+  background:
+    radial-gradient(circle at 18% 0%, rgba(205, 214, 224, 0.09), transparent 52%),
+    linear-gradient(135deg, rgba(24, 26, 30, 0.84), rgba(12, 14, 17, 0.8));
+  backdrop-filter: blur(20px) saturate(120%);
+  box-shadow:
+    0 18px 50px rgba(0, 0, 0, 0.5),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  animation: lunac-liner-in 320ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.lunac-music__now-playing-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 18px 20px 15px;
+  border-bottom: 1px solid rgba(132, 150, 171, 0.18);
+}
+
+.lunac-music__now-playing-cover {
+  width: 58px;
+  height: 58px;
+  flex: none;
+  border-radius: 50%;
+  background-color: #111214;
+  background-size: cover;
+  background-position: center;
+  box-shadow:
+    0 0 0 1px rgba(205, 214, 224, 0.4),
+    inset 0 0 0 10px rgba(0, 0, 0, 0.45),
+    0 8px 20px rgba(0, 0, 0, 0.5);
+}
+
+.lunac-music__now-playing-meta {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.lunac-music__lyrics-title {
+  overflow: hidden;
+  color: #eaf0f7;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 21px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-shadow: 0 0 18px rgba(220, 226, 234, 0.22);
+}
+
+.lunac-music__lyrics-artist {
+  overflow: hidden;
+  color: #9ba6b4;
+  font-size: 11.5px;
+  letter-spacing: 0.08em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-music__lyrics-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  gap: 6px;
+  padding: 18px 22px 24px;
+  overflow-y: auto;
+  scrollbar-color: rgba(132, 150, 171, 0.45) transparent;
+}
+
+.lunac-music__lyrics-line {
+  display: block;
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: rgba(205, 214, 224, 0.38);
+  font-size: 13.5px;
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+  transition: color 280ms ease, opacity 280ms ease, background 160ms ease;
+}
+
+.lunac-music__lyrics-line:hover {
+  background: rgba(205, 214, 224, 0.06);
+  color: rgba(220, 226, 234, 0.72);
+}
+
+.lunac-music__lyrics-line[data-near="true"] {
+  color: rgba(205, 214, 224, 0.62);
+}
+
+.lunac-music__lyrics-line[data-active="true"] {
+  background: linear-gradient(90deg, rgba(205, 214, 224, 0.14), rgba(132, 150, 171, 0.03));
+  color: #f4f7fb;
+  font-size: 15px;
+  font-weight: 600;
+  text-shadow: 0 0 16px rgba(220, 226, 234, 0.4);
+}
+
+.lunac-music__lyrics-empty {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 28px;
+  text-align: center;
+}
+
+.lunac-music__lyrics-empty-title {
+  color: #dfe6ef;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 20px;
+  letter-spacing: 0.08em;
+  text-shadow: 0 0 20px rgba(220, 226, 234, 0.28);
+}
+
+.lunac-music__lyrics-empty-hint {
+  color: #aeb9c6;
+  font-size: 11.5px;
+  letter-spacing: 0.06em;
+}
+
+.lunac-music__lyrics-empty-tip {
+  max-width: 260px;
+  color: rgba(205, 214, 224, 0.42);
+  font-size: 10.5px;
+  line-height: 1.6;
 }
 
 /* Lyrics ------------------------------------------------------------ */
@@ -1466,13 +1663,9 @@
 /* Responsive / motion ---------------------------------------------- */
 
 @media (max-width: 900px) {
-  .lunac-music__point-a {
-    left: 26%;
-  }
-
-  .lunac-music__liner {
-    left: calc(26% + (var(--lunac-vinyl-size) / 2) + var(--lunac-tonearm-lane));
-    top: 108px;
+  .lunac-music__liner,
+  .lunac-music__now-playing {
+    top: 104px;
   }
 
   .lunac-music__brand {

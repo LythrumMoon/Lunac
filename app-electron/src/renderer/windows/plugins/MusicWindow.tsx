@@ -544,6 +544,7 @@ export function MusicWindow({
   const rippleTimers = useRef(new Map<number, number>());
   const switchTimer = useRef<number | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const lyricPanelBodyRef = useRef<HTMLDivElement>(null);
   const gradientId = `lunac-vinyl-silver-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const titlePathId = `lunac-vinyl-title-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
 
@@ -654,6 +655,17 @@ export function MusicWindow({
   const nextLyric = lyrics[activeLyric + 1];
   const armParked = tracklistOpen || miniPlayer;
   const vinylSpinning = playbackState.playing && !tracklistOpen && !miniPlayer;
+
+  useEffect(() => {
+    if (tracklistOpen) {
+      return;
+    }
+    const body = lyricPanelBodyRef.current;
+    const active = body?.querySelector<HTMLElement>('.lunac-music__lyrics-line[data-active="true"]');
+    if (active && typeof active.scrollIntoView === "function") {
+      active.scrollIntoView({ block: "center" });
+    }
+  }, [activeLyric, tracklistOpen]);
 
   const selectedTrackPath = filtered.some((track) => track.path === selectedPath)
     ? selectedPath
@@ -1224,7 +1236,7 @@ export function MusicWindow({
                   <img src={activeCover} alt="" draggable={false} />
                 </span>
                 <span
-                  className="lunac-music__vinyl-spindle"
+                  className="lunac-music__vinyl-spindle lunac-music__spindle"
                   data-testid="vinyl-spindle"
                   data-no-ripple="true"
                   aria-hidden="true"
@@ -1331,9 +1343,64 @@ export function MusicWindow({
                 ))}
               </ul>
             </section>
-          ) : null}
+          ) : (
+            <section
+              className="lunac-music__now-playing"
+              data-testid="music-lyrics-panel"
+              aria-label="正在播放与歌词"
+            >
+              <header className="lunac-music__now-playing-head">
+                <span
+                  className="lunac-music__now-playing-cover"
+                  aria-hidden="true"
+                  style={{ backgroundImage: `url("${activeCover}")` }}
+                />
+                <div className="lunac-music__now-playing-meta">
+                  <span className="lunac-music__liner-kicker">NOW PLAYING</span>
+                  <strong className="lunac-music__lyrics-title">
+                    {playbackState.title || "未在播放"}
+                  </strong>
+                  <span className="lunac-music__lyrics-artist">
+                    {nowTrack?.artist ?? "Lunac 唱片机"}
+                  </span>
+                </div>
+              </header>
 
-          {showLyrics && lyrics.length > 0 ? (
+              {lyrics.length > 0 && playbackState.path ? (
+                <div className="lunac-music__lyrics-body" ref={lyricPanelBodyRef}>
+                  {lyrics.map((line, index) => (
+                    <button
+                      key={`${line.timeMs}:${index}`}
+                      type="button"
+                      className="lunac-music__lyrics-line"
+                      data-active={index === activeLyric ? "true" : "false"}
+                      data-near={Math.abs(index - activeLyric) === 1 ? "true" : "false"}
+                      onClick={() => {
+                        updatePlayback({ positionMs: line.timeMs });
+                        onSeek?.(line.timeMs);
+                      }}
+                    >
+                      {line.text}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div className="lunac-music__lyrics-empty">
+                  <span className="lunac-music__lyrics-empty-title">暂无歌词</span>
+                  <span className="lunac-music__lyrics-empty-hint">
+                    {playbackState.title
+                      ? `正在播放 · ${playbackState.title}`
+                      : `当前歌单 · ${activePlaylistName}`}
+                  </span>
+                  <span className="lunac-music__lyrics-empty-tip">
+                    双击曲目开始播放，歌词会同步显示在这里
+                  </span>
+                </div>
+              )}
+            </section>
+          )}
+
+          {showLyrics && tracklistOpen && lyrics.length > 0 ? (
             <div className="lunac-music__lyrics" data-testid="music-lyrics">
               {lyrics.map((line, index) => (
                 <button

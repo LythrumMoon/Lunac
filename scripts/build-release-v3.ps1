@@ -209,6 +209,34 @@ function New-InstallerArtifacts([string]$Version) {
     Write-Host ("  Staged {0} (installer + appended payload.zip, no companion files)" -f (Split-Path -Leaf $installer)) -ForegroundColor DarkGray
 }
 
+function Set-LunacExecutableMetadata([string]$ExePath, [string]$Version) {
+    $nodeExe = (Get-Command "node.exe" -ErrorAction SilentlyContinue).Source
+    if (-not $nodeExe) { throw "node.exe not found on PATH." }
+    $patcher = Join-Path $AppDir "scripts\patch-win-exe.js"
+    $icon = Join-Path $AppDir "build\icon.ico"
+    if (-not (Test-Path $patcher)) { throw "PE resource patcher not found: $patcher" }
+    if (-not (Test-Path $icon)) { throw "app icon not found: $icon" }
+    Invoke-Checked "Lunac.exe PE resources" $AppDir $nodeExe @(
+        $patcher, "--exe", $ExePath, "--icon", $icon, "--version", $Version,
+        "--file-description", "Lunac", "--product-name", "Lunac",
+        "--original-filename", "Lunac.exe"
+    )
+}
+
+function Assert-LunacExecutableMetadata([string]$ExePath) {
+    $info = (Get-Item -LiteralPath $ExePath).VersionInfo
+    if ($info.FileDescription -ne "Lunac") {
+        throw "Lunac.exe FileDescription is '$($info.FileDescription)', expected 'Lunac'"
+    }
+    if ($info.ProductName -ne "Lunac") {
+        throw "Lunac.exe ProductName is '$($info.ProductName)', expected 'Lunac'"
+    }
+    if ($info.OriginalFilename -ne "Lunac.exe") {
+        throw "Lunac.exe OriginalFilename is '$($info.OriginalFilename)', expected 'Lunac.exe'"
+    }
+    Write-Host "  OK: Lunac.exe icon + VERSIONINFO (Task Manager shows Lunac)" -ForegroundColor Green
+}
+
 function Assert-PackagedContent([string]$Version) {
     $unpacked = Join-Path $ReleaseDir "win-unpacked"
     if (-not (Test-Path $unpacked)) { throw "win-unpacked not produced: $unpacked" }
@@ -464,6 +492,11 @@ if (-not $NoBuild) {
     )
 } else {
     Write-Host "[4/6] -NoBuild: reusing app-electron\release" -ForegroundColor DarkGray
+}
+$packagedExe = Join-Path $ReleaseDir "win-unpacked\Lunac.exe"
+if (Test-Path $packagedExe) {
+    Set-LunacExecutableMetadata $packagedExe $Version
+    Assert-LunacExecutableMetadata $packagedExe
 }
 Write-Host ""
 

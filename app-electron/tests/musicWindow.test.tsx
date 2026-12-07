@@ -128,6 +128,44 @@ describe("MusicWindow local player", () => {
     expect(onSeek).toHaveBeenCalledWith(0);
   });
 
+  it("renders the now-playing lyrics panel when the liner notes are closed", () => {
+    render(
+      <MusicWindow
+        tracks={tracks}
+        lyrics={lyrics}
+        playback={{ path: "D:/a.flac", title: "Song A", positionMs: 1_500, volume: 0.8, mode: "off", playing: true }}
+        storageKey={null}
+      />,
+    );
+    expect(screen.queryByTestId("music-lyrics-panel")).toBeNull();
+
+    const vinyl = screen.getByTestId("music-vinyl");
+    mockVinylRect(vinyl);
+    fireEvent.click(vinyl, { clientX: 100, clientY: 180 });
+
+    const panel = screen.getByTestId("music-lyrics-panel");
+    expect(panel.textContent).toContain("Song A");
+    expect(panel.textContent).toContain("Artist");
+    const active = panel.querySelector('.lunac-music__lyrics-line[data-active="true"]');
+    expect(active?.textContent).toBe("line two");
+    const near = Array.from(
+      panel.querySelectorAll('.lunac-music__lyrics-line[data-near="true"]'),
+    ).map((line) => line.textContent);
+    expect(near).toEqual(["line one", "line three"]);
+    expect(screen.getByTestId("music-tonearm").getAttribute("data-parked")).toBe("false");
+  });
+
+  it("shows the moonlight empty state when no lyrics are available", () => {
+    render(<MusicWindow tracks={tracks} storageKey={null} />);
+    const vinyl = screen.getByTestId("music-vinyl");
+    mockVinylRect(vinyl);
+    fireEvent.click(vinyl, { clientX: 100, clientY: 180 });
+
+    const panel = screen.getByTestId("music-lyrics-panel");
+    expect(panel.textContent).toContain("暂无歌词");
+    expect(panel.textContent).toContain("当前歌单");
+  });
+
   it("restores persisted playback/queues and writes updates", () => {
     const { container, unmount } = render(
       <MusicWindow

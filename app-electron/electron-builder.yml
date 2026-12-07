@@ -3,6 +3,10 @@ productName: Lunac
 artifactName: Lunac-${version}-${os}-${arch}.${ext}
 directories:
   output: release
+# Offline PE patch (icon + VERSIONINFO) for win-unpacked/Lunac.exe. The win
+# target keeps signAndEditExecutable: false so electron-builder never downloads
+# winCodeSign/rcedit; this hook uses the bundled resedit library instead.
+afterPack: scripts/after-pack.js
 # Use the Electron distribution installed with the dev dependencies instead of
 # downloading electron-v<version>-win32-x64.zip on every packaging run.
 electronDist: node_modules/electron/dist
@@ -14,6 +18,7 @@ win:
   target:
     - nsis
     - portable
+  # Icon + VERSIONINFO are embedded offline by scripts/after-pack.js.
   signAndEditExecutable: false
   extraFiles:
     - from: ../agent-templates/tools
