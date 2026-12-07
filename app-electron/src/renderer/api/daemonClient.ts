@@ -179,6 +179,13 @@ export class DaemonClient {
     return this.request<T>(path, { method: "POST", body, signal });
   }
 
+  deleteJson<T = Record<string, unknown>>(
+    path: string,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    return this.request<T>(path, { method: "DELETE", signal });
+  }
+
   coreSearch(query: string, signal?: AbortSignal): Promise<{
     ok?: boolean;
     query?: string;

@@ -98,7 +98,7 @@ pub mod system_catalog;
 mod task_queue;
 pub mod terminal;
 mod translate;
-mod tuning;
+pub mod tuning;
 mod tuning_probe;
 pub mod usage;
 mod vscode_bridge;

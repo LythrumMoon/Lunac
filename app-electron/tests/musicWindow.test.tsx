@@ -238,7 +238,7 @@ describe("MusicWindow Spotify sheet", () => {
     expect(onConfig).toHaveBeenCalledWith("my-id", 51789);
   });
 
-  it("shows exactly the three source tabs and opens the tuning panel", () => {
+  it("shows exactly the three source tabs and embeds the Peace tuning console", () => {
     const { container } = render(<MusicWindow tracks={tracks} storageKey={null} />);
     expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
       "本地",
@@ -247,10 +247,17 @@ describe("MusicWindow Spotify sheet", () => {
     ]);
 
     fireEvent.click(screen.getByRole("tab", { name: "调音" }));
-    expect(container.querySelector(".lunac-tuning")).toBeTruthy();
+    const tuning = container.querySelector(".lunac-tuning");
+    expect(tuning).toBeTruthy();
+    expect(tuning?.getAttribute("data-embedded")).toBe("true");
+    expect(container.querySelector(".lunac-tuning__head")).toBeNull();
     expect(screen.queryByText("Song A")).toBeNull();
+    expect(screen.queryByText(/A \/ B/)).toBeNull();
+    expect(container.textContent).not.toContain("盲测");
+    expect(screen.getByRole("button", { name: "DSP 开关" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "频响曲线" })).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "关闭调音" }));
+    fireEvent.click(screen.getByRole("tab", { name: "本地" }));
     expect(container.querySelector(".lunac-tuning")).toBeNull();
     expect(screen.getByText("Song A")).toBeTruthy();
   });

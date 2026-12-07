@@ -22,6 +22,7 @@ import {
 
 import tonearmUrl from "../../assets/music-tonearm.png";
 import vinylCenterUrl from "../../assets/music-vinyl-center.png";
+import { useTuningApi } from "../../api/tuningClient";
 import { WindowHeader } from "../../components/WindowHeader";
 import "../../styles/music.css";
 import { miniPlayerSize } from "../../../shared/musicLayout";
@@ -504,6 +505,7 @@ export function MusicWindow({
   }, [initialState, storageKey]);
 
   const [source, setSource] = useState<MusicSource>("local");
+  const tuningApi = useTuningApi(source === "tuning");
   const [queueList, setQueueList] = useState<MusicQueue[]>(stored?.queues ?? queues);
   const [activeQueue, setActiveQueue] = useState(stored?.activeQueue ?? "");
   const [filter, setFilter] = useState("");
@@ -1057,7 +1059,12 @@ export function MusicWindow({
         </div>
       ) : source === "tuning" ? (
         <div className="lunac-music__tuning" data-testid="music-tuning">
-          <TuningWindow onClose={() => setSource("local")} />
+          <TuningWindow
+            api={tuningApi}
+            autoConnect={false}
+            embedded
+            onClose={() => setSource("local")}
+          />
         </div>
       ) : source === "spotify" ? (
         <div className="lunac-music__body">
