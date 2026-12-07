@@ -1,229 +1,504 @@
 /**
- * AI Models pane (EM-16): add, edit, delete and mark the active model.
+ * AI Models pane (Batch 3B): v2 open rows + a standalone centered model dialog
+ * with provider presets, command import, connectivity test and a save path that
+ * immediately updates both this list and the Chat composer.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
-export interface ModelProfile {
-  id: string;
-  name: string;
-  provider: string;
-  model: string;
-  url?: string;
-  key?: string;
+import {
+  EMPTY_MODEL_DRAFT,
+  MODEL_PROVIDER_PRESETS,
+  findProviderPreset,
+  parseCommandImport,
+  presetForUrl,
+  type ModelDraft,
+  type ModelProfile,
+  type ModelProviderPreset,
+} from "./modelPresets";
+
+export type { ModelProfile } from "./modelPresets";
+
+export interface ModelTestResult {
+  ok: boolean;
+  latencyMs?: number;
+  category?: string;
+  message?: string;
 }
 
 export interface ModelsPaneProps {
   models?: ModelProfile[];
   activeModelId?: string;
-  onAdd?: (model: ModelProfile) => void;
-  onUpdate?: (model: ModelProfile) => void;
-  onDelete?: (id: string) => void;
-  onSetActive?: (id: string) => void;
-}
-
-interface Draft {
-  name: string;
-  provider: string;
-  model: string;
-  url: string;
-  key: string;
+  presets?: readonly ModelProviderPreset[];
+  onAdd?: (model: ModelProfile) => void | Promise<void>;
+  onUpdate?: (model: ModelProfile) => void | Promise<void>;
+  onDelete?: (id: string) => void | Promise<void>;
+  onSetActive?: (id: string) => void | Promise<void>;
+  onTest?: (model: ModelProfile) => Promise<ModelTestResult>;
 }
 
 const EMPTY_MODELS: ModelProfile[] = [];
-const EMPTY_DRAFT: Draft = { name: "", provider: "", model: "", url: "", key: "" };
+
+const CATEGORY_LABELS: Readonly<Record<string, string>> = {
+  ok: "成功",
+  auth_failed: "认证失败",
+  unreachable: "无法连接",
+  timeout: "连接超时",
+  invalid_url: "地址无效",
+  invalid_model: "模型无效",
+  rate_limited: "请求受限",
+  server_error: "服务端错误",
+  request_failed: "请求失败",
+};
+
+function draftToModel(draft: ModelDraft, id: string): ModelProfile {
+  const model = draft.model.trim();
+  return {
+    id,
+    name: draft.name.trim() || model,
+    provider: draft.provider.trim() || "custom",
+    model,
+    url: draft.url.trim(),
+    key: draft.key,
+  };
+}
+
+function modelToDraft(model: ModelProfile): ModelDraft {
+  return {
+    name: model.name,
+    provider: model.provider,
+    model: model.model,
+    url: model.url ?? "",
+    key: model.key ?? "",
+  };
+}
+
+interface ModelModalProps {
+  mode: "add" | "edit";
+  draft: ModelDraft;
+  editing: ModelProfile | null;
+  presets: readonly ModelProviderPreset[];
+  onDraftChange: (draft: ModelDraft) => void;
+  onSave: () => void;
+  onClose: () => void;
+  onTest?: (model: ModelProfile) => Promise<ModelTestResult>;
+}
+
+function ModelModal({
+  mode,
+  draft,
+  editing,
+  presets,
+  onDraftChange,
+  onSave,
+  onClose,
+  onTest,
+}: ModelModalProps) {
+  const [importOpen, setImportOpen] = useState(false);
+  const [importText, setImportText] = useState("");
+  const [importNote, setImportNote] = useState("");
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<ModelTestResult | null>(null);
+
+  const preset = findProviderPreset(draft.provider);
+  const modelOptions = useMemo(() => {
+    if (preset) {
+      return preset.models;
+    }
+    if (!draft.provider.trim()) {
+      return Array.from(new Set(presets.flatMap((entry) => entry.models)));
+    }
+    return [];
+  }, [draft.provider, preset, presets]);
+
+  const changeProvider = (value: string) => {
+    const nextPreset = findProviderPreset(value) ?? presets.find((entry) => entry.id === value);
+    const currentUrl = draft.url.trim();
+    const urlIsOtherPreset = currentUrl.length > 0 && presetForUrl(currentUrl) !== undefined;
+    const nextUrl = nextPreset && (!currentUrl || urlIsOtherPreset) ? nextPreset.baseUrl : draft.url;
+    onDraftChange({ ...draft, provider: value, url: nextUrl });
+  };
+
+  const applyImport = () => {
+    const parsed = parseCommandImport(importText);
+    const entries = Object.entries(parsed).filter(([, value]) => typeof value === "string" && value);
+    if (entries.length === 0) {
+      setImportNote("没有识别到可导入的字段");
+      return;
+    }
+    onDraftChange({ ...draft, ...parsed });
+    setImportNote(`已导入 ${entries.length} 个字段`);
+  };
+
+  const runTest = async () => {
+    if (!draft.model.trim() || !draft.url.trim()) {
+      setTestResult({
+        ok: false,
+        category: "invalid_url",
+        message: "请先填写模型 ID 与接口地址",
+      });
+      return;
+    }
+    if (!onTest) {
+      return;
+    }
+    setTesting(true);
+    setTestResult(null);
+    try {
+      const result = await onTest(draftToModel(draft, editing?.id ?? "draft"));
+      setTestResult(result);
+    } catch (error) {
+      setTestResult({
+        ok: false,
+        category: "request_failed",
+        message: error instanceof Error ? error.message : "连通测试失败",
+      });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const resultText = testResult
+    ? testResult.ok
+      ? `成功 · ${Math.max(0, Math.round(testResult.latencyMs ?? 0))} ms`
+      : `${CATEGORY_LABELS[testResult.category ?? ""] ?? "失败"} · ${testResult.message ?? "请检查配置"}`
+    : "";
+
+  return (
+    <div className="lunac-v2-modal-backdrop lunac-model-modal" onClick={onClose}>
+      <div
+        className="lunac-v2-modal lunac-model-modal__card"
+        role="dialog"
+        aria-modal="true"
+        aria-label={mode === "add" ? "新增模型" : "编辑模型"}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="lunac-model-modal__head">
+          <span className="lunac-v2-modal__title">{mode === "add" ? "新增模型" : "编辑模型"}</span>
+          <button type="button" className="lunac-v2-modal__close" aria-label="关闭模型弹窗" onClick={onClose}>
+            取消
+          </button>
+        </div>
+
+        <div className="lunac-model-modal__grid">
+          <label className="lunac-model-field">
+            <span>模型名称</span>
+            <input
+              aria-label="模型名称"
+              value={draft.name}
+              placeholder="例如 DeepSeek Flash"
+              onChange={(event) => onDraftChange({ ...draft, name: event.target.value })}
+            />
+          </label>
+          <label className="lunac-model-field">
+            <span>提供商</span>
+            <input
+              aria-label="提供商"
+              list="lunac-model-provider-options"
+              value={draft.provider}
+              placeholder="openai / anthropic / deepseek"
+              onChange={(event) => changeProvider(event.target.value)}
+            />
+            <datalist id="lunac-model-provider-options">
+              {presets.map((entry) => (
+                <option key={entry.id} value={entry.id}>
+                  {entry.label}
+                </option>
+              ))}
+            </datalist>
+          </label>
+          <label className="lunac-model-field">
+            <span>模型 ID</span>
+            <input
+              aria-label="模型 ID"
+              list="lunac-model-id-options"
+              value={draft.model}
+              placeholder="gpt-4o / deepseek-chat"
+              onChange={(event) => onDraftChange({ ...draft, model: event.target.value })}
+            />
+            <datalist id="lunac-model-id-options">
+              {modelOptions.map((name) => (
+                <option key={name} value={name} />
+              ))}
+            </datalist>
+          </label>
+          <label className="lunac-model-field">
+            <span>接口地址</span>
+            <input
+              aria-label="接口地址"
+              list="lunac-model-url-options"
+              value={draft.url}
+              placeholder="https://api.openai.com/v1"
+              onChange={(event) => onDraftChange({ ...draft, url: event.target.value })}
+            />
+            <datalist id="lunac-model-url-options">
+              {presets.map((entry) => (
+                <option key={entry.id} value={entry.baseUrl}>
+                  {entry.label}
+                </option>
+              ))}
+            </datalist>
+          </label>
+          <label className="lunac-model-field lunac-model-field--wide">
+            <span>API 密钥</span>
+            <input
+              aria-label="API 密钥"
+              type="password"
+              value={draft.key}
+              placeholder="sk-..."
+              onChange={(event) => onDraftChange({ ...draft, key: event.target.value })}
+            />
+          </label>
+        </div>
+
+        <div className="lunac-model-modal__import">
+          <button
+            type="button"
+            className="lunac-model-import__toggle"
+            aria-expanded={importOpen}
+            onClick={() => setImportOpen((open) => !open)}
+          >
+            <span>命令导入</span>
+            <span>{importOpen ? "收起" : "展开"}</span>
+          </button>
+          {importOpen ? (
+            <div className="lunac-model-import__body">
+              <textarea
+                aria-label="命令导入内容"
+                rows={4}
+                value={importText}
+                placeholder={'curl https://api.deepseek.com/v1/chat/completions -H "Authorization: Bearer sk-..." -d \'{"model":"deepseek-chat"}\''}
+                onChange={(event) => setImportText(event.target.value)}
+              />
+              <div className="lunac-model-import__actions">
+                <button type="button" className="lunac-settings-button" onClick={applyImport}>
+                  解析导入
+                </button>
+                {importNote ? <span className="lunac-model-import__note">{importNote}</span> : null}
+              </div>
+            </div>
+          ) : null}
+        </div>
+
+        <div className="lunac-model-modal__test">
+          <button
+            type="button"
+            className="lunac-settings-button"
+            disabled={testing}
+            onClick={() => void runTest()}
+          >
+            {testing ? "测试中…" : "连通测试"}
+          </button>
+          {resultText ? (
+            <span
+              className="lunac-model-modal__test-result"
+              data-testid="model-test-result"
+              data-ok={testResult?.ok ? "true" : "false"}
+            >
+              {resultText}
+            </span>
+          ) : null}
+        </div>
+
+        <div className="lunac-v2-modal__foot">
+          <button type="button" className="lunac-v2-modal__close" onClick={onClose}>
+            取消
+          </button>
+          <button
+            type="button"
+            className="lunac-settings-button lunac-settings-button--primary"
+            disabled={!draft.model.trim()}
+            onClick={onSave}
+          >
+            保存
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 export function ModelsPane({
   models = EMPTY_MODELS,
   activeModelId,
+  presets = MODEL_PROVIDER_PRESETS,
   onAdd,
   onUpdate,
   onDelete,
   onSetActive,
+  onTest,
 }: ModelsPaneProps) {
   const [list, setList] = useState<ModelProfile[]>(models);
   const [active, setActive] = useState(activeModelId ?? models[0]?.id ?? "");
-  const [adding, setAdding] = useState(false);
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [draft, setDraft] = useState<Draft>(EMPTY_DRAFT);
+  const [modal, setModal] = useState<"add" | "edit" | null>(null);
+  const [editing, setEditing] = useState<ModelProfile | null>(null);
+  const [draft, setDraft] = useState<ModelDraft>(EMPTY_MODEL_DRAFT);
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => setList(models), [models]);
+  useEffect(() => {
+    setActive((current) => {
+      if (activeModelId && models.some((model) => model.id === activeModelId)) {
+        return activeModelId;
+      }
+      return models.some((model) => model.id === current) ? current : models[0]?.id ?? "";
+    });
+  }, [activeModelId, models]);
 
   const beginAdd = () => {
-    setEditingId(null);
-    setDraft(EMPTY_DRAFT);
-    setAdding(true);
+    setEditing(null);
+    setDraft(EMPTY_MODEL_DRAFT);
+    setModal("add");
   };
 
   const beginEdit = (model: ModelProfile) => {
-    setAdding(false);
-    setEditingId(model.id);
-    setDraft({
-      name: model.name,
-      provider: model.provider,
-      model: model.model,
-      url: model.url ?? "",
-      key: model.key ?? "",
-    });
+    setEditing(model);
+    setDraft(modelToDraft(model));
+    setModal("edit");
   };
 
-  const save = () => {
-    if (!draft.name.trim() || !draft.model.trim()) {
+  const closeModal = () => {
+    setModal(null);
+    setEditing(null);
+    setDraft(EMPTY_MODEL_DRAFT);
+  };
+
+  const save = async () => {
+    if (!draft.model.trim() || saving) {
       return;
     }
-    if (editingId) {
-      const next = list.map((model) =>
-        model.id === editingId
-          ? {
-              ...model,
-              name: draft.name.trim(),
-              provider: draft.provider.trim(),
-              model: draft.model.trim(),
-              url: draft.url.trim(),
-              key: draft.key,
-            }
-          : model,
-      );
-      setList(next);
-      const updated = next.find((model) => model.id === editingId);
-      if (updated) {
-        onUpdate?.(updated);
+    setSaving(true);
+    try {
+      if (editing) {
+        const updated = draftToModel(draft, editing.id);
+        setList((current) => current.map((model) => (model.id === editing.id ? updated : model)));
+        await onUpdate?.(updated);
+      } else {
+        const created = draftToModel(
+          draft,
+          `model-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        );
+        setList((current) => [...current, created]);
+        setActive(created.id);
+        await onAdd?.(created);
       }
-    } else {
-      const model: ModelProfile = {
-        id: `model-${Date.now()}`,
-        name: draft.name.trim(),
-        provider: draft.provider.trim() || "openai",
-        model: draft.model.trim(),
-        url: draft.url.trim(),
-        key: draft.key,
-      };
-      setList((current) => [...current, model]);
-      setActive(model.id);
-      onAdd?.(model);
-      onSetActive?.(model.id);
-    }
-    setAdding(false);
-    setEditingId(null);
-    setDraft(EMPTY_DRAFT);
-  };
-
-  const remove = (id: string) => {
-    setList((current) => current.filter((model) => model.id !== id));
-    onDelete?.(id);
-    if (active === id) {
-      const next = list.find((model) => model.id !== id);
-      setActive(next?.id ?? "");
+      closeModal();
+    } finally {
+      setSaving(false);
     }
   };
 
-  const select = (id: string) => {
+  const remove = async (model: ModelProfile) => {
+    if (list.length <= 1) {
+      return;
+    }
+    const next = list.filter((entry) => entry.id !== model.id);
+    setList(next);
+    await onDelete?.(model.id);
+    if (active === model.id) {
+      const fallback = next[0]?.id ?? "";
+      setActive(fallback);
+      if (fallback) {
+        await onSetActive?.(fallback);
+      }
+    }
+  };
+
+  const select = async (id: string) => {
     setActive(id);
-    onSetActive?.(id);
+    await onSetActive?.(id);
   };
-
-  const form = adding || editingId ? (
-    <div className="lunac-settings-form" data-testid="model-form">
-      <label>
-        <span>名称</span>
-        <input
-          aria-label="模型名称"
-          value={draft.name}
-          onChange={(event) => setDraft({ ...draft, name: event.target.value })}
-        />
-      </label>
-      <label>
-        <span>提供商</span>
-        <input
-          aria-label="提供商"
-          value={draft.provider}
-          onChange={(event) => setDraft({ ...draft, provider: event.target.value })}
-        />
-      </label>
-      <label>
-        <span>模型 ID</span>
-        <input
-          aria-label="模型 ID"
-          value={draft.model}
-          onChange={(event) => setDraft({ ...draft, model: event.target.value })}
-        />
-      </label>
-      <label>
-        <span>接口地址</span>
-        <input
-          aria-label="接口地址"
-          value={draft.url}
-          onChange={(event) => setDraft({ ...draft, url: event.target.value })}
-        />
-      </label>
-      <label>
-        <span>API 密钥</span>
-        <input
-          aria-label="API 密钥"
-          type="password"
-          value={draft.key}
-          onChange={(event) => setDraft({ ...draft, key: event.target.value })}
-        />
-      </label>
-      <div className="lunac-settings-form__actions">
-        <button type="button" className="lunac-settings-button" onClick={save} disabled={!draft.name.trim() || !draft.model.trim()}>
-          保存
-        </button>
-        <button
-          type="button"
-          className="lunac-settings-button"
-          onClick={() => {
-            setAdding(false);
-            setEditingId(null);
-            setDraft(EMPTY_DRAFT);
-          }}
-        >
-          取消
-        </button>
-      </div>
-    </div>
-  ) : null;
 
   return (
     <section className="lunac-settings-pane" aria-label="模型">
-      <header className="lunac-settings-pane__head">
-        <h2>模型</h2>
+      <div className="lunac-settings-toolbar">
+        <span className="lunac-settings-toolbar__count">共 {list.length} 个模型</span>
         <span className="lunac-settings-pane__spacer" />
-        <button type="button" className="lunac-settings-button" onClick={beginAdd}>
+        <button type="button" className="lunac-settings-button lunac-settings-button--primary" onClick={beginAdd}>
           + 新增模型
         </button>
-      </header>
-      <div className="lunac-settings-pane__body">
-        {form}
-        {list.length === 0 ? (
-          <div className="lunac-settings-empty">还没有模型配置</div>
-        ) : (
-          <ul className="lunac-settings-list">
-            {list.map((model) => (
-              <li key={model.id} className="lunac-settings-row" data-active={active === model.id ? "true" : "false"}>
-                <div className="lunac-settings-row__main">
-                  <span className="lunac-settings-row__title">
-                    {model.name || "未命名模型"}
-                    {active === model.id ? <span className="lunac-settings-badge">当前</span> : null}
+      </div>
+
+      {list.length === 0 ? (
+        <div className="lunac-settings-empty">
+          还没有模型配置
+          <div className="lunac-settings-empty__hint">点右上角「+ 新增模型」开始。</div>
+        </div>
+      ) : (
+        <ul className="lunac-model-list" aria-label="已保存模型">
+          {list.map((model) => {
+            const isActive = active === model.id;
+            const subtitle = [model.provider, model.model].filter(Boolean).join(" · ");
+            return (
+              <li key={model.id} className="lunac-model-row" data-active={isActive ? "true" : "false"}>
+                <button
+                  type="button"
+                  className="lunac-model-row__main"
+                  aria-label={`切换到 ${model.name || model.model}`}
+                  aria-pressed={isActive}
+                  onClick={() => void select(model.id)}
+                >
+                  <span className="lunac-row-radio" data-active={isActive ? "true" : "false"} aria-hidden="true" />
+                  <svg className="lunac-model-row__icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="3" />
+                    <path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1" />
+                  </svg>
+                  <span className="lunac-model-row__text">
+                    <span className="lunac-model-row__title">
+                      {model.name || model.model || "未命名模型"}
+                      {isActive ? <span className="lunac-settings-badge">当前</span> : null}
+                    </span>
+                    <span className="lunac-model-row__subtitle">{subtitle || "未配置接口"}</span>
                   </span>
-                  <span className="lunac-settings-row__subtitle">
-                    {[model.provider, model.model].filter(Boolean).join(" · ")}
-                  </span>
-                </div>
-                <button type="button" className="lunac-settings-button" onClick={() => select(model.id)}>
-                  设为当前
                 </button>
-                <button type="button" className="lunac-settings-button" onClick={() => beginEdit(model)}>
-                  编辑
+                <button
+                  type="button"
+                  className="lunac-icon-button"
+                  aria-label="编辑"
+                  title="编辑模型"
+                  onClick={() => beginEdit(model)}
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M4 20l4.5-1l9-9l-3.5-3.5l-9 9z" />
+                    <path d="M14 6.5l3.5 3.5" />
+                  </svg>
                 </button>
-                <button type="button" className="lunac-settings-button lunac-settings-button--danger" onClick={() => remove(model.id)}>
-                  删除
+                <button
+                  type="button"
+                  className="lunac-icon-button lunac-icon-button--danger"
+                  aria-label="删除"
+                  title={list.length <= 1 ? "至少保留一个模型" : "删除模型"}
+                  disabled={list.length <= 1}
+                  onClick={() => void remove(model)}
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M4 7h16" />
+                    <path d="M9 7V4h6v3" />
+                    <path d="M6 7l1 13h10l1-13" />
+                  </svg>
                 </button>
               </li>
-            ))}
-          </ul>
-        )}
-      </div>
+            );
+          })}
+        </ul>
+      )}
+
+      <p className="lunac-settings-note">
+        保存到 config/ai.json ; 点一行切换当前模型，下一回合生效。
+      </p>
+
+      {modal ? (
+        <ModelModal
+          mode={modal}
+          draft={draft}
+          editing={editing}
+          presets={presets}
+          onDraftChange={setDraft}
+          onSave={() => void save()}
+          onClose={closeModal}
+          onTest={onTest}
+        />
+      ) : null}
     </section>
   );
 }

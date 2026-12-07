@@ -1,9 +1,9 @@
 /**
- * AI Settings window (EM-16): 5 panes plus the cognitive graph, sharing the
- * dark settings shell and a left category rail.
+ * Embedded AI Settings view (Batch 3B): the six v2 panes share a dark canvas,
+ * a 180px category rail and an open section-bar aesthetic.
  */
 
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
 import { MindGraphPane, type MindGraphPaneProps } from "./MindGraphPane";
 import { ModelsPane, type ModelsPaneProps } from "./ModelsPane";
@@ -47,6 +47,24 @@ export function AiSettingsWindow({
   extra = {},
 }: AiSettingsWindowProps) {
   const [tab, setTab] = useState<AiSettingsTab>(initialTab);
+
+  useEffect(() => {
+    if (!onClose) {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") {
+        return;
+      }
+      if (document.querySelector(".lunac-v2-modal-backdrop, .lunac-model-modal, .lunac-settings-modal")) {
+        return;
+      }
+      onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
   const pane: Record<AiSettingsTab, ReactNode> = {
     model: modelsPane ? <ModelsPane {...modelsPane} /> : null,
     tools: toolsPane ? <ToolsMcpPane {...toolsPane} /> : null,
@@ -57,20 +75,31 @@ export function AiSettingsWindow({
   };
 
   return (
-    <section className="lunac-settings-window" aria-label="AI 设置">
+    <section className="lunac-settings-window lunac-settings-window--ai" aria-label="AI 设置">
       <header className="lunac-settings-window__head">
-        <span className="lunac-settings-window__title">AI 设置</span>
-        <span className="lunac-settings-pane__spacer" />
-        {onClose ? (
-          <button
-            type="button"
-            className="lunac-settings-window__close"
-            aria-label="关闭 AI 设置"
-            onClick={onClose}
+        <button
+          type="button"
+          className="lunac-settings-window__back"
+          aria-label="返回"
+          onClick={onClose}
+        >
+          <svg
+            width="15"
+            height="15"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
           >
-            ×
-          </button>
-        ) : null}
+            <path d="M19 12H5" />
+            <path d="M12 19l-7-7l7-7" />
+          </svg>
+          <span>返回</span>
+        </button>
+        <span className="lunac-settings-window__title">AI 设置</span>
       </header>
       <div className="lunac-settings-window__body">
         <nav className="lunac-settings-nav" aria-label="AI 设置分类">

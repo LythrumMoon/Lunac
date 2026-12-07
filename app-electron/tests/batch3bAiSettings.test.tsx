@@ -1,0 +1,233 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { WindowRouter } from "../src/renderer/windows/WindowRouter";
+
+function json(body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+let savedModels: Array<Record<string, unknown>>;
+let activeModelId: string;
+
+beforeEach(() => {
+  savedModels = [
+    {
+      id: "m1",
+      name: "Lunac Pro",
+      provider: "openai",
+      model: "gpt-4o",
+      url: "https://api.openai.com/v1",
+      key: "sk-test",
+    },
+  ];
+  activeModelId = "m1";
+  vi.stubGlobal("WebSocket", undefined);
+  window.lunac = {
+    getDaemon: vi.fn(async () => ({ port: 41234, token: "token", pid: 1 })),
+    onWindowVisibility: vi.fn(() => () => undefined),
+    openWindow: vi.fn(async () => true),
+    closeWindow: vi.fn(async () => true),
+    toggleWindow: vi.fn(async () => true),
+    expandChatWindow: vi.fn(async () => true),
+    onBenchmarkStream: vi.fn(() => () => undefined),
+    platform: "win32",
+    windowKind: "chat",
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes("/api/ai/models/test")) {
+        return json({ ok: true, result: { ok: true, latencyMs: 142, category: "ok", message: "成功" } });
+      }
+      if (url.includes("/api/ai/models")) {
+        if (method === "POST") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as {
+            savedModels?: Array<Record<string, unknown>>;
+            activeModelId?: string;
+          };
+          if (Array.isArray(body.savedModels)) {
+            savedModels = body.savedModels;
+            activeModelId = body.activeModelId ?? savedModels[0]?.id as string;
+          } else if (body.activeModelId) {
+            activeModelId = body.activeModelId;
+          }
+        }
+        return json({ ok: true, models: { savedModels, activeModelId } });
+      }
+      if (url.includes("/api/ai/settings")) {
+        return json({
+          ok: true,
+          models: { savedModels, activeModelId },
+          personas: {
+            personas: [{ id: "p1", name: "默认", scope: "ai", prompt: "" }],
+            activeAiId: "p1",
+          },
+          chat: { runMode: "manual", selfEvolve: false, autoPopup: true },
+        });
+      }
+      if (url.includes("/api/ai/tools")) {
+        return json({
+          ok: true,
+          tools: [
+            { id: "Read", name: "Read", enabled: true },
+            { id: "Write", name: "Write", enabled: true },
+          ],
+        });
+      }
+      if (url.includes("/api/ai/skills/read")) {
+        return json({ ok: true, skill: { ok: true, content: "---\nname: code-review\n---" } });
+      }
+      if (url.includes("/api/ai/skills")) {
+        return json({
+          ok: true,
+          skills: {
+            entries: [{ key: "code-review", name: "code-review", builtin: true, description: "审查" }],
+            hiddenBuiltinCount: 0,
+          },
+          dir: "D:/Lunac/extensions",
+        });
+      }
+      if (url.includes("/api/ai/packs")) {
+        return json({ ok: true, packs: { ok: true, packs: [] } });
+      }
+      if (url.includes("/api/ai/pricing")) {
+        return json({ ok: true, state: { path: "D:/Lunac/config/pricing.json", text: "{}" } });
+      }
+      if (url.includes("/api/ai/usage")) {
+        return json({ ok: true, days: [] });
+      }
+      if (url.includes("/api/mind/embed-stats")) {
+        return json({
+          ok: true,
+          stats: { total_nodes: 24, embedded_nodes: 24, model: "builtin-hash", backend: "builtin-hash", dim: 256 },
+        });
+      }
+      if (url.includes("/api/mind/stats")) {
+        return json({ ok: true, stats: { nodes: 24, edges: 11, pendingProposals: 1 } });
+      }
+      if (url.includes("/api/mind/proposals")) {
+        return json({ ok: true, proposals: { ok: true, proposals: [] } });
+      }
+      if (url.includes("/api/chat/history")) {
+        return json({ ok: true, sessions: [] });
+      }
+      if (url.includes("/api/core/workspace")) {
+        return json({ ok: true, path: "D:/ws" });
+      }
+      return json({ ok: true });
+    }) as unknown as typeof fetch,
+  );
+});
+
+afterEach(() => {
+  cleanup();
+  delete window.lunac;
+  vi.unstubAllGlobals();
+});
+
+describe("Batch 3B embedded AI settings", () => {
+  it("opens inside the chat window, saves a model into the list and composer, then returns", async () => {
+    render(<WindowRouter kind="chat" />);
+    const settingsButton = await screen.findByRole("button", { name: "AI 设置" });
+    fireEvent.click(settingsButton);
+
+    const dialog = await screen.findByRole("dialog", { name: "AI 设置" });
+    expect(dialog).toBeTruthy();
+    expect(screen.getByRole("button", { name: "返回" })).toBeTruthy();
+    expect(await within(dialog).findByText("Lunac Pro")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "+ 新增模型" }));
+    const modal = await screen.findByRole("dialog", { name: "新增模型" });
+    const providerOptions = Array.from(
+      modal.querySelectorAll("#lunac-model-provider-options option"),
+    ).map((option) => (option as HTMLOptionElement).value);
+    expect(providerOptions).toContain("openai");
+    expect(providerOptions).toContain("deepseek");
+    expect(providerOptions).toContain("ollama");
+
+    fireEvent.click(screen.getByRole("button", { name: /命令导入/ }));
+    fireEvent.change(screen.getByLabelText("命令导入内容"), {
+      target: {
+        value:
+          'curl https://api.deepseek.com/v1/chat/completions -H "Authorization: Bearer sk-new" -d \'{"model":"deepseek-chat"}\'',
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "解析导入" }));
+    expect((screen.getByLabelText("提供商") as HTMLInputElement).value).toBe("deepseek");
+    expect((screen.getByLabelText("接口地址") as HTMLInputElement).value).toBe(
+      "https://api.deepseek.com/v1",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "连通测试" }));
+    expect(await screen.findByText("成功 · 142 ms")).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("模型名称"), { target: { value: "DeepSeek Chat" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "新增模型" })).toBeNull(),
+    );
+    expect(within(dialog).getByText("DeepSeek Chat")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "返回" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "AI 设置" })).toBeNull(),
+    );
+    const modelPill = screen.getByRole("button", { name: "模型" });
+    expect(modelPill.textContent).toContain("DeepSeek Chat");
+  });
+
+  it("returns with Escape without losing the conversation draft", async () => {
+    render(<WindowRouter kind="chat" />);
+    const message = await screen.findByLabelText("消息");
+    fireEvent.change(message, { target: { value: "保留这段对话" } });
+    fireEvent.click(await screen.findByRole("button", { name: "AI 设置" }));
+    await screen.findByRole("dialog", { name: "AI 设置" });
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "AI 设置" })).toBeNull(),
+    );
+    expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("保留这段对话");
+  });
+
+  it("renders all six tabs with clean section bars and no boxed category cards", async () => {
+    render(<WindowRouter kind="chat" />);
+    fireEvent.click(await screen.findByRole("button", { name: "AI 设置" }));
+    const dialog = await screen.findByRole("dialog", { name: "AI 设置" });
+    const settings = within(dialog);
+
+    expect(screen.getByText("保存到 config/ai.json ; 点一行切换当前模型，下一回合生效。")).toBeTruthy();
+
+    fireEvent.click(settings.getByRole("button", { name: "工具" }));
+    expect(screen.getByText("内置工具与权限")).toBeTruthy();
+    expect(screen.getByText("关掉一个工具就是把它加进黑名单：请求里不再出现（缓存不易失效）。「保存并生效」之后 AI 才看到新清单。")).toBeTruthy();
+    expect(document.querySelector(".lunac-settings-section")).toBeNull();
+
+    fireEvent.click(settings.getByRole("button", { name: "能力与技能" }));
+    expect(screen.getByText("CapabilityPack abi: 3")).toBeTruthy();
+    expect(screen.getByText("D:/Lunac/extensions")).toBeTruthy();
+
+    fireEvent.click(settings.getByRole("button", { name: "人格" }));
+    expect(screen.getByText("共 1 个人格")).toBeTruthy();
+
+    fireEvent.click(settings.getByRole("button", { name: "用量与成本" }));
+    expect(screen.getByText("价格表已就绪 0 个模型")).toBeTruthy();
+    expect(settings.getByRole("button", { name: "近 7 天" })).toBeTruthy();
+
+    fireEvent.click(settings.getByRole("button", { name: "认知与演进" }));
+    expect(screen.getByText("认知图谱与混合检索状态")).toBeTruthy();
+    expect(screen.getByText("人类主权提案审批")).toBeTruthy();
+    expect(screen.getByText("自举演进模式（实验性，默认关闭）")).toBeTruthy();
+  });
+});

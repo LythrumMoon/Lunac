@@ -106,6 +106,11 @@ pub struct ChatPrefs {
     /// v1 的语义：只有显式配置了工作区才注入 `LUNAC_WORKSPACE_LOCKED=1`（越界读写直接拒），
     /// 没配置时全系统可访问、写操作走审批卡。
     pub workspace: String,
+    /// 自举演进模式（实验性，默认关闭）。开启后 agent 才会接入自诊断与迭代钩子；
+    /// 任何认知结构变更仍然走人类主权提案审批。
+    pub self_evolve: bool,
+    /// 自动弹出通知浮窗（默认开）。关闭后只在模型判定必须处理时提供展开入口。
+    pub auto_popup: bool,
 }
 
 impl Default for ChatPrefs {
@@ -120,6 +125,8 @@ impl Default for ChatPrefs {
             skill_memory: false,
             ptc_mode: false,
             workspace: String::new(),
+            self_evolve: false,
+            auto_popup: true,
         }
     }
 }
@@ -180,6 +187,8 @@ pub fn snapshot_json(root: &Path) -> String {
         "secondReview": prefs.second_review,
         "skillMemory": prefs.skill_memory,
         "ptcMode": prefs.ptc_mode,
+        "selfEvolve": prefs.self_evolve,
+        "autoPopup": prefs.auto_popup,
         "toolBlacklist": prefs.tool_blacklist,
         "toolCandidates": &TOOL_CANDIDATES[..],
         "persona": persona,
@@ -231,6 +240,14 @@ fn normalize(value: &Value) -> ChatPrefs {
             .get("ptcMode")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
+        self_evolve: value
+            .get("selfEvolve")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        auto_popup: value
+            .get("autoPopup")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
         workspace: value
             .get("workspace")
             .and_then(|v| v.as_str())
@@ -330,6 +347,20 @@ pub fn save_patch(root: &Path, patch: &Value) -> Result<ChatPrefs, String> {
             return Err("ptcMode 必须是布尔值".to_string());
         };
         map.insert("ptcMode".to_string(), json!(value));
+    }
+
+    // 自举演进 / 通知浮窗（Batch 3B）：两个独立布尔开关。
+    if let Some(self_evolve) = object.get("selfEvolve") {
+        let Some(value) = self_evolve.as_bool() else {
+            return Err("selfEvolve 必须是布尔值".to_string());
+        };
+        map.insert("selfEvolve".to_string(), json!(value));
+    }
+    if let Some(auto_popup) = object.get("autoPopup") {
+        let Some(value) = auto_popup.as_bool() else {
+            return Err("autoPopup 必须是布尔值".to_string());
+        };
+        map.insert("autoPopup".to_string(), json!(value));
     }
 
     // 工作区（v1 语义）：空串 = 恢复默认（应用数据目录，且不启用工作区锁）。
@@ -965,8 +996,7 @@ mod tests {
 
     /// §待办 3-28.10 ① / 3-28.15：技能级记忆与 PTC 两个开关的落盘 / 读回 / 类型校验。
     #[test]
-    fn skill_memory_and_ptc_toggles_round_trip_and_require_bools() {
-        let dir = temp_dir("skill-memory-ptc");
+    fn skill_memory_and_ptc_toggles_round_trip_and_require_bools() {        let dir = temp_dir("skill-memory-ptc");
         assert!(!load(&dir).skill_memory, "技能级记忆缺省关");
         assert!(!load(&dir).ptc_mode, "PTC 缺省关");
 
@@ -988,6 +1018,34 @@ mod tests {
         let snapshot: Value = serde_json::from_str(&snapshot_json(&dir)).unwrap();
         assert_eq!(snapshot["skillMemory"], true, "界面快照要带上");
         assert_eq!(snapshot["ptcMode"], true, "界面快照要带上");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Batch 3B：自举演进 / 通知浮窗两个开关落盘、读回、类型校验。
+    #[test]
+    fn self_evolve_and_auto_popup_toggles_round_trip() {
+        let dir = temp_dir("self-evolve");
+        assert!(!load(&dir).self_evolve, "自举演进默认关闭");
+        assert!(load(&dir).auto_popup, "通知浮窗默认开启");
+
+        let prefs = save_patch(&dir, &json!({"selfEvolve": true, "autoPopup": false}))
+            .expect("save");
+        assert!(prefs.self_evolve);
+        assert!(!prefs.auto_popup);
+        let reloaded = load(&dir);
+        assert!(reloaded.self_evolve && !reloaded.auto_popup, "落盘后可读回");
+
+        assert!(
+            save_patch(&dir, &json!({"selfEvolve": "on"})).is_err(),
+            "非布尔值必须拒绝"
+        );
+        assert!(
+            save_patch(&dir, &json!({"autoPopup": 1})).is_err(),
+            "非布尔值必须拒绝"
+        );
+        let snapshot: Value = serde_json::from_str(&snapshot_json(&dir)).unwrap();
+        assert_eq!(snapshot["selfEvolve"], true);
+        assert_eq!(snapshot["autoPopup"], false);
         let _ = fs::remove_dir_all(&dir);
     }
 

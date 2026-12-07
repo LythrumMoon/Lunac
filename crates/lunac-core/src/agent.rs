@@ -550,6 +550,214 @@ pub fn save_config(root: &Path, update: &serde_json::Value) -> Result<(), String
     Ok(())
 }
 
+/// 归一后的模型快照：界面直接消费，`savedModels` 缺失时由顶层字段合成。
+///
+/// 这份形状同时被 `GET /api/ai/models`（顶层 `models`）和
+/// `GET /api/ai/settings`（`models`）使用，保证 Chat 输入框与设置面板看到的是
+/// 同一份列表。密钥原样返回（本机 loopback + Bearer 鉴权），编辑弹窗才能预填。
+pub fn models_snapshot(root: &Path) -> serde_json::Value {
+    let raw = config_value(root);
+    let mut models: Vec<serde_json::Value> = Vec::new();
+    if let Some(items) = raw.get("savedModels").and_then(|value| value.as_array()) {
+        for (index, item) in items.iter().enumerate() {
+            if !item.is_object() {
+                continue;
+            }
+            let id = text_field(item, "id");
+            let id = if id.is_empty() {
+                format!("model-{}", index + 1)
+            } else {
+                id
+            };
+            if models
+                .iter()
+                .any(|model| model.get("id").and_then(|value| value.as_str()) == Some(id.as_str()))
+            {
+                continue;
+            }
+            models.push(serde_json::json!({
+                "id": id,
+                "name": text_field(item, "name"),
+                "provider": text_field(item, "provider"),
+                "url": text_field(item, "url"),
+                "key": text_field(item, "key"),
+                "model": text_field(item, "model"),
+                "thinkingEffort": effort_field(item),
+                "vision": item.get("vision").and_then(|value| value.as_bool()).unwrap_or(false),
+            }));
+        }
+    }
+    if models.is_empty() {
+        let model = text_field(&raw, "model");
+        if !model.is_empty() {
+            models.push(serde_json::json!({
+                "id": "default",
+                "name": model,
+                "provider": text_field(&raw, "provider"),
+                "url": text_field(&raw, "url"),
+                "key": text_field(&raw, "key"),
+                "model": model,
+                "thinkingEffort": effort_field(&raw),
+                "vision": false,
+            }));
+        }
+    }
+    let requested = text_field(&raw, "activeModelId");
+    let active = if !requested.is_empty()
+        && models
+            .iter()
+            .any(|model| model.get("id").and_then(|value| value.as_str()) == Some(requested.as_str()))
+    {
+        requested
+    } else {
+        models
+            .first()
+            .and_then(|model| model.get("id"))
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    serde_json::json!({
+        "savedModels": models,
+        "activeModelId": active,
+        "thinkingEffort": effort_field(&raw),
+        "provider": text_field(&raw, "provider"),
+        "model": text_field(&raw, "model"),
+        "url": text_field(&raw, "url"),
+    })
+}
+
+fn clean_model_entry(value: &serde_json::Value, index: usize) -> Result<serde_json::Value, String> {
+    if !value.is_object() {
+        return Err(format!("第 {} 个模型不是对象", index + 1));
+    }
+    let id = text_field(value, "id");
+    let id = if id.is_empty() {
+        format!("model-{}", index + 1)
+    } else {
+        id
+    };
+    let model = text_field(value, "model");
+    if model.is_empty() {
+        return Err(format!("第 {} 个模型缺少模型 ID", index + 1));
+    }
+    let name = {
+        let name = text_field(value, "name");
+        if name.is_empty() {
+            model.clone()
+        } else {
+            name
+        }
+    };
+    Ok(serde_json::json!({
+        "id": id,
+        "name": name,
+        "provider": text_field(value, "provider"),
+        "url": text_field(value, "url"),
+        "key": text_field(value, "key"),
+        "model": model,
+        "thinkingEffort": effort_field(value),
+        "vision": value.get("vision").and_then(|item| item.as_bool()).unwrap_or(false),
+    }))
+}
+
+/// 保存模型列表 / 切换当前模型：校验完整列表，再把生效字段投影回顶层。
+///
+/// 这是「保存后列表里没有」的根因修复点：旧实现只接受任意 JSON 合并，界面
+/// 也没有把 `savedModels` 发上来；现在列表必须整体提交并经过校验，响应里
+/// 直接带回归一后的快照。
+pub fn apply_models_patch(root: &Path, patch: &serde_json::Value) -> Result<(), String> {
+    let object = patch
+        .as_object()
+        .ok_or_else(|| "模型配置必须是 JSON 对象".to_string())?;
+    let current = models_snapshot(root);
+    let models: Vec<serde_json::Value> = if let Some(items) = object.get("savedModels") {
+        let array = items
+            .as_array()
+            .ok_or_else(|| "savedModels 必须是数组".to_string())?;
+        let mut cleaned: Vec<serde_json::Value> = Vec::new();
+        for (index, item) in array.iter().enumerate() {
+            let model = clean_model_entry(item, index)?;
+            let id = model.get("id").and_then(|value| value.as_str()).unwrap_or_default();
+            if cleaned
+                .iter()
+                .any(|entry| entry.get("id").and_then(|value| value.as_str()) == Some(id))
+            {
+                return Err(format!("模型 id 重复：{id}"));
+            }
+            cleaned.push(model);
+        }
+        cleaned
+    } else {
+        current
+            .get("savedModels")
+            .and_then(|value| value.as_array())
+            .cloned()
+            .unwrap_or_default()
+    };
+    if models.is_empty() {
+        return Err("至少保留一个模型".to_string());
+    }
+    let requested = object
+        .get("activeModelId")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let current_active = current
+        .get("activeModelId")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let has_model = |id: &str| {
+        models
+            .iter()
+            .any(|model| model.get("id").and_then(|value| value.as_str()) == Some(id))
+    };
+    let active_id = if let Some(id) = requested {
+        if !has_model(&id) {
+            return Err(format!("activeModelId 不在模型列表里：{id}"));
+        }
+        id
+    } else if !current_active.is_empty() && has_model(&current_active) {
+        current_active
+    } else {
+        models
+            .first()
+            .and_then(|model| model.get("id"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+            .unwrap_or_default()
+    };
+    let Some(active) = models
+        .iter()
+        .find(|model| model.get("id").and_then(|value| value.as_str()) == Some(active_id.as_str()))
+        .cloned()
+    else {
+        return Err(format!("activeModelId 不在模型列表里：{active_id}"));
+    };
+
+    let mut update = serde_json::Map::new();
+    for (key, value) in object {
+        if key == "savedModels" || key == "activeModelId" {
+            continue;
+        }
+        update.insert(key.clone(), value.clone());
+    }
+    update.insert("savedModels".to_string(), serde_json::json!(models));
+    update.insert("activeModelId".to_string(), serde_json::json!(active_id));
+    // 顶层字段仍是老宿主 / agent.exe 的读取口径：始终投影当前生效模型。
+    for key in ["provider", "url", "key", "model"] {
+        let value = text_field(&active, key);
+        update.insert(key.to_string(), serde_json::json!(value));
+    }
+    let effort = effort_field(&active);
+    if !effort.is_empty() {
+        update.insert("thinkingEffort".to_string(), serde_json::json!(effort));
+    }
+    save_config(root, &serde_json::Value::Object(update))
+}
+
 /// `api_url` → agent 端点（与 v1 `commands::agent_endpoint` 逐字一致）。
 pub fn agent_endpoint(api_url: &str, explicit: &str) -> String {
     let explicit = explicit.trim();

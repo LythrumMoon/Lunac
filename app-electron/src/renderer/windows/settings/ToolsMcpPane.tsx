@@ -1,5 +1,9 @@
 /**
- * Unified Tools / Blacklist / MCP pane (EM-16), collapsed independently.
+ * Built-in tools & permissions (Batch 3B).
+ *
+ * v2 aesthetic: one crisp section bar, open rows directly on the dark canvas and
+ * modern pill toggles. A disabled tool is written to the daemon blacklist so the
+ * next agent launch does not advertise it.
  */
 
 import { useEffect, useState } from "react";
@@ -11,185 +15,95 @@ export interface ToolEntry {
   enabled: boolean;
 }
 
-export interface McpServerEntry {
-  id: string;
-  name: string;
-  url: string;
-  enabled: boolean;
-}
-
 export interface ToolsMcpPaneProps {
   tools?: ToolEntry[];
-  blacklist?: string[];
-  mcpServers?: McpServerEntry[];
-  onToolsChange?: (tools: ToolEntry[]) => void;
-  onBlacklistChange?: (blacklist: string[]) => void;
-  onMcpChange?: (servers: McpServerEntry[]) => void;
+  onSave?: (tools: ToolEntry[]) => void | Promise<void>;
 }
 
-type Section = "tools" | "blacklist" | "mcp";
-
 const EMPTY_TOOLS: ToolEntry[] = [];
-const EMPTY_BLACKLIST: string[] = [];
-const EMPTY_MCP: McpServerEntry[] = [];
 
-export function ToolsMcpPane({
-  tools = EMPTY_TOOLS,
-  blacklist = EMPTY_BLACKLIST,
-  mcpServers = EMPTY_MCP,
-  onToolsChange,
-  onBlacklistChange,
-  onMcpChange,
-}: ToolsMcpPaneProps) {
-  const [open, setOpen] = useState<Record<Section, boolean>>({
-    tools: true,
-    blacklist: true,
-    mcp: true,
-  });
-  const [toolList, setToolList] = useState(tools);
-  const [blacklistList, setBlacklistList] = useState(blacklist);
-  const [servers, setServers] = useState(mcpServers);
-  const [blacklistInput, setBlacklistInput] = useState("");
+export function ToolsMcpPane({ tools = EMPTY_TOOLS, onSave }: ToolsMcpPaneProps) {
+  const [list, setList] = useState<ToolEntry[]>(tools);
+  const [saved, setSaved] = useState<ToolEntry[]>(tools);
+  const [saving, setSaving] = useState(false);
+  const [message, setMessage] = useState("");
 
-  useEffect(() => setToolList(tools), [tools]);
-  useEffect(() => setBlacklistList(blacklist), [blacklist]);
-  useEffect(() => setServers(mcpServers), [mcpServers]);
+  useEffect(() => {
+    setList(tools);
+    setSaved(tools);
+  }, [tools]);
 
-  const toggleSection = (section: Section) =>
-    setOpen((current) => ({ ...current, [section]: !current[section] }));
+  const dirty =
+    list.length !== saved.length ||
+    list.some((tool, index) => tool.enabled !== saved[index]?.enabled);
 
-  const toggleTool = (id: string) => {
-    const next = toolList.map((tool) => (tool.id === id ? { ...tool, enabled: !tool.enabled } : tool));
-    setToolList(next);
-    onToolsChange?.(next);
-  };
-
-  const addBlacklist = () => {
-    const value = blacklistInput.trim();
-    if (!value || blacklistList.includes(value)) {
-      return;
-    }
-    const next = [...blacklistList, value];
-    setBlacklistList(next);
-    setBlacklistInput("");
-    onBlacklistChange?.(next);
-  };
-
-  const removeBlacklist = (value: string) => {
-    const next = blacklistList.filter((item) => item !== value);
-    setBlacklistList(next);
-    onBlacklistChange?.(next);
-  };
-
-  const toggleServer = (id: string) => {
-    const next = servers.map((server) =>
-      server.id === id ? { ...server, enabled: !server.enabled } : server,
+  const toggle = (id: string) => {
+    setList((current) =>
+      current.map((tool) => (tool.id === id ? { ...tool, enabled: !tool.enabled } : tool)),
     );
-    setServers(next);
-    onMcpChange?.(next);
+    setMessage("");
   };
 
-  const sectionHeader = (section: Section, title: string, count: number) => (
-    <button
-      type="button"
-      className="lunac-settings-collapse"
-      aria-expanded={open[section]}
-      onClick={() => toggleSection(section)}
-    >
-      <span className="lunac-settings-collapse__mark">{open[section] ? "-" : "+"}</span>
-      <span>{title}</span>
-      <span className="lunac-settings-collapse__count">{count}</span>
-    </button>
-  );
+  const commit = async () => {
+    setSaving(true);
+    setMessage("");
+    try {
+      await onSave?.(list);
+      setSaved(list);
+      setMessage("已保存，重启后 agent 才会看到新清单");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "保存失败");
+    } finally {
+      setSaving(false);
+    }
+  };
 
   return (
     <section className="lunac-settings-pane" aria-label="工具">
-      <header className="lunac-settings-pane__head">
-        <h2>工具</h2>
-      </header>
-      <div className="lunac-settings-pane__body">
-        <section className="lunac-settings-section">
-          {sectionHeader("tools", "工具", toolList.length)}
-          {open.tools ? (
-            <ul className="lunac-settings-list">
-              {toolList.map((tool) => (
-                <li key={tool.id} className="lunac-settings-row">
-                  <label className="lunac-settings-check">
-                    <input
-                      type="checkbox"
-                      aria-label={tool.name}
-                      checked={tool.enabled}
-                      onChange={() => toggleTool(tool.id)}
-                    />
-                    <span>{tool.name}</span>
-                  </label>
-                  <span className="lunac-settings-row__subtitle">{tool.description ?? ""}</span>
-                </li>
-              ))}
-            </ul>
+      <div className="lunac-settings-section-bar">
+        <span>内置工具与权限</span>
+        <span className="lunac-settings-section-bar__count">{list.length} 个</span>
+        <span className="lunac-settings-section-bar__actions">
+          {dirty ? (
+            <button
+              type="button"
+              className="lunac-settings-button lunac-settings-button--primary"
+              disabled={saving}
+              onClick={() => void commit()}
+            >
+              {saving ? "保存中…" : "保存并生效"}
+            </button>
           ) : null}
-        </section>
-
-        <section className="lunac-settings-section">
-          {sectionHeader("blacklist", "工具黑名单", blacklistList.length)}
-          {open.blacklist ? (
-            <>
-              <div className="lunac-settings-inline">
-                <input
-                  aria-label="添加黑名单工具"
-                  value={blacklistInput}
-                  placeholder="工具名"
-                  onChange={(event) => setBlacklistInput(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") {
-                      addBlacklist();
-                    }
-                  }}
-                />
-                <button type="button" className="lunac-settings-button" onClick={addBlacklist}>
-                  添加
-                </button>
-              </div>
-              <div className="lunac-settings-chips">
-                {blacklistList.map((item) => (
-                  <span key={item} className="lunac-settings-chip">
-                    {item}
-                    <button
-                      type="button"
-                      aria-label={`移除黑名单 ${item}`}
-                      onClick={() => removeBlacklist(item)}
-                    >
-                      ×
-                    </button>
-                  </span>
-                ))}
-              </div>
-            </>
-          ) : null}
-        </section>
-
-        <section className="lunac-settings-section">
-          {sectionHeader("mcp", "MCP 服务器", servers.length)}
-          {open.mcp ? (
-            <ul className="lunac-settings-list">
-              {servers.map((server) => (
-                <li key={server.id} className="lunac-settings-row">
-                  <label className="lunac-settings-check">
-                    <input
-                      type="checkbox"
-                      aria-label={server.name}
-                      checked={server.enabled}
-                      onChange={() => toggleServer(server.id)}
-                    />
-                    <span>{server.name}</span>
-                  </label>
-                  <span className="lunac-settings-row__subtitle">{server.url}</span>
-                </li>
-              ))}
-            </ul>
-          ) : null}
-        </section>
+        </span>
       </div>
+      <p className="lunac-settings-subtitle">
+        关掉一个工具就是把它加进黑名单：请求里不再出现（缓存不易失效）。「保存并生效」之后 AI
+        才看到新清单。
+      </p>
+
+      <ul className="lunac-tool-list" aria-label="内置工具">
+        {list.map((tool) => (
+          <li key={tool.id} className="lunac-tool-row" data-enabled={tool.enabled ? "true" : "false"}>
+            <span className="lunac-tool-row__name">{tool.name}</span>
+            <span className="lunac-tool-row__desc">{tool.description ?? ""}</span>
+            <label className="lunac-switch" data-checked={tool.enabled ? "true" : "false"}>
+              <input
+                type="checkbox"
+                aria-label={tool.name}
+                checked={tool.enabled}
+                onChange={() => toggle(tool.id)}
+              />
+              <span className="lunac-switch__thumb" />
+            </label>
+          </li>
+        ))}
+      </ul>
+
+      {message ? (
+        <div className="lunac-settings-note" role="status">
+          {message}
+        </div>
+      ) : null}
     </section>
   );
 }

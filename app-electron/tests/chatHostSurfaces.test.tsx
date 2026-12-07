@@ -80,8 +80,9 @@ describe("ChatHost surfaces", () => {
     expect(window.lunac?.openWindow).not.toHaveBeenCalled();
     // The dedicated surface carries the AI panes, not the launcher settings shell.
     expect(screen.getByText("认知与演进")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "返回" })).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "关闭 AI 设置" }));
+    fireEvent.click(screen.getByRole("button", { name: "返回" }));
     expect(screen.queryByRole("dialog", { name: "AI 设置" })).toBeNull();
   });
 

@@ -125,6 +125,8 @@ export interface ChatWindowProps {
   promptChips?: readonly string[];
   onSelectPrompt?: (prompt: string) => void;
   visible?: boolean;
+  /** Embedded full-area AI settings view; keeps the chat mounted underneath. */
+  settingsView?: ReactNode;
 }
 
 export function ChatWindow({
@@ -181,6 +183,7 @@ export function ChatWindow({
   promptChips = DEFAULT_PROMPT_CHIPS,
   onSelectPrompt,
   visible = true,
+  settingsView,
 }: ChatWindowProps) {
   const [internalOpen, setInternalOpen] = useState(defaultPreviewOpen);
   const [internalSearchOpen, setInternalSearchOpen] = useState(defaultSearchOpen);
@@ -328,7 +331,11 @@ export function ChatWindow({
   );
 
   return (
-    <section className="lunac-chat-window" data-preview-open={open ? "true" : "false"}>
+    <section
+      className="lunac-chat-window"
+      data-preview-open={open ? "true" : "false"}
+      data-settings-open={settingsView ? "true" : "false"}
+    >
       <div className="lunac-chat-window__chat-column">
         <WindowHeader
           // The leading advisory pill already carries the `AI 助手` label; keep a
@@ -567,6 +574,12 @@ export function ChatWindow({
           onClose={() => setSearchOpen(false)}
           onSelect={(item) => onSearchSelect?.(item)}
         />
+      ) : null}
+
+      {settingsView ? (
+        <div className="lunac-chat-window__settings-layer" role="dialog" aria-modal="true" aria-label="AI 设置">
+          {settingsView}
+        </div>
       ) : null}
     </section>
   );

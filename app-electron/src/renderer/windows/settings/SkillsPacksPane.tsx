@@ -1,37 +1,44 @@
 /**
- * Skills & CapabilityPack pane (EM-16): install/uninstall with abi:3 and
- * mounted node/edge receipts.
+ * Capability packs & skills (Batch 3B).
+ *
+ * Two v2 sections: pack installation from a local directory, then the real
+ * discovered skill catalog (built-in + user + sub-agent) with a read-only
+ * markdown viewer and delete action.
  */
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 export interface SkillEntry {
-  id: string;
+  key: string;
   name: string;
   description?: string;
-  installed: boolean;
+  builtin?: boolean;
+  fork?: boolean;
+  valid?: boolean;
+  status?: string;
 }
 
 export interface CapabilityPackEntry {
   id: string;
   name: string;
   abi: number;
-  installed: boolean;
-  nodes: number;
-  edges: number;
-}
-
-export interface PackReceipt {
-  packId: string;
-  text: string;
+  version?: string;
+  description?: string;
+  installed?: boolean;
+  nodes?: number;
+  edges?: number;
 }
 
 export interface SkillsPacksPaneProps {
   skills?: SkillEntry[];
   packs?: CapabilityPackEntry[];
-  onSkillToggle?: (id: string, installed: boolean) => void;
-  onPackInstall?: (id: string) => void;
-  onPackUninstall?: (id: string) => void;
+  extensionsDir?: string;
+  onPackInstall?: (dir: string) => void | Promise<void>;
+  onPackUninstall?: (id: string) => void | Promise<void>;
+  onRefresh?: () => void;
+  onSkillRead?: (key: string) => Promise<string>;
+  onSkillDelete?: (key: string) => void | Promise<void>;
+  onSkillAdd?: () => void;
 }
 
 const EMPTY_SKILLS: SkillEntry[] = [];
@@ -40,132 +47,197 @@ const EMPTY_PACKS: CapabilityPackEntry[] = [];
 export function SkillsPacksPane({
   skills = EMPTY_SKILLS,
   packs = EMPTY_PACKS,
-  onSkillToggle,
+  extensionsDir = "",
   onPackInstall,
   onPackUninstall,
+  onRefresh,
+  onSkillRead,
+  onSkillDelete,
+  onSkillAdd,
 }: SkillsPacksPaneProps) {
-  const [skillList, setSkillList] = useState(skills);
-  const [packList, setPackList] = useState(packs);
-  const [receipts, setReceipts] = useState<PackReceipt[]>([]);
+  const [packPath, setPackPath] = useState("");
+  const [installing, setInstalling] = useState(false);
+  const [message, setMessage] = useState("");
+  const [viewing, setViewing] = useState<SkillEntry | null>(null);
+  const [viewingText, setViewingText] = useState("");
+  const [viewingLoading, setViewingLoading] = useState(false);
 
-  useEffect(() => setSkillList(skills), [skills]);
-  useEffect(() => setPackList(packs), [packs]);
-
-  const toggleSkill = (id: string) => {
-    const target = skillList.find((skill) => skill.id === id);
-    if (!target) {
+  const install = async () => {
+    const dir = packPath.trim();
+    if (!dir || installing) {
       return;
     }
-    const next = skillList.map((skill) =>
-      skill.id === id ? { ...skill, installed: !skill.installed } : skill,
-    );
-    setSkillList(next);
-    onSkillToggle?.(id, !target.installed);
+    setInstalling(true);
+    setMessage("");
+    try {
+      await onPackInstall?.(dir);
+      setMessage("能力包已安装");
+      setPackPath("");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "安装失败");
+    } finally {
+      setInstalling(false);
+    }
   };
 
-  const installPack = (pack: CapabilityPackEntry) => {
-    const next = packList.map((entry) =>
-      entry.id === pack.id ? { ...entry, installed: true } : entry,
-    );
-    setPackList(next);
-    setReceipts((current) => [
-      ...current,
-      {
-        packId: pack.id,
-        text: `已挂载 ${pack.nodes} 节点 / ${pack.edges} 边 · abi ${pack.abi}`,
-      },
-    ]);
-    onPackInstall?.(pack.id);
-  };
-
-  const uninstallPack = (pack: CapabilityPackEntry) => {
-    const next = packList.map((entry) =>
-      entry.id === pack.id ? { ...entry, installed: false } : entry,
-    );
-    setPackList(next);
-    setReceipts((current) => [
-      ...current,
-      { packId: pack.id, text: `已卸载 ${pack.nodes} 节点 / ${pack.edges} 边 · abi ${pack.abi}` },
-    ]);
-    onPackUninstall?.(pack.id);
+  const openSkill = async (skill: SkillEntry) => {
+    setViewing(skill);
+    setViewingText("");
+    if (!onSkillRead) {
+      return;
+    }
+    setViewingLoading(true);
+    try {
+      setViewingText(await onSkillRead(skill.key));
+    } catch (error) {
+      setViewingText(error instanceof Error ? error.message : "读取失败");
+    } finally {
+      setViewingLoading(false);
+    }
   };
 
   return (
     <section className="lunac-settings-pane" aria-label="能力与技能">
-      <header className="lunac-settings-pane__head">
-        <h2>能力与技能</h2>
-      </header>
-      <div className="lunac-settings-pane__body">
-        <section className="lunac-settings-section">
-          <h3>能力包</h3>
-          {packList.length === 0 ? (
-            <div className="lunac-settings-empty">暂无可安装能力包</div>
-          ) : (
-            <ul className="lunac-settings-list">
-              {packList.map((pack) => (
-                <li key={pack.id} className="lunac-settings-row" data-installed={pack.installed ? "true" : "false"}>
-                  <div className="lunac-settings-row__main">
-                    <span className="lunac-settings-row__title">
-                      {pack.name}
-                      <span className="lunac-settings-badge">abi: {pack.abi}</span>
-                    </span>
-                    <span className="lunac-settings-row__subtitle">
-                      {pack.nodes} 节点 · {pack.edges} 边
-                    </span>
-                  </div>
-                  {pack.installed ? (
-                    <button
-                      type="button"
-                      className="lunac-settings-button lunac-settings-button--danger"
-                      onClick={() => uninstallPack(pack)}
-                    >
-                      卸载
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="lunac-settings-button"
-                      disabled={pack.abi !== 3}
-                      onClick={() => installPack(pack)}
-                    >
-                      安装
-                    </button>
-                  )}
-                </li>
-              ))}
-            </ul>
-          )}
-          {receipts.length > 0 ? (
-            <ul className="lunac-settings-receipts" data-testid="pack-receipts">
-              {receipts.map((receipt, index) => (
-                <li key={`${receipt.packId}:${index}`}>{receipt.text}</li>
-              ))}
-            </ul>
-          ) : null}
-        </section>
-
-        <section className="lunac-settings-section">
-          <h3>技能</h3>
-          <ul className="lunac-settings-list">
-            {skillList.map((skill) => (
-              <li key={skill.id} className="lunac-settings-row">
-                <div className="lunac-settings-row__main">
-                  <span className="lunac-settings-row__title">{skill.name}</span>
-                  <span className="lunac-settings-row__subtitle">{skill.description ?? ""}</span>
-                </div>
-                <button
-                  type="button"
-                  className="lunac-settings-button"
-                  aria-pressed={skill.installed}
-                  onClick={() => toggleSkill(skill.id)}
-                >
-                  {skill.installed ? "卸载" : "安装"}
-                </button>
-              </li>
-            ))}
-          </ul>
-        </section>
+      <div className="lunac-settings-section-bar">
+        <span>能力包</span>
+        <span className="lunac-settings-section-bar__count">CapabilityPack abi: 3</span>
       </div>
+      <div className="lunac-settings-inline">
+        <input
+          className="lunac-settings-grow"
+          aria-label="能力包目录"
+          value={packPath}
+          placeholder="能力包目录，例如 D:\packs\my-pack"
+          onChange={(event) => setPackPath(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              void install();
+            }
+          }}
+        />
+        <button
+          type="button"
+          className="lunac-settings-button lunac-settings-button--primary"
+          disabled={!packPath.trim() || installing}
+          onClick={() => void install()}
+        >
+          {installing ? "安装中…" : "安装本地能力包"}
+        </button>
+        <button type="button" className="lunac-settings-button" onClick={onRefresh}>
+          刷新
+        </button>
+      </div>
+      {packs.length === 0 ? (
+        <div className="lunac-settings-empty">
+          还没有安装任何能力包。填一个目录（内含 capability-pack.json）就能装上。
+        </div>
+      ) : (
+        <ul className="lunac-skill-list" aria-label="已安装能力包">
+          {packs.map((pack) => (
+            <li key={pack.id} className="lunac-skill-row">
+              <div className="lunac-skill-row__main">
+                <span className="lunac-skill-row__title">
+                  {pack.name}
+                  <span className="lunac-settings-badge">abi: {pack.abi}</span>
+                  {pack.version ? <span className="lunac-skill-row__version">{pack.version}</span> : null}
+                </span>
+                <span className="lunac-skill-row__desc">
+                  {pack.description ?? `${pack.nodes ?? 0} 节点 · ${pack.edges ?? 0} 边`}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="lunac-settings-button lunac-settings-button--danger"
+                onClick={() => void onPackUninstall?.(pack.id)}
+              >
+                卸载
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <p className="lunac-settings-hint">
+        能力包把工具 / 技能 / 应用适配器一键装进认知图谱，装错 = 信任谁。
+      </p>
+      {message ? (
+        <div className="lunac-settings-note" role="status">
+          {message}
+        </div>
+      ) : null}
+
+      <div className="lunac-settings-section-bar">
+        <span>技能</span>
+        <span className="lunac-settings-section-bar__count">{skills.length}</span>
+        <span className="lunac-settings-section-bar__actions">
+          <button type="button" className="lunac-icon-button" aria-label="刷新技能" title="刷新" onClick={onRefresh}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M20 11a8 8 0 1 0-2.3 5.7" />
+              <path d="M20 4v7h-7" />
+            </svg>
+          </button>
+          <button type="button" className="lunac-icon-button" aria-label="新增技能" title="新增技能" onClick={onSkillAdd}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+              <path d="M12 5v14M5 12h14" />
+            </svg>
+          </button>
+        </span>
+      </div>
+      {extensionsDir ? <div className="lunac-settings-path">{extensionsDir}</div> : null}
+
+      {skills.length === 0 ? (
+        <div className="lunac-settings-empty">还没有发现技能。</div>
+      ) : (
+        <ul className="lunac-skill-list" aria-label="技能列表">
+          {skills.map((skill) => (
+            <li key={skill.key} className="lunac-skill-row" data-valid={skill.valid === false ? "false" : "true"}>
+              <div className="lunac-skill-row__main">
+                <span className="lunac-skill-row__title">
+                  {skill.name || skill.key}
+                  {skill.builtin ? <span className="lunac-settings-badge">内置</span> : null}
+                  {skill.fork ? <span className="lunac-settings-badge">子代理</span> : null}
+                </span>
+                <span className="lunac-skill-row__desc">{skill.description ?? ""}</span>
+              </div>
+              <button
+                type="button"
+                className="lunac-settings-button"
+                onClick={() => void openSkill(skill)}
+              >
+                查看
+              </button>
+              <button
+                type="button"
+                className="lunac-settings-button lunac-settings-button--danger"
+                onClick={() => void onSkillDelete?.(skill.key)}
+              >
+                删除
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {viewing ? (
+        <div className="lunac-v2-modal-backdrop lunac-settings-modal" onClick={() => setViewing(null)}>
+          <div
+            className="lunac-v2-modal lunac-settings-modal__card"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`技能 ${viewing.name || viewing.key}`}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="lunac-model-modal__head">
+              <span className="lunac-v2-modal__title">{viewing.name || viewing.key}</span>
+              <button type="button" className="lunac-v2-modal__close" aria-label="关闭技能查看" onClick={() => setViewing(null)}>
+                关闭
+              </button>
+            </div>
+            <pre className="lunac-settings-markdown">
+              {viewingLoading ? "读取中…" : viewingText || "（空）"}
+            </pre>
+          </div>
+        </div>
+      ) : null}
     </section>
   );
 }

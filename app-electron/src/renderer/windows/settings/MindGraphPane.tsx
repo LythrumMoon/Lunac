@@ -1,47 +1,77 @@
 /**
- * Cognitive Graph pane (EM-16 / VP-10): Human Sovereignty proposal approval
- * with a compact proposal list, an independent dual-pane diff review panel,
- * embedding stats/reindex and a default-OFF self-bootstrap toggle.
+ * Cognitive graph & evolution pane (Batch 3B).
+ *
+ * Three v2 sections: compact embedding stats, human-sovereignty proposal
+ * approval with filter tabs, and two experimental pill toggles.
  */
 
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
-import type { MonacoLoader } from "../preview/MonacoFileView";
-import { MonacoDiffView, computeLineDiff } from "../preview/MonacoDiffView";
+import { computeLineDiff } from "../preview/MonacoDiffView";
 
 export interface MindProposal {
   id: string;
   title: string;
+  kind?: string;
+  scope?: string;
   summary?: string;
-  severity?: "critical" | "warning" | "info";
+  body?: string;
+  status?: string;
+  surprise?: number;
+  novelty?: number;
   targetPath?: string;
   beforeText?: string;
   afterText?: string;
   rationale?: string;
   sourceExcerpt?: string;
-  novelty?: number;
-  surprise?: number;
-  status?: string;
+}
+
+export interface MindStats {
+  nodes?: number;
+  edges?: number;
+  proposals?: number;
+  pendingProposals?: number;
+}
+
+export interface MindEmbedding {
+  total_nodes?: number;
+  embedded_nodes?: number;
+  model?: string;
+  dim?: number;
+  backend?: string;
+  nodes?: number;
+  edges?: number;
+  coverage?: number;
 }
 
 export interface MindGraphPaneProps {
   proposals?: MindProposal[];
-  embedding?: { nodes: number; edges: number; coverage: number };
+  stats?: MindStats;
+  embedding?: MindEmbedding;
+  proposalStatus?: string;
   selfBootstrapEnabled?: boolean;
-  monacoLoader?: MonacoLoader | null;
+  autoPopupEnabled?: boolean;
+  onProposalStatusChange?: (status: string) => void;
   onApprove?: (id: string, editedText?: string) => void;
   onReject?: (id: string) => void;
   onReindex?: () => void | Promise<void>;
+  onRefresh?: () => void;
   onToggleSelfBootstrap?: (enabled: boolean) => void;
+  onToggleAutoPopup?: (enabled: boolean) => void;
 }
+
+const FILTERS: ReadonlyArray<{ id: string; label: string }> = [
+  { id: "pending", label: "待审批" },
+  { id: "approved", label: "已批准" },
+  { id: "rejected", label: "已拒绝" },
+  { id: "all", label: "全部" },
+];
 
 function isStructured(proposal: MindProposal): boolean {
   return (
-    proposal.targetPath !== undefined ||
+    Boolean(proposal.targetPath) ||
     proposal.beforeText !== undefined ||
-    proposal.afterText !== undefined ||
-    proposal.sourceExcerpt !== undefined ||
-    proposal.rationale !== undefined
+    proposal.afterText !== undefined
   );
 }
 
@@ -66,33 +96,63 @@ function diffStats(proposal: MindProposal): { added: number; removed: number } {
 
 export function MindGraphPane({
   proposals = [],
-  embedding = { nodes: 0, edges: 0, coverage: 0 },
+  stats = {},
+  embedding = {},
+  proposalStatus,
   selfBootstrapEnabled = false,
-  monacoLoader,
+  autoPopupEnabled = true,
+  onProposalStatusChange,
   onApprove,
   onReject,
   onReindex,
+  onRefresh,
   onToggleSelfBootstrap,
+  onToggleAutoPopup,
 }: MindGraphPaneProps) {
-  const [pending, setPending] = useState(proposals);
-  const [selectedId, setSelectedId] = useState<string | null>(
-    () => proposals.find(isStructured)?.id ?? null,
-  );
-  const [leftView, setLeftView] = useState<"target" | "source">("target");
-  const [tweaking, setTweaking] = useState(false);
-  const [draft, setDraft] = useState("");
+  const [internalStatus, setInternalStatus] = useState("pending");
+  const [hidden, setHidden] = useState<string[]>([]);
   const [bootstrap, setBootstrap] = useState(selfBootstrapEnabled);
+  const [autoPopup, setAutoPopup] = useState(autoPopupEnabled);
   const [reindexing, setReindexing] = useState(false);
-  const [status, setStatus] = useState("");
+  const [statusNote, setStatusNote] = useState("");
 
-  const selected = pending.find((proposal) => proposal.id === selectedId) ?? null;
+  useEffect(() => setBootstrap(selfBootstrapEnabled), [selfBootstrapEnabled]);
+  useEffect(() => setAutoPopup(autoPopupEnabled), [autoPopupEnabled]);
+
+  const activeStatus = proposalStatus ?? internalStatus;
+  const nodes = stats.nodes ?? embedding.nodes ?? 0;
+  const edges = stats.edges ?? embedding.edges ?? 0;
+  const totalEmbedded = embedding.total_nodes ?? embedding.nodes ?? 0;
+  const embedded = embedding.embedded_nodes ?? 0;
+  const coverage =
+    embedding.coverage !== undefined
+      ? Math.round(embedding.coverage * 100)
+      : totalEmbedded > 0
+        ? Math.round((embedded / totalEmbedded) * 100)
+        : 0;
+  const pendingCount = stats.pendingProposals ?? proposals.filter((item) => item.status === "pending" || !item.status).length;
+
+  const visible = useMemo(() => {
+    return proposals.filter((proposal) => {
+      if (hidden.includes(proposal.id)) {
+        return false;
+      }
+      if (activeStatus === "all" || !proposal.status) {
+        return true;
+      }
+      return proposal.status === activeStatus;
+    });
+  }, [activeStatus, hidden, proposals]);
+
+  const switchFilter = (status: string) => {
+    if (proposalStatus === undefined) {
+      setInternalStatus(status);
+    }
+    onProposalStatusChange?.(status);
+  };
 
   const decide = (id: string, approve: boolean) => {
-    setPending((current) => current.filter((proposal) => proposal.id !== id));
-    if (selectedId === id) {
-      setSelectedId(null);
-      setTweaking(false);
-    }
+    setHidden((current) => [...current, id]);
     if (approve) {
       onApprove?.(id);
     } else {
@@ -100,32 +160,14 @@ export function MindGraphPane({
     }
   };
 
-  const selectProposal = (proposal: MindProposal) => {
-    setSelectedId(proposal.id);
-    setLeftView("target");
-    setTweaking(false);
-    setDraft(proposal.afterText ?? "");
-  };
-
-  const approveSelected = (editedText?: string) => {
-    if (!selected) {
-      return;
-    }
-    const id = selected.id;
-    setPending((current) => current.filter((proposal) => proposal.id !== id));
-    setSelectedId(null);
-    setTweaking(false);
-    onApprove?.(id, editedText);
-  };
-
   const reindex = async () => {
     setReindexing(true);
-    setStatus("");
+    setStatusNote("");
     try {
       await onReindex?.();
-      setStatus("嵌入已重建");
+      setStatusNote("向量索引已重建");
     } catch {
-      setStatus("重建失败");
+      setStatusNote("重建失败");
     } finally {
       setReindexing(false);
     }
@@ -133,203 +175,159 @@ export function MindGraphPane({
 
   return (
     <section className="lunac-settings-pane" aria-label="认知与演进">
-      <header className="lunac-settings-pane__head">
-        <h2>认知与演进</h2>
-      </header>
-      <div className="lunac-settings-pane__body">
-        <section className="lunac-settings-section">
-          <h3>认知图谱</h3>
-          <div className="lunac-mind-stats">
-            <div>
-              <strong>{embedding.nodes}</strong>
-              <span>节点</span>
-            </div>
-            <div>
-              <strong>{embedding.edges}</strong>
-              <span>边</span>
-            </div>
-            <div>
-              <strong>{Math.round(embedding.coverage * 100)}%</strong>
-              <span>向量覆盖率</span>
-            </div>
-          </div>
-          <button
-            type="button"
-            className="lunac-settings-button"
-            disabled={reindexing}
-            onClick={() => void reindex()}
-          >
-            {reindexing ? "重建中…" : "重建嵌入"}
-          </button>
-          {status ? (
-            <span className="lunac-mind-status" role="status">
-              {status}
-            </span>
-          ) : null}
-        </section>
-
-        <section className="lunac-settings-section">
-          <h3>人类主权提案</h3>
-          {pending.length === 0 ? (
-            <div className="lunac-settings-empty">暂无待审批提案</div>
-          ) : (
-            <ul className="lunac-settings-list lunac-mind-proposals">
-              {pending.map((proposal) => {
-                const stats = diffStats(proposal);
-                return (
-                  <li
-                    key={proposal.id}
-                    className="lunac-mind-proposal"
-                    data-severity={proposal.severity ?? "info"}
-                    data-selected={selectedId === proposal.id ? "true" : "false"}
-                  >
-                    <button
-                      type="button"
-                      className="lunac-mind-proposal__main"
-                      aria-label={`审阅提案 ${proposal.title}`}
-                      onClick={() => selectProposal(proposal)}
-                    >
-                      <span className="lunac-settings-row__title">{proposal.title}</span>
-                      <span className="lunac-mind-proposal__meta">
-                        <span
-                          className="lunac-mind-proposal__path"
-                          title={proposal.targetPath ?? ""}
-                        >
-                          {proposal.targetPath || "mind://pending"}
-                        </span>
-                        <span className="lunac-mind-proposal__diff">
-                          +{stats.added}/-{stats.removed}
-                        </span>
-                        <span className="lunac-mind-proposal__novelty">
-                          {noveltyPercent(proposal)}% 新颖
-                        </span>
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      className="lunac-settings-button"
-                      onClick={() => decide(proposal.id, true)}
-                    >
-                      批准
-                    </button>
-                    <button
-                      type="button"
-                      className="lunac-settings-button lunac-settings-button--danger"
-                      onClick={() => decide(proposal.id, false)}
-                    >
-                      拒绝
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </section>
-
-        {selected && isStructured(selected) ? (
-          <section
-            className="lunac-mind-review"
-            aria-label="提案差异审阅"
-            data-testid="mind-review-panel"
-          >
-            <header className="lunac-mind-review__head">
-              <h3>{selected.title}</h3>
-              <div className="lunac-mind-review__switch" role="group" aria-label="左侧内容">
-                <button
-                  type="button"
-                  aria-pressed={leftView === "target"}
-                  data-active={leftView === "target" ? "true" : "false"}
-                  onClick={() => setLeftView("target")}
-                >
-                  目标规则
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={leftView === "source"}
-                  data-active={leftView === "source" ? "true" : "false"}
-                  onClick={() => setLeftView("source")}
-                >
-                  来源摘录
-                </button>
-              </div>
-            </header>
-            <div className="lunac-mind-review__panes">
-              <aside className="lunac-mind-review__left" aria-label="左侧对照">
-                <pre>
-                  {leftView === "target"
-                    ? selected.beforeText || "（无既有目标规则）"
-                    : selected.sourceExcerpt || "（无来源摘录）"}
-                </pre>
-              </aside>
-              <div className="lunac-mind-review__right" aria-label="差异建议">
-                <MonacoDiffView
-                  path={selected.targetPath || selected.id}
-                  original={selected.beforeText ?? ""}
-                  modified={tweaking ? draft : selected.afterText ?? ""}
-                  inline
-                  monacoLoader={monacoLoader}
-                />
-              </div>
-            </div>
-            {selected.rationale ? (
-              <p className="lunac-mind-review__rationale">{selected.rationale}</p>
-            ) : null}
-            {tweaking ? (
-              <textarea
-                className="lunac-mind-review__editor"
-                aria-label="微调建议"
-                value={draft}
-                onChange={(event) => setDraft(event.target.value)}
-              />
-            ) : null}
-            <div className="lunac-mind-review__actions">
-              <button
-                type="button"
-                className="lunac-settings-button"
-                onClick={() => approveSelected(tweaking ? draft : undefined)}
-              >
-                {tweaking ? "确认微调" : "采纳写入"}
-              </button>
-              <button
-                type="button"
-                className="lunac-settings-button"
-                onClick={() => {
-                  setDraft(selected.afterText ?? "");
-                  setTweaking(true);
-                }}
-              >
-                微调采纳
-              </button>
-              <button
-                type="button"
-                className="lunac-settings-button lunac-settings-button--danger"
-                onClick={() => decide(selected.id, false)}
-              >
-                驳回
-              </button>
-            </div>
-          </section>
-        ) : null}
-
-        <section className="lunac-settings-section">
-          <h3>自举演进</h3>
-          <label className="lunac-settings-check">
-            <input
-              type="checkbox"
-              aria-label="自举演进"
-              checked={bootstrap}
-              onChange={(event) => {
-                setBootstrap(event.target.checked);
-                onToggleSelfBootstrap?.(event.target.checked);
-              }}
-            />
-            <span>允许 AI 自举演进（默认关闭）</span>
-          </label>
-          <p className="lunac-settings-hint">
-            关闭时，AI 只能通过人类主权提案改变自身认知结构。
-          </p>
-        </section>
+      <div className="lunac-settings-section-bar">
+        <span>认知图谱与混合检索状态</span>
       </div>
+      <div className="lunac-mind-tiles">
+        <div className="lunac-mind-tile">
+          <strong>{nodes}</strong>
+          <span>认知节点</span>
+        </div>
+        <div className="lunac-mind-tile">
+          <strong>{edges}</strong>
+          <span>关联边</span>
+        </div>
+        <div className="lunac-mind-tile">
+          <strong>{coverage}%</strong>
+          <span>向量覆盖率</span>
+        </div>
+        <div className="lunac-mind-tile">
+          <strong>{pendingCount}</strong>
+          <span>待审提案</span>
+        </div>
+      </div>
+      <div className="lunac-mind-backend">
+        模型 {embedding.model || "—"}　后端 {embedding.backend || "—"}　维度 {embedding.dim ?? "—"}
+      </div>
+      <div className="lunac-settings-toolbar">
+        <button type="button" className="lunac-settings-button" disabled={reindexing} onClick={() => void reindex()}>
+          {reindexing ? "重建中…" : "重建向量索引"}
+        </button>
+        <button type="button" className="lunac-settings-button" onClick={onRefresh}>
+          刷新
+        </button>
+        {statusNote ? (
+          <span className="lunac-mind-status" role="status">
+            {statusNote}
+          </span>
+        ) : null}
+      </div>
+      <p className="lunac-settings-hint">全部节点都带当前模型的向量，混合检索完整生效。</p>
+
+      <div className="lunac-settings-section-bar">
+        <span>人类主权提案审批</span>
+        <span className="lunac-settings-section-bar__count">{pendingCount} 待审</span>
+      </div>
+      <div className="lunac-mind-filters" role="group" aria-label="提案筛选">
+        {FILTERS.map((filter) => (
+          <button
+            key={filter.id}
+            type="button"
+            className="lunac-mind-filter"
+            data-active={activeStatus === filter.id ? "true" : "false"}
+            aria-pressed={activeStatus === filter.id}
+            onClick={() => switchFilter(filter.id)}
+          >
+            {filter.label}
+          </button>
+        ))}
+      </div>
+
+      {visible.length === 0 ? (
+        <div className="lunac-settings-empty">暂无提案</div>
+      ) : (
+        <ul className="lunac-mind-proposal-list" aria-label="提案列表">
+          {visible.map((proposal) => {
+            const structured = isStructured(proposal);
+            const statsRow = diffStats(proposal);
+            return (
+              <li key={proposal.id} className="lunac-mind-proposal-card">
+                <div className="lunac-mind-proposal-card__title">{proposal.title}</div>
+                <div className="lunac-mind-proposal-card__meta">
+                  <span>类型 {proposal.kind || "semantic"}</span>
+                  <span>作用域 {proposal.scope || "global"}</span>
+                  <span>惊讶度 {Math.round(Math.max(0, Math.min(1, proposal.surprise ?? proposal.novelty ?? 0)) * 100) / 100}</span>
+                  {structured ? <span>+{statsRow.added}/-{statsRow.removed}</span> : null}
+                </div>
+                {proposal.body || proposal.summary ? (
+                  <p className="lunac-mind-proposal-card__body">{proposal.body || proposal.summary}</p>
+                ) : null}
+                {structured ? (
+                  <details className="lunac-mind-proposal-card__diff">
+                    <summary>查看差异（{proposal.targetPath || "mind://proposal"}）</summary>
+                    <pre>
+                      {proposal.beforeText ? `- ${proposal.beforeText}\n` : ""}
+                      {proposal.afterText ? `+ ${proposal.afterText}` : ""}
+                    </pre>
+                    {proposal.rationale ? <p>{proposal.rationale}</p> : null}
+                  </details>
+                ) : proposal.rationale ? (
+                  <p className="lunac-mind-proposal-card__body">{proposal.rationale}</p>
+                ) : null}
+                <div className="lunac-mind-proposal-card__actions">
+                  <button type="button" className="lunac-settings-button" onClick={() => decide(proposal.id, true)}>
+                    批准
+                  </button>
+                  <button
+                    type="button"
+                    className="lunac-settings-button lunac-settings-button--danger"
+                    onClick={() => decide(proposal.id, false)}
+                  >
+                    拒绝
+                  </button>
+                  <span className="lunac-mind-proposal-card__novelty">{noveltyPercent(proposal)}% 新颖</span>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      <p className="lunac-settings-hint">批准会把提案原子晋升为活跃认知节点；拒绝只改状态，不留残余边。</p>
+
+      <div className="lunac-settings-section-bar">
+        <span>自举演进模式（实验性，默认关闭）</span>
+      </div>
+      <label className="lunac-settings-open-row">
+        <span className="lunac-settings-row__label">
+          自举演进模式
+          <span className="lunac-settings-open-row__desc">
+            默认关闭；开启后才会接入自诊断与迭代钩子，任何变更仍走人类审批。
+          </span>
+        </span>
+        <span className="lunac-switch" data-checked={bootstrap ? "true" : "false"}>
+          <input
+            type="checkbox"
+            aria-label="自举演进"
+            checked={bootstrap}
+            onChange={(event) => {
+              setBootstrap(event.target.checked);
+              onToggleSelfBootstrap?.(event.target.checked);
+            }}
+          />
+          <span className="lunac-switch__thumb" />
+        </span>
+      </label>
+      <label className="lunac-settings-open-row">
+        <span className="lunac-settings-row__label">
+          自动弹出通知浮窗
+          <span className="lunac-settings-open-row__desc">
+            关闭后不再弹出顶部 3 秒浮窗，后台仍静默记录。
+          </span>
+        </span>
+        <span className="lunac-switch" data-checked={autoPopup ? "true" : "false"}>
+          <input
+            type="checkbox"
+            aria-label="自动弹出通知浮窗"
+            checked={autoPopup}
+            onChange={(event) => {
+              setAutoPopup(event.target.checked);
+              onToggleAutoPopup?.(event.target.checked);
+            }}
+          />
+          <span className="lunac-switch__thumb" />
+        </span>
+      </label>
+      <p className="lunac-settings-hint">关闭时，AI 只能通过人类主权提案改变自身认知结构。</p>
     </section>
   );
 }

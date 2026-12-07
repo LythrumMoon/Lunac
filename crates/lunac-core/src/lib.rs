@@ -51,6 +51,8 @@ pub mod mcp_config;
 mod media_lib;
 pub mod memo;
 mod memory;
+// 模型连通性探测：AI 设置弹窗的「连通测试」按钮，只做 8 秒轻量探测。
+pub mod model_probe;
 // 安装目录布局（CMD-047A）：六个顶层桶的唯一真相源 + 一次性无损迁移。
 mod migration;
 mod mouse_hook;

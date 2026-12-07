@@ -1,6 +1,8 @@
 /**
- * Personas pane (EM-16): AI / 桌宠 / 通用 scope badges, live 8000-char counter
- * and a guard that keeps the final preset from being deleted.
+ * Personas pane (Batch 3B).
+ *
+ * Thin-bordered v2 rows with scope / current badges, a standalone add/edit
+ * dialog, and row-click activation persisted to config/personas.json.
  */
 
 import { useEffect, useState } from "react";
@@ -12,6 +14,8 @@ export interface PersonaEntry {
   name: string;
   scope: PersonaScope;
   prompt: string;
+  role?: string;
+  builtin?: boolean;
 }
 
 export interface PersonasPaneProps {
@@ -19,10 +23,10 @@ export interface PersonasPaneProps {
   activeAiId?: string;
   activePetId?: string;
   maxChars?: number;
-  onSave?: (persona: PersonaEntry) => void;
-  onDelete?: (id: string) => void;
-  onActivateAi?: (id: string) => void;
-  onActivatePet?: (id: string) => void;
+  onSave?: (persona: PersonaEntry) => void | Promise<void>;
+  onDelete?: (id: string) => void | Promise<void>;
+  onActivateAi?: (id: string) => void | Promise<void>;
+  onActivatePet?: (id: string) => void | Promise<void>;
 }
 
 const SCOPE_LABEL: Record<PersonaScope, string> = {
@@ -44,49 +48,63 @@ export function PersonasPane({
   onActivatePet,
 }: PersonasPaneProps) {
   const [list, setList] = useState(personas);
-  const [selectedId, setSelectedId] = useState(personas[0]?.id ?? "");
-  const [draft, setDraft] = useState<PersonaEntry | null>(personas[0] ?? null);
+  const [editing, setEditing] = useState<PersonaEntry | null>(null);
+  const [draft, setDraft] = useState<PersonaEntry | null>(null);
 
-  useEffect(() => {
-    setList(personas);
-    setSelectedId((current) => (personas.some((item) => item.id === current) ? current : personas[0]?.id ?? ""));
-  }, [personas]);
+  useEffect(() => setList(personas), [personas]);
 
-  useEffect(() => {
-    setDraft(list.find((persona) => persona.id === selectedId) ?? null);
-  }, [list, selectedId]);
-
-  const addPersona = () => {
+  const beginAdd = () => {
     const persona: PersonaEntry = {
-      id: `persona-${Date.now()}`,
+      id: `persona-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       name: "新人格",
       scope: "ai",
       prompt: "",
     };
-    const next = [...list, persona];
-    setList(next);
-    setSelectedId(persona.id);
+    setEditing(null);
     setDraft(persona);
   };
 
-  const save = () => {
+  const beginEdit = (persona: PersonaEntry) => {
+    setEditing(persona);
+    setDraft({ ...persona });
+  };
+
+  const close = () => {
+    setEditing(null);
+    setDraft(null);
+  };
+
+  const save = async () => {
     if (!draft) {
       return;
     }
-    const next = list.map((persona) => (persona.id === draft.id ? draft : persona));
-    setList(next);
-    onSave?.(draft);
+    const persona: PersonaEntry = {
+      ...draft,
+      name: draft.name.trim() || "未命名人格",
+    };
+    setList((current) => {
+      const exists = current.some((entry) => entry.id === persona.id);
+      return exists
+        ? current.map((entry) => (entry.id === persona.id ? persona : entry))
+        : [...current, persona];
+    });
+    close();
+    await onSave?.(persona);
   };
 
-  const remove = (id: string) => {
+  const remove = async (persona: PersonaEntry) => {
     if (list.length <= 1) {
       return;
     }
-    const next = list.filter((persona) => persona.id !== id);
-    setList(next);
-    onDelete?.(id);
-    if (selectedId === id) {
-      setSelectedId(next[0]?.id ?? "");
+    setList((current) => current.filter((entry) => entry.id !== persona.id));
+    await onDelete?.(persona.id);
+  };
+
+  const activate = async (persona: PersonaEntry) => {
+    if (persona.scope === "pet") {
+      await onActivatePet?.(persona.id);
+    } else {
+      await onActivateAi?.(persona.id);
     }
   };
 
@@ -94,58 +112,102 @@ export function PersonasPane({
 
   return (
     <section className="lunac-settings-pane" aria-label="人格">
-      <header className="lunac-settings-pane__head">
-        <h2>人格</h2>
-        <span className="lunac-settings-pane__spacer" />
-        <button type="button" className="lunac-settings-button" onClick={addPersona}>
-          + 新增人格
-        </button>
-      </header>
-      <div className="lunac-settings-pane__body lunac-personas">
-        <ul className="lunac-personas__list">
-          {list.map((persona) => (
+      <div className="lunac-settings-section-bar">
+        <span>人格</span>
+        <span className="lunac-settings-section-bar__count">共 {list.length} 个人格</span>
+        <span className="lunac-settings-section-bar__actions">
+          <button type="button" className="lunac-settings-button" onClick={beginAdd}>
+            + 新增人格
+          </button>
+        </span>
+      </div>
+
+      <ul className="lunac-persona-list" aria-label="人格列表">
+        {list.map((persona) => {
+          const isAi = activeAiId === persona.id;
+          const isPet = activePetId === persona.id;
+          return (
             <li
               key={persona.id}
-              className="lunac-personas__item"
-              data-active={persona.id === selectedId ? "true" : "false"}
+              className="lunac-persona-row"
+              data-active={isAi || isPet ? "true" : "false"}
             >
               <button
                 type="button"
-                className="lunac-personas__select"
-                onClick={() => setSelectedId(persona.id)}
+                className="lunac-persona-row__main"
+                aria-label={`切换人格 ${persona.name}`}
+                onClick={() => void activate(persona)}
               >
-                <span className="lunac-personas__name">
-                  {persona.name}
-                  <span className="lunac-settings-badge" data-scope={persona.scope}>
-                    {SCOPE_LABEL[persona.scope]}
+                <svg className="lunac-persona-row__icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="8" r="4" />
+                  <path d="M5 20a7 7 0 0 1 14 0" />
+                </svg>
+                <span className="lunac-persona-row__text">
+                  <span className="lunac-persona-row__title">
+                    {persona.name}
+                    <span className="lunac-settings-badge" data-scope={persona.scope}>
+                      {SCOPE_LABEL[persona.scope]}
+                    </span>
+                    {isAi ? <span className="lunac-settings-badge">AI 当前</span> : null}
+                    {isPet ? <span className="lunac-settings-badge">桌宠当前</span> : null}
                   </span>
-                  {activeAiId === persona.id ? <span className="lunac-settings-badge">AI 当前</span> : null}
-                  {activePetId === persona.id ? (
-                    <span className="lunac-settings-badge">桌宠当前</span>
-                  ) : null}
-                </span>
-                <span className="lunac-personas__excerpt">
-                  {persona.prompt.trim().slice(0, 60) || "（空人格）"}
+                  <span className="lunac-persona-row__desc">
+                    {persona.prompt.trim().slice(0, 80) || "（空人格）"}
+                  </span>
                 </span>
               </button>
               <button
                 type="button"
-                className="lunac-settings-button lunac-settings-button--danger"
+                className="lunac-icon-button"
+                aria-label={`编辑人格 ${persona.name}`}
+                title="编辑人格"
+                onClick={() => beginEdit(persona)}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M4 20l4.5-1l9-9l-3.5-3.5l-9 9z" />
+                  <path d="M14 6.5l3.5 3.5" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                className="lunac-icon-button lunac-icon-button--danger"
                 aria-label={`删除人格 ${persona.name}`}
                 title={list.length <= 1 ? "至少保留一个人格" : "删除人格"}
                 disabled={list.length <= 1}
-                onClick={() => remove(persona.id)}
+                onClick={() => void remove(persona)}
               >
-                删除
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M4 7h16" />
+                  <path d="M9 7V4h6v3" />
+                  <path d="M6 7l1 13h10l1-13" />
+                </svg>
               </button>
             </li>
-          ))}
-        </ul>
+          );
+        })}
+      </ul>
 
-        {draft ? (
-          <div className="lunac-personas__editor">
+      <p className="lunac-settings-note">
+        保存到 config/personas.json ; 点一行切换人格，改动在下次启动 AI 时生效。
+      </p>
+
+      {draft ? (
+        <div className="lunac-v2-modal-backdrop lunac-settings-modal" onClick={close}>
+          <div
+            className="lunac-v2-modal lunac-settings-modal__card"
+            role="dialog"
+            aria-modal="true"
+            aria-label={editing ? "编辑人格" : "新增人格"}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="lunac-model-modal__head">
+              <span className="lunac-v2-modal__title">{editing ? "编辑人格" : "新增人格"}</span>
+              <button type="button" className="lunac-v2-modal__close" aria-label="关闭人格弹窗" onClick={close}>
+                取消
+              </button>
+            </div>
             <div className="lunac-settings-inline">
-              <label>
+              <label className="lunac-settings-grow">
                 <span>名称</span>
                 <input
                   aria-label="人格名称"
@@ -179,22 +241,17 @@ export function PersonasPane({
             <div className="lunac-personas__counter" data-over={promptLength >= maxChars ? "true" : "false"}>
               {promptLength} / {maxChars}
             </div>
-            <div className="lunac-settings-inline">
-              <button type="button" className="lunac-settings-button" onClick={save}>
+            <div className="lunac-v2-modal__foot">
+              <button type="button" className="lunac-v2-modal__close" onClick={close}>
+                取消
+              </button>
+              <button type="button" className="lunac-settings-button lunac-settings-button--primary" onClick={() => void save()}>
                 保存
-              </button>
-              <button type="button" className="lunac-settings-button" onClick={() => onActivateAi?.(draft.id)}>
-                设为 AI
-              </button>
-              <button type="button" className="lunac-settings-button" onClick={() => onActivatePet?.(draft.id)}>
-                设为桌宠
               </button>
             </div>
           </div>
-        ) : (
-          <div className="lunac-settings-empty">暂无选中的沙盒</div>
-        )}
-      </div>
+        </div>
+      ) : null}
     </section>
   );
 }

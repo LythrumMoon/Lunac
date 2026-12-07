@@ -27,8 +27,6 @@ import {
 } from "./chat/ChatStream";
 import {
   type InputAttachment,
-  type ModelOption,
-  type PersonaOption,
   type RunMode,
   type ThinkingEffort,
   type TokenUsage,
@@ -57,7 +55,9 @@ import type { ComputerUseDataSource, ComputerUseSession } from "./preview/Comput
 import { PreviewPanel } from "./preview/PreviewPanel";
 import { TerminalView } from "./preview/TerminalView";
 import type { WorkspaceProject } from "./preview/WorkspaceTree";
-import { AiSettingsWindow } from "./settings/AiSettingsWindow";
+import { AiSettingsHost } from "./settings/AiSettingsHost";
+import { normalizeModelsSnapshot, type ModelProfile } from "./settings/modelPresets";
+import type { PersonaEntry } from "./settings/PersonasPane";
 import { SettingsWindow } from "./settings/SettingsWindow";
 import { pluginIdOf, routeWindow } from "./windowRoutes";
 
@@ -436,6 +436,44 @@ function LauncherHost() {
   );
 }
 
+function parsePersonas(raw: unknown): {
+  personas: PersonaEntry[];
+  activeAiId: string;
+  activePetId: string;
+} {
+  const record =
+    raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {};
+  const source = Array.isArray(record.personas) ? record.personas : [];
+  const personas: PersonaEntry[] = [];
+  for (const item of source) {
+    if (!item || typeof item !== "object") {
+      continue;
+    }
+    const entry = item as Record<string, unknown>;
+    const id = typeof entry.id === "string" ? entry.id : "";
+    if (!id || personas.some((persona) => persona.id === id)) {
+      continue;
+    }
+    const scope =
+      entry.scope === "pet" || entry.scope === "both" ? entry.scope : "ai";
+    personas.push({
+      id,
+      name: typeof entry.name === "string" && entry.name ? entry.name : id,
+      scope,
+      prompt: typeof entry.prompt === "string" ? entry.prompt : "",
+      role: typeof entry.role === "string" ? entry.role : "",
+      builtin: Boolean(entry.builtin),
+    });
+  }
+  return {
+    personas,
+    activeAiId: typeof record.activeAiId === "string" ? record.activeAiId : "",
+    activePetId: typeof record.activePetId === "string" ? record.activePetId : "",
+  };
+}
+
 function ChatHost() {
   const { handshake, client } = useDaemonConnection();
   const [sessions, setSessions] = useState<ChatSessionMeta[]>([]);
@@ -463,9 +501,10 @@ function ChatHost() {
   const [pinned, setPinned] = useState(false);
   const [tokenUsage, setTokenUsage] = useState<TokenUsage>(IDLE_TOKEN_USAGE);
   const [attachments, setAttachments] = useState<InputAttachment[]>([]);
-  const [personas, setPersonas] = useState<PersonaOption[]>([]);
-  const [models, setModels] = useState<ModelOption[]>([]);
+  const [personas, setPersonas] = useState<PersonaEntry[]>([]);
+  const [models, setModels] = useState<ModelProfile[]>([]);
   const [activePersonaId, setActivePersonaId] = useState("");
+  const [activePetId, setActivePetId] = useState("");
   const [activeModelId, setActiveModelId] = useState("");
   const [thinkingEffort, setThinkingEffort] = useState<ThinkingEffort>("medium");
   const [runMode, setRunMode] = useState<RunMode>("allowlist");
@@ -605,31 +644,146 @@ function ChatHost() {
     [client, pushAdvisory, pushClassifiedError],
   );
 
+  const reloadModels = useCallback(async () => {
+    if (!client) {
+      return;
+    }
+    const response = await client.getJson<{ models?: unknown; config?: unknown }>("/api/ai/models");
+    const snapshot = normalizeModelsSnapshot(response.models ?? response.config);
+    setModels(snapshot.savedModels);
+    setActiveModelId(snapshot.activeModelId);
+  }, [client]);
+
+  const persistModels = useCallback(
+    async (next: ModelProfile[], activeId: string) => {
+      // Optimistic: the list and composer update before the round-trip so the
+      // save never looks like a no-op.
+      setModels(next);
+      setActiveModelId(activeId);
+      if (!client) {
+        return;
+      }
+      try {
+        const response = await client.postJson<{ models?: unknown }>("/api/ai/models", {
+          savedModels: next,
+          activeModelId: activeId,
+        });
+        const snapshot = normalizeModelsSnapshot(
+          response.models ?? { savedModels: next, activeModelId: activeId },
+        );
+        setModels(snapshot.savedModels);
+        setActiveModelId(snapshot.activeModelId);
+        pushAdvisory({
+          id: "settings:model",
+          categoryKey: "settings:model",
+          severity: "info",
+          title: "模型已保存",
+          detail: "模型列表与输入框已同步，下一回合生效。",
+        });
+      } catch (error) {
+        pushClassifiedError("模型未保存", error);
+        await reloadModels().catch(() => undefined);
+      }
+    },
+    [client, pushAdvisory, pushClassifiedError, reloadModels],
+  );
+
+  const reloadPersonas = useCallback(async () => {
+    if (!client) {
+      return;
+    }
+    const response = await client.aiPersonas();
+    const snapshot = parsePersonas(response.personas);
+    setPersonas(snapshot.personas);
+    setActivePersonaId(snapshot.activeAiId);
+    setActivePetId(snapshot.activePetId);
+  }, [client]);
+
+  const persistPersonas = useCallback(
+    async (next: PersonaEntry[], activeAiId: string) => {
+      setPersonas(next);
+      if (activeAiId) {
+        setActivePersonaId(activeAiId);
+      }
+      if (!client) {
+        return;
+      }
+      try {
+        const response = await client.postJson<{ personas?: unknown }>("/api/ai/personas", {
+          personas: next.map((persona) => ({
+            id: persona.id,
+            name: persona.name,
+            scope: persona.scope,
+            role: persona.role ?? "",
+            prompt: persona.prompt,
+          })),
+          ...(activeAiId ? { activeAiId } : {}),
+        });
+        const snapshot = parsePersonas(response.personas);
+        setPersonas(snapshot.personas);
+        setActivePersonaId(snapshot.activeAiId);
+        setActivePetId(snapshot.activePetId);
+        pushAdvisory({
+          id: "settings:persona",
+          categoryKey: "settings:persona",
+          severity: "info",
+          title: "人格已保存",
+          detail: "下一次启动 agent 时会加载新人格。",
+        });
+      } catch (error) {
+        pushClassifiedError("人格未保存", error);
+        await reloadPersonas().catch(() => undefined);
+      }
+    },
+    [client, pushAdvisory, pushClassifiedError, reloadPersonas],
+  );
+
+  const activatePersona = useCallback(
+    async (scope: "ai" | "pet", id: string) => {
+      if (scope === "ai") {
+        setActivePersonaId(id);
+      } else {
+        setActivePetId(id);
+      }
+      if (!client) {
+        return;
+      }
+      try {
+        const response = await client.postJson<{ personas?: unknown }>(
+          "/api/ai/personas/activate",
+          { scope, id },
+        );
+        const snapshot = parsePersonas(response.personas);
+        setPersonas(snapshot.personas);
+        setActivePersonaId(snapshot.activeAiId);
+        setActivePetId(snapshot.activePetId);
+        pushAdvisory({
+          id: "settings:persona",
+          categoryKey: "settings:persona",
+          severity: "info",
+          title: "人格已切换",
+          detail: "下一次启动 agent 时会加载新人格。",
+        });
+      } catch (error) {
+        pushClassifiedError("人格未保存", error);
+        await reloadPersonas().catch(() => undefined);
+      }
+    },
+    [client, pushAdvisory, pushClassifiedError, reloadPersonas],
+  );
+
   const handlePersona = useCallback(
     (id: string) => {
-      setActivePersonaId(id);
-      client
-        ?.postJson("/api/ai/personas/activate", { scope: "ai", id })
-        .then(() =>
-          pushAdvisory({
-            id: "settings:persona",
-            categoryKey: "settings:persona",
-            severity: "info",
-            title: "人格已切换",
-            detail: "下一次启动 agent 时会加载新人格。",
-          }),
-        )
-        .catch((error) => pushClassifiedError("人格未保存", error));
+      void activatePersona("ai", id);
     },
-    [client, pushAdvisory, pushClassifiedError],
+    [activatePersona],
   );
 
   const handleModel = useCallback(
     (id: string) => {
-      setActiveModelId(id);
-      saveModelSetting({ activeModelId: id }, "模型");
+      void persistModels(models, id);
     },
-    [saveModelSetting],
+    [persistModels, models],
   );
 
   const handleEffort = useCallback(
@@ -719,44 +873,16 @@ function ChatHost() {
           return;
         }
         setWorkspacePath(typeof workspace.path === "string" ? workspace.path : "");
-        const modelsRaw = (snapshot.models ?? {}) as Record<string, unknown>;
-        const savedModels = Array.isArray(modelsRaw.savedModels)
-          ? (modelsRaw.savedModels as Array<Record<string, unknown>>)
-          : [];
-        const modelOptions = savedModels
-          .filter((entry) => typeof entry.id === "string")
-          .map((entry) => ({
-            id: String(entry.id),
-            name: String(entry.name || entry.model || entry.id),
-          }));
-        setModels(modelOptions);
-        setActiveModelId(
-          typeof modelsRaw.activeModelId === "string"
-            ? modelsRaw.activeModelId
-            : modelOptions[0]?.id ?? "",
-        );
-        const personasRaw = (snapshot.personas ?? {}) as Record<string, unknown>;
-        const personaList = Array.isArray(personasRaw.personas)
-          ? (personasRaw.personas as Array<Record<string, unknown>>)
-          : [];
-        setPersonas(
-          personaList
-            .filter(
-              (entry) =>
-                typeof entry.id === "string" &&
-                (entry.scope === "ai" || entry.scope === "both" || entry.scope === undefined),
-            )
-            .map((entry) => ({ id: String(entry.id), name: String(entry.name || entry.id) })),
-        );
-        setActivePersonaId(
-          typeof personasRaw.activeAiId === "string" ? personasRaw.activeAiId : "",
-        );
+        const modelSnapshot = normalizeModelsSnapshot(snapshot.models);
+        setModels(modelSnapshot.savedModels);
+        setActiveModelId(modelSnapshot.activeModelId);
+        const personaSnapshot = parsePersonas(snapshot.personas);
+        setPersonas(personaSnapshot.personas);
+        setActivePersonaId(personaSnapshot.activeAiId);
+        setActivePetId(personaSnapshot.activePetId);
         const chat = (snapshot.chat ?? {}) as Record<string, unknown>;
         setRunMode(chat.runMode === "manual" || chat.runMode === "auto" ? chat.runMode : "allowlist");
-        const effort =
-          typeof modelsRaw.thinkingEffort === "string"
-            ? modelsRaw.thinkingEffort.toLowerCase()
-            : "";
+        const effort = modelSnapshot.thinkingEffort.toLowerCase();
         setThinkingEffort(
           effort === "off" || effort === "low" || effort === "high" ? effort : "medium",
         );
@@ -1114,41 +1240,24 @@ function ChatHost() {
             />
           ) : null
         }
+        settingsView={
+          aiSettingsOpen ? (
+            <AiSettingsHost
+              client={client}
+              onClose={() => setAiSettingsOpen(false)}
+              models={models}
+              activeModelId={activeModelId}
+              onPersistModels={persistModels}
+              personas={personas}
+              activePersonaId={activePersonaId}
+              activePetId={activePetId}
+              onPersistPersonas={persistPersonas}
+              onActivatePersona={activatePersona}
+            />
+          ) : null
+        }
         onClose={() => window.lunac?.closeWindow("chat").catch(() => {})}
       />
-
-      {aiSettingsOpen ? (
-        <div
-          className="lunac-ai-settings-overlay"
-          role="dialog"
-          aria-modal="true"
-          aria-label="AI 设置"
-        >
-          <AiSettingsWindow
-            onClose={() => setAiSettingsOpen(false)}
-            modelsPane={{
-              models: models.map((item) => ({
-                id: item.id,
-                name: item.name,
-                provider: "Lunac",
-                model: item.name,
-              })),
-              activeModelId,
-              onSetActive: handleModel,
-            }}
-            personasPane={{
-              personas: personas.map((item) => ({
-                id: item.id,
-                name: item.name,
-                scope: "ai" as const,
-                prompt: "",
-              })),
-              activeAiId: activePersonaId,
-              onActivateAi: handlePersona,
-            }}
-          />
-        </div>
-      ) : null}
 
       <FilePickerModal
         open={projectPickerOpen}

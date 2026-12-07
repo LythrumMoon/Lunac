@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AppearancePane } from "../src/renderer/windows/settings/AppearancePane";
@@ -50,9 +50,60 @@ describe("AppearancePane", () => {
 });
 
 describe("ModelsPane", () => {
-  it("adds, edits, activates and deletes models", () => {
+  it("opens a standalone modal, applies provider presets and renders the saved row immediately", async () => {
     const onAdd = vi.fn();
-    const onSetActive = vi.fn();
+    render(
+      <ModelsPane
+        models={[{ id: "m1", name: "Fast", provider: "openai", model: "gpt-fast" }]}
+        activeModelId="m1"
+        onAdd={onAdd}
+      />,
+    );
+    expect(screen.getByText("当前")).toBeTruthy();
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "+ 新增模型" }));
+    const dialog = screen.getByRole("dialog", { name: "新增模型" });
+    expect(dialog).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("提供商"), { target: { value: "deepseek" } });
+    expect((screen.getByLabelText("接口地址") as HTMLInputElement).value).toBe(
+      "https://api.deepseek.com/v1",
+    );
+    fireEvent.change(screen.getByLabelText("模型名称"), { target: { value: "New" } });
+    fireEvent.change(screen.getByLabelText("模型 ID"), { target: { value: "deepseek-chat" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+      await Promise.resolve();
+    });
+    expect(onAdd).toHaveBeenCalled();
+    expect(screen.getByText("New")).toBeTruthy();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("parses command imports and runs a real connectivity test", async () => {
+    const onTest = vi.fn().mockResolvedValue({ ok: true, latencyMs: 142, category: "ok" });
+    render(<ModelsPane models={[]} onTest={onTest} />);
+    fireEvent.click(screen.getByRole("button", { name: "+ 新增模型" }));
+
+    fireEvent.click(screen.getByRole("button", { name: /命令导入/ }));
+    fireEvent.change(screen.getByLabelText("命令导入内容"), {
+      target: {
+        value:
+          'curl https://api.deepseek.com/v1/chat/completions -H "Authorization: Bearer sk-test" -d \'{"model":"deepseek-chat"}\'',
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "解析导入" }));
+    expect((screen.getByLabelText("提供商") as HTMLInputElement).value).toBe("deepseek");
+    expect((screen.getByLabelText("模型 ID") as HTMLInputElement).value).toBe("deepseek-chat");
+    expect((screen.getByLabelText("API 密钥") as HTMLInputElement).value).toBe("sk-test");
+
+    fireEvent.click(screen.getByRole("button", { name: "连通测试" }));
+    expect(await screen.findByText("成功 · 142 ms")).toBeTruthy();
+    expect(onTest).toHaveBeenCalledTimes(1);
+  });
+
+  it("edits and deletes rows", async () => {
     const onUpdate = vi.fn();
     const onDelete = vi.fn();
     render(
@@ -62,25 +113,16 @@ describe("ModelsPane", () => {
           { id: "m2", name: "Pro", provider: "anthropic", model: "claude" },
         ]}
         activeModelId="m1"
-        onAdd={onAdd}
-        onSetActive={onSetActive}
         onUpdate={onUpdate}
         onDelete={onDelete}
       />,
     );
-    expect(screen.getByText("当前")).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("button", { name: "+ 新增模型" }));
-    fireEvent.change(screen.getByLabelText("模型名称"), { target: { value: "New" } });
-    fireEvent.change(screen.getByLabelText("模型 ID"), { target: { value: "new-model" } });
-    fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    expect(onAdd).toHaveBeenCalled();
-    expect(screen.getByText("New")).toBeTruthy();
-
-    const editButtons = screen.getAllByRole("button", { name: "编辑" });
-    fireEvent.click(editButtons[0]);
+    fireEvent.click(screen.getAllByRole("button", { name: "编辑" })[0]);
     fireEvent.change(screen.getByLabelText("模型名称"), { target: { value: "Fast 2" } });
-    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+      await Promise.resolve();
+    });
     expect(onUpdate).toHaveBeenCalled();
     expect(screen.getByText("Fast 2")).toBeTruthy();
 
@@ -90,65 +132,75 @@ describe("ModelsPane", () => {
 });
 
 describe("ToolsMcpPane", () => {
-  it("collapses sections and edits tools, blacklist and MCP", () => {
-    const onTools = vi.fn();
-    const onBlacklist = vi.fn();
-    const onMcp = vi.fn();
+  it("renders open rows with pill toggles and saves the blacklist when dirty", async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
     render(
       <ToolsMcpPane
-        tools={[{ id: "t1", name: "Read", enabled: true }]}
-        blacklist={["rm"]}
-        mcpServers={[{ id: "s1", name: "Files", url: "http://x", enabled: false }]}
-        onToolsChange={onTools}
-        onBlacklistChange={onBlacklist}
-        onMcpChange={onMcp}
+        tools={[
+          { id: "Read", name: "Read", enabled: true },
+          { id: "Write", name: "Write", enabled: true },
+        ]}
+        onSave={onSave}
       />,
     );
-    const toolsToggle = screen.getByRole("button", { name: /^- 工具 1$/ });
-    fireEvent.click(toolsToggle);
-    expect(toolsToggle.textContent).toContain("+");
-    expect(screen.queryByLabelText("Read")).toBeNull();
-    fireEvent.click(toolsToggle);
-    fireEvent.click(screen.getByLabelText("Read"));
-    expect(onTools).toHaveBeenCalled();
-
-    fireEvent.change(screen.getByLabelText("添加黑名单工具"), { target: { value: "curl" } });
-    fireEvent.click(screen.getByRole("button", { name: "添加" }));
-    expect(onBlacklist).toHaveBeenCalledWith(["rm", "curl"]);
-    fireEvent.click(screen.getByRole("button", { name: "移除黑名单 rm" }));
-    expect(onBlacklist).toHaveBeenLastCalledWith(["curl"]);
-
-    fireEvent.click(screen.getByLabelText("Files"));
-    expect(onMcp).toHaveBeenCalled();
+    expect(screen.getByText("内置工具与权限")).toBeTruthy();
+    expect(screen.getByText("2 个")).toBeTruthy();
+    fireEvent.click(screen.getByLabelText("Write"));
+    const save = screen.getByRole("button", { name: "保存并生效" });
+    await act(async () => {
+      fireEvent.click(save);
+      await Promise.resolve();
+    });
+    expect(onSave).toHaveBeenCalledWith([
+      { id: "Read", name: "Read", enabled: true },
+      { id: "Write", name: "Write", enabled: false },
+    ]);
   });
 });
 
 describe("SkillsPacksPane", () => {
-  it("installs/uninstalls abi:3 packs and shows mounted receipts", () => {
-    const onInstall = vi.fn();
-    const onUninstall = vi.fn();
+  it("installs a pack from a directory, reads a skill and deletes user skills", async () => {
+    const onPackInstall = vi.fn().mockResolvedValue(undefined);
+    const onSkillRead = vi.fn().mockResolvedValue("---\nname: review\n---\nbody");
+    const onSkillDelete = vi.fn().mockResolvedValue(undefined);
     render(
       <SkillsPacksPane
-        packs={[{ id: "p1", name: "Core Pack", abi: 3, installed: false, nodes: 12, edges: 7 }]}
-        skills={[{ id: "sk1", name: "Skill", installed: false }]}
-        onPackInstall={onInstall}
-        onPackUninstall={onUninstall}
+        packs={[{ id: "p1", name: "Core Pack", abi: 3, version: "1.0.0" }]}
+        skills={[
+          { key: "code-review", name: "code-review", description: "审查", builtin: true },
+        ]}
+        extensionsDir="D:/Lunac/extensions"
+        onPackInstall={onPackInstall}
+        onSkillRead={onSkillRead}
+        onSkillDelete={onSkillDelete}
       />,
     );
     expect(screen.getByText("abi: 3")).toBeTruthy();
-    fireEvent.click(screen.getAllByRole("button", { name: "安装" })[0]);
-    expect(onInstall).toHaveBeenCalledWith("p1");
-    expect(screen.getByText("已挂载 12 节点 / 7 边 · abi 3")).toBeTruthy();
+    expect(screen.getByText("D:/Lunac/extensions")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "卸载" }));
-    expect(onUninstall).toHaveBeenCalledWith("p1");
-    expect(screen.getByText("已卸载 12 节点 / 7 边 · abi 3")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("能力包目录"), { target: { value: "D:/packs/my-pack" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "安装本地能力包" }));
+      await Promise.resolve();
+    });
+    expect(onPackInstall).toHaveBeenCalledWith("D:/packs/my-pack");
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "查看" }));
+      await Promise.resolve();
+    });
+    expect(onSkillRead).toHaveBeenCalledWith("code-review");
+    expect(await screen.findByRole("dialog", { name: "技能 code-review" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "关闭技能查看" }));
+    fireEvent.click(screen.getByRole("button", { name: "删除" }));
+    expect(onSkillDelete).toHaveBeenCalledWith("code-review");
   });
 });
 
 describe("PersonasPane", () => {
-  it("shows scope badges, a live 8000 counter and the last-preset guard", () => {
-    const onSave = vi.fn();
+  it("shows scope badges, opens the persona dialog and keeps the last-preset guard", async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
     const { rerender } = render(
       <PersonasPane
         personas={[
@@ -164,9 +216,15 @@ describe("PersonasPane", () => {
     expect(screen.getAllByText("AI").length).toBeGreaterThan(0);
     expect(screen.getAllByText("桌宠").length).toBeGreaterThan(0);
     expect(screen.getAllByText("通用").length).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "+ 新增人格" }));
+    expect(screen.getByRole("dialog", { name: "新增人格" })).toBeTruthy();
     fireEvent.change(screen.getByLabelText("人格提示词"), { target: { value: "abcde" } });
     expect(screen.getByText("5 / 8000")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+      await Promise.resolve();
+    });
     expect(onSave).toHaveBeenCalled();
 
     rerender(<PersonasPane personas={[{ id: "only", name: "Only", scope: "ai", prompt: "" }]} />);
@@ -177,47 +235,99 @@ describe("PersonasPane", () => {
 });
 
 describe("UsageCostPane", () => {
-  it("renders three sections and silently updates pricing", async () => {
+  it("renders the four KPI cards, the breakdown table and pricing actions", async () => {
     const update = vi.fn().mockResolvedValue(undefined);
+    const agent = vi.fn().mockResolvedValue(undefined);
+    const openPricing = vi.fn();
     render(
       <UsageCostPane
-        stats={{ tokens: 1200, requests: 3, cost: 0.25 }}
-        breakdown={[{ model: "gpt", tokens: 1200, cost: 0.25 }]}
+        days={[
+          {
+            date: "2026-12-01",
+            requests: 3,
+            input: 100,
+            output: 200,
+            cacheRead: 300,
+            models: [
+              {
+                model: "deepseek-v4.1-flash",
+                requests: 3,
+                input: 100,
+                output: 200,
+                cacheRead: 300,
+              },
+            ],
+          },
+        ]}
+        pricing={{
+          path: "D:/Lunac/config/pricing.json",
+          text: JSON.stringify({
+            models: {
+              "deepseek-v4.1-flash": { input: 1, cache_read: 0.02, cache_write: 0, output: 4 },
+            },
+          }),
+        }}
         onUpdatePricing={update}
+        onAgentPricing={agent}
+        onOpenPricing={openPricing}
       />,
     );
-    expect(screen.getByRole("region", { name: "用量" })).toBeTruthy();
-    expect(screen.getByRole("region", { name: "成本" })).toBeTruthy();
-    expect(screen.getByRole("region", { name: "价格" })).toBeTruthy();
-    expect(screen.getAllByText("USD 0.2500").length).toBeGreaterThan(0);
+    for (const label of ["缓存命中率", "请求次数", "总输出", "估算成本"]) {
+      expect(screen.getByRole("region", { name: label })).toBeTruthy();
+    }
+    expect(screen.getByText("价格表已就绪 1 个模型")).toBeTruthy();
+    expect(screen.getAllByText("deepseek-v4.1-flash").length).toBeGreaterThan(0);
+    expect(screen.getByRole("table")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "静默更新价格" }));
-    expect(await screen.findByText("价格表已静默更新")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "今天" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "更新价格（静默）" }));
+      await Promise.resolve();
+    });
     expect(update).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "更新价格（让 agent 抓官方定价页）" }));
+    fireEvent.click(screen.getByRole("button", { name: "打开 pricing.json" }));
+    expect(openPricing).toHaveBeenCalledTimes(1);
+    expect(agent).toHaveBeenCalledTimes(1);
   });
 });
 
 describe("MindGraphPane", () => {
-  it("approves/rejects proposals, reindexes and keeps self-bootstrap OFF by default", async () => {
+  it("renders stats, filters proposals, approves/rejects and persists both toggles", async () => {
     const onApprove = vi.fn();
     const onReject = vi.fn();
     const onReindex = vi.fn().mockResolvedValue(undefined);
+    const onStatus = vi.fn();
     const onBootstrap = vi.fn();
+    const onAutoPopup = vi.fn();
     render(
       <MindGraphPane
+        stats={{ nodes: 24, edges: 11, pendingProposals: 2 }}
+        embedding={{ total_nodes: 24, embedded_nodes: 24, model: "builtin-hash", backend: "builtin-hash", dim: 256 }}
         proposals={[
-          { id: "p1", title: "Proposal one", severity: "critical" },
-          { id: "p2", title: "Proposal two", severity: "warning" },
+          {
+            id: "p1",
+            title: "Proposal one",
+            kind: "semantic",
+            scope: "global",
+            surprise: 0.85,
+            targetPath: "mind://a",
+            beforeText: "旧规则",
+            afterText: "新规则",
+          },
+          { id: "p2", title: "Proposal two" },
         ]}
-        embedding={{ nodes: 10, edges: 20, coverage: 0.5 }}
         onApprove={onApprove}
         onReject={onReject}
         onReindex={onReindex}
+        onProposalStatusChange={onStatus}
         onToggleSelfBootstrap={onBootstrap}
+        onToggleAutoPopup={onAutoPopup}
       />,
     );
-    expect(screen.getByText("10")).toBeTruthy();
-    expect(screen.getByText("50%")).toBeTruthy();
+    expect(screen.getByText("24")).toBeTruthy();
+    expect(screen.getByText("100%")).toBeTruthy();
+    expect(screen.getByText(/模型 builtin-hash/)).toBeTruthy();
     const bootstrap = screen.getByRole("checkbox", { name: "自举演进" }) as HTMLInputElement;
     expect(bootstrap.checked).toBe(false);
 
@@ -226,86 +336,20 @@ describe("MindGraphPane", () => {
     fireEvent.click(screen.getAllByRole("button", { name: "拒绝" })[0]);
     expect(onReject).toHaveBeenCalledWith("p2");
 
-    fireEvent.click(screen.getByRole("button", { name: "重建嵌入" }));
-    expect(await screen.findByText("嵌入已重建")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "已批准" }));
+    expect(onStatus).toHaveBeenCalledWith("approved");
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "重建向量索引" }));
+      await Promise.resolve();
+    });
+    expect(onReindex).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("向量索引已重建")).toBeTruthy();
+
     fireEvent.click(bootstrap);
     expect(onBootstrap).toHaveBeenCalledWith(true);
-  });
-
-  it("renders compact cards and a dual-pane diff review panel", () => {
-    const onApprove = vi.fn();
-    render(
-      <MindGraphPane
-        monacoLoader={null}
-        proposals={[
-          {
-            id: "p1",
-            title: "发布流程规则",
-            targetPath: "mind://global/procedure/skill:release",
-            beforeText: "技能流程：release",
-            afterText: "反模式：失败后原样重试。\n规则：发布前先跑完整测试。",
-            rationale: "语义新颖度 0.91",
-            sourceExcerpt: "用户：不对，重来一次",
-            novelty: 0.91,
-          },
-        ]}
-        onApprove={onApprove}
-      />,
-    );
-    expect(screen.getByText(/91% 新颖/)).toBeTruthy();
-    expect(
-      screen.getAllByText("mind://global/procedure/skill:release").length,
-    ).toBeGreaterThan(0);
-    expect(screen.getByText("+2/-1")).toBeTruthy();
-    expect(screen.getByText("语义新颖度 0.91")).toBeTruthy();
-
-    const left = screen.getByLabelText("左侧对照");
-    expect(within(left).getByText("技能流程：release")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "来源摘录" }));
-    expect(within(left).getByText("用户：不对，重来一次")).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("button", { name: "采纳写入" }));
-    expect(onApprove).toHaveBeenCalledWith("p1", undefined);
-  });
-
-  it("supports tweak-and-approve and reject from the review panel", () => {
-    const onApprove = vi.fn();
-    const onReject = vi.fn();
-    render(
-      <MindGraphPane
-        monacoLoader={null}
-        proposals={[
-          {
-            id: "p1",
-            title: "提案一",
-            targetPath: "mind://a",
-            beforeText: "旧规则",
-            afterText: "新规则",
-            rationale: "理由一",
-          },
-          {
-            id: "p2",
-            title: "提案二",
-            targetPath: "mind://b",
-            beforeText: "旧规则二",
-            afterText: "新规则二",
-            rationale: "理由二",
-          },
-        ]}
-        onApprove={onApprove}
-        onReject={onReject}
-      />,
-    );
-    fireEvent.click(screen.getByRole("button", { name: "微调采纳" }));
-    fireEvent.change(screen.getByLabelText("微调建议"), {
-      target: { value: "微调后的规则" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "确认微调" }));
-    expect(onApprove).toHaveBeenCalledWith("p1", "微调后的规则");
-
-    fireEvent.click(screen.getByRole("button", { name: "审阅提案 提案二" }));
-    fireEvent.click(screen.getByRole("button", { name: "驳回" }));
-    expect(onReject).toHaveBeenCalledWith("p2");
+    fireEvent.click(screen.getByRole("checkbox", { name: "自动弹出通知浮窗" }));
+    expect(onAutoPopup).toHaveBeenCalledWith(false);
   });
 });
 
@@ -318,9 +362,11 @@ describe("Settings windows", () => {
     expect(screen.getByRole("heading", { name: "常规" })).toBeTruthy();
   });
 
-  it("switches all six AI panes", () => {
+  it("switches all six AI panes and exposes the back affordance", () => {
+    const onClose = vi.fn();
     render(
       <AiSettingsWindow
+        onClose={onClose}
         modelsPane={{ models: [] }}
         toolsPane={{ tools: [] }}
         skillsPane={{}}
@@ -340,5 +386,8 @@ describe("Settings windows", () => {
     expect(screen.getByRole("region", { name: "用量与成本" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "认知与演进" }));
     expect(screen.getByRole("region", { name: "认知与演进" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "返回" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

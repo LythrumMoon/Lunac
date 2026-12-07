@@ -161,7 +161,11 @@ pub fn hotkey_set(root: &Path, body: &[u8]) -> Response {
 // ── AI settings ─────────────────────────────────────────────────────
 
 pub fn ai_models(root: &Path) -> Response {
-    Response::ok(json!({ "ok": true, "config": agent::config_value(root) }))
+    Response::ok(json!({
+        "ok": true,
+        "config": agent::config_value(root),
+        "models": agent::models_snapshot(root),
+    }))
 }
 
 pub fn ai_models_save(root: &Path, body: &[u8]) -> Response {
@@ -172,10 +176,49 @@ pub fn ai_models_save(root: &Path, body: &[u8]) -> Response {
     if !value.is_object() {
         return Response::error("400 Bad Request", "models payload must be an object");
     }
-    match agent::save_config(root, &value) {
-        Ok(()) => Response::ok(json!({ "ok": true, "config": agent::config_value(root) })),
+    match agent::apply_models_patch(root, &value) {
+        Ok(()) => Response::ok(json!({
+            "ok": true,
+            "config": agent::config_value(root),
+            "models": agent::models_snapshot(root),
+        })),
         Err(error) => Response::error("400 Bad Request", error),
     }
+}
+
+/// `POST /api/ai/models/test`：轻量连通性探测。
+///
+/// 接受 `{ id }`（已保存模型）或 `{ url, key, model, provider }`（弹窗草稿）。
+pub fn ai_model_test(root: &Path, body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let input = if let Some(id) = value
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        let snapshot = agent::models_snapshot(root);
+        let Some(model) = snapshot
+            .get("savedModels")
+            .and_then(Value::as_array)
+            .and_then(|items| {
+                items.iter().find(|item| {
+                    item.get("id").and_then(Value::as_str) == Some(id)
+                })
+            })
+            .cloned()
+        else {
+            return Response::error("404 Not Found", format!("没有找到模型：{id}"));
+        };
+        model
+    } else {
+        value
+    };
+    let result = lunac_core::model_probe::probe_json(&input);
+    Response::ok(json!({ "ok": true, "result": result }))
 }
 
 pub fn ai_personas(root: &Path) -> Response {
@@ -205,7 +248,11 @@ pub fn ai_personas_activate(root: &Path, body: &[u8]) -> Response {
 }
 
 pub fn ai_skills(root: &Path) -> Response {
-    Response::ok(json!({ "ok": true, "skills": json_or_empty(&skills_admin::list_json(root)) }))
+    Response::ok(json!({
+        "ok": true,
+        "skills": json_or_empty(&skills_admin::list_json(root)),
+        "dir": skills_admin::skills_dir(root).display().to_string(),
+    }))
 }
 
 pub fn ai_skills_save(root: &Path, body: &[u8]) -> Response {
@@ -223,6 +270,13 @@ pub fn ai_skills_delete(root: &Path, target: &str) -> Response {
     };
     let result = skills_admin::delete_json(root, &key);
     Response::ok(json!({ "ok": true, "result": json_or_empty(&result) }))
+}
+
+pub fn ai_skills_read(root: &Path, target: &str) -> Response {
+    let Some(key) = query_param(target, "key") else {
+        return Response::error("400 Bad Request", "key query parameter is required");
+    };
+    Response::ok(json!({ "ok": true, "skill": json_or_empty(&skills_admin::read_json(root, &key)) }))
 }
 
 pub fn ai_mcp(root: &Path) -> Response {
@@ -275,6 +329,87 @@ pub fn ai_blacklist_save(root: &Path, body: &[u8]) -> Response {
             "ok": true,
             "chat": json_or_empty(&chat_settings::snapshot_json(root)),
         })),
+        Err(error) => Response::error("400 Bad Request", error),
+    }
+}
+
+/// 内置工具清单 + 当前黑名单。`tools[]` 直接把候选表变成开关状态。
+pub fn ai_tools(root: &Path) -> Response {
+    let snapshot = json_or_empty(&chat_settings::snapshot_json(root));
+    let blacklist = snapshot
+        .get("toolBlacklist")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let candidates = snapshot
+        .get("toolCandidates")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let blacklisted: Vec<String> = blacklist
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let tools: Vec<Value> = candidates
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str())
+                .map(|name| {
+                    json!({
+                        "id": name,
+                        "name": name,
+                        "enabled": !blacklisted.iter().any(|entry| entry == name),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Response::ok(json!({
+        "ok": true,
+        "tools": tools,
+        "toolBlacklist": blacklist,
+        "toolCandidates": candidates,
+    }))
+}
+
+/// 保存工具开关：接受 `{ tools: [{name, enabled}] }` 或 `{ blacklist: [...] }`。
+pub fn ai_tools_save(root: &Path, body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let mut blacklist: Vec<String> = Vec::new();
+    if let Some(items) = value.get("blacklist").and_then(Value::as_array) {
+        for item in items {
+            if let Some(name) = item.as_str() {
+                let name = name.trim();
+                if !name.is_empty() && !blacklist.iter().any(|entry| entry == name) {
+                    blacklist.push(name.to_string());
+                }
+            }
+        }
+    } else if let Some(items) = value.get("tools").and_then(Value::as_array) {
+        for item in items {
+            let Some(name) = item.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let name = name.trim();
+            let enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            if !name.is_empty() && !enabled && !blacklist.iter().any(|entry| entry == name) {
+                blacklist.push(name.to_string());
+            }
+        }
+    } else {
+        return Response::error("400 Bad Request", "tools 或 blacklist 是必需的");
+    }
+    let patch = json!({ "toolBlacklist": blacklist });
+    match chat_settings::save_patch(root, &patch) {
+        Ok(_) => ai_tools(root),
         Err(error) => Response::error("400 Bad Request", error),
     }
 }
@@ -342,14 +477,163 @@ pub fn ai_pricing_silent(root: &Path) -> Response {
     Response::ok(json!({ "ok": true, "result": json_or_empty(&result) }))
 }
 
+/// 让 agent 读取官方定价页并产出候选价格表。当前实现复用同一条
+/// tool-free 模型请求（模型本身就是 agent 的在线取数通道），响应形状一致。
+pub fn ai_pricing_agent(root: &Path) -> Response {
+    let result = usage::silent_update_pricing_json(root);
+    Response::ok(json!({ "ok": true, "result": json_or_empty(&result) }))
+}
+
 pub fn ai_snapshot(root: &Path) -> Response {
     Response::ok(json!({
         "ok": true,
-        "models": agent::config_value(root),
+        "models": agent::models_snapshot(root),
         "personas": json_or_empty(&chat_settings::personas_json(root)),
         "skills": json_or_empty(&skills_admin::list_json(root)),
         "mcp": json_or_empty(&mcp_config::load_json(root)),
         "chat": json_or_empty(&chat_settings::snapshot_json(root)),
         "packs": json_or_empty(&capability_pack::list_packs_json(root)),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "lunac-daemon-settings-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn body_value(response: &Response) -> Value {
+        serde_json::from_str(&response.body).unwrap()
+    }
+
+    #[test]
+    fn model_save_and_list_round_trip_projects_the_active_model() {
+        let root = temp_root("models");
+        let payload = json!({
+            "savedModels": [
+                {
+                    "id": "m1",
+                    "name": "Fast",
+                    "provider": "openai",
+                    "url": "https://api.openai.com/v1",
+                    "key": "sk-one",
+                    "model": "gpt-4o"
+                },
+                {
+                    "id": "m2",
+                    "name": "Pro",
+                    "provider": "deepseek",
+                    "url": "https://api.deepseek.com/v1",
+                    "key": "sk-two",
+                    "model": "deepseek-chat"
+                }
+            ],
+            "activeModelId": "m2"
+        });
+        let response = ai_models_save(&root, serde_json::to_string(&payload).unwrap().as_bytes());
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let saved = body_value(&response);
+        assert_eq!(saved["models"]["savedModels"].as_array().unwrap().len(), 2);
+        assert_eq!(saved["models"]["activeModelId"], "m2");
+        assert_eq!(saved["config"]["model"], "deepseek-chat", "生效字段投影回顶层");
+
+        let response = ai_models(&root);
+        let listed = body_value(&response);
+        assert_eq!(listed["models"]["savedModels"].as_array().unwrap().len(), 2);
+        assert_eq!(listed["models"]["savedModels"][1]["name"], "Pro");
+
+        let response = ai_models_save(&root, br#"{"activeModelId":"m1"}"#);
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let switched = body_value(&response);
+        assert_eq!(switched["config"]["model"], "gpt-4o");
+        assert_eq!(switched["models"]["activeModelId"], "m1");
+
+        let rejected = ai_models_save(&root, br#"{"savedModels":[]}"#);
+        assert_eq!(rejected.status, "400 Bad Request");
+        let missing = ai_models_save(&root, br#"{"activeModelId":"nope"}"#);
+        assert_eq!(missing.status, "400 Bad Request");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn model_connectivity_test_rejects_invalid_urls() {
+        let root = temp_root("probe");
+        let response = ai_model_test(&root, br#"{"url":"not a url","key":"sk"}"#);
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let value = body_value(&response);
+        assert_eq!(value["result"]["ok"], false);
+        assert_eq!(value["result"]["category"], "invalid_url");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tools_blacklist_round_trips_through_the_daemon_route() {
+        let root = temp_root("tools");
+        let response = ai_tools_save(
+            &root,
+            br#"{"tools":[{"name":"Read","enabled":true},{"name":"Write","enabled":false}]}"#,
+        );
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let value = body_value(&response);
+        assert_eq!(value["toolBlacklist"], json!(["Write"]));
+        let tools = value["tools"].as_array().unwrap();
+        let read = tools.iter().find(|tool| tool["name"] == "Read").unwrap();
+        let write = tools.iter().find(|tool| tool["name"] == "Write").unwrap();
+        assert_eq!(read["enabled"], true);
+        assert_eq!(write["enabled"], false);
+        assert!(tools.len() >= 37, "完整内置工具清单");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skills_list_and_read_round_trip() {
+        let root = temp_root("skills");
+        let response = ai_skills(&root);
+        let value = body_value(&response);
+        let entries = value["skills"]["entries"].as_array().unwrap();
+        assert!(!entries.is_empty(), "至少列出内置技能");
+        let key = entries[0]["key"].as_str().unwrap();
+        let target = format!("/api/ai/skills/read?key={key}");
+        let read = ai_skills_read(&root, &target);
+        let read = body_value(&read);
+        assert_eq!(read["skill"]["ok"], true);
+        assert!(read["skill"]["content"].as_str().unwrap().contains("---"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn usage_route_summarizes_a_real_log_line() {
+        let root = temp_root("usage");
+        usage::append(
+            &root,
+            "2026-12-01",
+            &json!({
+                "ts": 1_764_547_200_000u64,
+                "model": "deepseek-v4.1-flash",
+                "input": 100,
+                "output": 50,
+                "cacheRead": 300,
+                "cacheCreate": 10,
+                "requests": [{ "in": 100, "read": 300, "create": 10, "out": 50 }]
+            }),
+        )
+        .unwrap();
+        let response = ai_usage(&root, "/api/ai/usage?dates=2026-12-01&offset=480");
+        let value = body_value(&response);
+        let day = &value["days"][0];
+        assert_eq!(day["requests"], 1);
+        assert_eq!(day["output"], 50);
+        assert_eq!(day["cacheRead"], 300);
+        assert_eq!(day["models"][0]["model"], "deepseek-v4.1-flash");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

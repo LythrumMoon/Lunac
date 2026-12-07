@@ -1,0 +1,303 @@
+//! Lightweight model connectivity probe used by the AI settings modal.
+//!
+//! The settings window calls `POST /api/ai/models/test` with the draft model
+//! fields. This module validates the base URL, sends a short `GET {base}/models`
+//! request (falling back to a one-token chat completion when the provider does
+//! not expose `/models`) and maps the outcome to a stable, human-readable
+//! category so the UI never has to interpret raw HTTP errors.
+//!
+//! No credential is ever echoed back. The probe is deliberately cheap: an 8s
+//! timeout and at most one fallback request.
+
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+pub const PROBE_TIMEOUT_MS: u64 = 8_000;
+
+/// Stable categories consumed by the renderer.
+pub const CATEGORY_OK: &str = "ok";
+pub const CATEGORY_INVALID_URL: &str = "invalid_url";
+pub const CATEGORY_AUTH_FAILED: &str = "auth_failed";
+pub const CATEGORY_UNREACHABLE: &str = "unreachable";
+pub const CATEGORY_TIMEOUT: &str = "timeout";
+pub const CATEGORY_INVALID_MODEL: &str = "invalid_model";
+pub const CATEGORY_RATE_LIMITED: &str = "rate_limited";
+pub const CATEGORY_SERVER_ERROR: &str = "server_error";
+pub const CATEGORY_REQUEST_FAILED: &str = "request_failed";
+
+fn text(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+fn normalize_base(raw: &str) -> String {
+    let mut base = raw.trim().trim_end_matches('/').to_string();
+    // Anthropic's REST API lives under `/v1`; the preset stores the bare host.
+    let lower = base.to_ascii_lowercase();
+    if lower.ends_with("api.anthropic.com") {
+        base.push_str("/v1");
+    }
+    base
+}
+
+fn models_endpoint(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if base.to_ascii_lowercase().ends_with("/models") {
+        base.to_string()
+    } else {
+        format!("{base}/models")
+    }
+}
+
+fn chat_endpoint(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if base.to_ascii_lowercase().ends_with("/chat/completions") {
+        base.to_string()
+    } else {
+        format!("{base}/chat/completions")
+    }
+}
+
+fn result(ok: bool, latency: Duration, category: &str, message: impl Into<String>) -> Value {
+    json!({
+        "ok": ok,
+        "latencyMs": latency.as_millis() as u64,
+        "category": category,
+        "message": message.into(),
+    })
+}
+
+fn validate_url(raw: &str) -> Result<String, Value> {
+    if raw.trim().is_empty() {
+        return Err(result(
+            false,
+            Duration::ZERO,
+            CATEGORY_INVALID_URL,
+            "接口地址为空",
+        ));
+    }
+    let parsed = match reqwest::Url::parse(raw.trim()) {
+        Ok(url) => url,
+        Err(_) => {
+            return Err(result(
+                false,
+                Duration::ZERO,
+                CATEGORY_INVALID_URL,
+                "接口地址格式不正确",
+            ))
+        }
+    };
+    match parsed.scheme() {
+        "http" | "https" => {}
+        _ => {
+            return Err(result(
+                false,
+                Duration::ZERO,
+                CATEGORY_INVALID_URL,
+                "接口地址必须是 http 或 https",
+            ))
+        }
+    }
+    if parsed.host_str().map(str::is_empty).unwrap_or(true) {
+        return Err(result(
+            false,
+            Duration::ZERO,
+            CATEGORY_INVALID_URL,
+            "接口地址缺少主机名",
+        ));
+    }
+    Ok(normalize_base(raw))
+}
+
+fn client() -> Result<reqwest::blocking::Client, Value> {
+    reqwest::blocking::Client::builder()
+        .timeout(Duration::from_millis(PROBE_TIMEOUT_MS))
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .build()
+        .map_err(|error| {
+            result(
+                false,
+                Duration::ZERO,
+                CATEGORY_REQUEST_FAILED,
+                format!("无法创建网络客户端：{error}"),
+            )
+        })
+}
+
+fn categorize_status(status: reqwest::StatusCode) -> (&'static str, String) {
+    let code = status.as_u16();
+    if status.is_success() {
+        (CATEGORY_OK, "成功".to_string())
+    } else if status == reqwest::StatusCode::UNAUTHORIZED
+        || status == reqwest::StatusCode::FORBIDDEN
+    {
+        (CATEGORY_AUTH_FAILED, "认证失败，请检查 API Key".to_string())
+    } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        (CATEGORY_RATE_LIMITED, "请求过于频繁，稍后再试".to_string())
+    } else if status == reqwest::StatusCode::NOT_FOUND
+        || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+    {
+        (CATEGORY_REQUEST_FAILED, "服务可达，但该地址不支持模型探测".to_string())
+    } else if code >= 500 {
+        (CATEGORY_SERVER_ERROR, format!("服务端错误（HTTP {code}）"))
+    } else if code == 400 || code == 422 {
+        (CATEGORY_INVALID_MODEL, format!("模型或请求参数不被接受（HTTP {code}）"))
+    } else {
+        (CATEGORY_REQUEST_FAILED, format!("请求失败（HTTP {code}）"))
+    }
+}
+
+fn categorize_error(error: &reqwest::Error) -> (&'static str, String) {
+    if error.is_timeout() {
+        (CATEGORY_TIMEOUT, "连接超时（8 秒）".to_string())
+    } else if error.is_connect() {
+        (CATEGORY_UNREACHABLE, "无法连接服务，请检查地址与网络".to_string())
+    } else {
+        (CATEGORY_REQUEST_FAILED, format!("请求失败：{error}"))
+    }
+}
+
+fn send_headers(
+    request: reqwest::blocking::RequestBuilder,
+    key: &str,
+    provider: &str,
+) -> reqwest::blocking::RequestBuilder {
+    let mut request = request;
+    if !key.is_empty() {
+        request = request
+            .header("Authorization", format!("Bearer {key}"))
+            .header("x-api-key", key);
+    }
+    if provider.to_ascii_lowercase().contains("anthropic") {
+        request = request.header("anthropic-version", "2023-06-01");
+    }
+    request
+}
+
+/// Probe one model config. Accepts either the raw ai.json model object or a
+/// `{ url, key, model, provider }` draft from the settings modal.
+pub fn probe_json(input: &Value) -> Value {
+    let started = Instant::now();
+    let base = match validate_url(&text(input, "url")) {
+        Ok(base) => base,
+        Err(error) => return error,
+    };
+    let key = text(input, "key");
+    let provider = text(input, "provider");
+    let model_name = text(input, "model");
+    let client = match client() {
+        Ok(client) => client,
+        Err(error) => return error,
+    };
+
+    let models_url = models_endpoint(&base);
+    let request = send_headers(client.get(&models_url), &key, &provider);
+    match request.send() {
+        Ok(response) => {
+            let status = response.status();
+            if status.is_success() {
+                return result(
+                    true,
+                    started.elapsed(),
+                    CATEGORY_OK,
+                    "成功",
+                );
+            }
+            if status != reqwest::StatusCode::NOT_FOUND
+                && status != reqwest::StatusCode::METHOD_NOT_ALLOWED
+                && status != reqwest::StatusCode::BAD_REQUEST
+            {
+                let (category, message) = categorize_status(status);
+                return result(false, started.elapsed(), category, message);
+            }
+            // Some OpenAI-compatible gateways do not expose `/models`; a
+            // minimal chat probe is the fallback.
+            chat_fallback(&client, &base, &key, &provider, &model_name, started)
+        }
+        Err(error) => {
+            let (category, message) = categorize_error(&error);
+            result(false, started.elapsed(), category, message)
+        }
+    }
+}
+
+fn chat_fallback(
+    client: &reqwest::blocking::Client,
+    base: &str,
+    key: &str,
+    provider: &str,
+    model_name: &str,
+    started: Instant,
+) -> Value {
+    let model = if model_name.is_empty() {
+        "test"
+    } else {
+        model_name
+    };
+    let body = json!({
+        "model": model,
+        "messages": [{ "role": "user", "content": "ping" }],
+        "max_tokens": 1,
+        "stream": false,
+    });
+    let request = send_headers(client.post(chat_endpoint(base)).json(&body), key, provider);
+    match request.send() {
+        Ok(response) => {
+            let status = response.status();
+            if status.is_success() {
+                result(true, started.elapsed(), CATEGORY_OK, "成功")
+            } else {
+                let (category, message) = categorize_status(status);
+                result(false, started.elapsed(), category, message)
+            }
+        }
+        Err(error) => {
+            let (category, message) = categorize_error(&error);
+            result(false, started.elapsed(), category, message)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_empty_and_malformed_urls_without_network() {
+        for url in ["", "not a url", "ftp://example.com/v1", "https://"] {
+            let value = probe_json(&json!({ "url": url, "key": "sk-test" }));
+            assert_eq!(value["ok"], false, "url={url}");
+            assert_eq!(value["category"], CATEGORY_INVALID_URL, "url={url}");
+            assert!(value["message"].as_str().unwrap_or("").len() > 0);
+        }
+    }
+
+    #[test]
+    fn normalizes_anthropic_and_endpoint_paths() {
+        assert_eq!(
+            normalize_base("https://api.anthropic.com/"),
+            "https://api.anthropic.com/v1"
+        );
+        assert_eq!(
+            normalize_base("https://api.deepseek.com/v1"),
+            "https://api.deepseek.com/v1"
+        );
+        assert_eq!(
+            models_endpoint("https://api.openai.com/v1"),
+            "https://api.openai.com/v1/models"
+        );
+        assert_eq!(
+            models_endpoint("https://example.com/models"),
+            "https://example.com/models"
+        );
+        assert_eq!(
+            chat_endpoint("https://example.com/v1"),
+            "https://example.com/v1/chat/completions"
+        );
+    }
+}

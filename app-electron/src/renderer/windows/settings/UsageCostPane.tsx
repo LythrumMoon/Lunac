@@ -1,54 +1,220 @@
 /**
- * Usage & Cost pane (EM-16): wide three-section dashboard plus a silent
- * `pricing.json` update button.
+ * Usage & cost pane (Batch 3B).
+ *
+ * Everything is derived from the real `lunac_core::usage` day buckets returned by
+ * `/api/ai/usage`: KPI cards, per-day table and estimated cost computed against
+ * `pricing.json` (yuan per million tokens).
  */
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 
-export interface UsageStats {
-  range?: string;
-  tokens: number;
-  requests: number;
-  cost: number;
-  currency?: string;
-}
-
-export interface ModelCostRow {
+export interface UsageModelTotals {
   model: string;
-  tokens: number;
-  cost: number;
+  source?: string;
+  turns?: number;
+  requests?: number;
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheCreate?: number;
 }
 
-export interface PricingInfo {
-  updatedAt?: string;
-  source?: string;
+export interface UsageDay {
+  date: string;
+  turns?: number;
+  requests?: number;
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheCreate?: number;
+  models?: UsageModelTotals[];
 }
+
+export interface PricingState {
+  path?: string;
+  text?: string;
+  pendingPath?: string;
+  pendingText?: string;
+}
+
+export type UsageRange = "today" | "7d" | "30d";
 
 export interface UsageCostPaneProps {
-  stats?: UsageStats;
-  breakdown?: ModelCostRow[];
-  pricing?: PricingInfo;
+  days?: UsageDay[];
+  pricing?: PricingState;
+  range?: UsageRange;
+  onRangeChange?: (range: UsageRange) => void;
+  modelFilter?: string;
+  onModelFilterChange?: (model: string) => void;
   onUpdatePricing?: () => void | Promise<void>;
+  onAgentPricing?: () => void | Promise<void>;
+  onOpenPricing?: () => void;
+}
+
+interface PriceRow {
+  input: number;
+  cache_read: number;
+  cache_write: number;
+  output: number;
+}
+
+const RANGES: ReadonlyArray<{ id: UsageRange; label: string }> = [
+  { id: "today", label: "今天" },
+  { id: "7d", label: "近 7 天" },
+  { id: "30d", label: "近 30 天" },
+];
+
+const EMPTY_DAYS: UsageDay[] = [];
+
+function asNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function parsePricing(text: string | undefined): Record<string, PriceRow> {
+  if (!text) {
+    return {};
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return {};
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return {};
+  }
+  const models = (parsed as { models?: unknown }).models;
+  if (!models || typeof models !== "object") {
+    return {};
+  }
+  const rows: Record<string, PriceRow> = {};
+  for (const [name, value] of Object.entries(models as Record<string, unknown>)) {
+    if (!value || typeof value !== "object") {
+      continue;
+    }
+    const entry = value as Record<string, unknown>;
+    rows[name] = {
+      input: asNumber(entry.input),
+      cache_read: asNumber(entry.cache_read),
+      cache_write: asNumber(entry.cache_write),
+      output: asNumber(entry.output),
+    };
+  }
+  return rows;
+}
+
+function priceFor(rows: Record<string, PriceRow>, model: string): PriceRow | undefined {
+  if (rows[model]) {
+    return rows[model];
+  }
+  const lower = model.toLowerCase();
+  const key = Object.keys(rows).find((name) => {
+    const candidate = name.toLowerCase();
+    return candidate.includes(lower) || lower.includes(candidate);
+  });
+  return key ? rows[key] : undefined;
+}
+
+function formatPercent(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) {
+    return "—";
+  }
+  return `${Math.round(value)}%`;
+}
+
+function formatMoney(value: number): string {
+  return `¥${value.toFixed(2)}`;
 }
 
 export function UsageCostPane({
-  stats = { tokens: 0, requests: 0, cost: 0 },
-  breakdown = [],
+  days = EMPTY_DAYS,
   pricing = {},
+  range,
+  onRangeChange,
+  modelFilter = "",
+  onModelFilterChange,
   onUpdatePricing,
+  onAgentPricing,
+  onOpenPricing,
 }: UsageCostPaneProps) {
+  const [internalRange, setInternalRange] = useState<UsageRange>("today");
   const [updating, setUpdating] = useState(false);
   const [message, setMessage] = useState("");
-  const currency = stats.currency ?? "USD";
+  const activeRange = range ?? internalRange;
 
-  const updatePricing = async () => {
+  const pricingRows = useMemo(() => parsePricing(pricing.text), [pricing.text]);
+  const priceCount = Object.keys(pricingRows).length;
+
+  const models = useMemo(() => {
+    const seen = new Set<string>();
+    for (const day of days) {
+      for (const model of day.models ?? []) {
+        if (model.model) {
+          seen.add(model.model);
+        }
+      }
+    }
+    return Array.from(seen).sort();
+  }, [days]);
+
+  const filteredDays = useMemo(() => {
+    if (!modelFilter) {
+      return days;
+    }
+    return days.map((day) => ({
+      ...day,
+      models: (day.models ?? []).filter((model) => model.model === modelFilter),
+    }));
+  }, [days, modelFilter]);
+
+  const totals = useMemo(() => {
+    let requests = 0;
+    let output = 0;
+    let read = 0;
+    let input = 0;
+    let cost = 0;
+    for (const day of filteredDays) {
+      for (const model of day.models ?? []) {
+        requests += asNumber(model.requests) || asNumber(model.turns);
+        output += asNumber(model.output);
+        read += asNumber(model.cacheRead);
+        input += asNumber(model.input);
+        const price = priceFor(pricingRows, model.model);
+        if (price) {
+          cost +=
+            (asNumber(model.input) * price.input +
+              asNumber(model.cacheRead) * price.cache_read +
+              asNumber(model.cacheCreate) * price.cache_write +
+              asNumber(model.output) * price.output) /
+            1_000_000;
+        }
+      }
+    }
+    return { requests, output, read, input, cost };
+  }, [filteredDays, pricingRows]);
+
+  const totalTokens = totals.read + totals.input;
+  const hitRate = totalTokens > 0 ? (totals.read / totalTokens) * 100 : 0;
+
+  const switchRange = (next: UsageRange) => {
+    if (range === undefined) {
+      setInternalRange(next);
+    }
+    onRangeChange?.(next);
+  };
+
+  const runUpdate = async (agent: boolean) => {
     setUpdating(true);
     setMessage("");
     try {
-      await onUpdatePricing?.();
-      setMessage("价格表已静默更新");
-    } catch {
-      setMessage("价格更新失败");
+      if (agent) {
+        await onAgentPricing?.();
+      } else {
+        await onUpdatePricing?.();
+      }
+      setMessage("价格更新已提交");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "价格更新失败");
     } finally {
       setUpdating(false);
     }
@@ -56,57 +222,164 @@ export function UsageCostPane({
 
   return (
     <section className="lunac-settings-pane" aria-label="用量与成本">
-      <header className="lunac-settings-pane__head">
-        <h2>用量与成本</h2>
+      <div className="lunac-settings-toolbar lunac-settings-toolbar--wrap">
+        <select
+          aria-label="模型筛选"
+          value={modelFilter}
+          onChange={(event) => onModelFilterChange?.(event.target.value)}
+        >
+          <option value="">全部模型</option>
+          {models.map((model) => (
+            <option key={model} value={model}>
+              {model}
+            </option>
+          ))}
+        </select>
+        <span className="lunac-settings-badge lunac-settings-badge--ok">
+          价格表已就绪 {priceCount} 个模型
+        </span>
+        <button type="button" className="lunac-settings-button" onClick={onOpenPricing}>
+          打开 pricing.json
+        </button>
+        <button
+          type="button"
+          className="lunac-settings-button"
+          disabled={updating}
+          onClick={() => void runUpdate(false)}
+        >
+          更新价格（静默）
+        </button>
+        <button
+          type="button"
+          className="lunac-settings-button"
+          disabled={updating}
+          onClick={() => void runUpdate(true)}
+        >
+          更新价格（让 agent 抓官方定价页）
+        </button>
         <span className="lunac-settings-pane__spacer" />
-        <span className="lunac-settings-badge">{stats.range ?? "今天"}</span>
-      </header>
-      <div className="lunac-settings-pane__body">
-        <div className="lunac-usage-grid">
-          <section className="lunac-usage-card" aria-label="用量">
-            <h3>用量</h3>
-            <div className="lunac-usage-value">{stats.tokens.toLocaleString()} tokens</div>
-            <div className="lunac-usage-label">{stats.requests} 次请求</div>
-          </section>
-          <section className="lunac-usage-card" aria-label="成本">
-            <h3>成本</h3>
-            <div className="lunac-usage-value">
-              {currency} {stats.cost.toFixed(4)}
-            </div>
-            <ul className="lunac-usage-breakdown">
-              {breakdown.map((row) => (
-                <li key={row.model}>
-                  <span>{row.model}</span>
-                  <span>{row.tokens.toLocaleString()} tokens</span>
-                  <span>
-                    {currency} {row.cost.toFixed(4)}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </section>
-          <section className="lunac-usage-card" aria-label="价格">
-            <h3>价格</h3>
-            <div className="lunac-usage-label">
-              {pricing.updatedAt ? `更新于 ${pricing.updatedAt}` : "尚未同步价格表"}
-            </div>
-            <div className="lunac-usage-label">{pricing.source ?? "pricing.json"}</div>
+        <div className="lunac-usage-range" role="group" aria-label="时间范围">
+          {RANGES.map((entry) => (
             <button
+              key={entry.id}
               type="button"
-              className="lunac-settings-button"
-              disabled={updating}
-              onClick={() => void updatePricing()}
+              className="lunac-usage-range__button"
+              data-active={activeRange === entry.id ? "true" : "false"}
+              aria-pressed={activeRange === entry.id}
+              onClick={() => switchRange(entry.id)}
             >
-              {updating ? "更新中…" : "静默更新价格"}
+              {entry.label}
             </button>
-            {message ? (
-              <div className="lunac-usage-message" role="status">
-                {message}
-              </div>
-            ) : null}
-          </section>
+          ))}
         </div>
       </div>
+
+      <div className="lunac-usage-kpis">
+        <div className="lunac-usage-kpi" role="region" aria-label="缓存命中率">
+          <span className="lunac-usage-kpi__label">缓存命中率</span>
+          <span className="lunac-usage-kpi__value">{formatPercent(hitRate)}</span>
+          <span className="lunac-usage-kpi__hint">
+            {totals.read} / {totalTokens}
+          </span>
+        </div>
+        <div className="lunac-usage-kpi" role="region" aria-label="请求次数">
+          <span className="lunac-usage-kpi__label">请求次数</span>
+          <span className="lunac-usage-kpi__value">{totals.requests}</span>
+          <span className="lunac-usage-kpi__hint">次提问</span>
+        </div>
+        <div className="lunac-usage-kpi" role="region" aria-label="总输出">
+          <span className="lunac-usage-kpi__label">总输出</span>
+          <span className="lunac-usage-kpi__value">{totals.output}</span>
+          <span className="lunac-usage-kpi__hint">token</span>
+        </div>
+        <div className="lunac-usage-kpi" role="region" aria-label="估算成本">
+          <span className="lunac-usage-kpi__label">估算成本</span>
+          <span className="lunac-usage-kpi__value">{formatMoney(totals.cost)}</span>
+          <span className="lunac-usage-kpi__hint">按 pricing.json 计算</span>
+        </div>
+      </div>
+
+      <div className="lunac-usage-table-wrap">
+        <table className="lunac-usage-table">
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>请求</th>
+              <th>命中率</th>
+              <th>命中 / 未命中</th>
+              <th>输出</th>
+              <th>输出 / 请求</th>
+              <th>金额</th>
+            </tr>
+          </thead>
+          <tbody>
+            {filteredDays.length === 0 ? (
+              <tr>
+                <td colSpan={7} className="lunac-usage-table__empty">
+                  这段时间没有用量记录。
+                </td>
+              </tr>
+            ) : (
+              filteredDays.map((day) => {
+                let requests = 0;
+                let read = 0;
+                let input = 0;
+                let output = 0;
+                let cost = 0;
+                for (const model of day.models ?? []) {
+                  requests += asNumber(model.requests) || asNumber(model.turns);
+                  read += asNumber(model.cacheRead);
+                  input += asNumber(model.input);
+                  output += asNumber(model.output);
+                  const price = priceFor(pricingRows, model.model);
+                  if (price) {
+                    cost +=
+                      (asNumber(model.input) * price.input +
+                        asNumber(model.cacheRead) * price.cache_read +
+                        asNumber(model.cacheCreate) * price.cache_write +
+                        asNumber(model.output) * price.output) /
+                      1_000_000;
+                  }
+                }
+                const dayHit = read + input > 0 ? (read / (read + input)) * 100 : 0;
+                return (
+                  <tr key={day.date}>
+                    <td>{day.date}</td>
+                    <td>{requests}</td>
+                    <td>{formatPercent(dayHit)}</td>
+                    <td>
+                      {read} / {input}
+                    </td>
+                    <td>{output}</td>
+                    <td>{requests > 0 ? Math.round(output / requests) : "—"}</td>
+                    <td>{formatMoney(cost)}</td>
+                  </tr>
+                );
+              })
+            )}
+          </tbody>
+          <tfoot>
+            <tr className="lunac-usage-table__total">
+              <td>合计</td>
+              <td>{totals.requests}</td>
+              <td>{formatPercent(hitRate)}</td>
+              <td>
+                {totals.read} / {totals.input}
+              </td>
+              <td>{totals.output}</td>
+              <td>
+                {totals.requests > 0 ? Math.round(totals.output / totals.requests) : "—"}
+              </td>
+              <td>{formatMoney(totals.cost)}</td>
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+
+      <p className="lunac-settings-note">
+        价格表 {pricing.path ?? "config/pricing.json"}
+        {message ? <span className="lunac-usage-message"> · {message}</span> : null}
+      </p>
     </section>
   );
 }
