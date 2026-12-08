@@ -327,6 +327,7 @@ mod tests {
             shell_control: None,
             memory_scope: crate::tools::MemoryScope::Global,
             skill_scope: None,
+            read_cache: Default::default(),
         }
     }
 

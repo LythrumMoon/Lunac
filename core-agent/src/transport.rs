@@ -172,9 +172,9 @@ impl RequestTuning {
     /// cap (Anthropic rejects `budget_tokens >= max_tokens`).
     pub fn from_capabilities(caps: &ModelCapabilities, thinking_effort: &str) -> Self {
         let budget = match normalize_effort(thinking_effort) {
-            "low" => Some(2_048),
+            "low" => Some(1_536),
             "medium" => Some(4_096),
-            "high" => Some(12_288),
+            "high" => Some(8_192),
             _ => None,
         };
         let thinking_budget = if caps.supports_budget_tokens {
@@ -349,11 +349,14 @@ mod tests {
     fn tuning_attaches_budget_only_when_supported_and_below_cap() {
         let caps = ModelCapabilities::infer("claude-opus-4", "https://api.anthropic.com", "high");
         let tuning = RequestTuning::from_capabilities(&caps, "high");
-        assert_eq!(tuning.thinking_budget, Some(12_288));
+        assert_eq!(tuning.thinking_budget, Some(8_192));
         assert!(tuning.thinking_budget.unwrap() < tuning.max_tokens);
 
         let medium = RequestTuning::from_capabilities(&caps, "medium");
         assert_eq!(medium.thinking_budget, Some(4_096));
+
+        let low = RequestTuning::from_capabilities(&caps, "low");
+        assert_eq!(low.thinking_budget, Some(1_536));
     }
 
     #[test]

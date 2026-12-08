@@ -292,6 +292,39 @@ pub struct Ctx {
     /// · 与 `memory_scope` 共用同一个决策点：**技能级**优先于**全局 / 桌宠**
     ///   （技能 fork 里写全局会污染主对话每轮都注入的那一份）。
     pub skill_scope: Option<String>,
+    /// **重复 Read 的未变更短路缓存**（BE-1 P1-5）。
+    ///
+    /// 键 = `(canonical_path, offset, limit)`，值 = 上次读取时文件的
+    /// `(mtime_nanos, len)` 与返回行数。同一个窗口第二次读、且文件签名没变时，
+    /// 只回一条「unchanged since previous Read」短桩，不再把几万字符原文重新灌进上下文
+    /// （那会把固定前缀之后的整个 history 再计费一次）。
+    ///
+    /// 写类工具成功后按路径失效；文件被外部修改时由 `(mtime, len)` 自然失效。
+    /// `Arc<Mutex<..>>`：`Ctx` 是 `Clone` 且要跨线程（只读并行批 / 子代理 / 后台复盘），
+    /// 值语义会各持一份缓存，起不到「同一会话」的作用。
+    pub read_cache: Arc<Mutex<HashMap<ReadCacheKey, ReadCacheEntry>>>,
+}
+
+/// `Read` 未变更短桩的缓存键（BE-1 P1-5）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ReadCacheKey {
+    /// 规范化后的绝对路径（`fs::canonicalize` 失败时退回解析后的路径）。
+    pub path: PathBuf,
+    /// 1-based 起始行号（与 `Read` 的 `offset` 入参同语义）。
+    pub offset: usize,
+    /// 本次窗口最多返回的行数（已按 `MAX_READ_LINES` 夹住）。
+    pub limit: usize,
+}
+
+/// `Read` 未变更短桩的缓存值（BE-1 P1-5）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadCacheEntry {
+    /// 文件修改时间的纳秒值（拿不到时记 0，仍由 `len` 兜底）。
+    pub mtime_nanos: u128,
+    /// 文件字节长度。
+    pub len: u64,
+    /// 上次实际返回给模型的行数（短桩里回显）。
+    pub lines: usize,
 }
 
 /// 实时输出回调：`(stream, chunk)`，`stream ∈ {"stdout", "stderr"}`。
@@ -2906,6 +2939,88 @@ fn image_extension(path: &Path) -> Option<&'static str> {
     .find(|known| *known == ext)
 }
 
+/// `Read` 的缓存窗口参数：与 [`read_window`] 使用同一套 offset / limit 归一化，
+/// 但对外的键保留「归一化后的入参」而不是「文件实际行数」，这样同一个窗口即使文件
+/// 变长也仍能命中缓存（签名会先拦住真正的内容变化）。
+fn read_cache_window(input: &Value) -> (usize, usize) {
+    let offset = input
+        .get("offset")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .max(1) as usize;
+    let limit = input
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(READ_DEFAULT_LINES as u64)
+        .min(MAX_READ_LINES as u64) as usize;
+    (offset, limit)
+}
+
+/// 文件签名 `(mtime_nanos, len)`。mtime 拿不到时用 0，长度仍能挡住绝大多数变化。
+fn file_signature(meta: &fs::Metadata) -> (u128, u64) {
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (mtime_nanos, meta.len())
+}
+
+/// 规范化路径（缓存键用）。`canonicalize` 失败时（文件刚被删 / 权限不足）退回原路径。
+fn canonical_cache_path(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// BE-1 P1-5：给上层（main 的批前去重）用的只读检查 —— 命中就返回与
+/// [`read`] 完全相同的未变更短桩，未命中返回 `None`（让真正的 `Read` 执行）。
+///
+/// 与 `read` 共用同一份 `read_cache`、同一套 `(canonical_path, offset, limit)` 键与
+/// `(mtime_nanos, len)` 签名，避免两层去重各写一套判据。
+pub fn unchanged_read_stub(ctx: &Ctx, input: &Value) -> Option<String> {
+    let raw = input.get("file_path").and_then(Value::as_str)?;
+    let path = resolve(ctx, raw);
+    let meta = fs::metadata(&path).ok()?;
+    let (offset, limit) = read_cache_window(input);
+    let canonical = canonical_cache_path(&path);
+    let key = ReadCacheKey {
+        path: canonical.clone(),
+        offset,
+        limit,
+    };
+    let (mtime_nanos, len) = file_signature(&meta);
+    let previous = ctx
+        .read_cache
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&key).copied())?;
+    if previous.mtime_nanos != mtime_nanos || previous.len != len {
+        return None;
+    }
+    Some(format!(
+        "[unchanged since previous Read in this session (path={}, offset={offset}, \
+         limit={limit}, {} lines); reuse prior context and proceed to Edit/ApplyPatch]",
+        canonical.display(),
+        previous.lines
+    ))
+}
+
+/// 写类成功后让**这个路径**的所有窗口缓存失效（BE-1 P1-5）。
+fn invalidate_read_cache(ctx: &Ctx, path: &Path) {
+    let canonical = canonical_cache_path(path);
+    if let Ok(mut cache) = ctx.read_cache.lock() {
+        cache.retain(|key, _| key.path != canonical);
+    }
+}
+
+/// `ApplyPatch` 一次可能改多个文件，且补丁里的路径是相对 / 混合形态；
+/// 成功后直接清空整张表（保守但绝不会让模型拿到旧内容）。
+fn clear_read_cache(ctx: &Ctx) {
+    if let Ok(mut cache) = ctx.read_cache.lock() {
+        cache.clear();
+    }
+}
+
 fn read(ctx: &Ctx, input: &Value) -> Result<String, String> {
     let path = resolve(ctx, &str_arg(input, "file_path")?);
     guard_read(ctx, &path)?;
@@ -2923,6 +3038,38 @@ fn read(ctx: &Ctx, input: &Value) -> Result<String, String> {
             path.display(),
             meta.len()
         ));
+    }
+
+    // BE-1 P1-5：同一个 `(canonical_path, offset, limit)` 已经读过、且文件签名没变
+    // ⇒ 只回一条短桩。`bypass_read_cache: true` 供确实需要原文的调用显式绕开。
+    let (offset, limit) = read_cache_window(input);
+    let canonical = canonical_cache_path(&path);
+    let key = ReadCacheKey {
+        path: canonical.clone(),
+        offset,
+        limit,
+    };
+    let (mtime_nanos, len) = file_signature(&meta);
+    let bypass = input
+        .get("bypass_read_cache")
+        .and_then(Value::as_bool)
+        == Some(true);
+    if !bypass {
+        let cached = ctx
+            .read_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&key).copied());
+        if let Some(previous) = cached {
+            if previous.mtime_nanos == mtime_nanos && previous.len == len {
+                return Ok(format!(
+                    "[unchanged since previous Read in this session (path={}, offset={offset}, \
+                     limit={limit}, {} lines); reuse prior context and proceed to Edit/ApplyPatch]",
+                    canonical.display(),
+                    previous.lines
+                ));
+            }
+        }
     }
 
     let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -2969,6 +3116,18 @@ fn read(ctx: &Ctx, input: &Value) -> Result<String, String> {
     }
     if out.is_empty() {
         out = format!("(empty file: {} lines total)", lines.len());
+    }
+    // 只记录**这次实际返回的行数**：短桩里的 `<lines>` 就是它，重放时不需要再读文件。
+    let returned_lines = end.saturating_sub(start);
+    if let Ok(mut cache) = ctx.read_cache.lock() {
+        cache.insert(
+            key,
+            ReadCacheEntry {
+                mtime_nanos,
+                len,
+                lines: returned_lines,
+            },
+        );
     }
     Ok(out)
 }
@@ -3055,6 +3214,18 @@ pub(crate) fn normalize_write_content(path: &Path, content: &str) -> Result<Stri
     Ok(text.to_string())
 }
 
+/// BE-1 P1-6：`Write` 覆盖大文件时，新正文小到像「误截断」的判据。
+///
+/// 触发条件（三个同时成立）：旧文件 `> 8192` 字节、新正文 `< 512` 字节、且新正文
+/// 不足旧文件的 10%（>90% 的内容凭空消失）。阈值刻意保守：正常的整文件重写几乎不会
+/// 从 8KB 缩到几百字节；真要做这种重写可以显式传 `allow_truncate: true`。
+fn write_truncates_large_file(old_len: u64, new_len: usize, allow_truncate: bool) -> bool {
+    !allow_truncate
+        && old_len > 8_192
+        && new_len < 512
+        && (new_len as u64).saturating_mul(10) < old_len
+}
+
 fn write(ctx: &Ctx, input: &Value) -> Result<String, String> {
     if let Some(why) = write_blocked(ctx, "Write") {
         return Err(why);
@@ -3064,6 +3235,24 @@ fn write(ctx: &Ctx, input: &Value) -> Result<String, String> {
     // 与并行子代理按文件互斥（见 `write_lock_for`）：整段写盘期间持有，覆盖「建目录 + 写」。
     let _write_guard = write_lock_for(&path).lock().unwrap_or_else(|e| e.into_inner());
     let content = normalize_write_content(&path, &str_arg(input, "content")?)?;
+
+    // BE-1 P1-6：写之前先看磁盘上的旧文件。`Write` 是最常见的误伤入口 —— 模型读了
+    // 一个大文件、只想改几行，却把整份重写成几百字节，目录里就只剩一个残片。
+    let old_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let allow_truncate = input
+        .get("allow_truncate")
+        .and_then(Value::as_bool)
+        == Some(true);
+    if write_truncates_large_file(old_len, content.len(), allow_truncate) {
+        return Err(format!(
+            "Refusing to overwrite {}: the existing file is {old_len} bytes and the new content \
+             is only {} bytes (>90% truncation of a file larger than 8192 bytes). This looks like \
+             accidental data loss. Use Edit or ApplyPatch to change only the lines that differ, \
+             or pass allow_truncate: true if the tiny whole-file rewrite is intentional.",
+            path.display(),
+            content.len()
+        ));
+    }
 
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -3077,6 +3266,8 @@ fn write(ctx: &Ctx, input: &Value) -> Result<String, String> {
     // （覆盖一个正在被 `cargo` / `node` 读的源码）。rename 于同卷是原子的，
     // 读到旧版或新版，不会读到「什么都不剩」。
     write_atomic(&path, content.as_bytes())?;
+    // BE-1 P1-5：写成功后，这个路径的所有族窗口缓存都失效（下一次 Read 必须重放全文）。
+    invalidate_read_cache(ctx, &path);
     Ok(format!(
         "Wrote {} bytes to {}",
         content.len(),
@@ -3210,6 +3401,8 @@ fn edit(ctx: &Ctx, input: &Value) -> Result<String, String> {
     // 与 Write 同一道编码闸：编辑后的全文也不得带 BOM，`.cmd` / `.bat` 不得含非 ASCII。
     let updated = normalize_write_content(&path, &updated)?;
     fs::write(&path, updated.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+    // BE-1 P1-5：编辑成功后让该路径的重复读缓存失效。
+    invalidate_read_cache(ctx, &path);
     Ok(format!(
         "Edited {}: replaced {count} occurrence(s)",
         path.display()
@@ -3353,6 +3546,7 @@ fn notebook_edit(ctx: &Ctx, input: &Value) -> Result<String, String> {
         out.push('\n');
     }
     fs::write(&path, out.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+    invalidate_read_cache(ctx, &path);
     Ok(summary)
 }
 
@@ -3721,6 +3915,8 @@ fn apply_patch(ctx: &Ctx, input: &Value) -> Result<String, String> {
         })
         .collect();
     let out = crate::apply_patch::apply(&patch, &base)?;
+    // BE-1 P1-5：补丁可能一次改多个文件，成功后保守清空整张读缓存。
+    clear_read_cache(ctx);
     crate::log::info(format!("ApplyPatch {}", patch.paths().join(",")));
     Ok(out)
 }
@@ -8439,6 +8635,8 @@ mod tests {
             memory_scope: MemoryScope::Global,
             // 单测默认不在任何技能命名空间里（技能 fork 才置位）。
             skill_scope: None,
+            // 每个测试上下文各自一份读缓存，避免用例之间串状态。
+            read_cache: Default::default(),
         }
     }
 
@@ -11310,5 +11508,92 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// BE-1 P1-5：同一 `(path, offset, limit)` 第二次读只回未变更短桩；
+    /// 文件内容变了（长度 / mtime）或显式 bypass 时必须重新返回全文。
+    #[test]
+    fn repeat_read_returns_unchanged_stub_until_file_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "lunac-repeat-read-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("notes.txt");
+        fs::write(&target, "one\ntwo\nthree\nfour\n").unwrap();
+        let ctx = test_ctx();
+        let input = json!({
+            "file_path": target.display().to_string(),
+            "offset": 1,
+            "limit": 10,
+        });
+
+        let first = read(&ctx, &input).unwrap();
+        assert!(first.contains("1\tone") && first.contains("4\tfour"));
+
+        let second = read(&ctx, &input).unwrap();
+        assert!(
+            second.starts_with("[unchanged since previous Read in this session"),
+            "第二次同窗口读取必须回短桩，实得：{second}"
+        );
+        assert!(second.contains("4 lines"), "短桩必须带上返回行数：{second}");
+
+        // 显式 bypass：即使签名没变也重新返回全文。
+        let mut bypass = input.clone();
+        bypass["bypass_read_cache"] = json!(true);
+        let bypassed = read(&ctx, &bypass).unwrap();
+        assert!(bypassed.contains("1\tone"), "bypass 必须重放全文：{bypassed}");
+
+        // 文件变更后（长度变化即可，不依赖 mtime 精度）必须重新返回全文。
+        fs::write(&target, "one\ntwo\nthree\nfour\nfive\n").unwrap();
+        let third = read(&ctx, &input).unwrap();
+        assert!(
+            third.contains("5\tfive"),
+            "文件变更后必须重新返回全文：{third}"
+        );
+        assert!(!third.starts_with("[unchanged"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// BE-1 P1-6：把 >8KB 文件重写成 <512 字节必须被拦；显式 allow_truncate 才放行。
+    #[test]
+    fn write_blocks_catastrophic_truncation_of_large_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "lunac-write-truncate-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("large.txt");
+        fs::write(&target, "a".repeat(9_000)).unwrap();
+        let ctx = test_ctx();
+        let path = target.display().to_string();
+
+        let blocked = write(
+            &ctx,
+            &json!({ "file_path": path, "content": "tiny replacement" }),
+        )
+        .expect_err("大文件被重写成小载荷必须拒绝");
+        assert!(
+            blocked.contains("Refusing to overwrite") && blocked.contains("allow_truncate"),
+            "错误必须说明拦截原因与放行方式：{blocked}"
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap().len(), 9_000);
+
+        let allowed = write(
+            &ctx,
+            &json!({
+                "file_path": path,
+                "content": "tiny replacement",
+                "allow_truncate": true,
+            }),
+        )
+        .expect("显式 allow_truncate 必须放行");
+        assert!(allowed.starts_with("Wrote "));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "tiny replacement");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

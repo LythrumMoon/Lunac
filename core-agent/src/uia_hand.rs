@@ -729,12 +729,15 @@ mod tests {
         assert!(focus_window(-5).is_err());
     }
 
-    /// `DesktopUi` 属于 `DesktopFull`，绝不进入 `CodingCore`（核心工具仍是 18 件）。
+    /// `DesktopUi` 属于 `DesktopFull`，绝不进入 `CodingCore`（核心工具上限 18 件）。
     #[test]
     fn coding_core_excludes_desktop_ui_desktop_full_includes_it() {
         use crate::harness::{ToolProfile, CORE_TOOL_NAMES};
 
-        assert_eq!(CORE_TOOL_NAMES.len(), 18, "CodingCore 必须保持 18 件核心工具");
+        assert!(
+            CORE_TOOL_NAMES.len() <= 18,
+            "CodingCore 核心工具必须 <= 18 件"
+        );
         assert!(!ToolProfile::CodingCore.allows("DesktopUi"));
         assert!(ToolProfile::DesktopFull.allows("DesktopUi"));
 

@@ -399,7 +399,7 @@ pub fn handle_connection(mut stream: TcpStream, token: &str, root: &Path) -> io:
             stream.shutdown(Shutdown::Both).ok();
             return Ok(());
         }
-        return routes::agent::serve_ws(stream, slot, &request.headers);
+        return routes::agent::serve_ws(stream, slot, &request.headers, root);
     }
 
     if let Some(id) = path.strip_prefix("/ws/terminal/") {

@@ -84,13 +84,22 @@ mod imp {
     use windows::Win32::System::Pipes::CreatePipe;
     use windows::Win32::System::Threading::{
         CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
-        TerminateProcess, UpdateProcThreadAttribute, CREATE_NO_WINDOW,
+        GetExitCodeProcess, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+        CREATE_NO_WINDOW,
         EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
         PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
     };
 
     /// 输出缓冲上限（超出丢最早的）：Dart 每 120 ms 排空一次，正常远到不了这里。
     const MAX_PENDING_BYTES: usize = 256 * 1024;
+
+    /// ConPTY 子进程启动后观察窗口：无交互会话里 ConPTY 会「建成功、进程秒退」，
+    /// 这段时间内进程退出就认为伪终端不可用。
+    const CONPTY_PROBE_MS: u32 = 40;
+
+    /// `WaitForSingleObject` 的超时返回码（`windows` crate 暴露为 `WAIT_EVENT`）。
+    const WAIT_TIMEOUT: windows::Win32::Foundation::WAIT_EVENT =
+        windows::Win32::Foundation::WAIT_TIMEOUT;
 
     // ── 句柄所有权（P1-16）─────────────────────────────────────────────
     //
@@ -312,13 +321,17 @@ mod imp {
         path.is_file().then_some(path)
     }
 
-    /// shell 归一化：`cmd` / `cmd.exe`（大小写不敏感）⇒ `cmd`，其余（未知 / 空）⇒ `powershell`。
+    /// shell 归一化（Bug 8）：`cmd` / `cmd.exe`（大小写不敏感）⇒ `cmd`，
+    /// `powershell` / `pwsh` / `powershell.exe` ⇒ `powershell`，
+    /// **其余（缺省 / 空 / 未知）一律落到 `cmd`** —— 用户要的是 Windows 原生
+    /// `cmd.exe` 体验，默认值不再是 PowerShell。
     fn normalize_shell(value: Option<&str>) -> &'static str {
         match value.map(str::trim) {
-            Some(raw) if raw.eq_ignore_ascii_case("cmd") || raw.eq_ignore_ascii_case("cmd.exe") => {
-                "cmd"
-            }
-            _ => "powershell",
+            Some(raw) if raw.eq_ignore_ascii_case("powershell") => "powershell",
+            Some(raw) if raw.eq_ignore_ascii_case("powershell.exe") => "powershell",
+            Some(raw) if raw.eq_ignore_ascii_case("pwsh") => "powershell",
+            Some(raw) if raw.eq_ignore_ascii_case("pwsh.exe") => "powershell",
+            _ => "cmd",
         }
     }
 
@@ -341,12 +354,16 @@ mod imp {
         None
     }
 
-    /// `cmd.exe` 的启动命令行：`/Q` 关掉命令回显、`/K` 保持进程，
-    /// `chcp 65001` 让中文不乱码（ConPTY 与管道档共用）。
+    /// `cmd.exe` 的启动命令行（Bug 8）：只带 `/K`。
+    ///
+    /// 曾经的 `/Q /K chcp 65001>nul` 被去掉了：`/Q` 关掉命令回显后，用户敲的键
+    /// 在界面上根本看不见（像「终端不能输入」）；`chcp` 又顶掉了 cmd.exe 的
+    /// 原生开头。现在启动后就是真正的 `cmd.exe`：先打 `Microsoft Windows [版本 …]`
+    /// 横幅和 `C:\...>` 提示符，输入逐字回显、回车后打命令本身。
     fn cmd_shell() -> (PathBuf, String) {
         let exe = system32_path("cmd.exe")
             .unwrap_or_else(|| PathBuf::from("C:\\Windows\\System32\\cmd.exe"));
-        let command = format!("\"{}\" /Q /K chcp 65001>nul", exe.display());
+        let command = format!("\"{}\" /K", exe.display());
         (exe, command)
     }
 
@@ -358,10 +375,10 @@ mod imp {
         powershell_shell()
     }
 
-    /// 管道模式用的 shell：`cmd.exe /Q /K` 或 PowerShell（stdin 逐行读）。
+    /// 管道模式用的 shell：`cmd.exe /K` 或 PowerShell（stdin 逐行读）。
     ///
     /// 管道档没有伪终端，shell 必须自己从 stdin 读命令 —— 两者都满足；
-    /// 提示符（`D:\…>` / `PS D:\…>`）会自己打出来。
+    /// 提示符（`D:\…>` / `PS D:\…>`）与输入回显会自己打出来。
     fn pipe_shell(shell: &str) -> (PathBuf, String) {
         if shell == "cmd" {
             return cmd_shell();
@@ -448,7 +465,17 @@ mod imp {
             start_pipes(&cwd, shell)
         } else {
             match start_conpty(cols, rows, &cwd, shell) {
-                Ok(term) => Ok(term),
+                Ok(term) => {
+                    if conpty_died_immediately(&term) {
+                        // 伪终端「建成功、进程秒退」：在无交互会话里 ConPTY 会静默失败。
+                        // 必须拆掉这具尸体再走管道档，否则用户刚打开终端就看到「进程已退出」。
+                        warning = "伪终端启动后立即退出，已改用管道模式".into();
+                        close(term);
+                        start_pipes(&cwd, shell)
+                    } else {
+                        Ok(term)
+                    }
+                }
                 Err(reason) => {
                     warning = reason;
                     start_pipes(&cwd, shell)
@@ -543,7 +570,7 @@ mod imp {
                 attributes,
                 0,
                 PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
-                Some(&pty as *const HPCON as *const c_void),
+                Some(pty.0 as *const c_void),
                 size_of::<HPCON>(),
                 None,
                 None,
@@ -593,6 +620,30 @@ mod imp {
                 shell,
             ))
         }
+    }
+
+    /// 探测刚起的 ConPTY 子进程是否「秒退」。
+    ///
+    /// 无交互 / 无桌面会话里 `CreatePseudoConsole` 会返回句柄，子进程却立刻退出，
+    /// 界面随后就显示「进程已退出」。这里等 [`CONPTY_PROBE_MS`]：
+    /// 返回 `true` 表示进程在窗口期内结束（或已退出但还没回收），调用方应拆掉它改走管道档。
+    fn conpty_died_immediately(term: &Term) -> bool {
+        let waited = term
+            .process
+            .with(|handle| unsafe { WaitForSingleObject(handle, CONPTY_PROBE_MS) });
+        let Ok(code) = waited else {
+            // 句柄已关：进程肯定不在了，但那是别的原因，不必再回退。
+            return false;
+        };
+        if code == WAIT_TIMEOUT {
+            return false;
+        }
+        // 返回 WAIT_OBJECT_0 说明进程在窗口期内结束（headless 会话里 ConPTY 就是这样静默失败）。
+        if let Ok(handle) = term.process.with(|value| value) {
+            let mut exit_code = 0u32;
+            let _ = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        }
+        true
     }
 
     /// 管道档：shell 的 stdin/stdout 走匿名管道（逐行执行，状态保留）。
@@ -765,7 +816,14 @@ mod imp {
         if data.is_empty() {
             return json!({ "ok": true, "id": id, "error": "" }).to_string();
         }
-        let bytes = data.as_bytes();
+        // 管道模式下 xterm.js 回车发的是裸 `\r`，但 cmd.exe / PowerShell 读 stdin 管道必须见到 `\r\n` 才执行。
+        let normalized: String;
+        let bytes = if echo_buffer.is_some() && data.contains('\r') {
+            normalized = data.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n");
+            normalized.as_bytes()
+        } else {
+            data.as_bytes()
+        };
         // 阻塞写：一次按键只有几个字节，管道几乎不会满。
         let written = input.with(|handle| {
             let mut written = 0u32;
@@ -1046,7 +1104,8 @@ mod imp {
             assert!(listed["sessions"].as_array().unwrap().is_empty());
         }
 
-        /// CMD-072：shell 归一化 —— `cmd`（大小写不敏感），其余一律 PowerShell。
+        /// CMD-072 + Bug 8：shell 归一化 —— 缺省 / 空 / 未知一律 `cmd`（Windows 原生
+        /// 体验），显式 `powershell` / `pwsh` 仍然支持。
         #[test]
         fn shell_names_are_normalized() {
             assert_eq!(normalize_shell(Some("cmd")), "cmd");
@@ -1055,9 +1114,38 @@ mod imp {
             assert_eq!(normalize_shell(Some("cmd.exe")), "cmd");
             assert_eq!(normalize_shell(Some("powershell")), "powershell");
             assert_eq!(normalize_shell(Some("PowerShell")), "powershell");
-            assert_eq!(normalize_shell(Some("")), "powershell");
-            assert_eq!(normalize_shell(Some("bash")), "powershell");
-            assert_eq!(normalize_shell(None), "powershell");
+            assert_eq!(normalize_shell(Some("powershell.exe")), "powershell");
+            assert_eq!(normalize_shell(Some("pwsh")), "powershell");
+            assert_eq!(normalize_shell(Some("PWSH")), "powershell");
+            // Bug 8：默认值从 PowerShell 改成 cmd。
+            assert_eq!(normalize_shell(Some("")), "cmd");
+            assert_eq!(normalize_shell(Some("   ")), "cmd");
+            assert_eq!(normalize_shell(Some("bash")), "cmd");
+            assert_eq!(normalize_shell(None), "cmd");
+        }
+
+        /// Bug 8：`cmd.exe` 只带 `/K` —— 不加 `/Q`（它会吞掉输入回显，
+        /// 让用户以为终端不能打字），也不拿 `chcp` 顶掉原生横幅。
+        #[test]
+        fn cmd_shell_command_line_keeps_echo_and_banner() {
+            let (exe, command) = cmd_shell();
+            assert!(
+                exe.to_string_lossy().to_lowercase().ends_with("cmd.exe"),
+                "cmd shell 必须指向 cmd.exe：{}",
+                exe.display()
+            );
+            assert!(
+                command.ends_with("\" /K"),
+                "命令行必须只带 /K：{command}"
+            );
+            assert!(
+                !command.to_lowercase().contains("/q"),
+                "不能再带 /Q（会关掉输入回显）：{command}"
+            );
+            assert!(
+                !command.to_lowercase().contains("chcp"),
+                "不能再带 chcp（会顶掉 cmd.exe 的原生横幅）：{command}"
+            );
         }
 
         /// 真起一个 shell，打一条命令，确认回显能从缓冲里读回来。

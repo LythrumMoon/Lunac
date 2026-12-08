@@ -435,27 +435,30 @@ pub const TOOL_PROFILE_ENV: &str = "LUNAC_TOOL_PROFILE";
 /// Keep this list and `tools::defs()` PascalCase names in sync. Desktop-only tools
 /// (`PetControl`, `Preview`, `Image*`, `Screenshot`, `ComputerUse`, `DesktopUi`,
 /// `WebBrowser`, `Cron*`, `Task*`, `PushNotification`, `SendUserFile`,
-/// `AskUserQuestion`, `Enter/ExitPlanMode`, `Enter/ExitWorktree`, `ListPeers`,
-/// `SendMessage`, `SetWorkspace`, bridge/resource/plugin tools) are intentionally omitted.
-pub const CORE_TOOL_NAMES: [&str; 18] = [
+/// `Enter/ExitPlanMode`, `Enter/ExitWorktree`, `ListPeers`, `SendMessage`,
+/// `SetWorkspace`, `NotebookEdit`, `SandboxExec`, `SessionSearch`, `MemorySearch`,
+/// bridge/resource/plugin tools) are intentionally omitted.
+///
+/// 17 entries: the hard ceiling is 18, and dropping `EnterPlanMode` / `ExitPlanMode`
+/// keeps a read-only planning phase from re-introducing desktop approval cards.
+pub const CORE_TOOL_NAMES: [&str; 17] = [
     "Read",
     "Write",
     "Edit",
     "ApplyPatch",
-    "NotebookEdit",
     "Glob",
     "Grep",
     "Cmd",
     "PowerShell",
-    "SandboxExec",
-    "Agent",
     "TodoWrite",
     "TaskPhase",
+    "Agent",
     "Skill",
-    "SessionSearch",
-    "MemorySearch",
-    "LSP",
     "RepoMap",
+    "LSP",
+    "WebSearch",
+    "WebFetch",
+    "AskUserQuestion",
 ];
 
 /// Scenario-aware tool surface. `DesktopFull` is the default and keeps every tool
@@ -475,11 +478,13 @@ impl ToolProfile {
         Self::parse(std::env::var(TOOL_PROFILE_ENV).ok().as_deref())
     }
 
-    /// Pure parser: `coding` (or `core`) selects `CodingCore`; everything else,
-    /// including unset and `full`, selects `DesktopFull`.
+    /// Pure parser: `coding_core` / `coding-core` / `coding` / `core` selects
+    /// `CodingCore`; everything else, including unset and `full`, selects `DesktopFull`.
     pub fn parse(raw: Option<&str>) -> Self {
         match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-            Some("coding") | Some("core") => ToolProfile::CodingCore,
+            Some("coding_core") | Some("coding-core") | Some("coding") | Some("core") => {
+                ToolProfile::CodingCore
+            }
             _ => ToolProfile::DesktopFull,
         }
     }
@@ -2629,8 +2634,35 @@ mod tests {
         assert_eq!(ToolProfile::parse(Some("turbo")), ToolProfile::DesktopFull);
         assert_eq!(ToolProfile::parse(Some("coding")), ToolProfile::CodingCore);
         assert_eq!(ToolProfile::parse(Some(" CODING ")), ToolProfile::CodingCore);
+        assert_eq!(
+            ToolProfile::parse(Some("coding_core")),
+            ToolProfile::CodingCore,
+            "宿主实际注入的值是 coding_core"
+        );
+        assert_eq!(
+            ToolProfile::parse(Some("CODING-CORE")),
+            ToolProfile::CodingCore
+        );
 
-        for keep in ["Read", "ApplyPatch", "Agent", "SandboxExec", "LSP", "RepoMap"] {
+        for keep in [
+            "Read",
+            "Write",
+            "Edit",
+            "ApplyPatch",
+            "Glob",
+            "Grep",
+            "Cmd",
+            "PowerShell",
+            "TodoWrite",
+            "TaskPhase",
+            "Agent",
+            "Skill",
+            "RepoMap",
+            "LSP",
+            "WebSearch",
+            "WebFetch",
+            "AskUserQuestion",
+        ] {
             assert!(ToolProfile::DesktopFull.allows(keep));
             assert!(ToolProfile::CodingCore.allows(keep), "{keep} 必须保留");
         }
@@ -2638,7 +2670,7 @@ mod tests {
             "Preview",
             "PetControl",
             "ComputerUse",
-            // DesktopUi（CMD-093）：桌面窗口树只属于 DesktopFull；CodingCore 的 18 件
+            // DesktopUi（CMD-093）：桌面窗口树只属于 DesktopFull；CodingCore 的 17 件
             // 核心工具不碰用户桌面（测试见 `uia_hand::tests`，这里再钉一次名字漂移）。
             "DesktopUi",
             "WebBrowser",
@@ -2646,12 +2678,16 @@ mod tests {
             "TaskEnqueue",
             "Screenshot",
             "SendUserFile",
-            "AskUserQuestion",
             "EnterPlanMode",
+            "ExitPlanMode",
             "EnterWorktree",
             "ListPeers",
             "SendMessage",
             "SetWorkspace",
+            "NotebookEdit",
+            "SandboxExec",
+            "SessionSearch",
+            "MemorySearch",
         ] {
             assert!(ToolProfile::DesktopFull.allows(drop));
             assert!(!ToolProfile::CodingCore.allows(drop), "{drop} 必须剔掉");
@@ -2683,10 +2719,44 @@ mod tests {
             .iter()
             .filter_map(|d| d.get("name").and_then(Value::as_str).map(str::to_string))
             .collect();
-        for keep in ["Read", "ApplyPatch", "Agent"] {
+        assert!(
+            filtered.len() <= 18,
+            "CodingCore 工具数必须 <= 18，实得 {}",
+            filtered.len()
+        );
+        for keep in [
+            "Read",
+            "Write",
+            "Edit",
+            "ApplyPatch",
+            "Glob",
+            "Grep",
+            "Cmd",
+            "PowerShell",
+            "TodoWrite",
+            "TaskPhase",
+            "Agent",
+            "RepoMap",
+            "LSP",
+            "WebSearch",
+            "WebFetch",
+            "AskUserQuestion",
+        ] {
             assert!(real_names.iter().any(|n| n == keep), "{keep} 必须保留");
         }
-        for drop in ["Preview", "PetControl", "ComputerUse", "CronCreate"] {
+        for drop in [
+            "Preview",
+            "PetControl",
+            "ComputerUse",
+            "CronCreate",
+            "NotebookEdit",
+            "SandboxExec",
+            "SessionSearch",
+            "MemorySearch",
+            "EnterPlanMode",
+            "ExitPlanMode",
+            "WebBrowser",
+        ] {
             assert!(real_names.iter().all(|n| n != drop), "{drop} 必须剔掉");
         }
         assert!(

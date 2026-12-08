@@ -239,7 +239,10 @@ pub(crate) const SUMMARY_MIN_DROPPED_MSGS: usize = 4;
 /// 紧急水位 `DROP_RATIO` 不受此限（那时不压可能直接 400，安全性优先）。
 pub(crate) const SUMMARY_MIN_SUMMARY_DROPPED_MSGS: usize = 6;
 /// 摘要输出上限。**压得短是刻意的**：摘要是要长期留在上下文里的，比原文更贵。
-pub(crate) const SUMMARY_MAX_OUTPUT_TOKENS: u32 = 3072;
+///
+/// 2026-12（CMD-131C）：3072 → 6144。3072 在结构化的九段摘要 + 结尾结论段上经常
+/// 触顶，导致「结构化结论 0 条」；先给足初始额度，真触顶再按下面的逻辑翻倍到 12288。
+pub(crate) const SUMMARY_MAX_OUTPUT_TOKENS: u32 = 6144;
 /// 摘要请求的**单次**超时（秒）。
 ///
 /// 必须单独设：共享的 `cfg.client` 超时是 `REQUEST_TIMEOUT_SECS`(1800s)，那是给流式主请求的。
@@ -2084,6 +2087,7 @@ pub(crate) fn summarize_dropped(
     //   ③ 输出触顶（out_tokens == max_tokens）⇒ 结构化结论段在输出末尾，极可能被截断 ⇒ 翻倍重试。
     // ③ 是 2026-11-04 补的：实测 3 次摘要压缩全部「结构化结论 0 条」且输出恰好 1024 tokens，
     // 模型根本没机会写到末尾的 JSON 段；此前只在「空摘要」时重试，截断完全看不见。
+    // 2026-12：初始额度提到 6144；触顶后仍翻倍到 12288（绝不拿同一个上限重试）。
     let mut max_tokens = SUMMARY_MAX_OUTPUT_TOKENS;
     let mut retried_thinking = false;
     let mut retried_empty = false;

@@ -209,17 +209,19 @@ const BASE_MAX_TOKENS: u32 = 8192;
 /// 请求总超时（含流式读取整段响应）
 const REQUEST_TIMEOUT_SECS: u64 = 1800;
 const CONNECT_TIMEOUT_SECS: u64 = 30;
-/// SSE 流**相邻两次读**之间的静默上限（CMD-028 P1-25，2026-12-27；CMD-100 收紧到 75s）。
+/// SSE 流**相邻两次读**之间的静默上限（CMD-028 P1-25，2026-12-27；BE-1 P1-7 收紧到 60s）。
 ///
 /// 与 [`REQUEST_TIMEOUT_SECS`] 分工不同：那个是「整个请求」的天花板，这个是「对端多久不
 /// 吐新字节就算死了」。没有它，一条半开的 TCP（NAT 超时 / 对端进程被挂起）会让读循环
 /// **无限阻塞**，界面上表现为「一直转圈、永不结束」；而只有总超时的话，得等 30 分钟。
-/// 75s 仍覆盖一次长时间的思考（thinking 期间上游本来就可能几十秒不吐 delta）。
-const SSE_READ_TIMEOUT_SECS: u64 = 75;
-/// HTTP **响应头（TTFB）** 上限（CMD-100）：`send()` 超过 90s 还没拿到响应头就判为
-/// 瞬时失败，交给 `transient_attempt < MAX_API_RETRIES` 的退避重试环，而不是干等
-/// [`REQUEST_TIMEOUT_SECS`]（1800s）—— Trial 7&8 实测出现过 243s–1800s 的静默挂起。
-const HEADER_TIMEOUT_SECS: u64 = 90;
+/// 60s 仍覆盖一次长时间的思考（thinking 期间上游本来就可能几十秒不吐 delta），同时让
+/// 收口轮被卡住时能比旧值快一倍恢复 / 重试。
+const SSE_READ_TIMEOUT_SECS: u64 = 60;
+/// HTTP **响应头（TTFB）** 上限（CMD-100；BE-1 P1-7 收紧到 45s）：`send()` 超过 45s
+/// 还没拿到响应头就判为瞬时失败，交给 `transient_attempt < MAX_API_RETRIES` 的退避
+/// 重试环，而不是干等 [`REQUEST_TIMEOUT_SECS`]（1800s）—— Trial 7&8 实测出现过
+/// 243s–1800s 的静默挂起。
+const HEADER_TIMEOUT_SECS: u64 = 45;
 /// 收口轮）；结论与那个数字**无关** —— 它量的是「动到前缀末尾的块结构会怎样」：
 ///
 /// 追加 `text` 块（2026-09-20 单变量实测，不得回退）。
@@ -1527,7 +1529,7 @@ Relative paths resolve against your working directory.";
 ///
 /// 为什么另起一份而不是切 `SYSTEM_PROMPT` + `PERSONA_AND_STYLE`：后者里写满了桌面专用工具
 /// （Preview / ComputerUse / WebBrowser / 桌宠 / 定时任务 / 通知等）。`CodingCore` 的工具面只有
-/// 18 件核心编码工具（见 `harness::CORE_TOOL_NAMES`），再把桌面说明发过去只会让模型调用
+/// 17 件核心编码工具（见 `harness::CORE_TOOL_NAMES`），再把桌面说明发过去只会让模型调用
 /// 不存在的工具、并白白占掉固定前缀。这一份刻意保持短（目标 < 10k 字符含环境块与技能清单）。
 const CODING_CORE_SYSTEM_PROMPT: &str = "You are Lunac's built-in coding agent, running headless on Windows. \
 Answer in the user's language and keep it concise. You can inspect and modify the local machine with the \
@@ -1560,20 +1562,21 @@ at once.\n\
 ## Tools\n\
 - Read / Grep / Glob: inspect files, search content, and list paths. Read returns a bounded window; use \
 offset/limit for large files and read the whole function before changing it.\n\
-- Edit / Write / ApplyPatch / NotebookEdit: modify files. ApplyPatch is the batched form: one patch can \
-update many files and many hunks; it validates everything before writing and rolls back on failure. Use \
-it whenever a change spans 2+ edits.\n\
-- Cmd / PowerShell / SandboxExec: run commands. Cmd uses cmd.exe; PowerShell is better for cmdlets and \
-.ps1 syntax. Long-running commands are killed on timeout. NEVER pipe into an interactive pager such as \
-`| more` or `less` -- output is already captured non-interactively and a pager will hang until timeout.\n\
+- Edit / Write / ApplyPatch: modify files. ApplyPatch is the batched form: one patch can update many \
+files and many hunks; it validates everything before writing and rolls back on failure. Use it whenever a \
+change spans 2+ edits.\n\
+- Cmd / PowerShell: run commands. Cmd uses cmd.exe; PowerShell is better for cmdlets and .ps1 syntax. \
+Long-running commands are killed on timeout. NEVER pipe into an interactive pager such as `| more` or \
+`less` -- output is already captured non-interactively and a pager will hang until timeout.\n\
 - Agent: launch an isolated subagent with its own context. Use ONE subagent by default; when 2+ \
 independent subtasks exist, launch them in the SAME assistant turn in parallel (never serially) and give \
 each a precise task and expected report. The subagent cannot see this conversation or ask the user.\n\
 - TodoWrite / TaskPhase: for a multi-step task, first write the full todo plan, then execute it in this \
 same turn. Use TaskPhase(start/done) around each todo so the UI shows progress; the final answer is the \
 summary, not a progress report.\n\
-- Skill / SessionSearch / MemorySearch / LSP / RepoMap: load a skill, search past sessions or memory, \
-get language-server diagnostics, or map the repository. Use them when they save guessing.\n\
+- Skill / WebSearch / WebFetch / AskUserQuestion / LSP / RepoMap: load a skill, search or fetch the web, \
+ask the user one clarifying question, get language-server diagnostics, or map the repository. Use them \
+only when they save guessing.\n\
 \n\
 ## Editing discipline\n\
 - Preserve what you did not mean to change: encoding/BOM rules, CRLF vs LF, indentation, trailing \
@@ -2088,13 +2091,21 @@ fn build_system_prompt(
             persona_block(persona)
         ),
         // CodingCore：只发核心编码规则；桌面专用工具段（Preview / 图像 / 浏览器 / 桌宠 /
-        // 定时任务 / 通知等）整体省略（CMD-085）。
-        harness::ToolProfile::CodingCore => format!(
-            "{CODING_CORE_SYSTEM_PROMPT}{}{env}{skills}",
-            persona_block(persona)
-        ),
+        // 定时任务 / 通知等）整体省略（CMD-085）。最后再套一道 < 10,000 字符的硬上限：
+        // 用户人格 / 技能清单 / 环境块都是外部输入，不能靠「默认很小」来保证固定前缀。
+        harness::ToolProfile::CodingCore => {
+            let prompt = format!(
+                "{CODING_CORE_SYSTEM_PROMPT}{}{env}{skills}",
+                persona_block(persona)
+            );
+            prompt.chars().take(CODING_CORE_MAX_PROMPT_CHARS).collect()
+        }
     }
 }
+
+/// `CodingCore` 系统提示词的硬上限（字符）。取 9,999 是为了严格满足 `< 10,000`；
+/// `take` 按 `char` 截断，不会切开 UTF-8。
+const CODING_CORE_MAX_PROMPT_CHARS: usize = 9_999;
 
 /// 上下文块（长期记忆）的表头。
 ///
@@ -2815,19 +2826,21 @@ fn turn_memory_scope(msg: &Value) -> tools::MemoryScope {
 /// `budget_tokens < max_tokens`（见 `max_tokens_for`）。
 const THINKING_BUDGET: u32 = 8192;
 
-/// CMD-078：思考力度档位对应的 `budget_tokens`。
+/// CMD-078 / BE-1 P0-2：思考力度档位对应的**硬上限** `budget_tokens`。
 ///
-/// `off` 直接关档（预算 0）；`low` / `medium` / `high` 分别给 2048 / 4096 / 12288
-/// （CMD-084 P1-5 校准：`medium` 从 8192 降到 4096，`high` 从 24576 降到 12288，
-/// 避免只读审计类任务把 4–8 分钟花在冗长链式思考上）。
+/// `off` 直接关档（预算 0）；`low` / `medium` / `high` 分别给 1536 / 4096 / 8192。
+/// 这些是**上限而不是建议**：端点若真的按它计费，思考最多只能吃掉这么多，剩下的
+/// `max_tokens` 一定留给答复与 `tool_use` 的 JSON 参数（见 [`request_max_tokens`]）。
+/// 旧值（2048 / 4096 / 12288）会让 `high` 档把单步预算推到 4–8 分钟，且没有给
+/// 工具入参留出稳定的余量 —— BE-1 把 `low` 进一步压到 1536，`high` 收到 8192。
 /// `medium` 不再等于历史默认 `THINKING_BUDGET` —— 未传力度时仍保留旧的 8192 开档。
 /// `off` 档的预算值（0）。开档预算只由 `low` / `medium` / `high` 使用；这个常量
 /// 仅用于把「off = 0」的校准钉进单测。
 #[cfg(test)]
 const THINKING_EFFORT_OFF: u32 = 0;
-const THINKING_EFFORT_LOW: u32 = 2_048;
+const THINKING_EFFORT_LOW: u32 = 1_536;
 const THINKING_EFFORT_MEDIUM: u32 = 4_096;
-const THINKING_EFFORT_HIGH: u32 = 12_288;
+const THINKING_EFFORT_HIGH: u32 = 8_192;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Thinking {
@@ -2908,7 +2921,7 @@ impl Thinking {
 /// 只读 `explore` 子代理的思考档（CMD-084 P0-1）。
 ///
 /// 只读审计的产出是「路径 + 结论」，不需要父代理同等级的预算：父代理 `medium` /
-/// `high` 时降到 `low`（2048），父代理本来就是 `low` / `off` 时直接关档。别的角色
+/// `high` 时降到 `low`（1536），父代理本来就是 `low` / `off` 时直接关档。别的角色
 /// （coding / review / research / general）保持父代理的档位 —— 它们要写代码、跑测试，
 /// 思考被砍会直接变成返工。
 fn subagent_thinking_plan(role: subagent_role::Role, parent: Thinking) -> Thinking {
@@ -2933,6 +2946,27 @@ fn subagent_thinking_plan(role: subagent_role::Role, parent: Thinking) -> Thinki
 /// 是纯浪费（写出去的半截照样按输出计费）。端点侧上限是 384K，余量给到 16384 仍远低于它。
 const THINKING_HEADROOM_TOKENS: u32 = 16_384;
 
+/// BE-1 P0-2：无论端点能力上限如何收紧，开档时都必须给答复 / `tool_use` 留出的
+/// **硬余量**。`budget_tokens` 只约束思考，但它与工具入参共用同一个 `max_tokens`
+/// 池子；剩下的额度低于这个数时，模型会在写 `Write` / `ApplyPatch` 的大段 JSON
+/// 时被截断（`stage2-ood-01`）。所以 [`request_max_tokens`] 在套用端点上限之后，
+/// 还要用 `budget + 8192` 做下界。
+const THINKING_MIN_ANSWER_TOKENS: u32 = 8_192;
+
+/// 开档时 `max_tokens` 的绝对下限：即使 `low` 档的预算只有 1536，整套池子也不低于
+/// 16,384 —— 一次 `ApplyPatch` / `Write` 的 JSON 参数本身就可能上万 token。
+const THINKING_MIN_ENABLED_MAX_TOKENS: u32 = 16_384;
+
+/// 开档时 `max_tokens` 的最低值：`budget + 8192` 与 16,384 取较大者。
+fn required_max_tokens(plan: Thinking) -> u32 {
+    match plan {
+        Thinking::Budget(n) => n
+            .saturating_add(THINKING_MIN_ANSWER_TOKENS)
+            .max(THINKING_MIN_ENABLED_MAX_TOKENS),
+        _ => BASE_MAX_TOKENS,
+    }
+}
+
 /// 端点要求 `budget_tokens < max_tokens`，故开档必须抬高 max_tokens，
 /// 否则 8192 的预算配 8192 的上限会被判参数非法。
 ///
@@ -2952,7 +2986,7 @@ fn max_tokens_for(plan: Thinking) -> u32 {
 /// `thinking.budget_tokens` 时（`opencode.ai/inference/go`、DeepSeek 等），模型会把
 /// 整个池子一路写满 —— Stage 1 实测出现过单步 20,347 输出 token / 175s 的失控。
 /// 所以这里再套一层 `ModelCapabilities::infer` 推出的硬顶：
-/// `off/low => 8192`、`medium => 12288`、`high => 16384`。
+/// `off => 8192`、`low => 12288`、`medium => 16384`、`high => 24576`。
 /// 取 `min` 而不是直接替换：支持预算的端点仍保留原有的余量语义，未来放宽上限只需
 /// 改 `transport.rs` 一处。
 fn request_max_tokens(model: &str, endpoint: &str, plan: Thinking) -> u32 {
@@ -2965,7 +2999,11 @@ fn request_max_tokens(model: &str, endpoint: &str, plan: Thinking) -> u32 {
     };
     let caps = transport::ModelCapabilities::infer(model, endpoint, effort);
     let tuning = transport::RequestTuning::from_capabilities(&caps, effort);
-    max_tokens_for(plan).min(tuning.max_tokens)
+    // BE-1 P0-2：端点能力上限可以收紧总池子，但**不能把答复余量压到
+    // `budget + 8192` 以下** —— 否则思考会把 `tool_use` 的 JSON 挤断。
+    max_tokens_for(plan)
+        .min(tuning.max_tokens)
+        .max(required_max_tokens(plan))
 }
 
 /// CMD-086：把当前 Turn 进度原子写入 `LUNAC_CHECKPOINT_FILE`（未设置 = 零开销）。
@@ -3076,6 +3114,9 @@ fn retry_delay_ms(attempt: usize, retry_after_secs: Option<u64>) -> u64 {
 
 /// 上报一次「瞬时失败 → 退避重试」：前端据此显示状态文案（`system/api_retry`），
 /// 同时写进 agent 自己的落盘日志。**进日志的文本必须过 `mask_secrets`**（规则 20）。
+///
+/// `reason` 里的网络错误由 [`describe_reqwest_error`] 展开过 `source()` 链
+/// （DNS / TLS / 连接重置 / 代理拒连 / 上游超时 在日志里必须能分开看）。
 fn emit_api_retry(attempt: usize, status: Option<u16>, delay_ms: u64, reason: &str) {
     emit(json!({
         "type": "system",
@@ -3090,6 +3131,52 @@ fn emit_api_retry(attempt: usize, status: Option<u16>, delay_ms: u64, reason: &s
         status.map(|s| s.to_string()).unwrap_or_else(|| "-".into()),
         log::mask_secrets(reason)
     ));
+}
+
+/// 把错误的 `source()` 因果链摊平成 `a -> b -> c`。
+///
+/// **为什么需要**：`reqwest::Error` 的 `Display` 只给最外层的
+/// 「error sending request」，真正能区分 DNS 解析失败 / TLS 握手失败 /
+/// 连接被重置 / 代理拒连 的是 `source()` 里那几层（hyper → io → rustls / hickory）。
+/// 不展开的话落盘日志全是同一句话，事后无从判断该改网络、改证书还是改代理。
+///
+/// 链上空/重复的一环会跳过（reqwest 有时把同一句话包两层）；带 `max` 上限，
+/// 防止异常错误源构出环或无限深。
+fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    const MAX_DEPTH: usize = 8;
+    let mut chain: Vec<String> = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(e) = cur {
+        if chain.len() >= MAX_DEPTH {
+            break;
+        }
+        let text = e.to_string();
+        if !text.is_empty() && chain.last() != Some(&text) {
+            chain.push(text);
+        }
+        cur = e.source();
+    }
+    chain.join(" -> ")
+}
+
+/// `reqwest::Error` 的日志形态：外套一层「(超时) / (连接) / (请求构造)」分类标签，
+/// 后接 [`format_error_chain`] 的完整因果链。分类标签用的是 reqwest 自带的
+/// `is_timeout` / `is_connect` / `is_builder`，比猜字符串可靠。
+fn describe_reqwest_error(err: &reqwest::Error) -> String {
+    let kind = if err.is_timeout() {
+        "超时"
+    } else if err.is_connect() {
+        "连接"
+    } else if err.is_builder() {
+        "请求构造"
+    } else if err.is_request() {
+        "请求"
+    } else if err.is_body() || err.is_decode() {
+        "响应体"
+    } else {
+        "网络"
+    };
+    format!("{}: {}", kind, format_error_chain(err))
 }
 
 
@@ -3271,21 +3358,22 @@ fn stream_verdict(
     StreamVerdict::Ok
 }
 
-// ── 截断 tool_use 的有界自动恢复（CMD-087）────────────────────────────
+// ── 截断/非法 tool_use 的有界自动恢复（CMD-087）──────────────────────
 //
 // `stage2-ood-01`：模型把 `max_tokens` 耗在长 thinking + `Write` 上时，工具入参会以
 // 半截 JSON 到达（`EOF while parsing a string`）。旧实现直接 `finish_error` 结束整个
 // 回合，用户任务白丢。这里的处置是**先自愈、只兜底两次**：不在流上重试（已经吐给前端
-// 的内容会重复），而是追加一条简短的 user 纠偏消息，让模型精简思考后重发同一调用。
+// 的内容会重复），而是追加一条简短的 user 纠偏消息，让模型精简思考后把大写入拆小重发。
 
-/// 每个回合最多自动恢复几次被截断的 `tool_use`；用完才退回 `finish_error`。
+/// 每个回合最多连续自动恢复几次被截断/非法的 `tool_use`；用完才退回 `finish_error`。
 const MAX_TRUNCATED_TOOL_RECOVERIES: usize = 2;
 
 /// 这次 JSON 解析失败是否属于「输出被长度上限截断」。
 ///
 /// `stop_reason == max_tokens` 是最强证据；部分兼容端点不回报它，但 serde 的 EOF 类
 /// 错误（`EOF while parsing ...` / `unexpected end of ...` / `unterminated ...`）
-/// 同样只会在字节流被截断时出现。其它 JSON 语法错误（如多余的逗号）**不**恢复。
+/// 同样只会在字节流被截断时出现。它只用来给恢复消息定性（截断 vs 语法非法）；
+/// 两类失败都**不执行**、都走同一条有界恢复路径。
 fn is_truncated_tool_failure(error: &str, stop_reason: Option<&str>) -> bool {
     if stop_reason.is_some_and(|s| s.eq_ignore_ascii_case("max_tokens")) {
         return true;
@@ -3298,18 +3386,28 @@ fn is_truncated_tool_failure(error: &str, stop_reason: Option<&str>) -> bool {
 
 /// 有界恢复决策（纯函数，便于单测）：返回要追加的 user 消息；`None` = 不恢复。
 ///
-/// `attempts` 是本回合**已经恢复过**的次数：0/1 允许恢复（第 1、2 次），2 起用尽。
-fn truncated_tool_recovery(
+/// `attempts` 是本回合**连续**已经恢复过的次数：0/1 允许恢复（第 1、2 次），2 起用尽
+/// （第 3 次连续失败才退回 `finish_error`）。只要中间有一轮工具参数成功解析，调用方
+/// 就会把计数清零 —— 「连续」是严格意义上的连续。
+///
+/// 截断（`max_tokens` / EOF）与其它 JSON 语法错误都恢复：坏调用永不执行，让模型自己
+/// 把大写入拆小重发，比整轮 `error_during_execution` 划算得多。
+fn tool_json_recovery(
     tool: &str,
     error: &str,
     stop_reason: Option<&str>,
     attempts: usize,
 ) -> Option<String> {
-    if attempts >= MAX_TRUNCATED_TOOL_RECOVERIES || !is_truncated_tool_failure(error, stop_reason) {
+    if attempts >= MAX_TRUNCATED_TOOL_RECOVERIES {
         return None;
     }
+    let reason = if is_truncated_tool_failure(error, stop_reason) {
+        format!("被输出长度上限截断（{error}）")
+    } else {
+        format!("不是合法 JSON（{error}）")
+    };
     Some(format!(
-        "上一轮工具调用（{tool}）因输出长度上限被截断，参数 JSON 不完整，未执行。请大幅精简思考过程，直接重发该工具调用（若文件较长，可先写骨架再用 ApplyPatch 分段补全）。"
+        "上一轮工具调用（{tool}）的参数 {reason}，本次调用未执行。请勿原样重发这一大段调用：先大幅精简思考过程，再把大文件写入拆成多次较小的增量 ApplyPatch 或 Edit 调用（先写骨架，再分段补全；每次只改一小块）。"
     ))
 }
 
@@ -3348,7 +3446,7 @@ impl Cfg {
         let endpoint = format!("{}/v1/messages", base.trim_end_matches('/'));
         let client = build_http_client(&endpoint, CONNECT_TIMEOUT_SECS, REQUEST_TIMEOUT_SECS)?;
 
-        let extra_headers = resolve_extra_headers(&model);
+        let extra_headers = resolve_extra_headers(&model, &base);
 
         Ok(Self {
             client,
@@ -3566,10 +3664,37 @@ fn read_extra_headers_from(path: &Path) -> Option<Vec<(String, String)>> {
     Some(headers)
 }
 
+/// BE-1 P0-3：给 `opencode.ai` 端点自动补 `x-opencode-session`。
+///
+/// opencode 的 Go 网关在 Anthropic 兼容接口上要求这个会话头，缺了直接回
+/// `MissingSessionID`。用户不配置 `extra_headers` 时也必须能跑通，所以这里在
+/// 「解析完配置头、加进请求之前」补一条默认值：
+///   · 只对 `base_url`（大小写不敏感）包含 `opencode.ai` 的端点生效；
+///   · 已经显式配置了同名头（大小写不敏感）就**不重复添加**，配置永远优先；
+///   · 其它端点（DeepSeek / Anthropic / 本地）不注入，保持原请求逐字节不变。
+fn with_default_extra_headers(
+    headers: Vec<(String, String)>,
+    base_url: &str,
+    session: &str,
+) -> Vec<(String, String)> {
+    if !base_url.to_ascii_lowercase().contains("opencode.ai") {
+        return headers;
+    }
+    if headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("x-opencode-session"))
+    {
+        return headers;
+    }
+    let mut out = headers;
+    out.push(("x-opencode-session".to_string(), session.to_string()));
+    out
+}
+
 /// 本次运行的附加头：占位符已替换，拿不到值的整条丢弃。
-fn resolve_extra_headers(model: &str) -> Vec<(String, String)> {
+fn resolve_extra_headers(model: &str, base_url: &str) -> Vec<(String, String)> {
     let session = session_id();
-    raw_extra_headers()
+    let headers: Vec<(String, String)> = raw_extra_headers()
         .iter()
         .filter_map(|(name, value)| match substitute_placeholders(value, session, model) {
             Some(resolved) if !resolved.trim().is_empty() => {
@@ -3580,7 +3705,8 @@ fn resolve_extra_headers(model: &str) -> Vec<(String, String)> {
                 None
             }
         })
-        .collect()
+        .collect();
+    with_default_extra_headers(headers, base_url, session)
 }
 
 /// 发往模型端点的 POST 构造器（摘要 / 复盘 / 主请求共用同一个客户端与端点）。
@@ -3597,7 +3723,10 @@ fn model_post(cfg: &Cfg) -> reqwest::blocking::RequestBuilder {
 
 #[cfg(test)]
 mod extra_headers_tests {
-    use super::{parse_extra_headers, read_extra_headers_from, substitute_placeholders};
+    use super::{
+        parse_extra_headers, read_extra_headers_from, substitute_placeholders,
+        with_default_extra_headers,
+    };
 
     /// 临时目录里放一份 `ai.json`，返回 (目录, 路径)。BOM 由调用方决定是否加。
     fn write_ai_json(name: &str, body: &[u8], with_bom: bool) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -3696,6 +3825,45 @@ mod extra_headers_tests {
         std::env::set_var("LUNAC_TEST_PRESENT_HEADER_VAR", "  k-42  ");
         let got = substitute_placeholders("${env:LUNAC_TEST_PRESENT_HEADER_VAR}", "s", "m");
         assert_eq!(got, Some("k-42".to_string()));
+    }
+
+    /// BE-1 P0-3：`opencode.ai` 端点自动补会话头；已有同名头时不重复；其它端点不注入。
+    #[test]
+    fn injects_opencode_session_only_when_missing_and_matching_endpoint() {
+        let got = with_default_extra_headers(
+            vec![("x-other".to_string(), "v".to_string())],
+            "https://OpenCode.ai/inference/go",
+            "sess-123",
+        );
+        assert_eq!(
+            got,
+            vec![
+                ("x-other".to_string(), "v".to_string()),
+                ("x-opencode-session".to_string(), "sess-123".to_string()),
+            ]
+        );
+
+        // 已经显式配置（大小写不敏感）⇒ 不重复添加，保留用户的值。
+        let configured = vec![("X-OpenCode-Session".to_string(), "user-value".to_string())];
+        assert_eq!(
+            with_default_extra_headers(
+                configured.clone(),
+                "https://opencode.ai/inference/go",
+                "sess-123"
+            ),
+            configured
+        );
+
+        // 非 opencode 端点（DeepSeek）⇒ 原样返回，不注入。
+        let deepseek = vec![("x-other".to_string(), "v".to_string())];
+        assert_eq!(
+            with_default_extra_headers(
+                deepseek.clone(),
+                "https://api.deepseek.com",
+                "sess-123"
+            ),
+            deepseek
+        );
     }
 }
 
@@ -4605,10 +4773,13 @@ fn send_with_header_timeout(
         match rx.recv_timeout(CANCEL_SLICE) {
             Ok(Ok(response)) => return SendOutcome::Response(response),
             Ok(Err(err)) => {
+                // 在这里就展开 `source()` 链：转成 String 之后链条就没了，
+                // 下游只能看到「error sending request」这一句。
+                let detail = describe_reqwest_error(&err);
                 return if err.is_builder() {
-                    SendOutcome::BuilderFailed(err.to_string())
+                    SendOutcome::BuilderFailed(detail)
                 } else {
-                    SendOutcome::Failed(err.to_string())
+                    SendOutcome::Failed(detail)
                 };
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -5980,6 +6151,8 @@ fn main() {
         //（见提问循环里的 `tctx.memory_scope = turn_memory_scope(...)`）。
         memory_scope: tools::MemoryScope::Global,
         skill_scope: None,
+        // BE-1 P1-5：同一会话内复用「已读窗口」签名，重复 Read 只回短桩。
+        read_cache: Default::default(),
     };
 
     // P3 MCP 工具桥：把 <exe 根>\tools\*.json 的用户工具接进工具池。
@@ -6147,7 +6320,7 @@ fn main() {
     }
     let _ = SKILLS_LISTING.set(skills_stats);
     // 场景化工具面（CMD-084 P0-2；CMD-085 起也决定系统提示词形态）：`DesktopFull`（默认）
-    // 逐字节保留桌面提示词与全部工具；`coding` 只留核心编码规则与 18 件核心工具。
+    // 逐字节保留桌面提示词与全部工具；`coding_core` 只留核心编码规则与 17 件核心工具。
     // 提前到这里，让 `build_system_prompt` 与后面的工具过滤共用同一个 profile。
     let tool_profile = harness::ToolProfile::from_env();
     let system_prompt =
@@ -11158,6 +11331,9 @@ fn run_query(
     let mut hint_sent = false;
     // CMD-087：本回合已自动恢复过几次被截断的 tool_use（上限 `MAX_TRUNCATED_TOOL_RECOVERIES`）。
     let mut truncated_tool_recoveries = 0usize;
+    // 本回合**连续**几次工具参数 JSON 截断/非法。独立计数：与「工具前 max_tokens」
+    // 互不挤占；任何一轮成功解析出工具参数就清零（见 `StreamVerdict::Ok` 之后）。
+    let mut malformed_tool_recoveries = 0usize;
     // 中途三态控制（§待办 3-28.1）：本轮是否被用户暂停 / 插入了多少条。
     let mut paused_now = false;
     let mut steer_count = 0usize;
@@ -12680,20 +12856,20 @@ fn run_query(
             stream_broken.as_deref(),
             bad_tool_json.as_deref(),
         ) {
-            // CMD-087：截断的 `tool_use`（`max_tokens` / EOF 半截 JSON）先自愈 ——
-            // 不执行坏调用、不结束回合，追加一条纠偏 user 消息让模型精简思考后重发。
-            // 只有两次都用完（或不是截断类错误）才退回下面的 `finish_error`。
+            // CMD-087：截断/非法的 `tool_use`（`max_tokens` / EOF 半截 JSON / 语法错误）
+            // 先自愈 —— 不执行坏调用、不结束回合，追加一条纠偏 user 消息让模型精简思考后
+            // 把大写入拆小重发。只有连续两次都用完才退回下面的 `finish_error`。
             if let Some((tool, err)) = bad_tool_call.as_ref() {
-                if let Some(recovery) = truncated_tool_recovery(
+                if let Some(recovery) = tool_json_recovery(
                     tool,
                     err,
                     stop_reason.as_deref(),
-                    truncated_tool_recoveries,
+                    malformed_tool_recoveries,
                 ) {
-                    truncated_tool_recoveries += 1;
+                    malformed_tool_recoveries += 1;
                     log::warn(format!(
-                        "tool_use 参数被输出上限截断（{tool}），自动恢复 {}/{} 次：{err}",
-                        truncated_tool_recoveries, MAX_TRUNCATED_TOOL_RECOVERIES
+                        "工具参数 JSON 截断/非法（{tool}），自动恢复 {}/{} 次：{err}",
+                        malformed_tool_recoveries, MAX_TRUNCATED_TOOL_RECOVERIES
                     ));
                     // 半截 assistant 轮照常给前端看，但**不写进 history**（见下面的理由）。
                     emit(json!({
@@ -12728,6 +12904,10 @@ fn run_query(
             harness.end_turn("error");
             return finish_error(history, base, &why, started, turns);
         }
+
+        // 走到这里说明本轮工具参数全部解析成功（或本轮根本没有工具调用）——
+        // 「连续失败」链断了，下一条坏 JSON 重新从 1/2 开始计。
+        malformed_tool_recoveries = 0;
 
         // assistant 整包：前端在没有任何增量时拿它兜底，同时作为后续轮次的上下文
         emit(json!({
@@ -12770,7 +12950,7 @@ fn run_query(
             }
             // CMD-107（S-4）：`max_tokens` 把输出截断在「只说了开场白、工具一个都没发」的
             // 位置时，旧实现直接按 `success` 收口 —— 用户看到半句话，任务静默丢失。
-            // 这里同 `truncated_tool_recovery` 一样先自愈、只兜底 `MAX_TRUNCATED_TOOL_RECOVERIES`
+            // 这里同 `tool_json_recovery` 一样先自愈、只兜底 `MAX_TRUNCATED_TOOL_RECOVERIES`
             // 次：追加一条纠偏 user 消息后重跑本回合，用完才继续按正常收尾。
             // 顺序**故意**在 `paused_now` / `injected` 之后：用户按停或刚插入消息时，
             // 那两条分支已经 `break` / `continue`，不该被自愈抢走。
@@ -12921,6 +13101,8 @@ fn run_query(
             // 一律不走缓存（否则会拿到本轮修改前的旧内容）。保守起见被拒绝的写类
             // 调用也算「可能改过」—— 只损失一次优化，绝不返回陈旧文本。
             let mut seen_mutation = false;
+            let mut seen_batch_reads: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             for (i, (_id, name, _input)) in calls.iter().enumerate() {
                 if matches!(
                     name.as_str(),
@@ -12938,6 +13120,17 @@ fn run_query(
                 if name != "Read" || denieds[i].is_some() || seen_mutation {
                     continue;
                 }
+                // BE-1 P1-5：优先用工具层的 `(canonical_path, offset, limit)` 缓存，短桩
+                // 文案与 `tools::read` 完全同源；未命中再退回 CMD-100 的 harness 缓存。
+                if let Some(stub) = tools::unchanged_read_stub(tctx, &run_inputs[i]) {
+                    let path = run_inputs[i]
+                        .get("file_path")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    log::info(format!("未变更 Read 去重命中：{path}"));
+                    read_stubs[i] = Some(stub);
+                    continue;
+                }
                 let Some(key) = harness::read_cache_key(&run_inputs[i]) else {
                     continue;
                 };
@@ -12945,6 +13138,27 @@ fn run_query(
                 else {
                     continue;
                 };
+                let bypass = run_inputs[i]
+                    .get("bypass_read_cache")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !bypass && !seen_batch_reads.insert(key.clone()) {
+                    let off = run_inputs[i]
+                        .get("offset")
+                        .and_then(Value::as_u64)
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "1".to_string());
+                    let lim = run_inputs[i]
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "default".to_string());
+                    log::info(format!("同批重复 Read 去重命中：{path}"));
+                    read_stubs[i] = Some(format!(
+                        "[unchanged since previous Read in this session (path={path}, offset={off}, limit={lim}); reuse prior context and proceed to Edit/ApplyPatch]"
+                    ));
+                    continue;
+                }
                 // 与 `Read` 工具同一条路径解析/越界闸；解析失败就交给真正的工具去报错。
                 let Ok(resolved) = tools::resolve_read_path(tctx, path) else {
                     continue;
@@ -14109,26 +14323,31 @@ mod tests {
         ));
     }
 
-    /// CMD-087：截断 `tool_use` 的恢复闸门 —— 第 1、2 次恢复，第 3 次起放弃；
-    /// 非截断类 JSON 错误从不恢复。
+    /// CMD-087：截断/非法 `tool_use` 的恢复闸门 —— 第 1、2 次恢复，第 3 次连续
+    /// 失败才放弃；坏调用永不执行，恢复消息要把大写入拆成增量 `ApplyPatch` / `Edit`。
     #[test]
-    fn truncated_tool_recovery_is_bounded() {
-        let eof = "Write：EOF while parsing a string at line 1 column 42";
+    fn malformed_tool_json_recovery_is_bounded() {
+        let eof = "EOF while parsing a string at line 1 column 42";
         // 第 1 次（attempts = 0）
-        let first = truncated_tool_recovery("Write", eof, None, 0).expect("第 1 次必须恢复");
+        let first = tool_json_recovery("Write", eof, None, 0).expect("第 1 次必须恢复");
         assert!(first.contains("Write"), "恢复消息要带工具名：{first}");
-        assert!(first.contains("直接重发该工具调用"), "{first}");
+        assert!(first.contains("未执行"), "必须说明坏调用没有执行：{first}");
+        assert!(first.contains("ApplyPatch"), "必须引导增量 ApplyPatch：{first}");
+        assert!(first.contains("Edit"), "必须引导增量 Edit：{first}");
+        assert!(first.contains(eof), "必须把具体原因告诉模型：{first}");
         // 第 2 次（attempts = 1）：即使端点没回报 stop_reason，EOF 也足够判定截断。
-        assert!(truncated_tool_recovery("Write", eof, None, 1).is_some());
-        // 第 3 次（attempts = 2）：用尽，退回 finish_error。
-        assert!(truncated_tool_recovery("Write", eof, Some("max_tokens"), 2).is_none());
+        assert!(tool_json_recovery("Write", eof, None, 1).is_some());
+        // 第 3 次连续失败（attempts = 2）：用尽，退回 finish_error。
+        assert!(tool_json_recovery("Write", eof, Some("max_tokens"), 2).is_none());
         // `max_tokens` 是最强证据，即使错误文本不含 EOF。
-        assert!(truncated_tool_recovery("Write", "bad json", Some("max_tokens"), 0).is_some());
-        // 非截断类语法错误（多的逗号 / 类型错）不恢复。
-        assert!(
-            truncated_tool_recovery("Write", "expected value at line 1 column 1", Some("end_turn"), 0)
-                .is_none()
-        );
+        assert!(tool_json_recovery("Write", "bad json", Some("max_tokens"), 0).is_some());
+        // 非截断类语法错误同样恢复（但仍不执行）—— 连续两次后同样被上限拦住。
+        let syntax = "expected value at line 1 column 1";
+        let second =
+            tool_json_recovery("Write", syntax, Some("end_turn"), 1).expect("语法错误也要恢复");
+        assert!(second.contains("不是合法 JSON"), "{second}");
+        assert!(second.contains("未执行"), "{second}");
+        assert!(tool_json_recovery("Write", syntax, Some("end_turn"), 2).is_none());
     }
 
     /// CMD-107（S-4）：`max_tokens` 但一个工具调用都没发、正文又很短 ⇒ 恢复；
@@ -14144,7 +14363,7 @@ mod tests {
             should_recover_pre_tool_max_tokens(Some("max_tokens"), false, short, 1),
             "第 2 次（recoveries = 1）仍在配额内"
         );
-        // 配额用尽：与 `truncated_tool_recovery` 共用同一个上限。
+        // 配额用尽：与 `tool_json_recovery` 共用同一个上限。
         assert!(
             !should_recover_pre_tool_max_tokens(
                 Some("max_tokens"),
@@ -14167,7 +14386,7 @@ mod tests {
         // 正常结束 / 没回报 stop_reason：不恢复。
         assert!(!should_recover_pre_tool_max_tokens(Some("end_turn"), false, short, 0));
         assert!(!should_recover_pre_tool_max_tokens(None, false, short, 0));
-        // 已经发出工具调用 ⇒ 不是「工具前截断」，交给 `truncated_tool_recovery`。
+        // 已经发出工具调用 ⇒ 不是「工具前截断」，交给 `tool_json_recovery`。
         assert!(!should_recover_pre_tool_max_tokens(Some("max_tokens"), true, short, 0));
     }
 
@@ -14782,6 +15001,7 @@ mod tests {
             shell_control: None,
             memory_scope: tools::MemoryScope::Global,
             skill_scope: None,
+            read_cache: Default::default(),
         }
     }
 
@@ -15174,6 +15394,11 @@ mod tests {
             "TaskEnqueue",
             "PushNotification",
             "Screenshot",
+            "DesktopUi",
+            "NotebookEdit",
+            "SandboxExec",
+            "SessionSearch",
+            "MemorySearch",
         ] {
             assert!(
                 !core.contains(banned),
@@ -15186,6 +15411,8 @@ mod tests {
             "Agent",
             "Read / Grep / Glob",
             "Cmd / PowerShell",
+            "WebSearch / WebFetch",
+            "AskUserQuestion",
             "| more",
             "cargo test",
         ] {
@@ -15209,6 +15436,16 @@ mod tests {
             "CodingCore 必须明显短于 DesktopFull（{chars} vs {}）",
             desktop.chars().count()
         );
+
+        // 外部输入（人格 / 技能清单）再大，CodingCore 也不能突破 10,000 字符硬上限。
+        let huge = "x".repeat(20_000);
+        let capped = build_system_prompt(harness::ToolProfile::CodingCore, &huge, &env, &huge);
+        assert!(
+            capped.chars().count() < 10_000,
+            "CodingCore 系统提示词必须有 < 10,000 字符的硬上限，实得 {}",
+            capped.chars().count()
+        );
+        assert!(capped.contains("ApplyPatch"), "截断不能发生在核心规则之前");
     }
 
     /// 「阶段小结」是 L6 输出纪律的**唯一例外**，且必须写明**只对多轮工具任务生效**（2026-10-08）。
@@ -16997,6 +17234,61 @@ mod tests {
         assert!(retry_delay_ms(64, None) <= 4_500);
     }
 
+    /// 人造错误链：用来验证 `format_error_chain` 的拼接规则（不依赖真实网络）。
+    #[derive(Debug)]
+    struct TestErr {
+        msg: &'static str,
+        source: Option<Box<TestErr>>,
+    }
+
+    impl std::fmt::Display for TestErr {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.msg)
+        }
+    }
+
+    impl std::error::Error for TestErr {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.source
+                .as_ref()
+                .map(|e| e.as_ref() as &(dyn std::error::Error + 'static))
+        }
+    }
+
+    fn chain_of(msgs: &[&'static str]) -> TestErr {
+        let mut iter = msgs.iter().rev();
+        let mut node = TestErr { msg: iter.next().copied().unwrap(), source: None };
+        for msg in iter {
+            node = TestErr { msg, source: Some(Box::new(node)) };
+        }
+        node
+    }
+
+    #[test]
+    fn error_chain_is_flattened_for_retry_logs() {
+        // DNS 失败的三层链：外层只是「error sending request」，关键在中间那层。
+        let err = chain_of(&[
+            "error sending request",
+            "dns error",
+            "failed to lookup address information",
+        ]);
+        assert_eq!(
+            format_error_chain(&err),
+            "error sending request -> dns error -> failed to lookup address information"
+        );
+
+        // 单层（没有 source）时退化成原样一行，不加多余箭头。
+        assert_eq!(format_error_chain(&chain_of(&["connection reset"])), "connection reset");
+
+        // 相邻重复的一环只保留一次（reqwest 有时同一句话包两层）。
+        let dup = chain_of(&["connect failed", "connect failed", "proxy refused"]);
+        assert_eq!(format_error_chain(&dup), "connect failed -> proxy refused");
+
+        // 深度有上限：无限链也只展开固定层数，不会卡死或撑爆日志。
+        let deep = chain_of(&["l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9"]);
+        assert_eq!(format_error_chain(&deep), "l0 -> l1 -> l2 -> l3 -> l4 -> l5 -> l6 -> l7");
+    }
+
     // CMD-064：`archive_artifacts` / `PREVIEW_OPENED` 已删除 —— 原先的
     // `writes_files` / `touched_files` 判据也随之一并移除（落盘工具不再自动归档 /
     // 自动开预览窗），所以这里不再有那两个单测。
@@ -17036,6 +17328,17 @@ mod tests {
         assert_eq!(Thinking::Disabled.to_json(), Some(json!({ "type": "disabled" })));
     }
 
+    /// BE-1 P1-7：SSE 读空闲与 TTFB 都收紧，卡住的收口轮能更快恢复 / 重试。
+    #[test]
+    fn sse_idle_and_header_timeouts_are_tightened() {
+        assert_eq!(SSE_READ_TIMEOUT_SECS, 60);
+        assert_eq!(HEADER_TIMEOUT_SECS, 45);
+        assert!(
+            HEADER_TIMEOUT_SECS < SSE_READ_TIMEOUT_SECS,
+            "TTFB 应该比读空闲更早判死"
+        );
+    }
+
     /// CMD-078：`LUNAC_THINKING_EFFORT` 四档映射；未知 / 空值完全退回旧开关，
     /// 不改变历史默认（`LUNAC_THINKING` 未设 = 开 8192）。
     #[test]
@@ -17047,7 +17350,7 @@ mod tests {
         );
         assert_eq!(
             thinking_from_env_values(Some(" low "), None),
-            Thinking::Budget(2_048)
+            Thinking::Budget(1_536)
         );
         assert_eq!(
             thinking_from_env_values(Some("medium"), None),
@@ -17055,7 +17358,7 @@ mod tests {
         );
         assert_eq!(
             thinking_from_env_values(Some("HIGH"), None),
-            Thinking::Budget(12_288),
+            Thinking::Budget(8_192),
             "大小写不敏感"
         );
         assert_eq!(
@@ -17076,16 +17379,37 @@ mod tests {
             thinking_from_env_values(Some(""), Some("on")),
             Thinking::Budget(THINKING_BUDGET)
         );
-        // 每一档都必须满足 budget_tokens < max_tokens
+        // BE-1 P0-2：三个档位的预算值是硬上限，不许再回到旧的大数。
+        assert_eq!(THINKING_EFFORT_LOW, 1_536);
+        assert_eq!(THINKING_EFFORT_MEDIUM, 4_096);
+        assert_eq!(THINKING_EFFORT_HIGH, 8_192);
+
+        // 每一档都必须满足 budget_tokens < max_tokens，且答复至少还剩 8192 token。
         for budget in [
             THINKING_EFFORT_LOW,
             THINKING_EFFORT_MEDIUM,
             THINKING_EFFORT_HIGH,
         ] {
+            let plan = Thinking::Budget(budget);
             assert!(
-                budget < max_tokens_for(Thinking::Budget(budget)),
+                budget < max_tokens_for(plan),
                 "budget {budget} 必须小于抬高后的 max_tokens"
             );
+            assert!(
+                max_tokens_for(plan) >= budget + THINKING_MIN_ANSWER_TOKENS,
+                "budget {budget} 必须给答复留出至少 {THINKING_MIN_ANSWER_TOKENS} token"
+            );
+            for endpoint in ["https://opencode.ai/inference/go", "https://api.deepseek.com"] {
+                let actual = request_max_tokens("deepseek-chat", endpoint, plan);
+                assert!(
+                    actual >= budget + 8_192,
+                    "端点 {endpoint} 的 max_tokens={actual} 必须 >= budget({budget}) + 8192"
+                );
+                assert!(
+                    actual >= 16_384,
+                    "端点 {endpoint} 开思考时 max_tokens={actual} 必须 >= 16384"
+                );
+            }
         }
     }
 
