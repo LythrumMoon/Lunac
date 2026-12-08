@@ -1377,9 +1377,9 @@ export function MusicWindow({
               <svg className="lunac-music__vinyl-title" viewBox="0 0 400 400" aria-hidden="true">
                 <defs>
                   <linearGradient id={gradientId} x1="0%" y1="100%" x2="100%" y2="0%">
-                    <stop offset="0%" stopColor="#8496ab" />
-                    <stop offset="55%" stopColor="#cdd6e0" />
-                    <stop offset="100%" stopColor="#8496ab" />
+                    <stop offset="0%" stopColor="#9ec0e6" />
+                    <stop offset="55%" stopColor="#dce8f7" />
+                    <stop offset="100%" stopColor="#9ec0e6" />
                   </linearGradient>
                   <path id={titlePathId} d="M 53 303 A 180 180 0 0 1 20 200" fill="none" />
                 </defs>

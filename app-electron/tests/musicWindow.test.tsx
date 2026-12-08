@@ -298,14 +298,14 @@ describe("Vintage vinyl geometry", () => {
     expect(playing).not.toMatch(/rotate\(-/);
   });
 
-  it("keeps the floating console in the moonlight-silver palette", () => {
-    expect(cssBlock(".lunac-music__nowbar")).toMatch(/220,\s*226,\s*234/);
-    expect(cssBlock(".lunac-music__ctl")).toMatch(/#8496ab/i);
-    expect(cssBlock(".lunac-music__volume::-webkit-slider-runnable-track")).toMatch(/#dce2ea/i);
-    expect(cssBlock(".lunac-music__volume::-webkit-slider-thumb")).toMatch(/#b5bfcc/i);
-    expect(cssBlock(".lunac-music__now-title")).toMatch(/#dce2ea/i);
-    expect(cssBlock(".lunac-music__now-artist")).toMatch(/#b5bfcc/i);
-    expect(cssBlock(".lunac-music__timecode")).toMatch(/#dce2ea/i);
+  it("keeps the floating console in the moonlit silver-blue palette", () => {
+    expect(cssBlock(".lunac-music__nowbar")).toMatch(/220,\s*232,\s*247/);
+    expect(cssBlock(".lunac-music__ctl")).toMatch(/#9ec0e6/i);
+    expect(cssBlock(".lunac-music__volume::-webkit-slider-runnable-track")).toMatch(/#dfeaf9/i);
+    expect(cssBlock(".lunac-music__volume::-webkit-slider-thumb")).toMatch(/#b7cee7/i);
+    expect(cssBlock(".lunac-music__now-title")).toMatch(/#dfeaf9/i);
+    expect(cssBlock(".lunac-music__now-artist")).toMatch(/#b7cee7/i);
+    expect(cssBlock(".lunac-music__timecode")).toMatch(/#dfeaf9/i);
   });
 
   it("splits the record into spindle, cover and groove polar zones", () => {
