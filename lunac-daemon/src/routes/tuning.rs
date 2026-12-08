@@ -47,9 +47,12 @@ fn temporary_root(name: &str) -> PathBuf {
 // ---------------------------------------------------------------------------
 
 fn core_data(root: &Path) -> Result<Value, String> {
-    let raw = core_tuning::get_json(root);
+    core_data_of(&core_tuning::get_json(root))
+}
+
+fn core_data_of(raw: &str) -> Result<Value, String> {
     let value: Value =
-        serde_json::from_str(&raw).map_err(|error| format!("bad core JSON: {error}"))?;
+        serde_json::from_str(raw).map_err(|error| format!("bad core JSON: {error}"))?;
     if value.get("ok").and_then(Value::as_bool) != Some(true) {
         return Err(value
             .get("error")
@@ -352,6 +355,15 @@ fn state_view(root: &Path) -> Result<Value, String> {
         "channelCopy": channel_copy_view(data.get("channelCopy")),
         "convolution": data.get("convolution").and_then(Value::as_str),
         "ifElse": if_else_view(data.get("ifElse")),
+        "balance": data.get("balance").and_then(Value::as_f64).unwrap_or(0.0),
+        "leftDampingDb": data.get("leftDampingDb").and_then(Value::as_f64).unwrap_or(0.0),
+        "rightDampingDb": data.get("rightDampingDb").and_then(Value::as_f64).unwrap_or(0.0),
+        "leftDelayUs": data.get("leftDelayUs").and_then(Value::as_f64).unwrap_or(0.0),
+        "rightDelayUs": data.get("rightDelayUs").and_then(Value::as_f64).unwrap_or(0.0),
+        "crossfeedMode": data.get("crossfeedMode").and_then(Value::as_str).unwrap_or("off"),
+        "crossfeedStrength": data.get("crossfeedStrength").and_then(Value::as_f64).unwrap_or(0.5),
+        "stereoWidth": data.get("stereoWidth").and_then(Value::as_f64).unwrap_or(1.0),
+        "autoPreamp": data.get("autoPreamp").and_then(Value::as_bool).unwrap_or(false),
         "channels": channels,
         "presets": presets,
         "userPresets": user_presets,
@@ -441,6 +453,74 @@ fn merged_number(map: &Map<String, Value>, keys: &[&str], fallback: f64) -> Resu
     }
 }
 
+/// 这一组键里有没有任何一个真的出现在 patch 里（`null` 不算：那是「保持原值」）。
+fn provided(map: &Map<String, Value>, keys: &[&str]) -> bool {
+    keys.iter()
+        .any(|key| matches!(map.get(*key), Some(value) if !value.is_null()))
+}
+
+/// Phase 2 的数值字段：取当前状态里的值作缺省，于是一个只带 `balance` 的补丁
+/// 不会把 crossfeed / width 一起拨回中性。
+fn patch_number(
+    map: &Map<String, Value>,
+    keys: &[&str],
+    current: &Value,
+    view_key: &str,
+    min: f64,
+    max: f64,
+) -> Result<f64, String> {
+    let fallback = current.get(view_key).and_then(Value::as_f64).unwrap_or(0.0);
+    let value = merged_number(map, keys, fallback)?;
+    if !value.is_finite() || !(min..=max).contains(&value) {
+        return Err(format!(
+            "{} must be within {min}..{max}",
+            keys[0]
+        ));
+    }
+    Ok(value)
+}
+
+const CROSSFEED_MODES: [&str; 3] = ["off", "jan_meier", "chu_moy"];
+
+fn patch_crossfeed_mode(
+    map: &Map<String, Value>,
+    current: &Value,
+) -> Result<String, String> {
+    let keys = ["crossfeedMode", "crossfeed_mode"];
+    let fallback = current
+        .get("crossfeedMode")
+        .and_then(Value::as_str)
+        .unwrap_or("off")
+        .to_string();
+    let mode = match keys.iter().find_map(|key| map.get(*key)) {
+        None | Some(Value::Null) => fallback,
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| "crossfeedMode must be a string".to_string())?
+            .trim()
+            .to_ascii_lowercase(),
+    };
+    if !CROSSFEED_MODES.contains(&mode.as_str()) {
+        return Err(format!(
+            "crossfeedMode must be one of off / jan_meier / chu_moy (got {mode})"
+        ));
+    }
+    Ok(mode)
+}
+
+fn patch_bool(map: &Map<String, Value>, keys: &[&str], current: &Value, view_key: &str) -> Result<bool, String> {
+    let fallback = current
+        .get(view_key)
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    match keys.iter().find_map(|key| map.get(*key)) {
+        None | Some(Value::Null) => Ok(fallback),
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| format!("{} must be a boolean", keys[0])),
+    }
+}
+
 fn set_state(root: &Path, body: &[u8]) -> Response {
     let value = match body_json(body) {
         Ok(value) => value,
@@ -487,19 +567,98 @@ fn set_state(root: &Path, body: &[u8]) -> Response {
         Err(error) => return Response::error("400 Bad Request", error),
     };
 
-    let provided = |keys: &[&str]| keys.iter().any(|key| map.contains_key(*key));
-    if provided(&["preampDb", "preamp_db"]) && !(-30.0..=30.0).contains(&preamp_db) {
+    if provided(map, &["preampDb", "preamp_db"]) && !(-30.0..=30.0).contains(&preamp_db) {
         return Response::error("400 Bad Request", "preampDb must be within -30..30");
     }
-    if provided(&["bassDb", "bass_db"]) && !(-20.0..=20.0).contains(&bass_db) {
+    if provided(map, &["bassDb", "bass_db"]) && !(-20.0..=20.0).contains(&bass_db) {
         return Response::error("400 Bad Request", "bassDb must be within -20..20");
     }
-    if provided(&["trebleDb", "treble_db"]) && !(-20.0..=20.0).contains(&treble_db) {
+    if provided(map, &["trebleDb", "treble_db"]) && !(-20.0..=20.0).contains(&treble_db) {
         return Response::error("400 Bad Request", "trebleDb must be within -20..20");
     }
-    if provided(&["delayMs", "delay_ms"]) && !(0.0..=5_000.0).contains(&delay_ms) {
+    if provided(map, &["delayMs", "delay_ms"]) && !(0.0..=5_000.0).contains(&delay_ms) {
         return Response::error("400 Bad Request", "delayMs must be within 0..5000");
     }
+
+    // Phase 2：九个字段都按局部补丁处理（camelCase / snake_case 都认，省略 = 保持原值）。
+    let phase2 = (|| -> Result<_, String> {
+        let balance = patch_number(map, &["balance"], &current, "balance", -1.0, 1.0)?;
+        let left_damping_db = patch_number(
+            map,
+            &["leftDampingDb", "left_damping_db"],
+            &current,
+            "leftDampingDb",
+            -30.0,
+            0.0,
+        )?;
+        let right_damping_db = patch_number(
+            map,
+            &["rightDampingDb", "right_damping_db"],
+            &current,
+            "rightDampingDb",
+            -30.0,
+            0.0,
+        )?;
+        let left_delay_us = patch_number(
+            map,
+            &["leftDelayUs", "left_delay_us"],
+            &current,
+            "leftDelayUs",
+            0.0,
+            50_000.0,
+        )?;
+        let right_delay_us = patch_number(
+            map,
+            &["rightDelayUs", "right_delay_us"],
+            &current,
+            "rightDelayUs",
+            0.0,
+            50_000.0,
+        )?;
+        let crossfeed_mode = patch_crossfeed_mode(map, &current)?;
+        let crossfeed_strength = patch_number(
+            map,
+            &["crossfeedStrength", "crossfeed_strength"],
+            &current,
+            "crossfeedStrength",
+            0.0,
+            1.0,
+        )?;
+        let stereo_width = patch_number(
+            map,
+            &["stereoWidth", "stereo_width"],
+            &current,
+            "stereoWidth",
+            0.0,
+            2.0,
+        )?;
+        let auto_preamp = patch_bool(map, &["autoPreamp", "auto_preamp"], &current, "autoPreamp")?;
+        Ok((
+            balance,
+            left_damping_db,
+            right_damping_db,
+            left_delay_us,
+            right_delay_us,
+            crossfeed_mode,
+            crossfeed_strength,
+            stereo_width,
+            auto_preamp,
+        ))
+    })();
+    let (
+        balance,
+        left_damping_db,
+        right_damping_db,
+        left_delay_us,
+        right_delay_us,
+        crossfeed_mode,
+        crossfeed_strength,
+        stereo_width,
+        auto_preamp,
+    ) = match phase2 {
+        Ok(values) => values,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
 
     let filters_value = map.get("filters").or_else(|| map.get("bands"));
     let filters = match normalize_filters(filters_value, "filters") {
@@ -563,6 +722,15 @@ fn set_state(root: &Path, body: &[u8]) -> Response {
         "channelCopy": channel_copy,
         "convolution": convolution,
         "ifElse": if_else,
+        "balance": balance,
+        "leftDampingDb": left_damping_db,
+        "rightDampingDb": right_damping_db,
+        "leftDelayUs": left_delay_us,
+        "rightDelayUs": right_delay_us,
+        "crossfeedMode": crossfeed_mode,
+        "crossfeedStrength": crossfeed_strength,
+        "stereoWidth": stereo_width,
+        "autoPreamp": auto_preamp,
     });
 
     // The core validates before it writes, so a rejected chain never touches disk.
@@ -710,6 +878,45 @@ fn list_presets_value(root: &Path) -> Value {
     serde_json::from_str::<Value>(&response.body).unwrap_or(Value::Null)
 }
 
+fn meter_view(root: &Path) -> Response {
+    match core_data_of(&core_tuning::meter_json(root)) {
+        Ok(meter) => Response::ok(json!({ "ok": true, "meter": meter })),
+        Err(error) => Response::error("500 Internal Server Error", error),
+    }
+}
+
+fn eapo_import(root: &Path, body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let text = match string_at(&value, &["text"]) {
+        Some(text) => text,
+        None => return Response::error("400 Bad Request", "text is required"),
+    };
+    if let Err(error) = core_result(&core_tuning::eapo_import_json(root, &text)) {
+        return Response::error("400 Bad Request", error);
+    }
+    match (state_view(root), response_view(root)) {
+        (Ok(state), Ok(response)) => Response::ok(json!({
+            "ok": true,
+            "state": state,
+            "response": response,
+        })),
+        (Err(error), _) | (_, Err(error)) => Response::error("500 Internal Server Error", error),
+    }
+}
+
+fn eapo_export(root: &Path) -> Response {
+    match core_data_of(&core_tuning::eapo_export_json(root)) {
+        Ok(data) => Response::ok(json!({
+            "ok": true,
+            "text": data.get("text").and_then(Value::as_str).unwrap_or(""),
+        })),
+        Err(error) => Response::error("500 Internal Server Error", error),
+    }
+}
+
 fn apply_preset(root: &Path, body: &[u8]) -> Response {
     let value = match body_json(body) {
         Ok(value) => value,
@@ -808,6 +1015,9 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
                 Err(error) => Response::error("500 Internal Server Error", error),
             }
         }
+        ("GET", "meter") => meter_view(root),
+        ("POST", "eapo") if sub == "import" => eapo_import(root, body),
+        ("GET", "eapo") if sub == "export" => eapo_export(root),
         ("GET", "presets") => list_presets(root),
         ("POST", "presets") if sub == "apply" => apply_preset(root, body),
         ("POST", "presets") => save_or_apply_preset(root, body),
@@ -1053,5 +1263,133 @@ mod tests {
         assert_eq!(payload["sampleRate"], 48_000.0);
         assert_eq!(payload["channels"], 2);
         assert_eq!(payload["probe"]["engine"], "tuning-engine");
+    }
+
+    #[test]
+    fn phase2_chain_fields_round_trip_and_validate() {
+        let _guard = locked_root();
+        let updated = dispatch(
+            root(),
+            "POST",
+            "state",
+            "",
+            json!({
+                "balance": -0.3,
+                "leftDampingDb": -2.5,
+                "right_damping_db": -1.0,
+                "leftDelayUs": 200,
+                "rightDelayUs": 60,
+                "crossfeedMode": "jan_meier",
+                "crossfeedStrength": 0.7,
+                "stereoWidth": 1.35,
+                "autoPreamp": true
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(updated.status, "200 OK", "{}", updated.body);
+        let state = body(&updated);
+        assert_eq!(state["state"]["balance"], -0.3);
+        assert_eq!(state["state"]["leftDampingDb"], -2.5);
+        assert_eq!(state["state"]["rightDampingDb"], -1.0);
+        assert_eq!(state["state"]["leftDelayUs"], 200.0);
+        assert_eq!(state["state"]["rightDelayUs"], 60.0);
+        assert_eq!(state["state"]["crossfeedMode"], "jan_meier");
+        assert_eq!(state["state"]["crossfeedStrength"], 0.7);
+        assert_eq!(state["state"]["stereoWidth"], 1.35);
+        assert_eq!(state["state"]["autoPreamp"], true);
+
+        // 只带一个字段的补丁：其余八个保持原值
+        let partial = dispatch(root(), "POST", "state", "", br#"{ "stereo_width": 0.8 }"#);
+        assert_eq!(partial.status, "200 OK", "{}", partial.body);
+        let state = body(&partial);
+        assert_eq!(state["state"]["stereoWidth"], 0.8);
+        assert_eq!(state["state"]["balance"], -0.3);
+        assert_eq!(state["state"]["crossfeedMode"], "jan_meier");
+        assert_eq!(state["state"]["autoPreamp"], true);
+
+        // 越界 / 未知模式一律 400
+        for bad in [
+            r#"{ "balance": 1.5 }"#,
+            r#"{ "leftDampingDb": 2.0 }"#,
+            r#"{ "leftDelayUs": -1 }"#,
+            r#"{ "crossfeedStrength": 1.5 }"#,
+            r#"{ "stereoWidth": 2.5 }"#,
+            r#"{ "crossfeedMode": "meier" }"#,
+        ] {
+            let rejected = dispatch(root(), "POST", "state", "", bad.as_bytes());
+            assert_eq!(rejected.status, "400 Bad Request", "{bad} -> {}", rejected.body);
+        }
+        let after = body(&dispatch(root(), "GET", "state", "", b""));
+        assert_eq!(after["state"]["stereoWidth"], 0.8, "被拒的补丁不能改动状态");
+    }
+
+    #[test]
+    fn meter_route_returns_the_live_snapshot() {
+        let _guard = locked_root();
+        let meter = dispatch(root(), "GET", "meter", "", b"");
+        assert_eq!(meter.status, "200 OK", "{}", meter.body);
+        let payload = body(&meter);
+        assert_eq!(payload["ok"], true);
+        for key in [
+            "peakL",
+            "peakR",
+            "rmsL",
+            "rmsR",
+            "peakDbL",
+            "peakDbR",
+            "rmsDbL",
+            "rmsDbR",
+            "clippedSamples",
+            "autoPreampReductionDb",
+        ] {
+            assert!(payload["meter"].get(key).is_some(), "meter 缺字段 {key}");
+        }
+        assert!(payload["meter"]["peakL"].as_f64().is_some());
+    }
+
+    #[test]
+    fn eapo_import_and_export_round_trip_through_the_routes() {
+        let _guard = locked_root();
+        let text = "Preamp: -5.5 dB\nFilter 1: ON PK Fc 1000 Hz Gain 2.5 dB Q 1.41\nFilter 2: ON HSC Fc 9000 Hz Gain -3.0 dB Q 0.71\nDelay: 4 ms\n";
+        let imported = dispatch(
+            root(),
+            "POST",
+            "eapo/import",
+            "",
+            json!({ "text": text }).to_string().as_bytes(),
+        );
+        assert_eq!(imported.status, "200 OK", "{}", imported.body);
+        let payload = body(&imported);
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["state"]["preset"], "custom");
+        assert_eq!(payload["state"]["preampDb"], -5.5);
+        assert_eq!(payload["state"]["filters"].as_array().unwrap().len(), 2);
+        assert_eq!(payload["state"]["filters"][1]["kind"], "high_shelf");
+        assert_eq!(payload["state"]["delayMs"], 4.0);
+        assert_eq!(payload["response"]["points"].as_array().unwrap().len(), 240);
+
+        let exported = dispatch(root(), "GET", "eapo/export", "", b"");
+        assert_eq!(exported.status, "200 OK", "{}", exported.body);
+        let payload = body(&exported);
+        assert_eq!(payload["ok"], true);
+        let out = payload["text"].as_str().unwrap();
+        assert!(out.starts_with("Preamp: -5.5 dB"), "{out}");
+        assert!(out.contains("Filter 1: ON PK Fc 1000 Hz"), "{out}");
+        assert!(out.contains("Delay: 4 ms"), "{out}");
+
+        // 缺 text / 解析失败都要 400
+        let missing = dispatch(root(), "POST", "eapo/import", "", br#"{}"#);
+        assert_eq!(missing.status, "400 Bad Request");
+        let broken = dispatch(
+            root(),
+            "POST",
+            "eapo/import",
+            "",
+            json!({ "text": "Bogus: 1\n" }).to_string().as_bytes(),
+        );
+        assert_eq!(broken.status, "400 Bad Request", "{}", broken.body);
+        let state = body(&dispatch(root(), "GET", "state", "", b""));
+        assert_eq!(state["state"]["preampDb"], -5.5, "失败的导入不能改动状态");
     }
 }

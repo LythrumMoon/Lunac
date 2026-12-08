@@ -12,6 +12,7 @@ import {
   graphX,
   graphY,
   type TuningApi,
+  type TuningMeter,
   type TuningProbe,
   type TuningResponse,
   type TuningState,
@@ -308,5 +309,179 @@ describe("TuningWindow Peace EQ console", () => {
       const last = onChange.mock.calls.at(-1)?.[0] as TuningState | undefined;
       expect(last?.preset).toBe("flat");
     });
+  });
+});
+
+describe("TuningWindow Phase 2 stereo and live meter", () => {
+  const meter: TuningMeter = {
+    peakL: 0.71,
+    peakR: 0.32,
+    rmsL: 0.25,
+    rmsR: 0.12,
+    peakDbL: -3,
+    peakDbR: -9.9,
+    rmsDbL: -12,
+    rmsDbR: -18.4,
+    clippedSamples: 4,
+    autoPreampReductionDb: 2.5,
+  };
+
+  it("renders the Phase 2 effect controls and dispatches them through updateChain", async () => {
+    const api = makeApi();
+    const onChange = vi.fn();
+    const { container } = await renderOnline(api, { onChange });
+
+    fireEvent.click(screen.getByRole("button", { name: "效果器面板" }));
+    expect(screen.getByRole("dialog", { name: "效果器面板" })).toBeTruthy();
+    expect(screen.getByLabelText("立体声平衡")).toBeTruthy();
+    expect(screen.getByLabelText("左声道阻尼")).toBeTruthy();
+    expect(screen.getByLabelText("右声道阻尼")).toBeTruthy();
+    expect(screen.getByLabelText("左声道延迟 us 滑杆")).toBeTruthy();
+    expect(screen.getByLabelText("右声道延迟 us 滑杆")).toBeTruthy();
+    expect(screen.getByLabelText("交叉馈送强度")).toBeTruthy();
+    expect(screen.getByLabelText("立体声加宽")).toBeTruthy();
+    expect(container.querySelector("select")).toBeNull();
+
+    fireEvent.change(screen.getByLabelText("立体声平衡"), { target: { value: "-0.4" } });
+    await waitFor(() =>
+      expect(api.commitState).toHaveBeenLastCalledWith(
+        expect.objectContaining({ balance: -0.4 }),
+      ),
+    );
+    expect(onChange.mock.calls.at(-1)?.[0]).toMatchObject({ balance: -0.4 });
+
+    fireEvent.click(screen.getByRole("radio", { name: "交叉馈送 Chu Moy" }));
+    await waitFor(() =>
+      expect(api.commitState).toHaveBeenLastCalledWith(
+        expect.objectContaining({ crossfeedMode: "chu_moy" }),
+      ),
+    );
+    expect(screen.getByRole("radio", { name: "交叉馈送 Chu Moy" }).getAttribute("aria-checked")).toBe(
+      "true",
+    );
+
+    fireEvent.change(screen.getByLabelText("交叉馈送强度"), { target: { value: "80" } });
+    await waitFor(() =>
+      expect(api.commitState).toHaveBeenLastCalledWith(
+        expect.objectContaining({ crossfeedStrength: 0.8 }),
+      ),
+    );
+
+    fireEvent.change(screen.getByLabelText("立体声加宽"), { target: { value: "150" } });
+    await waitFor(() =>
+      expect(api.commitState).toHaveBeenLastCalledWith(
+        expect.objectContaining({ stereoWidth: 1.5 }),
+      ),
+    );
+    expect(screen.getByTestId("tuning-stereo-width-value").textContent).toContain("150%");
+
+    fireEvent.change(screen.getByLabelText("右声道延迟数值"), { target: { value: "1250" } });
+    await waitFor(() =>
+      expect(api.commitState).toHaveBeenLastCalledWith(
+        expect.objectContaining({ rightDelayUs: 1250 }),
+      ),
+    );
+  });
+
+  it("renders the live L/R meter with dB readout, clip and auto preamp badges", async () => {
+    const getMeter = vi.fn().mockResolvedValue(meter);
+    const api = makeApi({ getMeter });
+    await renderOnline(api);
+
+    await waitFor(() =>
+      expect(screen.getByTestId("tuning-meter-L-db").textContent).toBe("-3.0"),
+    );
+    expect(screen.getByTestId("tuning-meter-R-db").textContent).toBe("-9.9");
+    expect(getMeter).toHaveBeenCalled();
+    expect(screen.getByTestId("tuning-meter-clip").getAttribute("data-active")).toBe("true");
+    expect(screen.getByTestId("tuning-meter-clip").textContent).toContain("4");
+    expect(screen.queryByTestId("tuning-auto-preamp-db")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("tuning-auto-preamp"));
+    await waitFor(() => expect(screen.getByTestId("tuning-auto-preamp-db")).toBeTruthy());
+    expect(screen.getByTestId("tuning-auto-preamp").getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByTestId("tuning-auto-preamp-db").textContent).toContain("2.5");
+  });
+
+  it("stops polling the meter when the DSP chain is disabled", async () => {
+    const getMeter = vi.fn().mockResolvedValue(meter);
+    const setEnabled = vi
+      .fn()
+      .mockImplementation(async (enabled: boolean) => ({ ...authoredState, enabled }));
+    const api = makeApi({ getMeter, setEnabled });
+    await renderOnline(api);
+
+    await waitFor(() =>
+      expect(screen.getByTestId("tuning-meter-L-db").textContent).toBe("-3.0"),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "DSP 开关" }));
+    await waitFor(() => expect(setEnabled).toHaveBeenCalledWith(false));
+    await waitFor(() => expect(screen.queryByTestId("tuning-meter")).toBeNull());
+
+    const callsAfterDisable = getMeter.mock.calls.length;
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect(getMeter.mock.calls.length).toBe(callsAfterDisable);
+
+    fireEvent.click(screen.getByRole("button", { name: "DSP 开关" }));
+    await waitFor(() => expect(setEnabled).toHaveBeenCalledWith(true));
+    await waitFor(() => expect(screen.getByTestId("tuning-meter")).toBeTruthy());
+  });
+
+  it("imports Equalizer APO text through the EAPO panel", async () => {
+    const importedState: TuningState = {
+      ...authoredState,
+      preset: "custom",
+      filters: [{ id: "eapo-1", kind: "peaking", freqHz: 105, gainDb: 3, q: 0.7, on: true }],
+    };
+    const importEapo = vi.fn().mockResolvedValue({
+      state: importedState,
+      response: { ...response, peakDb: 3, points: [{ freqHz: 105, db: 3 }] },
+    });
+    const api = makeApi({ importEapo });
+    await renderOnline(api);
+
+    fireEvent.click(screen.getByRole("button", { name: "导入 EAPO" }));
+    const dialog = screen.getByRole("dialog", { name: "EAPO 导入导出" });
+    expect(dialog).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("EAPO 文本"), {
+      target: { value: "Filter: ON PK Fc 105 Hz Gain 3.0 dB Q 0.70" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "应用导入" }));
+
+    await waitFor(() =>
+      expect(importEapo).toHaveBeenCalledWith("Filter: ON PK Fc 105 Hz Gain 3.0 dB Q 0.70"),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "EAPO 导入导出" })).toBeNull(),
+    );
+    expect((screen.getByLabelText("频段 1 频率") as HTMLInputElement).value).toBe("105");
+  });
+
+  it("exports the chain as Equalizer APO text and copies it", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    const eapoText = [
+      "Preamp: -1.5 dB",
+      "Filter 1: ON PK Fc 125 Hz Gain 3.0 dB Q 1.20",
+      "Filter 2: ON LSC Fc 62 Hz Gain -2.0 dB Q 0.707",
+    ].join("\n");
+    const exportEapo = vi.fn().mockResolvedValue(eapoText);
+    const api = makeApi({ exportEapo });
+    await renderOnline(api);
+
+    fireEvent.click(screen.getByRole("button", { name: "导出 EAPO" }));
+    await waitFor(() =>
+      expect((screen.getByLabelText("EAPO 导出文本") as HTMLTextAreaElement).value).toBe(eapoText),
+    );
+    expect(exportEapo).toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "复制文本" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(eapoText));
+    await waitFor(() => expect(screen.getByText("已复制到剪贴板")).toBeTruthy());
   });
 });

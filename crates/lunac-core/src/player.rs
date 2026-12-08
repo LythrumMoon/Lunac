@@ -219,6 +219,8 @@ struct TuningSource<S: Source> {
     buf: Vec<f64>,
     out: Vec<f64>,
     out_pos: usize,
+    /// 距上次刷新电平表已处理多少帧（每 `tuning::METER_FRAME_INTERVAL` 帧写一次）。
+    meter_frames: u32,
 }
 
 impl<S: Source> TuningSource<S> {
@@ -234,6 +236,7 @@ impl<S: Source> TuningSource<S> {
             buf: Vec::new(),
             out: Vec::new(),
             out_pos: 0,
+            meter_frames: 0,
         }
     }
 
@@ -313,6 +316,13 @@ impl<S: Source> Iterator for TuningSource<S> {
         if self.buf.len() == channels {
             if let Some(runtime) = self.rt.as_mut() {
                 let _ = runtime.process_frame(&mut self.buf);
+                // 电平表：每约 42ms（48kHz）把一次快照写进共享状态，面板自己来读，
+                // 音频线程不做推送、也不等待任何东西。
+                self.meter_frames += 1;
+                if self.meter_frames >= tuning::METER_FRAME_INTERVAL {
+                    self.meter_frames = 0;
+                    self.shared.update_meter(runtime.meter_snapshot());
+                }
             }
             if let Some(convolvers) = self.conv.as_mut() {
                 for (channel, value) in self.buf.iter_mut().enumerate() {

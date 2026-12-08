@@ -11,6 +11,7 @@
 //   · `convolution` —— FFT 快速卷积（overlap-add）+ IR 读入 / 校验，EAPO 的 `Convolution` 内核
 //   · `wav`    —— WAV 读写（PCM 16/24/32 位与 float32）
 //   · `config` —— 链配置的 JSON 形态与**逐条合法校验**
+//   · `eapo`   —— Equalizer APO `.txt`（AutoEQ 那一套）的读入 / 写回
 //   · `measure`—— 把「链的频率响应」量出来（脉冲响应 → FFT → dB），供 `measure` 子命令与测试共用
 //   · `gen`    —— 生成测试信号（正弦 / 脉冲 / 静音）
 //
@@ -20,6 +21,7 @@ pub mod biquad;
 pub mod chain;
 pub mod config;
 pub mod convolution;
+pub mod eapo;
 pub mod fft;
 pub mod gen;
 pub mod measure;

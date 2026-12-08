@@ -21,7 +21,11 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 
-import { useTuningApi } from "../../api/tuningClient";
+import {
+  normalizeTuningMeter,
+  normalizeTuningState,
+  useTuningApi,
+} from "../../api/tuningClient";
 import "../../styles/tuning.css";
 
 export const TUNING_KINDS = [
@@ -100,6 +104,30 @@ export interface TuningState {
   channelCopy: TuningCopy[];
   convolution: string | null;
   ifElse: TuningCondBlock[];
+  balance?: number;
+  leftDampingDb?: number;
+  rightDampingDb?: number;
+  leftDelayUs?: number;
+  rightDelayUs?: number;
+  crossfeedMode?: TuningCrossfeedMode;
+  crossfeedStrength?: number;
+  stereoWidth?: number;
+  autoPreamp?: boolean;
+}
+
+export type TuningCrossfeedMode = "off" | "jan_meier" | "chu_moy";
+
+export interface TuningMeter {
+  peakL: number;
+  peakR: number;
+  rmsL: number;
+  rmsR: number;
+  peakDbL: number;
+  peakDbR: number;
+  rmsDbL: number;
+  rmsDbR: number;
+  clippedSamples: number;
+  autoPreampReductionDb: number;
 }
 
 export interface TuningPreset {
@@ -138,6 +166,9 @@ export interface TuningApi {
   applyPreset(name: string): Promise<TuningState>;
   deletePreset(name: string): Promise<TuningState>;
   getProbe(): Promise<TuningProbe>;
+  getMeter?: () => Promise<TuningMeter>;
+  importEapo?: (text: string) => Promise<{ state: TuningState; response?: TuningResponse }>;
+  exportEapo?: () => Promise<string>;
 }
 
 export type TuningChannelTarget = "all" | "left" | "right";
@@ -179,6 +210,15 @@ export const DEFAULT_TUNING: TuningState = {
   channelCopy: [],
   convolution: null,
   ifElse: [],
+  balance: 0,
+  leftDampingDb: 0,
+  rightDampingDb: 0,
+  leftDelayUs: 0,
+  rightDelayUs: 0,
+  crossfeedMode: "off",
+  crossfeedStrength: 0.5,
+  stereoWidth: 1,
+  autoPreamp: false,
 };
 
 export function clampTuningDb(value: number): number {
@@ -192,6 +232,61 @@ export function clampMasterDb(value: number, min: number, max: number): number {
 export function clampDelay(value: number): number {
   return Number.isFinite(value) ? Math.max(0, Math.min(MAX_DELAY, value)) : 0;
 }
+
+export function clampBalance(value: number): number {
+  return Number.isFinite(value) ? Math.max(-1, Math.min(1, value)) : 0;
+}
+
+export function clampDampingDb(value: number): number {
+  return Number.isFinite(value) ? Math.max(-30, Math.min(0, value)) : 0;
+}
+
+export function clampMicroDelayUs(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.min(50_000, Math.round(value))) : 0;
+}
+
+export function clampUnit(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0;
+}
+
+export function clampStereoWidth(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.min(2, value)) : 1;
+}
+
+export const METER_FLOOR_DB = -60;
+export const METER_POLL_MS = 250;
+
+const DB_LABELS = [0, -12, -24, -36, -48, -60] as const;
+
+export function meterScalePercent(db: number): number {
+  if (!Number.isFinite(db)) {
+    return 0;
+  }
+  if (db <= METER_FLOOR_DB) {
+    return 0;
+  }
+  return Math.max(0, Math.min(100, ((db - METER_FLOOR_DB) / -METER_FLOOR_DB) * 100));
+}
+
+export function meterDbText(db: number): string {
+  if (!Number.isFinite(db) || db <= METER_FLOOR_DB) {
+    return "-inf";
+  }
+  return db.toFixed(1);
+}
+
+export const EMPTY_METER: TuningMeter = {
+  peakL: 0,
+  peakR: 0,
+  rmsL: 0,
+  rmsR: 0,
+  peakDbL: METER_FLOOR_DB,
+  peakDbR: METER_FLOOR_DB,
+  rmsDbL: METER_FLOOR_DB,
+  rmsDbR: METER_FLOOR_DB,
+  clippedSamples: 0,
+  autoPreampReductionDb: 0,
+};
 
 export function clampFrequency(value: number): number {
   return Number.isFinite(value) ? Math.max(MIN_FREQ, Math.min(MAX_FREQ, value)) : 1_000;
@@ -806,6 +901,7 @@ interface EffectsPanelProps {
   onDelayChange: (value: number, commit?: boolean) => void;
   onConvolutionChange: (value: string | null, commit?: boolean) => void;
   onToggleCopy: (from: number, to: number) => void;
+  onPhase2Change: (patch: Partial<TuningState>, commit?: boolean) => void;
   onClose: () => void;
 }
 
@@ -814,6 +910,7 @@ function EffectsPanel({
   onDelayChange,
   onConvolutionChange,
   onToggleCopy,
+  onPhase2Change,
   onClose,
 }: EffectsPanelProps) {
   const [drag, setDrag] = useState<{ startY: number; startValue: number } | null>(null);
@@ -843,7 +940,15 @@ function EffectsPanel({
   const rotation = -135 + (clampDelay(state.delayMs) / MAX_DELAY) * 270;
   const copy = (from: number, to: number) =>
     state.channelCopy.some((entry) => entry.from === from && entry.to === to);
-  const planned = ["立体声平衡", "耳机交叉馈送 Crossfeed", "立体声加宽"];
+  const balance = clampBalance(state.balance ?? 0);
+  const crossfeedMode = state.crossfeedMode ?? "off";
+  const stereoWidth = clampStereoWidth(state.stereoWidth ?? 1);
+  const stereoWidthLabel =
+    stereoWidth < 0.995
+      ? `${Math.round(stereoWidth * 100)}% 单声道`
+      : stereoWidth > 1.005
+        ? `${Math.round(stereoWidth * 100)}% 展宽`
+        : "100% 原声";
 
   return (
     <div className="lunac-tuning__overlay" role="dialog" aria-modal="true" aria-label="效果器面板">
@@ -964,13 +1069,218 @@ function EffectsPanel({
           </section>
 
           <section className="lunac-tuning__effect-card lunac-tuning__effect-card--planned">
-            <span className="lunac-tuning__effect-label">引擎规划中</span>
-            {planned.map((name) => (
-              <div key={name} className="lunac-tuning__planned-row">
-                <span>{name}</span>
-                <span className="lunac-tuning__planned-badge">引擎规划中</span>
-              </div>
-            ))}
+            <span className="lunac-tuning__effect-label">立体声平衡</span>
+            <div className="lunac-tuning__phase-row">
+              <input
+                className="lunac-tuning__range"
+                aria-label="立体声平衡"
+                type="range"
+                min={-1}
+                max={1}
+                step={0.01}
+                value={balance}
+                onChange={(event) =>
+                  onPhase2Change({ balance: clampBalance(Number(event.target.value)) })
+                }
+              />
+              <input
+                className="lunac-tuning__number"
+                aria-label="立体声平衡数值"
+                type="number"
+                min={-1}
+                max={1}
+                step={0.05}
+                value={Number(balance.toFixed(2))}
+                onChange={(event) =>
+                  onPhase2Change({ balance: clampBalance(Number(event.target.value)) })
+                }
+              />
+              <span className="lunac-tuning__effect-hint">
+                {balance < -0.005 ? "偏左" : balance > 0.005 ? "偏右" : "居中"}
+              </span>
+            </div>
+            <div className="lunac-tuning__phase-row">
+              <span className="lunac-tuning__phase-label">左声道阻尼</span>
+              <input
+                className="lunac-tuning__range"
+                aria-label="左声道阻尼"
+                type="range"
+                min={-30}
+                max={0}
+                step={0.5}
+                value={clampDampingDb(state.leftDampingDb ?? 0)}
+                onChange={(event) =>
+                  onPhase2Change({
+                    leftDampingDb: clampDampingDb(Number(event.target.value)),
+                  })
+                }
+              />
+              <span className="lunac-tuning__phase-value">
+                {signedDb(clampDampingDb(state.leftDampingDb ?? 0), 1)}
+              </span>
+            </div>
+            <div className="lunac-tuning__phase-row">
+              <span className="lunac-tuning__phase-label">右声道阻尼</span>
+              <input
+                className="lunac-tuning__range"
+                aria-label="右声道阻尼"
+                type="range"
+                min={-30}
+                max={0}
+                step={0.5}
+                value={clampDampingDb(state.rightDampingDb ?? 0)}
+                onChange={(event) =>
+                  onPhase2Change({
+                    rightDampingDb: clampDampingDb(Number(event.target.value)),
+                  })
+                }
+              />
+              <span className="lunac-tuning__phase-value">
+                {signedDb(clampDampingDb(state.rightDampingDb ?? 0), 1)}
+              </span>
+            </div>
+          </section>
+
+          <section className="lunac-tuning__effect-card">
+            <span className="lunac-tuning__effect-label">声道微延迟</span>
+            <div className="lunac-tuning__phase-row">
+              <span className="lunac-tuning__phase-label">左声道延迟 us</span>
+              <input
+                className="lunac-tuning__range"
+                aria-label="左声道延迟 us 滑杆"
+                type="range"
+                min={0}
+                max={50_000}
+                step={10}
+                value={clampMicroDelayUs(state.leftDelayUs ?? 0)}
+                onChange={(event) =>
+                  onPhase2Change({
+                    leftDelayUs: clampMicroDelayUs(Number(event.target.value)),
+                  })
+                }
+              />
+              <input
+                className="lunac-tuning__number"
+                aria-label="左声道延迟数值"
+                type="number"
+                min={0}
+                max={50_000}
+                step={10}
+                value={clampMicroDelayUs(state.leftDelayUs ?? 0)}
+                onChange={(event) =>
+                  onPhase2Change({
+                    leftDelayUs: clampMicroDelayUs(Number(event.target.value)),
+                  })
+                }
+              />
+            </div>
+            <div className="lunac-tuning__phase-row">
+              <span className="lunac-tuning__phase-label">右声道延迟 us</span>
+              <input
+                className="lunac-tuning__range"
+                aria-label="右声道延迟 us 滑杆"
+                type="range"
+                min={0}
+                max={50_000}
+                step={10}
+                value={clampMicroDelayUs(state.rightDelayUs ?? 0)}
+                onChange={(event) =>
+                  onPhase2Change({
+                    rightDelayUs: clampMicroDelayUs(Number(event.target.value)),
+                  })
+                }
+              />
+              <input
+                className="lunac-tuning__number"
+                aria-label="右声道延迟数值"
+                type="number"
+                min={0}
+                max={50_000}
+                step={10}
+                value={clampMicroDelayUs(state.rightDelayUs ?? 0)}
+                onChange={(event) =>
+                  onPhase2Change({
+                    rightDelayUs: clampMicroDelayUs(Number(event.target.value)),
+                  })
+                }
+              />
+            </div>
+            <span className="lunac-tuning__effect-hint">0 - 50000 us，用于耳机与音箱的声道对时</span>
+          </section>
+
+          <section className="lunac-tuning__effect-card">
+            <span className="lunac-tuning__effect-label">耳机交叉馈送 Crossfeed</span>
+            <div
+              className="lunac-tuning__segmented"
+              role="radiogroup"
+              aria-label="交叉馈送模式"
+            >
+              {(
+                [
+                  { id: "off", label: "关闭" },
+                  { id: "jan_meier", label: "Jan Meier" },
+                  { id: "chu_moy", label: "Chu Moy" },
+                ] as const
+              ).map((option) => (
+                <button
+                  key={option.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={crossfeedMode === option.id}
+                  aria-label={`交叉馈送 ${option.label}`}
+                  className="lunac-tuning__segment"
+                  data-active={crossfeedMode === option.id ? "true" : "false"}
+                  onClick={() => onPhase2Change({ crossfeedMode: option.id }, true)}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+            <div className="lunac-tuning__phase-row">
+              <span className="lunac-tuning__phase-label">交叉馈送强度</span>
+              <input
+                className="lunac-tuning__range"
+                aria-label="交叉馈送强度"
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                disabled={crossfeedMode === "off"}
+                value={Math.round(clampUnit(state.crossfeedStrength ?? 0.5) * 100)}
+                onChange={(event) =>
+                  onPhase2Change({
+                    crossfeedStrength: clampUnit(Number(event.target.value) / 100),
+                  })
+                }
+              />
+              <span className="lunac-tuning__phase-value">
+                {Math.round(clampUnit(state.crossfeedStrength ?? 0.5) * 100)}%
+              </span>
+            </div>
+          </section>
+
+          <section className="lunac-tuning__effect-card">
+            <span className="lunac-tuning__effect-label">立体声加宽</span>
+            <div className="lunac-tuning__phase-row">
+              <input
+                className="lunac-tuning__range"
+                aria-label="立体声加宽"
+                type="range"
+                min={0}
+                max={200}
+                step={1}
+                value={Math.round(stereoWidth * 100)}
+                onChange={(event) =>
+                  onPhase2Change({
+                    stereoWidth: clampStereoWidth(Number(event.target.value) / 100),
+                  })
+                }
+              />
+              <span className="lunac-tuning__phase-value" data-testid="tuning-stereo-width-value">
+                {stereoWidthLabel}
+              </span>
+            </div>
+            <span className="lunac-tuning__effect-hint">0% 单声道，100% 原声，200% 展宽</span>
           </section>
         </div>
       </section>
@@ -981,6 +1291,241 @@ function EffectsPanel({
 /* ------------------------------------------------------------------------- */
 /* Main window                                                               */
 /* ------------------------------------------------------------------------- */
+
+interface LiveMeterProps {
+  meter: TuningMeter | null;
+  autoPreamp: boolean;
+  onToggleAutoPreamp: () => void;
+}
+
+function MeterBar({
+  channel,
+  peakDb,
+  rmsDb,
+}: {
+  channel: string;
+  peakDb: number;
+  rmsDb: number;
+}) {
+  return (
+    <div className="lunac-tuning__meter-row" data-testid={`tuning-meter-${channel}`}>
+      <span className="lunac-tuning__meter-label">{channel}</span>
+      <div className="lunac-tuning__meter-track" aria-hidden="true">
+        <span
+          className="lunac-tuning__meter-rms"
+          data-testid={`tuning-meter-${channel}-rms`}
+          style={{ width: `${meterScalePercent(rmsDb)}%` }}
+        />
+        <span
+          className="lunac-tuning__meter-peak"
+          data-testid={`tuning-meter-${channel}-peak`}
+          style={{ left: `calc(${meterScalePercent(peakDb)}% - 2px)` }}
+        />
+      </div>
+      <span
+        className="lunac-tuning__meter-readout"
+        data-testid={`tuning-meter-${channel}-db`}
+      >
+        {meterDbText(peakDb)}
+      </span>
+    </div>
+  );
+}
+
+function LiveMeter({ meter, autoPreamp, onToggleAutoPreamp }: LiveMeterProps) {
+  const active = meter ?? EMPTY_METER;
+  const clipped = active.clippedSamples > 0;
+  return (
+    <div className="lunac-tuning__meter" data-testid="tuning-meter" aria-label="实时电平表">
+      <div className="lunac-tuning__meter-bars">
+        <MeterBar channel="L" peakDb={active.peakDbL} rmsDb={active.rmsDbL} />
+        <MeterBar channel="R" peakDb={active.peakDbR} rmsDb={active.rmsDbR} />
+        <div className="lunac-tuning__meter-scale" aria-hidden="true">
+          {DB_LABELS.map((label) => (
+            <span key={label}>{label}</span>
+          ))}
+        </div>
+      </div>
+      <div className="lunac-tuning__meter-badges">
+        <span
+          className="lunac-tuning__meter-clip"
+          data-testid="tuning-meter-clip"
+          data-active={clipped ? "true" : "false"}
+        >
+          {clipped ? `削波 ${active.clippedSamples}` : "削波 0"}
+        </span>
+        <button
+          type="button"
+          className="lunac-tuning__segmented-toggle"
+          aria-label="自动防削波"
+          aria-pressed={autoPreamp}
+          data-testid="tuning-auto-preamp"
+          data-active={autoPreamp ? "true" : "false"}
+          onClick={onToggleAutoPreamp}
+        >
+          自动防削波
+        </button>
+        {autoPreamp ? (
+          <span className="lunac-tuning__meter-reduction" data-testid="tuning-auto-preamp-db">
+            {`Auto Preamp ${signedDb(-Math.abs(active.autoPreampReductionDb), 1)}`}
+          </span>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+interface EapoPanelProps {
+  mode: "import" | "export";
+  api: TuningApi | null;
+  busy: boolean;
+  error: string | null;
+  draft: string;
+  result: string;
+  onDraftChange: (value: string) => void;
+  onApply: () => void;
+  onCopied: () => void;
+  onClose: () => void;
+}
+
+function EapoPanel({
+  mode,
+  api,
+  busy,
+  error,
+  draft,
+  result,
+  onDraftChange,
+  onApply,
+  onCopied,
+  onClose,
+}: EapoPanelProps) {
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const canImport = mode === "import" && Boolean(api?.importEapo) && !busy;
+  const canExport = mode === "export" && Boolean(api?.exportEapo);
+
+  const copyText = () => {
+    const clipboard = typeof navigator === "undefined" ? undefined : navigator.clipboard;
+    if (!clipboard || typeof clipboard.writeText !== "function") {
+      setCopyState("failed");
+      return;
+    }
+    clipboard
+      .writeText(result)
+      .then(() => {
+        setCopyState("copied");
+        onCopied();
+      })
+      .catch(() => setCopyState("failed"));
+  };
+
+  return (
+    <div className="lunac-tuning__overlay" role="dialog" aria-modal="true" aria-label="EAPO 导入导出">
+      <section className="lunac-tuning__eapo-panel">
+        <header className="lunac-tuning__panel-head">
+          <div>
+            <span className="lunac-tuning__kicker">EQUALIZER APO</span>
+            <strong>{mode === "import" ? "导入 EAPO" : "导出 EAPO"}</strong>
+          </div>
+          <span className="lunac-tuning__spacer" />
+          <button
+            type="button"
+            className="lunac-tuning__icon-button"
+            aria-label="关闭 EAPO 面板"
+            onClick={onClose}
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M6 6l12 12M18 6L6 18" />
+            </svg>
+          </button>
+        </header>
+
+        {mode === "import" ? (
+          <>
+            <textarea
+              className="lunac-tuning__eapo-text"
+              aria-label="EAPO 文本"
+              spellCheck={false}
+              placeholder={"Preamp: -6.0 dB\nFilter: ON PK Fc 105 Hz Gain 3.0 dB Q 0.70"}
+              value={draft}
+              onChange={(event) => onDraftChange(event.target.value)}
+            />
+            <div className="lunac-tuning__eapo-actions">
+              <span className="lunac-tuning__effect-hint">
+                {canImport ? "支持 Equalizer APO 与 AutoEQ 导出的 .txt" : "当前引擎未连接，导入不可用"}
+              </span>
+              <span className="lunac-tuning__spacer" />
+              <button
+                type="button"
+                className="lunac-tuning__mini-button"
+                aria-label="关闭"
+                onClick={onClose}
+              >
+                关闭
+              </button>
+              <button
+                type="button"
+                className="lunac-tuning__glass-button lunac-tuning__glass-button--accent"
+                aria-label="应用导入"
+                data-testid="tuning-eapo-apply"
+                disabled={!canImport || !draft.trim()}
+                onClick={onApply}
+              >
+                {busy ? "解析中" : "应用导入"}
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <textarea
+              className="lunac-tuning__eapo-text"
+              aria-label="EAPO 导出文本"
+              spellCheck={false}
+              readOnly
+              value={result}
+            />
+            <div className="lunac-tuning__eapo-actions">
+              <span className="lunac-tuning__effect-hint">
+                {copyState === "copied"
+                  ? "已复制到剪贴板"
+                  : copyState === "failed"
+                    ? "剪贴板不可用，请手动选择文本"
+                    : canExport
+                      ? "双击全选后可粘贴到 Equalizer APO 配置"
+                      : "当前引擎未连接，导出不可用"}
+              </span>
+              <span className="lunac-tuning__spacer" />
+              <button
+                type="button"
+                className="lunac-tuning__mini-button"
+                aria-label="关闭"
+                onClick={onClose}
+              >
+                关闭
+              </button>
+              <button
+                type="button"
+                className="lunac-tuning__glass-button lunac-tuning__glass-button--accent"
+                aria-label="复制文本"
+                data-testid="tuning-eapo-copy"
+                disabled={!result}
+                onClick={copyText}
+              >
+                {copyState === "copied" ? "已复制" : "复制文本"}
+              </button>
+            </div>
+          </>
+        )}
+
+        {error ? (
+          <span className="lunac-tuning__eapo-error" data-testid="tuning-eapo-error">
+            {error}
+          </span>
+        ) : null}
+      </section>
+    </div>
+  );
+}
 
 export interface TuningWindowProps {
   initialState?: TuningState;
@@ -1028,6 +1573,12 @@ export function TuningWindow({
   const [backendResponse, setBackendResponse] = useState<TuningResponse | null>(null);
   const [backendRefresh, setBackendRefresh] = useState(0);
   const [localPresets, setLocalPresets] = useState<Record<string, TuningState>>({});
+  const [meter, setMeter] = useState<TuningMeter | null>(null);
+  const [eapoMode, setEapoMode] = useState<"import" | "export" | null>(null);
+  const [eapoDraft, setEapoDraft] = useState("");
+  const [eapoResult, setEapoResult] = useState("");
+  const [eapoBusy, setEapoBusy] = useState(false);
+  const [eapoError, setEapoError] = useState<string | null>(null);
 
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -1118,6 +1669,32 @@ export function TuningWindow({
       cancelled = true;
     };
   }, [graphOpen, activeApi, backendRefresh]);
+
+  const meterPolling = Boolean(state.enabled && activeApi?.getMeter);
+
+  useEffect(() => {
+    const client = activeApi;
+    const readMeter = client?.getMeter;
+    if (!meterPolling || !client || !readMeter) {
+      return;
+    }
+    let cancelled = false;
+    const tick = () => {
+      readMeter.call(client)
+        .then((next) => {
+          if (!cancelled) {
+            setMeter(normalizeTuningMeter(next));
+          }
+        })
+        .catch(() => {});
+    };
+    tick();
+    const timer = window.setInterval(tick, METER_POLL_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [meterPolling, activeApi]);
 
   const flushCommit = (next: TuningState) => {
     const client = apiRef.current;
@@ -1399,6 +1976,65 @@ export function TuningWindow({
     applyState({ ...current, channelCopy, preset: "custom" }, true);
   };
 
+  const changePhase2 = (patch: Partial<TuningState>, commit = false) => {
+    applyState({ ...stateRef.current, ...patch, preset: "custom" }, commit);
+  };
+
+  const toggleAutoPreamp = () => {
+    changePhase2({ autoPreamp: !stateRef.current.autoPreamp }, true);
+  };
+
+  const openEapo = (mode: "import" | "export") => {
+    setEapoError(null);
+    setEapoMode(mode);
+    if (mode === "import") {
+      setEapoDraft("");
+      setEapoResult("");
+      return;
+    }
+    setEapoResult("");
+    const client = apiRef.current;
+    if (!client?.exportEapo) {
+      setEapoError("当前引擎未提供 EAPO 导出");
+      return;
+    }
+    client
+      .exportEapo()
+      .then((text) => setEapoResult(text))
+      .catch(() => setEapoError("导出失败"));
+  };
+
+  const applyEapoImport = () => {
+    const client = apiRef.current;
+    const text = eapoDraft.trim();
+    if (!client?.importEapo || !text) {
+      return;
+    }
+    setEapoBusy(true);
+    setEapoError(null);
+    client
+      .importEapo(text)
+      .then((result) => {
+        const saved = normalizeTuningState({
+          ...result.state,
+          enabled: stateRef.current.enabled,
+        });
+        stateRef.current = saved;
+        setState(saved);
+        onChange?.(saved);
+        onCommit?.(saved);
+        if (result.response) {
+          setBackendResponse(result.response);
+        }
+        setBackendRefresh((value) => value + 1);
+        setStatus("online");
+        setEapoMode(null);
+        setEapoDraft("");
+      })
+      .catch(() => setEapoError("导入失败，请检查 EAPO 文本格式"))
+      .finally(() => setEapoBusy(false));
+  };
+
   const toggleBand = (index: number) => {
     setBand(index, { on: !targetBands[index]?.on });
   };
@@ -1499,6 +2135,16 @@ export function TuningWindow({
             );
           })}
         </div>
+
+        {activeApi?.getMeter && state.enabled ? (
+          <div className="lunac-tuning__meter-slot">
+            <LiveMeter
+              meter={meter}
+              autoPreamp={Boolean(state.autoPreamp)}
+              onToggleAutoPreamp={toggleAutoPreamp}
+            />
+          </div>
+        ) : null}
 
         <div className="lunac-tuning__master-power">
           <button
@@ -1753,6 +2399,24 @@ export function TuningWindow({
             >
               整体 -1 dB
             </button>
+            <button
+              type="button"
+              className="lunac-tuning__glass-button"
+              aria-label="导入 EAPO"
+              data-testid="tuning-eapo-import"
+              onClick={() => openEapo("import")}
+            >
+              导入 EAPO
+            </button>
+            <button
+              type="button"
+              className="lunac-tuning__glass-button"
+              aria-label="导出 EAPO"
+              data-testid="tuning-eapo-export"
+              onClick={() => openEapo("export")}
+            >
+              导出 EAPO
+            </button>
           </div>
 
           <div className="lunac-tuning__channel-target">
@@ -1820,7 +2484,23 @@ export function TuningWindow({
           onDelayChange={changeDelay}
           onConvolutionChange={changeConvolution}
           onToggleCopy={toggleCopy}
+          onPhase2Change={changePhase2}
           onClose={() => setEffectsOpen(false)}
+        />
+      ) : null}
+
+      {eapoMode ? (
+        <EapoPanel
+          mode={eapoMode}
+          api={activeApi}
+          busy={eapoBusy}
+          error={eapoError}
+          draft={eapoDraft}
+          result={eapoResult}
+          onDraftChange={setEapoDraft}
+          onApply={applyEapoImport}
+          onCopied={() => setEapoError(null)}
+          onClose={() => setEapoMode(null)}
         />
       ) : null}
     </section>

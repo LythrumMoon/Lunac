@@ -15,6 +15,7 @@ import type {
   TuningCondBlock,
   TuningCopy,
   TuningFilter,
+  TuningMeter,
   TuningPreset,
   TuningProbe,
   TuningResponse,
@@ -123,6 +124,24 @@ function normalizeChannelCopy(value: unknown): TuningCopy[] {
     .filter((item): item is TuningCopy => item !== null);
 }
 
+function clampRange(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+export function normalizeCrossfeedMode(value: unknown): TuningState["crossfeedMode"] {
+  if (typeof value !== "string") {
+    return "off";
+  }
+  const normalized = value.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (normalized === "jan_meier" || normalized === "janmeier") {
+    return "jan_meier";
+  }
+  if (normalized === "chu_moy" || normalized === "chumoy") {
+    return "chu_moy";
+  }
+  return "off";
+}
+
 function normalizeIfElse(value: unknown): TuningCondBlock[] {
   if (!Array.isArray(value)) {
     return [];
@@ -162,7 +181,80 @@ export function normalizeTuningState(raw: unknown): TuningState {
         ? source.convolution
         : null,
     ifElse: normalizeIfElse(source.ifElse ?? source.if_else),
+    balance: clampRange(firstNumber(source, ["balance"], 0), -1, 1),
+    leftDampingDb: clampRange(
+      firstNumber(source, ["leftDampingDb", "left_damping_db"], 0),
+      -30,
+      0,
+    ),
+    rightDampingDb: clampRange(
+      firstNumber(source, ["rightDampingDb", "right_damping_db"], 0),
+      -30,
+      0,
+    ),
+    leftDelayUs: clampRange(
+      firstNumber(source, ["leftDelayUs", "left_delay_us"], 0),
+      0,
+      50_000,
+    ),
+    rightDelayUs: clampRange(
+      firstNumber(source, ["rightDelayUs", "right_delay_us"], 0),
+      0,
+      50_000,
+    ),
+    crossfeedMode: normalizeCrossfeedMode(
+      source.crossfeedMode ?? source.crossfeed_mode,
+    ),
+    crossfeedStrength: clampRange(
+      firstNumber(source, ["crossfeedStrength", "crossfeed_strength"], 0.5),
+      0,
+      1,
+    ),
+    stereoWidth: clampRange(
+      firstNumber(source, ["stereoWidth", "stereo_width"], 1),
+      0,
+      2,
+    ),
+    autoPreamp: asBoolean(source.autoPreamp ?? source.auto_preamp, false),
   };
+}
+
+export function normalizeTuningMeter(raw: unknown): TuningMeter {
+  const source = isRecord(raw) ? raw : {};
+  return {
+    peakL: firstNumber(source, ["peakL", "peak_l"], 0),
+    peakR: firstNumber(source, ["peakR", "peak_r"], 0),
+    rmsL: firstNumber(source, ["rmsL", "rms_l"], 0),
+    rmsR: firstNumber(source, ["rmsR", "rms_r"], 0),
+    peakDbL: firstNumber(source, ["peakDbL", "peak_db_l"], -96),
+    peakDbR: firstNumber(source, ["peakDbR", "peak_db_r"], -96),
+    rmsDbL: firstNumber(source, ["rmsDbL", "rms_db_l"], -96),
+    rmsDbR: firstNumber(source, ["rmsDbR", "rms_db_r"], -96),
+    clippedSamples: Math.max(
+      0,
+      Math.round(
+        firstNumber(source, ["clippedSamples", "clipped_samples"], 0),
+      ),
+    ),
+    autoPreampReductionDb: firstNumber(
+      source,
+      ["autoPreampReductionDb", "auto_preamp_reduction_db"],
+      0,
+    ),
+  };
+}
+
+function parseEapoImport(payload: RecordValue): {
+  state: TuningState;
+  response?: TuningResponse;
+} {
+  const result: { state: TuningState; response?: TuningResponse } = {
+    state: normalizeTuningState(payload.state),
+  };
+  if (isRecord(payload.response)) {
+    result.response = parseResponse(payload.response);
+  }
+  return result;
 }
 
 function serializeFilter(filter: TuningFilter): RecordValue {
@@ -193,6 +285,15 @@ export function serializeTuningState(state: TuningState): RecordValue {
       then: block.then.map(serializeFilter),
       else: block.else.map(serializeFilter),
     })),
+    balance: state.balance ?? 0,
+    leftDampingDb: state.leftDampingDb ?? 0,
+    rightDampingDb: state.rightDampingDb ?? 0,
+    leftDelayUs: state.leftDelayUs ?? 0,
+    rightDelayUs: state.rightDelayUs ?? 0,
+    crossfeedMode: state.crossfeedMode ?? "off",
+    crossfeedStrength: state.crossfeedStrength ?? 0.5,
+    stereoWidth: state.stereoWidth ?? 1,
+    autoPreamp: state.autoPreamp ?? false,
   };
 }
 
@@ -314,6 +415,31 @@ export function createTuningApi(client: DaemonClient): TuningApi {
     async getProbe() {
       const payload = await client.getJson<RecordValue>("/api/tuning/probe");
       return parseProbe(payload);
+    },
+    async getMeter() {
+      const payload = await client.getJson<RecordValue>("/api/tuning/meter");
+      const source = isRecord(payload.meter)
+        ? payload.meter
+        : isRecord(payload.state)
+          ? payload.state
+          : payload;
+      return normalizeTuningMeter(source);
+    },
+    async importEapo(text: string) {
+      const payload = await client.postJson<RecordValue>("/api/tuning/eapo/import", {
+        text,
+      });
+      return parseEapoImport(payload);
+    },
+    async exportEapo() {
+      const payload = await client.getJson<RecordValue>("/api/tuning/eapo/export");
+      const text =
+        typeof payload.text === "string"
+          ? payload.text
+          : typeof payload.eapo === "string"
+            ? payload.eapo
+            : "";
+      return text;
     },
   };
 }

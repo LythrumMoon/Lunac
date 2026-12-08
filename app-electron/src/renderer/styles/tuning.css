@@ -407,7 +407,6 @@
   padding: 6px;
   overflow-y: auto;
   list-style: none;
-  scrollbar-color: rgba(155, 176, 199, 0.42) transparent;
 }
 
 .lunac-tuning__preset-row {
@@ -518,7 +517,6 @@
   min-height: 0;
   overflow-x: auto;
   overflow-y: auto;
-  scrollbar-color: rgba(155, 176, 199, 0.42) transparent;
 }
 
 .lunac-tuning__matrix {
@@ -1154,23 +1152,331 @@
   gap: 6px;
 }
 
-.lunac-tuning__planned-row {
+/* Phase 2 controls -------------------------------------------------- */
+
+.lunac-tuning__phase-row {
   display: flex;
+  width: 100%;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 6px 8px;
-  border: 1px dashed rgba(220, 226, 234, 0.16);
-  border-radius: 7px;
-  color: rgba(220, 226, 234, 0.55);
-  font-size: 10px;
+  gap: 8px;
 }
 
-.lunac-tuning__planned-badge {
+.lunac-tuning__phase-label {
+  flex: 0 0 auto;
+  min-width: 88px;
+  color: rgba(220, 226, 234, 0.6);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.lunac-tuning__phase-row .lunac-tuning__range {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.lunac-tuning__phase-row .lunac-tuning__number {
+  width: 64px;
+  flex: 0 0 auto;
+}
+
+.lunac-tuning__phase-value {
+  flex: 0 0 auto;
+  min-width: 62px;
+  color: var(--lunac-tuning-slate-light);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.lunac-tuning__range:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.lunac-tuning__segmented {
+  display: flex;
+  width: 100%;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid rgba(220, 226, 234, 0.12);
+  border-radius: 9px;
+  background: rgba(8, 11, 16, 0.45);
+}
+
+.lunac-tuning__segment {
+  flex: 1 1 0;
+  padding: 6px 4px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: rgba(220, 226, 234, 0.6);
+  font: inherit;
+  font-size: 10px;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  transition:
+    background 140ms ease,
+    color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.lunac-tuning__segment:hover {
+  color: rgba(236, 242, 249, 0.86);
+  background: rgba(155, 176, 199, 0.1);
+}
+
+.lunac-tuning__segment[data-active="true"] {
+  color: #eef3f9;
+  border-color: rgba(155, 176, 199, 0.4);
+  background:
+    linear-gradient(180deg, rgba(156, 170, 186, 0.45), rgba(36, 44, 55, 0.7));
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 4px 12px rgba(4, 7, 11, 0.45);
+}
+
+.lunac-tuning__segment:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(155, 176, 199, 0.55);
+}
+
+/* Live meter -------------------------------------------------------- */
+
+.lunac-tuning__meter-slot {
+  width: 100%;
+  padding: 0 14px 8px;
+}
+
+.lunac-tuning__meter {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  padding: 8px 10px;
+  border: 1px solid rgba(220, 226, 234, 0.12);
+  border-radius: 10px;
+  background:
+    linear-gradient(180deg, rgba(220, 226, 234, 0.05), rgba(8, 11, 16, 0.3)),
+    rgba(12, 16, 22, 0.42);
+}
+
+.lunac-tuning__meter-bars {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lunac-tuning__meter-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lunac-tuning__meter-label {
+  flex: 0 0 10px;
+  color: var(--lunac-tuning-slate-light);
+  font-size: 9px;
+  letter-spacing: 0.08em;
+}
+
+.lunac-tuning__meter-track {
+  position: relative;
+  height: 7px;
+  flex: 1 1 auto;
+  overflow: hidden;
+  border-radius: 4px;
+  background:
+    repeating-linear-gradient(
+      90deg,
+      rgba(220, 226, 234, 0.07) 0 2px,
+      rgba(8, 11, 16, 0) 2px 4px
+    ),
+    rgba(8, 11, 16, 0.72);
+  box-shadow: inset 0 0 0 1px rgba(220, 226, 234, 0.08);
+}
+
+.lunac-tuning__meter-rms {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: 4px;
+  background: linear-gradient(90deg, #6f8298 0%, #9bb0c7 70%, #c2d1e0 100%);
+  opacity: 0.78;
+  transition: width 90ms linear;
+}
+
+.lunac-tuning__meter-peak {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 2px;
+  border-radius: 2px;
+  background: #eef3f9;
+  box-shadow: 0 0 6px rgba(238, 243, 249, 0.65);
+  transition: left 90ms linear;
+}
+
+.lunac-tuning__meter-readout {
+  flex: 0 0 44px;
+  color: rgba(220, 226, 234, 0.68);
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.lunac-tuning__meter-scale {
+  display: flex;
+  justify-content: space-between;
+  padding: 0 50px 0 16px;
+  color: rgba(220, 226, 234, 0.32);
+  font-size: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-tuning__meter-badges {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  align-items: flex-end;
+}
+
+.lunac-tuning__meter-clip {
+  padding: 2px 6px;
+  border: 1px solid rgba(220, 226, 234, 0.14);
+  border-radius: 5px;
+  color: rgba(220, 226, 234, 0.4);
+  font-size: 8px;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+
+.lunac-tuning__meter-clip[data-active="true"] {
+  border-color: rgba(214, 122, 122, 0.55);
+  color: #e7b3b3;
+  background: rgba(126, 46, 46, 0.28);
+}
+
+.lunac-tuning__segmented-toggle {
+  padding: 3px 8px;
+  border: 1px solid rgba(220, 226, 234, 0.16);
+  border-radius: 6px;
+  background: rgba(12, 16, 22, 0.5);
+  color: rgba(220, 226, 234, 0.62);
+  font: inherit;
+  font-size: 9px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 140ms ease,
+    color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.lunac-tuning__segmented-toggle:hover {
+  color: rgba(236, 242, 249, 0.9);
+  background: rgba(155, 176, 199, 0.12);
+}
+
+.lunac-tuning__segmented-toggle[data-active="true"] {
+  color: #eef3f9;
+  border-color: rgba(155, 176, 199, 0.42);
+  background: linear-gradient(180deg, rgba(156, 170, 186, 0.42), rgba(36, 44, 55, 0.7));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25);
+}
+
+.lunac-tuning__segmented-toggle:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(155, 176, 199, 0.55);
+}
+
+.lunac-tuning__meter-reduction {
   color: var(--lunac-tuning-slate-light);
   font-size: 8px;
-  letter-spacing: 0.1em;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
   white-space: nowrap;
+}
+
+/* EAPO import / export ---------------------------------------------- */
+
+.lunac-tuning__eapo-panel {
+  display: flex;
+  width: min(560px, calc(100% - 48px));
+  max-height: calc(100% - 64px);
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 18px 18px;
+  border: 1px solid rgba(220, 226, 234, 0.18);
+  border-radius: 14px;
+  background:
+    linear-gradient(180deg, rgba(220, 226, 234, 0.08), rgba(8, 11, 16, 0.42)),
+    rgba(16, 21, 28, 0.92);
+  box-shadow:
+    0 24px 60px rgba(2, 4, 7, 0.62),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(18px) saturate(120%);
+}
+
+.lunac-tuning__panel-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.lunac-tuning__panel-head strong {
+  display: block;
+  color: #eef3f9;
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+}
+
+.lunac-tuning__kicker {
+  display: block;
+  color: rgba(220, 226, 234, 0.42);
+  font-size: 8px;
+  letter-spacing: 0.18em;
+}
+
+.lunac-tuning__spacer {
+  flex: 1 1 auto;
+}
+
+.lunac-tuning__eapo-text {
+  width: 100%;
+  min-height: 190px;
+  max-height: 46vh;
+  padding: 10px 12px;
+  border: 1px solid rgba(220, 226, 234, 0.14);
+  border-radius: 10px;
+  background: rgba(8, 11, 16, 0.62);
+  color: rgba(232, 238, 245, 0.88);
+  font-family: "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.6;
+  resize: vertical;
+  outline: none;
+}
+
+.lunac-tuning__eapo-text:focus-visible {
+  border-color: rgba(155, 176, 199, 0.5);
+  box-shadow: 0 0 0 2px rgba(155, 176, 199, 0.24);
+}
+
+.lunac-tuning__eapo-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.lunac-tuning__eapo-actions .lunac-tuning__glass-button[disabled] {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.lunac-tuning__eapo-error {
+  color: #e0a9a9;
+  font-size: 10px;
 }
 
 /* Responsive -------------------------------------------------------- */

@@ -13,9 +13,36 @@
 // 偷偷夹一个 limiter（那会把用户要的增益也一起夹掉，还查不出来）。
 
 use crate::biquad::{Biquad, State};
-use crate::config::{ChainConfig, Filter};
+use crate::config::{
+    ChainConfig, CrossfeedMode, Filter, MAX_DAMPING_DB, MAX_STEREO_DELAY_US, MAX_STEREO_WIDTH,
+};
 use crate::measure::{self, Response};
 use crate::wav::Audio;
+
+/// 限幅器的目标上限（约 −0.3 dBFS）。挑 0.966 而不是 1.0：整数写回那一层会在
+/// `±1.0` 上做钳位，贴到 1.0 的样本再经过一次量化就可能越界。
+const LIMITER_CEILING: f64 = 0.966;
+
+/// 一次读表拿到的**电平快照**（`ChainRuntime::meter_snapshot`）。
+///
+/// 全部是「上一帧为止」的状态：峰值 / RMS 都是指数包络（有释放时间），所以它们
+/// **不等于**「这段音频的绝对最大值」——要那个数请用 `wav::Audio::peak()`。
+/// 线性幅度与 dB 两种口径都给出，免得调用方各自再算一遍 `log10`（口径分家过一次）。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MeterSnapshot {
+    pub peak_l: f64,
+    pub peak_r: f64,
+    pub rms_l: f64,
+    pub rms_r: f64,
+    pub peak_db_l: f64,
+    pub peak_db_r: f64,
+    pub rms_db_l: f64,
+    pub rms_db_r: f64,
+    /// 本次 `reset_meter` 以来，**送出链之后**仍然 |s| > 1.0 的样本数。
+    pub clipped_samples: u64,
+    /// 自动预增益限幅器当前的衰减量（dB，>= 0）。`auto_preamp` 关时恒为 0。
+    pub auto_preamp_reduction_db: f64,
+}
 
 /// 一条可运行的链（**只有系数，没有状态** —— 状态全在 `ChainRuntime` 里）。
 #[derive(Debug, Clone)]
@@ -33,6 +60,81 @@ pub struct Chain {
     /// 条件段（If / Else，按声道）。系数在这里备好，**每条声道跑哪一串**要到
     /// `ChainRuntime::new` 拿到声道数才能定（见 `CondStage`）。
     cond: Vec<CondStage>,
+    /// ①②′③④ 之外的相位 2 参数 —— 全部在 `build` 里**预换算**成运行期直接能乘 /
+    /// 直接比的形式（`db_to_linear`、`f64::exp` 这类都不该进逐样本内环）。
+    p2: Phase2Params,
+}
+
+/// Phase 2（Batch 1B）参数：预换算、预校验完了之后的形态。
+///
+/// **全部处于「中性」时整批阶段必须被跳过** —— 老配置不带这些字段、落到的就是中性值，
+/// 于是老素材仍逐位直通（`an_empty_chain_is_a_bit_exact_passthrough` 钉着这条）。
+#[derive(Debug, Clone, Copy)]
+struct Phase2Params {
+    /// 左右增益（平衡 × 本声道 damping 已乘好）。中性 = (1.0, 1.0)。
+    left_gain: f64,
+    right_gain: f64,
+    /// 单边延迟（**小数样本**，整数部分与插值权重分开）。全 0 = 不延迟。
+    left_delay_samples: f64,
+    right_delay_samples: f64,
+    crossfeed_mode: CrossfeedMode,
+    /// 交叉馈送的混合系数 `k`（已含强度）。0 = 不馈送。
+    crossfeed_k: f64,
+    /// 交叉馈送的低通系数 `alpha`（`1 - exp(-2πfc/fs)`）。
+    crossfeed_alpha: f64,
+    /// 交叉馈送的延迟样本数（整数部分）与线性插值权重。
+    crossfeed_delay_int: usize,
+    crossfeed_delay_frac: f64,
+    /// 交叉馈送整体归一化系数 `1 / (1 + k)`，保证单声道直流增益不超过 1.0。
+    crossfeed_norm: f64,
+    /// 立体声宽度。1.0 = 中性。
+    stereo_width: f64,
+    auto_preamp: bool,
+    /// 限幅器的释放系数（~300ms 时间常数）。
+    limiter_release: f64,
+    /// 峰值包络的释放系数（~300ms）与 RMS 的滑动系数（~100ms）。
+    peak_decay: f64,
+    rms_alpha: f64,
+}
+
+impl Phase2Params {
+    /// 中性参数（全关）。`Chain::build` 用它兜住「配置是老形态」的那些字段，
+    /// 单测也用它验证「中性 ⇒ 逐位直通」。
+    #[cfg(test)]
+    fn neutral(sample_rate: f64) -> Phase2Params {
+        Phase2Params {
+            left_gain: 1.0,
+            right_gain: 1.0,
+            left_delay_samples: 0.0,
+            right_delay_samples: 0.0,
+            crossfeed_mode: CrossfeedMode::Off,
+            crossfeed_k: 0.0,
+            crossfeed_alpha: 0.0,
+            crossfeed_delay_int: 0,
+            crossfeed_delay_frac: 0.0,
+            crossfeed_norm: 1.0,
+            stereo_width: 1.0,
+            auto_preamp: false,
+            limiter_release: release_coeff(0.3, sample_rate),
+            peak_decay: peak_decay(sample_rate),
+            rms_alpha: release_coeff(0.1, sample_rate),
+        }
+    }
+}
+
+/// 一阶指数包络的**接近系数**（`1 - exp(-1/(τ·fs))`）：`y += a * (x - y)` 里那个 `a`，
+/// 时间常数 `τ` 秒。`τ·fs` 就是「几个样本走到 63%」。
+fn release_coeff(tau_secs: f64, sample_rate: f64) -> f64 {
+    1.0 - (-1.0 / (tau_secs * sample_rate)).exp()
+}
+
+/// 峰值包络的**衰减乘数**（约 300ms 掉一个 e）：`peak = max(|x|, peak * peak_decay)`。
+///
+/// 注意它与 `release_coeff` **不是同一个数**：那个是「乘以系数往目标靠」，这个是「每个样本
+/// 乘一个略小于 1 的数」。混用会让包络释放快一个数量级（`1 - e^-1` ≈ 0.632 当乘数 ⇒
+/// 一两个样本就掉光），电平表会跟着抖成噪声。
+fn peak_decay(sample_rate: f64) -> f64 {
+    (-1.0 / (0.3 * sample_rate)).exp()
 }
 
 /// 一段条件滤波器组（`ChainConfig::CondBlock` 编译成系数之后的形态）。
@@ -71,6 +173,63 @@ fn build_stages(filters: &[Filter], sample_rate: f64, prefix: &str) -> Result<Ve
     Ok(out)
 }
 
+/// 把配置里那几项立体声 / 通道微调**预换算**成运行期直接能乘 / 直接比的形式。
+///
+/// 校验已经在 `Chain::build` 里做过（与 `config` 同一套 `check_range` 口径）；这里只做
+/// 「配置单位 → 样本 / 系数」的换算。全部中性 ⇒ 各阶段在逐样本里各自被跳过，老配置仍逐位直通。
+fn build_phase2(cfg: &ChainConfig, sample_rate: f64) -> Result<Phase2Params, String> {
+    if !sample_rate.is_finite() || sample_rate <= 0.0 {
+        return Err(format!("采样率非法：{sample_rate}"));
+    }
+    // 平衡：往哪边偏就把**对侧**压下去（balance > 0 = 偏右 ⇒ 左声道变小），
+    // 再乘本声道的衰减。两者都是线性增益，乘法交换，顺序不影响结果。
+    let left_gain = (if cfg.balance > 0.0 { 1.0 - cfg.balance } else { 1.0 })
+        * db_to_linear(cfg.left_damping_db);
+    let right_gain = (if cfg.balance < 0.0 { 1.0 + cfg.balance } else { 1.0 })
+        * db_to_linear(cfg.right_damping_db);
+
+    let left_delay_samples = cfg.left_delay_us * 1e-6 * sample_rate;
+    let right_delay_samples = cfg.right_delay_us * 1e-6 * sample_rate;
+
+    // 交叉馈送：两种网络只差「低通截止 / 延迟 / 混合量」三个数，其余共用同一条计算。
+    let (fc, delay_us, base_k) = match cfg.crossfeed_mode {
+        CrossfeedMode::Off => (0.0, 0.0, 0.0),
+        CrossfeedMode::ChuMoy => (700.0, 260.0, 0.35),
+        CrossfeedMode::JanMeier => (650.0, 300.0, 0.45),
+    };
+    let crossfeed_k = base_k * cfg.crossfeed_strength;
+    // 低通系数（一阶，`y += alpha * (x - y)`）：`alpha = 1 - exp(-2πfc/fs)`。
+    let crossfeed_alpha = if crossfeed_k > 0.0 {
+        1.0 - (-2.0 * std::f64::consts::PI * fc / sample_rate).exp()
+    } else {
+        0.0
+    };
+    // 对面声道的延迟：整数部分进环形缓冲，小数部分进线性插值权重。
+    let delay_samples = delay_us * 1e-6 * sample_rate;
+    let crossfeed_delay_int = delay_samples.floor() as usize;
+    let crossfeed_delay_frac = delay_samples - crossfeed_delay_int as f64;
+    // 归一化：单声道（L == R）时的直流增益是 `1 + k`，除掉它 ⇒ 不超过 1.0，不额外抬电平。
+    let crossfeed_norm = 1.0 / (1.0 + crossfeed_k);
+
+    Ok(Phase2Params {
+        left_gain,
+        right_gain,
+        left_delay_samples,
+        right_delay_samples,
+        crossfeed_mode: cfg.crossfeed_mode,
+        crossfeed_k,
+        crossfeed_alpha,
+        crossfeed_delay_int,
+        crossfeed_delay_frac,
+        crossfeed_norm,
+        stereo_width: cfg.stereo_width,
+        auto_preamp: cfg.auto_preamp,
+        limiter_release: release_coeff(0.3, sample_rate),
+        peak_decay: peak_decay(sample_rate),
+        rms_alpha: release_coeff(0.1, sample_rate),
+    })
+}
+
 impl Chain {
     /// 把配置编译成滤波器。`sample_rate` 决定频率映射（配置本身不含采样率，
     /// 同一条配置可以在 44.1k / 48k 两个流上各自实例化）。
@@ -93,6 +252,20 @@ impl Chain {
             return Err(format!("delay_ms 非法：{}", cfg.delay_ms));
         }
         let delay_samples = (cfg.delay_ms / 1000.0 * sample_rate).round() as usize;
+        // ── Phase 2：与 `delay_ms` **同一道**防御 —— config 层已校验过，这里挡的是
+        // 「程序化调用（将来的 AI / 面板）绕过 config」传进来的非法值。区间与 config
+        // 用的是同一套口径（`check_range`），不另立一份数字。
+        if !sample_rate.is_finite() || sample_rate <= 0.0 {
+            return Err(format!("采样率非法：{sample_rate}"));
+        }
+        crate::config::check_range("balance", cfg.balance, -1.0, 1.0)?;
+        crate::config::check_range("left_damping_db", cfg.left_damping_db, -MAX_DAMPING_DB, 0.0)?;
+        crate::config::check_range("right_damping_db", cfg.right_damping_db, -MAX_DAMPING_DB, 0.0)?;
+        crate::config::check_range("left_delay_us", cfg.left_delay_us, 0.0, MAX_STEREO_DELAY_US)?;
+        crate::config::check_range("right_delay_us", cfg.right_delay_us, 0.0, MAX_STEREO_DELAY_US)?;
+        crate::config::check_range("crossfeed_strength", cfg.crossfeed_strength, 0.0, 1.0)?;
+        crate::config::check_range("stereo_width", cfg.stereo_width, 0.0, MAX_STEREO_WIDTH)?;
+        let p2 = build_phase2(cfg, sample_rate)?;
         // 卷积的 IR：**在这里读盘**（配置层不碰文件系统，而校验单声道 / 采样率又必须知道
         // 渲染流的采样率）。读不出来 / 不匹配就整条链编不出来 —— 比「渲染到一半才发现」早。
         let ir = match &cfg.convolution {
@@ -107,6 +280,7 @@ impl Chain {
             copies: cfg.channel_copy.clone(),
             ir,
             cond,
+            p2,
         })
     }
 
@@ -266,6 +440,30 @@ pub struct ChainRuntime {
     /// 每条声道给条件段预留的状态槽数（= 各块 `then` + `else` 长度之和；两边都留，
     /// 因为不同声道可能各命中一边）。
     per_channel_cond_slots: usize,
+    /// Phase 2 参数（`Chain::p2` 的副本，同样在 `build` 里预换算好）。
+    p2: Phase2Params,
+    // ── Phase 2 运行期状态（全部在 `new` 里按需预分配，逐样本零分配）──
+    /// 单边微秒延迟的环形缓冲：`[ch0, ch1]`。对应单边延迟为 0 时该条为空。
+    stereo_delay_buf: [Vec<f64>; 2],
+    stereo_delay_pos: [usize; 2],
+    /// 交叉馈送的一阶低通状态（`y += alpha * (x - y)`）。
+    cf_lp_l: f64,
+    cf_lp_r: f64,
+    /// JanMeier 的「直通侧」低通：它的两条路径都过一阶低通（标准的两级网络）。
+    cf_direct_lp_l: f64,
+    cf_direct_lp_r: f64,
+    /// 交叉馈送的延迟缓冲：`[ch0, ch1]`（存**低通后**的本侧信号）。`crossfeed_k == 0` 时为空。
+    cf_buf: [Vec<f64>; 2],
+    cf_pos: usize,
+    /// 限幅器当前增益（1.0 = 不衰减）与它折算出的衰减量。
+    limiter_gain: f64,
+    auto_preamp_reduction_db: f64,
+    // ── 电平表 ──
+    peak_l: f64,
+    peak_r: f64,
+    ms_l: f64,
+    ms_r: f64,
+    clipped_samples: u64,
 }
 
 impl ChainRuntime {
@@ -306,6 +504,20 @@ impl ChainRuntime {
         } else {
             (Vec::new(), 0)
         };
+        // ── Phase 2 的缓冲：只在**真的要用**时分配（中性配置 ⇒ 一点内存都不占，
+        // 逐样本那边也直接跳过）。环形缓冲多留一格，插值时「最老的那个」始终存在。
+        let stereo_len = |d: f64| -> usize {
+            if channels >= 2 && d > 0.0 {
+                d.floor() as usize + 2
+            } else {
+                0
+            }
+        };
+        let cf_len = if channels >= 2 && chain.p2.crossfeed_k > 0.0 {
+            chain.p2.crossfeed_delay_int + 2
+        } else {
+            0
+        };
         Ok(ChainRuntime {
             stages: chain.stages.clone(),
             preamp: chain.preamp,
@@ -318,6 +530,25 @@ impl ChainRuntime {
             cond: chain.cond.clone(),
             cond_states,
             per_channel_cond_slots,
+            p2: chain.p2.clone(),
+            stereo_delay_buf: [
+                vec![0.0; stereo_len(chain.p2.left_delay_samples)],
+                vec![0.0; stereo_len(chain.p2.right_delay_samples)],
+            ],
+            stereo_delay_pos: [0, 0],
+            cf_lp_l: 0.0,
+            cf_lp_r: 0.0,
+            cf_direct_lp_l: 0.0,
+            cf_direct_lp_r: 0.0,
+            cf_buf: [vec![0.0; cf_len], vec![0.0; cf_len]],
+            cf_pos: 0,
+            limiter_gain: 1.0,
+            auto_preamp_reduction_db: 0.0,
+            peak_l: 0.0,
+            peak_r: 0.0,
+            ms_l: 0.0,
+            ms_r: 0.0,
+            clipped_samples: 0,
         })
     }
 
@@ -370,10 +601,219 @@ impl ChainRuntime {
                 frame[to] = src[from];
             }
         }
+        // ⑤⑥⑦⑧ 只在立体声上成立；单声道素材原样走下去。
+        if self.channels >= 2 {
+            let p2 = self.p2;
+            let mut l = frame[0];
+            let mut r = frame[1];
+            // 阶段判定在阶段块内逐条做（本轮零分配：没有 `to_vec`、没有临时 Vec）。
+            let ok = self.check_shapes()?;
+            debug_assert!(ok);
+            // ⑤ 平衡与单边衰减（纯增益）。
+            if p2.left_gain != 1.0 || p2.right_gain != 1.0 {
+                l *= p2.left_gain;
+                r *= p2.right_gain;
+            }
+            // ⑥ 单边微秒延迟：分数样本 ⇒ 环形缓冲 + 线性插值（不是先取整 ——
+            // 1us 在 48k 下是 0.048 个样本，取整就等于什么也没做）。
+            if !self.stereo_delay_buf[0].is_empty() {
+                l = self.delay_fractional(0, l, p2.left_delay_samples);
+            }
+            if !self.stereo_delay_buf[1].is_empty() {
+                r = self.delay_fractional(1, r, p2.right_delay_samples);
+            }
+            // ⑦ 交叉馈送：本侧信号过低通 + 延迟，按 k 混进对侧，整体除以 (1 + k)。
+            if p2.crossfeed_k > 0.0 && !self.cf_buf[0].is_empty() {
+                let (nl, nr) = self.crossfeed_frame(l, r);
+                l = nl;
+                r = nr;
+            }
+            // ⑧ 立体声宽度（Mid / Side）：M = (L+R)/2、S = (L−R)/2，S 乘宽度。
+            if (p2.stereo_width - 1.0).abs() > 1e-12 {
+                let m = 0.5 * (l + r);
+                let s = 0.5 * (l - r) * p2.stereo_width;
+                l = m + s;
+                r = m - s;
+            }
+            frame[0] = l;
+            frame[1] = r;
+        }
+        // ⑨ 自动预增益限幅器（全声道统一，避免单声道 / 多声道漏掉）：
+        // 瞬时起音、指数释放；未超上限且当前无衰减时逐位直通。
+        if self.p2.auto_preamp {
+            let peak = frame.iter().map(|s| s.abs()).fold(0.0_f64, f64::max);
+            if peak * self.limiter_gain > LIMITER_CEILING {
+                self.limiter_gain = LIMITER_CEILING / peak;
+            } else {
+                let target = if peak > LIMITER_CEILING {
+                    LIMITER_CEILING / peak
+                } else {
+                    1.0
+                };
+                self.limiter_gain += self.p2.limiter_release * (target - self.limiter_gain);
+            }
+            self.auto_preamp_reduction_db = if self.limiter_gain < 1.0 {
+                -20.0 * self.limiter_gain.log10()
+            } else {
+                0.0
+            };
+            if self.limiter_gain < 1.0 {
+                let g = self.limiter_gain;
+                for s in frame.iter_mut() {
+                    *s *= g;
+                }
+            }
+        }
+        // ⑩ 电平表：**在送出链之后**看样本（越界的才叫 clipped）。
+        self.update_meter(frame);
         Ok(())
     }
 
-    /// 把所有**运行期状态**清回初始：每声道滤波器状态、条件段状态、延迟线、延迟位置。
+    /// Phase 2 的缓冲形状自检（只在 `debug_assertions` 下编译）。环形缓冲的长度由
+    /// `new` 按参数算好，这里守住「插值要用到的最老那个格子确实在缓冲里」。
+    #[cfg(debug_assertions)]
+    fn check_shapes(&self) -> Result<bool, String> {
+        for (i, d) in [
+            self.p2.left_delay_samples,
+            self.p2.right_delay_samples,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let buf = &self.stereo_delay_buf[i];
+            if !buf.is_empty() && buf.len() < d.floor() as usize + 2 {
+                return Err(format!(
+                    "单边延迟缓冲太短：声道 {i} 需要 {} 格，实际 {}",
+                    d.floor() as usize + 2,
+                    buf.len()
+                ));
+            }
+        }
+        if !self.cf_buf[0].is_empty() {
+            let need = self.p2.crossfeed_delay_int + 2;
+            if self.cf_buf[0].len() < need || self.cf_buf[1].len() < need {
+                return Err(format!(
+                    "交叉馈送缓冲太短：需要 {need} 格，实际 {}/{}",
+                    self.cf_buf[0].len(),
+                    self.cf_buf[1].len()
+                ));
+            }
+        }
+        Ok(true)
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[inline]
+    fn check_shapes(&self) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    /// 一条声道的**分数样本**延迟（线性插值）。`d` 之前的样本数，小数部分在相邻两格之间加权。
+    fn delay_fractional(&mut self, ch: usize, x: f64, d: f64) -> f64 {
+        let int = d.floor() as usize;
+        let frac = d - int as f64;
+        let len = self.stereo_delay_buf[ch].len();
+        let pos = self.stereo_delay_pos[ch];
+        // 先读「d 个样本之前」的两格，再把当前样本写进去（`int + 1 < len` 由 `new` 保证）。
+        let a = self.stereo_delay_buf[ch][(pos + len - int) % len];
+        let b = self.stereo_delay_buf[ch][(pos + len - int - 1) % len];
+        self.stereo_delay_buf[ch][pos] = x;
+        self.stereo_delay_pos[ch] = (pos + 1) % len;
+        if frac > 0.0 {
+            a * (1.0 - frac) + b * frac
+        } else {
+            a
+        }
+    }
+
+    /// 一帧的交叉馈送：返回 `(左, 右)`。
+    ///
+    /// 网络（两侧对称）：本侧先过一阶低通（`alpha`），再进延迟缓冲；对侧那份按 `k`
+    /// 混进来，最后整体 `/(1 + k)` —— 于是单声道（L == R）的直流增益是
+    /// `(1 + k)/(1 + k) = 1`，不会因为开了交叉馈送把电平抬起来。
+    /// `JanMeier` 的直通路径也过低通（两级网络的标准形态），`ChuMoy` 的直通路径是干的。
+    fn crossfeed_frame(&mut self, l: f64, r: f64) -> (f64, f64) {
+        let p2 = self.p2.clone();
+        let alpha = p2.crossfeed_alpha;
+        let k = p2.crossfeed_k;
+        let norm = p2.crossfeed_norm;
+        let int = p2.crossfeed_delay_int;
+        let frac = p2.crossfeed_delay_frac;
+
+        // 一路一阶低通：`y += alpha * (x - y)`。
+        self.cf_lp_l += alpha * (l - self.cf_lp_l);
+        self.cf_lp_r += alpha * (r - self.cf_lp_r);
+        let lp_l = self.cf_lp_l;
+        let lp_r = self.cf_lp_r;
+
+        let len = self.cf_buf[0].len();
+        let pos = self.cf_pos;
+        let a_l = self.cf_buf[0][(pos + len - int) % len];
+        let b_l = self.cf_buf[0][(pos + len - int - 1) % len];
+        let a_r = self.cf_buf[1][(pos + len - int) % len];
+        let b_r = self.cf_buf[1][(pos + len - int - 1) % len];
+        self.cf_buf[0][pos] = lp_l;
+        self.cf_buf[1][pos] = lp_r;
+        self.cf_pos = (pos + 1) % len;
+
+        let (dl, dr) = if frac > 0.0 {
+            (
+                a_l * (1.0 - frac) + b_l * frac,
+                a_r * (1.0 - frac) + b_r * frac,
+            )
+        } else {
+            (a_l, a_r)
+        };
+
+        let direct_l = if p2.crossfeed_mode == CrossfeedMode::JanMeier {
+            self.cf_direct_lp_l += alpha * (l - self.cf_direct_lp_l);
+            self.cf_direct_lp_l
+        } else {
+            l
+        };
+        let direct_r = if p2.crossfeed_mode == CrossfeedMode::JanMeier {
+            self.cf_direct_lp_r += alpha * (r - self.cf_direct_lp_r);
+            self.cf_direct_lp_r
+        } else {
+            r
+        };
+
+        (
+            (direct_l + k * dr) * norm,
+            (direct_r + k * dl) * norm,
+        )
+    }
+
+    /// 电平表：峰值包络（~300ms 释放）、RMS（~100ms 滑动）、越界样本数。
+    fn update_meter(&mut self, frame: &[f64]) {
+        let decay = self.p2.peak_decay;
+        let a = self.p2.rms_alpha;
+        let mut clip = 0u64;
+        for (ch, s) in frame.iter().enumerate() {
+            let v = s.abs();
+            if !v.is_finite() {
+                continue;
+            }
+            if v > 1.0 {
+                clip += 1;
+            }
+            let (peak, ms) = if ch == 0 {
+                (&mut self.peak_l, &mut self.ms_l)
+            } else if ch == 1 {
+                (&mut self.peak_r, &mut self.ms_r)
+            } else {
+                // 2 声道以外没有独立表头；仍然数越界样本。
+                continue;
+            };
+            *peak = v.max(*peak * decay);
+            *ms += a * (v * v - *ms);
+        }
+        self.clipped_samples += clip;
+    }
+
+    /// 把所有**运行期状态**清回初始：每声道滤波器状态、条件段状态、延迟线、延迟位置、
+    /// Phase 2 的各条缓冲与包络，以及电平表（`clipped_samples` 也归零 —— 它属于
+    /// 「这一段音频」，与其它状态同一个口径）。
     ///
     /// **换流 / seek 之后必须调** —— 那些状态属于「上一段音频」，留着会带一声爆音出来
     /// （宿主 `player.rs` 的 `TuningSource::try_seek` 就是唯一调用点）。
@@ -390,6 +830,56 @@ impl ChainRuntime {
             }
         }
         self.delay_pos = 0;
+        for buf in self.stereo_delay_buf.iter_mut() {
+            for v in buf.iter_mut() {
+                *v = 0.0;
+            }
+        }
+        for buf in self.cf_buf.iter_mut() {
+            for v in buf.iter_mut() {
+                *v = 0.0;
+            }
+        }
+        self.stereo_delay_pos = [0, 0];
+        self.cf_pos = 0;
+        self.cf_lp_l = 0.0;
+        self.cf_lp_r = 0.0;
+        self.cf_direct_lp_l = 0.0;
+        self.cf_direct_lp_r = 0.0;
+        self.limiter_gain = 1.0;
+        self.auto_preamp_reduction_db = 0.0;
+        self.reset_meter();
+    }
+
+    /// 当前的**电平快照**（峰值 / RMS 的线性幅度与 dB 两种口径 + 越界样本数）。
+    ///
+    /// dB 口径以「满量程 = 1.0 = 0 dBFS」为参照；幅度 <= 1e-12 时直接给 -120.0 dB
+    ///（`log10(0)` 是 -inf，画表 / 序列化都不认它）。
+    pub fn meter_snapshot(&self) -> MeterSnapshot {
+        MeterSnapshot {
+            peak_l: self.peak_l,
+            peak_r: self.peak_r,
+            rms_l: self.ms_l.sqrt(),
+            rms_r: self.ms_r.sqrt(),
+            peak_db_l: amp_to_db(self.peak_l),
+            peak_db_r: amp_to_db(self.peak_r),
+            rms_db_l: amp_to_db(self.ms_l.sqrt()),
+            rms_db_r: amp_to_db(self.ms_r.sqrt()),
+            clipped_samples: self.clipped_samples,
+            auto_preamp_reduction_db: self.auto_preamp_reduction_db,
+        }
+    }
+
+    /// 只清电平表（峰值 / RMS / 越界计数 / 限幅器衰减量）。滤波器与延迟线**不动** ——
+    /// 「表头归零」不该顺手把音频状态也清掉（那会带一声爆音）。
+    pub fn reset_meter(&mut self) {
+        self.peak_l = 0.0;
+        self.peak_r = 0.0;
+        self.ms_l = 0.0;
+        self.ms_r = 0.0;
+        self.clipped_samples = 0;
+        self.limiter_gain = 1.0;
+        self.auto_preamp_reduction_db = 0.0;
     }
 
     /// 处理一整块**交错**样本（原地）。长度必须是声道数的整数倍。
@@ -442,6 +932,15 @@ pub fn render(input: &Audio, cfg: &ChainConfig) -> Result<Audio, String> {
 
 fn db_to_linear(db: f64) -> f64 {
     10f64.powf(db / 20.0)
+}
+
+/// 线性幅度 → dBFS。0（或极小值）落到 -120.0，别把 `-inf` 递给调用方。
+fn amp_to_db(amp: f64) -> f64 {
+    if amp <= 1e-12 {
+        -120.0
+    } else {
+        20.0 * amp.log10()
+    }
 }
 
 #[cfg(test)]
@@ -636,6 +1135,7 @@ mod tests {
             channel_copy: Vec::new(),
             convolution: None,
             cond_blocks: Vec::new(),
+            ..Default::default()
         };
         let e = Chain::build(&bad, FS as f64).unwrap_err();
         assert!(e.contains("第 2 段"), "{e}");
@@ -980,5 +1480,400 @@ mod tests {
         .unwrap();
         let e = ChainRuntime::new(&chain, 2).unwrap_err();
         assert!(e.contains("越界"), "{e}");
+    }
+
+    // ── Phase 2：平衡 / 单边延迟 / 交叉馈送 / 宽度 / 限幅器 / 电平表（Batch 1B）──
+    /// 立体声：左 = `l`、右 = `r`（逐帧交错）。
+    fn stereo_frames(l: &[f64], r: &[f64]) -> Audio {
+        assert_eq!(l.len(), r.len());
+        let mut samples = Vec::with_capacity(l.len() * 2);
+        for i in 0..l.len() {
+            samples.push(l[i]);
+            samples.push(r[i]);
+        }
+        Audio {
+            sample_rate: FS,
+            channels: 2,
+            format: SampleFormat::Pcm16,
+            samples,
+        }
+    }
+
+    /// 直接驱动 `ChainRuntime`（**不**经 `render`）：电平表与限幅器状态都在 runtime 上。
+    fn run_frames(c: &ChainConfig, channels: usize, block: &mut [f64]) -> ChainRuntime {
+        let chain = Chain::build(c, FS as f64).unwrap();
+        let mut rt = ChainRuntime::new(&chain, channels).unwrap();
+        rt.process_interleaved(block).unwrap();
+        rt
+    }
+
+    fn two_tones(frames: usize, amp: f64) -> Audio {
+        let l = tone(FS, 1, 1000.0, frames, amp);
+        let r = tone(FS, 1, 3000.0, frames, amp);
+        stereo_frames(&l.samples, &r.samples)
+    }
+
+    #[test]
+    fn release_coeff_and_peak_decay_have_the_documented_shape() {
+        // 一阶接近系数：τ·fs = 1 时正好是 1 - e^-1。
+        let a = release_coeff(1.0, 1.0);
+        assert!((a - (1.0 - (-1.0f64).exp())).abs() < 1e-15, "{a}");
+        // 峰值包络的乘数则是 e^-1（300ms 掉一个 e），两者不是同一个数。
+        let d = peak_decay(FS as f64);
+        assert!(d < 1.0 && d > 0.9999, "48k 下 300ms 的衰减乘数是 {d}");
+        let mut p = 1.0f64;
+        for _ in 0..(0.3 * FS as f64) as usize {
+            p *= d;
+        }
+        assert!((p - (-1.0f64).exp()).abs() < 1e-9, "300ms 之后包络是 {p}");
+    }
+
+    #[test]
+    fn neutral_phase2_is_a_bit_exact_passthrough_with_all_new_stages_present() {
+        // 老配置不带这些字段 ⇒ 全部中性 ⇒ 逐位直通（阶段 5-9 全部被跳过）。
+        let a = two_tones(2048, 0.7);
+        let c = cfg("{}");
+        assert!(c.crossfeed_mode == CrossfeedMode::Off && !c.auto_preamp);
+        let out = render(&a, &c).unwrap();
+        assert_eq!(out.samples, a.samples);
+
+        // 中性的 p2 也必须认：宽度 1.0 / 增益 1.0 / 交叉馈送 0。
+        let p2 = Phase2Params::neutral(FS as f64);
+        assert_eq!(p2.left_gain, 1.0);
+        assert_eq!(p2.right_gain, 1.0);
+        assert_eq!(p2.stereo_width, 1.0);
+        assert_eq!(p2.crossfeed_k, 0.0);
+        assert!((p2.peak_decay - peak_decay(FS as f64)).abs() < 1e-15);
+    }
+
+    #[test]
+    fn balance_scales_the_far_side_and_damping_scales_its_own_side() {
+        // balance = +0.25 ⇒ 左 ×0.75、右 ×1.0；右声道 −6dB 再乘一次（互相独立）。
+        let frames = 256;
+        let mut block = vec![0.5; frames * 2];
+        let rt = run_frames(
+            &cfg(r#"{ "balance": 0.25, "right_damping_db": -6.0 }"#),
+            2,
+            &mut block,
+        );
+        let want_l = 0.5 * 0.75;
+        let want_r = 0.5 * db_to_linear(-6.0);
+        for i in 0..frames {
+            assert!((block[2 * i] - want_l).abs() < 1e-12, "左 {} vs {want_l}", block[2 * i]);
+            assert!(
+                (block[2 * i + 1] - want_r).abs() < 1e-12,
+                "右 {} vs {want_r}",
+                block[2 * i + 1]
+            );
+        }
+        // 表头看到的是**送出链之后**的电平。
+        let m = rt.meter_snapshot();
+        assert!((m.peak_l - want_l).abs() < 1e-12, "{}", m.peak_l);
+        assert!((m.peak_r - want_r).abs() < 1e-12, "{}", m.peak_r);
+
+        // balance = -1 ⇒ 全左：右声道被完全压掉。
+        let mut block = vec![0.5; 64];
+        run_frames(&cfg(r#"{ "balance": -1.0 }"#), 2, &mut block);
+        for v in block.chunks(2) {
+            assert!((v[0] - 0.5).abs() < 1e-12, "左声道不该被平衡压");
+            assert!(v[1].abs() < 1e-15, "右声道应被压到 0");
+        }
+    }
+
+    #[test]
+    fn fractional_microsecond_delay_lands_between_two_samples() {
+        // 100us @48k = 4.8 个样本：冲击落在 4.8 处 ⇒ 左声道原样、右声道是插值。
+        let c = cfg(r#"{ "left_delay_us": 0.0, "right_delay_us": 100.0 }"#);
+        let frames = 64;
+        let mut l = vec![0.0; frames];
+        let mut r = vec![0.0; frames];
+        l[0] = 1.0;
+        r[0] = 1.0;
+        let a = stereo_frames(&l, &r);
+        let out = render(&a, &c).unwrap();
+
+        let d = 100.0e-6 * FS as f64;
+        assert!((d - 4.8).abs() < 1e-12);
+        assert!((out.samples[0] - 1.0).abs() < 1e-15, "左声道不该被延迟");
+        // 右声道插值：第 4 格得到 1 - frac、第 5 格得到 frac，其余为 0。
+        let frac = d - d.floor();
+        let mut expect = vec![0.0; frames];
+        expect[4] = 1.0 - frac;
+        expect[5] = frac;
+        for i in 0..frames {
+            assert!(
+                (out.samples[2 * i + 1] - expect[i]).abs() < 1e-12,
+                "右声道第 {i} 格：{} vs {}",
+                out.samples[2 * i + 1],
+                expect[i]
+            );
+        }
+        // 插值后总和仍为 1（线性插值不丢能量）。
+        let sum: f64 = (0..frames).map(|i| out.samples[2 * i + 1]).sum();
+        assert!((sum - 1.0).abs() < 1e-12, "插值后总和应是 1：{sum}");
+
+        // 同一条配置在 44.1k 上换算的是另一串样本数（配置里没有采样率）。
+        let c2 = Chain::build(&cfg(r#"{ "right_delay_us": 100.0 }"#), 44100.0).unwrap();
+        assert!((c2.p2.right_delay_samples - 4.41).abs() < 1e-12);
+        assert_eq!(c2.p2.left_delay_samples, 0.0);
+        assert_eq!(c2.p2.left_gain, 1.0);
+    }
+
+    #[test]
+    fn chu_moy_and_jan_meier_bleed_into_the_opposite_channel() {
+        let frames = 8192;
+        for mode in ["chu_moy", "jan_meier"] {
+            let json = format!(r#"{{ "crossfeed_mode": "{mode}", "crossfeed_strength": 1.0 }}"#);
+            let c = cfg(&json);
+            let k = if mode == "chu_moy" { 0.35 } else { 0.45 };
+            assert_eq!(
+                c.crossfeed_mode,
+                if mode == "chu_moy" {
+                    CrossfeedMode::ChuMoy
+                } else {
+                    CrossfeedMode::JanMeier
+                }
+            );
+
+            // 只有左声道有信号 ⇒ 右声道必须收到（馈送），但弱于本侧。
+            let l = tone(FS, 1, 1000.0, frames, 0.5);
+            let r = vec![0.0; frames];
+            let a = stereo_frames(&l.samples, &r);
+            let out = render(&a, &c).unwrap();
+            let tail = frames / 2;
+            let peak_l = (tail..frames).fold(0.0f64, |m, i| m.max(out.samples[2 * i].abs()));
+            let peak_r = (tail..frames).fold(0.0f64, |m, i| m.max(out.samples[2 * i + 1].abs()));
+            assert!(peak_r > 0.01, "{mode}: 对侧一点都没有（{peak_r}）");
+            assert!(peak_r < peak_l, "{mode}: 馈送不该强过本侧（{peak_r} vs {peak_l}）");
+            // 混合路径多走了一段延迟（低通 + 分数插值），与直通路径不同相 ⇒
+            // 峰值比只作量级判据：在本侧的 k/(1+k) 附近，且绝不到本侧的量级。
+            let expect = k / (1.0 + k);
+            let ratio = peak_r / peak_l;
+            assert!(
+                ratio > expect * 0.5 && ratio < 1.0,
+                "{mode}: 馈送比 {ratio} 应在 ({:.3}, 1.0) 之间",
+                expect * 0.5
+            );
+
+            // 强度 0 ⇒ 一点都不馈送（判据不是形同虚设的另一半）
+            let off = cfg(&format!(
+                r#"{{ "crossfeed_mode": "{mode}", "crossfeed_strength": 0.0 }}"#
+            ));
+            let silent = render(&a, &off).unwrap();
+            assert!(
+                silent.samples.chunks(2).all(|f| f[1].abs() < 1e-15),
+                "{mode}: 强度 0 时右声道应仍为 0"
+            );
+        }
+    }
+
+    #[test]
+    fn crossfeed_low_pass_rejects_high_frequencies() {
+        // 同样的馈送，1kHz 与 10kHz 的泄漏量差很多 ⇒ 对侧拿到的那条确实被低通了。
+        let frames = 8192;
+        let leak = |freq: f64, mode: &str| -> f64 {
+            let json = format!(r#"{{ "crossfeed_mode": "{mode}", "crossfeed_strength": 1.0 }}"#);
+            let l = tone(FS, 1, freq, frames, 0.5);
+            let r = vec![0.0; frames];
+            let a = stereo_frames(&l.samples, &r);
+            let out = render(&a, &cfg(&json)).unwrap();
+            let mut acc = 0.0f64;
+            for i in frames / 2..frames {
+                acc += out.samples[2 * i + 1] * out.samples[2 * i + 1];
+            }
+            (acc / (frames / 2) as f64).sqrt()
+        };
+        for mode in ["chu_moy", "jan_meier"] {
+            let lo = leak(1000.0, mode);
+            let hi = leak(10000.0, mode);
+            assert!(
+                hi < lo * 0.5,
+                "{mode}: 10kHz 的泄漏 {hi} 应明显低于 1kHz 的 {lo}（低通没生效？）"
+            );
+        }
+    }
+
+    #[test]
+    fn crossfeed_of_a_mono_signal_stays_within_unity() {
+        // 单声道（L == R 的立体声素材）：增益 = (1 + k)/(1 + k) = 1 ⇒ 不抬电平。
+        let frames = 4096;
+        let dc = vec![0.5; frames];
+        for mode in ["chu_moy", "jan_meier"] {
+            let json = format!(r#"{{ "crossfeed_mode": "{mode}", "crossfeed_strength": 1.0 }}"#);
+            let a = stereo_frames(&dc, &dc);
+            let out = render(&a, &cfg(&json)).unwrap();
+            for (i, v) in out.samples.iter().enumerate() {
+                assert!(v.abs() <= 1.0, "{mode}: 第 {i} 个样本 {v} 越过了满量程");
+            }
+            // 稳态（后半段）回到 0.5 附近 —— 一阶低通的直流增益是 1。
+            let tail = &out.samples[frames..];
+            let peak = tail.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            assert!(
+                (peak - 0.5).abs() < 0.02,
+                "{mode}: 单声道稳态电平 {peak} 应接近 0.5"
+            );
+        }
+    }
+
+    #[test]
+    fn stereo_width_zero_collapses_to_mono_one_is_passthrough_two_widens() {
+        let frames = 512;
+        let l = tone(FS, 1, 500.0, frames, 0.4);
+        let r = tone(FS, 1, 3000.0, frames, 0.4);
+        let a = stereo_frames(&l.samples, &r.samples);
+
+        // 1.0 = 逐位直通
+        let one = render(&a, &cfg(r#"{ "stereo_width": 1.0 }"#)).unwrap();
+        assert_eq!(one.samples, a.samples);
+
+        // 0.0 = 单声道：左右逐位相同，且等于两者的中值
+        let zero = render(&a, &cfg(r#"{ "stereo_width": 0.0 }"#)).unwrap();
+        for i in 0..frames {
+            let m = 0.5 * (a.samples[2 * i] + a.samples[2 * i + 1]);
+            assert!((zero.samples[2 * i] - m).abs() < 1e-15, "第 {i} 帧左");
+            assert!((zero.samples[2 * i + 1] - m).abs() < 1e-15, "第 {i} 帧右");
+            assert_eq!(zero.samples[2 * i], zero.samples[2 * i + 1]);
+        }
+
+        // 2.0 = 侧信号翻倍：差分恰好是原来的两倍，中值不变
+        let two = render(&a, &cfg(r#"{ "stereo_width": 2.0 }"#)).unwrap();
+        for i in 0..frames {
+            let d0 = a.samples[2 * i] - a.samples[2 * i + 1];
+            let d2 = two.samples[2 * i] - two.samples[2 * i + 1];
+            assert!((d2 - 2.0 * d0).abs() < 1e-12, "第 {i} 帧差分 {d2} vs {}", 2.0 * d0);
+            let m0 = 0.5 * (a.samples[2 * i] + a.samples[2 * i + 1]);
+            let m2 = 0.5 * (two.samples[2 * i] + two.samples[2 * i + 1]);
+            assert!((m2 - m0).abs() < 1e-12, "第 {i} 帧中值应不变");
+        }
+        // 2.0 确实更宽：侧信号能量是 1.0 的 4 倍
+        let side = |x: &Audio| -> f64 {
+            x.samples
+                .chunks(2)
+                .map(|f| ((f[0] - f[1]) / 2.0).powi(2))
+                .sum::<f64>()
+        };
+        let ratio = side(&two) / side(&a);
+        assert!((ratio - 4.0).abs() < 1e-9, "侧信号能量比 {ratio} 应为 4");
+    }
+
+    #[test]
+    fn auto_preamp_limiter_hits_the_ceiling_and_reports_its_reduction() {
+        // +6dB 的 preamp 把 0.8 抬到 ~1.6 ⇒ 自动预增益必须把它压回 <= 0.966。
+        let c = cfg(r#"{ "preamp_db": 6.0, "auto_preamp": true }"#);
+        let a = two_tones(4800, 0.8);
+        let chain = Chain::build(&c, FS as f64).unwrap();
+        let mut rt = ChainRuntime::new(&chain, 2).unwrap();
+        let mut block = a.samples.clone();
+        rt.process_interleaved(&mut block).unwrap();
+
+        let peak = block.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        assert!(peak <= LIMITER_CEILING + 1e-12, "峰值 {peak} 越过了上限");
+        assert!(peak > LIMITER_CEILING * 0.8, "压得过头了：{peak}");
+        // 衰减量：20·log10(0.966/1.6) ≈ −4.4dB
+        let m = rt.meter_snapshot();
+        assert!(m.auto_preamp_reduction_db > 0.0, "衰减量应大于 0：{m:?}");
+        let want = -20.0 * (LIMITER_CEILING / (0.8 * db_to_linear(6.0))).log10();
+        assert!(
+            (m.auto_preamp_reduction_db - want).abs() < 0.2,
+            "衰减量 {} 应接近 {want}",
+            m.auto_preamp_reduction_db
+        );
+        // 送出链之后不该再越界
+        assert_eq!(m.clipped_samples, 0, "限幅后仍有越界样本：{m:?}");
+
+        // 关掉 auto_preamp ⇒ 同一段素材会越界（判据不是形同虚设）
+        let loud = render(&a, &cfg(r#"{ "preamp_db": 6.0 }"#)).unwrap();
+        assert!(loud.clipped_samples() > 0, "这个用例没造出越界，判据就形同虚设");
+
+        // 不越界时不衰减（逐位不变）
+        let quiet = cfg(r#"{ "auto_preamp": true }"#);
+        let out = render(&a, &quiet).unwrap();
+        assert_eq!(out.samples, a.samples, "未越界时应逐位直通");
+    }
+
+    #[test]
+    fn meter_snapshot_reports_peaks_rms_and_clipped_samples() {
+        // 1200Hz @48k：48000 帧（1 秒 = 10τ），让 100ms 指数 RMS 充分收敛到稳态 A/√2；
+        // 48000/(4·1200) = 10 是整数，末波峰后 9 样本峰值包络衰减约 0.06%。
+        let frames = 48_000;
+        let one = tone(FS, 1, 1200.0, frames, 0.5);
+        let inv: Vec<f64> = one.samples.iter().map(|v| -v).collect();
+        let a = stereo_frames(&one.samples, &inv);
+        let mut rt = run_frames(&cfg("{}"), 2, &mut a.samples.clone());
+
+        let m = rt.meter_snapshot();
+        assert!((m.peak_l - 0.5).abs() < 1e-3, "峰值左 {}", m.peak_l);
+        assert!((m.peak_r - 0.5).abs() < 1e-3, "峰值右 {}", m.peak_r);
+        // 正弦的 RMS = A/√2
+        let want = 0.5 / std::f64::consts::SQRT_2;
+        assert!((m.rms_l - want).abs() < 5e-3, "RMS 左 {} 应接近 {want}", m.rms_l);
+        assert!((m.rms_r - want).abs() < 5e-3, "RMS 右 {} 应接近 {want}", m.rms_r);
+        assert!(
+            (m.peak_db_l - 20.0 * 0.5f64.log10()).abs() < 0.02,
+            "峰值 dB 左 {}",
+            m.peak_db_l
+        );
+        assert_eq!(m.clipped_samples, 0);
+
+        // 越界样本要被数出来（|s| > 1.0，**送出链之后**）
+        let loud = two_tones(1024, 1.5);
+        let mut block = loud.samples.clone();
+        let rt2 = run_frames(&cfg("{}"), 2, &mut block);
+        let m2 = rt2.meter_snapshot();
+        let n = block.iter().filter(|v| v.abs() > 1.0).count() as u64;
+        assert!(n > 0, "这个用例没造出越界");
+        assert_eq!(m2.clipped_samples, n, "越界样本数应逐个数出来");
+
+        // 全零 ⇒ -120.0 dB（不是 -inf）
+        let mut silent = vec![0.0; 256];
+        let rt3 = run_frames(&cfg("{}"), 2, &mut silent);
+        let m3 = rt3.meter_snapshot();
+        assert_eq!(m3.peak_db_l, -120.0);
+        assert_eq!(m3.rms_db_r, -120.0);
+        assert_eq!(m3.peak_l, 0.0);
+
+        // reset_meter 只清表，不清音频状态
+        rt.reset_meter();
+        let m4 = rt.meter_snapshot();
+        assert_eq!(m4.peak_l, 0.0);
+        assert_eq!(m4.rms_l, 0.0);
+        assert_eq!(m4.clipped_samples, 0);
+        assert_eq!(m4.auto_preamp_reduction_db, 0.0);
+        assert_eq!(m4.peak_db_l, -120.0);
+    }
+
+    #[test]
+    fn reset_clears_every_phase2_state_too() {
+        // 把所有新状态都用热（单边延迟、交叉馈送、宽度、限幅器、表头），再 reset ⇒
+        // 必须与全新实例逐位一致。
+        let c = cfg(
+            r#"{ "left_delay_us": 40.0, "right_delay_us": 13.0,
+                 "crossfeed_mode": "jan_meier", "crossfeed_strength": 0.8,
+                 "stereo_width": 1.3, "preamp_db": 6.0, "auto_preamp": true }"#,
+        );
+        let chain = Chain::build(&c, FS as f64).unwrap();
+        let probe = two_tones(512, 0.5);
+
+        let mut used = ChainRuntime::new(&chain, 2).unwrap();
+        let mut warm = two_tones(256, 1.2);
+        used.process_interleaved(&mut warm.samples).unwrap();
+        assert!(
+            used.meter_snapshot().auto_preamp_reduction_db > 0.0,
+            "没压过就测不出 reset"
+        );
+        used.reset();
+
+        let after = used.meter_snapshot();
+        assert_eq!(after.clipped_samples, 0);
+        assert_eq!(after.peak_l, 0.0);
+        assert_eq!(after.auto_preamp_reduction_db, 0.0);
+
+        let mut fresh = ChainRuntime::new(&chain, 2).unwrap();
+        let mut a = probe.samples.clone();
+        let mut b = probe.samples.clone();
+        used.process_interleaved(&mut a).unwrap();
+        fresh.process_interleaved(&mut b).unwrap();
+        assert_eq!(a, b, "reset 之后必须与全新实例逐位一致");
+        assert_eq!(used.meter_snapshot(), fresh.meter_snapshot());
     }
 }

@@ -38,6 +38,16 @@ const BASS_SHELF_HZ: f64 = 120.0;
 const TREBLE_SHELF_HZ: f64 = 9_000.0;
 /// 用户预设文件名前缀（躲开 Windows 保留名 `CON` / `NUL` 之类）。
 const PRESET_FILE_PREFIX: &str = "preset-";
+/// Phase 2：交叉馈送的“关”档名（引擎 `CrossfeedMode` 的 serde 名）。
+const CROSSFEED_OFF: &str = "off";
+/// 引擎 `CrossfeedMode` 认的三档（serde 名，小写）。
+const CROSSFEED_MODES: &[&str] = &["off", "jan_meier", "chu_moy"];
+/// Phase 2：交叉馈送强度的缺省值（与引擎 `ChainConfig::default()` 同值）。
+const DEFAULT_CROSSFEED_STRENGTH: f64 = 0.5;
+/// EAPO 文本解析 / 导出的基准采样率（Nyquist 最宽，频率上限不走 44.1k 那道窄闸）。
+const EAPO_RATE: f64 = 48_000.0;
+/// 电平表刷新间隔（帧）：48kHz 下约 42ms。
+pub(crate) const METER_FRAME_INTERVAL: u32 = 2_048;
 
 /// 内置预设表（`preamp_db` = 该链最大正向增益的相反数 ⇒ 不削波）。
 /// 与 v1 `TUNING_PRESETS` **逐字节一致**。
@@ -72,6 +82,46 @@ fn is_zero(x: &f64) -> bool {
     *x == 0.0
 }
 
+/// 局部补丁取数：JSON 里是数字就换掉，是 `null` 就保持当前值，其余类型直接报错。
+fn number_or(raw: &serde_json::Value, current: f64, label: &str) -> Result<f64, String> {
+    match raw {
+        serde_json::Value::Null => Ok(current),
+        other => other
+            .as_f64()
+            .ok_or_else(|| format!("{label} 必须是数字")),
+    }
+}
+
+fn is_one(x: &f64) -> bool {
+    *x == 1.0
+}
+
+fn is_false(x: &bool) -> bool {
+    !*x
+}
+
+/// Phase 2 的交叉馈送缺省叫 `off`，但大小写不敏感（面板可能写 `OFF` / `Off`）。
+fn is_crossfeed_off(mode: &str) -> bool {
+    mode.trim().eq_ignore_ascii_case(CROSSFEED_OFF)
+}
+
+/// 强度缺省 0.5：`#[serde(default)]` 给的是 0.0，所以落盘时要把 0.5 收起来。
+fn is_default_crossfeed_strength(x: &f64) -> bool {
+    *x == DEFAULT_CROSSFEED_STRENGTH
+}
+
+fn default_crossfeed_mode() -> String {
+    CROSSFEED_OFF.to_string()
+}
+
+fn default_crossfeed_strength() -> f64 {
+    DEFAULT_CROSSFEED_STRENGTH
+}
+
+fn default_stereo_width() -> f64 {
+    1.0
+}
+
 fn yes() -> bool {
     true
 }
@@ -91,6 +141,17 @@ pub struct TuningFilter {
     pub q: Option<f64>,
     #[serde(default = "yes")]
     pub on: bool,
+}
+
+impl TuningFilter {
+    /// 面板形态 → 落盘形态：`on` 缺省就是 `true`，写出去反而让文件多一列噪声。
+    fn from_panel(value: &serde_json::Value) -> Option<Self> {
+        let mut filter: TuningFilter = serde_json::from_value(value.clone()).ok()?;
+        if filter.on {
+            filter.on = yes();
+        }
+        Some(filter)
+    }
 }
 
 /// 一条通道段（引擎 `if_else`）：`channel` 命中跑 `then`，否则跑 `else`。
@@ -135,6 +196,38 @@ pub struct TuningConfig {
     pub convolution: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub if_else: Vec<TuningCondBlock>,
+    // ── Phase 2（Batch 2）：立体声微调 / 交叉馈送 / 自动预增益 ──
+    // 全部中性值都**不写进文件**：老配置读进来走到了同样的缺省，存回去也不会多出字段。
+    /// 左右平衡：-1.0 全左，0.0 居中，+1.0 全右。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub balance: f64,
+    /// 左声道衰减（dB，-30..=0）。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub left_damping_db: f64,
+    /// 右声道衰减（dB，-30..=0）。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub right_damping_db: f64,
+    /// 左声道延迟（微秒，0..=50000）。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub left_delay_us: f64,
+    /// 右声道延迟（微秒，0..=50000）。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub right_delay_us: f64,
+    /// 交叉馈送模式：`off` / `jan_meier` / `chu_moy`。
+    #[serde(default = "default_crossfeed_mode", skip_serializing_if = "is_crossfeed_off")]
+    pub crossfeed_mode: String,
+    /// 交叉馈送强度（0..=1）。缺省 0.5 也不落盘。
+    #[serde(
+        default = "default_crossfeed_strength",
+        skip_serializing_if = "is_default_crossfeed_strength"
+    )]
+    pub crossfeed_strength: f64,
+    /// 立体声宽度（0..=2）。缺省 1.0 不落盘。
+    #[serde(default = "default_stereo_width", skip_serializing_if = "is_one")]
+    pub stereo_width: f64,
+    /// 自动预增益（按滤波器组正向最大增益反推 preamp）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_preamp: bool,
 }
 
 impl TuningConfig {
@@ -152,6 +245,16 @@ impl TuningConfig {
             channel_copy: Vec::new(),
             convolution: None,
             if_else: Vec::new(),
+            // Phase 2 全中性：预设表只管参数段，立体声微调与预设无关。
+            balance: 0.0,
+            left_damping_db: 0.0,
+            right_damping_db: 0.0,
+            left_delay_us: 0.0,
+            right_delay_us: 0.0,
+            crossfeed_mode: default_crossfeed_mode(),
+            crossfeed_strength: DEFAULT_CROSSFEED_STRENGTH,
+            stereo_width: 1.0,
+            auto_preamp: false,
         }
     }
 
@@ -258,6 +361,8 @@ pub struct TuningShared {
     pub last_rate: AtomicU32,
     /// 最近一次建链那条流的声道数（0 = 还不知道）。
     pub last_channels: AtomicU32,
+    /// 最近一次刷新的电平快照（播放源每 `METER_FRAME_INTERVAL` 帧写一次）。
+    meter: Mutex<tuning_engine::chain::MeterSnapshot>,
 }
 
 static SHARED: OnceLock<(PathBuf, Arc<TuningShared>)> = OnceLock::new();
@@ -275,6 +380,21 @@ impl TuningShared {
     pub fn note_stream(&self, rate_hz: u32, channels: u32) {
         self.last_rate.store(rate_hz, Ordering::Relaxed);
         self.last_channels.store(channels, Ordering::Relaxed);
+    }
+
+    /// 记下音频线程刚量到的电平（音频线程这里会短暂拿一次锁，但只在每 N 帧一次）。
+    pub fn update_meter(&self, snap: tuning_engine::chain::MeterSnapshot) {
+        if let Ok(mut guard) = self.meter.lock() {
+            *guard = snap;
+        }
+    }
+
+    /// 当前电平快照（还没放过东西时是全零）。
+    pub fn meter_snapshot(&self) -> tuning_engine::chain::MeterSnapshot {
+        match self.meter.lock() {
+            Ok(guard) => *guard,
+            Err(_) => tuning_engine::chain::MeterSnapshot::default(),
+        }
     }
 }
 
@@ -326,6 +446,7 @@ fn shared(root: &Path) -> Arc<TuningShared> {
                     cfg: Mutex::new(cfg),
                     last_rate: AtomicU32::new(0),
                     last_channels: AtomicU32::new(0),
+                    meter: Mutex::new(tuning_engine::chain::MeterSnapshot::default()),
                 }),
             )
         })
@@ -421,6 +542,10 @@ fn default_tuning_config() -> TuningConfig {
 /// `filters.is_empty()`，于是用户存下的 `{bass_db: 4.5, delay_ms: 15}`（参数段删光、
 /// 只剩五项效果器）会被整份替换成 `default_tuning_config()`，重开就是「设置回默认」。
 fn migrate_tuning(mut cfg: TuningConfig) -> TuningConfig {
+    // 手改过的 `"OFF"` / `"Off"` 统一成引擎认识的那个名字（读盘后第一件事，省得后面到处比）。
+    if is_crossfeed_off(&cfg.crossfeed_mode) {
+        cfg.crossfeed_mode = CROSSFEED_OFF.to_string();
+    }
     if !cfg.filters.is_empty() {
         return cfg;
     }
@@ -432,7 +557,17 @@ fn migrate_tuning(mut cfg: TuningConfig) -> TuningConfig {
         && cfg.delay_ms == 0.0
         && cfg.channel_copy.is_empty()
         && cfg.convolution.is_none()
-        && cfg.if_else.is_empty();
+        && cfg.if_else.is_empty()
+        // Phase 2：只调了立体声参数（没有任何滤波器）的配置同样不能被预设展开盖掉。
+        && cfg.balance == 0.0
+        && cfg.left_damping_db == 0.0
+        && cfg.right_damping_db == 0.0
+        && cfg.left_delay_us == 0.0
+        && cfg.right_delay_us == 0.0
+        && is_crossfeed_off(&cfg.crossfeed_mode)
+        && cfg.crossfeed_strength == DEFAULT_CROSSFEED_STRENGTH
+        && cfg.stereo_width == 1.0
+        && !cfg.auto_preamp;
     if !untouched {
         return cfg;
     }
@@ -513,6 +648,24 @@ fn effective_json(root: &Path, cfg: &TuningConfig) -> String {
             serde_json::json!(full.to_string_lossy()),
         );
     }
+    // Phase 2：这 9 个字段**总是**随链一起下发（中性值也发）—— 引擎那边全是
+    // `serde(default)`。只发非中性值的话，「把 balance 从 -0.3 拨回 0」就下发不了，
+    // 链会一直停在旧值上。
+    out.insert("balance".into(), serde_json::json!(cfg.balance));
+    out.insert("left_damping_db".into(), serde_json::json!(cfg.left_damping_db));
+    out.insert("right_damping_db".into(), serde_json::json!(cfg.right_damping_db));
+    out.insert("left_delay_us".into(), serde_json::json!(cfg.left_delay_us));
+    out.insert("right_delay_us".into(), serde_json::json!(cfg.right_delay_us));
+    out.insert(
+        "crossfeed_mode".into(),
+        serde_json::json!(cfg.crossfeed_mode.trim().to_ascii_lowercase()),
+    );
+    out.insert(
+        "crossfeed_strength".into(),
+        serde_json::json!(cfg.crossfeed_strength),
+    );
+    out.insert("stereo_width".into(), serde_json::json!(cfg.stereo_width));
+    out.insert("auto_preamp".into(), serde_json::json!(cfg.auto_preamp));
     let cond: Vec<serde_json::Value> = cfg
         .if_else
         .iter()
@@ -632,6 +785,15 @@ fn dto(root: &Path) -> serde_json::Value {
         "channelCopy": cfg.channel_copy,
         "convolution": cfg.convolution,
         "ifElse": cfg.if_else,
+        "balance": cfg.balance,
+        "leftDampingDb": cfg.left_damping_db,
+        "rightDampingDb": cfg.right_damping_db,
+        "leftDelayUs": cfg.left_delay_us,
+        "rightDelayUs": cfg.right_delay_us,
+        "crossfeedMode": cfg.crossfeed_mode,
+        "crossfeedStrength": cfg.crossfeed_strength,
+        "stereoWidth": cfg.stereo_width,
+        "autoPreamp": cfg.auto_preamp,
         "channels": shared.last_channels.load(Ordering::Relaxed) as usize,
         "condDb": cond_db,
         "response": { "sampleRate": rate, "freqs": freqs, "db": db },
@@ -720,10 +882,17 @@ fn save_user_preset(dir: &Path, preset: &TuningPreset, overwrite: bool) -> Resul
             preset.name
         ));
     }
+    // `on` 缺省就是 `true`，平铺写出去只是给文件加噪声（读回来一模一样）。
+    let mut preset = preset.clone();
+    for filter in preset.filters.iter_mut() {
+        if filter.on {
+            filter.on = yes();
+        }
+    }
     let file = preset_file_name(&preset.name)
         .ok_or_else(|| format!("预设名「{}」里没有可用字符", preset.name))?;
     std::fs::create_dir_all(dir).map_err(|e| format!("建预设目录失败：{e}"))?;
-    let text = serde_json::to_string_pretty(preset).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string_pretty(&preset).map_err(|e| e.to_string())?;
     std::fs::write(dir.join(file), text).map_err(|e| format!("写预设失败：{e}"))
 }
 
@@ -781,6 +950,91 @@ fn fail(error: impl Into<String>) -> String {
 /// 读调音状态（含频响曲线）。
 pub fn get_json(root: &Path) -> String {
     ok(dto(root))
+}
+
+/// 读实时电平表（Peak / RMS，线性与 dB 两种口径 + 削波计数 + 自动预增益的当前衰减）。
+///
+/// **没有音频线程在跑时是全零**：这份快照由播放源每 `METER_FRAME_INTERVAL` 帧写一次，
+/// 面板据此判断「是真 0 还是还没开始放」。
+pub fn meter_json(root: &Path) -> String {
+    let meter = shared(root).meter_snapshot();
+    ok(serde_json::json!({
+        "peakL": meter.peak_l,
+        "peakR": meter.peak_r,
+        "rmsL": meter.rms_l,
+        "rmsR": meter.rms_r,
+        "peakDbL": meter.peak_db_l,
+        "peakDbR": meter.peak_db_r,
+        "rmsDbL": meter.rms_db_l,
+        "rmsDbR": meter.rms_db_r,
+        "clippedSamples": meter.clipped_samples,
+        "autoPreampReductionDb": meter.auto_preamp_reduction_db,
+    }))
+}
+
+/// 导入 Equalizer APO 的 `.txt`（AutoEQ 的产物格式）：**导入即应用**。
+///
+/// 只覆盖 EAPO 能表达的那几项（`preamp_db` / `filters` / `delay_ms`），并把
+/// `graphic_eq` 清空 —— 解析期已经把 `GraphicEQ:` 展开成普通的 peaking 段，
+/// 旧的那份图形 EQ 再留着就会**叠加两遍**。
+pub fn eapo_import_json(root: &Path, text: &str) -> String {
+    let parsed = match tuning_engine::eapo::parse_eapo_txt(text, EAPO_RATE) {
+        Ok(parsed) => parsed,
+        Err(e) => return fail(format!("EAPO 文本解析失败：{e}")),
+    };
+    let mut cfg = match current(root) {
+        Ok(cfg) => cfg,
+        Err(e) => return fail(e),
+    };
+    cfg.preset = CUSTOM_PRESET.to_string();
+    cfg.preamp_db = parsed.preamp_db;
+    cfg.filters = parsed
+        .filters
+        .iter()
+        .map(|filter| TuningFilter {
+            kind: filter.kind.name().to_string(),
+            freq_hz: filter.freq_hz,
+            gain_db: if filter.kind.uses_gain() {
+                Some(filter.gain_db)
+            } else {
+                None
+            },
+            q: if filter.kind.order() == 2 {
+                Some(filter.q)
+            } else {
+                None
+            },
+            on: true,
+        })
+        .collect();
+    cfg.graphic_eq = Vec::new();
+    cfg.delay_ms = parsed.delay_ms;
+    // 校验走唯一入口（EAPO 那边已经校验过一遍，这里再兜一次落盘前的那道闸）。
+    if let Err(e) = build_chain(root, &cfg, VALIDATE_RATE) {
+        return fail(e);
+    }
+    match apply(root, cfg) {
+        Ok(data) => ok(data),
+        Err(e) => fail(e),
+    }
+}
+
+/// 把当前链导出成 Equalizer APO `.txt`。
+///
+/// 走的是「配置 → 引擎 JSON → `ChainConfig`」这条与播放**完全相同**的路，
+/// 所以导出的就是用户正在听的那条链（`bass_db` / `treble_db` 已展开成 shelf）。
+pub fn eapo_export_json(root: &Path) -> String {
+    let cfg = match current(root) {
+        Ok(cfg) => cfg,
+        Err(e) => return fail(e),
+    };
+    let parsed = match ChainConfig::from_json(&effective_json(root, &cfg), EAPO_RATE) {
+        Ok(parsed) => parsed,
+        Err(e) => return fail(e),
+    };
+    ok(serde_json::json!({
+        "text": tuning_engine::eapo::format_eapo_txt(&parsed),
+    }))
 }
 
 /// 只改总开关（不重置链）。
@@ -841,9 +1095,24 @@ pub fn set_chain_json(root: &Path, payload: &str) -> String {
         Err(e) => return fail(format!("入参不是合法 JSON：{e}")),
     };
     let from_value = |key: &str| value.get(key).cloned().unwrap_or(serde_json::Value::Null);
-    let filters: Vec<TuningFilter> = match serde_json::from_value::<Vec<TuningFilter>>(from_value("filters")) {
-        Ok(filters) => filters,
-        Err(e) => return fail(format!("filters 形状不对：{e}")),
+    // `filters` 是**唯一**允许省略的段：省略 = 保留当前那段（回退优先用面板的 `bands`）。
+    // 行为的唯一变化点在这里 —— 缺字段不再等于「把已有滤波器全清掉」。
+    // 缺字段的补丁基线必须是**内存里**那份配置：`config/tuning.json` 可能因为中性值
+    // 不落盘（如 `crossfeed_strength = 0.5`）而是旧的一份，拿它当基线会把刚设的值冲掉。
+    let prev = shared(root).snapshot();
+    let filters: Vec<TuningFilter> = match value.get("filters").or_else(|| value.get("bands")) {
+        None | Some(serde_json::Value::Null) => prev.filters.clone(),
+        Some(serde_json::Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                match TuningFilter::from_panel(item) {
+                    Some(filter) => out.push(filter),
+                    None => return fail(format!("filters 第 {index} 段形状不对：{item}")),
+                }
+            }
+            out
+        }
+        Some(_) => return fail("filters 形状不对：必须是数组"),
     };
     let graphic_eq = match from_value("graphicEq") {
         serde_json::Value::Null => Vec::new(),
@@ -866,10 +1135,7 @@ pub fn set_chain_json(root: &Path, payload: &str) -> String {
             Err(e) => return fail(format!("ifElse 形状不对：{e}")),
         },
     };
-    let mut cfg = match current(root) {
-        Ok(cfg) => cfg,
-        Err(e) => return fail(e),
-    };
+    let mut cfg = prev;
     cfg.preset = CUSTOM_PRESET.to_string();
     cfg.preamp_db = value.get("preampDb").and_then(|v| v.as_f64()).unwrap_or(0.0);
     cfg.bass_db = value.get("bassDb").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -884,6 +1150,10 @@ pub fn set_chain_json(root: &Path, payload: &str) -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     cfg.if_else = if_else;
+    // Phase 2：camelCase 与 snake_case 都认；两个都没给 ⇒ 保留当前值（局部补丁）。
+    if let Err(e) = patch_phase2(&mut cfg, &value) {
+        return fail(e);
+    }
     if let Err(e) = build_chain(root, &cfg, VALIDATE_RATE) {
         return fail(e);
     }
@@ -891,6 +1161,51 @@ pub fn set_chain_json(root: &Path, payload: &str) -> String {
         Ok(data) => ok(data),
         Err(e) => fail(e),
     }
+}
+
+/// 把 payload 里出现的 Phase 2 字段盖到 `cfg` 上（camelCase / snake_case 都认，
+/// 都没出现就保持原值）。类型不对直接报错，范围校验留给 `build_chain`。
+fn patch_phase2(cfg: &mut TuningConfig, value: &serde_json::Value) -> Result<(), String> {
+    let pick = |keys: &[&str]| keys.iter().find_map(|key| value.get(*key));
+    if let Some(raw) = pick(&["balance"]) {
+        cfg.balance = number_or(raw, cfg.balance, "balance")?;
+    }
+    if let Some(raw) = pick(&["leftDampingDb", "left_damping_db"]) {
+        cfg.left_damping_db = number_or(raw, cfg.left_damping_db, "leftDampingDb")?;
+    }
+    if let Some(raw) = pick(&["rightDampingDb", "right_damping_db"]) {
+        cfg.right_damping_db = number_or(raw, cfg.right_damping_db, "rightDampingDb")?;
+    }
+    if let Some(raw) = pick(&["leftDelayUs", "left_delay_us"]) {
+        cfg.left_delay_us = number_or(raw, cfg.left_delay_us, "leftDelayUs")?;
+    }
+    if let Some(raw) = pick(&["rightDelayUs", "right_delay_us"]) {
+        cfg.right_delay_us = number_or(raw, cfg.right_delay_us, "rightDelayUs")?;
+    }
+    if let Some(raw) = pick(&["crossfeedMode", "crossfeed_mode"]) {
+        let Some(mode) = raw.as_str() else {
+            return Err("crossfeedMode 必须是字符串".to_string());
+        };
+        let mode = mode.trim().to_ascii_lowercase();
+        if !CROSSFEED_MODES.contains(&mode.as_str()) {
+            return Err(format!(
+                "crossfeedMode 只能是 off / jan_meier / chu_moy（收到 {mode}）"
+            ));
+        }
+        cfg.crossfeed_mode = mode;
+    }
+    if let Some(raw) = pick(&["crossfeedStrength", "crossfeed_strength"]) {
+        cfg.crossfeed_strength = number_or(raw, cfg.crossfeed_strength, "crossfeedStrength")?;
+    }
+    if let Some(raw) = pick(&["stereoWidth", "stereo_width"]) {
+        cfg.stereo_width = number_or(raw, cfg.stereo_width, "stereoWidth")?;
+    }
+    if let Some(raw) = pick(&["autoPreamp", "auto_preamp"]) {
+        cfg.auto_preamp = raw
+            .as_bool()
+            .ok_or_else(|| "autoPreamp 必须是布尔值".to_string())?;
+    }
+    Ok(())
 }
 
 /// 把当前链存成用户预设。
@@ -1263,6 +1578,7 @@ mod tests {
                 }],
                 else_filters: Vec::new(),
             }],
+            ..TuningConfig::default()
         };
         save_config(&root, &cfg).unwrap();
         let loaded = load_config(&root);
@@ -1437,5 +1753,247 @@ mod tests {
         assert_eq!(preset_file_name("   "), None);
         // 前缀保证 `CON` 这类保留名不会被当成设备名
         assert_eq!(preset_file_name("CON"), Some("preset-CON.json".to_string()));
+    }
+
+    // ── Phase 2（Batch 2）───────────────────────────────────────────────
+
+    fn phase2_config() -> TuningConfig {
+        let mut cfg = default_tuning_config();
+        cfg.enabled = true;
+        cfg.preset = CUSTOM_PRESET.to_string();
+        cfg.balance = -0.25;
+        cfg.left_damping_db = -3.0;
+        cfg.right_damping_db = -1.5;
+        cfg.left_delay_us = 120.0;
+        cfg.right_delay_us = 40.0;
+        cfg.crossfeed_mode = "jan_meier".into();
+        cfg.crossfeed_strength = 0.8;
+        cfg.stereo_width = 1.6;
+        cfg.auto_preamp = true;
+        cfg
+    }
+
+    #[test]
+    fn phase2_fields_default_to_neutral_and_stay_out_of_old_configs() {
+        let cfg = default_tuning_config();
+        assert_eq!(cfg.balance, 0.0);
+        assert_eq!(cfg.crossfeed_mode, "off");
+        assert_eq!(cfg.crossfeed_strength, DEFAULT_CROSSFEED_STRENGTH);
+        assert_eq!(cfg.stereo_width, 1.0);
+        assert!(!cfg.auto_preamp);
+        // 老配置（只有 enabled / preset）读进来仍然是中性值
+        let legacy: TuningConfig = serde_json::from_str(r#"{ "enabled": false }"#).unwrap();
+        assert_eq!(legacy.stereo_width, 1.0, "缺省必须是 1.0，不能是 0");
+        assert_eq!(legacy.crossfeed_strength, 0.5);
+        assert_eq!(legacy.crossfeed_mode, "off");
+        // 中性值不落盘：存出来的 JSON 里一个 Phase 2 字段都不该出现
+        let text = serde_json::to_string(&default_tuning_config()).unwrap();
+        for key in [
+            "balance",
+            "left_damping_db",
+            "right_damping_db",
+            "left_delay_us",
+            "right_delay_us",
+            "crossfeed_mode",
+            "crossfeed_strength",
+            "stereo_width",
+            "auto_preamp",
+        ] {
+            assert!(!text.contains(key), "中性值不该写进文件：{key} 出现在 {text}");
+        }
+    }
+
+    #[test]
+    fn phase2_fields_round_trip_through_the_config_file() {
+        let root = temp_root("phase2-roundtrip");
+        let cfg = phase2_config();
+        save_config(&root, &cfg).unwrap();
+        let loaded = load_config(&root);
+        assert_eq!(loaded.balance, -0.25);
+        assert_eq!(loaded.left_damping_db, -3.0);
+        assert_eq!(loaded.right_damping_db, -1.5);
+        assert_eq!(loaded.left_delay_us, 120.0);
+        assert_eq!(loaded.right_delay_us, 40.0);
+        assert_eq!(loaded.crossfeed_mode, "jan_meier");
+        assert_eq!(loaded.crossfeed_strength, 0.8);
+        assert_eq!(loaded.stereo_width, 1.6);
+        assert!(loaded.auto_preamp, "auto_preamp 必须活着回来");
+        // 非中性值必须真的写进文件（否则「重启就没了」）
+        let text = std::fs::read_to_string(config_path(&root)).unwrap();
+        assert!(text.contains("\"balance\": -0.25"), "{text}");
+        assert!(text.contains("\"crossfeed_mode\": \"jan_meier\""), "{text}");
+        // 只调立体声、没有任何滤波器的配置不能被预设展开盖掉
+        let mut stereo_only = TuningConfig::default();
+        stereo_only.preset = "bass".into();
+        stereo_only.balance = 0.4;
+        let migrated = migrate_tuning(stereo_only);
+        assert_eq!(migrated.balance, 0.4);
+        assert!(migrated.filters.is_empty(), "手改过的配置不该被预设填满");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phase2_values_reach_the_engine_and_are_validated() {
+        let root = temp_root("phase2-engine");
+        let cfg = phase2_config();
+        let json = effective_json(&root, &cfg);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["balance"], -0.25);
+        assert_eq!(value["crossfeed_mode"], "jan_meier");
+        assert_eq!(value["stereo_width"], 1.6);
+        assert_eq!(value["auto_preamp"], true);
+        let parsed = ChainConfig::from_json(&json, VALIDATE_RATE).expect("引擎应接受这条链");
+        assert_eq!(parsed.balance, -0.25);
+        assert_eq!(parsed.left_delay_us, 120.0);
+        assert_eq!(parsed.crossfeed_strength, 0.8);
+        // 中性值同样要下发（否则「拨回 0」到不了引擎）
+        let neutral = effective_json(&root, &TuningConfig::default());
+        let neutral: serde_json::Value = serde_json::from_str(&neutral).unwrap();
+        assert_eq!(neutral["stereo_width"], 1.0);
+        assert_eq!(neutral["crossfeed_mode"], "off");
+        // 越界值由 `build_chain` 拒绝
+        let mut bad = cfg.clone();
+        bad.stereo_width = 5.0;
+        assert!(build_chain(&root, &bad, VALIDATE_RATE).is_err(), "stereo_width 5.0 必须被拒");
+        let mut bad_mode = cfg;
+        bad_mode.crossfeed_mode = "nope".into();
+        assert!(build_chain(&root, &bad_mode, VALIDATE_RATE).is_err(), "未知 crossfeed 模式必须被拒");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_chain_accepts_camel_and_snake_case_and_keeps_omitted_fields() {
+        // 这条用例要动进程内唯一的那份共享状态，和别的用例一起跑会互相踩；
+        // 所以它自己的断言全部串成一遍走完。
+        let root = temp_root("phase2-set-chain");
+        let camel = serde_json::json!({
+            "preampDb": 0.0,
+            "filters": [],
+            "balance": -0.4,
+            "leftDampingDb": -2.0,
+            "leftDelayUs": 250.0,
+            "crossfeedMode": "CHU_MOY",
+            "crossfeedStrength": 0.9,
+            "stereoWidth": 1.4,
+            "autoPreamp": true,
+        });
+        let first: serde_json::Value =
+            serde_json::from_str(&set_chain_json(&root, &camel.to_string())).unwrap();
+        assert_eq!(first["ok"], true, "{}", first);
+        let data = &first["data"];
+        assert_eq!(data["balance"], -0.4);
+        assert_eq!(data["leftDampingDb"], -2.0);
+        assert_eq!(data["leftDelayUs"], 250.0);
+        assert_eq!(data["crossfeedMode"], "chu_moy", "模式要归一成引擎认的小写名");
+        assert_eq!(data["autoPreamp"], true);
+
+        // 只给一个 snake_case 字段：其余八个必须原样保留
+        let patch = serde_json::json!({
+            "preampDb": 0.0,
+            "filters": [],
+            "right_delay_us": 75.0,
+        });
+        let second: serde_json::Value =
+            serde_json::from_str(&set_chain_json(&root, &patch.to_string())).unwrap();
+        assert_eq!(second["ok"], true, "{}", second);
+        let data = &second["data"];
+        assert_eq!(data["rightDelayUs"], 75.0);
+        assert_eq!(data["leftDelayUs"], 250.0, "省略的字段必须保持原值");
+        assert_eq!(data["balance"], -0.4);
+        assert_eq!(data["stereoWidth"], 1.4);
+        assert_eq!(data["crossfeedStrength"], 0.9);
+
+        // 非法模式 / 越界值必须被拒（而且不能落盘改变状态）
+        let bad_mode = serde_json::json!({ "preampDb": 0.0, "filters": [], "crossfeedMode": "nope" });
+        let refused: serde_json::Value =
+            serde_json::from_str(&set_chain_json(&root, &bad_mode.to_string())).unwrap();
+        assert_eq!(refused["ok"], false);
+        let bad_width = serde_json::json!({ "preampDb": 0.0, "filters": [], "stereoWidth": 3.0 });
+        let refused: serde_json::Value =
+            serde_json::from_str(&set_chain_json(&root, &bad_width.to_string())).unwrap();
+        assert_eq!(refused["ok"], false);
+        let after = current(&root).unwrap();
+        assert_eq!(after.stereo_width, 1.4, "被拒的请求不能改动当前配置");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn meter_json_reports_the_latest_snapshot() {
+        let root = temp_root("phase2-meter");
+        let idle: serde_json::Value = serde_json::from_str(&meter_json(&root)).unwrap();
+        assert_eq!(idle["ok"], true);
+        assert_eq!(idle["data"]["peakL"], 0.0);
+        assert_eq!(idle["data"]["clippedSamples"], 0);
+
+        let snap = tuning_engine::chain::MeterSnapshot {
+            peak_l: 0.5,
+            peak_r: 0.25,
+            rms_l: 0.2,
+            rms_r: 0.1,
+            peak_db_l: -6.02,
+            peak_db_r: -12.04,
+            rms_db_l: -13.98,
+            rms_db_r: -20.0,
+            clipped_samples: 7,
+            auto_preamp_reduction_db: 1.5,
+        };
+        shared(&root).update_meter(snap);
+        assert_eq!(shared(&root).meter_snapshot(), snap, "写进去什么就该读回什么");
+        let live: serde_json::Value = serde_json::from_str(&meter_json(&root)).unwrap();
+        let data = &live["data"];
+        assert_eq!(data["peakL"], 0.5);
+        assert_eq!(data["peakR"], 0.25);
+        assert_eq!(data["rmsR"], 0.1);
+        assert!((data["peakDbL"].as_f64().unwrap() - -6.02).abs() < 1e-9);
+        assert_eq!(data["clippedSamples"], 7);
+        assert_eq!(data["autoPreampReductionDb"], 1.5);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn eapo_import_replaces_the_chain_and_export_round_trips() {
+        let root = temp_root("phase2-eapo");
+        let text = "\
+Preamp: -6.0 dB
+Filter 1: ON PK Fc 105 Hz Gain 5.5 dB Q 0.70
+Filter 2: ON LSC Fc 120 Hz Gain 3.0 dB Q 0.71
+Filter 3: ON HPQ Fc 30 Hz Q 0.71
+Filter 4: OFF PK Fc 3000 Hz Gain -2.0 dB Q 1.0
+Delay: 12.5 ms
+";
+        let imported: serde_json::Value =
+            serde_json::from_str(&eapo_import_json(&root, text)).unwrap();
+        assert_eq!(imported["ok"], true, "{}", imported);
+        let data = &imported["data"];
+        assert_eq!(data["preset"], "custom");
+        assert_eq!(data["preampDb"], -6.0);
+        assert_eq!(data["delayMs"], 12.5);
+        let filters = data["filters"].as_array().unwrap();
+        assert_eq!(filters.len(), 3, "OFF 的那段解析期就该被丢掉");
+        assert_eq!(filters[0]["kind"], "peaking");
+        assert_eq!(filters[1]["kind"], "low_shelf");
+        assert_eq!(filters[2]["kind"], "high_pass");
+        assert_eq!(filters[0]["on"], true);
+
+        let exported: serde_json::Value =
+            serde_json::from_str(&eapo_export_json(&root)).unwrap();
+        assert_eq!(exported["ok"], true, "{}", exported);
+        let out = exported["data"]["text"].as_str().unwrap();
+        assert!(out.starts_with("Preamp: -6 dB"), "{out}");
+        assert!(out.contains("Filter 1: ON PK Fc 105 Hz"), "{out}");
+        assert!(out.contains("Delay: 12.5 ms"), "{out}");
+        // 导出的文本读回来必须还是同一条链
+        let reparsed = tuning_engine::eapo::parse_eapo_txt(out, EAPO_RATE).unwrap();
+        assert_eq!(reparsed.preamp_db, -6.0);
+        assert_eq!(reparsed.filters.len(), 3);
+        assert_eq!(reparsed.delay_ms, 12.5);
+
+        // 坏文本：报错且不动当前配置
+        let broken: serde_json::Value =
+            serde_json::from_str(&eapo_import_json(&root, "Filter 1: ON PK Fc 999999 Hz Gain 1 dB Q 1\n"))
+                .unwrap();
+        assert_eq!(broken["ok"], false, "越过 Nyquist 的频点必须被拒");
+        assert_eq!(current(&root).unwrap().delay_ms, 12.5);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

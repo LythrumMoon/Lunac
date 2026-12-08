@@ -28,6 +28,34 @@ pub const MAX_DELAY_MS: f64 = 5000.0;
 /// 没写 `q` 时的缺省值：1/√2 = 0.7071…（巴特沃斯，最平坦）。
 pub const DEFAULT_Q: f64 = std::f64::consts::FRAC_1_SQRT_2;
 
+/// 单边衰减（damping）的下限幅度。与 `MAX_GAIN_DB` 同一个量级、同一条理由：
+/// 超过 30dB 基本是把「dB 当线性倍数」填错了。取值区间是 `-30.0..=0.0`
+///（0 = 不衰减，衰减只能是「变小」，正数在这里没有物理意义）。
+pub const MAX_DAMPING_DB: f64 = 30.0;
+
+/// 单边延迟的上限（微秒）。50ms 已远超扬声器对齐 / 声场需要的量级，
+/// 再大就不是「微调」而是另一条延迟线了。取值区间 `0.0..=50_000.0`。
+pub const MAX_STEREO_DELAY_US: f64 = 50_000.0;
+
+/// 立体声宽度上限。1.0 = 原始宽度，0.0 = 完全单声道，2.0 = 侧信号翻倍。
+pub const MAX_STEREO_WIDTH: f64 = 2.0;
+
+/// 交叉馈送（crossfeed）的实现口径。
+///
+/// 两种都是「把对侧信号混一点进来压低耳机听感的左右分离」，差别只在网络形式：
+/// 这里只做**命名**与配置面，DSP 实现属于后续批次。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrossfeedMode {
+    /// 关（缺省）。老配置不带这个字段，即落在这里。
+    #[default]
+    Off,
+    /// Jan Meier 的两级网络（一阶低通 + 混合）。
+    JanMeier,
+    /// Chu Moy 的经典交叉馈送网络。
+    ChuMoy,
+}
+
 /// 一段滤波器 —— **校验并归一化之后**的形态：每个字段都是定值，不再有 `Option`，
 /// 下游（`chain`）拿到就能直接 `design`。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -43,7 +71,7 @@ pub struct Filter {
 /// 一条效果链。**顺序即处理顺序**。
 ///
 /// 处理顺序（`ChainRuntime` 里）：① preamp → ② 各段双二阶 → ③ 延迟 → ④ 声道复制。
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ChainConfig {
     pub preamp_db: f64,
     pub filters: Vec<Filter>,
@@ -61,6 +89,49 @@ pub struct ChainConfig {
     /// 条件段（EAPO 的 `If / Else` 语义）：**按声道**决定这一段滤波器组作用在哪条声道。
     /// 条件目前只有「声道」一种；设备等条件要等 S3 多设备时再加（见 backlog L5）。
     pub cond_blocks: Vec<CondBlock>,
+    /// 左右平衡：-1.0 全左，0.0 居中，+1.0 全右。
+    pub balance: f64,
+    /// 左声道衰减（dB，`-30.0..=0.0`）。0 = 不衰减。
+    pub left_damping_db: f64,
+    /// 右声道衰减（dB）。0 = 不衰减。
+    pub right_damping_db: f64,
+    /// 左声道延迟（微秒，`0.0..=50_000.0`）。0 = 不延迟。
+    pub left_delay_us: f64,
+    /// 右声道延迟（微秒）。0 = 不延迟。
+    pub right_delay_us: f64,
+    /// 交叉馈送模式。
+    pub crossfeed_mode: CrossfeedMode,
+    /// 交叉馈送强度（`0.0..=1.0`）。只在 `crossfeed_mode != Off` 时有意义。
+    pub crossfeed_strength: f64,
+    /// 立体声宽度（`0.0..=2.0`）。1.0 = 原始宽度。
+    pub stereo_width: f64,
+    /// 自动预增益：按滤波器组的正向最大增益反推 preamp，避免削波。
+    pub auto_preamp: bool,
+}
+
+impl Default for ChainConfig {
+    /// **手写而不是 `derive`**：新加的几个字段不是「零值即缺省」——
+    /// `stereo_width` 的缺省是 1.0（0 会变成单声道）、`crossfeed_strength` 是 0.5。
+    /// 这两条一旦写成 derive，`ChainConfig::default()` 与 `from_json("{}")` 就会分家。
+    fn default() -> Self {
+        ChainConfig {
+            preamp_db: 0.0,
+            filters: Vec::new(),
+            delay_ms: 0.0,
+            channel_copy: Vec::new(),
+            convolution: None,
+            cond_blocks: Vec::new(),
+            balance: 0.0,
+            left_damping_db: 0.0,
+            right_damping_db: 0.0,
+            left_delay_us: 0.0,
+            right_delay_us: 0.0,
+            crossfeed_mode: CrossfeedMode::Off,
+            crossfeed_strength: 0.5,
+            stereo_width: 1.0,
+            auto_preamp: false,
+        }
+    }
 }
 
 /// 一段**条件滤波器组**：`channel` 命中走 `then`，不命中走 `else_filters`。
@@ -166,6 +237,17 @@ impl ChainConfig {
             });
         }
 
+        // ── 立体声 / 通道微调（Phase 2）──
+        // 口径与上面一致：非有限值、越界一律报错并带上字段名与合法区间。
+        // 这些字段**不影响**滤波器组的校验，逐个独立判，报错信息里点名到字段。
+        check_range("balance", raw.balance, -1.0, 1.0)?;
+        check_range("left_damping_db", raw.left_damping_db, -MAX_DAMPING_DB, 0.0)?;
+        check_range("right_damping_db", raw.right_damping_db, -MAX_DAMPING_DB, 0.0)?;
+        check_range("left_delay_us", raw.left_delay_us, 0.0, MAX_STEREO_DELAY_US)?;
+        check_range("right_delay_us", raw.right_delay_us, 0.0, MAX_STEREO_DELAY_US)?;
+        check_range("crossfeed_strength", raw.crossfeed_strength, 0.0, 1.0)?;
+        check_range("stereo_width", raw.stereo_width, 0.0, MAX_STEREO_WIDTH)?;
+
         Ok(ChainConfig {
             preamp_db: raw.preamp_db,
             filters,
@@ -173,6 +255,15 @@ impl ChainConfig {
             channel_copy,
             convolution,
             cond_blocks,
+            balance: raw.balance,
+            left_damping_db: raw.left_damping_db,
+            right_damping_db: raw.right_damping_db,
+            left_delay_us: raw.left_delay_us,
+            right_delay_us: raw.right_delay_us,
+            crossfeed_mode: raw.crossfeed_mode,
+            crossfeed_strength: raw.crossfeed_strength,
+            stereo_width: raw.stereo_width,
+            auto_preamp: raw.auto_preamp,
         })
     }
 
@@ -193,6 +284,20 @@ impl ChainConfig {
 /// 就被 BOM 咬过一次）。
 fn strip_bom(s: &str) -> &str {
     s.strip_prefix('\u{feff}').unwrap_or(s)
+}
+
+/// 标量字段的区间校验（闭区间）。非有限值（NaN / inf）一律先挡掉 ——
+/// 它们能通过任何比较而不报错，是最容易被静默带进 DSP 的一类输入。
+///
+/// `pub(crate)` 是因为 `eapo` 那边的范围校验必须与这里**同一套口径**
+///（否则「JSON 里 50000us 合法、EAPO 文本里 50000us 非法」这种分家迟早会咬人）。
+pub(crate) fn check_range(name: &str, v: f64, lo: f64, hi: f64) -> Result<(), String> {
+    if !v.is_finite() || v < lo || v > hi {
+        return Err(format!(
+            "{name} 必须是 {lo}..={hi} 内的有限值，收到 {v}"
+        ));
+    }
+    Ok(())
 }
 
 /// 把一条「原始」滤波器变成「归一化」滤波器，顺路把该报的错报全。
@@ -291,6 +396,41 @@ struct RawConfig {
     /// 条件段（`If / Else`）：`[{ channel, then: [...], else: [...] }]`。
     #[serde(default)]
     if_else: Vec<RawCondBlock>,
+    /// 左右平衡。
+    #[serde(default)]
+    balance: f64,
+    /// 左声道衰减（dB）。
+    #[serde(default)]
+    left_damping_db: f64,
+    /// 右声道衰减（dB）。
+    #[serde(default)]
+    right_damping_db: f64,
+    /// 左声道延迟（微秒）。
+    #[serde(default)]
+    left_delay_us: f64,
+    /// 右声道延迟（微秒）。
+    #[serde(default)]
+    right_delay_us: f64,
+    /// 交叉馈送模式（`off` / `jan_meier` / `chu_moy`）。
+    #[serde(default)]
+    crossfeed_mode: CrossfeedMode,
+    /// 交叉馈送强度。缺省 0.5，所以不能用 `#[serde(default)]`（那是 `Default::default()` = 0.0）。
+    #[serde(default = "default_crossfeed_strength")]
+    crossfeed_strength: f64,
+    /// 立体声宽度。缺省 1.0（0.0 会变成单声道）。
+    #[serde(default = "default_stereo_width")]
+    stereo_width: f64,
+    /// 自动预增益。
+    #[serde(default)]
+    auto_preamp: bool,
+}
+
+fn default_crossfeed_strength() -> f64 {
+    0.5
+}
+
+fn default_stereo_width() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Deserialize)]
@@ -758,5 +898,132 @@ mod tests {
         // 段内拼错字段（deny_unknown_fields）与缺 then 都必须报错
         assert!(parse(r#"{ "if_else": [ { "channel": 0, "than": [] } ] }"#).is_err());
         assert!(parse(r#"{ "if_else": [ { "channel": 0, "else": [] } ] }"#).is_err());
+    }
+
+    // ── 立体声 / 通道微调（Phase 2，Batch 1A）────────────────────────
+
+    #[test]
+    fn stereo_fields_default_to_neutral_values() {
+        // 老配置不带任何新字段 ⇒ 必须是「直通」的一套缺省，且与 `Default` 一致。
+        let cfg = parse("{}").unwrap();
+        assert_eq!(cfg.balance, 0.0);
+        assert_eq!(cfg.left_damping_db, 0.0);
+        assert_eq!(cfg.right_damping_db, 0.0);
+        assert_eq!(cfg.left_delay_us, 0.0);
+        assert_eq!(cfg.right_delay_us, 0.0);
+        assert_eq!(cfg.crossfeed_mode, CrossfeedMode::Off);
+        assert_eq!(cfg.crossfeed_strength, 0.5);
+        assert_eq!(cfg.stereo_width, 1.0);
+        assert!(!cfg.auto_preamp);
+        assert_eq!(cfg, ChainConfig::default(), "from_json 与 Default 不能分家");
+    }
+
+    #[test]
+    fn parses_the_full_stereo_field_set() {
+        let cfg = parse(
+            r#"{
+                "balance": -0.25,
+                "left_damping_db": -3.5,
+                "right_damping_db": -1.0,
+                "left_delay_us": 120.0,
+                "right_delay_us": 40.0,
+                "crossfeed_mode": "jan_meier",
+                "crossfeed_strength": 0.8,
+                "stereo_width": 1.6,
+                "auto_preamp": true
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.balance, -0.25);
+        assert_eq!(cfg.left_damping_db, -3.5);
+        assert_eq!(cfg.right_damping_db, -1.0);
+        assert_eq!(cfg.left_delay_us, 120.0);
+        assert_eq!(cfg.right_delay_us, 40.0);
+        assert_eq!(cfg.crossfeed_mode, CrossfeedMode::JanMeier);
+        assert_eq!(cfg.crossfeed_strength, 0.8);
+        assert_eq!(cfg.stereo_width, 1.6);
+        assert!(cfg.auto_preamp);
+
+        // 三种模式的名都在（`rename_all = "snake_case"`），且 Off 是缺省。
+        for (json, want) in [
+            ("\"off\"", CrossfeedMode::Off),
+            ("\"jan_meier\"", CrossfeedMode::JanMeier),
+            ("\"chu_moy\"", CrossfeedMode::ChuMoy),
+        ] {
+            let c = parse(&format!(r#"{{ "crossfeed_mode": {json} }}"#)).unwrap();
+            assert_eq!(c.crossfeed_mode, want);
+        }
+    }
+
+    #[test]
+    fn stereo_field_ranges_are_inclusive_at_the_edges() {
+        // 边界值必须放行（限制是「不得超过」，不是「必须小于」）。
+        let ok = [
+            ("balance", "-1.0"),
+            ("balance", "1.0"),
+            ("left_damping_db", "-30.0"),
+            ("left_damping_db", "0.0"),
+            ("right_damping_db", "-30.0"),
+            ("right_damping_db", "0.0"),
+            ("left_delay_us", "0.0"),
+            ("left_delay_us", "50000.0"),
+            ("right_delay_us", "0.0"),
+            ("right_delay_us", "50000.0"),
+            ("crossfeed_strength", "0.0"),
+            ("crossfeed_strength", "1.0"),
+            ("stereo_width", "0.0"),
+            ("stereo_width", "2.0"),
+        ];
+        for (field, v) in ok {
+            parse(&format!(r#"{{ "{field}": {v} }}"#))
+                .unwrap_or_else(|e| panic!("{field} = {v} 应当合法：{e}"));
+        }
+    }
+
+    #[test]
+    fn stereo_fields_reject_out_of_range_values() {
+        let bad = [
+            ("balance", "-1.001"),
+            ("balance", "1.001"),
+            ("left_damping_db", "0.001"),
+            ("left_damping_db", "-30.001"),
+            ("right_damping_db", "3.0"),
+            ("left_delay_us", "-0.001"),
+            ("left_delay_us", "50000.001"),
+            ("right_delay_us", "-1"),
+            ("crossfeed_strength", "-0.1"),
+            ("crossfeed_strength", "1.1"),
+            ("stereo_width", "-0.5"),
+            ("stereo_width", "2.001"),
+        ];
+        for (field, v) in bad {
+            let e = parse(&format!(r#"{{ "{field}": {v} }}"#)).unwrap_err();
+            assert!(
+                e.contains(field),
+                "{field} = {v} 应被拒且错误里要点出字段名，收到：{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn stereo_fields_reject_misspelled_names_and_bad_modes() {
+        // deny_unknown_fields：拼错的字段不能被静默当成「没写」。
+        assert!(parse(r#"{ "stereo_widht": 1.5 }"#).is_err());
+        assert!(parse(r#"{ "crossfeed": "jan_meier" }"#).is_err());
+        // 模式名非法要报错（不能静默落回 Off）。
+        assert!(parse(r#"{ "crossfeed_mode": "meier" }"#).is_err());
+        assert!(parse(r#"{ "crossfeed_mode": "JanMeier" }"#).is_err());
+    }
+
+    #[test]
+    fn the_new_constants_match_the_validated_limits() {
+        assert_eq!(MAX_DAMPING_DB, 30.0);
+        assert_eq!(MAX_STEREO_DELAY_US, 50_000.0);
+        assert_eq!(MAX_STEREO_WIDTH, 2.0);
+        // 常量即上限：正好卡在常量上的值合法，越过一点就拒。
+        parse(&format!(r#"{{ "left_delay_us": {MAX_STEREO_DELAY_US} }}"#)).unwrap();
+        parse(&format!(r#"{{ "stereo_width": {MAX_STEREO_WIDTH} }}"#)).unwrap();
+        parse(&format!(r#"{{ "left_damping_db": {} }}"#, -MAX_DAMPING_DB)).unwrap();
+        assert!(parse(&format!(r#"{{ "left_delay_us": {} }}"#, MAX_STEREO_DELAY_US + 1.0)).is_err());
     }
 }
