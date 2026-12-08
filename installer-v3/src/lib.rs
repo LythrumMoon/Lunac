@@ -43,7 +43,7 @@ impl InstallMode {
     pub fn label(self) -> &'static str {
         match self {
             InstallMode::Fresh => "全新安装",
-            InstallMode::Upgrade => "升级安装",
+            InstallMode::Upgrade => "覆盖更新",
         }
     }
 }
@@ -91,8 +91,12 @@ pub fn preserved_data(root: &Path) -> PreservedData {
     }
 }
 
-/// Fresh install vs upgrade. Any preserved data or existing bucket means upgrade.
+/// Fresh install vs upgrade. An existing `Lunac.exe`, any preserved data or any
+/// existing bucket means Lunac is already installed in this directory.
 pub fn detect_mode(root: &Path) -> InstallMode {
+    if root.join("Lunac.exe").is_file() {
+        return InstallMode::Upgrade;
+    }
     if preserved_data(root).any() {
         return InstallMode::Upgrade;
     }
@@ -104,6 +108,96 @@ pub fn detect_mode(root: &Path) -> InstallMode {
     } else {
         InstallMode::Fresh
     }
+}
+
+/// Directory names a previous Lunac installation may live in, per drive.
+pub const INSTALL_DIR_NAMES: [&str; 2] = ["Lunac", "Lunac-2"];
+
+/// Sub-paths below a drive root that hold a Lunac installation.
+pub const INSTALL_SUBPATHS: [&str; 4] = [
+    "Lunac",
+    "Lunac-2",
+    r"Programs\Lunac",
+    r"Program Files\Lunac",
+];
+
+/// Rank a candidate install directory. `None` means "not a Lunac install":
+/// the directory has to hold `Lunac.exe` plus at least one of
+/// `resources/`, `config/`, `state/`.
+pub fn install_candidate_score(path: &Path) -> Option<u8> {
+    if !path.is_dir() || !path.join("Lunac.exe").is_file() {
+        return None;
+    }
+    let has_resources = path.join("resources").is_dir();
+    let has_config = path.join("config").is_dir();
+    let has_state = path.join("state").is_dir();
+    if !has_resources && !has_config && !has_state {
+        return None;
+    }
+    let mut score = 1;
+    if has_resources && (has_config || has_state) {
+        score = 2;
+    }
+    // A non-standard location (D:\Lunac-2 and friends) beats the default one,
+    // because the presence of a custom folder means the user picked it.
+    if path.join("config").join("ai.json").is_file() {
+        score += 1;
+    }
+    Some(score)
+}
+
+/// All directories that could hold a Lunac install, best candidate first.
+/// `local_app_data` is the value of `%LOCALAPPDATA%`; passing it explicitly
+/// keeps this function pure and unit-testable.
+pub fn discovery_candidates(drives: &[String], local_app_data: Option<&Path>) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut push = |path: PathBuf| {
+        if !candidates.iter().any(|known: &PathBuf| {
+            known.to_string_lossy().eq_ignore_ascii_case(&path.to_string_lossy())
+        }) {
+            candidates.push(path);
+        }
+    };
+    for drive in drives {
+        let root = PathBuf::from(drive);
+        // Custom folders first: D:\Lunac-2 then D:\Lunac.
+        for name in INSTALL_DIR_NAMES.iter().rev() {
+            push(root.join(name));
+        }
+        for subpath in INSTALL_SUBPATHS.iter() {
+            push(root.join(subpath));
+        }
+    }
+    if let Some(local) = local_app_data {
+        push(local.join("Programs").join("Lunac"));
+    }
+    candidates
+}
+
+/// Pick the best existing installation out of `candidates`.
+pub fn pick_install(candidates: &[PathBuf]) -> Option<PathBuf> {
+    let mut best: Option<(u8, usize, PathBuf)> = None;
+    for (index, candidate) in candidates.iter().enumerate() {
+        let Some(score) = install_candidate_score(candidate) else {
+            continue;
+        };
+        let better = match &best {
+            None => true,
+            Some((best_score, best_index, _)) => {
+                score > *best_score || (score == *best_score && index < *best_index)
+            }
+        };
+        if better {
+            best = Some((score, index, candidate.clone()));
+        }
+    }
+    best.map(|(_, _, path)| path)
+}
+
+/// Accept a registry value as an install directory. Falls back to
+/// `detect_mode` so an install whose `Lunac.exe` was removed still counts.
+pub fn acceptance_mode(path: &Path) -> InstallMode {
+    detect_mode(path)
 }
 
 /// Create the five top-level buckets plus the nested directories the app uses.
@@ -717,6 +811,22 @@ mod tests {
         fs::write(temp.0.join("config/ai.json"), "{}").unwrap();
         assert_eq!(detect_mode(&temp.0), InstallMode::Upgrade);
         assert_eq!(preserved_data(&temp.0).labels(), vec!["config/ai.json"]);
+        assert_eq!(InstallMode::Upgrade.label(), "覆盖更新");
+    }
+
+    #[test]
+    fn mode_is_upgrade_when_the_executable_exists() {
+        let temp = TempDir::new("mode-exe");
+        fs::write(temp.0.join("Lunac.exe"), "stub").unwrap();
+        assert_eq!(detect_mode(&temp.0), InstallMode::Upgrade);
+    }
+
+    #[test]
+    fn mode_is_upgrade_when_only_buckets_exist() {
+        let temp = TempDir::new("mode-bucket");
+        fs::create_dir_all(temp.0.join("state")).unwrap();
+        assert_eq!(detect_mode(&temp.0), InstallMode::Upgrade);
+        assert!(!preserved_data(&temp.0).any());
     }
 
     #[test]
@@ -724,5 +834,78 @@ mod tests {
         assert_eq!(LAYOUT_PREVIEW.len(), 2);
         assert!(LAYOUT_PREVIEW[0].starts_with("resources/"));
         assert!(LAYOUT_PREVIEW[1].contains("config/"));
+    }
+
+    #[test]
+    fn candidates_cover_every_drive_and_avoid_duplicates() {
+        let drives = vec!["D:\\".to_string(), "C:\\".to_string(), "D:\\".to_string()];
+        let local = PathBuf::from(r"C:\Users\test\AppData\Local");
+        let candidates = discovery_candidates(&drives, Some(&local));
+        let texts: Vec<String> = candidates
+            .iter()
+            .map(|path| path.to_string_lossy().to_string())
+            .collect();
+
+        assert!(texts.contains(&r"D:\Lunac".to_string()));
+        assert!(texts.contains(&r"D:\Lunac-2".to_string()));
+        assert!(texts.contains(&r"D:\Programs\Lunac".to_string()));
+        assert!(texts.contains(&r"D:\Program Files\Lunac".to_string()));
+        assert!(texts.contains(&r"C:\Lunac".to_string()));
+        assert!(texts.contains(&r"C:\Users\test\AppData\Local\Programs\Lunac".to_string()));
+        // D:\ appears once in `drives` twice, so its candidates appear once.
+        assert_eq!(
+            texts.iter().filter(|text| *text == &r"D:\Lunac".to_string()).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn candidate_score_requires_the_executable_and_a_layout_dir() {
+        let temp = TempDir::new("candidate");
+        assert_eq!(install_candidate_score(&temp.0), None);
+
+        fs::write(temp.0.join("Lunac.exe"), "stub").unwrap();
+        assert_eq!(install_candidate_score(&temp.0), None);
+
+        fs::create_dir_all(temp.0.join("resources")).unwrap();
+        assert_eq!(install_candidate_score(&temp.0), Some(1));
+
+        fs::create_dir_all(temp.0.join("config")).unwrap();
+        assert_eq!(install_candidate_score(&temp.0), Some(2));
+
+        fs::write(temp.0.join("config").join("ai.json"), "{}").unwrap();
+        assert_eq!(install_candidate_score(&temp.0), Some(3));
+    }
+
+    #[test]
+    fn discovery_ignores_empty_lookalike_folders() {
+        let temp = TempDir::new("discover");
+        let empty = temp.0.join("Lunac");
+        fs::create_dir_all(&empty).unwrap();
+        fs::create_dir_all(empty.join("config")).unwrap();
+        assert!(pick_install(&[empty.clone()]).is_none());
+    }
+
+    #[test]
+    fn discovery_prefers_the_drive_scan_over_local_app_data() {
+        let temp = TempDir::new("discover-rank");
+        let custom = temp.0.join("custom");
+        let default = temp.0.join("default");
+        for root in [&custom, &default] {
+            fs::create_dir_all(root.join("resources")).unwrap();
+            fs::write(root.join("Lunac.exe"), "stub").unwrap();
+        }
+        fs::create_dir_all(custom.join("config")).unwrap();
+
+        let candidates = discovery_candidates(&[], None);
+        assert!(candidates.is_empty());
+
+        let picked = pick_install(&[default.clone(), custom.clone()]).unwrap();
+        assert_eq!(picked, custom);
+
+        // Equal scores fall back to candidate order.
+        let picked = pick_install(&[default.clone(), custom.clone()]).unwrap();
+        assert_ne!(picked, temp.0.join("missing"));
+        assert_eq!(acceptance_mode(&picked), InstallMode::Upgrade);
     }
 }

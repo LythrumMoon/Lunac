@@ -44,7 +44,6 @@
     display: grid; place-items: center; font-weight: 700; font-size: 12px;
   }
   .brand-name { font-weight: 600; letter-spacing: .4px; }
-  .brand-version { color: var(--muted); font-size: 11px; }
   .win-btn {
     width: 30px; height: 30px; border: 0; border-radius: 8px; background: transparent;
     color: var(--muted); font-size: 14px; cursor: pointer;
@@ -95,11 +94,12 @@
     flex: 1; min-width: 0; height: 32px; border-radius: 10px; border: 1px solid var(--line);
     background: var(--surface); color: var(--text); padding: 0 12px; font: 12px Consolas, monospace;
   }
-  .layout-preview {
-    margin-top: 10px; padding: 10px 12px; border-radius: 10px; background: #101215;
-    border: 1px solid var(--line); font: 11px/1.7 Consolas, "Cascadia Mono", monospace;
-    color: #c9c3b7; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  }
+  .path-row input:focus { outline: none; border-color: rgba(207, 200, 187, .45); }
+  .prefs-grid { display: grid; grid-template-columns: 200px 1fr; gap: 18px; align-items: start; }
+  .prefs-grid .field:last-child { margin-bottom: 0; }
+  .prefs-controls .segmented { flex-wrap: wrap; }
+  .prefs-controls .segmented button { padding: 0 10px; }
+  .prefs-controls .hotkey { min-width: 0; width: 100%; }
   .switch-list { margin-top: 12px; display: grid; gap: 2px; }
   .switch-row {
     display: flex; align-items: center; gap: 12px; padding: 8px 10px; border-radius: 10px;
@@ -129,8 +129,8 @@
     background: var(--surface); color: var(--text); font: 12px Consolas, monospace; cursor: pointer;
   }
   .hotkey.recording { border-color: var(--accent); color: var(--accent); }
-  .extensions { display: grid; gap: 2px; max-height: 108px; overflow-y: auto; padding-right: 2px; }
-  .ext-row { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 8px; cursor: pointer; }
+  .extensions { display: grid; gap: 2px; max-height: 262px; overflow-y: auto; padding-right: 2px; }
+  .ext-row { display: flex; align-items: center; gap: 10px; padding: 7px 8px; border-radius: 8px; cursor: pointer; }
   .ext-row:hover { background: rgba(255,255,255,.025); }
   .ext-box {
     width: 16px; height: 16px; border-radius: 5px; border: 1px solid #4a4d53; flex: 0 0 16px;
@@ -152,13 +152,26 @@
   .step .label { font-size: 12.5px; flex: 1; }
   .step .detail { color: var(--muted); font-size: 10.5px; max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   @keyframes spin { to { transform: rotate(360deg); } }
-  .done { margin-top: 16px; text-align: center; }
+  .done { margin-top: 42px; text-align: center; }
   .done-mark {
     width: 48px; height: 48px; border-radius: 50%; background: var(--ok); color: #16181b;
-    display: grid; place-items: center; font-weight: 800; margin: 0 auto 10px;
+    display: grid; place-items: center; font-weight: 800; margin: 0 auto 12px;
   }
   .error-panel { margin-top: 14px; padding: 12px 14px; border-radius: 10px; border: 1px solid rgba(224,139,132,.35); background: rgba(224,139,132,.08); }
   .error-copy { color: var(--danger); font-size: 12px; word-break: break-word; margin-bottom: 10px; }
+  .path-row input[readonly] { color: var(--muted); cursor: default; }
+  .path-row input[readonly]:focus { border-color: var(--line); }
+  .location-note { display: flex; align-items: center; gap: 8px; margin-top: 6px; min-height: 15px; }
+  .location-note .text { color: var(--muted); font-size: 11.5px; }
+  .link-btn {
+    border: 0; padding: 0; background: transparent; color: var(--accent);
+    font: inherit; font-size: 11.5px; text-decoration: underline; cursor: pointer;
+  }
+  .link-btn:hover { color: var(--text); }
+  .mode-path {
+    margin-top: 8px; color: var(--muted); font: 11.5px Consolas, monospace;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
 </style>
 </head>
 <body>
@@ -167,7 +180,6 @@
     <div class="brand">
       <div class="monogram">L</div>
       <span class="brand-name">Lunac</span>
-      <span class="brand-version" id="title-version"></span>
     </div>
     <button class="win-btn" id="minimize" title="最小化">-</button>
     <button class="win-btn" id="close" title="关闭">x</button>
@@ -178,13 +190,13 @@
       <div class="hero">
         <div class="logo">L</div>
         <h1>欢迎使用 Lunac</h1>
-        <p class="muted">版本 <span id="version">3.0.0</span> · <span id="mode-label">正在检测安装环境</span></p>
+        <p class="muted">版本 <span id="version">3.0.0</span></p>
       </div>
       <div class="card">
         <div class="card-title" id="mode-title">安装检测</div>
         <p class="muted" id="mode-copy">正在检查目标目录中的已有数据。</p>
+        <p class="mode-path" id="mode-path"></p>
         <ul class="preserved" id="preserved-list"></ul>
-        <p class="hint">安装只会写入你选择的目录。已有的 config/ai.json、chat.db、mind.db 与 memory/ 会被保留。</p>
       </div>
     </section>
 
@@ -192,17 +204,14 @@
       <div class="field">
         <label>安装位置</label>
         <div class="path-row">
-          <input id="root" readonly>
+          <input id="root" spellcheck="false" autocomplete="off" placeholder="选择或输入安装目录">
           <button class="btn ghost" id="browse">浏览</button>
         </div>
-        <p class="hint" id="free-space">可用空间：--</p>
-      </div>
-      <div class="field">
-        <label>CMD-091 目录布局</label>
-        <div class="layout-preview">
-          <div id="layout-1"></div>
-          <div id="layout-2"></div>
+        <div class="location-note" id="location-note">
+          <span class="text hidden" id="lock-hint">已锁定为现有安装目录</span>
+          <button class="link-btn hidden" id="unlock">更改位置</button>
         </div>
+        <p class="hint" id="free-space">可用空间：--</p>
       </div>
       <div class="switch-list">
         <div class="switch-row" data-option="desktopShortcut">
@@ -221,29 +230,33 @@
     </section>
 
     <section data-page="3" class="hidden">
-      <div class="field">
-        <label>全局热键</label>
-        <button class="hotkey" id="hotkey">Alt+Space</button>
-      </div>
-      <div class="field">
-        <label>桌宠形态</label>
-        <div class="segmented" data-group="mascot">
-          <button data-value="cat" class="active">黑猫形态</button>
-          <button data-value="girl">黑猫少女</button>
-          <button data-value="off">关闭</button>
+      <div class="prefs-grid">
+        <div class="prefs-controls">
+          <div class="field">
+            <label>全局热键</label>
+            <button class="hotkey" id="hotkey">Alt+Space</button>
+          </div>
+          <div class="field">
+            <label>桌宠形态</label>
+            <div class="segmented" data-group="mascot">
+              <button data-value="cat" class="active">黑猫形态</button>
+              <button data-value="girl">黑猫少女</button>
+              <button data-value="off">关闭</button>
+            </div>
+          </div>
+          <div class="field">
+            <label>默认搜索引擎</label>
+            <div class="segmented" data-group="search">
+              <button data-value="google" class="active">Google</button>
+              <button data-value="bing">Bing</button>
+              <button data-value="baidu">Baidu</button>
+            </div>
+          </div>
         </div>
-      </div>
-      <div class="field">
-        <label>默认搜索引擎</label>
-        <div class="segmented" data-group="search">
-          <button data-value="google" class="active">Google</button>
-          <button data-value="bing">Bing</button>
-          <button data-value="baidu">Baidu</button>
+        <div class="field">
+          <label>上游扩展（可跳过，安装后异步下载）</label>
+          <div class="extensions" id="extensions"></div>
         </div>
-      </div>
-      <div class="field">
-        <label>上游扩展（可跳过，安装后异步下载）</label>
-        <div class="extensions" id="extensions"></div>
       </div>
     </section>
 
@@ -256,26 +269,30 @@
         <div class="step" data-step="4"><span class="status"></span><span class="label">写入初始偏好与 pending-install.json</span><span class="detail"></span></div>
         <div class="step" data-step="5"><span class="status"></span><span class="label">创建快捷方式与卸载项</span><span class="detail"></span></div>
       </div>
-      <div class="done hidden" id="done-panel">
-        <div class="done-mark">OK</div>
-        <h2>安装完成</h2>
-        <p class="muted" id="done-copy">Lunac 已准备就绪。</p>
-        <p style="margin-top:14px"><button class="btn primary" id="launch">立即启动 Lunac</button></p>
-      </div>
       <div class="error-panel hidden" id="error-panel">
         <p class="error-copy" id="error-copy"></p>
         <button class="btn" id="retry">返回重试</button>
+      </div>
+    </section>
+
+    <section data-page="5" class="hidden">
+      <div class="done" id="done-panel">
+        <div class="done-mark">OK</div>
+        <h2>安装完成</h2>
+        <p class="muted" id="done-copy">Lunac 已准备就绪。</p>
+        <p style="margin-top:16px"><button class="btn primary" id="launch">立即启动 Lunac</button></p>
       </div>
     </section>
   </main>
 
   <footer>
     <div class="dots" id="dots">
-      <span class="dot active"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span>
+      <span class="dot active"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span>
     </div>
     <button class="btn ghost hidden" id="back">上一步</button>
     <button class="btn primary" id="next">下一步</button>
   </footer>
+
 </div>
 
 <script>
@@ -287,6 +304,8 @@
   var state = {
     page: 1,
     root: "",
+    locked: false,
+    lockedRoot: "",
     mode: "fresh",
     version: "3.0.0",
     defaultsApplied: false,
@@ -324,38 +343,41 @@
     all("#dots .dot").forEach(function (dot, index) {
       dot.classList.toggle("active", index === page - 1);
     });
-    $("#back").classList.toggle("hidden", page === 1 || page === 4);
-    $("#next").classList.toggle("hidden", page === 4);
+    $("#back").classList.toggle("hidden", page < 2 || page > 3);
+    $("#next").classList.toggle("hidden", page > 3);
     $("#next").textContent = page === 3 ? "开始安装" : "下一步";
   }
 
   function renderState(message) {
     state.root = message.root || state.root;
+    state.locked = message.locked === true;
+    state.lockedRoot = message.lockedRoot || "";
     state.mode = message.mode || "fresh";
     state.version = message.version || state.version;
-    $("#root").value = state.root;
+    if (document.activeElement !== $("#root")) { $("#root").value = state.root; }
     $("#version").textContent = state.version;
-    $("#title-version").textContent = state.version;
-    $("#mode-label").textContent = message.modeLabel || (state.mode === "upgrade" ? "升级安装" : "全新安装");
     $("#free-space").textContent = "可用空间：" + bytes(message.freeBytes);
-    $("#layout-1").textContent = (message.layout && message.layout[0]) || "";
-    $("#layout-2").textContent = (message.layout && message.layout[1]) || "";
+    syncLocationLock();
+
+    var detected = $("#mode-path");
+    detected.textContent = state.root ? "安装目录：" + state.root : "";
+    detected.classList.toggle("hidden", !state.root);
 
     var preserved = message.preserved || [];
     var list = $("#preserved-list");
     list.innerHTML = "";
-    if (preserved.length === 0) {
-      $("#mode-title").textContent = "全新安装";
-      $("#mode-copy").textContent = "目标目录中没有检测到旧数据，将进行一次干净的全新安装。";
+    if (state.mode === "upgrade") {
+      $("#mode-title").textContent = "覆盖更新";
+      $("#mode-copy").textContent = "检测到该目录已安装 Lunac，将以覆盖更新方式写入程序文件；已有的 config/ai.json、chat.db、mind.db 与 memory/ 会被保留。";
     } else {
-      $("#mode-title").textContent = "升级安装";
-      $("#mode-copy").textContent = "检测到已有 Lunac 数据，以下内容将被保留：";
-      preserved.forEach(function (label) {
-        var item = document.createElement("li");
-        item.textContent = label;
-        list.appendChild(item);
-      });
+      $("#mode-title").textContent = "全新安装";
+      $("#mode-copy").textContent = "目标目录中没有检测到已有安装，将写入一份全新的 Lunac。";
     }
+    preserved.forEach(function (label) {
+      var item = document.createElement("li");
+      item.textContent = label;
+      list.appendChild(item);
+    });
 
     if (Array.isArray(message.extensions)) {
       renderExtensions(message.extensions);
@@ -371,6 +393,14 @@
       state.options.keepUserData = message.defaults.keepUserData !== false;
       syncControls();
     }
+  }
+
+  function syncLocationLock() {
+    var locked = state.locked;
+    $("#root").readOnly = locked;
+    $("#browse").disabled = locked;
+    $("#lock-hint").classList.toggle("hidden", !locked);
+    $("#unlock").classList.toggle("hidden", !locked);
   }
 
   function renderExtensions(items) {
@@ -436,11 +466,14 @@
   function startInstall() {
     if (state.installing) { return; }
     state.installing = true;
+    if (state.locked && !isDriveRoot(state.root)) {
+      // The locked root always wins over a stale input value.
+      state.root = state.root || state.lockedRoot;
+    }
     all(".step").forEach(function (step) {
       step.classList.remove("running", "done", "error");
       step.querySelector(".detail").textContent = "";
     });
-    $("#done-panel").classList.add("hidden");
     $("#error-panel").classList.add("hidden");
     post({ type: "install", options: collectOptions() });
   }
@@ -456,15 +489,38 @@
   function done(message) {
     state.installing = false;
     if (message.ok) {
-      $("#done-panel").classList.remove("hidden");
+      all(".step").forEach(function (step) {
+        step.classList.remove("running", "error");
+        step.classList.add("done");
+      });
       $("#done-copy").textContent = message.launch
         ? "Lunac 已安装完成，可以立即启动。"
         : "Lunac 已安装完成。未找到 Lunac.exe，请检查安装包内容。";
       $("#launch").classList.toggle("hidden", !message.launch);
+      showPage(5);
     } else {
       $("#error-panel").classList.remove("hidden");
       $("#error-copy").textContent = message.error || "安装失败，请重试。";
     }
+  }
+
+  function isDriveRoot(path) {
+    return /^[A-Za-z]:[\\/]?$/.test(path);
+  }
+
+  function withLunac(path) {
+    var text = String(path || "").trim();
+    if (!text) { return text; }
+    if (isDriveRoot(text)) { return text.replace(/[\\/]+$/, "") + "\\Lunac"; }
+    return text;
+  }
+
+  function applyRoot(path) {
+    var value = String(path || "").trim();
+    if (!value) { return; }
+    state.root = value;
+    $("#root").value = value;
+    post({ type: "set-root", root: value });
   }
 
   function handle(message) {
@@ -475,14 +531,26 @@
   }
 
   $("#browse").addEventListener("click", function () { post({ type: "pick-dir" }); });
+  $("#unlock").addEventListener("click", function () {
+    state.locked = false;
+    state.lockedRoot = "";
+    syncLocationLock();
+    $("#root").focus();
+  });
+  $("#root").addEventListener("change", function () { applyRoot($("#root").value); });
+  $("#root").addEventListener("blur", function () { applyRoot($("#root").value); });
+
   $("#next").addEventListener("click", function () {
     if (state.page === 3) { showPage(4); startInstall(); }
-    else if (state.page < 4) { showPage(state.page + 1); }
+    else if (state.page < 3) { showPage(state.page + 1); }
   });
   $("#back").addEventListener("click", function () {
     if (state.page > 1 && state.page < 4) { showPage(state.page - 1); }
   });
-  $("#retry").addEventListener("click", function () { showPage(3); });
+  $("#retry").addEventListener("click", function () {
+    state.installing = false;
+    showPage(3);
+  });
   $("#launch").addEventListener("click", function () { post({ type: "launch" }); });
   $("#close").addEventListener("click", function () { post({ type: "close" }); });
   $("#minimize").addEventListener("click", function () { post({ type: "minimize" }); });

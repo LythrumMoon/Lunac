@@ -13,16 +13,27 @@ fn main() {
 #[cfg(windows)]
 mod win {
     use std::cell::RefCell;
+    use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::thread;
 
     use lunac_installer::{
-        detect_mode, ensure_layout, has_embedded_zip, install_payload, migrate_legacy,
-        preserved_data, uninstall_script, write_pending_install, write_preferences, ExtensionChoice,
-        InstallMode, Preferences, LAYOUT_PREVIEW, PRODUCT_NAME, PRODUCT_VERSION, UPSTREAM_EXTENSIONS,
+        acceptance_mode, detect_mode, discovery_candidates, ensure_layout, has_embedded_zip,
+        install_payload, migrate_legacy, pick_install, preserved_data, uninstall_script,
+        write_pending_install, write_preferences, ExtensionChoice, InstallMode, Preferences,
+        PRODUCT_NAME, PRODUCT_VERSION, UPSTREAM_EXTENSIONS,
     };
     use serde_json::{json, Value};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, IShellItem, IShellLinkW, SHCreateItemFromParsingName,
+        SHGetKnownFolderPath, ShellLink, FOLDERID_Desktop, FOLDERID_Programs, FOS_FORCEFILESYSTEM,
+        FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, KF_FLAG_DEFAULT, SIGDN_FILESYSPATH,
+    };
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2, ICoreWebView2Controller, ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,
         ICoreWebView2Environment,
@@ -37,20 +48,13 @@ mod win {
     };
     use windows::Win32::Graphics::Gdi;
     use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER,
-        COINIT_APARTMENTTHREADED,
-    };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-        KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE,
+        REG_SZ,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
-    use windows::Win32::UI::Shell::{
-        FileOpenDialog, IFileOpenDialog, IShellLinkW, SHGetKnownFolderPath, ShellLink,
-        FOLDERID_Desktop, FOLDERID_Programs, FOS_PICKFOLDERS, KF_FLAG_DEFAULT, SIGDN_FILESYSPATH,
-    };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
         GetMessageW, GetSystemMetrics, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
@@ -68,6 +72,10 @@ mod win {
     const WINDOW_WIDTH: i32 = 640;
     const WINDOW_HEIGHT: i32 = 460;
     const WINDOW_CLASS: &str = "LunacInstallerV3";
+    /// `CREATE_NO_WINDOW`: keeps every helper process from flashing a console.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    /// Uninstall key written by this installer (per-user install).
+    const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Lunac";
 
     thread_local! {
         static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
@@ -94,6 +102,8 @@ mod win {
         tx: Sender<HostEvent>,
         rx: Receiver<HostEvent>,
         root: PathBuf,
+        /// `Some(path)` when `root` is locked onto a discovered installation.
+        locked_root: Option<PathBuf>,
         payload: Option<PathBuf>,
         installing: bool,
         launch: String,
@@ -113,11 +123,16 @@ mod win {
                 "product": PRODUCT_NAME,
                 "version": PRODUCT_VERSION,
                 "root": self.root.display().to_string(),
+                "locked": self.locked_root.is_some(),
+                "lockedRoot": self
+                    .locked_root
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default(),
                 "mode": match mode { InstallMode::Fresh => "fresh", InstallMode::Upgrade => "upgrade" },
                 "modeLabel": mode.label(),
                 "preserved": preserved.labels(),
                 "freeBytes": free_space_bytes(&self.root),
-                "layout": LAYOUT_PREVIEW,
                 "extensions": UPSTREAM_EXTENSIONS.iter().map(extension_json).collect::<Vec<_>>(),
                 "defaults": {
                     "hotkey": "Alt+Space",
@@ -206,6 +221,10 @@ mod win {
         }
 
         let (tx, rx) = mpsc::channel();
+        // An existing Lunac installation wins over the hardcoded default: the
+        // wizard then opens on "覆盖更新" with the location locked.
+        let existing = discover_existing_install();
+        let root = existing.clone().unwrap_or_else(default_root);
         HOST.with(|cell| {
             *cell.borrow_mut() = Some(Host {
                 hwnd,
@@ -213,7 +232,8 @@ mod win {
                 controller,
                 tx: tx.clone(),
                 rx,
-                root: default_root(),
+                root,
+                locked_root: existing,
                 payload: resolve_payload(),
                 installing: false,
                 launch: String::new(),
@@ -329,7 +349,7 @@ mod win {
         unsafe {
             if let Some(proc) = GetProcAddress(
                 module,
-                PCSTR(b"CreateCoreWebView2EnvironmentWithOptions\0".as_ptr()),
+                PCSTR(c"CreateCoreWebView2EnvironmentWithOptions".as_ptr() as *const u8),
             ) {
                 let create: CreateEnvironmentWithOptionsFn = std::mem::transmute(proc);
                 return create(PCWSTR::null(), PCWSTR::null(), std::ptr::null_mut(), raw)
@@ -337,7 +357,7 @@ mod win {
                     .map_err(webview2_com::Error::WindowsError);
             }
             if let Some(proc) =
-                GetProcAddress(module, PCSTR(b"CreateCoreWebView2Environment\0".as_ptr()))
+                GetProcAddress(module, PCSTR(c"CreateCoreWebView2Environment".as_ptr() as *const u8))
             {
                 let create: CreateEnvironmentFn = std::mem::transmute(proc);
                 return create(raw)
@@ -466,19 +486,41 @@ mod win {
                 });
             }
             "pick-dir" => {
-                let picked = HOST.with(|cell| {
-                    cell.borrow().as_ref().and_then(|host| {
-                        pick_folder(host.hwnd).map(|path| (host.root.clone(), path))
-                    })
+                let current = HOST.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .map(|host| host.root.display().to_string())
+                        .unwrap_or_default()
                 });
-                if let Some((_, path)) = picked {
-                    HOST.with(|cell| {
-                        if let Some(host) = cell.borrow_mut().as_mut() {
-                            host.root = path;
-                            host.send_state();
-                        }
-                    });
+                let Some(picked) = pick_folder(&current) else {
+                    return;
+                };
+                let root = normalize_root(&picked);
+                if root.is_empty() {
+                    return;
                 }
+                HOST.with(|cell| {
+                    if let Some(host) = cell.borrow_mut().as_mut() {
+                        host.root = PathBuf::from(root);
+                        host.send_state();
+                    }
+                });
+            }
+            "set-root" => {
+                let root = value
+                    .get("root")
+                    .and_then(Value::as_str)
+                    .map(normalize_root)
+                    .unwrap_or_default();
+                if root.is_empty() {
+                    return;
+                }
+                HOST.with(|cell| {
+                    if let Some(host) = cell.borrow_mut().as_mut() {
+                        host.root = PathBuf::from(root);
+                        host.send_state();
+                    }
+                });
             }
             "install" => {
                 let options = value.get("options").cloned().unwrap_or(Value::Null);
@@ -501,6 +543,7 @@ mod win {
                 if !target.is_empty() {
                     let _ = std::process::Command::new(&target)
                         .current_dir(Path::new(&target).parent().unwrap_or(Path::new(".")))
+                        .creation_flags(CREATE_NO_WINDOW)
                         .spawn();
                 }
                 HOST.with(|cell| {
@@ -547,7 +590,7 @@ mod win {
             raw.get("root")
                 .and_then(Value::as_str)
                 .filter(|value| !value.trim().is_empty())
-                .map(str::to_string)
+                .map(normalize_root)
                 .unwrap_or_else(|| host.root.display().to_string()),
         );
         let payload = host.payload.clone();
@@ -773,23 +816,223 @@ mod win {
         free
     }
 
-    fn pick_folder(owner: HWND) -> Option<PathBuf> {
-        unsafe {
-            let dialog: IFileOpenDialog =
-                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-            let options = dialog.GetOptions().ok()?;
-            dialog.SetOptions(options | FOS_PICKFOLDERS).ok()?;
-            dialog.Show(Some(owner)).ok()?;
-            let item = dialog.GetResult().ok()?;
-            let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-            let text = CoTaskMemPWSTR::from(name).to_string();
-            let path = PathBuf::from(text);
-            if path.is_dir() {
-                Some(path)
-            } else {
-                None
+    /// Drop the `\\?\` verbatim prefix Explorer / Win32 can hand out, so paths
+    /// stay human readable and comparable with the typed-in values.
+    fn strip_verbatim(path: &str) -> String {
+        let mut trimmed = path.trim().to_string();
+        // Keep a drive root intact ("D:\" stays "D:\"); only long paths lose
+        // their trailing separator.
+        while trimmed.len() > 3 && (trimmed.ends_with('\\') || trimmed.ends_with('/')) {
+            trimmed.pop();
+        }
+        let unc = trimmed
+            .strip_prefix(r"\\?\UNC\")
+            .map(|rest| format!(r"\\{rest}"));
+        let plain = trimmed.strip_prefix(r"\\?\").map(str::to_string);
+        match (unc, plain) {
+            (Some(value), _) => value,
+            (None, Some(value)) => value,
+            (None, None) => trimmed,
+        }
+    }
+
+    /// Normalise a user-typed or picked install root. A bare drive (`D:`,
+    /// `D:\`) becomes `D:\Lunac`; anything else is kept exactly as typed.
+    fn normalize_root(path: &str) -> String {
+        let text = strip_verbatim(path);
+        if text.is_empty() {
+            return text;
+        }
+        let bare_drive = {
+            let bytes = text.as_bytes();
+            bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+        };
+        let drive_root = {
+            let bytes = text.as_bytes();
+            bytes.len() == 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes[2] == b'\\' || bytes[2] == b'/')
+        };
+        if bare_drive || drive_root {
+            let letter = text.chars().next().unwrap_or('C');
+            return format!("{letter}:\\Lunac");
+        }
+        text
+    }
+
+    /// Bitmask of drives that are present, straight from GetLogicalDrives.
+    fn logical_drives() -> Vec<String> {
+        use windows::Win32::Storage::FileSystem::GetLogicalDrives;
+        let mask = unsafe { GetLogicalDrives() };
+        let mut drives = Vec::new();
+        for index in 0..26u32 {
+            if mask & (1 << index) != 0 {
+                let letter = (b'A' + index as u8) as char;
+                drives.push(format!("{letter}:\\"));
             }
         }
+        drives
+    }
+
+    /// Native folder dialog (`IFileOpenDialog` + `FOS_PICKFOLDERS`), opened at
+    /// `current` or its nearest existing parent. `None` means the user cancelled.
+    fn pick_folder(current: &str) -> Option<String> {
+        unsafe {
+            let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+                .map_err(|error| format!("IFileOpenDialog: {error}"))
+                .ok()?;
+            let options = dialog.GetOptions().ok()?;
+            dialog
+                .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+                .ok()?;
+            let start = start_directory(current);
+            if let Some(start) = start {
+                if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(
+                    &HSTRING::from(start.display().to_string()),
+                    None,
+                ) {
+                    let _ = dialog.SetFolder(&item);
+                }
+            }
+            if dialog.Show(None).is_err() {
+                return None;
+            }
+            let item = dialog.GetResult().ok()?;
+            let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let raw_ptr = raw.0;
+            let text = raw.to_string().ok()?;
+            CoTaskMemFree(Some(raw_ptr as *const core::ffi::c_void));
+            let text = strip_verbatim(&text);
+            if text.is_empty() {
+                None
+            } else {
+                Some(text)
+            }
+        }
+    }
+
+    /// The current root when it exists, otherwise its nearest existing parent.
+    fn start_directory(current: &str) -> Option<PathBuf> {
+        let text = strip_verbatim(current);
+        if text.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(text);
+        path.ancestors()
+            .find(|ancestor| ancestor.is_dir())
+            .map(Path::to_path_buf)
+    }
+
+    /// `HKCU\...\Uninstall\Lunac` -> install directory. `InstallLocation` wins,
+    /// otherwise the parent of `DisplayIcon` / `UninstallString`.
+    fn registry_install_location() -> Option<PathBuf> {
+        if let Some(value) = registry_string(UNINSTALL_KEY, "InstallLocation") {
+            let candidate = PathBuf::from(strip_verbatim(&value));
+            if acceptance_mode(&candidate) == InstallMode::Upgrade {
+                return Some(candidate);
+            }
+        }
+        for name in ["DisplayIcon", "UninstallString"] {
+            let Some(value) = registry_string(UNINSTALL_KEY, name) else {
+                continue;
+            };
+            let Some(parent) = exe_parent(&value) else {
+                continue;
+            };
+            if acceptance_mode(&parent) == InstallMode::Upgrade {
+                return Some(parent);
+            }
+        }
+        None
+    }
+
+    /// Directory part of a quoted command line that points at an executable.
+    fn exe_parent(value: &str) -> Option<PathBuf> {
+        let text = value.trim();
+        let text = if let Some(rest) = text.strip_prefix('"') {
+            rest.split('"').next().unwrap_or_default().to_string()
+        } else {
+            text.split_whitespace().next().unwrap_or_default().to_string()
+        };
+        let text = strip_verbatim(&text);
+        if text.is_empty() {
+            return None;
+        }
+        PathBuf::from(text)
+            .parent()
+            .map(Path::to_path_buf)
+            .filter(|parent| !parent.as_os_str().is_empty())
+    }
+
+    fn registry_string(subkey: &str, name: &str) -> Option<String> {
+        unsafe {
+            let mut key = HKEY::default();
+            let subkey_wide = HSTRING::from(subkey);
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                &subkey_wide,
+                None,
+                KEY_READ,
+                &mut key,
+            )
+            .is_err()
+            {
+                return None;
+            }
+            let name_wide = HSTRING::from(name);
+            let mut size = 0u32;
+            let size_ptr = Some(&mut size as *mut u32);
+            let probe = RegQueryValueExW(key, &name_wide, None, None, None, size_ptr);
+            if probe.is_err() || size == 0 {
+                let _ = RegCloseKey(key);
+                return None;
+            }
+            let mut buffer = vec![0u8; size as usize];
+            let mut written = size;
+            let written_ptr = Some(&mut written as *mut u32);
+            let status = RegQueryValueExW(
+                key,
+                &name_wide,
+                None,
+                None,
+                Some(buffer.as_mut_ptr()),
+                written_ptr,
+            );
+            let _ = RegCloseKey(key);
+            if status.is_err() {
+                return None;
+            }
+            buffer.truncate(written as usize);
+            let mut units: Vec<u16> = buffer
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            while units.last() == Some(&0) {
+                units.pop();
+            }
+            let text = String::from_utf16_lossy(&units);
+            let text = text.trim().to_string();
+            if text.is_empty() {
+                None
+            } else {
+                Some(text)
+            }
+        }
+    }
+
+    /// Find an already installed Lunac: registry first, then the standard
+    /// locations on every logical drive. Only genuine installations (an
+    /// `InstallMode::Upgrade` directory) are accepted.
+    fn discover_existing_install() -> Option<PathBuf> {
+        if let Some(path) = registry_install_location() {
+            return Some(path);
+        }
+        let local_app_data = std::env::var("LOCALAPPDATA")
+            .ok()
+            .map(PathBuf::from);
+        let candidates = discovery_candidates(&logical_drives(), local_app_data.as_deref());
+        pick_install(&candidates)
     }
 
     fn terminate_processes(root: &Path) -> Vec<String> {
@@ -816,6 +1059,7 @@ mod win {
                 "-Command",
                 &script,
             ])
+            .creation_flags(CREATE_NO_WINDOW)
             .output();
         match output {
             Ok(output) => String::from_utf8_lossy(&output.stdout)
