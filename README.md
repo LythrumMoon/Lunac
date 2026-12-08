@@ -3,7 +3,8 @@
 Windows 桌面启动器 / 搜索工具。按全局热键唤出搜索栏，搜本机应用、内置插件与 AI 助手，回车直达。
 
 基于 **Electron 33 + React 19 + TypeScript** 的桌面壳，核心能力在共享 Rust crate `lunac_core`（`crates/lunac-core`），
-经本机 `lunac-daemon` 提供 HTTP/WS；Agent 后端为 `core-agent`（`agent.exe`）。
+经本机 `lunac-daemon` 提供 HTTP/WS；Agent 后端为 `core-agent`（`agent.exe`）；音频 DSP 在 `tuning-engine`；
+安装器为 `installer-v3`（单文件 SFX）。
 
 源码布局（v3）：
 
@@ -12,8 +13,30 @@ Windows 桌面启动器 / 搜索工具。按全局热键唤出搜索栏，搜本
 | `app-electron/` | Electron 主进程、preload、React 渲染层 |
 | `lunac-daemon/` | 本机 HTTP/WS 服务，封装 `lunac_core` |
 | `crates/lunac-core/` | 共享 Rust 核心（原 `app-flutter/rust`，已提升为独立 crate） |
-| `core-agent/` | Agent 后端 `agent.exe` |
+| `core-agent/` | Agent 后端 `agent.exe`（自研引擎，`coding_core` 17 件核心工具档位） |
+| `tuning-engine/` | 零依赖音频 DSP 引擎（RBJ Biquad + Phase 2 立体声链路） |
+| `installer-v3/` | Rust + WebView2 单文件安装器（内嵌 `WebView2Loader.dll`，附加 `payload.zip`） |
 | `archive/app-flutter/` | v2 Flutter/Dart/C++ 壳，保留作历史参考，不参与 v3 构建 |
+
+### 数据落点
+
+所有运行时数据落在 **exe 安装根目录**，不散落到 `%APPDATA%`：
+
+| 目录 | 内容 |
+|------|------|
+| `config/` | `ai.json`、`personas.json`、`tuning.json`、`tuning/presets/`、`pricing.json`、`settings.json`（升级不覆盖） |
+| `state/` | `chat.db`（对话历史，WAL）、`mind.db`、`checkpoints/`、`memory/` |
+| `cache/` | 应用索引、剪贴板 DIB 图片（`cache/media/clipboard/*.bmp`）、缩略图 |
+| `extensions/` | 已安装插件（`abi: 3`）、本地 skills、用户工具 |
+| `resources/` | 随包二进制：`lunac-daemon.exe`、`agent.exe`、`pet/host.html`、assets |
+
+### 关键实现约定
+
+| 组件 | 约定 |
+|------|------|
+| `core-agent` | `coding_core` 工具档位（17 件核心工具）；工具 JSON 截断自恢复（`tool_json_recovery`，与工具前 `max_tokens` 共用同一有界配额 `MAX_TRUNCATED_TOOL_RECOVERIES`）；压缩摘要输出上限 6144 tokens（`SUMMARY_MAX_OUTPUT_TOKENS`，触顶后翻倍到 12288 再试）；`reqwest` 错误按分类标签 + `source()` 因果链完整落日志（`describe_reqwest_error`）；会话实时落 `state/chat.db` |
+| `tuning-engine` | Phase 2：Stereo Balance / L-R Damping、分数延迟 Stereo Delay、Jan Meier / Chu Moy Crossfeed、Mid-Side Stereo Width、Auto Preamp 限幅器、实时 Peak/RMS 电平表、Equalizer APO / AutoEQ `.txt` 导入导出 |
+| `installer-v3` | 5 页向导；启动自动发现已有安装并锁定安装路径（覆盖更新）；原生 Windows `IFileOpenDialog` 选目录（`PERMISSION_DENIED` 时回退手输）；所有 helper 进程带 `CREATE_NO_WINDOW` |
 
 ---
 
@@ -22,12 +45,22 @@ Windows 桌面启动器 / 搜索工具。按全局热键唤出搜索栏，搜本
 | 能力 | 说明 |
 |------|------|
 | 全局热键 | 默认 `Ctrl+Alt+Space`；优先内核级 `RegisterHotKey`（不装键盘钩子），仅在无法注册时回退低级键盘钩子。可在设置面板录制改键 |
-| 应用搜索 | 扫描开始菜单（带 TTL 缓存 + 落盘缓存 + 后台预刷新），中文支持全拼 / 首字母模糊匹配 |
-| AI 助手 | 内置 Agent 后端（stream-json 流式），支持工具调用、权限审批卡片、token 计费仪表盘 |
+| 应用搜索 | 扫描开始菜单（带 TTL 缓存 + 落盘缓存 + 后台预刷新），中文支持全拼 / 首字母模糊匹配；双击进入详细搜索分栏视图 |
+| AI 助手 | 内置 Agent 后端（stream-json 流式），支持工具调用、多页审批面板、token 计费仪表盘 |
 | 插件市场 | 从插件市场按需下载插件，**依赖随插件一起装**；装完立即生效，不必重启 AI |
 | 插件悬浮窗 | 插件可脱离主窗口独立成窗（置顶 / 最小化），与搜索栏同时存在 |
 | 多语言 | 跟随 Windows 系统语言（zh-CN / zh-TW / ja / ko / en） |
 | VS Code 扩展 | 把 AI 对话搬进 VS Code 侧边栏（见 `vscode-extension/`） |
+
+## 渲染层（v3）能力要点
+
+| 模块 | 已实现行为 |
+|------|-----------|
+| Launcher | 详细搜索分栏视图；启动插件 / 应用 / 文件后搜索栏自动隐藏；剪贴板静默粘贴（去重） |
+| AI 对话 | 纯内联 Antigravity 风格 Todo（直接长在对话流里，无独立面板）；多页 ApprovalDock（全部允许 / 全部拒绝 / 单条永久允许）；iOS 风格顶部通知横幅（同一内容不重复弹出，与左上角胶囊状态同步）；会话侧栏区分 Running / Idle；附件经 `webUtils.getPathForFile` 零拷贝取路径，展示在用户气泡上方并支持对话内图片灯箱、文件预览页签与 `打开文件目录` |
+| 预览工作区 | 两页签 `会话` / `全部文件` + v2 文件树；Trae 风格 diff 滚动条；`工作区` 占位页签的生命周期管理；唯一的 `计算机会话` 页签 |
+| 文件管理器 | 独立 `1400×750` 多页签窗口；`FilePickerModal` 走资源管理器选择，带右键菜单，原生失败以 `PERMISSION_DENIED` 回退 |
+| 其余插件 | 音乐 Music、调音 Tuning、文件转换 Convert、桌宠控制台 `pet-console` |
 
 ## 内置插件
 
@@ -41,7 +74,9 @@ Windows 桌面启动器 / 搜索工具。按全局热键唤出搜索栏，搜本
 | 文字识别 OCR | ocr / 识别 / 文字识别 / 图片转文字 |
 | 备忘录 Memo | memo / note / 备忘录 / 笔记 |
 | 音乐 Music | music / 歌词 / spotify / 正在播放 |
+| 调音 Tuning | tuning / eq / 调音 / 均衡器 |
 | 文件转换 Convert | convert / 转换 / 转码 / ffmpeg |
+| 桌宠控制台 Pet Console | `pet-console` |
 | AI 助手 AI Agent | 无匹配时的兜底入口 |
 
 ## 插件（第三方扩展）

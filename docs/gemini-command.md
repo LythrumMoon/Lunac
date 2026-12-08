@@ -482,3 +482,10 @@ summary compaction **39 times across 117 continuous minutes**, water level sitti
   2. Verify `D:\Lunac\cache\logs\harness-trace.jsonl` is created and populated after a real turn.
   3. Verify `D:\Lunac\config\ai.json` SHA-256 unchanged, then report ready for `v1.0.7`.
 - **Verification**: `scripts/verify-v2.ps1 -Full`.
+
+---
+
+### CMD-132 — Long-Running Electron v3 Migration Program (`EM-01` .. `EM-24`, `Status: OPEN`)
+
+> **Master Blueprint**: Read [electron-migration-plan.md](./electron-migration-plan.md) in full before starting.
+> **Execution Rule**: Finish `CMD-131B/C` first (optional, recommended for Agent prefix/waterline health), OR begin directly at **`EM-01`**. Execute **strictly ONE `EM-xx` per turn**, run its exact verification commands (`cargo test` / `tsc --noEmit` / `vitest`), check off `[x]` in `docs/electron-migration-plan.md`, and commit once per green `EM-xx`. Never modify `D:\Lunac\config\ai.json` and never break `app-flutter/` until `EM-24` cutover.
