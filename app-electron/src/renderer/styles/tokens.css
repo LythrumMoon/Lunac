@@ -388,6 +388,34 @@ button {
   color: var(--lunac-text);
 }
 
+.lunac-session-rail__header-title {
+  flex: none;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.lunac-session-rail__header-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+
+.lunac-session-rail__header-button:hover {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
 .lunac-session-rail__actions {
   display: flex;
   flex-direction: column;
@@ -497,86 +525,54 @@ button {
   font-weight: 600;
 }
 
-.lunac-session-rail__activity {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: none;
-}
-
+/* One status dot per row, colored by tone: accent = running, warning =
+   waiting approval, success = completed, dim = idle. */
 .lunac-session-rail__dot {
   width: 6px;
   height: 6px;
   flex: none;
   border-radius: 999px;
+  background: var(--lunac-text-muted);
+  opacity: 0.55;
+}
+
+.lunac-session-rail__dot[data-tone="accent"] {
   background: var(--lunac-accent);
+  opacity: 1;
 }
 
 .lunac-session-rail__dot[data-tone="warning"] {
   background: var(--lunac-warning);
+  opacity: 1;
 }
 
-.lunac-session-rail__status {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  margin-top: 2px;
-}
-
-.lunac-session-rail__running {
-  color: var(--lunac-accent);
-  font-size: 9.5px;
-  font-weight: 600;
-}
-
-.lunac-session-rail__waiting {
-  color: var(--lunac-warning);
-  font-size: 9.5px;
-  font-weight: 600;
-}
-
-.lunac-session-rail__meta {
-  overflow: hidden;
-  color: var(--lunac-text-muted);
-  font-size: 9.5px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.lunac-session-rail__dot[data-tone="success"] {
+  background: var(--lunac-success, #57b26a);
+  opacity: 0.9;
 }
 
 .lunac-session-rail__spacer {
   flex: 1;
 }
 
-.lunac-session-rail__resume-chip {
-  padding: 1px 5px;
-  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.4);
-  border-radius: 4px;
-  background: rgba(var(--lunac-accent-rgb), 0.14);
-  color: var(--lunac-accent);
-  font-size: 9px;
-  font-weight: 600;
-}
-
-.lunac-session-rail__resume {
-  padding: 1px 5px;
-  border: 0;
-  background: transparent;
-  color: var(--lunac-accent);
-  font-size: 10px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.lunac-session-rail__resume:hover {
-  text-decoration: underline;
-}
-
+/* Second row: hidden until the row is hovered, focused or active. */
 .lunac-session-rail__workspace {
   display: flex;
   align-items: center;
-  gap: 3px;
-  margin-top: 3px;
+  gap: 4px;
+  margin-top: 2px;
   color: var(--lunac-text-muted);
+  max-height: 0;
+  overflow: hidden;
+  opacity: 0;
+  transition: opacity 120ms ease, max-height 120ms ease;
+}
+
+.lunac-session-rail__row:hover .lunac-session-rail__workspace,
+.lunac-session-rail__row:focus-within .lunac-session-rail__workspace,
+.lunac-session-rail__row[data-active="true"] .lunac-session-rail__workspace {
+  max-height: 18px;
+  opacity: 1;
 }
 
 .lunac-session-rail__workspace-name {
@@ -1206,6 +1202,244 @@ button {
   gap: 6px;
 }
 
+/* Top-left attachment strip: thumbnails for images, pills for every other
+   file type, sitting on the same row as the right-side persona pill. */
+.lunac-input-card__attach-strip {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 1px 2px;
+}
+
+.lunac-input-card__attach-strip::-webkit-scrollbar {
+  height: 0;
+}
+
+.lunac-input-card__thumb {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 6px;
+  background: var(--lunac-surface);
+  overflow: visible;
+}
+
+.lunac-input-card__thumb img {
+  width: 100%;
+  height: 100%;
+  border-radius: 5px;
+  object-fit: cover;
+  display: block;
+}
+
+.lunac-input-card__thumb-remove {
+  position: absolute;
+  right: -6px;
+  top: -6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: var(--lunac-background);
+  color: var(--lunac-text-dim);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-input-card__thumb:hover .lunac-input-card__thumb-remove,
+.lunac-input-card__thumb-remove:focus-visible {
+  opacity: 1;
+}
+
+.lunac-input-card__pill {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  max-width: 180px;
+  height: 24px;
+  padding: 0 6px 0 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: var(--lunac-surface);
+  color: var(--lunac-text-dim);
+}
+
+.lunac-input-card__pill-icon {
+  flex: none;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-input-card__pill-name {
+  overflow: hidden;
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.lunac-input-card__pill-remove {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  cursor: pointer;
+}
+
+.lunac-input-card__pill-remove:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.16);
+  color: var(--lunac-text);
+}
+
+/* ---------------------------- inline todo ---------------------------- */
+/* Antigravity-style step card living inside the assistant turn. */
+.lunac-inline-todo {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: fit-content;
+  max-width: 100%;
+  margin: 6px 0 2px;
+}
+
+.lunac-inline-todo__capsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  width: fit-content;
+  max-width: 100%;
+  height: 26px;
+  padding: 0 9px 0 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: var(--lunac-surface);
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-inline-todo__capsule:hover {
+  border-color: rgba(var(--lunac-accent-rgb), 0.4);
+  color: var(--lunac-text);
+}
+
+.lunac-inline-todo[data-streaming="true"] .lunac-inline-todo__capsule {
+  border-color: rgba(var(--lunac-accent-rgb), 0.42);
+  background: rgba(var(--lunac-accent-rgb), 0.1);
+  color: var(--lunac-text);
+}
+
+.lunac-inline-todo__capsule-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  color: var(--lunac-accent);
+}
+
+.lunac-inline-todo__capsule-count {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-inline-todo__chevron {
+  flex: none;
+  color: var(--lunac-text-muted);
+  transition: transform var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-inline-todo[data-open="true"] .lunac-inline-todo__chevron {
+  transform: rotate(90deg);
+}
+
+.lunac-inline-todo__list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0;
+  padding: 0 0 0 10px;
+  list-style: none;
+  border-left: var(--lunac-border-width) solid var(--lunac-divider);
+}
+
+.lunac-inline-todo__item {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  color: var(--lunac-text-dim);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.lunac-inline-todo__item[data-status="completed"] {
+  color: var(--lunac-text-muted);
+}
+
+.lunac-inline-todo__item[data-status="in_progress"] {
+  color: var(--lunac-text);
+}
+
+.lunac-inline-todo__icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 18px;
+}
+
+.lunac-inline-todo__item[data-status="completed"] .lunac-inline-todo__icon {
+  color: var(--lunac-accent);
+}
+
+.lunac-inline-todo__item[data-status="in_progress"] .lunac-inline-todo__icon {
+  color: var(--lunac-accent);
+}
+
+.lunac-inline-todo__item[data-status="pending"] .lunac-inline-todo__icon {
+  color: var(--lunac-text-muted);
+}
+
+.lunac-inline-todo__text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.lunac-inline-todo__spinner {
+  animation: lunac-inline-todo-spin 900ms linear infinite;
+}
+
+@keyframes lunac-inline-todo-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Clean drop highlight: an accent ring on the card itself, no layout shift. */
+.lunac-input-card[data-dragging="true"] {
+  border-color: var(--lunac-accent);
+  box-shadow: 0 0 0 1px rgba(var(--lunac-accent-rgb), 0.45),
+    0 0 18px rgba(var(--lunac-accent-rgb), 0.16);
+}
+
 .lunac-input-card__attachment {
   position: relative;
   display: flex;
@@ -1337,32 +1571,6 @@ button {
 
 .lunac-input-card__icon-button[data-active="true"] {
   background: rgba(var(--lunac-accent-rgb), 0.14);
-  color: var(--lunac-accent);
-}
-
-.lunac-input-card__efforts {
-  display: inline-flex;
-  gap: 2px;
-  padding: 2px;
-  border: var(--lunac-border-width) solid var(--lunac-border);
-  border-radius: 6px;
-  background: var(--lunac-background);
-}
-
-.lunac-input-card__effort {
-  min-width: 22px;
-  height: 20px;
-  padding: 0 4px;
-  border: 0;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--lunac-text-muted);
-  font-size: 10.5px;
-  cursor: pointer;
-}
-
-.lunac-input-card__effort[data-active="true"] {
-  background: rgba(var(--lunac-accent-rgb), 0.16);
   color: var(--lunac-accent);
 }
 
@@ -1907,22 +2115,36 @@ button {
 .lunac-advisory-toast {
   display: flex;
   align-items: stretch;
+  width: 100%;
   overflow: hidden;
   border: var(--lunac-border-width) solid var(--lunac-border);
-  border-radius: 10px;
+  border-radius: 14px;
   background: var(--lunac-surface-raised);
-  box-shadow: 0 10px 22px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.42);
+  backdrop-filter: blur(12px);
+  animation: lunac-advisory-banner-in 190ms ease-out;
+}
+
+@keyframes lunac-advisory-banner-in {
+  from {
+    opacity: 0;
+    transform: translateY(-10px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 
 .lunac-advisory-toast__rail {
-  width: 3px;
+  width: 4px;
   flex: none;
 }
 
 .lunac-advisory-toast__body {
   flex: 1;
   min-width: 0;
-  padding: 8px 10px 6px;
+  padding: 9px 12px 7px;
 }
 
 .lunac-advisory-toast__head {
@@ -1952,6 +2174,28 @@ button {
   -webkit-box-orient: vertical;
 }
 
+.lunac-advisory-toast__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.lunac-advisory-toast__close:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-text);
+}
+
 .lunac-advisory-toast__actions {
   display: flex;
   justify-content: flex-end;
@@ -1978,6 +2222,7 @@ button {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  width: min(560px, 100%);
   margin: 6px auto 0;
   padding: 10px 12px 8px;
   border: var(--lunac-border-width) solid var(--lunac-border);
@@ -1985,6 +2230,34 @@ button {
   background: var(--lunac-surface-raised);
   box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
   overflow-y: auto;
+}
+
+/* The advisory questionnaire stacks from the top of the chat area, directly
+   under the toast rail, so it never sits in the middle of the message flow. */
+.lunac-chat-window__advisory-modal {
+  position: absolute;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 8px 0 24px;
+}
+
+.lunac-chat-window__advisory-modal .lunac-advisory-questionnaire {
+  position: relative;
+  z-index: 1;
+  margin: 0;
+}
+
+.lunac-chat-window__advisory-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  padding: 0;
+  border: 0;
+  background: rgba(0, 0, 0, 0.4);
+  cursor: default;
 }
 
 .lunac-advisory-questionnaire__head {
@@ -2083,24 +2356,49 @@ button {
 
 .lunac-advisory-questionnaire__actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
-  gap: 4px;
-  margin-top: 2px;
+  gap: 6px;
+  margin-top: 4px;
 }
 
+/* Matches the window-header buttons: one height, one border, one radius. */
 .lunac-advisory-questionnaire__action {
-  padding: 3px 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
   border: var(--lunac-border-width) solid var(--lunac-border);
-  border-radius: 5px;
+  border-radius: 7px;
   background: rgba(42, 45, 49, 0.5);
   color: var(--lunac-text-dim);
   font-size: 11.5px;
   cursor: pointer;
+  transition: background-color var(--lunac-motion-fast) var(--lunac-ease-out),
+    border-color var(--lunac-motion-fast) var(--lunac-ease-out),
+    color var(--lunac-motion-fast) var(--lunac-ease-out);
 }
 
 .lunac-advisory-questionnaire__action:hover {
   background: var(--lunac-surface-hover);
+  border-color: rgba(var(--lunac-accent-rgb), 0.42);
   color: var(--lunac-text);
+}
+
+.lunac-advisory-questionnaire__action:focus-visible {
+  outline: 1px solid rgba(var(--lunac-accent-rgb), 0.65);
+  outline-offset: 1px;
+}
+
+.lunac-advisory-questionnaire__action[data-tone="primary"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.5);
+  color: var(--lunac-accent);
+}
+
+.lunac-advisory-questionnaire__action[data-tone="danger"] {
+  border-color: rgba(224, 108, 108, 0.45);
+  color: var(--lunac-danger);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2117,14 +2415,44 @@ button {
   background: var(--lunac-surface);
 }
 
+/* Inside the Preview `渚у璇漙 tab the drawer is the tab, not a fixed-width
+   column: it fills the pane edge to edge and never clips its own tools. */
+.lunac-side-chat--tab {
+  flex: 1 1 auto;
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  min-height: 0;
+  border: none;
+  background: transparent;
+}
+
 .lunac-side-chat__header {
   display: flex;
   align-items: center;
   gap: 4px;
-  height: 40px;
+  flex-wrap: wrap;
   min-height: 40px;
   padding: 0 6px 0 10px;
   border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
+}
+
+.lunac-side-chat__head-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.lunac-side-chat__tools {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 1 1 auto;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  min-width: 0;
 }
 
 .lunac-side-chat__title {
@@ -2309,19 +2637,20 @@ button {
 
 .lunac-chat-window__advisories {
   position: absolute;
-  top: 44px;
-  left: 0;
-  right: 0;
+  top: 10px;
+  left: 16px;
+  right: 16px;
   z-index: 40;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 6px;
-  padding: 0 12px;
   pointer-events: none;
 }
 
 .lunac-chat-window__advisories > * {
+  width: 100%;
+  max-width: 680px;
   pointer-events: auto;
 }
 
@@ -2491,6 +2820,7 @@ button {
 }
 
 .lunac-chat-window__preview {
+  position: relative;
   display: flex;
   flex: 0 0 0;
   flex-direction: column;
@@ -2567,7 +2897,8 @@ button {
   font-size: 11.5px;
 }
 
-/* Right-edge pull tab: always visible, shows live file/command status. */
+/* Right-edge preview pull tab: fixed 28x120, no hover widening, no transform
+   animation. Only the border/background/colour shift to mark the open state. */
 .lunac-chat-window__pull-tab {
   position: absolute;
   top: 50%;
@@ -2577,28 +2908,20 @@ button {
   flex-direction: column;
   align-items: center;
   gap: 7px;
-  width: 22px;
-  max-height: calc(100% - 28px);
-  padding: 8px 0;
+  justify-content: center;
+  width: 28px;
+  height: 120px;
+  max-height: calc(100% - 24px);
+  padding: 10px 0;
   overflow: hidden;
   border: var(--lunac-border-width) solid var(--lunac-border);
   border-right: 0;
-  border-radius: 9px 0 0 9px;
+  border-radius: 11px 0 0 11px;
   background: rgba(27, 30, 34, 0.94);
   color: var(--lunac-text-muted);
   cursor: pointer;
   transform: translateY(-50%);
-  transition: background-color var(--lunac-motion-fast) var(--lunac-ease-out),
-    border-color var(--lunac-motion-fast) var(--lunac-ease-out),
-    color var(--lunac-motion-fast) var(--lunac-ease-out);
   -webkit-app-region: no-drag;
-}
-
-.lunac-chat-window__pull-tab:hover,
-.lunac-chat-window__pull-tab[data-open="true"] {
-  border-color: rgba(var(--lunac-accent-rgb), 0.45);
-  background: var(--lunac-surface-raised);
-  color: var(--lunac-text);
 }
 
 .lunac-chat-window__pull-tab:focus-visible {
@@ -2610,17 +2933,10 @@ button {
   display: inline-flex;
   flex: none;
   color: var(--lunac-text-muted);
-  transition: transform var(--lunac-motion-fast) var(--lunac-ease-out),
-    color var(--lunac-motion-fast) var(--lunac-ease-out);
 }
 
-.lunac-chat-window__pull-tab:hover .lunac-chat-window__pull-tab-grip,
 .lunac-chat-window__pull-tab[data-open="true"] .lunac-chat-window__pull-tab-grip {
   color: var(--lunac-accent);
-}
-
-.lunac-chat-window__pull-tab[data-open="true"] .lunac-chat-window__pull-tab-grip {
-  transform: rotate(180deg);
 }
 
 .lunac-chat-window__pull-tab-label {
@@ -2630,84 +2946,17 @@ button {
   font-weight: 600;
   letter-spacing: 0.16em;
   writing-mode: vertical-rl;
-  transition: color var(--lunac-motion-fast) var(--lunac-ease-out);
 }
 
 .lunac-chat-window__pull-tab[data-open="true"] .lunac-chat-window__pull-tab-label {
   color: var(--lunac-accent);
 }
 
+/* Open state: the same minimal tab, just lit -- no widening, no badges. */
 .lunac-chat-window__pull-tab[data-open="true"] {
   border-color: rgba(var(--lunac-accent-rgb), 0.65);
-  box-shadow: -2px 0 10px rgba(var(--lunac-accent-rgb), 0.18);
-}
-
-/* Icon + count capsule directly below the 预览 label. */
-.lunac-chat-window__pull-tab-capsule {
-  display: flex;
-  flex: 0 1 auto;
-  flex-direction: column;
-  align-items: center;
-  gap: 5px;
-  min-height: 0;
-  padding: 3px 2px;
-  border: var(--lunac-border-width) solid var(--lunac-border);
-  border-radius: 999px;
-  background: rgba(18, 20, 23, 0.72);
-}
-
-.lunac-chat-window__pull-tab-chip {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 2px;
-  flex: none;
-  max-width: 18px;
-  padding: 2px 1px;
-  border-radius: 999px;
-  color: var(--lunac-accent);
-  font-size: 8.5px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  line-height: 1;
-}
-
-.lunac-chat-window__pull-tab-chip--command {
-  flex-direction: column;
-  gap: 4px;
-  color: var(--lunac-accent);
-  font-size: 8.5px;
-  font-weight: 500;
-}
-
-.lunac-chat-window__pull-tab-command-text {
-  max-height: 108px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  writing-mode: vertical-rl;
-}
-
-.lunac-chat-window__pull-tab-dot {
-  flex: none;
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--lunac-accent);
-  box-shadow: 0 0 0 3px rgba(var(--lunac-accent-rgb), 0.12);
-  animation: lunac-pull-pulse 1.4s ease-in-out infinite;
-}
-
-@keyframes lunac-pull-pulse {
-  0%,
-  100% {
-    opacity: 0.45;
-    transform: scale(0.82);
-  }
-  50% {
-    opacity: 1;
-    transform: scale(1);
-  }
+  background: rgba(var(--lunac-accent-rgb), 0.16);
+  box-shadow: -2px 0 10px rgba(var(--lunac-accent-rgb), 0.22);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2850,6 +3099,17 @@ button {
   min-height: 0;
   overflow: auto;
   padding: 12px;
+}
+
+/* The `渚у璇漙 tab is full-bleed: no outer padding, no scrolling shell, the
+   drawer itself owns the scroll area and the composer. */
+.lunac-preview-panel__content[data-side-chat="true"] {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  padding: 0;
 }
 
 .lunac-preview-panel__empty {
@@ -3000,14 +3260,17 @@ button {
 
 .lunac-workspace-tree__tabs {
   display: flex;
-  flex: 1;
+  flex: none;
   align-items: center;
   gap: 2px;
   min-width: 0;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--lunac-divider);
 }
 
 .lunac-workspace-tree__tab {
-  height: 24px;
+  flex: 1;
+  height: 26px;
   padding: 0 9px;
   border: var(--lunac-border-width) solid transparent;
   border-radius: 6px;
@@ -3016,9 +3279,12 @@ button {
   font-size: 11px;
   cursor: pointer;
   white-space: nowrap;
+  text-align: center;
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
 .lunac-workspace-tree__tab:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.08);
   color: var(--lunac-text-dim);
 }
 
@@ -3028,54 +3294,52 @@ button {
   color: var(--lunac-text);
 }
 
-.lunac-workspace-tree__collapse {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  flex: none;
-  padding: 0;
-  border: 0;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--lunac-text-muted);
-  cursor: pointer;
-}
-
-.lunac-workspace-tree__collapse:hover {
-  background: rgba(var(--lunac-accent-rgb), 0.12);
-  color: var(--lunac-text);
-}
-
 .lunac-workspace-tree__content {
+  display: flex;
   flex: 1;
+  flex-direction: column;
+  align-content: flex-start;
+  justify-content: flex-start;
   min-height: 0;
   overflow-y: auto;
-  padding: 4px 0;
+  padding: 4px 6px;
+  outline: none;
 }
 
 .lunac-workspace-tree__empty {
-  padding: 12px;
+  padding: 12px 8px;
   color: var(--lunac-text-muted);
   font-size: 11px;
   text-align: center;
+}
+
+.lunac-workspace-tree__list {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-content: flex-start;
+  justify-content: flex-start;
+  min-height: 0;
 }
 
 .lunac-workspace-tree__row,
 .lunac-workspace-tree__file {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   width: 100%;
+  min-height: 28px;
   min-width: 0;
-  padding: 3px 8px;
+  padding: 4px 8px;
   border: 0;
+  border-radius: 6px;
   background: transparent;
   color: var(--lunac-text-dim);
-  font-size: 11.5px;
+  font-family: inherit;
+  font-size: 12px;
   text-align: left;
   cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
 .lunac-workspace-tree__row:hover,
@@ -3084,12 +3348,20 @@ button {
   color: var(--lunac-text);
 }
 
+.lunac-workspace-tree__row:focus-visible,
+.lunac-workspace-tree__file:focus-visible {
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-text);
+  outline: 1px solid rgba(var(--lunac-accent-rgb), 0.5);
+  outline-offset: -1px;
+}
+
 .lunac-workspace-tree__session .lunac-workspace-tree__row {
-  padding-left: 20px;
+  padding-left: 8px;
 }
 
 .lunac-workspace-tree__file {
-  padding-left: 38px;
+  padding-left: 26px;
 }
 
 .lunac-workspace-tree__file--flat {
@@ -3144,6 +3416,55 @@ button {
 .lunac-workspace-tree__badge[data-status="D"] {
   background: rgba(224, 108, 108, 0.14);
   color: var(--lunac-danger);
+}
+
+.lunac-workspace-tree__session,
+.lunac-workspace-tree__project {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  min-width: 0;
+}
+
+/* Expanded folders indent their children by a clear 16px step and draw a
+   subtle vertical guide so the hierarchy stays readable at a glance. */
+.lunac-workspace-tree__group,
+.lunac-workspace-tree__children {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  min-width: 0;
+  margin-left: 11px;
+  padding-left: 6px;
+  border-left: 1px solid var(--lunac-divider);
+}
+
+.lunac-workspace-tree__project-entry[data-depth="1"] {
+  padding-left: 8px;
+}
+
+.lunac-workspace-tree__project-entry[data-depth="2"] {
+  padding-left: 24px;
+}
+
+.lunac-workspace-tree__project-entry[data-depth="3"] {
+  padding-left: 40px;
+}
+
+.lunac-workspace-tree__project-entry[data-depth="4"] {
+  padding-left: 56px;
+}
+
+.lunac-workspace-tree__project-entry[data-depth="5"] {
+  padding-left: 72px;
+}
+
+.lunac-workspace-tree__size {
+  flex: none;
+  color: var(--lunac-text-muted);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 9.5px;
+  white-space: nowrap;
 }
 
 .lunac-workspace-tree__stat {
@@ -3575,10 +3896,21 @@ button {
 
 .lunac-terminal {
   position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  /* Bug 8: a 0x0 host made FitAddon compute garbage rows/cols and the canvas
+     stayed blank. Give the container a real height floor. */
+  width: 100%;
   height: 100%;
-  min-height: 0;
+  min-height: 220px;
+  overflow: hidden;
   padding: 6px;
-  background: var(--lunac-terminal);
+  /* Native Windows cmd.exe look: black 0c0c0c, light grey text. */
+  background: #0c0c0c;
+  color: #cccccc;
+  font-family: Consolas, "Cascadia Mono", "Microsoft YaHei UI", monospace;
+  outline: none;
 }
 
 .lunac-terminal[hidden] {
@@ -3586,9 +3918,14 @@ button {
 }
 
 .lunac-terminal__host {
+  flex: 1 1 auto;
   width: 100%;
   height: 100%;
-  min-height: 0;
+  min-height: 220px;
+  overflow: hidden;
+  background: #0c0c0c;
+  /* The caret belongs to .xterm-helper-textarea, never to the host. */
+  outline: none;
 }
 
 .lunac-terminal .xterm {
@@ -3629,6 +3966,18 @@ button {
   background: rgba(22, 24, 27, 0.84);
   backdrop-filter: blur(24px) saturate(140%);
   box-shadow: 0 12px 34px rgba(0, 0, 0, 0.48);
+  /* Bug 9: the search bar doubles as the launcher drag handle. */
+  -webkit-app-region: drag;
+}
+
+.lunac-launcher__input,
+.lunac-launcher__settings,
+.lunac-launcher__results,
+.lunac-launcher__detailbar,
+.lunac-launcher__clipboard,
+.lunac-paste-drawer,
+.lunac-context-menu {
+  -webkit-app-region: no-drag;
 }
 
 .lunac-launcher__search-icon {
@@ -3673,7 +4022,7 @@ button {
 }
 
 .lunac-launcher__results {
-  max-height: calc(5 * 56px);
+  max-height: var(--lunac-launcher-results-max-height, calc(5 * 56px));
   overflow-y: auto;
   border: var(--lunac-border-width) solid var(--lunac-border);
   border-radius: 10px;
@@ -5602,6 +5951,38 @@ button {
   background: var(--lunac-surface);
 }
 
+/* Bug 10: every standalone plugin window gets the same draggable top bar as the
+   AI assistant, with the shared pin / minimize / close controls kept clickable. */
+.lunac-pet-console__head,
+.lunac-proxy__head,
+.lunac-market__head,
+.lunac-toolbox__head,
+.lunac-ocr__head,
+.lunac-convert__head,
+.lunac-memo__head,
+.lunac-plugin-console__head,
+.lunac-settings-window__head,
+.lunac-settings-pane__head {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+.lunac-pet-console__head button,
+.lunac-proxy__head button,
+.lunac-market__head button,
+.lunac-toolbox__head button,
+.lunac-ocr__head button,
+.lunac-convert__head button,
+.lunac-memo__head button,
+.lunac-plugin-console__head button,
+.lunac-settings-window__head button,
+.lunac-settings-pane__head button,
+.lunac-window-header__controls,
+.lunac-window-header__actions,
+.lunac-window-header__leading {
+  -webkit-app-region: no-drag;
+}
+
 .lunac-market__head {
   display: flex;
   align-items: center;
@@ -5942,7 +6323,7 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   font-size: 12px;
 }
 
-/* ── Flutter v1.0.5 1:1 Visual Parity Overrides (VP-02 / VP-03) ── */
+/* 鈹€鈹€ Flutter v1.0.5 1:1 Visual Parity Overrides (VP-02 / VP-03) 鈹€鈹€ */
 .lunac-launcher {
   gap: 0;
   border-radius: 14px;
@@ -5984,7 +6365,10 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
 }
 
 .lunac-launcher__results {
-  max-height: calc(5 * 56px);
+  /* Item 2: compact mode keeps the clean five-row cap; detailed search
+     overrides this variable instead of duplicating a hard-coded height. */
+  --lunac-launcher-results-max-height: calc(5 * 56px);
+  max-height: var(--lunac-launcher-results-max-height);
   border: 0;
   border-top: 1px solid rgba(255, 255, 255, 0.10);
   border-radius: 0;
@@ -6224,7 +6608,7 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   padding: 8px 2px !important;
 }
 
-/* ── v3 Mascot, Antigravity Pills, v2 Modals, Preview Switcher & Toolbox ── */
+/* 鈹€鈹€ v3 Mascot, Antigravity Pills, v2 Modals, Preview Switcher & Toolbox 鈹€鈹€ */
 .lunac-launcher-stage {
   position: relative;
   margin: 0 auto;
@@ -6242,8 +6626,7 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   z-index: 10;
   cursor: pointer;
   user-select: none;
-  transform-origin: bottom center;
-  transition: transform 140ms cubic-bezier(0.34, 1.56, 0.64, 1);
+  transform: none;
 }
 
 .lunac-mascot__sheet {
@@ -6271,40 +6654,18 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.45));
 }
 
-.lunac-mascot[data-state="idle_blink"] {
-  transform: none;
-}
-
-.lunac-mascot[data-state="idle_blink"][data-paused="false"] {
-  animation: lunac-cat-sway 2.8s ease-in-out 1;
-}
-
-.lunac-mascot[data-state="focus_alert"] {
-  transform: none;
-}
-
-.lunac-mascot[data-state="stretch"] {
-  animation: lunac-cat-stretch 2.8s ease-in-out 1;
-}
-
-.lunac-mascot[data-state="loaf_sleep"] {
-  animation: lunac-cat-sleep 5.6s ease-in-out infinite;
-}
-
-.lunac-mascot[data-state="groom_paw"] {
-  animation: lunac-cat-groom 2.8s steps(4) 1;
-}
-
-.lunac-mascot[data-state="pet_purr"] {
-  animation: lunac-cat-purr 1.2s steps(2) infinite;
-}
-
-.lunac-mascot[data-state="launch_hop"] {
-  transform: translateY(-6px) scale(0.96, 1.06);
-}
-
+/* Keep pixel mascot crisp and anchored: no CSS translateY/scale/rotate that blurs pixel art. */
+.lunac-mascot[data-state="idle_blink"],
+.lunac-mascot[data-state="idle_blink"][data-paused="false"],
+.lunac-mascot[data-state="focus_alert"],
+.lunac-mascot[data-state="stretch"],
+.lunac-mascot[data-state="loaf_sleep"],
+.lunac-mascot[data-state="groom_paw"],
+.lunac-mascot[data-state="pet_purr"],
+.lunac-mascot[data-state="launch_hop"],
 .lunac-mascot[data-bounce="true"] {
-  animation: lunac-cat-bounce 180ms ease-out 1;
+  transform: none;
+  animation: none;
 }
 
 .lunac-mascot[data-paused="true"] {
@@ -6633,170 +6994,389 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   font-size: 11.5px;
   line-height: 1.45;
 }
-
-/* Custom Lunac file picker */
+/* Custom Lunac file picker: three-column dark file manager */
 .lunac-file-picker {
-  width: min(720px, 94vw);
-  max-height: min(640px, 88vh);
+  width: min(860px, 94vw);
+  height: min(580px, 88vh);
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 12px;
+  background: #15171a;
+  color: #e6e7e9;
 }
 
 .lunac-file-picker__head {
   display: flex;
   align-items: center;
   gap: 8px;
+  height: 44px;
+  min-height: 44px;
+  padding: 0 12px 0 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  background: #191b1f;
+}
+
+.lunac-file-picker__headicon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--lunac-accent);
 }
 
 .lunac-file-picker__title {
-  color: #f3f3f5;
-  font-size: 14.5px;
+  color: #f2f3f5;
+  font-size: 13.5px;
   font-weight: 600;
+  letter-spacing: 0.2px;
 }
 
 .lunac-file-picker__spacer {
   flex: 1;
+  min-width: 0;
 }
 
 .lunac-file-picker__close {
-  width: 24px;
-  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
   padding: 0;
   border: 0;
-  border-radius: 5px;
+  border-radius: 6px;
   background: transparent;
-  color: var(--lunac-text-muted);
-  font-size: 16px;
+  color: #9aa0a6;
   cursor: pointer;
 }
 
 .lunac-file-picker__close:hover {
   background: rgba(255, 255, 255, 0.08);
-  color: #f3f3f5;
+  color: #f2f3f5;
 }
 
-.lunac-file-picker__quick {
+.lunac-file-picker__navbar {
   display: flex;
-  flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
 }
 
-.lunac-file-picker__quick-item {
+.lunac-file-picker__navbtn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  max-width: 180px;
-  padding: 4px 8px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.04);
-  color: var(--lunac-text-dim);
-  font-size: 11.5px;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  flex: none;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.03);
+  color: #b6bcc2;
   cursor: pointer;
 }
 
-.lunac-file-picker__quick-item span {
+.lunac-file-picker__navbtn:hover:not(:disabled) {
+  border-color: rgba(var(--lunac-accent-rgb), 0.5);
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: #f2f3f5;
+}
+
+.lunac-file-picker__navbtn:disabled,
+.lunac-file-picker__navbtn--off {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.lunac-file-picker__address {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding-right: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 6px;
+  background: #101215;
+}
+
+.lunac-file-picker__address:focus-within {
+  border-color: rgba(var(--lunac-accent-rgb), 0.55);
+}
+
+.lunac-file-picker__address input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0 9px;
+  border: 0;
+  background: transparent;
+  color: #e6e7e9;
+  font-size: 11.5px;
+  font-family: inherit;
+  outline: none;
+}
+
+.lunac-file-picker__gobtn {
+  flex: none;
+  height: 20px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 4px;
+  background: rgba(var(--lunac-accent-rgb), 0.85);
+  color: #ffffff;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.lunac-file-picker__searchbar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  margin: 8px 12px 0;
+  padding: 0 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 7px;
+  background: #101215;
+}
+
+.lunac-file-picker__searchbar:focus-within {
+  border-color: rgba(var(--lunac-accent-rgb), 0.5);
+}
+
+.lunac-file-picker__searchicon {
+  display: inline-flex;
+  color: #7d848c;
+}
+
+.lunac-file-picker__searchbar input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color: #e6e7e9;
+  font-size: 11.5px;
+  font-family: inherit;
+  outline: none;
+}
+
+.lunac-file-picker__filterbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+}
+
+.lunac-file-picker__filterlabel {
+  color: #8b9198;
+  font-size: 11px;
+  flex: none;
+}
+
+.lunac-file-picker__dropdown {
+  position: relative;
+  flex: none;
+}
+
+.lunac-file-picker__dropdownbtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.04);
+  color: #d3d6da;
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.lunac-file-picker__dropdownbtn:hover {
+  border-color: rgba(var(--lunac-accent-rgb), 0.45);
+  color: #f2f3f5;
+}
+
+.lunac-file-picker__dropdownmenu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 12;
+  min-width: 100%;
+  width: max-content;
+  max-width: 340px;
+  padding: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
+  background: #1b1e22;
+  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.55);
+}
+
+.lunac-file-picker__dropdownitem {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: #c7cbd0;
+  font-size: 11.5px;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-file-picker__dropdownitem:hover,
+.lunac-file-picker__dropdownitem[data-active="true"] {
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: #f2f3f5;
+}
+
+.lunac-file-picker__stats {
+  color: #7d848c;
+  font-size: 11px;
+  flex: none;
+}
+
+.lunac-file-picker__body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.lunac-file-picker__sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  width: 170px;
+  flex: none;
+  padding: 8px 6px;
+  overflow-y: auto;
+  border-right: 1px solid rgba(255, 255, 255, 0.06);
+  background: #121417;
+}
+
+.lunac-file-picker__group {
+  padding: 8px 8px 4px;
+  color: #6f767d;
+  font-size: 10.5px;
+  letter-spacing: 0.4px;
+}
+
+.lunac-file-picker__nav {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #b3b9bf;
+  font-size: 11.5px;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-file-picker__nav span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.lunac-file-picker__quick-item[data-active="true"],
-.lunac-file-picker__quick-item:hover {
-  border-color: rgba(var(--lunac-accent-rgb), 0.5);
-  background: rgba(var(--lunac-accent-rgb), 0.14);
-  color: var(--lunac-text);
+.lunac-file-picker__nav:hover {
+  background: rgba(255, 255, 255, 0.05);
+  color: #f2f3f5;
 }
 
-.lunac-file-picker__crumbs {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  min-height: 26px;
-  padding: 2px 4px;
-  overflow-x: auto;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 7px;
-  background: rgba(0, 0, 0, 0.18);
-  white-space: nowrap;
-}
-
-.lunac-file-picker__up,
-.lunac-file-picker__crumb {
-  padding: 2px 6px;
-  border: 0;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--lunac-text-dim);
-  font-size: 11.5px;
-  cursor: pointer;
-}
-
-.lunac-file-picker__up {
-  display: inline-flex;
-  align-items: center;
-}
-
-.lunac-file-picker__up:hover,
-.lunac-file-picker__crumb:hover {
-  background: rgba(var(--lunac-accent-rgb), 0.14);
-  color: var(--lunac-text);
-}
-
-.lunac-file-picker__crumb + .lunac-file-picker__crumb::before {
-  content: "/";
-  margin-right: 4px;
-  color: var(--lunac-text-muted);
-}
-
-.lunac-file-picker__search input {
-  width: 100%;
-  height: 28px;
-  padding: 0 9px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 7px;
-  background: var(--lunac-background);
-  color: var(--lunac-text);
-  font-size: 12px;
-  outline: none;
-}
-
-.lunac-file-picker__search input:focus {
-  border-color: rgba(var(--lunac-accent-rgb), 0.55);
+.lunac-file-picker__nav[data-active="true"] {
+  background: rgba(var(--lunac-accent-rgb), 0.16);
+  color: #f2f3f5;
 }
 
 .lunac-file-picker__list {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  min-height: 180px;
-  max-height: min(340px, 48vh);
-  padding: 4px;
+  gap: 1px;
+  flex: 1;
+  min-width: 0;
+  padding: 6px;
   overflow-y: auto;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 8px;
-  background: rgba(0, 0, 0, 0.12);
+  background: #15171a;
 }
 
 .lunac-file-picker__row {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 5px 7px;
+  gap: 9px;
+  padding: 5px 8px;
   border: 1px solid transparent;
   border-radius: 6px;
-  color: var(--lunac-text-dim);
-  font-size: 12px;
+  color: #cfd3d7;
   cursor: pointer;
 }
 
 .lunac-file-picker__row:hover {
-  background: rgba(255, 255, 255, 0.05);
-  color: var(--lunac-text);
+  background: rgba(255, 255, 255, 0.045);
+}
+
+.lunac-file-picker__row[data-focused="true"] {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
 }
 
 .lunac-file-picker__row[data-active="true"] {
   border-color: rgba(var(--lunac-accent-rgb), 0.45);
-  background: rgba(var(--lunac-accent-rgb), 0.13);
-  color: var(--lunac-text);
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: #f2f3f5;
+}
+
+.lunac-file-picker__row--parent {
+  opacity: 0.7;
+}
+
+.lunac-file-picker__icon {
+  display: inline-flex;
+  flex: none;
+  color: #7f868d;
+}
+
+.lunac-file-picker__row[data-dir="true"] .lunac-file-picker__icon {
+  color: var(--lunac-accent);
+}
+
+.lunac-file-picker__rowtext {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1;
+  min-width: 0;
+}
+
+.lunac-file-picker__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.lunac-file-picker__sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #7d848c;
+  font-size: 10.5px;
 }
 
 .lunac-file-picker__check {
@@ -6805,7 +7385,8 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   justify-content: center;
   width: 14px;
   height: 14px;
-  border: 1.5px solid rgba(255, 255, 255, 0.3);
+  flex: none;
+  border: 1.5px solid rgba(255, 255, 255, 0.22);
   border-radius: 4px;
   color: var(--lunac-accent);
 }
@@ -6815,33 +7396,97 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   background: rgba(var(--lunac-accent-rgb), 0.2);
 }
 
-.lunac-file-picker__icon {
-  display: inline-flex;
-  color: var(--lunac-text-muted);
+.lunac-file-picker__preview {
+  display: flex;
+  flex-direction: column;
+  width: 240px;
+  flex: none;
+  padding: 12px;
+  overflow-y: auto;
+  border-left: 1px solid rgba(255, 255, 255, 0.06);
+  background: #121417;
 }
 
-.lunac-file-picker__row[data-dir="true"] .lunac-file-picker__icon {
+.lunac-file-picker__preview-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 1;
+  color: #6f767d;
+  font-size: 11.5px;
+  text-align: center;
+  padding: 0 10px;
+}
+
+.lunac-file-picker__preview-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.lunac-file-picker__preview-icon {
+  display: inline-flex;
+  justify-content: center;
+  padding: 10px 0 4px;
   color: var(--lunac-accent);
 }
 
-.lunac-file-picker__name {
-  flex: 1;
-  min-width: 0;
+.lunac-file-picker__thumb {
+  width: 100%;
+  max-height: 150px;
+  object-fit: contain;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 6px;
+  background: #0c0e10;
+}
+
+.lunac-file-picker__snippet {
+  width: 100%;
+  max-height: 170px;
+  margin: 0 0 4px;
+  padding: 8px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 6px;
+  background: #0c0e10;
+  color: #b3b9bf;
+  font-size: 10.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.lunac-file-picker__preview-name {
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  color: #f2f3f5;
+  font-size: 12px;
+  font-weight: 600;
 }
 
-.lunac-file-picker__meta {
-  flex: none;
-  color: var(--lunac-text-muted);
+.lunac-file-picker__preview-meta {
+  color: #868d94;
   font-size: 10.5px;
+  text-align: center;
+}
+
+.lunac-file-picker__preview-path {
+  max-width: 100%;
+  color: #6f767d;
+  font-size: 10.5px;
+  line-height: 1.45;
+  text-align: center;
+  word-break: break-all;
 }
 
 .lunac-file-picker__note {
-  padding: 14px 10px;
-  color: var(--lunac-text-muted);
-  font-size: 12px;
+  padding: 16px 10px;
+  color: #868d94;
+  font-size: 11.5px;
   text-align: center;
 }
 
@@ -6853,24 +7498,57 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   display: flex;
   align-items: center;
   gap: 8px;
+  height: 50px;
+  min-height: 50px;
+  padding: 0 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  background: #191b1f;
 }
 
 .lunac-file-picker__selection {
-  color: var(--lunac-text-muted);
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #b3b9bf;
   font-size: 11.5px;
 }
 
+.lunac-file-picker__crumbhint {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #6f767d;
+  font-size: 10.5px;
+}
+
 .lunac-file-picker__attach {
-  padding: 6px 16px;
-  border: 0;
-  border-radius: 8px;
-  background: rgba(var(--lunac-accent-rgb), 0.85);
-  color: #ffffff;
-  font-size: 12.5px;
+  padding: 6px 14px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.04);
+  color: #d3d6da;
+  font-size: 12px;
   cursor: pointer;
 }
 
-.lunac-file-picker__attach:disabled {
+.lunac-file-picker__attach:hover {
+  border-color: rgba(var(--lunac-accent-rgb), 0.5);
+  color: #f2f3f5;
+}
+
+.lunac-file-picker__primary {
+  padding: 6px 16px;
+  border: 0;
+  border-radius: 7px;
+  background: rgba(var(--lunac-accent-rgb), 0.9);
+  color: #ffffff;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.lunac-file-picker__primary:disabled {
   opacity: 0.4;
   cursor: default;
 }
@@ -7097,7 +7775,7 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
 }
 
 
-/* ── v3 Left-Expanding Attachment Drawer + Single-Expand Bubble Preview ── */
+/* 鈹€鈹€ v3 Left-Expanding Attachment Drawer + Single-Expand Bubble Preview 鈹€鈹€ */
 .lunac-launcher-row {
   display: flex;
   align-items: stretch;
@@ -7145,6 +7823,22 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+/* Bug 4: the drawer bottom is pinned to the results bottom, so its height can
+   never grow past the launcher body; only the inner list scrolls. */
+.lunac-launcher-row[data-drawer="true"] {
+  align-items: stretch;
+}
+
+.lunac-launcher-row[data-drawer="true"] .lunac-launcher-main,
+.lunac-launcher-row[data-drawer="true"] .lunac-launcher {
+  height: 100%;
+  min-height: 0;
+}
+
+.lunac-paste-drawer--left .lunac-paste-drawer__list {
+  overscroll-behavior: contain;
 }
 
 .lunac-paste-drawer__bubble {
@@ -7219,23 +7913,24 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   color: var(--lunac-danger);
 }
 
-/* ── Launcher detailed search, clipboard strip and result context menu ── */
+/* 鈹€鈹€ Launcher detailed search, clipboard strip and result context menu 鈹€鈹€ */
 .lunac-launcher__detailbar {
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 6px 12px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.03);
+  border-top: var(--lunac-border-width) solid var(--lunac-border);
+  border-bottom: var(--lunac-border-width) solid var(--lunac-border);
+  background: transparent;
 }
 
 .lunac-launcher__detail-badge {
   flex: none;
   padding: 2px 8px;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(255, 255, 255, 0.06);
-  color: #f2f2f4;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.32);
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-text);
   font-size: 10.5px;
   font-weight: 600;
 }
@@ -7259,16 +7954,16 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
 }
 
 .lunac-launcher__detail-scope[data-active="true"] {
-  border-color: rgba(255, 255, 255, 0.18);
-  background: rgba(255, 255, 255, 0.1);
-  color: #f4f4f5;
+  border-color: rgba(var(--lunac-accent-rgb), 0.36);
+  background: rgba(var(--lunac-accent-rgb), 0.16);
+  color: var(--lunac-text);
 }
 
 .lunac-launcher__detail-exit {
   flex: none;
   height: 22px;
   padding: 0 8px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  border: var(--lunac-border-width) solid var(--lunac-border);
   border-radius: 6px;
   background: transparent;
   color: var(--lunac-text-muted);
@@ -7277,8 +7972,194 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
 }
 
 .lunac-launcher__detail-exit:hover {
-  background: rgba(255, 255, 255, 0.08);
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  border-color: rgba(var(--lunac-accent-rgb), 0.3);
   color: var(--lunac-text);
+}
+
+/* Bug 6: two-column detailed search (left list, right detail pane). */
+.lunac-launcher__detail-count {
+  flex: none;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-launcher__detail-refresh {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  cursor: pointer;
+}
+
+.lunac-launcher__detail-refresh:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  border-color: rgba(var(--lunac-accent-rgb), 0.3);
+  color: var(--lunac-text);
+}
+
+.lunac-launcher__split {
+  display: flex;
+  align-items: stretch;
+  gap: 0;
+  min-height: 0;
+}
+
+.lunac-launcher__results-scroll {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.lunac-launcher__split[data-detailed="true"] {
+  height: 604px;
+  min-height: 604px;
+}
+
+.lunac-launcher__split[data-detailed="true"] .lunac-launcher__results-scroll {
+  height: 100%;
+  max-height: 604px;
+  /* Item 2: the inner result list is the only scroll container, so the
+     604px split never scrolls twice. */
+  overflow: hidden;
+}
+
+/* Item 2: detailed search renders every matching row inside the 604px split
+   instead of truncating at five rows. Only the compact list stays capped. */
+.lunac-launcher[data-detailed="true"] .lunac-launcher__results,
+.lunac-launcher-stage[data-detailed="true"] .lunac-launcher__results,
+.lunac-launcher__results[data-detailed="true"] {
+  --lunac-launcher-results-max-height: none;
+  max-height: none;
+  height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-behavior: smooth;
+}
+
+.lunac-launcher__results::-webkit-scrollbar {
+  width: 8px;
+}
+
+.lunac-launcher__results::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.lunac-launcher__results::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: var(--lunac-border);
+}
+
+.lunac-launcher__results::-webkit-scrollbar-thumb:hover {
+  background: var(--lunac-text-muted);
+}
+
+.lunac-launcher__detail {
+  flex: none;
+  width: 240px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 0;
+  border-left: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 0;
+  background: transparent;
+  color: var(--lunac-text);
+  -webkit-app-region: no-drag;
+}
+
+.lunac-launcher__detail-empty {
+  margin: 0;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+}
+
+.lunac-launcher__detail-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 56px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface-raised);
+}
+
+.lunac-launcher__detail-icon .lunac-launcher__app-icon {
+  width: 40px;
+  height: 40px;
+}
+
+.lunac-launcher__detail-name {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--lunac-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.lunac-launcher__detail-meta {
+  display: grid;
+  grid-template-columns: 56px minmax(0, 1fr);
+  gap: 4px 8px;
+  margin: 0;
+  font-size: 11px;
+}
+
+.lunac-launcher__detail-meta dt {
+  color: var(--lunac-text-muted);
+}
+
+.lunac-launcher__detail-meta dd {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--lunac-text-dim);
+}
+
+.lunac-launcher__detail-path {
+  word-break: break-all;
+  white-space: normal;
+}
+
+.lunac-launcher__detail-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: auto;
+}
+
+.lunac-launcher__detail-actions button {
+  flex: 1;
+  height: 26px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.lunac-launcher__detail-actions button:hover:not(:disabled) {
+  background: rgba(var(--lunac-accent-rgb), 0.16);
+  border-color: rgba(var(--lunac-accent-rgb), 0.36);
+  color: var(--lunac-text);
+}
+
+.lunac-launcher__detail-actions button:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .lunac-launcher__clipboard {
@@ -7519,6 +8400,22 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   pointer-events: none;
 }
 
+/* Scoped mode: the dimmed backdrop and dialog cover only the Preview
+   workspace (or the chat column) instead of the whole window. */
+.lunac-universal-search[data-scope="container"] {
+  position: absolute;
+  padding-top: 8vh;
+}
+
+.lunac-universal-search[data-scope="container"] .lunac-universal-search__panel {
+  width: min(680px, 92%);
+  max-height: min(62vh, calc(100% - 16vh));
+}
+
+.lunac-universal-search[data-scope="container"] .lunac-universal-search__backdrop {
+  background: rgba(0, 0, 0, 0.38);
+}
+
 .lunac-universal-search__backdrop {
   position: absolute;
   inset: 0;
@@ -7657,27 +8554,7 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   -webkit-app-region: no-drag;
 }
 
-.lunac-chat-window__add-project {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 24px;
-  padding: 0 9px;
-  border: 1px solid var(--lunac-border);
-  border-radius: 6px;
-  background: rgba(42, 45, 49, 0.5);
-  color: var(--lunac-text-dim);
-  font-size: 11.5px;
-  cursor: pointer;
-}
-
-.lunac-chat-window__add-project:hover {
-  border-color: rgba(var(--lunac-accent-rgb), 0.45);
-  background: rgba(var(--lunac-accent-rgb), 0.12);
-  color: var(--lunac-text);
-}
-
-/* Right-edge pull tabs: ���� / ��Ի� / Ԥ�� stacked on one rail. */
+/* Single preview pull tab anchored to the chat column's right edge. */
 .lunac-chat-window__pull-tabs {
   position: absolute;
   top: 50%;
@@ -7686,7 +8563,7 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  gap: 6px;
+  gap: 0;
   max-height: calc(100% - 20px);
   transform: translateY(-50%);
   -webkit-app-region: no-drag;
@@ -7696,7 +8573,6 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   position: relative;
   top: auto;
   right: auto;
-  width: 22px;
   max-height: none;
   transform: none;
 }
@@ -7705,7 +8581,7 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   padding: 2px 0;
 }
 
-/* Bottom �½��Ի� / AI ���� footer in the session rail. */
+/* Bottom 渚у璇?/ AI 璁剧疆 footer in the session rail. */
 .lunac-session-rail__actions {
   flex: none;
   padding: 8px;
@@ -7800,7 +8676,9 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
 }
 
 .lunac-workspace-tree__tabs {
-  flex: 1;
+  flex: none;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--lunac-divider);
 }
 
 .lunac-workspace-tree__tab {
@@ -7809,24 +8687,30 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
 }
 
 .lunac-workspace-tree__content {
+  display: flex;
   flex: 1;
+  flex-direction: column;
+  align-content: flex-start;
+  justify-content: flex-start;
   min-height: 0;
+  overflow-y: auto;
+  padding: 4px 6px;
 }
 
 .lunac-workspace-tree__project-entry[data-depth="1"] {
-  padding-left: 20px;
+  padding-left: 8px;
 }
 
 .lunac-workspace-tree__project-entry[data-depth="2"] {
-  padding-left: 34px;
+  padding-left: 24px;
 }
 
 .lunac-workspace-tree__project-entry[data-depth="3"] {
-  padding-left: 48px;
+  padding-left: 40px;
 }
 
 .lunac-workspace-tree__project-entry[data-depth="4"] {
-  padding-left: 62px;
+  padding-left: 56px;
 }
 
 .lunac-workspace-tree__icon {
@@ -9160,4 +10044,543 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   .lunac-model-modal__grid {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+
+/* 鈹€鈹€ Composer pickers: one v2 centered card, anchored to the chat column 鈹€鈹€ */
+.lunac-v2-composer__pill-wrap,
+.lunac-v2-composer__persona-wrap {
+  position: relative;
+}
+
+.lunac-composer-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.lunac-composer-modal__card {
+  width: min(520px, 100%);
+  max-height: min(70vh, 620px);
+}
+
+.lunac-composer-modal__card .lunac-v2-modal__list {
+  max-height: none;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/* Combined `model 路 effort` pill on the composer's bottom-left. */
+.lunac-model-pill {
+  gap: 6px;
+}
+
+.lunac-model-pill__sep {
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  flex: none;
+}
+
+.lunac-model-pill__effort {
+  flex: none;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.lunac-model-pill[data-effort="off"] .lunac-model-pill__effort {
+  color: var(--lunac-text-muted);
+}
+
+/* Model row: radio + name/subtitle on the left, effort segments on the right. */
+.lunac-model-row {
+  gap: 12px;
+  cursor: default;
+}
+
+.lunac-model-row .lunac-v2-modal__item-main {
+  gap: 10px;
+  min-width: 0;
+}
+
+.lunac-model-row__text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.lunac-model-row .lunac-v2-modal__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-model-row__sub {
+  overflow: hidden;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-model-row__segments {
+  display: inline-flex;
+  flex: none;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.lunac-model-row__segment {
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-model-row__segment:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--lunac-text);
+}
+
+.lunac-model-row__segment[aria-pressed="true"] {
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+/* ------------------------------------------------------------------ */
+/* Preview v2: file tree head, selection, diff overview, tab menu      */
+/* ------------------------------------------------------------------ */
+
+.lunac-workspace-tree__root-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  color: var(--lunac-accent);
+}
+
+.lunac-workspace-tree__root-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.lunac-workspace-tree__root-name {
+  color: var(--lunac-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.lunac-workspace-tree__root-path {
+  overflow: hidden;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  line-height: 1.2;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+}
+
+.lunac-workspace-tree__head-actions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+}
+
+.lunac-workspace-tree__head-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  cursor: pointer;
+  transition: color var(--lunac-motion-fast) var(--lunac-ease-out),
+    background-color var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-workspace-tree__head-button:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+}
+
+.lunac-workspace-tree__size {
+  flex: none;
+  margin-left: auto;
+  padding-left: 6px;
+  color: var(--lunac-text-muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-workspace-tree__row[data-selected="true"],
+.lunac-workspace-tree__file[data-selected="true"] {
+  background: rgba(var(--lunac-accent-rgb), 0.18);
+  color: var(--lunac-text);
+}
+
+.lunac-workspace-tree__row[data-selected="true"] .lunac-workspace-tree__name,
+.lunac-workspace-tree__file[data-selected="true"] .lunac-workspace-tree__file-name {
+  color: var(--lunac-text);
+}
+
+.lunac-workspace-tree__content:focus-visible {
+  outline: 1px solid rgba(var(--lunac-accent-rgb), 0.5);
+  outline-offset: -1px;
+}
+
+.lunac-preview-tab__glyph {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-preview-tab[data-active="true"] .lunac-preview-tab__glyph {
+  color: var(--lunac-accent);
+}
+
+.lunac-context-menu__sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--lunac-divider);
+}
+
+.lunac-context-menu__item:disabled {
+  color: var(--lunac-text-muted);
+  cursor: default;
+  opacity: 0.5;
+}
+
+.lunac-context-menu__item:disabled:hover {
+  background: transparent;
+}
+
+.lunac-context-menu__item[data-danger="true"]:not(:disabled) {
+  color: var(--lunac-danger);
+}
+
+/* Conversation attachments: a wrap strip ABOVE the user question bubble. */
+.lunac-turn__attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 8px 15%;
+}
+
+.lunac-turn__att-thumb,
+.lunac-turn__att-file {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  box-sizing: border-box;
+  width: 76px;
+  height: 76px;
+  padding: 4px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text-muted);
+  font: inherit;
+  cursor: pointer;
+  overflow: hidden;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.lunac-turn__att-thumb {
+  padding: 0;
+}
+
+.lunac-turn__att-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: calc(var(--lunac-radius) - 1px);
+  object-fit: cover;
+}
+
+.lunac-turn__att-thumb:hover,
+.lunac-turn__att-file:hover {
+  border-color: var(--lunac-accent);
+  background: var(--lunac-surface-hover);
+}
+
+.lunac-turn__att-thumb:focus-visible,
+.lunac-turn__att-file:focus-visible {
+  outline: var(--lunac-border-width) solid var(--lunac-accent);
+  outline-offset: 1px;
+}
+
+.lunac-turn__att-file-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  color: var(--lunac-accent);
+}
+
+.lunac-turn__att-file-name {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  line-height: 1.25;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* In-chat image lightbox: scoped inside the conversation area, never a window. */
+.lunac-chat-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: var(--lunac-z-overlay, 60);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px;
+  background: var(--lunac-scrim, rgba(0, 0, 0, 0.62));
+}
+
+.lunac-chat-lightbox__panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-sizing: border-box;
+  max-width: min(880px, 100%);
+  max-height: 100%;
+  padding: 12px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface);
+}
+
+.lunac-chat-lightbox__head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.lunac-chat-lightbox__name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--lunac-text);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-chat-lightbox__close {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.lunac-chat-lightbox__close:hover {
+  border-color: var(--lunac-accent);
+  color: var(--lunac-text);
+}
+
+.lunac-chat-lightbox__stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.lunac-chat-lightbox__stage img {
+  display: block;
+  max-width: 100%;
+  max-height: 68vh;
+  border-radius: var(--lunac-radius);
+  object-fit: contain;
+}
+
+.lunac-chat-lightbox__path {
+  overflow: hidden;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Approval dock pager + batch buttons. */
+.lunac-approval-dock__pager {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+}
+
+.lunac-approval-dock__pager-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: transparent;
+  color: var(--lunac-text-muted);
+  cursor: pointer;
+}
+
+.lunac-approval-dock__pager-button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.lunac-approval-dock__batch {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lunac-approval-dock__batch-button {
+  padding: 3px 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-approval-dock__batch-button:hover {
+  border-color: var(--lunac-accent);
+  color: var(--lunac-text);
+}
+
+.lunac-approval-dock__batch-button[data-variant="allow"] {
+  color: var(--lunac-accent);
+}
+
+.lunac-approval-dock__batch-button[data-variant="deny"]:hover {
+  border-color: var(--lunac-danger);
+  color: var(--lunac-danger);
+}
+
+/* Collapsible session group headers (运行中 / 静默中). */
+.lunac-sidebar__group-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-sidebar__group-head:hover {
+  color: var(--lunac-text);
+}
+
+.lunac-sidebar__group-count {
+  margin-left: auto;
+  color: var(--lunac-text-muted);
+  font-weight: 400;
+}
+
+/* Diff body: the hunk overview strip sits on the right edge of the stream. */
+.lunac-diff-view__body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.lunac-diff-view__body > .lunac-diff-view__monaco,
+.lunac-diff-view__body > .lunac-diff-view__fallback {
+  flex: 1;
+  min-width: 0;
+}
+
+.lunac-diff-view__overview {
+  position: relative;
+  flex: none;
+  width: 10px;
+  margin: 6px 3px 6px 0;
+  border-radius: 5px;
+  background: rgba(var(--lunac-accent-rgb), 0.05);
+}
+
+.lunac-diff-view__marker {
+  position: absolute;
+  left: 0;
+  right: 0;
+  min-height: 3px;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+.lunac-diff-view__marker[data-hunk-kind="add"] {
+  background: var(--lunac-success);
+  opacity: 0.72;
+}
+
+.lunac-diff-view__marker[data-hunk-kind="del"] {
+  background: var(--lunac-danger);
+  opacity: 0.72;
+}
+
+.lunac-diff-view__marker:hover,
+.lunac-diff-view__marker[data-active="true"] {
+  opacity: 1;
+  box-shadow: 0 0 0 1px rgba(var(--lunac-accent-rgb), 0.7);
+}
+
+.lunac-diff-view__hunk--accept {
+  color: var(--lunac-success);
+}
+
+.lunac-diff-view__hunk--reject {
+  color: var(--lunac-danger);
 }

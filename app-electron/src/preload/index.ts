@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
+import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from "electron";
 
 export interface DaemonHandshake {
   port: number;
@@ -32,6 +32,8 @@ contextBridge.exposeInMainWorld("lunac", {
   },
   openWindow: (kind: string): Promise<boolean> => ipcRenderer.invoke("lunac:window", "open", kind),
   closeWindow: (kind: string): Promise<boolean> => ipcRenderer.invoke("lunac:window", "close", kind),
+  // Item 3: launcher auto-hide into the tray after a plugin / app / file launch.
+  hideLauncher: (): Promise<boolean> => ipcRenderer.invoke("lunac:hide-launcher"),
   toggleWindow: (kind: string): Promise<boolean> => ipcRenderer.invoke("lunac:window", "toggle", kind),
   minimizeWindow: (kind: string): Promise<boolean> =>
     ipcRenderer.invoke("lunac:window-minimize", kind),
@@ -53,6 +55,17 @@ contextBridge.exposeInMainWorld("lunac", {
     };
     ipcRenderer.on("benchmark:stream", listener);
     return () => ipcRenderer.removeListener("benchmark:stream", listener);
+  },
+  /**
+   * Electron 32+ removed `File.path`; `webUtils.getPathForFile` is the only
+   * zero-copy way to learn a dropped file's absolute local path.
+   */
+  getPathForFile: (file: File): string => {
+    try {
+      return webUtils.getPathForFile(file) ?? "";
+    } catch {
+      return "";
+    }
   },
   platform: process.platform,
   windowKind,

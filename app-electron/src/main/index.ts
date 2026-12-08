@@ -20,10 +20,13 @@ import {
   resolveDaemon,
 } from "./paths";
 import { ChatWindowExpansion } from "./windowExpansion";
+import { RENDERER_CSP, dibToBmpBuffer, imageMimeForExtension } from "./filePreview";
 import {
   CHAT_WINDOW_SIZE,
+  MUSIC_WINDOW_SIZE,
   WindowPool,
   clampChatWindowSize,
+  toggleLauncher,
   windowOptions,
   type WindowKind,
   type WindowLike,
@@ -44,6 +47,7 @@ const WINDOW_KINDS = new Set([
   "chat",
   "settings",
   "pet",
+  "pet-console",
   "preview",
   "music",
   "music-queue",
@@ -207,6 +211,13 @@ function createPool(): WindowPool {
         opts.icon = windowIcon;
       }
       const window = new BrowserWindow(opts);
+      // Item 3: focusing another application dismisses the launcher into the
+      // tray. Plugin / app / file launches hide it explicitly from the renderer.
+      if (kind === "launcher") {
+        window.on("blur", () => {
+          pool?.hide("launcher");
+        });
+      }
       const renderer = process.env.VITE_DEV_SERVER_URL;
       if (renderer) {
         void window.loadURL(renderer);
@@ -229,7 +240,11 @@ function createTray(): Tray {
       { label: "退出 Lunac", click: () => app.quit() },
     ]),
   );
-  tray.on("click", () => pool?.toggle("launcher"));
+  tray.on("click", () => {
+    if (pool) {
+      toggleLauncher(pool);
+    }
+  });
   return tray;
 }
 
@@ -295,10 +310,22 @@ async function bootstrap(): Promise<void> {
         }
         const stat = fs.statSync(filePath);
         const ext = path.extname(filePath).toLowerCase();
-        if ([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"].includes(ext) && stat.size <= 8 * 1024 * 1024) {
-          const mime = ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" : `image/${ext.slice(1)}`;
+        const mime = imageMimeForExtension(ext);
+        if (mime && stat.size <= 8 * 1024 * 1024) {
           const b64 = fs.readFileSync(filePath).toString("base64");
           return { kind: "image", content: `data:${mime};base64,${b64}`, size: stat.size };
+        }
+        if (!mime && stat.size > 0 && stat.size <= 64 * 1024) {
+          // Win32 DIB screenshots pasted as raw `.bmp` have no Container
+          // header; wrap them so Chromium can decode a real `image/bmp`.
+          const wrapped = dibToBmpBuffer(fs.readFileSync(filePath));
+          if (wrapped) {
+            return {
+              kind: "image",
+              content: `data:image/bmp;base64,${Buffer.from(wrapped).toString("base64")}`,
+              size: stat.size,
+            };
+          }
         }
         const fd = fs.openSync(filePath, "r");
         try {
@@ -381,13 +408,25 @@ async function bootstrap(): Promise<void> {
     },
   );
   ipcMain.handle(
+    "lunac:hide-launcher",
+    (): boolean => {
+      if (!pool || !pool.has("launcher")) {
+        return false;
+      }
+      // Item 3: hide-to-tray, never destroy, so the next hotkey is instant.
+      pool.hide("launcher");
+      return true;
+    },
+  );
+  ipcMain.handle(
     "lunac:resize-launcher",
     (_event, rawHeight: number, rawWidth?: number): boolean => {
       const win = pool?.get("launcher") as BrowserWindow | undefined;
       if (!win || win.isDestroyed()) {
         return false;
       }
-      const clampedH = Math.max(68, Math.min(680, Math.round(Number(rawHeight) || 68)));
+      const maxLauncherH = Math.min(860, Math.max(680, screen.getPrimaryDisplay().workArea.height - 40));
+      const clampedH = Math.max(68, Math.min(maxLauncherH, Math.round(Number(rawHeight) || 68)));
       const clampedW = Math.max(680, Math.min(960, Math.round(Number(rawWidth) || 680)));
       const [curW, curH] = win.getContentSize();
       if (curW !== clampedW || curH !== clampedH) {
@@ -414,7 +453,7 @@ async function bootstrap(): Promise<void> {
       return false;
     }
     const display = screen.getDisplayMatching(win.getBounds());
-    const size = mini ? miniPlayerSize(display.workAreaSize) : { width: 980, height: 680 };
+    const size = mini ? miniPlayerSize(display.workAreaSize) : MUSIC_WINDOW_SIZE;
     win.setContentSize(
       Math.min(size.width, display.workAreaSize.width),
       Math.min(size.height, display.workAreaSize.height),
@@ -427,12 +466,22 @@ async function bootstrap(): Promise<void> {
       return false;
     }
     globalShortcut.unregisterAll();
-    return globalShortcut.register(trimmed, () => pool?.toggle("launcher"));
+    return globalShortcut.register(trimmed, () => {
+      if (pool) {
+        toggleLauncher(pool);
+      }
+    });
   });
   tray = createTray();
 
   const combo = readHotkey(root);
-  if (!globalShortcut.register(combo, () => pool?.toggle("launcher"))) {
+  if (
+    !globalShortcut.register(combo, () => {
+      if (pool) {
+        toggleLauncher(pool);
+      }
+    })
+  ) {
     console.warn(`global hotkey registration failed: ${combo}`);
   }
   pool.open("launcher");
@@ -455,6 +504,18 @@ if (process.argv.includes("--software-render")) {
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
+  // Bug 8: attachment previews are `data:image/...` URLs, so every renderer
+  // response carries a CSP that allows `data:` images explicitly.
+  app.on("web-contents-created", (_event, contents) => {
+    contents.session.webRequest.onHeadersReceived((details, callback) => {
+      callback({
+        responseHeaders: {
+          ...details.responseHeaders,
+          "Content-Security-Policy": [RENDERER_CSP],
+        },
+      });
+    });
+  });
   app.on("second-instance", () => pool?.open("launcher"));
   app.whenReady().then(bootstrap).catch((error) => {
     console.error("electron bootstrap failed:", error);

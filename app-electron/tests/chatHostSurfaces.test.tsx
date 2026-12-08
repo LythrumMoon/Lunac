@@ -91,12 +91,12 @@ describe("ChatHost surfaces", () => {
     await screen.findByRole("button", { name: "AI 设置" });
 
     fireEvent.click(screen.getByRole("button", { name: "添加附件" }));
-    const picker = await screen.findByRole("dialog", { name: "添加文件或文件夹" });
+    const picker = await screen.findByRole("dialog", { name: "添加文件或图片" });
     expect(picker).toBeTruthy();
 
     const entry = await screen.findByRole("option", { name: /note\.md/ });
     fireEvent.click(entry);
-    fireEvent.click(screen.getByRole("button", { name: "添加" }));
+    fireEvent.click(screen.getByRole("button", { name: "选择文件" }));
 
     await waitFor(() =>
       expect(screen.queryByRole("dialog", { name: "添加文件或文件夹" })).toBeNull(),

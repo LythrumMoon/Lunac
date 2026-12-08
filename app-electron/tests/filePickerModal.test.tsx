@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   FilePickerModal,
+  folderNameOf,
+  isPermissionDenied,
+  normalizeDisplayPath,
   type FilePickerListing,
 } from "../src/renderer/windows/chat/FilePickerModal";
 
@@ -16,8 +19,10 @@ const LISTINGS: Record<string, FilePickerListing> = {
     entries: [
       { name: "src", path: "D:/ws/src", isDir: true },
       { name: "a.ts", path: "D:/ws/a.ts", isDir: false, size: 2048 },
+      { name: "photo.png", path: "D:/ws/photo.png", isDir: false, size: 4096 },
     ],
     quick: [{ label: "工作区", path: "D:/ws" }],
+    drives: [{ label: "D:\\", path: "D:/" }],
   },
   "D:/ws/src": {
     path: "D:/ws/src",
@@ -25,7 +30,26 @@ const LISTINGS: Record<string, FilePickerListing> = {
     entries: [{ name: "main.ts", path: "D:/ws/src/main.ts", isDir: false, size: 10 }],
     quick: [],
   },
+  "D:/ws/lib": {
+    path: "D:/ws/lib",
+    parent: "D:/ws",
+    entries: [{ name: "util.ts", path: "D:/ws/lib/util.ts", isDir: false, size: 20 }],
+    quick: [],
+  },
 };
+
+const fetchMock = vi.fn(
+  async (_route: string, _init?: RequestInit) =>
+    ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true }),
+    }) as unknown as Response,
+);
+
+function calledRoutes(): string[] {
+  return fetchMock.mock.calls.map((call) => String(call[0]));
+}
 
 function renderPicker(overrides: Partial<Parameters<typeof FilePickerModal>[0]> = {}) {
   const loadEntries = vi.fn(async (path: string) => LISTINGS[path] ?? { path, entries: [] });
@@ -45,31 +69,511 @@ function renderPicker(overrides: Partial<Parameters<typeof FilePickerModal>[0]> 
   return { loadEntries, onAttach, onClose };
 }
 
-describe("FilePickerModal", () => {
-  it("lists entries from the daemon and attaches a multi-selection", async () => {
-    const { onAttach } = renderPicker();
-    await screen.findByText("a.ts");
-    expect(screen.getByText("src")).toBeTruthy();
+function row(name: RegExp) {
+  return screen.getByRole("option", { name });
+}
 
-    fireEvent.click(screen.getByRole("option", { name: /a\.ts/ }));
-    fireEvent.click(screen.getByRole("option", { name: /src/ }));
+function menuItem(label: string) {
+  return within(screen.getByRole("menu", { name: "文件操作" })).getByRole("menuitem", {
+    name: label,
+  });
+}
+
+beforeEach(() => {
+  fetchMock.mockClear();
+  vi.stubGlobal("fetch", fetchMock);
+  vi.stubGlobal("navigator", {
+    ...globalThis.navigator,
+    clipboard: { writeText: vi.fn(async () => undefined) },
+  });
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("FilePickerModal — path helpers", () => {
+  it("strips Windows extended-length prefixes defensively", () => {
+    expect(normalizeDisplayPath("\\\\?\\C:\\Windows\\System32")).toBe("C:\\Windows\\System32");
+    expect(normalizeDisplayPath("\\\\?\\UNC\\server\\share\\dir")).toBe(
+      "\\\\server\\share\\dir",
+    );
+    expect(normalizeDisplayPath("D:/ws")).toBe("D:/ws");
+    expect(normalizeDisplayPath("")).toBe("");
+    expect(folderNameOf("\\\\?\\C:\\Windows")).toBe("Windows");
+    expect(folderNameOf("C:/")).toBe("C:\\");
+  });
+
+  it("detects the Windows SYSTEM ACL failure shapes", () => {
+    expect(isPermissionDenied({ status: 403 })).toBe(true);
+    expect(isPermissionDenied({ code: "PERMISSION_DENIED" })).toBe(true);
+    expect(isPermissionDenied(new Error("os error 5: 拒绝访问。"))).toBe(true);
+    expect(isPermissionDenied(new Error("该目录受 Windows 系统权限保护"))).toBe(true);
+    expect(isPermissionDenied(new Error("not found"))).toBe(false);
+  });
+});
+
+describe("FilePickerModal — requirement 1: chrome and dimensions", () => {
+  it("keeps the folder tab bar, one toolbar row, filter bar, stats and preview", async () => {
+    renderPicker();
+    await screen.findByText("a.ts");
+
+    // No top-left title any more.
+    expect(screen.queryByText("添加文件或图片")).toBeNull();
+    expect(screen.queryByText("选择项目目录")).toBeNull();
+
+    expect(screen.getByRole("button", { name: "后退" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "前进" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "刷新" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "关闭文件选择" })).toBeTruthy();
+    expect(screen.getByLabelText("路径")).toBeTruthy();
+    expect(screen.getByPlaceholderText("搜索当前目录...")).toBeTruthy();
+    expect(screen.getByText("1 个文件夹 · 2 个文件")).toBeTruthy();
+    expect(screen.getByText("文件类型")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "文件类型" })).toBeTruthy();
+    expect(screen.getByText("选择文件或文件夹以预览")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "选择文件" })).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: "取消" }).length).toBeGreaterThan(0);
+
+    // Shared dialog class carries the 1400x750 geometry from filePicker.css.
+    expect(document.querySelector(".lunac-file-picker")).toBeTruthy();
+    // Same-row path bar + narrow search bar + icon-only go button.
+    const toolbar = document.querySelector(".lunac-file-picker__toolbar") as HTMLElement;
+    expect(toolbar).toBeTruthy();
+    expect(toolbar.querySelector(".lunac-file-picker__address")).toBeTruthy();
+    expect(toolbar.querySelector(".lunac-file-picker__searchbar")).toBeTruthy();
+    const go = screen.getByRole("button", { name: "前往" });
+    expect(go.textContent).toBe("");
+    expect(go.querySelector("svg")).toBeTruthy();
+    // No emoji anywhere in the rendered chrome.
+    expect(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u.test(document.body.textContent ?? "")).toBe(
+      false,
+    );
+    expect(document.querySelector("select")).toBeNull();
+  });
+
+  it("imports the dedicated stylesheet", async () => {
+    const source = await import("node:fs/promises").then((fs) =>
+      fs.readFile(
+        "src/renderer/styles/filePicker.css",
+        "utf8",
+      ),
+    );
+    expect(source).toContain("width: 1400px");
+    expect(source).toContain("height: 750px");
+    expect(source).toContain("max-width: calc(100vw - 32px)");
+    expect(source).toContain("max-height: calc(100vh - 32px)");
+    expect(source).not.toContain("scrollbar-width");
+    expect(source).not.toContain("scrollbar-color");
+  });
+});
+
+describe("FilePickerModal — requirement 2: folder tab bar", () => {
+  it("starts with one tab labelled with the current folder and updates it on navigation", async () => {
+    renderPicker();
+    await screen.findByText("src");
+
+    const tabs = screen.getAllByRole("tab");
+    expect(tabs).toHaveLength(1);
+    expect(tabs[0].textContent).toContain("ws");
+    expect(screen.queryByRole("button", { name: /关闭标签/ })).toBeNull();
+
+    fireEvent.doubleClick(row(/src/));
+    await screen.findByText("main.ts");
+    const after = screen.getAllByRole("tab");
+    expect(after).toHaveLength(1);
+    expect(after[0].textContent).toContain("src");
+    expect(after[0].getAttribute("aria-label")).toBe("D:/ws/src");
+  });
+
+  it("opens a folder in a new tab on middle click and closes it again", async () => {
+    const { loadEntries } = renderPicker();
+    await screen.findByText("src");
+
+    // middlex does not exist in jsdom: dispatch mousedown/auxclick with button 1.
+    fireEvent.mouseDown(row(/src/), { button: 1 });
+    await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(2));
+    await screen.findByText("main.ts");
+    expect(loadEntries).toHaveBeenCalledWith("D:/ws/src");
+
+    const tabs = screen.getAllByRole("tab");
+    expect(tabs[1].getAttribute("aria-label")).toBe("D:/ws/src");
+
+    // Each tab keeps its own path: switching back shows the original listing.
+    fireEvent.click(tabs[0]);
+    await screen.findByText("a.ts");
+    expect(screen.getByLabelText("路径")).toHaveProperty("value", "D:/ws");
+
+    const closeButton = screen.getByRole("button", { name: "关闭标签 ws" });
+    fireEvent.click(closeButton);
+    await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(1));
+  });
+
+  it("also honours onAuxClick with the middle button", async () => {
+    renderPicker();
+    await screen.findByText("src");
+    fireEvent(
+      row(/src/),
+      new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 }),
+    );
+    await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(2));
+  });
+
+  it("keeps independent history per tab", async () => {
+    renderPicker();
+    await screen.findByText("src");
+    fireEvent.doubleClick(row(/src/));
+    await screen.findByText("main.ts");
+    // Second tab via middle click on the parent row.
+    const parentRow = screen.getByRole("button", { name: "上一级" });
+    fireEvent.mouseDown(parentRow, { button: 1 });
+    await screen.findByText("a.ts");
+    expect(screen.getAllByRole("tab")).toHaveLength(2);
+    // The new tab has no history of its own.
+    expect(screen.getByRole("button", { name: "后退" })).toHaveProperty("disabled", true);
+  });
+});
+
+describe("FilePickerModal — requirement 3: path bar, search and go button", () => {
+  it("navigates through the editable address bar with the icon-only go button", async () => {
+    const { loadEntries } = renderPicker();
+    await screen.findByText("a.ts");
+    const address = screen.getByLabelText("路径") as HTMLInputElement;
+    fireEvent.change(address, { target: { value: "D:/ws/src" } });
+    fireEvent.click(screen.getByRole("button", { name: "前往" }));
+    await screen.findByText("main.ts");
+    expect(loadEntries).toHaveBeenCalledWith("D:/ws/src");
+  });
+
+  it("normalises an extended-length path typed into the address bar", async () => {
+    const { loadEntries } = renderPicker();
+    await screen.findByText("a.ts");
+    const address = screen.getByLabelText("路径") as HTMLInputElement;
+    fireEvent.change(address, { target: { value: "\\\\?\\D:/ws/src" } });
+    expect(address.value).toBe("D:/ws/src");
+    fireEvent.click(screen.getByRole("button", { name: "前往" }));
+    await screen.findByText("main.ts");
+    expect(loadEntries).toHaveBeenCalledWith("D:/ws/src");
+  });
+
+  it("filters the current directory live and by file type", async () => {
+    renderPicker();
+    await screen.findByText("a.ts");
+
+    const search = screen.getByPlaceholderText("搜索当前目录...");
+    fireEvent.change(search, { target: { value: "photo" } });
+    await waitFor(() => expect(screen.queryByText("a.ts")).toBeNull());
+    expect(screen.getByText("photo.png")).toBeTruthy();
+
+    fireEvent.change(search, { target: { value: "" } });
+    await screen.findByText("a.ts");
+
+    fireEvent.click(screen.getByRole("button", { name: "文件类型" }));
+    const menu = screen.getByRole("listbox", { name: "文件类型选项" });
+    fireEvent.click(within(menu).getByRole("option", { name: /图片/ }));
+    await waitFor(() => expect(screen.queryByText("a.ts")).toBeNull());
+    expect(screen.getByText("photo.png")).toBeTruthy();
+    expect(screen.getByText("src")).toBeTruthy();
+  });
+});
+
+describe("FilePickerModal — requirement 4: Explorer selection without checkboxes", () => {
+  it("renders no checkboxes at all", async () => {
+    renderPicker();
+    await screen.findByText("a.ts");
+    expect(document.querySelectorAll('input[type="checkbox"]')).toHaveLength(0);
+    expect(document.querySelector(".lunac-file-picker__check")).toBeNull();
+  });
+
+  it("plain click single-selects and clears the previous selection", async () => {
+    renderPicker();
+    await screen.findByText("a.ts");
+
+    fireEvent.click(row(/a\.ts/));
+    expect(screen.getByText("已选择 1 项")).toBeTruthy();
+    expect(row(/a\.ts/).getAttribute("aria-selected")).toBe("true");
+
+    fireEvent.click(row(/photo\.png/));
+    expect(screen.getByText("已选择 1 项")).toBeTruthy();
+    expect(row(/a\.ts/).getAttribute("aria-selected")).toBe("false");
+    expect(row(/photo\.png/).getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("Ctrl+Click toggles an item in and out", async () => {
+    renderPicker();
+    await screen.findByText("a.ts");
+
+    fireEvent.click(row(/a\.ts/));
+    fireEvent.click(row(/src/), { ctrlKey: true });
     expect(screen.getByText("已选择 2 项")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "添加" }));
+    fireEvent.click(row(/src/), { ctrlKey: true });
+    expect(screen.getByText("已选择 1 项")).toBeTruthy();
+    expect(row(/src/).getAttribute("aria-selected")).toBe("false");
+  });
+
+  it("Shift+Click selects the inclusive range from the anchor", async () => {
+    renderPicker();
+    await screen.findByText("a.ts");
+
+    fireEvent.click(row(/src/));
+    fireEvent.click(row(/photo\.png/), { shiftKey: true });
+    // Folders sort first: src, a.ts, photo.png -> all three.
+    expect(screen.getByText("已选择 3 项")).toBeTruthy();
+  });
+
+  it("Ctrl+A selects every visible item", async () => {
+    renderPicker();
+    await screen.findByText("a.ts");
+    fireEvent.keyDown(document.querySelector(".lunac-file-picker__list") as HTMLElement, {
+      key: "a",
+      ctrlKey: true,
+    });
+    expect(screen.getByText("已选择 3 项")).toBeTruthy();
+  });
+
+  it("double-click enters a folder and confirms a file", async () => {
+    const { onAttach, onClose } = renderPicker();
+    await screen.findByText("src");
+    fireEvent.doubleClick(row(/src/));
+    await screen.findByText("main.ts");
+
+    fireEvent.doubleClick(row(/main\.ts/));
     expect(onAttach).toHaveBeenCalledWith([
-      expect.objectContaining({ path: "D:/ws/a.ts" }),
+      expect.objectContaining({ path: "D:/ws/src/main.ts" }),
+    ]);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("attaches a multi-selection through the primary button", async () => {
+    const { onAttach } = renderPicker();
+    await screen.findByText("a.ts");
+
+    fireEvent.click(row(/a\.ts/));
+    fireEvent.click(row(/src/), { ctrlKey: true });
+    expect(screen.getByText("已选择 2 项")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "选择文件" }));
+    expect(onAttach).toHaveBeenCalledWith([
+      expect.objectContaining({ path: "D:/ws/a.ts", isDir: false }),
       expect.objectContaining({ path: "D:/ws/src", isDir: true }),
     ]);
   });
+});
 
-  it("navigates into a folder and back through the parent crumb", async () => {
+describe("FilePickerModal — requirement 5: footer status", () => {
+  it("shows only 已选择 N 项 without any path suffix", async () => {
+    renderPicker();
+    await screen.findByText("a.ts");
+    expect(screen.getByText("已选择 0 项")).toBeTruthy();
+
+    fireEvent.click(row(/a\.ts/));
+    const status = document.querySelector(".lunac-file-picker__selection") as HTMLElement;
+    expect(status.textContent).toBe("已选择 1 项");
+    expect(status.textContent).not.toContain("/");
+    expect(status.textContent).not.toContain("C:");
+    expect(status.textContent).not.toContain("?");
+    expect(document.querySelector(".lunac-file-picker__crumbhint")).toBeNull();
+  });
+});
+
+describe("FilePickerModal — requirement 6: right-click context menu", () => {
+  it("exposes the full Windows context menu", async () => {
+    renderPicker();
+    await screen.findByText("a.ts");
+    fireEvent.contextMenu(row(/a\.ts/));
+
+    const menu = screen.getByRole("menu", { name: "文件操作" });
+    for (const label of [
+      "打开",
+      "在资源管理器中打开",
+      "复制路径",
+      "复制",
+      "剪切",
+      "粘贴",
+      "删除",
+    ]) {
+      expect(within(menu).getByRole("menuitem", { name: label })).toBeTruthy();
+    }
+  });
+
+  it("opens a folder by navigating into it", async () => {
     const { loadEntries } = renderPicker();
     await screen.findByText("src");
-    fireEvent.doubleClick(screen.getByRole("option", { name: /src/ }));
+    fireEvent.contextMenu(row(/src/));
+    fireEvent.click(menuItem("打开"));
+    await screen.findByText("main.ts");
+    expect(loadEntries).toHaveBeenCalledWith("D:/ws/src");
+  });
+
+  it("opens a file through POST /api/core/fs/open", async () => {
+    renderPicker();
+    await screen.findByText("a.ts");
+    fireEvent.contextMenu(row(/a\.ts/));
+    fireEvent.click(menuItem("打开"));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    const [route, init] = fetchMock.mock.calls[0];
+    expect(route).toBe("/api/core/fs/open");
+    expect(JSON.parse(String(init?.body))).toEqual({ path: "D:/ws/a.ts" });
+  });
+
+  it("reveals through POST /api/core/fs/reveal", async () => {
+    renderPicker();
+    await screen.findByText("a.ts");
+    fireEvent.contextMenu(row(/a\.ts/));
+    fireEvent.click(menuItem("在资源管理器中打开"));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/core/fs/reveal");
+  });
+
+  it("copies the raw path to the clipboard", async () => {
+    renderPicker();
+    await screen.findByText("a.ts");
+    fireEvent.contextMenu(row(/a\.ts/));
+    fireEvent.click(menuItem("复制路径"));
+    await waitFor(() =>
+      expect(navigator.clipboard.writeText).toHaveBeenCalledWith("D:/ws/a.ts"),
+    );
+  });
+
+  it("copies, cuts and pastes into the current directory", async () => {
+    renderPicker();
+    await screen.findByText("a.ts");
+
+    fireEvent.contextMenu(row(/a\.ts/));
+    fireEvent.click(menuItem("复制"));
+    expect(screen.getByText("已复制 1 项")).toBeTruthy();
+
+    fireEvent.contextMenu(document.querySelector(".lunac-file-picker__list") as HTMLElement);
+    fireEvent.click(menuItem("粘贴"));
+    await waitFor(() =>
+      expect(calledRoutes()).toContain("/api/core/fs/copy"),
+    );
+
+    fetchMock.mockClear();
+    fireEvent.contextMenu(row(/photo\.png/));
+    fireEvent.click(menuItem("剪切"));
+    expect(screen.getByText("已剪切 1 项")).toBeTruthy();
+    fireEvent.contextMenu(document.querySelector(".lunac-file-picker__list") as HTMLElement);
+    fireEvent.click(menuItem("粘贴"));
+    await waitFor(() =>
+      expect(calledRoutes()).toContain("/api/core/fs/move"),
+    );
+  });
+
+  it("deletes through POST /api/core/fs/delete and refreshes", async () => {
+    const { loadEntries } = renderPicker();
+    await screen.findByText("a.ts");
+    const callsBefore = loadEntries.mock.calls.length;
+
+    fireEvent.contextMenu(row(/a\.ts/));
+    fireEvent.click(menuItem("删除"));
+    await waitFor(() =>
+      expect(calledRoutes()).toContain("/api/core/fs/delete"),
+    );
+    await waitFor(() => expect(loadEntries.mock.calls.length).toBeGreaterThan(callsBefore));
+    expect(screen.getByText("已删除")).toBeTruthy();
+  });
+});
+
+describe("FilePickerModal — requirement 7: SYSTEM ACL fallback", () => {
+  const forbidden = () =>
+    vi.fn(async () => {
+      throw Object.assign(new Error("os error 5: 拒绝访问。"), {
+        status: 403,
+        code: "PERMISSION_DENIED",
+      });
+    });
+
+  it("shows the inline permission message with the native picker button", async () => {
+    renderPicker({ loadEntries: forbidden() });
+    await screen.findByText("该文件夹受 Windows 系统权限保护");
+    expect(screen.getByText(/受 Windows 系统权限保护/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "使用系统资源选择器" })).toBeTruthy();
+    // The generic error note is replaced by the dedicated state.
+    expect(screen.queryByText(/^无法读取目录/)).toBeNull();
+  });
+
+  it("treats a plain PERMISSION_DENIED code as a permission failure", async () => {
+    renderPicker({
+      loadEntries: vi.fn(async () => {
+        throw { code: "PERMISSION_DENIED", message: "denied" };
+      }),
+    });
+    expect(await screen.findByRole("button", { name: "使用系统资源选择器" })).toBeTruthy();
+  });
+
+  it("closes the modal and forwards the native picks to onConfirm", async () => {
+    const onExtra = vi.fn();
+    const loadEntries = forbidden();
+    const onClose = vi.fn();
+    const onAttach = vi.fn();
+    render(
+      <FilePickerModal
+        open
+        initialPath="D:/ws"
+        loadEntries={loadEntries}
+        onClose={onClose}
+        onAttach={onAttach}
+      />,
+    );
+    await screen.findByRole("button", { name: "使用系统资源选择器" });
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, paths: ["\\\\?\\D:\\locked\\note.txt"] }),
+    } as unknown as Response);
+
+    fireEvent.click(screen.getByRole("button", { name: "使用系统资源选择器" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    const [route, init] = fetchMock.mock.calls[0];
+    expect(route).toBe("/api/core/fs/pick-native");
+    expect(JSON.parse(String(init?.body))).toEqual({
+      mode: "file",
+      multiple: true,
+      startPath: "D:/ws",
+    });
+
+    await waitFor(() => expect(onAttach).toHaveBeenCalled());
+    expect(onAttach).toHaveBeenCalledWith([
+      expect.objectContaining({ path: "D:\\locked\\note.txt", name: "note.txt" }),
+    ]);
+    expect(onExtra).not.toHaveBeenCalled();
+  });
+});
+
+describe("FilePickerModal — auxiliary behaviour", () => {
+  it("previews the selected entry in the right pane", async () => {
+    renderPicker();
+    await screen.findByText("src");
+
+    fireEvent.click(row(/src/));
+    await waitFor(() => expect(screen.getByText("D:/ws/src")).toBeTruthy());
+
+    fireEvent.click(row(/photo\.png/));
+    await waitFor(() => expect(screen.getByText("4.0 KB")).toBeTruthy());
+    expect(screen.getByText("D:/ws/photo.png")).toBeTruthy();
+  });
+
+  it("navigates into a folder and back through the parent row", async () => {
+    const { loadEntries } = renderPicker();
+    await screen.findByText("src");
+    fireEvent.doubleClick(row(/src/));
     await screen.findByText("main.ts");
     expect(loadEntries).toHaveBeenCalledWith("D:/ws/src");
 
     fireEvent.click(screen.getByRole("button", { name: "上一级" }));
+    await screen.findByText("a.ts");
+    expect(loadEntries).toHaveBeenCalledWith("D:/ws");
+  });
+
+  it("goes back to the previous directory with the back button", async () => {
+    const { loadEntries } = renderPicker();
+    await screen.findByText("src");
+    fireEvent.doubleClick(row(/src/));
+    await screen.findByText("main.ts");
+    fireEvent.click(screen.getByRole("button", { name: "后退" }));
     await screen.findByText("a.ts");
     expect(loadEntries).toHaveBeenCalledWith("D:/ws");
   });
@@ -104,5 +608,7 @@ describe("FilePickerModal", () => {
     });
     await screen.findByText(/无法读取目录/);
     expect(screen.getByText(/access denied/)).toBeTruthy();
+    // A non-permission failure must not offer the native fallback.
+    expect(screen.queryByRole("button", { name: "使用系统资源选择器" })).toBeNull();
   });
 });

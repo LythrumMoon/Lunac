@@ -132,6 +132,34 @@ describe("WindowPool", () => {
     expect(window.visible).toBe(true);
   });
 
+  it("opens the pet-console window as a standard non-transparent frameless window", () => {
+    const windows: FakeWindow[] = [];
+    const pool = new WindowPool({
+      isQuitting: () => false,
+      createWindow: (kind) => {
+        expect(kind).toBe("pet-console");
+        const window = new FakeWindow();
+        windows.push(window);
+        return window;
+      },
+    });
+    pool.open("pet-console");
+    expect(windows).toHaveLength(1);
+    expect(windows[0].visible).toBe(true);
+    expect(pool.has("pet-console")).toBe(true);
+
+    const console_ = windowOptions("pet-console", "preload.js");
+    expect(console_.width).toBe(960);
+    expect(console_.height).toBe(680);
+    expect(console_.transparent).toBe(false);
+    expect(console_.frame).toBe(false);
+    expect(console_.roundedCorners).toBe(true);
+    expect(console_.backgroundColor).toBe("#1A1B1E");
+    expect(console_.webPreferences?.additionalArguments).toContain(
+      "--lunac-window-kind=pet-console",
+    );
+  });
+
   it("uses transparent frameless chrome only for launcher and pet", () => {
     const launcher = windowOptions("launcher", "preload.js");
     const pet = windowOptions("pet", "preload.js");

@@ -39,6 +39,7 @@ export function routeWindow(kind: string): RoutedWindow | null {
     case "settings":
       return kind;
     case "pet":
+    case "pet-console":
       return "pet-console";
     case "preview":
     case "music":
@@ -46,6 +47,9 @@ export function routeWindow(kind: string): RoutedWindow | null {
       return kind;
     default:
       break;
+  }
+  if (PLUGIN_ROUTES[kind]) {
+    return PLUGIN_ROUTES[kind];
   }
   if (kind.startsWith("plugin:")) {
     const id = kind.slice("plugin:".length).trim();

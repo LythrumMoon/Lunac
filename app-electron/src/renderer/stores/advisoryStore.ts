@@ -20,6 +20,8 @@ export interface AdvisoryItem {
   technicalDetails?: string;
   actionLabel?: string;
   onAction?: () => void;
+  /** Stable dedup key; defaults to `categoryKey`. Dismissed keys never return. */
+  dedupKey?: string;
   count: number;
   createdAt: number;
   turnIndex?: number;
@@ -42,6 +44,9 @@ export interface AdvisoryStoreOptions {
 
 export const ADVISORY_NOTIFICATIONS_KEY = "advisory_notifications_enabled";
 export const ADVISORY_MUTED_KEY = "advisory_muted_categories";
+export const ADVISORY_DISMISSED_KEY = "advisory_dismissed_keys";
+/** Bounded so a long-lived window never grows the persisted key set forever. */
+export const ADVISORY_DISMISSED_LIMIT = 64;
 export const ADVISORY_HOVER_BRIDGE_MS = 150;
 export const ADVISORY_TOAST_MS = 3000;
 
@@ -78,6 +83,16 @@ export function advisoryColorToken(severity: AdvisorySeverity): string {
   }
 }
 
+/**
+ * Stable dedup key for one advisory. Dismissing a key permanently silences that
+ * exact notification, so the same popup can never reappear on the next turn.
+ */
+export function advisoryDedupKey(
+  item: Pick<AdvisoryItem, "id" | "categoryKey"> & { dedupKey?: string },
+): string {
+  return (item.dedupKey ?? "").trim() || item.categoryKey || item.id;
+}
+
 export function mergeAdvisory(existing: AdvisoryItem, newer: AdvisoryItem): AdvisoryItem {
   return {
     id: existing.id,
@@ -89,6 +104,7 @@ export function mergeAdvisory(existing: AdvisoryItem, newer: AdvisoryItem): Advi
     technicalDetails: newer.technicalDetails ?? existing.technicalDetails,
     actionLabel: newer.actionLabel ?? existing.actionLabel,
     onAction: newer.onAction ?? existing.onAction,
+    dedupKey: newer.dedupKey ?? existing.dedupKey,
     count: existing.count + 1,
     createdAt: existing.createdAt,
     turnIndex: newer.turnIndex ?? existing.turnIndex,
@@ -104,6 +120,8 @@ export class AdvisoryStore {
   private items: AdvisoryItem[] = [];
   private notificationsEnabled = true;
   private readonly muted = new Set<string>();
+  /** Dedup keys the user already dismissed, oldest first. */
+  private readonly dismissed: string[] = [];
   private toast: AdvisoryItem | null = null;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private toastLeftMs: number;
@@ -135,6 +153,15 @@ export class AdvisoryStore {
     return this.muted;
   }
 
+  /** Every dismissed dedup key; a key in here never pops up again. */
+  get dismissedKeys(): readonly string[] {
+    return this.dismissed;
+  }
+
+  isDismissed(key: string): boolean {
+    return Boolean(key) && this.dismissed.includes(key);
+  }
+
   get highestSeverity(): AdvisorySeverity | null {
     let highest: AdvisorySeverity | null = null;
     for (const item of this.items) {
@@ -155,6 +182,13 @@ export class AdvisoryStore {
       count: item.count ?? 1,
       createdAt: item.createdAt ?? this.now(),
     };
+    const dedupKey = advisoryDedupKey(incoming);
+    // A dismissed notification stays silent: the same key never comes back.
+    if (this.isDismissed(dedupKey)) {
+      return;
+    }
+    // Muted categories still land in the history list (the pill badge and the
+    // 全部提醒 table stay truthful); only the 3s toast is suppressed.
     const index = this.items.findIndex((existing) => existing.categoryKey === incoming.categoryKey);
     if (index >= 0) {
       this.items[index] = mergeAdvisory(this.items[index], incoming);
@@ -174,6 +208,9 @@ export class AdvisoryStore {
     }
     this.muted.add(categoryKey);
     this.persist(ADVISORY_MUTED_KEY, [...this.muted]);
+    for (const item of this.items.filter((entry) => entry.categoryKey === categoryKey)) {
+      this.rememberDismissed(advisoryDedupKey(item));
+    }
     if (this.toast?.categoryKey === categoryKey) {
       this.clearToast();
     }
@@ -206,16 +243,43 @@ export class AdvisoryStore {
       return;
     }
     this.items = this.items.filter((item) => item.id !== id);
+    for (const item of removed) {
+      this.rememberDismissed(advisoryDedupKey(item));
+    }
     if (this.toast && removed.some((item) => item.id === this.toast!.id)) {
       this.clearToast();
     }
     this.commit();
   }
 
+  /**
+   * Removes the item matching `key` (dedup key, category key or id) so the
+   * header pill badge drops in lockstep with the dismissed banner.
+   */
+  dismissKey(key: string): void {
+    const target = key.trim();
+    if (!target) {
+      return;
+    }
+    const match = this.items.find(
+      (item) =>
+        item.id === target ||
+        item.categoryKey === target ||
+        advisoryDedupKey(item) === target,
+    );
+    if (!match) {
+      this.rememberDismissed(target);
+      this.commit();
+      return;
+    }
+    this.dismiss(match.id);
+  }
+
   dismissToast(): void {
     if (!this.toast) {
       return;
     }
+    this.rememberDismissed(advisoryDedupKey(this.toast));
     this.clearToast();
     this.commit();
   }
@@ -273,6 +337,17 @@ export class AdvisoryStore {
     });
   }
 
+  private rememberDismissed(key: string): void {
+    if (!key || this.dismissed.includes(key)) {
+      return;
+    }
+    this.dismissed.push(key);
+    while (this.dismissed.length > ADVISORY_DISMISSED_LIMIT) {
+      this.dismissed.shift();
+    }
+    this.persist(ADVISORY_DISMISSED_KEY, [...this.dismissed]);
+  }
+
   private startToast(item: AdvisoryItem): void {
     if (this.toastTimer) {
       clearTimeout(this.toastTimer);
@@ -296,6 +371,24 @@ export class AdvisoryStore {
     const rawEnabled = this.read(ADVISORY_NOTIFICATIONS_KEY);
     if (rawEnabled !== null) {
       this.notificationsEnabled = rawEnabled !== "false";
+    }
+    const rawDismissed = this.read(ADVISORY_DISMISSED_KEY);
+    if (rawDismissed) {
+      try {
+        const decoded: unknown = JSON.parse(rawDismissed);
+        if (Array.isArray(decoded)) {
+          for (const entry of decoded) {
+            if (typeof entry === "string" && entry && !this.dismissed.includes(entry)) {
+              this.dismissed.push(entry);
+            }
+          }
+          while (this.dismissed.length > ADVISORY_DISMISSED_LIMIT) {
+            this.dismissed.shift();
+          }
+        }
+      } catch {
+        // Corrupt persistence must never block the panel.
+      }
     }
     const rawMuted = this.read(ADVISORY_MUTED_KEY);
     if (rawMuted) {

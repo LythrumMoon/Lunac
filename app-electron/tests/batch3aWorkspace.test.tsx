@@ -140,7 +140,7 @@ describe("Batch 3A window controls", () => {
 });
 
 describe("Batch 3A right-edge pull tabs and add project", () => {
-  it("moves 搜索 / 侧对话 / 预览 into one vertical rail", () => {
+  it("keeps one 预览 pull tab on the rail and opens search from it", () => {
     const onOpenSideChat = vi.fn();
     const onSearchSelect = vi.fn();
     const onAddProject = vi.fn();
@@ -162,19 +162,25 @@ describe("Batch 3A right-edge pull tabs and add project", () => {
     const rail = container.querySelector(".lunac-chat-window__pull-tabs");
     expect(rail).not.toBeNull();
     const railScope = within(rail as HTMLElement);
-    expect(railScope.getByRole("button", { name: "搜索" })).toBeTruthy();
-    expect(railScope.getByRole("button", { name: "侧对话" })).toBeTruthy();
+    // Wave C2: only the enlarged preview tab remains on the rail.
+    expect(railScope.queryByRole("button", { name: "搜索" })).toBeNull();
+    expect(railScope.queryByRole("button", { name: "侧对话" })).toBeNull();
     expect(railScope.getByRole("button", { name: "预览" })).toBeTruthy();
+    expect(railScope.getAllByRole("button")).toHaveLength(1);
     expect(container.querySelector(".lunac-input-card__toolbar")?.textContent).not.toContain("搜索");
 
-    fireEvent.click(railScope.getByRole("button", { name: "搜索" }));
+    fireEvent.contextMenu(railScope.getByRole("button", { name: "预览" }));
     expect(screen.getByRole("dialog", { name: "全局搜索" })).toBeTruthy();
 
-    fireEvent.click(railScope.getByRole("button", { name: "侧对话" }));
-    expect(onOpenSideChat).toHaveBeenCalledTimes(1);
-
-    fireEvent.click(screen.getByRole("button", { name: "添加项目" }));
+    // Pass 1: the icon-only project button sits in the session rail header.
+    const railHeader = container.querySelector(".lunac-session-rail__header");
+    expect(railHeader).not.toBeNull();
+    const addProject = within(railHeader as HTMLElement).getByRole("button", {
+      name: "添加项目",
+    });
+    fireEvent.click(addProject);
     expect(onAddProject).toHaveBeenCalledTimes(1);
+    expect(onOpenSideChat).not.toHaveBeenCalled();
   });
 });
 
@@ -236,25 +242,13 @@ describe("Batch 3A unified bottom actions", () => {
     expect(onSettings).toHaveBeenCalledTimes(1);
   });
 
-  it("puts the same 新建对话 / AI 设置 footer in the preview tree", () => {
-    const onNew = vi.fn();
-    const onSettings = vi.fn();
-    render(
-      <PreviewPanel
-        projects={projects}
-        storageKey={null}
-        defaultSidebarVisible
-        onNewSession={onNew}
-        onOpenSettings={onSettings}
-      />,
-    );
+  it("keeps 新建对话 / AI 设置 out of the preview tree footer", () => {
+    render(<PreviewPanel projects={projects} storageKey={null} defaultSidebarVisible />);
     const tree = document.querySelector(".lunac-workspace-tree") as HTMLElement;
-    const footer = tree.querySelector(".lunac-workspace-tree__footer") as HTMLElement;
-    expect(footer).not.toBeNull();
-    fireEvent.click(within(footer).getByRole("button", { name: "新建对话" }));
-    fireEvent.click(within(footer).getByRole("button", { name: "AI 设置" }));
-    expect(onNew).toHaveBeenCalledTimes(1);
-    expect(onSettings).toHaveBeenCalledTimes(1);
+    // Session actions belong only to the main conversation rail.
+    expect(tree.querySelector(".lunac-workspace-tree__footer")).toBeNull();
+    expect(within(tree).queryByRole("button", { name: "新建对话" })).toBeNull();
+    expect(within(tree).queryByRole("button", { name: "AI 设置" })).toBeNull();
   });
 });
 
@@ -298,7 +292,7 @@ describe("Batch 3A preview tree resize and flat project view", () => {
       />,
     );
     const tree = document.querySelector(".lunac-workspace-tree") as HTMLElement;
-    fireEvent.click(within(tree).getByRole("tab", { name: "项目文件" }));
+    fireEvent.click(within(tree).getByRole("tab", { name: "全部文件" }));
     await act(async () => {
       await Promise.resolve();
       await Promise.resolve();
@@ -379,7 +373,7 @@ describe("Batch 3A multi-terminal and Computer Use panel", () => {
         }}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "会话" }));
+    fireEvent.click(screen.getByRole("button", { name: "计算机使用" }));
     await act(async () => {
       await Promise.resolve();
       await Promise.resolve();

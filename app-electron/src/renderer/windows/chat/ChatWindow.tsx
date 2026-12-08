@@ -10,41 +10,66 @@
  * its exact scrollTop survives.
  */
 
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 
 import {
   UniversalSearch,
   type UniversalSearchItem,
 } from "../../components/UniversalSearch";
-import type { AdvisorySeverity, AdvisoryStore } from "../../stores/advisoryStore";
+import type {
+  AdvisorySeverity,
+  AdvisorySnapshot,
+  AdvisoryStore,
+} from "../../stores/advisoryStore";
 import {
   AdvisoryQuestionnaireOverlay,
   AdvisoryToast,
+  advisoryQuestionText,
 } from "./AdvisoryOverlay";
-import {
-  activityForSession,
-  sessionActivityLabel,
-  type ChatSessionMeta,
-  type SessionActivity,
-} from "../../stores/chatStore";
+import type { ChatSessionMeta, SessionActivity } from "../../stores/chatStore";
 import { AdvisoryHeaderPill } from "./AdvisoryHeaderPill";
 import { ApprovalDock, type ApprovalRequest } from "./ApprovalDock";
 import {
   ChatInputCard,
   type ChatInputCardProps,
+  type QuoteChip,
 } from "./ChatInputCard";
-import { ChatStream, type ChatTurn } from "./ChatStream";
+import {
+  ChatStream,
+  type ChatSelection,
+  type ChatTurn,
+  type TodoItem,
+} from "./ChatStream";
 import { DockedStatusStrip, type DockedStatusStripProps } from "./DockedStatusStrip";
 import { SessionSidebar, type SessionSidebarProps } from "./SessionSidebar";
 import { WindowHeader } from "../../components/WindowHeader";
 
 export const CHAT_SPLIT_MS = 200;
 
+const EMPTY_ADVISORY_SNAPSHOT: AdvisorySnapshot = {
+  items: [],
+  notificationsEnabled: true,
+  mutedCategories: [],
+  activeToast: null,
+  toastPaused: false,
+};
+
+const noopSubscribe = () => () => undefined;
+const emptyAdvisorySnapshot = () => EMPTY_ADVISORY_SNAPSHOT;
+
 export const DEFAULT_PROMPT_CHIPS = [
   "分析当前工作区",
   "排查报错并修复",
   "总结最近改动",
 ] as const;
+
+/**
+ * One advisory id per pending approval. Closing its banner removes exactly that
+ * item, so the header capsule badge counts pending approvals in real time.
+ */
+export function approvalAdvisoryId(request: ApprovalRequest): string {
+  return `approval:${request.id}`;
+}
 
 export type ChatInputExtras = Omit<
   ChatInputCardProps,
@@ -69,6 +94,12 @@ export interface ChatWindowProps {
   onOpenFile?: (path: string) => void;
   onOpenUrl?: (url: string) => void;
   onOpenDiff?: (path: string, line?: number) => void;
+  /** A non-image attachment bubble opens that file as a preview tab. */
+  onOpenAttachmentFile?: (path: string) => void;
+  /** Batch approval actions wired to the dock. */
+  onAllowAll?: () => void;
+  onDenyAll?: () => void;
+  onAllowAlways?: (requestId: string) => void;
   onCopy?: (turn: ChatTurn) => void;
   onFork?: (turn: ChatTurn) => void;
   onRetryError?: () => void;
@@ -96,10 +127,18 @@ export interface ChatWindowProps {
   dockProps?: DockedStatusStripProps;
   convergedCard?: ReactNode;
   sideChat?: ReactNode;
+  /** Compact task bar above the composer, fed from `TodoWrite` input. */
+  todos?: readonly TodoItem[];
+  onDismissTodos?: () => void;
+  /** Host-owned sidebar visibility, e.g. opened by the `/sessions` command. */
+  sidebarOpen?: boolean;
+  onSidebarOpenChange?: (open: boolean) => void;
 
   advisoryStore?: AdvisoryStore;
   onOpenAdvisoryPanel?: () => void;
   onOpenAdvisorySeverity?: (severity: AdvisorySeverity) => void;
+  /** `提问 AI` inside the advisory overlay pre-fills the main composer. */
+  onAskAi?: (text: string) => void;
 
   previewOpen?: boolean;
   defaultPreviewOpen?: boolean;
@@ -118,12 +157,17 @@ export interface ChatWindowProps {
   onClose?: () => void;
   /** Opens the directory picker that binds the active project workspace. */
   onAddProject?: () => void;
-  /** Right-edge side-chat pull tab. */
+  /** Side chat lives in the Preview workspace now; kept for callers that still pass it. */
   onOpenSideChat?: () => void;
   sideChatOpen?: boolean;
 
   promptChips?: readonly string[];
   onSelectPrompt?: (prompt: string) => void;
+  /**
+   * Hands a passage selected in the stream to the side chat tab in the preview
+   * workspace. Omitted means the capsule shows only `引用`.
+   */
+  onSideChatQuote?: (selection: ChatSelection) => void;
   visible?: boolean;
   /** Embedded full-area AI settings view; keeps the chat mounted underneath. */
   settingsView?: ReactNode;
@@ -143,6 +187,10 @@ export function ChatWindow({
   onOpenFile,
   onOpenUrl,
   onOpenDiff,
+  onOpenAttachmentFile,
+  onAllowAll,
+  onDenyAll,
+  onAllowAlways,
   onCopy,
   onFork,
   onRetryError,
@@ -162,16 +210,23 @@ export function ChatWindow({
   dockProps,
   convergedCard,
   sideChat,
+  todos = [],
+  // Kept on the props interface for callers that still reset the list; the
+  // inline Todo card owns its own collapse state now.
+  onDismissTodos: _onDismissTodos,
+  sidebarOpen,
+  onSidebarOpenChange,
   advisoryStore,
   onOpenAdvisoryPanel,
   onOpenAdvisorySeverity,
+  onAskAi,
   previewOpen,
   defaultPreviewOpen = false,
   onPreviewOpenChange,
   preview,
   previewTitle: _previewTitle = "预览",
-  modifiedFileCount,
-  runningCommand,
+  modifiedFileCount: _modifiedFileCount,
+  runningCommand: _runningCommand,
   title = "AI 助手",
   pinned = false,
   onTogglePin,
@@ -182,26 +237,148 @@ export function ChatWindow({
   sideChatOpen: controlledSideChatOpen,
   promptChips = DEFAULT_PROMPT_CHIPS,
   onSelectPrompt,
+  onSideChatQuote,
   visible = true,
   settingsView,
 }: ChatWindowProps) {
   const [internalOpen, setInternalOpen] = useState(defaultPreviewOpen);
   const [internalSearchOpen, setInternalSearchOpen] = useState(defaultSearchOpen);
-  const [sidebarHidden, setSidebarHidden] = useState(false);
+  const [internalSidebarHidden, setInternalSidebarHidden] = useState(false);
+  const sidebarHidden = sidebarOpen === undefined ? internalSidebarHidden : !sidebarOpen;
   const [advisoryPanelOpen, setAdvisoryPanelOpen] = useState(false);
   const [advisorySeverity, setAdvisorySeverity] = useState<AdvisorySeverity | undefined>();
   const [fallbackPinned, setFallbackPinned] = useState(pinned);
+  const [quotes, setQuotes] = useState<QuoteChip[]>([]);
+  const approvalAdvisoryIds = useRef<string[]>([]);
+  const advisorySnapshot = useSyncExternalStore(
+    advisoryStore?.subscribe ?? noopSubscribe,
+    advisoryStore?.getSnapshot ?? emptyAdvisorySnapshot,
+  );
+  const advisoryItems = advisorySnapshot.items;
+  void advisoryItems;
+  void activities;
+  void activeSessionId;
+  void runningSessionIds;
   const open = previewOpen ?? internalOpen;
   const searchIsOpen = searchOpen ?? internalSearchOpen;
   const sidebarVisible = !sidebarHidden && !open;
+  // While the Preview workspace is open, Ctrl+P covers only that pane.
+  const searchScope = open && preview ? ("container" as const) : ("viewport" as const);
   const empty = turns.length === 0 && value.trim().length === 0;
-  const sideOpen = controlledSideChatOpen ?? inputProps?.sideChatOpen ?? false;
-  const openSideChat = onOpenSideChat ?? inputProps?.onOpenSideChat;
   const pinActive = onTogglePin ? pinned : fallbackPinned;
+  void onOpenSideChat;
+  void controlledSideChatOpen;
+  void inputProps?.sideChatOpen;
 
   useEffect(() => {
     setFallbackPinned(pinned);
   }, [pinned]);
+
+  /**
+   * Command approval reminders ride the same iOS banner. Every resolved or
+   * dismissed approval drops its advisory item so the header pill badge stays
+   * in exact sync with what the user still sees.
+   */
+  useEffect(() => {
+    if (!advisoryStore) {
+      return;
+    }
+    const liveIds: string[] = [];
+    for (const request of approvals) {
+      const id = approvalAdvisoryId(request);
+      liveIds.push(id);
+      if (advisoryStore.getSnapshot().items.some((item) => item.id === id)) {
+        continue;
+      }
+      advisoryStore.push({
+        id,
+        categoryKey: id,
+        dedupKey: id,
+        severity: "warning",
+        title: request.title || "命令审批",
+        detail:
+          (request.kind === "tool" ? request.command : "") ||
+          (request.kind === "tool" ? request.description : "") ||
+          "",
+        suggestion: "在下方审批卡片中允许或拒绝该命令",
+      });
+    }
+    // An approval answered elsewhere (or withdrawn by the agent) clears its
+    // banner without waiting for the user to close it.
+    for (const id of approvalAdvisoryIds.current) {
+      if (!liveIds.includes(id)) {
+        advisoryStore.dismiss(id);
+      }
+    }
+    approvalAdvisoryIds.current = liveIds;
+  }, [advisoryStore, approvals]);
+
+  // Switching conversations drops quotes that point at another session's turns.
+  useEffect(() => {
+    setQuotes([]);
+  }, [sessionId]);
+
+  const addQuote = (selection: ChatSelection) => {
+    setQuotes((current) =>
+      current.some((quote) => quote.id === selection.id)
+        ? current
+        : [
+            ...current,
+            {
+              id: selection.id,
+              turnId: selection.turnId,
+              turnIndex: selection.turnIndex,
+              role: selection.role,
+              excerpt: selection.excerpt,
+            },
+          ],
+    );
+  };
+
+  const removeQuote = (id: string) => {
+    setQuotes((current) => current.filter((quote) => quote.id !== id));
+  };
+
+  const quoteToSideChat = (selection: ChatSelection) => {
+    // The capsule hands the passage to the Preview 侧对话 tab, which prefills
+    // its own input — the main composer stays untouched.
+    onSideChatQuote?.(selection);
+  };
+
+  const sendWithQuotes = (message: string) => {
+    onSend?.(message);
+    setQuotes([]);
+  };
+
+  /**
+   * The live `TodoWrite` list belongs to the assistant turn that is currently
+   * streaming, so it is attached to that turn and travels with it into the
+   * `chat.db` history. Finished turns keep their own snapshot untouched.
+   */
+  const turnsWithTodos = useMemo<ChatTurn[]>(() => {
+    if (todos.length === 0 || turns.length === 0) {
+      return turns;
+    }
+    const lastIndex = turns.length - 1;
+    const last = turns[lastIndex];
+    if (!last || last.completed) {
+      return turns;
+    }
+    if (last.todos === todos) {
+      return turns;
+    }
+    const next = [...turns];
+    next[lastIndex] = { ...last, todos: [...todos] };
+    return next;
+  }, [turns, todos]);
+
+  const changeSidebarHidden = (next: boolean | ((hidden: boolean) => boolean)) => {
+    const resolved = typeof next === "function" ? next(sidebarHidden) : next;
+    if (sidebarOpen === undefined) {
+      setInternalSidebarHidden(resolved);
+    }
+    onSidebarOpenChange?.(!resolved);
+  };
 
   const togglePin =
     onTogglePin ??
@@ -215,25 +392,6 @@ export function ChatWindow({
         setFallbackPinned((current) => !current);
       }
     });
-
-  const activeId = activeSessionId ?? sessionId;
-  const activeSession = sessions.find((item) => item.id === activeId) ?? null;
-  const activity =
-    activeSession !== null
-      ? activityForSession(activeSession, activities)
-      : (activities[activeId] ?? (running ? "thinking" : null));
-  const fileCount = Math.max(
-    0,
-    Math.trunc(modifiedFileCount ?? activeSession?.modifiedFiles.length ?? 0),
-  );
-  const commandStatus =
-    runningCommand !== undefined
-      ? runningCommand
-      : activity
-        ? sessionActivityLabel(activity)
-        : running
-          ? sessionActivityLabel("thinking")
-          : null;
 
   if (!visible) {
     return null;
@@ -257,31 +415,6 @@ export function ChatWindow({
     onSearchOpenChange?.(next);
   };
 
-  const headerActions = onAddProject ? (
-    <button
-      type="button"
-      className="lunac-chat-window__add-project"
-      aria-label="添加项目"
-      title="添加项目文件夹"
-      onClick={onAddProject}
-    >
-      <svg
-        width="13"
-        height="13"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2"
-        strokeLinecap="round"
-        aria-hidden="true"
-      >
-        <path d="M12 5v14" />
-        <path d="M5 12h14" />
-      </svg>
-      <span>添加项目</span>
-    </button>
-  ) : null;
-
   const headerLeading = (
     <div className="lunac-chat-window__leading">
       <button
@@ -293,7 +426,7 @@ export function ChatWindow({
         disabled={open}
         data-disabled={open ? "true" : "false"}
         title={open ? "预览打开时自动收起会话栏" : sidebarVisible ? "隐藏会话栏" : "显示会话栏"}
-        onClick={() => setSidebarHidden((hidden) => !hidden)}
+        onClick={() => changeSidebarHidden((hidden) => !hidden)}
       >
         <svg
           width="15"
@@ -342,7 +475,7 @@ export function ChatWindow({
           // custom title but do not print the default twice.
           title={title === "AI 助手" ? "" : title}
           leading={headerLeading}
-          actions={headerActions}
+          actions={null}
           pinned={pinActive}
           onTogglePin={togglePin}
           onMinimize={onMinimize}
@@ -352,6 +485,7 @@ export function ChatWindow({
       <div className="lunac-chat-window__body">
         <SessionSidebar
           {...sidebarProps}
+          onAddProject={sidebarProps?.onAddProject ?? onAddProject}
           sessions={sessions}
           activeSessionId={activeSessionId}
           runningSessionIds={runningSessionIds}
@@ -366,19 +500,53 @@ export function ChatWindow({
             style={{ transitionDuration: `${CHAT_SPLIT_MS}ms` }}
           >
             <main className="lunac-chat-window__main">
+              {/* iOS-style top banners: anchored at the top of the chat area,
+                  never in the middle of the message stream. */}
+              {advisoryStore ? (
+                <div className="lunac-chat-window__advisories" data-testid="advisory-layer">
+                  <AdvisoryToast store={advisoryStore} />
+                  {advisoryPanelOpen ? (
+                    <div className="lunac-chat-window__advisory-modal">
+                      <AdvisoryQuestionnaireOverlay
+                        key={advisorySeverity ?? "all"}
+                        store={advisoryStore}
+                        initialSeverity={advisorySeverity}
+                        onAskAi={
+                          onAskAi
+                            ? (item) => {
+                                onAskAi(advisoryQuestionText(item));
+                                setAdvisoryPanelOpen(false);
+                              }
+                            : undefined
+                        }
+                        onClose={() => setAdvisoryPanelOpen(false)}
+                      />
+                      <button
+                        type="button"
+                        className="lunac-chat-window__advisory-scrim"
+                        aria-label="关闭提醒"
+                        onClick={() => setAdvisoryPanelOpen(false)}
+                      />
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
               <div className="lunac-chat-window__stream-wrap">
                 <ChatStream
                   sessionId={sessionId}
-                  turns={turns}
+                  turns={turnsWithTodos}
                   hasEarlier={hasEarlier}
                   loadingEarlier={loadingEarlier}
                   onLoadEarlier={onLoadEarlier}
                   onOpenFile={onOpenFile}
                   onOpenUrl={onOpenUrl}
                   onOpenDiff={onOpenDiff}
+                  onOpenAttachmentFile={onOpenAttachmentFile}
                   onCopy={onCopy}
                   onFork={onFork}
                   onRetryError={onRetryError}
+                  onQuoteSelection={addQuote}
+                  onSideChatSelection={onSideChatQuote ? quoteToSideChat : undefined}
                 />
                 {empty ? (
                   <div className="lunac-chat-window__welcome" data-testid="chat-welcome">
@@ -416,53 +584,36 @@ export function ChatWindow({
                     running={running}
                     onSubmit={onApproval}
                     onStop={onStop}
+                    onAllowAll={onAllowAll}
+                    onDenyAll={onDenyAll}
+                    onAllowAlways={onAllowAlways}
                   />
-                ) : (
-                  <>
-                    {dockProps ? (
-                      <DockedStatusStrip {...dockProps} onStop={running ? onStop : undefined} />
-                    ) : null}
-                    <ChatInputCard
-                      {...inputProps}
-                      value={value}
-                      onChange={onChange}
-                      onSend={onSend}
-                      onStop={onStop}
-                      running={running}
-                    />
-                  </>
+                ) : null}
+                {dockProps && (dockProps.backgroundCount ?? 0) > 0 ? (
+                  <DockedStatusStrip
+                    {...dockProps}
+                    onStop={running ? onStop : undefined}
+                  />
+                ) : null}
+                {approvals.length > 0 ? null : (
+                  <ChatInputCard
+                    {...inputProps}
+                    value={value}
+                    onChange={onChange}
+                    onSend={sendWithQuotes}
+                    onStop={onStop}
+                    running={running}
+                    quotes={quotes}
+                    onRemoveQuote={removeQuote}
+                  />
                 )}
               </div>
 
-              <div className="lunac-chat-window__pull-tabs" aria-label="侧边面板">
-                {searchItems ? (
-                  <button
-                    type="button"
-                    className="lunac-chat-window__pull-tab"
-                    data-testid="chat-search-pull-tab"
-                    data-open={searchIsOpen ? "true" : "false"}
-                    aria-expanded={searchIsOpen}
-                    aria-label="搜索"
-                    title="全局搜索 (Ctrl+P)"
-                    onClick={() => setSearchOpen(!searchIsOpen)}
-                  >
-                    <span className="lunac-chat-window__pull-tab-label">搜索</span>
-                  </button>
-                ) : null}
-                {openSideChat ? (
-                  <button
-                    type="button"
-                    className="lunac-chat-window__pull-tab"
-                    data-testid="chat-side-chat-pull-tab"
-                    data-open={sideOpen ? "true" : "false"}
-                    aria-pressed={sideOpen}
-                    aria-label="侧对话"
-                    title={sideOpen ? "关闭侧对话（只读）" : "侧对话：顺手问一句（只读）"}
-                    onClick={openSideChat}
-                  >
-                    <span className="lunac-chat-window__pull-tab-label">侧对话</span>
-                  </button>
-                ) : null}
+              <div
+                className="lunac-chat-window__pull-tabs"
+                aria-label="预览工作区"
+                data-search={searchItems ? "true" : "false"}
+              >
                 <button
                   type="button"
                   className="lunac-chat-window__pull-tab"
@@ -471,7 +622,19 @@ export function ChatWindow({
                   aria-expanded={open}
                   aria-controls="lunac-chat-preview"
                   aria-label="预览"
+                  title={
+                    searchItems
+                      ? "预览工作区（右键或 Ctrl+P 全局搜索）"
+                      : "预览工作区"
+                  }
                   onClick={() => setOpen(!open)}
+                  onContextMenu={(event) => {
+                    if (!searchItems) {
+                      return;
+                    }
+                    event.preventDefault();
+                    setSearchOpen(true);
+                  }}
                 >
                   <span className="lunac-chat-window__pull-tab-grip" aria-hidden="true">
                     <svg width="10" height="10" viewBox="0 0 24 24">
@@ -486,48 +649,6 @@ export function ChatWindow({
                     </svg>
                   </span>
                   <span className="lunac-chat-window__pull-tab-label">预览</span>
-                  {fileCount > 0 || commandStatus ? (
-                    <span
-                      className="lunac-chat-window__pull-tab-capsule"
-                      data-testid="pull-tab-capsule"
-                    >
-                      {fileCount > 0 ? (
-                        <span
-                          className="lunac-chat-window__pull-tab-chip"
-                          data-testid="pull-tab-files"
-                          title={`${fileCount} 个文件已修改`}
-                        >
-                          <svg
-                            width="9"
-                            height="9"
-                            viewBox="0 0 24 24"
-                            fill="none"
-                            stroke="currentColor"
-                            strokeWidth="2"
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            aria-hidden="true"
-                          >
-                            <path d="M6 3h8l4 4v14H6z" />
-                            <path d="M14 3v4h4" />
-                          </svg>
-                          <span>{fileCount}</span>
-                        </span>
-                      ) : null}
-                      {commandStatus ? (
-                        <span
-                          className="lunac-chat-window__pull-tab-chip lunac-chat-window__pull-tab-chip--command"
-                          data-testid="pull-tab-command"
-                          title={commandStatus}
-                        >
-                          <span className="lunac-chat-window__pull-tab-dot" aria-hidden="true" />
-                          <span className="lunac-chat-window__pull-tab-command-text">
-                            {commandStatus}
-                          </span>
-                        </span>
-                      ) : null}
-                    </span>
-                  ) : null}
                 </button>
               </div>
             </main>
@@ -553,24 +674,11 @@ export function ChatWindow({
 
       {sideChat}
 
-      {advisoryStore ? (
-        <div className="lunac-chat-window__advisories" data-testid="advisory-layer">
-          <AdvisoryToast store={advisoryStore} />
-          {advisoryPanelOpen ? (
-            <AdvisoryQuestionnaireOverlay
-              key={advisorySeverity ?? "all"}
-              store={advisoryStore}
-              initialSeverity={advisorySeverity}
-              onClose={() => setAdvisoryPanelOpen(false)}
-            />
-          ) : null}
-        </div>
-      ) : null}
-
       {searchItems ? (
         <UniversalSearch
           open={searchIsOpen}
           items={searchItems}
+          scope={searchScope}
           onClose={() => setSearchOpen(false)}
           onSelect={(item) => onSearchSelect?.(item)}
         />

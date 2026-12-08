@@ -3,7 +3,7 @@
  * kind badges. No emoji; icons are short monochrome kind letters.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { pinyinFuzzyMatch } from "./pinyin";
 
@@ -26,10 +26,16 @@ export interface LauncherResult {
   iconKey?: string;
   score?: number;
   keywords?: string[];
+  /** Bug 6: indexer mtime (seconds or milliseconds) for the detail pane. */
+  modified?: number;
+  /** Preformatted modified time; wins over `modified` when present. */
+  modifiedAt?: string;
 }
 
 export const RESULT_ROW_HEIGHT = 56;
 export const MAX_VISIBLE_ROWS = 5;
+/** Item 2: rows that fit the 604px detailed split (604 / 56 rounded down). */
+export const DETAIL_VISIBLE_ROWS = 10;
 
 const KIND_BADGE: Record<LauncherResultKind, string> = {
   app: "A",
@@ -210,14 +216,16 @@ export interface ResultListProps {
   onContextMenu?: (result: LauncherResult, position: { x: number; y: number }) => void;
   onLoadIcon?: (path: string) => Promise<string | null>;
   emptyText?: string;
+  /** Item 2: detailed search renders every row and scrolls the list itself. */
+  detailed?: boolean;
 }
 
-interface ResultIconProps {
+export interface ResultIconProps {
   result: LauncherResult;
   onLoadIcon?: (path: string) => Promise<string | null>;
 }
 
-function ResultIcon({ result, onLoadIcon }: ResultIconProps) {
+export function ResultIcon({ result, onLoadIcon }: ResultIconProps) {
   const [icon, setIcon] = useState<string | undefined>(result.icon);
   const [failed, setFailed] = useState(false);
 
@@ -385,6 +393,101 @@ function ResultIcon({ result, onLoadIcon }: ResultIconProps) {
   }
 }
 
+/** Local clock stamp usable from the renderer; never throws on odd input. */
+export function resultModifiedAt(result: LauncherResult): string {
+  if (result.modifiedAt) {
+    return result.modifiedAt;
+  }
+  const numeric = result.modified;
+  if (typeof numeric === "number" && Number.isFinite(numeric) && numeric > 0) {
+    // Indexer timestamps may be seconds or milliseconds.
+    const ms = numeric > 1e12 ? numeric : numeric * 1000;
+    const date = new Date(ms);
+    if (!Number.isNaN(date.getTime())) {
+      const pad = (value: number) => String(value).padStart(2, "0");
+      return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(
+        date.getHours(),
+      )}:${pad(date.getMinutes())}`;
+    }
+  }
+  return "未知";
+}
+
+const KIND_LABEL: Record<LauncherResultKind, string> = {
+  app: "应用",
+  file: "文件",
+  clipboard: "剪贴板",
+  calculator: "计算结果",
+  plugin: "插件",
+  web: "网络搜索",
+  action: "系统动作",
+};
+
+export interface ResultDetailPaneProps {
+  result: LauncherResult | null;
+  onOpen?: (result: LauncherResult) => void;
+  onReveal?: (result: LauncherResult) => void;
+  onCopyPath?: (result: LauncherResult) => void;
+  onLoadIcon?: (path: string) => Promise<string | null>;
+}
+
+/**
+ * Bug 6: the right-hand detail column of detailed search. Large icon, name,
+ * type, modified time, full path and the open / reveal / copy buttons, laid out
+ * like the v2 two-column surface.
+ */
+export function ResultDetailPane({
+  result,
+  onOpen,
+  onReveal,
+  onCopyPath,
+  onLoadIcon,
+}: ResultDetailPaneProps) {
+  if (!result) {
+    return (
+      <aside className="lunac-launcher__detail" data-testid="launcher-detail-pane">
+        <p className="lunac-launcher__detail-empty">选择左侧条目查看详情</p>
+      </aside>
+    );
+  }
+  const target = result.path ?? "";
+  return (
+    <aside className="lunac-launcher__detail" data-testid="launcher-detail-pane">
+      <div className="lunac-launcher__detail-icon" aria-hidden="true">
+        <ResultIcon result={result} onLoadIcon={onLoadIcon} />
+      </div>
+      <h3 className="lunac-launcher__detail-name" title={result.title}>
+        {result.title}
+      </h3>
+      <dl className="lunac-launcher__detail-meta">
+        <dt>类型</dt>
+        <dd>{KIND_LABEL[result.kind]}</dd>
+        <dt>修改时间</dt>
+        <dd>{resultModifiedAt(result)}</dd>
+        <dt>路径</dt>
+        <dd className="lunac-launcher__detail-path" title={target || result.subtitle}>
+          {target || result.subtitle || "无本地路径"}
+        </dd>
+      </dl>
+      <div className="lunac-launcher__detail-actions">
+        <button type="button" onClick={() => onOpen?.(result)}>
+          打开
+        </button>
+        <button type="button" disabled={!target} onClick={() => onReveal?.(result)}>
+          定位
+        </button>
+        <button
+          type="button"
+          disabled={!target}
+          onClick={() => onCopyPath?.(result)}
+        >
+          复制
+        </button>
+      </div>
+    </aside>
+  );
+}
+
 export function ResultList({
   results,
   selectedIndex,
@@ -393,12 +496,40 @@ export function ResultList({
   onContextMenu,
   onLoadIcon,
   emptyText = "没有匹配结果",
+  detailed = false,
 }: ResultListProps) {
+  const listRef = useRef<HTMLDivElement | null>(null);
+
+  // Item 2: keep the keyboard selection inside the detailed split viewport.
+  useEffect(() => {
+    const node = listRef.current;
+    if (!node) {
+      return;
+    }
+    const row = node.children[selectedIndex] as HTMLElement | undefined;
+    if (!row) {
+      return;
+    }
+    const top = row.offsetTop;
+    const bottom = top + row.offsetHeight;
+    if (top < node.scrollTop) {
+      node.scrollTop = top;
+    } else if (bottom > node.scrollTop + node.clientHeight) {
+      node.scrollTop = bottom - node.clientHeight;
+    }
+  }, [selectedIndex, results.length, detailed]);
+
   if (results.length === 0) {
     return <div className="lunac-launcher__empty">{emptyText}</div>;
   }
   return (
-    <div className="lunac-launcher__results" role="listbox" aria-label="搜索结果">
+    <div
+      ref={listRef}
+      className="lunac-launcher__results"
+      role="listbox"
+      aria-label="搜索结果"
+      data-detailed={detailed ? "true" : "false"}
+    >
       {results.map((result, index) => (
         <div
           key={`${result.id}:${index}`}

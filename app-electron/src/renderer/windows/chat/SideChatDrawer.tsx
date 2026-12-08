@@ -4,6 +4,8 @@
  * State lives in `SideChatController`, so closing the drawer only stops
  * rendering: messages, the pending turn and sync state survive. The panel is
  * visibly read-only and only offers quoting completed answers back to main.
+ * It lives in the Preview `侧对话` tab, so it fills the tab edge to edge and
+ * its header wraps instead of clipping `同步主上下文` / `清空`.
  */
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
@@ -234,6 +236,10 @@ export interface SideChatDrawerProps {
   onClear?: () => void;
   onSync?: () => boolean | void;
   onQuoteToMain?: (text: string) => void;
+  /**
+   * A selection excerpt from the chat capsule. It is prefilled into the input
+   * (never auto-sent) so the user can trim it or ask their own question.
+   */
   pending?: string | null;
   onPendingConsumed?: () => void;
 }
@@ -259,9 +265,9 @@ export function SideChatDrawer({
       return;
     }
     consumed.current = pending;
-    controller.send(pending, onSend);
+    setInput((current) => (current.trim() ? `${current}\n${pending}` : pending));
     onPendingConsumed?.();
-  }, [pending, controller, onSend, onPendingConsumed]);
+  }, [pending, onPendingConsumed]);
 
   useEffect(() => {
     const node = listRef.current;
@@ -281,42 +287,51 @@ export function SideChatDrawer({
   };
 
   return (
-    <aside className="lunac-side-chat" aria-label="侧对话">
+    <aside
+      className="lunac-side-chat lunac-side-chat--tab"
+      data-testid="side-chat-drawer"
+      aria-label="侧对话"
+    >
       <header className="lunac-side-chat__header">
-        <span className="lunac-side-chat__title">侧对话</span>
-        <span className="lunac-side-chat__readonly">只读</span>
-        <span className="lunac-side-chat__spacer" />
-        <button
-          type="button"
-          className="lunac-side-chat__tool"
-          aria-pressed={snapshot.syncMainContext}
-          onClick={() => {
-            controller.setSyncMainContext(!snapshot.syncMainContext);
-            if (!snapshot.syncMainContext) {
-              onSync?.();
-            }
-          }}
-        >
-          同步主上下文
-        </button>
-        <button
-          type="button"
-          className="lunac-side-chat__tool"
-          onClick={() => {
-            controller.clear();
-            onClear?.();
-          }}
-        >
-          清空
-        </button>
-        <button
-          type="button"
-          className="lunac-side-chat__tool"
-          aria-label="关闭侧对话"
-          onClick={() => onClose?.()}
-        >
-          ×
-        </button>
+        <div className="lunac-side-chat__head-main">
+          <span className="lunac-side-chat__title">侧对话</span>
+          <span className="lunac-side-chat__readonly">只读</span>
+        </div>
+        <div className="lunac-side-chat__tools">
+          <button
+            type="button"
+            className="lunac-side-chat__tool"
+            aria-pressed={snapshot.syncMainContext}
+            onClick={() => {
+              controller.setSyncMainContext(!snapshot.syncMainContext);
+              if (!snapshot.syncMainContext) {
+                onSync?.();
+              }
+            }}
+          >
+            同步主上下文
+          </button>
+          <button
+            type="button"
+            className="lunac-side-chat__tool"
+            onClick={() => {
+              controller.clear();
+              onClear?.();
+            }}
+          >
+            清空
+          </button>
+          {onClose ? (
+            <button
+              type="button"
+              className="lunac-side-chat__tool"
+              aria-label="关闭侧对话"
+              onClick={() => onClose?.()}
+            >
+              ×
+            </button>
+          ) : null}
+        </div>
       </header>
 
       {snapshot.error ? (

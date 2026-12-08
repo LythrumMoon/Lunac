@@ -62,7 +62,7 @@ describe("Batch C P1 unified preview top bar", () => {
     // The preview's own 40px top row holds the three actions + search.
     const top = preview.querySelector(".lunac-preview-panel__top");
     expect(top).not.toBeNull();
-    for (const name of ["文件", "终端", "会话"]) {
+    for (const name of ["文件树", "终端", "计算机使用"]) {
       expect(within(top as HTMLElement).getByRole("button", { name })).toBeTruthy();
     }
     expect(within(top as HTMLElement).queryByRole("button", { name: "侧栏" })).toBeNull();
@@ -72,21 +72,16 @@ describe("Batch C P1 unified preview top bar", () => {
 });
 
 describe("Batch C P2 workspace tree, tabs and terminal drawer", () => {
-  it("offers the flat 会话文件 / 项目文件 segmented switch", () => {
+  it("offers the v2 会话 / 全部文件 segmented switch", () => {
     render(<PreviewPanel projects={projects} storageKey={null} defaultSidebarVisible />);
     const tree = document.querySelector(".lunac-workspace-tree") as HTMLElement;
-    expect(within(tree).getByRole("tab", { name: "会话文件" })).toBeTruthy();
-    expect(within(tree).getByRole("tab", { name: "项目文件" })).toBeTruthy();
+    expect(within(tree).getByRole("tab", { name: "会话" })).toBeTruthy();
+    expect(within(tree).getByRole("tab", { name: "全部文件" })).toBeTruthy();
+    expect(within(tree).queryByRole("tab", { name: "AI 改动" })).toBeNull();
     expect(within(tree).queryByText("当前工作区文件")).toBeNull();
 
-    fireEvent.click(within(tree).getByRole("tab", { name: "项目文件" }));
+    fireEvent.click(within(tree).getByRole("tab", { name: "全部文件" }));
     expect(within(tree).getByRole("button", { name: /lunac/ })).toBeTruthy();
-  });
-
-  it("collapses the file tree from the tab-bar toggle", () => {
-    render(<PreviewPanel projects={projects} storageKey={null} defaultSidebarVisible />);
-    fireEvent.click(screen.getByTestId("preview-tree-toggle"));
-    expect(document.querySelector(".lunac-workspace-tree")).toBeNull();
   });
 
   it("keeps the editor visible and opens a multi-tab bottom terminal drawer", () => {

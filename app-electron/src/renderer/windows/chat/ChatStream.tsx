@@ -9,6 +9,7 @@
 
 import {
   memo,
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -17,6 +18,7 @@ import {
 } from "react";
 
 import { ChatMarkdown } from "./ChatMarkdown";
+import type { ApprovalRequest, QuestionApproval, ToolApproval } from "./ApprovalDock";
 import type { ClassifiedChatError } from "./errorClassification";
 import { TurnChangedFilesDrawer, type ChangedFile } from "./TurnChangedFilesDrawer";
 import { TurnProcessCollapse } from "./TurnProcessCollapse";
@@ -27,15 +29,26 @@ const BOTTOM_BUTTON_DISTANCE = 120;
 
 /**
  * One compact action line. `raw` keeps the verbose tool / thinking text for
- * click-to-expand; `diffPath` / `diffLine` make edit lines jump to the diff.
+ * click-to-expand; `command` / `output` carry the real shell command and its
+ * `tool_result` text so a run row never expands to `{}`.
  */
 export type ChatActionKind = "analyze" | "edit" | "run" | "think";
+
+export type ChatActionStatus = "running" | "done" | "error";
 
 export interface ChatAction {
   id: string;
   kind: ChatActionKind;
   target: string;
+  /** Tool name from the `tool_use` block (`Cmd`, `Read`, `TodoWrite` ...). */
+  tool?: string;
+  /** Human-readable verb fragment, e.g. `已发送通知` or `等待回答`. */
+  label?: string;
   raw?: string;
+  command?: string;
+  output?: string;
+  status?: ChatActionStatus;
+  isError?: boolean;
   additions?: number;
   deletions?: number;
   diffPath?: string;
@@ -47,6 +60,12 @@ export interface ChatTurn {
   revision: number;
   user?: string;
   answer: string;
+  /**
+   * Files the user attached to this question. Rendered as thumbnails / file
+   * bubbles ABOVE the question bubble; the absolute disk path travels with the
+   * turn so a thumbnail never has to guess where the file lives.
+   */
+  attachments?: ChatTurnAttachment[];
   /** Verbose reasoning, default-collapsed into one action line. */
   thinking?: string;
   /** Structured tool actions, default-collapsed one-line summaries. */
@@ -54,12 +73,29 @@ export interface ChatTurn {
   process?: ReactNode;
   processCount?: number;
   files?: ChangedFile[];
+  /**
+   * `TodoWrite` list owned by this turn. It lives on the turn (and therefore in
+   * the `chat.db` session history) instead of `mind.db`, so reloading a session
+   * brings the inline step card back exactly as it was.
+   */
+  todos?: TodoItem[];
   tokens?: number;
   tokensPerSecond?: number;
   elapsedMs?: number;
   completed?: boolean;
   /** Classified failure shown as a friendly, expandable card. */
   error?: ClassifiedChatError;
+}
+
+/** One attachment kept on a turn (image thumbnail or file bubble). */
+export interface ChatTurnAttachment {
+  id?: string;
+  /** Exact absolute disk path, already normalized (no `\\?\` prefix). */
+  path: string;
+  name: string;
+  /** Data URL for in-memory pasted images that carry no readable path. */
+  previewUrl?: string;
+  isImage?: boolean;
 }
 
 export interface ChatStreamProps {
@@ -72,13 +108,78 @@ export interface ChatStreamProps {
   onOpenFile?: (path: string) => void;
   onOpenUrl?: (url: string) => void;
   onOpenDiff?: (path: string, line?: number) => void;
+  /** A non-image attachment bubble: opens that file as a preview tab. */
+  onOpenAttachmentFile?: (path: string) => void;
   onCopy?: (turn: ChatTurn) => void;
   onFork?: (turn: ChatTurn) => void;
   onRetryError?: () => void;
+  /** Text selected inside a turn, offered as a floating quote capsule. */
+  onQuoteSelection?: (selection: ChatSelection) => void;
+  /** Sends the same selection to the side chat inside the preview workspace. */
+  onSideChatSelection?: (selection: ChatSelection) => void;
+}
+
+/** A passage the user highlighted inside one turn of the stream. */
+export interface ChatSelection {
+  /** Stable id, also used as the composer quote-chip key. */
+  id: string;
+  turnId: string;
+  /** 1-based position of the turn in the stream. */
+  turnIndex: number;
+  role: "user" | "assistant";
+  /** Flattened excerpt, capped at `SELECTION_EXCERPT_MAX` characters. */
+  excerpt: string;
+}
+
+/** Longest excerpt kept in a quote chip; the rest is dropped, not truncated mid-glyph. */
+export const SELECTION_EXCERPT_MAX = 400;
+
+/** Flat, single-spaced excerpt text for a raw DOM selection. */
+export function normalizeSelectionText(text: string, max = SELECTION_EXCERPT_MAX): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  if (flat.length <= max) {
+    return flat;
+  }
+  return flat.slice(0, max).trimEnd();
+}
+
+/** Clip for the chip label only; the full excerpt still travels with the message. */
+export function clipExcerpt(text: string, max = 60): string {
+  if (text.length <= max) {
+    return text;
+  }
+  return `${text.slice(0, Math.max(0, max - 3)).trimEnd()}...`;
+}
+
+let selectionSequence = 0;
+
+/** Build the quote payload for a live DOM selection; `null` when it is empty. */
+export function selectionFromRange(
+  range: Range,
+  turnId: string,
+  turnIndex: number,
+  role: "user" | "assistant",
+): ChatSelection | null {
+  const excerpt = normalizeSelectionText(range.toString());
+  if (!excerpt) {
+    return null;
+  }
+  selectionSequence += 1;
+  return {
+    id: `quote-${turnId}-${selectionSequence}`,
+    turnId,
+    turnIndex,
+    role,
+    excerpt,
+  };
 }
 
 /** Crisp one-line label for an action row. */
 export function formatActionSummary(action: ChatAction): string {
+  if (action.label) {
+    const suffix = action.target && action.target !== action.tool ? ` ${action.target}` : "";
+    return `${action.label}${suffix}`;
+  }
   switch (action.kind) {
     case "analyze":
       return `已分析 ${action.target}`;
@@ -113,46 +214,824 @@ export function summarizeThinking(text: string, maxLength = 80): string {
   return `${first.slice(0, Math.max(0, maxLength - 3)).trimEnd()}...`;
 }
 
-/** Thinking first, then explicit tool actions. */
+/** Explicit tool actions only; live thinking gets its own in-stream block. */
 export function turnActions(turn: ChatTurn): ChatAction[] {
-  const actions: ChatAction[] = [];
-  const thinking = turn.thinking?.trim();
-  if (thinking) {
-    actions.push({
-      id: `${turn.id}:thinking`,
-      kind: "think",
-      target: summarizeThinking(thinking),
-      raw: turn.thinking,
-    });
-  }
-  actions.push(...(turn.actions ?? []));
-  return actions;
+  return [...(turn.actions ?? [])];
 }
 
-function toolTarget(input: Record<string, unknown>, fallback: string): string {
+function toolTarget(input: Record<string, unknown>): string {
   for (const key of ["file_path", "path", "command", "query", "url", "pattern"]) {
+    const value = input[key];
+    if (typeof value === "string" && value.trim()) {
+      return cleanTarget(value);
+    }
+  }
+  // Tools without a positional target (PushNotification, AskUserQuestion ...)
+  // keep an empty target so the row stays short.
+  return "";
+}
+
+/**
+ * Single-row clip: a long command keeps its head and tail so the row still
+ * says which command ran instead of an ellipsis soup. The full text stays in
+ * the expanded body.
+ */
+export function cleanTarget(value: string, maxLength = 120): string {
+  const flat = value.replace(/\s+/g, " ").trim();
+  if (flat.length <= maxLength) {
+    return flat;
+  }
+  const head = Math.ceil((maxLength - 3) * 0.65);
+  const tail = Math.max(0, maxLength - 3 - head);
+  return `${flat.slice(0, head)}...${tail > 0 ? flat.slice(-tail) : ""}`;
+}
+
+/** Tools rendered as a run row (never as a raw JSON blob). */
+const RUN_TOOLS: ReadonlySet<string> = new Set([
+  "cmd",
+  "powershell",
+  "bash",
+  "shell",
+  "sandboxexec",
+  "terminal",
+]);
+
+/** Write / edit tools keep a jump-to-diff affordance. */
+const EDIT_TOOLS: ReadonlySet<string> = new Set([
+  "edit",
+  "write",
+  "applypatch",
+  "multiedit",
+  "notebookedit",
+  "patch",
+  "replace",
+]);
+
+const todoSinkDefault: (todos: readonly TodoItem[]) => void = () => {};
+let chatTodoSink: (todos: readonly TodoItem[]) => void = todoSinkDefault;
+
+/**
+ * Lets the chat host receive `TodoWrite` payloads instead of printing them as
+ * stream rows. Returns a dispose function.
+ */
+export function setChatTodoSink(sink: ((todos: readonly TodoItem[]) => void) | null): () => void {
+  chatTodoSink = sink ?? todoSinkDefault;
+  return () => {
+    if (chatTodoSink === sink) {
+      chatTodoSink = todoSinkDefault;
+    }
+  };
+}
+
+/**
+ * UI verbs for tools whose plain name says nothing. `null` means "hide from
+ * the stream" because a dedicated surface renders it (Todo bar / question dock).
+ */
+export function actionLabelForTool(name: string): string | null | undefined {
+  switch (name) {
+    case "PushNotification":
+      return "已发送通知";
+    case "AskUserQuestion":
+      return "等待回答";
+    case "TodoWrite":
+      return null;
+    case "WebSearch":
+      return "已搜索";
+    case "WebFetch":
+      return "已读取网页";
+    case "Glob":
+      return "已查找文件";
+    case "Grep":
+      return "已检索内容";
+    case "Read":
+      return "已读取";
+    case "Bash":
+    case "Cmd":
+    case "PowerShell":
+    case "SandboxExec":
+      return "已运行";
+    case "Task":
+      return "已分派子任务";
+    default:
+      return undefined;
+  }
+}
+
+/** Command text for a run action, read from the tool input. */
+export function commandFromInput(input: Record<string, unknown>): string {
+  for (const key of ["command", "cmd", "script", "commandLine"]) {
     const value = input[key];
     if (typeof value === "string" && value.trim()) {
       return value.trim();
     }
   }
-  return fallback;
+  return "";
+}
+
+/** Short single-line target for non-run tools, e.g. a path or a search query. */
+function summaryTarget(input: Record<string, unknown>): string {
+  for (const key of ["file_path", "path", "pattern", "query", "url", "prompt"]) {
+    const value = input[key];
+    if (typeof value === "string" && value.trim()) {
+      return cleanTarget(value, 90);
+    }
+  }
+  if (Array.isArray(input.todos)) {
+    return `${input.todos.length} 项`;
+  }
+  return "";
+}
+
+/**
+ * Build a `control_request` approval card from the agent payload. Returns
+ * `null` when neither a tool name nor a question payload can be found.
+ */
+export function approvalRequestFromControl(
+  event: Record<string, unknown>,
+): ApprovalRequest | null {
+  const request =
+    event.request && typeof event.request === "object"
+      ? (event.request as Record<string, unknown>)
+      : event;
+  const id =
+    (typeof event.request_id === "string" && event.request_id) ||
+    (typeof request.id === "string" && request.id) ||
+    "";
+  if (!id) {
+    return null;
+  }
+  const input =
+    request.input && typeof request.input === "object"
+      ? (request.input as Record<string, unknown>)
+      : {};
+  const toolName =
+    typeof request.tool_name === "string"
+      ? request.tool_name
+      : typeof request.tool === "string"
+        ? request.tool
+        : "";
+
+  if (toolName === "AskUserQuestion" && Array.isArray(input.questions)) {
+    const pages: QuestionApproval["pages"] = [];
+    (input.questions as unknown[]).forEach((entry, index) => {
+      if (!entry || typeof entry !== "object") {
+        return;
+      }
+      const record = entry as Record<string, unknown>;
+      const question = typeof record.question === "string" ? record.question : "";
+      const header = typeof record.header === "string" && record.header ? record.header : question;
+      const options = Array.isArray(record.options) ? record.options : [];
+      pages.push({
+        id: `question-${index}`,
+        title: header || `问题 ${index + 1}`,
+        multiple: Boolean(record.multiSelect),
+        options: options
+          .filter((option): option is Record<string, unknown> => Boolean(option && typeof option === "object"))
+          .map((option, optionIndex) => ({
+            id: typeof option.label === "string" && option.label ? option.label : `option-${optionIndex}`,
+            label: typeof option.label === "string" ? option.label : `选项 ${optionIndex + 1}`,
+            description: typeof option.description === "string" ? option.description : undefined,
+          })),
+      });
+    });
+    if (pages.length > 0) {
+      return { id, kind: "question", title: "需要你确认", pages };
+    }
+  }
+
+  const analysis =
+    request.analysis && typeof request.analysis === "object"
+      ? (request.analysis as Record<string, unknown>)
+      : {};
+  const command = commandFromInput(input) || undefined;
+  const details: Array<{ label: string; value: string }> = [];
+  const target = summaryTarget(input);
+  if (target && !command) {
+    details.push({ label: "目标", value: target });
+  }
+  if (!command && !target) {
+    const json = JSON.stringify(input);
+    if (json && json !== "{}") {
+      details.push({ label: "参数", value: json.length > 600 ? `${json.slice(0, 600)}...` : json });
+    }
+  }
+  const description =
+    typeof analysis.reason === "string"
+      ? analysis.reason
+      : typeof request.description === "string"
+        ? request.description
+        : undefined;
+  if (!toolName && !command && details.length === 0 && !description) {
+    return null;
+  }
+  const approval: ToolApproval = {
+    id,
+    kind: "tool",
+    title: toolName ? `请求执行 ${toolName}` : "请求执行工具",
+    command,
+    description,
+    details: details.length > 0 ? details : undefined,
+    dangerous: Boolean(analysis.dangerous),
+  };
+  return approval;
+}
+
+export type AgentEventKind =
+  | "delta"
+  | "thinking"
+  | "tool"
+  | "answer"
+  | "result"
+  | "done"
+  | "unknown";
+
+export interface AgentEventPatch {
+  kind: AgentEventKind;
+  /** Assistant text to append (streaming delta or a whole text block). */
+  text?: string;
+  /** Reasoning text to append. */
+  thinking?: string;
+  /** Final answer from a `result` frame, used only when nothing streamed. */
+  result?: string;
+  actions?: Array<Partial<ChatAction> & Pick<ChatAction, "id">>;
+  /** True only for a `result` frame. */
+  completed?: boolean;
+  /** Terminal frame (`result` / `turn_end`) or an already complete answer. */
+  done?: boolean;
+  failed?: boolean;
+}
+
+/**
+ * Translate ONE `core-agent` stream-json frame into a turn patch.
+ *
+ * Handled shapes:
+ * - `stream_event` -> `content_block_delta` (`text_delta` / `thinking_delta`)
+ *   and `content_block_start` (`tool_use` stub with `status: running`);
+ * - `assistant` -> `text` / `thinking` blocks plus every `tool_use` with input;
+ * - `user` -> `tool_result` blocks matched by `tool_use_id`;
+ * - `result` -> final answer fallback + completion.
+ */
+export function agentEventPatch(event: Record<string, unknown>): AgentEventPatch | null {
+  const type = typeof event.type === "string" ? event.type : "";
+
+  if (type === "stream_event") {
+    const inner =
+      event.event && typeof event.event === "object"
+        ? (event.event as Record<string, unknown>)
+        : null;
+    if (!inner) {
+      return null;
+    }
+    if (inner.type === "content_block_delta") {
+      const delta =
+        inner.delta && typeof inner.delta === "object"
+          ? (inner.delta as Record<string, unknown>)
+          : null;
+      if (!delta) {
+        return null;
+      }
+      if (delta.type === "text_delta" && typeof delta.text === "string" && delta.text) {
+        return { kind: "delta", text: delta.text };
+      }
+      if (
+        delta.type === "thinking_delta" &&
+        typeof delta.thinking === "string" &&
+        delta.thinking
+      ) {
+        return { kind: "thinking", thinking: delta.thinking };
+      }
+      return null;
+    }
+    if (inner.type === "content_block_start") {
+      const block =
+        inner.content_block && typeof inner.content_block === "object"
+          ? (inner.content_block as Record<string, unknown>)
+          : null;
+      if (block && block.type === "tool_use") {
+        // The stub carries an empty input; `assistant` upgrades the same id.
+        const stub: Record<string, unknown> = { content_block: block };
+        return { kind: "tool", actions: actionsFromAgentEvent(stub) };
+      }
+      if (block && block.type === "text" && typeof block.text === "string" && block.text) {
+        return { kind: "delta", text: block.text };
+      }
+      return null;
+    }
+    if (inner.type === "content_block_stop" || inner.type === "message_stop") {
+      return { kind: "unknown" };
+    }
+    return null;
+  }
+
+  if (type === "assistant") {
+    const message =
+      event.message && typeof event.message === "object"
+        ? (event.message as Record<string, unknown>)
+        : null;
+    const content = Array.isArray(message?.content) ? message!.content : [];
+    let text = "";
+    let thinking = "";
+    for (const block of content) {
+      if (!block || typeof block !== "object") {
+        continue;
+      }
+      const record = block as Record<string, unknown>;
+      if (record.type === "text" && typeof record.text === "string") {
+        text += record.text;
+      } else if (record.type === "thinking" && typeof record.thinking === "string") {
+        thinking += record.thinking;
+      }
+    }
+    const actions = actionsFromAgentEvent({ message: { content } });
+    if (!text && !thinking && actions.length === 0) {
+      return null;
+    }
+    return {
+      kind: "answer",
+      text: text || undefined,
+      thinking: thinking || undefined,
+      actions: actions.length > 0 ? actions : undefined,
+    };
+  }
+
+  if (type === "user") {
+    const actions = toolResultsFromAgentEvent(event);
+    if (actions.length === 0) {
+      return null;
+    }
+    return { kind: "tool", actions };
+  }
+
+  if (type === "result") {
+    const result =
+      typeof event.result === "string" && event.result.trim() ? event.result : undefined;
+    const failed = typeof event.subtype === "string" && event.subtype !== "success";
+    return { kind: "result", result, completed: true, done: true, failed };
+  }
+
+  if (type === "turn_end" || event.subtype === "success") {
+    return { kind: "done", done: true };
+  }
+
+  return null;
+}
+
+/** Legacy `{delta}` / `{text}` frames that predate `stream_event`. */
+export function legacyTextDelta(event: Record<string, unknown>): string {
+  if (typeof event.delta === "string") {
+    return event.delta;
+  }
+  if (typeof event.text === "string") {
+    return event.text;
+  }
+  return "";
+}
+
+/**
+ * Append a streamed fragment without glueing it onto a block that the
+ * `assistant` frame already inserted (cumulative vs incremental emitters).
+ */
+export function appendStreamedText(current: string, fragment: string): string {
+  if (!current) {
+    return fragment;
+  }
+  if (current.endsWith(fragment)) {
+    return current;
+  }
+  return current + fragment;
+}
+
+/** Flatten a `tool_result` content payload (string or block array) to text. */
+export function flattenToolResultText(content: unknown): string {
+  if (typeof content === "string") {
+    return content;
+  }
+  if (!Array.isArray(content)) {
+    if (content && typeof content === "object") {
+      const record = content as Record<string, unknown>;
+      if (typeof record.text === "string") {
+        return record.text;
+      }
+      if (typeof record.output === "string") {
+        return record.output;
+      }
+    }
+    return "";
+  }
+  const parts: string[] = [];
+  for (const block of content) {
+    if (typeof block === "string") {
+      parts.push(block);
+      continue;
+    }
+    if (block && typeof block === "object") {
+      const record = block as Record<string, unknown>;
+      if (typeof record.text === "string") {
+        parts.push(record.text);
+      } else if (typeof record.content === "string") {
+        parts.push(record.content);
+      } else if (record.content !== undefined) {
+        parts.push(flattenToolResultText(record.content));
+      }
+    }
+  }
+  return parts.filter((part) => part.length > 0).join("\n").trim();
+}
+
+export interface TodoItem {
+  content: string;
+  status: "pending" | "in_progress" | "completed";
+  activeForm?: string;
+}
+
+/** Normalize `TodoWrite` input into the compact task bar model. */
+export function todosFromToolInput(input: Record<string, unknown>): TodoItem[] {
+  const source = Array.isArray(input.todos) ? input.todos : [];
+  const todos: TodoItem[] = [];
+  for (const entry of source) {
+    if (!entry || typeof entry !== "object") {
+      continue;
+    }
+    const record = entry as Record<string, unknown>;
+    const content = typeof record.content === "string" ? record.content.trim() : "";
+    if (!content) {
+      continue;
+    }
+    const status =
+      record.status === "completed" || record.status === "in_progress"
+        ? record.status
+        : "pending";
+    todos.push({
+      content,
+      status,
+      activeForm: typeof record.activeForm === "string" ? record.activeForm : undefined,
+    });
+  }
+  return todos;
+}
+
+/**
+ * Progress + current task for the compact todo bar header.
+ */
+export function todoProgress(todos: readonly TodoItem[]): {
+  done: number;
+  total: number;
+  current: string;
+} {
+  let done = 0;
+  let current = "";
+  for (const todo of todos) {
+    if (todo.status === "completed") {
+      done += 1;
+    } else if (todo.status === "in_progress" && !current) {
+      current = todo.activeForm?.trim() || todo.content;
+    }
+  }
+  if (!current) {
+    const next = todos.find((todo) => todo.status === "pending");
+    current = next ? next.content : done === todos.length ? "全部完成" : "";
+  }
+  return { done, total: todos.length, current };
+}
+
+export interface TodoBarProps {
+  todos: readonly TodoItem[];
+  open?: boolean;
+  defaultOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  onDismiss?: () => void;
+}
+
+/**
+ * Compact collapsible task bar docked above the composer. Status marks are
+ * inline SVG; no emoji, no native select.
+ */
+export function TodoBar({ todos, open, defaultOpen = false, onOpenChange, onDismiss }: TodoBarProps) {
+  const [internalOpen, setInternalOpen] = useState(defaultOpen);
+  const expanded = open ?? internalOpen;
+  if (todos.length === 0) {
+    return null;
+  }
+  const progress = todoProgress(todos);
+  const toggle = () => {
+    const next = !expanded;
+    if (open === undefined) {
+      setInternalOpen(next);
+    }
+    onOpenChange?.(next);
+  };
+  return (
+    <section
+      className="lunac-todo-bar"
+      data-testid="todo-bar"
+      data-open={expanded ? "true" : "false"}
+      aria-label="任务进度"
+    >
+      <div className="lunac-todo-bar__head">
+        <span className="lunac-todo-bar__mark" aria-hidden="true">
+          <svg
+            width="12"
+            height="12"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <path d="M4 6h16" />
+            <path d="M4 12h10" />
+            <path d="M4 18h7" />
+          </svg>
+        </span>
+        <button
+          type="button"
+          className="lunac-todo-bar__toggle"
+          aria-expanded={expanded}
+          aria-label={`任务进度 ${progress.done} / ${progress.total}`}
+          onClick={toggle}
+        >
+          <span className="lunac-todo-bar__current" title={progress.current}>
+            {progress.current || "任务"}
+          </span>
+          <span className="lunac-todo-bar__count">
+            {progress.done} / {progress.total}
+          </span>
+          <svg
+            className="lunac-todo-bar__chevron"
+            width="10"
+            height="10"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M6 9l6 6l6-6" />
+          </svg>
+        </button>
+        {onDismiss ? (
+          <button
+            type="button"
+            className="lunac-todo-bar__dismiss"
+            aria-label="收起任务进度"
+            onClick={onDismiss}
+          >
+            <svg
+              width="11"
+              height="11"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              aria-hidden="true"
+            >
+              <path d="M6 6l12 12" />
+              <path d="M18 6L6 18" />
+            </svg>
+          </button>
+        ) : null}
+      </div>
+      {expanded ? (
+        <ul className="lunac-todo-bar__list">
+          {todos.map((todo, position) => (
+            <li
+              key={`${position}:${todo.content}`}
+              className="lunac-todo-bar__item"
+              data-status={todo.status}
+            >
+              <span className="lunac-todo-bar__icon" aria-hidden="true">
+                {todo.status === "completed" ? (
+                  <svg
+                    width="12"
+                    height="12"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.4"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="M4 12l5 5L20 6" />
+                  </svg>
+                ) : todo.status === "in_progress" ? (
+                  <svg
+                    width="12"
+                    height="12"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                  >
+                    <circle cx="12" cy="12" r="8" strokeDasharray="3 3" />
+                    <path d="M12 8v4l3 2" />
+                  </svg>
+                ) : (
+                  <svg
+                    width="12"
+                    height="12"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                  >
+                    <circle cx="12" cy="12" r="8" />
+                  </svg>
+                )}
+              </span>
+              <span className="lunac-todo-bar__text">{todo.content}</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </section>
+  );
+}
+
+/** Inline checklist icon: filled tick, animated ring, or open ring. */
+function InlineTodoIcon({ status }: { status: TodoItem["status"] }) {
+  if (status === "completed") {
+    return (
+      <svg
+        width="13"
+        height="13"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <circle cx="12" cy="12" r="9" />
+        <path d="M8 12.5l2.5 2.5L16 9.5" />
+      </svg>
+    );
+  }
+  if (status === "in_progress") {
+    return (
+      <svg
+        className="lunac-inline-todo__spinner"
+        width="13"
+        height="13"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2.2"
+        strokeLinecap="round"
+        aria-hidden="true"
+      >
+        <circle cx="12" cy="12" r="9" opacity="0.28" />
+        <path d="M21 12a9 9 0 0 0-9-9" />
+      </svg>
+    );
+  }
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="9" />
+    </svg>
+  );
+}
+
+export interface InlineTodoCardProps {
+  todos: readonly TodoItem[];
+  /** True while the owning turn is still streaming. */
+  streaming?: boolean;
+  /** Overrides the automatic expand/collapse decision (used for the toggle). */
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+}
+
+/**
+ * Antigravity-style step card rendered INLINE inside the assistant turn.
+ *
+ * Expanded by default while the turn streams (top capsule shows `n/m 步` with a
+ * live spinner plus the full checklist); once the turn finishes it collapses to
+ * a single compact capsule right in the conversation stream, and clicking that
+ * capsule re-opens it to review the past steps.
+ */
+export function InlineTodoCard({ todos, streaming = false, open, onOpenChange }: InlineTodoCardProps) {
+  const [internalOpen, setInternalOpen] = useState<boolean | null>(null);
+  if (todos.length === 0) {
+    return null;
+  }
+  const progress = todoProgress(todos);
+  const expanded = open ?? internalOpen ?? streaming;
+  const toggle = () => {
+    const next = !expanded;
+    if (open === undefined) {
+      setInternalOpen(next);
+    }
+    onOpenChange?.(next);
+  };
+  const done = progress.done === progress.total;
+  const capsule = streaming
+    ? `${progress.done}/${progress.total} 步`
+    : `已完成 ${progress.done}/${progress.total} 步`;
+  return (
+    <section
+      className="lunac-inline-todo"
+      data-testid="inline-todo"
+      data-open={expanded ? "true" : "false"}
+      data-streaming={streaming ? "true" : "false"}
+      aria-label="任务步骤"
+    >
+      <button
+        type="button"
+        className="lunac-inline-todo__capsule"
+        aria-expanded={expanded}
+        aria-label={`${capsule}${progress.current ? ` · ${progress.current}` : ""}`}
+        onClick={toggle}
+      >
+        <span className="lunac-inline-todo__capsule-icon" aria-hidden="true">
+          {streaming && !done ? (
+            <svg
+              className="lunac-inline-todo__spinner"
+              width="12"
+              height="12"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.4"
+              strokeLinecap="round"
+            >
+              <circle cx="12" cy="12" r="9" opacity="0.28" />
+              <path d="M21 12a9 9 0 0 0-9-9" />
+            </svg>
+          ) : (
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M4 12.5l5 5L20 6.5" />
+            </svg>
+          )}
+        </span>
+        <span className="lunac-inline-todo__capsule-count">{capsule}</span>
+        <svg
+          className="lunac-inline-todo__chevron"
+          width="10"
+          height="10"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M9 6l6 6l-6 6" />
+        </svg>
+      </button>
+      {expanded ? (
+        <ul className="lunac-inline-todo__list">
+          {todos.map((todo, position) => (
+            <li
+              key={`${position}:${todo.content}`}
+              className="lunac-inline-todo__item"
+              data-status={todo.status}
+            >
+              <span className="lunac-inline-todo__icon" aria-hidden="true">
+                <InlineTodoIcon status={todo.status} />
+              </span>
+              <span className="lunac-inline-todo__text">
+                {todo.status === "in_progress" ? todo.activeForm?.trim() || todo.content : todo.content}
+              </span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </section>
+  );
 }
 
 function actionKindForTool(name: string): ChatActionKind {
   const tool = name.toLowerCase();
-  if (
-    tool.includes("edit") ||
-    tool.includes("write") ||
-    tool.includes("patch") ||
-    tool.includes("replace")
-  ) {
+  if (EDIT_TOOLS.has(tool)) {
     return "edit";
   }
   if (
+    RUN_TOOLS.has(tool) ||
     tool.includes("bash") ||
     tool.includes("shell") ||
-    tool.includes("cmd") ||
     tool.includes("terminal") ||
     tool === "run"
   ) {
@@ -163,13 +1042,17 @@ function actionKindForTool(name: string): ChatActionKind {
 
 /**
  * Fold a stream-json `tool_use` block into an action. Accepts the raw event,
- * a `content_block`, or an assistant message carrying content blocks.
+ * a `content_block`, or an assistant message carrying content blocks. A block
+ * without `input` (from `content_block_start`) becomes a `running` stub that
+ * the later `assistant` frame upgrades.
  */
 export function actionsFromAgentEvent(event: Record<string, unknown>): ChatAction[] {
   const blocks: Record<string, unknown>[] = [];
   const contentBlock = event.content_block;
   if (contentBlock && typeof contentBlock === "object") {
     blocks.push(contentBlock as Record<string, unknown>);
+  } else if (event.content && typeof event.content === "object" && !Array.isArray(event.content)) {
+    blocks.push(event.content as Record<string, unknown>);
   }
   const message = event.message;
   if (message && typeof message === "object") {
@@ -187,7 +1070,8 @@ export function actionsFromAgentEvent(event: Record<string, unknown>): ChatActio
   }
 
   const actions: ChatAction[] = [];
-  blocks.forEach((block, index) => {
+  let visibleIndex = 0;
+  blocks.forEach((block) => {
     if (block.type !== "tool_use") {
       return;
     }
@@ -196,36 +1080,127 @@ export function actionsFromAgentEvent(event: Record<string, unknown>): ChatActio
       block.input && typeof block.input === "object"
         ? (block.input as Record<string, unknown>)
         : {};
-    const target = toolTarget(input, name);
+    const hasInput = Object.keys(input).length > 0;
+    const label = actionLabelForTool(name);
+    if (label === null) {
+      // TodoWrite feeds the compact task bar; the stream stays clean.
+      const todos = todosFromToolInput(input);
+      if (todos.length > 0) {
+        chatTodoSink(todos);
+      }
+      return;
+    }
+    const target = toolTarget(input);
     const kind = actionKindForTool(name);
     const id =
       typeof block.id === "string" && block.id
         ? block.id
-        : `tool:${name}:${target}:${index}`;
+        : `tool:${name}:${visibleIndex}`;
+    visibleIndex += 1;
+    const command = kind === "run" ? commandFromInput(input) : "";
     actions.push({
       id,
       kind,
-      target,
-      raw: JSON.stringify(input, null, 2),
+      target: cleanTarget(command || target || name),
+      tool: name,
+      label: label || undefined,
+      raw: hasInput ? JSON.stringify(input, null, 2) : undefined,
+      command: command || undefined,
+      status: "running",
       diffPath: kind === "edit" && typeof input.file_path === "string" ? input.file_path : undefined,
     });
   });
   return actions;
 }
 
-/** Append actions without duplicating an id already present on the turn. */
-export function mergeChatActions(
-  existing: readonly ChatAction[] | undefined,
-  incoming: readonly ChatAction[],
-): ChatAction[] {
-  const merged = [...(existing ?? [])];
-  const seen = new Set(merged.map((action) => action.id));
-  for (const action of incoming) {
-    if (seen.has(action.id)) {
+/**
+ * `user` frames carry `tool_result` blocks whose `tool_use_id` matches the
+ * action id emitted earlier. Returns the status/output patch per tool id.
+ */
+export function toolResultsFromAgentEvent(
+  event: Record<string, unknown>,
+): Array<Partial<ChatAction> & Pick<ChatAction, "id">> {
+  const message = event.message;
+  if (!message || typeof message !== "object") {
+    return [];
+  }
+  const content = (message as Record<string, unknown>).content;
+  if (!Array.isArray(content)) {
+    return [];
+  }
+  const results: Array<Partial<ChatAction> & Pick<ChatAction, "id">> = [];
+  for (const block of content) {
+    if (!block || typeof block !== "object") {
       continue;
     }
-    seen.add(action.id);
-    merged.push(action);
+    const record = block as Record<string, unknown>;
+    if (record.type !== "tool_result") {
+      continue;
+    }
+    const id = typeof record.tool_use_id === "string" ? record.tool_use_id : "";
+    if (!id) {
+      continue;
+    }
+    const isError = Boolean(record.is_error);
+    const output = flattenToolResultText(record.content);
+    results.push({
+      id,
+      output: output || (isError ? "（工具没有返回内容）" : ""),
+      status: isError ? "error" : "done",
+      isError,
+    });
+  }
+  return results;
+}
+
+const UNDEFINED_KEYS: ReadonlySet<string> = new Set([
+  "raw",
+  "command",
+  "output",
+  "diffPath",
+  "label",
+  "tool",
+  "additions",
+  "deletions",
+  "diffLine",
+]);
+
+/** Patch keys that only exist to satisfy the `ChatAction` shape. */
+const STRUCTURAL_KEYS: ReadonlySet<string> = new Set(["id"]);
+
+/**
+ * Append actions, MERGING any incoming action that reuses an existing id.
+ * The stream emits the same tool three times (`content_block_start` with an
+ * empty input, the full `assistant` block, then the `user` tool_result), so an
+ * id seen twice must update in place instead of being dropped.
+ */
+export function mergeChatActions(
+  existing: readonly ChatAction[] | undefined,
+  incoming: ReadonlyArray<Partial<ChatAction> & Pick<ChatAction, "id">>,
+): ChatAction[] {
+  const merged = [...(existing ?? [])];
+  const index = new Map<string, number>();
+  merged.forEach((action, position) => index.set(action.id, position));
+  for (const action of incoming) {
+    const position = index.get(action.id);
+    if (position === undefined) {
+      const created: ChatAction = { kind: "analyze", target: "", ...action };
+      index.set(action.id, merged.length);
+      merged.push(created);
+      continue;
+    }
+    const previous = merged[position];
+    const next: ChatAction = { ...previous };
+    for (const [key, value] of Object.entries(action)) {
+      if (STRUCTURAL_KEYS.has(key) || value === undefined) {
+        continue;
+      }
+      if (UNDEFINED_KEYS.has(key) && !value) {
+        continue;
+      }
+      (next as unknown as Record<string, unknown>)[key] = value;
+    }
+    merged[position] = next;
   }
   return merged;
 }
@@ -256,11 +1231,20 @@ export function ActionStream({ actions, onOpenDiff }: ActionStreamProps) {
     <div className="lunac-action-stream" data-testid="action-stream">
       {actions.map((action) => {
         const open = openIds.has(action.id);
+        // A run row always expands to the real command + its tool_result.
+        const body = open
+          ? action.kind === "run"
+            ? action.command || action.output
+              ? null
+              : action.raw
+            : action.raw
+          : undefined;
         return (
           <div
             key={action.id}
             className="lunac-action-row"
             data-kind={action.kind}
+            data-status={action.status ?? "done"}
             data-open={open ? "true" : "false"}
           >
             <button
@@ -272,6 +1256,15 @@ export function ActionStream({ actions, onOpenDiff }: ActionStreamProps) {
             >
               <span className="lunac-action-row__dot" aria-hidden="true" />
               <span className="lunac-action-row__text">{formatActionSummary(action)}</span>
+              {action.status === "running" ? (
+                <span className="lunac-action-row__status" aria-hidden="true">
+                  执行中
+                </span>
+              ) : action.status === "error" ? (
+                <span className="lunac-action-row__status" data-error="true">
+                  失败
+                </span>
+              ) : null}
               <svg
                 className="lunac-action-row__chevron"
                 width="10"
@@ -297,9 +1290,28 @@ export function ActionStream({ actions, onOpenDiff }: ActionStreamProps) {
                 差异
               </button>
             ) : null}
-            {open && action.raw ? (
+            {open && action.command ? (
+              <pre
+                className="lunac-action-row__raw"
+                data-testid={`action-command-${action.id}`}
+                aria-label="完整命令"
+              >
+                {action.command}
+              </pre>
+            ) : null}
+            {open && action.output ? (
+              <pre
+                className="lunac-action-row__raw lunac-action-row__output"
+                data-testid={`action-output-${action.id}`}
+                data-error={action.isError ? "true" : "false"}
+                aria-label="执行输出"
+              >
+                {action.output}
+              </pre>
+            ) : null}
+            {body ? (
               <pre className="lunac-action-row__raw" data-testid={`action-raw-${action.id}`}>
-                {action.raw}
+                {body}
               </pre>
             ) : null}
           </div>
@@ -440,9 +1452,445 @@ interface TurnViewProps {
   onOpenFile?: (path: string) => void;
   onOpenUrl?: (url: string) => void;
   onOpenDiff?: (path: string, line?: number) => void;
+  onOpenAttachmentFile?: (path: string) => void;
   onCopy?: (turn: ChatTurn) => void;
   onFork?: (turn: ChatTurn) => void;
   onRetryError?: () => void;
+}
+
+export interface InStreamThinkingProps {
+  thinking?: string;
+  completed: boolean;
+}
+
+/**
+ * Live reasoning block rendered INSIDE the active turn, under the user bubble
+ * and above the actions: a `思考中...` line that stays one row until the user
+ * expands it. Once the turn completes it retitles to `思考过程`.
+ */
+export function InStreamThinking({ thinking, completed }: InStreamThinkingProps) {
+  const [open, setOpen] = useState(false);
+  const text = thinking?.trim() ?? "";
+  if (completed && !text) {
+    return null;
+  }
+  const title = completed ? "思考过程" : "思考中...";
+  return (
+    <div
+      className="lunac-turn-thinking"
+      data-testid="turn-thinking"
+      data-completed={completed ? "true" : "false"}
+      data-open={open ? "true" : "false"}
+    >
+      <button
+        type="button"
+        className="lunac-turn-thinking__head"
+        aria-expanded={open}
+        aria-label={text ? `${title}，共 ${text.length} 字` : title}
+        disabled={!text}
+        onClick={() => setOpen((current) => !current)}
+      >
+        <span className="lunac-turn-thinking__pulse" aria-hidden="true" />
+        <span className="lunac-turn-thinking__title">{title}</span>
+        {text && !open ? (
+          <span className="lunac-turn-thinking__preview">{summarizeThinking(text, 60)}</span>
+        ) : null}
+        {text ? (
+          <svg
+            className="lunac-turn-thinking__chevron"
+            width="10"
+            height="10"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M6 9l6 6l6-6" />
+          </svg>
+        ) : null}
+      </button>
+      {open && text ? (
+        <pre className="lunac-turn-thinking__body" data-testid="turn-thinking-body">
+          {text}
+        </pre>
+      ) : null}
+    </div>
+  );
+}
+
+export interface SelectionCapsuleProps {
+  excerpt: string;
+  rect: { top: number; left: number; width: number };
+  onQuote?: () => void;
+  onSideChat?: () => void;
+  onDismiss: () => void;
+}
+
+/**
+ * Dark floating capsule above a highlighted passage: `引用` drops a structured
+ * quote chip into the composer, `侧对话` hands the passage to the side chat tab
+ * in the preview workspace. Inline SVG only.
+ */
+export function SelectionCapsule({
+  excerpt,
+  rect,
+  onQuote,
+  onSideChat,
+  onDismiss,
+}: SelectionCapsuleProps) {
+  const left = Math.max(8, rect.left + rect.width / 2);
+  const top = Math.max(8, rect.top - 8);
+  return (
+    <div
+      className="lunac-selection-capsule"
+      data-testid="selection-capsule"
+      style={{ top, left, transform: "translate(-50%, -100%)" }}
+      role="toolbar"
+      aria-label="选中文字操作"
+    >
+      {onQuote ? (
+        <button
+          type="button"
+          className="lunac-selection-capsule__action"
+          aria-label="引用这段文字"
+          title={excerpt}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={onQuote}
+        >
+          <svg
+            width="12"
+            height="12"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M9 7H6a2 2 0 0 0-2 2v3a2 2 0 0 0 2 2h1v2a2 2 0 0 1-2 2" />
+            <path d="M19 7h-3a2 2 0 0 0-2 2v3a2 2 0 0 0 2 2h1v2a2 2 0 0 1-2 2" />
+          </svg>
+          <span>引用</span>
+        </button>
+      ) : null}
+      {onSideChat ? (
+        <button
+          type="button"
+          className="lunac-selection-capsule__action"
+          aria-label="在侧对话中继续"
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={onSideChat}
+        >
+          <svg
+            width="12"
+            height="12"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <rect x="3" y="4" width="18" height="16" rx="2" />
+            <path d="M12 4v16" />
+            <path d="M16 9h2" />
+            <path d="M16 13h2" />
+          </svg>
+          <span>侧对话</span>
+        </button>
+      ) : null}
+      <button
+        type="button"
+        className="lunac-selection-capsule__close"
+        aria-label="关闭选中操作"
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={onDismiss}
+      >
+        <svg
+          width="10"
+          height="10"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          aria-hidden="true"
+        >
+          <path d="M6 6l12 12" />
+          <path d="M18 6L6 18" />
+        </svg>
+      </button>
+    </div>
+  );
+}
+
+/** Prefix a legacy turn used to prepend when it carried attachments. */
+export const LEGACY_ATTACHMENT_HEADER = "[附件]";
+
+/** Image extensions used when a legacy attachment block carries no flag. */
+const ATTACHMENT_IMAGE_EXTENSIONS: ReadonlySet<string> = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".bmp",
+  ".webp",
+  ".svg",
+  ".ico",
+  ".tif",
+  ".tiff",
+  ".heic",
+  ".avif",
+]);
+
+function attachmentFileName(path: string): string {
+  const parts = path.replace(/\\/g, "/").split("/").filter(Boolean);
+  return parts[parts.length - 1] ?? path;
+}
+
+/** True when the path (or a data URL) looks like an image. */
+export function isImageAttachmentPath(path: string): boolean {
+  const value = path.trim().toLowerCase();
+  if (!value) {
+    return false;
+  }
+  if (value.startsWith("data:image/") || value.startsWith("blob:")) {
+    return true;
+  }
+  const query = value.search(/[?#]/);
+  const clean = query >= 0 ? value.slice(0, query) : value;
+  const dot = clean.lastIndexOf(".");
+  return dot >= 0 && ATTACHMENT_IMAGE_EXTENSIONS.has(clean.slice(dot));
+}
+
+/** Readable thumbnail source for a persisted attachment (path or data URL). */
+function attachmentPreviewSource(attachment: ChatTurnAttachment): string {
+  if (attachment.previewUrl && attachment.previewUrl.trim()) {
+    return attachment.previewUrl;
+  }
+  if (/^(data|blob|https?|file):/i.test(attachment.path)) {
+    return attachment.path;
+  }
+  return `file:///${encodeURI(attachment.path.replace(/\\/g, "/")).replace(/#/g, "%23")}`;
+}
+
+/**
+ * Strip a legacy `[附件]\n- ...\n\n` prefix from a stored question and recover
+ * the attachments it described, so raw `[附件]` text never reaches the bubble.
+ */
+export function splitLegacyAttachmentPrefix(question: string): {
+  text: string;
+  attachments: ChatTurnAttachment[];
+} {
+  const source = question ?? "";
+  const trimmedStart = source.replace(/^\s+/, "");
+  if (!trimmedStart.startsWith(LEGACY_ATTACHMENT_HEADER)) {
+    return { text: source, attachments: [] };
+  }
+  const lines = trimmedStart.split(/\r?\n/);
+  // Line 0 is the header; every following `- ` line is an attachment entry.
+  const entries: string[] = [];
+  let cursor = 1;
+  for (; cursor < lines.length; cursor += 1) {
+    const line = lines[cursor].trim();
+    if (!line) {
+      cursor += 1;
+      break;
+    }
+    if (!line.startsWith("-")) {
+      break;
+    }
+    entries.push(line.replace(/^-\s*/, "").trim());
+  }
+  if (entries.length === 0) {
+    return { text: source, attachments: [] };
+  }
+  const attachments: ChatTurnAttachment[] = entries.map((entry, index) => {
+    // `name (absolute path)` is the shape `withAttachmentContext` writes.
+    const match = /^(.*?)\s+\((.+)\)$/.exec(entry);
+    const name = (match ? match[1] : entry).trim();
+    const path = (match ? match[2] : entry).trim();
+    return {
+      id: `legacy-att-${index}`,
+      path: path || name,
+      name: attachmentFileName(name) || name,
+      isImage: isImageAttachmentPath(path || name),
+    };
+  });
+  return { text: lines.slice(cursor).join("\n").trim(), attachments };
+}
+
+/** Turn attachments win; recovered legacy entries only fill the gap. */
+export function mergeTurnAttachments(
+  attachments: readonly ChatTurnAttachment[] | undefined,
+  fallback: readonly ChatTurnAttachment[] = [],
+): ChatTurnAttachment[] {
+  const source = attachments && attachments.length > 0 ? attachments : fallback;
+  const seen = new Set<string>();
+  const merged: ChatTurnAttachment[] = [];
+  for (const attachment of source) {
+    const key = `${attachment.path}|${attachment.name}`.toLowerCase();
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    merged.push({
+      ...attachment,
+      name: attachment.name || attachmentFileName(attachment.path),
+      isImage: attachment.isImage ?? isImageAttachmentPath(attachment.previewUrl || attachment.path),
+    });
+  }
+  return merged;
+}
+
+/** Large file-type glyph for a non-image attachment bubble. */
+function AttachmentFileGlyph({ name }: { name: string }) {
+  const dot = name.lastIndexOf(".");
+  const extension = dot >= 0 ? name.slice(dot + 1).toUpperCase().slice(0, 4) : "";
+  return (
+    <svg
+      width="28"
+      height="28"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
+      <path d="M14 3v5h5" />
+      {extension ? (
+        <text
+          x="12"
+          y="17.5"
+          textAnchor="middle"
+          fontSize="5.4"
+          fontWeight="700"
+          fill="currentColor"
+          stroke="none"
+        >
+          {extension}
+        </text>
+      ) : (
+        <>
+          <path d="M8.5 14h7" />
+          <path d="M8.5 17h4.5" />
+        </>
+      )}
+    </svg>
+  );
+}
+
+export interface TurnAttachmentsProps {
+  attachments: readonly ChatTurnAttachment[];
+  onOpenImage?: (attachment: ChatTurnAttachment) => void;
+  onOpenFile?: (path: string) => void;
+}
+
+/**
+ * Attachment strip ABOVE the question bubble: image thumbnails open the in-chat
+ * lightbox, file bubbles open the file as a preview workspace tab.
+ */
+export function TurnAttachments({ attachments, onOpenImage, onOpenFile }: TurnAttachmentsProps) {
+  if (attachments.length === 0) {
+    return null;
+  }
+  return (
+    <div className="lunac-turn__attachments" data-testid="turn-attachments" aria-label="附件">
+      {attachments.map((attachment, index) => {
+        const key = attachment.id ?? `${attachment.path}:${index}`;
+        const title = attachment.path || attachment.name;
+        if (attachment.isImage) {
+          return (
+            <button
+              key={key}
+              type="button"
+              className="lunac-turn__att-thumb"
+              data-testid="turn-attachment-thumb"
+              aria-label={`预览图片 ${attachment.name}`}
+              title={title}
+              onClick={() => onOpenImage?.(attachment)}
+            >
+              <img src={attachmentPreviewSource(attachment)} alt={attachment.name} />
+            </button>
+          );
+        }
+        return (
+          <button
+            key={key}
+            type="button"
+            className="lunac-turn__att-file"
+            data-testid="turn-attachment-file"
+            aria-label={`打开文件 ${attachment.name}`}
+            title={title}
+            onClick={() => onOpenFile?.(attachment.path)}
+          >
+            <span className="lunac-turn__att-file-icon" aria-hidden="true">
+              <AttachmentFileGlyph name={attachment.name} />
+            </span>
+            <span className="lunac-turn__att-file-name">{attachment.name}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+export interface ChatImageLightboxProps {
+  attachment: ChatTurnAttachment;
+  onClose: () => void;
+}
+
+/** Floating image preview INSIDE the chat area; Esc or `×` closes it. */
+export function ChatImageLightbox({ attachment, onClose }: ChatImageLightboxProps) {
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+  return (
+    <div
+      className="lunac-chat-lightbox"
+      data-testid="chat-lightbox"
+      role="dialog"
+      aria-modal="false"
+      aria-label={`图片预览 ${attachment.name}`}
+      onClick={onClose}
+    >
+      <div className="lunac-chat-lightbox__panel" onClick={(event) => event.stopPropagation()}>
+        <header className="lunac-chat-lightbox__head">
+          <span className="lunac-chat-lightbox__name" title={attachment.path}>
+            {attachment.name}
+          </span>
+          <button
+            type="button"
+            className="lunac-chat-lightbox__close"
+            aria-label="关闭图片预览"
+            onClick={onClose}
+          >
+            ×
+          </button>
+        </header>
+        <div className="lunac-chat-lightbox__stage">
+          <img src={attachmentPreviewSource(attachment)} alt={attachment.name} />
+        </div>
+        <div className="lunac-chat-lightbox__path" title={attachment.path}>
+          {attachment.path}
+        </div>
+      </div>
+    </div>
+  );
 }
 
 function TurnView({
@@ -450,12 +1898,16 @@ function TurnView({
   onOpenFile,
   onOpenUrl,
   onOpenDiff,
+  onOpenAttachmentFile,
   onCopy,
   onFork,
   onRetryError,
 }: TurnViewProps) {
   const answer = useThrottledText(turn.answer, !turn.completed);
   const actions = turnActions(turn);
+  const cleaned = splitLegacyAttachmentPrefix(turn.user ?? "");
+  const attachments = mergeTurnAttachments(turn.attachments, cleaned.attachments);
+  const [lightbox, setLightbox] = useState<ChatTurnAttachment | null>(null);
   const stats: string[] = [];
   if (turn.tokens !== undefined) {
     stats.push(`${Math.max(0, Math.round(turn.tokens))} tokens`);
@@ -475,12 +1927,29 @@ function TurnView({
       data-revision={turn.revision}
       data-completed={turn.completed ? "true" : "false"}
     >
-      {turn.user ? <div className="lunac-chat-turn__user">{turn.user}</div> : null}
+      {attachments.length > 0 ? (
+        <TurnAttachments
+          attachments={attachments}
+          onOpenImage={(attachment) => setLightbox(attachment)}
+          onOpenFile={(path) => onOpenAttachmentFile?.(path)}
+        />
+      ) : null}
+      {cleaned.text ? <div className="lunac-chat-turn__user">{cleaned.text}</div> : null}
+      {lightbox ? (
+        <ChatImageLightbox attachment={lightbox} onClose={() => setLightbox(null)} />
+      ) : null}
+      <InStreamThinking thinking={turn.thinking} completed={Boolean(turn.completed)} />
       {turn.error ? <ChatErrorCard error={turn.error} onRetry={onRetryError} /> : null}
       {turn.processCount && turn.processCount > 0 ? (
         <TurnProcessCollapse count={turn.processCount}>{turn.process}</TurnProcessCollapse>
       ) : null}
-      <ActionStream actions={actions} onOpenDiff={onOpenDiff} />
+      <ActionStream
+        actions={actions}
+        onOpenDiff={(path, line) => onOpenDiff?.(path, line)}
+      />
+      {turn.todos && turn.todos.length > 0 ? (
+        <InlineTodoCard todos={turn.todos} streaming={!turn.completed} />
+      ) : null}
       <div className="lunac-chat-turn__answer">
         <ChatMarkdown text={answer} onOpenFile={onOpenFile} onOpenUrl={onOpenUrl} />
       </div>
@@ -495,7 +1964,7 @@ function TurnView({
             aria-label={`复制回答 ${turn.id}`}
             onClick={() => onCopy?.(turn)}
           >
-            Copy
+            复制
           </button>
           <button
             type="button"
@@ -503,7 +1972,7 @@ function TurnView({
             aria-label={`分叉回答 ${turn.id}`}
             onClick={() => onFork?.(turn)}
           >
-            Fork
+            分支
           </button>
           {stats.length > 0 ? (
             <span className="lunac-chat-turn__stats">· {stats.join(" · ")}</span>
@@ -521,7 +1990,13 @@ const MemoizedTurn = memo(
     previous.turn.revision === next.turn.revision &&
     previous.sessionId === next.sessionId &&
     previous.onOpenDiff === next.onOpenDiff &&
-    previous.onRetryError === next.onRetryError,
+    previous.onOpenAttachmentFile === next.onOpenAttachmentFile &&
+    previous.onRetryError === next.onRetryError &&
+    previous.turn.user === next.turn.user &&
+    previous.turn.attachments === next.turn.attachments &&
+    previous.turn.answer === next.turn.answer &&
+    previous.turn.todos === next.turn.todos &&
+    previous.turn.completed === next.turn.completed,
 );
 
 export function ChatStream({
@@ -534,19 +2009,113 @@ export function ChatStream({
   onOpenFile,
   onOpenUrl,
   onOpenDiff,
+  onOpenAttachmentFile,
   onCopy,
   onFork,
   onRetryError,
+  onQuoteSelection,
+  onSideChatSelection,
 }: ChatStreamProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
+  const streamRef = useRef<HTMLDivElement>(null);
   const lastScrollTop = useRef(0);
   const [showBottom, setShowBottom] = useState(false);
   const [epoch, setEpoch] = useState(0);
+  const [selection, setSelection] = useState<
+    (ChatSelection & { rect: { top: number; left: number; width: number } }) | null
+  >(null);
+  const selectionEnabled = Boolean(onQuoteSelection || onSideChatSelection);
 
   useEffect(() => {
     // Switch/hide invalidates every memoized turn below this point.
     setEpoch((value) => value + 1);
   }, [sessionId, visible]);
+
+  /**
+   * Read the live selection, keep it only when it sits inside one `.lunac-chat-turn`,
+   * and anchor the capsule just above its first line.
+   */
+  const readSelection = useCallback(() => {
+    if (!selectionEnabled) {
+      return;
+    }
+    const container = streamRef.current;
+    const selectionObject = typeof window.getSelection === "function" ? window.getSelection() : null;
+    if (!container || !selectionObject || selectionObject.isCollapsed) {
+      setSelection(null);
+      return;
+    }
+    const range = selectionObject.rangeCount > 0 ? selectionObject.getRangeAt(0) : null;
+    const anchor = range?.commonAncestorContainer ?? null;
+    if (!range || !anchor) {
+      setSelection(null);
+      return;
+    }
+    const anchorElement =
+      anchor.nodeType === Node.ELEMENT_NODE ? (anchor as Element) : anchor.parentElement;
+    const turnElement = anchorElement?.closest?.(".lunac-chat-turn") ?? null;
+    if (!turnElement || !container.contains(turnElement)) {
+      setSelection(null);
+      return;
+    }
+    const turnId = turnElement.getAttribute("data-turn-id") ?? "";
+    const position = turns.findIndex((turn) => turn.id === turnId);
+    const turn = position >= 0 ? turns[position] : undefined;
+    if (!turn) {
+      setSelection(null);
+      return;
+    }
+    const answerBody = turnElement.querySelector(".lunac-chat-turn__answer");
+    const role: "user" | "assistant" =
+      answerBody && answerBody.contains(range.commonAncestorContainer) ? "assistant" : "user";
+    const next = selectionFromRange(range, turn.id, position + 1, role);
+    if (!next) {
+      setSelection(null);
+      return;
+    }
+    const bounds = range.getBoundingClientRect?.();
+    setSelection({
+      ...next,
+      rect: {
+        top: bounds && Number.isFinite(bounds.top) ? bounds.top : 0,
+        left: bounds && Number.isFinite(bounds.left) ? bounds.left : 0,
+        width: bounds && Number.isFinite(bounds.width) ? bounds.width : 0,
+      },
+    });
+  }, [selectionEnabled, turns]);
+
+  // Live tracking: `selectionchange` covers keyboard/drag updates, `mouseup`
+  // catches the release that ends a drag inside the stream.
+  useEffect(() => {
+    if (!selectionEnabled) {
+      return;
+    }
+    const onMouseUp = () => readSelection();
+    const ownerDocument = streamRef.current?.ownerDocument ?? (typeof document === "undefined" ? null : document);
+    if (!ownerDocument) {
+      return;
+    }
+    ownerDocument.addEventListener("mouseup", onMouseUp);
+    ownerDocument.addEventListener("selectionchange", onMouseUp);
+    return () => {
+      ownerDocument.removeEventListener("mouseup", onMouseUp);
+      ownerDocument.removeEventListener("selectionchange", onMouseUp);
+    };
+  }, [selectionEnabled, readSelection]);
+
+  // Hide the capsule on Escape, on scroll, and on any outside mousedown.
+  useEffect(() => {
+    if (!selection) {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setSelection(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selection]);
 
   if (!visible) {
     return null;
@@ -561,6 +2130,8 @@ export function ChatStream({
     lastScrollTop.current = top;
     const distance = element.scrollHeight - top - element.clientHeight;
     setShowBottom(distance > BOTTOM_BUTTON_DISTANCE);
+    // The caption's anchor rect is page-space; scrolling invalidates it.
+    setSelection(null);
   };
 
   const scrollToBottom = () => {
@@ -582,8 +2153,12 @@ export function ChatStream({
       className="lunac-chat-stream"
       data-session-id={sessionId}
       data-visible="true"
-      ref={scrollRef}
+      ref={(node) => {
+        scrollRef.current = node;
+        streamRef.current = node;
+      }}
       onScroll={onScroll}
+      data-selection-capable={selectionEnabled ? "true" : "false"}
     >
       <div
         key={`${sessionId}:${epoch}`}
@@ -599,6 +2174,7 @@ export function ChatStream({
               onOpenFile={onOpenFile}
               onOpenUrl={onOpenUrl}
               onOpenDiff={onOpenDiff}
+              onOpenAttachmentFile={onOpenAttachmentFile}
               onCopy={onCopy}
               onFork={onFork}
               onRetryError={onRetryError}
@@ -611,6 +2187,7 @@ export function ChatStream({
               onOpenFile={onOpenFile}
               onOpenUrl={onOpenUrl}
               onOpenDiff={onOpenDiff}
+              onOpenAttachmentFile={onOpenAttachmentFile}
               onCopy={onCopy}
               onFork={onFork}
               onRetryError={onRetryError}
@@ -618,6 +2195,29 @@ export function ChatStream({
           ),
         )}
       </div>
+      {selection && (onQuoteSelection || onSideChatSelection) ? (
+        <SelectionCapsule
+          excerpt={selection.excerpt}
+          rect={selection.rect}
+          onQuote={
+            onQuoteSelection
+              ? () => {
+                  onQuoteSelection(selection);
+                  setSelection(null);
+                }
+              : undefined
+          }
+          onSideChat={
+            onSideChatSelection
+              ? () => {
+                  onSideChatSelection(selection);
+                  setSelection(null);
+                }
+              : undefined
+          }
+          onDismiss={() => setSelection(null)}
+        />
+      ) : null}
       {showBottom ? (
         <div className="lunac-chat-stream__bottom">
           <button

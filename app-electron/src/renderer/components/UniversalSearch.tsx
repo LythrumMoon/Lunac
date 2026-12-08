@@ -342,6 +342,12 @@ export interface UniversalSearchProps {
   onSelect: (item: UniversalSearchItem) => void;
   placeholder?: string;
   emptyLabel?: string;
+  /**
+   * `container` keeps the dimmed backdrop and the dialog inside the nearest
+   * positioned ancestor (Preview workspace / chat column) instead of covering
+   * the whole window.
+   */
+  scope?: "container" | "viewport";
 }
 
 export function UniversalSearch({
@@ -351,6 +357,7 @@ export function UniversalSearch({
   onSelect,
   placeholder = "搜索会话、文件、命令与改动...",
   emptyLabel = "没有匹配结果",
+  scope = "viewport",
 }: UniversalSearchProps) {
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
@@ -385,7 +392,13 @@ export function UniversalSearch({
   };
 
   return (
-    <div className="lunac-universal-search" role="dialog" aria-modal="true" aria-label="全局搜索">
+    <div
+      className="lunac-universal-search"
+      data-scope={scope}
+      role="dialog"
+      aria-modal="true"
+      aria-label="全局搜索"
+    >
       <button
         type="button"
         className="lunac-universal-search__backdrop"

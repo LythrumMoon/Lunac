@@ -58,6 +58,8 @@ export interface OcrWindowProps {
   onRecognize?: () => void;
   onCopy?: (text: string) => void;
   onClose?: () => void;
+  /** Bug 10: inside the toolbox the shared WindowHeader owns the title bar. */
+  showHead?: boolean;
 }
 
 export function OcrWindow({
@@ -73,6 +75,7 @@ export function OcrWindow({
   onRecognize,
   onCopy,
   onClose,
+  showHead = true,
 }: OcrWindowProps) {
   const [track, setTrack] = useState<OcrTrack>(initialTrack);
   const text = result.text ?? result.lines?.join("\n") ?? "";
@@ -85,15 +88,17 @@ export function OcrWindow({
 
   return (
     <section className="lunac-ocr" aria-label="OCR 识别">
-      <header className="lunac-ocr__head">
-        <span className="lunac-settings-window__title">OCR 识别</span>
-        <span className="lunac-settings-pane__spacer" />
-        {onClose ? (
-          <button type="button" className="lunac-settings-window__close" aria-label="关闭 OCR" onClick={onClose}>
-            ×
-          </button>
-        ) : null}
-      </header>
+      {showHead ? (
+        <header className="lunac-ocr__head">
+          <span className="lunac-settings-window__title">OCR 识别</span>
+          <span className="lunac-settings-pane__spacer" />
+          {onClose ? (
+            <button type="button" className="lunac-settings-window__close" aria-label="关闭 OCR" onClick={onClose}>
+              ×
+            </button>
+          ) : null}
+        </header>
+      ) : null}
       <div className="lunac-ocr__body">
         <div className="lunac-ocr__left">
           <div className="lunac-ocr__preview">

@@ -14,6 +14,7 @@ declare global {
         callback: (payload: { kind: string; visible: boolean }) => void,
       ): () => void;
       openWindow(kind: string): Promise<boolean>;
+      hideLauncher?(): Promise<boolean>;
       closeWindow(kind: string): Promise<boolean>;
       toggleWindow(kind: string): Promise<boolean>;
       minimizeWindow?(kind: string): Promise<boolean>;
@@ -22,6 +23,8 @@ declare global {
       expandChatWindow?(expanded: boolean): Promise<boolean>;
       resizeMusicWindow?(mini: boolean): Promise<boolean>;
       onBenchmarkStream(callback: (delta: string) => void): () => void;
+      /** Electron 32+ zero-copy absolute path for a File from drop / paste. */
+      getPathForFile?(file: File): string;
       platform: string;
       windowKind: string;
     };

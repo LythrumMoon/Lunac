@@ -14,7 +14,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type ChangeEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
@@ -27,6 +26,11 @@ import { WindowHeader } from "../../components/WindowHeader";
 import "../../styles/music.css";
 import { miniPlayerSize } from "../../../shared/musicLayout";
 import { themeStore } from "../../stores/themeStore";
+import {
+  FilePickerModal,
+  type FilePickerEntry,
+  type FilePickerListing,
+} from "../chat/FilePickerModal";
 import { TuningWindow } from "./TuningWindow";
 
 export type PlayMode = "off" | "shuffle" | "repeat_all" | "repeat_one";
@@ -214,6 +218,127 @@ export const ALL_TRACKS_COVER_KEY = "__all__";
 export function trackTitleFromPath(path: string): string {
   const leaf = path.split(/[\\/]/).pop() ?? path;
   return leaf.replace(/\.[^.]+$/, "") || path;
+}
+
+/* ------------------------------------------------------------------ */
+/* Custom picker bridge                                                */
+/* ------------------------------------------------------------------ */
+
+interface PickerDaemonResponse {
+  ok?: boolean;
+  path?: string;
+  parent?: string | null;
+  entries?: Array<{ name?: string; path?: string; isDir?: boolean; size?: number }>;
+  quick?: Array<{ label?: string; path?: string }>;
+  [key: string]: unknown;
+}
+
+async function pickerGetJson(
+  route: string,
+): Promise<PickerDaemonResponse> {
+  const host = window.lunac as
+    | { getJson?: <T>(route: string) => Promise<T> }
+    | undefined;
+  if (host?.getJson) {
+    const result = await host.getJson<PickerDaemonResponse>(route);
+    return result ?? {};
+  }
+  const response = await fetch(route);
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`);
+  }
+  return (await response.json()) as PickerDaemonResponse;
+}
+
+interface MusicDaemonState {
+  library?: { roots?: string[]; tracks?: Array<{ path?: string }> };
+  [key: string]: unknown;
+}
+
+/**
+ * `POST /api/music/library` patches the persisted library section, so the
+ * picked folder becomes a root without depending on the router wiring.
+ */
+async function addMusicLibraryRoot(roots: string[]): Promise<void> {
+  const host = window.lunac as
+    | { postJson?: <T>(route: string, body: unknown) => Promise<T> }
+    | undefined;
+  const body = { roots };
+  if (host?.postJson) {
+    await host.postJson("/api/music/library", body);
+    return;
+  }
+  const response = await fetch("/api/music/library", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`);
+  }
+  await response.json().catch(() => undefined);
+}
+
+/** The persisted library roots, so a new folder appends instead of replacing. */
+async function loadMusicLibraryRoots(): Promise<string[]> {
+  try {
+    const res = await pickerGetJson("/api/music/state");
+    const state = (res as unknown as { state?: MusicDaemonState }).state;
+    const roots = state?.library?.roots;
+    return Array.isArray(roots) ? roots.filter((root) => typeof root === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Directory listing for `FilePickerModal`, served by the daemon fs core. */
+export async function loadMusicPickerEntries(path: string): Promise<FilePickerListing> {
+  const res = await pickerGetJson(`/api/core/fs/list?path=${encodeURIComponent(path)}`);
+  return {
+    path: res.path ?? path,
+    parent: res.parent ?? null,
+    entries: (res.entries ?? [])
+      .filter((entry) => typeof entry.path === "string")
+      .map((entry) => ({
+        name: entry.name ?? entry.path!,
+        path: entry.path!,
+        isDir: Boolean(entry.isDir),
+        size: typeof entry.size === "number" ? entry.size : undefined,
+      })),
+    quick: (res.quick ?? [])
+      .filter((entry) => typeof entry.path === "string")
+      .map((entry) => ({ label: entry.label ?? entry.path!, path: entry.path! })),
+  };
+}
+
+const COVER_EXT = ["png", "jpg", "jpeg", "bmp", "webp", "gif", "ico"];
+
+/** Preview data URL for a picked cover image; `file://` is the last resort. */
+async function loadCoverDataUrl(path: string): Promise<string> {
+  const host = window.lunac as
+    | { readFilePreview?: (p: string) => Promise<{ kind: string; content: string }> }
+    | undefined;
+  try {
+    const preview = await host?.readFilePreview?.(path);
+    if (preview?.content) {
+      return preview.kind === "image" && /^data:/.test(preview.content)
+        ? preview.content
+        : preview.content;
+    }
+  } catch {
+    // fall through to the plain file URL
+  }
+  const normalized = path.replace(/\\/g, "/");
+  return /^[a-zA-Z]:\//.test(normalized) ? `file:///${normalized}` : `file://${normalized}`;
+}
+
+function isCoverImage(entry: FilePickerEntry): boolean {
+  const leaf = entry.name.split(/[\\/]/).pop() ?? entry.name;
+  const index = leaf.lastIndexOf(".");
+  if (index <= 0) {
+    return false;
+  }
+  return COVER_EXT.includes(leaf.slice(index + 1).toLowerCase());
 }
 
 /* ------------------------------------------------------------------ */
@@ -455,6 +580,8 @@ export interface MusicWindowProps {
   onSpotifyConfig?: (clientId: string, port: number) => void;
   onSeek?: (positionMs: number) => void;
   onRefresh?: () => void;
+  /** Adds a library folder; the picker itself is MusicWindow's own modal. */
+  onAddFolder?: (path: string) => void;
   pinned?: boolean;
   onTogglePin?: () => void;
   onMinimize?: () => void;
@@ -492,6 +619,7 @@ export function MusicWindow({
   onSpotifyConfig,
   onSeek,
   onRefresh,
+  onAddFolder,
   pinned = false,
   onTogglePin,
   onMinimize,
@@ -526,6 +654,8 @@ export function MusicWindow({
   const [port, setPort] = useState(String(spotifyState.port ?? ""));
   const [spotifyQuery, setSpotifyQuery] = useState("");
   const [tracklistOpen, setTracklistOpen] = useState(true);
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false);
+  const [coverPickerOpen, setCoverPickerOpen] = useState(false);
   const [selectedPath, setSelectedPath] = useState("");
   const [covers, setCovers] = useState<Record<string, string>>(stored?.covers ?? {});
   const [recentOrder, setRecentOrder] = useState<string[]>([]);
@@ -816,19 +946,53 @@ export function MusicWindow({
     setCovers((current) => ({ ...current, [key]: dataUrl }));
   };
 
-  const readCoverFile = (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    event.target.value = "";
-    if (!file) {
+  const pickMusicFolder = (entry: FilePickerEntry | undefined) => {
+    if (!entry) {
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === "string") {
-        setPlaylistCover(reader.result);
+    setFolderPickerOpen(false);
+    if (onAddFolder) {
+      onAddFolder(entry.path);
+      return;
+    }
+    // Standalone (no `onAddFolder` prop): persist the root ourselves and
+    // refresh so the folder's songs show up right away.
+    void (async () => {
+      try {
+        const roots = await loadMusicLibraryRoots();
+        const alreadyAdded = roots.some(
+          (root) => root.replace(/\\/g, "/").replace(/\/$/, "") === entry.path.replace(/\\/g, "/").replace(/\/$/, ""),
+        );
+        if (!alreadyAdded) {
+          await addMusicLibraryRoot([...roots, entry.path]);
+        }
+      } catch {
+        // the daemon may be unreachable; still refresh the list
       }
-    };
-    reader.readAsDataURL(file);
+      refreshList();
+    })();
+  };
+
+  /** The picker starts on the folder the library already comes from. */
+  const musicFolderPath = useMemo(() => {
+    const first = library.find((track) => !track.online && track.path)?.path ?? "";
+    const normalized = first.replace(/\\/g, "/");
+    const cut = normalized.lastIndexOf("/");
+    return cut > 0 ? normalized.slice(0, cut) : "";
+  }, [library]);
+
+  const pickCoverImage = (entry: FilePickerEntry | undefined) => {
+    if (!entry) {
+      return;
+    }
+    setCoverPickerOpen(false);
+    void loadCoverDataUrl(entry.path)
+      .then((dataUrl) => {
+        if (dataUrl) {
+          setPlaylistCover(dataUrl);
+        }
+      })
+      .catch(() => undefined);
   };
 
   const addToQueue = (track: MusicTrack) => {
@@ -1267,15 +1431,14 @@ export function MusicWindow({
                 <div className="lunac-music__cover-preview">
                   <img src={activeCover} alt="" />
                 </div>
-                <label className="lunac-music__cover-pick">
+                <button
+                  type="button"
+                  className="lunac-music__cover-pick"
+                  aria-label="选择歌单封面"
+                  onClick={() => setCoverPickerOpen(true)}
+                >
                   选择图片
-                  <input
-                    type="file"
-                    accept="image/*"
-                    aria-label="选择歌单封面"
-                    onChange={readCoverFile}
-                  />
-                </label>
+                </button>
                 <button type="button" className="lunac-music__liner-btn" onClick={() => setCoverEditor(false)}>
                   关闭
                 </button>
@@ -1298,14 +1461,54 @@ export function MusicWindow({
                   onChange={(event) => setFilter(event.target.value)}
                 />
                 <div className="lunac-music__liner-actions">
-                  <button type="button" className="lunac-music__liner-btn" onClick={openCustomQueue}>
-                    自定义队列
+                  <button
+                    type="button"
+                    className="lunac-music__liner-icon"
+                    title="添加文件夹"
+                    aria-label="添加文件夹"
+                    onClick={() => setFolderPickerOpen(true)}
+                  >
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+                      <path d="M12 11v6M9 14h6" />
+                    </svg>
                   </button>
-                  <button type="button" className="lunac-music__liner-btn" onClick={refreshList}>
-                    刷新列表
+                  <button
+                    type="button"
+                    className="lunac-music__liner-icon"
+                    title="自定义队列"
+                    aria-label="自定义队列"
+                    onClick={openCustomQueue}
+                  >
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M4 6h11M4 12h11M4 18h7" />
+                      <path d="M17 14v5l4-2.5z" />
+                    </svg>
                   </button>
-                  <button type="button" className="lunac-music__liner-btn" onClick={addQueue}>
-                    创建新歌单
+                  <button
+                    type="button"
+                    className="lunac-music__liner-icon"
+                    title="刷新列表"
+                    aria-label="刷新列表"
+                    onClick={refreshList}
+                  >
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M20 11a8 8 0 1 0-2.3 5.7" />
+                      <path d="M20 4v7h-7" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    className="lunac-music__liner-icon"
+                    title="创建新歌单"
+                    aria-label="创建新歌单"
+                    onClick={addQueue}
+                  >
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M4 5h7v14H4z" />
+                      <path d="M8 9h2M8 12h2M8 15h2" />
+                      <path d="M17 8v8M13 12h8" />
+                    </svg>
                   </button>
                 </div>
               </header>
@@ -1638,6 +1841,28 @@ export function MusicWindow({
           </button>
         </div>
       ) : null}
+      <FilePickerModal
+        open={folderPickerOpen}
+        title="添加音乐文件夹"
+        initialPath={musicFolderPath}
+        loadEntries={loadMusicPickerEntries}
+        directoryMode
+        multiSelect={false}
+        onClose={() => setFolderPickerOpen(false)}
+        onAttach={(entries) => pickMusicFolder(entries[0])}
+      />
+      <FilePickerModal
+        open={coverPickerOpen}
+        title="选择歌单封面"
+        initialPath={musicFolderPath}
+        loadEntries={loadMusicPickerEntries}
+        directoryMode={false}
+        multiSelect={false}
+        allowFolders={false}
+        pickMode="file"
+        onClose={() => setCoverPickerOpen(false)}
+        onAttach={(entries) => pickCoverImage(entries.find(isCoverImage) ?? entries[0])}
+      />
     </section>
   );
 }

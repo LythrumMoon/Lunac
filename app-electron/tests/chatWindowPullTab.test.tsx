@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ChatSessionMeta } from "../src/renderer/stores/chatStore";
+import { AdvisoryStore } from "../src/renderer/stores/advisoryStore";
 import { ChatWindow } from "../src/renderer/windows/chat/ChatWindow";
 
 afterEach(() => {
@@ -59,18 +60,24 @@ function renderWindow(overrides: Partial<Parameters<typeof ChatWindow>[0]> = {})
 }
 
 describe("ChatWindow preview pull tab", () => {
-  it("stays visible while collapsed with the live file count and command status", () => {
+  it("stays a single plain 预览 tab with no status badges", () => {
     renderWindow();
     const tab = screen.getByTestId("chat-preview-pull-tab");
     expect(tab.getAttribute("aria-expanded")).toBe("false");
     expect(tab.getAttribute("aria-controls")).toBe("lunac-chat-preview");
     expect(screen.getByTestId("chat-preview").getAttribute("aria-hidden")).toBe("true");
-    expect(screen.getByTestId("pull-tab-files").textContent).toBe("3");
-    expect(screen.getByTestId("pull-tab-command").textContent).toContain("正在执行命令");
+    // Pass 1: counters, badges and the hover capsule are gone for good.
+    expect(screen.queryByTestId("pull-tab-capsule")).toBeNull();
+    expect(screen.queryByTestId("pull-tab-files")).toBeNull();
+    expect(screen.queryByTestId("pull-tab-commands")).toBeNull();
+    expect(tab.textContent).toBe("预览");
   });
 
-  it("updates the badge and status live as the session and activity change", () => {
+  it("keeps the 预览 tab text stable while session status changes", () => {
     const { rerender } = renderWindow();
+    const tab = screen.getByTestId("chat-preview-pull-tab");
+    expect(tab.textContent).toBe("预览");
+
     rerender(
       <ChatWindow
         sessionId="s1"
@@ -82,9 +89,6 @@ describe("ChatWindow preview pull tab", () => {
         onChange={() => undefined}
       />,
     );
-    expect(screen.getByTestId("pull-tab-files").textContent).toBe("1");
-    expect(screen.getByTestId("pull-tab-command").textContent).toContain("正在编辑");
-
     rerender(
       <ChatWindow
         sessionId="s1"
@@ -96,16 +100,15 @@ describe("ChatWindow preview pull tab", () => {
         onChange={() => undefined}
       />,
     );
-    expect(screen.queryByTestId("pull-tab-files")).toBeNull();
-    expect(screen.queryByTestId("pull-tab-command")).toBeNull();
+    expect(screen.queryByTestId("pull-tab-capsule")).toBeNull();
+    expect(screen.getByTestId("chat-preview-pull-tab").textContent).toBe("预览");
   });
 
-  it("accepts explicit file-count and running-command overrides", () => {
+  it("ignores file-count and command overrides on the minimal tab", () => {
     renderWindow({ modifiedFileCount: 12, runningCommand: "cargo test -p lunac-core" });
-    expect(screen.getByTestId("pull-tab-files").textContent).toBe("12");
-    expect(screen.getByTestId("pull-tab-command").textContent).toContain(
-      "cargo test -p lunac-core",
-    );
+    const tab = screen.getByTestId("chat-preview-pull-tab");
+    expect(tab.textContent).toBe("预览");
+    expect(tab.textContent).not.toContain("12");
   });
 
   it("toggles the preview and asks Electron to expand and collapse the window", () => {
@@ -199,19 +202,49 @@ describe("ChatWindow preview pull tab", () => {
     ).toBe("true");
   });
 
-  it("anchors the pull tab to the chat edge and shows the icon+count capsule", () => {
-    const { container } = renderWindow();
+  it("keeps a single preview pull tab on the chat edge and lights it open", () => {
+    const approvals = [
+      { id: "a1", kind: "tool" as const, title: "Run tests", command: "npm test" },
+    ];
+    const { unmount } = renderWindow({ approvals });
+    // Approvals no longer surface on the tab; they keep their own dock.
+    expect(screen.queryByTestId("pull-tab-approvals")).toBeNull();
+    unmount();
+
+    const second = renderWindow();
+    const main = second.container;
     expect(
-      container.querySelector(".lunac-chat-window__main .lunac-chat-window__pull-tab"),
+      main.querySelector(".lunac-chat-window__main .lunac-chat-window__pull-tab"),
     ).not.toBeNull();
-    const capsule = screen.getByTestId("pull-tab-capsule");
-    expect(capsule.contains(screen.getByTestId("pull-tab-files"))).toBe(true);
-    expect(capsule.contains(screen.getByTestId("pull-tab-command"))).toBe(true);
+    // Wave C2: the separate 搜索 / 侧对话 pull tabs are gone.
+    expect(screen.queryByTestId("chat-search-pull-tab")).toBeNull();
+    expect(screen.queryByTestId("chat-side-chat-pull-tab")).toBeNull();
+    expect(main.querySelectorAll(".lunac-chat-window__pull-tab").length).toBe(1);
+
+    expect(screen.queryByTestId("pull-tab-capsule")).toBeNull();
+    expect(screen.queryByTestId("pull-tab-errors")).toBeNull();
+    expect(screen.queryByTestId("pull-tab-advisories")).toBeNull();
 
     const tab = screen.getByTestId("chat-preview-pull-tab");
     expect(tab.getAttribute("data-open")).toBe("false");
     fireEvent.click(tab);
     expect(tab.getAttribute("data-open")).toBe("true");
     expect(tab.getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("keeps the tab free of advisory counts", () => {
+    const store = new AdvisoryStore();
+    store.push({ id: "tips", categoryKey: "tips", severity: "info", title: "可以启用自举", detail: "" });
+    store.push({
+      id: "env",
+      categoryKey: "env",
+      severity: "critical",
+      title: "模型不可用",
+      detail: "",
+    });
+    renderWindow({ advisoryStore: store });
+    expect(screen.queryByTestId("pull-tab-advisories")).toBeNull();
+    expect(screen.queryByTestId("pull-tab-errors")).toBeNull();
+    expect(screen.getByTestId("chat-preview-pull-tab").textContent).toBe("预览");
   });
 });

@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { DaemonClient, agentWsUrl } from "../api/daemonClient";
-import type { DaemonHandshake } from "../api/types";
+import type { AgentSendRequest, DaemonHandshake } from "../api/types";
 import {
   buildUniversalSearchItems,
   type ChangeReviewFile,
@@ -20,16 +20,139 @@ import {
   type AdvisoryInput,
 } from "./chat/agentAdvisories";
 import { ChatWindow } from "./chat/ChatWindow";
+import type { ChangedFile } from "./chat/TurnChangedFilesDrawer";
+import type { ApprovalRequest } from "./chat/ApprovalDock";
 import {
-  actionsFromAgentEvent,
+  agentEventPatch,
+  appendStreamedText,
+  approvalRequestFromControl,
+  LEGACY_ATTACHMENT_HEADER,
+  legacyTextDelta,
   mergeChatActions,
+  setChatTodoSink,
+  type ChatSelection,
   type ChatTurn,
+  type ChatTurnAttachment,
+  type TodoItem,
 } from "./chat/ChatStream";
+import {
+  buildHelpTurn,
+  resolveLocalSlashCommand,
+  slashOutcomeNote,
+} from "./chat/slashCommands";
+
+/** Local-only turn that echoes the outcome of a slash command. */
+function localNoteTurn(note: string): ChatTurn {
+  return {
+    id: `turn-${Date.now()}-note`,
+    revision: 0,
+    answer: note,
+    completed: true,
+  };
+}
+
+/**
+ * Maps a persisted daemon history payload (`{ session: { turns: [...] } }` or
+ * `{ turns: [...] }`) back into chat turns, keeping the modified files,
+ * background commands and thinking steps of each stored step.
+ */
+export function turnsFromHistoryResponse(response: unknown): ChatTurn[] {
+  if (!response || typeof response !== "object") {
+    return [];
+  }
+  const root = response as Record<string, unknown>;
+  const session =
+    root.session && typeof root.session === "object"
+      ? (root.session as Record<string, unknown>)
+      : root;
+  const rawTurns = session.turns;
+  if (!Array.isArray(rawTurns)) {
+    return [];
+  }
+  const turns: ChatTurn[] = [];
+  for (const entry of rawTurns) {
+    if (!entry || typeof entry !== "object") {
+      continue;
+    }
+    const item = entry as Record<string, unknown>;
+    const thinking = typeof item.thinking === "string" ? item.thinking : "";
+    const answer = typeof item.answer === "string" ? item.answer : "";
+    if (!item.user && !answer) {
+      continue;
+    }
+    const restoredFiles: ChangedFile[] = Array.isArray(item.files)
+      ? item.files
+          .filter((file): file is Record<string, unknown> => Boolean(file) && typeof file === "object")
+          .map((file) => ({
+            path: String(file.path ?? ""),
+            status: (["M", "A", "D"].includes(String(file.status))
+              ? String(file.status)
+              : "M") as ChangedFile["status"],
+            additions: Number(file.additions ?? 0) || 0,
+            deletions: Number(file.deletions ?? 0) || 0,
+          }))
+          .filter((file) => file.path.length > 0)
+      : [];
+    turns.push({
+      id: typeof item.id === "string" ? item.id : `turn-restored-${turns.length}`,
+      revision: 0,
+      user: typeof item.user === "string" ? item.user : undefined,
+      answer,
+      thinking: thinking || undefined,
+      files: restoredFiles.length > 0 ? restoredFiles : undefined,
+      todos: Array.isArray(item.todos) ? (item.todos as ChatTurn["todos"]) : undefined,
+      completed: true,
+    });
+  }
+  return turns;
+}
+
+/**
+ * Composer attachments travel with the outgoing turn as a plain attachment
+ * block, so dropped / pasted files reach the agent without a separate upload API.
+ *
+ * The EXACT normalized absolute path is always sent (`D:\Pictures\IMG_0044.JPG`),
+ * never a bare filename: the model can then read the file in one step instead
+ * of searching the whole disk for it.
+ */
+export function withAttachmentContext(
+  text: string,
+  attachments: readonly InputAttachment[],
+): string {
+  if (attachments.length === 0) {
+    return text;
+  }
+  const lines = attachments.map((attachment) => {
+    const path = normalizeLocalPath(attachment.path || "");
+    const name = (attachment.name ?? "").trim() || path;
+    return path && path !== name ? `- ${name} (${path})` : `- ${path || name}`;
+  });
+  return `${LEGACY_ATTACHMENT_HEADER}\n${lines.join("\n")}\n\n${text}`;
+}
+
+/** Turn attachments built from the composer chips, absolute paths preserved. */
+export function turnAttachmentsFromInput(
+  attachments: readonly InputAttachment[],
+): ChatTurnAttachment[] {
+  return attachments.map((attachment, index) => {
+    const path = normalizeLocalPath(attachment.path || "");
+    const name = (attachment.name ?? "").trim() || attachment.path.split(/[\\/]/).pop() || path;
+    return {
+      id: attachment.id ?? `att-${index}-${path || name}`,
+      path: path || attachment.path,
+      name,
+      previewUrl: attachment.src,
+      isImage: isImageAttachment(attachment as InputAttachment),
+    };
+  });
+}
 import {
   type InputAttachment,
   type RunMode,
   type ThinkingEffort,
   type TokenUsage,
+  isImageAttachment,
+  normalizeLocalPath,
 } from "./chat/ChatInputCard";
 import { IDLE_TOKEN_USAGE, tokenUsageFromEvent } from "./chat/tokenUsage";
 import { classifyChatError } from "./chat/errorClassification";
@@ -37,8 +160,12 @@ import {
   FilePickerModal,
   type FilePickerListing,
 } from "./chat/FilePickerModal";
-import { SideChatController, SideChatDrawer } from "./chat/SideChatDrawer";
-import { LauncherWindow, type LauncherDetailScope } from "./launcher/LauncherWindow";
+import { SideChatController } from "./chat/SideChatDrawer";
+import {
+  LauncherWindow,
+  hideLauncherWindow,
+  type LauncherDetailScope,
+} from "./launcher/LauncherWindow";
 import {
   buildEmptyQueryResults,
   type LauncherResult,
@@ -52,7 +179,11 @@ import { ProxyWindow } from "./plugins/ProxyWindow";
 import { ToolboxWindow } from "./plugins/ToolboxWindow";
 import { TuningWindow } from "./plugins/TuningWindow";
 import type { ComputerUseDataSource, ComputerUseSession } from "./preview/ComputerUsePanel";
-import { PreviewPanel } from "./preview/PreviewPanel";
+import {
+  PreviewPanel,
+  type PreviewSideChatBinding,
+  type PreviewSideChatRequest,
+} from "./preview/PreviewPanel";
 import { TerminalView } from "./preview/TerminalView";
 import type { WorkspaceProject } from "./preview/WorkspaceTree";
 import { AiSettingsHost } from "./settings/AiSettingsHost";
@@ -60,6 +191,95 @@ import { normalizeModelsSnapshot, type ModelProfile } from "./settings/modelPres
 import type { PersonaEntry } from "./settings/PersonasPane";
 import { SettingsWindow } from "./settings/SettingsWindow";
 import { pluginIdOf, routeWindow } from "./windowRoutes";
+
+/** Live session patch pushed from the socket into the history sidebar. */
+interface SessionSyncPatch {
+  title?: string;
+  status?: ChatSessionMeta["status"];
+  workspace?: string;
+  activity?: ChatSessionMeta["activity"];
+  modifiedFiles?: string[];
+  messageCount?: number;
+}
+
+type SessionSync = (patch: SessionSyncPatch, reason: "turn" | "event") => void;
+
+/**
+ * Upserts the session the user is currently chatting in so the history sidebar
+ * lists it from the first message instead of waiting for persisted history.
+ */
+function upsertSessionMeta(
+  current: ChatSessionMeta[],
+  patch: {
+    id: string;
+    workspace?: string;
+    title?: string;
+    status?: ChatSessionMeta["status"];
+    activity?: ChatSessionMeta["activity"];
+    modifiedFiles?: string[];
+    messageCount?: number;
+  },
+  now = Date.now(),
+): ChatSessionMeta[] {
+  const index = current.findIndex((session) => session.id === patch.id);
+  if (index < 0) {
+    return [
+      {
+        id: patch.id,
+        title: patch.title?.trim() || "新会话",
+        slot: `chat${current.length}`,
+        status: patch.status ?? "running",
+        activity: patch.activity ?? "idle",
+        createdAt: now,
+        updatedAt: now,
+        messageCount: patch.messageCount ?? (patch.title ? 1 : 0),
+        workspace: patch.workspace ?? "",
+        modifiedFiles: patch.modifiedFiles ?? [],
+        interruptedPrompt: "",
+        retryCount: 0,
+      },
+      ...current,
+    ];
+  }
+  const existing = current[index];
+  const copy = [...current];
+  copy[index] = {
+    ...existing,
+    title: patch.title?.trim() ? patch.title.trim() : existing.title,
+    status: patch.status ?? existing.status,
+    activity: patch.activity ?? existing.activity,
+    workspace: patch.workspace ?? existing.workspace,
+    modifiedFiles: patch.modifiedFiles
+      ? Array.from(new Set(patch.modifiedFiles.filter(Boolean)))
+      : existing.modifiedFiles,
+    messageCount: patch.messageCount ?? existing.messageCount,
+    updatedAt: now,
+  };
+  return copy;
+}
+
+/** Maps the daemon `/api/chat/history` payload onto sidebar session metadata. */
+function sessionsFromHistoryList(raw: Array<Record<string, unknown>>): ChatSessionMeta[] {
+  return raw.map((item, idx) => ({
+    id: String(item.id ?? `session-${idx}`),
+    title: String(item.title ?? "未命名会话"),
+    slot: `chat${idx}`,
+    status:
+      item.status === "running" ||
+      item.status === "waiting_approval" ||
+      item.status === "resumable"
+        ? item.status
+        : "completed",
+    activity: "idle",
+    createdAt: typeof item.createdAt === "number" ? item.createdAt : Date.now(),
+    updatedAt: typeof item.updatedAt === "number" ? item.updatedAt : Date.now(),
+    messageCount: typeof item.messageCount === "number" ? item.messageCount : 0,
+    workspace: typeof item.workspace === "string" ? item.workspace : "",
+    modifiedFiles: Array.isArray(item.modifiedFiles) ? item.modifiedFiles.map(String) : [],
+    interruptedPrompt: typeof item.interruptedPrompt === "string" ? item.interruptedPrompt : "",
+    retryCount: 0,
+  }));
+}
 
 const BUILTIN_PLUGINS: ReadonlyArray<LauncherResult & { windowTarget: string }> = [
   {
@@ -148,6 +368,20 @@ function useDaemonConnection(): { handshake: DaemonHandshake | null; client: Dae
   return { handshake, client };
 }
 
+/** First entry per id wins; detailed search merges indexer and local results. */
+export function dedupeById(results: readonly LauncherResult[]): LauncherResult[] {
+  const seen = new Set<string>();
+  const out: LauncherResult[] = [];
+  for (const item of results) {
+    if (seen.has(item.id)) {
+      continue;
+    }
+    seen.add(item.id);
+    out.push(item);
+  }
+  return out;
+}
+
 function LauncherHost() {
   const { client } = useDaemonConnection();
   const [query, setQuery] = useState("");
@@ -157,6 +391,8 @@ function LauncherHost() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [detailedSearch, setDetailedSearch] = useState(false);
   const [detailScope, setDetailScope] = useState<LauncherDetailScope>("all");
+  const [detailedRefresh, setDetailedRefresh] = useState(0);
+  const [attachedFiles, setAttachedFiles] = useState<string[]>([]);
   const iconCache = useRef(new Map<string, string | null>());
 
   const loadRecency = useCallback(() => {
@@ -238,68 +474,107 @@ function LauncherHost() {
     };
   }, [client, query]);
 
+  // Bug 6: detailed search always queries the full file index. An empty query
+  // returns the recent / indexed files instead of clearing the list.
   useEffect(() => {
-    if (!client || !detailedSearch || !query.trim() || detailScope === "apps" || detailScope === "commands") {
+    if (
+      !client ||
+      !detailedSearch ||
+      detailScope === "apps" ||
+      detailScope === "commands" ||
+      detailScope === "web" ||
+      detailScope === "settings"
+    ) {
       setFileResults([]);
       return;
     }
     let cancelled = false;
-    const timer = window.setTimeout(() => {
-      client
-        .getJson<{
-          ok?: boolean;
-          items?: Array<{ title?: string; subtitle?: string; path?: string; fileKind?: string }>;
-        }>(`/api/core/files?q=${encodeURIComponent(query.trim())}&limit=30`)
-        .then((res) => {
-          if (cancelled) {
-            return;
-          }
-          setFileResults(
-            (res.items ?? [])
-              .filter((item) => item.path || item.title)
-              .map((item) => ({
-                id: `file:${item.path ?? item.title}`,
-                kind: "file" as const,
-                title: item.title ?? item.path ?? "",
-                subtitle: item.subtitle ?? item.path,
-                path: item.path,
-                keywords: item.fileKind ? [item.fileKind] : [],
-                score: 40,
-              })),
-          );
-        })
-        .catch(() => {
-          if (!cancelled) {
-            setFileResults([]);
-          }
-        });
-    }, 80);
+    const limit = query.trim() ? 60 : 40;
+    const timer = window.setTimeout(
+      () => {
+        client
+          .getJson<{
+            ok?: boolean;
+            items?: Array<{
+              title?: string;
+              subtitle?: string;
+              path?: string;
+              fileKind?: string;
+              modified?: number;
+              mtime?: number;
+            }>;
+          }>(`/api/core/files?q=${encodeURIComponent(query.trim())}&limit=${limit}`)
+          .then((res) => {
+            if (cancelled) {
+              return;
+            }
+            setFileResults(
+              (res.items ?? [])
+                .filter((item) => item.path || item.title)
+                .map((item) => ({
+                  id: `file:${item.path ?? item.title}`,
+                  kind: "file" as const,
+                  title: item.title ?? item.path ?? "",
+                  subtitle: item.subtitle ?? item.path,
+                  path: item.path,
+                  keywords: item.fileKind ? [item.fileKind] : [],
+                  modified: item.modified ?? item.mtime,
+                  score: 40,
+                })),
+            );
+          })
+          .catch(() => {
+            if (!cancelled) {
+              setFileResults([]);
+            }
+          });
+      },
+      query.trim() ? 80 : 0,
+    );
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [client, detailedSearch, detailScope, query]);
+  }, [client, detailedSearch, detailScope, query, detailedRefresh]);
 
   const results = useMemo<LauncherResult[]>(() => {
     if (query.trim().length === 0) {
       return buildEmptyQueryResults(recentIds, dynamicResults, BUILTIN_PLUGINS);
     }
-    let merged: LauncherResult[] = [
-      ...BUILTIN_PLUGINS,
-      ...dynamicResults,
-      ...(detailedSearch ? fileResults : []),
-    ];
+    let merged: LauncherResult[];
     if (detailedSearch) {
       if (detailScope === "files") {
-        merged = fileResults;
+        // Files scope shows the whole index, not just query matches.
+        merged = dedupeById([
+          ...dynamicResults.filter((item) => item.kind === "file"),
+          ...fileResults,
+        ]);
       } else if (detailScope === "apps") {
         merged = [...BUILTIN_PLUGINS, ...dynamicResults.filter((item) => item.kind === "app")];
+      } else if (detailScope === "settings") {
+        merged = [
+          ...BUILTIN_PLUGINS.filter((item) => item.windowTarget === "settings"),
+          ...dynamicResults.filter((item) => item.path?.startsWith("ms-settings:")),
+        ];
+      } else if (detailScope === "system") {
+        merged = dynamicResults.filter(
+          (item) =>
+            item.id.startsWith("sys:") ||
+            item.kind === "calculator" ||
+            item.kind === "clipboard",
+        );
+      } else if (detailScope === "web") {
+        merged = dynamicResults.filter((item) => item.kind === "web");
       } else if (detailScope === "commands") {
         merged = [
           ...BUILTIN_PLUGINS,
           ...dynamicResults.filter((item) => item.kind === "action" || item.kind === "web"),
         ];
+      } else {
+        merged = dedupeById([...BUILTIN_PLUGINS, ...dynamicResults, ...fileResults]);
       }
+    } else {
+      merged = [...BUILTIN_PLUGINS, ...dynamicResults];
     }
     return merged;
   }, [detailScope, detailedSearch, dynamicResults, fileResults, query, recentIds]);
@@ -342,6 +617,35 @@ function LauncherHost() {
 
   const handleActivate = useCallback(
     (item: LauncherResult) => {
+      // Bug 4 / Bug 8: smart attachment rows route into the right tool. The AI
+      // row only pre-fills the composer and never auto-sends.
+      if (item.id === "smart:ocr" || item.id === "smart:convert") {
+        const tab = item.id === "smart:ocr" ? "ocr" : "convert";
+        if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+          window.dispatchEvent(
+            new CustomEvent("lunac:toolbox", {
+              detail: { tab, files: attachedFiles.filter(Boolean), query: query.trim() },
+            }),
+          );
+        }
+        window.lunac?.openWindow("plugin:toolbox").catch(() => {});
+        // Item 3: opening a plugin dismisses the launcher.
+        hideLauncherWindow();
+        return;
+      }
+      if (item.id === "smart:ask-ai") {
+        if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+          window.dispatchEvent(
+            new CustomEvent("lunac:chat-prefill", {
+              detail: { text: query.trim(), files: attachedFiles.filter(Boolean) },
+            }),
+          );
+        }
+        window.lunac?.openWindow("chat").catch(() => {});
+        // Item 3: opening the AI plugin window dismisses the launcher.
+        hideLauncherWindow();
+        return;
+      }
       const recencyId = item.id.startsWith("sys:")
         ? item.path?.startsWith("ms-settings:")
           ? `setting:${item.path}`
@@ -350,6 +654,7 @@ function LauncherHost() {
       if (item.id === "fixed:web-search") {
         if (item.path && client) {
           client.coreLaunch(item.path, "web-home").catch(() => {});
+          hideLauncherWindow();
         }
         return;
       }
@@ -360,6 +665,8 @@ function LauncherHost() {
           return;
         }
         window.lunac?.openWindow(builtin.windowTarget).catch(() => {});
+        // Item 3: builtin plugin windows dismiss the launcher.
+        hideLauncherWindow();
         return;
       }
       if (item.path && client) {
@@ -368,10 +675,14 @@ function LauncherHost() {
           .then(() => {
             loadRecency();
           })
-          .catch(() => {});
+          .catch(() => {})
+          // Item 3: launching an app or opening a file dismisses the launcher.
+          .finally(() => {
+            hideLauncherWindow();
+          });
       }
     },
-    [client, loadRecency],
+    [client, loadRecency, attachedFiles, query],
   );
 
   const handleReveal = useCallback(
@@ -423,11 +734,14 @@ function LauncherHost() {
         setDetailedSearch(active);
         setDetailScope(scope);
       }}
+      onRefreshDetailedSearch={() => setDetailedRefresh((count) => count + 1)}
+      onOpenSettings={() => setSettingsOpen(true)}
       onOpenFile={(filePath) => {
         if (client && filePath) {
           client.coreLaunch(filePath).catch(() => {});
         }
       }}
+      onAttachedFilesChange={setAttachedFiles}
       onClose={() => window.lunac?.closeWindow("launcher").catch(() => {})}
       settingsOpen={settingsOpen}
       onSettingsOpenChange={setSettingsOpen}
@@ -481,6 +795,23 @@ function ChatHost() {
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [value, setValue] = useState("");
   const [running, setRunning] = useState(false);
+  // `control_request` cards (tool approval + AskUserQuestion) and the pending
+  // `TodoWrite` list rendered as the compact bar above the composer.
+  const [approvalRequests, setApprovalRequests] = useState<ApprovalRequest[]>([]);
+  /**
+   * Same list, readable from a callback without re-creating it on every
+   * approval change (the batch buttons resolve whatever is pending right now).
+   */
+  const approvalRequestsRef = useRef<ApprovalRequest[]>([]);
+  approvalRequestsRef.current = approvalRequests;
+  /** Tools / commands the user answered with `单个不再提醒`. */
+  const approvalAllowlistRef = useRef<Set<string>>(new Set());
+  const [todos, setTodos] = useState<TodoItem[]>([]);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  // Events can arrive before React commits the optimistic turn, so text and
+  // tool output are buffered here and drained by an effect in order.
+  const eventQueueRef = useRef<Record<string, unknown>[]>([]);
+  const drainingRef = useRef(false);
   const wsRef = useRef<WebSocket | null>(null);
   const [advisoryStore] = useState(
     () =>
@@ -501,6 +832,8 @@ function ChatHost() {
   const [pinned, setPinned] = useState(false);
   const [tokenUsage, setTokenUsage] = useState<TokenUsage>(IDLE_TOKEN_USAGE);
   const [attachments, setAttachments] = useState<InputAttachment[]>([]);
+  const attachmentsRef = useRef<InputAttachment[]>([]);
+  attachmentsRef.current = attachments;
   const [personas, setPersonas] = useState<PersonaEntry[]>([]);
   const [models, setModels] = useState<ModelProfile[]>([]);
   const [activePersonaId, setActivePersonaId] = useState("");
@@ -509,6 +842,21 @@ function ChatHost() {
   const [thinkingEffort, setThinkingEffort] = useState<ThinkingEffort>("medium");
   const [runMode, setRunMode] = useState<RunMode>("allowlist");
   const [sideChatOpen, setSideChatOpen] = useState(false);
+  const [sideChatRequest, setSideChatRequest] = useState<PreviewSideChatRequest | undefined>(
+    undefined,
+  );
+  const sideChatNonce = useRef(0);
+
+  /**
+   * Selection capsule 侧对话: expand the Preview workspace and open its
+   * 侧对话 tab with the excerpt prefilled, instead of a floating drawer.
+   */
+  const openSideChatWithQuote = useCallback((text: string) => {
+    sideChatNonce.current += 1;
+    setSideChatOpen(true);
+    setPreviewOpen(true);
+    setSideChatRequest({ text, nonce: sideChatNonce.current });
+  }, []);
 
   // The side-question session owns its own controller/transcript; it only ever
   // reads a snapshot of the main turns and never writes back into them.
@@ -543,11 +891,73 @@ function ChatHost() {
     [sessions, activeSessionId],
   );
 
+  // Bug 10: an AI tool that touches a file (Write / Edit / ApplyPatch /
+  // NotebookEdit) expands the Preview workspace and focuses that file.
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewFocusPath, setPreviewFocusPath] = useState("");
+  /**
+   * Chat attachment opened as a standalone preview tab. The nonce lets the same
+   * path be opened again after the tab was closed.
+   */
+  const [previewAttachment, setPreviewAttachment] = useState<{
+    path: string;
+    nonce: number;
+  }>({ path: "", nonce: 0 });
+  const openAttachmentInPreview = useCallback((path: string) => {
+    const target = normalizeLocalPath(path);
+    if (!target) {
+      return;
+    }
+    setPreviewOpen(true);
+    setPreviewAttachment((current) => ({ path: target, nonce: current.nonce + 1 }));
+  }, []);
+  const previewSeenRef = useRef(new Set<string>());
+  useEffect(() => {
+    const fresh: string[] = [];
+    for (const filePath of activeModifiedFiles) {
+      const key = filePath.toLowerCase();
+      if (!previewSeenRef.current.has(key)) {
+        previewSeenRef.current.add(key);
+        fresh.push(filePath);
+      }
+    }
+    if (fresh.length === 0) {
+      return;
+    }
+    setPreviewOpen(true);
+    setPreviewFocusPath(fresh[fresh.length - 1]);
+  }, [activeModifiedFiles]);
+
   const onSearchSelect = useCallback((item: UniversalSearchItem) => {
     if (item.source === "session" && item.sessionId) {
       setActiveSessionId(item.sessionId);
     }
   }, []);
+
+  /**
+   * Clicking a history session restores its persisted turns (modified files,
+   * background commands and thinking steps included) from the daemon store.
+   */
+  const selectSession = useCallback(
+    (id: string) => {
+      setActiveSessionId(id);
+      if (!client) {
+        return;
+      }
+      // Persisted turns (modified files, background commands, thinking steps)
+      // live behind the daemon history endpoint.
+      client
+        .postJson(`/api/chat/history/${encodeURIComponent(id)}`)
+        .then((response) => {
+          const restored = turnsFromHistoryResponse(response);
+          if (restored.length > 0) {
+            setTurns(restored);
+          }
+        })
+        .catch(() => {});
+    },
+    [client],
+  );
 
   useEffect(() => {
     const bridge = window.lunac;
@@ -583,6 +993,8 @@ function ChatHost() {
     setActiveSessionId(`session-${Date.now()}`);
     setTurns([]);
     setTokenUsage(IDLE_TOKEN_USAGE);
+    setApprovalRequests([]);
+    setTodos([]);
   }, []);
 
   const openAiSettings = useCallback(() => setAiSettingsOpen(true), []);
@@ -802,6 +1214,22 @@ function ChatHost() {
     [saveChatSetting],
   );
 
+  /**
+   * `单个不再提醒`: remember the approved tool / command for this session so the
+   * same request is auto-approved next time. The allowlist lives in the run mode
+   * setting, which the daemon re-reads for every approval.
+   */
+  const rememberApprovalPattern = useCallback((request: ApprovalRequest | undefined) => {
+    if (!request || request.kind !== "tool") {
+      return;
+    }
+    const pattern = request.command?.trim() || request.title.replace(/^请求执行\s*/, "").trim();
+    if (!pattern) {
+      return;
+    }
+    approvalAllowlistRef.current.add(pattern);
+  }, []);
+
   const loadPickerEntries = useCallback(
     async (path: string): Promise<FilePickerListing> => {
       if (!client) {
@@ -989,6 +1417,12 @@ function ChatHost() {
     };
   }, []);
 
+  /**
+   * Session bookkeeping hook for the socket effect: `touch` upserts the live
+   * session, `turn` additionally refreshes the persisted `chat.db` history.
+   */
+  const sessionSyncRef = useRef<SessionSync | null>(null);
+
   useEffect(() => {
     if (!handshake || typeof WebSocket === "undefined") {
       return;
@@ -999,65 +1433,44 @@ function ChatHost() {
       try {
         const parsed = JSON.parse(String(event.data)) as Record<string, unknown>;
         const ev = (parsed.event as Record<string, unknown> | undefined) ?? parsed;
-        const text =
-          typeof ev.delta === "string"
-            ? ev.delta
-            : typeof ev.text === "string"
-              ? ev.text
-              : "";
-        if (text) {
-          setTurns((current) => {
-            const last = current[current.length - 1];
-            if (last && !last.completed) {
-              return [
-                ...current.slice(0, -1),
-                { ...last, revision: last.revision + 1, answer: last.answer + text },
-              ];
-            }
-            return [...current, { id: `turn-${Date.now()}`, revision: 0, answer: text }];
-          });
-        }
         setTokenUsage((current) => tokenUsageFromEvent(ev, current));
         const advisory = advisoryFromAgentEvent(ev);
         if (advisory) {
           advisoryStore.push(advisory);
         }
-        const actions = actionsFromAgentEvent(ev);
-        if (actions.length > 0) {
-          setTurns((current) => {
-            const last = current[current.length - 1];
-            if (!last) {
-              return current;
-            }
-            return [
-              ...current.slice(0, -1),
-              {
-                ...last,
-                revision: last.revision + 1,
-                actions: mergeChatActions(last.actions, actions),
-              },
-            ];
-          });
+        if (ev.type === "control_request") {
+          const approval = approvalRequestFromControl(ev);
+          if (approval) {
+            setApprovalRequests((current) =>
+              current.some((item) => item.id === approval.id)
+                ? current
+                : [...current, approval],
+            );
+          }
+          setRunning(true);
+          return;
         }
-        if (ev.type === "result" || ev.type === "turn_end" || ev.subtype === "success") {
+        // The patch is applied in order by an effect so deltas that arrive
+        // before the optimistic turn commits still land on the right turn.
+        eventQueueRef.current.push(ev);
+        drainAgentEvents();
+        if (ev.type === "result") {
           setRunning(false);
-          const failed =
-            ev.type === "result" && ev.subtype !== "success" && ev.subtype !== "paused";
-          const classified = failed
-            ? classifyChatError(
-                typeof ev.result === "string" && ev.result.trim()
-                  ? ev.result
-                  : "请求未完成",
-              )
-            : undefined;
-          setTurns((current) => {
-            if (current.length === 0) return current;
-            const last = current[current.length - 1];
-            return [
-              ...current.slice(0, -1),
-              { ...last, completed: true, error: classified ?? last.error },
-            ];
-          });
+          // Session bookkeeping lives in a ref so the socket effect can stay
+          // mounted on the handshake alone.
+          sessionSyncRef.current?.({ status: "completed", activity: "idle" }, "turn");
+          return;
+        }
+        if (ev.type === "thinking" || ev.type === "thinking_delta") {
+          sessionSyncRef.current?.({ status: "running", activity: "thinking" }, "event");
+        } else if (ev.type === "tool_use" || ev.type === "tool_result") {
+          sessionSyncRef.current?.(
+            {
+              status: "running",
+              activity: ev.type === "tool_use" ? "editing" : "running_cmd",
+            },
+            "event",
+          );
         }
       } catch {
         // ignore malformed frame
@@ -1069,21 +1482,213 @@ function ChatHost() {
     };
   }, [handshake]);
 
+  const drainAgentEvents = useCallback(() => {
+    if (drainingRef.current) {
+      return;
+    }
+    drainingRef.current = true;
+    try {
+      while (eventQueueRef.current.length > 0) {
+        const ev = eventQueueRef.current.shift()!;
+        const patch = agentEventPatch(ev);
+        if (!patch) {
+          continue;
+        }
+        setTurns((current) => {
+          const last = current[current.length - 1];
+          if (patch.completed) {
+            const note = legacyTextDelta(ev);
+            const answersStreamed = Boolean(last && last.answer.trim());
+            const failed = Object.prototype.hasOwnProperty.call(ev, "subtype");
+            const classified =
+              failed && ev.subtype !== "success" && ev.subtype !== "paused"
+                ? classifyChatError(
+                    typeof ev.result === "string" && ev.result.trim()
+                      ? ev.result
+                      : "请求未完成",
+                  )
+                : undefined;
+            if (!last) {
+              return current;
+            }
+            const answer = answersStreamed ? last.answer : (patch.result ?? note ?? last.answer);
+            return [
+              ...current.slice(0, -1),
+              {
+                ...last,
+                revision: last.revision + 1,
+                answer,
+                completed: true,
+                actions: last.actions?.map((action) =>
+                  action.status === "running"
+                    ? { ...action, status: action.isError ? "error" : "done" }
+                    : action,
+                ),
+                error: classified ?? last.error,
+              },
+            ];
+          }
+          if (!last) {
+            return current;
+          }
+          const next: ChatTurn = { ...last, revision: last.revision + 1 };
+          if (patch.text) {
+            next.answer = appendStreamedText(last.answer, patch.text);
+          }
+          if (patch.thinking) {
+            next.thinking = (last.thinking ?? "") + patch.thinking;
+          }
+          if (patch.result && !next.answer?.trim()) {
+            next.answer = patch.result;
+          }
+          if (patch.actions && patch.actions.length > 0) {
+            next.actions = mergeChatActions(last.actions, patch.actions);
+          }
+          return [...current.slice(0, -1), next];
+        });
+      }
+    } finally {
+      drainingRef.current = false;
+    }
+  }, []);
+
+  useEffect(() => {
+    return setChatTodoSink((next) => setTodos([...next]));
+  }, []);
+
+  /**
+   * Upserts the session the user is currently typing into, so the sidebar lists
+   * it from the first keystroke instead of waiting for a persisted history.
+   */
+  const touchSession = useCallback(
+    (
+      patch: Partial<Pick<ChatSessionMeta, "title" | "status" | "workspace">> & {
+        activity?: ChatSessionMeta["activity"];
+        modifiedFiles?: string[];
+        messageCount?: number;
+      },
+    ) => {
+      const targetId = activeSessionId || "main";
+      setSessions((current) =>
+        upsertSessionMeta(current, {
+          ...patch,
+          id: targetId,
+          workspace: patch.workspace ?? workspacePath ?? "",
+        }),
+      );
+    },
+    [activeSessionId, workspacePath],
+  );
+
+  /**
+   * `chat.db` is the source of truth for the history sidebar; refresh it after
+   * every turn so a session never disappears when the window reloads.
+   */
+  const refreshHistory = useCallback(() => {
+    client
+      ?.chatHistoryList()
+      .then((res) => {
+        if (!Array.isArray(res.sessions)) {
+          return;
+        }
+        const mapped = sessionsFromHistoryList(res.sessions);
+        setSessions((current) => {
+          // Keep the live (unsaved) session visible while it is still running.
+          const live = current.filter(
+            (session) =>
+              session.status === "running" && !mapped.some((item) => item.id === session.id),
+          );
+          return [...live, ...mapped];
+        });
+      })
+      .catch(() => {});
+  }, [client]);
+
+  useEffect(() => {
+    sessionSyncRef.current = (patch, reason) => {
+      touchSession(patch);
+      if (reason === "turn") {
+        refreshHistory();
+      }
+    };
+    return () => {
+      sessionSyncRef.current = null;
+    };
+  }, [touchSession, refreshHistory]);
+
   const send = useCallback(
     (text: string) => {
-      const prompt = text.trim();
+      const turnAttachments = turnAttachmentsFromInput(attachmentsRef.current);
+      const composed = withAttachmentContext(text, attachmentsRef.current);
+      const prompt = composed.trim();
       if (!prompt) {
         return;
       }
+      const local = resolveLocalSlashCommand(prompt, { turnId: `turn-${Date.now()}` });
+      if (local.handled) {
+        setValue(local.composer);
+        switch (local.action.kind) {
+          case "new":
+            startNewSession();
+            return;
+          case "clear":
+            return;
+          case "help":
+            setTurns((current) => [...current, buildHelpTurn(`help-${Date.now()}`)]);
+            return;
+          case "sessions":
+            setSidebarOpen(true);
+            return;
+          case "undo":
+            setTurns((current) => {
+              let index = -1;
+              for (let position = current.length - 1; position >= 0; position -= 1) {
+                if (current[position].user) {
+                  index = position;
+                  break;
+                }
+              }
+              return index < 0 ? current : current.slice(0, index);
+            });
+            return;
+          case "mode":
+            handleRunMode(local.action.mode);
+            setTurns((current) => [...current, localNoteTurn(slashOutcomeNote(local.action))]);
+            return;
+          case "think":
+            handleEffort(local.action.effort);
+            setTurns((current) => [...current, localNoteTurn(slashOutcomeNote(local.action))]);
+            return;
+          case "compact":
+            break;
+        }
+      }
       setTurns((current) => [
         ...current,
-        { id: `turn-${Date.now()}`, revision: 0, user: prompt, answer: "", completed: false },
+        {
+          id: `turn-${Date.now()}`,
+          revision: 0,
+          // The bubble shows the user's own words; attachments render above it.
+          user: text.trim() || prompt,
+          attachments: turnAttachments.length > 0 ? turnAttachments : undefined,
+          answer: "",
+          completed: false,
+        },
       ]);
       setValue("");
+      setAttachments([]);
+      // The sidebar must show this session while the user is still on it.
+      touchSession({
+        title: prompt.replace(/\s+/g, " ").slice(0, 48),
+        status: "running",
+        workspace: workspacePath ?? undefined,
+        modifiedFiles: activeModifiedFiles,
+      });
       if (!client) {
         return;
       }
       setRunning(true);
+      setTodos([]);
       client
         .agentStart("chat0")
         .catch(() => {})
@@ -1097,12 +1702,53 @@ function ChatHost() {
             })
             .catch(() => setRunning(false));
         });
+      refreshHistory();
     },
-    [client],
+    [
+      activeModifiedFiles,
+      client,
+      handleEffort,
+      handleRunMode,
+      refreshHistory,
+      startNewSession,
+      touchSession,
+      workspacePath,
+    ],
+  );
+
+  const respondToApproval = useCallback(
+    (requestId: string, decision: "allow" | "deny", updatedInput?: Record<string, unknown>) => {
+      setApprovalRequests((current) => current.filter((item) => item.id !== requestId));
+      // Resolving an approval drops its iOS banner immediately, so the header
+      // capsule badge never counts a request the user already answered.
+      advisoryStore.dismiss(`approval:${requestId}`);
+      if (!client) {
+        return;
+      }
+      // Field names follow `/api/agent/:slot/approval` in the daemon:
+      // request_id + decision, with an optional updated_input payload.
+      client
+        .agentApproval("chat0", {
+          request_id: requestId,
+          requestId,
+          decision,
+          behavior: decision,
+          updated_input: updatedInput,
+          updatedInput,
+        } as unknown as AgentSendRequest)
+        .catch(() => {
+          setTurns((current) => [
+            ...current,
+            localNoteTurn(decision === "allow" ? "审批提交失败，请重试。" : "拒绝未送达，请重试。"),
+          ]);
+        });
+    },
+    [advisoryStore, client],
   );
 
   const stop = useCallback(() => {
     setRunning(false);
+    setApprovalRequests([]);
     client?.agentStop("chat0").catch(() => {});
   }, [client]);
 
@@ -1180,7 +1826,7 @@ function ChatHost() {
         runningSessionIds={running ? [activeSessionId] : []}
         sidebarProps={{
           onNewSession: startNewSession,
-          onSelectSession: (id) => setActiveSessionId(id),
+          onSelectSession: selectSession,
           onOpenSettings: openAiSettings,
         }}
         turns={turns}
@@ -1189,6 +1835,12 @@ function ChatHost() {
         onSend={send}
         onStop={stop}
         running={running}
+        approvals={approvalRequests}
+        onApproval={respondToApproval}
+        todos={todos}
+        onDismissTodos={() => setTodos([])}
+        sidebarOpen={sidebarOpen}
+        onSidebarOpenChange={setSidebarOpen}
         inputProps={{
           attachments,
           onAddAttachment: () => setFilePickerOpen(true),
@@ -1196,6 +1848,11 @@ function ChatHost() {
             setAttachments((current) =>
               current.filter((attachment) => (attachment.id ?? attachment.path) !== id),
             ),
+          onAttachFiles: (added: InputAttachment[]) =>
+            setAttachments((current) => {
+              const seen = new Set(current.map((item) => item.path));
+              return [...current, ...added.filter((item) => !seen.has(item.path))];
+            }),
           personas,
           activePersonaId,
           onSelectPersona: handlePersona,
@@ -1211,34 +1868,54 @@ function ChatHost() {
         searchItems={searchItems}
         onSearchSelect={onSearchSelect}
         advisoryStore={advisoryStore}
+        onAskAi={(text) =>
+          setValue((current) => (current.trim() ? `${current}\n${text}` : text))
+        }
         onRetryError={retryLast}
+        onOpenAttachmentFile={openAttachmentInPreview}
+        onAllowAll={() => {
+          for (const request of approvalRequestsRef.current) {
+            respondToApproval(request.id, "allow");
+          }
+        }}
+        onDenyAll={() => {
+          for (const request of approvalRequestsRef.current) {
+            respondToApproval(request.id, "deny");
+          }
+        }}
+        onAllowAlways={(requestId: string) => {
+          const request = approvalRequestsRef.current.find((item) => item.id === requestId);
+          rememberApprovalPattern(request);
+          respondToApproval(requestId, "allow");
+        }}
         pinned={pinned}
         onTogglePin={togglePinned}
         onAddProject={() => setProjectPickerOpen(true)}
-        sideChatOpen={sideChatOpen}
-        onOpenSideChat={() => setSideChatOpen((open) => !open)}
+        onSideChatQuote={(selection: ChatSelection) =>
+          openSideChatWithQuote(selection.excerpt)
+        }
+        previewOpen={previewOpen}
+        onPreviewOpenChange={setPreviewOpen}
         preview={
           <PreviewHost
             modifiedFiles={activeModifiedFiles}
+            focusPath={previewFocusPath}
+            externalPath={previewAttachment.path}
+            externalRequestId={previewAttachment.nonce}
             projectRoot={workspacePath}
             loadDirectory={(path) => loadPickerEntries(path).then((listing) => listing.entries)}
-            onNewSession={startNewSession}
-            onOpenSettings={openAiSettings}
             onSelectSession={(id) => setActiveSessionId(id)}
+            onOpenPicker={() => setFilePickerOpen(true)}
+            onSwitchWorkspace={() => setProjectPickerOpen(true)}
+            sideChat={{
+              controller: sideController,
+              onStop: () => client?.agentStop("side").catch(() => {}),
+              onSync: () => sideController.syncContextNow(),
+              onQuoteToMain: (text) =>
+                setValue((current) => (current ? `${current}\n${text}` : text)),
+            }}
+            sideChatRequest={sideChatRequest}
           />
-        }
-        sideChat={
-          sideChatOpen ? (
-            <SideChatDrawer
-              controller={sideController}
-              onClose={() => setSideChatOpen(false)}
-              onStop={() => client?.agentStop("side").catch(() => {})}
-              onSync={() => sideController.syncContextNow()}
-              onQuoteToMain={(text) =>
-                setValue((current) => (current ? `${current}\n${text}` : text))
-              }
-            />
-          ) : null
         }
         settingsView={
           aiSettingsOpen ? (
@@ -1309,24 +1986,65 @@ function PetHost() {
 
 interface PreviewHostProps {
   modifiedFiles?: readonly string[];
+  /** Bug 10: newest file touched by an AI tool; shown right after a write. */
+  focusPath?: string;
+  /** Absolute path of a chat attachment opened as its own tab. */
+  externalPath?: string;
+  externalRequestId?: number;
   projectRoot?: string;
   loadDirectory?: (path: string) => Promise<Array<{ name: string; path: string; isDir: boolean }>>;
-  onNewSession?: () => void;
-  onOpenSettings?: () => void;
   onSelectSession?: (sessionId: string) => void;
+  /** `更换工作区` in the tree header opens the workspace (directory) picker. */
+  onSwitchWorkspace?: () => void;
+  /** `添加文件` in the tree header opens the file picker. */
+  onOpenPicker?: () => void;
+  /** Side chat surfaces inside the workspace as its own tab. */
+  sideChat?: PreviewSideChatBinding;
+  sideChatRequest?: PreviewSideChatRequest;
 }
 
 function PreviewHost({
   modifiedFiles = [],
+  focusPath = "",
+  externalPath = "",
+  externalRequestId,
   projectRoot = "",
   loadDirectory,
-  onNewSession,
-  onOpenSettings,
   onSelectSession,
+  onSwitchWorkspace,
+  onOpenPicker,
+  sideChat,
+  sideChatRequest,
 }: PreviewHostProps) {
   const { handshake, client } = useDaemonConnection();
   const [projects, setProjects] = useState<WorkspaceProject[]>([]);
   const [hunks, setHunks] = useState<ChangeReviewFile[]>([]);
+  const startedTerminals = useRef(new Set<string>());
+
+  // Bug 8: the native cmd.exe PTY has to exist before the socket expects
+  // frames. The daemon keeps the first session per id alive, so only the first
+  // mount per tab posts `/api/terminal/start`; a dead session is replaced by the
+  // Rust side when the same id starts again.
+  const ensureTerminalSession = useCallback(
+    async (terminalId: string) => {
+      if (!client || startedTerminals.current.has(terminalId)) {
+        return;
+      }
+      startedTerminals.current.add(terminalId);
+      try {
+        await client.postJson("/api/terminal/start", {
+          id: terminalId,
+          cwd: projectRoot || undefined,
+          shell: "cmd",
+        });
+      } catch (error) {
+        // Allow a later retry instead of silently keeping a dead tab.
+        startedTerminals.current.delete(terminalId);
+        throw error;
+      }
+    },
+    [client, projectRoot],
+  );
 
   const computerUse = useMemo<ComputerUseDataSource | undefined>(() => {
     if (!client) {
@@ -1452,11 +2170,16 @@ function PreviewHost({
     <PreviewPanel
       projects={projects}
       projectRoot={projectRoot}
+      focusPath={focusPath}
+      externalPath={externalPath}
+      externalRequestId={externalRequestId}
       loadDirectory={loadDirectory}
       searchHunks={hunks}
       onOpenSession={onSelectSession}
-      onNewSession={onNewSession}
-      onOpenSettings={onOpenSettings}
+      onSwitchWorkspace={onSwitchWorkspace}
+      onOpenPicker={onOpenPicker}
+      sideChat={sideChat}
+      sideChatRequest={sideChatRequest}
       computerUse={computerUse}
       renderTerminal={
         handshake
@@ -1466,6 +2189,7 @@ function PreviewHost({
                 handshake={handshake}
                 visible={visible}
                 className="lunac-preview-terminal__xterm"
+                ensureSession={() => ensureTerminalSession(terminalId)}
               />
             )
           : undefined

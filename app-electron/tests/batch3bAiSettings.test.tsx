@@ -184,8 +184,9 @@ describe("Batch 3B embedded AI settings", () => {
     await waitFor(() =>
       expect(screen.queryByRole("dialog", { name: "AI 设置" })).toBeNull(),
     );
-    const modelPill = screen.getByRole("button", { name: "模型" });
-    expect(modelPill.textContent).toContain("DeepSeek Chat");
+    // Pass 1: one pill carries `model · effort`, so the label spells out both.
+    const modelPill = screen.getByRole("button", { name: "模型 DeepSeek Chat · 思考 中" });
+    expect(modelPill.textContent).toBe("DeepSeek Chat·思考 中");
   });
 
   it("returns with Escape without losing the conversation draft", async () => {

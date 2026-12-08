@@ -4,7 +4,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AdvisoryStore } from "../src/renderer/stores/advisoryStore";
 import type { ChatSessionMeta } from "../src/renderer/stores/chatStore";
-import { buildUniversalSearchItems } from "../src/renderer/components/UniversalSearch";
+import {
+  UniversalSearchTrigger,
+  buildUniversalSearchItems,
+} from "../src/renderer/components/UniversalSearch";
 import { ChatWindow, CHAT_SPLIT_MS, DEFAULT_PROMPT_CHIPS } from "../src/renderer/windows/chat/ChatWindow";
 import type { ChatTurn } from "../src/renderer/windows/chat/ChatStream";
 
@@ -61,14 +64,17 @@ describe("ChatWindow assembly", () => {
         value="draft"
         onChange={() => undefined}
         advisoryStore={store}
-        dockProps={{ todoCount: 2, backgroundCount: 1, onToggle: () => undefined }}
+        dockProps={{ backgroundCount: 1, onToggle: () => undefined }}
       />,
     );
     expect(container.querySelector(".lunac-session-rail")).not.toBeNull();
     expect(container.querySelector(".lunac-chat-stream")).not.toBeNull();
     expect(screen.getByTestId("advisory-plain")).toBeTruthy();
     expect(screen.getByRole("textbox", { name: "消息" }).getAttribute("rows")).toBe("6");
-    expect(screen.getByRole("button", { name: /待办/ })).toBeTruthy();
+    // Item 6: Todo moved inline into the conversation stream, so the docked
+    // 待办 bar above the composer is gone and only 后台 can still appear.
+    expect(screen.queryByRole("button", { name: /待办/ })).toBeNull();
+    expect(screen.getByRole("button", { name: /后台/ })).toBeTruthy();
     expect(screen.getAllByText("AI 助手").length).toBeGreaterThanOrEqual(1);
   });
 
@@ -97,8 +103,33 @@ describe("ChatWindow assembly", () => {
     store.dispose();
   });
 
-  it("keeps a 200ms preview split and toggles it from the header", () => {
-    const onPreviewOpenChange = vi.fn();
+  it("floats the approved banner above the stream and syncs the header capsule", () => {
+    const store = new AdvisoryStore({ toastDurationMs: 60_000 });
+    const onApproval = vi.fn();
+    const { container } = renderWindow({
+      advisoryStore: store,
+      approvals: [{ id: "req-1", kind: "tool", title: "运行命令", command: "npm test" }],
+      onApproval,
+    });
+
+    // The banner lives inside the top-anchored advisory layer, not the stream.
+    const layer = screen.getByTestId("advisory-layer");
+    expect(layer.className).toBe("lunac-chat-window__advisories");
+    expect(layer.closest(".lunac-chat-window__main")).not.toBeNull();
+    expect(container.querySelector(".lunac-chat-stream .lunac-chat-window__advisories")).toBeNull();
+    expect(store.getSnapshot().items.map((item) => item.id)).toContain("approval:req-1");
+    expect(screen.getByTestId("advisory-badge").textContent).toContain("1");
+
+    // Resolving the approval drops its advisory so the capsule decrements.
+    act(() => {
+      onApproval("req-1", "allow");
+      store.dismissKey("approval:req-1");
+    });
+    expect(store.getSnapshot().items).toHaveLength(0);
+    store.dispose();
+  });
+
+  it("keeps a 200ms preview split and toggles it from the header", () => {    const onPreviewOpenChange = vi.fn();
     const { container } = renderWindow({ onPreviewOpenChange });
     const root = container.querySelector(".lunac-chat-window")!;
     const preview = screen.getByTestId("chat-preview");
@@ -248,10 +279,29 @@ describe("ChatWindow universal search", () => {
     sessions: [{ id: "s1", title: "Session one", workspace: "D:/proj" }],
   });
 
-  it("opens the search overlay from the header and selects a session", () => {
+  it("opens the search overlay from the header trigger and selects a session", () => {
     const onSearchSelect = vi.fn();
-    renderWindow({ searchItems, onSearchSelect });
-    fireEvent.click(screen.getByRole("button", { name: "搜索" }));
+    // Wave C2: the header keeps the compact trigger; Ctrl+P and the preview
+    // pull tab's context menu open the same overlay.
+    render(
+      <>
+        <UniversalSearchTrigger onPressed={() => undefined} />
+        <ChatWindow
+          sessionId="s1"
+          sessions={[session]}
+          activeSessionId="s1"
+          activities={{}}
+          turns={[]}
+          value="draft"
+          onChange={() => undefined}
+          searchItems={searchItems}
+          onSearchSelect={onSearchSelect}
+        />
+      </>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "全局搜索" }));
+    expect(screen.queryByRole("dialog", { name: "全局搜索" })).toBeNull();
+    fireEvent.contextMenu(screen.getByTestId("chat-preview-pull-tab"));
     expect(screen.getByRole("dialog", { name: "全局搜索" })).toBeTruthy();
 
     fireEvent.click(within(screen.getByRole("listbox")).getByText("Session one"));
@@ -270,6 +320,6 @@ describe("ChatWindow universal search", () => {
 
   it("hides the trigger when no search items are supplied", () => {
     renderWindow();
-    expect(screen.queryByRole("button", { name: "搜索" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "全局搜索" })).toBeNull();
   });
 });

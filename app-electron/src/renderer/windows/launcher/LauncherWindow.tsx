@@ -21,8 +21,11 @@ import {
 import trayIconUrl from "../../assets/tray_icon.png";
 import { CatMascot } from "./CatMascot";
 import { PasteDrawer, filePathsFromFiles, uniqueFilePaths } from "./PasteDrawer";
+import { buildSmartActions } from "./smartActions";
 import {
   MAX_VISIBLE_ROWS,
+  DETAIL_VISIBLE_ROWS,
+  ResultDetailPane,
   ResultList,
   filterLauncherResults,
   moveSelection,
@@ -32,6 +35,74 @@ import {
 
 export const LAUNCHER_WIDTH = 680;
 export const SEARCH_BAR_HEIGHT = 50;
+/** Item 2: matches `.lunac-launcher__split[data-detailed="true"]` height. */
+export const DETAIL_SPLIT_HEIGHT = 604;
+
+interface LauncherHideHost {
+  lunacWindow?: { hide?: () => void | Promise<unknown> };
+  lunac?: {
+    hideLauncher?: () => Promise<boolean>;
+    closeWindow?: (kind: string) => Promise<boolean>;
+  };
+}
+
+/**
+ * Item 3: every plugin / app / file launch goes through here so the launcher
+ * always dismisses into the tray right after the action fires.
+ */
+export function hideLauncherWindow(target?: LauncherHideHost): void {
+  const host =
+    target ??
+    (typeof window === "undefined" ? undefined : (window as unknown as LauncherHideHost));
+  if (!host) {
+    return;
+  }
+  if (typeof host.lunacWindow?.hide === "function") {
+    void host.lunacWindow.hide();
+    return;
+  }
+  if (typeof host.lunac?.hideLauncher === "function") {
+    Promise.resolve()
+      .then(() => host.lunac?.hideLauncher?.())
+      .catch(() => {});
+    return;
+  }
+  Promise.resolve()
+    .then(() => host.lunac?.closeWindow?.("launcher"))
+    .catch(() => {});
+}
+
+/**
+ * Item 4: clipboard payloads that were already auto-staged once. Module scoped
+ * on purpose: closing and reopening the launcher must not stage the same file
+ * or text twice until the clipboard content actually changes.
+ */
+const autoStagedClipboard = new Set<string>();
+
+export function clipboardSignature(kind: "file" | "text", value: string): string {
+  return `${kind}:${value}`;
+}
+
+export function hasAutoStagedClipboard(signature: string): boolean {
+  return autoStagedClipboard.has(signature);
+}
+
+/**
+ * Item 4: claims one signature. Returns true only the first time, so callers
+ * can stage silently without any confirmation prompt.
+ */
+export function claimAutoStagedClipboard(signature: string): boolean {
+  if (!signature || autoStagedClipboard.has(signature)) {
+    return false;
+  }
+  autoStagedClipboard.add(signature);
+  return true;
+}
+
+/** Test seam: clears the once-per-payload clipboard ledger. */
+export function resetAutoStagedClipboard(): void {
+  autoStagedClipboard.clear();
+}
 
 export function evaluateCalculator(expression: string): string | null {
   const text = expression.replace(/\s+/g, "");
@@ -158,6 +229,10 @@ export interface LauncherWindowProps {
   onDetailedSearchChange?: (active: boolean, scope: LauncherDetailScope) => void;
   defaultDetailedSearch?: boolean;
   defaultDetailScope?: LauncherDetailScope;
+  /** Bug 6: full-index file search results, refreshed by the host. */
+  onRefreshDetailedSearch?: () => void;
+  /** "设置" smart row jumps to Global Settings; falls back to opening it. */
+  onOpenSettings?: () => void;
   settingsOpen?: boolean;
   defaultSettingsOpen?: boolean;
   onSettingsOpenChange?: (open: boolean) => void;
@@ -165,13 +240,23 @@ export interface LauncherWindowProps {
   className?: string;
 }
 
-export type LauncherDetailScope = "all" | "files" | "apps" | "commands";
+export type LauncherDetailScope =
+  | "all"
+  | "apps"
+  | "files"
+  | "settings"
+  | "system"
+  | "commands"
+  | "web";
 
 const DETAIL_SCOPES: ReadonlyArray<{ id: LauncherDetailScope; label: string }> = [
   { id: "all", label: "全部" },
-  { id: "files", label: "文件" },
   { id: "apps", label: "应用" },
+  { id: "files", label: "文件" },
+  { id: "settings", label: "设置" },
+  { id: "system", label: "系统动作" },
   { id: "commands", label: "命令" },
+  { id: "web", label: "网络搜索" },
 ];
 
 interface ContextMenuState {
@@ -201,8 +286,9 @@ export function LauncherWindow({
   onDetailedSearchChange,
   defaultDetailedSearch = false,
   defaultDetailScope = "all",
-  settingsOpen: controlledSettings,
-  defaultSettingsOpen = false,
+  onRefreshDetailedSearch,
+  onOpenSettings,
+  settingsOpen: controlledSettings,  defaultSettingsOpen = false,
   onSettingsOpenChange,
   settingsContent,
   className,
@@ -223,15 +309,18 @@ export function LauncherWindow({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const rootRef = useRef<HTMLElement | null>(null);
   const attachedRef = useRef(attachedFiles);
-  const lastClipboardFingerprint = useRef("");
-  const dismissedClipboard = useRef<Set<string>>(new Set());
 
   const query = controlledQuery ?? internalQuery;
   const settingsOpen = controlledSettings ?? internalSettings;
-  const visibleResults = useMemo(
-    () => buildLauncherResults(results, query, recentIds),
-    [query, recentIds, results],
+  const smartActions = useMemo(
+    () => (settingsOpen ? [] : buildSmartActions(attachedFiles, { query })),
+    [attachedFiles, query, settingsOpen],
   );
+  const visibleResults = useMemo(
+    () => [...smartActions, ...buildLauncherResults(results, query, recentIds)],
+    [query, recentIds, results, smartActions],
+  );
+  const selectedResult = visibleResults[selected];
 
   useEffect(() => {
     setSelected((current) => Math.max(0, Math.min(current, visibleResults.length - 1)));
@@ -257,6 +346,8 @@ export function LauncherWindow({
 
   const hasDrawer = !settingsOpen && attachedFiles.length > 0;
   const totalWidth = hasDrawer ? LAUNCHER_WIDTH + 240 : LAUNCHER_WIDTH;
+  // Item 2: detailed search pages by the 604px split, compact mode by five rows.
+  const pageRows = detailedSearch ? DETAIL_VISIBLE_ROWS : MAX_VISIBLE_ROWS;
 
   useEffect(() => {
     const resize = (
@@ -318,11 +409,18 @@ export function LauncherWindow({
     onDetailedSearchChange?.(detailedSearch, scope);
   };
 
+  // Item 4: staged payloads are remembered before they are shown, so dismissing
+  // only clears the strip; polling can never re-stage the same clipboard state.
   const dismissClipboard = () => {
-    if (lastClipboardFingerprint.current) {
-      dismissedClipboard.current.add(lastClipboardFingerprint.current);
-    }
     setClipboardText("");
+  };
+
+  /**
+   * Item 3 + Item 4: a file/image launch or a staged attachment always leaves
+   * the launcher, so a single helper keeps every path consistent.
+   */
+  const leaveLauncher = () => {
+    hideLauncherWindow();
   };
 
   useEffect(() => {
@@ -335,23 +433,25 @@ export function LauncherWindow({
       if (cancelled || !native) {
         return;
       }
-      const files = uniqueFilePaths([...(native.files ?? []), ...(native.images ?? [])]);
+      // Item 4: silent staging. Every clipboard file is claimed in the module
+      // ledger first, so a second poll, a clear or a reopen never re-adds it.
+      const freshFiles = uniqueFilePaths([
+        ...(native.files ?? []),
+        ...(native.images ?? []),
+      ]).filter((path) => claimAutoStagedClipboard(clipboardSignature("file", path)));
+      if (freshFiles.length > 0) {
+        const next = uniqueFilePaths([...attachedRef.current, ...freshFiles]);
+        if (next.length !== attachedRef.current.length) {
+          setFiles(next);
+        }
+        return;
+      }
       const text = (native.text ?? "").trim();
-      const fingerprint = JSON.stringify({ files, text });
-      if (fingerprint === lastClipboardFingerprint.current) {
+      const signature = text ? clipboardSignature("text", text) : "";
+      if (!signature || !claimAutoStagedClipboard(signature)) {
         return;
       }
-      lastClipboardFingerprint.current = fingerprint;
-      if (dismissedClipboard.current.has(fingerprint)) {
-        return;
-      }
-      if (files.length > 0) {
-        setFiles([...attachedRef.current, ...files]);
-        return;
-      }
-      if (text) {
-        setClipboardText(text);
-      }
+      setClipboardText(text);
     };
     void poll();
     const onFocus = () => {
@@ -411,10 +511,21 @@ export function LauncherWindow({
   }, [contextMenu]);
 
   const activate = () => {
-    const result = visibleResults[selected];
-    if (result) {
-      setLaunchPulse((count) => count + 1);
-      onActivateResult?.(result);
+    const result = selectedResult;
+    if (!result) {
+      return;
+    }
+    setLaunchPulse((count) => count + 1);
+    // "设置" smart row hands over to Global Settings; everything else goes to
+    // the host so the launcher stays a single routing surface.
+    if (result.id === "smart:settings" && onOpenSettings) {
+      onOpenSettings();
+      return;
+    }
+    onActivateResult?.(result);
+    // Item 3: plugin rows, app rows and file rows all dismiss the launcher.
+    if (result.kind === "plugin" || result.kind === "app" || result.kind === "file") {
+      leaveLauncher();
     }
   };
 
@@ -430,11 +541,11 @@ export function LauncherWindow({
         break;
       case "PageDown":
         event.preventDefault();
-        setSelected((current) => pageMove(current, 1, visibleResults.length, MAX_VISIBLE_ROWS));
+        setSelected((current) => pageMove(current, 1, visibleResults.length, pageRows));
         break;
       case "PageUp":
         event.preventDefault();
-        setSelected((current) => pageMove(current, -1, visibleResults.length, MAX_VISIBLE_ROWS));
+        setSelected((current) => pageMove(current, -1, visibleResults.length, pageRows));
         break;
       case "Home":
         event.preventDefault();
@@ -452,11 +563,17 @@ export function LauncherWindow({
         event.preventDefault();
         if (settingsOpen) {
           setSettings(false);
+        } else if (attachedFiles.length > 0) {
+          // Bug 3 stage 1: attachments go first and the launcher stays open.
+          dismissClipboard();
+          setFiles([]);
+        } else if (query.trim().length > 0) {
+          // Bug 3 stage 2: the query goes next and the launcher stays open.
+          setQuery("");
         } else if (detailedSearch) {
           setDetailed(false);
-        } else if (query.trim().length > 0) {
-          setQuery("");
         } else {
+          // Bug 3 stage 3: everything is empty, so hide into the tray.
           onClose?.();
         }
         break;
@@ -532,6 +649,7 @@ export function LauncherWindow({
     <div
       ref={stageRef}
       className="lunac-launcher-stage"
+      draggable={false}
       style={{ width: totalWidth }}
       data-settings={settingsOpen ? "true" : "false"}
       data-drawer={hasDrawer ? "true" : "false"}
@@ -552,7 +670,11 @@ export function LauncherWindow({
             dismissClipboard();
             setFiles([]);
           }}
-          onOpenFile={onOpenFile}
+          onOpenFile={(filePath) => {
+            onOpenFile?.(filePath);
+            // Item 3: opening an attached file from the drawer dismisses too.
+            leaveLauncher();
+          }}
         />
         <div className="lunac-launcher-main" style={{ width: LAUNCHER_WIDTH }}>
           {!settingsOpen ? (
@@ -569,6 +691,7 @@ export function LauncherWindow({
             style={{ width: LAUNCHER_WIDTH }}
             onDragOver={(event) => event.preventDefault()}
             onDrop={handleDrop}
+            draggable={false}
             data-settings={settingsOpen ? "true" : "false"}
             data-detailed={detailedSearch ? "true" : "false"}
           >
@@ -642,6 +765,34 @@ export function LauncherWindow({
                     </button>
                   ))}
                 </div>
+                <span className="lunac-launcher__detail-count" data-testid="launcher-detail-count">
+                  {visibleResults.length} 项
+                </span>
+                <button
+                  type="button"
+                  className="lunac-launcher__detail-refresh"
+                  aria-label="刷新结果"
+                  title="刷新结果"
+                  onClick={() => {
+                    setSelected(0);
+                    onRefreshDetailedSearch?.();
+                  }}
+                >
+                  <svg
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M20 11a8 8 0 1 0-2.3 5.7" />
+                    <path d="M20 4v7h-7" />
+                  </svg>
+                </button>
                 <button
                   type="button"
                   className="lunac-launcher__detail-exit"
@@ -684,25 +835,56 @@ export function LauncherWindow({
                 {settingsContent ?? "全局设置"}
               </div>
             ) : (
-              <ResultList
-                results={visibleResults}
-                selectedIndex={selected}
-                onSelect={(index) => {
-                  setSelected(index);
-                  const result = visibleResults[index];
-                  if (result) {
-                    onSelectResult?.(result);
-                  }
-                }}
-                onActivate={(item) => {
-                  setLaunchPulse((count) => count + 1);
-                  onActivateResult?.(item);
-                }}
-                onContextMenu={(result, position) =>
-                  setContextMenu({ ...position, result })
-                }
-                onLoadIcon={onLoadIcon}
-              />
+              <div
+                className="lunac-launcher__split"
+                data-detailed={detailedSearch ? "true" : "false"}
+              >
+                <div className="lunac-launcher__results-scroll">
+                  <ResultList
+                    results={visibleResults}
+                    selectedIndex={selected}
+                    detailed={detailedSearch}
+                    onSelect={(index) => {
+                      setSelected(index);
+                      const result = visibleResults[index];
+                      if (result) {
+                        onSelectResult?.(result);
+                      }
+                    }}
+                    onActivate={(item) => {
+                      setLaunchPulse((count) => count + 1);
+                      onActivateResult?.(item);
+                      // Item 3: click / double-click launch dismisses the launcher.
+                      if (
+                        item.kind === "plugin" ||
+                        item.kind === "app" ||
+                        item.kind === "file"
+                      ) {
+                        leaveLauncher();
+                      }
+                    }}
+                    onContextMenu={(result, position) =>
+                      setContextMenu({ ...position, result })
+                    }
+                    onLoadIcon={onLoadIcon}
+                  />
+                </div>
+                {detailedSearch ? (
+                  <ResultDetailPane
+                    result={selectedResult ?? null}
+                    onOpen={(item) => {
+                      onActivateResult?.(item);
+                      // Item 3: the detailed preview 打开 button dismisses too.
+                      leaveLauncher();
+                    }}
+                    onReveal={(item) => onRevealResult?.(item)}
+                    onCopyPath={(item) => {
+                      void copyPath(item.path ?? item.title);
+                    }}
+                    onLoadIcon={onLoadIcon}
+                  />
+                ) : null}
+              </div>
             )}
           </section>
         </div>
@@ -720,6 +902,7 @@ export function LauncherWindow({
             className="lunac-context-menu__item"
             onClick={() => {
               onActivateResult?.(contextMenu.result);
+              leaveLauncher();
               setContextMenu(null);
             }}
           >

@@ -133,6 +133,59 @@ export function hunkIndexForLine(rows: readonly DiffRow[], line: number): number
   return target;
 }
 
+export interface DiffHunkRange {
+  /** 0-based index of the hunk in file order. */
+  index: number;
+  /** 0-based first row of the changed block. */
+  start: number;
+  /** 0-based last row of the changed block (inclusive). */
+  end: number;
+  /** Share of additions inside the block, 0..1. */
+  addRatio: number;
+}
+
+/**
+ * Contiguous changed blocks with their row span. Drives the Trae-style
+ * overview ruler: every hunk becomes one marker on the minimap gutter.
+ */
+export function diffHunkRanges(rows: readonly DiffRow[]): DiffHunkRange[] {
+  const ranges: DiffHunkRange[] = [];
+  let start = -1;
+  let adds = 0;
+  let dels = 0;
+  const flush = (end: number) => {
+    if (start < 0) {
+      return;
+    }
+    const total = adds + dels;
+    ranges.push({
+      index: ranges.length,
+      start,
+      end,
+      addRatio: total === 0 ? 1 : adds / total,
+    });
+    start = -1;
+    adds = 0;
+    dels = 0;
+  };
+  rows.forEach((row, position) => {
+    if (row.kind === "same") {
+      flush(position - 1);
+      return;
+    }
+    if (start < 0) {
+      start = position;
+    }
+    if (row.kind === "add") {
+      adds += 1;
+    } else {
+      dels += 1;
+    }
+  });
+  flush(rows.length - 1);
+  return ranges;
+}
+
 export interface MonacoDiffViewProps {
   path: string;
   original: string;
@@ -151,6 +204,9 @@ export interface MonacoDiffViewProps {
   onModeChange?: (mode: "edit" | "diff") => void;
   onPrevHunk?: () => void;
   onNextHunk?: () => void;
+  /** Accept / reject one hunk by index, used by the review bar controls. */
+  onAcceptHunk?: (index: number) => void;
+  onRejectHunk?: (index: number) => void;
 }
 
 export function MonacoDiffView({
@@ -170,6 +226,8 @@ export function MonacoDiffView({
   onModeChange,
   onPrevHunk,
   onNextHunk,
+  onAcceptHunk,
+  onRejectHunk,
 }: MonacoDiffViewProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [sideBySide, setSideBySide] = useState(!inline);
@@ -177,6 +235,7 @@ export function MonacoDiffView({
   const [monacoReady, setMonacoReady] = useState(false);
   const rows = computeLineDiff(original, modified);
   const hunks = countDiffHunks(rows);
+  const hunkRanges = diffHunkRanges(rows);
 
   useEffect(() => {
     if (focusLine === undefined) {
@@ -311,6 +370,30 @@ export function MonacoDiffView({
             >
               下一处
             </button>
+            {onAcceptHunk ? (
+              <button
+                type="button"
+                className="lunac-diff-view__hunk lunac-diff-view__hunk--accept"
+                aria-label="接受当前改动"
+                title="接受当前改动"
+                disabled={hunks === 0}
+                onClick={() => onAcceptHunk(hunkIndex)}
+              >
+                接受
+              </button>
+            ) : null}
+            {onRejectHunk ? (
+              <button
+                type="button"
+                className="lunac-diff-view__hunk lunac-diff-view__hunk--reject"
+                aria-label="拒绝当前改动"
+                title="拒绝当前改动"
+                disabled={hunks === 0}
+                onClick={() => onRejectHunk(hunkIndex)}
+              >
+                拒绝
+              </button>
+            ) : null}
           </>
         ) : null}
         {dirty && onSave ? (
@@ -337,7 +420,38 @@ export function MonacoDiffView({
           onDiscard={onDiscard}
         />
       ) : (
-        <>
+        <div className="lunac-diff-view__body">
+          {/* Trae-style overview ruler: one green/red marker per hunk, sized by
+              its share of the file, clickable to jump straight to it. */}
+          <div
+            className="lunac-diff-view__overview"
+            data-testid="diff-overview"
+            role="group"
+            aria-label="改动概览"
+          >
+            {hunkRanges.map((range) => {
+              const total = Math.max(1, rows.length);
+              const top = (range.start / total) * 100;
+              const height = Math.max(1.2, ((range.end - range.start + 1) / total) * 100);
+              return (
+                <button
+                  key={range.index}
+                  type="button"
+                  className="lunac-diff-view__marker"
+                  data-hunk-kind={range.addRatio >= 0.5 ? "add" : "del"}
+                  data-kind="hunk"
+                  data-active={range.index === hunkIndex ? "true" : "false"}
+                  style={{ top: `${top}%`, height: `${height}%` }}
+                  aria-label={`第 ${range.index + 1} 处改动`}
+                  title={`第 ${range.index + 1} 处改动`}
+                  onClick={() => {
+                    setHunkIndex(range.index);
+                    onNextHunk?.();
+                  }}
+                />
+              );
+            })}
+          </div>
           <div
             ref={hostRef}
             className="lunac-diff-view__monaco"
@@ -374,7 +488,7 @@ export function MonacoDiffView({
               ))}
             </div>
           ) : null}
-        </>
+        </div>
       )}
     </section>
   );

@@ -100,32 +100,139 @@ describe("ApprovalDock", () => {
   });
 });
 
+describe("ApprovalDock multi-page approvals", () => {
+  const pending: ApprovalRequest[] = [
+    { id: "c1", kind: "tool", title: "Run build", command: "npm run build" },
+    { id: "c2", kind: "tool", title: "Run tests", command: "npm test" },
+    { id: "c3", kind: "tool", title: "Format files", command: "npx prettier --write ." },
+  ];
+
+  it("paginates one request per page with < 1 / N > controls", () => {
+    const onSubmit = vi.fn();
+    render(<ApprovalDock requests={pending} onSubmit={onSubmit} />);
+
+    expect(screen.getByText("1 / 3")).toBeTruthy();
+    expect(screen.getByText("Run build")).toBeTruthy();
+    expect(screen.queryByText("Run tests")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "下一条" }));
+    expect(screen.getByText("2 / 3")).toBeTruthy();
+    expect(screen.getByText("Run tests")).toBeTruthy();
+    expect(screen.queryByText("Run build")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "下一条" }));
+    expect(screen.getByText("3 / 3")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "下一条" })).toHaveProperty("disabled", true);
+
+    fireEvent.click(screen.getByRole("button", { name: "上一条" }));
+    expect(screen.getByText("2 / 3")).toBeTruthy();
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("loops 全部通过 over every pending request when no batch callback is given", () => {
+    const onSubmit = vi.fn();
+    render(<ApprovalDock requests={pending} onSubmit={onSubmit} />);
+    fireEvent.click(screen.getAllByRole("button", { name: "全部通过" })[0]);
+    expect(onSubmit.mock.calls).toEqual([
+      ["c1", "allow"],
+      ["c2", "allow"],
+      ["c3", "allow"],
+    ]);
+  });
+
+  it("loops 全部拒绝 over every pending request when no batch callback is given", () => {
+    const onSubmit = vi.fn();
+    render(<ApprovalDock requests={pending} onSubmit={onSubmit} />);
+    fireEvent.click(screen.getAllByRole("button", { name: "全部拒绝" })[0]);
+    expect(onSubmit.mock.calls).toEqual([
+      ["c1", "deny"],
+      ["c2", "deny"],
+      ["c3", "deny"],
+    ]);
+  });
+
+  it("prefers the dedicated batch callbacks when the host passes them", () => {
+    const onSubmit = vi.fn();
+    const onAllowAll = vi.fn();
+    const onDenyAll = vi.fn();
+    render(
+      <ApprovalDock
+        requests={pending}
+        onSubmit={onSubmit}
+        onAllowAll={onAllowAll}
+        onDenyAll={onDenyAll}
+      />,
+    );
+    fireEvent.click(screen.getAllByRole("button", { name: "全部通过" })[0]);
+    expect(onAllowAll).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getAllByRole("button", { name: "全部拒绝" })[0]);
+    expect(onDenyAll).toHaveBeenCalledTimes(1);
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("shows 单个允许 / 单个拒绝 / 单个不再提醒 on a paginated page", () => {
+    const onSubmit = vi.fn();
+    render(<ApprovalDock requests={pending} onSubmit={onSubmit} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "单个允许" }));
+    expect(onSubmit).toHaveBeenLastCalledWith("c1", "allow");
+
+    fireEvent.click(screen.getByRole("button", { name: "下一条" }));
+    fireEvent.click(screen.getByRole("button", { name: "单个拒绝" }));
+    expect(onSubmit).toHaveBeenLastCalledWith("c2", "deny");
+
+    fireEvent.click(screen.getByRole("button", { name: "单个不再提醒" }));
+    expect(onSubmit).toHaveBeenLastCalledWith("c2", "allow", { alwaysAllow: true });
+  });
+
+  it("routes 单个不再提醒 through onAllowAlways when provided", () => {
+    const onAllowAlways = vi.fn();
+    const onSubmit = vi.fn();
+    render(
+      <ApprovalDock requests={pending} onSubmit={onSubmit} onAllowAlways={onAllowAlways} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "单个不再提醒" }));
+    expect(onAllowAlways).toHaveBeenCalledWith("c1");
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("clamps the page index when the request list shrinks", () => {
+    const { rerender } = render(<ApprovalDock requests={pending} />);
+    fireEvent.click(screen.getByRole("button", { name: "下一条" }));
+    fireEvent.click(screen.getByRole("button", { name: "下一条" }));
+    expect(screen.getByText("3 / 3")).toBeTruthy();
+
+    rerender(<ApprovalDock requests={[pending[0]]} />);
+    expect(screen.queryByText("3 / 3")).toBeNull();
+    expect(screen.getByText("Run build")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "全部通过" })).toBeNull();
+  });
+});
+
 describe("DockedStatusStrip", () => {
-  it("collapses to nothing when both queues are empty", () => {
-    const { container } = render(<DockedStatusStrip todoCount={0} backgroundCount={0} />);
+  it("collapses to nothing when the background queue is empty", () => {
+    const { container } = render(<DockedStatusStrip backgroundCount={0} />);
     expect(container.firstChild).toBeNull();
   });
 
-  it("shows only non-empty pills and the active panel without a gap", () => {
+  // Item 6: todo lives inline in the conversation turn, so the docked strip is
+  // background-only and must never render a 待办 pill again.
+  it("shows the background pill and panel without a 待办 entry", () => {
     const onToggle = vi.fn();
     const onStop = vi.fn();
     render(
       <DockedStatusStrip
-        todoCount={2}
         backgroundCount={1}
-        active="todo"
+        active="background"
         onToggle={onToggle}
         onStop={onStop}
-        todoContent={<div>todo list</div>}
         backgroundContent={<div>background list</div>}
       />,
     );
     const strip = document.querySelector<HTMLElement>(".lunac-dock-strip")!;
     expect(strip).toBeTruthy();
-    expect(screen.getByText("todo list")).toBeTruthy();
-    expect(screen.queryByText("background list")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /待办/ }));
-    expect(onToggle).toHaveBeenCalledWith("todo");
+    expect(screen.queryByRole("button", { name: /待办/ })).toBeNull();
+    expect(screen.getByText("background list")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /后台/ }));
     expect(onToggle).toHaveBeenCalledWith("background");
     fireEvent.click(screen.getByRole("button", { name: "停止" }));

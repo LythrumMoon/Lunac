@@ -1,11 +1,15 @@
 /**
- * Preview tab bar (EM-12): draggable reorder, close buttons, permanent
- * workspace tab and a persistent active tab.
+ * Preview tab bar (EM-12): draggable reorder, close buttons, the workspace
+ * placeholder tab and a persistent active tab.
+ *
+ * Right-clicking a tab opens a unique context menu covering the usual editor
+ * gestures: close current / others / to the right / all, copy path, and reveal
+ * the file in the OS file explorer.
  */
 
-import { useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 
-export type PreviewTabKind = "workspace" | "file" | "app" | "url";
+export type PreviewTabKind = "workspace" | "file" | "app" | "url" | "side-chat" | "computer-use";
 
 export interface PreviewTab {
   id: string;
@@ -14,12 +18,61 @@ export interface PreviewTab {
   target?: string;
 }
 
+/** The side chat is a tab like any other, but it is never persisted. */
+export const SIDE_CHAT_TAB: PreviewTab = {
+  id: "side-chat",
+  title: "侧对话",
+  kind: "side-chat",
+  target: "",
+};
+
+/** One dedicated Computer Use tab, reused rather than duplicated. */
+export const COMPUTER_USE_TAB: PreviewTab = {
+  id: "computer-use",
+  title: "计算机会话",
+  kind: "computer-use",
+  target: "",
+};
+
+export function withSideChatTab(tabs: readonly PreviewTab[]): PreviewTab[] {
+  if (tabs.some((tab) => tab.kind === "side-chat")) {
+    return tabs.map((tab) => ({ ...tab }));
+  }
+  return [...tabs.map((tab) => ({ ...tab })), { ...SIDE_CHAT_TAB }];
+}
+
+/**
+ * Open the single Computer Use tab: reuse the existing one when present, add it
+ * otherwise, and never produce a second copy.
+ */
+export function withComputerUseTab(tabs: readonly PreviewTab[]): PreviewTab[] {
+  const existing = tabs.find((tab) => tab.kind === "computer-use");
+  if (existing) {
+    if (existing.target === COMPUTER_USE_TAB.target && existing.title === COMPUTER_USE_TAB.title) {
+      return [...tabs];
+    }
+    return tabs.map((tab) =>
+      tab.kind === "computer-use"
+        ? { ...tab, title: COMPUTER_USE_TAB.title, target: COMPUTER_USE_TAB.target }
+        : { ...tab },
+    );
+  }
+  return [...tabs.map((tab) => ({ ...tab })), { ...COMPUTER_USE_TAB }];
+}
+
 export interface TabBarProps {
   tabs: PreviewTab[];
   activeTabId: string;
   onSelect: (id: string) => void;
   onClose: (id: string) => void;
   onReorder: (from: number, to: number) => void;
+  onCloseOthers?: (id: string) => void;
+  onCloseToRight?: (id: string) => void;
+  onCloseAll?: () => void;
+  onCopyPath?: (id: string) => void;
+  onRevealInExplorer?: (id: string) => void;
+  /** `打开文件目录`: jumps to the containing folder in Windows Explorer. */
+  onOpenDirectory?: (id: string) => void;
 }
 
 export function tabTitleFromPath(path: string): string {
@@ -55,66 +108,259 @@ export function reorderPreviewTabs(
   return next;
 }
 
-export function TabBar({ tabs, activeTabId, onSelect, onClose, onReorder }: TabBarProps) {
+interface TabMenuState {
+  tabId: string;
+  x: number;
+  y: number;
+}
+
+export function TabBar({
+  tabs,
+  activeTabId,
+  onSelect,
+  onClose,
+  onReorder,
+  onCloseOthers,
+  onCloseToRight,
+  onCloseAll,
+  onCopyPath,
+  onRevealInExplorer,
+  onOpenDirectory,
+}: TabBarProps) {
   const dragFrom = useRef<number | null>(null);
+  const [context, setContext] = useState<TabMenuState | null>(null);
+
+  useEffect(() => {
+    if (!context) {
+      return;
+    }
+    const dismiss = () => setContext(null);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setContext(null);
+      }
+    };
+    window.addEventListener("mousedown", dismiss);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", dismiss);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [context]);
+
+  const contextTab = context ? tabs.find((tab) => tab.id === context.tabId) : undefined;
+  const contextIndex = context ? tabs.findIndex((tab) => tab.id === context.tabId) : -1;
+  const closable = Boolean(contextTab && contextTab.kind !== "workspace");
+
   return (
-    <div className="lunac-preview-tabs" role="tablist" aria-label="预览标签">
-      {tabs.map((tab, index) => (
-        <div
-          key={tab.id}
-          role="tab"
-          tabIndex={0}
-          draggable={tab.kind !== "workspace"}
-          aria-selected={tab.id === activeTabId}
-          aria-label={tab.title}
-          className="lunac-preview-tab"
-          data-tab-id={tab.id}
-          data-kind={tab.kind}
-          data-active={tab.id === activeTabId ? "true" : "false"}
-          onClick={() => onSelect(tab.id)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" || event.key === " ") {
+    <>
+      <div className="lunac-preview-tabs" role="tablist" aria-label="预览标签">
+        {tabs.map((tab, index) => (
+          <div
+            key={tab.id}
+            role="tab"
+            tabIndex={0}
+            draggable={tab.kind !== "workspace" && tab.kind !== "side-chat"}
+            aria-selected={tab.id === activeTabId}
+            aria-label={tab.title}
+            className="lunac-preview-tab"
+            data-tab-id={tab.id}
+            data-kind={tab.kind}
+            data-active={tab.id === activeTabId ? "true" : "false"}
+            onClick={() => onSelect(tab.id)}
+            onContextMenu={(event) => {
               event.preventDefault();
               onSelect(tab.id);
-            }
-          }}
-          onDragStart={(event) => {
-            dragFrom.current = index;
-            event.dataTransfer?.setData("text/plain", String(index));
-            (event.currentTarget as HTMLElement).dataset.dragIndex = String(index);
-          }}
-          onDragOver={(event) => event.preventDefault()}
-          onDrop={(event) => {
-            event.preventDefault();
-            const raw =
-              dragFrom.current !== null
-                ? String(dragFrom.current)
-                : event.dataTransfer?.getData("text/plain") ??
-                  (event.currentTarget as HTMLElement).dataset.dragIndex ??
-                  "";
-            const from = Number.parseInt(raw, 10);
-            if (Number.isInteger(from) && from !== index) {
-              onReorder(from, index);
-            }
-            dragFrom.current = null;
-          }}
+              setContext({ tabId: tab.id, x: event.clientX, y: event.clientY });
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                onSelect(tab.id);
+              }
+            }}
+            onDragStart={(event) => {
+              dragFrom.current = index;
+              event.dataTransfer?.setData("text/plain", String(index));
+              (event.currentTarget as HTMLElement).dataset.dragIndex = String(index);
+            }}
+            onDragOver={(event) => event.preventDefault()}
+            onDrop={(event) => {
+              event.preventDefault();
+              const raw =
+                dragFrom.current !== null
+                  ? String(dragFrom.current)
+                  : event.dataTransfer?.getData("text/plain") ??
+                    (event.currentTarget as HTMLElement).dataset.dragIndex ??
+                    "";
+              const from = Number.parseInt(raw, 10);
+              if (Number.isInteger(from) && from !== index) {
+                onReorder(from, index);
+              }
+              dragFrom.current = null;
+            }}
+          >
+            {tab.kind === "side-chat" ? (
+              <span className="lunac-preview-tab__glyph" aria-hidden="true">
+                <svg
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <rect x="2.5" y="4" width="19" height="16" rx="2" />
+                  <path d="M14 4v16" />
+                </svg>
+              </span>
+            ) : null}
+            {tab.kind === "computer-use" ? (
+              <span className="lunac-preview-tab__glyph" aria-hidden="true">
+                <svg
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.9"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <rect x="2.5" y="4" width="19" height="12" rx="2" />
+                  <path d="M8 20h8" />
+                  <path d="M12 16v4" />
+                </svg>
+              </span>
+            ) : null}
+            <span className="lunac-preview-tab__title">{tab.title}</span>
+            {tab.kind === "workspace" ? null : (
+              <button
+                type="button"
+                className="lunac-preview-tab__close"
+                aria-label={`关闭 ${tab.title}`}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onClose(tab.id);
+                }}
+              >
+                <svg
+                  width="9"
+                  height="9"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.2"
+                  strokeLinecap="round"
+                  aria-hidden="true"
+                >
+                  <path d="M6 6l12 12" />
+                  <path d="M18 6L6 18" />
+                </svg>
+              </button>
+            )}
+          </div>
+        ))}
+      </div>
+
+      {context && contextTab ? (
+        <div
+          className="lunac-context-menu"
+          role="menu"
+          data-testid="tab-context-menu"
+          style={{ left: `${context.x}px`, top: `${context.y}px` }}
+          onMouseDown={(event) => event.stopPropagation()}
         >
-          <span className="lunac-preview-tab__title">{tab.title}</span>
-          {tab.kind === "workspace" ? null : (
-            <button
-              type="button"
-              className="lunac-preview-tab__close"
-              aria-label={`关闭 ${tab.title}`}
-              onClick={(event) => {
-                event.stopPropagation();
-                onClose(tab.id);
-              }}
-            >
-              ×
-            </button>
-          )}
+          <button
+            type="button"
+            role="menuitem"
+            className="lunac-context-menu__item"
+            disabled={!closable}
+            onClick={() => {
+              onClose(contextTab.id);
+              setContext(null);
+            }}
+          >
+            关闭当前标签
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="lunac-context-menu__item"
+            disabled={!onCloseOthers}
+            onClick={() => {
+              onCloseOthers?.(contextTab.id);
+              setContext(null);
+            }}
+          >
+            关闭其他标签
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="lunac-context-menu__item"
+            disabled={!onCloseToRight || contextIndex >= tabs.length - 1}
+            onClick={() => {
+              onCloseToRight?.(contextTab.id);
+              setContext(null);
+            }}
+          >
+            关闭右侧标签
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="lunac-context-menu__item"
+            disabled={!onCloseAll}
+            onClick={() => {
+              onCloseAll?.();
+              setContext(null);
+            }}
+          >
+            关闭全部标签
+          </button>
+          <div className="lunac-context-menu__sep" aria-hidden="true" />
+          <button
+            type="button"
+            role="menuitem"
+            className="lunac-context-menu__item"
+            disabled={!onCopyPath}
+            onClick={() => {
+              onCopyPath?.(contextTab.id);
+              setContext(null);
+            }}
+          >
+            复制路径
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="lunac-context-menu__item"
+            disabled={!onOpenDirectory || !contextTab.target}
+            data-testid="tab-menu-open-directory"
+            onClick={() => {
+              onOpenDirectory?.(contextTab.id);
+              setContext(null);
+            }}
+          >
+            打开文件目录
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="lunac-context-menu__item"
+            disabled={!onRevealInExplorer}
+            onClick={() => {
+              onRevealInExplorer?.(contextTab.id);
+              setContext(null);
+            }}
+          >
+            在资源管理器中打开
+          </button>
         </div>
-      ))}
-    </div>
+      ) : null}
+    </>
   );
 }

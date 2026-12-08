@@ -1,0 +1,105 @@
+/**
+ * File preview helpers shared by the `lunac:read-file-preview` IPC handler.
+ *
+ * Bug 8: `.bmp` files rendered as a blank box because a Win32 DIB dump (a
+ * bitmap *without* the 14-byte `BM` container header) was sent to Chromium as
+ * `data:image/bmp;base64,...`. Chromium only decodes a full BMP container, so
+ * a DIB is wrapped in a synthesized header here and the payload is passed
+ * through untouched when it is already a real BMP.
+ */
+
+/** Container MIME for an image extension, or `null` for anything else. */
+export function imageMimeForExtension(ext: string): string | null {
+  switch (ext.toLowerCase()) {
+    case ".png":
+      return "image/png";
+    case ".jpg":
+    case ".jpeg":
+    case ".jpe":
+    case ".jfif":
+      return "image/jpeg";
+    case ".gif":
+      return "image/gif";
+    case ".webp":
+      return "image/webp";
+    case ".bmp":
+    case ".dib":
+      return "image/bmp";
+    case ".avif":
+      return "image/avif";
+    case ".ico":
+      return "image/x-icon";
+    default:
+      return null;
+  }
+}
+
+/** True when the bytes start with the 14-byte `BM` bitmap container header. */
+export function hasBmpHeader(data: Uint8Array): boolean {
+  return data.length >= 14 && data[0] === 0x42 && data[1] === 0x4d; // "BM"
+}
+
+/**
+ * Wrap a headerless Win32 DIB (`BITMAPINFOHEADER` or `BITMAPCOREHEADER`) in a
+ * BMP container. Returns `null` for input that already has a header or that is
+ * too short to describe a bitmap, so callers keep their existing fallback.
+ */
+export function dibToBmpBuffer(data: Uint8Array): Uint8Array | null {
+  if (data.length < 16 || hasBmpHeader(data)) {
+    return null;
+  }
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const biSize = view.getUint32(0, true);
+  let paletteEntries = 0;
+  let paletteEntrySize = 4;
+  let paletteOffset = 14 + biSize;
+  if (biSize === 12) {
+    // BITMAPCOREHEADER: 16-bit entries, bit count at offset 10.
+    const bitCount = view.getUint16(10, true);
+    paletteEntrySize = 3;
+    paletteEntries = bitCount <= 8 ? 1 << bitCount : 0;
+    paletteOffset = 14 + 12;
+  } else if (biSize === 40 || biSize === 52 || biSize === 56 || biSize === 108 || biSize === 124) {
+    const bitCount = view.getUint16(14, true);
+    const compression = view.getUint32(16, true);
+    const colorsUsed = view.getUint32(32, true);
+    // Palette only exists for BI_RGB (0) / BI_BITFIELDS (3) with low depth.
+    const palettized = bitCount <= 8 && (compression === 0 || compression === 3);
+    paletteEntries = palettized ? colorsUsed || 1 << bitCount : 0;
+  } else {
+    return null;
+  }
+  const pixelOffset = paletteOffset + paletteEntries * paletteEntrySize;
+  if (pixelOffset >= data.length) {
+    return null;
+  }
+  const out = new Uint8Array(14 + data.length);
+  const outView = new DataView(out.buffer);
+  out[0] = 0x42; // B
+  out[1] = 0x4d; // M
+  outView.setUint32(2, out.length, true); // bfSize
+  outView.setUint16(6, 0, true); // bfReserved1
+  outView.setUint16(8, 0, true); // bfReserved2
+  outView.setUint32(10, pixelOffset, true); // bfOffBits
+  out.set(data, 14);
+  return out;
+}
+
+/**
+ * Content-Security-Policy for the renderer. `data:` images are required by the
+ * attachment drawer previews (Bug 8), the toolbar icons and the tray previews.
+ */
+export const RENDERER_CSP = [
+  "default-src 'self'",
+  "img-src 'self' data: blob:",
+  "media-src 'self' data: blob:",
+  "font-src 'self' data:",
+  "style-src 'self' 'unsafe-inline'",
+  "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+  "connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*",
+].join("; ");
+
+/** `true` when a CSP string allows `data:` images. */
+export function cspAllowsDataImages(csp: string): boolean {
+  return /img-src[^;]*\bdata:/.test(csp);
+}

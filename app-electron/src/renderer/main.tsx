@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 
 import "./styles/tokens.css";
+import "./styles/chat-wave-a1.css";
 import { themeStore } from "./stores/themeStore";
 import { WindowRouter } from "./windows/WindowRouter";
 

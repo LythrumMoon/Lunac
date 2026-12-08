@@ -21,11 +21,16 @@ import {
   useUniversalSearchShortcut,
   type BuiltinCommandId,
   type ChangeReviewFile,
+  type ChangeReviewLine,
   type UniversalSearchItem,
 } from "../../components/UniversalSearch";
 import {
   TabBar,
+  SIDE_CHAT_TAB,
+  COMPUTER_USE_TAB,
   reorderPreviewTabs,
+  withSideChatTab,
+  withComputerUseTab,
   tabTitleFromPath,
   type PreviewTab,
   type PreviewTabKind,
@@ -35,12 +40,22 @@ import {
   type ComputerUseDataSource,
 } from "./ComputerUsePanel";
 import {
+  SideChatDrawer,
+  type SideChatController,
+  type SideChatSender,
+} from "../chat/SideChatDrawer";
+import {
   WorkspaceTree,
   type WorkspaceDirectoryEntry,
   type WorkspaceProject,
 } from "./WorkspaceTree";
+import {
+  MonacoDiffView,
+  computeLineDiff,
+  diffHunkRanges,
+} from "./MonacoDiffView";
 
-export type PreviewAction = "file" | "terminal" | "session";
+export type PreviewAction = "file" | "file-ops" | "terminal" | "session" | "side-chat";
 
 export const DEFAULT_PREVIEW_STORAGE_KEY = "lunac.preview.state";
 export const PREVIEW_TREE_WIDTH_KEY = "lunac.preview.treeWidth";
@@ -53,7 +68,73 @@ export const WORKSPACE_TAB: PreviewTab = {
   kind: "workspace",
   target: "",
 };
-const ALLOWED_KINDS: PreviewTabKind[] = ["workspace", "file", "app", "url"];
+const ALLOWED_KINDS: PreviewTabKind[] = ["workspace", "file", "app", "url", "computer-use"];
+
+/**
+ * The tab strip never shows the 工作区 placeholder next to real work: as soon as
+ * one file / diff / terminal / computer-use tab exists it retires, and it comes
+ * back the moment the strip would otherwise be empty.
+ */
+export function visiblePreviewTabs(tabs: readonly PreviewTab[]): PreviewTab[] {
+  const real = tabs.filter((tab) => tab.kind !== "workspace").map((tab) => ({ ...tab }));
+  return real.length > 0 ? real : [{ ...WORKSPACE_TAB }];
+}
+
+/** Parent directory of a workspace path, used by the 新建文件 menu entry. */
+export function parentDirectory(path: string): string {
+  const normalized = path.replace(/\\/g, "/");
+  const index = normalized.lastIndexOf("/");
+  return index > 0 ? normalized.slice(0, index) : normalized;
+}
+
+/** Rebuild both sides of a change_review file from its numbered lines. */
+export function reviewTexts(lines: readonly ChangeReviewLine[]): {
+  original: string;
+  modified: string;
+} {
+  const original: string[] = [];
+  const modified: string[] = [];
+  for (const line of lines) {
+    if (typeof line.oldLine === "number") {
+      original.push(line.text ?? "");
+    }
+    if (typeof line.newLine === "number") {
+      modified.push(line.text ?? "");
+    }
+  }
+  return { original: original.join("\n"), modified: modified.join("\n") };
+}
+
+/**
+ * Trae-style hunk rejection: drop one changed block from `modified`, keeping the
+ * original lines in its place. Returns null when the hunk index is out of range.
+ */
+export function rejectHunk(
+  original: string,
+  modified: string,
+  index: number,
+): string | null {
+  const rows = computeLineDiff(original, modified);
+  const range = diffHunkRanges(rows)[index];
+  if (!range) {
+    return null;
+  }
+  const next: string[] = [];
+  rows.forEach((row, position) => {
+    const inside = position >= range.start && position <= range.end;
+    if (!inside) {
+      const text = row.left ?? row.right;
+      if (text !== undefined) {
+        next.push(text);
+      }
+      return;
+    }
+    if (row.kind === "del" && row.left !== undefined) {
+      next.push(row.left);
+    }
+  });
+  return next.join("\n");
+}
 
 export interface PreviewTerminalTab {
   id: string;
@@ -63,6 +144,48 @@ export interface PreviewTerminalTab {
 export interface PreviewTabState {
   tabs: PreviewTab[];
   active: string;
+}
+
+/** Deterministic tab id for one absolute file path. */
+export function previewFileTabId(path: string): string {
+  return `file:${path.replace(/\\/g, "/").toLowerCase()}`;
+}
+
+/**
+ * Absolute, cross-drive path test. Out-of-workspace attachments arrive as
+ * `D:\Pictures\IMG_0044.JPG`, so a workspace-relative check would reject them.
+ */
+export function isAbsoluteTarget(path: string): boolean {
+  const value = (path ?? "").trim();
+  return /^[a-zA-Z]:[\\/]/.test(value) || /^\\\\/.test(value) || value.startsWith("/");
+}
+
+/**
+ * Whether `path` lives inside `root`. Used only for orientation (the tree is
+ * never modified); an out-of-workspace file still opens as its own tab.
+ */
+export function isPathInsideRoot(path: string, root: string): boolean {
+  const normalize = (value: string) => value.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  const target = normalize(path);
+  const base = normalize(root);
+  if (!target || !base) {
+    return false;
+  }
+  return target === base || target.startsWith(`${base}/`);
+}
+
+/**
+ * Folder handed to the OS "reveal in explorer" call: the file's parent, so
+ * `打开文件目录` lands in the directory instead of selecting the file.
+ */
+export function revealDirectoryOf(path: string): string {
+  const normalized = path.replace(/\\/g, "/").replace(/\/+$/, "");
+  const index = normalized.lastIndexOf("/");
+  if (index <= 0) {
+    return normalized;
+  }
+  // Keep a Windows drive root (`D:`) usable after the split.
+  return normalized.slice(0, index);
 }
 
 function isPreviewTab(value: unknown): value is PreviewTab {
@@ -189,6 +312,14 @@ export function nextTerminalTab(terminals: readonly PreviewTerminalTab[]): Previ
 export interface PreviewPanelProps {
   projects?: WorkspaceProject[];
   projectRoot?: string;
+  /** Bug 10: file an AI tool just wrote; opened as a tab when it changes. */
+  focusPath?: string;
+  /**
+   * Absolute path of a chat attachment to open as a standalone tab. Pair it
+   * with `externalRequestId` so the same path can be opened twice.
+   */
+  externalPath?: string;
+  externalRequestId?: number;
   loadDirectory?: (path: string) => Promise<WorkspaceDirectoryEntry[]>;
   initialTabs?: PreviewTab[];
   initialActiveTabId?: string;
@@ -197,10 +328,10 @@ export interface PreviewPanelProps {
   defaultSidebarVisible?: boolean;
   onOpenFile?: (path: string) => void;
   onOpenPicker?: () => void;
+  /** Tree header `更换工作区`: opens the workspace directory picker. */
+  onSwitchWorkspace?: () => void;
   onOpenTerminal?: () => void;
   onOpenSession?: (sessionId: string) => void;
-  onNewSession?: () => void;
-  onOpenSettings?: () => void;
   /** Modified file line hunks (change_review) indexed by universal search. */
   searchHunks?: readonly ChangeReviewFile[];
   /** Hunk selection: jump straight to this line in the Monaco diff. */
@@ -213,30 +344,83 @@ export interface PreviewPanelProps {
   renderTab?: (tab: PreviewTab) => ReactNode;
   /** Mounts the real terminal inside the embedded bottom drawer. */
   renderTerminal?: (visible: boolean, terminalId: string) => ReactNode;
+  /**
+   * Side chat surface: `controller` comes from WindowRouter so the transcript
+   * survives closings; the rest wires the composer and quoting.
+   */
+  sideChat?: PreviewSideChatBinding;
+  /** Selection-capsule request: switch to 侧对话 with this excerpt prefilled. */
+  sideChatRequest?: PreviewSideChatRequest;
   computerUse?: ComputerUseDataSource;
   className?: string;
+}
+
+export interface PreviewSideChatRequest {
+  text?: string;
+  /** Bumps on every request so repeating the same excerpt still switches. */
+  nonce?: number;
+}
+
+export interface PreviewSideChatBinding {
+  controller: SideChatController;
+  onSend?: SideChatSender;
+  onStop?: () => void;
+  onClear?: () => void;
+  onSync?: () => boolean | void;
+  /** Quote a side-chat answer back into the main composer. */
+  onQuoteToMain?: (text: string) => void;
+  /** Text prefilled into the drawer input from the selection capsule. */
+  pending?: string | null;
+  onPendingConsumed?: () => void;
+}
+
+/** Clipboard excerpt handed to the side chat: one quote block, capped. */
+export function selectionExcerpt(selected: string = "", message: string = ""): string {
+  const clean = (value: string) => value.replace(/[ \t]+$/gm, "").trim();
+  const body = clean(selected) || clean(message);
+  if (!body) {
+    return "";
+  }
+  const head = body.length > 1200 ? `${body.slice(0, 1200)}…` : body;
+  const lines = head.split(/\r?\n/).map((line) => (line ? `> ${line}` : ">"));
+  return ["关于这段内容：", ...lines].join("\n");
 }
 
 function ActionIcon({ action }: { action: PreviewAction }) {
   const paths: Record<PreviewAction, ReactNode> = {
     file: (
       <>
-        <path d="M6 3h8l4 4v14H6z" />
-        <path d="M14 3v5h5" />
+        <path d="M3 7.5A1.5 1.5 0 0 1 4.5 6h4l1.8 2.2h8.7A1.5 1.5 0 0 1 20.5 9.7v8.3a1.5 1.5 0 0 1-1.5 1.5H4.5A1.5 1.5 0 0 1 3 18z" />
+        <path d="M3 10.5h17.5" />
+      </>
+    ),
+    "file-ops": (
+      <>
+        <path d="M6 3.5h7l5 5v12H6z" />
+        <path d="M13 3.5v5h5" />
+        <path d="M12 12v5" />
+        <path d="M9.5 14.5h5" />
       </>
     ),
     terminal: (
       <>
-        <path d="M4 5h16v14H4z" />
-        <path d="M7 9l3 3l-3 3" />
-        <path d="M12.5 15h4" />
+        <rect x="3" y="4.5" width="18" height="15" rx="2" />
+        <path d="M7.5 10l2.5 2.5L7.5 15" />
+        <path d="M12.5 15h4.5" />
       </>
     ),
     session: (
       <>
-        <rect x="3" y="4" width="18" height="12" rx="2" />
-        <path d="M8 20h8" />
-        <path d="M12 16v4" />
+        <rect x="2.5" y="4" width="19" height="12.5" rx="2" />
+        <path d="M9 20.5h6" />
+        <path d="M12 16.5v4" />
+      </>
+    ),
+    "side-chat": (
+      <>
+        <rect x="2.5" y="4" width="19" height="16" rx="2" />
+        <path d="M14 4v16" />
+        <path d="M5.5 9.5h5M5.5 13h3.5" />
       </>
     ),
   };
@@ -258,35 +442,42 @@ function ActionIcon({ action }: { action: PreviewAction }) {
 }
 
 const ACTION_LABELS: Record<PreviewAction, string> = {
-  file: "文件",
+  file: "文件树",
+  "file-ops": "文件操作",
   terminal: "终端",
-  session: "会话",
+  session: "计算机使用",
+  "side-chat": "侧对话",
 };
 
-function TreeToggleIcon() {
-  return (
-    <svg
-      width="14"
-      height="14"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <rect x="3" y="4" width="18" height="16" rx="2" />
-      <path d="M9 4v16" />
-      <path d="M13 9h5" />
-      <path d="M13 13h5" />
-    </svg>
-  );
+/** Minimal daemon bridge for the file-operation menu; falls back to `fetch`. */
+async function postDaemon(route: string, body: Record<string, unknown>): Promise<void> {
+  const host = window.lunac as
+    | { postJson?: <T>(route: string, body: unknown) => Promise<T> }
+    | undefined;
+  if (host?.postJson) {
+    await host.postJson(route, body);
+    return;
+  }
+  await fetch(route, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
 }
 
+export async function copyTextToClipboard(text: string): Promise<void> {
+  try {
+    await navigator.clipboard?.writeText?.(text);
+  } catch {
+    // Clipboard access can be blocked; the menu item then simply does nothing.
+  }
+}
 export function PreviewPanel({
   projects = [],
   projectRoot = "",
+  focusPath = "",
+  externalPath = "",
+  externalRequestId,
   loadDirectory,
   initialTabs,
   initialActiveTabId,
@@ -295,10 +486,9 @@ export function PreviewPanel({
   defaultSidebarVisible = false,
   onOpenFile,
   onOpenPicker,
+  onSwitchWorkspace,
   onOpenTerminal,
   onOpenSession,
-  onNewSession,
-  onOpenSettings,
   searchHunks,
   onOpenDiff,
   onOpenSearch,
@@ -306,13 +496,15 @@ export function PreviewPanel({
   searchShortcut = true,
   renderTab,
   renderTerminal,
+  sideChat,
+  sideChatRequest,
   computerUse,
   className,
 }: PreviewPanelProps) {
   const bootstrap = useRef<PreviewTabState | null>(null);
   if (bootstrap.current === null) {
     const stored = initialTabs ? null : storageKey ? loadStored(storageKey) : null;
-    bootstrap.current = initialTabs
+    const base: PreviewTabState = initialTabs
       ? {
           tabs: initialTabs.some((tab) => tab.kind === "workspace")
             ? initialTabs.map((tab) => ({ ...tab }))
@@ -320,6 +512,16 @@ export function PreviewPanel({
           active: initialActiveTabId ?? WORKSPACE_TAB.id,
         }
       : stored ?? { tabs: [{ ...WORKSPACE_TAB }], active: WORKSPACE_TAB.id };
+    // 侧对话 is a first-class workspace tab: always present, never restored
+    // from storage on its own. 工作区 is only the empty-strip placeholder, so it
+    // never survives next to real tabs.
+    bootstrap.current = {
+      tabs: visiblePreviewTabs(sideChat ? withSideChatTab(base.tabs) : base.tabs),
+      active: base.active,
+    };
+    if (!bootstrap.current.tabs.some((tab) => tab.id === bootstrap.current!.active)) {
+      bootstrap.current.active = bootstrap.current.tabs[0]?.id ?? WORKSPACE_TAB.id;
+    }
   }
 
   const [tabs, setTabs] = useState<PreviewTab[]>(bootstrap.current.tabs);
@@ -333,7 +535,10 @@ export function PreviewPanel({
     { id: "terminal-1", label: "终端 1" },
   ]);
   const [activeTerminalId, setActiveTerminalId] = useState("terminal-1");
-  const [computerUseOpen, setComputerUseOpen] = useState(false);
+  const [sideChatPending, setSideChatPending] = useState<string | null>(null);
+  const [treeReloadToken, setTreeReloadToken] = useState(0);
+  /** Local accept/reject results per reviewed file, keyed by absolute path. */
+  const [reviewEdits, setReviewEdits] = useState<Record<string, string>>({});
 
   const openSearch = () => {
     if (onOpenSearch) {
@@ -375,27 +580,107 @@ export function PreviewPanel({
   }
 
   const terminalVisible = terminalOpen && terminalTabs.length > 0;
-  const activeTab =
-    tabs.find((tab) => tab.id === activeId) ??
-    tabs.find((tab) => tab.kind === "workspace") ??
-    tabs[0];
+  const activeTab = tabs.find((tab) => tab.id === activeId) ?? tabs[0] ?? { ...WORKSPACE_TAB };
+  const sideChatOpen = Boolean(sideChat) && activeTab.kind === "side-chat";
+  const computerUseActive = activeTab.kind === "computer-use";
+
+  /** Modified-file review data for one tab, or null when it is not changed. */
+  const reviewFor = (tab: PreviewTab) => {
+    if (tab.kind !== "file" || !tab.target) {
+      return null;
+    }
+    const target = tab.target.replace(/\\/g, "/").toLowerCase();
+    const entry = searchHunks?.find(
+      (file) => file.path.replace(/\\/g, "/").toLowerCase() === target,
+    );
+    if (!entry || !entry.lines || entry.lines.length === 0) {
+      return null;
+    }
+    return reviewTexts(entry.lines);
+  };
+  const activeReview = reviewFor(activeTab);
+  const activeReviewPath = activeTab.target ?? "";
+  const activeReviewText = activeReview
+    ? (reviewEdits[activeReviewPath] ?? activeReview.modified)
+    : "";
 
   const openFile = (path: string, title?: string) => {
-    const id = `file:${path.replace(/\\/g, "/").toLowerCase()}`;
+    const id = previewFileTabId(path);
     setTabs((current) => {
       if (current.some((tab) => tab.id === id)) {
-        return current;
+        return visiblePreviewTabs(current);
       }
-      return [
+      return visiblePreviewTabs([
         ...current,
         { id, title: title ?? tabTitleFromPath(path), kind: "file", target: path },
-      ];
+      ]);
     });
     setActiveId(id);
-    setComputerUseOpen(false);
-    onOpenFile?.(path);
+    // An out-of-workspace attachment never touches the workspace tree: its tab
+    // is standalone, so the tree is neither reloaded nor re-rooted.
+    if (!projectRoot || isPathInsideRoot(path, projectRoot)) {
+      onOpenFile?.(path);
+    }
     setMenu(null);
   };
+
+  // Bug 10: an AI file write focuses that file in the workspace tab. The
+  // effect keys off the path so re-renders with the same target are ignored.
+  useEffect(() => {
+    if (!focusPath.trim()) {
+      return;
+    }
+    openFile(focusPath.trim());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusPath]);
+
+  /**
+   * `onOpenAttachmentFile` from the chat stream lands here: the absolute path
+   * opens as its own tab even when it sits outside the current workspace, and
+   * the workspace folder tree is left untouched.
+   */
+  useEffect(() => {
+    const target = externalPath.trim();
+    if (!target) {
+      return;
+    }
+    openFile(target);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [externalPath, externalRequestId]);
+
+  /**
+   * Opens the 侧对话 tab with the caller's excerpt prefilled. The request is
+   * a copy of the selection (not a counter) so two identical picks still fire.
+   */
+  const openSideChat = (request?: { text?: string; nonce?: number }) => {
+    const text = request?.text?.trim();
+    if (text) {
+      setSideChatPending(text);
+    }
+    setMenu(null);
+    setTabs((current) => visiblePreviewTabs(withSideChatTab(current)));
+    setActiveId(SIDE_CHAT_TAB.id);
+  };
+
+  /**
+   * Computer Use always lives in its own dedicated tab: the same tab is reused
+   * when it is already open, never duplicated.
+   */
+  const openComputerUse = () => {
+    setMenu(null);
+    setTabs((current) => visiblePreviewTabs(withComputerUseTab(current)));
+    setActiveId(COMPUTER_USE_TAB.id);
+  };
+
+  const openSideChatRef = useRef(openSideChat);
+  openSideChatRef.current = openSideChat;
+
+  useEffect(() => {
+    if (!sideChatRequest) {
+      return;
+    }
+    openSideChatRef.current(sideChatRequest);
+  }, [sideChatRequest]);
 
   const ensureTerminalTab = (): PreviewTerminalTab => {
     if (terminalTabs.length > 0) {
@@ -451,15 +736,70 @@ export function PreviewPanel({
       return;
     }
     const index = tabs.findIndex((entry) => entry.id === id);
-    const next = tabs.filter((entry) => entry.id !== id);
+    const next = visiblePreviewTabs(tabs.filter((entry) => entry.id !== id));
     setTabs(next);
     if (activeId === id) {
-      setActiveId(next[Math.max(0, index - 1)]?.id ?? WORKSPACE_TAB.id);
+      setActiveId(next[Math.min(Math.max(0, index - 1), next.length - 1)]?.id ?? WORKSPACE_TAB.id);
     }
   };
 
+  /** Keep `keep` and drop every other real tab; 工作区 returns when empty. */
+  const closeOthers = (id: string) => {
+    setTabs((current) => {
+      const kept = current.filter((entry) => entry.id === id);
+      const next = visiblePreviewTabs(kept);
+      if (!next.some((entry) => entry.id === activeId)) {
+        setActiveId(next[0]?.id ?? WORKSPACE_TAB.id);
+      }
+      return next;
+    });
+  };
+
+  const closeToRight = (id: string) => {
+    setTabs((current) => {
+      const index = current.findIndex((entry) => entry.id === id);
+      const next = visiblePreviewTabs(index < 0 ? current : current.slice(0, index + 1));
+      if (!next.some((entry) => entry.id === activeId)) {
+        setActiveId(next[0]?.id ?? WORKSPACE_TAB.id);
+      }
+      return next;
+    });
+  };
+
+  const closeAll = () => {
+    const next = visiblePreviewTabs([]);
+    setTabs(next);
+    setActiveId(next[0]?.id ?? WORKSPACE_TAB.id);
+  };
+
+  const tabPath = (id: string): string => {
+    const tab = tabs.find((entry) => entry.id === id);
+    return tab?.target || tab?.title || "";
+  };
+
+  const copyTabPath = (id: string) => {
+    void copyTextToClipboard(tabPath(id));
+  };
+
+  const revealTab = (id: string) => {
+    const target = tabPath(id);
+    if (!target) {
+      return;
+    }
+    void postDaemon("/api/core/fs/reveal", { path: target }).catch(() => {});
+  };
+
+  /** `打开文件目录`: reveal the containing folder of this tab's file. */
+  const openTabDirectory = (id: string) => {
+    const target = tabPath(id);
+    if (!target) {
+      return;
+    }
+    void postDaemon("/api/core/fs/reveal", { path: revealDirectoryOf(target) }).catch(() => {});
+  };
+
   const reorder = (from: number, to: number) => {
-    setTabs((current) => reorderPreviewTabs(current, from, to));
+    setTabs((current) => visiblePreviewTabs(reorderPreviewTabs(current, from, to)));
   };
 
   const startTreeResize = (event: ReactMouseEvent<HTMLDivElement>) => {
@@ -510,8 +850,12 @@ export function PreviewPanel({
     }
     switch (item.command) {
       case "review":
+        setTabs((current) =>
+          current.some((tab) => tab.kind === "workspace")
+            ? current
+            : [{ ...WORKSPACE_TAB }, ...current.map((tab) => ({ ...tab }))],
+        );
         setActiveId(WORKSPACE_TAB.id);
-        setComputerUseOpen(false);
         break;
       case "open-file":
         onOpenPicker?.();
@@ -526,20 +870,21 @@ export function PreviewPanel({
         }
         const id = `url:${target}`;
         setTabs((current) =>
-          current.some((tab) => tab.id === id)
-            ? current
-            : [
-                ...current,
-                {
-                  id,
-                  title: `预览 ${tabTitleFromPath(target)}`,
-                  kind: "url",
-                  target,
-                },
-              ],
+          visiblePreviewTabs(
+            current.some((tab) => tab.id === id)
+              ? current
+              : [
+                  ...current,
+                  {
+                    id,
+                    title: `预览 ${tabTitleFromPath(target)}`,
+                    kind: "url",
+                    target,
+                  },
+                ],
+          ),
         );
         setActiveId(id);
-        setComputerUseOpen(false);
         break;
       }
       case "side-question":
@@ -549,23 +894,50 @@ export function PreviewPanel({
     }
   };
 
-  const recentFiles = projects.flatMap((project) =>
-    project.sessions.flatMap((session) =>
-      session.files.map((file) => ({ path: file.path, title: session.title })),
-    ),
-  );
-
   const actionButton = (action: PreviewAction) => {
+    if (action === "side-chat" && !sideChat) {
+      return null;
+    }
+    // 文件树 toggles the sidebar rail instead of opening a dropdown.
+    if (action === "file") {
+      return (
+        <div className="lunac-preview-panel__action" key={action}>
+          <HoverRevealButton
+            icon={<ActionIcon action={action} />}
+            label={ACTION_LABELS[action]}
+            tooltip={ACTION_LABELS[action]}
+            active={sidebarVisible}
+            onPressed={() => {
+              setSidebarVisible((value) => !value);
+              setMenu(null);
+            }}
+          />
+        </div>
+      );
+    }
     const expanded =
-      action === "terminal" ? terminalVisible : action === "session" ? computerUseOpen : menu === action;
+      action === "terminal"
+        ? terminalVisible
+        : action === "session"
+          ? computerUseActive
+          : action === "side-chat"
+            ? sideChatOpen
+            : menu === action;
     const onPressed = () => {
       if (action === "terminal") {
         toggleTerminal();
         return;
       }
       if (action === "session") {
-        setComputerUseOpen((current) => !current);
-        setMenu(null);
+        openComputerUse();
+        return;
+      }
+      if (action === "side-chat") {
+        if (sideChatOpen) {
+          closeTab(SIDE_CHAT_TAB.id);
+        } else {
+          openSideChat();
+        }
         return;
       }
       setMenu((current) => (current === action ? null : action));
@@ -577,36 +949,43 @@ export function PreviewPanel({
           label={ACTION_LABELS[action]}
           tooltip={ACTION_LABELS[action]}
           active={expanded}
-          lockedExpanded={menu === action}
           onPressed={onPressed}
         />
-        {action === "file" && menu === "file" ? (
-          <div className="lunac-preview-menu" data-align="left-bottom" role="menu">
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                onOpenPicker?.();
-                setMenu(null);
-              }}
-            >
-              打开文件…
-            </button>
-            {recentFiles.slice(0, 8).map((file) => (
-              <button
-                key={file.path}
-                type="button"
-                role="menuitem"
-                title={file.path}
-                onClick={() => openFile(file.path)}
-              >
-                {tabTitleFromPath(file.path)}
-              </button>
-            ))}
-          </div>
-        ) : null}
       </div>
     );
+  };
+
+  const deletePath = (path: string) => {
+    void postDaemon("/api/core/fs/delete", { path, paths: [path] })
+      .catch(() => {})
+      .then(() => setTreeReloadToken((token) => token + 1));
+  };
+
+  const revealPath = (path: string) => {
+    if (!path) {
+      return;
+    }
+    void postDaemon("/api/core/fs/reveal", { path }).catch(() => {});
+  };
+
+  const copyPath = (path: string) => {
+    if (!path) {
+      return;
+    }
+    void copyTextToClipboard(path);
+  };
+
+  const copyFile = (path: string) => {
+    if (!path) {
+      return;
+    }
+    void postDaemon("/api/core/fs/copy", {
+      from: path,
+      to: `${parentDirectory(path)}/${tabTitleFromPath(path)}`,
+      paths: [path],
+    })
+      .catch(() => {})
+      .then(() => setTreeReloadToken((token) => token + 1));
   };
 
   return (
@@ -616,7 +995,9 @@ export function PreviewPanel({
     >
       <header className="lunac-preview-panel__top">
         <div className="lunac-preview-panel__actions">
-          {(["file", "terminal", "session"] as PreviewAction[]).map(actionButton)}
+          {(["file", "file-ops", "terminal", "session", "side-chat"] as PreviewAction[]).map(
+            actionButton,
+          )}
         </div>
         <div className="lunac-preview-panel__search">
           <UniversalSearchTrigger
@@ -628,6 +1009,80 @@ export function PreviewPanel({
         <div className="lunac-preview-panel__top-tail" aria-hidden="true" />
       </header>
 
+      {menu === "file-ops" ? (
+        <div className="lunac-context-menu" role="menu" data-testid="preview-file-ops-menu">
+          <button
+            type="button"
+            role="menuitem"
+            className="lunac-context-menu__item"
+            onClick={() => {
+              const base = parentDirectory(activeTab.target || projectRoot || "");
+              const name = window.prompt("新文件名", "untitled.txt");
+              const clean = name?.trim();
+              setMenu(null);
+              if (!clean) {
+                return;
+              }
+              const target = base ? `${base}/${clean}` : clean;
+              void postDaemon("/api/core/fs/write", { path: target, content: "" })
+                .catch(() => {})
+                .then(() => {
+                  setTreeReloadToken((token) => token + 1);
+                  openFile(target);
+                });
+            }}
+          >
+            新建文件
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="lunac-context-menu__item"
+            onClick={() => {
+              setMenu(null);
+              openFile(activeTab.target || "");
+            }}
+          >
+            保存
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="lunac-context-menu__item"
+            onClick={() => {
+              setMenu(null);
+              setTreeReloadToken((token) => token + 1);
+            }}
+          >
+            刷新
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="lunac-context-menu__item"
+            disabled={!activeTab.target}
+            onClick={() => {
+              setMenu(null);
+              openFile(activeTab.target || "");
+            }}
+          >
+            定位当前文件
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="lunac-context-menu__item"
+            disabled={!activeTab.target}
+            onClick={() => {
+              setMenu(null);
+              revealPath(activeTab.target || "");
+            }}
+          >
+            在资源管理器中打开
+          </button>
+        </div>
+      ) : null}
+
       <div className="lunac-preview-panel__body">
         {sidebarVisible ? (
           <div
@@ -636,13 +1091,33 @@ export function PreviewPanel({
             data-testid="preview-tree-sidebar"
           >
             <WorkspaceTree
+              key={`tree-${treeReloadToken}`}
               projects={projects}
               projectRoot={projectRoot}
               loadDirectory={loadDirectory}
               onOpenFile={(path) => openFile(path)}
               onSelectSession={(sessionId) => onOpenSession?.(sessionId)}
-              onNewSession={onNewSession}
-              onOpenSettings={onOpenSettings}
+              onChangeWorkspace={onSwitchWorkspace ?? onOpenPicker}
+              onAddFile={onOpenPicker}
+              onCreateFile={(parent) => {
+                const base = parent || projectRoot || "";
+                const name = window.prompt("新文件名", "untitled.txt");
+                const clean = name?.trim();
+                if (!clean) {
+                  return;
+                }
+                const target = base ? `${base}/${clean}` : clean;
+                void postDaemon("/api/core/fs/write", { path: target, content: "" })
+                  .catch(() => {})
+                  .then(() => {
+                    setTreeReloadToken((token) => token + 1);
+                    openFile(target);
+                  });
+              }}
+              onRevealInExplorer={revealPath}
+              onCopyPath={copyPath}
+              onCopy={copyFile}
+              onDelete={deletePath}
             />
             <div
               className="lunac-preview-panel__tree-resizer"
@@ -660,33 +1135,41 @@ export function PreviewPanel({
 
         <div className="lunac-preview-panel__main">
           <div className="lunac-preview-panel__tabstrip">
-            <button
-              type="button"
-              className="lunac-preview-panel__tree-toggle"
-              data-testid="preview-tree-toggle"
-              data-active={sidebarVisible ? "true" : "false"}
-              aria-label={sidebarVisible ? "收起文件树" : "展开文件树"}
-              aria-pressed={sidebarVisible}
-              title={sidebarVisible ? "收起文件树" : "展开文件树"}
-              onClick={() => setSidebarVisible((value) => !value)}
-            >
-              <TreeToggleIcon />
-            </button>
             <TabBar
-              tabs={tabs}
+              tabs={visiblePreviewTabs(tabs)}
               activeTabId={activeId}
               onSelect={(id) => {
                 setActiveId(id);
-                setComputerUseOpen(false);
+                setMenu(null);
               }}
               onClose={closeTab}
               onReorder={reorder}
+              onCloseOthers={closeOthers}
+              onCloseToRight={closeToRight}
+              onCloseAll={closeAll}
+              onCopyPath={copyTabPath}
+              onRevealInExplorer={revealTab}
+              onOpenDirectory={openTabDirectory}
             />
           </div>
 
           <div className="lunac-preview-panel__editor">
-            <div className="lunac-preview-panel__content">
-              {computerUseOpen ? (
+            <div className="lunac-preview-panel__content" data-side-chat={sideChatOpen && sideChat ? "true" : "false"}>
+              {sideChatOpen && sideChat ? (
+                <SideChatDrawer
+                  controller={sideChat.controller}
+                  onSend={sideChat.onSend}
+                  onStop={sideChat.onStop}
+                  onClear={sideChat.onClear}
+                  onSync={sideChat.onSync}
+                  onQuoteToMain={sideChat.onQuoteToMain}
+                  pending={sideChatPending ?? sideChat.pending ?? null}
+                  onPendingConsumed={() => {
+                    setSideChatPending(null);
+                    sideChat.onPendingConsumed?.();
+                  }}
+                />
+              ) : activeTab.kind === "computer-use" ? (
                 <ComputerUsePanel source={computerUse} />
               ) : activeTab.kind === "workspace" ? (
                 <div className="lunac-preview-panel__empty">
@@ -714,6 +1197,24 @@ export function PreviewPanel({
                 </div>
               ) : renderTab ? (
                 renderTab(activeTab)
+              ) : activeReview ? (
+                <MonacoDiffView
+                  path={activeTab.target || activeTab.title}
+                  original={activeReview.original}
+                  modified={activeReviewText}
+                  onAcceptHunk={() => {
+                    void postDaemon("/api/core/fs/write", {
+                      path: activeTab.target,
+                      content: activeReviewText,
+                    }).catch(() => {});
+                  }}
+                  onRejectHunk={(index) => {
+                    const next = rejectHunk(activeReview.original, activeReviewText, index);
+                    if (next !== null) {
+                      setReviewEdits((edits) => ({ ...edits, [activeReviewPath]: next }));
+                    }
+                  }}
+                />
               ) : (
                 <div className="lunac-preview-panel__file-placeholder">
                   {activeTab.target || activeTab.title}
@@ -802,6 +1303,7 @@ export function PreviewPanel({
         <UniversalSearch
           open={searchOpen}
           items={searchItems}
+          scope="container"
           onClose={() => setSearchOpen(false)}
           onSelect={handleSearchSelect}
         />

@@ -131,10 +131,57 @@ describe("AdvisoryToast", () => {
     expect(store.mutedCategories.has("a")).toBe(true);
     expect(screen.queryByTestId("advisory-toast")).toBeNull();
   });
+
+  it("drops the advisory (and its header badge) when 我已知晓 is clicked", () => {
+    vi.useFakeTimers();
+    const store = new AdvisoryStore();
+    render(
+      <>
+        <AdvisoryHeaderPill store={store} />
+        <AdvisoryToast store={store} />
+      </>,
+    );
+    push(store, "a", "warning", "Disk low");
+    push(store, "b", "critical", "Agent crashed");
+    expect(screen.getByTestId("advisory-badge").textContent).toContain("2");
+
+    fireEvent.click(screen.getByRole("button", { name: "我已知晓" }));
+    expect(store.getSnapshot().items.map((item) => item.id)).not.toContain("b");
+    expect(screen.getByTestId("advisory-badge").textContent).toContain("1");
+  });
+
+  it("never re-pops a dismissed advisory", () => {
+    vi.useFakeTimers();
+    const store = new AdvisoryStore();
+    render(<AdvisoryToast store={store} />);
+    push(store, "a", "warning", "Disk low");
+    fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+    expect(screen.queryByTestId("advisory-toast")).toBeNull();
+
+    // The same dedup key arrives again: it must stay silent.
+    push(store, "a", "warning", "Disk low");
+    expect(store.getSnapshot().items).toHaveLength(0);
+    expect(screen.queryByTestId("advisory-toast")).toBeNull();
+  });
+
+  it("dismissKey removes exactly the matching item so the capsule decrements", () => {
+    vi.useFakeTimers();
+    const store = new AdvisoryStore();
+    push(store, "approval:1", "warning", "命令审批");
+    push(store, "approval:2", "warning", "命令审批 2");
+    expect(store.getSnapshot().items).toHaveLength(2);
+
+    act(() => {
+      store.dismissKey("approval:1");
+    });
+    const remaining = store.getSnapshot().items.map((item) => item.id);
+    expect(remaining).toEqual(["approval:2"]);
+    expect(store.isDismissed("approval:1")).toBe(true);
+  });
 });
 
 describe("AdvisoryQuestionnaireOverlay", () => {
-  it("pages through advisories and closes after the last one is ignored", () => {
+  it("pages through advisories and closes after the last one is acknowledged", () => {
     const onClose = vi.fn();
     const store = new AdvisoryStore();
     push(store, "c", "critical", "Critical one");
@@ -144,36 +191,98 @@ describe("AdvisoryQuestionnaireOverlay", () => {
     );
     expect(screen.getByText("1 / 2")).toBeTruthy();
     expect(screen.getByText("Critical one")).toBeTruthy();
+    // Wave C2: 忽略当前 is gone; every item carries 我已知悉 + 不再提醒.
+    expect(screen.queryByRole("button", { name: "忽略当前" })).toBeNull();
+    expect(screen.getByRole("button", { name: "我已知悉" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "不再提醒" })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "下一条" }));
     expect(screen.getByText("2 / 2")).toBeTruthy();
     expect(screen.getByText("Info one")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "忽略当前" }));
+    // A pure info note shows no 提问 AI: both buttons are text actions.
+    expect(screen.queryByRole("button", { name: "提问 AI" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "我已知悉" }));
     expect(store.getSnapshot().items.map((item) => item.id)).toEqual(["c"]);
     expect(screen.getByText("1 / 1")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "忽略当前" }));
+    fireEvent.click(screen.getByRole("button", { name: "我已知悉" }));
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(screen.queryByTestId("advisory-questionnaire")).toBeNull();
   });
 
-  it("runs an action before dismissing the advisory", () => {
+  it("runs the suggested action before dismissing the advisory", () => {
     const onAction = vi.fn();
     const store = new AdvisoryStore();
     act(() => {
       store.push({
         id: "a",
         categoryKey: "a",
-        severity: "warning",
+        severity: "info",
         title: "Open settings",
         actionLabel: "打开设置",
         onAction,
       });
     });
     render(<AdvisoryQuestionnaireOverlay store={store} />);
+    // Info actions keep their own label instead of a duplicate 采纳建议 button.
+    expect(screen.queryByRole("button", { name: "采纳建议" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "提问 AI" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "打开设置" }));
     expect(onAction).toHaveBeenCalledTimes(1);
+    expect(store.getSnapshot().items).toHaveLength(0);
+  });
+
+  it("labels a suggestion-only proposal 采纳建议 and offers 提问 AI in the chat", () => {
+    const onAction = vi.fn();
+    const onAskAi = vi.fn();
+    const store = new AdvisoryStore();
+    act(() => {
+      store.push({
+        id: "p",
+        categoryKey: "p",
+        severity: "info",
+        title: "启用自举",
+        detail: "打开设置 → 自举",
+        onAction,
+      });
+    });
+    render(<AdvisoryQuestionnaireOverlay store={store} onAskAi={onAskAi} />);
+    expect(screen.getByRole("button", { name: "采纳建议" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "提问 AI" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "采纳建议" }));
+    expect(onAction).toHaveBeenCalledTimes(1);
+    expect(store.getSnapshot().items).toHaveLength(0);
+  });
+
+  it("offers 提问 AI for problems and hands the detail to the composer", () => {
+    const onAskAi = vi.fn();
+    const store = new AdvisoryStore();
+    act(() => {
+      store.push({
+        id: "err",
+        categoryKey: "err",
+        severity: "critical",
+        title: "工具调用失败",
+        detail: "spawn ENOENT cargo",
+        suggestion: "检查 PATH",
+      });
+    });
+    render(<AdvisoryQuestionnaireOverlay store={store} onAskAi={onAskAi} />);
+    expect(screen.queryByRole("button", { name: "采纳建议" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "提问 AI" }));
+    expect(onAskAi).toHaveBeenCalledTimes(1);
+    const asked = onAskAi.mock.calls[0][0];
+    expect(asked.title).toBe("工具调用失败");
+    expect(store.getSnapshot().items).toHaveLength(0);
+  });
+
+  it("mutes the category from 不再提醒", () => {
+    const store = new AdvisoryStore();
+    push(store, "w", "warning", "Disk low");
+    render(<AdvisoryQuestionnaireOverlay store={store} />);
+    fireEvent.click(screen.getByRole("button", { name: "不再提醒" }));
+    expect(store.mutedCategories.has("w")).toBe(true);
     expect(store.getSnapshot().items).toHaveLength(0);
   });
 });

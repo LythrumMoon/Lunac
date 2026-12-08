@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ChatInputCard,
   THINKING_EFFORTS,
+  attachmentsFromFiles,
+  findSlashPalette,
   isImagePath,
   matchSlashCommands,
 } from "../src/renderer/windows/chat/ChatInputCard";
@@ -21,7 +23,7 @@ const models = [
 ];
 
 describe("ChatInputCard", () => {
-  it("renders a raised six-line card with persona, model, effort and run mode", () => {
+  it("renders a raised six-line card with persona, combined model pill and run mode", () => {
     const onPersona = vi.fn();
     const onModel = vi.fn();
     const onEffort = vi.fn();
@@ -50,17 +52,108 @@ describe("ChatInputCard", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: "严肃" }));
     expect(onPersona).toHaveBeenCalledWith("strict");
 
-    fireEvent.click(screen.getByRole("button", { name: "模型" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Lunac Fast" }));
+    // One pill carries model + effort; effort has no standalone trigger.
+    fireEvent.click(screen.getByRole("button", { name: "模型 Lunac Pro · 思考 中" }));
+    // The row's radio/name button picks the model; segments only change effort.
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "模型 Lunac Fast" }));
     expect(onModel).toHaveBeenCalledWith("m2");
 
-    fireEvent.click(screen.getByRole("button", { name: "思考强度 高" }));
+    // Each model row carries its own inline effort segments.
+    // Every row carries the same four segments; the first row is enough.
+    fireEvent.click(screen.getAllByRole("button", { name: "思考力度 高" })[0]);
     expect(onEffort).toHaveBeenCalledWith("high");
 
-    fireEvent.click(screen.getByRole("button", { name: "运行方式 白名单" }));
-    expect(screen.getByRole("menu", { name: "审批方式" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "审批方式 白名单" }));
+    expect(screen.getByRole("dialog", { name: "审批方式" })).toBeTruthy();
     fireEvent.click(screen.getByRole("menuitem", { name: "完全自动" }));
     expect(onRunMode).toHaveBeenCalledWith("auto");
+  });
+
+  it("opens every picker as the same centered v2 modal card", () => {
+    render(
+      <ChatInputCard
+        value="hello"
+        onChange={() => undefined}
+        personas={personas}
+        activePersonaId="default"
+        models={models}
+        activeModelId="m1"
+      />,
+    );
+    const triggers: ReadonlyArray<[string, string]> = [
+      ["人格", "人格预设"],
+      ["模型 Lunac Pro · 思考 中", "模型与思考力度"],
+      ["审批方式 白名单", "审批方式"],
+    ];
+    for (const [name, title] of triggers) {
+      fireEvent.click(screen.getByRole("button", { name }));
+      const card = screen.getByRole("dialog", { name: title });
+      expect(card.className).toContain("lunac-v2-modal");
+      expect(card.closest(".lunac-v2-modal-backdrop")).not.toBeNull();
+      expect(card.querySelector(".lunac-v2-modal__title")?.textContent).toBe(title);
+      expect(document.querySelector(".lunac-popover")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+      expect(screen.queryByRole("dialog", { name: title })).toBeNull();
+    }
+  });
+
+  it("shows model and effort once in a single pill", () => {
+    render(
+      <ChatInputCard
+        value="hello"
+        onChange={() => undefined}
+        models={models}
+        activeModelId="m1"
+        thinkingEffort="high"
+      />,
+    );
+    // `[icon] Lunac Pro · 思考 高 ▾` — exactly one effort label, no second trigger.
+    expect(screen.getAllByRole("button", { name: /思考 高/ })).toHaveLength(1);
+    const pill = screen.getByRole("button", { name: "模型 Lunac Pro · 思考 高" });
+    expect(pill.textContent).toBe("Lunac Pro·思考 高");
+    expect(document.querySelector(".lunac-input-card__effort-pill")).toBeNull();
+  });
+
+  it("puts the effort segments on each saved model row", () => {
+    const onEffort = vi.fn();
+    render(
+      <ChatInputCard
+        value="hello"
+        onChange={() => undefined}
+        models={models}
+        activeModelId="m1"
+        thinkingEffort="low"
+        onThinkingEffortChange={onEffort}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "模型 Lunac Pro · 思考 低" }));
+    const rows = screen.getAllByTestId("composer-model-row");
+    expect(rows).toHaveLength(2);
+    expect(rows[0].getAttribute("data-active")).toBe("true");
+    expect(rows[1].getAttribute("data-active")).toBe("false");
+    expect(
+      rows[0].textContent?.includes("切换后下一回合生效；当前运行中会在本轮结束后生效。"),
+    ).toBe(false);
+    expect(screen.getByRole("dialog", { name: "模型与思考力度" }).textContent).toContain(
+      "切换后下一回合生效；当前运行中会在本轮结束后生效。",
+    );
+    // Four segments per row, and the pressed one is the current effort.
+    expect(rows[0].querySelectorAll(".lunac-model-row__segment")).toHaveLength(4);
+    expect(
+      rows[0].querySelector('.lunac-model-row__segment[aria-pressed="true"]')?.textContent,
+    ).toBe("低");
+    const high = rows[0].querySelectorAll(".lunac-model-row__segment")[3] as HTMLElement;
+    fireEvent.click(high);
+    expect(onEffort).toHaveBeenCalledWith("high");
+  });
+
+  it("keeps the toolbar on one row and never clips the send button", () => {
+    render(<ChatInputCard value="hello" onChange={() => undefined} />);
+    const toolbar = document.querySelector(".lunac-input-card__toolbar");
+    expect(toolbar).not.toBeNull();
+    expect(toolbar?.querySelector(".lunac-input-card__send")).not.toBeNull();
+    // The model name is the only element allowed to shrink with an ellipsis.
+    expect(document.querySelector(".lunac-ag-pill__primary--ellipsis")).not.toBeNull();
   });
 
   it("recognises BMP thumbnails and non-image attachments", () => {
@@ -78,6 +171,102 @@ describe("ChatInputCard", () => {
     expect(isImagePath("C:\\docs\\b.txt")).toBe(false);
     expect(screen.getByTestId("attachment-thumb").getAttribute("alt")).toBe("a.bmp");
     expect(screen.getByText("b.txt")).toBeTruthy();
+  });
+
+  describe("drag and drop plus Ctrl+V attachments", () => {
+    it("collects every dropped file type and renders images as thumbnails", () => {
+      const onAttachFiles = vi.fn();
+      const { container } = render(
+        <ChatInputCard value="" onChange={() => undefined} onAttachFiles={onAttachFiles} />,
+      );
+      const card = container.querySelector(".lunac-input-card") as HTMLElement;
+      const image = new File(["png"], "shot.png", { type: "image/png" });
+      const pdf = new File(["pdf"], "spec.pdf", { type: "application/pdf" });
+      const archive = new File(["zip"], "bundle.zip", { type: "application/zip" });
+
+      fireEvent.dragOver(card, { dataTransfer: { types: ["Files"], files: [image] } });
+      expect(card.getAttribute("data-dragging")).toBe("true");
+      fireEvent.drop(card, { dataTransfer: { types: ["Files"], files: [image, pdf, archive] } });
+      expect(card.getAttribute("data-dragging")).toBe("false");
+
+      // Every file type is accepted; nothing is filtered by extension.
+      return Promise.resolve().then(async () => {
+        await vi.waitFor(() => {
+          expect(onAttachFiles).toHaveBeenCalledTimes(1);
+        });
+        const added = onAttachFiles.mock.calls[0][0] as Array<{
+          path: string;
+          mime?: string;
+        }>;
+        expect(added.map((item) => item.path)).toEqual(["shot.png", "spec.pdf", "bundle.zip"]);
+        expect(added[0].mime).toBe("image/png");
+      });
+    });
+
+    it("reads pasted clipboard items and turns images into attachments", async () => {
+      const onAttachFiles = vi.fn();
+      render(
+        <ChatInputCard value="" onChange={() => undefined} onAttachFiles={onAttachFiles} />,
+      );
+      const textarea = screen.getByRole("textbox", { name: "消息" });
+      const image = new File(["png"], "pasted.png", { type: "image/png" });
+      fireEvent.paste(textarea, {
+        clipboardData: {
+          items: [
+            { kind: "string", type: "text/plain", getAsFile: () => null },
+            { kind: "file", type: "image/png", getAsFile: () => image },
+          ],
+          files: [image],
+          types: ["Files"],
+        },
+      });
+      await vi.waitFor(() => {
+        expect(onAttachFiles).toHaveBeenCalledTimes(1);
+      });
+      const added = onAttachFiles.mock.calls[0][0] as Array<{ path: string; mime?: string }>;
+      expect(added).toHaveLength(1);
+      expect(added[0].mime).toBe("image/png");
+    });
+
+    it("keeps thumbnails and pills in the composer top row with remove buttons", () => {
+      const onRemoveAttachment = vi.fn();
+      render(
+        <ChatInputCard
+          value=""
+          onChange={() => undefined}
+          attachments={[
+            { id: "img", path: "C:\\pics\\a.png", mime: "image/png", src: "data:image/png;base64,AA" },
+            { id: "doc", path: "C:\\docs\\report.docx", mime: "application/msword" },
+          ]}
+          onRemoveAttachment={onRemoveAttachment}
+        />,
+      );
+      const strip = screen.getByTestId("composer-attachments");
+      // Top-left strip shares the row with the persona pill on the right.
+      const top = strip.closest(".lunac-input-card__top");
+      expect(top).not.toBeNull();
+      expect(top?.querySelector(".lunac-input-card__persona")).not.toBeNull();
+      expect(strip.querySelectorAll("[data-testid='attachment-thumb']")).toHaveLength(1);
+      expect(strip.querySelectorAll("[data-testid='attachment-pill']")).toHaveLength(1);
+
+      fireEvent.click(screen.getByRole("button", { name: /移除附件 a\.png/ }));
+      expect(onRemoveAttachment).toHaveBeenCalledWith("img");
+      fireEvent.click(screen.getByRole("button", { name: /移除附件 report\.docx/ }));
+      expect(onRemoveAttachment).toHaveBeenCalledWith("doc");
+    });
+
+    it("labels dropped files by extension so non-images become pills", async () => {
+      const added = await attachmentsFromFiles(
+        [
+          new File(["a"], "clip.mp4", { type: "video/mp4" }),
+          new File(["b"], "notes.md", { type: "text/markdown" }),
+        ],
+        1,
+      );
+      expect(added.map((item) => item.name)).toEqual(["clip.mp4", "notes.md"]);
+      expect(isImagePath("clip.mp4")).toBe(false);
+      expect(isImagePath("notes.md")).toBe(false);
+    });
   });
 
   it("sends on Enter and keeps Shift+Enter for a newline", () => {
@@ -126,11 +315,133 @@ describe("ChatInputCard", () => {
     expect(matchSlashCommands("/ne extra")).toEqual([]);
   });
 
+  it("opens the palette for a trailing slash anywhere in the input", () => {
+    // A token in the middle of prose stays a normal slash.
+    expect(matchSlashCommands("/ne extra")).toEqual([]);
+    expect(findSlashPalette("hello /ne")).toEqual({ query: "ne", start: 6, prefix: "hello " });
+    expect(findSlashPalette("hello /")?.query).toBe("");
+    expect(matchSlashCommands("hello /ne").map((command) => command.name)).toEqual(["/new"]);
+
+    const onChange = vi.fn();
+    const { rerender } = render(<ChatInputCard value="hello /ne" onChange={onChange} />);
+    fireEvent.click(screen.getByRole("option", { name: /\/new/ }));
+    // The command replaces the token and keeps the surrounding text intact.
+    expect(onChange).toHaveBeenCalledWith("hello /new ");
+
+    rerender(<ChatInputCard value="hello /" onChange={onChange} />);
+    const names = screen.getAllByRole("option").map((option) => option.textContent ?? "");
+    expect(names.some((name) => name.includes("/mode"))).toBe(true);
+    expect(names.some((name) => name.includes("/think"))).toBe(true);
+  });
+
   it("does not send an empty message", () => {
     const onSend = vi.fn();
     render(<ChatInputCard value="   " onChange={() => undefined} onSend={onSend} />);
     expect((screen.getByRole("button", { name: "发送" }) as HTMLButtonElement).disabled).toBe(
       true,
     );
+  });
+
+  describe("quote and command chips", () => {
+    const quote = {
+      id: "quote-t1-1",
+      turnId: "t1",
+      turnIndex: 2,
+      role: "assistant" as const,
+      excerpt: "  第三行的结论是：\n先修同步层，再补测试。 ",
+    };
+
+    it("renders quote and command chips as removable pills above the textarea", () => {
+      const onRemoveQuote = vi.fn();
+      const onRemoveCommand = vi.fn();
+      render(
+        <ChatInputCard
+          value=""
+          onChange={() => undefined}
+          quotes={[quote]}
+          onRemoveQuote={onRemoveQuote}
+          commands={[{ id: "cmd-1", command: "/compact" }]}
+          onRemoveCommand={onRemoveCommand}
+        />,
+      );
+      const chips = screen.getByTestId("composer-chips");
+      expect(chips).toBeTruthy();
+      // The chip row sits above the textarea in document order.
+      const textarea = screen.getByRole("textbox", { name: "消息" });
+      expect(
+        chips.compareDocumentPosition(textarea) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+
+      const quoteChip = screen.getByTestId("composer-quote-chip");
+      expect(quoteChip.getAttribute("data-turn-index")).toBe("2");
+      // Whitespace is flattened in the visible label.
+      expect(quoteChip.textContent).toContain("第三行的结论是： 先修同步层，再补测试。");
+      expect(quoteChip.querySelector("svg")).not.toBeNull();
+
+      fireEvent.click(screen.getByRole("button", { name: /移除引用/ }));
+      expect(onRemoveQuote).toHaveBeenCalledWith("quote-t1-1");
+
+      const commandChip = screen.getByTestId("composer-command-chip");
+      expect(commandChip.textContent).toContain("/compact");
+      fireEvent.click(screen.getByRole("button", { name: "移除命令 /compact" }));
+      expect(onRemoveCommand).toHaveBeenCalledWith("cmd-1");
+    });
+
+    it("prepends structured turn context when sending with a quote", () => {
+      const onSend = vi.fn();
+      render(
+        <ChatInputCard
+          value="帮我继续修"
+          onChange={() => undefined}
+          onSend={onSend}
+          quotes={[
+            quote,
+            {
+              id: "quote-t2-1",
+              turnId: "t2",
+              turnIndex: 4,
+              role: "user",
+              excerpt: "改一下同步层",
+            },
+          ]}
+        />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "发送" }));
+      expect(onSend).toHaveBeenCalledTimes(1);
+      const sent = onSend.mock.calls[0][0] as string;
+      const lines = sent.split("\n");
+      expect(lines[0]).toBe(
+        '[引用自第 2 轮 AI 回复]: "第三行的结论是： 先修同步层，再补测试。"',
+      );
+      expect(lines[1]).toBe('[引用自第 4 轮 用户 回复]: "改一下同步层"');
+      expect(sent.endsWith("帮我继续修")).toBe(true);
+    });
+
+    it("allows sending a quote with an empty composer and prefixes command chips", () => {
+      const onSend = vi.fn();
+      render(
+        <ChatInputCard
+          value=""
+          onChange={() => undefined}
+          onSend={onSend}
+          quotes={[quote]}
+          commands={[{ id: "cmd-1", command: "/compact" }]}
+        />,
+      );
+      const send = screen.getByRole("button", { name: "发送" }) as HTMLButtonElement;
+      expect(send.disabled).toBe(false);
+      fireEvent.click(send);
+      const sent = onSend.mock.calls[0][0] as string;
+      expect(sent).toContain("[引用自第 2 轮 AI 回复]");
+      expect(sent).toContain("/compact");
+    });
+
+    it("sends the plain value when no chip is attached", () => {
+      const onSend = vi.fn();
+      render(<ChatInputCard value="普通消息" onChange={() => undefined} onSend={onSend} />);
+      expect(screen.queryByTestId("composer-chips")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "发送" }));
+      expect(onSend).toHaveBeenCalledWith("普通消息");
+    });
   });
 });

@@ -5,6 +5,7 @@ export type WindowKind =
   | "chat"
   | "settings"
   | "pet"
+  | "pet-console"
   | "preview"
   | "music"
   | "music-queue"
@@ -17,6 +18,8 @@ export interface WindowLike {
   isDestroyed(): boolean;
   destroy(): void;
   isVisible(): boolean;
+  /** Optional: the launcher toggle prefers "hide when focused" semantics. */
+  isFocused?(): boolean;
   on(event: "close", listener: (event: { preventDefault(): void }) => void): void;
   webContents: {
     send(channel: string, payload: unknown): void;
@@ -31,6 +34,9 @@ export interface WindowPoolOptions {
 
 /** v2 reference AI window size before per-display clamping. */
 export const CHAT_WINDOW_SIZE = { width: 2000, height: 1150 } as const;
+
+/** Music player default size (v3 spec). */
+export const MUSIC_WINDOW_SIZE = { width: 1500, height: 800 } as const;
 
 export interface WorkAreaLike {
   width: number;
@@ -60,8 +66,9 @@ export function windowOptions(
     chat: CHAT_WINDOW_SIZE,
     settings: { width: 980, height: 720 },
     pet: { width: 360, height: 520 },
+    "pet-console": { width: 960, height: 680 },
     preview: { width: 1180, height: 780 },
-    music: { width: 980, height: 680 },
+    music: MUSIC_WINDOW_SIZE,
     "music-queue": { width: 320, height: 420 },
   } as const;
   const dimensions = size[kind as keyof typeof size] ?? { width: 960, height: 720 };
@@ -69,6 +76,8 @@ export function windowOptions(
     ...dimensions,
     show: false,
     frame: false,
+    // Bug 1: the launcher lives in the tray, never in the taskbar.
+    skipTaskbar: kind === "launcher",
     transparent,
     backgroundColor: transparent ? "#00000000" : "#1A1B1E",
     roundedCorners: !transparent,
@@ -88,6 +97,15 @@ export function windowOptions(
  * next open is immediate and secondary engines never tear down while the app
  * is alive. Only `destroyAll()` (called from `will-quit`) destroys them.
  */
+/**
+ * Bug 1: tray-resident launcher. Visible-or-focused means "dismiss into the
+ * tray"; hidden means "restore and focus". Shared by the pool, the tray icon
+ * and every global hotkey registration so the three paths cannot drift.
+ */
+export function toggleLauncher(pool: WindowPool): void {
+  pool.toggle("launcher");
+}
+
 export class WindowPool {
   private readonly windows = new Map<WindowKind, WindowLike>();
 
@@ -135,7 +153,15 @@ export class WindowPool {
 
   toggle(kind: WindowKind): void {
     const window = this.windows.get(kind);
-    if (window && !window.isDestroyed() && window.isVisible()) {
+    if (!window || window.isDestroyed()) {
+      this.open(kind);
+      return;
+    }
+    // Bug 1: a visible-or-focused launcher is dismissed into the tray; a
+    // hidden one is restored and focused. `isFocused` is optional because the
+    // test double and non-Electron hosts do not expose it.
+    const focused = window.isFocused?.() ?? false;
+    if (window.isVisible() || (kind === "launcher" && focused)) {
       this.hide(kind);
       return;
     }

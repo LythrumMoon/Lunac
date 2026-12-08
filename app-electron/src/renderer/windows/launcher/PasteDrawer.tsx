@@ -2,12 +2,15 @@
  * Auto-hide left-expanding file attachment drawer with single-expand bubble preview (EM-15 / VP-11).
  *
  * - Hidden completely when `files.length === 0` or `settingsOpen === true`.
- * - Each file renders as a bubble card; clicking a bubble expands its small-file
- *   preview and automatically collapses any previously expanded bubble.
+ * - Each file renders as a bubble card; a single click only selects the bubble
+ *   and toggles its inline preview (strictly one expanded bubble at a time).
+ *   Opening the file in the OS is the double-click action (Bug 4).
  * - Fixed-height bottom dock renders only while files are attached.
  */
 
 import { useEffect, useState } from "react";
+
+import { classifyAttachmentPath } from "./smartActions";
 
 export interface FileLike {
   name: string;
@@ -116,6 +119,7 @@ export function PasteDrawer({
               key={`${index}:${path}`}
               className="lunac-paste-drawer__bubble"
               data-expanded={isExpanded ? "true" : "false"}
+              data-kind={classifyAttachmentPath(path)}
             >
               <div className="lunac-paste-drawer__file">
                 <button
@@ -125,8 +129,8 @@ export function PasteDrawer({
                   aria-expanded={isExpanded}
                   onClick={() => {
                     setExpandedIndex((current) => (current === index ? null : index));
-                    onOpenFile?.(path);
                   }}
+                  onDoubleClick={() => onOpenFile?.(path)}
                 >
                   <span className="lunac-paste-drawer__badge" aria-hidden="true">
                     F

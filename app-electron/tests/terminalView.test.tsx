@@ -2,19 +2,36 @@
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+vi.useFakeTimers();
+vi.stubGlobal("requestAnimationFrame", undefined);
+
 import type { DaemonHandshake } from "../src/renderer/api/types";
 import {
+  DEFAULT_TERMINAL_THEME,
   TerminalView,
   encodeTerminalInput,
   isCopyShortcut,
   isPasteShortcut,
+  isTerminalKeyboardTarget,
   terminalWsUrl,
+  waitForTerminalSession,
   type ResizeObserverLike,
   type TerminalHandle,
   type TerminalSocketLike,
 } from "../src/renderer/windows/preview/TerminalView";
 
 const handshake: DaemonHandshake = { port: 53421, token: "0123456789abcdef", pid: 7 };
+
+/**
+ * Flushes the async connect path. jsdom has no requestAnimationFrame by default,
+ * so the layout wait runs on a 0 ms timer -- fake timers drive it deterministically.
+ */
+async function settle(): Promise<void> {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(5);
+    await vi.advanceTimersByTimeAsync(5);
+  });
+}
 
 class FakeTerminal implements TerminalHandle {
   cols = 80;
@@ -89,7 +106,7 @@ class FakeSocket implements TerminalSocketLike {
   }
 }
 
-function setup() {
+function setup(extra: { visible?: boolean; ensureSession?: () => Promise<void> } = {}) {
   const terminal = new FakeTerminal();
   const sockets: FakeSocket[] = [];
   let resizeCallback: (() => void) | null = null;
@@ -97,28 +114,30 @@ function setup() {
     observe: vi.fn(),
     disconnect: vi.fn(),
   };
-  const view = render(
-    <TerminalView
-      sessionId="t1"
-      handshake={handshake}
-      terminalFactory={() => terminal}
-      createSocket={(url) => {
-        const socket = new FakeSocket();
-        (socket as FakeSocket & { url?: string }).url = url;
-        sockets.push(socket);
-        return socket;
-      }}
-      createResizeObserver={(callback) => {
-        resizeCallback = callback;
-        return observer;
-      }}
-    />,
-  );
+  const props = {
+    sessionId: "t1",
+    handshake,
+    visible: extra.visible ?? true,
+    terminalFactory: () => terminal,
+    createSocket: (url: string) => {
+      const socket = new FakeSocket();
+      (socket as FakeSocket & { url?: string }).url = url;
+      sockets.push(socket);
+      return socket;
+    },
+    createResizeObserver: (callback: () => void) => {
+      resizeCallback = callback;
+      return observer;
+    },
+    ensureSession: extra.ensureSession,
+  };
+  const view = render(<TerminalView {...props} />);
   return {
     terminal,
     sockets,
     observer,
     view,
+    props,
     triggerResize: () => resizeCallback?.(),
   };
 }
@@ -148,14 +167,76 @@ describe("terminal helpers", () => {
       data: "中文\r",
     });
   });
+
+  it("reports whether a key event belongs to the terminal", () => {
+    const outside = document.createElement("input");
+    document.body.appendChild(outside);
+    expect(isTerminalKeyboardTarget(outside)).toBe(false);
+
+    const inside = document.createElement("div");
+    inside.className = "xterm";
+    const textarea = document.createElement("textarea");
+    textarea.className = "xterm-helper-textarea";
+    inside.appendChild(textarea);
+    document.body.appendChild(inside);
+    expect(isTerminalKeyboardTarget(textarea)).toBe(true);
+
+    const wrapper = document.createElement("span");
+    inside.parentElement;
+    const section = document.createElement("section");
+    section.className = "lunac-terminal";
+    section.appendChild(wrapper);
+    document.body.appendChild(section);
+    expect(isTerminalKeyboardTarget(wrapper)).toBe(true);
+
+    outside.remove();
+    section.remove();
+  });
+
+  it("uses the native cmd.exe palette (#0c0c0c / #cccccc / #ffffff)", () => {
+    expect(DEFAULT_TERMINAL_THEME.background).toBe("#0c0c0c");
+    expect(DEFAULT_TERMINAL_THEME.foreground).toBe("#cccccc");
+    expect(DEFAULT_TERMINAL_THEME.cursor).toBe("#ffffff");
+  });
+});
+
+describe("waitForTerminalSession", () => {
+  it("keeps a session that opens within one frame (no restart)", async () => {
+    const ensureSession = vi.fn().mockResolvedValue(undefined);
+    const reconnect = vi.fn();
+    let open = false;
+    const result = await waitForTerminalSession(
+      () => open,
+      ensureSession,
+      reconnect,
+      async () => {
+        open = true;
+      },
+    );
+    expect(result).toBe("open");
+    expect(ensureSession).not.toHaveBeenCalled();
+    expect(reconnect).not.toHaveBeenCalled();
+  });
+
+  it("starts the PTY and reconnects when the socket never opened", async () => {
+    const ensureSession = vi.fn().mockResolvedValue(undefined);
+    const reconnect = vi.fn();
+    const result = await waitForTerminalSession(
+      () => false,
+      ensureSession,
+      reconnect,
+      async () => undefined,
+    );
+    expect(result).toBe("restarted");
+    expect(ensureSession).toHaveBeenCalledTimes(1);
+    expect(reconnect).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("TerminalView", () => {
   it("opens xterm, connects the socket and writes output frames", async () => {
     const { terminal, sockets } = setup();
-    await act(async () => {
-      await Promise.resolve();
-    });
+    await settle();
     expect(terminal.opened).toBeTruthy();
     expect(sockets).toHaveLength(1);
     expect((sockets[0] as FakeSocket & { url: string }).url).toContain(
@@ -180,11 +261,47 @@ describe("TerminalView", () => {
     expect(terminal.written.join("")).toContain("进程已退出");
   });
 
+  it("renders the cmd.exe banner exactly as the daemon reported it", async () => {
+    const { terminal, sockets } = setup();
+    await settle();
+    sockets[0].emitOpen();
+    sockets[0].emitMessage(
+      JSON.stringify({
+        type: "output",
+        data: "Microsoft Windows [版本 10.0.26200.5074]\r\n(c) Microsoft Corporation。保留所有权利。\r\n\r\nC:\\Users\\lunac>",
+      }),
+    );
+    const text = terminal.written.join("");
+    expect(text).toContain("Microsoft Windows [版本");
+    expect(text).toContain("C:\\Users\\lunac>");
+  });
+
+  it("starts the PTY for a fresh tab and reuses the first socket", async () => {
+    // A brand-new tab has no PTY yet: `ensureSession` (POST /api/terminal/start)
+    // runs once, and the socket that was already connecting is kept.
+    const ensureSession = vi.fn().mockResolvedValue(undefined);
+    const { sockets } = setup({ ensureSession });
+    await settle();
+    expect(ensureSession).toHaveBeenCalledTimes(1);
+    expect(sockets.length).toBeGreaterThanOrEqual(1);
+    sockets[0].emitOpen();
+    await settle();
+    expect(ensureSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("restarts the PTY and reconnects when the first socket never opens", async () => {
+    const ensureSession = vi.fn().mockResolvedValue(undefined);
+    const { sockets } = setup({ ensureSession });
+    await settle();
+    expect(ensureSession).toHaveBeenCalledTimes(1);
+    expect(sockets.length).toBeGreaterThanOrEqual(2);
+    expect(sockets[0].closed).toBe(1);
+    sockets.at(-1)!.emitOpen();
+  });
+
   it("reports new cols/rows when ResizeObserver fires", async () => {
     const { terminal, sockets, triggerResize } = setup();
-    await act(async () => {
-      await Promise.resolve();
-    });
+    await settle();
     sockets[0].emitOpen();
     terminal.cols = 120;
     terminal.rows = 30;
@@ -202,9 +319,7 @@ describe("TerminalView", () => {
       value: { writeText, readText },
     });
     const { terminal, sockets } = setup();
-    await act(async () => {
-      await Promise.resolve();
-    });
+    await settle();
     sockets[0].emitOpen();
     terminal.selection = "selected";
     expect(
@@ -212,8 +327,6 @@ describe("TerminalView", () => {
     ).toBe(false);
     expect(writeText).toHaveBeenCalledWith("selected");
 
-    // Plain Ctrl+C copies only when there is a selection; otherwise the shell
-    // receives the interrupt.
     expect(
       terminal.keyHandler?.({ type: "keydown", ctrlKey: true, shiftKey: false, key: "c" } as KeyboardEvent),
     ).toBe(false);
@@ -225,33 +338,66 @@ describe("TerminalView", () => {
     expect(
       terminal.keyHandler?.({ type: "keydown", ctrlKey: true, shiftKey: true, key: "V" } as KeyboardEvent),
     ).toBe(false);
-    await act(async () => {
-      await Promise.resolve();
-    });
+    await settle();
     expect(readText).toHaveBeenCalled();
     expect(sockets[0].sent).toContain(encodeTerminalInput("pasted"));
+
+    // Alt combinations stay with the console host, not app shortcuts.
+    expect(
+      terminal.keyHandler?.({ type: "keydown", altKey: true, key: "Enter" } as KeyboardEvent),
+    ).toBe(true);
   });
 
-  it("focuses the terminal on open and on container click", async () => {
+  it("focuses xterm on click and never puts focus on the <section>", async () => {
     const { terminal, sockets } = setup();
-    await act(async () => {
-      await Promise.resolve();
-    });
+    await settle();
     sockets[0].emitOpen();
-    expect(terminal.focused).toBeGreaterThanOrEqual(1);
-
     const section = document.querySelector(".lunac-terminal") as HTMLElement;
-    expect(section.tabIndex).toBe(0);
+    // Bug 8: a focusable section stole the caret back from xterm's textarea.
+    expect(section.hasAttribute("tabindex")).toBe(false);
+    expect(section.tabIndex).toBe(-1);
+
     const before = terminal.focused;
     fireEvent.mouseDown(section);
     expect(terminal.focused).toBe(before + 1);
+    fireEvent.click(section);
+    expect(terminal.focused).toBe(before + 2);
+    expect(document.activeElement).not.toBe(section);
+  });
+
+  it("keeps typing alive after the document focus moved away", async () => {
+    const { terminal, sockets } = setup();
+    await settle();
+    sockets[0].emitOpen();
+    const helper = document.createElement("textarea");
+    helper.className = "xterm-helper-textarea";
+    document.body.appendChild(helper);
+    helper.focus();
+    const section = document.querySelector(".lunac-terminal") as HTMLElement;
+    fireEvent.mouseDown(section);
+    // The handler focuses xterm (not the section), so the caret stays in the
+    // helper textarea the real implementation owns.
+    expect(terminal.focused).toBeGreaterThanOrEqual(1);
+    helper.remove();
+  });
+
+  it("re-fits when the tab becomes visible again", async () => {
+    const { terminal, sockets, view, props } = setup({ visible: false });
+    await settle();
+    sockets[0].emitOpen();
+    const section = document.querySelector(".lunac-terminal") as HTMLElement;
+    expect(section.hidden).toBe(true);
+
+    const fittedWhileHidden = terminal.fitted;
+    view.rerender(<TerminalView {...props} visible />);
+    expect(section.hidden).toBe(false);
+    await settle();
+    expect(terminal.fitted).toBeGreaterThan(fittedWhileHidden);
   });
 
   it("disposes the terminal and closes the socket on unmount", async () => {
     const { terminal, sockets, observer, view, triggerResize } = setup();
-    await act(async () => {
-      await Promise.resolve();
-    });
+    await settle();
     sockets[0].emitOpen();
     view.unmount();
     expect(terminal.disposed).toBe(1);
@@ -261,10 +407,10 @@ describe("TerminalView", () => {
   });
 
   it("stays mounted but hidden when the tab is not visible", async () => {
-    const { view } = setup();
-    await act(async () => {
-      await Promise.resolve();
-    });
+    const { view } = setup({ visible: false });
+    await settle();
+    const section = document.querySelector(".lunac-terminal") as HTMLElement;
+    expect(section.hidden).toBe(true);
     view.rerender(
       <TerminalView
         sessionId="t1"
@@ -274,7 +420,6 @@ describe("TerminalView", () => {
         createSocket={() => new FakeSocket()}
       />,
     );
-    const section = document.querySelector(".lunac-terminal") as HTMLElement;
     expect(section.hidden).toBe(true);
   });
 });

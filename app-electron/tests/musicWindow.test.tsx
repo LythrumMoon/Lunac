@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -333,6 +333,101 @@ describe("Vintage vinyl geometry", () => {
     expect(miniPlayerSize({ width: 2560, height: 1440 })).toEqual({ width: 800, height: 120 });
     expect(miniPlayerSize({ width: 1920, height: 1080 })).toEqual({ width: 600, height: 96 });
     expect(miniPlayerSize({ width: 1024, height: 768 })).toEqual({ width: 520, height: 96 });
+  });
+});
+
+describe("MusicWindow custom pickers", () => {
+  beforeEach(() => {
+    (window as unknown as { lunac?: unknown }).lunac = {
+      getJson: async () => ({
+        path: "D:/music",
+        parent: null,
+        entries: [
+          { name: "Albums", path: "D:/music/Albums", isDir: true },
+          { name: "cover.png", path: "D:/music/cover.png", isDir: false },
+        ],
+      }),
+      readFilePreview: async (path: string) => ({
+        kind: "image",
+        content: `data:image/png;base64,${path.length}`,
+        size: 12,
+      }),
+    };
+  });
+
+  it("opens FilePickerModal for 添加文件夹 and calls onAddFolder on confirm", async () => {
+    const onAddFolder = vi.fn();
+    const { container } = render(
+      <MusicWindow tracks={tracks} storageKey={null} onAddFolder={onAddFolder} />,
+    );
+    const addButton = screen.getByRole("button", { name: "添加文件夹" });
+    expect(container.querySelector('input[type="file"]')).toBeNull();
+
+    fireEvent.click(addButton);
+    expect(screen.getByRole("dialog", { name: "添加音乐文件夹" })).toBeTruthy();
+    const albums = await screen.findByRole("option", { name: /Albums/ });
+
+    fireEvent.click(albums);
+    const primary = screen.getByRole("button", { name: "选择此文件夹" });
+    expect(primary.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(primary);
+    expect(albums.getAttribute("data-dir")).toBe("true");
+    const picked = (onAddFolder.mock.calls[0] as string[] | undefined)?.[0] ?? "";
+    expect(picked.replace(/\\/g, "/").replace(/\/$/, "")).toMatch(/^D:\/music/);
+    expect(screen.queryByRole("dialog", { name: "添加音乐文件夹" })).toBeNull();
+  });
+
+  it("opens FilePickerModal for 选择图片 and loads the picked cover", async () => {
+    const { container } = render(<MusicWindow tracks={tracks} storageKey={null} />);
+    mockVinylRect(screen.getByTestId("music-vinyl"));
+    fireEvent.click(screen.getByTestId("music-vinyl"), { clientX: 100, clientY: 120 });
+
+    fireEvent.click(screen.getByRole("button", { name: "选择歌单封面" }));
+    expect(screen.getByRole("dialog", { name: "选择歌单封面" })).toBeTruthy();
+    expect(container.querySelector('input[type="file"]')).toBeNull();
+
+    fireEvent.click(await screen.findByText("cover.png"));
+    expect(await screen.findByAltText("cover.png")).toBeTruthy();
+
+    fireEvent.click(await screen.findByRole("button", { name: "选择文件" }));
+    await waitFor(() => {
+      expect(container.querySelector(".lunac-music__cover-preview img")?.getAttribute("src")).toBe(
+        "data:image/png;base64,18",
+      );
+    });
+    expect(screen.queryByRole("dialog", { name: "选择歌单封面" })).toBeNull();
+  });
+
+  it("opens FilePickerModal for 添加文件夹 without onAddFolder and persists the folder", async () => {
+    const postJson = vi.fn().mockResolvedValue({ ok: true });
+    const onRefresh = vi.fn();
+    (window as unknown as { lunac?: Record<string, unknown> }).lunac = {
+      getJson: async (route: string) =>
+        route.startsWith("/api/music/state")
+          ? { ok: true, state: { library: { roots: ["D:/existing"], tracks: [] } } }
+          : {
+              path: "D:/music",
+              parent: null,
+              entries: [{ name: "Albums", path: "D:/music/Albums", isDir: true }],
+            },
+      postJson,
+    };
+
+    // Mirrors WindowRouter.tsx, which renders <MusicWindow /> with no onAddFolder.
+    render(<MusicWindow tracks={tracks} storageKey={null} onRefresh={onRefresh} />);
+    fireEvent.click(screen.getByRole("button", { name: "添加文件夹" }));
+    expect(screen.getByRole("dialog", { name: "添加音乐文件夹" })).toBeTruthy();
+
+    fireEvent.click(await screen.findByRole("option", { name: /Albums/ }));
+    fireEvent.click(screen.getByRole("button", { name: "选择此文件夹" }));
+
+    await waitFor(() => {
+      expect(postJson).toHaveBeenCalledWith("/api/music/library", {
+        roots: ["D:/existing", "D:/music/Albums"],
+      });
+    });
+    expect(screen.queryByRole("dialog", { name: "添加音乐文件夹" })).toBeNull();
+    await waitFor(() => expect(onRefresh).toHaveBeenCalled());
   });
 });
 

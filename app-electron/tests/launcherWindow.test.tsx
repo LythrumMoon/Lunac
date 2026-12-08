@@ -2,7 +2,13 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { LauncherWindow } from "../src/renderer/windows/launcher/LauncherWindow";
+import {
+  LauncherWindow,
+  clipboardSignature,
+  hasAutoStagedClipboard,
+  hideLauncherWindow,
+  resetAutoStagedClipboard,
+} from "../src/renderer/windows/launcher/LauncherWindow";
 import {
   CatMascot,
   MASCOT_CALM_CYCLE_MAX_MS,
@@ -13,9 +19,25 @@ import {
   type MascotState,
 } from "../src/renderer/windows/launcher/CatMascot";
 import { PasteDrawer } from "../src/renderer/windows/launcher/PasteDrawer";
-import type { LauncherResult } from "../src/renderer/windows/launcher/ResultList";
+import {
+  DETAIL_VISIBLE_ROWS,
+  MAX_VISIBLE_ROWS,
+  type LauncherResult,
+} from "../src/renderer/windows/launcher/ResultList";
 
-afterEach(cleanup);
+type HideProbe = { hide: ReturnType<typeof vi.fn> };
+
+function installLauncherHideProbe(): HideProbe {
+  const probe: HideProbe = { hide: vi.fn() };
+  (window as unknown as { lunacWindow?: HideProbe }).lunacWindow = probe;
+  return probe;
+}
+
+afterEach(() => {
+  cleanup();
+  resetAutoStagedClipboard();
+  delete (window as unknown as { lunacWindow?: HideProbe }).lunacWindow;
+});
 
 const results: LauncherResult[] = [
   { id: "app", kind: "app", title: "Visual Studio Code", subtitle: "编辑器", score: 5 },
@@ -411,5 +433,166 @@ describe("CatMascot calm biological rhythm", () => {
       vi.advanceTimersByTime(MASCOT_CALM_CYCLE_MIN_MS - MASCOT_RHYTHM.heartMs);
     });
     expect(mascot.dataset.state).toBe("idle_blink");
+  });
+});
+
+describe("Launcher detailed search result capacity", () => {
+  const manyResults: LauncherResult[] = Array.from({ length: 14 }, (_, index) => ({
+    id: `file-${index}`,
+    kind: "file" as const,
+    title: `item-${index}.txt`,
+    path: `D:/docs/item-${index}.txt`,
+    score: 100 - index,
+  }));
+
+  it("renders every match in detailed search instead of stopping at five", () => {
+    render(<LauncherWindow results={manyResults} defaultDetailedSearch />);
+    expect(screen.getByTestId("launcher-detail-bar")).toBeTruthy();
+    expect(screen.getAllByRole("option")).toHaveLength(manyResults.length);
+    expect(screen.getAllByRole("option").length).toBeGreaterThan(MAX_VISIBLE_ROWS);
+    expect(
+      screen.getByRole("listbox", { name: "搜索结果" }).getAttribute("data-detailed"),
+    ).toBe("true");
+    expect(screen.getByTestId("launcher-detail-count").textContent).toContain(
+      String(manyResults.length),
+    );
+  });
+
+  it("keeps the compact list capped and unmarked outside detailed search", () => {
+    render(<LauncherWindow results={manyResults} />);
+    expect(screen.queryByTestId("launcher-detail-bar")).toBeNull();
+    expect(
+      screen.getByRole("listbox", { name: "搜索结果" }).getAttribute("data-detailed"),
+    ).toBe("false");
+    expect(MAX_VISIBLE_ROWS).toBe(5);
+    expect(DETAIL_VISIBLE_ROWS).toBeGreaterThan(MAX_VISIBLE_ROWS);
+  });
+
+  it("pages by the detailed split when detailed search is active", () => {
+    render(<LauncherWindow results={manyResults} defaultDetailedSearch />);
+    const input = screen.getByRole("textbox", { name: "搜索" });
+    fireEvent.keyDown(input, { key: "PageDown" });
+    expect(screen.getAllByRole("option")[DETAIL_VISIBLE_ROWS].getAttribute("data-selected")).toBe(
+      "true",
+    );
+  });
+});
+
+describe("Launcher auto-hide on plugin, app and file launch", () => {
+  const launchResults: LauncherResult[] = [
+    { id: "plugin:chat", kind: "plugin", title: "AI 助手", score: 9 },
+    { id: "app:code", kind: "app", title: "Visual Studio Code", score: 5 },
+    { id: "file:notes", kind: "file", title: "notes.md", path: "D:/docs/notes.md", score: 2 },
+  ];
+
+  it("hides after Enter on a plugin row", () => {
+    const probe = installLauncherHideProbe();
+    render(<LauncherWindow results={launchResults} />);
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "搜索" }), { key: "Enter" });
+    expect(probe.hide).toHaveBeenCalledTimes(1);
+  });
+
+  it("hides after Enter on an app row and a file row", () => {
+    const probe = installLauncherHideProbe();
+    render(<LauncherWindow results={launchResults} />);
+    const input = screen.getByRole("textbox", { name: "搜索" });
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(probe.hide).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(probe.hide).toHaveBeenCalledTimes(2);
+  });
+
+  it("hides after clicking a result row", () => {
+    const probe = installLauncherHideProbe();
+    render(<LauncherWindow results={launchResults} />);
+    fireEvent.click(screen.getAllByRole("option")[0]);
+    expect(probe.hide).toHaveBeenCalledTimes(1);
+  });
+
+  it("hides from the detailed preview open button", () => {
+    const probe = installLauncherHideProbe();
+    render(<LauncherWindow results={launchResults} defaultDetailedSearch />);
+    fireEvent.click(screen.getByRole("button", { name: "打开" }));
+    expect(probe.hide).toHaveBeenCalledTimes(1);
+  });
+
+  it("hides when a drawer attachment is opened", () => {
+    const probe = installLauncherHideProbe();
+    const onOpenFile = vi.fn();
+    render(
+      <LauncherWindow
+        results={launchResults}
+        defaultAttachedFiles={["D:/docs/notes.md"]}
+        onOpenFile={onOpenFile}
+      />,
+    );
+    fireEvent.doubleClick(screen.getByTitle("D:/docs/notes.md"));
+    expect(onOpenFile).toHaveBeenCalledWith("D:/docs/notes.md");
+    expect(probe.hide).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to the IPC hide API when lunacWindow is absent", async () => {
+    const closeWindow = vi.fn().mockResolvedValue(true);
+    hideLauncherWindow({ lunac: { closeWindow } });
+    await waitFor(() => expect(closeWindow).toHaveBeenCalledWith("launcher"));
+
+    const hideLauncher = vi.fn().mockResolvedValue(true);
+    (window as unknown as { lunac?: unknown }).lunac = {
+      closeWindow: vi.fn().mockResolvedValue(true),
+      hideLauncher,
+    };
+    hideLauncherWindow();
+    await waitFor(() => expect(hideLauncher).toHaveBeenCalledTimes(1));
+    delete (window as unknown as { lunac?: unknown }).lunac;
+  });
+});
+
+describe("Launcher silent clipboard dedup", () => {
+  it("auto-stages a clipboard file silently and only once", async () => {
+    const read = vi.fn().mockResolvedValue({ files: ["D:/clip/once.txt"] });
+    const { unmount } = render(<LauncherWindow results={results} onReadClipboard={read} />);
+    expect(await screen.findByText("once.txt")).toBeTruthy();
+    expect(hasAutoStagedClipboard(clipboardSignature("file", "D:/clip/once.txt"))).toBe(true);
+    expect(screen.queryByRole("button", { name: "确认" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "清空全部附件" }));
+    expect(screen.queryByText("once.txt")).toBeNull();
+    window.dispatchEvent(new Event("focus"));
+    await waitFor(() => expect(read.mock.calls.length).toBeGreaterThanOrEqual(2));
+    expect(screen.queryByText("once.txt")).toBeNull();
+
+    unmount();
+    render(<LauncherWindow results={results} onReadClipboard={read} />);
+    window.dispatchEvent(new Event("focus"));
+    await waitFor(() => expect(read.mock.calls.length).toBeGreaterThanOrEqual(3));
+    expect(screen.queryByText("once.txt")).toBeNull();
+  });
+
+  it("stages a different clipboard file after the content changes", async () => {
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce({ files: ["D:/clip/first.txt"] })
+      .mockResolvedValue({ files: ["D:/clip/second.txt"] });
+    render(<LauncherWindow results={results} onReadClipboard={read} />);
+    expect(await screen.findByText("first.txt")).toBeTruthy();
+    window.dispatchEvent(new Event("focus"));
+    expect(await screen.findByText("second.txt")).toBeTruthy();
+    expect(screen.getByText("first.txt")).toBeTruthy();
+    expect(hasAutoStagedClipboard(clipboardSignature("file", "D:/clip/first.txt"))).toBe(true);
+    expect(hasAutoStagedClipboard(clipboardSignature("file", "D:/clip/second.txt"))).toBe(true);
+  });
+
+  it("does not re-show an ignored clipboard text", async () => {
+    const read = vi.fn().mockResolvedValue({ text: "silent clipboard" });
+    render(<LauncherWindow results={results} onReadClipboard={read} />);
+    const strip = await screen.findByTestId("launcher-clipboard-text");
+    expect(strip.textContent).toContain("silent clipboard");
+    fireEvent.click(screen.getByText("忽略"));
+    expect(screen.queryByTestId("launcher-clipboard-text")).toBeNull();
+    window.dispatchEvent(new Event("focus"));
+    await waitFor(() => expect(read.mock.calls.length).toBeGreaterThanOrEqual(2));
+    expect(screen.queryByTestId("launcher-clipboard-text")).toBeNull();
   });
 });

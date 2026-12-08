@@ -212,7 +212,11 @@ export function MindGraphPane({
           </span>
         ) : null}
       </div>
-      <p className="lunac-settings-hint">全部节点都带当前模型的向量，混合检索完整生效。</p>
+      <p className="lunac-settings-hint">
+        {nodes === 0
+          ? "暂无认知节点，启用自举或积累对话后将自动构建向量索引。"
+          : "全部节点都带当前模型的向量，混合检索完整生效。"}
+      </p>
 
       <div className="lunac-settings-section-bar">
         <span>人类主权提案审批</span>

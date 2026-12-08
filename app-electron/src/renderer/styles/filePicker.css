@@ -1,0 +1,795 @@
+/**
+ * Dedicated stylesheet for the custom file manager (`FilePickerModal`).
+ *
+ * Every colour is a `--lunac-*` token so the picker follows the active theme.
+ * Windows Explorer geometry: folder tab bar on top, one toolbar row that holds
+ * back/forward/refresh, the path bar and the search box, a three column body
+ * and a two item footer.
+ */
+
+/* The picker backdrop must sit above every header / sidebar / preview layer,
+   otherwise 添加项目 and 更换工作区 open a modal the user cannot see.
+   The class `lunac-v2-modal-backdrop` in tokens.css declares `z-index: 80`
+   first, so the override below has to come after it in the cascade. */
+.lunac-file-picker__backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--lunac-scrim);
+}
+
+.lunac-file-picker {
+  display: flex;
+  flex-direction: column;
+  width: 1400px;
+  max-width: calc(100vw - 32px);
+  height: 750px;
+  max-height: calc(100vh - 32px);
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface);
+  color: var(--lunac-text);
+  box-shadow: 0 24px 64px var(--lunac-scrim);
+}
+
+/* ---------------------------------------------------------------- tab bar */
+
+.lunac-file-picker__tabbar {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  flex: none;
+  height: 34px;
+  min-height: 34px;
+  padding: 0 8px 0 10px;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-border);
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-file-picker__tabs {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.lunac-file-picker__tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  max-width: 210px;
+  height: 27px;
+  padding: 0 6px 0 9px;
+  border: var(--lunac-border-width) solid transparent;
+  border-bottom: 0;
+  border-radius: var(--lunac-radius-sm) var(--lunac-radius-sm) 0 0;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.lunac-file-picker__tab:hover {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
+.lunac-file-picker__tab[data-active="true"] {
+  border-color: var(--lunac-border);
+  background: var(--lunac-surface);
+  color: var(--lunac-text);
+}
+
+.lunac-file-picker__tabicon {
+  display: inline-flex;
+  flex: none;
+  color: var(--lunac-accent);
+}
+
+.lunac-file-picker__tabname {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-file-picker__tabclose {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  cursor: pointer;
+}
+
+.lunac-file-picker__tabclose:hover {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
+.lunac-file-picker__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  flex: none;
+  margin-bottom: 3px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--lunac-radius-sm);
+  background: transparent;
+  color: var(--lunac-text-muted);
+  cursor: pointer;
+}
+
+.lunac-file-picker__close:hover {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
+/* ---------------------------------------------------------------- toolbar */
+
+.lunac-file-picker__toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  box-sizing: border-box;
+  min-height: 46px;
+  padding: 8px 12px;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
+}
+
+/* Every control in the toolbar row is 30px tall and border-box, so the path
+   bar and the search bar sit perfectly flush on their top and bottom edges. */
+.lunac-file-picker__navbtn,
+.lunac-file-picker__address,
+.lunac-file-picker__pathbar,
+.lunac-file-picker__searchbar,
+.lunac-file-picker__search {
+  box-sizing: border-box;
+  height: 30px;
+  min-height: 30px;
+  margin: 0;
+  line-height: 30px;
+}
+
+.lunac-file-picker__navbtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  flex: none;
+  padding: 0;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text-dim);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.lunac-file-picker__navbtn:hover:not(:disabled) {
+  border-color: rgba(var(--lunac-accent-rgb), 0.55);
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
+.lunac-file-picker__navbtn:disabled {
+  opacity: 0.36;
+  cursor: default;
+}
+
+.lunac-file-picker__address {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+  padding: 0 2px 0 0;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-background);
+}
+
+/* Alias so a `__pathbar` / `__pathinput` markup renders identically. */
+.lunac-file-picker__pathbar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+  padding: 0 2px 0 0;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-background);
+}
+
+.lunac-file-picker__pathbar:focus-within {
+  border-color: rgba(var(--lunac-accent-rgb), 0.6);
+}
+
+.lunac-file-picker__address:focus-within {
+  border-color: rgba(var(--lunac-accent-rgb), 0.6);
+}
+
+.lunac-file-picker__address input,
+.lunac-file-picker__pathinput {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0 9px;
+  border: 0;
+  background: transparent;
+  color: var(--lunac-text);
+  font-size: 11.5px;
+  font-family: inherit;
+  line-height: 28px;
+  outline: none;
+}
+
+/* Icon-only go button: flat, no highlighted plate. */
+.lunac-file-picker__gobtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 22px;
+  height: 24px;
+  min-height: 24px;
+  flex: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.lunac-file-picker__gobtn:hover {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
+.lunac-file-picker__searchbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  width: 240px;
+  padding: 0 9px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-background);
+}
+
+.lunac-file-picker__search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  width: 240px;
+  padding: 0 9px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-background);
+}
+
+.lunac-file-picker__search:focus-within {
+  border-color: rgba(var(--lunac-accent-rgb), 0.6);
+}
+
+.lunac-file-picker__searchbar:focus-within {
+  border-color: rgba(var(--lunac-accent-rgb), 0.6);
+}
+
+.lunac-file-picker__searchicon {
+  display: inline-flex;
+  flex: none;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-file-picker__searchbar input,
+.lunac-file-picker__searchinput {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--lunac-text);
+  font-size: 11.5px;
+  font-family: inherit;
+  line-height: 28px;
+  outline: none;
+}
+
+.lunac-file-picker__filterbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  padding: 0 12px 8px;
+}
+
+.lunac-file-picker__filterlabel {
+  flex: none;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+}
+
+.lunac-file-picker__dropdown {
+  position: relative;
+  flex: none;
+}
+
+.lunac-file-picker__dropdownbtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 24px;
+  padding: 0 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.lunac-file-picker__dropdownbtn:hover {
+  border-color: rgba(var(--lunac-accent-rgb), 0.5);
+  color: var(--lunac-text);
+}
+
+.lunac-file-picker__dropdownmenu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 12;
+  min-width: 100%;
+  width: max-content;
+  max-width: 340px;
+  padding: 4px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface-raised);
+  box-shadow: 0 16px 36px var(--lunac-scrim);
+}
+
+.lunac-file-picker__dropdownitem {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-file-picker__dropdownitem:hover,
+.lunac-file-picker__dropdownitem[data-active="true"] {
+  background: rgba(var(--lunac-accent-rgb), 0.16);
+  color: var(--lunac-text);
+}
+
+.lunac-file-picker__stats {
+  flex: none;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+}
+
+.lunac-file-picker__spacer {
+  flex: 1;
+  min-width: 0;
+}
+
+/* ------------------------------------------------------------------- body */
+
+.lunac-file-picker__body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  border-top: var(--lunac-border-width) solid var(--lunac-divider);
+}
+
+.lunac-file-picker__sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  width: 190px;
+  flex: none;
+  padding: 8px 6px;
+  overflow-y: auto;
+  border-right: var(--lunac-border-width) solid var(--lunac-divider);
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-file-picker__group {
+  padding: 8px 8px 4px;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  letter-spacing: 0.4px;
+}
+
+.lunac-file-picker__nav {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--lunac-radius-sm);
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-file-picker__nav span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-file-picker__nav:hover {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
+.lunac-file-picker__nav[data-active="true"] {
+  background: rgba(var(--lunac-accent-rgb), 0.18);
+  color: var(--lunac-text);
+}
+
+.lunac-file-picker__list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1;
+  min-width: 0;
+  padding: 6px;
+  overflow-y: auto;
+  background: var(--lunac-surface);
+  outline: none;
+}
+
+.lunac-file-picker__row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 5px 8px;
+  border: var(--lunac-border-width) solid transparent;
+  border-radius: var(--lunac-radius-sm);
+  color: var(--lunac-text-dim);
+  cursor: pointer;
+  user-select: none;
+}
+
+.lunac-file-picker__row:hover {
+  background: var(--lunac-surface-hover);
+}
+
+/* Windows Explorer highlight: one filled plate, no checkboxes. */
+.lunac-file-picker__row[data-active="true"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.5);
+  background: rgba(var(--lunac-accent-rgb), 0.2);
+  color: var(--lunac-text);
+}
+
+.lunac-file-picker__row[data-focused="true"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.7);
+}
+
+.lunac-file-picker__row--parent {
+  opacity: 0.72;
+}
+
+.lunac-file-picker__icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-file-picker__row[data-dir="true"] .lunac-file-picker__icon {
+  color: var(--lunac-accent);
+}
+
+.lunac-file-picker__rowtext {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1;
+  min-width: 0;
+}
+
+.lunac-file-picker__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.lunac-file-picker__sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+}
+
+.lunac-file-picker__note {
+  padding: 18px 14px;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.lunac-file-picker__note--error {
+  color: var(--lunac-danger);
+}
+
+/* Permission fallback state (Windows system ACL). */
+.lunac-file-picker__permission {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 8px;
+  padding: 16px 16px 14px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface-raised);
+}
+
+.lunac-file-picker__permission-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--lunac-text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.lunac-file-picker__permission-icon {
+  display: inline-flex;
+  color: var(--lunac-warning);
+}
+
+.lunac-file-picker__permission-hint {
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.lunac-file-picker__permission-path {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+}
+
+.lunac-file-picker__permission .lunac-file-picker__primary {
+  margin-top: 2px;
+}
+
+/* ---------------------------------------------------------------- preview */
+
+.lunac-file-picker__preview {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 260px;
+  flex: none;
+  padding: 14px;
+  overflow-y: auto;
+  border-left: var(--lunac-border-width) solid var(--lunac-divider);
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-file-picker__preview-empty {
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+  text-align: center;
+}
+
+.lunac-file-picker__preview-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.lunac-file-picker__preview-icon {
+  display: inline-flex;
+  color: var(--lunac-accent);
+}
+
+.lunac-file-picker__preview-name {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  color: var(--lunac-text);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: center;
+}
+
+.lunac-file-picker__preview-meta {
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+}
+
+.lunac-file-picker__preview-path {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  color: var(--lunac-text-dim);
+  font-size: 10.5px;
+  text-align: center;
+}
+
+.lunac-file-picker__thumb {
+  max-width: 100%;
+  max-height: 220px;
+  border-radius: var(--lunac-radius-sm);
+  object-fit: contain;
+}
+
+.lunac-file-picker__snippet {
+  width: 100%;
+  max-height: 220px;
+  margin: 0;
+  padding: 8px;
+  overflow: auto;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-terminal);
+  color: var(--lunac-text-dim);
+  font-size: 10.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ------------------------------------------------------------------ footer */
+
+.lunac-file-picker__foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  padding: 10px 12px;
+  border-top: var(--lunac-border-width) solid var(--lunac-divider);
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-file-picker__selection {
+  flex: none;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+}
+
+.lunac-file-picker__attach {
+  height: 28px;
+  padding: 0 12px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.lunac-file-picker__attach:hover {
+  border-color: rgba(var(--lunac-accent-rgb), 0.55);
+  color: var(--lunac-text);
+}
+
+.lunac-file-picker__primary {
+  height: 28px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-accent);
+  color: var(--lunac-background);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.lunac-file-picker__primary:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* ------------------------------------------------------------ context menu */
+
+.lunac-file-picker__menu {
+  position: fixed;
+  z-index: 95;
+  min-width: 196px;
+  padding: 4px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface-raised);
+  box-shadow: 0 18px 42px var(--lunac-scrim);
+}
+
+.lunac-file-picker__menuitem {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 9px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-file-picker__menuitem:hover:not(:disabled) {
+  background: rgba(var(--lunac-accent-rgb), 0.18);
+  color: var(--lunac-text);
+}
+
+.lunac-file-picker__menuitem:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.lunac-file-picker__menuicon {
+  display: inline-flex;
+  flex: none;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-file-picker__menusep {
+  height: var(--lunac-border-width);
+  margin: 4px 2px;
+  background: var(--lunac-divider);
+}
+
+.lunac-file-picker__menuitem--danger:hover:not(:disabled) {
+  color: var(--lunac-danger);
+}

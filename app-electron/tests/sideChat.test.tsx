@@ -139,7 +139,7 @@ describe("SideChatDrawer", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("auto-sends a pending /btw question exactly once", () => {
+  it("prefills a pending quote into the input exactly once instead of auto-sending", () => {
     const onSend = vi.fn(() => true);
     const onConsumed = vi.fn();
     const controller = new SideChatController();
@@ -151,8 +151,11 @@ describe("SideChatDrawer", () => {
         onPendingConsumed={onConsumed}
       />,
     );
-    expect(onSend).toHaveBeenCalledWith("summarize this");
+    const input = screen.getByRole("textbox", { name: "侧对话输入" }) as HTMLTextAreaElement;
+    expect(input.value).toBe("summarize this");
     expect(onConsumed).toHaveBeenCalledTimes(1);
+    // A selection excerpt waits for the user; nothing is sent on mount.
+    expect(onSend).not.toHaveBeenCalled();
 
     rerender(
       <SideChatDrawer
@@ -162,6 +165,10 @@ describe("SideChatDrawer", () => {
         onPendingConsumed={onConsumed}
       />,
     );
-    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onConsumed).toHaveBeenCalledTimes(1);
+    expect(input.value).toBe("summarize this");
+
+    fireEvent.click(screen.getByRole("button", { name: "发送侧对话" }));
+    expect(onSend).toHaveBeenCalledWith("summarize this");
   });
 });

@@ -613,6 +613,31 @@
   color: #e2e8ef;
 }
 
+/* Bug 5: four icon-only actions sit directly right of the track filter. */
+.lunac-music__liner-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid rgba(132, 150, 171, 0.32);
+  border-radius: 999px;
+  background: rgba(132, 150, 171, 0.08);
+  color: #b9c3cf;
+  cursor: pointer;
+  transition: background 160ms ease, color 160ms ease;
+}
+
+.lunac-music__liner-icon:hover {
+  background: rgba(132, 150, 171, 0.18);
+  color: #e2e8ef;
+}
+
+.lunac-music__folder-input {
+  display: none;
+}
+
 .lunac-music__liner-meta {
   display: flex;
   justify-content: space-between;

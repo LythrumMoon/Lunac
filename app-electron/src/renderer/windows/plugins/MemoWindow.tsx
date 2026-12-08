@@ -21,6 +21,8 @@ export interface MemoWindowProps {
   onClear?: () => void;
   onCopy?: (text: string) => void;
   onClose?: () => void;
+  /** Bug 10: inside the toolbox the shared WindowHeader owns the title bar. */
+  showHead?: boolean;
 }
 
 export function MemoWindow({
@@ -31,6 +33,7 @@ export function MemoWindow({
   onClear,
   onCopy,
   onClose,
+  showHead = true,
 }: MemoWindowProps) {
   const [entries, setEntries] = useState<MemoEntry[]>(initialEntries);
   const [draft, setDraft] = useState(initialDraft);
@@ -77,22 +80,24 @@ export function MemoWindow({
 
   return (
     <section className="lunac-memo" aria-label="备忘录">
-      <header className="lunac-memo__head">
-        <span className="lunac-settings-window__title">{history ? "历史记录" : "备忘录"}</span>
-        <span className="lunac-settings-pane__spacer" />
-        <button
-          type="button"
-          className="lunac-settings-button"
-          onClick={() => setHistory((value) => !value)}
-        >
-          {history ? "返回编辑" : "历史记录"}
-        </button>
-        {onClose ? (
-          <button type="button" className="lunac-settings-window__close" aria-label="关闭备忘录" onClick={onClose}>
-            ×
+      {showHead ? (
+        <header className="lunac-memo__head">
+          <span className="lunac-settings-window__title">{history ? "历史记录" : "备忘录"}</span>
+          <span className="lunac-settings-pane__spacer" />
+          <button
+            type="button"
+            className="lunac-settings-button"
+            onClick={() => setHistory((value) => !value)}
+          >
+            {history ? "返回编辑" : "历史记录"}
           </button>
-        ) : null}
-      </header>
+          {onClose ? (
+            <button type="button" className="lunac-settings-window__close" aria-label="关闭备忘录" onClick={onClose}>
+              ×
+            </button>
+          ) : null}
+        </header>
+      ) : null}
 
       {history ? (
         <div className="lunac-memo__history">

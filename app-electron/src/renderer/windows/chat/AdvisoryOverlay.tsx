@@ -38,13 +38,16 @@ function SeverityGlyph({ severity }: { severity: AdvisorySeverity }) {
   );
 }
 
-export function AdvisoryToast({ store, maxWidth = 420 }: AdvisoryToastProps) {
+export function AdvisoryToast({ store, maxWidth = 680 }: AdvisoryToastProps) {
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const item = snapshot.activeToast;
   if (!item) {
     return null;
   }
   const color = advisoryColorToken(item.severity);
+  // Every close path (×, 我已知晓, 不再提醒) removes the advisory itself so the
+  // header pill badge decrements in the same tick.
+  const acknowledge = () => store.dismiss(item.id);
   return (
     <div
       className="lunac-advisory-toast"
@@ -61,6 +64,15 @@ export function AdvisoryToast({ store, maxWidth = 420 }: AdvisoryToastProps) {
             <SeverityGlyph severity={item.severity} />
           </span>
           <span className="lunac-advisory-toast__title">{item.title}</span>
+          <button
+            type="button"
+            className="lunac-advisory-toast__close"
+            aria-label="关闭"
+            title="关闭"
+            onClick={acknowledge}
+          >
+            ×
+          </button>
         </div>
         {item.detail ? <div className="lunac-advisory-toast__detail">{item.detail}</div> : null}
         <div className="lunac-advisory-toast__actions">
@@ -74,9 +86,9 @@ export function AdvisoryToast({ store, maxWidth = 420 }: AdvisoryToastProps) {
           <button
             type="button"
             className="lunac-advisory-toast__action"
-            onClick={() => store.dismissToast()}
+            onClick={acknowledge}
           >
-            关闭
+            我已知晓
           </button>
         </div>
       </div>
@@ -89,8 +101,91 @@ export interface AdvisoryQuestionnaireOverlayProps {
   initialSeverity?: AdvisorySeverity;
   initialItemId?: string;
   onClose?: () => void;
+  /** Hands the current advisory (title, detail, suggestion) to the main composer. */
+  onAskAi?: (item: AdvisoryItem) => void;
   maxWidth?: number;
   maxHeight?: number;
+}
+
+type AdvisoryActionKind = "accept" | "ask" | "ack" | "mute";
+
+function ActionGlyph({ kind }: { kind: AdvisoryActionKind }) {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {kind === "accept" ? (
+        <>
+          <circle cx="12" cy="12" r="9" />
+          <path d="M8 12.5l2.6 2.6L16 9.5" />
+        </>
+      ) : null}
+      {kind === "ask" ? (
+        <>
+          <path d="M4 5h16v11H9l-5 4z" />
+          <path d="M8.5 9h7M8.5 12.5h4" />
+        </>
+      ) : null}
+      {kind === "ack" ? (
+        <>
+          <path d="M5 12.5l4.5 4.5L19 7" />
+        </>
+      ) : null}
+      {kind === "mute" ? (
+        <>
+          <path d="M4 9.5h3.5L12 5v14l-4.5-4.5H4z" />
+          <path d="M16.5 9.5l4 5M20.5 9.5l-4 5" />
+        </>
+      ) : null}
+    </svg>
+  );
+}
+
+function AdvisoryAction({
+  kind,
+  label,
+  tone,
+  onClick,
+}: {
+  kind: AdvisoryActionKind;
+  label: string;
+  tone?: "primary" | "danger";
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      className="lunac-advisory-questionnaire__action"
+      data-tone={tone ?? "default"}
+      aria-label={label}
+      title={label}
+      onClick={onClick}
+    >
+      <ActionGlyph kind={kind} />
+      <span>{label}</span>
+    </button>
+  );
+}
+
+/** One plain-text block for the composer, capped so a huge stack stays readable. */
+export function advisoryQuestionText(item: AdvisoryItem): string {
+  const lines = [`${advisoryLabel(item.severity)}：${item.title}`];
+  if (item.detail?.trim()) {
+    lines.push(item.detail.trim());
+  }
+  if (item.suggestion?.trim()) {
+    lines.push(`建议：${item.suggestion.trim()}`);
+  }
+  const body = lines.join("\n");
+  return body.length > 2000 ? `${body.slice(0, 2000)}…` : body;
 }
 
 export function AdvisoryQuestionnaireOverlay({
@@ -98,6 +193,7 @@ export function AdvisoryQuestionnaireOverlay({
   initialSeverity,
   initialItemId,
   onClose,
+  onAskAi,
   maxWidth = 1400,
   maxHeight = 320,
 }: AdvisoryQuestionnaireOverlayProps) {
@@ -141,10 +237,21 @@ export function AdvisoryQuestionnaireOverlay({
     }
   };
 
+  // Every item dismisses locally; only actionable proposals and problems
+  // escalate to the composer (`提问 AI`). A pure `info` note stays quiet.
+  const actionable = item.severity !== "info" || Boolean(item.onAction || item.actionLabel);
+  const offersAccept =
+    item.severity === "info" && Boolean(item.onAction);
+  const offersAsk = actionable && Boolean(onAskAi);
+
   return (
     <section
       className="lunac-advisory-questionnaire"
       data-testid="advisory-questionnaire"
+      data-severity={item.severity}
+      role="dialog"
+      aria-modal="true"
+      aria-label="AI 提醒"
       style={{ maxWidth, maxHeight }}
     >
       <header className="lunac-advisory-questionnaire__head">
@@ -189,7 +296,12 @@ export function AdvisoryQuestionnaireOverlay({
           type="button"
           className="lunac-advisory-questionnaire__pager"
           aria-label="关闭"
-          onClick={() => onClose?.()}
+          onClick={() => {
+            // 关闭 keeps the advisory pending but silences today's popup, so the
+            // same banner never re-opens by itself.
+            store.dismissToast();
+            onClose?.();
+          }}
         >
           ×
         </button>
@@ -208,32 +320,30 @@ export function AdvisoryQuestionnaireOverlay({
         </details>
       ) : null}
       <footer className="lunac-advisory-questionnaire__actions">
-        {item.actionLabel && item.onAction ? (
-          <button
-            type="button"
-            className="lunac-advisory-questionnaire__action"
+        {offersAccept ? (
+          <AdvisoryAction
+            kind="accept"
+            label={item.actionLabel ?? "采纳建议"}
+            tone="primary"
             onClick={() => {
               item.onAction?.();
               dismissCurrent(false);
             }}
-          >
-            {item.actionLabel}
-          </button>
+          />
         ) : null}
-        <button
-          type="button"
-          className="lunac-advisory-questionnaire__action"
-          onClick={() => dismissCurrent(true)}
-        >
-          不再提醒
-        </button>
-        <button
-          type="button"
-          className="lunac-advisory-questionnaire__action"
-          onClick={() => dismissCurrent(false)}
-        >
-          忽略当前
-        </button>
+        {offersAsk && onAskAi ? (
+          <AdvisoryAction
+            kind="ask"
+            label="提问 AI"
+            tone={item.severity === "critical" ? "danger" : "primary"}
+            onClick={() => {
+              onAskAi(item);
+              dismissCurrent(false);
+            }}
+          />
+        ) : null}
+        <AdvisoryAction kind="ack" label="我已知悉" onClick={() => dismissCurrent(false)} />
+        <AdvisoryAction kind="mute" label="不再提醒" onClick={() => dismissCurrent(true)} />
       </footer>
     </section>
   );
