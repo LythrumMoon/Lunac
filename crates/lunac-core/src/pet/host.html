@@ -48,6 +48,10 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:transparent;overf
 #chatbar button:hover{background:rgba(255,255,255,.16);}
 #chatbar button.on{background:rgba(255,120,120,.28);color:#ffd6d6;}
 #chatbar button[disabled]{opacity:.4;cursor:default;}
+/* 麦克风 / 停止是线性 SVG（禁止 emoji 当图标）；录制时只换图标不换文字。 */
+#chatMic .ic-stop{display:none;}
+#chatMic.on .ic-mic{display:none;}
+#chatMic.on .ic-stop{display:block;}
 /* 右下角缩放把手（CMD-035 Item 1）：只在鼠标进窗时可见。 */
 #resize{position:fixed;right:2px;bottom:2px;width:14px;height:14px;display:none;cursor:nwse-resize;
   opacity:0;transition:opacity .15s;z-index:5;}
@@ -356,9 +360,14 @@ button.cons-btn:disabled{opacity:.45;cursor:default;}
 <div id="bubble"><span id="bubbleText"></span></div>
 <div id="chatbar">
   <input id="chatIn" placeholder="跟桌宠说点什么…" spellcheck="false" autocomplete="off" maxlength="2000">
-  <button id="chatMic" title="语音输入（按住说话）">🎤</button>
-  <button id="chatStop" title="停止本轮回复" disabled>■</button>
-  <button id="chatClose" title="收起对话栏">×</button>
+  <button id="chatMic" title="语音输入（按住说话）" aria-label="语音输入">
+    <svg class="ic-mic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/></svg>
+    <svg class="ic-stop" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
+  </button>
+  <button id="chatStop" title="停止本轮回复" aria-label="停止本轮回复" disabled>
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
+  </button>
+  <button id="chatClose" title="收起对话栏" aria-label="收起对话栏">×</button>
 </div>
 <div id="resize" title="拖动改窗口大小"></div>
 <div class="resize-edge n" data-edge="n"></div>
@@ -1413,6 +1422,8 @@ function closeChatBar() {
   setChatBusy(false);
   setMicState(false);
   bubbleLayout();
+  // Electron 宿主据此恢复「鼠标穿透」；其它宿主忽略这条即可。
+  post({ type: 'chat-close' });
 }
 /// 一轮回复进行中：停止键可用、输入框锁住（避免叠着问）。
 function setChatBusy(busy) {
@@ -1426,8 +1437,8 @@ function setMicState(on) {
   if (!mic) return;
   chatRecording = !!on;
   mic.classList.toggle('on', !!on);
-  mic.textContent = on ? '■' : '🎤';
   mic.title = on ? '停止语音输入' : '语音输入（按住说话）';
+  mic.setAttribute('aria-label', on ? '停止语音输入' : '语音输入');
 }
 function sendChatLine() {
   var input = $('chatIn');
@@ -1466,6 +1477,139 @@ function sendChatLine() {
     post({ type: 'voice-input-start' });
   });
 })();
+
+// ── Electron 宿主：对话栏 → daemon agent 槽（B-PET-3）──────────────────
+// 页面本身就由 daemon 提供，所以 HTTP / WebSocket 都在同源；Electron 主进程只
+// 负责把 `pet-chat` 转成这里的 `__lunacPetAgentChat(text)`，回复用 `say-delta`
+// / `say-done` 回到同一条气泡，不再依赖已移除的 Dart 通道。
+var petChatSocket = null;
+var petChatSeq = 0;
+var petChatStreamed = false;
+
+function petChatToken() {
+  var qs = window.__LUNAC_TOKEN_QS__ || '';
+  var hit = /[?&]token=([^&]*)/.exec(qs);
+  return hit ? decodeURIComponent(hit[1]) : '';
+}
+function petChatUrl(path) {
+  var token = petChatToken();
+  if (!token) return path;
+  return path + (path.indexOf('?') < 0 ? '?' : '&') + 'token=' + encodeURIComponent(token);
+}
+function petChatDrop() {
+  var ws = petChatSocket;
+  petChatSocket = null;
+  if (!ws) return;
+  try { ws.onclose = null; ws.onerror = null; ws.onmessage = null; ws.close(); } catch (e) {}
+}
+function petChatSay(text) {
+  var value = String(text == null ? '' : text);
+  if (value) bubbleOn({ type: 'say-delta', text: value });
+}
+function petChatDone() {
+  setChatBusy(false);
+  bubbleOn({ type: 'say-done' });
+  petChatDrop();
+}
+function petChatFail(text) {
+  setChatBusy(false);
+  bubbleOn({ type: 'say-error', text: text || '对话服务暂时不可用' });
+  petChatDrop();
+}
+function petChatFrame(frame) {
+  if (!frame || typeof frame !== 'object') return;
+  var type = String(frame.type || '');
+  if (type === 'stream_event') {
+    var inner = frame.event || {};
+    if (inner.type === 'content_block_delta') {
+      var delta = inner.delta || {};
+      if (delta.type === 'text_delta' && delta.text) {
+        petChatStreamed = true;
+        petChatSay(delta.text);
+      }
+    }
+    return;
+  }
+  if (type === 'assistant') {
+    // 绝大多数回合已经按 delta 吐过；没有 delta 的供应商在这里补一次整段。
+    if (petChatStreamed) return;
+    var blocks = (frame.message && frame.message.content) || [];
+    var whole = '';
+    for (var i = 0; i < blocks.length; i++) {
+      if (blocks[i] && blocks[i].type === 'text') whole += String(blocks[i].text || '');
+    }
+    if (whole) { petChatStreamed = true; petChatSay(whole); }
+    return;
+  }
+  if (type === 'result') {
+    if (!petChatStreamed && frame.result) petChatSay(frame.result);
+    petChatDone();
+    return;
+  }
+  if (type === 'error') petChatFail('本轮回复出错了，请稍后再试');
+}
+function petChatStart(text) {
+  var prompt = String(text == null ? '' : text).trim();
+  if (!prompt) return;
+  petChatSeq += 1;
+  var seq = petChatSeq;
+  petChatDrop();
+  petChatStreamed = false;
+  setChatBusy(true);
+  bubbleShow('思考中…', 'thinking');
+  var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  var ws;
+  try {
+    ws = new WebSocket(proto + '//' + location.host + petChatUrl('/ws/agent/pet'));
+  } catch (e) {
+    petChatFail('没能连上对话服务，请稍后再试');
+    return;
+  }
+  petChatSocket = ws;
+  var sent = false;
+  function sendPrompt() {
+    if (sent) return;
+    sent = true;
+    fetch(petChatUrl('/api/agent/pet/resume'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: prompt })
+    }).then(function (res) {
+      if (!res.ok) throw new Error('agent');
+    }).catch(function () {
+      if (seq === petChatSeq) petChatFail('没能连上对话服务，请稍后再试');
+    });
+  }
+  ws.onopen = sendPrompt;
+  ws.onerror = function () { if (seq === petChatSeq) petChatFail('没能连上对话服务，请稍后再试'); };
+  ws.onclose = function () {
+    if (seq === petChatSeq && petChatSocket === ws) {
+      petChatSocket = null;
+      setChatBusy(false);
+    }
+  };
+  ws.onmessage = function (ev) {
+    if (seq !== petChatSeq) return;
+    var frame = ev.data;
+    if (typeof frame === 'string') {
+      try { frame = JSON.parse(frame); } catch (e) { return; }
+    }
+    petChatFrame(frame);
+  };
+}
+function petChatStop() {
+  petChatSeq += 1;
+  petChatDrop();
+  setChatBusy(false);
+  bubbleOn({ type: 'say-done' });
+  fetch(petChatUrl('/api/agent/pet/stop'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}'
+  }).catch(function () {});
+}
+window.__lunacPetAgentChat = petChatStart;
+window.__lunacPetAgentStop = petChatStop;
 
 // ── 宿主 → 页面 ──
 // CMD-055 Item 4：**显示窗专有的消息只在显示窗执行**。控制台加载的是同一份

@@ -540,6 +540,18 @@ function updatePetWindow(rawPatch?: unknown): boolean {
 }
 
 /**
+ * B-PET-3: opens the Live2D window if needed and focuses its `#chatbar`. The
+ * controller also disables click-through until the page reports `chat-close`.
+ */
+function openPetChat(): boolean {
+  const controller = getPetController();
+  if (!controller.isOpen) {
+    openPetWindow();
+  }
+  return controller.openChat();
+}
+
+/**
  * B-PET-2: forwards a Pet Console action (`play-motion` / `play-chain`) to the
  * live display window. A closed window simply returns `false` — the console
  * still keeps its own progress state.
@@ -857,6 +869,12 @@ async function bootstrap(): Promise<void> {
   ipcMain.handle("lunac:pet-dispatch", (_event, message?: unknown): boolean =>
     dispatchPetMessage(message),
   );
+  ipcMain.handle("lunac:pet-chat-open", (): boolean => openPetChat());
+  // `host.html` posts chatbar events through the preload bridge; only the live
+  // display window has that preload, so the sender is not re-checked here.
+  ipcMain.on("lunac:pet-host-event", (_event, message?: unknown): void => {
+    petController?.handleHostEvent(message);
+  });
   ipcMain.handle("lunac:register-hotkey", (_event, combo: string): boolean => {
     const trimmed = String(combo || "").trim();
     if (!trimmed) {

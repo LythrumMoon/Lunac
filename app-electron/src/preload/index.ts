@@ -70,6 +70,16 @@ if (typeof window !== "undefined") {
   });
 }
 
+// B-PET-3: the display window is the only consumer of the legacy host-event
+// shim. `host.html` posts chatbar events through
+// `window.__lunacPetHostEvent`; this bridge carries them to the main process
+// (open / close, `pet-chat`, `pet-chat-stop`) without exposing Node.
+if (windowKind === "pet") {
+  contextBridge.exposeInMainWorld("__lunacPetHostEvent", (message: unknown): void => {
+    ipcRenderer.send("lunac:pet-host-event", message);
+  });
+}
+
 contextBridge.exposeInMainWorld("lunac", {
   getDaemon: (): Promise<DaemonHandshake | null> => ipcRenderer.invoke("lunac:daemon"),
   getDataDir: (): Promise<string> => ipcRenderer.invoke("lunac:data-dir"),

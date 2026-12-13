@@ -64,6 +64,21 @@ describe("PetConsole", () => {
     expect(container.querySelector("option")).toBeNull();
   });
 
+  it("opens the in-pet chatbar from the summary bar with a dispatch fallback", () => {
+    const openPetChat = vi.fn().mockResolvedValue(true);
+    (window as unknown as { lunac?: unknown }).lunac = { openPetChat };
+    render(<PetConsole config={{ model: "a.model3.json" }} />);
+    fireEvent.click(screen.getByLabelText("对话"));
+    expect(openPetChat).toHaveBeenCalledTimes(1);
+
+    cleanup();
+    const dispatchPetMessage = vi.fn().mockResolvedValue(true);
+    (window as unknown as { lunac?: unknown }).lunac = { dispatchPetMessage };
+    render(<PetConsole config={{ model: "a.model3.json" }} />);
+    fireEvent.click(screen.getByLabelText("对话"));
+    expect(dispatchPetMessage).toHaveBeenCalledWith({ type: "chat-open" });
+  });
+
   it("renders the top-right 置顶 / 最小化 / 关闭 window controls", () => {
     const onTogglePin = vi.fn();
     const onMinimize = vi.fn();

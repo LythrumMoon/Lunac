@@ -284,3 +284,56 @@ describe("PetWindowController loadURL mode", () => {
     expect(controller.pushConfig()).toBe(false);
   });
 });
+
+describe("PetWindowController chatbar bridge", () => {
+  const petUrl = "http://127.0.0.1:41234/api/pet/host.html?token=abc123";
+
+  it("opens the chatbar, accepts mouse input and restores click-through", () => {
+    const windows: FakeWindow[] = [];
+    const controller = new PetWindowController({
+      createWindow: (options) => {
+        const window = new FakeWindow(options);
+        windows.push(window);
+        return window;
+      },
+      hostPath: "D:/app/pet/host.html",
+      preload: "preload.js",
+      workArea,
+      initialConfig: { winW: 320, winH: 510, clickThrough: true },
+    });
+    const window = controller.open(petUrl) as unknown as FakeWindow;
+    expect(window.ignoreCalls.at(-1)).toEqual({ ignore: true, forward: true });
+
+    expect(controller.openChat()).toBe(true);
+    expect(window.ignoreCalls.at(-1)).toEqual({ ignore: false, forward: true });
+    expect(window.scripts.at(-1)).toContain("chat-open");
+
+    controller.handleHostEvent({ type: "chat-close" });
+    expect(window.ignoreCalls.at(-1)).toEqual({ ignore: true, forward: true });
+  });
+
+  it("forwards pet chat text and stop to the page bridge", () => {
+    const windows: FakeWindow[] = [];
+    const controller = new PetWindowController({
+      createWindow: (options) => {
+        const window = new FakeWindow(options);
+        windows.push(window);
+        return window;
+      },
+      hostPath: "D:/app/pet/host.html",
+      preload: "preload.js",
+      workArea,
+    });
+    const window = controller.open(petUrl) as unknown as FakeWindow;
+    controller.handleHostEvent({ type: "pet-chat", text: "陪我说说话" });
+    expect(window.scripts.at(-1)).toContain("__lunacPetAgentChat");
+    expect(window.scripts.at(-1)).toContain("陪我说说话");
+    expect(windows).toHaveLength(1);
+
+    controller.handleHostEvent({ type: "pet-chat-stop" });
+    expect(window.scripts.at(-1)).toContain("__lunacPetAgentStop");
+    controller.close();
+    expect(controller.openChat()).toBe(false);
+    expect(controller.agentChat("x")).toBe(false);
+  });
+});

@@ -358,6 +358,14 @@ const CursorIcon = ({ off = false }: { off?: boolean }) => (
   </Glyph>
 );
 
+/** B-PET-3: opens the in-pet chatbar (dialogue bubble, not an emoji). */
+const ChatIcon = () => (
+  <Glyph>
+    <path d="M4 5h16v11H9l-5 4z" />
+    <path d="M8 9h8M8 12.5h5" />
+  </Glyph>
+);
+
 const CaretIcon = () => (
   <Glyph>
     <path d="M6 9l6 6 6-6" />
@@ -588,6 +596,26 @@ function TopTransformPanel({
             icon={<CursorIcon off={config.clickThrough !== true} />}
             onClick={() => onChange({ clickThrough: config.clickThrough !== true })}
           />
+          <button
+            type="button"
+            className="lunac-pet-pill"
+            aria-label="对话"
+            onClick={() => {
+              const bridge = petBridge();
+              const opened = bridge?.openPetChat?.();
+              if (opened) {
+                opened.catch(() => undefined);
+                return;
+              }
+              const dispatched = bridge?.dispatchPetMessage?.({ type: "chat-open" });
+              if (dispatched) {
+                dispatched.catch(() => undefined);
+              }
+            }}
+          >
+            <ChatIcon />
+            <span>对话</span>
+          </button>
         </div>
       </div>
       <div className="lunac-pet-grid">

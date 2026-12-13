@@ -178,6 +178,8 @@ export class PetWindowController {
   private window: PetWindowLike | null = null;
   private config: PetWindowConfig;
   private pendingLoadUrl: string | null = null;
+  /** B-PET-3: chatbar mode flips click-through off until the bar closes. */
+  private chatOpen = false;
 
   constructor(options: PetWindowControllerOptions) {
     this.createWindow = options.createWindow;
@@ -300,12 +302,7 @@ export class PetWindowController {
       `var v=Number(c.params[k]);if(isFinite(v)){` +
       `window.__lunacPetDispatchMessage({type:"pin-param",param:k,value:v});}}}}` +
       `return true;}catch(e){return false;}})()`;
-    try {
-      void window.executeJavaScript(code);
-      return true;
-    } catch {
-      return false;
-    }
+    return this.runScript(window, code);
   }
 
   /**
@@ -335,8 +332,108 @@ export class PetWindowController {
       `send({type:m.type==="play-motion"?"motions-play":"chains-play",index:idx});` +
       `return true;}` +
       `send({type:m.type});return true;}catch(e){return false;}})()`;
+    return this.runScript(window, code);
+  }
+
+  /**
+   * B-PET-3: opens / focuses the in-pet chatbar. A click-through window cannot
+   * take the caret, so mouse input is accepted while the bar is open and the
+   * configured click-through returns once the page reports `chat-close`.
+   */
+  openChat(): boolean {
+    const window = this.window;
+    if (!window || window.isDestroyed()) {
+      return false;
+    }
+    this.chatOpen = true;
+    window.setIgnoreMouseEvents(false, { forward: true });
     try {
-      void window.executeJavaScript(code);
+      window.focus?.();
+    } catch {
+      // A minimal window object without `focus` still gets the message.
+    }
+    const sent = this.dispatch({ type: "chat-open" }, window);
+    // First open: the daemon-served document may still be loading, so repeat
+    // once after it finishes (an already-loaded page never fires this again).
+    window.once?.("did-finish-load", () => {
+      if (this.chatOpen) {
+        this.dispatch({ type: "chat-open" }, this.window ?? window);
+      }
+    });
+    return sent;
+  }
+
+  /** Leaves chatbar mode and restores the configured click-through behaviour. */
+  closeChat(): void {
+    this.chatOpen = false;
+    const window = this.window;
+    if (window && !window.isDestroyed()) {
+      this.applyInteraction(window);
+    }
+  }
+
+  /**
+   * Handles `window.__lunacPetHostEvent` messages from the pet page:
+   * `pet-chat` → the page's daemon chat bridge, `pet-chat-stop` → stop the
+   * current turn, `chat-close` → restore click-through.
+   */
+  handleHostEvent(raw: unknown): void {
+    if (!raw || typeof raw !== "object") {
+      return;
+    }
+    const message = raw as Record<string, unknown>;
+    const type = typeof message.type === "string" ? message.type : "";
+    if (type === "chat-close") {
+      this.closeChat();
+      return;
+    }
+    if (type === "pet-chat") {
+      const text = typeof message.text === "string" ? message.text.trim() : "";
+      if (text) {
+        this.agentChat(text);
+      }
+      return;
+    }
+    if (type === "pet-chat-stop") {
+      this.stopAgentChat();
+    }
+  }
+
+  /** Runs the pet page's token-guarded daemon chat bridge with one prompt. */
+  agentChat(text: string, window: PetWindowLike | null = this.window): boolean {
+    const trimmed = text.trim();
+    if (!trimmed || !window || window.isDestroyed()) {
+      return false;
+    }
+    const payload = JSON.stringify(trimmed).replace(/</g, "\\u003c");
+    return this.runScript(
+      window,
+      `(function(){try{if(typeof window.__lunacPetAgentChat!=="function"){return false;}` +
+        `window.__lunacPetAgentChat(${payload});return true;}catch(e){return false;}})()`,
+    );
+  }
+
+  /** Stops the pet page's in-flight chat turn. */
+  stopAgentChat(window: PetWindowLike | null = this.window): boolean {
+    if (!window || window.isDestroyed()) {
+      return false;
+    }
+    return this.runScript(
+      window,
+      `(function(){try{if(typeof window.__lunacPetAgentStop==="function"){` +
+        `window.__lunacPetAgentStop();return true;}return false;}catch(e){return false;}})()`,
+    );
+  }
+
+  private runScript(window: PetWindowLike, code: string): boolean {
+    if (typeof window.executeJavaScript !== "function") {
+      return false;
+    }
+    try {
+      const result = window.executeJavaScript(code);
+      // `executeJavaScript` rejects while the document is still loading; that
+      // is expected (the caller repeats after `did-finish-load`).
+      void Promise.resolve(result).catch(() => undefined);
       return true;
     } catch {
       return false;
