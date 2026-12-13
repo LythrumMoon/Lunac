@@ -14,7 +14,19 @@ import {
   type UniversalSearchItem,
 } from "../components/UniversalSearch";
 import { AdvisoryStore } from "../stores/advisoryStore";
-import type { ChatSessionMeta } from "../stores/chatStore";
+import {
+  appendTimelineFileChange,
+  appendTimelineThinking,
+  demoteFinalAnswerToStepNote,
+  fileChangesFromTool,
+  sortTimelineSteps,
+  upsertTimelineAction,
+} from "../stores/chatStore";
+import type {
+  AgentFileChange,
+  ChatSessionMeta,
+  TimelineStep,
+} from "../stores/chatStore";
 import {
   advisoryFromAgentEvent,
   type AdvisoryInput,
@@ -26,10 +38,13 @@ import {
   agentEventPatch,
   appendStreamedText,
   approvalRequestFromControl,
+  eventHasToolUse,
   LEGACY_ATTACHMENT_HEADER,
   legacyTextDelta,
   mergeChatActions,
   setChatTodoSink,
+  type CardTarget,
+  type ChatAction,
   type ChatSelection,
   type ChatTurn,
   type ChatTurnAttachment,
@@ -51,10 +66,238 @@ function localNoteTurn(note: string): ChatTurn {
   };
 }
 
+/** Frame types that always end the current turn. */
+const TERMINAL_AGENT_EVENT_TYPES = new Set([
+  "result",
+  "turn_end",
+  "turn_complete",
+  "done",
+  "error",
+  "agent_stopped",
+]);
+
+/** `subtype` values that always end the current turn. */
+const TERMINAL_AGENT_EVENT_SUBTYPES = new Set(["success", "error", "interrupted"]);
+
+/** True when the value carries a `stop_reason` of `end_turn`. */
+function hasEndTurnStopReason(record: Record<string, unknown> | null | undefined): boolean {
+  if (!record) {
+    return false;
+  }
+  const reason = record.stop_reason ?? record.stopReason;
+  return reason === "end_turn";
+}
+
 /**
- * Maps a persisted daemon history payload (`{ session: { turns: [...] } }` or
- * `{ turns: [...] }`) back into chat turns, keeping the modified files,
- * background commands and thinking steps of each stored step.
+ * `true` for every frame that ends the current turn, whatever shape the
+ * daemon chose to emit (`result`, `turn_end`, `error`, `assistant` with
+ * `stop_reason: end_turn`, `stream_event` wrapping `message_stop`, ...).
+ *
+ * The session's `运行中` flag is cleared on exactly these frames; without it a
+ * conversation stayed running forever whenever the daemon finished with one of
+ * the alternative signals.
+ */
+export function isTerminalAgentEvent(ev: Record<string, unknown>): boolean {
+  if (!ev || typeof ev !== "object") {
+    return false;
+  }
+  const type = typeof ev.type === "string" ? ev.type : "";
+  if (TERMINAL_AGENT_EVENT_TYPES.has(type)) {
+    return true;
+  }
+  if (typeof ev.subtype === "string" && TERMINAL_AGENT_EVENT_SUBTYPES.has(ev.subtype)) {
+    return true;
+  }
+  if (type === "assistant") {
+    const message =
+      ev.message && typeof ev.message === "object"
+        ? (ev.message as Record<string, unknown>)
+        : null;
+    return hasEndTurnStopReason(ev) || hasEndTurnStopReason(message);
+  }
+  if (type === "stream_event") {
+    const inner =
+      ev.event && typeof ev.event === "object"
+        ? (ev.event as Record<string, unknown>)
+        : null;
+    if (!inner || inner.type !== "message_stop") {
+      return false;
+    }
+    // `message_stop` closes the message; the turn is over only when the stop
+    // reason says the model is done (`tool_use` keeps the turn alive).
+    return hasEndTurnStopReason(inner) || hasEndTurnStopReason(ev);
+  }
+  return false;
+}
+
+/**
+ * `Write` / `Edit` / `ApplyPatch` invocations carried by one frame. Both the
+ * `assistant` message blocks and the `stream_event` tool stubs are read, so a
+ * write is recorded whichever shape the daemon emits first.
+ */
+export function fileChangesForTurn(ev: Record<string, unknown>): AgentFileChange[] {
+  const blocks: Record<string, unknown>[] = [];
+  const message =
+    ev.message && typeof ev.message === "object"
+      ? (ev.message as Record<string, unknown>)
+      : null;
+  if (message && Array.isArray(message.content)) {
+    for (const block of message.content) {
+      if (block && typeof block === "object") {
+        blocks.push(block as Record<string, unknown>);
+      }
+    }
+  }
+  const inner =
+    ev.event && typeof ev.event === "object" ? (ev.event as Record<string, unknown>) : null;
+  const startBlock =
+    inner && inner.content_block && typeof inner.content_block === "object"
+      ? (inner.content_block as Record<string, unknown>)
+      : null;
+  if (startBlock) {
+    blocks.push(startBlock);
+  }
+  if (ev.content_block && typeof ev.content_block === "object") {
+    blocks.push(ev.content_block as Record<string, unknown>);
+  }
+  const changes: AgentFileChange[] = [];
+  for (const block of blocks) {
+    if (block.type !== "tool_use") {
+      continue;
+    }
+    changes.push(...fileChangesFromTool(block.name, block.input));
+  }
+  return changes;
+}
+
+/** Merge new file rows into a turn's list, keeping one row per path. */
+export function mergeChangedFiles(
+  current: ChangedFile[] | undefined,
+  incoming: readonly AgentFileChange[],
+): ChangedFile[] {
+  const rows: ChangedFile[] = [...(current ?? [])];
+  for (const change of incoming) {
+    const key = change.path.replace(/\\/g, "/").toLowerCase();
+    const index = rows.findIndex(
+      (row) => row.path.replace(/\\/g, "/").toLowerCase() === key,
+    );
+    if (index < 0) {
+      rows.push({ ...change });
+      continue;
+    }
+    const existing = rows[index];
+    rows[index] = {
+      ...existing,
+      // A later edit of a freshly written file keeps the `A` badge.
+      status: existing.status === "A" ? "A" : change.status,
+      additions: Math.max(existing.additions, change.additions),
+      deletions: Math.max(existing.deletions, change.deletions),
+    };
+  }
+  return rows;
+}
+
+/** Prompt + completion tokens reported by a `result` / `usage` frame. */
+export function tokenTotalsFromAgentEvent(ev: Record<string, unknown>): {
+  totalTokens: number;
+  outputTokens: number;
+} {
+  const candidates: Array<Record<string, unknown> | null> = [];
+  for (const value of [ev.usage, ev.tokenUsage, (ev.message as Record<string, unknown> | undefined)?.usage]) {
+    candidates.push(value && typeof value === "object" ? (value as Record<string, unknown>) : null);
+  }
+  let totalTokens = 0;
+  let outputTokens = 0;
+  for (const usage of candidates) {
+    if (!usage) {
+      continue;
+    }
+    const output = Number(usage.output_tokens ?? usage.outputTokens ?? 0) || 0;
+    const input = Number(usage.input_tokens ?? usage.inputTokens ?? 0) || 0;
+    const total = Number(usage.total_tokens ?? usage.totalTokens ?? 0) || 0;
+    if (total > 0) {
+      totalTokens = Math.max(totalTokens, total);
+    } else if (output + input > 0) {
+      totalTokens = Math.max(totalTokens, output + input);
+    }
+    outputTokens = Math.max(outputTokens, output);
+  }
+  return { totalTokens, outputTokens };
+}
+
+/**
+ * Rebuild the atomic timeline persisted on a `chat.db` turn. Unreadable rows
+ * are dropped instead of aborting the whole restore; legacy turns written
+ * before Wave 5.2 simply have no `timelineSteps` and fall back to the old
+ * thinking / actions rendering.
+ */
+function timelineStepsFromHistory(value: unknown): TimelineStep[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  const steps: TimelineStep[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object") {
+      continue;
+    }
+    const record = entry as Record<string, unknown>;
+    const seq = Number(record.seq);
+    if (!Number.isFinite(seq)) {
+      continue;
+    }
+    if (record.kind === "thinking" && typeof record.text === "string" && record.text) {
+      steps.push({
+        kind: "thinking",
+        seq,
+        text: record.text,
+        durationMs:
+          typeof record.durationMs === "number" && Number.isFinite(record.durationMs)
+            ? record.durationMs
+            : undefined,
+        collapsedDefault: true,
+      });
+      continue;
+    }
+    if (record.kind === "step_note" && typeof record.text === "string" && record.text.trim()) {
+      steps.push({ kind: "step_note", seq, text: record.text });
+      continue;
+    }
+    if (record.kind === "action" && record.action && typeof record.action === "object") {
+      steps.push({ kind: "action", seq, action: record.action as ChatAction });
+      continue;
+    }
+    if (record.kind === "file_change" && record.file && typeof record.file === "object") {
+      const file = record.file as Record<string, unknown>;
+      const path = typeof file.path === "string" ? file.path : "";
+      if (!path) {
+        continue;
+      }
+      steps.push({
+        kind: "file_change",
+        seq,
+        file: {
+          path,
+          status: (["M", "A", "D"].includes(String(file.status))
+            ? String(file.status)
+            : "M") as ChangedFile["status"],
+          additions: Number(file.additions ?? 0) || 0,
+          deletions: Number(file.deletions ?? 0) || 0,
+        },
+      });
+    }
+  }
+  return steps.length > 0 ? sortTimelineSteps(steps) : undefined;
+}
+
+/**
+ * Maps a persisted daemon history payload back into chat turns.
+ *
+ * `GET /api/chat/history/:id` answers `{ ok, session }`, but `chat.db` rows come
+ * in several historical shapes: `turns` (written by this renderer),
+ * `messages[{role,content}]` (written by the daemon when a prompt is sent) and
+ * the `steps` process snapshot. A restored session therefore has to merge all
+ * three, otherwise a conversation that only ever reached `chat.db` through the
+ * daemon looks empty.
  */
 export function turnsFromHistoryResponse(response: unknown): ChatTurn[] {
   if (!response || typeof response !== "object") {
@@ -65,9 +308,13 @@ export function turnsFromHistoryResponse(response: unknown): ChatTurn[] {
     root.session && typeof root.session === "object"
       ? (root.session as Record<string, unknown>)
       : root;
-  const rawTurns = session.turns;
-  if (!Array.isArray(rawTurns)) {
-    return [];
+  // `turns` and `messages` are different shapes: a `messages[{role, content}]`
+  // entry has neither `.user` nor `.answer`, so it can never become a turn
+  // here. Only `turns` is mapped below; `messages` goes through
+  // `turnsFromStoredMessages`.
+  const rawTurns = Array.isArray(session.turns) ? session.turns : [];
+  if (rawTurns.length === 0) {
+    return turnsFromStoredMessages(session);
   }
   const turns: ChatTurn[] = [];
   for (const entry of rawTurns) {
@@ -93,18 +340,237 @@ export function turnsFromHistoryResponse(response: unknown): ChatTurn[] {
           }))
           .filter((file) => file.path.length > 0)
       : [];
+    // Attachments, tool calls and background commands are persisted with the
+    // turn; dropping them here is what made a restored session look empty.
+    const restoredAttachments: ChatTurnAttachment[] = Array.isArray(item.attachments)
+      ? item.attachments
+          .map((attachment, index): ChatTurnAttachment | null => {
+            if (typeof attachment === "string") {
+              return { id: `att-restored-${index}`, path: attachment, name: attachment };
+            }
+            if (!attachment || typeof attachment !== "object") {
+              return null;
+            }
+            const record = attachment as Record<string, unknown>;
+            const path = typeof record.path === "string" ? record.path : "";
+            const name = typeof record.name === "string" ? record.name : path;
+            if (!path && !name) {
+              return null;
+            }
+            return {
+              id: typeof record.id === "string" ? record.id : `att-restored-${index}`,
+              path: path || name,
+              name: name || path,
+              previewUrl:
+                typeof record.previewUrl === "string" ? record.previewUrl : undefined,
+              isImage: typeof record.isImage === "boolean" ? record.isImage : undefined,
+            };
+          })
+          .filter((attachment): attachment is ChatTurnAttachment => attachment !== null)
+      : [];
+    const restoredActions = Array.isArray(item.actions)
+      ? (item.actions.filter(
+          (action) => Boolean(action) && typeof action === "object",
+        ) as ChatAction[])
+      : [];
     turns.push({
       id: typeof item.id === "string" ? item.id : `turn-restored-${turns.length}`,
       revision: 0,
       user: typeof item.user === "string" ? item.user : undefined,
       answer,
+      attachments: restoredAttachments.length > 0 ? restoredAttachments : undefined,
       thinking: thinking || undefined,
+      timelineSteps: timelineStepsFromHistory(item.timelineSteps),
+      actions: restoredActions.length > 0 ? restoredActions : undefined,
       files: restoredFiles.length > 0 ? restoredFiles : undefined,
       todos: Array.isArray(item.todos) ? (item.todos as ChatTurn["todos"]) : undefined,
+      processCount:
+        typeof item.processCount === "number" && item.processCount > 0
+          ? item.processCount
+          : undefined,
+      completed: true,
+    });
+  }
+  if (turns.length === 0) {
+    // Every `turns` entry was unreadable for this shape; the daemon-written
+    // `messages[]` list is still a usable restore.
+    return turnsFromStoredMessages(session);
+  }
+  return turns;
+}
+
+/** Text of one stored `messages[]` entry (`content` may be blocks or a string). */
+function storedMessageText(entry: Record<string, unknown>): string {
+  const content = entry.content;
+  if (typeof content === "string") {
+    return content;
+  }
+  if (Array.isArray(content)) {
+    return content
+      .map((block) => {
+        if (typeof block === "string") {
+          return block;
+        }
+        if (block && typeof block === "object") {
+          const record = block as Record<string, unknown>;
+          return typeof record.text === "string" ? record.text : "";
+        }
+        return "";
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+  return "";
+}
+
+/**
+ * Last-resort restore for a session whose `chat.db` row only carries the
+ * daemon-written `messages[{role, content}]` list and a `steps` snapshot: pair
+ * every user message with the following assistant message.
+ */
+function turnsFromStoredMessages(session: Record<string, unknown>): ChatTurn[] {
+  const raw = Array.isArray(session.messages) ? session.messages : [];
+  const turns: ChatTurn[] = [];
+  let pendingUser = "";
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") {
+      continue;
+    }
+    const message = entry as Record<string, unknown>;
+    const text = storedMessageText(message).trim();
+    if (!text) {
+      continue;
+    }
+    const role = typeof message.role === "string" ? message.role : "user";
+    if (role === "user") {
+      if (pendingUser) {
+        turns.push({
+          id: `turn-restored-${turns.length}`,
+          revision: 0,
+          user: pendingUser,
+          answer: "",
+          completed: true,
+        });
+      }
+      pendingUser = text;
+      continue;
+    }
+    if (role === "assistant") {
+      turns.push({
+        id: `turn-restored-${turns.length}`,
+        revision: 0,
+        user: pendingUser || undefined,
+        answer: text,
+        completed: true,
+      });
+      pendingUser = "";
+    }
+  }
+  if (pendingUser) {
+    turns.push({
+      id: `turn-restored-${turns.length}`,
+      revision: 0,
+      user: pendingUser,
+      answer: "",
       completed: true,
     });
   }
   return turns;
+}
+
+/** One persisted `steps[]` entry (thinking text / tool card / compaction card). */
+function stepFromStored(step: unknown): Record<string, unknown> | null {
+  if (!step || typeof step !== "object") {
+    return null;
+  }
+  const record = step as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (value !== undefined && value !== null) {
+      out[key] = value;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
+ * Body for `POST /api/chat/history` — the exact shape `chat_history::upsert`
+ * expects: a flat session object with `id` (required), `title`, `createdAt` /
+ * `updatedAt`, `messages`, `steps`, `workspace`, `status` and `modifiedFiles`.
+ *
+ * `turns` (question / answer / thinking / tool calls / files / attachments) is
+ * written alongside `messages` so restoring a session is lossless, while the
+ * daemon (and the history list) keep reading the canonical fields.
+ */
+export function historySessionBody(
+  meta: ChatSessionMeta,
+  turns: readonly ChatTurn[],
+  now = Date.now(),
+): Record<string, unknown> {
+  const messages: Array<{ role: string; content: string }> = [];
+  const storedTurns: Record<string, unknown>[] = [];
+  const steps: Record<string, unknown>[] = [];
+  for (const turn of turns) {
+    const question = (turn.user ?? "").trim();
+    const answer = turn.answer ?? "";
+    const thinking = (turn.thinking ?? "").trim();
+    if (!question && !answer.trim() && !thinking) {
+      continue;
+    }
+    if (question) {
+      messages.push({ role: "user", content: question });
+    }
+    if (answer.trim()) {
+      messages.push({ role: "assistant", content: answer });
+    }
+    if (thinking) {
+      steps.push({ kind: "thinking", text: thinking });
+    }
+    for (const action of turn.actions ?? []) {
+      steps.push(stepFromStored(action) ?? {});
+    }
+    storedTurns.push({
+      id: turn.id,
+      user: question || undefined,
+      answer,
+      thinking: thinking || undefined,
+      timelineSteps:
+        turn.timelineSteps && turn.timelineSteps.length > 0
+          ? turn.timelineSteps
+          : undefined,
+      actions: turn.actions && turn.actions.length > 0 ? turn.actions : undefined,
+      files: turn.files && turn.files.length > 0 ? turn.files : undefined,
+      attachments:
+        turn.attachments && turn.attachments.length > 0
+          ? turn.attachments
+              .filter((attachment) => attachment.path || attachment.name)
+              .map((attachment) => ({
+                id: attachment.id,
+                path: attachment.path,
+                name: attachment.name,
+                isImage: attachment.isImage,
+                previewUrl: storedAttachmentPreview(attachment),
+              }))
+          : undefined,
+      todos: turn.todos && turn.todos.length > 0 ? turn.todos : undefined,
+      processCount: turn.processCount,
+      completed: true,
+    });
+  }
+  return {
+    ...meta,
+    id: meta.id,
+    title: meta.title || "新对话",
+    createdAt: meta.createdAt || now,
+    updatedAt: now,
+    workspace: meta.workspace ?? "",
+    status: meta.status,
+    modifiedFiles: meta.modifiedFiles ?? [],
+    messages,
+    turns: storedTurns,
+    steps,
+    messageCount: messages.length,
+  };
 }
 
 /**
@@ -130,6 +596,35 @@ export function withAttachmentContext(
   return `${LEGACY_ATTACHMENT_HEADER}\n${lines.join("\n")}\n\n${text}`;
 }
 
+/** Longest inline `data:` preview kept in `chat.db` for one attachment. */
+export const STORED_ATTACHMENT_PREVIEW_MAX = 512 * 1024;
+
+/**
+ * How often a streaming answer is flushed to `chat.db` mid-turn.
+ *
+ * Only a safety net: the terminal frame still writes the finished transcript.
+ */
+export const MID_TURN_SAVE_MS = 2500;
+
+/**
+ * Preview source worth persisting alongside a stored attachment.
+ *
+ * A screenshot pasted from the clipboard never touches the disk, so its data
+ * URL is the ONLY way to draw the thumbnail again; dropping it is why a
+ * restored session showed the file name but no image. Dropped files keep
+ * nothing here -- the bridge re-reads the original bytes on demand -- and a
+ * `blob:` URL must not be stored because it dies with the window that made it.
+ */
+export function storedAttachmentPreview(
+  attachment: ChatTurnAttachment,
+): string | undefined {
+  const url = (attachment.previewUrl ?? "").trim();
+  if (!url.startsWith("data:image/")) {
+    return undefined;
+  }
+  return url.length <= STORED_ATTACHMENT_PREVIEW_MAX ? url : undefined;
+}
+
 /** Turn attachments built from the composer chips, absolute paths preserved. */
 export function turnAttachmentsFromInput(
   attachments: readonly InputAttachment[],
@@ -151,6 +646,7 @@ import {
   type RunMode,
   type ThinkingEffort,
   type TokenUsage,
+  contextUsagePercent,
   isImageAttachment,
   normalizeLocalPath,
 } from "./chat/ChatInputCard";
@@ -184,6 +680,7 @@ import {
   type PreviewSideChatBinding,
   type PreviewSideChatRequest,
 } from "./preview/PreviewPanel";
+import type { ContextTabData } from "./preview/ContextTab";
 import { TerminalView } from "./preview/TerminalView";
 import type { WorkspaceProject } from "./preview/WorkspaceTree";
 import { AiSettingsHost } from "./settings/AiSettingsHost";
@@ -202,7 +699,47 @@ interface SessionSyncPatch {
   messageCount?: number;
 }
 
-type SessionSync = (patch: SessionSyncPatch, reason: "turn" | "event") => void;
+type SessionSync = (
+  sessionId: string,
+  patch: SessionSyncPatch,
+  reason: "turn" | "event",
+) => void;
+
+/** Dedicated agent slot name for a conversation; the daemon accepts any `chatN`. */
+export const CHAT_SLOT_PATTERN = /^chat(\d+)$/;
+
+/** Pseudo-session that owns the benchmark stream (it is not a chat slot). */
+const BENCHMARK_SESSION_ID = "benchmark";
+
+/**
+ * Transcript warm-up after launch.
+ *
+ * `restoreSessionTurns` is one HTTP round-trip per conversation. Firing one per
+ * history row at once flooded the daemon (and its SQLite reader) on accounts
+ * with dozens of sessions, so the warm-up runs in a couple of lanes with a gap
+ * between requests. Both numbers are small on purpose: the visible session is
+ * still restored immediately, ahead of this queue.
+ */
+const RESTORE_LANES = 2;
+const RESTORE_STAGGER_MS = 120;
+
+/**
+ * Lowest unused parallel chat slot. Slots already bound to a session or still
+ * streaming are skipped, so `新建对话` never reuses `chat0` while it is running.
+ */
+export function allocateNextChatSlot(usedSlots: Iterable<string | null | undefined>): string {
+  const taken = new Set<string>();
+  for (const slot of usedSlots) {
+    if (typeof slot === "string" && CHAT_SLOT_PATTERN.test(slot)) {
+      taken.add(slot);
+    }
+  }
+  let index = 0;
+  while (taken.has(`chat${index}`)) {
+    index += 1;
+  }
+  return `chat${index}`;
+}
 
 /**
  * Upserts the session the user is currently chatting in so the history sidebar
@@ -258,18 +795,46 @@ function upsertSessionMeta(
   return copy;
 }
 
+/**
+ * Status a stored session may claim.
+ *
+ * `chat.db` keeps `status: "running"` when the app died mid-turn, and the
+ * renderer's own save used to overwrite a finished row with a stale `running`.
+ * A persisted `running` therefore only counts while this window really has the
+ * session in `runningSessionIds`; otherwise the sidebar listed a finished
+ * conversation as `运行中` until the next turn rewrote the row.
+ */
+export function sessionStatusFromHistory(
+  rawStatus: unknown,
+  liveRunning: boolean,
+): ChatSessionMeta["status"] {
+  if (rawStatus === "resumable") {
+    return "resumable";
+  }
+  if (
+    liveRunning &&
+    (rawStatus === "running" || rawStatus === "waiting_approval")
+  ) {
+    return rawStatus;
+  }
+  return "completed";
+}
+
 /** Maps the daemon `/api/chat/history` payload onto sidebar session metadata. */
-function sessionsFromHistoryList(raw: Array<Record<string, unknown>>): ChatSessionMeta[] {
+function sessionsFromHistoryList(
+  raw: Array<Record<string, unknown>>,
+  liveRunningIds: readonly string[] = [],
+): ChatSessionMeta[] {
   return raw.map((item, idx) => ({
     id: String(item.id ?? `session-${idx}`),
     title: String(item.title ?? "未命名会话"),
-    slot: `chat${idx}`,
-    status:
-      item.status === "running" ||
-      item.status === "waiting_approval" ||
-      item.status === "resumable"
-        ? item.status
-        : "completed",
+    // The daemon stores the slot it actually ran on; the index is only a
+    // fallback for rows written before `slot` existed.
+    slot: typeof item.slot === "string" && item.slot ? item.slot : `chat${idx}`,
+    status: sessionStatusFromHistory(
+      item.status,
+      liveRunningIds.includes(String(item.id ?? `session-${idx}`)),
+    ),
     activity: "idle",
     createdAt: typeof item.createdAt === "number" ? item.createdAt : Date.now(),
     updatedAt: typeof item.updatedAt === "number" ? item.updatedAt : Date.now(),
@@ -380,6 +945,21 @@ export function dedupeById(results: readonly LauncherResult[]): LauncherResult[]
     out.push(item);
   }
   return out;
+}
+
+/**
+ * Brief search (v2 parity): only built-in plugins, Start Menu `.lnk` / `.exe`
+ * app hits (`kind === "app"`), and the web-search fallback row. System
+ * catalog entries (`sys:*`) and general files belong to detailed search only.
+ */
+export function filterBriefSearchResults(
+  dynamicResults: readonly LauncherResult[],
+  builtinPlugins: readonly LauncherResult[],
+): LauncherResult[] {
+  return [
+    ...builtinPlugins,
+    ...dynamicResults.filter((item) => item.kind === "app" || item.kind === "web"),
+  ];
 }
 
 function LauncherHost() {
@@ -574,7 +1154,7 @@ function LauncherHost() {
         merged = dedupeById([...BUILTIN_PLUGINS, ...dynamicResults, ...fileResults]);
       }
     } else {
-      merged = [...BUILTIN_PLUGINS, ...dynamicResults];
+      merged = filterBriefSearchResults(dynamicResults, BUILTIN_PLUGINS);
     }
     return merged;
   }, [detailScope, detailedSearch, dynamicResults, fileResults, query, recentIds]);
@@ -792,9 +1372,25 @@ function ChatHost() {
   const { handshake, client } = useDaemonConnection();
   const [sessions, setSessions] = useState<ChatSessionMeta[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string>("main");
-  const [turns, setTurns] = useState<ChatTurn[]>([]);
+  /**
+   * Live transcript per session. Keyed by session id so switching the sidebar
+   * selection (or opening a brand-new session) never wipes the streaming turns
+   * of another session that is still running.
+   */
+  const [turnsBySession, setTurnsBySession] = useState<Record<string, ChatTurn[]>>({});
   const [value, setValue] = useState("");
-  const [running, setRunning] = useState(false);
+  /**
+   * Every session whose agent turn is still streaming. A plain boolean could
+   * only describe one slot, so `新建对话` used to look like it stopped the
+   * previous conversation.
+   */
+  const [runningSessionIds, setRunningSessionIds] = useState<string[]>([]);
+  /**
+   * Dedicated agents whose stream is bound to a conversation without being a
+   * sidebar session (`benchmark` has its own IPC stream), so their events never
+   * land in the active session.
+   */
+  const [auxRunningIds, setAuxRunningIds] = useState<string[]>([]);
   // `control_request` cards (tool approval + AskUserQuestion) and the pending
   // `TodoWrite` list rendered as the compact bar above the composer.
   const [approvalRequests, setApprovalRequests] = useState<ApprovalRequest[]>([]);
@@ -809,10 +1405,43 @@ function ChatHost() {
   const [todos, setTodos] = useState<TodoItem[]>([]);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   // Events can arrive before React commits the optimistic turn, so text and
-  // tool output are buffered here and drained by an effect in order.
-  const eventQueueRef = useRef<Record<string, unknown>[]>([]);
-  const drainingRef = useRef(false);
-  const wsRef = useRef<WebSocket | null>(null);
+  // tool output are buffered per session and drained in order.
+  /** Per-session ordered event queues (one streaming agent per slot). */
+  const eventQueuesRef = useRef<Map<string, Record<string, unknown>[]>>(new Map());
+  /**
+   * Trailing-edge throttle for mid-turn transcript saves.
+   *
+   * The finished transcript is written on the terminal frame, but a plain POST
+   * there is cancelled when the window closes right after (and a body over the
+   * browser keepalive budget cannot use `keepalive` at all). Saving the growing
+   * answer every couple of seconds means a quit loses at most the last chunk
+   * instead of the whole reply, which is what made every session come back with
+   * its questions and no answers.
+   */
+  const midTurnSaveRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  /**
+   * Wall-clock start of the open thinking burst per session. Each `thinking`
+   * delta refreshes the step's `durationMs`, which is what the collapsed
+   * `思考了 Xs` pill displays.
+   */
+  const thinkingStartedRef = useRef<Map<string, number>>(new Map());
+  /**
+   * One socket per chat slot (`chat0`, `chat1`, ...). A frame is routed to the
+   * session bound to its slot, so `chat0` events can never leak into `chat1`.
+   */
+  const wsBySlotRef = useRef<Map<string, WebSocket>>(new Map());
+  /** Runtime slot assignment; mirrors `ChatSessionMeta.slot` for fast reads. */
+  const slotBySessionRef = useRef<Map<string, string>>(new Map());
+  /** Reverse map of `slotBySessionRef`: which session a slot's frames belong to. */
+  const sessionBySlotRef = useRef<Map<string, string>>(new Map());
+  /**
+   * Once a session owns a socket-bound slot, a history refresh must never
+   * rebind that slot to another session (it would cross the streams).
+   */
+  const boundAnyRef = useRef(false);
+  const sessionSeqRef = useRef(0);
+  const activeSessionIdRef = useRef(activeSessionId);
+  activeSessionIdRef.current = activeSessionId;
   const [advisoryStore] = useState(
     () =>
       new AdvisoryStore({
@@ -841,6 +1470,21 @@ function ChatHost() {
   const [activeModelId, setActiveModelId] = useState("");
   const [thinkingEffort, setThinkingEffort] = useState<ThinkingEffort>("medium");
   const [runMode, setRunMode] = useState<RunMode>("allowlist");
+  const runModeRef = useRef<RunMode>("allowlist");
+  runModeRef.current = runMode;
+  /**
+   * Stable handle for auto-approval inside `handleAgentEvent` (defined before
+   * `respondToApproval`). R4 AskAlways requests are never auto-approved.
+   */
+  const respondToApprovalRef = useRef<
+    | ((
+        requestId: string,
+        decision: "allow" | "deny",
+        updatedInput?: Record<string, unknown>,
+        slotOverride?: string,
+      ) => void)
+    | null
+  >(null);
   const [sideChatOpen, setSideChatOpen] = useState(false);
   const [sideChatRequest, setSideChatRequest] = useState<PreviewSideChatRequest | undefined>(
     undefined,
@@ -860,19 +1504,221 @@ function ChatHost() {
 
   // The side-question session owns its own controller/transcript; it only ever
   // reads a snapshot of the main turns and never writes back into them.
-  const turnsRef = useRef(turns);
-  turnsRef.current = turns;
+  const turnsBySessionRef = useRef(turnsBySession);
+  turnsBySessionRef.current = turnsBySession;
   const sideControllerRef = useRef<SideChatController | null>(null);
   if (sideControllerRef.current === null) {
     sideControllerRef.current = new SideChatController({
       contextSnapshot: () => ({
-        messages: turnsRef.current
+        messages: (turnsBySessionRef.current[activeSessionIdRef.current] ?? [])
           .filter((turn) => typeof turn.user === "string" && turn.user.trim().length > 0)
           .map((turn) => ({ role: "user", content: turn.user as string })),
       }),
     });
   }
   const sideController = sideControllerRef.current;
+
+  /**
+   * Mirror of `runningSessionIds` readable from event callbacks without
+   * re-subscribing the socket effect. Trailing frames consult it so a session
+   * that already completed can never be flipped back to `运行中`.
+   */
+  const runningSessionIdsRef = useRef<string[]>(runningSessionIds);
+  runningSessionIdsRef.current = runningSessionIds;
+  /**
+   * Sessions the user stopped. Frames already in flight must not reopen the
+   * stream: without this the bubble kept appending text after 停止, because
+   * `drainAgentEvents` runs before any running check and the ref above only
+   * catches up on the next render.
+   */
+  const stoppedSessionIdsRef = useRef<Set<string>>(new Set());
+
+  /**
+   * Flips a session's `运行中` flag.
+   *
+   * The ref is updated FIRST and the state is derived from it, not the other way
+   * round: a functional `setState` updater only runs during the next render, so
+   * a handler that flips the flag and then persists / refreshes in the same tick
+   * (the terminal frame does exactly that) still read the old `running` value
+   * and wrote a finished conversation back to `chat.db` as `运行中`.
+   */
+  const setSessionRunning = useCallback((id: string, next: boolean) => {
+    const current = runningSessionIdsRef.current;
+    if (current.includes(id) === next) {
+      return;
+    }
+    const updated = next ? [...current, id] : current.filter((item) => item !== id);
+    runningSessionIdsRef.current = updated;
+    setRunningSessionIds(updated);
+  }, []);
+  /**
+   * The mount-time history load runs once (`[bindSessionSlot, client]`), so it
+   * reaches the restore helper through a ref instead of a dependency — that
+   * helper's identity changes with the running set.
+   */
+  const restoreSessionTurnsRef = useRef<((id: string, onlyWhenEmpty: boolean) => void) | null>(null);
+
+
+  /** Binds a session to a slot in both directions and returns that slot. */
+  const bindSessionSlot = useCallback((sessionId: string, slot: string) => {
+    slotBySessionRef.current.set(sessionId, slot);
+    sessionBySlotRef.current.set(slot, sessionId);
+  }, []);
+
+  /** Slot of a sidebar session, preferring the runtime map over stored meta. */
+  const slotForSession = useCallback(
+    (id: string): string =>
+      slotBySessionRef.current.get(id) ??
+      sessions.find((session) => session.id === id)?.slot ??
+      "",
+    [sessions],
+  );
+
+  /** Slot the active session sends / approves / stops on. */
+  const activeSlot = slotForSession(activeSessionId);
+
+  const setSessionTurns = useCallback(
+    (id: string, patch: (current: ChatTurn[]) => ChatTurn[]) => {
+      // The mirror is written HERE, not on the next render: the terminal stream
+      // frame appends the answer and persists the session in the same handler,
+      // so a render-lagged mirror wrote the pre-answer snapshot to `chat.db`
+      // (every stored turn kept `answer: ""`, and a history click showed the
+      // questions with no replies).
+      // The mirror is written HERE, not on the next render: the daemon pushes
+      // the last delta and the terminal frame back to back, so both land in one
+      // React batch and the `turn` persist inside the terminal frame runs
+      // before that batch renders. A render-lagged mirror therefore saved the
+      // pre-answer snapshot (`answer: ""` for every turn in `chat.db`), which
+      // is why a restored session showed questions with no replies.
+      const current = turnsBySessionRef.current;
+      const previous = current[id] ?? [];
+      const scoped = patch(previous);
+      if (scoped === previous) {
+        return;
+      }
+      const next = { ...current, [id]: scoped };
+      turnsBySessionRef.current = next;
+      setTurnsBySession(next);
+    },
+    [],
+  );
+
+  /**
+   * Whole-map transcript write that keeps the synchronous mirror in step, so a
+   * restore / delete / clear queued in the same tick can never be clobbered by
+   * the next `setSessionTurns` reads.
+   */
+  const writeTurns = useCallback(
+    (patch: (current: Record<string, ChatTurn[]>) => Record<string, ChatTurn[]>) => {
+      const next = patch(turnsBySessionRef.current);
+      turnsBySessionRef.current = next;
+      setTurnsBySession(next);
+    },
+    [],
+  );
+
+  const turns = turnsBySession[activeSessionId] ?? [];
+  const running = runningSessionIds.includes(activeSessionId);
+
+  const activeModelProfile = models.find((model) => model.id === activeModelId);
+  const activeSessionMeta = sessions.find((session) => session.id === activeSessionId);
+  const contextTabInfo: ContextTabData = {
+    sessionId: activeSessionId,
+    messageCount: turns.length,
+    provider: activeModelProfile?.provider,
+    model: activeModelProfile?.model || activeModelProfile?.name,
+    contextLimit: tokenUsage.limit,
+    totalTokens: tokenUsage.used,
+    usagePercent: contextUsagePercent(tokenUsage),
+    userMessages: turns.filter((turn) => (turn.user ?? "").trim().length > 0).length,
+    assistantMessages: turns.filter((turn) => turn.answer.trim().length > 0).length,
+    createdAt: activeSessionMeta?.createdAt,
+    lastActiveAt: activeSessionMeta?.updatedAt,
+    turns: turns.map((turn) => ({
+      id: turn.id,
+      role: turn.user ? "user" : "assistant",
+      summary: (turn.user || turn.answer).slice(0, 120),
+      tokens: turn.totalTokens ?? turn.tokens,
+      durationMs: turn.durationMs,
+    })),
+  };
+
+  /**
+   * Stamps elapsed time and tok/s on the session's newest turn. Only the first
+   * terminal frame of a turn may write it, so a duplicate `turn_end` cannot
+   * restart the clock.
+   */
+  const stampTurnTelemetry = useCallback(
+    (sessionId: string, ev: Record<string, unknown>) => {
+      const { totalTokens, outputTokens } = tokenTotalsFromAgentEvent(ev);
+      setSessionTurns(sessionId, (current) => {
+        const last = current[current.length - 1];
+        if (!last || last.durationMs !== undefined) {
+          return current;
+        }
+        const startedAtMs = last.startedAtMs ?? Date.now();
+        const durationMs = Math.max(100, Date.now() - startedAtMs);
+        const tokens = totalTokens || last.totalTokens || last.tokens || 0;
+        const perSecond = outputTokens || tokens;
+        return [
+          ...current.slice(0, -1),
+          {
+            ...last,
+            revision: last.revision + 1,
+            startedAtMs,
+            durationMs,
+            totalTokens: tokens || undefined,
+            tokensPerSec:
+              durationMs > 0 && perSecond > 0
+                ? Number((perSecond / (durationMs / 1000)).toFixed(1))
+                : last.tokensPerSec,
+          },
+        ];
+      });
+    },
+    [setSessionTurns],
+  );
+
+  /**
+   * Opens (once) the socket of a chat slot. Frames are routed by `slot`, so a
+   * slot only ever writes into the session bound to it.
+   */
+  const openSlotSocket = useCallback(
+    (slot: string): WebSocket | null => {
+      if (!handshake || typeof WebSocket === "undefined" || !slot) {
+        return null;
+      }
+      const existing = wsBySlotRef.current.get(slot);
+      if (existing && existing.readyState !== 3) {
+        return existing;
+      }
+      const ws = new WebSocket(agentWsUrl(handshake, slot));
+      ws.onmessage = (event) => {
+        try {
+          const parsed = JSON.parse(String(event.data)) as Record<string, unknown>;
+          const ev = (parsed.event as Record<string, unknown> | undefined) ?? parsed;
+          handleAgentEventRef.current(slot, ev);
+        } catch {
+          // ignore malformed frame
+        }
+      };
+      wsBySlotRef.current.set(slot, ws);
+      return ws;
+    },
+    [handshake],
+  );
+
+  // Every socket is closed on unmount so no slot leaks a live stream.
+  useEffect(() => {
+    const sockets = wsBySlotRef.current;
+    return () => {
+      for (const ws of sockets.values()) {
+        ws.onmessage = null;
+        ws.close();
+      }
+      sockets.clear();
+    };
+  }, []);
 
   const searchItems = useMemo(
     () =>
@@ -891,6 +1737,77 @@ function ChatHost() {
     [sessions, activeSessionId],
   );
 
+  /**
+   * Every session's `Write` / `Edit` / `ApplyPatch` files in the shape the
+   * Preview `会话` tab renders, so the tab lists the real conversations instead
+   * of an empty workspace stub.
+   */
+  const sessionProjects = useMemo<WorkspaceProject[]>(() => {
+    const mappedSessions = sessions.map((session) => {
+      const sessionTurns =
+        session.id === activeSessionId
+          ? turns
+          : turnsBySessionRef.current[session.id] ?? [];
+      const byKey = new Map<string, { path: string; status: "A" | "M" | "D"; additions: number; deletions: number }>();
+      for (const turn of sessionTurns) {
+        for (const file of turn.files ?? []) {
+          const path = file.path.trim();
+          if (!path) {
+            continue;
+          }
+          // Windows paths are case-insensitive: `D:\a\B.ts` and `d:\a\b.ts` are
+          // the same file and their line counts have to add up.
+          const key = path.toLowerCase();
+          const existing = byKey.get(key);
+          if (!existing) {
+            byKey.set(key, {
+              path,
+              status: file.status,
+              additions: file.additions,
+              deletions: file.deletions,
+            });
+            continue;
+          }
+          existing.status = file.status;
+          existing.additions += file.additions;
+          existing.deletions += file.deletions;
+        }
+      }
+      // A session whose transcript has not been restored yet would otherwise
+      // show up with no files at all, and the Preview `会话` tab filters exactly
+      // those rows out — that is why the panel looked reset after every launch.
+      // Fall back to the `modifiedFiles` column `chat.db` already carries.
+      if (byKey.size === 0) {
+        for (const raw of session.modifiedFiles ?? []) {
+          const path = raw.trim();
+          if (!path || byKey.has(path.toLowerCase())) {
+            continue;
+          }
+          byKey.set(path.toLowerCase(), {
+            path,
+            status: "M",
+            additions: 0,
+            deletions: 0,
+          });
+        }
+      }
+      return {
+        id: session.id,
+        title: session.title || "新对话",
+        files: [...byKey.values()],
+      };
+    });
+    const root = workspacePath || "";
+    return [
+      {
+        id: root || "workspace",
+        name: root.split(/[\\/]/).filter(Boolean).pop() || "工作区",
+        workspace: root,
+        sessions: mappedSessions,
+      },
+    ];
+  }, [sessions, activeSessionId, turns, workspacePath]);
+
   // Bug 10: an AI tool that touches a file (Write / Edit / ApplyPatch /
   // NotebookEdit) expands the Preview workspace and focuses that file.
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -903,13 +1820,45 @@ function ChatHost() {
     path: string;
     nonce: number;
   }>({ path: "", nonce: 0 });
+  /** Wave 5.3 typed card navigation handed to PreviewPanel. */
+  const [previewNavigation, setPreviewNavigation] = useState<
+    (CardTarget & { nonce: number }) | null
+  >(null);
+  const previewNavigationNonce = useRef(0);
+  /** Bumped by the composer's right hover capsule to focus the 上下文 tab. */
+  const [contextTabRequest, setContextTabRequest] = useState<{ nonce: number }>({ nonce: 0 });
+  const openContextTabInPreview = useCallback(() => {
+    setPreviewOpen(true);
+    window.lunac?.expandChatWindow?.(true)?.catch?.(() => {});
+    setContextTabRequest((current) => ({ nonce: current.nonce + 1 }));
+  }, []);
   const openAttachmentInPreview = useCallback((path: string) => {
     const target = normalizeLocalPath(path);
     if (!target) {
       return;
     }
     setPreviewOpen(true);
+    // Opening a file from a bubble / blue path / changed-file row must work even
+    // when the Electron chat window is only a halo: expand it first.
+    window.lunac?.expandChatWindow?.(true)?.catch?.(() => {});
     setPreviewAttachment((current) => ({ path: target, nonce: current.nonce + 1 }));
+  }, []);
+  /**
+   * Chat card navigation. A typed directory (second argument) or a
+   * command/url/symbol target travels through PreviewPanel; a bare path keeps
+   * the legacy attachment-style open.
+   */
+  const openCardInPreview = useCallback((path: string, target?: CardTarget) => {
+    const typed: CardTarget | null =
+      target ??
+      (path.trim() ? { type: "file", target: normalizeLocalPath(path) } : null);
+    if (!typed || !typed.target) {
+      return;
+    }
+    setPreviewOpen(true);
+    window.lunac?.expandChatWindow?.(true)?.catch?.(() => {});
+    previewNavigationNonce.current += 1;
+    setPreviewNavigation({ ...typed, nonce: previewNavigationNonce.current });
   }, []);
   const previewSeenRef = useRef(new Set<string>());
   useEffect(() => {
@@ -925,6 +1874,7 @@ function ChatHost() {
       return;
     }
     setPreviewOpen(true);
+    window.lunac?.expandChatWindow?.(true)?.catch?.(() => {});
     setPreviewFocusPath(fresh[fresh.length - 1]);
   }, [activeModifiedFiles]);
 
@@ -941,22 +1891,206 @@ function ChatHost() {
   const selectSession = useCallback(
     (id: string) => {
       setActiveSessionId(id);
+      restoreSessionTurnsRef.current?.(id, true);
+    },
+    [],
+  );
+
+  /**
+   * Saves the full transcript (question / answer / thinking / tool cards /
+   * modified files / attachments) of `id` so a restart can restore it.
+   */
+  const persistSessionTurns = useCallback(
+    (id: string, next?: readonly ChatTurn[]) => {
+      const staged = next ?? turnsBySessionRef.current[id] ?? [];
+      if (!client || staged.length === 0) {
+        return;
+      }
+      const meta = sessions.find((session) => session.id === id);
+      // The status written to `chat.db` must be the LIVE one, never the one this
+      // render closure saw: the terminal frame marks the session completed and
+      // persists in the same handler, so `meta.status` was still `running` and
+      // the finished conversation came back as `运行中` after the next refresh.
+      const liveStatus: ChatSessionMeta["status"] = runningSessionIdsRef.current.includes(id)
+        ? "running"
+        : "completed";
+      const body = historySessionBody(
+        meta ?? {
+          id,
+          title: "新对话",
+          slot: "",
+          status: "completed",
+          activity: "idle",
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          messageCount: 0,
+          workspace: workspacePath ?? "",
+          modifiedFiles: [],
+          interruptedPrompt: "",
+          retryCount: 0,
+        },
+        staged,
+      );
+      body.status = liveStatus;
+      // `keepalive` so a quit right after the turn's last frame does not cancel
+      // the write. The client drops that flag again for a body over the
+      // browser's keepalive budget (see `KEEPALIVE_BODY_MAX_BYTES`); the retry
+      // below covers a rejection that slips through anyway, and the console
+      // error is what makes a future loss visible instead of silent.
+      client.postJsonKeepalive("/api/chat/history", body).catch((error: unknown) => {
+        console.warn("[chat-history] keepalive write failed, retrying", error);
+        client.postJson("/api/chat/history", body).catch((retryError: unknown) => {
+          console.error(
+            `[chat-history] transcript for ${id} was NOT persisted`,
+            retryError,
+          );
+        });
+      });
+    },
+    [client, sessions, workspacePath],
+  );
+
+  /**
+   * Saves the in-flight transcript at most once per `MID_TURN_SAVE_MS`.
+   *
+   * The terminal frame's write is the authoritative one, but a window closed
+   * right after it cancels a normal POST and the keepalive path cannot carry a
+   * full session. Flushing the growing answer while it streams means a quit
+   * costs the last couple of seconds of text instead of the entire reply.
+   */
+  const scheduleMidTurnSave = useCallback(
+    (id: string) => {
       if (!client) {
         return;
       }
-      // Persisted turns (modified files, background commands, thinking steps)
-      // live behind the daemon history endpoint.
+      if (midTurnSaveRef.current.has(id)) {
+        return;
+      }
+      midTurnSaveRef.current.set(
+        id,
+        setTimeout(() => {
+          midTurnSaveRef.current.delete(id);
+          persistSessionTurns(id);
+        }, MID_TURN_SAVE_MS),
+      );
+    },
+    [client, persistSessionTurns],
+  );
+
+  /**
+   * Pulls the persisted transcript of `id` back into the live store.
+   *
+   * `onlyWhenEmpty` is what keeps a click from clobbering a live transcript;
+   * the mount path passes `false` because it restores a session that has no
+   * in-memory turns yet (that is the whole reason a restart used to show an
+   * empty window: the auto-selected session was never restored at all).
+   */
+  const restoreSessionTurns = useCallback(
+    (id: string, onlyWhenEmpty: boolean) => {
+      if (!client) {
+        return;
+      }
+      // A session that is streaming right now owns its live transcript; every
+      // other row (including one loaded after a restart) is fetched again so a
+      // click always shows what `chat.db` actually holds.
+      const streaming = runningSessionIds.includes(id);
+      if (!streaming && onlyWhenEmpty && (turnsBySessionRef.current[id] ?? []).length > 0) {
+        return;
+      }
+      const slot = slotForSession(id);
+      if (slot) {
+        boundAnyRef.current = true;
+        openSlotSocket(slot);
+      }
+      // `GET /api/chat/history/:id` answers `{ ok, session }`, while a POST falls
+      // through to the save path and returns nothing usable.
       client
-        .postJson(`/api/chat/history/${encodeURIComponent(id)}`)
+        .getJson(`/api/chat/history/${encodeURIComponent(id)}`)
         .then((response) => {
           const restored = turnsFromHistoryResponse(response);
-          if (restored.length > 0) {
-            setTurns(restored);
+          if (restored.length === 0) {
+            return;
           }
+          writeTurns((current) => {
+            // Never overwrite a transcript that grew while the request was in
+            // flight (the socket can deliver the first turn during it).
+            if ((current[id] ?? []).length > 0 || runningSessionIdsRef.current.includes(id)) {
+              return current;
+            }
+            return { ...current, [id]: restored };
+          });
         })
         .catch(() => {});
     },
-    [client],
+    [client, openSlotSocket, runningSessionIds, slotForSession, writeTurns],
+  );
+  restoreSessionTurnsRef.current = restoreSessionTurns;
+
+  /** `×` → 确认删除: drop the row in `chat.db`, then in the local transcript. */
+  const deleteSession = useCallback(
+    (id: string) => {
+      const remaining = sessions.filter((session) => session.id !== id);
+      setSessions(remaining);
+      writeTurns((current) => {
+        const next = { ...current };
+        delete next[id];
+        return next;
+      });
+      setRunningSessionIds((current) => current.filter((item) => item !== id));
+      eventQueuesRef.current.delete(id);
+      const slot = slotBySessionRef.current.get(id) ?? "";
+      if (slot) {
+        const ws = wsBySlotRef.current.get(slot);
+        if (ws) {
+          ws.onmessage = null;
+          ws.close();
+          wsBySlotRef.current.delete(slot);
+        }
+        if (sessionBySlotRef.current.get(slot) === id) {
+          sessionBySlotRef.current.delete(slot);
+        }
+        slotBySessionRef.current.delete(id);
+      }
+      if (id === activeSessionIdRef.current) {
+        const nextUp = remaining.find((session) => session.status !== "completed") ?? remaining[0];
+        if (nextUp) {
+          activeSessionIdRef.current = nextUp.id;
+          setActiveSessionId(nextUp.id);
+        } else {
+          // Nothing left: open a fresh empty conversation so the window never
+          // stays bound to the row that was just removed.
+          const freshId = `session-${Date.now()}-${++sessionSeqRef.current}`;
+          const freshSlot = allocateNextChatSlot([
+            ...slotBySessionRef.current.values(),
+            ...remaining.map((session) => session.slot),
+          ]);
+          bindSessionSlot(freshId, freshSlot);
+          setSessions((current) => [
+            {
+              id: freshId,
+              title: "新对话",
+              slot: freshSlot,
+              status: "idle",
+              activity: "idle",
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+              messageCount: 0,
+              workspace: workspacePath ?? "",
+              modifiedFiles: [],
+              interruptedPrompt: "",
+              retryCount: 0,
+            },
+            ...current,
+          ]);
+          writeTurns((current) => ({ ...current, [freshId]: [] }));
+          activeSessionIdRef.current = freshId;
+          setActiveSessionId(freshId);
+          openSlotSocket(freshSlot);
+        }
+      }
+      client?.deleteJson(`/api/chat/history/${encodeURIComponent(id)}`).catch(() => {});
+    },
+    [bindSessionSlot, client, openSlotSocket, sessions, workspacePath, writeTurns],
   );
 
   useEffect(() => {
@@ -989,13 +2123,45 @@ function ChatHost() {
     }
   }, []);
 
+  /**
+   * `新建对话` opens an independent agent slot. The previous conversation keeps
+   * running untouched: its socket stays open, its turns stay in
+   * `turnsBySession`, and no `agentStop` is ever issued here.
+   */
   const startNewSession = useCallback(() => {
-    setActiveSessionId(`session-${Date.now()}`);
-    setTurns([]);
+    const sessionId = `session-${Date.now()}-${++sessionSeqRef.current}`;
+    const slot = allocateNextChatSlot([
+      ...slotBySessionRef.current.values(),
+      ...sessions.map((session) => session.slot),
+    ]);
+    bindSessionSlot(sessionId, slot);
+    setSessions((current) => [
+      {
+        id: sessionId,
+        title: "新对话",
+        slot,
+        status: "idle",
+        activity: "idle",
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        messageCount: 0,
+        workspace: workspacePath,
+        modifiedFiles: [],
+        interruptedPrompt: "",
+        retryCount: 0,
+      },
+      ...current,
+    ]);
+    writeTurns((current) => ({ ...current, [sessionId]: [] }));
+    setActiveSessionId(sessionId);
+    // Only the composer of the new conversation is cleared.
+    setValue("");
+    setAttachments([]);
     setTokenUsage(IDLE_TOKEN_USAGE);
     setApprovalRequests([]);
     setTodos([]);
-  }, []);
+    openSlotSocket(slot);
+  }, [bindSessionSlot, openSlotSocket, sessions, workspacePath, writeTurns]);
 
   const openAiSettings = useCallback(() => setAiSettingsOpen(true), []);
 
@@ -1343,48 +2509,97 @@ function ChatHost() {
       return;
     }
     let cancelled = false;
-    client
-      .chatHistoryList()
-      .then((res) => {
+    // The daemon is the only authority on what is actually live. A renderer
+    // reload while an agent keeps streaming left `runningSessionIds` empty, and
+    // `sessionsFromHistoryList` (correctly) refuses to trust a stored `running`
+    // — so the genuinely running conversation fell back to 静默中.
+    const liveSlots = client
+      .agentSlots()
+      .then((res) =>
+        new Set(
+          (Array.isArray(res.slots) ? res.slots : [])
+            .filter((item) => item && item.running)
+            .map((item) => String(item.slot)),
+        ),
+      )
+      .catch(() => new Set<string>());
+    liveSlots
+      .then(async (runningSlots) => ({
+        runningSlots,
+        res: await client.chatHistoryList(),
+      }))
+      .then(({ runningSlots, res }) => {
         if (cancelled || !Array.isArray(res.sessions)) {
           return;
         }
-        const mapped: ChatSessionMeta[] = res.sessions.map((item, idx) => ({
-          id: String(item.id ?? `session-${idx}`),
-          title: String(item.title ?? "未命名会话"),
-          slot: `chat${idx}`,
-          status:
-            item.status === "running" ||
-            item.status === "waiting_approval" ||
-            item.status === "resumable"
-              ? item.status
-              : "completed",
-          activity: "idle",
-          createdAt: typeof item.createdAt === "number" ? item.createdAt : Date.now(),
-          updatedAt: typeof item.updatedAt === "number" ? item.updatedAt : Date.now(),
-          messageCount: typeof item.messageCount === "number" ? item.messageCount : 0,
-          workspace: typeof item.workspace === "string" ? item.workspace : "",
-          modifiedFiles: Array.isArray(item.modifiedFiles)
-            ? item.modifiedFiles.map(String)
-            : [],
-          interruptedPrompt:
-            typeof item.interruptedPrompt === "string" ? item.interruptedPrompt : "",
-          retryCount: 0,
-        }));
+        const liveIds = res.sessions
+          .filter((item) => runningSlots.has(String(item.slot ?? "")))
+          .map((item, index) => String(item.id ?? `session-${index}`));
+        if (liveIds.length > 0) {
+          const merged = [
+            ...runningSessionIdsRef.current,
+            ...liveIds.filter((id) => !runningSessionIdsRef.current.includes(id)),
+          ];
+          runningSessionIdsRef.current = merged;
+          setRunningSessionIds(merged);
+        }
+        const mapped: ChatSessionMeta[] = sessionsFromHistoryList(
+          res.sessions as Array<Record<string, unknown>>,
+          runningSessionIdsRef.current,
+        );
+        // The first history entry is auto-selected on mount only; after that the
+        // user's own conversation owns the active slot.
+        const firstId = !boundAnyRef.current ? (mapped[0]?.id ?? "") : "";
+        for (const session of mapped) {
+          const reserved = [...sessionBySlotRef.current.values()].includes(session.slot);
+          if (slotBySessionRef.current.has(session.id) || reserved) {
+            continue;
+          }
+          if (session.id === firstId) {
+            bindSessionSlot(session.id, session.slot);
+            boundAnyRef.current = true;
+          } else {
+            slotBySessionRef.current.set(session.id, session.slot);
+          }
+        }
         setSessions(mapped);
         if (mapped.length > 0) {
-          setActiveSessionId((prev) => (prev === "main" ? mapped[0].id : prev));
+          // Opening a persisted session on `chat0` on mount is safe; once a
+          // conversation is bound, the mapping above is authoritative.
+          const first = mapped[0].id;
+          setActiveSessionId((prev) => (prev === "main" ? first : prev));
+          // Selecting it is not enough: without this the newest conversation
+          // opened on an empty transcript after every restart.
+          restoreSessionTurnsRef.current?.(first, false);
+          // Only the first session used to be rehydrated, so every other
+          // conversation kept an empty transcript — and with it an empty file
+          // list in the Preview `会话` tab. Warm the rest too, two at a time so
+          // a long history cannot flood the daemon at launch.
+          const pending = mapped.slice(1).map((session) => session.id);
+          const pump = () => {
+            const next = pending.shift();
+            if (!next) {
+              return;
+            }
+            restoreSessionTurnsRef.current?.(next, true);
+            window.setTimeout(pump, RESTORE_STAGGER_MS);
+          };
+          for (let lane = 0; lane < RESTORE_LANES; lane += 1) {
+            window.setTimeout(pump, RESTORE_STAGGER_MS * (lane + 1));
+          }
         }
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [client]);
+  }, [bindSessionSlot, client]);
 
   useEffect(() => {
     let buffer = "";
     let timer: number | null = null;
+    // The benchmark stream is its own agent, never the active conversation.
+    const benchmarkId = BENCHMARK_SESSION_ID;
     const flush = () => {
       const delta = buffer;
       buffer = "";
@@ -1392,7 +2607,7 @@ function ChatHost() {
       if (!delta) {
         return;
       }
-      setTurns((current) => {
+      setSessionTurns(benchmarkId, (current) => {
         const last = current[current.length - 1];
         if (last && !last.completed) {
           return [
@@ -1404,6 +2619,9 @@ function ChatHost() {
       });
     };
     const off = window.lunac?.onBenchmarkStream((delta) => {
+      setAuxRunningIds((current) =>
+        current.includes(benchmarkId) ? current : [...current, benchmarkId],
+      );
       buffer += delta;
       if (timer === null) {
         timer = window.setTimeout(flush, 60);
@@ -1414,87 +2632,49 @@ function ChatHost() {
       if (timer !== null) {
         window.clearTimeout(timer);
       }
+      setAuxRunningIds((current) => current.filter((item) => item !== benchmarkId));
     };
-  }, []);
+  }, [setSessionTurns]);
 
   /**
    * Session bookkeeping hook for the socket effect: `touch` upserts the live
    * session, `turn` additionally refreshes the persisted `chat.db` history.
    */
   const sessionSyncRef = useRef<SessionSync | null>(null);
-
+  const handleAgentEventRef = useRef<(slot: string, ev: Record<string, unknown>) => void>(
+    () => {},
+  );
   useEffect(() => {
     if (!handshake || typeof WebSocket === "undefined") {
       return;
     }
-    const ws = new WebSocket(agentWsUrl(handshake, "chat0"));
-    wsRef.current = ws;
-    ws.onmessage = (event) => {
-      try {
-        const parsed = JSON.parse(String(event.data)) as Record<string, unknown>;
-        const ev = (parsed.event as Record<string, unknown> | undefined) ?? parsed;
-        setTokenUsage((current) => tokenUsageFromEvent(ev, current));
-        const advisory = advisoryFromAgentEvent(ev);
-        if (advisory) {
-          advisoryStore.push(advisory);
-        }
-        if (ev.type === "control_request") {
-          const approval = approvalRequestFromControl(ev);
-          if (approval) {
-            setApprovalRequests((current) =>
-              current.some((item) => item.id === approval.id)
-                ? current
-                : [...current, approval],
-            );
-          }
-          setRunning(true);
-          return;
-        }
-        // The patch is applied in order by an effect so deltas that arrive
-        // before the optimistic turn commits still land on the right turn.
-        eventQueueRef.current.push(ev);
-        drainAgentEvents();
-        if (ev.type === "result") {
-          setRunning(false);
-          // Session bookkeeping lives in a ref so the socket effect can stay
-          // mounted on the handshake alone.
-          sessionSyncRef.current?.({ status: "completed", activity: "idle" }, "turn");
-          return;
-        }
-        if (ev.type === "thinking" || ev.type === "thinking_delta") {
-          sessionSyncRef.current?.({ status: "running", activity: "thinking" }, "event");
-        } else if (ev.type === "tool_use" || ev.type === "tool_result") {
-          sessionSyncRef.current?.(
-            {
-              status: "running",
-              activity: ev.type === "tool_use" ? "editing" : "running_cmd",
-            },
-            "event",
-          );
-        }
-      } catch {
-        // ignore malformed frame
+    // Reconnect every slot that is currently bound to a session.
+    const bound = new Set<string>(slotBySessionRef.current.values());
+    for (const id of [...runningSessionIds, activeSessionId]) {
+      const slot = slotBySessionRef.current.get(id);
+      if (slot) {
+        bound.add(slot);
       }
-    };
-    return () => {
-      ws.close();
-      wsRef.current = null;
-    };
-  }, [handshake]);
-
-  const drainAgentEvents = useCallback(() => {
-    if (drainingRef.current) {
-      return;
     }
-    drainingRef.current = true;
-    try {
-      while (eventQueueRef.current.length > 0) {
-        const ev = eventQueueRef.current.shift()!;
+    for (const slot of bound) {
+      openSlotSocket(slot);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [handshake, openSlotSocket]);
+
+  /**
+   * Applies one ordered event queue to the transcript of `sessionId`. The queue
+   * is passed in so a slot's frames can never drain into another slot.
+   */
+  const drainAgentEvents = useCallback(
+    (sessionId: string, queue: Record<string, unknown>[]) => {
+      while (queue.length > 0) {
+        const ev = queue.shift()!;
         const patch = agentEventPatch(ev);
         if (!patch) {
           continue;
         }
-        setTurns((current) => {
+        setSessionTurns(sessionId, (current) => {
           const last = current[current.length - 1];
           if (patch.completed) {
             const note = legacyTextDelta(ev);
@@ -1511,7 +2691,13 @@ function ChatHost() {
             if (!last) {
               return current;
             }
-            const answer = answersStreamed ? last.answer : (patch.result ?? note ?? last.answer);
+            // `patch.text` also carries the answer when the daemon sends one
+            // `assistant` frame that ends the turn: without it the terminal
+            // branch overwrote the reply with `""` whenever nothing streamed.
+            const answer = answersStreamed
+              ? last.answer
+              : (patch.text ?? patch.result ?? note ?? last.answer);
+            thinkingStartedRef.current.delete(sessionId);
             return [
               ...current.slice(0, -1),
               {
@@ -1524,6 +2710,17 @@ function ChatHost() {
                     ? { ...action, status: action.isError ? "error" : "done" }
                     : action,
                 ),
+                timelineSteps: last.timelineSteps?.map((step) =>
+                  step.kind === "action"
+                    ? {
+                        ...step,
+                        action: {
+                          ...step.action,
+                          status: step.action.isError ? "error" : "done",
+                        },
+                      }
+                    : step,
+                ),
                 error: classified ?? last.error,
               },
             ];
@@ -1532,25 +2729,156 @@ function ChatHost() {
             return current;
           }
           const next: ChatTurn = { ...last, revision: last.revision + 1 };
+          let timelineSteps = last.timelineSteps;
           if (patch.text) {
             next.answer = appendStreamedText(last.answer, patch.text);
           }
           if (patch.thinking) {
             next.thinking = (last.thinking ?? "") + patch.thinking;
+            const startedAt = thinkingStartedRef.current.get(sessionId) ?? Date.now();
+            thinkingStartedRef.current.set(sessionId, startedAt);
+            timelineSteps = appendTimelineThinking(
+              timelineSteps,
+              patch.thinking,
+              Math.max(0, Date.now() - startedAt),
+            );
           }
           if (patch.result && !next.answer?.trim()) {
             next.answer = patch.result;
           }
-          if (patch.actions && patch.actions.length > 0) {
-            next.actions = mergeChatActions(last.actions, patch.actions);
+          // A tool call closes the reasoning burst. Text accumulated BEFORE the
+          // call is process commentary, never the final answer: demote it into
+          // a `step_note` and clear the `final_answer` buffer.
+          if (eventHasToolUse(ev)) {
+            thinkingStartedRef.current.delete(sessionId);
+            const demoted = demoteFinalAnswerToStepNote(timelineSteps, next.answer ?? "");
+            timelineSteps = demoted.steps;
+            next.answer = demoted.answer;
+          }
+          const incomingActions = patch.actions ?? [];
+          if (incomingActions.length > 0) {
+            next.actions = mergeChatActions(last.actions, incomingActions);
+            for (const actionPatch of incomingActions) {
+              const mergedAction = next.actions.find((action) => action.id === actionPatch.id);
+              if (mergedAction) {
+                timelineSteps = upsertTimelineAction(timelineSteps, mergedAction);
+              }
+            }
+          }
+          // `Write` / `Edit` / `ApplyPatch` land in the same `turn.files` the
+          // transcript, the Preview `会话` tab and `chat.db` all read.
+          const changes = fileChangesForTurn(ev);
+          if (changes.length > 0) {
+            next.files = mergeChangedFiles(last.files, changes);
+            for (const change of changes) {
+              const key = change.path.replace(/\\/g, "/").toLowerCase();
+              const row = next.files.find(
+                (file) => file.path.replace(/\\/g, "/").toLowerCase() === key,
+              );
+              timelineSteps = appendTimelineFileChange(timelineSteps, row ?? change);
+            }
+          }
+          if (timelineSteps && timelineSteps.length > 0) {
+            next.timelineSteps = timelineSteps;
+          }
+          if (patch.text || patch.thinking || (patch.actions?.length ?? 0) > 0) {
+            scheduleMidTurnSave(sessionId);
           }
           return [...current.slice(0, -1), next];
         });
       }
-    } finally {
-      drainingRef.current = false;
+    },
+    [setSessionTurns, scheduleMidTurnSave],
+  );
+
+  /**
+   * Routes one frame of `slot` to the session bound to that slot. `chat0`
+   * events therefore never touch `chat1`'s transcript, its running flag or its
+   * approval dock.
+   */
+  handleAgentEventRef.current = (slot, ev) => {
+    const sessionId =
+      sessionBySlotRef.current.get(slot) ?? (slot === "chat0" ? activeSessionIdRef.current : "");
+    if (!sessionId) {
+      return;
     }
-  }, []);
+    // The user pressed 停止 for this conversation: everything still in flight is
+    // a leftover. Dropping it here (before the transcript queue) is what makes
+    // the stream actually stop; the terminal frame of a killed process never
+    // arrives, so waiting for one left the bubble streaming forever.
+    if (stoppedSessionIdsRef.current.has(sessionId)) {
+      // Stays set until the user sends the next prompt: a late `result` frame
+      // from the killed process must not reopen the stream either.
+      return;
+    }
+    const isActive = sessionId === activeSessionIdRef.current;
+    if (isActive) {
+      setTokenUsage((current) => tokenUsageFromEvent(ev, current));
+    }
+    const advisory = advisoryFromAgentEvent(ev);
+    if (advisory) {
+      advisoryStore.push(advisory);
+    }
+    if (ev.type === "control_request") {
+      const approval = approvalRequestFromControl(ev);
+      if (approval) {
+        approval.slot = slot;
+        // Auto mode auto-approves ordinary requests, but R4 AskAlways
+        // (`force_user_confirmation`) must still reach the user.
+        if (
+          runModeRef.current === "auto" &&
+          approval.kind === "tool" &&
+          !approval.forceUserConfirmation
+        ) {
+          respondToApprovalRef.current?.(approval.id, "allow", undefined, slot);
+          setSessionRunning(sessionId, true);
+          return;
+        }
+        if (isActive) {
+          setApprovalRequests((current) =>
+            current.some((item) => item.id === approval.id) ? current : [...current, approval],
+          );
+        }
+      }
+      setSessionRunning(sessionId, true);
+      return;
+    }
+    // The patch is applied in order by a per-session queue so deltas that
+    // arrive before the optimistic turn commits still land on the right turn.
+    const queue = eventQueuesRef.current.get(sessionId) ?? [];
+    eventQueuesRef.current.set(sessionId, queue);
+    queue.push(ev);
+    drainAgentEvents(sessionId, queue);
+    // `agentEventPatch` already reports `done` for `result` / `turn_end`, so a
+    // terminal frame is detected even when it arrives with an unusual `type`.
+    const latestTurnJustCompleted = Boolean(agentEventPatch(ev)?.done);
+    if (isTerminalAgentEvent(ev) || latestTurnJustCompleted) {
+      // Turn telemetry is stamped exactly once, on the first terminal frame.
+      stampTurnTelemetry(sessionId, ev);
+      setSessionRunning(sessionId, false);
+      // Session bookkeeping lives in a ref so the socket effect can stay
+      // mounted on the handshake alone.
+      sessionSyncRef.current?.(sessionId, { status: "completed", activity: "idle" }, "turn");
+      return;
+    }
+    // A trailing frame after completion must never flip a finished session
+    // back to `运行中`.
+    if (!runningSessionIdsRef.current.includes(sessionId)) {
+      return;
+    }
+    if (ev.type === "thinking" || ev.type === "thinking_delta") {
+      sessionSyncRef.current?.(sessionId, { status: "running", activity: "thinking" }, "event");
+    } else if (ev.type === "tool_use" || ev.type === "tool_result") {
+      sessionSyncRef.current?.(
+        sessionId,
+        {
+          status: "running",
+          activity: ev.type === "tool_use" ? "editing" : "running_cmd",
+        },
+        "event",
+      );
+    }
+  };
 
   useEffect(() => {
     return setChatTodoSink((next) => setTodos([...next]));
@@ -1562,22 +2890,22 @@ function ChatHost() {
    */
   const touchSession = useCallback(
     (
+      sessionId: string,
       patch: Partial<Pick<ChatSessionMeta, "title" | "status" | "workspace">> & {
         activity?: ChatSessionMeta["activity"];
         modifiedFiles?: string[];
         messageCount?: number;
       },
     ) => {
-      const targetId = activeSessionId || "main";
       setSessions((current) =>
         upsertSessionMeta(current, {
           ...patch,
-          id: targetId,
+          id: sessionId,
           workspace: patch.workspace ?? workspacePath ?? "",
         }),
       );
     },
-    [activeSessionId, workspacePath],
+    [workspacePath],
   );
 
   /**
@@ -1591,12 +2919,22 @@ function ChatHost() {
         if (!Array.isArray(res.sessions)) {
           return;
         }
-        const mapped = sessionsFromHistoryList(res.sessions);
+        // `chat.db` may still say `running` for a session this window already
+        // finished (the daemon only flips that row when it observes `result`).
+        // Only sessions actually streaming here keep the live status.
+        const mapped = sessionsFromHistoryList(res.sessions, runningSessionIdsRef.current);
         setSessions((current) => {
           // Keep the live (unsaved) session visible while it is still running.
+          // A live row is dropped as soon as `chat.db` returns the same id OR
+          // the same slot: the daemon's own `chat0-<ts>` twin of a running
+          // session used to show up a second time as `静默中`.
+          const persistedIds = new Set(mapped.map((item) => item.id));
+          const persistedSlots = new Set(mapped.map((item) => item.slot).filter(Boolean));
           const live = current.filter(
             (session) =>
-              session.status === "running" && !mapped.some((item) => item.id === session.id),
+              session.status === "running" &&
+              !persistedIds.has(session.id) &&
+              !persistedSlots.has(session.slot),
           );
           return [...live, ...mapped];
         });
@@ -1605,19 +2943,34 @@ function ChatHost() {
   }, [client]);
 
   useEffect(() => {
-    sessionSyncRef.current = (patch, reason) => {
-      touchSession(patch);
+    sessionSyncRef.current = (sessionId, patch, reason) => {
+      touchSession(sessionId, patch);
       if (reason === "turn") {
+        // The assistant just finished: write the whole turn list (question,
+        // answer, thinking, tool cards, files, attachments) to `chat.db`.
+        persistSessionTurns(sessionId);
         refreshHistory();
       }
     };
     return () => {
       sessionSyncRef.current = null;
     };
-  }, [touchSession, refreshHistory]);
+  }, [touchSession, refreshHistory, persistSessionTurns]);
 
   const send = useCallback(
     (text: string) => {
+      /**
+       * A brand-new chat starts on the placeholder id `main`. The daemon
+       * persists under whatever id it is given, so `main` would collide with
+       * the placeholder row and produce a second `chat0-<ts>` twin: mint a real
+       * unique id before the very first send instead.
+       */
+      let targetSessionId = activeSessionId;
+      if (!targetSessionId || targetSessionId === "main") {
+        targetSessionId = `session-${Date.now()}-${++sessionSeqRef.current}`;
+        setActiveSessionId(targetSessionId);
+        setSidebarOpen(true);
+      }
       const turnAttachments = turnAttachmentsFromInput(attachmentsRef.current);
       const composed = withAttachmentContext(text, attachmentsRef.current);
       const prompt = composed.trim();
@@ -1634,13 +2987,16 @@ function ChatHost() {
           case "clear":
             return;
           case "help":
-            setTurns((current) => [...current, buildHelpTurn(`help-${Date.now()}`)]);
+            setSessionTurns(targetSessionId, (current) => [
+              ...current,
+              buildHelpTurn(`help-${Date.now()}`),
+            ]);
             return;
           case "sessions":
             setSidebarOpen(true);
             return;
           case "undo":
-            setTurns((current) => {
+            setSessionTurns(targetSessionId, (current) => {
               let index = -1;
               for (let position = current.length - 1; position >= 0; position -= 1) {
                 if (current[position].user) {
@@ -1653,17 +3009,23 @@ function ChatHost() {
             return;
           case "mode":
             handleRunMode(local.action.mode);
-            setTurns((current) => [...current, localNoteTurn(slashOutcomeNote(local.action))]);
+            setSessionTurns(targetSessionId, (current) => [
+              ...current,
+              localNoteTurn(slashOutcomeNote(local.action)),
+            ]);
             return;
           case "think":
             handleEffort(local.action.effort);
-            setTurns((current) => [...current, localNoteTurn(slashOutcomeNote(local.action))]);
+            setSessionTurns(targetSessionId, (current) => [
+              ...current,
+              localNoteTurn(slashOutcomeNote(local.action)),
+            ]);
             return;
           case "compact":
             break;
         }
       }
-      setTurns((current) => [
+      setSessionTurns(targetSessionId, (current) => [
         ...current,
         {
           id: `turn-${Date.now()}`,
@@ -1672,44 +3034,77 @@ function ChatHost() {
           user: text.trim() || prompt,
           attachments: turnAttachments.length > 0 ? turnAttachments : undefined,
           answer: "",
+          timelineSteps: [],
           completed: false,
+          // Turn telemetry: the elapsed time and tok/s are stamped when the
+          // terminal frame arrives, never on the optimistic turn.
+          startedAtMs: Date.now(),
         },
       ]);
       setValue("");
       setAttachments([]);
+      // Persist the outgoing question immediately: the row must exist in
+      // `chat.db` even if the app is closed before the answer arrives.
+      persistSessionTurns(targetSessionId, [
+        ...(turnsBySessionRef.current[targetSessionId] ?? []),
+      ]);
+      // The slot bound to this conversation; never a hardcoded `chat0`, so a
+      // second conversation streams on its own agent in parallel.
+      const slot =
+        slotForSession(targetSessionId) ||
+        allocateNextChatSlot(slotBySessionRef.current.values());
+      if (targetSessionId) {
+        bindSessionSlot(targetSessionId, slot);
+        boundAnyRef.current = true;
+      }
       // The sidebar must show this session while the user is still on it.
-      touchSession({
+      touchSession(targetSessionId, {
         title: prompt.replace(/\s+/g, " ").slice(0, 48),
         status: "running",
         workspace: workspacePath ?? undefined,
         modifiedFiles: activeModifiedFiles,
       });
+      // A fresh prompt reopens the stream: the previous 停止 must not keep
+      // discarding the frames of the new turn.
+      stoppedSessionIdsRef.current.delete(targetSessionId);
+      setSessionRunning(targetSessionId, true);
+      openSlotSocket(slot);
       if (!client) {
         return;
       }
-      setRunning(true);
       setTodos([]);
       client
-        .agentStart("chat0")
+        .agentStart(slot)
         .catch(() => {})
         .finally(() => {
           client
-            .agentSend("chat0", {
+            .agentSend(slot, {
+              // The daemon must persist under THIS session id, otherwise it
+              // invents its own `chat0-<ts>` row and the sidebar lists the same
+              // conversation twice (`运行中` + `静默中`).
+              sessionId: targetSessionId,
               line: JSON.stringify({
                 type: "user",
                 message: { role: "user", content: prompt },
               }),
             })
-            .catch(() => setRunning(false));
+            .catch(() => setSessionRunning(targetSessionId, false));
         });
       refreshHistory();
     },
     [
+      activeSessionId,
       activeModifiedFiles,
+      bindSessionSlot,
       client,
       handleEffort,
       handleRunMode,
+      openSlotSocket,
+      persistSessionTurns,
       refreshHistory,
+      setSessionRunning,
+      setSessionTurns,
+      slotForSession,
       startNewSession,
       touchSession,
       workspacePath,
@@ -1717,7 +3112,12 @@ function ChatHost() {
   );
 
   const respondToApproval = useCallback(
-    (requestId: string, decision: "allow" | "deny", updatedInput?: Record<string, unknown>) => {
+    (
+      requestId: string,
+      decision: "allow" | "deny",
+      updatedInput?: Record<string, unknown>,
+      slotOverride?: string,
+    ) => {
       setApprovalRequests((current) => current.filter((item) => item.id !== requestId));
       // Resolving an approval drops its iOS banner immediately, so the header
       // capsule badge never counts a request the user already answered.
@@ -1728,7 +3128,7 @@ function ChatHost() {
       // Field names follow `/api/agent/:slot/approval` in the daemon:
       // request_id + decision, with an optional updated_input payload.
       client
-        .agentApproval("chat0", {
+        .agentApproval(slotOverride || activeSlot || "chat0", {
           request_id: requestId,
           requestId,
           decision,
@@ -1737,20 +3137,66 @@ function ChatHost() {
           updatedInput,
         } as unknown as AgentSendRequest)
         .catch(() => {
-          setTurns((current) => [
+          setSessionTurns(activeSessionId, (current) => [
             ...current,
             localNoteTurn(decision === "allow" ? "审批提交失败，请重试。" : "拒绝未送达，请重试。"),
           ]);
         });
     },
-    [advisoryStore, client],
+    [activeSessionId, activeSlot, advisoryStore, client, setSessionTurns],
   );
+  respondToApprovalRef.current = respondToApproval;
 
   const stop = useCallback(() => {
-    setRunning(false);
+    // Only the active conversation is stopped; other slots keep streaming.
+    const sessionId = activeSessionId;
+    // `agentStop` kills the daemon process, but frames that were already on the
+    // wire keep arriving. Marking the session first is what makes the stream
+    // actually stop: `handleAgentEvent` drops every non-terminal frame of a
+    // stopped session instead of appending it to the bubble.
+    stoppedSessionIdsRef.current.add(sessionId);
+    setSessionRunning(sessionId, false);
+    // Frames queued for this session must not be replayed after the stop.
+    eventQueuesRef.current.delete(sessionId);
     setApprovalRequests([]);
-    client?.agentStop("chat0").catch(() => {});
-  }, [client]);
+    // Close the turn on screen right away: the terminal frame never arrives when
+    // the process is killed, so the bubble used to keep its streaming state.
+    setSessionTurns(sessionId, (current) => {
+      const last = current[current.length - 1];
+      if (!last || last.completed) {
+        return current;
+      }
+      return [
+        ...current.slice(0, -1),
+        {
+          ...last,
+          revision: last.revision + 1,
+          completed: true,
+          durationMs:
+            last.durationMs ??
+            Math.max(100, Date.now() - (last.startedAtMs ?? Date.now())),
+          actions: last.actions?.map((action) =>
+            action.status === "running"
+              ? { ...action, status: action.isError ? "error" : "done" }
+              : action,
+          ),
+        },
+      ];
+    });
+    touchSession(sessionId, { status: "completed", activity: "idle" });
+    persistSessionTurns(sessionId);
+    if (activeSlot) {
+      client?.agentStop(activeSlot).catch(() => {});
+    }
+  }, [
+    activeSessionId,
+    activeSlot,
+    client,
+    persistSessionTurns,
+    setSessionRunning,
+    setSessionTurns,
+    touchSession,
+  ]);
 
   const retryLast = useCallback(() => {
     const last = [...turns].reverse().find((turn) => turn.user);
@@ -1823,10 +3269,13 @@ function ChatHost() {
         sessionId={activeSessionId}
         sessions={sessions}
         activeSessionId={activeSessionId}
-        runningSessionIds={running ? [activeSessionId] : []}
+        // Every streaming conversation, so the `运行中` group stays accurate
+        // while several slots run in parallel.
+        runningSessionIds={[...runningSessionIds, ...auxRunningIds]}
         sidebarProps={{
           onNewSession: startNewSession,
           onSelectSession: selectSession,
+          onDeleteSession: deleteSession,
           onOpenSettings: openAiSettings,
         }}
         turns={turns}
@@ -1864,6 +3313,12 @@ function ChatHost() {
           runMode,
           onRunModeChange: handleRunMode,
           tokenUsage,
+          contextUsage: tokenUsage,
+          usageDetails: {
+            inputTokens: tokenUsage.used,
+            durationMs: turns[turns.length - 1]?.durationMs,
+          },
+          onOpenContextTab: openContextTabInPreview,
         }}
         searchItems={searchItems}
         onSearchSelect={onSearchSelect}
@@ -1872,6 +3327,7 @@ function ChatHost() {
           setValue((current) => (current.trim() ? `${current}\n${text}` : text))
         }
         onRetryError={retryLast}
+        onOpenFile={openCardInPreview}
         onOpenAttachmentFile={openAttachmentInPreview}
         onAllowAll={() => {
           for (const request of approvalRequestsRef.current) {
@@ -1900,11 +3356,14 @@ function ChatHost() {
           <PreviewHost
             modifiedFiles={activeModifiedFiles}
             focusPath={previewFocusPath}
+            activeWorkspace={workspacePath}
+            navigationTarget={previewNavigation}
             externalPath={previewAttachment.path}
             externalRequestId={previewAttachment.nonce}
             projectRoot={workspacePath}
+            sessionProjects={sessionProjects}
             loadDirectory={(path) => loadPickerEntries(path).then((listing) => listing.entries)}
-            onSelectSession={(id) => setActiveSessionId(id)}
+            onSelectSession={selectSession}
             onOpenPicker={() => setFilePickerOpen(true)}
             onSwitchWorkspace={() => setProjectPickerOpen(true)}
             sideChat={{
@@ -1915,6 +3374,8 @@ function ChatHost() {
                 setValue((current) => (current ? `${current}\n${text}` : text)),
             }}
             sideChatRequest={sideChatRequest}
+            context={contextTabInfo}
+            contextTabRequest={contextTabRequest}
           />
         }
         settingsView={
@@ -1981,17 +3442,68 @@ function ChatHost() {
 }
 
 function PetHost() {
-  return <PetConsole />;
+  const [pinned, setPinned] = useState(false);
+
+  useEffect(() => {
+    const bridge = window.lunac;
+    if (!bridge?.isWindowPinned) {
+      return;
+    }
+    let active = true;
+    bridge
+      .isWindowPinned("pet-console")
+      .then((value) => {
+        if (active) {
+          setPinned(Boolean(value));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const togglePinned = useCallback(() => {
+    setPinned((current) => {
+      const next = !current;
+      void window.lunac
+        ?.setWindowPinned?.("pet-console", next)
+        ?.catch(() => undefined);
+      return next;
+    });
+  }, []);
+
+  return (
+    <PetConsole
+      pinned={pinned}
+      onTogglePin={togglePinned}
+      onMinimize={() => {
+        void window.lunac?.minimizeWindow?.("pet-console")?.catch(() => undefined);
+      }}
+      onClose={() => {
+        void window.lunac?.closeWindow?.("pet-console")?.catch(() => undefined);
+      }}
+    />
+  );
 }
 
 interface PreviewHostProps {
   modifiedFiles?: readonly string[];
   /** Bug 10: newest file touched by an AI tool; shown right after a write. */
   focusPath?: string;
+  /** Active workspace root for out-of-workspace prompt decisions. */
+  activeWorkspace?: string;
+  /** Wave 5.3 typed card navigation (file / directory / symbol / command / url). */
+  navigationTarget?: (CardTarget & { nonce: number }) | null;
   /** Absolute path of a chat attachment opened as its own tab. */
   externalPath?: string;
   externalRequestId?: number;
   projectRoot?: string;
+  /**
+   * Real sessions and their modified files, owned by `ChatHost`. When present
+   * the `会话` tab reads these instead of the `sandboxTree()` stub.
+   */
+  sessionProjects?: WorkspaceProject[];
   loadDirectory?: (path: string) => Promise<Array<{ name: string; path: string; isDir: boolean }>>;
   onSelectSession?: (sessionId: string) => void;
   /** `更换工作区` in the tree header opens the workspace (directory) picker. */
@@ -2001,25 +3513,37 @@ interface PreviewHostProps {
   /** Side chat surfaces inside the workspace as its own tab. */
   sideChat?: PreviewSideChatBinding;
   sideChatRequest?: PreviewSideChatRequest;
+  /** Snapshot shown by the 上下文 tab. */
+  context?: ContextTabData;
+  /** Nonce that focuses the 上下文 tab when the composer capsule is clicked. */
+  contextTabRequest?: { nonce?: number };
 }
 
 function PreviewHost({
   modifiedFiles = [],
   focusPath = "",
+  activeWorkspace = "",
+  navigationTarget = null,
   externalPath = "",
   externalRequestId,
   projectRoot = "",
+  sessionProjects,
   loadDirectory,
   onSelectSession,
   onSwitchWorkspace,
   onOpenPicker,
   sideChat,
   sideChatRequest,
+  context,
+  contextTabRequest,
 }: PreviewHostProps) {
   const { handshake, client } = useDaemonConnection();
   const [projects, setProjects] = useState<WorkspaceProject[]>([]);
   const [hunks, setHunks] = useState<ChangeReviewFile[]>([]);
   const startedTerminals = useRef(new Set<string>());
+  // 会话信息（伪终端 / 管道模式）缓存：同一 tab 只 start 一次，但每次挂载都
+  // 需要拿它来决定界面上要不要标注「管道模式」。
+  const terminalInfo = useRef(new Map<string, { mode?: string; warning?: string }>());
 
   // Bug 8: the native cmd.exe PTY has to exist before the socket expects
   // frames. The daemon keeps the first session per id alive, so only the first
@@ -2027,16 +3551,25 @@ function PreviewHost({
   // Rust side when the same id starts again.
   const ensureTerminalSession = useCallback(
     async (terminalId: string) => {
-      if (!client || startedTerminals.current.has(terminalId)) {
+      if (!client) {
         return;
+      }
+      if (startedTerminals.current.has(terminalId)) {
+        return terminalInfo.current.get(terminalId);
       }
       startedTerminals.current.add(terminalId);
       try {
-        await client.postJson("/api/terminal/start", {
+        const started = await client.postJson<{ ok?: boolean; mode?: string; warning?: string }>(
+          "/api/terminal/start",
+          {
           id: terminalId,
           cwd: projectRoot || undefined,
           shell: "cmd",
-        });
+          },
+        );
+        const info = { mode: started?.mode, warning: started?.warning };
+        terminalInfo.current.set(terminalId, info);
+        return info;
       } catch (error) {
         // Allow a later retry instead of silently keeping a dead tab.
         startedTerminals.current.delete(terminalId);
@@ -2044,6 +3577,23 @@ function PreviewHost({
       }
     },
     [client, projectRoot],
+  );
+
+  // Closing a terminal tab is the only thing that ends its shell: the daemon
+  // keeps the session when a socket drops, so re-opening the panel re-attaches
+  // to the same cmd.exe instead of showing [进程已退出].
+  const stopTerminalSession = useCallback(
+    (terminalId: string) => {
+      startedTerminals.current.delete(terminalId);
+      terminalInfo.current.delete(terminalId);
+      if (!client) {
+        return;
+      }
+      void client
+        .postJson("/api/terminal/stop", { id: terminalId })
+        .catch(() => undefined);
+    },
+    [client],
   );
 
   const computerUse = useMemo<ComputerUseDataSource | undefined>(() => {
@@ -2168,9 +3718,11 @@ function PreviewHost({
 
   return (
     <PreviewPanel
-      projects={projects}
+      projects={sessionProjects && sessionProjects.length > 0 ? sessionProjects : projects}
       projectRoot={projectRoot}
       focusPath={focusPath}
+      activeWorkspace={activeWorkspace || projectRoot}
+      navigationTarget={navigationTarget}
       externalPath={externalPath}
       externalRequestId={externalRequestId}
       loadDirectory={loadDirectory}
@@ -2181,6 +3733,8 @@ function PreviewHost({
       sideChat={sideChat}
       sideChatRequest={sideChatRequest}
       computerUse={computerUse}
+      context={context}
+      contextTabRequest={contextTabRequest}
       renderTerminal={
         handshake
           ? (visible, terminalId) => (
@@ -2194,6 +3748,7 @@ function PreviewHost({
             )
           : undefined
       }
+      onCloseTerminal={stopTerminalSession}
     />
   );
 }
@@ -2209,7 +3764,9 @@ const SEARCH_ENGINES = [
 function SettingsHost({ onClose }: { onClose?: () => void }) {
   const { client } = useDaemonConnection();
   const [autoStart, setAutoStart] = useState(false);
-  const [hotkey, setHotkey] = useState("Alt+Space");
+  // Matches `lunac-core::hotkey::DEFAULT_HOTKEY`; `Alt+Space` cannot be
+  // registered (it is the Windows system menu) and only ever showed a wrong value.
+  const [hotkey, setHotkey] = useState("Ctrl+Alt+Space");
   const [autoUpdate, setAutoUpdate] = useState(true);
   const [searchEngine, setSearchEngine] = useState("google");
   const [packs, setPacks] = useState<Array<{ id: string; name?: string; version?: string }>>([]);
@@ -2281,7 +3838,15 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
       const reg = (window.lunac as { registerHotkey?: (c: string) => Promise<boolean> } | undefined)
         ?.registerHotkey;
       if (reg) {
-        void reg(trimmed);
+        // Registration is the part that can actually fail (combo taken by another
+        // app). Say so instead of claiming a save the OS refused.
+        void reg(trimmed)
+          .then((registered) => {
+            if (registered === false) {
+              setStatusNote(`热键 ${trimmed} 注册失败，已被其他程序占用`);
+            }
+          })
+          .catch(() => undefined);
       }
       window.setTimeout(() => setStatusNote(""), 1800);
     },
@@ -2327,8 +3892,29 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
   }, [recordingHotkey, commitHotkey]);
 
   const checkUpdate = () => {
-    setStatusNote("已是最新版本 2.0.0");
-    window.setTimeout(() => setStatusNote(""), 1800);
+    const bridge = window.lunac as
+      | { checkUpdate?: () => Promise<{ latest?: boolean; version?: string } | null> }
+      | undefined;
+    const request = bridge?.checkUpdate;
+    if (!request) {
+      // No update service is wired yet. Say so instead of claiming a version.
+      setStatusNote("当前版本暂未接入在线更新检查");
+      window.setTimeout(() => setStatusNote(""), 2400);
+      return;
+    }
+    setStatusNote("正在检查更新...");
+    void request()
+      .then((result) => {
+        if (result?.latest) {
+          setStatusNote(result.version ? `已是最新版本 ${result.version}` : "已是最新版本");
+        } else if (result?.version) {
+          setStatusNote(`发现新版本 ${result.version}`);
+        } else {
+          setStatusNote("已完成更新检查");
+        }
+      })
+      .catch(() => setStatusNote("更新检查未能完成，请检查网络后重试"))
+      .finally(() => window.setTimeout(() => setStatusNote(""), 2400));
   };
 
   const toggleAutoUpdate = () => {
@@ -2377,7 +3963,6 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
         <div className="lunac-settings-open-row">
           <span className="lunac-settings-row__label">更新</span>
           <span className="lunac-settings-row__actions">
-            <span className="lunac-settings-version">当前版本 2.0.0</span>
             <button type="button" className="lunac-settings-pill-btn" onClick={checkUpdate}>
               检查更新
             </button>
@@ -2392,10 +3977,19 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
           </span>
         </label>
 
-        <div className="lunac-settings-open-row lunac-settings-open-row--spaced">
-          <span className="lunac-settings-row__label">数据目录</span>
-          <span className="lunac-settings-version">{dataDir || "当前安装目录"}</span>
-        </div>
+        <details className="lunac-settings-details">
+          <summary>详情与开发者信息</summary>
+          <div className="lunac-settings-details__body">
+            <div className="lunac-settings-open-row">
+              <span className="lunac-settings-row__label">当前版本</span>
+              <span className="lunac-settings-version">2.0.0</span>
+            </div>
+            <div className="lunac-settings-open-row">
+              <span className="lunac-settings-row__label">数据目录</span>
+              <span className="lunac-settings-version">{dataDir || "当前安装目录"}</span>
+            </div>
+          </div>
+        </details>
         {statusNote ? <div className="lunac-settings-note">{statusNote}</div> : null}
       </div>
     </section>

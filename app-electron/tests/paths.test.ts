@@ -4,13 +4,11 @@ import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 
 import {
-  agentCandidates,
   daemonCandidates,
   daemonEnv,
   ensureDataLayout,
   isFile,
   readPendingExtensions,
-  resolveAgent,
   resolveDaemon,
 } from "../src/main/paths";
 
@@ -66,37 +64,10 @@ describe("daemonEnv", () => {
     const parts = (env[key] ?? "").split(path.delimiter);
     expect(parts[0]).toBe(path.dirname(exe));
     expect(parts[1]).toBe(path.resolve(appPath, "../lunac-daemon/target/debug"));
-    expect(parts[2]).toBe(path.resolve(appPath, "../mingw64/bin"));
+    expect(parts[2]).toBe(path.resolve(appPath, "../../toolchains/mingw64/bin"));
+    expect(parts[3]).toBe(path.resolve(appPath, "../mingw64/bin"));
     expect(parts).toContain("C:\\original");
     expect(env.LUNAC_DATA_DIR).toBe("D:/lunac-data");
-  });
-});
-
-describe("resolveAgent", () => {
-  it("prefers resources/agent.exe over a loose root copy", () => {
-    const root = path.join(base, "agent-root");
-    const resources = path.join(root, "resources");
-    mkdirSync(resources, { recursive: true });
-    writeFileSync(path.join(root, "agent.exe"), "legacy");
-    writeFileSync(path.join(resources, "agent.exe"), "packaged");
-
-    const candidates = agentCandidates(root, path.join(base, "app"), resources);
-    expect(candidates[0]).toBe(path.join(resources, "agent.exe"));
-    expect(resolveAgent(root, path.join(base, "app"), resources, "")).toBe(
-      path.join(resources, "agent.exe"),
-    );
-  });
-
-  it("falls back to the loose root copy for dev or legacy layouts", () => {
-    const root = path.join(base, "agent-legacy");
-    mkdirSync(root, { recursive: true });
-    writeFileSync(path.join(root, "agent.exe"), "legacy");
-    const resources = path.join(root, "resources");
-    mkdirSync(resources, { recursive: true });
-
-    expect(resolveAgent(root, path.join(base, "app"), resources, "")).toBe(
-      path.join(root, "agent.exe"),
-    );
   });
 });
 

@@ -14,6 +14,7 @@ import {
 } from "react";
 
 import { HoverRevealButton } from "../../components/HoverRevealButton";
+import { daemonPostJson } from "../../api/daemonBridge";
 import {
   UniversalSearch,
   UniversalSearchTrigger,
@@ -28,13 +29,16 @@ import {
   TabBar,
   SIDE_CHAT_TAB,
   COMPUTER_USE_TAB,
+  CONTEXT_TAB,
   reorderPreviewTabs,
   withSideChatTab,
   withComputerUseTab,
+  withContextTab,
   tabTitleFromPath,
   type PreviewTab,
   type PreviewTabKind,
 } from "./TabBar";
+import { ContextTab, type ContextTabData } from "./ContextTab";
 import {
   ComputerUsePanel,
   type ComputerUseDataSource,
@@ -48,14 +52,28 @@ import {
   WorkspaceTree,
   type WorkspaceDirectoryEntry,
   type WorkspaceProject,
+  type WorkspaceTreeView,
 } from "./WorkspaceTree";
+import {
+  isPathInsideWorkspace,
+  type CardTarget,
+  type CardTargetType,
+} from "../chat/ChatStream";
 import {
   MonacoDiffView,
   computeLineDiff,
   diffHunkRanges,
 } from "./MonacoDiffView";
+import { ImagePreview, isPreviewImagePath } from "./ImagePreview";
+import { TextFilePreview } from "./TextFilePreview";
 
-export type PreviewAction = "file" | "file-ops" | "terminal" | "session" | "side-chat";
+export type PreviewAction =
+  | "file"
+  | "file-ops"
+  | "terminal"
+  | "session"
+  | "side-chat"
+  | "context";
 
 export const DEFAULT_PREVIEW_STORAGE_KEY = "lunac.preview.state";
 export const PREVIEW_TREE_WIDTH_KEY = "lunac.preview.treeWidth";
@@ -165,13 +183,7 @@ export function isAbsoluteTarget(path: string): boolean {
  * never modified); an out-of-workspace file still opens as its own tab.
  */
 export function isPathInsideRoot(path: string, root: string): boolean {
-  const normalize = (value: string) => value.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-  const target = normalize(path);
-  const base = normalize(root);
-  if (!target || !base) {
-    return false;
-  }
-  return target === base || target.startsWith(`${base}/`);
+  return isPathInsideWorkspace(path, root);
 }
 
 /**
@@ -314,6 +326,13 @@ export interface PreviewPanelProps {
   projectRoot?: string;
   /** Bug 10: file an AI tool just wrote; opened as a tab when it changes. */
   focusPath?: string;
+  /** Active workspace root; overrides `projectRoot` for containment checks. */
+  activeWorkspace?: string;
+  /**
+   * Wave 5.3 typed navigation from a chat card. `file` opens a tab at `line`,
+   * `directory` switches the tree to `全部文件` and expands its ancestors.
+   */
+  navigationTarget?: (CardTarget & { nonce?: number }) | null;
   /**
    * Absolute path of a chat attachment to open as a standalone tab. Pair it
    * with `externalRequestId` so the same path can be opened twice.
@@ -345,6 +364,12 @@ export interface PreviewPanelProps {
   /** Mounts the real terminal inside the embedded bottom drawer. */
   renderTerminal?: (visible: boolean, terminalId: string) => ReactNode;
   /**
+   * Closing a terminal tab is the ONLY thing that ends its shell. The daemon
+   * keeps a session alive when a socket disconnects (re-mount / panel toggle
+   * must re-attach to the same cmd.exe), so the tab close has to say so.
+   */
+  onCloseTerminal?: (terminalId: string) => void;
+  /**
    * Side chat surface: `controller` comes from WindowRouter so the transcript
    * survives closings; the rest wires the composer and quoting.
    */
@@ -352,6 +377,13 @@ export interface PreviewPanelProps {
   /** Selection-capsule request: switch to 侧对话 with this excerpt prefilled. */
   sideChatRequest?: PreviewSideChatRequest;
   computerUse?: ComputerUseDataSource;
+  /** Snapshot rendered by the 上下文 tab. */
+  context?: ContextTabData;
+  /** Bumped by the composer's right hover capsule to open 上下文. */
+  contextTabRequest?: { nonce?: number };
+  onCompactContext?: () => void;
+  onTrimToolOutputs?: () => void;
+  onExportContext?: () => void;
   className?: string;
 }
 
@@ -423,6 +455,14 @@ function ActionIcon({ action }: { action: PreviewAction }) {
         <path d="M5.5 9.5h5M5.5 13h3.5" />
       </>
     ),
+    context: (
+      <>
+        <path d="M4 5h16" />
+        <path d="M4 10h10" />
+        <path d="M4 15h13" />
+        <path d="M4 20h7" />
+      </>
+    ),
   };
   return (
     <svg
@@ -447,22 +487,12 @@ const ACTION_LABELS: Record<PreviewAction, string> = {
   terminal: "终端",
   session: "计算机使用",
   "side-chat": "侧对话",
+  context: "上下文",
 };
 
-/** Minimal daemon bridge for the file-operation menu; falls back to `fetch`. */
+/** Daemon POST for the file-operation menu, loopback handshake aware. */
 async function postDaemon(route: string, body: Record<string, unknown>): Promise<void> {
-  const host = window.lunac as
-    | { postJson?: <T>(route: string, body: unknown) => Promise<T> }
-    | undefined;
-  if (host?.postJson) {
-    await host.postJson(route, body);
-    return;
-  }
-  await fetch(route, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+  await daemonPostJson(route, body);
 }
 
 export async function copyTextToClipboard(text: string): Promise<void> {
@@ -476,6 +506,8 @@ export function PreviewPanel({
   projects = [],
   projectRoot = "",
   focusPath = "",
+  activeWorkspace = "",
+  navigationTarget = null,
   externalPath = "",
   externalRequestId,
   loadDirectory,
@@ -496,9 +528,15 @@ export function PreviewPanel({
   searchShortcut = true,
   renderTab,
   renderTerminal,
+  onCloseTerminal,
   sideChat,
   sideChatRequest,
   computerUse,
+  context,
+  contextTabRequest,
+  onCompactContext,
+  onTrimToolOutputs,
+  onExportContext,
   className,
 }: PreviewPanelProps) {
   const bootstrap = useRef<PreviewTabState | null>(null);
@@ -539,6 +577,23 @@ export function PreviewPanel({
   const [treeReloadToken, setTreeReloadToken] = useState(0);
   /** Local accept/reject results per reviewed file, keyed by absolute path. */
   const [reviewEdits, setReviewEdits] = useState<Record<string, string>>({});
+  /** Wave 5.3: mounted out-of-workspace paths (`额外` is hidden while empty). */
+  const [externalItems, setExternalItems] = useState<string[]>([]);
+  const [externalPrompt, setExternalPrompt] = useState<
+    { target: string; type: CardTargetType; line?: number } | null
+  >(null);
+  /** `command` targets: a read-only inspector instead of opening a fake tab. */
+  const [commandInspector, setCommandInspector] = useState<string | null>(null);
+  const [treeFocus, setTreeFocus] = useState<{ path: string; nonce: number }>({
+    path: "",
+    nonce: 0,
+  });
+  const [treeViewRequest, setTreeViewRequest] = useState<
+    { view: WorkspaceTreeView; nonce: number } | null
+  >(null);
+  const navigationNonceRef = useRef(0);
+  const treeRequestRef = useRef(0);
+  const workspaceRoot = (activeWorkspace || projectRoot || "").trim();
 
   const openSearch = () => {
     if (onOpenSearch) {
@@ -583,6 +638,15 @@ export function PreviewPanel({
   const activeTab = tabs.find((tab) => tab.id === activeId) ?? tabs[0] ?? { ...WORKSPACE_TAB };
   const sideChatOpen = Boolean(sideChat) && activeTab.kind === "side-chat";
   const computerUseActive = activeTab.kind === "computer-use";
+  /**
+   * Images never reach Monaco: a `.png` or a ShareX `.bmp` screenshot would
+   * only render binary gibberish. Workspace files and out-of-workspace
+   * attachments both land on the same native viewer.
+   */
+  const activeImagePath =
+    activeTab.kind === "file" && isPreviewImagePath(activeTab.target ?? "")
+      ? (activeTab.target ?? "")
+      : "";
 
   /** Modified-file review data for one tab, or null when it is not changed. */
   const reviewFor = (tab: PreviewTab) => {
@@ -672,6 +736,27 @@ export function PreviewPanel({
     setActiveId(COMPUTER_USE_TAB.id);
   };
 
+  /**
+   * The composer's right hover capsule asks for the 上下文 tab. The same tab is
+   * reused, so repeated requests simply focus it again.
+   */
+  const openContextTab = () => {
+    setMenu(null);
+    setTabs((current) => visiblePreviewTabs(withContextTab(current)));
+    setActiveId(CONTEXT_TAB.id);
+  };
+
+  const contextRequestRef = useRef(0);
+  useEffect(() => {
+    const nonce = contextTabRequest?.nonce ?? 0;
+    if (nonce <= contextRequestRef.current) {
+      return;
+    }
+    contextRequestRef.current = nonce;
+    openContextTab();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [contextTabRequest?.nonce]);
+
   const openSideChatRef = useRef(openSideChat);
   openSideChatRef.current = openSideChat;
 
@@ -700,6 +785,137 @@ export function PreviewPanel({
     setMenu(null);
   };
 
+  const openUrlTab = (url: string) => {
+    const id = `url:${url}`;
+    setTabs((current) =>
+      visiblePreviewTabs(
+        current.some((tab) => tab.id === id)
+          ? current
+          : [...current, { id, title: `预览 ${tabTitleFromPath(url)}`, kind: "url", target: url }],
+      ),
+    );
+    setActiveId(id);
+  };
+
+  /**
+   * Routes one typed card target. Directories stay inside the tree (expanded +
+   * highlighted); files/symbols open a tab at the requested line; commands open
+   * the terminal inspector; URLs open their preview tab.
+   */
+  const openNavigationTarget = (target: CardTarget) => {
+    const value = target.target.trim();
+    if (!value) {
+      return;
+    }
+    if (target.type === "directory") {
+      setSidebarVisible(true);
+      setTreeFocus((current) => ({ path: value, nonce: current.nonce + 1 }));
+      return;
+    }
+    if (target.type === "command") {
+      setCommandInspector(value);
+      return;
+    }
+    if (target.type === "url") {
+      openUrlTab(value);
+      return;
+    }
+    openFile(value);
+    if (target.line !== undefined) {
+      onOpenDiff?.(value, target.line);
+    }
+  };
+
+  const navigationNonce = navigationTarget?.nonce;
+  useEffect(() => {
+    if (!navigationTarget) {
+      return;
+    }
+    const value = navigationTarget.target.trim();
+    if (!value) {
+      return;
+    }
+    // A missing nonce still fires once for the initial prop.
+    const nonce = navigationTarget.nonce ?? navigationNonceRef.current + 1;
+    if (nonce <= navigationNonceRef.current) {
+      return;
+    }
+    navigationNonceRef.current = nonce;
+    const outside =
+      (navigationTarget.type === "file" || navigationTarget.type === "directory") &&
+      Boolean(workspaceRoot) &&
+      !isPathInsideWorkspace(value, workspaceRoot);
+    if (outside) {
+      setExternalPrompt({
+        target: value,
+        type: navigationTarget.type,
+        line: navigationTarget.line,
+      });
+      return;
+    }
+    openNavigationTarget(navigationTarget);
+    // The nonce is the request identity; the handlers are re-created per render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [navigationNonce]);
+
+  useEffect(() => {
+    if (!externalPrompt && commandInspector === null) {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setExternalPrompt(null);
+        setCommandInspector(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [externalPrompt, commandInspector]);
+
+  const mountExternalItem = (path: string) => {
+    const value = path.trim();
+    if (!value) {
+      return;
+    }
+    setExternalItems((current) => {
+      const key = value.replace(/\\/g, "/").toLowerCase();
+      if (current.some((item) => item.replace(/\\/g, "/").toLowerCase() === key)) {
+        return current;
+      }
+      return [...current, value];
+    });
+    setSidebarVisible(true);
+    treeRequestRef.current += 1;
+    setTreeViewRequest({ view: "external", nonce: treeRequestRef.current });
+  };
+
+  /** `直接打开`: leave the workspace tree untouched and open the path standalone. */
+  const openExternalDirect = () => {
+    const pending = externalPrompt;
+    setExternalPrompt(null);
+    if (!pending) {
+      return;
+    }
+    if (pending.type === "directory") {
+      void postDaemon("/api/core/fs/reveal", { path: pending.target }).catch(() => {});
+      return;
+    }
+    openFile(pending.target);
+    if (pending.line !== undefined) {
+      onOpenDiff?.(pending.target, pending.line);
+    }
+  };
+
+  /** `挂载到额外分类`: mount the path and focus the hidden-from-empty tab. */
+  const mountExternalPrompt = () => {
+    const pending = externalPrompt;
+    if (!pending) {
+      return;
+    }
+    setExternalPrompt(null);
+    mountExternalItem(pending.target);
+  };
+
   const toggleTerminal = () => {
     if (terminalOpen) {
       setTerminalOpen(false);
@@ -716,18 +932,17 @@ export function PreviewPanel({
   };
 
   const closeTerminal = (id: string) => {
-    setTerminalTabs((current) => {
-      const index = current.findIndex((terminal) => terminal.id === id);
-      const next = current.filter((terminal) => terminal.id !== id);
-      if (next.length === 0) {
-        setTerminalOpen(false);
-        setActiveTerminalId("");
-      } else if (activeTerminalId === id) {
-        const fallback = next[Math.max(0, index - 1)] ?? next[0];
-        setActiveTerminalId(fallback.id);
-      }
-      return next;
-    });
+    const index = terminalTabs.findIndex((terminal) => terminal.id === id);
+    const next = terminalTabs.filter((terminal) => terminal.id !== id);
+    if (next.length === 0) {
+      setTerminalOpen(false);
+      setActiveTerminalId("");
+    } else if (activeTerminalId === id) {
+      const fallback = next[Math.max(0, index - 1)] ?? next[0];
+      setActiveTerminalId(fallback.id);
+    }
+    setTerminalTabs(next);
+    onCloseTerminal?.(id);
   };
 
   const closeTab = (id: string) => {
@@ -915,6 +1130,19 @@ export function PreviewPanel({
         </div>
       );
     }
+    if (action === "context") {
+      return (
+        <div className="lunac-preview-panel__action" key={action}>
+          <HoverRevealButton
+            icon={<ActionIcon action={action} />}
+            label={ACTION_LABELS[action]}
+            tooltip={ACTION_LABELS[action]}
+            active={activeTab.kind === "context"}
+            onPressed={openContextTab}
+          />
+        </div>
+      );
+    }
     const expanded =
       action === "terminal"
         ? terminalVisible
@@ -995,9 +1223,9 @@ export function PreviewPanel({
     >
       <header className="lunac-preview-panel__top">
         <div className="lunac-preview-panel__actions">
-          {(["file", "file-ops", "terminal", "session", "side-chat"] as PreviewAction[]).map(
-            actionButton,
-          )}
+          {(
+            ["file", "file-ops", "terminal", "session", "side-chat", "context"] as PreviewAction[]
+          ).map(actionButton)}
         </div>
         <div className="lunac-preview-panel__search">
           <UniversalSearchTrigger
@@ -1118,6 +1346,11 @@ export function PreviewPanel({
               onCopyPath={copyPath}
               onCopy={copyFile}
               onDelete={deletePath}
+              externalItems={externalItems}
+              onClearExternal={() => setExternalItems([])}
+              focusPath={treeFocus.path}
+              focusNonce={treeFocus.nonce}
+              viewRequest={treeViewRequest}
             />
             <div
               className="lunac-preview-panel__tree-resizer"
@@ -1171,6 +1404,13 @@ export function PreviewPanel({
                 />
               ) : activeTab.kind === "computer-use" ? (
                 <ComputerUsePanel source={computerUse} />
+              ) : activeTab.kind === "context" ? (
+                <ContextTab
+                  data={context}
+                  onCompact={onCompactContext}
+                  onTrimToolOutputs={onTrimToolOutputs}
+                  onExport={onExportContext}
+                />
               ) : activeTab.kind === "workspace" ? (
                 <div className="lunac-preview-panel__empty">
                   <div className="lunac-preview-panel__empty-text">
@@ -1197,6 +1437,8 @@ export function PreviewPanel({
                 </div>
               ) : renderTab ? (
                 renderTab(activeTab)
+              ) : activeImagePath ? (
+                <ImagePreview path={activeImagePath} />
               ) : activeReview ? (
                 <MonacoDiffView
                   path={activeTab.target || activeTab.title}
@@ -1215,6 +1457,8 @@ export function PreviewPanel({
                     }
                   }}
                 />
+              ) : activeTab.kind === "file" && activeTab.target ? (
+                <TextFilePreview path={activeTab.target} />
               ) : (
                 <div className="lunac-preview-panel__file-placeholder">
                   {activeTab.target || activeTab.title}
@@ -1285,8 +1529,13 @@ export function PreviewPanel({
                       {renderTerminal ? (
                         renderTerminal(terminal.id === activeTerminalId, terminal.id)
                       ) : (
-                        <div className="lunac-preview-terminal__hint">
-                          <span className="lunac-preview-terminal__prompt">PS D:\workspace&gt;</span>
+                        // No daemon handshake means no PTY can exist. Showing a
+                        // fake prompt here is what made the pane look like a
+                        // working terminal that ignored every keystroke.
+                        <div className="lunac-preview-terminal__hint" role="status">
+                          <span className="lunac-preview-terminal__prompt">
+                            终端不可用：本地守护进程未连接
+                          </span>
                           <span className="lunac-preview-terminal__cursor" aria-hidden="true" />
                         </div>
                       )}
@@ -1298,6 +1547,74 @@ export function PreviewPanel({
           </div>
         </div>
       </div>
+
+      {/*
+        Wave 5.3: clicking a path outside the active workspace never uses a
+        native `confirm()`. This in-app dialog offers a direct open or mounting
+        the path into the 额外 category.
+      */}
+      {externalPrompt ? (
+        <div
+          className="lunac-preview-modal"
+          data-testid="external-path-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label="工作区外路径"
+        >
+          <div className="lunac-preview-modal__panel">
+            <div className="lunac-preview-modal__title">该路径不在当前工作区内</div>
+            <div className="lunac-preview-modal__path" title={externalPrompt.target}>
+              {externalPrompt.target}
+            </div>
+            <div className="lunac-preview-modal__hint">
+              选择直接打开，或挂载到「额外」分类以便稍后回到这里。
+            </div>
+            <div className="lunac-preview-modal__actions">
+              <button
+                type="button"
+                className="lunac-preview-modal__action"
+                data-testid="external-path-direct"
+                onClick={openExternalDirect}
+              >
+                直接打开
+              </button>
+              <button
+                type="button"
+                className="lunac-preview-modal__action"
+                data-primary="true"
+                data-testid="external-path-mount"
+                onClick={mountExternalPrompt}
+              >
+                挂载到「额外」分类
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {commandInspector ? (
+        <div
+          className="lunac-preview-modal"
+          data-testid="command-inspector"
+          role="dialog"
+          aria-modal="true"
+          aria-label="命令详情"
+        >
+          <div className="lunac-preview-modal__panel">
+            <div className="lunac-preview-modal__title">命令</div>
+            <pre className="lunac-preview-modal__code">{commandInspector}</pre>
+            <div className="lunac-preview-modal__actions">
+              <button
+                type="button"
+                className="lunac-preview-modal__action"
+                onClick={() => setCommandInspector(null)}
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {!onOpenSearch ? (
         <UniversalSearch

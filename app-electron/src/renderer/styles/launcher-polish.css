@@ -1,0 +1,110 @@
+/**
+ * Launcher polish layer (Launcher items 1-3).
+ *
+ * Loaded from `LauncherWindow.tsx` after the base launcher styles, so every rule
+ * here refines an existing class. Contract: only `--lunac-*` custom properties,
+ * no `<select>` styling, and no per-container scrollbar overrides.
+ */
+
+/* DWM hardening: the launcher window is transparent + frameless, so the 56px
+   mascot strip above the search bar must never paint its own backing surface
+   (an opaque backdrop or `backdrop-filter` there reads as a black bar). */
+.lunac-launcher,
+.lunac-launcher-stage,
+.lunac-mascot {
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+/* Item 1: real Windows shell icons (apps, files, folders, .lnk, .exe, images). */
+.lunac-launcher__shell-icon {
+  display: block;
+  width: 22px;
+  height: 22px;
+  object-fit: contain;
+  border-radius: var(--lunac-radius-xs, 4px);
+  filter: none;
+}
+
+.lunac-launcher__badge[data-kind="file"] .lunac-launcher__shell-icon,
+.lunac-launcher__badge[data-kind="app"] .lunac-launcher__shell-icon {
+  width: 22px;
+  height: 22px;
+}
+
+/* Detailed search preview: large shell icon or real image thumbnail. */
+.lunac-launcher__detail-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 56px;
+  height: 56px;
+  border-radius: var(--lunac-radius-md, 10px);
+  background: var(--lunac-surface-2);
+  overflow: hidden;
+}
+
+.lunac-launcher__detail-icon .lunac-launcher__shell-icon,
+.lunac-launcher__detail-icon svg {
+  width: 32px;
+  height: 32px;
+}
+
+.lunac-launcher__detail-icon[data-thumbnail="true"] {
+  width: 96px;
+  height: 72px;
+  background: var(--lunac-surface-1);
+}
+
+.lunac-launcher__detail-thumb {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.lunac-launcher__detail-icon-skeleton {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  opacity: 0.65;
+}
+
+/* Item 3: v2-style subtitle reveal. Collapsed rows lose the dim second line. */
+.lunac-launcher__row .lunac-launcher__subtitle[data-reveal="true"] {
+  display: block;
+  max-height: 0;
+  margin-top: 0;
+  opacity: 0;
+  overflow: hidden;
+  transition:
+    max-height 160ms ease,
+    opacity 160ms ease,
+    margin-top 160ms ease;
+}
+
+.lunac-launcher__row:hover .lunac-launcher__subtitle[data-reveal="true"],
+.lunac-launcher__row[data-active="true"] .lunac-launcher__subtitle[data-reveal="true"],
+.lunac-launcher__row[aria-selected="true"] .lunac-launcher__subtitle[data-reveal="true"],
+.lunac-launcher__row[data-selected="true"] .lunac-launcher__subtitle[data-reveal="true"] {
+  max-height: 22px;
+  margin-top: 2px;
+  opacity: 1;
+}
+
+/* The active row keeps a calm single-line baseline before the reveal lands. */
+.lunac-launcher__row .lunac-launcher__title {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lunac-launcher__row .lunac-launcher__subtitle[data-reveal="true"] {
+    transition: none;
+  }
+}

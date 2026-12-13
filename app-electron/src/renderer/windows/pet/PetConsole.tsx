@@ -1,19 +1,29 @@
 /**
- * Desktop Pet Console (EM-17): model debug, hotkeys, preset motions, proactive
- * reactions, voice/ASR and the pet persona selector (`#selPetPersona`).
+ * Desktop Pet Console (EM-17): model transform debug, hotkeys, preset motions
+ * and motion chains, proactive reactions, voice (GPT-SoVITS) and the pet
+ * persona selector (`#selPetPersona`).
+ *
+ * Layout is a single vertical column — header, fixed transform panel, the six
+ * horizontal tabs, then a scrollable pane — styled by `styles/pet.css`.
  */
 
-import { useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+
+import "../../styles/pet.css";
+
+import { daemonGetJson, daemonPostJson, loadDaemonPickerEntries } from "../../api/daemonBridge";
+import { WindowHeader } from "../../components/WindowHeader";
+import { FilePickerModal, type FilePickerListing } from "../chat/FilePickerModal";
 
 export type PetTab = "debug" | "hotkey" | "motion" | "proactive" | "voice" | "persona";
 
 export const PET_CONSOLE_TABS: ReadonlyArray<{ id: PetTab; label: string }> = [
-  { id: "debug", label: "模型调试" },
+  { id: "debug", label: "调试" },
   { id: "hotkey", label: "热键" },
-  { id: "motion", label: "预设动作" },
-  { id: "proactive", label: "主动反应" },
-  { id: "voice", label: "语音朗读" },
-  { id: "persona", label: "桌宠人格" },
+  { id: "motion", label: "动作" },
+  { id: "proactive", label: "主动" },
+  { id: "voice", label: "语音" },
+  { id: "persona", label: "人格" },
 ];
 
 export interface PetConfigState {
@@ -21,6 +31,8 @@ export interface PetConfigState {
   model?: string;
   scale?: number;
   rotation?: number;
+  offsetX?: number;
+  offsetY?: number;
   clickThrough?: boolean;
   topmost?: boolean;
   visible?: boolean;
@@ -49,11 +61,23 @@ export interface PetHotkeyEntry {
   id: string;
   label: string;
   combo: string;
+  action?: string;
+  actionId?: string;
+  enabled?: boolean;
 }
 
 export interface PetMotionEntry {
   id: string;
   name: string;
+  /** Seconds; the progress bar falls back to a nominal length. */
+  duration?: number;
+  loop?: boolean;
+}
+
+export interface PetChainEntry {
+  id: string;
+  name: string;
+  steps?: string[];
 }
 
 export interface PetPersonaOption {
@@ -69,9 +93,16 @@ export interface PetConsoleProps {
   voice?: VoiceSettings;
   hotkeys?: PetHotkeyEntry[];
   motions?: PetMotionEntry[];
+  chains?: PetChainEntry[];
   personas?: PetPersonaOption[];
   activePetPersonaId?: string;
   startupHotkeyResume?: boolean;
+  /** Set false to keep the console fully presentational (host owns the daemon). */
+  standalone?: boolean;
+  /** Top-right `置顶` control state, owned by the host window. */
+  pinned?: boolean;
+  onTogglePin?: () => void;
+  onMinimize?: () => void;
   onClose?: () => void;
   onConfigChange?: (patch: PetConfigState) => void;
   onProactiveChange?: (settings: ProactiveSettings) => void;
@@ -79,8 +110,54 @@ export interface PetConsoleProps {
   onHotkeyResumeChange?: (enabled: boolean) => void;
   onPersonaChange?: (id: string) => void;
   onRunMotion?: (id: string) => void;
+  onRunChain?: (id: string) => void;
+  onHotkeysChange?: (hotkeys: PetHotkeyEntry[]) => void;
   onPickModel?: () => void;
   onPickImage?: () => void;
+}
+
+/** Directory listing for `FilePickerModal`, served by the daemon fs core. */
+export async function loadPetPickerEntries(path: string): Promise<FilePickerListing> {
+  return loadDaemonPickerEntries(path);
+}
+
+async function petGet<T>(route: string): Promise<T> {
+  return daemonGetJson<T>(route);
+}
+
+async function petPost<T>(route: string, body: unknown): Promise<T> {
+  return daemonPostJson<T>(route, body ?? {});
+}
+
+interface PetStateResponse {
+  ok?: boolean;
+  config?: PetConfigState;
+  proactive?: ProactiveSettings;
+  voice?: VoiceSettings;
+  persona?: { activePetPersonaId?: string; startupHotkeyResume?: boolean };
+}
+
+/** Answer of `POST /api/pet/config`; the daemon may report a resolved model. */
+interface PetConfigResponse {
+  ok?: boolean;
+  config?: PetConfigState;
+  /** Absolute `.model3.json` the daemon resolved from a model folder. */
+  resolvedModel?: string;
+  /** Path exists and the daemon accepted it. */
+  valid?: boolean;
+}
+
+/** The preload bridge exposes the Live2D display window as optional methods. */
+type PetBridge = {
+  openPetWindow?: (config: unknown) => Promise<unknown>;
+  updatePetWindow?: (config: unknown) => Promise<unknown>;
+  dispatchPetMessage?: (message: { type: string; id?: string }) => Promise<unknown>;
+  /** B-PET-3: focuses / opens the in-pet chatbar. */
+  openPetChat?: () => Promise<unknown>;
+};
+
+function petBridge(): PetBridge | undefined {
+  return (window.lunac as unknown as PetBridge | undefined) ?? undefined;
 }
 
 const DEFAULT_PROACTIVE: ProactiveSettings = {
@@ -100,16 +177,504 @@ const DEFAULT_VOICE: VoiceSettings = {
   asr: false,
 };
 
+/** The eight hotkey action kinds; the custom dropdown lists exactly these. */
+const HOTKEY_ACTIONS: ReadonlyArray<{ id: string; label: string }> = [
+  { id: "expression", label: "表情" },
+  { id: "motion", label: "动作" },
+  { id: "chain", label: "动作链" },
+  { id: "toggleVisible", label: "切换显示" },
+  { id: "toggleClickThrough", label: "切换穿透" },
+  { id: "resetParams", label: "重置形变" },
+  { id: "speak", label: "朗读" },
+  { id: "custom", label: "自定义" },
+];
+
+const VOICE_ENGINES: ReadonlyArray<{ id: string; label: string }> = [
+  { id: "gpt-sovits", label: "GPT-SoVITS" },
+  { id: "edge-tts", label: "Edge TTS" },
+  { id: "system", label: "系统语音" },
+];
+
+const VOICE_DEFAULTS = {
+  engine: "gpt-sovits",
+  endpoint: "http://127.0.0.1:9880",
+  refAudio: "",
+  refText: "",
+  steps: 4,
+  language: "all_zh",
+  device: "vulkan",
+  autostart: true,
+  typingSpeed: 2.5,
+};
+
+/** Fallback parameter set used when the daemon has no model loaded yet. */
+const FALLBACK_PARAMS: ReadonlyArray<{ id: string; name: string; value: number }> = [
+  { id: "ParamAngleX", name: "ParamAngleX", value: 0 },
+  { id: "ParamAngleY", name: "ParamAngleY", value: 0 },
+  { id: "ParamAngleZ", name: "ParamAngleZ", value: 0 },
+  { id: "ParamEyeLOpen", name: "ParamEyeLOpen", value: 1 },
+  { id: "ParamEyeROpen", name: "ParamEyeROpen", value: 1 },
+  { id: "ParamEyeBallX", name: "ParamEyeBallX", value: 0 },
+  { id: "ParamEyeBallY", name: "ParamEyeBallY", value: 0 },
+  { id: "ParamBrowLY", name: "ParamBrowLY", value: 0 },
+  { id: "ParamBrowRY", name: "ParamBrowRY", value: 0 },
+  { id: "ParamMouthOpenY", name: "ParamMouthOpenY", value: 0 },
+  { id: "ParamMouthForm", name: "ParamMouthForm", value: 0 },
+  { id: "ParamBodyAngleX", name: "ParamBodyAngleX", value: 0 },
+];
+
+interface ParamRow {
+  id: string;
+  name: string;
+  value: number;
+  def: number;
+}
+
+interface ParamAlias {
+  alias?: string;
+  note?: string;
+}
+
+/** Which picker is open; `voice` imports the GPT-SoVITS reference wav. */
+type PickerKind = "model" | "image" | "voice";
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function fillPercent(value: number, min: number, max: number): string {
+  const span = max - min || 1;
+  return `${clamp(((value - min) / span) * 100, 0, 100)}%`;
+}
+
+function pad2(value: number): string {
+  return String(Math.floor(value)).padStart(2, "0");
+}
+
+function clockOf(seconds: number): string {
+  return `${pad2(seconds / 60)}:${pad2(seconds % 60)}`;
+}
+
+function comboOf(event: {
+  ctrlKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+  metaKey: boolean;
+  key: string;
+}): string | null {
+  if (["Control", "Alt", "Shift", "Meta", "Escape"].includes(event.key)) {
+    return null;
+  }
+  const parts: string[] = [];
+  if (event.ctrlKey) parts.push("Ctrl");
+  if (event.altKey) parts.push("Alt");
+  if (event.shiftKey) parts.push("Shift");
+  if (event.metaKey) parts.push("Super");
+  parts.push(event.key.length === 1 ? event.key.toUpperCase() : event.key);
+  return parts.join("+");
+}
+
+function hasOwn<T extends object>(record: T, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(record, key);
+}
+
+/* ------------------------------------------------------------------ */
+/* Inline SVG icon set (no emoji anywhere in this window)              */
+/* ------------------------------------------------------------------ */
+
+function Glyph({ children }: { children: ReactNode }) {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {children}
+    </svg>
+  );
+}
+
+const PencilIcon = () => (
+  <Glyph>
+    <path d="M4 20h4l10-10-4-4L4 16v4z" />
+    <path d="M13.5 6.5l4 4" />
+  </Glyph>
+);
+
+const PlayIcon = () => (
+  <Glyph>
+    <path d="M8 5.5l10 6.5-10 6.5z" fill="currentColor" />
+  </Glyph>
+);
+
+const StopIcon = () => (
+  <Glyph>
+    <rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" />
+  </Glyph>
+);
+
+const LoopIcon = () => (
+  <Glyph>
+    <path d="M4 9h13a3 3 0 0 1 0 6h-2" />
+    <path d="M7 6L4 9l3 3" />
+    <path d="M20 15H7a3 3 0 0 1 0-6h2" />
+    <path d="M17 18l3-3-3-3" />
+  </Glyph>
+);
+
+const TrashIcon = () => (
+  <Glyph>
+    <path d="M4 7h16" />
+    <path d="M9 7V5h6v2" />
+    <path d="M6 7l1 13h10l1-13" />
+    <path d="M10 11v6M14 11v6" />
+  </Glyph>
+);
+
+const PlusIcon = () => (
+  <Glyph>
+    <path d="M12 5v14M5 12h14" />
+  </Glyph>
+);
+
+const EyeIcon = ({ off = false }: { off?: boolean }) => (
+  <Glyph>
+    <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6z" />
+    <circle cx="12" cy="12" r="2.6" />
+    {off ? <path d="M4 20L20 4" /> : null}
+  </Glyph>
+);
+
+const CursorIcon = ({ off = false }: { off?: boolean }) => (
+  <Glyph>
+    <path d="M6 3l12 8-5 1.6-2 5.4z" fill="currentColor" stroke="none" />
+    {off ? <path d="M4 20L20 4" /> : null}
+  </Glyph>
+);
+
+/** B-PET-3: opens the in-pet chatbar (dialogue bubble, not an emoji). */
+const ChatIcon = () => (
+  <Glyph>
+    <path d="M4 5h16v11H9l-5 4z" />
+    <path d="M8 9h8M8 12.5h5" />
+  </Glyph>
+);
+
+const CaretIcon = () => (
+  <Glyph>
+    <path d="M6 9l6 6 6-6" />
+  </Glyph>
+);
+
+/* ------------------------------------------------------------------ */
+/* Small building blocks                                               */
+/* ------------------------------------------------------------------ */
+
+function ToggleSwitch({
+  on,
+  label,
+  onChange,
+}: {
+  on: boolean;
+  label?: string;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <button
+      type="button"
+      className="lunac-pet-switch"
+      role="switch"
+      aria-checked={on}
+      aria-label={label}
+      data-on={on ? "true" : "false"}
+      onClick={() => onChange(!on)}
+    >
+      <span className="lunac-pet-switch__track" aria-hidden="true">
+        <span className="lunac-pet-switch__knob" />
+      </span>
+      {label ? <span className="lunac-pet-switch__text">{label}</span> : null}
+    </button>
+  );
+}
+
+function PillToggle({
+  active,
+  label,
+  icon,
+  onClick,
+}: {
+  active: boolean;
+  label: string;
+  icon: ReactNode;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      className="lunac-pet-pill"
+      role="switch"
+      aria-checked={active}
+      aria-label={label}
+      data-active={active ? "true" : "false"}
+      onClick={onClick}
+    >
+      {icon}
+      <span>{label}</span>
+    </button>
+  );
+}
+
+/** `role="listbox"` dropdown button + popover; never a native `<select>`. */
+function Dropdown({
+  label,
+  ariaLabel,
+  value,
+  options,
+  open,
+  onToggle,
+  onPick,
+}: {
+  label: string;
+  ariaLabel: string;
+  value: string;
+  options: ReadonlyArray<{ id: string; label: string }>;
+  open: boolean;
+  onToggle: () => void;
+  onPick: (id: string) => void;
+}) {
+  return (
+    <div className="lunac-pet-dropdown">
+      <button
+        type="button"
+        className="lunac-pet-dropdown__trigger"
+        aria-label={ariaLabel}
+        aria-haspopup="listbox"
+        aria-expanded={open ? "true" : "false"}
+        onClick={onToggle}
+      >
+        <span className="lunac-pet-dropdown__value">{label}</span>
+        <span className="lunac-pet-dropdown__caret">
+          <CaretIcon />
+        </span>
+      </button>
+      {open ? (
+        <ul className="lunac-pet-dropdown__list" role="listbox" aria-label={`${ariaLabel}选项`}>
+          {options.map((option) => (
+            <li
+              key={option.id || "__none"}
+              role="option"
+              aria-selected={option.id === value ? "true" : "false"}
+              className="lunac-pet-dropdown__option"
+              onClick={() => onPick(option.id)}
+            >
+              {option.label}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
+function RangeSlider({
+  label,
+  value,
+  min,
+  max,
+  step,
+  digits,
+  onChange,
+}: {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  digits: number;
+  onChange: (next: number) => void;
+}) {
+  return (
+    <div className="lunac-pet-field">
+      <span className="lunac-pet-field__label">{label}</span>
+      <input
+        className="lunac-pet-range"
+        type="range"
+        aria-label={label}
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        style={{ ["--lunac-pet-fill" as string]: fillPercent(value, min, max) }}
+        onChange={(event) => onChange(Number(event.target.value))}
+      />
+      <input
+        className="lunac-pet-input lunac-pet-input--num"
+        type="number"
+        aria-label={`${label}数值`}
+        min={min}
+        max={max}
+        step={step}
+        value={value.toFixed(digits)}
+        onChange={(event) => {
+          const next = Number(event.target.value);
+          if (Number.isFinite(next)) {
+            onChange(clamp(next, min, max));
+          }
+        }}
+      />
+    </div>
+  );
+}
+
+function Card({
+  title,
+  children,
+  testId,
+}: {
+  title: string;
+  children: ReactNode;
+  testId?: string;
+}) {
+  return (
+    <div className="lunac-pet-card" data-testid={testId}>
+      <div className="lunac-pet-card__head">
+        <h3 className="lunac-pet-card__title">{title}</h3>
+      </div>
+      {children}
+    </div>
+  );
+}
+
+function TopTransformPanel({
+  config,
+  onChange,
+  onImport,
+}: {
+  config: PetConfigState;
+  onChange: (patch: PetConfigState) => void;
+  onImport: () => void;
+}) {
+  const scale = config.scale ?? 1;
+  const rotation = config.rotation ?? 0;
+  const offsetX = config.offsetX ?? 0;
+  const offsetY = config.offsetY ?? 0;
+  return (
+    <div className="lunac-pet-panel">
+      <div className="lunac-pet-panel__row">
+        <span className="lunac-pet-panel__label">模型文件夹</span>
+        <input
+          className="lunac-pet-input"
+          aria-label="模型文件夹"
+          placeholder="选择 Live2D 模型文件夹"
+          value={config.model ?? ""}
+          onChange={(event) => onChange({ model: event.target.value })}
+        />
+        <button type="button" className="lunac-pet-btn lunac-pet-btn--primary" onClick={onImport}>
+          导入
+        </button>
+      </div>
+      <div className="lunac-pet-panel__row">
+        <span className="lunac-pet-panel__summary">
+          {`${config.model || "未选择模型"} 缩放 ${scale.toFixed(2)} 旋转 ${rotation}°`}
+        </span>
+        <div className="lunac-pet-panel__toggles">
+          <PillToggle
+            active={config.visible !== false}
+            label="显示桌宠"
+            icon={<EyeIcon off={config.visible === false} />}
+            onClick={() => onChange({ visible: config.visible === false })}
+          />
+          <PillToggle
+            active={config.clickThrough === true}
+            label="鼠标穿透"
+            icon={<CursorIcon off={config.clickThrough !== true} />}
+            onClick={() => onChange({ clickThrough: config.clickThrough !== true })}
+          />
+          <button
+            type="button"
+            className="lunac-pet-pill"
+            aria-label="对话"
+            onClick={() => {
+              const bridge = petBridge();
+              const opened = bridge?.openPetChat?.();
+              if (opened) {
+                opened.catch(() => undefined);
+                return;
+              }
+              const dispatched = bridge?.dispatchPetMessage?.({ type: "chat-open" });
+              if (dispatched) {
+                dispatched.catch(() => undefined);
+              }
+            }}
+          >
+            <ChatIcon />
+            <span>对话</span>
+          </button>
+        </div>
+      </div>
+      <div className="lunac-pet-grid">
+        <RangeSlider
+          label="缩放"
+          value={scale}
+          min={0.4}
+          max={8}
+          step={0.01}
+          digits={2}
+          onChange={(next) => onChange({ scale: next })}
+        />
+        <RangeSlider
+          label="旋转"
+          value={rotation}
+          min={-180}
+          max={180}
+          step={1}
+          digits={0}
+          onChange={(next) => onChange({ rotation: next })}
+        />
+        <RangeSlider
+          label="水平偏移"
+          value={offsetX}
+          min={-1000}
+          max={1000}
+          step={1}
+          digits={0}
+          onChange={(next) => onChange({ offsetX: next })}
+        />
+        <RangeSlider
+          label="垂直偏移"
+          value={offsetY}
+          min={-1000}
+          max={1000}
+          step={1}
+          digits={0}
+          onChange={(next) => onChange({ offsetY: next })}
+        />
+      </div>
+    </div>
+  );
+}
+
 export function PetConsole({
   initialTab = "debug",
-  config = {},
-  proactive = DEFAULT_PROACTIVE,
-  voice = DEFAULT_VOICE,
-  hotkeys = [],
+  config: externalConfig,
+  proactive: externalProactive,
+  voice: externalVoice,
+  hotkeys: externalHotkeys = [],
   motions = [],
+  chains = [],
   personas = [],
-  activePetPersonaId = "",
-  startupHotkeyResume = true,
+  activePetPersonaId: externalPersonaId,
+  startupHotkeyResume: externalResume,
+  standalone = true,
+  pinned = false,
+  onTogglePin,
+  onMinimize,
   onClose,
   onConfigChange,
   onProactiveChange,
@@ -117,316 +682,1293 @@ export function PetConsole({
   onHotkeyResumeChange,
   onPersonaChange,
   onRunMotion,
+  onRunChain,
+  onHotkeysChange,
   onPickModel,
   onPickImage,
 }: PetConsoleProps) {
   const [tab, setTab] = useState<PetTab>(initialTab);
-  const [localConfig, setLocalConfig] = useState<PetConfigState>(config);
-  const [proactiveDraft, setProactiveDraft] = useState<ProactiveSettings>(proactive);
-  const [voiceDraft, setVoiceDraft] = useState<VoiceSettings>(voice);
-  const [resume, setResume] = useState(startupHotkeyResume);
-  const [personaId, setPersonaId] = useState(activePetPersonaId);
+  const controlled =
+    externalConfig !== undefined ||
+    externalProactive !== undefined ||
+    externalVoice !== undefined ||
+    externalPersonaId !== undefined ||
+    externalResume !== undefined;
+  const daemon = standalone && !controlled;
+  const [localConfig, setLocalConfig] = useState<PetConfigState>(externalConfig ?? {});
+  const [proactiveDraft, setProactiveDraft] = useState<ProactiveSettings>(
+    externalProactive ?? DEFAULT_PROACTIVE,
+  );
+  const [voiceDraft, setVoiceDraft] = useState<VoiceSettings>(externalVoice ?? DEFAULT_VOICE);
+  const [voiceExtra, setVoiceExtra] = useState(VOICE_DEFAULTS);
+  const [resume, setResume] = useState(externalResume ?? true);
+  const [personaId, setPersonaId] = useState(externalPersonaId ?? "");
+  const [personaOpen, setPersonaOpen] = useState(false);
+  const [picker, setPicker] = useState<PickerKind | null>(null);
+  const [lastDir, setLastDir] = useState("");
+  const [notice, setNotice] = useState("");
+  const [noticeError, setNoticeError] = useState(false);
+  const [params, setParams] = useState<ParamRow[]>(() =>
+    FALLBACK_PARAMS.map((param) => ({ ...param, def: param.value })),
+  );
+  const [aliases, setAliases] = useState<Record<string, ParamAlias>>({});
+  const [aliasEditing, setAliasEditing] = useState<string | null>(null);
+  const [paramQuery, setParamQuery] = useState("");
+  const [onlyChanged, setOnlyChanged] = useState(false);
+  const [hotkeyRows, setHotkeyRows] = useState<PetHotkeyEntry[]>(externalHotkeys);
+  const [recordingKey, setRecordingKey] = useState<string | null>(null);
+  const [openActionFor, setOpenActionFor] = useState<string | null>(null);
+  const [playingMotion, setPlayingMotion] = useState<string | null>(null);
+  const [playingChain, setPlayingChain] = useState<string | null>(null);
+  const [progress, setProgress] = useState({ elapsed: 0, step: 0 });
+  const [daemonMotions, setDaemonMotions] = useState<PetMotionEntry[]>([]);
+  const [daemonChains, setDaemonChains] = useState<PetChainEntry[]>([]);
+  const [engineOpen, setEngineOpen] = useState(false);
+  const motionList = daemonMotions.length > 0 ? daemonMotions : motions;
+  const chainList = daemonChains.length > 0 ? daemonChains : chains;
+  const activeMotion = motionList.find((item) => item.id === playingMotion) ?? null;
+  const activeChain = chainList.find((item) => item.id === playingChain) ?? null;
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    if (externalConfig) {
+      setLocalConfig(externalConfig);
+    }
+  }, [externalConfig]);
+  useEffect(() => {
+    if (externalProactive) {
+      setProactiveDraft(externalProactive);
+    }
+  }, [externalProactive]);
+  useEffect(() => {
+    if (externalVoice) {
+      setVoiceDraft(externalVoice);
+    }
+  }, [externalVoice]);
+  useEffect(() => {
+    if (externalResume !== undefined) {
+      setResume(externalResume);
+    }
+  }, [externalResume]);
+  useEffect(() => {
+    if (externalPersonaId !== undefined) {
+      setPersonaId(externalPersonaId);
+    }
+  }, [externalPersonaId]);
+  useEffect(() => {
+    // The `= []` default creates a fresh array every render; only a host that
+    // actually passes hotkeys may replace the local (daemon-owned) rows.
+    if (externalHotkeys.length > 0) {
+      setHotkeyRows(externalHotkeys);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [externalHotkeys]);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const flash = (text: string, isError = false) => {
+    setNotice(text);
+    setNoticeError(isError);
+  };
+
+  /**
+   * Log the technical failure for diagnostics, but keep the status line free of
+   * raw status codes / URLs / exception classes (forbidden.md §6 #59).
+   */
+  const reportFailure = (action: string, error: unknown) => {
+    console.error(`[pet-console] ${action}`, error);
+    if (mounted.current) {
+      flash("操作未能完成，请检查模型或服务状态后重试", true);
+    }
+  };
+
+  /**
+   * Mirrors the persisted config into the Live2D display window. Without a
+   * usable `model` / `image` there is nothing to show, so the window is left
+   * alone instead of opening empty.
+   */
+  const syncPetWindow = (next: PetConfigState) => {
+    const hasLook = Boolean((next.model ?? "").trim() || (next.image ?? "").trim());
+    if (!hasLook) {
+      return;
+    }
+    const bridge = petBridge();
+    if (!bridge) {
+      return;
+    }
+    const open = bridge.openPetWindow?.(next);
+    if (open) {
+      open.catch(() => undefined);
+    }
+    const update = bridge.updatePetWindow?.(next);
+    if (update) {
+      update.catch(() => undefined);
+    }
+  };
+
+  /**
+   * `POST /api/pet/config` answers with the stored config and, for a model
+   * folder, the `.model3.json` the daemon resolved. The display window is
+   * opened only after that answer, so an invalid folder never pops one up.
+   */
+  const saveConfig = (patch: PetConfigState, okText: string) => {
+    if (!daemon) {
+      return;
+    }
+    petPost<PetConfigResponse>("/api/pet/config", patch)
+      .then((payload) => {
+        if (!mounted.current) {
+          return;
+        }
+        const resolved = payload?.resolvedModel ?? payload?.config?.model ?? patch.model;
+        const nextConfig: PetConfigState = {
+          ...localConfig,
+          ...patch,
+          ...(payload?.config ?? {}),
+          ...(resolved && !payload?.config?.model ? { model: resolved } : {}),
+        };
+        setLocalConfig((current) => ({ ...current, ...nextConfig }));
+        if (payload?.valid !== false) {
+          syncPetWindow(nextConfig);
+        }
+        flash(okText);
+      })
+      .catch((error: Error) => reportFailure("保存桌宠设置", error));
+  };
+
+  // Mount: one read of `/api/pet/status` seeds config, proactive, voice, persona.
+  useEffect(() => {
+    if (!daemon) {
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const payload = await petGet<PetStateResponse>("/api/pet/status");
+        if (cancelled || !mounted.current) {
+          return;
+        }
+        if (payload.config) {
+          setLocalConfig(payload.config);
+        }
+        if (payload.proactive) {
+          setProactiveDraft({ ...DEFAULT_PROACTIVE, ...payload.proactive });
+        }
+        if (payload.voice) {
+          setVoiceDraft({ ...DEFAULT_VOICE, ...payload.voice });
+        }
+        if (payload.persona) {
+          setPersonaId(payload.persona.activePetPersonaId ?? "");
+          if (typeof payload.persona.startupHotkeyResume === "boolean") {
+            setResume(payload.persona.startupHotkeyResume);
+          }
+        }
+      } catch (error) {
+        if (!cancelled) {
+          reportFailure("读取桌宠状态", error);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // Mount-only: the daemon is the initial source of truth for this window.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [daemon]);
 
   const updateConfig = (patch: PetConfigState) => {
     const next = { ...localConfig, ...patch };
     setLocalConfig(next);
     onConfigChange?.(patch);
+    const isLook = hasOwn(patch, "model") || hasOwn(patch, "image");
+    // Live transforms (scale / rotation / offsets) go straight to the display
+    // window; only a look or an explicit flag change is persisted by the daemon.
+    if (!isLook && !("clickThrough" in patch) && !("visible" in patch) && !("topmost" in patch)) {
+      syncPetWindow(next);
+      return;
+    }
+    if (isLook && !daemon) {
+      syncPetWindow(next);
+      return;
+    }
+    saveConfig(patch, "已保存模型设置");
   };
+
+  const openPicker = (kind: PickerKind) => {
+    // A host-supplied callback still wins; the built-in picker is the fallback.
+    if (kind === "model" && onPickModel) {
+      onPickModel();
+      return;
+    }
+    if (kind === "image" && onPickImage) {
+      onPickImage();
+      return;
+    }
+    setPicker(kind);
+  };
+
+  const applyPicked = (path: string) => {
+    const kind = picker;
+    setPicker(null);
+    if (!kind || !path) {
+      return;
+    }
+    setLastDir(path.replace(/[\\/][^\\/]*$/, ""));
+    if (kind === "voice") {
+      setVoiceExtra((current) => ({ ...current, refAudio: path }));
+      return;
+    }
+    updateConfig(kind === "model" ? { model: path } : { image: path });
+  };
+
+  const commitProactive = (enabled: boolean) => {
+    const next = { ...proactiveDraft, enabled };
+    setProactiveDraft(next);
+    onProactiveChange?.(next);
+    if (!daemon) {
+      flash(enabled ? "已开启主动搭话" : "已关闭主动搭话");
+      return;
+    }
+    petPost("/api/pet/proactive", next)
+      .then(() => {
+        if (mounted.current) {
+          flash(enabled ? "已开启主动搭话" : "已关闭主动搭话");
+        }
+      })
+      .catch((error: Error) => reportFailure("保存主动反应", error));
+  };
+
+  const commitVoice = () => {
+    onVoiceChange?.(voiceDraft);
+    if (!daemon) {
+      flash("已保存语音设置");
+      return;
+    }
+    petPost("/api/pet/voice", { ...voiceDraft, ...voiceExtra })
+      .then(() => {
+        if (mounted.current) {
+          flash("已保存语音设置");
+        }
+      })
+      .catch((error: Error) => reportFailure("保存语音设置", error));
+  };
+
+  const voiceService = (action: "start" | "stop" | "preview") => {
+    if (!daemon) {
+      const texts = { start: "已请求启动服务", stop: "已停止服务", preview: "正在试听" };
+      flash(texts[action]);
+      return;
+    }
+    petPost("/api/pet/voice/service", { action, ...voiceExtra })
+      .then(() => {
+        if (mounted.current) {
+          const texts = { start: "已启动语音服务", stop: "已停止语音服务", preview: "正在试听" };
+          flash(texts[action]);
+        }
+      })
+      .catch((error: Error) => reportFailure("语音服务操作", error));
+  };
+
+  const commitPersona = (id: string) => {
+    setPersonaId(id);
+    setPersonaOpen(false);
+    onPersonaChange?.(id);
+    if (!daemon) {
+      return;
+    }
+    petPost("/api/pet/persona", { activePetPersonaId: id })
+      .then(() => {
+        if (mounted.current) {
+          flash(id ? "已切换桌宠人格" : "已改为跟随当前 AI 人格");
+        }
+      })
+      .catch((error: Error) => reportFailure("切换桌宠人格", error));
+  };
+
+  const commitResume = (enabled: boolean) => {
+    setResume(enabled);
+    onHotkeyResumeChange?.(enabled);
+    if (!daemon) {
+      return;
+    }
+    petPost("/api/pet/persona", { startupHotkeyResume: enabled })
+      .then(() => {
+        if (mounted.current) {
+          flash(enabled ? "已启用启动时恢复热键" : "已关闭启动时恢复热键");
+        }
+      })
+      .catch((error: Error) => reportFailure("保存热键设置", error));
+  };
+
+  const personaOptions = [
+    { id: "", name: "跟随当前 AI 人格", label: "跟随当前 AI 人格" },
+    ...personas
+      .filter((persona) => !persona.scope || persona.scope === "pet" || persona.scope === "both")
+      .map((persona) => ({ id: persona.id, name: persona.name, label: persona.name })),
+  ];
+  const personaLabel =
+    personaOptions.find((option) => option.id === personaId)?.name ??
+    (personaId || "跟随当前 AI 人格");
+
+  // Params/aliases/hotkeys/motions/chains: one best-effort read per route. A
+  // daemon without a model answers empty, so the fallback stays on screen.
+  useEffect(() => {
+    if (!daemon) {
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      const read = async <T,>(route: string): Promise<T | null> => {
+        try {
+          return await petGet<T>(route);
+        } catch {
+          return null;
+        }
+      };
+      const [paramPayload, aliasPayload] = await Promise.all([
+        read<{ params?: Array<{ id?: string; name?: string; value?: number; def?: number }> }>(
+          "/api/pet/params",
+        ),
+        read<{ aliases?: Record<string, ParamAlias> }>("/api/pet/param-aliases"),
+      ]);
+      if (cancelled || !mounted.current) {
+        return;
+      }
+      if (Array.isArray(paramPayload?.params) && paramPayload.params.length > 0) {
+        setParams(
+          paramPayload.params.map((param, index) => {
+            const id = param.id ?? param.name ?? `param-${index}`;
+            const value = Number(param.value ?? 0);
+            return {
+              id,
+              name: param.name ?? id,
+              value,
+              def: Number(param.def ?? value),
+            };
+          }),
+        );
+      }
+      if (aliasPayload?.aliases && typeof aliasPayload.aliases === "object") {
+        setAliases(aliasPayload.aliases);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [daemon]);
+
+  useEffect(() => {
+    if (!daemon) {
+      return;
+    }
+    let cancelled = false;
+    petGet<{ hotkeys?: PetHotkeyEntry[] }>("/api/pet/hotkeys")
+      .then((payload) => {
+        if (!cancelled && mounted.current && Array.isArray(payload?.hotkeys)) {
+          setHotkeyRows(payload.hotkeys);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [daemon]);
+
+  useEffect(() => {
+    if (!daemon) {
+      return;
+    }
+    let cancelled = false;
+    petGet<{ motions?: PetMotionEntry[] }>("/api/pet/motions")
+      .then((payload) => {
+        if (!cancelled && mounted.current && Array.isArray(payload?.motions)) {
+          setDaemonMotions(payload.motions);
+        }
+      })
+      .catch(() => undefined);
+    petGet<{ chains?: PetChainEntry[] }>("/api/pet/chains")
+      .then((payload) => {
+        if (!cancelled && mounted.current && Array.isArray(payload?.chains)) {
+          setDaemonChains(payload.chains);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [daemon]);
+
+  const postParam = (row: ParamRow, value: number) => {
+    setParams((current) =>
+      current.map((item) => (item.id === row.id ? { ...item, value } : item)),
+    );
+    const bridge = petBridge();
+    bridge?.updatePetWindow?.({ params: { [row.name]: value } })?.catch(() => undefined);
+    if (!daemon) {
+      return;
+    }
+    petPost("/api/pet/params", { id: row.id, name: row.name, value }).catch((error: Error) =>
+      reportFailure("写入参数", error),
+    );
+  };
+
+  const commitAlias = (row: ParamRow, patch: ParamAlias) => {
+    const next = { ...aliases, [row.id]: { ...aliases[row.id], ...patch } };
+    setAliases(next);
+    setAliasEditing(null);
+    if (!daemon) {
+      return;
+    }
+    petPost("/api/pet/param-aliases", { id: row.id, ...patch }).catch(() => undefined);
+  };
+
+  const resetParam = (row: ParamRow) => {
+    postParam(row, row.def);
+    flash(`已恢复 ${row.name} 默认值`);
+  };
+
+  const resetAllParams = () => {
+    params.forEach((row) => postParam(row, row.def));
+    flash("已重置全部参数");
+  };
+
+  const persistHotkeys = (rows: PetHotkeyEntry[]) => {
+    setHotkeyRows(rows);
+    onHotkeysChange?.(rows);
+    if (!daemon) {
+      return;
+    }
+    petPost("/api/pet/hotkeys", { hotkeys: rows }).catch((error: Error) =>
+      reportFailure("保存热键", error),
+    );
+  };
+
+  const patchHotkey = (id: string, patch: Partial<PetHotkeyEntry>) => {
+    persistHotkeys(hotkeyRows.map((row) => (row.id === id ? { ...row, ...patch } : row)));
+  };
+
+  const recordCombo = (id: string, event: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (recordingKey !== id) {
+      return;
+    }
+    event.preventDefault();
+    if (event.key === "Escape") {
+      setRecordingKey(null);
+      return;
+    }
+    const combo = comboOf(event);
+    if (combo) {
+      setRecordingKey(null);
+      patchHotkey(id, { combo });
+    }
+  };
+
+  const visibleParams = params.filter((row) => {
+    if (onlyChanged && Math.abs(row.value - row.def) < 0.0001) {
+      return false;
+    }
+    const query = paramQuery.trim().toLowerCase();
+    if (!query) {
+      return true;
+    }
+    const alias = aliases[row.id];
+    return (
+      row.name.toLowerCase().includes(query) ||
+      (alias?.alias ?? "").toLowerCase().includes(query) ||
+      (alias?.note ?? "").toLowerCase().includes(query)
+    );
+  });
+
+  const runMotion = (motion: PetMotionEntry) => {
+    if (playingMotion === motion.id) {
+      setPlayingMotion(null);
+      setProgress({ elapsed: 0, step: 0 });
+      flash(`已停止动作 ${motion.name}`);
+      return;
+    }
+    setPlayingMotion(motion.id);
+    setProgress({ elapsed: 0, step: 0 });
+    onRunMotion?.(motion.id);
+    // B-PET-2: the console has no Live2D handle — tell the live display window
+    // to play it (id falls back to the display name for daemon-sourced rows).
+    petBridge()
+      ?.dispatchPetMessage?.({ type: "play-motion", id: motion.id || motion.name })
+      ?.catch(() => undefined);
+    if (!daemon) {
+      flash(`已播放动作 ${motion.name}`);
+      return;
+    }
+    petPost("/api/pet/config", { motion: motion.id }).catch((error: Error) =>
+      reportFailure("播放动作", error),
+    );
+  };
+
+  const runChain = (chain: PetChainEntry) => {
+    if (playingChain === chain.id) {
+      setPlayingChain(null);
+      setProgress({ elapsed: 0, step: 0 });
+      flash(`已停止动作链 ${chain.name}`);
+      return;
+    }
+    setPlayingChain(chain.id);
+    setProgress({ elapsed: 0, step: 0 });
+    onRunChain?.(chain.id);
+    petBridge()
+      ?.dispatchPetMessage?.({ type: "play-chain", id: chain.id || chain.name })
+      ?.catch(() => undefined);
+    if (!daemon) {
+      flash(`已播放动作链 ${chain.name}`);
+      return;
+    }
+    petPost("/api/pet/config", { chain: chain.id }).catch((error: Error) =>
+      reportFailure("播放动作链", error),
+    );
+  };
+
+  // Playback tick: drives both progress bars while something is running.
+  useEffect(() => {
+    if (!playingMotion && !playingChain) {
+      return;
+    }
+    const total = playingMotion ? (activeMotion?.duration ?? 4) : 4;
+    const steps = activeChain?.steps?.length ?? 0;
+    const timer = window.setInterval(() => {
+      setProgress((current) => {
+        const elapsed = current.elapsed + 0.2;
+        if (playingMotion) {
+          return { elapsed: total > 0 && elapsed >= total ? 0 : elapsed, step: 0 };
+        }
+        const stepLen = steps > 0 ? total / steps : total;
+        if (stepLen > 0 && elapsed >= total) {
+          return { elapsed: 0, step: 0 };
+        }
+        return {
+          elapsed,
+          step: stepLen > 0 ? Math.min(steps, Math.floor(elapsed / stepLen) + 1) : 0,
+        };
+      });
+    }, 200);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playingMotion, playingChain, activeMotion?.duration, activeChain?.steps?.length]);
 
   return (
     <section className="lunac-pet-console" aria-label="桌宠控制台">
-      <header className="lunac-pet-console__head">
-        <span className="lunac-pet-console__title">桌宠控制台</span>
-        <span className="lunac-settings-pane__spacer" />
-        {onClose ? (
+      <WindowHeader
+        title="桌宠控制台"
+        pinned={pinned}
+        onTogglePin={onTogglePin}
+        onMinimize={onMinimize}
+        onClose={onClose}
+      />
+      <TopTransformPanel
+        config={localConfig}
+        onChange={updateConfig}
+        onImport={() => openPicker("model")}
+      />
+      <nav className="lunac-pet-tabs" aria-label="桌宠控制台分类">
+        {PET_CONSOLE_TABS.map((item) => (
           <button
+            key={item.id}
             type="button"
-            className="lunac-settings-window__close"
-            aria-label="关闭桌宠控制台"
-            onClick={onClose}
+            className="lunac-pet-tabs__item"
+            role="tab"
+            data-active={tab === item.id ? "true" : "false"}
+            aria-selected={tab === item.id ? "true" : "false"}
+            aria-current={tab === item.id ? "page" : undefined}
+            onClick={() => setTab(item.id)}
           >
-            ×
+            {item.label}
           </button>
-        ) : null}
-      </header>
-      <div className="lunac-pet-console__body">
-        <nav className="lunac-settings-nav" aria-label="桌宠控制台分类">
-          {PET_CONSOLE_TABS.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              className="lunac-settings-nav__item"
-              data-active={tab === item.id ? "true" : "false"}
-              aria-current={tab === item.id ? "page" : undefined}
-              onClick={() => setTab(item.id)}
-            >
-              {item.label}
-            </button>
-          ))}
-        </nav>
-
-        <div className="lunac-pet-console__content" data-tab={tab}>
-          {tab === "debug" ? (
-            <div className="lunac-settings-pane__body">
-              <div className="lunac-settings-section">
-                <h3>形象</h3>
-                <div className="lunac-settings-inline">
-                  <label>
-                    <span>Live2D 模型</span>
-                    <input
-                      aria-label="Live2D 模型"
-                      value={localConfig.model ?? ""}
-                      onChange={(event) => updateConfig({ model: event.target.value })}
-                    />
-                  </label>
-                  <button type="button" className="lunac-settings-button" onClick={() => onPickModel?.()}>
-                    选择模型
-                  </button>
-                </div>
-                <div className="lunac-settings-inline">
-                  <label>
-                    <span>图片形象</span>
-                    <input
-                      aria-label="图片形象"
-                      value={localConfig.image ?? ""}
-                      onChange={(event) => updateConfig({ image: event.target.value })}
-                    />
-                  </label>
-                  <button type="button" className="lunac-settings-button" onClick={() => onPickImage?.()}>
-                    选择图片
-                  </button>
-                </div>
-                <label className="lunac-settings-inline">
-                  <span>缩放</span>
-                  <input
-                    aria-label="缩放"
-                    type="range"
-                    min={0.4}
-                    max={2}
-                    step={0.05}
-                    value={localConfig.scale ?? 1}
-                    onChange={(event) => updateConfig({ scale: Number(event.target.value) })}
-                  />
-                </label>
-              </div>
-
-              <div className="lunac-settings-section">
-                <h3>窗口行为</h3>
-                <label className="lunac-settings-check">
-                  <input
-                    type="checkbox"
-                    aria-label="鼠标穿透"
-                    checked={localConfig.clickThrough === true}
-                    onChange={(event) => updateConfig({ clickThrough: event.target.checked })}
-                  />
-                  <span>鼠标穿透（控制台外无法关闭）</span>
-                </label>
-                <label className="lunac-settings-check">
-                  <input
-                    type="checkbox"
-                    aria-label="窗口置顶"
-                    checked={localConfig.topmost !== false}
-                    onChange={(event) => updateConfig({ topmost: event.target.checked })}
-                  />
-                  <span>窗口置顶</span>
-                </label>
-                <label className="lunac-settings-check">
-                  <input
-                    type="checkbox"
-                    aria-label="显示桌宠"
-                    checked={localConfig.visible !== false}
-                    onChange={(event) => updateConfig({ visible: event.target.checked })}
-                  />
-                  <span>显示桌宠</span>
-                </label>
-              </div>
+        ))}
+      </nav>
+      <div className="lunac-pet-content" data-tab={tab} role="tabpanel">
+        {tab === "debug" ? (
+          <div className="lunac-pet-card" data-testid="param-card">
+            <div className="lunac-pet-card__head">
+              <h3 className="lunac-pet-card__title">
+                参数（双击参数名恢复默认；点铅笔写别名 / 说明）
+              </h3>
             </div>
-          ) : null}
-
-          {tab === "hotkey" ? (
-            <div className="lunac-settings-pane__body">
-              <div className="lunac-settings-section">
-                <h3>启动与热键</h3>
-                <label className="lunac-settings-check">
-                  <input
-                    type="checkbox"
-                    aria-label="启动时恢复热键"
-                    checked={resume}
-                    onChange={(event) => {
-                      setResume(event.target.checked);
-                      onHotkeyResumeChange?.(event.target.checked);
-                    }}
-                  />
-                  <span>启动时恢复热键</span>
-                </label>
-                <ul className="lunac-settings-list">
-                  {hotkeys.map((hotkey) => (
-                    <li key={hotkey.id} className="lunac-settings-row">
-                      <span className="lunac-settings-row__title">{hotkey.label}</span>
-                      <span className="lunac-settings-row__subtitle">{hotkey.combo}</span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
+            <div className="lunac-pet-toolbar">
+              <input
+                className="lunac-pet-input lunac-pet-input--search"
+                placeholder="筛选参数名 / 别名…"
+                aria-label="筛选参数"
+                value={paramQuery}
+                onChange={(event) => setParamQuery(event.target.value)}
+              />
+              <button
+                type="button"
+                className="lunac-pet-pill"
+                role="switch"
+                aria-checked={onlyChanged}
+                aria-label="仅已修改"
+                data-active={onlyChanged ? "true" : "false"}
+                onClick={() => setOnlyChanged((on) => !on)}
+              >
+                <span className="lunac-pet-pill__dot" aria-hidden="true" />
+                <span>仅已修改</span>
+              </button>
+              <button type="button" className="lunac-pet-btn" onClick={resetAllParams}>
+                重置全部
+              </button>
             </div>
-          ) : null}
-
-          {tab === "motion" ? (
-            <div className="lunac-settings-pane__body">
-              <div className="lunac-settings-section">
-                <h3>预设动作</h3>
-                {motions.length === 0 ? (
-                  <div className="lunac-settings-empty">暂无预设动作</div>
-                ) : (
-                  <ul className="lunac-settings-list">
-                    {motions.map((motion) => (
-                      <li key={motion.id} className="lunac-settings-row">
-                        <span className="lunac-settings-row__title">{motion.name}</span>
+            <div className="lunac-pet-rows">
+              {visibleParams.length === 0 ? (
+                <div className="lunac-pet-empty">没有匹配的参数</div>
+              ) : (
+                visibleParams.map((row) => {
+                  const alias = aliases[row.id];
+                  return (
+                    <div key={row.id} className="lunac-pet-rows">
+                      <div className="lunac-pet-row">
                         <button
                           type="button"
-                          className="lunac-settings-button"
-                          onClick={() => onRunMotion?.(motion.id)}
+                          className="lunac-pet-icon-btn"
+                          aria-label={`编辑别名 ${row.name}`}
+                          title="写别名 / 说明"
+                          onClick={() =>
+                            setAliasEditing((current) => (current === row.id ? null : row.id))
+                          }
                         >
-                          播放
+                          <PencilIcon />
                         </button>
-                      </li>
-                    ))}
-                  </ul>
+                        <span
+                          className="lunac-pet-row__name"
+                          title={`${row.name} · 双击恢复默认`}
+                          onDoubleClick={() => resetParam(row)}
+                        >
+                          {alias?.alias ? `${alias.alias}（${row.name}）` : row.name}
+                        </span>
+                        <input
+                          className="lunac-pet-range"
+                          type="range"
+                          aria-label={`${row.name}滑杆`}
+                          min={-30}
+                          max={30}
+                          step={0.1}
+                          value={row.value}
+                          style={{
+                            ["--lunac-pet-fill" as string]: fillPercent(row.value, -30, 30),
+                          }}
+                          onChange={(event) => postParam(row, Number(event.target.value))}
+                        />
+                        <input
+                          className="lunac-pet-input lunac-pet-input--num"
+                          type="number"
+                          aria-label={`${row.name}值`}
+                          step={0.1}
+                          value={row.value.toFixed(2)}
+                          onChange={(event) => {
+                            const next = Number(event.target.value);
+                            if (Number.isFinite(next)) {
+                              postParam(row, next);
+                            }
+                          }}
+                        />
+                      </div>
+                      {aliasEditing === row.id ? (
+                        <div className="lunac-pet-alias-editor">
+                          <input
+                            className="lunac-pet-input"
+                            aria-label={`别名 ${row.name}`}
+                            placeholder="别名，例如 微笑"
+                            defaultValue={alias?.alias ?? ""}
+                            onChange={(event) =>
+                              setAliases((current) => ({
+                                ...current,
+                                [row.id]: { ...current[row.id], alias: event.target.value },
+                              }))
+                            }
+                          />
+                          <input
+                            className="lunac-pet-input"
+                            aria-label={`说明 ${row.name}`}
+                            placeholder="说明"
+                            defaultValue={alias?.note ?? ""}
+                            onChange={(event) =>
+                              setAliases((current) => ({
+                                ...current,
+                                [row.id]: { ...current[row.id], note: event.target.value },
+                              }))
+                            }
+                          />
+                          <button
+                            type="button"
+                            className="lunac-pet-btn lunac-pet-btn--primary"
+                            onClick={() => commitAlias(row, aliases[row.id] ?? {})}
+                          >
+                            保存
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        ) : null}
+        {tab === "hotkey" ? (
+          <Card title="热键（点快捷键录制，Esc 取消）">
+            <div className="lunac-pet-toolbar">
+              <button
+                type="button"
+                className="lunac-pet-btn lunac-pet-btn--primary"
+                onClick={() =>
+                  persistHotkeys([
+                    ...hotkeyRows,
+                    {
+                      id: `hk-${hotkeyRows.length + 1}-${Date.now()}`,
+                      label: `热键 ${hotkeyRows.length + 1}`,
+                      combo: "",
+                      action: "motion",
+                      enabled: true,
+                    },
+                  ])
+                }
+              >
+                <PlusIcon />
+                新增热键
+              </button>
+              <button
+                type="button"
+                className="lunac-pet-btn"
+                onClick={() =>
+                  persistHotkeys(hotkeyRows.map((row) => ({ ...row, enabled: false })))
+                }
+              >
+                全部关闭
+              </button>
+              <span className="lunac-pet-note lunac-pet-note--inline">
+                改完即时保存；热键表跟模型文件夹走（lunac-live2d/lunac.hotkeys.json）。
+              </span>
+            </div>
+            <div className="lunac-pet-rows">
+              {hotkeyRows.length === 0 ? (
+                <div className="lunac-pet-empty">还没有热键</div>
+              ) : (
+                hotkeyRows.map((row) => (
+                  <div key={row.id} className="lunac-pet-row">
+                    <input
+                      className="lunac-pet-input lunac-pet-input--name"
+                      aria-label={`热键名称 ${row.label}`}
+                      value={row.label}
+                      onChange={(event) => patchHotkey(row.id, { label: event.target.value })}
+                    />
+                    <Dropdown
+                      label={
+                        HOTKEY_ACTIONS.find((action) => action.id === (row.action ?? "motion"))
+                          ?.label ?? "动作"
+                      }
+                      ariaLabel={`动作类型 ${row.label}`}
+                      value={row.action ?? "motion"}
+                      options={HOTKEY_ACTIONS}
+                      open={openActionFor === row.id}
+                      onToggle={() =>
+                        setOpenActionFor((current) => (current === row.id ? null : row.id))
+                      }
+                      onPick={(id) => {
+                        setOpenActionFor(null);
+                        patchHotkey(row.id, { action: id });
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="lunac-pet-key"
+                      aria-label={`录制快捷键 ${row.label}`}
+                      data-recording={recordingKey === row.id ? "true" : "false"}
+                      onClick={() => setRecordingKey(row.id)}
+                      onKeyDown={(event) => recordCombo(row.id, event)}
+                    >
+                      {recordingKey === row.id ? "按下按键…" : row.combo || "未选用"}
+                    </button>
+                    <ToggleSwitch
+                      on={row.enabled !== false}
+                      label={`启用 ${row.label}`}
+                      onChange={(next) => patchHotkey(row.id, { enabled: next })}
+                    />
+                    <button
+                      type="button"
+                      className="lunac-pet-icon-btn lunac-pet-icon-btn--danger"
+                      aria-label="删除热键"
+                      title="删除热键"
+                      onClick={() =>
+                        persistHotkeys(hotkeyRows.filter((item) => item.id !== row.id))
+                      }
+                    >
+                      <TrashIcon />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+            <div className="lunac-pet-note">
+              动作类型共 8 种；文件夹里的 *.vtube.json 会在导入模型时自动带进来。
+            </div>
+          </Card>
+        ) : null}
+        {tab === "motion" ? (
+          <>
+            <Card title="动作（点行内的播放 / 循环 / 编辑图标操作）">
+              <div className="lunac-pet-toolbar">
+                <button type="button" className="lunac-pet-btn">
+                  新建动作
+                </button>
+                <span className="lunac-pet-note lunac-pet-note--inline">
+                  循环 / 编辑 / 停止都在每行右侧的图标里；物理参数默认就写进新动作。
+                </span>
+              </div>
+              <div
+                className="lunac-pet-progress"
+                data-testid="motion-progress-bar"
+                data-playing={playingMotion ? "true" : "false"}
+              >
+                <div className="lunac-pet-progress__head">
+                  <span className="lunac-pet-progress__name">
+                    {activeMotion?.name ?? "当前无播放中动作"}
+                  </span>
+                  <span className="lunac-pet-progress__time">
+                    {clockOf(progress.elapsed)} / {clockOf(activeMotion?.duration ?? 4)}
+                  </span>
+                </div>
+                <div className="lunac-pet-progress__track">
+                  <div
+                    className="lunac-pet-progress__fill"
+                    data-animating={playingMotion ? "true" : "false"}
+                    style={{
+                      width: playingMotion
+                        ? fillPercent(progress.elapsed, 0, activeMotion?.duration ?? 4)
+                        : "0%",
+                    }}
+                  />
+                </div>
+              </div>
+              <div className="lunac-pet-rows">
+                {motionList.length === 0 ? (
+                  <div className="lunac-pet-empty">还没有动作</div>
+                ) : (
+                  motionList.map((motion, index) => (
+                    <div
+                      key={motion.id}
+                      className="lunac-pet-row"
+                      data-playing={playingMotion === motion.id ? "true" : "false"}
+                    >
+                      <span className="lunac-pet-row__name">
+                        {motion.name} #{index + 1}
+                      </span>
+                      <div className="lunac-pet-row__actions">
+                        <button
+                          type="button"
+                          className="lunac-pet-icon-btn"
+                          aria-label={`播放 ${motion.name}`}
+                          data-active={playingMotion === motion.id ? "true" : "false"}
+                          onClick={() => runMotion(motion)}
+                        >
+                          {playingMotion === motion.id ? <StopIcon /> : <PlayIcon />}
+                        </button>
+                        <button
+                          type="button"
+                          className="lunac-pet-icon-btn"
+                          aria-label={`循环 ${motion.name}`}
+                          data-active={motion.loop ? "true" : "false"}
+                          onClick={() =>
+                            setDaemonMotions((current) =>
+                              current.map((item) =>
+                                item.id === motion.id ? { ...item, loop: !item.loop } : item,
+                              ),
+                            )
+                          }
+                        >
+                          <LoopIcon />
+                        </button>
+                        <button
+                          type="button"
+                          className="lunac-pet-icon-btn"
+                          aria-label={`编辑 ${motion.name}`}
+                          onClick={() => flash(`编辑动作 ${motion.name}`)}
+                        >
+                          <PencilIcon />
+                        </button>
+                      </div>
+                    </div>
+                  ))
                 )}
               </div>
+              <div className="lunac-pet-note">
+                动作来自模型目录下的 *.motion3.json；「编辑」里有参数链。
+              </div>
+            </Card>
+            <Card title="动作链（把多个动作串起来）">
+              <div className="lunac-pet-toolbar">
+                <button type="button" className="lunac-pet-btn">
+                  新建动作链
+                </button>
+                <span className="lunac-pet-note lunac-pet-note--inline">
+                  每行同样只有播放 / 循环 / 编辑三个图标（再点播放就是停止）。
+                </span>
+              </div>
+              <div
+                className="lunac-pet-progress"
+                data-testid="chain-progress-bar"
+                data-playing={playingChain ? "true" : "false"}
+              >
+                <div className="lunac-pet-progress__head">
+                  <span className="lunac-pet-progress__name">
+                    {activeChain?.name ?? "当前无播放中动作链"}
+                  </span>
+                  <span className="lunac-pet-progress__step">
+                    步骤 {progress.step}/{activeChain?.steps?.length ?? 0}
+                  </span>
+                  <span className="lunac-pet-progress__time">
+                    {clockOf(progress.elapsed)} / {clockOf(4)}
+                  </span>
+                </div>
+                <div className="lunac-pet-progress__track">
+                  <div
+                    className="lunac-pet-progress__fill"
+                    data-animating={playingChain ? "true" : "false"}
+                    style={{
+                      width: playingChain ? fillPercent(progress.elapsed, 0, 4) : "0%",
+                    }}
+                  />
+                </div>
+              </div>
+              <div className="lunac-pet-rows">
+                {chainList.length === 0 ? (
+                  <div className="lunac-pet-empty">还没有动作链</div>
+                ) : (
+                  chainList.map((chain, index) => (
+                    <div
+                      key={chain.id}
+                      className="lunac-pet-row"
+                      data-playing={playingChain === chain.id ? "true" : "false"}
+                    >
+                      <span className="lunac-pet-row__name">
+                        {chain.name} #{index + 1}
+                      </span>
+                      <div className="lunac-pet-row__actions">
+                        <button
+                          type="button"
+                          className="lunac-pet-icon-btn"
+                          aria-label={`播放 ${chain.name}`}
+                          data-active={playingChain === chain.id ? "true" : "false"}
+                          onClick={() => runChain(chain)}
+                        >
+                          {playingChain === chain.id ? <StopIcon /> : <PlayIcon />}
+                        </button>
+                        <button
+                          type="button"
+                          className="lunac-pet-icon-btn"
+                          aria-label={`循环 ${chain.name}`}
+                          data-active={chain.steps && chain.steps.length > 1 ? "true" : "false"}
+                          onClick={() => flash(`循环动作链 ${chain.name}`)}
+                        >
+                          <LoopIcon />
+                        </button>
+                        <button
+                          type="button"
+                          className="lunac-pet-icon-btn"
+                          aria-label={`编辑 ${chain.name}`}
+                          onClick={() => flash(`编辑动作链 ${chain.name}`)}
+                        >
+                          <PencilIcon />
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+              <div className="lunac-pet-note">
+                动作链保存在模型的 lunac-live2d/lunac.chains.json。
+              </div>
+            </Card>
+          </>
+        ) : null}
+        {tab === "proactive" ? (
+          <Card title="主动反应">
+            <div className="lunac-pet-row">
+              <ToggleSwitch
+                on={proactiveDraft.enabled}
+                label="开启主动搭话（改完立刻生效，不用保存）"
+                onChange={commitProactive}
+              />
             </div>
-          ) : null}
-
-          {tab === "proactive" ? (
-            <div className="lunac-settings-pane__body">
-              <div className="lunac-settings-section">
-                <h3>主动反应</h3>
-                <label className="lunac-settings-check">
-                  <input
-                    type="checkbox"
-                    aria-label="启用主动反应"
-                    checked={proactiveDraft.enabled}
-                    onChange={(event) =>
-                      setProactiveDraft({ ...proactiveDraft, enabled: event.target.checked })
-                    }
-                  />
-                  <span>启用主动反应</span>
-                </label>
-                {[
-                  ["间隔（秒）", "intervalSec", proactiveDraft.intervalSec],
-                  ["每日上限", "dailyCap", proactiveDraft.dailyCap],
-                  ["轮询（秒）", "pollSec", proactiveDraft.pollSec],
-                  ["最短间隔（秒）", "gapSec", proactiveDraft.gapSec],
-                ].map(([label, key, value]) => (
-                  <label key={String(key)} className="lunac-settings-inline">
-                    <span>{label}</span>
-                    <input
-                      aria-label={String(label)}
-                      type="number"
-                      value={Number(value)}
-                      onChange={(event) =>
-                        setProactiveDraft({
-                          ...proactiveDraft,
-                          [String(key)]: Number(event.target.value),
-                        })
-                      }
-                    />
-                  </label>
-                ))}
-                <label className="lunac-settings-inline">
-                  <span>变化阈值</span>
-                  <input
-                    aria-label="变化阈值"
-                    type="number"
-                    step={0.01}
-                    value={proactiveDraft.diffThreshold}
-                    onChange={(event) =>
-                      setProactiveDraft({ ...proactiveDraft, diffThreshold: Number(event.target.value) })
-                    }
-                  />
-                </label>
+            <div className="lunac-pet-note">
+              由事件驱动：你切到别的应用、或离开很久再回来时，它会看一眼屏幕并主动开口。
+            </div>
+            <div className="lunac-pet-note">
+              全屏应用 / 游戏 / 演示或录制中的时候它自动闭嘴，不会打扰你。
+            </div>
+          </Card>
+        ) : null}
+        {tab === "voice" ? (
+          <>
+            <Card title="语音">
+              <div className="lunac-pet-row">
+                <ToggleSwitch
+                  on={voiceDraft.enabled}
+                  label="朗读回复"
+                  onChange={(next) => setVoiceDraft({ ...voiceDraft, enabled: next })}
+                />
+              </div>
+              <div className="lunac-pet-slider-line">
+                <span className="lunac-pet-slider-line__label">打字速度</span>
+                <input
+                  className="lunac-pet-range"
+                  type="range"
+                  aria-label="打字速度"
+                  min={0.5}
+                  max={8}
+                  step={0.1}
+                  value={voiceExtra.typingSpeed}
+                  style={{
+                    ["--lunac-pet-fill" as string]: fillPercent(voiceExtra.typingSpeed, 0.5, 8),
+                  }}
+                  onChange={(event) =>
+                    setVoiceExtra({ ...voiceExtra, typingSpeed: Number(event.target.value) })
+                  }
+                />
+                <span className="lunac-pet-slider-line__value">
+                  {voiceExtra.typingSpeed.toFixed(1)}
+                </span>
+              </div>
+              <div className="lunac-pet-slider-line">
+                <span className="lunac-pet-slider-line__label">语音语速</span>
+                <input
+                  className="lunac-pet-range"
+                  type="range"
+                  aria-label="语音语速"
+                  min={0.5}
+                  max={2}
+                  step={0.1}
+                  value={voiceDraft.rate}
+                  style={{ ["--lunac-pet-fill" as string]: fillPercent(voiceDraft.rate, 0.5, 2) }}
+                  onChange={(event) =>
+                    setVoiceDraft({ ...voiceDraft, rate: Number(event.target.value) })
+                  }
+                />
+                <span className="lunac-pet-slider-line__value">{voiceDraft.rate.toFixed(1)}</span>
+              </div>
+              <div className="lunac-pet-slider-line">
+                <span className="lunac-pet-slider-line__label">语音音量</span>
+                <input
+                  className="lunac-pet-range"
+                  type="range"
+                  aria-label="语音音量"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={voiceDraft.volume}
+                  style={{ ["--lunac-pet-fill" as string]: fillPercent(voiceDraft.volume, 0, 1) }}
+                  onChange={(event) =>
+                    setVoiceDraft({ ...voiceDraft, volume: Number(event.target.value) })
+                  }
+                />
+                <span className="lunac-pet-slider-line__value">
+                  {voiceDraft.volume.toFixed(2)}
+                </span>
+              </div>
+              <div className="lunac-pet-note">
+                三条互相独立：打字速度只影响气泡逐字，语速 / 音量只影响朗读。
+              </div>
+              <div className="lunac-pet-toolbar">
+                <span className="lunac-pet-field__label">引擎</span>
+                <Dropdown
+                  label={
+                    VOICE_ENGINES.find((engine) => engine.id === voiceExtra.engine)?.label ??
+                    "GPT-SoVITS"
+                  }
+                  ariaLabel="语音引擎"
+                  value={voiceExtra.engine}
+                  options={VOICE_ENGINES}
+                  open={engineOpen}
+                  onToggle={() => setEngineOpen((open) => !open)}
+                  onPick={(id) => {
+                    setEngineOpen(false);
+                    setVoiceExtra({ ...voiceExtra, engine: id });
+                  }}
+                />
+                <span className="lunac-pet-field__label">服务地址</span>
+                <input
+                  className="lunac-pet-input"
+                  aria-label="服务地址"
+                  placeholder="http://127.0.0.1:9880"
+                  value={voiceExtra.endpoint}
+                  onChange={(event) =>
+                    setVoiceExtra({ ...voiceExtra, endpoint: event.target.value })
+                  }
+                />
+              </div>
+              <div className="lunac-pet-field">
+                <span className="lunac-pet-field__label">参考音频</span>
+                <input
+                  className="lunac-pet-input"
+                  aria-label="参考音频"
+                  placeholder="点「选择」导入一个 wav"
+                  value={voiceExtra.refAudio}
+                  onChange={(event) =>
+                    setVoiceExtra({ ...voiceExtra, refAudio: event.target.value })
+                  }
+                />
                 <button
                   type="button"
-                  className="lunac-settings-button"
-                  onClick={() => onProactiveChange?.(proactiveDraft)}
+                  className="lunac-pet-btn"
+                  onClick={() => openPicker("voice")}
                 >
-                  保存主动反应
+                  选择
                 </button>
               </div>
-            </div>
-          ) : null}
-
-          {tab === "voice" ? (
-            <div className="lunac-settings-pane__body">
-              <div className="lunac-settings-section">
-                <h3>语音朗读 / ASR</h3>
-                <label className="lunac-settings-check">
+              <div className="lunac-pet-field">
+                <span className="lunac-pet-field__label">参考文本</span>
+                <input
+                  className="lunac-pet-input"
+                  aria-label="参考文本"
+                  placeholder="参考音频里说的那句话"
+                  value={voiceExtra.refText}
+                  onChange={(event) =>
+                    setVoiceExtra({ ...voiceExtra, refText: event.target.value })
+                  }
+                />
+              </div>
+              <div className="lunac-pet-toolbar">
+                <span className="lunac-pet-numline">
+                  <span className="lunac-pet-numline__label">采样步数</span>
                   <input
-                    type="checkbox"
-                    aria-label="启用语音朗读"
-                    checked={voiceDraft.enabled}
-                    onChange={(event) => setVoiceDraft({ ...voiceDraft, enabled: event.target.checked })}
+                    className="lunac-pet-input lunac-pet-input--num"
+                    type="number"
+                    aria-label="采样步数"
+                    value={voiceExtra.steps}
+                    onChange={(event) =>
+                      setVoiceExtra({ ...voiceExtra, steps: Number(event.target.value) })
+                    }
                   />
-                  <span>启用语音朗读</span>
-                </label>
-                <label className="lunac-settings-inline">
-                  <span>语音</span>
+                </span>
+                <span className="lunac-pet-numline">
+                  <span className="lunac-pet-numline__label">语言</span>
                   <input
-                    aria-label="语音"
-                    value={voiceDraft.voice}
-                    onChange={(event) => setVoiceDraft({ ...voiceDraft, voice: event.target.value })}
+                    className="lunac-pet-input lunac-pet-input--num"
+                    aria-label="语言"
+                    value={voiceExtra.language}
+                    onChange={(event) =>
+                      setVoiceExtra({ ...voiceExtra, language: event.target.value })
+                    }
                   />
-                </label>
-                <label className="lunac-settings-check">
+                </span>
+                <span className="lunac-pet-numline">
+                  <span className="lunac-pet-numline__label">设备</span>
                   <input
-                    type="checkbox"
-                    aria-label="启用 ASR"
-                    checked={voiceDraft.asr}
-                    onChange={(event) => setVoiceDraft({ ...voiceDraft, asr: event.target.checked })}
+                    className="lunac-pet-input lunac-pet-input--num"
+                    aria-label="设备"
+                    value={voiceExtra.device}
+                    onChange={(event) =>
+                      setVoiceExtra({ ...voiceExtra, device: event.target.value })
+                    }
                   />
-                  <span>启用 ASR</span>
-                </label>
+                </span>
+                <ToggleSwitch
+                  on={voiceExtra.autostart}
+                  label="自动拉起服务"
+                  onChange={(next) => setVoiceExtra({ ...voiceExtra, autostart: next })}
+                />
+              </div>
+              <div className="lunac-pet-toolbar">
                 <button
                   type="button"
-                  className="lunac-settings-button"
-                  onClick={() => onVoiceChange?.(voiceDraft)}
+                  className="lunac-pet-btn"
+                  onClick={() => voiceService("start")}
+                >
+                  启动服务
+                </button>
+                <button
+                  type="button"
+                  className="lunac-pet-btn"
+                  onClick={() => voiceService("stop")}
+                >
+                  停止服务
+                </button>
+                <button
+                  type="button"
+                  className="lunac-pet-btn"
+                  onClick={() => voiceService("preview")}
+                >
+                  试听
+                </button>
+                <button
+                  type="button"
+                  className="lunac-pet-btn lunac-pet-btn--primary"
+                  onClick={commitVoice}
                 >
                   保存语音设置
                 </button>
               </div>
-            </div>
-          ) : null}
-
-          {tab === "persona" ? (
-            <div className="lunac-settings-pane__body">
-              <div className="lunac-settings-section">
-                <h3>桌宠人格</h3>
-                <label className="lunac-settings-inline">
-                  <span>人格预设</span>
-                  <select
-                    id="selPetPersona"
-                    aria-label="桌宠人格"
-                    value={personaId}
-                    onChange={(event) => {
-                      setPersonaId(event.target.value);
-                      onPersonaChange?.(event.target.value);
-                    }}
-                  >
-                    <option value="">跟随当前 AI 人格</option>
-                    {personas
-                      .filter((persona) => !persona.scope || persona.scope === "pet" || persona.scope === "both")
-                      .map((persona) => (
-                        <option key={persona.id} value={persona.id}>
-                          {persona.name}
-                        </option>
-                      ))}
-                  </select>
-                </label>
+            </Card>
+            <Card title="GPT-SoVITS 运行包">
+              <div className="lunac-pet-toolbar">
+                <span className="lunac-pet-status" data-ready="false">
+                  缺少运行包 / 模型
+                </span>
+                <button type="button" className="lunac-pet-btn">
+                  下载 GPT-SoVITS 模型
+                </button>
+              </div>
+              <div className="lunac-pet-note">assets/GPT-SoVITS · {voiceExtra.endpoint}</div>
+            </Card>
+          </>
+        ) : null}
+        {tab === "persona" ? (
+          <Card title="桌宠人格">
+            <div className="lunac-pet-field">
+              <span className="lunac-pet-field__label">人格预设</span>
+              <div id="selPetPersona">
+                <Dropdown
+                  label={personaLabel}
+                  ariaLabel="桌宠人格"
+                  value={personaId}
+                  options={personaOptions}
+                  open={personaOpen}
+                  onToggle={() => setPersonaOpen((open) => !open)}
+                  onPick={commitPersona}
+                />
               </div>
             </div>
-          ) : null}
-        </div>
+            <div className="lunac-pet-row">
+              <ToggleSwitch on={resume} label="开机自动恢复热键状态" onChange={commitResume} />
+            </div>
+          </Card>
+        ) : null}
       </div>
+      {notice ? (
+        <div className="lunac-pet-notice" role="status" data-error={noticeError ? "true" : "false"}>
+          {notice}
+        </div>
+      ) : null}
+      <FilePickerModal
+        open={picker !== null}
+        title={
+          picker === "voice"
+            ? "选择参考音频"
+            : picker === "image"
+              ? "选择图片形象"
+              : "选择 Live2D 模型"
+        }
+        initialPath={lastDir}
+        loadEntries={loadPetPickerEntries}
+        directoryMode={false}
+        multiSelect={false}
+        // A Live2D model may be picked either as a model folder or as the
+        // `.model3.json` inside it; the daemon resolves the folder for us.
+        allowFolders={picker === "model"}
+        pickMode="file"
+        onClose={() => setPicker(null)}
+        onAttach={(entries) => applyPicked(entries[0]?.path ?? "")}
+      />
     </section>
   );
 }

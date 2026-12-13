@@ -8,30 +8,73 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const PRODUCT_NAME: &str = "Lunac";
 pub const PRODUCT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The five canonical top-level data buckets (CMD-091).
-pub const TOP_LEVEL_BUCKETS: [&str; 5] = ["config", "state", "extensions", "workspace", "cache"];
+/// The six canonical top-level data buckets (R2; `data/` stays engine-reserved).
+pub const TOP_LEVEL_BUCKETS: [&str; 6] =
+    ["config", "state", "extensions", "workspace", "cache", "logs"];
 
 /// Extra directories the daemon and market expect inside those buckets.
-pub const NESTED_DIRECTORIES: [&str; 4] = [
+pub const NESTED_DIRECTORIES: &[&str] = &[
     "extensions/local",
     "extensions/market",
+    "extensions/downloads",
     "config/plugins",
-    "workspace/workspace",
+    "config/app",
+    "config/ai",
+    "config/music",
+    "config/tuning",
+    "config/pet",
+    "workspace/default",
+    "workspace/change-review",
+    "workspace/worktrees",
+    "state/memory",
+    "state/checkpoints",
+    "cache/index",
+    "cache/media",
+    "cache/tool-outputs",
+    "logs/app",
+    "logs/plugins",
+    "logs/crashes",
+    "data/electron",
 ];
 
-/// Two-line CMD-091 preview shown on the location page.
+/// The unified four-section market layout (R2).
+pub const PLUGIN_SECTIONS: [&str; 4] = ["deps", "src", "dist", "app"];
+
+/// Two-line R2 preview shown on the location page.
 pub const LAYOUT_PREVIEW: [&str; 2] = [
-    "resources/   engine: Lunac.exe  agent.exe  lunac-daemon.exe  WebView2Loader.dll  locales/",
-    "config/  state/  extensions/  workspace/  cache/   5 top-level data buckets",
+    "resources/   engine: Lunac.exe  lunac-daemon.exe  WebView2Loader.dll  locales/",
+    "config/ state/ extensions/ workspace/ cache/ logs/   six top-level data buckets",
 ];
 
 /// Files that are never replaced by a payload, even on upgrade.
-pub const PROTECTED_PAYLOAD_PATHS: [&str; 1] = ["config/ai.json"];
+pub const PROTECTED_PAYLOAD_PATHS: [&str; 2] = ["config/ai.json", "config/ai/ai.json"];
+
+/// User-data prefixes that a payload must never overwrite.
+///
+/// R2 treats every plugin-owned config subtree plus all persistent state,
+/// workspace, logs and upstream downloads as user data. `extensions/local`
+/// is deliberately **not** protected: it carries the core agent defaults.
+const PROTECTED_PAYLOAD_PREFIXES: &[&str] = &[
+    "config/",
+    "state/",
+    "workspace/",
+    "logs/",
+    "extensions/market/",
+    "extensions/downloads/",
+];
+
+fn is_protected_payload(relative: &str) -> bool {
+    let normalized = relative.replace('\\', "/");
+    PROTECTED_PAYLOAD_PATHS.contains(&normalized.as_str())
+        || PROTECTED_PAYLOAD_PREFIXES
+            .iter()
+            .any(|prefix| normalized.starts_with(prefix))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallMode {
@@ -84,7 +127,8 @@ impl PreservedData {
 /// Inspect the target directory for data worth keeping.
 pub fn preserved_data(root: &Path) -> PreservedData {
     PreservedData {
-        ai_config: root.join("config").join("ai.json").is_file(),
+        ai_config: root.join("config").join("ai.json").is_file()
+            || root.join("config").join("ai").join("ai.json").is_file(),
         chat_db: root.join("state").join("chat.db").is_file(),
         mind_db: root.join("state").join("mind.db").is_file(),
         memory_dir: root.join("state").join("memory").is_dir(),
@@ -153,7 +197,9 @@ pub fn discovery_candidates(drives: &[String], local_app_data: Option<&Path>) ->
     let mut candidates: Vec<PathBuf> = Vec::new();
     let mut push = |path: PathBuf| {
         if !candidates.iter().any(|known: &PathBuf| {
-            known.to_string_lossy().eq_ignore_ascii_case(&path.to_string_lossy())
+            known
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&path.to_string_lossy())
         }) {
             candidates.push(path);
         }
@@ -200,7 +246,11 @@ pub fn acceptance_mode(path: &Path) -> InstallMode {
     detect_mode(path)
 }
 
-/// Create the five top-level buckets plus the nested directories the app uses.
+/// Create the six top-level buckets plus the nested directories the app uses.
+///
+/// `data/electron` is created on purpose: Electron calls
+/// `app.setPath("userData", <root>/data/electron)` before first paint, and a
+/// missing parent makes the very first launch fall back to `%APPDATA%`.
 pub fn ensure_layout(root: &Path) -> std::io::Result<()> {
     fs::create_dir_all(root)?;
     for bucket in TOP_LEVEL_BUCKETS {
@@ -208,6 +258,20 @@ pub fn ensure_layout(root: &Path) -> std::io::Result<()> {
     }
     for relative in NESTED_DIRECTORIES {
         fs::create_dir_all(root.join(relative))?;
+    }
+    Ok(())
+}
+
+/// Create the unified four-section layout for one market plugin.
+pub fn ensure_plugin_layout(root: &Path, id: &str) -> std::io::Result<()> {
+    fs::create_dir_all(root.join("extensions").join("market").join(id))?;
+    for section in PLUGIN_SECTIONS {
+        fs::create_dir_all(
+            root.join("extensions")
+                .join("market")
+                .join(id)
+                .join(section),
+        )?;
     }
     Ok(())
 }
@@ -226,7 +290,8 @@ pub struct MigrationReport {
 /// legacy loose `agent.exe`. Existing destination files always win.
 pub fn migrate_legacy(root: &Path) -> std::io::Result<MigrationReport> {
     let mut report = MigrationReport::default();
-    for bucket in ["cache", "state"] {
+    // R2: lift every data bucket that older payloads parked under resources/.
+    for bucket in ["cache", "state", "config", "extensions", "workspace", "logs"] {
         let from = root.join("resources").join(bucket);
         let to = root.join(bucket);
         merge_move(root, &from, &to, &mut report)?;
@@ -276,7 +341,10 @@ fn merge_move(
         }
     }
     // Only remove the source directory when it is empty.
-    if fs::read_dir(from).map(|mut it| it.next().is_none()).unwrap_or(false) {
+    if fs::read_dir(from)
+        .map(|mut it| it.next().is_none())
+        .unwrap_or(false)
+    {
         let _ = fs::remove_dir(from);
     }
     Ok(())
@@ -312,25 +380,30 @@ impl Default for Preferences {
 /// Write initial preferences without replacing existing user choices.
 /// Returns the relative paths that were actually created.
 pub fn write_preferences(root: &Path, prefs: &Preferences) -> std::io::Result<Vec<String>> {
-    fs::create_dir_all(root.join("config"))?;
+    fs::create_dir_all(root.join("config").join("app"))?;
     let mut written = Vec::new();
+    // R2: host-shell preferences belong to the `app` plugin group.
     let files: [(&str, serde_json::Value); 3] = [
         (
-            "config/hotkey.json",
+            "config/app/hotkey.json",
             serde_json::json!({ "combo": prefs.hotkey }),
         ),
         (
-            "config/search.json",
+            "config/app/search.json",
             serde_json::json!({ "engine": prefs.search_engine }),
         ),
         (
-            "config/mascot.json",
+            "config/app/mascot.json",
             serde_json::json!({ "mode": prefs.mascot_mode }),
         ),
     ];
     for (relative, value) in files {
         let path = root.join(relative);
-        if path.exists() {
+        // Never shadow a legacy flat preference with a fresh classified copy.
+        let legacy = root
+            .join("config")
+            .join(path.file_name().unwrap_or_default());
+        if path.exists() || legacy.exists() {
             continue;
         }
         let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string());
@@ -367,16 +440,6 @@ pub const UPSTREAM_EXTENSIONS: &[ExtensionChoice] = &[
         description: "从资源中心安装技能与工具",
     },
     ExtensionChoice {
-        id: "weather",
-        name: "天气工具",
-        description: "内置 weather 工具",
-    },
-    ExtensionChoice {
-        id: "image-pattern",
-        name: "图像模式分析",
-        description: "内置 image_pattern_analysis 工具",
-    },
-    ExtensionChoice {
         id: "commit",
         name: "提交助手",
         description: "规范化提交信息",
@@ -385,7 +448,9 @@ pub const UPSTREAM_EXTENSIONS: &[ExtensionChoice] = &[
 
 /// `<root>/config/plugins/pending-install.json`.
 pub fn pending_install_path(root: &Path) -> PathBuf {
-    root.join("config").join("plugins").join("pending-install.json")
+    root.join("config")
+        .join("plugins")
+        .join("pending-install.json")
 }
 
 fn now_secs() -> u64 {
@@ -413,7 +478,11 @@ pub fn write_pending_install(root: &Path, selected: &[String]) -> std::io::Resul
     let object = file.as_object_mut().expect("object ensured above");
     object.insert("version".to_string(), serde_json::json!(1));
     object.insert("updatedAt".to_string(), serde_json::json!(now_secs()));
-    if !object.get("items").map(|items| items.is_array()).unwrap_or(false) {
+    if !object
+        .get("items")
+        .map(|items| items.is_array())
+        .unwrap_or(false)
+    {
         object.insert("items".to_string(), serde_json::json!([]));
     }
     let items = object
@@ -497,7 +566,11 @@ fn copy_tree(from: &Path, to: &Path, report: &mut PayloadReport) -> Result<(), S
         } else if file_type.is_file() {
             fs::create_dir_all(to).map_err(|error| error.to_string())?;
             fs::copy(&source, &destination).map_err(|error| {
-                format!("copy {} -> {}: {error}", source.display(), destination.display())
+                format!(
+                    "copy {} -> {}: {error}",
+                    source.display(),
+                    destination.display()
+                )
             })?;
             report.files += 1;
         }
@@ -526,10 +599,19 @@ fn extract_zip(zip_path: &Path, to: &Path, report: &mut PayloadReport) -> Result
             .by_index(index)
             .map_err(|error| format!("zip entry {index}: {error}"))?;
         let Some(relative) = entry.enclosed_name() else {
-            return Err(format!("zip entry escapes the install root: {}", entry.name()));
+            return Err(format!(
+                "zip entry escapes the install root: {}",
+                entry.name()
+            ));
         };
-        if relative.components().any(|part| matches!(part, Component::ParentDir)) {
-            return Err(format!("zip entry escapes the install root: {}", entry.name()));
+        if relative
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+        {
+            return Err(format!(
+                "zip entry escapes the install root: {}",
+                entry.name()
+            ));
         }
         let destination = to.join(&relative);
         if entry.is_dir() {
@@ -547,6 +629,84 @@ fn extract_zip(zip_path: &Path, to: &Path, report: &mut PayloadReport) -> Result
         report.files += 1;
     }
     Ok(())
+}
+
+/// Number of overwrite attempts before giving up. Windows Defender or a
+/// just-terminated Electron child can keep a handle on a destination file for a
+/// short moment after the process disappears.
+const REPLACE_ATTEMPTS: usize = 12;
+/// Delay between overwrite attempts (12 x 150 ms = 1.8 s worst case).
+const REPLACE_RETRY_DELAY: Duration = Duration::from_millis(150);
+
+/// The temporary name used when an existing destination has to be moved aside.
+fn lunac_old_path(destination: &Path) -> PathBuf {
+    let mut name = destination.as_os_str().to_os_string();
+    name.push(".lunac_old");
+    PathBuf::from(name)
+}
+
+/// Replace `destination` with `source`, retrying briefly while a scanner or a
+/// not-yet-exited process still holds the destination (`os error 32` /
+/// `os error 5`). If a direct rename is refused, the destination is moved
+/// aside to `<destination>.lunac_old`, the source takes its place and the
+/// backup is deleted best-effort.
+fn replace_file_with_retry(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let mut last_error = None;
+    for attempt in 0..REPLACE_ATTEMPTS {
+        match replace_file_once(source, destination) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                last_error = Some(error);
+                if attempt + 1 < REPLACE_ATTEMPTS {
+                    std::thread::sleep(REPLACE_RETRY_DELAY);
+                }
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "replace_file_with_retry exhausted without an error",
+        )
+    }))
+}
+
+fn replace_file_once(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let backup = lunac_old_path(destination);
+    // Drop a backup left behind by an interrupted earlier run before starting.
+    let _ = fs::remove_file(&backup);
+
+    match fs::rename(source, destination) {
+        Ok(()) => Ok(()),
+        Err(rename_error) => {
+            // A held destination can still be renamed out of the way even when
+            // MoveFileEx cannot replace it directly.
+            if destination.exists() && fs::rename(destination, &backup).is_ok() {
+                match fs::rename(source, destination) {
+                    Ok(()) => {
+                        let _ = fs::remove_file(&backup);
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        // Put the old file back so a failed attempt never
+                        // leaves the user without their previous build.
+                        let _ = fs::rename(&backup, destination);
+                    }
+                }
+            }
+            // Cross-volume payloads cannot be renamed: copy then delete.
+            match fs::copy(source, destination) {
+                Ok(_) => {
+                    fs::remove_file(source)?;
+                    Ok(())
+                }
+                Err(copy_error) => Err(std::io::Error::new(
+                    rename_error.kind(),
+                    format!("rename failed: {rename_error}; copy failed: {copy_error}"),
+                )),
+            }
+        }
+    }
 }
 
 fn merge_payload(
@@ -570,7 +730,7 @@ fn merge_payload(
         }
         let relative = source.strip_prefix(base).unwrap_or(&source);
         let relative_key = relative.to_string_lossy().replace('\\', "/");
-        if PROTECTED_PAYLOAD_PATHS.contains(&relative_key.as_str()) && destination.exists() {
+        if is_protected_payload(&relative_key) && destination.exists() {
             report.protected.push(relative_key);
             continue;
         }
@@ -580,15 +740,13 @@ fn merge_payload(
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
-        match fs::rename(&source, &destination) {
-            Ok(()) => {}
-            Err(_) => {
-                fs::copy(&source, &destination).map_err(|error| {
-                    format!("copy {} -> {}: {error}", source.display(), destination.display())
-                })?;
-                fs::remove_file(&source).map_err(|error| error.to_string())?;
-            }
-        }
+        replace_file_with_retry(&source, &destination).map_err(|error| {
+            format!(
+                "replace {} -> {}: {error}",
+                source.display(),
+                destination.display()
+            )
+        })?;
     }
     Ok(())
 }
@@ -635,7 +793,7 @@ mod tests {
     }
 
     #[test]
-    fn ensure_layout_creates_the_five_buckets() {
+    fn ensure_layout_creates_the_six_buckets_and_r2_taxonomy() {
         let temp = TempDir::new("layout");
         ensure_layout(&temp.0).unwrap();
         for bucket in TOP_LEVEL_BUCKETS {
@@ -643,7 +801,40 @@ mod tests {
         }
         assert!(temp.0.join("extensions/local").is_dir());
         assert!(temp.0.join("extensions/market").is_dir());
+        assert!(temp.0.join("extensions/downloads").is_dir());
         assert!(temp.0.join("config/plugins").is_dir());
+        for group in ["app", "ai", "music", "tuning", "pet"] {
+            assert!(
+                temp.0.join("config").join(group).is_dir(),
+                "missing config/{group}"
+            );
+        }
+        for dir in [
+            "workspace/default",
+            "workspace/change-review",
+            "workspace/worktrees",
+            "cache/index",
+            "cache/media",
+            "cache/tool-outputs",
+            "logs/app",
+            "logs/plugins",
+            "logs/crashes",
+            "data/electron",
+        ] {
+            assert!(temp.0.join(dir).is_dir(), "missing {dir}");
+        }
+    }
+
+    #[test]
+    fn plugin_layout_is_the_unified_four_section_shape() {
+        let temp = TempDir::new("plugin-layout");
+        ensure_plugin_layout(&temp.0, "pet").unwrap();
+        for section in PLUGIN_SECTIONS {
+            assert!(
+                temp.0.join("extensions/market/pet").join(section).is_dir(),
+                "missing section {section}"
+            );
+        }
     }
 
     #[test]
@@ -662,8 +853,14 @@ mod tests {
 
         let report = migrate_legacy(&temp.0).unwrap();
 
-        assert_eq!(fs::read_to_string(temp.0.join("cache/old.bin")).unwrap(), "keep-me");
-        assert_eq!(fs::read_to_string(temp.0.join("state/mind.db")).unwrap(), "real-mind");
+        assert_eq!(
+            fs::read_to_string(temp.0.join("cache/old.bin")).unwrap(),
+            "keep-me"
+        );
+        assert_eq!(
+            fs::read_to_string(temp.0.join("state/mind.db")).unwrap(),
+            "real-mind"
+        );
         assert_eq!(
             fs::read_to_string(temp.0.join("cache/nested/deep.bin")).unwrap(),
             "deep"
@@ -693,7 +890,37 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(root.join("Lunac.exe")).unwrap(), "stub");
         assert_eq!(report.protected, vec!["config/ai.json".to_string()]);
-        assert!(!root.join("cache/staging").join(format!("installer-{}", std::process::id())).exists());
+        assert!(!root
+            .join("cache/staging")
+            .join(format!("installer-{}", std::process::id()))
+            .exists());
+    }
+
+    #[test]
+    fn payload_never_overwrites_classified_plugin_config() {
+        let temp = TempDir::new("payload-config");
+        let root = temp.0.join("install");
+        let payload = temp.0.join("payload");
+        fs::create_dir_all(root.join("config/app")).unwrap();
+        fs::create_dir_all(root.join("config/music")).unwrap();
+        fs::create_dir_all(payload.join("config/app")).unwrap();
+        fs::create_dir_all(payload.join("config/music")).unwrap();
+        fs::write(root.join("config/app/hotkey.json"), r#"{"combo":"Ctrl+K"}"#).unwrap();
+        fs::write(payload.join("config/app/hotkey.json"), r#"{"combo":"Alt+Space"}"#).unwrap();
+        fs::write(payload.join("config/music/music.json"), "{}").unwrap();
+
+        let report = install_payload(&root, Some(&payload)).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(root.join("config/app/hotkey.json")).unwrap(),
+            r#"{"combo":"Ctrl+K"}"#
+        );
+        assert!(report
+            .protected
+            .iter()
+            .any(|path| path == "config/app/hotkey.json"));
+        // A brand-new default still lands when the user has no such file.
+        assert!(root.join("config/music/music.json").is_file());
     }
 
     #[test]
@@ -755,7 +982,10 @@ mod tests {
         let report = install_payload(&root, Some(&exe)).unwrap();
 
         assert_eq!(report.files, 3);
-        assert_eq!(fs::read_to_string(root.join("Lunac.exe")).unwrap(), "exe-bytes");
+        assert_eq!(
+            fs::read_to_string(root.join("Lunac.exe")).unwrap(),
+            "exe-bytes"
+        );
         assert_eq!(
             fs::read_to_string(root.join("resources/app.asar")).unwrap(),
             "asar-bytes"
@@ -800,7 +1030,11 @@ mod tests {
             r#"{"combo":"Ctrl+K"}"#
         );
         assert!(!written.iter().any(|path| path.ends_with("hotkey.json")));
-        assert!(written.iter().any(|path| path.ends_with("search.json")));
+        assert!(written
+            .iter()
+            .any(|path| path.ends_with("config\\app\\search.json")));
+        assert!(temp.0.join("config/app/search.json").is_file());
+        assert!(!temp.0.join("config/search.json").exists());
     }
 
     #[test]
@@ -854,7 +1088,10 @@ mod tests {
         assert!(texts.contains(&r"C:\Users\test\AppData\Local\Programs\Lunac".to_string()));
         // D:\ appears once in `drives` twice, so its candidates appear once.
         assert_eq!(
-            texts.iter().filter(|text| *text == &r"D:\Lunac".to_string()).count(),
+            texts
+                .iter()
+                .filter(|text| *text == &r"D:\Lunac".to_string())
+                .count(),
             1
         );
     }
@@ -907,5 +1144,42 @@ mod tests {
         let picked = pick_install(&[default.clone(), custom.clone()]).unwrap();
         assert_ne!(picked, temp.0.join("missing"));
         assert_eq!(acceptance_mode(&picked), InstallMode::Upgrade);
+    }
+
+    #[test]
+    fn replace_file_with_retry_overwrites_an_existing_file() {
+        let temp = TempDir::new("replace-overwrite");
+        let source = temp.0.join("source.bin");
+        let destination = temp.0.join("destination.bin");
+        fs::write(&source, "new-build").unwrap();
+        fs::write(&destination, "old-build").unwrap();
+
+        replace_file_with_retry(&source, &destination).unwrap();
+
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "new-build");
+        assert!(!source.exists(), "source should be consumed by the replace");
+        assert!(!lunac_old_path(&destination).exists());
+    }
+
+    #[test]
+    fn replace_file_with_retry_cleans_up_a_stale_fallback_backup() {
+        let temp = TempDir::new("replace-backup");
+        let source = temp.0.join("source.bin");
+        let destination = temp.0.join("destination.bin");
+        let backup = lunac_old_path(&destination);
+        fs::write(&source, "new-build").unwrap();
+        fs::write(&destination, "old-build").unwrap();
+        // Left behind by an earlier interrupted move-aside fallback.
+        fs::write(&backup, "stale-backup").unwrap();
+        assert!(backup.exists());
+
+        replace_file_with_retry(&source, &destination).unwrap();
+
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "new-build");
+        assert!(!source.exists());
+        assert!(
+            !backup.exists(),
+            "the .lunac_old fallback file must be cleaned up"
+        );
     }
 }

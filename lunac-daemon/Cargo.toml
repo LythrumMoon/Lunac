@@ -14,3 +14,31 @@ url = "2"
 sha1 = "0.10"
 base64 = "0.22"
 getrandom = "0.2"
+
+# Wave 0 / A-R1-1（2026-12-13）：与 `core-agent/Cargo.toml` 保持一致的 Release 瘦身档位。
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+# ⚠️ **不要打开 `strip`**：`lto` + `strip = true` 产出的无符号二进制会被 Windows Defender
+# 判为 `Trojan:Win32/Bearfoos.A!ml`（文件级 ML 误报，构建完成即被隔离）。详见
+# `core-agent/Cargo.toml` 同名配置段与 docs/todo.md §3-25。
+strip = "none"
+
+# M2（2026-12-08）：Tree-sitter 的 C 解析器是纯 hot loop。主 profile 的 `opt-level = "z"`
+# 会把它们按体积优先编译，拖慢全仓库符号提取；这 7 个包单独按速度优化，保住 M2 的
+# 「全仓库符号提取 < 2.5 s」。
+[profile.release.package.tree-sitter]
+opt-level = 3
+[profile.release.package.tree-sitter-rust]
+opt-level = 3
+[profile.release.package.tree-sitter-typescript]
+opt-level = 3
+[profile.release.package.tree-sitter-javascript]
+opt-level = 3
+[profile.release.package.tree-sitter-python]
+opt-level = 3
+[profile.release.package.tree-sitter-go]
+opt-level = 3
+[profile.release.package.tree-sitter-c]
+opt-level = 3

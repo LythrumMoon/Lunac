@@ -1,26 +1,95 @@
 //! Core launcher endpoints: search, launch, recency, clipboard, system catalog
 //! and workspace selection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
 use super::{body_json, query_param, Response};
-use lunac_core::{chat_settings, clipboard, paths, recency, settings, system_catalog};
+use lunac_core::{
+    chat_settings, clipboard, crash, paths, policy, recency, sandbox, semantic_index, settings,
+    system_catalog,
+};
 use lunac_indexer::{app_indexer, file_indexer};
+
+/// Brief (launcher) search returns at most this many app rows.
+const BRIEF_SEARCH_LIMIT: usize = 12;
+/// How many file-index hits to look at when topping up the brief list with
+/// `.exe` executables. Much larger than the row limit because most hits are
+/// filtered out (non-`.exe`, duplicates).
+const BRIEF_EXE_SCAN_LIMIT: usize = 24;
+
+/// Append `.exe` executables from the file index to the brief-search rows.
+///
+/// Start Menu shortcuts (`.lnk`) and custom apps are already in `entries` and
+/// always win: hits are deduplicated by lowercase path *and* lowercase stem name,
+/// so a Start Menu `.lnk` named `Code` shadows `Code.exe` from the file index.
+/// Only `.exe` paths are accepted — the file index also reports `.bat`, `.msi`
+/// and `.txt` neighbours, which are not apps in the brief list. The display
+/// `name` drops the `.exe` suffix, matching how `.lnk` entries drop `.lnk`.
+/// Appends until `entries.len() == limit`.
+fn merge_brief_exe_hits(
+    entries: &mut Vec<app_indexer::AppEntry>,
+    hits: Vec<file_indexer::FileHit>,
+    limit: usize,
+) {
+    if entries.len() >= limit {
+        return;
+    }
+    let mut paths: HashSet<String> = entries.iter().map(|e| e.path.to_lowercase()).collect();
+    let mut stems: HashSet<String> = entries.iter().map(|e| e.name.to_lowercase()).collect();
+    for hit in hits {
+        if entries.len() >= limit {
+            break;
+        }
+        let path_lower = hit.path.to_lowercase();
+        if !path_lower.ends_with(".exe") || paths.contains(&path_lower) {
+            continue;
+        }
+        let display_name = if hit.name.to_lowercase().ends_with(".exe") && hit.name.len() > 4 {
+            hit.name[..hit.name.len() - 4].to_string()
+        } else {
+            hit.name.clone()
+        };
+        let stem_lower = display_name.to_lowercase();
+        if stems.contains(&stem_lower) {
+            continue;
+        }
+        paths.insert(path_lower);
+        stems.insert(stem_lower);
+        entries.push(app_indexer::AppEntry {
+            name: display_name,
+            path: hit.path,
+            icon: None,
+            source: "file_index".into(),
+        });
+    }
+}
 
 pub fn search(_root: &Path, query: &str) -> Response {
     let trimmed = query.trim();
-    let entries = if trimmed.is_empty() {
-        app_indexer::apps().into_iter().take(12).collect::<Vec<_>>()
+    let mut entries = if trimmed.is_empty() {
+        app_indexer::apps()
+            .into_iter()
+            .take(BRIEF_SEARCH_LIMIT)
+            .collect::<Vec<_>>()
     } else {
-        app_indexer::search_apps(query, 12)
+        // Start Menu `.lnk` + custom registered apps first (v2 parity)…
+        app_indexer::search_apps(trimmed, BRIEF_SEARCH_LIMIT)
     };
+    if !trimmed.is_empty() && entries.len() < BRIEF_SEARCH_LIMIT {
+        // …then top up with `.exe` executables found by the file index.
+        merge_brief_exe_hits(
+            &mut entries,
+            file_indexer::search(trimmed, Some("program"), BRIEF_EXE_SCAN_LIMIT),
+            BRIEF_SEARCH_LIMIT,
+        );
+    }
     let apps: Vec<Value> = entries
         .into_iter()
         .map(|app| {
@@ -80,9 +149,22 @@ pub fn clipboard(root: &Path) -> Response {
 
 static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
 
+/// Only positive results are cached. A miss is often transient (a shortcut or
+/// target that was just created, a drive that is not mounted yet), so caching
+/// `None` for the process lifetime would freeze that row on a blank icon even
+/// after the file shows up.
+fn remember_icon(cache: &Mutex<HashMap<String, Option<String>>>, key: &str, icon: &Option<String>) {
+    if let Some(value) = icon {
+        if let Ok(mut map) = cache.lock() {
+            map.insert(key.to_string(), Some(value.clone()));
+        }
+    }
+}
+
 /// Shell icon for one path, returned as a PNG data URL. Extracting an icon hits
-/// GDI and is serialized inside the indexer, so successful and failed lookups
-/// are cached for the process lifetime.
+/// GDI and is serialized inside the indexer, so successful lookups are cached
+/// for the process lifetime. Misses are re-extracted on the next request so
+/// newly created shortcuts and transient failures recover.
 pub fn icon(path: &str) -> Response {
     let key = path.trim();
     if key.is_empty() {
@@ -93,9 +175,7 @@ pub fn icon(path: &str) -> Response {
         return Response::ok(json!({ "ok": value.is_some(), "icon": value }));
     }
     let extracted = lunac_indexer::icon::extract_icon_base64(key);
-    if let Ok(mut map) = cache.lock() {
-        map.insert(key.to_string(), extracted.clone());
-    }
+    remember_icon(cache, key, &extracted);
     Response::ok(json!({ "ok": extracted.is_some(), "icon": extracted }))
 }
 
@@ -694,6 +774,57 @@ pub fn fs_delete(body: &[u8]) -> Response {
     Response::ok(json!({ "ok": true, "deleted": deleted }))
 }
 
+/// Write UTF-8 text to a file, creating missing parent directories.
+///
+/// Used by the preview panel to persist edited documents. Drive roots and empty
+/// paths are rejected so a malformed client cannot replace a filesystem root.
+pub fn fs_write(body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let Some(raw) = value.get("path").and_then(Value::as_str).map(str::trim) else {
+        return Response::error("400 Bad Request", "path is required");
+    };
+    if raw.is_empty() {
+        return Response::error("400 Bad Request", "path is empty");
+    }
+    let Some(content) = value.get("content").and_then(Value::as_str) else {
+        return Response::error("400 Bad Request", "content must be a string");
+    };
+    let target = expand_home(raw);
+    if is_protected_path(&target) {
+        return Response::error(
+            "400 Bad Request",
+            format!(
+                "拒绝写入磁盘根目录或空路径：{}",
+                clean_display_path(&target)
+            ),
+        );
+    }
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() && !parent.is_dir() {
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                return Response::error(
+                    "500 Internal Server Error",
+                    format!("创建目录失败（{}）：{error}", clean_display_path(parent)),
+                );
+            }
+        }
+    }
+    if let Err(error) = std::fs::write(&target, content.as_bytes()) {
+        return Response::error(
+            "500 Internal Server Error",
+            format!("写入失败（{}）：{error}", clean_display_path(&target)),
+        );
+    }
+    Response::ok(json!({
+        "ok": true,
+        "path": clean_display_path(&target),
+        "bytes": content.len(),
+    }))
+}
+
 /// Open the native Windows file/folder picker and return the selection.
 pub fn fs_pick_native(body: &[u8]) -> Response {
     let value = match body_json(body) {
@@ -869,6 +1000,378 @@ pub fn workspace_pick() -> Response {
     }
 }
 
+/// M4：语义索引探针（`GET /api/core/semantic/metrics`）。
+///
+/// 返回 `SemanticMetrics` 全字段（snake_case，与 roadmap §4.3 对齐）：
+/// `model_loaded` / `model_cache_hit` / `model_id` / `active_backends` /
+/// `onnx_available` / `llama_cpp_available` / `chunks_indexed` /
+/// `index_build_chunks_per_sec` / `query_latency_p50_ms` / `query_latency_p95_ms` /
+/// `fallback_to_bm25_count` / `rss_memory_mb`。
+pub fn semantic_metrics(root: &Path) -> Response {
+    let metrics = semantic_index::metrics(root);
+    let mut value = serde_json::to_value(metrics).unwrap_or_else(|_| json!({}));
+    if let Value::Object(map) = &mut value {
+        map.insert("ok".to_string(), json!(true));
+    }
+    Response::ok(value)
+}
+
+/// M4：重建工作区 + `mind.db` 的可重建语义缓存
+/// （`POST /api/core/semantic/reindex`，body `{ workspace? }`）。
+pub fn semantic_reindex(root: &Path, body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let requested = value
+        .get("workspace")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(expand_home);
+    let workspace = match requested {
+        Some(path) => path,
+        None => {
+            let prefs = chat_settings::load(root);
+            chat_settings::resolve_workspace(root, &prefs).0
+        }
+    };
+    match semantic_index::reindex(root, &workspace) {
+        Ok(report) => Response::ok(json!({
+            "ok": true,
+            "chunksIndexed": report.chunks_indexed,
+            "elapsedMs": report.elapsed_ms,
+            "chunksPerSec": report.chunks_per_sec,
+            "workspace": clean_display_path(&workspace),
+        })),
+        Err(error) => Response::error("500 Internal Server Error", error),
+    }
+}
+
+/// M4：Hybrid 语义检索（`POST /api/core/semantic/search`，
+/// body `{ query, limit?, source? }`）。
+pub fn semantic_search(root: &Path, body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let query = value
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if query.is_empty() {
+        return Response::error("400 Bad Request", "query is required");
+    }
+    let limit = value
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|raw| raw as usize)
+        .unwrap_or(10)
+        .clamp(1, 50);
+    let source = value
+        .get("source")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    if let Some(source) = source {
+        if !source.eq_ignore_ascii_case("code") && !source.eq_ignore_ascii_case("memory") {
+            return Response::error("400 Bad Request", "source must be \"code\" or \"memory\"");
+        }
+    }
+    let source_filter = source.map(|text| {
+        if text.eq_ignore_ascii_case("memory") {
+            "memory"
+        } else {
+            "code"
+        }
+    });
+    let started = Instant::now();
+    match semantic_index::hybrid_search(root, query, limit, source_filter) {
+        Ok(results) => {
+            let fallback = !semantic_index::probe_embedding_model(root).model_loaded;
+            let latency_ms = (started.elapsed().as_secs_f64() * 1000.0).round() as u64;
+            let results = serde_json::to_value(results).unwrap_or_else(|_| json!([]));
+            Response::ok(json!({
+                "ok": true,
+                "results": results,
+                "latencyMs": latency_ms,
+                "diffusionLatencyMs": semantic_index::last_diffusion_latency_ms(),
+                "fallbackToBm25": fallback,
+            }))
+        }
+        Err(error) => Response::error("500 Internal Server Error", error),
+    }
+}
+
+/// M4：一键实机门禁评测（`POST /api/core/semantic/benchmark`，
+/// body `{ workspace?, cases?: [{ query, expected, source? }] }`）。
+///
+/// 不传 `workspace` 时用沙箱预览根（`sandbox::preview_root`），即真实安装目录
+/// `D:\Lunac-2` 下的工作区。`cases` 允许实机脚本传入 15 条完全独立的评测查询
+/// （10 条代码 + 5 条 `mind.db` 记忆），不传则回退内置评测集。
+/// 直接返回 `run_eval_benchmark` 的完整 JSON：关键词 vs Hybrid 的 Top-5 召回、
+/// P50/P95 延迟、`active_backends` 与逐条 case 明细。
+pub fn semantic_benchmark(root: &Path, body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let requested = value
+        .get("workspace")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(expand_home);
+    let workspace = match requested {
+        Some(path) => path,
+        None => sandbox::preview_root(root).0,
+    };
+    let mut cases: Vec<semantic_index::EvalCase> = Vec::new();
+    if let Some(items) = value.get("cases").and_then(Value::as_array) {
+        for item in items {
+            let query = item
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let expected = item
+                .get("expected")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if query.is_empty() || expected.is_empty() {
+                return Response::error(
+                    "400 Bad Request",
+                    "each case requires non-empty query and expected",
+                );
+            }
+            let source = item
+                .get("source")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty());
+            if let Some(source) = source {
+                if !source.eq_ignore_ascii_case("code") && !source.eq_ignore_ascii_case("memory") {
+                    return Response::error(
+                        "400 Bad Request",
+                        "case source must be \"code\" or \"memory\"",
+                    );
+                }
+            }
+            cases.push(semantic_index::EvalCase {
+                query: query.to_string(),
+                expected: expected.to_string(),
+                source: source.map(|text| text.to_ascii_lowercase()),
+            });
+        }
+        if items.len() > 64 {
+            return Response::error("400 Bad Request", "at most 64 benchmark cases");
+        }
+    }
+    let outcome = if cases.is_empty() {
+        semantic_index::run_eval_benchmark(root, &workspace)
+    } else {
+        semantic_index::run_eval_benchmark_with_eval_cases(root, &workspace, &cases)
+    };
+    match outcome {
+        Ok(report) => Response::ok(report),
+        Err(error) => Response::error("500 Internal Server Error", error),
+    }
+}
+
+/// M5：当前工作区 = 请求里显式给的 `workspace`，否则走对话设置的默认工作区。
+fn policy_workspace(root: &Path, requested: Option<&str>) -> PathBuf {
+    match requested.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(raw) => expand_home(raw),
+        None => {
+            let prefs = chat_settings::load(root);
+            chat_settings::resolve_workspace(root, &prefs).0
+        }
+    }
+}
+
+/// M5：策略探针（`GET /api/core/policy/metrics`）。
+///
+/// 返回 `allow_count` / `deny_count` / `ask_count` / `sandbox_count` /
+/// `sandbox_kill_count` / `policy_eval_p99_us`。
+pub fn policy_metrics() -> Response {
+    let metrics = policy::metrics();
+    let mut value = serde_json::to_value(metrics).unwrap_or_else(|_| json!({}));
+    if let Value::Object(map) = &mut value {
+        map.insert("ok".to_string(), json!(true));
+    }
+    Response::ok(value)
+}
+
+/// M5：有效合并策略（`GET /api/core/policy/config?workspace=...`）。
+pub fn policy_config(root: &Path, target: &str) -> Response {
+    let requested = query_param(target, "workspace");
+    let workspace = policy_workspace(root, requested.as_deref());
+    let mut value = policy::effective_config_json(root, &workspace);
+    if let Value::Object(map) = &mut value {
+        map.insert("ok".to_string(), json!(true));
+    }
+    Response::ok(value)
+}
+
+/// M5：评估一次工具调用并追加审计（`POST /api/core/policy/eval`）。
+///
+/// body：`{ sessionId?, workspace, tool, target }`。
+pub fn policy_eval(root: &Path, body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let tool = value
+        .get("tool")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if tool.is_empty() {
+        return Response::error("400 Bad Request", "tool is required");
+    }
+    let target = value
+        .get("target")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if target.is_empty() {
+        return Response::error("400 Bad Request", "target is required");
+    }
+    let session_id = value
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let workspace = policy_workspace(
+        root,
+        value.get("workspace").and_then(Value::as_str),
+    );
+    let request = policy::PolicyRequest {
+        session_id,
+        tool: tool.to_string(),
+        target: target.to_string(),
+    };
+    let evaluation = policy::evaluate_and_audit(root, &workspace, &request);
+    Response::ok(json!({
+        "ok": true,
+        "decision": evaluation.decision,
+        "matchedRule": evaluation.matched_rule,
+        "targetCanonical": evaluation.target_canonical,
+        "evalUs": evaluation.eval_us,
+    }))
+}
+
+/// R3：`POST /api/core/crash/report` —— Electron main / renderer 未捕获异常
+/// 也进统一 `logs/crashes/crash-<ts>-<plugin_id>.json` 账本。
+///
+/// 入参：`{ plugin_id, kind, message, location, thread, backtrace | stack, dump }`；
+/// `plugin_id` 也接受 `plugin` / `scope` 别名，缺失或非法一律归 `app`。
+pub fn crash_report(root: &Path, body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let read = |keys: &[&str]| -> String {
+        keys.iter()
+            .find_map(|key| value.get(*key).and_then(Value::as_str))
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let plugin_raw = read(&["plugin_id", "plugin", "scope"]);
+    let plugin = lunac_core::log::normalize_plugin_scope(if plugin_raw.is_empty() {
+        "app"
+    } else {
+        &plugin_raw
+    });
+    let kind = {
+        let value = read(&["kind"]);
+        if value.is_empty() {
+            "report".to_string()
+        } else {
+            value
+        }
+    };
+    let message = read(&["message", "reason"]);
+    let location = read(&["location", "file"]);
+    let thread = {
+        let value = read(&["thread"]);
+        if value.is_empty() {
+            "unknown".to_string()
+        } else {
+            value
+        }
+    };
+    let backtrace = read(&["backtrace", "stack"]);
+    if message.is_empty() && backtrace.is_empty() {
+        return Response::error("400 Bad Request", "message or backtrace is required");
+    }
+    let dump = value
+        .get("dump")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    let path = crash::report_at(
+        root,
+        &plugin,
+        &kind,
+        &message,
+        &location,
+        &thread,
+        &backtrace,
+        dump.as_deref(),
+    );
+    if path.is_empty() {
+        Response::error("500 Internal Server Error", "failed to write crash report")
+    } else {
+        Response::ok(json!({
+            "ok": true,
+            "plugin_id": plugin,
+            "kind": kind,
+            "path": path,
+        }))
+    }
+}
+
+/// R3：`GET /api/core/logs/crashes?plugin=<id>&limit=<n>` —— 最近崩溃报告列表。
+///
+/// 除按时间倒序的报告数组外，还返回 `byPlugin` 计数，方便前端快速判断
+/// 「最近到底哪个插件最不稳」。
+pub fn crash_list(root: &Path, target: &str) -> Response {
+    let plugin = query_param(target, "plugin")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let limit = query_param(target, "limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(20);
+    let crashes = crash::list_recent_at(root, plugin.as_deref(), limit);
+    let mut by_plugin = serde_json::Map::new();
+    for item in &crashes {
+        let id = item
+            .get("plugin_id")
+            .and_then(Value::as_str)
+            .unwrap_or("app")
+            .to_string();
+        let next = by_plugin
+            .get(&id)
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .saturating_add(1);
+        by_plugin.insert(id, json!(next));
+    }
+    Response::ok(json!({
+        "ok": true,
+        "plugin": plugin,
+        "total": crashes.len(),
+        "crashes": crashes,
+        "byPlugin": by_plugin,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -891,6 +1394,69 @@ mod tests {
 
     fn json_body(value: Value) -> Vec<u8> {
         value.to_string().into_bytes()
+    }
+
+    fn brief_lnk(name: &str, path: &str) -> app_indexer::AppEntry {
+        app_indexer::AppEntry {
+            name: name.into(),
+            path: path.into(),
+            icon: None,
+            source: "start_menu".into(),
+        }
+    }
+
+    fn file_hit(name: &str, dir: &str) -> file_indexer::FileHit {
+        file_indexer::FileHit {
+            name: name.into(),
+            path: format!(r"{dir}\{name}"),
+            kind: "program".into(),
+            ext: name.rsplit('.').next().unwrap_or("").to_lowercase(),
+            modified: 0,
+        }
+    }
+
+    /// v2 对齐：brief search 在 Start Menu `.lnk` 之外还要补上文件索引里的 `.exe`。
+    /// 只留 `.exe`；`.bat` / `.msi` / `.txt` 一律丢弃；同名（stem）时 `.lnk` 胜出；
+    /// 结果不超过上限。
+    #[test]
+    fn merge_brief_exe_hits_adds_exes_dedupes_and_respects_the_limit() {
+        let mut entries = vec![brief_lnk("Code", r"C:\Start Menu\Code.lnk")];
+        let hits = vec![
+            // 与 Start Menu 的 Code.lnk 同名（stem 去重）——必须被吞掉。
+            file_hit("Code.exe", r"C:\Program Files\VS Code"),
+            // 另一个路径但同名 stem ——仍然要吞掉。
+            file_hit("Code.exe", r"D:\Portable"),
+            file_hit("Builder.exe", r"C:\Tools"),
+            // 同一路径重复出现 ——按路径去重。
+            file_hit("Builder.exe", r"C:\Tools"),
+            // 非 .exe 一律不能进 brief 列表。
+            file_hit("Setup.bat", r"C:\Tools"),
+            file_hit("Installer.msi", r"C:\Tools"),
+            file_hit("Notes.txt", r"C:\Docs"),
+            // 大写扩展名同样要识别，显示名去掉扩展名。
+            file_hit("Player.EXE", r"C:\Media"),
+        ];
+        merge_brief_exe_hits(&mut entries, hits, BRIEF_SEARCH_LIMIT);
+
+        let names: Vec<&str> = entries.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, vec!["Code", "Builder", "Player"]);
+        assert_eq!(entries[1].path, r"C:\Tools\Builder.exe");
+        assert_eq!(entries[2].path, r"C:\Media\Player.EXE");
+
+        // 上限：即使还有更多不重复的 .exe，也不能超过 limit。
+        let mut capped = vec![brief_lnk("Code", r"C:\Start Menu\Code.lnk")];
+        merge_brief_exe_hits(
+            &mut capped,
+            vec![
+                file_hit("Alpha.exe", r"C:\A"),
+                file_hit("Beta.exe", r"C:\B"),
+                file_hit("Gamma.exe", r"C:\G"),
+            ],
+            3,
+        );
+        assert_eq!(capped.len(), 3);
+        let names: Vec<&str> = capped.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, vec!["Code", "Alpha", "Beta"]);
     }
 
     #[test]
@@ -996,6 +1562,165 @@ mod tests {
     }
 
     #[test]
+    fn fs_write_creates_parent_dirs_and_writes_utf8() {
+        let root = temp_dir("write");
+        let target = root.join("nested").join("deeper").join("note.txt");
+        let content = "hello\n世界 café";
+
+        let response = fs_write(&json_body(json!({
+            "path": target.to_string_lossy(),
+            "content": content,
+        })));
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let value: Value = serde_json::from_str(&response.body).expect("json");
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["bytes"].as_u64(), Some(content.len() as u64));
+        assert_eq!(
+            value["path"].as_str(),
+            Some(clean_display_path(&target).as_str())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read written file"),
+            content
+        );
+
+        // A second write replaces the file instead of appending.
+        let response = fs_write(&json_body(json!({
+            "path": target.to_string_lossy(),
+            "content": "replaced",
+        })));
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read replaced file"),
+            "replaced"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fs_write_rejects_empty_and_drive_root_paths() {
+        let root = temp_dir("write-reject");
+
+        for path in ["", "   "] {
+            let response = fs_write(&json_body(json!({ "path": path, "content": "x" })));
+            assert_eq!(response.status, "400 Bad Request", "{}", response.body);
+        }
+
+        #[cfg(windows)]
+        let drive_root = r"C:\";
+        #[cfg(not(windows))]
+        let drive_root = "/";
+        let response = fs_write(&json_body(json!({
+            "path": drive_root,
+            "content": "x",
+        })));
+        assert_eq!(response.status, "400 Bad Request", "{}", response.body);
+        assert!(response.body.contains("拒绝写入"), "{}", response.body);
+
+        let response = fs_write(&json_body(json!({
+            "path": root.join("missing-content.txt").to_string_lossy(),
+        })));
+        assert_eq!(response.status, "400 Bad Request", "{}", response.body);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fs_write_route_is_registered() {
+        let root = temp_dir("write-route");
+        let target = root.join("routed").join("file.txt");
+        let body = json_body(json!({
+            "path": target.to_string_lossy(),
+            "content": "routed",
+        }));
+        let response = super::super::dispatch(
+            Path::new("."),
+            "POST",
+            "/api/core/fs/write",
+            &body,
+        );
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        assert_eq!(std::fs::read_to_string(&target).expect("read"), "routed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn policy_routes_are_registered_and_audited() {
+        let root = temp_dir("policy-routes");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(workspace.join("src")).expect("workspace");
+
+        let metrics = super::super::dispatch(&root, "GET", "/api/core/policy/metrics", &[]);
+        assert_eq!(metrics.status, "200 OK", "{}", metrics.body);
+        let value: Value = serde_json::from_str(&metrics.body).expect("metrics json");
+        assert_eq!(value["ok"], true);
+        assert!(value["allow_count"].is_u64(), "{}", metrics.body);
+        assert!(value["policy_eval_p99_us"].is_u64(), "{}", metrics.body);
+
+        let encoded = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("workspace", &workspace.to_string_lossy())
+            .finish();
+        let config = super::super::dispatch(
+            &root,
+            "GET",
+            &format!("/api/core/policy/config?{encoded}"),
+            &[],
+        );
+        assert_eq!(config.status, "200 OK", "{}", config.body);
+        let value: Value = serde_json::from_str(&config.body).expect("config json");
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["outsideWrite"], "ask");
+        assert_eq!(value["outsideRead"], "ask");
+        assert!(
+            value["hardProtectedPaths"]
+                .as_array()
+                .map(|items| !items.is_empty())
+                .unwrap_or(false),
+            "{}",
+            config.body
+        );
+
+        let body = json_body(json!({
+            "sessionId": "sess-route",
+            "workspace": workspace.to_string_lossy(),
+            "tool": "write",
+            "target": root.join("config").join("ai").join("ai.json").to_string_lossy(),
+        }));
+        let response = super::super::dispatch(&root, "POST", "/api/core/policy/eval", &body);
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let value: Value = serde_json::from_str(&response.body).expect("eval json");
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["decision"], "deny");
+        assert_eq!(value["matchedRule"], "ai-matrix:config-ai-read-only");
+        assert!(value["targetCanonical"]
+            .as_str()
+            .unwrap_or("")
+            .to_lowercase()
+            .ends_with(r"config\ai\ai.json"));
+        assert!(value["evalUs"].is_u64(), "{}", response.body);
+
+        let audit = std::fs::read_to_string(
+            lunac_core::paths::plugin_logs_dir(&root, "ai").join("security-audit.jsonl"),
+        )
+        .expect("audit log");
+        let lines: Vec<&str> = audit.lines().collect();
+        assert_eq!(lines.len(), 1, "{audit}");
+        let entry: Value = serde_json::from_str(lines[0]).expect("audit json");
+        assert_eq!(entry["session_id"], "sess-route");
+        assert_eq!(entry["tool"], "write");
+        assert_eq!(entry["decision"], "deny");
+
+        let missing = super::super::dispatch(
+            &root,
+            "POST",
+            "/api/core/policy/eval",
+            &json_body(json!({ "workspace": workspace.to_string_lossy() })),
+        );
+        assert_eq!(missing.status, "400 Bad Request", "{}", missing.body);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn fs_list_returns_clean_paths_and_modified_ms() {
         let root = temp_dir("list");
         std::fs::write(root.join("sample.txt"), b"data").expect("write sample");
@@ -1035,6 +1760,386 @@ mod tests {
             let path = item["path"].as_str().unwrap_or("");
             assert!(!path.contains(r"\\?\"), "verbatim prefix leaked: {path}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn icon_cache_remembers_hits_and_drops_misses() {
+        let cache = Mutex::new(HashMap::new());
+        let miss: Option<String> = None;
+        remember_icon(&cache, r"C:\lunac\missing.lnk", &miss);
+        assert!(
+            cache.lock().unwrap().get(r"C:\lunac\missing.lnk").is_none(),
+            "a miss must not be cached"
+        );
+
+        let hit = Some("data:image/png;base64,AAAA".to_string());
+        remember_icon(&cache, r"C:\lunac\OpenCode.lnk", &hit);
+        assert_eq!(
+            cache
+                .lock()
+                .unwrap()
+                .get(r"C:\lunac\OpenCode.lnk")
+                .cloned()
+                .flatten(),
+            hit
+        );
+    }
+
+    #[test]
+    fn icon_route_does_not_permanently_cache_a_miss() {
+        // Invalid path characters keep the shell from inventing an icon, so this
+        // deterministically exercises the miss branch (on every platform).
+        let path = r"C:\lunac-<invalid>-missing\x.ico".to_string();
+        let response = icon(&path);
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let value: Value = serde_json::from_str(&response.body).expect("json");
+        assert_eq!(value["ok"], false, "{}", response.body);
+        let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        assert!(
+            cache.lock().unwrap().get(&path).is_none(),
+            "a failed extraction must not be cached"
+        );
+    }
+
+    /// M4：metrics / reindex / search 三条路由必须真实接进 `dispatch`，
+    /// 且 reindex 产出的块能被 search 召回。
+    #[test]
+    fn semantic_routes_index_and_search_workspace_files() {
+        let root = temp_dir("semantic-routes");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(workspace.join("src")).expect("workspace");
+        std::fs::write(
+            workspace.join("src").join("audio.rs"),
+            "pub fn calculate_loudness_gain() {\n    // 音频防爆音平滑处理\n    let gain = 1.0;\n    let _ = gain;\n}\n",
+        )
+        .expect("fixture");
+
+        let response = super::super::dispatch(
+            &root,
+            "POST",
+            "/api/core/semantic/reindex",
+            &json_body(json!({ "workspace": workspace.to_string_lossy() })),
+        );
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let value: Value = serde_json::from_str(&response.body).expect("json");
+        assert_eq!(value["ok"], true, "{}", response.body);
+        assert!(
+            value["chunksIndexed"].as_u64().unwrap_or(0) >= 1,
+            "{}",
+            response.body
+        );
+        assert!(value["elapsedMs"].is_u64(), "{}", response.body);
+        assert!(value["chunksPerSec"].is_number(), "{}", response.body);
+
+        let response = super::super::dispatch(&root, "GET", "/api/core/semantic/metrics", &[]);
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let value: Value = serde_json::from_str(&response.body).expect("json");
+        assert_eq!(value["ok"], true, "{}", response.body);
+        assert!(value["model_loaded"].is_boolean(), "{}", response.body);
+        assert!(value["model_cache_hit"].is_boolean(), "{}", response.body);
+        assert!(value["model_id"].is_string(), "{}", response.body);
+        assert!(
+            value["chunks_indexed"].as_u64().unwrap_or(0) >= 1,
+            "{}",
+            response.body
+        );
+        assert!(
+            value["index_build_chunks_per_sec"].is_number(),
+            "{}",
+            response.body
+        );
+        assert!(
+            value["query_latency_p50_ms"].is_number(),
+            "{}",
+            response.body
+        );
+        assert!(
+            value["query_latency_p95_ms"].is_number(),
+            "{}",
+            response.body
+        );
+        assert!(
+            value["fallback_to_bm25_count"].is_u64(),
+            "{}",
+            response.body
+        );
+        assert!(
+            value["diffusion_latency_ms"].is_number(),
+            "{}",
+            response.body
+        );
+        assert!(
+            value.get("last_onnx_error").is_some(),
+            "SemanticMetrics must expose last_onnx_error: {}",
+            response.body
+        );
+
+        let response = super::super::dispatch(
+            &root,
+            "POST",
+            "/api/core/semantic/search",
+            &json_body(json!({ "query": "calculate_loudness_gain", "limit": 5 })),
+        );
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let value: Value = serde_json::from_str(&response.body).expect("json");
+        assert_eq!(value["ok"], true, "{}", response.body);
+        assert!(value["latencyMs"].is_u64(), "{}", response.body);
+        assert!(value["diffusionLatencyMs"].is_number(), "{}", response.body);
+        assert!(value["fallbackToBm25"].is_boolean(), "{}", response.body);
+        let results = value["results"].as_array().expect("results array");
+        assert!(!results.is_empty(), "{}", response.body);
+        assert!(
+            results[0]["path"]
+                .as_str()
+                .unwrap_or("")
+                .contains("audio.rs"),
+            "{}",
+            response.body
+        );
+        assert_eq!(results[0]["source_kind"], "code");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// M4：benchmark 路由必须真实接进 `dispatch`，并返回召回 / 延迟报告。
+    #[test]
+    fn semantic_benchmark_route_returns_recall_and_latency_report() {
+        let root = temp_dir("semantic-benchmark");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(workspace.join("src")).expect("workspace");
+        std::fs::write(
+            workspace.join("src").join("audio.rs"),
+            "pub fn recover_audio_device() {\n    // 虚拟声卡提权报错修复，音频防爆音平滑\n}\n",
+        )
+        .expect("fixture");
+        std::fs::write(
+            workspace.join("src").join("mind.rs"),
+            "pub fn mind_recall_entry() {\n    // 长期记忆检索入口\n}\n",
+        )
+        .expect("fixture");
+
+        let response = super::super::dispatch(
+            &root,
+            "POST",
+            "/api/core/semantic/benchmark",
+            &json_body(json!({ "workspace": workspace.to_string_lossy() })),
+        );
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let value: Value = serde_json::from_str(&response.body).expect("json");
+        assert_eq!(value["ok"], true, "{}", response.body);
+        assert!(value["model_loaded"].is_boolean(), "{}", response.body);
+        assert!(
+            value["keyword_top5_recall"].is_number(),
+            "{}",
+            response.body
+        );
+        assert!(
+            value["hybrid_top5_recall"].is_number(),
+            "{}",
+            response.body
+        );
+        assert!(
+            value["query_latency_p95_ms"].is_number(),
+            "{}",
+            response.body
+        );
+        assert!(
+            value["cases"].as_array().map(Vec::len).unwrap_or(0) >= 5,
+            "{}",
+            response.body
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// M4.1：benchmark 路由必须接受外部 `cases`（10 代码 + 5 记忆的实机门禁口径），
+    /// 并原样回报 `cases_evaluated` 与逐条 `source`。
+    #[test]
+    fn semantic_benchmark_route_accepts_external_cases() {
+        let root = temp_dir("semantic-benchmark-cases");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(workspace.join("src")).expect("workspace");
+        std::fs::write(
+            workspace.join("src").join("audio.rs"),
+            "pub fn recover_audio_device() {\n    // 虚拟声卡提权报错修复，音频防爆音平滑\n}\n",
+        )
+        .expect("fixture");
+
+        let response = super::super::dispatch(
+            &root,
+            "POST",
+            "/api/core/semantic/benchmark",
+            &json_body(json!({
+                "workspace": workspace.to_string_lossy(),
+                "cases": [
+                    { "query": "之前怎么修虚拟声卡提权报错的", "expected": "recover_audio_device", "source": "code" },
+                    { "query": "音频防爆音平滑是在哪做的", "expected": "recover_audio_device", "source": "code" }
+                ]
+            })),
+        );
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let value: Value = serde_json::from_str(&response.body).expect("json");
+        assert_eq!(value["ok"], true, "{}", response.body);
+        assert_eq!(value["cases_evaluated"], 2, "{}", response.body);
+        assert_eq!(value["cases"][0]["source"], "code");
+        assert!(value["active_backends"].is_array(), "{}", response.body);
+        assert!(value["onnx_available"].is_boolean(), "{}", response.body);
+        assert!(
+            value["llama_cpp_available"].is_boolean(),
+            "{}",
+            response.body
+        );
+
+        // 非法 source / 空字段必须 400。
+        let response = super::super::dispatch(
+            &root,
+            "POST",
+            "/api/core/semantic/benchmark",
+            &json_body(json!({
+                "workspace": workspace.to_string_lossy(),
+                "cases": [{ "query": "x", "expected": "y", "source": "persona" }]
+            })),
+        );
+        assert_eq!(response.status, "400 Bad Request", "{}", response.body);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn semantic_search_rejects_blank_query_and_unknown_source() {        let root = temp_dir("semantic-reject");
+
+        let response = super::super::dispatch(
+            &root,
+            "POST",
+            "/api/core/semantic/search",
+            &json_body(json!({ "query": "   " })),
+        );
+        assert_eq!(response.status, "400 Bad Request", "{}", response.body);
+
+        let response = super::super::dispatch(
+            &root,
+            "POST",
+            "/api/core/semantic/search",
+            &json_body(json!({ "query": "audio", "source": "persona" })),
+        );
+        assert_eq!(response.status, "400 Bad Request", "{}", response.body);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// R3：崩溃上报端点的完整往返 —— 写 JSON 现场 + 按插件列出。
+    #[test]
+    fn crash_report_round_trips_through_the_http_handlers() {
+        let root = temp_dir("crash-report");
+        let body = json_body(json!({
+            "plugin_id": "music",
+            "kind": "window.onerror",
+            "message": "cannot read properties of undefined",
+            "location": "renderer/music.ts:42:7",
+            "thread": "renderer",
+            "backtrace": "at play (music.ts:42:7)",
+        }));
+        let response = super::super::dispatch(
+            &root,
+            "POST",
+            "/api/core/crash/report",
+            &body,
+        );
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let value: Value = serde_json::from_str(&response.body).expect("json");
+        assert_eq!(value["ok"], true, "{}", response.body);
+        assert_eq!(value["plugin_id"], "music");
+        let path = PathBuf::from(value["path"].as_str().expect("path"));
+        assert!(path.exists(), "崩溃报告必须真的落盘：{path:?}");
+        let report: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(report["plugin_id"], "music");
+        assert_eq!(report["thread"], "renderer");
+        assert_eq!(report["location"], "renderer/music.ts:42:7");
+        assert_eq!(report["kind"], "window.onerror");
+        for key in ["ts", "message", "backtrace", "pid", "version"] {
+            assert!(report.get(key).is_some(), "缺字段 {key}");
+        }
+
+        // 列表端点按插件筛选，并给出 byPlugin 计数。
+        let response = super::super::dispatch(
+            &root,
+            "GET",
+            "/api/core/logs/crashes?plugin=music&limit=10",
+            &[],
+        );
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let value: Value = serde_json::from_str(&response.body).expect("json");
+        assert_eq!(value["ok"], true, "{}", response.body);
+        assert_eq!(value["total"], 1, "{}", response.body);
+        assert_eq!(value["crashes"][0]["plugin_id"], "music");
+        assert_eq!(value["byPlugin"]["music"], 1);
+
+        // 未知插件的上报也必须可用，且仍带安全归属。
+        let response = super::super::dispatch(
+            &root,
+            "POST",
+            "/api/core/crash/report",
+            &json_body(json!({ "plugin_id": "../evil", "message": "x" })),
+        );
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let value: Value = serde_json::from_str(&response.body).expect("json");
+        assert_eq!(
+            value["plugin_id"], "app",
+            "未知插件收口到 app（A-R3-3 收紧 normalize_plugin_scope 白名单）"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn crash_report_requires_a_message_or_backtrace() {
+        let root = temp_dir("crash-empty");
+        let response = super::super::dispatch(
+            &root,
+            "POST",
+            "/api/core/crash/report",
+            &json_body(json!({ "plugin_id": "app" })),
+        );
+        assert_eq!(response.status, "400 Bad Request", "{}", response.body);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// M5：策略探针 / 有效配置 / 单次评估三条路由必须全部接通，且评估会追加审计。
+    #[test]
+    fn policy_routes_expose_metrics_config_and_eval() {
+        let root = temp_dir("policy-routes");
+        let workspace = root.join("project");
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+
+        let metrics = super::super::dispatch(&root, "GET", "/api/core/policy/metrics", &[]);
+        assert_eq!(metrics.status, "200 OK", "{}", metrics.body);
+        let value: Value = serde_json::from_str(&metrics.body).unwrap();
+        assert_eq!(value["ok"], true);
+        assert!(value.get("allow_count").is_some(), "{}", metrics.body);
+        assert!(value.get("policy_eval_p99_us").is_some(), "{}", metrics.body);
+
+        let config = super::super::dispatch(&root, "GET", "/api/core/policy/config", &[]);
+        assert_eq!(config.status, "200 OK", "{}", config.body);
+        let value: Value = serde_json::from_str(&config.body).unwrap();
+        assert_eq!(value["ok"], true);
+        for key in ["outsideWrite", "hardProtectedPaths", "builtinBlacklist"] {
+            assert!(value.get(key).is_some(), "缺字段 {key}: {}", config.body);
+        }
+
+        let body = json_body(json!({
+            "sessionId": "policy-route-test",
+            "workspace": workspace.to_string_lossy(),
+            "tool": "write",
+            "target": r"src\lib.rs",
+        }));
+        let eval = super::super::dispatch(&root, "POST", "/api/core/policy/eval", &body);
+        assert_eq!(eval.status, "200 OK", "{}", eval.body);
+        let value: Value = serde_json::from_str(&eval.body).unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["decision"], "allow", "{}", eval.body);
+
+        let audit =
+            lunac_core::paths::plugin_logs_dir(&root, "ai").join("security-audit.jsonl");
+        assert!(audit.exists(), "策略评估必须追加审计：{audit:?}");
+        let text = std::fs::read_to_string(&audit).unwrap();
+        assert!(text.contains("policy-route-test"), "{text}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

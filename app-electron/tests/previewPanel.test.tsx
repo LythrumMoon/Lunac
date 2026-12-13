@@ -3,7 +3,12 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { PreviewPanel, WORKSPACE_TAB } from "../src/renderer/windows/preview/PreviewPanel";
-import type { PreviewTab } from "../src/renderer/windows/preview/TabBar";
+import {
+  ImagePreview,
+  isPreviewImagePath,
+} from "../src/renderer/windows/preview/ImagePreview";
+import { CONTEXT_TAB, type PreviewTab } from "../src/renderer/windows/preview/TabBar";
+import { ContextTab } from "../src/renderer/windows/preview/ContextTab";
 import { WorkspaceTree, type WorkspaceProject } from "../src/renderer/windows/preview/WorkspaceTree";
 import type { ChangeReviewFile } from "../src/renderer/components/UniversalSearch";
 
@@ -145,6 +150,25 @@ describe("PreviewPanel top actions", () => {
     fireEvent.click(screen.getByRole("button", { name: "计算机使用" }));
     expect(screen.getByTestId("computer-use-panel")).toBeTruthy();
     expect(screen.getByText("暂无活动的 Computer Use 会话")).toBeTruthy();
+  });
+
+  // 关终端标签是唯一该杀掉 shell 的动作：WS 断线（面板收起 / 重挂载）不能停会话，
+  // 否则再打开就是 [进程已退出]。
+  it("stops the shell only when a terminal tab is closed", () => {
+    const onCloseTerminal = vi.fn();
+    render(
+      <PreviewPanel
+        projects={projects}
+        storageKey={null}
+        onCloseTerminal={onCloseTerminal}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "终端" }));
+    expect(onCloseTerminal).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: /关闭 终端/ }));
+    expect(onCloseTerminal).toHaveBeenCalledWith("terminal-1");
   });
 
   it("no longer renders the leftmost tab-strip tree toggle", () => {
@@ -526,6 +550,139 @@ describe("PreviewPanel tab context menu", () => {
   });
 });
 
+describe("PreviewPanel image preview", () => {
+  // Real Windows path; a JSX string literal would double the backslashes.
+  const sharexBmp = "D:\\ShareX\\shot.bmp";
+  const pngPath = "D:\\work\\lunac\\assets\\logo.png";
+  const pngTab: PreviewTab = {
+    id: "file:d:/work/lunac/assets/logo.png",
+    title: "logo.png",
+    kind: "file",
+    target: pngPath,
+  };
+
+  function mockReadFilePreview(result: { kind: "text" | "image" | "binary"; content: string; size: number }) {
+    const readFilePreview = vi.fn().mockResolvedValue(result);
+    (window as unknown as { lunac: unknown }).lunac = { readFilePreview };
+    return readFilePreview;
+  }
+
+  afterEach(() => {
+    delete (window as unknown as { lunac?: unknown }).lunac;
+  });
+
+  it("routes .bmp, .png and friends to ImagePreview and leaves text on Monaco", () => {
+    for (const path of [
+      "D:\\ShareX\\shot.bmp",
+      "D:\\ShareX\\shot.dib",
+      "D:/shots/a.PNG",
+      "D:/shots/a.jpg",
+      "D:/shots/a.jpeg",
+      "D:/shots/a.gif",
+      "D:/shots/a.webp",
+      "D:/shots/a.avif",
+      "D:/shots/a.svg",
+      "D:/shots/a.ico",
+    ]) {
+      expect(isPreviewImagePath(path)).toBe(true);
+    }
+    for (const path of ["D:/work/lunac/a.ts", "D:/notes/readme.md", "", "D:/noext", "D:/a.png.txt"]) {
+      expect(isPreviewImagePath(path)).toBe(false);
+    }
+  });
+
+  it("renders a ShareX .bmp attachment through readFilePreview instead of Monaco", async () => {
+    const src = "data:image/bmp;base64,Qk1GRg==";
+    const readFilePreview = mockReadFilePreview({ kind: "image", content: src, size: 42 });
+    render(
+      <PreviewPanel
+        projects={projects}
+        projectRoot="D:/work/lunac"
+        storageKey={null}
+        externalPath={sharexBmp}
+        externalRequestId={1}
+      />,
+    );
+
+    const viewer = await screen.findByTestId("image-preview");
+    expect(viewer.getAttribute("data-path")).toBe(sharexBmp);
+    expect(readFilePreview).toHaveBeenCalledWith(sharexBmp);
+    const image = screen.getByTestId("image-preview-image");
+    expect(image.getAttribute("src")).toBe(src);
+    // Monaco is never mounted for an image: no editor host, only the viewer.
+    expect(document.querySelector(".lunac-monaco-file")).toBeNull();
+    expect(
+      viewer.querySelector(".lunac-image-preview__name")?.textContent,
+    ).toBe("shot.bmp");
+  });
+
+  it("renders a workspace .png tab in ImagePreview and steps the zoom controls", async () => {
+    const src = "data:image/png;base64,iVBORw0KGgo=";
+    const readFilePreview = mockReadFilePreview({ kind: "image", content: src, size: 12 });
+    render(
+      <PreviewPanel
+        projects={projects}
+        projectRoot="D:/work/lunac"
+        storageKey={null}
+        initialTabs={[pngTab]}
+        initialActiveTabId={pngTab.id}
+      />,
+    );
+
+    await screen.findByTestId("image-preview");
+    expect(readFilePreview).toHaveBeenCalledWith(pngPath);
+    const zoom = screen.getByTestId("image-preview-zoom");
+    expect(zoom.textContent).toBe("100%");
+
+    fireEvent.click(screen.getByRole("button", { name: "放大" }));
+    expect(zoom.textContent).toBe("125%");
+    fireEvent.click(screen.getByRole("button", { name: "缩小" }));
+    expect(zoom.textContent).toBe("100%");
+    fireEvent.click(screen.getByRole("button", { name: "缩小" }));
+    expect(zoom.textContent).toBe("80%");
+
+    // 适应 switches to the fit mode; 实际大小 returns to one pixel per pixel.
+    fireEvent.click(screen.getByRole("button", { name: "适应窗口" }));
+    expect(screen.getByRole("button", { name: "适应窗口" }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "实际大小" }));
+    expect(zoom.textContent).toBe("100%");
+  });
+
+  it("reveals the image file directory through the daemon bridge", async () => {
+    const postJson = vi.fn().mockResolvedValue({});
+    const readFilePreview = vi.fn().mockResolvedValue({
+      kind: "image",
+      content: "data:image/bmp;base64,Qk1GRg==",
+      size: 42,
+    });
+    (window as unknown as { lunac: unknown }).lunac = { postJson, readFilePreview };
+    render(<ImagePreview path={sharexBmp} />);
+
+    await screen.findByTestId("image-preview-image");
+    fireEvent.click(screen.getByRole("button", { name: "打开文件目录" }));
+    expect(postJson).toHaveBeenCalledWith("/api/core/fs/reveal", { path: sharexBmp });
+  });
+
+  it("shows a readable error instead of Monaco when the image cannot be decoded", async () => {
+    mockReadFilePreview({ kind: "binary", content: "", size: 9 });
+    render(
+      <PreviewPanel
+        projects={projects}
+        storageKey={null}
+        initialTabs={[pngTab]}
+        initialActiveTabId={pngTab.id}
+      />,
+    );
+
+    const error = await screen.findByTestId("image-preview-error");
+    expect(error.textContent).toContain("此文件不是可解码的图片");
+    expect(screen.queryByTestId("image-preview-image")).toBeNull();
+    expect(document.querySelector(".lunac-monaco-file")).toBeNull();
+  });
+});
+
 describe("WorkspaceTree", () => {
   const loadDirectory = vi.fn(async () => [
     { name: "src", path: "D:/work/lunac/src", isDir: true },
@@ -569,6 +726,70 @@ describe("WorkspaceTree", () => {
     expect(folder?.closest(".lunac-workspace-tree__children")).not.toBeNull();
   });
 
+  it("renders 会话 files as icon + name + green additions / red deletions", async () => {
+    const { container } = render(
+      <WorkspaceTree projects={projects} projectRoot="D:/work/lunac" loadDirectory={loadDirectory} />,
+    );
+    const row = await waitFor(() => {
+      const found = container.querySelector('[data-path="D:/work/lunac/a.ts"]');
+      expect(found).not.toBeNull();
+      return found as HTMLElement;
+    });
+    // 16x16 SVG file icon first, then the file name.
+    const icon = row.querySelector("svg.lunac-workspace-tree__icon");
+    expect(icon?.getAttribute("width")).toBe("16");
+    expect(icon?.getAttribute("height")).toBe("16");
+    expect(row.querySelector(".lunac-workspace-tree__file-name")?.textContent).toBe("a.ts");
+
+    const add = row.querySelector(".lunac-workspace-tree__diff-add");
+    const del = row.querySelector(".lunac-workspace-tree__diff-del");
+    expect(add?.textContent).toBe("+2");
+    expect(del?.textContent).toBe("-1");
+
+    // A file with zero deletions still prints both badges.
+    const added = container.querySelector('[data-path="D:/work/lunac/b.ts"]');
+    expect(added?.querySelector(".lunac-workspace-tree__diff-add")?.textContent).toBe("+4");
+    expect(added?.querySelector(".lunac-workspace-tree__diff-del")?.textContent).toBe("-0");
+  });
+
+  it("loads the workspace root's subdirectories in 全部文件 via loadDirectory", async () => {
+    const nested = [
+      { name: "renderer", path: "D:/work/lunac/src/renderer", isDir: true },
+      { name: "main.ts", path: "D:/work/lunac/src/main.ts", isDir: false },
+    ];
+    const loader = vi.fn(async (path: string) =>
+      path === "D:/work/lunac" ? [
+        { name: "src", path: "D:/work/lunac/src", isDir: true },
+        { name: "a.ts", path: "D:/work/lunac/a.ts", isDir: false },
+      ] : nested,
+    );
+    const { container } = render(
+      // No projects: the root still has to load from `projectRoot` alone.
+      <WorkspaceTree projects={[]} projectRoot="D:/work/lunac" loadDirectory={loader} />,
+    );
+
+    fireEvent.click(screen.getByRole("tab", { name: "全部文件" }));
+    await waitFor(() => {
+      expect(loader).toHaveBeenCalledWith("D:/work/lunac");
+      expect(container.querySelector('[data-path="D:/work/lunac/src"]')).not.toBeNull();
+    });
+    // Immediate children sit at depth 1 directly under the tree, not nested in a
+    // collapsed root node.
+    const folder = container.querySelector('[data-path="D:/work/lunac/src"]') as HTMLElement;
+    expect(folder.getAttribute("data-depth")).toBe("1");
+    expect(container.querySelector('[data-path="D:/work/lunac/a.ts"]')).not.toBeNull();
+
+    fireEvent.click(folder);
+    await waitFor(() => {
+      expect(loader).toHaveBeenCalledWith("D:/work/lunac/src");
+      expect(container.querySelector('[data-path="D:/work/lunac/src/main.ts"]')).not.toBeNull();
+    });
+    expect(
+      (container.querySelector('[data-path="D:/work/lunac/src/renderer"]') as HTMLElement)
+        .getAttribute("data-depth"),
+    ).toBe("2");
+  });
+
   it("wires 更换工作区 and 添加文件 to their handlers", () => {
     const onSwitchWorkspace = vi.fn();
     const onOpenPicker = vi.fn();
@@ -584,5 +805,264 @@ describe("WorkspaceTree", () => {
     fireEvent.click(screen.getByRole("button", { name: /添加文件/ }));
     expect(onSwitchWorkspace).toHaveBeenCalledTimes(1);
     expect(onOpenPicker).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("PreviewPanel context tab", () => {
+  const contextData = {
+    sessionId: "session-ctx-1",
+    messageCount: 12,
+    provider: "DeepSeek",
+    model: "DeepSeek V4.1 Flash",
+    contextLimit: 200_000,
+    totalTokens: 120_000,
+    usagePercent: 60,
+    inputTokens: 90_000,
+    outputTokens: 20_000,
+    reasoningTokens: 5_000,
+    cacheReadTokens: 5_000,
+    userMessages: 7,
+    assistantMessages: 5,
+    createdAt: "2026-12-13T08:00:00Z",
+    lastActiveAt: "2026-12-13T09:30:00Z",
+    systemPrefixTokens: 12_000,
+    toolSchemaTokens: 8_000,
+    historyTokens: 70_000,
+    toolOutputTokens: 30_000,
+    turns: [
+      {
+        id: "t1",
+        role: "user" as const,
+        summary: "实现双段进度槽",
+        tokens: 1_200,
+        durationMs: 3_200,
+      },
+    ],
+    messages: [{ role: "user", content: "hello" }],
+  };
+
+  it("renders the 1:1 metric grid and context composition in the 上下文 tab", () => {
+    render(
+      <PreviewPanel
+        projects={projects}
+        storageKey={null}
+        initialTabs={[WORKSPACE_TAB, CONTEXT_TAB]}
+        initialActiveTabId={CONTEXT_TAB.id}
+        context={contextData}
+      />,
+    );
+    expect(screen.getByTestId("context-tab")).toBeTruthy();
+    const grid = screen.getByTestId("context-metric-grid");
+    for (const label of [
+      "会话 ID",
+      "消息数",
+      "提供商",
+      "模型",
+      "上下文限制",
+      "词元总数",
+      "使用率",
+      "输入",
+      "输出",
+      "推理",
+      "缓存读取",
+      "用户消息",
+      "助手消息",
+      "创建时间",
+      "最后活动",
+    ]) {
+      expect(within(grid).getByText(label)).toBeTruthy();
+    }
+    expect(within(grid).getByText("session-ctx-1")).toBeTruthy();
+    expect(within(grid).getByText("DeepSeek V4.1 Flash")).toBeTruthy();
+    expect(within(grid).getByText("60%")).toBeTruthy();
+
+    const composition = screen.getByTestId("context-composition");
+    expect(composition.querySelectorAll(".lunac-context-tab__stack-seg")).toHaveLength(4);
+    for (const label of ["系统前缀", "工具架构", "对话历史", "工具输出"]) {
+      expect(within(composition).getByText(label)).toBeTruthy();
+    }
+  });
+
+  it("opens the same 上下文 tab from the preview action bar", () => {
+    render(<PreviewPanel projects={projects} storageKey={null} context={contextData} />);
+    fireEvent.click(screen.getByRole("button", { name: "上下文" }));
+    expect(screen.getByRole("tab", { name: "上下文" }).getAttribute("aria-selected")).toBe(
+      "true",
+    );
+    expect(screen.getByTestId("context-tab")).toBeTruthy();
+  });
+
+  it("toggles Raw JSON and wires the one-click action bar", () => {
+    const onCompact = vi.fn();
+    const onTrimToolOutputs = vi.fn();
+    const onExport = vi.fn();
+    render(
+      <ContextTab
+        data={contextData}
+        onCompact={onCompact}
+        onTrimToolOutputs={onTrimToolOutputs}
+        onExport={onExport}
+      />,
+    );
+    expect(screen.getByTestId("context-turns")).toBeTruthy();
+    expect(screen.getByTestId("context-turn")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Raw JSON" }));
+    const raw = screen.getByTestId("context-raw-json");
+    expect(raw).toBeTruthy();
+    expect(raw.textContent).toContain("原始消息 JSON");
+    expect(raw.textContent).toContain('"content": "hello"');
+
+    fireEvent.click(screen.getByRole("button", { name: "结构化" }));
+    expect(screen.getByTestId("context-turns")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "触发上下文压缩" }));
+    fireEvent.click(screen.getByRole("button", { name: "裁剪大工具输出" }));
+    fireEvent.click(screen.getByRole("button", { name: "导出会话" }));
+    expect(onCompact).toHaveBeenCalledTimes(1);
+    expect(onTrimToolOutputs).toHaveBeenCalledTimes(1);
+    expect(onExport).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("PreviewPanel text file preview", () => {
+  const tsPath = "D:\\work\\lunac\\src\\main.ts";
+
+  afterEach(() => {
+    delete (window as unknown as { lunac?: unknown }).lunac;
+  });
+
+  it("shows the file body instead of a bare path placeholder", async () => {
+    const readFileText = vi.fn().mockResolvedValue({
+      kind: "text",
+      content: "export const port = 18789;",
+      size: 27,
+      truncated: false,
+    });
+    (window as unknown as { lunac: unknown }).lunac = { readFileText };
+    render(
+      <PreviewPanel
+        projects={projects}
+        projectRoot="D:/work/lunac"
+        storageKey={null}
+        externalPath={tsPath}
+        externalRequestId={1}
+      />,
+    );
+
+    const view = await screen.findByTestId("text-file-preview");
+    expect(view.getAttribute("data-path")).toBe(tsPath);
+    expect(readFileText).toHaveBeenCalledWith(tsPath);
+    const body = (await screen.findByTestId("monaco-fallback")) as HTMLTextAreaElement;
+    expect(body.value).toBe("export const port = 18789;");
+    expect(document.querySelector(".lunac-preview-panel__file-placeholder")).toBeNull();
+  });
+});
+
+describe("Wave 5.3 P-UI-NAV-1 typed navigation", () => {
+  const workspace = "D:/work/lunac";
+
+  it("expands every ancestor directory and highlights a typed directory target", async () => {
+    const loader = vi.fn(async (path: string) => {
+      if (path === workspace) {
+        return [
+          { name: "src", path: `${workspace}/src`, isDir: true },
+          { name: "README.md", path: `${workspace}/README.md`, isDir: false },
+        ];
+      }
+      if (path === `${workspace}/src`) {
+        return [{ name: "renderer", path: `${workspace}/src/renderer`, isDir: true }];
+      }
+      return [{ name: "main.ts", path: `${path}/main.ts`, isDir: false }];
+    });
+    const { container } = render(
+      <PreviewPanel
+        projects={[]}
+        projectRoot={workspace}
+        storageKey={null}
+        loadDirectory={loader}
+        navigationTarget={{
+          type: "directory",
+          target: `${workspace}/src/renderer`,
+          nonce: 1,
+        }}
+      />,
+    );
+
+    const sidebar = await screen.findByTestId("preview-tree-sidebar");
+    expect(sidebar).toBeTruthy();
+    await waitFor(() => {
+      expect(loader).toHaveBeenCalledWith(workspace);
+      expect(loader).toHaveBeenCalledWith(`${workspace}/src`);
+      expect(
+        container.querySelector(`[data-path="${workspace}/src/renderer"]`),
+      ).not.toBeNull();
+    });
+    expect(container.querySelector('[data-path="' + workspace + '/src"]')?.getAttribute("aria-expanded"))
+      .toBe("true");
+    const highlighted = container.querySelector(
+      `[data-path="${workspace}/src/renderer"]`,
+    );
+    expect(highlighted?.getAttribute("data-highlighted")).toBe("true");
+    expect(screen.getByRole("tab", { name: "全部文件" }).getAttribute("aria-selected"))
+      .toBe("true");
+  });
+
+  it("prompts before opening an out-of-workspace path, then mounts and clears 额外", async () => {
+    const outside = "D:/Pictures/IMG_0044.JPG";
+    const loader = vi.fn().mockResolvedValue([]);
+    const { container } = render(
+      <PreviewPanel
+        projects={projects}
+        projectRoot={workspace}
+        storageKey={null}
+        loadDirectory={loader}
+        navigationTarget={{ type: "file", target: outside, nonce: 1 }}
+      />,
+    );
+
+    const modal = await screen.findByTestId("external-path-modal");
+    expect(modal).toBeTruthy();
+    expect(screen.queryByRole("tab", { name: /额外/ })).toBeNull();
+    // Nothing was opened yet: the user has to choose.
+    expect(
+      container.querySelector('[data-tab-id="file:d:/pictures/img_0044.jpg"]'),
+    ).toBeNull();
+
+    fireEvent.click(within(modal).getByRole("button", { name: /挂载到「额外」分类/ }));
+
+    const externalTab = await screen.findByRole("tab", { name: /额外/ });
+    expect(externalTab).toBeTruthy();
+    const list = await screen.findByTestId("workspace-external-list");
+    expect(list.textContent).toContain("IMG_0044.JPG");
+    expect(container.querySelector(`[data-path="${outside}"]`)).not.toBeNull();
+
+    fireEvent.click(screen.getByTestId("workspace-external-clear"));
+    await waitFor(() => {
+      expect(screen.queryByRole("tab", { name: /额外/ })).toBeNull();
+    });
+    expect(screen.queryByTestId("workspace-external-list")).toBeNull();
+  });
+
+  it("opens a file directly from the out-of-workspace dialog", async () => {
+    const outside = "D:/Pictures/IMG_0044.JPG";
+    render(
+      <PreviewPanel
+        projects={projects}
+        projectRoot={workspace}
+        storageKey={null}
+        navigationTarget={{ type: "file", target: outside, nonce: 1 }}
+      />,
+    );
+    const modal = await screen.findByTestId("external-path-modal");
+    fireEvent.click(within(modal).getByRole("button", { name: "直接打开" }));
+    const tab = await waitFor(() => {
+      const found = document.querySelector('[data-tab-id="file:d:/pictures/img_0044.jpg"]');
+      if (!found) {
+        throw new Error("tab not mounted yet");
+      }
+      return found;
+    });
+    expect(tab.getAttribute("data-active")).toBe("true");
   });
 });

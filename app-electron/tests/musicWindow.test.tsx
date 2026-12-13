@@ -101,13 +101,83 @@ describe("MusicWindow local player", () => {
 
   it("creates queues and filters the list to the selected queue", () => {
     const queues: MusicQueue[] = [{ id: "q1", name: "Favorites", paths: ["D:/b.flac"] }];
-    render(<MusicWindow tracks={tracks} queues={queues} storageKey={null} />);
+    const { container } = render(
+      <MusicWindow tracks={tracks} queues={queues} storageKey={null} />,
+    );
     fireEvent.click(screen.getByRole("button", { name: /Favorites/ }));
     expect(screen.getByText("Song B")).toBeTruthy();
     expect(screen.queryByText("Song A")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "创建新歌单" }));
-    expect(screen.getByRole("button", { name: /歌单 1/ })).toBeTruthy();
+    // Clicking the cover of a custom playlist opens the playlist editor.
+    mockVinylRect(screen.getByTestId("music-vinyl"));
+    fireEvent.click(screen.getByTestId("music-vinyl"), { clientX: 100, clientY: 120 });
+    expect(screen.getByRole("dialog", { name: "编辑歌单" })).toBeTruthy();
+    expect((screen.getByLabelText("歌单名称") as HTMLInputElement).value).toBe("Favorites");
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(screen.queryByRole("dialog", { name: "编辑歌单" })).toBeNull();
+    expect(container.querySelectorAll(".lunac-music__stack-item")).toHaveLength(2);
+  });
+
+  it("keeps one 播放模式 control and no duplicate 循环模式 button", () => {
+    render(<MusicWindow tracks={tracks} storageKey={null} />);
+    expect(screen.queryByRole("button", { name: "循环模式" })).toBeNull();
+    expect(screen.getAllByRole("button", { name: "播放模式" })).toHaveLength(1);
+
+    const modeButton = () => screen.getByRole("button", { name: "播放模式" });
+    expect(modeButton().textContent).toBe("顺序");
+    fireEvent.click(modeButton());
+    expect(modeButton().textContent).toBe("随机");
+    fireEvent.click(modeButton());
+    expect(modeButton().textContent).toBe("列表循环");
+    fireEvent.click(modeButton());
+    expect(modeButton().textContent).toBe("单曲循环");
+    fireEvent.click(modeButton());
+    expect(modeButton().textContent).toBe("顺序");
+    expect(screen.queryByRole("button", { name: "循环模式" })).toBeNull();
+  });
+
+  it("persists the picked play mode to the daemon when uncontrolled", () => {
+    const postJson = vi.fn().mockResolvedValue({ ok: true });
+    (window as unknown as { lunac?: Record<string, unknown> }).lunac = {
+      getJson: async () => ({ ok: true, state: { library: { tracks: [] } } }),
+      postJson,
+    };
+    render(<MusicWindow tracks={tracks} storageKey={null} />);
+    fireEvent.click(screen.getByRole("button", { name: "播放模式" }));
+    expect(postJson).toHaveBeenCalledWith("/api/music/playback", { mode: "shuffle" });
+  });
+
+  it("shuffles to a non-adjacent track and 上一首 returns through history", () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.99);
+    const onPlay = vi.fn();
+    const { container } = render(
+      <MusicWindow
+        tracks={tracks}
+        storageKey={null}
+        playback={{
+          path: "D:/a.flac",
+          title: "Song A",
+          positionMs: 0,
+          volume: 0.8,
+          mode: "shuffle",
+          playing: true,
+        }}
+        onPlayTrack={onPlay}
+      />,
+    );
+    expect(nowTitle(container)).toBe("Song A");
+
+    // Sequential 下一首 would land on Song B; shuffle picks the other one.
+    fireEvent.click(screen.getByRole("button", { name: "下一首" }));
+    expect(nowTitle(container)).toBe("Song B");
+    expect(onPlay).toHaveBeenLastCalledWith(tracks[1]);
+
+    // Song B -> Song A is the only non-current candidate, which is also the
+    // track resent by 上一首 from history.
+    fireEvent.click(screen.getByRole("button", { name: "下一首" }));
+    expect(nowTitle(container)).toBe("Song A");
+    fireEvent.click(screen.getByRole("button", { name: "上一首" }));
+    expect(nowTitle(container)).toBe("Song B");
   });
 
   it("shows lyrics and seeks when a line is clicked", () => {
@@ -126,6 +196,115 @@ describe("MusicWindow local player", () => {
     expect(active?.textContent).toBe("line two");
     fireEvent.click(screen.getByText("line one"));
     expect(onSeek).toHaveBeenCalledWith(0);
+  });
+
+  it("previews a progress drag locally and seeks exactly once on release", () => {
+    const onSeek = vi.fn();
+    render(
+      <MusicWindow
+        tracks={tracks}
+        playback={{ path: "D:/a.flac", title: "Song A", positionMs: 1_500, volume: 0.7, mode: "off", playing: true }}
+        storageKey={null}
+        onSeek={onSeek}
+      />,
+    );
+    const bar = screen.getByLabelText("播放进度") as HTMLInputElement;
+    // A real drag emits dozens of change events; none of them may hit the daemon.
+    for (const value of ["10000", "20000", "30000"]) {
+      fireEvent.change(bar, { target: { value } });
+      expect(onSeek).not.toHaveBeenCalled();
+    }
+    expect(bar.value).toBe("30000");
+    fireEvent.pointerUp(bar);
+    expect(onSeek).toHaveBeenCalledTimes(1);
+    expect(onSeek).toHaveBeenCalledWith(30_000);
+  });
+
+  it("ignores a stray keyup so focusing the bar never jumps the track", () => {
+    const onSeek = vi.fn();
+    render(
+      <MusicWindow
+        tracks={tracks}
+        playback={{ path: "D:/a.flac", title: "Song A", positionMs: 1_500, volume: 0.7, mode: "off", playing: true }}
+        storageKey={null}
+        onSeek={onSeek}
+      />,
+    );
+    const bar = screen.getByLabelText("播放进度");
+    fireEvent.blur(bar);
+    fireEvent.keyUp(bar, { key: "Tab" });
+    expect(onSeek).not.toHaveBeenCalled();
+  });
+
+  it("opens the liner notes scrolled to the playing track, not to the top", () => {
+    // jsdom has no layout engine, so every rect is 0 and scrollTop is a no-op.
+    // Fake a 100px-tall list whose rows sit 400px apart, and capture the
+    // scrollTop assignment instead of reading it back.
+    const ROW_H = 40;
+    const ROW_STRIDE = 400;
+    const LIST_H = 100;
+    const proto = window.HTMLElement.prototype as unknown as Record<string, unknown>;
+    const savedClientHeight = Object.getOwnPropertyDescriptor(proto, "clientHeight");
+    const savedScrollTop = Object.getOwnPropertyDescriptor(proto, "scrollTop");
+    const rectSpy = vi.spyOn(proto as unknown as HTMLElement, "getBoundingClientRect");
+    let scrolled = 0;
+    const isList = (el: HTMLElement) => el.classList.contains("lunac-music__tracks");
+    // Each row is a <button> inside its own <li>, so the index has to come from
+    // the <ul>, not from the button's parent.
+    const rowIndex = (el: HTMLElement) => {
+      const list = el.closest("ul");
+      const li = el.parentElement;
+      return list && li ? Array.from(list.children).indexOf(li) : -1;
+    };
+    Object.defineProperty(proto, "clientHeight", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return isList(this) ? LIST_H : 0;
+      },
+    });
+    Object.defineProperty(proto, "scrollTop", {
+      configurable: true,
+      get: () => scrolled,
+      set: (value: number) => {
+        scrolled = value;
+      },
+    });
+    rectSpy.mockImplementation(function (this: HTMLElement) {
+      const top = this.classList.contains("lunac-music-track") ? rowIndex(this) * ROW_STRIDE : 0;
+      const height = this.classList.contains("lunac-music-track") ? ROW_H : LIST_H;
+      return {
+        top,
+        height,
+        left: 0,
+        right: 0,
+        bottom: top + height,
+        width: 0,
+        x: 0,
+        y: top,
+        toJSON: () => ({}),
+      } as DOMRect;
+    });
+
+    try {
+      // Song B is the one playing: expanding the list must centre its row
+      // (400 - (100 - 40) / 2 = 370), not leave the view parked at the top.
+      render(
+        <MusicWindow
+          tracks={tracks}
+          playback={{ path: "D:/b.flac", title: "Song B", positionMs: 0, volume: 0.7, mode: "off", playing: true }}
+          storageKey={null}
+        />,
+      );
+      expect(scrolled).toBe(370);
+    } finally {
+      rectSpy.mockRestore();
+      if (savedClientHeight) {
+        Object.defineProperty(proto, "clientHeight", savedClientHeight);
+      }
+      if (savedScrollTop) {
+        Object.defineProperty(proto, "scrollTop", savedScrollTop);
+      }
+    }
   });
 
   it("renders the now-playing lyrics panel when the liner notes are closed", () => {
@@ -298,14 +477,18 @@ describe("Vintage vinyl geometry", () => {
     expect(playing).not.toMatch(/rotate\(-/);
   });
 
-  it("keeps the floating console in the moonlit silver-blue palette", () => {
-    expect(cssBlock(".lunac-music__nowbar")).toMatch(/220,\s*232,\s*247/);
-    expect(cssBlock(".lunac-music__ctl")).toMatch(/#9ec0e6/i);
-    expect(cssBlock(".lunac-music__volume::-webkit-slider-runnable-track")).toMatch(/#dfeaf9/i);
-    expect(cssBlock(".lunac-music__volume::-webkit-slider-thumb")).toMatch(/#b7cee7/i);
-    expect(cssBlock(".lunac-music__now-title")).toMatch(/#dfeaf9/i);
-    expect(cssBlock(".lunac-music__now-artist")).toMatch(/#b7cee7/i);
-    expect(cssBlock(".lunac-music__timecode")).toMatch(/#dfeaf9/i);
+  it("keeps the floating console in the moonlit silver-blue token palette", () => {
+    expect(cssBlock(".lunac-music__nowbar")).toMatch(/var\(--lunac-music-ink-rgb\)/);
+    expect(cssBlock(".lunac-music__ctl")).toMatch(/var\(--lunac-music-primary\)/);
+    expect(cssBlock(".lunac-music__volume::-webkit-slider-runnable-track")).toMatch(
+      /var\(--lunac-music-text-bright\)/,
+    );
+    expect(cssBlock(".lunac-music__volume::-webkit-slider-thumb")).toMatch(
+      /var\(--lunac-music-text-faint\)/,
+    );
+    expect(cssBlock(".lunac-music__now-title")).toMatch(/var\(--lunac-music-text-bright\)/);
+    expect(cssBlock(".lunac-music__now-artist")).toMatch(/var\(--lunac-music-text-faint\)/);
+    expect(cssBlock(".lunac-music__timecode")).toMatch(/var\(--lunac-music-text-bright\)/);
   });
 
   it("splits the record into spindle, cover and groove polar zones", () => {
@@ -322,17 +505,19 @@ describe("Vintage vinyl geometry", () => {
     expect(vinylZoneAtPoint(100, 180, rect)).toBe("grooves");
   });
 
-  it("labels liner tracks A1..A12 then B1", () => {
-    expect(vinylTrackLabel(0)).toBe("A1");
-    expect(vinylTrackLabel(11)).toBe("A12");
-    expect(vinylTrackLabel(12)).toBe("B1");
-    expect(vinylTrackLabel(24)).toBe("C1");
+  it("labels liner tracks with pure Arabic numerals", () => {
+    expect(vinylTrackLabel(0)).toBe("1");
+    expect(vinylTrackLabel(11)).toBe("12");
+    expect(vinylTrackLabel(12)).toBe("13");
+    expect(vinylTrackLabel(24)).toBe("25");
   });
 
-  it("derives the 800x120 mini-player size proportionally with clamps", () => {
-    expect(miniPlayerSize({ width: 2560, height: 1440 })).toEqual({ width: 800, height: 120 });
-    expect(miniPlayerSize({ width: 1920, height: 1080 })).toEqual({ width: 600, height: 96 });
-    expect(miniPlayerSize({ width: 1024, height: 768 })).toEqual({ width: 520, height: 96 });
+  it("derives a square mini-player size proportionally with clamps", () => {
+    expect(miniPlayerSize({ width: 2560, height: 1440 })).toEqual({ width: 280, height: 280 });
+    // 1920x1080 scales to 210, below MINI_PLAYER_MIN, so the floor wins.
+    expect(miniPlayerSize({ width: 1920, height: 1080 })).toEqual({ width: 220, height: 220 });
+    expect(miniPlayerSize({ width: 1366, height: 768 })).toEqual({ width: 220, height: 220 });
+    expect(miniPlayerSize({ width: 1024, height: 768 })).toEqual({ width: 220, height: 220 });
   });
 });
 
@@ -355,34 +540,12 @@ describe("MusicWindow custom pickers", () => {
     };
   });
 
-  it("opens FilePickerModal for 添加文件夹 and calls onAddFolder on confirm", async () => {
-    const onAddFolder = vi.fn();
-    const { container } = render(
-      <MusicWindow tracks={tracks} storageKey={null} onAddFolder={onAddFolder} />,
-    );
-    const addButton = screen.getByRole("button", { name: "添加文件夹" });
-    expect(container.querySelector('input[type="file"]')).toBeNull();
-
-    fireEvent.click(addButton);
-    expect(screen.getByRole("dialog", { name: "添加音乐文件夹" })).toBeTruthy();
-    const albums = await screen.findByRole("option", { name: /Albums/ });
-
-    fireEvent.click(albums);
-    const primary = screen.getByRole("button", { name: "选择此文件夹" });
-    expect(primary.hasAttribute("disabled")).toBe(false);
-    fireEvent.click(primary);
-    expect(albums.getAttribute("data-dir")).toBe("true");
-    const picked = (onAddFolder.mock.calls[0] as string[] | undefined)?.[0] ?? "";
-    expect(picked.replace(/\\/g, "/").replace(/\/$/, "")).toMatch(/^D:\/music/);
-    expect(screen.queryByRole("dialog", { name: "添加音乐文件夹" })).toBeNull();
-  });
-
   it("opens FilePickerModal for 选择图片 and loads the picked cover", async () => {
     const { container } = render(<MusicWindow tracks={tracks} storageKey={null} />);
     mockVinylRect(screen.getByTestId("music-vinyl"));
     fireEvent.click(screen.getByTestId("music-vinyl"), { clientX: 100, clientY: 120 });
 
-    fireEvent.click(screen.getByRole("button", { name: "选择歌单封面" }));
+    fireEvent.click(screen.getByRole("button", { name: "选择封面" }));
     expect(screen.getByRole("dialog", { name: "选择歌单封面" })).toBeTruthy();
     expect(container.querySelector('input[type="file"]')).toBeNull();
 
@@ -391,43 +554,69 @@ describe("MusicWindow custom pickers", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: "选择文件" }));
     await waitFor(() => {
-      expect(container.querySelector(".lunac-music__cover-preview img")?.getAttribute("src")).toBe(
-        "data:image/png;base64,18",
-      );
+      expect(
+        container
+          .querySelector(".lunac-music__pe-cover-btn img")
+          ?.getAttribute("src"),
+      ).toBe("data:image/png;base64,18");
     });
     expect(screen.queryByRole("dialog", { name: "选择歌单封面" })).toBeNull();
   });
 
-  it("opens FilePickerModal for 添加文件夹 without onAddFolder and persists the folder", async () => {
-    const postJson = vi.fn().mockResolvedValue({ ok: true });
-    const onRefresh = vi.fn();
-    (window as unknown as { lunac?: Record<string, unknown> }).lunac = {
-      getJson: async (route: string) =>
-        route.startsWith("/api/music/state")
-          ? { ok: true, state: { library: { roots: ["D:/existing"], tracks: [] } } }
-          : {
-              path: "D:/music",
-              parent: null,
-              entries: [{ name: "Albums", path: "D:/music/Albums", isDir: true }],
-            },
-      postJson,
-    };
+  it("loads daemon-scanned tracks into a bare MusicWindow after picking a folder", async () => {
+    const scanned = [
+      { id: "t1", path: "D:/music/Albums/one.mp3", title: "Scanned One", ext: "mp3" },
+      {
+        id: "t2",
+        path: "D:/music/Albums/two.flac",
+        title: "Scanned Two",
+        artist: "Band",
+        durationSec: 42,
+        ext: "flac",
+      },
+    ];
+    const getJson = vi.fn(async (route: string) => {
+      if (route === "/api/music/state") {
+        return { ok: true, state: { library: { roots: ["D:/existing"], tracks: [] } } };
+      }
+      return {
+        path: "D:/music",
+        parent: null,
+        entries: [{ name: "Albums", path: "D:/music/Albums", isDir: true }],
+      };
+    });
+    const postJson = vi.fn(async (route: string) => {
+      if (route === "/api/music/library") {
+        return { ok: true };
+      }
+      if (route === "/api/music/scan") {
+        return { ok: true, count: scanned.length, tracks: scanned };
+      }
+      return { ok: true };
+    });
+    (window as unknown as { lunac?: Record<string, unknown> }).lunac = { getJson, postJson };
 
-    // Mirrors WindowRouter.tsx, which renders <MusicWindow /> with no onAddFolder.
-    render(<MusicWindow tracks={tracks} storageKey={null} onRefresh={onRefresh} />);
-    fireEvent.click(screen.getByRole("button", { name: "添加文件夹" }));
-    expect(screen.getByRole("dialog", { name: "添加音乐文件夹" })).toBeTruthy();
+    // Bare render, exactly like WindowRouter.tsx: no `tracks` prop at all.
+    const { container } = render(<MusicWindow storageKey={null} />);
+    expect(container.querySelector(".lunac-music__track")).toBeNull();
 
+    fireEvent.click(screen.getByRole("button", { name: "添加歌曲" }));
     fireEvent.click(await screen.findByRole("option", { name: /Albums/ }));
-    fireEvent.click(screen.getByRole("button", { name: "选择此文件夹" }));
+    fireEvent.click(screen.getByRole("button", { name: "添加" }));
+    fireEvent.click(screen.getByRole("button", { name: /从选中文件夹补充歌曲/ }));
 
     await waitFor(() => {
       expect(postJson).toHaveBeenCalledWith("/api/music/library", {
-        roots: ["D:/existing", "D:/music/Albums"],
+        appendRoots: ["D:/music/Albums"],
       });
     });
-    expect(screen.queryByRole("dialog", { name: "添加音乐文件夹" })).toBeNull();
-    await waitFor(() => expect(onRefresh).toHaveBeenCalled());
+    await waitFor(() => expect(postJson).toHaveBeenCalledWith("/api/music/scan", {}));
+
+    expect(await screen.findByText("Scanned One")).toBeTruthy();
+    expect(screen.getByText("Scanned Two")).toBeTruthy();
+    expect(screen.getByText("Band")).toBeTruthy();
+    expect(screen.getByText("0:42")).toBeTruthy();
+    expect(container.querySelectorAll(".lunac-music__track")).toHaveLength(scanned.length);
   });
 });
 
@@ -438,15 +627,16 @@ describe("Vintage vinyl interactions", () => {
     mockVinylRect(vinyl);
 
     fireEvent.click(vinyl, { clientX: 100, clientY: 100 });
-    expect(screen.queryByLabelText("选择歌单封面")).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "编辑歌单" })).toBeNull();
     expect(screen.getByRole("listbox", { name: "曲目" })).toBeTruthy();
 
     fireEvent.click(vinyl, { clientX: 100, clientY: 120 });
-    expect(screen.getByLabelText("选择歌单封面")).toBeTruthy();
+    expect(screen.getByRole("dialog", { name: "编辑歌单" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
 
     fireEvent.click(vinyl, { clientX: 100, clientY: 180 });
     expect(screen.queryByRole("listbox", { name: "曲目" })).toBeNull();
-    expect(screen.queryByLabelText("选择歌单封面")).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "编辑歌单" })).toBeNull();
 
     fireEvent.click(vinyl, { clientX: 100, clientY: 180 });
     expect(screen.getByRole("listbox", { name: "曲目" })).toBeTruthy();
@@ -495,7 +685,7 @@ describe("Vintage vinyl interactions", () => {
     const stackNames = Array.from(container.querySelectorAll(".lunac-music__stack-item")).map(
       (element) => element.getAttribute("aria-label"),
     );
-    expect(stackNames[0]).toContain("Favorites");
+    expect(stackNames.join(" ")).toContain("Favorites");
   });
 
   it("stacks playlist vinyls left-to-right and lifts the hovered one", () => {
@@ -567,9 +757,595 @@ describe("Vintage vinyl interactions", () => {
     expect(container.querySelector(".lunac-music")?.getAttribute("data-mini")).toBe("true");
     expect(screen.getByTestId("mini-lyric-current").textContent).toBe("line two");
     expect(screen.getByTestId("mini-lyric-next").textContent).toBe("line three");
+    // Rounded-square card replaces the standard title bar.
+    expect(screen.getByTestId("music-mini-player").getAttribute("data-shape")).toBe("square");
+    expect(container.querySelector(".lunac-window-header")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "播放队列" }));
-    expect(openWindow).toHaveBeenCalledWith("music-queue");
+    expect(window.lunac?.toggleWindow).toHaveBeenCalledWith("music-queue");
+    expect(openWindow).not.toHaveBeenCalledWith("music-queue");
+  });
+
+  it("renders three icon-only top-right buttons in the mini-player", () => {
+    const closeWindow = vi.fn().mockResolvedValue(true);
+    const minimizeWindow = vi.fn().mockResolvedValue(true);
+    (window as unknown as { lunac: unknown }).lunac = {
+      closeWindow,
+      minimizeWindow,
+      openWindow: vi.fn().mockResolvedValue(true),
+      toggleWindow: vi.fn().mockResolvedValue(true),
+      onWindowVisibility: () => () => {},
+      platform: "win32",
+      windowKind: "music",
+    };
+    render(<MusicWindow tracks={tracks} storageKey={null} pinned={false} />);
+    fireEvent.click(screen.getByRole("button", { name: "迷你播放器" }));
+
+    const winbar = screen.getByTestId("music-mini-player").querySelector(".lunac-music__mini-winbar");
+    expect(winbar).toBeTruthy();
+    const buttons = Array.from(winbar?.querySelectorAll("button") ?? []);
+    expect(buttons.map((button) => button.getAttribute("aria-label"))).toEqual([
+      "置顶",
+      "最小化",
+      "关闭",
+    ]);
+    // Pure icon-only: every control carries an SVG and no text label.
+    for (const button of buttons) {
+      expect(button.querySelector("svg")).toBeTruthy();
+      expect((button.textContent ?? "").trim()).toBe("");
+    }
+
+    fireEvent.click(screen.getByRole("button", { name: "最小化" }));
+    expect(minimizeWindow).toHaveBeenCalledWith("music");
+    fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+    expect(closeWindow).toHaveBeenCalledWith("music");
+  });
+
+  it("closes the standalone queue window when exiting the mini-player", () => {
+    const closeWindow = vi.fn().mockResolvedValue(true);
+    const resizeMusicWindow = vi.fn().mockResolvedValue(true);
+    (window as unknown as { lunac: unknown }).lunac = {
+      openWindow: vi.fn().mockResolvedValue(true),
+      closeWindow,
+      toggleWindow: vi.fn().mockResolvedValue(true),
+      resizeMusicWindow,
+      onWindowVisibility: () => () => {},
+      platform: "win32",
+      windowKind: "music",
+    };
+    const { container } = render(<MusicWindow tracks={tracks} storageKey={null} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "迷你播放器" }));
+    expect(container.querySelector(".lunac-music")?.getAttribute("data-mini")).toBe("true");
+    expect(resizeMusicWindow).toHaveBeenLastCalledWith(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "退出迷你播放器" }));
+    expect(container.querySelector(".lunac-music")?.getAttribute("data-mini")).toBe("false");
+    expect(resizeMusicWindow).toHaveBeenLastCalledWith(false);
+    expect(closeWindow).toHaveBeenCalledWith("music-queue");
+  });
+});
+
+describe("MusicWindow playlist management", () => {
+  beforeEach(() => {
+    (window as unknown as { lunac?: unknown }).lunac = {
+      getJson: async (route: string) => {
+        if (route.startsWith("/api/core/fs/list")) {
+          return {
+            path: "D:/music",
+            parent: null,
+            entries: [{ name: "Albums", path: "D:/music/Albums", isDir: true }],
+          };
+        }
+        return { ok: true, state: { library: { tracks: [] } } };
+      },
+      postJson: async () => ({ ok: true }),
+    };
+  });
+
+  it("numbers liner rows and queue rows with pure Arabic numerals", () => {
+    const more: MusicTrack[] = [
+      ...tracks,
+      { path: "D:/c.flac", title: "Song C" },
+    ];
+    const { container } = render(
+      <MusicWindow tracks={more} queues={[]} storageKey={null} playback={{
+        path: "D:/c.flac",
+        title: "Song C",
+        positionMs: 0,
+        volume: 0.8,
+        mode: "off",
+        playing: false,
+      }} />,
+    );
+    expect(
+      Array.from(container.querySelectorAll(".lunac-music__index")).map(
+        (node) => node.textContent,
+      ),
+    ).toEqual(["1", "2", "3"]);
+
+    // A custom playlist makes the queue popover list the same tracks.
+    fireEvent.click(screen.getByRole("button", { name: /全部曲目/ }));
+    fireEvent.contextMenu(screen.getByText("Song A").closest("button")!, {
+      clientX: 4,
+      clientY: 6,
+    });
+    fireEvent.click(screen.getByRole("menuitem", { name: "加入队列" }));
+    fireEvent.click(screen.getByRole("button", { name: "播放队列" }));
+    expect(
+      Array.from(container.querySelectorAll(".lunac-music__queue-index")).map(
+        (node) => node.textContent,
+      ),
+    ).toEqual(["1"]);
+  });
+
+  it("polls player-status and shows the real duration instead of 00:00 / 00:01", async () => {
+    const getJson = vi.fn(async (route: string) => {
+      if (route === "/api/music/player-status") {
+        return { ok: true, data: { path: "D:/a.flac", active: true, positionMs: 3200, durationMs: 65_000 } };
+      }
+      return { ok: true, state: { library: { tracks: [] } } };
+    });
+    (window as unknown as { lunac?: Record<string, unknown> }).lunac = {
+      getJson,
+      postJson: async () => ({ ok: true }),
+    };
+    const { container } = render(
+      <MusicWindow tracks={[{ path: "D:/a.flac", title: "Song A" }]} storageKey={null} />,
+    );
+    fireEvent.doubleClick(screen.getByText("Song A"));
+    expect(container.querySelector(".lunac-music__timecode")?.textContent).toContain(
+      "00:00 / 00:00",
+    );
+
+    await waitFor(() =>
+      expect(container.querySelector(".lunac-music__timecode")?.textContent).toBe(
+        "00:03 / 01:05",
+      ),
+    );
+    expect(getJson).toHaveBeenCalledWith("/api/music/player-status");
+  });
+
+  it("offers 添加歌曲 / 刷新 / 编辑 and the three add-folder modes", async () => {
+    const postJson = vi.fn(async () => ({ ok: true }));
+    (window as unknown as { lunac?: Record<string, unknown> }).lunac = {
+      getJson: async () => ({
+        path: "D:/music",
+        parent: null,
+        entries: [{ name: "Albums", path: "D:/music/Albums", isDir: true }],
+      }),
+      postJson,
+    };
+    render(<MusicWindow tracks={tracks} queues={[]} storageKey={null} />);
+
+    const normal = Array.from(
+      document.querySelectorAll(".lunac-music__liner-actions button"),
+    ).map((node) => node.getAttribute("aria-label"));
+    expect(normal).toEqual(["添加歌曲", "刷新", "编辑"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "添加歌曲" }));
+    const picker = screen.getByRole("dialog", { name: "添加歌曲" });
+    expect(picker.textContent).toContain("取消");
+    expect(picker.textContent).toContain("添加");
+    fireEvent.click(await screen.findByRole("option", { name: /Albums/ }));
+    fireEvent.click(screen.getByRole("button", { name: "添加" }));
+
+    const modeDialog = screen.getByRole("dialog", { name: "选择添加方式" });
+    expect(modeDialog.textContent).toContain("从选中文件夹补充歌曲");
+    expect(modeDialog.textContent).toContain("将选中的文件夹做成新歌单");
+    expect(modeDialog.textContent).toContain("选中文件夹替换全部歌曲");
+
+    fireEvent.click(screen.getByRole("button", { name: /选中文件夹替换全部歌曲/ }));
+    await waitFor(() =>
+      expect(postJson).toHaveBeenCalledWith("/api/music/library", {
+        roots: ["D:/music/Albums"],
+      }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    const editing = Array.from(
+      document.querySelectorAll(".lunac-music__liner-actions button"),
+    ).map((node) => node.getAttribute("aria-label"));
+    expect(editing).toEqual(["添加到歌单", "从此歌单删除", "退出编辑态", "清空歌单"]);
+    // Every edit-mode action is an icon-only circle, matching the normal bar.
+    expect(
+      Array.from(document.querySelectorAll(".lunac-music__liner-actions button")).every(
+        (node) => node.classList.contains("lunac-music__liner-icon") && node.querySelector("svg"),
+      ),
+    ).toBe(true);
+    expect(screen.getByText("已选 0 首")).toBeTruthy();
+    expect(
+      (screen.getByRole("button", { name: "添加到歌单" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "退出编辑态" }));
+    expect(screen.getByRole("button", { name: "刷新" })).toBeTruthy();
+  });
+
+  it("makes a folder into a new playlist and opens the editor for it", async () => {
+    const scanned = [{ id: "t9", path: "D:/music/Albums/nine.mp3", title: "Nine" }];
+    const postJson = vi.fn(async (route: string) => {
+      if (route === "/api/music/scan") {
+        return { ok: true, count: 1, tracks: scanned };
+      }
+      return { ok: true };
+    });
+    (window as unknown as { lunac?: Record<string, unknown> }).lunac = {
+      getJson: async () => ({
+        path: "D:/music",
+        parent: null,
+        entries: [{ name: "Albums", path: "D:/music/Albums", isDir: true }],
+      }),
+      postJson,
+    };
+    const { container } = render(
+      <MusicWindow tracks={tracks} queues={[]} storageKey={null} />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "添加歌曲" }));
+    fireEvent.click(await screen.findByRole("option", { name: /Albums/ }));
+    fireEvent.click(screen.getByRole("button", { name: "添加" }));
+    fireEvent.click(screen.getByRole("button", { name: /将选中的文件夹做成新歌单/ }));
+
+    const editor = await screen.findByRole("dialog", { name: "编辑歌单" });
+    await waitFor(() =>
+      expect((screen.getByLabelText("歌单名称") as HTMLInputElement).value).toBe("Albums"),
+    );
+    expect(
+      editor.querySelector(".lunac-music__pe-list")?.textContent?.toLowerCase(),
+    ).toContain("nine");
+    await waitFor(() =>
+      expect(postJson).toHaveBeenCalledWith("/api/music/scan", {
+        path: "D:/music/Albums",
+      }),
+    );
+    expect(
+      Array.from(container.querySelectorAll(".lunac-music__stack-item")).map(
+        (node) => node.getAttribute("title"),
+      ),
+    ).toContain("Albums");
+  });
+
+  it("adds checked tracks to several playlists at once", async () => {
+    const postJson = vi.fn(async (_route: string, _body: unknown): Promise<unknown> => ({ ok: true }));
+    (window as unknown as { lunac?: Record<string, unknown> }).lunac = {
+      getJson: async (route: string) =>
+        route.startsWith("/api/core/fs/list")
+          ? { path: "D:/", parent: null, entries: [] }
+          : { ok: true, state: { library: { tracks: [] } } },
+      postJson,
+    };
+    const queues: MusicQueue[] = [
+      { id: "q1", name: "First", paths: [] },
+      { id: "q2", name: "Second", paths: [] },
+    ];
+    render(<MusicWindow tracks={tracks} queues={queues} storageKey={null} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    fireEvent.click(screen.getByText("Song A"));
+    expect(screen.getByText("已选 1 首")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "添加到歌单" }));
+
+    const dialog = screen.getByRole("dialog", { name: "添加到歌单" });
+    const choice = (name: string) =>
+      Array.from(dialog.querySelectorAll('.lunac-music__pe-choice')).find((node) =>
+        node.textContent?.includes(name),
+      ) as HTMLButtonElement;
+    fireEvent.click(choice("First"));
+    fireEvent.click(choice("Second"));
+    fireEvent.click(screen.getByRole("button", { name: "完成" }));
+
+    await waitFor(() => {
+      const call = postJson.mock.calls.find((item) => item[0] === "/api/music/queues");
+      expect(call).toBeTruthy();
+      const saved = (call as unknown as [string, { queues: MusicQueue[] }])[1].queues;
+      expect(saved.find((queue) => queue.id === "q1")?.paths).toEqual(["D:/a.flac"]);
+      expect(saved.find((queue) => queue.id === "q2")?.paths).toEqual(["D:/a.flac"]);
+    });
+    expect(screen.queryByRole("dialog", { name: "添加到歌单" })).toBeNull();
+  });
+
+  it("opens the playlist editor from the vinyl cover, adds library tracks and saves", async () => {
+    const postJson = vi.fn(async (_route: string, _body: unknown): Promise<unknown> => ({ ok: true }));
+    (window as unknown as { lunac?: Record<string, unknown> }).lunac = {
+      getJson: async () => ({ ok: true, state: { library: { tracks: [] } } }),
+      postJson,
+    };
+    render(<MusicWindow tracks={tracks} queues={[]} storageKey={null} />);
+
+    mockVinylRect(screen.getByTestId("music-vinyl"));
+    fireEvent.click(screen.getByTestId("music-vinyl"), { clientX: 100, clientY: 120 });
+    expect(screen.getByRole("dialog", { name: "编辑歌单" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "进入编辑态" }));
+    const editorDialog = screen.getByRole("dialog", { name: "编辑歌单" });
+    const editorIcon = (label: string) =>
+      editorDialog.querySelector(
+        `.lunac-music__pe-icon-btn[aria-label="${label}"]`,
+      ) as HTMLButtonElement;
+    expect(editorIcon("添加歌曲").querySelector("svg")).toBeTruthy();
+    expect(editorIcon("退出编辑态").querySelector("svg")).toBeTruthy();
+    fireEvent.click(editorIcon("添加歌曲"));
+    const add = screen.getByRole("dialog", { name: "从全部曲目添加歌曲" });
+    fireEvent.change(screen.getByLabelText("搜索全部曲目"), {
+      target: { value: "Song B" },
+    });
+    expect(add.textContent).toContain("Song B");
+    expect(add.textContent).not.toContain("Song A");
+    fireEvent.click(
+      Array.from(add.querySelectorAll(".lunac-music__pe-pick")).find((node) =>
+        node.textContent?.includes("Song B"),
+      ) as HTMLElement,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /添加\(1\)/ }));
+    expect(add.querySelectorAll(".lunac-music__pe-pick[data-checked=\"true\"]").length).toBe(1);
+    // The per-row delete is a trash icon button, not a text label.
+    expect(editorIcon("移除 Song B").getAttribute("title")).toBe("删除");
+    expect(editorIcon("选择目录").querySelector("svg")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(screen.queryByRole("dialog", { name: "编辑歌单" })).toBeNull();
+    await waitFor(() => {
+      const call = postJson.mock.calls.find((item) => item[0] === "/api/music/queues");
+      expect(call).toBeTruthy();
+      const saved = (call as unknown as [string, { queues: MusicQueue[] }])[1].queues;
+      expect(saved[0].paths).toEqual(["D:/b.flac"]);
+    });
+  });
+
+  it("right-clicks a playlist disc to edit/delete it and drags to reorder", async () => {
+    const postJson = vi.fn(async (_route: string, _body: unknown): Promise<unknown> => ({ ok: true }));
+    (window as unknown as { lunac?: Record<string, unknown> }).lunac = {
+      getJson: async (route: string) =>
+        route.startsWith("/api/core/fs/list")
+          ? { path: "D:/", parent: null, entries: [] }
+          : { ok: true, state: { library: { tracks: [] } } },
+      postJson,
+    };
+    const queues: MusicQueue[] = [
+      { id: "q1", name: "One", paths: [] },
+      { id: "q2", name: "Two", paths: [] },
+    ];
+    const { container } = render(
+      <MusicWindow tracks={tracks} queues={queues} storageKey={null} />,
+    );
+    const disc = (name: string) =>
+      container.querySelector(`.lunac-music__stack-item[title="${name}"]`) as HTMLElement;
+
+    fireEvent.contextMenu(disc("One"), { clientX: 20, clientY: 30 });
+    const menu = screen.getByRole("menu", { name: "歌单操作" });
+    expect(menu.textContent).toContain("编辑歌单");
+    expect(menu.textContent).toContain("删除歌单");
+    fireEvent.click(screen.getByRole("menuitem", { name: "编辑歌单" }));
+    expect(screen.getByRole("dialog", { name: "编辑歌单" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+
+    // Drag "Two" onto "One": Two moves to the first slot.
+    fireEvent.dragStart(disc("Two"));
+    fireEvent.dragOver(disc("One"));
+    expect(disc("One").getAttribute("data-drag-over")).toBe("true");
+    fireEvent.drop(disc("One"));
+    const order = () =>
+      Array.from(container.querySelectorAll(".lunac-music__stack-item")).map((node) =>
+        node.getAttribute("title"),
+      );
+    expect(order()).toEqual(["全部曲目", "Two", "One"]);
+    await waitFor(() => {
+      const call = postJson.mock.calls.find((item) => item[0] === "/api/music/queues");
+      expect(call).toBeTruthy();
+      const saved = (call as unknown as [string, { queues: MusicQueue[] }])[1].queues;
+      expect(saved.map((queue) => queue.id)).toEqual(["q2", "q1"]);
+    });
+
+    fireEvent.contextMenu(disc("Two"), { clientX: 20, clientY: 30 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "删除歌单" }));
+    expect(order()).toEqual(["全部曲目", "One"]);
+  });
+
+  it("right-clicks 全部曲目 for 编辑歌单 only and edits the library folder", async () => {
+    const postJson = vi.fn(async (_route: string, _body: unknown): Promise<unknown> => ({
+      ok: true,
+    }));
+    (window as unknown as { lunac?: Record<string, unknown> }).lunac = {
+      getJson: async (route: string) =>
+        route.startsWith("/api/core/fs/list")
+          ? {
+              path: "D:/",
+              parent: null,
+              entries: [{ name: "Music", path: "D:/NewMusic", isDir: true }],
+            }
+          : { ok: true, state: { library: { tracks: [] } } },
+      postJson,
+    };
+    const { container } = render(
+      <MusicWindow tracks={tracks} queues={[]} storageKey={null} />,
+    );
+    const all = container.querySelector('.lunac-music__stack-item[title="全部曲目"]') as HTMLElement;
+
+    fireEvent.contextMenu(all, { clientX: 12, clientY: 14 });
+    const menu = screen.getByRole("menu", { name: "歌单操作" });
+    expect(menu.textContent).toContain("编辑歌单");
+    expect(menu.textContent).not.toContain("删除歌单");
+    expect(screen.queryByRole("menuitem", { name: "删除歌单" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "编辑歌单" }));
+    const editor = screen.getByRole("dialog", { name: "编辑歌单" });
+    const name = screen.getByLabelText("歌单名称") as HTMLInputElement;
+    expect(name.value).toBe("全部曲目");
+    expect(name.readOnly).toBe(true);
+    // The folder field starts on the current library root.
+    expect((screen.getByLabelText("歌曲目录") as HTMLInputElement).value).toBe("D:/");
+
+    fireEvent.click(editor.querySelector('.lunac-music__pe-icon-btn[aria-label="选择目录"]') as HTMLElement);
+    fireEvent.click(await screen.findByRole("option", { name: /Music/ }));
+    fireEvent.click(screen.getByRole("button", { name: "添加" }));
+    await waitFor(() =>
+      expect((screen.getByLabelText("歌曲目录") as HTMLInputElement).value).toBe("D:/NewMusic"),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() =>
+      expect(postJson).toHaveBeenCalledWith("/api/music/library", {
+        roots: ["D:/NewMusic"],
+      }),
+    );
+    expect(screen.queryByRole("dialog", { name: "编辑歌单" })).toBeNull();
+  });
+
+  it("adds a track to a playlist from the 添加到歌单 context submenu", async () => {
+    const postJson = vi.fn(async (_route: string, _body: unknown): Promise<unknown> => ({
+      ok: true,
+    }));
+    (window as unknown as { lunac?: Record<string, unknown> }).lunac = {
+      getJson: async () => ({ ok: true, state: { library: { tracks: [] } } }),
+      postJson,
+    };
+    const queues: MusicQueue[] = [
+      { id: "q1", name: "Favorites", paths: [] },
+      { id: "q2", name: "Roadtrip", paths: [] },
+    ];
+    render(<MusicWindow tracks={tracks} queues={queues} storageKey={null} />);
+
+    fireEvent.contextMenu(screen.getByText("Song A").closest("button")!, {
+      clientX: 30,
+      clientY: 40,
+    });
+    const item = screen.getByRole("menuitem", { name: /添加到歌单/ });
+    expect(item.textContent).toContain("\u25B8");
+    fireEvent.mouseEnter(item);
+
+    const submenu = screen.getByRole("menu", { name: "选择目标歌单" });
+    expect(submenu.textContent).toContain("+ 新建歌单");
+    expect(submenu.textContent).toContain("Favorites");
+    expect(submenu.textContent).toContain("Roadtrip");
+
+    fireEvent.change(screen.getByLabelText("搜索歌单"), { target: { value: "road" } });
+    expect(submenu.textContent).not.toContain("Favorites");
+    expect(submenu.textContent).toContain("Roadtrip");
+
+    fireEvent.click(
+      Array.from(submenu.querySelectorAll(".lunac-music__context-playlist")).find((node) =>
+        node.textContent?.includes("Roadtrip"),
+      ) as HTMLElement,
+    );
+    await waitFor(() => {
+      const call = postJson.mock.calls.find((item2) => item2[0] === "/api/music/queues");
+      expect(call).toBeTruthy();
+      const saved = (call as unknown as [string, { queues: MusicQueue[] }])[1].queues;
+      expect(saved.find((queue) => queue.id === "q2")?.paths).toEqual(["D:/a.flac"]);
+      expect(saved.find((queue) => queue.id === "q1")?.paths).toEqual([]);
+    });
+    // The row now carries the check glyph.
+    expect(
+      Array.from(submenu.querySelectorAll(".lunac-music__context-playlist")).find((node) =>
+        node.textContent?.includes("Roadtrip"),
+      )?.getAttribute("data-checked"),
+    ).toBe("true");
+  });
+
+  it("creates a playlist from the submenu and opens the editor for it", async () => {
+    const postJson = vi.fn(async (_route: string, _body: unknown): Promise<unknown> => ({
+      ok: true,
+    }));
+    (window as unknown as { lunac?: Record<string, unknown> }).lunac = {
+      getJson: async () => ({ ok: true, state: { library: { tracks: [] } } }),
+      postJson,
+    };
+    render(<MusicWindow tracks={tracks} queues={[]} storageKey={null} />);
+
+    fireEvent.contextMenu(screen.getByText("Song B").closest("button")!, {
+      clientX: 30,
+      clientY: 40,
+    });
+    fireEvent.click(screen.getByRole("menuitem", { name: /添加到歌单/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /新建歌单/ }));
+
+    expect(screen.getByRole("dialog", { name: "编辑歌单" })).toBeTruthy();
+    expect(screen.queryByRole("menu", { name: "曲目操作" })).toBeNull();
+    await waitFor(() => {
+      const call = postJson.mock.calls.find((item) => item[0] === "/api/music/queues");
+      expect(call).toBeTruthy();
+      const saved = (call as unknown as [string, { queues: MusicQueue[] }])[1].queues;
+      expect(saved).toHaveLength(1);
+      expect(saved[0].paths).toEqual(["D:/b.flac"]);
+    });
+  });
+
+  it("clears a playlist's paths and folder so 刷新 cannot re-import them", async () => {
+    const postJson = vi.fn(async (_route: string, _body: unknown): Promise<unknown> => ({
+      ok: true,
+      count: 1,
+      tracks: [{ id: "t1", path: "D:/music/Albums/one.mp3", title: "One" }],
+    }));
+    (window as unknown as { lunac?: Record<string, unknown> }).lunac = {
+      getJson: async () => ({ ok: true, state: { library: { tracks: [] } } }),
+      postJson,
+    };
+    const queues: MusicQueue[] = [
+      { id: "q1", name: "Albums", folder: "D:/music/Albums", paths: ["D:/a.flac"] },
+    ];
+    render(<MusicWindow tracks={tracks} queues={queues} storageKey={null} />);
+
+    fireEvent.click(screen.getByRole("button", { name: /Albums/ }));
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    fireEvent.click(screen.getByText("Song A"));
+    expect(screen.getByText("已选 1 首")).toBeTruthy();
+
+    const trash = screen.getByRole("button", { name: "清空歌单" });
+    expect(trash.getAttribute("title")).toBe("清空歌单并移除绑定目录");
+    expect(trash.querySelector("svg")).toBeTruthy();
+    fireEvent.click(trash);
+
+    await waitFor(() => {
+      const call = postJson.mock.calls.find((item) => item[0] === "/api/music/queues");
+      expect(call).toBeTruthy();
+      const saved = (call as unknown as [string, { queues: MusicQueue[] }])[1].queues;
+      expect(saved[0].paths).toEqual([]);
+      expect(saved[0].folder).toBe("");
+    });
+    // The selection is dropped once the playlist is emptied.
+    expect(screen.queryByText(/已选 1 首/)).toBeNull();
+
+    // 刷新 no longer scans the unbound folder back into the playlist. A props
+    // driven window never rescans at all, so 刷新 must stay daemon-silent.
+    postJson.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "退出编辑态" }));
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    expect(
+      postJson.mock.calls.filter(
+        (call) => call[0] === "/api/music/scan" && (call[1] as { path?: string }).path,
+      ),
+    ).toHaveLength(0);
+    expect(postJson).not.toHaveBeenCalledWith("/api/music/scan", {
+      path: "D:/music/Albums",
+    });
+    expect(screen.queryByText("One")).toBeNull();
+  });
+
+  it("clears 全部曲目 through the library API without touching disk files", async () => {
+    const postJson = vi.fn(async (_route: string, _body: unknown): Promise<unknown> => ({
+      ok: true,
+    }));
+    (window as unknown as { lunac?: Record<string, unknown> }).lunac = {
+      getJson: async () => ({ ok: true, state: { library: { tracks: [] } } }),
+      postJson,
+    };
+    const { container } = render(
+      <MusicWindow tracks={tracks} queues={[]} storageKey={null} />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    fireEvent.click(screen.getByText("Song A"));
+    fireEvent.click(screen.getByRole("button", { name: "清空歌单" }));
+
+    await waitFor(() =>
+      expect(postJson).toHaveBeenCalledWith("/api/music/library", {
+        roots: [],
+        tracks: [],
+      }),
+    );
+    expect(container.querySelectorAll(".lunac-music__track")).toHaveLength(0);
+    expect(screen.getByText("已选 0 首")).toBeTruthy();
   });
 });
 
@@ -588,5 +1364,28 @@ describe("MusicQueueWindow", () => {
     expect(screen.getByLabelText("正在播放")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "从队列移除 a" }));
     expect(screen.queryByText("a")).toBeNull();
+  });
+
+  it("closes its own window from the top-right close button", () => {
+    const closeWindow = vi.fn().mockResolvedValue(true);
+    (window as unknown as { lunac: unknown }).lunac = { closeWindow };
+    render(<MusicQueueWindow />);
+
+    const close = screen.getByRole("button", { name: "关闭播放队列" });
+    expect(close.getAttribute("title")).toBe("关闭");
+    expect(close.querySelector("svg")).toBeTruthy();
+    fireEvent.click(close);
+    expect(closeWindow).toHaveBeenCalledWith("music-queue");
+  });
+
+  it("prefers the onClose prop over the bridge", () => {
+    const closeWindow = vi.fn().mockResolvedValue(true);
+    const onClose = vi.fn();
+    (window as unknown as { lunac: unknown }).lunac = { closeWindow };
+    render(<MusicQueueWindow onClose={onClose} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "关闭播放队列" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(closeWindow).not.toHaveBeenCalled();
   });
 });

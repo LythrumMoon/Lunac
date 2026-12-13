@@ -9,7 +9,14 @@
 
 import { useEffect, useRef, useState } from "react";
 
-export type PreviewTabKind = "workspace" | "file" | "app" | "url" | "side-chat" | "computer-use";
+export type PreviewTabKind =
+  | "workspace"
+  | "file"
+  | "app"
+  | "url"
+  | "side-chat"
+  | "computer-use"
+  | "context";
 
 export interface PreviewTab {
   id: string;
@@ -33,6 +40,30 @@ export const COMPUTER_USE_TAB: PreviewTab = {
   kind: "computer-use",
   target: "",
 };
+
+/** One dedicated 上下文 tab, reused rather than duplicated. */
+export const CONTEXT_TAB: PreviewTab = {
+  id: "context",
+  title: "上下文",
+  kind: "context",
+  target: "",
+};
+
+/** Open the single 上下文 tab: reuse the existing one when present. */
+export function withContextTab(tabs: readonly PreviewTab[]): PreviewTab[] {
+  const existing = tabs.find((tab) => tab.kind === "context");
+  if (existing) {
+    if (existing.target === CONTEXT_TAB.target && existing.title === CONTEXT_TAB.title) {
+      return [...tabs];
+    }
+    return tabs.map((tab) =>
+      tab.kind === "context"
+        ? { ...tab, title: CONTEXT_TAB.title, target: CONTEXT_TAB.target }
+        : { ...tab },
+    );
+  }
+  return [...tabs.map((tab) => ({ ...tab })), { ...CONTEXT_TAB }];
+}
 
 export function withSideChatTab(tabs: readonly PreviewTab[]): PreviewTab[] {
   if (tabs.some((tab) => tab.kind === "side-chat")) {
@@ -232,6 +263,25 @@ export function TabBar({
                   <rect x="2.5" y="4" width="19" height="12" rx="2" />
                   <path d="M8 20h8" />
                   <path d="M12 16v4" />
+                </svg>
+              </span>
+            ) : null}
+            {tab.kind === "context" ? (
+              <span className="lunac-preview-tab__glyph" aria-hidden="true">
+                <svg
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.9"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <path d="M4 5h16" />
+                  <path d="M4 10h10" />
+                  <path d="M4 15h13" />
+                  <path d="M4 20h7" />
                 </svg>
               </span>
             ) : null}

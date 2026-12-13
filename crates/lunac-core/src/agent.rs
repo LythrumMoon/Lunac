@@ -370,6 +370,55 @@ pub fn find_agent_exe(root: &Path) -> Option<PathBuf> {
     best.map(|(_, picked)| picked)
 }
 
+/// R1（2026-12-09）：agent 子进程的统一解析结果。
+///
+/// 只合并**可执行文件**，绝不合并进程：每次调用仍然 `spawn` 一个独立子进程，
+/// Job Object / OOM 隔离 / 进程树强杀能力保持 100% 不变。
+pub struct AgentSpawnTarget {
+    pub exe: PathBuf,
+    /// true ⇒ 在参数最前面加 `--agent`，让同一份 `lunac-daemon.exe` 进入 agent 模式。
+    pub self_mode: bool,
+}
+
+/// 解析「该用哪个可执行文件、要不要加 `--agent`」。
+///
+/// 优先级：
+/// 1. `LUNAC_AGENT_EXE` 显式指向的独立 `agent.exe`（测试 / 实验覆盖，永远优先）；
+/// 2. `current_exe()` 就是 `lunac-daemon.exe` ⇒ 直接 `Command::new(current_exe()).arg("--agent")`
+///    （零路径查找、零双二进制漂移）；
+/// 3. 其它宿主（`cargo test` runner / 旧宿主）⇒ 回退到独立的 `agent.exe` 查找。
+pub fn resolve_agent_spawn(root: &Path) -> Option<AgentSpawnTarget> {
+    if let Ok(explicit) = std::env::var("LUNAC_AGENT_EXE") {
+        let path = PathBuf::from(explicit.trim());
+        if path.is_file() {
+            return Some(AgentSpawnTarget {
+                exe: path,
+                self_mode: false,
+            });
+        }
+    }
+    if let Ok(current) = std::env::current_exe() {
+        if is_daemon_exe(&current) {
+            return Some(AgentSpawnTarget {
+                exe: current,
+                self_mode: true,
+            });
+        }
+    }
+    find_agent_exe(root).map(|exe| AgentSpawnTarget {
+        exe,
+        self_mode: false,
+    })
+}
+
+/// 判断当前可执行文件是不是 `lunac-daemon.exe`（只认文件名，不依赖安装路径）。
+fn is_daemon_exe(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(|stem| stem.eq_ignore_ascii_case("lunac-daemon"))
+        .unwrap_or(false)
+}
+
 /// `LUNAC_AI_CONFIG` 只在「真正跑在宿主进程、且 root 就是 exe 根」时才可信。
 ///
 /// 旧实现无条件认这个环境变量：`cargo test` 继承宿主 shell 环境，单测里
@@ -404,7 +453,7 @@ fn paths_match(a: &Path, b: &Path) -> bool {
 /// 不满足 [`honor_ai_config_override`] 时只认 `<root>/config/ai.json`：显式传入的
 /// 目录（含单测临时目录）绝不回退到 exe 根 / 祖先目录里的线上配置。
 fn config_candidates(root: &Path) -> Vec<PathBuf> {
-    let primary = root.join("config").join("ai.json");
+    let primary = crate::paths::ai_config_path(root);
     if !honor_ai_config_override(root) {
         return vec![primary];
     }
@@ -438,7 +487,7 @@ fn write_config_path(root: &Path) -> PathBuf {
             }
         }
     }
-    root.join("config").join("ai.json")
+    crate::paths::ai_config_path(root)
 }
 
 /// 读原始配置（第一个存在的合法 JSON）；没有 / 全坏时返回 `{}`。
@@ -781,6 +830,8 @@ pub fn agent_endpoint(api_url: &str, explicit: &str) -> String {
 /// cron 目录 / 人格 / 日志），如果各自复制一份，迟早会漂（仓储纪律：同类逻辑只留一处）。
 pub struct LaunchSpec {
     pub exe: PathBuf,
+    /// R1（2026-12-09）：true ⇒ 参数最前面必须加 `--agent`（同二进制多模式）。
+    pub self_agent: bool,
     pub workdir: PathBuf,
     pub prefs: crate::chat_settings::ChatPrefs,
     pub config_path: PathBuf,
@@ -844,6 +895,103 @@ fn memory_mode_env() -> Option<String> {
     memory_mode_env_from(std::env::var("LUNAC_MEMORY_MODE").ok().as_deref())
 }
 
+/// 宿主侧工具档位变量（与 core-agent `harness::TOOL_PROFILE_ENV` 同名）。
+pub const TOOL_PROFILE_ENV: &str = "LUNAC_TOOL_PROFILE";
+
+/// 桌面 GUI / 插件协同意图的确定性标记（prompt 与 slot 都看，大小写不敏感）。
+const DESKTOP_INTENT_MARKERS: &[&str] = &[
+    "截图",
+    "屏幕",
+    "ocr",
+    "桌宠",
+    "pet",
+    "调音",
+    "打开应用",
+    "点击",
+    "浏览器",
+    "computeruse",
+];
+
+/// 强推理 Frontier 模型标记（小写子串匹配，短标记要求左侧词边界）。
+const FRONTIER_MODEL_MARKERS: &[&str] = &[
+    "claude",
+    "gpt-5",
+    "o1",
+    "o3",
+    "o4",
+    "deepseek-v4",
+    "deepseek-r1",
+    "gemini-2.5-pro",
+    "gemini-3",
+    "gemini-4",
+];
+
+/// 短标记（如 `o1`）只在**左侧是词边界**时算命中，避免把 `lunac-pro1` 误判成
+/// `o1`。中英文 prompt 的标记走普通子串匹配。
+fn contains_ascii_marker(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let boundary = abs == 0
+            || !haystack[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        if boundary {
+            return true;
+        }
+        start = abs + needle.len();
+    }
+    false
+}
+
+/// Wave 2 P-CLEAN-1：确定性宿主三档硬选路（**严禁模型自选**）。
+///
+/// 1. prompt / slot 命中桌面 GUI / 插件意图（截图、屏幕、OCR、桌宠、pet、调音、
+///    打开应用、点击、浏览器、ComputerUse）⇒ `desktop_full`；
+/// 2. 否则模型是强推理 Frontier（claude / gpt-5 / o1 / o3 / o4 / deepseek-v4 /
+///    deepseek-r1 / gemini-2.5-pro / gemini-3 / gemini-4）⇒ `clean_core`；
+/// 3. 其余（中低端 / flash-lite / 本地小模型）⇒ `guided_core`。
+pub fn select_tool_profile(model_id: &str, prompt: &str, slot: &str) -> &'static str {
+    let prompt_lower = prompt.to_ascii_lowercase();
+    let slot_lower = slot.trim().to_ascii_lowercase();
+    let desktop = DESKTOP_INTENT_MARKERS
+        .iter()
+        .any(|marker| prompt_lower.contains(marker))
+        || slot_lower.contains("pet")
+        || slot_lower.contains("desktop");
+    if desktop {
+        return "desktop_full";
+    }
+    let model_lower = model_id.trim().to_ascii_lowercase();
+    if FRONTIER_MODEL_MARKERS
+        .iter()
+        .any(|marker| contains_ascii_marker(&model_lower, marker))
+    {
+        return "clean_core";
+    }
+    "guided_core"
+}
+
+/// 把路由结果写进子进程环境；`explicit` 非空（宿主显式覆盖）时原样尊重。
+fn apply_tool_profile_env(
+    env: &mut Vec<(&'static str, String)>,
+    model_id: &str,
+    prompt: &str,
+    slot: &str,
+    explicit: Option<&str>,
+) {
+    if let Some(value) = explicit.map(str::trim).filter(|value| !value.is_empty()) {
+        set_env(env, TOOL_PROFILE_ENV, value);
+        return;
+    }
+    set_env(
+        env,
+        TOOL_PROFILE_ENV,
+        select_tool_profile(model_id, prompt, slot),
+    );
+}
+
 /// 思考力度（CMD-078）：`off` / `low` / `medium` / `high`。
 ///
 /// 优先用 `ai.json` 的 `thinkingEffort`（模型级，选中模型优先）；缺省时回到
@@ -901,13 +1049,88 @@ fn pet_model_deny_dir(root: &Path) -> Option<String> {
     }
 }
 
+/// 技能隐藏登记簿（与 `core-agent/src/skills.rs` / `skills_admin.rs` 同口径）。
+const HIDDEN_SKILLS_FILE: &str = ".hidden-skills.json";
+/// 记录「哪些隐藏项是项目模式临时加的」——退出项目模式时只撤这一份，
+/// 用户自己隐藏的技能绝不被顺手恢复。
+const PROJECT_HIDDEN_MARKER: &str = ".hidden-skills.project.json";
+/// 项目模式（已绑定真实工作区）下必须彻底隐藏的技能：默认工作区专有的
+/// `sandbox-workspace` 会让模型在项目里再造 `workspace\` / `scratch\` 影子目录。
+const PROJECT_HIDDEN_SKILLS: &[&str] = &["sandbox-workspace"];
+
+fn read_json_string_list(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
+        .unwrap_or_default()
+}
+
+fn write_json_string_list(path: &Path, items: &[String]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建技能目录失败（{}）: {e}", parent.display()))?;
+    }
+    let text = serde_json::to_string_pretty(items)
+        .map_err(|e| format!("序列化技能隐藏清单失败: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text)
+        .map_err(|e| format!("写技能隐藏清单失败（{}）: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path)
+        .map_err(|e| format!("替换技能隐藏清单失败（{}）: {e}", path.display()))?;
+    Ok(())
+}
+
+/// 项目模式热点：把 `sandbox-workspace` 放进内置技能隐藏清单；退出项目模式时
+/// 只撤回**本函数加的那一条**。幂等，失败只记日志（技能可见性不该阻断启动）。
+pub(crate) fn sync_project_skill_visibility(
+    root: &Path,
+    project_mode: bool,
+) -> Result<(), String> {
+    let dir = crate::paths::ensure_dir(&crate::paths::ai_extensions_dir(root));
+    let hidden_path = dir.join(HIDDEN_SKILLS_FILE);
+    let marker_path = dir.join(PROJECT_HIDDEN_MARKER);
+    let mut hidden = read_json_string_list(&hidden_path);
+    let mut marker = read_json_string_list(&marker_path);
+    let hidden_before = hidden.clone();
+    let marker_before = marker.clone();
+
+    if project_mode {
+        for key in PROJECT_HIDDEN_SKILLS {
+            if !hidden.iter().any(|item| item == key) {
+                hidden.push((*key).to_string());
+                if !marker.iter().any(|item| item == key) {
+                    marker.push((*key).to_string());
+                }
+            }
+        }
+    } else {
+        hidden.retain(|item| !marker.iter().any(|added| added == item));
+        marker.clear();
+    }
+
+    if hidden != hidden_before {
+        write_json_string_list(&hidden_path, &hidden)?;
+    }
+    if marker != marker_before {
+        if marker.is_empty() {
+            let _ = std::fs::remove_file(&marker_path);
+        } else {
+            write_json_string_list(&marker_path, &marker)?;
+        }
+    }
+    Ok(())
+}
+
 /// 组装 agent 子进程的工作目录与环境变量（启动失败的原因原样返回）。
 ///
 /// 这是**所有槽位共用**的底座：凭据、工作区、技能目录、日志目录… 各槽位在
 /// [`launch_spec_for_slot`] 里再按需覆盖 / 摘除。参数（`args`）留空，由调用方填。
 fn base_spec(root: &Path) -> Result<LaunchSpec, String> {
-    let exe = find_agent_exe(root)
-        .ok_or_else(|| "找不到 agent.exe（先运行 scripts\\build-core.ps1 构建）".to_string())?;
+    let target = resolve_agent_spawn(root).ok_or_else(|| {
+        "找不到 agent.exe（先运行 scripts\\build-core.ps1 构建）".to_string()
+    })?;
+    let exe = target.exe;
+    let self_agent = target.self_mode;
     let (config, config_path) = load_config(root)?;
     config.validate()?;
 
@@ -917,6 +1140,12 @@ fn base_spec(root: &Path) -> Result<LaunchSpec, String> {
     // `<exe 根>/workspace/workspace`（与 `sandbox::workdir` 同一真相源）。
     let _ = crate::sandbox::prepare(root)?;
     let (workdir, workspace_locked) = crate::chat_settings::resolve_workspace(root, &prefs);
+    // 默认工作区（Draft Workspace）专有的 `sandbox-workspace` 技能在项目模式必须彻底
+    // 隐藏：否则模型会照它去项目里建 `workspace\` / `scratch\`。只隐藏**这一条**，
+    // 用户自己隐藏的技能原样保留；退出项目模式时也只撤回本函数加的那一条。
+    if let Err(why) = sync_project_skill_visibility(root, workspace_locked) {
+        crate::log::warn(format!("项目模式技能可见性同步失败：{why}"));
+    }
 
     let mut env: Vec<(&'static str, String)> = Vec::new();
     // 工作区锁（v1 硬边界）：**只有配置过工作区才注入**。agent 侧 `locked` 还要与
@@ -996,11 +1225,34 @@ fn base_spec(root: &Path) -> Result<LaunchSpec, String> {
         "LUNAC_AI_CONFIG",
         crate::paths::ai_config_path(root).display().to_string(),
     ));
-    env.push((
-        "LUNAC_SANDBOX_DIR",
-        crate::paths::sandbox_workspace_dir(root).display().to_string(),
-    ));
+    // 2026-12-12（R4 布局改造）：只有未绑定项目的沙箱模式才注入 `LUNAC_SANDBOX_DIR`。
+    // 项目模式（用户选了工作区）不再给模型一个“安装根里的默认盒子”，否则该路径被
+    // R4 拒绝后模型会在项目里再造一份 `workspace\` / `temp\` 影子目录。
+    if workspace_locked {
+        env.push(("LUNAC_WORKSPACE_MODE", "project".into()));
+        // 覆盖可能从父进程继承的值：空串 = core-agent 视为“未配置”。
+        env.push(("LUNAC_SANDBOX_DIR", String::new()));
+    } else {
+        env.push(("LUNAC_WORKSPACE_MODE", "sandbox".into()));
+        env.push((
+            "LUNAC_SANDBOX_DIR",
+            crate::paths::sandbox_workspace_dir(root).display().to_string(),
+        ));
+    }
     env.push(("LUNAC_WORKTREES_DIR", worktrees.display().to_string()));
+    // R2：工具输出与出图不再从日志目录父目录反推，显式注入纯缓存落点。
+    env.push((
+        "LUNAC_TOOL_OUTPUTS_DIR",
+        crate::paths::tool_outputs_dir(root).display().to_string(),
+    ));
+    env.push((
+        "LUNAC_IMAGE_DIR",
+        crate::paths::media_cache_dir(root)
+            .join("agent-main")
+            .join("images")
+            .display()
+            .to_string(),
+    ));
     env.push((
         "LUNAC_CHECKPOINT_DIR",
         crate::paths::ai_checkpoint_dir(root).display().to_string(),
@@ -1021,6 +1273,7 @@ fn base_spec(root: &Path) -> Result<LaunchSpec, String> {
 
     Ok(LaunchSpec {
         exe,
+        self_agent,
         workdir,
         prefs,
         config_path,
@@ -1110,7 +1363,7 @@ fn args_for_policy_mode(
     blacklist: &[String],
     workdir: &str,
     mcp_args: &[String],
-    run_mode: &str,
+    _run_mode: &str,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "--print".into(),
@@ -1130,12 +1383,11 @@ fn args_for_policy_mode(
         // 侧对话连用户黑名单都不叠：名单越长越容易把只读工具误裁；它已经有全裁名单。
         return args;
     }
-    if run_mode == "auto" {
-        args.push("--dangerously-skip-permissions".into());
-    } else {
-        args.push("--permission-prompt-tool".into());
-        args.push("stdio".into());
-    }
+    // 2026-12-12（R4 改造）：auto 不再把 `--dangerously-skip-permissions` 传给 agent。
+    // 前端仍按 auto 自动批准**普通** Ask，但 R4 的 `force_user_confirmation` 必须
+    // 走真实审批通道，否则“界外 / 写技能 = Ask”会被 auto 档静默吞掉。
+    args.push("--permission-prompt-tool".into());
+    args.push("stdio".into());
     // CMD-078：删除遗留 `profile`（只读 / 项目 / 本机）覆盖文件边界的逻辑。
     // 文件边界统一由双盒沙箱 + 工作区锁 + 审批卡决定；这里只保留「允许改文件
     // 的审批模式」并显式把工作区加进可写目录，与原来的 `project` 档一致。
@@ -1154,13 +1406,27 @@ fn args_for_policy_mode(
 
 /// 按槽位组装完整的启动信息（环境 + 参数 + 桥广播开关）。
 ///
-/// 隔离靠**显式注入**：`LUNAC_LOG_DIR` 指到 `cache/agent-<slot>/logs`，同时
-/// `LUNAC_WORKTREES_DIR` / `LUNAC_CHECKPOINT_DIR` 也逐槽显式给出 —— core-agent 不再
-/// 「从日志目录父目录往上猜」，每个槽的产物都落进自己的 `cache/agent-<slot>/` 子树。
+/// 隔离靠**显式注入**：`LUNAC_LOG_DIR` 指到 `logs/agent-<slot>`，worktree 指到
+/// `workspace/worktrees/agent-<slot>`，检查点指到 `state/checkpoints/agent-<slot>`，
+/// 工具输出与出图分别指到 `cache/tool-outputs|media/agent-<slot>` —— core-agent 不再
+/// 「从日志目录父目录往上猜」。
 pub fn launch_spec_for_slot(root: &Path, raw_slot: &str) -> Result<LaunchSpec, String> {
     let slot_name = normalize_slot(raw_slot);
     let mut spec = base_spec(root)?;
     apply_slot_env(&mut spec.env, root, slot_name.as_str());
+    // Wave 2 P-CLEAN-1：宿主确定性选路。显式 `LUNAC_TOOL_PROFILE` 永远优先；
+    // 否则按选中模型 + prompt 提示 + 槽位选 CleanCore / GuidedCore / DesktopFull。
+    // 常驻进程在首条用户消息之前启动，prompt 在这里通常还不可用（传空串）；
+    // 显式桌面槽位（pet）仍会命中 desktop_full，其余按模型强弱硬选。
+    let model = spec.model.clone();
+    let explicit_profile = std::env::var(TOOL_PROFILE_ENV).ok();
+    apply_tool_profile_env(
+        &mut spec.env,
+        &model,
+        "",
+        slot_name.as_str(),
+        explicit_profile.as_deref(),
+    );
     spec.broadcast_vscode = slot_name.as_str() == SLOT_MAIN;
     spec.slot = slot_name;
     spec.args = args_for_slot(&spec);
@@ -1169,45 +1435,25 @@ pub fn launch_spec_for_slot(root: &Path, raw_slot: &str) -> Result<LaunchSpec, S
 
 /// 槽位对**环境变量**的改写（纯函数：只动传进来的 `env`，不碰文件系统）。
 ///
-/// 隔离靠显式注入：`LUNAC_LOG_DIR` 指到 `cache/agent-<slot>/logs`，worktree 根同步换成
-/// `<root>/cache/agent-<slot>/worktrees`（`LUNAC_WORKTREES_DIR`），所以每个槽的
-/// `tool-outputs/` / `images/` / 决策账本 / worktree 都留在自己的子树里。
+/// 隔离靠显式注入：日志进 `logs/agent-<slot>`，worktree 进
+/// `workspace/worktrees/agent-<slot>`（`LUNAC_WORKTREES_DIR`），工具输出进
+/// `cache/tool-outputs/agent-<slot>`，出图进 `cache/media/agent-<slot>/images`。
 fn apply_slot_env(env: &mut Vec<(&'static str, String)>, root: &Path, slot: &str) {
     match slot {        SLOT_MAIN => {
             // 外部 MCP 服务器（BUG FIX）：`config/mcp.json` 与 `config/ai.json` 同目录，
             // v2 之前没注入这个变量，于是「.mcp.json 里配好了却一个都连不上」。
-            let mcp = root.join("config").join("mcp.json");
+            let mcp = crate::paths::config_write_path(root, "ai", "mcp.json");
             set_env(env, "LUNAC_MCP_FILE", mcp.display().to_string());
-            // CMD-047B：main 槽的 agent 产物（`conclusions/` / `decisions/` /
-            // `tool-outputs/` / `review-last` / `images/`）也收进 `cache/agent-main/`，
-            // 与 pet / side 同一口径；宿主自身的日志仍留在 `cache/logs/`。
-            set_env(
-                env,
-                "LUNAC_LOG_DIR",
-                crate::paths::agent_slot_logs_dir(root, "main").display().to_string(),
-            );
+            // R2：日志进顶层 `logs/agent-main/`，临时产物进 `cache/`，
+            // worktree 进 `workspace/worktrees/` —— 三桶各归其位。
+            set_slot_scratch(env, root, "main");
         }
         SLOT_PET => {
-            // 桌宠专用进程：日志 / 落盘 / 决策全部搬进 `cache/agent-pet`，
+            // 桌宠专用进程：日志 / 落盘 / 决策按槽位隔离，
             // 关掉预审、PTC、技能记忆（这三样只为「改代码」服务，桌宠用不上，
             // 开着只会多花 token）。MCP 桥保留 —— `PetControl` / `PetGrowth` /
             // `Remember` 都走宿主那条 stdio 桥。
-            let slot_cache = crate::paths::agent_slot_cache_dir(root, "pet");
-            set_env(
-                env,
-                "LUNAC_LOG_DIR",
-                crate::paths::agent_slot_logs_dir(root, "pet").display().to_string(),
-            );
-            set_env(
-                env,
-                "LUNAC_WORKTREES_DIR",
-                slot_cache.join("worktrees").display().to_string(),
-            );
-            set_env(
-                env,
-                "LUNAC_CHECKPOINT_DIR",
-                slot_cache.join("sessions").display().to_string(),
-            );
+            set_slot_scratch(env, root, "pet");
             set_env(env, "LUNAC_SECOND_REVIEW", "off");
             set_env(env, "LUNAC_PTC", "off");
             set_env(env, "LUNAC_SKILL_MEMORY", "off");
@@ -1221,44 +1467,14 @@ fn apply_slot_env(env: &mut Vec<(&'static str, String)>, root: &Path, slot: &str
         // `_`，新开的会话会变成一个写不了文件、连不上 MCP 的空壳 —— 而它本该和主会话
         // 完全等价，只是不与主会话共享任何状态。
         name if name.starts_with("chat") => {
-            let mcp = root.join("config").join("mcp.json");
+            let mcp = crate::paths::config_write_path(root, "ai", "mcp.json");
             set_env(env, "LUNAC_MCP_FILE", mcp.display().to_string());
-            let slot_cache = crate::paths::agent_slot_cache_dir(root, slot);
-            set_env(
-                env,
-                "LUNAC_LOG_DIR",
-                crate::paths::agent_slot_logs_dir(root, slot).display().to_string(),
-            );
-            set_env(
-                env,
-                "LUNAC_WORKTREES_DIR",
-                slot_cache.join("worktrees").display().to_string(),
-            );
-            set_env(
-                env,
-                "LUNAC_CHECKPOINT_DIR",
-                slot_cache.join("sessions").display().to_string(),
-            );
+            set_slot_scratch(env, root, slot);
         }
         _ => {
-            // 侧对话：严格只读。日志 / 落盘 / 账本 / worktree 全搬进 `cache/agent-side`，
+            // 侧对话：严格只读。日志 / 落盘 / 账本 / worktree 全按槽位隔离，
             // 记忆与本地判定一律关掉 —— 它只做「回答这个问题」，不留下任何痕迹。
-            let slot_cache = crate::paths::agent_slot_cache_dir(root, "side");
-            set_env(
-                env,
-                "LUNAC_LOG_DIR",
-                crate::paths::agent_slot_logs_dir(root, "side").display().to_string(),
-            );
-            set_env(
-                env,
-                "LUNAC_WORKTREES_DIR",
-                slot_cache.join("worktrees").display().to_string(),
-            );
-            set_env(
-                env,
-                "LUNAC_CHECKPOINT_DIR",
-                slot_cache.join("sessions").display().to_string(),
-            );
+            set_slot_scratch(env, root, "side");
             set_env(env, "LUNAC_MEMORY", "off");
             set_env(env, "LUNAC_PTC", "off");
             set_env(env, "LUNAC_SECOND_REVIEW", "off");
@@ -1267,7 +1483,7 @@ fn apply_slot_env(env: &mut Vec<(&'static str, String)>, root: &Path, slot: &str
             drop_env(env, "LUNAC_MCP_FILE");
         }
     }
-    // CMD-131B：Gen-7 遥测默认开。写进共享的 `cache/logs/harness-trace.jsonl`，
+    // CMD-131B：Gen-7 遥测默认开。写进共享的 `logs/harness-trace.jsonl`，
     // 这样 `verify-v2` / 后续 4 天复盘都能读到真实的 `cache_hit_ratio` /
     // `repeat_read_hits` / `todo_scrub_*` / `water_hold_*`。宿主显式给过
     // `LUNAC_SESSION_TRACE` 时不覆盖（外部实验仍可指到自己的文件）。
@@ -1282,7 +1498,47 @@ fn apply_slot_env(env: &mut Vec<(&'static str, String)>, root: &Path, slot: &str
     }
 }
 
-/// Gen-7 遥测文件的唯一落点：`<root>/cache/logs/harness-trace.jsonl`。
+/// 逐槽显式注入 R2 的产物落点：日志 / worktree / 检查点 / 工具输出 / 出图。
+///
+/// 不再让 core-agent 从 `LUNAC_LOG_DIR` 的父目录反推 —— 日志现在在顶层
+/// `logs/agent-<slot>/`，反推会把工具输出错误地落到 `logs/` 里。
+fn set_slot_scratch(env: &mut Vec<(&'static str, String)>, root: &Path, slot: &str) {
+    set_env(
+        env,
+        "LUNAC_LOG_DIR",
+        crate::paths::agent_slot_logs_dir(root, slot).display().to_string(),
+    );
+    set_env(
+        env,
+        "LUNAC_WORKTREES_DIR",
+        crate::paths::agent_slot_worktrees_dir(root, slot)
+            .display()
+            .to_string(),
+    );
+    set_env(
+        env,
+        "LUNAC_CHECKPOINT_DIR",
+        crate::paths::agent_slot_checkpoints_dir(root, slot)
+            .display()
+            .to_string(),
+    );
+    set_env(
+        env,
+        "LUNAC_TOOL_OUTPUTS_DIR",
+        crate::paths::agent_slot_tool_outputs_dir(root, slot)
+            .display()
+            .to_string(),
+    );
+    set_env(
+        env,
+        "LUNAC_IMAGE_DIR",
+        crate::paths::agent_slot_images_dir(root, slot)
+            .display()
+            .to_string(),
+    );
+}
+
+/// Gen-7 遥测文件的唯一落点：`<root>/logs/harness-trace.jsonl`。
 fn session_trace_path(root: &Path) -> PathBuf {
     crate::paths::logs_dir(root).join("harness-trace.jsonl")
 }
@@ -1299,6 +1555,11 @@ pub fn start(root: &Path) -> Result<(), String> {
 
 /// 启动某个槽位的常驻 agent（幂等）。
 pub fn start_slot(root: &Path, raw_slot: &str) -> Result<(), String> {
+    start_slot_with_extra(root, raw_slot, &[])
+}
+
+/// Start a slot with extra CLI args (M7: `--resume-run <run_id>`).
+pub fn start_slot_with_extra(root: &Path, raw_slot: &str, extra: &[String]) -> Result<(), String> {
     let slot = slot(raw_slot);
     // 整段串行化（P1-17）：判活、spawn、落状态之间不能让第二个调用挤进来。
     let _start_guard = slot
@@ -1310,9 +1571,15 @@ pub fn start_slot(root: &Path, raw_slot: &str) -> Result<(), String> {
         return Ok(());
     }
     let spec = launch_spec_for_slot(root, slot.name.as_str())?;
-    let args = spec.args.clone();
+    let mut args = spec.args.clone();
+    args.extend(extra.iter().cloned());
 
     let mut cmd = Command::new(&spec.exe);
+    // R1（2026-12-09）：`lunac-daemon.exe` 自身兼作 agent 入口 —— 加 `--agent` 进入
+    // agent 模式。仍然是**独立子进程**（stdin/stdout 管道 + Job Object 不变）。
+    if spec.self_agent {
+        cmd.arg("--agent");
+    }
     cmd.args(&args)
         .current_dir(&spec.workdir)
         .stdin(Stdio::piped())
@@ -1455,6 +1722,17 @@ pub fn poll_slot(raw_slot: &str) -> Option<String> {
 }
 
 /// 停掉 `main` 槽的 agent（退出应用 / 重启对话时调用）。
+/// M7: stop the slot (if live) and start it with `--resume-run <run_id>`.
+pub fn start_slot_resume(root: &Path, raw_slot: &str, run_id: &str) -> Result<(), String> {
+    stop_slot(raw_slot);
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    start_slot_with_extra(
+        root,
+        raw_slot,
+        &["--resume-run".to_string(), run_id.to_string()],
+    )
+}
+
 pub fn stop() {
     stop_slot(SLOT_MAIN);
 }
@@ -1607,6 +1885,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir
+    }
+
+    /// 项目模式隐藏 `sandbox-workspace`，退出时只撤回本项目模式加的那一条：
+    /// 用户自己隐藏的技能（这里是 `debug`）必须原样保留。
+    #[test]
+    fn project_mode_hides_sandbox_skill_and_restores_only_its_own_entry() {
+        let root = temp_dir("project-skills");
+        let hidden = crate::paths::ai_extensions_dir(&root).join(".hidden-skills.json");
+        std::fs::create_dir_all(hidden.parent().unwrap()).unwrap();
+        std::fs::write(&hidden, "[\"debug\"]\n").unwrap();
+
+        sync_project_skill_visibility(&root, true).expect("hide in project mode");
+        let keys = read_json_string_list(&hidden);
+        assert!(keys.iter().any(|k| k == "debug"), "user-hidden skill must stay");
+        assert!(
+            keys.iter().any(|k| k == "sandbox-workspace"),
+            "sandbox-workspace must be hidden in project mode: {keys:?}"
+        );
+
+        sync_project_skill_visibility(&root, false).expect("restore outside project mode");
+        let keys = read_json_string_list(&hidden);
+        assert_eq!(keys, vec!["debug".to_string()], "only our own entry is restored");
+        assert!(
+            !crate::paths::ai_extensions_dir(&root)
+                .join(".hidden-skills.project.json")
+                .exists(),
+            "marker is removed after restore"
+        );
+
+        // If the user had already hidden it themselves, we must not claim it.
+        std::fs::write(&hidden, "[\"sandbox-workspace\"]\n").unwrap();
+        sync_project_skill_visibility(&root, true).expect("idempotent project hide");
+        sync_project_skill_visibility(&root, false).expect("no-op restore");
+        let keys = read_json_string_list(&hidden);
+        assert_eq!(
+            keys,
+            vec!["sandbox-workspace".to_string()],
+            "a user-hidden skill must not be un-hidden by leaving project mode"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1776,14 +2095,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A5：审批方式决定是否挂审批通道；侧对话始终只读。
+    /// A5 / R4（2026-12-12）：所有运行方式都保留审批通道；auto 只影响前端的
+    /// “普通 Ask 自动批准”，不再把 `--dangerously-skip-permissions` 传给 agent。
     #[test]
-    fn run_mode_controls_the_approval_channel() {
+    fn run_mode_always_keeps_the_approval_channel() {
         let mcp: Vec<String> = Vec::new();
-        let auto = args_for_policy_mode(SLOT_MAIN, &[], "W", &mcp, "auto");
-        assert!(auto.contains(&"--dangerously-skip-permissions".to_string()));
-        assert!(!auto.contains(&"--permission-prompt-tool".to_string()));
-        for mode in ["manual", "allowlist"] {
+        for mode in ["auto", "manual", "allowlist"] {
             let args = args_for_policy_mode(SLOT_MAIN, &[], "W", &mcp, mode);
             assert!(
                 args.contains(&"--permission-prompt-tool".to_string()),
@@ -1855,13 +2172,13 @@ mod tests {
         std::env::remove_var("LUNAC_AI_CONFIG");
         saved.expect("save must succeed");
         assert!(
-            dir.join("config").join("ai.json").is_file(),
+            dir.join("config").join("ai").join("ai.json").is_file(),
             "必须写进显式传入的 root"
         );
         assert!(!live.exists(), "不得写到 LUNAC_AI_CONFIG 指的那份线上配置");
         let (config, path) = load_config(&dir).expect("saved config must load");
         assert_eq!(config.key, "sk-test");
-        assert_eq!(path, dir.join("config").join("ai.json"));
+        assert_eq!(path, dir.join("config").join("ai").join("ai.json"));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);
     }
@@ -2103,6 +2420,7 @@ mod tests {
             env_of(&main_env, "LUNAC_MCP_FILE"),
             Some(
                 dir.join("config")
+                    .join("ai")
                     .join("mcp.json")
                     .display()
                     .to_string()
@@ -2118,18 +2436,28 @@ mod tests {
             1,
             "MCP 文件变量只能有一条"
         );
-        // CMD-047B：main 槽的 agent 产物也收进 `cache/agent-main/`。
+        // R2：main 槽日志进顶层 `logs/agent-main/`。
         assert_eq!(
             env_of(&main_env, "LUNAC_LOG_DIR"),
             Some(
-                dir.join("cache")
+                dir.join("logs")
                     .join("agent-main")
-                    .join("logs")
                     .display()
                     .to_string()
                     .as_str()
             ),
-            "main 槽的日志 / 落盘输出要搬进 cache/agent-main"
+            "main 槽日志进 logs/agent-main"
+        );
+        assert_eq!(
+            env_of(&main_env, "LUNAC_TOOL_OUTPUTS_DIR"),
+            Some(
+                dir.join("cache")
+                    .join("tool-outputs")
+                    .join("agent-main")
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
         );
         let main_args = args_for_policy(SLOT_MAIN, &[], "W", &mcp_args);
         assert!(main_args.contains(&"--mcp-server".to_string()));
@@ -2155,14 +2483,13 @@ mod tests {
         assert_eq!(
             env_of(&pet_env, "LUNAC_LOG_DIR"),
             Some(
-                dir.join("cache")
+                dir.join("logs")
                     .join("agent-pet")
-                    .join("logs")
                     .display()
                     .to_string()
                     .as_str()
             ),
-            "桌宠的日志 / 落盘输出必须搬进 cache/agent-pet"
+            "桌宠日志必须进 logs/agent-pet"
         );
         assert_eq!(env_of(&pet_env, "LUNAC_SECOND_REVIEW"), Some("off"));
         assert_eq!(env_of(&pet_env, "LUNAC_PTC"), Some("off"));
@@ -2180,9 +2507,8 @@ mod tests {
         assert_eq!(
             env_of(&side_env, "LUNAC_LOG_DIR"),
             Some(
-                dir.join("cache")
+                dir.join("logs")
                     .join("agent-side")
-                    .join("logs")
                     .display()
                     .to_string()
                     .as_str()
@@ -2337,16 +2663,13 @@ mod tests {
     }
 
     #[test]
-    fn session_trace_path_is_under_cache_logs() {
+    fn session_trace_path_is_under_top_level_logs() {
         let root = Path::new("D:/Lunac");
         let path = session_trace_path(root);
         assert_eq!(path.file_name().and_then(|name| name.to_str()), Some("harness-trace.jsonl"));
         let logs = path.parent().expect("logs dir");
         assert_eq!(logs.file_name().and_then(|name| name.to_str()), Some("logs"));
-        assert_eq!(
-            logs.parent().and_then(|dir| dir.file_name()).and_then(|name| name.to_str()),
-            Some("cache")
-        );
+        assert_eq!(logs.parent(), Some(root));
     }
 
     #[test]
@@ -2360,5 +2683,92 @@ mod tests {
                 .map(|(_, value)| value.as_str()),
             Some("custom.jsonl")
         );
+    }
+
+    /// Wave 2 P-CLEAN-1：宿主三档硬选路必须确定、可解释（模型永远不能自选）。
+    #[test]
+    fn tool_profile_routing_is_deterministic() {
+        // Frontier / strong reasoning ⇒ CleanCore.
+        for model in [
+            "claude-3-7-sonnet",
+            "anthropic/claude-opus-4",
+            "gpt-5",
+            "openai/o3-mini",
+            "o4",
+            "deepseek-v4.1",
+            "deepseek-r1",
+            "gemini-2.5-pro",
+            "gemini-3-flash",
+            "gemini-4",
+        ] {
+            assert_eq!(
+                select_tool_profile(model, "fix the failing test", SLOT_MAIN),
+                "clean_core",
+                "{model} 应走 CleanCore"
+            );
+        }
+        // Desktop GUI / plugin intent wins over model strength.
+        for prompt in [
+            "帮我截图看看",
+            "屏幕上写了什么",
+            "OCR 这张图",
+            "桌宠动一下",
+            "调音设置",
+            "打开应用",
+            "点击这个按钮",
+            "打开浏览器",
+            "use ComputerUse",
+        ] {
+            assert_eq!(
+                select_tool_profile("gpt-5", prompt, SLOT_MAIN),
+                "desktop_full",
+                "{prompt} 应走 DesktopFull"
+            );
+        }
+        assert_eq!(
+            select_tool_profile("claude-opus-4", "", SLOT_PET),
+            "desktop_full",
+            "桌宠槽位固定 DesktopFull"
+        );
+        // Mid/low-end / local small models ⇒ GuidedCore.
+        for model in [
+            "deepseek-flash",
+            "gpt-4o-mini",
+            "qwen2.5-coder-7b",
+            "llama-3.2-3b",
+            "lunac-pro1",
+        ] {
+            assert_eq!(
+                select_tool_profile(model, "fix the bug", "chat2"),
+                "guided_core",
+                "{model} 应走 GuidedCore"
+            );
+        }
+    }
+
+    /// 宿主显式覆盖 `LUNAC_TOOL_PROFILE` 时，路由器不得改写它。
+    #[test]
+    fn explicit_tool_profile_env_wins_over_the_router() {
+        let mut explicit = Vec::new();
+        apply_tool_profile_env(
+            &mut explicit,
+            "deepseek-flash",
+            "",
+            SLOT_MAIN,
+            Some("desktop_full"),
+        );
+        assert_eq!(env_of(&explicit, TOOL_PROFILE_ENV), Some("desktop_full"));
+
+        let mut blank = Vec::new();
+        apply_tool_profile_env(&mut blank, "deepseek-flash", "", SLOT_MAIN, Some("  "));
+        assert_eq!(
+            env_of(&blank, TOOL_PROFILE_ENV),
+            Some("guided_core"),
+            "空白覆盖值不算显式配置"
+        );
+
+        let mut routed = Vec::new();
+        apply_tool_profile_env(&mut routed, "claude-opus-4", "", SLOT_MAIN, None);
+        assert_eq!(env_of(&routed, TOOL_PROFILE_ENV), Some("clean_core"));
     }
 }

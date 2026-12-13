@@ -21,8 +21,19 @@ import {
   agentEventPatch,
   appendStreamedText,
   approvalRequestFromControl,
+  eventHasToolUse,
   formatActionSummary,
+  formatElapsed,
+  formatTokenCount,
+  dispatchCardTarget,
+  inferCardTarget,
+  isPathInsideWorkspace,
   mergeChatActions,
+  mergeTurnAttachments,
+  readLocalImagePreview,
+  workspaceAncestorDirectories,
+  splitCommandPaths,
+  splitLegacyAttachmentPrefix,
   summarizeThinking,
   todoProgress,
   todosFromToolInput,
@@ -32,10 +43,12 @@ import {
   type ChatAction,
   type ChatTurn,
 } from "../src/renderer/windows/chat/ChatStream";
+import type { TimelineStep } from "../src/renderer/stores/chatStore";
 
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  delete (window as { lunac?: unknown }).lunac;
 });
 
 const completedTurn: ChatTurn = {
@@ -96,13 +109,16 @@ describe("ChatStream", () => {
     expect(CHAT_READING_WIDTH).toBe(1400);
     expect(inner.style.maxWidth).toBe("1400px");
     expect(stream.getAttribute("data-session-id")).toBe("s1");
-    expect(screen.getByText(/123 tokens · 42.5 tok\/s · 1m 01s/)).toBeTruthy();
+    const toolbar = screen.getByRole("toolbar", { name: "回答操作" });
+    expect(within(toolbar).getByTestId("turn-stat-tokens").textContent).toBe("123 tok");
+    expect(within(toolbar).getByTestId("turn-stat-speed").textContent).toBe("42.5 tok/s");
+    expect(within(toolbar).getByTestId("turn-stat-duration").textContent).toBe("1m 01s");
     expect(screen.getByText("please edit")).toBeTruthy();
     expect(screen.getByText("done").tagName).toBe("STRONG");
     expect(screen.getByText("执行过程 · 2 项")).toBeTruthy();
 
-    fireEvent.click(screen.getByText("复制"));
-    fireEvent.click(screen.getByText("分支"));
+    fireEvent.click(within(toolbar).getByRole("button", { name: "复制" }));
+    fireEvent.click(within(toolbar).getByRole("button", { name: "分支" }));
     expect(onCopy).toHaveBeenCalledWith(completedTurn);
     expect(onFork).toHaveBeenCalledWith(completedTurn);
 
@@ -253,6 +269,98 @@ describe("turn attachments", () => {
     expect(screen.queryByText(/\[附件\]/)).toBeNull();
     const thumb = screen.getByRole("button", { name: "预览图片 IMG_0044.JPG" });
     expect(thumb).toBeTruthy();
+  });
+
+  it("strips the single-line [附件] - file question shape too", () => {
+    const split = splitLegacyAttachmentPrefix(
+      "[附件] - IMG_0044.JPG D:\\Pictures\\IMG_0044.JPG 这张图里的样式对吗",
+    );
+    // Single-line shape: every attachment-looking token is consumed (the name
+    // and its path land as separate entries) and the prose starts after them.
+    expect(split.text).toBe("这张图里的样式对吗");
+    expect(split.attachments.map((item) => item.path)).toEqual([
+      "IMG_0044.JPG",
+      "D:\\Pictures\\IMG_0044.JPG",
+    ]);
+    expect(split.attachments.every((item) => item.isImage)).toBe(true);
+
+    // Nothing that is not an attachment token is swallowed.
+    const prose = splitLegacyAttachmentPrefix("[附件] - notes.md 帮我看看这里的排版");
+    expect(prose.text).toBe("帮我看看这里的排版");
+    expect(prose.attachments[0]).toMatchObject({ name: "notes.md", isImage: false });
+
+    const legacy: ChatTurn = {
+      id: "t-legacy1",
+      revision: 0,
+      user: "[附件] - IMG_0044.JPG D:\\Pictures\\IMG_0044.JPG 这张图里的样式对吗",
+      answer: "对的",
+      completed: true,
+    };
+    render(<ChatStream sessionId="s1" turns={[legacy]} />);
+    const bubble = screen.getByText("这张图里的样式对吗");
+    const strip = screen.getByTestId("turn-attachments");
+    expect(screen.queryByText(/\[附件\]/)).toBeNull();
+    // Attachments render ABOVE the question bubble, never inside it.
+    expect(
+      strip.compareDocumentPosition(bubble) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(bubble.textContent).not.toContain("IMG_0044");
+  });
+
+  it("renders 42x42 thumbnails and a compact file bubble", () => {
+    render(
+      <ChatStream sessionId="s1" turns={[withAttachments]} onOpenAttachmentFile={vi.fn()} />,
+    );
+    const thumb = screen.getByTestId("turn-attachment-thumb");
+    const image = thumb.querySelector("img") as HTMLImageElement;
+    expect(image.getAttribute("width")).toBe("42");
+    expect(image.getAttribute("height")).toBe("42");
+    const file = screen.getByTestId("turn-attachment-file");
+    // Top icon + concise filename underneath.
+    expect(file.querySelector("svg")).not.toBeNull();
+    expect(file.lastElementChild?.className).toBe("lunac-turn__att-file-name");
+  });
+
+  it("lazily resolves a local image through the readFilePreview bridge", async () => {
+    const readFilePreview = vi.fn(async () => "data:image/png;base64,BRIDGE");
+    (window as unknown as { lunac?: unknown }).lunac = { readFilePreview };
+    expect(await readLocalImagePreview("D:\\Pictures\\local.png")).toBe(
+      "data:image/png;base64,BRIDGE",
+    );
+    // Data URLs never round-trip through the bridge.
+    expect(await readLocalImagePreview("data:image/png;base64,AA")).toBeNull();
+
+    const turn: ChatTurn = {
+      id: "t-local",
+      revision: 0,
+      user: "看看本地图",
+      answer: "收到",
+      completed: true,
+      attachments: [
+        { id: "l1", path: "D:\\Pictures\\local.png", name: "local.png", isImage: true },
+      ],
+    };
+    render(<ChatStream sessionId="s1" turns={[turn]} />);
+    await vi.waitFor(() => {
+      const image = screen.getByTestId("turn-attachment-thumb").querySelector("img");
+      expect(image?.getAttribute("src")).toBe("data:image/png;base64,BRIDGE");
+    });
+    expect(readFilePreview).toHaveBeenCalledWith("D:\\Pictures\\local.png");
+  });
+
+  it("falls back gracefully when the bridge is missing and dedupes merged entries", async () => {
+    expect(await readLocalImagePreview("D:\\Pictures\\missing.png")).toBeNull();
+    const merged = mergeTurnAttachments(
+      [{ id: "a1", path: "D:\\a.txt", name: "a.txt" }],
+      [
+        { id: "a1", path: "D:\\a.txt", name: "a.txt" },
+        { id: "a2", path: "D:\\b.txt", name: "b.txt" },
+      ],
+    );
+    // Turn attachments win outright; the legacy entries are only a gap filler.
+    expect(merged.map((item) => item.id)).toEqual(["a1"]);
+    expect(mergeTurnAttachments(undefined, [{ id: "a2", path: "D:\\b.txt", name: "b.txt" }]))
+      .toHaveLength(1);
   });
 });
 
@@ -630,5 +738,409 @@ describe("core-agent stream-json parsing", () => {
     expect(card.closest(".lunac-chat-turn")).not.toBeNull();
     expect(document.querySelector(".lunac-todo-bar")).toBeNull();
     expect(card.getAttribute("data-streaming")).toBe("true");
+  });
+});
+
+describe("Antigravity work summary", () => {
+  it("folds tool actions under a single 已工作 header", () => {
+    const turn: ChatTurn = {
+      id: "w1",
+      revision: 1,
+      answer: "好了",
+      completed: true,
+      durationMs: 8200,
+      actions: [
+        { id: "w-cmd", kind: "run", target: "npm test", command: "npm test", status: "done" },
+      ],
+    };
+    render(<ChatStream sessionId="s1" turns={[turn]} />);
+    const summary = screen.getByTestId("turn-work-summary");
+    expect(summary.getAttribute("data-open")).toBe("false");
+    expect(within(summary).getByText("已工作 8.2s")).toBeTruthy();
+    // Collapsed by default: the action rows are not in the DOM yet.
+    expect(screen.queryByTestId("action-stream")).toBeNull();
+
+    fireEvent.click(within(summary).getByRole("button", { name: /已工作 8\.2s/ }));
+    expect(summary.getAttribute("data-open")).toBe("true");
+    expect(screen.getByText("已运行 npm test")).toBeTruthy();
+  });
+
+  it("says 正在工作… while the turn still streams", () => {
+    const turn: ChatTurn = {
+      id: "w2",
+      revision: 1,
+      answer: "",
+      actions: [{ id: "w-run", kind: "run", target: "dir", status: "running" }],
+    };
+    render(<ChatStream sessionId="s1" turns={[turn]} />);
+    const summary = screen.getByTestId("turn-work-summary");
+    expect(summary.getAttribute("data-running")).toBe("true");
+    expect(within(summary).getByText("正在工作…")).toBeTruthy();
+  });
+
+  it("colors command path tokens and keeps the rest of the line intact", () => {
+    expect(splitCommandPaths("type D:\\code\\a.ts")).toEqual([
+      { text: "type ", isPath: false },
+      { text: "D:\\code\\a.ts", isPath: true },
+    ]);
+    const turn: ChatTurn = {
+      id: "w3",
+      revision: 1,
+      answer: "ok",
+      completed: true,
+      actions: [
+        {
+          id: "w-cat",
+          kind: "run",
+          target: "type C:\\work\\a.ts",
+          command: "type C:\\work\\a.ts",
+          status: "done",
+        },
+      ],
+    };
+    render(<ChatStream sessionId="s1" turns={[turn]} />);
+    fireEvent.click(screen.getByRole("button", { name: /已工作/ }));
+    fireEvent.click(screen.getByRole("button", { name: /已运行 type C:\\work\\a\.ts/ }));
+    const command = screen.getByTestId("action-command-w-cat");
+    expect(command.className).toContain("lunac-chat-action__cmd");
+    expect(command.querySelector(".lunac-path")?.textContent).toBe("C:\\work\\a.ts");
+  });
+});
+
+describe("answer toolbar", () => {
+  it("renders icon-only copy / fork buttons before the number-only stats", () => {
+    const onCopy = vi.fn();
+    const onFork = vi.fn();
+    const turn: ChatTurn = {
+      id: "tb1",
+      revision: 1,
+      answer: "完成",
+      completed: true,
+      totalTokens: 12_400,
+      tokensPerSec: 42.5,
+      durationMs: 8200,
+    };
+    render(
+      <ChatStream sessionId="s1" turns={[turn]} onCopy={onCopy} onFork={onFork} />,
+    );
+    const toolbar = screen.getByRole("toolbar", { name: "回答操作" });
+    const copy = within(toolbar).getByRole("button", { name: "复制" });
+    const fork = within(toolbar).getByRole("button", { name: "分支" });
+    expect(copy.getAttribute("title")).toBe("复制");
+    expect(fork.getAttribute("title")).toBe("分支");
+    // Icon-only: an inline SVG and no text glyphs.
+    expect(copy.querySelector("svg")).not.toBeNull();
+    expect(fork.querySelector("svg")).not.toBeNull();
+    expect(copy.textContent).toBe("");
+    expect(fork.textContent).toBe("");
+
+    const children = Array.from(toolbar.children);
+    expect(children[0]).toBe(copy);
+    expect(children[1]).toBe(fork);
+    expect(children[2].getAttribute("data-testid")).toBe("turn-stat-tokens");
+    expect(children[3].getAttribute("data-testid")).toBe("turn-stat-speed");
+    expect(children[4].getAttribute("data-testid")).toBe("turn-stat-duration");
+    expect(children[2].textContent).toBe("12.4k tok");
+    expect(children[3].textContent).toBe("42.5 tok/s");
+    expect(children[4].textContent).toBe("8.2s");
+
+    fireEvent.click(copy);
+    fireEvent.click(fork);
+    expect(onCopy).toHaveBeenCalledWith(turn);
+    expect(onFork).toHaveBeenCalledWith(turn);
+  });
+
+  it("omits stat pills gracefully when a turn has no numbers", () => {
+    render(
+      <ChatStream
+        sessionId="s1"
+        turns={[{ id: "tb2", revision: 1, answer: "纯文本", completed: true }]}
+      />,
+    );
+    const toolbar = screen.getByRole("toolbar", { name: "回答操作" });
+    expect(within(toolbar).queryByTestId("turn-stat-tokens")).toBeNull();
+    expect(within(toolbar).queryByTestId("turn-stat-speed")).toBeNull();
+    expect(within(toolbar).queryByTestId("turn-stat-duration")).toBeNull();
+    expect(within(toolbar).getAllByRole("button")).toHaveLength(2);
+  });
+
+  it("formats token counts and durations for both scales", () => {
+    expect(formatTokenCount(850)).toBe("850 tok");
+    expect(formatTokenCount(12_400)).toBe("12.4k tok");
+    expect(formatTokenCount(undefined)).toBe("");
+    expect(formatElapsed(8200)).toBe("8.2s");
+    expect(formatElapsed(72_000)).toBe("1m 12s");
+    expect(formatElapsed(184_000)).toBe("3m 04s");    expect(formatElapsed(undefined)).toBe("");
+  });
+});
+
+describe("changed files dropdown", () => {
+  const files = [
+    { path: "C:\\work\\a.ts", status: "M" as const, additions: 12, deletions: 3 },
+    { path: "D:\\code\\b.css", status: "A" as const, additions: 4, deletions: 0 },
+  ];
+
+  it("shows 已更改 N 个文件 and expands to icon + filename + counts", () => {
+    const onOpenFile = vi.fn();
+    render(
+      <ChatStream
+        sessionId="s1"
+        turns={[{ id: "cf1", revision: 1, answer: "改好了", completed: true, files }]}
+        onOpenFile={onOpenFile}
+      />,
+    );
+    const filesBlock = screen.getByTestId("turn-changed-files");
+    expect(filesBlock.getAttribute("data-open")).toBe("false");
+    expect(within(filesBlock).getByText("已更改 2 个文件")).toBeTruthy();
+    expect(screen.queryByTestId("turn-changed-files-list")).toBeNull();
+
+    fireEvent.click(within(filesBlock).getByRole("button", { name: "已更改 2 个文件" }));
+    expect(filesBlock.getAttribute("data-open")).toBe("true");
+    const list = screen.getByTestId("turn-changed-files-list");
+    const rows = within(list).getAllByRole("listitem");
+    expect(rows).toHaveLength(2);
+
+    const first = rows[0].querySelector<HTMLButtonElement>(".lunac-chat-files__row")!;
+    expect(first.querySelector("svg")).not.toBeNull();
+    expect(first.querySelector(".lunac-chat-files__name")?.textContent).toBe("a.ts");
+    expect(first.querySelector(".lunac-chat-files__add")?.textContent).toBe("+12");
+    expect(first.querySelector(".lunac-chat-files__del")?.textContent).toBe("-3");
+
+    fireEvent.click(first);
+    expect(onOpenFile).toHaveBeenCalledWith("C:\\work\\a.ts");
+  });
+
+  it("renders no changed-files row for a turn without files", () => {
+    render(
+      <ChatStream
+        sessionId="s1"
+        turns={[{ id: "cf2", revision: 1, answer: "无改动", completed: true }]}
+      />,
+    );
+    expect(screen.queryByTestId("turn-changed-files")).toBeNull();
+  });
+});
+
+describe("Wave 5.2 interleaved timeline", () => {
+  const runAction = (id: string, command: string): ChatAction => ({
+    id,
+    kind: "run",
+    tool: "Cmd",
+    target: command,
+    command,
+    status: "done",
+  });
+
+  it("renders every atomic step strictly in seq order", () => {
+    const steps: TimelineStep[] = [
+      {
+        kind: "action",
+        seq: 6,
+        action: runAction("a2", "npm run build"),
+      },
+      {
+        kind: "thinking",
+        seq: 1,
+        text: "先看目录结构",
+        durationMs: 1_200,
+        collapsedDefault: true,
+      },
+      { kind: "step_note", seq: 2, text: "我先确认一下当前实现。" },
+      {
+        kind: "action",
+        seq: 3,
+        action: {
+          id: "a1",
+          kind: "run",
+          tool: "Cmd",
+          target: "npm run typecheck",
+          command: "npm run typecheck",
+          status: "done",
+        },
+      },
+      {
+        kind: "file_change",
+        seq: 4,
+        file: { path: "D:\\work\\src\\ChatStream.tsx", status: "M", additions: 12, deletions: 3 },
+      },
+      {
+        kind: "thinking",
+        seq: 5,
+        text: "类型已经通过",
+        durationMs: 800,
+        collapsedDefault: true,
+      },
+    ];
+    const turn: ChatTurn = {
+      id: "timeline-1",
+      revision: 0,
+      answer: "已按时间线完成重构。",
+      timelineSteps: steps,
+      completed: true,
+    };
+    render(<ChatStream sessionId="s1" turns={[turn]} />);
+
+    const rows = Array.from(
+      document.querySelectorAll<HTMLElement>(".lunac-chat-timeline__step"),
+    );
+    expect(rows.map((row) => row.dataset.seq)).toEqual(["1", "2", "3", "4", "5", "6"]);
+    expect(rows.map((row) => row.dataset.kind)).toEqual([
+      "thinking",
+      "step_note",
+      "action",
+      "file_change",
+      "thinking",
+      "action",
+    ]);
+    expect(screen.getByText("思考了 1.2s")).toBeTruthy();
+    expect(screen.getByText("思考了 0.8s")).toBeTruthy();
+    expect(screen.getByText("我先确认一下当前实现。")).toBeTruthy();
+    expect(document.querySelector("[data-testid='timeline-file-change']")).toBeTruthy();
+  });
+
+  it("keeps mid-turn step_note commentary out of the final_answer bubble", () => {
+    const turn: ChatTurn = {
+      id: "timeline-2",
+      revision: 0,
+      answer: "最终答复只保留结论。",
+      timelineSteps: [
+        { kind: "step_note", seq: 1, text: "过程旁白：先读取配置文件。" },
+        { kind: "action", seq: 2, action: runAction("a1", "Get-Content config.json") },
+        { kind: "step_note", seq: 3, text: "过程旁白：再修改入口。" },
+        { kind: "file_change", seq: 4, file: { path: "D:\\work\\main.ts", status: "M", additions: 4, deletions: 1 } },
+      ],
+      completed: true,
+    };
+    render(<ChatStream sessionId="s1" turns={[turn]} />);
+
+    const answerBody = document.querySelector<HTMLElement>(".lunac-chat-turn__answer")!;
+    expect(answerBody.textContent).toContain("最终答复只保留结论。");
+    expect(answerBody.textContent).not.toContain("过程旁白");
+    const notes = Array.from(document.querySelectorAll(".lunac-chat-step-note"));
+    expect(notes).toHaveLength(2);
+    for (const note of notes) {
+      expect(answerBody.contains(note)).toBe(false);
+      expect(note.closest(".lunac-chat-timeline")).toBeTruthy();
+    }
+  });
+
+  it("falls back to the legacy thinking and work summary without timelineSteps", () => {
+    const turn: ChatTurn = {
+      id: "timeline-legacy",
+      revision: 0,
+      answer: "旧回合答复",
+      thinking: "旧的思考内容",
+      actions: [runAction("legacy-1", "npm test")],
+      completed: true,
+    };
+    render(<ChatStream sessionId="s1" turns={[turn]} />);
+
+    expect(screen.queryByTestId("chat-timeline")).toBeNull();
+    expect(screen.getByTestId("turn-thinking")).toBeTruthy();
+    expect(screen.getByTestId("turn-work-summary")).toBeTruthy();
+    expect(screen.getByText("旧的思考内容", { exact: false })).toBeTruthy();
+  });
+
+  it("detects hidden tool calls so their text is demoted too", () => {
+    expect(
+      eventHasToolUse({
+        type: "assistant",
+        message: {
+          content: [
+            { type: "text", text: "先更新任务列表" },
+            { type: "tool_use", id: "todo-1", name: "TodoWrite", input: { todos: [] } },
+          ],
+        },
+      }),
+    ).toBe(true);
+    expect(
+      eventHasToolUse({
+        type: "assistant",
+        message: { content: [{ type: "text", text: "最终答复" }] },
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("Wave 5.3 P-UI-NAV-1 typed card navigation", () => {
+  it("normalizes containment, rejects traversal and lists ancestor directories", () => {
+    const root = "D:\\Work\\Lunac";
+    expect(isPathInsideWorkspace("d:/work/lunac/src/App.tsx", root)).toBe(true);
+    expect(isPathInsideWorkspace("D:/work/lunac2/App.tsx", root)).toBe(false);
+    expect(isPathInsideWorkspace("D:/work/lunac/../secret.txt", root)).toBe(false);
+    expect(isPathInsideWorkspace("D:/Other/App.tsx", root)).toBe(false);
+
+    expect(workspaceAncestorDirectories("D:/work/lunac/src/renderer", root)).toEqual([
+      "D:/Work/Lunac",
+      "D:/Work/Lunac/src",
+    ]);
+    expect(inferCardTarget("D:/work/lunac/src/", 12)).toEqual({
+      type: "directory",
+      target: "D:/work/lunac/src/",
+      line: 12,
+    });
+    expect(inferCardTarget("D:/work/lunac/src/App.tsx", 7)).toEqual({
+      type: "file",
+      target: "D:/work/lunac/src/App.tsx",
+      line: 7,
+    });
+  });
+
+  it("hands a directory target to the Preview host with its type intact", () => {
+    const onOpenFile = vi.fn();
+    dispatchCardTarget(
+      { type: "directory", target: "D:/work/lunac/src/renderer" },
+      { onOpenFile },
+    );
+    expect(onOpenFile).toHaveBeenCalledWith(
+      "D:/work/lunac/src/renderer",
+      { type: "directory", target: "D:/work/lunac/src/renderer" },
+    );
+  });
+
+  it("routes a file-change card through the typed onOpenCard callback", () => {
+    const onOpenCard = vi.fn();
+    const turn: ChatTurn = {
+      id: "nav-file-change",
+      revision: 0,
+      answer: "已修改文件。",
+      timelineSteps: [
+        {
+          kind: "file_change",
+          seq: 1,
+          file: { path: "D:\\work\\main.ts", status: "M", additions: 4, deletions: 1 },
+        },
+      ],
+      completed: true,
+    };
+    render(<ChatStream sessionId="s1" turns={[turn]} onOpenCard={onOpenCard} />);
+    fireEvent.click(screen.getByTestId("timeline-file-change"));
+    expect(onOpenCard).toHaveBeenCalledWith({ type: "file", target: "D:\\work\\main.ts" });
+  });
+
+  it("sends an out-of-workspace file card through the host for the modal decision", () => {
+    const onOpenCard = vi.fn();
+    const turn: ChatTurn = {
+      id: "nav-outside",
+      revision: 0,
+      answer: "外部文件。",
+      files: [{ path: "D:\\Pictures\\IMG_0044.JPG", status: "M", additions: 0, deletions: 0 }],
+      completed: true,
+    };
+    render(
+      <ChatStream
+        sessionId="s1"
+        workspaceRoot="D:/work/lunac"
+        turns={[turn]}
+        onOpenCard={onOpenCard}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /已更改 1 个文件/ }));
+    fireEvent.click(screen.getByRole("button", { name: /打开文件 D:\\Pictures\\IMG_0044.JPG/ }));
+    expect(onOpenCard).toHaveBeenCalledWith({
+      type: "file",
+      target: "D:\\Pictures\\IMG_0044.JPG",
+    });
+    expect(isPathInsideWorkspace("D:\\Pictures\\IMG_0044.JPG", "D:/work/lunac")).toBe(false);
   });
 });

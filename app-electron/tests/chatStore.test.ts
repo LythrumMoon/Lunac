@@ -3,8 +3,16 @@ import { describe, expect, it, vi } from "vitest";
 import {
   ChatStore,
   activityForSession,
+  appendTimelineFileChange,
+  appendTimelineStepNote,
+  appendTimelineThinking,
+  demoteFinalAnswerToStepNote,
   effectiveSessionStatus,
+  nextTimelineSeq,
   sessionActivityLabel,
+  sortTimelineSteps,
+  upsertTimelineAction,
+  type TimelineStep,
 } from "../src/renderer/stores/chatStore";
 
 function makeStore() {
@@ -156,5 +164,98 @@ describe("ChatStore snapshot", () => {
     expect(store.getSession(a.id)).toBeNull();
     expect(store.getSnapshot().activeSessionId).toBe(b.id);
     expect(store.deleteSession("missing")).toBe(false);
+  });
+});
+
+describe("timeline step reducers", () => {
+  it("assigns monotonic seq numbers and sorts strictly by seq", () => {
+    let steps: TimelineStep[] = [];
+    steps = appendTimelineThinking(steps, "先看仓库结构", 500);
+    steps = appendTimelineStepNote(steps, "我先确认入口。");
+    steps = upsertTimelineAction(steps, {
+      id: "tool-1",
+      kind: "run",
+      target: "npm test",
+      command: "npm test",
+      status: "running",
+    });
+    steps = appendTimelineFileChange(steps, {
+      path: "D:\\work\\a.ts",
+      status: "M",
+      additions: 2,
+      deletions: 1,
+    });
+    steps = appendTimelineThinking(steps, "测试通过后再构建", 300);
+    steps = upsertTimelineAction(steps, {
+      id: "tool-2",
+      kind: "run",
+      target: "npm run build",
+      command: "npm run build",
+      status: "done",
+    });
+
+    expect(steps.map((step) => step.seq)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(steps.map((step) => step.kind)).toEqual([
+      "thinking",
+      "step_note",
+      "action",
+      "file_change",
+      "thinking",
+      "action",
+    ]);
+    expect(nextTimelineSeq(steps)).toBe(7);
+
+    const shuffled = [steps[2], steps[0], steps[5], steps[1], steps[4], steps[3]];
+    expect(sortTimelineSteps(shuffled).map((step) => step.seq)).toEqual([
+      1, 2, 3, 4, 5, 6,
+    ]);
+  });
+
+  it("updates the same action row without consuming another seq", () => {
+    let steps = upsertTimelineAction([], {
+      id: "tool-1",
+      kind: "run",
+      target: "npm test",
+      status: "running",
+    });
+    steps = upsertTimelineAction(steps, {
+      id: "tool-1",
+      kind: "run",
+      target: "npm test",
+      command: "npm test",
+      output: "PASS 42 tests",
+      status: "done",
+    });
+    expect(steps).toHaveLength(1);
+    expect(steps[0]).toMatchObject({
+      kind: "action",
+      seq: 1,
+      action: { command: "npm test", output: "PASS 42 tests", status: "done" },
+    });
+  });
+
+  it("demotes mid-turn text into step_note and clears the final answer buffer", () => {
+    const demoted = demoteFinalAnswerToStepNote([], "我先读取配置，然后修改入口。");
+    expect(demoted.answer).toBe("");
+    expect(demoted.steps).toHaveLength(1);
+    expect(demoted.steps[0]).toMatchObject({
+      kind: "step_note",
+      seq: 1,
+      text: "我先读取配置，然后修改入口。",
+    });
+
+    const blank = demoteFinalAnswerToStepNote(demoted.steps, "   \n");
+    expect(blank.steps).toHaveLength(1);
+    expect(blank.answer).toBe("   \n");
+
+    const final = demoteFinalAnswerToStepNote(demoted.steps, "最终结论");
+    expect(final.steps).toHaveLength(2);
+    expect(final.answer).toBe("");
+  });
+
+  it("does not duplicate an identical trailing step_note", () => {
+    let steps = appendTimelineStepNote([], "同一句旁白");
+    steps = appendTimelineStepNote(steps, "同一句旁白");
+    expect(steps).toHaveLength(1);
   });
 });

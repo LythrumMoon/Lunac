@@ -430,18 +430,40 @@ pub fn read_checkpoint(path: &Path) -> io::Result<TurnCheckpoint> {
 /// Environment variable selecting the scenario-aware tool surface.
 pub const TOOL_PROFILE_ENV: &str = "LUNAC_TOOL_PROFILE";
 
-/// Tools kept when the host runs in `CodingCore` (coding-focused) mode.
+/// M3：宿主派生 `agent.exe` 子代理时注入的嵌套深度变量（父会话 = 未设 / 0）。
+pub const SUBAGENT_DEPTH_ENV: &str = "LUNAC_SUBAGENT_DEPTH";
+
+/// M3 深度护栏：本进程已是子代理（`LUNAC_SUBAGENT_DEPTH >= 1`）时，
+/// 工具面里移除 `Agent`，从根上禁止「子代理再派子代理」。
+pub fn subagent_depth_reached() -> bool {
+    std::env::var(SUBAGENT_DEPTH_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .map(|depth| depth >= 1)
+        .unwrap_or(false)
+}
+
+/// Tools kept when the host runs in `CleanCore` (frontier reasoning models).
 ///
-/// Keep this list and `tools::defs()` PascalCase names in sync. Desktop-only tools
-/// (`PetControl`, `Preview`, `Image*`, `Screenshot`, `ComputerUse`, `DesktopUi`,
-/// `WebBrowser`, `Cron*`, `Task*`, `PushNotification`, `SendUserFile`,
-/// `Enter/ExitPlanMode`, `Enter/ExitWorktree`, `ListPeers`, `SendMessage`,
-/// `SetWorkspace`, `NotebookEdit`, `SandboxExec`, `SessionSearch`, `MemorySearch`,
-/// bridge/resource/plugin tools) are intentionally omitted.
+/// Five frozen primitives plus `ToolGateway`. Everything else (search, patches,
+/// code symbols, desktop, web, subagents, tasks, bridge tools) is reached through
+/// `ToolGateway(op="help" | "call")` so the top-level `tools` array never changes
+/// mid-session and the fixed prefix keeps its >90% prompt-cache hit rate.
+pub const CLEAN_CORE_TOOL_NAMES: [&str; 6] = [
+    "Read",
+    "Write",
+    "Edit",
+    "Cmd",
+    "PowerShell",
+    "ToolGateway",
+];
+
+/// Tools kept when the host runs in `GuidedCore` (mid/low-end and local models).
 ///
-/// 17 entries: the hard ceiling is 18, and dropping `EnterPlanMode` / `ExitPlanMode`
-/// keeps a read-only planning phase from re-introducing desktop approval cards.
-pub const CORE_TOOL_NAMES: [&str; 17] = [
+/// Twelve structured tools: enough shape for weaker models to work without
+/// drowning in 35+ heavy schemas, without raw PowerShell escaping guesswork.
+/// Anything else is available through `ToolGateway`.
+pub const GUIDED_CORE_TOOL_NAMES: [&str; 12] = [
     "Read",
     "Write",
     "Edit",
@@ -450,55 +472,87 @@ pub const CORE_TOOL_NAMES: [&str; 17] = [
     "Grep",
     "Cmd",
     "PowerShell",
-    "TodoWrite",
-    "TaskPhase",
-    "Agent",
-    "Skill",
-    "RepoMap",
-    "LSP",
-    "WebSearch",
-    "WebFetch",
-    "AskUserQuestion",
+    "CodeOutline",
+    "FindSymbol",
+    "ReadSymbol",
+    "ToolGateway",
 ];
 
-/// Scenario-aware tool surface. `DesktopFull` is the default and keeps every tool
-/// (zero regression for the desktop GUI); `CodingCore` exposes only tools that make
-/// sense for headless coding agents.
+/// Backwards-compatible alias for the pre-Wave-2 `CodingCore` name. The old
+/// 20-tool list has been narrowed to the 12-tool guided surface.
+pub const CORE_TOOL_NAMES: [&str; 12] = GUIDED_CORE_TOOL_NAMES;
+
+/// Deterministic host-side tool surface. Routing is decided by the host (never
+/// by the model):
+///   · `CleanCore`    — frontier reasoning model + code/text task: 5 primitives + gateway;
+///   · `GuidedCore`   — mid/low-end / local model + coding task: 12 structured tools + gateway;
+///   · `DesktopFull`  — explicit desktop GUI/plugin intent: the full legacy surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToolProfile {
+    CleanCore,
+    GuidedCore,
     #[default]
     DesktopFull,
-    CodingCore,
 }
 
 impl ToolProfile {
+    /// Legacy name kept so older tests / call sites compile. It is the same value
+    /// as [`ToolProfile::GuidedCore`].
+    #[allow(non_upper_case_globals)]
+    pub const CodingCore: Self = Self::GuidedCore;
+
+    /// Stable host-facing name (also the value written to `LUNAC_TOOL_PROFILE`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ToolProfile::CleanCore => "clean_core",
+            ToolProfile::GuidedCore => "guided_core",
+            ToolProfile::DesktopFull => "desktop_full",
+        }
+    }
+
     /// Read `LUNAC_TOOL_PROFILE`. Unknown values fall back to `DesktopFull` (fail-open:
     /// a typo in the host config must never silently hide tools).
     pub fn from_env() -> Self {
         Self::parse(std::env::var(TOOL_PROFILE_ENV).ok().as_deref())
     }
 
-    /// Pure parser: `coding_core` / `coding-core` / `coding` / `core` selects
-    /// `CodingCore`; everything else, including unset and `full`, selects `DesktopFull`.
+    /// Pure parser.
+    ///   · `clean_core` / `clean` → `CleanCore`;
+    ///   · `guided_core` / `guided` / `coding_core` / `coding-core` / `coding` / `core`
+    ///     → `GuidedCore` (the legacy `CodingCore` spelling keeps working);
+    ///   · `desktop_full` / `desktop-full` / `full` / `desktop` / `default`, unset and
+    ///     unknown values → `DesktopFull`.
     pub fn parse(raw: Option<&str>) -> Self {
         match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-            Some("coding_core") | Some("coding-core") | Some("coding") | Some("core") => {
-                ToolProfile::CodingCore
-            }
+            Some("clean_core") | Some("clean") => ToolProfile::CleanCore,
+            Some("guided_core")
+            | Some("guided")
+            | Some("coding_core")
+            | Some("coding-core")
+            | Some("coding")
+            | Some("core") => ToolProfile::GuidedCore,
+            Some("desktop_full") | Some("desktop-full") | Some("full") | Some("desktop")
+            | Some("default") => ToolProfile::DesktopFull,
             _ => ToolProfile::DesktopFull,
         }
+    }
+
+    /// Whether this profile exposes `ToolGateway` as a top-level tool.
+    pub fn includes_tool_gateway(self) -> bool {
+        !matches!(self, ToolProfile::DesktopFull)
     }
 
     /// Whether a tool is exposed in this profile.
     pub fn allows(self, name: &str) -> bool {
         match self {
             ToolProfile::DesktopFull => true,
-            ToolProfile::CodingCore => CORE_TOOL_NAMES.contains(&name),
+            ToolProfile::GuidedCore => GUIDED_CORE_TOOL_NAMES.contains(&name),
+            ToolProfile::CleanCore => CLEAN_CORE_TOOL_NAMES.contains(&name),
         }
     }
 
     /// Filter a schema list in place. `DesktopFull` is a no-op so the desktop path
-    /// stays byte-for-byte identical to the pre-CMD-084 tool list.
+    /// stays byte-for-byte identical to the pre-Wave-2 tool list.
     pub fn retain(self, defs: &mut Vec<Value>) {
         if self == ToolProfile::DesktopFull {
             return;
@@ -858,6 +912,15 @@ pub enum SessionEvent {
         elapsed_ms: u64,
         ok: bool,
     },
+    /// M1（2026-12-08）：one API round's local-vs-provider token budget probe.
+    ///
+    /// `probe` is the serialized [`crate::tokens::TokenBudgetProbe`]; its fields are
+    /// flattened onto the JSONL line so offline analysis can read them directly.
+    TokenBudgetProbe {
+        session_id: String,
+        turn: u64,
+        probe: Value,
+    },
     TurnFinished {
         session_id: String,
         turn: u64,
@@ -881,6 +944,7 @@ impl SessionEvent {
             SessionEvent::CompactionTriggered { .. } => "compaction_triggered",
             SessionEvent::TodoScrubbed { .. } => "todo_scrubbed",
             SessionEvent::SubagentFinished { .. } => "subagent_finished",
+            SessionEvent::TokenBudgetProbe { .. } => "token_budget_probe",
             SessionEvent::TurnFinished { .. } => "turn_finished",
             SessionEvent::SessionEnded { .. } => "session_ended",
         }
@@ -978,6 +1042,27 @@ impl SessionEvent {
                 "elapsed_ms": elapsed_ms,
                 "ok": ok,
             }),
+            SessionEvent::TokenBudgetProbe {
+                session_id,
+                turn,
+                probe,
+            } => {
+                // Flatten the probe object onto the event line (fields at top level).
+                let mut value = probe.clone();
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("type".into(), json!(self.kind()));
+                    object.insert("session_id".into(), json!(session_id));
+                    object.insert("turn".into(), json!(turn));
+                    value
+                } else {
+                    json!({
+                        "type": self.kind(),
+                        "session_id": session_id,
+                        "turn": turn,
+                        "probe": probe,
+                    })
+                }
+            }
             SessionEvent::TurnFinished {
                 session_id,
                 turn,
@@ -2305,6 +2390,31 @@ mod tests {
     }
 
     #[test]
+    fn token_budget_probe_event_flattens_into_one_line() {
+        let event = SessionEvent::TokenBudgetProbe {
+            session_id: "sess-probe".into(),
+            turn: 2,
+            probe: json!({
+                "local_estimated_input_tokens": 10_000,
+                "provider_reported_input_tokens": 9_500,
+                "cache_hit_ratio": 0.5,
+                "compaction_triggered": false,
+            }),
+        };
+        assert_eq!(event.kind(), "token_budget_probe");
+        let value = event.to_json();
+        assert_eq!(value["type"], "token_budget_probe");
+        assert_eq!(value["session_id"], "sess-probe");
+        assert_eq!(value["turn"], 2);
+        // Probe fields must be flattened (not nested under "probe").
+        assert_eq!(value["local_estimated_input_tokens"], 10_000);
+        assert_eq!(value["provider_reported_input_tokens"], 9_500);
+        assert_eq!(value["cache_hit_ratio"], 0.5);
+        assert!(value["probe"].is_null());
+        assert!(value["ts_ms"].as_u64().is_some());
+    }
+
+    #[test]
     fn pipeline_runs_five_stages_in_order() {
         use std::cell::RefCell;
 
@@ -2625,53 +2735,62 @@ mod tests {
         assert!(fallback_a.starts_with("Mystery:#"));
     }
 
-    /// CMD-084 P0-2：DesktopFull 默认放行全部工具；CodingCore 只留核心编码工具。
+    /// Wave 2 P-CLEAN-1：三档确定性宿主路由（CleanCore / GuidedCore / DesktopFull）。
     #[test]
-    fn tool_profile_filters_desktop_only_tools_in_coding_core() {
+    fn tool_profiles_route_clean_guided_and_desktop() {
+        // ── parsing ──────────────────────────────────────────────────────────
         assert_eq!(ToolProfile::parse(None), ToolProfile::DesktopFull);
         assert_eq!(ToolProfile::parse(Some("")), ToolProfile::DesktopFull);
         assert_eq!(ToolProfile::parse(Some("full")), ToolProfile::DesktopFull);
+        assert_eq!(
+            ToolProfile::parse(Some("desktop_full")),
+            ToolProfile::DesktopFull
+        );
         assert_eq!(ToolProfile::parse(Some("turbo")), ToolProfile::DesktopFull);
-        assert_eq!(ToolProfile::parse(Some("coding")), ToolProfile::CodingCore);
-        assert_eq!(ToolProfile::parse(Some(" CODING ")), ToolProfile::CodingCore);
+        assert_eq!(ToolProfile::parse(Some("clean")), ToolProfile::CleanCore);
         assert_eq!(
-            ToolProfile::parse(Some("coding_core")),
-            ToolProfile::CodingCore,
-            "宿主实际注入的值是 coding_core"
+            ToolProfile::parse(Some(" CLEAN_CORE ")),
+            ToolProfile::CleanCore
         );
         assert_eq!(
-            ToolProfile::parse(Some("CODING-CORE")),
-            ToolProfile::CodingCore
+            ToolProfile::parse(Some("guided")),
+            ToolProfile::GuidedCore
         );
+        for legacy in ["coding", " CODING ", "coding_core", "CODING-CORE", "core"] {
+            assert_eq!(
+                ToolProfile::parse(Some(legacy)),
+                ToolProfile::GuidedCore,
+                "{legacy} 必须解析成 GuidedCore（CodingCore 兼容）"
+            );
+        }
+        assert_eq!(ToolProfile::CodingCore, ToolProfile::GuidedCore);
 
-        for keep in [
-            "Read",
-            "Write",
-            "Edit",
-            "ApplyPatch",
+        // ── allows ──────────────────────────────────────────────────────────
+        for keep in CLEAN_CORE_TOOL_NAMES {
+            assert!(ToolProfile::CleanCore.allows(keep), "{keep} 必须保留");
+        }
+        for keep in GUIDED_CORE_TOOL_NAMES {
+            assert!(ToolProfile::GuidedCore.allows(keep), "{keep} 必须保留");
+        }
+        for drop in [
             "Glob",
             "Grep",
-            "Cmd",
-            "PowerShell",
-            "TodoWrite",
-            "TaskPhase",
+            "ApplyPatch",
+            "DesktopUi",
+            "Screenshot",
+            "ComputerUse",
+            "WebBrowser",
             "Agent",
+            "TodoWrite",
             "Skill",
-            "RepoMap",
-            "LSP",
-            "WebSearch",
-            "WebFetch",
-            "AskUserQuestion",
         ] {
-            assert!(ToolProfile::DesktopFull.allows(keep));
-            assert!(ToolProfile::CodingCore.allows(keep), "{keep} 必须保留");
+            assert!(ToolProfile::DesktopFull.allows(drop));
+            assert!(!ToolProfile::CleanCore.allows(drop), "{drop} 必须剔掉");
         }
         for drop in [
             "Preview",
             "PetControl",
             "ComputerUse",
-            // DesktopUi（CMD-093）：桌面窗口树只属于 DesktopFull；CodingCore 的 17 件
-            // 核心工具不碰用户桌面（测试见 `uia_hand::tests`，这里再钉一次名字漂移）。
             "DesktopUi",
             "WebBrowser",
             "CronCreate",
@@ -2688,42 +2807,55 @@ mod tests {
             "SandboxExec",
             "SessionSearch",
             "MemorySearch",
+            "Agent",
+            "TodoWrite",
         ] {
             assert!(ToolProfile::DesktopFull.allows(drop));
-            assert!(!ToolProfile::CodingCore.allows(drop), "{drop} 必须剔掉");
+            assert!(!ToolProfile::GuidedCore.allows(drop), "{drop} 必须剔掉");
         }
 
+        // ── retain ──────────────────────────────────────────────────────────
         let mut defs = vec![
             json!({ "name": "Read" }),
             json!({ "name": "Preview" }),
             json!({ "name": "ApplyPatch" }),
             json!({ "name": "PetControl" }),
-            json!({ "name": "Agent" }),
+            json!({ "name": "ToolGateway" }),
             json!({ "name": "ComputerUse" }),
         ];
         let before = defs.clone();
         ToolProfile::DesktopFull.retain(&mut defs);
         assert_eq!(defs, before, "DesktopFull 必须逐字节不变");
-        ToolProfile::CodingCore.retain(&mut defs);
+        ToolProfile::CleanCore.retain(&mut defs);
         let names: Vec<&str> = defs
             .iter()
             .filter_map(|d| d.get("name").and_then(Value::as_str))
             .collect();
-        assert_eq!(names, vec!["Read", "ApplyPatch", "Agent"]);
+        assert_eq!(names, vec!["Read", "ToolGateway"]);
 
         // 真实的 `tools::defs()` 也必须按同一份白名单收口（防止两处名字漂移）。
         let real = crate::tools::defs(&[]);
-        let mut filtered = real.clone();
-        ToolProfile::CodingCore.retain(&mut filtered);
-        let real_names: Vec<String> = filtered
-            .iter()
-            .filter_map(|d| d.get("name").and_then(Value::as_str).map(str::to_string))
-            .collect();
-        assert!(
-            filtered.len() <= 18,
-            "CodingCore 工具数必须 <= 18，实得 {}",
-            filtered.len()
+        let mut clean = real.clone();
+        ToolProfile::CleanCore.retain(&mut clean);
+        let clean_names = crate::tools::names(&clean);
+        assert_eq!(
+            clean_names,
+            vec!["Read", "Write", "Edit", "Cmd", "PowerShell"],
+            "CleanCore 顶层只留 5 颗原语（ToolGateway 由宿主另加）"
         );
+        for drop in ["Glob", "Grep", "ApplyPatch", "Agent", "ComputerUse"] {
+            assert!(clean_names.iter().all(|n| n != drop), "{drop} 必须剔掉");
+        }
+
+        let mut guided = real.clone();
+        ToolProfile::GuidedCore.retain(&mut guided);
+        let guided_names = crate::tools::names(&guided);
+        assert!(
+            guided.len() <= 12,
+            "GuidedCore 工具数必须 <= 12，实得 {}",
+            guided.len()
+        );
+        assert!(guided.len() < real.len(), "GuidedCore 必须真的缩小工具数组");
         for keep in [
             "Read",
             "Write",
@@ -2733,38 +2865,27 @@ mod tests {
             "Grep",
             "Cmd",
             "PowerShell",
-            "TodoWrite",
-            "TaskPhase",
-            "Agent",
-            "RepoMap",
-            "LSP",
-            "WebSearch",
-            "WebFetch",
-            "AskUserQuestion",
         ] {
-            assert!(real_names.iter().any(|n| n == keep), "{keep} 必须保留");
+            assert!(guided_names.iter().any(|n| n == keep), "{keep} 必须保留");
+        }
+        // 三件代码符号工具在 `LUNAC_CODE_SYMBOLS=off` 时不注册，断言要跳过。
+        if crate::tools::code_symbols_on() {
+            for keep in ["CodeOutline", "FindSymbol", "ReadSymbol"] {
+                assert!(guided_names.iter().any(|n| n == keep), "{keep} 必须保留");
+            }
         }
         for drop in [
             "Preview",
             "PetControl",
             "ComputerUse",
-            "CronCreate",
-            "NotebookEdit",
-            "SandboxExec",
-            "SessionSearch",
-            "MemorySearch",
-            "EnterPlanMode",
-            "ExitPlanMode",
+            "DesktopUi",
             "WebBrowser",
+            "CronCreate",
+            "Agent",
+            "TodoWrite",
         ] {
-            assert!(real_names.iter().all(|n| n != drop), "{drop} 必须剔掉");
+            assert!(guided_names.iter().all(|n| n != drop), "{drop} 必须剔掉");
         }
-        assert!(
-            filtered.len() < real.len(),
-            "CodingCore 必须真的缩小工具数组：{} vs {}",
-            filtered.len(),
-            real.len()
-        );
     }
 
     /// CMD-084 P0-1：子代理完成时聚合 `subagent_runs` / `subagent_wall_ms`

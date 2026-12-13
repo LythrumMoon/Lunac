@@ -20,12 +20,179 @@ import {
 import { ChatMarkdown } from "./ChatMarkdown";
 import type { ApprovalRequest, QuestionApproval, ToolApproval } from "./ApprovalDock";
 import type { ClassifiedChatError } from "./errorClassification";
-import { TurnChangedFilesDrawer, type ChangedFile } from "./TurnChangedFilesDrawer";
+import { type ChangedFile } from "./TurnChangedFilesDrawer";
 import { TurnProcessCollapse } from "./TurnProcessCollapse";
+import {
+  sortTimelineSteps,
+  type TimelineActionStep,
+  type TimelineFileChangeStep,
+  type TimelineStep,
+  type TimelineStepNote,
+  type TimelineThinkingStep,
+} from "../../stores/chatStore";
 
 export const CHAT_READING_WIDTH = 1400;
 export const ACTIVE_TAIL_THROTTLE_MS = 60;
 const BOTTOM_BUTTON_DISTANCE = 120;
+
+/* ------------------------------------------------------------------ */
+/* Wave 5.3 P-UI-NAV-1: typed card navigation.                         */
+/* ------------------------------------------------------------------ */
+
+export type CardTargetType = "file" | "directory" | "symbol" | "command" | "url";
+
+/** One clickable path / action surfaced by a chat card. */
+export interface CardTarget {
+  type: CardTargetType;
+  target: string;
+  /** 1-based line inside a file / symbol target. */
+  line?: number;
+}
+
+/** Slash-normalized path without a trailing separator (Windows drive kept). */
+export function normalizeCardPath(value: string): string {
+  const flat = (value ?? "").replace(/\\/g, "/");
+  if (/^[a-zA-Z]:\/$/.test(flat)) {
+    return flat.toLowerCase();
+  }
+  return flat.replace(/\/+$/, "");
+}
+
+function isWindowsPath(value: string): boolean {
+  return /^[a-zA-Z]:[\\/]/.test(value) || value.includes("\\");
+}
+
+/**
+ * Path containment used by the out-of-workspace prompt. Normalizes slashes,
+ * compares case-insensitively on Windows, and refuses any `..` traversal.
+ */
+export function isPathInsideWorkspace(targetPath: string, workspaceRoot: string): boolean {
+  const rawTarget = (targetPath ?? "").trim();
+  const rawRoot = (workspaceRoot ?? "").trim();
+  if (!rawTarget || !rawRoot) {
+    return false;
+  }
+  const target = normalizeCardPath(rawTarget);
+  const root = normalizeCardPath(rawRoot);
+  if (!target || !root) {
+    return false;
+  }
+  if (target.split("/").some((segment) => segment === "..")) {
+    return false;
+  }
+  const windows = isWindowsPath(rawTarget) || isWindowsPath(rawRoot);
+  const compareTarget = windows ? target.toLowerCase() : target;
+  const compareRoot = windows ? root.toLowerCase() : root;
+  if (compareTarget === compareRoot) {
+    return true;
+  }
+  return compareTarget.startsWith(`${compareRoot}/`);
+}
+
+/**
+ * Ancestor directories from `root` down to `target`'s parent, both included.
+ * The target folder itself is excluded: expanding its parents is what makes it
+ * visible. Returns `[]` for a target outside the root.
+ */
+export function workspaceAncestorDirectories(targetPath: string, workspaceRoot: string): string[] {
+  if (!isPathInsideWorkspace(targetPath, workspaceRoot)) {
+    return [];
+  }
+  const root = normalizeCardPath(workspaceRoot);
+  const target = normalizeCardPath(targetPath);
+  const segments = target.slice(root.length).replace(/^\/+/, "").split("/").filter(Boolean);
+  const ancestors = [root];
+  let current = root;
+  for (const segment of segments.slice(0, -1)) {
+    current = `${current}/${segment}`;
+    ancestors.push(current);
+  }
+  return ancestors;
+}
+
+function looksLikePath(value: string): boolean {
+  const flat = value.replace(/\\/g, "/");
+  return (
+    /^[a-zA-Z]:\//.test(flat) ||
+    flat.startsWith("/") ||
+    flat.startsWith("./") ||
+    flat.startsWith("../") ||
+    flat.includes("/")
+  );
+}
+
+/**
+ * Best-effort type for a bare path emitted by markdown: a trailing separator or
+ * an extension-less final segment reads as a directory, everything else as a
+ * file. Callers that know the kind (changed files, file_change cards) must pass
+ * an explicit `CardTarget` instead.
+ */
+export function inferCardTarget(targetPath: string, line?: number): CardTarget {
+  const value = (targetPath ?? "").trim();
+  const flat = value.replace(/\\/g, "/");
+  const last = flat.split("/").filter(Boolean).pop() ?? "";
+  const trailing = /[\\/]$/.test(value);
+  const directory = trailing || (!last.includes(".") && looksLikePath(value));
+  return { type: directory ? "directory" : "file", target: value, line };
+}
+
+export interface CardNavigationHandlers {
+  workspaceRoot?: string;
+  onOpenCard?: (target: CardTarget) => void;
+  onOpenFile?: (path: string, target?: CardTarget) => void;
+  onOpenDiff?: (path: string, line?: number) => void;
+  onOpenUrl?: (url: string) => void;
+  onOpenCommand?: (command: string) => void;
+}
+
+/**
+ * Routes one typed target: a host that owns Preview (`onOpenCard`) always wins,
+ * otherwise the legacy per-kind callbacks keep the old behaviour intact.
+ */
+export function dispatchCardTarget(
+  target: CardTarget,
+  handlers: CardNavigationHandlers,
+): void {
+  if (handlers.onOpenCard) {
+    handlers.onOpenCard(target);
+    return;
+  }
+  switch (target.type) {
+    case "url":
+      if (handlers.onOpenUrl) {
+        handlers.onOpenUrl(target.target);
+      } else {
+        // A typed host (Preview) can still open the URL in its own tab.
+        handlers.onOpenFile?.(target.target, target);
+      }
+      return;
+    case "command":
+      if (handlers.onOpenCommand) {
+        handlers.onOpenCommand(target.target);
+      } else {
+        handlers.onOpenFile?.(target.target, target);
+      }
+      return;
+    case "symbol":
+      if (target.line !== undefined && handlers.onOpenDiff) {
+        handlers.onOpenDiff(target.target, target.line);
+      } else {
+        handlers.onOpenFile?.(target.target);
+      }
+      return;
+    case "directory":
+      // The extra argument tells the Preview host this is a folder, not a file.
+      handlers.onOpenFile?.(target.target, target);
+      return;
+    case "file":
+    default:
+      if (target.line !== undefined && handlers.onOpenDiff) {
+        handlers.onOpenDiff(target.target, target.line);
+      } else {
+        handlers.onOpenFile?.(target.target);
+      }
+  }
+}
 
 /**
  * One compact action line. `raw` keeps the verbose tool / thinking text for
@@ -68,6 +235,13 @@ export interface ChatTurn {
   attachments?: ChatTurnAttachment[];
   /** Verbose reasoning, default-collapsed into one action line. */
   thinking?: string;
+  /**
+   * `seq`-ordered atomic steps for Wave 5.2. When present (new live turns and
+   * restored turns that carry it) the transcript renders this strict timeline
+   * instead of the legacy `thinking` + `actions` blocks; legacy turns without
+   * it keep the old rendering untouched.
+   */
+  timelineSteps?: TimelineStep[];
   /** Structured tool actions, default-collapsed one-line summaries. */
   actions?: ChatAction[];
   process?: ReactNode;
@@ -82,6 +256,14 @@ export interface ChatTurn {
   tokens?: number;
   tokensPerSecond?: number;
   elapsedMs?: number;
+  /** Wall clock when the user pressed send; never persisted. */
+  startedAtMs?: number;
+  /** `Date.now() - startedAtMs`, floored at 100ms, once the turn terminates. */
+  durationMs?: number;
+  /** Prompt + completion tokens reported by the final `result` frame. */
+  totalTokens?: number;
+  /** Output tokens per second, rounded to one decimal. */
+  tokensPerSec?: number;
   completed?: boolean;
   /** Classified failure shown as a friendly, expandable card. */
   error?: ClassifiedChatError;
@@ -105,7 +287,14 @@ export interface ChatStreamProps {
   hasEarlier?: boolean;
   loadingEarlier?: boolean;
   onLoadEarlier?: () => void;
-  onOpenFile?: (path: string) => void;
+  /** Active workspace root; lets cards classify in/out-of-workspace targets. */
+  workspaceRoot?: string;
+  /** Typed navigation handed to the Preview host (file / directory / ...). */
+  onOpenCard?: (target: CardTarget) => void;
+  /** `command` targets open the command inspector. */
+  onOpenCommand?: (command: string) => void;
+  /** Second argument is only present for typed directory targets. */
+  onOpenFile?: (path: string, target?: CardTarget) => void;
   onOpenUrl?: (url: string) => void;
   onOpenDiff?: (path: string, line?: number) => void;
   /** A non-image attachment bubble: opens that file as a preview tab. */
@@ -432,6 +621,9 @@ export function approvalRequestFromControl(
     description,
     details: details.length > 0 ? details : undefined,
     dangerous: Boolean(analysis.dangerous),
+    forceUserConfirmation:
+      request.force_user_confirmation === true ||
+      request.forceUserConfirmation === true,
   };
   return approval;
 }
@@ -585,6 +777,40 @@ export function legacyTextDelta(event: Record<string, unknown>): string {
     return event.text;
   }
   return "";
+}
+
+function blockIsToolUse(value: unknown): boolean {
+  return Boolean(
+    value &&
+      typeof value === "object" &&
+      (value as Record<string, unknown>).type === "tool_use",
+  );
+}
+
+/**
+ * True when a stream frame carries any `tool_use` block, even one whose action
+ * row is hidden from the stream (e.g. `TodoWrite`). The answer buffer must be
+ * demoted to a `step_note` for every tool call, not just visible ones.
+ */
+export function eventHasToolUse(event: Record<string, unknown>): boolean {
+  if (event.type === "tool_use" || blockIsToolUse(event.content_block)) {
+    return true;
+  }
+  const inner =
+    event.event && typeof event.event === "object"
+      ? (event.event as Record<string, unknown>)
+      : null;
+  if (inner && blockIsToolUse(inner.content_block)) {
+    return true;
+  }
+  const message = event.message;
+  if (message && typeof message === "object") {
+    const content = (message as Record<string, unknown>).content;
+    if (Array.isArray(content) && content.some(blockIsToolUse)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -1208,10 +1434,12 @@ export function mergeChatActions(
 export interface ActionStreamProps {
   actions: readonly ChatAction[];
   onOpenDiff?: (path: string, line?: number) => void;
+  /** Wave 5.3: a typed card target wins over the legacy diff callback. */
+  onOpenCard?: (target: CardTarget) => void;
 }
 
 /** Antigravity-style compact action stream: one line per action, click to expand. */
-export function ActionStream({ actions, onOpenDiff }: ActionStreamProps) {
+export function ActionStream({ actions, onOpenDiff, onOpenCard }: ActionStreamProps) {
   const [openIds, setOpenIds] = useState<ReadonlySet<string>>(() => new Set());
   if (actions.length === 0) {
     return null;
@@ -1285,29 +1513,53 @@ export function ActionStream({ actions, onOpenDiff }: ActionStreamProps) {
                 type="button"
                 className="lunac-action-row__diff"
                 aria-label={`查看差异 ${action.target}`}
-                onClick={() => onOpenDiff?.(action.diffPath!, action.diffLine)}
+                data-card-type="file"
+                onClick={() => {
+                  const target: CardTarget = {
+                    type: "file",
+                    target: action.diffPath!,
+                    line: action.diffLine,
+                  };
+                  if (onOpenCard) {
+                    onOpenCard(target);
+                  } else {
+                    onOpenDiff?.(action.diffPath!, action.diffLine);
+                  }
+                }}
               >
                 差异
               </button>
             ) : null}
-            {open && action.command ? (
-              <pre
-                className="lunac-action-row__raw"
-                data-testid={`action-command-${action.id}`}
-                aria-label="完整命令"
+            {action.kind === "run" && action.command && onOpenCard ? (
+              <button
+                type="button"
+                className="lunac-action-row__command"
+                aria-label={`查看命令 ${action.command}`}
+                data-card-type="command"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onOpenCard({ type: "command", target: action.command! });
+                }}
               >
-                {action.command}
-              </pre>
+                命令
+              </button>
+            ) : null}
+            {open && action.command ? (
+              <CommandLine
+                command={action.command}
+                className="lunac-action-row__raw"
+                testId={`action-command-${action.id}`}
+                ariaLabel="完整命令"
+              />
             ) : null}
             {open && action.output ? (
-              <pre
+              <CommandLine
+                command={action.output}
                 className="lunac-action-row__raw lunac-action-row__output"
-                data-testid={`action-output-${action.id}`}
-                data-error={action.isError ? "true" : "false"}
-                aria-label="执行输出"
-              >
-                {action.output}
-              </pre>
+                testId={`action-output-${action.id}`}
+                ariaLabel="执行输出"
+                dataError={Boolean(action.isError)}
+              />
             ) : null}
             {body ? (
               <pre className="lunac-action-row__raw" data-testid={`action-raw-${action.id}`}>
@@ -1361,7 +1613,7 @@ export function useThrottledText(
   return enabled ? display : text;
 }
 
-function formatElapsed(ms: number | undefined): string {
+export function formatElapsed(ms: number | undefined): string {
   if (ms === undefined || !Number.isFinite(ms) || ms < 0) {
     return "";
   }
@@ -1370,6 +1622,87 @@ function formatElapsed(ms: number | undefined): string {
   }
   const seconds = Math.floor(ms / 1000);
   return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
+}
+
+/** Compact token count for the answer toolbar: `850 tok` / `12.4k tok`. */
+export function formatTokenCount(tokens: number | undefined): string {
+  if (tokens === undefined || !Number.isFinite(tokens)) {
+    return "";
+  }
+  const value = Math.max(0, Math.round(tokens));
+  if (value < 1000) {
+    return `${value} tok`;
+  }
+  return `${(value / 1000).toFixed(1)}k tok`;
+}
+
+/** One path-shaped token inside a command line (drive path or POSIX segment). */
+const COMMAND_PATH_PATTERN =
+  /(?:[A-Za-z]:[\\/][^\s"'`<>|]*|(?:\.{0,2}[\\/])?[\w.@-]+(?:[\\/][\w.@-]+)+\.[A-Za-z0-9]{1,8})/g;
+
+/**
+ * Split a command line into plain text and path runs so the renderer can color
+ * paths semantically (`--lunac-path-yellow`) without touching the raw text.
+ */
+export function splitCommandPaths(
+  command: string,
+): Array<{ text: string; isPath: boolean }> {
+  const source = command ?? "";
+  const parts: Array<{ text: string; isPath: boolean }> = [];
+  let cursor = 0;
+  for (const match of source.matchAll(COMMAND_PATH_PATTERN)) {
+    const start = match.index ?? 0;
+    const value = match[0];
+    if (start > cursor) {
+      parts.push({ text: source.slice(cursor, start), isPath: false });
+    }
+    parts.push({ text: value, isPath: true });
+    cursor = start + value.length;
+  }
+  if (cursor < source.length) {
+    parts.push({ text: source.slice(cursor), isPath: false });
+  }
+  return parts;
+}
+
+export interface CommandLineProps {
+  command: string;
+  className?: string;
+  testId?: string;
+  ariaLabel?: string;
+  dataError?: boolean;
+}
+
+/**
+ * A read-only command / output block whose path tokens carry the semantic
+ * yellow; every other character keeps the dim monospace styling.
+ */
+export function CommandLine({
+  command,
+  className,
+  testId,
+  ariaLabel,
+  dataError,
+}: CommandLineProps) {
+  const parts = splitCommandPaths(command);
+  return (
+    <pre
+      className={className ? `lunac-chat-action__cmd ${className}` : "lunac-chat-action__cmd"}
+      data-testid={testId}
+      data-error={dataError ? "true" : undefined}
+      aria-label={ariaLabel}
+    >
+      {parts.map((part, index) =>
+        part.isPath ? (
+          <span key={index} className="lunac-path">
+            {part.text}
+          </span>
+        ) : (
+          <span key={index}>{part.text}</span>
+        ),
+      )}
+    </pre>
+  );
 }
 
 export interface ChatErrorCardProps {
@@ -1446,12 +1779,198 @@ export function ChatErrorCard({ error, onRetry }: ChatErrorCardProps) {
   );
 }
 
+export interface TurnWorkSummaryProps {
+  actions: readonly ChatAction[];
+  /** True while the owning turn still streams (`正在工作…`). */
+  running?: boolean;
+  durationMs?: number;
+  onOpenDiff?: (path: string, line?: number) => void;
+  onOpenCard?: (target: CardTarget) => void;
+}
+
+/**
+ * Antigravity-style work summary: one header row (`已工作 8.2s` / `正在工作…`)
+ * that folds every tool / command line underneath. Completed turns start
+ * collapsed and stay one row; clicking the header reveals the compact summary
+ * lines with click-to-inspect command snippets.
+ */
+export function TurnWorkSummary({
+  actions,
+  running = false,
+  durationMs,
+  onOpenDiff,
+  onOpenCard,
+}: TurnWorkSummaryProps) {
+  const [open, setOpen] = useState(false);
+  if (actions.length === 0) {
+    return null;
+  }
+  const elapsed = formatElapsed(durationMs);
+  const title = running ? "正在工作…" : elapsed ? `已工作 ${elapsed}` : "已工作";
+  return (
+    <section
+      className="lunac-chat-work"
+      data-testid="turn-work-summary"
+      data-open={open ? "true" : "false"}
+      data-running={running ? "true" : "false"}
+      aria-label="工作摘要"
+    >
+      <button
+        type="button"
+        className="lunac-chat-work__head"
+        aria-expanded={open}
+        aria-label={`${title}，共 ${actions.length} 项`}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <span className="lunac-chat-work__dot" aria-hidden="true" />
+        <span className="lunac-chat-work__title">{title}</span>
+        <svg
+          className="lunac-chat-work__chevron"
+          width="10"
+          height="10"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M6 9l6 6l6-6" />
+        </svg>
+      </button>
+      {open ? (
+        <ActionStream actions={actions} onOpenDiff={onOpenDiff} onOpenCard={onOpenCard} />
+      ) : null}
+    </section>
+  );
+}
+
+export interface TurnChangedFilesProps {
+  files: readonly ChangedFile[];
+  onOpenFile?: (path: string) => void;
+}
+
+function changedFileKey(file: ChangedFile, index: number): string {
+  return `${file.status}:${file.path}:${index}`;
+}
+
+/** File glyph for one changed-file row (AI / TS / JSON / markdown / generic). */
+function ChangedFileGlyph({ name }: { name: string }) {
+  const lower = name.toLowerCase();
+  const isCode =
+    /\.(ts|tsx|js|jsx|mjs|cjs|py|rs|go|java|kt|c|h|cpp|cs|rb|php|swift|lua|css|scss|html)$/.test(
+      lower,
+    );
+  const isDoc = /\.(md|mdx|txt|pdf|docx?)$/.test(lower);
+  return (
+    <svg
+      width="12"
+      height="12"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
+      <path d="M14 3v5h5" />
+      {isCode ? (
+        <>
+          <path d="M10 12.5l-2 2.5l2 2.5" />
+          <path d="M14 12.5l2 2.5l-2 2.5" />
+        </>
+      ) : isDoc ? (
+        <>
+          <path d="M8.5 13h7" />
+          <path d="M8.5 16.5h4.5" />
+        </>
+      ) : null}
+    </svg>
+  );
+}
+
+/**
+ * `已更改 N 个文件` summary row with a chevron: expanding reveals one compact
+ * `[图标 文件名 +N -M]` line per file, and clicking a line opens Preview.
+ */
+export function TurnChangedFiles({ files, onOpenFile }: TurnChangedFilesProps) {
+  const [open, setOpen] = useState(false);
+  if (files.length === 0) {
+    return null;
+  }
+  return (
+    <section
+      className="lunac-chat-files"
+      data-testid="turn-changed-files"
+      data-open={open ? "true" : "false"}
+      aria-label="更改的文件"
+    >
+      <button
+        type="button"
+        className="lunac-chat-files__head"
+        aria-expanded={open}
+        aria-label={`已更改 ${files.length} 个文件`}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <svg
+          className="lunac-chat-files__chevron"
+          width="10"
+          height="10"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M9 6l6 6l-6 6" />
+        </svg>
+        <span className="lunac-chat-files__title">{`已更改 ${files.length} 个文件`}</span>
+      </button>
+      {open ? (
+        <ul className="lunac-chat-files__list" data-testid="turn-changed-files-list">
+          {files.map((file, index) => {
+            const name = attachmentFileName(file.path) || file.path;
+            return (
+              <li key={changedFileKey(file, index)}>
+                <button
+                  type="button"
+                  className="lunac-chat-files__row"
+                  title={file.path}
+                  aria-label={`打开文件 ${file.path}`}
+                  onClick={() => onOpenFile?.(file.path)}
+                >
+                  <span className="lunac-chat-files__icon" aria-hidden="true">
+                    <ChangedFileGlyph name={name} />
+                  </span>
+                  <span className="lunac-chat-files__name">{name}</span>
+                  {file.additions > 0 ? (
+                    <span className="lunac-chat-files__add">{`+${file.additions}`}</span>
+                  ) : null}
+                  {file.deletions > 0 ? (
+                    <span className="lunac-chat-files__del">{`-${file.deletions}`}</span>
+                  ) : null}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
+    </section>
+  );
+}
+
 interface TurnViewProps {
   turn: ChatTurn;
   sessionId: string;
   onOpenFile?: (path: string) => void;
   onOpenUrl?: (url: string) => void;
   onOpenDiff?: (path: string, line?: number) => void;
+  onOpenCard?: (target: CardTarget) => void;
   onOpenAttachmentFile?: (path: string) => void;
   onCopy?: (turn: ChatTurn) => void;
   onFork?: (turn: ChatTurn) => void;
@@ -1517,6 +2036,186 @@ export function InStreamThinking({ thinking, completed }: InStreamThinkingProps)
           {text}
         </pre>
       ) : null}
+    </div>
+  );
+}
+
+export interface TimelineThinkingPillProps {
+  step: TimelineThinkingStep;
+  running?: boolean;
+}
+
+/**
+ * Collapsed `思考了 Xs` pill for one reasoning burst. The body stays hidden by
+ * default and only mounts after the user expands it.
+ */
+export function TimelineThinkingPill({ step, running = false }: TimelineThinkingPillProps) {
+  const [open, setOpen] = useState(false);
+  const text = step.text.trim();
+  const elapsed = formatElapsed(step.durationMs);
+  const title = elapsed ? `思考了 ${elapsed}` : running ? "思考中..." : "思考过程";
+  return (
+    <div
+      className="lunac-chat-timeline__thinking"
+      data-testid="timeline-thinking"
+      data-open={open ? "true" : "false"}
+      data-running={running ? "true" : "false"}
+    >
+      <button
+        type="button"
+        className="lunac-chat-timeline__thinking-head"
+        aria-expanded={open}
+        aria-label={`${title}${text ? "，展开思考内容" : ""}`}
+        disabled={!text}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <span className="lunac-chat-timeline__thinking-dot" aria-hidden="true" />
+        <span className="lunac-chat-timeline__thinking-title">{title}</span>
+        {text ? (
+          <svg
+            className="lunac-chat-timeline__thinking-chevron"
+            width="10"
+            height="10"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M6 9l6 6l6-6" />
+          </svg>
+        ) : null}
+      </button>
+      {open && text ? (
+        <pre
+          className="lunac-chat-timeline__thinking-body"
+          data-testid="timeline-thinking-body"
+        >
+          {text}
+        </pre>
+      ) : null}
+    </div>
+  );
+}
+
+/** Compact muted narration between tool calls; never part of the final answer. */
+export function TimelineStepNoteRow({ step }: { step: TimelineStepNote }) {
+  return (
+    <div className="lunac-chat-step-note" data-testid="timeline-step-note" data-seq={step.seq}>
+      {step.text}
+    </div>
+  );
+}
+
+/** One command / tool block, reusing the compact action row styling. */
+export function TimelineActionRow({
+  step,
+  onOpenDiff,
+  onOpenCard,
+}: {
+  step: TimelineActionStep;
+  onOpenDiff?: (path: string, line?: number) => void;
+  onOpenCard?: (target: CardTarget) => void;
+}) {
+  return (
+    <div
+      className="lunac-chat-timeline__action"
+      data-testid="timeline-action"
+      data-seq={step.seq}
+    >
+      <ActionStream
+        actions={[step.action]}
+        onOpenDiff={onOpenDiff}
+        onOpenCard={onOpenCard}
+      />
+    </div>
+  );
+}
+
+/** `[icon name +add -del]` card for one modified file; click opens Preview. */
+export function TimelineFileChangeCard({
+  step,
+  onOpenFile,
+}: {
+  step: TimelineFileChangeStep;
+  onOpenFile?: (path: string) => void;
+}) {
+  const name = attachmentFileName(step.file.path) || step.file.path;
+  return (
+    <button
+      type="button"
+      className="lunac-chat-timeline__file"
+      data-testid="timeline-file-change"
+      data-seq={step.seq}
+      data-status={step.file.status}
+      title={step.file.path}
+      aria-label={`打开文件 ${step.file.path}`}
+      onClick={() => onOpenFile?.(step.file.path)}
+    >
+      <span className="lunac-chat-timeline__file-icon" aria-hidden="true">
+        <ChangedFileGlyph name={name} />
+      </span>
+      <span className="lunac-chat-timeline__file-name">{name}</span>
+      {step.file.additions > 0 ? (
+        <span className="lunac-chat-timeline__file-add">{`+${step.file.additions}`}</span>
+      ) : null}
+      {step.file.deletions > 0 ? (
+        <span className="lunac-chat-timeline__file-del">{`-${step.file.deletions}`}</span>
+      ) : null}
+    </button>
+  );
+}
+
+export interface ChatTimelineProps {
+  steps: readonly TimelineStep[];
+  running?: boolean;
+  onOpenFile?: (path: string) => void;
+  onOpenDiff?: (path: string, line?: number) => void;
+  onOpenCard?: (target: CardTarget) => void;
+}
+
+/**
+ * Wave 5.2 interleaved transcript: every atomic step is rendered strictly in
+ * `seq` order, so a reasoning burst, the commentary that follows it, the tool
+ * call it triggered and the files that call changed stay adjacent.
+ */
+export function ChatTimeline({
+  steps,
+  running = false,
+  onOpenFile,
+  onOpenDiff,
+  onOpenCard,
+}: ChatTimelineProps) {
+  const ordered = sortTimelineSteps(steps);
+  if (ordered.length === 0) {
+    return null;
+  }
+  return (
+    <div className="lunac-chat-timeline" data-testid="chat-timeline">
+      {ordered.map((step) => (
+        <div
+          key={step.seq}
+          className="lunac-chat-timeline__step"
+          data-kind={step.kind}
+          data-seq={step.seq}
+        >
+          {step.kind === "thinking" ? (
+            <TimelineThinkingPill step={step} running={running} />
+          ) : step.kind === "step_note" ? (
+            <TimelineStepNoteRow step={step} />
+          ) : step.kind === "action" ? (
+            <TimelineActionRow
+              step={step}
+              onOpenDiff={onOpenDiff}
+              onOpenCard={onOpenCard}
+            />
+          ) : (
+            <TimelineFileChangeCard step={step} onOpenFile={onOpenFile} />
+          )}
+        </div>
+      ))}
     </div>
   );
 }
@@ -1680,6 +2379,62 @@ function attachmentPreviewSource(attachment: ChatTurnAttachment): string {
 }
 
 /**
+ * Lazily read a zero-copy local image through the preload bridge so a
+ * persisted attachment (`D:\Pictures\IMG_0044.JPG`, no data URL) shows its REAL
+ * 42x42 thumbnail instead of a broken `file://` image. Returns `null` when the
+ * file cannot be read; the caller keeps the path-derived fallback source.
+ */
+export async function readLocalImagePreview(path: string): Promise<string | null> {
+  const target = path.trim();
+  if (!target || /^(data|blob|https?):/i.test(target)) {
+    return null;
+  }
+  const bridge =
+    typeof window === "undefined"
+      ? undefined
+      : (
+          window as unknown as {
+            lunac?: { readFilePreview?: (path: string) => Promise<string | null> | string | null };
+          }
+        ).lunac?.readFilePreview;
+  if (typeof bridge !== "function") {
+    return null;
+  }
+  try {
+    const result = await bridge(target);
+    return typeof result === "string" && result.trim() ? result : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Real thumbnail for an attachment: the in-memory data URL first, otherwise a
+ * lazy bridge read of the local file, and only then the `file://` fallback.
+ */
+export function useAttachmentThumbnail(attachment: ChatTurnAttachment): string {
+  const immediate = attachmentPreviewSource(attachment);
+  const needsBridge = !attachment.previewUrl || !attachment.previewUrl.trim();
+  const [loaded, setLoaded] = useState<string | null>(null);
+  useEffect(() => {
+    if (!needsBridge) {
+      setLoaded(null);
+      return;
+    }
+    let alive = true;
+    void readLocalImagePreview(attachment.path).then((value) => {
+      if (alive && value) {
+        setLoaded(value);
+      }
+    });
+    return () => {
+      alive = false;
+    };
+  }, [needsBridge, attachment.path]);
+  return loaded ?? immediate;
+}
+
+/**
  * Strip a legacy `[附件]\n- ...\n\n` prefix from a stored question and recover
  * the attachments it described, so raw `[附件]` text never reaches the bubble.
  */
@@ -1691,6 +2446,37 @@ export function splitLegacyAttachmentPrefix(question: string): {
   const trimmedStart = source.replace(/^\s+/, "");
   if (!trimmedStart.startsWith(LEGACY_ATTACHMENT_HEADER)) {
     return { text: source, attachments: [] };
+  }
+  const afterHeader = trimmedStart.slice(LEGACY_ATTACHMENT_HEADER.length);
+  // Single-line legacy shape: `[附件] - IMG_0044.JPG D:\Pictures\IMG_0044.JPG question`
+  // (older persisted sessions wrote the whole block on one line, usually with
+  // spaces instead of newlines). Header-dash tokens are attachment entries and
+  // the first token that does not look like a file path starts the question.
+  if (!/^\s*(\r?\n|$)/.test(afterHeader) && /^\s*-/.test(afterHeader)) {
+    const tokens = afterHeader.split(/\s+/).filter(Boolean);
+    const entries: string[] = [];
+    let cursor = 0;
+    for (; cursor < tokens.length; cursor += 1) {
+      const token = tokens[cursor];
+      if (token.startsWith("-")) {
+        const entry = token.replace(/^-\s*/, "");
+        if (entry) {
+          entries.push(entry);
+        }
+        continue;
+      }
+      if (isAttachmentEntryToken(token)) {
+        entries.push(token);
+        continue;
+      }
+      break;
+    }
+    if (entries.length > 0) {
+      return {
+        text: tokens.slice(cursor).join(" ").trim(),
+        attachments: legacyAttachmentsFromEntries(entries),
+      };
+    }
   }
   const lines = trimmedStart.split(/\r?\n/);
   // Line 0 is the header; every following `- ` line is an attachment entry.
@@ -1710,8 +2496,29 @@ export function splitLegacyAttachmentPrefix(question: string): {
   if (entries.length === 0) {
     return { text: source, attachments: [] };
   }
-  const attachments: ChatTurnAttachment[] = entries.map((entry, index) => {
-    // `name (absolute path)` is the shape `withAttachmentContext` writes.
+  return {
+    text: lines.slice(cursor).join("\n").trim(),
+    attachments: legacyAttachmentsFromEntries(entries),
+  };
+}
+
+/** True for a token that reads like an attachment path or `name (path)` pair. */
+function isAttachmentEntryToken(token: string): boolean {
+  if (!token || token.startsWith("[") || token.includes("，") || token.includes("。")) {
+    return false;
+  }
+  if (/^[A-Za-z]:[\\/]/.test(token) || token.startsWith("\\\\") || token.startsWith("/")) {
+    return true;
+  }
+  if (/^\.{0,2}[\\/]/.test(token)) {
+    return true;
+  }
+  return /\.[A-Za-z0-9]{1,6}[)"']?$/.test(token);
+}
+
+/** `name (absolute path)` is the shape `withAttachmentContext` writes. */
+function legacyAttachmentsFromEntries(entries: readonly string[]): ChatTurnAttachment[] {
+  return entries.map((entry, index) => {
     const match = /^(.*?)\s+\((.+)\)$/.exec(entry);
     const name = (match ? match[1] : entry).trim();
     const path = (match ? match[2] : entry).trim();
@@ -1722,7 +2529,6 @@ export function splitLegacyAttachmentPrefix(question: string): {
       isImage: isImageAttachmentPath(path || name),
     };
   });
-  return { text: lines.slice(cursor).join("\n").trim(), attachments };
 }
 
 /** Turn attachments win; recovered legacy entries only fill the gap. */
@@ -1748,14 +2554,14 @@ export function mergeTurnAttachments(
   return merged;
 }
 
-/** Large file-type glyph for a non-image attachment bubble. */
+/** Compact file-type glyph for a non-image attachment bubble. */
 function AttachmentFileGlyph({ name }: { name: string }) {
   const dot = name.lastIndexOf(".");
   const extension = dot >= 0 ? name.slice(dot + 1).toUpperCase().slice(0, 4) : "";
   return (
     <svg
-      width="28"
-      height="28"
+      width="20"
+      height="20"
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
@@ -1771,7 +2577,7 @@ function AttachmentFileGlyph({ name }: { name: string }) {
           x="12"
           y="17.5"
           textAnchor="middle"
-          fontSize="5.4"
+          fontSize="5.6"
           fontWeight="700"
           fill="currentColor"
           stroke="none"
@@ -1785,6 +2591,29 @@ function AttachmentFileGlyph({ name }: { name: string }) {
         </>
       )}
     </svg>
+  );
+}
+
+/** One `42x42` image thumbnail with its lazily loaded local-file preview. */
+function AttachmentThumb({
+  attachment,
+  onOpen,
+}: {
+  attachment: ChatTurnAttachment;
+  onOpen?: (attachment: ChatTurnAttachment) => void;
+}) {
+  const source = useAttachmentThumbnail(attachment);
+  return (
+    <button
+      type="button"
+      className="lunac-turn__att-thumb"
+      data-testid="turn-attachment-thumb"
+      aria-label={`预览图片 ${attachment.name}`}
+      title={attachment.path || attachment.name}
+      onClick={() => onOpen?.(attachment)}
+    >
+      <img src={source} alt={attachment.name} width={42} height={42} />
+    </button>
   );
 }
 
@@ -1808,19 +2637,7 @@ export function TurnAttachments({ attachments, onOpenImage, onOpenFile }: TurnAt
         const key = attachment.id ?? `${attachment.path}:${index}`;
         const title = attachment.path || attachment.name;
         if (attachment.isImage) {
-          return (
-            <button
-              key={key}
-              type="button"
-              className="lunac-turn__att-thumb"
-              data-testid="turn-attachment-thumb"
-              aria-label={`预览图片 ${attachment.name}`}
-              title={title}
-              onClick={() => onOpenImage?.(attachment)}
-            >
-              <img src={attachmentPreviewSource(attachment)} alt={attachment.name} />
-            </button>
-          );
+          return <AttachmentThumb key={key} attachment={attachment} onOpen={onOpenImage} />;
         }
         return (
           <button
@@ -1850,6 +2667,7 @@ export interface ChatImageLightboxProps {
 
 /** Floating image preview INSIDE the chat area; Esc or `×` closes it. */
 export function ChatImageLightbox({ attachment, onClose }: ChatImageLightboxProps) {
+  const source = useAttachmentThumbnail(attachment);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -1883,7 +2701,7 @@ export function ChatImageLightbox({ attachment, onClose }: ChatImageLightboxProp
           </button>
         </header>
         <div className="lunac-chat-lightbox__stage">
-          <img src={attachmentPreviewSource(attachment)} alt={attachment.name} />
+          <img src={source} alt={attachment.name} />
         </div>
         <div className="lunac-chat-lightbox__path" title={attachment.path}>
           {attachment.path}
@@ -1898,6 +2716,7 @@ function TurnView({
   onOpenFile,
   onOpenUrl,
   onOpenDiff,
+  onOpenCard,
   onOpenAttachmentFile,
   onCopy,
   onFork,
@@ -1905,20 +2724,43 @@ function TurnView({
 }: TurnViewProps) {
   const answer = useThrottledText(turn.answer, !turn.completed);
   const actions = turnActions(turn);
+  /** Every file-shaped click becomes a typed `file` target when a host listens. */
+  const openFileCard = (path: string) => {
+    if (onOpenCard) {
+      onOpenCard({ type: "file", target: path });
+      return;
+    }
+    onOpenFile?.(path);
+  };
+  /** Markdown paths infer directory vs file; explicit cards pass `file`. */
+  const openInferredCard = (path: string) => {
+    if (onOpenCard) {
+      onOpenCard(inferCardTarget(path));
+      return;
+    }
+    onOpenFile?.(path);
+  };
+  const openDiffCard = (path: string, line?: number) => {
+    if (onOpenCard) {
+      onOpenCard({ type: "file", target: path, line });
+      return;
+    }
+    onOpenDiff?.(path, line);
+  };
   const cleaned = splitLegacyAttachmentPrefix(turn.user ?? "");
   const attachments = mergeTurnAttachments(turn.attachments, cleaned.attachments);
   const [lightbox, setLightbox] = useState<ChatTurnAttachment | null>(null);
-  const stats: string[] = [];
-  if (turn.tokens !== undefined) {
-    stats.push(`${Math.max(0, Math.round(turn.tokens))} tokens`);
-  }
-  if (turn.tokensPerSecond !== undefined) {
-    stats.push(`${turn.tokensPerSecond.toFixed(1)} tok/s`);
-  }
-  const elapsed = formatElapsed(turn.elapsedMs);
-  if (elapsed) {
-    stats.push(elapsed);
-  }
+  // Answer-toolbar stats: numbers + unit only, empty pills are omitted.
+  const tokenText = formatTokenCount(turn.totalTokens ?? turn.tokens);
+  const speedText =
+    turn.tokensPerSec !== undefined && Number.isFinite(turn.tokensPerSec)
+      ? `${turn.tokensPerSec.toFixed(1)} tok/s`
+      : turn.tokensPerSecond !== undefined && Number.isFinite(turn.tokensPerSecond)
+        ? `${turn.tokensPerSecond.toFixed(1)} tok/s`
+        : "";
+  const durationText = formatElapsed(turn.durationMs ?? turn.elapsedMs);
+  const timelineSteps = turn.timelineSteps ?? [];
+  const hasTimeline = timelineSteps.length > 0;
 
   return (
     <article
@@ -1938,44 +2780,113 @@ function TurnView({
       {lightbox ? (
         <ChatImageLightbox attachment={lightbox} onClose={() => setLightbox(null)} />
       ) : null}
-      <InStreamThinking thinking={turn.thinking} completed={Boolean(turn.completed)} />
+      {hasTimeline ? null : (
+        <InStreamThinking thinking={turn.thinking} completed={Boolean(turn.completed)} />
+      )}
+      {hasTimeline ? (
+        <ChatTimeline
+          steps={timelineSteps}
+          running={!turn.completed}
+          onOpenFile={openFileCard}
+          onOpenDiff={openDiffCard}
+          onOpenCard={onOpenCard}
+        />
+      ) : null}
       {turn.error ? <ChatErrorCard error={turn.error} onRetry={onRetryError} /> : null}
       {turn.processCount && turn.processCount > 0 ? (
         <TurnProcessCollapse count={turn.processCount}>{turn.process}</TurnProcessCollapse>
       ) : null}
-      <ActionStream
-        actions={actions}
-        onOpenDiff={(path, line) => onOpenDiff?.(path, line)}
-      />
+      {hasTimeline ? null : (
+        <TurnWorkSummary
+          actions={actions}
+          running={!turn.completed}
+          durationMs={turn.durationMs ?? turn.elapsedMs}
+          onOpenDiff={openDiffCard}
+          onOpenCard={onOpenCard}
+        />
+      )}
       {turn.todos && turn.todos.length > 0 ? (
         <InlineTodoCard todos={turn.todos} streaming={!turn.completed} />
       ) : null}
       <div className="lunac-chat-turn__answer">
-        <ChatMarkdown text={answer} onOpenFile={onOpenFile} onOpenUrl={onOpenUrl} />
+        <ChatMarkdown
+          text={answer}
+          onOpenFile={openInferredCard}
+          onOpenUrl={(url) => {
+            if (onOpenCard) {
+              onOpenCard({ type: "url", target: url });
+              return;
+            }
+            onOpenUrl?.(url);
+          }}
+        />
       </div>
       {turn.files && turn.files.length > 0 ? (
-        <TurnChangedFilesDrawer files={turn.files} onOpenFile={onOpenFile} />
+        <TurnChangedFiles files={turn.files} onOpenFile={openFileCard} />
       ) : null}
       {turn.completed ? (
-        <footer className="lunac-chat-turn__footer">
+        <footer className="lunac-chat-turn__toolbar" data-testid="turn-toolbar" role="toolbar" aria-label="回答操作">
           <button
             type="button"
-            className="lunac-chat-turn__footer-action"
-            aria-label={`复制回答 ${turn.id}`}
+            className="lunac-chat-turn__tool"
+            aria-label="复制"
+            title="复制"
             onClick={() => onCopy?.(turn)}
           >
-            复制
+            <svg
+              width="13"
+              height="13"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <rect x="9" y="9" width="11" height="11" rx="2" />
+              <path d="M5 15V5a2 2 0 0 1 2-2h8" />
+            </svg>
           </button>
           <button
             type="button"
-            className="lunac-chat-turn__footer-action"
-            aria-label={`分叉回答 ${turn.id}`}
+            className="lunac-chat-turn__tool"
+            aria-label="分支"
+            title="分支"
             onClick={() => onFork?.(turn)}
           >
-            分支
+            <svg
+              width="13"
+              height="13"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="6" cy="5" r="2.2" />
+              <circle cx="6" cy="19" r="2.2" />
+              <circle cx="18" cy="9" r="2.2" />
+              <path d="M6 7.2v9.6" />
+              <path d="M18 11.2c0 3-2.4 4.4-5.4 4.8" />
+            </svg>
           </button>
-          {stats.length > 0 ? (
-            <span className="lunac-chat-turn__stats">· {stats.join(" · ")}</span>
+          {tokenText ? (
+            <span className="lunac-chat-turn__stat" data-testid="turn-stat-tokens">
+              {tokenText}
+            </span>
+          ) : null}
+          {speedText ? (
+            <span className="lunac-chat-turn__stat" data-testid="turn-stat-speed">
+              {speedText}
+            </span>
+          ) : null}
+          {durationText ? (
+            <span className="lunac-chat-turn__stat" data-testid="turn-stat-duration">
+              {durationText}
+            </span>
           ) : null}
         </footer>
       ) : null}
@@ -1990,12 +2901,15 @@ const MemoizedTurn = memo(
     previous.turn.revision === next.turn.revision &&
     previous.sessionId === next.sessionId &&
     previous.onOpenDiff === next.onOpenDiff &&
+    previous.onOpenCard === next.onOpenCard &&
     previous.onOpenAttachmentFile === next.onOpenAttachmentFile &&
     previous.onRetryError === next.onRetryError &&
     previous.turn.user === next.turn.user &&
     previous.turn.attachments === next.turn.attachments &&
     previous.turn.answer === next.turn.answer &&
+    previous.turn.timelineSteps === next.turn.timelineSteps &&
     previous.turn.todos === next.turn.todos &&
+    previous.turn.files === next.turn.files &&
     previous.turn.completed === next.turn.completed,
 );
 
@@ -2006,6 +2920,9 @@ export function ChatStream({
   hasEarlier = false,
   loadingEarlier = false,
   onLoadEarlier,
+  workspaceRoot = "",
+  onOpenCard,
+  onOpenCommand,
   onOpenFile,
   onOpenUrl,
   onOpenDiff,
@@ -2117,6 +3034,25 @@ export function ChatStream({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [selection]);
 
+  /**
+   * One router for every clickable card. A Preview host owns the final
+   * file/directory/symbol/command/url routing; without one the legacy callbacks
+   * keep working unchanged.
+   */
+  const navigateCard = useCallback(
+    (target: CardTarget) => {
+      dispatchCardTarget(target, {
+        workspaceRoot,
+        onOpenCard,
+        onOpenFile,
+        onOpenDiff,
+        onOpenUrl,
+        onOpenCommand,
+      });
+    },
+    [workspaceRoot, onOpenCard, onOpenFile, onOpenDiff, onOpenUrl, onOpenCommand],
+  );
+
   if (!visible) {
     return null;
   }
@@ -2174,6 +3110,7 @@ export function ChatStream({
               onOpenFile={onOpenFile}
               onOpenUrl={onOpenUrl}
               onOpenDiff={onOpenDiff}
+              onOpenCard={navigateCard}
               onOpenAttachmentFile={onOpenAttachmentFile}
               onCopy={onCopy}
               onFork={onFork}
@@ -2187,6 +3124,7 @@ export function ChatStream({
               onOpenFile={onOpenFile}
               onOpenUrl={onOpenUrl}
               onOpenDiff={onOpenDiff}
+              onOpenCard={navigateCard}
               onOpenAttachmentFile={onOpenAttachmentFile}
               onCopy={onCopy}
               onFork={onFork}
