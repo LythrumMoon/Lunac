@@ -3535,7 +3535,7 @@ impl Cfg {
         let endpoint = format!("{}/v1/messages", base.trim_end_matches('/'));
         let client = build_http_client(&endpoint, CONNECT_TIMEOUT_SECS, REQUEST_TIMEOUT_SECS)?;
 
-        let extra_headers = resolve_extra_headers(&model, &base);
+        let extra_headers = resolve_extra_headers(&model, &base, &token);
 
         Ok(Self {
             client,
@@ -3765,23 +3765,47 @@ fn with_default_extra_headers(
     headers: Vec<(String, String)>,
     base_url: &str,
     session: &str,
+    token: &str,
 ) -> Vec<(String, String)> {
     if !base_url.to_ascii_lowercase().contains("opencode.ai") {
         return headers;
     }
-    if headers
+    let mut out = headers;
+    // OpenCode Go 的鉴权口只认 `x-api-key`；Anthropic 兼容层的其它实现只认
+    // `authorization: Bearer`（主请求照旧发它）。两个一起发，两种网关都能过；
+    // 用户已显式配了 `x-api-key` 就用他的，不覆盖。
+    if !out
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("x-api-key"))
+    {
+        out.push(("x-api-key".to_string(), token.to_string()));
+    }
+    if out
         .iter()
         .any(|(name, _)| name.eq_ignore_ascii_case("x-opencode-session"))
     {
-        return headers;
+        // 配置永远优先：会话头用用户的，但 `x-api-key` 仍保留（下面 push 过的那条）。
+        return out;
     }
-    let mut out = headers;
-    out.push(("x-opencode-session".to_string(), session.to_string()));
+    out.push(("x-opencode-session".to_string(), oc_session_id(session)));
     out
 }
 
+/// 值形态 `ses_<session_id>`：opencode 只认自家前缀的会话 id，裸 id 等于没带。
+///
+/// 前缀在这里加，不动 [`session_id`] —— 那个 id 同时是日志 / 检查点 /
+/// `system/init` 的归因字段，改它会连带改掉这些既有口径。
+fn oc_session_id(session: &str) -> String {
+    let bare = session.strip_prefix("sess_").unwrap_or(session);
+    if bare.starts_with("ses_") {
+        bare.to_string()
+    } else {
+        format!("ses_{bare}")
+    }
+}
+
 /// 本次运行的附加头：占位符已替换，拿不到值的整条丢弃。
-fn resolve_extra_headers(model: &str, base_url: &str) -> Vec<(String, String)> {
+fn resolve_extra_headers(model: &str, base_url: &str, token: &str) -> Vec<(String, String)> {
     let session = session_id();
     let headers: Vec<(String, String)> = raw_extra_headers()
         .iter()
@@ -3795,7 +3819,7 @@ fn resolve_extra_headers(model: &str, base_url: &str) -> Vec<(String, String)> {
             }
         })
         .collect();
-    with_default_extra_headers(headers, base_url, session)
+    with_default_extra_headers(headers, base_url, session, token)
 }
 
 /// 发往模型端点的 POST 构造器（摘要 / 复盘 / 主请求共用同一个客户端与端点）。
@@ -3813,7 +3837,7 @@ fn model_post(cfg: &Cfg) -> reqwest::blocking::RequestBuilder {
 #[cfg(test)]
 mod extra_headers_tests {
     use super::{
-        parse_extra_headers, read_extra_headers_from, substitute_placeholders,
+        oc_session_id, parse_extra_headers, read_extra_headers_from, substitute_placeholders,
         with_default_extra_headers,
     };
 
@@ -3917,42 +3941,60 @@ mod extra_headers_tests {
     }
 
     /// BE-1 P0-3：`opencode.ai` 端点自动补会话头；已有同名头时不重复；其它端点不注入。
+    ///
+    /// Dogfood-1：会话值必须是 `ses_<id>`，并同时带上 `x-api-key`（OpenCode Go 的鉴权口）；
+    /// 非 opencode 端点这两条都不加 —— 其它供应商的请求要逐字节不变。
     #[test]
     fn injects_opencode_session_only_when_missing_and_matching_endpoint() {
         let got = with_default_extra_headers(
             vec![("x-other".to_string(), "v".to_string())],
             "https://OpenCode.ai/inference/go",
-            "sess-123",
+            "sess_123",
+            "tok-9",
         );
         assert_eq!(
             got,
             vec![
                 ("x-other".to_string(), "v".to_string()),
-                ("x-opencode-session".to_string(), "sess-123".to_string()),
+                ("x-api-key".to_string(), "tok-9".to_string()),
+                ("x-opencode-session".to_string(), "ses_123".to_string()),
             ]
         );
 
-        // 已经显式配置（大小写不敏感）⇒ 不重复添加，保留用户的值。
+        // 已经显式配置（大小写不敏感）⇒ 会话头保留用户的，`x-api-key` 仍补上。
         let configured = vec![("X-OpenCode-Session".to_string(), "user-value".to_string())];
         assert_eq!(
             with_default_extra_headers(
                 configured.clone(),
                 "https://opencode.ai/inference/go",
-                "sess-123"
+                "sess_123",
+                "tok-9",
             ),
-            configured
+            vec![
+                ("X-OpenCode-Session".to_string(), "user-value".to_string()),
+                ("x-api-key".to_string(), "tok-9".to_string()),
+            ]
         );
 
-        // 非 opencode 端点（DeepSeek）⇒ 原样返回，不注入。
+        // 非 opencode 端点（DeepSeek）⇒ 原样返回，两条都不注入。
         let deepseek = vec![("x-other".to_string(), "v".to_string())];
         assert_eq!(
             with_default_extra_headers(
                 deepseek.clone(),
                 "https://api.deepseek.com",
-                "sess-123"
+                "sess_123",
+                "tok-9",
             ),
             deepseek
         );
+    }
+
+    /// 会话 id 前缀归一：`sess_…` 换成 `ses_…`，已经是 `ses_…` 的不再叠加。
+    #[test]
+    fn opencode_session_id_is_prefixed_once() {
+        assert_eq!(oc_session_id("sess_42_1700000000000"), "ses_42_1700000000000");
+        assert_eq!(oc_session_id("ses_42"), "ses_42");
+        assert_eq!(oc_session_id("42"), "ses_42");
     }
 }
 

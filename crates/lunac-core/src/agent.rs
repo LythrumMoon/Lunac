@@ -821,7 +821,20 @@ pub fn agent_endpoint(api_url: &str, explicit: &str) -> String {
     if root.is_empty() {
         return String::new();
     }
+    // OpenCode Go（`https://opencode.ai/zen/go`）：这套网关的 Anthropic 兼容接口就挂在
+    // `/zen/go` 本身，**没有** `/anthropic` 后缀 —— 沿用通用规则会拼出
+    // `.../zen/go/anthropic`（404）。它是「base 直接就是端点」的特例，
+    // 所以在这里提前返回，其余供应商的口径逐字节不变。
+    if is_opencode_go(root) {
+        return "https://opencode.ai/zen/go".to_string();
+    }
     format!("{root}/anthropic")
+}
+
+/// `…/zen/go` 结尾（大小写不敏感）且已带 scheme ⇒ 是 OpenCode Go 的 base。
+fn is_opencode_go(root: &str) -> bool {
+    let lower = root.to_ascii_lowercase();
+    lower.contains("://") && lower.trim_end_matches('/').ends_with("/zen/go")
 }
 
 /// 常驻进程与 cron 单发共用的启动信息。
@@ -1949,6 +1962,30 @@ mod tests {
         );
         // 空 url 不会拼出 "/anthropic"。
         assert_eq!(agent_endpoint("", ""), "");
+    }
+
+    /// OpenCode Go：base 本身**就是**端点，不追加 `/anthropic`；带不带 `/v1`、尾斜杠、
+    /// 大小写都得归一成同一个 `https://opencode.ai/zen/go`。
+    #[test]
+    fn endpoint_opencode_zen_go_has_no_anthropic_suffix() {
+        for raw in [
+            "https://opencode.ai/zen/go",
+            "https://opencode.ai/zen/go/",
+            "https://opencode.ai/zen/go/v1",
+            "https://opencode.ai/zen/go/v1/",
+            "  https://OpenCode.ai/zen/go/  ",
+        ] {
+            assert_eq!(
+                agent_endpoint(raw, ""),
+                "https://opencode.ai/zen/go",
+                "{raw} 应归一成 zen/go 端点"
+            );
+        }
+        // 同级但不同路径的 opencode 端点仍走通用规则（不能把整家都当 zen/go）。
+        assert_eq!(
+            agent_endpoint("https://opencode.ai/inference/go", ""),
+            "https://opencode.ai/inference/go/anthropic"
+        );
     }
 
     #[test]
