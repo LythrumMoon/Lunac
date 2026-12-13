@@ -1020,6 +1020,30 @@ export function ChatInputCard({
         </div>
       ) : null}
 
+      <textarea
+        className="lunac-input-card__textarea"
+        aria-label="消息"
+        rows={minLines}
+        value={value}
+        placeholder="随便问..."
+        onChange={(event) => onChange(event.target.value)}
+        onPaste={(event) => {
+          const files = filesFromClipboard(event.clipboardData);
+          if (files.length === 0) {
+            return;
+          }
+          event.stopPropagation();
+          event.preventDefault();
+          ingestFiles(files);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && !event.shiftKey) {
+            event.preventDefault();
+            send();
+          }
+        }}
+      />
+
       <div
         className="lunac-input-card__dualslot"
         data-testid="composer-usage-bar"
@@ -1171,30 +1195,6 @@ export function ChatInputCard({
           ) : null}
         </div>
       </div>
-
-      <textarea
-        className="lunac-input-card__textarea"
-        aria-label="消息"
-        rows={minLines}
-        value={value}
-        placeholder="随便问..."
-        onChange={(event) => onChange(event.target.value)}
-        onPaste={(event) => {
-          const files = filesFromClipboard(event.clipboardData);
-          if (files.length === 0) {
-            return;
-          }
-          event.stopPropagation();
-          event.preventDefault();
-          ingestFiles(files);
-        }}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" && !event.shiftKey) {
-            event.preventDefault();
-            send();
-          }
-        }}
-      />
 
       <div className="lunac-input-card__toolbar">
         <button
