@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.useFakeTimers();
@@ -214,11 +214,12 @@ describe("waitForTerminalSession", () => {
       },
     );
     expect(result).toBe("open");
-    expect(ensureSession).not.toHaveBeenCalled();
-    expect(reconnect).not.toHaveBeenCalled();
+    // `ensureSession` runs first, then the socket connects (Bug 8).
+    expect(ensureSession).toHaveBeenCalledTimes(1);
+    expect(reconnect).toHaveBeenCalledTimes(1);
   });
 
-  it("starts the PTY and reconnects when the socket never opened", async () => {
+  it("starts the PTY, then retries the socket when it never opened", async () => {
     const ensureSession = vi.fn().mockResolvedValue(undefined);
     const reconnect = vi.fn();
     const result = await waitForTerminalSession(
@@ -227,9 +228,9 @@ describe("waitForTerminalSession", () => {
       reconnect,
       async () => undefined,
     );
-    expect(result).toBe("restarted");
+    expect(result).toBe("retried");
     expect(ensureSession).toHaveBeenCalledTimes(1);
-    expect(reconnect).toHaveBeenCalledTimes(1);
+    expect(reconnect).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -299,6 +300,25 @@ describe("TerminalView", () => {
     sockets.at(-1)!.emitOpen();
   });
 
+  it("labels a piped session instead of pretending it is a real console", async () => {
+    const ensureSession = vi
+      .fn()
+      .mockResolvedValue({ mode: "pipes", warning: "伪终端无任何输出，已改用管道模式" });
+    // jsdom 里全局开着 fake timers，`findBy*` 的轮询会卡住，settle() 之后同步取。
+    setup({ ensureSession });
+    await settle();
+    const notice = screen.queryByTestId("terminal-mode-notice");
+    expect(notice).not.toBeNull();
+    expect(notice?.textContent).toContain("管道模式");
+  });
+
+  it("shows no mode notice for a real pseudo console", async () => {
+    const ensureSession = vi.fn().mockResolvedValue({ mode: "conpty", warning: "" });
+    setup({ ensureSession });
+    await settle();
+    expect(screen.queryByTestId("terminal-mode-notice")).toBeNull();
+  });
+
   it("reports new cols/rows when ResizeObserver fires", async () => {
     const { terminal, sockets, triggerResize } = setup();
     await settle();
@@ -358,7 +378,10 @@ describe("TerminalView", () => {
     expect(section.tabIndex).toBe(-1);
 
     const before = terminal.focused;
-    fireEvent.mouseDown(section);
+    // Wave 3: mousedown must NOT call preventDefault -- cancelling xterm's own
+    // handler breaks focus retention and Chinese IME composition.
+    const notPrevented = fireEvent.mouseDown(section);
+    expect(notPrevented).toBe(true);
     expect(terminal.focused).toBe(before + 1);
     fireEvent.click(section);
     expect(terminal.focused).toBe(before + 2);

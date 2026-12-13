@@ -1664,6 +1664,81 @@ pub fn defs(disallowed: &[String]) -> Vec<Value> {
         }));
     }
 
+    // Wave 3 P-TERM-1：模型侧持久交互会话（双通道）。
+    //
+    // **刻意不进 `CleanCore` 顶层数组**（`harness::CLEAN_CORE_TOOL_NAMES` 仍然只有
+    // 5 颗原语 + `ToolGateway`）：模型必须经 `ToolGateway(op="help"|"call")` 按需
+    // 调用，静态前缀逐字节不变，Prompt Cache 不受影响。无状态原子命令仍走
+    // `Cmd` / `PowerShell`（OS 沙箱）；这组只负责「保持一个活会话」。
+    all.push(json!({
+        "name": "TerminalStart",
+        "description": "Start (or replace) a persistent interactive terminal session. Unlike \
+            Cmd/PowerShell (one-shot, sandboxed), the session keeps its cwd, variables and \
+            scrollback between calls. Use TerminalWrite to type, TerminalRead for a clean \
+            ANSI-stripped snapshot, TerminalResize to report size, TerminalStop to close. \
+            The preview pane can take over the same session id at any time.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Session id (default \"default\")" },
+                "shell": { "type": "string", "description": "cmd / powershell / bash / zsh / sh / pwsh (host default when omitted)" },
+                "cwd": { "type": "string", "description": "Absolute or workspace-relative working directory" },
+                "cols": { "type": "integer", "description": "Initial columns (20-400, default 120)" },
+                "rows": { "type": "integer", "description": "Initial rows (5-200, default 30)" }
+            }
+        }
+    }));
+    all.push(json!({
+        "name": "TerminalWrite",
+        "description": "Type into a persistent terminal session. Send text and a trailing newline \
+            (\\n is normalized to \\r\\n) to run a command. Backspace \\x7f is handled by the local \
+            line editor; Ctrl+C (\\x03) interrupts the current line.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Session id (default \"default\")" },
+                "data": { "type": "string", "description": "Text to write (include a newline to execute)" }
+            },
+            "required": ["data"]
+        }
+    }));
+    all.push(json!({
+        "name": "TerminalRead",
+        "description": "Drain and return the new output of a persistent terminal session with ANSI \
+            escape sequences stripped, so it is safe to reason about. Returns a clean snapshot, not \
+            the raw VT stream the preview pane receives.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Session id (default \"default\")" }
+            }
+        }
+    }));
+    all.push(json!({
+        "name": "TerminalResize",
+        "description": "Report the current terminal size to a persistent session after a panel \
+            resize. Shells without a real console accept it as a no-op.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Session id (default \"default\")" },
+                "cols": { "type": "integer", "description": "Columns (20-400)" },
+                "rows": { "type": "integer", "description": "Rows (5-200)" }
+            },
+            "required": ["cols", "rows"]
+        }
+    }));
+    all.push(json!({
+        "name": "TerminalStop",
+        "description": "Close a persistent terminal session and kill its shell process.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Session id (default \"default\")" }
+            }
+        }
+    }));
+
     all.into_iter()
         .filter(|d| {
             let name = d.get("name").and_then(Value::as_str).unwrap_or("");
@@ -2417,6 +2492,12 @@ pub fn needs_approval(name: &str) -> bool {
             // `PowerShell` 完全同级判据 —— 沙箱只是把它关的**更紧**，不改变「一条命令要
             // 在用户机器上跑」这件事；卡上照常带 `bash_safety` 的危险命令清单。
             | "SandboxExec"
+            // Wave 3 P-TERM-1 持久交互会话：与 `Cmd` / `PowerShell` 同级 ——
+            // 起 shell / 往里写命令 / 关会话都是在用户机器上动手，必须让用户看见。
+            // `TerminalRead` / `TerminalResize` 只读本地缓冲、不执行命令，免审批。
+            | "TerminalStart"
+            | "TerminalWrite"
+            | "TerminalStop"
             // `ComputerUse`（CMD-041，2026-12-30）**要问**：它起一个**真浏览器**去访问真网址、
             // 并且会往页面里写字、点按钮（可能是转账 / 下单 / 发帖）。判据与 `WebBrowser`
             // 同源（外部出口），但更进一步：「点了什么」的结果在用户看来就是他的操作。
@@ -2493,6 +2574,12 @@ pub fn gated_in_read_only(name: &str) -> bool {
             // 只读档也照跑（`read-only` 档位正是它的正经用法）⇒ 必须走这张卡，
             // 否则「只读档静默放行一条命令」就成了绕过审批的旁路。
             | "SandboxExec"
+            // Wave 3 P-TERM-1：持久会话与一次命令同判据 —— 只读档也要让用户看见
+            // 「要起一个能持续执行命令的 shell」。`TerminalRead` / `TerminalResize`
+            // 不执行任何东西，不进这张表。
+            | "TerminalStart"
+            | "TerminalWrite"
+            | "TerminalStop"
             // `ComputerUse`（CMD-041，2026-12-30）：与 `WebBrowser` 同一条外部出口判据，
             // 而且它真的会**改**页面状态（点 / 打字）⇒ 计划相位也不许静默放行。
             | "ComputerUse"
@@ -2626,6 +2713,22 @@ pub fn run(ctx: &Ctx, name: &str, input: &Value) -> Result<String, String> {
         // （AppContainer / 受限令牌 / job_only，三级如实降级）。实时输出与停止按钮走
         // `tool_output` / `shell_control`，与 `Cmd` 同一套（`main.rs` 的注册表按名字放行）。
         "SandboxExec" => sandbox_exec(ctx, input),
+        // Wave 3 P-TERM-1：持久交互会话（经 ToolGateway 按需调用，不在 CleanCore 顶层）。
+        // 起会话 / 键入 / 关闭都是「在用户机器上动手」，只读档 / 计划相位按写类直接拒。
+        "TerminalStart" => match write_blocked(ctx, "TerminalStart") {
+            Some(why) => Err(why),
+            None => terminal_start(ctx, input),
+        },
+        "TerminalWrite" => match write_blocked(ctx, "TerminalWrite") {
+            Some(why) => Err(why),
+            None => terminal_write(input),
+        },
+        "TerminalRead" => terminal_read(input),
+        "TerminalResize" => terminal_resize(input),
+        "TerminalStop" => match write_blocked(ctx, "TerminalStop") {
+            Some(why) => Err(why),
+            None => terminal_stop(input),
+        },
         // ComputerUse（CMD-041，2026-12-30）：后台浏览器。与 `WebBrowser` 的分工是
         // 「一次渲染 vs 一个活会话」；`main.rs` 会为首次落地发 `preview_open`，
         // 让预览窗自动切到那一帧。会话号写进结果的收尾行，方便多会话时对账。
@@ -5397,6 +5500,373 @@ fn apply_patch(ctx: &Ctx, input: &Value) -> Result<String, String> {
     clear_read_cache(ctx);
     crate::log::info(format!("ApplyPatch {}", patch.paths().join(",")));
     Ok(out)
+}
+
+// ── Terminal*（Wave 3 P-TERM-1：模型侧持久交互会话）──────────────────
+//
+// 双通道口径：
+//   · 前端预览区拿到的是原始 VT 流（`lunac-core::terminal` 的真 PTY）；
+//   · 模型只通过这组工具读 **ANSI 清洗后的快照**，不会把颜色 / 光标序列
+//     当成内容去推理；
+//   · 无状态原子命令（`Cmd` / `PowerShell`）仍是 `CleanCore` 顶层原语并走
+//     Wave 1 的 OS 沙箱；这组会话工具只经 `ToolGateway` 按需调用。
+//
+// 这组工具在 agent 进程内维护一个**轻量持久会话池**（管道 + 行编辑），
+// 与前端真 PTY 用同一套 `id` 语义；用户随时可以在预览区接管同一个会话名。
+
+struct AgentTerminal {
+    child: std::process::Child,
+    stdin: Option<ChildStdin>,
+    /// 管道模式的行缓冲：退格在本地编辑，回车时整行写入。
+    line: String,
+    /// 累积输出（ASCII 字节 + UTF-8），`TerminalRead` 取走并清洗 ANSI。
+    output: Arc<Mutex<String>>,
+    readers: Vec<thread::JoinHandle<()>>,
+    shell: String,
+    cwd: String,
+}
+
+static AGENT_TERMINALS: OnceLock<Mutex<HashMap<String, AgentTerminal>>> = OnceLock::new();
+const AGENT_TERMINAL_MAX: usize = 4;
+const AGENT_TERMINAL_CAP: usize = 256 * 1024;
+
+fn agent_terminals() -> &'static Mutex<HashMap<String, AgentTerminal>> {
+    AGENT_TERMINALS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn terminal_id(input: &Value) -> String {
+    input
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or("default")
+        .to_string()
+}
+
+fn push_agent_output(buffer: &Arc<Mutex<String>>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = buffer.lock() {
+        guard.push_str(text);
+        if guard.len() > AGENT_TERMINAL_CAP {
+            let mut cut = guard.len() - AGENT_TERMINAL_CAP;
+            while cut < guard.len() && !guard.is_char_boundary(cut) {
+                cut += 1;
+            }
+            guard.drain(..cut);
+        }
+    }
+}
+
+fn spawn_agent_reader(
+    mut reader: impl Read + Send + 'static,
+    output: Arc<Mutex<String>>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    let text = String::from_utf8_lossy(&chunk[..read]).into_owned();
+                    push_agent_output(&output, &text);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    })
+}
+
+/// 持久会话的 shell 规格。`cmd` / `powershell` 与前端一致先切 UTF-8；
+/// `cmd` 用 `/Q` 关掉自身回显（本地行编辑器负责唯一一份回显，避免双倍）。
+fn agent_shell_spec(raw: &str) -> (String, Vec<String>, String) {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if cfg!(windows) {
+        match normalized.as_str() {
+            "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" => (
+                "powershell.exe".to_string(),
+                vec![
+                    "-NoLogo".to_string(),
+                    "-NoExit".to_string(),
+                    "-Command".to_string(),
+                    "[Console]::InputEncoding=[Text.Encoding]::UTF8;\
+                     [Console]::OutputEncoding=[Text.Encoding]::UTF8;\
+                     $OutputEncoding=[Text.Encoding]::UTF8"
+                        .to_string(),
+                ],
+                "powershell".to_string(),
+            ),
+            _ => (
+                "cmd.exe".to_string(),
+                vec![
+                    "/Q".to_string(),
+                    "/K".to_string(),
+                    "chcp 65001>nul".to_string(),
+                ],
+                "cmd".to_string(),
+            ),
+        }
+    } else {
+        let shell = match normalized.as_str() {
+            "zsh" => "zsh",
+            "sh" => "sh",
+            "pwsh" | "powershell" => "pwsh",
+            _ => "bash",
+        };
+        let mut args = Vec::new();
+        if shell == "pwsh" {
+            args.push("-NoLogo".to_string());
+        }
+        (shell.to_string(), args, shell.to_string())
+    }
+}
+
+fn terminal_start(ctx: &Ctx, input: &Value) -> Result<String, String> {
+    let id = terminal_id(input);
+    let raw_shell = input.get("shell").and_then(Value::as_str).unwrap_or("");
+    let (program, args, shell) = agent_shell_spec(raw_shell);
+    let cwd = match input.get("cwd").and_then(Value::as_str).map(str::trim) {
+        Some(raw) if !raw.is_empty() => resolve(ctx, raw),
+        _ => effective_cwd(ctx),
+    };
+    if !cwd.is_dir() {
+        return Err(format!("cwd is not a directory: {}", cwd.display()));
+    }
+
+    let mut sessions = agent_terminals().lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(old) = sessions.remove(&id) {
+        kill_agent_terminal(old);
+    }
+    if sessions.len() >= AGENT_TERMINAL_MAX {
+        return Err(format!(
+            "at most {AGENT_TERMINAL_MAX} persistent terminal sessions can be live"
+        ));
+    }
+
+    let mut command = Command::new(&program);
+    command
+        .args(&args)
+        .current_dir(&cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("TERM", "xterm-256color");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("start terminal shell failed: {error}"))?;
+    let pid = child.id();
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let output = Arc::new(Mutex::new(String::new()));
+    let mut readers = Vec::new();
+    if let Some(stdout) = stdout {
+        readers.push(spawn_agent_reader(stdout, Arc::clone(&output)));
+    }
+    if let Some(stderr) = stderr {
+        readers.push(spawn_agent_reader(stderr, Arc::clone(&output)));
+    }
+    let cwd_text = cwd.to_string_lossy().to_string();
+    sessions.insert(
+        id.clone(),
+        AgentTerminal {
+            child,
+            stdin,
+            line: String::new(),
+            output,
+            readers,
+            shell: shell.clone(),
+            cwd: cwd_text.clone(),
+        },
+    );
+    Ok(format!(
+        "[terminal {id}] started\nshell={shell}\npid={pid}\ncwd={cwd_text}\n\
+         keep the session id; TerminalWrite to run, TerminalRead for a clean snapshot."
+    ))
+}
+
+/// 管道行编辑：`\x7f` / `\x08` 退格、`\r` / `\n` 回车、Ctrl+C 直达。
+fn agent_line_input(line: &mut String, data: &str) -> String {
+    let mut send = String::new();
+    let mut last_cr = false;
+    for ch in data.chars() {
+        match ch {
+            '\r' => {
+                send.push_str(line);
+                send.push_str("\r\n");
+                line.clear();
+                last_cr = true;
+            }
+            '\n' => {
+                if last_cr {
+                    last_cr = false;
+                } else {
+                    send.push_str(line);
+                    send.push_str("\r\n");
+                    line.clear();
+                }
+            }
+            '\u{7f}' | '\u{8}' => {
+                line.pop();
+                last_cr = false;
+            }
+            control if control.is_control() => {
+                send.push(control);
+                if control == '\u{3}' {
+                    line.clear();
+                }
+                last_cr = false;
+            }
+            printable => {
+                line.push(printable);
+                last_cr = false;
+            }
+        }
+    }
+    send
+}
+
+fn terminal_write(input: &Value) -> Result<String, String> {
+    let id = terminal_id(input);
+    let data = str_arg(input, "data")?;
+    let mut sessions = agent_terminals().lock().unwrap_or_else(|error| error.into_inner());
+    let session = sessions
+        .get_mut(&id)
+        .ok_or_else(|| format!("terminal session not found: {id} (call TerminalStart first)"))?;
+    let send = agent_line_input(&mut session.line, &data);
+    if send.is_empty() {
+        return Ok(format!("[terminal {id}] buffered (no newline yet)"));
+    }
+    let stdin = session
+        .stdin
+        .as_mut()
+        .ok_or_else(|| format!("terminal {id} has no writable stdin"))?;
+    stdin
+        .write_all(send.as_bytes())
+        .and_then(|_| stdin.flush())
+        .map_err(|error| format!("write terminal {id} failed: {error}"))?;
+    Ok(format!("[terminal {id}] wrote {} byte(s)", send.len()))
+}
+
+fn terminal_read(input: &Value) -> Result<String, String> {
+    let id = terminal_id(input);
+    let mut sessions = agent_terminals().lock().unwrap_or_else(|error| error.into_inner());
+    let session = sessions
+        .get_mut(&id)
+        .ok_or_else(|| format!("terminal session not found: {id} (call TerminalStart first)"))?;
+    let data = {
+        let mut buffer = session
+            .output
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        std::mem::take(&mut *buffer)
+    };
+    let alive = session
+        .child
+        .try_wait()
+        .map(|status| status.is_none())
+        .unwrap_or(false);
+    let clean = strip_ansi(&data);
+    let body = if clean.trim().is_empty() {
+        "(no new output)"
+    } else {
+        clean.trim_end()
+    };
+    Ok(format!(
+        "[terminal {id} alive={alive} shell={} cwd={}]\n{body}",
+        session.shell, session.cwd
+    ))
+}
+
+fn terminal_resize(input: &Value) -> Result<String, String> {
+    let id = terminal_id(input);
+    let cols = input.get("cols").and_then(Value::as_u64).unwrap_or(120).clamp(20, 400);
+    let rows = input.get("rows").and_then(Value::as_u64).unwrap_or(30).clamp(5, 200);
+    let sessions = agent_terminals().lock().unwrap_or_else(|error| error.into_inner());
+    if !sessions.contains_key(&id) {
+        return Err(format!("terminal session not found: {id}"));
+    }
+    Ok(format!(
+        "[terminal {id}] resize acknowledged (cols={cols}, rows={rows}; \
+         pipe sessions have no console geometry)"
+    ))
+}
+
+fn terminal_stop(input: &Value) -> Result<String, String> {
+    let id = terminal_id(input);
+    let session = {
+        let mut sessions = agent_terminals().lock().unwrap_or_else(|error| error.into_inner());
+        sessions.remove(&id)
+    };
+    match session {
+        Some(session) => {
+            kill_agent_terminal(session);
+            Ok(format!("[terminal {id}] stopped"))
+        }
+        None => Ok(format!("[terminal {id}] was not running")),
+    }
+}
+
+fn kill_agent_terminal(mut session: AgentTerminal) {
+    session.stdin.take();
+    let _ = session.child.kill();
+    let _ = session.child.wait();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    for reader in session.readers {
+        while !reader.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if reader.is_finished() {
+            let _ = reader.join();
+        }
+    }
+}
+
+/// 去掉 CSI / OSC / 其它 ANSI 转义与 C0 控制符，只留可读文本。
+/// 保留 `\n` / `\r` / `\t`，所以模型看到的换行结构与终端一致。
+fn strip_ansi(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == 0x1b {
+            index += 1;
+            match bytes.get(index).copied() {
+                Some(b'[') => {
+                    index += 1;
+                    while index < bytes.len() && !(0x40..=0x7e).contains(&bytes[index]) {
+                        index += 1;
+                    }
+                    index += 1;
+                }
+                Some(b']') => {
+                    index += 1;
+                    while index < bytes.len() && bytes[index] != 0x07 {
+                        index += 1;
+                    }
+                    index += 1;
+                }
+                Some(b'\\') => index += 1,
+                _ => {}
+            }
+            continue;
+        }
+        if matches!(byte, b'\n' | b'\r' | b'\t') || byte >= 0x20 {
+            out.push(byte);
+        }
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 // ── SandboxExec（CMD-040，2026-12-29）────────────────────────────
@@ -10198,6 +10668,62 @@ mod tests {
         assert!(bad_args.contains("JSON object"), "{bad_args}");
     }
 
+    // ── Wave 3 P-TERM-1：PTY 会话工具只走 ToolGateway ───────────────
+
+    #[test]
+    fn terminal_tools_are_gateway_only_and_reachable() {
+        let pty_tools = [
+            "TerminalStart",
+            "TerminalWrite",
+            "TerminalRead",
+            "TerminalResize",
+            "TerminalStop",
+        ];
+        let all = names(&defs(&[]));
+        for name in pty_tools {
+            assert!(
+                all.contains(&name.to_string()),
+                "{name} must be in the tool registry so ToolGateway can find it"
+            );
+            assert!(
+                tool_gateway_help(name).is_some(),
+                "ToolGateway(op=help) must expose {name}"
+            );
+            assert!(
+                !crate::harness::CLEAN_CORE_TOOL_NAMES.contains(&name),
+                "{name} must NOT bloat the frozen CleanCore top-level array"
+            );
+        }
+        // Command-shaped actions require the approval gate.
+        for name in ["TerminalStart", "TerminalWrite", "TerminalStop"] {
+            assert!(needs_approval(name), "{name} must require approval");
+            assert!(gated_in_read_only(name), "{name} must ask in read-only mode");
+        }
+        assert!(!needs_approval("TerminalRead"));
+        assert!(!needs_approval("TerminalResize"));
+
+        let mut clean = defs(&[]);
+        crate::harness::ToolProfile::CleanCore.retain(&mut clean);
+        let clean_names = names(&clean);
+        for name in pty_tools {
+            assert!(
+                !clean_names.contains(&name.to_string()),
+                "{name} leaked into CleanCore's frozen prefix"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_line_editor_and_ansi_snapshot_are_clean() {
+        let mut line = String::new();
+        assert_eq!(agent_line_input(&mut line, "abc\u{7f}d\r"), "abd\r\n");
+        assert_eq!(agent_line_input(&mut line, "echo hi\n"), "echo hi\r\n");
+        assert_eq!(
+            strip_ansi("\u{1b}[31mred\u{1b}[0m 中文\r\n"),
+            "red 中文\r\n"
+        );
+    }
+
     // ── R4：AI 写契约与自动审批零越界 ──────────────────────────────
 
     #[test]
@@ -11023,10 +11549,12 @@ mod tests {
             "DesktopUi（UIA 语义手，CMD-093）必须在内置工具表里"
         );
         // M2：默认再 +3 件代码符号工具（CodeOutline / FindSymbol / ReadSymbol）。
-        let expected_total = if code_symbols_on() { 48 } else { 45 };
+        // Wave 3 P-TERM-1：再 +5 件持久会话工具（TerminalStart/Write/Read/Resize/Stop）——
+        // 它们只进注册表供 ToolGateway 查找，不改变 CleanCore 顶层冻结数组。
+        let expected_total = if code_symbols_on() { 53 } else { 50 };
         assert_eq!(
             total, expected_total,
-            "内置工具应为 {expected_total} 件（M1 基线 45 + 可选的 3 件代码符号工具）"
+            "内置工具应为 {expected_total} 件（M1 基线 45 + 3 件代码符号 + 5 件 PTY 会话工具）"
         );
         if code_symbols_on() {
             for name in ["CodeOutline", "FindSymbol", "ReadSymbol"] {

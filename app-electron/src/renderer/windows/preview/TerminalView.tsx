@@ -83,6 +83,16 @@ export interface TerminalSocketLike {
 
 export type TerminalSocketFactory = (url: string) => TerminalSocketLike;
 
+/**
+ * `POST /api/terminal/start` 的应答摘要。`mode` 为 `pipes` 表示本机伪终端不可用、
+ * daemon 已如实降级为管道模式；这种会话没有真控制台语义（无窗口尺寸、无 Ctrl+C
+ * 信号），界面上必须标出来，不能让它看起来和真终端一样。
+ */
+export interface TerminalSessionInfo {
+  mode?: string;
+  warning?: string;
+}
+
 export interface ResizeObserverLike {
   observe(target: Element): void;
   disconnect(): void;
@@ -145,27 +155,46 @@ export function waitForLayout(): Promise<void> {
  * Makes sure the daemon PTY exists before the socket is expected to deliver
  * output (Bug 8).
  *
- * The socket is created first: if it is (or becomes) open within a frame the
- * running `cmd.exe` is reused untouched. Otherwise `ensureSession`
- * (`POST /api/terminal/start` with `shell: "cmd"`) runs -- the Rust side replaces
- * a same-id session cleanly -- and the socket is re-created once.
+ * `ensureSession` (`POST /api/terminal/start`) must run FIRST: opening the
+ * socket before the session exists made the daemon create a default session on
+ * connect, which then replaced the renderer's `shell` / `cwd` / size. Once the
+ * session is up the socket is created and its `resize` frame carries the real
+ * cols/rows.
  */
 export async function waitForTerminalSession(
   isOpen: () => boolean,
-  ensureSession: () => Promise<void>,
+  ensureSession: () => Promise<TerminalSessionInfo | void>,
   reconnect: () => void,
   sleep: () => Promise<void> = waitForLayout,
-): Promise<"open" | "restarted"> {
-  if (isOpen()) {
-    return "open";
-  }
+): Promise<"open" | "retried"> {
+  await ensureSession();
+  reconnect();
   await sleep();
   if (isOpen()) {
     return "open";
   }
-  await ensureSession();
+  // The PTY exists but the socket still did not open: drop it and retry once,
+  // so a tab never stays on a dead connection (the caller used to restart the
+  // PTY here, which is what replaced the renderer's shell/cwd).
   reconnect();
-  return "restarted";
+  await sleep();
+  return "retried";
+}
+
+/**
+ * Loads an optional xterm addon. Every addon is best-effort: headless / jsdom
+ * hosts have no WebGL2 context, and a missing optional package must never take
+ * the whole terminal down. Failures fall back to xterm's canvas/DOM renderer.
+ */
+async function loadOptionalAddon<T>(
+  loader: () => Promise<T>,
+  attach: (addon: T) => void,
+): Promise<void> {
+  try {
+    attach(await loader());
+  } catch {
+    // Optional addon unavailable: keep the base terminal working.
+  }
 }
 
 async function defaultTerminalFactory(theme: TerminalTheme): Promise<TerminalHandle> {
@@ -186,6 +215,51 @@ async function defaultTerminalFactory(theme: TerminalTheme): Promise<TerminalHan
   });
   const fitAddon = new FitAddon();
   terminal.loadAddon(fitAddon);
+
+  // Unicode 11 widths: CJK / emoji cells line up with Windows Terminal.
+  await loadOptionalAddon(
+    async () => {
+      const { Unicode11Addon } = await import("@xterm/addon-unicode11");
+      return new Unicode11Addon();
+    },
+    (addon) => {
+      terminal.loadAddon(addon);
+      terminal.unicode.activeVersion = "11";
+    },
+  );
+
+  // Clickable http(s) links.
+  await loadOptionalAddon(
+    async () => {
+      const { WebLinksAddon } = await import("@xterm/addon-web-links");
+      return new WebLinksAddon();
+    },
+    (addon) => terminal.loadAddon(addon),
+  );
+
+  // Search addon: kept loaded so future Ctrl+Shift+F wiring does not re-create
+  // the renderer; it has no visible UI until a caller asks to find.
+  await loadOptionalAddon(
+    async () => {
+      const { SearchAddon } = await import("@xterm/addon-search");
+      return new SearchAddon();
+    },
+    (addon) => terminal.loadAddon(addon),
+  );
+
+  // WebGL renderer with a graceful fallback: a lost/absent context (jsdom,
+  // software rendering, remote desktop) simply leaves the canvas renderer on.
+  await loadOptionalAddon(
+    async () => {
+      const { WebglAddon } = await import("@xterm/addon-webgl");
+      return new WebglAddon();
+    },
+    (addon) => {
+      addon.onContextLoss(() => addon.dispose());
+      terminal.loadAddon(addon);
+    },
+  );
+
   return {
     open: (element) => terminal.open(element),
     write: (data) => terminal.write(data),
@@ -239,7 +313,7 @@ export interface TerminalViewProps {
   onExit?: () => void;
   onError?: (message: string) => void;
   /** `POST /api/terminal/start` -- guarantees the PTY before the socket. */
-  ensureSession?: () => Promise<void>;
+  ensureSession?: () => Promise<TerminalSessionInfo | void>;
 }
 
 export function TerminalView({
@@ -261,6 +335,8 @@ export function TerminalView({
   const socketRef = useRef<TerminalSocketLike | null>(null);
   const sizeRef = useRef({ cols: 0, rows: 0 });
   const [ready, setReady] = useState(false);
+  // 降级提示：daemon 报 `mode: "pipes"` 时界面必须说明这不是真伪终端。
+  const [modeNotice, setModeNotice] = useState("");
 
   useEffect(() => {
     let disposed = false;
@@ -389,13 +465,35 @@ export function TerminalView({
       }
       handle.fit?.();
 
-      reconnect();
+      // The PTY has to exist before the socket opens: connecting first let the
+      // daemon create a default session on connect, which discarded the
+      // renderer's `shell` / `cwd` / size (see `waitForTerminalSession`).
       if (ensureSession) {
-        await waitForTerminalSession(
-          () => socket?.readyState === OPEN,
-          ensureSession,
-          reconnect,
-        );
+        // 包一层是为了同时拿到会话信息（伪终端还是管道），标注要给用户看。
+        const recorded: { info?: TerminalSessionInfo } = {};
+        const ensureAndRecord = async () => {
+          const info = await ensureSession();
+          if (info) {
+            recorded.info = info;
+          }
+        };
+        try {
+          await waitForTerminalSession(
+            () => socket?.readyState === OPEN,
+            ensureAndRecord,
+            reconnect,
+          );
+        } catch (error) {
+          onError?.(error instanceof Error ? error.message : String(error));
+          return;
+        }
+        if (!disposed) {
+          const info = recorded.info;
+          const degraded = info?.mode === "pipes";
+          setModeNotice(degraded ? (info?.warning ?? "") || "管道模式（本机伪终端不可用）" : "");
+        }
+      } else {
+        reconnect();
       }
       if (disposed) {
         dropSocket();
@@ -487,8 +585,11 @@ export function TerminalView({
 
   // Never focus the <section>: it has no tabIndex, and stealing the caret back
   // from `.xterm-helper-textarea` is exactly what killed every keystroke.
-  const focusTerminal = (event?: { preventDefault?: () => void }) => {
-    event?.preventDefault?.();
+  //
+  // Do **not** call `preventDefault()` here: xterm's own mousedown handler must
+  // run so the textarea keeps focus, and cancelling it also breaks Chinese IME
+  // composition (the candidate window loses its target).
+  const focusTerminal = () => {
     handleRef.current?.focus();
   };
 
@@ -500,11 +601,16 @@ export function TerminalView({
       hidden={!visible}
       role="group"
       aria-label="终端"
-      onMouseDown={(event) => focusTerminal(event)}
-      onClick={() => focusTerminal()}
-      onCompositionEnd={() => focusTerminal()}
+      onMouseDown={focusTerminal}
+      onClick={focusTerminal}
+      onCompositionEnd={focusTerminal}
     >
       <div ref={hostRef} className="lunac-terminal__host" data-testid="terminal-host" />
+      {modeNotice ? (
+        <p className="lunac-terminal__mode" role="status" data-testid="terminal-mode-notice">
+          {modeNotice}
+        </p>
+      ) : null}
     </section>
   );
 }

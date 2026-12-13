@@ -28,6 +28,7 @@ function daemonEnvironment(root: string): NodeJS.ProcessEnv {
   const dllDirs = [
     path.dirname(daemonPath),
     path.resolve(process.cwd(), "../lunac-daemon/target/debug"),
+    path.resolve(process.cwd(), "../../toolchains/mingw64/bin"),
     path.resolve(process.cwd(), "../mingw64/bin"),
   ];
   return {
@@ -122,7 +123,7 @@ describe("EM-14 terminal PTY echo", () => {
         const output = await new Promise<string>((resolve, reject) => {
           let collected = "";
           const timer = setTimeout(
-            () => reject(new Error(`terminal echo timed out: ${collected}`)),
+            () => reject(new Error(`terminal echo timed out: ${JSON.stringify(collected)}`)),
             10_000,
           );
           socket!.onmessage = (event) => {
