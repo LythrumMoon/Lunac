@@ -780,13 +780,13 @@ flowchart LR
 
 | 顺序 | 编号 | 文件边界（Touch Scope） | 具体任务与验收门禁 | 状态 |
 |---|---|---|---|---|
-| 0.1 | **A-R1-1** | `lunac-daemon/Cargo.toml` | 补齐 `[profile.release]`（`opt-level="z"` / `lto=true` / `strip`），验证 Release 单二进制显著瘦身（告别 `93.25 MB` 膨胀） | 待修复 |
+| 0.1 | **A-R1-1** | `lunac-daemon/Cargo.toml` | 补齐 `[profile.release]`（`opt-level="z"` / `lto=true` / `strip`），验证 Release 单二进制显著瘦身（告别 `93.25 MB` 膨胀） | 已完成 (2026-12-13) `47ff4a0`（`opt-level=z` + `lto` + `codegen-units=1` + `strip="none"`，tree-sitter 7 包 `opt-level=3`；Release `47,231,879` B = `45.04 MB`，`93.25 MB -> 45.04 MB`；daemon 108 单测 + 5 集成全通过，0 warning） |
 | 0.2 | **A-R1-2** | `crates/lunac-core/src/security_ledger.rs:756-760` | `analyze_command` 改用 R1 的 `resolve_agent_spawn(root)` + `--agent`，彻底移除旧 `find_agent_exe` 硬寻址 | 已完成 `a3fc603`（`security_ledger` 14/14，0 warning） |
 | 0.3 | **A-R1-3** | `installer-v3/src/lib.rs:50`, `app-electron/src/main/paths.ts:17-38` | 清理 `LAYOUT_PREVIEW` 与 `agentCandidates`/`resolveAgent` 残留的 `agent.exe` 旧路径引用 | 已完成 `141aff6`（installer 19/19 + typecheck + paths 7/7，0 warning） |
 | 0.4 | **A-R2-1** | `crates/lunac-core/src/policy.rs:1260-1265`, `core-agent/src/tools.rs:3085-3097` | 停止向已废弃的 `<root>/cache/logs/security-audit.jsonl` 建目录与写入，严格收敛至 `<root>/logs/plugins/ai/security-audit.jsonl`（覆盖 M5/R4 历史兼容口径，并同步更新相关旧单测断言） | 已完成 `1b6d0b2`（policy 20/20 + core-agent r4_ 3/3，0 warning） |
 | 0.5 | **A-R3-1** | `crates/lunac-core/src/log.rs:406-410` | 合并 `ensure_open` 与 `writeln!` 为单次 `SINK` 持锁，消除多线程切换 `PLUGIN_SCOPE` 时的日志串写竞态 | 已完成 `7621916`（log 26/26，0 warning） |
 | 0.6 | **A-R3-2** | `lunac-daemon/src/main.rs:520-545`, `lunac-daemon/src/routes/mod.rs:132-152` | 将 `/ws/agent/*`、`/ws/terminal/*`、`/ws/market` 及 `/api/sandbox/`、`/api/review/`、`/api/computer-use/`、`/api/core/semantic/*`、`/api/core/policy/*` 精确归口至各自插件/AI 作用域 | 已完成 `9214b8d`（daemon 全量 108+1+1+1+1+1 通过，0 warning） |
-| 0.7 | **A-R3-3** | `crates/lunac-core/src/log.rs:55-70, 418-425`, `crash.rs:129-135` | 收紧 `normalize_plugin_scope` 白名单（未知收口到 `app`），为 `error.log` 增加大小上限与轮转清理 | 已完成 `f7c84e0`（log 27/27 + crash 8/8，0 warning） |
+| 0.7 | **A-R3-3** | `crates/lunac-core/src/log.rs:55-70, 418-425`, `crash.rs:129-135` | 收紧 `normalize_plugin_scope` 白名单（未知收口到 `app`），为 `error.log` 增加大小上限与轮转清理 | 已完成 `f7c84e0`（log 27/27 + crash 8/8，0 warning；daemon 崩溃上报集成断言随 `5b6e430` 对齐新白名单） |
 
 ---
 
