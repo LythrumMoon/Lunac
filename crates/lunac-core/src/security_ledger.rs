@@ -745,7 +745,7 @@ pub fn export(root: &Path, policy: &Value, app_version: &str) -> Result<PathBuf,
     Ok(path)
 }
 
-/// 判定预演：调 `agent.exe --analyze <command>`（core-agent `bash_safety::analyze`）。
+/// 判定预演：调 agent 入口的 `--analyze <command>`（core-agent `bash_safety::analyze`）。
 ///
 /// 只分析、不执行；返回与 `can_use_tool` 的 `analysis` 同形的对象
 /// （`{dangerous, opaque, readonly}`），预演与真实审批因此共用同一套判定。
@@ -753,9 +753,14 @@ pub fn analyze_command(root: &Path, command: &str) -> Result<Value, String> {
     if command.trim().is_empty() {
         return Err("预演需要一条命令".into());
     }
-    let exe = crate::agent::find_agent_exe(root)
-        .ok_or_else(|| "找不到 agent.exe（先运行 scripts\\build-core.ps1 构建）".to_string())?;
-    let mut cmd = std::process::Command::new(&exe);
+    let target = crate::agent::resolve_agent_spawn(root).ok_or_else(|| {
+        "找不到 agent 入口（先运行 scripts\\build-core.ps1 构建）".to_string()
+    })?;
+    let mut cmd = std::process::Command::new(&target.exe);
+    // R1：安装包内 `lunac-daemon.exe --agent` 就是 agent 入口，必须先带 `--agent`。
+    if target.self_mode {
+        cmd.arg("--agent");
+    }
     cmd.arg("--analyze")
         .arg(command)
         .stdin(std::process::Stdio::null())
@@ -769,7 +774,7 @@ pub fn analyze_command(root: &Path, command: &str) -> Result<Value, String> {
     }
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("启动 agent.exe 失败：{e}"))?;
+        .map_err(|e| format!("启动 agent 失败：{e}"))?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
         match child.try_wait() {
@@ -777,10 +782,10 @@ pub fn analyze_command(root: &Path, command: &str) -> Result<Value, String> {
             Ok(None) if std::time::Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("判定预演超时（agent.exe 3 秒未返回）".into());
+                return Err("判定预演超时（agent 3 秒未返回）".into());
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(15)),
-            Err(e) => return Err(format!("等待 agent.exe 失败：{e}")),
+            Err(e) => return Err(format!("等待 agent 失败：{e}")),
         }
     }
     let mut stdout = String::new();
