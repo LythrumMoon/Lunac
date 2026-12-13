@@ -5,7 +5,8 @@
 //! （v1 有 `temp\logs\lunac-*.log`，v2 之前一行都没落盘）。
 //!
 //! **与 v1 一致的口径**：
-//! · 位置：`LUNAC_LOG_DIR` 优先，否则 `<exe 根>\temp\logs\`；
+//! · 位置（R3）：`LUNAC_LOG_DIR` 优先（agent 槽位隔离），否则 `<root>\logs\app\`；
+//!   插件作用域内的日志落 `<root>\logs\plugins\<plugin_id>\`；
 //! · 文件名：`{prefix}-YYYY-MM-DD.log`（**UTC** 日期；本地时区要时区表，标准库没有，项目不为此引依赖）；
 //! · 开关：`LUNAC_LOG=off` 关闭；`LUNAC_LOG_LEVEL=error|warn|info|debug`（缺省 info）；
 //! · 保留：启动时清掉 7 天前的 `*.log`；
@@ -17,12 +18,79 @@
 //! **v2 的差异（如实记）**：不做跨进程共享文件句柄的协调（v1 也没有）；`init()` 缺省由第一次
 //! 写日志时自动调用（prefix = `lunac`），Dart 侧只需调 `lunac_log_write` 即可落同一条流水。
 
+use std::cell::RefCell;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// R3（2026-12-09）：插件级日志归属白名单。
+///
+/// 路由 / 窗口 / panic hook 都用这套稳定 id 把一条日志或一次崩溃精确归到
+/// `logs/plugins/<plugin_id>/`。未知 id 一律收口到 `app`，避免用户在崩溃现场
+/// 随手传进来的字符串（或插件清单里的乱码）在磁盘上创建任意目录。
+pub const PLUGIN_SCOPES: [&str; 7] = ["app", "ai", "music", "tuning", "pet", "proxy", "market"];
+
+thread_local! {
+    /// 当前线程的插件归属。用线程局部而不是全局：daemon 每个连接一条线程，
+    /// 路由分发期间只影响本请求，panic hook 也能从崩溃线程读到正确归属。
+    static PLUGIN_SCOPE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// RAII 守卫：离开作用域自动恢复上一个归属（支持嵌套）。
+pub struct PluginScopeGuard {
+    previous: Option<String>,
+}
+
+impl Drop for PluginScopeGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        PLUGIN_SCOPE.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
+/// 归一化插件 id：已知白名单原样返回，其余只保留安全字符（最长 64），空则 `app`。
+pub fn normalize_plugin_scope(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if PLUGIN_SCOPES.contains(&trimmed.as_str()) {
+        return trimmed;
+    }
+    let cleaned: String = trimmed
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '-')
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "app".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// 进入插件作用域；守卫 drop 时恢复上一个值。
+pub fn enter_plugin_scope(plugin_id: &str) -> PluginScopeGuard {
+    let normalized = normalize_plugin_scope(plugin_id);
+    let previous = PLUGIN_SCOPE.with(|slot| slot.borrow_mut().replace(normalized));
+    PluginScopeGuard { previous }
+}
+
+/// 在插件作用域内执行 `f`（RAII，异常 / panic 展开也会恢复）。
+pub fn with_plugin_scope<T>(plugin_id: &str, f: impl FnOnce() -> T) -> T {
+    let _guard = enter_plugin_scope(plugin_id);
+    f()
+}
+
+/// 当前线程的插件归属（未进入任何作用域时为 `None`）。
+pub fn current_plugin_scope() -> Option<String> {
+    PLUGIN_SCOPE.with(|slot| slot.borrow().clone())
+}
+
+/// 当前线程的插件归属，缺省 `app`。
+pub fn current_plugin_id() -> String {
+    current_plugin_scope().unwrap_or_else(|| "app".to_string())
+}
 
 /// 日志级别（数值越大越啰嗦；`MIN_LEVEL` 存的就是这个数值）。
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -46,7 +114,10 @@ impl Level {
 
 /// 0 = 关闭；其余为最低记录级别。
 static MIN_LEVEL: AtomicU8 = AtomicU8::new(0);
-/// (文件对应的 UTC 日期, 句柄)；`None` = 尚未打开或打开失败。
+/// (目录 + UTC 日期, 句柄)；`None` = 尚未打开或打开失败。
+///
+/// R3 起日志会落到 `logs/app/` 与 `logs/plugins/<id>/` 两个位置，单日一个句柄不够，
+/// key 里带上目录，跨目录 / 跨天都会自动换文件。
 static SINK: OnceLock<Mutex<Option<(String, File)>>> = OnceLock::new();
 static PREFIX: OnceLock<String> = OnceLock::new();
 
@@ -57,7 +128,23 @@ fn sink() -> &'static Mutex<Option<(String, File)>> {
     SINK.get_or_init(|| Mutex::new(None))
 }
 
-/// 日志目录：`LUNAC_LOG_DIR` 优先，否则 `<exe 根>\cache\logs`（CMD-047A 缓存桶）。
+/// 安装 / 数据根：`LUNAC_DATA_DIR` / `LUNAC_ROOT_DIR` 优先（daemon 与集成测试），
+/// 否则 exe 所在目录（宿主进程）。
+fn install_root() -> PathBuf {
+    for key in ["LUNAC_DATA_DIR", "LUNAC_ROOT_DIR"] {
+        if let Some(value) = std::env::var_os(key) {
+            if !value.is_empty() {
+                return PathBuf::from(value);
+            }
+        }
+    }
+    crate::exe_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// 日志目录：`LUNAC_LOG_DIR` 优先，否则 `<root>\logs\app`（R3 分级日志）。
+///
+/// agent 槽位仍由宿主显式注入 `LUNAC_LOG_DIR=<root>\logs\agent-<slot>` 保持隔离；
+/// 未注入时 daemon / 主应用日志统一进 `logs/app/`，不再和崩溃 / 插件日志混在一起。
 pub fn log_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("LUNAC_LOG_DIR") {
         let dir = dir.trim();
@@ -65,8 +152,23 @@ pub fn log_dir() -> PathBuf {
             return PathBuf::from(dir);
         }
     }
-    let root = crate::exe_dir().unwrap_or_else(|| PathBuf::from("."));
-    crate::paths::logs_dir(&root)
+    crate::paths::app_logs_dir(&install_root())
+}
+
+/// `<root>\logs`（R3 独立顶层日志桶；`LUNAC_LOG_DIR` 不参与推导）。
+pub fn root_log_dir() -> PathBuf {
+    crate::paths::logs_dir(&install_root())
+}
+
+/// 插件日志目录：`LUNAC_LOG_DIR` 注入时沿用该隔离目录，否则 `logs/plugins/<id>`。
+fn plugin_dir(plugin_id: &str) -> PathBuf {
+    if let Ok(dir) = std::env::var("LUNAC_LOG_DIR") {
+        let dir = dir.trim();
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    crate::paths::plugin_logs_dir(&install_root(), plugin_id)
 }
 
 /// 是否已完成一次性初始化（P3）。
@@ -90,6 +192,10 @@ pub fn init(prefix: &str) {
         let dir = log_dir();
         let _ = fs::create_dir_all(&dir);
         purge_old(&dir);
+        // R3：插件目录里的按天日志也按同一窗口滚动（`logs/app` 的兄弟目录）。
+        if let Some(logs_root) = dir.parent() {
+            purge_old_tree(&logs_root.join("plugins"));
+        }
         install_panic_hook();
     });
 }
@@ -191,18 +297,40 @@ fn file_name(prefix: &str, date: &str) -> String {
     format!("{prefix}-{date}.log")
 }
 
-/// 按需打开当天文件；跨天自动换文件。
-fn ensure_open(dir: &std::path::Path, date: &str) {
-    let Ok(mut slot) = sink().lock() else { return };
-    if slot.as_ref().map(|(open_date, _)| open_date == date).unwrap_or(false) {
-        return;
+/// 递归清理插件日志子目录（每个 `<plugin_id>/` 都是同一个 7 天窗口）。
+fn purge_old_tree(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            purge_old(&path);
+        }
     }
-    let _ = fs::create_dir_all(dir);
-    let path = path_for(dir, date);
-    match OpenOptions::new().create(true).append(true).open(&path) {
-        Ok(file) => *slot = Some((date.to_string(), file)),
-        Err(_) => *slot = None,
+}
+
+/// 在**已持有 `SINK` 锁**的前提下按需打开当天文件；跨目录 / 跨天自动换文件。
+///
+/// 必须和写日志行处在同一次锁内：否则两条线程各自切 `PLUGIN_SCOPE` 时，
+/// 先 `ensure_open` 后重新加锁的间隙里 `SINK` 会被另一条线程换走，日志串写。
+fn ensure_open_locked<'a>(
+    slot: &'a mut Option<(String, File)>,
+    dir: &std::path::Path,
+    date: &str,
+) -> Option<&'a mut File> {
+    let key = format!("{}|{date}", dir.display());
+    let already_open = slot
+        .as_ref()
+        .map(|(open_key, _)| open_key == &key)
+        .unwrap_or(false);
+    if !already_open {
+        let _ = fs::create_dir_all(dir);
+        let path = path_for(dir, date);
+        match OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(file) => *slot = Some((key, file)),
+            Err(_) => *slot = None,
+        }
     }
+    slot.as_mut().map(|(_, file)| file)
 }
 
 /// 清掉 7 天前的 `*.log`（按文件名里的日期判定，失败就算了）。
@@ -277,15 +405,35 @@ pub fn log(level: Level, msg: impl AsRef<str>) {
         text.to_string()
     };
     let masked = crate::security_ledger::mask_secrets(&truncated);
-    let dir = log_dir();
-    ensure_open(&dir, &date);
+    let stamp = format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
+    );
+    let plugin = current_plugin_scope();
+    let dir = match &plugin {
+        Some(plugin_id) => plugin_dir(plugin_id),
+        None => log_dir(),
+    };
+    // 单次 `SINK` 持锁覆盖「按需打开目标文件 + 写入」：中间不解锁，
+    // 其它线程无法在本线程切换 `PLUGIN_SCOPE` 后把 `SINK` 换成自己的文件。
     let Ok(mut slot) = sink().lock() else { return };
-    if let Some((_, file)) = slot.as_mut() {
-        let _ = writeln!(
-            file,
-            "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z {} {masked}",
-            level.tag(),
-        );
+    if let Some(file) = ensure_open_locked(&mut slot, &dir, &date) {
+        let _ = writeln!(file, "{stamp} {} {masked}", level.tag());
+    }
+    drop(slot);
+    // R3：插件级 ERROR 另存一份单文件汇总，崩溃报告也会追加到同一份
+    // `logs/plugins/<id>/error.log`，排障时不必翻按天滚动的整份日志。
+    if level == Level::Error {
+        if let Some(plugin_id) = plugin {
+            let dir = plugin_dir(&plugin_id);
+            let _ = fs::create_dir_all(&dir);
+            if let Ok(mut file) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("error.log"))
+            {
+                let _ = writeln!(file, "{stamp} ERROR {masked}");
+            }
+        }
     }
 }
 
@@ -362,5 +510,103 @@ mod tests {
         let long = "x".repeat(MAX_MSG_CHARS + 10);
         let text = long.chars().take(MAX_MSG_CHARS).collect::<String>();
         assert_eq!(text.chars().count(), MAX_MSG_CHARS);
+    }
+
+    /// R3：线程局部插件归属必须支持嵌套，并在离开作用域后逐层恢复。
+    #[test]
+    fn plugin_scope_nests_and_restores_the_previous_owner() {
+        assert_eq!(current_plugin_scope(), None);
+        with_plugin_scope("ai", || {
+            assert_eq!(current_plugin_scope().as_deref(), Some("ai"));
+            with_plugin_scope("music", || {
+                assert_eq!(current_plugin_scope().as_deref(), Some("music"));
+            });
+            assert_eq!(
+                current_plugin_scope().as_deref(),
+                Some("ai"),
+                "内层离开后要恢复外层归属"
+            );
+        });
+        assert_eq!(current_plugin_scope(), None);
+        assert_eq!(current_plugin_id(), "app", "缺省归属是 app");
+    }
+
+    /// A-R3-1：两条线程各自切换 `PLUGIN_SCOPE` 时，日志绝不允许串写到对方文件。
+    #[test]
+    fn concurrent_scopes_never_cross_write() {
+        use std::sync::{Arc, Barrier};
+
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let root = std::env::temp_dir().join(format!(
+            "lunac-log-race-{}-{}",
+            std::process::id(),
+            now_utc().5
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let saved_data = std::env::var_os("LUNAC_DATA_DIR");
+        let saved_log = std::env::var_os("LUNAC_LOG_DIR");
+        std::env::set_var("LUNAC_DATA_DIR", &root);
+        std::env::remove_var("LUNAC_LOG_DIR");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for (scope, marker) in [("ai", "ai-line"), ("music", "music-line")] {
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                with_plugin_scope(scope, || {
+                    barrier.wait();
+                    for index in 0..200 {
+                        log(Level::Info, format!("{marker}-{index}"));
+                    }
+                });
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let (year, month, day, ..) = now_utc();
+        let date = format!("{year:04}-{month:02}-{day:02}");
+        let read = |scope: &str| {
+            let path = path_for(&crate::paths::plugin_logs_dir(&root, scope), &date);
+            std::fs::read_to_string(path).unwrap_or_default()
+        };
+        let ai = read("ai");
+        let music = read("music");
+        assert!(ai.contains("ai-line-0") && ai.contains("ai-line-199"), "{ai}");
+        assert!(
+            music.contains("music-line-0") && music.contains("music-line-199"),
+            "{music}"
+        );
+        assert!(!ai.contains("music-line"), "ai 日志被 music 串写：{ai}");
+        assert!(!music.contains("ai-line"), "music 日志被 ai 串写：{music}");
+
+        match saved_data {
+            Some(value) => std::env::set_var("LUNAC_DATA_DIR", value),
+            None => std::env::remove_var("LUNAC_DATA_DIR"),
+        }
+        match saved_log {
+            Some(value) => std::env::set_var("LUNAC_LOG_DIR", value),
+            None => std::env::remove_var("LUNAC_LOG_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// R3：未知 / 不安全的插件 id 收口到 app 或安全字符，不能借崩溃日志建任意目录。
+    #[test]
+    fn plugin_scope_normalizes_unknown_ids() {
+        for known in PLUGIN_SCOPES {
+            assert_eq!(normalize_plugin_scope(known), known);
+            assert_eq!(normalize_plugin_scope(&known.to_ascii_uppercase()), known);
+        }
+        assert_eq!(normalize_plugin_scope("  AI  "), "ai");
+        assert_eq!(normalize_plugin_scope("custom-plugin_1"), "custom-plugin_1");
+        assert_eq!(normalize_plugin_scope("../escape"), "escape");
+        assert_eq!(normalize_plugin_scope("   "), "app");
+        assert_eq!(normalize_plugin_scope("中文"), "app");
     }
 }
