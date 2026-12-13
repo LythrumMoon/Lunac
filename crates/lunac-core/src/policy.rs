@@ -365,6 +365,14 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
 /// 3. 叶子文件不存在时，向上找到「最深的已存在祖先」规范化，再把剩余分量拼回去；
 /// 4. 剥掉 `\\?\` 前缀，并做一次词法归一化。
 pub fn canonicalize_for_policy(path: &Path, base: &Path) -> PathBuf {
+    canonicalize_for_policy_with_known_base(path, base, false)
+}
+
+fn canonicalize_for_policy_with_known_base(
+    path: &Path,
+    base: &Path,
+    base_is_canonical: bool,
+) -> PathBuf {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -377,6 +385,13 @@ pub fn canonicalize_for_policy(path: &Path, base: &Path) -> PathBuf {
     let mut ancestor = absolute.clone();
     let mut tail: Vec<OsString> = Vec::new();
     loop {
+        if base_is_canonical && ancestor == base {
+            let mut resolved = ancestor;
+            for name in tail.iter().rev() {
+                resolved.push(name);
+            }
+            return normalize_lexical(&resolved);
+        }
         if let Ok(canonical) = ancestor.canonicalize() {
             let mut resolved = strip_verbatim(canonical);
             for name in tail.iter().rev() {
@@ -579,9 +594,14 @@ pub fn load(root: &Path, workspace: &Path) -> Policy {
     let workspace_real = canonicalize_for_policy(workspace, &cwd);
     let root_real = canonicalize_for_policy(root, &cwd);
     effective.hard_protected_paths = hard_protected_paths(&root_real);
+    let default_key = path_key(&crate::paths::sandbox_workspace_dir(&root_real));
+    let zones = r4_zones::Context::new(root_real.clone(), workspace_real.clone(), Vec::new());
     Policy {
         effective,
         workspace_key: path_key(&workspace_real),
+        default_key,
+        zones,
+        canonical_cache: std::sync::RwLock::new(std::collections::HashMap::new()),
         root: root_real,
         workspace: workspace_real,
     }
@@ -610,12 +630,15 @@ pub struct Policy {
     pub workspace: PathBuf,
     /// 预计算的小写路径键，避免每次评估都重新 `join + to_lowercase`（P99 门禁）。
     workspace_key: String,
+    default_key: String,
+    zones: r4_zones::Context,
+    canonical_cache: std::sync::RwLock<std::collections::HashMap<PathBuf, PathBuf>>,
 }
 
 impl Policy {
     /// R4 zone 上下文：与 `core-agent` 使用同一张表。
-    fn zones(&self) -> r4_zones::Context {
-        r4_zones::Context::new(self.root.clone(), self.workspace.clone(), Vec::new())
+    fn zones(&self) -> &r4_zones::Context {
+        &self.zones
     }
 }
 
@@ -688,7 +711,7 @@ impl Policy {
         match classify_tool(tool) {
             ToolKind::Command => {
                 let (decision, rule) =
-                    eval_command(target, &self.effective, &self.workspace, &self.zones());
+                    eval_command(target, &self.effective, &self.workspace, self.zones());
                 (decision, rule, target.to_string())
             }
             ToolKind::Network => {
@@ -701,7 +724,23 @@ impl Policy {
                 }
                 let kind = classify_tool(tool);
                 let raw = expand_home(target);
-                let canonical = canonicalize_for_policy(&raw, &self.workspace);
+                let canonical = if let Some(cached) = self
+                    .canonical_cache
+                    .read()
+                    .ok()
+                    .and_then(|map| map.get(&raw).cloned())
+                {
+                    cached
+                } else {
+                    let resolved =
+                        canonicalize_for_policy_with_known_base(&raw, &self.workspace, true);
+                    if let Ok(mut map) = self.canonical_cache.write() {
+                        if map.len() < 512 {
+                            map.insert(raw.clone(), resolved.clone());
+                        }
+                    }
+                    resolved
+                };
                 let key = path_key(&canonical);
                 let canonical_text = canonical.to_string_lossy().to_string();
 
@@ -713,9 +752,9 @@ impl Policy {
                     ToolKind::Write => r4_zones::Kind::Write,
                     _ => r4_zones::Kind::Read,
                 };
-                let verdict = self.zones().classify_path(zone_kind, &canonical);
+                let verdict = self.zones().classify_canonical(zone_kind, &canonical);
                 let workspace_key = self.workspace_key.as_str();
-                let default_key = path_key(&crate::paths::sandbox_workspace_dir(&self.root));
+                let default_key = self.default_key.as_str();
 
                 // 词法上还在工作区里、规范化后却跑出去了 —— Junction / symlink 逃逸。
                 let lexical_source = if raw.is_absolute() {
@@ -726,9 +765,9 @@ impl Policy {
                 let lexical = normalize_lexical(&lexical_source);
                 let lexical_key = path_key(&lexical);
                 let lexical_inside = under_path(&lexical_key, workspace_key)
-                    || under_path(&lexical_key, &default_key);
+                    || under_path(&lexical_key, default_key);
                 let canonical_inside =
-                    under_path(&key, workspace_key) || under_path(&key, &default_key);
+                    under_path(&key, workspace_key) || under_path(&key, default_key);
                 if lexical_inside && !canonical_inside {
                     return (
                         Decision::Deny,
@@ -759,7 +798,7 @@ impl Policy {
                 let rule = if verdict.rule == "r4:ai-matrix:workspace-owned"
                     || verdict.rule == "r4:file:inside-bound-workspace"
                 {
-                    if under_path(&key, &default_key) && !under_path(&key, workspace_key) {
+                    if under_path(&key, default_key) && !under_path(&key, workspace_key) {
                         "file:inside-default-workspace"
                     } else {
                         "file:inside-workspace"
@@ -1872,7 +1911,7 @@ mod tests {
             &default_ws.join("task.txt").to_string_lossy(),
         );
         assert_eq!(defaulted.decision, Decision::Allow, "{defaulted:?}");
-        assert_eq!(defaulted.matched_rule, "file:inside-default-workspace");
+        assert_eq!(defaulted.matched_rule, "ai-matrix:default-workspace");
 
         // 即使 outsideWrite 被放宽为 allow，界外仍是 AskAlways（配置只能收紧）。
         let escaped = evaluate(

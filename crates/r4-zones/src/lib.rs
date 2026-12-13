@@ -67,6 +67,53 @@ pub struct Context {
     pub system_root: PathBuf,
     pub local_app: PathBuf,
     pub roaming: PathBuf,
+    credential_hosts_key: String,
+    credential_dir_keys: Vec<(String, &'static str)>,
+}
+
+fn build_credential_cache(
+    user_profile: &Path,
+    system_root: &Path,
+    local_app: &Path,
+    roaming: &Path,
+) -> (String, Vec<(String, &'static str)>) {
+    let hosts_key = key(&canonical_prefix(
+        &system_root.join(r"System32\drivers\etc\hosts"),
+    ));
+    let mut dirs = Vec::with_capacity(8);
+    for (label, name) in [
+        ("ssh-keys", ".ssh"),
+        ("aws-credentials", ".aws"),
+        ("gnupg-home", ".gnupg"),
+    ] {
+        dirs.push((
+            key(&canonical_prefix(&user_profile.join(name))),
+            label_rule(label),
+        ));
+    }
+    for dir in [
+        roaming.join(r"Microsoft\Credentials"),
+        local_app.join(r"Microsoft\Credentials"),
+    ] {
+        dirs.push((
+            key(&canonical_prefix(&dir)),
+            "r4:hard-protected:windows-credentials",
+        ));
+    }
+    dirs.push((
+        key(&canonical_prefix(&system_root.join(r"System32\config"))),
+        "r4:hard-protected:windows-sam-hives",
+    ));
+    for dir in [
+        local_app.join(r"Google\Chrome\User Data"),
+        local_app.join(r"Microsoft\Edge\User Data"),
+    ] {
+        dirs.push((
+            key(&canonical_prefix(&dir)),
+            "r4:hard-protected:browser-profile",
+        ));
+    }
+    (hosts_key, dirs)
 }
 
 impl Context {
@@ -79,14 +126,25 @@ impl Context {
         let roaming = env_path("APPDATA")
             .unwrap_or_else(|| user_profile.join("AppData").join("Roaming"));
         let system_root = env_path("SystemRoot").unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let root = lexical(&root);
+        let workspace = lexical(&workspace);
+        let extra_roots: Vec<PathBuf> = extra_roots.iter().map(|p| lexical(p)).collect();
+        let user_profile = lexical(&user_profile);
+        let system_root = lexical(&system_root);
+        let local_app = lexical(&local_app);
+        let roaming = lexical(&roaming);
+        let (credential_hosts_key, credential_dir_keys) =
+            build_credential_cache(&user_profile, &system_root, &local_app, &roaming);
         Self {
-            root: lexical(&root),
-            workspace: lexical(&workspace),
-            extra_roots: extra_roots.iter().map(|p| lexical(p)).collect(),
-            user_profile: lexical(&user_profile),
-            system_root: lexical(&system_root),
-            local_app: lexical(&local_app),
-            roaming: lexical(&roaming),
+            root,
+            workspace,
+            extra_roots,
+            user_profile,
+            system_root,
+            local_app,
+            roaming,
+            credential_hosts_key,
+            credential_dir_keys,
         }
     }
 
@@ -99,34 +157,56 @@ impl Context {
     /// inside the bound workspace.
     pub fn classify_path(&self, kind: Kind, path: &Path) -> Verdict {
         let normalized = canonical_prefix(path);
-        let path_key = key(&normalized);
+        let root_key = key(&canonical_prefix(&self.root));
+        let workspace_key = key(&canonical_prefix(&self.workspace));
+        let extra_keys: Vec<String> = self
+            .extra_roots
+            .iter()
+            .map(|extra| key(&canonical_prefix(extra)))
+            .collect();
+        self.classify_normalized(kind, &normalized, &root_key, &workspace_key, &extra_keys)
+    }
+
+    /// Classify a path when `canonical`, `self.root`, `self.workspace`, and
+    /// `self.extra_roots` have already been canonicalised by the caller.
+    pub fn classify_canonical(&self, kind: Kind, canonical: &Path) -> Verdict {
+        let root_key = key(&self.root);
+        let workspace_key = key(&self.workspace);
+        let extra_keys: Vec<String> = self.extra_roots.iter().map(|extra| key(extra)).collect();
+        self.classify_normalized(kind, canonical, &root_key, &workspace_key, &extra_keys)
+    }
+
+    fn classify_normalized(
+        &self,
+        kind: Kind,
+        normalized: &Path,
+        root_key: &str,
+        workspace_key: &str,
+        extra_keys: &[String],
+    ) -> Verdict {
+        let path_key = key(normalized);
 
         if let Some((rule, denied)) = self.credential_rule(&path_key) {
             let access = if denied { Access::Deny } else { Access::Allow };
-            return Verdict::new(access, rule, &normalized);
+            return Verdict::new(access, rule, normalized);
         }
 
-        let root_key = key(&canonical_prefix(&self.root));
-        if under_key(&path_key, &root_key) {
-            return self.classify_inside_root(kind, &normalized, &path_key, &root_key);
+        if under_key(&path_key, root_key) {
+            return self.classify_inside_root(kind, normalized, &path_key, root_key);
         }
 
-        if under_key(&path_key, &key(&canonical_prefix(&self.workspace))) {
+        if under_key(&path_key, workspace_key) {
             return Verdict::new(
                 Access::Allow,
                 "r4:file:inside-bound-workspace",
-                &normalized,
+                normalized,
             );
         }
-        if self
-            .extra_roots
-            .iter()
-            .any(|extra| under_key(&path_key, &key(&canonical_prefix(extra))))
-        {
+        if extra_keys.iter().any(|extra| under_key(&path_key, extra)) {
             return Verdict::new(
                 Access::Allow,
                 "r4:file:inside-bound-workspace",
-                &normalized,
+                normalized,
             );
         }
 
@@ -136,7 +216,7 @@ impl Context {
         Verdict::new(
             Access::Ask,
             "r4:file:outside-bound-workspace",
-            &normalized,
+            normalized,
         )
     }
 
@@ -228,42 +308,12 @@ impl Context {
     /// `(rule, hard_deny)`; a `false` second value means "explicit allow" and is
     /// currently only used by tests / future carve-outs.
     fn credential_rule(&self, path_key: &str) -> Option<(&'static str, bool)> {
-        let hosts = key(&canonical_prefix(
-            &self.system_root.join(r"System32\drivers\etc\hosts"),
-        ));
-        if path_key == hosts {
+        if path_key == self.credential_hosts_key {
             return Some(("r4:hard-protected:hosts", true));
         }
-        for (label, name) in [
-            ("ssh-keys", ".ssh"),
-            ("aws-credentials", ".aws"),
-            ("gnupg-home", ".gnupg"),
-        ] {
-            let dir = key(&canonical_prefix(&self.user_profile.join(name)));
-            if under_key(path_key, &dir) {
-                return Some((label_rule(label), true));
-            }
-        }
-        for dir in [
-            self.roaming.join(r"Microsoft\Credentials"),
-            self.local_app.join(r"Microsoft\Credentials"),
-        ] {
-            if under_key(path_key, &key(&canonical_prefix(&dir))) {
-                return Some(("r4:hard-protected:windows-credentials", true));
-            }
-        }
-        if under_key(
-            path_key,
-            &key(&canonical_prefix(&self.system_root.join(r"System32\config"))),
-        ) {
-            return Some(("r4:hard-protected:windows-sam-hives", true));
-        }
-        for dir in [
-            self.local_app.join(r"Google\Chrome\User Data"),
-            self.local_app.join(r"Microsoft\Edge\User Data"),
-        ] {
-            if under_key(path_key, &key(&canonical_prefix(&dir))) {
-                return Some(("r4:hard-protected:browser-profile", true));
+        for (dir, rule) in &self.credential_dir_keys {
+            if under_key(path_key, dir) {
+                return Some((*rule, true));
             }
         }
         let file = path_key.rsplit('\\').next().unwrap_or(path_key);
@@ -737,14 +787,22 @@ mod tests {
     fn ctx() -> Context {
         let root = PathBuf::from(r"D:\Lunac");
         let workspace = PathBuf::from(r"D:\cc");
+        let user_profile = PathBuf::from(r"C:\Users\tester");
+        let system_root = PathBuf::from(r"C:\Windows");
+        let local_app = PathBuf::from(r"C:\Users\tester\AppData\Local");
+        let roaming = PathBuf::from(r"C:\Users\tester\AppData\Roaming");
+        let (credential_hosts_key, credential_dir_keys) =
+            build_credential_cache(&user_profile, &system_root, &local_app, &roaming);
         Context {
             root: root.clone(),
             workspace,
             extra_roots: vec![],
-            user_profile: PathBuf::from(r"C:\Users\tester"),
-            system_root: PathBuf::from(r"C:\Windows"),
-            local_app: PathBuf::from(r"C:\Users\tester\AppData\Local"),
-            roaming: PathBuf::from(r"C:\Users\tester\AppData\Roaming"),
+            user_profile,
+            system_root,
+            local_app,
+            roaming,
+            credential_hosts_key,
+            credential_dir_keys,
         }
     }
 
