@@ -430,6 +430,46 @@ pub fn read_checkpoint(path: &Path) -> io::Result<TurnCheckpoint> {
 /// Environment variable selecting the scenario-aware tool surface.
 pub const TOOL_PROFILE_ENV: &str = "LUNAC_TOOL_PROFILE";
 
+/// Environment variable carrying the selected model id (host-injected; a direct
+/// `agent.exe` invocation is the one case where nothing else tells us the model).
+pub const MODEL_ENV: &str = "LUNAC_AGENT_MODEL";
+
+/// Strong-reasoning frontier model markers (lowercase substring match; the short
+/// markers require a left word boundary). Kept value-for-value in sync with
+/// `crates/lunac-core/src/agent.rs::FRONTIER_MODEL_MARKERS` so a daemon-routed run
+/// and a direct CLI run reach the same tier for the same model.
+const FRONTIER_MODEL_MARKERS: &[&str] = &[
+    "claude",
+    "gpt-5",
+    "o1",
+    "o3",
+    "o4",
+    "deepseek-v4",
+    "deepseek-r1",
+    "gemini-2.5-pro",
+    "gemini-3",
+    "gemini-4",
+];
+
+/// A short marker like `o1` only counts when the byte before it is a word
+/// boundary, so `lunac-pro1` is not mistaken for `o1`.
+fn contains_ascii_marker(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let boundary = abs == 0
+            || !haystack[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        if boundary {
+            return true;
+        }
+        start = abs + needle.len();
+    }
+    false
+}
+
 /// M3：宿主派生 `agent.exe` 子代理时注入的嵌套深度变量（父会话 = 未设 / 0）。
 pub const SUBAGENT_DEPTH_ENV: &str = "LUNAC_SUBAGENT_DEPTH";
 
@@ -513,7 +553,58 @@ impl ToolProfile {
     /// Read `LUNAC_TOOL_PROFILE`. Unknown values fall back to `DesktopFull` (fail-open:
     /// a typo in the host config must never silently hide tools).
     pub fn from_env() -> Self {
-        Self::parse(std::env::var(TOOL_PROFILE_ENV).ok().as_deref())
+        Self::resolve(
+            std::env::var(TOOL_PROFILE_ENV).ok().as_deref(),
+            std::env::var(MODEL_ENV).ok().as_deref(),
+        )
+    }
+
+    /// Host-side resolution used by `agent.exe` at startup (Dogfood-5).
+    ///
+    /// Three cases, in order:
+    ///   ① `LUNAC_TOOL_PROFILE` explicitly set by the daemon → honoured verbatim
+    ///      (a typo still falls back to `DesktopFull`);
+    ///   ② variable absent **and** no model known → `DesktopFull` (an unknown
+    ///      environment must not silently hide tools);
+    ///   ③ variable absent but `LUNAC_AGENT_MODEL` known (a direct
+    ///      `agent.exe --agent --print` invocation) → infer the tier from the
+    ///      model, exactly like the daemon's router does. Without this, every
+    ///      direct CLI run fell back to `DesktopFull` and shipped all 56 schemas
+    ///      — the opposite of what `--print` wants.
+    pub fn resolve(profile_raw: Option<&str>, model_raw: Option<&str>) -> Self {
+        if let Some(raw) = profile_raw.map(str::trim).filter(|v| !v.is_empty()) {
+            return Self::parse(Some(raw));
+        }
+        match model_raw.map(str::trim).filter(|v| !v.is_empty()) {
+            Some(model) => Self::infer_from_model(model),
+            None => Self::DesktopFull,
+        }
+    }
+
+    /// Deterministic model → tier mapping (no model can pick its own surface).
+    ///
+    /// Frontier **families** get `CleanCore`; everything else (small / local /
+    /// unknown) gets `GuidedCore`. `DesktopFull` is **never** returned here: it is
+    /// reserved for an explicit request or a detected desktop-GUI intent, both of
+    /// which are decided before this point.
+    ///
+    /// Matching is by family, not by speed suffix: `deepseek-v4.1-flash` and
+    /// `gemini-3-flash` are still `deepseek-v4*` / `gemini-3*` and therefore
+    /// CleanCore, while a bare `deepseek-flash` / `gpt-4o-mini` (no frontier
+    /// family) is GuidedCore.
+    pub fn infer_from_model(model_id: &str) -> Self {
+        let model = model_id.trim().to_ascii_lowercase();
+        if model.is_empty() {
+            return Self::DesktopFull;
+        }
+        if FRONTIER_MODEL_MARKERS
+            .iter()
+            .any(|marker| contains_ascii_marker(&model, marker))
+        {
+            Self::CleanCore
+        } else {
+            Self::GuidedCore
+        }
     }
 
     /// Pure parser.
@@ -2886,6 +2977,95 @@ mod tests {
         ] {
             assert!(guided_names.iter().all(|n| n != drop), "{drop} 必须剔掉");
         }
+    }
+
+    /// Dogfood-5: direct `agent.exe --agent --print` (no daemon, hence no
+    /// `LUNAC_TOOL_PROFILE`) must not fall back to the full 56-tool surface just
+    /// because the host never set the variable — the tier is inferred from
+    /// `LUNAC_AGENT_MODEL` instead, deterministically.
+    #[test]
+    fn direct_cli_infers_tier_from_model_when_profile_is_unset() {
+        // ① The exact contract: frontier model + unset profile ⇒ CleanCore.
+        assert_eq!(
+            ToolProfile::resolve(None, Some("deepseek-v4.1-flash")),
+            ToolProfile::CleanCore,
+            "直连 CLI（未设 LUNAC_TOOL_PROFILE）+ deepseek-v4.1-flash 必须解析成 CleanCore"
+        );
+        // The same resolution through the real environment readers, not just the
+        // pure function — this is what `run()` actually calls.
+        let clean = ToolProfile::resolve(None, Some("deepseek-v4"));
+        assert_eq!(clean, ToolProfile::CleanCore);
+        assert!(clean.includes_tool_gateway());
+        assert!(clean.allows("Read"));
+        assert!(!clean.allows("ComputerUse"), "CleanCore 不得暴露桌面工具");
+
+        // Unset/blank values are the same as "not set by the daemon".
+        for blank in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                ToolProfile::resolve(blank, Some("claude-opus-4")),
+                ToolProfile::CleanCore,
+                "空 profile 值等同未设"
+            );
+        }
+
+        // ② An explicit daemon value always wins, even against a frontier model.
+        assert_eq!(
+            ToolProfile::resolve(Some("full"), Some("deepseek-v4")),
+            ToolProfile::DesktopFull
+        );
+        assert_eq!(
+            ToolProfile::resolve(Some("guided_core"), Some("claude-opus-4")),
+            ToolProfile::GuidedCore
+        );
+        assert_eq!(
+            ToolProfile::resolve(Some("clean"), Some("qwen2.5-coder-7b")),
+            ToolProfile::CleanCore
+        );
+
+        // ③ Nothing known at all ⇒ legacy DesktopFull (never silently hide tools).
+        assert_eq!(ToolProfile::resolve(None, None), ToolProfile::DesktopFull);
+        assert_eq!(
+            ToolProfile::resolve(Some("  "), Some("  ")),
+            ToolProfile::DesktopFull
+        );
+
+        // ④ Model mapping: frontier ⇒ CleanCore, small/local/flash ⇒ GuidedCore.
+        // DesktopFull is never inferred from a model alone.
+        for model in [
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1",
+            "anthropic/claude-opus-4",
+            "gpt-5",
+            "openai/o3-mini",
+            "deepseek-r1",
+            "gemini-2.5-pro",
+            "gemini-3-flash",
+            "gemini-4",
+        ] {
+            assert_eq!(
+                ToolProfile::infer_from_model(model),
+                ToolProfile::CleanCore,
+                "{model} 必须推断成 CleanCore"
+            );
+        }
+        for model in [
+            "deepseek-flash",
+            "gpt-4o-mini",
+            "qwen2.5-coder-7b",
+            "llama-3.2-3b",
+            "lunac-pro1",
+        ] {
+            assert_eq!(
+                ToolProfile::infer_from_model(model),
+                ToolProfile::GuidedCore,
+                "{model} 必须推断成 GuidedCore"
+            );
+        }
+        assert_ne!(
+            ToolProfile::infer_from_model("deepseek-v4.1-flash"),
+            ToolProfile::DesktopFull,
+            "直连 CLI 绝不能再默认吃满 56 件 DesktopFull 工具"
+        );
     }
 
     /// CMD-084 P0-1：子代理完成时聚合 `subagent_runs` / `subagent_wall_ms`

@@ -29,11 +29,19 @@ impl Default for SandboxLimits {
     fn default() -> Self {
         Self {
             timeout_ms: 30_000,
-            max_memory_bytes: 512 * 1024 * 1024,
+            // Dogfood-5：512 MiB 会让 Node/V8（`tsc --noEmit`）与 rustc 在沙箱内部
+            // 撞上提交内存上限（V8 Zone OOM / rustc `memory allocation failed`），
+            // 看起来像工具链坏了。4 GiB 给真实前端 / rustc 任务留足余量，同时仍然
+            // 是一条硬上限（进程数上限另有 `max_active_processes` 兜底）。
+            max_memory_bytes: 4 * 1024 * 1024 * 1024,
             max_active_processes: 8,
         }
     }
 }
+
+/// Job Object 内存上限的默认值（4 GiB）。与
+/// `core-agent/src/sandbox_win.rs::DEFAULT_MAX_MEMORY_BYTES` 逐值一致。
+pub const DEFAULT_MAX_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// 一次沙箱执行的完整结果。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -640,6 +648,17 @@ mod tests {
     // ⑨ Job Object 超时 + 进程树强杀：根进程再派生一个孙子，超时后 0 孤儿。
     #[test]
     fn red_team_09_job_timeout_terminates_the_whole_tree() {
+        // Dogfood-5：默认内存上限必须 >= 4 GiB —— 512 MiB 会让 Node/V8 与 rustc
+        // 在沙箱内部先撞上提交内存上限，报成工具链故障。
+        assert!(
+            DEFAULT_MAX_MEMORY_BYTES >= 4 * 1024 * 1024 * 1024,
+            "默认 Job Object 内存上限必须 >= 4 GiB，实得 {DEFAULT_MAX_MEMORY_BYTES}"
+        );
+        assert_eq!(
+            SandboxLimits::default().max_memory_bytes,
+            DEFAULT_MAX_MEMORY_BYTES,
+            "默认上限与常量必须同源"
+        );
         let root = temp_root("rt09");
         let pid_file = root.join("child.pid");
         let script = r#"
