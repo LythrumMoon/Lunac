@@ -22,6 +22,7 @@ import type { ApprovalRequest, QuestionApproval, ToolApproval } from "./Approval
 import type { ClassifiedChatError } from "./errorClassification";
 import { type ChangedFile } from "./TurnChangedFilesDrawer";
 import { TurnProcessCollapse } from "./TurnProcessCollapse";
+import type { TurnUsage } from "./usageTelemetry";
 import {
   sortTimelineSteps,
   type TimelineActionStep,
@@ -264,6 +265,14 @@ export interface ChatTurn {
   totalTokens?: number;
   /** Output tokens per second, rounded to one decimal. */
   tokensPerSec?: number;
+  /**
+   * FULL usage breakdown of this turn (input / output / reasoning / cache read /
+   * cache creation / cost / duration). Absolute counts, never deltas, so both
+   * the composer capsule and the `上下文` tab read the same numbers.
+   */
+  usage?: TurnUsage;
+  /** Characters of tool output this turn rendered; feeds 上下文构成 的工具输出. */
+  toolOutputChars?: number;
   completed?: boolean;
   /** Classified failure shown as a friendly, expandable card. */
   error?: ClassifiedChatError;

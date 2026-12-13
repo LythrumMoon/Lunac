@@ -9,6 +9,7 @@
  */
 
 import { useMemo, useState } from "react";
+import { contextComposition } from "../chat/usageTelemetry";
 
 export interface ContextTurnView {
   id?: string;
@@ -30,6 +31,12 @@ export interface ContextTabData {
   outputTokens?: number;
   reasoningTokens?: number;
   cacheReadTokens?: number;
+  cacheCreationTokens?: number;
+  /** 0..1 ratio of prompt tokens served from cache. */
+  cacheHitRatio?: number;
+  estimatedCost?: number;
+  /** 本轮总消耗 = input + output + reasoning of the newest turn. */
+  turnTotalTokens?: number;
   userMessages?: number;
   assistantMessages?: number;
   createdAt?: string | number;
@@ -64,6 +71,22 @@ function formatPercent(value?: number): string {
     return "—";
   }
   return `${Math.min(100, Math.max(0, Math.round(value)))}%`;
+}
+
+/** Cache hit ratio; the host reports 0..1, an already-scaled value still works. */
+function formatCacheRatio(value?: number): string {
+  if (value === undefined || !Number.isFinite(value) || value < 0) {
+    return "—";
+  }
+  const percent = value <= 1 ? value * 100 : value;
+  return `${Number(percent.toFixed(1))}%`;
+}
+
+function formatCost(value?: number): string {
+  if (value === undefined || !Number.isFinite(value) || value < 0) {
+    return "—";
+  }
+  return `$${value.toFixed(value >= 1 ? 2 : 4)}`;
 }
 
 function formatTimestamp(value?: string | number): string {
@@ -111,11 +134,39 @@ export function ContextTab({ data = {}, onCompact, onTrimToolOutputs, onExport }
   const [view, setView] = useState<"structured" | "raw">("structured");
   const [exportNote, setExportNote] = useState("");
 
+  // The host reports the four buckets; when it only knows the total (an older
+  // session restored without composition), split that total rather than leaving
+  // the bar stuck at 0 next to a non-zero 词元总数.
+  const buckets = useMemo(() => {
+    const reported = [
+      Math.max(0, Math.trunc(data.systemPrefixTokens ?? 0)),
+      Math.max(0, Math.trunc(data.toolSchemaTokens ?? 0)),
+      Math.max(0, Math.trunc(data.historyTokens ?? 0)),
+      Math.max(0, Math.trunc(data.toolOutputTokens ?? 0)),
+    ];
+    const reportedTotal = reported.reduce((sum, value) => sum + value, 0);
+    if (reportedTotal > 0) {
+      return reported;
+    }
+    const fallback = contextComposition({ contextTokens: data.totalTokens ?? 0 });
+    return [
+      fallback.systemPrefixTokens,
+      fallback.toolSchemaTokens,
+      fallback.historyTokens,
+      fallback.toolOutputTokens,
+    ];
+  }, [
+    data.systemPrefixTokens,
+    data.toolSchemaTokens,
+    data.historyTokens,
+    data.toolOutputTokens,
+    data.totalTokens,
+  ]);
   const composition = [
-    { kind: "system", label: "系统前缀", tokens: data.systemPrefixTokens ?? 0 },
-    { kind: "tools", label: "工具架构", tokens: data.toolSchemaTokens ?? 0 },
-    { kind: "history", label: "对话历史", tokens: data.historyTokens ?? 0 },
-    { kind: "outputs", label: "工具输出", tokens: data.toolOutputTokens ?? 0 },
+    { kind: "system", label: "系统前缀", tokens: buckets[0] },
+    { kind: "tools", label: "工具架构", tokens: buckets[1] },
+    { kind: "history", label: "对话历史", tokens: buckets[2] },
+    { kind: "outputs", label: "工具输出", tokens: buckets[3] },
   ];
   const compositionTotal = composition.reduce((sum, item) => sum + item.tokens, 0);
 
@@ -130,16 +181,30 @@ export function ContextTab({ data = {}, onCompact, onTrimToolOutputs, onExport }
 
   const metrics: ReadonlyArray<[string, string]> = [
     ["会话 ID", data.sessionId || "—"],
-    ["消息数", formatNumber(data.messageCount)],
+    // 消息数 = user + assistant messages. The turn count lives in 结构化轮次.
+    [
+      "消息数",
+      formatNumber(
+        data.messageCount ??
+          (data.userMessages !== undefined || data.assistantMessages !== undefined
+            ? (data.userMessages ?? 0) + (data.assistantMessages ?? 0)
+            : undefined),
+      ),
+    ],
     ["提供商", data.provider || "—"],
     ["模型", data.model || "—"],
     ["上下文限制", formatNumber(data.contextLimit)],
+    // 词元总数 is the current CONTEXT-WINDOW occupancy, not the turn's spend.
     ["词元总数", formatNumber(data.totalTokens)],
     ["使用率", formatPercent(data.usagePercent)],
+    ["本轮总消耗", formatNumber(data.turnTotalTokens)],
     ["输入", formatNumber(data.inputTokens)],
     ["输出", formatNumber(data.outputTokens)],
     ["推理", formatNumber(data.reasoningTokens)],
     ["缓存读取", formatNumber(data.cacheReadTokens)],
+    ["缓存写入", formatNumber(data.cacheCreationTokens)],
+    ["缓存命中", formatCacheRatio(data.cacheHitRatio)],
+    ["预估费用", formatCost(data.estimatedCost)],
     ["用户消息", formatNumber(data.userMessages)],
     ["助手消息", formatNumber(data.assistantMessages)],
     ["创建时间", formatTimestamp(data.createdAt)],
@@ -210,8 +275,7 @@ export function ContextTab({ data = {}, onCompact, onTrimToolOutputs, onExport }
           <span className="lunac-context-tab__section-meta">
             {formatNumber(compositionTotal)} 词元
           </span>
-        </div>
-        <div className="lunac-context-tab__stack" aria-hidden="true">
+        </div>        <div className="lunac-context-tab__stack" aria-hidden="true">
           {composition.map((item) => (
             <span
               key={item.kind}

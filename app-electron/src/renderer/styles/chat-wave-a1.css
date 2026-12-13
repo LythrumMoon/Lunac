@@ -812,6 +812,20 @@
   gap: 4px 12px;
 }
 
+/* 本轮总消耗: the one SUM row above the per-field grid, so the popover's total
+   and the left bar's number are visibly the same quantity. */
+.lunac-input-card__usage-popover-total {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 0 6px;
+  padding-bottom: 5px;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-border);
+  color: var(--lunac-text);
+  font-variant-numeric: tabular-nums;
+}
+
 .lunac-input-card__usage-popover-item {
   display: flex;
   align-items: baseline;
