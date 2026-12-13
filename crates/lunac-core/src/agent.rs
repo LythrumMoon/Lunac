@@ -895,6 +895,103 @@ fn memory_mode_env() -> Option<String> {
     memory_mode_env_from(std::env::var("LUNAC_MEMORY_MODE").ok().as_deref())
 }
 
+/// 宿主侧工具档位变量（与 core-agent `harness::TOOL_PROFILE_ENV` 同名）。
+pub const TOOL_PROFILE_ENV: &str = "LUNAC_TOOL_PROFILE";
+
+/// 桌面 GUI / 插件协同意图的确定性标记（prompt 与 slot 都看，大小写不敏感）。
+const DESKTOP_INTENT_MARKERS: &[&str] = &[
+    "截图",
+    "屏幕",
+    "ocr",
+    "桌宠",
+    "pet",
+    "调音",
+    "打开应用",
+    "点击",
+    "浏览器",
+    "computeruse",
+];
+
+/// 强推理 Frontier 模型标记（小写子串匹配，短标记要求左侧词边界）。
+const FRONTIER_MODEL_MARKERS: &[&str] = &[
+    "claude",
+    "gpt-5",
+    "o1",
+    "o3",
+    "o4",
+    "deepseek-v4",
+    "deepseek-r1",
+    "gemini-2.5-pro",
+    "gemini-3",
+    "gemini-4",
+];
+
+/// 短标记（如 `o1`）只在**左侧是词边界**时算命中，避免把 `lunac-pro1` 误判成
+/// `o1`。中英文 prompt 的标记走普通子串匹配。
+fn contains_ascii_marker(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let boundary = abs == 0
+            || !haystack[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        if boundary {
+            return true;
+        }
+        start = abs + needle.len();
+    }
+    false
+}
+
+/// Wave 2 P-CLEAN-1：确定性宿主三档硬选路（**严禁模型自选**）。
+///
+/// 1. prompt / slot 命中桌面 GUI / 插件意图（截图、屏幕、OCR、桌宠、pet、调音、
+///    打开应用、点击、浏览器、ComputerUse）⇒ `desktop_full`；
+/// 2. 否则模型是强推理 Frontier（claude / gpt-5 / o1 / o3 / o4 / deepseek-v4 /
+///    deepseek-r1 / gemini-2.5-pro / gemini-3 / gemini-4）⇒ `clean_core`；
+/// 3. 其余（中低端 / flash-lite / 本地小模型）⇒ `guided_core`。
+pub fn select_tool_profile(model_id: &str, prompt: &str, slot: &str) -> &'static str {
+    let prompt_lower = prompt.to_ascii_lowercase();
+    let slot_lower = slot.trim().to_ascii_lowercase();
+    let desktop = DESKTOP_INTENT_MARKERS
+        .iter()
+        .any(|marker| prompt_lower.contains(marker))
+        || slot_lower.contains("pet")
+        || slot_lower.contains("desktop");
+    if desktop {
+        return "desktop_full";
+    }
+    let model_lower = model_id.trim().to_ascii_lowercase();
+    if FRONTIER_MODEL_MARKERS
+        .iter()
+        .any(|marker| contains_ascii_marker(&model_lower, marker))
+    {
+        return "clean_core";
+    }
+    "guided_core"
+}
+
+/// 把路由结果写进子进程环境；`explicit` 非空（宿主显式覆盖）时原样尊重。
+fn apply_tool_profile_env(
+    env: &mut Vec<(&'static str, String)>,
+    model_id: &str,
+    prompt: &str,
+    slot: &str,
+    explicit: Option<&str>,
+) {
+    if let Some(value) = explicit.map(str::trim).filter(|value| !value.is_empty()) {
+        set_env(env, TOOL_PROFILE_ENV, value);
+        return;
+    }
+    set_env(
+        env,
+        TOOL_PROFILE_ENV,
+        select_tool_profile(model_id, prompt, slot),
+    );
+}
+
 /// 思考力度（CMD-078）：`off` / `low` / `medium` / `high`。
 ///
 /// 优先用 `ai.json` 的 `thinkingEffort`（模型级，选中模型优先）；缺省时回到
@@ -1317,6 +1414,19 @@ pub fn launch_spec_for_slot(root: &Path, raw_slot: &str) -> Result<LaunchSpec, S
     let slot_name = normalize_slot(raw_slot);
     let mut spec = base_spec(root)?;
     apply_slot_env(&mut spec.env, root, slot_name.as_str());
+    // Wave 2 P-CLEAN-1：宿主确定性选路。显式 `LUNAC_TOOL_PROFILE` 永远优先；
+    // 否则按选中模型 + prompt 提示 + 槽位选 CleanCore / GuidedCore / DesktopFull。
+    // 常驻进程在首条用户消息之前启动，prompt 在这里通常还不可用（传空串）；
+    // 显式桌面槽位（pet）仍会命中 desktop_full，其余按模型强弱硬选。
+    let model = spec.model.clone();
+    let explicit_profile = std::env::var(TOOL_PROFILE_ENV).ok();
+    apply_tool_profile_env(
+        &mut spec.env,
+        &model,
+        "",
+        slot_name.as_str(),
+        explicit_profile.as_deref(),
+    );
     spec.broadcast_vscode = slot_name.as_str() == SLOT_MAIN;
     spec.slot = slot_name;
     spec.args = args_for_slot(&spec);
@@ -2573,5 +2683,92 @@ mod tests {
                 .map(|(_, value)| value.as_str()),
             Some("custom.jsonl")
         );
+    }
+
+    /// Wave 2 P-CLEAN-1：宿主三档硬选路必须确定、可解释（模型永远不能自选）。
+    #[test]
+    fn tool_profile_routing_is_deterministic() {
+        // Frontier / strong reasoning ⇒ CleanCore.
+        for model in [
+            "claude-3-7-sonnet",
+            "anthropic/claude-opus-4",
+            "gpt-5",
+            "openai/o3-mini",
+            "o4",
+            "deepseek-v4.1",
+            "deepseek-r1",
+            "gemini-2.5-pro",
+            "gemini-3-flash",
+            "gemini-4",
+        ] {
+            assert_eq!(
+                select_tool_profile(model, "fix the failing test", SLOT_MAIN),
+                "clean_core",
+                "{model} 应走 CleanCore"
+            );
+        }
+        // Desktop GUI / plugin intent wins over model strength.
+        for prompt in [
+            "帮我截图看看",
+            "屏幕上写了什么",
+            "OCR 这张图",
+            "桌宠动一下",
+            "调音设置",
+            "打开应用",
+            "点击这个按钮",
+            "打开浏览器",
+            "use ComputerUse",
+        ] {
+            assert_eq!(
+                select_tool_profile("gpt-5", prompt, SLOT_MAIN),
+                "desktop_full",
+                "{prompt} 应走 DesktopFull"
+            );
+        }
+        assert_eq!(
+            select_tool_profile("claude-opus-4", "", SLOT_PET),
+            "desktop_full",
+            "桌宠槽位固定 DesktopFull"
+        );
+        // Mid/low-end / local small models ⇒ GuidedCore.
+        for model in [
+            "deepseek-flash",
+            "gpt-4o-mini",
+            "qwen2.5-coder-7b",
+            "llama-3.2-3b",
+            "lunac-pro1",
+        ] {
+            assert_eq!(
+                select_tool_profile(model, "fix the bug", "chat2"),
+                "guided_core",
+                "{model} 应走 GuidedCore"
+            );
+        }
+    }
+
+    /// 宿主显式覆盖 `LUNAC_TOOL_PROFILE` 时，路由器不得改写它。
+    #[test]
+    fn explicit_tool_profile_env_wins_over_the_router() {
+        let mut explicit = Vec::new();
+        apply_tool_profile_env(
+            &mut explicit,
+            "deepseek-flash",
+            "",
+            SLOT_MAIN,
+            Some("desktop_full"),
+        );
+        assert_eq!(env_of(&explicit, TOOL_PROFILE_ENV), Some("desktop_full"));
+
+        let mut blank = Vec::new();
+        apply_tool_profile_env(&mut blank, "deepseek-flash", "", SLOT_MAIN, Some("  "));
+        assert_eq!(
+            env_of(&blank, TOOL_PROFILE_ENV),
+            Some("guided_core"),
+            "空白覆盖值不算显式配置"
+        );
+
+        let mut routed = Vec::new();
+        apply_tool_profile_env(&mut routed, "claude-opus-4", "", SLOT_MAIN, None);
+        assert_eq!(env_of(&routed, TOOL_PROFILE_ENV), Some("clean_core"));
     }
 }

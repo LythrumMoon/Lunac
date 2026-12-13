@@ -1680,6 +1680,160 @@ pub fn names(tools: &[Value]) -> Vec<String> {
         .collect()
 }
 
+// ── 冻结前缀 ToolGateway（Wave 2 P-CLEAN-1）────────────────────────
+//
+// 顶层 `tools` 数组在整个会话里逐字节不变（CleanCore / GuidedCore 只注册这一件
+// 附加工具），所有按需工具说明与执行结果都落在对话尾部的 `tool_result` 里。
+// `op="call"` 解包后直接复用 [`run`] —— Wave 1 的 R4 预检 / `permissions.json` /
+// OS 沙箱因此 100% 同源，不存在第二条绕过路径。
+
+/// `ToolGateway` 的 schema：`{ op: help | call, tool: string, args?: object }`。
+pub fn tool_gateway_def() -> Value {
+    json!({
+        "name": "ToolGateway",
+        "description": "Frozen-prefix tool gateway. The top-level tools array never changes \
+            mid-session; use op=\"help\" with a tool name to read that tool's schema, then \
+            op=\"call\" with tool + args to execute it through the same R4 policy and OS sandbox \
+            kernel as a direct call. Never call ToolGateway recursively.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": ["help", "call"],
+                    "description": "help = read a tool schema; call = execute a tool"
+                },
+                "tool": {
+                    "type": "string",
+                    "description": "Registry tool name (e.g. Glob, Grep, ApplyPatch, Screenshot)"
+                },
+                "args": {
+                    "type": "object",
+                    "description": "Arguments object for the target tool (op=call only)"
+                }
+            },
+            "required": ["op", "tool"]
+        }
+    })
+}
+
+fn gateway_schema_summary(schema: &Value) -> String {
+    let Some(props) = schema.get("properties").and_then(Value::as_object) else {
+        return "(no parameters)".to_string();
+    };
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut parts = Vec::new();
+    for (name, spec) in props {
+        let kind = spec
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("any");
+        let flag = if required.contains(&name.as_str()) {
+            "required"
+        } else {
+            "optional"
+        };
+        let desc = spec
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let desc = crate::log::truncate_chars(desc, 140).replace(['\r', '\n'], " ");
+        if desc.is_empty() {
+            parts.push(format!("{name}: {kind} ({flag})"));
+        } else {
+            parts.push(format!("{name}: {kind} ({flag}) - {desc}"));
+        }
+    }
+    if parts.is_empty() {
+        "(no parameters)".to_string()
+    } else {
+        parts.join("; ")
+    }
+}
+
+fn gateway_help_text(def: &Value) -> String {
+    let name = def.get("name").and_then(Value::as_str).unwrap_or("?");
+    let desc = def
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .replace(['\r', '\n'], " ");
+    let desc = crate::log::truncate_chars(&desc, 600);
+    let params = def
+        .get("input_schema")
+        .map(gateway_schema_summary)
+        .unwrap_or_else(|| "(no parameters)".to_string());
+    format!("Tool: {name}\nDescription: {desc}\nParameters: {params}")
+}
+
+/// `op="help"`：在完整的内置工具注册表（[`defs`]）里查一件工具，返回简洁的
+/// 描述 + 参数摘要。命中不到返回 `None`（调用方转成可纠正的 `tool_result` 错误）。
+pub fn tool_gateway_help(name: &str) -> Option<String> {
+    let wanted = name.trim();
+    if wanted.is_empty() {
+        return None;
+    }
+    if wanted.eq_ignore_ascii_case("ToolGateway") {
+        return Some(gateway_help_text(&tool_gateway_def()));
+    }
+    defs(&[])
+        .iter()
+        .find(|def| {
+            def.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.eq_ignore_ascii_case(wanted))
+        })
+        .map(gateway_help_text)
+}
+
+fn tool_gateway(ctx: &Ctx, input: &Value) -> Result<String, String> {
+    let op = input
+        .get("op")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let tool = input
+        .get("tool")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if tool.is_empty() {
+        return Err("ToolGateway requires a non-empty \"tool\" name".into());
+    }
+    match op {
+        "help" => tool_gateway_help(tool).ok_or_else(|| {
+            format!(
+                "Unknown tool: {tool}. Call ToolGateway(op=\"help\", tool=\"<Name>\") with a \
+                 name from the built-in tool registry."
+            )
+        }),
+        "call" => {
+            if tool.eq_ignore_ascii_case("ToolGateway") {
+                return Err(
+                    "ToolGateway cannot call itself: recursive gateway calls are rejected.".into(),
+                );
+            }
+            let args = match input.get("args") {
+                None | Some(Value::Null) => json!({}),
+                Some(Value::Object(map)) => Value::Object(map.clone()),
+                Some(_) => return Err("ToolGateway \"args\" must be a JSON object".into()),
+            };
+            // 关键：直接落到统一分发内核。R4 预检 / permissions.json / OS 沙箱
+            // 在 `run` 入口对目标工具再跑一遍，与直接调用完全同源。
+            run(ctx, tool, &args)
+        }
+        other => Err(format!(
+            "Unknown ToolGateway op \"{other}\"; expected \"help\" or \"call\"."
+        )),
+    }
+}
+
 /// **必须走 MCP 桥**才能跑的工具名（A3/A4，2026-09-20）。
 ///
 /// 四件里只有 `SessionSearch` / `MemorySearch` 在 `defs()` 恒返回的那张表里（内置一等公民，
@@ -2438,6 +2592,9 @@ pub(crate) fn r4_dispatch_gate(ctx: &Ctx, name: &str, input: &Value) -> Result<(
 pub fn run(ctx: &Ctx, name: &str, input: &Value) -> Result<String, String> {
     r4_dispatch_gate(ctx, name, input)?;
     match name {
+        // Wave 2 P-CLEAN-1：冻结前缀网关。op="call" 内部再走 `run`，因此目标工具的
+        // R4 预检 / permissions.json / OS 沙箱与直接调用 100% 同源。
+        "ToolGateway" => tool_gateway(ctx, input),
         "Read" => read(ctx, input),
         // `ImageMeasure`（§待办 3-19 第一步，2026-10-30）：确定性像素测量。
         // 只读 / 本地 / 免审批（不进 `needs_approval` / `gated_in_read_only`）。
@@ -9987,6 +10144,58 @@ mod tests {
             // 每个测试上下文各自一份读缓存，避免用例之间串状态。
             read_cache: Default::default(),
         }
+    }
+
+    // ── Wave 2 P-CLEAN-1：冻结前缀 ToolGateway ─────────────────────
+
+    #[test]
+    fn tool_gateway_schema_is_frozen_and_minimal() {
+        let def = tool_gateway_def();
+        assert_eq!(def["name"], "ToolGateway");
+        let props = &def["input_schema"]["properties"];
+        assert_eq!(props["op"]["enum"], json!(["help", "call"]));
+        assert_eq!(props["tool"]["type"], "string");
+        assert_eq!(props["args"]["type"], "object");
+        assert_eq!(def["input_schema"]["required"], json!(["op", "tool"]));
+    }
+
+    #[test]
+    fn tool_gateway_help_looks_up_the_full_registry() {
+        let read = tool_gateway_help("Read").expect("Read must be in the registry");
+        assert!(read.contains("Tool: Read"), "{read}");
+        assert!(read.contains("file_path"), "{read}");
+        let glob = tool_gateway_help(" glob ").expect("case/space-insensitive lookup");
+        assert!(glob.contains("Tool: Glob"), "{glob}");
+        assert!(tool_gateway_help("ToolGateway").unwrap().contains("op"));
+        assert!(tool_gateway_help("NoSuchTool").is_none());
+    }
+
+    #[test]
+    fn tool_gateway_help_and_recursion_are_safe() {
+        let ctx = test_ctx();
+        let help = run(
+            &ctx,
+            "ToolGateway",
+            &json!({ "op": "help", "tool": "Glob" }),
+        )
+        .expect("help must succeed");
+        assert!(help.contains("Tool: Glob"), "{help}");
+
+        let recursive = run(
+            &ctx,
+            "ToolGateway",
+            &json!({ "op": "call", "tool": "ToolGateway", "args": {} }),
+        )
+        .expect_err("recursive gateway calls must be rejected");
+        assert!(recursive.contains("recursive"), "{recursive}");
+
+        let bad_args = run(
+            &ctx,
+            "ToolGateway",
+            &json!({ "op": "call", "tool": "Read", "args": "nope" }),
+        )
+        .expect_err("args must be an object");
+        assert!(bad_args.contains("JSON object"), "{bad_args}");
     }
 
     // ── R4：AI 写契约与自动审批零越界 ──────────────────────────────
