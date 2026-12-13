@@ -40,11 +40,11 @@
 | 二（中等工作量跨代） | **M4** | 本地语义检索与 `mind.db` 长期记忆向量化 | `crates/lunac-core`, `indexer` | 中大（2–3 周） | M2 | **已完成 (2026-12-09，含 M4.1 实机缺陷修复 + ONNX/llama.cpp 混合后端)** |
 | 二（中等工作量跨代） | **M5** | 细粒度权限策略引擎与 Windows 进程沙箱 | `crates/lunac-core`, `core-agent`, `lunac-daemon` | 中大（2–3 周） | M3 | **已完成 (2026-12-09)** |
 | 二（中等工作量跨代） | **M6** | DOM + 截图双驱动的 Browser/CDP 自动化子代理 | `crates/lunac-core`, `lunac-daemon` | 大（3–4 周） | M3, M5 | **已完成 (2026-12-12，复用 ComputerUse CDP 引擎 + host facts/接管门禁)** |
-| 二深化（生产级韧性） | **M7** | 持久化事件驱动 Turn 运行时与断点无损续跑 | `core-agent`, `crates/lunac-core`, `lunac-daemon` | 中大（2–3 周） | M1, M3 | **进行中 (2026-12-13，journal/tool 幂等/`--resume-run` 基础已落地；断网/强杀实机门禁待跑)** |
-| 二深化（生产级韧性） | **M8** | Prompt Cache 前缀稳定工程、输出落盘与双快照回滚 | `core-agent`, `crates/lunac-core` | 中（1–2 周） | M1, M7 | 待启动 |
-| 二深化（生产级韧性） | **M9** | Git Worktree 多写者物理隔离与确定性防错工具契约 | `crates/lunac-core`, `core-agent`, `lunac-daemon` | 中大（2 周） | M2, M3, M5 | 待启动 |
-| 二深化（生产级韧性） | **M10** | 多模型分级路由、Provider 容灾降级与自动 Harness 评测集 | `core-agent`, `crates/lunac-core`, `lunac-daemon` | 中（1–2 周） | M1, M7 | 待启动 |
-| 二深化（生产级韧性） | **M11** | MCP 生产级治理（懒加载/工具检索）与 LSP 实时增量诊断闭环 | `core-agent`, `crates/lunac-core`, `lunac-daemon` | 中大（2–3 周） | M2, M8 | 待启动 |
+| 二深化（生产级韧性） | **M7** | 持久化事件驱动 Turn 运行时与断点无损续跑 | `core-agent`, `crates/lunac-core`, `lunac-daemon` | 中大（2–3 周） | M1, M3 | **已完成 (2026-12-13, `3864e16`)** |
+| 二深化（生产级韧性） | **M8** | Prompt Cache 前缀稳定工程、输出落盘与双快照回滚 | `core-agent`, `crates/lunac-core` | 中（1–2 周） | M1, M7 | **已完成 (2026-12-13, `53a25e1`)** |
+| 二深化（生产级韧性） | **M9** | Git Worktree 多写者物理隔离与确定性防错工具契约 | `crates/lunac-core`, `core-agent`, `lunac-daemon` | 中大（2 周） | M2, M3, M5 | **已完成 (2026-12-13, `122bec5`)** |
+| 二深化（生产级韧性） | **M10** | 多模型分级路由、Provider 容灾降级与自动 Harness 评测集 | `core-agent`, `crates/lunac-core`, `lunac-daemon` | 中（1–2 周） | M1, M7 | **已完成 (2026-12-13, `816b322`)** |
+| 二深化（生产级韧性） | **M11** | MCP 生产级治理（懒加载/工具检索）与 LSP 实时增量诊断闭环 | `core-agent`, `crates/lunac-core`, `lunac-daemon` | 中大（2–3 周） | M2, M8 | **已完成 (2026-12-13, `b3c1c40`)** |
 
 ---
 
