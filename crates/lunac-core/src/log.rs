@@ -51,21 +51,16 @@ impl Drop for PluginScopeGuard {
     }
 }
 
-/// 归一化插件 id：已知白名单原样返回，其余只保留安全字符（最长 64），空则 `app`。
+/// 归一化插件 id：**只**返回 [`PLUGIN_SCOPES`] 白名单里的稳定 id。
+///
+/// 未知 / 任意字符串（`../escape`、`custom-x`、中文…）一律收口到 `app`，
+/// 杜绝借日志 / 崩溃上报在 `logs/plugins/` 下创建任意目录。
 pub fn normalize_plugin_scope(raw: &str) -> String {
     let trimmed = raw.trim().to_ascii_lowercase();
     if PLUGIN_SCOPES.contains(&trimmed.as_str()) {
-        return trimmed;
-    }
-    let cleaned: String = trimmed
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '-')
-        .take(64)
-        .collect();
-    if cleaned.is_empty() {
-        "app".to_string()
+        trimmed
     } else {
-        cleaned
+        "app".to_string()
     }
 }
 
@@ -123,6 +118,27 @@ static PREFIX: OnceLock<String> = OnceLock::new();
 
 const KEEP_DAYS: u64 = 7;
 const MAX_MSG_CHARS: usize = 8_000;
+/// `logs/plugins/<id>/error.log` 的单文件上限；超过即滚动到 `error.log.1`。
+const ERROR_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const ERROR_LOG_ROTATED: &str = "error.log.1";
+
+/// 追加一行到插件 `error.log`，超过上限时先滚动：`error.log` → `error.log.1`
+/// （覆盖旧的 `.1`）。`log.rs` 与 `crash.rs` 共用这一处实现，避免双份漂移。
+pub(crate) fn append_error_log(dir: &Path, line: &str) {
+    let _ = fs::create_dir_all(dir);
+    let path = dir.join("error.log");
+    if fs::metadata(&path)
+        .map(|metadata| metadata.len() >= ERROR_LOG_MAX_BYTES)
+        .unwrap_or(false)
+    {
+        let rotated = dir.join(ERROR_LOG_ROTATED);
+        let _ = fs::remove_file(&rotated);
+        let _ = fs::rename(&path, &rotated);
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
 
 fn sink() -> &'static Mutex<Option<(String, File)>> {
     SINK.get_or_init(|| Mutex::new(None))
@@ -425,14 +441,7 @@ pub fn log(level: Level, msg: impl AsRef<str>) {
     if level == Level::Error {
         if let Some(plugin_id) = plugin {
             let dir = plugin_dir(&plugin_id);
-            let _ = fs::create_dir_all(&dir);
-            if let Ok(mut file) = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(dir.join("error.log"))
-            {
-                let _ = writeln!(file, "{stamp} ERROR {masked}");
-            }
+            append_error_log(&dir, &format!("{stamp} ERROR {masked}\n"));
         }
     }
 }
@@ -604,9 +613,39 @@ mod tests {
             assert_eq!(normalize_plugin_scope(&known.to_ascii_uppercase()), known);
         }
         assert_eq!(normalize_plugin_scope("  AI  "), "ai");
-        assert_eq!(normalize_plugin_scope("custom-plugin_1"), "custom-plugin_1");
-        assert_eq!(normalize_plugin_scope("../escape"), "escape");
+        // A-R3-3：白名单之外的任意字符串都收口到 app，不再拼出任意目录名。
+        assert_eq!(normalize_plugin_scope("custom-plugin_1"), "app");
+        assert_eq!(normalize_plugin_scope("../escape"), "app");
+        assert_eq!(normalize_plugin_scope("..\\escape"), "app");
         assert_eq!(normalize_plugin_scope("   "), "app");
         assert_eq!(normalize_plugin_scope("中文"), "app");
+    }
+
+    /// A-R3-3：`error.log` 超过 2 MiB 时滚动到 `error.log.1`，旧 `.1` 被覆盖。
+    #[test]
+    fn error_log_rotates_after_exceeding_the_size_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "lunac-log-rotate-{}-{}",
+            std::process::id(),
+            now_utc().5
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(dir.join(ERROR_LOG_ROTATED), b"stale rotation").unwrap();
+        std::fs::write(
+            dir.join("error.log"),
+            vec![b'x'; ERROR_LOG_MAX_BYTES as usize],
+        )
+        .unwrap();
+        append_error_log(&dir, "fresh line\n");
+
+        let rotated = std::fs::read(dir.join(ERROR_LOG_ROTATED)).unwrap();
+        assert_eq!(rotated.len(), ERROR_LOG_MAX_BYTES as usize, "旧 error.log 必须整体滚入 .1");
+        assert!(!rotated.starts_with(b"stale rotation"), "旧的 .1 要被覆盖");
+        let current = std::fs::read_to_string(dir.join("error.log")).unwrap();
+        assert_eq!(current, "fresh line\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
