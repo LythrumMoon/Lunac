@@ -69,6 +69,15 @@ export interface PetWindowLike {
   on(event: "closed", listener: () => void): void;
   /** Fired once the loaded document is ready; optional for the same reason. */
   once?(event: "ready-to-show" | "did-finish-load", listener: () => void): void;
+  /** Brings the transparent window to the foreground (chatbar focus). */
+  focus?(): void;
+}
+
+/** Console → live display message (`play-motion` / `play-chain` / `chat-open`). */
+export interface PetDispatchMessage {
+  type: string;
+  /** Motion / chain id; falls back to the display name in the live page. */
+  id?: string;
 }
 
 export type PetWindowFactory = (
@@ -291,6 +300,41 @@ export class PetWindowController {
       `var v=Number(c.params[k]);if(isFinite(v)){` +
       `window.__lunacPetDispatchMessage({type:"pin-param",param:k,value:v});}}}}` +
       `return true;}catch(e){return false;}})()`;
+    try {
+      void window.executeJavaScript(code);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Forwards a console action to the live page: `play-motion` / `play-chain`
+   * are resolved by id (or display name) against the page's own motion list and
+   * then dispatched as the legacy `motions-play` / `chains-play` messages, so a
+   * console click plays on the real Live2D window instead of a dead end.
+   */
+  dispatch(message: PetDispatchMessage, window: PetWindowLike | null = this.window): boolean {
+    if (!window || window.isDestroyed() || typeof window.executeJavaScript !== "function") {
+      return false;
+    }
+    const payload = JSON.stringify({ type: message.type, id: message.id ?? "" }).replace(
+      /</g,
+      "\\u003c",
+    );
+    const code =
+      `(function(){try{var m=${payload};` +
+      `var send=window.__lunacPetDispatchMessage;` +
+      `if(typeof send!=="function"){return false;}` +
+      `if(m.type==="play-motion"||m.type==="play-chain"){` +
+      `var list=(window.CONS&&(m.type==="play-motion"?window.CONS.motions:window.CONS.chains))||[];` +
+      `var id=String(m.id||"");var idx=-1;` +
+      `for(var i=0;i<list.length;i++){var e=list[i]||{};` +
+      `if(String(e.id||"")===id||String(e.name||"")===id){idx=i;break;}}` +
+      `if(idx<0)return false;` +
+      `send({type:m.type==="play-motion"?"motions-play":"chains-play",index:idx});` +
+      `return true;}` +
+      `send({type:m.type});return true;}catch(e){return false;}})()`;
     try {
       void window.executeJavaScript(code);
       return true;

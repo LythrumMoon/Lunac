@@ -1,5 +1,7 @@
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from "electron";
 
+import { pluginScopeForWindowKind } from "../shared/crashScope";
+
 export interface DaemonHandshake {
   port: number;
   token: string;
@@ -14,15 +16,89 @@ export interface WindowVisibility {
 const kindArg = process.argv.find((arg) => arg.startsWith("--lunac-window-kind="));
 const windowKind = kindArg ? kindArg.slice("--lunac-window-kind=".length) : "launcher";
 
+/**
+ * R3: every renderer error is attributed to this window's plugin scope
+ * (`chat` → ai, `music` → music, `pet` → pet, ...) and written by the main
+ * process into the unified `logs/crashes/` ledger.
+ */
+function reportRendererCrash(payload: {
+  kind: string;
+  message: string;
+  location?: string;
+  backtrace?: string;
+}): void {
+  try {
+    void ipcRenderer.invoke("lunac:crash-report", {
+      plugin_id: pluginScopeForWindowKind(windowKind),
+      source: "electron-renderer",
+      thread: "renderer",
+      ...payload,
+    });
+  } catch {
+    // A renderer that cannot reach the main process must not throw again.
+  }
+}
+
+if (typeof window !== "undefined") {
+  // Covers the classic `window.onerror` path as well as resource / script errors.
+  window.addEventListener("error", (event) => {
+    const errorEvent = event as ErrorEvent;
+    const error = errorEvent.error;
+    reportRendererCrash({
+      kind: "window.onerror",
+      message:
+        error instanceof Error
+          ? error.message || String(error)
+          : errorEvent.message || "unknown renderer error",
+      location: `${errorEvent.filename ?? ""}:${errorEvent.lineno ?? 0}:${errorEvent.colno ?? 0}`,
+      backtrace: error instanceof Error ? (error.stack ?? "") : "",
+    });
+  });
+  window.addEventListener("unhandledrejection", (event) => {
+    const rejection = event as PromiseRejectionEvent;
+    const reason = rejection.reason;
+    reportRendererCrash({
+      kind: "unhandledrejection",
+      message:
+        reason instanceof Error
+          ? reason.message || String(reason)
+          : typeof reason === "string"
+            ? reason
+            : String(reason ?? "unknown rejection"),
+      backtrace: reason instanceof Error ? (reason.stack ?? "") : "",
+    });
+  });
+}
+
 contextBridge.exposeInMainWorld("lunac", {
   getDaemon: (): Promise<DaemonHandshake | null> => ipcRenderer.invoke("lunac:daemon"),
   getDataDir: (): Promise<string> => ipcRenderer.invoke("lunac:data-dir"),
+  // R3: renderers may report a handled-but-fatal error explicitly.
+  reportCrash: (payload: {
+    plugin_id?: string;
+    kind?: string;
+    message?: string;
+    location?: string;
+    backtrace?: string;
+  }): Promise<string | null> => ipcRenderer.invoke("lunac:crash-report", payload),
   getPendingExtensions: (): Promise<{ id: string; name?: string; status?: string }[]> =>
     ipcRenderer.invoke("lunac:pending-extensions"),
   readFilePreview: (
     filePath: string,
   ): Promise<{ kind: "text" | "image" | "binary"; content: string; size: number }> =>
     ipcRenderer.invoke("lunac:read-file-preview", filePath),
+  /**
+   * Whole-file text body for the preview workspace (up to 1 MB, truncation
+   * reported). `readFilePreview` stops at 4 KB and cannot fill a file view.
+   */
+  readFileText: (
+    filePath: string,
+  ): Promise<{
+    kind: "text" | "binary" | "missing" | "directory";
+    content: string;
+    size: number;
+    truncated: boolean;
+  }> => ipcRenderer.invoke("lunac:read-file-text", filePath),
   registerHotkey: (combo: string): Promise<boolean> =>
     ipcRenderer.invoke("lunac:register-hotkey", combo),
   onWindowVisibility: (callback: (payload: WindowVisibility) => void): (() => void) => {
@@ -47,6 +123,18 @@ contextBridge.exposeInMainWorld("lunac", {
     ipcRenderer.invoke("lunac:resize-music-window", mini),
   expandChatWindow: (expanded: boolean): Promise<boolean> =>
     ipcRenderer.invoke("lunac:expand-chat-window", expanded),
+  // Live2D desktop pet display window: loaded from the daemon's token-guarded
+  // `/api/pet/host.html` and configured from the Pet Console.
+  openPetWindow: (config?: Record<string, unknown>): Promise<boolean> =>
+    ipcRenderer.invoke("lunac:pet-open", config),
+  closePetWindow: (): Promise<boolean> => ipcRenderer.invoke("lunac:pet-close"),
+  updatePetWindow: (patch: Record<string, unknown>): Promise<boolean> =>
+    ipcRenderer.invoke("lunac:pet-update-config", patch),
+  // B-PET-2: console → live Live2D window (`play-motion` / `play-chain`) and
+  // B-PET-3: open / focus the in-pet chatbar (`chat-open`).
+  dispatchPetMessage: (message: { type: string; id?: string }): Promise<boolean> =>
+    ipcRenderer.invoke("lunac:pet-dispatch", message),
+  openPetChat: (): Promise<boolean> => ipcRenderer.invoke("lunac:pet-chat-open"),
   onBenchmarkStream: (callback: (delta: string) => void): (() => void) => {
     const listener = (_event: IpcRendererEvent, payload: { delta?: string }) => {
       if (typeof payload?.delta === "string") {
@@ -67,6 +155,16 @@ contextBridge.exposeInMainWorld("lunac", {
       return "";
     }
   },
+  /**
+   * A pasted screenshot has no path at all (see `getPathForFile` above). Hand its
+   * bytes to the main process once and get back the absolute path of the staged
+   * copy under `cache/media/clipboard/`, so the agent opens the real file instead
+   * of hunting the disk for a bare name.
+   */
+  stageClipboardImage: (payload: {
+    data: string;
+    mime: string;
+  }): Promise<string | null> => ipcRenderer.invoke("lunac:stage-clipboard-image", payload),
   platform: process.platform,
   windowKind,
 });

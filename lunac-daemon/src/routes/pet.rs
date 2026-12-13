@@ -1,17 +1,35 @@
-//! Desktop pet state endpoints.
+//! Desktop pet backend (v-2 `lunac_core::pet` wiring).
 //!
-//! The Electron pet window loads the existing `pet/host.html`; this route keeps
-//! its configuration / proactive / voice state in the daemon data root so both
-//! the pet window and the Pet Console read one source of truth.
+//! The Electron pet window loads the legacy `pet/host.html` from this daemon;
+//! the same routes also back the Pet Console. Config lives in the canonical
+//! `lunac.pet.v1.json` (`pet::load_config` / `pet::save_config`), while
+//! `pet-state.json` is kept in sync for older consumers and the existing tests.
 
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
-use super::{body_json, Response};
+use super::{body_json, query_param, Response};
+use lunac_core::{paths, pet, pet_voice};
 
+/// R2：桌宠状态只写 `state/pet/pet-state.json`，绝不再回写 `ModuleData/`。
 fn state_path(root: &Path) -> PathBuf {
-    root.join("ModuleData").join("pet").join("pet-state.json")
+    paths::pet_state_path(root)
+}
+
+/// 旧位置只做一次性只读回退；迁移本体在 `migration.rs`。
+fn legacy_state_path(root: &Path) -> PathBuf {
+    paths::legacy_module_data_dir(root)
+        .join("pet")
+        .join("pet-state.json")
+}
+
+fn read_state_text(root: &Path) -> Option<String> {
+    let path = state_path(root);
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        return Some(text);
+    }
+    std::fs::read_to_string(legacy_state_path(root)).ok()
 }
 
 fn default_state() -> Value {
@@ -51,9 +69,9 @@ fn default_state() -> Value {
     })
 }
 
-fn load_state(root: &Path) -> Value {
-    let path = state_path(root);
-    let text = std::fs::read_to_string(path).ok();
+/// Read `pet-state.json` merged over the defaults (no canonical config overlay).
+fn read_state(root: &Path) -> Value {
+    let text = read_state_text(root);
     match text.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()) {
         Some(Value::Object(map)) => {
             let mut base = default_state();
@@ -62,6 +80,54 @@ fn load_state(root: &Path) -> Value {
         }
         _ => default_state(),
     }
+}
+
+/// Overlay the canonical `PetConfig` onto the legacy state's `config` object.
+///
+/// Numbers whose value did not change keep their original JSON representation
+/// (`420` stays `420`, not `420.0`), which keeps older consumers / tests that
+/// compare against the stored shape working.
+fn merge_canonical_config(state: &mut Value, cfg: &pet::PetConfig) {
+    let canonical = config_value(cfg);
+    let Some(target) = state.get_mut("config").and_then(Value::as_object_mut) else {
+        if let Some(map) = state.as_object_mut() {
+            map.insert("config".to_string(), canonical);
+        }
+        return;
+    };
+    let Some(source) = canonical.as_object() else {
+        return;
+    };
+    for (key, value) in source {
+        // Don't add `null` placeholders (`posX` / `posY`) that the legacy state
+        // never had; keep the stored shape for older consumers.
+        if value.is_null() && !target.contains_key(key) {
+            continue;
+        }
+        let same_number = matches!(
+            (target.get(key), value),
+            (Some(Value::Number(existing)), Value::Number(incoming))
+                if existing.as_f64() == incoming.as_f64()
+        );
+        if !same_number {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+/// Combined state: config follows the canonical `PetConfig`; proactive also
+/// follows `lunac.pet.v1.json` when it carries one (v-2's `normalize_proactive`
+/// writes it there so the display window sees the same setting).
+fn load_state(root: &Path) -> Value {
+    let mut state = read_state(root);
+    let cfg = pet::load_config(root);
+    merge_canonical_config(&mut state, &cfg);
+    if let Some(proactive) = cfg.extra.get("proactive") {
+        if let Some(map) = state.as_object_mut() {
+            map.insert("proactive".to_string(), proactive.clone());
+        }
+    }
+    state
 }
 
 fn save_state(root: &Path, state: &Value) -> Result<(), String> {
@@ -86,74 +152,941 @@ fn merge_object(target: &mut Map<String, Value>, patch: &Map<String, Value>) {
     }
 }
 
-fn patch_section(root: &Path, section: &str, body: &[u8]) -> Response {
-    let patch = match body_json(body) {
+fn request_object(body: &[u8]) -> Result<Map<String, Value>, Response> {
+    match body_json(body) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(_) => Err(Response::error(
+            "400 Bad Request",
+            "body must be a JSON object",
+        )),
+        Err(error) => Err(Response::error("400 Bad Request", error)),
+    }
+}
+
+fn json_value(raw: String) -> Value {
+    serde_json::from_str::<Value>(&raw).unwrap_or_else(|error| {
+        json!({ "ok": false, "error": format!("invalid JSON from pet core: {error}") })
+    })
+}
+
+fn json_response(raw: String) -> Response {
+    Response::ok(json_value(raw))
+}
+
+fn config_value(cfg: &pet::PetConfig) -> Value {
+    serde_json::to_value(cfg).unwrap_or_else(|_| json!({}))
+}
+
+fn model_dir(cfg: &pet::PetConfig) -> Option<PathBuf> {
+    if cfg.model.trim().is_empty() {
+        return None;
+    }
+    pet::pet_model_dir_from_path(&cfg.model).ok()
+}
+
+/// Computed fields returned by `config_with_extra_motions`; they must never be
+/// persisted back into `lunac.pet.v1.json` (they are derived from the folder).
+const COMPUTED_CONFIG_KEYS: [&str; 11] = [
+    "extraMotions",
+    "extraExpressions",
+    "physicsOutputs",
+    "pinnedParams",
+    "idleMotions",
+    "motionList",
+    "chains",
+    "motionChains",
+    "paramAliases",
+    "hotkeys",
+    "reloadModel",
+];
+
+fn clean_config_patch(patch: &Map<String, Value>) -> Map<String, Value> {
+    patch
+        .iter()
+        .filter(|(key, _)| !COMPUTED_CONFIG_KEYS.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+fn apply_config_patch(current: &pet::PetConfig, patch: &Map<String, Value>) -> pet::PetConfig {
+    let mut base = config_value(current);
+    if let Some(map) = base.as_object_mut() {
+        for key in COMPUTED_CONFIG_KEYS {
+            map.remove(key);
+        }
+        merge_object(map, patch);
+    }
+    serde_json::from_value::<pet::PetConfig>(base)
+        .map(pet::PetConfig::normalize)
+        .unwrap_or_else(|_| current.clone())
+}
+
+// ── status / config ─────────────────────────────────────────────
+
+fn status(root: &Path) -> Response {
+    let cfg = pet::load_config(root);
+    let state = load_state(root);
+    let model = cfg.model.trim().to_string();
+    let dir = model_dir(&cfg);
+
+    let (model_info, motions, exp3, hotkeys, chains, params, aliases, scan) = if model.is_empty() {
+        (
+            json!(pet::ModelInfo::default()),
+            json!([]),
+            json!([]),
+            json!([]),
+            json!({ "motions": {}, "updatedAt": 0 }),
+            json!([]),
+            json!({ "aliases": {}, "updatedAt": 0 }),
+            Value::Null,
+        )
+    } else {
+        let info = serde_json::to_value(pet::read_model_info(Path::new(&model)))
+            .unwrap_or(Value::Null);
+        let scan = dir
+            .as_ref()
+            .and_then(|dir| pet::scan_model_folder(&dir.to_string_lossy()).ok())
+            .unwrap_or(Value::Null);
+        let (chains, params, aliases) = match dir.as_ref() {
+            Some(dir) => (
+                pet::read_motion_chains(dir),
+                Value::Array(pet::read_params(dir)),
+                pet::read_param_aliases(dir),
+            ),
+            None => (
+                json!({ "motions": {}, "updatedAt": 0 }),
+                json!([]),
+                json!({ "aliases": {}, "updatedAt": 0 }),
+            ),
+        };
+        (
+            info,
+            json_value(pet::motion_files_json(&model)),
+            json_value(pet::exp3_files_json(&model)),
+            json_value(pet::read_side_json(&model, "hotkeys")),
+            chains,
+            params,
+            aliases,
+            scan,
+        )
+    };
+
+    Response::ok(json!({
+        "ok": true,
+        "state": state,
+        "config": pet::config_with_extra_motions(&cfg),
+        "proactive": state.get("proactive").cloned().unwrap_or(Value::Null),
+        "voice": state.get("voice").cloned().unwrap_or(Value::Null),
+        "persona": state.get("persona").cloned().unwrap_or(Value::Null),
+        "modelInfo": model_info,
+        "motions": motions,
+        "exp3": exp3,
+        "hotkeys": hotkeys,
+        "chains": chains,
+        "params": params,
+        "aliases": aliases,
+        "scan": scan,
+    }))
+}
+
+fn config_get(root: &Path) -> Response {
+    let cfg = pet::load_config(root);
+    Response::ok(json!({
+        "ok": true,
+        "config": pet::config_with_extra_motions(&cfg),
+    }))
+}
+
+fn config_post(root: &Path, body: &[u8]) -> Response {
+    let patch = match request_object(body) {
+        Ok(map) => map,
+        Err(response) => return response,
+    };
+    let clean = clean_config_patch(&patch);
+    let current = pet::load_config(root);
+    let mut cfg = apply_config_patch(&current, &clean);
+
+    let mut resolved_model: Option<String> = None;
+    let mut model_dir_hint: Option<String> = None;
+    let mut scan: Option<Value> = None;
+    let mut valid = true;
+
+    if let Some(model_value) = clean.get("model").and_then(Value::as_str) {
+        let model = model_value.trim();
+        if model.is_empty() {
+            cfg.model.clear();
+        } else {
+            let path = Path::new(model);
+            if path.is_dir() {
+                // The console picks a model *folder*; the engine needs the
+                // concrete `*.model3.json` inside it (v-2 import behaviour).
+                model_dir_hint = Some(model.to_string());
+                match pet::scan_model_folder(model) {
+                    Ok(scan_value) => {
+                        let first = scan_value
+                            .get("model3")
+                            .and_then(Value::as_array)
+                            .and_then(|items| items.first())
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        scan = Some(scan_value);
+                        match first {
+                            Some(found) => {
+                                cfg.model = found.clone();
+                                resolved_model = Some(found);
+                            }
+                            None => {
+                                cfg.model.clear();
+                                valid = false;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        cfg.model.clear();
+                        valid = false;
+                        scan = Some(json!({ "ok": false, "error": error }));
+                    }
+                }
+            } else if path.is_file() {
+                cfg.model = model.to_string();
+                resolved_model = Some(model.to_string());
+            } else {
+                cfg.model = model.to_string();
+                valid = false;
+            }
+        }
+    }
+    if let Some(image) = clean.get("image").and_then(Value::as_str) {
+        let image = image.trim();
+        if !image.is_empty() && !Path::new(image).is_file() {
+            valid = false;
+        }
+    }
+
+    if let Err(error) = pet::save_config(root, &cfg) {
+        return Response::error("500 Internal Server Error", error);
+    }
+
+    // Keep `pet-state.json` in sync for older daemon consumers / tests. Merge
+    // the requested patch (rather than serializing `PetConfig`) so numeric
+    // representations such as `winW: 420` survive unchanged.
+    let mut state = read_state(root);
+    if let Some(map) = state.get_mut("config").and_then(Value::as_object_mut) {
+        merge_object(map, &clean);
+        map.insert("model".to_string(), json!(cfg.model));
+        map.insert("image".to_string(), json!(cfg.image));
+    }
+    if let Err(error) = save_state(root, &state) {
+        return Response::error("500 Internal Server Error", error);
+    }
+
+    if model_dir_hint.is_none() {
+        model_dir_hint = model_dir(&cfg).map(|dir| dir.to_string_lossy().to_string());
+    }
+    Response::ok(json!({
+        "ok": true,
+        "valid": valid,
+        "config": pet::config_with_extra_motions(&cfg),
+        "resolvedModel": resolved_model,
+        "modelDir": model_dir_hint,
+        "scan": scan,
+    }))
+}
+
+fn scan_folder(body: &[u8]) -> Response {
+    let obj = match request_object(body) {
+        Ok(map) => map,
+        Err(response) => return response,
+    };
+    let Some(path) = obj.get("path").and_then(Value::as_str) else {
+        return Response::error("400 Bad Request", "path is required");
+    };
+    if path.trim().is_empty() {
+        return Response::error("400 Bad Request", "path is required");
+    }
+    if Path::new(path).is_dir() {
+        match pet::scan_model_folder(path) {
+            Ok(scan) => Response::ok(json!({ "ok": true, "scan": scan })),
+            Err(error) => Response::ok(json!({ "ok": false, "error": error })),
+        }
+    } else {
+        json_response(pet::scan_folder_json(path))
+    }
+}
+
+// ── params / aliases / physics ──────────────────────────────────
+
+fn params_get(root: &Path) -> Response {
+    let cfg = pet::load_config(root);
+    let params = model_dir(&cfg)
+        .map(|dir| pet::read_params(&dir))
+        .unwrap_or_default();
+    Response::ok(json!({ "ok": true, "params": params }))
+}
+
+fn params_post(root: &Path, body: &[u8]) -> Response {
+    let value = match body_json(body) {
         Ok(value) => value,
         Err(error) => return Response::error("400 Bad Request", error),
     };
-    let Some(patch) = patch.as_object() else {
-        return Response::error("400 Bad Request", "body must be a JSON object");
+    let list: Vec<Value> = value
+        .as_array()
+        .cloned()
+        .or_else(|| value.get("params").and_then(Value::as_array).cloned())
+        .unwrap_or_default();
+    let cfg = pet::load_config(root);
+    let Some(dir) = model_dir(&cfg) else {
+        return Response::ok(json!({ "ok": false, "error": "模型为空或不存在" }));
+    };
+    match pet::write_params(&dir, &list) {
+        Ok(()) => Response::ok(json!({ "ok": true })),
+        Err(error) => Response::error("500 Internal Server Error", error),
+    }
+}
+
+fn aliases_get(root: &Path) -> Response {
+    let cfg = pet::load_config(root);
+    let aliases = model_dir(&cfg)
+        .map(|dir| pet::read_param_aliases(&dir))
+        .unwrap_or_else(|| json!({ "aliases": {}, "updatedAt": 0 }));
+    Response::ok(json!({
+        "ok": true,
+        "aliases": aliases.get("aliases").cloned().unwrap_or_else(|| json!({})),
+        "updatedAt": aliases.get("updatedAt").cloned().unwrap_or(json!(0)),
+    }))
+}
+
+fn aliases_post(root: &Path, body: &[u8]) -> Response {
+    let obj = match request_object(body) {
+        Ok(map) => map,
+        Err(response) => return response,
+    };
+    let cfg = pet::load_config(root);
+    let Some(dir) = model_dir(&cfg) else {
+        return Response::ok(json!({ "ok": false, "error": "模型为空或不存在" }));
+    };
+    match pet::write_param_aliases(&dir, &Value::Object(obj)) {
+        Ok(()) => Response::ok(json!({ "ok": true })),
+        Err(error) => Response::error("500 Internal Server Error", error),
+    }
+}
+
+fn physics_outputs(root: &Path) -> Response {
+    let cfg = pet::load_config(root);
+    json_response(pet::physics_outputs_json(&cfg.model))
+}
+
+// ── hotkeys / motions / exp3 ────────────────────────────────────
+
+fn hotkeys_get(root: &Path) -> Response {
+    let cfg = pet::load_config(root);
+    json_response(pet::read_side_json(&cfg.model, "hotkeys"))
+}
+
+fn hotkeys_post(root: &Path, body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let text = if value.is_array() {
+        json!({ "hotkeys": value }).to_string()
+    } else {
+        value.to_string()
+    };
+    let cfg = pet::load_config(root);
+    json_response(pet::write_side_json(&cfg.model, "hotkeys", &text))
+}
+
+fn exp3_get(root: &Path) -> Response {
+    let cfg = pet::load_config(root);
+    json_response(pet::exp3_files_json(&cfg.model))
+}
+
+fn motions_get(root: &Path) -> Response {
+    let cfg = pet::load_config(root);
+    json_response(pet::motion_files_json(&cfg.model))
+}
+
+fn body_model(root: &Path, obj: &Map<String, Value>) -> String {
+    obj.get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| pet::load_config(root).model)
+}
+
+fn motion_create(root: &Path, body: &[u8]) -> Response {
+    let obj = match request_object(body) {
+        Ok(map) => map,
+        Err(response) => return response,
+    };
+    let Some(name) = obj.get("name").and_then(Value::as_str) else {
+        return Response::error("400 Bad Request", "name is required");
+    };
+    let ids: Vec<String> = obj
+        .get("ids")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let duration = obj.get("duration").and_then(Value::as_f64).unwrap_or(2.0);
+    let value = obj.get("value").and_then(Value::as_f64).unwrap_or(0.0);
+    let include_physics = obj
+        .get("includePhysics")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let model = body_model(root, &obj);
+    json_response(pet::motion_create_json(
+        &model,
+        name,
+        &ids,
+        duration,
+        value,
+        include_physics,
+    ))
+}
+
+fn motion_write(root: &Path, body: &[u8]) -> Response {
+    let obj = match request_object(body) {
+        Ok(map) => map,
+        Err(response) => return response,
+    };
+    let Some(name) = obj.get("name").and_then(Value::as_str) else {
+        return Response::error("400 Bad Request", "name is required");
+    };
+    let contents = obj
+        .get("contents")
+        .or_else(|| obj.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let model = body_model(root, &obj);
+    json_response(pet::motion_write_json(&model, name, contents))
+}
+
+fn motion_delete(root: &Path, body: &[u8]) -> Response {
+    let obj = match request_object(body) {
+        Ok(map) => map,
+        Err(response) => return response,
+    };
+    let Some(name) = obj.get("name").and_then(Value::as_str) else {
+        return Response::error("400 Bad Request", "name is required");
+    };
+    let model = body_model(root, &obj);
+    json_response(pet::motion_delete_json(&model, name))
+}
+
+fn motion_rename(root: &Path, body: &[u8]) -> Response {
+    let obj = match request_object(body) {
+        Ok(map) => map,
+        Err(response) => return response,
+    };
+    let from = obj
+        .get("from")
+        .or_else(|| obj.get("oldName"))
+        .and_then(Value::as_str);
+    let to = obj
+        .get("to")
+        .or_else(|| obj.get("newName"))
+        .and_then(Value::as_str);
+    let (Some(from), Some(to)) = (from, to) else {
+        return Response::error("400 Bad Request", "from and to are required");
+    };
+    let model = body_model(root, &obj);
+    json_response(pet::motion_rename_json(&model, from, to))
+}
+
+fn motion_idle(root: &Path, body: &[u8]) -> Response {
+    let obj = match request_object(body) {
+        Ok(map) => map,
+        Err(response) => return response,
+    };
+    let Some(name) = obj.get("name").and_then(Value::as_str) else {
+        return Response::error("400 Bad Request", "name is required");
+    };
+    let on = obj.get("on").and_then(Value::as_bool).unwrap_or(true);
+    let model = body_model(root, &obj);
+    json_response(pet::set_idle_motion_json(&model, name, on))
+}
+
+// ── chains ──────────────────────────────────────────────────────
+
+fn chains_get(root: &Path) -> Response {
+    let cfg = pet::load_config(root);
+    let chains = model_dir(&cfg)
+        .map(|dir| pet::read_motion_chains(&dir))
+        .unwrap_or_else(|| json!({ "motions": {}, "updatedAt": 0 }));
+    Response::ok(json!({
+        "ok": true,
+        "motions": chains.get("motions").cloned().unwrap_or_else(|| json!({})),
+        "updatedAt": chains.get("updatedAt").cloned().unwrap_or(json!(0)),
+    }))
+}
+
+fn chains_post(root: &Path, body: &[u8]) -> Response {
+    let obj = match request_object(body) {
+        Ok(map) => map,
+        Err(response) => return response,
+    };
+    let cfg = pet::load_config(root);
+    let Some(dir) = model_dir(&cfg) else {
+        return Response::ok(json!({ "ok": false, "error": "模型为空或不存在" }));
+    };
+    match pet::write_motion_chains(&dir, &Value::Object(obj)) {
+        Ok(()) => Response::ok(json!({ "ok": true })),
+        Err(error) => Response::error("500 Internal Server Error", error),
+    }
+}
+
+// ── proactive / voice / persona ─────────────────────────────────
+
+fn merge_patch(target: &mut Map<String, Value>, patch: &Map<String, Value>) {
+    merge_object(target, patch);
+}
+
+/// Map Electron's second-based keys onto the v-2 minute-based config (and keep
+/// both in the merged object so neither UI loses its fields).
+fn proactive_aliases(value: &mut Value) {
+    let Some(map) = value.as_object_mut() else {
+        return;
+    };
+    if !map.contains_key("intervalSec") {
+        if let Some(minutes) = map.get("intervalMin").and_then(Value::as_u64) {
+            map.insert("intervalSec".to_string(), json!(minutes * 60));
+        }
+    }
+    if !map.contains_key("pollSec") {
+        if let Some(seconds) = map.get("screenPollSec").cloned() {
+            map.insert("pollSec".to_string(), seconds);
+        }
+    }
+    if !map.contains_key("gapSec") {
+        if let Some(seconds) = map.get("screenMinGapSec").cloned() {
+            map.insert("gapSec".to_string(), seconds);
+        }
+    }
+    if !map.contains_key("diffThreshold") {
+        if let Some(diff) = map.get("screenDiff").and_then(Value::as_f64) {
+            map.insert("diffThreshold".to_string(), json!(diff / 100.0));
+        }
+    }
+}
+
+fn proactive_get(root: &Path) -> Response {
+    let state = load_state(root);
+    Response::ok(json!({
+        "ok": true,
+        "proactive": state.get("proactive").cloned().unwrap_or(Value::Null),
+    }))
+}
+
+fn proactive_post(root: &Path, body: &[u8]) -> Response {
+    let patch = match request_object(body) {
+        Ok(map) => map,
+        Err(response) => return response,
+    };
+    let patch_value = Value::Object(patch.clone());
+    let mut state = load_state(root);
+    let current = state.get("proactive").cloned();
+    let normalized = pet::normalize_proactive(current.as_ref(), Some(&patch_value));
+
+    let mut merged = current.unwrap_or_else(|| json!({}));
+    if !merged.is_object() {
+        merged = json!({});
+    }
+    if let Some(map) = merged.as_object_mut() {
+        merge_patch(map, &patch);
+    }
+    if let (Some(map), Some(normalized_map)) = (merged.as_object_mut(), normalized.as_object()) {
+        merge_patch(map, normalized_map);
+    }
+    proactive_aliases(&mut merged);
+
+    if let Some(map) = state.as_object_mut() {
+        map.insert("proactive".to_string(), merged.clone());
+    }
+    if let Err(error) = save_state(root, &state) {
+        return Response::error("500 Internal Server Error", error);
+    }
+
+    // Keep the canonical PetConfig in sync so the display window applies it.
+    let mut cfg = pet::load_config(root);
+    cfg.extra.insert("proactive".to_string(), merged.clone());
+    if let Err(error) = pet::save_config(root, &cfg) {
+        return Response::error("500 Internal Server Error", error);
+    }
+
+    Response::ok(json!({ "ok": true, "proactive": merged }))
+}
+
+fn patch_state_section(root: &Path, section: &str, body: &[u8]) -> Response {
+    let patch = match request_object(body) {
+        Ok(map) => map,
+        Err(response) => return response,
     };
     let mut state = load_state(root);
     let Some(target) = state.get_mut(section).and_then(Value::as_object_mut) else {
         return Response::error("500 Internal Server Error", "pet state is corrupt");
     };
-    merge_object(target, patch);
+    merge_patch(target, &patch);
     if let Err(error) = save_state(root, &state) {
         return Response::error("500 Internal Server Error", error);
     }
     Response::ok(json!({ "ok": true, section: state[section].clone() }))
 }
 
-pub fn dispatch(root: &Path, method: &str, rest: &str, _target: &str, body: &[u8]) -> Response {
-    let action = rest.split('/').next().unwrap_or("");
-    match (method, action) {
-        ("GET", "status") => Response::ok(json!({ "ok": true, "state": load_state(root) })),
-        ("GET", "config") => {
-            let state = load_state(root);
-            Response::ok(json!({ "ok": true, "config": state["config"].clone() }))
+/// `POST /api/pet/voice/service` — start / stop / status for the GPT-SoVITS
+/// speech service. Legacy hosts only had a console channel for this; the
+/// Electron console posts here, so it used to answer 404.
+fn voice_service(root: &Path, body: &[u8]) -> Response {
+    let action = body_json(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "status".to_string());
+    let parse = |raw: String| serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
+    match action.as_str() {
+        "start" | "preview" => {
+            let started = parse(pet_voice::start_service_json(root));
+            let ok = started.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            let already = started.get("already").and_then(Value::as_bool).unwrap_or(false);
+            let queued = started.get("queued").and_then(Value::as_bool).unwrap_or(false);
+            let message = if !ok {
+                "语音服务启动失败，请检查 GPT-SoVITS 资产与端口配置"
+            } else if already {
+                "语音服务已在运行"
+            } else if action == "preview" {
+                "正在试听语音"
+            } else {
+                "正在启动语音服务"
+            };
+            Response::ok(json!({
+                "ok": ok,
+                "running": ok && (already || queued),
+                "message": message,
+            }))
         }
-        ("POST", "config") => patch_section(root, "config", body),
-        ("GET", "proactive") => {
-            let state = load_state(root);
-            Response::ok(json!({ "ok": true, "proactive": state["proactive"].clone() }))
+        "stop" => {
+            let stopped = parse(pet_voice::stop_service_json());
+            let ok = stopped.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            Response::ok(json!({
+                "ok": ok,
+                "running": false,
+                "message": if ok { "已停止语音服务" } else { "语音服务未能停止" },
+            }))
         }
-        ("POST", "proactive") => patch_section(root, "proactive", body),
+        // `status` (and anything unknown) degrades to a read-only report.
+        _ => {
+            let status = parse(pet_voice::status_json(root));
+            let running = status
+                .get("serverReady")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let message = match status.get("reason").and_then(Value::as_str).unwrap_or("") {
+                "ready" => "GPT-SoVITS 已就绪",
+                "model_missing" => "缺少语音资产，请先下载 GPT-SoVITS",
+                "gsv_server_unreachable" => "语音服务未连通，可点「启动服务」重试",
+                "no_reference" | "reference_missing" | "no_reference_text" => {
+                    "请先导入参考音色与对应文本"
+                }
+                _ => "",
+            };
+            Response::ok(json!({ "ok": true, "running": running, "message": message }))
+        }
+    }
+}
+
+fn personas(root: &Path) -> Response {
+    let path = paths::config_read_path(root, "ai", "personas.json");
+    let presets = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .unwrap_or_else(|| json!({ "personas": [] }));
+    Response::ok(json!({ "ok": true, "store": presets }))
+}
+
+// ── Live2D asset server ─────────────────────────────────────────
+
+const HOST_SHIM_TEMPLATE: &str = r#"<script>
+(function(){
+  var TOKEN = __TOKEN__;
+  function petUrl(url){
+    try {
+      var u = new URL(url, location.href);
+      return u.origin === location.origin && u.pathname.indexOf('/api/pet/') === 0;
+    } catch (e) { return false; }
+  }
+  function tokenQuery(url){
+    if (!TOKEN) return url;
+    try {
+      if (!petUrl(url)) return url;
+      var u = new URL(url, location.href);
+      if (!u.searchParams.get('token')) u.searchParams.set('token', TOKEN);
+      return u.toString();
+    } catch (e) { return url; }
+  }
+  window.__LUNAC_TOKEN_QS__ = TOKEN ? '?token=' + encodeURIComponent(TOKEN) : '';
+  var nativeFetch = window.fetch ? window.fetch.bind(window) : null;
+  window.fetch = function(input, init){
+    try {
+      if (typeof input === 'string') input = tokenQuery(input);
+      else if (input && typeof input === 'object' && input.url) {
+        var rewritten = tokenQuery(input.url);
+        if (rewritten !== input.url) input = new Request(rewritten, input);
+      }
+    } catch (e) {}
+    return nativeFetch ? nativeFetch(input, init) : Promise.reject(new Error('fetch unavailable'));
+  };
+  var listeners = [];
+  window.chrome = window.chrome || {};
+  var webview = window.chrome.webview = window.chrome.webview || {};
+  if (!webview.addEventListener) {
+    webview.addEventListener = function(type, fn){
+      if (type === 'message' && typeof fn === 'function') listeners.push(fn);
+    };
+    webview.removeEventListener = function(type, fn){
+      var i = listeners.indexOf(fn);
+      if (i >= 0) listeners.splice(i, 1);
+    };
+  }
+  function dispatch(data){
+    listeners.slice().forEach(function(fn){ try { fn({ data: data }); } catch (e) {} });
+  }
+  window.__lunacPetApplyConfig = function(config){ dispatch({ type: 'apply', config: config }); };
+  window.__lunacPetDispatchMessage = dispatch;
+  if (!webview.postMessage) {
+    webview.postMessage = function(message){
+      try {
+        if (typeof window.__lunacPetHostEvent === 'function') window.__lunacPetHostEvent(message);
+      } catch (e) {}
+    };
+  }
+  function wrapConvertFileSrc(){
+    try {
+      var internals = window.__TAURI_INTERNALS__;
+      if (!internals || internals.__lunacTokenWrapped) return;
+      var original = internals.convertFileSrc;
+      if (typeof original !== 'function') return;
+      internals.convertFileSrc = function(path){ return tokenQuery(original(path)); };
+      internals.__lunacTokenWrapped = true;
+    } catch (e) {}
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', wrapConvertFileSrc);
+  setTimeout(wrapConvertFileSrc, 0);
+  setTimeout(wrapConvertFileSrc, 500);
+})();
+</script>
+"#;
+
+fn build_shim(token: &str) -> String {
+    let token_js = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_string());
+    HOST_SHIM_TEMPLATE.replace("__TOKEN__", &token_js)
+}
+
+fn build_host_html(token: &str) -> String {
+    // `host.html` hard-codes `https://lunac.pet/...` (the WebView2 custom
+    // origin). Re-root those to this daemon so the same page works in an
+    // Electron BrowserWindow with no WebView2.
+    let mut html = pet::HOST_HTML.replace("https://lunac.pet/", "/api/pet/");
+    let token_query = if token.is_empty() {
+        String::new()
+    } else {
+        let encoded: String =
+            url::form_urlencoded::byte_serialize(token.as_bytes()).collect();
+        format!("?token={encoded}")
+    };
+    if !token_query.is_empty() {
+        html = html.replace(
+            "/api/pet/engine/live2dcubismcore.min.js",
+            &format!("/api/pet/engine/live2dcubismcore.min.js{token_query}"),
+        );
+        html = html.replace(
+            "/api/pet/engine/live2d-engine.js",
+            &format!("/api/pet/engine/live2d-engine.js{token_query}"),
+        );
+    }
+    // `fsUrl()` builds `/api/pet/fs/<hex>` at runtime (including for `<img>`
+    // texture loads that never pass through `fetch`), so append the token there.
+    let token_literal =
+        serde_json::to_string(&token_query).unwrap_or_else(|_| "\"\"".to_string());
+    html = html.replace(
+        "return '/api/pet/fs/' + out;",
+        &format!("return '/api/pet/fs/' + out + {token_literal};"),
+    );
+
+    let shim = build_shim(token);
+    match html.find("</head>") {
+        Some(position) => {
+            html.insert_str(position, &shim);
+            html
+        }
+        None => {
+            html.insert_str(0, &shim);
+            html
+        }
+    }
+}
+
+fn host_html(target: &str) -> Response {
+    let token = query_param(target, "token").unwrap_or_default();
+    Response::bytes(
+        "200 OK",
+        "text/html; charset=utf-8",
+        build_host_html(&token).into_bytes(),
+    )
+}
+
+fn forbidden() -> Response {
+    Response::bytes(
+        "403 Forbidden",
+        "text/plain; charset=utf-8",
+        b"forbidden".to_vec(),
+    )
+}
+
+fn text_not_found() -> Response {
+    Response::bytes(
+        "404 Not Found",
+        "text/plain; charset=utf-8",
+        b"not found".to_vec(),
+    )
+}
+
+fn engine_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![
+        root.join("extensions")
+            .join("market")
+            .join("pet")
+            .join("engine"),
+        root.join("plugins").join("pet").join("engine"),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dirs.push(dir.join("..").join("..").join("pet").join("engine"));
+            dirs.push(
+                dir.join("..")
+                    .join("..")
+                    .join("..")
+                    .join("release")
+                    .join("ext-plugins")
+                    .join("pet")
+                    .join("engine"),
+            );
+        }
+    }
+    dirs
+}
+
+fn engine_asset(root: &Path, rest: &str) -> Response {
+    let mut missing: Option<PathBuf> = None;
+    for dir in engine_dirs(root) {
+        match pet::safe_engine_asset(&dir, rest) {
+            Ok(file) => {
+                return match std::fs::read(&file) {
+                    Ok(bytes) => Response::bytes("200 OK", pet::mime_of(&file), bytes),
+                    Err(_) => text_not_found(),
+                };
+            }
+            Err(pet::EngineAssetError::Traversal) => return forbidden(),
+            Err(pet::EngineAssetError::Missing) => {
+                if missing.is_none() {
+                    missing = Some(dir.join(rest));
+                }
+            }
+        }
+    }
+    let hint = missing
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+    Response::bytes(
+        "404 Not Found",
+        "text/plain; charset=utf-8",
+        format!("engine asset not found: {rest} (expected at {hint})").into_bytes(),
+    )
+}
+
+fn fs_asset(root: &Path, hex: &str) -> Response {
+    let Some(file) = pet::decode_fs_path(hex) else {
+        return forbidden();
+    };
+    let cfg = pet::load_config(root);
+    if !pet::path_allowed(&cfg, &file) {
+        return forbidden();
+    }
+    match std::fs::read(&file) {
+        Ok(bytes) => Response::bytes(
+            "200 OK",
+            pet::mime_of(&file),
+            pet::normalize_exp3_parameter_keys(&file, bytes),
+        ),
+        Err(_) => text_not_found(),
+    }
+}
+
+// ── dispatch ────────────────────────────────────────────────────
+
+pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]) -> Response {
+    if method == "GET" && rest == "host.html" {
+        return host_html(target);
+    }
+    if method == "GET" {
+        if let Some(asset) = rest.strip_prefix("engine/") {
+            return engine_asset(root, asset);
+        }
+        if let Some(hex) = rest.strip_prefix("fs/") {
+            return fs_asset(root, hex);
+        }
+    }
+
+    let route = rest.trim_end_matches('/');
+    match (method, route) {
+        ("GET", "status") => status(root),
+        ("GET", "config") => config_get(root),
+        ("POST", "config") => config_post(root, body),
+        ("POST", "scan-folder") => scan_folder(body),
+
+        ("GET", "params") => params_get(root),
+        ("POST", "params") => params_post(root, body),
+        ("GET", "param-aliases") => aliases_get(root),
+        ("POST", "param-aliases") => aliases_post(root, body),
+        ("GET", "physics-outputs") => physics_outputs(root),
+
+        ("GET", "hotkeys") => hotkeys_get(root),
+        ("POST", "hotkeys") => hotkeys_post(root, body),
+        ("GET", "exp3") => exp3_get(root),
+        ("GET", "motions") => motions_get(root),
+        ("POST", "motions/create") => motion_create(root, body),
+        ("POST", "motions/write") => motion_write(root, body),
+        ("POST", "motions/delete") => motion_delete(root, body),
+        ("POST", "motions/rename") => motion_rename(root, body),
+        ("POST", "motions/idle") => motion_idle(root, body),
+        ("GET", "chains") => chains_get(root),
+        ("POST", "chains") => chains_post(root, body),
+
+        ("GET", "proactive") => proactive_get(root),
+        ("POST", "proactive") => proactive_post(root, body),
         ("GET", "voice") => {
             let state = load_state(root);
             Response::ok(json!({ "ok": true, "voice": state["voice"].clone() }))
         }
-        ("POST", "voice") => patch_section(root, "voice", body),
+        ("POST", "voice") => patch_state_section(root, "voice", body),
+        ("POST", "voice/service") => voice_service(root, body),
         ("GET", "persona") => {
             let state = load_state(root);
             Response::ok(json!({ "ok": true, "persona": state["persona"].clone() }))
         }
-        ("POST", "persona") => {
-            let patch = match body_json(body) {
-                Ok(value) => value,
-                Err(error) => return Response::error("400 Bad Request", error),
-            };
-            let Some(patch) = patch.as_object() else {
-                return Response::error("400 Bad Request", "body must be a JSON object");
-            };
-            let mut state = load_state(root);
-            let Some(persona) = state.get_mut("persona").and_then(Value::as_object_mut) else {
-                return Response::error("500 Internal Server Error", "pet state is corrupt");
-            };
-            merge_object(persona, patch);
-            if let Err(error) = save_state(root, &state) {
-                return Response::error("500 Internal Server Error", error);
-            }
-            Response::ok(json!({ "ok": true, "persona": state["persona"].clone() }))
-        }
-        ("GET", "personas") => {
-            let path = root.join("config").join("personas.json");
-            let presets = std::fs::read_to_string(path)
-                .ok()
-                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                .unwrap_or_else(|| json!({ "personas": [] }));
-            Response::ok(json!({ "ok": true, "store": presets }))
-        }
+        ("POST", "persona") => patch_state_section(root, "persona", body),
+        ("GET", "personas") => personas(root),
+
         _ => Response::error("404 Not Found", "unknown pet action"),
     }
 }
@@ -187,46 +1120,35 @@ mod tests {
     #[test]
     fn merges_config_proactive_voice_and_persona() {
         let root = temp_root("merge");
-        let (status, body) = (
-            dispatch(
-                &root,
-                "POST",
-                "config",
-                "",
-                br#"{"model":"a.model3.json","clickThrough":true,"winW":420}"#,
-            )
-            .status,
-            dispatch(
-                &root,
-                "POST",
-                "config",
-                "",
-                br#"{"model":"a.model3.json","clickThrough":true,"winW":420}"#,
-            )
-            .body,
+        let response = dispatch(
+            &root,
+            "POST",
+            "config",
+            "/api/pet/config",
+            br#"{"model":"a.model3.json","clickThrough":true,"winW":420}"#,
         );
-        assert_eq!(status, "200 OK");
-        assert!(body.contains("a.model3.json"), "{body}");
+        assert_eq!(response.status, "200 OK");
+        assert!(response.body.contains("a.model3.json"), "{}", response.body);
 
         dispatch(
             &root,
             "POST",
             "proactive",
-            "",
+            "/api/pet/proactive",
             br#"{"enabled":true,"intervalSec":60}"#,
         );
         dispatch(
             &root,
             "POST",
             "voice",
-            "",
+            "/api/pet/voice",
             br#"{"enabled":true,"voice":"zh-CN","asr":true}"#,
         );
         dispatch(
             &root,
             "POST",
             "persona",
-            "",
+            "/api/pet/persona",
             br#"{"activePetPersonaId":"pet-1"}"#,
         );
 
@@ -242,10 +1164,124 @@ mod tests {
     }
 
     #[test]
+    fn pet_state_writes_only_under_state_and_reads_legacy_read_only() {
+        let root = temp_root("r2-state");
+        let path = state_path(&root);
+        assert!(
+            path.ends_with(std::path::Path::new("state").join("pet").join("pet-state.json")),
+            "{}",
+            path.display()
+        );
+
+        // 旧 ModuleData 状态仍可读，但绝不能因此回写旧目录。
+        let legacy = legacy_state_path(&root);
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, r#"{"voice":{"enabled":true}}"#).unwrap();
+        let state = read_state(&root);
+        assert_eq!(state["voice"]["enabled"], true);
+        save_state(&root, &state).unwrap();
+        assert!(path.is_file(), "新状态必须落到 state/pet/");
+        assert_eq!(
+            std::fs::read_to_string(&legacy).unwrap(),
+            r#"{"voice":{"enabled":true}}"#,
+            "旧文件是只读迁移来源，不得被改写"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn rejects_non_object_payloads() {
         let root = temp_root("invalid");
-        let response = dispatch(&root, "POST", "config", "", b"[1,2]");
+        let response = dispatch(&root, "POST", "config", "/api/pet/config", b"[1,2]");
         assert_eq!(response.status, "400 Bad Request");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn resolves_a_model_directory_to_the_first_model3_json() {
+        let root = temp_root("folder");
+        let model_dir = root.join("Live2dbase").join("fox");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        let model_path = model_dir.join("fox.model3.json");
+        std::fs::write(
+            &model_path,
+            r#"{"Version":3,"FileReferences":{"Moc":"fox.moc3","Textures":[],"Motions":{}}}"#,
+        )
+        .unwrap();
+        let body = json!({ "model": model_dir.to_string_lossy() }).to_string();
+        let response = dispatch(&root, "POST", "config", "/api/pet/config", body.as_bytes());
+        assert_eq!(response.status, "200 OK");
+        let value: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(value["resolvedModel"], model_path.to_string_lossy().as_ref());
+        assert_eq!(
+            pet::load_config(&root).model,
+            model_path.to_string_lossy().as_ref()
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn host_html_rewrites_assets_and_injects_the_token_shim() {
+        let html = build_host_html("abc123");
+        assert!(html.contains("/api/pet/engine/live2d-engine.js?token=abc123"));
+        assert!(html.contains("window.__lunacPetApplyConfig"));
+        assert!(html.contains("window.chrome.webview"));
+        assert!(html.contains("token=abc123"));
+        assert!(!html.contains("https://lunac.pet/engine/"));
+    }
+
+    #[test]
+    fn engine_assets_reject_traversal() {
+        let root = temp_root("engine");
+        let response = dispatch(
+            &root,
+            "GET",
+            "engine/../secret.js",
+            "/api/pet/engine/../secret.js",
+            b"",
+        );
+        assert_eq!(response.status, "403 Forbidden");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn voice_service_route_answers_start_stop_and_status() {
+        let root = temp_root("voice-service");
+        // `status` never blocks and answers one stable shape.
+        let status = dispatch(
+            &root,
+            "POST",
+            "voice/service",
+            "/api/pet/voice/service",
+            br#"{"action":"status"}"#,
+        );
+        assert_eq!(status.status, "200 OK");
+        let value: Value = serde_json::from_str(&status.body).unwrap();
+        assert_eq!(value["ok"], true);
+        assert!(value["running"].is_boolean());
+        assert!(value["message"].is_string());
+
+        let stopped = dispatch(
+            &root,
+            "POST",
+            "voice/service",
+            "/api/pet/voice/service",
+            br#"{"action":"stop"}"#,
+        );
+        assert_eq!(stopped.status, "200 OK");
+        let value: Value = serde_json::from_str(&stopped.body).unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["running"], false);
+
+        // An unknown action degrades to `status`, never a 404.
+        let unknown = dispatch(
+            &root,
+            "POST",
+            "voice/service",
+            "/api/pet/voice/service",
+            br#"{"action":"whatever"}"#,
+        );
+        assert_eq!(unknown.status, "200 OK");
         let _ = std::fs::remove_dir_all(root);
     }
 }

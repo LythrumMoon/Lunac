@@ -539,6 +539,27 @@ function updatePetWindow(rawPatch?: unknown): boolean {
   return true;
 }
 
+/**
+ * B-PET-2: forwards a Pet Console action (`play-motion` / `play-chain`) to the
+ * live display window. A closed window simply returns `false` — the console
+ * still keeps its own progress state.
+ */
+function dispatchPetMessage(raw?: unknown): boolean {
+  if (!raw || typeof raw !== "object") {
+    return false;
+  }
+  const source = raw as Record<string, unknown>;
+  const type = typeof source.type === "string" ? source.type.trim() : "";
+  if (!type) {
+    return false;
+  }
+  const id = typeof source.id === "string" ? source.id : undefined;
+  if (!petController?.isOpen) {
+    return false;
+  }
+  return petController.dispatch({ type, id });
+}
+
 async function runSmoke(root: string): Promise<void> {
   // Never let the smoke run write into the developer workspace: the daemon
   // initializes settings / index / change-review roots on startup.
@@ -832,6 +853,9 @@ async function bootstrap(): Promise<void> {
   });
   ipcMain.handle("lunac:pet-update-config", (_event, patch?: unknown): boolean =>
     updatePetWindow(patch),
+  );
+  ipcMain.handle("lunac:pet-dispatch", (_event, message?: unknown): boolean =>
+    dispatchPetMessage(message),
   );
   ipcMain.handle("lunac:register-hotkey", (_event, combo: string): boolean => {
     const trimmed = String(combo || "").trim();

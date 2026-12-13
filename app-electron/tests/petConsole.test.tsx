@@ -4,95 +4,240 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { PET_CONSOLE_TABS, PetConsole } from "../src/renderer/windows/pet/PetConsole";
 
-afterEach(cleanup);
+// JSDOM has no layout engine; the Floating UI / matchMedia probes some shared
+// chrome components read must exist before the first render.
+if (!globalThis.matchMedia) {
+  Object.defineProperty(globalThis, "matchMedia", {
+    writable: true,
+    value: (query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      addListener: () => undefined,
+      removeListener: () => undefined,
+      dispatchEvent: () => false,
+    }),
+  });
+}
+
+afterEach(() => {
+  cleanup();
+  delete (window as unknown as { lunac?: unknown }).lunac;
+});
 
 describe("PetConsole", () => {
-  it("shows all six tabs and wires click-through / window behavior", () => {
-    const onConfig = vi.fn();
-    render(
-      <PetConsole
-        config={{ model: "a.model3.json", clickThrough: false, topmost: true, visible: true }}
-        onConfigChange={onConfig}
-      />,
-    );
-    expect(PET_CONSOLE_TABS).toHaveLength(6);
+  it("renders the six horizontal tabs and switches between them", () => {
+    render(<PetConsole />);
+    expect(PET_CONSOLE_TABS.map((tab) => tab.label)).toEqual([
+      "调试",
+      "热键",
+      "动作",
+      "主动",
+      "语音",
+      "人格",
+    ]);
     for (const tab of PET_CONSOLE_TABS) {
-      expect(screen.getByRole("button", { name: tab.label })).toBeTruthy();
+      expect(screen.getByRole("tab", { name: tab.label })).toBeTruthy();
     }
-    fireEvent.click(screen.getByLabelText("鼠标穿透"));
-    expect(onConfig).toHaveBeenCalledWith({ clickThrough: true });
-    fireEvent.click(screen.getByLabelText("窗口置顶"));
-    expect(onConfig).toHaveBeenCalledWith({ topmost: false });
-    fireEvent.click(screen.getByLabelText("显示桌宠"));
-    expect(onConfig).toHaveBeenCalledWith({ visible: false });
-
-    fireEvent.change(screen.getByLabelText("Live2D 模型"), {
-      target: { value: "b.model3.json" },
-    });
-    expect(onConfig).toHaveBeenCalledWith({ model: "b.model3.json" });
+    expect(screen.getByText(/参数（双击参数名恢复默认/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: "动作" }));
+    expect(screen.getByTestId("motion-progress-bar")).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: "人格" }));
+    expect(screen.getByLabelText("桌宠人格")).toBeTruthy();
+    expect(document.querySelector("select")).toBeNull();
   });
 
-  it("resumes startup hotkeys, runs motions and saves proactive settings", () => {
-    const onResume = vi.fn();
-    const onMotion = vi.fn();
+  it("keeps the fixed transform panel above every tab and never uses a native select", () => {
+    const { container } = render(
+      <PetConsole config={{ model: "a.model3.json", scale: 1.25 }} />,
+    );
+    expect(screen.getByLabelText("模型文件夹")).toBeTruthy();
+    expect(screen.getByText(/a\.model3\.json 缩放 1\.25 旋转 0°/)).toBeTruthy();
+    for (const label of ["缩放", "旋转", "水平偏移", "垂直偏移"]) {
+      expect(screen.getByLabelText(label)).toBeTruthy();
+      expect(screen.getByLabelText(`${label}数值`)).toBeTruthy();
+    }
+    fireEvent.click(screen.getByRole("tab", { name: "语音" }));
+    expect(container.querySelector("select")).toBeNull();
+    expect(container.querySelector("option")).toBeNull();
+  });
+
+  it("renders the top-right 置顶 / 最小化 / 关闭 window controls", () => {
+    const onTogglePin = vi.fn();
+    const onMinimize = vi.fn();
+    const onClose = vi.fn();
+    render(
+      <PetConsole pinned onTogglePin={onTogglePin} onMinimize={onMinimize} onClose={onClose} />,
+    );
+    const header = document.querySelector(".lunac-window-header");
+    expect(header?.getAttribute("data-pinned")).toBe("true");
+    fireEvent.click(screen.getByLabelText("置顶"));
+    fireEvent.click(screen.getByLabelText("最小化"));
+    fireEvent.click(screen.getByLabelText("关闭"));
+    expect(onTogglePin).toHaveBeenCalledTimes(1);
+    expect(onMinimize).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows motion + chain progress bars and plays a motion into them", () => {
+    const onRunMotion = vi.fn();
+    render(
+      <PetConsole
+        motions={[{ id: "m1", name: "挥手", duration: 2 }]}
+        chains={[{ id: "c1", name: "问候", steps: ["m1", "m2", "m1"] }]}
+        onRunMotion={onRunMotion}
+      />,
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "动作" }));
+    expect(screen.getByTestId("motion-progress-bar").textContent).toContain("当前无播放中动作");
+    expect(screen.getByTestId("chain-progress-bar").textContent).toContain("当前无播放中动作链");
+    expect(screen.getByTestId("chain-progress-bar").querySelector(".lunac-pet-progress__track"))
+      .toBeTruthy();
+
+    fireEvent.click(screen.getByLabelText("播放 挥手"));
+    expect(onRunMotion).toHaveBeenCalledWith("m1");
+    const bar = screen.getByTestId("motion-progress-bar");
+    expect(bar.getAttribute("data-playing")).toBe("true");
+    expect(bar.textContent).toContain("挥手");
+    expect(bar.querySelector(".lunac-pet-progress__fill")).toBeTruthy();
+    fireEvent.click(screen.getByLabelText("播放 挥手"));
+    expect(screen.getByTestId("motion-progress-bar").getAttribute("data-playing")).toBe("false");
+
+    fireEvent.click(screen.getByLabelText("播放 问候"));
+    expect(screen.getByTestId("chain-progress-bar").getAttribute("data-playing")).toBe("true");
+    expect(screen.getByTestId("chain-progress-bar").textContent).toContain("问候");
+  });
+
+  it("filters debug parameters and resets a parameter on double-click", () => {
+    const { container } = render(<PetConsole />);
+    expect(screen.getByText("ParamAngleX")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("筛选参数"), { target: { value: "mouth" } });
+    expect(screen.queryByText("ParamAngleX")).toBeNull();
+    expect(screen.getByText("ParamMouthOpenY")).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("ParamMouthOpenY值"), { target: { value: "0.8" } });
+    expect((screen.getByLabelText("ParamMouthOpenY值") as HTMLInputElement).value).toBe("0.80");
+    fireEvent.doubleClick(screen.getByText("ParamMouthOpenY"));
+    expect((screen.getByLabelText("ParamMouthOpenY值") as HTMLInputElement).value).toBe("0.00");
+
+    fireEvent.click(screen.getByLabelText("仅已修改"));
+    expect(container.querySelector("select")).toBeNull();
+  });
+
+  it("edits hotkey rows with a custom dropdown and records a key combo", () => {
+    const onHotkeysChange = vi.fn();
+    render(
+      <PetConsole
+        hotkeys={[{ id: "h1", label: "摸头", combo: "", action: "motion" }]}
+        onHotkeysChange={onHotkeysChange}
+      />,
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "热键" }));
+    expect(screen.getByText("未选用")).toBeTruthy();
+
+    const trigger = screen.getByLabelText("动作类型 摸头");
+    expect(trigger.tagName).toBe("BUTTON");
+    fireEvent.click(trigger);
+    expect(screen.getByRole("listbox")).toBeTruthy();
+    fireEvent.click(screen.getByRole("option", { name: "动作链" }));
+    expect(onHotkeysChange.mock.calls.at(-1)?.[0][0]).toMatchObject({ action: "chain" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+
+    const recorder = screen.getByLabelText("录制快捷键 摸头");
+    fireEvent.click(recorder);
+    fireEvent.keyDown(recorder, { key: "0", ctrlKey: true });
+    expect(onHotkeysChange.mock.calls.at(-1)?.[0][0]).toMatchObject({ combo: "Ctrl+0" });
+
+    fireEvent.click(screen.getByLabelText("删除热键"));
+    expect(onHotkeysChange.mock.calls.at(-1)?.[0]).toEqual([]);
+  });
+
+  it("dispatches live motion / chain playback and formats Super combos", () => {
+    const dispatchPetMessage = vi.fn().mockResolvedValue(true);
+    const onHotkeysChange = vi.fn();
+    (window as unknown as { lunac?: unknown }).lunac = { dispatchPetMessage };
+    render(
+      <PetConsole
+        motions={[{ id: "m1", name: "挥手", duration: 2 }]}
+        chains={[{ id: "c1", name: "问候", steps: ["m1"] }]}
+        hotkeys={[{ id: "h1", label: "摸头", combo: "", action: "motion" }]}
+        onHotkeysChange={onHotkeysChange}
+      />,
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "动作" }));
+    fireEvent.click(screen.getByLabelText("播放 挥手"));
+    expect(dispatchPetMessage).toHaveBeenCalledWith({ type: "play-motion", id: "m1" });
+    fireEvent.click(screen.getByLabelText("播放 问候"));
+    expect(dispatchPetMessage).toHaveBeenCalledWith({ type: "play-chain", id: "c1" });
+
+    fireEvent.click(screen.getByRole("tab", { name: "热键" }));
+    const recorder = screen.getByLabelText("录制快捷键 摸头");
+    fireEvent.click(recorder);
+    fireEvent.keyDown(recorder, { key: "0", metaKey: true });
+    expect(onHotkeysChange.mock.calls.at(-1)?.[0][0]).toMatchObject({ combo: "Super+0" });
+  });
+
+  it("opens the Live2D display window after the daemon resolves a model", async () => {
+    const postJson = vi.fn().mockResolvedValue({
+      ok: true,
+      resolvedModel: "D:/models/x/x.model3.json",
+      valid: true,
+    });
+    const openPetWindow = vi.fn().mockResolvedValue(true);
+    const updatePetWindow = vi.fn().mockResolvedValue(true);
+    (window as unknown as { lunac?: unknown }).lunac = { postJson, openPetWindow, updatePetWindow };
+    render(<PetConsole />);
+    fireEvent.change(screen.getByLabelText("模型文件夹"), { target: { value: "D:/models/x" } });
+    await vi.waitFor(() => {
+      expect(openPetWindow).toHaveBeenCalledTimes(1);
+    });
+    const sent = openPetWindow.mock.calls[0][0] as { model?: string };
+    expect(sent.model).toBe("D:/models/x/x.model3.json");
+    expect(updatePetWindow).toHaveBeenCalledTimes(1);
+  });
+
+  it("never opens the display window for an invalid model folder", async () => {
+    const postJson = vi.fn().mockResolvedValue({ ok: false, valid: false });
+    const openPetWindow = vi.fn().mockResolvedValue(true);
+    (window as unknown as { lunac?: unknown }).lunac = { postJson, openPetWindow };
+    render(<PetConsole />);
+    fireEvent.change(screen.getByLabelText("模型文件夹"), { target: { value: "D:/nope" } });
+    await vi.waitFor(() => {
+      expect(postJson).toHaveBeenCalledWith("/api/pet/config", { model: "D:/nope" });
+    });
+    expect(openPetWindow).not.toHaveBeenCalled();
+  });
+
+  it("toggles proactive / voice / persona settings", () => {
+    const onVoice = vi.fn();
+    const onPersona = vi.fn();
     const onProactive = vi.fn();
     render(
       <PetConsole
-        hotkeys={[{ id: "h1", label: "摸头", combo: "Ctrl+1" }]}
-        motions={[{ id: "m1", name: "挥手" }]}
-        onHotkeyResumeChange={onResume}
-        onRunMotion={onMotion}
+        personas={[{ id: "both1", name: "通用", scope: "both" }]}
+        activePetPersonaId=""
+        onVoiceChange={onVoice}
+        onPersonaChange={onPersona}
         onProactiveChange={onProactive}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "热键" }));
-    expect(screen.getByText("Ctrl+1")).toBeTruthy();
-    fireEvent.click(screen.getByLabelText("启动时恢复热键"));
-    expect(onResume).toHaveBeenCalledWith(false);
-
-    fireEvent.click(screen.getByRole("button", { name: "预设动作" }));
-    fireEvent.click(screen.getByRole("button", { name: "播放" }));
-    expect(onMotion).toHaveBeenCalledWith("m1");
-
-    fireEvent.click(screen.getByRole("button", { name: "主动反应" }));
-    fireEvent.click(screen.getByLabelText("启用主动反应"));
-    fireEvent.change(screen.getByLabelText("间隔（秒）"), { target: { value: "120" } });
-    fireEvent.click(screen.getByRole("button", { name: "保存主动反应" }));
-    expect(onProactive).toHaveBeenCalled();
-    expect(onProactive.mock.calls[0][0]).toMatchObject({ enabled: true, intervalSec: 120 });
-  });
-
-  it("saves voice/ASR and switches the pet persona", () => {
-    const onVoice = vi.fn();
-    const onPersona = vi.fn();
-    render(
-      <PetConsole
-        personas={[
-          { id: "pet1", name: "小月", scope: "pet" },
-          { id: "both1", name: "通用", scope: "both" },
-          { id: "ai1", name: "主 AI", scope: "ai" },
-        ]}
-        activePetPersonaId="pet1"
-        onVoiceChange={onVoice}
-        onPersonaChange={onPersona}
-      />,
+    fireEvent.click(screen.getByRole("tab", { name: "主动" }));
+    fireEvent.click(
+      screen.getByRole("switch", { name: "开启主动搭话（改完立刻生效，不用保存）" }),
     );
-    fireEvent.click(screen.getByRole("button", { name: "语音朗读" }));
-    fireEvent.click(screen.getByLabelText("启用语音朗读"));
-    fireEvent.change(screen.getByLabelText("语音"), { target: { value: "zh-CN-Xiaoxiao" } });
-    fireEvent.click(screen.getByLabelText("启用 ASR"));
-    fireEvent.click(screen.getByRole("button", { name: "保存语音设置" }));
-    expect(onVoice.mock.calls[0][0]).toMatchObject({
-      enabled: true,
-      voice: "zh-CN-Xiaoxiao",
-      asr: true,
-    });
+    expect(onProactive.mock.calls[0][0]).toMatchObject({ enabled: true });
 
-    fireEvent.click(screen.getByRole("button", { name: "桌宠人格" }));
-    const select = screen.getByLabelText("桌宠人格") as HTMLSelectElement;
-    expect(select.value).toBe("pet1");
-    expect(screen.queryByRole("option", { name: "主 AI" })).toBeNull();
-    fireEvent.change(select, { target: { value: "both1" } });
+    fireEvent.click(screen.getByRole("tab", { name: "语音" }));
+    fireEvent.click(screen.getByRole("switch", { name: "朗读回复" }));
+    fireEvent.change(screen.getByLabelText("语音语速"), { target: { value: "1.4" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存语音设置" }));
+    expect(onVoice.mock.calls[0][0]).toMatchObject({ enabled: true, rate: 1.4 });
+
+    fireEvent.click(screen.getByRole("tab", { name: "人格" }));
+    fireEvent.click(screen.getByLabelText("桌宠人格"));
+    fireEvent.click(screen.getByRole("option", { name: "通用" }));
     expect(onPersona).toHaveBeenCalledWith("both1");
   });
 });

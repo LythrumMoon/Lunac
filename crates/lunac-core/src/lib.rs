@@ -30,7 +30,9 @@ pub mod clipboard;
 pub mod clipboard_history;
 mod clipboard_payload;
 pub mod convert;
-mod crash;
+// R3（2026-12-09）：插件级崩溃溯源与分级日志。daemon 需要 `with_plugin_scope`
+// 包裹路由分发、`report_at` 记录 Electron 侧崩溃，因此对宿主公开。
+pub mod crash;
 mod cron;
 pub mod hotkey;
 mod image_pattern;
@@ -45,7 +47,15 @@ pub mod mind_graph;
 // Stage 5.1（CMD-095）：量化 int8 向量引擎 + 混合检索 RRF + 离线慢循环蒸馏。
 // 纯跨平台 Rust，零新增 crate；`pub` 便于宿主侧诊断 / 回填统计。
 pub mod mind_embed;
-mod log;
+// M4.1（2026-12-09）：可选外部向量后端（ONNX Runtime / llama.cpp）+ 内置 n-gram 组合器。
+pub mod embed_backends;
+// M4（2026-12-09）：本地语义检索与 `mind.db` 长期记忆向量化。
+// 索引落在 `<root>/cache/index/semantic-index.db`（可重建缓存），
+// 推理复用 `mind_embed`，AST 切片复用 M2 的 `lunac-indexer`。
+pub mod semantic_index;
+// R3（2026-12-09）：日志分级（logs/app/ 与 logs/plugins/<id>/）与线程局部
+// `PLUGIN_SCOPE` 的唯一实现；daemon 路由层直接使用。
+pub mod log;
 mod mcp_bridge;
 pub mod mcp_config;
 mod media_lib;
@@ -61,11 +71,12 @@ mod music_online;
 mod music_spotify;
 mod native_proxy;
 pub mod ocr;
-mod pet;
+pub mod pet;
 mod pet_asr;
-mod pet_voice;
+pub mod pet_voice;
 mod plan_archive;
-mod player;
+// 本地播放器（`music` 路由的 `play/pause/...` 直接复用同一套 rodio + 调音链）。
+pub mod player;
 // 安装目录布局（CMD-047A）：六个顶层桶的唯一真相源，其余模块一律从 `paths::*` 取路径。
 pub mod paths;
 // Strategy 1：安装器只排队，首次启动后由守护进程异步下载上游扩展。
@@ -85,7 +96,12 @@ pub mod resource_hub;
 // `<temp>/lunac-cu/<id>/` 下的 latest.json / latest.jpg，并**写** control.json 与
 // control_queue.jsonl。写那些文件的是 agent 进程，本模块不持有任何 CDP 连接。
 pub mod computer_use;
+// M5（2026-12-09）：细粒度权限策略引擎 + Windows Job Object 进程沙箱。
+// 全部判定在宿主 Rust 层硬执行，审计日志追加到 `<root>/logs/security-audit.jsonl`。
+pub mod policy;
 pub mod sandbox;
+// 独立于 `sandbox`（预览区）的 OS 级执行隔离：Job Object 内存 / 进程数 / 超时三闸。
+pub mod sandbox_win;
 mod security_ledger;
 // 会话轨迹导出（docs/todo.md §待办 3-28.12）：会话 → NDJSON 事件行（脱敏 + 截断）。
 pub mod session_export;
@@ -94,6 +110,8 @@ mod single_instance;
 pub mod skills_admin;
 // 技能安装前的安全闸（docs/todo.md §待办 3-28.9）：注入 / 凭据 / 危险命令的启发式扫描。
 mod skill_scan;
+// M3：父子 Subagent 异步编排与事件驱动唤醒（受控并发 / 深度 / 超时 / 级联强杀）。
+pub mod subagent;
 pub mod system_catalog;
 // 通用后台任务队列（docs/todo.md §待办 3-28.16 ①，2026-11-16）：重建 v1 丢失的
 // `task_queue.rs` —— worker 只读档单发 agent，契约与 core-agent 的 TaskEnqueue 一致。
@@ -101,6 +119,12 @@ mod task_queue;
 pub mod terminal;
 mod translate;
 pub mod tuning;
+// 全局 / 内部音频总开关（VB-Cable 虚拟声卡 + 系统回环 DSP 桥 + 驱动包下载器）：
+// 与 `tuning` 共用同一条 `ChainRuntime`，但采集源是系统输出而不是本地播放器。
+pub mod global_audio;
+// 独立麦克风链控制面（A2–A4）：音效板 / 声纹录入 / 变声配置 + 输入输出
+// 虚拟通道冲突检测。DSP 本体在 `tuning_engine::voice_dsp`。
+pub mod mic_pipeline;
 mod tuning_probe;
 pub mod usage;
 mod vscode_bridge;
@@ -5611,7 +5635,7 @@ static ROOT_INIT: Once = Once::new();
 
 fn ensure_data_root() {
     ROOT_INIT.call_once(|| {
-        let root = exe_dir().unwrap_or_else(|| PathBuf::from("."));
+        let root = host_root();
         // 旧布局 → 六桶布局：必须在任何模块读路径之前跑完（幂等 + 标记文件）。
         migration::migrate_once(&root);
         lunac_indexer::set_logger(|level, msg| {
@@ -5621,6 +5645,23 @@ fn ensure_data_root() {
         recency::init(root.clone());
         settings::init(root);
     });
+}
+
+/// 宿主数据根：`LUNAC_DATA_DIR` / `LUNAC_ROOT_DIR` 优先，否则 exe 所在目录。
+///
+/// 打包后进程在 `<root>\resources\`，**exe 目录并不等于安装根**：daemon 的
+/// `routes::data_root()`、`log::install_root()`、`crash::default_root()` 都是这个口径，
+/// 数据根相关的初始化必须跟它们一致，否则桥会去 `resources\config\ai.json` 找配置。
+pub(crate) fn host_root() -> PathBuf {
+    for key in ["LUNAC_DATA_DIR", "LUNAC_ROOT_DIR"] {
+        if let Ok(value) = std::env::var(key) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return PathBuf::from(value);
+            }
+        }
+    }
+    exe_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// 索引初始化只做一次：预热应用 / 文件索引。
