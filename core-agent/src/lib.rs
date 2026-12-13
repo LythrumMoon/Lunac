@@ -94,7 +94,7 @@ mod log;
 mod bash_safety;
 // S2 长任务托管的检查点（2026-10-22）：每回合落一份 history + 提问序号 + 任务级预算累计，
 // `--resume <session-id|latest>` 读回；默认不写（只有显式开关才落盘）。见 `checkpoint.rs`。
-mod checkpoint;
+pub mod checkpoint;
 mod journal;
 // CMD-085：能力路由（本地模型判定「纯对话 / 直接用工具 / 派子代理」）是负收益切片，
 // 已整体删除（文件 + `mod` + 接线 + 测试）。
@@ -209,6 +209,11 @@ pub mod provider_router;
 pub mod eval_harness;
 // CMD-087: extracted context compaction subsystem (types / constants / helpers / tests).
 mod compaction;
+// M8（2026-12-13）：Prompt Cache 前缀稳定工程 + 超大工具输出落盘。
+// 不可变前缀（system + 冻结工具 schema + 静态技能清单）与尾部动态提醒严格分离；
+// 每轮指纹跨轮对比，非预期漂移只告警不静默修；>16 KiB / >250 行输出写
+// `<root>/cache/tool-outputs/<session>/<tool_call>.log` 并回灌精简头尾摘要。
+pub mod prompt_layout;
 // M1（2026-12-08）：本地精确 Tokenizer（o200k_base / cl100k_base，OnceLock 惰性初始化）
 // 与在线校准器 / 预算探针。纯函数 + 纯内存，冷启动零开销。
 mod tokens;
@@ -10993,6 +10998,26 @@ fn run_one_tool(
             text = format!("{text}\n\n[PostToolUse hook]\n{note}");
         }
     }
+    // M8：>16 KiB 或 >250 行的工具结果落盘，只把「总行数/字节数 + 前 80 行 +
+    // 后 80 行 + 绝对路径指针」回灌给模型。落点在 `<root>/cache/tool-outputs/`，
+    // 绝不写进用户工作区 `.git`；读写失败保持原文，绝不弄空结果。
+    if !is_error {
+        let root = install_root_dir().unwrap_or_else(|| tctx.cwd.clone());
+        match prompt_layout::spill_tool_output(&root, session_id(), tool_use_id, &text) {
+            Ok(outcome) if outcome.spilled => {
+                if let Ok(mut tracker) = prompt_layout::global_tracker().lock() {
+                    tracker.record_spill(outcome.total_bytes, outcome.summary_bytes);
+                }
+                log::info(format!(
+                    "M8 tool output spilled: {name} {tool_use_id} lines={} bytes={} saved={}",
+                    outcome.total_lines, outcome.total_bytes, outcome.bytes_saved
+                ));
+                text = outcome.text;
+            }
+            Ok(_) => {}
+            Err(error) => log::warn(format!("M8 tool output spill failed: {error}")),
+        }
+    }
     (text, is_error)
 }
 
@@ -12383,6 +12408,20 @@ fn run_query(
                     question_seq
                 ));
             }
+            // M8：同一份不可变前缀（system + 冻结工具 schema + 静态技能清单）按确定性字节序
+            // 取 SHA-256，跨轮对比；非预期变化只记 `prefix_drift_detected` + WARN，绝不回写"修正"。
+            let skill_catalog: Vec<String> = skill_list.iter().map(|skill| skill.key.clone()).collect();
+            let m8_prefix = prompt_layout::ImmutablePrefix::new(system_prompt, tool_defs, &skill_catalog);
+            let drifted = prompt_layout::global_tracker()
+                .lock()
+                .map(|mut tracker| tracker.observe_turn(&m8_prefix))
+                .unwrap_or(false);
+            if drifted {
+                log::warn(format!(
+                    "WARN: prefix_drift 问#{}（M8 前缀指纹变化，Prompt Cache 可能整体失效）",
+                    question_seq
+                ));
+            }
         }
 
         // 兜底：本轮内被 400 判为上下文超限时，强制压缩后再试一次
@@ -13121,6 +13160,11 @@ fn run_query(
                     saw_message_stop = true;
                     // CMD-083：每个模型往返的用量样本进入 Harness 指标（只记账）。
                     harness.record_usage(cur_in, cur_read, cur_create, cur_out);
+                    // M8：同一份用量样本同时进入前缀稳定跟踪器，暴露
+                    // cache_read_tokens / cache_hit_ratio 等 trace 指标。
+                    if let Ok(mut tracker) = prompt_layout::global_tracker().lock() {
+                        tracker.record_usage(cur_in, cur_read, cur_create);
+                    }
                     // ── M1：上下文预算探针（2026-12-08）──────────────────────────
                     // Provider 实报总输入 = 直付 + 缓存读 + 缓存写。探针必须在
                     // `observe` **之前**构造，才能如实测量「学习前」的预测误差；

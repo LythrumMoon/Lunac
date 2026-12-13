@@ -520,6 +520,162 @@ pub fn session_json(root: &Path, id: &str) -> String {
     .unwrap_or_else(|_| "null".to_string())
 }
 
+// ── M8：对话侧双快照回滚 / 分叉 ───────────────────────────────────────
+//
+// 轮次口径与前端一致：`messages` 里每一条 `role == "user"` 算一轮。回滚到
+// turn N 时保留第 N 条 user 及其后面直到下一条 user 之前的全部 assistant /
+// 工具消息（也就是不截断该轮的答复），再丢弃更晚的轮次。
+
+/// 一份 chat 会话里的用户回合数。
+pub fn turn_count(session: &serde_json::Value) -> u64 {
+    session
+        .get("messages")
+        .and_then(|value| value.as_array())
+        .map(|messages| {
+            messages
+                .iter()
+                .filter(|message| {
+                    message.get("role").and_then(|value| value.as_str()) == Some("user")
+                })
+                .count() as u64
+        })
+        .unwrap_or(0)
+}
+
+/// 保留到第 `turn` 个用户回合为止需要保留的 `messages` 条数。
+fn messages_to_keep(session: &serde_json::Value, turn: u64) -> usize {
+    let Some(messages) = session.get("messages").and_then(|value| value.as_array()) else {
+        return 0;
+    };
+    let mut seen = 0u64;
+    for (index, message) in messages.iter().enumerate() {
+        if message.get("role").and_then(|value| value.as_str()) == Some("user") {
+            if seen == turn {
+                return index;
+            }
+            seen = seen.saturating_add(1);
+        }
+    }
+    messages.len()
+}
+
+/// 原地截断到第 `turn` 个用户回合；返回被移除的 message 条数。
+pub fn truncate_to_turn_in_place(session: &mut serde_json::Value, turn: u64) -> usize {
+    let keep = messages_to_keep(session, turn);
+    let mut removed = 0usize;
+    if let Some(messages) = session
+        .get_mut("messages")
+        .and_then(|value| value.as_array_mut())
+    {
+        removed = messages.len().saturating_sub(keep);
+        messages.truncate(keep);
+    }
+    if let Some(steps) = session.get_mut("steps").and_then(|value| value.as_array_mut()) {
+        steps.retain(|step| {
+            step.get("turn")
+                .and_then(|value| value.as_u64())
+                .map(|step_turn| step_turn <= turn)
+                .unwrap_or(true)
+        });
+    }
+    removed
+}
+
+/// 回滚预览：`(current_turns, target_turns, messages_removed)`。
+pub fn preview_turn_rewind(root: &Path, id: &str, turn: u64) -> Result<(u64, u64, usize), String> {
+    let raw = session_json(root, id);
+    if raw.trim() == "null" {
+        return Err(format!("会话 {id} 不存在"));
+    }
+    let session: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|error| format!("解析会话失败: {error}"))?;
+    let current_turns = turn_count(&session);
+    let current_messages = session
+        .get("messages")
+        .and_then(|value| value.as_array())
+        .map(Vec::len)
+        .unwrap_or(0);
+    let keep = messages_to_keep(&session, turn);
+    Ok((
+        current_turns,
+        turn.min(current_turns),
+        current_messages.saturating_sub(keep),
+    ))
+}
+
+/// 把已存会话回滚到第 `turn` 个用户回合（`chat_only` / `both` 的对话侧）。
+pub fn rewind_to_turn(root: &Path, id: &str, turn: u64) -> Result<usize, String> {
+    let mut removed = 0usize;
+    update(root, id, |session| {
+        removed = truncate_to_turn_in_place(session, turn);
+        if let Some(object) = session.as_object_mut() {
+            object.insert("updatedAt".to_string(), serde_json::json!(crate::cron::now_ms()));
+            object.insert("status".to_string(), serde_json::json!("completed"));
+        }
+    })?;
+    Ok(removed)
+}
+
+fn finish_fork(
+    mut session: serde_json::Value,
+    source_id: &str,
+    new_id: &str,
+    turn: u64,
+) -> serde_json::Value {
+    truncate_to_turn_in_place(&mut session, turn);
+    let now = crate::cron::now_ms();
+    if let Some(object) = session.as_object_mut() {
+        let title = object
+            .get("title")
+            .and_then(|value| value.as_str())
+            .unwrap_or("Forked session")
+            .to_string();
+        object.insert("id".to_string(), serde_json::json!(new_id));
+        object.insert(
+            "title".to_string(),
+            serde_json::json!(format!("{title} (fork @ turn {turn})")),
+        );
+        object.insert("createdAt".to_string(), serde_json::json!(now));
+        object.insert("updatedAt".to_string(), serde_json::json!(now));
+        object.insert("status".to_string(), serde_json::json!("completed"));
+        object.insert("forkedFrom".to_string(), serde_json::json!(source_id));
+        object.insert("forkTurn".to_string(), serde_json::json!(turn));
+    }
+    session
+}
+
+/// 从源会话当前状态克隆到第 `turn` 个用户回合。
+pub fn fork_to_turn(
+    root: &Path,
+    source_id: &str,
+    turn: u64,
+    new_id: &str,
+) -> Result<serde_json::Value, String> {
+    let raw = session_json(root, source_id);
+    if raw.trim() == "null" {
+        return Err(format!("会话 {source_id} 不存在"));
+    }
+    let session: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|error| format!("解析会话失败: {error}"))?;
+    let forked = finish_fork(session, source_id, new_id, turn);
+    upsert(root, &forked)?;
+    Ok(forked)
+}
+
+/// 从一份快照里的 chat payload 克隆到第 `turn` 个用户回合（`fork` 路由用）。
+pub fn fork_from_chat(
+    root: &Path,
+    source_id: &str,
+    chat: &serde_json::Value,
+    new_id: &str,
+    turn: u64,
+) -> Result<serde_json::Value, String> {
+    let forked = finish_fork(chat.clone(), source_id, new_id, turn);
+    upsert(root, &forked)?;
+    Ok(forked)
+}
+
+
 fn read_sessions(root: &Path) -> Vec<serde_json::Value> {
     let Ok(conn) = open(root) else {
         return Vec::new();

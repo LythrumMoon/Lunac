@@ -2,13 +2,14 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
 use super::{body_json, query_param, Response};
+use lunac_agent::checkpoint as agent_checkpoint;
 use lunac_core::{agent, chat_history, session_export, subagent};
 
 /// Longest title kept when the first user prompt becomes the session title.
@@ -344,6 +345,16 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
         }
         return Response::error("404 Not Found", "unknown agent action");
     }
+    // M8：`/api/agent/session/:id/rewind` / `fork`。必须放在槽位归一之前 ——
+    // `session` 不是槽位名，落到 normalize_slot 会变成 `main`。
+    if head == "session" {
+        let tail = rest
+            .strip_prefix("session")
+            .unwrap_or("")
+            .strip_prefix('/')
+            .unwrap_or("");
+        return session_dispatch(root, method, tail, target, body);
+    }
     if head == "history" || head == "search" {
         let tail = rest
             .strip_prefix(head)
@@ -534,6 +545,285 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
             Response::ok(json!({ "ok": true, "slot": slot, "events": events }))
         }
         _ => Response::error("404 Not Found", "unknown agent action"),
+    }
+}
+
+/// M8 双快照回滚 / 分叉路由。
+///
+///   · `POST /api/agent/session/:id/rewind`
+///       body `{ "turn": N, "mode": "chat_only" | "files_only" | "both",
+///               "dryRun": true|false }`
+///   · `POST /api/agent/session/:id/fork`
+///       body `{ "turn": N, "newSessionId": "optional-new-id" }`
+fn session_dispatch(
+    root: &Path,
+    method: &str,
+    tail: &str,
+    target: &str,
+    body: &[u8],
+) -> Response {
+    let mut parts = tail.split('/');
+    let Some(id) = parts.next().filter(|id| !id.trim().is_empty()) else {
+        return Response::error("400 Bad Request", "session id is required");
+    };
+    let action = parts.next().unwrap_or("");
+    match (method, action) {
+        ("POST", "rewind") => session_rewind(root, id, target, body),
+        ("POST", "fork") => session_fork(root, id, body),
+        _ => Response::error("404 Not Found", "unknown session action"),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RewindMode {
+    ChatOnly,
+    FilesOnly,
+    Both,
+}
+
+impl RewindMode {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "chat_only" | "chat-only" | "chat" => Some(Self::ChatOnly),
+            "files_only" | "files-only" | "files" => Some(Self::FilesOnly),
+            "both" | "" => Some(Self::Both),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ChatOnly => "chat_only",
+            Self::FilesOnly => "files_only",
+            Self::Both => "both",
+        }
+    }
+
+    fn includes_chat(self) -> bool {
+        matches!(self, Self::ChatOnly | Self::Both)
+    }
+
+    fn includes_files(self) -> bool {
+        matches!(self, Self::FilesOnly | Self::Both)
+    }
+}
+
+fn value_u64(value: &Value, keys: &[&str]) -> Option<u64> {
+    for key in keys {
+        if let Some(number) = value.get(*key).and_then(Value::as_u64) {
+            return Some(number);
+        }
+        if let Some(text) = value.get(*key).and_then(Value::as_str) {
+            if let Ok(number) = text.trim().parse::<u64>() {
+                return Some(number);
+            }
+        }
+    }
+    None
+}
+
+fn value_bool(value: &Value, keys: &[&str]) -> Option<bool> {
+    for key in keys {
+        if let Some(flag) = value.get(*key).and_then(Value::as_bool) {
+            return Some(flag);
+        }
+    }
+    None
+}
+
+fn parse_chat_session(root: &Path, id: &str) -> Option<Value> {
+    let raw = chat_history::session_json(root, id);
+    if raw.trim() == "null" {
+        return None;
+    }
+    serde_json::from_str(&raw).ok()
+}
+
+fn message_count(session: &Value) -> usize {
+    session
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0)
+}
+
+fn session_rewind(root: &Path, id: &str, target: &str, body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let turn = value_u64(&value, &["turn", "toTurn", "to_turn", "targetTurn"])
+        .or_else(|| query_param(target, "turn").and_then(|raw| raw.parse::<u64>().ok()));
+    let Some(turn) = turn else {
+        return Response::error("400 Bad Request", "turn is required");
+    };
+    let mode_raw = value
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("both");
+    let Some(mode) = RewindMode::parse(mode_raw) else {
+        return Response::error(
+            "400 Bad Request",
+            "mode must be chat_only, files_only or both",
+        );
+    };
+    let dry_run = value_bool(&value, &["dryRun", "dry_run", "dryrun"]).unwrap_or(false);
+    let snapshot = match agent_checkpoint::latest_turn_snapshot(root, id, turn) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return Response::error("404 Not Found", error),
+    };
+    let diffs = agent_checkpoint::preview_snapshot(&snapshot);
+    let changed_files = diffs.iter().filter(|diff| diff.changed).count();
+    let current = parse_chat_session(root, id);
+    let current_messages = current.as_ref().map(message_count).unwrap_or(0);
+    let target_messages = snapshot
+        .chat
+        .as_ref()
+        .map(message_count)
+        .unwrap_or(current_messages);
+    let messages_removed = current_messages.saturating_sub(target_messages);
+    let (current_turns, target_turns, _) =
+        chat_history::preview_turn_rewind(root, id, turn).unwrap_or((0, turn, messages_removed));
+
+    let preview = json!({
+        "turn": turn,
+        "mode": mode.as_str(),
+        "dryRun": dry_run,
+        "files": if mode.includes_files() { Value::Array(diffs.iter().map(|diff| json!({
+            "path": diff.path,
+            "changed": diff.changed,
+            "existedTarget": diff.existed_target,
+            "targetSha256": diff.target_sha256,
+            "currentSha256": diff.current_sha256,
+        })).collect()) } else { json!([]) },
+        "changedFiles": changed_files,
+        "chat": {
+            "currentTurns": current_turns,
+            "targetTurns": target_turns,
+            "currentMessages": current_messages,
+            "targetMessages": target_messages,
+            "messagesRemoved": messages_removed,
+        },
+        "checkpointFilesSaved": snapshot.files.len(),
+    });
+    if dry_run {
+        return Response::ok(preview);
+    }
+
+    // 安全纪律：回滚任何文件 / 对话之前，先把**当前状态**另存为 pre-rewind 快照。
+    let files: Vec<PathBuf> = snapshot
+        .files
+        .iter()
+        .map(|file| PathBuf::from(&file.path))
+        .collect();
+    let started = Instant::now();
+    let backup = match agent_checkpoint::save_pre_rewind_snapshot(
+        root,
+        id,
+        turn,
+        &files,
+        current.as_ref(),
+    ) {
+        Ok(path) => path,
+        Err(error) => return Response::error("500 Internal Server Error", error),
+    };
+
+    let mut files_restored = 0usize;
+    if mode.includes_files() {
+        match agent_checkpoint::restore_snapshot_files(root, &snapshot) {
+            Ok(count) => files_restored = count,
+            Err(error) => return Response::error("500 Internal Server Error", error),
+        }
+    }
+    if mode.includes_chat() {
+        if let Some(chat) = &snapshot.chat {
+            let mut restored = chat.clone();
+            if let Some(object) = restored.as_object_mut() {
+                object.insert("id".to_string(), json!(id));
+                object.insert("updatedAt".to_string(), json!(now_millis()));
+                object.insert("status".to_string(), json!("completed"));
+            }
+            if let Err(error) = chat_history::upsert(root, &restored) {
+                return Response::error("500 Internal Server Error", error);
+            }
+        } else if let Err(error) = chat_history::rewind_to_turn(root, id, turn) {
+            return Response::error("500 Internal Server Error", error);
+        }
+    }
+    let restore_ms = started.elapsed().as_millis() as u64;
+    record_m8_metric(root, "rewind_restore_ms", restore_ms, false);
+    record_m8_metric(root, "checkpoint_files_saved", snapshot.files.len() as u64, true);
+
+    Response::ok(json!({
+        "ok": true,
+        "turn": turn,
+        "mode": mode.as_str(),
+        "dryRun": false,
+        "filesRestored": files_restored,
+        "changedFiles": changed_files,
+        "preRewindBackup": backup.to_string_lossy(),
+        "rewind_restore_ms": restore_ms,
+        "preview": preview,
+    }))
+}
+
+fn session_fork(root: &Path, id: &str, body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let turn = value_u64(&value, &["turn", "fromTurn", "from_turn", "targetTurn"]);
+    let Some(turn) = turn else {
+        return Response::error("400 Bad Request", "turn is required");
+    };
+    let snapshot = match agent_checkpoint::latest_turn_snapshot(root, id, turn) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return Response::error("404 Not Found", error),
+    };
+    let requested = value
+        .get("newSessionId")
+        .or_else(|| value.get("new_session_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let new_id = requested
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{id}-fork-{}", now_millis()));
+    if new_id == id {
+        return Response::error("400 Bad Request", "fork session id must differ from source");
+    }
+    let forked = if let Some(chat) = &snapshot.chat {
+        match chat_history::fork_from_chat(root, id, chat, &new_id, turn) {
+            Ok(session) => session,
+            Err(error) => return Response::error("500 Internal Server Error", error),
+        }
+    } else {
+        match chat_history::fork_to_turn(root, id, turn, &new_id) {
+            Ok(session) => session,
+            Err(error) => return Response::error("500 Internal Server Error", error),
+        }
+    };
+    let snapshots_copied = agent_checkpoint::clone_snapshots_upto(root, id, &new_id, turn)
+        .unwrap_or(0);
+    Response::ok(json!({
+        "ok": true,
+        "sessionId": new_id,
+        "forkedFrom": id,
+        "turn": turn,
+        "turns": chat_history::turn_count(&forked),
+        "messageCount": message_count(&forked),
+        "checkpointFilesCopied": snapshots_copied,
+    }))
+}
+
+fn record_m8_metric(root: &Path, name: &str, value: u64, increment: bool) {
+    let db_path = root.join("state").join("chat.db");
+    if let Ok(journal) = turn_journal::Journal::open(&db_path) {
+        if increment {
+            let _ = journal.inc_metric(name, value);
+        } else {
+            let _ = journal.set_metric(name, value);
+        }
     }
 }
 
@@ -869,7 +1159,6 @@ pub fn history_search(root: &Path, target: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn temp_root(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1256,6 +1545,185 @@ mod tests {
                 .contains("max subagent recursion depth (1) reached"),
             "unexpected error: {}",
             value["error"]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn m8_gate_root(tag: &str) -> PathBuf {
+        let base = std::env::var("LUNAC_M8_GATE_ROOT")
+            .unwrap_or_else(|_| r"D:\Lunac-3\m8-gate".to_string());
+        let candidate = PathBuf::from(base).join(format!(
+            "daemon-m8-{}-{}-{tag}",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&candidate);
+        if std::fs::create_dir_all(&candidate).is_ok() {
+            return candidate;
+        }
+        let fallback = std::env::temp_dir().join(format!(
+            "lunac-daemon-m8-{}-{}-{tag}",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&fallback);
+        std::fs::create_dir_all(&fallback).expect("create fallback M8 gate root");
+        fallback
+    }
+
+    /// M8 gate experiment 3: three turns editing four files, dry-run preview,
+    /// rewind(mode=both) to turn 1 (byte-exact + pre-rewind backup + <300 ms),
+    /// then fork an independent session cloned from turn 1.
+    #[test]
+    fn dual_snapshot_rewind_and_fork_restore_files_and_chat() {
+        let root = m8_gate_root("rewind-fork");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let session_id = "m8-rewind-session";
+        let files: Vec<PathBuf> = (0..4)
+            .map(|index| workspace.join(format!("src-{index}.txt")))
+            .collect();
+        let mut expected_turn1: Vec<String> = Vec::new();
+        let now = now_millis();
+        let mut chat = json!({
+            "id": session_id,
+            "title": "M8 dual snapshot",
+            "createdAt": now,
+            "updatedAt": now,
+            "messages": [],
+        });
+
+        for turn in 1u64..=3 {
+            let contents: Vec<String> = (0..4)
+                .map(|index| format!("turn-{turn}-file-{index}\nsecond-line-{turn}\n"))
+                .collect();
+            for (file, content) in files.iter().zip(contents.iter()) {
+                std::fs::write(file, content).expect("write workspace file");
+            }
+            if turn == 1 {
+                expected_turn1 = contents;
+            }
+            if let Some(messages) = chat["messages"].as_array_mut() {
+                messages.push(json!({"role": "user", "content": format!("turn {turn}")}));
+                messages.push(json!({"role": "assistant", "content": format!("answer {turn}")}));
+            }
+            chat["updatedAt"] = json!(now_millis());
+            chat_history::upsert(&root, &chat).expect("seed chat session");
+            lunac_agent::checkpoint::record_turn_snapshot(
+                &root,
+                session_id,
+                turn,
+                &files,
+                Some(&chat),
+            )
+            .expect("record turn snapshot");
+        }
+
+        // dryRun preview: the file list and chat truncation are reported without touching disk.
+        let rest = format!("session/{session_id}/rewind");
+        let target = format!("/api/agent/{rest}");
+        let dry_body = json!({"turn": 1, "mode": "both", "dryRun": true}).to_string();
+        let dry = dispatch(&root, "POST", &rest, &target, dry_body.as_bytes());
+        assert_eq!(dry.status, "200 OK", "{}", dry.body);
+        let dry_value: Value = serde_json::from_str(&dry.body).expect("dry run JSON");
+        assert_eq!(dry_value["dryRun"], true);
+        assert_eq!(dry_value["changedFiles"], 4);
+        assert_eq!(dry_value["files"].as_array().unwrap().len(), 4);
+        assert!(dry_value["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|file| file["changed"] == true));
+        assert_eq!(dry_value["chat"]["currentTurns"], 3);
+        assert_eq!(dry_value["chat"]["targetTurns"], 1);
+        assert_eq!(dry_value["chat"]["messagesRemoved"], 4);
+        for (index, file) in files.iter().enumerate() {
+            assert_eq!(
+                std::fs::read_to_string(file).unwrap(),
+                format!("turn-3-file-{index}\nsecond-line-3\n"),
+                "dryRun must not mutate files"
+            );
+        }
+
+        // Real rewind: pre-rewind backup first, then byte-exact restore + chat truncation.
+        let body = json!({"turn": 1, "mode": "both"}).to_string();
+        let rewind = dispatch(&root, "POST", &rest, &target, body.as_bytes());
+        assert_eq!(rewind.status, "200 OK", "{}", rewind.body);
+        let rewind_value: Value = serde_json::from_str(&rewind.body).expect("rewind JSON");
+        assert_eq!(rewind_value["ok"], true);
+        assert_eq!(rewind_value["filesRestored"], 4);
+        let restore_ms = rewind_value["rewind_restore_ms"].as_u64().unwrap_or(u64::MAX);
+        assert!(restore_ms < 300, "rewind_restore_ms={restore_ms} must be < 300");
+        let backup = PathBuf::from(
+            rewind_value["preRewindBackup"]
+                .as_str()
+                .expect("preRewindBackup path"),
+        );
+        assert!(backup.exists(), "pre-rewind backup must exist: {}", backup.display());
+
+        for (index, file) in files.iter().enumerate() {
+            let restored = std::fs::read_to_string(file).unwrap();
+            assert_eq!(restored, expected_turn1[index], "file {index} byte-for-byte");
+            assert_eq!(
+                lunac_agent::checkpoint::file_sha256(file).as_deref(),
+                Some(lunac_agent::checkpoint::sha256_bytes(expected_turn1[index].as_bytes()).as_str()),
+                "file {index} SHA-256"
+            );
+        }
+
+        let restored_chat: Value = serde_json::from_str(&chat_history::session_json(&root, session_id))
+            .expect("restored chat");
+        assert_eq!(chat_history::turn_count(&restored_chat), 1);
+        assert_eq!(message_count(&restored_chat), 2);
+
+        let snapshots_dir =
+            lunac_agent::checkpoint::snapshot_session_dir(&root, session_id).join("snapshots");
+        let has_backup = std::fs::read_dir(&snapshots_dir)
+            .unwrap()
+            .flatten()
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("pre-rewind")
+            });
+        assert!(has_backup, "pre-rewind manifest must be persisted");
+
+        // Fork from turn 1: independent clone of chat + checkpoint state.
+        let rest = format!("session/{session_id}/fork");
+        let target = format!("/api/agent/{rest}");
+        let body = json!({"turn": 1}).to_string();
+        let fork = dispatch(&root, "POST", &rest, &target, body.as_bytes());
+        assert_eq!(fork.status, "200 OK", "{}", fork.body);
+        let fork_value: Value = serde_json::from_str(&fork.body).expect("fork JSON");
+        let fork_id = fork_value["sessionId"].as_str().expect("fork session id");
+        assert_ne!(fork_id, session_id, "fork must be a distinct session");
+        assert_eq!(fork_value["turns"], 1);
+        assert_eq!(fork_value["messageCount"], 2);
+        assert!(fork_value["checkpointFilesCopied"].as_u64().unwrap_or(0) >= 1);
+        let forked: Value = serde_json::from_str(&chat_history::session_json(&root, fork_id))
+            .expect("forked chat");
+        assert_eq!(forked["id"], fork_id);
+        assert_eq!(forked["forkedFrom"], session_id);
+        assert_eq!(forked["forkTurn"], 1);
+        assert_eq!(chat_history::turn_count(&forked), 1);
+        assert!(lunac_agent::checkpoint::latest_turn_snapshot(&root, fork_id, 1).is_ok());
+
+        // Mutating the fork must not touch the source session.
+        let mut fork_changed = forked.clone();
+        if let Some(messages) = fork_changed["messages"].as_array_mut() {
+            messages.push(json!({"role": "user", "content": "fork-only turn"}));
+        }
+        chat_history::upsert(&root, &fork_changed).expect("mutate fork");
+        let source_after: Value = serde_json::from_str(&chat_history::session_json(&root, session_id))
+            .expect("source after fork mutation");
+        assert_eq!(chat_history::turn_count(&source_after), 1);
+        assert_eq!(message_count(&source_after), 2);
+
+        println!(
+            "M8 rewind-gate: files={} restore_ms={restore_ms} fork={fork_id} snapshots_copied={}",
+            files.len(),
+            fork_value["checkpointFilesCopied"].as_u64().unwrap_or(0)
         );
         let _ = std::fs::remove_dir_all(&root);
     }
