@@ -1153,12 +1153,80 @@ const RETRY_MAX_MS: u64 = 12_000;
 //   ② 摘要：瘦身之后仍压不进预算，才花一次调用把还必须丢的整段压成 Brief。
 // 另对「上下文超限」这类 400 做一次强制压缩后重试，兜住估算误差。
 
+static RUNTIME_MAX_CONTEXT: AtomicU64 = AtomicU64::new(0);
+
+fn infer_agent_model_context_window(model: &str) -> u64 {
+    let m = model.trim().to_ascii_lowercase();
+    if m.contains("deepseek-v4") || m.contains("deepseek-4") {
+        return 1_000_000;
+    }
+    if m.contains("gemini-1.5")
+        || m.contains("gemini-2")
+        || m.contains("gemini-3")
+        || m.contains("gemini-4")
+    {
+        return 1_048_576;
+    }
+    if m.contains("gpt-4.1") {
+        return 1_047_576;
+    }
+    if m.contains("gpt-5") {
+        return 400_000;
+    }
+    if m.contains("kimi-k2") || m.contains("moonshot-v1-256k") {
+        return 256_000;
+    }
+    if m.contains("claude-") || m.contains("claude3") || m.contains("claude4") {
+        return 200_000;
+    }
+    DEFAULT_MAX_CONTEXT_TOKENS
+}
+
+/// 第 4 级自校正：从上游 400 超限报错中解析真实截断上限（例如 `maximum context length is 65536`）。
+#[allow(dead_code)]
+pub(crate) fn learn_context_limit_from_error(err: &str) -> Option<u64> {
+    let lower = err.to_ascii_lowercase();
+    if !lower.contains("context") && !lower.contains("token") {
+        return None;
+    }
+    for marker in [
+        "maximum context length is ",
+        "max context length is ",
+        "context length is ",
+        "limit is ",
+    ] {
+        if let Some(idx) = lower.find(marker) {
+            let rest = &lower[idx + marker.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u64>() {
+                if n >= MIN_CONTEXT_TOKENS {
+                    RUNTIME_MAX_CONTEXT.store(n, Ordering::Relaxed);
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn max_context_tokens() -> u64 {
-    std::env::var(MAX_CONTEXT_ENV)
+    let learned = RUNTIME_MAX_CONTEXT.load(Ordering::Relaxed);
+    if learned >= MIN_CONTEXT_TOKENS {
+        return learned;
+    }
+    if let Some(env_n) = std::env::var(MAX_CONTEXT_ENV)
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|n| *n >= MIN_CONTEXT_TOKENS)
-        .unwrap_or(DEFAULT_MAX_CONTEXT_TOKENS)
+    {
+        return env_n;
+    }
+    if let Ok(model) = std::env::var("LUNAC_AGENT_MODEL") {
+        if !model.trim().is_empty() {
+            return infer_agent_model_context_window(&model);
+        }
+    }
+    DEFAULT_MAX_CONTEXT_TOKENS
 }
 
 /// 单次提问的成本预算（token）。`0` = 关掉这道闸门（只留轮次兜底）。
@@ -4679,6 +4747,8 @@ fn emit_init(model: &str, tool_names: &[String], system_prompt: &str, ctx_block:
         // §待办 3-28.8 上下文水位条：把**同一份常。*发给界面 —。阈值只有一处定。
         // （`ELIDE_RATIO` / `DROP_RATIO`），前端不复制数字、也不自己估预算。
         "max_context_tokens": max_context_tokens(),
+        "context_window": max_context_tokens(),
+        "system_prompt_chars": system_prompt.chars().count(),
         "elide_ratio": ELIDE_RATIO,
         "summary_ratio": SUMMARY_RATIO,
         "drop_ratio": DROP_RATIO,

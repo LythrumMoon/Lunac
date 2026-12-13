@@ -43,6 +43,8 @@ pub struct AiModelProfile {
     pub model: String,
     pub thinking_effort: String,
     pub vision: bool,
+    /// 可选显式/探测到的模型上下文窗口上限（token）；`None` 时按模型规格表自动推断。
+    pub context_window: Option<u64>,
 }
 
 /// AI 配置（`<exe 根>/config/ai.json`，与 v1 `storage::AiConfig` 字段同名）。
@@ -110,6 +112,11 @@ fn parse_saved_models(value: &serde_json::Value) -> Vec<AiModelProfile> {
                 .get("vision")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
+            context_window: item
+                .get("contextWindow")
+                .or_else(|| item.get("context_window"))
+                .and_then(|v| v.as_u64())
+                .filter(|&n| n >= 4_096),
         };
         // 同 id 只保留第一条，避免界面按 id 激活时命中重复项。
         if models.iter().any(|m: &AiModelProfile| m.id == model.id) {
@@ -132,7 +139,54 @@ impl AiConfig {
             model: self.model.clone(),
             thinking_effort: self.thinking_effort.clone(),
             vision: false,
+            context_window: None,
         }
+    }
+
+    /// 离线内置模型上下文窗口规格表（第 3 级回退，覆盖主流模型家族）。
+    pub fn infer_model_context_window(model: &str) -> u64 {
+        let m = model.trim().to_ascii_lowercase();
+        if m.contains("deepseek-v4") || m.contains("deepseek-4") {
+            return 1_000_000;
+        }
+        if m.contains("gemini-1.5")
+            || m.contains("gemini-2")
+            || m.contains("gemini-3")
+            || m.contains("gemini-4")
+        {
+            return 1_048_576;
+        }
+        if m.contains("gpt-4.1") {
+            return 1_047_576;
+        }
+        if m.contains("gpt-5") {
+            return 400_000;
+        }
+        if m.contains("kimi-k2") || m.contains("moonshot-v1-256k") {
+            return 256_000;
+        }
+        if m.contains("claude-") || m.contains("claude3") || m.contains("claude4") {
+            return 200_000;
+        }
+        if m.contains("deepseek")
+            || m.contains("gpt-4o")
+            || m.contains("o3")
+            || m.contains("o4")
+            || m.contains("qwen")
+            || m.contains("glm-")
+        {
+            return 128_000;
+        }
+        128_000
+    }
+
+    /// 最终生效上下文窗口上限（Tier 1 显式/探测缓存 > Tier 3 内置规格表）。
+    pub fn effective_context_window(&self) -> u64 {
+        let active = self.active_model();
+        if let Some(explicit) = active.context_window.filter(|&n| n >= 4_096) {
+            return explicit;
+        }
+        Self::infer_model_context_window(&self.model)
     }
 
     /// 当前选中的模型（`activeModelId` 命中优先，否则第一条）。
@@ -1169,6 +1223,10 @@ fn base_spec(root: &Path) -> Result<LaunchSpec, String> {
     // 凭据 / 端点（v1 `configure_agent_env` 的三个必填项）。
     env.push(("LUNAC_AGENT_BASE_URL", config.endpoint()));
     env.push(("LUNAC_AGENT_TOKEN", config.key.clone()));
+    env.push((
+        "LUNAC_MAX_CONTEXT_TOKENS",
+        config.effective_context_window().to_string(),
+    ));
     // 思考开关（v1 `set_thinking_mode`）：core-agent **只认 `off`**，其余值都算开。
     // 保留给老 core-agent 的兼容变量；新 core-agent 优先读更细的力度档。
     env.push((

@@ -24,10 +24,17 @@ export function tokenUsageFromEvent(
   event: Record<string, unknown>,
   previous: TokenUsage = IDLE_TOKEN_USAGE,
 ): TokenUsage {
+  const advertisedLimit =
+    numberField(event, "max_context_tokens") ||
+    numberField(event, "context_window") ||
+    numberField(event, "contextWindow");
   const direct = usageRecord(event.usage) ?? usageRecord(event.usageDelta) ?? null;
   const nested = usageRecord(event.message)?.usage;
   const usage = direct ?? usageRecord(nested);
   if (!usage) {
+    if (advertisedLimit > 0 && advertisedLimit !== previous.limit) {
+      return { used: previous.used, limit: advertisedLimit };
+    }
     return previous;
   }
   const input =
@@ -37,8 +44,8 @@ export function tokenUsageFromEvent(
   const output = numberField(usage, "output_tokens");
   const total = numberField(usage, "total_tokens") || input + output;
   const limit =
-    numberField(event, "context_window") ||
-    numberField(event, "contextWindow") ||
+    advertisedLimit ||
+    numberField(usage, "max_context_tokens") ||
     numberField(usage, "context_window") ||
     numberField(usage, "contextWindow") ||
     previous.limit ||
