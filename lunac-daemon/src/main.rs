@@ -23,6 +23,16 @@ use std::time::Duration;
 use serde_json::json;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// Largest request body the daemon accepts.
+///
+/// `POST /api/chat/history` sends the WHOLE session (every turn with its
+/// answer, thinking text, tool cards and file changes), not one delta. A pasted
+/// screenshot alone can carry a 512 KiB preview, and `chat_history` keeps up to
+/// 200 messages per session, so 2 MiB rejected a long conversation outright —
+/// the daemon dropped the connection before the handler ran, the renderer only
+/// saw a failed fetch it used to swallow, and the answer never reached
+/// `chat.db`. 16 MiB covers the worst case a session can legally carry.
+pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const ACCEPT_POLL_MS: u64 = 25;
 const PARENT_POLL_MS: u64 = 500;
 
@@ -33,10 +43,90 @@ struct Args {
 }
 
 fn main() {
+    // R1（2026-12-09）：单文件多模式后端。
+    //
+    // `lunac-daemon.exe --agent <args…>` = 独立 `agent.exe <args…>`。
+    // 必须在 `bootstrap_elevated_args()` / 绑定 TCP / 打印 handshake **之前**分流：
+    // agent 模式不是 daemon，绝不监听端口、绝不输出 `{"port":…}`。
+    if let Some(code) = run_agent_mode() {
+        std::process::exit(code);
+    }
+    bootstrap_elevated_args();
     if let Err(err) = run() {
         eprintln!("lunac-daemon: {err}");
         std::process::exit(1);
     }
+}
+
+/// 首个参数是 `--agent` 或 `--mcp-server` 时进入 agent 侧形态，其余交给 daemon 本体。
+///
+/// 第二个入口 `--mcp-server`（R1 遗留缺口）：agent 用 `--mcp-server stdio:<本 exe>`
+/// 把**同一个二进制**当 stdio MCP 服务器拉起，桥工具（`Remember` / `MemorySearch` /
+/// `SessionSearch` / 用户自定义工具 / 记忆注入）全靠它。以前这里只认 `--agent`，
+/// 于是这一句落进 `parse_args` 的 `unknown argument` 分支直接退出，桥永远握手失败 ——
+/// 表现为「MCP 桥未接通」、长期记忆恒空。
+///
+/// 返回 `None` = 不是这两种模式（继续走 daemon）；返回 `Some(code)` = 该模式已结束，
+/// 由 `main` 立即 `std::process::exit(code)`。全程不碰 daemon 的任何初始化。
+fn run_agent_mode() -> Option<i32> {
+    let mut args = std::env::args().skip(1);
+    match agent_mode_of(args.next().as_deref()) {
+        AgentMode::Agent => Some(lunac_agent::run_cli_from(args)),
+        // `stdio:<exe>` 只是桥自己的标记，进程形态写死为「本 exe --mcp-server」，
+        // 这里连值一起吞掉，绝不让它进 `parse_args`。
+        AgentMode::McpServer => Some(lunac_core::lunac_mcp_serve()),
+        AgentMode::Daemon => None,
+    }
+}
+
+/// 首个参数决定进程形态（纯函数，单测不需要真的起 agent / 桥）。
+#[derive(Debug, PartialEq, Eq)]
+enum AgentMode {
+    Agent,
+    McpServer,
+    Daemon,
+}
+
+fn agent_mode_of(first: Option<&str>) -> AgentMode {
+    match first {
+        Some("--agent") => AgentMode::Agent,
+        Some("--mcp-server") => AgentMode::McpServer,
+        _ => AgentMode::Daemon,
+    }
+}
+
+/// Handle the arguments used when `auto_start` re-launches this process through
+/// UAC. This must run before `run()` (and before argument parsing), because the
+/// elevated child is not a daemon at all: it performs one `schtasks` action and
+/// exits with the result code.
+///
+/// `--lunac-app-exe="<root>\Lunac.exe"` carries the real application path across
+/// the UAC token boundary so the elevated child registers `Lunac.exe` instead of
+/// `lunac-daemon.exe`.
+fn bootstrap_elevated_args() {
+    let mut action: Option<String> = None;
+    for arg in std::env::args().skip(1) {
+        if let Some(value) = arg.strip_prefix(lunac_core::auto_start::APP_EXE_FLAG) {
+            let value = value.trim().trim_matches('"');
+            if !value.is_empty() {
+                std::env::set_var("LUNAC_APP_EXE", value);
+            }
+        } else if let Some(value) = arg.strip_prefix(lunac_core::auto_start::ELEVATED_FLAG) {
+            action = Some(value.to_string());
+        }
+    }
+    if let Some(action) = action {
+        std::process::exit(lunac_core::auto_start::handle_elevated(&action));
+    }
+}
+
+/// Paths that the pet window loads directly in an Electron `BrowserWindow`.
+/// Those requests cannot carry an `Authorization` header (script tags, dynamic
+/// `import()`, `<img>` textures), so they may authenticate with `?token=`.
+fn is_pet_asset_path(path: &str) -> bool {
+    path == "/api/pet/host.html"
+        || path.starts_with("/api/pet/engine/")
+        || path.starts_with("/api/pet/fs/")
 }
 
 fn run() -> Result<(), String> {
@@ -118,6 +208,11 @@ where
         if arg == "--help" || arg == "-h" {
             println!("lunac-daemon [--port <u16>] [--parent-pid <u32>]");
             std::process::exit(0);
+        }
+        // Consumed by `bootstrap_elevated_args`; ignore it if we are running as
+        // a real daemon so a combined invocation is not rejected as unknown.
+        if arg.starts_with(lunac_core::auto_start::APP_EXE_FLAG) {
+            continue;
         }
         if let Some(value) = arg.strip_prefix("--port=") {
             port = value
@@ -285,7 +380,7 @@ fn content_length(headers: &str) -> io::Result<usize> {
             .trim()
             .parse::<usize>()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid content-length"))?;
-        if length > 2 * 1024 * 1024 {
+        if length > MAX_BODY_BYTES {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "request body too large"));
         }
         return Ok(length);
@@ -293,19 +388,21 @@ fn content_length(headers: &str) -> io::Result<usize> {
     Ok(0)
 }
 
-fn http_response(status: &str, body: &str) -> String {
-    format!(
+fn http_response_bytes(status: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
+    let head = format!(
         "HTTP/1.1 {status}\r\n\
-         Content-Type: application/json\r\n\
+         Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Headers: Authorization, Content-Type\r\n\
          Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n\
          Connection: close\r\n\
-         \r\n\
-         {body}",
-        body.as_bytes().len()
-    )
+         \r\n",
+        body.len()
+    );
+    let mut out = head.into_bytes();
+    out.extend_from_slice(body);
+    out
 }
 
 fn cors_preflight_response() -> &'static str {
@@ -319,13 +416,34 @@ fn cors_preflight_response() -> &'static str {
      \r\n"
 }
 
+fn write_bytes_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) -> io::Result<()> {
+    stream.write_all(&http_response_bytes(status, content_type, body))
+}
+
 fn write_response(stream: &mut TcpStream, status: &str, body: &str) -> io::Result<()> {
-    stream.write_all(http_response(status, body).as_bytes())
+    write_bytes_response(stream, status, "application/json", body.as_bytes())
+}
+
+/// Restore blocking mode on an accepted socket.
+///
+/// The listener is non-blocking so the accept loop can notice shutdown, and on
+/// Windows an accepted socket inherits that flag. `set_read_timeout` is then a
+/// no-op (`SO_RCVTIMEO` only applies to blocking sockets), so every `read`
+/// returned `WouldBlock` immediately and each idle WebSocket connection pinned a
+/// whole core in a read/poll spin loop. Must run before any timeout is set.
+fn prepare_accepted_stream(stream: &TcpStream) -> io::Result<()> {
+    stream.set_nonblocking(false)
 }
 
 /// Handle one accepted TCP connection. Public so the EM-01/EM-02 tests can
 /// drive the real HTTP/WS paths without starting a detached process.
 pub fn handle_connection(mut stream: TcpStream, token: &str, root: &Path) -> io::Result<()> {
+    prepare_accepted_stream(&stream)?;
     let request = match read_request(&mut stream) {
         Ok(request) => request,
         Err(_) => {
@@ -344,7 +462,13 @@ pub fn handle_connection(mut stream: TcpStream, token: &str, root: &Path) -> io:
         return Ok(());
     }
 
-    if !auth::authorized_request(&request.headers, &request.target, token) {
+    // Static pet assets (host.html / engine JS / model textures) are loaded by
+    // the browser itself, which cannot attach `Authorization`; allow the
+    // daemon token through the query string for those GETs only.
+    let pet_asset_get = request.method == "GET" && is_pet_asset_path(&path);
+    let authorized = auth::authorized_request(&request.headers, &request.target, token)
+        || (pet_asset_get && auth::authorized_query(&request.target, token));
+    if !authorized {
         write_response(&mut stream, "401 Unauthorized", r#"{"error":"unauthorized"}"#)?;
         stream.shutdown(Shutdown::Both).ok();
         return Ok(());
@@ -399,7 +523,9 @@ pub fn handle_connection(mut stream: TcpStream, token: &str, root: &Path) -> io:
             stream.shutdown(Shutdown::Both).ok();
             return Ok(());
         }
-        return routes::agent::serve_ws(stream, slot, &request.headers, root);
+        return lunac_core::log::with_plugin_scope("ai", || {
+            routes::agent::serve_ws(stream, slot, &request.headers, root)
+        });
     }
 
     if let Some(id) = path.strip_prefix("/ws/terminal/") {
@@ -408,7 +534,9 @@ pub fn handle_connection(mut stream: TcpStream, token: &str, root: &Path) -> io:
             stream.shutdown(Shutdown::Both).ok();
             return Ok(());
         }
-        return routes::terminal::serve_ws(stream, id, &request.headers, root);
+        return lunac_core::log::with_plugin_scope("ai", || {
+            routes::terminal::serve_ws(stream, id, &request.headers, root)
+        });
     }
 
     if path == "/ws/market" {
@@ -417,12 +545,27 @@ pub fn handle_connection(mut stream: TcpStream, token: &str, root: &Path) -> io:
             stream.shutdown(Shutdown::Both).ok();
             return Ok(());
         }
-        return routes::market::serve_ws(stream, &request.headers);
+        return lunac_core::log::with_plugin_scope("market", || {
+            routes::market::serve_ws(stream, &request.headers)
+        });
     }
 
     if path.starts_with("/api/") {
         let response = routes::dispatch(root, &request.method, &request.target, &request.body);
-        write_response(&mut stream, response.status, &response.body)?;
+        match &response.binary {
+            Some(bytes) => write_bytes_response(
+                &mut stream,
+                response.status,
+                response.content_type,
+                bytes,
+            )?,
+            None => write_bytes_response(
+                &mut stream,
+                response.status,
+                response.content_type,
+                response.body.as_bytes(),
+            )?,
+        }
         stream.shutdown(Shutdown::Both).ok();
         return Ok(());
     }
@@ -465,6 +608,57 @@ mod tests {
         out
     }
 
+    /// Regression for the 30% CPU burn: an accepted socket must be blocking, or
+    /// `set_read_timeout` silently does nothing and every idle WebSocket spins.
+    #[test]
+    fn accepted_socket_is_blocking_so_read_timeout_applies() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+
+        let mut accepted = None;
+        while accepted.is_none() {
+            match listener.accept() {
+                Ok((stream, _)) => accepted = Some(stream),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => panic!("accept: {err}"),
+            }
+        }
+        let mut stream = accepted.expect("accepted");
+        prepare_accepted_stream(&stream).expect("prepare");
+        stream
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("read timeout");
+
+        // No bytes are sent, so a blocking socket with a 50 ms timeout must burn
+        // a full timeout per call. A non-blocking one returns instantly.
+        let start = std::time::Instant::now();
+        let mut spins = 0u32;
+        let mut head = [0u8; 2];
+        while start.elapsed() < Duration::from_millis(400) {
+            match stream.read_exact(&mut head) {
+                Ok(()) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    spins += 1;
+                }
+                Err(err) => panic!("read: {err}"),
+            }
+        }
+        drop(client);
+        assert!(
+            spins < 40,
+            "accepted socket still spins (no blocking read): {spins} timeouts in 400ms"
+        );
+    }
+
     #[test]
     fn health_requires_bearer_and_returns_idle() {
         let token = "test-token";
@@ -493,6 +687,42 @@ mod tests {
     }
 
     #[test]
+    fn pet_assets_accept_the_query_token() {
+        let token = "test-token";
+        let (port, handle) = spawn_once(token);
+        let response = raw_request(
+            port,
+            &format!(
+                "GET /api/pet/host.html?token={token} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        handle.join().expect("join");
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(
+            response.contains("Content-Type: text/html; charset=utf-8\r\n"),
+            "{response}"
+        );
+        assert!(response.contains("window.__lunacPetApplyConfig"), "{response}");
+    }
+
+    #[test]
+    fn query_token_is_still_rejected_for_other_routes() {
+        let token = "test-token";
+        let (port, handle) = spawn_once(token);
+        let response = raw_request(
+            port,
+            &format!(
+                "GET /api/pet/status?token={token} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        handle.join().expect("join");
+        assert!(
+            response.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+            "{response}"
+        );
+    }
+
+    #[test]
     fn unknown_route_is_404_after_auth() {
         let token = "test-token";
         let (port, handle) = spawn_once(token);
@@ -504,6 +734,30 @@ mod tests {
         );
         handle.join().expect("join");
         assert!(response.starts_with("HTTP/1.1 404 Not Found\r\n"), "{response}");
+    }
+
+    /// Regression: a multi-megabyte transcript POST used to be rejected before
+    /// the handler ran, so the answer never reached `chat.db` and every session
+    /// came back with its questions and no replies.
+    #[test]
+    fn large_history_body_is_accepted() {
+        let token = "test-token";
+        let body = format!(r#"{{"id":"s1","turns":[{{"answer":"{}"}}]}}"#, "x".repeat(3 * 1024 * 1024));
+        assert!(body.len() > 2 * 1024 * 1024, "body must exceed the old limit");
+        let (port, handle) = spawn_once(token);
+        let response = raw_request(
+            port,
+            &format!(
+                "POST /api/chat/history HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        handle.join().expect("join");
+        assert!(
+            !response.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "body was rejected: {}",
+            &response[..response.len().min(120)]
+        );
     }
 
     #[test]
@@ -540,6 +794,17 @@ mod tests {
         .expect("args");
         assert_eq!(b, Args { port: 9123, parent_pid: Some(4242) });
         assert!(parse_args_from(vec!["--wat".to_string()].into_iter()).is_err());
+    }
+
+    /// R1 之后 agent 与 daemon 共用一个 exe，宿主桥以 `--mcp-server` 拉起同一份二进制。
+    /// 这条分流一旦丢了，桥会落进 `parse_args` 的 unknown-argument 分支直接退出，
+    /// 表现就是「MCP 桥未接通」+ 长期记忆恒空（2026-12-12 实测回归）。
+    #[test]
+    fn first_arg_routes_to_mcp_server_mode() {
+        assert_eq!(agent_mode_of(Some("--mcp-server")), AgentMode::McpServer);
+        assert_eq!(agent_mode_of(Some("--agent")), AgentMode::Agent);
+        assert_eq!(agent_mode_of(Some("--port")), AgentMode::Daemon);
+        assert_eq!(agent_mode_of(None), AgentMode::Daemon);
     }
 
     #[test]
