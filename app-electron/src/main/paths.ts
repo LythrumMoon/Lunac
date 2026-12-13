@@ -10,33 +10,6 @@ export function isFile(candidate: string): boolean {
   }
 }
 
-/**
- * CMD-091: the packaged agent lives in `resources/agent.exe` next to the
- * daemon. A loose `<root>/agent.exe` is only a dev / legacy fallback.
- */
-export function agentCandidates(root: string, appPath: string, resourcesPath: string): string[] {
-  return [
-    path.join(resourcesPath, "agent.exe"),
-    path.join(root, "agent.exe"),
-    path.resolve(appPath, "../core-agent/target/release/agent.exe"),
-    path.resolve(appPath, "../core-agent/target/debug/agent.exe"),
-    path.join(root, "resources", "agent.exe"),
-  ];
-}
-
-export function resolveAgent(
-  root: string,
-  appPath: string,
-  resourcesPath: string,
-  configured = process.env.LUNAC_AGENT_EXE,
-): string {
-  if (configured) {
-    return configured;
-  }
-  const candidates = agentCandidates(root, appPath, resourcesPath);
-  return candidates.find(isFile) ?? candidates[0];
-}
-
 export function daemonCandidates(root: string, appPath: string, resourcesPath: string): string[] {
   return [
     path.join(root, "lunac-daemon.exe"),
@@ -75,6 +48,7 @@ export function daemonEnv(
   const extra = [
     path.dirname(executable),
     path.resolve(appPath, "../lunac-daemon/target/debug"),
+    path.resolve(appPath, "../../toolchains/mingw64/bin"),
     path.resolve(appPath, "../mingw64/bin"),
   ];
   const inherited = baseEnv[pathKey] ?? "";
@@ -85,14 +59,34 @@ export function daemonEnv(
   };
 }
 
-/** Top-level CMD-091 buckets that must exist before the daemon starts. */
+/** Top-level R2 buckets and their nested taxonomy before the daemon starts. */
 export const LAYOUT_DIRECTORIES = [
   "config",
+  path.join("config", "app"),
+  path.join("config", "ai"),
+  path.join("config", "music"),
+  path.join("config", "tuning"),
+  path.join("config", "pet"),
+  path.join("config", "plugins"),
   "state",
+  path.join("state", "memory"),
+  path.join("state", "checkpoints"),
   path.join("extensions", "local"),
   path.join("extensions", "market"),
+  path.join("extensions", "downloads"),
   "workspace",
+  path.join("workspace", "default"),
+  path.join("workspace", "change-review"),
+  path.join("workspace", "worktrees"),
   "cache",
+  path.join("cache", "index"),
+  path.join("cache", "media"),
+  path.join("cache", "tool-outputs"),
+  "logs",
+  path.join("logs", "app"),
+  path.join("logs", "plugins"),
+  path.join("logs", "crashes"),
+  path.join("data", "electron"),
 ] as const;
 
 export interface LayoutMigrationReport {
@@ -112,7 +106,7 @@ export function ensureDataLayout(root: string): LayoutMigrationReport {
     fs.mkdirSync(path.join(root, relative), { recursive: true });
   }
   const report: LayoutMigrationReport = { moved: [], skipped: [] };
-  for (const bucket of ["cache", "state"] as const) {
+  for (const bucket of ["cache", "state", "config", "extensions", "workspace", "logs"] as const) {
     migrateDirectory(
       root,
       path.join(root, "resources", bucket),
