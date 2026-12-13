@@ -482,6 +482,7 @@ button {
 }
 
 .lunac-session-rail__row {
+  position: relative;
   margin: 2px 4px;
   padding: 5px 4px 6px 7px;
   border-left: 2px solid transparent;
@@ -489,6 +490,8 @@ button {
   color: var(--lunac-text-dim);
   cursor: pointer;
   outline: none;
+  transition: background var(--lunac-motion-fast) var(--lunac-ease-out),
+    box-shadow var(--lunac-motion-fast) var(--lunac-ease-out);
 }
 
 .lunac-session-rail__row:hover {
@@ -503,6 +506,65 @@ button {
 .lunac-session-rail__row:focus-visible {
   outline: 1px solid rgba(var(--lunac-accent-rgb), 0.55);
   outline-offset: 1px;
+}
+
+/* Glowing border trace: it starts at top-center (50% 0%), travels symmetrically
+   down both sides, and the two halves meet at bottom-center (50% 100%) exactly
+   while the card below finishes expanding downward. */
+.lunac-session-rail__row::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1px;
+  background: conic-gradient(
+    from 180deg at 50% 50%,
+    transparent 0deg 150deg,
+    var(--lunac-accent) 180deg,
+    transparent 210deg 360deg
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 160ms var(--lunac-ease-out);
+}
+
+.lunac-session-rail__row:hover::after,
+.lunac-session-rail__row:focus-within::after {
+  opacity: 1;
+  animation: lunac-session-glow-trace 700ms var(--lunac-ease-out) forwards;
+}
+
+.lunac-session-rail__row:hover,
+.lunac-session-rail__row:focus-within {
+  box-shadow: 0 0 0 1px rgba(var(--lunac-accent-rgb), 0.22),
+    0 6px 16px -10px rgba(var(--lunac-accent-rgb), 0.45);
+}
+
+@keyframes lunac-session-glow-trace {
+  from {
+    background-position: 50% 0%;
+    filter: brightness(1.25);
+  }
+  to {
+    background-position: 50% 100%;
+    filter: brightness(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lunac-session-rail__row::after,
+  .lunac-session-rail__row:hover::after,
+  .lunac-session-rail__row:focus-within::after {
+    animation: none;
+  }
 }
 
 .lunac-session-rail__row-top {
@@ -555,24 +617,57 @@ button {
   flex: 1;
 }
 
-/* Second row: hidden until the row is hovered, focused or active. */
+/* Downward expansion: the 0fr -> 1fr grid track grows the card smoothly and
+   reveals the workspace folder, live progress and updated time on hover/focus. */
+.lunac-session-rail__reveal {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 180ms var(--lunac-ease-out),
+    opacity 140ms var(--lunac-ease-out);
+}
+
+.lunac-session-rail__row:hover .lunac-session-rail__reveal,
+.lunac-session-rail__row:focus-within .lunac-session-rail__reveal {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.lunac-session-rail__reveal-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+
 .lunac-session-rail__workspace {
   display: flex;
   align-items: center;
   gap: 4px;
   margin-top: 2px;
   color: var(--lunac-text-muted);
-  max-height: 0;
-  overflow: hidden;
-  opacity: 0;
-  transition: opacity 120ms ease, max-height 120ms ease;
 }
 
-.lunac-session-rail__row:hover .lunac-session-rail__workspace,
-.lunac-session-rail__row:focus-within .lunac-session-rail__workspace,
-.lunac-session-rail__row[data-active="true"] .lunac-session-rail__workspace {
-  max-height: 18px;
-  opacity: 1;
+.lunac-session-rail__progress {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 2px;
+  color: var(--lunac-text-muted);
+  font-size: 9.5px;
+  white-space: nowrap;
+}
+
+.lunac-session-rail__progress-activity {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--lunac-text-dim);
+  text-overflow: ellipsis;
+}
+
+.lunac-session-rail__updated {
+  flex: none;
+  color: var(--lunac-text-muted);
+  font-size: 9px;
 }
 
 .lunac-session-rail__workspace-name {
@@ -902,6 +997,39 @@ button {
   border-top: var(--lunac-border-width) solid var(--lunac-border);
 }
 
+/* Standard Markdown pipe table: scrolls sideways instead of squeezing columns
+   when a cell is long (paths, commands), which is what used to turn these
+   answers into unreadable walls. */
+.lunac-md__table-wrap {
+  margin: 10px 0;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.lunac-md__table {
+  border-collapse: collapse;
+  min-width: 100%;
+  font-size: 13px;
+}
+
+.lunac-md__table th,
+.lunac-md__table td {
+  padding: 6px 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  text-align: left;
+  vertical-align: top;
+}
+
+.lunac-md__table th {
+  background: rgba(42, 45, 49, 0.5);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.lunac-md__table tbody tr:nth-child(even) td {
+  background: rgba(42, 45, 49, 0.22);
+}
+
 .lunac-md__path {
   display: inline-flex;
   max-width: 300px;
@@ -1225,18 +1353,18 @@ button {
   flex: none;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  width: 42px;
+  height: 42px;
   border: var(--lunac-border-width) solid var(--lunac-border);
-  border-radius: 6px;
+  border-radius: 8px;
   background: var(--lunac-surface);
   overflow: visible;
 }
 
 .lunac-input-card__thumb img {
-  width: 100%;
-  height: 100%;
-  border-radius: 5px;
+  width: 42px;
+  height: 42px;
+  border-radius: 8px;
   object-fit: cover;
   display: block;
 }
@@ -3154,6 +3282,238 @@ button {
   font-size: 12px;
 }
 
+/* Text / source file tab (TextFilePreview): a slim header over the Monaco
+   host, so opening a file actually shows its body instead of its path. */
+.lunac-text-preview {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-text-preview__bar {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 10px;
+  min-height: 30px;
+  padding: 0 10px;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+}
+
+.lunac-text-preview__name {
+  max-width: 42%;
+  overflow: hidden;
+  color: var(--lunac-text);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-text-preview__size {
+  color: var(--lunac-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-text-preview__spacer {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.lunac-text-preview__button {
+  padding: 3px 8px;
+  border: var(--lunac-border-width) solid var(--lunac-divider);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.lunac-text-preview__button:hover:not(:disabled) {
+  border-color: rgba(var(--lunac-accent-rgb), 0.45);
+  color: var(--lunac-text);
+}
+
+.lunac-text-preview__button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.lunac-text-preview__body {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.lunac-text-preview__body > .lunac-monaco-file {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.lunac-text-preview__notice {
+  padding: 14px;
+  color: var(--lunac-text-dim);
+  font-size: 12px;
+}
+
+/* Native image viewer (ImagePreview): dark header + scrollable checkerboard
+   canvas so transparent PNGs and SVGs read correctly against the theme. */
+.lunac-image-preview {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-image-preview__bar {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 10px;
+  min-height: 30px;
+  padding: 0 10px;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+}
+
+.lunac-image-preview__name {
+  max-width: 42%;
+  overflow: hidden;
+  color: var(--lunac-text);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-image-preview__size {
+  color: var(--lunac-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-image-preview__spacer {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.lunac-image-preview__zoom {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.lunac-image-preview__zoom-value {
+  min-width: 44px;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.lunac-image-preview__button {
+  padding: 3px 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  line-height: 1.35;
+  cursor: pointer;
+  transition: background-color var(--lunac-motion-fast) var(--lunac-ease-out),
+    border-color var(--lunac-motion-fast) var(--lunac-ease-out),
+    color var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-image-preview__button:hover:not(:disabled) {
+  border-color: rgba(var(--lunac-accent-rgb), 0.45);
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+}
+
+.lunac-image-preview__button[data-active="true"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.5);
+  background: rgba(var(--lunac-accent-rgb), 0.16);
+  color: var(--lunac-text);
+}
+
+.lunac-image-preview__button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.lunac-image-preview__reveal {
+  flex: 0 0 auto;
+}
+
+.lunac-image-preview__canvas {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+  padding: 16px;
+  overflow: auto;
+  background-color: var(--lunac-surface);
+  background-image: linear-gradient(
+      45deg,
+      rgba(var(--lunac-accent-rgb), 0.05) 25%,
+      transparent 25%,
+      transparent 75%,
+      rgba(var(--lunac-accent-rgb), 0.05) 75%
+    ),
+    linear-gradient(
+      45deg,
+      rgba(var(--lunac-accent-rgb), 0.05) 25%,
+      transparent 25%,
+      transparent 75%,
+      rgba(var(--lunac-accent-rgb), 0.05) 75%
+    );
+  background-position: 0 0, 8px 8px;
+  background-size: 16px 16px;
+}
+
+.lunac-image-preview__image {
+  flex: 0 0 auto;
+  max-width: none;
+  max-height: none;
+  object-fit: contain;
+  image-rendering: auto;
+  border-radius: 2px;
+  box-shadow: 0 2px 14px -8px rgba(0, 0, 0, 0.8);
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.lunac-image-preview__state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  color: var(--lunac-text-muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+.lunac-image-preview__state--error {
+  color: var(--lunac-danger);
+}
+
+.lunac-image-preview__state-path {
+  max-width: 420px;
+  overflow-wrap: anywhere;
+  color: var(--lunac-text-muted);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 11px;
+}
+
 /* Browser-style file tabs: rounded top corners, active tab merges into the
    editor below, one hairline between neighbours. */
 .lunac-preview-tabs {
@@ -3326,9 +3686,9 @@ button {
 .lunac-workspace-tree__file {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   width: 100%;
-  min-height: 28px;
+  min-height: 30px;
   min-width: 0;
   padding: 4px 8px;
   border: 0;
@@ -3336,7 +3696,7 @@ button {
   background: transparent;
   color: var(--lunac-text-dim);
   font-family: inherit;
-  font-size: 12px;
+  font-size: 13.5px;
   text-align: left;
   cursor: pointer;
   transition: background-color 120ms ease, color 120ms ease;
@@ -3471,6 +3831,29 @@ button {
   flex: none;
   color: var(--lunac-text-muted);
   font-size: 9px;
+}
+
+/* `会话` rows use the diff convention: `+additions` green, `-deletions` red. */
+.lunac-workspace-tree__diff {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.lunac-workspace-tree__diff-add {
+  flex: none;
+  color: #73c991;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-workspace-tree__diff-del {
+  flex: none;
+  color: #e06c75;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 
 /* ------------------------------------------------------------------ */
@@ -3940,6 +4323,18 @@ button {
 .lunac-terminal .xterm-screen {
   width: 100%;
   height: 100%;
+}
+
+/* Bug 8: daemon 降级成管道模式时如实标注，绝不让它看起来像真伪终端。 */
+.lunac-terminal__mode {
+  margin: 4px 0 0;
+  padding: 3px 8px;
+  border-radius: 4px;
+  background: #3a2a00;
+  color: #ffe08a;
+  font-family: "Microsoft YaHei UI", Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 /* ------------------------------------------------------------------ */
@@ -5831,9 +6226,14 @@ button {
 }
 
 .lunac-convert__message {
-  padding: 0 12px 10px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  padding: 0;
   color: var(--lunac-text-muted);
   font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .lunac-memo__editor {
@@ -6406,6 +6806,25 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   border-top: 1px solid rgba(255, 255, 255, 0.10);
   border-radius: 0;
   background: transparent;
+}
+
+/* Transparent launcher window: `backdrop-filter` has no opaque backdrop to
+   sample there, so a frosted layer whose own background the parity overrides
+   above turned transparent composites as a see-through hole -- the desktop
+   showed through the search bar and the whole result list. Nothing is left to
+   frost, so drop the blur and paint both surfaces with the panel colour. */
+.lunac-launcher__searchbar,
+.lunac-launcher__results,
+.lunac-launcher__empty {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: #1b1b1e;
+}
+
+.lunac-paste-drawer,
+.lunac-paste-drawer--left {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
 
 .lunac-launcher__settings-view {
@@ -8167,8 +8586,11 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   align-items: center;
   gap: 8px;
   padding: 6px 12px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.025);
+  border-top: 1px solid rgba(255, 255, 255, 0.14);
+  /* Opaque surface: the strip hugs the launcher's window edge, so the old
+     2.5% white wash let the desktop show through and the text floated. */
+  background: #24262b;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
   color: var(--lunac-text-muted);
   font-size: 11.5px;
 }
@@ -8191,9 +8613,9 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   flex: none;
   height: 22px;
   padding: 0 8px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.18);
   border-radius: 6px;
-  background: transparent;
+  background: rgba(255, 255, 255, 0.07);
   color: var(--lunac-text-muted);
   font-size: 10.5px;
   cursor: pointer;
@@ -9338,6 +9760,93 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   font-size: 11.5px;
 }
 
+/* Custom button + popover dropdown (no native <select> anywhere in the panes). */
+.lunac-dropdown {
+  position: relative;
+  display: inline-flex;
+  min-width: 0;
+}
+
+.lunac-dropdown__trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 120px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.lunac-dropdown__trigger:hover,
+.lunac-dropdown__trigger[aria-expanded="true"] {
+  border-color: var(--lunac-accent);
+  background: var(--lunac-surface-hover);
+}
+
+.lunac-dropdown__trigger > span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-dropdown__menu {
+  position: absolute;
+  z-index: 40;
+  top: calc(100% + 4px);
+  left: 0;
+  min-width: 100%;
+  max-height: 240px;
+  margin: 0;
+  padding: 4px;
+  overflow-y: auto;
+  border: 1px solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface-raised);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.38);
+  list-style: none;
+}
+
+.lunac-dropdown__option {
+  padding: 6px 9px;
+  border-radius: var(--lunac-radius-sm);
+  color: var(--lunac-text-muted);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.lunac-dropdown__option:hover,
+.lunac-dropdown__option:focus-visible {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+  outline: none;
+}
+
+.lunac-dropdown__option[data-active="true"] {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-accent);
+}
+
+/* Non-<label> container for a captioned control inside the persona dialog. */
+.lunac-settings-field {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+}
+
 .lunac-settings-note {
   margin: 12px 0 0;
   color: var(--lunac-text-muted);
@@ -10282,11 +10791,12 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   color: var(--lunac-danger);
 }
 
-/* Conversation attachments: a wrap strip ABOVE the user question bubble. */
+/* Conversation attachments: a wrap strip ABOVE the user question bubble.
+   Every item is a compact 42px footprint: image thumbnails and file bubbles. */
 .lunac-turn__attachments {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
   margin: 0 0 8px 15%;
 }
 
@@ -10296,13 +10806,13 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 4px;
+  gap: 2px;
   box-sizing: border-box;
-  width: 76px;
-  height: 76px;
-  padding: 4px;
+  width: 42px;
+  height: 42px;
+  padding: 2px;
   border: var(--lunac-border-width) solid var(--lunac-border);
-  border-radius: var(--lunac-radius);
+  border-radius: 8px;
   background: var(--lunac-surface-raised);
   color: var(--lunac-text-muted);
   font: inherit;
@@ -10317,9 +10827,9 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
 
 .lunac-turn__att-thumb img {
   display: block;
-  width: 100%;
-  height: 100%;
-  border-radius: calc(var(--lunac-radius) - 1px);
+  width: 42px;
+  height: 42px;
+  border-radius: 8px;
   object-fit: cover;
 }
 
@@ -10339,7 +10849,7 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   display: flex;
   align-items: center;
   justify-content: center;
-  height: 28px;
+  height: 20px;
   color: var(--lunac-accent);
 }
 
@@ -10348,8 +10858,8 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   max-width: 100%;
   overflow: hidden;
   color: var(--lunac-text-muted);
-  font-size: 10.5px;
-  line-height: 1.25;
+  font-size: 8.5px;
+  line-height: 1.1;
   text-align: center;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -10527,6 +11037,51 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   font-weight: 400;
 }
 
+/* The session rail spells the same chrome with its own prefix: one transparent,
+   theme-matched header row per group, no box, no fill. */
+.lunac-session-rail__group-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 6px;
+  background: transparent;
+  border: 0;
+  color: var(--lunac-text-muted);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-session-rail__group-head:hover {
+  color: var(--lunac-text-dim);
+}
+
+.lunac-session-rail__group-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-session-rail__group-count {
+  margin-left: auto;
+  color: var(--lunac-text-muted);
+  font-weight: 400;
+}
+
+.lunac-session-rail__chevron {
+  flex: none;
+  transition: transform 120ms var(--lunac-ease-out);
+}
+
+.lunac-session-rail__group-head[aria-expanded="false"] .lunac-session-rail__chevron {
+  transform: rotate(-90deg);
+}
+
 /* Diff body: the hunk overview strip sits on the right edge of the stream. */
 .lunac-diff-view__body {
   position: relative;
@@ -10582,5 +11137,83 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
 }
 
 .lunac-diff-view__hunk--reject {
+  color: var(--lunac-danger);
+}
+
+/* 删除会话确认弹层：居中遮罩 + v2/v3 同等规格的卡片，只用 --lunac-* 变量。 */
+.lunac-session-rail__confirm {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.lunac-session-rail__confirm-scrim {
+  position: absolute;
+  inset: 0;
+  background: var(--lunac-scrim);
+}
+
+.lunac-session-rail__confirm-card {
+  position: relative;
+  z-index: 1;
+  width: min(380px, calc(100vw - 48px));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 18px 18px 14px;
+  border: var(--lunac-border-width) solid rgba(255, 255, 255, 0.16);
+  border-radius: 12px;
+  background: var(--lunac-surface-raised);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
+}
+
+.lunac-session-rail__confirm-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--lunac-text);
+}
+
+.lunac-session-rail__confirm-body {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--lunac-text-dim);
+  overflow-wrap: anywhere;
+}
+
+.lunac-session-rail__confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.lunac-session-rail__confirm-button {
+  height: 28px;
+  padding: 0 12px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.lunac-session-rail__confirm-button:hover {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
+.lunac-session-rail__confirm-button[data-variant="danger"] {
+  border-color: rgba(224, 108, 108, 0.5);
+  color: var(--lunac-danger);
+}
+
+.lunac-session-rail__confirm-button[data-variant="danger"]:hover {
+  background: rgba(224, 108, 108, 0.14);
   color: var(--lunac-danger);
 }
