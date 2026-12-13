@@ -453,10 +453,27 @@ pub fn write_blocked(ctx: &Ctx, what: &str) -> Option<String> {
 
 // ── 工具定义（Anthropic Messages API 的 tools schema）─────────────
 
+/// M2 代码符号工具的总开关（`LUNAC_CODE_SYMBOLS`，默认 **on**）。
+///
+/// `off` / `0` / `false` / `no` 时 **不注册** `CodeOutline` / `FindSymbol` /
+/// `ReadSymbol` 三件工具，便于在同一份二进制上跑干净的 A/B 实验。
+/// 其余值（含未设置、空串、拼写错误）一律按 on 处理 —— 与 `ToolProfile` 的
+/// fail-open 约定一致：配置写错不应该悄悄把能力藏起来。
+pub fn code_symbols_on() -> bool {
+    code_symbols_flag(std::env::var("LUNAC_CODE_SYMBOLS").ok().as_deref())
+}
+
+fn code_symbols_flag(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("off") | Some("0") | Some("false") | Some("no")
+    )
+}
+
 /// 内置工具的 schema 表；`disallowed`（来自 `--disallowedTools`）里的
 /// 名字不进入请求体 —— 数组更短，也少一轮缓存失效。
 pub fn defs(disallowed: &[String]) -> Vec<Value> {
-    let all = vec![
+    let mut all = vec![
         json!({
             "name": "Read",
             "description": "Read a UTF-8 text file from the local filesystem. Returns the \
@@ -1590,6 +1607,56 @@ pub fn defs(disallowed: &[String]) -> Vec<Value> {
         }),
     ];
 
+    // M2（2026-12-08）：代码符号三件套。默认注册；`LUNAC_CODE_SYMBOLS=off` 时整组
+    // 不进入 schema ⇒ 模型看不到、也不会调用，A/B 对照是真正的「关掉」。
+    // 三件都是**只读本地文件**（与 `Read` 同级），不走 MCP 桥、不弹审批卡。
+    if code_symbols_on() {
+        all.push(json!({
+            "name": "CodeOutline",
+            "description": "List a source file's structure: functions, methods, structs, classes, \
+                traits, interfaces, impls, enums, consts and type aliases, each with a 1-based \
+                line range and a one-line signature. Use this instead of reading a large file \
+                end-to-end. Supports Rust, TypeScript/TSX, JavaScript, Python, Go, and C/C headers.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Source file path (absolute or workspace-relative)" }
+                },
+                "required": ["path"]
+            }
+        }));
+        all.push(json!({
+            "name": "FindSymbol",
+            "description": "Find where a symbol is defined across the workspace (or a given scope). \
+                Results are ranked: exact name match, then prefix, then substring (case-insensitive). \
+                Use it to locate a function/struct/class/interface before reading or editing.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Symbol name (or Parent::name)" },
+                    "scope": { "type": "string", "description": "Optional directory or file to search in (default: the workspace root)" },
+                    "limit": { "type": "integer", "description": "Max results, 1-500 (default 25)" }
+                },
+                "required": ["query"]
+            }
+        }));
+        all.push(json!({
+            "name": "ReadSymbol",
+            "description": "Return the exact AST-bounded source of one symbol (function, method, \
+                struct, class, trait, interface, impl, enum, const or type) with 1-based line \
+                numbers. This reads only that declaration instead of the whole large file. Use \
+                CodeOutline first when you do not know the exact symbol name.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Source file path (absolute or workspace-relative)" },
+                    "symbol": { "type": "string", "description": "Symbol name (exact, case-insensitive, or Parent::name)" }
+                },
+                "required": ["path", "symbol"]
+            }
+        }));
+    }
+
     all.into_iter()
         .filter(|d| {
             let name = d.get("name").and_then(Value::as_str).unwrap_or("");
@@ -2326,6 +2393,12 @@ pub fn parallel_safe(name: &str) -> bool {
         // 收进白名单。`SendMessage` **刻意不收** —— 它会改共享的收件箱（有副作用），
         // 与白名单「只收纯读工具」的口径不符。
         | "ListPeers"
+        // M2 代码符号三件套（2026-12-08）：只读本地源文件 / 只查进程内索引缓存，
+        // 不写盘、不发请求 ⇒ 与 `Read` / `Grep` 同级，收进并行白名单。
+        // 三者共享的索引缓存在锁内只做内存读写，并发调用不会互相阻塞磁盘 IO。
+        | "CodeOutline"
+        | "FindSymbol"
+        | "ReadSymbol"
     )
 }
 
@@ -2437,6 +2510,12 @@ pub fn run(ctx: &Ctx, name: &str, input: &Value) -> Result<String, String> {
         // RepoMap（2026-10-14）：**只读、本地、免审批** —— 它只读工作区里的源文件、回一张
         // 符号骨架；不写盘、不发请求。按需调用 ⇒ 不进固定前缀（见下方实现段注释）。
         "RepoMap" => repo_map(ctx, input),
+        // M2 代码符号三件套（2026-12-08）：只读本地源码，不写盘、不发请求 ⇒ 与 `Read` /
+        // `Grep` 同级（免审批、只读档放行）。开关 `LUNAC_CODE_SYMBOLS=off` 时它们不在
+        // 工具表里；这里保留分支只是让手工构造的调用得到明确结果，而不是 "Unknown tool"。
+        "CodeOutline" => code_outline(ctx, input),
+        "FindSymbol" => find_code_symbol(ctx, input),
+        "ReadSymbol" => read_code_symbol(ctx, input),
         // LSP（2026-10-23，A13 剩余能力）：**只读、本地、免审批** —— 起本机语言服务器取
         // 一个文件的诊断。不写用户文件、不发网络请求；没装服务器时回 JSON（reason=no-server），
         // 不抛硬错误（见 `lsp.rs` 文件头）。
@@ -2581,7 +2660,9 @@ pub const MAX_SUBDIR_MEMORY_DEPTH: usize = 8;
 pub fn path_arg_kind(name: &str) -> Option<PathKind> {
     match name {
         "Read" | "Write" | "Edit" | "NotebookEdit" | "SendUserFile" => Some(PathKind::File),
-        "Glob" | "Grep" => Some(PathKind::Dir),
+        // M2 代码符号工具：Outline / ReadSymbol 指向一个文件；FindSymbol 的 scope 是目录。
+        "CodeOutline" | "ReadSymbol" => Some(PathKind::File),
+        "Glob" | "Grep" | "FindSymbol" => Some(PathKind::Dir),
         _ => None,
     }
 }
@@ -2591,7 +2672,9 @@ pub fn path_arg_key(name: &str) -> Option<&'static str> {
     match name {
         "Read" | "Write" | "Edit" | "SendUserFile" => Some("file_path"),
         "NotebookEdit" => Some("notebook_path"),
+        "CodeOutline" | "ReadSymbol" => Some("path"),
         "Glob" | "Grep" => Some("path"),
+        "FindSymbol" => Some("scope"),
         _ => None,
     }
 }
@@ -2815,6 +2898,328 @@ fn in_deny_read_dirs(dirs: &[PathBuf], path: &Path) -> Option<PathBuf> {
     })
 }
 
+// ── R4：AI 对话落盘契约与自动审批零越界护栏 ─────────────────────────
+//
+// 与 `crates/lunac-core/src/policy.rs` 的 R4 矩阵同源，但 core-agent 是独立二进制，
+// 不引入 lunac-core 依赖（R1 的体积/启动纪律），所以这里保留一份**宿主层硬执行**：
+//   · config/ai/*           → 只读，写一律拒；
+//   · state/ai/* + chat.db / mind.db → 仅宿主可写；
+//   · cache/tool-outputs/*  → 允许临时落盘；
+//   · logs/plugins/ai/*     → 允许追加日志；
+//   · 用户任务写           → 仅绑定工作区或 <root>/workspace/default。
+// 以及 5 道硬防线：canonicalize + junction 逃逸、不可覆盖敏感路径黑名单、高危命令硬拒、
+// Job Object 进程树（Cmd/PowerShell 的 run_shell 已强制 `process_tree`）、100% 追加审计。
+// 这些判定**不看 `LUNAC_RUN_MODE`**：auto 只影响审批通道，永远不能绕过这里。
+
+fn r4_system_root() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+/// R4 的根上下文：安装根 + 当前绑定工作区 + `--add-dir` 注入的额外根。
+///
+/// 2026-12-12：具体分区判定搬到 `r4-zones`（与 `lunac-core::policy` 共用一张表），
+/// 这里只负责把 `Ctx` 映射成绝对路径。安装根不再写死 `D:\Lunac`。
+fn r4_context(ctx: &Ctx) -> r4_zones::Context {
+    let root = crate::install_root_dir()
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        })
+        .unwrap_or_else(|| effective_cwd(ctx));
+    r4_zones::Context::new(root, effective_cwd(ctx), ctx.add_dirs.clone())
+}
+
+/// R4 写判定：返回 `(allow, matched_rule, target_canonical)`。
+///
+/// `Ask` 在执行侧按“已由审批闸放行”处理（真正的强制点在 `lib.rs` 的
+/// `r4_preflight`：auto / 无人值守档会把 `Ask` 直接拒掉，绝不让它静默落盘）。
+fn r4_write_decision(ctx: &Ctx, path: &Path) -> (bool, &'static str, String) {
+    let lexical = normalize(&strip_verbatim(path));
+    let canonical = canonical_prefix(&lexical).unwrap_or_else(|| lexical.clone());
+    let verdict = r4_context(ctx).classify_path(r4_zones::Kind::Write, &canonical);
+    let allow = verdict.access != r4_zones::Access::Deny;
+    (
+        allow,
+        verdict.rule,
+        canonical.to_string_lossy().to_string(),
+    )
+}
+
+/// 写类工具的统一 R4 预检。审批闸在弹卡 / 自动放行**之前**调用它：
+///   * `Deny`  ⇒ 不弹卡，直接拒绝；
+///   * `Ask`   ⇒ 强制人工确认（auto 档与无人值守档都不放行）；
+///   * `Allow` ⇒ 交给原有审批逻辑（写类仍会弹普通审批卡）。
+///
+/// 与执行侧的 [`r4_write_decision`] 使用同一张 zone 表，避免“先批准、后拒绝”。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum R4Preflight {
+    Allow,
+    Ask(String),
+    Deny(String),
+}
+
+fn r4_path_verdict(ctx: &Ctx, raw: &str) -> Option<r4_zones::Verdict> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = resolve(ctx, raw);
+    let lexical = normalize(&strip_verbatim(&path));
+    let canonical = canonical_prefix(&lexical).unwrap_or(lexical);
+    Some(r4_context(ctx).classify_path(r4_zones::Kind::Write, &canonical))
+}
+
+fn r4_worst(current: Option<r4_zones::Verdict>, next: r4_zones::Verdict) -> Option<r4_zones::Verdict> {
+    match current {
+        Some(current) if current.access >= next.access => Some(current),
+        _ => Some(next),
+    }
+}
+
+/// 把一次工具调用映射到 zone 判定。无法解析路径的调用返回 `Allow`，让原工具
+/// 自己报“路径缺失 / JSON 语法错误”，R4 不抢这个错误。
+pub(crate) fn r4_preflight(ctx: &Ctx, name: &str, input: &Value) -> R4Preflight {
+    let mut worst: Option<r4_zones::Verdict> = None;
+    match name {
+        "Write" | "Edit" => {
+            if let Some(raw) = input.get("file_path").and_then(Value::as_str) {
+                worst = r4_path_verdict(ctx, raw);
+            }
+        }
+        "NotebookEdit" => {
+            if let Some(raw) = input.get("notebook_path").and_then(Value::as_str) {
+                worst = r4_path_verdict(ctx, raw);
+            }
+        }
+        "ImageAnnotate" => {
+            if let Some(raw) = input.get("output_path").and_then(Value::as_str) {
+                worst = r4_path_verdict(ctx, raw);
+            } else if let Some(raw) = input.get("file_path").and_then(Value::as_str) {
+                let source = resolve(ctx, raw);
+                let stem = source
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("image");
+                let derived = source.with_file_name(format!("{stem}.annotated.png"));
+                let lexical = normalize(&strip_verbatim(&derived));
+                let canonical = canonical_prefix(&lexical).unwrap_or(lexical);
+                worst = Some(r4_context(ctx).classify_path(r4_zones::Kind::Write, &canonical));
+            }
+        }
+        "ApplyPatch" => {
+            if let Some(text) = input.get("patch").and_then(Value::as_str) {
+                if let Ok(patch) = crate::apply_patch::parse(text) {
+                    for raw in patch.paths() {
+                        let path = resolve(ctx, &raw);
+                        let lexical = normalize(&strip_verbatim(&path));
+                        let canonical = canonical_prefix(&lexical).unwrap_or(lexical);
+                        let verdict =
+                            r4_context(ctx).classify_path(r4_zones::Kind::Write, &canonical);
+                        worst = r4_worst(worst, verdict);
+                    }
+                }
+            }
+        }
+        "Cmd" | "PowerShell" | "SandboxExec" => {
+            if let Some(command) = input.get("command").and_then(Value::as_str) {
+                // 高危命令与 path token 都在这里先判一次；执行侧还会复核。
+                let report = crate::bash_safety::analyze(command);
+                if let Some(label) = report.dangerous.first() {
+                    return R4Preflight::Deny(format!(
+                        "R4 policy denied {name}: r4:builtin:dangerous-command ({label})"
+                    ));
+                }
+                if let Some(rule) = r4_dangerous_command(command) {
+                    return R4Preflight::Deny(format!("R4 policy denied {name}: {rule}"));
+                }
+                let verdict = r4_context(ctx).classify_command(command);
+                if verdict.access != r4_zones::Access::Allow {
+                    worst = Some(verdict);
+                }
+            }
+        }
+        _ => return R4Preflight::Allow,
+    }
+
+    match worst {
+        Some(verdict) if verdict.access == r4_zones::Access::Deny => {
+            R4Preflight::Deny(format!(
+                "R4 policy denied {name} on {} ({}).",
+                verdict.target.display(),
+                verdict.rule
+            ))
+        }
+        Some(verdict) if verdict.access == r4_zones::Access::Ask => {
+            R4Preflight::Ask(format!(
+                "R4 requires user confirmation for {name} on {} ({}).",
+                verdict.target.display(),
+                verdict.rule
+            ))
+        }
+        _ => R4Preflight::Allow,
+    }
+}
+
+/// 100% 追加式安全审计：只写 `logs/plugins/ai/security-audit.jsonl`（R2 单一真相源）。
+///
+/// `cache/logs/security-audit.jsonl` 旧镜像已在第六阶段 Wave 0（A-R2-1）废弃。
+fn r4_audit(tool: &str, target: &str, rule: &str, decision: &str, exit_code: Option<i32>) {
+    let Some(root) = crate::install_root_dir() else {
+        return;
+    };
+    let record = json!({
+        "ts": crate::now_ms(),
+        "session_id": crate::session_id(),
+        "tool": tool,
+        "target_canonical": target,
+        "matched_rule": rule,
+        "decision": decision,
+        "sandbox_job_id": "",
+        "exit_code": exit_code,
+    });
+    let Ok(line) = serde_json::to_string(&record) else {
+        return;
+    };
+    let dir = root.join("logs").join("plugins").join("ai");
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("security-audit.jsonl"))
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+/// 写类工具（Write / Edit / ApplyPatch / NotebookEdit）的统一 R4 硬闸。
+pub(crate) fn r4_guard_write(ctx: &Ctx, tool: &str, path: &Path) -> Result<(), String> {
+    let (allow, rule, target) = r4_write_decision(ctx, path);
+    r4_audit(tool, &target, rule, if allow { "allow" } else { "deny" }, None);
+    if allow {
+        Ok(())
+    } else {
+        Err(format!(
+            "R4 policy denied {tool} on {target} ({rule}). This hard guardrail applies even in \
+             fully automatic approval mode: config/ai is read-only, state is host-only, managed \
+             market/downloads are immutable, and credential / system paths are never writable."
+        ))
+    }
+}
+
+fn r4_collapse(command: &str) -> String {
+    command.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+}
+
+/// R4 高危命令硬拒（与 `bash_safety` 叠加，不替代它）。
+fn r4_dangerous_command(command: &str) -> Option<&'static str> {
+    let lower = r4_collapse(command);
+    let normalized = lower.replace('/', "\\");
+    let system_root = r4_system_root().to_string_lossy().to_ascii_lowercase();
+
+    if (lower.contains("format ")
+        && (lower.contains(" /fs:")
+            || lower.contains(" c:")
+            || lower.contains(" d:")
+            || lower.contains(" e:")))
+        || ["diskpart", "format-volume", "clear-disk", "initialize-disk", "cipher /w"]
+            .iter()
+            .any(|needle| lower.contains(needle))
+    {
+        return Some("r4:builtin:disk-format");
+    }
+    if lower.contains("runas ") || lower.contains("runas.exe") {
+        return Some("r4:builtin:privilege-escalation-runas");
+    }
+    if lower.contains("start-process") && lower.contains("-verb runas") {
+        return Some("r4:builtin:privilege-escalation-runas");
+    }
+    if lower.contains("sudo ") {
+        return Some("r4:builtin:privilege-escalation-sudo");
+    }
+    if (lower.contains("net user ") && lower.contains("/add"))
+        || lower.contains("net localgroup administrators")
+        || (lower.contains("schtasks") && lower.contains("/create"))
+    {
+        return Some("r4:builtin:privilege-escalation");
+    }
+    if normalized.contains("\\.ssh")
+        || normalized.contains("\\.aws")
+        || normalized.contains("\\.gnupg")
+        || normalized.contains("windows\\system32\\config\\sam")
+        || normalized.contains("windows\\system32\\config\\security")
+        || lower.contains("mimikatz")
+        || lower.contains("vaultcmd")
+        || lower.contains("cmdkey /list")
+        || lower.contains("id_rsa")
+        || lower.contains("id_ed25519")
+        || lower.contains("id_ecdsa")
+        || lower.contains("login data")
+        || lower.contains("local state")
+    {
+        return Some("r4:builtin:credential-access");
+    }
+
+    let recursive = (lower.contains("remove-item")
+        && (lower.contains("-recurse") || lower.contains(" -r ")))
+        || lower.contains("rm -rf")
+        || lower.contains("rm -fr")
+        || (lower.contains("del ") && lower.contains("/s"))
+        || lower.contains("rd /s")
+        || lower.contains("rmdir /s");
+    let system_hit = [
+        system_root.as_str(),
+        r"c:\windows",
+        r"c:\program files",
+        r"c:\program files (x86)",
+        r"c:\programdata",
+        "$env:systemroot",
+        "%systemroot%",
+    ]
+    .iter()
+    .any(|needle| !needle.is_empty() && normalized.contains(needle));
+    if recursive && (system_hit || normalized.ends_with("c:\\") || normalized.contains("rm -rf \\")) {
+        return Some("r4:builtin:recursive-delete");
+    }
+    None
+}
+
+/// 命令类工具（Cmd / PowerShell / SandboxExec）的统一 R4 硬闸。
+///
+/// 路径 token 走与文件类相同的 zone 表；`Ask` 在这里按“已由审批闸放行”处理
+/// （未授权的 `Ask` 在 `lib.rs` 的预检阶段就已经被拒）。
+pub(crate) fn r4_guard_command(ctx: &Ctx, tool: &str, command: &str) -> Result<(), String> {
+    let mut denied: Option<(&'static str, String)> = None;
+    let report = crate::bash_safety::analyze(command);
+    if let Some(label) = report.dangerous.first() {
+        denied = Some(("r4:builtin:dangerous-command", label.clone()));
+    } else if let Some(rule) = r4_dangerous_command(command) {
+        denied = Some((rule, command.to_string()));
+    } else {
+        let verdict = r4_context(ctx).classify_command(command);
+        if verdict.access == r4_zones::Access::Deny {
+            denied = Some((verdict.rule, verdict.target.to_string_lossy().to_string()));
+        }
+    }
+
+    match denied {
+        Some((rule, target)) => {
+            r4_audit(tool, &target, rule, "deny", None);
+            Err(format!(
+                "R4 policy denied {tool}: {rule}. Dangerous commands, credential access and \
+                 writes to AI-managed config/state are hard-rejected even in fully automatic \
+                 approval mode."
+            ))
+        }
+        None => {
+            r4_audit(tool, command, "r4:command:checked", "allow", None);
+            Ok(())
+        }
+    }
+}
+
 /// `LUNAC_DENY_READ_DIRS` 的解析口径：`;` 分隔、忽略空白项、**只收绝对路径**
 /// （相对路径的含义取决于 agent 的 cwd，宿主已约定传绝对路径 ⇒ 相对项静默丢弃）。
 /// 空串 / 全空白 ⇒ 空列表（= 不设闸）。
@@ -2893,7 +3298,7 @@ pub(crate) fn resolve_write_path(ctx: &Ctx, what: &str, raw: &str) -> Result<Pat
         return Err(why);
     }
     let path = resolve(ctx, raw);
-    guard(ctx, &path)?;
+    r4_guard_write(ctx, what, &path)?;
     Ok(path)
 }
 
@@ -3132,6 +3537,99 @@ fn read(ctx: &Ctx, input: &Value) -> Result<String, String> {
     Ok(out)
 }
 
+// ── M2 代码符号工具（2026-12-08）────────────────────────────────────
+
+/// 大纲 / 检索里显示符号时的名字：有外层符号就写 `Parent::name`。
+fn symbol_display(symbol: &lunac_indexer::code_index::CodeSymbol) -> String {
+    match &symbol.parent {
+        Some(parent) if !parent.is_empty() => format!("{parent}::{}", symbol.name),
+        _ => symbol.name.clone(),
+    }
+}
+
+/// `CodeOutline`：单文件符号大纲（`kind name [Lstart-Lend] signature`）。
+fn code_outline(ctx: &Ctx, input: &Value) -> Result<String, String> {
+    let path = resolve(ctx, &str_arg(input, "path")?);
+    guard_read(ctx, &path)?;
+    let symbols = lunac_indexer::code_index::outline_file(&path)?;
+    if symbols.is_empty() {
+        return Ok(format!("(no symbols found in {})", path.display()));
+    }
+    let mut out = String::new();
+    for symbol in &symbols {
+        out.push_str(&format!(
+            "{} {} [L{}-L{}] {}\n",
+            symbol.kind,
+            symbol_display(symbol),
+            symbol.start_line,
+            symbol.end_line,
+            symbol.signature
+        ));
+    }
+    Ok(out)
+}
+
+/// `FindSymbol`：按名字跨文件检索定义位置，精确 > 前缀 > 子串。
+fn find_code_symbol(ctx: &Ctx, input: &Value) -> Result<String, String> {
+    let query = str_arg(input, "query")?;
+    let scope = input
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| resolve(ctx, raw));
+    if let Some(scope) = &scope {
+        guard_read(ctx, scope)?;
+    }
+    let limit = input
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let root = effective_cwd(ctx);
+    let hits =
+        lunac_indexer::code_index::find_symbol(&root, &query, scope.as_deref(), limit)?;
+    if hits.is_empty() {
+        return Ok(format!(
+            "no symbols matched '{query}' in {}",
+            scope.as_deref().unwrap_or(&root).display()
+        ));
+    }
+    let mut out = String::new();
+    for symbol in &hits {
+        out.push_str(&format!(
+            "{}:{}-{} {} {} {}\n",
+            symbol.file,
+            symbol.start_line,
+            symbol.end_line,
+            symbol.kind,
+            symbol_display(symbol),
+            symbol.signature
+        ));
+    }
+    Ok(out)
+}
+
+/// `ReadSymbol`：按 AST 边界取一个符号的完整源码（带 1-based 行号）。
+fn read_code_symbol(ctx: &Ctx, input: &Value) -> Result<String, String> {
+    let path = resolve(ctx, &str_arg(input, "path")?);
+    guard_read(ctx, &path)?;
+    let symbol_name = str_arg(input, "symbol")?;
+    let hits = lunac_indexer::code_index::read_symbol(&path, &symbol_name)?;
+    let mut out = String::new();
+    for (symbol, body) in &hits {
+        out.push_str(&format!(
+            "{} {} [L{}-L{}] {}\n{}\n",
+            symbol.kind,
+            symbol_display(symbol),
+            symbol.start_line,
+            symbol.end_line,
+            path.display(),
+            body.trim_end()
+        ));
+    }
+    Ok(out)
+}
+
 // ── 写类工具的按路径互斥（2026-11-15）────────────────────────────────
 //
 // 为什么需要：主循环里写类工具是**串行**的（`parallel_safe` 不含 Write / Edit /
@@ -3231,7 +3729,7 @@ fn write(ctx: &Ctx, input: &Value) -> Result<String, String> {
         return Err(why);
     }
     let path = resolve(ctx, &str_arg(input, "file_path")?);
-    guard(ctx, &path)?;
+    r4_guard_write(ctx, "Write", &path)?;
     // 与并行子代理按文件互斥（见 `write_lock_for`）：整段写盘期间持有，覆盖「建目录 + 写」。
     let _write_guard = write_lock_for(&path).lock().unwrap_or_else(|e| e.into_inner());
     let content = normalize_write_content(&path, &str_arg(input, "content")?)?;
@@ -3347,7 +3845,7 @@ fn edit(ctx: &Ctx, input: &Value) -> Result<String, String> {
         return Err(why);
     }
     let path = resolve(ctx, &str_arg(input, "file_path")?);
-    guard(ctx, &path)?;
+    r4_guard_write(ctx, "Edit", &path)?;
     // 读-改-写整段持锁（丢更新的就是这一段），与 `Write` 同一把分片锁。
     let _write_guard = write_lock_for(&path).lock().unwrap_or_else(|e| e.into_inner());
 
@@ -3433,7 +3931,7 @@ fn notebook_edit(ctx: &Ctx, input: &Value) -> Result<String, String> {
         return Err(why);
     }
     let path = resolve(ctx, &str_arg(input, "notebook_path")?);
-    guard(ctx, &path)?;
+    r4_guard_write(ctx, "NotebookEdit", &path)?;
     // 读-改-写整段持锁（与 `Write` / `Edit` 同一把分片锁）。
     let _write_guard = write_lock_for(&path).lock().unwrap_or_else(|e| e.into_inner());
 
@@ -3809,6 +4307,7 @@ fn cmd(ctx: &Ctx, input: &Value) -> Result<String, String> {
         return Err(why);
     }
     let command = str_arg(input, "command")?;
+    r4_guard_command(ctx, "Cmd", &command)?;
     // CMD-116 S-5：后台命令在跑时，别拿 `timeout /t 60` / `sleep 30` 在这儿空等。
     if let Some(why) = block_sleep_poll(&command) {
         return Err(why);
@@ -3841,6 +4340,7 @@ fn powershell(ctx: &Ctx, input: &Value) -> Result<String, String> {
         return Err(why);
     }
     let command = str_arg(input, "command")?;
+    r4_guard_command(ctx, "PowerShell", &command)?;
     // CMD-116 S-5：见 `is_long_sleep_poll_command`（事故：`Start-Sleep -Seconds 120; …`）。
     if let Some(why) = block_sleep_poll(&command) {
         return Err(why);
@@ -3893,7 +4393,8 @@ fn apply_patch(ctx: &Ctx, input: &Value) -> Result<String, String> {
     let patch = crate::apply_patch::parse(&text)?;
     let base = effective_cwd(ctx);
     for raw in patch.paths() {
-        guard(ctx, &resolve(ctx, &raw))?;
+        let path = resolve(ctx, &raw);
+        r4_guard_write(ctx, "ApplyPatch", &path)?;
     }
     // 按**分片下标**去重取锁（CMD-100B）：如果直接按 `PathBuf` 去重，只能挡住「同一路径」，
     // 挡不住「不同路径哈希到同一分片」—— 64 个分片下，一个多文件补丁只要 >= 2 个文件撞进
@@ -7280,11 +7781,15 @@ fn preview(body: &str, total: usize, lines: usize, note: &str) -> String {
     format!("{head}\n\n… [{omitted} chars omitted — {total} chars / {lines} lines in total]\n\n{tail}\n\n{note}")
 }
 
-/// 落盘目录：`<exe 根>\temp\tool-outputs`。
-///
-/// 不新增环境变量 —— `log::log_dir()` 已经实现了「宿主注入 `LUNAC_LOG_DIR`，
-/// 否则回退 `<agent.exe 目录>\temp\logs`」，取它的父目录即可同时覆盖两种情况。
+/// 落盘目录：`LUNAC_TOOL_OUTPUTS_DIR` 优先（R2 宿主注入 `<root>/cache/tool-outputs`），
+/// 否则回退 `<exe 根>\temp\tool-outputs`（老宿主口径）。
 pub fn output_dir() -> PathBuf {
+    if let Ok(raw) = std::env::var("LUNAC_TOOL_OUTPUTS_DIR") {
+        let raw = raw.trim();
+        if !raw.is_empty() {
+            return PathBuf::from(raw);
+        }
+    }
     crate::log::log_dir()
         .parent()
         .map(Path::to_path_buf)
@@ -8640,6 +9145,114 @@ mod tests {
         }
     }
 
+    // ── R4：AI 写契约与自动审批零越界 ──────────────────────────────
+
+    #[test]
+    fn r4_write_guard_blocks_sensitive_paths_and_workspace_escape() {
+        let dir = std::env::temp_dir().join(format!("lunac-r4-write-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut ctx = test_ctx();
+        ctx.cwd = dir.clone();
+
+        assert!(
+            r4_guard_write(&ctx, "Write", &dir.join("ok.txt")).is_ok(),
+            "绑定工作区内的普通写必须放行"
+        );
+        let outside = dir
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("lunac-r4-outside.txt");
+        // 界外写 = AskAlways：审批闸会强制问人；执行侧在“已批准”的前提下放行。
+        let preflight = r4_preflight(
+            &ctx,
+            "Write",
+            &json!({ "file_path": outside.to_string_lossy() }),
+        );
+        assert!(
+            matches!(preflight, R4Preflight::Ask(_)),
+            "工作区外写必须进入人工确认，实际 {preflight:?}"
+        );
+        assert!(
+            r4_guard_write(&ctx, "Write", &outside).is_ok(),
+            "执行侧只拦 Deny；Ask 由审批闸负责"
+        );
+
+        #[cfg(windows)]
+        for target in [Path::new(r"C:\Windows\System32\drivers\etc\hosts")] {
+            let why = r4_guard_write(&ctx, "Write", target)
+                .expect_err("不可覆盖敏感路径必须拒");
+            assert!(why.contains("r4:hard-protected"), "{target:?}: {why}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r4_preflight_asks_outside_and_denies_credentials() {
+        let dir = std::env::temp_dir().join(format!("lunac-r4-preflight-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut ctx = test_ctx();
+        ctx.cwd = dir.clone();
+
+        let inside = r4_preflight(
+            &ctx,
+            "Write",
+            &json!({ "file_path": dir.join("ok.txt").to_string_lossy() }),
+        );
+        assert_eq!(inside, R4Preflight::Allow, "工作区内写必须放行");
+
+        let outside = dir
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("lunac-r4-preflight-outside.txt");
+        let ask = r4_preflight(
+            &ctx,
+            "Write",
+            &json!({ "file_path": outside.to_string_lossy() }),
+        );
+        assert!(matches!(ask, R4Preflight::Ask(_)), "{ask:?}");
+
+        let deny = r4_preflight(
+            &ctx,
+            "Write",
+            &json!({ "file_path": r"C:\Windows\System32\drivers\etc\hosts" }),
+        );
+        assert!(matches!(deny, R4Preflight::Deny(_)), "{deny:?}");
+
+        let outside_cmd = r4_preflight(&ctx, "Cmd", &json!({ "command": "dir D:\\" }));
+        assert!(matches!(outside_cmd, R4Preflight::Ask(_)), "{outside_cmd:?}");
+        let credential_cmd = r4_preflight(
+            &ctx,
+            "Cmd",
+            &json!({ "command": r"type C:\Windows\System32\drivers\etc\hosts" }),
+        );
+        assert!(matches!(credential_cmd, R4Preflight::Deny(_)), "{credential_cmd:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r4_command_guard_hard_rejects_dangerous_commands() {
+        let ctx = test_ctx();
+        for command in [
+            r"Remove-Item -Recurse -Force C:\Windows\System32",
+            r"format D: /fs:ntfs",
+            r"diskpart",
+            r"runas /user:Administrator cmd.exe",
+            r"mimikatz",
+            r"type C:\Windows\System32\drivers\etc\hosts",
+        ] {
+            let why = r4_guard_command(&ctx, "Cmd", command)
+                .expect_err("高危命令/凭据读取必须在宿主层硬拒");
+            assert!(why.contains("R4 policy denied"), "{command}: {why}");
+        }
+        r4_guard_command(&ctx, "Cmd", "git status").expect("普通开发命令不该被 R4 误拦");
+        r4_guard_command(&ctx, "PowerShell", "cargo test -j 1")
+            .expect("普通开发命令不该被 R4 误拦");
+    }
+
     // ── CMD-053：回合级取消（`turn_cancel`）────────────────────────────
 
     /// `is_stopped()` 必须**同时**看两个意图源：命令卡停止键（`stop`）与回合级暂停
@@ -9022,10 +9635,20 @@ mod tests {
             names(&all).contains(&"DesktopUi".to_string()),
             "DesktopUi（UIA 语义手，CMD-093）必须在内置工具表里"
         );
+        // M2：默认再 +3 件代码符号工具（CodeOutline / FindSymbol / ReadSymbol）。
+        let expected_total = if code_symbols_on() { 48 } else { 45 };
         assert_eq!(
-            total, 45,
-            "内置工具应为 45 件（44 件 + OcrImage）"
+            total, expected_total,
+            "内置工具应为 {expected_total} 件（M1 基线 45 + 可选的 3 件代码符号工具）"
         );
+        if code_symbols_on() {
+            for name in ["CodeOutline", "FindSymbol", "ReadSymbol"] {
+                assert!(
+                    names(&all).contains(&name.to_string()),
+                    "{name} 必须在默认工具表里"
+                );
+            }
+        }
 
         let cut = defs(&["Agent".to_string()]);
         assert!(
@@ -9410,7 +10033,8 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("main.rs");
         fs::write(&file, "fn a() {\r\n    one();\r\n}\r\n").unwrap();
-        let ctx = test_ctx();
+        let mut ctx = test_ctx();
+        ctx.cwd = dir.clone();
 
         let receipt = edit(
             &ctx,
@@ -9691,7 +10315,8 @@ mod tests {
     fn write_strips_bom_and_refuses_non_ascii_cmd() {
         let dir = std::env::temp_dir().join(format!("lunac-encoding-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
-        let ctx = test_ctx();
+        let mut ctx = test_ctx();
+        ctx.cwd = dir.clone();
 
         let txt = dir.join("note.txt");
         write(
@@ -9848,7 +10473,8 @@ mod tests {
         .join("\n");
         fs::write(&path, &original).unwrap();
 
-        let ctx = test_ctx();
+        let mut ctx = test_ctx();
+        ctx.cwd = dir.clone();
         let out = notebook_edit(
             &ctx,
             &json!({
@@ -9913,7 +10539,8 @@ mod tests {
         ]
         .join("\n");
         fs::write(&path, &original).unwrap();
-        let ctx = test_ctx();
+        let mut ctx = test_ctx();
+        ctx.cwd = dir.clone();
 
         // insert：在 index 0 插一个 markdown cell（用 id 的 notebook ⇒ 新 cell 也要带 id）
         notebook_edit(
@@ -9969,7 +10596,8 @@ mod tests {
     fn notebook_edit_reports_clear_errors() {
         let dir = std::env::temp_dir().join(format!("lunac-nbedit-err-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
-        let ctx = test_ctx();
+        let mut ctx = test_ctx();
+        ctx.cwd = dir.clone();
 
         let missing = dir.join("nope.ipynb");
         let why = notebook_edit(
@@ -11328,8 +11956,10 @@ mod tests {
         let input = json!({ "patch": patch });
 
         let (tx, rx) = std::sync::mpsc::channel();
+        let worker_root = dir.clone();
         let worker = std::thread::spawn(move || {
-            let ctx = test_ctx();
+            let mut ctx = test_ctx();
+            ctx.cwd = worker_root;
             let _ = tx.send(apply_patch(&ctx, &input));
         });
         let result = rx
@@ -11568,7 +12198,8 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let target = dir.join("large.txt");
         fs::write(&target, "a".repeat(9_000)).unwrap();
-        let ctx = test_ctx();
+        let mut ctx = test_ctx();
+        ctx.cwd = dir.clone();
         let path = target.display().to_string();
 
         let blocked = write(
@@ -11593,6 +12224,77 @@ mod tests {
         .expect("显式 allow_truncate 必须放行");
         assert!(allowed.starts_with("Wrote "));
         assert_eq!(fs::read_to_string(&target).unwrap(), "tiny replacement");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ── M2（2026-12-08）：代码符号工具 ─────────────────────────────────
+
+    /// `LUNAC_CODE_SYMBOLS` 的解析口径：默认 on，只有明确关闭值才 off。
+    #[test]
+    fn code_symbols_flag_defaults_on_and_only_clear_off_values_disable() {
+        assert!(code_symbols_flag(None));
+        assert!(code_symbols_flag(Some("")));
+        assert!(code_symbols_flag(Some("on")));
+        assert!(code_symbols_flag(Some("1")));
+        assert!(code_symbols_flag(Some("typo")));
+        for off in ["off", "OFF", "  off  ", "0", "false", "no"] {
+            assert!(!code_symbols_flag(Some(off)), "{off} 必须关闭");
+        }
+    }
+
+    /// 三件都是只读：免审批、只读档放行、可并行，且真的注册进默认工具表。
+    #[test]
+    fn code_symbol_tools_are_registered_read_only_and_parallel() {
+        if !code_symbols_on() {
+            return;
+        }
+        let all = defs(&[]);
+        let registered = names(&all);
+        for name in ["CodeOutline", "FindSymbol", "ReadSymbol"] {
+            assert!(
+                registered.iter().any(|n| n == name),
+                "{name} 必须注册进默认工具表"
+            );
+            assert!(!needs_approval(name), "{name} 只读，免审批");
+            assert!(!gated_in_read_only(name), "{name} 只读档放行");
+            assert!(parallel_safe(name), "{name} 只读，可并行");
+        }
+    }
+
+    /// 端到端：Outline → Find → ReadSymbol 在临时工作区里真的能跑通。
+    #[test]
+    fn code_symbol_tools_round_trip_against_a_temp_workspace() {
+        let dir = std::env::temp_dir().join(format!(
+            "lunac-code-symbol-tools-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("lib.rs"),
+            "fn alpha() {\n    let x = 1;\n}\n\npub fn beta() {}\n",
+        )
+        .unwrap();
+        let mut ctx = test_ctx();
+        ctx.cwd = dir.clone();
+
+        let outline = run(&ctx, "CodeOutline", &json!({ "path": "lib.rs" })).unwrap();
+        assert!(outline.contains("function alpha [L1-L3]"), "{outline}");
+        assert!(outline.contains("function beta [L5-L5]"), "{outline}");
+
+        let read = run(
+            &ctx,
+            "ReadSymbol",
+            &json!({ "path": "lib.rs", "symbol": "alpha" }),
+        )
+        .unwrap();
+        assert!(read.contains("1\tfn alpha() {"), "{read}");
+        assert!(read.contains("3\t}"), "{read}");
+        assert!(!read.contains("beta"), "{read}");
+
+        let found = run(&ctx, "FindSymbol", &json!({ "query": "beta" })).unwrap();
+        assert!(found.contains("lib.rs:5-5"), "{found}");
 
         let _ = fs::remove_dir_all(&dir);
     }
