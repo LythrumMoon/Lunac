@@ -49,6 +49,8 @@ pub mod mind_graph;
 pub mod mind_embed;
 // M4.1（2026-12-09）：可选外部向量后端（ONNX Runtime / llama.cpp）+ 内置 n-gram 组合器。
 pub mod embed_backends;
+// M10: deterministic 15-task eval harness (manifest: `evals/core-15.json`).
+pub mod eval_harness;
 // M4（2026-12-09）：本地语义检索与 `mind.db` 长期记忆向量化。
 // 索引落在 `<root>/cache/index/semantic-index.db`（可重建缓存），
 // 推理复用 `mind_embed`，AST 切片复用 M2 的 `lunac-indexer`。

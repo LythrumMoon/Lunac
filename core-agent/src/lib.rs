@@ -200,6 +200,13 @@ mod harness;
 // Stage 2A 模型传输原语（CMD-086）：能力推断 + 单步输出上限 + 多模型故障转移链。
 // 纯 `std` + `serde_json`，零新 crate；`main.rs` 只用它来收紧 `max_tokens`。
 mod transport;
+// M10: provider circuit breaker, ordered failover chain and declarative tiered routing.
+pub mod provider_router;
+// M10: the deterministic eval harness lives in `crates/lunac-core` so the daemon and
+// the agent share one implementation. It is included by path to avoid pulling the
+// entire GUI core crate (WebView2/audio/ONNX) into the agent binary.
+#[path = "../../crates/lunac-core/src/eval_harness.rs"]
+pub mod eval_harness;
 // CMD-087: extracted context compaction subsystem (types / constants / helpers / tests).
 mod compaction;
 // M1（2026-12-08）：本地精确 Tokenizer（o200k_base / cl100k_base，OnceLock 惰性初始化）
@@ -6097,6 +6104,60 @@ fn probe_profiles_json(model: &str) -> String {
     .to_string()
 }
 
+/// M10: `agent --eval-suite <manifest.json>` / `lunac-daemon --agent --eval-suite ...`.
+///
+/// This path deliberately does not initialise logging, networking, tools or model
+/// configuration. Every input comes from the manifest and its isolated sandbox.
+/// stdout is exactly one JSON scorecard line; exit code 0 = all tasks passed and no
+/// baseline regression, 1 = task failure / regression, 2 = manifest or I/O error.
+fn run_eval_suite_cli(args: &[String]) -> i32 {
+    let Some(index) = args.iter().position(|arg| arg == "--eval-suite") else {
+        return 2;
+    };
+    let Some(suite) = args.get(index + 1).filter(|value| !value.starts_with('-')) else {
+        elog!("[agent] --eval-suite needs a manifest path");
+        return 2;
+    };
+    let value_of = |flag: &str| -> Option<PathBuf> {
+        args.iter()
+            .position(|arg| arg == flag)
+            .and_then(|index| args.get(index + 1))
+            .filter(|value| !value.starts_with('-'))
+            .map(PathBuf::from)
+    };
+    let baseline = value_of("--eval-baseline");
+    let output = value_of("--eval-out");
+    let gate_root = value_of("--eval-gate-root");
+    match eval_harness::run_manifest_path(suite, baseline.as_deref(), gate_root.as_deref()) {
+        Ok(scorecard) => {
+            if let Some(path) = output.as_deref() {
+                if let Err(error) = scorecard.save(path) {
+                    elog!("[agent] --eval-out write failed: {error}");
+                    return 2;
+                }
+            }
+            match scorecard.to_json() {
+                Ok(json) => {
+                    olog!("{json}");
+                    if scorecard.passed() {
+                        0
+                    } else {
+                        1
+                    }
+                }
+                Err(error) => {
+                    elog!("[agent] scorecard serialization failed: {error}");
+                    2
+                }
+            }
+        }
+        Err(error) => {
+            elog!("[agent] --eval-suite failed: {error}");
+            2
+        }
+    }
+}
+
 /// R1（2026-12-09）：单文件多模式后端的 CLI 入口。
 ///
 /// 独立 `agent.exe` 与 `lunac-daemon.exe --agent` 走**同一条**路径：
@@ -6123,6 +6184,11 @@ where
     if args.iter().any(|a| a == "--version" || a == "-v") {
         olog!("agent 0.2.0 (lunac self-developed agent core, P1)");
         return 0;
+    }
+    // M10: deterministic eval suites run before any agent initialisation. The
+    // daemon reaches this via `lunac-daemon.exe --agent --eval-suite ...`.
+    if args.iter().any(|a| a == "--eval-suite") {
+        return run_eval_suite_cli(&args);
     }
     // M2 代码结构索引探针：`agent --probe-code-index <dir>`。
     // 与 `--probe-tokens` 同一条纪律 —— 在 log::init 之前跑，冷启动开销最小。

@@ -1729,6 +1729,7 @@ dependencies = [
  "prost",
  "quinn",
  "r4-zones",
+ "regex",
  "reqwest",
  "ring",
  "rodio",
