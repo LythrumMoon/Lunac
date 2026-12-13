@@ -25,9 +25,13 @@ import {
   formatActionSummary,
   formatElapsed,
   formatTokenCount,
+  dispatchCardTarget,
+  inferCardTarget,
+  isPathInsideWorkspace,
   mergeChatActions,
   mergeTurnAttachments,
   readLocalImagePreview,
+  workspaceAncestorDirectories,
   splitCommandPaths,
   splitLegacyAttachmentPrefix,
   summarizeThinking,
@@ -1055,5 +1059,88 @@ describe("Wave 5.2 interleaved timeline", () => {
         message: { content: [{ type: "text", text: "最终答复" }] },
       }),
     ).toBe(false);
+  });
+});
+
+describe("Wave 5.3 P-UI-NAV-1 typed card navigation", () => {
+  it("normalizes containment, rejects traversal and lists ancestor directories", () => {
+    const root = "D:\\Work\\Lunac";
+    expect(isPathInsideWorkspace("d:/work/lunac/src/App.tsx", root)).toBe(true);
+    expect(isPathInsideWorkspace("D:/work/lunac2/App.tsx", root)).toBe(false);
+    expect(isPathInsideWorkspace("D:/work/lunac/../secret.txt", root)).toBe(false);
+    expect(isPathInsideWorkspace("D:/Other/App.tsx", root)).toBe(false);
+
+    expect(workspaceAncestorDirectories("D:/work/lunac/src/renderer", root)).toEqual([
+      "D:/Work/Lunac",
+      "D:/Work/Lunac/src",
+    ]);
+    expect(inferCardTarget("D:/work/lunac/src/", 12)).toEqual({
+      type: "directory",
+      target: "D:/work/lunac/src/",
+      line: 12,
+    });
+    expect(inferCardTarget("D:/work/lunac/src/App.tsx", 7)).toEqual({
+      type: "file",
+      target: "D:/work/lunac/src/App.tsx",
+      line: 7,
+    });
+  });
+
+  it("hands a directory target to the Preview host with its type intact", () => {
+    const onOpenFile = vi.fn();
+    dispatchCardTarget(
+      { type: "directory", target: "D:/work/lunac/src/renderer" },
+      { onOpenFile },
+    );
+    expect(onOpenFile).toHaveBeenCalledWith(
+      "D:/work/lunac/src/renderer",
+      { type: "directory", target: "D:/work/lunac/src/renderer" },
+    );
+  });
+
+  it("routes a file-change card through the typed onOpenCard callback", () => {
+    const onOpenCard = vi.fn();
+    const turn: ChatTurn = {
+      id: "nav-file-change",
+      revision: 0,
+      answer: "已修改文件。",
+      timelineSteps: [
+        {
+          kind: "file_change",
+          seq: 1,
+          file: { path: "D:\\work\\main.ts", status: "M", additions: 4, deletions: 1 },
+        },
+      ],
+      completed: true,
+    };
+    render(<ChatStream sessionId="s1" turns={[turn]} onOpenCard={onOpenCard} />);
+    fireEvent.click(screen.getByTestId("timeline-file-change"));
+    expect(onOpenCard).toHaveBeenCalledWith({ type: "file", target: "D:\\work\\main.ts" });
+  });
+
+  it("sends an out-of-workspace file card through the host for the modal decision", () => {
+    const onOpenCard = vi.fn();
+    const turn: ChatTurn = {
+      id: "nav-outside",
+      revision: 0,
+      answer: "外部文件。",
+      files: [{ path: "D:\\Pictures\\IMG_0044.JPG", status: "M", additions: 0, deletions: 0 }],
+      completed: true,
+    };
+    render(
+      <ChatStream
+        sessionId="s1"
+        workspaceRoot="D:/work/lunac"
+        turns={[turn]}
+        onOpenCard={onOpenCard}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /已更改 1 个文件/ }));
+    fireEvent.click(screen.getByRole("button", { name: /打开文件 D:\\Pictures\\IMG_0044.JPG/ }));
+    expect(onOpenCard).toHaveBeenCalledWith({
+      type: "file",
+      target: "D:\\Pictures\\IMG_0044.JPG",
+    });
+    expect(isPathInsideWorkspace("D:\\Pictures\\IMG_0044.JPG", "D:/work/lunac")).toBe(false);
   });
 });

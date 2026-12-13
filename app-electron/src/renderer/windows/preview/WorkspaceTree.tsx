@@ -14,6 +14,47 @@
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
+import {
+  isPathInsideWorkspace,
+  workspaceAncestorDirectories,
+} from "../chat/ChatStream";
+
+/**
+ * Tree layout that must survive a relaunch.
+ *
+ * The switcher position and the folded session groups were component state
+ * only, so every launch dropped the user back on the first tab with everything
+ * expanded — it read as "the panel reset itself".
+ */
+export const TREE_VIEW_STORAGE_KEY = "lunac.preview.treeView";
+export const TREE_COLLAPSED_STORAGE_KEY = "lunac.preview.treeCollapsed";
+
+function readStoredView(): WorkspaceTreeView {
+  if (typeof window === "undefined") {
+    return "sessions";
+  }
+  try {
+    return window.localStorage.getItem(TREE_VIEW_STORAGE_KEY) === "all" ? "all" : "sessions";
+  } catch {
+    return "sessions";
+  }
+}
+
+function readStoredCollapsed(): Set<string> {
+  if (typeof window === "undefined") {
+    return new Set();
+  }
+  try {
+    const raw = window.localStorage.getItem(TREE_COLLAPSED_STORAGE_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : null;
+    return Array.isArray(parsed)
+      ? new Set(parsed.filter((item): item is string => typeof item === "string"))
+      : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
 export interface WorkspaceFile {
   path: string;
   additions?: number;
@@ -59,9 +100,22 @@ export interface WorkspaceTreeProps {
   onCopyPath?: (path: string) => void;
   onCopy?: (path: string) => void;
   onDelete?: (path: string) => void;
+  /**
+   * Mounted out-of-workspace paths. The `额外` tab is HIDDEN while this is
+   * empty; mounting one reveals it, clearing hides it again.
+   */
+  externalItems?: readonly string[];
+  /** `清空`: drop every mounted external item. */
+  onClearExternal?: () => void;
+  /** Typed navigation from chat: switch to `all` and reveal this directory. */
+  focusPath?: string;
+  /** Bumps on every request so clicking the same directory works again. */
+  focusNonce?: number;
+  /** Forces a view (used when an external item is mounted). */
+  viewRequest?: { view: WorkspaceTreeView; nonce?: number } | null;
 }
 
-type WorkspaceTreeView = "sessions" | "all";
+export type WorkspaceTreeView = "sessions" | "all" | "external";
 
 /** `3.6 KB` / `645 B` / `1.2 MB` - the right-aligned size column. */
 export function formatFileSize(bytes?: number): string {
@@ -110,6 +164,13 @@ export function sortDirectoryEntries(
   });
 }
 
+/** Last path segment of `path`, separated by either slash style. */
+function parentPathOf(path: string): string {
+  const normalized = normalizePath(path);
+  const index = normalized.lastIndexOf("/");
+  return index > 0 ? normalized.slice(0, index) : normalized;
+}
+
 function fileKind(path: string): string {
   const name = fileName(path).toLowerCase();
   const dot = name.lastIndexOf(".");
@@ -134,8 +195,8 @@ function Chevron({ open }: { open: boolean }) {
     <svg
       className="lunac-workspace-tree__chevron"
       data-open={open ? "true" : "false"}
-      width="10"
-      height="10"
+      width="12"
+      height="12"
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
@@ -155,8 +216,8 @@ function FileTypeIcon({ path, directory }: { path: string; directory?: boolean }
       <svg
         className="lunac-workspace-tree__icon"
         data-kind="folder"
-        width="13"
-        height="13"
+        width="16"
+        height="16"
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
@@ -174,8 +235,8 @@ function FileTypeIcon({ path, directory }: { path: string; directory?: boolean }
     <svg
       className="lunac-workspace-tree__icon"
       data-kind={kind}
-      width="13"
-      height="13"
+      width="16"
+      height="16"
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
@@ -217,16 +278,24 @@ export function WorkspaceTree({
   onCopyPath,
   onCopy,
   onDelete,
+  externalItems = [],
+  onClearExternal,
+  focusPath = "",
+  focusNonce = 0,
+  viewRequest = null,
 }: WorkspaceTreeProps) {
-  const [view, setView] = useState<WorkspaceTreeView>("sessions");
-  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+  const [view, setView] = useState<WorkspaceTreeView>(readStoredView);
+  const [collapsed, setCollapsed] = useState<Set<string>>(readStoredCollapsed);
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set());
   const [folderChildren, setFolderChildren] = useState<Record<string, WorkspaceDirectoryEntry[]>>({});
   const [loadingFolders, setLoadingFolders] = useState<Set<string>>(() => new Set());
   const [selection, setSelection] = useState<Set<string>>(() => new Set());
   const [anchor, setAnchor] = useState<string | null>(null);
   const [context, setContext] = useState<TreeContextState | null>(null);
+  const [highlightedPath, setHighlightedPath] = useState("");
   const rowsRef = useRef<HTMLDivElement | null>(null);
+  const viewRequestRef = useRef(0);
+  const focusNonceRef = useRef(0);
 
   const root = useMemo(() => {
     const candidate = projectRoot || projects.find((project) => project.workspace)?.workspace || "";
@@ -239,7 +308,46 @@ export function WorkspaceTree({
     setExpandedFolders(new Set());
     setFolderChildren({});
     setLoadingFolders(new Set());
+    setHighlightedPath("");
   }, [root]);
+
+  /** Harness requests (`挂载到额外` / typed directory nav) force a view. */
+  useEffect(() => {
+    const nonce = viewRequest?.nonce ?? 0;
+    if (!viewRequest || nonce <= viewRequestRef.current) {
+      return;
+    }
+    viewRequestRef.current = nonce;
+    setView(viewRequest.view);
+  }, [viewRequest]);
+
+  /** `额外` must disappear the moment the last mounted item is cleared. */
+  useEffect(() => {
+    if (externalItems.length === 0 && view === "external") {
+      setView("sessions");
+    }
+  }, [externalItems.length, view]);
+
+  // Layout persistence is best-effort: a disabled storage backend must not
+  // break the tree, so both writes swallow their errors.
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(TREE_VIEW_STORAGE_KEY, view);
+    } catch {
+      // ignore
+    }
+  }, [view]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        TREE_COLLAPSED_STORAGE_KEY,
+        JSON.stringify([...collapsed]),
+      );
+    } catch {
+      // ignore
+    }
+  }, [collapsed]);
 
   useEffect(() => {
     setSelection(new Set());
@@ -265,7 +373,7 @@ export function WorkspaceTree({
   }, [context]);
 
   const loadFolder = async (path: string) => {
-    if (!loadDirectory || folderChildren[path]) {
+    if (!loadDirectory || !path || folderChildren[path]) {
       return;
     }
     setLoadingFolders((current) => new Set(current).add(path));
@@ -273,7 +381,8 @@ export function WorkspaceTree({
       const entries = await loadDirectory(path);
       setFolderChildren((current) => ({ ...current, [path]: sortDirectoryEntries(entries) }));
     } catch {
-      setFolderChildren((current) => ({ ...current, [path]: [] }));
+      // Keep whatever we had: an empty listing here would read as `该文件夹为空`
+      // even though the real cause was an unreadable folder.
     } finally {
       setLoadingFolders((current) => {
         const next = new Set(current);
@@ -295,6 +404,103 @@ export function WorkspaceTree({
       return next;
     });
   };
+
+  /**
+   * `全部文件` lists the workspace root's immediate children right away, so the
+   * root listing is fetched as soon as that tab is active (and re-fetched after
+   * a workspace switch) - not only when the user clicks the root node.
+   */
+  useEffect(() => {
+    if (view === "all" && root && loadDirectory) {
+      void loadFolder(root);
+    }
+    // `loadFolder` is re-created every render; the inputs that matter are the
+    // view, the root and the loader itself.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, root, loadDirectory]);
+
+  /**
+   * Wave 5.3 directory navigation: switch to `全部文件`, fetch + expand every
+   * ancestor between the workspace root and the target, then highlight the
+   * folder itself. Children are fetched sequentially so a deep path renders
+   * without the stale-state race a `loadFolder` loop would hit.
+   */
+  useEffect(() => {
+    const target = normalizePath(focusPath);
+    if (!focusNonce || focusNonce <= focusNonceRef.current || !target) {
+      return;
+    }
+    focusNonceRef.current = focusNonce;
+    if (!root || !isPathInsideWorkspace(target, root)) {
+      return;
+    }
+    setView("all");
+    const ancestors = workspaceAncestorDirectories(target, root);
+    setExpandedFolders((current) => {
+      const next = new Set(current);
+      for (const directory of ancestors) {
+        next.add(directory);
+      }
+      return next;
+    });
+    setHighlightedPath(target);
+    if (!loadDirectory) {
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      const loaded: Record<string, WorkspaceDirectoryEntry[]> = {};
+      for (const directory of ancestors) {
+        try {
+          loaded[directory] = sortDirectoryEntries(await loadDirectory(directory));
+        } catch {
+          // A folder we cannot read simply stops the expansion chain.
+          break;
+        }
+        if (cancelled) {
+          return;
+        }
+      }
+      if (cancelled) {
+        return;
+      }
+      setFolderChildren((current) => ({ ...current, ...loaded }));
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // `loadDirectory` / `root` identity changes are the real inputs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusPath, focusNonce]);
+
+  /**
+   * Center the highlighted folder inside the tree's own scroll container.
+   * `scrollIntoView` is called on the row node (never `#results-list` / chat),
+   * and the container `scrollTop` fallback keeps jsdom and WebView2 aligned.
+   */
+  useEffect(() => {
+    if (!highlightedPath || view !== "all") {
+      return;
+    }
+    const content = rowsRef.current;
+    if (!content) {
+      return;
+    }
+    const node = Array.from(
+      content.querySelectorAll<HTMLElement>("[data-path]"),
+    ).find((row) => normalizePath(row.dataset.path ?? "") === highlightedPath);
+    if (!node) {
+      return;
+    }
+    if (typeof node.scrollIntoView === "function") {
+      node.scrollIntoView({ block: "center" });
+      return;
+    }
+    content.scrollTop = Math.max(
+      0,
+      node.offsetTop - content.clientHeight / 2 + node.offsetHeight / 2,
+    );
+  }, [highlightedPath, view, expandedFolders, folderChildren]);
 
   const toggleSession = (id: string) => {
     setCollapsed((current) => {
@@ -356,15 +562,20 @@ export function WorkspaceTree({
     // with what the user actually sees, collapsed folders included.
     const flat: string[] = [];
     if (view === "all") {
+      // The root's children are always on screen, so they seed the order even
+      // when the workspace root node itself is collapsed.
+      for (const entry of folderChildren[root] ?? []) {
+        flat.push(entry.path);
+      }
       const walk = (parent: string) => {
         for (const entry of folderChildren[parent] ?? []) {
-          flat.push(entry.path);
           if (entry.isDir && expandedFolders.has(entry.path)) {
+            flat.push(entry.path);
             walk(entry.path);
           }
         }
       };
-      if (root && expandedFolders.has(root)) {
+      if (root) {
         walk(root);
       }
       return flat;
@@ -390,6 +601,8 @@ export function WorkspaceTree({
 
   const rowProps = (path: string, isDir: boolean) => ({
     "data-selected": selection.has(path) ? "true" : "false",
+    "data-highlighted":
+      highlightedPath && normalizePath(path) === highlightedPath ? "true" : undefined,
     onContextMenu: (event: { preventDefault: () => void; clientX: number; clientY: number }) => {
       event.preventDefault();
       setSelection((current) => (current.has(path) ? current : new Set([path])));
@@ -455,6 +668,12 @@ export function WorkspaceTree({
     keyPrefix: string,
   ) => {
     const open = () => onOpenFile?.(file.path, sessionId, projectId);
+    // Session rows follow the diff convention: `name +additions -deletions`,
+    // shown for every changed file (explicit counts or an A/M/D status).
+    const hasDiff =
+      file.additions !== undefined
+      || file.deletions !== undefined
+      || file.status !== undefined;
     return (
       <button
         key={`${keyPrefix}:${file.path}`}
@@ -468,19 +687,10 @@ export function WorkspaceTree({
       >
         <FileTypeIcon path={file.path} />
         <span className="lunac-workspace-tree__file-name">{fileName(file.path)}</span>
-        {file.status ? (
-          <span className="lunac-workspace-tree__badge" data-status={file.status}>
-            {file.status}
-          </span>
-        ) : null}
-        {(file.additions ?? 0) > 0 ? (
-          <span className="lunac-workspace-tree__stat" data-tone="added">
-            +{file.additions}
-          </span>
-        ) : null}
-        {(file.deletions ?? 0) > 0 ? (
-          <span className="lunac-workspace-tree__stat" data-tone="removed">
-            -{file.deletions}
+        {hasDiff ? (
+          <span className="lunac-workspace-tree__diff">
+            <span className="lunac-workspace-tree__diff-add">+{file.additions ?? 0}</span>
+            <span className="lunac-workspace-tree__diff-del">-{file.deletions ?? 0}</span>
           </span>
         ) : null}
         <span className="lunac-workspace-tree__size">{formatFileSize(file.size)}</span>
@@ -644,6 +854,39 @@ export function WorkspaceTree({
         >
           全部文件
         </button>
+        {/*
+          Hidden while nothing is mounted: `externalItems.length === 0` renders
+          no node at all, so the category takes zero layout space.
+        */}
+        {externalItems.length > 0 ? (
+          <button
+            type="button"
+            role="tab"
+            className="lunac-workspace-tree__tab"
+            data-testid="workspace-external-tab"
+            aria-selected={view === "external"}
+            data-active={view === "external" ? "true" : "false"}
+            onClick={() => setView("external")}
+          >
+            额外
+            <span className="lunac-workspace-tree__tab-count">{externalItems.length}</span>
+          </button>
+        ) : null}
+        {externalItems.length > 0 ? (
+          <button
+            type="button"
+            className="lunac-workspace-tree__tab-clear"
+            data-testid="workspace-external-clear"
+            aria-label="清空额外挂载"
+            title="清空额外挂载"
+            onClick={() => {
+              onClearExternal?.();
+              setView("sessions");
+            }}
+          >
+            清空
+          </button>
+        ) : null}
       </div>
 
       <div
@@ -676,17 +919,61 @@ export function WorkspaceTree({
                   projects.flatMap((project) => project.sessions.flatMap((session) => session.files)),
                 )}</span>
               </button>
-              {expandedFolders.has(root) ? (
-                <div className="lunac-workspace-tree__children">
-                  {loadDirectory
-                    ? renderProjectEntries(root, 1)
-                    : projects
-                        .flatMap((project) => project.sessions.flatMap((session) => session.files))
-                        .map((file) => renderFileRow(file, "project", "project", "flat"))}
-                </div>
-              ) : null}
+              {/*
+                The root's immediate children are always listed: `全部文件` must
+                show the workspace contents without a second click, and the root
+                node above stays a pure collapse switch for the session files of
+                `loadDirectory`-less callers.
+              */}
+              <div className="lunac-workspace-tree__children">
+                {loadDirectory
+                  ? loadingFolders.has(root) && !folderChildren[root] ? (
+                    <div className="lunac-workspace-tree__empty">正在读取...</div>
+                  ) : renderProjectEntries(root, 1)
+                  : projects
+                      .flatMap((project) => project.sessions.flatMap((session) => session.files))
+                      .map((file) => renderFileRow(file, "project", "project", "flat"))}
+              </div>
             </div>
           )
+        ) : null}
+        {view === "external" ? (
+          <div
+            className="lunac-workspace-tree__external"
+            data-testid="workspace-external-list"
+            data-level="external"
+          >
+            <div className="lunac-workspace-tree__external-head">
+              <span>额外挂载</span>
+              <span className="lunac-workspace-tree__count">{externalItems.length}</span>
+            </div>
+            {externalItems.map((item) => {
+              const directory = /[\\/]$/.test(item) || !fileName(item).includes(".");
+              return (
+                <button
+                  key={item}
+                  type="button"
+                  className="lunac-workspace-tree__row lunac-workspace-tree__external-row"
+                  data-level={directory ? "folder" : "file"}
+                  data-path={item}
+                  title={item}
+                  {...rowProps(item, directory)}
+                  onClick={() => {
+                    if (directory) {
+                      onRevealInExplorer?.(item);
+                    } else {
+                      onOpenFile?.(item, "external", "external");
+                    }
+                  }}
+                >
+                  <span className="lunac-workspace-tree__indicator" aria-hidden="true" />
+                  <FileTypeIcon path={item} directory={directory} />
+                  <span className="lunac-workspace-tree__name">{fileName(item)}</span>
+                  <span className="lunac-workspace-tree__external-badge">外部</span>
+                </button>
+              );
+            })}
+          </div>
         ) : null}
       </div>
 
@@ -782,7 +1069,5 @@ export function WorkspaceTree({
 }
 
 function parentOf(path: string): string {
-  const normalized = normalizePath(path);
-  const index = normalized.lastIndexOf("/");
-  return index > 0 ? normalized.slice(0, index) : normalized;
+  return parentPathOf(path);
 }

@@ -43,6 +43,7 @@ import {
   legacyTextDelta,
   mergeChatActions,
   setChatTodoSink,
+  type CardTarget,
   type ChatAction,
   type ChatSelection,
   type ChatTurn,
@@ -1819,6 +1820,11 @@ function ChatHost() {
     path: string;
     nonce: number;
   }>({ path: "", nonce: 0 });
+  /** Wave 5.3 typed card navigation handed to PreviewPanel. */
+  const [previewNavigation, setPreviewNavigation] = useState<
+    (CardTarget & { nonce: number }) | null
+  >(null);
+  const previewNavigationNonce = useRef(0);
   /** Bumped by the composer's right hover capsule to focus the 上下文 tab. */
   const [contextTabRequest, setContextTabRequest] = useState<{ nonce: number }>({ nonce: 0 });
   const openContextTabInPreview = useCallback(() => {
@@ -1836,6 +1842,23 @@ function ChatHost() {
     // when the Electron chat window is only a halo: expand it first.
     window.lunac?.expandChatWindow?.(true)?.catch?.(() => {});
     setPreviewAttachment((current) => ({ path: target, nonce: current.nonce + 1 }));
+  }, []);
+  /**
+   * Chat card navigation. A typed directory (second argument) or a
+   * command/url/symbol target travels through PreviewPanel; a bare path keeps
+   * the legacy attachment-style open.
+   */
+  const openCardInPreview = useCallback((path: string, target?: CardTarget) => {
+    const typed: CardTarget | null =
+      target ??
+      (path.trim() ? { type: "file", target: normalizeLocalPath(path) } : null);
+    if (!typed || !typed.target) {
+      return;
+    }
+    setPreviewOpen(true);
+    window.lunac?.expandChatWindow?.(true)?.catch?.(() => {});
+    previewNavigationNonce.current += 1;
+    setPreviewNavigation({ ...typed, nonce: previewNavigationNonce.current });
   }, []);
   const previewSeenRef = useRef(new Set<string>());
   useEffect(() => {
@@ -3304,7 +3327,7 @@ function ChatHost() {
           setValue((current) => (current.trim() ? `${current}\n${text}` : text))
         }
         onRetryError={retryLast}
-        onOpenFile={openAttachmentInPreview}
+        onOpenFile={openCardInPreview}
         onOpenAttachmentFile={openAttachmentInPreview}
         onAllowAll={() => {
           for (const request of approvalRequestsRef.current) {
@@ -3333,6 +3356,8 @@ function ChatHost() {
           <PreviewHost
             modifiedFiles={activeModifiedFiles}
             focusPath={previewFocusPath}
+            activeWorkspace={workspacePath}
+            navigationTarget={previewNavigation}
             externalPath={previewAttachment.path}
             externalRequestId={previewAttachment.nonce}
             projectRoot={workspacePath}
@@ -3466,6 +3491,10 @@ interface PreviewHostProps {
   modifiedFiles?: readonly string[];
   /** Bug 10: newest file touched by an AI tool; shown right after a write. */
   focusPath?: string;
+  /** Active workspace root for out-of-workspace prompt decisions. */
+  activeWorkspace?: string;
+  /** Wave 5.3 typed card navigation (file / directory / symbol / command / url). */
+  navigationTarget?: (CardTarget & { nonce: number }) | null;
   /** Absolute path of a chat attachment opened as its own tab. */
   externalPath?: string;
   externalRequestId?: number;
@@ -3493,6 +3522,8 @@ interface PreviewHostProps {
 function PreviewHost({
   modifiedFiles = [],
   focusPath = "",
+  activeWorkspace = "",
+  navigationTarget = null,
   externalPath = "",
   externalRequestId,
   projectRoot = "",
@@ -3690,6 +3721,8 @@ function PreviewHost({
       projects={sessionProjects && sessionProjects.length > 0 ? sessionProjects : projects}
       projectRoot={projectRoot}
       focusPath={focusPath}
+      activeWorkspace={activeWorkspace || projectRoot}
+      navigationTarget={navigationTarget}
       externalPath={externalPath}
       externalRequestId={externalRequestId}
       loadDirectory={loadDirectory}

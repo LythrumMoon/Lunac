@@ -958,3 +958,111 @@ describe("PreviewPanel text file preview", () => {
     expect(document.querySelector(".lunac-preview-panel__file-placeholder")).toBeNull();
   });
 });
+
+describe("Wave 5.3 P-UI-NAV-1 typed navigation", () => {
+  const workspace = "D:/work/lunac";
+
+  it("expands every ancestor directory and highlights a typed directory target", async () => {
+    const loader = vi.fn(async (path: string) => {
+      if (path === workspace) {
+        return [
+          { name: "src", path: `${workspace}/src`, isDir: true },
+          { name: "README.md", path: `${workspace}/README.md`, isDir: false },
+        ];
+      }
+      if (path === `${workspace}/src`) {
+        return [{ name: "renderer", path: `${workspace}/src/renderer`, isDir: true }];
+      }
+      return [{ name: "main.ts", path: `${path}/main.ts`, isDir: false }];
+    });
+    const { container } = render(
+      <PreviewPanel
+        projects={[]}
+        projectRoot={workspace}
+        storageKey={null}
+        loadDirectory={loader}
+        navigationTarget={{
+          type: "directory",
+          target: `${workspace}/src/renderer`,
+          nonce: 1,
+        }}
+      />,
+    );
+
+    const sidebar = await screen.findByTestId("preview-tree-sidebar");
+    expect(sidebar).toBeTruthy();
+    await waitFor(() => {
+      expect(loader).toHaveBeenCalledWith(workspace);
+      expect(loader).toHaveBeenCalledWith(`${workspace}/src`);
+      expect(
+        container.querySelector(`[data-path="${workspace}/src/renderer"]`),
+      ).not.toBeNull();
+    });
+    expect(container.querySelector('[data-path="' + workspace + '/src"]')?.getAttribute("aria-expanded"))
+      .toBe("true");
+    const highlighted = container.querySelector(
+      `[data-path="${workspace}/src/renderer"]`,
+    );
+    expect(highlighted?.getAttribute("data-highlighted")).toBe("true");
+    expect(screen.getByRole("tab", { name: "全部文件" }).getAttribute("aria-selected"))
+      .toBe("true");
+  });
+
+  it("prompts before opening an out-of-workspace path, then mounts and clears 额外", async () => {
+    const outside = "D:/Pictures/IMG_0044.JPG";
+    const loader = vi.fn().mockResolvedValue([]);
+    const { container } = render(
+      <PreviewPanel
+        projects={projects}
+        projectRoot={workspace}
+        storageKey={null}
+        loadDirectory={loader}
+        navigationTarget={{ type: "file", target: outside, nonce: 1 }}
+      />,
+    );
+
+    const modal = await screen.findByTestId("external-path-modal");
+    expect(modal).toBeTruthy();
+    expect(screen.queryByRole("tab", { name: /额外/ })).toBeNull();
+    // Nothing was opened yet: the user has to choose.
+    expect(
+      container.querySelector('[data-tab-id="file:d:/pictures/img_0044.jpg"]'),
+    ).toBeNull();
+
+    fireEvent.click(within(modal).getByRole("button", { name: /挂载到「额外」分类/ }));
+
+    const externalTab = await screen.findByRole("tab", { name: /额外/ });
+    expect(externalTab).toBeTruthy();
+    const list = await screen.findByTestId("workspace-external-list");
+    expect(list.textContent).toContain("IMG_0044.JPG");
+    expect(container.querySelector(`[data-path="${outside}"]`)).not.toBeNull();
+
+    fireEvent.click(screen.getByTestId("workspace-external-clear"));
+    await waitFor(() => {
+      expect(screen.queryByRole("tab", { name: /额外/ })).toBeNull();
+    });
+    expect(screen.queryByTestId("workspace-external-list")).toBeNull();
+  });
+
+  it("opens a file directly from the out-of-workspace dialog", async () => {
+    const outside = "D:/Pictures/IMG_0044.JPG";
+    render(
+      <PreviewPanel
+        projects={projects}
+        projectRoot={workspace}
+        storageKey={null}
+        navigationTarget={{ type: "file", target: outside, nonce: 1 }}
+      />,
+    );
+    const modal = await screen.findByTestId("external-path-modal");
+    fireEvent.click(within(modal).getByRole("button", { name: "直接打开" }));
+    const tab = await waitFor(() => {
+      const found = document.querySelector('[data-tab-id="file:d:/pictures/img_0044.jpg"]');
+      if (!found) {
+        throw new Error("tab not mounted yet");
+      }
+      return found;
+    });
+    expect(tab.getAttribute("data-active")).toBe("true");
+  });
+});

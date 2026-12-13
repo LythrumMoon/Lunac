@@ -35,6 +35,165 @@ export const CHAT_READING_WIDTH = 1400;
 export const ACTIVE_TAIL_THROTTLE_MS = 60;
 const BOTTOM_BUTTON_DISTANCE = 120;
 
+/* ------------------------------------------------------------------ */
+/* Wave 5.3 P-UI-NAV-1: typed card navigation.                         */
+/* ------------------------------------------------------------------ */
+
+export type CardTargetType = "file" | "directory" | "symbol" | "command" | "url";
+
+/** One clickable path / action surfaced by a chat card. */
+export interface CardTarget {
+  type: CardTargetType;
+  target: string;
+  /** 1-based line inside a file / symbol target. */
+  line?: number;
+}
+
+/** Slash-normalized path without a trailing separator (Windows drive kept). */
+export function normalizeCardPath(value: string): string {
+  const flat = (value ?? "").replace(/\\/g, "/");
+  if (/^[a-zA-Z]:\/$/.test(flat)) {
+    return flat.toLowerCase();
+  }
+  return flat.replace(/\/+$/, "");
+}
+
+function isWindowsPath(value: string): boolean {
+  return /^[a-zA-Z]:[\\/]/.test(value) || value.includes("\\");
+}
+
+/**
+ * Path containment used by the out-of-workspace prompt. Normalizes slashes,
+ * compares case-insensitively on Windows, and refuses any `..` traversal.
+ */
+export function isPathInsideWorkspace(targetPath: string, workspaceRoot: string): boolean {
+  const rawTarget = (targetPath ?? "").trim();
+  const rawRoot = (workspaceRoot ?? "").trim();
+  if (!rawTarget || !rawRoot) {
+    return false;
+  }
+  const target = normalizeCardPath(rawTarget);
+  const root = normalizeCardPath(rawRoot);
+  if (!target || !root) {
+    return false;
+  }
+  if (target.split("/").some((segment) => segment === "..")) {
+    return false;
+  }
+  const windows = isWindowsPath(rawTarget) || isWindowsPath(rawRoot);
+  const compareTarget = windows ? target.toLowerCase() : target;
+  const compareRoot = windows ? root.toLowerCase() : root;
+  if (compareTarget === compareRoot) {
+    return true;
+  }
+  return compareTarget.startsWith(`${compareRoot}/`);
+}
+
+/**
+ * Ancestor directories from `root` down to `target`'s parent, both included.
+ * The target folder itself is excluded: expanding its parents is what makes it
+ * visible. Returns `[]` for a target outside the root.
+ */
+export function workspaceAncestorDirectories(targetPath: string, workspaceRoot: string): string[] {
+  if (!isPathInsideWorkspace(targetPath, workspaceRoot)) {
+    return [];
+  }
+  const root = normalizeCardPath(workspaceRoot);
+  const target = normalizeCardPath(targetPath);
+  const segments = target.slice(root.length).replace(/^\/+/, "").split("/").filter(Boolean);
+  const ancestors = [root];
+  let current = root;
+  for (const segment of segments.slice(0, -1)) {
+    current = `${current}/${segment}`;
+    ancestors.push(current);
+  }
+  return ancestors;
+}
+
+function looksLikePath(value: string): boolean {
+  const flat = value.replace(/\\/g, "/");
+  return (
+    /^[a-zA-Z]:\//.test(flat) ||
+    flat.startsWith("/") ||
+    flat.startsWith("./") ||
+    flat.startsWith("../") ||
+    flat.includes("/")
+  );
+}
+
+/**
+ * Best-effort type for a bare path emitted by markdown: a trailing separator or
+ * an extension-less final segment reads as a directory, everything else as a
+ * file. Callers that know the kind (changed files, file_change cards) must pass
+ * an explicit `CardTarget` instead.
+ */
+export function inferCardTarget(targetPath: string, line?: number): CardTarget {
+  const value = (targetPath ?? "").trim();
+  const flat = value.replace(/\\/g, "/");
+  const last = flat.split("/").filter(Boolean).pop() ?? "";
+  const trailing = /[\\/]$/.test(value);
+  const directory = trailing || (!last.includes(".") && looksLikePath(value));
+  return { type: directory ? "directory" : "file", target: value, line };
+}
+
+export interface CardNavigationHandlers {
+  workspaceRoot?: string;
+  onOpenCard?: (target: CardTarget) => void;
+  onOpenFile?: (path: string, target?: CardTarget) => void;
+  onOpenDiff?: (path: string, line?: number) => void;
+  onOpenUrl?: (url: string) => void;
+  onOpenCommand?: (command: string) => void;
+}
+
+/**
+ * Routes one typed target: a host that owns Preview (`onOpenCard`) always wins,
+ * otherwise the legacy per-kind callbacks keep the old behaviour intact.
+ */
+export function dispatchCardTarget(
+  target: CardTarget,
+  handlers: CardNavigationHandlers,
+): void {
+  if (handlers.onOpenCard) {
+    handlers.onOpenCard(target);
+    return;
+  }
+  switch (target.type) {
+    case "url":
+      if (handlers.onOpenUrl) {
+        handlers.onOpenUrl(target.target);
+      } else {
+        // A typed host (Preview) can still open the URL in its own tab.
+        handlers.onOpenFile?.(target.target, target);
+      }
+      return;
+    case "command":
+      if (handlers.onOpenCommand) {
+        handlers.onOpenCommand(target.target);
+      } else {
+        handlers.onOpenFile?.(target.target, target);
+      }
+      return;
+    case "symbol":
+      if (target.line !== undefined && handlers.onOpenDiff) {
+        handlers.onOpenDiff(target.target, target.line);
+      } else {
+        handlers.onOpenFile?.(target.target);
+      }
+      return;
+    case "directory":
+      // The extra argument tells the Preview host this is a folder, not a file.
+      handlers.onOpenFile?.(target.target, target);
+      return;
+    case "file":
+    default:
+      if (target.line !== undefined && handlers.onOpenDiff) {
+        handlers.onOpenDiff(target.target, target.line);
+      } else {
+        handlers.onOpenFile?.(target.target);
+      }
+  }
+}
+
 /**
  * One compact action line. `raw` keeps the verbose tool / thinking text for
  * click-to-expand; `command` / `output` carry the real shell command and its
@@ -128,7 +287,14 @@ export interface ChatStreamProps {
   hasEarlier?: boolean;
   loadingEarlier?: boolean;
   onLoadEarlier?: () => void;
-  onOpenFile?: (path: string) => void;
+  /** Active workspace root; lets cards classify in/out-of-workspace targets. */
+  workspaceRoot?: string;
+  /** Typed navigation handed to the Preview host (file / directory / ...). */
+  onOpenCard?: (target: CardTarget) => void;
+  /** `command` targets open the command inspector. */
+  onOpenCommand?: (command: string) => void;
+  /** Second argument is only present for typed directory targets. */
+  onOpenFile?: (path: string, target?: CardTarget) => void;
   onOpenUrl?: (url: string) => void;
   onOpenDiff?: (path: string, line?: number) => void;
   /** A non-image attachment bubble: opens that file as a preview tab. */
@@ -1268,10 +1434,12 @@ export function mergeChatActions(
 export interface ActionStreamProps {
   actions: readonly ChatAction[];
   onOpenDiff?: (path: string, line?: number) => void;
+  /** Wave 5.3: a typed card target wins over the legacy diff callback. */
+  onOpenCard?: (target: CardTarget) => void;
 }
 
 /** Antigravity-style compact action stream: one line per action, click to expand. */
-export function ActionStream({ actions, onOpenDiff }: ActionStreamProps) {
+export function ActionStream({ actions, onOpenDiff, onOpenCard }: ActionStreamProps) {
   const [openIds, setOpenIds] = useState<ReadonlySet<string>>(() => new Set());
   if (actions.length === 0) {
     return null;
@@ -1345,9 +1513,35 @@ export function ActionStream({ actions, onOpenDiff }: ActionStreamProps) {
                 type="button"
                 className="lunac-action-row__diff"
                 aria-label={`查看差异 ${action.target}`}
-                onClick={() => onOpenDiff?.(action.diffPath!, action.diffLine)}
+                data-card-type="file"
+                onClick={() => {
+                  const target: CardTarget = {
+                    type: "file",
+                    target: action.diffPath!,
+                    line: action.diffLine,
+                  };
+                  if (onOpenCard) {
+                    onOpenCard(target);
+                  } else {
+                    onOpenDiff?.(action.diffPath!, action.diffLine);
+                  }
+                }}
               >
                 差异
+              </button>
+            ) : null}
+            {action.kind === "run" && action.command && onOpenCard ? (
+              <button
+                type="button"
+                className="lunac-action-row__command"
+                aria-label={`查看命令 ${action.command}`}
+                data-card-type="command"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onOpenCard({ type: "command", target: action.command! });
+                }}
+              >
+                命令
               </button>
             ) : null}
             {open && action.command ? (
@@ -1591,6 +1785,7 @@ export interface TurnWorkSummaryProps {
   running?: boolean;
   durationMs?: number;
   onOpenDiff?: (path: string, line?: number) => void;
+  onOpenCard?: (target: CardTarget) => void;
 }
 
 /**
@@ -1604,6 +1799,7 @@ export function TurnWorkSummary({
   running = false,
   durationMs,
   onOpenDiff,
+  onOpenCard,
 }: TurnWorkSummaryProps) {
   const [open, setOpen] = useState(false);
   if (actions.length === 0) {
@@ -1643,7 +1839,9 @@ export function TurnWorkSummary({
           <path d="M6 9l6 6l6-6" />
         </svg>
       </button>
-      {open ? <ActionStream actions={actions} onOpenDiff={onOpenDiff} /> : null}
+      {open ? (
+        <ActionStream actions={actions} onOpenDiff={onOpenDiff} onOpenCard={onOpenCard} />
+      ) : null}
     </section>
   );
 }
@@ -1772,6 +1970,7 @@ interface TurnViewProps {
   onOpenFile?: (path: string) => void;
   onOpenUrl?: (url: string) => void;
   onOpenDiff?: (path: string, line?: number) => void;
+  onOpenCard?: (target: CardTarget) => void;
   onOpenAttachmentFile?: (path: string) => void;
   onCopy?: (turn: ChatTurn) => void;
   onFork?: (turn: ChatTurn) => void;
@@ -1914,9 +2113,11 @@ export function TimelineStepNoteRow({ step }: { step: TimelineStepNote }) {
 export function TimelineActionRow({
   step,
   onOpenDiff,
+  onOpenCard,
 }: {
   step: TimelineActionStep;
   onOpenDiff?: (path: string, line?: number) => void;
+  onOpenCard?: (target: CardTarget) => void;
 }) {
   return (
     <div
@@ -1924,7 +2125,11 @@ export function TimelineActionRow({
       data-testid="timeline-action"
       data-seq={step.seq}
     >
-      <ActionStream actions={[step.action]} onOpenDiff={onOpenDiff} />
+      <ActionStream
+        actions={[step.action]}
+        onOpenDiff={onOpenDiff}
+        onOpenCard={onOpenCard}
+      />
     </div>
   );
 }
@@ -1968,6 +2173,7 @@ export interface ChatTimelineProps {
   running?: boolean;
   onOpenFile?: (path: string) => void;
   onOpenDiff?: (path: string, line?: number) => void;
+  onOpenCard?: (target: CardTarget) => void;
 }
 
 /**
@@ -1980,6 +2186,7 @@ export function ChatTimeline({
   running = false,
   onOpenFile,
   onOpenDiff,
+  onOpenCard,
 }: ChatTimelineProps) {
   const ordered = sortTimelineSteps(steps);
   if (ordered.length === 0) {
@@ -1999,7 +2206,11 @@ export function ChatTimeline({
           ) : step.kind === "step_note" ? (
             <TimelineStepNoteRow step={step} />
           ) : step.kind === "action" ? (
-            <TimelineActionRow step={step} onOpenDiff={onOpenDiff} />
+            <TimelineActionRow
+              step={step}
+              onOpenDiff={onOpenDiff}
+              onOpenCard={onOpenCard}
+            />
           ) : (
             <TimelineFileChangeCard step={step} onOpenFile={onOpenFile} />
           )}
@@ -2505,6 +2716,7 @@ function TurnView({
   onOpenFile,
   onOpenUrl,
   onOpenDiff,
+  onOpenCard,
   onOpenAttachmentFile,
   onCopy,
   onFork,
@@ -2512,6 +2724,29 @@ function TurnView({
 }: TurnViewProps) {
   const answer = useThrottledText(turn.answer, !turn.completed);
   const actions = turnActions(turn);
+  /** Every file-shaped click becomes a typed `file` target when a host listens. */
+  const openFileCard = (path: string) => {
+    if (onOpenCard) {
+      onOpenCard({ type: "file", target: path });
+      return;
+    }
+    onOpenFile?.(path);
+  };
+  /** Markdown paths infer directory vs file; explicit cards pass `file`. */
+  const openInferredCard = (path: string) => {
+    if (onOpenCard) {
+      onOpenCard(inferCardTarget(path));
+      return;
+    }
+    onOpenFile?.(path);
+  };
+  const openDiffCard = (path: string, line?: number) => {
+    if (onOpenCard) {
+      onOpenCard({ type: "file", target: path, line });
+      return;
+    }
+    onOpenDiff?.(path, line);
+  };
   const cleaned = splitLegacyAttachmentPrefix(turn.user ?? "");
   const attachments = mergeTurnAttachments(turn.attachments, cleaned.attachments);
   const [lightbox, setLightbox] = useState<ChatTurnAttachment | null>(null);
@@ -2552,8 +2787,9 @@ function TurnView({
         <ChatTimeline
           steps={timelineSteps}
           running={!turn.completed}
-          onOpenFile={onOpenFile}
-          onOpenDiff={(path, line) => onOpenDiff?.(path, line)}
+          onOpenFile={openFileCard}
+          onOpenDiff={openDiffCard}
+          onOpenCard={onOpenCard}
         />
       ) : null}
       {turn.error ? <ChatErrorCard error={turn.error} onRetry={onRetryError} /> : null}
@@ -2565,17 +2801,28 @@ function TurnView({
           actions={actions}
           running={!turn.completed}
           durationMs={turn.durationMs ?? turn.elapsedMs}
-          onOpenDiff={(path, line) => onOpenDiff?.(path, line)}
+          onOpenDiff={openDiffCard}
+          onOpenCard={onOpenCard}
         />
       )}
       {turn.todos && turn.todos.length > 0 ? (
         <InlineTodoCard todos={turn.todos} streaming={!turn.completed} />
       ) : null}
       <div className="lunac-chat-turn__answer">
-        <ChatMarkdown text={answer} onOpenFile={onOpenFile} onOpenUrl={onOpenUrl} />
+        <ChatMarkdown
+          text={answer}
+          onOpenFile={openInferredCard}
+          onOpenUrl={(url) => {
+            if (onOpenCard) {
+              onOpenCard({ type: "url", target: url });
+              return;
+            }
+            onOpenUrl?.(url);
+          }}
+        />
       </div>
       {turn.files && turn.files.length > 0 ? (
-        <TurnChangedFiles files={turn.files} onOpenFile={onOpenFile} />
+        <TurnChangedFiles files={turn.files} onOpenFile={openFileCard} />
       ) : null}
       {turn.completed ? (
         <footer className="lunac-chat-turn__toolbar" data-testid="turn-toolbar" role="toolbar" aria-label="回答操作">
@@ -2654,6 +2901,7 @@ const MemoizedTurn = memo(
     previous.turn.revision === next.turn.revision &&
     previous.sessionId === next.sessionId &&
     previous.onOpenDiff === next.onOpenDiff &&
+    previous.onOpenCard === next.onOpenCard &&
     previous.onOpenAttachmentFile === next.onOpenAttachmentFile &&
     previous.onRetryError === next.onRetryError &&
     previous.turn.user === next.turn.user &&
@@ -2672,6 +2920,9 @@ export function ChatStream({
   hasEarlier = false,
   loadingEarlier = false,
   onLoadEarlier,
+  workspaceRoot = "",
+  onOpenCard,
+  onOpenCommand,
   onOpenFile,
   onOpenUrl,
   onOpenDiff,
@@ -2783,6 +3034,25 @@ export function ChatStream({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [selection]);
 
+  /**
+   * One router for every clickable card. A Preview host owns the final
+   * file/directory/symbol/command/url routing; without one the legacy callbacks
+   * keep working unchanged.
+   */
+  const navigateCard = useCallback(
+    (target: CardTarget) => {
+      dispatchCardTarget(target, {
+        workspaceRoot,
+        onOpenCard,
+        onOpenFile,
+        onOpenDiff,
+        onOpenUrl,
+        onOpenCommand,
+      });
+    },
+    [workspaceRoot, onOpenCard, onOpenFile, onOpenDiff, onOpenUrl, onOpenCommand],
+  );
+
   if (!visible) {
     return null;
   }
@@ -2840,6 +3110,7 @@ export function ChatStream({
               onOpenFile={onOpenFile}
               onOpenUrl={onOpenUrl}
               onOpenDiff={onOpenDiff}
+              onOpenCard={navigateCard}
               onOpenAttachmentFile={onOpenAttachmentFile}
               onCopy={onCopy}
               onFork={onFork}
@@ -2853,6 +3124,7 @@ export function ChatStream({
               onOpenFile={onOpenFile}
               onOpenUrl={onOpenUrl}
               onOpenDiff={onOpenDiff}
+              onOpenCard={navigateCard}
               onOpenAttachmentFile={onOpenAttachmentFile}
               onCopy={onCopy}
               onFork={onFork}
