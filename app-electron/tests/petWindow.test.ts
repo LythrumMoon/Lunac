@@ -13,6 +13,8 @@ import {
 
 class FakeWindow implements PetWindowLike {
   loaded: string[] = [];
+  urls: string[] = [];
+  scripts: string[] = [];
   shown = 0;
   hidden = 0;
   destroyed = false;
@@ -25,6 +27,13 @@ class FakeWindow implements PetWindowLike {
 
   loadFile(file: string): void {
     this.loaded.push(file);
+  }
+  loadURL(url: string): void {
+    this.urls.push(url);
+  }
+  executeJavaScript(code: string): Promise<unknown> {
+    this.scripts.push(code);
+    return Promise.resolve(true);
   }
   show(): void {
     this.shown += 1;
@@ -166,5 +175,112 @@ describe("PetWindowController", () => {
     expect(onClosed).toHaveBeenCalledTimes(1);
     controller.toggle();
     expect(windows).toHaveLength(2);
+  });
+});
+
+describe("PetWindowController loadURL mode", () => {
+  const petUrl = "http://127.0.0.1:41234/api/pet/host.html?token=abc123";
+
+  function makeController() {
+    const windows: FakeWindow[] = [];
+    const configured: PetWindowLike[] = [];
+    const controller = new PetWindowController({
+      createWindow: (options) => {
+        const window = new FakeWindow(options);
+        windows.push(window);
+        return window;
+      },
+      configureWindow: (window) => configured.push(window),
+      hostPath: "D:/app/pet/host.html",
+      preload: "preload.js",
+      workArea,
+      initialConfig: { winW: 320, winH: 510 },
+    });
+    return { controller, windows, configured };
+  }
+
+  it("loads the daemon-served URL instead of the local file", () => {
+    const { controller, windows, configured } = makeController();
+    const window = controller.open(petUrl) as unknown as FakeWindow;
+    expect(windows).toHaveLength(1);
+    expect(window.urls).toEqual([petUrl]);
+    expect(window.loaded).toEqual([]);
+    expect(configured).toEqual([window]);
+  });
+
+  it("reloads an already-open window only when the URL changes", () => {
+    const { controller, windows } = makeController();
+    const window = controller.open("http://127.0.0.1:1/one") as unknown as FakeWindow;
+    void controller.open("http://127.0.0.1:1/two");
+    expect(window.urls).toEqual(["http://127.0.0.1:1/one", "http://127.0.0.1:1/two"]);
+    void controller.open("http://127.0.0.1:1/two");
+    expect(windows).toHaveLength(1);
+    expect(window.urls).toHaveLength(2);
+  });
+
+  it("falls back to loadFile when the window has no loadURL", () => {
+    const windows: FakeWindow[] = [];
+    const controller = new PetWindowController({
+      createWindow: (options) => {
+        const window = new FakeWindow(options);
+        // A minimal window object without loadURL must still work.
+        Object.defineProperty(window, "loadURL", { value: undefined });
+        windows.push(window);
+        return window;
+      },
+      hostPath: "D:/app/pet/host.html",
+      preload: "preload.js",
+      workArea,
+    });
+    controller.open(petUrl);
+    expect(windows[0].loaded).toEqual(["D:/app/pet/host.html"]);
+    expect(windows[0].urls).toEqual([]);
+  });
+
+  it("updateConfig pushes the merged config into the page", () => {
+    const { controller } = makeController();
+    const window = controller.open(petUrl) as unknown as FakeWindow;
+    const config = controller.updateConfig({ clickThrough: true, model: "shizuku" });
+    expect(config.model).toBe("shizuku");
+    expect(controller.pushConfig()).toBe(true);
+    const code = window.scripts.at(-1) ?? "";
+    expect(code).toContain("__lunacPetApplyConfig");
+    expect(code).toContain('"model":"shizuku"');
+    expect(code).toContain('"clickThrough":true');
+    expect(window.ignoreCalls.at(-1)).toEqual({ ignore: true, forward: true });
+    expect(window.bounds.at(-1)?.width).toBe(320);
+    expect(window.bounds.at(-1)?.height).toBe(510);
+  });
+
+  it("keeps scale, rotation and params when pushing live transforms", () => {
+    const { controller } = makeController();
+    const window = controller.open(petUrl) as unknown as FakeWindow;
+    const merged = controller.updateConfig({
+      model: "shizuku",
+      scale: 1.5,
+      rotation: -12,
+      params: { ParamAngleX: 0.4, ParamMouthOpenY: -1 },
+    });
+    expect(merged.scale).toBe(1.5);
+    expect(merged.rotation).toBe(-12);
+    expect(merged.params).toEqual({ ParamAngleX: 0.4, ParamMouthOpenY: -1 });
+
+    expect(controller.pushConfig()).toBe(true);
+    const code = window.scripts.at(-1) ?? "";
+    expect(code).toContain('"scale":1.5');
+    expect(code).toContain('"rotation":-12');
+    expect(code).toContain('"params":{"ParamAngleX":0.4,"ParamMouthOpenY":-1}');
+    // Parameters are dispatched one by one so the page can apply them in place.
+    expect(code).toContain("__lunacPetDispatchMessage");
+    expect(code).toContain('type:"pin-param"');
+    expect(code).toContain("param:k");
+  });
+
+  it("reports false when there is no live page to push into", () => {
+    const { controller } = makeController();
+    expect(controller.pushConfig()).toBe(false);
+    controller.open(petUrl);
+    controller.close();
+    expect(controller.pushConfig()).toBe(false);
   });
 });

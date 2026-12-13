@@ -12,7 +12,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { CrashReporter, type CrashPayload } from "./crashes";
 import { DaemonProcess, healthUrl, type DaemonHandshake } from "./daemon";
+import { pluginScopeForWindowKind } from "../shared/crashScope";
+import {
+  PetWindowController,
+  resolvePetHostPath,
+  type PetWindowConfig,
+  type PetWindowLike,
+} from "./petWindow";
 import {
   daemonEnv,
   ensureDataLayout,
@@ -20,7 +28,14 @@ import {
   resolveDaemon,
 } from "./paths";
 import { ChatWindowExpansion } from "./windowExpansion";
-import { RENDERER_CSP, dibToBmpBuffer, imageMimeForExtension } from "./filePreview";
+import { stageClipboardImage } from "./clipboardStaging";
+import {
+  RENDERER_CSP,
+  dibToBmpBuffer,
+  imageMimeForExtension,
+  readFileTextSync,
+  type FileTextPayload,
+} from "./filePreview";
 import {
   CHAT_WINDOW_SIZE,
   MUSIC_WINDOW_SIZE,
@@ -37,10 +52,97 @@ const isSmoke = process.argv.includes("--smoke");
 const isWindowBenchmark = process.argv.includes("--benchmark-windows");
 const isStreamBenchmark = process.argv.includes("--benchmark-stream");
 const isIdleBenchmark = process.argv.includes("--benchmark-idle");
+/**
+ * v-2 style login auto-start: `<exe> --background` boots the daemon and the
+ * global hotkey but never flashes the launcher window.
+ */
+const startInBackground = process.argv.includes("--background");
 let daemon: DaemonProcess | null = null;
 let pool: WindowPool | null = null;
 let tray: Tray | null = null;
+/** The combo the OS currently has bound ("" = registration failed / none). */
+let registeredHotkey = "";
 let quitting = false;
+let petController: PetWindowController | null = null;
+
+/**
+ * R2: keep Electron's Chromium profile out of the install root. `userData`
+ * carries LocalStorage / IndexedDB / GPUCache / frontend crash dumps, so it
+ * lives under `<root>/data/electron` (the only user-data slot allowed inside
+ * the engine-reserved `data/` directory). Must run before `app.whenReady()`.
+ */
+try {
+  const electronRoot = resolveRoot();
+  const electronUserData = path.join(electronRoot, "data", "electron");
+  fs.mkdirSync(electronUserData, { recursive: true });
+  app.setPath("userData", electronUserData);
+} catch (error) {
+  console.error("failed to set Electron userData path:", error);
+}
+
+/**
+ * R3: unified crash ledger for the Electron main process and every renderer.
+ * Registered before `app.whenReady()` so boot-time failures also land in
+ * `<root>/logs/crashes/crash-<ts>-<plugin_id>.json`.
+ */
+const crashReporter = (() => {
+  try {
+    return new CrashReporter(resolveRoot());
+  } catch {
+    return new CrashReporter(process.cwd());
+  }
+})();
+
+/** webContents id → window kind, so renderer crashes keep their plugin scope. */
+const windowKinds = new Map<number, string>();
+
+process.on("uncaughtException", (error) => {
+  const path = crashReporter.reportError("uncaughtException", error, {
+    plugin_id: "app",
+    thread: "main",
+    source: "electron-main",
+  });
+  console.error("uncaughtException:", error, path ? `crash: ${path}` : "crash report not written");
+});
+
+process.on("unhandledRejection", (reason) => {
+  const path = crashReporter.reportError("unhandledRejection", reason, {
+    plugin_id: "app",
+    thread: "main",
+    source: "electron-main",
+  });
+  console.error("unhandledRejection:", reason, path ? `crash: ${path}` : "crash report not written");
+});
+
+/** Chromium's Crashpad reports live under the R2 Electron userData bucket. */
+function crashDumpDirectory(root: string): string | undefined {
+  const dir = path.join(root, "data", "electron", "Crashpad", "reports");
+  return fs.existsSync(dir) ? dir : undefined;
+}
+
+app.on("render-process-gone", (_event, contents, details) => {
+  const windowKind = windowKinds.get(contents.id) ?? "app";
+  const root = (() => {
+    try {
+      return resolveRoot();
+    } catch {
+      return process.cwd();
+    }
+  })();
+  crashReporter.report({
+    plugin_id: pluginScopeForWindowKind(windowKind),
+    kind: "render-process-gone",
+    message: `renderer process gone: ${details.reason} (exitCode=${details.exitCode})`,
+    location: `webContents:${contents.id}`,
+    thread: "renderer",
+    source: "electron-renderer",
+    window_kind: windowKind,
+    exit_code: details.exitCode,
+    reason: details.reason,
+    dump: crashDumpDirectory(root),
+  });
+  console.error(`renderer process gone: ${windowKind} ${details.reason} ${details.exitCode}`);
+});
 
 const WINDOW_KINDS = new Set([
   "launcher",
@@ -55,6 +157,28 @@ const WINDOW_KINDS = new Set([
 
 function isWindowKind(value: string): value is WindowKind {
   return WINDOW_KINDS.has(value) || value.startsWith("plugin:");
+}
+
+/**
+ * Item 2: single "show the launcher" path for the global hotkey, the tray, the
+ * second-instance event and `activate`. `WindowPool.open` already runs
+ * show + focus + webContents.focus and emits `{ kind: "launcher", visible: true }`;
+ * this wrapper keeps those steps explicit for the launch surface itself.
+ */
+function showLauncher(): void {
+  if (!pool) {
+    return;
+  }
+  const window = pool.open("launcher");
+  window.show();
+  window.focus();
+  window.webContents?.focus?.();
+  try {
+    window.webContents.send("window:visibility", { kind: "launcher", visible: true });
+  } catch {
+    // A renderer that is still loading picks the focus up from its own
+    // `window` focus event, so a failed send is not fatal.
+  }
 }
 
 function delay(ms: number): Promise<void> {
@@ -142,17 +266,50 @@ function resolveRoot(): string {
   );
 }
 
+/**
+ * Hotkey config candidates, canonical first.
+ *
+ * `lunac-core::hotkey` (the daemon that owns `/api/settings/hotkey`) writes
+ * `config/app/hotkey.json` and only falls back to the legacy flat
+ * `config/hotkey.json`. Reading just the flat path meant the launcher never saw
+ * a saved combo and reset to the default on every start.
+ */
+function hotkeyConfigPaths(root: string): string[] {
+  return [
+    path.join(root, "config", "app", "hotkey.json"),
+    path.join(root, "config", "hotkey.json"),
+  ];
+}
+
 function readHotkey(root: string): string {
-  try {
-    const raw = fs.readFileSync(path.join(root, "config", "hotkey.json"), "utf8");
-    const value = JSON.parse(raw) as { combo?: unknown };
-    if (typeof value.combo === "string" && value.combo.trim().length > 0) {
-      return value.combo.trim();
+  for (const file of hotkeyConfigPaths(root)) {
+    try {
+      const raw = fs.readFileSync(file, "utf8");
+      const value = JSON.parse(raw) as { combo?: unknown };
+      if (typeof value.combo === "string" && value.combo.trim().length > 0) {
+        return value.combo.trim();
+      }
+    } catch {
+      // Missing or corrupt config falls through to the next candidate.
     }
-  } catch {
-    // Missing or corrupt config uses the product default.
   }
-  return "Alt+Space";
+  // Same product default as `lunac-core::hotkey::DEFAULT_HOTKEY`. `Alt+Space`
+  // must not be used here: it opens the window system menu and usually cannot
+  // be registered at all.
+  return "Ctrl+Alt+Space";
+}
+
+/** Persist the combo the same way `lunac-core` does (temp file + rename). */
+function writeHotkey(root: string, combo: string): void {
+  const file = hotkeyConfigPaths(root)[0];
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ combo }), "utf8");
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    console.warn(`persist hotkey failed: ${String(error)}`);
+  }
 }
 
 function resolveAssetIcon(filename: string): Electron.NativeImage {
@@ -211,6 +368,10 @@ function createPool(): WindowPool {
         opts.icon = windowIcon;
       }
       const window = new BrowserWindow(opts);
+      // R3: remember which plugin this renderer belongs to before it can crash.
+      const contentsId = window.webContents.id;
+      windowKinds.set(contentsId, kind);
+      window.on("closed", () => windowKinds.delete(contentsId));
       // Item 3: focusing another application dismisses the launcher into the
       // tray. Plugin / app / file launches hide it explicitly from the renderer.
       if (kind === "launcher") {
@@ -229,6 +390,13 @@ function createPool(): WindowPool {
   });
 }
 
+/** The one callback every hotkey registration shares. */
+function launchFromHotkey(): void {
+  if (pool) {
+    toggleLauncher(pool);
+  }
+}
+
 function createTray(): Tray {
   const icon = resolveAssetIcon("tray_icon.png");
   const tray = new Tray(icon);
@@ -236,6 +404,8 @@ function createTray(): Tray {
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: "显示 Lunac", click: () => pool?.open("launcher") },
+      { label: "显示宠物", click: () => openPetWindow() },
+      { label: "隐藏宠物", click: () => petController?.close() },
       { type: "separator" },
       { label: "退出 Lunac", click: () => app.quit() },
     ]),
@@ -246,6 +416,127 @@ function createTray(): Tray {
     }
   });
   return tray;
+}
+
+/** Where `lunac-daemon` serves `pet/host.html` (token-guarded, Live2D included). */
+function petHostUrl(handshake: DaemonHandshake | null): string | null {
+  if (!handshake) {
+    return null;
+  }
+  return `http://127.0.0.1:${handshake.port}/api/pet/host.html?token=${encodeURIComponent(handshake.token)}`;
+}
+
+function sanitizePetConfig(raw: unknown): PetWindowConfig {
+  if (!raw || typeof raw !== "object") {
+    return {};
+  }
+  const source = raw as Record<string, unknown>;
+  const config: PetWindowConfig = {};
+  const number = (key: "winW" | "winH" | "offsetX" | "offsetY"): void => {
+    const value = source[key];
+    if (typeof value === "number" && Number.isFinite(value)) {
+      config[key] = Math.round(value);
+    }
+  };
+  const flag = (key: "clickThrough" | "topmost" | "visible"): void => {
+    if (typeof source[key] === "boolean") {
+      config[key] = source[key] as boolean;
+    }
+  };
+  number("winW");
+  number("winH");
+  number("offsetX");
+  number("offsetY");
+  // B-PET-1: live transforms and debug parameters were dropped here, so a
+  // console slider move never reached the Live2D window. Keep them finite and
+  // unrounded (`scale` needs its decimals; `rotation` is degrees).
+  for (const key of ["scale", "rotation"] as const) {
+    const value = source[key];
+    if (typeof value === "number" && Number.isFinite(value)) {
+      config[key] = value;
+    }
+  }
+  flag("clickThrough");
+  flag("topmost");
+  flag("visible");
+  if (typeof source.model === "string") {
+    config.model = source.model;
+  }
+  if (typeof source.image === "string") {
+    config.image = source.image;
+  }
+  const rawParams = source.params;
+  if (rawParams && typeof rawParams === "object" && !Array.isArray(rawParams)) {
+    const params: Record<string, number> = {};
+    for (const [name, value] of Object.entries(rawParams as Record<string, unknown>)) {
+      if (typeof value === "number" && Number.isFinite(value)) {
+        params[name] = value;
+      }
+    }
+    if (Object.keys(params).length > 0) {
+      config.params = params;
+    }
+  }
+  return config;
+}
+
+function getPetController(): PetWindowController {
+  if (petController) {
+    return petController;
+  }
+  const preload = path.join(__dirname, "../preload/index.js");
+  const hostPath = resolvePetHostPath(app.getAppPath(), process.resourcesPath ?? "");
+  petController = new PetWindowController({
+    createWindow: (options) => {
+      const window = new BrowserWindow(options);
+      // `--lunac-window-kind=pet` travels as a BrowserWindow switch so the
+      // preload can report `window.lunac.windowKind === "pet"` before the
+      // page loads.
+      window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+      const contentsId = window.webContents.id;
+      windowKinds.set(contentsId, "pet");
+      window.on("closed", () => windowKinds.delete(contentsId));
+      return window as unknown as PetWindowLike;
+    },
+    hostPath: hostPath ?? path.join(app.getAppPath(), "pet", "host.html"),
+    preload,
+    workArea: screen.getPrimaryDisplay().workArea,
+    initialConfig: { clickThrough: false, topmost: true, visible: true },
+  });
+  return petController;
+}
+
+function openPetWindow(rawConfig?: unknown): boolean {
+  const controller = getPetController();
+  const config = sanitizePetConfig(rawConfig);
+  if (Object.keys(config).length > 0) {
+    controller.updateConfig(config);
+  }
+  const window = controller.open(petHostUrl(daemon?.handshake ?? null));
+  // Push the config once the page is ready; a failed send falls back to the
+  // defaults baked into `host.html`.
+  const target = window as unknown as {
+    once?: (event: "did-finish-load", listener: () => void) => void;
+  };
+  target.once?.("did-finish-load", () => controller.pushConfig(window));
+  controller.pushConfig(window);
+  return true;
+}
+
+function updatePetWindow(rawPatch?: unknown): boolean {
+  const patch = sanitizePetConfig(rawPatch);
+  if (Object.keys(patch).length === 0) {
+    return false;
+  }
+  const controller = getPetController();
+  const shouldAutoOpen =
+    (patch.model !== undefined || patch.image !== undefined) && !controller.isOpen;
+  const config = controller.updateConfig(patch);
+  if (shouldAutoOpen) {
+    return openPetWindow(config);
+  }
+  controller.pushConfig();
+  return true;
 }
 
 async function runSmoke(root: string): Promise<void> {
@@ -301,6 +592,37 @@ async function bootstrap(): Promise<void> {
   ipcMain.handle("lunac:daemon", (): DaemonHandshake | null => daemon?.handshake ?? null);
   ipcMain.handle("lunac:data-dir", (): string => root);
   ipcMain.handle("lunac:pending-extensions", () => pendingExtensions);
+  // A pasted screenshot has no disk path, so the renderer sends the bytes here
+  // once and gets back an absolute path under `cache/media/clipboard/` -- the
+  // directory the agent's read guard exempts, and one that no workspace switch
+  // affects.
+  ipcMain.handle(
+    "lunac:stage-clipboard-image",
+    (_event, payload?: { data?: unknown; mime?: unknown }): string | null => {
+      if (!payload || typeof payload.data !== "string") {
+        return null;
+      }
+      const mime = typeof payload.mime === "string" ? payload.mime : "";
+      return stageClipboardImage(root, payload.data, mime);
+    },
+  );
+  // R3: renderer `window.onerror` / `unhandledrejection` reports arrive here and
+  // are attributed to the sender's window kind when the payload omits a scope.
+  ipcMain.handle(
+    "lunac:crash-report",
+    (event, payload?: CrashPayload): string | null => {
+      const windowKind = windowKinds.get(event.sender.id) ?? "";
+      const safe: CrashPayload =
+        payload && typeof payload === "object" ? payload : { message: String(payload ?? "") };
+      return crashReporter.report({
+        ...safe,
+        plugin_id: safe.plugin_id ?? pluginScopeForWindowKind(windowKind),
+        thread: safe.thread ?? "renderer",
+        source: safe.source ?? "electron-renderer",
+        window_kind: safe.window_kind ?? (windowKind || undefined),
+      });
+    },
+  );
   ipcMain.handle(
     "lunac:read-file-preview",
     (_event, filePath: string): { kind: "text" | "image" | "binary"; content: string; size: number } => {
@@ -341,6 +663,24 @@ async function bootstrap(): Promise<void> {
         }
       } catch {
         return { kind: "binary", content: "无法预览该文件", size: 0 };
+      }
+    },
+  );
+  // Whole-body read for the preview workspace's file tab. The 4 KB
+  // `read-file-preview` payload above is sized for chips and thumbnails and
+  // cannot back a real file view.
+  ipcMain.handle(
+    "lunac:read-file-text",
+    (_event, filePath: string): FileTextPayload => {
+      try {
+        return readFileTextSync(filePath);
+      } catch (error) {
+        return {
+          kind: "missing",
+          content: error instanceof Error ? error.message : "无法读取该文件",
+          size: 0,
+          truncated: false,
+        };
       }
     },
   );
@@ -396,11 +736,33 @@ async function bootstrap(): Promise<void> {
         return false;
       }
       if (action === "open") {
-        pool.open(kind);
+        // "pet" is the transparent Live2D display window, "pet-console" is its
+        // settings window; only the former bypasses the pooled renderer.
+        if (kind === "pet") {
+          openPetWindow();
+        } else {
+          pool.open(kind);
+        }
       } else if (action === "close") {
-        pool.hide(kind);
+        if (kind === "pet") {
+          petController?.close();
+        } else {
+          pool.hide(kind);
+        }
+        if (kind === "music") {
+          // The standalone playlist window must never outlive the music window.
+          pool.hide("music-queue");
+        }
       } else if (action === "toggle") {
-        pool.toggle(kind);
+        if (kind === "pet") {
+          if (petController?.isOpen) {
+            petController.close();
+          } else {
+            openPetWindow();
+          }
+        } else {
+          pool.toggle(kind);
+        }
       } else {
         return false;
       }
@@ -452,6 +814,9 @@ async function bootstrap(): Promise<void> {
     if (!win || win.isDestroyed()) {
       return false;
     }
+    if (!mini) {
+      pool?.hide("music-queue");
+    }
     const display = screen.getDisplayMatching(win.getBounds());
     const size = mini ? miniPlayerSize(display.workAreaSize) : MUSIC_WINDOW_SIZE;
     win.setContentSize(
@@ -460,31 +825,49 @@ async function bootstrap(): Promise<void> {
     );
     return true;
   });
+  ipcMain.handle("lunac:pet-open", (_event, config?: unknown): boolean => openPetWindow(config));
+  ipcMain.handle("lunac:pet-close", (): boolean => {
+    petController?.close();
+    return true;
+  });
+  ipcMain.handle("lunac:pet-update-config", (_event, patch?: unknown): boolean =>
+    updatePetWindow(patch),
+  );
   ipcMain.handle("lunac:register-hotkey", (_event, combo: string): boolean => {
     const trimmed = String(combo || "").trim();
     if (!trimmed) {
       return false;
     }
+    // Remember the live combo so a rejected new one can be restored instead of
+    // leaving the launcher with no hotkey at all.
+    const previous = registeredHotkey;
     globalShortcut.unregisterAll();
-    return globalShortcut.register(trimmed, () => {
-      if (pool) {
-        toggleLauncher(pool);
-      }
-    });
+    if (globalShortcut.register(trimmed, launchFromHotkey)) {
+      registeredHotkey = trimmed;
+      // `lunac-core` also writes this, but persisting here keeps the two hosts
+      // (daemon running / daemon down) from disagreeing about the saved combo.
+      writeHotkey(root, trimmed);
+      return true;
+    }
+    if (previous && previous !== trimmed) {
+      globalShortcut.register(previous, launchFromHotkey);
+    }
+    console.warn(`global hotkey registration failed: ${trimmed}`);
+    return false;
   });
   tray = createTray();
 
   const combo = readHotkey(root);
-  if (
-    !globalShortcut.register(combo, () => {
-      if (pool) {
-        toggleLauncher(pool);
-      }
-    })
-  ) {
+  if (globalShortcut.register(combo, launchFromHotkey)) {
+    registeredHotkey = combo;
+  } else {
     console.warn(`global hotkey registration failed: ${combo}`);
   }
-  pool.open("launcher");
+  // v-2 login auto-start: `--background` keeps the launcher hidden at boot so
+  // login is silent; the tray icon and the global hotkey are the entry points.
+  if (!startInBackground) {
+    pool.open("launcher");
+  }
 
   if (isWindowBenchmark) {
     void runWindowBenchmark(pool);
@@ -516,7 +899,9 @@ if (!app.requestSingleInstanceLock()) {
       });
     });
   });
-  app.on("second-instance", () => pool?.open("launcher"));
+  // Item 2: every "show the launcher" entry point goes through the same
+  // focus + visibility notification so the search input always gets the caret.
+  app.on("second-instance", () => showLauncher());
   app.whenReady().then(bootstrap).catch((error) => {
     console.error("electron bootstrap failed:", error);
     if (isSmoke) {
@@ -533,6 +918,8 @@ app.on("will-quit", () => {
   quitting = true;
   globalShortcut.unregisterAll();
   pool?.destroyAll();
+  petController?.close();
+  petController = null;
   daemon?.stop();
   tray?.destroy();
   tray = null;
@@ -543,5 +930,5 @@ app.on("window-all-closed", () => {
 });
 
 app.on("activate", () => {
-  pool?.open("launcher");
+  showLauncher();
 });

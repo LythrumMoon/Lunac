@@ -21,6 +21,16 @@ export interface PetWindowConfig {
   visible?: boolean;
   offsetX?: number;
   offsetY?: number;
+  /** Live2D model name forwarded to `pet/host.html`. */
+  model?: string;
+  /** Static image the host page falls back to when no Live2D model is set. */
+  image?: string;
+  /** Live2D uniform scale (0.4–8); applied in place on the live window. */
+  scale?: number;
+  /** Live2D model rotation in degrees (-180–180). */
+  rotation?: number;
+  /** Live2D parameters to write once (`{ ParamMouthOpenY: 0.8 }`). */
+  params?: Record<string, number>;
 }
 
 export interface PetWindowBounds {
@@ -39,6 +49,15 @@ export interface WorkArea {
 
 export interface PetWindowLike {
   loadFile(file: string): Promise<void> | void;
+  /**
+   * Loads the daemon-served pet host page
+   * (`http://127.0.0.1:<port>/api/pet/host.html?token=...`). Optional so a
+   * minimal fake / older window object stays valid; the controller falls back
+   * to `loadFile(hostPath)` when it is missing.
+   */
+  loadURL?(url: string): Promise<void> | void;
+  /** Runs in the pet page; used to push the config after the page loads. */
+  executeJavaScript?(code: string): Promise<unknown> | void;
   show(): void;
   hide(): void;
   destroy(): void;
@@ -48,6 +67,8 @@ export interface PetWindowLike {
   setAlwaysOnTop(alwaysOnTop: boolean): void;
   setBounds(bounds: PetWindowBounds): void;
   on(event: "closed", listener: () => void): void;
+  /** Fired once the loaded document is ready; optional for the same reason. */
+  once?(event: "ready-to-show" | "did-finish-load", listener: () => void): void;
 }
 
 export type PetWindowFactory = (
@@ -96,6 +117,9 @@ export function petWindowOptions(
       nodeIntegration: false,
       sandbox: false,
       backgroundThrottling: false,
+      // Same switch `WindowPool` uses: the preload reports
+      // `window.lunac.windowKind === "pet"` for the display window.
+      additionalArguments: ["--lunac-window-kind=pet"],
     },
   };
 }
@@ -122,6 +146,12 @@ export interface PetWindowControllerOptions {
   workArea: WorkArea;
   initialConfig?: PetWindowConfig;
   onClosed?: () => void;
+  /**
+   * Called with the window object right after it is created, before the first
+   * `loadFile` / `loadURL`. `index.ts` uses it to mark the window as the pet
+   * display so the preload reports `kind: "pet"`.
+   */
+  configureWindow?: (window: PetWindowLike) => void;
 }
 
 /**
@@ -135,8 +165,10 @@ export class PetWindowController {
   private readonly preload: string;
   private readonly workArea: WorkArea;
   private readonly onClosed?: () => void;
+  private readonly configureWindow?: (window: PetWindowLike) => void;
   private window: PetWindowLike | null = null;
   private config: PetWindowConfig;
+  private pendingLoadUrl: string | null = null;
 
   constructor(options: PetWindowControllerOptions) {
     this.createWindow = options.createWindow;
@@ -144,6 +176,7 @@ export class PetWindowController {
     this.preload = options.preload;
     this.workArea = options.workArea;
     this.onClosed = options.onClosed;
+    this.configureWindow = options.configureWindow;
     this.config = { ...options.initialConfig };
   }
 
@@ -155,8 +188,16 @@ export class PetWindowController {
     return { ...this.config };
   }
 
-  open(): PetWindowLike {
+  /**
+   * `loadUrl` overrides the configured `hostPath`: when the daemon has a
+   * handshake we stream `pet/host.html` straight from its HTTP server so the
+   * Live2D model and the token-guarded assets stay in one place.
+   */
+  open(loadUrl?: string | null): PetWindowLike {
     if (this.window && !this.window.isDestroyed()) {
+      if (loadUrl && this.pendingLoadUrl !== loadUrl) {
+        this.loadInto(this.window, loadUrl);
+      }
       if (this.config.visible !== false && !this.window.isVisible()) {
         this.window.show();
       }
@@ -164,7 +205,13 @@ export class PetWindowController {
     }
     const bounds = positionPetWindow(this.config, this.workArea);
     const window = this.createWindow(petWindowOptions(this.config, this.preload, bounds));
-    window.loadFile(this.hostPath);
+    this.configureWindow?.(window);
+    if (loadUrl && typeof window.loadURL === "function") {
+      this.loadInto(window, loadUrl);
+    } else {
+      this.pendingLoadUrl = null;
+      window.loadFile(this.hostPath);
+    }
     window.on("closed", () => {
       this.window = null;
       this.onClosed?.();
@@ -175,6 +222,15 @@ export class PetWindowController {
       window.show();
     }
     return window;
+  }
+
+  private loadInto(window: PetWindowLike, url: string): void {
+    this.pendingLoadUrl = url;
+    if (typeof window.loadURL === "function") {
+      void window.loadURL(url);
+      return;
+    }
+    window.loadFile(this.hostPath);
   }
 
   close(): void {
@@ -207,6 +263,40 @@ export class PetWindowController {
       }
     }
     return this.currentConfig;
+  }
+
+  /**
+   * Pushes the current config into the loaded pet page so Live2D swaps model /
+   * image immediately instead of on the next window open, and applies live
+   * `scale` / `rotation` in place (no model remount).
+   *
+   * `params` are forwarded one by one as `pin-param` page messages: the page
+   * keeps them in its parameter table, so a debug-slider drag reaches the live
+   * model without touching the persisted per-model dictionary.
+   *
+   * The page exposes `window.__lunacPetApplyConfig`; a false result means the
+   * page has not wired it up (or is not loaded yet) and is not an error.
+   */
+  pushConfig(window: PetWindowLike | null = this.window): boolean {
+    if (!window || window.isDestroyed() || typeof window.executeJavaScript !== "function") {
+      return false;
+    }
+    const payload = JSON.stringify(this.currentConfig).replace(/</g, "\\u003c");
+    const code =
+      `(function(){try{var c=${payload};` +
+      `if(typeof window.__lunacPetApplyConfig!=="function"){return false;}` +
+      `window.__lunacPetApplyConfig(c);` +
+      `if(c.params&&typeof window.__lunacPetDispatchMessage==="function"){` +
+      `for(var k in c.params){if(Object.prototype.hasOwnProperty.call(c.params,k)){` +
+      `var v=Number(c.params[k]);if(isFinite(v)){` +
+      `window.__lunacPetDispatchMessage({type:"pin-param",param:k,value:v});}}}}` +
+      `return true;}catch(e){return false;}})()`;
+    try {
+      void window.executeJavaScript(code);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private applyInteraction(window: PetWindowLike): void {
