@@ -26,41 +26,42 @@
 
 按执行时间正序（分支 `feat/long-horizon-waves`，`a3fc603..HEAD`）：
 
-| Commit | 波次 / 编号 | 摘要与主要 Touch Scope |
-|---|---|---|
-| `a3fc603` | Wave 0 / `A-R1-2` | `crates/lunac-core/src/security_ledger.rs` 改用 `resolve_agent_spawn` + `--agent` |
-| `141aff6` | Wave 0 / `A-R1-3` | `installer-v3/src/lib.rs`、`app-electron/src/main/paths.ts` 移除过期 `agent.exe` 引用 |
-| `1b6d0b2` | Wave 0 / `A-R2-1` | 停止写入旧版 `cache/logs/security-audit.jsonl` 镜像 |
-| `7621916` | Wave 0 / `A-R3-1` | `log.rs` 将 `ensure_open` 与 `writeln!` 合并至单 `SINK` 锁 |
-| `9214b8d` | Wave 0 / `A-R3-2` | AI 相关 HTTP 与 `/ws/{agent,terminal,market}` 路由归因至插件作用域 |
-| `f7c84e0` | Wave 0 / `A-R3-3` | `PLUGIN_SCOPES` 严格白名单与 `error.log` 2 MiB 轮转 |
-| `3507738` | Wave 0 Docs | 回填 `0.2`–`0.7` 状态与哈希 |
-| `47ff4a0` | Wave 0 / `A-R1-1` | `lunac-daemon/Cargo.toml` 新增 `[profile.release]`（`opt-level="z"`, `lto=true`, `codegen-units=1`, `strip="none"`, `tree-sitter*` `opt-level=3`） |
-| `5b6e430` | Wave 0 Test | 对齐 crash report 作用域断言与 `A-R3-3` 白名单 |
-| `516cbf7` | Wave 0 Docs | 记录 `A-R1-1` 体积实测与路线图状态 |
-| `5af6b37` | Wave 1 / `P-SANDBOX-1` | `core-agent/src/sandbox_win.rs`、`r4_preflight`、`r4-zones`、`SKILL.md` 与 `docs/forbidden.md` §禁用 1.1 |
-| `f4cabae` | Wave 1 Docs | 回填 Wave 1 状态与哈希 |
-| `4f85063` | Wave 2 / `P-CLEAN-1` | 三档主机确定性路由与冻结前缀 `ToolGateway` |
-| `4997339` | Wave 2 Docs | 回填 Wave 2 状态与探针指标（里程碑标签 `sync/wave2-clean-sandbox`） |
-| `79f3fae` | Wave 3 / `P-TERM-1` | `portable-pty`、UTF-8/GBK 增量解码、推送流、xterm 插件与 `ToolGateway` PTY 工具 |
-| `549b242` | Wave 3 Docs | 回填 Wave 3 状态与哈希 |
-| `811661f` | Wave 4 / `P-M4-DIFFUSE-1` | 有类型扩散激活、`VecIndexCache` LRU、ONNX 诊断透出与 `SemanticSearch` |
-| `ea3d9c8` | Wave 4 Docs | 回填 Wave 4 状态与实测延迟 |
-| `94c4cde` | Wave 5.1 / `P-UI-CTX-1` | 双槽用量条、对称悬浮胶囊与 `ContextTab.tsx` |
-| `feda231` | Wave 5.1 Docs | 回填 Wave 5.1 完成状态 |
-| `1c71116` | Wave 5.2 / `P-UI-FLOW-1` | `seq` 有序 `TimelineStep` 与 `step_note`/`final_answer` 分离 |
-| `13edf86` | Wave 5.2 Docs | 回填 Wave 5.2 完成状态 |
-| `21b9b32` | Wave 5.3 / `P-UI-NAV-1` | `CardTargetType` 路由、父目录展开高亮、工作区外弹窗与隐藏 `额外` 标签页 |
-| `3679dc8` | Wave 5.3 Docs | 回填 Wave 5.3 完成状态 |
-| `2def6b2` | Wave 6 / `B-PET-1` | `sanitizePetConfig` 保留 `scale`、`rotation` 与 `params` |
-| `38d1fe9` | Wave 6 / `B-PET-2` | 新增 `/api/pet/voice/service`、实时动作派发与 `Super` 热键格式 |
-| `aa69b0e` | Wave 6 / `B-PET-3` | 桌宠 `#chatbar` 与 `/ws/agent/pet` 主机事件桥接 |
-| `3a23e5c` | Wave 6 / `B-UI-1` | 显示器/DPI 变更时动态重算桌宠 `workArea` |
-| `e5902b1` | Wave 6 Docs | 回填 `B-PET-1/2/3` 与 `B-UI-1` |
-| `322a06a` | Wave 6 / `B-CSS-1` | 清理 `tokens.css` 重复的 `.lunac-music__mini*` 规则 |
-| `5f36e22` | Wave 6 / `B-FORB-1` | 修复样式、`PetConsole`、`MusicWindow`、`TuningWindow` 与 `Settings` 的 `forbidden.md` 违规项 |
-| `080e5ca` | Wave 6 Docs | 回填 `B-CSS-1` 与 `B-FORB-1` |
-| `8f7c1f8` | Wave 7 / Fix | 对齐 `crates/lunac-core/src/policy.rs` 默认工作区规则断言，并预计算 `r4-zones` 凭证键与 `Policy` 区域上下文使 Debug P99 降至 `67 us` |
+| Commit | 波次 / 编号 | 文件 / 增删行 | 摘要与主要 Touch Scope |
+|---|---|---|---|
+| `a3fc603` | Wave 0 / `A-R1-2` | 1 files, `+12 / -7` | `crates/lunac-core/src/security_ledger.rs` 改用 `resolve_agent_spawn` + `--agent` |
+| `141aff6` | Wave 0 / `A-R1-3` | 3 files, `+351 / -112` | `installer-v3/src/lib.rs`、`app-electron/src/main/paths.ts` 移除过期 `agent.exe` 引用 |
+| `1b6d0b2` | Wave 0 / `A-R2-1` | 3 files, `+3712 / -32` | 停止写入旧版 `cache/logs/security-audit.jsonl` 镜像 |
+| `7621916` | Wave 0 / `A-R3-1` | 2 files, `+270 / -24` | `log.rs` 将 `ensure_open` 与 `writeln!` 合并至单 `SINK` 锁 |
+| `9214b8d` | Wave 0 / `A-R3-2` | 2 files, `+415 / -15` | AI 相关 HTTP 与 `/ws/{agent,terminal,market}` 路由归因至插件作用域 |
+| `f7c84e0` | Wave 0 / `A-R3-3` | 2 files, `+464 / -195` | `PLUGIN_SCOPES` 严格白名单与 `error.log` 2 MiB 轮转 |
+| `3507738` | Wave 0 Docs | 1 file, `+880 / -0` | 回填 `0.2`–`0.7` 状态与哈希 |
+| `47ff4a0` | Wave 0 / `A-R1-1` | 1 file, `+28 / -0` | `lunac-daemon/Cargo.toml` 新增 `[profile.release]`（`opt-level="z"`, `lto=true`, `codegen-units=1`, `strip="none"`, `tree-sitter*` `opt-level=3`） |
+| `5b6e430` | Wave 0 Test | 1 file, `+4 / -1` | 对齐 crash report 作用域断言与 `A-R3-3` 白名单 |
+| `516cbf7` | Wave 0 Docs | 1 file, `+2 / -2` | 记录 `A-R1-1` 体积实测与路线图状态 |
+| `5af6b37` | Wave 1 / `P-SANDBOX-1` | 6 files, `+2601 / -156` | `core-agent/src/sandbox_win.rs`、`r4_preflight`、`r4-zones`、`SKILL.md` 与 `docs/forbidden.md` §禁用 1.1 |
+| `f4cabae` | Wave 1 Docs | 1 file, `+1 / -1` | 回填 Wave 1 状态与哈希 |
+| `4f85063` | Wave 2 / `P-CLEAN-1` | 4 files, `+19455 / -93` | 三档主机确定性路由与冻结前缀 `ToolGateway` |
+| `4997339` | Wave 2 Docs | 1 file, `+1 / -1` | 回填 Wave 2 状态与探针指标（里程碑标签 `sync/wave2-clean-sandbox`） |
+| `79f3fae` | Wave 3 / `P-TERM-1` | 11 files, `+4442 / -1199` | `portable-pty`、UTF-8/GBK 增量解码、推送流、xterm 插件与 `ToolGateway` PTY 工具 |
+| `549b242` | Wave 3 Docs | 1 file, `+1 / -1` | 回填 Wave 3 状态与哈希 |
+| `811661f` | Wave 4 / `P-M4-DIFFUSE-1` | 4 files, `+6943 / -2` | 有类型扩散激活、`VecIndexCache` LRU、ONNX 诊断透出与 `SemanticSearch` |
+| `ea3d9c8` | Wave 4 Docs | 1 file, `+1 / -1` | 回填 Wave 4 状态与实测延迟 |
+| `94c4cde` | Wave 5.1 / `P-UI-CTX-1` | 8 files, `+3585 / -243` | 双槽用量条、对称悬浮胶囊与 `ContextTab.tsx` |
+| `feda231` | Wave 5.1 Docs | 1 file, `+1 / -1` | 回填 Wave 5.1 完成状态 |
+| `1c71116` | Wave 5.2 / `P-UI-FLOW-1` | 6 files, `+1875 / -69` | `seq` 有序 `TimelineStep` 与 `step_note`/`final_answer` 分离 |
+| `13edf86` | Wave 5.2 Docs | 1 file, `+1 / -1` | 回填 Wave 5.2 完成状态 |
+| `21b9b32` | Wave 5.3 / `P-UI-NAV-1` | 7 files, `+1255 / -57` | `CardTargetType` 路由、父目录展开高亮、工作区外弹窗与隐藏 `额外` 标签页 |
+| `3679dc8` | Wave 5.3 Docs | 1 file, `+1 / -1` | 回填 Wave 5.3 完成状态 |
+| `2def6b2` | Wave 6 / `B-PET-1` | 3 files, `+622 / -29` | `sanitizePetConfig` 保留 `scale`、`rotation` 与 `params` |
+| `38d1fe9` | Wave 6 / `B-PET-2` | 8 files, `+3367 / -414` | 新增 `/api/pet/voice/service`、实时动作派发与 `Super` 热键格式 |
+| `aa69b0e` | Wave 6 / `B-PET-3` | 7 files, `+376 / -11` | 桌宠 `#chatbar` 与 `/ws/agent/pet` 主机事件桥接 |
+| `3a23e5c` | Wave 6 / `B-UI-1` | 3 files, `+57 / -1` | 显示器/DPI 变更时动态重算桌宠 `workArea` |
+| `e5902b1` | Wave 6 Docs | 1 file, `+4 / -4` | 回填 `B-PET-1/2/3` 与 `B-UI-1` |
+| `322a06a` | Wave 6 / `B-CSS-1` | 2 files, `+900 / -48` | 清理 `tokens.css` 重复的 `.lunac-music__mini*` 规则 |
+| `5f36e22` | Wave 6 / `B-FORB-1` | 13 files, `+6358 / -749` | 修复样式、`PetConsole`、`MusicWindow`、`TuningWindow` 与 `Settings` 的 `forbidden.md` 违规项 |
+| `080e5ca` | Wave 6 Docs | 1 file, `+2 / -2` | 回填 `B-CSS-1` 与 `B-FORB-1` |
+| `8f7c1f8` | Wave 7 / Fix | 2 files, `+166 / -69` | 对齐 `crates/lunac-core/src/policy.rs` 默认工作区规则断言，并预计算 `r4-zones` 凭证键与 `Policy` 区域上下文使 Debug P99 降至 `67 us` |
+| `11740b3` | Wave 7.1 Docs | 2 files, `+124 / -1` | 交付 Wave 7 终审报告并回填路线图 7.1 |
 
 ---
 
@@ -121,3 +122,40 @@
 - **Wave 5 UI 演进完成**：`3679dc8`（`docs(wave5.3): record P-UI-NAV-1 commit and verification`）
 - **Wave 6 桌宠与红线清零完成**：`080e5ca`（`docs(wave6): record B-CSS-1 and B-FORB-1 commits and verification`）
 - **Wave 7 最终代码收敛**：`8f7c1f8`（`fix(wave7): align default-workspace policy test and precompute r4-zones/policy paths for <1ms P99`）
+
+---
+
+## 8. 技术总指导（Gemini 4 Neon）最终回顾与验收签字（Wave 7.2）
+
+### 8.1 独立复核与四维终审结论
+
+总指导基于本报告及 `git log --shortstat`、`git show --stat` 与 `app-electron` 源码静态抽检，完成以下四维终审：
+
+1. **报告规范性与可追溯性（通过，已补全 1 项表格列）**
+   - 7 大必填章节齐全，所有 commit 哈希与 `sync/wave2-clean-sandbox`（指向 `4997339ce233d004fe5b9fa752176861c83e6e54`）均与仓库历史一致；
+   - 复核发现原第 2 章表格缺少 `docs/BACKEND-EVOLUTION-ROADMAP.md` §7.1 要求的「修改文件数 / 增删行」列，已在本轮终审同步按 `git log --shortstat` 实测值补全。
+2. **架构一致性（通过）**
+   - 路径与进程解析统一收敛至 `resolve_agent_spawn --agent`、安全分区表统一收敛至 `r4-zones`、终端会话与扩展能力统一收敛至冻结前缀 `ToolGateway`，无旧逻辑双副本残留；
+   - 注：部分 Wave 提交（如 `4f85063`、`811661f`、`5af6b37`、`5f36e22`）增行较大，经 `git show --stat` 核查系原工作区未跟踪/既有核心文件在对应波次被首次纳入跟踪所致，均位于对应波次职责域内。
+3. **安全边界（通过）**
+   - `sandbox_win.rs` Job Object 限额、`r4_preflight` 全工具前置拦截与 `tool_result` 尾部诚实降级均符合 Wave 1 架构设计；
+   - `8f7c1f8` 对 `red_team_11` 的优化采用 `Context::new` 预计算凭证键与有界缓存，未放宽阈值、未绕过 `red_team_03` NTFS Junction 逃逸校验，Debug 模式 P99 实测 `67 us`（`< 1,000 us`）。
+4. **性能指标、用户体验与红线合规（通过）**
+   - Release 体积 `45.04 MB`（-51.7%）、`CleanCore` 首轮 token `1,105`（-92.8%，`drift_count = 0`）、M4 扩散检索 P50 `2.68 ms` / P95 `3.12 ms` 均达标；
+   - 独立静态抽检复核 `app-electron/src/renderer`：原生 `<select>` 标签 **0** 处（仅注释提及）、`scrollbar-width`/`scrollbar-color` **0** 处、`MusicWindow.tsx` `scrollIntoView` **0** 处，`::-webkit-scrollbar*` 仅存 `tokens.css:208-223` 唯一全局主题声明。
+
+### 8.2 第 6 章待裁决事项正式决议
+
+1. **工作区原有未提交基线（Pre-existing Dirty Baseline）**：**裁决——合入 `main` 前须先清理构建/运行态残留并隔离基线**。
+   - 不得将 `lunac-daemon/state/`、`crates/r4-zones/target/` 等运行态/构建产物带入仓库；
+   - 合入 `main` 前，请先对剩余未提交的合法业务基线执行独立提交归档或 `git stash --include-untracked` 隔离，再将 `feat/long-horizon-waves` 以干净工作树合入 `main`。
+2. **`tokens.css` 全局 `webkit_scrollbar_rules=4`**：**裁决——批准维持**。
+   - 符合 `docs/forbidden.md` §14 规范（禁止 `scrollbar-width`/`scrollbar-color`，以唯一全局 `::-webkit-scrollbar` 保证 Chromium 滚动条主题生效），局部容器覆写已清零。
+3. **16 项 `#[ignore]` 集成测试**：**裁决——开发态验收放行，列为发版前实机冒烟门禁**。
+   - 当前开发阶段不阻塞合入；在 `D:\Lunac-2` 完成 Release 打包后、对外发版前，须补跑一次覆盖 `live_spawn_emits_stream_json` 等实机依赖用例的 `--ignored` 冒烟。
+
+### 8.3 验收签字
+
+- **验收结论**：**通过（Approved — 准予按 8.2 第 1 条基线清理要求合入 `main`）**
+- **签字角色**：Gemini 4 Neon（技术总指导）
+- **签字日期**：2026-12-13
