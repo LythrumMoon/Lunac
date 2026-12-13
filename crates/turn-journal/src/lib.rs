@@ -62,6 +62,19 @@ pub enum ToolBegin {
     Committed(ToolRecord),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RuntimeMetrics {
+    pub stream_reconnect_count: u64,
+    pub stream_reconnect_success_count: u64,
+    pub turn_resume_count: u64,
+    pub recovery_latency_ms: u64,
+    pub duplicate_tool_call_blocked: u64,
+    pub mid_turn_steer_count: u64,
+    pub steer_apply_latency_ms: u64,
+    pub unclean_exit_count: u64,
+    pub unfinished_runs_count: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunSnapshot {
     pub run: RunRecord,
@@ -132,6 +145,11 @@ impl Journal {
                 created_at   INTEGER NOT NULL,
                 updated_at   INTEGER NOT NULL,
                 PRIMARY KEY (run_id, tool_call_id)
+            );
+            CREATE TABLE IF NOT EXISTS turn_metrics (
+                metric_key   TEXT PRIMARY KEY,
+                metric_val   INTEGER NOT NULL DEFAULT 0,
+                updated_at   INTEGER NOT NULL
             );
             ",
         )
@@ -230,8 +248,14 @@ impl Journal {
         match record {
             None => Err("turn-journal: tool row vanished after insert".to_string()),
             Some(_record) if inserted == 1 => Ok(ToolBegin::New),
-            Some(record) if record.status == "committed" => Ok(ToolBegin::Committed(record)),
-            Some(record) => Ok(ToolBegin::Pending(record)),
+            Some(record) if record.status == "committed" => {
+                let _ = Self::bump_metric_locked(&guard, "duplicate_tool_call_blocked", 1);
+                Ok(ToolBegin::Committed(record))
+            }
+            Some(record) => {
+                let _ = Self::bump_metric_locked(&guard, "duplicate_tool_call_blocked", 1);
+                Ok(ToolBegin::Pending(record))
+            }
         }
     }
 
@@ -402,6 +426,74 @@ impl Journal {
             events,
             tools,
         })
+    }
+
+    fn bump_metric_locked(conn: &Connection, key: &str, delta: u64) -> Result<(), String> {
+        conn.execute(
+            "INSERT INTO turn_metrics (metric_key, metric_val, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(metric_key) DO UPDATE SET
+               metric_val = metric_val + excluded.metric_val,
+               updated_at = excluded.updated_at",
+            params![key, delta as i64, now_ms() as i64],
+        )
+        .map_err(|e| format!("turn-journal: bump_metric: {e}"))?;
+        Ok(())
+    }
+
+    pub fn inc_metric(&self, key: &str, delta: u64) -> Result<(), String> {
+        let guard = self.lock()?;
+        Self::bump_metric_locked(&guard, key, delta)
+    }
+
+    pub fn set_metric(&self, key: &str, value: u64) -> Result<(), String> {
+        self.lock()?
+            .execute(
+                "INSERT INTO turn_metrics (metric_key, metric_val, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(metric_key) DO UPDATE SET
+                   metric_val = excluded.metric_val,
+                   updated_at = excluded.updated_at",
+                params![key, value as i64, now_ms() as i64],
+            )
+            .map_err(|e| format!("turn-journal: set_metric: {e}"))?;
+        Ok(())
+    }
+
+    pub fn runtime_metrics(&self) -> Result<RuntimeMetrics, String> {
+        let guard = self.lock()?;
+        let mut metrics = RuntimeMetrics::default();
+        let mut stmt = guard
+            .prepare("SELECT metric_key, metric_val FROM turn_metrics")
+            .map_err(|e| format!("turn-journal: metrics prepare: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))
+            })
+            .map_err(|e| format!("turn-journal: metrics query: {e}"))?;
+        for row in rows {
+            let (key, val) = row.map_err(|e| format!("turn-journal: metrics row: {e}"))?;
+            match key.as_str() {
+                "stream_reconnect_count" => metrics.stream_reconnect_count = val,
+                "stream_reconnect_success_count" => metrics.stream_reconnect_success_count = val,
+                "turn_resume_count" => metrics.turn_resume_count = val,
+                "recovery_latency_ms" => metrics.recovery_latency_ms = val,
+                "duplicate_tool_call_blocked" => metrics.duplicate_tool_call_blocked = val,
+                "mid_turn_steer_count" => metrics.mid_turn_steer_count = val,
+                "steer_apply_latency_ms" => metrics.steer_apply_latency_ms = val,
+                "unclean_exit_count" => metrics.unclean_exit_count = val,
+                _ => {}
+            }
+        }
+        let unfinished: i64 = guard
+            .query_row(
+                "SELECT COUNT(*) FROM turn_runs WHERE state IN ('running', 'suspended')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        metrics.unfinished_runs_count = unfinished.max(0) as u64;
+        Ok(metrics)
     }
 
     pub fn unfinished_runs(&self) -> Result<Vec<RunRecord>, String> {

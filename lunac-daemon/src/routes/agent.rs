@@ -360,6 +360,35 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
             .unwrap_or("");
         return subagent_dispatch(root, method, tail, target, body);
     }
+    if head == "runtime" {
+        let tail = rest
+            .strip_prefix("runtime")
+            .unwrap_or("")
+            .strip_prefix('/')
+            .unwrap_or("");
+        if method == "GET" && tail == "metrics" {
+            let path = root.join("state").join("chat.db");
+            return match turn_journal::Journal::open(&path) {
+                Ok(journal) => match journal.runtime_metrics() {
+                    Ok(m) => Response::ok(json!({
+                        "ok": true,
+                        "stream_reconnect_count": m.stream_reconnect_count,
+                        "stream_reconnect_success_count": m.stream_reconnect_success_count,
+                        "turn_resume_count": m.turn_resume_count,
+                        "recovery_latency_ms": m.recovery_latency_ms,
+                        "duplicate_tool_call_blocked": m.duplicate_tool_call_blocked,
+                        "mid_turn_steer_count": m.mid_turn_steer_count,
+                        "steer_apply_latency_ms": m.steer_apply_latency_ms,
+                        "unclean_exit_count": m.unclean_exit_count,
+                        "unfinished_runs_count": m.unfinished_runs_count,
+                    })),
+                    Err(error) => Response::error("500 Internal Server Error", error),
+                },
+                Err(error) => Response::error("500 Internal Server Error", error),
+            };
+        }
+        return Response::error("404 Not Found", "unknown runtime action");
+    }
     if head == "runs" {
         let tail = rest
             .strip_prefix("runs")
@@ -439,6 +468,40 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
                 }
             }
             send(root, &slot, body, false)
+        }
+        ("POST", "steer") => {
+            let started = std::time::Instant::now();
+            let value = match body_json(body) {
+                Ok(value) => value,
+                Err(error) => return Response::error("400 Bad Request", error),
+            };
+            let message = value
+                .get("message")
+                .or_else(|| value.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if message.is_empty() {
+                return Response::error("400 Bad Request", "message is required");
+            }
+            let payload = json!({
+                "type": "steer",
+                "message": format!("<steering_message>{message}</steering_message>"),
+            })
+            .to_string();
+            let delivered = agent::send_slot(&slot, &payload).is_ok();
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let db_path = root.join("state").join("chat.db");
+            if let Ok(journal) = turn_journal::Journal::open(&db_path) {
+                let _ = journal.inc_metric("mid_turn_steer_count", 1);
+                let _ = journal.set_metric("steer_apply_latency_ms", latency_ms);
+            }
+            Response::ok(json!({
+                "ok": true,
+                "slot": slot,
+                "delivered": delivered,
+                "steer_apply_latency_ms": latency_ms,
+            }))
         }
         ("POST", "resume-run") => {
             let value = match body_json(body) {
@@ -1072,6 +1135,96 @@ mod tests {
             .as_array()
             .expect("children array")
             .is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// M7: the resilience metrics route must expose every counter the gate
+    /// scrapes, and a mid-turn steer must be accepted (and counted) even when
+    /// the slot is not running, so the daemon can report the attempt.
+    #[test]
+    fn runtime_metrics_and_steer_report_m7_fields() {
+        let root = temp_root("m7-runtime");
+        // Seed a journal with non-default M7 counters to prove the route reads
+        // the persisted values rather than only echoing defaults.
+        let db_path = root.join("state").join("chat.db");
+        let journal = turn_journal::Journal::open(&db_path).expect("open journal");
+        journal
+            .inc_metric("stream_reconnect_count", 3)
+            .expect("inc reconnect");
+        journal
+            .inc_metric("stream_reconnect_success_count", 2)
+            .expect("inc reconnect success");
+        journal
+            .inc_metric("turn_resume_count", 1)
+            .expect("inc resume");
+        journal
+            .set_metric("recovery_latency_ms", 42)
+            .expect("set recovery latency");
+        journal
+            .inc_metric("duplicate_tool_call_blocked", 4)
+            .expect("inc duplicate");
+        journal
+            .inc_metric("unclean_exit_count", 1)
+            .expect("inc unclean");
+        drop(journal);
+
+        let response = dispatch(
+            &root,
+            "GET",
+            "runtime/metrics",
+            "/api/agent/runtime/metrics",
+            b"",
+        );
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let metrics: Value = serde_json::from_str(&response.body).expect("metrics JSON");
+        assert_eq!(metrics["ok"], true);
+        assert_eq!(metrics["stream_reconnect_count"], 3);
+        assert_eq!(metrics["stream_reconnect_success_count"], 2);
+        assert_eq!(metrics["turn_resume_count"], 1);
+        assert_eq!(metrics["recovery_latency_ms"], 42);
+        assert_eq!(metrics["duplicate_tool_call_blocked"], 4);
+        assert_eq!(metrics["unclean_exit_count"], 1);
+        assert_eq!(metrics["mid_turn_steer_count"], 0);
+        assert_eq!(metrics["steer_apply_latency_ms"], 0);
+        assert_eq!(metrics["unfinished_runs_count"], 0);
+
+        // Steer must succeed (ok:true) and record the metric even though no
+        // agent process is attached, so `delivered` is false but counted.
+        let steer_body = json!({ "message": "focus on the failing test" }).to_string();
+        let steer = dispatch(
+            &root,
+            "POST",
+            "main/steer",
+            "/api/agent/main/steer",
+            steer_body.as_bytes(),
+        );
+        assert_eq!(steer.status, "200 OK", "{}", steer.body);
+        let steer_json: Value = serde_json::from_str(&steer.body).expect("steer JSON");
+        assert_eq!(steer_json["ok"], true);
+        assert_eq!(steer_json["slot"], "main");
+        assert!(steer_json["steer_apply_latency_ms"].is_u64());
+
+        // The steer counter is now visible through the metrics route.
+        let after = dispatch(
+            &root,
+            "GET",
+            "runtime/metrics",
+            "/api/agent/runtime/metrics",
+            b"",
+        );
+        let after_json: Value = serde_json::from_str(&after.body).expect("metrics JSON");
+        assert_eq!(after_json["mid_turn_steer_count"], 1);
+
+        // An empty steering message is rejected before it can reach a live run.
+        let empty = dispatch(
+            &root,
+            "POST",
+            "main/steer",
+            "/api/agent/main/steer",
+            b"{}",
+        );
+        assert_eq!(empty.status, "400 Bad Request", "{}", empty.body);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

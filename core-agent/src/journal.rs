@@ -105,6 +105,7 @@ impl Drop for TurnGuard {
                 &json!({ "reason": "process_exit" }).to_string(),
             );
             let _ = journal.finish_run(&self.run_id, "suspended");
+            let _ = journal.inc_metric("unclean_exit_count", 1);
         }
         set_current(None);
     }
@@ -158,7 +159,31 @@ pub fn tool_fail(tool_call_id: &str, reason: &str) {
 }
 
 pub fn resume_snapshot(run_id: &str) -> Option<RunSnapshot> {
-    journal()?.load_run(run_id).ok()
+    let started = std::time::Instant::now();
+    let j = journal()?;
+    let snap = j.load_run(run_id).ok()?;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let _ = j.inc_metric("turn_resume_count", 1);
+    let _ = j.set_metric("recovery_latency_ms", elapsed_ms);
+    Some(snap)
+}
+
+#[allow(dead_code)]
+pub fn record_stream_reconnect(succeeded: bool) {
+    if let Some(j) = journal() {
+        let _ = j.inc_metric("stream_reconnect_count", 1);
+        if succeeded {
+            let _ = j.inc_metric("stream_reconnect_success_count", 1);
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn record_steer(latency_ms: u64) {
+    if let Some(j) = journal() {
+        let _ = j.inc_metric("mid_turn_steer_count", 1);
+        let _ = j.set_metric("steer_apply_latency_ms", latency_ms);
+    }
 }
 
 /// The latest full-history checkpoint in a run (used by `--resume-run`).
