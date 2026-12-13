@@ -1890,7 +1890,9 @@ pub fn tool_gateway_def() -> Value {
         "description": "Frozen-prefix tool gateway. The top-level tools array never changes \
             mid-session; use op=\"help\" with a tool name to read that tool's schema, then \
             op=\"call\" with tool + args to execute it through the same R4 policy and OS sandbox \
-            kernel as a direct call. Never call ToolGateway recursively.",
+            kernel as a direct call. External MCP tools live behind the \"mcp:\" namespace: \
+            op=\"help\", tool=\"mcp\" lists the compact catalog; op=\"help\", tool=\"mcp:<name>\" \
+            returns that tool's full JSON schema. Never call ToolGateway recursively.",
         "input_schema": {
             "type": "object",
             "properties": {

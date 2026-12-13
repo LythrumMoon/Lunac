@@ -58,7 +58,13 @@ pub mod semantic_index;
 // R3（2026-12-09）：日志分级（logs/app/ 与 logs/plugins/<id>/）与线程局部
 // `PLUGIN_SCOPE` 的唯一实现；daemon 路由层直接使用。
 pub mod log;
-mod mcp_bridge;
+// M11（2026-12-13）：MCP 懒加载 supervisor 的探针数据源（`GET /api/core/mcp/metrics`）。
+// agent 侧 supervisor 把快照写到 `<root>/state/mcp-metrics.json`，daemon 路由只读它，
+// 进程内没有快照时退回本模块的原子计数（全 0）。
+pub mod mcp_bridge;
+// M11（2026-12-13）：按工作区复用的常驻 LSP 池 + 500ms 增量诊断闭环。
+// 自动发现 PATH 上的 rust-analyzer / typescript-language-server，未安装时零报错降级。
+pub mod lsp_pool;
 pub mod mcp_config;
 mod media_lib;
 pub mod memo;
