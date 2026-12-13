@@ -1096,6 +1096,7 @@ pub fn semantic_search(root: &Path, body: &[u8]) -> Response {
                 "ok": true,
                 "results": results,
                 "latencyMs": latency_ms,
+                "diffusionLatencyMs": semantic_index::last_diffusion_latency_ms(),
                 "fallbackToBm25": fallback,
             }))
         }
@@ -1863,6 +1864,16 @@ mod tests {
             "{}",
             response.body
         );
+        assert!(
+            value["diffusion_latency_ms"].is_number(),
+            "{}",
+            response.body
+        );
+        assert!(
+            value.get("last_onnx_error").is_some(),
+            "SemanticMetrics must expose last_onnx_error: {}",
+            response.body
+        );
 
         let response = super::super::dispatch(
             &root,
@@ -1874,6 +1885,7 @@ mod tests {
         let value: Value = serde_json::from_str(&response.body).expect("json");
         assert_eq!(value["ok"], true, "{}", response.body);
         assert!(value["latencyMs"].is_u64(), "{}", response.body);
+        assert!(value["diffusionLatencyMs"].is_number(), "{}", response.body);
         assert!(value["fallbackToBm25"].is_boolean(), "{}", response.body);
         let results = value["results"].as_array().expect("results array");
         assert!(!results.is_empty(), "{}", response.body);

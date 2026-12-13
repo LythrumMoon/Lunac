@@ -909,6 +909,37 @@ pub fn defs(disallowed: &[String]) -> Vec<Value> {
             }
         }),
         json!({
+            "name": "SemanticSearch",
+            "description": "Search the local semantic index (code chunks + long-term memory) with \
+                the desktop daemon's hybrid retrieval: in-RAM int8 vector cosine + Okapi BM25 + \
+                RRF, plus typed spreading activation across same-file / calls / defines / imports \
+                / memory links. Use it when the user asks a conceptual or Chinese natural-language \
+                question whose exact words may not appear in the source (\"where is the audio \
+                anti-clipping smoothing done?\" / \"上次怎么修的权限报错\"). Unlike SessionSearch \
+                (past conversations) this searches the CURRENT workspace source and `mind.db` \
+                memories. Read-only: it only calls the local daemon on 127.0.0.1. If the daemon \
+                env vars are missing the tool returns a structured hint instead of guessing.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Natural-language or keyword query. Chinese works; synonyms are expanded locally."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum hits to return (default 10, max 50)"
+                    },
+                    "source": {
+                        "type": "string",
+                        "enum": ["code", "memory"],
+                        "description": "Optional source filter: code = workspace source chunks; memory = mind.db long-term memories. Omit to search both."
+                    }
+                },
+                "required": ["query"]
+            }
+        }),
+        json!({
             "name": "Agent",
             "description": "Launch a subagent: an isolated assistant instance with its OWN \
                 context window that works on ONE self-contained task using the same tools, \
@@ -2761,6 +2792,9 @@ pub fn run(ctx: &Ctx, name: &str, input: &Value) -> Result<String, String> {
         "PowerShell" => powershell(ctx, input),
         "Glob" => glob(ctx, input),
         "Grep" => grep(ctx, input),
+        // Wave 4 P-M4-DIFFUSE-1：语义检索只读本地 daemon（int8 + BM25 + 墨滴扩散）。
+        // 免审批 / 只读档放行，与 `SessionSearch` 同级；不属于 MCP 桥工具。
+        "SemanticSearch" => semantic_search(input),
         "WebSearch" => web_search(input),
         "WebFetch" => webfetch(input),
         // WebBrowser（2026-10-23，A13 最后一项）：**外部网络出口** —— 起本机无头 Edge/Chrome
@@ -7119,6 +7153,181 @@ fn deepseek_search(query: &str, count: usize, key: &str) -> Result<Vec<SearchHit
     ))
 }
 
+/// 读取宿主注入的 daemon 环境变量；空白值视为未设置。
+fn daemon_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// `SemanticSearch`：调用本地 daemon 的 `/api/core/semantic/search`。
+///
+/// 只读、免审批；daemon 未启动 / 环境变量缺失时返回**结构化提示**而不是硬错误，
+/// 模型可以直接把「需要宿主先启动 daemon」转述给用户。
+fn semantic_search(input: &Value) -> Result<String, String> {
+    let port = daemon_env("LUNAC_DAEMON_PORT");
+    let token = daemon_env("LUNAC_DAEMON_TOKEN");
+    semantic_search_with_daemon(input, port.as_deref(), token.as_deref())
+}
+
+/// 可测试的 `SemanticSearch` 核心：daemon 地址与 token 由调用方注入。
+fn semantic_search_with_daemon(
+    input: &Value,
+    port: Option<&str>,
+    token: Option<&str>,
+) -> Result<String, String> {
+    let query = input
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if query.is_empty() {
+        return Err("SemanticSearch requires a non-empty \"query\"".into());
+    }
+    let limit = input
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(10)
+        .clamp(1, 50);
+    let source = input
+        .get("source")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(source) = source {
+        if !source.eq_ignore_ascii_case("code") && !source.eq_ignore_ascii_case("memory") {
+            return Err("SemanticSearch \"source\" must be \"code\" or \"memory\"".into());
+        }
+    }
+    let port = port.map(str::trim).filter(|value| !value.is_empty());
+    let token = token.map(str::trim).filter(|value| !value.is_empty());
+    let (Some(port), Some(token)) = (port, token) else {
+        let mut missing: Vec<&str> = Vec::new();
+        if port.is_none() {
+            missing.push("LUNAC_DAEMON_PORT");
+        }
+        if token.is_none() {
+            missing.push("LUNAC_DAEMON_TOKEN");
+        }
+        return Ok(json!({
+            "ok": false,
+            "error": "daemon_env_unset",
+            "missing": missing,
+            "hint": "SemanticSearch needs the local Lunac daemon, but its host environment \
+                     variables are not set in this agent process. Start the desktop app (or \
+                     lunac-daemon) and retry; the host injects LUNAC_DAEMON_PORT and \
+                     LUNAC_DAEMON_TOKEN automatically.",
+        })
+        .to_string());
+    };
+    if !port.chars().all(|ch| ch.is_ascii_digit()) {
+        return Ok(json!({
+            "ok": false,
+            "error": "daemon_port_invalid",
+            "hint": "LUNAC_DAEMON_PORT must be a numeric TCP port (e.g. 38471).",
+            "value": port,
+        })
+        .to_string());
+    }
+    let url = format!("http://127.0.0.1:{port}/api/core/semantic/search");
+    let mut body = json!({ "query": query, "limit": limit });
+    if let Some(source) = source {
+        body["source"] = json!(source.to_ascii_lowercase());
+    }
+    let client = http_client(10)?;
+    let response = client
+        .post(&url)
+        .header(reqwest::header::AUTHORIZATION.as_str(), format!("Bearer {token}"))
+        .json(&body)
+        .send()
+        .map_err(|error| {
+            format!(
+                "SemanticSearch could not reach the local daemon at {url}: {error}. \
+                 Is lunac-daemon running?"
+            )
+        })?;
+    let status = response.status();
+    let (text, _truncated) = read_body_capped(response, 4 * 1024 * 1024)?;
+    if !status.is_success() {
+        return Err(format!(
+            "SemanticSearch daemon returned HTTP {status}: {}",
+            crate::log::truncate_chars(text.trim(), 800)
+        ));
+    }
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|error| format!("SemanticSearch daemon returned non-JSON: {error}"))?;
+    Ok(format_semantic_search_results(query, source, &value))
+}
+
+/// 把 daemon 的 `{ results: [SearchHit...], latencyMs, fallbackToBm25 }` 排版成模型可读文本。
+fn format_semantic_search_results(query: &str, source: Option<&str>, value: &Value) -> String {
+    let results = value
+        .get("results")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let latency = value.get("latencyMs").and_then(Value::as_u64).unwrap_or(0);
+    let diffusion = value
+        .get("diffusionLatencyMs")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let fallback = value
+        .get("fallbackToBm25")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let source_note = source
+        .map(|value| format!(" (source={value})"))
+        .unwrap_or_default();
+    if results.is_empty() {
+        return format!(
+            "No semantic matches for \"{query}\"{source_note}. \
+             daemon {latency} ms; diffusion {diffusion:.2} ms; fallback_to_bm25={fallback}."
+        );
+    }
+    let mut out = format!(
+        "Semantic matches for \"{query}\"{source_note}: {} result(s); \
+         daemon {latency} ms; diffusion {diffusion:.2} ms; fallback_to_bm25={fallback}.\n",
+        results.len()
+    );
+    for (index, hit) in results.iter().enumerate() {
+        let path = hit.get("path").and_then(Value::as_str).unwrap_or("?");
+        let symbol = hit.get("symbol").and_then(Value::as_str).unwrap_or("");
+        let source_kind = hit
+            .get("source_kind")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let start = hit.get("start_line").and_then(Value::as_u64).unwrap_or(0);
+        let end = hit.get("end_line").and_then(Value::as_u64).unwrap_or(0);
+        let score = hit.get("rrf_score").and_then(Value::as_f64).unwrap_or(0.0);
+        let snippet = hit
+            .get("snippet")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .replace(['\r', '\n'], " ");
+        let location = if start > 0 {
+            format!("{path}:{start}-{end}")
+        } else {
+            path.to_string()
+        };
+        out.push_str(&format!(
+            "{}. [{source_kind}] {location} (rrf {score:.4})",
+            index + 1
+        ));
+        if !symbol.is_empty() {
+            out.push_str(&format!(" — {symbol}"));
+        }
+        out.push('\n');
+        if !snippet.is_empty() {
+            out.push_str(&format!(
+                "   {}\n",
+                crate::log::truncate_chars(&snippet, 240)
+            ));
+        }
+    }
+    out.trim_end().to_string()
+}
+
 /// 统一的 HTTP 客户端（超时由调用方给；重定向上限与 WebFetch 一致）
 fn http_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
@@ -10713,6 +10922,79 @@ mod tests {
         }
     }
 
+    // ── Wave 4 P-M4-DIFFUSE-1：SemanticSearch 只走 ToolGateway ──────
+
+    #[test]
+    fn semantic_search_tool_schema_help_and_gateway_dispatch() {
+        let all = defs(&[]);
+        let def = all
+            .iter()
+            .find(|def| def["name"] == "SemanticSearch")
+            .expect("SemanticSearch must be in the built-in registry");
+        assert_eq!(def["input_schema"]["required"], json!(["query"]));
+        assert_eq!(
+            def["input_schema"]["properties"]["source"]["enum"],
+            json!(["code", "memory"])
+        );
+        assert_eq!(
+            def["input_schema"]["properties"]["limit"]["type"],
+            "integer"
+        );
+        assert!(
+            tool_gateway_help("SemanticSearch").is_some(),
+            "ToolGateway(op=help) must expose SemanticSearch"
+        );
+        assert!(
+            !crate::harness::CLEAN_CORE_TOOL_NAMES.contains(&"SemanticSearch"),
+            "SemanticSearch must NOT bloat the frozen CleanCore top-level array"
+        );
+        let mut clean = defs(&[]);
+        crate::harness::ToolProfile::CleanCore.retain(&mut clean);
+        assert!(
+            !names(&clean).contains(&"SemanticSearch".to_string()),
+            "SemanticSearch leaked into CleanCore's frozen prefix"
+        );
+
+        // daemon 环境变量未设置：ToolGateway(op=call) 必须真正落到 SemanticSearch，
+        // 并返回结构化提示（而不是 "Unknown tool" 或网络错误）。
+        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let saved_port = std::env::var("LUNAC_DAEMON_PORT").ok();
+        let saved_token = std::env::var("LUNAC_DAEMON_TOKEN").ok();
+        std::env::remove_var("LUNAC_DAEMON_PORT");
+        std::env::remove_var("LUNAC_DAEMON_TOKEN");
+        let ctx = test_ctx();
+        let out = run(
+            &ctx,
+            "ToolGateway",
+            &json!({
+                "op": "call",
+                "tool": "SemanticSearch",
+                "args": { "query": "音频防爆音平滑" }
+            }),
+        )
+        .expect("ToolGateway call must reach SemanticSearch");
+        restore_env("LUNAC_DAEMON_PORT", saved_port);
+        restore_env("LUNAC_DAEMON_TOKEN", saved_token);
+        assert!(out.contains("daemon_env_unset"), "{out}");
+        assert!(out.contains("LUNAC_DAEMON_PORT"), "{out}");
+
+        // 参数校验：source 只接受 code / memory。
+        let bad = semantic_search_with_daemon(
+            &json!({ "query": "x", "source": "bogus" }),
+            None,
+            None,
+        )
+        .expect_err("bogus source must be rejected");
+        assert!(bad.contains("source"), "{bad}");
+    }
+
+    fn restore_env(name: &str, value: Option<String>) {
+        match value {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+    }
+
     #[test]
     fn terminal_line_editor_and_ansi_snapshot_are_clean() {
         let mut line = String::new();
@@ -11551,10 +11833,11 @@ mod tests {
         // M2：默认再 +3 件代码符号工具（CodeOutline / FindSymbol / ReadSymbol）。
         // Wave 3 P-TERM-1：再 +5 件持久会话工具（TerminalStart/Write/Read/Resize/Stop）——
         // 它们只进注册表供 ToolGateway 查找，不改变 CleanCore 顶层冻结数组。
-        let expected_total = if code_symbols_on() { 53 } else { 50 };
+        // Wave 4 P-M4-DIFFUSE-1：再 +1 件 `SemanticSearch`（同样只进注册表 / ToolGateway）。
+        let expected_total = if code_symbols_on() { 54 } else { 51 };
         assert_eq!(
             total, expected_total,
-            "内置工具应为 {expected_total} 件（M1 基线 45 + 3 件代码符号 + 5 件 PTY 会话工具）"
+            "内置工具应为 {expected_total} 件（M1 基线 45 + 3 件代码符号 + 5 件 PTY 会话工具 + 1 件 SemanticSearch）"
         );
         if code_symbols_on() {
             for name in ["CodeOutline", "FindSymbol", "ReadSymbol"] {
