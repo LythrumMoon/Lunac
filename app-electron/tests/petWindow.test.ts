@@ -154,6 +154,34 @@ describe("PetWindowController", () => {
     expect(controller.isOpen).toBe(false);
   });
 
+  it("recalculates the open window bounds when the work area changes", () => {
+    const windows: FakeWindow[] = [];
+    const controller = new PetWindowController({
+      createWindow: (options) => {
+        const window = new FakeWindow(options);
+        windows.push(window);
+        return window;
+      },
+      hostPath: "host.html",
+      preload: "preload.js",
+      workArea,
+      initialConfig: { winW: 320, winH: 510 },
+    });
+    const window = controller.open() as unknown as FakeWindow;
+    controller.setWorkArea({ x: 0, y: 0, width: 1280, height: 720 });
+    expect(window.bounds.at(-1)).toEqual({
+      x: 1280 - 320 - PET_WINDOW_MARGIN,
+      y: 720 - 510 - PET_WINDOW_MARGIN,
+      width: 320,
+      height: 510,
+    });
+
+    controller.close();
+    // A closed (destroyed) window is never touched again.
+    controller.setWorkArea(workArea);
+    expect(window.bounds).toHaveLength(1);
+  });
+
   it("toggles the pet window and reports closed events", () => {
     const windows: FakeWindow[] = [];
     const onClosed = vi.fn();

@@ -480,6 +480,20 @@ function sanitizePetConfig(raw: unknown): PetWindowConfig {
   return config;
 }
 
+/**
+ * B-UI-1: display topology / DPI changes invalidate the pet's bottom-right
+ * anchor. Re-running the work-area calculation keeps the window on-screen
+ * instead of stranding it on a monitor that no longer exists.
+ */
+function watchPetDisplayChanges(): void {
+  const refresh = (): void => {
+    petController?.setWorkArea(screen.getPrimaryDisplay().workArea);
+  };
+  screen.on("display-added", refresh);
+  screen.on("display-removed", refresh);
+  screen.on("display-metrics-changed", refresh);
+}
+
 function getPetController(): PetWindowController {
   if (petController) {
     return petController;
@@ -898,6 +912,7 @@ async function bootstrap(): Promise<void> {
     return false;
   });
   tray = createTray();
+  watchPetDisplayChanges();
 
   const combo = readHotkey(root);
   if (globalShortcut.register(combo, launchFromHotkey)) {

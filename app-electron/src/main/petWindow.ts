@@ -172,7 +172,7 @@ export class PetWindowController {
   private readonly createWindow: PetWindowFactory;
   private readonly hostPath: string;
   private readonly preload: string;
-  private readonly workArea: WorkArea;
+  private workArea: WorkArea;
   private readonly onClosed?: () => void;
   private readonly configureWindow?: (window: PetWindowLike) => void;
   private window: PetWindowLike | null = null;
@@ -274,6 +274,19 @@ export class PetWindowController {
       }
     }
     return this.currentConfig;
+  }
+
+  /**
+   * B-UI-1: a display was added / removed or its DPI changed. Recompute the
+   * anchored bottom-right bounds for the still-open window; a closed window is
+   * simply created with the new work area next time.
+   */
+  setWorkArea(workArea: WorkArea): void {
+    this.workArea = workArea;
+    const window = this.window;
+    if (window && !window.isDestroyed()) {
+      window.setBounds(positionPetWindow(this.config, this.workArea));
+    }
   }
 
   /**
