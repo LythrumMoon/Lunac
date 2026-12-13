@@ -10,7 +10,12 @@
 import { useEffect, useMemo, useState } from "react";
 
 import { DaemonClient } from "./daemonClient";
+import { daemonGetJson, daemonPostJson } from "./daemonBridge";
 import type {
+  AudioRoutingMode,
+  BufferProfile,
+  FrPredictionPoint,
+  GlobalAudioStatus,
   TuningApi,
   TuningCondBlock,
   TuningCopy,
@@ -20,9 +25,198 @@ import type {
   TuningProbe,
   TuningResponse,
   TuningState,
+  VbCableDownloadProgress,
 } from "../windows/plugins/TuningWindow";
 
 type RecordValue = Record<string, unknown>;
+
+function asText(value: unknown, fallback = ""): string {
+  return typeof value === "string" ? value : fallback;
+}
+
+function asNullableText(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value : null;
+}
+
+function clampPercent(value: number): number {
+  return Math.max(0, Math.min(100, value));
+}
+
+function normalizeRoutingMode(value: unknown): AudioRoutingMode {
+  return typeof value === "string" && value.trim().toLowerCase() === "global"
+    ? "global"
+    : "internal";
+}
+
+function normalizeBufferProfile(value: unknown): BufferProfile {
+  return typeof value === "string" && value.trim().toLowerCase().replace(/[\s-]+/g, "_") === "low_latency"
+    ? "low_latency"
+    : "standard";
+}
+
+function optionalNumber(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value;
+  }
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) {
+      return parsed;
+    }
+  }
+  return undefined;
+}
+
+export function normalizeGlobalAudioStatus(raw: unknown): GlobalAudioStatus {
+  const source = isRecord(raw) ? raw : {};
+  const status = isRecord(source.status) ? source.status : source;
+  const devicesSource = Array.isArray(status.outputDevices)
+    ? status.outputDevices
+    : Array.isArray(status.output_devices)
+      ? status.output_devices
+      : [];
+  const outputDevices = devicesSource
+    .map((item) => {
+      if (!isRecord(item)) {
+        return null;
+      }
+      const id = asText(item.id, asText(item.name));
+      if (!id) {
+        return null;
+      }
+      return {
+        id,
+        name: asText(item.name, id),
+        isDefault: asBoolean(item.isDefault ?? item.is_default ?? item.default, false),
+      };
+    })
+    .filter((item): item is { id: string; name: string; isDefault: boolean } => item !== null);
+  return {
+    mode: normalizeRoutingMode(status.mode),
+    vbcableInstalled: asBoolean(
+      status.vbcableInstalled ?? status.vbcable_installed ?? status.installed,
+      false,
+    ),
+    cableInputName: asNullableText(status.cableInputName ?? status.cable_input_name),
+    cableOutputName: asNullableText(status.cableOutputName ?? status.cable_output_name),
+    outputDevices,
+    selectedOutput: asNullableText(status.selectedOutput ?? status.selected_output),
+    running: asBoolean(status.running, false),
+    error: asNullableText(status.error),
+    bufferProfile: normalizeBufferProfile(status.bufferProfile ?? status.buffer_profile),
+    latencyMs: optionalNumber(status.latencyMs ?? status.latency_ms),
+    underrunCount: optionalNumber(status.underrunCount ?? status.underrun_count),
+    inputSampleRate: optionalNumber(status.inputSampleRate ?? status.input_sample_rate),
+    outputSampleRate: optionalNumber(status.outputSampleRate ?? status.output_sample_rate),
+  };
+}
+
+/**
+ * Headphone FR prediction rows. The daemon may answer `{points:[...]}`, a bare
+ * array, or snake_case keys, so every shape folds into one list here.
+ */
+export function normalizeFrPrediction(raw: unknown): FrPredictionPoint[] {
+  const source = isRecord(raw) ? raw : {};
+  const rows = Array.isArray(raw)
+    ? raw
+    : Array.isArray(source.points)
+      ? source.points
+      : Array.isArray(source.curve)
+        ? source.curve
+        : Array.isArray(source.filter)
+          ? source.filter
+          : [];
+  return rows
+    .map((item) => {
+      if (!isRecord(item)) {
+        return null;
+      }
+      const freqHz = firstNumber(item, ["freqHz", "freq_hz", "freq"], Number.NaN);
+      if (!Number.isFinite(freqHz) || freqHz <= 0) {
+        return null;
+      }
+      const headphoneDb = firstNumber(item, ["headphoneDb", "headphone_db"], 0);
+      const eqDb = firstNumber(item, ["eqDb", "eq_db"], 0);
+      const predictedDb = firstNumber(
+        item,
+        ["predictedDb", "predicted_db"],
+        headphoneDb + eqDb,
+      );
+      return { freqHz, headphoneDb, eqDb, predictedDb };
+    })
+    .filter((item): item is FrPredictionPoint => item !== null)
+    .sort((a, b) => a.freqHz - b.freqHz);
+}
+
+/** Read one UTF-8 text file through the daemon fs core. */
+export async function readDaemonTextFile(path: string): Promise<string> {
+  const payload = await daemonPostJson<RecordValue>("/api/core/fs/read", { path });
+  const nested = isRecord(payload.file) ? payload.file : payload;
+  const text =
+    nested.content ?? nested.text ?? nested.data ?? payload.content ?? payload.text;
+  if (typeof text === "string") {
+    return text;
+  }
+  return "";
+}
+
+/** Fold the three prediction columns into SVG-friendly `{freqHz, db}` points. */
+export function pickFrCurve(
+  points: FrPredictionPoint[],
+  column: "headphoneDb" | "eqDb" | "predictedDb",
+): { freqHz: number; db: number }[] {
+  return points.map((point) => ({ freqHz: point.freqHz, db: point[column] }));
+}
+
+const DOWNLOAD_STAGES = [
+  "idle",
+  "downloading",
+  "extracting",
+  "installing",
+  "completed",
+  "cancelled",
+  "error",
+] as const;
+
+function normalizeDownloadStage(value: unknown): VbCableDownloadProgress["stage"] {
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    const match = DOWNLOAD_STAGES.find((stage) => stage === normalized);
+    if (match) {
+      return match;
+    }
+  }
+  return "idle";
+}
+
+export function normalizeVbCableProgress(raw: unknown): VbCableDownloadProgress {
+  const source = isRecord(raw) ? raw : {};
+  const progress = isRecord(source.progress) ? source.progress : source;
+  const downloadedBytes = Math.max(
+    0,
+    asNumber(progress.downloadedBytes ?? progress.downloaded_bytes, 0),
+  );
+  const totalBytes = Math.max(0, asNumber(progress.totalBytes ?? progress.total_bytes, 0));
+  const computed = totalBytes > 0 ? (downloadedBytes / totalBytes) * 100 : 0;
+  const percent = clampPercent(asNumber(progress.percent, computed));
+  return {
+    active: asBoolean(progress.active, false),
+    stage: normalizeDownloadStage(progress.stage ?? progress.phase),
+    fileName: asText(progress.fileName ?? progress.file_name ?? progress.filename, ""),
+    downloadedBytes,
+    totalBytes,
+    percent: Number.isFinite(percent) ? percent : 0,
+    speedBytesPerSec: Math.max(
+      0,
+      asNumber(progress.speedBytesPerSec ?? progress.speed_bytes_per_sec ?? progress.speed, 0),
+    ),
+    vbcableInstalled: asBoolean(
+      progress.vbcableInstalled ?? progress.vbcable_installed ?? progress.installed,
+      false,
+    ),
+    error: asNullableText(progress.error),
+  };
+}
 
 function isRecord(value: unknown): value is RecordValue {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -443,6 +637,67 @@ export function createTuningApi(client: DaemonClient): TuningApi {
     },
   };
 }
+
+/**
+ * Global / system-wide audio routing adapter.
+ *
+ * These routes are consumed by packaged Electron windows that only hold
+ * `window.lunac.getDaemon()`, so they go through `daemonBridge` (loopback port +
+ * Bearer token) instead of a relative `fetch`.
+ */
+export const globalAudioApi = {
+  async getGlobalStatus(): Promise<GlobalAudioStatus> {
+    return normalizeGlobalAudioStatus(
+      await daemonGetJson<RecordValue>("/api/tuning/global/status"),
+    );
+  },
+  async setGlobalMode(
+    mode: AudioRoutingMode,
+    outputDevice?: string,
+    bufferProfile?: BufferProfile,
+  ): Promise<GlobalAudioStatus> {
+    const body: RecordValue = { mode };
+    if (typeof outputDevice === "string" && outputDevice) {
+      body.outputDevice = outputDevice;
+    }
+    if (bufferProfile) {
+      body.bufferProfile = bufferProfile;
+    }
+    return normalizeGlobalAudioStatus(
+      await daemonPostJson<RecordValue>("/api/tuning/global/mode", body),
+    );
+  },
+  /**
+   * Predict `headphone FR + EQ` synergy. `frText` is the raw `.txt` FR import
+   * (AutoEq / REW style), not a path — the renderer reads the file first.
+   */
+  async predictFrCurve(
+    frText: string,
+    includePreamp = true,
+    includeShelves = true,
+  ): Promise<FrPredictionPoint[]> {
+    return normalizeFrPrediction(
+      await daemonPostJson<RecordValue>("/api/tuning/fr-predict", {
+        text: frText,
+        includePreamp,
+        includeShelves,
+      }),
+    );
+  },
+  async startVbCableDownload(): Promise<{ ok: boolean; started?: boolean }> {
+    const payload = await daemonPostJson<RecordValue>("/api/tuning/vbcable/download", {});
+    return { ok: asBoolean(payload.ok, true), started: asBoolean(payload.started, true) };
+  },
+  async getVbCableProgress(): Promise<VbCableDownloadProgress> {
+    return normalizeVbCableProgress(
+      await daemonGetJson<RecordValue>("/api/tuning/vbcable/progress"),
+    );
+  },
+  async cancelVbCableDownload(): Promise<{ ok: boolean; cancelled?: boolean }> {
+    const payload = await daemonPostJson<RecordValue>("/api/tuning/vbcable/cancel", {});
+    return { ok: asBoolean(payload.ok, true), cancelled: asBoolean(payload.cancelled, true) };
+  },
+};
 
 /** Resolve the process-wide daemon handshake once; `null` means offline. */
 export function useTuningApi(enabled = true): TuningApi | null {

@@ -962,7 +962,10 @@ fn maybe_elicit(session: &mut Session, tool: &ToolDef, arguments: &Value) -> Res
 
 /// FFI 入口：阻塞跑完整个 stdio 会话（agent 关管道 = EOF ⇒ 返回 0）。
 pub fn serve_stdio() -> i32 {
-    let root = crate::exe_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+    // 打包后 exe 在 `<root>\resources\`，数据根必须与 daemon / 日志 / 崩溃账本同口径
+    // （`LUNAC_DATA_DIR` 优先），否则桥会去 `resources\` 下找 `config/ai.json`
+    // 和 `extensions/local/*.json` —— 那里什么都没有，工具表恒空。
+    let root = crate::host_root();
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     // 主程序（Flutter）在 debug 构建里会把「The Dart VM service is listening on …」写到
@@ -1552,6 +1555,97 @@ fn param_opt<'a>(params: Option<&'a Value>, key: &str) -> Option<&'a str> {
     params
         .and_then(|value| value.get(key))
         .and_then(Value::as_str)
+}
+
+// ── M11：MCP 懒加载 supervisor 探针（`GET /api/core/mcp/metrics`）────────
+//
+// agent 进程里的 supervisor 是这些计数的**写入方**（`core-agent/src/mcp.rs`）：
+// 它把快照写到 `<root>/state/mcp-metrics.json`，daemon 与 agent 是两个进程，
+// 只能经文件交换（与 M7 的 `state/chat.db` 同一套跨进程口径）。
+// 本模块的 `metrics()` 是**进程内**兜底（宿主 MCP 桥自己也能记几笔），
+// `snapshot(root)` 优先读 agent 的快照，没有则回退到进程内计数。
+//
+// 字段名是跨进程线上契约，改名等于让探针静默归零 —— 两边必须同步修改。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct McpMetrics {
+    /// 已发现的 MCP 工具总数（compact catalog 的条目数）。
+    pub mcp_total_tools: u64,
+    /// 通过 ToolGateway 真正解析过完整 schema / 调用过的工具次数。
+    pub mcp_hydrated_tools: u64,
+    /// 相对「全量 schema 注入」省下的估算 token（字符数 / 4）。
+    pub mcp_schema_tokens_saved: u64,
+    /// supervisor 因崩溃 / 超时重启服务器的次数。
+    pub mcp_server_restart_count: u64,
+    /// 单次调用超过 30s 硬上限、被隔离熔断的次数。
+    pub mcp_call_timeout_count: u64,
+}
+
+static MCP_TOTAL_TOOLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MCP_HYDRATED_TOOLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MCP_SCHEMA_TOKENS_SAVED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static MCP_SERVER_RESTART_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static MCP_CALL_TIMEOUT_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// 进程内兜底计数（宿主 MCP 桥可记；agent 快照缺失时路由回退到这里）。
+pub fn metrics() -> McpMetrics {
+    use std::sync::atomic::Ordering;
+    McpMetrics {
+        mcp_total_tools: MCP_TOTAL_TOOLS.load(Ordering::Relaxed),
+        mcp_hydrated_tools: MCP_HYDRATED_TOOLS.load(Ordering::Relaxed),
+        mcp_schema_tokens_saved: MCP_SCHEMA_TOKENS_SAVED.load(Ordering::Relaxed),
+        mcp_server_restart_count: MCP_SERVER_RESTART_COUNT.load(Ordering::Relaxed),
+        mcp_call_timeout_count: MCP_CALL_TIMEOUT_COUNT.load(Ordering::Relaxed),
+    }
+}
+
+/// agent supervisor 经快照文件写过来的位置。
+pub fn snapshot_path(root: &Path) -> PathBuf {
+    crate::paths::state_dir(root).join("mcp-metrics.json")
+}
+
+/// 读 agent 快照；没有 / 坏了就回退到进程内计数（探针永远不 500）。
+pub fn snapshot(root: &Path) -> McpMetrics {
+    if let Ok(text) = std::fs::read_to_string(snapshot_path(root)) {
+        if let Ok(metrics) = serde_json::from_str::<McpMetrics>(&text) {
+            return metrics;
+        }
+    }
+    metrics()
+}
+
+/// 原子写 agent 快照（`core-agent/src/mcp.rs` 也写同一个路径 / 同一组字段）。
+pub fn write_snapshot(root: &Path, metrics: &McpMetrics) -> Result<(), String> {
+    let path = snapshot_path(root);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("mcp metrics: create {}: {error}", parent.display()))?;
+    }
+    let text = serde_json::to_string_pretty(metrics)
+        .map_err(|error| format!("mcp metrics: encode: {error}"))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text)
+        .map_err(|error| format!("mcp metrics: write {}: {error}", tmp.display()))?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|error| format!("mcp metrics: commit {}: {error}", path.display()))
+}
+
+/// 进程内计数入口（宿主桥 / 单测用；agent 自己的 supervisor 另有同名字段快照）。
+pub fn record_tool_counts(total_tools: u64, hydrated_tools: u64, tokens_saved: u64) {
+    use std::sync::atomic::Ordering;
+    MCP_TOTAL_TOOLS.store(total_tools, Ordering::Relaxed);
+    MCP_HYDRATED_TOOLS.store(hydrated_tools, Ordering::Relaxed);
+    MCP_SCHEMA_TOKENS_SAVED.store(tokens_saved, Ordering::Relaxed);
+}
+
+pub fn record_restart() {
+    MCP_SERVER_RESTART_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn record_call_timeout() {
+    MCP_CALL_TIMEOUT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -2437,5 +2531,25 @@ mod tests {
         );
         // 未知键原样保留（不静默清空）。
         assert_eq!(resolve_template("{{missing}}", &params), "{{missing}}");
+    }
+
+    /// M11：agent supervisor 的跨进程快照必须被原样读回；坏文件回退到进程内计数。
+    #[test]
+    fn mcp_metrics_snapshot_roundtrips_and_falls_back() {
+        let root = temp_root("m11-metrics");
+        let expected = McpMetrics {
+            mcp_total_tools: 52,
+            mcp_hydrated_tools: 7,
+            mcp_schema_tokens_saved: 18_400,
+            mcp_server_restart_count: 3,
+            mcp_call_timeout_count: 1,
+        };
+        write_snapshot(&root, &expected).expect("write snapshot");
+        assert_eq!(snapshot(&root), expected);
+        assert!(snapshot_path(&root).ends_with("state/mcp-metrics.json"));
+        // 坏文件：探针不得 500，回退到进程内计数（默认全 0）。
+        std::fs::write(snapshot_path(&root), "{ not json").unwrap();
+        assert_eq!(snapshot(&root), metrics());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

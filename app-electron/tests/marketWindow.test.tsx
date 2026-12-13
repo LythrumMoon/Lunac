@@ -73,6 +73,39 @@ describe("market helpers", () => {
 });
 
 describe("MarketWindow", () => {
+  it("loads the catalog and registry from the daemon in standalone mode", async () => {
+    const getJson = vi
+      .fn()
+      .mockImplementation(async (route: string) => {
+        if (route === "/api/market/index") {
+          return {
+            ok: true,
+            entries: [{ id: "demo", name: "Demo", version: "1.0", url: "https://e/demo.zip" }],
+          };
+        }
+        if (route === "/api/market/installed") {
+          return { ok: true, dir: "D:/data/plugins", entries: [] };
+        }
+        if (route === "/api/market/registry") {
+          return {
+            ok: true,
+            config: { indexUrl: "https://e/index.json", mirrorPrefixes: [], builtinPrefixes: true, jsdelivrFallback: true },
+          };
+        }
+        return { ok: true, sources: [{ manifest: { id: "s1", name: "Src" } }] };
+      });
+    (window as unknown as { lunac?: unknown }).lunac = { getJson };
+    try {
+      render(<MarketWindow initialTab="sources" />);
+      await screen.findByText("Src");
+      expect(getJson).toHaveBeenCalledWith("/api/market/installed");
+      expect(getJson).toHaveBeenCalledWith("/api/market/registry");
+      expect(getJson).toHaveBeenCalledWith("/api/market/resource-hub");
+    } finally {
+      delete (window as unknown as { lunac?: unknown }).lunac;
+    }
+  });
+
   it("renders merged rows, filters and row actions", () => {
     const onInstall = vi.fn();
     const onUninstall = vi.fn();

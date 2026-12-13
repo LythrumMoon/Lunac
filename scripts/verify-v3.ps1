@@ -52,7 +52,10 @@ function Test-UsableExe([string]$Path) {
 }
 
 function Resolve-Cargo {
-    $mingwBin = Join-Path $Root "mingw64\bin"
+    $mingwBin = Join-Path (Split-Path -Parent $Root) "toolchains\mingw64\bin"
+    if (-not (Test-Path $mingwBin)) {
+        $mingwBin = Join-Path $Root "mingw64\bin"
+    }
     if ((Test-Path $mingwBin) -and ($env:PATH -notlike ($mingwBin + ";*"))) {
         $env:PATH = $mingwBin + ";" + $env:PATH
     }
@@ -178,8 +181,6 @@ function Assert-BuilderConfig {
         'target:\s*\r?\n\s*-\s*nsis',
         '-\s*portable',
         'extraFiles:',
-        'agent\.exe',
-        'target/release/agent',
         'target/release/lunac-daemon\.exe',
         'target/release/lunac-daemon',
         'WebView2Loader\.dll',
@@ -191,8 +192,11 @@ function Assert-BuilderConfig {
         '-setup\.\$\{ext\}',
         '-portable\.\$\{ext\}'
     ) "electron-builder.yml"
-    Assert-TextDoesNotMatch $cfg @('cli\.exe', 'D:\\Lunac') "electron-builder.yml"
-    Write-Host "  builder config OK (daemon + agent + pet + tools, win/linux targets)" -ForegroundColor Green
+    # `agent.exe` must NOT be staged any more: `resolve_agent_spawn` prefers
+    # `current_exe() --agent`, so a stale copy next to the daemon would win the
+    # fallback lookup and silently run old agent code.
+    Assert-TextDoesNotMatch $cfg @('cli\.exe', 'D:\\Lunac', 'agent\.exe', 'target/release/agent') "electron-builder.yml"
+    Write-Host "  builder config OK (daemon + pet + tools, win/linux targets)" -ForegroundColor Green
 }
 
 function Assert-BuildScriptSafety {
@@ -223,7 +227,7 @@ function Assert-BuildScriptSafety {
         'deb',
         'arm64',
         'lunac-daemon',
-        'extensions/local/system_info\.json'
+        'extensions/local'
     ) "build-release-v3.sh"
     Assert-TextDoesNotMatch $sh @(
         'taskkill',
@@ -268,10 +272,9 @@ function Assert-ReleaseArtifacts {
     $unpacked = Join-Path $ReleaseDir "win-unpacked"
     foreach ($rel in @(
         "Lunac.exe",
-        "agent.exe",
         "resources\lunac-daemon.exe",
         "resources\pet\host.html",
-        "extensions\local\system_info.json"
+        "extensions\local"
     )) {
         if (-not (Test-Path (Join-Path $unpacked $rel))) {
             throw "win-unpacked is missing: $rel"
@@ -282,7 +285,10 @@ function Assert-ReleaseArtifacts {
             throw "win-unpacked leaked runtime directory: $junk"
         }
     }
-    Write-Host "  release artifacts OK (installer + portable + staged daemon/agent)" -ForegroundColor Green
+    if (Test-Path (Join-Path $unpacked "agent.exe")) {
+        throw "win-unpacked still stages agent.exe; it was merged into lunac-daemon"
+    }
+    Write-Host "  release artifacts OK (installer + portable + staged daemon)" -ForegroundColor Green
     $script:ChecksPassed++
 }
 

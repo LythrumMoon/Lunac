@@ -84,6 +84,8 @@ fn find_windres(manifest_dir: &Path) -> Option<PathBuf> {
         }
     }
     for relative in [
+        "../toolchains/mingw64/bin/windres.exe",
+        "../toolchains/mingw64/bin/x86_64-w64-mingw32-windres.exe",
         "mingw64/bin/windres.exe",
         "mingw64/bin/x86_64-w64-mingw32-windres.exe",
     ] {

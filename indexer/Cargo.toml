@@ -5,9 +5,33 @@ edition = "2021"
 publish = false
 description = "Lunac 应用 / 文件索引的共享实现（v1 宿主与 v2 Flutter 薄层共用）"
 
+[features]
+# M2（2026-12-08）：Tree-sitter 主流语言代码结构索引。
+# 默认关闭，宿主 / 探针 / core-agent 显式打开；不打开时本 crate 的依赖与
+# 二进制体积与 M1 完全一致（零回归）。
+code-index = [
+    "dep:tree-sitter",
+    "dep:tree-sitter-rust",
+    "dep:tree-sitter-typescript",
+    "dep:tree-sitter-javascript",
+    "dep:tree-sitter-python",
+    "dep:tree-sitter-go",
+    "dep:tree-sitter-c",
+]
+
 [dependencies]
 pinyin = { version = "0.11", features = ["plain"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # 应用图标：PNG 字节 → base64 data URL（与 v1 用同一版本）。
 base64 = "0.22"
+
+# M2 代码结构索引（按需 feature）。6 门语法全部基于 tree-sitter-language 0.1，
+# 与 tree-sitter 0.25 的 ABI 兼容；实测同一条 GNU 工具链可无 warning 编译。
+tree-sitter = { version = "0.25", optional = true }
+tree-sitter-rust = { version = "0.24", optional = true }
+tree-sitter-typescript = { version = "0.23", optional = true }
+tree-sitter-javascript = { version = "0.25", optional = true }
+tree-sitter-python = { version = "0.25", optional = true }
+tree-sitter-go = { version = "0.25", optional = true }
+tree-sitter-c = { version = "0.24", optional = true }

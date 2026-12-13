@@ -226,6 +226,50 @@ export function tokenTotalsFromAgentEvent(ev: Record<string, unknown>): {
 }
 
 /**
+ * Character counts of the prompt-side context a `system` / `init` frame
+ * advertises (system prompt and tool schema). They are the only first-hand
+ * evidence for two of the `上下文构成` buckets, so they are captured here and
+ * converted to tokens later (see `usageTelemetry.ts`).
+ */
+export function contextCharsFromAgentEvent(ev: Record<string, unknown>): {
+  systemPromptChars?: number;
+  toolSchemaChars?: number;
+} {
+  const lengthOf = (value: unknown): number => {
+    if (typeof value === "string") {
+      return value.length;
+    }
+    if (Array.isArray(value)) {
+      return value.reduce<number>((sum, item) => {
+        if (typeof item === "string") {
+          return sum + item.length;
+        }
+        try {
+          return sum + JSON.stringify(item).length;
+        } catch {
+          return sum;
+        }
+      }, 0);
+    }
+    return 0;
+  };
+  const tools = ev.tools ?? ev.toolSchema ?? ev.tool_schema;
+  const system = ev.systemPrompt ?? ev.system_prompt ?? ev.system;
+  const systemPromptChars = lengthOf(system);
+  let toolSchemaChars = lengthOf(tools);
+  if (toolSchemaChars === 0 && Array.isArray(tools)) {
+    toolSchemaChars = 0;
+  }
+  if (systemPromptChars === 0 && toolSchemaChars === 0) {
+    return {};
+  }
+  return {
+    systemPromptChars: systemPromptChars || undefined,
+    toolSchemaChars: toolSchemaChars || undefined,
+  };
+}
+
+/**
  * Rebuild the atomic timeline persisted on a `chat.db` turn. Unreadable rows
  * are dropped instead of aborting the whole restore; legacy turns written
  * before Wave 5.2 simply have no `timelineSteps` and fall back to the old
@@ -387,6 +431,13 @@ export function turnsFromHistoryResponse(response: unknown): ChatTurn[] {
       processCount:
         typeof item.processCount === "number" && item.processCount > 0
           ? item.processCount
+          : undefined,
+      // The full usage breakdown travels with the turn, so a restored session
+      // shows the same 输入/输出/推理/缓存/费用 rows as the live one.
+      usage: turnUsageFromHistory(item.usage),
+      toolOutputChars:
+        typeof item.toolOutputChars === "number" && item.toolOutputChars > 0
+          ? Math.trunc(item.toolOutputChars)
           : undefined,
       completed: true,
     });
@@ -554,6 +605,8 @@ export function historySessionBody(
           : undefined,
       todos: turn.todos && turn.todos.length > 0 ? turn.todos : undefined,
       processCount: turn.processCount,
+      usage: turn.usage,
+      toolOutputChars: turn.toolOutputChars,
       completed: true,
     });
   }
@@ -651,12 +704,20 @@ import {
   normalizeLocalPath,
 } from "./chat/ChatInputCard";
 import { IDLE_TOKEN_USAGE, tokenUsageFromEvent } from "./chat/tokenUsage";
+import {
+  mergeTurnUsage,
+  providerLabelFor,
+  sessionTelemetry,
+  turnUsageFromHistory,
+  usageBreakdownFromAgentEvent,
+} from "./chat/usageTelemetry";
 import { classifyChatError } from "./chat/errorClassification";
 import {
   FilePickerModal,
   type FilePickerListing,
 } from "./chat/FilePickerModal";
 import { SideChatController } from "./chat/SideChatDrawer";
+import { buildSessionTree } from "./chat/sessionSummary";
 import {
   LauncherWindow,
   hideLauncherWindow,
@@ -1460,6 +1521,15 @@ function ChatHost() {
   const [workspacePath, setWorkspacePath] = useState("");
   const [pinned, setPinned] = useState(false);
   const [tokenUsage, setTokenUsage] = useState<TokenUsage>(IDLE_TOKEN_USAGE);
+  /**
+   * Prompt-side character counts advertised by the agent's `system`/`init`
+   * frame. They are the only first-hand split available for 系统前缀 /
+   * 工具架构 in 上下文构成, so they are kept on the session across turns.
+   */
+  const [contextChars, setContextChars] = useState<{
+    systemPromptChars?: number;
+    toolSchemaChars?: number;
+  }>({});
   const [attachments, setAttachments] = useState<InputAttachment[]>([]);
   const attachmentsRef = useRef<InputAttachment[]>([]);
   attachmentsRef.current = attachments;
@@ -1622,23 +1692,54 @@ function ChatHost() {
 
   const activeModelProfile = models.find((model) => model.id === activeModelId);
   const activeSessionMeta = sessions.find((session) => session.id === activeSessionId);
+  /**
+   * One aggregate for every surface that shows tokens.
+   *
+   * The composer capsule, the left Token bar, the right Context bar and the
+   * `上下文` tab all read from this object, which is why 本轮总消耗 (a SUM over
+   * the turn) and 当前上下文窗口占用 (the largest observed prompt) can no longer
+   * be mixed up. `providerLabelFor` also fills 提供商 from the endpoint host when
+   * the profile has no provider name.
+   */
+  const telemetry = sessionTelemetry({
+    turns,
+    contextUsedTokens: tokenUsage.used,
+    systemPromptChars: contextChars.systemPromptChars,
+    toolSchemaChars: contextChars.toolSchemaChars,
+  });
   const contextTabInfo: ContextTabData = {
     sessionId: activeSessionId,
-    messageCount: turns.length,
-    provider: activeModelProfile?.provider,
+    // 消息数 counts MESSAGES (user + assistant), never structured turns — the
+    // 结构化轮次 row below is what shows the turn count.
+    messageCount: telemetry.messageCount,
+    provider: providerLabelFor(activeModelProfile),
     model: activeModelProfile?.model || activeModelProfile?.name,
     contextLimit: tokenUsage.limit,
-    totalTokens: tokenUsage.used,
+    // 词元总数 is the context-window occupancy shown by the right Context bar,
+    // so `使用率` above it always divides these same two numbers.
+    totalTokens: telemetry.contextUsedTokens,
     usagePercent: contextUsagePercent(tokenUsage),
-    userMessages: turns.filter((turn) => (turn.user ?? "").trim().length > 0).length,
-    assistantMessages: turns.filter((turn) => turn.answer.trim().length > 0).length,
+    inputTokens: telemetry.inputTokens,
+    outputTokens: telemetry.outputTokens,
+    reasoningTokens: telemetry.reasoningTokens,
+    cacheReadTokens: telemetry.cacheReadTokens,
+    userMessages: telemetry.userMessages,
+    assistantMessages: telemetry.assistantMessages,
+    cacheCreationTokens: telemetry.cacheCreationTokens,
+    cacheHitRatio: telemetry.cacheHitRatio,
+    estimatedCost: telemetry.estimatedCost,
+    turnTotalTokens: telemetry.turnTotalTokens,
+    systemPrefixTokens: telemetry.composition.systemPrefixTokens,
+    toolSchemaTokens: telemetry.composition.toolSchemaTokens,
+    historyTokens: telemetry.composition.historyTokens,
+    toolOutputTokens: telemetry.composition.toolOutputTokens,
     createdAt: activeSessionMeta?.createdAt,
     lastActiveAt: activeSessionMeta?.updatedAt,
     turns: turns.map((turn) => ({
       id: turn.id,
       role: turn.user ? "user" : "assistant",
       summary: (turn.user || turn.answer).slice(0, 120),
-      tokens: turn.totalTokens ?? turn.tokens,
+      tokens: turn.usage?.totalTokens ?? turn.totalTokens ?? turn.tokens,
       durationMs: turn.durationMs,
     })),
   };
@@ -1672,6 +1773,46 @@ function ChatHost() {
               durationMs > 0 && perSecond > 0
                 ? Number((perSecond / (durationMs / 1000)).toFixed(1))
                 : last.tokensPerSec,
+          },
+        ];
+      });
+    },
+    [setSessionTurns],
+  );
+
+  /**
+   * Merges one frame's FULL usage breakdown into the session's newest turn.
+   *
+   * Runs on every `usage` / `usage_delta` / `result` frame rather than only the
+   * terminal one: a `result` frame may omit fields the streaming frames already
+   * reported (and vice versa), and the merge keeps the larger absolute count.
+   * `toolOutputChars` is measured off the turn's own tool output, which is what
+   * the 工具输出 bucket is made of.
+   */
+  const mergeTurnUsageIntoLatest = useCallback(
+    (sessionId: string, ev: Record<string, unknown>) => {
+      const breakdown = usageBreakdownFromAgentEvent(ev);
+      if (!breakdown) {
+        return;
+      }
+      setSessionTurns(sessionId, (current) => {
+        const last = current[current.length - 1];
+        if (!last) {
+          return current;
+        }
+        const usage = mergeTurnUsage(last.usage, breakdown);
+        const toolOutputChars = (last.actions ?? []).reduce(
+          (sum, action) => sum + (action.output ?? "").length,
+          0,
+        );
+        return [
+          ...current.slice(0, -1),
+          {
+            ...last,
+            revision: last.revision + 1,
+            usage,
+            totalTokens: usage.totalTokens || last.totalTokens,
+            toolOutputChars: toolOutputChars > 0 ? toolOutputChars : last.toolOutputChars,
           },
         ];
       });
@@ -1738,6 +1879,47 @@ function ChatHost() {
   );
 
   /**
+   * Whole-session titles: ONE derivation for both surfaces.
+   *
+   * `SessionSidebar` renders the rail rows and the Preview 会话 tree renders the
+   * level-1 nodes; both read `title` out of the same map, so the two panels can
+   * never show a different conversation name. The summariser reads every turn
+   * (prompts + answers + written files) and recomputes whenever a turn lands.
+   * A session the user renamed by hand carries `titleLocked`, and the summariser
+   * returns its stored title unchanged for those.
+   */
+  const sessionGlobalTitles = useMemo<Record<string, string>>(() => {
+    const titles = buildSessionTree(
+      sessions.map((session) => ({
+        id: session.id,
+        title: session.title,
+        titleLocked: session.titleLocked,
+        workspace: session.workspace,
+      })),
+      activeSessionId,
+      (sessionId) =>
+        sessionId === activeSessionId
+          ? turns
+          : turnsBySessionRef.current[sessionId] ?? [],
+    );
+    const map: Record<string, string> = {};
+    for (const node of titles) {
+      map[node.id] = node.title;
+    }
+    return map;
+  }, [sessions, activeSessionId, turns]);
+
+  /** Rail rows carry the summarised title; the lock and stored value stay put. */
+  const displaySessions = useMemo<ChatSessionMeta[]>(
+    () =>
+      sessions.map((session) => {
+        const title = sessionGlobalTitles[session.id];
+        return title && title !== session.title ? { ...session, title } : session;
+      }),
+    [sessions, sessionGlobalTitles],
+  );
+
+  /**
    * Every session's `Write` / `Edit` / `ApplyPatch` files in the shape the
    * Preview `会话` tab renders, so the tab lists the real conversations instead
    * of an empty workspace stub.
@@ -1793,8 +1975,18 @@ function ChatHost() {
       }
       return {
         id: session.id,
-        title: session.title || "新对话",
+        // The Preview 会话 tree shows the SAME whole-session title as the rail;
+        // `sessionGlobalTitles` is the single source for both.
+        title: sessionGlobalTitles[session.id] || session.title || "新对话",
         files: [...byKey.values()],
+        // Level 2 of the Preview tree is per turn, so the real transcript goes
+        // along instead of one lumped file row.
+        turns: sessionTurns.map((turn) => ({
+          id: turn.id,
+          user: turn.user,
+          answer: turn.answer,
+          files: turn.files,
+        })),
       };
     });
     const root = workspacePath || "";
@@ -1806,7 +1998,7 @@ function ChatHost() {
         sessions: mappedSessions,
       },
     ];
-  }, [sessions, activeSessionId, turns, workspacePath]);
+  }, [sessions, activeSessionId, turns, workspacePath, sessionGlobalTitles]);
 
   // Bug 10: an AI tool that touches a file (Write / Edit / ApplyPatch /
   // NotebookEdit) expands the Preview workspace and focuses that file.
@@ -2815,6 +3007,19 @@ function ChatHost() {
     if (isActive) {
       setTokenUsage((current) => tokenUsageFromEvent(ev, current));
     }
+    // Prompt-side byte counts of the `system` / `init` frame: real evidence for
+    // two of the 上下文构成 buckets. Captured for every slot, not only the
+    // active one, so switching conversations does not blank the composition.
+    const initChars = contextCharsFromAgentEvent(ev);
+    if (initChars.systemPromptChars || initChars.toolSchemaChars) {
+      setContextChars((current) => ({
+        systemPromptChars: initChars.systemPromptChars ?? current.systemPromptChars,
+        toolSchemaChars: initChars.toolSchemaChars ?? current.toolSchemaChars,
+      }));
+    }
+    // Every usage-bearing frame updates the full breakdown of this session's
+    // newest turn, whichever slot it arrived on.
+    mergeTurnUsageIntoLatest(sessionId, ev);
     const advisory = advisoryFromAgentEvent(ev);
     if (advisory) {
       advisoryStore.push(advisory);
@@ -3267,7 +3472,7 @@ function ChatHost() {
     <>
       <ChatWindow
         sessionId={activeSessionId}
-        sessions={sessions}
+        sessions={displaySessions}
         activeSessionId={activeSessionId}
         // Every streaming conversation, so the `运行中` group stays accurate
         // while several slots run in parallel.
@@ -3315,7 +3520,16 @@ function ChatHost() {
           tokenUsage,
           contextUsage: tokenUsage,
           usageDetails: {
-            inputTokens: tokenUsage.used,
+            // Full breakdown of the newest turn: before this only `inputTokens`
+            // and `durationMs` were passed, so output / reasoning / cache / cost
+            // rows in the hover popover stayed at `—` forever.
+            inputTokens: telemetry.inputTokens,
+            outputTokens: telemetry.outputTokens,
+            reasoningTokens: telemetry.reasoningTokens,
+            cacheReadTokens: telemetry.cacheReadTokens,
+            cacheCreationTokens: telemetry.cacheCreationTokens,
+            cacheHitRatio: telemetry.cacheHitRatio,
+            estimatedCost: telemetry.estimatedCost,
             durationMs: turns[turns.length - 1]?.durationMs,
           },
           onOpenContextTab: openContextTabInPreview,

@@ -331,11 +331,11 @@ impl TuningPreset {
 // ── 路径 ──────────────────────────────────────────────────────────────
 
 fn config_path(root: &Path) -> PathBuf {
-    root.join("config").join("tuning.json")
+    crate::paths::config_write_path(root, "tuning", "tuning.json")
 }
 
 fn presets_dir(root: &Path) -> PathBuf {
-    root.join("config").join("tuning").join("presets")
+    crate::paths::config_tuning_dir(root).join("presets")
 }
 
 fn ab_slot_path(root: &Path, slot: &str) -> Option<PathBuf> {
@@ -950,6 +950,13 @@ fn fail(error: impl Into<String>) -> String {
 /// 读调音状态（含频响曲线）。
 pub fn get_json(root: &Path) -> String {
     ok(dto(root))
+}
+
+/// 让**任意音频线程**（全局回环桥 / 播放源）把刚量到的电平写进共享状态。
+///
+/// 面板的 `meter_json` 只读这份快照；写方不推送、不等待，与播放源同一口径。
+pub fn publish_meter(root: &Path, snapshot: tuning_engine::chain::MeterSnapshot) {
+    shared(root).update_meter(snapshot);
 }
 
 /// 读实时电平表（Peak / RMS，线性与 dB 两种口径 + 削波计数 + 自动预增益的当前衰减）。

@@ -6,9 +6,29 @@ use std::path::Path;
 use serde_json::{json, Map, Value};
 
 use super::{body_json, query_param, Response};
+use lunac_core::paths;
 
+/// Audio containers the library scanner understands (lowercase, no dot).
+const AUDIO_EXTENSIONS: [&str; 9] = [
+    "mp3", "flac", "wav", "ogg", "m4a", "aac", "opus", "wma", "webm",
+];
+/// How deep below each library root the scanner descends.
+const SCAN_MAX_DEPTH: usize = 6;
+/// Hard cap so a root such as `C:\` cannot stall the daemon.
+const SCAN_MAX_TRACKS: usize = 5000;
+/// Artist fallback when the file sits at a drive root with no folder name.
+const UNKNOWN_ARTIST: &str = "未知艺术家";
+
+/// R2：音乐状态只写 `state/music/music-state.json`。
 fn state_path(root: &Path) -> std::path::PathBuf {
-    root.join("ModuleData").join("music").join("music-state.json")
+    paths::music_state_path(root)
+}
+
+/// 旧位置只做一次性只读回退；迁移本体在 `migration.rs`。
+fn legacy_state_path(root: &Path) -> std::path::PathBuf {
+    paths::legacy_module_data_dir(root)
+        .join("music")
+        .join("music-state.json")
 }
 
 fn default_state() -> Value {
@@ -29,7 +49,9 @@ fn default_state() -> Value {
             "path": "",
             "title": "",
             "positionMs": 0,
-            "volume": 0.8,
+            // 必须与 `lunac-core::player::DEFAULT_VOLUME` 一致：增益是
+            // `2.0 × 滑块²`，0.8 会得到 1.28 倍（过响），0.7 才是单位增益。
+            "volume": 0.7,
             "mode": "off",
             "playing": false
         }
@@ -37,7 +59,9 @@ fn default_state() -> Value {
 }
 
 fn load_state(root: &Path) -> Value {
-    let raw = std::fs::read_to_string(state_path(root)).ok();
+    let raw = std::fs::read_to_string(state_path(root))
+        .ok()
+        .or_else(|| std::fs::read_to_string(legacy_state_path(root)).ok());
     match raw.and_then(|text| serde_json::from_str::<Value>(&text).ok()) {
         Some(Value::Object(map)) => {
             let mut state = default_state();
@@ -67,6 +91,307 @@ fn merge_object(target: &mut Map<String, Value>, patch: &Map<String, Value>) {
                 target.insert(key.clone(), value.clone());
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Library scanning
+// ---------------------------------------------------------------------------
+
+/// Strip the Windows verbatim prefix (`\\?\` / `\\?\UNC\`) so persisted paths
+/// match what the rest of the app (and the player) expects.
+fn clean_path_string(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Stable per-path identifier (FNV-1a 64, rendered as 16 hex chars).
+fn track_id(path: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in path.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn audio_extension(path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
+    AUDIO_EXTENSIONS.contains(&ext.as_str()).then_some(ext)
+}
+
+fn track_value(path: &Path, ext: &str) -> Value {
+    let clean = clean_path_string(&path.to_string_lossy());
+    let title = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().trim().to_string())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or_else(|| clean.clone());
+    let artist = path
+        .parent()
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| UNKNOWN_ARTIST.to_string());
+    let size_bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    json!({
+        "id": track_id(&clean),
+        "path": clean,
+        "title": title,
+        "artist": artist,
+        "ext": ext,
+        "sizeBytes": size_bytes,
+    })
+}
+
+fn is_skipped_dir(name: &str) -> bool {
+    if name.starts_with('.') || name.starts_with('$') {
+        return true;
+    }
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "system volume information" | "recovery" | "windows"
+    )
+}
+
+fn walk_music_dir(dir: &Path, depth: usize, tracks: &mut Vec<Value>) {
+    if depth > SCAN_MAX_DEPTH || tracks.len() >= SCAN_MAX_TRACKS {
+        return;
+    }
+    // Unreadable entries (permissions, races) are skipped rather than failing
+    // the whole scan; sorting keeps the persisted order deterministic.
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        if tracks.len() >= SCAN_MAX_TRACKS {
+            return;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            if !is_skipped_dir(&name) {
+                walk_music_dir(&entry.path(), depth + 1, tracks);
+            }
+        } else if file_type.is_file() {
+            let path = entry.path();
+            if let Some(ext) = audio_extension(&path) {
+                tracks.push(track_value(&path, &ext));
+            }
+        }
+    }
+}
+
+/// Recursively collect audio files below every existing library root.
+///
+/// Hidden/system directories are skipped, the walk is depth- and count-bounded,
+/// and every unreadable entry is ignored so one bad folder cannot break the scan.
+pub fn scan_music_roots(roots: &[String]) -> Vec<Value> {
+    let mut tracks = Vec::new();
+    for root in roots {
+        let root = root.trim();
+        if root.is_empty() {
+            continue;
+        }
+        let path = Path::new(root);
+        if path.is_dir() {
+            walk_music_dir(path, 0, &mut tracks);
+        }
+        if tracks.len() >= SCAN_MAX_TRACKS {
+            break;
+        }
+    }
+    tracks
+}
+
+fn root_strings(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn is_string_array(value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|items| items.iter().all(Value::is_string))
+}
+
+/// `POST /api/music/library`: patch roots/tracks, scanning roots automatically.
+///
+/// An optional `appendRoots` array adds new folders without replacing the
+/// existing roots; duplicates are ignored case-insensitively.
+fn update_library(root: &Path, body: &[u8]) -> Response {
+    let patch = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let Some(patch) = patch.as_object() else {
+        return Response::error("400 Bad Request", "body must be a JSON object");
+    };
+    if patch
+        .keys()
+        .any(|key| !matches!(key.as_str(), "roots" | "tracks" | "appendRoots"))
+    {
+        return Response::error("400 Bad Request", "unknown music state field");
+    }
+    if let Some(roots) = patch.get("roots") {
+        if !is_string_array(roots) {
+            return Response::error("400 Bad Request", "roots must be an array of paths");
+        }
+    }
+    let mut patch = patch.clone();
+    let append_roots = match patch.remove("appendRoots") {
+        Some(value) if !is_string_array(&value) => {
+            return Response::error("400 Bad Request", "appendRoots must be an array of paths");
+        }
+        value => value.map(|value| root_strings(Some(&value))),
+    };
+    let mut state = load_state(root);
+    {
+        let Some(library) = state.get_mut("library").and_then(Value::as_object_mut) else {
+            return Response::error("500 Internal Server Error", "music state is corrupt");
+        };
+        merge_object(library, &patch);
+        // `appendRoots` is a request-only field and must never be persisted.
+        library.remove("appendRoots");
+        if let Some(append_roots) = append_roots {
+            let mut roots = root_strings(library.get("roots"));
+            let mut known: Vec<String> = roots
+                .iter()
+                .map(|root| root.trim().to_lowercase())
+                .collect();
+            for root in append_roots {
+                let root = root.trim();
+                if root.is_empty() {
+                    continue;
+                }
+                let key = root.to_lowercase();
+                if known.iter().any(|existing| existing == &key) {
+                    continue;
+                }
+                known.push(key);
+                roots.push(root.to_string());
+            }
+            library.insert(
+                "roots".to_string(),
+                Value::Array(
+                    roots
+                        .iter()
+                        .map(|root| Value::String(root.clone()))
+                        .collect(),
+                ),
+            );
+            // Appending always rescans the combined roots, even when the body
+            // also carried an explicit track list.
+            library.insert("tracks".to_string(), Value::Array(scan_music_roots(&roots)));
+        } else if patch.contains_key("roots") && !patch.contains_key("tracks") {
+            // Updating roots without an explicit track list means "rescan now":
+            // this is the path the renderer's folder picker takes.
+            let roots = root_strings(library.get("roots"));
+            library.insert("tracks".to_string(), Value::Array(scan_music_roots(&roots)));
+        }
+    }
+    if let Err(error) = save_state(root, &state) {
+        return Response::error("500 Internal Server Error", error);
+    }
+    Response::ok(json!({ "ok": true, "library": state["library"].clone() }))
+}
+
+/// Folders explicitly requested by a `POST /api/music/scan` body.
+///
+/// Returns `None` when the body is empty or `{}`, which means "rescan the
+/// persisted roots". A body that names `path`/`roots` is scanned in isolation
+/// and never touches the stored library.
+fn scan_targets(body: &[u8]) -> Result<Option<Vec<String>>, String> {
+    if body.is_empty() {
+        return Ok(None);
+    }
+    let value = body_json(body)?;
+    let Some(object) = value.as_object() else {
+        return Err("body must be a JSON object".to_string());
+    };
+    // Only a body that actually names folders requests an isolated scan; an
+    // empty object (or one without `path`/`roots`) keeps the old rescan mode.
+    if !object.contains_key("path") && !object.contains_key("roots") {
+        return Ok(None);
+    }
+    let mut targets = Vec::new();
+    if let Some(path) = object.get("path") {
+        let path = path
+            .as_str()
+            .ok_or_else(|| "path must be a string".to_string())?;
+        targets.push(path.to_string());
+    }
+    if let Some(roots) = object.get("roots") {
+        if !is_string_array(roots) {
+            return Err("roots must be an array of paths".to_string());
+        }
+        targets.extend(root_strings(Some(roots)));
+    }
+    Ok(Some(targets))
+}
+
+/// `POST /api/music/scan`: rescan persisted roots, or just the folders named in
+/// the body when `{path}` / `{roots}` are supplied.
+fn rescan_library(root: &Path, body: &[u8]) -> Response {
+    let targets = match scan_targets(body) {
+        Ok(targets) => targets,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    // An explicit target scan is a preview: it neither persists the scanned
+    // folders nor replaces the stored track list.
+    if let Some(targets) = targets {
+        let tracks = scan_music_roots(&targets);
+        return Response::ok(json!({
+            "ok": true,
+            "count": tracks.len(),
+            "tracks": tracks
+        }));
+    }
+    let mut state = load_state(root);
+    let roots = root_strings(
+        state
+            .get("library")
+            .and_then(|library| library.get("roots")),
+    );
+    let tracks = scan_music_roots(&roots);
+    {
+        let Some(library) = state.get_mut("library").and_then(Value::as_object_mut) else {
+            return Response::error("500 Internal Server Error", "music state is corrupt");
+        };
+        library.insert("tracks".to_string(), Value::Array(tracks.clone()));
+    }
+    if let Err(error) = save_state(root, &state) {
+        return Response::error("500 Internal Server Error", error);
+    }
+    Response::ok(json!({ "ok": true, "count": tracks.len(), "tracks": tracks }))
+}
+
+/// Wrap a `lunac_core::player` JSON reply (`{ok,error,data}`) as an HTTP response.
+fn player_response(raw: String) -> Response {
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(value) if value.get("ok").and_then(Value::as_bool) == Some(true) => Response::ok(value),
+        Ok(value) => Response::json("400 Bad Request", value),
+        Err(error) => Response::error(
+            "500 Internal Server Error",
+            format!("bad player JSON: {error}"),
+        ),
     }
 }
 
@@ -135,7 +460,8 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
             let state = load_state(root);
             Response::ok(json!({ "ok": true, "library": state["library"].clone() }))
         }
-        ("POST", "library", _) => patch_section(root, "library", body, &["roots", "tracks"]),
+        ("POST", "library", _) => update_library(root, body),
+        ("POST", "scan", _) => rescan_library(root, body),
         ("GET", "queues", _) => {
             let state = load_state(root);
             Response::ok(json!({ "ok": true, "queues": state["queues"].clone() }))
@@ -196,6 +522,52 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
                 "nowPlaying",
             ],
         ),
+        ("POST", "play", _) => {
+            let value = match body_json(body) {
+                Ok(value) => value,
+                Err(error) => return Response::error("400 Bad Request", error),
+            };
+            let Some(object) = value.as_object() else {
+                return Response::error("400 Bad Request", "body must be a JSON object");
+            };
+            let path = object
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|path| !path.is_empty());
+            let Some(path) = path else {
+                return Response::error("400 Bad Request", "path is required");
+            };
+            let autoplay = object
+                .get("autoplay")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            player_response(lunac_core::player::play_json(root, path, autoplay))
+        }
+        ("POST", "pause", _) => player_response(lunac_core::player::pause_json()),
+        ("POST", "resume", _) => player_response(lunac_core::player::resume_json()),
+        ("POST", "stop", _) => player_response(lunac_core::player::stop_json()),
+        ("POST", "seek", _) => {
+            let value = match body_json(body) {
+                Ok(value) => value,
+                Err(error) => return Response::error("400 Bad Request", error),
+            };
+            let Some(position_ms) = value.get("positionMs").and_then(Value::as_u64) else {
+                return Response::error("400 Bad Request", "positionMs is required");
+            };
+            player_response(lunac_core::player::seek_json(position_ms))
+        }
+        ("POST", "volume", _) => {
+            let value = match body_json(body) {
+                Ok(value) => value,
+                Err(error) => return Response::error("400 Bad Request", error),
+            };
+            let Some(volume) = value.get("volume").and_then(Value::as_f64) else {
+                return Response::error("400 Bad Request", "volume is required");
+            };
+            player_response(lunac_core::player::volume_json(volume as f32))
+        }
+        ("GET", "player-status", _) => player_response(lunac_core::player::status_json()),
         ("GET", "lyrics", _) => {
             let path = query_param(target, "path").unwrap_or_default();
             if path.is_empty() {
@@ -232,7 +604,12 @@ mod tests {
     fn default_music_state_has_playback_and_spotify() {
         let state = default_state();
         assert_eq!(state["playback"]["playing"], false);
-        assert_eq!(state["playback"]["volume"], 0.8);
+        // 与 lunac_core::player::DEFAULT_VOLUME 同步：0.7 才是单位增益。
+        assert_eq!(state["playback"]["volume"], 0.7);
+        assert_eq!(
+            state["playback"]["volume"].as_f64().unwrap() as f32,
+            lunac_core::player::default_volume()
+        );
         assert_eq!(state["spotify"]["connected"], false);
         assert_eq!(state["queues"].as_array().unwrap().len(), 0);
     }
@@ -288,5 +665,200 @@ mod tests {
         assert_eq!(lines[0]["timeMs"], 1500);
         assert_eq!(lines[0]["text"], "hello");
         assert_eq!(lines[1]["timeMs"], 12000);
+    }
+
+    #[test]
+    fn strips_windows_verbatim_prefix_from_paths() {
+        assert_eq!(clean_path_string(r"\\?\C:\Music\a.mp3"), r"C:\Music\a.mp3");
+        assert_eq!(
+            clean_path_string(r"\\?\UNC\server\share\a.mp3"),
+            r"\\server\share\a.mp3"
+        );
+        assert_eq!(clean_path_string(r"C:\Music\a.mp3"), r"C:\Music\a.mp3");
+    }
+
+    #[test]
+    fn library_roots_scan_audio_files_and_persist_clean_paths() {
+        let root = temp_root("scan");
+        let album = root.join("Music").join("Album");
+        std::fs::create_dir_all(&album).unwrap();
+        std::fs::write(album.join("Song One.mp3"), b"fake mp3 payload").unwrap();
+        std::fs::write(album.join("Song Two.flac"), b"fake flac payload").unwrap();
+        std::fs::write(album.join("notes.txt"), b"not audio").unwrap();
+        std::fs::write(root.join("Music").join("cover.jpg"), b"not audio").unwrap();
+
+        let body = json!({
+            "roots": [root.join("Music").to_string_lossy().to_string()],
+        })
+        .to_string();
+        let response = dispatch(&root, "POST", "library", "", body.as_bytes());
+        assert_eq!(response.status, "200 OK");
+
+        let state = load_state(&root);
+        let tracks = state["library"]["tracks"].as_array().unwrap();
+        assert_eq!(tracks.len(), 2, "only audio files belong in the library");
+
+        let mut titles: Vec<&str> = tracks
+            .iter()
+            .filter_map(|track| track["title"].as_str())
+            .collect();
+        titles.sort_unstable();
+        assert_eq!(titles, vec!["Song One", "Song Two"]);
+
+        for track in tracks {
+            let path = track["path"].as_str().unwrap();
+            assert!(!path.starts_with(r"\\?\"), "verbatim prefix leaked: {path}");
+            assert!(!path.ends_with(".txt"));
+            assert_eq!(track["artist"], "Album");
+            assert!(track["sizeBytes"].as_u64().unwrap() > 0);
+            let ext = track["ext"].as_str().unwrap();
+            assert!(matches!(ext, "mp3" | "flac"));
+            assert!(path.ends_with(&format!(".{ext}")));
+            assert!(!track["id"].as_str().unwrap().is_empty());
+        }
+
+        // The scanned list is persisted, not just returned.
+        let raw = std::fs::read_to_string(state_path(&root)).unwrap();
+        assert!(raw.contains("Song One"));
+        assert!(raw.contains("Song Two"));
+        assert!(!raw.contains("notes.txt"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scan_route_refreshes_tracks_for_persisted_roots() {
+        let root = temp_root("rescan");
+        let music = root.join("Library");
+        std::fs::create_dir_all(music.join("Nested")).unwrap();
+        std::fs::write(music.join("Nested").join("first.ogg"), b"one").unwrap();
+
+        let body = json!({ "roots": [music.to_string_lossy().to_string()] }).to_string();
+        assert_eq!(
+            dispatch(&root, "POST", "library", "", body.as_bytes()).status,
+            "200 OK"
+        );
+
+        std::fs::write(music.join("second.wav"), b"two").unwrap();
+        let response = dispatch(&root, "POST", "scan", "", b"");
+        assert_eq!(response.status, "200 OK");
+        let value: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["count"], 2);
+        assert_eq!(value["tracks"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            load_state(&root)["library"]["tracks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scan_route_with_path_scans_without_mutating_persisted_roots() {
+        let root = temp_root("scan-path");
+        let library = root.join("Library");
+        let scratch = root.join("Scratch");
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::create_dir_all(scratch.join("Album")).unwrap();
+        std::fs::write(library.join("kept.mp3"), b"one").unwrap();
+        std::fs::write(scratch.join("Album").join("preview one.flac"), b"two").unwrap();
+        std::fs::write(scratch.join("Album").join("preview two.wav"), b"three").unwrap();
+
+        let body = json!({ "roots": [library.to_string_lossy().to_string()] }).to_string();
+        assert_eq!(
+            dispatch(&root, "POST", "library", "", body.as_bytes()).status,
+            "200 OK"
+        );
+
+        let body = json!({ "path": scratch.to_string_lossy().to_string() }).to_string();
+        let response = dispatch(&root, "POST", "scan", "", body.as_bytes());
+        assert_eq!(response.status, "200 OK");
+        let value: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["count"], 2);
+        assert_eq!(value["tracks"].as_array().unwrap().len(), 2);
+
+        // The preview scan must not persist the requested folder...
+        let state = load_state(&root);
+        let roots = state["library"]["roots"].as_array().unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0], library.to_string_lossy().to_string());
+        // ...nor replace the library's previously scanned tracks.
+        assert_eq!(state["library"]["tracks"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn library_append_roots_keeps_existing_roots_and_scans_combined() {
+        let root = temp_root("append-roots");
+        let first = root.join("First");
+        let second = root.join("Second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(first.join("one.mp3"), b"one").unwrap();
+        std::fs::write(second.join("two.flac"), b"two").unwrap();
+
+        let body = json!({ "roots": [first.to_string_lossy().to_string()] }).to_string();
+        assert_eq!(
+            dispatch(&root, "POST", "library", "", body.as_bytes()).status,
+            "200 OK"
+        );
+
+        // The uppercase duplicate must be ignored case-insensitively.
+        let body = json!({
+            "appendRoots": [
+                second.to_string_lossy().to_string(),
+                second.to_string_lossy().to_uppercase(),
+            ],
+        })
+        .to_string();
+        let response = dispatch(&root, "POST", "library", "", body.as_bytes());
+        assert_eq!(response.status, "200 OK");
+
+        let state = load_state(&root);
+        let library = state["library"].as_object().unwrap();
+        let roots: Vec<&str> = library["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            roots,
+            vec![
+                first.to_string_lossy().as_ref(),
+                second.to_string_lossy().as_ref(),
+            ]
+        );
+        assert!(
+            library.get("appendRoots").is_none(),
+            "appendRoots must not be persisted"
+        );
+
+        let mut titles: Vec<&str> = library["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|track| track["title"].as_str())
+            .collect();
+        titles.sort_unstable();
+        assert_eq!(titles, vec!["one", "two"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn player_status_route_returns_valid_json() {
+        let root = temp_root("player-status");
+        let response = dispatch(&root, "GET", "player-status", "", b"");
+        assert_eq!(response.status, "200 OK");
+        let value: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(value["ok"], true);
+        assert!(value["data"].is_object());
+        assert_eq!(value["data"]["active"], false);
+        assert_eq!(value["data"]["playing"], false);
+        assert!(value["data"]["volume"].as_f64().is_some());
+        let _ = std::fs::remove_dir_all(root);
     }
 }

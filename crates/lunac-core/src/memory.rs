@@ -215,7 +215,7 @@ fn pet_list_path(root: &Path, kind: &str) -> Result<PathBuf, String> {
 
 /// 人格文件：`<exe 根>/config/pet-persona.md`。
 pub fn pet_persona_path(root: &Path) -> PathBuf {
-    root.join("config").join("pet-persona.md")
+    crate::paths::config_write_path(root, "pet", "pet-persona.md")
 }
 
 /// 行首来源前缀（v1 `[YYYY-MM-DD · global|pet] `）：只认宿主生成的严格形状。

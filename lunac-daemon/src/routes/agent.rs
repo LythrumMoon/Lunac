@@ -1,15 +1,16 @@
 //! Agent slot lifecycle and chat history endpoints.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
 use super::{body_json, query_param, Response};
-use lunac_core::{agent, chat_history, session_export};
+use lunac_agent::checkpoint as agent_checkpoint;
+use lunac_core::{agent, chat_history, session_export, subagent};
 
 /// Longest title kept when the first user prompt becomes the session title.
 const SESSION_TITLE_CHARS: usize = 48;
@@ -23,6 +24,24 @@ static SLOT_SESSION_IDS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::ne
 
 fn slot_session_ids() -> &'static Mutex<HashMap<String, String>> {
     SLOT_SESSION_IDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Slot names the daemon has seen at least once.
+///
+/// `main` / `pet` / `side` are always reported; per-conversation slots such as
+/// `chat0` only exist after the first request for them, so remembering the
+/// normalized name keeps `GET /api/agent/slots` in step with the renderer even
+/// when the slot is not running yet.
+static KNOWN_SLOTS: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+
+fn known_slots() -> &'static Mutex<BTreeSet<String>> {
+    KNOWN_SLOTS.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+fn remember_slot(slot: &str) {
+    if let Ok(mut guard) = known_slots().lock() {
+        guard.insert(slot.to_string());
+    }
 }
 
 fn bound_session_id(slot: &str) -> Option<String> {
@@ -205,6 +224,12 @@ fn resolve_session_id(slot: &str, requested: Option<String>) -> String {
 ///
 /// The first prompt becomes the title, later prompts append a user turn and
 /// bump `updatedAt`, so `GET /api/chat/history` sees the session immediately.
+///
+/// This runs BEFORE the agent streams anything, and the renderer overwrites the
+/// whole payload when the turn finishes. The insert therefore re-reads the row
+/// right before writing, and the append goes through `chat_history::update`
+/// (read-modify-write under the store's write lock), so it can never restore a
+/// stale snapshot over fields the renderer already saved.
 fn persist_user_turn(
     root: &Path,
     slot: &str,
@@ -213,61 +238,83 @@ fn persist_user_turn(
 ) -> Result<String, String> {
     let id = resolve_session_id(slot, requested_id);
     let now = now_millis();
-    let mut session = load_session(root, &id).unwrap_or_else(|| {
+    let fresh = || {
         json!({
             "id": id,
             "createdAt": now,
             "updatedAt": now,
             "messages": [],
         })
-    });
-    let Some(object) = session.as_object_mut() else {
-        return Err("chat session payload is not an object".to_string());
     };
-    object.insert("id".to_string(), Value::String(id.clone()));
-    if object.get("createdAt").and_then(Value::as_u64).unwrap_or(0) == 0 {
-        object.insert("createdAt".to_string(), json!(now));
-    }
-    let title_missing = object
-        .get("title")
-        .and_then(Value::as_str)
-        .map(is_default_title)
-        .unwrap_or(true);
-    if title_missing {
-        object.insert("title".to_string(), Value::String(session_title(prompt)));
-    }
-    object.insert("updatedAt".to_string(), json!(now));
-    object.insert("status".to_string(), json!("running"));
-    object.insert("slot".to_string(), Value::String(slot.to_string()));
+    let apply = |session: &mut Value| {
+        let Some(object) = session.as_object_mut() else {
+            return;
+        };
+        object.insert("id".to_string(), Value::String(id.clone()));
+        if object.get("createdAt").and_then(Value::as_u64).unwrap_or(0) == 0 {
+            object.insert("createdAt".to_string(), json!(now));
+        }
+        let title_missing = object
+            .get("title")
+            .and_then(Value::as_str)
+            .map(is_default_title)
+            .unwrap_or(true);
+        if title_missing {
+            object.insert("title".to_string(), Value::String(session_title(prompt)));
+        }
+        object.insert("updatedAt".to_string(), json!(now));
+        object.insert("status".to_string(), json!("running"));
+        object.insert("slot".to_string(), Value::String(slot.to_string()));
 
-    let messages = object
-        .entry("messages".to_string())
-        .or_insert_with(|| json!([]));
-    if !messages.is_array() {
-        *messages = json!([]);
-    }
-    if let Some(messages) = messages.as_array_mut() {
-        messages.push(json!({ "role": "user", "content": prompt }));
-    }
+        let messages = object
+            .entry("messages".to_string())
+            .or_insert_with(|| json!([]));
+        if !messages.is_array() {
+            *messages = json!([]);
+        }
+        if let Some(messages) = messages.as_array_mut() {
+            // The renderer persists the outgoing question itself, moments before
+            // this call. Appending unconditionally produced the question twice.
+            let already_last = messages.last().is_some_and(|last| {
+                last.get("role").and_then(Value::as_str) == Some("user")
+                    && last.get("content").and_then(Value::as_str) == Some(prompt)
+            });
+            if !already_last {
+                messages.push(json!({ "role": "user", "content": prompt }));
+            }
+        }
+    };
 
-    chat_history::upsert(root, &session)?;
+    let existing = load_session(root, &id).filter(Value::is_object);
+    if existing.is_some() {
+        // Read-modify-write inside the store's write lock: the payload is
+        // re-read there, so nothing the renderer saved in the meantime is lost.
+        chat_history::update(root, &id, apply)?;
+        return Ok(id);
+    }
+    // No usable row yet: create it, then append the same way so a renderer
+    // save that lands between the two steps still wins on top of ours.
+    chat_history::upsert(root, &fresh())?;
+    chat_history::update(root, &id, apply)?;
     Ok(id)
 }
 
 /// Keep the bound session's status in step with the live agent lifecycle.
+///
+/// The status frame (`result`) is the last thing the agent emits — exactly when
+/// the renderer POSTs the finished transcript. This used to re-save the whole
+/// payload it had read a moment earlier, which put the pre-answer snapshot back:
+/// after a restart the newest turn showed the question without its reply.
+/// It now touches `status` / `updatedAt` only, on top of the current row.
 fn update_session_status(root: &Path, slot: &str, status: &str) {
     let Some(id) = bound_session_id(slot) else {
         return;
     };
-    let Some(mut session) = load_session(root, &id) else {
-        return;
-    };
-    let Some(object) = session.as_object_mut() else {
-        return;
-    };
-    object.insert("status".to_string(), Value::String(status.to_string()));
-    object.insert("updatedAt".to_string(), json!(now_millis()));
-    if let Err(error) = chat_history::upsert(root, &session) {
+    // Status-only touch: the row's payload can be hundreds of KB (turns, steps,
+    // compaction cards) and rebuilding it just to flip two keys meant a full
+    // read + JSON round-trip + `trim_session` on every terminal agent event.
+    let result = chat_history::touch_status(root, &id, status);
+    if let Err(error) = result {
         eprintln!("[lunac-daemon] update chat session status failed ({id}): {error}");
     }
 }
@@ -279,7 +326,11 @@ fn observe_agent_event(root: &Path, slot: &str, line: &str) {
     let status = match value.get("type").and_then(Value::as_str).unwrap_or("") {
         "control_request" => "waiting_approval",
         "control_response" => "running",
-        "result" => "completed",
+        // Every shape that ends a turn must settle the row: the agent used to
+        // finish with `turn_end` / `done` / `error` often enough that
+        // `chat.db` kept `status: "running"` and the history list showed a
+        // finished conversation as 运行中 until the next prompt rewrote it.
+        "result" | "turn_end" | "turn_complete" | "done" | "error" | "agent_stopped" => "completed",
         _ => return,
     };
     update_session_status(root, slot, status);
@@ -289,7 +340,20 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
     let mut parts = rest.split('/');
     let head = parts.next().unwrap_or("");
     if head == "slots" {
-        return slots();
+        if method == "GET" {
+            return slots();
+        }
+        return Response::error("404 Not Found", "unknown agent action");
+    }
+    // M8：`/api/agent/session/:id/rewind` / `fork`。必须放在槽位归一之前 ——
+    // `session` 不是槽位名，落到 normalize_slot 会变成 `main`。
+    if head == "session" {
+        let tail = rest
+            .strip_prefix("session")
+            .unwrap_or("")
+            .strip_prefix('/')
+            .unwrap_or("");
+        return session_dispatch(root, method, tail, target, body);
     }
     if head == "history" || head == "search" {
         let tail = rest
@@ -299,7 +363,78 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
             .unwrap_or("");
         return chat_dispatch(root, method, head, tail, target, body);
     }
+    if head == "subagents" {
+        let tail = rest
+            .strip_prefix("subagents")
+            .unwrap_or("")
+            .strip_prefix('/')
+            .unwrap_or("");
+        return subagent_dispatch(root, method, tail, target, body);
+    }
+    if head == "runtime" {
+        let tail = rest
+            .strip_prefix("runtime")
+            .unwrap_or("")
+            .strip_prefix('/')
+            .unwrap_or("");
+        if method == "GET" && tail == "metrics" {
+            let path = root.join("state").join("chat.db");
+            return match turn_journal::Journal::open(&path) {
+                Ok(journal) => match journal.runtime_metrics() {
+                    Ok(m) => Response::ok(json!({
+                        "ok": true,
+                        "stream_reconnect_count": m.stream_reconnect_count,
+                        "stream_reconnect_success_count": m.stream_reconnect_success_count,
+                        "turn_resume_count": m.turn_resume_count,
+                        "recovery_latency_ms": m.recovery_latency_ms,
+                        "duplicate_tool_call_blocked": m.duplicate_tool_call_blocked,
+                        "mid_turn_steer_count": m.mid_turn_steer_count,
+                        "steer_apply_latency_ms": m.steer_apply_latency_ms,
+                        "unclean_exit_count": m.unclean_exit_count,
+                        "unfinished_runs_count": m.unfinished_runs_count,
+                    })),
+                    Err(error) => Response::error("500 Internal Server Error", error),
+                },
+                Err(error) => Response::error("500 Internal Server Error", error),
+            };
+        }
+        return Response::error("404 Not Found", "unknown runtime action");
+    }
+    if head == "runs" {
+        let tail = rest
+            .strip_prefix("runs")
+            .unwrap_or("")
+            .strip_prefix('/')
+            .unwrap_or("");
+        if method == "GET" && tail == "unfinished" {
+            let path = root.join("state").join("chat.db");
+            return match turn_journal::Journal::open(&path) {
+                Ok(journal) => match journal.unfinished_runs() {
+                    Ok(runs) => {
+                        let items: Vec<Value> = runs
+                            .into_iter()
+                            .map(|run| {
+                                json!({
+                                    "runId": run.run_id,
+                                    "sessionId": run.session_id,
+                                    "turn": run.turn,
+                                    "state": run.state,
+                                    "createdAt": run.created_at,
+                                    "updatedAt": run.updated_at,
+                                })
+                            })
+                            .collect();
+                        Response::ok(json!({ "ok": true, "runs": items }))
+                    }
+                    Err(error) => Response::error("500 Internal Server Error", error),
+                },
+                Err(error) => Response::error("500 Internal Server Error", error),
+            };
+        }
+        return Response::error("404 Not Found", "unknown runs action");
+    }
     let slot = agent::normalize_slot(head);
+    remember_slot(&slot);
     let action = parts.next().unwrap_or("");
     match (method, action) {
         ("GET", "status") => Response::ok(json!({
@@ -313,17 +448,28 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
         },
         ("POST", "stop") => {
             agent::stop_slot(&slot);
-            Response::ok(json!({ "ok": true, "slot": slot }))
+            // A killed agent emits no terminal frame, so nothing else would
+            // clear the row: without this the session stayed `running` in
+            // `chat.db` and the history sidebar kept listing it as 运行中 after
+            // the user pressed 停止.
+            update_session_status(root, &slot, "completed");
+            // M3：父会话被停止 ⇒ 级联强杀它名下的所有活跃子代理（按进程树）。
+            let mut killed = 0usize;
+            if let Some(session_id) = bound_session_id(&slot) {
+                killed += subagent::global().kill_children_for_parent(root, &session_id);
+            }
+            killed += subagent::global().kill_children_for_parent(root, &slot);
+            Response::ok(json!({ "ok": true, "slot": slot, "killedChildren": killed }))
         }
         ("POST", "send") => send(root, &slot, body, false),
         // Ask a live agent to drop cached HTTP clients / DNS results without
         // restarting the whole conversation (used when the AI window closes or
-        // the proxy configuration changes).
+        // the proxy configuration changes). A slot that is not running has no
+        // cached network state, so the request still succeeds: the renderer
+        // fires this from a cleanup effect and must never surface an error.
         ("POST", "network-refresh") => {
-            match agent::send_slot(&slot, "{\"type\":\"network_refresh\"}") {
-                Ok(()) => Response::ok(json!({ "ok": true, "slot": slot })),
-                Err(error) => Response::error("409 Conflict", error),
-            }
+            let _ = agent::send_slot(&slot, "{\"type\":\"network_refresh\"}");
+            Response::ok(json!({ "ok": true, "slot": slot, "refreshed": true }))
         }
         ("POST", "approval") => send(root, &slot, body, true),
         ("POST", "resume") => {
@@ -333,6 +479,59 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
                 }
             }
             send(root, &slot, body, false)
+        }
+        ("POST", "steer") => {
+            let started = std::time::Instant::now();
+            let value = match body_json(body) {
+                Ok(value) => value,
+                Err(error) => return Response::error("400 Bad Request", error),
+            };
+            let message = value
+                .get("message")
+                .or_else(|| value.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if message.is_empty() {
+                return Response::error("400 Bad Request", "message is required");
+            }
+            let payload = json!({
+                "type": "steer",
+                "message": format!("<steering_message>{message}</steering_message>"),
+            })
+            .to_string();
+            let delivered = agent::send_slot(&slot, &payload).is_ok();
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let db_path = root.join("state").join("chat.db");
+            if let Ok(journal) = turn_journal::Journal::open(&db_path) {
+                let _ = journal.inc_metric("mid_turn_steer_count", 1);
+                let _ = journal.set_metric("steer_apply_latency_ms", latency_ms);
+            }
+            Response::ok(json!({
+                "ok": true,
+                "slot": slot,
+                "delivered": delivered,
+                "steer_apply_latency_ms": latency_ms,
+            }))
+        }
+        ("POST", "resume-run") => {
+            let value = match body_json(body) {
+                Ok(value) => value,
+                Err(error) => return Response::error("400 Bad Request", error),
+            };
+            let run_id = value
+                .get("run_id")
+                .or_else(|| value.get("runId"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if run_id.is_empty() {
+                return Response::error("400 Bad Request", "run_id is required");
+            }
+            match agent::start_slot_resume(root, &slot, run_id) {
+                Ok(()) => Response::ok(json!({ "ok": true, "slot": slot, "runId": run_id })),
+                Err(error) => Response::error("500 Internal Server Error", error),
+            }
         }
         ("GET", "events") => {
             let mut events = Vec::new();
@@ -349,12 +548,375 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
     }
 }
 
+/// M8 双快照回滚 / 分叉路由。
+///
+///   · `POST /api/agent/session/:id/rewind`
+///       body `{ "turn": N, "mode": "chat_only" | "files_only" | "both",
+///               "dryRun": true|false }`
+///   · `POST /api/agent/session/:id/fork`
+///       body `{ "turn": N, "newSessionId": "optional-new-id" }`
+fn session_dispatch(
+    root: &Path,
+    method: &str,
+    tail: &str,
+    target: &str,
+    body: &[u8],
+) -> Response {
+    let mut parts = tail.split('/');
+    let Some(id) = parts.next().filter(|id| !id.trim().is_empty()) else {
+        return Response::error("400 Bad Request", "session id is required");
+    };
+    let action = parts.next().unwrap_or("");
+    match (method, action) {
+        ("POST", "rewind") => session_rewind(root, id, target, body),
+        ("POST", "fork") => session_fork(root, id, body),
+        _ => Response::error("404 Not Found", "unknown session action"),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RewindMode {
+    ChatOnly,
+    FilesOnly,
+    Both,
+}
+
+impl RewindMode {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "chat_only" | "chat-only" | "chat" => Some(Self::ChatOnly),
+            "files_only" | "files-only" | "files" => Some(Self::FilesOnly),
+            "both" | "" => Some(Self::Both),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ChatOnly => "chat_only",
+            Self::FilesOnly => "files_only",
+            Self::Both => "both",
+        }
+    }
+
+    fn includes_chat(self) -> bool {
+        matches!(self, Self::ChatOnly | Self::Both)
+    }
+
+    fn includes_files(self) -> bool {
+        matches!(self, Self::FilesOnly | Self::Both)
+    }
+}
+
+fn value_u64(value: &Value, keys: &[&str]) -> Option<u64> {
+    for key in keys {
+        if let Some(number) = value.get(*key).and_then(Value::as_u64) {
+            return Some(number);
+        }
+        if let Some(text) = value.get(*key).and_then(Value::as_str) {
+            if let Ok(number) = text.trim().parse::<u64>() {
+                return Some(number);
+            }
+        }
+    }
+    None
+}
+
+fn value_bool(value: &Value, keys: &[&str]) -> Option<bool> {
+    for key in keys {
+        if let Some(flag) = value.get(*key).and_then(Value::as_bool) {
+            return Some(flag);
+        }
+    }
+    None
+}
+
+fn parse_chat_session(root: &Path, id: &str) -> Option<Value> {
+    let raw = chat_history::session_json(root, id);
+    if raw.trim() == "null" {
+        return None;
+    }
+    serde_json::from_str(&raw).ok()
+}
+
+fn message_count(session: &Value) -> usize {
+    session
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0)
+}
+
+fn session_rewind(root: &Path, id: &str, target: &str, body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let turn = value_u64(&value, &["turn", "toTurn", "to_turn", "targetTurn"])
+        .or_else(|| query_param(target, "turn").and_then(|raw| raw.parse::<u64>().ok()));
+    let Some(turn) = turn else {
+        return Response::error("400 Bad Request", "turn is required");
+    };
+    let mode_raw = value
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("both");
+    let Some(mode) = RewindMode::parse(mode_raw) else {
+        return Response::error(
+            "400 Bad Request",
+            "mode must be chat_only, files_only or both",
+        );
+    };
+    let dry_run = value_bool(&value, &["dryRun", "dry_run", "dryrun"]).unwrap_or(false);
+    let snapshot = match agent_checkpoint::latest_turn_snapshot(root, id, turn) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return Response::error("404 Not Found", error),
+    };
+    let diffs = agent_checkpoint::preview_snapshot(&snapshot);
+    let changed_files = diffs.iter().filter(|diff| diff.changed).count();
+    let current = parse_chat_session(root, id);
+    let current_messages = current.as_ref().map(message_count).unwrap_or(0);
+    let target_messages = snapshot
+        .chat
+        .as_ref()
+        .map(message_count)
+        .unwrap_or(current_messages);
+    let messages_removed = current_messages.saturating_sub(target_messages);
+    let (current_turns, target_turns, _) =
+        chat_history::preview_turn_rewind(root, id, turn).unwrap_or((0, turn, messages_removed));
+
+    let preview = json!({
+        "turn": turn,
+        "mode": mode.as_str(),
+        "dryRun": dry_run,
+        "files": if mode.includes_files() { Value::Array(diffs.iter().map(|diff| json!({
+            "path": diff.path,
+            "changed": diff.changed,
+            "existedTarget": diff.existed_target,
+            "targetSha256": diff.target_sha256,
+            "currentSha256": diff.current_sha256,
+        })).collect()) } else { json!([]) },
+        "changedFiles": changed_files,
+        "chat": {
+            "currentTurns": current_turns,
+            "targetTurns": target_turns,
+            "currentMessages": current_messages,
+            "targetMessages": target_messages,
+            "messagesRemoved": messages_removed,
+        },
+        "checkpointFilesSaved": snapshot.files.len(),
+    });
+    if dry_run {
+        return Response::ok(preview);
+    }
+
+    // 安全纪律：回滚任何文件 / 对话之前，先把**当前状态**另存为 pre-rewind 快照。
+    let files: Vec<PathBuf> = snapshot
+        .files
+        .iter()
+        .map(|file| PathBuf::from(&file.path))
+        .collect();
+    let started = Instant::now();
+    let backup = match agent_checkpoint::save_pre_rewind_snapshot(
+        root,
+        id,
+        turn,
+        &files,
+        current.as_ref(),
+    ) {
+        Ok(path) => path,
+        Err(error) => return Response::error("500 Internal Server Error", error),
+    };
+
+    let mut files_restored = 0usize;
+    if mode.includes_files() {
+        match agent_checkpoint::restore_snapshot_files(root, &snapshot) {
+            Ok(count) => files_restored = count,
+            Err(error) => return Response::error("500 Internal Server Error", error),
+        }
+    }
+    if mode.includes_chat() {
+        if let Some(chat) = &snapshot.chat {
+            let mut restored = chat.clone();
+            if let Some(object) = restored.as_object_mut() {
+                object.insert("id".to_string(), json!(id));
+                object.insert("updatedAt".to_string(), json!(now_millis()));
+                object.insert("status".to_string(), json!("completed"));
+            }
+            if let Err(error) = chat_history::upsert(root, &restored) {
+                return Response::error("500 Internal Server Error", error);
+            }
+        } else if let Err(error) = chat_history::rewind_to_turn(root, id, turn) {
+            return Response::error("500 Internal Server Error", error);
+        }
+    }
+    let restore_ms = started.elapsed().as_millis() as u64;
+    record_m8_metric(root, "rewind_restore_ms", restore_ms, false);
+    record_m8_metric(root, "checkpoint_files_saved", snapshot.files.len() as u64, true);
+
+    Response::ok(json!({
+        "ok": true,
+        "turn": turn,
+        "mode": mode.as_str(),
+        "dryRun": false,
+        "filesRestored": files_restored,
+        "changedFiles": changed_files,
+        "preRewindBackup": backup.to_string_lossy(),
+        "rewind_restore_ms": restore_ms,
+        "preview": preview,
+    }))
+}
+
+fn session_fork(root: &Path, id: &str, body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let turn = value_u64(&value, &["turn", "fromTurn", "from_turn", "targetTurn"]);
+    let Some(turn) = turn else {
+        return Response::error("400 Bad Request", "turn is required");
+    };
+    let snapshot = match agent_checkpoint::latest_turn_snapshot(root, id, turn) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return Response::error("404 Not Found", error),
+    };
+    let requested = value
+        .get("newSessionId")
+        .or_else(|| value.get("new_session_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let new_id = requested
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{id}-fork-{}", now_millis()));
+    if new_id == id {
+        return Response::error("400 Bad Request", "fork session id must differ from source");
+    }
+    let forked = if let Some(chat) = &snapshot.chat {
+        match chat_history::fork_from_chat(root, id, chat, &new_id, turn) {
+            Ok(session) => session,
+            Err(error) => return Response::error("500 Internal Server Error", error),
+        }
+    } else {
+        match chat_history::fork_to_turn(root, id, turn, &new_id) {
+            Ok(session) => session,
+            Err(error) => return Response::error("500 Internal Server Error", error),
+        }
+    };
+    let snapshots_copied = agent_checkpoint::clone_snapshots_upto(root, id, &new_id, turn)
+        .unwrap_or(0);
+    Response::ok(json!({
+        "ok": true,
+        "sessionId": new_id,
+        "forkedFrom": id,
+        "turn": turn,
+        "turns": chat_history::turn_count(&forked),
+        "messageCount": message_count(&forked),
+        "checkpointFilesCopied": snapshots_copied,
+    }))
+}
+
+fn record_m8_metric(root: &Path, name: &str, value: u64, increment: bool) {
+    let db_path = root.join("state").join("chat.db");
+    if let Ok(journal) = turn_journal::Journal::open(&db_path) {
+        if increment {
+            let _ = journal.inc_metric(name, value);
+        } else {
+            let _ = journal.set_metric(name, value);
+        }
+    }
+}
+
 fn slots() -> Response {
-    let items: Vec<Value> = ["main", "pet", "side"]
+    let mut names: BTreeSet<String> = [agent::SLOT_MAIN, agent::SLOT_PET, agent::SLOT_SIDE]
         .into_iter()
-        .map(|slot| json!({ "slot": slot, "running": agent::running_slot(slot) }))
+        .map(str::to_string)
+        .collect();
+    if let Ok(guard) = known_slots().lock() {
+        names.extend(guard.iter().cloned());
+    }
+    let items: Vec<Value> = names
+        .into_iter()
+        .map(|slot| {
+            let running = agent::running_slot(&slot);
+            json!({ "slot": slot, "running": running })
+        })
         .collect();
     Response::ok(json!({ "ok": true, "slots": items }))
+}
+
+/// M3：`/api/agent/subagents/...` 编排层路由。
+///
+///   · `POST spawn`        —— 派生受控子代理（深度 / 并发 / 超时 / 预算护栏在 core 层）；
+///   · `GET  metrics`      —— 活跃数 / 历史总数 / 峰值并发 / 超时 / 强杀计数；
+///   · `GET  events`       —— 排空父会话的终态事件（完成 / 失败 / 超时 / 强杀）；
+///   · `POST :childId/kill`—— 进程树强杀单个子代理；
+///   · `POST kill-parent`  —— 级联强杀某父会话名下所有子代理。
+fn subagent_dispatch(
+    root: &Path,
+    method: &str,
+    tail: &str,
+    target: &str,
+    body: &[u8],
+) -> Response {
+    let mut parts = tail.split('/');
+    let head = parts.next().unwrap_or("");
+    match (method, head) {
+        ("POST", "spawn") => {
+            let value = match body_json(body) {
+                Ok(value) => value,
+                Err(error) => return Response::error("400 Bad Request", error),
+            };
+            let request: subagent::SubagentSpawnRequest =
+                match serde_json::from_value(value) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        return Response::error(
+                            "400 Bad Request",
+                            format!("invalid subagent request: {error}"),
+                        )
+                    }
+                };
+            match subagent::global().spawn_agent(root, request) {
+                Ok(record) => Response::ok(json!({ "ok": true, "subagent": record })),
+                Err(error) => Response::error("400 Bad Request", error),
+            }
+        }
+        ("GET", "metrics") => {
+            let parent = query_param(target, "parentSessionId");
+            let metrics = subagent::global().metrics(parent.as_deref());
+            Response::ok(json!({ "ok": true, "metrics": metrics }))
+        }
+        ("GET", "events") => {
+            let parent = query_param(target, "parentSessionId").unwrap_or_default();
+            let events = subagent::global().drain_parent_events(&parent);
+            Response::ok(json!({ "ok": true, "events": events }))
+        }
+        ("POST", "kill-parent") => {
+            let value = match body_json(body) {
+                Ok(value) => value,
+                Err(error) => return Response::error("400 Bad Request", error),
+            };
+            let parent = value
+                .get("parentSessionId")
+                .or_else(|| value.get("parent_session_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if parent.trim().is_empty() {
+                return Response::error("400 Bad Request", "parentSessionId is required");
+            }
+            let killed = subagent::global().kill_children_for_parent(root, parent.trim());
+            Response::ok(json!({ "ok": true, "killedCount": killed }))
+        }
+        ("POST", child_id) if !child_id.is_empty() => {
+            if parts.next() != Some("kill") {
+                return Response::error("404 Not Found", "unknown subagent action");
+            }
+            let killed = subagent::global().kill_child(root, child_id);
+            Response::ok(json!({ "ok": true, "killed": killed }))
+        }
+        _ => Response::error("404 Not Found", "unknown subagent action"),
+    }
 }
 
 /// Upgrade `/ws/agent/:slot` and stream the slot's raw JSON event queue.
@@ -513,10 +1075,14 @@ fn chat_dispatch(
             }
             Response::ok(json!({ "ok": true, "session": parse_json(&session) }))
         }
-        ("DELETE", "") => match chat_history::delete(root, id) {
-            Ok(()) => Response::ok(json!({ "ok": true })),
-            Err(error) => Response::error("500 Internal Server Error", error),
-        },
+        ("DELETE", "") => {
+            // M3：删除父会话前先级联强杀其活跃子代理，避免留下孤儿进程。
+            let killed = subagent::global().kill_children_for_parent(root, id);
+            match chat_history::delete(root, id) {
+                Ok(()) => Response::ok(json!({ "ok": true, "killedChildren": killed })),
+                Err(error) => Response::error("500 Internal Server Error", error),
+            }
+        }
         ("GET", "export") => {
             let session = chat_history::session_json(root, id);
             if session.trim() == "null" {
@@ -593,7 +1159,6 @@ pub fn history_search(root: &Path, target: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn temp_root(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -704,6 +1269,127 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    fn slots_listing(root: &Path) -> Value {
+        let response = dispatch(root, "GET", "slots", "/api/agent/slots", b"");
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        serde_json::from_str(&response.body).expect("slots JSON")
+    }
+
+    /// A finished or stopped turn must not leave `status: "running"` behind.
+    ///
+    /// The daemon only recognised `result` as the end of a turn, so an agent
+    /// that finished with `turn_end` / `done` / `error` left the row running and
+    /// the history sidebar listed a finished conversation as 运行中. A killed
+    /// agent emits no frame at all, so `POST stop` has to settle the row itself.
+    ///
+    /// Runs on its own slot: `chat0` is bound by `chat0_send_persists_...` and
+    /// the binding map is process-wide, so sharing it made that test read this
+    /// one's session.
+    #[test]
+    fn stop_and_terminal_frames_settle_the_stored_status() {
+        let root = temp_root("settle");
+        let slot = "chat9";
+        slot_session_ids().lock().unwrap().remove(slot);
+        let body = json!({ "line": user_line("settle the row") }).to_string();
+        let send = |root: &Path| {
+            let target = format!("/api/agent/{slot}/send");
+            let rest = format!("{slot}/send");
+            dispatch(root, "POST", &rest, &target, body.as_bytes())
+        };
+        let _ = send(&root);
+
+        let status_of = |root: &Path| -> String {
+            let listing = listed(root);
+            listing["sessions"][0]["status"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert_eq!(status_of(&root), "running", "send marks the row running");
+
+        // Every terminal shape the agent may pick must settle it.
+        for line in [
+            r#"{"type":"turn_end"}"#,
+            r#"{"type":"done"}"#,
+            r#"{"type":"error","error":"boom"}"#,
+            r#"{"type":"result","subtype":"success"}"#,
+            r#"{"type":"agent_stopped"}"#,
+        ] {
+            let _ = send(&root);
+            assert_eq!(status_of(&root), "running");
+            observe_agent_event(&root, slot, line);
+            assert_eq!(status_of(&root), "completed", "frame {line} must settle the row");
+        }
+
+        // A killed agent emits nothing: the stop route must settle it.
+        let _ = send(&root);
+        assert_eq!(status_of(&root), "running");
+        let rest = format!("{slot}/stop");
+        let target = format!("/api/agent/{slot}/stop");
+        let response = dispatch(&root, "POST", &rest, &target, b"");
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        assert_eq!(status_of(&root), "completed", "stop must settle the row");
+
+        slot_session_ids().lock().unwrap().remove(slot);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn slot_names(value: &Value) -> Vec<String> {
+        value["slots"]
+            .as_array()
+            .expect("slots array")
+            .iter()
+            .filter_map(|item| item["slot"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn slots_lists_fixed_and_known_agent_slots() {
+        let root = temp_root("slots");
+        let value = slots_listing(&root);
+        assert_eq!(value["ok"], true);
+        let names = slot_names(&value);
+        for fixed in [agent::SLOT_MAIN, agent::SLOT_PET, agent::SLOT_SIDE] {
+            assert!(names.iter().any(|name| name == fixed), "missing {fixed}");
+        }
+        for item in value["slots"].as_array().expect("slots array") {
+            assert!(
+                item["running"].is_boolean(),
+                "running must be a boolean: {}",
+                item["running"]
+            );
+        }
+
+        // Only GET is the slots surface; other methods stay unknown actions.
+        let response = dispatch(&root, "POST", "slots", "/api/agent/slots", b"{}");
+        assert_eq!(response.status, "404 Not Found", "{}", response.body);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn network_refresh_succeeds_for_a_stopped_slot_and_registers_it() {
+        let root = temp_root("refresh");
+        let response = dispatch(
+            &root,
+            "POST",
+            "chat0/network-refresh",
+            "/api/agent/chat0/network-refresh",
+            b"",
+        );
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let value: Value = serde_json::from_str(&response.body).expect("refresh JSON");
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["slot"], "chat0");
+        assert_eq!(value["refreshed"], true);
+
+        let names = slot_names(&slots_listing(&root));
+        assert!(
+            names.iter().any(|name| name == "chat0"),
+            "network-refresh must register chat0: {names:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn side_and_pet_sends_do_not_pollute_history() {
         let root = temp_root("side-pet");
@@ -716,6 +1402,329 @@ mod tests {
         }
         let listing = listed(&root);
         assert_eq!(listing["sessions"].as_array().expect("sessions").len(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subagent_metrics_route_reports_a_parent_slice() {
+        let root = temp_root("subagent-metrics");
+        let parent = format!("metrics-parent-{}", now_millis());
+        let target = format!("/api/agent/subagents/metrics?parentSessionId={parent}");
+        let response = dispatch(&root, "GET", "subagents/metrics", &target, b"");
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let value: Value = serde_json::from_str(&response.body).expect("metrics JSON");
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["metrics"]["activeCount"], 0);
+        assert_eq!(value["metrics"]["totalSpawned"], 0);
+        assert_eq!(value["metrics"]["completedCount"], 0);
+        assert_eq!(value["metrics"]["timeoutCount"], 0);
+        assert_eq!(value["metrics"]["killedCount"], 0);
+        assert_eq!(value["metrics"]["maxConcurrentObserved"], 0);
+        assert!(value["metrics"]["children"]
+            .as_array()
+            .expect("children array")
+            .is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// M7: the resilience metrics route must expose every counter the gate
+    /// scrapes, and a mid-turn steer must be accepted (and counted) even when
+    /// the slot is not running, so the daemon can report the attempt.
+    #[test]
+    fn runtime_metrics_and_steer_report_m7_fields() {
+        let root = temp_root("m7-runtime");
+        // Seed a journal with non-default M7 counters to prove the route reads
+        // the persisted values rather than only echoing defaults.
+        let db_path = root.join("state").join("chat.db");
+        let journal = turn_journal::Journal::open(&db_path).expect("open journal");
+        journal
+            .inc_metric("stream_reconnect_count", 3)
+            .expect("inc reconnect");
+        journal
+            .inc_metric("stream_reconnect_success_count", 2)
+            .expect("inc reconnect success");
+        journal
+            .inc_metric("turn_resume_count", 1)
+            .expect("inc resume");
+        journal
+            .set_metric("recovery_latency_ms", 42)
+            .expect("set recovery latency");
+        journal
+            .inc_metric("duplicate_tool_call_blocked", 4)
+            .expect("inc duplicate");
+        journal
+            .inc_metric("unclean_exit_count", 1)
+            .expect("inc unclean");
+        drop(journal);
+
+        let response = dispatch(
+            &root,
+            "GET",
+            "runtime/metrics",
+            "/api/agent/runtime/metrics",
+            b"",
+        );
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let metrics: Value = serde_json::from_str(&response.body).expect("metrics JSON");
+        assert_eq!(metrics["ok"], true);
+        assert_eq!(metrics["stream_reconnect_count"], 3);
+        assert_eq!(metrics["stream_reconnect_success_count"], 2);
+        assert_eq!(metrics["turn_resume_count"], 1);
+        assert_eq!(metrics["recovery_latency_ms"], 42);
+        assert_eq!(metrics["duplicate_tool_call_blocked"], 4);
+        assert_eq!(metrics["unclean_exit_count"], 1);
+        assert_eq!(metrics["mid_turn_steer_count"], 0);
+        assert_eq!(metrics["steer_apply_latency_ms"], 0);
+        assert_eq!(metrics["unfinished_runs_count"], 0);
+
+        // Steer must succeed (ok:true) and record the metric even though no
+        // agent process is attached, so `delivered` is false but counted.
+        let steer_body = json!({ "message": "focus on the failing test" }).to_string();
+        let steer = dispatch(
+            &root,
+            "POST",
+            "main/steer",
+            "/api/agent/main/steer",
+            steer_body.as_bytes(),
+        );
+        assert_eq!(steer.status, "200 OK", "{}", steer.body);
+        let steer_json: Value = serde_json::from_str(&steer.body).expect("steer JSON");
+        assert_eq!(steer_json["ok"], true);
+        assert_eq!(steer_json["slot"], "main");
+        assert!(steer_json["steer_apply_latency_ms"].is_u64());
+
+        // The steer counter is now visible through the metrics route.
+        let after = dispatch(
+            &root,
+            "GET",
+            "runtime/metrics",
+            "/api/agent/runtime/metrics",
+            b"",
+        );
+        let after_json: Value = serde_json::from_str(&after.body).expect("metrics JSON");
+        assert_eq!(after_json["mid_turn_steer_count"], 1);
+
+        // An empty steering message is rejected before it can reach a live run.
+        let empty = dispatch(
+            &root,
+            "POST",
+            "main/steer",
+            "/api/agent/main/steer",
+            b"{}",
+        );
+        assert_eq!(empty.status, "400 Bad Request", "{}", empty.body);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subagent_spawn_rejects_depth_one() {
+        let root = temp_root("subagent-depth");
+        let body = json!({
+            "parentSessionId": "depth-parent",
+            "role": "worker",
+            "prompt": "nested spawn must be refused",
+            "profile": "coding_worker",
+            "depth": 1,
+        })
+        .to_string();
+        let response = dispatch(
+            &root,
+            "POST",
+            "subagents/spawn",
+            "/api/agent/subagents/spawn",
+            body.as_bytes(),
+        );
+        assert_eq!(response.status, "400 Bad Request", "{}", response.body);
+        let value: Value = serde_json::from_str(&response.body).expect("spawn error JSON");
+        assert_eq!(value["ok"], false);
+        assert!(
+            value["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("max subagent recursion depth (1) reached"),
+            "unexpected error: {}",
+            value["error"]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn m8_gate_root(tag: &str) -> PathBuf {
+        let base = std::env::var("LUNAC_M8_GATE_ROOT")
+            .unwrap_or_else(|_| r"D:\Lunac-3\m8-gate".to_string());
+        let candidate = PathBuf::from(base).join(format!(
+            "daemon-m8-{}-{}-{tag}",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&candidate);
+        if std::fs::create_dir_all(&candidate).is_ok() {
+            return candidate;
+        }
+        let fallback = std::env::temp_dir().join(format!(
+            "lunac-daemon-m8-{}-{}-{tag}",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&fallback);
+        std::fs::create_dir_all(&fallback).expect("create fallback M8 gate root");
+        fallback
+    }
+
+    /// M8 gate experiment 3: three turns editing four files, dry-run preview,
+    /// rewind(mode=both) to turn 1 (byte-exact + pre-rewind backup + <300 ms),
+    /// then fork an independent session cloned from turn 1.
+    #[test]
+    fn dual_snapshot_rewind_and_fork_restore_files_and_chat() {
+        let root = m8_gate_root("rewind-fork");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let session_id = "m8-rewind-session";
+        let files: Vec<PathBuf> = (0..4)
+            .map(|index| workspace.join(format!("src-{index}.txt")))
+            .collect();
+        let mut expected_turn1: Vec<String> = Vec::new();
+        let now = now_millis();
+        let mut chat = json!({
+            "id": session_id,
+            "title": "M8 dual snapshot",
+            "createdAt": now,
+            "updatedAt": now,
+            "messages": [],
+        });
+
+        for turn in 1u64..=3 {
+            let contents: Vec<String> = (0..4)
+                .map(|index| format!("turn-{turn}-file-{index}\nsecond-line-{turn}\n"))
+                .collect();
+            for (file, content) in files.iter().zip(contents.iter()) {
+                std::fs::write(file, content).expect("write workspace file");
+            }
+            if turn == 1 {
+                expected_turn1 = contents;
+            }
+            if let Some(messages) = chat["messages"].as_array_mut() {
+                messages.push(json!({"role": "user", "content": format!("turn {turn}")}));
+                messages.push(json!({"role": "assistant", "content": format!("answer {turn}")}));
+            }
+            chat["updatedAt"] = json!(now_millis());
+            chat_history::upsert(&root, &chat).expect("seed chat session");
+            lunac_agent::checkpoint::record_turn_snapshot(
+                &root,
+                session_id,
+                turn,
+                &files,
+                Some(&chat),
+            )
+            .expect("record turn snapshot");
+        }
+
+        // dryRun preview: the file list and chat truncation are reported without touching disk.
+        let rest = format!("session/{session_id}/rewind");
+        let target = format!("/api/agent/{rest}");
+        let dry_body = json!({"turn": 1, "mode": "both", "dryRun": true}).to_string();
+        let dry = dispatch(&root, "POST", &rest, &target, dry_body.as_bytes());
+        assert_eq!(dry.status, "200 OK", "{}", dry.body);
+        let dry_value: Value = serde_json::from_str(&dry.body).expect("dry run JSON");
+        assert_eq!(dry_value["dryRun"], true);
+        assert_eq!(dry_value["changedFiles"], 4);
+        assert_eq!(dry_value["files"].as_array().unwrap().len(), 4);
+        assert!(dry_value["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|file| file["changed"] == true));
+        assert_eq!(dry_value["chat"]["currentTurns"], 3);
+        assert_eq!(dry_value["chat"]["targetTurns"], 1);
+        assert_eq!(dry_value["chat"]["messagesRemoved"], 4);
+        for (index, file) in files.iter().enumerate() {
+            assert_eq!(
+                std::fs::read_to_string(file).unwrap(),
+                format!("turn-3-file-{index}\nsecond-line-3\n"),
+                "dryRun must not mutate files"
+            );
+        }
+
+        // Real rewind: pre-rewind backup first, then byte-exact restore + chat truncation.
+        let body = json!({"turn": 1, "mode": "both"}).to_string();
+        let rewind = dispatch(&root, "POST", &rest, &target, body.as_bytes());
+        assert_eq!(rewind.status, "200 OK", "{}", rewind.body);
+        let rewind_value: Value = serde_json::from_str(&rewind.body).expect("rewind JSON");
+        assert_eq!(rewind_value["ok"], true);
+        assert_eq!(rewind_value["filesRestored"], 4);
+        let restore_ms = rewind_value["rewind_restore_ms"].as_u64().unwrap_or(u64::MAX);
+        assert!(restore_ms < 300, "rewind_restore_ms={restore_ms} must be < 300");
+        let backup = PathBuf::from(
+            rewind_value["preRewindBackup"]
+                .as_str()
+                .expect("preRewindBackup path"),
+        );
+        assert!(backup.exists(), "pre-rewind backup must exist: {}", backup.display());
+
+        for (index, file) in files.iter().enumerate() {
+            let restored = std::fs::read_to_string(file).unwrap();
+            assert_eq!(restored, expected_turn1[index], "file {index} byte-for-byte");
+            assert_eq!(
+                lunac_agent::checkpoint::file_sha256(file).as_deref(),
+                Some(lunac_agent::checkpoint::sha256_bytes(expected_turn1[index].as_bytes()).as_str()),
+                "file {index} SHA-256"
+            );
+        }
+
+        let restored_chat: Value = serde_json::from_str(&chat_history::session_json(&root, session_id))
+            .expect("restored chat");
+        assert_eq!(chat_history::turn_count(&restored_chat), 1);
+        assert_eq!(message_count(&restored_chat), 2);
+
+        let snapshots_dir =
+            lunac_agent::checkpoint::snapshot_session_dir(&root, session_id).join("snapshots");
+        let has_backup = std::fs::read_dir(&snapshots_dir)
+            .unwrap()
+            .flatten()
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("pre-rewind")
+            });
+        assert!(has_backup, "pre-rewind manifest must be persisted");
+
+        // Fork from turn 1: independent clone of chat + checkpoint state.
+        let rest = format!("session/{session_id}/fork");
+        let target = format!("/api/agent/{rest}");
+        let body = json!({"turn": 1}).to_string();
+        let fork = dispatch(&root, "POST", &rest, &target, body.as_bytes());
+        assert_eq!(fork.status, "200 OK", "{}", fork.body);
+        let fork_value: Value = serde_json::from_str(&fork.body).expect("fork JSON");
+        let fork_id = fork_value["sessionId"].as_str().expect("fork session id");
+        assert_ne!(fork_id, session_id, "fork must be a distinct session");
+        assert_eq!(fork_value["turns"], 1);
+        assert_eq!(fork_value["messageCount"], 2);
+        assert!(fork_value["checkpointFilesCopied"].as_u64().unwrap_or(0) >= 1);
+        let forked: Value = serde_json::from_str(&chat_history::session_json(&root, fork_id))
+            .expect("forked chat");
+        assert_eq!(forked["id"], fork_id);
+        assert_eq!(forked["forkedFrom"], session_id);
+        assert_eq!(forked["forkTurn"], 1);
+        assert_eq!(chat_history::turn_count(&forked), 1);
+        assert!(lunac_agent::checkpoint::latest_turn_snapshot(&root, fork_id, 1).is_ok());
+
+        // Mutating the fork must not touch the source session.
+        let mut fork_changed = forked.clone();
+        if let Some(messages) = fork_changed["messages"].as_array_mut() {
+            messages.push(json!({"role": "user", "content": "fork-only turn"}));
+        }
+        chat_history::upsert(&root, &fork_changed).expect("mutate fork");
+        let source_after: Value = serde_json::from_str(&chat_history::session_json(&root, session_id))
+            .expect("source after fork mutation");
+        assert_eq!(chat_history::turn_count(&source_after), 1);
+        assert_eq!(message_count(&source_after), 2);
+
+        println!(
+            "M8 rewind-gate: files={} restore_ms={restore_ms} fork={fork_id} snapshots_copied={}",
+            files.len(),
+            fork_value["checkpointFilesCopied"].as_u64().unwrap_or(0)
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

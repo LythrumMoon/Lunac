@@ -14,6 +14,8 @@ use std::path::PathBuf;
 use serde_json::{json, Map, Value};
 
 use super::{body_json, query_param, Response};
+use lunac_core::global_audio as core_global;
+use lunac_core::mic_pipeline as core_mic;
 use lunac_core::tuning as core_tuning;
 
 const DEFAULT_SAMPLE_RATE: f64 = 48_000.0;
@@ -885,6 +887,233 @@ fn meter_view(root: &Path) -> Response {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Global / Internal audio (VB-Cable loopback)
+// ---------------------------------------------------------------------------
+
+fn global_status(root: &Path) -> Response {
+    match serde_json::to_value(core_global::status(root)) {
+        Ok(mut value) => {
+            value["ok"] = json!(true);
+            Response::ok(value)
+        }
+        Err(error) => Response::error("500 Internal Server Error", error.to_string()),
+    }
+}
+
+fn global_mode(root: &Path, body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let mode = string_at(&value, &["mode"])
+        .map(|mode| mode.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let global = match mode.as_str() {
+        "global" => true,
+        "internal" => false,
+        _ => {
+            return Response::error("400 Bad Request", "mode must be internal or global")
+        }
+    };
+    let output = string_at(&value, &["outputDevice", "output_device"])
+        .filter(|output| !output.trim().is_empty());
+    let buffer_profile = string_at(&value, &["bufferProfile", "buffer_profile"])
+        .filter(|profile| !profile.trim().is_empty());
+    if global {
+        if let Some(reason) = core_mic::global_activation_conflict(root) {
+            return Response::json(
+                "409 Conflict",
+                json!({
+                    "ok": false,
+                    "code": "CHANNEL_CONFLICT",
+                    "channelConflict": true,
+                    "channel_conflict": true,
+                    "conflictReason": reason,
+                    "conflict_reason": reason,
+                }),
+            );
+        }
+    }
+    match core_global::set_mode(
+        root,
+        global,
+        output.as_deref(),
+        buffer_profile.as_deref(),
+    ) {
+        Ok(status) => match serde_json::to_value(status) {
+            Ok(mut value) => {
+                value["ok"] = json!(true);
+                Response::ok(value)
+            }
+            Err(error) => Response::error("500 Internal Server Error", error.to_string()),
+        },
+        Err(error) => Response::json(
+            if error.code == "VBCABLE_NOT_INSTALLED" {
+                "409 Conflict"
+            } else {
+                "500 Internal Server Error"
+            },
+            json!({ "ok": false, "code": error.code, "error": error.error }),
+        ),
+    }
+}
+
+/// 把调音链当前状态里的滤波器压成引擎认识的 JSON（去掉 `on=false` 与面板专有字段）。
+fn chain_filters(data: &Value) -> Vec<Value> {
+    let Some(items) = data.get("filters").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if !bool_at(item, &["on"]).unwrap_or(true) {
+            continue;
+        }
+        let Some(kind) = string_at(item, &["kind"]) else {
+            continue;
+        };
+        let Some(freq_hz) = number_at(item, &["freq_hz", "freqHz", "freq"]) else {
+            continue;
+        };
+        let mut filter = Map::new();
+        filter.insert("kind".into(), json!(kind));
+        filter.insert("freq_hz".into(), json!(freq_hz));
+        if let Some(gain_db) = number_at(item, &["gain_db", "gainDb", "gain"]) {
+            filter.insert("gain_db".into(), json!(gain_db));
+        }
+        if let Some(q) = number_at(item, &["q"]) {
+            filter.insert("q".into(), json!(q));
+        }
+        out.push(Value::Object(filter));
+    }
+    out
+}
+
+/// `POST /api/tuning/fr-predict`：耳机频响文件 + 当前 EQ 链 → 预测听到的偏差。
+///
+/// `eqDb` 是 DSP 链（可选带 preamp / bass / treble shelf）的合成响应，`headphoneDb`
+/// 是耳机曲线在同一个 240 点对数频率轴上的插值，`predictedDb = headphoneDb + eqDb`。
+fn fr_predict(root: &Path, body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let text = match string_at(&value, &["frText", "fr_text", "text", "content"]) {
+        Some(text) if !text.trim().is_empty() => text,
+        _ => {
+            return Response::error(
+                "400 Bad Request",
+                "frText is required (raw AutoEQ / REW frequency-response text)",
+            )
+        }
+    };
+    let include_preamp =
+        bool_at(&value, &["includePreamp", "include_preamp"]).unwrap_or(true);
+    let include_shelves =
+        bool_at(&value, &["includeShelves", "include_shelves"]).unwrap_or(true);
+
+    let headphone = tuning_engine::measure::parse_headphone_fr_txt(&text);
+    if headphone.is_empty() {
+        return Response::error(
+            "400 Bad Request",
+            "frText contains no usable frequency-response rows",
+        );
+    }
+
+    let data = match core_data(root) {
+        Ok(data) => data,
+        Err(error) => return Response::error("500 Internal Server Error", error),
+    };
+    let rate = data
+        .get("response")
+        .and_then(|response| response.get("sampleRate"))
+        .and_then(Value::as_f64)
+        .filter(|rate| rate.is_finite() && *rate > 0.0)
+        .unwrap_or(DEFAULT_SAMPLE_RATE);
+
+    let mut filters = chain_filters(&data);
+    if include_shelves {
+        let bass_db = data.get("bassDb").and_then(Value::as_f64).unwrap_or(0.0);
+        if bass_db != 0.0 {
+            filters.push(json!({ "kind": "low_shelf", "freq_hz": 120.0, "gain_db": bass_db }));
+        }
+        let treble_db = data.get("trebleDb").and_then(Value::as_f64).unwrap_or(0.0);
+        if treble_db != 0.0 {
+            filters.push(json!({
+                "kind": "high_shelf", "freq_hz": 9_000.0, "gain_db": treble_db
+            }));
+        }
+    }
+    let preamp_db = if include_preamp {
+        data.get("preampDb").and_then(Value::as_f64).unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let mut chain_config = Map::new();
+    chain_config.insert("preamp_db".into(), json!(preamp_db));
+    chain_config.insert("filters".into(), Value::Array(filters));
+    if let Some(graphic_eq) = data
+        .get("graphicEq")
+        .and_then(Value::as_array)
+        .filter(|bands| !bands.is_empty())
+    {
+        chain_config.insert("graphic_eq".into(), Value::Array(graphic_eq.clone()));
+    }
+    let chain_json = Value::Object(chain_config);
+    let chain = match tuning_engine::config::ChainConfig::from_json(
+        &chain_json.to_string(),
+        rate,
+    )
+    .and_then(|config| tuning_engine::chain::Chain::build(&config, rate))
+    {
+        Ok(chain) => chain,
+        Err(error) => {
+            return Response::error(
+                "500 Internal Server Error",
+                format!("tuning chain is not buildable: {error}"),
+            )
+        }
+    };
+
+    let points_in = 240usize;
+    let dsp_curve: Vec<(f32, f32)> = (0..points_in)
+        .map(|index| {
+            let freq = 20.0 * 1_000f64.powf(index as f64 / (points_in - 1) as f64);
+            (freq as f32, chain.response_db(freq, rate) as f32)
+        })
+        .collect();
+    let points: Vec<Value> = tuning_engine::measure::compute_predicted_curve(
+        &dsp_curve,
+        &headphone,
+    )
+    .into_iter()
+    .map(|point| {
+        json!({
+            "freqHz": point.freq_hz,
+            "headphoneDb": point.headphone_db,
+            "eqDb": point.dsp_db,
+            "predictedDb": point.combined_db,
+        })
+    })
+    .collect();
+    Response::ok(json!({ "ok": true, "points": points }))
+}
+
+
+fn vbcable_download(root: &Path) -> Response {
+    let started = core_global::start_vbcable_download(root);
+    Response::ok(json!({ "ok": true, "started": started }))
+}
+
+fn vbcable_progress(root: &Path) -> Response {
+    Response::ok(json!({ "ok": true, "progress": core_global::download_progress(root) }))
+}
+
+fn vbcable_cancel() -> Response {
+    let _ = core_global::cancel_vbcable_download();
+    Response::ok(json!({ "ok": true, "cancelled": true }))
+}
+
 fn eapo_import(root: &Path, body: &[u8]) -> Response {
     let value = match body_json(body) {
         Ok(value) => value,
@@ -992,6 +1221,57 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+// ---------------------------------------------------------------------------
+// A1–A4：空间音效 / 麦克风 / 音效板 / 声纹 / 变声
+// ---------------------------------------------------------------------------
+
+fn value_or_bad_request(result: Result<Value, String>) -> Response {
+    match result {
+        Ok(value) => Response::ok(value),
+        Err(error) => Response::error("400 Bad Request", error),
+    }
+}
+
+fn mic_config_route(root: &Path, body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    match core_mic::set_mic_config(root, &value) {
+        core_mic::MicConfigOutcome::Applied(value) => Response::ok(value),
+        core_mic::MicConfigOutcome::ChannelConflict(value) => Response::json("409 Conflict", value),
+        core_mic::MicConfigOutcome::Invalid(error) => {
+            Response::error("400 Bad Request", error)
+        }
+    }
+}
+
+fn soundboard_delete(root: &Path, sub: &str, target: &str, body: &[u8]) -> Response {
+    let id = if let Some(rest) = sub.strip_prefix("clips/") {
+        percent_decode(rest)
+    } else if let Some(id) = query_param(target, "clipId")
+        .or_else(|| query_param(target, "clip_id"))
+        .or_else(|| query_param(target, "id"))
+    {
+        id
+    } else {
+        match body_json(body) {
+            Ok(value) => value
+                .get("clipId")
+                .or_else(|| value.get("clip_id"))
+                .or_else(|| value.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            Err(_) => String::new(),
+        }
+    };
+    match core_mic::delete_soundboard_clip(root, &id) {
+        Ok(value) => Response::ok(value),
+        Err(error) => Response::error("400 Bad Request", error),
+    }
+}
+
 pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]) -> Response {
     let mut parts = rest.splitn(2, '/');
     let action = parts.next().unwrap_or("");
@@ -1031,6 +1311,65 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
             }
             Err(error) => Response::error("500 Internal Server Error", error),
         },
+        ("GET", "global") if sub == "status" => global_status(root),
+        ("POST", "global") if sub == "mode" => global_mode(root, body),
+        ("POST", "fr-predict") => fr_predict(root, body),
+        ("POST", "vbcable") if sub == "download" => vbcable_download(root),
+        ("GET", "vbcable") if sub == "progress" => vbcable_progress(root),
+        ("POST", "vbcable") if sub == "cancel" => vbcable_cancel(),
+
+        // ── A1 空间音效 ───────────────────────────────────────────────
+        ("GET", "spatial") if sub == "presets" => Response::ok(core_mic::spatial_presets(root)),
+        ("POST", "spatial") if sub == "config" => match body_json(body) {
+            Ok(value) => value_or_bad_request(core_mic::set_spatial_config(root, &value)),
+            Err(error) => Response::error("400 Bad Request", error),
+        },
+
+        // ── A2 麦克风链 + 音效板 ──────────────────────────────────────
+        ("GET", "mic") if sub == "status" => Response::ok(core_mic::mic_status(root)),
+        ("POST", "mic") if sub == "config" => mic_config_route(root, body),
+        ("GET", "soundboard") if sub == "clips" => Response::ok(core_mic::soundboard_clips(root)),
+        ("POST", "soundboard") if sub == "clips" => match body_json(body) {
+            Ok(value) => value_or_bad_request(core_mic::add_soundboard_clip(root, &value)),
+            Err(error) => Response::error("400 Bad Request", error),
+        },
+        ("DELETE", "soundboard") if sub == "clips" || sub.starts_with("clips/") => {
+            soundboard_delete(root, sub, target, body)
+        }
+        ("POST", "soundboard") if sub == "play" => match body_json(body) {
+            Ok(value) => value_or_bad_request(core_mic::play_soundboard_clip(root, &value)),
+            Err(error) => Response::error("400 Bad Request", error),
+        },
+        ("POST", "soundboard") if sub == "stop" => Response::ok(core_mic::stop_soundboard(root)),
+
+        // ── A3 主人物声纹 ─────────────────────────────────────────────
+        ("GET", "voiceprint") if sub == "prompt" => Response::ok(core_mic::voiceprint_prompt()),
+        ("POST", "voiceprint") if sub == "enroll/start" => match body_json(body) {
+            Ok(value) => value_or_bad_request(core_mic::start_enroll(root, &value)),
+            Err(error) => Response::error("400 Bad Request", error),
+        },
+        ("POST", "voiceprint") if sub == "enroll/finish" => match body_json(body) {
+            Ok(value) => value_or_bad_request(core_mic::finish_enroll(root, &value)),
+            Err(error) => Response::error("400 Bad Request", error),
+        },
+        ("DELETE", "voiceprint") if sub.is_empty() => {
+            Response::ok(core_mic::delete_voiceprint(root))
+        }
+        ("GET", "voiceprint") if sub == "status" => Response::ok(core_mic::voiceprint_status(root)),
+        ("POST", "voiceprint") if sub == "config" => match body_json(body) {
+            Ok(value) => value_or_bad_request(core_mic::set_voiceprint_config(root, &value)),
+            Err(error) => Response::error("400 Bad Request", error),
+        },
+
+        // ── A4 实时变声器 ─────────────────────────────────────────────
+        ("GET", "voice-fx") if sub == "presets" => {
+            Response::ok(core_mic::voice_fx_presets(root))
+        }
+        ("POST", "voice-fx") if sub == "config" => match body_json(body) {
+            Ok(value) => value_or_bad_request(core_mic::set_voice_fx_config(root, &value)),
+            Err(error) => Response::error("400 Bad Request", error),
+        },
+
         _ => Response::error("404 Not Found", "unknown tuning action"),
     }
 }
@@ -1391,5 +1730,372 @@ mod tests {
         assert_eq!(broken.status, "400 Bad Request", "{}", broken.body);
         let state = body(&dispatch(root(), "GET", "state", "", b""));
         assert_eq!(state["state"]["preampDb"], -5.5, "失败的导入不能改动状态");
+    }
+
+    #[test]
+    fn global_status_reports_mode_devices_and_cable_flags() {
+        let _guard = locked_root();
+        let response = dispatch(root(), "GET", "global/status", "", b"");
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let payload = body(&response);
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["mode"], "internal");
+        assert_eq!(payload["running"], false);
+        assert!(payload["outputDevices"].is_array(), "{}", response.body);
+        assert!(payload.get("vbcableInstalled").is_some());
+        assert!(payload.get("cableInputName").is_some());
+        assert!(payload.get("cableOutputName").is_some());
+        assert!(payload.get("selectedOutput").is_some());
+        assert!(payload.get("error").is_some());
+        // 输出列表里绝不能出现会形成回环的 VB-Audio 播放端点。
+        for device in payload["outputDevices"].as_array().unwrap() {
+            let name = device["name"].as_str().unwrap_or("");
+            assert!(
+                !lunac_core::global_audio::is_vbcable_output(name),
+                "CABLE Input 不能出现在可选输出里：{name}"
+            );
+            assert!(device.get("id").is_some());
+            assert!(device.get("isDefault").is_some());
+        }
+    }
+
+    #[test]
+    fn global_mode_without_vbcable_returns_409() {
+        let _guard = locked_root();
+        // 强制「没装」：无论测试机是否真的装了 VB-Cable，这条分支都必须确定性地跑到。
+        std::env::set_var("LUNAC_VBCABLE_FORCE_ABSENT", "1");
+        let status = body(&dispatch(root(), "GET", "global/status", "", b""));
+        let response = dispatch(
+            root(),
+            "POST",
+            "global/mode",
+            "",
+            br#"{ "mode": "global", "outputDevice": "Speakers" }"#,
+        );
+        std::env::remove_var("LUNAC_VBCABLE_FORCE_ABSENT");
+        assert_eq!(status["vbcableInstalled"], false);
+        assert_eq!(response.status, "409 Conflict", "{}", response.body);
+        let payload = body(&response);
+        assert_eq!(payload["ok"], false);
+        assert_eq!(payload["code"], "VBCABLE_NOT_INSTALLED");
+        assert!(!payload["error"].as_str().unwrap_or("").is_empty());
+    }
+
+    #[test]
+    fn global_mode_switches_back_to_internal() {
+        let _guard = locked_root();
+        let response = dispatch(
+            root(),
+            "POST",
+            "global/mode",
+            "",
+            br#"{ "mode": "internal" }"#,
+        );
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let payload = body(&response);
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["mode"], "internal");
+        assert_eq!(payload["running"], false);
+        // 非法的 mode 必须 400，且不能改状态。
+        let bad = dispatch(root(), "POST", "global/mode", "", br#"{ "mode": "nope" }"#);
+        assert_eq!(bad.status, "400 Bad Request", "{}", bad.body);
+        let after = body(&dispatch(root(), "GET", "global/status", "", b""));
+        assert_eq!(after["mode"], "internal");
+    }
+
+    #[test]
+    fn global_mode_forwards_buffer_profile_and_status_telemetry_fields() {
+        let _guard = locked_root();
+        let response = dispatch(
+            root(),
+            "POST",
+            "global/mode",
+            "",
+            br#"{ "mode": "internal", "bufferProfile": "low-latency" }"#,
+        );
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let payload = body(&response);
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["bufferProfile"], "low_latency");
+        for key in [
+            "latencyMs",
+            "underrunCount",
+            "inputSampleRate",
+            "outputSampleRate",
+        ] {
+            assert!(payload.get(key).is_some(), "global status 缺字段 {key}");
+        }
+
+        // 档位必须持久化：下一次 GET 仍然看得到。
+        let fetched = body(&dispatch(root(), "GET", "global/status", "", b""));
+        assert_eq!(fetched["bufferProfile"], "low_latency");
+
+        // 未知档位规范化成 standard（snake_case 入参同样认）。
+        let normalized = dispatch(
+            root(),
+            "POST",
+            "global/mode",
+            "",
+            br#"{ "mode": "internal", "buffer_profile": "turbo" }"#,
+        );
+        assert_eq!(normalized.status, "200 OK", "{}", normalized.body);
+        assert_eq!(body(&normalized)["bufferProfile"], "standard");
+
+        // 收尾：恢复默认档位，避免影响共享状态上的其它用例。
+        let _ = dispatch(
+            root(),
+            "POST",
+            "global/mode",
+            "",
+            br#"{ "mode": "internal", "bufferProfile": "standard" }"#,
+        );
+    }
+
+    #[test]
+    fn fr_predict_returns_headphone_eq_and_predicted_columns() {
+        let _guard = locked_root();
+        let chain = dispatch(
+            root(),
+            "POST",
+            "state",
+            "",
+            json!({
+                "preampDb": -3.0,
+                "filters": [
+                    { "kind": "peaking", "freqHz": 1000, "gainDb": 6, "q": 1.0, "on": true }
+                ]
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(chain.status, "200 OK", "{}", chain.body);
+
+        let fr_text = "# AutoEQ style\n20 0\n1000 3\n20000 -2\n";
+        let response = dispatch(
+            root(),
+            "POST",
+            "fr-predict",
+            "",
+            json!({ "frText": fr_text, "includePreamp": true, "includeShelves": true })
+                .to_string()
+                .as_bytes(),
+        );
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let payload = body(&response);
+        assert_eq!(payload["ok"], true);
+        let points = payload["points"].as_array().unwrap();
+        assert_eq!(points.len(), 240);
+        assert!((points[0]["freqHz"].as_f64().unwrap() - 20.0).abs() < 0.01);
+        assert!((points[239]["freqHz"].as_f64().unwrap() - 20_000.0).abs() < 1.0);
+
+        let at_1k = points
+            .iter()
+            .min_by(|a, b| {
+                let da = (a["freqHz"].as_f64().unwrap() - 1000.0).abs();
+                let db = (b["freqHz"].as_f64().unwrap() - 1000.0).abs();
+                da.partial_cmp(&db).unwrap()
+            })
+            .unwrap();
+        let headphone = at_1k["headphoneDb"].as_f64().unwrap();
+        let eq = at_1k["eqDb"].as_f64().unwrap();
+        let predicted = at_1k["predictedDb"].as_f64().unwrap();
+        assert!((headphone - 3.0).abs() < 0.01, "headphoneDb={headphone}");
+        assert!((eq - 3.0).abs() < 0.25, "eqDb={eq}");
+        assert!((predicted - (headphone + eq)).abs() < 1e-4);
+
+        // 省略 preamp：整条 EQ 曲线整体下移约 3dB；snake_case 入参也认。
+        let no_preamp = dispatch(
+            root(),
+            "POST",
+            "fr-predict",
+            "",
+            json!({
+                "fr_text": fr_text,
+                "include_preamp": false,
+                "include_shelves": false
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(no_preamp.status, "200 OK", "{}", no_preamp.body);
+        let payload = body(&no_preamp);
+        let points = payload["points"].as_array().unwrap();
+        assert_eq!(points.len(), 240);
+        let first_eq = points[0]["eqDb"].as_f64().unwrap();
+        assert!(first_eq.abs() < 0.1, "20Hz 无 preamp 应接近 0dB：{first_eq}");
+
+        // 空 / 全是注释的文件没有可用行 ⇒ 400。
+        let empty = dispatch(
+            root(),
+            "POST",
+            "fr-predict",
+            "",
+            json!({ "frText": "# only comments\n" }).to_string().as_bytes(),
+        );
+        assert_eq!(empty.status, "400 Bad Request", "{}", empty.body);
+    }
+
+    #[test]
+    fn vbcable_progress_and_cancel_routes_are_available() {
+        let _guard = locked_root();
+        let progress = body(&dispatch(root(), "GET", "vbcable/progress", "", b""));
+        assert_eq!(progress["ok"], true);
+        let snapshot = &progress["progress"];
+        for key in [
+            "active",
+            "stage",
+            "fileName",
+            "downloadedBytes",
+            "totalBytes",
+            "percent",
+            "speedBytesPerSec",
+            "vbcableInstalled",
+            "error",
+        ] {
+            assert!(snapshot.get(key).is_some(), "progress missing field {key}");
+        }
+        assert!(snapshot["stage"].as_str().is_some());
+        assert!(snapshot["fileName"].as_str().is_some());
+
+        let cancelled = body(&dispatch(root(), "POST", "vbcable/cancel", "", b""));
+        assert_eq!(cancelled["ok"], true);
+        assert_eq!(cancelled["cancelled"], true);
+    }
+
+    #[test]
+    fn vbcable_name_matching_is_case_insensitive() {
+        use lunac_core::global_audio::{is_vbcable_input, is_vbcable_output};
+        assert!(is_vbcable_output("CABLE Input (VB-Audio Virtual Cable)"));
+        assert!(is_vbcable_output("cable input"));
+        assert!(is_vbcable_output("VB-AUDIO Virtual Cable"));
+        assert!(!is_vbcable_output("Speakers (Realtek High Definition Audio)"));
+
+        assert!(is_vbcable_input("CABLE Output (VB-Audio Virtual Cable)"));
+        assert!(is_vbcable_input("cable OUTPUT"));
+        assert!(is_vbcable_input("VB-Audio Virtual Cable"));
+        assert!(!is_vbcable_input("Microphone (Realtek High Definition Audio)"));
+    }
+
+    #[test]
+    fn phase4_spatial_mic_soundboard_voiceprint_and_voice_fx_routes_are_wired() {
+        let _guard = locked_root();
+
+        let presets = dispatch(root(), "GET", "spatial/presets", "", b"");
+        assert_eq!(presets.status, "200 OK", "{}", presets.body);
+        assert!(body(&presets)["presets"].as_array().unwrap().len() >= 3);
+
+        let spatial = dispatch(
+            root(),
+            "POST",
+            "spatial/config",
+            "",
+            br#"{ "enabled": true, "mode": "native_71", "presetId": "cinema_71", "wetDry": 0.7 }"#,
+        );
+        assert_eq!(spatial.status, "200 OK", "{}", spatial.body);
+
+        let mic = dispatch(root(), "GET", "mic/status", "", b"");
+        assert_eq!(mic.status, "200 OK", "{}", mic.body);
+        assert!(body(&mic).get("channelConflict").is_some());
+
+        let mic_config = dispatch(
+            root(),
+            "POST",
+            "mic/config",
+            "",
+            br#"{ "enabled": false, "denoiseLevel": "rnnoise", "noiseGateDb": -42, "gainDb": 2 }"#,
+        );
+        assert_eq!(mic_config.status, "200 OK", "{}", mic_config.body);
+
+        let clip_file = root().join("phase4-sfx.wav");
+        std::fs::write(&clip_file, b"RIFF").unwrap();
+        let clip_body = json!({
+            "name": "测试音效",
+            "path": clip_file.to_string_lossy(),
+            "monitorLocal": false,
+            "sendToMic": false,
+        })
+        .to_string();
+        let added = dispatch(
+            root(),
+            "POST",
+            "soundboard/clips",
+            "",
+            clip_body.as_bytes(),
+        );
+        assert_eq!(added.status, "200 OK", "{}", added.body);
+        let clip_id = body(&added)["clip"]["id"].as_str().unwrap().to_string();
+
+        let play_body = json!({
+            "clipId": clip_id,
+            "monitorLocal": false,
+            "sendToMic": false,
+        })
+        .to_string();
+        let played = dispatch(
+            root(),
+            "POST",
+            "soundboard/play",
+            "",
+            play_body.as_bytes(),
+        );
+        assert_eq!(played.status, "200 OK", "{}", played.body);
+        let stopped = dispatch(root(), "POST", "soundboard/stop", "", b"{}");
+        assert_eq!(stopped.status, "200 OK", "{}", stopped.body);
+
+        let delete_path = format!("soundboard/clips/{clip_id}");
+        let deleted = dispatch(root(), "DELETE", &delete_path, "", b"");
+        assert_eq!(deleted.status, "200 OK", "{}", deleted.body);
+
+        let prompt = dispatch(root(), "GET", "voiceprint/prompt", "", b"");
+        assert_eq!(prompt.status, "200 OK", "{}", prompt.body);
+        assert_eq!(body(&prompt)["sentences"].as_array().unwrap().len(), 3);
+
+        let started = dispatch(
+            root(),
+            "POST",
+            "voiceprint/enroll/start",
+            "",
+            br#"{ "simulated": true }"#,
+        );
+        assert_eq!(started.status, "200 OK", "{}", started.body);
+        let finished = dispatch(
+            root(),
+            "POST",
+            "voiceprint/enroll/finish",
+            "",
+            b"{}",
+        );
+        assert_eq!(finished.status, "200 OK", "{}", finished.body);
+        assert_eq!(body(&finished)["enrolled"], true);
+
+        let status = dispatch(root(), "GET", "voiceprint/status", "", b"");
+        assert_eq!(status.status, "200 OK", "{}", status.body);
+        assert_eq!(body(&status)["enrolled"], true);
+
+        let vp_config = dispatch(
+            root(),
+            "POST",
+            "voiceprint/config",
+            "",
+            br#"{ "enabled": true, "mode": "tse", "threshold": 0.6 }"#,
+        );
+        assert_eq!(vp_config.status, "200 OK", "{}", vp_config.body);
+
+        let cleared = dispatch(root(), "DELETE", "voiceprint", "", b"");
+        assert_eq!(cleared.status, "200 OK", "{}", cleared.body);
+        assert_eq!(body(&cleared)["enrolled"], false);
+
+        let fx_presets = dispatch(root(), "GET", "voice-fx/presets", "", b"");
+        assert_eq!(fx_presets.status, "200 OK", "{}", fx_presets.body);
+        assert!(body(&fx_presets)["presets"].as_array().unwrap().len() >= 7);
+
+        let fx_config = dispatch(
+            root(),
+            "POST",
+            "voice-fx/config",
+            "",
+            br#"{ "enabled": true, "preset": "robot", "pitchSemitones": 0, "formantShift": 0, "mix": 0.8, "monitorLocal": false }"#,
+        );
+        assert_eq!(fx_config.status, "200 OK", "{}", fx_config.body);
     }
 }

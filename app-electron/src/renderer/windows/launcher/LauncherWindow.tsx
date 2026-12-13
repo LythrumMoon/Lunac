@@ -19,6 +19,7 @@ import {
 } from "react";
 
 import trayIconUrl from "../../assets/tray_icon.png";
+import "../../styles/launcher-polish.css";
 import { CatMascot } from "./CatMascot";
 import { PasteDrawer, filePathsFromFiles, uniqueFilePaths } from "./PasteDrawer";
 import { buildSmartActions } from "./smartActions";
@@ -71,6 +72,84 @@ export function hideLauncherWindow(target?: LauncherHideHost): void {
     .then(() => host.lunac?.closeWindow?.("launcher"))
     .catch(() => {});
 }
+
+/**
+ * Item 1: default Windows shell icon loader. The Rust daemon answers
+ * `/api/core/icon?path=...` with `{ ok: true, data }` (base64 PNG) or
+ * `{ ok: false }`, in which case the row keeps its monochrome SVG badge.
+ */
+type ShellIconResolver = (path: string) => Promise<string | null>;
+
+let daemonIconEndpoint: Promise<{ base: string; token: string } | null> | null = null;
+
+function daemonIconBase(): Promise<{ base: string; token: string } | null> {
+  if (daemonIconEndpoint) {
+    return daemonIconEndpoint;
+  }
+  daemonIconEndpoint = (async () => {
+    const getDaemon =
+      typeof window === "undefined"
+        ? undefined
+        : (
+            window.lunac as
+              | {
+                  getDaemon?: () => Promise<
+                    { port?: number; token?: string; pid?: number } | null
+                  >;
+                }
+              | undefined
+          )?.getDaemon;
+    if (typeof getDaemon !== "function") {
+      return null;
+    }
+    try {
+      const handshake = await getDaemon();
+      if (!handshake || typeof handshake.port !== "number") {
+        return null;
+      }
+      return { base: `http://127.0.0.1:${handshake.port}`, token: handshake.token ?? "" };
+    } catch {
+      return null;
+    }
+  })();
+  return daemonIconEndpoint;
+}
+
+/** Test seam: forget the cached daemon handshake. */
+export function resetLauncherIconEndpoint(): void {
+  daemonIconEndpoint = null;
+}
+
+export function buildLauncherIconUrl(base: string, path: string): string {
+  return `${base}/api/core/icon?path=${encodeURIComponent(path)}`;
+}
+
+export const loadLauncherShellIcon: ShellIconResolver = async (path: string) => {
+  const endpoint = await daemonIconBase();
+  if (!endpoint) {
+    return null;
+  }
+  try {
+    const response = await fetch(buildLauncherIconUrl(endpoint.base, path), {
+      headers: endpoint.token ? { "x-lunac-token": endpoint.token } : undefined,
+    });
+    if (!response.ok) {
+      return null;
+    }
+    const payload = (await response.json()) as {
+      ok?: boolean;
+      data?: string;
+      icon?: string;
+    } | null;
+    if (!payload || payload.ok === false) {
+      return null;
+    }
+    const data = payload.data ?? payload.icon ?? "";
+    return typeof data === "string" && data.trim().length > 0 ? data.trim() : null;
+  } catch {
+    return null;
+  }
+};
 
 /**
  * Item 4: clipboard payloads that were already auto-staged once. Module scoped
@@ -309,6 +388,20 @@ export function LauncherWindow({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const rootRef = useRef<HTMLElement | null>(null);
   const attachedRef = useRef(attachedFiles);
+  // Item 2: the focus helper is stable so every listener can reuse it.
+  const focusInput = useRef(() => {});
+  focusInput.current = () => {
+    const node = inputRef.current;
+    if (!node || typeof node.focus !== "function") {
+      return;
+    }
+    try {
+      // preventScroll keeps the result list exactly where it was.
+      node.focus({ preventScroll: true });
+    } catch {
+      node.focus();
+    }
+  };
 
   const query = controlledQuery ?? internalQuery;
   const settingsOpen = controlledSettings ?? internalSettings;
@@ -321,13 +414,58 @@ export function LauncherWindow({
     [query, recentIds, results, smartActions],
   );
   const selectedResult = visibleResults[selected];
+  // Item 1: the host loader wins; without one the daemon endpoint is used.
+  const loadIcon = onLoadIcon ?? loadLauncherShellIcon;
 
   useEffect(() => {
     setSelected((current) => Math.max(0, Math.min(current, visibleResults.length - 1)));
   }, [visibleResults.length]);
 
   useEffect(() => {
-    inputRef.current?.focus();
+    focusInput.current();
+  }, []);
+
+  /**
+   * Item 2: a global-hotkey show must land the caret in the search box without
+   * the user touching the mouse. The browser focus event and the main-process
+   * `window:visibility` push both run the same two-pass focus (sync + next
+   * animation frame) so the very first keystroke is captured.
+   */
+  useEffect(() => {
+    let frame = 0;
+    const focusSearch = () => {
+      focusInput.current();
+      if (typeof requestAnimationFrame !== "function") {
+        return;
+      }
+      frame = requestAnimationFrame(() => {
+        focusInput.current();
+      });
+    };
+    const onWindowFocus = () => {
+      focusSearch();
+    };
+    window.addEventListener("focus", onWindowFocus);
+    const offVisibility = (
+      window.lunac as
+        | {
+            onWindowVisibility?: (
+              callback: (payload: { kind: string; visible: boolean }) => void,
+            ) => () => void;
+          }
+        | undefined
+    )?.onWindowVisibility?.((payload) => {
+      if (payload?.kind === "launcher" && payload.visible) {
+        focusSearch();
+      }
+    });
+    return () => {
+      window.removeEventListener("focus", onWindowFocus);
+      offVisibility?.();
+      if (typeof cancelAnimationFrame === "function" && frame) {
+        cancelAnimationFrame(frame);
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -866,7 +1004,7 @@ export function LauncherWindow({
                     onContextMenu={(result, position) =>
                       setContextMenu({ ...position, result })
                     }
-                    onLoadIcon={onLoadIcon}
+                    onLoadIcon={loadIcon}
                   />
                 </div>
                 {detailedSearch ? (
@@ -881,7 +1019,7 @@ export function LauncherWindow({
                     onCopyPath={(item) => {
                       void copyPath(item.path ?? item.title);
                     }}
-                    onLoadIcon={onLoadIcon}
+                    onLoadIcon={loadIcon}
                   />
                 ) : null}
               </div>

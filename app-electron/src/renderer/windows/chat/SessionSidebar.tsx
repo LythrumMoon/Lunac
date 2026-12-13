@@ -60,6 +60,195 @@ function two(value: number): string {
   return value.toString().padStart(2, "0");
 }
 
+/** Longest session title kept by `summarizeSessionTitle`, ellipsis included. */
+export const SESSION_TITLE_MAX = 24;
+
+/** Header written by `withAttachmentContext` in front of every attached turn. */
+const ATTACHMENT_TITLE_HEADER = "[附件]";
+
+/**
+ * Drop everything an attachment block contributed to a raw question: the
+ * `[附件]` header, `- name (path)` entries and any standalone path token.
+ */
+export function stripAttachmentNoise(text: string): string {
+  const lines = (text ?? "").split(/\r?\n/);
+  const kept: string[] = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      continue;
+    }
+    if (trimmed.startsWith(ATTACHMENT_TITLE_HEADER)) {
+      // A single-line `[附件] - a.png 帮我看看` keeps the prose after the tokens.
+      const rest = trimmed
+        .slice(ATTACHMENT_TITLE_HEADER.length)
+        .split(/\s+/)
+        .filter(Boolean)
+        .filter(
+          (token) =>
+            !token.startsWith("-") &&
+            !/^[A-Za-z]:[\\/]/.test(token) &&
+            !/^\.{0,2}[\\/]/.test(token) &&
+            !/\.[A-Za-z0-9]{1,6}\)?$/.test(token),
+        )
+        .join(" ");
+      if (rest) {
+        kept.push(rest);
+      }
+      continue;
+    }
+    if (trimmed.startsWith("-")) {
+      continue;
+    }
+    kept.push(trimmed);
+  }
+  return kept.join(" ").replace(/\s+/g, " ").trim();
+}
+
+/** Clip a title to `SESSION_TITLE_MAX` characters without splitting a glyph pair. */
+export function clipSessionTitle(text: string, max = SESSION_TITLE_MAX): string {
+  const flat = (text ?? "").replace(/\s+/g, " ").trim();
+  if (flat.length <= max) {
+    return flat;
+  }
+  return `${flat.slice(0, Math.max(1, max - 1)).trimEnd()}…`;
+}
+
+/**
+ * Turn-intent keywords, longest first, so a multi-turn session is titled by
+ * what it actually did instead of by its first raw sentence.
+ */
+const SESSION_TOPICS: ReadonlyArray<{ keyword: string; label: string }> = [
+  { keyword: "重构", label: "重构" },
+  { keyword: "refactor", label: "重构" },
+  { keyword: "修复", label: "修复" },
+  { keyword: "fix", label: "修复" },
+  { keyword: "bug", label: "修复" },
+  { keyword: "测试", label: "测试" },
+  { keyword: "test", label: "测试" },
+  { keyword: "样式", label: "样式" },
+  { keyword: "css", label: "样式" },
+  { keyword: "界面", label: "界面" },
+  { keyword: "ui", label: "界面" },
+  { keyword: "会话", label: "会话" },
+  { keyword: "session", label: "会话" },
+  { keyword: "侧边栏", label: "侧边栏" },
+  { keyword: "附件", label: "附件" },
+  { keyword: "图片", label: "图片" },
+  { keyword: "image", label: "图片" },
+  { keyword: "性能", label: "性能" },
+  { keyword: "performance", label: "性能" },
+  { keyword: "日志", label: "日志" },
+  { keyword: "log", label: "日志" },
+  { keyword: "代理", label: "代理" },
+  { keyword: "proxy", label: "代理" },
+  { keyword: "搜索", label: "搜索" },
+  { keyword: "search", label: "搜索" },
+  { keyword: "部署", label: "部署" },
+  { keyword: "deploy", label: "部署" },
+  { keyword: "文档", label: "文档" },
+  { keyword: "doc", label: "文档" },
+  { keyword: "计划", label: "计划" },
+  { keyword: "plan", label: "计划" },
+  { keyword: "模板", label: "模板" },
+  { keyword: "插件", label: "插件" },
+  { keyword: "plugin", label: "插件" },
+];
+
+/** Keyword label for one user turn, or `""` when nothing matches. */
+export function sessionTopicFor(text: string): string {
+  const lower = text.toLowerCase();
+  for (const topic of SESSION_TOPICS) {
+    if (lower.includes(topic.keyword)) {
+      return topic.label;
+    }
+  }
+  return "";
+}
+
+/** One crisp sentence from a raw user turn, attachment noise removed. */
+function sessionTitleFragment(text: string, max: number): string {
+  const clean = stripAttachmentNoise(text);
+  if (!clean) {
+    return "";
+  }
+  const firstClause = clean.split(/[。!?！？；;\n]|\.\s/)[0]?.trim() ?? clean;
+  const source = firstClause || clean;
+  const words = source.split(/\s+/);
+  // Chinese prose has no spaces: keep it whole, else keep leading words only.
+  const picked = words.length > 1 ? words.slice(0, 4).join(" ") : source;
+  return clipSessionTitle(picked, max);
+}
+
+/**
+ * Smart, multi-turn session title.
+ *
+ * A session is never titled by a raw `[附件] - IMG_0044.JPG ...` block: the
+ * attachment noise is stripped first, the intent keywords of EVERY user turn
+ * are combined (`修复`, `测试`, `样式` ...), and only then is the first crisp
+ * fragment of the session used as the subject. The result stays at or under
+ * `SESSION_TITLE_MAX` characters.
+ */
+export function summarizeSessionTitle(
+  turns: ReadonlyArray<{ user?: string }> | undefined,
+  fallbackTitle = "",
+): string {
+  const questions: string[] = [];
+  for (const turn of turns ?? []) {
+    const clean = stripAttachmentNoise(turn.user ?? "");
+    if (clean) {
+      questions.push(clean);
+    }
+  }
+  const topics: string[] = [];
+  for (const question of questions) {
+    const topic = sessionTopicFor(question);
+    if (topic && !topics.includes(topic)) {
+      topics.push(topic);
+    }
+  }
+  const fallback = clipSessionTitle(stripAttachmentNoise(fallbackTitle));
+  if (questions.length === 0) {
+    return fallback || "未命名对话";
+  }
+  const subject = sessionTitleFragment(questions[0], SESSION_TITLE_MAX);
+  if (topics.length === 0) {
+    if (questions.length > 1 && subject) {
+      const extra = sessionTitleFragment(questions[questions.length - 1], 12);
+      const combined = extra && extra !== subject ? `${subject} · ${extra}` : subject;
+      return clipSessionTitle(combined) || fallback;
+    }
+    return subject || fallback || "未命名对话";
+  }
+  const head = topics.slice(0, 2).join(" · ");
+  if (!subject || topics.some((topic) => subject.includes(topic))) {
+    return clipSessionTitle(head);
+  }
+  return clipSessionTitle(`${head} · ${subject}`);
+}
+
+/** Live progress line for the hover-expanded session card. */
+export function sessionProgressLabel(
+  status: SessionStatus,
+  activity: SessionActivity | null,
+  session?: ChatSessionMeta,
+): string {
+  const running = status === "running" || status === "waiting_approval";
+  if (running) {
+    if (activity && activity !== "idle") {
+      return `正在${sessionActivityLabel(activity)}`;
+    }
+    return status === "waiting_approval" ? "等待审批" : "正在思考";
+  }
+  if (session?.interruptedPrompt) {
+    return "可继续";
+  }
+  if (status === "completed") {
+    return "已完成";
+  }
+  return "空闲";
+}
+
 export function sessionTimeLabel(timestamp: number | null, now = Date.now()): string {
   if (timestamp === null || !Number.isFinite(timestamp) || timestamp <= 0) {
     return "刚刚";
@@ -152,6 +341,71 @@ export function sessionStatusTone(
   return "idle";
 }
 
+/**
+ * Standalone confirmation modal for `删除会话`. Rendered by the rail itself so
+ * the row click never has to be re-interpreted by the host: the `×` only opens
+ * the dialog, and `onDeleteSession` fires once the user confirms.
+ */
+function DeleteSessionConfirm({
+  title,
+  onCancel,
+  onConfirm,
+}: {
+  title: string;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <div
+      className="lunac-session-rail__confirm"
+      data-testid="session-delete-confirm"
+      onClick={(event) => event.stopPropagation()}
+      onKeyDown={(event) => {
+        event.stopPropagation();
+        if (event.key === "Escape") {
+          event.preventDefault();
+          onCancel();
+        }
+      }}
+    >
+      <div className="lunac-session-rail__confirm-scrim" aria-hidden="true" onClick={onCancel} />
+      <div
+        className="lunac-session-rail__confirm-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="lunac-session-delete-title"
+        aria-describedby="lunac-session-delete-body"
+      >
+        <h2 className="lunac-session-rail__confirm-title" id="lunac-session-delete-title">
+          删除会话
+        </h2>
+        <p className="lunac-session-rail__confirm-body" id="lunac-session-delete-body">
+          {`确定要删除会话「${title}」及其历史记录吗？此操作无法撤销。`}
+        </p>
+        <div className="lunac-session-rail__confirm-actions">
+          <button
+            type="button"
+            className="lunac-session-rail__confirm-button"
+            data-variant="ghost"
+            autoFocus
+            onClick={onCancel}
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            className="lunac-session-rail__confirm-button"
+            data-variant="danger"
+            onClick={onConfirm}
+          >
+            确认删除
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function SessionSidebar({
   sessions,
   activeSessionId = null,
@@ -174,19 +428,31 @@ export function SessionSidebar({
   const [collapsedGroups, setCollapsedGroups] = useState<
     Partial<Record<"running" | "idle", boolean>>
   >({});
+  /** Session waiting for the delete confirmation; `null` = no modal. */
+  const [pendingDelete, setPendingDelete] = useState<{ id: string; title: string } | null>(null);
   if (collapsed || shouldAutoCollapse(viewport, previewOpen)) {
     return null;
   }
 
+  const confirmDelete = () => {
+    if (!pendingDelete) {
+      return;
+    }
+    const { id } = pendingDelete;
+    setPendingDelete(null);
+    onDeleteSession?.(id);
+  };
+
   return (
-    <aside
-      className="lunac-session-rail"
-      style={{ width: `${width}px` }}
-      aria-label="会话"
-      data-testid="session-rail"
-      data-hidden={hidden ? "true" : "false"}
-      aria-hidden={hidden}
-    >
+    <>
+      <aside
+        className="lunac-session-rail"
+        style={{ width: `${width}px` }}
+        aria-label="会话"
+        data-testid="session-rail"
+        data-hidden={hidden ? "true" : "false"}
+        aria-hidden={hidden}
+      >
       <header className="lunac-session-rail__header">
         <span className="lunac-session-rail__header-title">会话</span>
         <span className="lunac-session-rail__spacer" />
@@ -298,10 +564,18 @@ export function SessionSidebar({
                             : session.status;
                         const activity = activityForSession(session, activities);
                         const active = session.id === activeSessionId;
+                        // Stored meta titles may still be a raw `[附件] ...` block.
+                        const displayTitle =
+                          clipSessionTitle(
+                            stripAttachmentNoise(session.title) ||
+                              session.title ||
+                              "未命名对话",
+                          ) || "未命名对话";
                         return (
                           <div
                             key={session.id}
                             role="listitem"
+                            aria-label={displayTitle}
                             className="lunac-session-rail__row"
                             data-session-id={session.id}
                             data-status={status}
@@ -317,52 +591,68 @@ export function SessionSidebar({
                           >
                             <div className="lunac-session-rail__row-top">
                               <SessionStatusDot status={status} activity={activity} />
-                              <span className="lunac-session-rail__title" title={session.title}>
-                                {session.title || "未命名对话"}
+                              <span className="lunac-session-rail__title" title={displayTitle}>
+                                {displayTitle}
                               </span>
                               <button
                                 type="button"
                                 className="lunac-session-rail__delete"
-                                aria-label={`删除会话 ${session.title}`}
+                                aria-label={`删除会话 ${displayTitle}`}
                                 title="删除会话"
                                 onClick={(event) => {
+                                  // The `×` must never also select the row.
                                   event.stopPropagation();
-                                  onDeleteSession?.(session.id);
+                                  event.preventDefault();
+                                  setPendingDelete({ id: session.id, title: displayTitle });
                                 }}
                               >
                                 ×
                               </button>
                             </div>
-                            {session.workspace || session.modifiedFiles.length > 0 ? (
-                              <div className="lunac-session-rail__workspace">
-                                {session.workspace ? (
-                                  <>
-                                    <svg
-                                      width="11"
-                                      height="11"
-                                      viewBox="0 0 24 24"
-                                      fill="none"
-                                      stroke="currentColor"
-                                      strokeWidth="2"
-                                      strokeLinecap="round"
-                                      strokeLinejoin="round"
-                                      aria-hidden="true"
-                                    >
-                                      <path d="M3 6h7l2 2h9v11H3z" />
-                                    </svg>
-                                    <span className="lunac-session-rail__workspace-name">
-                                      {sessionWorkspaceName(session.workspace)}
-                                    </span>
-                                  </>
-                                ) : null}
-                                <span className="lunac-session-rail__spacer" />
-                                {session.modifiedFiles.length > 0 ? (
-                                  <span className="lunac-session-rail__files">
-                                    {session.modifiedFiles.length} 文件
+                            {/* Hover / focus expands the card DOWNWARD: the 0fr -> 1fr
+                                track grows smoothly and reveals workspace + progress. */}
+                            <div className="lunac-session-rail__reveal">
+                              <div className="lunac-session-rail__reveal-inner">
+                                <div className="lunac-session-rail__workspace">
+                                  <svg
+                                    width="11"
+                                    height="11"
+                                    viewBox="0 0 24 24"
+                                    fill="none"
+                                    stroke="currentColor"
+                                    strokeWidth="2"
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                    aria-hidden="true"
+                                  >
+                                    <path d="M3 6h7l2 2h9v11H3z" />
+                                  </svg>
+                                  <span
+                                    className="lunac-session-rail__workspace-name"
+                                    title={session.workspace || undefined}
+                                  >
+                                    {sessionWorkspaceName(session.workspace)}
                                   </span>
-                                ) : null}
+                                </div>
+                                <div
+                                  className="lunac-session-rail__progress"
+                                  data-testid="session-progress"
+                                >
+                                  <span className="lunac-session-rail__progress-activity">
+                                    {sessionProgressLabel(status, activity, session)}
+                                  </span>
+                                  {session.modifiedFiles.length > 0 ? (
+                                    <span className="lunac-session-rail__files">
+                                      {session.modifiedFiles.length} 文件
+                                    </span>
+                                  ) : null}
+                                  <span className="lunac-session-rail__spacer" />
+                                  <span className="lunac-session-rail__updated">
+                                    {sessionTimeLabel(session.updatedAt)}
+                                  </span>
+                                </div>
                               </div>
-                            ) : null}
+                            </div>
                           </div>
                         );
                       })}
@@ -419,8 +709,16 @@ export function SessionSidebar({
           </svg>
           <span>AI 设置</span>
         </button>
-      </footer>
-    </aside>
+        </footer>
+      </aside>
+      {pendingDelete ? (
+        <DeleteSessionConfirm
+          title={pendingDelete.title}
+          onCancel={() => setPendingDelete(null)}
+          onConfirm={confirmDelete}
+        />
+      ) : null}
+    </>
   );
 }
 

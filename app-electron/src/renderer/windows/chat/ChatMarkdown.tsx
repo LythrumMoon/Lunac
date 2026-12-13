@@ -8,7 +8,7 @@
  * native.
  */
 
-import { Fragment, type ReactNode } from "react";
+import { Fragment, useMemo, type ReactNode } from "react";
 
 import { canonicalPath } from "../../api/canonicalPath";
 
@@ -26,7 +26,8 @@ export type BlockKind =
   | "ordered"
   | "code"
   | "quote"
-  | "divider";
+  | "divider"
+  | "table";
 
 export interface MarkdownBlock {
   kind: BlockKind;
@@ -34,6 +35,10 @@ export interface MarkdownBlock {
   level: number;
   language: string;
   items: string[];
+  /** `table` only: column headers. */
+  header?: string[];
+  /** `table` only: body rows, each already split into cells. */
+  rows?: string[][];
 }
 
 const PATH_AT = /(?<![A-Za-z0-9])(?:[A-Za-z]:[\\/]|\\\\)[^\s<>"|?*]+/y;
@@ -166,6 +171,33 @@ const HEADING = /^(#{1,6})\s+(.*)$/;
 const BULLET = /^[-*+]\s+(.*)$/;
 const ORDERED = /^\d+[.)]\s+(.*)$/;
 const DIVIDER = /^(?:-{3,}|\*{3,}|_{3,})$/;
+/** A pipe-table row: must have at least one interior `|`. */
+const TABLE_ROW = /^\|.*\|$/;
+/** The `|---|---|:--:|` separator under a table header. */
+const TABLE_DIVIDER = /^\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
+
+/** Split `| a | b |` into `["a", "b"]`, honouring `\|` escapes. */
+function splitTableRow(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+  const cells: string[] = [];
+  let buffer = "";
+  for (let index = 0; index < trimmed.length; index += 1) {
+    const character = trimmed[index];
+    if (character === "\\" && trimmed[index + 1] === "|") {
+      buffer += "|";
+      index += 1;
+      continue;
+    }
+    if (character === "|") {
+      cells.push(buffer.trim());
+      buffer = "";
+      continue;
+    }
+    buffer += character;
+  }
+  cells.push(buffer.trim());
+  return cells;
+}
 
 /** Line-based block parser for the Markdown subset. */
 export function parseMarkdown(source: string): MarkdownBlock[] {
@@ -242,6 +274,25 @@ export function parseMarkdown(source: string): MarkdownBlock[] {
       continue;
     }
 
+    // Pipe table: a header row, a `|---|` separator, then body rows. The
+    // separator is what distinguishes a table from a paragraph that happens to
+    // contain pipes, so a bare `a | b` line stays a paragraph.
+    if (
+      TABLE_ROW.test(trimmed) &&
+      index + 1 < lines.length &&
+      TABLE_DIVIDER.test(lines[index + 1].trim())
+    ) {
+      const header = splitTableRow(trimmed);
+      const rows: string[][] = [];
+      index += 2;
+      while (index < lines.length && TABLE_ROW.test(lines[index].trim())) {
+        rows.push(splitTableRow(lines[index].trim()));
+        index += 1;
+      }
+      push("table", "", { header, rows });
+      continue;
+    }
+
     const paragraph: string[] = [line];
     index += 1;
     while (index < lines.length) {
@@ -254,7 +305,12 @@ export function parseMarkdown(source: string): MarkdownBlock[] {
         DIVIDER.test(nextTrimmed) ||
         nextTrimmed.startsWith(">") ||
         BULLET.test(nextTrimmed) ||
-        ORDERED.test(nextTrimmed)
+        ORDERED.test(nextTrimmed) ||
+        // A table can start anywhere a paragraph can: without this the header
+        // row would be swallowed into the previous paragraph.
+        (TABLE_ROW.test(nextTrimmed) &&
+          index + 1 < lines.length &&
+          TABLE_DIVIDER.test(lines[index + 1].trim()))
       ) {
         break;
       }
@@ -333,7 +389,10 @@ function InlineText({
 }
 
 export function ChatMarkdown({ text, onOpenFile, onOpenUrl }: ChatMarkdownProps) {
-  const blocks = parseMarkdown(text);
+  // Streaming used to re-parse the whole answer for every delta: the parse is
+  // O(length) and it ran dozens of times per reply, which is a visible slice of
+  // the renderer's CPU while an answer is arriving.
+  const blocks = useMemo(() => parseMarkdown(text), [text]);
   return (
     <div className="lunac-md" data-testid="chat-markdown">
       {blocks.map((block, index) => {
@@ -380,6 +439,44 @@ export function ChatMarkdown({ text, onOpenFile, onOpenUrl }: ChatMarkdownProps)
             );
           case "divider":
             return <hr key={index} className="lunac-md__divider" />;
+          case "table": {
+            const header = block.header ?? [];
+            const rows = block.rows ?? [];
+            return (
+              <div key={index} className="lunac-md__table-wrap">
+                <table className="lunac-md__table" data-testid="chat-markdown-table">
+                  <thead>
+                    <tr>
+                      {header.map((cell, cellIndex) => (
+                        <th key={cellIndex}>
+                          <InlineText
+                            text={cell}
+                            onOpenFile={onOpenFile}
+                            onOpenUrl={onOpenUrl}
+                          />
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rows.map((row, rowIndex) => (
+                      <tr key={rowIndex}>
+                        {row.map((cell, cellIndex) => (
+                          <td key={cellIndex}>
+                            <InlineText
+                              text={cell}
+                              onOpenFile={onOpenFile}
+                              onOpenUrl={onOpenUrl}
+                            />
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            );
+          }
           default:
             return (
               <p key={index} className="lunac-md__p">

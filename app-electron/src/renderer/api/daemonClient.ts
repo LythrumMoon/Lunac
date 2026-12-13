@@ -21,6 +21,28 @@ import type {
   MindProposalsEnvelope,
 } from "./types";
 
+/**
+ * Largest body worth sending with `keepalive: true`.
+ *
+ * The spec caps the TOTAL body of every in-flight keepalive request at 64 KiB
+ * (Chromium enforces it per page, Firefox at the same number). Past that the
+ * fetch rejects immediately — it is not a network failure the caller can retry
+ * after a delay, the request is never sent. A finished chat transcript is far
+ * bigger than that (one turn carries the answer, thinking and every tool card),
+ * so `keepalive` on that POST dropped exactly the newest answer while the
+ * screen already showed it. Kept a little under the cap to leave room for the
+ * headers counted on some builds.
+ */
+export const KEEPALIVE_BODY_MAX_BYTES = 60 * 1024;
+
+/** UTF-8 byte length of a request body string (not `String.length`). */
+function bodyByteLength(body: string): number {
+  if (typeof TextEncoder !== "undefined") {
+    return new TextEncoder().encode(body).length;
+  }
+  return Buffer.byteLength(body, "utf8");
+}
+
 export class DaemonError extends Error {
   readonly status: number;
   readonly body: unknown;
@@ -43,6 +65,8 @@ export interface RequestOptions {
   method?: "GET" | "POST" | "PUT" | "DELETE";
   body?: unknown;
   signal?: AbortSignal;
+  /** Let the request outlive the page (a quit right after a finished turn). */
+  keepalive?: boolean;
 }
 
 export class DaemonClient {
@@ -70,11 +94,20 @@ export class DaemonClient {
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
     }
+    // A body over the keepalive budget must NOT be sent with `keepalive`: the
+    // browser would reject the whole request and the caller's `.catch` would
+    // swallow it, so the write silently never happened. A normal POST is still
+    // cancelled by a quit — but that only loses a save the user is about to
+    // repeat, whereas a rejected keepalive loses it every single turn.
+    const keepalive =
+      options.keepalive === true &&
+      (body === undefined || bodyByteLength(body) <= KEEPALIVE_BODY_MAX_BYTES);
     const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
       method: options.method ?? "GET",
       headers,
       body,
       signal: options.signal,
+      keepalive,
     });
     const text = await response.text();
     let parsed: unknown = text;
@@ -177,6 +210,20 @@ export class DaemonClient {
     signal?: AbortSignal,
   ): Promise<T> {
     return this.request<T>(path, { method: "POST", body, signal });
+  }
+
+  /**
+   * POST that survives the window going away — used for the chat transcript,
+   * where the final write happens on the turn's last frame and the user may
+   * quit a moment later. A plain fetch is cancelled by that quit, which loses
+   * exactly the newest answer.
+   */
+  postJsonKeepalive<T = Record<string, unknown>>(
+    path: string,
+    body?: unknown,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    return this.request<T>(path, { method: "POST", body, signal, keepalive: true });
   }
 
   deleteJson<T = Record<string, unknown>>(

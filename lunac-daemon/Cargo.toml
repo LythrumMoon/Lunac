@@ -7,7 +7,12 @@ description = "Loopback HTTP/WS daemon for the Electron migration; wraps the exi
 
 [dependencies]
 lunac_core = { path = "../crates/lunac-core" }
+# R1（2026-12-09）：与 core-agent 共用同一份 CLI 实现。`lunac-daemon.exe --agent`
+# 直接调用 `lunac_agent::run_cli_from(...)`，不再维护第二份 agent 入口。
+lunac-agent = { package = "agent", path = "../core-agent" }
 lunac-indexer = { path = "../indexer" }
+turn-journal = { path = "../crates/turn-journal" }
+tuning-engine = { path = "../tuning-engine" }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 url = "2"

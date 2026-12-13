@@ -24,6 +24,8 @@ export interface WindowLike {
   webContents: {
     send(channel: string, payload: unknown): void;
     executeJavaScript?(code: string): Promise<unknown>;
+    /** Item 2: the launcher show path also moves the caret into the page. */
+    focus?(): void;
   };
 }
 
@@ -35,8 +37,9 @@ export interface WindowPoolOptions {
 /** v2 reference AI window size before per-display clamping. */
 export const CHAT_WINDOW_SIZE = { width: 2000, height: 1150 } as const;
 
-/** Music player default size (v3 spec). */
-export const MUSIC_WINDOW_SIZE = { width: 1500, height: 800 } as const;
+/** Music player default size: tuned for a 2560x1440 display. Displays with a
+    smaller work area clamp it down (see `lunac:resize-music-window`). */
+export const MUSIC_WINDOW_SIZE = { width: 1800, height: 1000 } as const;
 
 export interface WorkAreaLike {
   width: number;
@@ -81,6 +84,10 @@ export function windowOptions(
     transparent,
     backgroundColor: transparent ? "#00000000" : "#1A1B1E",
     roundedCorners: !transparent,
+    // Transparent frameless windows must not ask DWM for a native shadow: on
+    // Windows 11 the shadow backing rectangle intermittently paints dark across
+    // the transparent 56px mascot strip of the launcher on resize / focus.
+    hasShadow: !transparent,
     resizable: kind !== "launcher",
     webPreferences: {
       preload,
@@ -122,8 +129,7 @@ export class WindowPool {
   open(kind: WindowKind): WindowLike {
     const existing = this.windows.get(kind);
     if (existing && !existing.isDestroyed()) {
-      existing.show();
-      existing.focus();
+      this.present(kind, existing);
       this.notify(kind, existing, true);
       return existing;
     }
@@ -136,10 +142,23 @@ export class WindowPool {
       this.hide(kind);
     });
     this.windows.set(kind, window);
-    window.show();
-    window.focus();
+    this.present(kind, window);
     this.notify(kind, window, true);
     return window;
+  }
+
+  /**
+   * Item 2: a global-hotkey show must end with the caret inside the launcher
+   * search box. `show()` alone can leave the OS focus on the previous app, and
+   * `focus()` alone does not raise a window that was already "visible" but
+   * behind another one, so all three steps always run together.
+   */
+  private present(kind: WindowKind, window: WindowLike): void {
+    window.show();
+    window.focus();
+    if (kind === "launcher") {
+      window.webContents?.focus?.();
+    }
   }
 
   hide(kind: WindowKind): void {

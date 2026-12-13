@@ -9,6 +9,10 @@
 use std::path::PathBuf;
 
 pub mod app_indexer;
+// M2（2026-12-08）：Tree-sitter 代码结构索引。只有打开 `code-index` feature 才编译，
+// 默认构建的依赖图与二进制体积保持 M1 原样。
+#[cfg(feature = "code-index")]
+pub mod code_index;
 pub mod file_indexer;
 pub mod icon;
 mod log;

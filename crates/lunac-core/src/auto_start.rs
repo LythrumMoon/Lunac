@@ -19,8 +19,15 @@ const TASK_NAME: &str = "Lunac";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const VALUE_NAME: &str = "Lunac";
 
-/// 提权子进程的入口参数：`lunac.exe --lunac-auto-start-task=create|delete`。
+/// 提权子进程的入口参数：`lunac-daemon.exe --lunac-auto-start-task=create|delete`。
 pub const ELEVATED_FLAG: &str = "--lunac-auto-start-task=";
+
+/// 提权子进程携带的「真正的应用 exe」参数：
+/// `--lunac-app-exe="<root>\Lunac.exe"`。
+///
+/// v3 的 `auto_start.rs` 跑在 `lunac-daemon.exe` 里，`current_exe()` 只会拿到
+/// daemon；提权后仍要让子进程知道 `Lunac.exe` 在哪，否则计划任务会指向 daemon。
+pub const APP_EXE_FLAG: &str = "--lunac-app-exe=";
 
 /// 自启状态（设置面板显示用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,9 +96,61 @@ pub fn is_dev_build() -> bool {
     if cfg!(debug_assertions) {
         return true;
     }
-    std::env::current_exe()
+    resolve_app_exe()
         .map(|p| looks_like_dev_build_path(&p.to_string_lossy()))
         .unwrap_or(false)
+}
+
+/// 解析**用户应用**的可执行文件（`Lunac.exe`），而不是当前进程。
+///
+/// v3 里本模块跑在 `resources\bin\lunac-daemon.exe` 中，`current_exe()` 指向的是
+/// daemon。开机项必须拉起 `Lunac.exe`，所以按以下顺序解析：
+///
+/// 1. 环境变量 `LUNAC_APP_EXE`（非空且文件存在）—— 提权子进程跨 UAC 令牌边界时用；
+/// 2. `current_exe()` 是 `lunac-daemon.exe` 时，依次探测安装布局：
+///    `parent/../../Lunac.exe`（`<root>\resources\bin\`）与 `parent/../Lunac.exe`；
+/// 3. 兜底返回 `current_exe()`。
+pub fn resolve_app_exe() -> Result<std::path::PathBuf, String> {
+    let env_override = std::env::var_os("LUNAC_APP_EXE").map(std::path::PathBuf::from);
+    let current = std::env::current_exe()
+        .map_err(|e| format!("取不到当前 exe 路径：{e}"))?;
+    Ok(resolve_app_exe_from(env_override, current))
+}
+
+fn resolve_app_exe_from(
+    env_override: Option<std::path::PathBuf>,
+    current: std::path::PathBuf,
+) -> std::path::PathBuf {
+    if let Some(path) = env_override {
+        if !path.as_os_str().is_empty() && path.is_file() {
+            return path;
+        }
+    }
+    let is_daemon = current
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.eq_ignore_ascii_case("lunac-daemon.exe"))
+        .unwrap_or(false);
+    if is_daemon {
+        if let Some(parent) = current.parent() {
+            // `<root>\resources\bin\` / `<root>\bin\` → `<root>\Lunac.exe`.
+            // Walk `parent()` instead of joining `..` so the returned path is
+            // clean (installed layouts and tests compare it literally).
+            let mut candidates = Vec::new();
+            if let Some(grand) = parent.parent() {
+                if let Some(great) = grand.parent() {
+                    candidates.push(great.join("Lunac.exe"));
+                }
+                candidates.push(grand.join("Lunac.exe"));
+            }
+            for candidate in candidates {
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    current
 }
 
 /// 路径判据单独成函数，为的是可单测（测试进程本身恒为 debug 构建）。
@@ -104,6 +163,7 @@ fn looks_like_dev_build_path(p: &str) -> bool {
         || lower.contains(r"\target\release\")
         || lower.contains(r"\runner\debug\")
         || lower.contains(r"\runner\release\")
+        || lower.contains(r"\node_modules\electron\")
 }
 
 /// 读当前状态（不做任何写盘 / 提权）。
@@ -306,12 +366,9 @@ mod imp {
             .map_err(|e| format!("无法执行 schtasks：{e}"))
     }
 
-    /// 启动命令行：`"<exe>" --background`（静默进托盘，首次热键即用）。
+    /// 启动命令行：`"<Lunac.exe>" --background`（静默进托盘，首次热键即用）。
     fn startup_command_line() -> Result<String, String> {
-        let exe = std::env::current_exe()
-            .map_err(|e| format!("取不到当前 exe 路径：{e}"))?
-            .display()
-            .to_string();
+        let exe = resolve_app_exe()?.display().to_string();
         Ok(format!("\"{exe}\" --background"))
     }
 
@@ -390,7 +447,7 @@ mod imp {
 
     /// 已注册的开机项是否指向别的程序（Run 与任务两边都查）。
     fn registered_entry_is_foreign() -> bool {
-        let Ok(exe) = std::env::current_exe().map(|p| p.display().to_string()) else {
+        let Ok(exe) = resolve_app_exe().map(|p| p.display().to_string()) else {
             return false;
         };
         let exe_lower = exe.to_lowercase();
@@ -450,11 +507,16 @@ mod imp {
     /// 而不是直接提权跑 `schtasks`：`/tr` 的值里带引号路径，经 cmd / PowerShell /
     /// ShellExecute 逐层转义极易出错（v1 的早期探针正是这么栽的）。
     fn run_elevated_task_action(action: &str) -> Result<(), String> {
+        // 提权目标仍是本进程（`lunac-daemon.exe`）：它知道怎么跑 schtasks，
+        // 也能把 `--lunac-app-exe=` 带过 UAC 边界，交给子进程解析。
         let exe = std::env::current_exe()
             .map_err(|e| format!("取不到当前 exe 路径：{e}"))?
             .display()
             .to_string();
-        let params = format!("{ELEVATED_FLAG}{action}");
+        let mut params = format!("{ELEVATED_FLAG}{action}");
+        if let Ok(app_exe) = resolve_app_exe() {
+            params.push_str(&format!(" {APP_EXE_FLAG}\"{}\"", app_exe.display()));
+        }
         let verb = wide("runas");
         let file = wide(&exe);
         let param = wide(&params);
@@ -612,8 +674,102 @@ mod tests {
         assert!(!looks_like_dev_build_path(
             r"C:\Program Files\Lunac\lunac.exe"
         ));
+        // Electron 开发态（`node_modules/electron/dist/electron.exe`）同样是开发构建。
+        assert!(looks_like_dev_build_path(
+            r"D:\cc\lunac-master\app-electron\node_modules\electron\dist\electron.exe"
+        ));
         // 测试进程恒为 debug 构建 → 必须判为 true（这条红了说明守卫失效）。
         assert!(is_dev_build());
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lunac-auto-start-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn touch(path: &std::path::Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, b"").unwrap();
+    }
+
+    /// `LUNAC_APP_EXE` 非空且存在时必须优先；不存在则回落到 `current_exe()`。
+    #[test]
+    fn resolve_app_exe_honours_env_override_and_falls_back() {
+        let dir = temp_dir("env");
+        let app = dir.join("Lunac.exe");
+        touch(&app);
+        let daemon = dir.join("resources").join("bin").join("lunac-daemon.exe");
+        touch(&daemon);
+
+        assert_eq!(
+            resolve_app_exe_from(Some(app.clone()), daemon.clone()),
+            app
+        );
+
+        // 环境变量指向不存在的文件 / 空值：忽略，回落到传入的 current。
+        // 用一个周围没有 Lunac.exe 的隔离目录，避免安装布局探测命中。
+        let isolated = temp_dir("env-isolated");
+        let isolated_daemon = isolated.join("bin").join("lunac-daemon.exe");
+        touch(&isolated_daemon);
+        assert_eq!(
+            resolve_app_exe_from(Some(dir.join("missing.exe")), isolated_daemon.clone()),
+            isolated_daemon
+        );
+        assert_eq!(
+            resolve_app_exe_from(Some(std::path::PathBuf::new()), isolated_daemon.clone()),
+            isolated_daemon
+        );
+        let _ = std::fs::remove_dir_all(isolated);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 安装布局：`<root>\resources\bin\lunac-daemon.exe` → `<root>\Lunac.exe`。
+    #[test]
+    fn resolve_app_exe_walks_up_from_daemon_layout() {
+        let root = temp_dir("layout");
+        let app = root.join("Lunac.exe");
+        touch(&app);
+        let daemon = root.join("resources").join("bin").join("lunac-daemon.exe");
+        touch(&daemon);
+        assert_eq!(resolve_app_exe_from(None, daemon), app);
+
+        // 另一种布局：`<root>\bin\lunac-daemon.exe` → `<root>\Lunac.exe`。
+        let root2 = temp_dir("layout2");
+        let app2 = root2.join("Lunac.exe");
+        touch(&app2);
+        let daemon2 = root2.join("bin").join("lunac-daemon.exe");
+        touch(&daemon2);
+        assert_eq!(resolve_app_exe_from(None, daemon2), app2);
+
+        // 非 daemon 进程不猜布局，原样返回。
+        let other = root2.join("other.exe");
+        touch(&other);
+        assert_eq!(resolve_app_exe_from(None, other.clone()), other);
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(root2);
+    }
+
+    /// 真实入口读取环境变量（与提权子进程走同一条路）。
+    #[test]
+    fn resolve_app_exe_reads_the_env_var() {
+        let dir = temp_dir("real-env");
+        let app = dir.join("Lunac.exe");
+        touch(&app);
+        std::env::set_var("LUNAC_APP_EXE", &app);
+        let resolved = resolve_app_exe();
+        std::env::remove_var("LUNAC_APP_EXE");
+        assert_eq!(resolved.unwrap(), app);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// 提权参数必须是不带引号、不带空格的开关（经 ShellExecute 拼进命令行）。

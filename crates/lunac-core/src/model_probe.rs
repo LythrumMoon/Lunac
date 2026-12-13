@@ -63,6 +63,75 @@ fn chat_endpoint(base: &str) -> String {
     }
 }
 
+/// 从 `/v1/models`（或本地引擎 `/props`、`/api/show`）响应 JSON 中提取指定模型的上下文上限。
+pub fn extract_context_window(body: &Value, target_model: &str) -> Option<u64> {
+    let pick_limit = |obj: &Value| -> Option<u64> {
+        for key in [
+            "context_length",
+            "max_context_length",
+            "max_model_len",
+            "context_window",
+            "contextWindow",
+            "input_token_limit",
+            "inputTokenLimit",
+            "n_ctx",
+        ] {
+            if let Some(n) = obj.get(key).and_then(Value::as_u64).filter(|&v| v >= 4_096) {
+                return Some(n);
+            }
+        }
+        if let Some(n) = obj
+            .get("limit")
+            .and_then(|l| l.get("context"))
+            .and_then(Value::as_u64)
+            .filter(|&v| v >= 4_096)
+        {
+            return Some(n);
+        }
+        None
+    };
+
+    if let Some(n) = pick_limit(body) {
+        return Some(n);
+    }
+    let items = body
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| body.get("models").and_then(Value::as_array))?;
+    let target = target_model.trim().to_ascii_lowercase();
+    for item in items {
+        let id = item
+            .get("id")
+            .or_else(|| item.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if !target.is_empty() && (id == target || id.ends_with(&format!("/{target}"))) {
+            if let Some(n) = pick_limit(item) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn result_with_context(
+    ok: bool,
+    latency: Duration,
+    category: &str,
+    message: impl Into<String>,
+    context_window: Option<u64>,
+) -> Value {
+    let mut out = result(ok, latency, category, message);
+    if let Some(n) = context_window {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("contextWindow".to_string(), json!(n));
+        }
+    }
+    out
+}
+
 fn result(ok: bool, latency: Duration, category: &str, message: impl Into<String>) -> Value {
     json!({
         "ok": ok,
@@ -201,11 +270,20 @@ pub fn probe_json(input: &Value) -> Value {
         Ok(response) => {
             let status = response.status();
             if status.is_success() {
-                return result(
+                let probed_ctx = response
+                    .json::<Value>()
+                    .ok()
+                    .and_then(|body| extract_context_window(&body, &model_name))
+                    .or_else(|| {
+                        (!model_name.is_empty())
+                            .then(|| crate::agent::AiConfig::infer_model_context_window(&model_name))
+                    });
+                return result_with_context(
                     true,
                     started.elapsed(),
                     CATEGORY_OK,
                     "成功",
+                    probed_ctx,
                 );
             }
             if status != reqwest::StatusCode::NOT_FOUND

@@ -74,10 +74,15 @@ fn api_key() -> Result<String, String> {
         .ok_or_else(|| "no image API key configured (set it in Lunac settings)".to_string())
 }
 
-/// 出图落盘目录：`<exe 根>\temp\images`。**不新增环境变量** —— 与 `tools::output_dir()`
-/// 同法，从 `log::log_dir()` 的父目录派生（它已经处理了「宿主注入 LUNAC_LOG_DIR，
-/// 否则回退 exe 目录」两种情况）。
+/// 出图落盘目录：`LUNAC_IMAGE_DIR` 优先（R2 宿主注入
+/// `<root>/cache/media/agent-<slot>/images`），否则回退 `<exe 根>\temp\images`。
 pub fn image_dir() -> PathBuf {
+    if let Ok(raw) = std::env::var("LUNAC_IMAGE_DIR") {
+        let raw = raw.trim();
+        if !raw.is_empty() {
+            return PathBuf::from(raw);
+        }
+    }
     crate::log::log_dir()
         .parent()
         .map(|p| p.to_path_buf())

@@ -566,7 +566,7 @@ const MAX_QUEUE_ITEMS: usize = 5000;
 
 /// 队列配置文件：`<exe 根>/config/music-queues.json`。
 pub fn queues_path(exe_root: &Path) -> PathBuf {
-    exe_root.join("config").join("music-queues.json")
+    crate::paths::config_write_path(exe_root, "music", "music-queues.json")
 }
 
 /// 收敛队列：空 id 补 `queue-N`、id 去重（小写比较）、名称去空白、路径去重。

@@ -86,7 +86,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 
@@ -1401,6 +1401,17 @@ impl Bridge {
     /// 调用一个 MCP 工具，返回给模型看的文本。
     /// 上游 `isError=true` 时转成 Err —— 调用方会包成 is_error 的 tool_result。
     pub fn call(&mut self, name: &str, input: &Value) -> Result<String, String> {
+        self.call_with_timeout(name, input, CALL_TIMEOUT)
+    }
+
+    /// M11：同一个调用入口，但允许调用方收紧硬超时（supervisor / ToolGateway 用 30 s）。
+    /// 超时路径会杀掉 stdio 子进程（下次由 supervisor 懒重启），HTTP 则断开这次请求。
+    pub fn call_with_timeout(
+        &mut self,
+        name: &str,
+        input: &Value,
+        timeout: Duration,
+    ) -> Result<String, String> {
         let raw = self
             .names
             .get(name)
@@ -1409,7 +1420,7 @@ impl Bridge {
         let res = self.request(
             "tools/call",
             json!({ "name": raw, "arguments": input }),
-            CALL_TIMEOUT,
+            timeout,
         )?;
         self.result_text(&res)
     }
@@ -2136,6 +2147,572 @@ fn flush_sse(data: &mut Vec<String>) -> Option<Value> {
     serde_json::from_str::<Value>(&payload).ok()
 }
 
+// ── M11：冻结前缀懒加载目录 + MCP Supervisor ───────────────────────
+//
+// 两道硬约束（roadmap §11.2）：
+//   ① **顶层 `tools` 数组冻结**：外部 MCP 工具只以「一行目录」出现在
+//      `ToolGateway(op="help", tool="mcp")` 的 tool_result 里，完整 JSON Schema
+//      与调用结果都落在对话尾部，绝不改写请求前缀；
+//   ② **单服务器故障隔离**：懒启动 / 空闲休眠 / 指数退避重启 / 并发信号量 /
+//      30 s 硬超时，任何一台崩溃都不能拖死主会话。
+
+/// ToolGateway 里 MCP 工具的命名空间（`mcp:<去前缀的工具名>`）。
+pub const GATEWAY_PREFIX: &str = "mcp:";
+/// 单次 MCP 调用的硬上限（roadmap：超过 30 s 必须熔断）。
+pub const SUPERVISOR_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// 空闲多久后休眠（释放进程内存）；下一次调用懒重启。
+pub const SUPERVISOR_IDLE_SLEEP: Duration = Duration::from_secs(300);
+/// 崩溃重启的指数退避基数 / 上限。
+const SUPERVISOR_BACKOFF_BASE: Duration = Duration::from_millis(500);
+const SUPERVISOR_BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// 单台服务器的并发上限（信号量；超出立刻拒绝，不排队等死）。
+const SUPERVISOR_MAX_CONCURRENCY: usize = 4;
+/// 快照文件名（daemon 的 `GET /api/core/mcp/metrics` 读它）。
+const MCP_METRICS_FILE: &str = "mcp-metrics.json";
+
+/// 与 `lunac_core::mcp_bridge::McpMetrics` 同名的跨进程线上契约。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct McpMetrics {
+    pub mcp_total_tools: u64,
+    pub mcp_hydrated_tools: u64,
+    pub mcp_schema_tokens_saved: u64,
+    pub mcp_server_restart_count: u64,
+    pub mcp_call_timeout_count: u64,
+}
+
+static MCP_TOTAL_TOOLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MCP_HYDRATED_TOOLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MCP_SCHEMA_TOKENS_SAVED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static MCP_SERVER_RESTART_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static MCP_CALL_TIMEOUT_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub fn metrics() -> McpMetrics {
+    McpMetrics {
+        mcp_total_tools: MCP_TOTAL_TOOLS.load(Ordering::Relaxed),
+        mcp_hydrated_tools: MCP_HYDRATED_TOOLS.load(Ordering::Relaxed),
+        mcp_schema_tokens_saved: MCP_SCHEMA_TOKENS_SAVED.load(Ordering::Relaxed),
+        mcp_server_restart_count: MCP_SERVER_RESTART_COUNT.load(Ordering::Relaxed),
+        mcp_call_timeout_count: MCP_CALL_TIMEOUT_COUNT.load(Ordering::Relaxed),
+    }
+}
+
+pub fn metrics_json() -> Value {
+    serde_json::to_value(metrics()).unwrap_or_else(|_| json!({}))
+}
+
+/// 把快照写到 `<root>/state/mcp-metrics.json`（daemon 路由读同一份）。
+/// 写失败只忽略 —— 探针是观测，不该反过来影响工具调用。
+pub fn persist_metrics() {
+    let Some(root) = crate::install_root_dir() else {
+        return;
+    };
+    let path = root.join("state").join(MCP_METRICS_FILE);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&metrics()) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+pub fn record_catalog(total_tools: u64, tokens_saved: u64) {
+    MCP_TOTAL_TOOLS.store(total_tools, Ordering::Relaxed);
+    MCP_SCHEMA_TOKENS_SAVED.store(tokens_saved, Ordering::Relaxed);
+    persist_metrics();
+}
+
+pub fn record_hydrated() {
+    MCP_HYDRATED_TOOLS.fetch_add(1, Ordering::Relaxed);
+    persist_metrics();
+}
+
+pub fn record_restart() {
+    MCP_SERVER_RESTART_COUNT.fetch_add(1, Ordering::Relaxed);
+    persist_metrics();
+}
+
+pub fn record_call_timeout() {
+    MCP_CALL_TIMEOUT_COUNT.fetch_add(1, Ordering::Relaxed);
+    persist_metrics();
+}
+
+/// 字符数 ÷ 4 的确定性 token 估算（与 `lib.rs` 固定前缀自检同一口径）。
+fn estimate_tokens(text: &str) -> u64 {
+    ((text.chars().count() as u64) + 3) / 4
+}
+
+/// 一条紧凑目录条目：完整 schema 只在 `help` 命中时才出现。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogEntry {
+    /// ToolGateway 里的名字（`mcp:<去前缀原名>`）。
+    pub gateway_name: String,
+    /// 桥内部真实名字（`mcp__<原名>`，调用时用）。
+    pub def_name: String,
+    pub description: String,
+    pub schema: Value,
+}
+
+/// 外部 MCP 工具的紧凑目录。**顶层 tools 数组不包含任何一项**。
+#[derive(Debug, Clone, Default)]
+pub struct McpCatalog {
+    entries: Vec<CatalogEntry>,
+}
+
+impl McpCatalog {
+    pub fn from_defs(defs: &[Value]) -> Self {
+        let mut entries: Vec<CatalogEntry> = defs
+            .iter()
+            .filter_map(|def| {
+                let def_name = def.get("name").and_then(Value::as_str)?.to_string();
+                let bare = def_name.strip_prefix(PREFIX).unwrap_or(&def_name);
+                let description = def
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .replace(['\r', '\n'], " ");
+                let description = crate::log::truncate_chars(description.trim(), 160);
+                let schema = def
+                    .get("input_schema")
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                Some(CatalogEntry {
+                    gateway_name: format!("{GATEWAY_PREFIX}{bare}"),
+                    def_name,
+                    description,
+                    schema,
+                })
+            })
+            .collect();
+        entries.sort_by(|a, b| a.gateway_name.cmp(&b.gateway_name));
+        Self { entries }
+    }
+
+    pub fn from_set(set: &McpSet) -> Self {
+        Self::from_defs(&set.defs())
+    }
+
+    pub fn entries(&self) -> &[CatalogEntry] {
+        &self.entries
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// 一行一件（模型可见的紧凑目录正文）。
+    pub fn catalog_text(&self) -> String {
+        let mut out = format!(
+            "MCP catalog ({} tool(s)). Read a full schema with ToolGateway(op=\"help\", \
+             tool=\"mcp:<name>\"), then run it with ToolGateway(op=\"call\", tool=\"mcp:<name>\", \
+             args={{...}}).\n",
+            self.entries.len()
+        );
+        for entry in &self.entries {
+            let name = entry
+                .gateway_name
+                .strip_prefix(GATEWAY_PREFIX)
+                .unwrap_or(&entry.gateway_name);
+            out.push_str(&format!("- {}: {}\n", name, entry.description));
+        }
+        out
+    }
+
+    /// 解析 `mcp:<name>` / 裸 `mcp__<name>` / 去前缀名字。
+    pub fn resolve(&self, target: &str) -> Option<&CatalogEntry> {
+        let trimmed = target.trim();
+        let normalized = normalize_gateway_name(trimmed);
+        self.entries.iter().find(|entry| {
+            entry.gateway_name == normalized
+                || entry.def_name == trimmed
+                || entry.gateway_name == trimmed
+        })
+    }
+
+    /// `help` 的返回：完整 JSON Schema（模型据此构造 args）。
+    pub fn help_text(&self, target: &str) -> Option<String> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("mcp") || trimmed == GATEWAY_PREFIX {
+            return Some(self.catalog_text());
+        }
+        let entry = self.resolve(trimmed)?;
+        Some(format!(
+            "Tool: {}\nServer tool: {}\nDescription: {}\nInput schema (JSON):\n{}",
+            entry.gateway_name,
+            entry.def_name,
+            if entry.description.is_empty() {
+                "(none)"
+            } else {
+                &entry.description
+            },
+            serde_json::to_string_pretty(&entry.schema).unwrap_or_else(|_| entry.schema.to_string())
+        ))
+    }
+
+    /// 全量注入（每件工具都带完整 schema）的估算 token。
+    pub fn full_schema_tokens(&self) -> u64 {
+        self.entries
+            .iter()
+            .map(|entry| {
+                estimate_tokens(
+                    &json!({
+                        "name": entry.def_name,
+                        "description": entry.description,
+                        "input_schema": entry.schema,
+                    })
+                    .to_string(),
+                )
+            })
+            .sum()
+    }
+
+    /// 紧凑目录的估算 token。
+    pub fn catalog_tokens(&self) -> u64 {
+        estimate_tokens(&self.catalog_text())
+    }
+
+    pub fn schema_tokens_saved(&self) -> u64 {
+        self.full_schema_tokens()
+            .saturating_sub(self.catalog_tokens())
+    }
+
+    /// 省下的比例（0–1000‰）；测试门禁要求 ≥ 600。
+    pub fn reduction_permille(&self) -> u64 {
+        let full = self.full_schema_tokens();
+        if full == 0 {
+            return 0;
+        }
+        self.schema_tokens_saved().saturating_mul(1000) / full
+    }
+}
+
+fn normalize_gateway_name(target: &str) -> String {
+    let bare = target
+        .trim()
+        .strip_prefix(GATEWAY_PREFIX)
+        .unwrap_or(target.trim())
+        .strip_prefix(PREFIX)
+        .unwrap_or(target.trim().strip_prefix(GATEWAY_PREFIX).unwrap_or(target.trim()));
+    format!("{GATEWAY_PREFIX}{bare}")
+}
+
+/// ToolGateway 目标 → 桥内部工具名。
+pub fn resolve_def_name(target: &str) -> String {
+    let trimmed = target.trim();
+    let bare = trimmed
+        .strip_prefix(GATEWAY_PREFIX)
+        .unwrap_or(trimmed)
+        .strip_prefix(PREFIX)
+        .unwrap_or(trimmed.strip_prefix(GATEWAY_PREFIX).unwrap_or(trimmed));
+    format!("{PREFIX}{bare}")
+}
+
+fn is_timeout_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("timeout") || lower.contains("timed out") || message.contains("超时")
+}
+
+fn is_crash_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("connection closed")
+        || lower.contains("server-exited")
+        || lower.contains("disconnected")
+        || is_timeout_error(message)
+        || message.contains("连接已关闭")
+}
+
+/// 可注入的 MCP 服务端后端（生产是 [`Bridge`]；单测用脚本化假服务器）。
+pub trait SupervisorBackend {
+    fn call(&mut self, tool: &str, args: &Value, timeout: Duration) -> Result<String, String>;
+}
+
+struct BridgeBackend(Bridge);
+
+impl SupervisorBackend for BridgeBackend {
+    fn call(&mut self, tool: &str, args: &Value, timeout: Duration) -> Result<String, String> {
+        self.0.call_with_timeout(tool, args, timeout)
+    }
+}
+
+/// Supervisor 生命周期状态机。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum SupervisorState {
+    /// 未启动 / 空闲休眠（首次调用才拉起）。
+    Sleeping,
+    Starting,
+    Ready,
+    /// 崩溃后正在退避重启。
+    Restarting,
+    Failed,
+}
+
+impl SupervisorState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sleeping => "sleeping",
+            Self::Starting => "starting",
+            Self::Ready => "ready",
+            Self::Restarting => "restarting",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+struct Permit(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+type BackendFactory = Box<dyn FnMut() -> Result<Box<dyn SupervisorBackend>, String>>;
+
+/// 一台受 supervisor 管理的服务器。
+pub struct ManagedServer {
+    pub name: String,
+    backend: Option<Box<dyn SupervisorBackend>>,
+    factory: BackendFactory,
+    state: SupervisorState,
+    last_used: Instant,
+    restarts: u32,
+    total_restarts: u32,
+    ever_started: bool,
+    next_retry: Option<Instant>,
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ManagedServer {
+    pub fn new<F>(name: impl Into<String>, factory: F) -> Self
+    where
+        F: FnMut() -> Result<Box<dyn SupervisorBackend>, String> + 'static,
+    {
+        Self {
+            name: name.into(),
+            backend: None,
+            factory: Box::new(factory),
+            state: SupervisorState::Sleeping,
+            last_used: Instant::now(),
+            restarts: 0,
+            total_restarts: 0,
+            ever_started: false,
+            next_retry: None,
+            in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn state(&self) -> SupervisorState {
+        self.state
+    }
+
+    pub fn restarts(&self) -> u32 {
+        self.total_restarts
+    }
+
+    fn try_acquire(&self) -> Option<Permit> {
+        self.in_flight
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
+                if current < SUPERVISOR_MAX_CONCURRENCY {
+                    Some(current + 1)
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .map(|_| Permit(self.in_flight.clone()))
+    }
+
+    fn backoff(&self) -> Duration {
+        let doubled = SUPERVISOR_BACKOFF_BASE.saturating_mul(1u32 << self.restarts.min(6));
+        doubled.min(SUPERVISOR_BACKOFF_MAX)
+    }
+
+    /// 空闲休眠（释放进程）；下一次调用懒启动。
+    pub fn sleep_if_idle(&mut self, now: Instant) -> bool {
+        if self.backend.is_some() && now.duration_since(self.last_used) >= SUPERVISOR_IDLE_SLEEP {
+            self.backend = None;
+            self.state = SupervisorState::Sleeping;
+            return true;
+        }
+        false
+    }
+
+    /// 懒启动 + 调用 + 崩溃自愈（一次崩溃在本次调用内立即重启并重试一次）。
+    pub fn call(&mut self, tool: &str, args: &Value, timeout: Duration) -> Result<String, String> {
+        let _permit = match self.try_acquire() {
+            Some(permit) => permit,
+            None => {
+                record_call_timeout();
+                return Err(format!(
+                    "MCP server {} is saturated ({} concurrent calls); retry after the current batch",
+                    self.name, SUPERVISOR_MAX_CONCURRENCY
+                ));
+            }
+        };
+        let now = Instant::now();
+        self.sleep_if_idle(now);
+        if let Some(retry) = self.next_retry {
+            if Instant::now() < retry {
+                let wait = retry.saturating_duration_since(Instant::now());
+                return Err(format!(
+                    "MCP server {} crashed and is restarting (backoff {} ms)",
+                    self.name,
+                    wait.as_millis()
+                ));
+            }
+        }
+        let timeout = timeout.min(SUPERVISOR_CALL_TIMEOUT);
+        let mut attempt = 0u32;
+        loop {
+            if self.backend.is_none() {
+                self.state = SupervisorState::Starting;
+                match (self.factory)() {
+                    Ok(backend) => {
+                        self.backend = Some(backend);
+                        if self.ever_started {
+                            self.restarts = self.restarts.saturating_add(1);
+                            self.total_restarts = self.total_restarts.saturating_add(1);
+                            record_restart();
+                        }
+                        self.ever_started = true;
+                        self.next_retry = None;
+                        self.state = SupervisorState::Ready;
+                    }
+                    Err(error) => {
+                        self.state = SupervisorState::Failed;
+                        self.restarts = self.restarts.saturating_add(1);
+                        self.total_restarts = self.total_restarts.saturating_add(1);
+                        self.next_retry = Some(Instant::now() + self.backoff());
+                        return Err(format!(
+                            "MCP server {} failed to start: {error}",
+                            self.name
+                        ));
+                    }
+                }
+            }
+            let outcome = self
+                .backend
+                .as_mut()
+                .expect("backend was just started")
+                .call(tool, args, timeout);
+            match outcome {
+                Ok(text) => {
+                    self.state = SupervisorState::Ready;
+                    self.last_used = Instant::now();
+                    self.restarts = 0;
+                    self.next_retry = None;
+                    return Ok(text);
+                }
+                Err(error) if is_crash_error(&error) => {
+                    if is_timeout_error(&error) {
+                        record_call_timeout();
+                    }
+                    // 进程已不可用：丢弃连接，进入退避重启。
+                    self.backend = None;
+                    self.state = SupervisorState::Restarting;
+                    self.restarts = self.restarts.saturating_add(1);
+                    self.total_restarts = self.total_restarts.saturating_add(1);
+                    record_restart();
+                    self.next_retry = Some(Instant::now() + self.backoff());
+                    if attempt == 0 {
+                        // 100% 自愈：本次调用内立刻重建并重试一次（只重试一次，避免风暴）。
+                        attempt = 1;
+                        continue;
+                    }
+                    self.state = SupervisorState::Failed;
+                    return Err(format!(
+                        "MCP server {} crashed twice in a row: {error}",
+                        self.name
+                    ));
+                }
+                Err(error) => {
+                    // 工具自身返回的 isError（参数错 / 业务失败）不是崩溃 —— 保留连接。
+                    self.state = SupervisorState::Ready;
+                    self.last_used = Instant::now();
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
+/// 多服务器 Supervisor（生产路径可逐台注册；`McpSet` 仍是已连接集合的视图）。
+#[derive(Default)]
+pub struct McpSupervisor {
+    servers: HashMap<String, ManagedServer>,
+}
+
+impl McpSupervisor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register<F>(&mut self, name: impl Into<String>, factory: F)
+    where
+        F: FnMut() -> Result<Box<dyn SupervisorBackend>, String> + 'static,
+    {
+        let server = ManagedServer::new(name, factory);
+        self.servers.insert(server.name.clone(), server);
+    }
+
+    /// 生产适配：工厂每次重建一条 [`Bridge`]（懒启动）。
+    pub fn register_bridge<F>(&mut self, name: impl Into<String>, mut factory: F)
+    where
+        F: FnMut() -> Result<Bridge, String> + 'static,
+    {
+        self.register(name, move || {
+            factory().map(|bridge| Box::new(BridgeBackend(bridge)) as Box<dyn SupervisorBackend>)
+        });
+    }
+
+    pub fn state(&self, name: &str) -> Option<SupervisorState> {
+        self.servers.get(name).map(ManagedServer::state)
+    }
+
+    pub fn restart_count(&self, name: &str) -> u32 {
+        self.servers.get(name).map(ManagedServer::restarts).unwrap_or(0)
+    }
+
+    pub fn call(&mut self, name: &str, tool: &str, args: &Value) -> Result<String, String> {
+        self.call_with_timeout(name, tool, args, SUPERVISOR_CALL_TIMEOUT)
+    }
+
+    pub fn call_with_timeout(
+        &mut self,
+        name: &str,
+        tool: &str,
+        args: &Value,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let Some(server) = self.servers.get_mut(name) else {
+            return Err(format!("unknown MCP server: {name}"));
+        };
+        let result = server.call(tool, args, timeout);
+        if let Err(error) = &result {
+            if is_timeout_error(error) {
+                record_call_timeout();
+            }
+        }
+        result
+    }
+
+    /// 对所有服务器做一次空闲检查（慢循环 / 定时器调用）。
+    pub fn sleep_idle(&mut self, now: Instant) {
+        for server in self.servers.values_mut() {
+            server.sleep_if_idle(now);
+        }
+    }
+}
+
 // ── 多连接集合（宿主 stdio 桥 + N 台远端服务器）──────────────────────
 
 /// 上层只认这一个东西：有没有工具、调哪个工具。
@@ -2264,12 +2841,62 @@ impl McpSet {
         self.bridges.iter().flat_map(|b| b.defs().iter().cloned()).collect()
     }
 
-    /// 调用一个工具：按名字路由到拥有它的那条连接。
+    /// M11：紧凑目录（一行一件）。按名字排序保证跨机器可复现。
+    pub fn catalog(&self) -> McpCatalog {
+        let catalog = McpCatalog::from_defs(&self.defs());
+        record_catalog(
+            catalog.len() as u64,
+            catalog.schema_tokens_saved(),
+        );
+        catalog
+    }
+
+    /// M11：`ToolGateway(op="help", tool="mcp" | "mcp:<name>")` 的后端。
+    /// `"mcp"` 回紧凑目录；具体名字回完整 JSON Schema。命中不到返回 `None`。
+    pub fn gateway_help(&self, target: &str) -> Option<String> {
+        let catalog = self.catalog();
+        let help = catalog.help_text(target);
+        if help.is_some() && !target.trim().eq_ignore_ascii_case("mcp") {
+            record_hydrated();
+        }
+        help
+    }
+
+    /// M11：`ToolGateway(op="call", tool="mcp:<name>", args)` 的后端。
+    /// 30 s 硬超时 + 超时计数；与直接调用共用同一条桥。
+    pub fn gateway_call(&mut self, target: &str, args: &Value) -> Result<String, String> {
+        let def_name = resolve_def_name(target);
+        let result = self.call_with_timeout(&def_name, args, SUPERVISOR_CALL_TIMEOUT);
+        match &result {
+            Ok(_) => record_hydrated(),
+            Err(error) if is_timeout_error(error) => record_call_timeout(),
+            Err(_) => {}
+        }
+        result
+    }
+
+    /// 调用一个工具：按名字路由到拥有它的那条连接。**M11 起 30 s 硬上限**。
     pub fn call(&mut self, name: &str, input: &Value) -> Result<String, String> {
+        self.call_with_timeout(name, input, SUPERVISOR_CALL_TIMEOUT)
+    }
+
+    /// 与 [`Self::call`] 相同，但允许调用方收紧超时（supervisor / 测试用）。
+    pub fn call_with_timeout(
+        &mut self,
+        name: &str,
+        input: &Value,
+        timeout: Duration,
+    ) -> Result<String, String> {
         let Some(b) = self.bridges.iter_mut().find(|b| b.owns(name)) else {
             return Err(format!("未知 MCP 工具: {name}"));
         };
-        b.call(name, input)
+        let result = b.call_with_timeout(name, input, timeout);
+        if let Err(error) = &result {
+            if is_timeout_error(error) {
+                record_call_timeout();
+            }
+        }
+        result
     }
 
     /// `lunac/*` 自定义方法只在宿主那条 stdio 桥上 —— 远端服务器没有它们。
@@ -2404,6 +3031,192 @@ fn content_text(content: Option<&Value>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn synthetic_tool_defs(count: usize) -> Vec<Value> {
+        (0..count)
+            .map(|index| {
+                json!({
+                    "name": format!("mcp__server_tool_{index}"),
+                    "description": format!(
+                        "A deliberately verbose remote tool description for tool {index}. \
+                         It explains inputs, outputs, pagination, retries and failure modes so \
+                         the full-schema baseline is realistic rather than a tiny stub."
+                    ),
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "alpha": { "type": "string", "description": "Primary query text with a long explanation of accepted syntax and examples." },
+                            "beta": { "type": "integer", "description": "Page size, clamped by the server between 1 and 200." },
+                            "gamma": { "type": "boolean", "description": "Whether to include archived records in the result set." },
+                            "delta": { "type": "array", "items": { "type": "string" }, "description": "Optional field filters." }
+                        },
+                        "required": ["alpha"]
+                    }
+                })
+            })
+            .collect()
+    }
+
+    struct FlakyBackend {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        fail_first_call: bool,
+    }
+
+    impl SupervisorBackend for FlakyBackend {
+        fn call(&mut self, _tool: &str, _args: &Value, _timeout: Duration) -> Result<String, String> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_first_call && n == 0 {
+                Err("MCP 连接已关闭（tools/call）".to_string())
+            } else {
+                Ok("ok".to_string())
+            }
+        }
+    }
+
+    struct TimeoutBackend;
+
+    impl SupervisorBackend for TimeoutBackend {
+        fn call(&mut self, _tool: &str, _args: &Value, _timeout: Duration) -> Result<String, String> {
+            Err("MCP tools/call 超时（30s）".to_string())
+        }
+    }
+
+    /// M11 门禁：60 件工具时，紧凑目录必须比全量 schema 注入省 ≥ 60% token，
+    /// 且 `help` 能按 `mcp:<name>` 取回完整 JSON Schema。
+    #[test]
+    fn mcp_catalog_reduces_schema_tokens_by_at_least_60_percent_for_50_tools() {
+        let defs = synthetic_tool_defs(60);
+        let catalog = McpCatalog::from_defs(&defs);
+        assert_eq!(catalog.len(), 60);
+        let saved = catalog.schema_tokens_saved();
+        let full = catalog.full_schema_tokens();
+        assert!(saved > 0 && full > 0);
+        assert!(
+            catalog.reduction_permille() >= 600,
+            "expected >=60% token reduction, got {}‰ (full={full}, catalog={})",
+            catalog.reduction_permille(),
+            catalog.catalog_tokens()
+        );
+        println!(
+            "M11-CATALOG full_tokens={} catalog_tokens={} saved_tokens={} reduction_permille={}",
+            catalog.full_schema_tokens(),
+            catalog.catalog_tokens(),
+            catalog.schema_tokens_saved(),
+            catalog.reduction_permille()
+        );
+        // 目录只有一行一件（没有完整 schema 的 properties）。
+        let text = catalog.catalog_text();
+        assert!(text.contains("server_tool_0:"), "{text}");
+        assert!(!text.contains("input_schema"), "紧凑目录不得包含完整 schema");
+        // help 才回完整 schema。
+        let help = catalog.help_text("mcp:server_tool_7").expect("help");
+        assert!(help.contains("Input schema (JSON)"), "{help}");
+        assert!(help.contains("\"alpha\""), "{help}");
+        assert!(catalog.help_text("mcp:does_not_exist").is_none());
+        // 裸名字 / 带 mcp__ 前缀也解析得到同一件工具。
+        assert!(catalog.resolve("server_tool_7").is_some());
+        assert!(catalog.resolve("mcp__server_tool_7").is_some());
+    }
+
+    /// M11：ToolGateway 的 help / call 是 hydrated 计数的唯一入口；目录总数进快照。
+    #[test]
+    fn mcp_gateway_hydration_updates_the_metrics_snapshot() {
+        let catalog = McpCatalog::from_defs(&synthetic_tool_defs(52));
+        let before = metrics();
+        record_catalog(catalog.len() as u64, catalog.schema_tokens_saved());
+        record_hydrated();
+        record_hydrated();
+        let after = metrics();
+        assert_eq!(after.mcp_total_tools, 52);
+        assert!(after.mcp_schema_tokens_saved > 0);
+        assert!(after.mcp_hydrated_tools >= before.mcp_hydrated_tools + 2);
+        assert_eq!(resolve_def_name("mcp:foo"), "mcp__foo");
+        assert_eq!(resolve_def_name("foo"), "mcp__foo");
+        assert_eq!(resolve_def_name("mcp__foo"), "mcp__foo");
+    }
+
+    /// M11：首次调用才拉起（状态 Sleeping → Ready），空闲超时休眠但不销毁工厂。
+    #[test]
+    fn mcp_supervisor_lazily_starts_and_sleeps_when_idle() {
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let start_clone = starts.clone();
+        let call_clone = calls.clone();
+        let mut server = ManagedServer::new("lazy", move || {
+            start_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(FlakyBackend {
+                calls: call_clone.clone(),
+                fail_first_call: false,
+            }) as Box<dyn SupervisorBackend>)
+        });
+        assert_eq!(server.state(), SupervisorState::Sleeping);
+        assert_eq!(starts.load(Ordering::SeqCst), 0, "构造时不得拉起进程");
+        assert_eq!(server.call("t", &json!({}), Duration::from_secs(1)).unwrap(), "ok");
+        assert_eq!(server.state(), SupervisorState::Ready);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        let later = Instant::now() + SUPERVISOR_IDLE_SLEEP + Duration::from_secs(1);
+        assert!(server.sleep_if_idle(later));
+        assert_eq!(server.state(), SupervisorState::Sleeping);
+        // 休眠后下一次调用懒重启。
+        assert_eq!(server.call("t", &json!({}), Duration::from_secs(1)).unwrap(), "ok");
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+    }
+
+    /// M11 门禁：服务器在调用中途崩溃 ⇒ 本次调用内自动重启并重试一次，恢复率 100%。
+    #[test]
+    fn mcp_supervisor_auto_restarts_after_a_simulated_crash() {
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let start_clone = starts.clone();
+        let call_clone = calls.clone();
+        let mut server = ManagedServer::new("crashy", move || {
+            let attempt = start_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(FlakyBackend {
+                calls: call_clone.clone(),
+                // 第一个进程在第一次调用时崩溃；重启后的进程正常。
+                fail_first_call: attempt == 0,
+            }) as Box<dyn SupervisorBackend>)
+        });
+        let out = server
+            .call("t", &json!({}), Duration::from_secs(1))
+            .expect("auto-restart must recover within the same call");
+        assert_eq!(out, "ok");
+        assert_eq!(starts.load(Ordering::SeqCst), 2, "must respawn exactly once");
+        assert!(server.restarts() >= 1);
+        assert_eq!(server.state(), SupervisorState::Ready);
+    }
+
+    /// M11：30s 超时被隔离 —— 不静默挂起，超时计数 +1，连续失败后进入 Failed。
+    #[test]
+    fn mcp_supervisor_isolates_timeouts_and_counts_them() {
+        let mut server = ManagedServer::new("slow", || {
+            Ok(Box::new(TimeoutBackend) as Box<dyn SupervisorBackend>)
+        });
+        let before = metrics().mcp_call_timeout_count;
+        let error = server
+            .call("t", &json!({}), SUPERVISOR_CALL_TIMEOUT)
+            .expect_err("timeout must surface as an error, not hang");
+        assert!(error.contains("crashed twice"), "{error}");
+        assert_eq!(server.state(), SupervisorState::Failed);
+        assert!(metrics().mcp_call_timeout_count >= before + 1);
+    }
+
+    /// M11：并发信号量 —— 第 5 个并发调用立刻被拒，不会排队拖死会话。
+    #[test]
+    fn mcp_supervisor_semaphore_caps_concurrency() {
+        let server = ManagedServer::new("busy", || {
+            Ok(Box::new(TimeoutBackend) as Box<dyn SupervisorBackend>)
+        });
+        let permits: Vec<Permit> = (0..SUPERVISOR_MAX_CONCURRENCY)
+            .map(|_| server.try_acquire().expect("permit"))
+            .collect();
+        assert!(
+            server.try_acquire().is_none(),
+            "must reject beyond the concurrency cap"
+        );
+        drop(permits);
+        assert!(server.try_acquire().is_some(), "permits must be released");
+    }
 
     /// 明文 http 只放行本机 —— 远端 http 会把 `headers` 里的凭据明文发出去。
     #[test]

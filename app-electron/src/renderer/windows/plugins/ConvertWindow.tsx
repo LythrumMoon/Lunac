@@ -9,6 +9,7 @@
 
 import { useEffect, useState } from "react";
 
+import { daemonPostJson, loadDaemonPickerEntries } from "../../api/daemonBridge";
 import { FilePickerModal, type FilePickerListing } from "../chat/FilePickerModal";
 import { resolveDroppedFilePath } from "../../utils/attachments";
 
@@ -34,41 +35,7 @@ export function targetsForTab(tab: ConvertTab): string[] {
 
 /** Directory listing for `FilePickerModal`, served by the daemon fs core. */
 export async function loadConvertPickerEntries(path: string): Promise<FilePickerListing> {
-  const route = `/api/core/fs/list?path=${encodeURIComponent(path)}`;
-  const host = window.lunac as
-    | { getJson?: <T>(route: string) => Promise<T> }
-    | undefined;
-  type ListingResponse = {
-    path?: string;
-    parent?: string | null;
-    entries?: Array<{ name?: string; path?: string; isDir?: boolean; size?: number }>;
-    quick?: Array<{ label?: string; path?: string }>;
-  };
-  let res: ListingResponse;
-  if (host?.getJson) {
-    res = (await host.getJson<ListingResponse>(route)) ?? {};
-  } else {
-    const response = await fetch(route);
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`);
-    }
-    res = (await response.json()) as ListingResponse;
-  }
-  return {
-    path: res.path ?? path,
-    parent: res.parent ?? null,
-    entries: (res.entries ?? [])
-      .filter((entry) => typeof entry.path === "string")
-      .map((entry) => ({
-        name: entry.name ?? entry.path!,
-        path: entry.path!,
-        isDir: Boolean(entry.isDir),
-        size: typeof entry.size === "number" ? entry.size : undefined,
-      })),
-    quick: (res.quick ?? [])
-      .filter((entry) => typeof entry.path === "string")
-      .map((entry) => ({ label: entry.label ?? entry.path!, path: entry.path! })),
-  };
+  return loadDaemonPickerEntries(path);
 }
 
 export interface ConvertPlan {
@@ -102,6 +69,27 @@ export interface ConvertWindowProps {
   showHead?: boolean;
 }
 
+export const CONVERT_PLAN_ROUTE = "/api/tools/convert/plan";
+export const CONVERT_RUN_ROUTE = "/api/tools/convert/run";
+
+/** One daemon POST through `daemonBridge` (loopback handshake + Bearer token). */
+async function postConvertJson<T>(route: string, body: Record<string, unknown>): Promise<T> {
+  return daemonPostJson<T>(route, body);
+}
+
+/** Best-effort plan probe answering `{ ok, plan: { kind, targets, engine } }`. */
+export async function loadConvertPlan(path: string): Promise<ConvertPlan | null> {
+  if (!path.trim()) {
+    return null;
+  }
+  try {
+    const payload = await postConvertJson<{ plan?: ConvertPlan }>(CONVERT_PLAN_ROUTE, { path });
+    return payload?.plan ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export function ConvertWindow({
   initialTab = "pdf",
   inputPath = "",
@@ -130,11 +118,21 @@ export function ConvertWindow({
   // truth, and the external `inputPath` prop still wins when the host owns it.
   const [pickedPath, setPickedPath] = useState("");
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [outputPickerOpen, setOutputPickerOpen] = useState(false);
+  const [pickedOutput, setPickedOutput] = useState("");
   const [dragging, setDragging] = useState(false);
   const [lastDir, setLastDir] = useState("");
+  const [localPlan, setLocalPlan] = useState<ConvertPlan | null>(null);
+  const [localProgress, setLocalProgress] = useState(0);
+  const [localBusy, setLocalBusy] = useState(false);
+  const [localStatus, setLocalStatus] = useState("");
   const sourcePath = inputPath || pickedPath;
+  const targetDir = outputPath || pickedOutput;
   const targets = targetsForTab(tab);
   const handedOver = initialFiles.join("|");
+  const activePlan = plan ?? localPlan;
+  const activeProgress = localBusy ? localProgress : progress || localProgress;
+  const activeBusy = busy || localBusy;
 
   const chooseSource = () => {
     if (onPickInput) {
@@ -142,6 +140,53 @@ export function ConvertWindow({
       return;
     }
     setPickerOpen(true);
+  };
+
+  const chooseOutput = () => {
+    if (onPickOutput) {
+      onPickOutput();
+      return;
+    }
+    setOutputPickerOpen(true);
+  };
+
+  const runConvert = async (input: string, next: string) => {
+    if (onConvert) {
+      onConvert(input, next);
+      return;
+    }
+    setLocalBusy(true);
+    setLocalProgress(12);
+    setLocalStatus("正在规划转换…");
+    try {
+      const planned = await loadConvertPlan(input);
+      if (planned) {
+        setLocalPlan(planned);
+        if (planned.error) {
+          setLocalProgress(0);
+          setLocalStatus(`无法转换: ${planned.error}`);
+          return;
+        }
+      }
+      setLocalProgress(45);
+      setLocalStatus("正在转换…");
+      const payload = await postConvertJson<{ ok?: boolean; output?: string; error?: string }>(
+        CONVERT_RUN_ROUTE,
+        { path: input, target: next, outDir: targetDir },
+      );
+      if (payload?.ok === false || payload?.error) {
+        setLocalProgress(0);
+        setLocalStatus(`转换失败: ${payload?.error ?? "未知错误"}`);
+        return;
+      }
+      setLocalProgress(100);
+      setLocalStatus(payload?.output ? `已生成 ${payload.output}` : "转换完成");
+    } catch (error) {
+      setLocalProgress(0);
+      setLocalStatus(`转换失败: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setLocalBusy(false);
+    }
   };
 
   const acceptDrop = (event: React.DragEvent<HTMLDivElement>) => {
@@ -183,7 +228,9 @@ export function ConvertWindow({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [handedOver]);
 
-  const message = status ?? (plan?.error || (busy ? "转换中…" : "选择文件与目标格式后开始"));
+  const message =
+    status ??
+    (localStatus || activePlan?.error || (activeBusy ? "转换中…" : "选择文件与目标格式后开始"));
 
   return (
     <section className="lunac-convert" aria-label="文件转换">
@@ -255,20 +302,20 @@ export function ConvertWindow({
             <h3>输出</h3>
             <div className="lunac-settings-inline">
               <span className="lunac-settings-badge">.{target}</span>
-              <button type="button" className="lunac-settings-button" onClick={() => onPickOutput?.()}>
+              <button type="button" className="lunac-settings-button" onClick={chooseOutput}>
                 选择目录
               </button>
             </div>
-            <div className="lunac-convert__picker">{outputPath || "默认保存到源文件目录"}</div>
+            <div className="lunac-convert__picker">{targetDir || "默认保存到源文件目录"}</div>
           </div>
         </div>
 
         <div className="lunac-convert__progress">
           <div className="lunac-convert__bar">
-            <span style={{ width: `${Math.max(0, Math.min(100, progress))}%` }} />
+            <span style={{ width: `${Math.max(0, Math.min(100, activeProgress))}%` }} />
           </div>
-          <span>{Math.round(progress)}%</span>
-          {busy ? (
+          <span>{Math.round(activeProgress)}%</span>
+          {activeBusy ? (
             <button type="button" className="lunac-settings-button" onClick={() => onCancel?.()}>
               取消
             </button>
@@ -276,16 +323,15 @@ export function ConvertWindow({
             <button
               type="button"
               className="lunac-settings-button"
-              disabled={!sourcePath || !target || !engineReady}
-              onClick={() => onConvert?.(sourcePath, target)}
+              disabled={!sourcePath || !target || !engineReady || activeBusy}
+              onClick={() => void runConvert(sourcePath, target)}
             >
               开始转换
             </button>
           )}
-        </div>
-
-        <div className="lunac-convert__message" role="status">
-          {message}
+          <span className="lunac-convert__message" role="status">
+            {message}
+          </span>
         </div>
       </div>
 
@@ -306,6 +352,25 @@ export function ConvertWindow({
             setLastDir(entry.path.replace(/[\\/][^\\/]*$/, ""));
           }
           setPickerOpen(false);
+        }}
+      />
+
+      <FilePickerModal
+        open={outputPickerOpen}
+        title="选择输出目录"
+        initialPath={targetDir || lastDir}
+        loadEntries={loadConvertPickerEntries}
+        directoryMode
+        multiSelect={false}
+        allowFolders
+        pickMode="directory"
+        onClose={() => setOutputPickerOpen(false)}
+        onAttach={(entries) => {
+          const entry = entries[0];
+          if (entry?.path) {
+            setPickedOutput(entry.path);
+          }
+          setOutputPickerOpen(false);
         }}
       />
     </section>

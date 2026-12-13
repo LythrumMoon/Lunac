@@ -4,11 +4,19 @@ version = "0.1.0"
 edition = "2021"
 description = "Lunac self-developed agent core — lunac 桌面端的 agent 后端（stream-json 契约）"
 
+# R1（2026-12-09）：单文件多模式后端。
+# `src/lib.rs` 承载全部实现并导出 `pub fn run_cli()` / `run_cli_from()`，
+# 独立 `agent.exe` 与 `lunac-daemon.exe --agent` 共用同一份 CLI。
+[lib]
+name = "lunac_agent"
+path = "src/lib.rs"
+
 [[bin]]
 name = "agent"
 path = "src/main.rs"
 
 [dependencies]
+turn-journal = { path = "../crates/turn-journal" }
 serde = { version = "1", features = ["derive"] }
 # ⚠️ **不要**给 serde_json 打开 `preserve_order`（2026-10-27，§待办 3-16 P1-5）：
 #    未开时 `Map` 是 BTreeMap ⇒ JSON 键**恒按字典序**输出，工具 schema / 请求体的键序
@@ -19,6 +27,13 @@ reqwest = { version = "0.12", features = ["json", "blocking"] }
 # P1 内置工具：Glob 的模式匹配、Grep 的正则
 glob = "0.3"
 regex = "1"
+# M1（2026-12-08）：本地精确分词器。内置 `o200k_base` / `cl100k_base` 词表，
+# **必须惰性初始化**（`src/tokens.rs` 用 `OnceLock<Option<CoreBPE>>` 包住）：
+# 词表是几百 KB 的静态数据，若在启动时同步构建会让 `agent.exe --version` 冷启动
+# 多花几十毫秒。用 0.7.x（API 与 0.6 相同的 `o200k_base` / `cl100k_base` /
+# `CoreBPE`）：0.6.0 会连带 `parking_lot → windows-link raw-dylib`，
+# 在本机的 GNU 工具链上强制要求 `dlltool.exe` 在 PATH 里，干净环境无法编译。
+tiktoken-rs = "0.7"
 # A8 图片附件：把按路径读出来的图片字节转成端点要的 base64（与 src-tauri 同版本）
 base64 = "0.22"
 # §待办 3-19 `ImageMeasure`：解码本地图片并做确定性像素统计（bbox / 行·列剖面 / ASCII）。
@@ -33,6 +48,13 @@ image = { version = "0.25", default-features = false, features = [
 # MCP OAuth（2026-10-01）：PKCE 的 S256 挑战要 SHA-256；code_verifier / state 要不可预测的随机数
 sha2 = "0.10"
 getrandom = "0.2"
+# M2（2026-12-08）：Tree-sitter 代码结构索引三件套（CodeOutline / FindSymbol / ReadSymbol）。
+# 只读本地源码，不联网；`code-index` feature 把 6 门 grammar 一起编进来。
+# 三件工具由 `LUNAC_CODE_SYMBOLS` 控制是否注册（默认 on，off 时整组摘掉，便于 A/B）。
+lunac-indexer = { path = "../indexer", features = ["code-index"] }
+
+# R4（2026-12-12）：与 lunac-core 共用同一张 zone 表，避免两份实现漂移。
+r4-zones = { path = "../crates/r4-zones" }
 
 # §待办 3-19 第二步 `ImageAnnotate`（2026-10-30）：在图上画尺寸线 / 箭头 / **中文**文本。
 # 用系统 GDI+（`gdiplus.dll`）而不是随包分发字体：中文字形直接取系统已装字体
@@ -84,3 +106,21 @@ codegen-units = 1
 # `MpCmdRun -Scan` 明确返回「found no threats」。这是典型的「剥离符号 + LTO」ML 误报，
 # 与具体功能代码无关（详见 docs/todo.md §3-25 第十七轮）。
 strip = "none"
+
+# M2（2026-12-08）：Tree-sitter 的 C 解析器是纯 hot loop。主 profile 的 `opt-level = "z"`
+# 会把它们按体积优先编译，1 MB Rust 文件实测要 ~86 ms；这 7 个包单独按速度优化，
+# 换回 M2 要求的「全仓库符号提取 < 2.5 s」。体积预算仍有余量（见验收记录）。
+[profile.release.package.tree-sitter]
+opt-level = 3
+[profile.release.package.tree-sitter-rust]
+opt-level = 3
+[profile.release.package.tree-sitter-typescript]
+opt-level = 3
+[profile.release.package.tree-sitter-javascript]
+opt-level = 3
+[profile.release.package.tree-sitter-python]
+opt-level = 3
+[profile.release.package.tree-sitter-go]
+opt-level = 3
+[profile.release.package.tree-sitter-c]
+opt-level = 3

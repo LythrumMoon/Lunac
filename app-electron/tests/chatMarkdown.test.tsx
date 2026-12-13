@@ -38,9 +38,41 @@ describe("ChatMarkdown inline parsing", () => {
     expect(blocks[2].text).toBe("const x = 1;");
     expect(blocks[2].language).toBe("ts");
   });
+
+  it("parses a standard pipe table into header and rows", () => {
+    const blocks = parseMarkdown(
+      "| 位置 | 开销 |\n| --- | :--: |\n| `a.rs` | 高 |\n| b.rs | 低 |",
+    );
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0].kind).toBe("table");
+    expect(blocks[0].header).toEqual(["位置", "开销"]);
+    expect(blocks[0].rows).toEqual([
+      ["`a.rs`", "高"],
+      ["b.rs", "低"],
+    ]);
+  });
+
+  it("keeps a pipe-only line as a paragraph when there is no separator", () => {
+    const blocks = parseMarkdown("a | b");
+    expect(blocks.map((block) => block.kind)).toEqual(["paragraph"]);
+  });
+
+  it("does not treat a table header as the end of a paragraph mid-block", () => {
+    const blocks = parseMarkdown("说明一句\n\n| h |\n| - |\n| v |");
+    expect(blocks.map((block) => block.kind)).toEqual(["paragraph", "table"]);
+  });
 });
 
 describe("ChatMarkdown rendering", () => {
+  it("renders a pipe table as a real table element", () => {
+    render(<ChatMarkdown text={"| A | B |\n| --- | --- |\n| 1 | 2 |"} />);
+    const table = screen.getByTestId("chat-markdown-table");
+    expect(table.tagName).toBe("TABLE");
+    expect(table.querySelectorAll("th")).toHaveLength(2);
+    expect(table.querySelectorAll("tbody tr")).toHaveLength(1);
+    expect(table.textContent).toContain("1");
+  });
+
   it("renders clickable path pills and bold at weight 700", () => {
     const onOpenFile = vi.fn();
     render(

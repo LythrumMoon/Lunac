@@ -1,0 +1,700 @@
+// ── 虚拟空间音效 / 7.1 双耳渲染（第四阶段 A1）─────────────────────────
+//
+// 目标：在**纯 Rust、零外部文件**的前提下，把立体声或原生 8 声道 7.1 混成
+// 双耳（binaural）信号，兼容免费 VB-Cable 的 2ch 回环。
+//
+// 设计口径：
+//   · 内置 3 套**合成 HRIR**（`studio_near` / `cinema_71` / `wide_stage`）：
+//     由 ITD（Woodworth 球头模型）+ ILD（远近耳增益差）+ 很短的头影低通 +
+//     1.5–4.2ms 的早期反射构成，长度 ≤ 256 taps。48kHz 下逐样本直接 FIR，
+//     无需 FFT / 外部脉冲库，离线与实时两条路都能跑。
+//   · 外部 HRIR：支持 mono / stereo / 14ch 的 16-bit PCM 或 32-bit float WAV。
+//     14ch 按 HeSuVi 习惯的「每只耳朵一对」映射到 7 个扬声器；第 8 个（BR）
+//     回退到 BL 那一对，避免数组越界。
+//   · 逐样本状态全部在 `FirState` 的环形 history 里，**音频线程零分配**。
+//   · 湿/干混合：`wet_dry == 0.0` 时严格直通（不推进卷积状态），便于 A/B。
+//
+// 它不负责设备枚举、VB-Cable 选择或 7.1 声道拆分 —— 那些在
+// `lunac_core::global_audio` / `lunac_core::mic_pipeline` 里。
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::wav;
+
+/// 空间渲染模式。`StereoVirtual` 兼容免费 2ch VB-Cable；`Native71` 吃 8ch。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpatialMode {
+    StereoVirtual,
+    Native71,
+}
+
+impl Default for SpatialMode {
+    fn default() -> Self {
+        Self::StereoVirtual
+    }
+}
+
+impl SpatialMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StereoVirtual => "stereo_virtual",
+            Self::Native71 => "native_71",
+        }
+    }
+
+    /// 接受 camelCase / snake_case / 简写；未知值返回 `None`。
+    pub fn parse(raw: &str) -> Option<Self> {
+        let normalized = raw
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', ' '], "_");
+        match normalized.as_str() {
+            "stereo_virtual" | "stereovirtual" | "stereo" => Some(Self::StereoVirtual),
+            "native_71" | "native71" | "71" | "7_1" => Some(Self::Native71),
+            _ => None,
+        }
+    }
+}
+
+/// 空间音效的持久化配置（`<root>/config/spatial.json`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpatialConfig {
+    pub enabled: bool,
+    pub mode: SpatialMode,
+    /// 内置预设 id 或外部 HRIR 的展示名。
+    pub preset_id: String,
+    /// 外部 HRIR 的绝对路径；`None` / 空串表示使用内置预设。
+    pub hrir_path: Option<String>,
+    /// 0.0 = 完全干声，1.0 = 完全空间化。
+    pub wet_dry: f64,
+}
+
+impl Default for SpatialConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: SpatialMode::StereoVirtual,
+            preset_id: "studio_near".to_string(),
+            hrir_path: None,
+            wet_dry: 0.85,
+        }
+    }
+}
+
+/// 面板可见的 HRIR 预设元数据。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HrirPresetInfo {
+    pub id: String,
+    pub name: String,
+    pub builtin: bool,
+    pub taps: usize,
+    pub description: String,
+    pub path: Option<String>,
+}
+
+/// 一对双耳 HRIR（左耳 / 右耳各一条单声道脉冲响应）。
+#[derive(Debug, Clone)]
+pub struct HrirPair {
+    pub left: Vec<f64>,
+    pub right: Vec<f64>,
+}
+
+impl HrirPair {
+    fn new(left: Vec<f64>, right: Vec<f64>) -> Self {
+        Self { left, right }
+    }
+
+    fn normalize_pair(&mut self) {
+        let peak = self
+            .left
+            .iter()
+            .chain(self.right.iter())
+            .fold(0.0_f64, |m, v| m.max(v.abs()));
+        if peak > 0.0 {
+            let scale = 0.85 / peak;
+            for v in self.left.iter_mut().chain(self.right.iter_mut()) {
+                *v *= scale;
+            }
+        }
+    }
+}
+
+// ── 短 FIR（直接型，逐样本无分配）────────────────────────────────────
+
+#[derive(Debug, Clone)]
+struct FirState {
+    coeffs: Vec<f64>,
+    history: Vec<f64>,
+    pos: usize,
+}
+
+impl FirState {
+    fn new(coeffs: Vec<f64>) -> Self {
+        let taps = coeffs.len().max(1);
+        let mut coeffs = coeffs;
+        coeffs.resize(taps, 0.0);
+        Self {
+            coeffs,
+            history: vec![0.0; taps],
+            pos: 0,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, x: f64) -> f64 {
+        let taps = self.coeffs.len();
+        self.history[self.pos] = x;
+        let mut acc = 0.0;
+        let mut idx = self.pos;
+        for coeff in &self.coeffs {
+            acc += coeff * self.history[idx];
+            idx = if idx == 0 { taps - 1 } else { idx - 1 };
+        }
+        self.pos = if self.pos + 1 == taps { 0 } else { self.pos + 1 };
+        acc
+    }
+
+    fn reset(&mut self) {
+        self.history.iter_mut().for_each(|v| *v = 0.0);
+        self.pos = 0;
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BinauralSpeaker {
+    left: FirState,
+    right: FirState,
+}
+
+impl BinauralSpeaker {
+    fn new(pair: HrirPair) -> Self {
+        Self {
+            left: FirState::new(pair.left),
+            right: FirState::new(pair.right),
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, x: f64) -> (f64, f64) {
+        (self.left.process(x), self.right.process(x))
+    }
+}
+
+// ── 内置 HRIR 合成 ───────────────────────────────────────────────────
+
+struct PresetSpec {
+    id: &'static str,
+    name: &'static str,
+    description: &'static str,
+    taps: usize,
+    head_scale: f64,
+    ild_max_db: f64,
+    reflection_scale: f64,
+    spread: f64,
+}
+
+const BUILTIN_PRESETS: [PresetSpec; 3] = [
+    PresetSpec {
+        id: "studio_near",
+        name: "近场录音室",
+        description: "紧凑声场、弱反射，适合耳机语音与长时间游戏",
+        taps: 128,
+        head_scale: 0.92,
+        ild_max_db: 9.0,
+        reflection_scale: 0.45,
+        spread: 0.25,
+    },
+    PresetSpec {
+        id: "cinema_71",
+        name: "影院 7.1",
+        description: "环绕感与早期反射更明显，适合电影与单机大作",
+        taps: 192,
+        head_scale: 1.0,
+        ild_max_db: 13.0,
+        reflection_scale: 1.0,
+        spread: 0.55,
+    },
+    PresetSpec {
+        id: "wide_stage",
+        name: "宽声场",
+        description: "拉宽左右与前后距离，音乐与竞技听声辨位兼顾",
+        taps: 256,
+        head_scale: 1.08,
+        ild_max_db: 16.0,
+        reflection_scale: 1.35,
+        spread: 0.8,
+    },
+];
+
+fn preset_spec(id: &str) -> Option<&'static PresetSpec> {
+    BUILTIN_PRESETS.iter().find(|spec| spec.id == id)
+}
+
+/// 合成一只扬声器位置上的双耳 HRIR。
+///
+/// `azimuth_deg`：-180..180，负 = 左、正 = 右、0 = 正前。
+fn synth_pair(azimuth_deg: f64, sample_rate: f64, spec: &PresetSpec) -> HrirPair {
+    let taps = spec.taps.clamp(32, 256);
+    let sr = sample_rate.max(8_000.0);
+    let azimuth = azimuth_deg.clamp(-180.0, 180.0);
+    let lateral = (azimuth.abs() / 90.0).clamp(0.0, 1.0);
+
+    // Woodworth 球头 ITD：theta + sin(theta)，单位秒。
+    let theta = azimuth.abs().min(90.0).to_radians();
+    let itd_sec = (0.0875 * spec.head_scale / 343.0) * (theta + theta.sin());
+    let itd = itd_sec * sr;
+    let left_delay = if azimuth < 0.0 { 0.0 } else { itd };
+    let right_delay = if azimuth > 0.0 { 0.0 } else { itd };
+
+    // ILD：远耳按角度衰减；正前 / 正后保持对称。
+    let ild_db = spec.ild_max_db * lateral;
+    let far_gain = 10.0_f64.powf(-ild_db / 20.0);
+    let (left_gain, right_gain) = if azimuth < -0.5 {
+        (1.0, far_gain)
+    } else if azimuth > 0.5 {
+        (far_gain, 1.0)
+    } else {
+        (1.0, 1.0)
+    };
+
+    let mut left = vec![0.0; taps];
+    let mut right = vec![0.0; taps];
+
+    // 直达声 + 一点点头部共振（第二 tap 的弱分量）。
+    add_delayed(&mut left, left_delay, left_gain);
+    add_delayed(&mut right, right_delay, right_gain);
+    add_delayed(&mut left, left_delay + 1.0, 0.18 * left_gain);
+    add_delayed(&mut right, right_delay + 1.0, 0.18 * right_gain);
+
+    // 远耳头影低通：角度越大越暗。
+    if lateral > 0.05 {
+        let cutoff = (7_500.0 - 4_800.0 * lateral).max(2_200.0);
+        let alpha = 1.0 - (-2.0 * std::f64::consts::PI * cutoff / sr).exp();
+        if azimuth < -0.5 {
+            one_pole_lowpass(&mut right, alpha);
+        } else if azimuth > 0.5 {
+            one_pole_lowpass(&mut left, alpha);
+        }
+    }
+
+    // 早期反射：只取 1.5 / 2.8 / 4.2ms，保证 256 taps 内收得下。
+    // 幅度、左右微差与 preset 的 spread 相关；不追求真实房间，只给双耳
+    // 一个稳定的「外部化」线索。
+    let reflections = [(1.5_f64, -0.34_f64), (2.8, 0.22), (4.2, -0.14)];
+    for (idx, (ms, base_gain)) in reflections.iter().enumerate() {
+        let distance = ms * 0.001 * sr;
+        let gain = base_gain * spec.reflection_scale;
+        let swing = spec.spread * if idx % 2 == 0 { 1.0 } else { -1.0 };
+        let gl = if azimuth < -0.5 { 1.0 } else { 0.72 + 0.12 * swing };
+        let gr = if azimuth > 0.5 { 1.0 } else { 0.72 - 0.12 * swing };
+        add_delayed(&mut left, left_delay + distance, gain * gl);
+        add_delayed(&mut right, right_delay + distance * 0.985, gain * gr);
+    }
+
+    let mut pair = HrirPair::new(left, right);
+    pair.normalize_pair();
+    pair
+}
+
+fn add_delayed(coeffs: &mut [f64], delay: f64, amplitude: f64) {
+    if coeffs.is_empty() || !delay.is_finite() || !amplitude.is_finite() {
+        return;
+    }
+    let clamped = delay.max(0.0);
+    let base = clamped.floor() as usize;
+    let frac = clamped - base as f64;
+    if base < coeffs.len() {
+        coeffs[base] += amplitude * (1.0 - frac);
+    }
+    if base + 1 < coeffs.len() {
+        coeffs[base + 1] += amplitude * frac;
+    }
+}
+
+fn one_pole_lowpass(coeffs: &mut [f64], alpha: f64) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    let mut y = 0.0;
+    for v in coeffs.iter_mut() {
+        y += alpha * (*v - y);
+        *v = y;
+    }
+}
+
+// ── 外部 HRIR 读入 ──────────────────────────────────────────────────
+
+/// 读取一个 HRIR WAV，返回 **8 个扬声器位置** 的双耳脉冲响应。
+///
+/// 通道映射：
+///   · 1ch   —— 同一脉冲给左右耳（单声道回退）；
+///   · 2ch   —— ch0 = 左耳、ch1 = 右耳，8 个位置共用；
+///   · ≥14ch —— 每 2 个通道一对，依次给 FL/FR/FC/LFE/SL/SR/BL，BR 复用 BL。
+///   · 3–13ch——按 2ch 处理（取前两通道）。
+pub fn load_hrir_pairs(path: &Path, sample_rate: f64) -> Result<Vec<HrirPair>, String> {
+    let audio = wav::read(path)?;
+    let frames = audio.frames();
+    if frames == 0 {
+        return Err(format!("HRIR 文件为空：{}", path.display()));
+    }
+    let channels = audio.channels.max(1) as usize;
+    let target_rate = sample_rate.max(8_000.0) as u32;
+    let source_rate = audio.sample_rate.max(1);
+
+    let channel = |ch: usize| -> Vec<f64> {
+        let mut out = Vec::with_capacity(frames);
+        for frame in 0..frames {
+            out.push(audio.samples[frame * channels + ch.min(channels - 1)]);
+        }
+        resample_linear(&out, source_rate, target_rate)
+    };
+
+    let pairs: Vec<HrirPair> = if channels == 1 {
+        let mono = channel(0);
+        vec![HrirPair::new(mono.clone(), mono); 8]
+    } else if channels < 14 {
+        let left = channel(0);
+        let right = channel(1);
+        vec![HrirPair::new(left, right); 8]
+    } else {
+        (0..8)
+            .map(|speaker| {
+                let pair_index = speaker.min(6);
+                HrirPair::new(channel(pair_index * 2), channel(pair_index * 2 + 1))
+            })
+            .collect()
+    };
+
+    // 外部 HRIR 可能很长；为了实时安全截到 1024 taps，并在归一化前检查。
+    let pairs = pairs
+        .into_iter()
+        .map(|mut pair| {
+            pair.left.truncate(1024);
+            pair.right.truncate(1024);
+            let left_len = pair.left.len().max(1);
+            let right_len = pair.right.len().max(1);
+            pair.left.resize(left_len, 0.0);
+            pair.right.resize(right_len, 0.0);
+            pair.normalize_pair();
+            pair
+        })
+        .collect();
+    Ok(pairs)
+}
+
+fn resample_linear(input: &[f64], from: u32, to: u32) -> Vec<f64> {
+    if input.is_empty() || from == 0 {
+        return Vec::new();
+    }
+    if from == to {
+        return input.to_vec();
+    }
+    let ratio = to as f64 / from as f64;
+    let out_len = ((input.len() as f64) * ratio).round().max(1.0) as usize;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let src = i as f64 / ratio;
+        let base = src.floor() as usize;
+        let frac = src - base as f64;
+        let a = input.get(base).copied().unwrap_or(0.0);
+        let b = input.get(base + 1).copied().unwrap_or(a);
+        out.push(a + (b - a) * frac);
+    }
+    out
+}
+
+// ── 虚拟器 ───────────────────────────────────────────────────────────
+
+const SPEAKER_AZIMUTHS: [f64; 8] = [-30.0, 30.0, 0.0, 0.0, -110.0, 110.0, -150.0, 150.0];
+const HRIR_MASTER_GAIN: f64 = 0.5;
+
+/// 双耳虚拟器：把 2ch / 8ch 输入渲成 2ch 双耳输出。
+#[derive(Debug, Clone)]
+pub struct SpatialVirtualizer {
+    config: SpatialConfig,
+    sample_rate: f64,
+    speakers: Vec<BinauralSpeaker>,
+}
+
+impl SpatialVirtualizer {
+    /// 内置预设元数据（面板下拉框直接用）。
+    pub fn builtin_presets() -> Vec<HrirPresetInfo> {
+        BUILTIN_PRESETS
+            .iter()
+            .map(|spec| HrirPresetInfo {
+                id: spec.id.to_string(),
+                name: spec.name.to_string(),
+                builtin: true,
+                taps: spec.taps,
+                description: spec.description.to_string(),
+                path: None,
+            })
+            .collect()
+    }
+
+    /// 是否有这个内置预设。
+    pub fn has_builtin(id: &str) -> bool {
+        preset_spec(id).is_some()
+    }
+
+    pub fn new(config: &SpatialConfig, sample_rate: f64) -> Result<Self, String> {
+        if !sample_rate.is_finite() || sample_rate < 8_000.0 {
+            return Err(format!("不支持的采样率：{sample_rate}"));
+        }
+        let mut normalized = config.clone();
+        normalized.wet_dry = normalized.wet_dry.clamp(0.0, 1.0);
+        let pairs = Self::load_pairs(&normalized, sample_rate)?;
+        if pairs.len() < 8 {
+            return Err("HRIR 预设必须覆盖 8 个虚拟扬声器位置".to_string());
+        }
+        let speakers = pairs.into_iter().take(8).map(BinauralSpeaker::new).collect();
+        Ok(Self {
+            config: normalized,
+            sample_rate,
+            speakers,
+        })
+    }
+
+    fn load_pairs(config: &SpatialConfig, sample_rate: f64) -> Result<Vec<HrirPair>, String> {
+        let external = config
+            .hrir_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if let Some(path) = external {
+            let file = Path::new(path);
+            if !file.is_file() {
+                return Err(format!("HRIR 文件不存在：{path}"));
+            }
+            return load_hrir_pairs(file, sample_rate);
+        }
+        let id = if config.preset_id.trim().is_empty() {
+            "studio_near"
+        } else {
+            config.preset_id.trim()
+        };
+        let spec = preset_spec(id).or_else(|| preset_spec("studio_near")).unwrap();
+        Ok(SPEAKER_AZIMUTHS
+            .iter()
+            .map(|az| synth_pair(*az, sample_rate, spec))
+            .collect())
+    }
+
+    pub fn config(&self) -> &SpatialConfig {
+        &self.config
+    }
+
+    pub fn sample_rate(&self) -> f64 {
+        self.sample_rate
+    }
+
+    pub fn set_config(&mut self, config: &SpatialConfig) -> Result<(), String> {
+        let rebuilt = Self::new(config, self.sample_rate)?;
+        *self = rebuilt;
+        Ok(())
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.config.enabled = enabled;
+    }
+
+    pub fn set_wet_dry(&mut self, wet_dry: f64) {
+        self.config.wet_dry = wet_dry.clamp(0.0, 1.0);
+    }
+
+    /// 清空所有卷积历史（换设备 / seek 后调用）。
+    pub fn reset(&mut self) {
+        for speaker in &mut self.speakers {
+            speaker.left.reset();
+            speaker.right.reset();
+        }
+    }
+
+    /// 立体声虚拟多扬声器矩阵：FL / FR / SL / SR 四路，再双耳卷积。
+    pub fn process_stereo(&mut self, l: f64, r: f64) -> (f64, f64) {
+        if !self.config.enabled || self.config.wet_dry <= 0.0 {
+            return (l, r);
+        }
+        let side_gain = 0.35;
+        let feeds = [l, r, 0.0, 0.0, l * side_gain, r * side_gain, 0.0, 0.0];
+        let (wet_l, wet_r) = self.render(&feeds);
+        let mix = self.config.wet_dry;
+        (
+            l + (wet_l - l) * mix,
+            r + (wet_r - r) * mix,
+        )
+    }
+
+    /// 原生 7.1：`ch8 = [FL, FR, FC, LFE, SL, SR, BL, BR]`。
+    ///
+    /// 左/右、前/后按方位角映射到对应 HRIR；LFE 走 0° 但会被严重衰减，
+    /// 不会把低频能量堆到正前方。
+    pub fn process_71(&mut self, ch8: &[f64; 8]) -> (f64, f64) {
+        let dry = downmix_71(ch8);
+        if !self.config.enabled || self.config.wet_dry <= 0.0 {
+            return dry;
+        }
+        let mut feeds = *ch8;
+        feeds[3] *= 0.35; // LFE 不参与方位感，只保留一点体感
+        let (wet_l, wet_r) = self.render(&feeds);
+        let mix = self.config.wet_dry;
+        (
+            dry.0 + (wet_l - dry.0) * mix,
+            dry.1 + (wet_r - dry.1) * mix,
+        )
+    }
+
+    #[inline]
+    fn render(&mut self, feeds: &[f64; 8]) -> (f64, f64) {
+        let mut left = 0.0;
+        let mut right = 0.0;
+        for (index, speaker) in self.speakers.iter_mut().enumerate() {
+            let (l, r) = speaker.process(feeds[index]);
+            left += l;
+            right += r;
+        }
+        (left * HRIR_MASTER_GAIN, right * HRIR_MASTER_GAIN)
+    }
+}
+
+/// 7.1 的标准 2ch 干声下混（未开启空间音效时使用）。
+pub fn downmix_71(ch8: &[f64; 8]) -> (f64, f64) {
+    let [fl, fr, fc, lfe, sl, sr, bl, br] = *ch8;
+    let center = fc * 0.707;
+    let low = lfe * 0.35;
+    let left = fl + center + sl * 0.5 + bl * 0.5 + low;
+    let right = fr + center + sr * 0.5 + br * 0.5 + low;
+    (left * 0.5, right * 0.5)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wav::{Audio, SampleFormat};
+
+    fn config(preset: &str) -> SpatialConfig {
+        SpatialConfig {
+            enabled: true,
+            mode: SpatialMode::StereoVirtual,
+            preset_id: preset.to_string(),
+            hrir_path: None,
+            wet_dry: 1.0,
+        }
+    }
+
+    #[test]
+    fn stereo_virtualizer_is_finite_for_all_builtin_presets() {
+        for preset in ["studio_near", "cinema_71", "wide_stage"] {
+            let mut virtualizer =
+                SpatialVirtualizer::new(&config(preset), 48_000.0).expect("预设应能构造");
+            let mut phase = 0.0_f64;
+            for _ in 0..4_800 {
+                phase += 2.0 * std::f64::consts::PI * 440.0 / 48_000.0;
+                let (l, r) = virtualizer.process_stereo(phase.sin() * 0.5, phase.cos() * 0.5);
+                assert!(l.is_finite() && r.is_finite(), "preset {preset} 出现非有限值");
+                assert!(l.abs() < 4.0 && r.abs() < 4.0, "preset {preset} 输出失控");
+            }
+        }
+    }
+
+    #[test]
+    fn wet_zero_is_exact_dry_passthrough() {
+        let mut cfg = config("cinema_71");
+        cfg.wet_dry = 0.0;
+        let mut virtualizer = SpatialVirtualizer::new(&cfg, 48_000.0).unwrap();
+        for i in 0..100 {
+            let l = (i as f64 * 0.013).sin() * 0.4;
+            let r = (i as f64 * 0.019).cos() * 0.3;
+            let (out_l, out_r) = virtualizer.process_stereo(l, r);
+            assert_eq!(out_l, l);
+            assert_eq!(out_r, r);
+        }
+    }
+
+    #[test]
+    fn seven_one_left_is_localized_to_the_left_ear() {
+        let mut virtualizer =
+            SpatialVirtualizer::new(&config("cinema_71"), 48_000.0).unwrap();
+        let mut left = vec![0.0; 512];
+        let mut right = vec![0.0; 512];
+        for i in 0..512 {
+            let mut input = [0.0; 8];
+            if i == 0 {
+                input[0] = 1.0; // FL
+            }
+            let (l, r) = virtualizer.process_71(&input);
+            left[i] = l;
+            right[i] = r;
+        }
+        let energy = |values: &[f64]| values.iter().map(|v| v * v).sum::<f64>();
+        assert!(
+            energy(&left) > energy(&right) * 1.5,
+            "FL 应更偏左耳：L={} R={}",
+            energy(&left),
+            energy(&right)
+        );
+        let peak_index = |values: &[f64]| {
+            values
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+        assert!(
+            peak_index(&left) <= peak_index(&right),
+            "左耳应不晚于右耳到达（ITD 方向错误）"
+        );
+    }
+
+    #[test]
+    fn wav_hrir_loader_reads_stereo_float_and_builds() {
+        let dir = std::env::temp_dir().join(format!(
+            "lunac-spatial-hrir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pair.wav");
+        let mut samples = vec![0.0_f64; 64 * 2];
+        samples[0] = 0.8; // 左耳首个 tap
+        samples[1] = 0.0;
+        samples[2] = 0.0;
+        samples[3] = 0.6; // 右耳第二个 tap
+        let audio = Audio {
+            sample_rate: 48_000,
+            channels: 2,
+            format: SampleFormat::Float32,
+            samples,
+        };
+        wav::write(&path, &audio).unwrap();
+
+        let pairs = load_hrir_pairs(&path, 48_000.0).expect("应能读入外部 HRIR");
+        assert_eq!(pairs.len(), 8);
+        // 载入后会按峰值归一化到 0.85，所以只检查强弱关系与符号。
+        assert!(pairs[0].left[0] > 0.5);
+        assert!(pairs[0].left.iter().any(|v| v.abs() > 0.0));
+        assert!(pairs[0].right.iter().any(|v| v.abs() > 0.0));
+
+        let mut cfg = config("external");
+        cfg.hrir_path = Some(path.to_string_lossy().into_owned());
+        let mut virtualizer = SpatialVirtualizer::new(&cfg, 48_000.0).unwrap();
+        let (l, r) = virtualizer.process_stereo(0.5, -0.5);
+        assert!(l.is_finite() && r.is_finite());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_preset_falls_back_to_studio_near() {
+        let mut cfg = config("does-not-exist");
+        cfg.wet_dry = 1.0;
+        let virtualizer = SpatialVirtualizer::new(&cfg, 48_000.0).unwrap();
+        assert_eq!(virtualizer.speakers.len(), 8);
+    }
+}

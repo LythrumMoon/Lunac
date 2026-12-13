@@ -226,7 +226,11 @@ impl Convolver {
                 self.out[j] = self.xr[j] + t;
             }
             for j in 0..self.tail.len() {
-                self.tail[j] = self.xr[self.block + j];
+                // IR 的尾巴同样会衰减进 subnormal 区间；卷积内环是 FFT 后的
+                // 逐点乘加，一旦踩上 subnormal 就整块变慢（见 `biquad::DENORMAL_FLOOR`
+                // 的注释）。这里同样归零，阈值取 1e-30（≈ −600 dB）。
+                let value = self.xr[self.block + j];
+                self.tail[j] = if value.abs() < 1e-30 { 0.0 } else { value };
             }
             self.in_len = 0;
             // 「攒 L 个 ↔ 吐 L 个」严丝合缝：算新块时上一队的 L 个正好吐完（`out_pos == block`），

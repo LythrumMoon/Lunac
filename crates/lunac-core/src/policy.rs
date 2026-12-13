@@ -306,7 +306,16 @@ pub fn note_sandbox_kill() {
 }
 
 /// 当前策略探针快照。
+///
+/// `allow/ask/deny/sandbox` 四桶 = 本进程原子计数 **并上** 主机审计账本
+/// （`<root>/logs/plugins/ai/security-audit.jsonl`），所以子 agent 的裁决也进探针；
+/// 合并口径见 [`merge_metrics`]。p99 与 kill 计数只有本进程有，账本不参与。
 pub fn metrics() -> PolicyMetrics {
+    metrics_with_ledger(audit_rollup(&crate::host_root()))
+}
+
+/// [`metrics`] 的显式账本版本（单测喂固定值，不依赖环境变量）。
+pub fn metrics_with_ledger(ledger: AuditRollup) -> PolicyMetrics {
     let mut samples = EVAL_SAMPLES
         .lock()
         .map(|samples| samples.clone())
@@ -317,14 +326,90 @@ pub fn metrics() -> PolicyMetrics {
     } else {
         samples[(samples.len() * 99 / 100).min(samples.len() - 1)]
     };
-    PolicyMetrics {
-        allow_count: ALLOW_COUNT.load(Ordering::Relaxed),
-        deny_count: DENY_COUNT.load(Ordering::Relaxed),
-        ask_count: ASK_COUNT.load(Ordering::Relaxed),
-        sandbox_count: SANDBOX_COUNT.load(Ordering::Relaxed),
-        sandbox_kill_count: SANDBOX_KILL_COUNT.load(Ordering::Relaxed),
-        policy_eval_p99_us: p99,
+    merge_metrics(
+        PolicyMetrics {
+            allow_count: ALLOW_COUNT.load(Ordering::Relaxed),
+            deny_count: DENY_COUNT.load(Ordering::Relaxed),
+            ask_count: ASK_COUNT.load(Ordering::Relaxed),
+            sandbox_count: SANDBOX_COUNT.load(Ordering::Relaxed),
+            sandbox_kill_count: SANDBOX_KILL_COUNT.load(Ordering::Relaxed),
+            policy_eval_p99_us: p99,
+        },
+        ledger,
+    )
+}
+
+/// 从 `<root>/logs/plugins/ai/security-audit.jsonl` 汇总的判罚计数。
+///
+/// 为什么 metrics 要读它：本进程的原子计数只统计自己评估过的请求，而真正做工具调用的
+/// 是 **子进程 core-agent**（它把裁决写进同一个审计账本）。只看原子计数 ⇒
+/// `/api/core/policy/metrics` 对「子 agent 到底放行了什么」是瞎的。
+///
+/// 坏行（半行 / 手工改坏）跳过、文件不存在回 `Default`：探针不该因为账本脏了就 500。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AuditRollup {
+    pub allow_count: u64,
+    pub ask_count: u64,
+    pub deny_count: u64,
+    pub sandbox_count: u64,
+}
+
+/// [`AuditRollup`] 的纯文本半边（单测直接喂 JSONL，不碰文件系统）。
+pub fn rollup_audit_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> AuditRollup {
+    let mut out = AuditRollup::default();
+    for line in lines {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let verdict = value
+            .get("decision")
+            .and_then(|d| d.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match verdict.as_str() {
+            "allow" => out.allow_count += 1,
+            "ask" => out.ask_count += 1,
+            "deny" => out.deny_count += 1,
+            "sandbox" => out.sandbox_count += 1,
+            // 认不出的判罚（新版本写的、别的插件写的）不计入任何桶，也不报错。
+            _ => {}
+        }
     }
+    out
+}
+
+/// 审计账本路径：`<root>/logs/plugins/ai/security-audit.jsonl`（R2 单一真相源）。
+pub fn audit_log_path(root: &Path) -> PathBuf {
+    crate::paths::plugin_logs_dir(root, "ai").join("security-audit.jsonl")
+}
+
+/// 读主机的审计账本并汇总（文件不存在 / 读不了 ⇒ 全 0）。
+pub fn audit_rollup(root: &Path) -> AuditRollup {
+    let path = audit_log_path(root);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => rollup_audit_lines(text.lines()),
+        Err(_) => AuditRollup::default(),
+    }
+}
+
+/// 把两份来源合成一份：本进程原子计数（实时、无 IO）与落盘账本（含子 agent）。
+///
+/// 合并口径按桶取 `max` 而不是相加：daemon 的 `POST /api/core/policy/eval`
+/// 既走 [`evaluate_and_audit`]（原子计数 +1）又写一行审计，相加会把同一批
+/// 裁决算两遍。取 max 保证「账本里的 N 条至少算 N 次」，且子进程写进去的
+/// 裁决一定能进探针。代价是「进程重启后原子计数归零、账本保留」时以账本为准
+/// —— 那正是我们想要的方向（账本是 append-only 的持久真相）。
+fn merge_metrics(mut live: PolicyMetrics, ledger: AuditRollup) -> PolicyMetrics {
+    live.allow_count = live.allow_count.max(ledger.allow_count);
+    live.ask_count = live.ask_count.max(ledger.ask_count);
+    live.deny_count = live.deny_count.max(ledger.deny_count);
+    live.sandbox_count = live.sandbox_count.max(ledger.sandbox_count);
+    live
 }
 
 // ── 路径规范化（含 Junction / symlink 逃逸） ──────────────────────────
@@ -1922,6 +2007,78 @@ mod tests {
         assert_eq!(escaped.decision, Decision::Ask, "{escaped:?}");
         assert_eq!(escaped.matched_rule, "file:outside-bound-workspace");
         let _ = std::fs::remove_dir_all(&elsewhere);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Dogfood-1：子 agent 写进 `security-audit.jsonl` 的裁决必须反映到
+    /// `GET /api/core/policy/metrics`（账本四个桶 + 坏行容错）。
+    #[test]
+    fn policy_metrics_roll_up_audit_lines() {
+        let rollup = rollup_audit_lines([
+            r#"{"ts":1,"session_id":"s1","tool":"write","target_canonical":"a","matched_rule":"file:inside-workspace","decision":"allow","sandbox_job_id":"","exit_code":null}"#,
+            r#"{"ts":2,"session_id":"s1","tool":"cmd","target_canonical":"b","matched_rule":"cmd:ask","decision":"ask","sandbox_job_id":"","exit_code":null}"#,
+            r#"{"ts":3,"session_id":"s1","tool":"cmd","target_canonical":"c","matched_rule":"cmd:deny","decision":"deny","sandbox_job_id":"","exit_code":null}"#,
+            r#"{"ts":4,"session_id":"s1","tool":"cmd","target_canonical":"d","matched_rule":"cmd:sandbox","decision":"sandbox","sandbox_job_id":"job-1","exit_code":0}"#,
+            // 坏行 / 空行 / 认不出的判罚都不该让探针炸掉或计错桶。
+            "",
+            "{ this is not json",
+            r#"{"decision":"maybe"}"#,
+            r#"{"tool":"no-decision"}"#,
+        ]);
+        assert_eq!(
+            rollup,
+            AuditRollup {
+                allow_count: 1,
+                ask_count: 1,
+                deny_count: 1,
+                sandbox_count: 1,
+            }
+        );
+
+        // 合并进探针：账本的桶必须在（哪怕本进程一个请求都没评估过，比如刚重启）。
+        let merged = merge_metrics(PolicyMetrics::default(), rollup);
+        assert_eq!(merged.allow_count, 1);
+        assert_eq!(merged.ask_count, 1);
+        assert_eq!(merged.deny_count, 1);
+        assert_eq!(merged.sandbox_count, 1);
+
+        // 取 max 而不是相加：同一批裁决「计数 +1 且写了账本」只该算一次。
+        let live = PolicyMetrics {
+            allow_count: 5,
+            ask_count: 0,
+            deny_count: 2,
+            sandbox_count: 7,
+            sandbox_kill_count: 3,
+            policy_eval_p99_us: 42,
+        };
+        let merged = merge_metrics(live.clone(), rollup);
+        assert_eq!(merged.allow_count, 5);
+        assert_eq!(merged.ask_count, 1);
+        assert_eq!(merged.deny_count, 2);
+        assert_eq!(merged.sandbox_count, 7);
+        assert_eq!(merged.sandbox_kill_count, 3, "kill 计数只有本进程有");
+        assert_eq!(merged.policy_eval_p99_us, 42);
+    }
+
+    /// 真实文件路径：账本写在 `<root>/logs/plugins/ai/security-audit.jsonl`。
+    #[test]
+    fn audit_rollup_reads_plugin_audit_file() {
+        let root = temp_root("audit-rollup");
+        let workspace = temp_workspace(&root);
+        assert_eq!(audit_rollup(&root), AuditRollup::default(), "没有账本 ⇒ 全 0");
+
+        let requested = PolicyRequest {
+            session_id: "sess-rollup".to_string(),
+            tool: "write".to_string(),
+            target: workspace.join("x.txt").to_string_lossy().to_string(),
+        };
+        let _ = evaluate_and_audit(&root, &workspace, &requested);
+        let _ = evaluate_and_audit(&root, &workspace, &requested);
+
+        let lines = std::fs::read_to_string(audit_log_path(&root)).expect("审计账本应已写入");
+        let expected = rollup_audit_lines(lines.lines());
+        assert!(expected.allow_count + expected.ask_count + expected.deny_count > 0);
+        assert_eq!(audit_rollup(&root), expected, "文件汇总与纯函数口径必须一致");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -25,4 +25,21 @@ pub mod eapo;
 pub mod fft;
 pub mod gen;
 pub mod measure;
+pub mod spatial;
+pub mod voice_dsp;
 pub mod wav;
+
+// ── 重导出：面板 / 宿主只需要 `tuning_engine::` 这一层 ────────────────
+//
+// 耳机频响那条通路（`measure` 的后半块）本来只是 S1 面板用的，模块路径写成
+// `tuning_engine::measure::parse_headphone_fr_txt` 会让调用方被迫知道它落在哪个
+// 模块里。类型与函数各重导出一次，模块本身仍然是 `pub`（老路径不失效）。
+pub use measure::{
+    compute_predicted_curve, interpolate_fr_db, parse_headphone_fr_txt, PostDspProbe,
+    PredictedCurvePoint, ProbeSnapshot,
+};
+
+/// 链的运行期类型与电平快照 —— 实时通路（S1/S2）的入口都在这里。
+pub use chain::{Chain, ChainRuntime, MeterSnapshot, Smoother};
+/// 链配置（JSON 形态 + 逐条校验）。
+pub use config::ChainConfig;

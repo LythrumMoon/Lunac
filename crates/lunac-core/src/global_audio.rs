@@ -1,0 +1,2208 @@
+//! 全局 / 内部音频总开关（Global / Internal audio routing）。
+//!
+//! **它解决什么**：`tuning` 那条链只挂在「本机播放器」的样本流上；用户看视频 / 打游戏
+//! 时声音不经过宿主，调音不生效。这里把 VB-Cable 虚拟声卡接进来，做一条**系统级回环**：
+//!
+//! ```text
+//!  系统 / 浏览器 / 游戏 -> CABLE Input(播放) -> [VB-Cable] -> CABLE Output(录音)
+//!      -> 本模块采集 -> tuning_engine::ChainRuntime -> 物理输出设备
+//! ```
+//!
+//! 两条纪律：
+//!   ① **绝不写回 CABLE Input**：输出设备列表里直接排掉所有 VB-Audio 播放端点，
+//!      否则 CABLE Input -> CABLE Output -> CABLE Input 会立刻啸叫；
+//!   ② **可停**：桥是独立线程 + `AtomicBool`，切回 `internal` 只置位并 join，
+//!      不会留下一条还在往声卡写的僵尸流。
+//!
+//! 设备枚举走 `rodio::cpal`（与播放同一套 WASAPI），**无设备 / CI / 无头环境一律降级**
+//! 成「空列表 + 一句 error」，绝不 panic。
+//!
+//! 下载器（VB-Cable 驱动包）是流式的：32KB 一块、每块都看取消位，`.part` 落盘，
+//! 取消即删。解压复用 `plugin_market::extract_zip`（同一套越界路径防护）。
+//!
+//! **缓存优先**：驱动包与解压结果都留在 `<root>/cache/vbcable/`。重试时只要
+//! `extracted/VBCABLE_Setup_x64.exe` 还在就直接安装，其次复用体积 / 魔数都合格的
+//! `VBCABLE_Driver_Pack45.zip` 直接解压，只有两者都没有才重新下载。
+//!
+//! **UAC 提权**：`VBCABLE_Setup_x64.exe` 自己要求管理员权限，直接 `Command::new`
+//! 会得到 `os error 740`（`ERROR_ELEVATION_REQUIRED`）。所以经 `powershell.exe`
+//! 的 `Start-Process -Verb RunAs -Wait` 启动，宿主进程带 `CREATE_NO_WINDOW`：
+//! 只弹 UAC，不闪黑框；用户拒绝授权时如实报错（而不是假装安装成功）。
+
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rodio::cpal;
+use rodio::cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use rodio::cpal::{FromSample, Sample, SizedSample};
+use serde::{Deserialize, Serialize};
+use tuning_engine::chain::ChainRuntime;
+use tuning_engine::convolution::Convolver;
+
+use crate::tuning::{self, TuningShared};
+
+/// VB-Cable 驱动包（官方固定地址，v1 同款）。
+pub const VBCABLE_URL: &str =
+    "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip";
+/// 下载后的文件名（也是进度里的 `fileName`）。
+pub const VBCABLE_ZIP: &str = "VBCABLE_Driver_Pack45.zip";
+/// 流式下载块大小（每块都检查一次取消位）。
+const DOWNLOAD_CHUNK: usize = 32 * 1024;
+/// 缓存里「有效驱动包」的最小体积（官方包约 5MB；10KB 以下必然是错误页 / 半截文件）。
+const MIN_CACHED_ZIP_BYTES: u64 = 10 * 1024;
+/// 解压上限（驱动包不到 10MB，留足余量但挡住 zip 炸弹）。
+const EXTRACT_MAX_BYTES: u64 = 256 * 1024 * 1024;
+const EXTRACT_MAX_ENTRIES: usize = 4096;
+
+const STAGE_IDLE: &str = "idle";
+const STAGE_DOWNLOADING: &str = "downloading";
+const STAGE_EXTRACTING: &str = "extracting";
+const STAGE_INSTALLING: &str = "installing";
+const STAGE_COMPLETED: &str = "completed";
+const STAGE_CANCELLED: &str = "cancelled";
+const STAGE_ERROR: &str = "error";
+
+/// 测试 / CI 用：置 1 后把所有 VB-Cable 探测结果强制为「没装」，
+/// 让「返回 409 VBCABLE_NOT_INSTALLED」这条分支可以确定性地跑到。
+const FORCE_ABSENT_ENV: &str = "LUNAC_VBCABLE_FORCE_ABSENT";
+
+// ── 缓冲 / 抖动控制 ──────────────────────────────────────────────────
+//
+// 全局回环是「采集 → DSP → 播放」两条独立时钟的流：VB-Cable 的采集时钟与物理
+// DAC 的播放时钟永远差一点点。没有抖动缓冲时，这个 ppm 级差异会周期性地把
+// 队列抽干（underrun 爆音）或撑爆（丢样本撕裂声道）。这里用三件事吸收它：
+//   ① 预缓冲（priming）：先攒够 target 再出声；
+//   ② PI 控制器微调重采样步长（±0.5%），让消费速率慢慢追上生产速率；
+//   ③ 溢出时按整帧丢弃，绝不让 L/R 错位。
+const PROFILE_STANDARD: &str = "standard";
+const PROFILE_LOW_LATENCY: &str = "low_latency";
+/// 标准档：25ms 目标填充 / 65ms 上限。
+const STANDARD_TARGET_MS: u32 = 25;
+const STANDARD_MAX_MS: u32 = 65;
+/// 低延迟档：12ms 目标填充 / 35ms 上限。
+const LOW_LATENCY_TARGET_MS: u32 = 12;
+const LOW_LATENCY_MAX_MS: u32 = 35;
+/// 欠载 / 恢复时的增益渐变长度（48kHz 下约 2.7ms）。
+const FADE_FRAMES: u32 = 128;
+const FADE_STEP: f32 = 1.0 / FADE_FRAMES as f32;
+/// 时钟漂移控制器上限：±0.5%。
+const MAX_RATE_NUDGE: f64 = 0.005;
+/// PI 控制器比例 / 积分系数（每次输出回调更新一次，值刻意很小）。
+const PI_KP: f64 = 0.02;
+const PI_KI: f64 = 0.0005;
+/// 流错误后的固定等待（期间每 50ms 看一次停止位）。
+const STREAM_RESTART_DELAY: Duration = Duration::from_millis(350);
+/// 设备暂时不可用时的退避上限。
+const STREAM_MAX_BACKOFF: Duration = Duration::from_secs(2);
+
+// ── 名称匹配（纯函数，便于单测）────────────────────────────────────
+
+/// 播放端点是否是 VB-Cable 的输入侧（系统往这里写）。
+pub fn is_vbcable_output(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.contains("cable input") || lower.contains("vb-audio")
+}
+
+/// 录音端点是否是 VB-Cable 的输出侧（本模块从这里采集）。
+pub fn is_vbcable_input(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.contains("cable output") || lower.contains("vb-audio")
+}
+
+fn force_absent() -> bool {
+    std::env::var(FORCE_ABSENT_ENV)
+        .map(|value| value.trim() == "1")
+        .unwrap_or(false)
+}
+
+// ── DTO ─────────────────────────────────────────────────────────────
+
+/// 一个可选择的物理输出设备。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioOutputDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// 面板可见的全局音频状态。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalAudioStatus {
+    /// `internal` | `global`。
+    pub mode: String,
+    pub vbcable_installed: bool,
+    pub cable_input_name: Option<String>,
+    pub cable_output_name: Option<String>,
+    pub output_devices: Vec<AudioOutputDevice>,
+    pub selected_output: Option<String>,
+    pub running: bool,
+    pub error: Option<String>,
+    /// `standard` | `low_latency`（持久化在 `config/global_audio.json`）。
+    pub buffer_profile: String,
+    /// 当前环形缓冲的毫秒数（外部按 x10 定点存储，这里转回 f32）。
+    pub latency_ms: f32,
+    pub underrun_count: u64,
+    pub input_sample_rate: u32,
+    pub output_sample_rate: u32,
+}
+
+/// `set_global_mode` 的失败原因（`code` 直接进 HTTP 响应）。
+#[derive(Debug, Clone)]
+pub struct GlobalAudioError {
+    pub code: String,
+    pub error: String,
+}
+
+impl GlobalAudioError {
+    fn new(code: &str, error: impl Into<String>) -> Self {
+        Self {
+            code: code.to_string(),
+            error: error.into(),
+        }
+    }
+}
+
+/// 下载进度的可序列化快照。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VbCableDownloadProgress {
+    pub active: bool,
+    /// `idle` | `downloading` | `extracting` | `installing` | `completed` | `cancelled` | `error`。
+    pub stage: String,
+    pub file_name: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: f32,
+    pub speed_bytes_per_sec: u64,
+    pub vbcable_installed: bool,
+    pub error: Option<String>,
+}
+
+impl Default for VbCableDownloadProgress {
+    fn default() -> Self {
+        Self {
+            active: false,
+            stage: STAGE_IDLE.to_string(),
+            file_name: VBCABLE_ZIP.to_string(),
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            percent: 0.0,
+            speed_bytes_per_sec: 0,
+            vbcable_installed: false,
+            error: None,
+        }
+    }
+}
+
+// ── 设备枚举 ─────────────────────────────────────────────────────────
+
+struct DeviceEntry {
+    device: cpal::Device,
+    id: String,
+    name: String,
+    is_default: bool,
+}
+
+struct DeviceProbe {
+    outputs: Vec<DeviceEntry>,
+    inputs: Vec<DeviceEntry>,
+    /// 枚举阶段的一句人话原因（无设备 / 驱动异常），不给界面抛栈。
+    error: Option<String>,
+}
+
+fn entry_of(device: cpal::Device, default_id: Option<&str>) -> Option<DeviceEntry> {
+    let name = device
+        .description()
+        .map(|description| description.name().to_string())
+        .unwrap_or_default();
+    let id = device
+        .id()
+        .map(|id| id.to_string())
+        .unwrap_or_else(|_| name.clone());
+    if name.trim().is_empty() && id.trim().is_empty() {
+        return None;
+    }
+    let name = if name.trim().is_empty() {
+        id.clone()
+    } else {
+        name
+    };
+    let is_default = default_id == Some(id.as_str());
+    Some(DeviceEntry {
+        device,
+        id,
+        name,
+        is_default,
+    })
+}
+
+fn default_device_id(device: Option<cpal::Device>) -> Option<String> {
+    device
+        .and_then(|device| device.id().ok())
+        .map(|id| id.to_string())
+}
+
+/// 枚举输入 / 输出设备。任何一步失败都只记一句 error，返回已经拿到的那部分。
+fn probe_devices() -> DeviceProbe {
+    let host = cpal::default_host();
+    let default_output = default_device_id(host.default_output_device());
+    let default_input = default_device_id(host.default_input_device());
+    let mut error = None;
+
+    let mut outputs = Vec::new();
+    match host.output_devices() {
+        Ok(devices) => {
+            for device in devices {
+                if let Some(entry) = entry_of(device, default_output.as_deref()) {
+                    outputs.push(entry);
+                }
+            }
+        }
+        Err(e) => error = Some(format!("枚举输出设备失败：{e}")),
+    }
+
+    let mut inputs = Vec::new();
+    match host.input_devices() {
+        Ok(devices) => {
+            for device in devices {
+                if let Some(entry) = entry_of(device, default_input.as_deref()) {
+                    inputs.push(entry);
+                }
+            }
+        }
+        Err(e) => {
+            if error.is_none() {
+                error = Some(format!("枚举输入设备失败：{e}"));
+            }
+        }
+    }
+
+    DeviceProbe {
+        outputs,
+        inputs,
+        error,
+    }
+}
+
+/// `cable input` 优先，其次任意 VB-Audio 播放端点。
+fn pick_cable_playback(outputs: &[DeviceEntry]) -> Option<&DeviceEntry> {
+    outputs
+        .iter()
+        .find(|entry| {
+            entry
+                .name
+                .to_ascii_lowercase()
+                .contains("cable input")
+        })
+        .or_else(|| outputs.iter().find(|entry| is_vbcable_output(&entry.name)))
+}
+
+/// `cable output` 优先，其次任意 VB-Audio 录音端点。
+fn pick_cable_capture(inputs: &[DeviceEntry]) -> Option<&DeviceEntry> {
+    inputs
+        .iter()
+        .find(|entry| {
+            entry
+                .name
+                .to_ascii_lowercase()
+                .contains("cable output")
+        })
+        .or_else(|| inputs.iter().find(|entry| is_vbcable_input(&entry.name)))
+}
+
+fn detect_vbcable(probe: &DeviceProbe) -> (Option<String>, Option<String>, bool) {
+    if force_absent() {
+        return (None, None, false);
+    }
+    let input = pick_cable_playback(&probe.outputs).map(|entry| entry.name.clone());
+    let output = pick_cable_capture(&probe.inputs).map(|entry| entry.name.clone());
+    let installed = input.is_some() && output.is_some();
+    (input, output, installed)
+}
+
+fn vbcable_installed() -> bool {
+    detect_vbcable(&probe_devices()).2
+}
+
+/// 选物理输出：显式请求 > 系统默认 > 第一个；**一律排掉 VB-Audio 端点**。
+fn find_output<'a>(probe: &'a DeviceProbe, wanted: Option<&str>) -> Option<&'a DeviceEntry> {
+    let candidates: Vec<&DeviceEntry> = probe
+        .outputs
+        .iter()
+        .filter(|entry| !is_vbcable_output(&entry.name))
+        .collect();
+    if let Some(wanted) = wanted.map(str::trim).filter(|value| !value.is_empty()) {
+        if let Some(found) = candidates
+            .iter()
+            .find(|entry| entry.id == wanted || entry.name == wanted)
+        {
+            return Some(found);
+        }
+    }
+    candidates
+        .iter()
+        .find(|entry| entry.is_default)
+        .copied()
+        .or_else(|| candidates.first().copied())
+}
+
+// ── 持久化（`config/global_audio.json`）──────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct GlobalAudioConfig {
+    audio_mode: String,
+    selected_output: Option<String>,
+    buffer_profile: String,
+}
+
+impl Default for GlobalAudioConfig {
+    fn default() -> Self {
+        Self {
+            audio_mode: "internal".to_string(),
+            selected_output: None,
+            buffer_profile: PROFILE_STANDARD.to_string(),
+        }
+    }
+}
+
+fn config_path(root: &Path) -> PathBuf {
+    crate::paths::config_write_path(root, "tuning", "global_audio.json")
+}
+
+fn load_config(root: &Path) -> GlobalAudioConfig {
+    let Ok(text) = std::fs::read_to_string(config_path(root)) else {
+        return GlobalAudioConfig::default();
+    };
+    let mut cfg: GlobalAudioConfig =
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
+    cfg.audio_mode = normalize_mode(&cfg.audio_mode);
+    cfg.buffer_profile = normalize_buffer_profile(&cfg.buffer_profile);
+    cfg
+}
+
+fn save_config(root: &Path, cfg: &GlobalAudioConfig) -> Result<(), String> {
+    let path = config_path(root);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("建 config 目录失败：{e}"))?;
+    }
+    let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    std::fs::write(&path, text).map_err(|e| format!("写 {} 失败：{e}", path.display()))
+}
+
+fn normalize_mode(raw: &str) -> String {
+    if raw.trim().eq_ignore_ascii_case("global") {
+        "global".to_string()
+    } else {
+        "internal".to_string()
+    }
+}
+
+fn normalize_buffer_profile(raw: &str) -> String {
+    let value = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match value.as_str() {
+        "low_latency" | "lowlatency" => PROFILE_LOW_LATENCY.to_string(),
+        _ => PROFILE_STANDARD.to_string(),
+    }
+}
+
+/// 某个档位在给定采样率下的目标填充帧数（环形缓冲里存的是采集侧帧）。
+fn target_frames_for(profile: &str, rate: u32) -> usize {
+    let ms = if normalize_buffer_profile(profile) == PROFILE_LOW_LATENCY {
+        LOW_LATENCY_TARGET_MS
+    } else {
+        STANDARD_TARGET_MS
+    };
+    frames_for_ms(rate, ms)
+}
+
+/// 某个档位允许的最大填充帧数，超过就整帧丢弃。
+fn max_frames_for(profile: &str, rate: u32) -> usize {
+    let ms = if normalize_buffer_profile(profile) == PROFILE_LOW_LATENCY {
+        LOW_LATENCY_MAX_MS
+    } else {
+        STANDARD_MAX_MS
+    };
+    frames_for_ms(rate, ms)
+}
+
+fn frames_for_ms(rate: u32, ms: u32) -> usize {
+    ((rate.max(1) as u64 * ms as u64) / 1_000).max(1) as usize
+}
+
+// ── 桥线程 ───────────────────────────────────────────────────────────
+
+/// 实时遥测：音频回调只写原子量，状态接口只读快照，彼此不阻塞。
+#[derive(Default)]
+struct Telemetry {
+    underrun_count: AtomicU64,
+    /// 毫秒 × 10（定点，避免 f32 原子不存在）。
+    latency_ms_x10: AtomicU64,
+    input_sample_rate: AtomicU32,
+    output_sample_rate: AtomicU32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct TelemetrySnapshot {
+    underrun_count: u64,
+    latency_ms_x10: u64,
+    input_sample_rate: u32,
+    output_sample_rate: u32,
+}
+
+impl Telemetry {
+    fn snapshot(&self) -> TelemetrySnapshot {
+        TelemetrySnapshot {
+            underrun_count: self.underrun_count.load(Ordering::Relaxed),
+            latency_ms_x10: self.latency_ms_x10.load(Ordering::Relaxed),
+            input_sample_rate: self.input_sample_rate.load(Ordering::Relaxed),
+            output_sample_rate: self.output_sample_rate.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct Bridge {
+    stop: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<String>>>,
+    selected_output: Option<String>,
+    telemetry: Arc<Telemetry>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+static BRIDGE: Mutex<Option<Bridge>> = Mutex::new(None);
+
+struct BridgeSnapshot {
+    running: bool,
+    error: Option<String>,
+    selected_output: Option<String>,
+    telemetry: TelemetrySnapshot,
+}
+
+fn bridge_snapshot() -> BridgeSnapshot {
+    let Ok(guard) = BRIDGE.lock() else {
+        return BridgeSnapshot {
+            running: false,
+            error: None,
+            selected_output: None,
+            telemetry: TelemetrySnapshot::default(),
+        };
+    };
+    match guard.as_ref() {
+        Some(bridge) => BridgeSnapshot {
+            running: bridge.running.load(Ordering::SeqCst),
+            error: bridge
+                .error
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone()),
+            selected_output: bridge.selected_output.clone(),
+            telemetry: bridge.telemetry.snapshot(),
+        },
+        None => BridgeSnapshot {
+            running: false,
+            error: None,
+            selected_output: None,
+            telemetry: TelemetrySnapshot::default(),
+        },
+    }
+}
+
+/// 停桥：置位 -> join。幂等；没起过也算成功。
+fn stop_bridge() {
+    let bridge = match BRIDGE.lock() {
+        Ok(mut guard) => guard.take(),
+        Err(_) => None,
+    };
+    if let Some(mut bridge) = bridge {
+        bridge.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = bridge.handle.take() {
+            let _ = handle.join();
+        }
+        bridge.running.store(false, Ordering::SeqCst);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DeviceSelector {
+    id: String,
+    name: String,
+}
+
+struct BridgeSpec {
+    root: PathBuf,
+    cable_output: DeviceSelector,
+    output: DeviceSelector,
+    buffer_profile: String,
+}
+
+/// 采集回调的 DSP 状态（版本号热换链，与播放源同一套纪律）。
+struct DspState {
+    root: PathBuf,
+    shared: Arc<TuningShared>,
+    seen: u64,
+    rt: Option<ChainRuntime>,
+    conv: Option<Vec<Convolver>>,
+    channels: usize,
+    in_rate: u32,
+    out_channels: usize,
+    frame: Vec<f64>,
+    mapped: Vec<f32>,
+    /// 每个采集回调复用同一块批次缓冲。
+    ///
+    /// 原来每次 `on_data` 都 `Vec::with_capacity(data.len())` —— 48kHz / 256 帧下
+    /// 每秒约 190 次堆分配，且发生在实时采集线程上（一次 malloc 撞上全局锁就是
+    /// 一次 xrun）。复用之后热路径零分配。
+    batch: Vec<f32>,
+    meter_frames: u32,
+    fifo: Fifo,
+    /// 环形缓冲允许的最大样本数（= max_frames × out_channels，整帧对齐）。
+    max_samples: usize,
+}
+
+impl DspState {
+    fn new(
+        root: PathBuf,
+        shared: Arc<TuningShared>,
+        channels: usize,
+        in_rate: u32,
+        out_channels: usize,
+        fifo: Fifo,
+        max_frames: usize,
+    ) -> Self {
+        let out_channels = out_channels.max(1);
+        let max_samples = max_frames.max(1) * out_channels;
+        Self {
+            root,
+            shared,
+            seen: 0,
+            rt: None,
+            conv: None,
+            channels,
+            in_rate,
+            out_channels,
+            frame: Vec::with_capacity(channels),
+            mapped: vec![0.0; out_channels],
+            batch: Vec::new(),
+            meter_frames: 0,
+            fifo,
+            max_samples,
+        }
+    }
+
+    /// 版本号没变就是一次宽松原子读；变了才拿锁、读盘、重建链。
+    fn retune(&mut self) {
+        let version = self.shared.version.load(Ordering::Relaxed);
+        if version == self.seen {
+            return;
+        }
+        self.seen = version;
+        self.rt = None;
+        self.conv = None;
+        let cfg = self.shared.snapshot();
+        self.shared
+            .note_stream(self.in_rate, self.channels as u32);
+        if !cfg.enabled {
+            return;
+        }
+        let cfg = tuning::for_channels(&cfg, self.channels);
+        let chain = match tuning::build_chain(&self.root, &cfg, self.in_rate as f64) {
+            Ok(chain) => chain,
+            Err(e) => {
+                eprintln!("[lunac-global] 调音链没建起来，全局回环按直通跑（{e}）");
+                return;
+            }
+        };
+        match ChainRuntime::new(&chain, self.channels) {
+            Ok(runtime) => self.rt = Some(runtime),
+            Err(e) => {
+                eprintln!("[lunac-global] 调音链运行期建不起来，全局回环按直通跑（{e}）");
+                return;
+            }
+        }
+        if let Some(ir) = chain.ir() {
+            match Convolver::new(ir) {
+                Ok(convolver) => {
+                    self.conv = Some((0..self.channels).map(|_| convolver.clone()).collect())
+                }
+                Err(e) => eprintln!("[lunac-global] 卷积内核没建起来，这一段按不卷积跑（{e}）"),
+            }
+        }
+    }
+
+    /// 把当前积累的一帧做完 DSP 并追加到 `batch`。
+    ///
+    /// **不拿锁**：调用方（`InputHandler::on_data`）会把整个回调的帧都攒进同一个
+    /// batch，最后只锁一次环形缓冲。`retune()` 也由调用方在每个回调开头做一次。
+    fn flush_frame_into(&mut self, batch: &mut Vec<f32>) {
+        if self.frame.len() != self.channels {
+            self.frame.clear();
+            return;
+        }
+        if let Some(runtime) = self.rt.as_mut() {
+            let _ = runtime.process_frame(&mut self.frame);
+            // 与播放源同一份共享快照：面板的实时电平表在全局模式下同样有数。
+            self.meter_frames += 1;
+            if self.meter_frames >= tuning::METER_FRAME_INTERVAL {
+                self.meter_frames = 0;
+                tuning::publish_meter(&self.root, runtime.meter_snapshot());
+            }
+        }
+        if let Some(convolvers) = self.conv.as_mut() {
+            for (channel, value) in self.frame.iter_mut().enumerate() {
+                if let Some(convolver) = convolvers.get_mut(channel) {
+                    *value = convolver.process_sample(*value);
+                }
+            }
+        }
+        let in_channels = self.channels.max(1);
+        self.mapped.clear();
+        for channel in 0..self.out_channels {
+            let value = if self.out_channels == 1 {
+                self.frame.iter().sum::<f64>() / in_channels as f64
+            } else {
+                self.frame[channel % in_channels]
+            };
+            self.mapped.push(value as f32);
+        }
+        batch.extend_from_slice(&self.mapped);
+        self.frame.clear();
+    }
+}
+
+/// 向环形缓冲推入一批**完整帧**；溢出时按整帧丢弃最旧的数据。
+///
+/// 关键纪律：丢弃单位永远是 `channels` 个样本（一帧），绝不单个弹出。单个弹出会让
+/// 后续所有样本的左右声道整体错位 —— 听起来像左右互换 + 持续撕裂。
+fn push_frames_frame_aligned(
+    fifo: &mut VecDeque<f32>,
+    batch: &[f32],
+    max_samples: usize,
+    channels: usize,
+) {
+    if channels == 0 || batch.is_empty() {
+        return;
+    }
+    let max_samples = (max_samples / channels).max(1) * channels;
+    let complete = batch.len() / channels * channels;
+    let batch = &batch[..complete];
+    if batch.is_empty() {
+        return;
+    }
+    let overflow = (fifo.len() + batch.len()).saturating_sub(max_samples);
+    if overflow > 0 {
+        // 向上取整到整帧；同时不超过 fifo 里已有的整帧总数。
+        let drop_samples = (overflow.div_ceil(channels) * channels).min(fifo.len());
+        let drop_samples = drop_samples / channels * channels;
+        if drop_samples > 0 {
+            fifo.drain(..drop_samples);
+        }
+    }
+    if fifo.len() + batch.len() <= max_samples {
+        fifo.extend(batch.iter().copied());
+        return;
+    }
+    // 一批就比整个容量还大：只保留这批里最新的 max_samples 个样本，仍按整帧截取。
+    let keep = max_samples.saturating_sub(fifo.len()) / channels * channels;
+    if keep == 0 {
+        return;
+    }
+    fifo.extend(batch[batch.len() - keep..].iter().copied());
+}
+
+struct InputHandler {
+    dsp: DspState,
+}
+
+impl InputHandler {
+    fn on_data<T>(&mut self, data: &[T])
+    where
+        T: Copy,
+        f32: FromSample<T>,
+    {
+        // 每个回调只碰一次版本号 / 只锁一次环形缓冲：48kHz 下不再是 4.8 万次加锁。
+        self.dsp.retune();
+        // 复用批次缓冲：热路径不分配（见 `DspState::batch`）。
+        let mut batch = std::mem::take(&mut self.dsp.batch);
+        batch.clear();
+        batch.reserve(data.len());
+        for sample in data {
+            let value: f32 = f32::from_sample(*sample);
+            self.dsp.frame.push(value as f64);
+            if self.dsp.frame.len() >= self.dsp.channels {
+                self.dsp.flush_frame_into(&mut batch);
+            }
+        }
+        if batch.is_empty() {
+            self.dsp.batch = batch;
+            return;
+        }
+        if let Ok(mut fifo) = self.dsp.fifo.lock() {
+            push_frames_frame_aligned(
+                &mut fifo,
+                &batch,
+                self.dsp.max_samples,
+                self.dsp.out_channels,
+            );
+        }
+        self.dsp.batch = batch;
+    }
+}
+
+/// 采集侧交错 f32 样本队列（输出回调按自己的速率取）。
+type Fifo = Arc<Mutex<VecDeque<f32>>>;
+
+/// 极轻量的 PI 时钟漂移控制器。
+///
+/// 误差定义成 `(fill - target) / target`：填充高于目标说明消费太慢，需要把步长
+/// 调**大**一点（多吃一点）；低于目标则相反。输出永远夹在 ±0.5% 内，听不出音高变化，
+/// 但足以吸收 VB-Cable 与物理 DAC 之间 ppm 级的时钟差。
+#[derive(Debug, Default, Clone, Copy)]
+struct PiController {
+    integral: f64,
+}
+
+impl PiController {
+    fn nudge(&mut self, fill_frames: usize, target_frames: usize) -> f64 {
+        if target_frames == 0 {
+            return 0.0;
+        }
+        let error = (fill_frames as f64 - target_frames as f64) / target_frames as f64;
+        self.integral =
+            (self.integral + error * PI_KI).clamp(-MAX_RATE_NUDGE, MAX_RATE_NUDGE);
+        (PI_KP * error + self.integral).clamp(-MAX_RATE_NUDGE, MAX_RATE_NUDGE)
+    }
+}
+
+struct OutputHandler {
+    fifo: Fifo,
+    out_channels: usize,
+    prev: Vec<f32>,
+    frac: f64,
+    base_step: f64,
+    step: f64,
+    in_rate: u32,
+    target_frames: usize,
+    /// 预缓冲中：输出静音，直到环形缓冲达到 target。
+    priming: bool,
+    /// 当前淡入 / 淡出增益（0..1）。
+    fade_gain: f32,
+    /// 正在欠载：fade_gain 向 0 走，但不把 `prev` 硬置零。
+    starving: bool,
+    pi: PiController,
+    telemetry: Arc<Telemetry>,
+}
+
+impl OutputHandler {
+    fn new(
+        fifo: Fifo,
+        out_channels: usize,
+        in_rate: u32,
+        out_rate: u32,
+        target_frames: usize,
+        telemetry: Arc<Telemetry>,
+    ) -> Self {
+        Self {
+            fifo,
+            out_channels: out_channels.max(1),
+            prev: vec![0.0; out_channels.max(1)],
+            // 1.0 = 第一帧先把源流的第一帧搬进 `prev`。
+            frac: 1.0,
+            base_step: if out_rate == 0 || in_rate == 0 {
+                1.0
+            } else {
+                in_rate as f64 / out_rate as f64
+            },
+            step: if out_rate == 0 || in_rate == 0 {
+                1.0
+            } else {
+                in_rate as f64 / out_rate as f64
+            },
+            in_rate: in_rate.max(1),
+            target_frames: target_frames.max(1),
+            priming: true,
+            fade_gain: 0.0,
+            starving: false,
+            pi: PiController::default(),
+            telemetry,
+        }
+    }
+
+    /// 线性重采样（输入 / 输出采样率不同时）；同速率下 step = 1，就是逐帧拷贝。
+    fn fill<T>(&mut self, data: &mut [T])
+    where
+        T: SizedSample + FromSample<f32>,
+    {
+        let channels = self.out_channels;
+        let Ok(mut fifo) = self.fifo.lock() else {
+            for slot in data.iter_mut() {
+                *slot = T::from_sample(0.0f32);
+            }
+            return;
+        };
+
+        // 每个输出回调只更新一次 PI / 遥测，而不是逐样本。
+        let fill_frames = fifo.len() / channels;
+        let nudge = self.pi.nudge(fill_frames, self.target_frames);
+        self.step = self.base_step * (1.0 + nudge.clamp(-MAX_RATE_NUDGE, MAX_RATE_NUDGE));
+        let latency_x10 = (fill_frames as u64)
+            .saturating_mul(10_000)
+            .saturating_div(self.in_rate.max(1) as u64);
+        self.telemetry
+            .latency_ms_x10
+            .store(latency_x10, Ordering::Relaxed);
+
+        for frame in data.chunks_mut(channels) {
+            if self.priming {
+                if fifo.len() / channels < self.target_frames {
+                    for slot in frame.iter_mut() {
+                        *slot = T::from_sample(0.0f32);
+                    }
+                    continue;
+                }
+                self.priming = false;
+            }
+
+            while self.frac >= 1.0 {
+                self.frac -= 1.0;
+                if fifo.len() >= channels {
+                    for slot in self.prev.iter_mut() {
+                        *slot = fifo.pop_front().unwrap_or(0.0);
+                    }
+                    self.starving = false;
+                } else {
+                    // 欠载：绝不把 prev 硬置零（那是一个 square-wave 台阶）。
+                    // 只把增益在 128 帧里平滑拉到 0，攒够 target 后再淡入。
+                    if !self.starving {
+                        self.starving = true;
+                        self.telemetry
+                            .underrun_count
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    self.frac = 0.0;
+                    break;
+                }
+            }
+
+            let target_gain = if self.starving { 0.0 } else { 1.0 };
+            if self.fade_gain < target_gain {
+                self.fade_gain = (self.fade_gain + FADE_STEP).min(target_gain);
+            } else if self.fade_gain > target_gain {
+                self.fade_gain = (self.fade_gain - FADE_STEP).max(target_gain);
+            }
+            if self.starving && self.fade_gain <= 0.0 {
+                // 已经淡到静音：进入预缓冲，等 ring 重新攒够 target 再淡入。
+                self.priming = true;
+            }
+
+            for (index, slot) in frame.iter_mut().enumerate() {
+                let channel = index % channels;
+                let next = fifo.get(channel).copied().unwrap_or(self.prev[channel]);
+                let value = self.prev[channel] + (next - self.prev[channel]) * self.frac as f32;
+                *slot = T::from_sample((value * self.fade_gain).clamp(-1.0, 1.0));
+            }
+            self.frac += self.step;
+        }
+    }
+}
+
+fn set_stream_error(error: &Arc<Mutex<Option<String>>>, message: String) {
+    if let Ok(mut slot) = error.lock() {
+        *slot = Some(message);
+    }
+}
+
+fn choose_output_config(
+    device: &cpal::Device,
+    input_rate: u32,
+) -> Option<cpal::SupportedStreamConfig> {
+    let default = device.default_output_config().ok();
+    let default_is_f32_stereo = default
+        .as_ref()
+        .is_some_and(|cfg| cfg.sample_format() == cpal::SampleFormat::F32 && cfg.channels() == 2);
+    // 系统默认就是 F32 立体声且采样率刚好匹配：最省事、路径最短。
+    if let Some(cfg) = default.as_ref() {
+        if default_is_f32_stereo && cfg.sample_rate() == input_rate {
+            return Some(cfg.clone());
+        }
+    }
+
+    let ranges: Vec<cpal::SupportedStreamConfigRange> =
+        match device.supported_output_configs() {
+            Ok(ranges) => ranges.collect(),
+            Err(_) => return default,
+        };
+    // 先按「输入采样率 + F32 + 立体声」精确命中 —— 这样桥内通常不需要重采样。
+    for range in &ranges {
+        if range.sample_format() == cpal::SampleFormat::F32
+            && range.channels() == 2
+            && range.min_sample_rate() <= input_rate
+            && input_rate <= range.max_sample_rate()
+        {
+            return Some(range.clone().with_sample_rate(input_rate));
+        }
+    }
+    // 仍未命中：如果系统默认本来就是 F32 立体声，尊重它（采样率交给 ASRC）。
+    if default_is_f32_stereo {
+        return default;
+    }
+    // 再退一步：任意 F32 声道数（仍要求能用输入采样率）。
+    for range in &ranges {
+        if range.sample_format() == cpal::SampleFormat::F32
+            && range.min_sample_rate() <= input_rate
+            && input_rate <= range.max_sample_rate()
+        {
+            return Some(range.clone().with_sample_rate(input_rate));
+        }
+    }
+    // 最后才是任意可用格式 / 任意采样率。
+    for range in &ranges {
+        if range.min_sample_rate() <= input_rate && input_rate <= range.max_sample_rate() {
+            return Some(range.clone().with_sample_rate(input_rate));
+        }
+    }
+    default
+}
+
+fn input_stream_for<T>(
+    device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
+    mut handler: InputHandler,
+    restart: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<String>>>,
+) -> Result<cpal::Stream, String>
+where
+    T: SizedSample + Send + 'static,
+    f32: FromSample<T>,
+{
+    let stream_config = config.config();
+    let error_slot = error.clone();
+    device
+        .build_input_stream::<T, _, _>(
+            &stream_config,
+            move |data, _| handler.on_data(data),
+            move |stream_error| {
+                set_stream_error(&error_slot, format!("采集流出错：{stream_error}"));
+                // 只请求重连，不动全局 stop —— 用户没喊停就继续恢复。
+                restart.store(true, Ordering::SeqCst);
+            },
+            None,
+        )
+        .map_err(|e| format!("打开采集流失败：{e}"))
+}
+
+fn build_input_stream(
+    device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
+    handler: InputHandler,
+    restart: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<String>>>,
+) -> Result<cpal::Stream, String> {
+    match config.sample_format() {
+        cpal::SampleFormat::F32 => input_stream_for::<f32>(device, config, handler, restart, error),
+        cpal::SampleFormat::F64 => input_stream_for::<f64>(device, config, handler, restart, error),
+        cpal::SampleFormat::I16 => input_stream_for::<i16>(device, config, handler, restart, error),
+        cpal::SampleFormat::I32 => input_stream_for::<i32>(device, config, handler, restart, error),
+        cpal::SampleFormat::I8 => input_stream_for::<i8>(device, config, handler, restart, error),
+        cpal::SampleFormat::U16 => input_stream_for::<u16>(device, config, handler, restart, error),
+        cpal::SampleFormat::U32 => input_stream_for::<u32>(device, config, handler, restart, error),
+        cpal::SampleFormat::U8 => input_stream_for::<u8>(device, config, handler, restart, error),
+        other => Err(format!("不支持的采集样本格式：{other:?}")),
+    }
+}
+
+fn output_stream_for<T>(
+    device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
+    mut handler: OutputHandler,
+    restart: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<String>>>,
+) -> Result<cpal::Stream, String>
+where
+    T: SizedSample + FromSample<f32> + Send + 'static,
+{
+    let stream_config = config.config();
+    let error_slot = error.clone();
+    device
+        .build_output_stream::<T, _, _>(
+            &stream_config,
+            move |data, _| handler.fill(data),
+            move |stream_error| {
+                set_stream_error(&error_slot, format!("输出流出错：{stream_error}"));
+                restart.store(true, Ordering::SeqCst);
+            },
+            None,
+        )
+        .map_err(|e| format!("打开输出流失败：{e}"))
+}
+
+fn build_output_stream(
+    device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
+    handler: OutputHandler,
+    restart: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<String>>>,
+) -> Result<cpal::Stream, String> {
+    match config.sample_format() {
+        cpal::SampleFormat::F32 => output_stream_for::<f32>(device, config, handler, restart, error),
+        cpal::SampleFormat::F64 => output_stream_for::<f64>(device, config, handler, restart, error),
+        cpal::SampleFormat::I16 => output_stream_for::<i16>(device, config, handler, restart, error),
+        cpal::SampleFormat::I32 => output_stream_for::<i32>(device, config, handler, restart, error),
+        cpal::SampleFormat::I8 => output_stream_for::<i8>(device, config, handler, restart, error),
+        cpal::SampleFormat::U16 => output_stream_for::<u16>(device, config, handler, restart, error),
+        cpal::SampleFormat::U32 => output_stream_for::<u32>(device, config, handler, restart, error),
+        cpal::SampleFormat::U8 => output_stream_for::<u8>(device, config, handler, restart, error),
+        other => Err(format!("不支持的输出样本格式：{other:?}")),
+    }
+}
+
+/// 把两条流真正建起来（必须在**桥线程内**调用：cpal 的 Stream 不能跨线程搬）。
+fn start_bridge(
+    spec: &BridgeSpec,
+    restart: &Arc<AtomicBool>,
+    error: &Arc<Mutex<Option<String>>>,
+    telemetry: &Arc<Telemetry>,
+) -> Result<(cpal::Stream, cpal::Stream), String> {
+    let probe = probe_devices();
+    let cable = probe
+        .inputs
+        .iter()
+        .find(|entry| entry.id == spec.cable_output.id || entry.name == spec.cable_output.name)
+        .or_else(|| pick_cable_capture(&probe.inputs))
+        .ok_or_else(|| "找不到 CABLE Output 采集设备".to_string())?;
+    let output = find_output(&probe, Some(spec.output.id.as_str()))
+        .or_else(|| find_output(&probe, Some(spec.output.name.as_str())))
+        .ok_or_else(|| "没有可用的物理输出设备".to_string())?;
+
+    let input_config = cable
+        .device
+        .default_input_config()
+        .map_err(|e| format!("读取采集设备格式失败：{e}"))?;
+    let in_rate = input_config.sample_rate();
+    let in_channels = input_config.channels() as usize;
+    if in_channels == 0 || in_rate == 0 {
+        return Err("采集设备的声道数 / 采样率为 0".to_string());
+    }
+    let output_config = choose_output_config(&output.device, in_rate)
+        .ok_or_else(|| format!("输出设备 {} 没有可用格式", output.name))?;
+    let out_rate = output_config.sample_rate();
+    let out_channels = output_config.channels() as usize;
+    if out_channels == 0 || out_rate == 0 {
+        return Err("输出设备的声道数 / 采样率为 0".to_string());
+    }
+    telemetry
+        .input_sample_rate
+        .store(in_rate, Ordering::Relaxed);
+    telemetry
+        .output_sample_rate
+        .store(out_rate, Ordering::Relaxed);
+
+    let target_frames = target_frames_for(&spec.buffer_profile, in_rate);
+    let max_frames = max_frames_for(&spec.buffer_profile, in_rate);
+
+    let fifo: Fifo = Arc::new(Mutex::new(VecDeque::new()));
+    let shared = tuning::shared_handle(&spec.root);
+    let handler = InputHandler {
+        dsp: DspState::new(
+            spec.root.clone(),
+            shared,
+            in_channels,
+            in_rate,
+            out_channels,
+            fifo.clone(),
+            max_frames,
+        ),
+    };
+    let output_handler = OutputHandler::new(
+        fifo,
+        out_channels,
+        in_rate,
+        out_rate,
+        target_frames,
+        telemetry.clone(),
+    );
+
+    let input_stream = build_input_stream(
+        &cable.device,
+        &input_config,
+        handler,
+        restart.clone(),
+        error.clone(),
+    )?;
+    let output_stream = build_output_stream(
+        &output.device,
+        &output_config,
+        output_handler,
+        restart.clone(),
+        error.clone(),
+    )?;
+    input_stream
+        .play()
+        .map_err(|e| format!("启动采集流失败：{e}"))?;
+    output_stream
+        .play()
+        .map_err(|e| format!("启动输出流失败：{e}"))?;
+    Ok((input_stream, output_stream))
+}
+
+/// 睡 `total`，但每 50ms 检查一次 stop；返回 false 表示期间用户要求停止。
+fn sleep_interruptible(stop: &Arc<AtomicBool>, total: Duration) -> bool {
+    let mut remaining = total;
+    while !remaining.is_zero() {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        let chunk = remaining.min(Duration::from_millis(50));
+        std::thread::sleep(chunk);
+        remaining = remaining.saturating_sub(chunk);
+    }
+    !stop.load(Ordering::SeqCst)
+}
+
+fn bridge_loop(
+    spec: BridgeSpec,
+    stop: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<String>>>,
+    restart: Arc<AtomicBool>,
+    telemetry: Arc<Telemetry>,
+    ready: mpsc::Sender<Result<(), String>>,
+) {
+    let mut ready_sent = false;
+    let mut backoff = STREAM_RESTART_DELAY;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            running.store(false, Ordering::SeqCst);
+            return;
+        }
+        match start_bridge(&spec, &restart, &error, &telemetry) {
+            Ok(streams) => {
+                if let Ok(mut slot) = error.lock() {
+                    *slot = None;
+                }
+                running.store(true, Ordering::SeqCst);
+                backoff = STREAM_RESTART_DELAY;
+                if !ready_sent {
+                    let _ = ready.send(Ok(()));
+                    ready_sent = true;
+                }
+                // 流在跑：等用户停止或回调报告 DEVICE_INVALIDATED / 采样率变化。
+                while !stop.load(Ordering::SeqCst) && !restart.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                drop(streams);
+                running.store(false, Ordering::SeqCst);
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                // Windows 切采样率 / 拔插：旧流必须完全释放后再重新探测。
+                restart.store(false, Ordering::SeqCst);
+                if !sleep_interruptible(&stop, STREAM_RESTART_DELAY) {
+                    return;
+                }
+            }
+            Err(message) => {
+                set_stream_error(&error, message.clone());
+                running.store(false, Ordering::SeqCst);
+                if !ready_sent {
+                    // 首次启动失败：set_global_mode 必须立刻知道，而不是假装成功。
+                    let _ = ready.send(Err(message));
+                    return;
+                }
+                // 设备暂时不可用：有界退避（350ms → 2s）后继续重试，只有 stop 才退出。
+                if !sleep_interruptible(&stop, backoff) {
+                    return;
+                }
+                backoff = (backoff * 2).min(STREAM_MAX_BACKOFF);
+            }
+        }
+    }
+}
+
+// ── 对外：状态 / 切换 ───────────────────────────────────────────────
+
+/// 读全局音频状态（会现场枚举设备；无设备时给空列表 + error）。
+pub fn status(root: &Path) -> GlobalAudioStatus {
+    let cfg = load_config(root);
+    let probe = probe_devices();
+    let (cable_input, cable_output, installed) = detect_vbcable(&probe);
+    let output_devices: Vec<AudioOutputDevice> = probe
+        .outputs
+        .iter()
+        // 不把 CABLE Input 放进可选列表：选它 = 把输出又写回回环，直接啸叫。
+        .filter(|entry| !is_vbcable_output(&entry.name))
+        .map(|entry| AudioOutputDevice {
+            id: entry.id.clone(),
+            name: entry.name.clone(),
+            is_default: entry.is_default,
+        })
+        .collect();
+    let snapshot = bridge_snapshot();
+    let (running, bridge_error, bridge_output) = (
+        snapshot.running,
+        snapshot.error,
+        snapshot.selected_output,
+    );
+    let error = bridge_error.or_else(|| probe.error.clone());
+    GlobalAudioStatus {
+        mode: normalize_mode(&cfg.audio_mode),
+        vbcable_installed: installed,
+        cable_input_name: cable_input,
+        cable_output_name: cable_output,
+        output_devices,
+        selected_output: bridge_output.or(cfg.selected_output),
+        running: running && installed,
+        error,
+        buffer_profile: cfg.buffer_profile.clone(),
+        latency_ms: snapshot.telemetry.latency_ms_x10 as f32 / 10.0,
+        underrun_count: snapshot.telemetry.underrun_count,
+        input_sample_rate: snapshot.telemetry.input_sample_rate,
+        output_sample_rate: snapshot.telemetry.output_sample_rate,
+    }
+}
+
+/// 切到 `internal` / `global`，可选同时切换抖动缓冲档位。
+///
+/// `global = true` 时：没有 VB-Cable -> `VBCABLE_NOT_INSTALLED`；否则起桥并**等它真的
+/// 把两条流打开**再返回（起不来就当失败，绝不假装已切过去）。
+///
+/// `buffer_profile` 为 `None` 时保留当前持久化的档位；给了值会先归一化
+/// （`low-latency` / `lowLatency` / `low_latency` 都认），未知值回落到 `standard`。
+pub fn set_mode(
+    root: &Path,
+    global: bool,
+    output_device: Option<&str>,
+    buffer_profile: Option<&str>,
+) -> Result<GlobalAudioStatus, GlobalAudioError> {
+    let requested_profile = buffer_profile
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(normalize_buffer_profile);
+
+    if !global {
+        stop_bridge();
+        let mut cfg = load_config(root);
+        cfg.audio_mode = "internal".to_string();
+        if let Some(selected) = output_device.map(str::trim).filter(|value| !value.is_empty()) {
+            cfg.selected_output = Some(selected.to_string());
+        }
+        if let Some(profile) = requested_profile {
+            cfg.buffer_profile = profile;
+        }
+        save_config(root, &cfg)
+            .map_err(|e| GlobalAudioError::new("PERSIST_FAILED", e))?;
+        return Ok(status(root));
+    }
+
+    let probe = probe_devices();
+    let (_, _, installed) = detect_vbcable(&probe);
+    let Some(cable) = pick_cable_capture(&probe.inputs) else {
+        return Err(GlobalAudioError::new(
+            "VBCABLE_NOT_INSTALLED",
+            "没有检测到 VB-Cable 的 CABLE Output 录音设备，请先安装驱动",
+        ));
+    };
+    if !installed {
+        return Err(GlobalAudioError::new(
+            "VBCABLE_NOT_INSTALLED",
+            "没有检测到 VB-Cable 虚拟声卡，请先安装驱动",
+        ));
+    }
+    let Some(target) = find_output(&probe, output_device) else {
+        return Err(GlobalAudioError::new(
+            "NO_OUTPUT_DEVICE",
+            "没有可用的物理输出设备（CABLE Input 已排除，避免回环啸叫）",
+        ));
+    };
+
+    stop_bridge();
+
+    let cfg = load_config(root);
+    let profile = requested_profile.unwrap_or_else(|| cfg.buffer_profile.clone());
+    let stop = Arc::new(AtomicBool::new(false));
+    let running = Arc::new(AtomicBool::new(false));
+    let restart = Arc::new(AtomicBool::new(false));
+    let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let telemetry = Arc::new(Telemetry::default());
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let spec = BridgeSpec {
+        root: root.to_path_buf(),
+        cable_output: DeviceSelector {
+            id: cable.id.clone(),
+            name: cable.name.clone(),
+        },
+        output: DeviceSelector {
+            id: target.id.clone(),
+            name: target.name.clone(),
+        },
+        buffer_profile: profile.clone(),
+    };
+    let selected_output = Some(target.name.clone());
+    let thread_stop = stop.clone();
+    let thread_running = running.clone();
+    let thread_error = error.clone();
+    let thread_restart = restart.clone();
+    let thread_telemetry = telemetry.clone();
+    let handle = std::thread::Builder::new()
+        .name("lunac-global-audio".to_string())
+        .spawn(move || {
+            bridge_loop(
+                spec,
+                thread_stop,
+                thread_running,
+                thread_error,
+                thread_restart,
+                thread_telemetry,
+                ready_tx,
+            )
+        })
+        .map_err(|e| GlobalAudioError::new("AUDIO_BRIDGE_FAILED", format!("起桥线程失败：{e}")))?;
+
+
+    match ready_rx.recv_timeout(Duration::from_secs(8)) {
+        Ok(Ok(())) => {}
+        Ok(Err(message)) => {
+            stop.store(true, Ordering::SeqCst);
+            let _ = handle.join();
+            return Err(GlobalAudioError::new("AUDIO_BRIDGE_FAILED", message));
+        }
+        Err(_) => {
+            stop.store(true, Ordering::SeqCst);
+            let _ = handle.join();
+            return Err(GlobalAudioError::new(
+                "AUDIO_BRIDGE_FAILED",
+                "打开全局音频流超时",
+            ));
+        }
+    }
+
+    let mut cfg = load_config(root);
+    cfg.audio_mode = "global".to_string();
+    cfg.selected_output = selected_output.clone();
+    cfg.buffer_profile = profile;
+    save_config(root, &cfg).map_err(|e| {
+        stop.store(true, Ordering::SeqCst);
+        GlobalAudioError::new("PERSIST_FAILED", e)
+    })?;
+
+    if let Ok(mut guard) = BRIDGE.lock() {
+        *guard = Some(Bridge {
+            stop,
+            running,
+            error,
+            selected_output,
+            telemetry,
+            handle: Some(handle),
+        });
+    }
+    Ok(status(root))
+}
+
+/// 兼容旧调用方：只切模式 / 输出设备，缓冲档位保持持久化里的值。
+pub fn set_global_mode(
+    root: &Path,
+    global: bool,
+    output_device: Option<&str>,
+) -> Result<GlobalAudioStatus, GlobalAudioError> {
+    set_mode(root, global, output_device, None)
+}
+
+// ── 下载器 ───────────────────────────────────────────────────────────
+
+// ── 缓存优先复用（`<root>/cache/vbcable/`）────────────────────────────
+
+/// VB-Cable 的依赖缓存目录：Lunac 安装目录下的 `<root>/cache/vbcable`。
+fn vbcable_cache_dir(root: &Path) -> PathBuf {
+    root.join("cache").join("vbcable")
+}
+
+fn vbcable_zip_path(dir: &Path) -> PathBuf {
+    dir.join(VBCABLE_ZIP)
+}
+
+fn vbcable_extract_dir(dir: &Path) -> PathBuf {
+    dir.join("extracted")
+}
+
+/// 解压目录里的安装器（缓存命中的判据就是这个文件非空）。
+fn vbcable_cached_installer(dir: &Path) -> PathBuf {
+    vbcable_extract_dir(dir).join("VBCABLE_Setup_x64.exe")
+}
+
+/// 缓存状态：先看解压好的安装器，再看驱动包，最后才需要下载。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VbCableCacheState {
+    /// 解压好的安装器已在：跳过下载与解压，直接安装。
+    ReadyToInstall,
+    /// 驱动包已在且是有效 zip：跳过下载，直接解压。
+    ReadyToExtract,
+    /// 缓存里没有可用文件：正常下载。
+    NeedDownload,
+}
+
+fn file_non_empty(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.len() > 0)
+        .unwrap_or(false)
+}
+
+/// 驱动包是否像一份完整的 zip（体积 + `PK\x03\x04` 魔数双判据）。
+///
+/// 只看存在性不够：上次下载中断留下的半截文件、代理返回的错误页都能是「非空文件」，
+/// 直接当缓存复用会让解压稳定失败、且用户永远走不到重新下载。
+fn is_valid_cached_zip(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() <= MIN_CACHED_ZIP_BYTES {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).is_ok() && magic == [0x50, 0x4b, 0x03, 0x04]
+}
+
+/// 纯函数式规划：命中缓存就跳过对应的网络 / 解压步骤（便于单测）。
+fn plan_cached_install(dir: &Path) -> VbCableCacheState {
+    if file_non_empty(&vbcable_cached_installer(dir)) {
+        VbCableCacheState::ReadyToInstall
+    } else if is_valid_cached_zip(&vbcable_zip_path(dir)) {
+        VbCableCacheState::ReadyToExtract
+    } else {
+        VbCableCacheState::NeedDownload
+    }
+}
+
+/// 跳过下载时把进度条直接顶到 100%，避免界面停在 0% 让人以为卡住。
+fn mark_cached_bytes(path: &Path, stage: &str) {
+    let bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    with_progress(|progress| {
+        progress.active = true;
+        progress.stage = stage.to_string();
+        progress.file_name = VBCABLE_ZIP.to_string();
+        progress.downloaded_bytes = bytes;
+        progress.total_bytes = bytes;
+        progress.percent = 100.0;
+        progress.speed_bytes_per_sec = 0;
+        progress.error = None;
+    });
+}
+
+struct DownloadState {
+    progress: VbCableDownloadProgress,
+    cancel: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Default for DownloadState {
+    fn default() -> Self {
+        Self {
+            progress: VbCableDownloadProgress::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            handle: None,
+        }
+    }
+}
+
+static DOWNLOAD: Mutex<Option<DownloadState>> = Mutex::new(None);
+
+fn with_progress(update: impl FnOnce(&mut VbCableDownloadProgress)) {
+    if let Ok(mut guard) = DOWNLOAD.lock() {
+        let state = guard.get_or_insert_with(DownloadState::default);
+        update(&mut state.progress);
+    }
+}
+
+fn set_stage(stage: &str) {
+    with_progress(|progress| {
+        progress.stage = stage.to_string();
+    });
+}
+
+enum DownloadError {
+    Cancelled,
+    Failed(String),
+}
+
+/// 启动流式下载（幂等：已在下载就返回 `false`，不起第二条线程）。
+pub fn start_vbcable_download(root: &Path) -> bool {
+    let Ok(mut guard) = DOWNLOAD.lock() else {
+        return false;
+    };
+    if let Some(previous) = guard.take() {
+        if previous.progress.active {
+            *guard = Some(previous);
+            return false;
+        }
+        if let Some(handle) = previous.handle {
+            let _ = handle.join();
+        }
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    // 缓存命中时一开始就显示真实的下一阶段（安装 / 解压），而不是假装从 downloading 起步。
+    let stage = match plan_cached_install(&vbcable_cache_dir(root)) {
+        VbCableCacheState::ReadyToInstall => STAGE_INSTALLING,
+        VbCableCacheState::ReadyToExtract => STAGE_EXTRACTING,
+        VbCableCacheState::NeedDownload => STAGE_DOWNLOADING,
+    };
+    let progress = VbCableDownloadProgress {
+        active: true,
+        stage: stage.to_string(),
+        file_name: VBCABLE_ZIP.to_string(),
+        ..VbCableDownloadProgress::default()
+    };
+    let root = root.to_path_buf();
+    let thread_cancel = cancel.clone();
+    let spawned = std::thread::Builder::new()
+        .name("lunac-vbcable-download".to_string())
+        .spawn(move || run_download(&root, thread_cancel));
+    match spawned {
+        Ok(handle) => {
+            *guard = Some(DownloadState {
+                progress,
+                cancel,
+                handle: Some(handle),
+            });
+            true
+        }
+        Err(e) => {
+            *guard = Some(DownloadState {
+                progress: VbCableDownloadProgress {
+                    active: false,
+                    stage: STAGE_ERROR.to_string(),
+                    file_name: VBCABLE_ZIP.to_string(),
+                    error: Some(format!("起下载线程失败：{e}")),
+                    ..VbCableDownloadProgress::default()
+                },
+                cancel,
+                handle: None,
+            });
+            false
+        }
+    }
+}
+
+/// 当前下载进度（附带一次现场 VB-Cable 探测结果）。
+pub fn download_progress(_root: &Path) -> VbCableDownloadProgress {
+    let mut progress = DOWNLOAD
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|state| state.progress.clone()))
+        .unwrap_or_default();
+    progress.vbcable_installed = vbcable_installed();
+    progress
+}
+
+/// 立即取消：只置位（线程每个 chunk 都会看），不阻塞调用方。
+pub fn cancel_vbcable_download() -> bool {
+    if let Ok(mut guard) = DOWNLOAD.lock() {
+        let state = guard.get_or_insert_with(DownloadState::default);
+        state.cancel.store(true, Ordering::SeqCst);
+        if !state.progress.active
+            && state.progress.stage != STAGE_COMPLETED
+            && state.progress.stage != STAGE_ERROR
+        {
+            state.progress.stage = STAGE_CANCELLED.to_string();
+            state.progress.error = None;
+        }
+    }
+    true
+}
+
+fn run_download(root: &Path, cancel: Arc<AtomicBool>) {
+    let dir = vbcable_cache_dir(root);
+    let _ = std::fs::create_dir_all(&dir);
+    let part_path = dir.join(format!("{VBCABLE_ZIP}.part"));
+
+    match download_and_install(&dir, &cancel) {
+        Ok(()) => {
+            // 安装器跑完再探测一次：用户取消 UAC / 需要重启时界面必须看到真实状态。
+            let installed = vbcable_installed();
+            with_progress(|progress| {
+                progress.active = false;
+                progress.stage = STAGE_COMPLETED.to_string();
+                progress.percent = 100.0;
+                progress.speed_bytes_per_sec = 0;
+                progress.vbcable_installed = installed;
+                progress.error = if installed {
+                    None
+                } else {
+                    Some(
+                        "安装程序已结束，但仍未检测到 VB-Cable 设备：请重启后再试；\
+                         如果刚才取消了 UAC 授权，请重新安装并在弹窗里选择“是”"
+                            .to_string(),
+                    )
+                };
+            });
+        }
+        Err(DownloadError::Cancelled) => {
+            let _ = std::fs::remove_file(&part_path);
+            let installed = vbcable_installed();
+            with_progress(|progress| {
+                progress.active = false;
+                progress.stage = STAGE_CANCELLED.to_string();
+                progress.speed_bytes_per_sec = 0;
+                progress.vbcable_installed = installed;
+                progress.error = None;
+            });
+        }
+        Err(DownloadError::Failed(message)) => {
+            let _ = std::fs::remove_file(&part_path);
+            with_progress(|progress| {
+                progress.active = false;
+                progress.stage = STAGE_ERROR.to_string();
+                progress.speed_bytes_per_sec = 0;
+                progress.error = Some(message);
+            });
+        }
+    }
+}
+
+fn download_and_install(dir: &Path, cancel: &Arc<AtomicBool>) -> Result<(), DownloadError> {
+    let final_path = vbcable_zip_path(dir);
+    let part_path = dir.join(format!("{VBCABLE_ZIP}.part"));
+    let extracted = vbcable_extract_dir(dir);
+    let plan = plan_cached_install(dir);
+
+    match plan {
+        VbCableCacheState::ReadyToInstall => {
+            // 解压结果已复用：不下载、不解压，直接进 installing。
+            mark_cached_bytes(&vbcable_cached_installer(dir), STAGE_INSTALLING);
+        }
+        VbCableCacheState::ReadyToExtract => {
+            // 驱动包已复用：不下载，直接进 extracting。
+            mark_cached_bytes(&final_path, STAGE_EXTRACTING);
+        }
+        VbCableCacheState::NeedDownload => {
+            download_zip(&final_path, &part_path, cancel)?;
+        }
+    }
+
+    if plan != VbCableCacheState::ReadyToInstall {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(DownloadError::Cancelled);
+        }
+        set_stage(STAGE_EXTRACTING);
+        extract_package(&final_path, &extracted)?;
+    }
+
+    if cancel.load(Ordering::SeqCst) {
+        return Err(DownloadError::Cancelled);
+    }
+
+    set_stage(STAGE_INSTALLING);
+    let installer = find_installer(&extracted).ok_or_else(|| {
+        DownloadError::Failed(
+            "解压后找不到 VBCABLE_Setup_x64.exe，请删除 cache/vbcable 后重试".to_string(),
+        )
+    })?;
+    run_installer(&installer)?;
+
+    if cancel.load(Ordering::SeqCst) {
+        return Err(DownloadError::Cancelled);
+    }
+    Ok(())
+}
+
+/// 流式下载驱动包到 `<root>/cache/vbcable/VBCABLE_Driver_Pack45.zip`。
+fn download_zip(
+    final_path: &Path,
+    part_path: &Path,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), DownloadError> {
+    let _ = std::fs::remove_file(part_path);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(180))
+        .user_agent("lunac-daemon/2.0")
+        .build()
+        .map_err(|e| DownloadError::Failed(format!("创建下载客户端失败：{e}")))?;
+    let mut response = client
+        .get(VBCABLE_URL)
+        .send()
+        .and_then(|response| response.error_for_status())
+        .map_err(|e| DownloadError::Failed(format!("下载 VB-Cable 驱动包失败：{e}")))?;
+    let total = response.content_length().unwrap_or(0);
+    with_progress(|progress| {
+        progress.active = true;
+        progress.stage = STAGE_DOWNLOADING.to_string();
+        progress.file_name = VBCABLE_ZIP.to_string();
+        progress.downloaded_bytes = 0;
+        progress.total_bytes = total;
+        progress.percent = 0.0;
+        progress.speed_bytes_per_sec = 0;
+        progress.error = None;
+    });
+
+    let mut file = std::fs::File::create(part_path)
+        .map_err(|e| DownloadError::Failed(format!("建不了临时文件：{e}")))?;
+    let mut buffer = vec![0u8; DOWNLOAD_CHUNK];
+    let mut downloaded: u64 = 0;
+    let mut speed: u64 = 0;
+    let mut last_time = Instant::now();
+    let mut last_bytes: u64 = 0;
+
+    loop {
+        // 每个 chunk 都看一次取消位（包括读之前 —— 别再多等一个网络往返）。
+        if cancel.load(Ordering::SeqCst) {
+            return Err(DownloadError::Cancelled);
+        }
+        let read = match response.read(&mut buffer) {
+            Ok(read) => read,
+            Err(e) => return Err(DownloadError::Failed(format!("读取下载流失败：{e}"))),
+        };
+        if read == 0 {
+            break;
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return Err(DownloadError::Cancelled);
+        }
+        file.write_all(&buffer[..read])
+            .map_err(|e| DownloadError::Failed(format!("写临时文件失败：{e}")))?;
+        downloaded += read as u64;
+
+        let now = Instant::now();
+        let elapsed = now.duration_since(last_time).as_secs_f64();
+        if elapsed >= 0.25 {
+            speed = ((downloaded - last_bytes) as f64 / elapsed).round() as u64;
+            last_time = now;
+            last_bytes = downloaded;
+        }
+        let percent = if total > 0 {
+            (downloaded.min(total) as f64 / total as f64 * 100.0) as f32
+        } else {
+            0.0
+        };
+        with_progress(|progress| {
+            progress.downloaded_bytes = downloaded;
+            progress.total_bytes = total;
+            progress.percent = percent;
+            progress.speed_bytes_per_sec = speed;
+        });
+    }
+
+    if cancel.load(Ordering::SeqCst) {
+        return Err(DownloadError::Cancelled);
+    }
+    if let Err(e) = file.flush() {
+        return Err(DownloadError::Failed(format!("刷新临时文件失败：{e}")));
+    }
+    drop(file);
+    if total > 0 && downloaded < total {
+        return Err(DownloadError::Failed(format!(
+            "下载提前结束（{downloaded}/{total} 字节）"
+        )));
+    }
+    if final_path.exists() {
+        let _ = std::fs::remove_file(final_path);
+    }
+    std::fs::rename(part_path, final_path)
+        .map_err(|e| DownloadError::Failed(format!("收尾下载文件失败：{e}")))?;
+    Ok(())
+}
+
+/// 解压驱动包到 `<root>/cache/vbcable/extracted/`（失败即清掉半截目录）。
+fn extract_package(zip: &Path, extracted: &Path) -> Result<(), DownloadError> {
+    let _ = std::fs::remove_dir_all(extracted);
+    std::fs::create_dir_all(extracted)
+        .map_err(|e| DownloadError::Failed(format!("建解压目录失败：{e}")))?;
+    let archive = std::fs::File::open(zip)
+        .map_err(|e| DownloadError::Failed(format!("打开下载包失败：{e}")))?;
+    crate::plugin_market::extract_zip(
+        std::io::BufReader::new(archive),
+        extracted,
+        EXTRACT_MAX_BYTES,
+        EXTRACT_MAX_ENTRIES,
+    )
+    .map_err(|e| DownloadError::Failed(format!("解压 VB-Cable 驱动包失败：{e}")))
+}
+
+/// 驱动包里的安装器（顶层优先，其次最多下探两层目录）。
+fn find_installer(dir: &Path) -> Option<PathBuf> {
+    let direct = dir.join("VBCABLE_Setup_x64.exe");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let candidate = path.join("VBCABLE_Setup_x64.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        if let Ok(children) = std::fs::read_dir(&path) {
+            for child in children.flatten() {
+                let child_path = child.path();
+                if child_path.is_dir() {
+                    let nested = child_path.join("VBCABLE_Setup_x64.exe");
+                    if nested.is_file() {
+                        return Some(nested);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 以管理员权限跑安装器：`CREATE_NO_WINDOW` 保证不闪控制台；3010（需要重启）也算成功。
+///
+/// **不能**直接 `Command::new(path)`：VB-Cable 的安装器带 `requestedExecutionLevel`
+/// 才能装驱动，未提权启动会立刻失败为 `os error 740`（`ERROR_ELEVATION_REQUIRED`）。
+/// 这里交给 PowerShell 的 `Start-Process -Verb RunAs -Wait`：Windows 自己弹 UAC，
+/// 提权后的安装器正常跑；宿主 powershell 进程仍带 `CREATE_NO_WINDOW`，不会闪黑框。
+#[cfg(windows)]
+fn run_installer(path: &Path) -> Result<(), DownloadError> {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    /// `ERROR_CANCELLED`：用户在 UAC 弹窗点了「否」。
+    const ERROR_CANCELLED: i32 = 1223;
+
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    // 路径经环境变量传入，避免把 Windows 路径拼进 PowerShell 字面量时的引号 / 转义问题。
+    let script = concat!(
+        "$ErrorActionPreference = 'Stop'\n",
+        "try {\n",
+        "  $proc = Start-Process -FilePath $env:LUNAC_VBCABLE_INSTALLER ",
+        "-WorkingDirectory $env:LUNAC_VBCABLE_DIR -Verb RunAs -PassThru -Wait\n",
+        "  exit $proc.ExitCode\n",
+        "} catch {\n",
+        "  [Console]::Error.WriteLine($_.Exception.Message)\n",
+        "  exit 1223\n",
+        "}\n",
+    );
+    let output = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
+        .env("LUNAC_VBCABLE_INSTALLER", path.as_os_str())
+        .env("LUNAC_VBCABLE_DIR", dir.as_os_str())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| {
+            DownloadError::Failed(format!("启动 VB-Cable 安装程序（UAC 提权）失败：{e}"))
+        })?;
+
+    let code = output.status.code();
+    if output.status.success() || code == Some(3010) {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let lower = stderr.to_ascii_lowercase();
+    if code == Some(ERROR_CANCELLED)
+        || lower.contains("cancel")
+        || stderr.contains("取消")
+        || stderr.contains("拒绝")
+    {
+        return Err(DownloadError::Failed(
+            "已取消管理员授权：VB-Cable 驱动需要 UAC 提权，请重新安装并在弹窗里选择“是”"
+                .to_string(),
+        ));
+    }
+    Err(DownloadError::Failed(format!(
+        "VB-Cable 安装程序退出码 {code:?}：{stderr}"
+    )))
+}
+
+#[cfg(not(windows))]
+fn run_installer(path: &Path) -> Result<(), DownloadError> {
+    let mut command = std::process::Command::new(path);
+    if let Some(parent) = path.parent() {
+        command.current_dir(parent);
+    }
+    let status = command
+        .status()
+        .map_err(|e| DownloadError::Failed(format!("启动 VB-Cable 安装程序失败：{e}")))?;
+    if status.success() || status.code() == Some(3010) {
+        return Ok(());
+    }
+    Err(DownloadError::Failed(format!(
+        "VB-Cable 安装程序退出码 {:?}",
+        status.code()
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vbcable_name_matching_is_case_insensitive() {
+        assert!(is_vbcable_output("CABLE Input (VB-Audio Virtual Cable)"));
+        assert!(is_vbcable_output("cable input"));
+        assert!(is_vbcable_output("Voicemeeter Input (VB-Audio VoiceMeeter VAIO)"));
+        assert!(!is_vbcable_output("Speakers (Realtek High Definition Audio)"));
+
+        assert!(is_vbcable_input("CABLE Output (VB-Audio Virtual Cable)"));
+        assert!(is_vbcable_input("cable OUTPUT"));
+        assert!(is_vbcable_input("Voicemeeter Out B1 (VB-Audio VoiceMeeter VAIO)"));
+        assert!(!is_vbcable_input("Microphone (Realtek High Definition Audio)"));
+    }
+
+    #[test]
+    fn default_progress_is_idle_and_names_the_archive() {
+        let progress = VbCableDownloadProgress::default();
+        assert!(!progress.active);
+        assert_eq!(progress.stage, STAGE_IDLE);
+        assert_eq!(progress.file_name, VBCABLE_ZIP);
+        assert_eq!(progress.percent, 0.0);
+        assert!(!progress.vbcable_installed);
+        assert!(progress.error.is_none());
+    }
+
+    #[test]
+    fn config_normalizes_unknown_modes_to_internal() {
+        assert_eq!(normalize_mode("GLOBAL"), "global");
+        assert_eq!(normalize_mode(" internal "), "internal");
+        assert_eq!(normalize_mode("nonsense"), "internal");
+    }
+
+    #[test]
+    fn find_installer_walks_top_level_and_one_directory_down() {
+        let root = std::env::temp_dir().join(format!(
+            "lunac-global-audio-installer-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("pack")).unwrap();
+        assert!(find_installer(&root).is_none());
+        let nested = root.join("pack").join("VBCABLE_Setup_x64.exe");
+        std::fs::write(&nested, b"stub").unwrap();
+        assert_eq!(find_installer(&root), Some(nested));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cache_plan_prefers_extracted_installer_then_valid_zip() {
+        let root =
+            std::env::temp_dir().join(format!("lunac-global-audio-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = vbcable_cache_dir(&root);
+        assert_eq!(dir, root.join("cache").join("vbcable"));
+        std::fs::create_dir_all(vbcable_extract_dir(&dir)).unwrap();
+
+        // 空缓存：必须下载。
+        assert_eq!(plan_cached_install(&dir), VbCableCacheState::NeedDownload);
+
+        // 太小 / 只有魔数没体积的 zip 不算有效缓存（避免复用错误页 / 半截文件）。
+        std::fs::write(vbcable_zip_path(&dir), b"PK\x03\x04tiny").unwrap();
+        assert_eq!(plan_cached_install(&dir), VbCableCacheState::NeedDownload);
+
+        // 体积超过 10KB 且以 zip 魔数开头：跳过下载，直接解压。
+        let mut zip = b"PK\x03\x04".to_vec();
+        zip.resize((MIN_CACHED_ZIP_BYTES + 1) as usize, 0);
+        std::fs::write(vbcable_zip_path(&dir), &zip).unwrap();
+        assert_eq!(plan_cached_install(&dir), VbCableCacheState::ReadyToExtract);
+
+        // 解压出的安装器非空：优先于 zip，跳过下载与解压。
+        std::fs::write(vbcable_cached_installer(&dir), b"MZ").unwrap();
+        assert_eq!(plan_cached_install(&dir), VbCableCacheState::ReadyToInstall);
+
+        // 空安装器不算命中，退回「复用 zip 直接解压」。
+        std::fs::write(vbcable_cached_installer(&dir), b"").unwrap();
+        assert_eq!(plan_cached_install(&dir), VbCableCacheState::ReadyToExtract);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cached_zip_requires_zip_magic_and_decent_size() {
+        let root = std::env::temp_dir().join(format!(
+            "lunac-global-audio-zipcheck-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let zip = root.join(VBCABLE_ZIP);
+
+        // 非空但根本没有 zip 魔数（常见于代理返回的 HTML 错误页）。
+        let mut html = vec![b'<'; (MIN_CACHED_ZIP_BYTES + 1) as usize];
+        html.resize((MIN_CACHED_ZIP_BYTES + 1) as usize, b'>');
+        std::fs::write(&zip, &html).unwrap();
+        assert!(!is_valid_cached_zip(&zip));
+
+        // 魔数正确、体积刚好等于阈值也不算（要求严格大于 10KB）。
+        let mut exact = b"PK\x03\x04".to_vec();
+        exact.resize(MIN_CACHED_ZIP_BYTES as usize, 0);
+        std::fs::write(&zip, &exact).unwrap();
+        assert!(!is_valid_cached_zip(&zip));
+
+        let mut bigger = b"PK\x03\x04".to_vec();
+        bigger.resize((MIN_CACHED_ZIP_BYTES + 1) as usize, 0);
+        std::fs::write(&zip, &bigger).unwrap();
+        assert!(is_valid_cached_zip(&zip));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn status_is_safe_without_audio_hardware() {
+        let root = std::env::temp_dir().join(format!(
+            "lunac-global-audio-status-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let status = status(&root);
+        assert_eq!(status.mode, "internal");
+        assert!(!status.running);
+        // 无设备环境里必须是空列表，而不是 panic / 越界。
+        assert!(status
+            .output_devices
+            .iter()
+            .all(|device| !is_vbcable_output(&device.name)));
+        assert!(status.error.is_none() || status.error.as_deref().is_some_and(|e| !e.is_empty()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn frame_aligned_overflow_drops_whole_frames_only() {
+        // 2 个立体声帧已入队；上限 3 帧，再推 2 帧 ⇒ 只能丢最旧的 1 整帧。
+        let mut fifo = VecDeque::from(vec![1.0, 2.0, 3.0, 4.0]);
+        push_frames_frame_aligned(&mut fifo, &[5.0, 6.0, 7.0, 8.0], 6, 2);
+        assert_eq!(fifo, VecDeque::from(vec![3.0, 4.0, 5.0, 6.0, 7.0, 8.0]));
+
+        // 不足一帧的尾巴直接截掉：绝不单个样本入队，否则 L/R 会永久错位。
+        let mut fifo = VecDeque::new();
+        push_frames_frame_aligned(&mut fifo, &[9.0, 10.0, 11.0], 6, 2);
+        assert_eq!(fifo, VecDeque::from(vec![9.0, 10.0]));
+    }
+
+    #[test]
+    fn output_handler_primes_then_fades_smoothly_on_underrun() {
+        let telemetry = Arc::new(Telemetry::default());
+        let fifo: Fifo = Arc::new(Mutex::new(VecDeque::new()));
+        let mut handler = OutputHandler::new(fifo.clone(), 1, 48_000, 48_000, 4, telemetry.clone());
+        let mut out = [0.0f32; 1];
+        let mut last_output = 0.0f32;
+        let mut max_step = 0.0f32;
+
+        // 预缓冲：环形缓冲还没到 target 时输出静音，且不消费样本。
+        handler.fill(&mut out);
+        assert!(handler.priming);
+        assert_eq!(out[0], 0.0);
+
+        // 攒够 target 后退出预缓冲；增益从 0 开始逐步走，不是一步跳到 1。
+        {
+            let mut queue = fifo.lock().unwrap();
+            queue.extend(std::iter::repeat(1.0).take(8));
+        }
+        handler.fill(&mut out);
+        max_step = max_step.max((out[0] - last_output).abs());
+        last_output = out[0];
+        assert!(!handler.priming);
+        assert!(handler.fade_gain > 0.0 && handler.fade_gain < 1.0);
+
+        // 队列抽干：先标记 starving + 记一次 underrun，增益在若干帧里平滑降到 0。
+        let mut guard = 0;
+        while !handler.starving && guard < 64 {
+            handler.fill(&mut out);
+            max_step = max_step.max((out[0] - last_output).abs());
+            last_output = out[0];
+            guard += 1;
+        }
+        assert!(handler.starving);
+        assert_eq!(telemetry.underrun_count.load(Ordering::Relaxed), 1);
+        assert!(
+            handler.fade_gain > 0.0 && handler.fade_gain < 1.0,
+            "欠载不能把增益瞬间归零（square-wave 台阶）"
+        );
+
+        for _ in 0..(FADE_FRAMES + 8) {
+            handler.fill(&mut out);
+            max_step = max_step.max((out[0] - last_output).abs());
+            last_output = out[0];
+        }
+        assert_eq!(handler.fade_gain, 0.0);
+        assert!(handler.priming, "淡到静音后重新进入预缓冲");
+
+        // 重新攒够 target：淡入同样从 0 起步，不是瞬间满音量。
+        {
+            let mut queue = fifo.lock().unwrap();
+            queue.extend(std::iter::repeat(1.0).take(8));
+        }
+        handler.fill(&mut out);
+        max_step = max_step.max((out[0] - last_output).abs());
+        assert!(!handler.priming);
+        assert!(handler.fade_gain <= FADE_STEP + f32::EPSILON);
+
+        // 整个欠载 / 恢复过程逐帧连续：没有任何一步超过 0.05（无爆音 / 无方波台阶）。
+        assert!(
+            max_step <= 0.05,
+            "欠载淡出 / 淡入出现跳变：max_step={max_step}"
+        );
+    }
+
+    #[test]
+    fn pi_asrc_drift_is_clamped_within_half_percent() {
+        let mut fast = PiController::default();
+        let mut slow = PiController::default();
+        for _ in 0..10_000 {
+            let high = fast.nudge(1_000_000, 100);
+            let low = slow.nudge(0, 100);
+            assert!(high.abs() <= MAX_RATE_NUDGE + 1e-12);
+            assert!(low.abs() <= MAX_RATE_NUDGE + 1e-12);
+            assert!(high > 0.0);
+            assert!(low < 0.0);
+        }
+
+        // 真正交给 ASRC 的步长也只允许偏离基准 ±0.5%。
+        let telemetry = Arc::new(Telemetry::default());
+        let fifo: Fifo = Arc::new(Mutex::new(VecDeque::new()));
+        let mut handler = OutputHandler::new(fifo.clone(), 1, 48_000, 48_000, 4, telemetry);
+        {
+            let mut queue = fifo.lock().unwrap();
+            queue.extend(std::iter::repeat(1.0).take(100_000));
+        }
+        let mut out = [0.0f32; 1];
+        handler.fill(&mut out);
+        let drift = (handler.step / handler.base_step) - 1.0;
+        assert!(drift.abs() <= MAX_RATE_NUDGE + 1e-9, "drift={drift}");
+    }
+
+    #[test]
+    fn buffer_profile_persists_and_normalizes() {
+        let root = std::env::temp_dir().join(format!(
+            "lunac-global-audio-profile-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        assert_eq!(normalize_buffer_profile("low-latency"), PROFILE_LOW_LATENCY);
+        assert_eq!(normalize_buffer_profile(" LowLatency "), PROFILE_LOW_LATENCY);
+        assert_eq!(normalize_buffer_profile("LOW_LATENCY"), PROFILE_LOW_LATENCY);
+        assert_eq!(normalize_buffer_profile("standard"), PROFILE_STANDARD);
+        assert_eq!(normalize_buffer_profile("nonsense"), PROFILE_STANDARD);
+
+        let status = set_mode(&root, false, None, Some("low-latency")).unwrap();
+        assert_eq!(status.buffer_profile, PROFILE_LOW_LATENCY);
+        assert_eq!(load_config(&root).buffer_profile, PROFILE_LOW_LATENCY);
+
+        // 未知档位回落到 standard，并真的落盘。
+        let status = set_mode(&root, false, None, Some("turbo")).unwrap();
+        assert_eq!(status.buffer_profile, PROFILE_STANDARD);
+        assert_eq!(load_config(&root).buffer_profile, PROFILE_STANDARD);
+
+        // 省略档位 = 保持当前值。
+        set_mode(&root, false, None, Some("lowLatency")).unwrap();
+        let status = set_mode(&root, false, None, None).unwrap();
+        assert_eq!(status.buffer_profile, PROFILE_LOW_LATENCY);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

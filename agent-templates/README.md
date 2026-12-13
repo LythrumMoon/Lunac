@@ -48,8 +48,9 @@ Lunac 根目录下的六个桶（CMD-047A）。路径一律从宿主注入的环
 
 - 技能 `key` = 目录名，小写 kebab-case（`code-review`、`sandbox-workspace`）；`SKILL.md` 的
   frontmatter 只认 `name` / `description` / `context` / `allowed-tools`，`description` 必填且要短。
-- 自定义工具的文件名用小写 snake_case（`system_info.json`、`weather.json`），`name` 与文件名一致；
-  工具名只用字母、数字、`-`、`_`。
+- 自定义工具的文件名用小写 snake_case，`name` 与文件名一致；工具名只用字母、数字、`-`、`_`。
+  （R2 起 `system_info.json` / `weather.json` / `image_pattern_analysis.json` 不再随包默认铺盘，
+  这些能力由编译进 `agent.exe` 的内置实现提供。）
 - **内置 MCP 读侧工具不带冗余的 `Tool` 后缀**：`ListMcpResources` / `ReadMcpResource` /
   `ListMcpPrompts` / `GetMcpPrompt`。旧的 `*Tool` 名字在分发层仍被识别，但只用于兼容，不会重新
   出现在工具表里。
@@ -72,8 +73,8 @@ Lunac 根目录下的六个桶（CMD-047A）。路径一律从宿主注入的环
 
 ## 五、随包内容
 
-发布脚本只从 `agent-templates/tools/` 取三个默认真名工具（`image_pattern_analysis.json`、
-`system_info.json`、`weather.json`）铺到安装目录的 `plugin-data\ai\extensions\`。8 个内置技能通过
-`include_str!` 编译进 `agent.exe` / `lunac_core.dll`，安装目录里**不再**铺 `skills\` 副本；本目录的
-`*.example` 与说明文档也不会进安装包。新增 / 修改随包内容后，按 `scripts\build-release-v2.ps1`
-的硬门槛复跑一次发布构建。
+R2 起 `extensions/local/` **不再随包**铺任何默认工具 JSON：8 个内置技能与默认工具实现都通过
+`include_str!` 编译进 `agent.exe` / `lunac_core.dll`，安装目录里不铺 `skills\` 副本，也不铺
+`system_info.json` / `weather.json` / `image_pattern_analysis.json`。本目录的 `*.example` 与说明
+文档同样不会进安装包。新增 / 修改随包内容后，按 `scripts\build-release-v2.ps1` 的硬门槛复跑一次
+发布构建。

@@ -22,10 +22,12 @@
 //!   · `no-server` 时返回 `servers` 候选名，便于模型 / 用户知道该装什么。
 
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// 默认等待预算（毫秒）。冷启动的 rust-analyzer 在中等项目上常要 10–20 s。
@@ -40,6 +42,11 @@ const MAX_MESSAGE_CHARS: usize = 300;
 const STDERR_TAIL_CHARS: usize = 600;
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
+/// M11：`Write` / `Edit` / `ApplyPatch` 落盘后等待增量诊断的硬上限（roadmap §11.2）。
+pub const LIVE_DIAG_BUDGET_MS: u64 = 500;
+/// 异步诊断缓存的有效期（超时降级时把上一次结果交给下一次读取）。
+const LIVE_DIAG_CACHE_TTL: Duration = Duration::from_secs(120);
+const LIVE_DIAG_BLOCK_LIMIT: usize = 20;
 
 /// 一个候选语言服务器：可执行名 + 启动参数。
 struct ServerCmd {
@@ -291,6 +298,111 @@ pub fn run(ctx: &crate::tools::Ctx, input: &Value) -> Result<String, String> {
             &candidates,
         )),
     }
+}
+
+/// M11：落盘后的**非阻塞**增量诊断（≤500 ms）。
+///
+/// 在后台线程跑一次最短 LSP 会话；调用方最多等 `budget_ms`，超时立刻返回 `None`
+/// —— 编辑结果先回给模型，诊断结果写进进程内缓存，供下一次读取（不阻塞写路径）。
+/// 没装服务器 / 扩展名不认识 / 服务器失败一律 `None`（fail-open，零报错）。
+pub fn live_diagnostics_block(
+    ctx: &crate::tools::Ctx,
+    raw_path: &str,
+    budget_ms: u64,
+) -> Option<String> {
+    let path = crate::tools::resolve_read_path(ctx, raw_path).ok()?;
+    let root = crate::tools::lsp_root(ctx);
+    let budget = Duration::from_millis(budget_ms.clamp(1, LIVE_DIAG_BUDGET_MS));
+    // 同一个文件已有后台诊断在跑：不重复 spawn，直接等这一轮的缓存。
+    {
+        let mut inflight = live_inflight().lock().ok()?;
+        if !inflight.insert(path.clone()) {
+            return cached_diagnostics(&path);
+        }
+    }
+    let worker_path = path.clone();
+    let (tx, rx) = mpsc::channel::<Option<String>>();
+    std::thread::spawn(move || {
+        let block = diagnose_block(&worker_path, &root, budget);
+        if let Some(block) = &block {
+            cache_diagnostics(&worker_path, block.clone());
+        }
+        if let Ok(mut inflight) = live_inflight().lock() {
+            inflight.remove(&worker_path);
+        }
+        let _ = tx.send(block);
+    });
+    match rx.recv_timeout(budget) {
+        Ok(block) => block,
+        // 超预算：非阻塞降级，编辑结果先走；诊断缓存留给下一次读取。
+        Err(_) => cached_diagnostics(&path),
+    }
+}
+
+fn live_inflight() -> &'static Mutex<HashSet<PathBuf>> {
+    static INFLIGHT: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    INFLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn live_cache() -> &'static Mutex<HashMap<PathBuf, (Instant, String)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, String)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_diagnostics(path: &Path, block: String) {
+    if let Ok(mut cache) = live_cache().lock() {
+        cache.insert(path.to_path_buf(), (Instant::now(), block));
+    }
+}
+
+fn cached_diagnostics(path: &Path) -> Option<String> {
+    let cache = live_cache().lock().ok()?;
+    let (at, block) = cache.get(path)?;
+    (at.elapsed() <= LIVE_DIAG_CACHE_TTL).then(|| block.clone())
+}
+
+/// 后台线程里真正跑的一次会话；只回 Error / Warning，组装成 `<live_diagnostics>`。
+fn diagnose_block(path: &Path, root: &Path, budget: Duration) -> Option<String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let spec = lang_for(&ext)?;
+    let (program, args) = find_server(&spec)?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut client = ProcClient::spawn(&program, &args, root).ok()?;
+    let root_uri = to_file_uri(root);
+    let uri = to_file_uri(path);
+    let session = run_session(
+        &mut client,
+        &root_uri,
+        &uri,
+        spec.language_id,
+        &text,
+        budget,
+    )
+    .ok()?;
+    let (converted, _total) = convert(&session.diagnostics, LIVE_DIAG_BLOCK_LIMIT);
+    let picked: Vec<Value> = converted
+        .into_iter()
+        .filter(|diag| matches!(diag.get("severity").and_then(Value::as_str), Some("error" | "warning")))
+        .collect();
+    if picked.is_empty() {
+        return None;
+    }
+    let mut out = String::from("<live_diagnostics>\n");
+    for diag in picked {
+        out.push_str(&format!(
+            "- {}:{}: {}: {}\n",
+            diag.get("line").and_then(Value::as_u64).unwrap_or(0),
+            diag.get("column").and_then(Value::as_u64).unwrap_or(0),
+            diag.get("severity").and_then(Value::as_str).unwrap_or("error"),
+            diag.get("message").and_then(Value::as_str).unwrap_or(""),
+        ));
+    }
+    out.push_str("</live_diagnostics>");
+    Some(out)
 }
 
 /// 失败详情 + stderr 尾巴（stderr 为空就原样返回详情）。
@@ -1161,6 +1273,7 @@ mod tests {
             memory_scope: crate::tools::MemoryScope::Global,
             skill_scope: None,
             read_cache: Default::default(),
+            read_ledger: Default::default(),
         }
     }
 }

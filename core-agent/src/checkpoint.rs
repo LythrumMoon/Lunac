@@ -25,11 +25,14 @@
 // 续跑后模型看到的内容就与真实文件不一致）。它落在本机模块数据目录，与 `chat.db`
 // 同级信任域；只在用户显式开启时才产生。
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::log;
 
@@ -502,6 +505,406 @@ fn prune(dir: &Path, keep: usize, keep_total: usize) {
     }
 }
 
+// ── M8：内容寻址文件快照 + 双快照回滚/分叉 ─────────────────────────────
+//
+// 落点固定为 `<root>/cache/checkpoints/<session_id>/`（**绝不写进用户工作区 `.git`**）：
+//   · `blobs/<sha256>`           —— 每个文件内容按哈希寻址，同一内容只存一份；
+//   · `snapshots/<ts>-<kind>-…`  —— 一份清单，记录当时每个文件的路径 / SHA-256 /
+//                                  是否存在，外加完整对话 JSON（回滚对话用）。
+//
+// 回滚前**必须先**调用 [`save_pre_rewind_snapshot`] 保存当前状态，支持撤销回滚。
+// 回滚只写清单里记过的文件；文件在快照时不存在则删除当前文件（恢复「不存在」状态）。
+
+/// 快照清单格式版本。
+pub const SNAPSHOT_VERSION: u32 = 1;
+/// 正常回合快照的 kind。
+pub const SNAPSHOT_KIND_TURN: &str = "turn";
+/// 回滚前保护快照的 kind。
+pub const SNAPSHOT_KIND_PRE_REWIND: &str = "pre-rewind";
+
+static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 一个文件在某份快照里的状态。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSnapshot {
+    /// 原始绝对路径。
+    pub path: String,
+    /// 内容 SHA-256；`existed == false` 时为 `None`。
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub existed: bool,
+}
+
+/// 一份回合快照（文件 + 对话）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TurnSnapshot {
+    pub version: u32,
+    pub session_id: String,
+    pub turn: u64,
+    pub created_at_ms: i64,
+    pub kind: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub files: Vec<FileSnapshot>,
+    /// 完整 chat 会话 JSON（`chat_history` 的 payload 形态）。双快照的另一半。
+    #[serde(default)]
+    pub chat: Option<Value>,
+    #[serde(default)]
+    pub chat_sha256: String,
+}
+
+/// 回滚预览里的一项文件差异。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FileDiff {
+    pub path: String,
+    pub target_sha256: Option<String>,
+    pub current_sha256: Option<String>,
+    pub existed_target: bool,
+    pub changed: bool,
+}
+
+pub fn sha256_bytes(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// 文件当前内容的 SHA-256；不存在 / 不是普通文件 = `None`。
+pub fn file_sha256(path: &Path) -> Option<String> {
+    fs::read(path).ok().map(|bytes| sha256_bytes(&bytes))
+}
+
+fn absolute_path(root: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    }
+}
+
+fn path_key(path: &Path) -> String {
+    let mut key = path.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        key = key.to_ascii_lowercase();
+    }
+    key
+}
+
+/// 某个会话的快照根：`<root>/cache/checkpoints/<session_id>/`。
+pub fn snapshot_session_dir(root: &Path, session_id: &str) -> PathBuf {
+    root.join("cache")
+        .join("checkpoints")
+        .join(sanitize(session_id))
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("建目录失败 {}: {error}", parent.display()))?;
+    }
+    let tmp = path.with_extension("m8tmp");
+    fs::write(&tmp, bytes)
+        .map_err(|error| format!("写临时文件失败 {}: {error}", tmp.display()))?;
+    if path.exists() {
+        fs::remove_file(path)
+            .map_err(|error| format!("替换旧文件失败 {}: {error}", path.display()))?;
+    }
+    fs::rename(&tmp, path).map_err(|error| format!("改名失败 {}: {error}", path.display()))
+}
+
+fn snapshot_file_name(kind: &str, turn: u64) -> String {
+    let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "{:013}-{}-{:06}-{:04}.json",
+        now_ms().max(0),
+        sanitize(kind),
+        turn,
+        seq % 10_000
+    )
+}
+
+fn record_snapshot(
+    root: &Path,
+    session_id: &str,
+    turn: u64,
+    kind: &str,
+    label: &str,
+    files: &[PathBuf],
+    chat: Option<&Value>,
+) -> Result<PathBuf, String> {
+    let dir = snapshot_session_dir(root, session_id);
+    let blobs = dir.join("blobs");
+    let snapshots = dir.join("snapshots");
+    fs::create_dir_all(&blobs)
+        .map_err(|error| format!("建快照 blob 目录失败 {}: {error}", blobs.display()))?;
+    fs::create_dir_all(&snapshots)
+        .map_err(|error| format!("建快照清单目录失败 {}: {error}", snapshots.display()))?;
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut entries: Vec<FileSnapshot> = Vec::new();
+    for raw in files {
+        let path = absolute_path(root, raw);
+        let key = path_key(&path);
+        if !seen.insert(key) {
+            continue;
+        }
+        let path_text = path.to_string_lossy().to_string();
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {
+                let bytes = fs::read(&path)
+                    .map_err(|error| format!("读快照源文件失败 {}: {error}", path.display()))?;
+                let sha = sha256_bytes(&bytes);
+                let blob = blobs.join(&sha);
+                if !blob.exists() {
+                    write_atomic(&blob, &bytes)?;
+                }
+                entries.push(FileSnapshot {
+                    path: path_text,
+                    sha256: Some(sha),
+                    size: bytes.len() as u64,
+                    existed: true,
+                });
+            }
+            _ => entries.push(FileSnapshot {
+                path: path_text,
+                sha256: None,
+                size: 0,
+                existed: false,
+            }),
+        }
+    }
+
+    let (chat_value, chat_sha256) = match chat {
+        Some(value) => {
+            let bytes = serde_json::to_vec(value)
+                .map_err(|error| format!("序列化对话快照失败: {error}"))?;
+            (Some(value.clone()), sha256_bytes(&bytes))
+        }
+        None => (None, String::new()),
+    };
+    let snapshot = TurnSnapshot {
+        version: SNAPSHOT_VERSION,
+        session_id: session_id.to_string(),
+        turn,
+        created_at_ms: now_ms(),
+        kind: kind.to_string(),
+        label: label.to_string(),
+        files: entries,
+        chat: chat_value,
+        chat_sha256,
+    };
+    let body = serde_json::to_vec_pretty(&snapshot)
+        .map_err(|error| format!("序列化快照清单失败: {error}"))?;
+    let path = snapshots.join(snapshot_file_name(kind, turn));
+    write_atomic(&path, &body)?;
+    log::info(format!(
+        "M8 snapshot {kind} wrote {} (turn {turn}, {} files)",
+        path.display(),
+        snapshot.files.len()
+    ));
+    Ok(path)
+}
+
+/// 记录一个正常回合快照。
+pub fn record_turn_snapshot(
+    root: &Path,
+    session_id: &str,
+    turn: u64,
+    files: &[PathBuf],
+    chat: Option<&Value>,
+) -> Result<PathBuf, String> {
+    record_snapshot(root, session_id, turn, SNAPSHOT_KIND_TURN, "", files, chat)
+}
+
+/// 回滚前保护快照（**必须在任何写盘之前调用**）。
+pub fn save_pre_rewind_snapshot(
+    root: &Path,
+    session_id: &str,
+    target_turn: u64,
+    files: &[PathBuf],
+    chat: Option<&Value>,
+) -> Result<PathBuf, String> {
+    record_snapshot(
+        root,
+        session_id,
+        target_turn,
+        SNAPSHOT_KIND_PRE_REWIND,
+        &format!("before rewind to turn {target_turn}"),
+        files,
+        chat,
+    )
+}
+
+fn read_snapshot(path: &Path) -> Result<TurnSnapshot, String> {
+    let body = fs::read_to_string(path)
+        .map_err(|error| format!("读快照清单失败 {}: {error}", path.display()))?;
+    let snapshot: TurnSnapshot = serde_json::from_str(&body)
+        .map_err(|error| format!("解析快照清单失败 {}: {error}", path.display()))?;
+    if snapshot.version != SNAPSHOT_VERSION {
+        return Err(format!(
+            "快照版本不兼容：{}（文件 v{}，当前 v{}）",
+            path.display(),
+            snapshot.version,
+            SNAPSHOT_VERSION
+        ));
+    }
+    Ok(snapshot)
+}
+
+fn manifest_paths(root: &Path, session_id: &str) -> Vec<PathBuf> {
+    let dir = snapshot_session_dir(root, session_id).join("snapshots");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// 列出某个会话的全部正常回合快照，按时间升序。
+pub fn list_turn_snapshots(root: &Path, session_id: &str) -> Vec<(PathBuf, TurnSnapshot)> {
+    let mut out = Vec::new();
+    for path in manifest_paths(root, session_id) {
+        let Ok(snapshot) = read_snapshot(&path) else {
+            continue;
+        };
+        if snapshot.kind == SNAPSHOT_KIND_TURN {
+            out.push((path, snapshot));
+        }
+    }
+    out.sort_by_key(|(path, snapshot)| (snapshot.created_at_ms, path.clone()));
+    out
+}
+
+/// 取指定 turn 的最新一份正常回合快照。
+pub fn latest_turn_snapshot(
+    root: &Path,
+    session_id: &str,
+    turn: u64,
+) -> Result<TurnSnapshot, String> {
+    list_turn_snapshots(root, session_id)
+        .into_iter()
+        .filter(|(_, snapshot)| snapshot.turn == turn)
+        .next_back()
+        .map(|(_, snapshot)| snapshot)
+        .ok_or_else(|| format!("会话 {session_id} 没有 turn {turn} 的快照"))
+}
+
+/// 对比快照与当前磁盘状态，返回受影响文件清单。
+pub fn preview_snapshot(snapshot: &TurnSnapshot) -> Vec<FileDiff> {
+    snapshot
+        .files
+        .iter()
+        .map(|file| {
+            let target = Path::new(&file.path);
+            let current_sha256 = file_sha256(target);
+            let changed = if file.existed {
+                current_sha256.as_deref() != file.sha256.as_deref()
+            } else {
+                target.exists()
+            };
+            FileDiff {
+                path: file.path.clone(),
+                target_sha256: file.sha256.clone(),
+                current_sha256,
+                existed_target: file.existed,
+                changed,
+            }
+        })
+        .collect()
+}
+
+/// 把一份快照里的文件逐字节写回工作区。
+pub fn restore_snapshot_files(root: &Path, snapshot: &TurnSnapshot) -> Result<usize, String> {
+    let blobs = snapshot_session_dir(root, &snapshot.session_id).join("blobs");
+    let mut restored = 0usize;
+    for file in &snapshot.files {
+        let target = PathBuf::from(&file.path);
+        if file.existed {
+            let sha = file
+                .sha256
+                .as_deref()
+                .ok_or_else(|| format!("快照缺少 {} 的 SHA-256", file.path))?;
+            let bytes = fs::read(blobs.join(sha))
+                .map_err(|error| format!("读快照 blob 失败 {}: {error}", sha))?;
+            if sha256_bytes(&bytes) != sha {
+                return Err(format!("快照 blob 校验失败：{}", file.path));
+            }
+            write_atomic(&target, &bytes)?;
+            restored += 1;
+        } else if target.exists() {
+            fs::remove_file(&target)
+                .map_err(|error| format!("删除快照时不存在文件失败 {}: {error}", target.display()))?;
+            restored += 1;
+        }
+    }
+    Ok(restored)
+}
+
+/// 把源会话 `<= upto_turn` 的回合快照复制给新会话（fork 独立可回滚）。
+pub fn clone_snapshots_upto(
+    root: &Path,
+    source_id: &str,
+    dest_id: &str,
+    upto_turn: u64,
+) -> Result<usize, String> {
+    let source_dir = snapshot_session_dir(root, source_id);
+    let dest_dir = snapshot_session_dir(root, dest_id);
+    let dest_blobs = dest_dir.join("blobs");
+    fs::create_dir_all(&dest_blobs)
+        .map_err(|error| format!("建 fork blob 目录失败 {}: {error}", dest_blobs.display()))?;
+    if let Ok(entries) = fs::read_dir(source_dir.join("blobs")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let name = path.file_name().unwrap_or_default();
+                let target = dest_blobs.join(name);
+                if !target.exists() {
+                    fs::copy(&path, &target).map_err(|error| {
+                        format!("复制 snapshot blob 失败 {}: {error}", path.display())
+                    })?;
+                }
+            }
+        }
+    }
+    let mut copied = 0usize;
+    for path in manifest_paths(root, source_id) {
+        let Ok(mut snapshot) = read_snapshot(&path) else {
+            continue;
+        };
+        if snapshot.kind != SNAPSHOT_KIND_TURN || snapshot.turn > upto_turn {
+            continue;
+        }
+        snapshot.session_id = dest_id.to_string();
+        let body = serde_json::to_vec_pretty(&snapshot)
+            .map_err(|error| format!("序列化 fork 快照失败: {error}"))?;
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("fork-snapshot.json");
+        let target = dest_dir.join("snapshots").join(file_name);
+        write_atomic(&target, &body)?;
+        copied += 1;
+    }
+    Ok(copied)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -766,5 +1169,130 @@ mod tests {
         let (effective, notes) = cp.tightest(&current);
         assert_eq!(effective.add_dirs, vec!["D:\\work".to_string()]);
         assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    fn gate_root(tag: &str) -> PathBuf {
+        let base = std::env::var("LUNAC_M8_GATE_ROOT")
+            .unwrap_or_else(|_| r"D:\Lunac-3\m8-gate".to_string());
+        let candidate = PathBuf::from(base).join(format!(
+            "checkpoint-{}-{}-{tag}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&candidate);
+        if fs::create_dir_all(&candidate).is_ok() {
+            return candidate;
+        }
+        let fallback = std::env::temp_dir().join(format!(
+            "lunac-checkpoint-snapshot-{}-{}-{tag}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&fallback);
+        fs::create_dir_all(&fallback).expect("create fallback snapshot root");
+        fallback
+    }
+
+    #[test]
+    fn content_addressed_snapshot_roundtrip_and_pre_rewind_backup() {
+        let root = gate_root("roundtrip");
+        let workspace = root.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let files: Vec<PathBuf> = (0..4)
+            .map(|index| workspace.join(format!("file-{index}.txt")))
+            .collect();
+
+        let chat1 = json!({
+            "id": "sess_m8",
+            "messages": [
+                {"role": "user", "content": "turn 1"},
+                {"role": "assistant", "content": "answer 1"}
+            ]
+        });
+        for (index, file) in files.iter().enumerate() {
+            fs::write(file, format!("turn-1-content-{index}")).unwrap();
+        }
+        let path1 = record_turn_snapshot(&root, "sess_m8", 1, &files, Some(&chat1)).unwrap();
+        assert!(path1.exists());
+
+        let chat2 = json!({
+            "id": "sess_m8",
+            "messages": [
+                {"role": "user", "content": "turn 1"},
+                {"role": "assistant", "content": "answer 1"},
+                {"role": "user", "content": "turn 2"},
+                {"role": "assistant", "content": "answer 2"}
+            ]
+        });
+        for (index, file) in files.iter().enumerate() {
+            fs::write(file, format!("turn-2-content-{index}")).unwrap();
+        }
+        record_turn_snapshot(&root, "sess_m8", 2, &files, Some(&chat2)).unwrap();
+        // Re-recording identical bytes must not create another blob.
+        record_turn_snapshot(&root, "sess_m8", 2, &files, Some(&chat2)).unwrap();
+
+        let turn1 = latest_turn_snapshot(&root, "sess_m8", 1).expect("turn 1 snapshot");
+        assert_eq!(turn1.chat.as_ref(), Some(&chat1), "chat snapshot must round-trip");
+        assert_eq!(turn1.files.len(), 4);
+        assert_eq!(
+            fs::read_dir(snapshot_session_dir(&root, "sess_m8").join("blobs"))
+                .unwrap()
+                .count(),
+            8,
+            "four distinct bodies per turn, identical re-recording reuses the same SHA-256 blobs"
+        );
+
+        // Current workspace matches turn 2, so turn 2 has no file diff.
+        let turn2 = latest_turn_snapshot(&root, "sess_m8", 2).expect("turn 2 snapshot");
+        assert!(preview_snapshot(&turn2).iter().all(|diff| !diff.changed));
+
+        for (index, file) in files.iter().enumerate() {
+            fs::write(file, format!("turn-3-content-{index}")).unwrap();
+        }
+        let preview = preview_snapshot(&turn1);
+        assert_eq!(preview.len(), 4);
+        assert!(preview.iter().all(|diff| diff.changed));
+
+        // Pre-rewind backup must be written before the restore mutates anything.
+        let chat3 = json!({"id": "sess_m8", "messages": [{"role": "user", "content": "turn 3"}]});
+        let backup = save_pre_rewind_snapshot(&root, "sess_m8", 1, &files, Some(&chat3))
+            .expect("pre-rewind snapshot");
+        assert!(backup.exists(), "pre-rewind backup must exist on disk");
+
+        let restored = restore_snapshot_files(&root, &turn1).expect("restore turn 1");
+        assert_eq!(restored, 4);
+        for (index, file) in files.iter().enumerate() {
+            assert_eq!(
+                fs::read_to_string(file).unwrap(),
+                format!("turn-1-content-{index}"),
+                "file {index} must be byte-exact"
+            );
+            assert_eq!(
+                file_sha256(file).unwrap(),
+                turn1.files[index].sha256.clone().unwrap(),
+                "SHA-256 must match the snapshot"
+            );
+        }
+
+        let copied = clone_snapshots_upto(&root, "sess_m8", "sess_fork", 1).unwrap();
+        assert_eq!(copied, 1, "fork copies only snapshots up to the requested turn");
+        assert!(latest_turn_snapshot(&root, "sess_fork", 1).is_ok());
+        assert!(latest_turn_snapshot(&root, "sess_fork", 2).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn snapshot_of_missing_file_restores_absence() {
+        let root = gate_root("missing");
+        let file = root.join("workspace").join("later.txt");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        record_turn_snapshot(&root, "sess_missing", 1, std::slice::from_ref(&file), None).unwrap();
+        fs::write(&file, b"created later").unwrap();
+        let snapshot = latest_turn_snapshot(&root, "sess_missing", 1).unwrap();
+        assert!(!snapshot.files[0].existed);
+        assert!(preview_snapshot(&snapshot)[0].changed);
+        restore_snapshot_files(&root, &snapshot).unwrap();
+        assert!(!file.exists(), "restoring a missing snapshot removes the file");
+        let _ = fs::remove_dir_all(&root);
     }
 }

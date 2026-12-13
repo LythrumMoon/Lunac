@@ -1,19 +1,25 @@
-//! 一次性、幂等、无损的旧目录迁移（CMD-091）：v1 / v2 -> v3 统一 5+1 布局。
+//! 一次性、幂等、无损的旧目录迁移（CMD-091 / R2）：v1 / v2 / v3 -> R2 严格布局。
 //!
-//! 目标布局（详见 `paths.rs`）：`config/`、`state/`、`extensions/`、`workspace/`、`cache/`，
-//! 外加 Flutter 引擎保留的 `data/`。迁移覆盖两代旧布局：
+//! 目标布局（详见 `paths.rs`）：`config/`、`state/`、`extensions/`、`workspace/`、
+//! `cache/`、`logs/`，外加 Flutter/Electron 引擎保留的 `data/`。迁移覆盖三代旧布局：
 //!
+//! - **v3（CMD-091）**：`cache/logs`、`cache/downloads`、`cache/agent-*/worktrees`、
+//!   扁平 `config/*.json`、`workspace/workspace`
 //! - **v2**：`runtime/`、`plugin-data/`、`plugins/`、`sandbox/`、`temp/`
 //! - **v1**：`Modules/`、`ModuleData/`、`skills/`、`tools/`、`prompts/`、`temp/`
 //!
-//! 三条硬规矩：
+//! 四条硬规矩：
 //!
 //! 1. **永不覆盖**：目标已存在就保留源文件不动（宁可留垃圾，也不丢用户数据）；
-//! 2. **幂等**：进程内 `OnceLock` + 落盘标记 `<root>/state/.layout-v3-migrated`，跑过就不再跑；
+//! 2. **幂等**：进程内 `OnceLock` + 落盘标记 `<root>/state/.layout-r2-migrated`，
+//!    跑过就不再跑；旧 v3 标记不会挡住 R2 的二次收口；
 //! 3. **只读样例不搬**：`README.md` / `panel-templates.md` / `_example` / `*.example`
-//!    是随包模板，留在原处当只读参考。
+//!    是随包模板，留在原处当只读参考；
+//! 4. **不再回流旧目录**：迁移完成后任何写者只写新布局，`ModuleData/` / `runtime/`
+//!    只作为只读来源存在。
 //!
-//! `config/ai.json` **永不移动、永不改写**。
+//! `config/ai.json` **永不移动、永不改写**（凭据文件）；其余扁平 `config/*.json`
+//! 会按插件归属无损迁入 `config/{app,ai,music,tuning,pet}/`。
 //!
 //! 每个条目报 `{moved, conflicts, skipped}`；冲突清单会写进标记文件，便于事后排查。
 
@@ -25,8 +31,8 @@ use crate::paths;
 /// 迁移只跑一次（进程内）。
 static MIGRATED: OnceLock<()> = OnceLock::new();
 
-/// 迁移标记里的版本号。
-const LAYOUT_VERSION: u32 = 3;
+/// 迁移标记里的版本号（R2 = 4）。
+const LAYOUT_VERSION: u32 = 4;
 
 /// 随包模板：不搬（用户可能改过，也可能没改过，留着当参考更安全）。
 const SKIP_NAMES: &[&str] = &[
@@ -87,23 +93,76 @@ pub fn run(root: &Path) -> Report {
             move_file(&src, &dest, &mut report);
         }
     }
+    // R2：扁平 `config/*.json` 按插件归属无损迁入 `config/<group>/`。
+    // `config/ai.json` 是唯一例外（凭据文件，永不移动）。
+    for (name, group) in config_pairs() {
+        let src = paths::config_legacy_path(root, name);
+        let dest = paths::config_file_path(root, group, name);
+        if src.is_file() {
+            move_file(&src, &dest, &mut report);
+        }
+    }
     for (src, dest) in dir_pairs(root) {
         if src.is_dir() {
             merge_dir(&src, &dest, &mut report, "");
         }
     }
     migrate_plugin_data_children(root, &mut report);
+    migrate_agent_slot_leftovers(root, &mut report);
     migrate_temp_leftovers(root, &mut report);
 
-    // v2 旧标记（`runtime/layout.v2.json`）已被 v3 标记取代；不删掉它会挡住
-    // `runtime/` 空目录裁剪。它是内部标记，不是用户数据。
-    let old_marker = paths::legacy_runtime_dir(root).join("layout.v2.json");
-    if old_marker.is_file() {
-        let _ = std::fs::remove_file(&old_marker);
+    // v2 / v3 旧标记都不是用户数据；留着只会误导读盘逻辑。
+    for old in [
+        paths::legacy_runtime_dir(root).join("layout.v2.json"),
+        paths::state_dir(root).join(".layout-v3-migrated"),
+    ] {
+        if old.is_file() {
+            let _ = std::fs::remove_file(&old);
+        }
     }
 
     report.pruned_dirs = prune_empty(root);
     report
+}
+
+/// 扁平配置 -> 分类目录的归属表。
+///
+/// `ai.json` 故意不在表里：它是**永不移动**的凭据文件。
+fn config_pairs() -> Vec<(&'static str, &'static str)> {
+    vec![
+        // app：宿主外壳 / 外观 / 热键 / 搜索 / 更新 / 权限 / 代理
+        ("hotkey.json", "app"),
+        ("search.json", "app"),
+        ("mascot.json", "app"),
+        ("appearance.json", "app"),
+        ("update.json", "app"),
+        ("permissions.json", "app"),
+        ("hooks.json", "app"),
+        ("proxy.json", "app"),
+        // ai：人格 / 对话 / MCP / 定价（凭据 ai.json 留在根）
+        ("persona.md", "ai"),
+        ("personas.json", "ai"),
+        ("chat.json", "ai"),
+        ("mcp.json", "ai"),
+        ("mcp-tokens.json", "ai"),
+        ("mcp-trusted.json", "ai"),
+        ("pricing.json", "ai"),
+        // music
+        ("music.json", "music"),
+        ("music-queues.json", "music"),
+        // tuning
+        ("tuning.json", "tuning"),
+        ("spatial.json", "tuning"),
+        ("mic_pipeline.json", "tuning"),
+        ("soundboard.json", "tuning"),
+        ("voiceprint.json", "tuning"),
+        ("voice_fx.json", "tuning"),
+        ("global_audio.json", "tuning"),
+        // pet
+        ("pet-persona.md", "pet"),
+        ("pet-voice.json", "pet"),
+        ("pet.json", "pet"),
+    ]
 }
 
 /// 目录级搬家表：旧的整棵树 → 新的桶（按顺序执行，先细后粗）。
@@ -115,7 +174,19 @@ fn dir_pairs(root: &Path) -> Vec<(PathBuf, PathBuf)> {
     let ext = paths::ai_extensions_dir(root);
     let media = paths::media_cache_dir(root);
     let state = paths::state_dir(root);
+    let cache = paths::cache_dir(root);
+    let workspace = paths::sandbox_dir(root);
+    let default_ws = paths::sandbox_workspace_dir(root);
+    let downloads = paths::extensions_downloads_dir(root);
+    let sandbox = paths::legacy_sandbox_dir(root);
     vec![
+        // ── R2：v3 缓存桶收口（先把子目录摘走，再处理父目录） ─────
+        (cache.join("logs"), paths::logs_dir(root)),
+        (cache.join("downloads"), downloads.clone()),
+        // ── R2：workspace/workspace -> workspace/default ─────────
+        (workspace.join("workspace"), default_ws.clone()),
+        (pd.join("sandbox").join("workspace"), default_ws.clone()),
+        (sandbox.join("workspace"), default_ws.clone()),
         // ── v2：插件安装桶 / 工作区 / 运行时 ──────────────────────
         (paths::legacy_v2_plugins_dir(root), paths::plugins_dir(root)),
         (rt.join("launcher"), paths::launcher_dir(root)),
@@ -147,9 +218,9 @@ fn dir_pairs(root: &Path) -> Vec<(PathBuf, PathBuf)> {
             paths::webview2_cache_dir(root),
         ),
         (pd.join("pet"), paths::plugin_data_of(root, "pet")),
-        (pd.join("sandbox"), paths::sandbox_dir(root)),
+        (pd.join("sandbox"), workspace.clone()),
         (pd.join("ai"), paths::ai_data_dir(root)),
-        (paths::legacy_sandbox_dir(root), paths::sandbox_dir(root)),
+        (sandbox.clone(), workspace.clone()),
         // ── v1：Modules / ModuleData ─────────────────────────────
         (paths::legacy_plugins_dir(root), paths::plugins_dir(root)),
         (md.join("plugins"), paths::plugin_data_dir(root)),
@@ -191,24 +262,20 @@ fn dir_pairs(root: &Path) -> Vec<(PathBuf, PathBuf)> {
         (paths::legacy_tools_dir(root), ext.clone()),
         (paths::legacy_prompts_dir(root), paths::ai_prompts_dir(root)),
         // ── v1 `temp/`（v2 的剩余 temp 由动态兜底处理） ─────────
-        (
-            temp.join("transStorage"),
-            paths::sandbox_workspace_dir(root),
-        ),
+        (temp.join("transStorage"), default_ws),
         (
             temp.join("change-review"),
             paths::change_review_dir(root),
         ),
         (temp.join("logs"), paths::logs_dir(root)),
+        (temp.join("tool-outputs"), paths::tool_outputs_dir(root)),
+        (temp.join("worktrees"), paths::worktrees_dir(root)),
         (temp.join("music-covers"), media.join("music-covers")),
         (temp.join("webm-audio"), media.join("webm-audio")),
         (temp.join("pet-tts"), media.join("pet-tts")),
         (temp.join("clipboard"), media.join("clipboard")),
         (temp.join("app-preview"), media.join("app-preview")),
-        (
-            temp.join("downloads"),
-            paths::downloads_cache_dir(root),
-        ),
+        (temp.join("downloads"), downloads),
         (
             temp.join("pet-agent").join("logs"),
             paths::agent_slot_logs_dir(root, "pet"),
@@ -218,7 +285,6 @@ fn dir_pairs(root: &Path) -> Vec<(PathBuf, PathBuf)> {
             paths::agent_slot_logs_dir(root, "side"),
         ),
         (root.join("themes"), paths::themes_dir(root)),
-        (temp.join("worktrees"), paths::worktrees_dir(root)),
         (temp.join("update"), paths::update_cache_dir(root)),
     ]
 }
@@ -266,6 +332,30 @@ fn file_pairs(root: &Path) -> Vec<(PathBuf, PathBuf)> {
         (
             md.join("custom").join("app_registry.json"),
             paths::app_registry_path(root),
+        ),
+        // R2：插件持久状态从 `ModuleData/` 单文件迁出，宿主此后只写 `state/<id>/`。
+        // 必须先于整目录合并，否则会被并进 `state/apps/<id>/`。
+        (md.join("pet").join("pet-state.json"), paths::pet_state_path(root)),
+        (
+            md.join("proxy").join("proxy-state.json"),
+            paths::proxy_state_path(root),
+        ),
+        (
+            md.join("music").join("music-state.json"),
+            paths::music_state_path(root),
+        ),
+        // v3 旧落点同样收口（同一文件名的两代路径）。
+        (
+            paths::plugin_data_of(root, "pet").join("pet-state.json"),
+            paths::pet_state_path(root),
+        ),
+        (
+            paths::plugin_data_of(root, "proxy").join("proxy-state.json"),
+            paths::proxy_state_path(root),
+        ),
+        (
+            paths::plugin_data_of(root, "music").join("music-state.json"),
+            paths::music_state_path(root),
         ),
     ];
 
@@ -331,6 +421,58 @@ fn migrate_plugin_data_children(root: &Path, report: &mut Report) {
         } else if src.is_file() {
             move_file(&src, &dest, report);
         }
+    }
+}
+
+/// v3 `cache/agent-<slot>/{logs,worktrees,tool-outputs,images}` 动态兜底。
+///
+/// 槽位名是运行期才出现的（`main` / `pet` / `side` / `chat<N>`），无法写进静态表，
+/// 所以按目录名解析后逐项迁出：
+/// - `logs/` -> `<root>/logs/agent-<slot>/`
+/// - `worktrees/` -> `<root>/workspace/worktrees/agent-<slot>/`
+/// - `tool-outputs/` -> `<root>/cache/tool-outputs/agent-<slot>/`
+/// - `images/` -> `<root>/cache/media/agent-<slot>/images/`
+fn migrate_agent_slot_leftovers(root: &Path, report: &mut Report) {
+    let cache = paths::cache_dir(root);
+    let entries = match std::fs::read_dir(&cache) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(slot) = name.strip_prefix("agent-") else {
+            continue;
+        };
+        if slot.is_empty() || !entry.path().is_dir() {
+            continue;
+        }
+        let slot_cache = entry.path();
+        let moves = [
+            (
+                slot_cache.join("logs"),
+                paths::agent_slot_logs_dir(root, slot),
+            ),
+            (
+                slot_cache.join("worktrees"),
+                paths::agent_slot_worktrees_dir(root, slot),
+            ),
+            (
+                slot_cache.join("tool-outputs"),
+                paths::agent_slot_tool_outputs_dir(root, slot),
+            ),
+            (
+                slot_cache.join("images"),
+                paths::agent_slot_images_dir(root, slot),
+            ),
+        ];
+        for (src, dest) in moves {
+            if src.is_dir() {
+                merge_dir(&src, &dest, report, "");
+                // 逐槽等值裁剪：搬空的旧子目录不留在 cache/ 里。
+                let _ = prune_tree(&src);
+            }
+        }
+        let _ = prune_tree(&slot_cache);
     }
 }
 
@@ -430,6 +572,11 @@ fn prune_empty(root: &Path) -> usize {
         paths::legacy_prompts_dir(root),
         // `themes/` 也搬进 `state/themes`，旧的空了就该清掉。
         root.join("themes"),
+        // R2：从 cache/ 迁出的旧子目录，空了就裁掉。
+        paths::cache_dir(root).join("logs"),
+        paths::cache_dir(root).join("downloads"),
+        // v3 的 workspace/workspace 也收口到 workspace/default。
+        paths::sandbox_dir(root).join("workspace"),
     ];
     for dir in candidates {
         pruned += prune_tree(&dir);
@@ -468,7 +615,7 @@ fn prune_tree(dir: &Path) -> usize {
     removed
 }
 
-/// 落盘标记：`<root>/state/.layout-v3-migrated`（存在即「已迁移」）。
+/// 落盘标记：`<root>/state/.layout-r2-migrated`（存在即「已迁移」）。
 fn write_marker(root: &Path, report: &Report) {
     let path = paths::layout_marker_path(root);
     if let Some(parent) = path.parent() {
@@ -581,10 +728,10 @@ mod tests {
         assert!(tmp.path().join("extensions/market/v1-demo/lunac-plugin.json").is_file());
 
         // workspace/ + cache/
-        assert!(tmp.path().join("workspace/workspace/out.png").is_file());
+        assert!(tmp.path().join("workspace/default/out.png").is_file());
         assert!(tmp.path().join("workspace/scratch/a.txt").is_file());
         assert!(tmp.path().join("cache/webview2/Cache/x").is_file());
-        assert!(tmp.path().join("cache/downloads/x.part").is_file());
+        assert!(tmp.path().join("extensions/downloads/x.part").is_file());
         assert_eq!(
             std::fs::read_to_string(tmp.path().join("cache/unknown-cache/y")).unwrap(),
             "y"
@@ -738,7 +885,7 @@ mod tests {
         tmp.write("temp/transStorage/job-1/out.png", "png");
         tmp.write("temp/change-review/turn-0001.meta", "{}");
         run(tmp.path());
-        assert!(tmp.path().join("workspace/workspace/job-1/out.png").is_file());
+        assert!(tmp.path().join("workspace/default/job-1/out.png").is_file());
         assert!(tmp.path().join("workspace/change-review/turn-0001.meta").is_file());
     }
 
@@ -785,7 +932,7 @@ mod tests {
     fn marker_file_short_circuits_everything() {
         let tmp = Tmp::new("marker");
         tmp.write("ModuleData/memo/memo.json", "[]");
-        tmp.write("state/.layout-v3-migrated", "{\"version\":3}");
+        tmp.write("state/.layout-r2-migrated", "{\"version\":4}");
         let report = run(tmp.path());
         assert!(report.already_done);
         assert_eq!(report.moved, 0);
@@ -815,13 +962,115 @@ mod tests {
     }
 
     #[test]
+    fn r2_flat_configs_move_into_plugin_groups_but_ai_json_stays() {
+        let tmp = Tmp::new("r2-config");
+        tmp.write("config/ai.json", "{\"key\":\"keep\"}");
+        tmp.write("config/hotkey.json", "{}");
+        tmp.write("config/appearance.json", "{}");
+        tmp.write("config/persona.md", "# persona");
+        tmp.write("config/personas.json", "{}");
+        tmp.write("config/music.json", "{}");
+        tmp.write("config/tuning.json", "{}");
+        tmp.write("config/pet-voice.json", "{}");
+        tmp.write("config/pet-persona.md", "# pet");
+        run(tmp.path());
+
+        for rel in [
+            "config/app/hotkey.json",
+            "config/app/appearance.json",
+            "config/ai/persona.md",
+            "config/ai/personas.json",
+            "config/music/music.json",
+            "config/tuning/tuning.json",
+            "config/pet/pet-voice.json",
+            "config/pet/pet-persona.md",
+        ] {
+            assert!(tmp.path().join(rel).is_file(), "missing {rel}");
+        }
+        assert!(
+            tmp.path().join("config/ai.json").is_file(),
+            "config/ai.json 是凭据文件，永不移动"
+        );
+        for rel in [
+            "config/hotkey.json",
+            "config/appearance.json",
+            "config/persona.md",
+            "config/music.json",
+            "config/tuning.json",
+        ] {
+            assert!(!tmp.path().join(rel).exists(), "{rel} 应已迁走");
+        }
+    }
+
+    #[test]
+    fn r2_v3_cache_logs_downloads_and_worktrees_leave_cache() {
+        let tmp = Tmp::new("r2-cache");
+        tmp.write("cache/logs/today.log", "log");
+        tmp.write("cache/downloads/plugin.part", "part");
+        tmp.write("cache/agent-main/logs/agent.log", "agent");
+        tmp.write("cache/agent-main/worktrees/job/.git", "gitdir");
+        tmp.write("cache/agent-main/tool-outputs/out.log", "full");
+        tmp.write("cache/agent-main/images/pic.png", "png");
+        tmp.write("workspace/workspace/old.txt", "old");
+
+        run(tmp.path());
+
+        assert!(tmp.path().join("logs/today.log").is_file());
+        assert!(tmp.path().join("extensions/downloads/plugin.part").is_file());
+        assert!(tmp.path().join("logs/agent-main/agent.log").is_file());
+        assert!(tmp
+            .path()
+            .join("workspace/worktrees/agent-main/job/.git")
+            .is_file());
+        assert!(tmp
+            .path()
+            .join("cache/tool-outputs/agent-main/out.log")
+            .is_file());
+        assert!(tmp
+            .path()
+            .join("cache/media/agent-main/images/pic.png")
+            .is_file());
+        assert!(tmp.path().join("workspace/default/old.txt").is_file());
+        for gone in [
+            "cache/logs",
+            "cache/downloads",
+            "cache/agent-main/logs",
+            "cache/agent-main/worktrees",
+            "workspace/workspace",
+        ] {
+            assert!(!tmp.path().join(gone).exists(), "{gone} 应被搬空并裁剪");
+        }
+    }
+
+    #[test]
+    fn r2_module_data_state_files_move_to_state_plugin_buckets() {
+        let tmp = Tmp::new("r2-state");
+        tmp.write("ModuleData/pet/pet-state.json", "{\"pet\":true}");
+        tmp.write("ModuleData/proxy/proxy-state.json", "{\"proxy\":true}");
+        tmp.write("ModuleData/music/music-state.json", "{\"music\":true}");
+        tmp.write("ModuleData/pet/lunac.pet.v1.json", "{}");
+
+        run(tmp.path());
+
+        assert!(tmp.path().join("state/pet/pet-state.json").is_file());
+        assert!(tmp.path().join("state/proxy/proxy-state.json").is_file());
+        assert!(tmp.path().join("state/music/music-state.json").is_file());
+        // 其余桌宠资产仍进 KV 桶。
+        assert!(tmp
+            .path()
+            .join("state/apps/pet/lunac.pet.v1.json")
+            .is_file());
+        assert!(!tmp.path().join("ModuleData").exists());
+    }
+
+    #[test]
     fn migrate_once_writes_marker_and_is_reentrant() {
         let tmp = Tmp::new("once");
         tmp.write("ModuleData/memo/memo.json", "[]");
         // 直接验标记写入（进程内 OnceLock 已被别的测试占住，所以只测 write_marker）。
         let report = run(tmp.path());
         write_marker(tmp.path(), &report);
-        let marker = tmp.path().join("state/.layout-v3-migrated");
+        let marker = tmp.path().join("state/.layout-r2-migrated");
         assert!(marker.is_file());
         let text = std::fs::read_to_string(&marker).unwrap();
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();

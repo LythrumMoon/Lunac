@@ -12,12 +12,13 @@
  * and opens the file (or toggles the folder); modifier clicks only select.
  */
 
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 
 import {
   isPathInsideWorkspace,
   workspaceAncestorDirectories,
 } from "../chat/ChatStream";
+import type { SummaryTurnInput } from "../chat/sessionSummary";
 
 /**
  * Tree layout that must survive a relaunch.
@@ -67,6 +68,12 @@ export interface WorkspaceSession {
   id: string;
   title: string;
   files: WorkspaceFile[];
+  /**
+   * Real per-turn transcript, when the caller has it. The 会话摘要 tree turns
+   * this into one level-2 row per turn; without it the tree falls back to a
+   * single row holding the session's files.
+   */
+  turns?: readonly SummaryTurnInput[];
 }
 
 export interface WorkspaceProject {
@@ -151,6 +158,139 @@ function normalizePath(path: string): string {
 export function fileName(path: string): string {
   const parts = normalizePath(path).split("/").filter(Boolean);
   return parts[parts.length - 1] ?? path;
+}
+
+/**
+ * Narrow-pane tree geometry.
+ *
+ * A 11px step keeps the name column readable in a 240px tree, and the total
+ * inset stops growing at 48px (depth >= 5) so arbitrary nesting can never
+ * squeeze the filename under ~110px or push a horizontal scrollbar out.
+ */
+export const TREE_INDENT_STEP_PX = 12;
+export const TREE_MAX_INDENT_PX = 48;
+/** Upper bound for a single-child chain fold, so a pathological tree stops. */
+export const TREE_MAX_CHAIN_LINKS = 32;
+
+/** Left inset for a row at `depth` (1 = direct child of the visible root). */
+export function treeIndentForDepth(depth: number): number {
+  const level = Math.max(0, depth - 1);
+  return Math.min(level * TREE_INDENT_STEP_PX, TREE_MAX_INDENT_PX);
+}
+
+/** Full path + human-readable size for the row tooltip (metadata may hide). */
+export function treeRowTitle(path: string, size?: number): string {
+  const label = formatFileSize(size);
+  return label ? `${path} · ${label}` : path;
+}
+
+export interface CompactedChain {
+  /** Deepest directory folded into this row; children render from here. */
+  path: string;
+  /** Display label, e.g. `_attic / app-flutter-archive`. */
+  name: string;
+  /** Every directory folded into the row, shallowest first. */
+  paths: string[];
+}
+
+/**
+ * Fold `a / b / c` into a single row while each expanded directory holds
+ * exactly one subdirectory and no files. Saves one indent level per folded
+ * link, which is the cheapest width a deep tree can buy back.
+ */
+export function compactDirectoryChain(
+  start: { path: string; name: string },
+  childrenOf: (path: string) => readonly WorkspaceDirectoryEntry[] | undefined,
+  isExpanded: (path: string) => boolean,
+): CompactedChain {
+  const chain: CompactedChain = { path: start.path, name: start.name, paths: [start.path] };
+  let current = start;
+  for (let guard = 0; guard < TREE_MAX_CHAIN_LINKS; guard += 1) {
+    // Only the row's own folder has to be open: the deeper links are folded
+    // into this row, so they are never shown (and never need their own state).
+    if (current.path === start.path && !isExpanded(current.path)) {
+      break;
+    }
+    const children = childrenOf(current.path);
+    if (!children || children.length !== 1 || !children[0].isDir) {
+      break;
+    }
+    const [only] = children;
+    chain.path = only.path;
+    chain.name = `${chain.name} / ${only.name}`;
+    chain.paths.push(only.path);
+    current = { path: only.path, name: only.name };
+  }
+  return chain;
+}
+
+/**
+ * Directories whose listing has to be prefetched so a single-child chain can
+ * fold all the way: the walk needs data for each link even though no row is
+ * ever rendered for it. Capped by `TREE_MAX_CHAIN_LINKS`.
+ */
+export function chainPrefetchTargets(
+  path: string,
+  childrenOf: (path: string) => readonly WorkspaceDirectoryEntry[] | undefined,
+): string[] {
+  const targets: string[] = [];
+  const seen = new Set<string>([path]);
+  let current = path;
+  for (let guard = 0; guard < TREE_MAX_CHAIN_LINKS; guard += 1) {
+    const children = childrenOf(current);
+    if (children === undefined) {
+      // Unknown listing: fetching it is what continues (or ends) the chain.
+      targets.push(current);
+      return targets;
+    }
+    if (children.length !== 1 || !children[0].isDir) {
+      return targets;
+    }
+    const only = children[0].path;
+    if (seen.has(only)) {
+      return targets;
+    }
+    seen.add(only);
+    current = only;
+  }
+  return targets;
+}
+
+export interface TreeBreadcrumb {
+  path: string;
+  name: string;
+  /** Deepest crumb (the current drill root) is not a navigation target. */
+  current: boolean;
+}
+
+/**
+ * `工作区 / lib / modules` style trail from the workspace root down to the
+ * drilled folder. Empty when no drill-down is active.
+ */
+export function treeBreadcrumb(
+  workspaceRoot: string,
+  drillPath: string,
+): TreeBreadcrumb[] {
+  const base = normalizePath(workspaceRoot);
+  const target = normalizePath(drillPath);
+  if (!base || !target || target === base) {
+    return [];
+  }
+  if (!target.startsWith(`${base}/`)) {
+    return [];
+  }
+  const segments = target.slice(base.length).split("/").filter(Boolean);
+  const crumbs: TreeBreadcrumb[] = [{ path: base, name: "工作区", current: false }];
+  let current = base;
+  for (const segment of segments) {
+    current = `${current}/${segment}`;
+    crumbs.push({ path: current, name: segment, current: false });
+  }
+  const last = crumbs[crumbs.length - 1];
+  if (last) {
+    last.current = true;
+  }
+  return crumbs;
 }
 
 export function sortDirectoryEntries(
@@ -293,6 +433,8 @@ export function WorkspaceTree({
   const [anchor, setAnchor] = useState<string | null>(null);
   const [context, setContext] = useState<TreeContextState | null>(null);
   const [highlightedPath, setHighlightedPath] = useState("");
+  /** Drill-down root: a temporary visual root, reset by the breadcrumb. */
+  const [drillPath, setDrillPath] = useState("");
   const rowsRef = useRef<HTMLDivElement | null>(null);
   const viewRequestRef = useRef(0);
   const focusNonceRef = useRef(0);
@@ -303,12 +445,17 @@ export function WorkspaceTree({
   }, [projectRoot, projects]);
   const rootName = projects.find((project) => normalizePath(project.workspace ?? "") === root)?.name
     || (root ? fileName(root) : "工作区");
+  const drillRoot = drillPath && root && drillPath !== root ? drillPath : "";
+  const activeRoot = drillRoot || root;
+  const activeRootName = drillRoot ? fileName(drillRoot) : rootName;
+  const breadcrumbs = useMemo(() => treeBreadcrumb(root, drillRoot), [root, drillRoot]);
 
   useEffect(() => {
     setExpandedFolders(new Set());
     setFolderChildren({});
     setLoadingFolders(new Set());
     setHighlightedPath("");
+    setDrillPath("");
   }, [root]);
 
   /** Harness requests (`挂载到额外` / typed directory nav) force a view. */
@@ -406,18 +553,62 @@ export function WorkspaceTree({
   };
 
   /**
+   * `聚焦`: make a folder the temporary visual root so its subtree starts at
+   * indent 0 instead of seven levels deep. The breadcrumb walks back up.
+   */
+  const focusDirectory = (path: string) => {
+    const target = normalizePath(path);
+    if (!target || !root || target === root) {
+      setDrillPath("");
+      return;
+    }
+    if (!isPathInsideWorkspace(target, root)) {
+      return;
+    }
+    setDrillPath(target);
+    setSelection(new Set());
+    setAnchor(null);
+    setHighlightedPath("");
+    setExpandedFolders((current) => new Set(current).add(target));
+    if (!folderChildren[target]) {
+      void loadFolder(target);
+    }
+  };
+
+  /**
    * `全部文件` lists the workspace root's immediate children right away, so the
    * root listing is fetched as soon as that tab is active (and re-fetched after
    * a workspace switch) - not only when the user clicks the root node.
    */
   useEffect(() => {
-    if (view === "all" && root && loadDirectory) {
-      void loadFolder(root);
+    if (view === "all" && activeRoot && loadDirectory) {
+      void loadFolder(activeRoot);
     }
     // `loadFolder` is re-created every render; the inputs that matter are the
     // view, the root and the loader itself.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view, root, loadDirectory]);
+  }, [view, activeRoot, loadDirectory]);
+
+  /**
+   * Compact folders need the listing of every link in a single-child chain
+   * before the row can read `a / b / c`, so the chain is fetched eagerly. The
+   * walk stops at the first branching folder and is bounded by
+   * `TREE_MAX_CHAIN_LINKS`, and `loadFolder` is a no-op for known folders.
+   */
+  useEffect(() => {
+    if (view !== "all" || !activeRoot || !loadDirectory) {
+      return;
+    }
+    const starts = [activeRoot, ...expandedFolders];
+    for (const start of starts) {
+      for (const target of chainPrefetchTargets(start, (path) => folderChildren[path])) {
+        void loadFolder(target);
+      }
+    }
+    // `loadFolder` is re-created every render; the inputs that matter are the
+    // expanded set, the loaded listings and the loader itself.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, activeRoot, expandedFolders, folderChildren, loadDirectory]);
 
   /**
    * Wave 5.3 directory navigation: switch to `全部文件`, fetch + expand every
@@ -564,7 +755,7 @@ export function WorkspaceTree({
     if (view === "all") {
       // The root's children are always on screen, so they seed the order even
       // when the workspace root node itself is collapsed.
-      for (const entry of folderChildren[root] ?? []) {
+      for (const entry of folderChildren[activeRoot] ?? []) {
         flat.push(entry.path);
       }
       const walk = (parent: string) => {
@@ -575,8 +766,8 @@ export function WorkspaceTree({
           }
         }
       };
-      if (root) {
-        walk(root);
+      if (activeRoot) {
+        walk(activeRoot);
       }
       return flat;
     }
@@ -599,10 +790,16 @@ export function WorkspaceTree({
     }
   };
 
-  const rowProps = (path: string, isDir: boolean) => ({
+  const rowProps = (path: string, isDir: boolean, chainPaths?: readonly string[]) => ({
     "data-selected": selection.has(path) ? "true" : "false",
+    // A folded chain owns several directories: highlighting any link lights the
+    // single row that now represents it.
     "data-highlighted":
-      highlightedPath && normalizePath(path) === highlightedPath ? "true" : undefined,
+      highlightedPath
+      && (normalizePath(path) === highlightedPath
+        || (chainPaths ?? []).some((item) => normalizePath(item) === highlightedPath))
+        ? "true"
+        : undefined,
     onContextMenu: (event: { preventDefault: () => void; clientX: number; clientY: number }) => {
       event.preventDefault();
       setSelection((current) => (current.has(path) ? current : new Set([path])));
@@ -619,6 +816,16 @@ export function WorkspaceTree({
     const entries = folderChildren[parent] ?? [];
     return entries.map((entry) => {
       const open = expandedFolders.has(entry.path);
+      // Single-child directory chains collapse into one row, one indentation
+      // level instead of four (`_attic / app-flutter-archive`).
+      const chain: CompactedChain = entry.isDir
+        ? compactDirectoryChain(
+          entry,
+          (path) => folderChildren[path],
+          (path) => expandedFolders.has(path),
+        )
+        : { path: entry.path, name: entry.name, paths: [entry.path] };
+      const canFocus = entry.isDir && entry.path !== activeRoot;
       return (
         <div key={entry.path} className="lunac-workspace-tree__group">
           <button
@@ -627,9 +834,11 @@ export function WorkspaceTree({
             data-level={entry.isDir ? "folder" : "file"}
             data-depth={depth}
             data-path={entry.path}
-            title={entry.path}
+            data-compacted={chain.paths.length > 1 ? "true" : undefined}
+            title={treeRowTitle(chain.path, entry.size)}
             aria-expanded={entry.isDir ? open : undefined}
-            {...rowProps(entry.path, entry.isDir)}
+            style={{ "--tree-indent": `${treeIndentForDepth(depth)}px` } as CSSProperties}
+            {...rowProps(entry.path, entry.isDir, chain.paths)}
             onClick={(event) => {
               handleRowClick(event, entry.path, () => {
                 if (entry.isDir) {
@@ -640,19 +849,35 @@ export function WorkspaceTree({
               });
             }}
           >
+            <span className="lunac-workspace-tree__indent-guides" aria-hidden="true" />
             <span className="lunac-workspace-tree__indicator">
               {entry.isDir ? <Chevron open={open} /> : null}
             </span>
-            <FileTypeIcon path={entry.path} directory={entry.isDir} />
-            <span className="lunac-workspace-tree__name">{entry.name}</span>
+            <FileTypeIcon path={chain.path} directory={entry.isDir} />
+            <span className="lunac-workspace-tree__name">{chain.name}</span>
+            {canFocus ? (
+              <span
+                className="lunac-workspace-tree__focus"
+                data-testid="workspace-focus-folder"
+                title={`聚焦到 ${entry.path}`}
+                data-focus-path={entry.path}
+                onClick={(event) => {
+                  // Nested inside the row button: stop the expand/collapse.
+                  event.stopPropagation();
+                  focusDirectory(entry.path);
+                }}
+              >
+                聚焦
+              </span>
+            ) : null}
             <span className="lunac-workspace-tree__size">{formatFileSize(entry.size)}</span>
           </button>
           {entry.isDir && open ? (
             <div className="lunac-workspace-tree__children" data-depth={depth + 1}>
-              {loadingFolders.has(entry.path) && !folderChildren[entry.path] ? (
+              {loadingFolders.has(chain.path) && !folderChildren[chain.path] ? (
                 <div className="lunac-workspace-tree__empty">正在读取...</div>
               ) : (
-                renderProjectEntries(entry.path, depth + 1)
+                renderProjectEntries(chain.path, depth + 1)
               )}
             </div>
           ) : null}
@@ -681,7 +906,7 @@ export function WorkspaceTree({
         className="lunac-workspace-tree__file"
         data-level="file"
         data-path={file.path}
-        title={file.path}
+        title={treeRowTitle(file.path, file.size)}
         {...rowProps(file.path, false)}
         onClick={(event) => handleRowClick(event, file.path, open)}
       >
@@ -846,9 +1071,9 @@ export function WorkspaceTree({
           data-active={view === "all" ? "true" : "false"}
           onClick={() => {
             setView("all");
-            if (root && !expandedFolders.has(root)) {
-              setExpandedFolders((current) => new Set(current).add(root));
-              void loadFolder(root);
+            if (activeRoot && !expandedFolders.has(activeRoot)) {
+              setExpandedFolders((current) => new Set(current).add(activeRoot));
+              void loadFolder(activeRoot);
             }
           }}
         >
@@ -896,6 +1121,46 @@ export function WorkspaceTree({
         onKeyDown={handleKeyDown}
         aria-label="工作区文件列表"
       >
+        {/*
+          Drill-down breadcrumb: one line, every ancestor clickable. Hidden
+          while the tree shows its real root.
+        */}
+        {drillRoot ? (
+          <nav
+            className="lunac-workspace-tree__breadcrumb"
+            data-testid="workspace-tree-breadcrumb"
+            aria-label="当前聚焦目录"
+          >
+            {breadcrumbs.map((crumb, index) => (
+              <span className="lunac-workspace-tree__crumb-item" key={crumb.path}>
+                {index > 0 ? (
+                  <span className="lunac-workspace-tree__crumb-sep" aria-hidden="true">
+                    /
+                  </span>
+                ) : null}
+                <button
+                  type="button"
+                  className="lunac-workspace-tree__crumb"
+                  data-current={crumb.current ? "true" : undefined}
+                  data-crumb-path={crumb.path}
+                  title={crumb.path}
+                  onClick={() => {
+                    if (crumb.current) {
+                      return;
+                    }
+                    if (crumb.path === root) {
+                      setDrillPath("");
+                      return;
+                    }
+                    focusDirectory(crumb.path);
+                  }}
+                >
+                  {crumb.name}
+                </button>
+              </span>
+            ))}
+          </nav>
+        ) : null}
         {view === "sessions" ? renderSessionList() : null}
         {view === "all" ? (
           !root ? (
@@ -905,16 +1170,16 @@ export function WorkspaceTree({
               <button
                 type="button"
                 className="lunac-workspace-tree__row lunac-workspace-tree__project-root"
-                aria-expanded={expandedFolders.has(root)}
-                title={root}
-                {...rowProps(root, true)}
-                onClick={() => toggleFolder(root)}
+                aria-expanded={expandedFolders.has(activeRoot)}
+                title={activeRoot}
+                {...rowProps(activeRoot, true)}
+                onClick={() => toggleFolder(activeRoot)}
               >
                 <span className="lunac-workspace-tree__indicator">
-                  <Chevron open={expandedFolders.has(root)} />
+                  <Chevron open={expandedFolders.has(activeRoot)} />
                 </span>
-                <FileTypeIcon path={root} directory />
-                <span className="lunac-workspace-tree__name">{rootName}</span>
+                <FileTypeIcon path={activeRoot} directory />
+                <span className="lunac-workspace-tree__name">{activeRootName}</span>
                 <span className="lunac-workspace-tree__count">{changeCount(
                   projects.flatMap((project) => project.sessions.flatMap((session) => session.files)),
                 )}</span>
@@ -927,9 +1192,9 @@ export function WorkspaceTree({
               */}
               <div className="lunac-workspace-tree__children">
                 {loadDirectory
-                  ? loadingFolders.has(root) && !folderChildren[root] ? (
+                  ? loadingFolders.has(activeRoot) && !folderChildren[activeRoot] ? (
                     <div className="lunac-workspace-tree__empty">正在读取...</div>
-                  ) : renderProjectEntries(root, 1)
+                  ) : renderProjectEntries(activeRoot, 1)
                   : projects
                       .flatMap((project) => project.sessions.flatMap((session) => session.files))
                       .map((file) => renderFileRow(file, "project", "project", "flat"))}

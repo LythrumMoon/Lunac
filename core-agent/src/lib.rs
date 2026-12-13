@@ -94,7 +94,7 @@ mod log;
 mod bash_safety;
 // S2 长任务托管的检查点（2026-10-22）：每回合落一份 history + 提问序号 + 任务级预算累计，
 // `--resume <session-id|latest>` 读回；默认不写（只有显式开关才落盘）。见 `checkpoint.rs`。
-mod checkpoint;
+pub mod checkpoint;
 mod journal;
 // CMD-085：能力路由（本地模型判定「纯对话 / 直接用工具 / 派子代理」）是负收益切片，
 // 已整体删除（文件 + `mod` + 接线 + 测试）。
@@ -137,7 +137,7 @@ mod uia_hand;
 // LSP 诊断工具（A13 剩余能力，2026-10-23）：起本机语言服务器、取**一个文件**的诊断。
 // 只读 / 本地 / 免审批 / 失败 fail-open（见 `lsp.rs` 文件头）；不碰固定前缀，工具描述随请求体走。
 mod lsp;
-mod mcp;
+pub mod mcp;
 mod mcp_oauth;
 // 多文件 Codex 补丁（CMD-040，2026-12-29）：`ApplyPatch` 的解析与两阶段原子落盘。
 // 语法 / 原子性 / BOM 与行尾保真都在这个模块里，工具接线在 `tools.rs`。
@@ -200,8 +200,20 @@ mod harness;
 // Stage 2A 模型传输原语（CMD-086）：能力推断 + 单步输出上限 + 多模型故障转移链。
 // 纯 `std` + `serde_json`，零新 crate；`main.rs` 只用它来收紧 `max_tokens`。
 mod transport;
+// M10: provider circuit breaker, ordered failover chain and declarative tiered routing.
+pub mod provider_router;
+// M10: the deterministic eval harness lives in `crates/lunac-core` so the daemon and
+// the agent share one implementation. It is included by path to avoid pulling the
+// entire GUI core crate (WebView2/audio/ONNX) into the agent binary.
+#[path = "../../crates/lunac-core/src/eval_harness.rs"]
+pub mod eval_harness;
 // CMD-087: extracted context compaction subsystem (types / constants / helpers / tests).
 mod compaction;
+// M8（2026-12-13）：Prompt Cache 前缀稳定工程 + 超大工具输出落盘。
+// 不可变前缀（system + 冻结工具 schema + 静态技能清单）与尾部动态提醒严格分离；
+// 每轮指纹跨轮对比，非预期漂移只告警不静默修；>16 KiB / >250 行输出写
+// `<root>/cache/tool-outputs/<session>/<tool_call>.log` 并回灌精简头尾摘要。
+pub mod prompt_layout;
 // M1（2026-12-08）：本地精确 Tokenizer（o200k_base / cl100k_base，OnceLock 惰性初始化）
 // 与在线校准器 / 预算探针。纯函数 + 纯内存，冷启动零开销。
 mod tokens;
@@ -1141,12 +1153,80 @@ const RETRY_MAX_MS: u64 = 12_000;
 //   ② 摘要：瘦身之后仍压不进预算，才花一次调用把还必须丢的整段压成 Brief。
 // 另对「上下文超限」这类 400 做一次强制压缩后重试，兜住估算误差。
 
+static RUNTIME_MAX_CONTEXT: AtomicU64 = AtomicU64::new(0);
+
+fn infer_agent_model_context_window(model: &str) -> u64 {
+    let m = model.trim().to_ascii_lowercase();
+    if m.contains("deepseek-v4") || m.contains("deepseek-4") {
+        return 1_000_000;
+    }
+    if m.contains("gemini-1.5")
+        || m.contains("gemini-2")
+        || m.contains("gemini-3")
+        || m.contains("gemini-4")
+    {
+        return 1_048_576;
+    }
+    if m.contains("gpt-4.1") {
+        return 1_047_576;
+    }
+    if m.contains("gpt-5") {
+        return 400_000;
+    }
+    if m.contains("kimi-k2") || m.contains("moonshot-v1-256k") {
+        return 256_000;
+    }
+    if m.contains("claude-") || m.contains("claude3") || m.contains("claude4") {
+        return 200_000;
+    }
+    DEFAULT_MAX_CONTEXT_TOKENS
+}
+
+/// 第 4 级自校正：从上游 400 超限报错中解析真实截断上限（例如 `maximum context length is 65536`）。
+#[allow(dead_code)]
+pub(crate) fn learn_context_limit_from_error(err: &str) -> Option<u64> {
+    let lower = err.to_ascii_lowercase();
+    if !lower.contains("context") && !lower.contains("token") {
+        return None;
+    }
+    for marker in [
+        "maximum context length is ",
+        "max context length is ",
+        "context length is ",
+        "limit is ",
+    ] {
+        if let Some(idx) = lower.find(marker) {
+            let rest = &lower[idx + marker.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u64>() {
+                if n >= MIN_CONTEXT_TOKENS {
+                    RUNTIME_MAX_CONTEXT.store(n, Ordering::Relaxed);
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn max_context_tokens() -> u64 {
-    std::env::var(MAX_CONTEXT_ENV)
+    let learned = RUNTIME_MAX_CONTEXT.load(Ordering::Relaxed);
+    if learned >= MIN_CONTEXT_TOKENS {
+        return learned;
+    }
+    if let Some(env_n) = std::env::var(MAX_CONTEXT_ENV)
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|n| *n >= MIN_CONTEXT_TOKENS)
-        .unwrap_or(DEFAULT_MAX_CONTEXT_TOKENS)
+    {
+        return env_n;
+    }
+    if let Ok(model) = std::env::var("LUNAC_AGENT_MODEL") {
+        if !model.trim().is_empty() {
+            return infer_agent_model_context_window(&model);
+        }
+    }
+    DEFAULT_MAX_CONTEXT_TOKENS
 }
 
 /// 单次提问的成本预算（token）。`0` = 关掉这道闸门（只留轮次兜底）。
@@ -1570,7 +1650,9 @@ Gateway index: Glob, Grep, ApplyPatch, CodeOutline, FindSymbol, ReadSymbol, Todo
 WebFetch, LSP, RepoMap, Skill, Agent, DesktopUi, Screenshot, OcrImage, ComputerUse. For any tool not in the \
 top-level list, first call ToolGateway(op=\"help\", tool=\"<Name>\") to read its schema, then \
 ToolGateway(op=\"call\", tool=\"<Name>\", args={...}) to run it. Every gateway call goes through the same \
-R4 policy and OS sandbox kernel as a direct call. Never call ToolGateway inside ToolGateway.";
+R4 policy and OS sandbox kernel as a direct call. External MCP tools are behind the \"mcp:\" namespace: \
+ToolGateway(op=\"help\", tool=\"mcp\") lists the compact catalog and ToolGateway(op=\"help\", \
+tool=\"mcp:<name>\") returns that tool's full schema. Never call ToolGateway inside ToolGateway.";
 
 /// `ToolProfile::GuidedCore` 的专用系统提示词（Wave 2 P-CLEAN-1）。
 ///
@@ -1621,7 +1703,9 @@ structure without reading it end-to-end.\n\
 - ToolGateway: the only top-level escape hatch. Call ToolGateway(op=\"help\", tool=\"<Name>\") to read the \
 schema of any other tool (desktop, image, web, subagent, skill, task and bridge tools), then \
 ToolGateway(op=\"call\", tool=\"<Name>\", args={...}) to execute it. Gateway calls use the same R4 policy \
-and OS sandbox kernel as direct calls. Never call ToolGateway inside itself.\n\
+and OS sandbox kernel as direct calls. External MCP tools live behind the \"mcp:\" namespace: \
+ToolGateway(op=\"help\", tool=\"mcp\") lists them and ToolGateway(op=\"call\", tool=\"mcp:<name>\", \
+args={...}) runs one. Never call ToolGateway inside itself.\n\
 \n\
 ## Editing discipline\n\
 - Preserve what you did not mean to change: encoding/BOM rules, CRLF vs LF, indentation, trailing \
@@ -3519,7 +3603,7 @@ impl Cfg {
         let endpoint = format!("{}/v1/messages", base.trim_end_matches('/'));
         let client = build_http_client(&endpoint, CONNECT_TIMEOUT_SECS, REQUEST_TIMEOUT_SECS)?;
 
-        let extra_headers = resolve_extra_headers(&model, &base);
+        let extra_headers = resolve_extra_headers(&model, &base, &token);
 
         Ok(Self {
             client,
@@ -3749,23 +3833,47 @@ fn with_default_extra_headers(
     headers: Vec<(String, String)>,
     base_url: &str,
     session: &str,
+    token: &str,
 ) -> Vec<(String, String)> {
     if !base_url.to_ascii_lowercase().contains("opencode.ai") {
         return headers;
     }
-    if headers
+    let mut out = headers;
+    // OpenCode Go 的鉴权口只认 `x-api-key`；Anthropic 兼容层的其它实现只认
+    // `authorization: Bearer`（主请求照旧发它）。两个一起发，两种网关都能过；
+    // 用户已显式配了 `x-api-key` 就用他的，不覆盖。
+    if !out
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("x-api-key"))
+    {
+        out.push(("x-api-key".to_string(), token.to_string()));
+    }
+    if out
         .iter()
         .any(|(name, _)| name.eq_ignore_ascii_case("x-opencode-session"))
     {
-        return headers;
+        // 配置永远优先：会话头用用户的，但 `x-api-key` 仍保留（下面 push 过的那条）。
+        return out;
     }
-    let mut out = headers;
-    out.push(("x-opencode-session".to_string(), session.to_string()));
+    out.push(("x-opencode-session".to_string(), oc_session_id(session)));
     out
 }
 
+/// 值形态 `ses_<session_id>`：opencode 只认自家前缀的会话 id，裸 id 等于没带。
+///
+/// 前缀在这里加，不动 [`session_id`] —— 那个 id 同时是日志 / 检查点 /
+/// `system/init` 的归因字段，改它会连带改掉这些既有口径。
+fn oc_session_id(session: &str) -> String {
+    let bare = session.strip_prefix("sess_").unwrap_or(session);
+    if bare.starts_with("ses_") {
+        bare.to_string()
+    } else {
+        format!("ses_{bare}")
+    }
+}
+
 /// 本次运行的附加头：占位符已替换，拿不到值的整条丢弃。
-fn resolve_extra_headers(model: &str, base_url: &str) -> Vec<(String, String)> {
+fn resolve_extra_headers(model: &str, base_url: &str, token: &str) -> Vec<(String, String)> {
     let session = session_id();
     let headers: Vec<(String, String)> = raw_extra_headers()
         .iter()
@@ -3779,7 +3887,7 @@ fn resolve_extra_headers(model: &str, base_url: &str) -> Vec<(String, String)> {
             }
         })
         .collect();
-    with_default_extra_headers(headers, base_url, session)
+    with_default_extra_headers(headers, base_url, session, token)
 }
 
 /// 发往模型端点的 POST 构造器（摘要 / 复盘 / 主请求共用同一个客户端与端点）。
@@ -3797,7 +3905,7 @@ fn model_post(cfg: &Cfg) -> reqwest::blocking::RequestBuilder {
 #[cfg(test)]
 mod extra_headers_tests {
     use super::{
-        parse_extra_headers, read_extra_headers_from, substitute_placeholders,
+        oc_session_id, parse_extra_headers, read_extra_headers_from, substitute_placeholders,
         with_default_extra_headers,
     };
 
@@ -3901,42 +4009,60 @@ mod extra_headers_tests {
     }
 
     /// BE-1 P0-3：`opencode.ai` 端点自动补会话头；已有同名头时不重复；其它端点不注入。
+    ///
+    /// Dogfood-1：会话值必须是 `ses_<id>`，并同时带上 `x-api-key`（OpenCode Go 的鉴权口）；
+    /// 非 opencode 端点这两条都不加 —— 其它供应商的请求要逐字节不变。
     #[test]
     fn injects_opencode_session_only_when_missing_and_matching_endpoint() {
         let got = with_default_extra_headers(
             vec![("x-other".to_string(), "v".to_string())],
             "https://OpenCode.ai/inference/go",
-            "sess-123",
+            "sess_123",
+            "tok-9",
         );
         assert_eq!(
             got,
             vec![
                 ("x-other".to_string(), "v".to_string()),
-                ("x-opencode-session".to_string(), "sess-123".to_string()),
+                ("x-api-key".to_string(), "tok-9".to_string()),
+                ("x-opencode-session".to_string(), "ses_123".to_string()),
             ]
         );
 
-        // 已经显式配置（大小写不敏感）⇒ 不重复添加，保留用户的值。
+        // 已经显式配置（大小写不敏感）⇒ 会话头保留用户的，`x-api-key` 仍补上。
         let configured = vec![("X-OpenCode-Session".to_string(), "user-value".to_string())];
         assert_eq!(
             with_default_extra_headers(
                 configured.clone(),
                 "https://opencode.ai/inference/go",
-                "sess-123"
+                "sess_123",
+                "tok-9",
             ),
-            configured
+            vec![
+                ("X-OpenCode-Session".to_string(), "user-value".to_string()),
+                ("x-api-key".to_string(), "tok-9".to_string()),
+            ]
         );
 
-        // 非 opencode 端点（DeepSeek）⇒ 原样返回，不注入。
+        // 非 opencode 端点（DeepSeek）⇒ 原样返回，两条都不注入。
         let deepseek = vec![("x-other".to_string(), "v".to_string())];
         assert_eq!(
             with_default_extra_headers(
                 deepseek.clone(),
                 "https://api.deepseek.com",
-                "sess-123"
+                "sess_123",
+                "tok-9",
             ),
             deepseek
         );
+    }
+
+    /// 会话 id 前缀归一：`sess_…` 换成 `ses_…`，已经是 `ses_…` 的不再叠加。
+    #[test]
+    fn opencode_session_id_is_prefixed_once() {
+        assert_eq!(oc_session_id("sess_42_1700000000000"), "ses_42_1700000000000");
+        assert_eq!(oc_session_id("ses_42"), "ses_42");
+        assert_eq!(oc_session_id("42"), "ses_42");
     }
 }
 
@@ -4621,6 +4747,8 @@ fn emit_init(model: &str, tool_names: &[String], system_prompt: &str, ctx_block:
         // §待办 3-28.8 上下文水位条：把**同一份常。*发给界面 —。阈值只有一处定。
         // （`ELIDE_RATIO` / `DROP_RATIO`），前端不复制数字、也不自己估预算。
         "max_context_tokens": max_context_tokens(),
+        "context_window": max_context_tokens(),
+        "system_prompt_chars": system_prompt.chars().count(),
         "elide_ratio": ELIDE_RATIO,
         "summary_ratio": SUMMARY_RATIO,
         "drop_ratio": DROP_RATIO,
@@ -4673,7 +4801,7 @@ fn init_prompt_stats(system_prompt: &str, ctx_block: Option<&Value>) -> Value {
     })
 }
 
-fn sha256_hex(data: &[u8]) -> String {
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(data);
@@ -6097,6 +6225,60 @@ fn probe_profiles_json(model: &str) -> String {
     .to_string()
 }
 
+/// M10: `agent --eval-suite <manifest.json>` / `lunac-daemon --agent --eval-suite ...`.
+///
+/// This path deliberately does not initialise logging, networking, tools or model
+/// configuration. Every input comes from the manifest and its isolated sandbox.
+/// stdout is exactly one JSON scorecard line; exit code 0 = all tasks passed and no
+/// baseline regression, 1 = task failure / regression, 2 = manifest or I/O error.
+fn run_eval_suite_cli(args: &[String]) -> i32 {
+    let Some(index) = args.iter().position(|arg| arg == "--eval-suite") else {
+        return 2;
+    };
+    let Some(suite) = args.get(index + 1).filter(|value| !value.starts_with('-')) else {
+        elog!("[agent] --eval-suite needs a manifest path");
+        return 2;
+    };
+    let value_of = |flag: &str| -> Option<PathBuf> {
+        args.iter()
+            .position(|arg| arg == flag)
+            .and_then(|index| args.get(index + 1))
+            .filter(|value| !value.starts_with('-'))
+            .map(PathBuf::from)
+    };
+    let baseline = value_of("--eval-baseline");
+    let output = value_of("--eval-out");
+    let gate_root = value_of("--eval-gate-root");
+    match eval_harness::run_manifest_path(suite, baseline.as_deref(), gate_root.as_deref()) {
+        Ok(scorecard) => {
+            if let Some(path) = output.as_deref() {
+                if let Err(error) = scorecard.save(path) {
+                    elog!("[agent] --eval-out write failed: {error}");
+                    return 2;
+                }
+            }
+            match scorecard.to_json() {
+                Ok(json) => {
+                    olog!("{json}");
+                    if scorecard.passed() {
+                        0
+                    } else {
+                        1
+                    }
+                }
+                Err(error) => {
+                    elog!("[agent] scorecard serialization failed: {error}");
+                    2
+                }
+            }
+        }
+        Err(error) => {
+            elog!("[agent] --eval-suite failed: {error}");
+            2
+        }
+    }
+}
+
 /// R1（2026-12-09）：单文件多模式后端的 CLI 入口。
 ///
 /// 独立 `agent.exe` 与 `lunac-daemon.exe --agent` 走**同一条**路径：
@@ -6123,6 +6305,11 @@ where
     if args.iter().any(|a| a == "--version" || a == "-v") {
         olog!("agent 0.2.0 (lunac self-developed agent core, P1)");
         return 0;
+    }
+    // M10: deterministic eval suites run before any agent initialisation. The
+    // daemon reaches this via `lunac-daemon.exe --agent --eval-suite ...`.
+    if args.iter().any(|a| a == "--eval-suite") {
+        return run_eval_suite_cli(&args);
     }
     // M2 代码结构索引探针：`agent --probe-code-index <dir>`。
     // 与 `--probe-tokens` 同一条纪律 —— 在 log::init 之前跑，冷启动开销最小。
@@ -6415,6 +6602,8 @@ where
         skill_scope: None,
         // BE-1 P1-5：同一会话内复用「已读窗口」签名，重复 Read 只回短桩。
         read_cache: Default::default(),
+        // M9：会话级文件乐观锁账本（Read / ReadSymbol 记录，写前校验 sha256）。
+        read_ledger: Default::default(),
     };
 
     // P3 MCP 工具桥：把 <exe 根>\tools\*.json 的用户工具接进工具池。
@@ -6647,7 +6836,12 @@ where
     if let Some(b) = &mcp_bridge {
         // 只读（plan）档**不把 MCP 工具放进工具池**（桥仍然戴着，供 SessionSearch 用）——
         // 理由见上面建桥处的注释。
-        if !tools_ctx.read_only {
+        //
+        // M11（懒加载，roadmap §11.2）：CleanCore / GuidedCore 的顶层 `tools` 数组必须
+        // **冻结**，外部 MCP 工具一律只经 `ToolGateway(op="help"|"call", tool="mcp:…")`
+        // 访问（目录与完整 schema 都落在 tool_result 里）。DesktopFull 保留旧行为
+        // （它没有 ToolGateway，逐字节兼容优先）。
+        if !tools_ctx.read_only && !tool_profile.includes_tool_gateway() {
             // 。name 稳定排序。026-11-15）：顺序来自桥的注册顺序（读 `tools\*.json` 。
             // 目录遍历顺序），跨进。/ 跨机器可能不。冷启动首轮的前缀与上一进程不一致，
             // 缓存首轮必然全价。排序后同一组工具在任何机器上都拼出同一段前缀。
@@ -7719,6 +7913,33 @@ fn unattended_deny_reason(tool_name: &str) -> String {
     )
 }
 
+/// M11：本次落盘实际改到的文件（用于落盘后的增量诊断）。只取第一个文件 ——
+/// 500 ms 预算内先把最相关的那份报错交回去，其余留到下一次读取。
+fn live_diag_target(name: &str, input: &Value) -> Option<String> {
+    match name {
+        "Write" | "Edit" => input
+            .get("file_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(str::to_string),
+        "ApplyPatch" => input
+            .get("patch")
+            .and_then(Value::as_str)
+            .and_then(|patch| {
+                patch.lines().find_map(|line| {
+                    let line = line.trim();
+                    line.strip_prefix("*** Update File:")
+                        .or_else(|| line.strip_prefix("*** Add File:"))
+                        .map(str::trim)
+                        .filter(|path| !path.is_empty())
+                        .map(str::to_string)
+                })
+            }),
+        _ => None,
+    }
+}
+
 /// 分发一次工具调用：技能（P4）→ MCP 桥（P3）→ 内置实现（P1）。
 ///
 /// 三类工具都从这里过，所以**日志也打在这里**：名称 + 参数摘要（脱敏）+ 结果或
@@ -7742,8 +7963,19 @@ fn run_tool(
     };
     // 单条工具输出预算的唯一出口：超预算落盘全文、只内联头尾（见 tools::apply_budget）。
     // 必须在这里做 —— 只有这一层同时拿到工具名与未经裁剪的完整输出。
-    let result = dispatch_tool(tctx, mcp_bridge, skill_list, name, input)
-        .map(|out| tools::apply_budget(name, out));
+    let result = dispatch_tool(tctx, mcp_bridge, skill_list, name, input).map(|out| {
+        let mut out = tools::apply_budget(name, out);
+        // M11：落盘后把「本次新引入的精准报错」附在工具结果里（≤500 ms，超时非阻塞降级）。
+        if let Some(target) = live_diag_target(name, input) {
+            if let Some(block) =
+                lsp::live_diagnostics_block(tctx, &target, lsp::LIVE_DIAG_BUDGET_MS)
+            {
+                out.push_str("\n\n");
+                out.push_str(&block);
+            }
+        }
+        out
+    });
     let ms = started.elapsed().as_millis();
 
     match &result {
@@ -10346,6 +10578,60 @@ fn pet_self_write_gate<'a>(
     Ok(content)
 }
 
+/// M11：`ToolGateway` 的 MCP 懒加载分发。
+///
+/// 顶层 `tools` 数组里没有任何 `mcp__*` —— 模型先 `help`（`tool="mcp"` 看紧凑目录，
+/// 或 `tool="mcp:<name>"` 取完整 schema），再 `call`。所有结果都落在 tool_result，
+/// 固定前缀逐字节不变（P-CLEAN-1）。
+fn gateway_mcp(
+    tctx: &tools::Ctx,
+    mcp_bridge: Option<&mut mcp::McpSet>,
+    op: &str,
+    tool: &str,
+    input: &Value,
+) -> Result<String, String> {
+    let target = tool.trim();
+    let listing = target.eq_ignore_ascii_case("mcp")
+        || target == mcp::GATEWAY_PREFIX
+        || target == "*";
+    let Some(bridge) = mcp_bridge else {
+        if listing && op == "help" {
+            return Ok("No external MCP tool is configured in this session.".into());
+        }
+        return Err("MCP bridge is not connected, cannot reach external tools".into());
+    };
+    match op {
+        "help" => bridge.gateway_help(target).ok_or_else(|| {
+            format!(
+                "Unknown MCP tool: {target}. Call ToolGateway(op=\"help\", tool=\"mcp\") to see \
+                 the compact catalog, then retry with tool=\"mcp:<name>\"."
+            )
+        }),
+        "call" => {
+            if listing {
+                return Err(
+                    "ToolGateway(op=\"call\") needs a concrete MCP tool name; call \
+                     op=\"help\", tool=\"mcp\" to list them."
+                        .into(),
+                );
+            }
+            // 写类档位判据（只读档 / 计划相位）：MCP 工具同样不许动手。
+            if let Some(why) = tools::write_blocked(tctx, "MCP tools") {
+                return Err(why);
+            }
+            let args = match input.get("args") {
+                None | Some(Value::Null) => json!({}),
+                Some(Value::Object(map)) => Value::Object(map.clone()),
+                Some(_) => return Err("ToolGateway \"args\" must be a JSON object".into()),
+            };
+            bridge.gateway_call(target, &args)
+        }
+        other => Err(format!(
+            "Unknown ToolGateway op \"{other}\"; expected \"help\" or \"call\"."
+        )),
+    }
+}
+
 fn dispatch_tool(
     tctx: &tools::Ctx,
     mcp_bridge: Option<&mut mcp::McpSet>,
@@ -10694,6 +10980,26 @@ fn dispatch_tool(
         }
         return Ok(text);
     }
+    // M11：冻结前缀下的外部 MCP 工具入口。必须在 `tools::run` 之前接住 ——
+    // `tools::run` 的 ToolGateway 只认识内置注册表，拿不到 MCP 桥。
+    if name == "ToolGateway" {
+        let op = input
+            .get("op")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let tool = input
+            .get("tool")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let mcp_target = tool.starts_with(mcp::GATEWAY_PREFIX)
+            || tool.eq_ignore_ascii_case("mcp")
+            || tool == "*";
+        if mcp_target {
+            return gateway_mcp(tctx, mcp_bridge, op, tool, input);
+        }
+    }
     if !mcp::is_mcp(name) {
         return tools::run(tctx, name, input);
     }
@@ -10923,6 +11229,26 @@ fn run_one_tool(
         report_hook_run("PostToolUse", Some(name), &run);
         if let Some(note) = run.model_note() {
             text = format!("{text}\n\n[PostToolUse hook]\n{note}");
+        }
+    }
+    // M8：>16 KiB 或 >250 行的工具结果落盘，只把「总行数/字节数 + 前 80 行 +
+    // 后 80 行 + 绝对路径指针」回灌给模型。落点在 `<root>/cache/tool-outputs/`，
+    // 绝不写进用户工作区 `.git`；读写失败保持原文，绝不弄空结果。
+    if !is_error {
+        let root = install_root_dir().unwrap_or_else(|| tctx.cwd.clone());
+        match prompt_layout::spill_tool_output(&root, session_id(), tool_use_id, &text) {
+            Ok(outcome) if outcome.spilled => {
+                if let Ok(mut tracker) = prompt_layout::global_tracker().lock() {
+                    tracker.record_spill(outcome.total_bytes, outcome.summary_bytes);
+                }
+                log::info(format!(
+                    "M8 tool output spilled: {name} {tool_use_id} lines={} bytes={} saved={}",
+                    outcome.total_lines, outcome.total_bytes, outcome.bytes_saved
+                ));
+                text = outcome.text;
+            }
+            Ok(_) => {}
+            Err(error) => log::warn(format!("M8 tool output spill failed: {error}")),
         }
     }
     (text, is_error)
@@ -12315,6 +12641,20 @@ fn run_query(
                     question_seq
                 ));
             }
+            // M8：同一份不可变前缀（system + 冻结工具 schema + 静态技能清单）按确定性字节序
+            // 取 SHA-256，跨轮对比；非预期变化只记 `prefix_drift_detected` + WARN，绝不回写"修正"。
+            let skill_catalog: Vec<String> = skill_list.iter().map(|skill| skill.key.clone()).collect();
+            let m8_prefix = prompt_layout::ImmutablePrefix::new(system_prompt, tool_defs, &skill_catalog);
+            let drifted = prompt_layout::global_tracker()
+                .lock()
+                .map(|mut tracker| tracker.observe_turn(&m8_prefix))
+                .unwrap_or(false);
+            if drifted {
+                log::warn(format!(
+                    "WARN: prefix_drift 问#{}（M8 前缀指纹变化，Prompt Cache 可能整体失效）",
+                    question_seq
+                ));
+            }
         }
 
         // 兜底：本轮内被 400 判为上下文超限时，强制压缩后再试一次
@@ -13053,6 +13393,11 @@ fn run_query(
                     saw_message_stop = true;
                     // CMD-083：每个模型往返的用量样本进入 Harness 指标（只记账）。
                     harness.record_usage(cur_in, cur_read, cur_create, cur_out);
+                    // M8：同一份用量样本同时进入前缀稳定跟踪器，暴露
+                    // cache_read_tokens / cache_hit_ratio 等 trace 指标。
+                    if let Ok(mut tracker) = prompt_layout::global_tracker().lock() {
+                        tracker.record_usage(cur_in, cur_read, cur_create);
+                    }
                     // ── M1：上下文预算探针（2026-12-08）──────────────────────────
                     // Provider 实报总输入 = 直付 + 缓存读 + 缓存写。探针必须在
                     // `observe` **之前**构造，才能如实测量「学习前」的预测误差；
@@ -15482,6 +15827,7 @@ mod tests {
             memory_scope: tools::MemoryScope::Global,
             skill_scope: None,
             read_cache: Default::default(),
+            read_ledger: Default::default(),
         }
     }
 

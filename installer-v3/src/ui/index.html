@@ -263,7 +263,7 @@
     <section data-page="4" class="hidden">
       <div class="steps" id="steps">
         <div class="step" data-step="0"><span class="status"></span><span class="label">停止正在运行的 Lunac 进程</span><span class="detail"></span></div>
-        <div class="step" data-step="1"><span class="status"></span><span class="label">创建 CMD-091 五桶目录</span><span class="detail"></span></div>
+        <div class="step" data-step="1"><span class="status"></span><span class="label">创建 R2 六桶目录</span><span class="detail"></span></div>
         <div class="step" data-step="2"><span class="status"></span><span class="label">迁移 resources/{cache,state} 并清理旧 agent.exe</span><span class="detail"></span></div>
         <div class="step" data-step="3"><span class="status"></span><span class="label">解压程序文件（Lunac.exe / DLL / locales / resources）</span><span class="detail"></span></div>
         <div class="step" data-step="4"><span class="status"></span><span class="label">写入初始偏好与 pending-install.json</span><span class="detail"></span></div>
@@ -287,7 +287,7 @@
 
   <footer>
     <div class="dots" id="dots">
-      <span class="dot active"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span>
+      <span class="dot active" data-page="1"></span><span class="dot" data-page="2"></span><span class="dot" data-page="3"></span><span class="dot" data-page="4"></span><span class="dot" data-page="5"></span>
     </div>
     <button class="btn ghost hidden" id="back">上一步</button>
     <button class="btn primary" id="next">下一步</button>
@@ -340,12 +340,32 @@
     all("main > section").forEach(function (section) {
       section.classList.toggle("hidden", Number(section.getAttribute("data-page")) !== page);
     });
-    all("#dots .dot").forEach(function (dot, index) {
-      dot.classList.toggle("active", index === page - 1);
-    });
+    syncStepper();
     $("#back").classList.toggle("hidden", page < 2 || page > 3);
     $("#next").classList.toggle("hidden", page > 3);
-    $("#next").textContent = page === 3 ? "开始安装" : "下一步";
+    if (page === 3) {
+      $("#next").textContent = "开始安装";
+    } else if (isUpgrade() && page === 1) {
+      $("#next").textContent = state.mode === "upgrade" ? "覆盖更新" : "开始更新";
+    } else {
+      $("#next").textContent = "下一步";
+    }
+  }
+
+  function isUpgrade() {
+    return state.mode === "upgrade" || state.locked === true;
+  }
+
+  function syncStepper() {
+    var upgrade = isUpgrade();
+    all("#dots .dot").forEach(function (dot, index) {
+      var dotPage = Number(dot.getAttribute("data-page")) || index + 1;
+      var optional = dotPage === 2 || dotPage === 3;
+      // Existing installs skip the optional settings pages, so hide their
+      // dots and keep only welcome -> progress -> done.
+      dot.classList.toggle("hidden", upgrade && optional);
+      dot.classList.toggle("active", dotPage === state.page);
+    });
   }
 
   function renderState(message) {
@@ -393,6 +413,8 @@
       state.options.keepUserData = message.defaults.keepUserData !== false;
       syncControls();
     }
+    // Re-render the stepper/labels now that the detected mode is known.
+    showPage(state.page);
   }
 
   function syncLocationLock() {
@@ -541,6 +563,15 @@
   $("#root").addEventListener("blur", function () { applyRoot($("#root").value); });
 
   $("#next").addEventListener("click", function () {
+    // An existing installation skips the optional location/preferences/
+    // extensions pages and installs over it straight from the welcome page.
+    if (isUpgrade()) {
+      if (state.page === 1) {
+        showPage(4);
+        startInstall();
+      }
+      return;
+    }
     if (state.page === 3) { showPage(4); startInstall(); }
     else if (state.page < 3) { showPage(state.page + 1); }
   });
@@ -549,7 +580,7 @@
   });
   $("#retry").addEventListener("click", function () {
     state.installing = false;
-    showPage(3);
+    showPage(isUpgrade() ? 1 : 3);
   });
   $("#launch").addEventListener("click", function () { post({ type: "launch" }); });
   $("#close").addEventListener("click", function () { post({ type: "close" }); });

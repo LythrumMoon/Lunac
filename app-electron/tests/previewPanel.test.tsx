@@ -995,13 +995,16 @@ describe("Wave 5.3 P-UI-NAV-1 typed navigation", () => {
       expect(loader).toHaveBeenCalledWith(workspace);
       expect(loader).toHaveBeenCalledWith(`${workspace}/src`);
       expect(
-        container.querySelector(`[data-path="${workspace}/src/renderer"]`),
+        container.querySelector(`[data-path="${workspace}/src"]`),
       ).not.toBeNull();
     });
-    expect(container.querySelector('[data-path="' + workspace + '/src"]')?.getAttribute("aria-expanded"))
-      .toBe("true");
-    const highlighted = container.querySelector(
-      `[data-path="${workspace}/src/renderer"]`,
+    // `src` holds a single subdirectory, so the row folds into
+    // `src / renderer`; the highlighted target still lights that one row.
+    const highlighted = container.querySelector(`[data-path="${workspace}/src"]`);
+    expect(highlighted?.getAttribute("aria-expanded")).toBe("true");
+    expect(highlighted?.getAttribute("data-compacted")).toBe("true");
+    expect(highlighted?.querySelector(".lunac-workspace-tree__name")?.textContent).toBe(
+      "src / renderer",
     );
     expect(highlighted?.getAttribute("data-highlighted")).toBe("true");
     expect(screen.getByRole("tab", { name: "全部文件" }).getAttribute("aria-selected"))

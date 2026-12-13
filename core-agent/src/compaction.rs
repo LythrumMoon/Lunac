@@ -116,8 +116,8 @@ impl TextVolume {
 /// CJK 感知的保守 token 估计器：ASCII 4 字符/token、CJK 2 字符/token。
 ///
 /// 生产路径用 [`TextVolume::tokens`]（同一口径，只是输入已经是计数）；这个
-/// 文本入口保留给单测直接钉住估计器行为。
-#[cfg(test)]
+/// 文本入口保留给单测直接钉住估计器行为，同时作为 `tokens::count_tokens_exact`
+/// 在 BPE 词表初始化失败时的**平滑降级**（M1，2026-12-08）。
 pub(crate) fn estimate_tokens_cjk_aware(text: &str) -> u64 {
     TextVolume::of(text).tokens()
 }

@@ -28,11 +28,62 @@ use tuning_engine::convolution::Convolver;
 
 use crate::tuning::{self, TuningShared};
 
-/// 默认音量（刻意不是 1.0：满量程起播在戴耳机、上一首很轻的场景下很吓人）。
-const DEFAULT_VOLUME: f32 = 0.8;
+/// 默认音量档位。
+///
+/// **这是「音量条位置」不是线性增益**：界面给的 0–1 经 [`slider_to_gain`] 换成真正的
+/// 放大倍数。线性映射听感是「小档不觉得变、大档一步炸」，所以改成幂曲线。
+///
+/// 0.7 是刻意的：`2.0 × 0.7² = 0.98`，默认仍是单位增益（不改变老用户的听感），
+/// 往上那 30% 才是新增的、能追平 Spotify 响度的增益区间。
+const DEFAULT_VOLUME: f32 = 0.7;
 const DEFAULT_VOLUME_BITS: u32 = DEFAULT_VOLUME.to_bits();
+/// 音量条的感知曲线指数：档位 `t` → 增益 `t.powf(2.0)`（每档 ≈ 二次增长）。
+const VOLUME_CURVE_EXPONENT: f32 = 2.0;
+/// 满档放大倍数。本地文件普遍比 Spotify 归一化 + 限幅后的响度低 3–6dB，
+/// 所以满档给 +6dB（×2.0）才能追平；超过 1.0 的部分由 [`soft_limit`] 压住，不硬削波。
+const VOLUME_MAX_GAIN: f32 = 2.0;
 /// `.webm` 抽出来的音轨缓存保留份数。
 const WEBM_AUDIO_KEEP: usize = 20;
+
+/// 音量条档位（0–1）→ 线性增益。非线性：听感提升均匀，满档 = [`VOLUME_MAX_GAIN`]。
+pub fn slider_to_gain(slider: f32) -> f32 {
+    if !slider.is_finite() || slider <= 0.0 {
+        return 0.0;
+    }
+    let t = slider.min(1.0);
+    VOLUME_MAX_GAIN * t.powf(VOLUME_CURVE_EXPONENT)
+}
+
+/// 出厂音量档位。daemon 的默认 `music.json` 必须用同一个数，否则新装用户
+/// 首启拿到的仍是旧的 0.8（增益 1.28 倍，明显偏响）。
+pub fn default_volume() -> f32 {
+    DEFAULT_VOLUME
+}
+
+/// 线性增益 → 音量条档位（[`slider_to_gain`] 的逆，供界面回填）。
+pub fn gain_to_slider(gain: f32) -> f32 {
+    if !gain.is_finite() || gain <= 0.0 {
+        return 0.0;
+    }
+    (gain / VOLUME_MAX_GAIN)
+        .powf(1.0 / VOLUME_CURVE_EXPONENT)
+        .min(1.0)
+}
+
+/// 软限幅：±0.7 以内原样通过，超过的余量用 `tanh` 压到 1.0 以下。
+///
+/// 满档 ×2.0 的增益会把本来就接近满量程的素材推过 0dBFS；硬削波是刺耳失真，
+/// 这里换成平滑压缩 —— 听感是「更响但不破」。
+fn soft_limit(sample: f32) -> f32 {
+    const KNEE: f32 = 0.7;
+    let magnitude = sample.abs();
+    if magnitude <= KNEE {
+        return sample;
+    }
+    let over = (magnitude - KNEE) / (1.0 - KNEE);
+    let mapped = KNEE + (1.0 - KNEE) * over.tanh();
+    mapped.copysign(sample)
+}
 
 /// 一条正在播的流。
 struct Session {
@@ -46,11 +97,16 @@ struct Session {
 }
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
-/// 音量（0.0–1.0）存位模式（原子量里没有 f32）。跨曲目保留。
+/// 音量**档位**（0.0–1.0，不是线性增益）存位模式（原子量里没有 f32）。跨曲目保留。
 static VOLUME: AtomicU32 = AtomicU32::new(DEFAULT_VOLUME_BITS);
 
 fn volume() -> f32 {
     f32::from_bits(VOLUME.load(Ordering::Relaxed))
+}
+
+/// 当前生效的线性增益（= [`slider_to_gain`] 作用于当前档位）。
+fn gain() -> f32 {
+    slider_to_gain(volume())
 }
 
 /// 播放器状态（`lunac_player_*` 的 `data`，camelCase）。
@@ -382,6 +438,54 @@ impl<S: Source> Source for TuningSource<S> {
 
 // ── 播放 ──────────────────────────────────────────────────────────────
 
+/// 音量档位 → 线性增益 → 软限幅。**套在调音链之后**（用户音量不该改动调音链的
+/// 测量口径），所以增益自己写一层 `Source`，不用 `Player::set_volume`（那个是纯乘、
+/// 满档 ×2.0 会硬削波）。
+struct GainSource<S: Source> {
+    inner: S,
+}
+
+impl<S: Source> Iterator for GainSource<S> {
+    type Item = Sample;
+
+    fn next(&mut self) -> Option<Sample> {
+        let sample = self.inner.next()?;
+        // 每次取样都读一次档位：改音量立刻生效，不用重建播放链路。
+        let gain = gain();
+        Some(if gain >= 1.0 {
+            soft_limit(sample as f32 * gain) as Sample
+        } else {
+            (sample as f32 * gain) as Sample
+        })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<S: Source> Source for GainSource<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.current_span_len()
+    }
+
+    fn channels(&self) -> ChannelCount {
+        self.inner.channels()
+    }
+
+    fn sample_rate(&self) -> SampleRate {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        self.inner.try_seek(pos)
+    }
+}
+
 /// 起播一个文件（换曲也走它）。**同步实现**：FFI 那层由 Dart 放 isolate 里调。
 ///
 /// `autoplay=false` 是给「先把这一首装好、再由界面按下播放」用的（面板的
@@ -418,8 +522,10 @@ fn play(root: &Path, path: &str, autoplay: bool) -> Result<PlayerDto, String> {
         }
     };
     let player = rodio::Player::connect_new(sink.mixer());
-    player.set_volume(volume());
-    player.append(TuningSource::new(decoder, tuning_shared, root.to_path_buf()));
+    // 音量交给 `GainSource`（非线性 + 软限幅）；`Player::set_volume` 保持 1.0 直通。
+    player.append(GainSource {
+        inner: TuningSource::new(decoder, tuning_shared, root.to_path_buf()),
+    });
     if !autoplay {
         player.pause();
     }
@@ -578,14 +684,13 @@ pub fn volume_json(value: f32) -> String {
     } else {
         volume()
     };
+    // 只存档位：`GainSource` 每个样本自己读这次原子量，不用碰 Player（也就不会打断
+    // 播放链路）。`Player::set_volume` 保持 1.0，增益全在 `GainSource` 里。
     VOLUME.store(clamped.to_bits(), Ordering::Relaxed);
     let guard = match SESSION.lock() {
         Ok(guard) => guard,
         Err(e) => return fail(e.to_string()),
     };
-    if let Some(session) = guard.as_ref() {
-        session.player.set_volume(clamped);
-    }
     ok(dto_of(guard.as_ref()))
 }
 
@@ -684,5 +789,50 @@ mod tests {
         assert!(!is_video_path(Path::new("a.mp3")));
         assert!(is_webm_path(Path::new("A.WEBM")));
         assert!(!is_webm_path(Path::new("a.mp4")));
+    }
+
+    #[test]
+    fn volume_slider_is_non_linear_and_reaches_the_gain_ceiling() {
+        // 满档 = +6dB，正是「追平 Spotify 响度」的那个上限
+        assert!((slider_to_gain(1.0) - VOLUME_MAX_GAIN).abs() < 1e-6);
+        assert!((slider_to_gain(1.0) - 2.0).abs() < 1e-6);
+        // 半档只有满档增益的四分之一 —— 线性映射会是 0.5，那是「小档听不出变化」的来源
+        assert!((slider_to_gain(0.5) - 0.5).abs() < 1e-6);
+        // 单调不减
+        let mut previous = -1.0;
+        for step in 0..=100 {
+            let gain = slider_to_gain(step as f32 / 100.0);
+            assert!(gain >= previous, "gain must not decrease at step {step}");
+            previous = gain;
+        }
+        // 越界 / 非数都收进 0..=VOLUME_MAX_GAIN
+        assert_eq!(slider_to_gain(-1.0), 0.0);
+        assert_eq!(slider_to_gain(f32::NAN), 0.0);
+        assert!((slider_to_gain(4.0) - VOLUME_MAX_GAIN).abs() < 1e-6);
+    }
+
+    #[test]
+    fn slider_and_gain_round_trip() {
+        for step in 0..=20 {
+            let slider = step as f32 / 20.0;
+            assert!((gain_to_slider(slider_to_gain(slider)) - slider).abs() < 1e-5);
+        }
+        assert_eq!(gain_to_slider(0.0), 0.0);
+        assert_eq!(gain_to_slider(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn soft_limit_never_exceeds_full_scale_and_keeps_quiet_samples() {
+        // 静音段原样通过（不能在安静段落加失真）
+        for sample in [-0.5f32, -0.1, 0.0, 0.25, 0.7] {
+            assert!((soft_limit(sample) - sample).abs() < 1e-6, "sample {sample}");
+        }
+        // 满档 ×2 的尖峰被压回来，且仍有动态（不是硬削成一条直线）
+        let hot = (soft_limit(1.0) as f32).abs();
+        let hotter = (soft_limit(2.0) as f32).abs();
+        assert!(hot < 1.0, "soft_limit(1.0) = {hot}");
+        assert!(hotter < 1.0 && hotter > hot, "{hot} < {hotter} < 1.0");
+        // 符号不能丢，否则左右声道相位/静音检测会坏
+        assert!(soft_limit(-1.5) < 0.0);
     }
 }

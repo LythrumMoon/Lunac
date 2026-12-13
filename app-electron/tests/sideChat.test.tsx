@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   SideChatController,
@@ -9,6 +9,9 @@ import {
 } from "../src/renderer/windows/chat/SideChatDrawer";
 
 afterEach(cleanup);
+// The controller restores its transcript from localStorage, so each test starts
+// from an empty store instead of inheriting the previous test's conversation.
+beforeEach(() => window.localStorage.clear());
 
 describe("sideChatQuote", () => {
   it("prefixes every line and clips at 4000 UTF-16 units", () => {

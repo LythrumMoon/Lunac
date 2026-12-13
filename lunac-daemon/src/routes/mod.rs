@@ -142,6 +142,8 @@ pub fn plugin_scope_for_path(path: &str) -> &'static str {
         || under("/api/computer-use")
         || under("/api/core/semantic")
         || under("/api/core/policy")
+        || under("/api/core/mcp")
+        || under("/api/core/lsp")
     {
         "ai"
     } else if under("/api/music") {
@@ -245,6 +247,9 @@ fn dispatch_scoped(
         ("GET", "/api/core/policy/metrics") => core::policy_metrics(),
         ("GET", "/api/core/policy/config") => core::policy_config(root, target),
         ("POST", "/api/core/policy/eval") => core::policy_eval(root, body),
+        // M11：MCP 懒加载 supervisor 与常驻 LSP 池探针。
+        ("GET", "/api/core/mcp/metrics") => core::mcp_metrics(root),
+        ("GET", "/api/core/lsp/metrics") => core::lsp_metrics(),
 
         // R3：Electron / 宿主未捕获异常也进统一 `logs/crashes/` 账本。
         ("POST", "/api/core/crash/report") => core::crash_report(root, body),
@@ -327,6 +332,9 @@ mod tests {
         assert_eq!(plugin_scope_for_path("/api/core/semantic/search"), "ai");
         assert_eq!(plugin_scope_for_path("/api/core/policy/eval"), "ai");
         assert_eq!(plugin_scope_for_path("/api/core/semantic"), "ai");
+        // M11：MCP / LSP 探针与 AI 同域（崩溃与日志归属按调用方）。
+        assert_eq!(plugin_scope_for_path("/api/core/mcp/metrics"), "ai");
+        assert_eq!(plugin_scope_for_path("/api/core/lsp/metrics"), "ai");
         // 核心 / 设置 / 未知路由统一归 app；崩溃与日志仍由调用方自带归属。
         assert_eq!(plugin_scope_for_path("/api/core/search"), "app");
         assert_eq!(plugin_scope_for_path("/api/core/logs/app"), "app");

@@ -306,7 +306,7 @@ const DEFAULT_PRICING_JSON: &str = r#"{
 "#;
 
 pub fn pricing_path(root: &Path) -> PathBuf {
-    root.join("config").join("pricing.json")
+    crate::paths::config_write_path(root, "ai", "pricing.json")
 }
 
 fn pending_path(root: &Path) -> PathBuf {
@@ -944,8 +944,8 @@ mod tests {
             !path.with_file_name("pricing.json.tmp").exists(),
             "临时文件必须被 rename 掉"
         );
-        // 只有 config/pricing.json 这一个文件：没有多出任何兄弟文件。
-        let names: Vec<String> = std::fs::read_dir(root.join("config"))
+        // 只有分类目录 ai 与其中的 pricing.json：没有多出任何兄弟文件。
+        let names: Vec<String> = std::fs::read_dir(path.parent().unwrap())
             .unwrap()
             .filter_map(|e| e.ok()?.file_name().into_string().ok())
             .collect();

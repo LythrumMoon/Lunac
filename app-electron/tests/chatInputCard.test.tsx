@@ -496,7 +496,7 @@ describe("ChatInputCard", () => {
   });
 
   describe("dual usage slot and symmetric hover capsules", () => {
-    it("renders the 35% / 30% / 35% slot above the textarea", () => {
+    it("renders the 35% / 30% / 35% slot below the textarea and above the toolbar", () => {
       render(
         <ChatInputCard
           value=""
@@ -507,9 +507,9 @@ describe("ChatInputCard", () => {
       );
       const bar = screen.getByTestId("composer-usage-bar");
       const textarea = screen.getByRole("textbox", { name: "消息" });
-      // The dual slot sits above the composer input, not under the toolbar.
+      // The dual slot sits below the composer textarea and above the bottom toolbar.
       expect(
-        bar.compareDocumentPosition(textarea) & Node.DOCUMENT_POSITION_FOLLOWING,
+        textarea.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING,
       ).toBeTruthy();
       const left = screen.getByTestId("composer-usage-left");
       const middle = screen.getByTestId("composer-usage-middle");

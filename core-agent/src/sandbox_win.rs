@@ -37,8 +37,15 @@ use std::time::Duration;
 /// Default wall-clock timeout, kept byte-for-byte in sync with
 /// `crates/lunac-core/src/sandbox_win.rs::SandboxLimits::default()`.
 pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
-/// Default per-process / per-job committed-memory cap (512 MiB), same source.
-pub const DEFAULT_MAX_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
+/// Default per-process / per-job committed-memory cap (4 GiB), same source.
+///
+/// Dogfood-5: this used to be 512 MiB, which Node/V8 (`tsc --noEmit`) and rustc
+/// blew through instantly — V8 aborts with "Zone OOM" and rustc dies with
+/// `memory allocation of N bytes failed`, both *inside* the sandbox, so a plain
+/// type-check looked like a broken toolchain. 4 GiB is enough headroom for a real
+/// frontend/rustc job while still bounding a runaway leak (a fork bomb is caught
+/// by `DEFAULT_MAX_ACTIVE_PROCESSES` anyway).
+pub const DEFAULT_MAX_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Default max active processes in the job (fork-bomb ceiling), same source.
 pub const DEFAULT_MAX_ACTIVE_PROCESSES: u32 = 8;
 
@@ -183,6 +190,144 @@ impl SandboxSpec {
 /// 沙箱的**可撤销**部分：一次 `prepare` 的产物，`Drop` 时按逆序还原。
 pub struct Restorer {
     actions: Vec<Undo>,
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Dogfood-5：工具链目录的**只读 + 执行**授权
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 一个工具链根在第几层可以授予：「根本身」还是「根的每个一级子目录」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolchainGrant {
+    /// 只在根目录追加一条继承 ACE（`subdirs = false`）。
+    Root,
+    /// 根本身不可读也要能进去找文件：授权根的每个一级子目录（`subdirs = true`）。
+    Children,
+}
+
+/// PATH 上被判定为「工具链 / 运行时」的目录及其授权方式。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolchainDir {
+    pub path: PathBuf,
+    pub grant: ToolchainGrant,
+}
+
+/// 判定工具链目录时看的一级文件名（小写比较，带 `.exe` 与不带都算）。
+const TOOLCHAIN_SIGNATURES: &[&str] = &[
+    "cargo.exe",
+    "rustc.exe",
+    "rustup.exe",
+    "node.exe",
+    "npm.cmd",
+    "tsc",
+    "tsc.cmd",
+    "git.exe",
+    "gcc.exe",
+    "g++.exe",
+    "clang.exe",
+    "python.exe",
+    "python3.exe",
+    "go.exe",
+    "cmake.exe",
+    "ninja.exe",
+];
+
+/// 「运行时根」的判别：这些目录里的**可执行文件在两级以下**（`bin/`、`<ver>/bin/`、
+/// `versions/<ver>/`），用户装完工具链后根目录常常已经不在 PATH 上。
+const RUNTIME_ROOT_MARKERS: &[&str] = &[".cargo", ".rustup", "nvm", "volta", ".pyenv", "fnm"];
+
+/// PATH 拆分。**不能同时按 `;` 与 `:` 切**：Windows 路径里的 `D:\` 会被拆成 `D`，
+/// 于是每个工具链目录都消失（这个 bug 正是本函数的单测抓出来的）。按平台只取一种分隔符。
+fn split_path_list(raw: &str) -> Vec<&str> {
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    raw.split(separator)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// 目录里是否有工具链可执行文件。
+fn has_toolchain_signature(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        TOOLCHAIN_SIGNATURES.contains(&name.as_str())
+    })
+}
+
+fn is_runtime_root(path: &Path) -> bool {
+    let mut matched = false;
+    for component in path.components() {
+        let text = component.as_os_str().to_string_lossy().to_ascii_lowercase();
+        if RUNTIME_ROOT_MARKERS.contains(&text.as_str()) {
+            matched = true;
+        }
+    }
+    matched
+}
+
+/// 同一个目录在前缀层面是否已被另一个授权覆盖（避免对同一棵子树重复改 ACL）。
+fn covered_by(candidate: &Path, accepted: &[ToolchainDir]) -> bool {
+    accepted.iter().any(|dir| {
+        dir.grant == ToolchainGrant::Root
+            && candidate.starts_with(&dir.path)
+            && candidate != dir.path
+    })
+}
+
+fn push_unique(out: &mut Vec<ToolchainDir>, dir: ToolchainDir) {
+    if !out.iter().any(|d| d.path == dir.path) {
+        out.push(dir);
+    }
+}
+
+/// 由 `PATH` 与用户环境推导出需要**只读 + 执行**授权的工具链目录。
+///
+/// 规则（顺序即优先级）：
+///   ① PATH 上的目录，若**本身**带工具链可执行文件（`cargo.exe` / `node.exe` / `tsc` …）
+///      ⇒ 授权该目录（`Root`，继承生效）；
+///   ② 命中运行时根标记（`.cargo` / `.rustup` / `nvm` / `volta` / `.pyenv` / `fnm`）
+///      ⇒ 授权**一级子目录**（`Children`）：`<root>\bin`、`<root>\toolchains\<ver>` …
+///      都在里面，而根本身常常不可读也没关系；
+///   ③ 已被 ① 覆盖的重复项丢掉。
+///
+/// 纯函数：只读文件系统做存在性 / 签名探测，不改任何 ACL。**授予的权限永远是读 + 执行**，
+/// 写权限一条都不给 —— 写仍然只属于工作区根与沙箱临时目录（见 `prepare_with`）。
+pub fn toolchain_read_exec_dirs(path_env: &str) -> Vec<ToolchainDir> {
+    let mut out: Vec<ToolchainDir> = Vec::new();
+    for raw in split_path_list(path_env) {
+        let path = PathBuf::from(raw);
+        if !path.is_dir() {
+            continue;
+        }
+        if is_runtime_root(&path) {
+            push_unique(
+                &mut out,
+                ToolchainDir {
+                    path,
+                    grant: ToolchainGrant::Children,
+                },
+            );
+            continue;
+        }
+        if has_toolchain_signature(&path) && !covered_by(&path, &out) {
+            push_unique(
+                &mut out,
+                ToolchainDir {
+                    path,
+                    grant: ToolchainGrant::Root,
+                },
+            );
+        }
+    }
+    out
+}
+
+/// 当前进程的 `PATH`。
+pub fn toolchain_read_exec_dirs_from_env() -> Vec<ToolchainDir> {
+    toolchain_read_exec_dirs(&std::env::var("PATH").unwrap_or_default())
 }
 
 enum Undo {
@@ -344,6 +489,58 @@ impl Sandbox {
                         if granted == 0 {
                             reason =
                                 Some("AppContainer SID 建好了，但一个根都没授权成功".into());
+                        }
+                        // Dogfood-5：PATH 上的工具链 / 运行时目录只给**读 + 执行**。
+                        // 少了这一段，`cargo` / `node` 在 AppContainer 里根本起不来
+                        // （可执行文件读不到 = 0xC0000135 / 拒绝访问），于是「沙箱里跑
+                        // tsc --noEmit」看起来像工具链坏了。写权限一条都不给：写仍然
+                        // 只属于工作区根与沙箱临时目录。
+                        let mut toolchain_granted = 0usize;
+                        let toolchain_dirs = toolchain_read_exec_dirs_from_env();
+                        for dir in &toolchain_dirs {
+                            let targets: Vec<PathBuf> = match dir.grant {
+                                ToolchainGrant::Root => vec![dir.path.clone()],
+                                ToolchainGrant::Children => {
+                                    match std::fs::read_dir(&dir.path) {
+                                        Ok(entries) => {
+                                            let mut children: Vec<PathBuf> = entries
+                                                .flatten()
+                                                .map(|e| e.path())
+                                                .filter(|p| p.is_dir())
+                                                .collect();
+                                            // 稳定顺序：同一台机器每次跑出同一串日志。
+                                            children.sort();
+                                            children
+                                        }
+                                        Err(why) => {
+                                            crate::log::warn(format!(
+                                                "沙箱工具链目录读不出子目录（{}）：{why}",
+                                                dir.path.display()
+                                            ));
+                                            Vec::new()
+                                        }
+                                    }
+                                }
+                            };
+                            for target in targets {
+                                match win::grant_dir(&target, &sid, false) {
+                                    Ok(undo) => {
+                                        toolchain_granted += 1;
+                                        restore_actions.push(undo);
+                                    }
+                                    Err(why) => crate::log::warn(format!(
+                                        "沙箱 ACL 只读授予失败（{}）：{why}",
+                                        target.display()
+                                    )),
+                                }
+                            }
+                        }
+                        if !toolchain_dirs.is_empty() {
+                            crate::log::info(format!(
+                                "沙箱工具链只读授权：{} 个目录候选，{} 个授予成功",
+                                toolchain_dirs.len(),
+                                toolchain_granted
+                            ));
                         }
                         app_container_sid = Some(sid);
                         // ACL 授权与属性表都可能在启动那一刻失败 ⇒ 级别先按 AppContainer 报，
@@ -622,10 +819,24 @@ mod win {
     pub const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
     pub const STILL_ACTIVE: u32 = 259;
     /// `FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE`
-    const READ: u32 = 0x0012_0089;
-    const WRITE: u32 = 0x0012_0116;
-    const EXEC: u32 = 0x0012_00A0;
-    const DELETE: u32 = 0x0001_0000;
+    pub const READ: u32 = 0x0012_0089;
+    pub const WRITE: u32 = 0x0012_0116;
+    pub const EXEC: u32 = 0x0012_00A0;
+    pub const DELETE: u32 = 0x0001_0000;
+
+    /// 「会改变文件内容或属性」的那几位，**不含** `READ_CONTROL` / `SYNCHRONIZE`
+    /// （`0x0012_0000`）这类读写两侧共用的标准位 —— `FILE_GENERIC_WRITE` 里也含它们，
+    /// 所以直接拿 `READ|EXEC` 与 `WRITE` 做 AND 会误报。
+    ///
+    /// `FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES |
+    ///  DELETE | WRITE_DAC | WRITE_OWNER`
+    pub const WRITE_BITS: u32 = 0x0000_0002
+        | 0x0000_0004
+        | 0x0000_0010
+        | 0x0000_0100
+        | 0x0001_0000
+        | 0x0004_0000
+        | 0x0008_0000;
     pub const DISABLE_MAX_PRIVILEGE: u32 = 0x0000_0001;
     pub const LUA_TOKEN: u32 = 0x0000_0004;
     pub const TOKEN_QUERY: u32 = 0x0008;
@@ -645,6 +856,21 @@ mod win {
         } else {
             READ | EXEC
         }
+    }
+
+    /// 只读路径的授权掩码，并且**强制**断言它一位写权限都不含。
+    ///
+    /// `file_access(false)` 是纯常量表达式，任何人不小心把 `WRITE` 加进去都不会有
+    /// 编译期反应；这里在运行时（debug 断言）把住这道门，工具链目录的授权只能走这个
+    /// 入口，于是「只读目录被授了写权限」永远不会静默发生。
+    pub fn read_exec_access() -> u32 {
+        let mask = file_access(false);
+        debug_assert_eq!(
+            mask & WRITE_BITS,
+            0,
+            "只读授权掩码里出现了写位（mask={mask:#x}）"
+        );
+        mask
     }
 
     // ── 结构体 ──
@@ -1086,7 +1312,13 @@ mod win {
         }
 
         let entry = ExplicitAccessW {
-            access_permissions: file_access(writable),
+            // 只读（工具链 / 运行时目录）走 `read_exec_access`：编译期常量之外还多一道
+            // 运行时断言，写位不可能混进来。
+            access_permissions: if writable {
+                file_access(true)
+            } else {
+                read_exec_access()
+            },
             access_mode: GRANT_ACCESS,
             inheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
             trustee: TrusteeW {
@@ -1787,11 +2019,34 @@ mod tests {
     #[test]
     fn job_limits_match_the_host_module() {
         assert_eq!(DEFAULT_TIMEOUT_MS, 30_000);
-        assert_eq!(DEFAULT_MAX_MEMORY_BYTES, 512 * 1024 * 1024);
         assert_eq!(DEFAULT_MAX_ACTIVE_PROCESSES, 8);
         let limits = JobLimits::default();
-        assert_eq!(limits.max_memory_bytes, 512 * 1024 * 1024);
         assert_eq!(limits.max_active_processes, 8);
+        assert_eq!(limits.max_memory_bytes, DEFAULT_MAX_MEMORY_BYTES);
+    }
+
+    /// Dogfood-5：Job Object 内存上限必须 >= 4 GiB，否则 Node/V8（`tsc --noEmit`）
+    /// 和 rustc 会在沙箱**里面**撞上提交内存上限 —— V8 报 Zone OOM、rustc 报
+    /// `memory allocation of N bytes failed`，看起来像工具链坏了，实际是沙箱太小。
+    #[test]
+    fn job_object_memory_limit_is_at_least_four_gib() {
+        const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
+        assert!(
+            DEFAULT_MAX_MEMORY_BYTES >= FOUR_GIB,
+            "DEFAULT_MAX_MEMORY_BYTES 必须 >= 4 GiB，实得 {DEFAULT_MAX_MEMORY_BYTES}"
+        );
+        let limits = JobLimits::default();
+        assert!(
+            limits.max_memory_bytes >= FOUR_GIB,
+            "JobLimits::default().max_memory_bytes 必须 >= 4 GiB，实得 {}",
+            limits.max_memory_bytes
+        );
+        // 仍然要有上限（4 GiB 是余量，不是「不限制」）。
+        assert!(limits.max_memory_bytes > 0, "内存上限不许关掉");
+        assert!(
+            limits.max_memory_bytes >= 512 * 1024 * 1024,
+            "不许比旧的 512 MiB 更小"
+        );
     }
 
     /// 级别字符串：这三个词是**对用户的承诺**，改一个字就等于换了一种说法。
@@ -2218,5 +2473,238 @@ mod win_tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── Dogfood-5：工具链目录只读 + 执行授权 ─────────────────────────────────
+
+    /// 造一个假的工具链目录（含 `cargo.exe` / `node.exe` 等签名文件）。
+    fn fake_toolchain_dir(tag: &str, files: &[&str]) -> PathBuf {
+        let dir = temp_workspace(tag);
+        for name in files {
+            std::fs::write(dir.join(name), b"stub").expect("write stub tool");
+        }
+        dir
+    }
+
+    /// (a) PATH 上的工具链目录被识别出来，且**只**要求读 + 执行授权。
+    #[test]
+    fn toolchain_dirs_are_detected_and_grants_are_read_exec_only() {
+        let cargo_bin = fake_toolchain_dir("tc-cargo", &["cargo.exe", "rustc.exe"]);
+        let node_bin = fake_toolchain_dir("tc-node", &["node.exe", "npm.cmd", "tsc"]);
+        let not_a_toolchain = fake_toolchain_dir("tc-plain", &["readme.txt"]);
+        let missing = std::env::temp_dir().join("lunac-sbx-tc-does-not-exist-xyz");
+
+        let path_env = format!(
+            "{};{};{};{}",
+            cargo_bin.display(),
+            not_a_toolchain.display(),
+            node_bin.display(),
+            missing.display()
+        );
+        let found = toolchain_read_exec_dirs(&path_env);
+        let paths: Vec<PathBuf> = found.iter().map(|d| d.path.clone()).collect();
+        assert!(
+            paths.contains(&cargo_bin),
+            "含 cargo.exe 的目录必须被识别：{paths:?}"
+        );
+        assert!(
+            paths.contains(&node_bin),
+            "含 node.exe 的目录必须被识别：{paths:?}"
+        );
+        assert!(
+            !paths.contains(&not_a_toolchain),
+            "普通目录不得被授权：{paths:?}"
+        );
+        assert!(!paths.contains(&missing), "不存在的目录必须跳过：{paths:?}");
+        for dir in &found {
+            assert_eq!(
+                dir.grant,
+                ToolchainGrant::Root,
+                "PATH 直命中的工具链目录按根授权"
+            );
+        }
+
+        // 关键断言：授予的访问掩码只有 READ | EXEC，**任何写位都不许出现**。
+        let mask = win::file_access(false);
+        assert_eq!(mask, win::EXEC | win::READ, "只读档必须是 READ|EXEC");
+        assert_eq!(
+            mask & win::WRITE_BITS,
+            0,
+            "工具链目录的授权掩码不得含任何写位（mask={mask:#x}, write={:#x}）",
+            win::WRITE_BITS
+        );
+        // 可写根的掩码必须真的有写位 —— 否则上一条断言毫无意义。
+        assert_ne!(
+            win::file_access(true) & win::WRITE_BITS,
+            0,
+            "可写根必须真的带写位"
+        );
+        // 可写根才拿得到写权限 —— 两者必须是不同的掩码。
+        assert_ne!(
+            win::file_access(true),
+            win::file_access(false),
+            "可写根与工具链目录不许共用同一个掩码"
+        );
+
+        let _ = std::fs::remove_dir_all(&cargo_bin);
+        let _ = std::fs::remove_dir_all(&node_bin);
+        let _ = std::fs::remove_dir_all(&not_a_toolchain);
+    }
+
+    /// (a2) 运行时根（`.cargo` / `.rustup` 一类）授权其一级子目录，因为 `cargo.exe`
+    /// 在 `<root>\bin\`，根目录本身常常连读都读不到。
+    #[test]
+    fn runtime_roots_are_granted_through_their_children() {
+        let home = temp_workspace("tc-cargo-home");
+        let cargo_home = home.join(".cargo");
+        std::fs::create_dir_all(cargo_home.join("bin")).expect("cargo bin");
+        std::fs::create_dir_all(cargo_home.join("registry")).expect("cargo registry");
+
+        let found = toolchain_read_exec_dirs(&cargo_home.display().to_string());
+        assert_eq!(found.len(), 1, "运行时根只出现一次：{found:?}");
+        assert_eq!(found[0].path, cargo_home);
+        assert_eq!(
+            found[0].grant,
+            ToolchainGrant::Children,
+            ".cargo 必须按子目录授权（cargo.exe 在 .cargo\\bin 里）"
+        );
+        // 子目录授权同样只读：仍然没有写位。
+        assert_eq!(
+            win::file_access(false) & win::WRITE_BITS,
+            0,
+            "运行时根的子目录授权也不许带写位"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// (b) 真机上：工具链目录被授予**读 + 执行**，而在其中写文件必须失败。
+    ///
+    /// 只在 AppContainer 真的可用时才有意义 —— 降级级别里「写不进去」不是 ACL 的功劳，
+    /// 断言会变成假阳性，所以那种情况直接跳过（并如实说明）。
+    #[test]
+    fn toolchain_dirs_get_read_only_grant_never_write() {
+        if !app_container_available() {
+            eprintln!(
+                "skip toolchain_dirs_get_read_only_grant_never_write: \
+                 AppContainer 不可用，ACL 授权无从验证"
+            );
+            return;
+        }
+        let tool_root = fake_toolchain_dir("tc-grant", &["cargo.exe"]);
+        let (sid, _) = win::app_container().expect("app container sid");
+        let undo = win::grant_dir(&tool_root, &sid, false).expect("read/exec grant");
+
+        let dir = temp_workspace("tc-grant-ws");
+        let sbx = Sandbox::prepare(SandboxSpec {
+            mode: SandboxMode::WorkspaceWrite,
+            network: false,
+            workspace: Some(dir.clone()),
+            temp_dir: dir.join("sbx-tmp"),
+        });
+        assert_eq!(
+            sbx.level(),
+            SandboxLevel::AppContainer,
+            "前提：AppContainer 必须真的生效"
+        );
+
+        // 工具链目录只授读 + 执行 ⇒ 往里写必须被内核拒绝。
+        let probe = format!(
+            "echo probe> \"{}\"",
+            tool_root.join("lunac-write-probe.txt").display()
+        );
+        let out = exec(
+            &sbx,
+            &probe,
+            Some(&dir),
+            Duration::from_secs(30),
+            64 * 1024,
+            &NoCancel,
+        )
+        .expect("sandbox exec");
+        assert!(
+            !tool_root.join("lunac-write-probe.txt").exists(),
+            "工具链目录只授读 + 执行，写必须被内核拒绝（level={}, stderr={:?}）",
+            out.meta.level.as_str(),
+            out.stderr
+        );
+        assert_ne!(out.meta.exit_code, Some(0), "写入工具链目录的命令必须失败");
+
+        match undo {
+            Undo::RestoreDacl { path, sd } => {
+                win::restore_dacl(&path, &sd).expect("restore toolchain acl");
+            }
+            other => {
+                let _ = other;
+                panic!("expected a dacl restore action");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tool_root);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (c) workspace-write 下，工作区里的写必须成功，而**工作区之外**的写必须被拒。
+    #[test]
+    fn workspace_write_still_blocks_writes_outside_the_workspace() {
+        if !app_container_available() {
+            eprintln!(
+                "skip workspace_write_still_blocks_writes_outside_the_workspace: \
+                 AppContainer 不可用，工作区外写拦截无从验证"
+            );
+            return;
+        }
+        let dir = temp_workspace("outside-ws");
+        let outside = temp_workspace("outside-target");
+        let sbx = Sandbox::prepare(spec_in(&dir, SandboxMode::WorkspaceWrite));
+        assert_eq!(
+            sbx.level(),
+            SandboxLevel::AppContainer,
+            "前提：AppContainer 生效"
+        );
+
+        // 工作区内：允许。
+        let inside = exec(
+            &sbx,
+            "echo probe> lunac-sbx-inside.txt",
+            Some(&dir),
+            Duration::from_secs(30),
+            64 * 1024,
+            &NoCancel,
+        )
+        .expect("sandbox exec");
+        assert_eq!(
+            inside.meta.exit_code,
+            Some(0),
+            "工作区内写必须成功：{:?}",
+            inside.stderr
+        );
+        assert!(
+            dir.join("lunac-sbx-inside.txt").exists(),
+            "工作区内文件必须落地"
+        );
+
+        // 工作区外（相邻临时目录）：必须被拒。
+        let outside_probe = format!(
+            "echo probe> \"{}\"",
+            outside.join("lunac-sbx-outside.txt").display()
+        );
+        let out = exec(
+            &sbx,
+            &outside_probe,
+            Some(&dir),
+            Duration::from_secs(30),
+            64 * 1024,
+            &NoCancel,
+        )
+        .expect("sandbox exec");
+        assert!(
+            !outside.join("lunac-sbx-outside.txt").exists(),
+            "workspace-write 下工作区之外的写必须被内核拒绝（level={}）",
+            out.meta.level.as_str()
+        );
+        assert_ne!(out.meta.exit_code, Some(0), "工作区外写命令必须失败");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

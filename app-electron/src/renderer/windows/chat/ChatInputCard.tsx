@@ -55,9 +55,29 @@ export interface UsageDetails {
   outputTokens?: number;
   reasoningTokens?: number;
   cacheReadTokens?: number;
+  cacheCreationTokens?: number;
   cacheHitRatio?: number;
   estimatedCost?: number;
   durationMs?: number;
+}
+
+/**
+ * 本轮总消耗 = input + output + reasoning of the latest turn.
+ *
+ * Kept apart from the context-window occupancy on purpose: the left slot names
+ * this number and the right slot names the occupancy, so the two bars, the
+ * turn toolbar and the `上下文` tab can never disagree about what a token count
+ * means.
+ */
+export function turnUsageTotal(details?: UsageDetails): number {
+  if (!details) {
+    return 0;
+  }
+  const sum =
+    Math.max(0, Math.trunc(details.inputTokens ?? 0)) +
+    Math.max(0, Math.trunc(details.outputTokens ?? 0)) +
+    Math.max(0, Math.trunc(details.reasoningTokens ?? 0));
+  return sum;
 }
 
 /** A passage quoted out of the chat stream, shown as a removable chip. */
@@ -740,10 +760,24 @@ export function ChatInputCard({
   const model = models.find((item) => item.id === activeModelId);
   const runModeLabel = RUN_MODES.find((item) => item.id === runMode)?.label ?? "白名单";
   const currentEffortLabel = effortLabel(thinkingEffort);
-  const usagePercent = contextUsagePercent(tokenUsage);
-  const contextPercent = contextUsagePercent(contextUsage ?? tokenUsage);
   const usageUsed = Math.max(0, Math.trunc(tokenUsage?.used ?? 0));
   const usageLimit = Math.max(1, Math.trunc(tokenUsage?.limit ?? DEFAULT_CONTEXT_LIMIT));
+  /**
+   * The left slot reports 本轮总消耗 when a breakdown arrived, otherwise it falls
+   * back to the context occupancy so an idle composer still shows a number.
+   */
+  const turnTotal = turnUsageTotal(usageDetails);
+  const hasTurnUsage = turnTotal > 0;
+  /**
+   * Both percentages divide by the SAME context limit: the left is 本轮消耗's
+   * share of it, the right is 当前上下文窗口占用's share. Same denominator is
+   * what makes the left bar, the right bar, the turn toolbar and the `上下文`
+   * tab mathematically aligned.
+   */
+  const usagePercent = hasTurnUsage
+    ? contextUsagePercent({ used: turnTotal, limit: usageLimit })
+    : contextUsagePercent(tokenUsage);
+  const contextPercent = contextUsagePercent(contextUsage ?? tokenUsage);
   const contextUsed = Math.max(0, Math.trunc((contextUsage ?? tokenUsage)?.used ?? 0));
   const contextLimit = Math.max(
     1,
@@ -1020,22 +1054,47 @@ export function ChatInputCard({
         </div>
       ) : null}
 
+      <textarea
+        className="lunac-input-card__textarea"
+        aria-label="消息"
+        rows={minLines}
+        value={value}
+        placeholder="随便问..."
+        onChange={(event) => onChange(event.target.value)}
+        onPaste={(event) => {
+          const files = filesFromClipboard(event.clipboardData);
+          if (files.length === 0) {
+            return;
+          }
+          event.stopPropagation();
+          event.preventDefault();
+          ingestFiles(files);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && !event.shiftKey) {
+            event.preventDefault();
+            send();
+          }
+        }}
+      />
+
       <div
         className="lunac-input-card__dualslot"
         data-testid="composer-usage-bar"
         data-percent={usagePercent}
         aria-label={`上下文用量 ${usagePercent}%`}
-        title={`Token 用量 ${formatTokenCount(usageUsed)} / ${formatTokenCount(usageLimit)} · 上下文占用 ${contextPercent}%`}
+        title={`本轮总消耗 ${formatTokenCount(turnTotal)} · 上下文窗口占用 ${formatTokenCount(contextUsed)} / ${formatTokenCount(contextLimit)}（${contextPercent}%）`}
       >
         <div
           className="lunac-input-card__slot lunac-input-card__slot--left"
           data-testid="composer-usage-left"
           data-percent={usagePercent}
+          data-mode={hasTurnUsage ? "turn" : "context"}
           onMouseEnter={() => setUsageHover("left")}
           onMouseLeave={() => setUsageHover(null)}
         >
           <span className="lunac-input-card__slot-label" aria-hidden="true">
-            Token
+            本轮消耗
           </span>
           <div
             className="lunac-input-card__usage-track"
@@ -1051,8 +1110,16 @@ export function ChatInputCard({
             />
           </div>
           <span className="lunac-input-card__usage-percent">{usagePercent}%</span>
-          <span className="lunac-input-card__usage-count">
-            {formatTokenCount(usageUsed)}
+          <span
+            className="lunac-input-card__usage-count"
+            data-testid="composer-usage-left-count"
+            title={
+              hasTurnUsage
+                ? `本轮总消耗 ${formatTokenCount(turnTotal)}（输入 + 输出 + 推理）`
+                : `当前上下文窗口占用 ${formatTokenCount(usageUsed)}`
+            }
+          >
+            {formatTokenCount(hasTurnUsage ? turnTotal : usageUsed)}
           </span>
           {usageHover === "left" || usagePopoverOpen ? (
             <button
@@ -1074,6 +1141,15 @@ export function ChatInputCard({
               aria-label="用量明细"
             >
               <div className="lunac-input-card__usage-popover-title">本轮用量</div>
+              <div
+                className="lunac-input-card__usage-popover-total"
+                data-testid="composer-usage-popover-total"
+              >
+                <span className="lunac-input-card__usage-popover-label">本轮总消耗</span>
+                <span className="lunac-input-card__usage-popover-value">
+                  {formatUsageTokens(hasTurnUsage ? turnTotal : usageDetails ? 0 : undefined)}
+                </span>
+              </div>
               <div className="lunac-input-card__usage-popover-grid">
                 <span className="lunac-input-card__usage-popover-item">
                   <span className="lunac-input-card__usage-popover-label">输入</span>
@@ -1094,9 +1170,15 @@ export function ChatInputCard({
                   </span>
                 </span>
                 <span className="lunac-input-card__usage-popover-item">
-                  <span className="lunac-input-card__usage-popover-label">缓存</span>
+                  <span className="lunac-input-card__usage-popover-label">缓存读取</span>
                   <span className="lunac-input-card__usage-popover-value">
                     {formatUsageTokens(usageDetails?.cacheReadTokens)}
+                  </span>
+                </span>
+                <span className="lunac-input-card__usage-popover-item">
+                  <span className="lunac-input-card__usage-popover-label">缓存写入</span>
+                  <span className="lunac-input-card__usage-popover-value">
+                    {formatUsageTokens(usageDetails?.cacheCreationTokens)}
                   </span>
                 </span>
                 <span className="lunac-input-card__usage-popover-item">
@@ -1171,30 +1253,6 @@ export function ChatInputCard({
           ) : null}
         </div>
       </div>
-
-      <textarea
-        className="lunac-input-card__textarea"
-        aria-label="消息"
-        rows={minLines}
-        value={value}
-        placeholder="随便问..."
-        onChange={(event) => onChange(event.target.value)}
-        onPaste={(event) => {
-          const files = filesFromClipboard(event.clipboardData);
-          if (files.length === 0) {
-            return;
-          }
-          event.stopPropagation();
-          event.preventDefault();
-          ingestFiles(files);
-        }}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" && !event.shiftKey) {
-            event.preventDefault();
-            send();
-          }
-        }}
-      />
 
       <div className="lunac-input-card__toolbar">
         <button

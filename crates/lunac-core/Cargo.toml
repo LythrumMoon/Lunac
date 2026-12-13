@@ -16,6 +16,10 @@ crate-type = ["cdylib", "rlib"]
 r4-zones = { path = "../r4-zones" }
 # 搜索结果以 JSON 交给 Dart（键序不影响解析；这里不追求字节稳定，因为不进请求前缀）。
 serde_json = "1"
+# M10 eval harness: deterministic regex validators. Already a transitive dependency
+# of the indexer / proxy stack, so this only promotes the existing version to a
+# direct dependency (`Cargo.lock` already contains regex 1.x).
+regex = "1"
 # 主题包 / 外观的 JSON 解析用 derive（serde_json 已传递依赖 serde，这里只是显式引用；
 # 与 v1 `app/src-tauri` 同一套写法）。
 serde = { version = "1", features = ["derive"] }

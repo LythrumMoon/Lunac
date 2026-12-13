@@ -77,7 +77,7 @@ pub fn home_url() -> &'static str {
 }
 
 fn config_path(root: &Path) -> PathBuf {
-    root.join("config").join("search.json")
+    crate::paths::config_write_path(root, "app", "search.json")
 }
 
 /// 自动更新配置（v1 `updater::UpdateConfig` 的两个字段，snake_case 只在本侧用）。
@@ -107,7 +107,7 @@ impl UpdateConfig {
 }
 
 fn update_path(root: &Path) -> PathBuf {
-    root.join("config").join("update.json")
+    crate::paths::config_write_path(root, "app", "update.json")
 }
 
 /// 读自动更新配置；文件不存在 / 被改坏一律回落默认（**开**），与 v1 同一条判据。

@@ -162,13 +162,14 @@ pub fn set_combo(root: &Path, combo: &str) -> Result<(), (i32, String)> {
             "组合键格式不正确：至少一个修饰键 + 一个主键（如 Ctrl+Alt+Space）".to_string(),
         ));
     }
-    let sender = {
-        let guard = CONTROL
-            .lock()
-            .map_err(|_| (3, "热键线程状态损坏".to_string()))?;
-        guard
-            .clone()
-            .ok_or_else(|| (3, "热键线程未启动".to_string()))?
+    // 热键线程没起（Electron 宿主自己 `globalShortcut` 注册时就是这种形态）：配置仍是
+    // **唯一真值**，必须落盘 —— 否则每次启动都读回默认键（「每次启动重置热键」）。
+    let sender = match CONTROL.lock() {
+        Ok(guard) => guard.clone(),
+        Err(_) => None,
+    };
+    let Some(sender) = sender else {
+        return save_combo(root, combo).map_err(|reason| (2, reason));
     };
     let (reply_tx, reply_rx) = mpsc::channel();
     sender
@@ -191,8 +192,13 @@ pub fn set_combo(root: &Path, combo: &str) -> Result<(), (i32, String)> {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn set_combo(_root: &Path, _combo: &str) -> Result<(), (i32, String)> {
-    Err((3, "全局热键暂只在 Windows 实现（Linux 待补）".to_string()))
+pub fn set_combo(root: &Path, combo: &str) -> Result<(), (i32, String)> {
+    // 非 Windows 没有 `RegisterHotKey`，但配置照样要留住：宿主自己负责唤出键。
+    let combo = combo.trim();
+    if combo.is_empty() {
+        return Err((1, "组合键不能为空".to_string()));
+    }
+    save_combo(root, combo)
 }
 
 #[cfg(target_os = "windows")]
@@ -321,17 +327,24 @@ unsafe fn apply_combo(request: ComboRequest, current: &mut String) {
 
 /// 读 `<root>/config/hotkey.json` 的 `combo`；读不到 / 格式坏都返回 None（用默认键）。
 fn load_combo(root: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(root.join("config").join("hotkey.json")).ok()?;
+    let text =
+        std::fs::read_to_string(crate::paths::config_read_path(root, "app", "hotkey.json")).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     value.get("combo")?.as_str().map(|s| s.trim().to_string())
 }
 
 /// 写 `<root>/config/hotkey.json`（临时文件 + rename，只保留 `combo`）。
-#[cfg(target_os = "windows")]
+fn save_path(root: &Path) -> PathBuf {
+    crate::paths::config_write_path(root, "app", "hotkey.json")
+}
+
 fn save_combo(root: &Path, combo: &str) -> Result<(), String> {
-    let dir = root.join("config");
+    let path = save_path(root);
+    let dir = path.parent().unwrap_or(root).to_path_buf();
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
-    let path = dir.join("hotkey.json");
+    // 落点就是 `save_path` 算出来的那个文件（分类目录优先、只存在旧扁平文件则续写旧文件），
+    // 与 `load_combo` 的 `config_read_path` 对齐。
+    let path = path;
     let text = serde_json::json!({ "combo": combo }).to_string();
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, text).map_err(|e| format!("写热键配置失败: {e}"))?;
@@ -446,10 +459,30 @@ mod tests {
         save_combo(&root, "Ctrl+Shift+K").expect("save combo");
         assert_eq!(load_combo(&root).as_deref(), Some("Ctrl+Shift+K"));
 
-        std::fs::write(root.join("config").join("hotkey.json"), "{oops").expect("write bad json");
+        std::fs::write(save_path(&root), "{oops").expect("write bad json");
         assert_eq!(load_combo(&root), None);
         // 坏配置回退默认组合（不能让唤出彻底失效）。
         assert_eq!(current_combo(&root), DEFAULT_HOTKEY);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Without a hotkey thread (Electron host owns `globalShortcut`) the combo
+    /// must still be persisted, otherwise every start reads the default back.
+    #[test]
+    fn set_combo_persists_even_when_no_hotkey_thread_is_running() {
+        let root = std::env::temp_dir().join(format!("lunac-hotkey-nothread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("temp root");
+
+        // 单测进程里没有启动热键线程，CONTROL 必然是 None。
+        assert!(CONTROL.lock().expect("control mutex").is_none());
+        set_combo(&root, "Ctrl+Shift+F9").expect("set combo must succeed without the thread");
+        assert_eq!(load_combo(&root).as_deref(), Some("Ctrl+Shift+F9"));
+
+        // 非法组合仍然拒绝，而且不能把已存的合法值写坏。
+        assert_eq!(set_combo(&root, "Space").expect_err("no modifier").0, 1);
+        assert_eq!(set_combo(&root, "  ").expect_err("blank").0, 1);
+        assert_eq!(load_combo(&root).as_deref(), Some("Ctrl+Shift+F9"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

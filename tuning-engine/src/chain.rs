@@ -14,7 +14,8 @@
 
 use crate::biquad::{Biquad, State};
 use crate::config::{
-    ChainConfig, CrossfeedMode, Filter, MAX_DAMPING_DB, MAX_STEREO_DELAY_US, MAX_STEREO_WIDTH,
+    ChainConfig, CrossfeedMode, Filter, MAX_DAMPING_DB, MAX_PREAMP_DB, MAX_STEREO_DELAY_US,
+    MAX_STEREO_WIDTH,
 };
 use crate::measure::{self, Response};
 use crate::wav::Audio;
@@ -22,6 +23,18 @@ use crate::wav::Audio;
 /// 限幅器的目标上限（约 −0.3 dBFS）。挑 0.966 而不是 1.0：整数写回那一层会在
 /// `±1.0` 上做钳位，贴到 1.0 的样本再经过一次量化就可能越界。
 const LIMITER_CEILING: f64 = 0.966;
+
+/// 实时参数平滑的时间常数（秒）。5ms ⇒ 63% 的路程；到 99% 约 23ms，
+/// 而对 1kHz 这个「可听的最敏感段」来说 5ms 只有 5 个周期 —— 足以把台阶抹成斜坡。
+///
+/// **为什么必须有它**：宿主线程把新参数写进 runtime 的那一刻，如果逐样本直接换值，
+/// 输出就会出现一个台阶（click），连续拖动则是一串台阶（zipper noise）。
+const SMOOTHING_TAU_SECS: f64 = 0.005;
+
+/// 平滑器「落到位」的判据（相对误差）。一阶指数永远到不了目标（只是越来越近），
+/// 所以在 1e-10 就把它钉到目标上：既避免无限长的尾巴，也让「中性参数 ⇒ 逐位直通」
+/// 这条在平滑结束后仍然成立。
+const SMOOTH_SNAP: f64 = 1e-10;
 
 /// 一次读表拿到的**电平快照**（`ChainRuntime::meter_snapshot`）。
 ///
@@ -49,6 +62,9 @@ pub struct MeterSnapshot {
 pub struct Chain {
     preamp: f64,
     preamp_db: f64,
+    /// 编译这条链时的采样率。运行期平滑的速率（`Smoother` 的系数）由它定 ——
+    /// 同一条配置在 44.1k / 48k 上各自 `build`，各自拿自己的速率。
+    sample_rate: f64,
     stages: Vec<Biquad>,
     /// 全局延迟的样本数（0 = 不延迟）。按**音频自己的采样率**换算。
     delay_samples: usize,
@@ -85,8 +101,6 @@ struct Phase2Params {
     /// 交叉馈送的延迟样本数（整数部分）与线性插值权重。
     crossfeed_delay_int: usize,
     crossfeed_delay_frac: f64,
-    /// 交叉馈送整体归一化系数 `1 / (1 + k)`，保证单声道直流增益不超过 1.0。
-    crossfeed_norm: f64,
     /// 立体声宽度。1.0 = 中性。
     stereo_width: f64,
     auto_preamp: bool,
@@ -112,7 +126,6 @@ impl Phase2Params {
             crossfeed_alpha: 0.0,
             crossfeed_delay_int: 0,
             crossfeed_delay_frac: 0.0,
-            crossfeed_norm: 1.0,
             stereo_width: 1.0,
             auto_preamp: false,
             limiter_release: release_coeff(0.3, sample_rate),
@@ -135,6 +148,94 @@ fn release_coeff(tau_secs: f64, sample_rate: f64) -> f64 {
 /// 一两个样本就掉光），电平表会跟着抖成噪声。
 fn peak_decay(sample_rate: f64) -> f64 {
     (-1.0 / (0.3 * sample_rate)).exp()
+}
+
+/// 逐样本的**一阶指数平滑器**：`y += a * (x - y)`，`a = 1 - exp(-1/(τ·fs))`。
+///
+/// 用在实时通路上：`set(x)` 换目标，`next()` 每个样本走一小步。两个性质是刻意的：
+///   · 纯值语义（`Copy`）—— 挂在 runtime 上，逐样本调用**零分配**；
+///   · 到位后 `y != x` 分支为假 —— 于是中性参数在稳定之后**逐位直通**，
+///     `an_empty_chain_is_a_bit_exact_passthrough` 那种判据不会被平滑尾巴污染。
+///
+/// `next()` 每个样本只做一次乘加（`y - x` 那一项），没有 `exp`、没有判断分支的深层逻辑。
+#[derive(Debug, Clone, Copy)]
+pub struct Smoother {
+    current: f64,
+    target: f64,
+    /// 接近系数 `1 - exp(-1/(τ·fs))`，由采样率与时间常数在 `new` 里算好。
+    coeff: f64,
+}
+
+impl Smoother {
+    /// 从 `value` 起、以 `tau_secs` 的时间常数向目标靠。
+    pub fn new(value: f64, tau_secs: f64, sample_rate: f64) -> Smoother {
+        let coeff = release_coeff(tau_secs.max(1e-9), sample_rate.max(1.0));
+        Smoother {
+            current: value,
+            target: value,
+            coeff: coeff.clamp(1e-9, 1.0),
+        }
+    }
+
+    /// 线性值的平滑器（增益 / 宽度 / 启用度这类**线性域**参数）。
+    pub fn linear(value: f64, sample_rate: f64) -> Smoother {
+        Smoother::new(value, SMOOTHING_TAU_SECS, sample_rate)
+    }
+
+    /// dB 值的平滑器 —— **在 dB 域里插值**：增益在听感上是对数的，
+    /// 线性域里两端相差 -30dB 时，前 63% 的路程只走了 0.1dB，听上去像卡住了一下。
+    pub fn db(db: f64, sample_rate: f64) -> Smoother {
+        Smoother::new(db, SMOOTHING_TAU_SECS, sample_rate)
+    }
+
+    /// 换目标值。**调用方负责把值夹在合法区间内**（`Chain::build` 已经校验过配置，
+    /// 运行期改参数走 `ChainRuntime::set_*`，那些方法自己挡非法值）。
+    #[inline]
+    pub fn set(&mut self, target: f64) {
+        if target.is_finite() {
+            self.target = target;
+        }
+    }
+
+    /// 立刻跳到目标（**只能在不发声时用**：初始化 / `reset()` / 换流）。
+    #[inline]
+    pub fn snap(&mut self, target: f64) {
+        if target.is_finite() {
+            self.target = target;
+            self.current = target;
+        }
+    }
+
+    /// 当前值（上一次 `next()` 之后的位置）。
+    #[inline]
+    pub fn current(&self) -> f64 {
+        self.current
+    }
+
+    /// 目标值。
+    #[inline]
+    pub fn target(&self) -> f64 {
+        self.target
+    }
+
+    /// 到位了没有（含「已经钉到目标上」这一态）。
+    #[inline]
+    pub fn is_settled(&self) -> bool {
+        self.current == self.target
+    }
+
+    /// 走一个样本，返回新的当前值。
+    #[inline]
+    pub fn next(&mut self) -> f64 {
+        if self.current != self.target {
+            self.current += self.coeff * (self.target - self.current);
+            let tol = SMOOTH_SNAP * self.target.abs().max(1e-12);
+            if (self.target - self.current).abs() <= tol {
+                self.current = self.target;
+            }
+        }
+        self.current
+    }
 }
 
 /// 一段条件滤波器组（`ChainConfig::CondBlock` 编译成系数之后的形态）。
@@ -181,6 +282,14 @@ fn build_phase2(cfg: &ChainConfig, sample_rate: f64) -> Result<Phase2Params, Str
     if !sample_rate.is_finite() || sample_rate <= 0.0 {
         return Err(format!("采样率非法：{sample_rate}"));
     }
+    // preamp（dB）：进链之前唯一的增益旋钮。区间直接取 `config` 那个常量
+    //（−60..=+60）—— 这里挡的是程序化调用绕过 config 的情形，不另立一份数字。
+    if !cfg.preamp_db.is_finite() || cfg.preamp_db.abs() > MAX_PREAMP_DB {
+        return Err(format!(
+            "preamp_db 必须是 ±{MAX_PREAMP_DB} dB 内的有限值，收到 {}",
+            cfg.preamp_db
+        ));
+    }
     // 平衡：往哪边偏就把**对侧**压下去（balance > 0 = 偏右 ⇒ 左声道变小），
     // 再乘本声道的衰减。两者都是线性增益，乘法交换，顺序不影响结果。
     let left_gain = (if cfg.balance > 0.0 { 1.0 - cfg.balance } else { 1.0 })
@@ -208,8 +317,9 @@ fn build_phase2(cfg: &ChainConfig, sample_rate: f64) -> Result<Phase2Params, Str
     let delay_samples = delay_us * 1e-6 * sample_rate;
     let crossfeed_delay_int = delay_samples.floor() as usize;
     let crossfeed_delay_frac = delay_samples - crossfeed_delay_int as f64;
-    // 归一化：单声道（L == R）时的直流增益是 `1 + k`，除掉它 ⇒ 不超过 1.0，不额外抬电平。
-    let crossfeed_norm = 1.0 / (1.0 + crossfeed_k);
+    // 归一化**不在这里存**：单声道（L == R）时的直流增益是 `1 + k`，但那一步必须按
+    // **本样本的 k** 现算（`crossfeed_frame` 里那个 `norm`）—— 存一个配置期的常量，
+    // 开 / 关的斜坡中途就会算出 `(1 + k_t)/(1 + k_0)`，正是要消灭的那种台阶。
 
     Ok(Phase2Params {
         left_gain,
@@ -221,7 +331,6 @@ fn build_phase2(cfg: &ChainConfig, sample_rate: f64) -> Result<Phase2Params, Str
         crossfeed_alpha,
         crossfeed_delay_int,
         crossfeed_delay_frac,
-        crossfeed_norm,
         stereo_width: cfg.stereo_width,
         auto_preamp: cfg.auto_preamp,
         limiter_release: release_coeff(0.3, sample_rate),
@@ -275,6 +384,7 @@ impl Chain {
         Ok(Chain {
             preamp: db_to_linear(cfg.preamp_db),
             preamp_db: cfg.preamp_db,
+            sample_rate,
             stages,
             delay_samples,
             copies: cfg.channel_copy.clone(),
@@ -440,6 +550,32 @@ pub struct ChainRuntime {
     /// 每条声道给条件段预留的状态槽数（= 各块 `then` + `else` 长度之和；两边都留，
     /// 因为不同声道可能各命中一边）。
     per_channel_cond_slots: usize,
+    // ── 实时参数平滑（每个样本各走一步，见 `Smoother`）──
+    //
+    // **这几项以前是逐样本直接乘的常量**：宿主线程把新配置写进来的那一刻，输出会
+    // 出现一个台阶（click），连续拖动就是一串台阶（zipper noise）。现在每个参数
+    // 背后都是一个平滑器，`set_*` 只换目标，逐样本走斜坡。
+    //
+    // 到达稳态后 `Smoother::next()` 的分支为假 ⇒ 中性参数仍逐位直通（那几条
+    // 「空链逐位一致」的测试没有因此放松）。
+    /// preamp，**dB 域**（线性域插值会让 -30dB 那一段听上去卡住）。
+    preamp_smooth: Smoother,
+    /// 左右声道增益 —— 平衡与本声道 damping 已乘在里面。
+    left_gain_smooth: Smoother,
+    right_gain_smooth: Smoother,
+    /// 立体声宽度（线性域，1.0 = 中性）。
+    width_smooth: Smoother,
+    /// 出链增益的平滑器。**存的是线性值** —— `ChainConfig` 里没有独立的「输出增益」
+    /// 字段，唯一的增益 / 余量旋钮是 `preamp_db`，它在 ① 里已经走过自己的 dB 斜坡。
+    /// 这里守住的是「入链那一刻的 preamp 快照」：`ChainRuntime::preamp` 被直接改写
+    ///（宿主那条裸字段通路）时，斜坡就是「旧快照 → 新 preamp」，不会是一声台阶。
+    output_gain_smooth: Smoother,
+    /// 交叉馈送的混合量 `k`（线性域，0 = 不馈送）。每样本按「本样本的 k」折算归一化，
+    /// 于是开 / 关的路由与 `k` 的斜坡同步、不会在中间态把电平抬起来。
+    crossfeed_k_smooth: Smoother,
+    /// 主启用 / 旁通的交叉淡化（0.0 = 原信号、1.0 = 整条链）。
+    /// **必须淡化**：直接切会把「处理后的样本」与「输入样本」之间的差值原样变成台阶。
+    enable_mix: Smoother,
     /// Phase 2 参数（`Chain::p2` 的副本，同样在 `build` 里预换算好）。
     p2: Phase2Params,
     // ── Phase 2 运行期状态（全部在 `new` 里按需预分配，逐样本零分配）──
@@ -518,6 +654,10 @@ impl ChainRuntime {
         } else {
             0
         };
+        // 平滑器**从当前参数起步**（不是从 0 起步）：新建的 runtime 第一次出声就是
+        // 稳态值，不会有一段「从静音爬上来」的淡入。速率由采样率决定 —— 同一条配置
+        // 在 44.1k / 48k 两条流上各自实例化，平滑秒数相同、样本数不同。
+        let sr = chain.sample_rate;
         Ok(ChainRuntime {
             stages: chain.stages.clone(),
             preamp: chain.preamp,
@@ -530,6 +670,13 @@ impl ChainRuntime {
             cond: chain.cond.clone(),
             cond_states,
             per_channel_cond_slots,
+            preamp_smooth: Smoother::db(chain.preamp_db, sr),
+            output_gain_smooth: Smoother::linear(chain.preamp, sr),
+            left_gain_smooth: Smoother::linear(chain.p2.left_gain, sr),
+            right_gain_smooth: Smoother::linear(chain.p2.right_gain, sr),
+            width_smooth: Smoother::linear(chain.p2.stereo_width, sr),
+            crossfeed_k_smooth: Smoother::linear(chain.p2.crossfeed_k, sr),
+            enable_mix: Smoother::linear(1.0, sr),
             p2: chain.p2.clone(),
             stereo_delay_buf: [
                 vec![0.0; stereo_len(chain.p2.left_delay_samples)],
@@ -556,6 +703,116 @@ impl ChainRuntime {
         self.channels
     }
 
+    /// 这条 runtime 的平滑时间常数（秒）。面板 / 测试用它判断「一次改参数要几毫秒听见」。
+    pub fn smoothing_tau_secs(&self) -> f64 {
+        SMOOTHING_TAU_SECS
+    }
+
+    /// 改 preamp（dB）。**只换目标**，输出按 ~5ms 的斜坡过去 —— 不会有一声 click。
+    pub fn set_preamp_db(&mut self, db: f32) -> Result<(), String> {
+        let db = db as f64;
+        if !db.is_finite() || db.abs() > MAX_PREAMP_DB {
+            return Err(format!(
+                "preamp_db 必须是 ±{MAX_PREAMP_DB} dB 内的有限值，收到 {db}"
+            ));
+        }
+        // `self.preamp` 是「上一个稳态」的线性值 —— 出链那一段靠它做斜坡起点，
+        // 所以**先**推快照，再换目标与稳态值。
+        self.output_gain_smooth.snap(self.preamp);
+        self.preamp_smooth.set(db);
+        self.preamp = db_to_linear(db);
+        Ok(())
+    }
+
+    /// 当前的 preamp（dB，平滑后的**目标**值 —— 也就是用户设的那个数）。
+    pub fn preamp_db(&self) -> f64 {
+        self.preamp_smooth.target()
+    }
+
+    /// 出链增益（dB，线性域平滑的那个值的 dB 口径）。稳态下它恒等于 `preamp_db`：
+    /// 两者是**同一个旋钮**的两端，拆成两个独立 API 只会让「总增益 = 谁乘谁」说不清。
+    pub fn output_gain_db(&self) -> f64 {
+        amp_to_db(self.output_gain_smooth.current())
+    }
+
+    /// 改左右声道增益（线性，已含平衡与本声道 damping 的语义 —— 直接给上下限 0..=1）。
+    /// 遮蔽交叉馈送 / 宽度的中性值 1.0 就是「不动这条声道」。
+    pub fn set_channel_gains(&mut self, left: f32, right: f32) -> Result<(), String> {
+        let (l, r) = (left as f64, right as f64);
+        crate::config::check_range("left_gain", l, 0.0, 1.0)?;
+        crate::config::check_range("right_gain", r, 0.0, 1.0)?;
+        self.left_gain_smooth.set(l);
+        self.right_gain_smooth.set(r);
+        Ok(())
+    }
+
+    /// 改立体声宽度（0 = 单声道、1 = 中性）。
+    pub fn set_stereo_width(&mut self, width: f32) -> Result<(), String> {
+        let w = width as f64;
+        crate::config::check_range("stereo_width", w, 0.0, MAX_STEREO_WIDTH)?;
+        self.width_smooth.set(w);
+        Ok(())
+    }
+
+    /// 改交叉馈送的混合量 `k`（0..=1；0 = 关）。路由（延迟缓冲 / 低通是否在跑）
+    /// 由 `new` 按初始配置分配，**开一条全新的网络仍然要重建 runtime**；
+    /// 这里管的是「已经在跑的那条网络」的混合量斜坡。
+    pub fn set_crossfeed_k(&mut self, k: f32) -> Result<(), String> {
+        let k = k as f64;
+        crate::config::check_range("crossfeed_k", k, 0.0, 1.0)?;
+        self.crossfeed_k_smooth.set(k);
+        Ok(())
+    }
+
+    /// 主启用 / 旁通。`false` ⇒ 输出按斜坡回到**输入**，`true` ⇒ 回到整条链的结果。
+    ///
+    /// 这是**运行期**开关，不是配置字段：配置里没有 `enabled` 这一项（老配置仍然逐位
+    /// 直通），旁通属于「宿主 / 面板此刻的状态」。淡化长度与其它参数同一个 ~5ms ——
+    /// 直接切会在切点上留下一声爆音。
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enable_mix.set(if enabled { 1.0 } else { 0.0 });
+    }
+
+    /// 当前是否启用（看的是**目标**，斜坡还没走完时也叫启用）。
+    pub fn enabled(&self) -> bool {
+        self.enable_mix.target() > 0.5
+    }
+
+    /// 旁通淡化的当前权重（0..=1）。测试与面板调试用；稳态时严格是 0 或 1。
+    pub fn bypass_mix(&self) -> f64 {
+        self.enable_mix.current()
+    }
+
+    /// 一次参数改动**是否已经落到位**（全部平滑器都到了目标）。
+    pub fn params_settled(&self) -> bool {
+        self.preamp_smooth.is_settled()
+            && self.output_gain_smooth.is_settled()
+            && self.left_gain_smooth.is_settled()
+            && self.right_gain_smooth.is_settled()
+            && self.width_smooth.is_settled()
+            && self.crossfeed_k_smooth.is_settled()
+            && self.enable_mix.is_settled()
+    }
+
+    /// 把所有平滑器**立刻**钉到目标（不发声时用：初始化 / 换流 / 测试里「先跳到稳态」）。
+    /// 与 `set_*` 的区别就是「有没有斜坡」。
+    pub fn settle_params(&mut self) {
+        for s in [
+            &mut self.preamp_smooth,
+            &mut self.left_gain_smooth,
+            &mut self.right_gain_smooth,
+            &mut self.width_smooth,
+            &mut self.crossfeed_k_smooth,
+            &mut self.enable_mix,
+        ] {
+            let t = s.target();
+            s.snap(t);
+        }
+        // 出链快照单独处理：它的**目标**永远是「现行的 preamp」（见 `output_gain_step`），
+        // 而 preamp 可以是被外部裸字段直接改掉的，此刻 `preamp_smooth.target()` 跟不上它。
+        self.output_gain_smooth.snap(self.preamp);
+    }
+
     /// 处理**一帧**（`frame.len()` 必须等于声道数），原地改。
     pub fn process_frame(&mut self, frame: &mut [f64]) -> Result<(), String> {
         if frame.len() != self.channels {
@@ -565,11 +822,32 @@ impl ChainRuntime {
                 frame.len()
             ));
         }
-        // ① + ② + ②′：preamp、各段双二阶、条件段（每声道各持一份状态）
+        // 旁通淡化的参照：**输入帧**。`enable_mix` 在 1.0（稳态启用）时下面这些拷贝
+        // 根本不做 —— 逐位直通那条判据靠的就是这个分支，而不是靠算术上恰好相等。
+        let mix = self.enable_mix.next();
+        let bypass_ref: [f64; 2] = if self.channels >= 2 && mix < 1.0 {
+            [frame[0], frame[1]]
+        } else {
+            [0.0, 0.0]
+        };
+        // ① preamp：**平滑后的 dB → 线性**，每个样本走一小步（斜坡，不是台阶）。
+        // `preamp` 字段是「斜坡终点」，由 `set_preamp_db` / 外部裸字段改写；平滑器逐样本
+        // 逼近它。到位时才直接用字段值（省掉逐样本一次 `powf`）。**不要**在这里用
+        // `self.preamp` 盖掉斜坡 —— 那就是一步跳到底。
+        // 判据用 `is_settled()` 而不是「`current` 是不是等于 `db_linear_to_db(preamp)`」：
+        // `db_to_linear` 与它的逆不是一对逐位互逆的运算，反算出来的 dB 会比目标差一个
+        // 末位，那样「已经到位」就永远判不出来，斜坡的尾巴会一直拖下去。
+        let preamp_db = self.preamp_smooth.next();
+        let preamp = if self.preamp_smooth.is_settled() {
+            self.preamp
+        } else {
+            db_to_linear(preamp_db)
+        };
+        // ② + ②′：各段双二阶、条件段（每声道各持一份状态）
         let n = self.stages.len();
         for (ch, x) in frame.iter_mut().enumerate() {
             let base = ch * n;
-            let mut y = *x * self.preamp;
+            let mut y = *x * preamp;
             for (i, c) in self.stages.iter().enumerate() {
                 y = c.process(&mut self.states[base + i], y);
             }
@@ -595,8 +873,11 @@ impl ChainRuntime {
             self.delay_pos = (pos + 1) % self.delay_samples;
         }
         // ④ 声道复制：**先取快照再写**，于是 `0→1, 1→2` 这类链式复制与遍历顺序无关。
-        if !self.copies.is_empty() {
-            let src = frame.to_vec();
+        //    快照用**定长数组**：原来这里是 `frame.to_vec()`（每声道复制一次分配），
+        //    在实时通路上就是一次堆抖动 —— 而 `process_frame` 的契约是零分配。
+        //    超过 2 声道的流不做复制（配置校验不覆盖那种形态，这里给一个确定的答案）。
+        if !self.copies.is_empty() && self.channels <= 2 {
+            let src = [frame[0], frame[1]];
             for &(from, to) in &self.copies {
                 frame[to] = src[from];
             }
@@ -609,10 +890,14 @@ impl ChainRuntime {
             // 阶段判定在阶段块内逐条做（本轮零分配：没有 `to_vec`、没有临时 Vec）。
             let ok = self.check_shapes()?;
             debug_assert!(ok);
-            // ⑤ 平衡与单边衰减（纯增益）。
-            if p2.left_gain != 1.0 || p2.right_gain != 1.0 {
-                l *= p2.left_gain;
-                r *= p2.right_gain;
+            // ⑤ 平衡与单边衰减（纯增益）—— 左右各自平滑，互不影响。
+            let gl = self.left_gain_smooth.next();
+            let gr = self.right_gain_smooth.next();
+            if gl != 1.0 {
+                l *= gl;
+            }
+            if gr != 1.0 {
+                r *= gr;
             }
             // ⑥ 单边微秒延迟：分数样本 ⇒ 环形缓冲 + 线性插值（不是先取整 ——
             // 1us 在 48k 下是 0.048 个样本，取整就等于什么也没做）。
@@ -623,20 +908,46 @@ impl ChainRuntime {
                 r = self.delay_fractional(1, r, p2.right_delay_samples);
             }
             // ⑦ 交叉馈送：本侧信号过低通 + 延迟，按 k 混进对侧，整体除以 (1 + k)。
-            if p2.crossfeed_k > 0.0 && !self.cf_buf[0].is_empty() {
-                let (nl, nr) = self.crossfeed_frame(l, r);
+            //    `k` 走斜坡：关掉馈送时缓冲里仍有历史（否则斜坡停在一半），归一化
+            //    按**本样本的 k** 算 —— 于是单声道直流增益恒为 1，没有中间态超调。
+            let k = self.crossfeed_k_smooth.next();
+            if k > 0.0 && !self.cf_buf[0].is_empty() {
+                let (nl, nr) = self.crossfeed_frame(l, r, k);
                 l = nl;
                 r = nr;
             }
             // ⑧ 立体声宽度（Mid / Side）：M = (L+R)/2、S = (L−R)/2，S 乘宽度。
-            if (p2.stereo_width - 1.0).abs() > 1e-12 {
+            let width = self.width_smooth.next();
+            if (width - 1.0).abs() > 1e-12 {
                 let m = 0.5 * (l + r);
-                let s = 0.5 * (l - r) * p2.stereo_width;
+                let s = 0.5 * (l - r) * width;
                 l = m + s;
                 r = m - s;
             }
+            // ⑧′ 出链增益（线性目标 → 现行 preamp 的斜坡）。稳态时快照等于当前 preamp、
+            //     比值为 1 —— 那一步**整段跳过**，逐位直通不受影响。
+            let g = self.output_gain_step();
+            if g != 1.0 {
+                l *= g;
+                r *= g;
+            }
             frame[0] = l;
             frame[1] = r;
+            // ⑧″ 旁通交叉淡化：`out = 输入 + mix·(处理 − 输入)`。mix == 1 时**整段跳过**
+            //     —— 稳态启用是零开销、且与没有这个功能时的输出逐位相同。
+            if mix < 1.0 {
+                frame[0] = bypass_ref[0] + mix * (frame[0] - bypass_ref[0]);
+                frame[1] = bypass_ref[1] + mix * (frame[1] - bypass_ref[1]);
+            }
+        } else {
+            // 单声道：没有宽度 / 平衡 / 交叉馈送可言，但出链增益与旁通同样生效。
+            let g = self.output_gain_step();
+            if g != 1.0 {
+                frame[0] *= g;
+            }
+            if mix < 1.0 {
+                frame[0] = bypass_ref[0] + mix * (frame[0] - bypass_ref[0]);
+            }
         }
         // ⑨ 自动预增益限幅器（全声道统一，避免单声道 / 多声道漏掉）：
         // 瞬时起音、指数释放；未超上限且当前无衰减时逐位直通。
@@ -669,8 +980,27 @@ impl ChainRuntime {
         Ok(())
     }
 
-    /// Phase 2 的缓冲形状自检（只在 `debug_assertions` 下编译）。环形缓冲的长度由
-    /// `new` 按参数算好，这里守住「插值要用到的最老那个格子确实在缓冲里」。
+    /// 一步出链增益（线性）：`ChainRuntime::preamp` 被外部**直接改写**时（宿主那条裸
+    /// 字段通路），平滑器记的是「上一个稳态的 preamp」，逐样本走斜坡把它带到新值。
+    ///
+    /// **只在斜坡有进展时返回非 1.0**：`Smoother::next()` 在到位之后返回的正是目标本身，
+    /// 于是 `target / snapshot` 严格为 1.0 —— 中性 / 稳态时这一步被调用方整段跳过，
+    /// 逐位直通那条判据不受影响。（斜坡中途拿 `preamp_smooth` 的现值当目标是错的：
+    /// 那会把同一段渐变乘两次，实测 −6dB 变成 −12dB。）
+    #[inline]
+    fn output_gain_step(&mut self) -> f64 {
+        // **目标必须跟着 `self.preamp` 走**：这个平滑器的目标域是线性增益，不是 dB。
+        // 忘了 `set()` 它会一直朝某个旧目标爬，比值永远到不了 1.0，输出就被多乘一次
+        // 不该有的增益（实测 −6dB 变成 −12dB，就是这条踩出来的）。
+        self.output_gain_smooth.set(self.preamp);
+        let snapshot = self.output_gain_smooth.next();
+        let target = self.preamp;
+        if snapshot <= 0.0 || !snapshot.is_finite() || !target.is_finite() || target <= 0.0 {
+            return 1.0;
+        }
+        target / snapshot
+    }
+
     #[cfg(debug_assertions)]
     fn check_shapes(&self) -> Result<bool, String> {
         for (i, d) in [
@@ -732,11 +1062,13 @@ impl ChainRuntime {
     /// 混进来，最后整体 `/(1 + k)` —— 于是单声道（L == R）的直流增益是
     /// `(1 + k)/(1 + k) = 1`，不会因为开了交叉馈送把电平抬起来。
     /// `JanMeier` 的直通路径也过低通（两级网络的标准形态），`ChuMoy` 的直通路径是干的。
-    fn crossfeed_frame(&mut self, l: f64, r: f64) -> (f64, f64) {
+    fn crossfeed_frame(&mut self, l: f64, r: f64, k: f64) -> (f64, f64) {
         let p2 = self.p2.clone();
         let alpha = p2.crossfeed_alpha;
-        let k = p2.crossfeed_k;
-        let norm = p2.crossfeed_norm;
+        // 混合量 `k` 由调用方逐样本给（平滑后的那一份）；归一化**按本样本的 k 现算**
+        // —— 用配置里那个固定的 `crossfeed_norm` 会在斜坡中途算出 (1 + k_t)/(1 + k_0)，
+        // 开 / 关的两个瞬间就会有电平跳变（正是要消灭的那种台阶）。
+        let norm = 1.0 / (1.0 + k);
         let int = p2.crossfeed_delay_int;
         let frac = p2.crossfeed_delay_frac;
 
@@ -817,6 +1149,9 @@ impl ChainRuntime {
     ///
     /// **换流 / seek 之后必须调** —— 那些状态属于「上一段音频」，留着会带一声爆音出来
     /// （宿主 `player.rs` 的 `TuningSource::try_seek` 就是唯一调用点）。
+    ///
+    /// **参数平滑器也一起钉到目标**：seek 之后不该还在走上一段音频里那次改动的斜坡
+    ///（那会让「跳到这一段」变成一段迟到的电平变化）。
     pub fn reset(&mut self) {
         for s in self.states.iter_mut() {
             *s = State::default();
@@ -848,6 +1183,7 @@ impl ChainRuntime {
         self.cf_direct_lp_r = 0.0;
         self.limiter_gain = 1.0;
         self.auto_preamp_reduction_db = 0.0;
+        self.settle_params();
         self.reset_meter();
     }
 
@@ -1875,5 +2211,163 @@ mod tests {
         fresh.process_interleaved(&mut b).unwrap();
         assert_eq!(a, b, "reset 之后必须与全新实例逐位一致");
         assert_eq!(used.meter_snapshot(), fresh.meter_snapshot());
+    }
+
+    // ── 5ms 参数平滑（实时通路，零分配）──────────────────────────────
+
+    #[test]
+    fn smoother_with_a_five_millisecond_tau_hits_63_percent_in_5ms() {
+        // τ = 5ms @48k ⇒ 240 个样本走到 63.2%。这条钉的是**时间常数**本身，
+        // 而不是「有没有斜坡」—— 后者在 τ 写错一个数量级时仍然成立。
+        let fs = FS as f64;
+        let mut s = Smoother::db(0.0, fs);
+        s.set(-12.0);
+        let n = (SMOOTHING_TAU_SECS * fs).round() as usize;
+        assert_eq!(n, 240);
+        for _ in 0..n {
+            s.next();
+        }
+        let want = -12.0 * (1.0 - (-1.0f64).exp());
+        assert!(
+            (s.current() - want).abs() < 1e-6,
+            "5ms 之后是 {}，应为 {want}",
+            s.current()
+        );
+        assert!(!s.is_settled(), "5ms 时还不该到位");
+
+        // 指数斜坡**永远**到不了目标，所以按相对误差 1e-10 钉住：残差 = 12·e^(-k)，
+        // 要 k ≈ 25.5τ（约 128ms）才落进 1e-10。这条钉的是「尾巴不会无限长」——
+        // 钉住之后再多走样本也只是同一个值。
+        for _ in 0..(8 * n) {
+            s.next();
+        }
+        assert!(
+            !s.is_settled(),
+            "8τ 时残差还有 {:.3e}dB，不该已经钉住",
+            s.target() - s.current()
+        );
+        for _ in 0..(20 * n) {
+            s.next();
+        }
+        assert!(s.is_settled(), "28τ 之后应当钉住，残差 {}", s.target() - s.current());
+        assert_eq!(s.current(), -12.0);
+        assert_eq!(s.next(), -12.0);
+
+        // `snap` 不走路：初始化 / seek 之后立刻是稳态。
+        let mut t = Smoother::linear(1.0, fs);
+        t.set(0.0);
+        t.snap(0.0);
+        assert!(t.is_settled());
+        assert_eq!(t.next(), 0.0);
+    }
+
+    #[test]
+    fn set_preamp_db_ramps_instead_of_stepping() {
+        // 直流输入 ⇒ 输出的每一步差异就是**增益本身的台阶**。直接换值会出 0.5→0.25
+        // 这样的一步（−6dB 的台阶）；平滑之后最大一步必须远小于它。
+        let chain = Chain::build(&cfg("{}"), FS as f64).unwrap();
+        let mut rt = ChainRuntime::new(&chain, 2).unwrap();
+        let frames = 4800; // 100ms = 20τ
+        let mut warm = vec![0.5f64; frames * 2];
+        rt.process_interleaved(&mut warm).unwrap();
+        assert!(rt.params_settled());
+
+        rt.set_preamp_db(-6.0).unwrap();
+        assert!(!rt.params_settled(), "改了参数不该立刻算到位");
+        let mut buf = vec![0.5f64; frames * 2];
+        rt.process_interleaved(&mut buf).unwrap();
+
+        // 基线取**块内第一帧之前**的稳态值。这里不拿 0.5 当基线：`enable_mix` 在第一次
+        // 处理时自己也从「未启用」爬上来，与 preamp 的斜坡叠在一起，第一帧本来就比 0.5
+        // 低一点。判据只看**块内相邻两帧**的差 —— 台阶长什么样，这才是它该问的事。
+        let mut max_step = 0.0f64;
+        let mut prev = buf[0];
+        for v in buf.chunks(2).map(|f| f[0]) {
+            max_step = max_step.max((v - prev).abs());
+            prev = v;
+        }
+        let full_step = 0.5 - 0.5 * db_to_linear(-6.0);
+        assert!(
+            max_step < full_step * 0.05,
+            "最大一步 {max_step} 相对台阶 {full_step} 太大 —— 没走斜坡？"
+        );
+        // 斜坡收尾：末尾几帧已经贴住目标增益（0.5 × -6dB = 0.2506）。
+        let tail = buf[buf.len() - 2];
+        assert!(
+            (tail - 0.5 * db_to_linear(-6.0)).abs() < 1e-3,
+            "斜坡末尾是 {tail}"
+        );
+        // 20τ 之后已经落在 1e-9 量级的残差里 —— 还在 1e-10 的钉住半径之外，属正常。
+        assert!(
+            (rt.preamp_db() - (-6.0)).abs() < 1e-12,
+            "目标应当是 −6dB，收到 {}",
+            rt.preamp_db()
+        );
+        assert_eq!(rt.preamp_db(), -6.0);
+        assert!(
+            (rt.output_gain_db() - -6.0).abs() < 1e-6,
+            "出链增益应当贴着 −6dB，收到 {}",
+            rt.output_gain_db()
+        );
+    }
+
+    #[test]
+    fn bypass_fade_returns_to_the_dry_signal_without_a_click() {
+        // 链里挂 +6dB 的 preamp：旁通该把输出按 5ms 斜坡送回**输入**（而不是直接切）。
+        // 用 preamp 而不是 peaking 来抬电平：peaking 对**直流**几乎没有增益（滤波器在
+        // DC 上恒为 1），拿它当这条判据的激励只会得到 1.02 倍，判据等于没立。
+        let c = cfg(r#"{ "preamp_db": 6.0 }"#);
+        let chain = Chain::build(&c, FS as f64).unwrap();
+        let mut rt = ChainRuntime::new(&chain, 2).unwrap();
+        let dc = vec![0.2f64; 2 * 4800];
+        let mut warm = dc.clone();
+        rt.process_interleaved(&mut warm).unwrap();
+        let wet = warm[0];
+        assert!(
+            wet - 0.2 > 0.05,
+            "这条链没把电平抬起来（{wet}）—— 判据会形同虚设"
+        );
+        rt.set_enabled(false);
+        let mut buf = dc.clone();
+        rt.process_interleaved(&mut buf).unwrap();
+        let mut max_step = 0.0f64;
+        let mut prev = wet;
+        for v in buf.chunks(2).map(|f| f[0]) {
+            max_step = max_step.max((v - prev).abs());
+            prev = v;
+        }
+        assert!(
+            max_step < (wet - 0.2) * 0.05,
+            "旁通的最大一步 {max_step} 太大（直接切了？）"
+        );
+        // 斜坡走完（约 44ms）之后输出必须**回到输入**。断言留 1e-9 的余量而不是逐位相等：
+        // 淡化的最后一段是 `0.2 + mix·(wet − 0.2)`，mix 在 1e-10 处才被钉住，块尾还有
+        // 一点点浮点尾巴 —— 那是平滑器「到位」判据的粒度，不是输出精度的问题。
+        let tail = buf[buf.len() - 2];
+        assert!(
+            (tail - 0.2).abs() < 1e-9,
+            "旁通走完之后应回到输入 0.2，收到 {tail}"
+        );
+        // 淡化权重已经贴着 0（相对 1e-10 的钉住判据）：`is_settled` 才是「逐位不动」
+        // 的那条判据，这里查的是它的**方向** —— 权重确实在往 0 走、并且走到了极小。
+        assert!(
+            rt.bypass_mix() < 1e-6,
+            "淡化权重应已贴近 0，收到 {}",
+            rt.bypass_mix()
+        );
+        assert!(!rt.enabled());
+    }
+
+    #[test]
+    fn process_frame_stays_bit_exact_once_the_params_are_settled() {
+        // 平滑器**不能**给稳态留一个尾巴：全部到位时，空链仍逐位直通。
+        let chain = Chain::build(&cfg("{}"), FS as f64).unwrap();
+        let mut rt = ChainRuntime::new(&chain, 2).unwrap();
+        rt.settle_params();
+        let a = two_tones(1024, 0.7);
+        let mut buf = a.samples.clone();
+        rt.process_interleaved(&mut buf).unwrap();
+        assert_eq!(buf, a.samples);
+        assert_eq!(rt.smoothing_tau_secs(), SMOOTHING_TAU_SECS);
     }
 }

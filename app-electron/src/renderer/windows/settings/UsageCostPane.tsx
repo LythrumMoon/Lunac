@@ -6,7 +6,7 @@
  * `pricing.json` (yuan per million tokens).
  */
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 export interface UsageModelTotals {
   model: string;
@@ -140,7 +140,31 @@ export function UsageCostPane({
   const [internalRange, setInternalRange] = useState<UsageRange>("today");
   const [updating, setUpdating] = useState(false);
   const [message, setMessage] = useState("");
+  const [modelOpen, setModelOpen] = useState(false);
+  const modelRef = useRef<HTMLDivElement | null>(null);
   const activeRange = range ?? internalRange;
+
+  useEffect(() => {
+    if (!modelOpen) {
+      return;
+    }
+    const onPointerDown = (event: MouseEvent) => {
+      if (!modelRef.current?.contains(event.target as Node)) {
+        setModelOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setModelOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [modelOpen]);
 
   const pricingRows = useMemo(() => parsePricing(pricing.text), [pricing.text]);
   const priceCount = Object.keys(pricingRows).length;
@@ -223,18 +247,52 @@ export function UsageCostPane({
   return (
     <section className="lunac-settings-pane" aria-label="用量与成本">
       <div className="lunac-settings-toolbar lunac-settings-toolbar--wrap">
-        <select
-          aria-label="模型筛选"
-          value={modelFilter}
-          onChange={(event) => onModelFilterChange?.(event.target.value)}
-        >
-          <option value="">全部模型</option>
-          {models.map((model) => (
-            <option key={model} value={model}>
-              {model}
-            </option>
-          ))}
-        </select>
+        <div className="lunac-dropdown" ref={modelRef}>
+          <button
+            type="button"
+            className="lunac-dropdown__trigger"
+            aria-label="模型筛选"
+            aria-haspopup="listbox"
+            aria-expanded={modelOpen}
+            onClick={() => setModelOpen((value) => !value)}
+          >
+            <span>{modelFilter || "全部模型"}</span>
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M6 9l6 6 6-6" />
+            </svg>
+          </button>
+          {modelOpen ? (
+            <ul className="lunac-dropdown__menu" role="listbox" aria-label="模型筛选">
+              {["", ...models].map((model) => {
+                const label = model || "全部模型";
+                const active = model === modelFilter;
+                return (
+                  <li
+                    key={label}
+                    role="option"
+                    aria-selected={active}
+                    tabIndex={0}
+                    className="lunac-dropdown__option"
+                    data-active={active ? "true" : "false"}
+                    onClick={() => {
+                      onModelFilterChange?.(model);
+                      setModelOpen(false);
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        onModelFilterChange?.(model);
+                        setModelOpen(false);
+                      }
+                    }}
+                  >
+                    {label}
+                  </li>
+                );
+              })}
+            </ul>
+          ) : null}
+        </div>
         <span className="lunac-settings-badge lunac-settings-badge--ok">
           价格表已就绪 {priceCount} 个模型
         </span>

@@ -49,6 +49,8 @@ pub mod mind_graph;
 pub mod mind_embed;
 // M4.1（2026-12-09）：可选外部向量后端（ONNX Runtime / llama.cpp）+ 内置 n-gram 组合器。
 pub mod embed_backends;
+// M10: deterministic 15-task eval harness (manifest: `evals/core-15.json`).
+pub mod eval_harness;
 // M4（2026-12-09）：本地语义检索与 `mind.db` 长期记忆向量化。
 // 索引落在 `<root>/cache/index/semantic-index.db`（可重建缓存），
 // 推理复用 `mind_embed`，AST 切片复用 M2 的 `lunac-indexer`。
@@ -56,7 +58,13 @@ pub mod semantic_index;
 // R3（2026-12-09）：日志分级（logs/app/ 与 logs/plugins/<id>/）与线程局部
 // `PLUGIN_SCOPE` 的唯一实现；daemon 路由层直接使用。
 pub mod log;
-mod mcp_bridge;
+// M11（2026-12-13）：MCP 懒加载 supervisor 的探针数据源（`GET /api/core/mcp/metrics`）。
+// agent 侧 supervisor 把快照写到 `<root>/state/mcp-metrics.json`，daemon 路由只读它，
+// 进程内没有快照时退回本模块的原子计数（全 0）。
+pub mod mcp_bridge;
+// M11（2026-12-13）：按工作区复用的常驻 LSP 池 + 500ms 增量诊断闭环。
+// 自动发现 PATH 上的 rust-analyzer / typescript-language-server，未安装时零报错降级。
+pub mod lsp_pool;
 pub mod mcp_config;
 mod media_lib;
 pub mod memo;
@@ -112,6 +120,8 @@ pub mod skills_admin;
 mod skill_scan;
 // M3：父子 Subagent 异步编排与事件驱动唤醒（受控并发 / 深度 / 超时 / 级联强杀）。
 pub mod subagent;
+// M9：Git Worktree 多写者物理隔离 + 冲突感知三方合并 + 孤儿回收。
+pub mod worktree;
 pub mod system_catalog;
 // 通用后台任务队列（docs/todo.md §待办 3-28.16 ①，2026-11-16）：重建 v1 丢失的
 // `task_queue.rs` —— worker 只读档单发 agent，契约与 core-agent 的 TaskEnqueue 一致。

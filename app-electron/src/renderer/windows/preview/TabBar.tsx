@@ -16,6 +16,7 @@ export type PreviewTabKind =
   | "url"
   | "side-chat"
   | "computer-use"
+  | "session-tree"
   | "context";
 
 export interface PreviewTab {
@@ -48,6 +49,24 @@ export const CONTEXT_TAB: PreviewTab = {
   kind: "context",
   target: "",
 };
+
+/** One dedicated 会话摘要 tab (the 3-level session tree), never duplicated. */
+export const SESSION_TREE_TAB_ID = "session-tree";
+
+export const SESSION_TREE_TAB: PreviewTab = {
+  id: SESSION_TREE_TAB_ID,
+  title: "会话",
+  kind: "session-tree",
+  target: "",
+};
+
+/** Open the single 会话 tab: reuse the existing one when present. */
+export function withSessionTreeTab(tabs: readonly PreviewTab[]): PreviewTab[] {
+  if (tabs.some((tab) => tab.kind === "session-tree")) {
+    return tabs.map((tab) => ({ ...tab }));
+  }
+  return [...tabs.map((tab) => ({ ...tab })), { ...SESSION_TREE_TAB }];
+}
 
 /** Open the single 上下文 tab: reuse the existing one when present. */
 export function withContextTab(tabs: readonly PreviewTab[]): PreviewTab[] {

@@ -53,6 +53,12 @@ export interface AgentEventsResponse {
 export interface AgentSendRequest {
   /** Raw stream-json line. Mutually exclusive with the approval fields. */
   line?: string;
+  /**
+   * Session the daemon must persist this turn under. Without it the daemon
+   * invents its own `chat0-<ts>` row and the sidebar shows the same
+   * conversation twice (`运行中` + `静默中`).
+   */
+  sessionId?: string;
   request_id?: string;
   requestId?: string;
   behavior?: "allow" | "deny";

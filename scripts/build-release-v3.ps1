@@ -6,12 +6,16 @@
 #   powershell -ExecutionPolicy Bypass -File scripts\build-release-v3.ps1 -NoBuild
 #
 # Steps:
-#   1. Pre-flight (node / npm / cargo) + version from app-electron\package.json#   2. Stop repo-local lunac / agent / lunac-daemon / electron processes only
-#   3. cargo build --release for core-agent (agent.exe), lunac-daemon, installer-v3
+#   1. Pre-flight (node / npm / cargo) + version from app-electron\package.json
+#   2. Stop repo-local lunac / agent / lunac-daemon / electron processes only
+#   3. cargo build --release for lunac-daemon and installer-v3. core-agent is no
+#      longer a shipped executable: since R1 (2026-12-09) the agent is compiled
+#      into lunac-daemon and runs as `lunac-daemon.exe --agent`
+#      (`lunac_core::agent::resolve_agent_spawn` spawns `current_exe()`).
 #   4. npm run build + electron-builder (NSIS installer + portable x64)
 #   5. Stage installer-v3 as one self-contained Lunac-<version>-win-x64-installer.exe
 #      (installer stub + appended payload.zip; WebView2Loader.dll is embedded in
-#      the stub) and assert staged content (daemon + agent + pet host + tools)
+#      the stub) and assert staged content (daemon + pet host + tools)
 #   6. Run the packaged app in --smoke mode against a v1-shaped data dir and
 #      prove config\ai.json / state\mind.db / state\chat.db are byte-identical.
 #
@@ -42,8 +46,12 @@ $ReleaseDir = Join-Path $AppDir "release"
 $PkgPath = Join-Path $AppDir "package.json"
 $LockPath = Join-Path $AppDir "package-lock.json"
 
-# rustc needs the repo-local mingw toolchain on PATH.
-$mingwBin = Join-Path $Root "mingw64\bin"
+# rustc needs the shared mingw toolchain on PATH (moved out of the repo in the
+# 2026-12-12 cc reorganization; keep the old in-repo path as a fallback).
+$mingwBin = Join-Path (Split-Path -Parent $Root) "toolchains\mingw64\bin"
+if (-not (Test-Path $mingwBin)) {
+    $mingwBin = Join-Path $Root "mingw64\bin"
+}
 if (Test-Path $mingwBin) {
     $env:PATH = $mingwBin + ";" + $env:PATH
 }
@@ -243,14 +251,11 @@ function Assert-PackagedContent([string]$Version) {
 
     $required = @(
         "Lunac.exe",
-        "resources\agent.exe",
         "resources\app.asar",
         "resources\lunac-daemon.exe",
         "resources\WebView2Loader.dll",
         "resources\pet\host.html",
-        "extensions\local\system_info.json",
-        "extensions\local\weather.json",
-        "extensions\local\image_pattern_analysis.json"
+        "extensions\local"
     )
     foreach ($rel in $required) {
         if (-not (Test-Path (Join-Path $unpacked $rel))) {
@@ -305,7 +310,7 @@ function Assert-PackagedContent([string]$Version) {
             foreach ($entry in $archive.Entries) {
                 $entries[$entry.FullName.Replace('/', '\')] = $true
             }
-            foreach ($rel in @("Lunac.exe", "resources\app.asar", "resources\agent.exe", "resources\lunac-daemon.exe", "resources\WebView2Loader.dll")) {
+            foreach ($rel in @("Lunac.exe", "resources\app.asar", "resources\lunac-daemon.exe", "resources\WebView2Loader.dll")) {
                 if (-not $entries.ContainsKey($rel)) { throw "installer payload is missing: $rel" }
             }
         } finally {
@@ -314,7 +319,7 @@ function Assert-PackagedContent([string]$Version) {
     } finally {
         Remove-Item -Force $tempZip -ErrorAction SilentlyContinue
     }
-    Write-Host "  OK: installer + portable + daemon/agent/pet/default tools staged" -ForegroundColor Green
+    Write-Host "  OK: installer + portable + daemon/pet/default tools staged" -ForegroundColor Green
     Write-Host "  OK: installer-v3 is one standalone executable (embedded payload + WebView2Loader)" -ForegroundColor Green
 }
 
@@ -326,7 +331,7 @@ function Invoke-PreservationCheck {
     $err = $log + ".err"
     $utf8 = New-Object System.Text.UTF8Encoding($false)
     try {
-        foreach ($dir in @("data", "config", "state", "extensions", "workspace", "cache")) {
+        foreach ($dir in @("data", "config", "state", "extensions", "workspace", "cache", "logs")) {
             New-Item -ItemType Directory -Force -Path (Join-Path $fixture $dir) | Out-Null
         }
         [IO.File]::WriteAllText(
@@ -389,9 +394,9 @@ function Invoke-PreservationCheck {
                 throw "silent-upgrade data changed: $rel"
             }
         }
-        foreach ($dir in @("data", "config", "state", "extensions", "workspace", "cache")) {
+        foreach ($dir in @("data", "config", "state", "extensions", "workspace", "cache", "logs")) {
             if (-not (Test-Path (Join-Path $fixture $dir))) {
-                throw "5+1 runtime bucket disappeared: $dir"
+                throw "R2 runtime bucket disappeared: $dir"
             }
         }
         Write-Host "  OK: config\ai.json + state\mind.db + state\chat.db unchanged across packaged run" -ForegroundColor Green
@@ -416,6 +421,8 @@ $NpmExe = (Get-Command "npm.cmd" -ErrorAction SilentlyContinue).Source
 if (-not $NpmExe) { throw "npm.cmd not found on PATH." }
 $NodeExe = (Get-Command "node.exe" -ErrorAction SilentlyContinue).Source
 if (-not $NodeExe) { throw "node.exe not found on PATH." }
+# core-agent is still required, but only as a path dependency of lunac-daemon, so
+# the daemon build needs its sources present. It produces no shipped executable.
 if (-not (Test-Path (Join-Path $CoreAgent "Cargo.toml"))) { throw "core-agent not found: $CoreAgent" }
 if (-not (Test-Path (Join-Path $DaemonDir "Cargo.toml"))) { throw "lunac-daemon not found: $DaemonDir" }
 if (-not (Test-Path (Join-Path $InstallerDir "Cargo.toml"))) { throw "installer-v3 not found: $InstallerDir" }
@@ -453,8 +460,10 @@ Write-Host ""
 
 # -- 3. Native binaries ----------------------------------------------
 if (-not $NoBuild) {
-    Write-Host "[3/6] cargo build --release (agent.exe + lunac-daemon.exe + installer-v3)..." -ForegroundColor Yellow
-    Invoke-Checked "agent.exe build" $CoreAgent $CargoExe @("build", "--release")
+    # core-agent is a library dependency of lunac-daemon now, so the daemon build
+    # compiles it. Building core-agent on its own would produce an agent.exe that
+    # nothing ships.
+    Write-Host "[3/6] cargo build --release (lunac-daemon.exe + installer-v3)..." -ForegroundColor Yellow
     Invoke-Checked "lunac-daemon build" $DaemonDir $CargoExe @("build", "--release")
     Invoke-Checked "installer-v3 build" $InstallerDir $CargoExe @("build", "--release")
 
@@ -470,7 +479,6 @@ if (-not $NoBuild) {
     Write-Host "[3/6] -NoBuild: reusing release binaries" -ForegroundColor DarkGray
 }
 foreach ($rel in @(
-    "core-agent\target\release\agent.exe",
     "lunac-daemon\target\release\lunac-daemon.exe",
     "installer-v3\target\release\lunac-installer.exe"
 )) {

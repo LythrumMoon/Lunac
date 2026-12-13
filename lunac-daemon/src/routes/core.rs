@@ -12,8 +12,8 @@ use serde_json::{json, Value};
 
 use super::{body_json, query_param, Response};
 use lunac_core::{
-    chat_settings, clipboard, crash, paths, policy, recency, sandbox, semantic_index, settings,
-    system_catalog,
+    chat_settings, clipboard, crash, lsp_pool, mcp_bridge, paths, policy, recency, sandbox,
+    semantic_index, settings, system_catalog,
 };
 use lunac_indexer::{app_indexer, file_indexer};
 
@@ -1204,6 +1204,35 @@ pub fn policy_metrics() -> Response {
     Response::ok(value)
 }
 
+/// M11：MCP 懒加载 supervisor 探针（`GET /api/core/mcp/metrics`）。
+///
+/// 数据源：agent 进程写到 `<root>/state/mcp-metrics.json` 的快照；没有快照时回退
+/// 到本进程的原子计数（默认全 0）。字段与 roadmap §11.3 逐字对齐：
+/// `mcp_total_tools` / `mcp_hydrated_tools` / `mcp_schema_tokens_saved` /
+/// `mcp_server_restart_count` / `mcp_call_timeout_count`。
+pub fn mcp_metrics(root: &Path) -> Response {
+    let metrics = mcp_bridge::snapshot(root);
+    let mut value = serde_json::to_value(metrics).unwrap_or_else(|_| json!({}));
+    if let Value::Object(map) = &mut value {
+        map.insert("ok".to_string(), json!(true));
+    }
+    Response::ok(value)
+}
+
+/// M11：常驻 LSP 池探针（`GET /api/core/lsp/metrics`）。
+///
+/// `lsp_warm_servers` / `lsp_diag_latency_p50_ms` / `lsp_diag_latency_p95_ms` /
+/// `lsp_diag_timeout_fallback_count` / `edit_immediate_error_caught_count` /
+/// `full_build_checks_saved`。未装任何语言服务器时全 0（不是错误）。
+pub fn lsp_metrics() -> Response {
+    let metrics = lsp_pool::metrics();
+    let mut value = serde_json::to_value(metrics).unwrap_or_else(|_| json!({}));
+    if let Value::Object(map) = &mut value {
+        map.insert("ok".to_string(), json!(true));
+    }
+    Response::ok(value)
+}
+
 /// M5：有效合并策略（`GET /api/core/policy/config?workspace=...`）。
 pub fn policy_config(root: &Path, target: &str) -> Response {
     let requested = query_param(target, "workspace");
@@ -2098,6 +2127,60 @@ mod tests {
             &json_body(json!({ "plugin_id": "app" })),
         );
         assert_eq!(response.status, "400 Bad Request", "{}", response.body);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// M11：两条探针路由的契约 —— 200 + `ok:true` + roadmap §11.3 全字段。
+    #[test]
+    fn m11_metrics_routes_expose_every_gate_field() {
+        let root = temp_dir("m11-metrics");
+        // MCP：写一份 agent 快照，路由必须原样读回（跨进程口径）。
+        let snapshot = lunac_core::mcp_bridge::McpMetrics {
+            mcp_total_tools: 52,
+            mcp_hydrated_tools: 9,
+            mcp_schema_tokens_saved: 24_000,
+            mcp_server_restart_count: 2,
+            mcp_call_timeout_count: 1,
+        };
+        lunac_core::mcp_bridge::write_snapshot(&root, &snapshot).unwrap();
+        let mcp = super::super::dispatch(&root, "GET", "/api/core/mcp/metrics", &[]);
+        assert_eq!(mcp.status, "200 OK", "{}", mcp.body);
+        let mcp_value: Value = serde_json::from_str(&mcp.body).expect("mcp metrics json");
+        assert_eq!(mcp_value["ok"], true);
+        for (key, expected) in [
+            ("mcp_total_tools", 52),
+            ("mcp_hydrated_tools", 9),
+            ("mcp_schema_tokens_saved", 24_000),
+            ("mcp_server_restart_count", 2),
+            ("mcp_call_timeout_count", 1),
+        ] {
+            assert_eq!(
+                mcp_value[key].as_u64(),
+                Some(expected),
+                "GET /api/core/mcp/metrics missing {key}: {}",
+                mcp.body
+            );
+        }
+
+        // LSP：未装语言服务器 / 没有诊断采样时必须是全 0，而不是 500。
+        let lsp = super::super::dispatch(&root, "GET", "/api/core/lsp/metrics", &[]);
+        assert_eq!(lsp.status, "200 OK", "{}", lsp.body);
+        let lsp_value: Value = serde_json::from_str(&lsp.body).expect("lsp metrics json");
+        assert_eq!(lsp_value["ok"], true);
+        for key in [
+            "lsp_warm_servers",
+            "lsp_diag_latency_p50_ms",
+            "lsp_diag_latency_p95_ms",
+            "lsp_diag_timeout_fallback_count",
+            "edit_immediate_error_caught_count",
+            "full_build_checks_saved",
+        ] {
+            assert!(
+                lsp_value[key].is_u64(),
+                "GET /api/core/lsp/metrics missing {key}: {}",
+                lsp.body
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

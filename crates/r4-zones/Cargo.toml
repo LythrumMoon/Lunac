@@ -1,0 +1,12 @@
+[package]
+name = "r4-zones"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Shared R4 zone table used by lunac-core (host/preview) and core-agent (live enforcement)."
+
+[lib]
+name = "r4_zones"
+path = "src/lib.rs"
+
+[dependencies]

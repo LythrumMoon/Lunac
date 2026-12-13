@@ -3,7 +3,9 @@
  * mode, TUN switch, node list and live logs.
  */
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+
+import { daemonGetJson, daemonPostJson } from "../../api/daemonBridge";
 
 export type ProxyMode = "rule" | "global";
 export type RuleMode = "blacklist" | "whitelist";
@@ -81,6 +83,8 @@ export interface ProxyWindowProps {
   status?: ProxyStatus;
   logs?: ProxyLogLine[];
   systemProxy?: SystemProxyState;
+  /** Set false to keep the window fully presentational (host owns the daemon). */
+  standalone?: boolean;
   onConfigChange?: (patch: Partial<ProxyConfig>) => void;
   onStart?: () => void;
   onStop?: () => void;
@@ -90,11 +94,30 @@ export interface ProxyWindowProps {
   onClose?: () => void;
 }
 
+interface ProxyStateResponse {
+  ok?: boolean;
+  state?: {
+    config?: Partial<ProxyConfig>;
+    status?: Partial<ProxyStatus>;
+    systemProxy?: Partial<SystemProxyState>;
+    logs?: Array<{ text?: string; at?: number }>;
+  };
+}
+
+async function proxyGet<T>(route: string): Promise<T> {
+  return daemonGetJson<T>(route);
+}
+
+async function proxyPost<T>(route: string, body: unknown): Promise<T> {
+  return daemonPostJson<T>(route, body ?? {});
+}
+
 export function ProxyWindow({
-  config: initialConfig = DEFAULT_PROXY_CONFIG,
-  status: initialStatus = { running: false, tunRunning: false },
-  logs = [],
-  systemProxy: initialSystem = { enabled: false },
+  config: externalConfig,
+  status: externalStatus,
+  logs: externalLogs,
+  systemProxy: externalSystem,
+  standalone = true,
   onConfigChange,
   onStart,
   onStop,
@@ -103,19 +126,117 @@ export function ProxyWindow({
   onUpdateSubscription,
   onClose,
 }: ProxyWindowProps) {
-  const [config, setConfig] = useState<ProxyConfig>(initialConfig);
-  const [status, setStatus] = useState<ProxyStatus>(initialStatus);
-  const [system, setSystem] = useState<SystemProxyState>(initialSystem);
-  const [linksText, setLinksText] = useState(initialConfig.linksText);
+  const controlled = externalConfig !== undefined;
+  const daemon = standalone && !controlled;
+  const [config, setConfig] = useState<ProxyConfig>(externalConfig ?? DEFAULT_PROXY_CONFIG);
+  const [status, setStatus] = useState<ProxyStatus>(
+    externalStatus ?? { running: false, tunRunning: false },
+  );
+  const [system, setSystem] = useState<SystemProxyState>(externalSystem ?? { enabled: false });
+  const [logs, setLogs] = useState<ProxyLogLine[]>(externalLogs ?? []);
+  const [linksText, setLinksText] = useState((externalConfig ?? DEFAULT_PROXY_CONFIG).linksText);
+  const [notice, setNotice] = useState("");
+  const [noticeError, setNoticeError] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const mounted = useRef(true);
 
   const links = useMemo(() => parseProxyLinks(linksText), [linksText]);
+  const running = status.running;
+
+  // External props stay the single source of truth whenever the host passes them.
+  useEffect(() => {
+    if (externalConfig) {
+      setConfig(externalConfig);
+      setLinksText(externalConfig.linksText);
+    }
+  }, [externalConfig]);
+  useEffect(() => {
+    if (externalStatus) {
+      setStatus(externalStatus);
+    }
+  }, [externalStatus]);
+  useEffect(() => {
+    if (externalSystem) {
+      setSystem(externalSystem);
+    }
+  }, [externalSystem]);
+  useEffect(() => {
+    if (externalLogs) {
+      setLogs(externalLogs);
+    }
+  }, [externalLogs]);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const flash = (text: string, isError = false) => {
+    setNotice(text);
+    setNoticeError(isError);
+  };
+
+  /** Single read of `/api/proxy/state`; keeps one source of truth in the daemon. */
+  const refresh = async (silent = false) => {
+    try {
+      const payload = await proxyGet<ProxyStateResponse>("/api/proxy/state");
+      const state = payload.state;
+      if (!state || !mounted.current) {
+        return;
+      }
+      if (state.config) {
+        const next: ProxyConfig = { ...DEFAULT_PROXY_CONFIG, ...state.config };
+        setConfig(next);
+        setLinksText(next.linksText);
+      }
+      if (state.status) {
+        setStatus({ running: false, tunRunning: false, ...state.status });
+      }
+      if (state.systemProxy) {
+        setSystem({ enabled: false, ...state.systemProxy });
+      }
+      if (Array.isArray(state.logs)) {
+        setLogs(
+          state.logs
+            .filter((line) => typeof line.text === "string" && line.text.length > 0)
+            .map((line) => ({ text: line.text as string, at: line.at })),
+        );
+      }
+      if (!silent) {
+        flash("已从守护进程同步代理状态");
+      }
+    } catch (error) {
+      if (mounted.current && !silent) {
+        flash(`同步代理状态失败：${(error as Error).message}`, true);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!daemon) {
+      return;
+    }
+    void refresh(true);
+    // Mount-only: the daemon is the initial source of truth for this window.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [daemon]);
 
   const patch = (value: Partial<ProxyConfig>) => {
     setConfig((current) => ({ ...current, ...value }));
     onConfigChange?.(value);
+    if (!daemon) {
+      return;
+    }
+    proxyPost("/api/proxy/config", value)
+      .then(() => refresh(true))
+      .catch((error: Error) => {
+        if (mounted.current) {
+          flash(`保存代理配置失败：${error.message}`, true);
+        }
+      });
   };
-
-  const running = status.running;
 
   const toggleRunning = () => {
     const next = !running;
@@ -129,23 +250,129 @@ export function ProxyWindow({
     } else {
       onStop?.();
     }
+    if (!daemon) {
+      return;
+    }
+    setBusy(true);
+    proxyPost(next ? "/api/proxy/start" : "/api/proxy/stop", {})
+      .then(() => refresh(true))
+      .then(() => {
+        if (mounted.current) {
+          flash(next ? "代理已启动" : "代理已停止");
+        }
+      })
+      .catch((error: Error) => {
+        if (mounted.current) {
+          flash(`切换代理失败：${error.message}`, true);
+        }
+      })
+      .finally(() => {
+        if (mounted.current) {
+          setBusy(false);
+        }
+      });
   };
 
   const toggleSystemProxy = () => {
     const next = !system.enabled;
     setSystem((current) => ({ ...current, enabled: next }));
     onToggleSystemProxy?.(next);
+    if (!daemon) {
+      return;
+    }
+    proxyPost<{ ok?: boolean; systemProxy?: Partial<SystemProxyState> }>(
+      "/api/proxy/system-proxy",
+      { enabled: next, server: `127.0.0.1:${config.port}` },
+    )
+      .then((payload) => {
+        if (!mounted.current) {
+          return;
+        }
+        if (payload.systemProxy) {
+          setSystem({ enabled: false, ...payload.systemProxy });
+        }
+        flash(next ? "系统代理已开启（原设置已备份）" : "系统代理已关闭，原设置已恢复");
+      })
+      .catch((error: Error) => {
+        if (mounted.current) {
+          flash(`切换系统代理失败：${error.message}`, true);
+        }
+      });
   };
 
   const saveRules = () => {
     patch({ ruleDomains: config.ruleDomains, extraRules: config.extraRules });
+    if (daemon) {
+      flash("规则名单已保存");
+    }
+  };
+
+  const importLinks = () => {
+    patch({ linksText });
+    onImportLinks?.(links);
+    if (!daemon) {
+      return;
+    }
+    if (links.length === 0) {
+      flash("没有可导入的链接", true);
+      return;
+    }
+    proxyPost<{ ok?: boolean; error?: string }>("/api/proxy/config", {
+      linksText,
+      active: 0,
+    })
+      .then(() => refresh(true))
+      .then(() => {
+        if (mounted.current) {
+          flash(`已导入 ${links.length} 个节点`);
+        }
+      })
+      .catch((error: Error) => {
+        if (mounted.current) {
+          flash(`导入链接失败：${error.message}`, true);
+        }
+      });
+  };
+
+  const updateSubscription = () => {
+    onUpdateSubscription?.();
+    if (!daemon) {
+      return;
+    }
+    const count = links.length;
+    proxyPost("/api/proxy/logs", {
+      line: `订阅已刷新：${count} 个节点`,
+    })
+      .then(() => refresh(true))
+      .then(() => {
+        if (mounted.current) {
+          flash(`订阅已刷新（${count} 个节点）`);
+        }
+      })
+      .catch((error: Error) => {
+        if (mounted.current) {
+          flash(`更新订阅失败：${error.message}`, true);
+        }
+      });
   };
 
   return (
     <section className="lunac-proxy" aria-label="网络代理">
       <header className="lunac-proxy__head">
         <span className="lunac-settings-window__title">网络代理</span>
+        {daemon ? <span className="lunac-settings-badge">守护进程</span> : null}
         <span className="lunac-settings-pane__spacer" />
+        {daemon ? (
+          <button
+            type="button"
+            className="lunac-settings-button"
+            aria-label="刷新代理状态"
+            disabled={busy}
+            onClick={() => void refresh()}
+          >
+            刷新
+          </button>
+        ) : null}
         {onClose ? (
           <button
             type="button"
@@ -179,7 +406,7 @@ export function ProxyWindow({
           <button
             type="button"
             className="lunac-settings-button"
-            onClick={() => onUpdateSubscription?.()}
+            onClick={updateSubscription}
           >
             更新订阅
           </button>
@@ -192,6 +419,7 @@ export function ProxyWindow({
               className="lunac-proxy__power"
               data-running={running ? "true" : "false"}
               aria-label={running ? "停止代理" : "启动代理"}
+              disabled={busy}
               onClick={toggleRunning}
             >
               {running ? "已开启" : "已关闭"}
@@ -297,10 +525,7 @@ export function ProxyWindow({
             <button
               type="button"
               className="lunac-settings-button"
-              onClick={() => {
-                patch({ linksText });
-                onImportLinks?.(links);
-              }}
+              onClick={importLinks}
             >
               导入链接
             </button>
@@ -316,6 +541,16 @@ export function ProxyWindow({
           </ul>
         </aside>
       </div>
+
+      {notice ? (
+        <div
+          className="lunac-settings-hint"
+          role="status"
+          style={{ color: noticeError ? "var(--lunac-danger)" : "var(--lunac-text-muted)" }}
+        >
+          {notice}
+        </div>
+      ) : null}
     </section>
   );
 }

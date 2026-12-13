@@ -55,7 +55,7 @@ pub const KERNEL_UNMANAGED_REASON: &str =
     "找到了 mihomo.exe，但本版未移植内核管理，无法启动；请继续使用 Windows 系统代理";
 
 fn config_path(root: &Path) -> PathBuf {
-    root.join("config").join("proxy.json")
+    crate::paths::config_write_path(root, "app", "proxy.json")
 }
 
 /// 读 `config/proxy.json` 的 `system_backup`（文件不存在 / 解析失败都按「没有备份」）。

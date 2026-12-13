@@ -8,7 +8,17 @@
 //!
 //! **串行闸**：这条链并发调用会静默拿不到图标（实测见 v1 注释），所以这里用一把
 //! 进程内 Mutex 串行化所有抽取请求。
+//!
+//! **`.lnk` 特判**：新建 / Electron 的快捷方式直接对 `.lnk` 调 `SHGetFileInfoW` 常拿到
+//! 通用白纸图标。Windows 上先用 `IShellLinkW` + `IPersistFile` 解析出 `IconLocation`
+//! 或目标可执行文件，再从那个 `.ico` / `.exe` 抽图标；解析失败才退回 `SHGetFileInfoW`。
 #![allow(non_snake_case)]
+
+/// `.lnk` 判断（Windows 快捷方式；扩展名大小写不敏感）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_lnk(path: &str) -> bool {
+    path.trim().to_ascii_lowercase().ends_with(".lnk")
+}
 
 #[cfg(not(target_os = "windows"))]
 pub fn extract_icon_base64(_path: &str) -> Option<String> {
@@ -22,8 +32,11 @@ pub use windows_impl::extract_icon_base64;
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use base64::Engine as _;
-    use std::ffi::OsStr;
+    use std::ffi::{c_void, OsStr};
     use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    use super::is_lnk;
 
     const SHGFI_ICON: u32 = 0x100;
     const SHGFI_LARGEICON: u32 = 0x000;
@@ -128,42 +141,211 @@ mod windows_impl {
 
     static ICON_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    // ── .lnk 解析（IShellLinkW / IPersistFile）───────────────────────
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const CLSCTX_INPROC_SERVER: u32 = 0x1;
+    const STGM_READ: u32 = 0;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const CLSID_SHELL_LINK: Guid = Guid {
+        data1: 0x0002_1401,
+        data2: 0,
+        data3: 0,
+        data4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46],
+    };
+    const IID_ISHELL_LINK_W: Guid = Guid {
+        data1: 0x0002_14F9,
+        data2: 0,
+        data3: 0,
+        data4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46],
+    };
+    const IID_IPERSIST_FILE: Guid = Guid {
+        data1: 0x0000_010B,
+        data2: 0,
+        data3: 0,
+        data4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46],
+    };
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pvReserved: *mut c_void, dwCoInit: u32) -> i32;
+        fn CoCreateInstance(
+            rclsid: *const Guid,
+            pUnkOuter: *mut c_void,
+            dwClsContext: u32,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> i32;
+        fn CoUninitialize();
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn ExpandEnvironmentStringsW(lpSrc: *const u16, lpDst: *mut u16, nSize: u32) -> u32;
+    }
+
+    type QueryInterfaceFn =
+        unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
+    type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+    type LoadFn = unsafe extern "system" fn(*mut c_void, *const u16, u32) -> i32;
+    type GetPathFn = unsafe extern "system" fn(*mut c_void, *mut u16, i32, *mut c_void, u32) -> i32;
+    type GetIconLocationFn = unsafe extern "system" fn(*mut c_void, *mut u16, i32, *mut i32) -> i32;
+
+    /// 取 COM 虚表第 `index` 项（所有项都是函数指针槽位）。
+    unsafe fn vtable_entry(object: *mut c_void, index: usize) -> usize {
+        let vtable = *(object as *const *const usize);
+        *vtable.add(index)
+    }
+
+    unsafe fn release_object(object: *mut c_void, index: usize) {
+        let release: ReleaseFn = std::mem::transmute(vtable_entry(object, index));
+        release(object);
+    }
+
+    unsafe fn from_wide_buf(buf: &[u16]) -> String {
+        let len = buf.iter().position(|unit| *unit == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len])
+    }
+
+    /// 展开 `IconLocation` 里的 `%SystemRoot%` 一类环境变量。
+    unsafe fn expand_env(raw: &str) -> String {
+        let wide = to_wide(raw);
+        let mut buf = vec![0u16; 1024];
+        let written = ExpandEnvironmentStringsW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32);
+        if written == 0 || written as usize > buf.len() {
+            return raw.to_string();
+        }
+        from_wide_buf(&buf)
+    }
+
+    /// 解析 `.lnk` 里可抽图标的来源，返回顺序即优先级。
+    ///
+    /// `IShellLinkW` 的虚表：GetPath = 3、GetIconLocation = 16；`IPersistFile` 的
+    /// Load = 5。都从 `IUnknown` 的 0/1/2 之后顺序排下来，下标已按 WIN32 头核对。
+    unsafe fn shortcut_icon_sources(path: &str) -> Vec<String> {
+        let hr = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+        let initialized = hr >= 0;
+        let mut out: Vec<String> = Vec::new();
+        let mut persist: *mut c_void = std::ptr::null_mut();
+        let created = CoCreateInstance(
+            &CLSID_SHELL_LINK,
+            std::ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_IPERSIST_FILE,
+            &mut persist,
+        );
+        if created == 0 && !persist.is_null() {
+            let wide = to_wide(path);
+            let load: LoadFn = std::mem::transmute(vtable_entry(persist, 5));
+            if load(persist, wide.as_ptr(), STGM_READ) == 0 {
+                let mut link: *mut c_void = std::ptr::null_mut();
+                let query: QueryInterfaceFn = std::mem::transmute(vtable_entry(persist, 0));
+                if query(persist, &IID_ISHELL_LINK_W, &mut link) == 0 && !link.is_null() {
+                    // 1) 快捷方式显式记录的图标（通常是 .ico 或带图标的 .exe）。
+                    let mut icon_buf = vec![0u16; 1024];
+                    let mut icon_index: i32 = 0;
+                    let get_icon: GetIconLocationFn = std::mem::transmute(vtable_entry(link, 16));
+                    if get_icon(
+                        link,
+                        icon_buf.as_mut_ptr(),
+                        icon_buf.len() as i32,
+                        &mut icon_index,
+                    ) == 0
+                    {
+                        let raw = from_wide_buf(&icon_buf);
+                        if !raw.trim().is_empty() {
+                            let expanded = expand_env(raw.trim());
+                            if Path::new(&expanded).is_file() {
+                                out.push(expanded);
+                            }
+                        }
+                    }
+                    // 2) 目标可执行文件（IconLocation 为空或已失效时的正解）。
+                    let mut target_buf = vec![0u16; 1024];
+                    let get_path: GetPathFn = std::mem::transmute(vtable_entry(link, 3));
+                    if get_path(
+                        link,
+                        target_buf.as_mut_ptr(),
+                        target_buf.len() as i32,
+                        std::ptr::null_mut(),
+                        0,
+                    ) == 0
+                    {
+                        let target = from_wide_buf(&target_buf);
+                        if !target.trim().is_empty()
+                            && Path::new(&target).is_file()
+                            && !out.iter().any(|existing| existing == &target)
+                        {
+                            out.push(target);
+                        }
+                    }
+                    release_object(link, 2);
+                }
+            }
+            release_object(persist, 2);
+        }
+        if initialized {
+            CoUninitialize();
+        }
+        out
+    }
+
     /// 从文件路径抽 32×32 图标，返回 `data:image/png;base64,...`。
     pub fn extract_icon_base64(path: &str) -> Option<String> {
         // 中毒也继续用（一次 panic 不该让此后所有图标都拿不到）
         let _serial = ICON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            let wide = to_wide(path);
-
-            let mut sfi: SHFILEINFOW = std::mem::zeroed();
-            let ret = SHGetFileInfoW(
-                wide.as_ptr(),
-                FILE_ATTRIBUTE_NORMAL,
-                &mut sfi,
-                std::mem::size_of::<SHFILEINFOW>() as u32,
-                SHGFI_ICON | SHGFI_LARGEICON,
-            );
-            if ret == 0 || sfi.hIcon == 0 {
-                let hicon = LoadImageW(
-                    0,
-                    wide.as_ptr(),
-                    IMAGE_ICON,
-                    ICON_SIZE,
-                    ICON_SIZE,
-                    LR_LOADFROMFILE,
-                );
-                if hicon == 0 {
-                    return None;
+            // .lnk：先解析目标。新建 / Electron 快捷方式直接问 shell 会得到通用白纸图标。
+            if is_lnk(path) {
+                for source in shortcut_icon_sources(path) {
+                    if let Some(png) = extract_from_file(&source) {
+                        return Some(png);
+                    }
                 }
-                let png = icon_to_png(hicon);
-                DestroyIcon(hicon);
-                return png;
             }
-
-            let png = icon_to_png(sfi.hIcon);
-            DestroyIcon(sfi.hIcon);
-            png
+            extract_from_file(path)
         }
+    }
+
+    unsafe fn extract_from_file(path: &str) -> Option<String> {
+        let wide = to_wide(path);
+
+        let mut sfi: SHFILEINFOW = std::mem::zeroed();
+        let ret = SHGetFileInfoW(
+            wide.as_ptr(),
+            FILE_ATTRIBUTE_NORMAL,
+            &mut sfi,
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        );
+        if ret == 0 || sfi.hIcon == 0 {
+            let hicon = LoadImageW(
+                0,
+                wide.as_ptr(),
+                IMAGE_ICON,
+                ICON_SIZE,
+                ICON_SIZE,
+                LR_LOADFROMFILE,
+            );
+            if hicon == 0 {
+                return None;
+            }
+            let png = icon_to_png(hicon);
+            DestroyIcon(hicon);
+            return png;
+        }
+
+        let png = icon_to_png(sfi.hIcon);
+        DestroyIcon(sfi.hIcon);
+        png
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -336,5 +518,30 @@ mod windows_impl {
         png.extend_from_slice(&png_chunk(b"IDAT", &zlib));
         png.extend_from_slice(&png_chunk(b"IEND", &[]));
         png
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::shortcut_icon_sources;
+
+        #[test]
+        fn missing_shortcut_resolves_to_no_sources() {
+            // 不存在的 .lnk：Load 失败后必须优雅返回空表，而不是 panic。
+            let sources = unsafe { shortcut_icon_sources(r"C:\lunac-missing\x.lnk") };
+            assert!(sources.is_empty());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn lnk_detection_is_case_insensitive_and_needs_the_extension() {
+        assert!(super::is_lnk(r"C:\Users\me\Desktop\OpenCode.lnk"));
+        assert!(super::is_lnk("OpenCode.LNK"));
+        assert!(super::is_lnk("  shortcut.lnk  "));
+        assert!(!super::is_lnk(r"C:\Windows\notepad.exe"));
+        assert!(!super::is_lnk("OpenCode.lnk.txt"));
+        assert!(!super::is_lnk(""));
     }
 }

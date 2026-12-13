@@ -276,7 +276,13 @@ describe("UsageCostPane", () => {
       expect(screen.getByRole("region", { name: label })).toBeTruthy();
     }
     expect(screen.getByText("价格表已就绪 1 个模型")).toBeTruthy();
-    expect(screen.getAllByText("deepseek-v4.1-flash").length).toBeGreaterThan(0);
+    // Uses the days prop as-is: the model filter is host-owned, so the custom
+    // listbox only reports the host-visible value.
+    fireEvent.click(screen.getByRole("button", { name: "模型筛选" }));
+    const filterList = screen.getByRole("listbox", { name: "模型筛选" });
+    expect(filterList).toBeTruthy();
+    fireEvent.click(screen.getByRole("option", { name: "全部模型" }));
+    expect(screen.queryByRole("listbox", { name: "模型筛选" })).toBeNull();
     expect(screen.getByRole("table")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "今天" }));

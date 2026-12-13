@@ -66,7 +66,10 @@ fn is_reparse_point(meta: &fs::Metadata) -> bool {
 }
 
 /// 跳过的目录名（全部小写比较）。这些都是「扫了没用却极贵」的重目录。
-const SKIP_DIRS: &[&str] = &[
+///
+/// `pub(crate)`：M2 的 `code_index` 直接复用它，禁止另抄一份目录表 ——
+/// 两处口径一旦漂移，`node_modules` / `target` 就会从某一条路径漏进 AST 解析。
+pub(crate) const SKIP_DIRS: &[&str] = &[
     "$recycle.bin",
     "system volume information",
     "$windows.~bt",

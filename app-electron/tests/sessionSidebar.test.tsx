@@ -6,9 +6,14 @@ import type { ChatSessionMeta } from "../src/renderer/stores/chatStore";
 import {
   SessionSidebar,
   SESSION_RAIL_WIDTH,
+  SESSION_TITLE_MAX,
+  clipSessionTitle,
+  sessionProgressLabel,
   sessionTimeLabel,
   sessionWorkspaceName,
   shouldAutoCollapse,
+  stripAttachmentNoise,
+  summarizeSessionTitle,
 } from "../src/renderer/windows/chat/SessionSidebar";
 
 afterEach(() => {
@@ -188,7 +193,7 @@ describe("SessionSidebar session rows", () => {
     expect(onResume).not.toHaveBeenCalled();
   });
 
-  it("selects and deletes rows without crossing the click targets", () => {
+  it("selects rows and opens a confirmation modal from × instead of deleting", () => {
     const onSelect = vi.fn();
     const onDelete = vi.fn();
     render(
@@ -204,8 +209,10 @@ describe("SessionSidebar session rows", () => {
 
     onSelect.mockClear();
     fireEvent.click(screen.getByRole("button", { name: "删除会话 等待审批" }));
-    expect(onDelete).toHaveBeenCalledWith("wait");
+    // The `×` never selects the row and never deletes on its own.
     expect(onSelect).not.toHaveBeenCalled();
+    expect(onDelete).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog")).toBeTruthy();
   });
 
   it("wires the new-chat and AI-settings actions", () => {
@@ -218,6 +225,52 @@ describe("SessionSidebar session rows", () => {
     fireEvent.click(screen.getByRole("button", { name: "AI 设置" }));
     expect(onNew).toHaveBeenCalledTimes(1);
     expect(onSettings).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("SessionSidebar delete confirmation", () => {
+  it("opens a standalone dialog with the exact copy and does not delete immediately", () => {
+    const onDelete = vi.fn();
+    render(<SessionSidebar sessions={sessions} onDeleteSession={onDelete} />);
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "删除会话 等待审批" }));
+
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.getAttribute("aria-modal")).toBe("true");
+    expect(within(dialog).getByText("删除会话")).toBeTruthy();
+    expect(
+      within(dialog).getByText("确定要删除会话「等待审批」及其历史记录吗？此操作无法撤销。"),
+    ).toBeTruthy();
+    expect(within(dialog).getByRole("button", { name: "取消" })).toBeTruthy();
+    expect(within(dialog).getByRole("button", { name: "确认删除" })).toBeTruthy();
+    // Opening the modal must never delete on its own.
+    expect(onDelete).not.toHaveBeenCalled();
+  });
+
+  it("keeps the session when 取消 is clicked", () => {
+    const onDelete = vi.fn();
+    render(<SessionSidebar sessions={sessions} onDeleteSession={onDelete} />);
+    fireEvent.click(screen.getByRole("button", { name: "删除会话 等待审批" }));
+    const dialog = screen.getByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    expect(onDelete).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    // The row is still listed.
+    expect(document.querySelector('[data-session-id="wait"]')).not.toBeNull();
+  });
+
+  it("invokes onDeleteSession once and closes the modal on 确认删除", () => {
+    const onDelete = vi.fn();
+    render(<SessionSidebar sessions={sessions} onDeleteSession={onDelete} />);
+    fireEvent.click(screen.getByRole("button", { name: "删除会话 等待审批" }));
+    const dialog = screen.getByRole("dialog");
+    const confirm = within(dialog).getByRole("button", { name: "确认删除" });
+    expect(confirm.getAttribute("data-variant")).toBe("danger");
+    fireEvent.click(confirm);
+    expect(onDelete).toHaveBeenCalledTimes(1);
+    expect(onDelete).toHaveBeenCalledWith("wait");
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 });
 
@@ -311,5 +364,88 @@ describe("SessionSidebar helpers", () => {
     expect(sessionTimeLabel(now - 30_000, now)).toBe("刚刚");
     expect(sessionTimeLabel(now - 5 * 60_000, now)).toBe("5 分钟前");
     expect(sessionTimeLabel(now - 3 * 3_600_000, now)).toBe("3 小时前");
+  });
+});
+
+describe("SessionSidebar smart titles", () => {
+  it("never shows a raw [附件] block as the session title", () => {
+    const raw = "[附件]\n- IMG_0044.JPG (D:\\Pictures\\IMG_0044.JPG)\n\n看看这张图里的样式";
+    expect(stripAttachmentNoise(raw)).toBe("看看这张图里的样式");
+    const title = summarizeSessionTitle([{ user: raw }], raw);
+    expect(title).not.toContain("[附件]");
+    expect(title).not.toContain("IMG_0044");
+    expect(title.length).toBeLessThanOrEqual(SESSION_TITLE_MAX);
+
+    // A stored meta title that is still the raw block is cleaned in the rail.
+    render(<SessionSidebar sessions={[session({ id: "raw", title: raw })]} />);
+    const shown = document.querySelector('[data-session-id="raw"] .lunac-session-rail__title');
+    expect(shown?.textContent).not.toContain("[附件]");
+    expect(shown?.textContent).toContain("看看这张图");
+  });
+
+  it("combines keywords across several turns instead of copying turn one", () => {
+    const turns = [
+      { user: "[附件]\n- IMG_0044.JPG (D:\\Pictures\\IMG_0044.JPG)\n\n这个样式不太对" },
+      { user: "顺便把会话侧边栏的测试也补上" },
+    ];
+    const title = summarizeSessionTitle(turns, "旧标题");
+    expect(title).toContain("样式");
+    expect(title).toContain("测试");
+    expect(title).not.toContain("[附件]");
+    expect(title.length).toBeLessThanOrEqual(SESSION_TITLE_MAX);
+    // Two turns without topics still merge into one crisp line.
+    const merged = summarizeSessionTitle(
+      [{ user: "先读一下 daemon 代码" }, { user: "再改路由" }],
+      "",
+    );
+    expect(merged).toContain("·");
+    expect(clipSessionTitle("x".repeat(60))?.length).toBe(SESSION_TITLE_MAX);
+  });
+});
+
+describe("SessionSidebar hover-expanded card", () => {
+  it("reveals workspace, live progress and updated time inside the reveal track", () => {
+    render(
+      <SessionSidebar
+        sessions={sessions}
+        activeSessionId="run"
+        runningSessionIds={["run"]}
+        activities={{ run: "editing" }}
+      />,
+    );
+    const row = document.querySelector('[data-session-id="run"]') as HTMLElement;
+    // The downward expanding track owns the detail block.
+    const reveal = row.querySelector(".lunac-session-rail__reveal");
+    expect(reveal).not.toBeNull();
+    expect(reveal?.querySelector(".lunac-session-rail__reveal-inner")).not.toBeNull();
+    expect(reveal?.textContent).toContain("lunac");
+    expect(reveal?.textContent).toContain("2 文件");
+    const progress = reveal?.querySelector("[data-testid='session-progress']");
+    expect(progress?.textContent).toContain("正在编辑");
+    expect(progress?.querySelector(".lunac-session-rail__updated")?.textContent).toBe("1 分钟前");
+  });
+
+  it("labels quiet, running and resumable progress", () => {
+    expect(sessionProgressLabel("running", "thinking")).toBe("正在思考中");
+    expect(sessionProgressLabel("waiting_approval", "waiting_approval")).toBe("正在等待审批");
+    expect(sessionProgressLabel("idle", "idle", { interruptedPrompt: "finish" } as ChatSessionMeta))
+      .toBe("可继续");
+    expect(sessionProgressLabel("completed", "idle")).toBe("已完成");
+    expect(sessionProgressLabel("idle", "idle")).toBe("空闲");
+  });
+});
+
+describe("SessionSidebar group headers", () => {
+  it("renders a transparent, theme-matched header with a chevron and count", () => {
+    render(<SessionSidebar sessions={sessions} runningSessionIds={["run"]} />);
+    const head = document.querySelector(
+      '.lunac-session-rail__group-head',
+    ) as HTMLElement;
+    expect(head.tagName).toBe("BUTTON");
+    expect(head.querySelector("svg")).not.toBeNull();
+    expect(head.querySelector(".lunac-session-rail__group-label")?.textContent).toBe("运行中");
+    expect(head.querySelector(".lunac-session-rail__group-count")?.textContent).toBe("2");
+    const idleHead = screen.getByRole("button", { name: "静默中 2" });
+    expect(idleHead.querySelector(".lunac-session-rail__group-label")?.textContent).toBe("静默中");
   });
 });

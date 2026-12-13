@@ -1,0 +1,18 @@
+/*
+ * Audio studio - mic + owner-voiceprint pane (A2/A3) and the enrollment
+ * dialog. Appended to `audioStudio.shared.css`; same --lunac-* tokens.
+ */
+
+.lunac-audio-studio--mic .lunac-audio-studio__banner {
+  margin: 0;
+}
+
+.lunac-audio-studio--mic .lunac-audio-studio__meter {
+  height: 9px;
+}
+
+.lunac-audio-studio__voiceprint-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
