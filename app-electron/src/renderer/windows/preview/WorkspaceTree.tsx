@@ -18,6 +18,7 @@ import {
   isPathInsideWorkspace,
   workspaceAncestorDirectories,
 } from "../chat/ChatStream";
+import type { SummaryTurnInput } from "../chat/sessionSummary";
 
 /**
  * Tree layout that must survive a relaunch.
@@ -67,6 +68,12 @@ export interface WorkspaceSession {
   id: string;
   title: string;
   files: WorkspaceFile[];
+  /**
+   * Real per-turn transcript, when the caller has it. The 会话摘要 tree turns
+   * this into one level-2 row per turn; without it the tree falls back to a
+   * single row holding the session's files.
+   */
+  turns?: readonly SummaryTurnInput[];
 }
 
 export interface WorkspaceProject {

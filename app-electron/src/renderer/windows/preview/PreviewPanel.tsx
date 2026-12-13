@@ -30,15 +30,19 @@ import {
   SIDE_CHAT_TAB,
   COMPUTER_USE_TAB,
   CONTEXT_TAB,
+  SESSION_TREE_TAB,
   reorderPreviewTabs,
   withSideChatTab,
   withComputerUseTab,
   withContextTab,
+  withSessionTreeTab,
   tabTitleFromPath,
   type PreviewTab,
   type PreviewTabKind,
 } from "./TabBar";
 import { ContextTab, type ContextTabData } from "./ContextTab";
+import { SessionTreeView } from "./SessionTreeView";
+import { sessionTreeFromProjects } from "../chat/sessionSummary";
 import {
   ComputerUsePanel,
   type ComputerUseDataSource,
@@ -72,6 +76,7 @@ export type PreviewAction =
   | "file-ops"
   | "terminal"
   | "session"
+  | "session-tree"
   | "side-chat"
   | "context";
 
@@ -448,6 +453,14 @@ function ActionIcon({ action }: { action: PreviewAction }) {
         <path d="M12 16.5v4" />
       </>
     ),
+    "session-tree": (
+      <>
+        <path d="M4 6h6" />
+        <path d="M4 12h10" />
+        <path d="M4 18h14" />
+        <path d="M13 6h2.5" />
+      </>
+    ),
     "side-chat": (
       <>
         <rect x="2.5" y="4" width="19" height="16" rx="2" />
@@ -486,6 +499,7 @@ const ACTION_LABELS: Record<PreviewAction, string> = {
   "file-ops": "文件操作",
   terminal: "终端",
   session: "计算机使用",
+  "session-tree": "会话摘要",
   "side-chat": "侧对话",
   context: "上下文",
 };
@@ -639,6 +653,12 @@ export function PreviewPanel({
   const sideChatOpen = Boolean(sideChat) && activeTab.kind === "side-chat";
   const computerUseActive = activeTab.kind === "computer-use";
   /**
+   * The 会话摘要 tab renders one node per session, one row per turn, one row per
+   * written file. Titles come from the project rows WindowRouter builds, which
+   * are the same whole-session titles the chat rail shows.
+   */
+  const sessionTreeNodes = useMemo(() => sessionTreeFromProjects(projects), [projects]);
+  /**
    * Images never reach Monaco: a `.png` or a ShareX `.bmp` screenshot would
    * only render binary gibberish. Workspace files and out-of-workspace
    * attachments both land on the same native viewer.
@@ -744,6 +764,16 @@ export function PreviewPanel({
     setMenu(null);
     setTabs((current) => visiblePreviewTabs(withContextTab(current)));
     setActiveId(CONTEXT_TAB.id);
+  };
+
+  /**
+   * The 会话摘要 tab: the 3-level session tree. One tab only — repeated presses
+   * focus the existing one instead of growing a second copy.
+   */
+  const openSessionTreeTab = () => {
+    setMenu(null);
+    setTabs((current) => visiblePreviewTabs(withSessionTreeTab(current)));
+    setActiveId(SESSION_TREE_TAB.id);
   };
 
   const contextRequestRef = useRef(0);
@@ -1143,6 +1173,19 @@ export function PreviewPanel({
         </div>
       );
     }
+    if (action === "session-tree") {
+      return (
+        <div className="lunac-preview-panel__action" key={action}>
+          <HoverRevealButton
+            icon={<ActionIcon action={action} />}
+            label={ACTION_LABELS[action]}
+            tooltip={ACTION_LABELS[action]}
+            active={activeTab.kind === "session-tree"}
+            onPressed={openSessionTreeTab}
+          />
+        </div>
+      );
+    }
     const expanded =
       action === "terminal"
         ? terminalVisible
@@ -1224,7 +1267,15 @@ export function PreviewPanel({
       <header className="lunac-preview-panel__top">
         <div className="lunac-preview-panel__actions">
           {(
-            ["file", "file-ops", "terminal", "session", "side-chat", "context"] as PreviewAction[]
+            [
+              "file",
+              "file-ops",
+              "terminal",
+              "session",
+              "session-tree",
+              "side-chat",
+              "context",
+            ] as PreviewAction[]
           ).map(actionButton)}
         </div>
         <div className="lunac-preview-panel__search">
@@ -1410,6 +1461,13 @@ export function PreviewPanel({
                   onCompact={onCompactContext}
                   onTrimToolOutputs={onTrimToolOutputs}
                   onExport={onExportContext}
+                />
+              ) : activeTab.kind === "session-tree" ? (
+                <SessionTreeView
+                  nodes={sessionTreeNodes}
+                  activeSessionId={null}
+                  onOpenFile={(path) => openFile(path)}
+                  onSelectSession={(sessionId) => onOpenSession?.(sessionId)}
                 />
               ) : activeTab.kind === "workspace" ? (
                 <div className="lunac-preview-panel__empty">

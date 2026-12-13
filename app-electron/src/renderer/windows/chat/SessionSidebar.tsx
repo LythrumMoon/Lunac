@@ -156,7 +156,7 @@ const SESSION_TOPICS: ReadonlyArray<{ keyword: string; label: string }> = [
 ];
 
 /** Keyword label for one user turn, or `""` when nothing matches. */
-function sessionTopicFor(text: string): string {
+export function sessionTopicFor(text: string): string {
   const lower = text.toLowerCase();
   for (const topic of SESSION_TOPICS) {
     if (lower.includes(topic.keyword)) {

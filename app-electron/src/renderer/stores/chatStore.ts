@@ -30,6 +30,12 @@ export type SessionActivity =
 export interface ChatSessionMeta {
   id: string;
   title: string;
+  /**
+   * The user renamed this conversation by hand. A locked title is never
+   * overwritten by the whole-session summariser (`sessionSummary.ts`), which
+   * otherwise re-titles the session on every completed turn.
+   */
+  titleLocked?: boolean;
   slot: string;
   status: SessionStatus;
   activity: SessionActivity;
@@ -635,6 +641,42 @@ export class ChatStore {
     this.update(id, (session) => {
       session.workspace = workspace.trim();
     });
+  }
+
+  /**
+   * A manual rename: writes the title AND locks it, because a title the user
+   * typed must survive the next `turn_end` summary pass.
+   */
+  renameSession(id: string, title: string): boolean {
+    const next = title.trim();
+    if (!next) {
+      return false;
+    }
+    const session = this.sessions.find((item) => item.id === id);
+    if (!session) {
+      return false;
+    }
+    this.update(id, (current) => {
+      current.title = next;
+      current.titleLocked = true;
+    });
+    return true;
+  }
+
+  /**
+   * Summariser write-back. Ignored while the session is locked, so the reducer
+   * that owns the whole-session title cannot stomp a manual rename.
+   */
+  applySummaryTitle(id: string, title: string): boolean {
+    const session = this.sessions.find((item) => item.id === id);
+    const next = title.trim();
+    if (!session || !next || session.titleLocked || session.title === next) {
+      return false;
+    }
+    this.update(id, (current) => {
+      current.title = next;
+    });
+    return true;
   }
 
   private update(id: string, mutate: (session: ChatSessionMeta) => void): void {

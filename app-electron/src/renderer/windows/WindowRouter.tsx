@@ -717,6 +717,7 @@ import {
   type FilePickerListing,
 } from "./chat/FilePickerModal";
 import { SideChatController } from "./chat/SideChatDrawer";
+import { buildSessionTree } from "./chat/sessionSummary";
 import {
   LauncherWindow,
   hideLauncherWindow,
@@ -1878,6 +1879,47 @@ function ChatHost() {
   );
 
   /**
+   * Whole-session titles: ONE derivation for both surfaces.
+   *
+   * `SessionSidebar` renders the rail rows and the Preview 会话 tree renders the
+   * level-1 nodes; both read `title` out of the same map, so the two panels can
+   * never show a different conversation name. The summariser reads every turn
+   * (prompts + answers + written files) and recomputes whenever a turn lands.
+   * A session the user renamed by hand carries `titleLocked`, and the summariser
+   * returns its stored title unchanged for those.
+   */
+  const sessionGlobalTitles = useMemo<Record<string, string>>(() => {
+    const titles = buildSessionTree(
+      sessions.map((session) => ({
+        id: session.id,
+        title: session.title,
+        titleLocked: session.titleLocked,
+        workspace: session.workspace,
+      })),
+      activeSessionId,
+      (sessionId) =>
+        sessionId === activeSessionId
+          ? turns
+          : turnsBySessionRef.current[sessionId] ?? [],
+    );
+    const map: Record<string, string> = {};
+    for (const node of titles) {
+      map[node.id] = node.title;
+    }
+    return map;
+  }, [sessions, activeSessionId, turns]);
+
+  /** Rail rows carry the summarised title; the lock and stored value stay put. */
+  const displaySessions = useMemo<ChatSessionMeta[]>(
+    () =>
+      sessions.map((session) => {
+        const title = sessionGlobalTitles[session.id];
+        return title && title !== session.title ? { ...session, title } : session;
+      }),
+    [sessions, sessionGlobalTitles],
+  );
+
+  /**
    * Every session's `Write` / `Edit` / `ApplyPatch` files in the shape the
    * Preview `会话` tab renders, so the tab lists the real conversations instead
    * of an empty workspace stub.
@@ -1933,8 +1975,18 @@ function ChatHost() {
       }
       return {
         id: session.id,
-        title: session.title || "新对话",
+        // The Preview 会话 tree shows the SAME whole-session title as the rail;
+        // `sessionGlobalTitles` is the single source for both.
+        title: sessionGlobalTitles[session.id] || session.title || "新对话",
         files: [...byKey.values()],
+        // Level 2 of the Preview tree is per turn, so the real transcript goes
+        // along instead of one lumped file row.
+        turns: sessionTurns.map((turn) => ({
+          id: turn.id,
+          user: turn.user,
+          answer: turn.answer,
+          files: turn.files,
+        })),
       };
     });
     const root = workspacePath || "";
@@ -1946,7 +1998,7 @@ function ChatHost() {
         sessions: mappedSessions,
       },
     ];
-  }, [sessions, activeSessionId, turns, workspacePath]);
+  }, [sessions, activeSessionId, turns, workspacePath, sessionGlobalTitles]);
 
   // Bug 10: an AI tool that touches a file (Write / Edit / ApplyPatch /
   // NotebookEdit) expands the Preview workspace and focuses that file.
@@ -3420,7 +3472,7 @@ function ChatHost() {
     <>
       <ChatWindow
         sessionId={activeSessionId}
-        sessions={sessions}
+        sessions={displaySessions}
         activeSessionId={activeSessionId}
         // Every streaming conversation, so the `运行中` group stays accurate
         // while several slots run in parallel.
