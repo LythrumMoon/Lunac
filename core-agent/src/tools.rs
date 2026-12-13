@@ -544,14 +544,17 @@ pub fn defs(disallowed: &[String]) -> Vec<Value> {
         json!({
             "name": "Cmd",
             "description": "Run a Windows cmd.exe command (cmd /C) in the working directory \
-                and return its combined output. Long-running commands are killed on timeout. \
+                and return its combined output. Commands run inside the OS sandbox by default \
+                (workspace-write, no network); the tool result says which isolation level \
+                actually took effect. Long-running commands are killed on timeout. \
                 Do NOT pipe into interactive pagers (`| more`, `less`) — output is already \
                 captured non-interactively, and a pager will hang until the timeout.",
             "input_schema": {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string" },
-                    "timeout": { "type": "integer", "description": "Timeout in milliseconds (default 120000, max 600000)" }
+                    "timeout": { "type": "integer", "description": "Timeout in milliseconds (default 120000, max 600000)" },
+                    "bypass_sandbox": { "type": "boolean", "description": "Run directly as the user (no OS sandbox). Only for outbound network or out-of-workspace work; ALWAYS requires an explicit approval card." }
                 },
                 "required": ["command"]
             }
@@ -559,15 +562,18 @@ pub fn defs(disallowed: &[String]) -> Vec<Value> {
         json!({
             "name": "PowerShell",
             "description": "Run a PowerShell command (powershell -NoProfile -Command) in the working \
-                directory and return its combined output. Use this instead of Cmd on Windows when \
-                you need cmdlets or .ps1 syntax. Long-running commands are killed on timeout. \
-                Do NOT pipe into interactive pagers (`| more`, `less`) — output is already \
-                captured non-interactively, and a pager will hang until the timeout.",
+                directory and return its combined output. Commands run inside the OS sandbox by \
+                default (workspace-write, no network); the tool result says which isolation level \
+                actually took effect. Use this instead of Cmd on Windows when you need cmdlets or \
+                .ps1 syntax. Long-running commands are killed on timeout. Do NOT pipe into \
+                interactive pagers (`| more`, `less`) — output is already captured \
+                non-interactively, and a pager will hang until the timeout.",
             "input_schema": {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string" },
-                    "timeout": { "type": "integer", "description": "Timeout in milliseconds (default 120000, max 600000)" }
+                    "timeout": { "type": "integer", "description": "Timeout in milliseconds (default 120000, max 600000)" },
+                    "bypass_sandbox": { "type": "boolean", "description": "Run directly as the user (no OS sandbox). Only for outbound network or out-of-workspace work; ALWAYS requires an explicit approval card." }
                 },
                 "required": ["command"]
             }
@@ -1520,7 +1526,8 @@ pub fn defs(disallowed: &[String]) -> Vec<Value> {
                     "mode": { "type": "string", "enum": ["read-only", "workspace-write", "full-access"], "description": "Filesystem profile: read-only (writes denied), workspace-write (default: workspace + sandbox temp writable), full-access (no filesystem restriction)" },
                     "network": { "type": "boolean", "description": "Allow outbound network. Enforced by the kernel only under appcontainer (default false)" },
                     "cwd": { "type": "string", "description": "Working directory (defaults to the workspace root)" },
-                    "timeout_ms": { "type": "integer", "description": "Timeout in milliseconds (default 120000, max 600000)" }
+                    "timeout_ms": { "type": "integer", "description": "Timeout in milliseconds (default 120000, max 600000)" },
+                    "bypass_sandbox": { "type": "boolean", "description": "Required for full-access / out-of-workspace execution; always forces an explicit approval card" }
                 },
                 "required": ["command"]
             }
@@ -2412,7 +2419,24 @@ pub fn parallel_safe(name: &str) -> bool {
 
 /// 执行一个工具调用。Err 会成为 is_error=true 的 tool_result
 /// （模型看得见，可自行纠正），而不是中断整轮对话。
+/// 统一内部工具分发内核的安全闸（A-R4-1 / P-SANDBOX-1 §5）。
+///
+/// 放在 `tools::run` 的入口而不是只放在宿主审批循环里：Wave 2 的
+/// `ToolGateway` 解包后同样落到 `run`，因此自动继承 R4 硬拒，不会因为换了
+/// 一条分发路径就绕过 `state/` / 凭据路径。
+///
+/// 只拦 `Deny`：`Ask` 已由审批闸处理（批准后才会走到这里），这里再拦会把
+/// 用户明确批准的操作也挡掉。沙箱降级提示**不进**系统提示词，只随单次
+/// `tool_result` 尾部返回（见 `sandbox_exec` / `run_command_sandboxed`）。
+pub(crate) fn r4_dispatch_gate(ctx: &Ctx, name: &str, input: &Value) -> Result<(), String> {
+    match r4_preflight(ctx, name, input) {
+        R4Preflight::Deny(reason) => Err(reason),
+        _ => Ok(()),
+    }
+}
+
 pub fn run(ctx: &Ctx, name: &str, input: &Value) -> Result<String, String> {
+    r4_dispatch_gate(ctx, name, input)?;
     match name {
         "Read" => read(ctx, input),
         // `ImageMeasure`（§待办 3-19 第一步，2026-10-30）：确定性像素测量。
@@ -2961,7 +2985,7 @@ pub(crate) enum R4Preflight {
     Deny(String),
 }
 
-fn r4_path_verdict(ctx: &Ctx, raw: &str) -> Option<r4_zones::Verdict> {
+fn r4_path_verdict_kind(ctx: &Ctx, raw: &str, kind: r4_zones::Kind) -> Option<r4_zones::Verdict> {
     let raw = raw.trim();
     if raw.is_empty() {
         return None;
@@ -2969,7 +2993,11 @@ fn r4_path_verdict(ctx: &Ctx, raw: &str) -> Option<r4_zones::Verdict> {
     let path = resolve(ctx, raw);
     let lexical = normalize(&strip_verbatim(&path));
     let canonical = canonical_prefix(&lexical).unwrap_or(lexical);
-    Some(r4_context(ctx).classify_path(r4_zones::Kind::Write, &canonical))
+    Some(r4_context(ctx).classify_path(kind, &canonical))
+}
+
+fn r4_path_verdict(ctx: &Ctx, raw: &str) -> Option<r4_zones::Verdict> {
+    r4_path_verdict_kind(ctx, raw, r4_zones::Kind::Write)
 }
 
 fn r4_worst(current: Option<r4_zones::Verdict>, next: r4_zones::Verdict) -> Option<r4_zones::Verdict> {
@@ -2979,24 +3007,501 @@ fn r4_worst(current: Option<r4_zones::Verdict>, next: r4_zones::Verdict) -> Opti
     }
 }
 
+// ── M5 `permissions.json`（执行侧最小面）─────────────────────────────
+//
+// 与 `crates/lunac-core/src/policy.rs` 同一份文件格式（camelCase）：
+// `<root>/config/permissions.json` + `<workspace>/.lunac/permissions.json`。
+// core-agent 不依赖 lunac-core（R1 体积纪律），所以这里只实现**执行必需**的
+// 维度：outside_read / outside_write / network_* / command_* / protected_paths。
+// 合并规则与宿主一致：项目级默认只能收紧；只有全局 `allowRelax: true` 才允许放宽。
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+enum R4NetworkMode {
+    #[default]
+    AllowAll,
+    Allowlist,
+    DenyAll,
+}
+
+#[derive(Clone, Debug, Default)]
+struct R4Permissions {
+    outside_read: Option<r4_zones::Access>,
+    outside_write: Option<r4_zones::Access>,
+    network_mode: Option<R4NetworkMode>,
+    network_allow_domains: Vec<String>,
+    command_whitelist: Vec<String>,
+    command_blacklist: Vec<String>,
+    protected_paths: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct R4PolicyFile {
+    allow_relax: bool,
+    values: R4Permissions,
+}
+
+const R4_BUILTIN_NETWORK_DOMAINS: &[&str] = &[
+    "api.anthropic.com",
+    "api.deepseek.com",
+    "api.openai.com",
+    "crates.io",
+    "fonts.googleapis.com",
+    "github.com",
+    "localhost",
+    "pypi.org",
+    "raw.githubusercontent.com",
+    "registry.npmjs.org",
+    "static.crates.io",
+    "127.0.0.1",
+    "::1",
+];
+
+fn r4_json_field<'a>(value: &'a Value, camel: &str, snake: &str) -> Option<&'a Value> {
+    value.get(camel).or_else(|| value.get(snake))
+}
+
+fn r4_parse_access(value: &Value) -> Option<r4_zones::Access> {
+    match value.as_str()?.trim().to_ascii_lowercase().as_str() {
+        "allow" => Some(r4_zones::Access::Allow),
+        "ask" => Some(r4_zones::Access::Ask),
+        "deny" => Some(r4_zones::Access::Deny),
+        _ => None,
+    }
+}
+
+fn r4_parse_network_mode(value: &Value) -> Option<R4NetworkMode> {
+    match value.as_str()?.trim().to_ascii_lowercase().as_str() {
+        "allow_all" | "allowall" => Some(R4NetworkMode::AllowAll),
+        "allowlist" | "allow_list" => Some(R4NetworkMode::Allowlist),
+        "deny_all" | "denyall" => Some(R4NetworkMode::DenyAll),
+        _ => None,
+    }
+}
+
+fn r4_string_list(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn r4_read_policy_file(path: &Path) -> Option<R4PolicyFile> {
+    let text = fs::read_to_string(path).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let mut out = R4PolicyFile {
+        allow_relax: r4_json_field(&value, "allowRelax", "allow_relax")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        ..R4PolicyFile::default()
+    };
+    out.values.outside_read = r4_json_field(&value, "outsideRead", "outside_read")
+        .and_then(r4_parse_access);
+    out.values.outside_write = r4_json_field(&value, "outsideWrite", "outside_write")
+        .and_then(r4_parse_access);
+    out.values.network_mode = r4_json_field(&value, "networkMode", "network_mode")
+        .and_then(r4_parse_network_mode);
+    out.values.network_allow_domains =
+        r4_json_field(&value, "networkAllowDomains", "network_allow_domains")
+            .map(r4_string_list)
+            .unwrap_or_default();
+    out.values.command_whitelist =
+        r4_json_field(&value, "commandWhitelist", "command_whitelist")
+            .map(r4_string_list)
+            .unwrap_or_default();
+    out.values.command_blacklist =
+        r4_json_field(&value, "commandBlacklist", "command_blacklist")
+            .map(r4_string_list)
+            .unwrap_or_default();
+    out.values.protected_paths = r4_json_field(&value, "protectedPaths", "protected_paths")
+        .map(r4_string_list)
+        .unwrap_or_default();
+    Some(out)
+}
+
+fn r4_merge_access(
+    global: Option<r4_zones::Access>,
+    project: Option<r4_zones::Access>,
+    relax: bool,
+) -> r4_zones::Access {
+    let mut current = global.unwrap_or(r4_zones::Access::Ask);
+    if let Some(candidate) = project {
+        if relax || candidate >= current {
+            current = candidate;
+        }
+    }
+    current
+}
+
+/// Load and merge the two `permissions.json` layers. `None` = no file at all,
+/// so callers keep the pre-M5 behaviour (zero new false blocks on fresh installs).
+fn r4_merge_permissions(
+    global: Option<R4PolicyFile>,
+    project: Option<R4PolicyFile>,
+) -> Option<R4Permissions> {
+    if global.is_none() && project.is_none() {
+        return None;
+    }
+    let relax = global.as_ref().map(|file| file.allow_relax).unwrap_or(false);
+    let global_values = global.map(|file| file.values).unwrap_or_default();
+    let project_values = project.map(|file| file.values).unwrap_or_default();
+
+    let mut out = R4Permissions {
+        outside_read: Some(r4_merge_access(
+            global_values.outside_read,
+            project_values.outside_read,
+            relax,
+        )),
+        outside_write: Some(r4_merge_access(
+            global_values.outside_write,
+            project_values.outside_write,
+            relax,
+        )),
+        ..R4Permissions::default()
+    };
+
+    let mut network_mode = global_values.network_mode.unwrap_or(R4NetworkMode::AllowAll);
+    if let Some(candidate) = project_values.network_mode {
+        if relax || candidate >= network_mode {
+            network_mode = candidate;
+        }
+    }
+    out.network_mode = Some(network_mode);
+    out.network_allow_domains = R4_BUILTIN_NETWORK_DOMAINS
+        .iter()
+        .map(|domain| domain.to_string())
+        .collect();
+    out.network_allow_domains.extend(global_values.network_allow_domains);
+    if relax {
+        out.network_allow_domains.extend(project_values.network_allow_domains);
+    }
+    out.command_whitelist = global_values.command_whitelist;
+    if relax {
+        out.command_whitelist.extend(project_values.command_whitelist);
+    }
+    out.command_blacklist = global_values.command_blacklist;
+    out.command_blacklist.extend(project_values.command_blacklist);
+    out.protected_paths = global_values.protected_paths;
+    out.protected_paths.extend(project_values.protected_paths);
+    Some(out)
+}
+
+fn r4_permissions(ctx: &Ctx) -> Option<R4Permissions> {
+    let workspace = effective_cwd(ctx);
+    let global_path =
+        crate::install_root_dir().map(|root| root.join("config").join("permissions.json"));
+    let project_path = workspace.join(".lunac").join("permissions.json");
+    let global = global_path.as_deref().and_then(r4_read_policy_file);
+    let project = r4_read_policy_file(&project_path);
+    r4_merge_permissions(global, project)
+}
+
+fn r4_protected_hit(
+    ctx: &Ctx,
+    permissions: &R4Permissions,
+    path: &Path,
+) -> Option<r4_zones::Verdict> {
+    let zones = r4_context(ctx);
+    let target_key = r4_zones::key(path);
+    for raw in &permissions.protected_paths {
+        let rule_path = zones.expand_token(raw);
+        if r4_zones::under_key(&target_key, &r4_zones::key(&rule_path)) {
+            return Some(r4_zones::Verdict {
+                access: r4_zones::Access::Deny,
+                rule: "r4:permissions:protected-path",
+                target: path.to_path_buf(),
+            });
+        }
+    }
+    None
+}
+
+fn r4_apply_path_permissions(
+    ctx: &Ctx,
+    permissions: Option<&R4Permissions>,
+    kind: r4_zones::Kind,
+    verdict: r4_zones::Verdict,
+) -> r4_zones::Verdict {
+    let Some(permissions) = permissions else {
+        return verdict;
+    };
+    if let Some(hit) = r4_protected_hit(ctx, permissions, &verdict.target) {
+        return hit;
+    }
+    if verdict.access != r4_zones::Access::Ask {
+        return verdict;
+    }
+    let configured = if kind == r4_zones::Kind::Write {
+        permissions.outside_write
+    } else {
+        permissions.outside_read
+    };
+    match configured {
+        Some(r4_zones::Access::Allow) => r4_zones::Verdict {
+            access: r4_zones::Access::Allow,
+            rule: "r4:permissions:outside-allow",
+            target: verdict.target,
+        },
+        Some(r4_zones::Access::Deny) => r4_zones::Verdict {
+            access: r4_zones::Access::Deny,
+            rule: "r4:permissions:outside-deny",
+            target: verdict.target,
+        },
+        _ => verdict,
+    }
+}
+
+fn r4_collapse_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+}
+
+fn r4_command_blacklisted(permissions: &R4Permissions, command: &str) -> bool {
+    let haystack = r4_collapse_ws(command);
+    permissions
+        .command_blacklist
+        .iter()
+        .map(|entry| r4_collapse_ws(entry))
+        .filter(|entry| !entry.is_empty())
+        .any(|entry| haystack.contains(&entry))
+}
+
+fn r4_command_whitelisted(permissions: &R4Permissions, command: &str) -> bool {
+    let haystack = r4_collapse_ws(command);
+    permissions
+        .command_whitelist
+        .iter()
+        .map(|entry| r4_collapse_ws(entry))
+        .filter(|entry| !entry.is_empty())
+        .any(|entry| haystack == entry || haystack.starts_with(&format!("{entry} ")))
+}
+
+fn r4_network_host(target: &str) -> String {
+    let lower = target.trim().to_ascii_lowercase();
+    let rest = lower.split_once("://").map(|(_, tail)| tail).unwrap_or(&lower);
+    rest.split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn r4_domain_allowed(host: &str, domains: &[String]) -> bool {
+    domains.iter().any(|domain| {
+        let domain = domain.trim().to_ascii_lowercase();
+        if let Some(suffix) = domain.strip_prefix("*.") {
+            host == suffix || host.ends_with(&format!(".{suffix}"))
+        } else {
+            host == domain || host.ends_with(&format!(".{domain}"))
+        }
+    })
+}
+
+fn r4_network_verdict(
+    permissions: &R4Permissions,
+    target: &str,
+) -> Option<r4_zones::Verdict> {
+    let mode = permissions.network_mode.unwrap_or_default();
+    let deny = |rule: &'static str| {
+        Some(r4_zones::Verdict {
+            access: r4_zones::Access::Deny,
+            rule,
+            target: PathBuf::from(target),
+        })
+    };
+    match mode {
+        R4NetworkMode::AllowAll => None,
+        R4NetworkMode::DenyAll => deny("r4:permissions:network-deny-all"),
+        R4NetworkMode::Allowlist => {
+            let host = r4_network_host(target);
+            if host.is_empty() || r4_domain_allowed(&host, &permissions.network_allow_domains) {
+                None
+            } else {
+                deny("r4:permissions:network-not-in-allowlist")
+            }
+        }
+    }
+}
+
+/// Collect `http(s)://…` strings from arbitrary tool input (MCP tools can carry
+/// a URL in a nested argument, not only in a top-level `url` field).
+fn r4_collect_urls(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) => {
+            let lower = text.to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                out.push(text.clone());
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| r4_collect_urls(item, out)),
+        Value::Object(map) => map.values().for_each(|item| r4_collect_urls(item, out)),
+        _ => {}
+    }
+}
+
+fn r4_remote_tool_verdict(
+    permissions: Option<&R4Permissions>,
+    name: &str,
+    input: &Value,
+) -> Option<r4_zones::Verdict> {
+    let permissions = permissions?;
+    let haystack = format!("{name} {input}");
+    if r4_command_blacklisted(permissions, &haystack) {
+        return Some(r4_zones::Verdict {
+            access: r4_zones::Access::Deny,
+            rule: "r4:permissions:command-blacklist",
+            target: PathBuf::from(name),
+        });
+    }
+    let mut urls = Vec::new();
+    r4_collect_urls(input, &mut urls);
+    for url in &urls {
+        if let Some(verdict) = r4_network_verdict(permissions, url) {
+            return Some(verdict);
+        }
+    }
+    if urls.is_empty()
+        && permissions.network_mode == Some(R4NetworkMode::DenyAll)
+        && (name.starts_with("mcp__") || name == "ComputerUse")
+    {
+        return Some(r4_zones::Verdict {
+            access: r4_zones::Access::Deny,
+            rule: "r4:permissions:network-deny-all",
+            target: PathBuf::from(name),
+        });
+    }
+    None
+}
+
+const R4_KNOWN_COMMANDS: &[&str] = &[
+    "attrib", "cargo", "cd", "chcp", "cls", "copy", "date", "del", "dir", "dotnet", "echo",
+    "erase", "fc", "find", "findstr", "git", "go", "hostname", "ls", "mkdir", "more", "move",
+    "npm", "npx", "pnpm", "pwd", "python", "py", "ren", "rg", "rmdir", "robocopy", "rustc",
+    "set", "time", "type", "ver", "vol", "where", "whoami", "xcopy", "yarn",
+];
+
+const R4_INTERPRETERS: &[&str] = &[
+    "bash", "bun", "cmd", "cmd.exe", "deno", "node", "perl", "php", "powershell",
+    "powershell.exe", "pwsh", "py", "python", "python3", "ruby", "sh", "wsl", "wsl.exe",
+];
+
+fn r4_first_token(command: &str) -> String {
+    let token = command
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches('"')
+        .trim_matches('\'');
+    token
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(token)
+        .to_ascii_lowercase()
+}
+
+/// When the OS sandbox degraded to `RestrictedToken` / `JobOnly`, `auto` mode
+/// must not auto-approve interpreters or commands we cannot classify.
+fn r4_degraded_auto_decision(
+    command: &str,
+    permissions: Option<&R4Permissions>,
+    auto: bool,
+    app_container: bool,
+) -> Option<String> {
+    if !auto || app_container {
+        return None;
+    }
+    let first = r4_first_token(command);
+    let is_interpreter = R4_INTERPRETERS.contains(&first.as_str());
+    let is_known = R4_KNOWN_COMMANDS.contains(&first.as_str())
+        || permissions
+            .map(|p| r4_command_whitelisted(p, command))
+            .unwrap_or(false);
+    if is_interpreter || !is_known {
+        return Some(format!(
+            "OS sandbox is degraded (AppContainer unavailable; running as RestrictedToken or \
+             JobOnly). `auto` approval no longer covers {} commands: confirm this command \
+             explicitly, or make the workspace command use a known tool.",
+            if is_interpreter { "interpreter" } else { "unknown" }
+        ));
+    }
+    None
+}
+
+fn r4_auto_degraded_reason(
+    command: &str,
+    permissions: Option<&R4Permissions>,
+) -> Option<String> {
+    let auto = std::env::var("LUNAC_RUN_MODE")
+        .map(|value| value.trim().eq_ignore_ascii_case("auto"))
+        .unwrap_or(false);
+    r4_degraded_auto_decision(
+        command,
+        permissions,
+        auto,
+        crate::sandbox_win::app_container_available(),
+    )
+}
+
 /// 把一次工具调用映射到 zone 判定。无法解析路径的调用返回 `Allow`，让原工具
 /// 自己报“路径缺失 / JSON 语法错误”，R4 不抢这个错误。
+///
+/// 覆盖所有能碰本机 / 网络的工具（A-R4-1）：`Read` / `Glob` / `Grep` /
+/// `ListDir` / `WebFetch` / `WebSearch` / `mcp__*` / `ComputerUse` /
+/// `Cmd` / `PowerShell` / `SandboxExec`。`Write` 系沿用原有硬闸。
 pub(crate) fn r4_preflight(ctx: &Ctx, name: &str, input: &Value) -> R4Preflight {
+    let permissions = r4_permissions(ctx);
+    let permissions_ref = permissions.as_ref();
     let mut worst: Option<r4_zones::Verdict> = None;
+    let apply = |kind: r4_zones::Kind, verdict: r4_zones::Verdict| {
+        r4_apply_path_permissions(ctx, permissions_ref, kind, verdict)
+    };
+
+    if name.starts_with("mcp__") {
+        if let Some(verdict) = r4_remote_tool_verdict(permissions_ref, name, input) {
+            worst = Some(verdict);
+        }
+        return r4_finish_preflight(name, worst);
+    }
+
     match name {
         "Write" | "Edit" => {
             if let Some(raw) = input.get("file_path").and_then(Value::as_str) {
-                worst = r4_path_verdict(ctx, raw);
+                worst = r4_path_verdict(ctx, raw).map(|v| apply(r4_zones::Kind::Write, v));
+            }
+        }
+        "Read" | "ListDir" => {
+            let key = if name == "Read" { "file_path" } else { "path" };
+            if let Some(raw) = input.get(key).and_then(Value::as_str) {
+                worst = r4_path_verdict_kind(ctx, raw, r4_zones::Kind::Read)
+                    .map(|v| apply(r4_zones::Kind::Read, v));
+            }
+        }
+        "Glob" | "Grep" => {
+            // No path ⇒ defaults to the workspace cwd (always inside).
+            if let Some(raw) = input.get("path").and_then(Value::as_str) {
+                worst = r4_path_verdict_kind(ctx, raw, r4_zones::Kind::Read)
+                    .map(|v| apply(r4_zones::Kind::Read, v));
             }
         }
         "NotebookEdit" => {
             if let Some(raw) = input.get("notebook_path").and_then(Value::as_str) {
-                worst = r4_path_verdict(ctx, raw);
+                worst = r4_path_verdict(ctx, raw).map(|v| apply(r4_zones::Kind::Write, v));
             }
         }
         "ImageAnnotate" => {
             if let Some(raw) = input.get("output_path").and_then(Value::as_str) {
-                worst = r4_path_verdict(ctx, raw);
+                worst = r4_path_verdict(ctx, raw).map(|v| apply(r4_zones::Kind::Write, v));
             } else if let Some(raw) = input.get("file_path").and_then(Value::as_str) {
                 let source = resolve(ctx, raw);
                 let stem = source
@@ -3006,7 +3511,8 @@ pub(crate) fn r4_preflight(ctx: &Ctx, name: &str, input: &Value) -> R4Preflight 
                 let derived = source.with_file_name(format!("{stem}.annotated.png"));
                 let lexical = normalize(&strip_verbatim(&derived));
                 let canonical = canonical_prefix(&lexical).unwrap_or(lexical);
-                worst = Some(r4_context(ctx).classify_path(r4_zones::Kind::Write, &canonical));
+                let verdict = r4_context(ctx).classify_path(r4_zones::Kind::Write, &canonical);
+                worst = Some(apply(r4_zones::Kind::Write, verdict));
             }
         }
         "ApplyPatch" => {
@@ -3018,9 +3524,32 @@ pub(crate) fn r4_preflight(ctx: &Ctx, name: &str, input: &Value) -> R4Preflight 
                         let canonical = canonical_prefix(&lexical).unwrap_or(lexical);
                         let verdict =
                             r4_context(ctx).classify_path(r4_zones::Kind::Write, &canonical);
-                        worst = r4_worst(worst, verdict);
+                        worst = r4_worst(worst, apply(r4_zones::Kind::Write, verdict));
                     }
                 }
+            }
+        }
+        "WebFetch" => {
+            if let Some(url) = input.get("url").and_then(Value::as_str) {
+                if let Some(verdict) = permissions_ref.and_then(|p| r4_network_verdict(p, url)) {
+                    worst = Some(verdict);
+                }
+            }
+        }
+        "WebSearch" => {
+            // The provider host is not part of the tool input; only a hard
+            // deny-all policy can be enforced without guessing the domain.
+            if permissions_ref.and_then(|p| p.network_mode) == Some(R4NetworkMode::DenyAll) {
+                worst = Some(r4_zones::Verdict {
+                    access: r4_zones::Access::Deny,
+                    rule: "r4:permissions:network-deny-all",
+                    target: PathBuf::from("WebSearch"),
+                });
+            }
+        }
+        "ComputerUse" => {
+            if let Some(verdict) = r4_remote_tool_verdict(permissions_ref, name, input) {
+                worst = Some(verdict);
             }
         }
         "Cmd" | "PowerShell" | "SandboxExec" => {
@@ -3035,15 +3564,129 @@ pub(crate) fn r4_preflight(ctx: &Ctx, name: &str, input: &Value) -> R4Preflight 
                 if let Some(rule) = r4_dangerous_command(command) {
                     return R4Preflight::Deny(format!("R4 policy denied {name}: {rule}"));
                 }
+                let bypass = input
+                    .get("bypass_sandbox")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if bypass {
+                    worst = Some(r4_zones::Verdict {
+                        access: r4_zones::Access::Ask,
+                        rule: "r4:sandbox:bypass-sandbox",
+                        target: PathBuf::from(name),
+                    });
+                }
+                if name == "SandboxExec" {
+                    let mode = input
+                        .get("mode")
+                        .and_then(Value::as_str)
+                        .unwrap_or("workspace-write");
+                    let full = mode.trim().eq_ignore_ascii_case("full-access")
+                        || mode.trim().eq_ignore_ascii_case("full_access");
+                    if full && worst.is_none() {
+                        worst = Some(r4_zones::Verdict {
+                            access: r4_zones::Access::Ask,
+                            rule: "r4:sandbox:full-access-requires-approval",
+                            target: PathBuf::from(name),
+                        });
+                    }
+                    let network = input
+                        .get("network")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if network && !bypass {
+                        worst = r4_worst(
+                            worst,
+                            r4_zones::Verdict {
+                                access: r4_zones::Access::Ask,
+                                rule: "r4:sandbox:network-requires-bypass",
+                                target: PathBuf::from(name),
+                            },
+                        );
+                    }
+                }
+                if let Some(permissions) = permissions_ref {
+                    if name != "SandboxExec" && r4_command_blacklisted(permissions, command) {
+                        return R4Preflight::Deny(format!(
+                            "R4 policy denied {name}: r4:permissions:command-blacklist"
+                        ));
+                    }
+                    if let Some(deny) = r4_context(ctx)
+                        .command_paths(command)
+                        .iter()
+                        .find_map(|path| r4_protected_hit(ctx, permissions, path))
+                    {
+                        return R4Preflight::Deny(format!(
+                            "R4 policy denied {name} on {} ({}).",
+                            deny.target.display(),
+                            deny.rule
+                        ));
+                    }
+                }
+                let kind = if r4_zones::is_write_like_command(command) {
+                    r4_zones::Kind::Write
+                } else {
+                    r4_zones::Kind::Read
+                };
                 let verdict = r4_context(ctx).classify_command(command);
+                let verdict = apply(kind, verdict);
+                // Out-of-workspace execution is only allowed through the explicit
+                // `bypass_sandbox: true` path (which itself always forces a card);
+                // a plain sandboxed shell must stay inside the workspace.
+                if verdict.access == r4_zones::Access::Ask && !bypass {
+                    return R4Preflight::Deny(format!(
+                        "R4 policy denied {name} on {} ({}). Out-of-workspace execution needs \
+                         `bypass_sandbox: true`, which always shows an explicit approval card.",
+                        verdict.target.display(),
+                        verdict.rule
+                    ));
+                }
                 if verdict.access != r4_zones::Access::Allow {
-                    worst = Some(verdict);
+                    worst = r4_worst(worst, verdict);
+                }
+                // 3-tier honest degradation: only a real AppContainer may
+                // auto-approve; interpreters / unknown commands fall back to Ask.
+                if !bypass && name != "SandboxExec" {
+                    if let Some(reason) = r4_auto_degraded_reason(command, permissions_ref) {
+                        worst = r4_worst(
+                            worst,
+                            r4_zones::Verdict {
+                                access: r4_zones::Access::Ask,
+                                rule: "r4:sandbox:degraded-auto",
+                                target: PathBuf::from(reason),
+                            },
+                        );
+                    }
+                }
+                if name == "SandboxExec" && !bypass {
+                    if let Some(raw) = input.get("cwd").and_then(Value::as_str) {
+                        if !raw.trim().is_empty() {
+                            if let Some(cwd_verdict) =
+                                r4_path_verdict_kind(ctx, raw, r4_zones::Kind::Read)
+                            {
+                                if cwd_verdict.access == r4_zones::Access::Ask {
+                                    return R4Preflight::Deny(format!(
+                                        "R4 policy denied {name}: cwd {} is outside the \
+                                         workspace; out-of-workspace execution needs \
+                                         `bypass_sandbox: true`.",
+                                        cwd_verdict.target.display()
+                                    ));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
         _ => return R4Preflight::Allow,
     }
 
+    r4_finish_preflight(name, worst)
+}
+
+fn r4_finish_preflight(
+    name: &str,
+    worst: Option<r4_zones::Verdict>,
+) -> R4Preflight {
     match worst {
         Some(verdict) if verdict.access == r4_zones::Access::Deny => {
             R4Preflight::Deny(format!(
@@ -4313,7 +4956,31 @@ fn cmd(ctx: &Ctx, input: &Value) -> Result<String, String> {
         return Err(why);
     }
     let timeout = timeout_arg(input);
+    let bypass = input
+        .get("bypass_sandbox")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !bypass {
+        let mut run = run_command_sandboxed(ctx, &command, timeout, None)?;
+        if is_sandbox_init_failure(run.exit_code) {
+            run = run_command_sandboxed(
+                ctx,
+                &command,
+                timeout,
+                Some(crate::sandbox_win::SandboxLevel::RestrictedToken),
+            )?;
+        }
+        if is_sandbox_init_failure(run.exit_code) {
+            let out = run_cmd_legacy(ctx, &command, timeout)?;
+            return Ok(out + SANDBOX_INIT_FALLBACK_TAIL);
+        }
+        return Ok(apply_budget("Cmd", run.text));
+    }
 
+    Ok(run_cmd_legacy(ctx, &command, timeout)? + SANDBOX_BYPASS_TAIL)
+}
+
+fn run_cmd_legacy(ctx: &Ctx, command: &str, timeout: u64) -> Result<String, String> {
     // 必须用 `raw_arg` 原样拼命令行：`Command::arg` 会按 MSVC 的引号规则把命令里的
     // `"` 转义成 `\"`（命令含空格时必然触发），而 `cmd /C` 的引号语义是 cmd **自己**
     // 解释的、不认这个转义 ⇒ 反斜杠原样进了结果（实测 `echo "a b"` 输出 `\"a b\"`，
@@ -4323,16 +4990,16 @@ fn cmd(ctx: &Ctx, input: &Value) -> Result<String, String> {
     let mut cmd = {
         use std::os::windows::process::CommandExt;
         let mut c = Command::new("cmd");
-        c.raw_arg("/C").raw_arg(&command);
+        c.raw_arg("/C").raw_arg(command);
         c
     };
     #[cfg(not(windows))]
     let mut cmd = {
         let mut c = Command::new("sh");
-        c.arg("-c").arg(&command);
+        c.arg("-c").arg(command);
         c
     };
-    run_shell(ctx, &mut cmd, timeout, &command)
+    run_shell(ctx, &mut cmd, timeout, command)
 }
 
 fn powershell(ctx: &Ctx, input: &Value) -> Result<String, String> {
@@ -4346,7 +5013,36 @@ fn powershell(ctx: &Ctx, input: &Value) -> Result<String, String> {
         return Err(why);
     }
     let timeout = timeout_arg(input);
+    let bypass = input
+        .get("bypass_sandbox")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !bypass {
+        let full = powershell_encoded_command(&command);
+        let mut run = run_command_sandboxed(ctx, &full, timeout, None)?;
+        if is_sandbox_init_failure(run.exit_code) {
+            run = run_command_sandboxed(
+                ctx,
+                &full,
+                timeout,
+                Some(crate::sandbox_win::SandboxLevel::RestrictedToken),
+            )?;
+        }
+        if is_sandbox_init_failure(run.exit_code) {
+            let out = run_powershell_legacy(ctx, &command, timeout)?;
+            return Ok(out + SANDBOX_INIT_FALLBACK_TAIL);
+        }
+        return Ok(apply_budget("PowerShell", run.text));
+    }
 
+    Ok(run_powershell_legacy(ctx, &command, timeout)? + SANDBOX_BYPASS_TAIL)
+}
+
+fn run_powershell_legacy(
+    ctx: &Ctx,
+    command: &str,
+    timeout: u64,
+) -> Result<String, String> {
     // `-NoProfile` 跳过用户 profile（更干净也更快）；`-NonInteractive` 防
     // 脚本卡在 Read-Host 之类的地方干等到超时。
     // 前缀的两行是编码兜底：重定向到管道时 PowerShell 5.1 按控制台的
@@ -4364,7 +5060,131 @@ fn powershell(ctx: &Ctx, input: &Value) -> Result<String, String> {
         .arg(format!(
             "$OutputEncoding=[Text.Encoding]::UTF8;[Console]::OutputEncoding=[Text.Encoding]::UTF8;{command}"
         ));
-    run_shell(ctx, &mut cmd, timeout, &command)
+    run_shell(ctx, &mut cmd, timeout, command)
+}
+
+/// `PowerShell` 的沙箱形态：用 `-EncodedCommand`（UTF-16LE + base64）避免把带
+/// 引号的脚本经 `cmd.exe /C` 再转义一次。语义与 `run_shell` 那条 `-Command`
+/// 完全一致（同样的 UTF-8 前缀）。
+fn powershell_encoded_command(command: &str) -> String {
+    use base64::Engine as _;
+    let script = format!(
+        "$OutputEncoding=[Text.Encoding]::UTF8;[Console]::OutputEncoding=[Text.Encoding]::UTF8;{command}"
+    );
+    let bytes: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    format!("powershell -NoProfile -NonInteractive -EncodedCommand {encoded}")
+}
+
+const SANDBOX_BYPASS_TAIL: &str = "\n[sandbox] bypassed: `bypass_sandbox: true` was explicitly \
+    approved by the user; this command ran directly as the user, with NO kernel filesystem or \
+    network isolation.";
+
+const SANDBOX_INIT_FALLBACK_TAIL: &str = "\n[sandbox] fallback: the kernel-isolated process \
+    could not initialize this binary, so it was re-run directly as the user. This run has NO \
+    kernel filesystem or network isolation; treat it as unconfined.";
+
+/// `0xC0000142` (DLL init failed), `0xC0000135` (DLL not found),
+/// `0xC0000139` (entry point not found) — the process never reached user code.
+fn is_sandbox_init_failure(code: Option<i32>) -> bool {
+    matches!(
+        code,
+        Some(-1073741502) | Some(-1073741515) | Some(-1073741511)
+    )
+}
+
+/// 降级提示：只拼在**本次 `tool_result` 的尾部**，绝不进系统提示词前缀
+/// （P-CLEAN-1 前置对齐：前缀缓存必须逐字节冻结）。
+fn sandbox_degradation_tail(level: crate::sandbox_win::SandboxLevel) -> Option<&'static str> {
+    match level {
+        crate::sandbox_win::SandboxLevel::AppContainer => None,
+        crate::sandbox_win::SandboxLevel::RestrictedToken => Some(
+            "\n[sandbox] degraded: restricted_token — admin privileges are stripped, but the \
+             whole disk stays READABLE and outbound network is NOT kernel-blocked. Do not call \
+             this run kernel-isolated.",
+        ),
+        crate::sandbox_win::SandboxLevel::JobOnly => Some(
+            "\n[sandbox] degraded: job_only — NO kernel filesystem or network isolation; only \
+             process-tree kill and timeout are enforced. Do not call this run sandboxed.",
+        ),
+    }
+}
+
+struct SandboxRun {
+    text: String,
+    exit_code: Option<i32>,
+}
+
+/// `Cmd` / `PowerShell` 的默认执行后端：OS 沙箱（`workspace-write` + 无网）。
+///
+/// 与 `SandboxExec` 共用 `sandbox_win` 的三级诚实降级；区别只在参数由工具
+/// 固定，模型不能自己降级。输出尾部按**实际生效级别**追加降级说明。
+fn run_command_sandboxed(
+    ctx: &Ctx,
+    command: &str,
+    timeout_ms: u64,
+    forced: Option<crate::sandbox_win::SandboxLevel>,
+) -> Result<SandboxRun, String> {
+    let cwd = effective_cwd(ctx);
+    let mode = crate::sandbox_win::SandboxMode::WorkspaceWrite;
+    let spec = crate::sandbox_win::SandboxSpec::new(mode, false, Some(cwd.clone()));
+    let sandbox = match forced {
+        Some(level) => crate::sandbox_win::Sandbox::prepare_forced(spec, level),
+        None => crate::sandbox_win::Sandbox::prepare(spec),
+    };
+    let cancel = PolledCancel {
+        ctl: ctx.shell_control.clone(),
+        turn: crate::turn_cancel_handle(),
+    };
+    let sink = ctx.tool_output.clone();
+    let outcome = crate::sandbox_win::exec(
+        &sandbox,
+        command,
+        Some(&cwd),
+        Duration::from_millis(timeout_ms),
+        MAX_PIPE_BYTES,
+        &cancel,
+    )?;
+    if let Some(sink) = sink.as_ref() {
+        for line in outcome.stdout.split_inclusive('\n') {
+            sink("stdout", line);
+        }
+        for line in outcome.stderr.split_inclusive('\n') {
+            sink("stderr", line);
+        }
+    }
+    let mut text = outcome.header(mode, false);
+    text.push('\n');
+    text.push_str(&sandbox.honesty_note());
+    if outcome.meta.truncated {
+        text.push_str(&format!(
+            "\n[output truncated at {MAX_PIPE_BYTES} bytes per stream; rerun with a narrower command]"
+        ));
+    }
+    if !outcome.stdout.is_empty() {
+        text.push('\n');
+        text.push_str(&outcome.stdout);
+        if !outcome.stdout.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    if !outcome.stderr.is_empty() {
+        text.push_str("\n[stderr]\n");
+        text.push_str(&outcome.stderr);
+        if !outcome.stderr.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    if let Some(tail) = sandbox_degradation_tail(outcome.meta.level) {
+        text.push_str(tail);
+    }
+    Ok(SandboxRun {
+        text,
+        exit_code: outcome.meta.exit_code,
+    })
 }
 
 fn timeout_arg(input: &Value) -> u64 {
@@ -4433,6 +5253,13 @@ fn apply_patch(ctx: &Ctx, input: &Value) -> Result<String, String> {
 /// **降级必须让模型看见**，否则它会按「已经隔离」去描述这次运行。
 fn sandbox_exec(ctx: &Ctx, input: &Value) -> Result<String, String> {
     let command = str_arg(input, "command")?;
+    // `SandboxExec` 也纳入统一命令硬闸（A-R4-1）：沙箱挡的是权限，挡不住
+    // 「在权限范围之内读凭据 / 删系统目录」。这一条与 `Cmd` / `PowerShell` 同源。
+    r4_guard_command(ctx, "SandboxExec", &command)?;
+    let bypass = input
+        .get("bypass_sandbox")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mode_raw = input
         .get("mode")
         .and_then(Value::as_str)
@@ -4446,6 +5273,21 @@ fn sandbox_exec(ctx: &Ctx, input: &Value) -> Result<String, String> {
         .get("network")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    if network && !bypass {
+        return Err(
+            "SandboxExec: outbound network requires `bypass_sandbox: true` so the user sees an \
+             explicit approval card; the default sandbox is workspace-write with no network."
+                .into(),
+        );
+    }
+    if mode == crate::sandbox_win::SandboxMode::FullAccess && !bypass {
+        return Err(
+            "SandboxExec: mode=full-access disables filesystem confinement. Pass \
+             `bypass_sandbox: true` and get an explicit user approval; the default \
+             workspace-write mode keeps the workspace as the only writable root."
+                .into(),
+        );
+    }
     let timeout = input
         .get("timeout_ms")
         .and_then(Value::as_u64)
@@ -4479,12 +5321,9 @@ fn sandbox_exec(ctx: &Ctx, input: &Value) -> Result<String, String> {
             command.chars().take(120).collect::<String>()
         ));
     }
-    let workspace = match mode {
-        crate::sandbox_win::SandboxMode::WorkspaceWrite => Some(effective_cwd(ctx)),
-        // 只读档：工作区也要**可读**（不然连 `dir` 都跑不通）。
-        crate::sandbox_win::SandboxMode::ReadOnly => Some(effective_cwd(ctx)),
-        crate::sandbox_win::SandboxMode::FullAccess => None,
-    };
+    // 永远给一个可写根（= 当前工作区）。`FullAccess` 也不能用 `None` 把文件系统
+    // 约束整个关掉：越界需要 `bypass_sandbox: true` + 人工审批，而不是隐式全开。
+    let workspace = Some(effective_cwd(ctx));
     let spec = crate::sandbox_win::SandboxSpec::new(mode, network, workspace);
     let sandbox = crate::sandbox_win::Sandbox::prepare(spec);
 
@@ -4546,6 +5385,11 @@ fn sandbox_exec(ctx: &Ctx, input: &Value) -> Result<String, String> {
         if !outcome.stderr.ends_with('\n') {
             text.push('\n');
         }
+    }
+    // 诚实降级提示只跟这一次 `tool_result` 走（尾部），不进系统提示词前缀。
+    if let Some(tail) = sandbox_degradation_tail(outcome.meta.level) {
+        text.push_str(tail);
+        text.push('\n');
     }
     Ok(apply_budget("SandboxExec", text))
 }
@@ -9222,7 +10066,19 @@ mod tests {
         assert!(matches!(deny, R4Preflight::Deny(_)), "{deny:?}");
 
         let outside_cmd = r4_preflight(&ctx, "Cmd", &json!({ "command": "dir D:\\" }));
-        assert!(matches!(outside_cmd, R4Preflight::Ask(_)), "{outside_cmd:?}");
+        assert!(
+            matches!(outside_cmd, R4Preflight::Deny(_)),
+            "out-of-workspace execution without bypass_sandbox must be refused: {outside_cmd:?}"
+        );
+        let outside_cmd_bypass = r4_preflight(
+            &ctx,
+            "Cmd",
+            &json!({ "command": "dir D:\\", "bypass_sandbox": true }),
+        );
+        assert!(
+            matches!(outside_cmd_bypass, R4Preflight::Ask(_)),
+            "bypass_sandbox must still force a human card: {outside_cmd_bypass:?}"
+        );
         let credential_cmd = r4_preflight(
             &ctx,
             "Cmd",
@@ -9231,6 +10087,328 @@ mod tests {
         assert!(matches!(credential_cmd, R4Preflight::Deny(_)), "{credential_cmd:?}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 把 `LUNAC_ROOT_DIR` 临时指向一个测试根；`Drop` 时恢复原值（env 测试串行）。
+    struct RootEnv {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl RootEnv {
+        fn set(root: &Path) -> Self {
+            let previous = std::env::var_os("LUNAC_ROOT_DIR");
+            std::env::set_var("LUNAC_ROOT_DIR", root);
+            Self { previous }
+        }
+    }
+
+    impl Drop for RootEnv {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var("LUNAC_ROOT_DIR", value),
+                None => std::env::remove_var("LUNAC_ROOT_DIR"),
+            }
+        }
+    }
+
+    fn r4_test_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "lunac-r4-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// A-R4-1：预检必须覆盖只读工具、网络工具与 SandboxExec，不只写类工具。
+    #[test]
+    fn r4_preflight_covers_read_network_mcp_and_sandbox_exec() {
+        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = r4_test_root("preflight-all");
+        let ws = root.join("workspace").join("default");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(root.join("state")).unwrap();
+        fs::create_dir_all(root.join("config")).unwrap();
+        let _env = RootEnv::set(&root);
+
+        let mut ctx = test_ctx();
+        ctx.cwd = ws.clone();
+        ctx.locked = true;
+        ctx.workspace = Arc::new(Mutex::new(Some(ws.clone())));
+
+        // 默认工作区内写 / 读：零误拦。
+        assert_eq!(
+            r4_preflight(
+                &ctx,
+                "Write",
+                &json!({ "file_path": ws.join("a.md").to_string_lossy() })
+            ),
+            R4Preflight::Allow
+        );
+        assert_eq!(
+            r4_preflight(
+                &ctx,
+                "Read",
+                &json!({ "file_path": ws.join("a.md").to_string_lossy() })
+            ),
+            R4Preflight::Allow
+        );
+
+        // state/ 与凭据：读也硬拒（以前只有写类过预检）。
+        let state_read = r4_preflight(
+            &ctx,
+            "Read",
+            &json!({ "file_path": root.join("state").join("chat.db").to_string_lossy() }),
+        );
+        assert!(matches!(state_read, R4Preflight::Deny(_)), "{state_read:?}");
+        let state_glob = r4_preflight(
+            &ctx,
+            "Glob",
+            &json!({ "path": root.join("state").to_string_lossy() }),
+        );
+        assert!(matches!(state_glob, R4Preflight::Deny(_)), "{state_glob:?}");
+        let hosts = r4_preflight(
+            &ctx,
+            "Read",
+            &json!({ "file_path": r"C:\Windows\System32\drivers\etc\hosts" }),
+        );
+        assert!(matches!(hosts, R4Preflight::Deny(_)), "{hosts:?}");
+
+        // 没有 permissions.json 时网络工具不新增误拦。
+        let fetch_ok = r4_preflight(
+            &ctx,
+            "WebFetch",
+            &json!({ "url": "https://example.com/doc" }),
+        );
+        assert_eq!(fetch_ok, R4Preflight::Allow);
+
+        fs::write(
+            root.join("config").join("permissions.json"),
+            r#"{
+                "outsideRead": "deny",
+                "outsideWrite": "deny",
+                "networkMode": "deny_all"
+            }"#,
+        )
+        .unwrap();
+
+        let fetch_denied = r4_preflight(
+            &ctx,
+            "WebFetch",
+            &json!({ "url": "https://example.com/doc" }),
+        );
+        assert!(matches!(fetch_denied, R4Preflight::Deny(_)), "{fetch_denied:?}");
+        let search_denied =
+            r4_preflight(&ctx, "WebSearch", &json!({ "query": "anything" }));
+        assert!(matches!(search_denied, R4Preflight::Deny(_)), "{search_denied:?}");
+        let mcp_denied = r4_preflight(
+            &ctx,
+            "mcp__demo__fetch",
+            &json!({ "url": "https://example.com/x" }),
+        );
+        assert!(matches!(mcp_denied, R4Preflight::Deny(_)), "{mcp_denied:?}");
+        let cu_denied = r4_preflight(
+            &ctx,
+            "ComputerUse",
+            &json!({ "action": "navigate", "url": "https://example.com/" }),
+        );
+        assert!(matches!(cu_denied, R4Preflight::Deny(_)), "{cu_denied:?}");
+
+        let outside = std::env::temp_dir().join(format!(
+            "lunac-r4-outside-write-{}.txt",
+            std::process::id()
+        ));
+        let outside_write = r4_preflight(
+            &ctx,
+            "Write",
+            &json!({ "file_path": outside.to_string_lossy() }),
+        );
+        assert!(matches!(outside_write, R4Preflight::Deny(_)), "{outside_write:?}");
+
+        // 项目级 protected_paths 可以收紧工作区内部路径。
+        let project_dir = ws.join(".lunac");
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(
+            project_dir.join("permissions.json"),
+            format!(
+                r#"{{"protectedPaths":["{}"]}}"#,
+                ws.join("secret.txt").to_string_lossy().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+        let protected = r4_preflight(
+            &ctx,
+            "Read",
+            &json!({ "file_path": ws.join("secret.txt").to_string_lossy() }),
+        );
+        assert!(matches!(protected, R4Preflight::Deny(_)), "{protected:?}");
+
+        // SandboxExec：危险命令硬拒；full-access / network / bypass 都需要人工确认。
+        let dangerous = r4_preflight(
+            &ctx,
+            "SandboxExec",
+            &json!({ "command": r"Remove-Item -Recurse -Force C:\Windows\System32" }),
+        );
+        assert!(matches!(dangerous, R4Preflight::Deny(_)), "{dangerous:?}");
+        let full = r4_preflight(
+            &ctx,
+            "SandboxExec",
+            &json!({ "command": "dir", "mode": "full-access" }),
+        );
+        assert!(matches!(full, R4Preflight::Ask(_)), "{full:?}");
+        let bypass = r4_preflight(
+            &ctx,
+            "Cmd",
+            &json!({ "command": "dir", "bypass_sandbox": true }),
+        );
+        assert!(matches!(bypass, R4Preflight::Ask(_)), "{bypass:?}");
+        let network = r4_preflight(
+            &ctx,
+            "SandboxExec",
+            &json!({ "command": "ping example.com", "network": true }),
+        );
+        assert!(matches!(network, R4Preflight::Ask(_)), "{network:?}");
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_file(&outside);
+    }
+
+    /// M5 `permissions.json` 两层合并：项目级默认只能收紧，global `allowRelax` 才放宽。
+    #[test]
+    fn permissions_json_merges_global_and_project_conservatively() {
+        let root = r4_test_root("permissions-merge");
+        let global = root.join("config").join("permissions.json");
+        let project = root.join(".lunac").join("permissions.json");
+        fs::create_dir_all(global.parent().unwrap()).unwrap();
+        fs::create_dir_all(project.parent().unwrap()).unwrap();
+        fs::write(
+            &global,
+            r#"{
+                "allowRelax": false,
+                "outsideRead": "allow",
+                "outsideWrite": "deny",
+                "networkMode": "allowlist",
+                "networkAllowDomains": ["example.com"],
+                "commandWhitelist": ["cargo test"],
+                "commandBlacklist": ["curl evil"],
+                "protectedPaths": ["C:\\global-secret"]
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            &project,
+            r#"{
+                "outsideRead": "allow",
+                "outsideWrite": "allow",
+                "networkMode": "allow_all",
+                "networkAllowDomains": ["evil.com"],
+                "commandWhitelist": ["python"],
+                "commandBlacklist": ["rm -rf"],
+                "protectedPaths": ["C:\\project-secret"]
+            }"#,
+        )
+        .unwrap();
+
+        let merged =
+            r4_merge_permissions(r4_read_policy_file(&global), r4_read_policy_file(&project))
+                .expect("permissions.json present");
+        assert_eq!(merged.outside_read, Some(r4_zones::Access::Allow));
+        assert_eq!(
+            merged.outside_write,
+            Some(r4_zones::Access::Deny),
+            "project cannot relax outsideWrite without allowRelax"
+        );
+        assert_eq!(merged.network_mode, Some(R4NetworkMode::Allowlist));
+        assert!(!merged.network_allow_domains.iter().any(|d| d == "evil.com"));
+        assert!(merged.command_whitelist.iter().any(|c| c == "cargo test"));
+        assert!(!merged.command_whitelist.iter().any(|c| c == "python"));
+        assert!(merged.command_blacklist.iter().any(|c| c == "curl evil"));
+        assert!(merged.command_blacklist.iter().any(|c| c == "rm -rf"));
+        assert!(merged.protected_paths.iter().any(|p| p == "C:\\global-secret"));
+        assert!(merged.protected_paths.iter().any(|p| p == "C:\\project-secret"));
+
+        fs::write(
+            &global,
+            r#"{
+                "allowRelax": true,
+                "outsideRead": "allow",
+                "outsideWrite": "deny",
+                "networkMode": "allowlist",
+                "networkAllowDomains": ["example.com"],
+                "commandWhitelist": ["cargo test"],
+                "commandBlacklist": ["curl evil"],
+                "protectedPaths": ["C:\\global-secret"]
+            }"#,
+        )
+        .unwrap();
+        let relaxed =
+            r4_merge_permissions(r4_read_policy_file(&global), r4_read_policy_file(&project))
+                .expect("permissions.json present");
+        assert_eq!(relaxed.outside_write, Some(r4_zones::Access::Allow));
+        assert_eq!(relaxed.network_mode, Some(R4NetworkMode::AllowAll));
+        assert!(relaxed.network_allow_domains.iter().any(|d| d == "evil.com"));
+        assert!(relaxed.command_whitelist.iter().any(|c| c == "python"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 统一分发内核的安全闸 + 诚实降级提示只出现在 tool_result 尾部。
+    #[test]
+    fn dispatch_gate_denies_state_and_degradation_note_lives_in_result_tail() {
+        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = r4_test_root("dispatch-gate");
+        let ws = root.join("workspace").join("default");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(root.join("state")).unwrap();
+        let _env = RootEnv::set(&root);
+        let mut ctx = test_ctx();
+        ctx.cwd = ws;
+        ctx.locked = true;
+        ctx.workspace = Arc::new(Mutex::new(Some(ctx.cwd.clone())));
+
+        let err = run(
+            &ctx,
+            "Read",
+            &json!({ "file_path": root.join("state").join("chat.db").to_string_lossy() }),
+        )
+        .expect_err("tools::run must deny state/ before touching disk");
+        assert!(err.contains("R4 policy denied"), "{err}");
+        assert!(err.contains("state-host-only"), "{err}");
+
+        assert!(sandbox_degradation_tail(crate::sandbox_win::SandboxLevel::AppContainer).is_none());
+        let restricted =
+            sandbox_degradation_tail(crate::sandbox_win::SandboxLevel::RestrictedToken)
+                .expect("restricted must be reported");
+        assert!(restricted.contains("NOT kernel-blocked"), "{restricted}");
+        let job = sandbox_degradation_tail(crate::sandbox_win::SandboxLevel::JobOnly)
+            .expect("job-only must be reported");
+        assert!(job.contains("NO kernel filesystem"), "{job}");
+        assert!(job.contains("degraded"), "{job}");
+
+        // 3-tier honest degradation: only AppContainer may auto-approve.
+        assert!(
+            r4_degraded_auto_decision("python -c \"print(1)\"", None, true, false).is_some(),
+            "degraded auto must ask for interpreters"
+        );
+        assert!(
+            r4_degraded_auto_decision("mystery-tool --write", None, true, false).is_some(),
+            "degraded auto must ask for unknown commands"
+        );
+        assert!(
+            r4_degraded_auto_decision("cargo test", None, true, false).is_none(),
+            "known workspace tools stay auto-approved"
+        );
+        assert!(
+            r4_degraded_auto_decision("python -c \"print(1)\"", None, true, true).is_none(),
+            "a real AppContainer keeps auto approval"
+        );
+        assert!(
+            r4_degraded_auto_decision("python -c \"print(1)\"", None, false, false).is_none(),
+            "manual / allowlist modes are unaffected"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

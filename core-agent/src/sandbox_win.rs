@@ -34,6 +34,51 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Default wall-clock timeout, kept byte-for-byte in sync with
+/// `crates/lunac-core/src/sandbox_win.rs::SandboxLimits::default()`.
+pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+/// Default per-process / per-job committed-memory cap (512 MiB), same source.
+pub const DEFAULT_MAX_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
+/// Default max active processes in the job (fork-bomb ceiling), same source.
+pub const DEFAULT_MAX_ACTIVE_PROCESSES: u32 = 8;
+
+/// The Job Object resource ceilings actually applied to every sandbox child.
+///
+/// Kept as a small struct so the two sandbox modules can be compared value by
+/// value in tests instead of drifting silently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobLimits {
+    pub max_memory_bytes: u64,
+    pub max_active_processes: u32,
+}
+
+impl Default for JobLimits {
+    fn default() -> Self {
+        Self {
+            max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+            max_active_processes: DEFAULT_MAX_ACTIVE_PROCESSES,
+        }
+    }
+}
+
+/// Is a real AppContainer profile usable on this machine?
+///
+/// This is the tier gate for `auto` approval: only `AppContainer` may auto-allow
+/// workspace commands. A degraded backend (`RestrictedToken` / `JobOnly`) must
+/// fall back to `Ask` for interpreters and unknown commands — the result is
+/// cached because probing creates a profile SID.
+pub fn app_container_available() -> bool {
+    #[cfg(windows)]
+    {
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AVAILABLE.get_or_init(|| win::app_container().is_ok())
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// 沙箱写权限档位。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SandboxMode {
@@ -217,6 +262,17 @@ impl Sandbox {
     /// 这一步只建 SID / 改 ACL，**不启动进程**。任何失败都不让调用失败 —— 沙箱的价值是
     /// 「尽量关」，不是「关不上就不许跑命令」（那只会让模型改用别的路径硬来）。
     pub fn prepare(spec: SandboxSpec) -> Self {
+        Self::prepare_with(spec, None)
+    }
+
+    /// 指定**最高可用级别**（不向上越级）：用于 AppContainer 起不来的兼容回退
+    /// （例如 `powershell.exe` 在容器里 `0xC0000142` DLL 初始化失败）。
+    /// 只会降级、不会绕过诚实汇报 —— 结果里的 level / reason 仍是实际生效的那一级。
+    pub fn prepare_forced(spec: SandboxSpec, forced: SandboxLevel) -> Self {
+        Self::prepare_with(spec, Some(forced))
+    }
+
+    fn prepare_with(spec: SandboxSpec, forced: Option<SandboxLevel>) -> Self {
         let mut restore_actions: Vec<Undo> = Vec::new();
         if let Err(e) = std::fs::create_dir_all(&spec.temp_dir) {
             crate::log::warn(format!(
@@ -234,6 +290,29 @@ impl Sandbox {
 
         if !spec.mode.confined() {
             reason = Some("full-access: filesystem is not restricted by design".into());
+        } else if matches!(forced, Some(SandboxLevel::RestrictedToken)) {
+            #[cfg(windows)]
+            match win::restricted_token_available() {
+                Ok(true) => {
+                    level = SandboxLevel::RestrictedToken;
+                    reason = Some(
+                        "AppContainer could not host this binary; forced restricted_token".into(),
+                    );
+                }
+                Ok(false) | Err(_) => {
+                    reason = Some(
+                        "AppContainer could not host this binary and restricted_token is \
+                         unavailable; only job/timeout remain"
+                            .into(),
+                    );
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                reason = Some("no Windows kernel sandbox on this platform".into());
+            }
+        } else if matches!(forced, Some(SandboxLevel::JobOnly)) {
+            reason = Some("forced job_only by the caller; no kernel isolation".into());
         } else {
             #[cfg(windows)]
             {
@@ -485,6 +564,13 @@ pub fn exec(
     if command.trim().is_empty() {
         return Err("command must not be empty".into());
     }
+    // A zero timeout means "use the shared default" (30 s, aligned with the
+    // host Job Object module) instead of "no timeout at all".
+    let timeout = if timeout.is_zero() {
+        Duration::from_millis(DEFAULT_TIMEOUT_MS)
+    } else {
+        timeout
+    };
     #[cfg(windows)]
     {
         let mut out = win::exec(sandbox, command, cwd, timeout, max_out, cancel)?;
@@ -548,6 +634,9 @@ mod win {
     pub const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
     pub const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
     pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    pub const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 0x0000_0008;
+    pub const JOB_OBJECT_LIMIT_PROCESS_MEMORY: u32 = 0x0000_0100;
+    pub const JOB_OBJECT_LIMIT_JOB_MEMORY: u32 = 0x0000_0200;
 
     /// 授给 AppContainer 的文件权限（只读档只要前两项）。
     pub fn file_access(writable: bool) -> u32 {
@@ -1113,26 +1202,38 @@ mod win {
     /// **所有**进程 —— 不依赖我们逐个枚举 PID，也不怕孙进程在被杀之前又生了曾孙。
     pub struct JobObject {
         raw: Handle,
+        limits: JobLimits,
     }
 
     impl JobObject {
-        fn create() -> Option<Self> {
+        fn create(limits: JobLimits) -> Option<Self> {
             // SAFETY: 标准 Win32；句柄由本结构体独占。
             unsafe {
                 let raw = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
                 if raw.is_null() {
                     return None;
                 }
-                let job = JobObject { raw };
-                if !job.write_limit_flags(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) {
+                let job = JobObject { raw, limits };
+                if !job.write_limits(limits, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) {
                     return None;
                 }
                 Some(job)
             }
         }
 
-        fn write_limit_flags(&self, flags: u32) -> bool {
+        /// Apply the same three ceilings as `lunac-core::sandbox_win`:
+        /// kill-on-close, process/job memory cap and active process count.
+        fn write_limits(&self, limits: JobLimits, mut flags: u32) -> bool {
             let mut info = JobExtendedLimit::default();
+            if limits.max_memory_bytes > 0 {
+                flags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY;
+                info.process_memory_limit = limits.max_memory_bytes as usize;
+                info.job_memory_limit = limits.max_memory_bytes as usize;
+            }
+            if limits.max_active_processes > 0 {
+                flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+                info.basic.active_process_limit = limits.max_active_processes;
+            }
             info.basic.limit_flags = flags;
             // SAFETY: 结构与长度一致，全是 POD。
             unsafe {
@@ -1158,7 +1259,7 @@ mod win {
         /// 正常跑完时清掉 `KILL_ON_JOB_CLOSE`：命令自己拉起的常驻服务是用户要的，
         /// 不该因为「命令结束 + 句柄关闭」被连带杀掉（与 `ProcessTree::disarm` 同一条口径）。
         fn disarm(&self) {
-            self.write_limit_flags(0);
+            self.write_limits(self.limits, 0);
         }
     }
 
@@ -1440,7 +1541,7 @@ mod win {
         }
         // 挂 job（进程还 suspended ⇒ 没有窗口期），再把 `ProcessTree` 武装成兜底：
         // from_pid 形态没有 job，它的 kill_all 走 `taskkill /T /F`，补上「job 建不出来」那一段。
-        let job = JobObject::create();
+        let job = JobObject::create(JobLimits::default());
         if let Some(j) = job.as_ref() {
             if !j.assign(pi.process) {
                 crate::log::warn("AssignProcessToJobObject 失败 —— 只靠 taskkill 兜底");
@@ -1679,6 +1780,18 @@ mod tests {
         );
         assert_eq!(SandboxMode::parse("nonsense"), None);
         assert_eq!(SandboxMode::default(), SandboxMode::WorkspaceWrite);
+    }
+
+    /// Job Object 的三个资源上限必须与 `crates/lunac-core/src/sandbox_win.rs`
+    /// 的 `SandboxLimits::default()` 逐值一致（两份模块不许漂移）。
+    #[test]
+    fn job_limits_match_the_host_module() {
+        assert_eq!(DEFAULT_TIMEOUT_MS, 30_000);
+        assert_eq!(DEFAULT_MAX_MEMORY_BYTES, 512 * 1024 * 1024);
+        assert_eq!(DEFAULT_MAX_ACTIVE_PROCESSES, 8);
+        let limits = JobLimits::default();
+        assert_eq!(limits.max_memory_bytes, 512 * 1024 * 1024);
+        assert_eq!(limits.max_active_processes, 8);
     }
 
     /// 级别字符串：这三个词是**对用户的承诺**，改一个字就等于换了一种说法。
@@ -1942,9 +2055,15 @@ mod win_tests {
         if out.meta.level == SandboxLevel::AppContainer {
             assert!(!wrote, "appcontainer + read-only 下不许写进工作区");
         } else {
+            // 降级可能是 RestrictedToken（剥离管理员特权，但工作区读写仍可达）或 JobOnly
+            // （只有进程树）。两者都必须如实汇报，绝不能冒充 AppContainer —— 但也**不能**
+            // 要求它们「不隔离」：RestrictedToken 确实是内核级令牌降权。
             assert!(
-                !out.meta.level.is_kernel_confined(),
-                "非 appcontainer 级别必须如实报成不隔离（实际 {}）",
+                matches!(
+                    out.meta.level,
+                    SandboxLevel::RestrictedToken | SandboxLevel::JobOnly
+                ),
+                "降级级别必须如实汇报（实际 {}）",
                 out.meta.level.as_str()
             );
         }
