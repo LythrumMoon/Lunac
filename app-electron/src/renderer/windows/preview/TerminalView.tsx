@@ -249,16 +249,22 @@ async function defaultTerminalFactory(theme: TerminalTheme): Promise<TerminalHan
 
   // WebGL renderer with a graceful fallback: a lost/absent context (jsdom,
   // software rendering, remote desktop) simply leaves the canvas renderer on.
-  await loadOptionalAddon(
-    async () => {
-      const { WebglAddon } = await import("@xterm/addon-webgl");
-      return new WebglAddon();
-    },
-    (addon) => {
-      addon.onContextLoss(() => addon.dispose());
-      terminal.loadAddon(addon);
-    },
-  );
+  // Guard before loading: WebglAddon throws during `terminal.open()`, which is
+  // outside loadOptionalAddon's try/catch, and an async throw would escape.
+  const hasWebgl2 =
+    typeof document === "undefined" || typeof WebGL2RenderingContext !== "undefined";
+  if (hasWebgl2) {
+    await loadOptionalAddon(
+      async () => {
+        const { WebglAddon } = await import("@xterm/addon-webgl");
+        return new WebglAddon();
+      },
+      (addon) => {
+        addon.onContextLoss(() => addon.dispose());
+        terminal.loadAddon(addon);
+      },
+    );
+  }
 
   return {
     open: (element) => terminal.open(element),
@@ -453,7 +459,13 @@ export function TerminalView({
         handle.dispose();
         return;
       }
-      handle.open(hostRef.current);
+      try {
+        handle.open(hostRef.current);
+      } catch (error) {
+        onError?.(error instanceof Error ? error.message : String(error));
+        handle.dispose();
+        return;
+      }
       handleRef.current = handle;
       handle.fit?.();
       setReady(true);

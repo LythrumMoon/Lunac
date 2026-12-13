@@ -777,6 +777,17 @@ export function PetConsole({
   };
 
   /**
+   * Log the technical failure for diagnostics, but keep the status line free of
+   * raw status codes / URLs / exception classes (forbidden.md §6 #59).
+   */
+  const reportFailure = (action: string, error: unknown) => {
+    console.error(`[pet-console] ${action}`, error);
+    if (mounted.current) {
+      flash("操作未能完成，请检查模型或服务状态后重试", true);
+    }
+  };
+
+  /**
    * Mirrors the persisted config into the Live2D display window. Without a
    * usable `model` / `image` there is nothing to show, so the window is left
    * alone instead of opening empty.
@@ -827,11 +838,7 @@ export function PetConsole({
         }
         flash(okText);
       })
-      .catch((error: Error) => {
-        if (mounted.current) {
-          flash(`保存桌宠设置失败：${error.message}`, true);
-        }
-      });
+      .catch((error: Error) => reportFailure("保存桌宠设置", error));
   };
 
   // Mount: one read of `/api/pet/status` seeds config, proactive, voice, persona.
@@ -862,8 +869,8 @@ export function PetConsole({
           }
         }
       } catch (error) {
-        if (!cancelled && mounted.current) {
-          flash(`读取桌宠状态失败：${(error as Error).message}`, true);
+        if (!cancelled) {
+          reportFailure("读取桌宠状态", error);
         }
       }
     })();
@@ -933,11 +940,7 @@ export function PetConsole({
           flash(enabled ? "已开启主动搭话" : "已关闭主动搭话");
         }
       })
-      .catch((error: Error) => {
-        if (mounted.current) {
-          flash(`保存主动反应失败：${error.message}`, true);
-        }
-      });
+      .catch((error: Error) => reportFailure("保存主动反应", error));
   };
 
   const commitVoice = () => {
@@ -952,11 +955,7 @@ export function PetConsole({
           flash("已保存语音设置");
         }
       })
-      .catch((error: Error) => {
-        if (mounted.current) {
-          flash(`保存语音设置失败：${error.message}`, true);
-        }
-      });
+      .catch((error: Error) => reportFailure("保存语音设置", error));
   };
 
   const voiceService = (action: "start" | "stop" | "preview") => {
@@ -972,11 +971,7 @@ export function PetConsole({
           flash(texts[action]);
         }
       })
-      .catch((error: Error) => {
-        if (mounted.current) {
-          flash(`语音服务操作失败：${error.message}`, true);
-        }
-      });
+      .catch((error: Error) => reportFailure("语音服务操作", error));
   };
 
   const commitPersona = (id: string) => {
@@ -992,11 +987,7 @@ export function PetConsole({
           flash(id ? "已切换桌宠人格" : "已改为跟随当前 AI 人格");
         }
       })
-      .catch((error: Error) => {
-        if (mounted.current) {
-          flash(`切换桌宠人格失败：${error.message}`, true);
-        }
-      });
+      .catch((error: Error) => reportFailure("切换桌宠人格", error));
   };
 
   const commitResume = (enabled: boolean) => {
@@ -1011,11 +1002,7 @@ export function PetConsole({
           flash(enabled ? "已启用启动时恢复热键" : "已关闭启动时恢复热键");
         }
       })
-      .catch((error: Error) => {
-        if (mounted.current) {
-          flash(`保存热键设置失败：${error.message}`, true);
-        }
-      });
+      .catch((error: Error) => reportFailure("保存热键设置", error));
   };
 
   const personaOptions = [
@@ -1125,11 +1112,9 @@ export function PetConsole({
     if (!daemon) {
       return;
     }
-    petPost("/api/pet/params", { id: row.id, name: row.name, value }).catch((error: Error) => {
-      if (mounted.current) {
-        flash(`写入参数失败：${error.message}`, true);
-      }
-    });
+    petPost("/api/pet/params", { id: row.id, name: row.name, value }).catch((error: Error) =>
+      reportFailure("写入参数", error),
+    );
   };
 
   const commitAlias = (row: ParamRow, patch: ParamAlias) => {
@@ -1158,11 +1143,9 @@ export function PetConsole({
     if (!daemon) {
       return;
     }
-    petPost("/api/pet/hotkeys", { hotkeys: rows }).catch((error: Error) => {
-      if (mounted.current) {
-        flash(`保存热键失败：${error.message}`, true);
-      }
-    });
+    petPost("/api/pet/hotkeys", { hotkeys: rows }).catch((error: Error) =>
+      reportFailure("保存热键", error),
+    );
   };
 
   const patchHotkey = (id: string, patch: Partial<PetHotkeyEntry>) => {
@@ -1220,11 +1203,9 @@ export function PetConsole({
       flash(`已播放动作 ${motion.name}`);
       return;
     }
-    petPost("/api/pet/config", { motion: motion.id }).catch((error: Error) => {
-      if (mounted.current) {
-        flash(`播放动作失败：${error.message}`, true);
-      }
-    });
+    petPost("/api/pet/config", { motion: motion.id }).catch((error: Error) =>
+      reportFailure("播放动作", error),
+    );
   };
 
   const runChain = (chain: PetChainEntry) => {
@@ -1244,11 +1225,9 @@ export function PetConsole({
       flash(`已播放动作链 ${chain.name}`);
       return;
     }
-    petPost("/api/pet/config", { chain: chain.id }).catch((error: Error) => {
-      if (mounted.current) {
-        flash(`播放动作链失败：${error.message}`, true);
-      }
-    });
+    petPost("/api/pet/config", { chain: chain.id }).catch((error: Error) =>
+      reportFailure("播放动作链", error),
+    );
   };
 
   // Playback tick: drives both progress bars while something is running.

@@ -20,6 +20,11 @@ import {
 } from "react";
 
 import tonearmUrl from "../../assets/music-tonearm.png";
+import {
+  daemonGetJson,
+  daemonPostJson,
+  loadDaemonPickerEntries,
+} from "../../api/daemonBridge";
 import vinylCenterUrl from "../../assets/music-vinyl-center.png";
 import { useTuningApi } from "../../api/tuningClient";
 import { WindowHeader } from "../../components/WindowHeader";
@@ -31,6 +36,12 @@ import {
   type FilePickerEntry,
   type FilePickerListing,
 } from "../chat/FilePickerModal";
+import { AddFolderModeModal, type AddFolderMode } from "./AddFolderModeModal";
+import { AddToPlaylistsModal } from "./AddToPlaylistsModal";
+import {
+  PlaylistEditorModal,
+  type PlaylistEditorValue,
+} from "./PlaylistEditorModal";
 import { TuningWindow } from "./TuningWindow";
 
 export type PlayMode = "off" | "shuffle" | "repeat_all" | "repeat_one";
@@ -51,6 +62,7 @@ export interface MusicQueue {
   name: string;
   paths: string[];
   cover?: string;
+  folder?: string;
 }
 
 export interface SpotifyPlaylist {
@@ -104,7 +116,10 @@ export const DEFAULT_PLAYBACK: PlaybackState = {
   path: "",
   title: "",
   positionMs: 0,
-  volume: 0.8,
+  // 0.7 of the slider = unity gain on the non-linear curve
+  // (`lunac-core::player::slider_to_gain`, 2.0 × 0.7² ≈ 0.98), so a fresh install
+  // sounds exactly as loud as before while keeping headroom above it.
+  volume: 0.7,
   mode: "off",
   playing: false,
 };
@@ -220,95 +235,131 @@ export function trackTitleFromPath(path: string): string {
   return leaf.replace(/\.[^.]+$/, "") || path;
 }
 
-/* ------------------------------------------------------------------ */
-/* Custom picker bridge                                                */
-/* ------------------------------------------------------------------ */
-
-interface PickerDaemonResponse {
-  ok?: boolean;
-  path?: string;
-  parent?: string | null;
-  entries?: Array<{ name?: string; path?: string; isDir?: boolean; size?: number }>;
-  quick?: Array<{ label?: string; path?: string }>;
-  [key: string]: unknown;
-}
-
-async function pickerGetJson(
-  route: string,
-): Promise<PickerDaemonResponse> {
-  const host = window.lunac as
-    | { getJson?: <T>(route: string) => Promise<T> }
-    | undefined;
-  if (host?.getJson) {
-    const result = await host.getJson<PickerDaemonResponse>(route);
-    return result ?? {};
-  }
-  const response = await fetch(route);
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}`);
-  }
-  return (await response.json()) as PickerDaemonResponse;
-}
-
 interface MusicDaemonState {
   library?: { roots?: string[]; tracks?: Array<{ path?: string }> };
+  playback?: { mode?: PlayMode };
+  queues?: unknown;
   [key: string]: unknown;
+}
+
+/** Daemon-saved playlists, dropped when the shape is not a queue list. */
+function normalizeQueues(raw: unknown): MusicQueue[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const out: MusicQueue[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") {
+      continue;
+    }
+    const record = item as Partial<MusicQueue>;
+    if (typeof record.id !== "string" || !record.id) {
+      continue;
+    }
+    out.push({
+      id: record.id,
+      name: typeof record.name === "string" && record.name ? record.name : record.id,
+      paths: Array.isArray(record.paths)
+        ? record.paths.filter((path): path is string => typeof path === "string")
+        : [],
+      ...(typeof record.cover === "string" && record.cover ? { cover: record.cover } : {}),
+      ...(typeof record.folder === "string" && record.folder ? { folder: record.folder } : {}),
+    });
+  }
+  return out;
+}
+
+
+/** `POST /api/music/play` / `GET /api/music/player-status` payload. */
+interface DaemonPlaybackReply {
+  ok?: boolean;
+  data?: {
+    path?: string;
+    durationMs?: number;
+    positionMs?: number;
+    active?: boolean;
+    playing?: boolean;
+  };
+}
+
+/** One daemon library entry, as persisted by `POST /api/music/library`. */
+interface RawDaemonTrack {
+  id?: unknown;
+  path?: unknown;
+  title?: unknown;
+  artist?: unknown;
+  album?: unknown;
+  durationSec?: unknown;
+  ext?: unknown;
+  sizeBytes?: unknown;
 }
 
 /**
- * `POST /api/music/library` patches the persisted library section, so the
- * picked folder becomes a root without depending on the router wiring.
+ * The daemon stores `{ id, path, title, artist, durationSec, ext, sizeBytes }`
+ * while the window renders `MusicTrack`, so scanned files are converted here.
  */
-async function addMusicLibraryRoot(roots: string[]): Promise<void> {
-  const host = window.lunac as
-    | { postJson?: <T>(route: string, body: unknown) => Promise<T> }
-    | undefined;
-  const body = { roots };
-  if (host?.postJson) {
-    await host.postJson("/api/music/library", body);
-    return;
-  }
-  const response = await fetch("/api/music/library", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}`);
-  }
-  await response.json().catch(() => undefined);
-}
-
-/** The persisted library roots, so a new folder appends instead of replacing. */
-async function loadMusicLibraryRoots(): Promise<string[]> {
-  try {
-    const res = await pickerGetJson("/api/music/state");
-    const state = (res as unknown as { state?: MusicDaemonState }).state;
-    const roots = state?.library?.roots;
-    return Array.isArray(roots) ? roots.filter((root) => typeof root === "string") : [];
-  } catch {
+export function mapDaemonTracks(raw: unknown): MusicTrack[] {
+  if (!Array.isArray(raw)) {
     return [];
   }
+  const out: MusicTrack[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    let path = "";
+    let title = "";
+    let artist: string | undefined;
+    let album: string | undefined;
+    let durationMs: number | undefined;
+    if (typeof item === "string") {
+      path = item;
+    } else if (item && typeof item === "object") {
+      const record = item as RawDaemonTrack;
+      path = typeof record.path === "string" ? record.path : "";
+      title = typeof record.title === "string" ? record.title : "";
+      artist = typeof record.artist === "string" && record.artist ? record.artist : undefined;
+      album = typeof record.album === "string" && record.album ? record.album : undefined;
+      if (typeof record.durationSec === "number" && Number.isFinite(record.durationSec)) {
+        durationMs = Math.max(0, Math.round(record.durationSec * 1000));
+      }
+    }
+    if (!path || seen.has(path)) {
+      continue;
+    }
+    seen.add(path);
+    out.push({
+      path,
+      title: title || trackTitleFromPath(path),
+      ...(artist ? { artist } : {}),
+      ...(album ? { album } : {}),
+      ...(durationMs === undefined ? {} : { durationMs }),
+    });
+  }
+  return out;
+}
+
+/** `GET /api/music/state` keeps tracks under `state.library` or a bare `library`. */
+function daemonTracksFromState(res: unknown): MusicTrack[] {
+  if (!res || typeof res !== "object") {
+    return [];
+  }
+  const record = res as {
+    state?: { library?: { tracks?: unknown } };
+    library?: { tracks?: unknown };
+  };
+  return mapDaemonTracks(record.state?.library?.tracks ?? record.library?.tracks ?? []);
+}
+
+/** `POST /api/music/scan` answers `{ ok, count, tracks }` with the fresh library. */
+function daemonTracksFromScan(res: unknown): MusicTrack[] {
+  if (!res || typeof res !== "object") {
+    return [];
+  }
+  return mapDaemonTracks((res as { tracks?: unknown }).tracks);
 }
 
 /** Directory listing for `FilePickerModal`, served by the daemon fs core. */
 export async function loadMusicPickerEntries(path: string): Promise<FilePickerListing> {
-  const res = await pickerGetJson(`/api/core/fs/list?path=${encodeURIComponent(path)}`);
-  return {
-    path: res.path ?? path,
-    parent: res.parent ?? null,
-    entries: (res.entries ?? [])
-      .filter((entry) => typeof entry.path === "string")
-      .map((entry) => ({
-        name: entry.name ?? entry.path!,
-        path: entry.path!,
-        isDir: Boolean(entry.isDir),
-        size: typeof entry.size === "number" ? entry.size : undefined,
-      })),
-    quick: (res.quick ?? [])
-      .filter((entry) => typeof entry.path === "string")
-      .map((entry) => ({ label: entry.label ?? entry.path!, path: entry.path! })),
-  };
+  return loadDaemonPickerEntries(path);
 }
 
 const COVER_EXT = ["png", "jpg", "jpeg", "bmp", "webp", "gif", "ico"];
@@ -382,11 +433,9 @@ export function vinylZoneAtPoint(clientX: number, clientY: number, rect: PolarRe
 
 export const TRACKS_PER_SIDE = 12;
 
-/** Liner-notes index: A1..A12, B1..B12, ... */
+/** Liner-notes index: pure Arabic numerals, 1-based (`1`, `2`, `3`, ...). */
 export function vinylTrackLabel(index: number): string {
-  const safe = Math.max(0, Math.floor(index));
-  const side = String.fromCharCode(65 + Math.floor(safe / TRACKS_PER_SIDE));
-  return `${side}${(safe % TRACKS_PER_SIDE) + 1}`;
+  return String(Math.max(0, Math.floor(index)) + 1);
 }
 
 /* ------------------------------------------------------------------ */
@@ -400,6 +449,16 @@ export interface MusicRipple {
 }
 
 export const RIPPLE_LIFETIME_MS = 550;
+
+/**
+ * Volume drags POST at most once per this window: the daemon applies the gain
+ * per sample anyway, and one request per pixel made each move re-lock the
+ * player session.
+ */
+const VOLUME_POST_DELAY_MS = 120;
+
+/** How close the polled position must be to our seek target to trust it again. */
+const SEEK_SETTLE_MS = 1_500;
 
 export const RIPPLE_SUPPRESS_SELECTOR =
   ".lunac-music-track, button, a, input, label, textarea, select, [role='button'], [data-no-ripple='true']";
@@ -558,6 +617,23 @@ function IconClose() {
   );
 }
 
+function IconPin() {
+  return (
+    <svg {...ICON_PROPS}>
+      <path d="M9 4h6l-1 6 3 3H7l3-3z" />
+      <path d="M12 13v7" />
+    </svg>
+  );
+}
+
+function IconMinimize() {
+  return (
+    <svg {...ICON_PROPS}>
+      <path d="M5 12h14" />
+    </svg>
+  );
+}
+
 /* ------------------------------------------------------------------ */
 /* Component                                                           */
 /* ------------------------------------------------------------------ */
@@ -601,8 +677,21 @@ interface ContextMenuState {
   track: MusicTrack;
 }
 
+interface PlaylistMenuState {
+  x: number;
+  y: number;
+  playlistId: string;
+}
+
+/** Where the 添加到歌单 submenu of the track context menu is anchored. */
+interface AddToPlaylistMenuState {
+  x: number;
+  y: number;
+  query: string;
+}
+
 export function MusicWindow({
-  tracks = [],
+  tracks,
   onlineTracks = [],
   queues = [],
   spotify = { connected: false, playlists: [], devices: [] },
@@ -634,6 +723,7 @@ export function MusicWindow({
 
   const [source, setSource] = useState<MusicSource>("local");
   const tuningApi = useTuningApi(source === "tuning");
+  const [daemonTracks, setDaemonTracks] = useState<MusicTrack[]>([]);
   const [queueList, setQueueList] = useState<MusicQueue[]>(stored?.queues ?? queues);
   const [activeQueue, setActiveQueue] = useState(stored?.activeQueue ?? "");
   const [filter, setFilter] = useState("");
@@ -658,16 +748,45 @@ export function MusicWindow({
   const [coverPickerOpen, setCoverPickerOpen] = useState(false);
   const [selectedPath, setSelectedPath] = useState("");
   const [covers, setCovers] = useState<Record<string, string>>(stored?.covers ?? {});
-  const [recentOrder, setRecentOrder] = useState<string[]>([]);
   const [switching, setSwitching] = useState(false);
-  const [coverEditor, setCoverEditor] = useState(false);
   const [ripples, setRipples] = useState<MusicRipple[]>([]);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
+  const [addToPlaylistMenu, setAddToPlaylistMenu] =
+    useState<AddToPlaylistMenuState | null>(null);
+  const [playlistMenu, setPlaylistMenu] = useState<PlaylistMenuState | null>(null);
   const [queueOpen, setQueueOpen] = useState(false);
   const [miniPlayer, setMiniPlayer] = useState(false);
   const [playNext, setPlayNext] = useState<MusicTrack[]>([]);
   const [hiddenPaths, setHiddenPaths] = useState<string[]>([]);
   const [hoveredPlaylist, setHoveredPlaylist] = useState<string | null>(null);
+  const [liveDurationMs, setLiveDurationMs] = useState(0);
+  const [trackEditMode, setTrackEditMode] = useState(false);
+  const [selectedEditPaths, setSelectedEditPaths] = useState<string[]>([]);
+  /**
+   * While the progress thumb is held we preview locally and stay silent: every
+   * `onChange` used to POST `/api/music/seek`, so one drag fired dozens of
+   * decodes and the audio stuttered. One seek goes out on release.
+   */
+  const [scrubPositionMs, setScrubPositionMs] = useState<number | null>(null);
+  /** Trailing-edge volume throttle: latest value pending, plus its timer. */
+  const volumePostRef = useRef<number | null>(null);
+  const volumeTimerRef = useRef<number | null>(null);
+  /**
+   * Where the last seek was aimed. The 400ms status poll keeps reporting the old
+   * position until the daemon catches up, which would yank the thumb backwards
+   * right after a release; ignore polls that are still far from the target.
+   */
+  const seekTargetRef = useRef<number | null>(null);
+  /** Folder awaiting the append / new-playlist / replace decision. */
+  const [pendingAddFolder, setPendingAddFolder] = useState("");
+  const [addFolderModeOpen, setAddFolderModeOpen] = useState(false);
+  const [addToPlaylistsOpen, setAddToPlaylistsOpen] = useState(false);
+  const [editingPlaylist, setEditingPlaylist] = useState<PlaylistEditorValue | null>(null);
+  /** True while the open editor belongs to the 全部曲目 pseudo playlist. */
+  const [editingAllLibrary, setEditingAllLibrary] = useState(false);
+  const [editorFolderPickerOpen, setEditorFolderPickerOpen] = useState(false);
+  const [draggedPlaylistId, setDraggedPlaylistId] = useState("");
+  const [dragOverPlaylistId, setDragOverPlaylistId] = useState("");
   const [backgroundImage, setBackgroundImage] = useState<string | null>(
     () => themeStore.backgroundImage,
   );
@@ -676,11 +795,89 @@ export function MusicWindow({
   const rippleTimers = useRef(new Map<number, number>());
   const switchTimer = useRef<number | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const addToPlaylistMenuRef = useRef<HTMLDivElement>(null);
+  const playlistMenuRef = useRef<HTMLDivElement>(null);
   const lyricPanelBodyRef = useRef<HTMLDivElement>(null);
+  /** The liner-notes scroll container; used to bring the playing row into view. */
+  const trackListRef = useRef<HTMLUListElement>(null);
+  /** Tracks already visited in `shuffle` mode, so 上一首 can walk back. */
+  const shuffleHistoryRef = useRef<string[]>([]);
+  /** Whether `queueList` came from a real daemon payload rather than props. */
+  const queuesRestoredRef = useRef(false);
   const gradientId = `lunac-vinyl-silver-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const titlePathId = `lunac-vinyl-title-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
 
   useEffect(() => themeStore.subscribe(() => setBackgroundImage(themeStore.backgroundImage)), []);
+
+  /**
+   * A bare `<MusicWindow />` (as `WindowRouter.tsx` renders it) has no track
+   * props, so the daemon library is the only source: load it on mount and
+   * re-read it whenever the window is asked to refresh.
+   */
+  const loadDaemonLibrary = async (): Promise<MusicTrack[]> => {
+    try {
+      const res = await daemonGetJson<{
+        state?: MusicDaemonState;
+        queues?: unknown;
+        covers?: unknown;
+      }>("/api/music/state");
+      const scanned = daemonTracksFromState(res);
+      if (scanned.length > 0) {
+        setDaemonTracks(scanned);
+      }
+      // A bare window has no `queues` prop, so the daemon is the only source
+      // of the saved playlists; only seed once so later edits are not undone.
+      if (!queuesRestoredRef.current && queues.length === 0) {
+        queuesRestoredRef.current = true;
+        const restored = normalizeQueues(res?.state?.queues ?? res?.queues);
+        if (restored.length > 0) {
+          setQueueList(restored);
+          setCovers((current) => {
+            const next = { ...current };
+            for (const queue of restored) {
+              if (queue.cover) {
+                next[queue.id] = queue.cover;
+              }
+            }
+            return next;
+          });
+        }
+      }
+      // The daemon owns playback state too: restore the play mode (when the
+      // window is uncontrolled) so a restart keeps 随机 / 单曲循环.
+      const daemonMode = (res as unknown as { state?: MusicDaemonState }).state?.playback?.mode;
+      if (!onPlaybackChange && daemonMode && MODE_ORDER.includes(daemonMode)) {
+        setPlaybackState((current) => ({ ...current, mode: daemonMode }));
+      }
+      if (scanned.length > 0) {
+        return scanned;
+      }
+    } catch {
+      // the daemon may be unreachable; fall back to an explicit scan
+    }
+    try {
+      // `POST /api/music/scan` answers `{ ok, count, tracks }` with the
+      // fresh library, so the picker and the refresh button need no extra hop.
+      const scanned = daemonTracksFromScan(await daemonPostJson("/api/music/scan", {}));
+      if (scanned.length > 0) {
+        setDaemonTracks(scanned);
+        return scanned;
+      }
+    } catch {
+      // keep whatever the library already had
+    }
+    return [];
+  };
+
+  useEffect(() => {
+    if (tracks !== undefined) {
+      return;
+    }
+    void loadDaemonLibrary();
+    // Only the uncontrolled mount needs the initial daemon read; later
+    // refreshes are pulled explicitly by the picker and the refresh button.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tracks === undefined]);
 
   useEffect(() => {
     if (!storageKey) {
@@ -717,11 +914,17 @@ export function MusicWindow({
 
   useEffect(() => {
     if (!menu) {
+      setAddToPlaylistMenu(null);
       return;
     }
     const closeMenu = (event: PointerEvent) => {
       const target = event.target;
-      if (menuRef.current && target instanceof Node && menuRef.current.contains(target)) {
+      if (
+        (menuRef.current && target instanceof Node && menuRef.current.contains(target)) ||
+        (addToPlaylistMenuRef.current &&
+          target instanceof Node &&
+          addToPlaylistMenuRef.current.contains(target))
+      ) {
         return;
       }
       setMenu(null);
@@ -730,7 +933,27 @@ export function MusicWindow({
     return () => window.removeEventListener("pointerdown", closeMenu);
   }, [menu]);
 
-  const library = source === "online" ? onlineTracks : tracks;
+  useEffect(() => {
+    if (!playlistMenu) {
+      return;
+    }
+    const closeMenu = (event: PointerEvent) => {
+      const target = event.target;
+      if (
+        playlistMenuRef.current &&
+        target instanceof Node &&
+        playlistMenuRef.current.contains(target)
+      ) {
+        return;
+      }
+      setPlaylistMenu(null);
+    };
+    window.addEventListener("pointerdown", closeMenu);
+    return () => window.removeEventListener("pointerdown", closeMenu);
+  }, [playlistMenu]);
+
+  /** Explicit `tracks` win; a bare window renders the daemon library instead. */
+  const library = source === "online" ? onlineTracks : (tracks ?? daemonTracks);
   const activeQueuePaths = queueList.find((queue) => queue.id === activeQueue)?.paths ?? null;
   const filtered = useMemo(() => {
     const needle = filter.trim().toLowerCase();
@@ -768,20 +991,18 @@ export function MusicWindow({
     [covers, library, queueList],
   );
 
-  const orderedPlaylists = useMemo(() => {
-    const byId = new Map(playlists.map((playlist) => [playlist.id, playlist]));
-    const recent = recentOrder.filter((id) => byId.has(id));
-    const rest = playlists.map((playlist) => playlist.id).filter((id) => !recent.includes(id));
-    return [...recent, ...rest]
-      .map((id) => byId.get(id))
-      .filter((playlist): playlist is MusicPlaylist => Boolean(playlist));
-  }, [playlists, recentOrder]);
+  /** Always `[全部曲目, ...queueList, ...]` so drag-and-drop order sticks. */
+  const orderedPlaylists = playlists;
 
   const activePlaylist = playlists.find((playlist) => playlist.id === activeQueue) ?? playlists[0];
   const activePlaylistName = activePlaylist?.name ?? "全部曲目";
   const activeCover = activePlaylist?.cover ?? vinylCenterUrl;
   const nowTrack = library.find((track) => track.path === playbackState.path);
-  const durationMs = nowTrack?.durationMs ?? lyrics.at(-1)?.timeMs ?? 1000;
+  const durationMs =
+    (liveDurationMs > 0 ? liveDurationMs : undefined) ??
+    nowTrack?.durationMs ??
+    lyrics.at(-1)?.timeMs ??
+    0;
   const activeLyric = lyricIndexAt(lyrics, playbackState.positionMs);
   const currentLyric = activeLyric >= 0 ? lyrics[activeLyric] : undefined;
   const nextLyric = lyrics[activeLyric + 1];
@@ -794,14 +1015,114 @@ export function MusicWindow({
     }
     const body = lyricPanelBodyRef.current;
     const active = body?.querySelector<HTMLElement>('.lunac-music__lyrics-line[data-active="true"]');
-    if (active && typeof active.scrollIntoView === "function") {
-      active.scrollIntoView({ block: "center" });
+    if (body && active) {
+      // Scroll only the lyric panel; the window itself must stay put.
+      body.scrollTop = Math.max(
+        0,
+        active.offsetTop - body.clientHeight / 2 + active.clientHeight / 2,
+      );
     }
   }, [activeLyric, tracklistOpen]);
+
+  /**
+   * Scroll the playing row into view whenever the liner notes open or a
+   * different track starts, so expanding a long playlist always lands on the
+   * song that is actually playing.
+   *
+   * Only the list container is scrolled (`scrollTop`); the window itself
+   * never moves.
+   */
+  useEffect(() => {
+    if (!tracklistOpen) {
+      return;
+    }
+    const list = trackListRef.current;
+    if (!list) {
+      return;
+    }
+    const row = list.querySelector<HTMLElement>('.lunac-music-track[data-active="true"]');
+    if (!row) {
+      return;
+    }
+    // Rect maths, not `offsetTop`: the row is a <button> inside an <li>, so its
+    // offsetParent is not the list.
+    const listRect = list.getBoundingClientRect();
+    const rowRect = row.getBoundingClientRect();
+    const delta = rowRect.top - listRect.top - (list.clientHeight - rowRect.height) / 2;
+    list.scrollTop = Math.max(0, list.scrollTop + delta);
+    // Deliberately not keyed on the filter text: typing a search must not yank
+    // the list back to the playing row on every keystroke.
+  }, [playbackState.path, tracklistOpen, activeQueue]);
+
+  /**
+   * With no controlled playback prop the daemon is the only source of truth
+   * for progress and length, so poll it while a track is playing. `00:00 /
+   * 00:01` came from guessing the length out of the lyrics, not from the file.
+   */
+  useEffect(() => {
+    if (onPlaybackChange || !playbackState.playing || !playbackState.path) {
+      return;
+    }
+    const currentPath = playbackState.path;
+    const timer = window.setInterval(() => {
+      void daemonGetJson<DaemonPlaybackReply>("/api/music/player-status")
+        .then((data) => {
+          const total = data?.data?.durationMs;
+          if (typeof total === "number" && total > 0 && Number.isFinite(total)) {
+            setLiveDurationMs(total);
+            setDaemonTracks((current) =>
+              current.map((item) =>
+                item.path === currentPath && item.durationMs !== total
+                  ? { ...item, durationMs: total }
+                  : item,
+              ),
+            );
+          }
+          const position = data?.data?.positionMs;
+          if (typeof position === "number" && data?.data?.active) {
+            // A seek just went out: the daemon still reports the pre-seek
+            // position for a moment, and honouring it would snap the thumb back.
+            const target = seekTargetRef.current;
+            const settled = target === null || Math.abs(position - target) <= SEEK_SETTLE_MS;
+            if (settled) {
+              seekTargetRef.current = null;
+              setPlaybackState((current) =>
+                current.path === currentPath ? { ...current, positionMs: position } : current,
+              );
+            }
+          }
+          if (data?.data?.active === false && data?.data?.path === currentPath) {
+            stepTrack(1, { auto: true });
+          }
+        })
+        .catch(() => undefined);
+    }, 400);
+    return () => window.clearInterval(timer);
+    // `stepTrack` closes over the latest tracks/state, so it is intentionally
+    // not part of the dependency list: only the playing path re-arms the poll.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onPlaybackChange, playbackState.path, playbackState.playing]);
 
   const selectedTrackPath = filtered.some((track) => track.path === selectedPath)
     ? selectedPath
     : filtered[0]?.path ?? "";
+
+  // Flush the last pending volume value on unmount so the daemon does not keep a
+  // stale gain after the window closes mid-drag.
+  useEffect(
+    () => () => {
+      if (volumeTimerRef.current !== null) {
+        window.clearTimeout(volumeTimerRef.current);
+        volumeTimerRef.current = null;
+      }
+      const pending = volumePostRef.current;
+      volumePostRef.current = null;
+      if (pending !== null && !onPlaybackChange) {
+        void daemonPostJson("/api/music/volume", { volume: pending }).catch(() => undefined);
+      }
+    },
+    [onPlaybackChange],
+  );
 
   const updatePlayback = (patch: Partial<PlaybackState>) => {
     setPlaybackState((current) => {
@@ -813,72 +1134,209 @@ export function MusicWindow({
 
   const playTrack = (track: MusicTrack) => {
     setSelectedPath(track.path);
+    setLiveDurationMs(track.durationMs ?? 0);
+    // Switching songs invalidates any half-finished scrub / pending seek target.
+    setScrubPositionMs(null);
+    seekTargetRef.current = null;
     updatePlayback({
       path: track.path,
       title: track.title,
       positionMs: 0,
       playing: true,
     });
+    if (!onPlayTrack && !track.online) {
+      // Uncontrolled window: hand the file to the daemon so rodio plays it.
+      void daemonPostJson<DaemonPlaybackReply>("/api/music/play", { path: track.path })
+        .then((res) => {
+          const reported = res?.data?.durationMs;
+          if (typeof reported === "number" && Number.isFinite(reported) && reported > 0) {
+            setLiveDurationMs(reported);
+            setDaemonTracks((current) =>
+              current.map((item) =>
+                item.path === track.path ? { ...item, durationMs: reported } : item,
+              ),
+            );
+          }
+          const position = res?.data?.positionMs;
+          if (typeof position === "number") {
+            setPlaybackState((current) =>
+              current.path === track.path ? { ...current, positionMs: position } : current,
+            );
+          }
+        })
+        .catch(() => undefined);
+    }
     onPlayTrack?.(track);
   };
 
-  const stepTrack = (delta: number) => {
+  /**
+   * One random track of `filtered` that is not the current one. `Math.random`
+   * is clamped so a mocked `1` still lands inside the candidate list.
+   */
+  const randomTrack = (): MusicTrack | undefined => {
+    const candidates = filtered.filter((track) => track.path !== playbackState.path);
+    if (candidates.length === 0) {
+      return filtered[0];
+    }
+    const roll = Math.min(Math.max(Math.random(), 0), 0.999999);
+    return candidates[Math.floor(roll * candidates.length)];
+  };
+
+  /**
+   * Moves through `filtered` respecting the play mode. `options.auto` is the
+   * "the current track ended" path, which is the only one that may stop
+   * playback (`off`) or replay the same track (`repeat_one`).
+   */
+  const stepTrack = (delta: number, options?: { auto?: boolean }) => {
     if (filtered.length === 0) {
       return;
     }
+    if (delta > 0 && playNext.length > 0) {
+      const nextTrack = playNext[0];
+      setPlayNext((current) => current.filter((track) => track !== nextTrack));
+      playTrack(nextTrack);
+      return;
+    }
     const index = filtered.findIndex((track) => track.path === playbackState.path);
-    const next = (index + delta + filtered.length) % filtered.length;
+    if (options?.auto && playbackState.mode === "repeat_one") {
+      if (index >= 0) {
+        playTrack(filtered[index]);
+      }
+      return;
+    }
+    if (playbackState.mode === "shuffle") {
+      if (delta > 0) {
+        if (playbackState.path) {
+          shuffleHistoryRef.current = [
+            ...shuffleHistoryRef.current.filter((path) => path !== playbackState.path),
+            playbackState.path,
+          ].slice(-64);
+        }
+        const picked = filtered.length === 1 ? filtered[0] : randomTrack();
+        if (picked) {
+          playTrack(picked);
+        }
+        return;
+      }
+      const history = shuffleHistoryRef.current;
+      while (history.length > 0) {
+        const path = history.pop();
+        const found =
+          path === undefined
+            ? undefined
+            : filtered.find((track) => track.path === path && track.path !== playbackState.path);
+        if (found) {
+          playTrack(found);
+          return;
+        }
+      }
+      const picked = filtered.length === 1 ? filtered[0] : randomTrack();
+      if (picked) {
+        playTrack(picked);
+      }
+      return;
+    }
+    if (options?.auto && playbackState.mode === "off") {
+      if (index >= filtered.length - 1) {
+        updatePlayback({ playing: false });
+        return;
+      }
+      playTrack(filtered[index + 1]);
+      return;
+    }
+    const next = index < 0 ? 0 : (index + delta + filtered.length) % filtered.length;
     playTrack(filtered[next]);
   };
 
   const cycleMode = () => {
     const index = MODE_ORDER.indexOf(playbackState.mode);
-    updatePlayback({ mode: MODE_ORDER[(index + 1) % MODE_ORDER.length] });
-  };
-
-  const cycleRepeat = () => {
-    if (playbackState.mode === "repeat_all") {
-      updatePlayback({ mode: "repeat_one" });
-      return;
+    const nextMode = MODE_ORDER[(index + 1) % MODE_ORDER.length];
+    updatePlayback({ mode: nextMode });
+    if (!onPlaybackChange) {
+      void daemonPostJson("/api/music/playback", { mode: nextMode }).catch(() => undefined);
     }
-    if (playbackState.mode === "repeat_one") {
-      updatePlayback({ mode: "off" });
-      return;
-    }
-    updatePlayback({ mode: "repeat_all" });
   };
 
   const togglePlaying = () => {
-    updatePlayback({ playing: !playbackState.playing });
+    const next = !playbackState.playing;
+    updatePlayback({ playing: next });
+    if (!onPlaybackChange) {
+      void daemonPostJson(next ? "/api/music/resume" : "/api/music/pause", {}).catch(
+        () => undefined,
+      );
+    }
   };
 
   const stop = () => {
     updatePlayback({ playing: false, positionMs: 0 });
+    if (!onPlaybackChange) {
+      void daemonPostJson("/api/music/pause", {}).catch(() => undefined);
+    }
   };
 
-  const addQueue = () => {
-    const id = `queue-${Date.now()}`;
-    const next = [
-      ...queueList,
-      {
-        id,
-        name: nextQueueName(queueList),
-        paths: Array.from(
-          new Set([...filtered.map((track) => track.path), playbackState.path].filter(Boolean)),
-        ),
-      },
-    ];
-    setQueueList(next);
-    setActiveQueue(id);
-    setRecentOrder((current) => [id, ...current.filter((value) => value !== id)]);
-    setTracklistOpen(true);
+  /** Progress-bar and lyric seeks: the daemon only hears them when uncontrolled. */
+  const seekTo = (positionMs: number) => {
+    updatePlayback({ positionMs });
+    seekTargetRef.current = positionMs;
+    onSeek?.(positionMs);
+    if (!onSeek) {
+      void daemonPostJson("/api/music/seek", { positionMs: Math.round(positionMs) }).catch(
+        () => undefined,
+      );
+    }
+  };
+
+  /**
+   * Release handler for the progress bar. Dragging only moves a local preview
+   * (`scrubPositionMs`); the single real seek fires here. A `keyUp` that is not
+   * a real scrub is ignored so focus/typing never triggers a jump.
+   */
+  const commitScrub = (event: { type: string; target?: EventTarget | null }) => {
+    if (scrubPositionMs === null) {
+      return;
+    }
+    if (event.type === "keyup") {
+      const key = (event as unknown as ReactKeyboardEvent<HTMLInputElement>).key;
+      if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(key)) {
+        return;
+      }
+    }
+    seekTo(scrubPositionMs);
+    setScrubPositionMs(null);
+  };
+
+  /**
+   * Volume moves the local state immediately (the slider must feel live) but the
+   * daemon only hears a trailing request: one POST per drag, not one per pixel.
+   */
+  const changeVolume = (volume: number) => {
+    updatePlayback({ volume });
+    if (onPlaybackChange) {
+      return;
+    }
+    volumePostRef.current = volume;
+    if (volumeTimerRef.current !== null) {
+      return;
+    }
+    volumeTimerRef.current = window.setTimeout(() => {
+      volumeTimerRef.current = null;
+      const value = volumePostRef.current;
+      if (value === null) {
+        return;
+      }
+      volumePostRef.current = null;
+      void daemonPostJson("/api/music/volume", { volume: value }).catch(() => undefined);
+    }, VOLUME_POST_DELAY_MS);
+  };
+
+  /** Persist playlists through the daemon; offline they stay in memory only. */
+  const persistQueues = (next: MusicQueue[]) => {
+    void daemonPostJson("/api/music/queues", { queues: next }).catch(() => undefined);
   };
 
   const switchPlaylist = (id: string) => {
     setActiveQueue(id);
-    setRecentOrder((current) => [id, ...current.filter((value) => value !== id)]);
     setTracklistOpen(true);
-    setCoverEditor(false);
     setSwitching(true);
     if (switchTimer.current !== null) {
       window.clearTimeout(switchTimer.current);
@@ -890,6 +1348,14 @@ export function MusicWindow({
   };
 
   const selectTrack = (track: MusicTrack) => {
+    if (trackEditMode) {
+      setSelectedEditPaths((current) =>
+        current.includes(track.path)
+          ? current.filter((path) => path !== track.path)
+          : [...current, track.path],
+      );
+      return;
+    }
     if (selectedTrackPath === track.path) {
       playTrack(track);
       return;
@@ -902,16 +1368,311 @@ export function MusicWindow({
     setTracklistOpen(false);
   };
 
+  /** Merges freshly scanned files into the library without dropping covers. */
+  const mergeScannedTracks = (scanned: MusicTrack[]) => {
+    if (scanned.length === 0) {
+      return;
+    }
+    setDaemonTracks((current) => {
+      const byPath = new Map(current.map((track) => [track.path, track]));
+      for (const track of scanned) {
+        byPath.set(track.path, { ...byPath.get(track.path), ...track });
+      }
+      return Array.from(byPath.values());
+    });
+  };
+
+  /** `POST /api/music/scan` for one folder; empty when the daemon is offline. */
+  const scanFolderTracks = async (folder: string): Promise<MusicTrack[]> => {
+    try {
+      const res = await daemonPostJson("/api/music/scan", { path: folder });
+      const scanned = daemonTracksFromScan(res);
+      mergeScannedTracks(scanned);
+      return scanned;
+    } catch {
+      return [];
+    }
+  };
+
+  /** The folder name, used as the default name of a folder-backed playlist. */
+  const folderBasename = (folder: string): string =>
+    folder.split(/[\\/]/).filter(Boolean).pop() ?? "";
+
+  /**
+   * The 添加歌曲 flow: pick a folder, then decide whether it tops up the
+   * library, becomes a new playlist, or replaces everything.
+   */
+  const applyAddFolderMode = (mode: AddFolderMode) => {
+    const folder = pendingAddFolder;
+    setAddFolderModeOpen(false);
+    setPendingAddFolder("");
+    if (!folder) {
+      return;
+    }
+    void (async () => {
+      if (mode === "append") {
+        try {
+          const res = await daemonPostJson<{ library?: { tracks?: unknown } }>(
+            "/api/music/library",
+            { appendRoots: [folder] },
+          );
+          const fromLibrary = mapDaemonTracks(res?.library?.tracks);
+          if (fromLibrary.length > 0) {
+            mergeScannedTracks(fromLibrary);
+            return;
+          }
+        } catch {
+          // daemon offline or mocked: fall through to the scan / prop hook
+        }
+        const scanned = await scanFolderTracks(folder);
+        if (scanned.length === 0) {
+          onAddFolder?.(folder);
+        }
+        return;
+      }
+
+      if (mode === "new_playlist") {
+        const scanned = await scanFolderTracks(folder);
+        const id = `queue-${Date.now()}`;
+        const created: MusicQueue = {
+          id,
+          name: folderBasename(folder) || nextQueueName(queueList),
+          folder,
+          paths: scanned.map((track) => track.path),
+        };
+        const next = [...queueList, created];
+        setQueueList(next);
+        persistQueues(next);
+        setActiveQueue(id);
+        setTracklistOpen(true);
+        setEditingAllLibrary(false);
+        setEditingPlaylist({
+          id: created.id,
+          name: created.name,
+          cover: created.cover,
+          folder: created.folder,
+          paths: [...created.paths],
+        });
+        return;
+      }
+
+      try {
+        const res = await daemonPostJson<{ library?: { tracks?: unknown } }>(
+          "/api/music/library",
+          { roots: [folder] },
+        );
+        const replaced = mapDaemonTracks(res?.library?.tracks);
+        if (replaced.length > 0) {
+          setDaemonTracks(replaced);
+        }
+      } catch {
+        // keep the current library when the daemon cannot answer
+      }
+      setHiddenPaths([]);
+      setActiveQueue("");
+    })();
+  };
+
+  /** 刷新: rescan the whole library and the active folder-backed playlist. */
+  const refreshLibrary = () => {
+    setFilter("");
+    onRefresh?.();
+    void (async () => {
+      if (tracks === undefined) {
+        try {
+          await daemonPostJson("/api/music/scan", {});
+        } catch {
+          // fall through to the persisted state
+        }
+        await loadDaemonLibrary();
+      }
+      const current = queueList.find((queue) => queue.id === activeQueue);
+      if (!current?.folder) {
+        return;
+      }
+      const scanned = await scanFolderTracks(current.folder);
+      if (scanned.length === 0) {
+        return;
+      }
+      const next = queueList.map((queue) =>
+        queue.id === current.id
+          ? {
+              ...queue,
+              paths: Array.from(
+                new Set([...queue.paths, ...scanned.map((track) => track.path)]),
+              ),
+            }
+          : queue,
+      );
+      setQueueList(next);
+      persistQueues(next);
+    })();
+  };
+
+  const enterTrackEditMode = () => {
+    setTrackEditMode(true);
+    setSelectedEditPaths([]);
+  };
+
+  const exitTrackEditMode = () => {
+    setTrackEditMode(false);
+    setSelectedEditPaths([]);
+  };
+
+  /** Edit mode: add/remove the checked tracks across any number of playlists. */
+  const confirmAddToPlaylists = (selectedPlaylistIds: string[]) => {
+    const chosen = new Set(selectedPlaylistIds);
+    const next = queueList.map((queue) =>
+      chosen.has(queue.id)
+        ? { ...queue, paths: Array.from(new Set([...queue.paths, ...selectedEditPaths])) }
+        : { ...queue, paths: queue.paths.filter((path) => !selectedEditPaths.includes(path)) },
+    );
+    setQueueList(next);
+    persistQueues(next);
+    setAddToPlaylistsOpen(false);
+    setSelectedEditPaths([]);
+  };
+
+  /** 从此歌单删除 never touches the disk: the playlist or the hidden list only. */
+  const removeSelectedFromPlaylist = () => {
+    if (selectedEditPaths.length === 0) {
+      return;
+    }
+    if (activeQueue) {
+      const next = queueList.map((queue) =>
+        queue.id === activeQueue
+          ? { ...queue, paths: queue.paths.filter((path) => !selectedEditPaths.includes(path)) }
+          : queue,
+      );
+      setQueueList(next);
+      persistQueues(next);
+    } else {
+      setHiddenPaths((current) => Array.from(new Set([...current, ...selectedEditPaths])));
+    }
+    setSelectedEditPaths([]);
+  };
+
+  /**
+   * 清空歌单: drops the contents, not the files. A folder-backed playlist also
+   * loses its `folder`, otherwise the next 刷新 would scan it straight back in.
+   */
+  const clearPlaylistTracks = () => {
+    if (activeQueue) {
+      const next = queueList.map((queue) =>
+        queue.id === activeQueue ? { ...queue, paths: [], folder: "" } : queue,
+      );
+      setQueueList(next);
+      persistQueues(next);
+      setSelectedEditPaths([]);
+      return;
+    }
+    // 全部曲目: empty the library (roots + tracks) so 刷新 cannot re-import it.
+    setDaemonTracks([]);
+    // `tracks` props (if any) win over the daemon list, so hide them as well.
+    setHiddenPaths(library.map((track) => track.path));
+    setSelectedEditPaths([]);
+    void (async () => {
+      try {
+        await daemonPostJson("/api/music/library", { roots: [], tracks: [] });
+      } catch {
+        // the daemon may be offline; the in-memory library is already empty
+      }
+      try {
+        await daemonPostJson("/api/music/queues", { queues: queueList });
+      } catch {
+        // nothing to persist when the daemon cannot answer
+      }
+    })();
+  };
+
+  /** Track context menu → 添加到歌单: add or remove one path in one playlist. */
+  const toggleTrackInPlaylist = (playlistId: string, trackPath: string) => {
+    const next = queueList.map((queue) =>
+      queue.id === playlistId
+        ? {
+            ...queue,
+            paths: queue.paths.includes(trackPath)
+              ? queue.paths.filter((path) => path !== trackPath)
+              : [...queue.paths, trackPath],
+          }
+        : queue,
+    );
+    setQueueList(next);
+    persistQueues(next);
+  };
+
+  /** Track context menu → 添加到歌单 → 新建歌单, then hand over to the editor. */
+  const createPlaylistWithTrack = (trackPath: string) => {
+    const id = `queue-${Date.now()}`;
+    const created: MusicQueue = {
+      id,
+      name: nextQueueName(queueList),
+      paths: [trackPath],
+    };
+    const next = [...queueList, created];
+    setQueueList(next);
+    persistQueues(next);
+    setMenu(null);
+    setAddToPlaylistMenu(null);
+    setEditingAllLibrary(false);
+    setEditingPlaylist({
+      id: created.id,
+      name: created.name,
+      cover: undefined,
+      folder: undefined,
+      paths: [...created.paths],
+    });
+  };
+
+  /** The 全部曲目 root folder, used as both the displayed and picked path. */
+  const libraryRootPath = useMemo(() => {
+    const first = library.find(
+      (track) => !track.online && track.path && !/^[a-z]+:\/\//i.test(track.path),
+    )?.path;
+    if (!first) {
+      return "";
+    }
+    const normalized = first.replace(/\\/g, "/");
+    const cut = normalized.lastIndexOf("/");
+    // `D:/a.flac` → `D:/`, never the bare drive `D:`.
+    return cut > 0 ? normalized.slice(0, cut === 2 ? 3 : cut) : "";
+  }, [library]);
+
+  /** 添加到歌单 submenu rows, narrowed by its own search box. */
+  const filteredQueues = useMemo(() => {
+    const needle = addToPlaylistMenu?.query.trim().toLowerCase() ?? "";
+    return queueList.filter((queue) =>
+      needle ? queue.name.toLowerCase().includes(needle) : true,
+    );
+  }, [addToPlaylistMenu?.query, queueList]);
+
   const handleVinylClick = (event: ReactMouseEvent<HTMLDivElement>) => {
     const zone = vinylZoneAtPoint(event.clientX, event.clientY, event.currentTarget.getBoundingClientRect());
     if (zone === "spindle") {
       return;
     }
     if (zone === "cover") {
-      setCoverEditor(true);
+      const target = queueList.find((queue) => queue.id === activeQueue);
+      setEditingAllLibrary(false);
+      setEditingPlaylist(
+        target
+          ? {
+              id: target.id,
+              name: target.name,
+              cover: covers[target.id] ?? target.cover,
+              folder: target.folder,
+              paths: [...target.paths],
+            }
+          : {
+              id: `queue-${Date.now()}`,
+              name: nextQueueName(queueList),
+              cover: undefined,
+              folder: "",
+              paths: [],
+            },
+      );
       return;
     }
-    setCoverEditor(false);
     setTracklistOpen((open) => !open);
   };
 
@@ -920,7 +1681,6 @@ export function MusicWindow({
       return;
     }
     event.preventDefault();
-    setCoverEditor(false);
     setTracklistOpen((open) => !open);
   };
 
@@ -941,36 +1701,14 @@ export function MusicWindow({
     rippleTimers.current.set(id, timer);
   };
 
-  const setPlaylistCover = (dataUrl: string) => {
-    const key = activeQueue || ALL_TRACKS_COVER_KEY;
-    setCovers((current) => ({ ...current, [key]: dataUrl }));
-  };
-
   const pickMusicFolder = (entry: FilePickerEntry | undefined) => {
     if (!entry) {
       return;
     }
     setFolderPickerOpen(false);
-    if (onAddFolder) {
-      onAddFolder(entry.path);
-      return;
-    }
-    // Standalone (no `onAddFolder` prop): persist the root ourselves and
-    // refresh so the folder's songs show up right away.
-    void (async () => {
-      try {
-        const roots = await loadMusicLibraryRoots();
-        const alreadyAdded = roots.some(
-          (root) => root.replace(/\\/g, "/").replace(/\/$/, "") === entry.path.replace(/\\/g, "/").replace(/\/$/, ""),
-        );
-        if (!alreadyAdded) {
-          await addMusicLibraryRoot([...roots, entry.path]);
-        }
-      } catch {
-        // the daemon may be unreachable; still refresh the list
-      }
-      refreshList();
-    })();
+    // The picked folder is ambiguous: ask before touching the library.
+    setPendingAddFolder(entry.path);
+    setAddFolderModeOpen(true);
   };
 
   /** The picker starts on the folder the library already comes from. */
@@ -989,10 +1727,145 @@ export function MusicWindow({
     void loadCoverDataUrl(entry.path)
       .then((dataUrl) => {
         if (dataUrl) {
-          setPlaylistCover(dataUrl);
+          setEditingPlaylist((current) => (current ? { ...current, cover: dataUrl } : current));
         }
       })
       .catch(() => undefined);
+  };
+
+  /** Editor 选择目录: scan the folder and pull its songs into the draft. */
+  const pickEditorFolder = (entry: FilePickerEntry | undefined) => {
+    setEditorFolderPickerOpen(false);
+    if (!entry) {
+      return;
+    }
+    const folder = entry.path;
+    if (editingAllLibrary) {
+      // 全部曲目: the field is the library root itself, and 保存 applies it.
+      setEditingPlaylist((current) => (current ? { ...current, folder } : current));
+      return;
+    }
+    void (async () => {
+      const scanned = await scanFolderTracks(folder);
+      setEditingPlaylist((current) =>
+        current
+          ? {
+              ...current,
+              folder,
+              paths: Array.from(
+                new Set([...current.paths, ...scanned.map((track) => track.path)]),
+              ),
+            }
+          : current,
+      );
+    })();
+  };
+
+  const savePlaylistDraft = (next: PlaylistEditorValue) => {
+    if (editingAllLibrary) {
+      // The 全部曲目 editor only owns the library root and the shared cover.
+      setEditingPlaylist(null);
+      setEditingAllLibrary(false);
+      if (next.cover) {
+        const coverValue = next.cover;
+        setCovers((current) => ({ ...current, [ALL_TRACKS_COVER_KEY]: coverValue }));
+      }
+      const root = (next.folder ?? "").trim();
+      if (!root || root === libraryRootPath) {
+        return;
+      }
+      void (async () => {
+        try {
+          await daemonPostJson("/api/music/library", { roots: [root] });
+        } catch {
+          // keep the current library when the daemon cannot answer
+        }
+        if (tracks === undefined) {
+          await loadDaemonLibrary();
+        }
+      })();
+      return;
+    }
+    const saved: MusicQueue = {
+      id: next.id,
+      name: next.name || nextQueueName(queueList),
+      paths: [...next.paths],
+      ...(next.cover ? { cover: next.cover } : {}),
+      ...(next.folder ? { folder: next.folder } : {}),
+    };
+    const exists = queueList.some((queue) => queue.id === saved.id);
+    const nextQueues = exists
+      ? queueList.map((queue) => (queue.id === saved.id ? saved : queue))
+      : [...queueList, saved];
+    setQueueList(nextQueues);
+    if (saved.cover) {
+      const coverValue = saved.cover;
+      setCovers((current) => ({ ...current, [saved.id]: coverValue }));
+    }
+    setActiveQueue(saved.id);
+    persistQueues(nextQueues);
+    setEditingPlaylist(null);
+  };
+
+  const openPlaylistEditor = (playlistId: string) => {
+    if (playlistId === "") {
+      // 全部曲目 is not a real playlist: edit the library root instead.
+      setEditingAllLibrary(true);
+      setEditingPlaylist({
+        id: "",
+        name: "全部曲目",
+        cover: covers[ALL_TRACKS_COVER_KEY],
+        folder: libraryRootPath,
+        paths: library.map((track) => track.path),
+      });
+      setPlaylistMenu(null);
+      return;
+    }
+    const queue = queueList.find((item) => item.id === playlistId);
+    if (!queue) {
+      return;
+    }
+    setEditingAllLibrary(false);
+    setEditingPlaylist({
+      id: queue.id,
+      name: queue.name,
+      cover: covers[queue.id] ?? queue.cover,
+      folder: queue.folder,
+      paths: [...queue.paths],
+    });
+    setPlaylistMenu(null);
+  };
+
+  const deletePlaylist = (playlistId: string) => {
+    const next = queueList.filter((queue) => queue.id !== playlistId);
+    setQueueList(next);
+    if (activeQueue === playlistId) {
+      setActiveQueue("");
+    }
+    setCovers((current) => {
+      if (!(playlistId in current)) {
+        return current;
+      }
+      const copy = { ...current };
+      delete copy[playlistId];
+      return copy;
+    });
+    persistQueues(next);
+    setPlaylistMenu(null);
+  };
+
+  /** Drag-and-drop reorder: move the dragged playlist onto the drop target. */
+  const reorderPlaylists = (targetId: string) => {
+    const from = queueList.findIndex((queue) => queue.id === draggedPlaylistId);
+    const to = queueList.findIndex((queue) => queue.id === targetId);
+    if (from < 0 || to < 0 || from === to) {
+      return;
+    }
+    const next = [...queueList];
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
+    setQueueList(next);
+    persistQueues(next);
   };
 
   const addToQueue = (track: MusicTrack) => {
@@ -1012,7 +1885,6 @@ export function MusicWindow({
       { id, name: nextQueueName(current), paths: [track.path] },
     ]);
     setActiveQueue(id);
-    setRecentOrder((current) => [id, ...current.filter((value) => value !== id)]);
   };
 
   const queuePlayNext = (track: MusicTrack) => {
@@ -1045,26 +1917,8 @@ export function MusicWindow({
     }
   };
 
-  const openCustomQueue = () => {
-    if (!activeQueue) {
-      const id = `queue-${Date.now()}`;
-      setQueueList((current) => [
-        ...current,
-        {
-          id,
-          name: nextQueueName(current),
-          paths: filtered.map((track) => track.path),
-        },
-      ]);
-      setActiveQueue(id);
-      setRecentOrder((current) => [id, ...current.filter((value) => value !== id)]);
-    }
-    setQueueOpen(true);
-  };
-
   const refreshList = () => {
-    setFilter("");
-    onRefresh?.();
+    refreshLibrary();
   };
 
   const toggleMiniPlayer = () => {
@@ -1072,6 +1926,26 @@ export function MusicWindow({
     setMiniPlayer(next);
     setQueueOpen(false);
     void window.lunac?.resizeMusicWindow?.(next)?.catch(() => undefined);
+    if (!next) {
+      void window.lunac?.closeWindow?.("music-queue")?.catch(() => undefined);
+    }
+  };
+
+  /** Mini-player chrome: the standard title bar is gone, so it owns its buttons. */
+  const minimizeMusicWindow = () => {
+    if (onMinimize) {
+      onMinimize();
+      return;
+    }
+    void window.lunac?.minimizeWindow?.("music")?.catch(() => undefined);
+  };
+
+  const closeMusicWindow = () => {
+    if (onClose) {
+      onClose();
+      return;
+    }
+    void window.lunac?.closeWindow?.("music")?.catch(() => undefined);
   };
 
   const openQueue = () => {
@@ -1079,7 +1953,12 @@ export function MusicWindow({
       setQueueOpen((open) => !open);
       return;
     }
-    void window.lunac?.openWindow("music-queue")?.catch(() => undefined);
+    const bridge = window.lunac;
+    if (bridge?.toggleWindow) {
+      void bridge.toggleWindow("music-queue")?.catch(() => undefined);
+      return;
+    }
+    void bridge?.openWindow?.("music-queue")?.catch(() => undefined);
   };
 
   const connect = () => {
@@ -1140,37 +2019,55 @@ export function MusicWindow({
         />
       ))}
 
-      <WindowHeader
-        pinned={pinned}
-        onTogglePin={onTogglePin}
-        onMinimize={onMinimize}
-        onClose={onClose}
-        leading={
-          <>
-            <div className="lunac-music__brand" aria-hidden="true">
-              <span className="lunac-music__brand-mark" />
-              <span>LUNAC · 唱片机</span>
-            </div>
-            <div className="lunac-music__tabs" role="tablist" aria-label="音乐来源">
-              {SOURCE_TABS.map(({ id, label }) => (
-                <button
-                  key={id}
-                  type="button"
-                  role="tab"
-                  aria-selected={source === id}
-                  data-active={source === id ? "true" : "false"}
-                  onClick={() => setSource(id)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </>
-        }
-      />
+      {!miniPlayer ? (
+        <WindowHeader
+          pinned={pinned}
+          onTogglePin={onTogglePin}
+          onMinimize={onMinimize}
+          onClose={onClose}
+          leading={
+            <>
+              <div className="lunac-music__brand" aria-hidden="true">
+                <span className="lunac-music__brand-mark" />
+                <span>LUNAC · 唱片机</span>
+              </div>
+              <div className="lunac-music__tabs" role="tablist" aria-label="音乐来源">
+                {SOURCE_TABS.map(({ id, label }) => (
+                  <button
+                    key={id}
+                    type="button"
+                    role="tab"
+                    aria-selected={source === id}
+                    data-active={source === id ? "true" : "false"}
+                    onClick={() => setSource(id)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </>
+          }
+        />
+      ) : null}
 
       {miniPlayer ? (
-        <div className="lunac-music__mini" data-testid="music-mini-player">
+        <div className="lunac-music__mini" data-testid="music-mini-player" data-shape="square">
+          <div className="lunac-music__mini-winbar" role="group" aria-label="窗口控制">
+            <button
+              type="button"
+              aria-label={pinned ? "取消置顶" : "置顶"}
+              aria-pressed={pinned}
+              onClick={onTogglePin}
+            >
+              <IconPin />
+            </button>
+            <button type="button" aria-label="最小化" onClick={minimizeMusicWindow}>
+              <IconMinimize />
+            </button>
+            <button type="button" aria-label="关闭" onClick={closeMusicWindow}>
+              <IconClose />
+            </button>
+          </div>
           <div className="lunac-music__mini-vinyl" data-spinning={playbackState.playing ? "true" : "false"}>
             <img src={activeCover} alt="" draggable={false} />
             <span className="lunac-music__mini-spindle" aria-hidden="true" />
@@ -1199,19 +2096,6 @@ export function MusicWindow({
               <button type="button" aria-label="下一首" onClick={() => stepTrack(1)}>
                 <IconNext />
               </button>
-              <span className="lunac-music__timecode">
-                {formatTimecode(playbackState.positionMs)} / {formatTimecode(durationMs)}
-              </span>
-              <input
-                className="lunac-music__volume"
-                aria-label="音量"
-                type="range"
-                min={0}
-                max={1}
-                step={0.01}
-                value={playbackState.volume}
-                onChange={(event) => updatePlayback({ volume: Number(event.target.value) })}
-              />
               <button type="button" aria-label="播放队列" onClick={openQueue}>
                 <IconQueue />
               </button>
@@ -1348,8 +2232,38 @@ export function MusicWindow({
                 aria-label={`${playlist.name} ${playlist.paths.length} 首`}
                 aria-pressed={activeQueue === playlist.id}
                 data-active={activeQueue === playlist.id ? "true" : "false"}
+                data-drag-over={dragOverPlaylistId === playlist.id ? "true" : "false"}
                 title={playlist.name}
+                draggable={playlist.id !== ""}
                 onClick={() => switchPlaylist(playlist.id)}
+                onContextMenu={(event) => {
+                  event.preventDefault();
+                  setPlaylistMenu({
+                    x: event.clientX,
+                    y: event.clientY,
+                    playlistId: playlist.id,
+                  });
+                }}
+                onDragStart={() => setDraggedPlaylistId(playlist.id)}
+                onDragOver={(event) => {
+                  if (playlist.id === "") {
+                    return;
+                  }
+                  event.preventDefault();
+                  setDragOverPlaylistId(playlist.id);
+                }}
+                onDrop={(event) => {
+                  event.preventDefault();
+                  if (playlist.id !== "") {
+                    reorderPlaylists(playlist.id);
+                  }
+                  setDraggedPlaylistId("");
+                  setDragOverPlaylistId("");
+                }}
+                onDragEnd={() => {
+                  setDraggedPlaylistId("");
+                  setDragOverPlaylistId("");
+                }}
                 onMouseEnter={() => setHoveredPlaylist(playlist.id)}
                 onMouseLeave={() => setHoveredPlaylist(null)}
                 onFocus={() => setHoveredPlaylist(playlist.id)}
@@ -1377,9 +2291,9 @@ export function MusicWindow({
               <svg className="lunac-music__vinyl-title" viewBox="0 0 400 400" aria-hidden="true">
                 <defs>
                   <linearGradient id={gradientId} x1="0%" y1="100%" x2="100%" y2="0%">
-                    <stop offset="0%" stopColor="#9ec0e6" />
-                    <stop offset="55%" stopColor="#dce8f7" />
-                    <stop offset="100%" stopColor="#9ec0e6" />
+                    <stop offset="0%" stopColor="var(--lunac-music-primary)" />
+                    <stop offset="55%" stopColor="var(--lunac-music-ink)" />
+                    <stop offset="100%" stopColor="var(--lunac-music-primary)" />
                   </linearGradient>
                   <path id={titlePathId} d="M 53 303 A 180 180 0 0 1 20 200" fill="none" />
                 </defs>
@@ -1425,25 +2339,6 @@ export function MusicWindow({
               />
             </div>
 
-            {coverEditor ? (
-              <div className="lunac-music__cover-editor" role="dialog" aria-label="编辑歌单封面">
-                <span className="lunac-music__cover-title">歌单封面 · {activePlaylistName}</span>
-                <div className="lunac-music__cover-preview">
-                  <img src={activeCover} alt="" />
-                </div>
-                <button
-                  type="button"
-                  className="lunac-music__cover-pick"
-                  aria-label="选择歌单封面"
-                  onClick={() => setCoverPickerOpen(true)}
-                >
-                  选择图片
-                </button>
-                <button type="button" className="lunac-music__liner-btn" onClick={() => setCoverEditor(false)}>
-                  关闭
-                </button>
-              </div>
-            ) : null}
           </div>
 
           {tracklistOpen ? (
@@ -1461,80 +2356,146 @@ export function MusicWindow({
                   onChange={(event) => setFilter(event.target.value)}
                 />
                 <div className="lunac-music__liner-actions">
-                  <button
-                    type="button"
-                    className="lunac-music__liner-icon"
-                    title="添加文件夹"
-                    aria-label="添加文件夹"
-                    onClick={() => setFolderPickerOpen(true)}
-                  >
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                      <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
-                      <path d="M12 11v6M9 14h6" />
-                    </svg>
-                  </button>
-                  <button
-                    type="button"
-                    className="lunac-music__liner-icon"
-                    title="自定义队列"
-                    aria-label="自定义队列"
-                    onClick={openCustomQueue}
-                  >
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                      <path d="M4 6h11M4 12h11M4 18h7" />
-                      <path d="M17 14v5l4-2.5z" />
-                    </svg>
-                  </button>
-                  <button
-                    type="button"
-                    className="lunac-music__liner-icon"
-                    title="刷新列表"
-                    aria-label="刷新列表"
-                    onClick={refreshList}
-                  >
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                      <path d="M20 11a8 8 0 1 0-2.3 5.7" />
-                      <path d="M20 4v7h-7" />
-                    </svg>
-                  </button>
-                  <button
-                    type="button"
-                    className="lunac-music__liner-icon"
-                    title="创建新歌单"
-                    aria-label="创建新歌单"
-                    onClick={addQueue}
-                  >
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                      <path d="M4 5h7v14H4z" />
-                      <path d="M8 9h2M8 12h2M8 15h2" />
-                      <path d="M17 8v8M13 12h8" />
-                    </svg>
-                  </button>
+                  {trackEditMode ? (
+                    <>
+                      <button
+                        type="button"
+                        className="lunac-music__liner-icon"
+                        title="添加到歌单"
+                        aria-label="添加到歌单"
+                        disabled={selectedEditPaths.length === 0}
+                        onClick={() => setAddToPlaylistsOpen(true)}
+                      >
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+                          <path d="M12 11v6M9 14h6" />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        className="lunac-music__liner-icon"
+                        title="从此歌单删除"
+                        aria-label="从此歌单删除"
+                        disabled={selectedEditPaths.length === 0}
+                        onClick={removeSelectedFromPlaylist}
+                      >
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+                          <path d="M9.5 13.5h5" />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        className="lunac-music__liner-icon"
+                        title="退出编辑态"
+                        aria-label="退出编辑态"
+                        onClick={exitTrackEditMode}
+                      >
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M5 12l5 5L20 7" />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        className="lunac-music__liner-icon lunac-music__liner-icon--danger"
+                        title="清空歌单并移除绑定目录"
+                        aria-label="清空歌单"
+                        disabled={filtered.length === 0}
+                        onClick={clearPlaylistTracks}
+                      >
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M4 7h16" />
+                          <path d="M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+                          <path d="M6 7l1 12a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-12" />
+                          <path d="M10 11v6M14 11v6" />
+                        </svg>
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="lunac-music__liner-icon"
+                        title="添加歌曲"
+                        aria-label="添加歌曲"
+                        onClick={() => setFolderPickerOpen(true)}
+                      >
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+                          <path d="M12 11v6M9 14h6" />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        className="lunac-music__liner-icon"
+                        title="刷新"
+                        aria-label="刷新"
+                        onClick={refreshList}
+                      >
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M20 11a8 8 0 1 0-2.3 5.7" />
+                          <path d="M20 4v7h-7" />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        className="lunac-music__liner-icon"
+                        title="编辑"
+                        aria-label="编辑"
+                        onClick={enterTrackEditMode}
+                      >
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M4 20h4l10-10-4-4L4 16z" />
+                          <path d="M14 6l4 4" />
+                        </svg>
+                      </button>
+                    </>
+                  )}
                 </div>
               </header>
 
               <div className="lunac-music__liner-meta">
                 <span>{filtered.length} 首</span>
                 <span>{activeQueue ? "歌单" : "曲库"}</span>
+                {trackEditMode ? <span>已选 {selectedEditPaths.length} 首</span> : null}
               </div>
 
-              <ul className="lunac-music__tracks" role="listbox" aria-label="曲目">
+              <ul className="lunac-music__tracks" role="listbox" aria-label="曲目" ref={trackListRef}>
                 {filtered.map((track, index) => (
                   <li key={`${index}:${track.path}`}>
                     <button
                       type="button"
                       role="option"
-                      aria-selected={selectedTrackPath === track.path}
+                      aria-selected={
+                        trackEditMode
+                          ? selectedEditPaths.includes(track.path)
+                          : selectedTrackPath === track.path
+                      }
                       className="lunac-music__track lunac-music-track"
                       data-active={playbackState.path === track.path ? "true" : "false"}
                       data-selected={selectedTrackPath === track.path ? "true" : "false"}
                       onClick={() => selectTrack(track)}
-                      onDoubleClick={() => playTrackAndCollapse(track)}
+                      onDoubleClick={() => {
+                        if (!trackEditMode) {
+                          playTrackAndCollapse(track);
+                        }
+                      }}
                       onContextMenu={(event) => {
                         event.preventDefault();
                         setMenu({ x: event.clientX, y: event.clientY, track });
                       }}
                     >
+                      {trackEditMode ? (
+                        <span
+                          className="lunac-music__track-check"
+                          data-checked={selectedEditPaths.includes(track.path) ? "true" : "false"}
+                          aria-hidden="true"
+                        >
+                          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                            <path d="M5 12l5 5L20 7" />
+                          </svg>
+                        </span>
+                      ) : null}
                       <span className="lunac-music__eq" aria-hidden="true">
                         <i />
                         <i />
@@ -1585,10 +2546,7 @@ export function MusicWindow({
                       className="lunac-music__lyrics-line"
                       data-active={index === activeLyric ? "true" : "false"}
                       data-near={Math.abs(index - activeLyric) === 1 ? "true" : "false"}
-                      onClick={() => {
-                        updatePlayback({ positionMs: line.timeMs });
-                        onSeek?.(line.timeMs);
-                      }}
+                      onClick={() => seekTo(line.timeMs)}
                     >
                       {line.text}
                     </button>
@@ -1619,8 +2577,7 @@ export function MusicWindow({
                   className="lunac-music__lyric-line"
                   data-active={index === activeLyric ? "true" : "false"}
                   onClick={() => {
-                    updatePlayback({ positionMs: line.timeMs });
-                    onSeek?.(line.timeMs);
+                    seekTo(line.timeMs);
                   }}
                 >
                   {line.text}
@@ -1639,12 +2596,15 @@ export function MusicWindow({
             type="range"
             min={0}
             max={Math.max(1, durationMs)}
-            value={Math.min(playbackState.positionMs, Math.max(1, durationMs))}
-            onChange={(event) => {
-              const next = Number(event.target.value);
-              updatePlayback({ positionMs: next });
-              onSeek?.(next);
-            }}
+            value={Math.min(
+              scrubPositionMs ?? playbackState.positionMs,
+              Math.max(1, durationMs),
+            )}
+            onChange={(event) => setScrubPositionMs(Number(event.target.value))}
+            onPointerUp={commitScrub}
+            onPointerCancel={commitScrub}
+            onKeyUp={commitScrub}
+            onBlur={commitScrub}
           />
           <div className="lunac-music__now">
             <span
@@ -1696,9 +2656,6 @@ export function MusicWindow({
             <button type="button" className="lunac-music__ctl" aria-label="下一首" onClick={() => stepTrack(1)}>
               <IconNext />
             </button>
-            <button type="button" className="lunac-music__ctl" aria-label="循环模式" onClick={cycleRepeat}>
-              {playbackState.mode === "repeat_one" ? <IconRepeatOne /> : <IconRepeat />}
-            </button>
             <button type="button" className="lunac-music__ctl" aria-label="停止" onClick={stop}>
               <IconStop />
             </button>
@@ -1716,7 +2673,7 @@ export function MusicWindow({
               max={1}
               step={0.01}
               value={playbackState.volume}
-              onChange={(event) => updatePlayback({ volume: Number(event.target.value) })}
+              onChange={(event) => changeVolume(Number(event.target.value))}
             />
             <button
               type="button"
@@ -1832,6 +2789,36 @@ export function MusicWindow({
           <button
             type="button"
             role="menuitem"
+            aria-haspopup="menu"
+            aria-expanded={addToPlaylistMenu ? "true" : "false"}
+            onClick={(event) => {
+              if (addToPlaylistMenu) {
+                setAddToPlaylistMenu(null);
+                return;
+              }
+              const rect = event.currentTarget.getBoundingClientRect();
+              setAddToPlaylistMenu({
+                x: rect.right + 6,
+                y: rect.top - 6,
+                query: "",
+              });
+            }}
+            onMouseEnter={(event) => {
+              if (addToPlaylistMenu) {
+                return;
+              }
+              const rect = event.currentTarget.getBoundingClientRect();
+              setAddToPlaylistMenu({ x: rect.right + 6, y: rect.top - 6, query: "" });
+            }}
+          >
+            添加到歌单
+            <span className="lunac-music__context-chevron" aria-hidden="true">
+              {"\u25B8"}
+            </span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
             onClick={() => {
               removeFromQueue(menu.track);
               setMenu(null);
@@ -1841,12 +2828,102 @@ export function MusicWindow({
           </button>
         </div>
       ) : null}
+
+      {menu && addToPlaylistMenu ? (
+        <div
+          ref={addToPlaylistMenuRef}
+          className="lunac-music__context-submenu"
+          role="menu"
+          aria-label="选择目标歌单"
+          style={{ left: addToPlaylistMenu.x, top: addToPlaylistMenu.y }}
+        >
+          <input
+            className="lunac-music__context-search"
+            type="search"
+            placeholder="搜索歌单"
+            aria-label="搜索歌单"
+            value={addToPlaylistMenu.query}
+            spellCheck={false}
+            onChange={(event) =>
+              setAddToPlaylistMenu((current) =>
+                current ? { ...current, query: event.target.value } : current,
+              )
+            }
+          />
+          <button
+            type="button"
+            role="menuitem"
+            className="lunac-music__context-create"
+            onClick={() => createPlaylistWithTrack(menu.track.path)}
+          >
+            + 新建歌单
+          </button>
+          {filteredQueues.length === 0 ? (
+            <p className="lunac-music__context-empty">还没有歌单，可先新建一个。</p>
+          ) : (
+            filteredQueues.map((queue) => {
+              const checked = queue.paths.includes(menu.track.path);
+              return (
+                <button
+                  key={queue.id}
+                  type="button"
+                  role="menuitem"
+                  className="lunac-music__context-playlist"
+                  aria-checked={checked}
+                  data-checked={checked ? "true" : "false"}
+                  onClick={() => toggleTrackInPlaylist(queue.id, menu.track.path)}
+                >
+                  <span className="lunac-music__context-name">{queue.name}</span>
+                  {checked ? (
+                    <span className="lunac-music__context-check" aria-hidden="true">
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <path d="M5 12l5 5L20 7" />
+                      </svg>
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })
+          )}
+        </div>
+      ) : null}
+
+      {playlistMenu ? (
+        <div
+          ref={playlistMenuRef}
+          className="lunac-music__context-menu"
+          role="menu"
+          aria-label="歌单操作"
+          style={{ left: playlistMenu.x, top: playlistMenu.y }}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => openPlaylistEditor(playlistMenu.playlistId)}
+          >
+            编辑歌单
+          </button>
+          {playlistMenu.playlistId === "" ? null : (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => deletePlaylist(playlistMenu.playlistId)}
+            >
+              删除歌单
+            </button>
+          )}
+        </div>
+      ) : null}
+
       <FilePickerModal
         open={folderPickerOpen}
-        title="添加音乐文件夹"
+        title="添加歌曲"
         initialPath={musicFolderPath}
         loadEntries={loadMusicPickerEntries}
         directoryMode
+        allowFolders
+        hideChooseCurrentButton
+        primaryActionLabel="添加"
         multiSelect={false}
         onClose={() => setFolderPickerOpen(false)}
         onAttach={(entries) => pickMusicFolder(entries[0])}
@@ -1862,6 +2939,50 @@ export function MusicWindow({
         pickMode="file"
         onClose={() => setCoverPickerOpen(false)}
         onAttach={(entries) => pickCoverImage(entries.find(isCoverImage) ?? entries[0])}
+      />
+      <FilePickerModal
+        open={editorFolderPickerOpen}
+        title="选择歌曲目录"
+        initialPath={editingPlaylist?.folder || musicFolderPath}
+        loadEntries={loadMusicPickerEntries}
+        directoryMode
+        allowFolders
+        hideChooseCurrentButton
+        primaryActionLabel="添加"
+        multiSelect={false}
+        onClose={() => setEditorFolderPickerOpen(false)}
+        onAttach={(entries) => pickEditorFolder(entries[0])}
+      />
+      <AddFolderModeModal
+        open={addFolderModeOpen}
+        folderPath={pendingAddFolder}
+        onPick={applyAddFolderMode}
+        onClose={() => {
+          setAddFolderModeOpen(false);
+          setPendingAddFolder("");
+        }}
+      />
+      <AddToPlaylistsModal
+        open={addToPlaylistsOpen}
+        trackPaths={selectedEditPaths}
+        playlists={queueList}
+        defaultCover={vinylCenterUrl}
+        onConfirm={confirmAddToPlaylists}
+        onClose={() => setAddToPlaylistsOpen(false)}
+      />
+      <PlaylistEditorModal
+        open={editingPlaylist !== null}
+        playlist={editingPlaylist}
+        allTracks={library}
+        defaultCover={vinylCenterUrl}
+        isAllLibrary={editingAllLibrary}
+        onPickCover={() => setCoverPickerOpen(true)}
+        onPickFolder={() => setEditorFolderPickerOpen(true)}
+        onSave={savePlaylistDraft}
+        onClose={() => {
+          setEditingPlaylist(null);
+          setEditingAllLibrary(false);
+        }}
       />
     </section>
   );

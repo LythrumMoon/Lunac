@@ -18,14 +18,29 @@ import {
   useMemo,
   useRef,
   useState,
+  type ComponentType,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 
 import {
+  globalAudioApi,
   normalizeTuningMeter,
   normalizeTuningState,
+  readDaemonTextFile,
   useTuningApi,
 } from "../../api/tuningClient";
+import { loadDaemonPickerEntries } from "../../api/daemonBridge";
+import {
+  audioStudioApi,
+  type AudioStudioApi,
+} from "../../api/audioStudioClient";
+import type {
+  FilePickerListing,
+  FilePickerModalProps,
+} from "../chat/FilePickerModal";
+import { MicVoiceprintPane } from "./MicVoiceprintPane";
+import { SoundboardVoiceFxPane } from "./SoundboardVoiceFxPane";
+import { SpatialAudioPane } from "./SpatialAudioPane";
 import "../../styles/tuning.css";
 
 export const TUNING_KINDS = [
@@ -46,6 +61,69 @@ export type TuningKind = (typeof TUNING_KINDS)[number];
 export const DEFAULT_FILTER_FREQS = [
   31, 62, 125, 250, 500, 1_000, 2_000, 4_000, 8_000, 16_000,
 ] as const;
+
+export type AudioRoutingMode = "internal" | "global";
+
+export interface GlobalOutputDevice {
+  id: string;
+  name: string;
+  isDefault?: boolean;
+}
+
+export type BufferProfile = "standard" | "low_latency";
+
+export interface GlobalAudioStatus {
+  mode: AudioRoutingMode;
+  vbcableInstalled: boolean;
+  cableInputName?: string | null;
+  cableOutputName?: string | null;
+  outputDevices: GlobalOutputDevice[];
+  selectedOutput?: string | null;
+  running: boolean;
+  error?: string | null;
+  /** Buffer policy forwarded to `POST /api/tuning/global/mode`. */
+  bufferProfile?: BufferProfile;
+  /** Round-trip latency reported by the routing engine probe. */
+  latencyMs?: number;
+  /** Buffer underruns (xruns) counted since the global engine started. */
+  underrunCount?: number;
+  inputSampleRate?: number;
+  outputSampleRate?: number;
+}
+
+/** One row of the headphone-FR prediction (`POST /api/tuning/fr-predict`). */
+export interface FrPredictionPoint {
+  freqHz: number;
+  headphoneDb: number;
+  eqDb: number;
+  predictedDb: number;
+}
+
+export const BUFFER_PROFILES: ReadonlyArray<{ id: BufferProfile; label: string }> = [
+  { id: "standard", label: "标准" },
+  { id: "low_latency", label: "低延迟" },
+];
+
+export type VbCableDownloadStage =
+  | "idle"
+  | "downloading"
+  | "extracting"
+  | "installing"
+  | "completed"
+  | "cancelled"
+  | "error";
+
+export interface VbCableDownloadProgress {
+  active: boolean;
+  stage: VbCableDownloadStage;
+  fileName: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  speedBytesPerSec: number;
+  vbcableInstalled: boolean;
+  error?: string | null;
+}
 
 const MAX_BANDS = 16;
 const MIN_FREQ = 20;
@@ -169,6 +247,26 @@ export interface TuningApi {
   getMeter?: () => Promise<TuningMeter>;
   importEapo?: (text: string) => Promise<{ state: TuningState; response?: TuningResponse }>;
   exportEapo?: () => Promise<string>;
+  /** Global / system-wide routing status (Virtual Audio Cable output). */
+  getGlobalStatus?: () => Promise<GlobalAudioStatus>;
+  /** Switch the DSP engine between the internal player and the system mixer. */
+  setGlobalMode?: (
+    mode: AudioRoutingMode,
+    outputDevice?: string,
+    bufferProfile?: BufferProfile,
+  ) => Promise<GlobalAudioStatus>;
+  /** Predict the headphone FR + EQ synergy curve from imported FR text. */
+  predictFrCurve?: (
+    frText: string,
+    includePreamp?: boolean,
+    includeShelves?: boolean,
+  ) => Promise<FrPredictionPoint[]>;
+  /** Kick off the VB-Cable driver download + install job. */
+  startVbCableDownload?: () => Promise<{ ok: boolean; started?: boolean }>;
+  /** Poll the live download / install progress. */
+  getVbCableProgress?: () => Promise<VbCableDownloadProgress>;
+  /** Cancel the running VB-Cable download job. */
+  cancelVbCableDownload?: () => Promise<{ ok: boolean; cancelled?: boolean }>;
 }
 
 export type TuningChannelTarget = "all" | "left" | "right";
@@ -251,6 +349,27 @@ export function clampUnit(value: number): number {
 
 export function clampStereoWidth(value: number): number {
   return Number.isFinite(value) ? Math.max(0, Math.min(2, value)) : 1;
+}
+
+/** Human readable download speed for the VB-Cable progress modal. */
+export function formatDownloadSpeed(bytesPerSec: number | undefined): string {
+  const value = bytesPerSec ?? 0;
+  if (!Number.isFinite(value) || value <= 0) {
+    return "0 B/s";
+  }
+  if (value < 1024) {
+    return `${Math.round(value)} B/s`;
+  }
+  return `${(value / (1024 * 1024)).toFixed(2)} MB/s`;
+}
+
+/** Megabyte count (1 MB = 1024 KB = 1048576 B) with one decimal. */
+export function formatMegabytes(bytes: number | undefined): string {
+  const value = bytes ?? 0;
+  if (!Number.isFinite(value) || value <= 0) {
+    return "0.0";
+  }
+  return (value / (1024 * 1024)).toFixed(1);
 }
 
 export const METER_FLOOR_DB = -60;
@@ -658,9 +777,19 @@ interface FrequencyResponsePanelProps {
   onBandChange: (index: number, patch: Partial<TuningFilter>) => void;
   onCommit: () => void;
   onClose: () => void;
+  /** Custom picker chunk; `null` until loaded. */
+  FrFilePicker?: ComponentType<FilePickerModalProps> | null;
+  /** Test seam: replaces picker + daemon read with a canned FR text. */
+  onPickFrFile?: () => string | null | Promise<string | null>;
+  /** Predict `headphone FR + EQ`; absent means that route is offline. */
+  onPredictFrCurve?: (
+    frText: string,
+    includePreamp: boolean,
+    includeShelves: boolean,
+  ) => Promise<FrPredictionPoint[]>;
 }
 
-function FrequencyResponsePanel({
+export function ResponseGraph({
   bands,
   state,
   probe,
@@ -668,10 +797,21 @@ function FrequencyResponsePanel({
   onBandChange,
   onCommit,
   onClose,
+  FrFilePicker,
+  onPickFrFile,
+  onPredictFrCurve,
 }: FrequencyResponsePanelProps) {
   const [includePreamp, setIncludePreamp] = useState(true);
   const [includeShelves, setIncludeShelves] = useState(true);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
+  const [frPoints, setFrPoints] = useState<FrPredictionPoint[]>([]);
+  const [frName, setFrName] = useState("");
+  const [frBusy, setFrBusy] = useState(false);
+  const [frError, setFrError] = useState<string | null>(null);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [showRawFr, setShowRawFr] = useState(true);
+  const [showEqCurve, setShowEqCurve] = useState(true);
+  const [showPredicted, setShowPredicted] = useState(true);
   const svgRef = useRef<SVGSVGElement | null>(null);
 
   const sampleRate = backend?.sampleRate ?? probe?.sampleRate ?? 48_000;
@@ -735,6 +875,72 @@ function FrequencyResponsePanel({
   const verticalGrid = [20, 50, 100, 200, 500, 1_000, 2_000, 5_000, 10_000, 20_000];
   const horizontalGrid = [-30, -20, -10, 0, 10, 20, 30];
 
+  const rawFrCurve = useMemo(
+    () => frPoints.map((point) => ({ freqHz: point.freqHz, db: point.headphoneDb })),
+    [frPoints],
+  );
+  const eqCurve = useMemo(
+    () => frPoints.map((point) => ({ freqHz: point.freqHz, db: point.eqDb })),
+    [frPoints],
+  );
+  const predictedCurve = useMemo(
+    () => frPoints.map((point) => ({ freqHz: point.freqHz, db: point.predictedDb })),
+    [frPoints],
+  );
+  const frLoaded = frPoints.length > 0;
+
+  const loadFrText = (text: string, name: string) => {
+    const trimmed = text.trim();
+    if (!trimmed) {
+      setFrError("FR 文件为空，请换一个 .txt 频响文件");
+      return;
+    }
+    if (!onPredictFrCurve) {
+      setFrError("当前离线，无法预测合成曲线");
+      return;
+    }
+    setFrBusy(true);
+    setFrError(null);
+    onPredictFrCurve(trimmed, includePreamp, includeShelves)
+      .then((next) => {
+        if (next.length === 0) {
+          setFrError("未能从该文件解析出频响点");
+          return;
+        }
+        setFrPoints(next);
+        setFrName(name);
+      })
+      .catch(() => setFrError("预测失败，请重新导入"))
+      .finally(() => setFrBusy(false));
+  };
+
+  const readPickedFr = async (path: string) => {
+    setFrBusy(true);
+    setFrError(null);
+    try {
+      const text = await readDaemonTextFile(path);
+      setFrBusy(false);
+      loadFrText(text, path.replace(/^.*[\\/]/, ""));
+    } catch {
+      setFrBusy(false);
+      setFrError("读取文件失败，请重试");
+    }
+  };
+
+  const pickFrFile = () => {
+    if (onPickFrFile) {
+      Promise.resolve(onPickFrFile())
+        .then((text) => {
+          if (typeof text === "string" && text.trim()) {
+            loadFrText(text, "耳机 FR");
+          }
+        })
+        .catch(() => setFrError("读取文件失败"));
+      return;
+    }
+    setPickerOpen(true);
+  };
+
   return (
     <div className="lunac-tuning__overlay" role="dialog" aria-modal="true" aria-label="频响曲线">
       <section className="lunac-tuning__graph-panel">
@@ -759,6 +965,71 @@ function FrequencyResponsePanel({
           </button>
         </header>
 
+        <div className="lunac-tuning__graph-tools">
+          <button
+            type="button"
+            className="lunac-tuning__mini-button"
+            aria-label="导入耳机 FR"
+            disabled={frBusy}
+            onClick={pickFrFile}
+          >
+            {frBusy ? "解析中" : "导入耳机 FR"}
+          </button>
+          {frLoaded ? (
+            <button
+              type="button"
+              className="lunac-tuning__mini-button"
+              aria-label="清除 FR"
+              onClick={() => {
+                setFrPoints([]);
+                setFrName("");
+                setFrError(null);
+              }}
+            >
+              清除 FR
+            </button>
+          ) : null}
+          {frLoaded ? (
+            <>
+              <label className="lunac-tuning__check">
+                <input
+                  type="checkbox"
+                  aria-label="原始耳机 FR"
+                  checked={showRawFr}
+                  onChange={(event) => setShowRawFr(event.target.checked)}
+                />
+                <span>原始耳机 FR</span>
+              </label>
+              <label className="lunac-tuning__check">
+                <input
+                  type="checkbox"
+                  aria-label="EQ 曲线"
+                  checked={showEqCurve}
+                  onChange={(event) => setShowEqCurve(event.target.checked)}
+                />
+                <span>EQ 曲线</span>
+              </label>
+              <label className="lunac-tuning__check">
+                <input
+                  type="checkbox"
+                  aria-label="预测合成曲线"
+                  checked={showPredicted}
+                  onChange={(event) => setShowPredicted(event.target.checked)}
+                />
+                <span>预测合成曲线</span>
+              </label>
+              <span className="lunac-tuning__graph-source" data-testid="tuning-fr-source">
+                {frName}
+              </span>
+            </>
+          ) : null}
+          {frError ? (
+            <span className="lunac-tuning__graph-error" role="status">
+              {frError}
+            </span>
+          ) : null}
+        </div>
+
         <div className="lunac-tuning__graph-body">
           <svg
             ref={svgRef}
@@ -770,9 +1041,9 @@ function FrequencyResponsePanel({
           >
             <defs>
               <linearGradient id="lunac-tuning-curve" x1="0%" y1="0%" x2="100%" y2="0%">
-                <stop offset="0%" stopColor="#7f93aa" />
-                <stop offset="55%" stopColor="#dce2ea" />
-                <stop offset="100%" stopColor="#9bb0c7" />
+                <stop offset="0%" stopColor="var(--lunac-tuning-slate)" />
+                <stop offset="55%" stopColor="var(--lunac-tuning-silver)" />
+                <stop offset="100%" stopColor="var(--lunac-tuning-slate-light)" />
               </linearGradient>
               <filter id="lunac-tuning-glow" x="-20%" y="-40%" width="140%" height="180%">
                 <feGaussianBlur stdDeviation="3" result="blur" />
@@ -842,6 +1113,28 @@ function FrequencyResponsePanel({
               filter="url(#lunac-tuning-glow)"
             />
 
+            {frLoaded && showRawFr ? (
+              <path
+                d={graphPath(rawFrCurve)}
+                className="lunac-tuning__graph-curve lunac-tuning__graph-curve--raw"
+                data-testid="tuning-curve-raw-fr"
+              />
+            ) : null}
+            {frLoaded && showEqCurve ? (
+              <path
+                d={graphPath(eqCurve)}
+                className="lunac-tuning__graph-curve lunac-tuning__graph-curve--eq"
+                data-testid="tuning-curve-eq"
+              />
+            ) : null}
+            {frLoaded && showPredicted ? (
+              <path
+                d={graphPath(predictedCurve)}
+                className="lunac-tuning__graph-curve lunac-tuning__graph-curve--predicted"
+                data-testid="tuning-curve-predicted"
+              />
+            ) : null}
+
             {bands.map((filter, index) => (
               <g key={filter.id}>
                 <circle
@@ -888,6 +1181,27 @@ function FrequencyResponsePanel({
           </footer>
         </div>
       </section>
+
+      {FrFilePicker ? (
+        <FrFilePicker
+          open={pickerOpen}
+          title="导入耳机 FR"
+          initialPath="~/Downloads"
+          loadEntries={loadTuningPickerEntries}
+          directoryMode={false}
+          multiSelect={false}
+          allowFolders={false}
+          pickMode="file"
+          onClose={() => setPickerOpen(false)}
+          onAttach={(entries) => {
+            const entry = entries[0];
+            setPickerOpen(false);
+            if (entry?.path) {
+              void readPickedFr(entry.path);
+            }
+          }}
+        />
+      ) : null}
     </div>
   );
 }
@@ -1527,6 +1841,65 @@ function EapoPanel({
   );
 }
 
+/** Poll interval for the live VB-Cable download progress modal. */
+export const VBCABLE_POLL_MS = 350;
+
+const EMPTY_VBCABLE_PROGRESS: VbCableDownloadProgress = {
+  active: false,
+  stage: "idle",
+  fileName: "",
+  downloadedBytes: 0,
+  totalBytes: 0,
+  percent: 0,
+  speedBytesPerSec: 0,
+  vbcableInstalled: false,
+  error: null,
+};
+
+/** Directory listing for the headphone-FR picker, served by the daemon fs core. */
+async function loadTuningPickerEntries(path: string): Promise<FilePickerListing> {
+  return loadDaemonPickerEntries(path);
+}
+
+/** Lazily loaded custom picker chunk (the console never waits on it). */
+export const loadTuningFilePicker = (): Promise<{
+  FilePickerModal: ComponentType<FilePickerModalProps>;
+}> => import("../chat/FilePickerModal");
+
+export function globalBridgeApi(): Partial<TuningApi> | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  const loader = window.lunac?.getDaemon;
+  if (typeof loader !== "function") {
+    return null;
+  }
+  return {
+    getGlobalStatus: () => globalAudioApi.getGlobalStatus(),
+    setGlobalMode: (mode, outputDevice, bufferProfile) =>
+      globalAudioApi.setGlobalMode(mode, outputDevice, bufferProfile),
+    predictFrCurve: (frText, includePreamp, includeShelves) =>
+      globalAudioApi.predictFrCurve(frText, includePreamp, includeShelves),
+    startVbCableDownload: () => globalAudioApi.startVbCableDownload(),
+    async getVbCableProgress() {
+      try {
+        return await globalAudioApi.getVbCableProgress();
+      } catch {
+        return { ...EMPTY_VBCABLE_PROGRESS };
+      }
+    },
+    cancelVbCableDownload: () => globalAudioApi.cancelVbCableDownload(),
+  };
+}
+
+function hasGlobalBridge(value: Partial<TuningApi> | null | undefined): boolean {
+  return Boolean(
+    value &&
+      typeof value.getGlobalStatus === "function" &&
+      typeof value.setGlobalMode === "function",
+  );
+}
+
 export interface TuningWindowProps {
   initialState?: TuningState;
   presets?: TuningPreset[];
@@ -1540,6 +1913,28 @@ export interface TuningWindowProps {
   onApplyPreset?: (id: string) => void;
   onProbe?: () => void | TuningProbe | Promise<TuningProbe>;
   onClose?: () => void;
+  /** Read a headphone FR text file for the frequency response graph. */
+  onPickFrFile?: () => string | null | Promise<string | null>;
+  /**
+   * A1-A4 daemon adapter for the spatial / mic / soundboard sub-tabs. Defaults
+   * to the real `audioStudioApi`; tests inject a mock here.
+   */
+  studioApi?: Partial<AudioStudioApi>;
+}
+
+/** One functional area of the tuning window (roadmap A1-A4). */
+export type TuningSubTab = "output" | "spatial" | "mic" | "soundboard";
+
+export const TUNING_SUB_TABS: ReadonlyArray<{ id: TuningSubTab; label: string }> = [
+  { id: "output", label: "输出调音" },
+  { id: "spatial", label: "空间音效 7.1" },
+  { id: "mic", label: "麦克风与声纹" },
+  { id: "soundboard", label: "音效板与变声" },
+];
+
+/** Merge an injected A1-A4 adapter over the real daemon client. */
+function resolveStudioApi(override?: Partial<AudioStudioApi>): AudioStudioApi {
+  return override ? { ...audioStudioApi, ...override } : audioStudioApi;
 }
 
 export function TuningWindow({
@@ -1555,9 +1950,18 @@ export function TuningWindow({
   onApplyPreset,
   onProbe,
   onClose,
+  onPickFrFile,
+  studioApi,
 }: TuningWindowProps) {
   const automaticApi = useTuningApi(autoConnect && api === undefined);
   const activeApi = api === undefined ? automaticApi : api;
+  const firstApi = api === undefined ? null : api;
+  const audioApi: Partial<TuningApi> | null =
+    (firstApi && hasGlobalBridge(firstApi) ? firstApi : null) ??
+    (automaticApi && hasGlobalBridge(automaticApi) ? automaticApi : null) ??
+    globalBridgeApi();
+  const audioApiRef = useRef<Partial<TuningApi> | null>(audioApi);
+  audioApiRef.current = audioApi;
 
   const [state, setState] = useState<TuningState>(initialState);
   const [presetRows, setPresetRows] = useState<TuningPreset[]>(() =>
@@ -1579,9 +1983,29 @@ export function TuningWindow({
   const [eapoResult, setEapoResult] = useState("");
   const [eapoBusy, setEapoBusy] = useState(false);
   const [eapoError, setEapoError] = useState<string | null>(null);
+  const [audioMode, setAudioMode] = useState<AudioRoutingMode>("internal");
+  const [globalStatus, setGlobalStatus] = useState<GlobalAudioStatus | null>(null);
+  const [vbcablePromptOpen, setVbcablePromptOpen] = useState(false);
+  const [downloadOpen, setDownloadOpen] = useState(false);
+  const [downloadProgress, setDownloadProgress] =
+    useState<VbCableDownloadProgress | null>(null);
+  const [deviceMenuOpen, setDeviceMenuOpen] = useState(false);
+  const [filePicker, setFilePicker] = useState<{
+    FilePickerModal: ComponentType<FilePickerModalProps>;
+  } | null>(null);
+  const [subTab, setSubTab] = useState<TuningSubTab>("output");
+  const activeStudioApi = useMemo(
+    () => resolveStudioApi(studioApi),
+    [studioApi],
+  );
 
   const stateRef = useRef(state);
   stateRef.current = state;
+  const audioModeRef = useRef<AudioRoutingMode>("internal");
+  audioModeRef.current = audioMode;
+  const downloadPoll = useRef<number | null>(null);
+  const downloadApplied = useRef(false);
+  const deviceMenuRef = useRef<HTMLDivElement | null>(null);
   const apiRef = useRef<TuningApi | null>(activeApi);
   apiRef.current = activeApi;
   const commitTimer = useRef<number | null>(null);
@@ -1648,9 +2072,66 @@ export function TuningWindow({
       if (commitTimer.current !== null) {
         window.clearTimeout(commitTimer.current);
       }
+      if (downloadPoll.current !== null) {
+        window.clearInterval(downloadPoll.current);
+        downloadPoll.current = null;
+      }
     },
     [],
   );
+
+  useEffect(() => {
+    const client = audioApiRef.current;
+    if (!client?.getGlobalStatus) {
+      return;
+    }
+    let cancelled = false;
+    client
+      .getGlobalStatus()
+      .then((status) => {
+        if (cancelled) {
+          return;
+        }
+        setGlobalStatus(status);
+        setAudioMode(status.mode);
+        audioModeRef.current = status.mode;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeApi]);
+
+  useEffect(() => {
+    if (!graphOpen || filePicker) {
+      return;
+    }
+    let cancelled = false;
+    loadTuningFilePicker()
+      .then((chunk) => {
+        if (!cancelled) {
+          setFilePicker({ FilePickerModal: chunk.FilePickerModal });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [graphOpen, filePicker]);
+
+  useEffect(() => {
+    if (!deviceMenuOpen) {
+      return;
+    }
+    const dismiss = (event: globalThis.MouseEvent) => {
+      if (deviceMenuRef.current?.contains(event.target as Node)) {
+        return;
+      }
+      setDeviceMenuOpen(false);
+    };
+    document.addEventListener("mousedown", dismiss);
+    return () => document.removeEventListener("mousedown", dismiss);
+  }, [deviceMenuOpen]);
 
   useEffect(() => {
     if (!graphOpen || !activeApi) {
@@ -1836,6 +2317,177 @@ export function TuningWindow({
       return;
     }
     applyState({ ...DEFAULT_TUNING, enabled: stateRef.current.enabled }, true);
+  };
+
+  const syncChainToGlobal = () => {
+    flushCommit(stateRef.current);
+  };
+
+  const activateGlobal = (outputDevice?: string, bufferProfile?: BufferProfile) => {
+    const client = audioApiRef.current;
+    setAudioMode("global");
+    audioModeRef.current = "global";
+    if (!client?.setGlobalMode) {
+      syncChainToGlobal();
+      return;
+    }
+    const call =
+      outputDevice === undefined && bufferProfile === undefined
+        ? client.setGlobalMode("global")
+        : client.setGlobalMode("global", outputDevice, bufferProfile);
+    call
+      .then((next) => {
+        setGlobalStatus(next);
+        setAudioMode(next.mode);
+        audioModeRef.current = next.mode;
+        setStatus("online");
+        syncChainToGlobal();
+      })
+      .catch(() => {
+        setAudioMode("internal");
+        audioModeRef.current = "internal";
+      });
+  };
+
+  /** Physical output device / buffer profile switches inside global mode. */
+  const switchGlobalOutput = (
+    outputDevice?: string,
+    bufferProfile?: BufferProfile,
+  ) => {
+    setDeviceMenuOpen(false);
+    const chosen = bufferProfile ?? globalStatus?.bufferProfile ?? "standard";
+    setGlobalStatus((current) =>
+      current
+        ? {
+            ...current,
+            mode: "global",
+            selectedOutput: outputDevice ?? current.selectedOutput ?? null,
+            bufferProfile: chosen,
+          }
+        : current,
+    );
+    const client = audioApiRef.current;
+    if (!client?.setGlobalMode) {
+      return;
+    }
+    client
+      .setGlobalMode("global", outputDevice ?? undefined, chosen)
+      .then((next) => {
+        setGlobalStatus(next);
+        setAudioMode(next.mode);
+        audioModeRef.current = next.mode;
+      })
+      .catch(() => {});
+  };
+
+  const stopDownloadPolling = () => {
+    if (downloadPoll.current !== null) {
+      window.clearInterval(downloadPoll.current);
+      downloadPoll.current = null;
+    }
+  };
+
+  const closeDownloadModal = () => {
+    stopDownloadPolling();
+    setDownloadOpen(false);
+    setDownloadProgress(null);
+  };
+
+  const finishDownload = () => {
+    stopDownloadPolling();
+    downloadApplied.current = true;
+    setDownloadOpen(false);
+    setDownloadProgress(null);
+    setAudioMode("global");
+    audioModeRef.current = "global";
+    // Re-activate with the freshly installed virtual cable so the chain keeps
+    // flowing through the daemon in global mode.
+    activateGlobal();
+  };
+
+  const pollDownload = () => {
+    const client = audioApiRef.current;
+    stopDownloadPolling();
+    downloadPoll.current = window.setInterval(() => {
+      client
+        ?.getVbCableProgress?.()
+        .then((progress) => {
+          setDownloadProgress(progress);
+          if (progress.stage === "completed" && !downloadApplied.current) {
+            finishDownload();
+            return;
+          }
+          if (
+            progress.stage === "error" ||
+            progress.stage === "cancelled"
+          ) {
+            stopDownloadPolling();
+          }
+        })
+        .catch(() => {});
+    }, VBCABLE_POLL_MS);
+  };
+
+  const startDownload = () => {
+    const client = audioApiRef.current;
+    if (!client?.startVbCableDownload) {
+      return;
+    }
+    downloadApplied.current = false;
+    setVbcablePromptOpen(false);
+    setDownloadOpen(true);
+    setDownloadProgress({ ...EMPTY_VBCABLE_PROGRESS, active: true, stage: "downloading" });
+    client.startVbCableDownload().catch(() => {});
+    pollDownload();
+  };
+
+  const cancelDownload = () => {
+    audioApiRef.current?.cancelVbCableDownload?.().catch(() => {});
+    closeDownloadModal();
+    setAudioMode("internal");
+    audioModeRef.current = "internal";
+  };
+
+  const retryDownload = () => {
+    startDownload();
+  };
+
+  const selectInternal = (): Promise<void> => {
+    const client = audioApiRef.current;
+    setAudioMode("internal");
+    audioModeRef.current = "internal";
+    if (!client?.setGlobalMode) {
+      return Promise.resolve();
+    }
+    return client
+      .setGlobalMode("internal")
+      .then((next) => {
+        setGlobalStatus(next);
+        setAudioMode(next.mode);
+        audioModeRef.current = next.mode;
+      })
+      .catch(() => {});
+  };
+
+  const selectGlobal = () => {
+    const client = audioApiRef.current;
+    if (!client?.getGlobalStatus) {
+      activateGlobal();
+      return;
+    }
+    client
+      .getGlobalStatus()
+      .then((status) => {
+        setGlobalStatus(status);
+        if (status.vbcableInstalled) {
+          // Switching modes only: keep the trailing args out of the call so the
+          // daemon falls back to its own current device / buffer profile.
+          activateGlobal();
+          return;
+        }
+        setVbcablePromptOpen(true);
+      })
+      .catch(() => setVbcablePromptOpen(true));
   };
 
   const nudgeAll = (delta: number) => {
@@ -2048,6 +2700,15 @@ export function TuningWindow({
   const statusLabel =
     status === "online" ? "实时" : status === "loading" ? "连接中" : "离线预览";
 
+  const activeBufferProfile: BufferProfile = globalStatus?.bufferProfile ?? "standard";
+  const selectedDevice =
+    globalStatus?.outputDevices.find(
+      (device) => device.id === globalStatus.selectedOutput,
+    ) ??
+    globalStatus?.outputDevices.find((device) => device.isDefault) ??
+    globalStatus?.outputDevices[0] ??
+    null;
+
   return (
     <section
       className="lunac-tuning"
@@ -2079,6 +2740,167 @@ export function TuningWindow({
         </header>
       ) : null}
 
+      <div
+        className="lunac-tuning__subtabs"
+        role="tablist"
+        aria-label="调音功能区"
+        data-testid="tuning-subtabs"
+      >
+        {TUNING_SUB_TABS.map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            role="tab"
+            id={`lunac-tuning-subtab-${tab.id}`}
+            aria-selected={subTab === tab.id}
+            aria-controls={`lunac-tuning-subpanel-${tab.id}`}
+            className="lunac-tuning__subtab"
+            data-active={subTab === tab.id ? "true" : "false"}
+            data-testid={`tuning-subtab-${tab.id}`}
+            onClick={() => setSubTab(tab.id)}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
+      <div className="lunac-tuning__mode-bar">
+        <span className="lunac-tuning__mode-label">
+          音频模式
+          <em>Audio Routing</em>
+        </span>
+        <div
+          className="lunac-tuning__mode-switch"
+          role="radiogroup"
+          aria-label="音频模式"
+          data-mode={audioMode}
+          data-testid="tuning-mode-switch"
+        >
+          <button
+            type="button"
+            role="radio"
+            aria-label="内部"
+            aria-checked={audioMode === "internal"}
+            className="lunac-tuning__mode-option"
+            data-active={audioMode === "internal" ? "true" : "false"}
+            onClick={selectInternal}
+          >
+            内部
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-label="全局"
+            aria-checked={audioMode === "global"}
+            className="lunac-tuning__mode-option"
+            data-active={audioMode === "global" ? "true" : "false"}
+            onClick={selectGlobal}
+          >
+            全局
+          </button>
+        </div>
+        <span className="lunac-tuning__mode-hint" data-testid="tuning-mode-hint">
+          {audioMode === "global"
+            ? `系统全局 · ${globalStatus?.cableOutputName ?? "VB-Cable 路由"}`
+            : "Lunac 播放器 · 内部 DSP"}
+        </span>
+        {audioMode === "global" && (globalStatus?.outputDevices.length ?? 0) > 0 ? (
+          <>
+            <div
+              className="lunac-tuning__device-picker"
+              ref={deviceMenuRef}
+              data-testid="tuning-output-picker"
+            >
+              <button
+                type="button"
+                className="lunac-tuning__device-button"
+                aria-label="目标输出设备"
+                aria-haspopup="listbox"
+                aria-expanded={deviceMenuOpen}
+                onClick={() => setDeviceMenuOpen((open) => !open)}
+              >
+                <span className="lunac-tuning__device-name">
+                  {selectedDevice?.name ?? "选择输出设备"}
+                </span>
+                <svg
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                  className="lunac-tuning__chevron"
+                >
+                  <path d="M6 9l6 6 6-6" />
+                </svg>
+              </button>
+              {deviceMenuOpen ? (
+                <div
+                  className="lunac-tuning__device-menu"
+                  role="listbox"
+                  aria-label="目标输出设备列表"
+                >
+                  {globalStatus?.outputDevices.map((device) => (
+                    <button
+                      key={device.id}
+                      type="button"
+                      role="option"
+                      aria-selected={device.id === globalStatus?.selectedOutput}
+                      aria-label={device.name}
+                      className="lunac-tuning__device-option"
+                      data-active={
+                        device.id === globalStatus?.selectedOutput ? "true" : "false"
+                      }
+                      onClick={() =>
+                        switchGlobalOutput(
+                          device.id,
+                          globalStatus?.bufferProfile ?? "standard",
+                        )
+                      }
+                    >
+                      <span>{device.name}</span>
+                      {device.isDefault ? (
+                        <em className="lunac-tuning__device-tag">默认</em>
+                      ) : null}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+            <div
+              className="lunac-tuning__buffer-switch"
+              role="radiogroup"
+              aria-label="音频缓冲模式"
+              data-testid="tuning-buffer-switch"
+            >
+              {BUFFER_PROFILES.map((profile) => (
+                <button
+                  key={profile.id}
+                  type="button"
+                  role="radio"
+                  aria-label={profile.label}
+                  aria-checked={activeBufferProfile === profile.id}
+                  className="lunac-tuning__buffer-option"
+                  data-active={activeBufferProfile === profile.id ? "true" : "false"}
+                  onClick={() =>
+                    switchGlobalOutput(
+                      globalStatus?.selectedOutput ?? undefined,
+                      profile.id,
+                    )
+                  }
+                >
+                  {profile.label}
+                </button>
+              ))}
+            </div>
+            <span className="lunac-tuning__telemetry" data-testid="tuning-latency-badge">
+              {`${Math.round(globalStatus?.latencyMs ?? 0)} ms`}
+            </span>
+            <span className="lunac-tuning__telemetry" data-testid="tuning-underrun-badge">
+              {`断流 ${globalStatus?.underrunCount ?? 0}`}
+            </span>
+          </>
+        ) : null}
+      </div>
+
+      {subTab === "output" ? (
+      <>
       <div className="lunac-tuning__master" aria-label="总控">
         <div className="lunac-tuning__master-sliders">
           {(
@@ -2135,16 +2957,6 @@ export function TuningWindow({
             );
           })}
         </div>
-
-        {activeApi?.getMeter && state.enabled ? (
-          <div className="lunac-tuning__meter-slot">
-            <LiveMeter
-              meter={meter}
-              autoPreamp={Boolean(state.autoPreamp)}
-              onToggleAutoPreamp={toggleAutoPreamp}
-            />
-          </div>
-        ) : null}
 
         <div className="lunac-tuning__master-power">
           <button
@@ -2466,8 +3278,57 @@ export function TuningWindow({
         </aside>
       </div>
 
+      {/* 实时电平表：DSP 开关打开后的音量显示区域放到底部整宽行（2026-12-09 用户口径） */}
+      {activeApi?.getMeter && state.enabled ? (
+        <div className="lunac-tuning__meter-slot">
+          <LiveMeter
+            meter={meter}
+            autoPreamp={Boolean(state.autoPreamp)}
+            onToggleAutoPreamp={toggleAutoPreamp}
+          />
+        </div>
+      ) : null}
+      </>
+      ) : null}
+
+      {subTab === "spatial" ? (
+        <div
+          className="lunac-tuning__subpanel"
+          role="tabpanel"
+          id="lunac-tuning-subpanel-spatial"
+          aria-labelledby="lunac-tuning-subtab-spatial"
+        >
+          <SpatialAudioPane api={activeStudioApi} />
+        </div>
+      ) : null}
+
+      {subTab === "mic" ? (
+        <div
+          className="lunac-tuning__subpanel"
+          role="tabpanel"
+          id="lunac-tuning-subpanel-mic"
+          aria-labelledby="lunac-tuning-subtab-mic"
+        >
+          <MicVoiceprintPane
+            api={activeStudioApi}
+            onPauseGlobalOutput={selectInternal}
+          />
+        </div>
+      ) : null}
+
+      {subTab === "soundboard" ? (
+        <div
+          className="lunac-tuning__subpanel"
+          role="tabpanel"
+          id="lunac-tuning-subpanel-soundboard"
+          aria-labelledby="lunac-tuning-subtab-soundboard"
+        >
+          <SoundboardVoiceFxPane api={activeStudioApi} />
+        </div>
+      ) : null}
+
       {graphOpen ? (
-        <FrequencyResponsePanel
+        <ResponseGraph
           bands={targetBands}
           state={state}
           probe={probe}
@@ -2475,6 +3336,11 @@ export function TuningWindow({
           onBandChange={setBand}
           onCommit={() => flushCommit(stateRef.current)}
           onClose={() => setGraphOpen(false)}
+          FrFilePicker={filePicker?.FilePickerModal ?? null}
+          onPickFrFile={onPickFrFile}
+          onPredictFrCurve={
+            audioApi?.predictFrCurve ?? activeApi?.predictFrCurve ?? undefined
+          }
         />
       ) : null}
 
@@ -2487,6 +3353,118 @@ export function TuningWindow({
           onPhase2Change={changePhase2}
           onClose={() => setEffectsOpen(false)}
         />
+      ) : null}
+
+      {vbcablePromptOpen ? (
+        <div
+          className="lunac-tuning__overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label="未检测到虚拟声卡驱动"
+        >
+          <section className="lunac-tuning__overlay-card">
+            <header className="lunac-tuning__panel-head">
+              <div>
+                <span className="lunac-tuning__kicker">VIRTUAL AUDIO CABLE</span>
+                <strong>未检测到虚拟声卡驱动</strong>
+              </div>
+            </header>
+            <p className="lunac-tuning__overlay-text">
+              系统全局模式需要 VB-Audio Virtual Cable 接管系统混音输出。可以让 Lunac
+              自动下载并安装驱动，稍后重启播放器即可生效。
+            </p>
+            <div className="lunac-tuning__overlay-actions">
+              <button
+                type="button"
+                className="lunac-tuning__mini-button"
+                aria-label="取消开启"
+                onClick={() => {
+                  setVbcablePromptOpen(false);
+                  setAudioMode("internal");
+                  audioModeRef.current = "internal";
+                }}
+              >
+                取消开启
+              </button>
+              <button
+                type="button"
+                className="lunac-tuning__glass-button lunac-tuning__glass-button--accent"
+                aria-label="自动下载"
+                onClick={startDownload}
+              >
+                自动下载
+              </button>
+            </div>
+          </section>
+        </div>
+      ) : null}
+
+      {downloadOpen ? (
+        <div
+          className="lunac-tuning__overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label="正在下载虚拟声卡驱动"
+        >
+          <section className="lunac-tuning__overlay-card">
+            <header className="lunac-tuning__panel-head">
+              <div>
+                <span className="lunac-tuning__kicker">DRIVER DOWNLOAD</span>
+                <strong>正在下载虚拟声卡驱动</strong>
+              </div>
+            </header>
+            <span className="lunac-tuning__vbcable-file" data-testid="tuning-vbcable-file">
+              {downloadProgress?.fileName || "VBCABLE_Driver_Pack.zip"}
+            </span>
+            <div
+              className="lunac-tuning__vbcable-track"
+              role="progressbar"
+              aria-label="驱动下载进度"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.round(downloadProgress?.percent ?? 0)}
+              data-testid="tuning-vbcable-progress"
+            >
+              <span
+                className="lunac-tuning__vbcable-fill"
+                style={{ width: `${Math.round(downloadProgress?.percent ?? 0)}%` }}
+              />
+            </div>
+            <div className="lunac-tuning__vbcable-meta">
+              <span data-testid="tuning-vbcable-percent">
+                {`${Math.round(downloadProgress?.percent ?? 0)}%`}
+              </span>
+              <span data-testid="tuning-vbcable-speed">
+                {formatDownloadSpeed(downloadProgress?.speedBytesPerSec ?? 0)}
+              </span>
+              <span>
+                {`${formatMegabytes(downloadProgress?.downloadedBytes ?? 0)} / ${formatMegabytes(
+                  downloadProgress?.totalBytes ?? 0,
+                )} MB`}
+              </span>
+            </div>
+            <div className="lunac-tuning__overlay-actions">
+              <button
+                type="button"
+                className="lunac-tuning__mini-button"
+                aria-label="取消下载"
+                onClick={cancelDownload}
+              >
+                取消下载
+              </button>
+              {downloadProgress?.stage === "error" ? (
+                <button
+                  type="button"
+                  className="lunac-tuning__glass-button lunac-tuning__glass-button--accent"
+                  aria-label="重试下载"
+                  onClick={retryDownload}
+                >
+                  重试下载
+                </button>
+              ) : null}
+            </div>
+          </section>
+        </div>
       ) : null}
 
       {eapoMode ? (

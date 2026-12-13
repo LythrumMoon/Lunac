@@ -3892,8 +3892,29 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
   }, [recordingHotkey, commitHotkey]);
 
   const checkUpdate = () => {
-    setStatusNote("已是最新版本 2.0.0");
-    window.setTimeout(() => setStatusNote(""), 1800);
+    const bridge = window.lunac as
+      | { checkUpdate?: () => Promise<{ latest?: boolean; version?: string } | null> }
+      | undefined;
+    const request = bridge?.checkUpdate;
+    if (!request) {
+      // No update service is wired yet. Say so instead of claiming a version.
+      setStatusNote("当前版本暂未接入在线更新检查");
+      window.setTimeout(() => setStatusNote(""), 2400);
+      return;
+    }
+    setStatusNote("正在检查更新...");
+    void request()
+      .then((result) => {
+        if (result?.latest) {
+          setStatusNote(result.version ? `已是最新版本 ${result.version}` : "已是最新版本");
+        } else if (result?.version) {
+          setStatusNote(`发现新版本 ${result.version}`);
+        } else {
+          setStatusNote("已完成更新检查");
+        }
+      })
+      .catch(() => setStatusNote("更新检查未能完成，请检查网络后重试"))
+      .finally(() => window.setTimeout(() => setStatusNote(""), 2400));
   };
 
   const toggleAutoUpdate = () => {
@@ -3942,7 +3963,6 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
         <div className="lunac-settings-open-row">
           <span className="lunac-settings-row__label">更新</span>
           <span className="lunac-settings-row__actions">
-            <span className="lunac-settings-version">当前版本 2.0.0</span>
             <button type="button" className="lunac-settings-pill-btn" onClick={checkUpdate}>
               检查更新
             </button>
@@ -3957,10 +3977,19 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
           </span>
         </label>
 
-        <div className="lunac-settings-open-row lunac-settings-open-row--spaced">
-          <span className="lunac-settings-row__label">数据目录</span>
-          <span className="lunac-settings-version">{dataDir || "当前安装目录"}</span>
-        </div>
+        <details className="lunac-settings-details">
+          <summary>详情与开发者信息</summary>
+          <div className="lunac-settings-details__body">
+            <div className="lunac-settings-open-row">
+              <span className="lunac-settings-row__label">当前版本</span>
+              <span className="lunac-settings-version">2.0.0</span>
+            </div>
+            <div className="lunac-settings-open-row">
+              <span className="lunac-settings-row__label">数据目录</span>
+              <span className="lunac-settings-version">{dataDir || "当前安装目录"}</span>
+            </div>
+          </div>
+        </details>
         {statusNote ? <div className="lunac-settings-note">{statusNote}</div> : null}
       </div>
     </section>
