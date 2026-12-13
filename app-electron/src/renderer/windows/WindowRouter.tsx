@@ -14,8 +14,19 @@ import {
   type UniversalSearchItem,
 } from "../components/UniversalSearch";
 import { AdvisoryStore } from "../stores/advisoryStore";
-import { fileChangesFromTool } from "../stores/chatStore";
-import type { AgentFileChange, ChatSessionMeta } from "../stores/chatStore";
+import {
+  appendTimelineFileChange,
+  appendTimelineThinking,
+  demoteFinalAnswerToStepNote,
+  fileChangesFromTool,
+  sortTimelineSteps,
+  upsertTimelineAction,
+} from "../stores/chatStore";
+import type {
+  AgentFileChange,
+  ChatSessionMeta,
+  TimelineStep,
+} from "../stores/chatStore";
 import {
   advisoryFromAgentEvent,
   type AdvisoryInput,
@@ -27,6 +38,7 @@ import {
   agentEventPatch,
   appendStreamedText,
   approvalRequestFromControl,
+  eventHasToolUse,
   LEGACY_ATTACHMENT_HEADER,
   legacyTextDelta,
   mergeChatActions,
@@ -213,6 +225,70 @@ export function tokenTotalsFromAgentEvent(ev: Record<string, unknown>): {
 }
 
 /**
+ * Rebuild the atomic timeline persisted on a `chat.db` turn. Unreadable rows
+ * are dropped instead of aborting the whole restore; legacy turns written
+ * before Wave 5.2 simply have no `timelineSteps` and fall back to the old
+ * thinking / actions rendering.
+ */
+function timelineStepsFromHistory(value: unknown): TimelineStep[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  const steps: TimelineStep[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object") {
+      continue;
+    }
+    const record = entry as Record<string, unknown>;
+    const seq = Number(record.seq);
+    if (!Number.isFinite(seq)) {
+      continue;
+    }
+    if (record.kind === "thinking" && typeof record.text === "string" && record.text) {
+      steps.push({
+        kind: "thinking",
+        seq,
+        text: record.text,
+        durationMs:
+          typeof record.durationMs === "number" && Number.isFinite(record.durationMs)
+            ? record.durationMs
+            : undefined,
+        collapsedDefault: true,
+      });
+      continue;
+    }
+    if (record.kind === "step_note" && typeof record.text === "string" && record.text.trim()) {
+      steps.push({ kind: "step_note", seq, text: record.text });
+      continue;
+    }
+    if (record.kind === "action" && record.action && typeof record.action === "object") {
+      steps.push({ kind: "action", seq, action: record.action as ChatAction });
+      continue;
+    }
+    if (record.kind === "file_change" && record.file && typeof record.file === "object") {
+      const file = record.file as Record<string, unknown>;
+      const path = typeof file.path === "string" ? file.path : "";
+      if (!path) {
+        continue;
+      }
+      steps.push({
+        kind: "file_change",
+        seq,
+        file: {
+          path,
+          status: (["M", "A", "D"].includes(String(file.status))
+            ? String(file.status)
+            : "M") as ChangedFile["status"],
+          additions: Number(file.additions ?? 0) || 0,
+          deletions: Number(file.deletions ?? 0) || 0,
+        },
+      });
+    }
+  }
+  return steps.length > 0 ? sortTimelineSteps(steps) : undefined;
+}
+
+/**
  * Maps a persisted daemon history payload back into chat turns.
  *
  * `GET /api/chat/history/:id` answers `{ ok, session }`, but `chat.db` rows come
@@ -303,6 +379,7 @@ export function turnsFromHistoryResponse(response: unknown): ChatTurn[] {
       answer,
       attachments: restoredAttachments.length > 0 ? restoredAttachments : undefined,
       thinking: thinking || undefined,
+      timelineSteps: timelineStepsFromHistory(item.timelineSteps),
       actions: restoredActions.length > 0 ? restoredActions : undefined,
       files: restoredFiles.length > 0 ? restoredFiles : undefined,
       todos: Array.isArray(item.todos) ? (item.todos as ChatTurn["todos"]) : undefined,
@@ -456,6 +533,10 @@ export function historySessionBody(
       user: question || undefined,
       answer,
       thinking: thinking || undefined,
+      timelineSteps:
+        turn.timelineSteps && turn.timelineSteps.length > 0
+          ? turn.timelineSteps
+          : undefined,
       actions: turn.actions && turn.actions.length > 0 ? turn.actions : undefined,
       files: turn.files && turn.files.length > 0 ? turn.files : undefined,
       attachments:
@@ -1337,6 +1418,12 @@ function ChatHost() {
    * its questions and no answers.
    */
   const midTurnSaveRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  /**
+   * Wall-clock start of the open thinking burst per session. Each `thinking`
+   * delta refreshes the step's `durationMs`, which is what the collapsed
+   * `思考了 Xs` pill displays.
+   */
+  const thinkingStartedRef = useRef<Map<string, number>>(new Map());
   /**
    * One socket per chat slot (`chat0`, `chat1`, ...). A frame is routed to the
    * session bound to its slot, so `chat0` events can never leak into `chat1`.
@@ -2587,6 +2674,7 @@ function ChatHost() {
             const answer = answersStreamed
               ? last.answer
               : (patch.text ?? patch.result ?? note ?? last.answer);
+            thinkingStartedRef.current.delete(sessionId);
             return [
               ...current.slice(0, -1),
               {
@@ -2599,6 +2687,17 @@ function ChatHost() {
                     ? { ...action, status: action.isError ? "error" : "done" }
                     : action,
                 ),
+                timelineSteps: last.timelineSteps?.map((step) =>
+                  step.kind === "action"
+                    ? {
+                        ...step,
+                        action: {
+                          ...step.action,
+                          status: step.action.isError ? "error" : "done",
+                        },
+                      }
+                    : step,
+                ),
                 error: classified ?? last.error,
               },
             ];
@@ -2607,23 +2706,57 @@ function ChatHost() {
             return current;
           }
           const next: ChatTurn = { ...last, revision: last.revision + 1 };
+          let timelineSteps = last.timelineSteps;
           if (patch.text) {
             next.answer = appendStreamedText(last.answer, patch.text);
           }
           if (patch.thinking) {
             next.thinking = (last.thinking ?? "") + patch.thinking;
+            const startedAt = thinkingStartedRef.current.get(sessionId) ?? Date.now();
+            thinkingStartedRef.current.set(sessionId, startedAt);
+            timelineSteps = appendTimelineThinking(
+              timelineSteps,
+              patch.thinking,
+              Math.max(0, Date.now() - startedAt),
+            );
           }
           if (patch.result && !next.answer?.trim()) {
             next.answer = patch.result;
           }
-          if (patch.actions && patch.actions.length > 0) {
-            next.actions = mergeChatActions(last.actions, patch.actions);
+          // A tool call closes the reasoning burst. Text accumulated BEFORE the
+          // call is process commentary, never the final answer: demote it into
+          // a `step_note` and clear the `final_answer` buffer.
+          if (eventHasToolUse(ev)) {
+            thinkingStartedRef.current.delete(sessionId);
+            const demoted = demoteFinalAnswerToStepNote(timelineSteps, next.answer ?? "");
+            timelineSteps = demoted.steps;
+            next.answer = demoted.answer;
+          }
+          const incomingActions = patch.actions ?? [];
+          if (incomingActions.length > 0) {
+            next.actions = mergeChatActions(last.actions, incomingActions);
+            for (const actionPatch of incomingActions) {
+              const mergedAction = next.actions.find((action) => action.id === actionPatch.id);
+              if (mergedAction) {
+                timelineSteps = upsertTimelineAction(timelineSteps, mergedAction);
+              }
+            }
           }
           // `Write` / `Edit` / `ApplyPatch` land in the same `turn.files` the
           // transcript, the Preview `会话` tab and `chat.db` all read.
           const changes = fileChangesForTurn(ev);
           if (changes.length > 0) {
             next.files = mergeChangedFiles(last.files, changes);
+            for (const change of changes) {
+              const key = change.path.replace(/\\/g, "/").toLowerCase();
+              const row = next.files.find(
+                (file) => file.path.replace(/\\/g, "/").toLowerCase() === key,
+              );
+              timelineSteps = appendTimelineFileChange(timelineSteps, row ?? change);
+            }
+          }
+          if (timelineSteps && timelineSteps.length > 0) {
+            next.timelineSteps = timelineSteps;
           }
           if (patch.text || patch.thinking || (patch.actions?.length ?? 0) > 0) {
             scheduleMidTurnSave(sessionId);
@@ -2878,6 +3011,7 @@ function ChatHost() {
           user: text.trim() || prompt,
           attachments: turnAttachments.length > 0 ? turnAttachments : undefined,
           answer: "",
+          timelineSteps: [],
           completed: false,
           // Turn telemetry: the elapsed time and tok/s are stamped when the
           // terminal frame arrives, never on the optimistic turn.

@@ -115,6 +115,158 @@
 }
 
 /* ------------------------------------------------------------------ */
+/* Wave 5.2 timeline: atomic steps strictly ordered by `seq`.          */
+/* ------------------------------------------------------------------ */
+
+.lunac-chat-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 2px 0 8px;
+}
+
+.lunac-chat-timeline__step {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.lunac-chat-timeline__thinking {
+  max-width: 100%;
+}
+
+.lunac-chat-timeline__thinking-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  height: 24px;
+  padding: 0 9px 0 7px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: var(--lunac-surface-nav);
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-chat-timeline__thinking-head:disabled {
+  cursor: default;
+}
+
+.lunac-chat-timeline__thinking-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--lunac-accent);
+}
+
+.lunac-chat-timeline__thinking[data-running="true"] .lunac-chat-timeline__thinking-dot {
+  animation: lunac-thinking-pulse 1.4s var(--lunac-ease-out) infinite;
+}
+
+.lunac-chat-timeline__thinking-title {
+  flex: none;
+  font-weight: 600;
+  color: var(--lunac-text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-chat-timeline__thinking-chevron {
+  flex: none;
+  opacity: 0.55;
+  transition: transform var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-chat-timeline__thinking[data-open="true"] .lunac-chat-timeline__thinking-chevron {
+  transform: rotate(180deg);
+}
+
+.lunac-chat-timeline__thinking-body {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  max-height: 240px;
+  overflow: auto;
+  border-left: 2px solid var(--lunac-border);
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Mid-turn narration: light, muted, clearly not the final answer bubble. */
+.lunac-chat-step-note {
+  margin: 1px 0 1px 2px;
+  padding-left: 10px;
+  border-left: 2px solid var(--lunac-divider);
+  color: var(--lunac-text-muted);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.lunac-chat-timeline__action {
+  width: 100%;
+  min-width: 0;
+}
+
+.lunac-chat-timeline__file {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 3px 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-nav);
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-chat-timeline__file:hover {
+  border-color: var(--lunac-accent);
+  color: var(--lunac-text);
+}
+
+.lunac-chat-timeline__file-icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-chat-timeline__file-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: Consolas, "Courier New", monospace;
+}
+
+.lunac-chat-timeline__file-add {
+  flex: none;
+  color: var(--lunac-success);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-chat-timeline__file-del {
+  flex: none;
+  color: var(--lunac-danger);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ------------------------------------------------------------------ */
 /* Antigravity work summary: one foldable header over the action rows. */
 /* ------------------------------------------------------------------ */
 

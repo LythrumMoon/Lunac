@@ -9,6 +9,8 @@
  */
 
 import { canonicalPath } from "../api/canonicalPath";
+import type { ChatAction } from "../windows/chat/ChatStream";
+import type { ChangedFile } from "../windows/chat/TurnChangedFilesDrawer";
 
 export type SessionStatus =
   | "idle"
@@ -105,6 +107,332 @@ export function activityForSession(
     return "thinking";
   }
   return null;
+}
+
+/** File-writing tools whose invocation must show up in `会话` / `修改的文件`. */
+const FILE_TOOL_NAMES = new Set(["write", "edit", "applypatch", "apply_patch"]);
+
+/** One file a tool touched, in the shape `ChatStream`'s `ChangedFile` expects. */
+export interface AgentFileChange {
+  path: string;
+  /** `A` for a fresh `Write`, `M` for an in-place `Edit` / `ApplyPatch`. */
+  status: "A" | "M";
+  additions: number;
+  deletions: number;
+}
+
+/** Line count of a text payload; a trailing newline does not add a line. */
+export function countTextLines(value: unknown): number {
+  if (typeof value !== "string" || value.length === 0) {
+    return 0;
+  }
+  const normalized = value.replace(/\r\n/g, "\n");
+  const trimmed = normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized;
+  return trimmed.length === 0 ? 0 : trimmed.split("\n").length;
+}
+
+/** Absolute path of a `Write` / `Edit` / `ApplyPatch` input, or `""`. */
+export function filePathFromToolInput(input: unknown): string {
+  if (!input || typeof input !== "object") {
+    return "";
+  }
+  const record = input as Record<string, unknown>;
+  for (const key of ["file_path", "filePath", "path", "notebook_path"]) {
+    const value = record[key];
+    if (typeof value === "string" && value.trim()) {
+      return value.trim();
+    }
+  }
+  return "";
+}
+
+function patchFilesFromInput(input: unknown): Array<Record<string, unknown>> {
+  if (!input || typeof input !== "object") {
+    return [];
+  }
+  const record = input as Record<string, unknown>;
+  const patches = Array.isArray(record.patches) ? record.patches : [];
+  const files: Array<Record<string, unknown>> = [];
+  for (const patch of patches) {
+    if (!patch || typeof patch !== "object") {
+      continue;
+    }
+    const hunk = patch as Record<string, unknown>;
+    if (Array.isArray(hunk.hunks)) {
+      const path = filePathFromToolInput(hunk);
+      if (path) {
+        files.push({ path });
+      }
+    }
+  }
+  return files;
+}
+
+function additionsFromPatchHunks(input: unknown): number {
+  if (!input || typeof input !== "object") {
+    return 0;
+  }
+  const patches = (input as Record<string, unknown>).patches;
+  if (!Array.isArray(patches)) {
+    return 0;
+  }
+  let added = 0;
+  for (const patch of patches) {
+    const hunks =
+      patch && typeof patch === "object"
+        ? (patch as Record<string, unknown>).hunks
+        : undefined;
+    for (const block of Array.isArray(hunks) ? hunks : []) {
+      const body =
+        block && typeof block === "object"
+          ? (block as Record<string, unknown>).patch
+          : undefined;
+      if (typeof body !== "string") {
+        continue;
+      }
+      for (const line of body.split("\n")) {
+        if (line.startsWith("+") && !line.startsWith("+++")) {
+          added += 1;
+        }
+      }
+    }
+  }
+  return added;
+}
+
+/**
+ * Map one tool invocation (`Write` / `Edit` / `ApplyPatch`) onto the file rows
+ * the transcript, the Preview `会话` tab and `chat.db` all read.
+ *
+ * Returning the rows instead of writing the DOM keeps `applyAgentEvent` pure:
+ * the caller merges them into `turn.files` and the sidebar `modifiedFiles`.
+ */
+export function fileChangesFromTool(
+  tool: unknown,
+  input: unknown,
+): AgentFileChange[] {
+  const name = typeof tool === "string" ? tool.trim().toLowerCase() : "";
+  if (!FILE_TOOL_NAMES.has(name)) {
+    return [];
+  }
+  if (name === "applypatch" || name === "apply_patch") {
+    const changes: AgentFileChange[] = [];
+    const added = additionsFromPatchHunks(input);
+    for (const file of patchFilesFromInput(input)) {
+      changes.push({
+        path: String(file.path),
+        status: "M",
+        additions: added,
+        deletions: 0,
+      });
+    }
+    if (changes.length === 0) {
+      const path = filePathFromToolInput(input);
+      if (path) {
+        changes.push({ path, status: "M", additions: added, deletions: 0 });
+      }
+    }
+    return changes;
+  }
+  const path = filePathFromToolInput(input);
+  if (!path) {
+    return [];
+  }
+  const record = input && typeof input === "object" ? (input as Record<string, unknown>) : {};
+  if (name === "write") {
+    const additions = countTextLines(record.content ?? record.text);
+    // A `Write` always creates the file, even when it carries no `content`: an
+    // empty file, or a summary-only tool event replayed from `chat.db`, still
+    // has to appear in the Preview `会话` tab with `+0`.
+    return [{ path, status: "A", additions, deletions: 0 }];
+  }
+  const additions = countTextLines(record.new_string ?? record.newText ?? record.replacement);
+  const deletions = countTextLines(record.old_string ?? record.oldText ?? record.original);
+  return [{ path, status: "M", additions, deletions }];
+}
+
+/** Atomic step kinds strung together by a monotonic `seq` inside one turn. */
+export type TimelineStepKind = "thinking" | "step_note" | "action" | "file_change";
+
+/** Reasoning burst; rendered as a collapsed `思考了 Xs` pill. */
+export interface TimelineThinkingStep {
+  kind: "thinking";
+  seq: number;
+  text: string;
+  durationMs?: number;
+  collapsedDefault?: true;
+}
+
+/** Mid-turn assistant narration that precedes a tool call. */
+export interface TimelineStepNote {
+  kind: "step_note";
+  seq: number;
+  text: string;
+}
+
+/** One command / tool invocation; `action` is the same row the stream uses. */
+export interface TimelineActionStep {
+  kind: "action";
+  seq: number;
+  action: ChatAction;
+}
+
+/** One file modified by a tool, shown as `[icon name +add -del]`. */
+export interface TimelineFileChangeStep {
+  kind: "file_change";
+  seq: number;
+  file: ChangedFile;
+}
+
+export type TimelineStep =
+  | TimelineThinkingStep
+  | TimelineStepNote
+  | TimelineActionStep
+  | TimelineFileChangeStep;
+
+/** Smallest unused sequence number; sequence numbers only ever grow. */
+export function nextTimelineSeq(steps: readonly TimelineStep[] | undefined): number {
+  let max = 0;
+  for (const step of steps ?? []) {
+    if (Number.isFinite(step.seq)) {
+      max = Math.max(max, step.seq);
+    }
+  }
+  return max + 1;
+}
+
+/** Stable ascending order by `seq`; the timeline never reorders by kind. */
+export function sortTimelineSteps(steps: readonly TimelineStep[]): TimelineStep[] {
+  return [...steps].sort((left, right) => left.seq - right.seq);
+}
+
+/** Same de-duplication rule as the answer stream's cumulative frames. */
+function appendTimelineChunk(current: string, fragment: string): string {
+  if (!current) {
+    return fragment;
+  }
+  if (current.endsWith(fragment)) {
+    return current;
+  }
+  return current + fragment;
+}
+
+/**
+ * Append a thinking delta to the open thinking step. A new step starts only
+ * when the previous atomic step is not itself thinking, which keeps each burst
+ * as exactly one timeline row.
+ */
+export function appendTimelineThinking(
+  steps: readonly TimelineStep[] | undefined,
+  text: string,
+  durationMs?: number,
+): TimelineStep[] {
+  const fragment = text ?? "";
+  if (!fragment) {
+    return [...(steps ?? [])];
+  }
+  const next = [...(steps ?? [])];
+  const last = next[next.length - 1];
+  if (last && last.kind === "thinking") {
+    next[next.length - 1] = {
+      ...last,
+      text: appendTimelineChunk(last.text, fragment),
+      durationMs: durationMs ?? last.durationMs,
+      collapsedDefault: true,
+    };
+    return next;
+  }
+  next.push({
+    kind: "thinking",
+    seq: nextTimelineSeq(next),
+    text: fragment,
+    durationMs,
+    collapsedDefault: true,
+  });
+  return next;
+}
+
+/** Add a lightweight process commentary row (mid-turn narration). */
+export function appendTimelineStepNote(
+  steps: readonly TimelineStep[] | undefined,
+  text: string,
+): TimelineStep[] {
+  const note = (text ?? "").trim();
+  if (!note) {
+    return [...(steps ?? [])];
+  }
+  const next = [...(steps ?? [])];
+  const last = next[next.length - 1];
+  if (last && last.kind === "step_note" && last.text === note) {
+    return next;
+  }
+  next.push({ kind: "step_note", seq: nextTimelineSeq(next), text: note });
+  return next;
+}
+
+/**
+ * Insert or update the action step that owns `action.id`. The stream emits the
+ * same tool several times (start stub, full input, tool_result), so the original
+ * `seq` must stay put while the row content refreshes in place.
+ */
+export function upsertTimelineAction(
+  steps: readonly TimelineStep[] | undefined,
+  action: ChatAction,
+): TimelineStep[] {
+  const next = [...(steps ?? [])];
+  const index = next.findIndex(
+    (step) => step.kind === "action" && step.action.id === action.id,
+  );
+  if (index < 0) {
+    next.push({ kind: "action", seq: nextTimelineSeq(next), action });
+    return next;
+  }
+  const existing = next[index];
+  if (existing.kind !== "action") {
+    return next;
+  }
+  next[index] = { ...existing, action };
+  return next;
+}
+
+/** Insert or refresh the file card for one modified path. */
+export function appendTimelineFileChange(
+  steps: readonly TimelineStep[] | undefined,
+  file: ChangedFile,
+): TimelineStep[] {
+  const next = [...(steps ?? [])];
+  const key = (file.path ?? "").replace(/\\/g, "/").toLowerCase();
+  const index = next.findIndex(
+    (step) =>
+      step.kind === "file_change" &&
+      step.file.path.replace(/\\/g, "/").toLowerCase() === key,
+  );
+  if (index < 0) {
+    next.push({ kind: "file_change", seq: nextTimelineSeq(next), file: { ...file } });
+    return next;
+  }
+  const existing = next[index];
+  if (existing.kind !== "file_change") {
+    return next;
+  }
+  next[index] = { ...existing, file: { ...file } };
+  return next;
+}
+
+/**
+ * Demote accumulated assistant text into a `step_note` and clear the final
+ * answer buffer. Called whenever a tool call follows the text in the same turn:
+ * only text after the last tool call may become the `final_answer` bubble.
+ */
+export function demoteFinalAnswerToStepNote(
+  steps: readonly TimelineStep[] | undefined,
+  answer: string,
+): { steps: TimelineStep[]; answer: string } {
+  const text = (answer ?? "").trim();
+  if (!text) {
+    return { steps: [...(steps ?? [])], answer };
+  }
+  return { steps: appendTimelineStepNote(steps, text), answer: "" };
 }
 
 function cloneSession(session: ChatSessionMeta): ChatSessionMeta {
