@@ -4680,7 +4680,7 @@ fn init_prompt_stats(system_prompt: &str, ctx_block: Option<&Value>) -> Value {
     })
 }
 
-fn sha256_hex(data: &[u8]) -> String {
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(data);
@@ -6481,6 +6481,8 @@ where
         skill_scope: None,
         // BE-1 P1-5：同一会话内复用「已读窗口」签名，重复 Read 只回短桩。
         read_cache: Default::default(),
+        // M9：会话级文件乐观锁账本（Read / ReadSymbol 记录，写前校验 sha256）。
+        read_ledger: Default::default(),
     };
 
     // P3 MCP 工具桥：把 <exe 根>\tools\*.json 的用户工具接进工具池。
@@ -15548,6 +15550,7 @@ mod tests {
             memory_scope: tools::MemoryScope::Global,
             skill_scope: None,
             read_cache: Default::default(),
+            read_ledger: Default::default(),
         }
     }
 

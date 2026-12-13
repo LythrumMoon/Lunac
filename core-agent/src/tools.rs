@@ -303,6 +303,14 @@ pub struct Ctx {
     /// `Arc<Mutex<..>>`：`Ctx` 是 `Clone` 且要跨线程（只读并行批 / 子代理 / 后台复盘），
     /// 值语义会各持一份缓存，起不到「同一会话」的作用。
     pub read_cache: Arc<Mutex<HashMap<ReadCacheKey, ReadCacheEntry>>>,
+    /// **会话级文件乐观锁账本**（M9）：每次 `Read` / `ReadSymbol` 记录
+    /// `{canonical_path, mtime_ns, size, sha256}`；`Edit` / `Write`（覆盖已存在文件）/
+    /// `ApplyPatch` 前比对磁盘当前 sha256，发现外部修改就返回结构化
+    /// [`FILE_STALE_CONFLICT`] 而不是覆盖别人的写入。
+    ///
+    /// 与 `read_cache` 同一条生命周期：同一进程内跨提问复用，子代理 / fork 克隆共享
+    /// 同一份 `Arc`（见 `Ctx` 的 `Clone` 说明）。
+    pub read_ledger: Arc<Mutex<FileReadLedger>>,
 }
 
 /// `Read` 未变更短桩的缓存键（BE-1 P1-5）。
@@ -325,6 +333,88 @@ pub struct ReadCacheEntry {
     pub len: u64,
     /// 上次实际返回给模型的行数（短桩里回显）。
     pub lines: usize,
+}
+
+/// 一次读取的文件签名（M9 文件乐观锁）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileReadRecord {
+    /// 规范化后的绝对路径（`fs::canonicalize` 失败时退回解析后的路径）。
+    pub canonical_path: PathBuf,
+    /// 读取时的 mtime（纳秒；拿不到记 0）。
+    pub mtime_ns: u128,
+    /// 读取时的文件字节长度。
+    pub size: u64,
+    /// 读取时的完整文件 SHA-256。
+    pub sha256: String,
+}
+
+/// 会话级 `FileReadLedger`：`canonical_path -> 最后一次 Read 签名`。
+///
+/// **只记录「模型真的看到过」的文件**。写类工具在真正落盘前查这里：
+/// 有记录且磁盘 sha 变了 ⇒ `FILE_STALE_CONFLICT`（强制先重读）。
+/// 没有记录时默认放行（兼容既有「直接 Edit 新建临时文件」的用例）；
+/// 需要「盲写一律拒绝」的宿主可打开 [`strict_unread_writes`]。
+#[derive(Debug, Default)]
+pub struct FileReadLedger {
+    entries: HashMap<PathBuf, FileReadRecord>,
+}
+
+impl FileReadLedger {
+    /// 取某个规范化路径的记录。
+    pub fn get(&self, canonical: &Path) -> Option<&FileReadRecord> {
+        self.entries.get(canonical)
+    }
+
+    /// 写入 / 覆盖一条记录。
+    pub fn record(&mut self, record: FileReadRecord) {
+        self.entries.insert(record.canonical_path.clone(), record);
+    }
+
+    /// 删除某路径记录（文件被删除 / 写失败回滚时用）。
+    pub fn remove(&mut self, canonical: &Path) -> Option<FileReadRecord> {
+        self.entries.remove(canonical)
+    }
+}
+
+/// 结构化工具错误码：磁盘上的文件已被外部进程 / 其他子代理修改。
+pub const FILE_STALE_CONFLICT: &str = "FILE_STALE_CONFLICT";
+/// 结构化工具错误码：严格模式下目标已存在却从未被 `Read`。
+pub const FILE_NOT_READ: &str = "FILE_NOT_READ";
+
+/// 严格「未读文件禁写」开关（M9 可选闸）：
+/// `LUNAC_STRICT_UNREAD_WRITE=1` 时，覆盖一个从未 `Read` 过的既有文件会被拒绝。
+///
+/// 默认关闭：既有单测 / 宿主流程里存在「直接 Edit 一个刚创建的文件」的合法用法，
+/// 默认开启会破坏它们；需要「所有写前必须读」的部署可显式打开。
+pub fn strict_unread_writes() -> bool {
+    std::env::var("LUNAC_STRICT_UNREAD_WRITE")
+        .ok()
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// 统一结构化错误信封（M9）：把「为什么失败、下一步调什么工具」编码进协议。
+///
+/// 返回 JSON 字符串；工具层仍是 `Result<String, String>`，宿主 / 模型都能直接解析。
+pub fn tool_error_envelope(
+    error_code: &str,
+    recoverable: bool,
+    hint: &str,
+    detail: impl Into<String>,
+) -> String {
+    serde_json::json!({
+        "ok": false,
+        "error_code": error_code,
+        "recoverable": recoverable,
+        "hint": hint,
+        "detail": detail.into(),
+    })
+    .to_string()
 }
 
 /// 实时输出回调：`(stream, chunk)`，`stream ∈ {"stdout", "stderr"}`。
@@ -4363,6 +4453,122 @@ fn clear_read_cache(ctx: &Ctx) {
     }
 }
 
+/// M9：把一次成功读取写进会话级乐观锁账本。
+fn record_file_read(ctx: &Ctx, path: &Path, meta: &fs::Metadata, bytes: &[u8]) {
+    let canonical = canonical_cache_path(path);
+    let (mtime_ns, size) = file_signature(meta);
+    let record = FileReadRecord {
+        canonical_path: canonical,
+        mtime_ns,
+        size,
+        sha256: crate::sha256_hex(bytes),
+    };
+    if let Ok(mut ledger) = ctx.read_ledger.lock() {
+        ledger.record(record);
+    }
+}
+
+/// M9：写成功后刷新账本，避免「刚写完再 Edit」被自己的旧 sha 误判成外部修改。
+///
+/// **只刷新已有记录**：从没 `Read` 过的文件不会被写操作「补记」成已读 ——
+/// 否则「直接写 / 直接 Edit 新建临时文件」的旧用法会凭空获得一条乐观锁记录，
+/// 后续外部修改反而被误判。严格未读闸由 [`strict_unread_writes`] 单独负责。
+fn refresh_read_ledger(ctx: &Ctx, path: &Path) {
+    let canonical = canonical_cache_path(path);
+    let known = ctx
+        .read_ledger
+        .lock()
+        .ok()
+        .is_some_and(|ledger| ledger.get(&canonical).is_some());
+    if !known {
+        return;
+    }
+    match fs::metadata(path).and_then(|meta| fs::read(path).map(|bytes| (meta, bytes))) {
+        Ok((meta, bytes)) => record_file_read(ctx, path, &meta, &bytes),
+        Err(_) => {
+            if let Ok(mut ledger) = ctx.read_ledger.lock() {
+                ledger.remove(&canonical);
+            }
+        }
+    }
+}
+
+/// M9：构造 `FILE_STALE_CONFLICT` 结构化错误。
+fn stale_file_error(
+    path: &Path,
+    record: &FileReadRecord,
+    current_sha: Option<&str>,
+    current_size: Option<u64>,
+) -> String {
+    let current_sha = current_sha.unwrap_or("<file missing or unreadable>");
+    let current_size = current_size
+        .map(|size| size.to_string())
+        .unwrap_or_else(|| "?".to_string());
+    tool_error_envelope(
+        FILE_STALE_CONFLICT,
+        true,
+        "The file changed on disk after your last Read (external process or another writer). \
+         Call Read / ReadSymbol again to get the current content, then retry the write. The \
+         external change was preserved — nothing was overwritten.",
+        format!(
+            "path={} recorded_sha256={} recorded_mtime_ns={} recorded_size={} \
+             current_sha256={} current_size={}",
+            path.display(),
+            record.sha256,
+            record.mtime_ns,
+            record.size,
+            current_sha,
+            current_size
+        ),
+    )
+}
+
+/// M9：写前乐观锁校验。
+///
+/// · 账本里有该路径 ⇒ 磁盘当前 sha256 必须与最后一次读一致，否则 `FILE_STALE_CONFLICT`；
+/// · 账本里没有 ⇒ 默认放行（兼容既有「直接写新建 / 临时文件」）；
+///   打开 [`strict_unread_writes`] 后，覆盖既有文件必须先 `Read`。
+fn guard_stale_write(ctx: &Ctx, path: &Path) -> Result<(), String> {
+    let canonical = canonical_cache_path(path);
+    let recorded = ctx
+        .read_ledger
+        .lock()
+        .ok()
+        .and_then(|ledger| ledger.get(&canonical).cloned());
+    match recorded {
+        Some(record) => match fs::read(path) {
+            Ok(bytes) => {
+                let current_sha = crate::sha256_hex(&bytes);
+                if current_sha != record.sha256 {
+                    Err(stale_file_error(
+                        path,
+                        &record,
+                        Some(&current_sha),
+                        Some(bytes.len() as u64),
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            Err(_) => Err(stale_file_error(path, &record, None, None)),
+        },
+        None => {
+            if strict_unread_writes() && path.exists() {
+                let size = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+                return Err(tool_error_envelope(
+                    FILE_NOT_READ,
+                    true,
+                    "This file already exists but has not been Read in this session. Call Read \
+                     first, then retry the write (strict unread-file guard is enabled by \
+                     LUNAC_STRICT_UNREAD_WRITE=1).",
+                    format!("path={} size={size}", path.display()),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
 fn read(ctx: &Ctx, input: &Value) -> Result<String, String> {
     let path = resolve(ctx, &str_arg(input, "file_path")?);
     guard_read(ctx, &path)?;
@@ -4415,6 +4621,8 @@ fn read(ctx: &Ctx, input: &Value) -> Result<String, String> {
     }
 
     let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // M9：记录本次读到的完整文件签名（图片 / 文本都记；后续写类工具据此做乐观锁）。
+    record_file_read(ctx, &path, &meta, &bytes);
     // 图片不能按 UTF-8 读 —— PNG/JPEG 会变成一整片乱码（2026-10-05 用户报的问题）。
     // 只贴「哨兵 + 绝对路径」，图片本身由 `main.rs` 的 `tool_result_block` 换成 image 块
     // 交给视觉模型（复用 A8 的魔术字节判定与体积上限，见 `IMAGE_SENTINEL`）。
@@ -4552,6 +4760,12 @@ fn read_code_symbol(ctx: &Ctx, input: &Value) -> Result<String, String> {
     guard_read(ctx, &path)?;
     let symbol_name = str_arg(input, "symbol")?;
     let hits = lunac_indexer::code_index::read_symbol(&path, &symbol_name)?;
+    // M9：ReadSymbol 同样是「模型看到过这份文件」，写前乐观锁据此校验。
+    if let Ok(meta) = fs::metadata(&path) {
+        if let Ok(bytes) = fs::read(&path) {
+            record_file_read(ctx, &path, &meta, &bytes);
+        }
+    }
     let mut out = String::new();
     for (symbol, body) in &hits {
         out.push_str(&format!(
@@ -4670,6 +4884,8 @@ fn write(ctx: &Ctx, input: &Value) -> Result<String, String> {
     // 与并行子代理按文件互斥（见 `write_lock_for`）：整段写盘期间持有，覆盖「建目录 + 写」。
     let _write_guard = write_lock_for(&path).lock().unwrap_or_else(|e| e.into_inner());
     let content = normalize_write_content(&path, &str_arg(input, "content")?)?;
+    // M9：覆盖既有文件前先验乐观锁（未读文件默认放行，严格模式可打开）。
+    guard_stale_write(ctx, &path)?;
 
     // BE-1 P1-6：写之前先看磁盘上的旧文件。`Write` 是最常见的误伤入口 —— 模型读了
     // 一个大文件、只想改几行，却把整份重写成几百字节，目录里就只剩一个残片。
@@ -4703,6 +4919,8 @@ fn write(ctx: &Ctx, input: &Value) -> Result<String, String> {
     write_atomic(&path, content.as_bytes())?;
     // BE-1 P1-5：写成功后，这个路径的所有族窗口缓存都失效（下一次 Read 必须重放全文）。
     invalidate_read_cache(ctx, &path);
+    // M9：账本同步到本次写入后的内容，避免下一次 Edit 被旧 sha 误伤。
+    refresh_read_ledger(ctx, &path);
     Ok(format!(
         "Wrote {} bytes to {}",
         content.len(),
@@ -4785,6 +5003,8 @@ fn edit(ctx: &Ctx, input: &Value) -> Result<String, String> {
     r4_guard_write(ctx, "Edit", &path)?;
     // 读-改-写整段持锁（丢更新的就是这一段），与 `Write` 同一把分片锁。
     let _write_guard = write_lock_for(&path).lock().unwrap_or_else(|e| e.into_inner());
+    // M9：磁盘 sha 与本会话最后一次 Read 不一致 ⇒ 拒绝，绝不覆盖外部修改。
+    guard_stale_write(ctx, &path)?;
 
     let old = str_arg(input, "old_string")?;
     if old.is_empty() {
@@ -4838,6 +5058,7 @@ fn edit(ctx: &Ctx, input: &Value) -> Result<String, String> {
     fs::write(&path, updated.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
     // BE-1 P1-5：编辑成功后让该路径的重复读缓存失效。
     invalidate_read_cache(ctx, &path);
+    refresh_read_ledger(ctx, &path);
     Ok(format!(
         "Edited {}: replaced {count} occurrence(s)",
         path.display()
@@ -5509,6 +5730,8 @@ fn apply_patch(ctx: &Ctx, input: &Value) -> Result<String, String> {
     for raw in patch.paths() {
         let path = resolve(ctx, &raw);
         r4_guard_write(ctx, "ApplyPatch", &path)?;
+        // M9：补丁里每个路径都要过乐观锁；任一文件已被外部改过 ⇒ 整份补丁拒绝（零写入）。
+        guard_stale_write(ctx, &path)?;
     }
     // 按**分片下标**去重取锁（CMD-100B）：如果直接按 `PathBuf` 去重，只能挡住「同一路径」，
     // 挡不住「不同路径哈希到同一分片」—— 64 个分片下，一个多文件补丁只要 >= 2 个文件撞进
@@ -5532,6 +5755,9 @@ fn apply_patch(ctx: &Ctx, input: &Value) -> Result<String, String> {
     let out = crate::apply_patch::apply(&patch, &base)?;
     // BE-1 P1-5：补丁可能一次改多个文件，成功后保守清空整张读缓存。
     clear_read_cache(ctx);
+    for raw in patch.paths() {
+        refresh_read_ledger(ctx, &resolve(ctx, &raw));
+    }
     crate::log::info(format!("ApplyPatch {}", patch.paths().join(",")));
     Ok(out)
 }
@@ -10822,6 +11048,7 @@ mod tests {
             skill_scope: None,
             // 每个测试上下文各自一份读缓存，避免用例之间串状态。
             read_cache: Default::default(),
+            read_ledger: Default::default(),
         }
     }
 
@@ -12269,7 +12496,170 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// `NotebookEdit`（2026-10-11）的口径：
+    // ── M9：FileReadLedger 文件乐观锁 ─────────────────────────────
+
+    fn ledger_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lunac-m9-ledger-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn ledger_ctx(dir: &Path) -> Ctx {
+        let mut ctx = test_ctx();
+        ctx.cwd = dir.to_path_buf();
+        ctx
+    }
+
+    fn envelope(error: &str) -> Value {
+        serde_json::from_str(error)
+            .unwrap_or_else(|parse| panic!("expected structured JSON envelope, got {error:?}: {parse}"))
+    }
+
+    /// M9 验收：Read → 外部脚本改文件 → Edit 必须 100% 返回 `FILE_STALE_CONFLICT`
+    /// 且外部内容原样保留（0 次静默覆盖）。
+    #[test]
+    fn read_ledger_rejects_edit_after_external_modification() {
+        let dir = ledger_dir("stale-edit");
+        let file = dir.join("main.rs");
+        fs::write(&file, "fn target() {\n    let value = 1;\n}\n").unwrap();
+
+        let ctx = ledger_ctx(&dir);
+        let read_out = read(
+            &ctx,
+            &json!({ "file_path": file.to_str().unwrap() }),
+        )
+        .expect("read");
+        assert!(read_out.contains("let value = 1;"), "{read_out}");
+        assert!(
+            ctx.read_ledger
+                .lock()
+                .unwrap()
+                .get(&canonical_cache_path(&file))
+                .is_some(),
+            "Read 必须往乐观锁账本里记一条"
+        );
+
+        // 模拟外部脚本 / 另一个子代理悄悄改盘（不经过本会话的写类工具）。
+        let external = "fn target() {\n    let value = 7; // external writer\n}\n";
+        fs::write(&file, external).unwrap();
+
+        let error = edit(
+            &ctx,
+            &json!({
+                "file_path": file.to_str().unwrap(),
+                "old_string": "let value = 1;",
+                "new_string": "let value = 42;",
+            }),
+        )
+        .expect_err("外部修改后 Edit 必须被拦截");
+        let value = envelope(&error);
+        assert_eq!(value["ok"], json!(false));
+        assert_eq!(value["error_code"], json!(FILE_STALE_CONFLICT));
+        assert_eq!(value["recoverable"], json!(true));
+        let hint = value["hint"].as_str().unwrap_or_default();
+        assert!(hint.contains("Read"), "hint 必须指引先重读：{hint}");
+        assert!(
+            value["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("recorded_sha256="),
+            "detail 要带记录 / 当前 sha：{value}"
+        );
+
+        let after = fs::read_to_string(&file).unwrap();
+        assert_eq!(after, external, "外部修改必须原样保留（绝不能被覆盖）");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 读取后未发生外部修改时 Edit 正常通过；写成功后账本自动刷新，
+    /// 连续 Edit 不会因为「自己刚写的 sha」被误判成外部修改。
+    #[test]
+    fn read_ledger_refreshes_after_successful_edit() {
+        let dir = ledger_dir("refresh");
+        let file = dir.join("main.rs");
+        fs::write(&file, "fn target() {\n    let value = 1;\n}\n").unwrap();
+        let ctx = ledger_ctx(&dir);
+        read(&ctx, &json!({ "file_path": file.to_str().unwrap() })).expect("read");
+
+        edit(
+            &ctx,
+            &json!({
+                "file_path": file.to_str().unwrap(),
+                "old_string": "let value = 1;",
+                "new_string": "let value = 42;",
+            }),
+        )
+        .expect("未变更时应允许 Edit");
+        assert!(fs::read_to_string(&file).unwrap().contains("let value = 42;"));
+
+        edit(
+            &ctx,
+            &json!({
+                "file_path": file.to_str().unwrap(),
+                "old_string": "let value = 42;",
+                "new_string": "let value = 43;",
+            }),
+        )
+        .expect("写后账本必须刷新，连续 Edit 不应误报 stale");
+        assert!(fs::read_to_string(&file).unwrap().contains("let value = 43;"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `Write` / `ApplyPatch` 与 `Edit` 共用同一个乐观锁：任一文件 stale ⇒ 整份操作拒绝，
+    /// 磁盘保持外部写入的内容。
+    #[test]
+    fn read_ledger_rejects_stale_write_and_apply_patch() {
+        let dir = ledger_dir("stale-others");
+        let file = dir.join("notes.txt");
+        fs::write(&file, "alpha\nbeta\n").unwrap();
+        let ctx = ledger_ctx(&dir);
+        read(&ctx, &json!({ "file_path": file.to_str().unwrap() })).expect("read");
+        fs::write(&file, "alpha\nexternal\n").unwrap();
+
+        let error = write(
+            &ctx,
+            &json!({
+                "file_path": file.to_str().unwrap(),
+                "content": "alpha\noverwritten\n",
+            }),
+        )
+        .expect_err("Write 覆盖 stale 文件必须被拦截");
+        assert_eq!(envelope(&error)["error_code"], json!(FILE_STALE_CONFLICT));
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "alpha\nexternal\n",
+            "外部内容必须保留"
+        );
+
+        let patch = format!(
+            "*** Begin Patch\n*** Update File: {}\n-beta\n+gamma\n*** End Patch\n",
+            file.display()
+        );
+        let error = apply_patch(&ctx, &json!({ "patch": patch }))
+            .expect_err("ApplyPatch 命中 stale 文件必须整份拒绝");
+        assert_eq!(envelope(&error)["error_code"], json!(FILE_STALE_CONFLICT));
+        let after = fs::read_to_string(&file).unwrap();
+        assert!(after.contains("external"), "外部内容必须保留：{after:?}");
+        assert!(!after.contains("gamma"), "补丁不得落盘：{after:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 结构化错误信封的字段契约（M9）：`{ok,error_code,recoverable,hint,detail}`。
+    #[test]
+    fn structured_error_envelope_has_the_documented_fields() {
+        let error = tool_error_envelope("SAMPLE_CODE", true, "do the next thing", "detail text");
+        let value = envelope(&error);
+        assert_eq!(value["ok"], json!(false));
+        assert_eq!(value["error_code"], json!("SAMPLE_CODE"));
+        assert_eq!(value["recoverable"], json!(true));
+        assert_eq!(value["hint"], json!("do the next thing"));
+        assert_eq!(value["detail"], json!("detail text"));
+    }
+
     ///   · 在 `defs()` 里（无条件注册，与 `Edit` 同族）；
     ///   · **要审批**（写盘）、不进只读并行白名单、只读档不放行；
     ///   · schema 钉住 Claude Code 口径（`notebook_path` + `new_source` 必填）。

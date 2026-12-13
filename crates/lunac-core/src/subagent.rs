@@ -23,6 +23,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::worktree::{
+    MergeReport, WorktreeHandle, WorktreeManager, WorktreeMetricsSnapshot,
+};
+
+/// M9：子代理工作区模式在 `subagent` 侧的公开入口。
+///
+/// 定义只有一份（[`crate::worktree::WorkspaceMode`]）；这里 re-export 是为了让
+/// daemon / 宿主不必同时依赖两个模块路径。
+pub use crate::worktree::WorkspaceMode;
+
 /// 最大嵌套深度：子代理**不能再派子代理**（工具面里已移除 `Agent`）。
 pub const MAX_DEPTH: u32 = 1;
 /// 每个父会话同时存活的子代理上限。
@@ -72,6 +82,9 @@ pub struct SubagentSpawnRequest {
     pub profile: SubagentProfile,
     #[serde(default)]
     pub workdir: Option<String>,
+    /// M9：`inherit`（默认，共享父工作目录）或 `worktree`（独立物理隔离副本）。
+    #[serde(default)]
+    pub workspace_mode: WorkspaceMode,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
     #[serde(default)]
@@ -91,6 +104,7 @@ pub struct SubagentRecord {
     pub parent_session_id: String,
     pub role: String,
     pub profile: SubagentProfile,
+    pub workspace_mode: WorkspaceMode,
     pub pid: u32,
     pub state: SubagentState,
     pub started_at_ms: u64,
@@ -101,6 +115,8 @@ pub struct SubagentRecord {
     pub exit_code: Option<i32>,
     pub summary: String,
     pub error: String,
+    /// M9：`workspace_mode = worktree` 时的隔离副本绝对路径；否则为空串。
+    pub worktree_path: String,
 }
 
 /// 编排层指标（JSON `camelCase`）。
@@ -151,6 +167,10 @@ struct ChildEntry {
 struct RegistryInner {
     children: BTreeMap<String, ChildEntry>,
     events: BTreeMap<String, Vec<SubagentEvent>>,
+    /// M9：每个 worktree 子代理的隔离副本句柄（终态收口时合并 / 清理）。
+    worktrees: BTreeMap<String, WorktreeHandle>,
+    /// M9：同一注册表共享的 worktree 管理器（root 固定，base 由请求的 workdir 派生）。
+    worktree_manager: Option<WorktreeManager>,
     total_spawned: u64,
     completed_count: u64,
     failed_count: u64,
@@ -249,6 +269,8 @@ fn append_trace(root: &Path, event_type: &str, record: &SubagentRecord) {
         "parentSessionId": record.parent_session_id,
         "role": record.role,
         "profile": record.profile,
+        "workspaceMode": record.workspace_mode,
+        "worktreePath": record.worktree_path,
         "pid": record.pid,
         "state": record.state,
         "elapsedMs": record.elapsed_ms,
@@ -257,6 +279,49 @@ fn append_trace(root: &Path, event_type: &str, record: &SubagentRecord) {
         "exitCode": record.exit_code,
         "summary": record.summary,
         "error": record.error,
+    })
+    .to_string();
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+/// M9：把一次 worktree 合并结果追加到 `logs/subagent-trace.jsonl`。
+///
+/// 冲突正文只记 path / reason / sha 与（有界截断的）标记数，绝不把整份文件灌进日志。
+fn append_worktree_trace(root: &Path, report: &MergeReport) {
+    let dir = crate::paths::logs_dir(root);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("subagent-trace.jsonl");
+    let conflicts: Vec<serde_json::Value> = report
+        .conflicts
+        .iter()
+        .map(|conflict| {
+            serde_json::json!({
+                "path": conflict.path,
+                "reason": conflict.reason,
+                "baseSha256": conflict.base_sha256,
+                "oursSha256": conflict.ours_sha256,
+                "theirsSha256": conflict.theirs_sha256,
+            })
+        })
+        .collect();
+    let line = serde_json::json!({
+        "type": "worktree_merge",
+        "tsMs": now_millis(),
+        "childId": report.child_id,
+        "worktreePath": report.worktree_path,
+        "ok": report.ok,
+        "appliedFiles": report.applied_files,
+        "conflicts": conflicts,
+        "elapsedMs": report.elapsed_ms,
+        "error": report.error,
     })
     .to_string();
     if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -314,7 +379,7 @@ fn finalize(
     error: String,
     exit_code: Option<i32>,
 ) {
-    let (record, signal) = {
+    let (record, signal, worktree) = {
         let mut guard = match core.inner.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -334,6 +399,8 @@ fn finalize(
         entry.record.error = error;
         let record = entry.record.clone();
         let signal = Arc::clone(&entry.shared);
+        // M9：worktree 句柄在锁内摘除，真正的合并 / 清理放到锁外（git 子进程很慢）。
+        let worktree = guard.worktrees.remove(child_id);
         // 到这里 `entry` 的可变借用已结束，可以安全更新其它字段。
         match state {
             SubagentState::Completed => guard.completed_count += 1,
@@ -360,9 +427,27 @@ fn finalize(
             .entry(record.parent_session_id.clone())
             .or_default()
             .push(event);
-        (record, signal)
+        (record, signal, worktree)
     };
 
+    // M9：完成态先做冲突感知合并；无冲突才自动清理。冲突副本留给父代理消解，
+    // 由 `reclaim_orphan_worktrees` 在确认后回收（绝不静默覆盖主工作区）。
+    //
+    // 注意：这段必须在 `done` / `events_cv` 通知之前完成 —— 父会话收到 Completed
+    // 事件时，worktree 目录与主工作区合并结果应已经是最终状态。
+    if let Some(worktree) = worktree {
+        if state == SubagentState::Completed {
+            let report = worktree.merge_to_main();
+            append_worktree_trace(root, &report);
+            if report.ok {
+                let _ = worktree.cleanup();
+            } else {
+                worktree.detach();
+            }
+        } else {
+            let _ = worktree.cleanup();
+        }
+    }
     // 先放注册表锁，再锁每子进程的 done（避免锁序反转）。
     if let Ok(mut done) = signal.done.lock() {
         *done = true;
@@ -539,22 +624,63 @@ impl SubagentRegistry {
         }
 
         let started_at_ms = now_millis();
-        let mut child = cmd
-            .spawn()
-            .map_err(|error| format!("启动子代理失败: {error}"))?;
+        let seq = NEXT_CHILD_SEQ.fetch_add(1, Ordering::Relaxed);
+        let child_id = format!("sub-{started_at_ms}-{seq}");
+        // M9：写子代理先拿到独立物理副本，再把子进程的 cwd 切进去。只读 / 调研
+        // 子代理保持 `inherit`，零拷贝开销。
+        let mut worktree_handle = None;
+        if req.workspace_mode == WorkspaceMode::Worktree {
+            let base = req
+                .workdir
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| root.to_path_buf());
+            let manager = {
+                let mut guard = match self.core.inner.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if guard.worktree_manager.is_none() {
+                    guard.worktree_manager = Some(WorktreeManager::new(
+                        root.to_path_buf(),
+                        root.to_path_buf(),
+                    ));
+                }
+                guard
+                    .worktree_manager
+                    .as_ref()
+                    .expect("worktree manager initialized above")
+                    .for_base(&base)
+            };
+            let handle = manager.create(&child_id)?;
+            cmd.current_dir(handle.path());
+            cmd.env("LUNAC_WORKTREE_DIR", handle.path());
+            worktree_handle = Some(handle);
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                if let Some(handle) = worktree_handle.take() {
+                    let _ = handle.cleanup();
+                }
+                return Err(format!("启动子代理失败: {error}"));
+            }
+        };
         let pid = child.id();
         let job = crate::child_job::scoped(&child);
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
-        let seq = NEXT_CHILD_SEQ.fetch_add(1, Ordering::Relaxed);
-        let child_id = format!("sub-{started_at_ms}-{seq}");
         let record = SubagentRecord {
             child_id: child_id.clone(),
             parent_session_id: req.parent_session_id.clone(),
             role: req.role.clone(),
             profile: req.profile,
+            workspace_mode: req.workspace_mode,
             pid,
             state: SubagentState::Running,
             started_at_ms,
@@ -565,6 +691,10 @@ impl SubagentRegistry {
             exit_code: None,
             summary: String::new(),
             error: String::new(),
+            worktree_path: worktree_handle
+                .as_ref()
+                .map(|handle| handle.path().to_string_lossy().to_string())
+                .unwrap_or_default(),
         };
         let shared = Arc::new(ChildShared {
             done: Mutex::new(false),
@@ -589,6 +719,9 @@ impl SubagentRegistry {
             if active >= MAX_CONCURRENT_CHILDREN {
                 drop(guard);
                 kill_process_tree(pid);
+                if let Some(handle) = worktree_handle.take() {
+                    let _ = handle.cleanup();
+                }
                 return Err(format!(
                     "max concurrent subagents ({MAX_CONCURRENT_CHILDREN}) reached for parent session"
                 ));
@@ -613,6 +746,9 @@ impl SubagentRegistry {
                     shared: Arc::clone(&shared),
                 },
             );
+            if let Some(handle) = worktree_handle.take() {
+                guard.worktrees.insert(child_id.clone(), handle);
+            }
         }
         append_trace(root, "subagent_spawn", &record);
 
@@ -924,6 +1060,43 @@ impl SubagentRegistry {
             .unwrap_or_default()
     }
 
+    /// M9：worktree 指标快照（未创建过写子代理时全 0）。
+    pub fn worktree_metrics(&self) -> WorktreeMetricsSnapshot {
+        let guard = match self.core.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard
+            .worktree_manager
+            .as_ref()
+            .map(WorktreeManager::metrics)
+            .unwrap_or_default()
+    }
+
+    /// M9：扫描并回收 `<root>/cache/worktrees` 下的孤儿目录。
+    ///
+    /// daemon 启动或父代理确认冲突已解决后调用；返回本次回收数量。
+    pub fn reclaim_orphan_worktrees(&self, root: &Path) -> Result<usize, String> {
+        let manager = {
+            let mut guard = match self.core.inner.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if guard.worktree_manager.is_none() {
+                guard.worktree_manager = Some(WorktreeManager::new(
+                    root.to_path_buf(),
+                    root.to_path_buf(),
+                ));
+            }
+            guard
+                .worktree_manager
+                .as_ref()
+                .expect("worktree manager initialized above")
+                .clone()
+        };
+        manager.reclaim_orphans()
+    }
+
     /// 阻塞等待父会话的下一条终态事件（`Condvar` 唤醒，**不轮询 sleep**）。
     ///
     /// 超时返回空 Vec；有事件则等价于一次 [`drain_parent_events`]。
@@ -1048,6 +1221,7 @@ mod tests {
             prompt: "do the thing".to_string(),
             profile: SubagentProfile::CodingWorker,
             workdir: None,
+            workspace_mode: WorkspaceMode::Inherit,
             timeout_secs: Some(timeout_secs),
             budget_tokens: Some(10_000),
             depth,
@@ -1074,6 +1248,45 @@ mod tests {
             winproc::wait_dead(pid, 5000),
             "{context}: child pid {pid} is still alive (orphan process)"
         );
+    }
+
+    #[test]
+    fn worktree_workspace_mode_runs_in_isolation_and_cleans_up() {
+        let registry = SubagentRegistry::new();
+        let root = temp_root("worktree-mode");
+        let base = root.join("base");
+        std::fs::create_dir_all(&base).expect("base workspace");
+        std::fs::write(base.join("seed.txt"), "seed\n").expect("seed file");
+
+        let mut req = request("parent-worktree", 0, 30);
+        req.workspace_mode = WorkspaceMode::Worktree;
+        req.workdir = Some(base.to_string_lossy().to_string());
+        let record = registry
+            .spawn_command(&root, req, echo_command("worktree ok"))
+            .expect("worktree child should spawn");
+        assert_eq!(record.workspace_mode, WorkspaceMode::Worktree);
+        assert!(
+            record.worktree_path.contains("cache"),
+            "worktree must live under <root>/cache/worktrees: {}",
+            record.worktree_path
+        );
+        let worktree_path = PathBuf::from(&record.worktree_path);
+        assert!(worktree_path.exists(), "worktree must exist while running");
+
+        let events = registry.wait_parent_events("parent-worktree", Duration::from_secs(20));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].state, SubagentState::Completed);
+        // 无冲突合并后自动清理：不留下孤儿目录。
+        assert!(
+            !worktree_path.exists(),
+            "clean completion must remove the worktree: {}",
+            worktree_path.display()
+        );
+        assert_eq!(
+            registry.reclaim_orphan_worktrees(&root).expect("reclaim"),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
