@@ -1,6 +1,13 @@
 /* Wave A1: run-row output, in-stream thinking, compact todo bar, approval facts.
    Kept in its own stylesheet because tokens.css carries legacy non-UTF-8 bytes. */
 
+:root {
+  /* Semantic command path: file / folder tokens inside a command line. */
+  --lunac-path-yellow: #e5c07b;
+  /* Semantic code path: inline code + preview-openable paths in the answer. */
+  --lunac-code-blue: #61afef;
+}
+
 .lunac-action-row[data-kind="run"] .lunac-action-row__raw {
   max-height: 320px;
 }
@@ -105,6 +112,251 @@
     opacity: 1;
     transform: scale(1);
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Antigravity work summary: one foldable header over the action rows. */
+/* ------------------------------------------------------------------ */
+
+.lunac-chat-work {
+  margin: 2px 0 8px;
+}
+
+.lunac-chat-work__head {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  height: 24px;
+  padding: 0 8px 0 7px;
+  border: var(--lunac-border-width) solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-chat-work__head:hover {
+  border-color: var(--lunac-border);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.lunac-chat-work__dot {
+  width: 5px;
+  height: 5px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--lunac-text-muted);
+}
+
+.lunac-chat-work[data-running="true"] .lunac-chat-work__dot {
+  background: var(--lunac-accent);
+  animation: lunac-thinking-pulse 1.4s var(--lunac-ease-out) infinite;
+}
+
+.lunac-chat-work__title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--lunac-text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-chat-work__chevron {
+  flex: none;
+  opacity: 0.55;
+  transition: transform var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-chat-work[data-open="true"] .lunac-chat-work__chevron {
+  transform: rotate(180deg);
+}
+
+/* The stacked summary lines inside the fold stay dim and compact. */
+.lunac-chat-work .lunac-action-stream {
+  margin: 2px 0 0;
+}
+
+.lunac-chat-work .lunac-action-row__summary {
+  height: 22px;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  opacity: 0.88;
+}
+
+.lunac-chat-work .lunac-action-row__text {
+  font-feature-settings: "tnum";
+}
+
+/* Command snippet: dim monochrome body, semantic yellow for its paths. */
+.lunac-chat-action__cmd {
+  flex-basis: 100%;
+  margin: 2px 0 4px 20px;
+  padding: 7px 10px;
+  max-height: 220px;
+  overflow: auto;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-nav);
+  color: var(--lunac-text-dim);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.lunac-chat-action__cmd .lunac-path {
+  color: var(--lunac-path-yellow);
+}
+
+/* Answer output: inline code and preview-openable paths read as code blue. */
+.lunac-md__path,
+.lunac-md__code {
+  color: var(--lunac-code-blue);
+}
+
+/* ------------------------------------------------------------------ */
+/* Changed files: `已更改 N 个文件` heading plus one row per file.      */
+/* ------------------------------------------------------------------ */
+
+.lunac-chat-files {
+  margin: 6px 0 4px;
+}
+
+.lunac-chat-files__head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 8px 0 6px;
+  border: var(--lunac-border-width) solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-chat-files__head:hover {
+  border-color: var(--lunac-border);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.lunac-chat-files__title {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-chat-files__chevron {
+  flex: none;
+  opacity: 0.55;
+  transition: transform var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-chat-files[data-open="true"] .lunac-chat-files__chevron {
+  transform: rotate(90deg);
+}
+
+.lunac-chat-files__list {
+  margin: 4px 0 0;
+  padding: 4px 0 0 6px;
+  border-top: var(--lunac-border-width) solid var(--lunac-divider);
+  list-style: none;
+}
+
+.lunac-chat-files__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-chat-files__row:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.1);
+  color: var(--lunac-text);
+}
+
+.lunac-chat-files__icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-chat-files__name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: Consolas, "Courier New", monospace;
+}
+
+.lunac-chat-files__add {
+  flex: none;
+  color: var(--lunac-success);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-chat-files__del {
+  flex: none;
+  color: var(--lunac-danger);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ------------------------------------------------------------------ */
+/* Answer toolbar: icon copy / fork, then numbers-only stat pills.     */
+/* ------------------------------------------------------------------ */
+
+.lunac-chat-turn__toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  /* Two blank lines of breathing room under the final answer. */
+  margin-top: 2.6em;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+}
+
+.lunac-chat-turn__tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: var(--lunac-border-width) solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  cursor: pointer;
+}
+
+.lunac-chat-turn__tool:hover {
+  border-color: var(--lunac-border);
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+}
+
+.lunac-chat-turn__stat {
+  color: var(--lunac-text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 /* Compact collapsible task bar docked above the composer. */
@@ -267,4 +519,439 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--lunac-text);
+}
+
+/* Wave 5.1 P-UI-CTX-1: 35% / 30% / 35% dual usage slot above the composer. */
+.lunac-input-card__dualslot {
+  position: relative;
+  display: grid;
+  grid-template-columns: 35% 30% 35%;
+  align-items: center;
+  min-height: 20px;
+  padding: 0 2px;
+  color: var(--lunac-text-muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-input-card__slot {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 18px;
+}
+
+.lunac-input-card__slot--left {
+  justify-self: stretch;
+  padding-right: 8px;
+}
+
+.lunac-input-card__slot--middle {
+  justify-self: stretch;
+  pointer-events: none;
+}
+
+.lunac-input-card__slot--right {
+  justify-self: stretch;
+  justify-content: flex-end;
+  padding-left: 8px;
+}
+
+.lunac-input-card__slot-label {
+  flex: none;
+  color: var(--lunac-text-muted);
+  font-size: 9.5px;
+  letter-spacing: 0.04em;
+}
+
+.lunac-input-card__slot .lunac-input-card__usage-track {
+  flex: 1;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--lunac-divider);
+}
+
+.lunac-input-card__slot .lunac-input-card__usage-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--lunac-accent);
+  transition: width var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-input-card__slot .lunac-input-card__usage-percent {
+  flex: none;
+  min-width: 26px;
+  color: var(--lunac-text-dim);
+  text-align: right;
+}
+
+.lunac-input-card__slot .lunac-input-card__usage-count {
+  flex: none;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-input-card__slot--right .lunac-input-card__usage-count {
+  color: var(--lunac-text-dim);
+}
+
+.lunac-input-card__usage-capsule {
+  position: absolute;
+  top: 50%;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  min-width: 18px;
+  padding: 0 7px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text-dim);
+  font-size: 9.5px;
+  line-height: 1;
+  cursor: pointer;
+  transform: translateY(-50%);
+}
+
+.lunac-input-card__usage-capsule--left {
+  left: 0;
+}
+
+.lunac-input-card__usage-capsule--right {
+  right: 0;
+}
+
+.lunac-input-card__usage-capsule:hover,
+.lunac-input-card__usage-capsule:focus-visible {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
+.lunac-input-card__usage-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 20;
+  width: 238px;
+  padding: 9px 11px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface-raised);
+  box-shadow: 0 10px 28px var(--lunac-scrim);
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+}
+
+.lunac-input-card__usage-popover-title {
+  margin: 0 0 6px;
+  color: var(--lunac-text);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.lunac-input-card__usage-popover-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px 12px;
+}
+
+.lunac-input-card__usage-popover-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lunac-input-card__usage-popover-label {
+  color: var(--lunac-text-muted);
+}
+
+.lunac-input-card__usage-popover-value {
+  color: var(--lunac-text);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Wave 5.1 P-UI-CTX-1: OpenCode-style 上下文 tab. */
+.lunac-context-tab {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  height: 100%;
+  min-height: 0;
+  padding: 14px 16px 18px;
+  overflow-y: auto;
+  background: var(--lunac-surface);
+}
+
+.lunac-context-tab__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.lunac-context-tab__title {
+  color: var(--lunac-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.lunac-context-tab__subtitle {
+  margin-top: 3px;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+}
+
+.lunac-context-tab__views {
+  display: inline-flex;
+  flex: none;
+  gap: 2px;
+  padding: 2px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-context-tab__view {
+  height: 22px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.lunac-context-tab__view:hover {
+  color: var(--lunac-text-dim);
+}
+
+.lunac-context-tab__view[data-active="true"] {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
+.lunac-context-tab__grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 18px;
+  padding: 8px 12px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-context-tab__metric {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  padding: 5px 0;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
+  font-size: 11px;
+}
+
+.lunac-context-tab__metric-label {
+  flex: none;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-context-tab__metric-value {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--lunac-text);
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-context-tab__composition,
+.lunac-context-tab__turns {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-context-tab__section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--lunac-text);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.lunac-context-tab__section-meta {
+  color: var(--lunac-text-muted);
+  font-size: 10px;
+  font-weight: 400;
+}
+
+.lunac-context-tab__stack {
+  display: flex;
+  height: 9px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--lunac-divider);
+}
+
+.lunac-context-tab__stack-seg {
+  height: 100%;
+  min-width: 0;
+  transition: width var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-context-tab__stack-seg[data-kind="system"],
+.lunac-context-tab__legend-dot[data-kind="system"] {
+  background: var(--lunac-accent);
+}
+
+.lunac-context-tab__stack-seg[data-kind="tools"],
+.lunac-context-tab__legend-dot[data-kind="tools"] {
+  background: var(--lunac-info);
+}
+
+.lunac-context-tab__stack-seg[data-kind="history"],
+.lunac-context-tab__legend-dot[data-kind="history"] {
+  background: var(--lunac-success);
+}
+
+.lunac-context-tab__stack-seg[data-kind="outputs"],
+.lunac-context-tab__legend-dot[data-kind="outputs"] {
+  background: var(--lunac-warning);
+}
+
+.lunac-context-tab__legend {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 14px;
+}
+
+.lunac-context-tab__legend-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+}
+
+.lunac-context-tab__legend-dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+}
+
+.lunac-context-tab__legend-value {
+  margin-left: auto;
+  color: var(--lunac-text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-context-tab__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.lunac-context-tab__action {
+  height: 26px;
+  padding: 0 11px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.lunac-context-tab__action:hover {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
+.lunac-context-tab__action--primary {
+  border-color: var(--lunac-accent);
+  color: var(--lunac-accent);
+}
+
+.lunac-context-tab__note {
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+}
+
+.lunac-context-tab__turn {
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 8px;
+  padding: 5px 0;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
+  font-size: 11px;
+}
+
+.lunac-context-tab__turn-role {
+  flex: none;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-context-tab__turn-text {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--lunac-text-dim);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-context-tab__turn-meta {
+  flex: none;
+  color: var(--lunac-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-context-tab__empty {
+  padding: 6px 0;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+}
+
+.lunac-context-tab__raw {
+  padding: 10px 12px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface-nav);
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+}
+
+.lunac-context-tab__raw summary {
+  color: var(--lunac-text);
+  cursor: pointer;
+}
+
+.lunac-context-tab__raw pre {
+  max-height: 320px;
+  margin: 8px 0 0;
+  overflow-y: auto;
+  color: var(--lunac-text-muted);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 10.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }

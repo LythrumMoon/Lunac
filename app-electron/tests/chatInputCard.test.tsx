@@ -3,15 +3,20 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  ATTACHMENT_THUMB_SIZE,
   ChatInputCard,
   THINKING_EFFORTS,
   attachmentsFromFiles,
   findSlashPalette,
   isImagePath,
   matchSlashCommands,
+  readLocalImagePreview,
 } from "../src/renderer/windows/chat/ChatInputCard";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  delete (window as { lunac?: unknown }).lunac;
+});
 
 const personas = [
   { id: "default", name: "默认" },
@@ -169,8 +174,34 @@ describe("ChatInputCard", () => {
     );
     expect(isImagePath("C:\\pics\\A.BMP")).toBe(true);
     expect(isImagePath("C:\\docs\\b.txt")).toBe(false);
-    expect(screen.getByTestId("attachment-thumb").getAttribute("alt")).toBe("a.bmp");
+    const thumb = screen.getByTestId("attachment-thumb");
+    expect(thumb.getAttribute("alt")).toBe("a.bmp");
+    // Composer thumbnails are a compact 42x42 square.
+    expect(ATTACHMENT_THUMB_SIZE).toBe(42);
+    expect(thumb.getAttribute("width")).toBe("42");
+    expect(thumb.getAttribute("height")).toBe("42");
     expect(screen.getByText("b.txt")).toBeTruthy();
+  });
+
+  it("lazily loads a zero-copy local image through the readFilePreview bridge", async () => {
+    const readFilePreview = vi.fn(async () => "data:image/png;base64,LOCAL");
+    (window as unknown as { lunac?: unknown }).lunac = { readFilePreview };
+    render(
+      <ChatInputCard
+        value=""
+        onChange={() => undefined}
+        attachments={[{ id: "local", path: "C:\\pics\\photo.png" }]}
+      />,
+    );
+    await vi.waitFor(() => {
+      expect(screen.getByTestId("attachment-thumb").getAttribute("src")).toBe(
+        "data:image/png;base64,LOCAL",
+      );
+    });
+    expect(readFilePreview).toHaveBeenCalledWith("C:\\pics\\photo.png");
+    // The inline data URL wins and never hits the bridge.
+    expect(await readLocalImagePreview("data:image/png;base64,AA")).toBeNull();
+    expect(await readLocalImagePreview("")).toBeNull();
   });
 
   describe("drag and drop plus Ctrl+V attachments", () => {
@@ -266,6 +297,25 @@ describe("ChatInputCard", () => {
       expect(added.map((item) => item.name)).toEqual(["clip.mp4", "notes.md"]);
       expect(isImagePath("clip.mp4")).toBe(false);
       expect(isImagePath("notes.md")).toBe(false);
+    });
+
+    it("stages a path-less pasted screenshot so the turn carries an absolute path", async () => {
+      const staged = "D:\\Lunac\\cache\\media\\clipboard\\0123456789abcdef.png";
+      const bridge = vi.fn().mockResolvedValue(staged);
+      (window as unknown as { lunac: unknown }).lunac = { stageClipboardImage: bridge };
+
+      const added = await attachmentsFromFiles(
+        [new File(["png-bytes"], "image.png", { type: "image/png" })],
+        2,
+      );
+
+      expect(bridge).toHaveBeenCalledTimes(1);
+      expect(bridge.mock.calls[0][0].mime).toBe("image/png");
+      expect(bridge.mock.calls[0][0].data.startsWith("data:image/png;base64,")).toBe(true);
+      expect(added[0].path).toBe(staged);
+      expect(added[0].name).toBe("image.png");
+      // The thumbnail keeps its inline data URL; only the path travels onward.
+      expect(added[0].src?.startsWith("data:image/png")).toBe(true);
     });
   });
 
@@ -442,6 +492,82 @@ describe("ChatInputCard", () => {
       expect(screen.queryByTestId("composer-chips")).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: "发送" }));
       expect(onSend).toHaveBeenCalledWith("普通消息");
+    });
+  });
+
+  describe("dual usage slot and symmetric hover capsules", () => {
+    it("renders the 35% / 30% / 35% slot above the textarea", () => {
+      render(
+        <ChatInputCard
+          value=""
+          onChange={() => undefined}
+          tokenUsage={{ used: 25_000, limit: 100_000 }}
+          contextUsage={{ used: 60_000, limit: 100_000 }}
+        />,
+      );
+      const bar = screen.getByTestId("composer-usage-bar");
+      const textarea = screen.getByRole("textbox", { name: "消息" });
+      // The dual slot sits above the composer input, not under the toolbar.
+      expect(
+        bar.compareDocumentPosition(textarea) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      const left = screen.getByTestId("composer-usage-left");
+      const middle = screen.getByTestId("composer-usage-middle");
+      const right = screen.getByTestId("composer-usage-right");
+      expect(left.getAttribute("data-percent")).toBe("25");
+      expect(right.getAttribute("data-percent")).toBe("60");
+      // The middle 30% is intentionally an empty spacer.
+      expect(middle.textContent).toBe("");
+      expect(left.className).toContain("slot--left");
+      expect(middle.className).toContain("slot--middle");
+      expect(right.className).toContain("slot--right");
+    });
+
+    it("reveals the left hover capsule and its usage popover", () => {
+      render(
+        <ChatInputCard
+          value=""
+          onChange={() => undefined}
+          tokenUsage={{ used: 25_000, limit: 100_000 }}
+          usageDetails={{
+            inputTokens: 1_200,
+            outputTokens: 300,
+            reasoningTokens: 64,
+            cacheReadTokens: 800,
+            cacheHitRatio: 0.42,
+            estimatedCost: 0.0123,
+            durationMs: 3_200,
+          }}
+        />,
+      );
+      expect(screen.queryByTestId("composer-usage-capsule-left")).toBeNull();
+      fireEvent.mouseEnter(screen.getByTestId("composer-usage-left"));
+      fireEvent.click(screen.getByTestId("composer-usage-capsule-left"));
+      const popover = screen.getByTestId("composer-usage-popover");
+      expect(popover.textContent).toContain("输入");
+      expect(popover.textContent).toContain("1.2k");
+      expect(popover.textContent).toContain("推理");
+      expect(popover.textContent).toContain("64");
+      expect(popover.textContent).toContain("缓存命中");
+      expect(popover.textContent).toContain("42%");
+      expect(popover.textContent).toContain("$0.0123");
+      expect(popover.textContent).toContain("3.2s");
+    });
+
+    it("opens the context tab from the symmetric right hover capsule", () => {
+      const onOpenContextTab = vi.fn();
+      render(
+        <ChatInputCard
+          value=""
+          onChange={() => undefined}
+          contextUsage={{ used: 40_000, limit: 100_000 }}
+          onOpenContextTab={onOpenContextTab}
+        />,
+      );
+      expect(screen.queryByTestId("composer-usage-capsule-right")).toBeNull();
+      fireEvent.mouseEnter(screen.getByTestId("composer-usage-right"));
+      fireEvent.click(screen.getByTestId("composer-usage-capsule-right"));
+      expect(onOpenContextTab).toHaveBeenCalledTimes(1);
     });
   });
 });

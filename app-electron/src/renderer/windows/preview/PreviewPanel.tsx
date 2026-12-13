@@ -14,6 +14,7 @@ import {
 } from "react";
 
 import { HoverRevealButton } from "../../components/HoverRevealButton";
+import { daemonPostJson } from "../../api/daemonBridge";
 import {
   UniversalSearch,
   UniversalSearchTrigger,
@@ -28,13 +29,16 @@ import {
   TabBar,
   SIDE_CHAT_TAB,
   COMPUTER_USE_TAB,
+  CONTEXT_TAB,
   reorderPreviewTabs,
   withSideChatTab,
   withComputerUseTab,
+  withContextTab,
   tabTitleFromPath,
   type PreviewTab,
   type PreviewTabKind,
 } from "./TabBar";
+import { ContextTab, type ContextTabData } from "./ContextTab";
 import {
   ComputerUsePanel,
   type ComputerUseDataSource,
@@ -54,8 +58,16 @@ import {
   computeLineDiff,
   diffHunkRanges,
 } from "./MonacoDiffView";
+import { ImagePreview, isPreviewImagePath } from "./ImagePreview";
+import { TextFilePreview } from "./TextFilePreview";
 
-export type PreviewAction = "file" | "file-ops" | "terminal" | "session" | "side-chat";
+export type PreviewAction =
+  | "file"
+  | "file-ops"
+  | "terminal"
+  | "session"
+  | "side-chat"
+  | "context";
 
 export const DEFAULT_PREVIEW_STORAGE_KEY = "lunac.preview.state";
 export const PREVIEW_TREE_WIDTH_KEY = "lunac.preview.treeWidth";
@@ -345,6 +357,12 @@ export interface PreviewPanelProps {
   /** Mounts the real terminal inside the embedded bottom drawer. */
   renderTerminal?: (visible: boolean, terminalId: string) => ReactNode;
   /**
+   * Closing a terminal tab is the ONLY thing that ends its shell. The daemon
+   * keeps a session alive when a socket disconnects (re-mount / panel toggle
+   * must re-attach to the same cmd.exe), so the tab close has to say so.
+   */
+  onCloseTerminal?: (terminalId: string) => void;
+  /**
    * Side chat surface: `controller` comes from WindowRouter so the transcript
    * survives closings; the rest wires the composer and quoting.
    */
@@ -352,6 +370,13 @@ export interface PreviewPanelProps {
   /** Selection-capsule request: switch to 侧对话 with this excerpt prefilled. */
   sideChatRequest?: PreviewSideChatRequest;
   computerUse?: ComputerUseDataSource;
+  /** Snapshot rendered by the 上下文 tab. */
+  context?: ContextTabData;
+  /** Bumped by the composer's right hover capsule to open 上下文. */
+  contextTabRequest?: { nonce?: number };
+  onCompactContext?: () => void;
+  onTrimToolOutputs?: () => void;
+  onExportContext?: () => void;
   className?: string;
 }
 
@@ -423,6 +448,14 @@ function ActionIcon({ action }: { action: PreviewAction }) {
         <path d="M5.5 9.5h5M5.5 13h3.5" />
       </>
     ),
+    context: (
+      <>
+        <path d="M4 5h16" />
+        <path d="M4 10h10" />
+        <path d="M4 15h13" />
+        <path d="M4 20h7" />
+      </>
+    ),
   };
   return (
     <svg
@@ -447,22 +480,12 @@ const ACTION_LABELS: Record<PreviewAction, string> = {
   terminal: "终端",
   session: "计算机使用",
   "side-chat": "侧对话",
+  context: "上下文",
 };
 
-/** Minimal daemon bridge for the file-operation menu; falls back to `fetch`. */
+/** Daemon POST for the file-operation menu, loopback handshake aware. */
 async function postDaemon(route: string, body: Record<string, unknown>): Promise<void> {
-  const host = window.lunac as
-    | { postJson?: <T>(route: string, body: unknown) => Promise<T> }
-    | undefined;
-  if (host?.postJson) {
-    await host.postJson(route, body);
-    return;
-  }
-  await fetch(route, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+  await daemonPostJson(route, body);
 }
 
 export async function copyTextToClipboard(text: string): Promise<void> {
@@ -496,9 +519,15 @@ export function PreviewPanel({
   searchShortcut = true,
   renderTab,
   renderTerminal,
+  onCloseTerminal,
   sideChat,
   sideChatRequest,
   computerUse,
+  context,
+  contextTabRequest,
+  onCompactContext,
+  onTrimToolOutputs,
+  onExportContext,
   className,
 }: PreviewPanelProps) {
   const bootstrap = useRef<PreviewTabState | null>(null);
@@ -583,6 +612,15 @@ export function PreviewPanel({
   const activeTab = tabs.find((tab) => tab.id === activeId) ?? tabs[0] ?? { ...WORKSPACE_TAB };
   const sideChatOpen = Boolean(sideChat) && activeTab.kind === "side-chat";
   const computerUseActive = activeTab.kind === "computer-use";
+  /**
+   * Images never reach Monaco: a `.png` or a ShareX `.bmp` screenshot would
+   * only render binary gibberish. Workspace files and out-of-workspace
+   * attachments both land on the same native viewer.
+   */
+  const activeImagePath =
+    activeTab.kind === "file" && isPreviewImagePath(activeTab.target ?? "")
+      ? (activeTab.target ?? "")
+      : "";
 
   /** Modified-file review data for one tab, or null when it is not changed. */
   const reviewFor = (tab: PreviewTab) => {
@@ -672,6 +710,27 @@ export function PreviewPanel({
     setActiveId(COMPUTER_USE_TAB.id);
   };
 
+  /**
+   * The composer's right hover capsule asks for the 上下文 tab. The same tab is
+   * reused, so repeated requests simply focus it again.
+   */
+  const openContextTab = () => {
+    setMenu(null);
+    setTabs((current) => visiblePreviewTabs(withContextTab(current)));
+    setActiveId(CONTEXT_TAB.id);
+  };
+
+  const contextRequestRef = useRef(0);
+  useEffect(() => {
+    const nonce = contextTabRequest?.nonce ?? 0;
+    if (nonce <= contextRequestRef.current) {
+      return;
+    }
+    contextRequestRef.current = nonce;
+    openContextTab();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [contextTabRequest?.nonce]);
+
   const openSideChatRef = useRef(openSideChat);
   openSideChatRef.current = openSideChat;
 
@@ -716,18 +775,17 @@ export function PreviewPanel({
   };
 
   const closeTerminal = (id: string) => {
-    setTerminalTabs((current) => {
-      const index = current.findIndex((terminal) => terminal.id === id);
-      const next = current.filter((terminal) => terminal.id !== id);
-      if (next.length === 0) {
-        setTerminalOpen(false);
-        setActiveTerminalId("");
-      } else if (activeTerminalId === id) {
-        const fallback = next[Math.max(0, index - 1)] ?? next[0];
-        setActiveTerminalId(fallback.id);
-      }
-      return next;
-    });
+    const index = terminalTabs.findIndex((terminal) => terminal.id === id);
+    const next = terminalTabs.filter((terminal) => terminal.id !== id);
+    if (next.length === 0) {
+      setTerminalOpen(false);
+      setActiveTerminalId("");
+    } else if (activeTerminalId === id) {
+      const fallback = next[Math.max(0, index - 1)] ?? next[0];
+      setActiveTerminalId(fallback.id);
+    }
+    setTerminalTabs(next);
+    onCloseTerminal?.(id);
   };
 
   const closeTab = (id: string) => {
@@ -915,6 +973,19 @@ export function PreviewPanel({
         </div>
       );
     }
+    if (action === "context") {
+      return (
+        <div className="lunac-preview-panel__action" key={action}>
+          <HoverRevealButton
+            icon={<ActionIcon action={action} />}
+            label={ACTION_LABELS[action]}
+            tooltip={ACTION_LABELS[action]}
+            active={activeTab.kind === "context"}
+            onPressed={openContextTab}
+          />
+        </div>
+      );
+    }
     const expanded =
       action === "terminal"
         ? terminalVisible
@@ -995,9 +1066,9 @@ export function PreviewPanel({
     >
       <header className="lunac-preview-panel__top">
         <div className="lunac-preview-panel__actions">
-          {(["file", "file-ops", "terminal", "session", "side-chat"] as PreviewAction[]).map(
-            actionButton,
-          )}
+          {(
+            ["file", "file-ops", "terminal", "session", "side-chat", "context"] as PreviewAction[]
+          ).map(actionButton)}
         </div>
         <div className="lunac-preview-panel__search">
           <UniversalSearchTrigger
@@ -1171,6 +1242,13 @@ export function PreviewPanel({
                 />
               ) : activeTab.kind === "computer-use" ? (
                 <ComputerUsePanel source={computerUse} />
+              ) : activeTab.kind === "context" ? (
+                <ContextTab
+                  data={context}
+                  onCompact={onCompactContext}
+                  onTrimToolOutputs={onTrimToolOutputs}
+                  onExport={onExportContext}
+                />
               ) : activeTab.kind === "workspace" ? (
                 <div className="lunac-preview-panel__empty">
                   <div className="lunac-preview-panel__empty-text">
@@ -1197,6 +1275,8 @@ export function PreviewPanel({
                 </div>
               ) : renderTab ? (
                 renderTab(activeTab)
+              ) : activeImagePath ? (
+                <ImagePreview path={activeImagePath} />
               ) : activeReview ? (
                 <MonacoDiffView
                   path={activeTab.target || activeTab.title}
@@ -1215,6 +1295,8 @@ export function PreviewPanel({
                     }
                   }}
                 />
+              ) : activeTab.kind === "file" && activeTab.target ? (
+                <TextFilePreview path={activeTab.target} />
               ) : (
                 <div className="lunac-preview-panel__file-placeholder">
                   {activeTab.target || activeTab.title}
@@ -1285,8 +1367,13 @@ export function PreviewPanel({
                       {renderTerminal ? (
                         renderTerminal(terminal.id === activeTerminalId, terminal.id)
                       ) : (
-                        <div className="lunac-preview-terminal__hint">
-                          <span className="lunac-preview-terminal__prompt">PS D:\workspace&gt;</span>
+                        // No daemon handshake means no PTY can exist. Showing a
+                        // fake prompt here is what made the pane look like a
+                        // working terminal that ignored every keystroke.
+                        <div className="lunac-preview-terminal__hint" role="status">
+                          <span className="lunac-preview-terminal__prompt">
+                            终端不可用：本地守护进程未连接
+                          </span>
                           <span className="lunac-preview-terminal__cursor" aria-hidden="true" />
                         </div>
                       )}

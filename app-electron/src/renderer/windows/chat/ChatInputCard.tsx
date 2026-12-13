@@ -7,7 +7,7 @@
  * opens the same v2 centered card inside the chat column.
  */
 
-import { useMemo, useState, type DragEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type DragEvent, type ReactNode } from "react";
 
 export type ThinkingEffort = "off" | "low" | "medium" | "high";
 export type RunMode = "manual" | "allowlist" | "auto";
@@ -42,6 +42,22 @@ export interface SlashCommand {
 export interface TokenUsage {
   used: number;
   limit?: number;
+}
+
+/**
+ * Per-session usage facts shown by the left hover capsule.
+ *
+ * Token fields are absolute counts. `cacheHitRatio` is a 0..1 ratio and
+ * `durationMs` is the wall-clock duration of the latest completed turn.
+ */
+export interface UsageDetails {
+  inputTokens?: number;
+  outputTokens?: number;
+  reasoningTokens?: number;
+  cacheReadTokens?: number;
+  cacheHitRatio?: number;
+  estimatedCost?: number;
+  durationMs?: number;
 }
 
 /** A passage quoted out of the chat stream, shown as a removable chip. */
@@ -137,6 +153,45 @@ export function formatTokenCount(value: number): string {
   return `${(count / 1_000_000).toFixed(1)}m`;
 }
 
+/** `1.2s` / `2m 3s`; unknown durations stay a plain dash. */
+export function formatUsageDuration(value?: number): string {
+  if (value === undefined || !Number.isFinite(value) || value < 0) {
+    return "—";
+  }
+  if (value < 1000) {
+    return `${Math.round(value)}ms`;
+  }
+  const seconds = value / 1000;
+  if (seconds < 60) {
+    return `${seconds.toFixed(1)}s`;
+  }
+  const minutes = Math.floor(seconds / 60);
+  const rest = Math.round(seconds % 60);
+  return `${minutes}m ${rest}s`;
+}
+
+/** Unknown token counts stay a dash so a missing host metric is never `0`. */
+function formatUsageTokens(value?: number): string {
+  return value === undefined ? "—" : formatTokenCount(value);
+}
+
+/** Cache hit ratio, defined as 0..1 but tolerant of an already-scaled percent. */
+export function formatCacheHitRatio(value?: number): string {
+  if (value === undefined || !Number.isFinite(value) || value < 0) {
+    return "—";
+  }
+  const percent = value <= 1 ? value * 100 : value;
+  return `${Number(percent.toFixed(1))}%`;
+}
+
+/** Estimated cost in the currency unit reported by the host. */
+export function formatEstimatedCost(value?: number): string {
+  if (value === undefined || !Number.isFinite(value) || value < 0) {
+    return "—";
+  }
+  return `$${value.toFixed(value >= 1 ? 2 : 4)}`;
+}
+
 export interface ChatInputCardProps {
   value: string;
   onChange: (value: string) => void;
@@ -163,8 +218,14 @@ export interface ChatInputCardProps {
   /** Toggles the independent side-question drawer. */
   sideChatOpen?: boolean;
   onOpenSideChat?: () => void;
-  /** Real session token usage shown under the composer. */
+  /** Real session token usage shown in the left half of the dual slot. */
   tokenUsage?: TokenUsage;
+  /** Context-window occupancy shown in the right half; defaults to `tokenUsage`. */
+  contextUsage?: TokenUsage;
+  /** Input / output / reasoning / cache / cost / duration for the hover panel. */
+  usageDetails?: UsageDetails;
+  /** Right hover capsule: opens the 上下文 tab in the preview workspace. */
+  onOpenContextTab?: () => void;
   /** Passages quoted from the stream, rendered as chips above the textarea. */
   quotes?: readonly QuoteChip[];
   onRemoveQuote?: (id: string) => void;
@@ -330,6 +391,38 @@ function readFileAsDataUrl(file: File): Promise<string | null> {
 }
 
 /**
+ * Persist a path-less pasted image and return its absolute disk path.
+ *
+ * A clipboard screenshot carries no path, so the turn used to reach the agent as
+ * `- image.png` and the model searched its own folder for a file that was never
+ * there. The main process writes the bytes into `cache/media/clipboard/` and hands
+ * back the absolute path; the copy lives outside every workspace, so switching the
+ * bound folder never orphans an attachment. Returns `""` when the bridge is absent
+ * (browser / test harness) or the write fails, leaving the old fallback in place.
+ */
+export async function stagePastedImage(dataUrl: string, mime: string): Promise<string> {
+  const bridge = (
+    window as unknown as {
+      lunac?: {
+        stageClipboardImage?: (payload: {
+          data: string;
+          mime: string;
+        }) => Promise<string | null>;
+      };
+    }
+  ).lunac?.stageClipboardImage;
+  if (typeof bridge !== "function" || !dataUrl || !mime) {
+    return "";
+  }
+  try {
+    const staged = await bridge({ data: dataUrl, mime });
+    return typeof staged === "string" ? staged.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+/**
  * Turn dropped or pasted `File` objects into composer attachments. Every file
  * type is accepted; images additionally carry a data URL so the thumbnail shows
  * up immediately.
@@ -361,6 +454,12 @@ export async function attachmentsFromFiles(
       const src = await readFileAsDataUrl(file);
       if (src) {
         attachment.src = src;
+        // No disk path: stage the bytes so the attachment carries a real absolute
+        // path into the prompt instead of a bare `image.png`.
+        const staged = await stagePastedImage(src, mime);
+        if (staged) {
+          attachment.path = staged;
+        }
       }
     }
     next.push(attachment);
@@ -392,6 +491,95 @@ export function filesFromClipboard(data: DataTransfer | null | undefined): File[
 export function fileUrl(path: string): string {
   const normalized = path.replace(/\\/g, "/");
   return `file:///${encodeURI(normalized).replace(/#/g, "%23")}`;
+}
+
+/** Exact square thumbnail size shared by the composer and the stream. */
+export const ATTACHMENT_THUMB_SIZE = 42;
+
+/**
+ * Lazily read a zero-copy local image through the preload bridge. Returns
+ * `null` when the file cannot be read (or the bridge is unavailable), so the
+ * caller keeps its `file://` fallback instead of breaking the thumbnail.
+ */
+export async function readLocalImagePreview(path: string): Promise<string | null> {
+  const target = path.trim();
+  if (!target || /^(data|blob|https?):/i.test(target)) {
+    return null;
+  }
+  const bridge = (
+    window as unknown as {
+      lunac?: { readFilePreview?: (path: string) => Promise<string | null> | string | null };
+    }
+  ).lunac?.readFilePreview;
+  if (typeof bridge !== "function") {
+    return null;
+  }
+  try {
+    const result = await bridge(target);
+    return typeof result === "string" && result.trim() ? result : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Real preview source for one composer attachment: the in-memory data URL
+ * first, then a lazy bridge read of the local file, then the `file://` URL.
+ */
+export function useAttachmentPreviewSrc(attachment: InputAttachment): string {
+  const immediate = attachmentSrc(attachment);
+  const hasInline = Boolean(attachment.src && attachment.src.trim());
+  const [loaded, setLoaded] = useState<string | null>(null);
+  useEffect(() => {
+    if (hasInline) {
+      setLoaded(null);
+      return;
+    }
+    let alive = true;
+    void readLocalImagePreview(attachment.path).then((value) => {
+      if (alive && value) {
+        setLoaded(value);
+      }
+    });
+    return () => {
+      alive = false;
+    };
+  }, [hasInline, attachment.path]);
+  return loaded ?? immediate;
+}
+
+/** `42x42` composer thumbnail that lazily resolves its local image preview. */
+function ComposerThumb({
+  attachment,
+  label,
+  onRemove,
+}: {
+  attachment: InputAttachment;
+  label: string;
+  onRemove?: () => void;
+}) {
+  const src = useAttachmentPreviewSrc(attachment);
+  return (
+    <>
+      <img
+        data-testid="attachment-thumb"
+        src={src}
+        alt={label}
+        width={ATTACHMENT_THUMB_SIZE}
+        height={ATTACHMENT_THUMB_SIZE}
+      />
+      {onRemove ? (
+        <button
+          type="button"
+          className="lunac-input-card__thumb-remove"
+          aria-label={`移除附件 ${label}`}
+          onClick={onRemove}
+        >
+          {CloseGlyph}
+        </button>
+      ) : null}
+    </>
+  );
 }
 
 /**
@@ -530,6 +718,9 @@ export function ChatInputCard({
   runMode = "allowlist",
   onRunModeChange,
   tokenUsage,
+  contextUsage,
+  usageDetails,
+  onOpenContextTab,
   quotes = [],
   onRemoveQuote,
   commands = [],
@@ -540,6 +731,8 @@ export function ChatInputCard({
   const [modelOpen, setModelOpen] = useState(false);
   const [runModeOpen, setRunModeOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [usageHover, setUsageHover] = useState<"left" | "right" | null>(null);
+  const [usagePopoverOpen, setUsagePopoverOpen] = useState(false);
   const slashMatches = useMemo(() => matchSlashCommands(value), [value]);
   const palette = useMemo(() => findSlashPalette(value), [value]);
   const slashStart = palette?.start ?? 0;
@@ -548,8 +741,14 @@ export function ChatInputCard({
   const runModeLabel = RUN_MODES.find((item) => item.id === runMode)?.label ?? "白名单";
   const currentEffortLabel = effortLabel(thinkingEffort);
   const usagePercent = contextUsagePercent(tokenUsage);
+  const contextPercent = contextUsagePercent(contextUsage ?? tokenUsage);
   const usageUsed = Math.max(0, Math.trunc(tokenUsage?.used ?? 0));
   const usageLimit = Math.max(1, Math.trunc(tokenUsage?.limit ?? DEFAULT_CONTEXT_LIMIT));
+  const contextUsed = Math.max(0, Math.trunc((contextUsage ?? tokenUsage)?.used ?? 0));
+  const contextLimit = Math.max(
+    1,
+    Math.trunc((contextUsage ?? tokenUsage)?.limit ?? DEFAULT_CONTEXT_LIMIT),
+  );
   const canSend = value.trim().length > 0 || quotes.length > 0 || commands.length > 0;
 
   const send = () => {
@@ -624,23 +823,11 @@ export function ChatInputCard({
                   data-testid="attachment-thumb-wrap"
                   title={title}
                 >
-                  <img
-                    data-testid="attachment-thumb"
-                    src={attachmentSrc(attachment)}
-                    alt={label}
-                    width={28}
-                    height={28}
+                  <ComposerThumb
+                    attachment={attachment}
+                    label={label}
+                    onRemove={onRemoveAttachment ? () => onRemoveAttachment(id) : undefined}
                   />
-                  {onRemoveAttachment ? (
-                    <button
-                      type="button"
-                      className="lunac-input-card__thumb-remove"
-                      aria-label={`移除附件 ${label}`}
-                      onClick={() => onRemoveAttachment(id)}
-                    >
-                      {CloseGlyph}
-                    </button>
-                  ) : null}
                 </span>
               ) : (
                 <span
@@ -833,6 +1020,158 @@ export function ChatInputCard({
         </div>
       ) : null}
 
+      <div
+        className="lunac-input-card__dualslot"
+        data-testid="composer-usage-bar"
+        data-percent={usagePercent}
+        aria-label={`上下文用量 ${usagePercent}%`}
+        title={`Token 用量 ${formatTokenCount(usageUsed)} / ${formatTokenCount(usageLimit)} · 上下文占用 ${contextPercent}%`}
+      >
+        <div
+          className="lunac-input-card__slot lunac-input-card__slot--left"
+          data-testid="composer-usage-left"
+          data-percent={usagePercent}
+          onMouseEnter={() => setUsageHover("left")}
+          onMouseLeave={() => setUsageHover(null)}
+        >
+          <span className="lunac-input-card__slot-label" aria-hidden="true">
+            Token
+          </span>
+          <div
+            className="lunac-input-card__usage-track"
+            role="progressbar"
+            aria-label="Token 用量"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={usagePercent}
+          >
+            <span
+              className="lunac-input-card__usage-fill"
+              style={{ width: `${usagePercent}%` }}
+            />
+          </div>
+          <span className="lunac-input-card__usage-percent">{usagePercent}%</span>
+          <span className="lunac-input-card__usage-count">
+            {formatTokenCount(usageUsed)}
+          </span>
+          {usageHover === "left" || usagePopoverOpen ? (
+            <button
+              type="button"
+              className="lunac-input-card__usage-capsule lunac-input-card__usage-capsule--left"
+              data-testid="composer-usage-capsule-left"
+              aria-label="查看用量明细"
+              aria-expanded={usagePopoverOpen}
+              onClick={() => setUsagePopoverOpen((open) => !open)}
+            >
+              明细
+            </button>
+          ) : null}
+          {usagePopoverOpen ? (
+            <div
+              className="lunac-input-card__usage-popover"
+              data-testid="composer-usage-popover"
+              role="dialog"
+              aria-label="用量明细"
+            >
+              <div className="lunac-input-card__usage-popover-title">本轮用量</div>
+              <div className="lunac-input-card__usage-popover-grid">
+                <span className="lunac-input-card__usage-popover-item">
+                  <span className="lunac-input-card__usage-popover-label">输入</span>
+                  <span className="lunac-input-card__usage-popover-value">
+                    {formatUsageTokens(usageDetails?.inputTokens)}
+                  </span>
+                </span>
+                <span className="lunac-input-card__usage-popover-item">
+                  <span className="lunac-input-card__usage-popover-label">输出</span>
+                  <span className="lunac-input-card__usage-popover-value">
+                    {formatUsageTokens(usageDetails?.outputTokens)}
+                  </span>
+                </span>
+                <span className="lunac-input-card__usage-popover-item">
+                  <span className="lunac-input-card__usage-popover-label">推理</span>
+                  <span className="lunac-input-card__usage-popover-value">
+                    {formatUsageTokens(usageDetails?.reasoningTokens)}
+                  </span>
+                </span>
+                <span className="lunac-input-card__usage-popover-item">
+                  <span className="lunac-input-card__usage-popover-label">缓存</span>
+                  <span className="lunac-input-card__usage-popover-value">
+                    {formatUsageTokens(usageDetails?.cacheReadTokens)}
+                  </span>
+                </span>
+                <span className="lunac-input-card__usage-popover-item">
+                  <span className="lunac-input-card__usage-popover-label">缓存命中</span>
+                  <span className="lunac-input-card__usage-popover-value">
+                    {formatCacheHitRatio(usageDetails?.cacheHitRatio)}
+                  </span>
+                </span>
+                <span className="lunac-input-card__usage-popover-item">
+                  <span className="lunac-input-card__usage-popover-label">预估费用</span>
+                  <span className="lunac-input-card__usage-popover-value">
+                    {formatEstimatedCost(usageDetails?.estimatedCost)}
+                  </span>
+                </span>
+                <span className="lunac-input-card__usage-popover-item">
+                  <span className="lunac-input-card__usage-popover-label">耗时</span>
+                  <span className="lunac-input-card__usage-popover-value">
+                    {formatUsageDuration(usageDetails?.durationMs)}
+                  </span>
+                </span>
+              </div>
+            </div>
+          ) : null}
+        </div>
+        <div
+          className="lunac-input-card__slot lunac-input-card__slot--middle"
+          data-testid="composer-usage-middle"
+          aria-hidden="true"
+        />
+        <div
+          className="lunac-input-card__slot lunac-input-card__slot--right"
+          data-testid="composer-usage-right"
+          data-percent={contextPercent}
+          onMouseEnter={() => setUsageHover("right")}
+          onMouseLeave={() => setUsageHover(null)}
+        >
+          <span className="lunac-input-card__usage-count">
+            {formatTokenCount(contextUsed)}
+            <span className="lunac-input-card__usage-limit">
+              {" / "}
+              {formatTokenCount(contextLimit)}
+            </span>
+          </span>
+          <div
+            className="lunac-input-card__usage-track"
+            role="progressbar"
+            aria-label="上下文占用"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={contextPercent}
+          >
+            <span
+              className="lunac-input-card__usage-fill"
+              style={{ width: `${contextPercent}%` }}
+            />
+          </div>
+          <span className="lunac-input-card__usage-percent">{contextPercent}%</span>
+          <span className="lunac-input-card__slot-label" aria-hidden="true">
+            上下文
+          </span>
+          {usageHover === "right" ? (
+            <button
+              type="button"
+              className="lunac-input-card__usage-capsule lunac-input-card__usage-capsule--right"
+              data-testid="composer-usage-capsule-right"
+              aria-label="打开上下文标签页"
+              title="打开上下文"
+              onClick={() => onOpenContextTab?.()}
+            >
+              上下文
+            </button>
+          ) : null}
+        </div>
+      </div>
+
       <textarea
         className="lunac-input-card__textarea"
         aria-label="消息"
@@ -856,31 +1195,6 @@ export function ChatInputCard({
           }
         }}
       />
-
-      <div
-        className="lunac-input-card__usage"
-        data-testid="composer-usage-bar"
-        data-percent={usagePercent}
-        aria-label={`上下文用量 ${usagePercent}%`}
-        title={`上下文用量 ${formatTokenCount(usageUsed)} / ${formatTokenCount(usageLimit)}`}
-      >
-        <div className="lunac-input-card__usage-track" aria-hidden="true">
-          <span
-            className="lunac-input-card__usage-fill"
-            style={{ width: `${usagePercent}%` }}
-          />
-        </div>
-        <span className="lunac-input-card__usage-percent">{usagePercent}%</span>
-        <span className="lunac-input-card__usage-count">
-          {formatTokenCount(usageUsed)}
-          {usageUsed > 0 ? (
-            <span className="lunac-input-card__usage-limit">
-              {" / "}
-              {formatTokenCount(usageLimit)}
-            </span>
-          ) : null}
-        </span>
-      </div>
 
       <div className="lunac-input-card__toolbar">
         <button
