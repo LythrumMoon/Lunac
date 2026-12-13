@@ -2069,7 +2069,10 @@ mod tests {
         );
         assert_eq!(response.status, "200 OK", "{}", response.body);
         let value: Value = serde_json::from_str(&response.body).expect("json");
-        assert_eq!(value["plugin_id"], "evil", "非法 id 只保留安全字符");
+        assert_eq!(
+            value["plugin_id"], "app",
+            "未知插件收口到 app（A-R3-3 收紧 normalize_plugin_scope 白名单）"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
