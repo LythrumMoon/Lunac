@@ -102,7 +102,7 @@ impl SpotifyConfig {
 }
 
 pub fn config_path(root: &Path) -> PathBuf {
-    root.join("config").join("music.json")
+    crate::paths::config_write_path(root, "music", "music.json")
 }
 
 fn load_config(root: &Path) -> SpotifyConfig {

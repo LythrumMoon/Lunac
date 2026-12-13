@@ -1,0 +1,26 @@
+/*
+ * Audio studio - spatial 7.1 pane (A1).
+ * Appended to the shared `audioStudio.shared.css` tokens/base rules.
+ */
+
+/* Section lane used by the spatial presets row --------------------- */
+
+.lunac-audio-studio--spatial {
+  gap: 12px;
+}
+
+.lunac-audio-studio--spatial .lunac-audio-studio__preset-grid {
+  grid-template-columns: repeat(auto-fill, minmax(184px, 1fr));
+}
+
+.lunac-audio-studio--spatial .lunac-audio-studio__card {
+  background: linear-gradient(
+    180deg,
+    rgba(var(--lunac-accent-rgb), 0.05),
+    var(--lunac-audio-glass-deep)
+  );
+}
+
+.lunac-audio-studio--spatial .lunac-audio-studio__ring {
+  max-width: 236px;
+}

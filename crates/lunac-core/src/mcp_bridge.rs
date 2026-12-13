@@ -962,7 +962,10 @@ fn maybe_elicit(session: &mut Session, tool: &ToolDef, arguments: &Value) -> Res
 
 /// FFI 入口：阻塞跑完整个 stdio 会话（agent 关管道 = EOF ⇒ 返回 0）。
 pub fn serve_stdio() -> i32 {
-    let root = crate::exe_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+    // 打包后 exe 在 `<root>\resources\`，数据根必须与 daemon / 日志 / 崩溃账本同口径
+    // （`LUNAC_DATA_DIR` 优先），否则桥会去 `resources\` 下找 `config/ai.json`
+    // 和 `extensions/local/*.json` —— 那里什么都没有，工具表恒空。
+    let root = crate::host_root();
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     // 主程序（Flutter）在 debug 构建里会把「The Dart VM service is listening on …」写到

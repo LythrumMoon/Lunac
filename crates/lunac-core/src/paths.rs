@@ -1,35 +1,129 @@
-//! 安装目录的**唯一真相源**（CMD-091）：5+1 顶层桶，别处一律从这里取路径。
+//! 安装目录的**唯一真相源**（CMD-091 / R2）：严格 6+1 顶层桶，别处一律从这里取路径。
 //!
 //! 布局（`<root>` = exe 所在目录）：
 //!
 //! | 桶 | 用途 |
 //! | --- | --- |
-//! | `<root>/config/` | 应用配置（ai.json / personas.json / pet-persona.md …）+ `config/plugins/` |
+//! | `<root>/config/` | 应用配置，按插件归属分类：`app/ ai/ music/ tuning/ pet/` + `plugins/` |
 //! | `<root>/state/` | 持久状态与认知库（`mind.db` / `chat.db` / `memory/` / `checkpoints/` / `apps/`） |
-//! | `<root>/extensions/` | 能力与插件（`market/` 市场安装包，`local/` 本地技能 / 工具 / 提示词） |
-//! | `<root>/workspace/` | 沙箱工作区与变更快照（不可当缓存删） |
-//! | `<root>/cache/` | 纯可再生缓存（日志 / WebView2 / 暂存 / 下载 / 索引 / 媒体） |
+//! | `<root>/extensions/` | `downloads/`（上游压缩包）、`market/<id>/{deps,src,dist,app}/`、`local/` |
+//! | `<root>/workspace/` | `default/`、`change-review/`、`worktrees/`（不可当缓存删） |
+//! | `<root>/cache/` | **纯可再生缓存**：`index/`、`media/`、`tool-outputs/` 等 |
+//! | `<root>/logs/` | 宿主 / 插件 / 崩溃日志（R3 分级日志的落点） |
+//! | `<root>/data/` | Flutter 引擎保留目录；其中 `data/electron/` 是 Electron `userData` |
 //!
-//! **`<root>/data/` 是 Flutter 引擎保留目录，永远不放用户 / 应用 / 插件数据。**
-//! 全部函数只做路径拼接，不建目录、不读盘，方便单测直接断言字符串。
+//! **硬约束**：
+//! - `cache/` 只放随时可重建的临时缓存，日志、驱动/上游压缩包、worktree 一律不住这里；
+//! - `config/ai.json` 是升级期间**永不移动、永不改写**的凭据文件，保留在 config 根；
+//! - `data/` 只承载引擎与 Electron `userData`，绝不放用户 / 应用 / 插件数据。
 //!
 //! 旧布局（v2 的 `runtime/`、`plugin-data/`、`plugins/`、`sandbox/`、`temp/`，
 //! 以及 v1 的 `Modules/`、`ModuleData/`、`skills/`、`tools/`、`prompts/`）
-//! 只在 `migration.rs` 里作为迁移来源出现；`legacy_*` 系列的最后一个用途是给引擎目录
-//! 做只读回退（开发版升级途中不至于找不到引擎）。
+//! 只在 `migration.rs` 里作为迁移来源出现；`legacy_*` 系列只用于只读回退。
 
 use std::path::{Path, PathBuf};
 
-// ── 1 应用配置 ──────────────────────────────────────────────────────
+// ── 1 应用配置（按插件归属分类） ─────────────────────────────────────
+
+/// 配置归属分组（R2）：`app` / `ai` / `music` / `tuning` / `pet`。
+pub const CONFIG_GROUPS: [&str; 5] = ["app", "ai", "music", "tuning", "pet"];
 
 /// `<root>/config`
 pub fn config_dir(root: &Path) -> PathBuf {
     root.join("config")
 }
 
-/// `<root>/config/ai.json`（agent 配置；`LUNAC_AI_CONFIG` 注入的同一份）。
+/// `<root>/config/<group>`（`group` 必须是 [`CONFIG_GROUPS`] 之一）。
+pub fn config_group_dir(root: &Path, group: &str) -> PathBuf {
+    debug_assert!(
+        CONFIG_GROUPS.contains(&group),
+        "unknown config group: {group}"
+    );
+    config_dir(root).join(group)
+}
+
+/// `<root>/config/app`
+pub fn config_app_dir(root: &Path) -> PathBuf {
+    config_group_dir(root, "app")
+}
+
+/// `<root>/config/ai`
+pub fn config_ai_dir(root: &Path) -> PathBuf {
+    config_group_dir(root, "ai")
+}
+
+/// `<root>/config/music`
+pub fn config_music_dir(root: &Path) -> PathBuf {
+    config_group_dir(root, "music")
+}
+
+/// `<root>/config/tuning`
+pub fn config_tuning_dir(root: &Path) -> PathBuf {
+    config_group_dir(root, "tuning")
+}
+
+/// `<root>/config/pet`
+pub fn config_pet_dir(root: &Path) -> PathBuf {
+    config_group_dir(root, "pet")
+}
+
+/// 分类后的配置落点：`<root>/config/<group>/<name>`。
+pub fn config_file_path(root: &Path, group: &str, name: &str) -> PathBuf {
+    config_group_dir(root, group).join(name)
+}
+
+/// 旧的扁平配置落点：`<root>/config/<name>`（只读回退 / 迁移来源）。
+pub fn config_legacy_path(root: &Path, name: &str) -> PathBuf {
+    config_dir(root).join(name)
+}
+
+/// 读配置时优先分类目录；分类文件不存在再回退旧扁平文件。
+///
+/// 这是「升级永不破坏用户配置」的关键：老版本写在 `config/*.json` 的文件，
+/// 即使迁移还没跑或迁移被跳过，也仍然读得到。
+pub fn config_read_path(root: &Path, group: &str, name: &str) -> PathBuf {
+    let canonical = config_file_path(root, group, name);
+    if canonical.exists() {
+        return canonical;
+    }
+    let legacy = config_legacy_path(root, name);
+    if legacy.exists() {
+        return legacy;
+    }
+    canonical
+}
+
+/// 写配置时的落点：已有分类文件写分类；只有旧扁平文件就继续写它（避免新旧分叉）；
+/// 全新配置一律写分类目录。
+///
+/// 返回前会幂等创建目标父目录 —— 调用方大量使用 `fs::write(path)` 直接落盘，
+/// 分类子目录（`config/app` 等）不保证已存在。
+pub fn config_write_path(root: &Path, group: &str, name: &str) -> PathBuf {
+    let canonical = config_file_path(root, group, name);
+    if canonical.exists() {
+        return canonical;
+    }
+    let legacy = config_legacy_path(root, name);
+    if legacy.exists() {
+        return legacy;
+    }
+    if let Some(parent) = canonical.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    canonical
+}
+
+/// `<root>/config/ai.json`（agent 凭据；`LUNAC_AI_CONFIG` 注入的同一份）。
+///
+/// R2：AI 凭据文件是唯一保留在 `config/` 根的文件（升级期间永不移动、永不改写）。
+/// 非凭据的 AI 配置（人格、对话设置、定价、MCP）都落到 `config/ai/`。
 pub fn ai_config_path(root: &Path) -> PathBuf {
-    config_dir(root).join("ai.json")
+    // 旧凭据文件优先：迁移永不移动它，任何 payload 模板也不得把它遮住。
+    let legacy = config_legacy_path(root, "ai.json");
+    if legacy.exists() {
+        return legacy;
+    }
+    config_read_path(root, "ai", "ai.json")
 }
 
 /// `<root>/config/plugins`（`trusted.json` / `toolchain.json` / 未来的 state.json）。
@@ -37,16 +131,55 @@ pub fn plugins_config_dir(root: &Path) -> PathBuf {
     config_dir(root).join("plugins")
 }
 
-// ── 2 插件安装目录（extensions/market） ─────────────────────────────
+// ── 2 插件安装目录（extensions/） ───────────────────────────────────
+
+/// `<root>/extensions`
+pub fn extensions_dir(root: &Path) -> PathBuf {
+    root.join("extensions")
+}
+
+/// `<root>/extensions/downloads`：GitHub / 上游 zip / 7z / 安装器压缩包。
+///
+/// R2 把下载缓存从 `cache/downloads` 迁出 —— 它是「可重下但不在安装目录内再生」的
+/// 上游资产，与纯缓存分开，避免清理 `cache/` 时误删正在续传的安装包。
+pub fn extensions_downloads_dir(root: &Path) -> PathBuf {
+    extensions_dir(root).join("downloads")
+}
+
+/// 兼容旧调用名：下载目录已迁到 [`extensions_downloads_dir`]。
+pub fn downloads_cache_dir(root: &Path) -> PathBuf {
+    extensions_downloads_dir(root)
+}
 
 /// `<root>/extensions/market`（取代 v2 `plugins/` 与 v1 `Modules/`）。
 pub fn plugins_dir(root: &Path) -> PathBuf {
-    root.join("extensions").join("market")
+    extensions_dir(root).join("market")
 }
 
 /// `<root>/extensions/market/<id>`
 pub fn plugin_dir(root: &Path, id: &str) -> PathBuf {
     plugins_dir(root).join(id)
+}
+
+/// 统一四段式插件布局（R2）：`deps` / `src` / `dist` / `app`。
+pub const PLUGIN_SECTIONS: [&str; 4] = ["deps", "src", "dist", "app"];
+
+/// `<root>/extensions/market/<id>/<section>`。
+pub fn plugin_section_dir(root: &Path, id: &str, section: &str) -> PathBuf {
+    debug_assert!(
+        PLUGIN_SECTIONS.contains(&section),
+        "unknown plugin section: {section}"
+    );
+    plugin_dir(root, id).join(section)
+}
+
+/// 幂等创建插件的四段式目录，返回插件根。
+pub fn ensure_plugin_layout(root: &Path, id: &str) -> PathBuf {
+    let dir = plugin_dir(root, id);
+    for section in PLUGIN_SECTIONS {
+        ensure_dir(&dir.join(section));
+    }
+    dir
 }
 
 /// 旧安装目录 `<root>/Modules`：**只读回退**，不再往这里写。
@@ -74,12 +207,22 @@ pub fn plugin_asset(root: &Path, id: &str, rel: &str) -> PathBuf {
     primary
 }
 
-/// **AI 扩展统一目录**：`<root>/extensions/local`。
+/// M4 可选外部 embedding 模型目录：`<root>/extensions/market/ai/models/embedding`。
 ///
-/// 同时承载灵魂三样东西：技能（`<key>/SKILL.md`）、自定义工具（`<name>.json`）、
-/// 提示词（`prompts/<name>.md`）。`curated.json` 是清单，**不是**工具定义。
+/// 外部 embedding 模型是 `ai` 插件模块的可选资产，所以跟 `extensions/` 走，
+/// 不落在可随时清空的 `cache/` 里；旧安装目录 `<root>/Modules/ai/models/embedding`
+/// 仍按 [`plugin_asset`] 的规则只读回退。内置 `builtin-ngram-i8-v1` 直接编译进
+/// `.exe`，这里为空也照样能检索。
+pub fn embedding_models_dir(root: &Path) -> PathBuf {
+    plugin_asset(root, "ai", "models/embedding")
+}
+
+/// **本地核心能力目录**：`<root>/extensions/local`。
+///
+/// 承载技能（`<key>/SKILL.md`）、自定义工具（`<name>.json`）、提示词
+/// （`prompts/<name>.md`）。`curated.json` 是清单，**不是**工具定义。
 pub fn ai_extensions_dir(root: &Path) -> PathBuf {
-    root.join("extensions").join("local")
+    extensions_dir(root).join("local")
 }
 
 /// `<root>/extensions/local/prompts`
@@ -99,7 +242,7 @@ pub fn state_dir(root: &Path) -> PathBuf {
     root.join("state")
 }
 
-/// `<root>/state/<id>`：内置模块的持久 KV 状态（`state/apps/<id>/` 的别名桶）。
+/// `<root>/state/apps`：内置模块的持久 KV 状态桶。
 ///
 /// 保留旧函数名 `plugin_data_dir`，让调用方零改动。
 pub fn plugin_data_dir(root: &Path) -> PathBuf {
@@ -109,6 +252,37 @@ pub fn plugin_data_dir(root: &Path) -> PathBuf {
 /// `<root>/state/apps/<id>`（`plugin_kv.rs` 的 `kv.json` 就落在这里）。
 pub fn plugin_data_of(root: &Path, id: &str) -> PathBuf {
     plugin_data_dir(root).join(id)
+}
+
+/// `<root>/state/<id>`：插件自己的持久状态目录（桌宠 / 代理 / 音乐等状态文件）。
+///
+/// 与 [`plugin_data_of`]（KV 桶）分开，专门承接原先散落在 `ModuleData/` 的
+/// `pet-state.json` / `proxy-state.json` / `music-state.json`。**只写这里，绝不回写
+/// `ModuleData/`**；旧文件在 `migration.rs` 里一次性、只读式迁入。
+pub fn plugin_state_dir(root: &Path, id: &str) -> PathBuf {
+    state_dir(root).join(id)
+}
+
+/// `<root>/state/pet/pet-state.json`（旧 `ModuleData/pet/pet-state.json` 的落点）。
+pub fn pet_state_path(root: &Path) -> PathBuf {
+    plugin_state_dir(root, "pet").join("pet-state.json")
+}
+
+/// `<root>/state/proxy/proxy-state.json`（旧 `ModuleData/proxy/proxy-state.json`）。
+pub fn proxy_state_path(root: &Path) -> PathBuf {
+    plugin_state_dir(root, "proxy").join("proxy-state.json")
+}
+
+/// `<root>/state/music/music-state.json`（旧 `ModuleData/music/music-state.json`）。
+pub fn music_state_path(root: &Path) -> PathBuf {
+    plugin_state_dir(root, "music").join("music-state.json")
+}
+
+/// `<root>/state/apps/plugins/runtime/<id>.json`（插件宿主运行态）。
+pub fn plugin_runtime_state_path(root: &Path, id: &str) -> PathBuf {
+    plugin_data_of(root, "plugins")
+        .join("runtime")
+        .join(format!("{id}.json"))
 }
 
 /// `ai` 插件类别：`<root>/state/apps/ai`。
@@ -129,6 +303,11 @@ pub fn ai_memory_dir(root: &Path) -> PathBuf {
 /// `<root>/state/checkpoints`（TurnCheckpoint / SessionEvent JSONL，跨重启续跑）。
 pub fn checkpoints_dir(root: &Path) -> PathBuf {
     state_dir(root).join("checkpoints")
+}
+
+/// `<root>/state/checkpoints/agent-<slot>`（逐槽检查点隔离）。
+pub fn agent_slot_checkpoints_dir(root: &Path, slot: &str) -> PathBuf {
+    checkpoints_dir(root).join(format!("agent-{slot}"))
 }
 
 /// `<root>/state/apps/ai/tasks`（`cron.json` / `cron-state.json` / `queue.json` / `sessions/`）。
@@ -193,7 +372,6 @@ pub fn recency_path(root: &Path) -> PathBuf {
 }
 
 /// `<root>/state/apps/launcher/app_registry.json`（自定义启动项清单；indexer 直接按同一路径写）。
-#[allow(dead_code)]
 pub fn app_registry_path(root: &Path) -> PathBuf {
     launcher_dir(root).join("app_registry.json")
 }
@@ -203,9 +381,12 @@ pub fn themes_dir(root: &Path) -> PathBuf {
     state_dir(root).join("themes")
 }
 
-/// 一次性迁移标记：`<root>/state/.layout-v3-migrated`。
+/// 一次性迁移标记：`<root>/state/.layout-r2-migrated`。
+///
+/// R2 升级会把 v3 布局里的 `cache/logs`、`cache/downloads`、`cache/agent-*/worktrees`
+/// 与扁平 `config/*.json` 再收口一次，所以标记版本独立于 v3。
 pub fn layout_marker_path(root: &Path) -> PathBuf {
-    state_dir(root).join(".layout-v3-migrated")
+    state_dir(root).join(".layout-r2-migrated")
 }
 
 // ── 5 沙箱工作区（workspace/，不是缓存，不能随手删） ────────────────
@@ -215,9 +396,14 @@ pub fn sandbox_dir(root: &Path) -> PathBuf {
     root.join("workspace")
 }
 
-/// `<root>/workspace/workspace`（agent 默认 cwd / 转换中间件落点，取代 `temp/transStorage`）。
+/// `<root>/workspace/default`（agent 默认 cwd / 转换中间件落点）。
 pub fn sandbox_workspace_dir(root: &Path) -> PathBuf {
-    sandbox_dir(root).join("workspace")
+    sandbox_dir(root).join("default")
+}
+
+/// 语义别名：`workspace/default`。
+pub fn workspace_default_dir(root: &Path) -> PathBuf {
+    sandbox_workspace_dir(root)
 }
 
 /// `<root>/workspace/change-review`（变更快照，取代 `temp/change-review`）。
@@ -230,16 +416,43 @@ pub fn worktrees_dir(root: &Path) -> PathBuf {
     sandbox_dir(root).join("worktrees")
 }
 
-// ── 6 缓存数据（cache/，可随时重建） ────────────────────────────────
+/// `<root>/workspace/worktrees/agent-<slot>`（逐槽 worktree 隔离）。
+pub fn agent_slot_worktrees_dir(root: &Path, slot: &str) -> PathBuf {
+    worktrees_dir(root).join(format!("agent-{slot}"))
+}
+
+// ── 6 缓存数据（cache/，纯可再生） ──────────────────────────────────
 
 /// `<root>/cache`
 pub fn cache_dir(root: &Path) -> PathBuf {
     root.join("cache")
 }
 
-/// `<root>/cache/logs`（宿主日志 / 崩溃日志 / 定时任务日志）。
-pub fn logs_dir(root: &Path) -> PathBuf {
-    cache_dir(root).join("logs")
+/// `<root>/cache/index`（`app-index-cache.json` / `file-index-cache.json`）。
+pub fn index_cache_dir(root: &Path) -> PathBuf {
+    cache_dir(root).join("index")
+}
+
+/// `<root>/cache/media`（`music-covers/` / `webm-audio/` / `pet-tts/` / `clipboard/` / `app-preview/`）。
+pub fn media_cache_dir(root: &Path) -> PathBuf {
+    cache_dir(root).join("media")
+}
+
+/// `<root>/cache/media/agent-<slot>/images`（agent 出图临时落点）。
+pub fn agent_slot_images_dir(root: &Path, slot: &str) -> PathBuf {
+    media_cache_dir(root)
+        .join(format!("agent-{slot}"))
+        .join("images")
+}
+
+/// `<root>/cache/tool-outputs`（超长工具输出全文落盘）。
+pub fn tool_outputs_dir(root: &Path) -> PathBuf {
+    cache_dir(root).join("tool-outputs")
+}
+
+/// `<root>/cache/tool-outputs/agent-<slot>`（逐槽工具输出隔离）。
+pub fn agent_slot_tool_outputs_dir(root: &Path, slot: &str) -> PathBuf {
+    tool_outputs_dir(root).join(format!("agent-{slot}"))
 }
 
 /// `<root>/cache/webview2`（桌宠与插件 WebView2 用户数据目录）。
@@ -253,32 +466,12 @@ pub fn staging_cache_dir(root: &Path) -> PathBuf {
     cache_dir(root).join("staging")
 }
 
-/// `<root>/cache/agent-<slot>`（`agent-main` / `agent-pet` / `agent-side`）。
+/// `<root>/cache/agent-<slot>`（agent 槽位的临时 scratch：语义索引 / 摘要等）。
 pub fn agent_slot_cache_dir(root: &Path, slot: &str) -> PathBuf {
     cache_dir(root).join(format!("agent-{slot}"))
 }
 
-/// `<root>/cache/agent-<slot>/logs`（`LUNAC_LOG_DIR` 的注入值）。
-pub fn agent_slot_logs_dir(root: &Path, slot: &str) -> PathBuf {
-    agent_slot_cache_dir(root, slot).join("logs")
-}
-
-/// `<root>/cache/index`（`app-index-cache.json` / `file-index-cache.json`）。
-pub fn index_cache_dir(root: &Path) -> PathBuf {
-    cache_dir(root).join("index")
-}
-
-/// `<root>/cache/media`（`music-covers/` / `webm-audio/` / `pet-tts/` / `clipboard/` / `app-preview/`）。
-pub fn media_cache_dir(root: &Path) -> PathBuf {
-    cache_dir(root).join("media")
-}
-
-/// `<root>/cache/downloads`
-pub fn downloads_cache_dir(root: &Path) -> PathBuf {
-    cache_dir(root).join("downloads")
-}
-
-/// `<root>/cache/update`（更新包与安装器暂存；当前由 Dart 侧直接拼，先留好同一口径）。
+/// `<root>/cache/update`（更新包与安装器暂存）。
 #[allow(dead_code)]
 pub fn update_cache_dir(root: &Path) -> PathBuf {
     cache_dir(root).join("update")
@@ -287,6 +480,48 @@ pub fn update_cache_dir(root: &Path) -> PathBuf {
 /// `<root>/cache/vscode-bridge.token`
 pub fn vscode_token_path(root: &Path) -> PathBuf {
     cache_dir(root).join("vscode-bridge.token")
+}
+
+// ── 7 日志（logs/，顶层独立桶） ─────────────────────────────────────
+
+/// `<root>/logs`：宿主 / 崩溃 / 插件 / agent 槽位日志的唯一根。
+pub fn logs_dir(root: &Path) -> PathBuf {
+    root.join("logs")
+}
+
+/// `<root>/logs/app`（宿主主日志）。
+pub fn app_logs_dir(root: &Path) -> PathBuf {
+    logs_dir(root).join("app")
+}
+
+/// `<root>/logs/plugins/<plugin_id>`（R3 插件级日志）。
+pub fn plugin_logs_dir(root: &Path, id: &str) -> PathBuf {
+    logs_dir(root).join("plugins").join(id)
+}
+
+/// `<root>/logs/crashes`（R3 崩溃转储）。
+pub fn crash_logs_dir(root: &Path) -> PathBuf {
+    logs_dir(root).join("crashes")
+}
+
+/// `<root>/logs/agent-<slot>`（`LUNAC_LOG_DIR` 的注入值）。
+pub fn agent_slot_logs_dir(root: &Path, slot: &str) -> PathBuf {
+    logs_dir(root).join(format!("agent-{slot}"))
+}
+
+// ── 8 Electron userData（data/electron） ────────────────────────────
+
+/// `<root>/data`：Flutter 引擎保留目录。
+pub fn flutter_data_dir(root: &Path) -> PathBuf {
+    root.join("data")
+}
+
+/// `<root>/data/electron`：Electron `app.setPath("userData", ...)` 的唯一落点。
+///
+/// 只在应用进程内使用；WebView2 / LocalStorage / 前端崩溃转储都落这里，不再污染
+/// 安装根目录（根目录只保留 Electron 启动必需的 `.dll/.pak/locales/resources/`）。
+pub fn electron_user_data_dir(root: &Path) -> PathBuf {
+    flutter_data_dir(root).join("electron")
 }
 
 // ── v2 旧布局来源（只有 `migration.rs` 会用到） ─────────────────────
@@ -338,11 +573,6 @@ pub fn legacy_prompts_dir(root: &Path) -> PathBuf {
     root.join("prompts")
 }
 
-/// `<root>/data`：**Flutter 引擎保留目录**，本 crate 只允许从这里往外搬东西。
-pub fn flutter_data_dir(root: &Path) -> PathBuf {
-    root.join("data")
-}
-
 // ── 目录创建 ────────────────────────────────────────────────────────
 
 /// 幂等建目录（失败静默：拿不到目录时上层逻辑按「空」处理，与既有模块一致）。
@@ -360,7 +590,7 @@ mod tests {
     }
 
     #[test]
-    fn five_plus_one_buckets_hang_directly_off_root() {
+    fn six_plus_one_buckets_hang_directly_off_root() {
         assert_eq!(config_dir(root()), root().join("config"));
         assert_eq!(state_dir(root()), root().join("state"));
         assert_eq!(
@@ -373,6 +603,41 @@ mod tests {
         );
         assert_eq!(sandbox_dir(root()), root().join("workspace"));
         assert_eq!(cache_dir(root()), root().join("cache"));
+        assert_eq!(logs_dir(root()), root().join("logs"));
+    }
+
+    #[test]
+    fn config_is_grouped_by_plugin_ownership() {
+        for group in CONFIG_GROUPS {
+            let dir = config_group_dir(root(), group);
+            assert_eq!(dir, root().join("config").join(group));
+            assert!(dir.starts_with(config_dir(root())));
+        }
+        assert_eq!(config_app_dir(root()), root().join("config/app"));
+        assert_eq!(config_ai_dir(root()), root().join("config/ai"));
+        assert_eq!(config_music_dir(root()), root().join("config/music"));
+        assert_eq!(config_tuning_dir(root()), root().join("config/tuning"));
+        assert_eq!(config_pet_dir(root()), root().join("config/pet"));
+        assert_eq!(
+            config_file_path(root(), "tuning", "tuning.json"),
+            root().join("config/tuning/tuning.json")
+        );
+    }
+
+    #[test]
+    fn ai_credentials_stay_at_the_config_root() {
+        // 没有旧文件时新装用户落到分类目录。
+        let ghost = Path::new("Z:/lunac-does-not-exist-r2");
+        assert_eq!(
+            config_read_path(ghost, "ai", "ai.json"),
+            config_ai_dir(ghost).join("ai.json")
+        );
+        // 旧安装的 `config/ai.json` 永不移动、永不改写。
+        let base = temp_root("ai-config");
+        std::fs::create_dir_all(config_dir(&base)).unwrap();
+        std::fs::write(config_legacy_path(&base, "ai.json"), "{}").unwrap();
+        assert_eq!(ai_config_path(&base), config_legacy_path(&base, "ai.json"));
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]
@@ -386,13 +651,25 @@ mod tests {
             crate::chat_history::db_path(root()),
             root().join("state").join("chat.db")
         );
-        assert_eq!(checkpoints_dir(root()), root().join("state").join("checkpoints"));
+        assert_eq!(
+            checkpoints_dir(root()),
+            root().join("state").join("checkpoints")
+        );
         assert_eq!(ai_checkpoint_dir(root()), checkpoints_dir(root()));
         assert_eq!(
             ai_memory_dir(root()),
             root().join("state").join("memory")
         );
         assert_eq!(plugin_data_of(root(), "pet"), root().join("state/apps/pet"));
+        assert_eq!(pet_state_path(root()), root().join("state/pet/pet-state.json"));
+        assert_eq!(
+            proxy_state_path(root()),
+            root().join("state/proxy/proxy-state.json")
+        );
+        assert_eq!(
+            music_state_path(root()),
+            root().join("state/music/music-state.json")
+        );
         assert_eq!(
             launcher_dir(root()),
             root().join("state/apps/launcher")
@@ -400,19 +677,35 @@ mod tests {
     }
 
     #[test]
-    fn extensions_hold_market_and_local() {
+    fn extensions_are_split_three_ways() {
         let market = plugins_dir(root());
         assert_eq!(market, root().join("extensions").join("market"));
         assert_eq!(plugin_dir(root(), "pet"), market.join("pet"));
+        for section in PLUGIN_SECTIONS {
+            assert_eq!(
+                plugin_section_dir(root(), "pet", section),
+                market.join("pet").join(section)
+            );
+        }
         let local = ai_extensions_dir(root());
         assert_eq!(local, root().join("extensions").join("local"));
         assert_eq!(ai_prompts_dir(root()), local.join("prompts"));
         assert_eq!(ai_curated_manifest(root()), local.join("curated.json"));
+        assert_eq!(
+            extensions_downloads_dir(root()),
+            root().join("extensions").join("downloads")
+        );
+        assert_eq!(downloads_cache_dir(root()), extensions_downloads_dir(root()));
     }
 
     #[test]
     fn cache_holds_disposable_buckets_only() {
-        assert_eq!(logs_dir(root()), root().join("cache/logs"));
+        assert_eq!(media_cache_dir(root()), root().join("cache/media"));
+        assert_eq!(index_cache_dir(root()), root().join("cache/index"));
+        assert_eq!(
+            tool_outputs_dir(root()),
+            root().join("cache/tool-outputs")
+        );
         assert_eq!(
             webview2_cache_dir(root()),
             root().join("cache/webview2")
@@ -421,15 +714,57 @@ mod tests {
             staging_cache_dir(root()),
             root().join("cache/staging")
         );
-        assert_eq!(media_cache_dir(root()), root().join("cache/media"));
+        // 日志与下载已迁出 cache/。
+        assert!(!logs_dir(root()).starts_with(cache_dir(root())));
+        assert!(!extensions_downloads_dir(root()).starts_with(cache_dir(root())));
+    }
+
+    #[test]
+    fn workspace_has_default_review_and_worktrees() {
+        assert_eq!(sandbox_workspace_dir(root()), root().join("workspace/default"));
+        assert_eq!(workspace_default_dir(root()), sandbox_workspace_dir(root()));
         assert_eq!(
-            index_cache_dir(root()),
-            root().join("cache/index")
+            change_review_dir(root()),
+            root().join("workspace/change-review")
+        );
+        assert_eq!(worktrees_dir(root()), root().join("workspace/worktrees"));
+        assert_eq!(
+            agent_slot_worktrees_dir(root(), "side"),
+            root().join("workspace/worktrees/agent-side")
+        );
+        assert!(!worktrees_dir(root()).starts_with(cache_dir(root())));
+    }
+
+    #[test]
+    fn logs_are_a_top_level_bucket() {
+        assert_eq!(logs_dir(root()), root().join("logs"));
+        assert_eq!(app_logs_dir(root()), root().join("logs/app"));
+        assert_eq!(
+            plugin_logs_dir(root(), "ai"),
+            root().join("logs/plugins/ai")
+        );
+        assert_eq!(crash_logs_dir(root()), root().join("logs/crashes"));
+        assert_eq!(
+            agent_slot_logs_dir(root(), "side"),
+            root().join("logs/agent-side")
         );
         assert_eq!(
-            downloads_cache_dir(root()),
-            root().join("cache/downloads")
+            agent_slot_tool_outputs_dir(root(), "side"),
+            root().join("cache/tool-outputs/agent-side")
         );
+        assert_eq!(
+            agent_slot_images_dir(root(), "side"),
+            root().join("cache/media/agent-side/images")
+        );
+    }
+
+    #[test]
+    fn electron_user_data_lives_under_data() {
+        assert_eq!(
+            electron_user_data_dir(root()),
+            root().join("data").join("electron")
+        );
+        assert!(electron_user_data_dir(root()).starts_with(flutter_data_dir(root())));
     }
 
     #[test]
@@ -441,6 +776,7 @@ mod tests {
             ai_extensions_dir(root()),
             sandbox_dir(root()),
             cache_dir(root()),
+            logs_dir(root()),
         ];
         let flutter_data = flutter_data_dir(root());
         for path in buckets {
@@ -464,7 +800,7 @@ mod tests {
     fn layout_marker_is_inside_state() {
         assert_eq!(
             layout_marker_path(root()),
-            root().join("state").join(".layout-v3-migrated")
+            root().join("state").join(".layout-r2-migrated")
         );
     }
 
@@ -489,12 +825,7 @@ mod tests {
 
     #[test]
     fn plugin_asset_falls_back_to_legacy_when_only_legacy_exists() {
-        let base = std::env::temp_dir().join(format!(
-            "lunac-paths-asset-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = temp_root("asset");
         let legacy = legacy_plugin_dir(&base, "pet").join("engine");
         std::fs::create_dir_all(&legacy).unwrap();
         assert_eq!(plugin_asset(&base, "pet", "engine"), legacy, "只有旧目录时回退它");
@@ -507,14 +838,57 @@ mod tests {
     }
 
     #[test]
-    fn agent_slot_cache_is_per_slot() {
-        assert_eq!(
-            agent_slot_logs_dir(root(), "side"),
-            root().join("cache").join("agent-side").join("logs")
+    fn embedding_models_live_in_the_ai_plugin_module_not_cache() {
+        // 外部 embedding 模型是 ai 插件模块的可选资产；不存在的根只返回新路径。
+        let ghost = Path::new("Z:/lunac-does-not-exist-091");
+        let expected = ghost
+            .join("extensions")
+            .join("market")
+            .join("ai")
+            .join("models")
+            .join("embedding");
+        assert_eq!(embedding_models_dir(ghost), expected);
+        assert!(
+            !embedding_models_dir(ghost).starts_with(cache_dir(ghost)),
+            "外部模型不能再落在可清空的 cache/ 里"
         );
+    }
+
+    #[test]
+    fn embedding_models_dir_falls_back_to_legacy_ai_module() {
+        let base = temp_root("embed");
+        let legacy = legacy_plugin_dir(&base, "ai")
+            .join("models")
+            .join("embedding");
+        std::fs::create_dir_all(&legacy).unwrap();
+        assert_eq!(embedding_models_dir(&base), legacy, "旧 Modules/ 只读回退");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn agent_slot_scratch_is_per_slot() {
         assert_ne!(
             agent_slot_cache_dir(root(), "main"),
             agent_slot_cache_dir(root(), "pet")
         );
+        assert_ne!(
+            agent_slot_logs_dir(root(), "main"),
+            agent_slot_logs_dir(root(), "pet")
+        );
+        assert_eq!(
+            agent_slot_checkpoints_dir(root(), "pet"),
+            root().join("state/checkpoints/agent-pet")
+        );
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lunac-paths-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 }

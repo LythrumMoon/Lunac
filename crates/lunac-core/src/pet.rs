@@ -1205,7 +1205,7 @@ pub fn persona_legacy_path() -> std::path::PathBuf {
 }
 
 fn persona_path_in(root: &std::path::Path) -> std::path::PathBuf {
-    root.join("config").join("pet-persona.md")
+    crate::paths::config_write_path(root, "pet", "pet-persona.md")
 }
 
 fn persona_legacy_path_in(root: &std::path::Path) -> std::path::PathBuf {
@@ -2428,7 +2428,7 @@ fn lower(p: &std::path::Path) -> String {
 ///
 /// 不是 `.exp3.json`、或解析失败、或本来就没有 `Parameters` ⇒ 原样返回（一个字节都不改）。
 /// 别名只在**缺**小写键时补，绝不覆盖已有的小写键（用户手写的文件优先）。
-fn normalize_exp3_parameter_keys(file: &std::path::Path, bytes: Vec<u8>) -> Vec<u8> {
+pub fn normalize_exp3_parameter_keys(file: &std::path::Path, bytes: Vec<u8>) -> Vec<u8> {
     let is_exp3 = file
         .file_name()
         .and_then(|name| name.to_str())
@@ -9407,8 +9407,12 @@ mod tests {
     fn persona_path_is_config_not_moduledata() {
         let path = persona_path();
         assert!(
-            path.ends_with(std::path::Path::new("config").join("pet-persona.md")),
-            "人格必须在 config/ 下：{}",
+            path.ends_with(
+                std::path::Path::new("config")
+                    .join("pet")
+                    .join("pet-persona.md")
+            ),
+            "人格必须在 config/pet/ 下：{}",
             path.display()
         );
         // 旧位置仍在（回落读用），且与新位置不同。
@@ -9420,8 +9424,12 @@ mod tests {
                 .join("pet-persona.md")
         ));
         assert_ne!(path, legacy);
-        // 与 `memory.rs` 同一口径：那边也是 `<root>/config/pet-persona.md`。
-        let root = path.parent().and_then(|p| p.parent()).unwrap_or(&path);
+        // 与 `memory.rs` 同一口径：那边也是 `<root>/config/pet/pet-persona.md`。
+        let root = path
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .unwrap_or(&path);
         assert_eq!(crate::memory::pet_persona_path(root), path);
     }
 
@@ -9429,7 +9437,7 @@ mod tests {
     #[test]
     fn persona_migrates_from_plugin_data_once() {
         let root = temp_dir("persona-migrate");
-        let new_path = root.join("config").join("pet-persona.md");
+        let new_path = root.join("config").join("pet").join("pet-persona.md");
         let legacy = root
             .join("state")
             .join("apps")
@@ -9451,7 +9459,7 @@ mod tests {
         let empty = temp_dir("persona-empty");
         assert_eq!(
             read_persona_at(
-                &empty.join("config").join("pet-persona.md"),
+                &empty.join("config").join("pet").join("pet-persona.md"),
                 &empty.join("state").join("apps").join("pet").join("pet-persona.md")
             ),
             ""
@@ -9481,13 +9489,14 @@ mod tests {
             serde_json::from_str(&crate::chat_settings::personas_json(&root)).expect("json");
         assert_eq!(value["activePetId"], "pet-b");
         assert_eq!(
-            std::fs::read_to_string(root.join("config").join("pet-persona.md")).unwrap(),
+            std::fs::read_to_string(root.join("config").join("pet").join("pet-persona.md"))
+                .unwrap(),
             "PET B"
         );
         // 只动桌宠侧：AI 的激活项与人格文件不受影响。
         assert_eq!(value["activeAiId"], "ai-a");
         assert_eq!(
-            std::fs::read_to_string(root.join("config").join("persona.md")).unwrap(),
+            std::fs::read_to_string(root.join("config").join("ai").join("persona.md")).unwrap(),
             "AI ONLY"
         );
         let _ = std::fs::remove_dir_all(&root);
@@ -9526,7 +9535,8 @@ mod tests {
         assert_eq!(prompt_of("ai-a"), "AI ONLY");
         assert_eq!(prompt_of("pet-b"), "OTHER PET");
         assert_eq!(
-            std::fs::read_to_string(root.join("config").join("pet-persona.md")).unwrap(),
+            std::fs::read_to_string(root.join("config").join("pet").join("pet-persona.md"))
+                .unwrap(),
             "NEW PET PERSONA"
         );
 

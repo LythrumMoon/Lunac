@@ -452,6 +452,10 @@ fn run_round(
 ) -> Result<RoundOutcome, String> {
     let spec = crate::agent::launch_spec(root)?;
     let mut cmd = Command::new(&spec.exe);
+    // R1（2026-12-09）：单文件多模式 —— daemon 自身兼作 agent 入口。
+    if spec.self_agent {
+        cmd.arg("--agent");
+    }
     cmd.arg("--print").args(["--output-format", "stream-json"]);
     // 只读档 + 检查点：没有检查点就无法「下一轮接着同一个会话」。
     cmd.args(["--permission-mode", "plan"]);

@@ -5,6 +5,7 @@ import {
   DaemonClient,
   DaemonError,
   eventsWsUrl,
+  KEEPALIVE_BODY_MAX_BYTES,
 } from "../src/renderer/api/daemonClient";
 import type { DaemonHandshake } from "../src/renderer/api/types";
 
@@ -89,5 +90,36 @@ describe("DaemonClient", () => {
       "ws://127.0.0.1:53421/ws/events?token=0123456789abcdef",
     );
     expect(agentWsUrl({ ...handshake, token: "a b" }, "main")).toContain("token=a%20b");
+  });
+
+  it("keeps keepalive on a small transcript write", async () => {
+    const { calls, impl } = fakeFetch({ ok: true });
+    const client = new DaemonClient({ handshake, fetchImpl: impl });
+    await client.postJsonKeepalive("/api/chat/history", { id: "s1", turns: [] });
+    expect(calls[0].init.keepalive).toBe(true);
+  });
+
+  // Regression: a finished turn's transcript is far past Chromium's 64 KiB
+  // keepalive budget, and a keepalive request over that budget is rejected
+  // outright - the caller's `.catch(() => {})` then swallowed it, so every
+  // reload showed the answer missing while the screen had just shown it.
+  it("drops keepalive when the body exceeds the browser budget", async () => {
+    const { calls, impl } = fakeFetch({ ok: true });
+    const client = new DaemonClient({ handshake, fetchImpl: impl });
+    const padding = "x".repeat(KEEPALIVE_BODY_MAX_BYTES * 2);
+    await client.postJsonKeepalive("/api/chat/history", { id: "s1", answer: padding });
+    expect(calls[0].init.keepalive).toBe(false);
+    // The write still goes out - only the keepalive flag is dropped.
+    expect(String(calls[0].init.body)).toContain(padding.slice(0, 32));
+  });
+
+  it("measures the body in UTF-8 bytes, not UTF-16 code units", async () => {
+    const { calls, impl } = fakeFetch({ ok: true });
+    const client = new DaemonClient({ handshake, fetchImpl: impl });
+    // 2 bytes per char: 40k chars = 80 KB, over budget although length < 64 KiB.
+    const cjk = "汉".repeat(40 * 1024);
+    expect(cjk.length).toBeLessThan(KEEPALIVE_BODY_MAX_BYTES);
+    await client.postJsonKeepalive("/api/chat/history", { id: "s1", answer: cjk });
+    expect(calls[0].init.keepalive).toBe(false);
   });
 });

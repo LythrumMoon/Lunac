@@ -9,13 +9,19 @@ Standalone Rust + WebView2 installer for the Lunac v3 Windows build.
 - `src/main.rs` - frameless 640x460 WebView2 window; the only Windows UI code.
 - `src/ui/index.html` - the four-page dark wizard (inline CSS / JS).
 
-The installer follows CMD-091:
+The installer follows R2:
 
 - `resources/` holds the engine (`Lunac.exe`, `agent.exe`, `lunac-daemon.exe`,
   `WebView2Loader.dll`, `locales/`).
-- Five top-level data buckets: `config/`, `state/`, `extensions/`, `workspace/`,
-  `cache/`.
-- `config/ai.json` is never overwritten, even by a payload that contains one.
+- Six top-level data buckets: `config/`, `state/`, `extensions/`, `workspace/`,
+  `cache/`, `logs/`.
+- `config/` is grouped by plugin ownership (`app/ ai/ music/ tuning/ pet/`).
+  `config/ai.json` is never overwritten or moved; every other user config
+  subtree is protected from payload replacement too.
+- `extensions/` is split three ways: `downloads/`, `market/<id>/{deps,src,dist,app}/`
+  and `local/` (core capabilities are compiled in, no default tool JSON files).
+- `data/electron/` is Electron's `userData`; `workspace/` uses `default/`,
+  `change-review/` and `worktrees/`.
 
 ## Build
 

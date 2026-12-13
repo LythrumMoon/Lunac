@@ -98,11 +98,10 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
   exit 0
 fi
 
-echo "[1/4] cargo build --release (agent + lunac-daemon)"
-cargo build --release --manifest-path "$AGENT_DIR/Cargo.toml"
+echo "[1/4] cargo build --release (lunac-daemon; core-agent is linked in)"
 cargo build --release --manifest-path "$DAEMON_DIR/Cargo.toml"
 
-for bin in "$AGENT_DIR/target/release/agent" "$DAEMON_DIR/target/release/lunac-daemon"; do
+for bin in "$DAEMON_DIR/target/release/lunac-daemon"; do
   if [[ ! -f "$bin" ]]; then
     echo "release binary missing: $bin" >&2
     exit 1
@@ -140,7 +139,9 @@ fi
 
 for dir in "${unpacked[@]}"; do
   if [[ -d "$dir" ]]; then
-    for rel in "lunac-daemon" "agent" "resources/pet/host.html" "extensions/local/system_info.json"; do
+    # `agent` is no longer a separate binary: core-agent is a library of
+    # lunac-daemon and runs as `lunac-daemon --agent`.
+    for rel in "lunac-daemon" "resources/pet/host.html" "extensions/local"; do
       if [[ ! -e "$dir/$rel" ]]; then
         echo "packaged app is missing: $dir/$rel" >&2
         exit 1

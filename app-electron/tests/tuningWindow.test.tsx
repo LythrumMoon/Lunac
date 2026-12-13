@@ -5,17 +5,21 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_TUNING,
   TuningWindow,
+  VBCABLE_POLL_MS,
   clampDelay,
   clampFrequency,
   clampTuningDb,
   computeFrequencyResponse,
   graphX,
   graphY,
+  type AudioRoutingMode,
+  type GlobalAudioStatus,
   type TuningApi,
   type TuningMeter,
   type TuningProbe,
   type TuningResponse,
   type TuningState,
+  type VbCableDownloadProgress,
 } from "../src/renderer/windows/plugins/TuningWindow";
 
 afterEach(() => {
@@ -483,5 +487,232 @@ describe("TuningWindow Phase 2 stereo and live meter", () => {
     fireEvent.click(screen.getByRole("button", { name: "复制文本" }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(eapoText));
     await waitFor(() => expect(screen.getByText("已复制到剪贴板")).toBeTruthy());
+  });
+});
+
+describe("TuningWindow internal / global audio routing", () => {
+  function makeGlobalStatus(
+    mode: AudioRoutingMode,
+    vbcableInstalled: boolean,
+  ): GlobalAudioStatus {
+    return {
+      mode,
+      vbcableInstalled,
+      cableInputName: vbcableInstalled ? "CABLE Input (VB-Audio Virtual Cable)" : null,
+      cableOutputName: vbcableInstalled ? "CABLE Output (VB-Audio Virtual Cable)" : null,
+      outputDevices: [{ id: "cable-in", name: "CABLE Input", isDefault: true }],
+      selectedOutput: vbcableInstalled ? "cable-in" : null,
+      running: true,
+      error: null,
+    };
+  }
+
+  function makeProgress(
+    patch: Partial<VbCableDownloadProgress> = {},
+  ): VbCableDownloadProgress {
+    return {
+      active: true,
+      stage: "downloading",
+      fileName: "VBCABLE_Driver_Pack45.zip",
+      downloadedBytes: 0,
+      totalBytes: 0,
+      percent: 0,
+      speedBytesPerSec: 0,
+      vbcableInstalled: false,
+      error: null,
+      ...patch,
+    };
+  }
+
+  it("switches straight to global mode when VB-Cable is already installed", async () => {
+    const setGlobalMode = vi
+      .fn()
+      .mockImplementation(async (mode: AudioRoutingMode) => makeGlobalStatus(mode, true));
+    const api = makeApi({
+      getGlobalStatus: vi.fn().mockResolvedValue(makeGlobalStatus("internal", true)),
+      setGlobalMode,
+    });
+    await renderOnline(api);
+
+    fireEvent.click(screen.getByRole("radio", { name: "全局" }));
+
+    // Mode switch only: the device / buffer profile are left to the daemon.
+    await waitFor(() => expect(setGlobalMode).toHaveBeenCalledWith("global"));
+    await waitFor(() =>
+      expect(screen.getByRole("radio", { name: "全局" }).getAttribute("aria-checked")).toBe(
+        "true",
+      ),
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByTestId("tuning-mode-hint").textContent).toContain("系统全局");
+  });
+
+  it("opens the VB-Cable prompt when the driver is missing and stays internal on cancel", async () => {
+    const setGlobalMode = vi.fn();
+    const api = makeApi({
+      getGlobalStatus: vi.fn().mockResolvedValue(makeGlobalStatus("internal", false)),
+      setGlobalMode,
+    });
+    await renderOnline(api);
+
+    fireEvent.click(screen.getByRole("radio", { name: "全局" }));
+
+    const dialog = await screen.findByRole("dialog", { name: "未检测到虚拟声卡驱动" });
+    expect(dialog).toBeTruthy();
+    expect(screen.getByRole("button", { name: "自动下载" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "取消开启" })).toBeTruthy();
+    expect(setGlobalMode).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "取消开启" }));
+
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "未检测到虚拟声卡驱动" })).toBeNull(),
+    );
+    expect(screen.getByRole("radio", { name: "内部" }).getAttribute("aria-checked")).toBe(
+      "true",
+    );
+    expect(setGlobalMode).not.toHaveBeenCalled();
+  });
+
+  it("shows a live cancellable download progress modal", async () => {
+    const cancelVbCableDownload = vi.fn().mockResolvedValue({ ok: true, cancelled: true });
+    const getVbCableProgress = vi.fn().mockResolvedValue(
+      makeProgress({
+        downloadedBytes: 12_500_000,
+        totalBytes: 25_000_000,
+        percent: 50,
+        speedBytesPerSec: 2.5 * 1024 * 1024,
+      }),
+    );
+    const api = makeApi({
+      getGlobalStatus: vi.fn().mockResolvedValue(makeGlobalStatus("internal", false)),
+      setGlobalMode: vi.fn(),
+      startVbCableDownload: vi.fn().mockResolvedValue({ ok: true, started: true }),
+      getVbCableProgress,
+      cancelVbCableDownload,
+    });
+    await renderOnline(api);
+
+    fireEvent.click(screen.getByRole("radio", { name: "全局" }));
+    await screen.findByRole("dialog", { name: "未检测到虚拟声卡驱动" });
+    fireEvent.click(screen.getByRole("button", { name: "自动下载" }));
+
+    expect(api.startVbCableDownload).toHaveBeenCalled();
+    const downloadDialog = screen.getByRole("dialog", { name: "正在下载虚拟声卡驱动" });
+    expect(downloadDialog).toBeTruthy();
+    expect(screen.queryByRole("dialog", { name: "未检测到虚拟声卡驱动" })).toBeNull();
+
+    await waitFor(() => expect(getVbCableProgress).toHaveBeenCalled(), {
+      timeout: VBCABLE_POLL_MS * 20,
+    });
+
+    const track = await screen.findByTestId("tuning-vbcable-progress");
+    expect(track.getAttribute("aria-valuenow")).toBe("50");
+    expect((track.firstElementChild as HTMLElement).style.width).toBe("50%");
+    expect(screen.getByTestId("tuning-vbcable-file").textContent).toBe(
+      "VBCABLE_Driver_Pack45.zip",
+    );
+    expect(screen.getByTestId("tuning-vbcable-percent").textContent).toBe("50%");
+    expect(screen.getByTestId("tuning-vbcable-speed").textContent).toBe("2.50 MB/s");
+
+    fireEvent.click(screen.getByRole("button", { name: "取消下载" }));
+    expect(cancelVbCableDownload).toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("radio", { name: "内部" }).getAttribute("aria-checked")).toBe(
+      "true",
+    );
+    expect(api.setGlobalMode as unknown as ReturnType<typeof vi.fn>).not.toHaveBeenCalled();
+  });
+
+  it("auto-activates global mode and syncs the chain once the download completes", async () => {
+    const setGlobalMode = vi
+      .fn()
+      .mockImplementation(async (mode: AudioRoutingMode) => makeGlobalStatus(mode, true));
+    const getVbCableProgress = vi.fn().mockResolvedValue(
+      makeProgress({
+        active: false,
+        stage: "completed",
+        downloadedBytes: 25_000_000,
+        totalBytes: 25_000_000,
+        percent: 100,
+        vbcableInstalled: true,
+      }),
+    );
+    const api = makeApi({
+      getGlobalStatus: vi.fn().mockResolvedValue(makeGlobalStatus("internal", false)),
+      setGlobalMode,
+      startVbCableDownload: vi.fn().mockResolvedValue({ ok: true, started: true }),
+      getVbCableProgress,
+    });
+    await renderOnline(api);
+
+    fireEvent.click(screen.getByRole("radio", { name: "全局" }));
+    await screen.findByRole("dialog", { name: "未检测到虚拟声卡驱动" });
+    fireEvent.click(screen.getByRole("button", { name: "自动下载" }));
+
+    await waitFor(() => expect(getVbCableProgress).toHaveBeenCalled(), {
+      timeout: VBCABLE_POLL_MS * 20,
+    });
+    await new Promise((resolve) => setTimeout(resolve, VBCABLE_POLL_MS * 6));
+    expect(setGlobalMode.mock.calls).toEqual([["global"]]);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("radio", { name: "全局" }).getAttribute("aria-checked")).toBe(
+      "true",
+    );
+    expect(api.commitState).toHaveBeenLastCalledWith(
+      expect.objectContaining({ preampDb: -1.5, filters: authoredState.filters }),
+    );
+  });
+
+  it("renders the physical output picker, buffer profiles and telemetry in global mode", async () => {
+    const api = makeApi({
+      getGlobalStatus: vi.fn().mockResolvedValue(makeGlobalStatus("global", true)),
+      setGlobalMode: vi
+        .fn()
+        .mockImplementation(async (mode: AudioRoutingMode) => makeGlobalStatus(mode, true)),
+    });
+    const { container } = await renderOnline(api);
+
+    fireEvent.click(screen.getByRole("radio", { name: "全局" }));
+
+    const deviceButton = await screen.findByLabelText("目标输出设备");
+    expect(deviceButton.textContent).toContain("CABLE Input");
+    expect(container.querySelector("select")).toBeNull();
+
+    fireEvent.click(deviceButton);
+    expect(screen.getByRole("listbox", { name: "目标输出设备列表" })).toBeTruthy();
+    expect(screen.getByRole("option", { name: "CABLE Input" })).toBeTruthy();
+    fireEvent.click(deviceButton);
+
+    expect(screen.getByTestId("tuning-buffer-switch")).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "标准" })).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "低延迟" })).toBeTruthy();
+    expect(screen.getByTestId("tuning-latency-badge").textContent).toContain("ms");
+    expect(screen.getByTestId("tuning-underrun-badge").textContent).toContain("断流");
+  });
+
+  it("imports a headphone FR file and plots the predicted curve", async () => {
+    const predictFrCurve = vi.fn().mockResolvedValue([
+      { freqHz: 20, rawDb: -2, predictedDb: -1 },
+      { freqHz: 1_000, rawDb: 0, predictedDb: 3.5 },
+      { freqHz: 10_000, rawDb: 1.5, predictedDb: 0.5 },
+    ]);
+    const api = makeApi({ predictFrCurve });
+    const { container } = await renderOnline(api, {
+      onPickFrFile: () => "20 -2\n1000 0\n10000 1.5",
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "频响曲线" }));
+    fireEvent.click(screen.getByLabelText("导入耳机 FR"));
+
+    await waitFor(() => expect(predictFrCurve).toHaveBeenCalled());
+    expect(predictFrCurve).toHaveBeenCalledWith("20 -2\n1000 0\n10000 1.5", true, true);
+    await waitFor(() =>
+      expect(container.querySelector('[data-testid="tuning-curve-predicted"]')).toBeTruthy(),
+    );
+    const predicted = container.querySelector('[data-testid="tuning-curve-predicted"]');
+    expect(predicted?.getAttribute("d")).toMatch(/^M/);
+    expect(screen.getByRole("button", { name: "清除 FR" })).toBeTruthy();
+    expect(screen.getByLabelText("预测合成曲线")).toBeTruthy();
   });
 });

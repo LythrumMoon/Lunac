@@ -8,6 +8,8 @@
  * through untouched when it is already a real BMP.
  */
 
+import fs from "node:fs";
+
 /** Container MIME for an image extension, or `null` for anything else. */
 export function imageMimeForExtension(ext: string): string | null {
   switch (ext.toLowerCase()) {
@@ -32,6 +34,64 @@ export function imageMimeForExtension(ext: string): string | null {
     default:
       return null;
   }
+}
+
+/** Byte ceiling for the preview workspace's text viewer (`lunac:read-file-text`). */
+export const FILE_TEXT_LIMIT_BYTES = 1024 * 1024;
+
+export interface FileTextPayload {
+  kind: "text" | "binary" | "missing" | "directory";
+  content: string;
+  size: number;
+  truncated: boolean;
+}
+
+/**
+ * Whole-file text read for the preview workspace.
+ *
+ * `lunac:read-file-preview` stops at 4 KB because it feeds launcher thumbnails
+ * and composer chips; opening a source file in the preview pane needs the real
+ * body, so this reads up to `limit` bytes and reports truncation instead of
+ * silently cutting the file at a quarter page.
+ */
+export function readFileTextSync(
+  filePath: string,
+  limit: number = FILE_TEXT_LIMIT_BYTES,
+): FileTextPayload {
+  if (!filePath || !fs.existsSync(filePath)) {
+    return { kind: "missing", content: "", size: 0, truncated: false };
+  }
+  const stat = fs.statSync(filePath);
+  if (stat.isDirectory()) {
+    return { kind: "directory", content: "", size: 0, truncated: false };
+  }
+  const cap = Math.max(1, Math.trunc(limit));
+  const length = Math.min(cap, stat.size);
+  const fd = fs.openSync(filePath, "r");
+  let slice: Buffer;
+  try {
+    const buf = Buffer.alloc(length);
+    const read = fs.readSync(fd, buf, 0, length, 0);
+    slice = buf.subarray(0, read);
+  } finally {
+    fs.closeSync(fd);
+  }
+  const truncated = stat.size > cap;
+  // A NUL byte in the first block is the same heuristic `read-file-preview`
+  // uses: the renderer cannot show binary noise as text.
+  if (slice.includes(0)) {
+    return {
+      kind: "binary",
+      content: `二进制文件 (${Math.max(1, Math.round(stat.size / 1024))} KB)`,
+      size: stat.size,
+      truncated: false,
+    };
+  }
+  let content = slice.toString("utf8");
+  if (content.charCodeAt(0) === 0xfeff) {
+    content = content.slice(1);
+  }
+  return { kind: "text", content, size: stat.size, truncated };
 }
 
 /** True when the bytes start with the 14-byte `BM` bitmap container header. */

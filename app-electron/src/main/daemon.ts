@@ -62,7 +62,12 @@ export class DaemonProcess {
     return new Promise<DaemonHandshake>((resolve, reject) => {
       // Default stdio is a pipe triple, which is exactly what the handshake and
       // the "exit when the parent closes stdin" contract need.
-      const child = this.spawnImpl(this.executable, ["--port", "0"], { env: this.env });
+      // `LUNAC_APP_EXE` tells `lunac-core`'s `auto_start.rs` which executable to
+      // register for login auto-start: the Electron app (`Lunac.exe`), never the
+      // daemon itself.
+      const child = this.spawnImpl(this.executable, ["--port", "0"], {
+        env: { ...this.env, LUNAC_APP_EXE: process.execPath },
+      });
       this.child = child;
       let settled = false;
       let buffer = "";

@@ -430,7 +430,7 @@ fn is_hex_or_empty(text: &str) -> bool {
 /// v1 把外观偏好放在 localStorage `lunac-appearance`（本机偏好）；v2 没有 WebView，
 /// 与其它偏好一样落到配置文件。
 fn config_path(root: &Path) -> PathBuf {
-    root.join("config").join("appearance.json")
+    crate::paths::config_write_path(root, "app", "appearance.json")
 }
 
 /// 读外观配置：缺文件 / 坏 JSON → 默认值；字段越界夹取、颜色非法回落空串。

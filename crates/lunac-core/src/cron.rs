@@ -723,6 +723,10 @@ const CRON_WRITE_TOOLS: &[&str] = &["Write", "Edit", "NotebookEdit"];
 fn run_agent(root: &Path, job: &Job) -> Result<Outcome, String> {
     let spec = crate::agent::launch_spec(root)?;
     let mut cmd = Command::new(&spec.exe);
+    // R1（2026-12-09）：单文件多模式 —— daemon 自身兼作 agent 入口。
+    if spec.self_agent {
+        cmd.arg("--agent");
+    }
     // query 走 **stdin**（v1 同口径）：命令行长度与引号都不再是风险。
     cmd.arg("--print")
         .args(["--output-format", "stream-json"]);

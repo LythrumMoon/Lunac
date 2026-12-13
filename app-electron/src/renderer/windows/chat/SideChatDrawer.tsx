@@ -32,6 +32,59 @@ export interface SideChatSnapshot {
 
 export type SideChatSender = (text: string) => boolean;
 
+/** Where the side-chat transcript is kept across app launches. */
+export const SIDE_CHAT_STORAGE_KEY = "lunac.preview.sideChat";
+/** Caps so a long side conversation cannot bloat localStorage. */
+const SIDE_CHAT_MAX_MESSAGES = 40;
+const SIDE_CHAT_MAX_MESSAGE_CHARS = 8_000;
+
+function readStoredSideChat(): SideChatMessage[] {
+  if (typeof window === "undefined") {
+    return [];
+  }
+  try {
+    const raw = window.localStorage.getItem(SIDE_CHAT_STORAGE_KEY);
+    if (!raw) {
+      return [];
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    return parsed.filter(
+      (item): item is SideChatMessage =>
+        typeof item === "object" &&
+        item !== null &&
+        typeof (item as SideChatMessage).text === "string" &&
+        typeof (item as SideChatMessage).mine === "boolean",
+    ).map((item) => ({
+      text: item.text,
+      mine: item.mine,
+      complete: item.complete !== false,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+function writeStoredSideChat(messages: readonly SideChatMessage[]): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  try {
+    const kept = messages.slice(-SIDE_CHAT_MAX_MESSAGES).map((message) => ({
+      text: message.text.length > SIDE_CHAT_MAX_MESSAGE_CHARS
+        ? message.text.slice(0, SIDE_CHAT_MAX_MESSAGE_CHARS)
+        : message.text,
+      mine: message.mine,
+      complete: message.complete,
+    }));
+    window.localStorage.setItem(SIDE_CHAT_STORAGE_KEY, JSON.stringify(kept));
+  } catch {
+    // Storage disabled or full: the in-memory transcript still works.
+  }
+}
+
 function safeHead(text: string, maxUnits: number): string {
   if (text.length <= maxUnits) {
     return text;
@@ -76,6 +129,10 @@ export class SideChatController {
   } = {}) {
     this.sender = options.sender ?? null;
     this.contextSnapshot = options.contextSnapshot;
+    // The drawer lives inside the Preview `侧对话` tab, whose state is rebuilt on
+    // every launch. Without a stored transcript the tab came back empty even
+    // though the conversation itself was never lost.
+    this.messages = readStoredSideChat();
     this.snapshot = this.buildSnapshot();
   }
 
@@ -116,6 +173,7 @@ export class SideChatController {
     this.pending = body;
     this.reply = "";
     this.messages = [...this.messages, { text: body, mine: true, complete: true }];
+    this.persist();
     this.commit();
     return true;
   }
@@ -141,6 +199,7 @@ export class SideChatController {
     }
     this.pending = null;
     this.reply = "";
+    this.persist();
     this.commit();
   }
 
@@ -157,6 +216,7 @@ export class SideChatController {
     this.reply = "";
     this.error = null;
     this.contextSynced = false;
+    this.persist();
     this.commit();
   }
 
@@ -214,6 +274,14 @@ export class SideChatController {
     for (const listener of this.listeners) {
       listener();
     }
+  }
+
+  /**
+   * Snapshot the transcript to localStorage. Called on turn boundaries only —
+   * not from `commit()`, which also runs for every streamed delta.
+   */
+  private persist(): void {
+    writeStoredSideChat(this.messages);
   }
 
   private buildSnapshot(): SideChatSnapshot {

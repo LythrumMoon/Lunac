@@ -216,8 +216,9 @@ pub struct AppRegistry {
 // ── Registry path ─────────────────────────────────────────────────
 //
 // 自定义启动项属**业务数据**（不是缓存，丢了就是用户资产丢失），存
-// <exe 根>\runtime\launcher\app_registry.json（CMD-047A 六桶的 runtime 桶）。
-// 旧版曾放 <exe 根>\ModuleData\custom\ 与 exe 同目录，首读自动迁移。
+// <exe 根>\state\apps\launcher\app_registry.json（R2 起 runtime/ 不再创建）。
+// 旧版曾放 <exe 根>\ModuleData\custom\、runtime\launcher\ 与 exe 同目录，
+// 首读自动迁移。
 
 fn exe_dir() -> PathBuf {
     std::env::current_exe()
@@ -248,7 +249,7 @@ pub fn load_registry() -> AppRegistry {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
     }
-    // 迁移：旧的 app_registry.json → runtime\launcher\app_registry.json
+    // 迁移：旧的 app_registry.json → state\apps\launcher\app_registry.json
     for legacy in legacy_registry_paths() {
         if !legacy.exists() {
             continue;
@@ -342,7 +343,8 @@ pub fn list_custom_apps() -> Vec<AppEntry> {
 
 // ── Scanning ──────────────────────────────────────────────────────
 
-/// Walk a directory tree, collecting .lnk files (depth-limited).
+/// Walk a directory tree, collecting `.lnk` shortcuts and `.exe` executables
+/// (depth-limited). Both are launchable, and Start Menu folders can hold either.
 fn walk_lnk(dir: &Path, apps: &mut Vec<AppEntry>, source: &str, depth: u32) {
     if depth > 3 {
         return;
@@ -360,14 +362,17 @@ fn walk_lnk(dir: &Path, apps: &mut Vec<AppEntry>, source: &str, depth: u32) {
                 continue;
             }
             walk_lnk(&path, apps, source, depth + 1);
-        } else if name.to_lowercase().ends_with(".lnk") {
-            let app_name = name[..name.len() - 4].to_string();
-            apps.push(AppEntry {
-                name: app_name,
-                path: path.to_string_lossy().to_string(),
-                icon: None,
-                source: source.into(),
-            });
+        } else {
+            let lower = name.to_lowercase();
+            if lower.ends_with(".lnk") || lower.ends_with(".exe") {
+                let app_name = name[..name.len() - 4].to_string();
+                apps.push(AppEntry {
+                    name: app_name,
+                    path: path.to_string_lossy().to_string(),
+                    icon: None,
+                    source: source.into(),
+                });
+            }
         }
     }
 }
@@ -431,12 +436,12 @@ fn source_priority(source: &str) -> u8 {
 }
 
 /// Search apps by fuzzy-matching the query against app names.
-/// Only returns executables (.exe, .lnk) — no folders.
+/// Only returns executables (`.lnk`, `.exe`) — no folders.
 /// Custom apps are exceptions (user explicitly added them).
 ///
 /// 只读内存副本（`apps()`）—— 每次击键调用也不会扫描目录、不会写盘、不碰文件系统。
 /// 过滤条件里**不再有 `Path::is_dir()`**（P1-14）：那是每次击键、每个候选项一次
-/// 同步磁盘探测，几百个条目就是几百次 syscall；`walk_lnk` 只收 `.lnk`，
+/// 同步磁盘探测，几百个条目就是几百次 syscall；`walk_lnk` 只收 `.lnk` / `.exe`，
 /// `custom_apps()` 只收注册表里仍然存在的路径，列表本身已经不含目录。
 pub fn search_apps(query: &str, limit: usize) -> Vec<AppEntry> {
     if query.trim().is_empty() {
@@ -448,8 +453,10 @@ pub fn search_apps(query: &str, limit: usize) -> Vec<AppEntry> {
     let mut scored: Vec<(AppEntry, i32)> = all
         .into_iter()
         .filter(|app| {
-            // Custom apps can be anything (user's choice)；系统项只可能是 Start Menu 的 .lnk。
-            app.source == "custom" || app.path.to_lowercase().ends_with(".lnk")
+            // Custom apps can be anything (user's choice)；系统项只可能是
+            // Start Menu 里的 .lnk / .exe。
+            let lower = app.path.to_lowercase();
+            app.source == "custom" || lower.ends_with(".lnk") || lower.ends_with(".exe")
         })
         .map(|app| {
             let name = app.name.to_lowercase();
@@ -749,6 +756,59 @@ mod tests {
             icon: None,
             source: source.into(),
         }
+    }
+
+    fn mk_with_path(name: &str, path: &str, source: &str) -> AppEntry {
+        AppEntry {
+            name: name.into(),
+            path: path.into(),
+            icon: None,
+            source: source.into(),
+        }
+    }
+
+    /// v2 对齐：brief search 里 `.lnk` 和 `.exe` 都是应用，普通文件（`.txt`）不是。
+    #[test]
+    fn search_apps_matches_lnk_and_exe_but_not_plain_files() {
+        let _g = lock_files();
+        let original = apps();
+        let mut list = original.clone();
+        list.push(mk_with_path(
+            "LunacLnkApp",
+            r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\LunacLnkApp.lnk",
+            "start_menu",
+        ));
+        list.push(mk_with_path(
+            "LunacExeApp",
+            r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\LunacExeApp.exe",
+            "start_menu",
+        ));
+        list.push(mk_with_path(
+            "LunacTxtFile",
+            r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\LunacTxtFile.txt",
+            "start_menu",
+        ));
+        write_cache(&list);
+
+        assert!(
+            search_apps("LunacLnkApp", 10)
+                .iter()
+                .any(|a| a.name == "LunacLnkApp"),
+            ".lnk 条目必须仍可搜到"
+        );
+        assert!(
+            search_apps("LunacExeApp", 10)
+                .iter()
+                .any(|a| a.name == "LunacExeApp"),
+            ".exe 条目必须和 .lnk 一样可搜到（v2 对齐）"
+        );
+        assert!(
+            search_apps("LunacTxtFile", 10).is_empty(),
+            "非可执行文件不能出现在 brief search 里"
+        );
+
+        // 收尾：把列表文件恢复成测试前的样子。
+        write_cache(&original);
     }
 
     /// 「文件是唯一真相」：写进去就能读出来，且读的是文件而不是进程内状态。

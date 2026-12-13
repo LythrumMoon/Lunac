@@ -12,9 +12,9 @@
 //!   · SQLite 开 WAL；旧 `chat-history.v2.json` 只在首次升级时导入一次。
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 /// 最多保留的会话数。
 const MAX_SESSIONS: usize = 100;
@@ -44,6 +44,18 @@ pub fn db_path(root: &Path) -> PathBuf {
 /// 旧版 JSON 路径（只用于一次性迁移）。
 pub fn history_path(root: &Path) -> PathBuf {
     crate::paths::ai_history_dir(root).join("chat-history.v2.json")
+}
+
+/// 串行化「读一份 payload → 原地改 → 写回」的整个循环。
+///
+/// 同一行有两个写入方：daemon（收到提问时追加 user 轮、随 agent 生命周期改 status）
+/// 和渲染进程（一轮结束时 POST 整份 `turns` / `messages`）。两边都是 load→改→upsert，
+/// 第二个写入者会拿**自己读到的旧快照**把第一个写入者的字段整份盖回去 ——
+/// 用户看到的现象就是「重启后最新那条对话只剩提问，回答没了」。
+/// 进程内互斥 + 库内写事务（`update`）两层，才能让后写者基于前者的结果继续改。
+pub fn write_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
 }
 
 fn open(root: &Path) -> Result<Connection, String> {
@@ -206,7 +218,8 @@ pub fn upsert(root: &Path, session: &serde_json::Value) -> Result<(), String> {
     let Some(object) = session.as_object() else {
         return Err("会话必须是 JSON 对象".to_string());
     };
-    let Some(id) = object
+    // 只做校验：真正的 id 由 `insert_session` 自己从 payload 里取，这里不再单独用。
+    let Some(_id) = object
         .get("id")
         .and_then(|value| value.as_str())
         .filter(|value| !value.is_empty())
@@ -215,6 +228,9 @@ pub fn upsert(root: &Path, session: &serde_json::Value) -> Result<(), String> {
     };
     let mut session = session.clone();
     trim_session(&mut session);
+    // 与 `update` 共用同一把写锁：否则「渲染进程整份覆盖」可能插在
+    // 「daemon 读 → 改 → 写」中间，把刚追加的字段吃掉。
+    let _guard = write_lock().lock().map_err(|_| "历史写锁被中毒".to_string())?;
     let conn = open(root)?;
     insert_session(&conn, &session)?;
     // 保留最近 100 条；按 updatedAt 降序，超过的直接删。
@@ -225,14 +241,212 @@ pub fn upsert(root: &Path, session: &serde_json::Value) -> Result<(), String> {
         params![MAX_SESSIONS as i64],
     )
     .map_err(|e| format!("裁剪历史会话失败: {e}"))?;
-    // 索引是正文的派生层：写失败不该让「历史已经保存成功」变成报错（检索会暂时退化）。
-    if let Err(reason) = crate::library::index_session(root, &session) {
+    // 索引与认知快照都是派生层，统一交给后台去抖线程（见 `schedule_derivations`）：
+    // 一轮对话里这里会被调好几遍，逐次重建纯属重复劳动，而且会把写路径拖住。
+    schedule_derivations(root, &session);
+    Ok(())
+}
+
+/// 读一份 payload、原地改、写回 —— 全程持有写锁。
+///
+/// `mutate` 拿到的是**库里当前**的会话对象（行不存在则什么都不做），改完由本函数
+/// 统一 `trim_session` + 写盘 + 重建派生索引。这样 daemon 的「追加 user 轮」
+/// 永远不会把渲染进程刚写进去的 `turns` 覆盖掉（反之亦然）：两边改的都是同一份 payload。
+///
+/// 不要在 `mutate` 里再调 `upsert` / `update` / `delete`：锁不可重入。
+pub fn update<F>(root: &Path, id: &str, mutate: F) -> Result<(), String>
+where
+    F: FnOnce(&mut serde_json::Value),
+{
+    let _guard = write_lock().lock().map_err(|_| "历史写锁被中毒".to_string())?;
+    let conn = open(root)?;
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT payload FROM sessions WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("读会话失败: {e}"))?;
+    let Some(existing) = existing else {
+        return Ok(());
+    };
+    let Ok(mut session) = serde_json::from_str::<serde_json::Value>(&existing) else {
+        return Ok(());
+    };
+    if !session.is_object() {
+        return Ok(());
+    }
+    mutate(&mut session);
+    trim_session(&mut session);
+    insert_session(&conn, &session)?;
+    // 派生层（检索索引 + 认知快照）走尾随去抖：一轮对话里 daemon 改状态、渲染进程
+    // 整份覆盖，会连写好几次，而它们每跑一次都要新开连接、扫 512 个节点算相似度。
+    // 按 id 合并后一轮只做一次，失败只记日志 —— 派生层不能把「已经写成功」变成报错。
+    schedule_derivations(root, &session);
+    Ok(())
+}
+
+/// 派生层的去抖间隔：`upsert` / `update` 在这个窗口内的多次写入只重建一次索引。
+const DERIVATION_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// 一条待重建派生层的会话。
+///
+/// 队列按 `(root, id)` 去重而不是只按 `id`：同一个进程里可能有多个数据根
+/// （测试、`--data-dir` 预览、迁移脚本），只按 id 会把 A 根的 payload 写到 B 根。
+struct PendingDerivation {
+    root: PathBuf,
+    id: String,
+    session: serde_json::Value,
+}
+
+/// 待重建派生层的会话（`(root, id) → 最新 payload`），队尾覆盖前一条同键写入。
+static PENDING_DERIVATIONS: OnceLock<Mutex<Vec<PendingDerivation>>> = OnceLock::new();
+static DERIVATION_WAKE: OnceLock<(Mutex<bool>, std::sync::Condvar)> = OnceLock::new();
+
+fn pending_derivations() -> &'static Mutex<Vec<PendingDerivation>> {
+    PENDING_DERIVATIONS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// 把「重建这条会话的派生层」排进后台，**不阻塞**调用方的写路径。
+///
+/// 后台只有一个工作线程：队列为空时它睡在 `Condvar` 上，不占 CPU。
+/// 抖窗期间同一 `(root, id)` 反复入队只保留最后一份 payload（内容最新、与库一致）。
+fn schedule_derivations(root: &Path, session: &serde_json::Value) {
+    let Some(id) = session
+        .get("id")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+    else {
+        return;
+    };
+    {
+        let Ok(mut queue) = pending_derivations().lock() else {
+            return;
+        };
+        let root = root.to_path_buf();
+        if let Some(existing) = queue
+            .iter_mut()
+            .find(|item| item.id == id && item.root == root)
+        {
+            existing.session = session.clone();
+        } else {
+            queue.push(PendingDerivation {
+                root,
+                id,
+                session: session.clone(),
+            });
+        }
+    }
+    ensure_derivation_worker();
+    let (lock, condvar) = DERIVATION_WAKE.get_or_init(|| {
+        (Mutex::new(false), std::sync::Condvar::new())
+    });
+    if let Ok(mut dirty) = lock.lock() {
+        *dirty = true;
+        condvar.notify_one();
+    }
+    // 测试断言的是「保存之后索引/认知图立刻可用」，而后台线程的抖窗让这件事
+    // 变成异步的。测试构建里就地追平，生产构建不受影响。
+    #[cfg(test)]
+    flush_derivations(root);
+}
+
+fn ensure_derivation_worker() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let spawned = std::thread::Builder::new()
+            .name("lunac-history-derive".to_string())
+            .spawn(derivation_worker);
+        if let Err(error) = spawned {
+            eprintln!("[lunac-history] 派生层后台线程启动失败: {error}");
+        }
+    });
+}
+
+/// 后台派生线程：等到有点头信号后先睡一个抖窗，再取走队列里的全部会话各重建一次。
+fn derivation_worker() {
+    let (lock, condvar) = DERIVATION_WAKE.get_or_init(|| {
+        (Mutex::new(false), std::sync::Condvar::new())
+    });
+    loop {
+        {
+            let Ok(mut dirty) = lock.lock() else {
+                return;
+            };
+            while !*dirty {
+                match condvar.wait(dirty) {
+                    Ok(guard) => dirty = guard,
+                    Err(_) => return,
+                }
+            }
+            *dirty = false;
+        }
+        // 尾随去抖：这一窗里的连写会被合并成一次重建。
+        std::thread::sleep(DERIVATION_DEBOUNCE);
+        let batch = {
+            let Ok(mut queue) = pending_derivations().lock() else {
+                return;
+            };
+            std::mem::take(&mut *queue)
+        };
+        for PendingDerivation { root, id, session } in batch {
+            run_derivations(&root, &id, &session);
+        }
+    }
+}
+
+fn run_derivations(root: &Path, id: &str, session: &serde_json::Value) {
+    if let Err(reason) = crate::library::index_session(root, session) {
         eprintln!("[lunac-history] 重建会话索引失败（{id}）: {reason}");
     }
-    // Stage 3B（CMD-089）：慢循环巩固同样是派生层，失败只记日志，绝不阻断会话保存。
-    if let Err(reason) = crate::mind_graph::consolidate_session_snapshot(root, &session) {
+    if let Err(reason) = crate::mind_graph::consolidate_session_snapshot(root, session) {
         eprintln!("[lunac-history] 巩固会话认知快照失败（{id}）: {reason}");
     }
+}
+
+/// 同步把队列里的派生层全部重建一遍。
+///
+/// 生产路径不需要它（后台线程会自己追平），但两处必须同步：进程退出前要落盘、
+/// 以及测试要断言「保存之后索引/认知图已经就绪」。调用它会把后台线程正在等的那份
+/// 工作也抢过来做完，重复执行同样安全（重建是幂等的）。
+pub fn flush_derivations(root: &Path) {
+    let mine: Vec<PendingDerivation> = {
+        let Ok(mut queue) = pending_derivations().lock() else {
+            return;
+        };
+        let (mine, rest) = std::mem::take(&mut *queue)
+            .into_iter()
+            .partition(|item| item.root == root);
+        *queue = rest;
+        mine
+    };
+    for PendingDerivation { id, session, .. } in mine {
+        run_derivations(root, &id, &session);
+    }
+}
+
+/// 只改 `status` / `updatedAt`：**不重读整份 payload、不重建派生层**。
+///
+/// agent 的每个终止事件都会走到这里（`lunac-daemon` 的 `observe_agent_event`），
+/// 而它要改的两个字段一次 `UPDATE` 就够 —— 原来的实现是「读整行 → 反序列化 →
+/// 改两个字段 → trim → 写回 → 重建索引 → 扫 512 节点巩固认知快照」，一轮对话里
+/// 要跑好几遍，正是 daemon CPU 峰值的主因。
+pub fn touch_status(root: &Path, id: &str, status: &str) -> Result<(), String> {
+    let _guard = write_lock().lock().map_err(|_| "历史写锁被中毒".to_string())?;
+    let conn = open(root)?;
+    // `sessions` 表只有 id / title / 时间戳 / payload 四列，状态只存在 payload 里，
+    // 所以这里用 `json_set` 就地改两个键，完全不碰 `messages` / `steps`。
+    let now = crate::cron::now_ms();
+    conn.execute(
+        "UPDATE sessions SET
+             updated_at = ?3,
+             payload = json_set(COALESCE(payload, '{}'), '$.status', ?2, '$.updatedAt', ?3)
+         WHERE id = ?1",
+        params![id, status, now as i64],
+    )
+    .map_err(|e| format!("更新会话状态失败: {e}"))?;
     Ok(())
 }
 
@@ -908,6 +1122,62 @@ mod tests {
         assert_eq!(loaded.as_array().unwrap().len(), 1);
         // 删除不存在的 id 是 no-op。
         delete(&root, "missing").unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 重启后「最新一条的回答丢了」的回归：两个写入方都是 load→改→upsert，
+    /// 后写者若拿旧快照整份覆盖，先写者刚存的 `turns` 就会消失。
+    /// `update` 必须在库里当前 payload 之上做增量修改。
+    #[test]
+    fn update_preserves_fields_written_after_the_snapshot_was_read() {
+        let root = temp_root("update-races");
+        upsert(&root, &session("s", 10)).unwrap();
+
+        // 写入方 A（渲染进程）先读到快照，然后 B（daemon）追加了一个新轮次。
+        let stale = serde_json::from_str::<serde_json::Value>(
+            &session_json(&root, "s"),
+        )
+        .unwrap();
+        update(&root, "s", |session| {
+            session["turns"] = serde_json::json!([
+                { "id": "turn-1", "user": "问题", "answer": "回答", "completed": true },
+            ]);
+        })
+        .unwrap();
+
+        // A 若用自己那份旧快照整份写回，答案就没了 —— 这正是线上现象。
+        let mut overwritten = stale.clone();
+        overwritten["turns"] = serde_json::json!([]);
+        upsert(&root, &overwritten).unwrap();
+        let after_overwrite: serde_json::Value =
+            serde_json::from_str(&session_json(&root, "s")).unwrap();
+        assert_eq!(
+            after_overwrite["turns"].as_array().map(Vec::len),
+            Some(0),
+            "整份覆盖会抹掉 turns：这是被修复前的行为，仅用于说明检测有效"
+        );
+
+        // 再走一次 `update`：它读的是库里的当前值，因此不会把空 turns 当成事实。
+        update(&root, "s", |session| {
+            session["turns"] = serde_json::json!([
+                { "id": "turn-1", "user": "问题", "answer": "回答", "completed": true },
+            ]);
+            session["status"] = serde_json::json!("completed");
+        })
+        .unwrap();
+        let final_state: serde_json::Value =
+            serde_json::from_str(&session_json(&root, "s")).unwrap();
+        assert_eq!(
+            final_state["turns"][0]["answer"], "回答",
+            "update 必须在当前 payload 上改，而不是把旧快照写回去"
+        );
+        assert_eq!(final_state["status"], "completed");
+        // 既有字段（messages）不能被 update 弄丢。
+        assert_eq!(
+            final_state["messages"].as_array().map(Vec::len),
+            Some(2),
+            "update 只改被点名的字段，其余原样保留"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -132,16 +132,16 @@ impl Default for ChatPrefs {
 }
 
 pub fn config_path(root: &Path) -> PathBuf {
-    root.join("config").join("chat.json")
+    crate::paths::config_write_path(root, "ai", "chat.json")
 }
 
 pub fn persona_path(root: &Path) -> PathBuf {
-    root.join("config").join("persona.md")
+    crate::paths::config_write_path(root, "ai", "persona.md")
 }
 
 /// CMD-078：桌宠人格落点（与 `pet.rs::persona_path()` / `memory.rs` 同一份文件）。
 pub fn pet_persona_path(root: &Path) -> PathBuf {
-    root.join("config").join("pet-persona.md")
+    crate::paths::config_write_path(root, "pet", "pet-persona.md")
 }
 
 /// 生效中的工作区 + 「是否为用户选定」。
@@ -560,7 +560,7 @@ impl PersonaStore {
 }
 
 pub fn personas_path(root: &Path) -> PathBuf {
-    root.join("config").join("personas.json")
+    crate::paths::config_write_path(root, "ai", "personas.json")
 }
 
 fn truncate_chars(text: &str, max: usize) -> String {
@@ -1084,7 +1084,7 @@ mod tests {
         let (effective, configured) = resolve_workspace(&dir, &load(&dir));
         assert!(!configured);
         assert!(
-            effective.ends_with("workspace"),
+            effective.ends_with("workspace/default") || effective.ends_with("workspace\\default"),
             "回落应用数据目录：{}",
             effective.display()
         );
@@ -1166,7 +1166,7 @@ mod tests {
             .as_str()
             .unwrap()
             .replace('\\', "/")
-            .ends_with("workspace/workspace"));
+            .ends_with("workspace/default"));
         assert_eq!(
             value["workspaceConfigured"], false,
             "没选过工作区 ⇒ 不启用工作区锁"

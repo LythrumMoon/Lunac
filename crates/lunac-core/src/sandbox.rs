@@ -1087,7 +1087,7 @@ mod tests {
     fn workdir_is_sandbox_workspace_and_prepare_creates_it() {
         let root = tmp_root("prepare");
         let dir = prepare(&root).unwrap();
-        assert_eq!(dir, root.join("workspace").join("workspace"));
+        assert_eq!(dir, root.join("workspace").join("default"));
         assert!(dir.is_dir());
         let _ = fs::remove_dir_all(&root);
     }
@@ -1170,7 +1170,7 @@ mod tests {
         assert!(list["path"]
             .as_str()
             .unwrap()
-            .ends_with("workspace\\workspace"));
+            .ends_with("workspace\\default"));
         let _ = fs::remove_dir_all(&root);
     }
 

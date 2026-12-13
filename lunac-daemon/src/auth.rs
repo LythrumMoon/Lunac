@@ -96,19 +96,24 @@ pub fn authorized(headers: &str, expected: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Constant-time check of the `?token=` query parameter.
+pub fn authorized_query(target: &str, expected: &str) -> bool {
+    query_token(target)
+        .map(|token| constant_time_eq(token, expected))
+        .unwrap_or(false)
+}
+
 /// Authorize a request from either the Bearer header or the `?token=` query.
 ///
-/// The query form exists only for browser WebSocket upgrades; HTTP callers use
-/// the header. Both paths still compare in constant time.
+/// The query form exists for browser WebSocket upgrades (and for the pet host
+/// page's static assets); HTTP API callers use the header. Both paths still
+/// compare in constant time.
 pub fn authorized_request(headers: &str, target: &str, expected: &str) -> bool {
     if authorized(headers, expected) {
         return true;
     }
     // Only WebSocket upgrades may authenticate through the query string.
-    target.starts_with("/ws/")
-        && query_token(target)
-            .map(|token| constant_time_eq(token, expected))
-            .unwrap_or(false)
+    target.starts_with("/ws/") && authorized_query(target, expected)
 }
 
 #[cfg(test)]

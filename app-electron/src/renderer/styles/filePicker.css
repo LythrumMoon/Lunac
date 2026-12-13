@@ -21,13 +21,19 @@
   background: var(--lunac-scrim);
 }
 
+/* The dialog is sized in viewport units, not fixed pixels, so it scales to
+   whatever plugin window hosts it (chat 2000x1150, music 1800x1000, a narrow
+   third-party panel) and never exceeds the visible area. */
 .lunac-file-picker {
   display: flex;
   flex-direction: column;
-  width: 1400px;
-  max-width: calc(100vw - 32px);
-  height: 750px;
-  max-height: calc(100vh - 32px);
+  box-sizing: border-box;
+  width: min(94vw, 1120px);
+  height: min(88vh, 720px);
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 24px);
+  min-width: 0;
+  min-height: 0;
   padding: 0;
   gap: 0;
   overflow: hidden;
@@ -150,6 +156,7 @@
 .lunac-file-picker__toolbar {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   flex: none;
   box-sizing: border-box;
@@ -421,6 +428,7 @@
 .lunac-file-picker__body {
   display: flex;
   flex: 1;
+  min-width: 0;
   min-height: 0;
   border-top: var(--lunac-border-width) solid var(--lunac-divider);
 }
@@ -431,6 +439,8 @@
   gap: 1px;
   width: 190px;
   flex: none;
+  min-width: 0;
+  box-sizing: border-box;
   padding: 8px 6px;
   overflow-y: auto;
   border-right: var(--lunac-border-width) solid var(--lunac-divider);
@@ -482,6 +492,7 @@
   gap: 1px;
   flex: 1;
   min-width: 0;
+  min-height: 0;
   padding: 6px;
   overflow-y: auto;
   background: var(--lunac-surface);
@@ -615,6 +626,8 @@
   justify-content: center;
   width: 260px;
   flex: none;
+  min-width: 0;
+  box-sizing: border-box;
   padding: 14px;
   overflow-y: auto;
   border-left: var(--lunac-border-width) solid var(--lunac-divider);
@@ -691,8 +704,10 @@
 .lunac-file-picker__foot {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
-  flex: none;
+  flex: 0 0 auto;
+  box-sizing: border-box;
   padding: 10px 12px;
   border-top: var(--lunac-border-width) solid var(--lunac-divider);
   background: var(--lunac-surface-nav);
@@ -792,4 +807,120 @@
 
 .lunac-file-picker__menuitem--danger:hover:not(:disabled) {
   color: var(--lunac-danger);
+}
+
+/* ------------------------------------------------- responsive: narrow host */
+
+/* A plugin window narrower than 960px (or a chat window the user shrank) has no
+   room for three columns: the preview pane goes away and the body becomes
+   sidebar + list, so filenames keep their width. */
+@media (max-width: 960px) {
+  .lunac-file-picker {
+    width: calc(100vw - 24px);
+    height: calc(100vh - 24px);
+  }
+
+  .lunac-file-picker__body {
+    display: grid;
+    grid-template-columns: minmax(0, 190px) minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+  }
+
+  .lunac-file-picker__preview {
+    display: none;
+  }
+
+  .lunac-file-picker__sidebar {
+    width: auto;
+    min-height: 0;
+  }
+
+  .lunac-file-picker__searchbar,
+  .lunac-file-picker__search {
+    width: min(100%, 240px);
+    flex: 1 1 180px;
+    min-width: 0;
+  }
+}
+
+/* Under 680px the sidebar would squeeze the list away, so the quick access
+   column collapses to icon plates, the toolbar items wrap onto their own rows
+   and the footer wraps instead of clipping 取消 / 添加. */
+@media (max-width: 680px) {
+  .lunac-file-picker__body {
+    grid-template-columns: minmax(0, 52px) minmax(0, 1fr);
+  }
+
+  .lunac-file-picker__sidebar {
+    align-items: center;
+    padding: 6px 4px;
+  }
+
+  .lunac-file-picker__sidebar .lunac-file-picker__group {
+    width: 100%;
+    padding: 6px 0 3px;
+    overflow: hidden;
+    font-size: 9px;
+    text-align: center;
+    white-space: nowrap;
+  }
+
+  .lunac-file-picker__nav {
+    justify-content: center;
+    gap: 0;
+    width: 100%;
+    padding: 6px 0;
+  }
+
+  .lunac-file-picker__nav span {
+    display: none;
+  }
+
+  .lunac-file-picker__toolbar {
+    gap: 4px;
+    padding: 6px 8px;
+  }
+
+  .lunac-file-picker__address,
+  .lunac-file-picker__pathbar {
+    flex: 1 1 100%;
+    order: 3;
+  }
+
+  .lunac-file-picker__searchbar,
+  .lunac-file-picker__search {
+    flex: 1 1 100%;
+    width: auto;
+    order: 4;
+  }
+
+  .lunac-file-picker__filterbar {
+    flex-wrap: wrap;
+    padding: 0 8px 6px;
+  }
+
+  .lunac-file-picker__stats {
+    flex: 1 1 100%;
+  }
+
+  .lunac-file-picker__foot {
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 8px;
+  }
+
+  .lunac-file-picker__foot .lunac-file-picker__spacer {
+    flex: 1 1 0;
+  }
+
+  .lunac-file-picker__selection {
+    flex: 1 1 100%;
+  }
+
+  .lunac-file-picker__attach,
+  .lunac-file-picker__primary {
+    flex: 1 1 auto;
+    min-width: 96px;
+    white-space: nowrap;
+  }
 }

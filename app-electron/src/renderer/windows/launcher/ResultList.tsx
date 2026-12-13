@@ -47,6 +47,209 @@ const KIND_BADGE: Record<LauncherResultKind, string> = {
   action: ">",
 };
 
+/**
+ * Item 1: kinds that carry a real local path, so the Windows shell icon (or the
+ * default-associated icon) can be fetched for them instead of the letter badge.
+ */
+const PATH_ICON_KINDS: ReadonlySet<LauncherResultKind> = new Set<LauncherResultKind>([
+  "app",
+  "file",
+]);
+
+/** Icon cache ceiling; the launcher rarely shows more, and memory stays flat. */
+export const ICON_CACHE_LIMIT = 240;
+
+const iconCache = new Map<string, string | null>();
+
+/** In-flight requests, so concurrent rows for the same path share one fetch. */
+const iconInFlight = new Map<string, Promise<string | null>>();
+
+export function launcherIconCacheKey(path: string): string {
+  return path.trim().toLowerCase();
+}
+
+/** Cached icon for a path: `undefined` = never fetched, `null` = fetch failed. */
+export function readCachedLauncherIcon(path: string): string | null | undefined {
+  return iconCache.get(launcherIconCacheKey(path));
+}
+
+export function writeCachedLauncherIcon(path: string, icon: string | null): void {
+  const key = launcherIconCacheKey(path);
+  if (!key) {
+    return;
+  }
+  iconCache.delete(key);
+  iconCache.set(key, icon);
+  // LRU: the oldest entry is the first key, evicted once the limit is passed.
+  while (iconCache.size > ICON_CACHE_LIMIT) {
+    const oldest = iconCache.keys().next();
+    if (oldest.done) {
+      break;
+    }
+    iconCache.delete(oldest.value);
+  }
+}
+
+export function clearLauncherIconCache(): void {
+  iconCache.clear();
+  iconInFlight.clear();
+}
+
+/**
+ * Item 1: every row with a real local path asks the host for its shell icon,
+ * through the shared LRU cache so one path is fetched exactly once.
+ */
+export function shouldLoadPathIcon(result: LauncherResult): boolean {
+  const path = result.path?.trim() ?? "";
+  if (!path || path.startsWith("http://") || path.startsWith("https://")) {
+    return false;
+  }
+  if (PATH_ICON_KINDS.has(result.kind)) {
+    return true;
+  }
+  // Folders can arrive as generic rows; only inside the detailed pane does the
+  // result set contain them, and they always carry a filesystem path.
+  return result.kind !== "web";
+}
+
+export function fetchLauncherIcon(
+  path: string,
+  loader: (path: string) => Promise<string | null>,
+): Promise<string | null> {
+  const cached = readCachedLauncherIcon(path);
+  if (cached !== undefined) {
+    return Promise.resolve(cached);
+  }
+  const key = launcherIconCacheKey(path);
+  const pending = iconInFlight.get(key);
+  if (pending) {
+    return pending;
+  }
+  const request = loader(path)
+    .then((value) => {
+      const icon = value && value.trim().length > 0 ? value : null;
+      writeCachedLauncherIcon(path, icon);
+      return icon;
+    })
+    .catch(() => {
+      writeCachedLauncherIcon(path, null);
+      return null;
+    })
+    .finally(() => {
+      iconInFlight.delete(key);
+    });
+  iconInFlight.set(key, request);
+  return request;
+}
+
+/** Extensions stripped from the primary row title (Item 3). */
+export const STRIPPED_EXTENSIONS: ReadonlySet<string> = new Set([
+  "exe",
+  "lnk",
+  "url",
+  "bat",
+  "cmd",
+  "msi",
+  "appref-ms",
+  "com",
+  "scr",
+  "ps1",
+  "jpg",
+  "jpeg",
+  "png",
+  "gif",
+  "bmp",
+  "webp",
+  "svg",
+  "ico",
+  "tif",
+  "tiff",
+  "heic",
+  "zip",
+  "rar",
+  "7z",
+  "tar",
+  "gz",
+  "bz2",
+  "xz",
+  "xml",
+  "json",
+  "yml",
+  "yaml",
+  "toml",
+  "ini",
+  "pdf",
+  "txt",
+  "md",
+  "markdown",
+  "docx",
+  "doc",
+  "xlsx",
+  "xls",
+  "csv",
+  "pptx",
+  "ppt",
+  "mp4",
+  "mkv",
+  "mov",
+  "avi",
+  "wmv",
+  "webm",
+  "mp3",
+  "wav",
+  "flac",
+  "m4a",
+  "ogg",
+  "rs",
+  "ts",
+  "tsx",
+  "js",
+  "jsx",
+  "css",
+  "html",
+  "log",
+]);
+
+function isLikelyFolderTitle(title: string): boolean {
+  // A trailing separator never survives stripTrailingSeparator; a bare name is
+  // ambiguous, so a title whose last segment has no dot is kept untouched.
+  return !title.includes(".");
+}
+
+function hasStrippedExtension(title: string): boolean {
+  const dot = title.lastIndexOf(".");
+  if (dot <= 0 || dot === title.length - 1) {
+    // dot at 0 = dotfile such as `.gitignore`; never stripped.
+    return false;
+  }
+  return STRIPPED_EXTENSIONS.has(title.slice(dot + 1).toLowerCase());
+}
+
+/**
+ * Item 3: primary row title without the file extension. Apps and files only;
+ * dotfiles (`.gitignore`), folder names and extension-less titles are kept
+ * verbatim. Subtitles and the detail pane keep the full filename.
+ */
+export function displayTitleWithoutExtension(result: LauncherResult): string {
+  const title = result.title ?? "";
+  if (result.kind !== "app" && result.kind !== "file") {
+    return title;
+  }
+  const trimmed = title.trim();
+  if (!trimmed) {
+    return title;
+  }
+  // Use the basename when the title is a full path so folders keep their name.
+  const base = baseName(trimmed);
+  if (!base.startsWith(".") && hasStrippedExtension(base)) {
+    return base.slice(0, base.lastIndexOf("."));
+  }
+  if (isLikelyFolderTitle(trimmed)) {
+    return title;
+  }
+  return title;
+}
+
 export function sortByMru(
   results: readonly LauncherResult[],
   recentIds: readonly string[] = [],
@@ -196,6 +399,13 @@ export function moveSelection(index: number, delta: number, count: number): numb
   if (count <= 0) {
     return -1;
   }
+  // Single-step arrow navigation wraps around; PageUp/PageDown clamp at edges.
+  if (delta === 1 || delta === -1) {
+    if (index < 0) {
+      return delta > 0 ? 0 : count - 1;
+    }
+    return ((index + delta) % count + count) % count;
+  }
   return Math.max(0, Math.min(count - 1, index + delta));
 }
 
@@ -231,15 +441,26 @@ export function ResultIcon({ result, onLoadIcon }: ResultIconProps) {
 
   useEffect(() => {
     setIcon(result.icon);
-    setFailed(false);
+    const cached = result.path ? readCachedLauncherIcon(result.path) : undefined;
+    setFailed(cached === null);
   }, [result.icon, result.path]);
 
   useEffect(() => {
-    if (icon || failed || result.kind !== "app" || !result.path || !onLoadIcon) {
+    if (icon || failed || !result.path || !onLoadIcon || !shouldLoadPathIcon(result)) {
+      return;
+    }
+    const cached = readCachedLauncherIcon(result.path);
+    if (cached !== undefined) {
+      if (cached) {
+        setIcon(cached);
+      }
+      // A cached miss stays silent: the row keeps its SVG badge without a refetch.
       return;
     }
     let cancelled = false;
-    onLoadIcon(result.path)
+    // Item 1: apps, files and folders all get the real Windows shell icon; a
+    // daemon `{ ok: false }` silently falls back to the monochrome SVG badge.
+    fetchLauncherIcon(result.path, onLoadIcon)
       .then((value) => {
         if (cancelled) {
           return;
@@ -264,12 +485,13 @@ export function ResultIcon({ result, onLoadIcon }: ResultIconProps) {
     const src = icon.startsWith("data:") ? icon : `data:image/png;base64,${icon}`;
     return (
       <img
-        className="lunac-launcher__app-icon"
+        className="lunac-launcher__app-icon lunac-launcher__shell-icon"
         src={src}
         alt=""
         width={22}
         height={22}
         draggable={false}
+        data-testid="launcher-shell-icon"
         onError={() => {
           setIcon(undefined);
           setFailed(true);
@@ -389,6 +611,14 @@ export function ResultIcon({ result, onLoadIcon }: ResultIconProps) {
           </svg>
         );
       }
+      if (result.kind === "file") {
+        return (
+          <svg {...svgProps}>
+            <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
+            <path d="M14 3v5h5" />
+          </svg>
+        );
+      }
       return KIND_BADGE[result.kind];
   }
 }
@@ -431,6 +661,113 @@ export interface ResultDetailPaneProps {
   onLoadIcon?: (path: string) => Promise<string | null>;
 }
 
+/** Image extensions the detailed pane shows as a real thumbnail (Item 1). */
+const IMAGE_THUMBNAIL_EXTENSIONS: ReadonlySet<string> = new Set([
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+  "bmp",
+  "ico",
+  "svg",
+]);
+
+export function isImageThumbnailPath(path: string): boolean {
+  const base = baseName(path);
+  const dot = base.lastIndexOf(".");
+  if (dot <= 0 || dot === base.length - 1) {
+    return false;
+  }
+  return IMAGE_THUMBNAIL_EXTENSIONS.has(base.slice(dot + 1).toLowerCase());
+}
+
+interface DetailPaneIconProps {
+  result: LauncherResult;
+  onLoadIcon?: (path: string) => Promise<string | null>;
+}
+
+/**
+ * Item 1: the large preview icon. Image files render their real thumbnail via
+ * `window.lunac.readFilePreview`; everything else renders the cached shell icon
+ * and falls back to the monochrome SVG when the daemon has none.
+ */
+function DetailPaneIcon({ result, onLoadIcon }: DetailPaneIconProps) {
+  const path = result.path ?? "";
+  const wantsImage = Boolean(path) && isImageThumbnailPath(path);
+  const [thumbnail, setThumbnail] = useState<string | null>(null);
+  const [imageFailed, setImageFailed] = useState(false);
+
+  useEffect(() => {
+    setThumbnail(null);
+    setImageFailed(false);
+    if (!wantsImage) {
+      return;
+    }
+    const host =
+      typeof window === "undefined"
+        ? undefined
+        : (window.lunac as
+            | {
+                readFilePreview?: (
+                  filePath: string,
+                ) => Promise<{ kind: string; content: string } | null>;
+              }
+            | undefined);
+    const readPreview = host?.readFilePreview;
+    if (typeof readPreview !== "function") {
+      return;
+    }
+    let cancelled = false;
+    readPreview(path)
+      .then((payload) => {
+        if (cancelled || !payload || payload.kind !== "image" || !payload.content) {
+          if (!cancelled) {
+            setImageFailed(true);
+          }
+          return;
+        }
+        setThumbnail(
+          payload.content.startsWith("data:")
+            ? payload.content
+            : `data:image/png;base64,${payload.content}`,
+        );
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setImageFailed(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [path, wantsImage]);
+
+  if (thumbnail) {
+    return (
+      <img
+        className="lunac-launcher__detail-thumb"
+        data-testid="launcher-detail-thumbnail"
+        src={thumbnail}
+        alt=""
+        draggable={false}
+        onError={() => {
+          setThumbnail(null);
+          setImageFailed(true);
+        }}
+      />
+    );
+  }
+  if (wantsImage && !imageFailed) {
+    return (
+      <span className="lunac-launcher__detail-icon-skeleton" aria-hidden="true">
+        <ResultIcon result={result} onLoadIcon={onLoadIcon} />
+      </span>
+    );
+  }
+  return <ResultIcon result={result} onLoadIcon={onLoadIcon} />;
+}
+
 /**
  * Bug 6: the right-hand detail column of detailed search. Large icon, name,
  * type, modified time, full path and the open / reveal / copy buttons, laid out
@@ -453,11 +790,16 @@ export function ResultDetailPane({
   const target = result.path ?? "";
   return (
     <aside className="lunac-launcher__detail" data-testid="launcher-detail-pane">
-      <div className="lunac-launcher__detail-icon" aria-hidden="true">
-        <ResultIcon result={result} onLoadIcon={onLoadIcon} />
+      <div
+        className="lunac-launcher__detail-icon"
+        data-kind={result.kind}
+        data-thumbnail={isImageThumbnailPath(target) ? "true" : "false"}
+        aria-hidden="true"
+      >
+        <DetailPaneIcon result={result} onLoadIcon={onLoadIcon} />
       </div>
-      <h3 className="lunac-launcher__detail-name" title={result.title}>
-        {result.title}
+      <h3 className="lunac-launcher__detail-name" title={target || result.title}>
+        {displayTitleWithoutExtension(result)}
       </h3>
       <dl className="lunac-launcher__detail-meta">
         <dt>类型</dt>
@@ -538,8 +880,17 @@ export function ResultList({
           className="lunac-launcher__row"
           data-kind={result.kind}
           data-selected={index === selectedIndex ? "true" : "false"}
+          data-active={index === selectedIndex ? "true" : "false"}
+          data-has-path={
+            result.path && shouldLoadPathIcon(result) ? "true" : "false"
+          }
           style={{ height: RESULT_ROW_HEIGHT }}
           onMouseEnter={() => onSelect(index)}
+          onMouseLeave={() => {
+            if (index === selectedIndex) {
+              onSelect(-1);
+            }
+          }}
           onClick={() => {
             onSelect(index);
             onActivate?.(result);
@@ -557,10 +908,20 @@ export function ResultList({
             <ResultIcon result={result} onLoadIcon={onLoadIcon} />
           </span>
           <span className="lunac-launcher__text">
-            <span className="lunac-launcher__title">{result.title}</span>
-            {result.kind !== "app" && result.subtitle ? (
-              <span className="lunac-launcher__subtitle">{result.subtitle}</span>
-            ) : null}
+            <span className="lunac-launcher__title" title={result.title}>
+              {displayTitleWithoutExtension(result)}
+            </span>
+            {result.subtitle ? (
+              <span
+                className="lunac-launcher__subtitle"
+                data-reveal="true"
+                title={result.subtitle}
+              >
+                {result.subtitle}
+              </span>
+            ) : (
+              <span className="lunac-launcher__subtitle" data-reveal="placeholder" hidden />
+            )}
           </span>
           {result.kind === "calculator" ? (
             <span className="lunac-launcher__hint">Enter</span>

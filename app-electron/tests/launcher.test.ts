@@ -62,10 +62,10 @@ describe("launcher ordering", () => {
     expect(built[0].title).toBe("2+3*4 = 14");
   });
 
-  it("clamps selection moves and pages", () => {
+  it("wraps single-step selection moves and clamps pages", () => {
     expect(moveSelection(0, 1, 4)).toBe(1);
-    expect(moveSelection(3, 1, 4)).toBe(3);
-    expect(moveSelection(0, -1, 4)).toBe(0);
+    expect(moveSelection(3, 1, 4)).toBe(0);
+    expect(moveSelection(0, -1, 4)).toBe(3);
     expect(moveSelection(0, 1, 0)).toBe(-1);
     expect(pageMove(0, 1, 10, 5)).toBe(5);
     expect(pageMove(8, 1, 10, 5)).toBe(9);

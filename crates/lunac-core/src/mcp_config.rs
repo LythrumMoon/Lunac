@@ -121,7 +121,7 @@ pub fn read_file_json(root: &Path, filename: &str) -> String {
 /// 不做图形编辑器**（v1 设置面板也只给「打开文件」）—— 写错一个字段就是整份配置失效，
 /// 与其做半吊子表单，不如让用户直接改 JSON。
 pub fn remote_file(root: &Path) -> PathBuf {
-    root.join("config").join("mcp.json")
+    crate::paths::config_write_path(root, "ai", "mcp.json")
 }
 
 /// 打开前的准备：文件不存在就先落一份**空模板** `{"servers": []}`，返回绝对路径。
@@ -698,7 +698,9 @@ mod tests {
         let root = temp_root("mcp-file");
         let path = ensure_remote_file(&root).expect("创建");
         assert!(path.starts_with(&root));
-        assert!(path.ends_with("config\\mcp.json") || path.ends_with("config/mcp.json"));
+        assert!(
+            path.ends_with("config\\ai\\mcp.json") || path.ends_with("config/ai/mcp.json")
+        );
         let text = std::fs::read_to_string(&path).expect("读回来");
         let parsed: Value = serde_json::from_str(&text).expect("模板必须是合法 JSON");
         assert_eq!(parsed["servers"], json!([]), "模板里不放假服务器");

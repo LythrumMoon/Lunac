@@ -1,0 +1,951 @@
+/**
+ * A2 microphone chain + A3 owner-voiceprint isolation pane.
+ *
+ * The channel-conflict banner is the hard safety requirement from the roadmap:
+ * the mic chain and the global output must never share one VB-Cable, so the
+ * banner offers a one-click "pause global output" and the 2nd-cable hint.
+ *
+ * Enrollment lives in its own dialog with the 3 fixed sentences, a live input
+ * level bar, a 0 -> 10 s net-speech progress bar and the quality score.
+ */
+
+import { useCallback, useEffect, useMemo, useState } from "react";
+
+import {
+  audioStudioApi,
+  VOICEPRINT_FALLBACK_PROMPT,
+  type DenoiseLevel,
+  type MicDevice,
+  type MicStatus,
+  type VoiceprintMode,
+  type VoiceprintPrompt,
+  type VoiceprintStatus,
+} from "../../api/audioStudioClient";
+
+import "../../styles/audioStudio.shared.css";
+import "../../styles/audioStudio.voiceprint.css";
+
+export interface MicVoiceprintPaneProps {
+  /** Injectable for tests; defaults to the real daemon adapter. */
+  api?: typeof audioStudioApi;
+  /**
+   * Optional: pauses the global output when a single virtual cable is shared.
+   * Omitted in standalone previews, where the button is hidden.
+   */
+  onPauseGlobalOutput?: () => void | Promise<void>;
+  /** Live status pushed by the parent (polling stays outside this pane). */
+  micStatus?: MicStatus;
+  voiceprintStatus?: VoiceprintStatus;
+  /** Poll interval for the mic / voiceprint status, `0` disables polling. */
+  pollIntervalMs?: number;
+}
+
+const DENOISE_OPTIONS: ReadonlyArray<{ value: DenoiseLevel; label: string }> = [
+  { value: "off", label: "关闭" },
+  { value: "rnnoise", label: "轻量降噪" },
+  { value: "deepfilter", label: "深度降噪" },
+];
+
+const VOICEPRINT_MODE_OPTIONS: ReadonlyArray<{ value: VoiceprintMode; label: string }> = [
+  { value: "gate", label: "声纹门控" },
+  { value: "tse", label: "重叠人声分离" },
+];
+
+const EMPTY_MIC_STATUS: MicStatus = {
+  enabled: false,
+  running: false,
+  inputDevice: null,
+  virtualOutputDevice: null,
+  denoiseLevel: "off",
+  noiseGateDb: -45,
+  gainDb: 0,
+  channelConflict: false,
+  conflictReason: null,
+  inputLevelDb: -96,
+  latencyMs: 0,
+  underrunCount: 0,
+  inputDevices: [],
+  virtualOutputs: [],
+};
+
+const EMPTY_VOICEPRINT_STATUS: VoiceprintStatus = {
+  enrolled: false,
+  enabled: false,
+  mode: "gate",
+  threshold: 0.65,
+  qualityScore: 0,
+  snrDb: 0,
+  netSpeechSecs: 0,
+  similarity: 0,
+  gateOpen: false,
+  enrolling: false,
+  enrollProgressSecs: 0,
+  enrollLevelDb: -96,
+  monitorIsolation: false,
+};
+
+/** Map a dB level in [-60, 0] onto 0..100 for the level bars. */
+function levelPercent(db: number): number {
+  if (!Number.isFinite(db)) {
+    return 0;
+  }
+  return Math.max(0, Math.min(100, ((db + 60) / 60) * 100));
+}
+
+function formatDb(db: number): string {
+  return Number.isFinite(db) ? `${db.toFixed(1)} dB` : "--";
+}
+
+function deviceLabel(device: MicDevice | null, fallback: string): string {
+  return device ? device.name : fallback;
+}
+
+/**
+ * Custom dropdown (the WebView2 transparent window does not paint a native
+ * `<select>` popup). The list stays in flow below the trigger so it never
+ * introduces a second scroll container.
+ */
+function DeviceMenu({
+  label,
+  value,
+  options,
+  emptyLabel,
+  disabled,
+  onSelect,
+}: {
+  label: string;
+  value: string | null;
+  options: readonly MicDevice[];
+  emptyLabel: string;
+  disabled?: boolean;
+  onSelect: (id: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const selected = options.find((item) => item.id === value) ?? null;
+  const summary = deviceLabel(selected, value ?? emptyLabel);
+
+  return (
+    <div className="lunac-audio-studio__field">
+      <span className="lunac-audio-studio__field-label">{label}</span>
+      <div className="lunac-audio-studio__menu" data-open={open}>
+        <button
+          type="button"
+          className="lunac-audio-studio__menu-trigger"
+          aria-haspopup="listbox"
+          aria-expanded={open}
+          aria-label={`${label}：${summary}`}
+          disabled={disabled || options.length === 0}
+          onClick={() => setOpen((current) => !current)}
+        >
+          <span className="lunac-audio-studio__menu-value">{summary}</span>
+          <svg
+            className="lunac-audio-studio__menu-caret"
+            viewBox="0 0 12 12"
+            aria-hidden="true"
+            focusable="false"
+          >
+            <path d="M2.5 4.5 L6 8 L9.5 4.5" />
+          </svg>
+        </button>
+        {open ? (
+          <div className="lunac-audio-studio__menu-list" role="listbox" aria-label={label}>
+            {options.map((option) => (
+              <button
+                key={option.id}
+                type="button"
+                role="option"
+                aria-selected={option.id === value}
+                className="lunac-audio-studio__menu-option"
+                data-active={option.id === value}
+                onClick={() => {
+                  setOpen(false);
+                  onSelect(option.id);
+                }}
+              >
+                <span className="lunac-audio-studio__menu-option-name">{option.name}</span>
+                {option.isDefault ? (
+                  <span className="lunac-audio-studio__menu-option-tag">默认设备</span>
+                ) : null}
+              </button>
+            ))}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+export function MicVoiceprintPane({
+  api = audioStudioApi,
+  onPauseGlobalOutput,
+  micStatus: micStatusProp,
+  voiceprintStatus: voiceprintStatusProp,
+  pollIntervalMs = 500,
+}: MicVoiceprintPaneProps) {
+  const [micStatus, setMicStatus] = useState<MicStatus>(micStatusProp ?? EMPTY_MIC_STATUS);
+  const [voiceprint, setVoiceprint] = useState<VoiceprintStatus>(
+    voiceprintStatusProp ?? EMPTY_VOICEPRINT_STATUS,
+  );
+  const [prompt, setPrompt] = useState<VoiceprintPrompt>(VOICEPRINT_FALLBACK_PROMPT);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [paused, setPaused] = useState(false);
+  const [enrollOpen, setEnrollOpen] = useState(false);
+
+  useEffect(() => {
+    if (micStatusProp) {
+      setMicStatus(micStatusProp);
+    }
+  }, [micStatusProp]);
+
+  useEffect(() => {
+    if (micStatusProp) {
+      return;
+    }
+    let active = true;
+    api.getMicStatus().then(
+      (next) => {
+        if (active) {
+          setMicStatus(next);
+        }
+      },
+      () => undefined,
+    );
+    return () => {
+      active = false;
+    };
+  }, [api, micStatusProp]);
+
+  useEffect(() => {
+    if (voiceprintStatusProp) {
+      setVoiceprint(voiceprintStatusProp);
+    }
+  }, [voiceprintStatusProp]);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getVoiceprintPrompt()
+      .then((result) => {
+        if (active) {
+          setPrompt(result);
+        }
+      })
+      .catch(() => {
+        /* The fallback sentences already match the backend spec. */
+      });
+    return () => {
+      active = false;
+    };
+  }, [api]);
+
+  useEffect(() => {
+    if (!micStatusProp || !voiceprintStatusProp) {
+      return;
+    }
+    if (pollIntervalMs <= 0 || typeof window === "undefined") {
+      return;
+    }
+    let active = true;
+    const timer = window.setInterval(() => {
+      if (!micStatusProp) {
+        api.getMicStatus().then(
+          (next) => {
+            if (active) {
+              setMicStatus(next);
+            }
+          },
+          () => undefined,
+        );
+      }
+      if (!voiceprintStatusProp) {
+        api.getVoiceprintStatus().then(
+          (next) => {
+            if (active) {
+              setVoiceprint(next);
+            }
+          },
+          () => undefined,
+        );
+      }
+    }, pollIntervalMs);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [api, micStatusProp, voiceprintStatusProp, pollIntervalMs]);
+
+  const applyMicPatch = useCallback(
+    async (patch: Partial<MicStatus>) => {
+      setMicStatus((current) => ({ ...current, ...patch }));
+      setBusy(true);
+      try {
+        setMicStatus(await api.setMicConfig(patch));
+        setError(null);
+      } catch {
+        setError("保存麦克风设置失败，请稍后重试。");
+      } finally {
+        setBusy(false);
+      }
+    },
+    [api],
+  );
+
+  const applyVoiceprintPatch = useCallback(
+    async (patch: { enabled?: boolean; mode?: VoiceprintMode; threshold?: number }) => {
+      setVoiceprint((current) => ({ ...current, ...patch }));
+      setBusy(true);
+      try {
+        setVoiceprint(await api.setVoiceprintConfig(patch));
+        setError(null);
+      } catch {
+        setError("保存声纹隔离设置失败，请稍后重试。");
+      } finally {
+        setBusy(false);
+      }
+    },
+    [api],
+  );
+
+  const handlePauseGlobal = useCallback(async () => {
+    if (!onPauseGlobalOutput) {
+      return;
+    }
+    setBusy(true);
+    try {
+      await onPauseGlobalOutput();
+      setPaused(true);
+      setError(null);
+    } catch {
+      setError("暂停全局输出没有成功，请手动在调音页关闭全局模式。");
+    } finally {
+      setBusy(false);
+    }
+  }, [onPauseGlobalOutput]);
+
+  const handleDeleteVoiceprint = useCallback(async () => {
+    setBusy(true);
+    try {
+      setVoiceprint(await api.deleteVoiceprint());
+      setError(null);
+    } catch {
+      setError("清除声纹失败，请稍后重试。");
+    } finally {
+      setBusy(false);
+    }
+  }, [api]);
+
+  const inputPercent = useMemo(() => levelPercent(micStatus.inputLevelDb), [micStatus.inputLevelDb]);
+  const similarStyle = useMemo(
+    () => ({ width: `${Math.round(Math.max(0, Math.min(1, voiceprint.similarity)) * 100)}%` }),
+    [voiceprint.similarity],
+  );
+  const inputStyle = useMemo(() => ({ width: `${levelPercent(micStatus.inputLevelDb)}%` }), [micStatus.inputLevelDb]);
+  const thresholdStyle = useMemo(
+    () => ({ left: `${Math.round(Math.max(0, Math.min(1, voiceprint.threshold)) * 100)}%` }),
+    [voiceprint.threshold],
+  );
+  const similarityPercent = useMemo(
+    () => Math.round(Math.max(0, Math.min(1, voiceprint.similarity)) * 100),
+    [voiceprint.similarity],
+  );
+  const thresholdPercent = Math.round(voiceprint.threshold * 100);
+  const showConflict = micStatus.channelConflict && !paused;
+
+  return (
+    <section className="lunac-audio-studio lunac-audio-studio--mic" aria-label="麦克风与声纹">
+      <header className="lunac-audio-studio__header">
+        <div className="lunac-audio-studio__heading">
+          <h3 className="lunac-audio-studio__title">麦克风与主人物声纹</h3>
+          <p className="lunac-audio-studio__subtitle">
+            独立麦克风处理链：降噪 / 噪音门 / 增益，再按声纹把旁人说话压下去
+          </p>
+        </div>
+        <div className="lunac-audio-studio__header-actions">
+          <span
+            className="lunac-audio-studio__badge"
+            data-tone={micStatus.running ? "success" : micStatus.enabled ? "warning" : "muted"}
+          >
+            {micStatus.running ? "运行中" : micStatus.enabled ? "待启动" : "已关闭"}
+          </span>
+          <button
+            type="button"
+            className="lunac-audio-studio__toggle"
+            role="switch"
+            aria-checked={micStatus.enabled}
+            aria-label="麦克风开关"
+            disabled={busy}
+            onClick={() => void applyMicPatch({ enabled: !micStatus.enabled })}
+          >
+            <span className="lunac-audio-studio__toggle-track" aria-hidden="true">
+              <span className="lunac-audio-studio__toggle-thumb" />
+            </span>
+            <span className="lunac-audio-studio__toggle-label">麦克风开关</span>
+          </button>
+        </div>
+      </header>
+
+      {showConflict ? (
+        <div className="lunac-audio-studio__banner" role="alert" data-tone="danger">
+          <div className="lunac-audio-studio__banner-text">
+            <strong className="lunac-audio-studio__banner-title">检测到虚拟通道冲突</strong>
+            <p className="lunac-audio-studio__banner-desc">
+              {micStatus.conflictReason ??
+                "麦克风输出与全局输出正在共用同一条虚拟声道，队友会听到你的系统音乐和游戏声。"}
+              {" "}建议先暂停全局输出，或安装第二条 VB-Cable 让输入/输出各自独占一条。
+            </p>
+          </div>
+          {onPauseGlobalOutput ? (
+            <button
+              type="button"
+              className="lunac-audio-studio__button lunac-audio-studio__button--danger"
+              disabled={busy}
+              onClick={() => void handlePauseGlobal()}
+            >
+              暂停全局输出
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {error ? (
+        <p className="lunac-audio-studio__error" role="alert">
+          {error}
+        </p>
+      ) : null}
+
+      <div className="lunac-audio-studio__grid">
+        <div className="lunac-audio-studio__controls">
+          <DeviceMenu
+            label="物理麦克风"
+            value={micStatus.inputDevice}
+            options={micStatus.inputDevices}
+            emptyLabel="未选择输入设备"
+            disabled={busy}
+            onSelect={(id) => void applyMicPatch({ inputDevice: id })}
+          />
+          <DeviceMenu
+            label="虚拟输出通道"
+            value={micStatus.virtualOutputDevice}
+            options={micStatus.virtualOutputs}
+            emptyLabel="未选择虚拟通道"
+            disabled={busy}
+            onSelect={(id) => void applyMicPatch({ virtualOutputDevice: id })}
+          />
+
+          <fieldset className="lunac-audio-studio__field">
+            <legend className="lunac-audio-studio__field-label">环境降噪</legend>
+            <div className="lunac-audio-studio__segmented" role="radiogroup" aria-label="环境降噪">
+              {DENOISE_OPTIONS.map((option) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={micStatus.denoiseLevel === option.value}
+                  className="lunac-audio-studio__segment"
+                  data-active={micStatus.denoiseLevel === option.value}
+                  disabled={busy}
+                  onClick={() => void applyMicPatch({ denoiseLevel: option.value })}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+          </fieldset>
+
+          <div className="lunac-audio-studio__field">
+            <div className="lunac-audio-studio__field-row">
+              <label className="lunac-audio-studio__field-label" htmlFor="lunac-mic-gate">
+                噪音门阈值
+              </label>
+              <span className="lunac-audio-studio__field-value">
+                {formatDb(micStatus.noiseGateDb)}
+              </span>
+            </div>
+            <input
+              id="lunac-mic-gate"
+              className="lunac-audio-studio__range"
+              type="range"
+              min={-80}
+              max={0}
+              step={1}
+              value={micStatus.noiseGateDb}
+              disabled={busy}
+              onChange={(event) => {
+                const next = Number(event.currentTarget.value);
+                setMicStatus((current) => ({ ...current, noiseGateDb: next }));
+              }}
+              onPointerUp={(event) => {
+                void applyMicPatch({ noiseGateDb: Number(event.currentTarget.value) });
+              }}
+              onKeyUp={(event) => {
+                void applyMicPatch({ noiseGateDb: Number(event.currentTarget.value) });
+              }}
+            />
+          </div>
+
+          <div className="lunac-audio-studio__field">
+            <div className="lunac-audio-studio__field-row">
+              <label className="lunac-audio-studio__field-label" htmlFor="lunac-mic-gain">
+                输入增益
+              </label>
+              <span className="lunac-audio-studio__field-value">{formatDb(micStatus.gainDb)}</span>
+            </div>
+            <input
+              id="lunac-mic-gain"
+              className="lunac-audio-studio__range"
+              type="range"
+              min={-24}
+              max={24}
+              step={1}
+              value={micStatus.gainDb}
+              disabled={busy}
+              onChange={(event) => {
+                const next = Number(event.currentTarget.value);
+                setMicStatus((current) => ({ ...current, gainDb: next }));
+              }}
+              onPointerUp={(event) => {
+                void applyMicPatch({ gainDb: Number(event.currentTarget.value) });
+              }}
+              onKeyUp={(event) => {
+                void applyMicPatch({ gainDb: Number(event.currentTarget.value) });
+              }}
+            />
+          </div>
+        </div>
+
+        <div className="lunac-audio-studio__card">
+          <div className="lunac-audio-studio__card-head">
+            <span className="lunac-audio-studio__card-title">实时输入电平</span>
+            <span className="lunac-audio-studio__card-meta">{formatDb(micStatus.inputLevelDb)}</span>
+          </div>
+          <div
+            className="lunac-audio-studio__meter"
+            role="meter"
+            aria-label="麦克风输入电平"
+            aria-valuemin={-60}
+            aria-valuemax={0}
+            aria-valuenow={Number.isFinite(micStatus.inputLevelDb) ? micStatus.inputLevelDb : -60}
+            aria-valuetext={formatDb(micStatus.inputLevelDb)}
+          >
+            <span
+              className="lunac-audio-studio__meter-fill"
+              data-level={inputPercent}
+              style={inputStyle}
+            />
+          </div>
+          <div className="lunac-audio-studio__facts">
+            <div className="lunac-audio-studio__fact">
+              <span className="lunac-audio-studio__fact-label">链路延迟</span>
+              <span className="lunac-audio-studio__fact-value">
+                {micStatus.latencyMs > 0 ? `${micStatus.latencyMs.toFixed(0)} ms` : "--"}
+              </span>
+            </div>
+            <div className="lunac-audio-studio__fact">
+              <span className="lunac-audio-studio__fact-label">欠载次数</span>
+              <span
+                className="lunac-audio-studio__fact-value"
+                data-tone={micStatus.underrunCount > 0 ? "warning" : undefined}
+              >
+                {micStatus.underrunCount} 次
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="lunac-audio-studio__section-head">
+        <span className="lunac-audio-studio__card-title">主人物声纹隔离</span>
+        <span
+          className="lunac-audio-studio__badge"
+          data-tone={voiceprint.enrolled ? "success" : "muted"}
+        >
+          {voiceprint.enrolled ? "已录入声纹" : "尚未录入"}
+        </span>
+      </div>
+
+      <div className="lunac-audio-studio__grid">
+        <div className="lunac-audio-studio__controls">
+          <div className="lunac-audio-studio__field-row">
+            <button
+              type="button"
+              className="lunac-audio-studio__toggle"
+              role="switch"
+              aria-checked={voiceprint.enabled}
+              aria-label="声纹隔离开关"
+              disabled={busy || !voiceprint.enrolled}
+              onClick={() => void applyVoiceprintPatch({ enabled: !voiceprint.enabled })}
+            >
+              <span className="lunac-audio-studio__toggle-track" aria-hidden="true">
+                <span className="lunac-audio-studio__toggle-thumb" />
+              </span>
+              <span className="lunac-audio-studio__toggle-label">声纹隔离</span>
+            </button>
+            {!voiceprint.enrolled ? (
+              <span className="lunac-audio-studio__hint">先录入主人物声纹才能开启隔离</span>
+            ) : null}
+          </div>
+
+          <fieldset className="lunac-audio-studio__field">
+            <legend className="lunac-audio-studio__field-label">隔离模式</legend>
+            <div className="lunac-audio-studio__segmented" role="radiogroup" aria-label="隔离模式">
+              {VOICEPRINT_MODE_OPTIONS.map((option) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={voiceprint.mode === option.value}
+                  className="lunac-audio-studio__segment"
+                  data-active={voiceprint.mode === option.value}
+                  disabled={busy}
+                  onClick={() => void applyVoiceprintPatch({ mode: option.value })}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+            <p className="lunac-audio-studio__hint">
+              声纹门控约 25-40ms，旁人说话自动平滑关门；重叠人声分离约 30-60ms，适合多人同时说话。
+            </p>
+          </fieldset>
+
+          <div className="lunac-audio-studio__field">
+            <div className="lunac-audio-studio__field-row">
+              <label className="lunac-audio-studio__field-label" htmlFor="lunac-voiceprint-threshold">
+                相似度阈值
+              </label>
+              <span className="lunac-audio-studio__field-value">{thresholdPercent}%</span>
+            </div>
+            <input
+              id="lunac-voiceprint-threshold"
+              className="lunac-audio-studio__range"
+              type="range"
+              min={0}
+              max={100}
+              step={1}
+              value={thresholdPercent}
+              disabled={busy}
+              onChange={(event) => {
+                const next = Number(event.currentTarget.value) / 100;
+                setVoiceprint((current) => ({ ...current, threshold: next }));
+              }}
+              onPointerUp={(event) => {
+                void applyVoiceprintPatch({ threshold: Number(event.currentTarget.value) / 100 });
+              }}
+              onKeyUp={(event) => {
+                void applyVoiceprintPatch({ threshold: Number(event.currentTarget.value) / 100 });
+              }}
+            />
+          </div>
+
+          <div className="lunac-audio-studio__field-row">
+            <button
+              type="button"
+              className="lunac-audio-studio__button lunac-audio-studio__button--primary"
+              disabled={busy}
+              onClick={() => setEnrollOpen(true)}
+            >
+              录入主人物声纹
+            </button>
+            <button
+              type="button"
+              className="lunac-audio-studio__button"
+              disabled={busy || !voiceprint.enrolled}
+              onClick={() => void handleDeleteVoiceprint()}
+            >
+              清除声纹
+            </button>
+          </div>
+        </div>
+
+        <div className="lunac-audio-studio__card">
+          <div className="lunac-audio-studio__card-head">
+            <span className="lunac-audio-studio__card-title">实时相似度</span>
+            <span
+              className="lunac-audio-studio__badge"
+              data-tone={voiceprint.gateOpen ? "success" : "muted"}
+            >
+              {voiceprint.gateOpen ? "门控开启" : "门控关闭"}
+            </span>
+          </div>
+          <div
+            className="lunac-audio-studio__meter"
+            role="meter"
+            aria-label="声纹相似度"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={similarityPercent}
+            aria-valuetext={`${similarityPercent}%`}
+          >
+            <span
+              className="lunac-audio-studio__meter-fill"
+              data-level={similarityPercent}
+              style={similarStyle}
+            />
+            <span
+              className="lunac-audio-studio__meter-threshold"
+              data-at={thresholdPercent}
+              style={thresholdStyle}
+              aria-hidden="true"
+            />
+          </div>
+          <div className="lunac-audio-studio__facts">
+            <div className="lunac-audio-studio__fact">
+              <span className="lunac-audio-studio__fact-label">质量分</span>
+              <span className="lunac-audio-studio__fact-value">
+                {voiceprint.qualityScore.toFixed(0)}
+              </span>
+            </div>
+            <div className="lunac-audio-studio__fact">
+              <span className="lunac-audio-studio__fact-label">信噪比</span>
+              <span className="lunac-audio-studio__fact-value">{formatDb(voiceprint.snrDb)}</span>
+            </div>
+            <div className="lunac-audio-studio__fact">
+              <span className="lunac-audio-studio__fact-label">有效净时长</span>
+              <span className="lunac-audio-studio__fact-value">
+                {voiceprint.netSpeechSecs.toFixed(1)} s
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {enrollOpen ? (
+        <EnrollModal
+          api={api}
+          prompt={prompt}
+          status={voiceprint}
+          onStatus={setVoiceprint}
+          onClose={() => setEnrollOpen(false)}
+        />
+      ) : null}
+    </section>
+  );
+}
+
+interface EnrollModalProps {
+  api: typeof audioStudioApi;
+  prompt: VoiceprintPrompt;
+  status: VoiceprintStatus;
+  onStatus: (status: VoiceprintStatus) => void;
+  onClose: () => void;
+}
+
+function EnrollModal({ api, prompt, status, onStatus, onClose }: EnrollModalProps) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [quality, setQuality] = useState<number | null>(null);
+
+  const sentences =
+    prompt.sentences.length > 0 ? prompt.sentences : [...VOICEPRINT_FALLBACK_PROMPT.sentences];
+  const progressPercent = Math.min(
+    100,
+    (status.enrollProgressSecs / 10) * 100,
+  );
+  const targetPercent = Math.min(
+    100,
+    (prompt.minNetSpeechSecs / 10) * 100,
+  );
+  const progressStyle = { width: `${progressPercent}%` };
+  const targetStyle = { left: `${targetPercent}%` };
+  const levelStyle = { width: `${levelPercent(status.enrollLevelDb)}%` };
+
+  const start = useCallback(async () => {
+    setBusy(true);
+    setError(null);
+    setQuality(null);
+    try {
+      onStatus(await api.startVoiceprintEnroll());
+    } catch {
+      setError("开始录入失败，请确认麦克风已开启后重试。");
+    } finally {
+      setBusy(false);
+    }
+  }, [api, onStatus]);
+
+  const finish = useCallback(async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await api.finishVoiceprintEnroll();
+      onStatus(result.status);
+      setQuality(result.status.qualityScore);
+      if (!result.ok) {
+        setError(result.error ?? "有效语音时长或信噪比不足，请重录一遍。");
+      }
+    } catch {
+      setError("校验声纹失败，请稍后重试。");
+    } finally {
+      setBusy(false);
+    }
+  }, [api, onStatus]);
+
+  const toggleMonitor = useCallback(async () => {
+    setBusy(true);
+    try {
+      onStatus(
+        await api.setVoiceprintConfig({ monitorIsolation: !status.monitorIsolation }),
+      );
+      setError(null);
+    } catch {
+      setError("切换实时回听失败，请稍后重试。");
+    } finally {
+      setBusy(false);
+    }
+  }, [api, onStatus, status.monitorIsolation]);
+
+  return (
+    <div className="lunac-audio-studio__overlay">
+      <div
+        className="lunac-audio-studio__modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="主人物声纹录入"
+      >
+        <header className="lunac-audio-studio__modal-head">
+          <div className="lunac-audio-studio__heading">
+            <h3 className="lunac-audio-studio__title">主人物声纹录入</h3>
+            <p className="lunac-audio-studio__subtitle">
+              按下开始后自然朗读下面 3 句，覆盖四声、单元音、前后鼻音与擦音齿音
+            </p>
+          </div>
+          <button
+            type="button"
+            className="lunac-audio-studio__button"
+            aria-label="关闭声纹录入"
+            onClick={onClose}
+          >
+            关闭
+          </button>
+        </header>
+
+        <ol className="lunac-audio-studio__sentences">
+          {sentences.map((sentence, index) => (
+            <li key={sentence} className="lunac-audio-studio__sentence">
+              <span className="lunac-audio-studio__sentence-index">第 {index + 1} 句</span>
+              <span className="lunac-audio-studio__sentence-text">{sentence}</span>
+            </li>
+          ))}
+        </ol>
+
+        <div className="lunac-audio-studio__field">
+          <div className="lunac-audio-studio__field-row">
+            <span className="lunac-audio-studio__field-label">实时输入电平</span>
+            <span className="lunac-audio-studio__field-value">
+              {formatDb(status.enrollLevelDb)}
+            </span>
+          </div>
+          <div
+            className="lunac-audio-studio__meter"
+            role="meter"
+            aria-label="录入输入电平"
+            aria-valuemin={-60}
+            aria-valuemax={0}
+            aria-valuenow={Number.isFinite(status.enrollLevelDb) ? status.enrollLevelDb : -60}
+            aria-valuetext={formatDb(status.enrollLevelDb)}
+          >
+            <span
+              className="lunac-audio-studio__meter-fill"
+              data-level={levelPercent(status.enrollLevelDb)}
+              style={levelStyle}
+            />
+          </div>
+        </div>
+
+        <div className="lunac-audio-studio__field">
+          <div className="lunac-audio-studio__field-row">
+            <span className="lunac-audio-studio__field-label">有效净时长</span>
+            <span className="lunac-audio-studio__field-value">
+              {status.enrollProgressSecs.toFixed(1)} s / 10 s
+            </span>
+          </div>
+          <div
+            className="lunac-audio-studio__meter"
+            role="progressbar"
+            aria-label="有效净时长进度"
+            aria-valuemin={0}
+            aria-valuemax={10}
+            aria-valuenow={Math.min(10, status.enrollProgressSecs)}
+            aria-valuetext={`${status.enrollProgressSecs.toFixed(1)} 秒`}
+          >
+            <span
+              className="lunac-audio-studio__meter-fill"
+              data-level={progressPercent}
+              style={progressStyle}
+            />
+            <span
+              className="lunac-audio-studio__meter-threshold"
+              data-at={targetPercent}
+              style={targetStyle}
+              aria-hidden="true"
+            />
+          </div>
+          <p className="lunac-audio-studio__hint">
+            质量门禁：有效语音净时长不低于 {prompt.minNetSpeechSecs} 秒、无持续削波（上限 {prompt.maxClipCount} 次）、
+            信噪比不低于 {prompt.minSnrDb} dB。
+          </p>
+        </div>
+
+        <div className="lunac-audio-studio__facts">
+          <div className="lunac-audio-studio__fact">
+            <span className="lunac-audio-studio__fact-label">质量分</span>
+            <span className="lunac-audio-studio__fact-value">
+              {quality === null ? "--" : quality.toFixed(0)}
+            </span>
+          </div>
+          <div className="lunac-audio-studio__fact">
+            <span className="lunac-audio-studio__fact-label">信噪比</span>
+            <span className="lunac-audio-studio__fact-value">{formatDb(status.snrDb)}</span>
+          </div>
+          <div className="lunac-audio-studio__fact">
+            <span className="lunac-audio-studio__fact-label">状态</span>
+            <span className="lunac-audio-studio__fact-value">
+              {status.enrolled ? "已录入" : status.enrolling ? "录入中" : "未录入"}
+            </span>
+          </div>
+        </div>
+
+        {error ? (
+          <p className="lunac-audio-studio__error" role="alert">
+            {error}
+          </p>
+        ) : null}
+
+        <footer className="lunac-audio-studio__modal-actions">
+          <button
+            type="button"
+            className="lunac-audio-studio__toggle"
+            role="switch"
+            aria-checked={status.monitorIsolation}
+            aria-label="实时回听隔离效果"
+            disabled={busy}
+            onClick={() => void toggleMonitor()}
+          >
+            <span className="lunac-audio-studio__toggle-track" aria-hidden="true">
+              <span className="lunac-audio-studio__toggle-thumb" />
+            </span>
+            <span className="lunac-audio-studio__toggle-label">实时回听隔离效果</span>
+          </button>
+          <button
+            type="button"
+            className="lunac-audio-studio__button"
+            disabled={busy}
+            onClick={() => void start()}
+          >
+            开始录入
+          </button>
+          <button
+            type="button"
+            className="lunac-audio-studio__button lunac-audio-studio__button--primary"
+            disabled={busy}
+            onClick={() => void finish()}
+          >
+            完成并校验
+          </button>
+        </footer>
+      </div>
+    </div>
+  );
+}
+
+export default MicVoiceprintPane;

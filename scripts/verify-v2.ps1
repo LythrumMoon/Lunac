@@ -81,7 +81,10 @@ function Test-CargoUsable([string]$Path) {
 # Resolve a cargo that actually runs. Order: PATH -> %USERPROFILE%\.cargo\bin ->
 # rustup toolchain bins (gnu first, then msvc, then whatever else is installed).
 function Resolve-Cargo {
-    $mingwBin = Join-Path $Root "mingw64\bin"
+    $mingwBin = Join-Path (Split-Path -Parent $Root) "toolchains\mingw64\bin"
+    if (-not (Test-Path $mingwBin)) {
+        $mingwBin = Join-Path $Root "mingw64\bin"
+    }
     if (Test-Path $mingwBin) {
         if ($env:PATH -notlike ($mingwBin + ";*")) {
             $env:PATH = $mingwBin + ";" + $env:PATH

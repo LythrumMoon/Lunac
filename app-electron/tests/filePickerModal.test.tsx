@@ -159,10 +159,25 @@ describe("FilePickerModal — requirement 1: chrome and dimensions", () => {
         "utf8",
       ),
     );
-    expect(source).toContain("width: 1400px");
-    expect(source).toContain("height: 750px");
-    expect(source).toContain("max-width: calc(100vw - 32px)");
-    expect(source).toContain("max-height: calc(100vh - 32px)");
+    // The dialog scales with its host window instead of using fixed pixels.
+    expect(source).toContain("width: min(94vw, 1120px)");
+    expect(source).toContain("height: min(88vh, 720px)");
+    expect(source).toContain("max-width: calc(100vw - 24px)");
+    expect(source).toContain("max-height: calc(100vh - 24px)");
+    expect(source).toContain("min-width: 0");
+    expect(source).toContain("min-height: 0");
+    // The footer stays pinned and may wrap rather than clip its buttons.
+    expect(source).toMatch(/\.lunac-file-picker__foot \{[^}]*flex: 0 0 auto;/);
+    expect(source).toMatch(/\.lunac-file-picker__foot \{[^}]*flex-wrap: wrap;/);
+    // Responsive breakpoints for narrow plugin windows.
+    expect(source).toContain("@media (max-width: 960px)");
+    expect(source).toContain("@media (max-width: 680px)");
+    expect(source).toMatch(
+      /@media \(max-width: 960px\) \{[\s\S]*\.lunac-file-picker__preview \{\s*display: none;/,
+    );
+    expect(source).toMatch(
+      /@media \(max-width: 960px\) \{[\s\S]*\.lunac-file-picker__body \{\s*display: grid;/,
+    );
     expect(source).not.toContain("scrollbar-width");
     expect(source).not.toContain("scrollbar-color");
   });
@@ -527,6 +542,9 @@ describe("FilePickerModal — requirement 7: SYSTEM ACL fallback", () => {
     fireEvent.click(screen.getByRole("button", { name: "使用系统资源选择器" }));
     expect(onClose).toHaveBeenCalledTimes(1);
 
+    // The click first awaits the pending directory listing, so the request is
+    // only issued on a later microtask.
+    await waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThan(0));
     const [route, init] = fetchMock.mock.calls[0];
     expect(route).toBe("/api/core/fs/pick-native");
     expect(JSON.parse(String(init?.body))).toEqual({

@@ -199,7 +199,7 @@ fn round2(value: f32) -> f64 {
 
 /// 配置落点：`<exe 根>\config\pet-voice.json`（与 v1 同一个文件）。
 pub fn config_path(root: &Path) -> PathBuf {
-    root.join("config").join("pet-voice.json")
+    crate::paths::config_write_path(root, "pet", "pet-voice.json")
 }
 
 pub fn load(root: &Path) -> PetVoiceConfig {
@@ -1138,7 +1138,10 @@ mod tests {
         assert_eq!(loaded.speed, 1.4);
         assert_eq!(loaded.volume, 0.35);
         assert_eq!(loaded.reference_text, "这是参考音色");
-        assert!(config_path(&root).ends_with("config\\pet-voice.json"));
+        assert!(
+            config_path(&root).ends_with("config\\pet\\pet-voice.json")
+                || config_path(&root).ends_with("config/pet/pet-voice.json")
+        );
     }
 
     #[test]

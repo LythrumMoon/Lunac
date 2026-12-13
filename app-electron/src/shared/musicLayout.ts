@@ -14,22 +14,22 @@ export interface Rect extends Size {
   y: number;
 }
 
-/** Reference desktop used by the design spec: 800x120 at 2560x1440. */
+/** Reference desktop used by the design spec: 280x280 at 2560x1440. */
 export const MINI_PLAYER_REFERENCE: Size = { width: 2560, height: 1440 };
-export const MINI_PLAYER_TARGET: Size = { width: 800, height: 120 };
-export const MINI_PLAYER_MIN: Size = { width: 520, height: 96 };
+export const MINI_PLAYER_TARGET: Size = { width: 280, height: 280 };
+export const MINI_PLAYER_MIN: Size = { width: 220, height: 220 };
 
-/** Proportional mini-player size, clamped to a usable minimum. */
+/** Proportional rounded-square mini-player, clamped to a usable minimum. */
 export function miniPlayerSize(workArea: Size): Size {
-  const width = Math.max(
+  const scale = Math.min(
+    workArea.width / MINI_PLAYER_REFERENCE.width,
+    workArea.height / MINI_PLAYER_REFERENCE.height,
+  );
+  const side = Math.max(
     MINI_PLAYER_MIN.width,
-    Math.round((workArea.width * MINI_PLAYER_TARGET.width) / MINI_PLAYER_REFERENCE.width),
+    Math.round(MINI_PLAYER_TARGET.width * scale),
   );
-  const height = Math.max(
-    MINI_PLAYER_MIN.height,
-    Math.round((workArea.height * MINI_PLAYER_TARGET.height) / MINI_PLAYER_REFERENCE.height),
-  );
-  return { width, height };
+  return { width: side, height: side };
 }
 
 /**

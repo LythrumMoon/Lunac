@@ -10,8 +10,8 @@
 #   2. Stop running lunac.exe / agent.exe
 #   3. Build core-agent release -> agent.exe (always rebuilt: the user asked for a fresh agent)
 #   4. flutter build windows --release (CMake calls rust\build.ps1 -Profile Release)
-#   5. Stage release\LunacV2\ (bundle + fresh agent.exe + 3 default AI tool JSONs;
-#      the 8 builtin skills are compiled in, so no templates are staged)
+#   5. Stage release\LunacV2\ (bundle + fresh agent.exe; the 8 builtin skills
+#      and default tools are compiled in, so extensions\local ships empty)
 #   6. Run makensis -> release\Lunac-<version>-Setup.exe, then verify the package
 #
 # ASCII only: PowerShell 5.1 decodes BOM-less UTF-8 as GBK.
@@ -40,8 +40,12 @@ $Nsi = Join-Path $Root "scripts\lunac-v2-installer.nsi"
 $Iss = Join-Path $Root "scripts\lunac-v2-installer.iss"
 $WrapperNsi = Join-Path $Root "scripts\lunac-setup-wrapper.nsi"
 
-# rustc needs the repo-local mingw toolchain on PATH (same as rust\build.ps1).
-$mingwBin = Join-Path $Root "mingw64\bin"
+# rustc needs the shared mingw toolchain on PATH (moved out of the repo in the
+# 2026-12-12 cc reorganization; keep the old in-repo path as a fallback).
+$mingwBin = Join-Path (Split-Path -Parent $Root) "toolchains\mingw64\bin"
+if (-not (Test-Path $mingwBin)) {
+    $mingwBin = Join-Path $Root "mingw64\bin"
+}
 if (Test-Path $mingwBin) {
     $env:PATH = $mingwBin + ";" + $env:PATH
 }
@@ -269,22 +273,15 @@ if (-not (Test-Path $builtAgent)) {
 }
 Copy-Item $builtAgent (Join-Path $Stage "agent.exe") -Force
 
-# Bundled default AI tools: extensions\local (CMD-091 layout).
+# Local core agent capabilities: extensions\local (R2 layout).
 #
-# CMD-048: the 8 builtin skills are compiled into agent.exe / lunac_core.dll via
-# include_str!, so this stage ships NO skills and NO curated manifest -- only the
-# 3 default JSON tools. Zero loose spec/template files: no README.md, no
-# panel-templates.md, no _example\, no *.example, no agent-templates\ directory.
-$tplRoot = Join-Path $Root "agent-templates"
+# The builtin skills and the default tool implementations are compiled into
+# agent.exe / lunac_core.dll. R2 removes the old loose default tools
+# (system_info.json / weather.json / image_pattern_analysis.json), so this stage
+# ships an EMPTY extensions\local bucket. Zero loose spec/template files either:
+# no README.md, no panel-templates.md, no _example\, no *.example.
 $extStage = Join-Path $Stage "extensions\local"
 New-Item -ItemType Directory -Force -Path $extStage | Out-Null
-$toolSrc = Join-Path $tplRoot "tools"
-$defaultTools = @("image_pattern_analysis.json", "system_info.json", "weather.json")
-foreach ($name in $defaultTools) {
-    $src = Join-Path $toolSrc $name
-    if (-not (Test-Path $src)) { throw "agent-templates\tools\$name not found" }
-    Copy-Item $src (Join-Path $extStage $name) -Force
-}
 
 # -- Loose file gate (CMD-048) --------------------------------------
 # The stage must carry content only. Anything that is documentation or a
@@ -305,11 +302,10 @@ if (Test-Path (Join-Path $Stage "agent-templates")) {
     throw "staged bundle contains agent-templates\ (builtin skills are compiled in; CMD-048)"
 }
 $stagedTools = @(Get-ChildItem $extStage -File | Select-Object -ExpandProperty Name | Sort-Object)
-$wantTools = ($defaultTools | Sort-Object) -join ","
-if (($stagedTools -join ",") -ne $wantTools) {
-    throw "extensions\local should hold exactly the $($defaultTools.Count) default tools, got: $($stagedTools -join ', ')"
+if ($stagedTools.Count -ne 0) {
+    throw "extensions\local must be empty under R2, got: $($stagedTools -join ', ')"
 }
-Write-Host "  OK: $($defaultTools.Count) default AI tools staged (skills are compiled in, no loose specs)" -ForegroundColor Green
+Write-Host "  OK: extensions\local carries no default tools (capabilities compiled in)" -ForegroundColor Green
 
 $required = @(
     "lunac.exe",
@@ -322,11 +318,9 @@ $required = @(
     # on the NSIS path (the Inno path had no content check at all). Missing it
     # yields an installer that runs but cannot render its UI.
     "data\app.so",
-    # CMD-048: the 8 builtin skills are compiled in, so the AI bucket ships only
-    # the 3 default JSON tools. The extensions dir must exist and hold them.
-    "extensions\local\system_info.json",
-    "extensions\local\weather.json",
-    "extensions\local\image_pattern_analysis.json"
+    # R2: builtin skills and default tools are compiled in; the local bucket
+    # must exist but carries no loose JSON tool files.
+    "extensions\local"
 )
 foreach ($rel in $required) {
     $path = Join-Path $Stage $rel

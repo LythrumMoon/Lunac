@@ -64,14 +64,14 @@ if (Test-Path (Join-Path $appDir "node_modules")) {
 }
 
 # ── 3. Agent 后端 ───────────────────────────────────────────────
-Write-Host "[3/8] Agent 后端 core-agent\target\release\agent.exe" -ForegroundColor Cyan
-$agent = Join-Path $root "core-agent\target\release\agent.exe"
+Write-Host "[3/8] Agent 后端 lunac-daemon\target\release\lunac-daemon.exe" -ForegroundColor Cyan
+$agent = Join-Path $root "lunac-daemon\target\release\lunac-daemon.exe"
 if (Test-Path $agent) {
-  Ok ("agent.exe 已编译（{0} MB）" -f [math]::Round((Get-Item $agent).Length / 1MB, 1))
+  Ok ("lunac-daemon.exe 已编译（{0} MB，AI 代理内置于此，用 --agent 子命令运行）" -f [math]::Round((Get-Item $agent).Length / 1MB, 1))
 } else {
-  Warn "agent.exe 未编译 —— AI 对话将报 'agent.exe not found'"
-  Note "修复: powershell -ExecutionPolicy Bypass -File scripts\build-core.ps1"
-  Note "（等价于 cd core-agent ; cargo build --release；首次约需数分钟，产物约 2.5MB）"
+  Warn "lunac-daemon.exe 未编译 —— AI 对话无法启动"
+  Note "修复: cd lunac-daemon ; cargo build --release"
+  Note "（agent 已并入 lunac-daemon，不再产出独立 agent.exe；首次约需数分钟）"
 }
 
 # ── 4. AI 配置 ──────────────────────────────────────────────────

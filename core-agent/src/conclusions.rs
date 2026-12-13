@@ -130,8 +130,19 @@ impl Meta<'_> {
 
 // ── 落点与 I/O ───────────────────────────────────────────────────
 
-/// 索引目录：`<exe 根>\temp\conclusions`（与 `review-last` 同一套推导：`log_dir()` 的父目录）。
+/// 索引目录：优先 `<LUNAC_ROOT_DIR>/state/apps/ai/conclusions`（R2 持久状态桶），
+/// 老宿主没有 `LUNAC_ROOT_DIR` 时回退 `<exe 根>\temp\conclusions`。
 pub fn default_dir() -> PathBuf {
+    if let Ok(root) = std::env::var("LUNAC_ROOT_DIR") {
+        let root = root.trim();
+        if !root.is_empty() {
+            return PathBuf::from(root)
+                .join("state")
+                .join("apps")
+                .join("ai")
+                .join("conclusions");
+        }
+    }
     crate::log::log_dir()
         .parent()
         .map(|p| p.to_path_buf())

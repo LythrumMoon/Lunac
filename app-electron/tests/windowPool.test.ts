@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   CHAT_WINDOW_SIZE,
+  MUSIC_WINDOW_SIZE,
   WindowPool,
   clampChatWindowSize,
   windowOptions,
@@ -179,6 +180,14 @@ describe("WindowPool", () => {
     expect(chat.webPreferences?.preload).toBe("preload.js");
   });
 
+  it("keeps the native DWM shadow off transparent windows only", () => {
+    // A transparent frameless window that asks for a native shadow intermittently
+    // paints a dark DWM backing rectangle over the launcher's mascot strip.
+    expect(windowOptions("launcher", "preload.js").hasShadow).toBe(false);
+    expect(windowOptions("pet", "preload.js").hasShadow).toBe(false);
+    expect(windowOptions("chat", "preload.js").hasShadow).toBe(true);
+  });
+
   it("uses the v2 2000x1150 chat size and clamps to 92% of the work area", () => {
     const chat = windowOptions("chat", "preload.js");
     expect(chat.width).toBe(2000);
@@ -192,5 +201,14 @@ describe("WindowPool", () => {
       width: 1766,
       height: 956,
     });
+  });
+
+  it("opens the music window at the 1800x1000 default size", () => {
+    const music = windowOptions("music", "preload.js");
+    expect(MUSIC_WINDOW_SIZE).toEqual({ width: 1800, height: 1000 });
+    expect(music.width).toBe(1800);
+    expect(music.height).toBe(1000);
+    expect(music.transparent).toBe(false);
+    expect(music.resizable).toBe(true);
   });
 });

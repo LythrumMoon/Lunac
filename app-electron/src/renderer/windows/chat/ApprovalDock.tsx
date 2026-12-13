@@ -25,6 +25,10 @@ export interface ToolApproval {
   details?: ReadonlyArray<{ label: string; value: string }>;
   /** Marked by the agent's own analysis; shown as a warning, never a bypass. */
   dangerous?: boolean;
+  /** R4 AskAlways: even the automatic approval mode must show this card. */
+  forceUserConfirmation?: boolean;
+  /** Slot that produced the request; auto-approval must answer the right slot. */
+  slot?: string;
 }
 
 export interface QuestionOption {
@@ -45,6 +49,7 @@ export interface QuestionApproval {
   kind: "question";
   title: string;
   pages: QuestionPage[];
+  slot?: string;
 }
 
 export type ApprovalRequest = ToolApproval | QuestionApproval;

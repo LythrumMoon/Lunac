@@ -21,9 +21,282 @@ import {
 import { PasteDrawer } from "../src/renderer/windows/launcher/PasteDrawer";
 import {
   DETAIL_VISIBLE_ROWS,
+  ICON_CACHE_LIMIT,
   MAX_VISIBLE_ROWS,
+  clearLauncherIconCache,
+  displayTitleWithoutExtension,
+  fetchLauncherIcon,
+  moveSelection,
+  readCachedLauncherIcon,
   type LauncherResult,
 } from "../src/renderer/windows/launcher/ResultList";
+import {
+  buildLauncherIconUrl,
+  loadLauncherShellIcon,
+  resetLauncherIconEndpoint,
+} from "../src/renderer/windows/launcher/LauncherWindow";
+import { filterBriefSearchResults } from "../src/renderer/windows/WindowRouter";
+
+const ICON_PNG = "iVBORw0KGgoAAAANSUhEUg==";
+
+describe("Launcher shell icons for apps, files and folders", () => {
+  it("fetches the shell icon for file and folder rows, not just apps", async () => {
+    const onLoadIcon = vi.fn(async (path: string) => `${ICON_PNG}:${path}`);
+    render(
+      <LauncherWindow
+        results={[
+          { id: "app:code", kind: "app", title: "Code.exe", path: "C:/apps/Code.exe" },
+          { id: "file:pic", kind: "file", title: "photo.jpg", path: "D:/pics/photo.jpg" },
+          { id: "file:docs", kind: "file", title: "Documents", path: "D:/Documents" },
+        ]}
+        onLoadIcon={onLoadIcon}
+      />,
+    );
+    await waitFor(() => expect(onLoadIcon).toHaveBeenCalledTimes(3));
+    const requested = onLoadIcon.mock.calls.map((call) => call[0]);
+    expect([...requested].sort()).toEqual(
+      ["C:/apps/Code.exe", "D:/Documents", "D:/pics/photo.jpg"].sort(),
+    );
+    expect(screen.getAllByTestId("launcher-shell-icon")).toHaveLength(3);
+  });
+
+  it("caches each path once and falls back to the SVG badge on a null icon", async () => {
+    const onLoadIcon = vi.fn(async () => null);
+    const { unmount } = render(
+      <LauncherWindow
+        results={[
+          { id: "file:a", kind: "file", title: "a.xml", path: "D:/a.xml" },
+          { id: "file:a2", kind: "file", title: "a.xml", path: "D:/a.xml" },
+        ]}
+        onLoadIcon={onLoadIcon}
+      />,
+    );
+    await waitFor(() => expect(onLoadIcon).toHaveBeenCalled());
+    expect(onLoadIcon).toHaveBeenCalledTimes(1);
+    expect(screen.queryAllByTestId("launcher-shell-icon")).toHaveLength(0);
+    expect(readCachedLauncherIcon("D:/a.xml")).toBeNull();
+    unmount();
+
+    // The LRU map holds the negative result, so reopening does not refetch.
+    render(
+      <LauncherWindow
+        results={[{ id: "file:a", kind: "file", title: "a.xml", path: "D:/a.xml" }]}
+        onLoadIcon={onLoadIcon}
+      />,
+    );
+    await waitFor(() => expect(screen.getAllByRole("option")).toHaveLength(1));
+    expect(onLoadIcon).toHaveBeenCalledTimes(1);
+  });
+
+  it("shares one LRU cache across callers and evicts past the limit", async () => {
+    const loader = vi.fn(async () => ICON_PNG);
+    expect(await fetchLauncherIcon("D:/cache/one.txt", loader)).toBe(ICON_PNG);
+    expect(await fetchLauncherIcon("d:/cache/ONE.TXT", loader)).toBe(ICON_PNG);
+    expect(loader).toHaveBeenCalledTimes(1);
+
+    for (let index = 0; index < ICON_CACHE_LIMIT + 3; index += 1) {
+      await fetchLauncherIcon(`D:/cache/fill-${index}.txt`, loader);
+    }
+    expect(readCachedLauncherIcon("D:/cache/one.txt")).toBeUndefined();
+  });
+
+  it("renders a real image thumbnail in the detailed preview pane", async () => {
+    const readFilePreview = vi.fn().mockResolvedValue({
+      kind: "image",
+      content: "AAAA",
+      size: 3,
+    });
+    (window as unknown as { lunac?: unknown }).lunac = { readFilePreview };
+    render(
+      <LauncherWindow
+        results={[{ id: "file:pic", kind: "file", title: "shot.png", path: "D:/pics/shot.png" }]}
+        defaultDetailedSearch
+      />,
+    );
+    const thumb = await screen.findByTestId("launcher-detail-thumbnail");
+    expect(readFilePreview).toHaveBeenCalledWith("D:/pics/shot.png");
+    expect(thumb.getAttribute("src")).toBe("data:image/png;base64,AAAA");
+  });
+
+  it("shows the shell icon instead of the generic F badge in the preview", async () => {
+    const onLoadIcon = vi.fn(async () => ICON_PNG);
+    render(
+      <LauncherWindow
+        results={[{ id: "file:zip", kind: "file", title: "bundle.zip", path: "D:/bundle.zip" }]}
+        defaultDetailedSearch
+        onLoadIcon={onLoadIcon}
+      />,
+    );
+    const pane = screen.getByTestId("launcher-detail-pane");
+    await waitFor(() => expect(pane.querySelectorAll("[data-testid='launcher-shell-icon']").length).toBeGreaterThan(0));
+    expect(pane.textContent).not.toContain("F");
+  });
+
+  it("builds the daemon icon URL and treats ok:false as a fallback", async () => {
+    expect(buildLauncherIconUrl("http://127.0.0.1:1", "D:/a b/x.jpg")).toBe(
+      "http://127.0.0.1:1/api/core/icon?path=D%3A%2Fa%20b%2Fx.jpg",
+    );
+    (window as unknown as { lunac?: unknown }).lunac = {
+      getDaemon: async () => ({ port: 4567, token: "t", pid: 1 }),
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ ok: false }) })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ ok: true, data: ICON_PNG }) });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      expect(await loadLauncherShellIcon("D:/x/y.pdf")).toBeNull();
+      expect(await loadLauncherShellIcon("D:/x/y.pdf")).toBe(ICON_PNG);
+      expect(fetchMock.mock.calls[0][0]).toContain("/api/core/icon?path=D%3A%2Fx%2Fy.pdf");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("Launcher search input auto-focus on show", () => {
+  it("focuses the input when the launcher becomes visible", () => {
+    let visibility: ((payload: { kind: string; visible: boolean }) => void) | null = null;
+    (window as unknown as { lunac?: unknown }).lunac = {
+      onWindowVisibility: (callback: (payload: { kind: string; visible: boolean }) => void) => {
+        visibility = callback;
+        return () => undefined;
+      },
+    };
+    render(<LauncherWindow results={results} />);
+    const input = screen.getByRole("textbox", { name: "搜索" });
+    (input as HTMLInputElement).blur();
+    expect(document.activeElement).not.toBe(input);
+
+    act(() => {
+      visibility?.({ kind: "launcher", visible: true });
+    });
+    expect(document.activeElement).toBe(input);
+
+    (input as HTMLInputElement).blur();
+    act(() => {
+      visibility?.({ kind: "launcher", visible: false });
+    });
+    expect(document.activeElement).not.toBe(input);
+  });
+
+  it("refocuses on the browser focus event", () => {
+    render(<LauncherWindow results={results} />);
+    const input = screen.getByRole("textbox", { name: "搜索" });
+    (input as HTMLInputElement).blur();
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(document.activeElement).toBe(input);
+  });
+
+  it("works when no lunac bridge exists at all", () => {
+    render(<LauncherWindow results={results} />);
+    const input = screen.getByRole("textbox", { name: "搜索" });
+    expect(document.activeElement).toBe(input);
+    (input as HTMLInputElement).blur();
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(document.activeElement).toBe(input);
+  });
+});
+
+describe("Launcher row titles drop file extensions", () => {
+  it("strips known extensions and keeps dotfiles and folders", () => {
+    const title = (result: LauncherResult) => displayTitleWithoutExtension(result);
+    expect(title({ id: "a", kind: "app", title: "Code.exe" })).toBe("Code");
+    expect(title({ id: "b", kind: "app", title: "Shortcut.lnk" })).toBe("Shortcut");
+    expect(title({ id: "c", kind: "file", title: "notes.md" })).toBe("notes");
+    expect(title({ id: "d", kind: "file", title: "archive.tar.gz" })).toBe("archive.tar");
+    expect(title({ id: "e", kind: "file", title: "photo.JPG" })).toBe("photo");
+    expect(title({ id: "f", kind: "file", title: ".gitignore" })).toBe(".gitignore");
+    expect(title({ id: "g", kind: "file", title: "Documents", path: "D:/Documents" })).toBe(
+      "Documents",
+    );
+    expect(title({ id: "h", kind: "file", title: "README" })).toBe("README");
+    expect(title({ id: "i", kind: "plugin", title: "OCR.md" })).toBe("OCR.md");
+  });
+
+  it("renders the stripped title while the subtitle keeps the full name", () => {
+    render(
+      <LauncherWindow
+        results={[
+          {
+            id: "file:doc",
+            kind: "file",
+            title: "report.docx",
+            subtitle: "D:/docs/report.docx",
+            path: "D:/docs/report.docx",
+          },
+        ]}
+      />,
+    );
+    expect(rowLabels()).toEqual(["report"]);
+    expect(screen.getByText("D:/docs/report.docx")).toBeTruthy();
+  });
+
+  it("keeps the full filename in the detailed preview pane", () => {
+    render(
+      <LauncherWindow
+        results={[
+          {
+            id: "file:doc",
+            kind: "file",
+            title: "report.docx",
+            path: "D:/docs/report.docx",
+          },
+        ]}
+        defaultDetailedSearch
+      />,
+    );
+    const pane = screen.getByTestId("launcher-detail-pane");
+    expect(pane.querySelector(".lunac-launcher__detail-name")!.textContent).toBe("report");
+    expect(pane.querySelector(".lunac-launcher__detail-path")!.textContent).toBe(
+      "D:/docs/report.docx",
+    );
+    expect(pane.querySelector(".lunac-launcher__detail-name")!.getAttribute("title")).toBe(
+      "D:/docs/report.docx",
+    );
+  });
+});
+
+describe("Launcher v2 subtitle reveal", () => {
+  it("marks rows active and tags subtitles for the collapse animation", () => {
+    render(
+      <LauncherWindow
+        results={[
+          { id: "app", kind: "app", title: "Code", subtitle: "C:/apps/Code.exe" },
+          { id: "file", kind: "file", title: "notes.md", subtitle: "D:/docs/notes.md" },
+        ]}
+      />,
+    );
+    const rows = screen.getAllByRole("option");
+    expect(rows[0].getAttribute("data-active")).toBe("true");
+    expect(rows[0].getAttribute("aria-selected")).toBe("true");
+    expect(rows[1].getAttribute("data-active")).toBe("false");
+    const subtitles = rows.map((row) => row.querySelector(".lunac-launcher__subtitle"));
+    expect(subtitles[0]!.getAttribute("data-reveal")).toBe("true");
+    expect(subtitles[1]!.getAttribute("data-reveal")).toBe("true");
+
+    fireEvent.mouseEnter(rows[1]);
+    expect(screen.getAllByRole("option")[1].getAttribute("data-active")).toBe("true");
+    expect(screen.getAllByRole("option")[0].getAttribute("data-active")).toBe("false");
+  });
+
+  it("keeps the app row subtitle available for the reveal", () => {
+    render(
+      <LauncherWindow
+        results={[{ id: "app", kind: "app", title: "Code", subtitle: "C:/apps/Code.exe" }]}
+      />,
+    );
+    const subtitle = screen
+      .getAllByRole("option")[0]
+      .querySelector(".lunac-launcher__subtitle")!;
+    expect(subtitle.textContent).toBe("C:/apps/Code.exe");
+    expect(subtitle.getAttribute("data-reveal")).toBe("true");
+  });
+});
 
 type HideProbe = { hide: ReturnType<typeof vi.fn> };
 
@@ -36,7 +309,10 @@ function installLauncherHideProbe(): HideProbe {
 afterEach(() => {
   cleanup();
   resetAutoStagedClipboard();
+  clearLauncherIconCache();
+  resetLauncherIconEndpoint();
   delete (window as unknown as { lunacWindow?: HideProbe }).lunacWindow;
+  delete (window as unknown as { lunac?: unknown }).lunac;
 });
 
 const results: LauncherResult[] = [
@@ -126,7 +402,12 @@ describe("LauncherWindow keyboard navigation", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "搜索" }), {
       target: { value: "notes" },
     });
-    expect(rowLabels()).toEqual(["notes.md"]);
+    // Item 3: the row title drops the extension, the subtitle keeps it.
+    expect(rowLabels()).toEqual(["notes"]);
+    // No subtitle present: the full filename still lives in the title tooltip.
+    expect(screen.getAllByRole("option")[0].querySelector(".lunac-launcher__title")!.getAttribute("title")).toBe(
+      "notes.md",
+    );
   });
 
   it("shows an inline calculator result and activates it", () => {
@@ -137,6 +418,21 @@ describe("LauncherWindow keyboard navigation", () => {
     expect(screen.getByText("2+3*4 = 14")).toBeTruthy();
     fireEvent.keyDown(input, { key: "Enter" });
     expect(onActivate.mock.calls[0][0].kind).toBe("calculator");
+  });
+
+  it("wraps ArrowDown on the last item and ArrowUp on the first item", () => {
+    const count = 4;
+    expect(moveSelection(count - 1, 1, count)).toBe(0);
+    expect(moveSelection(0, -1, count)).toBe(count - 1);
+    expect(moveSelection(0, 1, count)).toBe(1);
+    expect(moveSelection(count - 1, -1, count)).toBe(count - 2);
+    // No selection yet: arrows enter the list from either edge.
+    expect(moveSelection(-1, 1, count)).toBe(0);
+    expect(moveSelection(-1, -1, count)).toBe(count - 1);
+    // Multi-step paging still clamps at the edges.
+    expect(moveSelection(count - 1, 5, count)).toBe(count - 1);
+    expect(moveSelection(0, -5, count)).toBe(0);
+    expect(moveSelection(1, 1, 0)).toBe(-1);
   });
 });
 
@@ -213,7 +509,7 @@ describe("LauncherWindow settings + attachments", () => {
     expect(screen.getByText("dropped.txt")).toBeTruthy();
   });
 
-  it("hides the file-system subtitle on app rows", () => {
+  it("reveals the file-system subtitle on the active app row only", () => {
     render(
       <LauncherWindow
         results={[
@@ -222,8 +518,18 @@ describe("LauncherWindow settings + attachments", () => {
         ]}
       />,
     );
-    expect(screen.queryByText("C:/apps/Code.exe")).toBeNull();
-    expect(screen.getByText("C:/docs/notes.md")).toBeTruthy();
+    // Item 3: every row keeps one subtitle node; the collapsed/expanded state is
+    // CSS driven by `data-active` / `aria-selected` / `:hover`.
+    const activeSubtitle = screen
+      .getAllByRole("option")[0]
+      .querySelector<HTMLElement>(".lunac-launcher__subtitle")!;
+    expect(activeSubtitle.textContent).toBe("C:/apps/Code.exe");
+    expect(activeSubtitle.getAttribute("data-reveal")).toBe("true");
+    const idleSubtitle = screen
+      .getAllByRole("option")[1]
+      .querySelector<HTMLElement>(".lunac-launcher__subtitle")!;
+    expect(idleSubtitle.textContent).toBe("C:/docs/notes.md");
+    expect(idleSubtitle.getAttribute("data-reveal")).toBe("true");
   });
 
   it("auto-attaches real clipboard file paths once per fingerprint", async () => {
@@ -594,5 +900,43 @@ describe("Launcher silent clipboard dedup", () => {
     window.dispatchEvent(new Event("focus"));
     await waitFor(() => expect(read.mock.calls.length).toBeGreaterThanOrEqual(2));
     expect(screen.queryByTestId("launcher-clipboard-text")).toBeNull();
+  });
+});
+
+describe("Brief search results (v2 parity)", () => {
+  const builtin: LauncherResult[] = [
+    {
+      id: "plugin:music",
+      kind: "plugin",
+      title: "音乐",
+      windowTarget: "music",
+    } as LauncherResult,
+  ];
+
+  const dynamic: LauncherResult[] = [
+    { id: "app:C:/Start/vscode.lnk", kind: "app", title: "Visual Studio Code", path: "C:/Start/vscode.lnk" },
+    { id: "app:C:/Tools/code.exe", kind: "app", title: "Code", path: "C:/Tools/code.exe" },
+    { id: "web:lunac", kind: "web", title: "使用 Bing 搜索「lunac」" },
+    { id: "sys:settings", kind: "action", title: "系统设置" },
+    { id: "sys:control", kind: "action", title: "控制面板" },
+    { id: "file:D:/docs/report.docx", kind: "file", title: "report.docx", path: "D:/docs/report.docx" },
+  ];
+
+  it("keeps app shortcuts, executables, builtin plugins and the web fallback", () => {
+    const merged = filterBriefSearchResults(dynamic, builtin);
+    expect(merged.map((item) => item.id)).toEqual([
+      "plugin:music",
+      "app:C:/Start/vscode.lnk",
+      "app:C:/Tools/code.exe",
+      "web:lunac",
+    ]);
+  });
+
+  it("drops system catalog entries and generic files from brief search", () => {
+    const merged = filterBriefSearchResults(dynamic, builtin);
+    const ids = merged.map((item) => item.id);
+    expect(ids.some((id) => id.startsWith("sys:"))).toBe(false);
+    expect(merged.some((item) => item.kind === "action")).toBe(false);
+    expect(merged.some((item) => item.kind === "file")).toBe(false);
   });
 });

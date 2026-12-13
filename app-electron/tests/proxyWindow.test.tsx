@@ -34,6 +34,38 @@ describe("proxy helpers", () => {
 });
 
 describe("ProxyWindow", () => {
+  it("reads and writes the daemon state in standalone mode", async () => {
+    const getJson = vi.fn().mockResolvedValue({
+      ok: true,
+      state: {
+        config: { linksText: "ss://a#Hong Kong", port: 1080, mode: "global" },
+        status: { running: true, tunRunning: false, exitCountry: "JP" },
+        systemProxy: { enabled: false },
+        logs: [{ text: "boot ok" }],
+      },
+    });
+    const postJson = vi.fn().mockResolvedValue({ ok: true });
+    (window as unknown as { lunac?: unknown }).lunac = { getJson, postJson };
+    try {
+      render(<ProxyWindow />);
+      await screen.findByText("Hong Kong");
+      expect(getJson).toHaveBeenCalledWith("/api/proxy/state");
+      expect(screen.getByText("boot ok")).toBeTruthy();
+      expect(screen.getByText(/出口 JP/)).toBeTruthy();
+
+      fireEvent.click(screen.getByRole("button", { name: "停止代理" }));
+      await vi.waitFor(() => {
+        expect(postJson).toHaveBeenCalledWith("/api/proxy/stop", {});
+      });
+      fireEvent.click(screen.getByRole("button", { name: "规则" }));
+      await vi.waitFor(() => {
+        expect(postJson).toHaveBeenCalledWith("/api/proxy/config", { mode: "rule" });
+      });
+    } finally {
+      delete (window as unknown as { lunac?: unknown }).lunac;
+    }
+  });
+
   it("starts/stops the proxy and switches mode/TUN", () => {
     const onStart = vi.fn();
     const onStop = vi.fn();

@@ -12,9 +12,11 @@
 //!
 //! **与 v1 的差异（如实登记）**：
 //!   · 依赖支持 `file` / `archive`（zip / 7z，按魔数识别）/ `npm` 三种形态，与 v1 同口径；
-//!   · 下载可**暂停 / 继续 / 断点续传**：半截文件放 `<exe 根>/temp/downloads/*.part` +
+//!   · 下载可**暂停 / 继续 / 断点续传**：半截文件放 `<root>/cache/downloads/*.part` +
 //!     `.part.json`，重发 `Range` / `If-Range` 接上；关面板 / 强杀应用后仍能接着下
 //!     （v1 `fetch_resumable` 的移植，见 `docs/todo.md` §待办 3-18）；
+//!   · **缓存优先**：完整下载通过校验后留在 `<root>/cache/downloads/<tag>.download`
+//!     （同名 `.json` 记录大小），重试时命中缓存就不再发请求；
 //!   · 安装进度不再走事件推送（v2 没有插件事件总线）：`install_state()` 给一份快照，
 //!     Dart 侧 500ms 轮询 —— 语义与 v1 `plugin_install_state` 完全一致。
 //!
@@ -1389,8 +1391,28 @@ fn install_dependencies(
     Ok(())
 }
 
-/// 由插件根（`<exe 根>/Modules`）反推 exe 根 —— 镜像配置就在 exe 根下。
+/// 由插件安装目录反推 Lunac 安装根（`<root>`）—— 镜像配置、插件状态与下载缓存都在根下。
+///
+/// 当前布局是 `<root>/extensions/market`，需要上溯两层；v1 旧布局 `<root>/Modules`
+/// 与单测里的临时目录只上溯一层。
 pub fn exe_root_of(plugins_root: &Path) -> PathBuf {
+    let is_market = plugins_root
+        .file_name()
+        .map(|name| name.eq_ignore_ascii_case("market"))
+        .unwrap_or(false);
+    if is_market {
+        if let Some(extensions) = plugins_root.parent() {
+            let is_extensions = extensions
+                .file_name()
+                .map(|name| name.eq_ignore_ascii_case("extensions"))
+                .unwrap_or(false);
+            if is_extensions {
+                if let Some(root) = extensions.parent() {
+                    return root.to_path_buf();
+                }
+            }
+        }
+    }
     plugins_root
         .parent()
         .map(Path::to_path_buf)
@@ -1400,6 +1422,31 @@ pub fn exe_root_of(plugins_root: &Path) -> PathBuf {
 /// 当前生效的 GitHub 加速前缀（内置 + 用户配置，受 `builtinPrefixes` 开关控制）。
 fn active_prefixes(plugins_root: &Path) -> Vec<String> {
     github_prefixes(&exe_root_of(plugins_root))
+}
+
+/// 由下载缓存目录（`<root>/cache/downloads`）反推安装根。
+///
+/// 依赖安装函数只拿得到 `downloads`，但镜像配置在 `<root>/config/plugins/` 下，
+/// 不能拿 `cache/downloads` 的父目录当安装根。
+fn install_root_from_downloads(downloads: &Path) -> PathBuf {
+    let is_downloads = downloads
+        .file_name()
+        .map(|name| name.eq_ignore_ascii_case("downloads"))
+        .unwrap_or(false);
+    if is_downloads {
+        if let Some(cache) = downloads.parent() {
+            let is_cache = cache
+                .file_name()
+                .map(|name| name.eq_ignore_ascii_case("cache"))
+                .unwrap_or(false);
+            if is_cache {
+                if let Some(root) = cache.parent() {
+                    return root.to_path_buf();
+                }
+            }
+        }
+    }
+    exe_root_of(downloads)
 }
 
 /// 同 [`active_prefixes`]，但入参直接是 exe 根（工具链模块用）。
@@ -1427,7 +1474,7 @@ fn install_file_dependency(
         ));
     }
     // 主地址 + 作者镜像 + 自动 GitHub 回退；走镜像时 `require_sha_for_mirror` 会强制 sha256。
-    let prefixes = active_prefixes(&exe_root_of(downloads));
+    let prefixes = github_prefixes(&install_root_from_downloads(downloads));
     let urls = candidate_urls(&d.url, &d.mirrors, &prefixes);
     if urls.is_empty() {
         return Err(format!("依赖没有可用的 https 地址：{}", d.url));
@@ -1482,45 +1529,32 @@ fn install_archive_dependency(
     let dest =
         safe_join(plugin_dir, &d.dest).ok_or_else(|| format!("dest 越界，已拒绝：{}", d.dest))?;
     let want = d.sha256.trim();
-    let prefixes = active_prefixes(&exe_root_of(downloads));
+    let prefixes = github_prefixes(&install_root_from_downloads(downloads));
     let urls = candidate_urls(&d.url, &d.mirrors, &prefixes);
     if urls.is_empty() {
         return Err(format!("依赖没有可用的 https 地址：{}", d.url));
     }
-    // 逐个候选下载：镜像必须过 sha256（`require_sha_for_mirror`），同一 `.part` 复用断点。
-    let mut part = part_path_for(downloads, &d.url, want);
+    // 逐个候选下载：镜像必须过 sha256（`require_sha_for_mirror`）。
+    // **缓存优先**：`download_to_cache` 命中 `<cache>/downloads` 时完全不发请求。
     let mut last = String::from("下载失败");
-    let mut got_part = false;
+    let mut archive: Option<PathBuf> = None;
     for url in &urls {
         require_sha_for_mirror(&d.url, url, want)?;
-        match fetch_resumable(url, &part, MAX_DEP_BYTES, want) {
-            Ok(()) => {
-                got_part = true;
+        match download_to_cache(downloads, url, MAX_DEP_BYTES, want) {
+            Ok(path) => {
+                archive = Some(path);
                 break;
             }
-            Err(e) => {
-                last = format!("{url}：{e}");
-                part = part_path_for(downloads, &d.url, want);
-            }
+            Err(e) => last = format!("{url}：{e}"),
         }
     }
-    if !got_part {
+    let Some(archive) = archive else {
         return Err(format!("依赖压缩包下载全部失败（{}）：{last}", urls.len()));
-    }
-    if !want.is_empty() {
-        let got = sha256_file(&part)?;
-        if !got.eq_ignore_ascii_case(want) {
-            remove_part(&part);
-            return Err(format!("sha256 不匹配（期望 {want}，实得 {got}）"));
-        }
-    }
+    };
     // Bug 9：直接从磁盘流式解压 —— 依赖上限 4 GiB，`fs::read` 会把它整块塞进内存。
-    let format = match detect_archive_format_file(&part) {
+    let format = match detect_archive_format_file(&archive) {
         Ok(f) => f,
-        Err(e) => {
-            remove_part(&part);
-            return Err(e);
-        }
+        Err(e) => return Err(e),
     };
 
     let stamp = std::time::SystemTime::now()
@@ -1531,12 +1565,11 @@ fn install_archive_dependency(
     let _ = fs::remove_dir_all(&staging);
     mutate_state(|s| s.phase = "extract".into());
 
-    if let Err(e) = extract_archive(&part, format, &staging) {
+    if let Err(e) = extract_archive(&archive, format, &staging) {
         let _ = fs::remove_dir_all(&staging);
         return Err(e);
     }
-    // 解压成功之后才丢 `.part`（失败留着断点，用户点「继续」不必重下 4 GiB）。
-    remove_part(&part);
+    // 解压成功后**不删缓存**：安装失败 / 重试 / 回滚时可直接复用，不必重下 4 GiB。
 
     // 上游常把整棵树包在一个顶层目录里（PaddleOCR 的 `.7z` 就是 `PaddleOCR-json_v1.4.1/`）。
     // 只有「唯一一个子目录、包里没有别的文件」时才把它摊平。
@@ -2543,16 +2576,13 @@ fn wait_while_paused() -> Result<(), String> {
     Ok(())
 }
 
-/// 下载暂存目录：`<exe 根>/temp/downloads`（由插件根 `<exe 根>/Modules` 反推）。
+/// 下载缓存目录：`<root>/extensions/downloads`（由插件安装目录反推 `<root>`）。
 ///
-/// 放 `temp/` 而不是插件目录，两个理由（v1 同）：① 插件目录在「安装 / 升级」时会被整体
-/// 替换，半截文件不该跟着搬；② 断点要在**插件还没装好**时也活着（强制退出后重来）。
+/// R2 把它从 `cache/` 迁出：GitHub / 上游 zip / 7z 安装包是可重下但不在安装目录内
+/// 再生的上游资产，与纯缓存分开，避免清理 `cache/` 时误删正在续传的安装包。仍然
+/// 不放插件目录，理由同前：插件升级会整体替换目录，断点必须在「插件还没装好」时活着。
 pub fn downloads_dir(plugins_root: &Path) -> PathBuf {
-    let base = plugins_root
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| plugins_root.to_path_buf());
-    crate::paths::downloads_cache_dir(&base)
+    crate::paths::downloads_cache_dir(&exe_root_of(plugins_root))
 }
 
 /// 磁盘上还剩哪些断点。`downloaded` 取 `.part` 的**实际长度**（不信 json 里的旧值）。
@@ -2610,17 +2640,129 @@ fn hex_digest(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// 断点文件名：`temp/downloads/<sha256(url + 清单 sha256) 前 16 位>.part`。
+/// 下载标识：`sha256(url + 清单 sha256)` 前 16 位。
 ///
-/// 把清单里的 sha256 也算进去：作者换版本时（url 不变、哈希变）旧断点自动作废，
+/// 把清单里的 sha256 也算进去：作者换版本时（url 不变、哈希变）旧文件自动作废，
 /// 不会把上一版的前半段和这一版的后半段拼在一起。
-fn part_path_for(downloads: &Path, url: &str, sha256_want: &str) -> PathBuf {
+fn download_tag(url: &str, sha256_want: &str) -> String {
     let mut h = Sha256::new();
     h.update(url.as_bytes());
     h.update(b"\n");
     h.update(sha256_want.trim().to_ascii_lowercase().as_bytes());
-    let tag = hex_digest(h.finalize().as_slice());
-    downloads.join(format!("{}.part", &tag[..16]))
+    hex_digest(h.finalize().as_slice())[..16].to_string()
+}
+
+/// 断点文件名：`cache/downloads/<tag>.part`。
+fn part_path_for(downloads: &Path, url: &str, sha256_want: &str) -> PathBuf {
+    downloads.join(format!("{}.part", download_tag(url, sha256_want)))
+}
+
+/// **完成品**缓存文件名：`cache/downloads/<tag>.download`。
+///
+/// 与 `.part`（未下完）分开：只有完整下载并通过校验的文件才会改名到这里，
+/// 下次重试可以直接复用，不必重新走网络。
+fn cached_path_for(downloads: &Path, url: &str, sha256_want: &str) -> PathBuf {
+    downloads.join(format!("{}.download", download_tag(url, sha256_want)))
+}
+
+/// 缓存文件的元数据（成功落盘时写入，记录总字节数用于「大小校验」）。
+///
+/// 扩展名刻意用 `.meta` 而不是 `.json`：`pending_downloads` 扫的是 `.part.json`，
+/// 完成品缓存不该被误认成断点。
+fn cache_meta_path(cached: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.meta", cached.display()))
+}
+
+fn write_cache_meta(cached: &Path) {
+    let total = fs::metadata(cached).map(|m| m.len()).unwrap_or(0);
+    let text = format!("{{\"total\":{total}}}");
+    let _ = fs::write(cache_meta_path(cached), text);
+}
+
+fn cache_expected_total(cached: &Path) -> u64 {
+    fs::read_to_string(cache_meta_path(cached))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value.get("total").and_then(|v| v.as_u64()))
+        .unwrap_or(0)
+}
+
+/// 缓存命中判据：存在、非空、大小与记录一致、（清单给了 sha256 时）哈希一致。
+///
+/// 清单没写 sha256 的迁移期依赖只能靠「大小 + zip/可执行文件头」自证，
+/// 所以至少要过非空与记录大小这两道；有 sha256 的一律按哈希算。
+fn cache_valid(cached: &Path, sha256_want: &str) -> bool {
+    let Ok(meta) = fs::metadata(cached) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    let expected_total = cache_expected_total(cached);
+    if expected_total > 0 && meta.len() != expected_total {
+        return false;
+    }
+    let want = sha256_want.trim();
+    if want.is_empty() {
+        return true;
+    }
+    sha256_file(cached)
+        .map(|got| got.eq_ignore_ascii_case(want))
+        .unwrap_or(false)
+}
+
+/// 把已完整的 `.part` 提升为缓存文件（同一目录 rename；跨卷时才退化复制）。
+fn promote_to_cache(part: &Path, cached: &Path) -> Result<(), String> {
+    if fs::rename(part, cached).is_ok() {
+        let _ = fs::remove_file(part_meta_path(part));
+    } else {
+        fs::copy(part, cached).map_err(|e| format!("落盘下载缓存失败：{e}"))?;
+        remove_part(part);
+    }
+    write_cache_meta(cached);
+    Ok(())
+}
+
+/// **缓存优先**下载：命中 `<downloads>/<tag>.download` 就直接返回，否则走可续传下载。
+///
+/// 下载成功后文件**留在缓存里**（不再随安装删掉）：安装失败 / 用户点重试 / 升级回滚
+/// 都不必再把同样的几十 MB / 几 GB 重下一遍。
+fn download_to_cache(
+    downloads: &Path,
+    url: &str,
+    limit: u64,
+    sha256_want: &str,
+) -> Result<PathBuf, String> {
+    let want = sha256_want.trim();
+    let cached = cached_path_for(downloads, url, want);
+    if cache_valid(&cached, want) {
+        return Ok(cached);
+    }
+    let part = part_path_for(downloads, url, want);
+    // 上次已经下完、只差改名（例如解压阶段失败）的 `.part` 也直接复用。
+    let part_complete = !want.is_empty()
+        && fs::metadata(&part).map(|m| m.len() > 0).unwrap_or(false)
+        && sha256_file(&part)
+            .map(|got| got.eq_ignore_ascii_case(want))
+            .unwrap_or(false);
+    if part_complete {
+        promote_to_cache(&part, &cached)?;
+        return Ok(cached);
+    }
+    fetch_resumable(url, &part, limit, want)?;
+    if !want.is_empty() {
+        let got = sha256_file(&part)?;
+        if !got.eq_ignore_ascii_case(want) {
+            remove_part(&part);
+            return Err(format!("sha256 不匹配（期望 {want}，实得 {got}）"));
+        }
+    }
+    if cached.exists() {
+        let _ = fs::remove_file(&cached);
+        let _ = fs::remove_file(cache_meta_path(&cached));
+    }
+    promote_to_cache(&part, &cached)?;
+    Ok(cached)
 }
 
 /// `Content-Range: bytes 100-999/1000` → `1000`（取不到就给 None）。
@@ -2879,14 +3021,9 @@ fn fetch_package_bytes(
     let mut last = String::from("下载失败");
     for candidate in &urls {
         require_sha_for_mirror(url, candidate, sha256_want)?;
-        let part = part_path_for(&downloads, candidate, sha256_want);
-        match fetch_resumable(candidate, &part, MAX_ARCHIVE_BYTES, sha256_want) {
-            Ok(()) => {
-                let bytes = fs::read(&part).map_err(|e| {
-                    remove_part(&part);
-                    format!("读下载文件失败：{e}")
-                })?;
-                remove_part(&part);
+        match download_to_cache(&downloads, candidate, MAX_ARCHIVE_BYTES, sha256_want) {
+            Ok(cached) => {
+                let bytes = fs::read(&cached).map_err(|e| format!("读下载文件失败：{e}"))?;
                 if candidate != url.trim() {
                     eprintln!("[lunac-market] 插件包经镜像下载成功：{candidate}");
                 }
@@ -2898,13 +3035,8 @@ fn fetch_package_bytes(
     Err(format!("所有下载地址都失败了（{}）：{last}", urls.len()))
 }
 
-/// 流式下载单个依赖到 `dest`（可续传 + 可选 sha256 校验；`.part` 在 `temp/downloads`）。
-fn download_file(
-    downloads: &Path,
-    url: &str,
-    dest: &Path,
-    sha256: &str,
-) -> Result<(), String> {
+/// 流式下载单个依赖到 `dest`（缓存优先 + 可续传 + 可选 sha256 校验；缓存在 `cache/downloads`）。
+fn download_file(downloads: &Path, url: &str, dest: &Path, sha256: &str) -> Result<(), String> {
     let want = sha256.trim();
     if !want.is_empty() && !is_sha256_hex(want) {
         return Err(format!("sha256 必须是 64 位十六进制：{want}"));
@@ -2912,24 +3044,9 @@ fn download_file(
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("建依赖目录失败：{e}"))?;
     }
-    let part = part_path_for(downloads, url, want);
-    fetch_resumable(url, &part, MAX_DEP_BYTES, want)?;
-    if !want.is_empty() {
-        let got = sha256_file(&part)?;
-        if !got.eq_ignore_ascii_case(want) {
-            remove_part(&part);
-            return Err(format!("sha256 不匹配（期望 {want}，实得 {got}）"));
-        }
-    }
-    if fs::rename(&part, dest).is_err() {
-        // 跨卷时 `rename` 会失败（用户可能把插件目录指到别的盘）⇒ 退化成复制
-        fs::copy(&part, dest).map_err(|e| {
-            remove_part(&part);
-            format!("落盘依赖失败：{e}")
-        })?;
-        let _ = fs::remove_file(&part);
-    }
-    let _ = fs::remove_file(part_meta_path(&part));
+    // 命中缓存就不发请求；文件本身留在缓存里供下次重试复用。
+    let cached = download_to_cache(downloads, url, MAX_DEP_BYTES, want)?;
+    fs::copy(&cached, dest).map_err(|e| format!("落盘依赖失败：{e}"))?;
     Ok(())
 }
 
@@ -3360,7 +3477,7 @@ mod tests {
 
     #[test]
     fn part_path_is_stable_per_url_and_manifest_hash() {
-        let dir = Path::new("C:/x/temp/downloads");
+        let dir = Path::new("C:/x/cache/downloads");
         let a = part_path_for(dir, "https://e.com/p.zip", "AA".repeat(32).as_str());
         let b = part_path_for(dir, "https://e.com/p.zip", "aa".repeat(32).as_str());
         // sha256 大小写不敏感：同一份清单不该产生两个断点。
@@ -3419,6 +3536,58 @@ mod tests {
         let saved = read_part_meta(&part_meta_path(&part)).expect("checkpoint written");
         assert_eq!(saved.offset, 40);
         assert_eq!(saved.etag, "\"version-2\"");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn download_cache_lives_under_extensions_not_cache() {
+        let root = Path::new("C:/Lunac");
+        let plugins = root.join("extensions").join("market");
+        assert_eq!(exe_root_of(&plugins), root);
+        assert_eq!(
+            downloads_dir(&plugins),
+            root.join("extensions").join("downloads")
+        );
+        // v1 旧布局也反推到同一个安装根。
+        assert_eq!(exe_root_of(&root.join("Modules")), root);
+        let downloads = downloads_dir(&plugins);
+        assert!(cached_path_for(&downloads, "https://e.com/p.zip", "")
+            .to_string_lossy()
+            .ends_with(".download"));
+    }
+
+    #[test]
+    fn completed_downloads_are_cached_and_reused_without_network() {
+        let root = tmp_root("cache-download");
+        let downloads = downloads_dir(&root);
+        fs::create_dir_all(&downloads).unwrap();
+        let url = "https://example.com/demo.bin";
+        let payload = b"cached payload".to_vec();
+        let want = hex_sha256(&payload);
+        let cached = cached_path_for(&downloads, url, &want);
+        fs::write(&cached, &payload).unwrap();
+        write_cache_meta(&cached);
+
+        assert!(cache_valid(&cached, &want));
+        // A hit must return immediately; example.com is never contacted here.
+        let path = download_to_cache(&downloads, url, MAX_DEP_BYTES, &want).expect("cache hit");
+        assert_eq!(path, cached);
+
+        // Wrong content (hash mismatch) invalidates the cache.
+        fs::write(&cached, b"tampered").unwrap();
+        assert!(!cache_valid(&cached, &want));
+
+        // Size recorded at download time guards dependencies without a sha256.
+        fs::write(&cached, &payload).unwrap();
+        fs::write(cache_meta_path(&cached), r#"{"total":9999}"#).unwrap();
+        assert!(!cache_valid(&cached, &want));
+
+        // Without a sha256, the recorded size is the only guard.
+        fs::write(&cached, &payload).unwrap();
+        write_cache_meta(&cached);
+        assert!(cache_valid(&cached, ""));
+        fs::write(&cached, b"").unwrap();
+        assert!(!cache_valid(&cached, ""));
         let _ = fs::remove_dir_all(&root);
     }
 

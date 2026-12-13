@@ -1,0 +1,12 @@
+/*
+ * Audio studio - soundboard + voice changer pane (A2/A4).
+ * Appended to `audioStudio.shared.css`; same --lunac-* tokens.
+ */
+
+.lunac-audio-studio--board .lunac-audio-studio__clip-grid {
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+}
+
+.lunac-audio-studio--board .lunac-audio-studio__pill-row {
+  gap: 7px;
+}

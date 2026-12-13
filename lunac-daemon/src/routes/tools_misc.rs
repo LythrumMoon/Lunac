@@ -6,9 +6,16 @@ use std::time::Instant;
 use serde_json::{json, Value};
 
 use super::{body_json, query_param, Response};
+use lunac_core::paths;
 
+/// R2：插件宿主运行态只写 `state/apps/plugins/runtime/<id>.json`。
 fn plugin_state_path(root: &Path, plugin_id: &str) -> PathBuf {
-    root.join("ModuleData")
+    paths::plugin_runtime_state_path(root, &safe_id(plugin_id))
+}
+
+/// 旧位置只做一次性只读回退；迁移本体在 `migration.rs`。
+fn legacy_plugin_state_path(root: &Path, plugin_id: &str) -> PathBuf {
+    paths::legacy_module_data_dir(root)
         .join("plugins")
         .join("runtime")
         .join(format!("{}.json", safe_id(plugin_id)))
@@ -22,7 +29,9 @@ fn safe_id(value: &str) -> String {
 }
 
 fn load_plugin_state(root: &Path, plugin_id: &str) -> Value {
-    let raw = std::fs::read_to_string(plugin_state_path(root, plugin_id)).ok();
+    let raw = std::fs::read_to_string(plugin_state_path(root, plugin_id))
+        .ok()
+        .or_else(|| std::fs::read_to_string(legacy_plugin_state_path(root, plugin_id)).ok());
     match raw.and_then(|text| serde_json::from_str::<Value>(&text).ok()) {
         Some(Value::Object(map)) => Value::Object(map),
         _ => json!({

@@ -4,7 +4,9 @@
  * `/ws/market` stream, and Resource Hub source import / delete.
  */
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+
+import { daemonGetJson, daemonPostJson } from "../../api/daemonBridge";
 
 export type MarketTab = "plugins" | "sources";
 export type MarketFilter = "all" | "installed" | "available";
@@ -259,6 +261,8 @@ export interface MarketWindowProps {
   registry?: MarketRegistry;
   sources?: ResourceSource[];
   loading?: boolean;
+  /** Set false to keep the window fully presentational (host owns the daemon). */
+  standalone?: boolean;
   onRescan?: () => void;
   onInstall?: (entry: MarketRow) => void;
   onUninstall?: (id: string) => void;
@@ -272,25 +276,69 @@ export interface MarketWindowProps {
   onClose?: () => void;
 }
 
+const DEFAULT_REGISTRY: MarketRegistry = {
+  indexUrl: "",
+  mirrorPrefixes: [],
+  builtinPrefixes: true,
+  jsdelivrFallback: true,
+};
+
+const INACTIVE_PROGRESS: MarketProgress = {
+  active: false,
+  kind: "",
+  id: "",
+  phase: "",
+  downloaded: 0,
+  total: 0,
+  paused: false,
+};
+
+async function marketGet<T>(route: string): Promise<T> {
+  return daemonGetJson<T>(route);
+}
+
+async function marketPost<T>(route: string, body: unknown): Promise<T> {
+  return daemonPostJson<T>(route, body ?? {});
+}
+
+interface MarketIndexResponse {
+  ok?: boolean;
+  error?: string;
+  entries?: MarketIndexEntry[];
+}
+
+interface MarketInstalledResponse {
+  ok?: boolean;
+  dir?: string;
+  entries?: InstalledPlugin[];
+}
+
+interface MarketRegistryResponse {
+  ok?: boolean;
+  error?: string;
+  config?: Partial<MarketRegistry>;
+}
+
+interface MarketSourcesResponse {
+  ok?: boolean;
+  sources?: ResourceSource[];
+}
+
 export function MarketWindow({
   initialTab = "plugins",
-  indexEntries = [],
-  installedEntries = [],
+  indexEntries: externalIndex,
+  installedEntries: externalInstalled,
   builtinEntries = [],
-  installedDir = "",
-  message = "",
-  messageError = false,
-  busyId = null,
-  progress = { active: false, kind: "", id: "", phase: "", downloaded: 0, total: 0, paused: false },
+  installedDir: externalDir,
+  message: externalMessage,
+  messageError: externalMessageError,
+  busyId: externalBusyId = null,
+  progress: externalProgress,
   pending = [],
-  registry = {
-    indexUrl: "",
-    mirrorPrefixes: [],
-    builtinPrefixes: true,
-    jsdelivrFallback: true,
-  },
-  sources = [],
-  loading = false,
+  registry: externalRegistry,
+  sources: externalSources,
+  loading: externalLoading = false,
+  standalone = true,
   onRescan,
   onInstall,
   onUninstall,
@@ -305,6 +353,35 @@ export function MarketWindow({
 }: MarketWindowProps) {
   const [tab, setTab] = useState<MarketTab>(initialTab);
   const [filter, setFilter] = useState<MarketFilter>("all");
+  const controlled =
+    externalIndex !== undefined ||
+    externalInstalled !== undefined ||
+    externalRegistry !== undefined ||
+    externalSources !== undefined;
+  const daemon = standalone && !controlled;
+  const [loadedIndex, setLoadedIndex] = useState<MarketIndexEntry[]>([]);
+  const [loadedInstalled, setLoadedInstalled] = useState<InstalledPlugin[]>([]);
+  const [loadedDir, setLoadedDir] = useState("");
+  const [loadedRegistry, setLoadedRegistry] = useState<MarketRegistry>(DEFAULT_REGISTRY);
+  const [loadedSources, setLoadedSources] = useState<ResourceSource[]>([]);
+  const [loadedProgress, setLoadedProgress] = useState<MarketProgress>(INACTIVE_PROGRESS);
+  const [loadedLoading, setLoadedLoading] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [noticeError, setNoticeError] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const mounted = useRef(true);
+
+  const indexEntries = externalIndex ?? loadedIndex;
+  const installedEntries = externalInstalled ?? loadedInstalled;
+  const installedDir = externalDir ?? loadedDir;
+  const registry = externalRegistry ?? loadedRegistry;
+  const sources = externalSources ?? loadedSources;
+  const progress = externalProgress ?? loadedProgress;
+  const loading = externalLoading || loadedLoading;
+  const message = externalMessage ?? notice;
+  const messageError = externalMessage !== undefined ? externalMessageError : noticeError;
+  const activeBusyId = externalBusyId ?? busyId;
+
   const rows = useMemo(
     () => mergeMarketRows(indexEntries, installedEntries, builtinEntries),
     [indexEntries, installedEntries, builtinEntries],
@@ -317,6 +394,116 @@ export function MarketWindow({
   const [sourceText, setSourceText] = useState("");
   const [forceSource, setForceSource] = useState(false);
   const [sourceError, setSourceError] = useState("");
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const flash = (text: string, isError = false) => {
+    setNotice(text);
+    setNoticeError(isError);
+  };
+
+  const refreshCatalog = async (silent = false) => {
+    if (!silent) {
+      setLoadedLoading(true);
+    }
+    try {
+      const [indexPayload, installedPayload] = await Promise.all([
+        marketGet<MarketIndexResponse>("/api/market/index"),
+        marketGet<MarketInstalledResponse>("/api/market/installed"),
+      ]);
+      if (!mounted.current) {
+        return;
+      }
+      setLoadedIndex(Array.isArray(indexPayload.entries) ? indexPayload.entries : []);
+      setLoadedInstalled(
+        Array.isArray(installedPayload.entries) ? installedPayload.entries : [],
+      );
+      if (typeof installedPayload.dir === "string") {
+        setLoadedDir(installedPayload.dir);
+      }
+      if (indexPayload.ok === false && indexPayload.error && !silent) {
+        flash(`市场索引拉取失败：${indexPayload.error}`, true);
+      }
+    } catch (error) {
+      if (mounted.current && !silent) {
+        flash(`读取市场目录失败：${(error as Error).message}`, true);
+      }
+    } finally {
+      if (mounted.current) {
+        setLoadedLoading(false);
+      }
+    }
+  };
+
+  const refreshSources = async () => {
+    try {
+      const payload = await marketGet<MarketSourcesResponse>("/api/market/resource-hub");
+      if (mounted.current && Array.isArray(payload.sources)) {
+        setLoadedSources(payload.sources);
+      }
+    } catch (error) {
+      if (mounted.current) {
+        flash(`读取资源来源失败：${(error as Error).message}`, true);
+      }
+    }
+  };
+
+  // Mount: catalog + installed packs + registry + sources in one shot.
+  useEffect(() => {
+    if (!daemon) {
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      setLoadedLoading(true);
+      try {
+        const [indexPayload, installedPayload, registryPayload, sourcesPayload] =
+          await Promise.all([
+            marketGet<MarketIndexResponse>("/api/market/index"),
+            marketGet<MarketInstalledResponse>("/api/market/installed"),
+            marketGet<MarketRegistryResponse>("/api/market/registry"),
+            marketGet<MarketSourcesResponse>("/api/market/resource-hub"),
+          ]);
+        if (cancelled || !mounted.current) {
+          return;
+        }
+        setLoadedIndex(Array.isArray(indexPayload.entries) ? indexPayload.entries : []);
+        setLoadedInstalled(
+          Array.isArray(installedPayload.entries) ? installedPayload.entries : [],
+        );
+        if (typeof installedPayload.dir === "string") {
+          setLoadedDir(installedPayload.dir);
+        }
+        if (registryPayload.config) {
+          setLoadedRegistry({ ...DEFAULT_REGISTRY, ...registryPayload.config });
+        }
+        if (Array.isArray(sourcesPayload.sources)) {
+          setLoadedSources(sourcesPayload.sources);
+        }
+        if (indexPayload.ok === false && indexPayload.error) {
+          flash(`市场索引拉取失败：${indexPayload.error}`, true);
+        }
+      } catch (error) {
+        if (!cancelled && mounted.current) {
+          flash(`读取市场状态失败：${(error as Error).message}`, true);
+        }
+      } finally {
+        if (!cancelled && mounted.current) {
+          setLoadedLoading(false);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // Mount-only: the daemon is the initial source of truth for this window.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [daemon]);
 
   const visible = rows.filter((row) => {
     if (filter === "installed") {
@@ -331,6 +518,90 @@ export function MarketWindow({
   const pendingFor = (row: MarketRow): PendingDownload | undefined =>
     pending.find((item) => (item.id && item.id === row.id) || (row.url && item.url === row.url));
 
+  const rescan = () => {
+    onRescan?.();
+    if (!daemon) {
+      return;
+    }
+    void refreshCatalog().then(() => {
+      if (mounted.current) {
+        flash("已重新扫描插件目录与市场索引");
+      }
+    });
+  };
+
+  const install = (row: MarketRow) => {
+    onInstall?.(row);
+    if (!daemon) {
+      return;
+    }
+    if (!row.url) {
+      flash("这一项没有下载地址", true);
+      return;
+    }
+    setBusyId(row.id);
+    setLoadedProgress({ ...INACTIVE_PROGRESS, active: true, id: row.id, phase: "download" });
+    marketPost<{ ok?: boolean; id?: string; error?: string }>("/api/market/install", {
+      url: row.url,
+      sha256: row.sha256,
+      id: row.id,
+    })
+      .then(async (payload) => {
+        if (payload.ok === false || payload.error) {
+          throw new Error(payload.error || "安装失败");
+        }
+        await refreshCatalog(true);
+        if (mounted.current) {
+          setLoadedProgress({
+            ...INACTIVE_PROGRESS,
+            phase: "done",
+            id: payload.id ?? row.id,
+            message: `已安装「${payload.id ?? row.id}」`,
+          });
+          flash(`已安装「${payload.id ?? row.id}」`);
+        }
+      })
+      .catch((error: Error) => {
+        if (mounted.current) {
+          setLoadedProgress({ ...INACTIVE_PROGRESS, phase: "error", error: error.message });
+          flash(`安装失败：${error.message}`, true);
+        }
+      })
+      .finally(() => {
+        if (mounted.current) {
+          setBusyId(null);
+        }
+      });
+  };
+
+  const uninstall = (id: string) => {
+    onUninstall?.(id);
+    if (!daemon) {
+      return;
+    }
+    setBusyId(id);
+    marketPost<{ ok?: boolean; error?: string }>("/api/market/uninstall", { id })
+      .then(async (payload) => {
+        if (payload.ok === false || payload.error) {
+          throw new Error(payload.error || "卸载失败");
+        }
+        await refreshCatalog(true);
+        if (mounted.current) {
+          flash(`已卸载「${id}」`);
+        }
+      })
+      .catch((error: Error) => {
+        if (mounted.current) {
+          flash(`卸载失败：${error.message}`, true);
+        }
+      })
+      .finally(() => {
+        if (mounted.current) {
+          setBusyId(null);
+        }
+      });
+  };
+
   const saveRegistry = () => {
     const mirrorList = mirrors
       .split("\n")
@@ -342,12 +613,31 @@ export function MarketWindow({
       return;
     }
     setRegistryNotice("已保存市场源；点「重新扫描」生效");
-    onSaveRegistry?.({
+    const next: MarketRegistry = {
       indexUrl: indexUrl.trim(),
       mirrorPrefixes: mirrorList,
       builtinPrefixes,
       jsdelivrFallback: jsdelivr,
-    });
+    };
+    onSaveRegistry?.(next);
+    if (!daemon) {
+      return;
+    }
+    marketPost<MarketRegistryResponse>("/api/market/registry", next)
+      .then((payload) => {
+        if (!mounted.current) {
+          return;
+        }
+        if (payload.config) {
+          setLoadedRegistry({ ...DEFAULT_REGISTRY, ...payload.config });
+        }
+        setRegistryNotice("已保存市场源；点「重新扫描」生效");
+      })
+      .catch((error: Error) => {
+        if (mounted.current) {
+          setRegistryNotice(`保存市场源失败：${error.message}`);
+        }
+      });
   };
 
   const importSource = () => {
@@ -369,7 +659,51 @@ export function MarketWindow({
       return;
     }
     onInstallSource?.(parsed, forceSource);
-    setSourceText("");
+    if (!daemon) {
+      setSourceText("");
+      return;
+    }
+    marketPost<{ ok?: boolean; error?: string }>("/api/market/resource-hub/install", {
+      source: parsed,
+      force: forceSource,
+    })
+      .then(async (payload) => {
+        if (payload.ok === false || payload.error) {
+          throw new Error(payload.error || "导入失败");
+        }
+        await refreshSources();
+        if (mounted.current) {
+          setSourceText("");
+          flash(`已导入来源「${manifest.name}」`);
+        }
+      })
+      .catch((error: Error) => {
+        if (mounted.current) {
+          setSourceError(`导入失败：${error.message}`);
+        }
+      });
+  };
+
+  const deleteSource = (id: string) => {
+    onDeleteSource?.(id);
+    if (!daemon) {
+      return;
+    }
+    marketPost<{ ok?: boolean; error?: string }>("/api/market/resource-hub/delete", { id })
+      .then(async (payload) => {
+        if (payload.ok === false || payload.error) {
+          throw new Error(payload.error || "删除失败");
+        }
+        await refreshSources();
+        if (mounted.current) {
+          flash(`已删除来源「${id}」`);
+        }
+      })
+      .catch((error: Error) => {
+        if (mounted.current) {
+          flash(`删除来源失败：${error.message}`, true);
+        }
+      });
   };
 
   const progressPercent = percentText(progress.total, progress.downloaded);
@@ -383,7 +717,7 @@ export function MarketWindow({
           已装 {rows.filter((row) => row.installed && !row.builtin).length}
         </span>
         <span className="lunac-settings-pane__spacer" />
-        <button type="button" className="lunac-settings-button" onClick={() => onRescan?.()}>
+        <button type="button" className="lunac-settings-button" onClick={rescan}>
           重新扫描
         </button>
         {onClose ? (
@@ -556,15 +890,15 @@ export function MarketWindow({
                       {row.error ? <div className="lunac-market__error">{row.error}</div> : null}
                     </div>
                     <div className="lunac-market__actions">
-                      {busyId === row.id ? (
+                      {activeBusyId === row.id ? (
                         <span className="lunac-settings-hint">处理中…</span>
                       ) : null}
                       {!row.builtin && row.url ? (
                         <button
                           type="button"
                           className="lunac-settings-button"
-                          disabled={busyId !== null}
-                          onClick={() => onInstall?.(row)}
+                          disabled={activeBusyId !== null}
+                          onClick={() => install(row)}
                         >
                           {downloadLabel}
                         </button>
@@ -591,8 +925,8 @@ export function MarketWindow({
                         <button
                           type="button"
                           className="lunac-settings-button lunac-settings-button--danger"
-                          disabled={busyId !== null}
-                          onClick={() => onUninstall?.(row.id)}
+                          disabled={activeBusyId !== null}
+                          onClick={() => uninstall(row.id)}
                         >
                           卸载
                         </button>
@@ -605,7 +939,7 @@ export function MarketWindow({
           )}
 
           <div className="lunac-market__rescan">
-            <button type="button" className="lunac-settings-button" onClick={() => onRescan?.()}>
+            <button type="button" className="lunac-settings-button" onClick={rescan}>
               重新扫描市场
             </button>
           </div>
@@ -690,7 +1024,7 @@ export function MarketWindow({
                       type="button"
                       className="lunac-settings-button lunac-settings-button--danger"
                       aria-label={`删除来源 ${source.manifest.name}`}
-                      onClick={() => onDeleteSource?.(source.manifest.id)}
+                      onClick={() => deleteSource(source.manifest.id)}
                     >
                       删除
                     </button>

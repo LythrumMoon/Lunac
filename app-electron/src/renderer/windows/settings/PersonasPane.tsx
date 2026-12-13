@@ -5,7 +5,7 @@
  * dialog, and row-click activation persisted to config/personas.json.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 export type PersonaScope = "ai" | "pet" | "both";
 
@@ -37,6 +37,12 @@ const SCOPE_LABEL: Record<PersonaScope, string> = {
 
 const EMPTY_PERSONAS: PersonaEntry[] = [];
 
+const SCOPE_OPTIONS: ReadonlyArray<{ id: PersonaScope; label: string }> = [
+  { id: "ai", label: "AI" },
+  { id: "pet", label: "桌宠" },
+  { id: "both", label: "通用" },
+];
+
 export function PersonasPane({
   personas = EMPTY_PERSONAS,
   activeAiId,
@@ -50,8 +56,32 @@ export function PersonasPane({
   const [list, setList] = useState(personas);
   const [editing, setEditing] = useState<PersonaEntry | null>(null);
   const [draft, setDraft] = useState<PersonaEntry | null>(null);
+  const [scopeOpen, setScopeOpen] = useState(false);
+  const scopeRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => setList(personas), [personas]);
+
+  useEffect(() => {
+    if (!scopeOpen) {
+      return;
+    }
+    const onPointerDown = (event: MouseEvent) => {
+      if (!scopeRef.current?.contains(event.target as Node)) {
+        setScopeOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setScopeOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [scopeOpen]);
 
   const beginAdd = () => {
     const persona: PersonaEntry = {
@@ -62,6 +92,7 @@ export function PersonasPane({
     };
     setEditing(null);
     setDraft(persona);
+    setScopeOpen(false);
   };
 
   const beginEdit = (persona: PersonaEntry) => {
@@ -72,6 +103,7 @@ export function PersonasPane({
   const close = () => {
     setEditing(null);
     setDraft(null);
+    setScopeOpen(false);
   };
 
   const save = async () => {
@@ -215,20 +247,51 @@ export function PersonasPane({
                   onChange={(event) => setDraft({ ...draft, name: event.target.value })}
                 />
               </label>
-              <label>
+              <div className="lunac-settings-field">
                 <span>作用域</span>
-                <select
-                  aria-label="人格作用域"
-                  value={draft.scope}
-                  onChange={(event) =>
-                    setDraft({ ...draft, scope: event.target.value as PersonaScope })
-                  }
-                >
-                  <option value="ai">AI</option>
-                  <option value="pet">桌宠</option>
-                  <option value="both">通用</option>
-                </select>
-              </label>
+                <div className="lunac-dropdown" ref={scopeRef}>
+                  <button
+                    type="button"
+                    className="lunac-dropdown__trigger"
+                    aria-label="人格作用域"
+                    aria-haspopup="listbox"
+                    aria-expanded={scopeOpen}
+                    onClick={() => setScopeOpen((value) => !value)}
+                  >
+                    <span>{SCOPE_LABEL[draft.scope]}</span>
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M6 9l6 6 6-6" />
+                    </svg>
+                  </button>
+                  {scopeOpen ? (
+                    <ul className="lunac-dropdown__menu" role="listbox" aria-label="人格作用域">
+                      {SCOPE_OPTIONS.map((option) => (
+                        <li
+                          key={option.id}
+                          role="option"
+                          aria-selected={draft.scope === option.id}
+                          tabIndex={0}
+                          className="lunac-dropdown__option"
+                          data-active={draft.scope === option.id ? "true" : "false"}
+                          onClick={() => {
+                            setDraft({ ...draft, scope: option.id });
+                            setScopeOpen(false);
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter" || event.key === " ") {
+                              event.preventDefault();
+                              setDraft({ ...draft, scope: option.id });
+                              setScopeOpen(false);
+                            }
+                          }}
+                        >
+                          {option.label}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </div>
+              </div>
             </div>
             <textarea
               className="lunac-personas__prompt"

@@ -9,9 +9,18 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Map, Value};
 
 use super::{body_json, Response};
+use lunac_core::paths;
 
+/// R2：代理状态只写 `state/proxy/proxy-state.json`。
 fn state_path(root: &Path) -> PathBuf {
-    root.join("ModuleData").join("proxy").join("proxy-state.json")
+    paths::proxy_state_path(root)
+}
+
+/// 旧位置只做一次性只读回退；迁移本体在 `migration.rs`。
+fn legacy_state_path(root: &Path) -> PathBuf {
+    paths::legacy_module_data_dir(root)
+        .join("proxy")
+        .join("proxy-state.json")
 }
 
 fn default_state() -> Value {
@@ -43,7 +52,9 @@ fn default_state() -> Value {
 }
 
 fn load_state(root: &Path) -> Value {
-    let raw = std::fs::read_to_string(state_path(root)).ok();
+    let raw = std::fs::read_to_string(state_path(root))
+        .ok()
+        .or_else(|| std::fs::read_to_string(legacy_state_path(root)).ok());
     match raw.and_then(|text| serde_json::from_str::<Value>(&text).ok()) {
         Some(Value::Object(map)) => {
             let mut state = default_state();
@@ -77,6 +88,7 @@ fn merge_object(target: &mut Map<String, Value>, patch: &Map<String, Value>) {
 }
 
 /// Split pasted subscription / share-link text into non-empty unique lines.
+#[cfg(test)]
 pub fn parse_proxy_links(text: &str) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     text.lines()

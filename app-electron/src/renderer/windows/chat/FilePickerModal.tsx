@@ -16,6 +16,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { daemonPostJson, loadDaemonPickerEntries } from "../../api/daemonBridge";
 import "../../styles/filePicker.css";
 
 export interface FilePickerEntry {
@@ -53,6 +54,10 @@ export interface FilePickerModalProps {
   directoryMode?: boolean;
   /** Native folder/file dialog mode used after a system-permission failure. */
   pickMode?: "file" | "directory";
+  /** Overrides the primary confirm label (e.g. "添加"). */
+  primaryActionLabel?: string;
+  /** Hides the extra "选择当前文件夹" action so the footer keeps two buttons. */
+  hideChooseCurrentButton?: boolean;
 }
 
 const IMAGE_EXT = ["png", "jpg", "jpeg", "bmp", "webp", "gif", "ico"];
@@ -197,35 +202,38 @@ interface DaemonResponse {
 
 /**
  * Minimal daemon bridge for the picker's own actions (open / reveal / copy /
- * move / delete / native pick). It prefers the injected Electron client and
- * falls back to `fetch` so the component stays usable in a plain browser tab.
+ * move / delete / native pick). It rides `daemonBridge`, so a packaged window
+ * resolves the loopback handshake and sends the Bearer token instead of a bare
+ * relative `fetch`.
  */
 async function postDaemon(
   route: string,
   body: Record<string, unknown>,
 ): Promise<DaemonResponse> {
-  const host = window.lunac as
-    | { postJson?: <T>(route: string, body: unknown) => Promise<T> }
-    | undefined;
-  if (host?.postJson) {
-    const result = await host.postJson<DaemonResponse>(route, body);
-    return result ?? { ok: true };
-  }
-  const response = await fetch(route, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  let payload: DaemonResponse = {};
   try {
-    payload = (await response.json()) as DaemonResponse;
-  } catch {
-    payload = {};
+    const payload = await daemonPostJson<DaemonResponse>(route, body);
+    return payload ?? { ok: true };
+  } catch (cause) {
+    // Non-2xx answers stay ordinary `{ok:false}` results so the caller's
+    // PERMISSION_DENIED / 403 handling keeps working unchanged.
+    const status =
+      typeof (cause as { status?: unknown }).status === "number"
+        ? ((cause as { status: number }).status)
+        : undefined;
+    const body = (cause as { body?: unknown }).body;
+    const payload =
+      body && typeof body === "object" ? (body as DaemonResponse) : ({} as DaemonResponse);
+    if (status === undefined) {
+      throw cause;
+    }
+    const code =
+      (typeof (cause as { code?: unknown }).code === "string"
+        ? (cause as { code: string }).code
+        : undefined) ??
+      payload.code ??
+      "HTTP_ERROR";
+    return { ...payload, ok: false, status, code };
   }
-  if (!response.ok) {
-    return { ...payload, ok: false, status: response.status, code: payload.code ?? "HTTP_ERROR" };
-  }
-  return payload;
 }
 
 function joinPath(dir: string, name: string): string {
@@ -515,13 +523,15 @@ export function FilePickerModal({
   title: _title,
   initialPath = "",
   quickPaths = [],
-  loadEntries,
+  loadEntries = loadDaemonPickerEntries,
   onClose,
   onAttach,
   multiSelect = true,
   allowFolders = true,
   directoryMode = false,
   pickMode,
+  primaryActionLabel,
+  hideChooseCurrentButton = false,
 }: FilePickerModalProps) {
   const [tabs, setTabs] = useState<ExplorerTab[]>(() => [
     { id: 1, path: normalizeDisplayPath(initialPath), history: [] },
@@ -938,11 +948,25 @@ export function FilePickerModal({
     const picked = [...selected.values()];
     const target = picked.length > 0 ? picked : activeEntry ? [activeEntry] : [];
     if (target.length === 0) {
+      // Folder-only flow: an empty selection means "this folder".
+      if (directoryMode && hideChooseCurrentButton && path) {
+        const parts = splitPath(path);
+        onAttach([{ name: parts[parts.length - 1] ?? path, path, isDir: true }]);
+        onClose();
+      }
       return;
     }
     onAttach(target);
     onClose();
-  }, [activeEntry, onAttach, onClose, selected]);
+  }, [
+    activeEntry,
+    directoryMode,
+    hideChooseCurrentButton,
+    onAttach,
+    onClose,
+    path,
+    selected,
+  ]);
 
   const selectAll = useCallback(() => {
     setSelected(new Map(entries.map((entry) => [entry.path, entry])));
@@ -1140,7 +1164,12 @@ export function FilePickerModal({
   const heading = _title ?? (directoryMode ? "选择项目目录" : "添加文件或图片");
   const typeLabel = (FILE_TYPES.find((item) => item.key === typeKey) ?? FILE_TYPES[0]).label;
   const statusText = `已选择 ${selected.size} 项`;
-  const primaryLabel = directoryMode ? "选择此文件夹" : "选择文件";
+  const primaryLabel = primaryActionLabel || (directoryMode ? "选择此文件夹" : "选择文件");
+  const allowCurrentFolder = Boolean(directoryMode && path && !hideChooseCurrentButton);
+  const primaryDisabled =
+    directoryMode && hideChooseCurrentButton
+      ? selected.size === 0 && !activeEntry && !path
+      : selected.size === 0 && !activeEntry;
   const displayPath = normalizeDisplayPath(path);
 
   const rows: React.ReactNode[] = [];
@@ -1227,7 +1256,7 @@ export function FilePickerModal({
   return (
     <div className="lunac-v2-modal-backdrop lunac-file-picker__backdrop" data-testid="file-picker-backdrop" onClick={onClose}>
       <div
-        className="lunac-v2-modal lunac-file-picker"
+        className="lunac-v2-modal lunac-file-picker__dialog lunac-file-picker"
         role="dialog"
         aria-modal="true"
         aria-label={heading}
@@ -1574,7 +1603,7 @@ export function FilePickerModal({
           <span className="lunac-file-picker__selection">{statusText}</span>
           {notice ? <span className="lunac-file-picker__stats">{notice}</span> : null}
           <span className="lunac-file-picker__spacer" />
-          {directoryMode && path ? (
+          {allowCurrentFolder ? (
             <button
               type="button"
               className="lunac-file-picker__attach"
@@ -1598,7 +1627,7 @@ export function FilePickerModal({
           <button
             type="button"
             className="lunac-file-picker__primary"
-            disabled={selected.size === 0 && !activeEntry}
+            disabled={primaryDisabled}
             onClick={confirm}
           >
             {primaryLabel}

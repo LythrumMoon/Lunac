@@ -15,6 +15,7 @@ mod win {
     use std::cell::RefCell;
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::thread;
 
@@ -25,18 +26,9 @@ mod win {
         PRODUCT_NAME, PRODUCT_VERSION, UPSTREAM_EXTENSIONS,
     };
     use serde_json::{json, Value};
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER,
-        COINIT_APARTMENTTHREADED,
-    };
-    use windows::Win32::UI::Shell::{
-        FileOpenDialog, IFileOpenDialog, IShellItem, IShellLinkW, SHCreateItemFromParsingName,
-        SHGetKnownFolderPath, ShellLink, FOLDERID_Desktop, FOLDERID_Programs, FOS_FORCEFILESYSTEM,
-        FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, KF_FLAG_DEFAULT, SIGDN_FILESYSPATH,
-    };
     use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2, ICoreWebView2Controller, ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,
-        ICoreWebView2Environment,
+        ICoreWebView2, ICoreWebView2Controller,
+        ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler, ICoreWebView2Environment,
     };
     use webview2_com::{
         CoTaskMemPWSTR, CreateCoreWebView2ControllerCompletedHandler,
@@ -48,6 +40,10 @@ mod win {
     };
     use windows::Win32::Graphics::Gdi;
     use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     use windows::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
@@ -55,11 +51,17 @@ mod win {
         REG_SZ,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+    use windows::Win32::UI::Shell::{
+        FOLDERID_Desktop, FOLDERID_Programs, FileOpenDialog, IFileOpenDialog, IShellItem,
+        IShellLinkW, SHCreateItemFromParsingName, SHGetKnownFolderPath, ShellLink,
+        FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, KF_FLAG_DEFAULT,
+        SIGDN_FILESYSPATH,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
         GetMessageW, GetSystemMetrics, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
-        SendMessageW, SetTimer, ShowWindow, TranslateMessage, HTCAPTION, IDC_ARROW,
-        MSG, SM_CXSCREEN, SM_CYSCREEN, SW_MINIMIZE, SW_SHOW, WM_APP, WM_CLOSE, WM_DESTROY,
+        SendMessageW, SetTimer, ShowWindow, TranslateMessage, HTCAPTION, IDC_ARROW, MSG,
+        SM_CXSCREEN, SM_CYSCREEN, SW_MINIMIZE, SW_SHOW, WM_APP, WM_CLOSE, WM_DESTROY,
         WM_NCLBUTTONDOWN, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_POPUP,
     };
 
@@ -80,6 +82,11 @@ mod win {
     thread_local! {
         static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
     }
+
+    /// Guards `drain_events` against re-entrancy: WebView2/COM can pump the
+    /// Win32 message queue while a post is in flight, which would otherwise
+    /// nest `drain_events` and panic on the `HOST` `RefCell`.
+    static DRAINING: AtomicBool = AtomicBool::new(false);
 
     enum HostEvent {
         Message(Value),
@@ -110,11 +117,6 @@ mod win {
     }
 
     impl Host {
-        fn post(&self, value: &Value) {
-            let text = HSTRING::from(value.to_string());
-            let _ = unsafe { self.webview.PostWebMessageAsJson(&text) };
-        }
-
         fn state_message(&self) -> Value {
             let mode = detect_mode(&self.root);
             let preserved = preserved_data(&self.root);
@@ -145,10 +147,14 @@ mod win {
                 },
             })
         }
+    }
 
-        fn send_state(&self) {
-            self.post(&self.state_message());
-        }
+    /// Post a message to the WebView without touching `HOST`. The caller must
+    /// have already dropped every `RefCell` borrow: COM may re-enter
+    /// `window_proc` synchronously.
+    fn post_to(webview: &ICoreWebView2, value: &Value) {
+        let text = HSTRING::from(value.to_string());
+        let _ = unsafe { webview.PostWebMessageAsJson(&text) };
     }
 
     fn extension_json(choice: &ExtensionChoice) -> Value {
@@ -164,8 +170,7 @@ mod win {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
         let hinstance = unsafe {
-            GetModuleHandleW(None)
-                .map_err(|error| format!("GetModuleHandleW: {error}"))?
+            GetModuleHandleW(None).map_err(|error| format!("GetModuleHandleW: {error}"))?
         };
         let cursor = unsafe {
             LoadCursorW(None, IDC_ARROW).map_err(|error| format!("LoadCursorW: {error}"))?
@@ -249,9 +254,8 @@ mod win {
                         let text = CoTaskMemPWSTR::from(raw).to_string();
                         if let Ok(value) = serde_json::from_str::<Value>(&text) {
                             let _ = tx.send(HostEvent::Message(value));
-                            let _ = unsafe {
-                                PostMessageW(Some(hwnd), WM_APP, WPARAM(0), LPARAM(0))
-                            };
+                            let _ =
+                                unsafe { PostMessageW(Some(hwnd), WM_APP, WPARAM(0), LPARAM(0)) };
                         }
                     }
                 }
@@ -297,9 +301,8 @@ mod win {
                 Box::new(create_environment),
                 Box::new(move |error, environment| {
                     error?;
-                    let _ = tx.send(
-                        environment.ok_or_else(|| windows::core::Error::from(E_POINTER)),
-                    );
+                    let _ =
+                        tx.send(environment.ok_or_else(|| windows::core::Error::from(E_POINTER)));
                     Ok(())
                 }),
             )
@@ -356,13 +359,12 @@ mod win {
                     .ok()
                     .map_err(webview2_com::Error::WindowsError);
             }
-            if let Some(proc) =
-                GetProcAddress(module, PCSTR(c"CreateCoreWebView2Environment".as_ptr() as *const u8))
-            {
+            if let Some(proc) = GetProcAddress(
+                module,
+                PCSTR(c"CreateCoreWebView2Environment".as_ptr() as *const u8),
+            ) {
                 let create: CreateEnvironmentFn = std::mem::transmute(proc);
-                return create(raw)
-                    .ok()
-                    .map_err(webview2_com::Error::WindowsError);
+                return create(raw).ok().map_err(webview2_com::Error::WindowsError);
             }
         }
         Err(webview2_com::Error::CallbackError(
@@ -403,11 +405,14 @@ mod win {
     ) -> LRESULT {
         match message {
             WM_SIZE => {
-                HOST.with(|cell| {
-                    if let Some(host) = cell.borrow().as_ref() {
-                        resize_webview(hwnd, &host.controller);
-                    }
+                let controller = HOST.with(|cell| {
+                    cell.try_borrow()
+                        .ok()
+                        .and_then(|host| host.as_ref().map(|host| host.controller.clone()))
                 });
+                if let Some(controller) = controller {
+                    resize_webview(hwnd, &controller);
+                }
                 LRESULT(0)
             }
             WM_APP | WM_TIMER => {
@@ -427,8 +432,21 @@ mod win {
     }
 
     fn drain_events() {
+        if DRAINING.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        struct DrainGuard;
+        impl Drop for DrainGuard {
+            fn drop(&mut self) {
+                DRAINING.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = DrainGuard;
+
         let events: Vec<HostEvent> = HOST.with(|cell| {
-            let host = cell.borrow();
+            let Ok(host) = cell.try_borrow() else {
+                return Vec::new();
+            };
             let Some(host) = host.as_ref() else {
                 return Vec::new();
             };
@@ -446,30 +464,46 @@ mod win {
                     status,
                     message,
                 } => {
-                    HOST.with(|cell| {
-                        if let Some(host) = cell.borrow().as_ref() {
-                            host.post(&json!({
+                    let webview = HOST.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|host| host.as_ref().map(|host| host.webview.clone()))
+                    });
+                    if let Some(webview) = webview {
+                        post_to(
+                            &webview,
+                            &json!({
                                 "type": "progress",
                                 "step": step,
                                 "status": status,
                                 "message": message,
-                            }));
-                        }
-                    });
+                            }),
+                        );
+                    }
                 }
                 HostEvent::Done { ok, error, launch } => {
-                    HOST.with(|cell| {
-                        if let Some(host) = cell.borrow_mut().as_mut() {
-                            host.installing = false;
-                            host.launch = launch.clone();
-                            host.post(&json!({
+                    // Update the state under a short borrow, then release it
+                    // before the COM call.
+                    let webview = HOST.with(|cell| {
+                        let Ok(mut host) = cell.try_borrow_mut() else {
+                            return None;
+                        };
+                        let host = host.as_mut()?;
+                        host.installing = false;
+                        host.launch = launch.clone();
+                        Some(host.webview.clone())
+                    });
+                    if let Some(webview) = webview {
+                        post_to(
+                            &webview,
+                            &json!({
                                 "type": "done",
                                 "ok": ok,
                                 "error": error,
                                 "launch": launch,
-                            }));
-                        }
-                    });
+                            }),
+                        );
+                    }
                 }
             }
         }
@@ -479,17 +513,20 @@ mod win {
         let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
         match kind {
             "ready" | "refresh" => {
-                HOST.with(|cell| {
-                    if let Some(host) = cell.borrow().as_ref() {
-                        host.send_state();
-                    }
+                let snapshot = HOST.with(|cell| {
+                    let host = cell.try_borrow().ok()?;
+                    let host = host.as_ref()?;
+                    Some((host.webview.clone(), host.state_message()))
                 });
+                if let Some((webview, state)) = snapshot {
+                    post_to(&webview, &state);
+                }
             }
             "pick-dir" => {
                 let current = HOST.with(|cell| {
-                    cell.borrow()
-                        .as_ref()
-                        .map(|host| host.root.display().to_string())
+                    cell.try_borrow()
+                        .ok()
+                        .and_then(|host| host.as_ref().map(|host| host.root.display().to_string()))
                         .unwrap_or_default()
                 });
                 let Some(picked) = pick_folder(&current) else {
@@ -499,12 +536,15 @@ mod win {
                 if root.is_empty() {
                     return;
                 }
-                HOST.with(|cell| {
-                    if let Some(host) = cell.borrow_mut().as_mut() {
-                        host.root = PathBuf::from(root);
-                        host.send_state();
-                    }
+                let snapshot = HOST.with(|cell| {
+                    let mut host = cell.try_borrow_mut().ok()?;
+                    let host = host.as_mut()?;
+                    host.root = PathBuf::from(&root);
+                    Some((host.webview.clone(), host.state_message()))
                 });
+                if let Some((webview, state)) = snapshot {
+                    post_to(&webview, &state);
+                }
             }
             "set-root" => {
                 let root = value
@@ -515,192 +555,235 @@ mod win {
                 if root.is_empty() {
                     return;
                 }
-                HOST.with(|cell| {
-                    if let Some(host) = cell.borrow_mut().as_mut() {
-                        host.root = PathBuf::from(root);
-                        host.send_state();
-                    }
+                let snapshot = HOST.with(|cell| {
+                    let mut host = cell.try_borrow_mut().ok()?;
+                    let host = host.as_mut()?;
+                    host.root = PathBuf::from(&root);
+                    Some((host.webview.clone(), host.state_message()))
                 });
+                if let Some((webview, state)) = snapshot {
+                    post_to(&webview, &state);
+                }
             }
             "install" => {
                 let options = value.get("options").cloned().unwrap_or(Value::Null);
-                HOST.with(|cell| {
-                    if let Some(host) = cell.borrow_mut().as_mut() {
-                        if !host.installing {
-                            host.installing = true;
-                            start_install(host, &options);
-                        }
+                // Mark installing and take everything the worker needs under a
+                // short borrow; spawning must not happen while HOST is locked.
+                let start = HOST.with(|cell| {
+                    let mut host = cell.try_borrow_mut().ok()?;
+                    let host = host.as_mut()?;
+                    if host.installing {
+                        return None;
                     }
+                    host.installing = true;
+                    Some((host.root.clone(), host.payload.clone(), host.tx.clone()))
                 });
+                if let Some((root, payload, tx)) = start {
+                    start_install(root, payload, tx, &options);
+                }
             }
             "launch" => {
                 let target = HOST.with(|cell| {
-                    cell.borrow()
-                        .as_ref()
-                        .map(|host| host.launch.clone())
-                        .unwrap_or_default()
+                    let host = cell.try_borrow().ok()?;
+                    let host = host.as_ref()?;
+                    Some((host.launch.clone(), host.hwnd))
                 });
+                let Some((target, hwnd)) = target else {
+                    return;
+                };
                 if !target.is_empty() {
                     let _ = std::process::Command::new(&target)
                         .current_dir(Path::new(&target).parent().unwrap_or(Path::new(".")))
                         .creation_flags(CREATE_NO_WINDOW)
                         .spawn();
                 }
-                HOST.with(|cell| {
-                    if let Some(host) = cell.borrow().as_ref() {
-                        let _ = unsafe { DestroyWindow(host.hwnd) };
-                    }
-                });
+                let _ = unsafe { DestroyWindow(hwnd) };
             }
             "close" => {
-                HOST.with(|cell| {
-                    if let Some(host) = cell.borrow().as_ref() {
-                        let _ = unsafe { DestroyWindow(host.hwnd) };
-                    }
+                let hwnd = HOST.with(|cell| {
+                    cell.try_borrow()
+                        .ok()
+                        .and_then(|host| host.as_ref().map(|host| host.hwnd))
                 });
+                if let Some(hwnd) = hwnd {
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                }
             }
             "minimize" => {
-                HOST.with(|cell| {
-                    if let Some(host) = cell.borrow().as_ref() {
-                        let _ = unsafe { ShowWindow(host.hwnd, SW_MINIMIZE) };
-                    }
+                let hwnd = HOST.with(|cell| {
+                    cell.try_borrow()
+                        .ok()
+                        .and_then(|host| host.as_ref().map(|host| host.hwnd))
                 });
+                if let Some(hwnd) = hwnd {
+                    let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+                }
             }
             "drag" => {
-                HOST.with(|cell| {
-                    if let Some(host) = cell.borrow().as_ref() {
-                        let _ = unsafe { ReleaseCapture() };
-                        unsafe {
-                            SendMessageW(
-                                host.hwnd,
-                                WM_NCLBUTTONDOWN,
-                                Some(WPARAM(HTCAPTION as usize)),
-                                Some(LPARAM(0)),
-                            );
-                        }
-                    }
+                let hwnd = HOST.with(|cell| {
+                    cell.try_borrow()
+                        .ok()
+                        .and_then(|host| host.as_ref().map(|host| host.hwnd))
                 });
+                if let Some(hwnd) = hwnd {
+                    let _ = unsafe { ReleaseCapture() };
+                    unsafe {
+                        SendMessageW(
+                            hwnd,
+                            WM_NCLBUTTONDOWN,
+                            Some(WPARAM(HTCAPTION as usize)),
+                            Some(LPARAM(0)),
+                        );
+                    }
+                }
             }
             _ => {}
         }
     }
 
-    fn start_install(host: &Host, raw: &Value) {
+    fn start_install(
+        default_root: PathBuf,
+        payload: Option<PathBuf>,
+        tx: Sender<HostEvent>,
+        raw: &Value,
+    ) {
         let root = PathBuf::from(
             raw.get("root")
                 .and_then(Value::as_str)
                 .filter(|value| !value.trim().is_empty())
                 .map(normalize_root)
-                .unwrap_or_else(|| host.root.display().to_string()),
+                .unwrap_or_else(|| default_root.display().to_string()),
         );
-        let payload = host.payload.clone();
-        let tx = host.tx.clone();
         let options = InstallOptions::from_json(raw);
         thread::spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            }
-            let progress = |step: usize, status: &'static str, message: &str| {
-                let _ = tx.send(HostEvent::Progress {
-                    step,
-                    status,
-                    message: message.to_string(),
-                });
-            };
-            progress(0, "running", "正在停止目标目录中的 Lunac 进程");
-            let stopped = terminate_processes(&root);
-            progress(
-                0,
-                "done",
-                if stopped.is_empty() {
-                    "没有正在运行的进程"
-                } else {
-                    "已停止旧进程"
+            // A panic here used to kill the whole GUI. Turn it into a normal
+            // `Done { ok: false }` event instead.
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || -> Result<String, String> {
+                    unsafe {
+                        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                    }
+                    let progress = |step: usize, status: &'static str, message: &str| {
+                        let _ = tx.send(HostEvent::Progress {
+                            step,
+                            status,
+                            message: message.to_string(),
+                        });
+                    };
+                    let result = (|| -> Result<String, String> {
+                        progress(0, "running", "正在停止目标目录中的 Lunac 进程");
+                        let stopped = terminate_processes(&root);
+                        progress(
+                            0,
+                            "done",
+                            if stopped.is_empty() {
+                                "没有正在运行的进程"
+                            } else {
+                                "已停止旧进程"
+                            },
+                        );
+
+                        progress(1, "running", "正在创建 CMD-091 五桶目录");
+                        ensure_layout(&root).map_err(|error| format!("create layout: {error}"))?;
+                        progress(1, "done", "五桶目录已就绪");
+
+                        progress(
+                            2,
+                            "running",
+                            "正在迁移 resources/{cache,state} 并清理旧 agent.exe",
+                        );
+                        let migration = migrate_legacy(&root)
+                            .map_err(|error| format!("migrate layout: {error}"))?;
+                        progress(
+                            2,
+                            "done",
+                            &format!(
+                                "迁移 {} 个文件，保留 {} 个，旧 agent.exe: {}",
+                                migration.moved.len(),
+                                migration.skipped.len(),
+                                if migration.removed_agent_exe {
+                                    "已删除"
+                                } else {
+                                    "无"
+                                }
+                            ),
+                        );
+
+                        progress(3, "running", "正在解压程序文件");
+                        let payload_report = install_payload(&root, payload.as_deref())?;
+                        progress(
+                            3,
+                            "done",
+                            &format!(
+                                "已写入 {} 个文件，保护 {} 个文件",
+                                payload_report.files,
+                                payload_report.protected.len()
+                            ),
+                        );
+
+                        progress(4, "running", "正在写入初始偏好与 pending-install.json");
+                        let prefs = Preferences {
+                            hotkey: options.hotkey.clone(),
+                            mascot_mode: options.mascot.clone(),
+                            search_engine: options.search.clone(),
+                        };
+                        write_preferences(&root, &prefs)
+                            .map_err(|error| format!("write preferences: {error}"))?;
+                        write_pending_install(&root, &options.extensions)
+                            .map_err(|error| format!("write pending-install.json: {error}"))?;
+                        progress(4, "done", "偏好与待安装扩展清单已写入");
+
+                        progress(5, "running", "正在创建快捷方式与卸载项");
+                        let uninstall = root.join("uninstall.ps1");
+                        std::fs::write(&uninstall, uninstall_script())
+                            .map_err(|error| format!("write uninstall.ps1: {error}"))?;
+                        create_shortcuts(
+                            &root,
+                            options.desktop_shortcut,
+                            options.start_menu_shortcut,
+                        )?;
+                        write_uninstall_entry(&root, !options.keep_user_data)?;
+                        if options.auto_start {
+                            set_auto_start(&root, true)?;
+                        }
+                        progress(5, "done", "快捷方式与卸载项已创建");
+
+                        let launch = root.join("Lunac.exe");
+                        Ok(if launch.is_file() {
+                            launch.display().to_string()
+                        } else {
+                            String::new()
+                        })
+                    })();
+
+                    unsafe {
+                        windows::Win32::System::Com::CoUninitialize();
+                    }
+                    result
                 },
-            );
+            ));
 
-            let result = (|| -> Result<String, String> {
-                progress(1, "running", "正在创建 CMD-091 五桶目录");
-                ensure_layout(&root).map_err(|error| format!("create layout: {error}"))?;
-                progress(1, "done", "五桶目录已就绪");
-
-                progress(2, "running", "正在迁移 resources/{cache,state} 并清理旧 agent.exe");
-                let migration =
-                    migrate_legacy(&root).map_err(|error| format!("migrate layout: {error}"))?;
-                progress(
-                    2,
-                    "done",
-                    &format!(
-                        "迁移 {} 个文件，保留 {} 个，旧 agent.exe: {}",
-                        migration.moved.len(),
-                        migration.skipped.len(),
-                        if migration.removed_agent_exe { "已删除" } else { "无" }
-                    ),
-                );
-
-                progress(3, "running", "正在解压程序文件");
-                let payload_report = install_payload(&root, payload.as_deref())?;
-                progress(
-                    3,
-                    "done",
-                    &format!(
-                        "已写入 {} 个文件，保护 {} 个文件",
-                        payload_report.files,
-                        payload_report.protected.len()
-                    ),
-                );
-
-                progress(4, "running", "正在写入初始偏好与 pending-install.json");
-                let prefs = Preferences {
-                    hotkey: options.hotkey.clone(),
-                    mascot_mode: options.mascot.clone(),
-                    search_engine: options.search.clone(),
-                };
-                write_preferences(&root, &prefs)
-                    .map_err(|error| format!("write preferences: {error}"))?;
-                write_pending_install(&root, &options.extensions)
-                    .map_err(|error| format!("write pending-install.json: {error}"))?;
-                progress(4, "done", "偏好与待安装扩展清单已写入");
-
-                progress(5, "running", "正在创建快捷方式与卸载项");
-                let uninstall = root.join("uninstall.ps1");
-                std::fs::write(&uninstall, uninstall_script())
-                    .map_err(|error| format!("write uninstall.ps1: {error}"))?;
-                create_shortcuts(&root, options.desktop_shortcut, options.start_menu_shortcut)?;
-                write_uninstall_entry(&root, !options.keep_user_data)?;
-                if options.auto_start {
-                    set_auto_start(&root, true)?;
-                }
-                progress(5, "done", "快捷方式与卸载项已创建");
-
-                let launch = root.join("Lunac.exe");
-                Ok(if launch.is_file() {
-                    launch.display().to_string()
-                } else {
-                    String::new()
-                })
-            })();
-
-            unsafe {
-                windows::Win32::System::Com::CoUninitialize();
-            }
-            match result {
-                Ok(launch) => {
-                    let _ = tx.send(HostEvent::Done {
-                        ok: true,
-                        error: String::new(),
-                        launch,
-                    });
-                }
-                Err(error) => {
-                    let _ = tx.send(HostEvent::Done {
-                        ok: false,
-                        error,
-                        launch: String::new(),
-                    });
-                }
-            }
+            let (ok, error, launch) = match outcome {
+                Ok(Ok(launch)) => (true, String::new(), launch),
+                Ok(Err(error)) => (false, error, String::new()),
+                Err(payload) => (
+                    false,
+                    format!("安装失败（线程异常）：{}", panic_text(payload.as_ref())),
+                    String::new(),
+                ),
+            };
+            let _ = tx.send(HostEvent::Done { ok, error, launch });
         });
+    }
+
+    fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+        if let Some(text) = payload.downcast_ref::<&str>() {
+            (*text).to_string()
+        } else if let Some(text) = payload.downcast_ref::<String>() {
+            text.clone()
+        } else {
+            "未知错误".to_string()
+        }
     }
 
     #[derive(Debug, Clone)]
@@ -879,9 +962,10 @@ mod win {
     /// `current` or its nearest existing parent. `None` means the user cancelled.
     fn pick_folder(current: &str) -> Option<String> {
         unsafe {
-            let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
-                .map_err(|error| format!("IFileOpenDialog: {error}"))
-                .ok()?;
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|error| format!("IFileOpenDialog: {error}"))
+                    .ok()?;
             let options = dialog.GetOptions().ok()?;
             dialog
                 .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
@@ -953,7 +1037,10 @@ mod win {
         let text = if let Some(rest) = text.strip_prefix('"') {
             rest.split('"').next().unwrap_or_default().to_string()
         } else {
-            text.split_whitespace().next().unwrap_or_default().to_string()
+            text.split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_string()
         };
         let text = strip_verbatim(&text);
         if text.is_empty() {
@@ -969,15 +1056,7 @@ mod win {
         unsafe {
             let mut key = HKEY::default();
             let subkey_wide = HSTRING::from(subkey);
-            if RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                &subkey_wide,
-                None,
-                KEY_READ,
-                &mut key,
-            )
-            .is_err()
-            {
+            if RegOpenKeyExW(HKEY_CURRENT_USER, &subkey_wide, None, KEY_READ, &mut key).is_err() {
                 return None;
             }
             let name_wide = HSTRING::from(name);
@@ -1028,9 +1107,7 @@ mod win {
         if let Some(path) = registry_install_location() {
             return Some(path);
         }
-        let local_app_data = std::env::var("LOCALAPPDATA")
-            .ok()
-            .map(PathBuf::from);
+        let local_app_data = std::env::var("LOCALAPPDATA").ok().map(PathBuf::from);
         let candidates = discovery_candidates(&logical_drives(), local_app_data.as_deref());
         pick_install(&candidates)
     }
@@ -1040,13 +1117,21 @@ mod win {
         let script = format!(
             "$root = '{root}'; \
              $names = @('Lunac.exe','lunac-daemon.exe','agent.exe'); \
-             $stopped = @(); \
-             Get-CimInstance Win32_Process | Where-Object {{ \
+             $isTarget = {{ \
                  $names -contains $_.Name -and $_.ExecutablePath -and \
                  $_.ExecutablePath.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) \
-             }} | ForEach-Object {{ \
+             }}; \
+             $stopped = @(); \
+             Get-CimInstance Win32_Process | Where-Object $isTarget | ForEach-Object {{ \
                  $stopped += $_.Name; \
                  Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue \
+             }}; \
+             $deadline = [DateTime]::UtcNow.AddMilliseconds(1500); \
+             while ([DateTime]::UtcNow -lt $deadline) {{ \
+                 $alive = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | \
+                     Where-Object $isTarget); \
+                 if ($alive.Count -eq 0) {{ break }}; \
+                 Start-Sleep -Milliseconds 150 \
              }}; \
              $stopped"
         );
@@ -1079,11 +1164,7 @@ mod win {
         }
     }
 
-    fn create_shortcuts(
-        root: &Path,
-        desktop: bool,
-        start_menu: bool,
-    ) -> Result<(), String> {
+    fn create_shortcuts(root: &Path, desktop: bool, start_menu: bool) -> Result<(), String> {
         let target = root.join("Lunac.exe");
         if !target.is_file() {
             return Ok(());
@@ -1151,15 +1232,29 @@ mod win {
 
     fn set_auto_start(root: &Path, enabled: bool) -> Result<(), String> {
         let key = r"Software\Microsoft\Windows\CurrentVersion\Run";
+        // v2 的双路径：HKCU Run 保底（无管理员权限也能成功），计划任务（登录即触发，
+        // 比 Run 早约 60 秒）。后者需要管理员权限；安装器不是提权进程时失败也不影响
+        // 「已开启」—— 这正是 v-2 `auto_start.rs::enable()` 的同口径行为。
+        let cmd = format!("\"{}\" --background", root.join("Lunac.exe").display());
         if enabled {
-            set_registry(
-                key,
-                "Lunac",
-                &format!("\"{}\"", root.join("Lunac.exe").display()),
-            )
+            set_registry(key, "Lunac", &cmd)?;
+            run_schtasks(&["/create", "/tn", "Lunac", "/tr", &cmd, "/sc", "onlogon", "/f"]);
+            Ok(())
         } else {
-            delete_registry_value(key, "Lunac")
+            let result = delete_registry_value(key, "Lunac");
+            run_schtasks(&["/delete", "/tn", "Lunac", "/f"]);
+            result
         }
+    }
+
+    /// Best-effort `schtasks` helper. Never flashes a console and never turns a
+    /// denied request into an installer failure (the HKCU Run key is the
+    /// fallback when the installer is not elevated).
+    fn run_schtasks(args: &[&str]) {
+        let _ = std::process::Command::new("schtasks")
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
     }
 
     fn delete_registry_value(subkey: &str, name: &str) -> Result<(), String> {
@@ -1207,10 +1302,8 @@ mod win {
             }
             let name_wide = HSTRING::from(name);
             let value_wide = wide_string(value);
-            let bytes = std::slice::from_raw_parts(
-                value_wide.as_ptr() as *const u8,
-                value_wide.len() * 2,
-            );
+            let bytes =
+                std::slice::from_raw_parts(value_wide.as_ptr() as *const u8, value_wide.len() * 2);
             let status = RegSetValueExW(key, &name_wide, None, REG_SZ, Some(bytes));
             let _ = RegCloseKey(key);
             if status.0 != 0 {

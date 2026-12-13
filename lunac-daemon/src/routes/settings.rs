@@ -25,7 +25,10 @@ pub fn snapshot(root: &Path) -> Response {
         "themes": json_or_empty(&appearance::themes_json(root)),
         "systemTheme": json_or_empty(&appearance::system_theme_json()),
         "autoStart": json_or_empty(&auto_start::info_json()),
-        "hotkey": hotkey::current_combo(root),
+        // The settings window reads `snap.hotkey.combo`. This used to be the bare
+        // string, so the UI never saw the saved combo and kept showing the default
+        // one -- which then got re-saved and reset the user's real hotkey.
+        "hotkey": json!({ "combo": hotkey::current_combo(root) }),
         "chat": json_or_empty(&chat_settings::snapshot_json(root)),
     }))
 }
@@ -572,6 +575,29 @@ mod tests {
         let value = body_value(&response);
         assert_eq!(value["result"]["ok"], false);
         assert_eq!(value["result"]["category"], "invalid_url");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 「每次启动都重置唤起热键」的根因：`/api/settings` 过去把 hotkey 发成裸字符串，
+    /// 设置窗口按 `snapshot.hotkey.combo` 取值永远拿到 undefined，于是显示默认键、
+    /// 用户再点一次就把自定义键覆盖成默认键。快照必须给出与 GET /api/settings/hotkey
+    /// 一致的嵌套结构。
+    #[test]
+    fn settings_snapshot_nests_hotkey_combo_for_the_settings_window() {
+        let root = temp_root("hotkey-snapshot");
+        let response = snapshot(&root);
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let value = body_value(&response);
+        let combo = value["hotkey"]["combo"]
+            .as_str()
+            .unwrap_or_else(|| panic!("hotkey.combo missing: {}", response.body));
+        assert!(!combo.trim().is_empty());
+
+        // 存自定义键后，快照读回的必须是它，而不是默认键。
+        let saved = hotkey::set_combo(&root, "Ctrl+Shift+F9");
+        assert!(saved.is_ok(), "set_combo failed: {saved:?}");
+        let value = body_value(&snapshot(&root));
+        assert_eq!(value["hotkey"]["combo"], "Ctrl+Shift+F9");
         let _ = std::fs::remove_dir_all(&root);
     }
 

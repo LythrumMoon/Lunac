@@ -1,0 +1,15 @@
+[package]
+name = "turn-journal"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Persistent turn/run journal for Lunac M7 (SQLite, append-only events, tool idempotency)."
+
+[lib]
+name = "turn_journal"
+path = "src/lib.rs"
+
+[dependencies]
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+sha2 = "0.10"
+serde_json = "1"

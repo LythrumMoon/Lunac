@@ -25,9 +25,10 @@ function readState(storageKey: string): PersistedMusicState | null {
 
 export interface MusicQueueWindowProps {
   storageKey?: string;
+  onClose?: () => void;
 }
 
-export function MusicQueueWindow({ storageKey = MUSIC_STATE_KEY }: MusicQueueWindowProps) {
+export function MusicQueueWindow({ storageKey = MUSIC_STATE_KEY, onClose }: MusicQueueWindowProps) {
   const [state, setState] = useState<PersistedMusicState | null>(() => readState(storageKey));
 
   useEffect(() => {
@@ -77,6 +78,14 @@ export function MusicQueueWindow({ storageKey = MUSIC_STATE_KEY }: MusicQueueWin
     });
   };
 
+  const close = () => {
+    if (onClose) {
+      onClose();
+      return;
+    }
+    void window.lunac?.closeWindow?.("music-queue")?.catch(() => undefined);
+  };
+
   return (
     <aside className="lunac-queue-window" aria-label="播放队列">
       <header className="lunac-queue-window__head">
@@ -85,6 +94,18 @@ export function MusicQueueWindow({ storageKey = MUSIC_STATE_KEY }: MusicQueueWin
         <span className="lunac-queue-window__spacer" />
         <button type="button" className="lunac-queue-window__action" onClick={clear} disabled={paths.length === 0}>
           清空
+        </button>
+        <button
+          type="button"
+          className="lunac-queue-window__close"
+          aria-label="关闭播放队列"
+          title="关闭"
+          onClick={close}
+        >
+          <svg width="13" height="13" viewBox="0 0 13 13" aria-hidden="true" focusable="false">
+            <line x1="2.5" y1="2.5" x2="10.5" y2="10.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+            <line x1="10.5" y1="2.5" x2="2.5" y2="10.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+          </svg>
         </button>
       </header>
       {paths.length === 0 ? (

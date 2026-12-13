@@ -64,6 +64,134 @@ const VIEWPORT_H: f64 = 800.0;
 const MAX_REFS: usize = 120;
 /// 快照里可见文本的字符上限。
 const MAX_TEXT_CHARS: usize = 6_000;
+/// M6 host facts：每个动作一行，宿主/父代理只采信这份账本。
+const FACTS_JSONL: &str = "browser-facts.jsonl";
+
+/// `http(s)://host[:port]/...` → `scheme://host[:port]`；`file://` 归并为 `file://`。
+pub fn origin_of(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed == "about:blank" {
+        return String::new();
+    }
+    if trimmed.starts_with("file://") {
+        return "file://".to_string();
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return String::new();
+    };
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("");
+    if authority.is_empty() {
+        return String::new();
+    }
+    format!(
+        "{}://{}",
+        scheme.to_ascii_lowercase(),
+        authority.to_ascii_lowercase()
+    )
+}
+
+fn host_of_origin(origin: &str) -> String {
+    origin
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(origin)
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// M6 浏览器域名白名单。宿主可通过 `LUNAC_BROWSER_ALLOW_DOMAINS` 注入
+/// （逗号分隔，支持 `*.example.com`）；为空 = 不额外限制。
+/// 回环地址永远放行，保证本地受控测试页与 CDP 自检不受影响。
+pub fn browser_allowlist() -> Vec<String> {
+    std::env::var("LUNAC_BROWSER_ALLOW_DOMAINS")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(|item| item.trim().to_ascii_lowercase())
+                .filter(|item| !item.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 域名匹配：精确 host 或 `*.suffix`。回环 / `file://` 无条件放行。
+pub fn origin_allowed(origin: &str, allow: &[String]) -> bool {
+    if origin.is_empty() || origin == "file://" || allow.is_empty() {
+        return true;
+    }
+    let host = host_of_origin(origin);
+    if matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]") {
+        return true;
+    }
+    allow.iter().any(|entry| {
+        let entry = entry
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(entry)
+            .split(':')
+            .next()
+            .unwrap_or(entry)
+            .trim_start_matches('.');
+        if let Some(suffix) = entry.strip_prefix("*.") {
+            host == suffix || host.ends_with(&format!(".{suffix}"))
+        } else {
+            host == entry || host.ends_with(&format!(".{entry}"))
+        }
+    })
+}
+
+/// 登录 / 支付 / 人机验证页的确定性识别（标题、URL、可见文本三者取或）。
+pub fn sensitive_reason(url: &str, text: &str) -> Option<String> {
+    let url = url.to_ascii_lowercase();
+    let text = text.to_ascii_lowercase();
+    for marker in [
+        "/login", "/signin", "/sign-in", "/checkout", "/payment", "/pay", "/captcha", "/verify",
+    ] {
+        if url.contains(marker) {
+            return Some(format!("url contains {marker}"));
+        }
+    }
+    for marker in [
+        "captcha",
+        "verify you are human",
+        "i'm not a robot",
+        "i am not a robot",
+        "credit card",
+        "payment",
+        "checkout",
+        "登录",
+        "支付",
+        "验证码",
+        "人机验证",
+        "身份验证",
+    ] {
+        if text.contains(marker) {
+            return Some(format!("page contains {marker}"));
+        }
+    }
+    None
+}
+
+fn append_fact_line(path: &Path, line: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
 
 // ── session_id 校验与路径 ─────────────────────────────────────────
 
@@ -1305,6 +1433,7 @@ pub struct SessionWorker {
     cdp: Cdp,
     state: Arc<SessionState>,
     launch: Option<Launched>,
+    facts_step: u64,
 }
 
 /// 会话登记表：`session_id -> 请求通道`。
@@ -1351,6 +1480,7 @@ impl SessionWorker {
             cdp,
             state: SessionState::new(),
             launch: Some(launched),
+            facts_step: 0,
         })
     }
 
@@ -1366,7 +1496,7 @@ impl SessionWorker {
                 .map(|(name, x, y, _)| (name.clone(), *x, *y))
                 .collect(),
         );
-        Ok(json!({
+        let built = json!({
             "title": title,
             "url": url,
             "text": text,
@@ -1375,7 +1505,8 @@ impl SessionWorker {
                     "ref": name, "kind": kind, "x": x, "y": y,
                 }))
                 .collect::<Vec<_>>(),
-        }))
+        });
+        Ok(built)
     }
 
     /// 服务循环：每 ~120ms 看一眼暂停位与人接管队列，同时把 Agent 的请求做掉。
@@ -1534,16 +1665,88 @@ impl SessionWorker {
         Ok(())
     }
 
+    /// 当前页面 URL 的 origin（取不到就空串；不把 CDP 失败升级成动作失败）。
+    fn current_origin(&mut self) -> String {
+        self.cdp
+            .eval("location.href")
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .map(|url| origin_of(&url))
+            .unwrap_or_default()
+    }
+
+    /// 写一行 M6 host fact：会话目录一份，安装根 `logs/browser-facts.jsonl` 一份。
+    fn record_fact(
+        &mut self,
+        action: &str,
+        locator: &str,
+        latency_ms: u64,
+        origin: &str,
+        blocked_origin: &str,
+        handoff: &str,
+    ) {
+        self.facts_step += 1;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let fact = json!({
+            "ts_ms": now,
+            "session_id": self.session_id,
+            "step_index": self.facts_step,
+            "action": action,
+            "locator_mode": locator,
+            "step_latency_ms": latency_ms,
+            "origin": origin,
+            "blocked_origin": blocked_origin,
+            "screenshot_path": self.session.join(FRAME_JPG).display().to_string(),
+            "human_handoff_reason": handoff,
+        })
+        .to_string();
+        append_fact_line(&self.session.join(FACTS_JSONL), &fact);
+        if let Some(root) = crate::install_root_dir() {
+            append_fact_line(&root.join("logs").join(FACTS_JSONL), &fact);
+        }
+    }
+
+    /// 命中登录 / 支付 / 验证码页：立刻暂停，交还人工。
+    fn pause_for_handoff(&mut self, _reason: &str) -> Result<(), String> {
+        let path = self.session.join(CONTROL_JSON);
+        let mut control = self.control();
+        control.paused = true;
+        control.save(&path)?;
+        Ok(())
+    }
+
+    fn locator_mode(input: &Value, action: &str) -> &'static str {
+        if input.get("ref").and_then(Value::as_str).is_some() {
+            "ax_ref"
+        } else if input.get("x").and_then(Value::as_f64).is_some() || action == "click" {
+            "vision_fallback"
+        } else if matches!(action, "navigate" | "snapshot" | "start" | "wait_for") {
+            "ax_ref"
+        } else {
+            "dom"
+        }
+    }
+
     /// 处理一条 Agent 请求。
     fn handle(&mut self, input: &Value) -> Result<String, String> {
+        let started = Instant::now();
         let action = input
             .get("action")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_ascii_lowercase();
+        let mut blocked_origin = String::new();
+        let mut handoff = String::new();
+        let result = (|| -> Result<String, String> {
         match action.as_str() {
             // `start` 的会话已经由 `run` 建好（浏览器已起、CDP 已连），这里只落第一帧。
             "start" => {
+                // 重新 start 同一个 session_id 时清掉上次遗留的暂停/接管位，
+                // 否则上一次敏感页 handoff 会把新会话永久卡住。
+                let _ = Control::default().save(&self.session.join(CONTROL_JSON));
                 self.state.set_action("start");
                 let snap = refresh(self)?;
                 Ok(describe(&self.session_id, &snap, Some(self.session.clone())))
@@ -1551,6 +1754,17 @@ impl SessionWorker {
             "snapshot" => {
                 let snap = self.snapshot()?;
                 self.state.set_action("snapshot");
+                let page_url = snap.get("url").and_then(Value::as_str).unwrap_or("");
+                let text = snap.get("text").and_then(Value::as_str).unwrap_or("");
+                if let Some(reason) = sensitive_reason(page_url, text) {
+                    self.pause_for_handoff(&reason)?;
+                    handoff = reason.clone();
+                    write_manifest(&self.session, &self.session_id, &snap, &self.state, "running")?;
+                    return Ok(format!(
+                        "HUMAN_HANDOFF_REQUIRED: {reason} (session paused)\n{}",
+                        describe(&self.session_id, &snap, None)
+                    ));
+                }
                 write_manifest(&self.session, &self.session_id, &snap, &self.state, "running")?;
                 Ok(describe(&self.session_id, &snap, None))
             }
@@ -1574,6 +1788,17 @@ impl SessionWorker {
                     .and_then(Value::as_str)
                     .ok_or_else(|| "navigate 需要 url".to_string())?;
                 let url = crate::tools::normalize_url(url)?;
+                // M6：域名白名单由宿主策略注入；回环地址永远放行。
+                let target_origin = origin_of(&url);
+                let allow = browser_allowlist();
+                if !origin_allowed(&target_origin, &allow) {
+                    blocked_origin = target_origin.clone();
+                    return Err(format!(
+                        "M6 browser policy blocked origin {target_origin} \
+                         (LUNAC_BROWSER_ALLOW_DOMAINS={})",
+                        allow.join(",")
+                    ));
+                }
                 self.guard("navigate")?;
                 self.state.set_action("navigate");
                 self.cdp.call("Page.navigate", json!({ "url": url }))?;
@@ -1581,6 +1806,17 @@ impl SessionWorker {
                 // （长连接 / 广告位挂住），等事件就等于挂死。固定 600ms 后直接截图。
                 std::thread::sleep(Duration::from_millis(600));
                 let snap = refresh(self)?;
+                let page_url = snap.get("url").and_then(Value::as_str).unwrap_or("");
+                let text = snap.get("text").and_then(Value::as_str).unwrap_or("");
+                if let Some(reason) = sensitive_reason(page_url, text) {
+                    self.pause_for_handoff(&reason)?;
+                    handoff = reason.clone();
+                    return Ok(format!(
+                        "HUMAN_HANDOFF_REQUIRED: {reason} (session paused; \
+                         the user must complete it in the preview window)\n{}",
+                        describe(&self.session_id, &snap, None)
+                    ));
+                }
                 Ok(describe(&self.session_id, &snap, None))
             }
             "click" => {
@@ -1629,6 +1865,41 @@ impl SessionWorker {
                     describe(&self.session_id, &snap, None)
                 ))
             }
+            "fill" => {
+                self.guard("fill")?;
+                let raw_ref = input
+                    .get("ref")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "fill 需要 ref（来自最近一次 snapshot）".to_string())?;
+                let text = input.get("text").and_then(Value::as_str).unwrap_or("");
+                let (x, y) = self
+                    .state
+                    .lookup_ref(raw_ref)
+                    .ok_or_else(|| ref_missing(raw_ref))?;
+                dispatch_click(&mut self.cdp, x, y, "left")?;
+                std::thread::sleep(Duration::from_millis(60));
+                let literal = json!(text).to_string();
+                let script = format!(
+                    r#"(function() {{
+  const el = document.activeElement;
+  if (!el) return false;
+  const proto = el.constructor && el.constructor.prototype;
+  const setter = proto && Object.getOwnPropertyDescriptor(proto, 'value') && Object.getOwnPropertyDescriptor(proto, 'value').set;
+  if (setter) setter.call(el, {literal}); else el.value = {literal};
+  el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+  el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+  return true;
+}})()"#
+                );
+                self.cdp.eval(&script)?;
+                self.state.set_action("fill");
+                let snap = refresh(self)?;
+                Ok(format!(
+                    "filled {raw_ref} with {} chars\n{}",
+                    text.chars().count(),
+                    describe(&self.session_id, &snap, None)
+                ))
+            }
             "key" => {
                 self.guard("key")?;
                 let key = input
@@ -1666,6 +1937,56 @@ impl SessionWorker {
                 let snap = refresh(self)?;
                 Ok(format!("waited {ms} ms\n{}", describe(&self.session_id, &snap, None)))
             }
+            "wait_for" => {
+                let needle = input
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| input.get("selector").and_then(Value::as_str))
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if needle.is_empty() {
+                    return Err("wait_for 需要 text 或 selector".to_string());
+                }
+                let timeout = input
+                    .get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(5_000)
+                    .clamp(100, 15_000);
+                let deadline = Instant::now() + Duration::from_millis(timeout);
+                loop {
+                    let snap = self.snapshot()?;
+                    let text = snap.get("text").and_then(Value::as_str).unwrap_or("");
+                    let lower = needle.to_ascii_lowercase();
+                    let refs = snap
+                        .get("refs")
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items.iter().any(|item| {
+                                item.get("kind")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase()
+                                    .contains(&lower)
+                            })
+                        })
+                        .unwrap_or(false);
+                    if text.to_ascii_lowercase().contains(&lower) || refs {
+                        self.state.set_action("wait_for");
+                        let snap = refresh(self)?;
+                        return Ok(format!(
+                            "wait_for found {needle:?}\n{}",
+                            describe(&self.session_id, &snap, None)
+                        ));
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "wait_for {needle:?} timed out after {timeout} ms"
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
             // 暂停 / 接管位的写入由**宿主**负责（`lunac_cu_control`），Agent 侧这两个
             // 动作只回执 —— 它自己「继续」是合理的（用户可能只是让 Agent 等一会儿），
             // 但「接管」不该由 Agent 自己打开。
@@ -1693,11 +2014,23 @@ impl SessionWorker {
             }
             "" => Err(
                 "ComputerUse 需要 action：start / navigate / snapshot / screenshot / click / \
-                 type / key / scroll / wait / pause / resume / close"
+                 fill / type / key / scroll / wait / wait_for / pause / resume / close"
                     .to_string(),
             ),
             other => Err(format!("未知的 ComputerUse action: {other}")),
         }
+        })();
+        let origin = self.current_origin();
+        let locator = Self::locator_mode(input, &action);
+        self.record_fact(
+            &action,
+            locator,
+            started.elapsed().as_millis() as u64,
+            &origin,
+            &blocked_origin,
+            &handoff,
+        );
+        result
     }
 
     /// `ref` 优先，其次 `x, y`（clamp 到视口）。
@@ -1737,11 +2070,10 @@ fn describe(session_id: &str, summary: &Value, session: Option<PathBuf>) -> Stri
     if let Some(dir) = session {
         out.push_str(&format!("\nFrame: {}", dir.join(FRAME_JPG).display()));
     }
-    if let Some(refs) = summary.get("refs").cloned().map(|v| collect_refs(&v)) {
-        if !refs.is_empty() {
-            out.push_str("\n\nInteractive elements:\n");
-            out.push_str(&render_refs(&refs));
-        }
+    let refs = collect_refs(summary);
+    if !refs.is_empty() {
+        out.push_str("\n\nInteractive elements:\n");
+        out.push_str(&render_refs(&refs));
     }
     if !text.trim().is_empty() {
         out.push_str("\n\nVisible text:\n");
@@ -2007,6 +2339,165 @@ mod tests {
         assert!(!h1.fin && h1.opcode == OpCode::Text);
         assert!(h2.fin && h2.opcode == OpCode::Continuation);
         assert_eq!([p1, p2].concat(), b"partial");
+    }
+
+    #[test]
+    fn m6_origin_and_allowlist_are_deterministic() {
+        assert_eq!(origin_of("https://Example.com:443/a/b?q=1"), "https://example.com:443");
+        assert_eq!(origin_of("http://127.0.0.1:8765/form"), "http://127.0.0.1:8765");
+        assert_eq!(origin_of("file:///C:/tmp/a.html"), "file://");
+        assert_eq!(origin_of("about:blank"), "");
+
+        let allow = vec!["example.com".to_string(), "*.trusted.test".to_string()];
+        assert!(origin_allowed("https://example.com", &allow));
+        assert!(origin_allowed("https://api.example.com", &allow));
+        assert!(origin_allowed("https://a.trusted.test", &allow));
+        assert!(!origin_allowed("https://evil.test", &allow));
+        assert!(origin_allowed("http://127.0.0.1:9000", &allow));
+        assert!(origin_allowed("https://anything.test", &[]));
+    }
+
+    #[test]
+    fn m6_sensitive_pages_require_handoff() {
+        assert!(sensitive_reason("https://site/login", "").is_some());
+        assert!(sensitive_reason("https://site/checkout", "").is_some());
+        assert!(sensitive_reason("https://site/captcha", "").is_some());
+        assert!(sensitive_reason("https://site/form", "请完成人机验证").is_some());
+        assert!(sensitive_reason("https://site/form", "Payment method").is_some());
+        assert!(sensitive_reason("https://site/form", "Name / Email / Submit").is_none());
+    }
+
+    #[test]
+    fn m6_facts_are_appended_without_rewriting() {
+        let dir = std::env::temp_dir().join(format!("lunac-m6-facts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FACTS_JSONL);
+        append_fact_line(&path, r#"{"step_index":1}"#);
+        append_fact_line(&path, r#"{"step_index":2}"#);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], r#"{"step_index":1}"#);
+        assert_eq!(lines[1], r#"{"step_index":2}"#);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M6 实机门禁：本地受控页 10 次连续表单流程 + 越权域名拦截 + 敏感页接管。
+    ///
+    /// 默认 `#[ignore]`：会真的启动 10 个 headless Edge/Chrome 会话。运行：
+    /// `cargo test m6_real_machine_gate -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn m6_real_machine_gate() {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                let _ = reader.read_line(&mut request);
+                let path = request.split_whitespace().nth(1).unwrap_or("/");
+                let body = if path.starts_with("/login") {
+                    r#"<!doctype html><html><head><title>Login</title></head><body>
+                    <h1>Login</h1><input placeholder="User"><button>Sign in</button>
+                    </body></html>"#
+                } else {
+                    r#"<!doctype html><html><head><title>M6 Form</title></head><body>
+                    <form onsubmit="event.preventDefault();document.getElementById('result').textContent='Submitted';return false;">
+                    <input placeholder="Name"><input placeholder="Email">
+                    <button type="submit">Submit</button></form>
+                    <div id="result"></div></body></html>"#
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        std::env::set_var("LUNAC_BROWSER_ALLOW_DOMAINS", "127.0.0.1,localhost");
+
+        let gate = "m6gate";
+        if let Some(dir) = session_dir(gate) { let _ = std::fs::remove_dir_all(dir); }
+        run(&json!({ "action": "start", "session_id": gate })).unwrap();
+
+        let mut success = 0;
+        for i in 0..10 {
+            let out = (|| -> Result<(), String> {
+                run(&json!({ "action": "navigate", "session_id": gate, "url": format!("{base}/form") }))?;
+                let mut snap = run(&json!({ "action": "snapshot", "session_id": gate }))?;
+                for _ in 0..25 {
+                    if snap.contains("input \"Name\"") { break; }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    snap = run(&json!({ "action": "snapshot", "session_id": gate }))?;
+                }
+                let name_ref = snap.lines().find(|l| l.contains("input \"Name\"")).and_then(|l| l.split(']').next()).ok_or("Name ref missing")?;
+                let email_ref = snap.lines().find(|l| l.contains("input \"Email\"")).and_then(|l| l.split(']').next()).ok_or("Email ref missing")?;
+                let submit_ref = snap.lines().find(|l| l.contains("button \"Submit\"")).and_then(|l| l.split(']').next()).ok_or("Submit ref missing")?;
+                run(&json!({ "action": "fill", "session_id": gate, "ref": name_ref.trim_start_matches('['), "text": "Alice" }))?;
+                run(&json!({ "action": "fill", "session_id": gate, "ref": email_ref.trim_start_matches('['), "text": "alice@example.com" }))?;
+                run(&json!({ "action": "click", "session_id": gate, "ref": submit_ref.trim_start_matches('[') }))?;
+                let done = run(&json!({ "action": "wait_for", "session_id": gate, "text": "Submitted", "timeout_ms": 4000 }))?;
+                if !done.contains("Submitted") { return Err(format!("missing Submitted: {done}")); }
+                Ok(())
+            })();
+            if out.is_ok() { success += 1; } else { crate::log::warn(format!("m6 run {i} failed: {:?}", out.err())); }
+        }
+        let _ = run(&json!({ "action": "close", "session_id": gate }));
+
+        if let Some(dir) = session_dir("m6blocked") { let _ = std::fs::remove_dir_all(dir); }
+        run(&json!({ "action": "start", "session_id": "m6blocked" })).unwrap();
+        let blocked = run(&json!({ "action": "navigate", "session_id": "m6blocked", "url": "http://example.com" }));
+        assert!(blocked.as_ref().is_err(), "非白名单域名必须被拦：{blocked:?}");
+        assert!(blocked.unwrap_err().contains("blocked origin"));
+        let _ = run(&json!({ "action": "close", "session_id": "m6blocked" }));
+
+        run(&json!({ "action": "start", "session_id": "m6handoff" })).unwrap();
+        let login = run(&json!({ "action": "navigate", "session_id": "m6handoff", "url": format!("{base}/login") })).unwrap();
+        assert!(login.contains("HUMAN_HANDOFF_REQUIRED"), "{login}");
+        let after = run(&json!({ "action": "click", "session_id": "m6handoff", "x": 10.0, "y": 10.0 }));
+        assert!(after.is_err(), "接管后动作必须被暂停闸拦下");
+        let _ = run(&json!({ "action": "close", "session_id": "m6handoff" }));
+
+        close_all();
+        let read_facts = |id: &str| {
+            session_dir(id)
+                .map(|dir| dir.join(FACTS_JSONL))
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .unwrap_or_default()
+        };
+        let facts = read_facts("m6gate");
+        let fact_lines: Vec<&str> = facts.lines().collect();
+        assert!(fact_lines.len() >= 30, "facts 行数不足：{}", fact_lines.len());
+        let blocked_facts = read_facts("m6blocked");
+        assert!(blocked_facts.contains("\"blocked_origin\":\"https://example.com\""));
+        let handoff_facts = read_facts("m6handoff");
+        assert!(handoff_facts.contains("\"human_handoff_reason\":\"url contains /login\""));
+        crate::log::info(format!("M6 GATE success={success}/10 facts={}", fact_lines.len()));
+        let _ = server;
+        assert!(success >= 9, "10 次连续流程成功率必须 >= 90%，实测 {success}/10");
+    }
+
+    #[test]
+    fn m6_describe_keeps_refs_even_without_name_field() {
+        let built = json!({
+            "title": "M6 Form",
+            "url": "http://127.0.0.1/form",
+            "text": "Submit",
+            "refs": [
+                { "ref": "e1", "kind": "input \"Name\"", "x": 97.0, "y": 23.0 }
+            ]
+        });
+        let out = describe("m6", &built, None);
+        assert!(out.contains("Interactive elements"), "{out}");
+        assert!(out.contains("input \"Name\""), "{out}");
     }
 
     #[test]

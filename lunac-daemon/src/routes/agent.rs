@@ -1,6 +1,6 @@
 //! Agent slot lifecycle and chat history endpoints.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use super::{body_json, query_param, Response};
-use lunac_core::{agent, chat_history, session_export};
+use lunac_core::{agent, chat_history, session_export, subagent};
 
 /// Longest title kept when the first user prompt becomes the session title.
 const SESSION_TITLE_CHARS: usize = 48;
@@ -23,6 +23,24 @@ static SLOT_SESSION_IDS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::ne
 
 fn slot_session_ids() -> &'static Mutex<HashMap<String, String>> {
     SLOT_SESSION_IDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Slot names the daemon has seen at least once.
+///
+/// `main` / `pet` / `side` are always reported; per-conversation slots such as
+/// `chat0` only exist after the first request for them, so remembering the
+/// normalized name keeps `GET /api/agent/slots` in step with the renderer even
+/// when the slot is not running yet.
+static KNOWN_SLOTS: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+
+fn known_slots() -> &'static Mutex<BTreeSet<String>> {
+    KNOWN_SLOTS.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+fn remember_slot(slot: &str) {
+    if let Ok(mut guard) = known_slots().lock() {
+        guard.insert(slot.to_string());
+    }
 }
 
 fn bound_session_id(slot: &str) -> Option<String> {
@@ -205,6 +223,12 @@ fn resolve_session_id(slot: &str, requested: Option<String>) -> String {
 ///
 /// The first prompt becomes the title, later prompts append a user turn and
 /// bump `updatedAt`, so `GET /api/chat/history` sees the session immediately.
+///
+/// This runs BEFORE the agent streams anything, and the renderer overwrites the
+/// whole payload when the turn finishes. The insert therefore re-reads the row
+/// right before writing, and the append goes through `chat_history::update`
+/// (read-modify-write under the store's write lock), so it can never restore a
+/// stale snapshot over fields the renderer already saved.
 fn persist_user_turn(
     root: &Path,
     slot: &str,
@@ -213,61 +237,83 @@ fn persist_user_turn(
 ) -> Result<String, String> {
     let id = resolve_session_id(slot, requested_id);
     let now = now_millis();
-    let mut session = load_session(root, &id).unwrap_or_else(|| {
+    let fresh = || {
         json!({
             "id": id,
             "createdAt": now,
             "updatedAt": now,
             "messages": [],
         })
-    });
-    let Some(object) = session.as_object_mut() else {
-        return Err("chat session payload is not an object".to_string());
     };
-    object.insert("id".to_string(), Value::String(id.clone()));
-    if object.get("createdAt").and_then(Value::as_u64).unwrap_or(0) == 0 {
-        object.insert("createdAt".to_string(), json!(now));
-    }
-    let title_missing = object
-        .get("title")
-        .and_then(Value::as_str)
-        .map(is_default_title)
-        .unwrap_or(true);
-    if title_missing {
-        object.insert("title".to_string(), Value::String(session_title(prompt)));
-    }
-    object.insert("updatedAt".to_string(), json!(now));
-    object.insert("status".to_string(), json!("running"));
-    object.insert("slot".to_string(), Value::String(slot.to_string()));
+    let apply = |session: &mut Value| {
+        let Some(object) = session.as_object_mut() else {
+            return;
+        };
+        object.insert("id".to_string(), Value::String(id.clone()));
+        if object.get("createdAt").and_then(Value::as_u64).unwrap_or(0) == 0 {
+            object.insert("createdAt".to_string(), json!(now));
+        }
+        let title_missing = object
+            .get("title")
+            .and_then(Value::as_str)
+            .map(is_default_title)
+            .unwrap_or(true);
+        if title_missing {
+            object.insert("title".to_string(), Value::String(session_title(prompt)));
+        }
+        object.insert("updatedAt".to_string(), json!(now));
+        object.insert("status".to_string(), json!("running"));
+        object.insert("slot".to_string(), Value::String(slot.to_string()));
 
-    let messages = object
-        .entry("messages".to_string())
-        .or_insert_with(|| json!([]));
-    if !messages.is_array() {
-        *messages = json!([]);
-    }
-    if let Some(messages) = messages.as_array_mut() {
-        messages.push(json!({ "role": "user", "content": prompt }));
-    }
+        let messages = object
+            .entry("messages".to_string())
+            .or_insert_with(|| json!([]));
+        if !messages.is_array() {
+            *messages = json!([]);
+        }
+        if let Some(messages) = messages.as_array_mut() {
+            // The renderer persists the outgoing question itself, moments before
+            // this call. Appending unconditionally produced the question twice.
+            let already_last = messages.last().is_some_and(|last| {
+                last.get("role").and_then(Value::as_str) == Some("user")
+                    && last.get("content").and_then(Value::as_str) == Some(prompt)
+            });
+            if !already_last {
+                messages.push(json!({ "role": "user", "content": prompt }));
+            }
+        }
+    };
 
-    chat_history::upsert(root, &session)?;
+    let existing = load_session(root, &id).filter(Value::is_object);
+    if existing.is_some() {
+        // Read-modify-write inside the store's write lock: the payload is
+        // re-read there, so nothing the renderer saved in the meantime is lost.
+        chat_history::update(root, &id, apply)?;
+        return Ok(id);
+    }
+    // No usable row yet: create it, then append the same way so a renderer
+    // save that lands between the two steps still wins on top of ours.
+    chat_history::upsert(root, &fresh())?;
+    chat_history::update(root, &id, apply)?;
     Ok(id)
 }
 
 /// Keep the bound session's status in step with the live agent lifecycle.
+///
+/// The status frame (`result`) is the last thing the agent emits — exactly when
+/// the renderer POSTs the finished transcript. This used to re-save the whole
+/// payload it had read a moment earlier, which put the pre-answer snapshot back:
+/// after a restart the newest turn showed the question without its reply.
+/// It now touches `status` / `updatedAt` only, on top of the current row.
 fn update_session_status(root: &Path, slot: &str, status: &str) {
     let Some(id) = bound_session_id(slot) else {
         return;
     };
-    let Some(mut session) = load_session(root, &id) else {
-        return;
-    };
-    let Some(object) = session.as_object_mut() else {
-        return;
-    };
-    object.insert("status".to_string(), Value::String(status.to_string()));
-    object.insert("updatedAt".to_string(), json!(now_millis()));
-    if let Err(error) = chat_history::upsert(root, &session) {
+    // Status-only touch: the row's payload can be hundreds of KB (turns, steps,
+    // compaction cards) and rebuilding it just to flip two keys meant a full
+    // read + JSON round-trip + `trim_session` on every terminal agent event.
+    let result = chat_history::touch_status(root, &id, status);
+    if let Err(error) = result {
         eprintln!("[lunac-daemon] update chat session status failed ({id}): {error}");
     }
 }
@@ -279,7 +325,11 @@ fn observe_agent_event(root: &Path, slot: &str, line: &str) {
     let status = match value.get("type").and_then(Value::as_str).unwrap_or("") {
         "control_request" => "waiting_approval",
         "control_response" => "running",
-        "result" => "completed",
+        // Every shape that ends a turn must settle the row: the agent used to
+        // finish with `turn_end` / `done` / `error` often enough that
+        // `chat.db` kept `status: "running"` and the history list showed a
+        // finished conversation as 运行中 until the next prompt rewrote it.
+        "result" | "turn_end" | "turn_complete" | "done" | "error" | "agent_stopped" => "completed",
         _ => return,
     };
     update_session_status(root, slot, status);
@@ -289,7 +339,10 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
     let mut parts = rest.split('/');
     let head = parts.next().unwrap_or("");
     if head == "slots" {
-        return slots();
+        if method == "GET" {
+            return slots();
+        }
+        return Response::error("404 Not Found", "unknown agent action");
     }
     if head == "history" || head == "search" {
         let tail = rest
@@ -299,7 +352,49 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
             .unwrap_or("");
         return chat_dispatch(root, method, head, tail, target, body);
     }
+    if head == "subagents" {
+        let tail = rest
+            .strip_prefix("subagents")
+            .unwrap_or("")
+            .strip_prefix('/')
+            .unwrap_or("");
+        return subagent_dispatch(root, method, tail, target, body);
+    }
+    if head == "runs" {
+        let tail = rest
+            .strip_prefix("runs")
+            .unwrap_or("")
+            .strip_prefix('/')
+            .unwrap_or("");
+        if method == "GET" && tail == "unfinished" {
+            let path = root.join("state").join("chat.db");
+            return match turn_journal::Journal::open(&path) {
+                Ok(journal) => match journal.unfinished_runs() {
+                    Ok(runs) => {
+                        let items: Vec<Value> = runs
+                            .into_iter()
+                            .map(|run| {
+                                json!({
+                                    "runId": run.run_id,
+                                    "sessionId": run.session_id,
+                                    "turn": run.turn,
+                                    "state": run.state,
+                                    "createdAt": run.created_at,
+                                    "updatedAt": run.updated_at,
+                                })
+                            })
+                            .collect();
+                        Response::ok(json!({ "ok": true, "runs": items }))
+                    }
+                    Err(error) => Response::error("500 Internal Server Error", error),
+                },
+                Err(error) => Response::error("500 Internal Server Error", error),
+            };
+        }
+        return Response::error("404 Not Found", "unknown runs action");
+    }
     let slot = agent::normalize_slot(head);
+    remember_slot(&slot);
     let action = parts.next().unwrap_or("");
     match (method, action) {
         ("GET", "status") => Response::ok(json!({
@@ -313,17 +408,28 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
         },
         ("POST", "stop") => {
             agent::stop_slot(&slot);
-            Response::ok(json!({ "ok": true, "slot": slot }))
+            // A killed agent emits no terminal frame, so nothing else would
+            // clear the row: without this the session stayed `running` in
+            // `chat.db` and the history sidebar kept listing it as 运行中 after
+            // the user pressed 停止.
+            update_session_status(root, &slot, "completed");
+            // M3：父会话被停止 ⇒ 级联强杀它名下的所有活跃子代理（按进程树）。
+            let mut killed = 0usize;
+            if let Some(session_id) = bound_session_id(&slot) {
+                killed += subagent::global().kill_children_for_parent(root, &session_id);
+            }
+            killed += subagent::global().kill_children_for_parent(root, &slot);
+            Response::ok(json!({ "ok": true, "slot": slot, "killedChildren": killed }))
         }
         ("POST", "send") => send(root, &slot, body, false),
         // Ask a live agent to drop cached HTTP clients / DNS results without
         // restarting the whole conversation (used when the AI window closes or
-        // the proxy configuration changes).
+        // the proxy configuration changes). A slot that is not running has no
+        // cached network state, so the request still succeeds: the renderer
+        // fires this from a cleanup effect and must never surface an error.
         ("POST", "network-refresh") => {
-            match agent::send_slot(&slot, "{\"type\":\"network_refresh\"}") {
-                Ok(()) => Response::ok(json!({ "ok": true, "slot": slot })),
-                Err(error) => Response::error("409 Conflict", error),
-            }
+            let _ = agent::send_slot(&slot, "{\"type\":\"network_refresh\"}");
+            Response::ok(json!({ "ok": true, "slot": slot, "refreshed": true }))
         }
         ("POST", "approval") => send(root, &slot, body, true),
         ("POST", "resume") => {
@@ -333,6 +439,25 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
                 }
             }
             send(root, &slot, body, false)
+        }
+        ("POST", "resume-run") => {
+            let value = match body_json(body) {
+                Ok(value) => value,
+                Err(error) => return Response::error("400 Bad Request", error),
+            };
+            let run_id = value
+                .get("run_id")
+                .or_else(|| value.get("runId"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if run_id.is_empty() {
+                return Response::error("400 Bad Request", "run_id is required");
+            }
+            match agent::start_slot_resume(root, &slot, run_id) {
+                Ok(()) => Response::ok(json!({ "ok": true, "slot": slot, "runId": run_id })),
+                Err(error) => Response::error("500 Internal Server Error", error),
+            }
         }
         ("GET", "events") => {
             let mut events = Vec::new();
@@ -350,11 +475,95 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
 }
 
 fn slots() -> Response {
-    let items: Vec<Value> = ["main", "pet", "side"]
+    let mut names: BTreeSet<String> = [agent::SLOT_MAIN, agent::SLOT_PET, agent::SLOT_SIDE]
         .into_iter()
-        .map(|slot| json!({ "slot": slot, "running": agent::running_slot(slot) }))
+        .map(str::to_string)
+        .collect();
+    if let Ok(guard) = known_slots().lock() {
+        names.extend(guard.iter().cloned());
+    }
+    let items: Vec<Value> = names
+        .into_iter()
+        .map(|slot| {
+            let running = agent::running_slot(&slot);
+            json!({ "slot": slot, "running": running })
+        })
         .collect();
     Response::ok(json!({ "ok": true, "slots": items }))
+}
+
+/// M3：`/api/agent/subagents/...` 编排层路由。
+///
+///   · `POST spawn`        —— 派生受控子代理（深度 / 并发 / 超时 / 预算护栏在 core 层）；
+///   · `GET  metrics`      —— 活跃数 / 历史总数 / 峰值并发 / 超时 / 强杀计数；
+///   · `GET  events`       —— 排空父会话的终态事件（完成 / 失败 / 超时 / 强杀）；
+///   · `POST :childId/kill`—— 进程树强杀单个子代理；
+///   · `POST kill-parent`  —— 级联强杀某父会话名下所有子代理。
+fn subagent_dispatch(
+    root: &Path,
+    method: &str,
+    tail: &str,
+    target: &str,
+    body: &[u8],
+) -> Response {
+    let mut parts = tail.split('/');
+    let head = parts.next().unwrap_or("");
+    match (method, head) {
+        ("POST", "spawn") => {
+            let value = match body_json(body) {
+                Ok(value) => value,
+                Err(error) => return Response::error("400 Bad Request", error),
+            };
+            let request: subagent::SubagentSpawnRequest =
+                match serde_json::from_value(value) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        return Response::error(
+                            "400 Bad Request",
+                            format!("invalid subagent request: {error}"),
+                        )
+                    }
+                };
+            match subagent::global().spawn_agent(root, request) {
+                Ok(record) => Response::ok(json!({ "ok": true, "subagent": record })),
+                Err(error) => Response::error("400 Bad Request", error),
+            }
+        }
+        ("GET", "metrics") => {
+            let parent = query_param(target, "parentSessionId");
+            let metrics = subagent::global().metrics(parent.as_deref());
+            Response::ok(json!({ "ok": true, "metrics": metrics }))
+        }
+        ("GET", "events") => {
+            let parent = query_param(target, "parentSessionId").unwrap_or_default();
+            let events = subagent::global().drain_parent_events(&parent);
+            Response::ok(json!({ "ok": true, "events": events }))
+        }
+        ("POST", "kill-parent") => {
+            let value = match body_json(body) {
+                Ok(value) => value,
+                Err(error) => return Response::error("400 Bad Request", error),
+            };
+            let parent = value
+                .get("parentSessionId")
+                .or_else(|| value.get("parent_session_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if parent.trim().is_empty() {
+                return Response::error("400 Bad Request", "parentSessionId is required");
+            }
+            let killed = subagent::global().kill_children_for_parent(root, parent.trim());
+            Response::ok(json!({ "ok": true, "killedCount": killed }))
+        }
+        ("POST", child_id) if !child_id.is_empty() => {
+            if parts.next() != Some("kill") {
+                return Response::error("404 Not Found", "unknown subagent action");
+            }
+            let killed = subagent::global().kill_child(root, child_id);
+            Response::ok(json!({ "ok": true, "killed": killed }))
+        }
+        _ => Response::error("404 Not Found", "unknown subagent action"),
+    }
 }
 
 /// Upgrade `/ws/agent/:slot` and stream the slot's raw JSON event queue.
@@ -513,10 +722,14 @@ fn chat_dispatch(
             }
             Response::ok(json!({ "ok": true, "session": parse_json(&session) }))
         }
-        ("DELETE", "") => match chat_history::delete(root, id) {
-            Ok(()) => Response::ok(json!({ "ok": true })),
-            Err(error) => Response::error("500 Internal Server Error", error),
-        },
+        ("DELETE", "") => {
+            // M3：删除父会话前先级联强杀其活跃子代理，避免留下孤儿进程。
+            let killed = subagent::global().kill_children_for_parent(root, id);
+            match chat_history::delete(root, id) {
+                Ok(()) => Response::ok(json!({ "ok": true, "killedChildren": killed })),
+                Err(error) => Response::error("500 Internal Server Error", error),
+            }
+        }
         ("GET", "export") => {
             let session = chat_history::session_json(root, id);
             if session.trim() == "null" {
@@ -704,6 +917,127 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    fn slots_listing(root: &Path) -> Value {
+        let response = dispatch(root, "GET", "slots", "/api/agent/slots", b"");
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        serde_json::from_str(&response.body).expect("slots JSON")
+    }
+
+    /// A finished or stopped turn must not leave `status: "running"` behind.
+    ///
+    /// The daemon only recognised `result` as the end of a turn, so an agent
+    /// that finished with `turn_end` / `done` / `error` left the row running and
+    /// the history sidebar listed a finished conversation as 运行中. A killed
+    /// agent emits no frame at all, so `POST stop` has to settle the row itself.
+    ///
+    /// Runs on its own slot: `chat0` is bound by `chat0_send_persists_...` and
+    /// the binding map is process-wide, so sharing it made that test read this
+    /// one's session.
+    #[test]
+    fn stop_and_terminal_frames_settle_the_stored_status() {
+        let root = temp_root("settle");
+        let slot = "chat9";
+        slot_session_ids().lock().unwrap().remove(slot);
+        let body = json!({ "line": user_line("settle the row") }).to_string();
+        let send = |root: &Path| {
+            let target = format!("/api/agent/{slot}/send");
+            let rest = format!("{slot}/send");
+            dispatch(root, "POST", &rest, &target, body.as_bytes())
+        };
+        let _ = send(&root);
+
+        let status_of = |root: &Path| -> String {
+            let listing = listed(root);
+            listing["sessions"][0]["status"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert_eq!(status_of(&root), "running", "send marks the row running");
+
+        // Every terminal shape the agent may pick must settle it.
+        for line in [
+            r#"{"type":"turn_end"}"#,
+            r#"{"type":"done"}"#,
+            r#"{"type":"error","error":"boom"}"#,
+            r#"{"type":"result","subtype":"success"}"#,
+            r#"{"type":"agent_stopped"}"#,
+        ] {
+            let _ = send(&root);
+            assert_eq!(status_of(&root), "running");
+            observe_agent_event(&root, slot, line);
+            assert_eq!(status_of(&root), "completed", "frame {line} must settle the row");
+        }
+
+        // A killed agent emits nothing: the stop route must settle it.
+        let _ = send(&root);
+        assert_eq!(status_of(&root), "running");
+        let rest = format!("{slot}/stop");
+        let target = format!("/api/agent/{slot}/stop");
+        let response = dispatch(&root, "POST", &rest, &target, b"");
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        assert_eq!(status_of(&root), "completed", "stop must settle the row");
+
+        slot_session_ids().lock().unwrap().remove(slot);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn slot_names(value: &Value) -> Vec<String> {
+        value["slots"]
+            .as_array()
+            .expect("slots array")
+            .iter()
+            .filter_map(|item| item["slot"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn slots_lists_fixed_and_known_agent_slots() {
+        let root = temp_root("slots");
+        let value = slots_listing(&root);
+        assert_eq!(value["ok"], true);
+        let names = slot_names(&value);
+        for fixed in [agent::SLOT_MAIN, agent::SLOT_PET, agent::SLOT_SIDE] {
+            assert!(names.iter().any(|name| name == fixed), "missing {fixed}");
+        }
+        for item in value["slots"].as_array().expect("slots array") {
+            assert!(
+                item["running"].is_boolean(),
+                "running must be a boolean: {}",
+                item["running"]
+            );
+        }
+
+        // Only GET is the slots surface; other methods stay unknown actions.
+        let response = dispatch(&root, "POST", "slots", "/api/agent/slots", b"{}");
+        assert_eq!(response.status, "404 Not Found", "{}", response.body);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn network_refresh_succeeds_for_a_stopped_slot_and_registers_it() {
+        let root = temp_root("refresh");
+        let response = dispatch(
+            &root,
+            "POST",
+            "chat0/network-refresh",
+            "/api/agent/chat0/network-refresh",
+            b"",
+        );
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let value: Value = serde_json::from_str(&response.body).expect("refresh JSON");
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["slot"], "chat0");
+        assert_eq!(value["refreshed"], true);
+
+        let names = slot_names(&slots_listing(&root));
+        assert!(
+            names.iter().any(|name| name == "chat0"),
+            "network-refresh must register chat0: {names:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn side_and_pet_sends_do_not_pollute_history() {
         let root = temp_root("side-pet");
@@ -716,6 +1050,60 @@ mod tests {
         }
         let listing = listed(&root);
         assert_eq!(listing["sessions"].as_array().expect("sessions").len(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subagent_metrics_route_reports_a_parent_slice() {
+        let root = temp_root("subagent-metrics");
+        let parent = format!("metrics-parent-{}", now_millis());
+        let target = format!("/api/agent/subagents/metrics?parentSessionId={parent}");
+        let response = dispatch(&root, "GET", "subagents/metrics", &target, b"");
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let value: Value = serde_json::from_str(&response.body).expect("metrics JSON");
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["metrics"]["activeCount"], 0);
+        assert_eq!(value["metrics"]["totalSpawned"], 0);
+        assert_eq!(value["metrics"]["completedCount"], 0);
+        assert_eq!(value["metrics"]["timeoutCount"], 0);
+        assert_eq!(value["metrics"]["killedCount"], 0);
+        assert_eq!(value["metrics"]["maxConcurrentObserved"], 0);
+        assert!(value["metrics"]["children"]
+            .as_array()
+            .expect("children array")
+            .is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subagent_spawn_rejects_depth_one() {
+        let root = temp_root("subagent-depth");
+        let body = json!({
+            "parentSessionId": "depth-parent",
+            "role": "worker",
+            "prompt": "nested spawn must be refused",
+            "profile": "coding_worker",
+            "depth": 1,
+        })
+        .to_string();
+        let response = dispatch(
+            &root,
+            "POST",
+            "subagents/spawn",
+            "/api/agent/subagents/spawn",
+            body.as_bytes(),
+        );
+        assert_eq!(response.status, "400 Bad Request", "{}", response.body);
+        let value: Value = serde_json::from_str(&response.body).expect("spawn error JSON");
+        assert_eq!(value["ok"], false);
+        assert!(
+            value["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("max subagent recursion depth (1) reached"),
+            "unexpected error: {}",
+            value["error"]
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
