@@ -1634,7 +1634,7 @@ fn code_symbols_guidance() -> &'static str {
 /// `ToolProfile::CleanCore` 的静态系统提示词（Wave 2 P-CLEAN-1）。
 ///
 /// 硬约束：静态前缀 **< 600 tokens**。因此它不含人格、环境块、技能清单或任何随会话
-/// 变化的内容 —— 只保留角色 / 工作纪律 / 6 件顶层工具 + 一行 `ToolGateway` 目录索引。
+/// 变化的内容 —— 只保留角色 / 工作纪律 / 8 件顶层工具 + 一行 `ToolGateway` 目录索引。
 /// 其余工具的完整 schema 全部按需从 `tool_result` 返回，绝不进固定前缀。
 const CLEAN_CORE_SYSTEM_PROMPT: &str = "You are Lunac's built-in coding agent, running headless on Windows. \
 Answer in the language of the user's latest message and keep it concise. Work like a careful senior \
@@ -1642,11 +1642,15 @@ engineer: read before editing, make the smallest change, preserve existing style
 verify with the project's own build/test/lint command and name the evidence. Relative paths resolve \
 against the working directory.\n\
 \n\
-Top-level tools: Read, Write, Edit, Cmd, PowerShell, ToolGateway. Use Read/Write/Edit for files, Cmd for \
-cmd.exe, PowerShell for cmdlets and .ps1 syntax. NEVER pipe commands into an interactive pager (`| more`, \
-`less`) -- output is already captured non-interactively.\n\
+Top-level tools: Read, Write, Edit, Grep, Glob, Cmd, PowerShell, ToolGateway. Use Read/Write/Edit for files, \
+Grep to search file contents and Glob to find paths, Cmd for cmd.exe, PowerShell for cmdlets and .ps1 \
+syntax. NEVER pipe commands into an interactive pager (`| more`, `less`) -- output is already captured \
+non-interactively.\n\
 \n\
-Gateway index: Glob, Grep, ApplyPatch, CodeOutline, FindSymbol, ReadSymbol, TodoWrite, TaskPhase, WebSearch, \
+Search code with Grep / Glob first instead of paging through files with PowerShell.\n\
+When several reads are independent, issue them as parallel Read calls in the same round.\n\
+\n\
+Gateway index: ApplyPatch, CodeOutline, FindSymbol, ReadSymbol, TodoWrite, TaskPhase, WebSearch, \
 WebFetch, LSP, RepoMap, Skill, Agent, DesktopUi, Screenshot, OcrImage, ComputerUse. For any tool not in the \
 top-level list, first call ToolGateway(op=\"help\", tool=\"<Name>\") to read its schema, then \
 ToolGateway(op=\"call\", tool=\"<Name>\", args={...}) to run it. Every gateway call goes through the same \
@@ -4744,6 +4748,9 @@ fn emit_init(model: &str, tool_names: &[String], system_prompt: &str, ctx_block:
         "session_id": session_id(),
         "model": model,
         "tools": tool_names,
+        // 后端兼容追加：本次运行选中的路由档位（clean_core / guided_core / desktop_full），
+        // 前端只做展示，不参与任何路由决策。
+        "tool_profile": harness::ToolProfile::from_env().as_str(),
         // §待办 3-28.8 上下文水位条：把**同一份常。*发给界面 —。阈值只有一处定。
         // （`ELIDE_RATIO` / `DROP_RATIO`），前端不复制数字、也不自己估预算。
         "max_context_tokens": max_context_tokens(),
@@ -6928,7 +6935,7 @@ where
 
     // Wave 2 P-CLEAN-1：三档确定性工具面。`DesktopFull`（默认 / `LUNAC_TOOL_PROFILE`
     // 未设 / `full` / `desktop_full`）逐字节保留现有工具；`GuidedCore`（`guided*` /
-    // 旧 `coding*`）只留 12 件结构化工具；`CleanCore`（`clean*`）只留 5 颗原语。
+    // 旧 `coding*`）只留 12 件结构化工具；`CleanCore`（`clean*`）只留 7 颗原语。
     // 放在所有条件注册之后：`Skill` / MCP / 资源库 / 插件工具也一并按白名单收口。
     // `tool_profile` 已在构建系统提示词之前读过（两者必须同源）。
     //

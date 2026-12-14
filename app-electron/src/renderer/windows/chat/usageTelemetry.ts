@@ -95,6 +95,47 @@ function usageCandidates(ev: Record<string, unknown>): Record<string, unknown>[]
 }
 
 /**
+ * The backend's compact per-request `usage_delta` payload uses short keys:
+ * `{ in, out, read, create }`. Expand them into the canonical Anthropic-style
+ * names once, so every consumer (turn breakdown and the context bar) sees the
+ * same numbers instead of a frame that parses as "no usage at all".
+ */
+const SHORT_USAGE_KEYS: ReadonlyArray<readonly [string, string]> = [
+  ["input_tokens", "in"],
+  ["output_tokens", "out"],
+  ["cache_read_input_tokens", "read"],
+  ["cache_creation_input_tokens", "create"],
+];
+
+function expandShortUsageKeys(usage: Record<string, unknown>): Record<string, unknown> {
+  let changed = false;
+  const expanded: Record<string, unknown> = { ...usage };
+  for (const [long, short] of SHORT_USAGE_KEYS) {
+    if (expanded[long] === undefined && typeof usage[short] === "number") {
+      expanded[long] = usage[short];
+      changed = true;
+    }
+  }
+  return changed ? expanded : usage;
+}
+
+/** Returns `ev` unchanged unless a `usage_delta` short-key payload needed expanding. */
+export function canonicalUsageEvent(ev: Record<string, unknown>): Record<string, unknown> {
+  const usage = record(ev.usage);
+  if (!usage) {
+    return ev;
+  }
+  const expanded = expandShortUsageKeys(usage);
+  return expanded === usage ? ev : { ...ev, usage: expanded };
+}
+
+/** One frame's breakdown; `delta` marks a per-request `usage_delta` frame. */
+export interface UsageBreakdown extends Partial<TurnUsage> {
+  /** `outputTokens` came from a per-request frame and must be added, not maxed. */
+  delta?: boolean;
+}
+
+/**
  * Extracts the full breakdown from one agent frame.
  *
  * Returns `null` when the frame carries no usage at all, so a caller can tell
@@ -102,9 +143,11 @@ function usageCandidates(ev: Record<string, unknown>): Record<string, unknown>[]
  */
 export function usageBreakdownFromAgentEvent(
   ev: Record<string, unknown>,
-): Partial<TurnUsage> | null {
+): UsageBreakdown | null {
+  const canonical = canonicalUsageEvent(ev);
+  const isDelta = ev.type === "usage_delta";
   let seen = false;
-  const merged: Partial<TurnUsage> = {};
+  const merged: UsageBreakdown = {};
   const absorb = (key: keyof TurnUsage, value: number | undefined) => {
     if (value === undefined) {
       return;
@@ -114,7 +157,7 @@ export function usageBreakdownFromAgentEvent(
     // Absolute counts only ever grow within a turn.
     merged[key] = typeof previous === "number" ? Math.max(previous, value) : value;
   };
-  for (const usage of usageCandidates(ev)) {
+  for (const usage of usageCandidates(canonical)) {
     const details = record(usage.completion_tokens_details) ?? record(usage.output_tokens_details);
     const promptDetails = record(usage.prompt_tokens_details);
     absorb("inputTokens", count(usage, "input_tokens", "inputTokens", "prompt_tokens"));
@@ -147,6 +190,9 @@ export function usageBreakdownFromAgentEvent(
   if (!seen) {
     return null;
   }
+  if (isDelta) {
+    merged.delta = true;
+  }
   return merged;
 }
 
@@ -167,12 +213,15 @@ export function cacheHitRatioOf(usage: {
 }
 
 /**
- * Merges one observation into a turn's breakdown. Counts are absolute, so the
- * merge keeps the larger value; cost and duration take the latest report.
+ * Merges one observation into a turn's breakdown. Absolute counts are kept by
+ * maximum; a per-request `usage_delta` frame instead ADDS its output tokens,
+ * because several LLM requests inside one turn each produce their own output.
+ * Prompt-side tokens stay maximal (the latest request's context occupancy), and
+ * the terminal `result` frame still wins through the same `max` rule.
  */
 export function mergeTurnUsage(
   previous: TurnUsage | undefined,
-  patch: Partial<TurnUsage> | null,
+  patch: UsageBreakdown | null,
 ): TurnUsage {
   const base = previous ?? EMPTY_TURN_USAGE;
   if (!patch) {
@@ -181,7 +230,11 @@ export function mergeTurnUsage(
   const max = (left: number, right: number | undefined) =>
     right === undefined ? left : Math.max(left, right);
   const inputTokens = max(base.inputTokens, patch.inputTokens);
-  const outputTokens = max(base.outputTokens, patch.outputTokens);
+  // `usage_delta` is emitted once per request; sum those outputs rather than
+  // throwing away every request but the largest one.
+  const outputTokens = patch.delta
+    ? base.outputTokens + Math.max(0, patch.outputTokens ?? 0)
+    : max(base.outputTokens, patch.outputTokens);
   const reasoningTokens = max(base.reasoningTokens, patch.reasoningTokens);
   const cacheReadTokens = max(base.cacheReadTokens, patch.cacheReadTokens);
   const cacheCreationTokens = max(base.cacheCreationTokens, patch.cacheCreationTokens);

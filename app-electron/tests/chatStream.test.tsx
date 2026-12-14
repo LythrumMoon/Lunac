@@ -27,6 +27,8 @@ import {
   formatActionSummary,
   formatElapsed,
   formatTokenCount,
+  groupTimelineSteps,
+  timelineActionTitle,
   dispatchCardTarget,
   inferCardTarget,
   isPathInsideWorkspace,
@@ -1104,6 +1106,12 @@ describe("Wave 5.2 interleaved timeline", () => {
     };
     render(<ChatStream sessionId="s1" turns={[turn]} />);
 
+    // A completed turn starts folded into its one-line summary; reopen it to
+    // inspect the atomic rows.
+    fireEvent.click(
+      within(screen.getByTestId("chat-timeline-summary")).getByRole("button"),
+    );
+
     const rows = Array.from(
       document.querySelectorAll<HTMLElement>(".lunac-chat-timeline__step"),
     );
@@ -1136,6 +1144,9 @@ describe("Wave 5.2 interleaved timeline", () => {
       completed: true,
     };
     render(<ChatStream sessionId="s1" turns={[turn]} />);
+    fireEvent.click(
+      within(screen.getByTestId("chat-timeline-summary")).getByRole("button"),
+    );
 
     const answerBody = document.querySelector<HTMLElement>(".lunac-chat-turn__answer")!;
     expect(answerBody.textContent).toContain("最终答复只保留结论。");
@@ -1183,6 +1194,186 @@ describe("Wave 5.2 interleaved timeline", () => {
         message: { content: [{ type: "text", text: "最终答复" }] },
       }),
     ).toBe(false);
+  });
+});
+
+describe("Wave A E3.5 three-layer structured timeline", () => {
+  const timelineSteps: TimelineStep[] = [
+    {
+      kind: "action",
+      seq: 1,
+      action: {
+        id: "read-router",
+        kind: "analyze",
+        tool: "Read",
+        target: "D:\\cc\\lunac-master\\app-electron\\src\\renderer\\windows\\WindowRouter.tsx",
+        raw: JSON.stringify({
+          file_path:
+            "D:\\cc\\lunac-master\\app-electron\\src\\renderer\\windows\\WindowRouter.tsx",
+          offset: 1790,
+          limit: 66,
+        }),
+        status: "done",
+      },
+    },
+    {
+      kind: "action",
+      seq: 2,
+      action: {
+        id: "edit-router",
+        kind: "edit",
+        tool: "Edit",
+        target: "D:\\cc\\lunac-master\\app-electron\\src\\renderer\\windows\\WindowRouter.tsx",
+        status: "done",
+      },
+    },
+    {
+      kind: "action",
+      seq: 3,
+      action: {
+        id: "run-vitest",
+        kind: "run",
+        tool: "Cmd",
+        target: "npx vitest run",
+        command: "npx vitest run",
+        status: "done",
+      },
+    },
+    { kind: "thinking", seq: 4, text: "确认结果", durationMs: 900, collapsedDefault: true },
+  ];
+
+  function turnWith(
+    reason: "completed" | "paused" | "stopped" | "exited" | "error",
+    completed = true,
+  ): ChatTurn {
+    return {
+      id: `fold-${reason}`,
+      revision: 1,
+      answer: "完成",
+      completed,
+      terminalReason: reason,
+      durationMs: 134_000,
+      timelineSteps,
+    };
+  }
+
+  it("clusters continuous exploration, edits and verification into intent groups", () => {
+    const steps: TimelineStep[] = [
+      {
+        kind: "action",
+        seq: 1,
+        action: { id: "r1", kind: "analyze", tool: "Read", target: "a.ts", status: "done" },
+      },
+      { kind: "thinking", seq: 2, text: "看一下相邻实现", durationMs: 600, collapsedDefault: true },
+      {
+        kind: "action",
+        seq: 3,
+        action: { id: "g1", kind: "analyze", tool: "Grep", target: "TODO", status: "done" },
+      },
+      {
+        kind: "action",
+        seq: 4,
+        action: { id: "gl1", kind: "analyze", tool: "Glob", target: "src/**/*.tsx", status: "done" },
+      },
+      {
+        kind: "action",
+        seq: 5,
+        action: { id: "e1", kind: "edit", tool: "Edit", target: "a.ts", status: "done" },
+      },
+      {
+        kind: "file_change",
+        seq: 6,
+        file: { path: "D:/proj/a.ts", status: "M", additions: 4, deletions: 1 },
+      },
+      {
+        kind: "action",
+        seq: 7,
+        action: {
+          id: "v1",
+          kind: "run",
+          tool: "Cmd",
+          target: "npx vitest run",
+          command: "npx vitest run",
+          status: "error",
+          isError: true,
+        },
+      },
+      {
+        kind: "action",
+        seq: 8,
+        action: {
+          id: "v2",
+          kind: "run",
+          tool: "Cmd",
+          target: "npm run build",
+          command: "npm run build",
+          status: "done",
+        },
+      },
+      { kind: "thinking", seq: 9, text: "汇总结果", durationMs: 300, collapsedDefault: true },
+    ];
+
+    const groups = groupTimelineSteps(steps);
+    expect(groups.map((group) => group.kind)).toEqual(["explore", "edit", "verify", "think"]);
+    // The short thinking burst between Read and Grep stays inside explore.
+    expect(groups.map((group) => group.steps.length)).toEqual([4, 2, 2, 1]);
+    expect(groups[2].failedCount).toBe(1);
+
+    expect(timelineActionTitle(steps[0].kind === "action" ? steps[0].action : ({} as ChatAction))).toBe(
+      "a.ts",
+    );
+  });
+
+  it.each([
+    ["completed", "已工作 2m 14s"],
+    ["stopped", "已停止"],
+    ["paused", "已暂停"],
+    ["exited", "已中断"],
+    ["error", "执行出错"],
+  ] as const)("auto-folds a terminal %s turn into one summary row", (reason, label) => {
+    render(<ChatStream sessionId="s1" turns={[turnWith(reason)]} />);
+    const summary = screen.getByTestId("chat-timeline-summary");
+    expect(summary.getAttribute("data-state")).toBe(reason);
+    expect(summary.getAttribute("data-open")).toBe("false");
+    expect(summary.querySelector(".lunac-chat-timeline__summary-status")?.textContent).toBe(label);
+    // One row only: neither layer two nor layer three is mounted.
+    expect(document.querySelectorAll(".lunac-chat-timeline__step")).toHaveLength(0);
+    expect(screen.queryByTestId("timeline-action")).toBeNull();
+  });
+
+  it("keeps a user-opened summary open across later prop refreshes", () => {
+    const { rerender } = render(<ChatStream sessionId="s1" turns={[turnWith("completed")]} />);
+    const summary = screen.getByTestId("chat-timeline-summary");
+    fireEvent.click(within(summary).getByRole("button", { name: /已工作 2m 14s/ }));
+    expect(summary.getAttribute("data-open")).toBe("true");
+
+    rerender(
+      <ChatStream
+        sessionId="s1"
+        turns={[{ ...turnWith("completed"), revision: 2, durationMs: 150_000 }]}
+      />,
+    );
+    // The anti-disturb lock wins: a re-render must not fold it back.
+    expect(screen.getByTestId("chat-timeline-summary").getAttribute("data-open")).toBe("true");
+  });
+
+  it("expands from one summary row to intent groups and concise action rows", () => {
+    render(<ChatStream sessionId="s1" turns={[turnWith("completed")]} />);
+    expect(screen.queryByText(/探索代码、运行命令/)).toBeNull();
+
+    fireEvent.click(
+      within(screen.getByTestId("chat-timeline-summary")).getByRole("button", {
+        name: /已工作 2m 14s/,
+      }),
+    );
+    expect(screen.getByText("探索代码、运行命令 (1)")).toBeTruthy();
+    expect(screen.getByText("修改文件 (1)")).toBeTruthy();
+    expect(screen.getByText("验证与构建 (1)")).toBeTruthy();
+    expect(screen.getByText("WindowRouter.tsx #L1790-1855")).toBeTruthy();
+    expect(screen.getByText("运行测试")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /运行测试/ }));
+    expect(screen.getByTestId("timeline-command-run-vitest").textContent).toBe("npx vitest run");
   });
 });
 
@@ -1238,6 +1429,9 @@ describe("Wave 5.3 P-UI-NAV-1 typed card navigation", () => {
       completed: true,
     };
     render(<ChatStream sessionId="s1" turns={[turn]} onOpenCard={onOpenCard} />);
+    fireEvent.click(
+      within(screen.getByTestId("chat-timeline-summary")).getByRole("button"),
+    );
     fireEvent.click(screen.getByTestId("timeline-file-change"));
     expect(onOpenCard).toHaveBeenCalledWith({ type: "file", target: "D:\\work\\main.ts" });
   });

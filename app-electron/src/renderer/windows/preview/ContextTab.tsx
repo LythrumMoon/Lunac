@@ -24,6 +24,10 @@ export interface ContextTabData {
   messageCount?: number;
   provider?: string;
   model?: string;
+  /** Host routing tier from `system:init`: clean_core / guided_core / desktop_full. */
+  toolProfile?: string;
+  /** Number of top-level tools advertised by `system:init`. */
+  toolCount?: number;
   contextLimit?: number;
   totalTokens?: number;
   usagePercent?: number;
@@ -130,6 +134,25 @@ function roleLabel(role?: string): string {
   return role || "消息";
 }
 
+/** Host routing tiers as the user-facing names; unknown values stay verbatim. */
+const TOOL_PROFILE_LABELS: Record<string, string> = {
+  clean_core: "CleanCore",
+  guided_core: "GuidedCore",
+  desktop_full: "DesktopFull",
+};
+
+function formatToolProfile(profile?: string, toolCount?: number): string {
+  const key = (profile ?? "").trim();
+  if (!key) {
+    return "—";
+  }
+  const label = TOOL_PROFILE_LABELS[key.toLowerCase()] ?? key;
+  if (toolCount === undefined || !Number.isFinite(toolCount) || toolCount < 0) {
+    return label;
+  }
+  return `${label} · ${Math.trunc(toolCount)} 工具`;
+}
+
 export function ContextTab({ data = {}, onCompact, onTrimToolOutputs, onExport }: ContextTabProps) {
   const [view, setView] = useState<"structured" | "raw">("structured");
   const [exportNote, setExportNote] = useState("");
@@ -193,6 +216,7 @@ export function ContextTab({ data = {}, onCompact, onTrimToolOutputs, onExport }
     ],
     ["提供商", data.provider || "—"],
     ["模型", data.model || "—"],
+    ["路由档位", formatToolProfile(data.toolProfile, data.toolCount)],
     ["上下文限制", formatNumber(data.contextLimit)],
     // 词元总数 is the current CONTEXT-WINDOW occupancy, not the turn's spend.
     ["词元总数", formatNumber(data.totalTokens)],

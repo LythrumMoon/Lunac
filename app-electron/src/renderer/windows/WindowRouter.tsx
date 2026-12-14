@@ -49,6 +49,7 @@ import {
   type ChatTurn,
   type ChatTurnAttachment,
   type TodoItem,
+  type TurnTerminalReason,
 } from "./chat/ChatStream";
 import {
   buildHelpTurn,
@@ -74,10 +75,52 @@ const TERMINAL_AGENT_EVENT_TYPES = new Set([
   "done",
   "error",
   "agent_stopped",
+  "paused",
+  "agent_paused",
+  "process_exit",
+  "agent_exit",
+  "exited",
+  "disconnect",
+  "disconnected",
 ]);
 
 /** `subtype` values that always end the current turn. */
 const TERMINAL_AGENT_EVENT_SUBTYPES = new Set(["success", "error", "interrupted"]);
+
+/**
+ * Why one terminal frame ended the turn. The timeline folds identically for
+ * every reason, but the summary keeps the user-visible wording honest:
+ * `已暂停` / `已停止` / `已中断` / `执行出错` / `已工作`.
+ */
+export function terminalReasonFromAgentEvent(
+  ev: Record<string, unknown>,
+  hasError = false,
+): TurnTerminalReason {
+  const type = typeof ev.type === "string" ? ev.type : "";
+  const subtype = typeof ev.subtype === "string" ? ev.subtype : "";
+  if (type === "agent_stopped" || subtype === "interrupted" || subtype === "stopped") {
+    return "stopped";
+  }
+  if (type === "paused" || type === "agent_paused" || subtype === "paused") {
+    return "paused";
+  }
+  if (
+    type === "process_exit" ||
+    type === "agent_exit" ||
+    type === "exited" ||
+    type === "disconnect" ||
+    type === "disconnected"
+  ) {
+    return "exited";
+  }
+  if (type === "error" || hasError) {
+    return "error";
+  }
+  if (subtype && subtype !== "success" && subtype !== "paused" && subtype !== "interrupted") {
+    return "error";
+  }
+  return "completed";
+}
 
 /** True when the value carries a `stop_reason` of `end_turn`. */
 function hasEndTurnStopReason(record: Record<string, unknown> | null | undefined): boolean {
@@ -269,6 +312,35 @@ export function contextCharsFromAgentEvent(ev: Record<string, unknown>): {
   };
 }
 
+/** Routing tier + top-level tool count advertised by a `system` / `init` frame. */
+export interface ToolProfileInfo {
+  toolProfile?: string;
+  toolCount?: number;
+}
+
+/**
+ * Reads the `system:init` routing tier (`clean_core` / `guided_core` /
+ * `desktop_full`) and the size of the top-level tool array. Both are optional:
+ * older agents do not send `tool_profile`, and the UI must keep rendering.
+ */
+export function toolProfileFromAgentEvent(
+  ev: Record<string, unknown>,
+): ToolProfileInfo | null {
+  if (ev.type !== "system" || ev.subtype !== "init") {
+    return null;
+  }
+  const profile =
+    typeof ev.tool_profile === "string" ? ev.tool_profile.trim() : "";
+  const toolCount = Array.isArray(ev.tools) ? ev.tools.length : undefined;
+  if (!profile && toolCount === undefined) {
+    return null;
+  }
+  return {
+    toolProfile: profile || undefined,
+    toolCount,
+  };
+}
+
 /**
  * Rebuild the atomic timeline persisted on a `chat.db` turn. Unreadable rows
  * are dropped instead of aborting the whole restore; legacy turns written
@@ -331,6 +403,17 @@ function timelineStepsFromHistory(value: unknown): TimelineStep[] | undefined {
     }
   }
   return steps.length > 0 ? sortTimelineSteps(steps) : undefined;
+}
+
+/** Validated persisted terminal reason; unknown strings are ignored. */
+function turnTerminalReasonFromHistory(value: unknown): TurnTerminalReason | undefined {
+  return value === "completed" ||
+    value === "paused" ||
+    value === "stopped" ||
+    value === "exited" ||
+    value === "error"
+    ? value
+    : undefined;
 }
 
 /**
@@ -440,6 +523,7 @@ export function turnsFromHistoryResponse(response: unknown): ChatTurn[] {
           ? Math.trunc(item.toolOutputChars)
           : undefined,
       completed: true,
+      terminalReason: turnTerminalReasonFromHistory(item.terminalReason),
     });
   }
   if (turns.length === 0) {
@@ -607,6 +691,7 @@ export function historySessionBody(
       processCount: turn.processCount,
       usage: turn.usage,
       toolOutputChars: turn.toolOutputChars,
+      terminalReason: turn.terminalReason,
       completed: true,
     });
   }
@@ -705,6 +790,7 @@ import {
 } from "./chat/ChatInputCard";
 import { IDLE_TOKEN_USAGE, tokenUsageFromEvent } from "./chat/tokenUsage";
 import {
+  canonicalUsageEvent,
   mergeTurnUsage,
   providerLabelFor,
   sessionTelemetry,
@@ -1530,6 +1616,12 @@ function ChatHost() {
     systemPromptChars?: number;
     toolSchemaChars?: number;
   }>({});
+  /**
+   * Routing tier + tool count from each session's newest `system:init` frame.
+   * Keyed by session so switching conversations does not show another one's
+   * profile. Purely informational (the host decides the route).
+   */
+  const [toolProfiles, setToolProfiles] = useState<Record<string, ToolProfileInfo>>({});
   const [attachments, setAttachments] = useState<InputAttachment[]>([]);
   const attachmentsRef = useRef<InputAttachment[]>([]);
   attachmentsRef.current = attachments;
@@ -1674,6 +1766,53 @@ function ChatHost() {
   );
 
   /**
+   * Closes the session's newest turn with an explicit terminal reason. Stop,
+   * pause, process exit and socket disconnect all go through here, so the
+   * timeline stops breathing immediately and folds into its one-line summary.
+   * Already-completed turns are left untouched (the normal `result` path owns
+   * their answer / usage fields).
+   */
+  const finalizeTurn = useCallback(
+    (sessionId: string, reason: TurnTerminalReason) => {
+      setSessionTurns(sessionId, (current) => {
+        const last = current[current.length - 1];
+        if (!last || last.completed) {
+          return current;
+        }
+        return [
+          ...current.slice(0, -1),
+          {
+            ...last,
+            revision: last.revision + 1,
+            completed: true,
+            terminalReason: reason,
+            durationMs:
+              last.durationMs ??
+              Math.max(100, Date.now() - (last.startedAtMs ?? Date.now())),
+            actions: last.actions?.map((action) =>
+              action.status === "running"
+                ? { ...action, status: action.isError ? "error" : "done" }
+                : action,
+            ),
+            timelineSteps: last.timelineSteps?.map((step) =>
+              step.kind === "action"
+                ? {
+                    ...step,
+                    action: {
+                      ...step.action,
+                      status: step.action.isError ? "error" : "done",
+                    },
+                  }
+                : step,
+            ),
+          },
+        ];
+      });
+    },
+    [setSessionTurns],
+  );
+
+  /**
    * Whole-map transcript write that keeps the synchronous mirror in step, so a
    * restore / delete / clear queued in the same tick can never be clobbered by
    * the next `setSessionTurns` reads.
@@ -1714,6 +1853,9 @@ function ChatHost() {
     messageCount: telemetry.messageCount,
     provider: providerLabelFor(activeModelProfile),
     model: activeModelProfile?.model || activeModelProfile?.name,
+    // Routing tier is host-decided; the tab only reports what `system:init` said.
+    toolProfile: toolProfiles[activeSessionId]?.toolProfile,
+    toolCount: toolProfiles[activeSessionId]?.toolCount,
     contextLimit: tokenUsage.limit,
     // 词元总数 is the context-window occupancy shown by the right Context bar,
     // so `使用率` above it always divides these same two numbers.
@@ -1843,10 +1985,30 @@ function ChatHost() {
           // ignore malformed frame
         }
       };
+      // A killed process / dropped link never sends a terminal frame. If the
+      // session was still streaming, close the turn as `exited` so the
+      // timeline stops breathing and folds to `已中断` immediately.
+      const markSocketClosed = () => {
+        if (wsBySlotRef.current.get(slot) !== ws) {
+          return;
+        }
+        wsBySlotRef.current.delete(slot);
+        const sessionId = sessionBySlotRef.current.get(slot);
+        if (!sessionId || stoppedSessionIdsRef.current.has(sessionId)) {
+          return;
+        }
+        if (!runningSessionIdsRef.current.includes(sessionId)) {
+          return;
+        }
+        finalizeTurn(sessionId, "exited");
+        setSessionRunning(sessionId, false);
+      };
+      ws.onclose = markSocketClosed;
+      ws.onerror = markSocketClosed;
       wsBySlotRef.current.set(slot, ws);
       return ws;
     },
-    [handshake],
+    [finalizeTurn, handshake, setSessionRunning],
   );
 
   // Every socket is closed on unmount so no slot leaks a live stream.
@@ -1855,6 +2017,8 @@ function ChatHost() {
     return () => {
       for (const ws of sockets.values()) {
         ws.onmessage = null;
+        ws.onclose = null;
+        ws.onerror = null;
         ws.close();
       }
       sockets.clear();
@@ -2871,15 +3035,22 @@ function ChatHost() {
           if (patch.completed) {
             const note = legacyTextDelta(ev);
             const answersStreamed = Boolean(last && last.answer.trim());
-            const failed = Object.prototype.hasOwnProperty.call(ev, "subtype");
-            const classified =
-              failed && ev.subtype !== "success" && ev.subtype !== "paused"
-                ? classifyChatError(
-                    typeof ev.result === "string" && ev.result.trim()
-                      ? ev.result
+            const failed =
+              ev.type === "error" ||
+              (Object.prototype.hasOwnProperty.call(ev, "subtype") &&
+                ev.subtype !== "success" &&
+                ev.subtype !== "paused" &&
+                ev.subtype !== "interrupted");
+            const classified = failed
+              ? classifyChatError(
+                  typeof ev.result === "string" && ev.result.trim()
+                    ? ev.result
+                    : typeof ev.error === "string" && ev.error.trim()
+                      ? ev.error
                       : "请求未完成",
-                  )
-                : undefined;
+                )
+              : undefined;
+            const terminalReason = terminalReasonFromAgentEvent(ev, Boolean(classified));
             if (!last) {
               return current;
             }
@@ -2897,6 +3068,7 @@ function ChatHost() {
                 revision: last.revision + 1,
                 answer,
                 completed: true,
+                terminalReason,
                 actions: last.actions?.map((action) =>
                   action.status === "running"
                     ? { ...action, status: action.isError ? "error" : "done" }
@@ -3013,7 +3185,24 @@ function ChatHost() {
     }
     const isActive = sessionId === activeSessionIdRef.current;
     if (isActive) {
-      setTokenUsage((current) => tokenUsageFromEvent(ev, current));
+      // The backend's `usage_delta` uses the short `{in,out,read,create}` shape;
+      // expand it before the generic token counter reads long field names.
+      setTokenUsage((current) => tokenUsageFromEvent(canonicalUsageEvent(ev), current));
+    }
+    // Routing tier + top-level tool count from `system:init`. Kept for every
+    // slot, like the prompt-side character counts below.
+    const initProfile = toolProfileFromAgentEvent(ev);
+    if (initProfile) {
+      setToolProfiles((current) => {
+        const previous = current[sessionId] ?? {};
+        return {
+          ...current,
+          [sessionId]: {
+            toolProfile: initProfile.toolProfile ?? previous.toolProfile,
+            toolCount: initProfile.toolCount ?? previous.toolCount,
+          },
+        };
+      });
     }
     // Prompt-side byte counts of the `system` / `init` frame: real evidence for
     // two of the 上下文构成 buckets. Captured for every slot, not only the
@@ -3064,8 +3253,16 @@ function ChatHost() {
     drainAgentEvents(sessionId, queue);
     // `agentEventPatch` already reports `done` for `result` / `turn_end`, so a
     // terminal frame is detected even when it arrives with an unusual `type`.
-    const latestTurnJustCompleted = Boolean(agentEventPatch(ev)?.done);
+    const terminalPatch = agentEventPatch(ev);
+    const latestTurnJustCompleted = Boolean(terminalPatch?.done);
     if (isTerminalAgentEvent(ev) || latestTurnJustCompleted) {
+      // Pause / exit / error frames have no transcript patch of their own, so
+      // close the open turn here with its explicit terminal reason. The normal
+      // `result` path already completed it; `finalizeTurn` then does nothing.
+      finalizeTurn(
+        sessionId,
+        terminalReasonFromAgentEvent(ev, Boolean(terminalPatch?.failed)),
+      );
       // Turn telemetry is stamped exactly once, on the first terminal frame.
       stampTurnTelemetry(sessionId, ev);
       setSessionRunning(sessionId, false);
@@ -3374,28 +3571,9 @@ function ChatHost() {
     setApprovalRequests([]);
     // Close the turn on screen right away: the terminal frame never arrives when
     // the process is killed, so the bubble used to keep its streaming state.
-    setSessionTurns(sessionId, (current) => {
-      const last = current[current.length - 1];
-      if (!last || last.completed) {
-        return current;
-      }
-      return [
-        ...current.slice(0, -1),
-        {
-          ...last,
-          revision: last.revision + 1,
-          completed: true,
-          durationMs:
-            last.durationMs ??
-            Math.max(100, Date.now() - (last.startedAtMs ?? Date.now())),
-          actions: last.actions?.map((action) =>
-            action.status === "running"
-              ? { ...action, status: action.isError ? "error" : "done" }
-              : action,
-          ),
-        },
-      ];
-    });
+    // `stopped` freezes the breathing dot in the same tick and folds the whole
+    // timeline into its `已停止` summary row.
+    finalizeTurn(sessionId, "stopped");
     touchSession(sessionId, { status: "completed", activity: "idle" });
     persistSessionTurns(sessionId);
     if (activeSlot) {
@@ -3405,9 +3583,9 @@ function ChatHost() {
     activeSessionId,
     activeSlot,
     client,
+    finalizeTurn,
     persistSessionTurns,
     setSessionRunning,
-    setSessionTurns,
     touchSession,
   ]);
 

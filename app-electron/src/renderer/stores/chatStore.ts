@@ -257,6 +257,13 @@ export function fileChangesFromTool(
   return [{ path, status: "M", additions, deletions }];
 }
 
+/**
+ * Why a chat turn reached its terminal state. Shared by the store / router and
+ * the transcript so the timeline can fold with the right Chinese status word
+ * (`已工作` / `已暂停` / `已停止` / `已中断` / `执行出错`).
+ */
+export type TurnTerminalReason = "completed" | "paused" | "stopped" | "exited" | "error";
+
 /** Atomic step kinds strung together by a monotonic `seq` inside one turn. */
 export type TimelineStepKind = "thinking" | "step_note" | "action" | "file_change";
 

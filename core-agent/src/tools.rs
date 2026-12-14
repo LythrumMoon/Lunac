@@ -1788,7 +1788,7 @@ pub fn defs(disallowed: &[String]) -> Vec<Value> {
     // Wave 3 P-TERM-1：模型侧持久交互会话（双通道）。
     //
     // **刻意不进 `CleanCore` 顶层数组**（`harness::CLEAN_CORE_TOOL_NAMES` 仍然只有
-    // 5 颗原语 + `ToolGateway`）：模型必须经 `ToolGateway(op="help"|"call")` 按需
+    // 7 颗原语 + `ToolGateway`）：模型必须经 `ToolGateway(op="help"|"call")` 按需
     // 调用，静态前缀逐字节不变，Prompt Cache 不受影响。无状态原子命令仍走
     // `Cmd` / `PowerShell`（OS 沙箱）；这组只负责「保持一个活会话」。
     all.push(json!({
@@ -5472,29 +5472,46 @@ fn cmd(ctx: &Ctx, input: &Value) -> Result<String, String> {
     if let Some(why) = block_sleep_poll(&command) {
         return Err(why);
     }
+    // Windows cmd.exe 默认按控制台代码页（中文 Windows = 936）输出内建命令文本，
+    // 而宿主把管道当 UTF-8 解码 ⇒ 中文整片变成替换字符。只在本进程切换代码页，
+    // 不改变命令本身的语义与退出码。
+    let shell_command = cmd_with_utf8_code_page(&command);
     let timeout = timeout_arg(input);
     let bypass = input
         .get("bypass_sandbox")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if !bypass {
-        let mut run = run_command_sandboxed(ctx, &command, timeout, None)?;
+        let mut run = run_command_sandboxed(ctx, &shell_command, timeout, None)?;
         if is_sandbox_init_failure(run.exit_code) {
             run = run_command_sandboxed(
                 ctx,
-                &command,
+                &shell_command,
                 timeout,
                 Some(crate::sandbox_win::SandboxLevel::RestrictedToken),
             )?;
         }
         if is_sandbox_init_failure(run.exit_code) {
-            let out = run_cmd_legacy(ctx, &command, timeout)?;
+            let out = run_cmd_legacy(ctx, &shell_command, timeout)?;
             return Ok(out + SANDBOX_INIT_FALLBACK_TAIL);
         }
         return Ok(apply_budget("Cmd", run.text));
     }
 
-    Ok(run_cmd_legacy(ctx, &command, timeout)? + SANDBOX_BYPASS_TAIL)
+    Ok(run_cmd_legacy(ctx, &shell_command, timeout)? + SANDBOX_BYPASS_TAIL)
+}
+
+/// `cmd.exe` 的 UTF-8 代码页前缀。
+///
+/// 用 `&` 而不是 `&&`：即使 `chcp` 本身失败也照常执行原命令，退出码仍是**原命令**
+/// 的退出码（`cmd /C` 取最后一条命令的退出码）。`>nul` 避免把「Active code page」
+/// 混进工具输出。非 Windows 原样返回（`run_cmd_legacy` 那边走 `sh -c`）。
+fn cmd_with_utf8_code_page(command: &str) -> String {
+    if cfg!(windows) {
+        format!("chcp 65001>nul & {command}")
+    } else {
+        command.to_string()
+    }
 }
 
 fn run_cmd_legacy(ctx: &Ctx, command: &str, timeout: u64) -> Result<String, String> {
@@ -11789,6 +11806,20 @@ mod tests {
         assert!(tail.contains("Start-Sleep"), "回执必须点名 Start-Sleep: {tail}");
         assert!(tail.contains("NEVER"), "回执的口气必须是明确的禁止: {tail}");
         assert!(tail.contains("yield your turn"), "回执要给出替代动作: {tail}");
+    }
+
+    /// Windows 的 `Cmd` 一律先切 UTF-8 代码页，避免内建命令输出按 GBK 编码后
+    /// 被宿主当成 UTF-8 解码成一片替换字符。前缀只加在本进程，原命令逐字节保留。
+    #[test]
+    fn cmd_prefixes_utf8_code_page_without_changing_the_command() {
+        let command = "echo 中文";
+        let wrapped = cmd_with_utf8_code_page(command);
+        if cfg!(windows) {
+            assert_eq!(wrapped, "chcp 65001>nul & echo 中文");
+            assert!(wrapped.ends_with(command), "原命令必须原样保留在末尾");
+        } else {
+            assert_eq!(wrapped, command);
+        }
     }
 
     /// CMD-068：`Cmd` 子进程不许看到宿主的 `LUNAC_AI_CONFIG` / `LUNAC_AGENT_TOKEN`。

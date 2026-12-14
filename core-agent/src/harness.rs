@@ -485,14 +485,16 @@ pub fn subagent_depth_reached() -> bool {
 
 /// Tools kept when the host runs in `CleanCore` (frontier reasoning models).
 ///
-/// Five frozen primitives plus `ToolGateway`. Everything else (search, patches,
-/// code symbols, desktop, web, subagents, tasks, bridge tools) is reached through
+/// Seven frozen primitives plus `ToolGateway`. Everything else (patches, code
+/// symbols, desktop, web, subagents, tasks, bridge tools) is reached through
 /// `ToolGateway(op="help" | "call")` so the top-level `tools` array never changes
 /// mid-session and the fixed prefix keeps its >90% prompt-cache hit rate.
-pub const CLEAN_CORE_TOOL_NAMES: [&str; 6] = [
+pub const CLEAN_CORE_TOOL_NAMES: [&str; 8] = [
     "Read",
     "Write",
     "Edit",
+    "Grep",
+    "Glob",
     "Cmd",
     "PowerShell",
     "ToolGateway",
@@ -2864,8 +2866,6 @@ mod tests {
             assert!(ToolProfile::GuidedCore.allows(keep), "{keep} 必须保留");
         }
         for drop in [
-            "Glob",
-            "Grep",
             "ApplyPatch",
             "DesktopUi",
             "Screenshot",
@@ -2877,6 +2877,14 @@ mod tests {
         ] {
             assert!(ToolProfile::DesktopFull.allows(drop));
             assert!(!ToolProfile::CleanCore.allows(drop), "{drop} 必须剔掉");
+        }
+        // CleanCore 现在是 7 颗原语 + ToolGateway；Grep / Glob 属于只读原语，必须保留。
+        assert_eq!(CLEAN_CORE_TOOL_NAMES.len(), 8);
+        for keep in ["Grep", "Glob"] {
+            assert!(
+                ToolProfile::CleanCore.allows(keep),
+                "{keep} 必须进入 CleanCore 顶层数组"
+            );
         }
         for drop in [
             "Preview",
@@ -2931,11 +2939,19 @@ mod tests {
         let clean_names = crate::tools::names(&clean);
         assert_eq!(
             clean_names,
-            vec!["Read", "Write", "Edit", "Cmd", "PowerShell"],
-            "CleanCore 顶层只留 5 颗原语（ToolGateway 由宿主另加）"
+            vec![
+                "Read", "Write", "Edit", "Cmd", "PowerShell", "Glob", "Grep"
+            ],
+            "CleanCore 顶层只留 7 颗原语（ToolGateway 由宿主另加）"
         );
-        for drop in ["Glob", "Grep", "ApplyPatch", "Agent", "ComputerUse"] {
+        for drop in ["ApplyPatch", "Agent", "ComputerUse"] {
             assert!(clean_names.iter().all(|n| n != drop), "{drop} 必须剔掉");
+        }
+        for keep in ["Grep", "Glob"] {
+            assert!(
+                clean_names.iter().any(|n| n == keep),
+                "{keep} 必须是 CleanCore 的顶层原语"
+            );
         }
 
         let mut guided = real.clone();

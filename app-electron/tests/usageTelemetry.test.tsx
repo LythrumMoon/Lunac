@@ -14,6 +14,7 @@ import {
 } from "../src/renderer/windows/chat/ChatInputCard";
 import {
   cacheHitRatioOf,
+  canonicalUsageEvent,
   contextComposition,
   mergeTurnUsage,
   providerLabelFor,
@@ -22,6 +23,7 @@ import {
   usageBreakdownFromAgentEvent,
   EMPTY_TURN_USAGE,
 } from "../src/renderer/windows/chat/usageTelemetry";
+import { tokenUsageFromEvent } from "../src/renderer/windows/chat/tokenUsage";
 import { ContextTab } from "../src/renderer/windows/preview/ContextTab";
 
 afterEach(() => {
@@ -73,6 +75,70 @@ describe("usage breakdown passthrough", () => {
     expect(breakdown?.outputTokens).toBe(500);
     expect(breakdown?.cacheReadTokens).toBe(1_000);
     expect(breakdown?.reasoningTokens).toBe(128);
+  });
+
+  it("parses the backend usage_delta short keys into a non-zero context side", () => {
+    const frame = {
+      type: "usage_delta",
+      usage: { create: 0, in: 1_635, out: 80, read: 52_224 },
+    };
+    const breakdown = usageBreakdownFromAgentEvent(frame);
+    expect(breakdown).not.toBeNull();
+    expect(breakdown?.inputTokens).toBe(1_635);
+    expect(breakdown?.outputTokens).toBe(80);
+    expect(breakdown?.cacheReadTokens).toBe(52_224);
+    expect(breakdown?.cacheCreationTokens).toBe(0);
+    expect(breakdown?.delta).toBe(true);
+
+    const usage = mergeTurnUsage(undefined, breakdown);
+    const contextTokens =
+      usage.inputTokens + usage.cacheReadTokens + usage.cacheCreationTokens;
+    expect(contextTokens).toBe(53_859);
+    expect(usage.cacheHitRatio).toBeCloseTo(52_224 / 53_859);
+    // 上下文占用与缓存命中率都不再是 0 / 0%。
+    const telemetry = sessionTelemetry({
+      turns: [{ user: "问", answer: "答", usage }],
+      contextUsedTokens: contextTokens,
+    });
+    expect(telemetry.contextUsedTokens).toBe(53_859);
+    expect(telemetry.cacheHitRatio).toBeGreaterThan(0.9);
+
+    // The composer/context bar reads canonical long keys; expansion is what
+    // turns the same frame into a non-zero occupancy there.
+    const counter = tokenUsageFromEvent(canonicalUsageEvent(frame), {
+      used: 0,
+      limit: 200_000,
+    });
+    expect(counter.used).toBeGreaterThan(0);
+  });
+
+  it("accumulates output across usage_delta frames and keeps the result frame authoritative", () => {
+    const first = usageBreakdownFromAgentEvent({
+      type: "usage_delta",
+      usage: { in: 1_000, out: 50, read: 9_000, create: 0 },
+    });
+    const second = usageBreakdownFromAgentEvent({
+      type: "usage_delta",
+      usage: { in: 1_200, out: 60, read: 9_500, create: 0 },
+    });
+    const merged = mergeTurnUsage(mergeTurnUsage(undefined, first), second);
+    // Prompt side keeps the latest/max observation; output is per-request and adds up.
+    expect(merged.inputTokens).toBe(1_200);
+    expect(merged.cacheReadTokens).toBe(9_500);
+    expect(merged.outputTokens).toBe(110);
+
+    const result = usageBreakdownFromAgentEvent({
+      type: "result",
+      usage: {
+        input_tokens: 5_000,
+        output_tokens: 110,
+        cache_read_input_tokens: 20_000,
+      },
+    });
+    const final = mergeTurnUsage(merged, result);
+    expect(final.inputTokens).toBe(5_000);
+    expect(final.cacheReadTokens).toBe(20_000);
+    expect(final.outputTokens).toBe(110);
   });
 
   it("merges absolute counts by maximum and sums 本轮总消耗", () => {
@@ -370,5 +436,32 @@ describe("token semantics alignment", () => {
     expect(valueOf("使用率")).toBe("30%");
     expect(valueOf("缓存写入")).toBe("1,500");
     expect(valueOf("预估费用")).toBe("$0.0182");
+  });
+});
+
+describe("路由档位 tool profile", () => {
+  const valueOf = (label: string) => {
+    const grid = screen.getByTestId("context-metric-grid");
+    return within(grid)
+      .getByText(label)
+      .parentElement?.querySelector(".lunac-context-tab__metric-value")?.textContent;
+  };
+
+  it("renders CleanCore with the top-level tool count", () => {
+    render(<ContextTab data={{ toolProfile: "clean_core", toolCount: 8 }} />);
+    expect(valueOf("路由档位")).toBe("CleanCore · 8 工具");
+  });
+
+  it("renders GuidedCore and DesktopFull without inventing a count", () => {
+    const { unmount } = render(<ContextTab data={{ toolProfile: "guided_core" }} />);
+    expect(valueOf("路由档位")).toBe("GuidedCore");
+    unmount();
+    render(<ContextTab data={{ toolProfile: "desktop_full" }} />);
+    expect(valueOf("路由档位")).toBe("DesktopFull");
+  });
+
+  it("shows — when the agent never reported a profile", () => {
+    render(<ContextTab data={{}} />);
+    expect(valueOf("路由档位")).toBe("—");
   });
 });
