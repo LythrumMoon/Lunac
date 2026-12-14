@@ -1429,6 +1429,19 @@ pub fn settings_env(
     ]
 }
 
+/// `LUNAC_SANDBOX_STRICT` 的宿主透传（E8.5）：只认**非空**值。
+///
+/// 空串 / 未设置 ⇒ `None`（不注入）—— core-agent 默认走顺滑用户态 Job 限额；
+/// `1` / `true` / `strict` ⇒ 原样透传，开启严格 AppContainer 内核沙箱。
+fn sandbox_strict_env(raw: Option<&str>) -> Option<(&'static str, String)> {
+    let value = raw?.trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(("LUNAC_SANDBOX_STRICT", value.to_string()))
+    }
+}
+
 /// 桌宠**当前模型目录**（CMD-035）：从 `<exe 根>\ModuleData\pet\lunac.pet.v1.json` 读
 /// `model`，取它的父目录。没有模型 / 文件缺失 / 坏 JSON ⇒ `None`（不设闸）。
 ///
@@ -1569,6 +1582,13 @@ fn base_spec(root: &Path) -> Result<LaunchSpec, String> {
     // 模型 / 思考力度 / 人格 / 审批方式：统一由 `settings_env` 注入，保证面板上的
     // 每项设置都有同一条进入 agent 的路径。
     env.extend(settings_env(root, &config, &prefs));
+    // E8.5：严格内核沙箱是**用户显式选择**。宿主进程里设了 `LUNAC_SANDBOX_STRICT=1`
+    // 就原样透传；不设 = core-agent 默认顺滑用户态 Job 限额（无内核隔离，如实上报）。
+    if let Some((key, value)) =
+        sandbox_strict_env(std::env::var("LUNAC_SANDBOX_STRICT").ok().as_deref())
+    {
+        env.push((key, value));
+    }
     // M10：分级路由 / 有序容灾链 / 会话硬预算。没有持久化配置时不注入任何变量，
     // 老行为（单端点、不切换、无预算闸）逐字节不变。
     if let Some(extra) = routing_env(root, &config) {
@@ -2665,6 +2685,22 @@ mod tests {
         assert!(side
             .windows(2)
             .any(|pair| pair == ["--permission-mode", "plan"]));
+    }
+
+    /// E8.5：`LUNAC_SANDBOX_STRICT` 只在宿主显式设置时透传；空串 = 不注入
+    /// （core-agent 默认走顺滑用户态 Job 限额，并在输出里如实标注无内核隔离）。
+    #[test]
+    fn e85_sandbox_strict_env_is_passed_through() {
+        assert_eq!(
+            sandbox_strict_env(Some(" 1 ")),
+            Some(("LUNAC_SANDBOX_STRICT", "1".to_string()))
+        );
+        assert_eq!(
+            sandbox_strict_env(Some("strict")),
+            Some(("LUNAC_SANDBOX_STRICT", "strict".to_string()))
+        );
+        assert_eq!(sandbox_strict_env(Some("   ")), None);
+        assert_eq!(sandbox_strict_env(None), None);
     }
 
     #[test]

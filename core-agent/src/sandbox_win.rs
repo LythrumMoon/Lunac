@@ -36,6 +36,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Default wall-clock timeout, kept byte-for-byte in sync with
@@ -157,6 +158,173 @@ impl SandboxLevel {
     pub fn is_kernel_confined(&self) -> bool {
         !matches!(self, SandboxLevel::JobOnly)
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// E8.5：Shell 隔离策略分级（默认顺滑用户态 Job 限额 vs 可选严格 AppContainer）
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// 为什么要有这一层：`AppContainer` 是**真内核沙箱**，但它对开发工具链很挑 ——
+// `node` / `npm` / `vitest` / `git` / `cargo` 经常因为「工具链目录没有 WRITE_DAC」
+// 起不来（`rc=5` / `0xC0000142`），于是模型会花几十轮用 `electron.exe` / 临时脚本绕行。
+// 默认档位（尤其是用户主动选定的「完全放行 / 自动」档）要的是**顺滑直跑**：
+// 普通进程 + Job Object（4 GiB 内存上限 + 进程树强杀），不套 AppContainer。
+//
+// 两条硬纪律（`docs/forbidden.md` §禁用 1）：
+//   ① 用户态档**绝不**自称内核沙箱：输出里必须带 [`JOB_ONLY_BANNER`]；
+//   ② 严格档只在**显式要求**时开启（`LUNAC_SANDBOX_STRICT=1` /
+//      `LUNAC_SANDBOX_MODE=appcontainer|strict`），不会被「自动档」隐式降级或升级。
+
+/// 显式要求严格内核隔离：`LUNAC_SANDBOX_STRICT=1`（也认 `true` / `strict` / `appcontainer`）。
+pub const SANDBOX_STRICT_ENV: &str = "LUNAC_SANDBOX_STRICT";
+/// 隔离档位覆盖：`LUNAC_SANDBOX_MODE=appcontainer|strict|job-only`。
+///
+/// 与 [`SandboxMode`]（文件系统档位：能写哪里）同名但语义不同 —— 这里管「有没有内核隔离」。
+/// 认不出的值一律忽略（回落到默认策略），不静默降级成别的档。
+pub const SANDBOX_TIER_ENV: &str = "LUNAC_SANDBOX_MODE";
+
+/// 用户态 Job 限额档的**诚实横幅**（`docs/forbidden.md` §禁用 1：绝不把用户态说成内核沙箱）。
+pub const JOB_ONLY_BANNER: &str = "[sandbox: job-only | 无内核隔离，仅 Job 4GiB 限额]";
+
+/// `Cmd` / `PowerShell` 的隔离策略档。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShellSandboxPolicy {
+    /// 默认顺滑档：普通进程 + Job Object（4 GiB 内存上限 + 进程树强杀），**不套 AppContainer**。
+    #[default]
+    JobOnly,
+    /// 严格档：AppContainer 内核沙箱（工作区之外 kernel-denied）。
+    StrictKernel,
+}
+
+/// 档位字符串的归一化：大小写不敏感，`-` / `_` 视为同一种分隔。
+fn normalize_tier(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase().replace(['-', '_'], "")
+}
+
+impl ShellSandboxPolicy {
+    /// 对外标识（日志用）。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ShellSandboxPolicy::JobOnly => "job-only",
+            ShellSandboxPolicy::StrictKernel => "strict-kernel",
+        }
+    }
+
+    /// 这一档是否真的把文件系统关进内核边界（用户态档恒为假）。
+    pub fn is_kernel_confined(&self) -> bool {
+        matches!(self, ShellSandboxPolicy::StrictKernel)
+    }
+
+    /// 对应的 [`SandboxLevel`]（用户态档 = `JobOnly`，严格档 = `AppContainer`）。
+    ///
+    /// 严格档起不来时由 [`Sandbox::prepare_with`] 如实降级，绝不冒充。
+    pub fn level(&self) -> SandboxLevel {
+        match self {
+            ShellSandboxPolicy::JobOnly => SandboxLevel::JobOnly,
+            ShellSandboxPolicy::StrictKernel => SandboxLevel::AppContainer,
+        }
+    }
+
+    /// 输出横幅：用户态档必须带诚实说明，严格档不额外加（头部行已写 `appcontainer`）。
+    pub fn banner(&self) -> Option<&'static str> {
+        match self {
+            ShellSandboxPolicy::JobOnly => Some(JOB_ONLY_BANNER),
+            ShellSandboxPolicy::StrictKernel => None,
+        }
+    }
+
+    /// `LUNAC_SANDBOX_STRICT` 是否显式要求严格内核隔离。
+    pub fn strict_requested(raw: Option<&str>) -> bool {
+        matches!(
+            raw.map(normalize_tier).as_deref(),
+            Some("1")
+                | Some("true")
+                | Some("yes")
+                | Some("on")
+                | Some("strict")
+                | Some("appcontainer")
+                | Some("kernel")
+        )
+    }
+
+    /// `LUNAC_SANDBOX_MODE` 的显式档位覆盖（认不出返回 `None`，交给默认策略）。
+    pub fn explicit_tier(raw: Option<&str>) -> Option<Self> {
+        match raw.map(normalize_tier).as_deref() {
+            Some("appcontainer") | Some("strict") | Some("kernel") => Some(Self::StrictKernel),
+            Some("jobonly") | Some("usermode") | Some("userspace") => Some(Self::JobOnly),
+            _ => None,
+        }
+    }
+
+    /// `--permission-mode` 是否是用户显式选定的「完全放行」档。
+    pub fn is_bypass_permission_mode(mode: &str) -> bool {
+        matches!(
+            normalize_tier(mode).as_str(),
+            "bypasspermissions" | "bypass" | "dangerouslyskippermissions"
+        )
+    }
+
+    /// 纯决策函数（可单测，不读进程环境）。
+    ///
+    /// 优先级（从高到低）：
+    ///   ① `LUNAC_SANDBOX_STRICT=1` ⇒ 严格 AppContainer；
+    ///   ② `LUNAC_SANDBOX_MODE=appcontainer|strict|job-only` ⇒ 显式档位；
+    ///   ③ `--permission-mode bypassPermissions` 或 `LUNAC_RUN_MODE=auto` ⇒ 用户态 Job 限额；
+    ///   ④ 其余（默认 / acceptEdits / plan / 白名单）⇒ 严格 AppContainer（保持原有行为）。
+    pub fn resolve(
+        permission_mode: &str,
+        run_mode: Option<&str>,
+        strict_env: Option<&str>,
+        tier_env: Option<&str>,
+    ) -> Self {
+        if Self::strict_requested(strict_env) {
+            return Self::StrictKernel;
+        }
+        if let Some(tier) = Self::explicit_tier(tier_env) {
+            return tier;
+        }
+        let auto_run = run_mode
+            .map(|value| value.trim().eq_ignore_ascii_case("auto"))
+            .unwrap_or(false);
+        if Self::is_bypass_permission_mode(permission_mode) || auto_run {
+            Self::JobOnly
+        } else {
+            Self::StrictKernel
+        }
+    }
+
+    /// 生产入口：读进程级 `--permission-mode`（见 [`set_permission_mode`]）与当前环境。
+    pub fn from_env() -> Self {
+        let run_mode = std::env::var("LUNAC_RUN_MODE").ok();
+        let strict = std::env::var(SANDBOX_STRICT_ENV).ok();
+        let tier = std::env::var(SANDBOX_TIER_ENV).ok();
+        Self::resolve(
+            permission_mode(),
+            run_mode.as_deref(),
+            strict.as_deref(),
+            tier.as_deref(),
+        )
+    }
+}
+
+/// 进程级 `--permission-mode`（启动时由 `lib::run_cli_from` 写一次）。
+static PERMISSION_MODE: OnceLock<String> = OnceLock::new();
+
+/// 记录用户选定的审批档位。只写一次：后续调用不会覆盖第一份真相。
+pub fn set_permission_mode(mode: &str) {
+    let _ = PERMISSION_MODE.set(mode.trim().to_string());
+}
+
+/// 当前进程的 `--permission-mode`（未设置 = 空串，按默认严格档处理）。
+pub fn permission_mode() -> &'static str {
+    PERMISSION_MODE.get().map(String::as_str).unwrap_or("")
+}
+
+/// 当前是否是用户显式选定的「完全放行」档（`--permission-mode bypassPermissions`）。
+///
+/// 只用于**工作区边界**的放行判定；危险命令 / 敏感硬红线照旧硬拒（见 `tools.rs`）。
+pub fn bypass_permissions_active() -> bool {
+    ShellSandboxPolicy::is_bypass_permission_mode(permission_mode())
 }
 
 /// 一次执行的沙箱规格。
@@ -2288,6 +2456,94 @@ mod tests {
         assert_eq!(SandboxLevel::JobOnly.as_str(), "job_only");
         assert!(!SandboxLevel::JobOnly.is_kernel_confined());
         assert!(SandboxLevel::RestrictedToken.is_kernel_confined());
+    }
+
+    /// E8.5：完全放行档默认走用户态 Job 限额（诚实标注无内核隔离）；
+    /// 显式 `LUNAC_SANDBOX_STRICT=1` 仍走严格 AppContainer。
+    #[test]
+    fn e85_sandbox_policy_bypass_defaults_to_job_only_and_strict_env_wins() {
+        for mode in [
+            "bypassPermissions",
+            "bypass-permissions",
+            "bypass_permissions",
+            "BYPASSPERMISSIONS",
+            "dangerously-skip-permissions",
+        ] {
+            let policy = ShellSandboxPolicy::resolve(mode, None, None, None);
+            assert_eq!(policy, ShellSandboxPolicy::JobOnly, "{mode}");
+            assert!(!policy.is_kernel_confined(), "{mode}");
+            assert_eq!(policy.level(), SandboxLevel::JobOnly, "{mode}");
+        }
+        // 自动档（`LUNAC_RUN_MODE=auto`）同一条口径：顺滑直跑，不套 AppContainer。
+        assert_eq!(
+            ShellSandboxPolicy::resolve("acceptEdits", Some("auto"), None, None),
+            ShellSandboxPolicy::JobOnly
+        );
+
+        // 显式严格 ⇒ AppContainer（bypass 也不降级）。
+        for strict in ["1", "true", "yes", "on", "strict", "appcontainer"] {
+            let policy = ShellSandboxPolicy::resolve("bypassPermissions", None, Some(strict), None);
+            assert_eq!(policy, ShellSandboxPolicy::StrictKernel, "{strict}");
+            assert!(policy.is_kernel_confined(), "{strict}");
+            assert_eq!(policy.level(), SandboxLevel::AppContainer, "{strict}");
+        }
+        // `LUNAC_SANDBOX_MODE=appcontainer|strict` 同样开启严格档。
+        for tier in ["appcontainer", "strict"] {
+            assert_eq!(
+                ShellSandboxPolicy::resolve("bypassPermissions", None, None, Some(tier)),
+                ShellSandboxPolicy::StrictKernel,
+                "{tier}"
+            );
+        }
+
+        // 默认 / acceptEdits / plan / 白名单档保持原有 AppContainer 行为。
+        for mode in ["", "acceptEdits", "default", "plan", "allowlist"] {
+            assert_eq!(
+                ShellSandboxPolicy::resolve(mode, None, None, None),
+                ShellSandboxPolicy::StrictKernel,
+                "{mode}"
+            );
+        }
+        // 显式 job-only 档也能覆盖默认严格档（供排障 / 兼容回退）。
+        assert_eq!(
+            ShellSandboxPolicy::resolve("acceptEdits", None, None, Some("job-only")),
+            ShellSandboxPolicy::JobOnly
+        );
+    }
+
+    /// E8.5：用户态档的横幅必须**如实**写「无内核隔离」——绝不自称沙箱。
+    #[test]
+    fn e85_job_only_banner_says_no_kernel_isolation() {
+        let banner = ShellSandboxPolicy::JobOnly
+            .banner()
+            .expect("job-only 必须带横幅");
+        assert_eq!(banner, JOB_ONLY_BANNER);
+        assert!(banner.contains("job-only"), "{banner}");
+        assert!(banner.contains("无内核隔离"), "{banner}");
+        assert!(banner.contains("Job 4GiB"), "{banner}");
+        assert!(
+            ShellSandboxPolicy::StrictKernel.banner().is_none(),
+            "严格档不额外加用户态横幅"
+        );
+    }
+
+    /// E8.5：强制 `JobOnly` 的沙箱**绝不**报成 AppContainer（哪怕机器上能建容器）。
+    #[test]
+    fn e85_forced_job_only_never_reports_appcontainer() {
+        let sbx = Sandbox::prepare_forced(
+            SandboxSpec {
+                mode: SandboxMode::WorkspaceWrite,
+                network: false,
+                workspace: Some(std::env::temp_dir().join("lunac-sbx-e85-ws")),
+                temp_dir: std::env::temp_dir().join("lunac-sbx-e85-tmp"),
+            },
+            SandboxLevel::JobOnly,
+        );
+        assert_eq!(sbx.level(), SandboxLevel::JobOnly);
+        assert!(sbx.reason().is_some(), "必须给出降级原因");
+        let note = sbx.honesty_note();
+        assert!(note.contains("NO filesystem or network isolation"), "{note}");
+        assert!(!note.contains("appcontainer"), "{note}");
     }
 
     /// 头部行格式（工具输出第一行）必须逐字符合契约。

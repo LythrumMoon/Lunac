@@ -3150,6 +3150,9 @@ pub fn eligible_subdir(cwd: &Path, dir: &Path) -> bool {
 ///   · 反过来，`\\?\D:\Work\x` 这类 canonicalize 产物与 `D:\Work` 组件对不上时，
 ///     前缀判断失效 —— 这条方向是**越界放行**，比前者严重得多。
 fn guard(ctx: &Ctx, path: &Path) -> Result<(), String> {
+    if let Some(rule) = sensitive_hard_redline(path) {
+        return Err(redline_error(path, rule));
+    }
     let switched = ctx
         .workspace
         .lock()
@@ -3175,6 +3178,68 @@ fn guard(ctx: &Ctx, path: &Path) -> Result<(), String> {
             root.display()
         ))
     }
+}
+
+/// 不可逾越的敏感硬红线（`docs/forbidden.md` §禁用 1 / §禁用 7）。
+///
+/// **任何档位、任何审批结果都拒绝** —— `bypassPermissions` 也不例外：
+///   · Lunac 安装根下的 `config\`（含 `ai.json` 里的 API Key）与 `Modules\`；
+///   · 用户 `.ssh\` / `.aws\` / `.gnupg\`。
+///
+/// 返回命中的规则名（审计与拒绝文案共用）；未命中返回 `None`。
+/// 判据与 [`path_is_within`] 同源（大小写不敏感 + 剥 `\\?\` + canonicalize 已存在祖先），
+/// **不新造第二套路径归一**（`forbidden.md` §禁用 62）。
+pub(crate) fn sensitive_hard_redline(path: &Path) -> Option<&'static str> {
+    let target = normalize(&strip_verbatim(path));
+    if let Some(root) = crate::install_root_dir() {
+        let root = normalize(&strip_verbatim(&root));
+        // 只认绝对根：相对路径（测试里常见的 marker）没有「安装根」语义，不能误伤。
+        if root.is_absolute() {
+            for (name, rule) in [
+                ("config", "r4:hard-redline:lunac-config"),
+                ("Modules", "r4:hard-redline:lunac-modules"),
+            ] {
+                let dir = normalize(&strip_verbatim(&root.join(name)));
+                if path_is_within(&target, &dir) {
+                    return Some(rule);
+                }
+            }
+        }
+    }
+    // `LUNAC_AI_CONFIG` 可以指到安装根之外：那份文件同样含 API Key，一起拦。
+    // 同样只认绝对路径（相对值没有确定的落点）。
+    if let Some(config) = crate::ai_config_file() {
+        if config.is_absolute() {
+            let config = normalize(&strip_verbatim(&config));
+            if path_is_within(&target, &config) {
+                return Some("r4:hard-redline:lunac-config");
+            }
+        }
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        let profile = PathBuf::from(profile);
+        for (name, rule) in [
+            (".ssh", "r4:hard-redline:ssh-keys"),
+            (".aws", "r4:hard-redline:aws-credentials"),
+            (".gnupg", "r4:hard-redline:gnupg-home"),
+        ] {
+            let dir = normalize(&strip_verbatim(&profile.join(name)));
+            if path_is_within(&target, &dir) {
+                return Some(rule);
+            }
+        }
+    }
+    None
+}
+
+/// 敏感硬红线的统一拒绝文案（模型要能分清「界外可审批」与「红线永不可碰」）。
+fn redline_error(path: &Path, rule: &str) -> String {
+    format!(
+        "Access denied: {} is a protected directory ({rule}). Lunac config/ (API keys), Modules/, \
+         and the user's .ssh/.aws/.gnupg are never readable or writable by the agent, in every \
+         approval mode (including bypassPermissions).",
+        path.display()
+    )
 }
 
 /// 路径是否落在**技能目录**之内（CMD-047A：`LUNAC_AI_EXTENSIONS_DIR`，回退
@@ -3354,13 +3419,15 @@ fn r4_context(ctx: &Ctx) -> r4_zones::Context {
 fn r4_write_decision(ctx: &Ctx, path: &Path) -> (bool, &'static str, String) {
     let lexical = normalize(&strip_verbatim(path));
     let canonical = canonical_prefix(&lexical).unwrap_or_else(|| lexical.clone());
+    let target = canonical.to_string_lossy().to_string();
+    // E8.5：敏感硬红线优先于 zone 表 —— `config\` 的**读**在 zone 里是 Allow，
+    // 但它含 API Key，任何档位都不许静默读写。
+    if let Some(rule) = sensitive_hard_redline(&canonical) {
+        return (false, rule, target);
+    }
     let verdict = r4_context(ctx).classify_path(r4_zones::Kind::Write, &canonical);
     let allow = verdict.access != r4_zones::Access::Deny;
-    (
-        allow,
-        verdict.rule,
-        canonical.to_string_lossy().to_string(),
-    )
+    (allow, verdict.rule, target)
 }
 
 /// 写类工具的统一 R4 预检。审批闸在弹卡 / 自动放行**之前**调用它：
@@ -3619,6 +3686,15 @@ fn r4_apply_path_permissions(
     kind: r4_zones::Kind,
     verdict: r4_zones::Verdict,
 ) -> r4_zones::Verdict {
+    // E8.5：敏感硬红线在**任何档位**（含 bypassPermissions）都是 Deny，
+    // 且不弹卡 —— 用户也没有「批准」这条路径。
+    if let Some(rule) = sensitive_hard_redline(&verdict.target) {
+        return r4_zones::Verdict {
+            access: r4_zones::Access::Deny,
+            rule,
+            target: verdict.target,
+        };
+    }
     let Some(permissions) = permissions else {
         return verdict;
     };
@@ -3851,6 +3927,24 @@ fn r4_auto_degraded_reason(
 /// `ListDir` / `WebFetch` / `WebSearch` / `mcp__*` / `ComputerUse` /
 /// `Cmd` / `PowerShell` / `SandboxExec`。`Write` 系沿用原有硬闸。
 pub(crate) fn r4_preflight(ctx: &Ctx, name: &str, input: &Value) -> R4Preflight {
+    r4_preflight_with_tier(
+        ctx,
+        name,
+        input,
+        crate::sandbox_win::bypass_permissions_active(),
+    )
+}
+
+/// [`r4_preflight`] 的纯参数版本（`bypass_tier` 由调用方给，便于单测）。
+///
+/// `bypass_tier = true` 表示用户显式选定了「完全放行」档：**常规工作区外路径**
+/// 直接放行；敏感硬红线、危险命令、`CMD_BLACKLIST` 仍是 `Deny`（`forbidden.md` §禁用 1）。
+fn r4_preflight_with_tier(
+    ctx: &Ctx,
+    name: &str,
+    input: &Value,
+    bypass_tier: bool,
+) -> R4Preflight {
     let permissions = r4_permissions(ctx);
     let permissions_ref = permissions.as_ref();
     let mut worst: Option<r4_zones::Verdict> = None;
@@ -3862,7 +3956,7 @@ pub(crate) fn r4_preflight(ctx: &Ctx, name: &str, input: &Value) -> R4Preflight 
         if let Some(verdict) = r4_remote_tool_verdict(permissions_ref, name, input) {
             worst = Some(verdict);
         }
-        return r4_finish_preflight(name, worst);
+        return r4_finish_preflight(name, worst, bypass_tier);
     }
 
     match name {
@@ -3955,6 +4049,19 @@ pub(crate) fn r4_preflight(ctx: &Ctx, name: &str, input: &Value) -> R4Preflight 
                 if let Some(rule) = r4_dangerous_command(command) {
                     return R4Preflight::Deny(format!("R4 policy denied {name}: {rule}"));
                 }
+                // E8.5：命令里出现敏感硬红线（config\ / Modules\ / .ssh …）⇒ 任何档位硬拒，
+                // 连卡都不弹。`bypassPermissions` 也不例外。
+                if let Some((path, rule)) = r4_context(ctx)
+                    .command_paths(command)
+                    .into_iter()
+                    .find_map(|path| sensitive_hard_redline(&path).map(|rule| (path, rule)))
+                {
+                    return R4Preflight::Deny(format!(
+                        "R4 policy denied {name} on {} ({rule}). Protected directories are never \
+                         readable or writable, in any approval mode.",
+                        path.display()
+                    ));
+                }
                 let bypass = input
                     .get("bypass_sandbox")
                     .and_then(Value::as_bool)
@@ -4023,7 +4130,9 @@ pub(crate) fn r4_preflight(ctx: &Ctx, name: &str, input: &Value) -> R4Preflight 
                 // Out-of-workspace execution is only allowed through the explicit
                 // `bypass_sandbox: true` path (which itself always forces a card);
                 // a plain sandboxed shell must stay inside the workspace.
-                if verdict.access == r4_zones::Access::Ask && !bypass {
+                // E8.5：完全放行档（`bypassPermissions`）例外 —— 常规界外命令直接放行，
+                // 但敏感硬红线与危险命令仍在上面被 Deny。
+                if verdict.access == r4_zones::Access::Ask && !bypass && !bypass_tier {
                     return R4Preflight::Deny(format!(
                         "R4 policy denied {name} on {} ({}). Out-of-workspace execution needs \
                          `bypass_sandbox: true`, which always shows an explicit approval card.",
@@ -4054,7 +4163,7 @@ pub(crate) fn r4_preflight(ctx: &Ctx, name: &str, input: &Value) -> R4Preflight 
                             if let Some(cwd_verdict) =
                                 r4_path_verdict_kind(ctx, raw, r4_zones::Kind::Read)
                             {
-                                if cwd_verdict.access == r4_zones::Access::Ask {
+                                if cwd_verdict.access == r4_zones::Access::Ask && !bypass_tier {
                                     return R4Preflight::Deny(format!(
                                         "R4 policy denied {name}: cwd {} is outside the \
                                          workspace; out-of-workspace execution needs \
@@ -4071,12 +4180,20 @@ pub(crate) fn r4_preflight(ctx: &Ctx, name: &str, input: &Value) -> R4Preflight 
         _ => return R4Preflight::Allow,
     }
 
-    r4_finish_preflight(name, worst)
+    r4_finish_preflight(name, worst, bypass_tier)
+}
+
+/// 这条 `Ask` 是否只是「路径在工作区之外」（供审批卡标注 `outside_workspace: true`）。
+///
+/// 敏感硬红线 / 危险命令走的是 `Deny`，永远不会到这里 —— 标注只描述「可审批的界外路径」。
+pub(crate) fn r4_ask_is_outside_workspace(reason: &str) -> bool {
+    reason.contains("r4:file:outside-bound-workspace")
 }
 
 fn r4_finish_preflight(
     name: &str,
     worst: Option<r4_zones::Verdict>,
+    bypass_tier: bool,
 ) -> R4Preflight {
     match worst {
         Some(verdict) if verdict.access == r4_zones::Access::Deny => {
@@ -4087,6 +4204,10 @@ fn r4_finish_preflight(
             ))
         }
         Some(verdict) if verdict.access == r4_zones::Access::Ask => {
+            // 完全放行档：常规界外路径直接放行（敏感红线 / 危险命令是 Deny，走不到这里）。
+            if bypass_tier && verdict.rule == "r4:file:outside-bound-workspace" {
+                return R4Preflight::Allow;
+            }
             R4Preflight::Ask(format!(
                 "R4 requires user confirmation for {name} on {} ({}).",
                 verdict.target.display(),
@@ -4231,6 +4352,13 @@ pub(crate) fn r4_guard_command(ctx: &Ctx, tool: &str, command: &str) -> Result<(
         denied = Some(("r4:builtin:dangerous-command", label.clone()));
     } else if let Some(rule) = r4_dangerous_command(command) {
         denied = Some((rule, command.to_string()));
+    } else if let Some((path, rule)) = r4_context(ctx)
+        .command_paths(command)
+        .into_iter()
+        .find_map(|path| sensitive_hard_redline(&path).map(|rule| (path, rule)))
+    {
+        // E8.5：命令里出现 config\ / Modules\ / .ssh 等敏感硬红线 ⇒ 任何档位硬拒。
+        denied = Some((rule, path.display().to_string()));
     } else {
         let verdict = r4_context(ctx).classify_command(command);
         if verdict.access == r4_zones::Access::Deny {
@@ -4288,6 +4416,33 @@ pub(crate) fn guard_read(ctx: &Ctx, path: &Path) -> Result<(), String> {
         return Ok(());
     }
     guard(ctx, path)
+}
+
+/// **审批感知**的读类闸：`Read` / `Glob` / `Grep` 用这一条（E8.5）。
+///
+/// 与 [`guard_read`] 的分工：
+///   · 敏感硬红线（`config\` / `Modules\` / `.ssh` / `.aws` / `.gnupg`）→ 硬拒，任何档位；
+///   · 工作区外的**常规**路径 → 执行阶段不再一刀切硬拒，交给审批闸
+///     （`r4_preflight` 发 `Ask` 卡并标注 `outside_workspace`；完全放行档直接 `Allow`）。
+///
+/// [`guard_read`] 保持原有的严格工作区锁语义，继续服务 LSP / `SendUserFile` 等调用点 ——
+/// 「默认安全模式拒绝逃逸目录」的既有单测因此逐条不变。
+fn guard_read_for_tool(ctx: &Ctx, path: &Path) -> Result<(), String> {
+    if let Some(root) = in_deny_read_dirs(&ctx.deny_read_dirs, path) {
+        return Err(format!(
+            "Access denied: {} is inside a read-blocked directory ({})",
+            path.display(),
+            root.display()
+        ));
+    }
+    if is_clipboard_attachment_path(path) {
+        return Ok(());
+    }
+    if let Some(rule) = sensitive_hard_redline(path) {
+        return Err(redline_error(path, rule));
+    }
+    // 常规工作区外路径：审批闸是唯一决策点（见 `r4_preflight`）。
+    Ok(())
 }
 
 /// Lunac **剪贴板附件缓存**的路径后缀（多段拼接，逐段比较）：宿主是
@@ -4578,7 +4733,7 @@ fn guard_stale_write(ctx: &Ctx, path: &Path) -> Result<(), String> {
 
 fn read(ctx: &Ctx, input: &Value) -> Result<String, String> {
     let path = resolve(ctx, &str_arg(input, "file_path")?);
-    guard_read(ctx, &path)?;
+    guard_read_for_tool(ctx, &path)?;
 
     let meta = fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     if meta.is_dir() {
@@ -5721,7 +5876,21 @@ fn run_command_sandboxed(
     let cwd = effective_cwd(ctx);
     let mode = crate::sandbox_win::SandboxMode::WorkspaceWrite;
     let spec = crate::sandbox_win::SandboxSpec::new(mode, false, Some(cwd.clone()));
-    let sandbox = match forced {
+    // E8.5：默认顺滑用户态 Job 限额（完全放行 / 自动档），显式要求时才走 AppContainer。
+    // 用户态档忽略 `forced`：`forced` 只服务「AppContainer 初始化失败 → 受限令牌重试」
+    // 这条严格档的回退路径；命令**自己**返回 0xC0000142 时不该把档位拉回令牌级。
+    let policy = crate::sandbox_win::ShellSandboxPolicy::from_env();
+    crate::log::debug(format!(
+        "Shell 隔离策略: {}（kernel_confined={}）",
+        policy.as_str(),
+        policy.is_kernel_confined()
+    ));
+    let level = if policy.is_kernel_confined() {
+        forced
+    } else {
+        Some(policy.level())
+    };
+    let sandbox = match level {
         Some(level) => crate::sandbox_win::Sandbox::prepare_forced(spec, level),
         None => crate::sandbox_win::Sandbox::prepare(spec),
     };
@@ -5749,6 +5918,13 @@ fn run_command_sandboxed(
     let mut text = outcome.header(mode, false);
     text.push('\n');
     text.push_str(&sandbox.honesty_note());
+    // forbidden.md §禁用 1：用户态档必须如实写「无内核隔离」，绝不自称沙箱。
+    if let Some(banner) = policy.banner() {
+        if outcome.meta.level == crate::sandbox_win::SandboxLevel::JobOnly {
+            text.push('\n');
+            text.push_str(banner);
+        }
+    }
     if outcome.meta.truncated {
         text.push_str(&format!(
             "\n[output truncated at {MAX_PIPE_BYTES} bytes per stream; rerun with a narrower command]"
@@ -6909,7 +7085,7 @@ fn glob(ctx: &Ctx, input: &Value) -> Result<String, String> {
         Some(p) if !p.trim().is_empty() => resolve(ctx, p),
         _ => effective_cwd(ctx),
     };
-    guard_read(ctx, &base)?;
+    guard_read_for_tool(ctx, &base)?;
 
     // 模式以分隔符结尾 ⇒ 调用方要的是**目录**（`*/` = 直接子目录）。glob 的模式本身
     // 不吃结尾的分隔符（`*/` 一条也匹配不到），所以匹配时去掉它、改用 `is_dir()` 过滤；
@@ -7071,7 +7247,7 @@ fn grep(ctx: &Ctx, input: &Value) -> Result<String, String> {
         Some(p) if !p.trim().is_empty() => resolve(ctx, p),
         _ => effective_cwd(ctx),
     };
-    guard_read(ctx, &base)?;
+    guard_read_for_tool(ctx, &base)?;
 
     let ignore_case = input
         .get("ignore_case")
@@ -11636,6 +11812,133 @@ mod tests {
         assert!(matches!(credential_cmd, R4Preflight::Deny(_)), "{credential_cmd:?}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// E8.5：敏感硬红线（`config\` / `Modules\` / `.ssh`）在**任何档位**
+    /// （含 `bypassPermissions`）一律硬拦截 —— 连审批卡都不弹。
+    #[test]
+    fn e85_sensitive_redlines_deny_in_every_tier() {
+        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = r4_test_root("e85-redline");
+        fs::create_dir_all(root.join("config").join("ai")).unwrap();
+        fs::create_dir_all(root.join("Modules")).unwrap();
+        let _env = RootEnv::set(&root);
+        let ctx = test_ctx();
+
+        let config = root.join("config").join("ai").join("ai.json");
+        let modules = root.join("Modules").join("plugin.dll");
+        for path in [&config, &modules] {
+            assert!(
+                sensitive_hard_redline(path).is_some(),
+                "{} 必须命中敏感硬红线",
+                path.display()
+            );
+            assert!(
+                r4_guard_write(&ctx, "Write", path).is_err(),
+                "执行侧必须硬拒 {}",
+                path.display()
+            );
+            for bypass in [false, true] {
+                let write = r4_preflight_with_tier(
+                    &ctx,
+                    "Write",
+                    &json!({ "file_path": path.to_string_lossy() }),
+                    bypass,
+                );
+                assert!(
+                    matches!(write, R4Preflight::Deny(_)),
+                    "bypass={bypass} 写入 {} 必须 Deny，实际 {write:?}",
+                    path.display()
+                );
+                let read = r4_preflight_with_tier(
+                    &ctx,
+                    "Read",
+                    &json!({ "file_path": path.to_string_lossy() }),
+                    bypass,
+                );
+                assert!(
+                    matches!(read, R4Preflight::Deny(_)),
+                    "bypass={bypass} 读取 {} 必须 Deny，实际 {read:?}",
+                    path.display()
+                );
+            }
+        }
+
+        // 用户 `.ssh`：红线独立于安装根，任何档位都拒。
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let key = PathBuf::from(profile).join(".ssh").join("id_rsa");
+            assert!(sensitive_hard_redline(&key).is_some(), ".ssh 必须命中红线");
+            let denied = r4_preflight_with_tier(
+                &ctx,
+                "Write",
+                &json!({ "file_path": key.to_string_lossy() }),
+                true,
+            );
+            assert!(matches!(denied, R4Preflight::Deny(_)), "{denied:?}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// E8.5：常规工作区外路径不再在执行阶段死锁在硬拒 ——
+    /// 预检发 `Ask`（审批卡标注 `outside_workspace`），用户批准后 `Write` / `Read`
+    /// 正常通过；完全放行档预检直接 `Allow`。`guard` 的默认严格语义保持不变。
+    #[test]
+    fn e85_outside_workspace_ask_then_approval_passes() {
+        let base = std::env::temp_dir().join(format!("lunac-e85-outside-{}", std::process::id()));
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let mut ctx = test_ctx();
+        ctx.cwd = ws.clone();
+        ctx.locked = true;
+        ctx.workspace = Arc::new(Mutex::new(Some(ws.clone())));
+
+        let target = outside.join("report.txt");
+        let target_json = json!({ "file_path": target.to_string_lossy() });
+
+        // 1) 默认档：预检发 Ask，并标注这是界外路径（前端 ApprovalDock 据此提示）。
+        let ask = r4_preflight_with_tier(&ctx, "Write", &target_json, false);
+        let reason = match &ask {
+            R4Preflight::Ask(reason) => reason.clone(),
+            other => panic!("界外写必须进审批，实际 {other:?}"),
+        };
+        assert!(r4_ask_is_outside_workspace(&reason), "{reason}");
+        let read_ask = r4_preflight_with_tier(&ctx, "Read", &target_json, false);
+        assert!(matches!(read_ask, R4Preflight::Ask(_)), "{read_ask:?}");
+
+        // 2) 执行阶段不再硬拒：审批通过后 write / read 都正常。
+        let wrote = write(
+            &ctx,
+            &json!({ "file_path": target.to_string_lossy(), "content": "e85-ok" }),
+        )
+        .expect("审批通过后界外写必须落盘");
+        assert!(wrote.contains("report.txt"), "{wrote}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "e85-ok");
+        let text = read(&ctx, &target_json).expect("审批通过后界外读必须成功");
+        assert!(text.contains("e85-ok"), "{text}");
+
+        // 3) 完全放行档：常规界外路径直接放行（敏感红线 / 危险命令仍是 Deny）。
+        assert_eq!(
+            r4_preflight_with_tier(&ctx, "Write", &target_json, true),
+            R4Preflight::Allow
+        );
+        assert_eq!(
+            r4_preflight_with_tier(&ctx, "Read", &target_json, true),
+            R4Preflight::Allow
+        );
+
+        // 4) 工作区内的默认严格校验不受影响：`guard` 照旧拒绝逃逸目录。
+        assert!(guard(&ctx, &ws.join("inside.txt")).is_ok());
+        assert!(
+            guard(&ctx, &outside.join("other.txt")).is_err(),
+            "guard 的严格语义必须保持不变"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     /// 把 `LUNAC_ROOT_DIR` 临时指向一个测试根；`Drop` 时恢复原值（env 测试串行）。

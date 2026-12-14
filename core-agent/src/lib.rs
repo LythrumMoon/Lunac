@@ -5155,6 +5155,7 @@ fn open_approval(
     input: &Value,
     task_id: Option<&str>,
     force_user_confirmation: bool,
+    outside_workspace: bool,
 ) -> Pending {
     let request_id = next_request_id();
     let (tx, rx) = mpsc::channel::<Value>();
@@ -5180,6 +5181,11 @@ fn open_approval(
     // R4 的 Ask 不能被前端的「自动审批」吞掉；宿主必须为这张卡强制走人工确认。
     if force_user_confirmation {
         request["force_user_confirmation"] = json!(true);
+    }
+    // E8.5：工作区之外的常规读写走同一张卡，但明确标注「界外路径」——
+    // 前端 ApprovalDock 据此显示提示；敏感硬红线不会走到这里（预检直接 Deny）。
+    if outside_workspace {
+        request["outside_workspace"] = json!(true);
     }
     // 命令类工具附上**执行侧**的静态安全分析（见 bash_safety.rs）：
     // 前端只拿到命令字符串，正则挡不住引号拼接 / 包装器 / 变量 / 串联的后半段。
@@ -6621,6 +6627,10 @@ where
             }
         }
     }
+    // E8.5：把用户档位交给 Shell 隔离策略（`--permission-mode bypassPermissions`
+    // 默认走用户态 Job 限额；只有显式 `LUNAC_SANDBOX_STRICT=1` 才开严格 AppContainer）。
+    // 只影响**隔离级别**，不改变审批通道与危险命令硬闸。
+    sandbox_win::set_permission_mode(&cli.permission_mode);
     let mut tools_ctx = tools::Ctx {
         cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         add_dirs,
@@ -9133,6 +9143,11 @@ fn run_subagent(
                     // R4 预检先于审批：Deny 不弹卡；Ask 强制人工确认（auto 档也不例外）。
                     let r4 = tools::r4_preflight(&tctx, name, input);
                     let force_user_confirmation = matches!(r4, tools::R4Preflight::Ask(_));
+                    let outside_workspace = matches!(
+                        &r4,
+                        tools::R4Preflight::Ask(reason)
+                            if tools::r4_ask_is_outside_workspace(reason)
+                    );
                     if let tools::R4Preflight::Deny(reason) = &r4 {
                         Some(reason.clone())
                     } else {
@@ -9189,6 +9204,7 @@ fn run_subagent(
                                                     input,
                                                     Some(task_id),
                                                     force_user_confirmation,
+                                                    outside_workspace,
                                                 ),
                                                 input,
                                             ) {
@@ -13857,6 +13873,11 @@ fn run_query(
                     // R4 预检先于审批：Deny 不弹卡；Ask 强制人工确认（auto 档也不例外）。
                     let r4 = tools::r4_preflight(&tctx, name, input);
                     let force_user_confirmation = matches!(r4, tools::R4Preflight::Ask(_));
+                    let outside_workspace = matches!(
+                        &r4,
+                        tools::R4Preflight::Ask(reason)
+                            if tools::r4_ask_is_outside_workspace(reason)
+                    );
                     if let tools::R4Preflight::Deny(reason) = &r4 {
                         denied = Some(reason.clone());
                     } else {
@@ -13916,6 +13937,7 @@ fn run_query(
                                                     input,
                                                     None,
                                                     force_user_confirmation,
+                                                    outside_workspace,
                                                 ))
                                             }
                                         },
