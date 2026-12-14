@@ -1,4 +1,4 @@
-# Lunac v3.1+ Agent 卓越演进与体验闭环路线图（Phase 7 / E1–E9）
+# Lunac v3.1+ Agent 卓越演进与体验闭环路线图（Phase 7 / E1–E10）
 
 > **文档定位**：本文件承接已全部完工并归档的 [`docs/archive/BACKEND-EVOLUTION-ROADMAP-v3.0.md`](./archive/BACKEND-EVOLUTION-ROADMAP-v3.0.md)（M1–M11、A1–A4、R1–R4、Wave 0–7 与 Dogfood 1–5 均已合入 `main` `f19e762`），目标是将 Lunac Agent 从当前的 **8.4 / 10（准生产级自研引擎）** 推进至 **9.2+ / 10（一线旗舰桌面端 Agent 引擎）**。
 > **适用对象**：技术总指导（`Gemini 4 Neon`）、监视模型（`Gemini Hydrogen` / `Neon`）、执行力工（**优先采用 Lunac 自身最新后端 `lunac-daemon --agent`** 进行 Dogfooding 实战，或按需派发 OpenCode CLI）。任何涉及本路线图的开发任务，开始前必须完整阅读本文及最高优先级硬禁令 [`forbidden.md`](./forbidden.md)。
@@ -18,7 +18,8 @@
 3. **可观测性先于功能（Probe-First Discipline）**
    - 硬性顺序：**先落地探针/指标与改造前基线（Baseline）→ 实现功能 → 跑实机实验对比数据**。无探针、无量化对比的提交视为未完成。
 4. **实机实验门禁（Real-Machine Experiment Gate）**
-   - 所有实机实验仅限测试安装目录 **`D:\Lunac-2`** 或临时目录运行，**严禁读写生产目录 `D:\Lunac\`**。
+   - 所有实机实验仅限测试安装目录 **`D:\Lunac-2`** 或临时目录运行，**严禁读写生产目录 `D:\Lunac\`**；
+   - **独立端口隔离**：测试守护进程与子代理联调必须绑定独立隔离端口（如 `18965`，避开 Release 默认端口），绝不抢占或干扰用户正在使用的 Release 版 Lunac。
 5. **零回归纪律**
    - Rust 侧：`cargo test -j 1` 对应 crate 全绿 + **`0 warning`**；
    - 前端侧：`npm run typecheck`（`tsc --noEmit`）0 错 + 相关 `vitest` 全绿 + **零违反 [`forbidden.md`](./forbidden.md)**；
@@ -50,7 +51,7 @@
 ```mermaid
 flowchart LR
   WA["Wave A (P0): 实机闭环与终验<br/>E1 同步打包 → E2 桌面真机ACL/PTY → E3 边角清瑕"] --> WB["Wave B (P0): 后端王牌前端可视化<br/>E4 M8回滚/分叉 → E5 M9 Worktree面板 → E6 M10路由配置"]
-  WB --> WC["Wave C (P1): 真模型评测基线与性能压测<br/>E7 core-15真模型跑分 → E8 并行只读提速 → E9 真LSP/3路写压测"]
+  WB --> WC["Wave C (P1): 真模型评测基线与性能压测<br/>E7 core-15真模型跑分 → E8 并行只读提速 → E9 真LSP/3路写压测 → E10 墨水渗透实机A/B"]
   WC --> WD["Wave D (P2 远期保留): H1–H3 硬件 PCB DSL（不顺手启动）"]
 ```
 
@@ -63,7 +64,7 @@ flowchart LR
 |---|---|---|---|---|
 | A.1 | **E1** | `D:\Lunac-2` 发布同步 + `app-electron/src/renderer/windows/preview/ContextTab.tsx`（如需） | 基于 `main` 最新提交（含 `a013ace` 自动上下文窗口 + `46fdd6a` 直接 CLI `CleanCore` & 4 GiB 沙箱/工具链只读）重新构建 Release `lunac-daemon.exe` 与前端并覆盖 `D:\Lunac-2`；实机验证 `deepseek-v4.1-flash` 自动识别 `1,000,000` 上下文上限且 `ContextTab` 的 **`系统前缀` 非零**。 | 待启动 |
 | A.2 | **E2** | `core-agent/src/sandbox_win.rs`, `crates/lunac-core/src/terminal.rs`, `app-electron/src/renderer/windows/preview/TerminalView.tsx`（仅在实机发现问题时定点修补） | 在**真实桌面用户态 Electron 进程**下执行两项真机终验并落盘证据：<br>1. **AppContainer 真机 ACL 终验**：确认 `AppContainer` 级别生效（非 `restricted_token` 降级），验证 `PATH` 工具链只读执行通过且向工作区外写文件被内核 `ACCESS_DENIED` 硬拦截；<br>2. **真 ConPTY 终验**：在预览区终端实测 `cmd` / `pwsh` 中文输入法（IME）、Backspace 退格、方向键历史、无乱码与无重影。 | 待启动 |
-| A.3 | **E3** | `app-electron/src/renderer/windows/chat/ChatStream.tsx`, `.gitignore` | 修复实机发现的边角瑕疵：① 错误卡片（如 `请求未完成` / `HTTP 405`）报错文案在「技术详情」框内与卡片下方重复渲染两次的问题；② 将 `crates/turn-journal/target/` 等子 crate `target/` 统一纳入 `.gitignore` 防止持续显示未跟踪噪音。 | 待启动 |
+| A.3 | **E3** | `app-electron/src/renderer/windows/WindowRouter.tsx`, `app-electron/src/renderer/stores/chatStore.ts`, `app-electron/src/renderer/windows/chat/ChatStream.tsx`, `.gitignore` | **对话流体验与后台性能收口**：<br>1. **思考秒数清零修复**：修复 `eventHasToolUse` 清除 `thinkingStartedRef` 后终态 `assistant` 帧传入 `0` 覆盖已有 `durationMs`（`0 ?? last`）导致历史块全显示 `思考了 0.0s` 的问题；<br>2. **呼吸灯仅亮活跃项**：`ChatTimeline` 仅对 `running && 当前最后一步为 thinking` 的胶囊传 `running={true}`，历史已完成思考块与进入工具执行后的思考块一律静止；<br>3. **后台渲染 CPU 降耗**：窗口不可见（`document.hidden`）或无新增文本时暂停 `useThrottledActiveText` 无效 `setInterval` 轮询，并对历史已完成时间线步骤做 `React.memo` 隔离，降低后台 CPU 占用；<br>4. **边角清瑕**：消除错误卡片报错文案在详情框内外重复渲染；将 `crates/turn-journal/target/` 等子 crate `target/` 纳入 `.gitignore`。 | 待启动 |
 
 ---
 
@@ -86,6 +87,7 @@ flowchart LR
 | C.1 | **E7** | `crates/lunac-core/src/eval_harness.rs`, `evals/core-15.json`, `docs/reports/` | **M10 真模型 API 自动化基准跑分**：<br>1. 在 `D:\Lunac-2` 针对 `evals/core-15.json` 跑通真实模型（OpenCode Go `deepseek-v4.1-flash`）端到端基线，产出首份真实评分卡 `docs/reports/eval-baseline-core15.json`（含真实 `pass_rate`、`avg_turns`、`avg_tokens`、`p95_wall_ms`、`cache_hit_ratio`、`total_cost_cny`）；<br>2. 固化为后续所有 Prompt / 工具 / 路由改动的自动化回归门禁。 | 待启动 |
 | C.2 | **E8** | `core-agent/src/lib.rs`, `core-agent/src/harness.rs`, `core-agent/src/tools.rs` | **Agent 执行提速与并行只读批处理优化**：<br>1. 针对 Dogfood 实战中单任务 19–28 分钟偏长的问题，分析 `harness-trace.jsonl` 瓶颈分布；<br>2. 优化工具批处理并行执行（确保同批次多个只读工具 `Read`/`Grep`/`FindSymbol`/`SemanticSearch` 并发执行）与 `CleanCore` 提示词精简，在 `E7` 15 项评测集上对比验证：通过率不降的前提下，**平均轮次或端到端耗时下降 `>= 25%`**。 | 待启动 |
 | C.3 | **E9** | `crates/lunac-core/src/{worktree.rs, lsp_pool.rs}`, `lunac-daemon/tests/` | **真实大仓长稳压测（M9 3 路真并发写 + M11 真 LSP 热池）**：<br>1. 在 `d:\cc\lunac-master` 独立克隆副本上，真实拉起 3 路 `worktree` 写子代理并行修改并各自跑测试，验证 0 Cargo/Git 锁冲突、100% 干净合入、0 孤儿残留；<br>2. 对接本机真实 `rust-analyzer` / `typescript-language-server`，验证连续编辑 20 次热池增量诊断 P95 `< 500 ms`、超时非阻塞降级 100% 生效。 | 待启动 |
+| C.4 | **E10** | `crates/lunac-core/src/semantic_index.rs`, `core-agent/src/tools.rs`, `docs/reports/` | **M4 墨水渗透（Typed Spreading Activation）真实大仓 A/B 实机试验与激活**：<br>1. 在 `D:\cc\lunac-master` 真实代码库上设计 20 组跨文件架构/排错查询，对照实测 `hops=0`（纯 BM25+向量 RRF）vs `hops=2` vs `hops=3` 的 Top-10 召回命中率、误召噪声率与 P95 延迟，落盘报告 `docs/reports/ink-diffusion-ab-eval.md`；<br>2. 根据实测数据调优 `α`/`ε`/`λ` 默认参数，并在工具描述/系统提示中合理提升 `SemanticSearch` 在跨文件概念检索时的触发优先级，避免模型一律退化为 `Bash` + `Select-String`。 | 待启动 |
 
 ---
 
