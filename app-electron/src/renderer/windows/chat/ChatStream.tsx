@@ -8,8 +8,10 @@
  */
 
 import {
+  createContext,
   memo,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -320,12 +322,33 @@ export interface ChatStreamProps {
   onOpenAttachmentFile?: (path: string) => void;
   onCopy?: (turn: ChatTurn) => void;
   onFork?: (turn: ChatTurn) => void;
+  /**
+   * M8 dual-snapshot history actions. The first argument is the 1-based turn
+   * number the daemon expects. Omitted callbacks do not render their button.
+   */
+  onRewindTurn?: (turn: number, turnData: ChatTurn) => void;
+  onForkTurn?: (turn: number, turnData: ChatTurn) => void;
   onRetryError?: () => void;
   /** Text selected inside a turn, offered as a floating quote capsule. */
   onQuoteSelection?: (selection: ChatSelection) => void;
   /** Sends the same selection to the side chat inside the preview workspace. */
   onSideChatSelection?: (selection: ChatSelection) => void;
 }
+
+/**
+ * Host-level history actions for the per-turn toolbar.
+ *
+ * `ChatWindow` forwards a fixed prop list to `ChatStream`, so the chat host
+ * publishes these callbacks through context instead of threading two more
+ * props through the assembly. The host leaves the value empty while the active
+ * session is streaming, which hides the buttons during a live turn.
+ */
+export interface TurnHistoryActions {
+  onRewindTurn?: (turn: number, turnData: ChatTurn) => void;
+  onForkTurn?: (turn: number, turnData: ChatTurn) => void;
+}
+
+export const TurnHistoryActionsContext = createContext<TurnHistoryActions | null>(null);
 
 /** A passage the user highlighted inside one turn of the stream. */
 export interface ChatSelection {
@@ -2047,6 +2070,8 @@ export function TurnChangedFiles({ files, onOpenFile }: TurnChangedFilesProps) {
 interface TurnViewProps {
   turn: ChatTurn;
   sessionId: string;
+  /** 1-based turn number sent to the daemon rewind / fork routes. */
+  turnNumber: number;
   onOpenFile?: (path: string) => void;
   onOpenUrl?: (url: string) => void;
   onOpenDiff?: (path: string, line?: number) => void;
@@ -2054,6 +2079,8 @@ interface TurnViewProps {
   onOpenAttachmentFile?: (path: string) => void;
   onCopy?: (turn: ChatTurn) => void;
   onFork?: (turn: ChatTurn) => void;
+  onRewindTurn?: (turn: number, turnData: ChatTurn) => void;
+  onForkTurn?: (turn: number, turnData: ChatTurn) => void;
   onRetryError?: () => void;
 }
 
@@ -3356,6 +3383,7 @@ export function ChatImageLightbox({ attachment, onClose }: ChatImageLightboxProp
 
 function TurnView({
   turn,
+  turnNumber,
   onOpenFile,
   onOpenUrl,
   onOpenDiff,
@@ -3363,6 +3391,8 @@ function TurnView({
   onOpenAttachmentFile,
   onCopy,
   onFork,
+  onRewindTurn,
+  onForkTurn,
   onRetryError,
 }: TurnViewProps) {
   const answer = useThrottledText(turn.answer, !turn.completed);
@@ -3508,31 +3538,88 @@ function TurnView({
               <path d="M5 15V5a2 2 0 0 1 2-2h8" />
             </svg>
           </button>
-          <button
-            type="button"
-            className="lunac-chat-turn__tool"
-            aria-label="分支"
-            title="分支"
-            onClick={() => onFork?.(turn)}
-          >
-            <svg
-              width="13"
-              height="13"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.8"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
+          {onForkTurn ? null : (
+            <button
+              type="button"
+              className="lunac-chat-turn__tool"
+              aria-label="分支"
+              title="分支"
+              onClick={() => onFork?.(turn)}
             >
-              <circle cx="6" cy="5" r="2.2" />
-              <circle cx="6" cy="19" r="2.2" />
-              <circle cx="18" cy="9" r="2.2" />
-              <path d="M6 7.2v9.6" />
-              <path d="M18 11.2c0 3-2.4 4.4-5.4 4.8" />
-            </svg>
-          </button>
+              <svg
+                width="13"
+                height="13"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <circle cx="6" cy="5" r="2.2" />
+                <circle cx="6" cy="19" r="2.2" />
+                <circle cx="18" cy="9" r="2.2" />
+                <path d="M6 7.2v9.6" />
+                <path d="M18 11.2c0 3-2.4 4.4-5.4 4.8" />
+              </svg>
+            </button>
+          )}
+          {onRewindTurn ? (
+            <button
+              type="button"
+              className="lunac-chat-turn__tool lunac-chat-turn__tool--labeled"
+              aria-label="回滚到此轮"
+              title="回滚到此轮"
+              data-testid="turn-rewind-btn"
+              onClick={() => onRewindTurn(turnNumber, turn)}
+            >
+              <svg
+                width="13"
+                height="13"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M9 14L4 9l5-5" />
+                <path d="M4 9h9.5a5.5 5.5 0 0 1 0 11H8" />
+              </svg>
+              <span>回滚</span>
+            </button>
+          ) : null}
+          {onForkTurn ? (
+            <button
+              type="button"
+              className="lunac-chat-turn__tool lunac-chat-turn__tool--labeled"
+              aria-label="从此轮分支"
+              title="从此轮分支"
+              data-testid="turn-fork-btn"
+              onClick={() => onForkTurn(turnNumber, turn)}
+            >
+              <svg
+                width="13"
+                height="13"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <circle cx="6" cy="5" r="2.2" />
+                <circle cx="6" cy="19" r="2.2" />
+                <circle cx="18" cy="9" r="2.2" />
+                <path d="M6 7.2v9.6" />
+                <path d="M18 11.2c0 3-2.4 4.4-5.4 4.8" />
+              </svg>
+              <span>分支</span>
+            </button>
+          ) : null}
           {tokenText ? (
             <span className="lunac-chat-turn__stat" data-testid="turn-stat-tokens">
               {tokenText}
@@ -3564,6 +3651,7 @@ const MemoizedTurn = memo(
     // timeline's user-opened state across the running → terminal transition.
     previous.turn === next.turn &&
     previous.sessionId === next.sessionId &&
+    previous.turnNumber === next.turnNumber &&
     previous.onOpenFile === next.onOpenFile &&
     previous.onOpenUrl === next.onOpenUrl &&
     previous.onOpenDiff === next.onOpenDiff &&
@@ -3571,6 +3659,8 @@ const MemoizedTurn = memo(
     previous.onOpenAttachmentFile === next.onOpenAttachmentFile &&
     previous.onCopy === next.onCopy &&
     previous.onFork === next.onFork &&
+    previous.onRewindTurn === next.onRewindTurn &&
+    previous.onForkTurn === next.onForkTurn &&
     previous.onRetryError === next.onRetryError,
 );
 
@@ -3590,10 +3680,18 @@ export function ChatStream({
   onOpenAttachmentFile,
   onCopy,
   onFork,
+  onRewindTurn,
+  onForkTurn,
   onRetryError,
   onQuoteSelection,
   onSideChatSelection,
 }: ChatStreamProps) {
+  const historyActions = useContext(TurnHistoryActionsContext);
+  // Explicit props win (unit tests render the stream directly); the chat host
+  // supplies the same callbacks through context, which `ChatWindow` does not
+  // have to thread through its fixed prop list.
+  const rewindTurn = onRewindTurn ?? historyActions?.onRewindTurn;
+  const forkTurn = onForkTurn ?? historyActions?.onForkTurn;
   const scrollRef = useRef<HTMLDivElement>(null);
   const streamRef = useRef<HTMLDivElement>(null);
   const lastScrollTop = useRef(0);
@@ -3762,7 +3860,7 @@ export function ChatStream({
         className="lunac-chat-stream__inner"
         style={{ maxWidth: `${CHAT_READING_WIDTH}px` }}
       >
-        {turns.map((turn) => (
+        {turns.map((turn, index) => (
           <MemoizedTurn
             // Key by turn id only: a revision bump (or the running → terminal
             // transition) is a prop refresh, not a new turn. Remounting would
@@ -3770,6 +3868,7 @@ export function ChatStream({
             key={turn.id}
             turn={turn}
             sessionId={sessionId}
+            turnNumber={index + 1}
             onOpenFile={onOpenFile}
             onOpenUrl={onOpenUrl}
             onOpenDiff={onOpenDiff}
@@ -3777,6 +3876,8 @@ export function ChatStream({
             onOpenAttachmentFile={onOpenAttachmentFile}
             onCopy={onCopy}
             onFork={onFork}
+            onRewindTurn={rewindTurn}
+            onForkTurn={forkTurn}
             onRetryError={onRetryError}
           />
         ))}

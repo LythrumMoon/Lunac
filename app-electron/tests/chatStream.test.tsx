@@ -990,6 +990,48 @@ describe("answer toolbar", () => {
     expect(within(toolbar).getAllByRole("button")).toHaveLength(2);
   });
 
+  it("adds 1-based rewind / fork entries only when their callbacks exist", () => {
+    const onRewindTurn = vi.fn();
+    const onForkTurn = vi.fn();
+    const turns: ChatTurn[] = [
+      { id: "rw1", revision: 1, answer: "第一轮", completed: true },
+      { id: "rw2", revision: 1, answer: "第二轮", completed: true },
+    ];
+    render(
+      <ChatStream
+        sessionId="s1"
+        turns={turns}
+        onRewindTurn={onRewindTurn}
+        onForkTurn={onForkTurn}
+      />,
+    );
+
+    const toolbars = screen.getAllByTestId("turn-toolbar");
+    expect(toolbars).toHaveLength(2);
+    // No legacy fork callback: the new entry is the only fork control.
+    const second = within(toolbars[1]);
+    const rewind = second.getByTestId("turn-rewind-btn");
+    const fork = second.getByTestId("turn-fork-btn");
+    expect(rewind.getAttribute("aria-label")).toBe("回滚到此轮");
+    expect(fork.getAttribute("aria-label")).toBe("从此轮分支");
+    expect(rewind.querySelector("svg")).not.toBeNull();
+    expect(fork.querySelector("svg")).not.toBeNull();
+    // No emoji: the visible labels are plain Chinese text.
+    expect(rewind.textContent).toBe("回滚");
+    expect(fork.textContent).toBe("分支");
+
+    fireEvent.click(rewind);
+    fireEvent.click(fork);
+    expect(onRewindTurn).toHaveBeenCalledWith(2, turns[1]);
+    expect(onForkTurn).toHaveBeenCalledWith(2, turns[1]);
+  });
+
+  it("hides the rewind / fork entries when the host passes no callbacks", () => {
+    render(<ChatStream sessionId="s1" turns={[completedTurn]} />);
+    expect(screen.queryByTestId("turn-rewind-btn")).toBeNull();
+    expect(screen.queryByTestId("turn-fork-btn")).toBeNull();
+  });
+
   it("formats token counts and durations for both scales", () => {
     expect(formatTokenCount(850)).toBe("850 tok");
     expect(formatTokenCount(12_400)).toBe("12.4k tok");

@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { DaemonClient, agentWsUrl } from "../api/daemonClient";
+import type { RewindSessionResult } from "../api/daemonClient";
 import type { AgentSendRequest, DaemonHandshake } from "../api/types";
 import {
   buildUniversalSearchItems,
@@ -43,6 +44,7 @@ import {
   legacyTextDelta,
   mergeChatActions,
   setChatTodoSink,
+  TurnHistoryActionsContext,
   type CardTarget,
   type ChatAction,
   type ChatSelection,
@@ -51,6 +53,7 @@ import {
   type TodoItem,
   type TurnTerminalReason,
 } from "./chat/ChatStream";
+import { TurnRewindModal } from "./chat/TurnRewindModal";
 import {
   buildHelpTurn,
   resolveLocalSlashCommand,
@@ -1525,6 +1528,14 @@ function ChatHost() {
    * of another session that is still running.
    */
   const [turnsBySession, setTurnsBySession] = useState<Record<string, ChatTurn[]>>({});
+  /**
+   * Pending rewind preview: the turn the user asked to roll back to. `null`
+   * means the dual-snapshot dialog is closed.
+   */
+  const [rewindTarget, setRewindTarget] = useState<{
+    sessionId: string;
+    turn: number;
+  } | null>(null);
   const [value, setValue] = useState("");
   /**
    * Every session whose agent turn is still streaming. A plain boolean could
@@ -3352,6 +3363,101 @@ function ChatHost() {
       .catch(() => {});
   }, [client]);
 
+  /**
+   * M8: per-turn history actions. The callbacks only exist while the active
+   * session is idle; a running turn must never offer a rewind/fork.
+   */
+  const handleRewindTurn = useCallback((turn: number) => {
+    setRewindTarget({ sessionId: activeSessionIdRef.current, turn });
+  }, []);
+
+  const handleForkTurn = useCallback(
+    (turn: number) => {
+      const sourceId = activeSessionIdRef.current;
+      if (!client || !sourceId || sourceId === "main") {
+        return;
+      }
+      client
+        .forkSession(sourceId, { turn })
+        .then((result) => {
+          // The daemon persisted the fork; refresh the sidebar first so the new
+          // row exists, then switch to it and restore its transcript.
+          refreshHistory();
+          setActiveSessionId(result.sessionId);
+          setSidebarOpen(true);
+          restoreSessionTurnsRef.current?.(result.sessionId, true);
+          pushAdvisory({
+            id: `session:fork:${result.sessionId}`,
+            categoryKey: `session:fork:${result.sessionId}`,
+            dedupKey: `session:fork:${result.sessionId}`,
+            severity: "info",
+            title: `已从第 ${turn} 轮创建新分支会话`,
+            detail: "新分支拥有独立的对话与文件快照，原会话保持不变。",
+          });
+        })
+        .catch((error: unknown) => pushClassifiedError("分支未创建", error));
+    },
+    [client, pushAdvisory, pushClassifiedError, refreshHistory],
+  );
+
+  /**
+   * Rewind succeeded: reload the active transcript (chat modes) and refresh
+   * the persisted session list so the sidebar / workspace file list match the
+   * restored state. The pre-rewind backup path is kept in technical details —
+   * main-surface copy stays free of local paths.
+   */
+  const handleRewindConfirmed = useCallback(
+    (result: RewindSessionResult) => {
+      const target = rewindTarget;
+      const sessionId = target?.sessionId ?? activeSessionIdRef.current;
+      const includesChat = result.mode === "chat_only" || result.mode === "both";
+      if (includesChat && sessionId) {
+        writeTurns((current) => ({ ...current, [sessionId]: [] }));
+        restoreSessionTurnsRef.current?.(sessionId, false);
+      }
+      refreshHistory();
+      const title =
+        result.mode === "files_only"
+          ? "文件已恢复到该轮"
+          : result.mode === "chat_only"
+            ? "对话已回滚到该轮"
+            : "对话与文件已回滚到该轮";
+      const restored =
+        result.mode === "chat_only"
+          ? `已移除 ${result.preview?.chat?.messagesRemoved ?? 0} 条对话消息。`
+          : result.mode === "files_only"
+            ? `已恢复 ${result.filesRestored} 个文件。`
+            : `已恢复 ${result.filesRestored} 个文件，并移除 ${
+                result.preview?.chat?.messagesRemoved ?? 0
+              } 条对话消息。`;
+      pushAdvisory({
+        id: `session:rewind:${sessionId}:${result.turn}`,
+        categoryKey: `session:rewind:${sessionId}`,
+        dedupKey: `session:rewind:${sessionId}:${result.turn}:${result.rewind_restore_ms}`,
+        severity: "info",
+        title,
+        detail: result.preRewindBackup
+          ? `${restored} 回滚前的状态已另存为保护快照。`
+          : restored,
+        technicalDetails: result.preRewindBackup
+          ? `保护快照：${result.preRewindBackup}`
+          : undefined,
+      });
+    },
+    [pushAdvisory, refreshHistory, rewindTarget, writeTurns],
+  );
+
+  const turnHistoryActions = useMemo(
+    () =>
+      running
+        ? {}
+        : {
+            onRewindTurn: handleRewindTurn,
+            onForkTurn: handleForkTurn,
+          },
+    [handleForkTurn, handleRewindTurn, running],
+  );
+
   useEffect(() => {
     sessionSyncRef.current = (sessionId, patch, reason) => {
       touchSession(sessionId, patch);
@@ -3656,6 +3762,7 @@ function ChatHost() {
 
   return (
     <>
+      <TurnHistoryActionsContext.Provider value={turnHistoryActions}>
       <ChatWindow
         sessionId={activeSessionId}
         sessions={displaySessions}
@@ -3795,6 +3902,17 @@ function ChatHost() {
           ) : null
         }
         onClose={() => window.lunac?.closeWindow("chat").catch(() => {})}
+      />
+      </TurnHistoryActionsContext.Provider>
+
+      <TurnRewindModal
+        key={rewindTarget ? `${rewindTarget.sessionId}:${rewindTarget.turn}` : "closed"}
+        open={rewindTarget !== null}
+        sessionId={rewindTarget?.sessionId ?? ""}
+        turn={rewindTarget?.turn ?? 1}
+        client={client}
+        onClose={() => setRewindTarget(null)}
+        onConfirmed={handleRewindConfirmed}
       />
 
       <FilePickerModal

@@ -69,6 +69,71 @@ export interface RequestOptions {
   keepalive?: boolean;
 }
 
+/** M8 dual-snapshot rewind scope; mirrors `RewindMode` in `agent.rs`. */
+export type RewindMode = "chat_only" | "files_only" | "both";
+
+/** One file diff reported by `POST /api/agent/session/:id/rewind` (dry run). */
+export interface RewindFileDiff {
+  path: string;
+  changed: boolean;
+  existedTarget: boolean;
+  targetSha256: string | null;
+  currentSha256: string | null;
+}
+
+/** Transcript truncation preview of a rewind. */
+export interface RewindChatPreview {
+  currentTurns: number;
+  targetTurns: number;
+  currentMessages: number;
+  targetMessages: number;
+  messagesRemoved: number;
+}
+
+/** `dryRun: true` answer from the rewind route (no `ok` field in the body). */
+export interface RewindPreview {
+  turn: number;
+  mode: RewindMode;
+  dryRun: boolean;
+  files: RewindFileDiff[];
+  changedFiles: number;
+  chat: RewindChatPreview;
+  checkpointFilesSaved: number;
+}
+
+export interface RewindSessionRequest {
+  /** 1-based turn number: keep the transcript through this user turn. */
+  turn: number;
+  mode?: RewindMode;
+  dryRun?: boolean;
+}
+
+/** Non-dry-run answer: the preview plus what was actually restored. */
+export interface RewindSessionResult extends RewindPreview {
+  ok: true;
+  filesRestored: number;
+  /** Path of the protective pre-rewind snapshot (empty when unavailable). */
+  preRewindBackup: string;
+  rewind_restore_ms: number;
+  preview: RewindPreview;
+}
+
+export interface ForkSessionRequest {
+  /** 1-based turn number the new branch starts from. */
+  turn: number;
+  newSessionId?: string;
+}
+
+export interface ForkSessionResult {
+  ok: true;
+  sessionId: string;
+  forkedFrom: string;
+  turn: number;
+  turns: number;
+  messageCount: number;
+  checkpointFilesCopied: number;
+}
+
 export class DaemonClient {
   readonly handshake: DaemonHandshake;
   readonly baseUrl: string;
@@ -198,6 +263,61 @@ export class DaemonClient {
     return this.request<AgentEventsResponse>(`/api/agent/${encodeURIComponent(slot)}/events`, {
       signal,
     });
+  }
+
+  /**
+   * M8 dual-snapshot rewind (`POST /api/agent/session/:id/rewind`).
+   *
+   * `dryRun: true` returns the preview only; `dryRun: false` performs the
+   * rewind and also returns `filesRestored` / `preRewindBackup`. The daemon
+   * accepts `turn` as a 1-based user-turn number.
+   */
+  rewindSession(
+    sessionId: string,
+    request: RewindSessionRequest & { dryRun: true },
+    signal?: AbortSignal,
+  ): Promise<RewindPreview>;
+  rewindSession(
+    sessionId: string,
+    request: RewindSessionRequest,
+    signal?: AbortSignal,
+  ): Promise<RewindSessionResult>;
+  rewindSession(
+    sessionId: string,
+    request: RewindSessionRequest,
+    signal?: AbortSignal,
+  ): Promise<RewindPreview | RewindSessionResult> {
+    return this.request<RewindPreview | RewindSessionResult>(
+      `/api/agent/session/${encodeURIComponent(sessionId)}/rewind`,
+      {
+        method: "POST",
+        body: {
+          turn: request.turn,
+          mode: request.mode ?? "both",
+          dryRun: request.dryRun ?? false,
+        },
+        signal,
+      },
+    );
+  }
+
+  /**
+   * M8 fork (`POST /api/agent/session/:id/fork`): clones the transcript and
+   * checkpoint state through `request.turn` into a distinct session id.
+   */
+  forkSession(
+    sessionId: string,
+    request: ForkSessionRequest,
+    signal?: AbortSignal,
+  ): Promise<ForkSessionResult> {
+    const body: Record<string, unknown> = { turn: request.turn };
+    if (request.newSessionId) {
+      body.newSessionId = request.newSessionId;
+    }
+    return this.request<ForkSessionResult>(
+      `/api/agent/session/${encodeURIComponent(sessionId)}/fork`,
+      { method: "POST", body, signal },
+    );
   }
 
   getJson<T = Record<string, unknown>>(path: string, signal?: AbortSignal): Promise<T> {
