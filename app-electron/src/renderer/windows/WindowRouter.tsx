@@ -6,7 +6,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { DaemonClient, agentWsUrl } from "../api/daemonClient";
-import type { RewindSessionResult } from "../api/daemonClient";
+import type {
+  RewindSessionResult,
+  SubagentWorktreeItem,
+  WorktreeMetricsSnapshot,
+} from "../api/daemonClient";
 import type { AgentSendRequest, DaemonHandshake } from "../api/types";
 import {
   buildUniversalSearchItems,
@@ -830,6 +834,7 @@ import {
   type PreviewSideChatBinding,
   type PreviewSideChatRequest,
 } from "./preview/PreviewPanel";
+import { worktreeConflictPrompt } from "./preview/WorktreePanel";
 import type { ContextTabData } from "./preview/ContextTab";
 import { TerminalView } from "./preview/TerminalView";
 import type { WorkspaceProject } from "./preview/WorkspaceTree";
@@ -3883,6 +3888,9 @@ function ChatHost() {
             sideChatRequest={sideChatRequest}
             context={contextTabInfo}
             contextTabRequest={contextTabRequest}
+            sessionId={activeSessionId}
+            onOpenFile={(path) => openCardInPreview(path)}
+            onResolveWorktreeConflicts={(item) => send(worktreeConflictPrompt(item))}
           />
         }
         settingsView={
@@ -4035,6 +4043,12 @@ interface PreviewHostProps {
   context?: ContextTabData;
   /** Nonce that focuses the 上下文 tab when the composer capsule is clicked. */
   contextTabRequest?: { nonce?: number };
+  /** Current conversation whose subagent worktrees are shown by the 并行 tab. */
+  sessionId?: string;
+  /** Host navigation that opens a conflict file in the preview workspace. */
+  onOpenFile?: (path: string) => void;
+  /** Send a structured worktree conflict bundle back to the main conversation. */
+  onResolveWorktreeConflicts?: (item: SubagentWorktreeItem) => void;
 }
 
 function PreviewHost({
@@ -4054,10 +4068,19 @@ function PreviewHost({
   sideChatRequest,
   context,
   contextTabRequest,
+  sessionId = "",
+  onOpenFile,
+  onResolveWorktreeConflicts,
 }: PreviewHostProps) {
   const { handshake, client } = useDaemonConnection();
   const [projects, setProjects] = useState<WorkspaceProject[]>([]);
   const [hunks, setHunks] = useState<ChangeReviewFile[]>([]);
+  // M9: live snapshot for the 并行 tab. Re-read on session change or 刷新.
+  const [worktrees, setWorktrees] = useState<SubagentWorktreeItem[]>([]);
+  const [worktreeMetrics, setWorktreeMetrics] = useState<WorktreeMetricsSnapshot | null>(null);
+  const [worktreeLoading, setWorktreeLoading] = useState(false);
+  const [worktreeError, setWorktreeError] = useState("");
+  const [worktreeRefresh, setWorktreeRefresh] = useState(0);
   const startedTerminals = useRef(new Set<string>());
   // 会话信息（伪终端 / 管道模式）缓存：同一 tab 只 start 一次，但每次挂载都
   // 需要拿它来决定界面上要不要标注「管道模式」。
@@ -4193,6 +4216,39 @@ function PreviewHost({
 
   useEffect(() => {
     if (!client) {
+      setWorktrees([]);
+      setWorktreeMetrics(null);
+      return;
+    }
+    let cancelled = false;
+    setWorktreeLoading(true);
+    client
+      .subagentWorktrees(sessionId && sessionId !== "main" ? sessionId : undefined)
+      .then((response) => {
+        if (cancelled) {
+          return;
+        }
+        setWorktrees(Array.isArray(response.items) ? response.items : []);
+        setWorktreeMetrics(response.metrics ?? null);
+        setWorktreeError("");
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setWorktreeError("无法读取并行 Worktree 状态，请稍后重试");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setWorktreeLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, sessionId, worktreeRefresh]);
+
+  useEffect(() => {
+    if (!client) {
       return;
     }
     let cancelled = false;
@@ -4253,6 +4309,13 @@ function PreviewHost({
       computerUse={computerUse}
       context={context}
       contextTabRequest={contextTabRequest}
+      worktrees={worktrees}
+      worktreeMetrics={worktreeMetrics}
+      worktreeLoading={worktreeLoading}
+      worktreeError={worktreeError}
+      onRefreshWorktrees={() => setWorktreeRefresh((count) => count + 1)}
+      onResolveWorktreeConflicts={onResolveWorktreeConflicts}
+      onOpenWorktreeDiff={onOpenFile}
       renderTerminal={
         handshake
           ? (visible, terminalId) => (

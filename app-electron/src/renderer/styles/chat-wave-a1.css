@@ -1422,6 +1422,335 @@
 }
 
 /* ------------------------------------------------------------------ */
+/* M9: 并行子代理 Worktree 监控与冲突消解面板。                        */
+/* ------------------------------------------------------------------ */
+
+.lunac-worktree-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  height: 100%;
+  min-height: 0;
+  padding: 14px 16px 18px;
+  overflow-y: auto;
+  background: var(--lunac-surface);
+}
+
+.lunac-worktree-panel__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.lunac-worktree-panel__title {
+  color: var(--lunac-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.lunac-worktree-panel__subtitle {
+  margin-top: 3px;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+}
+
+.lunac-worktree-panel__refresh {
+  height: 24px;
+  flex: none;
+  padding: 0 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text-dim);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.lunac-worktree-panel__refresh:hover:not(:disabled) {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
+.lunac-worktree-panel__refresh:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.lunac-worktree-panel__metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.lunac-worktree-panel__metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-worktree-panel__metric-value {
+  color: var(--lunac-text);
+  font-size: 16px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.lunac-worktree-panel__metric-label {
+  overflow: hidden;
+  color: var(--lunac-text-muted);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-worktree-panel__error {
+  padding: 7px 10px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-danger-rgb), 0.35);
+  border-radius: var(--lunac-radius-sm);
+  background: rgba(var(--lunac-danger-rgb), 0.08);
+  color: var(--lunac-danger);
+  font-size: 11px;
+}
+
+.lunac-worktree-panel__empty {
+  padding: 18px 12px;
+  border: var(--lunac-border-width) dashed var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+  text-align: center;
+}
+
+.lunac-worktree-panel__list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.lunac-worktree-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-worktree-card[data-status="conflict"] {
+  border-color: rgba(var(--lunac-danger-rgb), 0.4);
+}
+
+.lunac-worktree-card__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lunac-worktree-card__role {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--lunac-text);
+  font-size: 12px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-worktree-card__mode {
+  flex: none;
+  padding: 1px 7px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  color: var(--lunac-text-muted);
+  font-size: 9.5px;
+}
+
+.lunac-worktree-card__mode[data-mode="worktree"] {
+  border-color: rgba(var(--lunac-info-rgb), 0.35);
+  color: var(--lunac-info);
+}
+
+.lunac-worktree-card__status {
+  margin-left: auto;
+  flex: none;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.lunac-worktree-card__status[data-status="running"] {
+  background: rgba(var(--lunac-info-rgb), 0.14);
+  color: var(--lunac-info);
+}
+
+.lunac-worktree-card__status[data-status="pending"] {
+  background: rgba(var(--lunac-warning-rgb), 0.14);
+  color: var(--lunac-warning);
+}
+
+.lunac-worktree-card__status[data-status="merged"] {
+  background: rgba(var(--lunac-success-rgb), 0.14);
+  color: var(--lunac-success);
+}
+
+.lunac-worktree-card__status[data-status="conflict"] {
+  background: rgba(var(--lunac-danger-rgb), 0.14);
+  color: var(--lunac-danger);
+}
+
+.lunac-worktree-card__status[data-status="readonly"] {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text-muted);
+}
+
+.lunac-worktree-card__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-worktree-card__id {
+  min-width: 0;
+  overflow: hidden;
+  max-width: 100%;
+  color: var(--lunac-text-dim);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-worktree-card__path {
+  min-width: 0;
+  overflow: hidden;
+  padding: 4px 8px;
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface);
+  color: var(--lunac-text-muted);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-worktree-card__note {
+  color: var(--lunac-warning);
+  font-size: 10.5px;
+}
+
+.lunac-worktree-card__conflicts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lunac-worktree-conflict {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-danger-rgb), 0.35);
+  border-radius: var(--lunac-radius-sm);
+  background: rgba(var(--lunac-danger-rgb), 0.07);
+}
+
+.lunac-worktree-conflict__head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lunac-worktree-conflict__path {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--lunac-text);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-worktree-conflict__reason {
+  margin-left: auto;
+  flex: none;
+  color: var(--lunac-danger);
+  font-size: 10px;
+}
+
+.lunac-worktree-conflict__summary {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
+.lunac-worktree-conflict__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.lunac-worktree-conflict__action {
+  height: 24px;
+  padding: 0 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text-dim);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.lunac-worktree-conflict__action:hover:not(:disabled) {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
+.lunac-worktree-conflict__action:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.lunac-worktree-conflict__action--primary {
+  border-color: var(--lunac-accent);
+  color: var(--lunac-accent);
+}
+
+/* Count badge on the 并行 action button while worktrees / conflicts are live. */
+.lunac-preview-panel__action-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--lunac-danger);
+  color: var(--lunac-surface);
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+  line-height: 14px;
+  text-align: center;
+  pointer-events: none;
+}
+
+/* ------------------------------------------------------------------ */
 /* Wave 5.3 P-UI-NAV-1: hidden 额外 category, highlight and modal.     */
 /* ------------------------------------------------------------------ */
 

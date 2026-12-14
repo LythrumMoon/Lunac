@@ -41,6 +41,11 @@ import {
   type PreviewTabKind,
 } from "./TabBar";
 import { ContextTab, type ContextTabData } from "./ContextTab";
+import { WorktreePanel } from "./WorktreePanel";
+import type {
+  SubagentWorktreeItem,
+  WorktreeMetricsSnapshot,
+} from "../../api/daemonClient";
 import { SessionTreeView } from "./SessionTreeView";
 import { sessionTreeFromProjects } from "../chat/sessionSummary";
 import {
@@ -78,7 +83,8 @@ export type PreviewAction =
   | "session"
   | "session-tree"
   | "side-chat"
-  | "context";
+  | "context"
+  | "worktrees";
 
 export const DEFAULT_PREVIEW_STORAGE_KEY = "lunac.preview.state";
 export const PREVIEW_TREE_WIDTH_KEY = "lunac.preview.treeWidth";
@@ -91,7 +97,26 @@ export const WORKSPACE_TAB: PreviewTab = {
   kind: "workspace",
   target: "",
 };
+/**
+ * M9 monitor tab. It reuses the generic `app` kind so the tab strip needs no
+ * new tab kind; the target distinguishes it from legacy terminal tabs. Live
+ * daemon state is never persisted, so encode/decode below drop it.
+ */
+export const WORKTREE_TAB: PreviewTab = {
+  id: "worktrees",
+  title: "并行",
+  kind: "app",
+  target: "worktrees",
+};
 const ALLOWED_KINDS: PreviewTabKind[] = ["workspace", "file", "app", "url", "computer-use"];
+
+/** Open the single 并行 tab: reuse the existing one when present. */
+export function withWorktreeTab(tabs: readonly PreviewTab[]): PreviewTab[] {
+  if (tabs.some((tab) => tab.id === WORKTREE_TAB.id)) {
+    return tabs.map((tab) => ({ ...tab }));
+  }
+  return [...tabs.map((tab) => ({ ...tab })), { ...WORKTREE_TAB }];
+}
 
 /**
  * The tab strip never shows the 工作区 placeholder next to real work: as soon as
@@ -192,6 +217,23 @@ export function isPathInsideRoot(path: string, root: string): boolean {
 }
 
 /**
+ * Resolve a worktree-relative conflict path against the active workspace. The
+ * three-way merge reports paths with `/` separators, so they must become
+ * absolute before the preview can open them.
+ */
+export function resolveWorkspaceRelativePath(path: string, root: string): string {
+  const value = (path ?? "").trim();
+  if (!value || isAbsoluteTarget(value)) {
+    return value;
+  }
+  const base = (root ?? "").trim().replace(/[\\/]+$/, "");
+  if (!base) {
+    return value;
+  }
+  return `${base}/${value.replace(/^[\\/]+/, "")}`;
+}
+
+/**
  * Folder handed to the OS "reveal in explorer" call: the file's parent, so
  * `打开文件目录` lands in the directory instead of selecting the file.
  */
@@ -224,6 +266,10 @@ export function encodePreviewState(tabs: readonly PreviewTab[], active: string):
   const persistable: PreviewTab[] = [];
   for (const tab of tabs) {
     if (!ALLOWED_KINDS.includes(tab.kind)) {
+      continue;
+    }
+    // M9: the worktree monitor is live daemon state, never restored from disk.
+    if (tab.kind === "app" && tab.target === WORKTREE_TAB.target) {
       continue;
     }
     persistable.push({
@@ -260,6 +306,8 @@ export function decodePreviewState(value: unknown): PreviewTabState {
         // Legacy terminal tabs from an older workspace layout always open the
         // bottom drawer, never a file tab.
         .filter((tab) => !(tab.kind === "app" && tab.target === "terminal"))
+        // M9 worktree monitor state is rebuilt from the daemon each mount.
+        .filter((tab) => !(tab.kind === "app" && tab.target === WORKTREE_TAB.target))
     : [];
   if (tabs.length === 0) {
     return { tabs: [{ ...WORKSPACE_TAB }], active: WORKSPACE_TAB.id };
@@ -386,6 +434,16 @@ export interface PreviewPanelProps {
   context?: ContextTabData;
   /** Bumped by the composer's right hover capsule to open 上下文. */
   contextTabRequest?: { nonce?: number };
+  /** M9: current session's subagent worktree rows and merge metrics. */
+  worktrees?: readonly SubagentWorktreeItem[];
+  worktreeMetrics?: WorktreeMetricsSnapshot | null;
+  worktreeLoading?: boolean;
+  worktreeError?: string;
+  onRefreshWorktrees?: () => void;
+  /** Hand a worktree conflict bundle to the main conversation. */
+  onResolveWorktreeConflicts?: (item: SubagentWorktreeItem) => void;
+  /** Host navigation for a conflict path; falls back to an in-panel file tab. */
+  onOpenWorktreeDiff?: (path: string) => void;
   onCompactContext?: () => void;
   onTrimToolOutputs?: () => void;
   onExportContext?: () => void;
@@ -476,6 +534,16 @@ function ActionIcon({ action }: { action: PreviewAction }) {
         <path d="M4 20h7" />
       </>
     ),
+    worktrees: (
+      <>
+        <circle cx="6" cy="6" r="2.2" />
+        <circle cx="18" cy="6" r="2.2" />
+        <circle cx="12" cy="18" r="2.2" />
+        <path d="M8.2 6h7.6" />
+        <path d="M7.1 8l3.7 7.8" />
+        <path d="M16.9 8l-3.7 7.8" />
+      </>
+    ),
   };
   return (
     <svg
@@ -502,6 +570,7 @@ const ACTION_LABELS: Record<PreviewAction, string> = {
   "session-tree": "会话摘要",
   "side-chat": "侧对话",
   context: "上下文",
+  worktrees: "并行",
 };
 
 /** Daemon POST for the file-operation menu, loopback handshake aware. */
@@ -548,6 +617,13 @@ export function PreviewPanel({
   computerUse,
   context,
   contextTabRequest,
+  worktrees = [],
+  worktreeMetrics = null,
+  worktreeLoading = false,
+  worktreeError = "",
+  onRefreshWorktrees,
+  onResolveWorktreeConflicts,
+  onOpenWorktreeDiff,
   onCompactContext,
   onTrimToolOutputs,
   onExportContext,
@@ -652,6 +728,16 @@ export function PreviewPanel({
   const activeTab = tabs.find((tab) => tab.id === activeId) ?? tabs[0] ?? { ...WORKSPACE_TAB };
   const sideChatOpen = Boolean(sideChat) && activeTab.kind === "side-chat";
   const computerUseActive = activeTab.kind === "computer-use";
+  const worktreeActive =
+    activeTab.id === WORKTREE_TAB.id ||
+    (activeTab.kind === "app" && activeTab.target === WORKTREE_TAB.target);
+  const worktreeRunningCount = worktrees.filter(
+    (item) => item.workspaceMode === "worktree" && item.mergeStatus === "running",
+  ).length;
+  const worktreeConflictCount = worktrees.filter(
+    (item) => item.mergeStatus === "conflict" || item.conflicts.length > 0,
+  ).length;
+  const worktreeBadgeCount = worktreeRunningCount + worktreeConflictCount;
   /**
    * The 会话摘要 tab renders one node per session, one row per turn, one row per
    * written file. Titles come from the project rows WindowRouter builds, which
@@ -764,6 +850,17 @@ export function PreviewPanel({
     setMenu(null);
     setTabs((current) => visiblePreviewTabs(withContextTab(current)));
     setActiveId(CONTEXT_TAB.id);
+  };
+
+  /**
+   * The 并行 tab shows the current session's subagent worktrees. Opening it
+   * also refreshes the daemon snapshot so the counters are never stale.
+   */
+  const openWorktreeTab = () => {
+    setMenu(null);
+    setTabs((current) => visiblePreviewTabs(withWorktreeTab(current)));
+    setActiveId(WORKTREE_TAB.id);
+    onRefreshWorktrees?.();
   };
 
   /**
@@ -1173,6 +1270,28 @@ export function PreviewPanel({
         </div>
       );
     }
+    if (action === "worktrees") {
+      return (
+        <div className="lunac-preview-panel__action" key={action}>
+          <HoverRevealButton
+            icon={<ActionIcon action={action} />}
+            label={ACTION_LABELS[action]}
+            tooltip={ACTION_LABELS[action]}
+            active={worktreeActive}
+            onPressed={openWorktreeTab}
+          />
+          {worktreeBadgeCount > 0 ? (
+            <span
+              className="lunac-preview-panel__action-badge"
+              data-testid="worktree-badge"
+              title={`${worktreeRunningCount} 个运行中 · ${worktreeConflictCount} 个冲突`}
+            >
+              {worktreeBadgeCount}
+            </span>
+          ) : null}
+        </div>
+      );
+    }
     if (action === "session-tree") {
       return (
         <div className="lunac-preview-panel__action" key={action}>
@@ -1275,6 +1394,7 @@ export function PreviewPanel({
               "session-tree",
               "side-chat",
               "context",
+              "worktrees",
             ] as PreviewAction[]
           ).map(actionButton)}
         </div>
@@ -1461,6 +1581,23 @@ export function PreviewPanel({
                   onCompact={onCompactContext}
                   onTrimToolOutputs={onTrimToolOutputs}
                   onExport={onExportContext}
+                />
+              ) : worktreeActive ? (
+                <WorktreePanel
+                  items={worktrees}
+                  metrics={worktreeMetrics}
+                  loading={worktreeLoading}
+                  error={worktreeError}
+                  onOpenDiff={(path) => {
+                    const resolved = resolveWorkspaceRelativePath(path, workspaceRoot);
+                    if (onOpenWorktreeDiff) {
+                      onOpenWorktreeDiff(resolved);
+                    } else {
+                      openFile(resolved);
+                    }
+                  }}
+                  onResolveConflicts={onResolveWorktreeConflicts}
+                  onRefresh={onRefreshWorktrees}
                 />
               ) : activeTab.kind === "session-tree" ? (
                 <SessionTreeView

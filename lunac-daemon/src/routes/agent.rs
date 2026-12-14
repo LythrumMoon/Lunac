@@ -845,10 +845,158 @@ fn slots() -> Response {
     Response::ok(json!({ "ok": true, "slots": items }))
 }
 
+/// M9：把一条 `SubagentRecord` 与最近一次 worktree 合并轨迹合成只读条目。
+///
+/// 合并轨迹来自 `<root>/logs/subagent-trace.jsonl` 的 `worktree_merge` 行：
+/// 终态收口时 core 会先写合并结果再通知父会话，因此这里能读到最终状态。
+/// `Inherit`（只读 / 共享工作目录）没有隔离副本，映射为 `readonly`。
+fn worktree_state_label(state: subagent::SubagentState) -> &'static str {
+    match state {
+        subagent::SubagentState::Running => "running",
+        subagent::SubagentState::Completed => "completed",
+        subagent::SubagentState::Failed => "failed",
+        subagent::SubagentState::Timeout => "timeout",
+        subagent::SubagentState::Killed => "killed",
+    }
+}
+
+fn worktree_merge_trace(root: &Path) -> HashMap<String, Value> {
+    let path = lunac_core::paths::logs_dir(root).join("subagent-trace.jsonl");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    let mut latest: HashMap<String, Value> = HashMap::new();
+    for line in text.lines() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if value.get("type").and_then(Value::as_str) != Some("worktree_merge") {
+            continue;
+        }
+        if let Some(child_id) = value.get("childId").and_then(Value::as_str) {
+            latest.insert(child_id.to_string(), value);
+        }
+    }
+    latest
+}
+
+fn worktree_item(record: &subagent::SubagentRecord, trace: Option<&Value>) -> Value {
+    let workspace_mode = match record.workspace_mode {
+        subagent::WorkspaceMode::Worktree => "worktree",
+        subagent::WorkspaceMode::Inherit => "readonly",
+    };
+    let conflicts: Vec<Value> = trace
+        .and_then(|value| value.get("conflicts"))
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|conflict| {
+                    json!({
+                        "childId": record.child_id,
+                        "path": conflict.get("path").and_then(Value::as_str).unwrap_or(""),
+                        "reason": conflict
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown"),
+                        "baseSha256": conflict
+                            .get("baseSha256")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                        "oursSha256": conflict
+                            .get("oursSha256")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                        "theirsSha256": conflict
+                            .get("theirsSha256")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                        "conflictMarkers": conflict
+                            .get("conflictMarkers")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let applied: Vec<String> = trace
+        .and_then(|value| value.get("appliedFiles"))
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut changed_files = applied.clone();
+    for conflict in &conflicts {
+        if let Some(path) = conflict.get("path").and_then(Value::as_str) {
+            if !changed_files.iter().any(|known| known == path) {
+                changed_files.push(path.to_string());
+            }
+        }
+    }
+    let merge_ok = trace.and_then(|value| value.get("ok")).and_then(Value::as_bool);
+    let merge_status = if record.workspace_mode == subagent::WorkspaceMode::Inherit {
+        "readonly"
+    } else if record.state == subagent::SubagentState::Running {
+        "running"
+    } else if !conflicts.is_empty() || merge_ok == Some(false) {
+        "conflict"
+    } else if merge_ok == Some(true) {
+        "merged"
+    } else {
+        "pending"
+    };
+    json!({
+        "childId": record.child_id,
+        "parentSessionId": record.parent_session_id,
+        "role": record.role,
+        "profile": record.profile,
+        "workspaceMode": workspace_mode,
+        "state": worktree_state_label(record.state),
+        "worktreePath": record.worktree_path,
+        "changedFiles": changed_files,
+        "appliedFiles": applied,
+        "mergeStatus": merge_status,
+        "mergeError": trace
+            .and_then(|value| value.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        "conflicts": conflicts,
+        "startedAtMs": record.started_at_ms,
+        "finishedAtMs": record.finished_at_ms,
+        "elapsedMs": record.elapsed_ms,
+        "exitCode": record.exit_code,
+        "error": record.error,
+    })
+}
+
+/// M9：`GET /api/agent/subagents/worktrees?parentSessionId=...`。
+///
+/// 只读查询：复用 M3 的子代理注册表 + M9 的 worktree 指标快照，并按子代理
+/// `childId` 关联合并轨迹里的错误与冲突报告。父会话过滤与 `metrics` 路由同口径。
+fn subagent_worktrees(root: &Path, target: &str) -> Response {
+    let parent = query_param(target, "parentSessionId");
+    let metrics = subagent::global().metrics(parent.as_deref());
+    let trace = worktree_merge_trace(root);
+    let items: Vec<Value> = metrics
+        .children
+        .iter()
+        .map(|record| worktree_item(record, trace.get(&record.child_id)))
+        .collect();
+    let worktree_metrics = subagent::global().worktree_metrics();
+    Response::ok(json!({ "ok": true, "items": items, "metrics": worktree_metrics }))
+}
+
 /// M3：`/api/agent/subagents/...` 编排层路由。
 ///
 ///   · `POST spawn`        —— 派生受控子代理（深度 / 并发 / 超时 / 预算护栏在 core 层）；
 ///   · `GET  metrics`      —— 活跃数 / 历史总数 / 峰值并发 / 超时 / 强杀计数；
+///   · `GET  worktrees`    —— M9 worktree 列表 / 变更文件 / 冲突报告 / 合并指标；
 ///   · `GET  events`       —— 排空父会话的终态事件（完成 / 失败 / 超时 / 强杀）；
 ///   · `POST :childId/kill`—— 进程树强杀单个子代理；
 ///   · `POST kill-parent`  —— 级联强杀某父会话名下所有子代理。
@@ -887,6 +1035,7 @@ fn subagent_dispatch(
             let metrics = subagent::global().metrics(parent.as_deref());
             Response::ok(json!({ "ok": true, "metrics": metrics }))
         }
+        ("GET", "worktrees") => subagent_worktrees(root, target),
         ("GET", "events") => {
             let parent = query_param(target, "parentSessionId").unwrap_or_default();
             let events = subagent::global().drain_parent_events(&parent);
@@ -1402,6 +1551,112 @@ mod tests {
         }
         let listing = listed(&root);
         assert_eq!(listing["sessions"].as_array().expect("sessions").len(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subagent_worktrees_route_reports_empty_slice_and_metrics() {
+        let root = temp_root("subagent-worktrees");
+        let parent = format!("worktrees-parent-{}", now_millis());
+        let target = format!("/api/agent/subagents/worktrees?parentSessionId={parent}");
+        let response = dispatch(&root, "GET", "subagents/worktrees", &target, b"");
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let value: Value = serde_json::from_str(&response.body).expect("worktrees JSON");
+        assert_eq!(value["ok"], true);
+        assert!(value["items"].as_array().expect("items array").is_empty());
+        // The metrics block reuses `WorktreeMetricsSnapshot` (camelCase keys).
+        assert!(value["metrics"]["worktreeCreateMs"].is_u64());
+        assert!(value["metrics"]["mergeCleanCount"].is_u64());
+        assert!(value["metrics"]["mergeConflictCount"].is_u64());
+        assert!(value["metrics"]["orphanWorktreeReclaimed"].is_u64());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn worktree_item_maps_conflicts_and_merge_status() {
+        let record = subagent::SubagentRecord {
+            child_id: "sub-conflict".to_string(),
+            parent_session_id: "parent-conflict".to_string(),
+            role: "worker".to_string(),
+            profile: subagent::SubagentProfile::CodingWorker,
+            workspace_mode: subagent::WorkspaceMode::Worktree,
+            pid: 4242,
+            state: subagent::SubagentState::Completed,
+            started_at_ms: 1,
+            finished_at_ms: 2,
+            elapsed_ms: 1,
+            timeout_secs: 30,
+            budget_tokens: 0,
+            exit_code: Some(0),
+            summary: String::new(),
+            error: String::new(),
+            worktree_path: "D:/lunac/cache/worktrees/sub-conflict".to_string(),
+        };
+        let trace = json!({
+            "type": "worktree_merge",
+            "childId": "sub-conflict",
+            "ok": false,
+            "appliedFiles": ["src/clean.rs"],
+            "conflicts": [{
+                "path": "src/lib.rs",
+                "reason": "overlapping_edits",
+                "baseSha256": "base",
+                "oursSha256": "ours",
+                "theirsSha256": "theirs"
+            }],
+            "error": "",
+        });
+        let item = worktree_item(&record, Some(&trace));
+        assert_eq!(item["workspaceMode"], "worktree");
+        assert_eq!(item["mergeStatus"], "conflict");
+        assert_eq!(item["changedFiles"].as_array().expect("changed").len(), 2);
+        assert_eq!(item["conflicts"][0]["path"], "src/lib.rs");
+        assert_eq!(item["conflicts"][0]["reason"], "overlapping_edits");
+        assert_eq!(item["conflicts"][0]["childId"], "sub-conflict");
+
+        // A clean merge becomes 已合并; an inherit child stays readonly.
+        let clean = json!({
+            "type": "worktree_merge",
+            "childId": "sub-conflict",
+            "ok": true,
+            "appliedFiles": ["src/clean.rs"],
+            "conflicts": [],
+            "error": "",
+        });
+        let merged = worktree_item(&record, Some(&clean));
+        assert_eq!(merged["mergeStatus"], "merged");
+        assert_eq!(merged["conflicts"].as_array().expect("conflicts").len(), 0);
+
+        let mut readonly = record.clone();
+        readonly.workspace_mode = subagent::WorkspaceMode::Inherit;
+        readonly.state = subagent::SubagentState::Running;
+        let readonly_item = worktree_item(&readonly, None);
+        assert_eq!(readonly_item["workspaceMode"], "readonly");
+        assert_eq!(readonly_item["mergeStatus"], "readonly");
+    }
+
+    #[test]
+    fn subagent_worktrees_route_reads_merge_trace_for_a_child() {
+        let root = temp_root("worktrees-trace");
+        let logs = lunac_core::paths::logs_dir(&root);
+        std::fs::create_dir_all(&logs).expect("logs dir");
+        let trace = json!({
+            "type": "worktree_merge",
+            "childId": "sub-child",
+            "ok": true,
+            "appliedFiles": ["a.txt"],
+            "conflicts": [],
+            "error": "",
+        });
+        std::fs::write(
+            logs.join("subagent-trace.jsonl"),
+            format!("{trace}\n"),
+        )
+        .expect("write trace");
+        // The pure trace reader keeps the newest entry per child id.
+        let traces = worktree_merge_trace(&root);
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces["sub-child"]["ok"], true);
         let _ = std::fs::remove_dir_all(&root);
     }
 

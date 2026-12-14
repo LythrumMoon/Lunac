@@ -134,6 +134,66 @@ export interface ForkSessionResult {
   checkpointFilesCopied: number;
 }
 
+/** M9 subagent workspace mode as reported by `/api/agent/subagents/worktrees`. */
+export type SubagentWorkspaceMode = "worktree" | "readonly";
+
+/** Current merge state of one subagent worktree. */
+export type WorktreeMergeStatus =
+  | "running"
+  | "pending"
+  | "merged"
+  | "conflict"
+  | "readonly";
+
+/** One structured conflict file reported by the M9 three-way merge. */
+export interface WorktreeConflictReport {
+  childId: string;
+  path: string;
+  /** `overlapping_edits` / `add_add` / `delete_modify` / `binary_or_unmergeable` / ... */
+  reason: string;
+  baseSha256: string;
+  oursSha256: string;
+  theirsSha256: string;
+  /** Bounded conflict marker body; empty when the file is not text-mergeable. */
+  conflictMarkers: string;
+}
+
+/** M9 worktree metrics snapshot (`WorktreeMetricsSnapshot`, camelCase). */
+export interface WorktreeMetricsSnapshot {
+  worktreeCreateMs: number;
+  worktreeCleanupMs: number;
+  orphanWorktreeReclaimed: number;
+  mergeCleanCount: number;
+  mergeConflictCount: number;
+}
+
+/** One subagent row plus its worktree / merge state. */
+export interface SubagentWorktreeItem {
+  childId: string;
+  parentSessionId: string;
+  role: string;
+  profile: string;
+  workspaceMode: SubagentWorkspaceMode;
+  state: string;
+  worktreePath: string;
+  changedFiles: string[];
+  appliedFiles: string[];
+  mergeStatus: WorktreeMergeStatus;
+  mergeError: string;
+  conflicts: WorktreeConflictReport[];
+  startedAtMs: number;
+  finishedAtMs: number;
+  elapsedMs: number;
+  exitCode: number | null;
+  error: string;
+}
+
+export interface SubagentWorktreesResponse {
+  ok?: boolean;
+  items?: SubagentWorktreeItem[];
+  metrics?: WorktreeMetricsSnapshot;
+}
+
 export class DaemonClient {
   readonly handshake: DaemonHandshake;
   readonly baseUrl: string;
@@ -317,6 +377,23 @@ export class DaemonClient {
     return this.request<ForkSessionResult>(
       `/api/agent/session/${encodeURIComponent(sessionId)}/fork`,
       { method: "POST", body, signal },
+    );
+  }
+
+  /**
+   * M9 `GET /api/agent/subagents/worktrees`: read-only list of the current
+   * parent session's subagents, their isolated worktree path, changed files,
+   * merge status and structured conflict reports, plus the worktree metrics.
+   */
+  subagentWorktrees(
+    parentSessionId?: string,
+    signal?: AbortSignal,
+  ): Promise<SubagentWorktreesResponse> {
+    const parent = (parentSessionId ?? "").trim();
+    const suffix = parent ? `?parentSessionId=${encodeURIComponent(parent)}` : "";
+    return this.getJson<SubagentWorktreesResponse>(
+      `/api/agent/subagents/worktrees${suffix}`,
+      signal,
     );
   }
 
