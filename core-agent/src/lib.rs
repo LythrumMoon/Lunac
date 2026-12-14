@@ -1671,6 +1671,9 @@ non-interactively.\n\
 \n\
 Search code with Grep / Glob first instead of paging through files with PowerShell.\n\
 When several reads are independent, issue them as parallel Read calls in the same round.\n\
+Large/multi-project workspace: pick the target subdirectory first and pass it as Grep/Glob `path`; never \
+scan `backups`/`_attic`/`toolchains`. Vague request: 1-2 rounds to locate core candidates; never >15 \
+rounds without an edit -- if unsure, list verified candidates and ask.\n\
 \n\
 Gateway index: ApplyPatch, CodeOutline, FindSymbol, ReadSymbol, TodoWrite, TaskPhase, WebSearch, \
 WebFetch, LSP, RepoMap, Skill, Agent, DesktopUi, Screenshot, OcrImage, ComputerUse. For any tool not in the \

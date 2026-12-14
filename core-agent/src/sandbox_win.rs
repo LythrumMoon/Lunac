@@ -570,6 +570,30 @@ pub fn cleanup_session_acls() {
 #[cfg(not(windows))]
 pub fn cleanup_session_acls() {}
 
+/// 本会话里**只读授权失败**的系统工具链目录（如 `C:\Program Files\nodejs`、`D:\Git\cmd`）。
+///
+/// E8：Windows AppContainer 对 `Program Files` 下的工具链目录常常没有 WRITE_DAC，
+/// `SetNamedSecurityInfoW` 返回 `rc=5`；此后子进程里的 `node` / `npm` / `npx` / `git`
+/// 都会被内核拒绝读取。这里只做**只读查询**，不改缓存、不重试 ACL：
+/// `tools.rs` 在命令失败时据此追加一行事实提示，阻止模型用 `electron.exe` / 临时脚本绕行。
+///
+/// 返回排序后的副本；非 Windows 恒为空（没有 AppContainer）。
+#[cfg(windows)]
+pub fn blocked_toolchain_dirs() -> Vec<PathBuf> {
+    let cache = session_acl_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut dirs: Vec<PathBuf> = cache.failed_ro.iter().cloned().collect();
+    dirs.sort();
+    dirs
+}
+
+/// 非 Windows：没有 AppContainer，恒为空。
+#[cfg(not(windows))]
+pub fn blocked_toolchain_dirs() -> Vec<PathBuf> {
+    Vec::new()
+}
+
 /// 沙箱相关单测的全局锁（会话 ACL 缓存是进程级的，清理用例必须与其它用例串行）。
 #[cfg(test)]
 fn acl_test_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -3096,5 +3120,51 @@ mod win_tests {
                 .unwrap_or_else(|p| p.into_inner());
             assert!(cache.failed_ro.is_empty(), "cleanup 必须清空 failed_ro");
         }
+    }
+
+    /// E8：`blocked_toolchain_dirs()` 是**只读查询** —— 只回 `failed_ro`（只读授权失败的
+    /// 工具链目录），可写失败不进来；cleanup 后必须回到空。工具层据此追加 sandbox-hint。
+    #[cfg(windows)]
+    #[test]
+    fn blocked_toolchain_dirs_reports_failed_readonly_grants_only() {
+        let _acl = acl_test_lock();
+        let _ = cleanup_session_acls_report();
+        assert!(
+            blocked_toolchain_dirs().is_empty(),
+            "cleanup 之后不得残留受限目录"
+        );
+
+        let (sid, _) = win::app_container().expect("app container sid");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let missing_ro = std::env::temp_dir().join(format!(
+            "lunac-sbx-blocked-ro-{}-{stamp}",
+            std::process::id()
+        ));
+        assert_eq!(
+            session_grant(&missing_ro, &sid, false),
+            GrantStatus::KnownFailure
+        );
+        assert_eq!(
+            blocked_toolchain_dirs(),
+            vec![missing_ro.clone()],
+            "只读授予失败的工具链目录必须被查询到"
+        );
+
+        // 可写失败不是「工具链只读受限」，不得混进提示。
+        let missing_rw = missing_ro.with_file_name("lunac-sbx-blocked-rw");
+        assert_eq!(session_grant(&missing_rw, &sid, true), GrantStatus::Failed);
+        assert!(
+            !blocked_toolchain_dirs().contains(&missing_rw),
+            "可写失败不得被当作只读受限目录"
+        );
+
+        let _ = cleanup_session_acls_report();
+        assert!(
+            blocked_toolchain_dirs().is_empty(),
+            "cleanup 必须清空受限目录列表"
+        );
     }
 }

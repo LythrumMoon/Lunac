@@ -144,12 +144,17 @@ const SCRAPE_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Apple
 /// 少一个 `Accept` 就回 1488 字节的验证页（见 `scrape_get` 的注释）。
 const SCRAPE_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8";
 
-/// 目录遍历时跳过的常见重目录（避免 Glob/Grep 卡在依赖上）。
+/// 目录遍历时跳过的常见重目录（避免 Glob/Grep 卡在依赖 / 历史备份上）。
 /// **2026-10-12 起 `pub(crate)`**：子目录记忆懒加载（`main.rs` 的 `eligible_subdir`）复用这份
 /// 忽略名单，不另发明第二张表（同一套约定）。
-pub(crate) const SKIP_DIRS: [&str; 13] = [
-    ".git", "node_modules", "target", "dist", "out", ".next", ".nuxt", ".venv", "venv",
-    "__pycache__", ".idea", ".vscode", "build",
+///
+/// E8（2026-12-14）：补进 `backups` / `_attic` / `toolchains` / `.cache`。超大父工作区
+/// （如 `D:\cc`）里这四类目录会把旧备份与第三方工具链的源码一起搜出来：既慢（单次实测
+/// 11.36s），又用过期文件误导模型。默认遍历一律跳过；用户**显式**把 `path` 指进这些目录
+/// 时仍可搜索（见 `glob` / `walk` 的根目录判定）。
+pub(crate) const SKIP_DIRS: [&str; 17] = [
+    ".git", "node_modules", "target", "dist", "build", "backups", "_attic", "toolchains",
+    ".next", ".cache", "__pycache__", "out", ".nuxt", ".venv", "venv", ".idea", ".vscode",
 ];
 
 /// 记忆作用域（2026-10-13）：主 AI 的**全局**长期记忆 vs **桌宠私有**的成长笔记。
@@ -5495,7 +5500,8 @@ fn cmd(ctx: &Ctx, input: &Value) -> Result<String, String> {
             let out = run_cmd_legacy(ctx, &shell_command, timeout)?;
             return Ok(out + SANDBOX_INIT_FALLBACK_TAIL);
         }
-        return Ok(apply_budget("Cmd", run.text));
+        let out = apply_budget("Cmd", run.text);
+        return Ok(with_toolchain_blocked_hint(out, run.exit_code));
     }
 
     Ok(run_cmd_legacy(ctx, &shell_command, timeout)? + SANDBOX_BYPASS_TAIL)
@@ -5566,7 +5572,8 @@ fn powershell(ctx: &Ctx, input: &Value) -> Result<String, String> {
             let out = run_powershell_legacy(ctx, &command, timeout)?;
             return Ok(out + SANDBOX_INIT_FALLBACK_TAIL);
         }
-        return Ok(apply_budget("PowerShell", run.text));
+        let out = apply_budget("PowerShell", run.text);
+        return Ok(with_toolchain_blocked_hint(out, run.exit_code));
     }
 
     Ok(run_powershell_legacy(ctx, &command, timeout)? + SANDBOX_BYPASS_TAIL)
@@ -5620,6 +5627,55 @@ const SANDBOX_BYPASS_TAIL: &str = "\n[sandbox] bypassed: `bypass_sandbox: true` 
 const SANDBOX_INIT_FALLBACK_TAIL: &str = "\n[sandbox] fallback: the kernel-isolated process \
     could not initialize this binary, so it was re-run directly as the user. This run has NO \
     kernel filesystem or network isolation; treat it as unconfined.";
+
+/// E8：AppContainer 对 `C:\Program Files\nodejs` / `D:\Git\cmd` 这类工具链目录授予只读 ACE
+/// 失败（`SetNamedSecurityInfoW rc=5`，当前用户没有 WRITE_DAC）后，子进程里 `node` / `npm` /
+/// `npx` / `git` 会报「不是内部或外部命令」。实机日志里模型会花 25 轮、600s 试图用
+/// `electron.exe` 写临时脚本绕行 —— 必须一次性把**受限事实**告诉它，而不是让它继续猜。
+///
+/// 判据（两条任一成立，且确实有受限目录）：
+///   · 退出码非 0（`None` = 超时 / 被停，同样算失败）；
+///   · 输出里出现 `不是内部或外部命令` / `CommandNotFoundException` / `is not recognized`。
+///
+/// 只作为**本次 `tool_result` 的尾部**追加，绝不进系统提示词前缀（前缀必须逐字节冻结）。
+fn toolchain_blocked_hint(
+    text: &str,
+    exit_code: Option<i32>,
+    blocked: &[PathBuf],
+) -> Option<String> {
+    if blocked.is_empty() {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    let command_missing = text.contains("不是内部或外部命令")
+        || text.contains("CommandNotFoundException")
+        || lower.contains("is not recognized");
+    if matches!(exit_code, Some(0)) && !command_missing {
+        return None;
+    }
+    let mut dirs: Vec<String> = blocked
+        .iter()
+        .take(3)
+        .map(|p| p.display().to_string())
+        .collect();
+    if blocked.len() > 3 {
+        dirs.push("…".to_string());
+    }
+    Some(format!(
+        "\n[sandbox-hint] AppContainer 沙箱无权读取受限系统工具目录（如 {}），请勿尝试用 \
+         electron.exe 或临时脚本绕行；如需运行 node/npm/git，请明确告知用户受限事实并继续完成\
+         代码分析/编辑。",
+        dirs.join("、")
+    ))
+}
+
+/// 从会话 ACL 缓存取受限目录，命中时把事实提示拼到工具输出尾部。
+fn with_toolchain_blocked_hint(text: String, exit_code: Option<i32>) -> String {
+    match toolchain_blocked_hint(&text, exit_code, &crate::sandbox_win::blocked_toolchain_dirs()) {
+        Some(hint) => text + &hint,
+        None => text,
+    }
+}
 
 /// `0xC0000142` (DLL init failed), `0xC0000135` (DLL not found),
 /// `0xC0000139` (entry point not found) — the process never reached user code.
@@ -6829,6 +6885,24 @@ fn native_separators(path: &Path) -> String {
     }
 }
 
+/// 命中的路径相对搜索根是否穿过了 [`SKIP_DIRS`] 里的高噪声目录。
+///
+/// **只比较「搜索根之下」的组件**：用户显式把 `path` 指进 `backups` / `node_modules`
+/// 时，根目录本身不参与判断 ⇒ 该目录里的文件照常返回（既能查备份，也不会被自己挡住）。
+/// 只对 `glob` 生效；`walk` 在**下沉之前**剪枝，两者判据同源。
+fn hits_skipped_dir(base: &Path, entry: &Path) -> bool {
+    let Ok(rel) = entry.strip_prefix(base) else {
+        return false;
+    };
+    rel.components().any(|c| match c {
+        Component::Normal(name) => name
+            .to_str()
+            .map(|s| SKIP_DIRS.iter().any(|d| s.eq_ignore_ascii_case(d)))
+            .unwrap_or(false),
+        _ => false,
+    })
+}
+
 fn glob(ctx: &Ctx, input: &Value) -> Result<String, String> {
     let pattern = str_arg(input, "pattern")?;
     let base = match input.get("path").and_then(Value::as_str) {
@@ -6882,21 +6956,69 @@ fn glob(ctx: &Ctx, input: &Value) -> Result<String, String> {
         require_literal_separator: true,
         require_literal_leading_dot: true,
     };
-    let entries = glob::glob_with(&joined, opts).map_err(|e| format!("bad pattern: {e}"))?;
+    // E8：递归模式（`**`）**不能**交给 `glob` 库自己走树 —— 它不知道 `SKIP_DIRS`，
+    // 会照样钻进 `backups` / `_attic` / `toolchains` / `node_modules`（实测单次 11.36s），
+    // 出口再过滤只能去掉噪声、去不掉耗时。这里改用 `walk`：它在**下沉之前**剪枝，
+    // 与 `Grep` 共用同一张忽略表。非递归模式仍走 `glob`（只读一层，不会慢）。
+    //
+    // 绝对模式刻意保留给 `glob`：它已经显式指定了目标路径，且这里要避免
+    // `strip_prefix` 在混合分隔符下误判相对模式。
+    let recursive = !Path::new(&pattern).is_absolute()
+        && body.split(['/', '\\']).any(|segment| segment == "**");
+    // deny 命中数：**要报出来**。静默跳过会让模型误以为「目录里没有文件」，
+    // 而实际情况是「有，但不给你看」—— 这两件事对下一步决策完全不同。
+    let mut denied = 0usize;
+    // `walk` 在**下沉之前**剪掉的整棵禁读子树数（递归分支用；非递归分支恒 0）。
+    let mut denied_dirs = 0usize;
+    let matched: Box<dyn Iterator<Item = PathBuf>> = if recursive {
+        let pat = glob::Pattern::new(&body.replace('\\', "/"))
+            .map_err(|e| format!("bad pattern: {e}"))?;
+        let mut files = Vec::new();
+        let mut dirs = Vec::new();
+        walk(
+            &base,
+            0,
+            &mut files,
+            &mut dirs,
+            &ctx.deny_read_dirs,
+            &mut denied_dirs,
+        );
+        let pool = if dirs_only { dirs } else { files };
+        let mut out = Vec::new();
+        for entry in pool {
+            let rel = entry
+                .strip_prefix(&base)
+                .unwrap_or(&entry)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if pat.matches_with(&rel, opts) {
+                out.push(entry);
+            }
+        }
+        Box::new(out.into_iter())
+    } else {
+        let entries = glob::glob_with(&joined, opts).map_err(|e| format!("bad pattern: {e}"))?;
+        Box::new(entries.flatten())
+    };
 
     let mut hits: Vec<String> = Vec::new();
     // 截断要**说出来**：以前 `break` 掉再排序，模型看到的是「一共就这么点」的假象。
     let mut truncated = false;
-    // deny 命中数：**要报出来**。静默跳过会让模型误以为「目录里没有文件」，
-    // 而实际情况是「有，但不给你看」—— 这两件事对下一步决策完全不同。
-    let mut denied = 0usize;
-    for entry in entries.flatten() {
-        let matched = if dirs_only {
+    // 高噪声目录命中数：同样要说出来，否则模型会以为整个工作区只有这么点文件。
+    let mut skipped = 0usize;
+    for entry in matched {
+        let matched_kind = if dirs_only {
             entry.is_dir()
         } else {
             entry.is_file()
         };
-        if !matched {
+        if !matched_kind {
+            continue;
+        }
+        // E8：默认根下的 `backups` / `_attic` / `toolchains` / `node_modules` … 一律不列。
+        // 显式 `path` 指进其中时，`base` 已经发生变化，相对路径里不再含这一段。
+        if hits_skipped_dir(&base, &entry) {
+            skipped += 1;
             continue;
         }
         // 每一条命中都过读类闸（P0-7）：`glob` 的遍历由库完成，库不知道我们的 deny /
@@ -6913,9 +7035,13 @@ fn glob(ctx: &Ctx, input: &Value) -> Result<String, String> {
         hits.push(native_separators(&entry));
     }
     if hits.is_empty() {
-        return Ok(match denied {
-            0 => format!("No files matched {pattern}"),
-            n => format!("No files matched {pattern}（{n} 条命中落在禁读目录 / 工作区之外，已跳过）"),
+        return Ok(if denied == 0 && denied_dirs == 0 && skipped == 0 {
+            format!("No files matched {pattern}")
+        } else {
+            format!(
+                "No files matched {pattern}（{denied} 条命中落在禁读目录 / 工作区之外，\
+                 {denied_dirs} 个禁读目录已整体跳过，{skipped} 条落在默认忽略的高噪声目录，已跳过）"
+            )
         });
     }
     hits.sort();
@@ -6924,8 +7050,15 @@ fn glob(ctx: &Ctx, input: &Value) -> Result<String, String> {
             "... (truncated at {MAX_ENTRIES} entries; narrow the pattern or path)"
         ));
     }
-    if denied > 0 {
-        hits.push(format!("... ({denied} 条命中落在禁读目录 / 工作区之外，已跳过)"));
+    if denied > 0 || denied_dirs > 0 {
+        hits.push(format!(
+            "... ({denied} 条命中落在禁读目录 / 工作区之外，{denied_dirs} 个禁读目录已整体跳过)"
+        ));
+    }
+    if skipped > 0 {
+        hits.push(format!(
+            "... ({skipped} 条命中落在默认忽略的高噪声目录，已跳过；如需搜索请显式指定 path)"
+        ));
     }
     Ok(hits.join("\n"))
 }
@@ -6986,7 +7119,15 @@ fn grep(ctx: &Ctx, input: &Value) -> Result<String, String> {
         files.push(base.clone());
     } else {
         // CMD-028 P0-7：deny 目录在**下沉之前**剪掉（见 `walk` 的注释）。
-        walk(&base, 0, &mut files, &mut dirs, &ctx.deny_read_dirs);
+        let mut pruned_deny = 0usize;
+        walk(
+            &base,
+            0,
+            &mut files,
+            &mut dirs,
+            &ctx.deny_read_dirs,
+            &mut pruned_deny,
+        );
     }
 
     let mut hits: Vec<String> = Vec::new();
@@ -9120,12 +9261,14 @@ fn walk(
     out: &mut Vec<PathBuf>,
     dirs: &mut Vec<PathBuf>,
     deny: &[PathBuf],
+    pruned_deny: &mut usize,
 ) {
     if depth > MAX_DEPTH || out.len() >= MAX_ENTRIES * 5 {
         return;
     }
     // 本层就在 deny 里 ⇒ **整棵子树不进去**（不是「进去再丢掉」）
     if in_deny_read_dirs(deny, dir).is_some() {
+        *pruned_deny += 1;
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else { return };
@@ -9138,7 +9281,7 @@ fn walk(
             if SKIP_DIRS.iter().any(|d| name.eq_ignore_ascii_case(d)) {
                 continue;
             }
-            walk(&path, depth + 1, out, dirs, deny);
+            walk(&path, depth + 1, out, dirs, deny, pruned_deny);
         } else if ft.is_file() {
             out.push(path);
         }
@@ -10823,13 +10966,156 @@ mod tests {
 
         let mut files = Vec::new();
         let mut dirs = Vec::new();
-        walk(&dir, 0, &mut files, &mut dirs, std::slice::from_ref(&blocked));
+        let mut pruned_deny = 0usize;
+        walk(
+            &dir,
+            0,
+            &mut files,
+            &mut dirs,
+            std::slice::from_ref(&blocked),
+            &mut pruned_deny,
+        );
         assert_eq!(files.len(), 1, "只该看到 ok.txt：{files:?}");
+        assert_eq!(pruned_deny, 1, "整棵被剪掉的禁读子树要计数");
         assert!(
             !dirs.iter().any(|d| d.ends_with("blocked") || d.ends_with("deep")),
             "被剪掉的子树不该出现在扫描目录表里：{dirs:?}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// E8：大工作区默认根下必须跳过 `backups` / `_attic` / `toolchains` / `node_modules` /
+    /// `target` / `dist` / `build` / `.cache` / `.next` / `__pycache__` / `.git`；但用户把
+    /// `path` 显式指进其中时仍能搜到（备份排查是真实需求，不能一刀切封死）。
+    #[test]
+    fn grep_and_glob_skip_high_noise_dirs_unless_path_is_explicit() {
+        let dir = std::env::temp_dir().join(format!(
+            "lunac-e8-noise-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let noise = [
+            "backups",
+            "_attic",
+            "toolchains",
+            "node_modules",
+            "target",
+            "dist",
+            "build",
+            ".cache",
+            ".next",
+            "__pycache__",
+            ".git",
+        ];
+        for (i, name) in noise.iter().enumerate() {
+            let sub = dir.join(name).join("nested");
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join(format!("noise{i}.ts")), "needle\n").unwrap();
+            fs::write(sub.join(format!("noise{i}.js")), "needle\n").unwrap();
+        }
+        // 需求书里的四个固定夹具：备份 / 归档 / 依赖 / 真源码。
+        fs::create_dir_all(dir.join("backups")).unwrap();
+        fs::write(dir.join("backups").join("old.ts"), "needle\n").unwrap();
+        fs::create_dir_all(dir.join("_attic")).unwrap();
+        fs::write(dir.join("_attic").join("legacy.ts"), "needle\n").unwrap();
+        fs::create_dir_all(dir.join("node_modules").join("pkg")).unwrap();
+        fs::write(
+            dir.join("node_modules").join("pkg").join("index.js"),
+            "needle\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src").join("real.ts"), "needle\n").unwrap();
+
+        let mut ctx = test_ctx();
+        ctx.cwd = dir.clone();
+
+        // 默认根（无 path）：只命中 src/real.ts。
+        let grep_out = grep(&ctx, &json!({ "pattern": "needle" })).unwrap();
+        assert!(grep_out.contains("real.ts"), "正常源码必须命中：{grep_out}");
+        for skipped in ["old.ts", "legacy.ts", "index.js"] {
+            assert!(
+                !grep_out.contains(skipped),
+                "默认 Grep 不得搜出 {skipped}：{grep_out}"
+            );
+        }
+        for name in noise {
+            assert!(
+                !grep_out.contains(&format!("{name}{}", std::path::MAIN_SEPARATOR)),
+                "默认 Grep 不得扫进 {name}：{grep_out}"
+            );
+        }
+        let glob_out = glob(&ctx, &json!({ "pattern": "**/*.ts" })).unwrap();
+        assert!(glob_out.contains("real.ts"), "正常源码必须命中：{glob_out}");
+        for skipped in ["old.ts", "legacy.ts"] {
+            assert!(
+                !glob_out.contains(skipped),
+                "默认 Glob 不得列出 {skipped}：{glob_out}"
+            );
+        }
+        for name in noise {
+            assert!(
+                !glob_out.contains(&format!("{name}{}", std::path::MAIN_SEPARATOR)),
+                "默认 Glob 不得扫进 {name}：{glob_out}"
+            );
+        }
+        // `node_modules/pkg/index.js` 这种真实重目录同样被跳过。
+        assert!(
+            !glob(&ctx, &json!({ "pattern": "**/*.js" }))
+                .unwrap()
+                .contains("index.js"),
+            "默认 Glob 不得列出 node_modules 里的文件"
+        );
+
+        // 显式 path 指进噪声目录：必须允许搜索（否则备份/工具链排障无从下手）。
+        let backups = dir.join("backups");
+        let explicit = grep(
+            &ctx,
+            &json!({ "pattern": "needle", "path": backups.display().to_string() }),
+        )
+        .unwrap();
+        assert!(explicit.contains("old.ts"), "显式 path 必须能搜备份：{explicit}");
+        let explicit_glob = glob(
+            &ctx,
+            &json!({ "pattern": "**/*.ts", "path": backups.display().to_string() }),
+        )
+        .unwrap();
+        assert!(
+            explicit_glob.contains("old.ts"),
+            "显式 path 必须能列备份：{explicit_glob}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// E8：工具链目录 `rc=5` 受限时，失败命令尾部必须出现一行事实提示；成功的普通命令
+    /// 不附加（避免每轮刷噪音）；没有受限目录时也绝不附加。
+    #[test]
+    fn toolchain_blocked_hint_only_on_failure_with_blocked_dirs() {
+        let blocked = vec![
+            PathBuf::from(r"C:\Program Files\nodejs"),
+            PathBuf::from(r"D:\Git\cmd"),
+        ];
+        let failed = "exit code: 1\n'node' is not recognized as an internal or external command";
+        let hint = toolchain_blocked_hint(failed, Some(1), &blocked)
+            .expect("失败且存在受限目录时必须给出提示");
+        assert!(hint.contains("[sandbox-hint]"), "{hint}");
+        assert!(hint.contains("Program Files"), "要写出受限目录：{hint}");
+        assert!(hint.contains("electron.exe"), "要明确禁止绕行：{hint}");
+        assert!(hint.contains("node/npm/git"), "要给出正确的下一步：{hint}");
+
+        // 退出码 0 且输出正常：即使有受限目录也不附加。
+        assert!(toolchain_blocked_hint("exit code: 0\nhello", Some(0), &blocked).is_none());
+        // 命令失败但根本没有受限目录：不凭空甩锅给沙箱。
+        assert!(toolchain_blocked_hint(failed, Some(1), &[]).is_none());
+        // 输出里出现命令未找到（即使退出码为 0）也算受限事实。
+        assert!(
+            toolchain_blocked_hint("CommandNotFoundException: git", Some(0), &blocked).is_some()
+        );
     }
 
     /// 截断必须**说出来**（原来 `break` 之后什么都不说，模型以为「就这么多命中」）。
