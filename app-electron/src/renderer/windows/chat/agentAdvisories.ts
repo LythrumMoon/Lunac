@@ -40,12 +40,175 @@ function notice(copy: AdvisoryCopy): AdvisoryInput {
   };
 }
 
+function firstText(...values: unknown[]): string {
+  for (const value of values) {
+    const textValue = text(value);
+    if (textValue) {
+      return textValue;
+    }
+  }
+  return "";
+}
+
+function firstNumber(...values: unknown[]): number | undefined {
+  for (const value of values) {
+    if (typeof value === "number" && Number.isFinite(value)) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+/** Human wording for a failover trigger; the raw code is kept in 技术详情. */
+function failoverReasonLabel(raw: string): string {
+  const reason = raw.trim();
+  const lower = reason.toLowerCase();
+  if (!reason) {
+    return "服务异常";
+  }
+  if (lower === "timeout" || lower.includes("timed out") || lower.includes("timeout")) {
+    return "请求超时";
+  }
+  if (lower === "network" || lower.includes("reset") || lower.includes("network")) {
+    return "网络中断";
+  }
+  if (lower.includes("circuit")) {
+    return "连续失败熔断";
+  }
+  if (reason === "429" || lower.includes("rate limit")) {
+    return "请求受限（429）";
+  }
+  if (/^5\d{2}$/.test(reason)) {
+    return `服务端错误（${reason}）`;
+  }
+  if (/^5xx$/i.test(reason)) {
+    return "服务端错误（5xx）";
+  }
+  if (reason === "401" || reason === "403") {
+    return `鉴权或权限失败（${reason}）`;
+  }
+  return `服务异常（${reason}）`;
+}
+
+/**
+ * 故障切换必须如实交代：从哪个模型换到哪个模型、因为什么触发。
+ * 缺 `toModel` 时返回 `null`——宁可不提示，也不编造一次并未发生的切换。
+ */
+function failoverNotice(event: Record<string, unknown>): AdvisoryInput | null {
+  const nested = record(event.failover);
+  const fromModel = firstText(
+    nested.fromModel,
+    nested.from_model,
+    event.fromModel,
+    event.from_model,
+    event.from,
+  );
+  const toModel = firstText(
+    nested.toModel,
+    nested.to_model,
+    event.toModel,
+    event.to_model,
+    event.to,
+    event.model,
+  );
+  if (!toModel) {
+    return null;
+  }
+  const status = firstNumber(nested.status, event.status, event.error_status);
+  const reason =
+    firstText(nested.reason, event.reason, event.error_status, event.status) ||
+    (status === undefined ? "" : String(status));
+  const reasonLabel = failoverReasonLabel(reason);
+  const origin = fromModel || "当前模型";
+  return notice({
+    categoryKey: "agent:model-failover",
+    severity: "warning",
+    title: `已切换模型：${toModel}`,
+    detail: `已切换至 ${toModel}（原 ${origin} 触发 ${reasonLabel}）。本次回复由 ${toModel} 生成，不是静默切换。`,
+    suggestion: `若想继续使用原模型，请在「AI 设置 → 分级路由与容灾」检查它的额度、地址或稍后重试。`,
+    technicalDetails: [
+      fromModel ? `from=${fromModel}` : "",
+      `to=${toModel}`,
+      reason ? `reason=${reason}` : "",
+    ]
+      .filter(Boolean)
+      .join(" · "),
+  });
+}
+
+/** Budget advisory: 80% warning and 100% graceful pause share one shape. */
+function budgetNotice(event: Record<string, unknown>, paused: boolean): AdvisoryInput {
+  const ratio = firstNumber(
+    event.ratio,
+    event.projectedRatio,
+    event.projected_ratio,
+    event.usedRatio,
+    event.used_ratio,
+  );
+  const percent = ratio === undefined ? null : Math.round(ratio <= 1 ? ratio * 100 : ratio);
+  const spent = firstNumber(event.spentCny, event.spent_cny, event.spent);
+  const maxCost = firstNumber(event.maxCostCny, event.max_cost_cny, event.maxCost);
+  const usedTokens = firstNumber(event.usedTokens, event.used_tokens);
+  const maxTokens = firstNumber(event.maxTokens, event.max_tokens);
+  const technical = [
+    percent !== null ? `ratio=${percent}%` : "",
+    spent !== undefined ? `spentCny=${spent}` : "",
+    maxCost !== undefined ? `maxCostCny=${maxCost}` : "",
+    usedTokens !== undefined ? `usedTokens=${usedTokens}` : "",
+    maxTokens !== undefined ? `maxTokens=${maxTokens}` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  if (paused) {
+    return notice({
+      categoryKey: "agent:budget-paused",
+      severity: "critical",
+      title: "会话预算已暂停",
+      detail: "本会话已达到 100% 预算上限，本次请求没有发送给模型，也不会静默超支。",
+      suggestion: "在「AI 设置 → 分级路由与容灾」调高金额或词元上限，或新建一个会话后继续。",
+      technicalDetails: technical || undefined,
+    });
+  }
+  return notice({
+    categoryKey: "agent:budget-warning",
+    severity: "warning",
+    title: percent !== null ? `会话预算已用 ${percent}%` : "会话预算即将用完",
+    detail:
+      percent !== null
+        ? `本会话已达到预算的 ${percent}%，再消耗到 100% 会自动暂停本轮请求。`
+        : "本会话已接近预算上限，达到 100% 会自动暂停本轮请求。",
+    suggestion: "可在「AI 设置 → 分级路由与容灾」调高单会话金额或词元上限。",
+    technicalDetails: technical || undefined,
+  });
+}
+
 /** `null` when the event is ordinary stream traffic. */
 export function advisoryFromAgentEvent(event: Record<string, unknown>): AdvisoryInput | null {
   const type = text(event.type);
 
+  // M10：故障切换 / 预算预警既可能是顶层事件，也可能包在 `system` 里。
+  if (type === "provider_failover" || type === "model_failover") {
+    return failoverNotice(event);
+  }
+  if (type === "budget_warning") {
+    return budgetNotice(event, false);
+  }
+  if (type === "budget_paused" || type === "budget_pause") {
+    return budgetNotice(event, true);
+  }
+
   if (type === "system") {
     const subtype = text(event.subtype);
+    if (subtype === "provider_failover" || subtype === "model_failover") {
+      return failoverNotice(event);
+    }
+    if (subtype === "budget_warning") {
+      return budgetNotice(event, false);
+    }
+    if (subtype === "budget_paused" || subtype === "budget_pause") {
+      return budgetNotice(event, true);
+    }
     if (subtype === "api_retry") {
       const attempt = typeof event.attempt === "number" ? event.attempt : undefined;
       const delay = typeof event.delay_ms === "number" ? event.delay_ms : undefined;

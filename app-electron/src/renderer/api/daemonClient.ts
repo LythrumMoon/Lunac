@@ -194,6 +194,87 @@ export interface SubagentWorktreesResponse {
   metrics?: WorktreeMetricsSnapshot;
 }
 
+/** M10 三档路由槽位；空字符串 / 缺省 = 跟随当前模型。 */
+export type RoutingTierId = "fast" | "balanced" | "deep";
+
+export interface ModelRoutingTiers {
+  fast?: string | null;
+  balanced?: string | null;
+  deep?: string | null;
+}
+
+/** 会话硬预算：80% 预警、100% 自动暂停。 */
+export interface ModelRoutingBudget {
+  maxCostCny?: number | null;
+  maxTokens?: number | null;
+}
+
+/** `config/ai/routing.json` 的界面形状。 */
+export interface ModelRoutingConfig {
+  tiers: ModelRoutingTiers;
+  /** 有序容灾降级链（模型 id），顺序即优先级。 */
+  fallbackChain: string[];
+  budget: ModelRoutingBudget;
+}
+
+export interface ModelRoutingSnapshot {
+  ok?: boolean;
+  /** 用户是否真的保存过配置（false = 读取到的是空默认值）。 */
+  configured: boolean;
+  config: ModelRoutingConfig;
+  path: string;
+}
+
+export const EMPTY_MODEL_ROUTING: ModelRoutingConfig = {
+  tiers: {},
+  fallbackChain: [],
+  budget: {},
+};
+
+function routingText(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function routingOptionalNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+/** Normalizes a daemon payload into the pane's exact shape. */
+export function normalizeModelRouting(value: unknown): ModelRoutingConfig {
+  const record = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+  const tiers = record.tiers && typeof record.tiers === "object"
+    ? (record.tiers as Record<string, unknown>)
+    : {};
+  const budget = record.budget && typeof record.budget === "object"
+    ? (record.budget as Record<string, unknown>)
+    : {};
+  const chain = Array.isArray(record.fallbackChain)
+    ? record.fallbackChain
+        .map((entry) => routingText(entry))
+        .filter((entry, index, all) => entry.length > 0 && all.indexOf(entry) === index)
+    : [];
+  const config: ModelRoutingConfig = {
+    tiers: {},
+    fallbackChain: chain,
+    budget: {},
+  };
+  for (const tier of ["fast", "balanced", "deep"] as const) {
+    const id = routingText(tiers[tier]);
+    if (id) {
+      config.tiers[tier] = id;
+    }
+  }
+  const maxCostCny = routingOptionalNumber(budget.maxCostCny);
+  if (maxCostCny !== null) {
+    config.budget.maxCostCny = maxCostCny;
+  }
+  const maxTokens = routingOptionalNumber(budget.maxTokens);
+  if (maxTokens !== null) {
+    config.budget.maxTokens = maxTokens;
+  }
+  return config;
+}
+
 export class DaemonClient {
   readonly handshake: DaemonHandshake;
   readonly baseUrl: string;
@@ -477,6 +558,41 @@ export class DaemonClient {
 
   aiModels(signal?: AbortSignal): Promise<Record<string, unknown>> {
     return this.getJson("/api/ai/models", signal);
+  }
+
+  /**
+   * M10「分级路由与容灾」：与模型列表共用 `GET/POST /api/ai/models` 的
+   * `routing` 字段（配置落盘到 `config/ai/routing.json`）。
+   */
+  async modelRouting(signal?: AbortSignal): Promise<ModelRoutingSnapshot> {
+    const raw = (await this.aiModels(signal)) as {
+      routing?: unknown;
+      routingConfigured?: unknown;
+      routingPath?: unknown;
+    };
+    return {
+      ok: true,
+      configured: raw.routingConfigured === true,
+      config: normalizeModelRouting(raw.routing),
+      path: routingText(raw.routingPath),
+    };
+  }
+
+  async saveModelRouting(
+    config: ModelRoutingConfig,
+    signal?: AbortSignal,
+  ): Promise<ModelRoutingSnapshot> {
+    const raw = await this.postJson<{
+      routing?: unknown;
+      routingConfigured?: unknown;
+      routingPath?: unknown;
+    }>("/api/ai/models", { routing: config }, signal);
+    return {
+      ok: true,
+      configured: raw.routingConfigured !== false,
+      config: normalizeModelRouting(raw.routing ?? config),
+      path: routingText(raw.routingPath),
+    };
   }
 
   aiPersonas(signal?: AbortSignal): Promise<Record<string, unknown>> {

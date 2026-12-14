@@ -164,10 +164,25 @@ pub fn hotkey_set(root: &Path, body: &[u8]) -> Response {
 // ── AI settings ─────────────────────────────────────────────────────
 
 pub fn ai_models(root: &Path) -> Response {
+    let routing = agent::load_routing_config(root);
+    let routing_configured = routing.is_some();
+    let routing_value = routing
+        .map(|config| serde_json::to_value(&config).unwrap_or_else(|_| json!({})))
+        .unwrap_or_else(|| {
+            json!({
+                "tiers": {},
+                "fallbackChain": [],
+                "budget": {},
+            })
+        });
     Response::ok(json!({
         "ok": true,
         "config": agent::config_value(root),
         "models": agent::models_snapshot(root),
+        // M10：设置面板读回「分级路由与容灾」；未保存过时给出空配置。
+        "routing": routing_value,
+        "routingConfigured": routing_configured,
+        "routingPath": agent::routing_config_path(root).display().to_string(),
     }))
 }
 
@@ -179,12 +194,18 @@ pub fn ai_models_save(root: &Path, body: &[u8]) -> Response {
     if !value.is_object() {
         return Response::error("400 Bad Request", "models payload must be an object");
     }
+    // 路由配置与模型列表共用同一条写入路径（`POST /api/ai/models` 的
+    // `routing` 字段）；模型先落盘，路由校验失败时不会把模型改坏。
+    let routing_patch = value.get("routing").cloned();
     match agent::apply_models_patch(root, &value) {
-        Ok(()) => Response::ok(json!({
-            "ok": true,
-            "config": agent::config_value(root),
-            "models": agent::models_snapshot(root),
-        })),
+        Ok(()) => {
+            if let Some(patch) = routing_patch {
+                if let Err(error) = agent::save_routing_config(root, &patch) {
+                    return Response::error("400 Bad Request", error);
+                }
+            }
+            ai_models(root)
+        }
         Err(error) => Response::error("400 Bad Request", error),
     }
 }
@@ -564,6 +585,81 @@ mod tests {
         assert_eq!(rejected.status, "400 Bad Request");
         let missing = ai_models_save(&root, br#"{"activeModelId":"nope"}"#);
         assert_eq!(missing.status, "400 Bad Request");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn routing_config_round_trips_under_the_models_endpoint() {
+        let root = temp_root("routing");
+        // 先保存两个模型：路由槽位只能引用用户已保存的模型。
+        let saved = ai_models_save(
+            &root,
+            br#"{
+                "savedModels": [
+                    {"id":"m1","name":"Fast","provider":"openai","url":"https://a.test/v1","key":"sk-a","model":"gpt-fast"},
+                    {"id":"m2","name":"Deep","provider":"deepseek","url":"https://b.test/v1","key":"sk-b","model":"deepseek-chat"}
+                ],
+                "activeModelId": "m2"
+            }"#,
+        );
+        assert_eq!(saved.status, "200 OK", "{}", saved.body);
+
+        let empty = body_value(&ai_models(&root));
+        assert_eq!(empty["routingConfigured"], false);
+        assert_eq!(empty["routing"]["fallbackChain"], json!([]));
+
+        let response = ai_models_save(
+            &root,
+            br#"{
+                "routing": {
+                    "tiers": {"fast":"m1","balanced":null,"deep":"m2"},
+                    "fallbackChain": ["m2","m1"],
+                    "budget": {"maxCostCny": 5.5, "maxTokens": 120000}
+                }
+            }"#,
+        );
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let saved = body_value(&response);
+        assert_eq!(saved["routingConfigured"], true);
+        assert_eq!(saved["routing"]["tiers"]["fast"], "m1");
+        assert_eq!(saved["routing"]["tiers"]["deep"], "m2");
+        assert_eq!(saved["routing"]["fallbackChain"], json!(["m2", "m1"]));
+        assert_eq!(saved["routing"]["budget"]["maxCostCny"], 5.5);
+        assert_eq!(saved["routing"]["budget"]["maxTokens"], 120000);
+        assert!(
+            root.join("config").join("ai").join("routing.json").is_file(),
+            "路由配置必须落到 config/ai/routing.json"
+        );
+
+        let read_back = body_value(&ai_models(&root));
+        assert_eq!(read_back["routing"], saved["routing"], "保存后读回必须一致");
+
+        let unknown_tier = ai_models_save(
+            &root,
+            br#"{"routing":{"tiers":{"fast":"ghost"}}}"#,
+        );
+        assert_eq!(unknown_tier.status, "400 Bad Request");
+        assert!(body_value(&unknown_tier)["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("ghost"));
+
+        let unknown_fallback = ai_models_save(
+            &root,
+            br#"{"routing":{"fallbackChain":["m1","ghost"]}}"#,
+        );
+        assert_eq!(unknown_fallback.status, "400 Bad Request");
+
+        let negative_budget = ai_models_save(
+            &root,
+            br#"{"routing":{"budget":{"maxCostCny":-1}}}"#,
+        );
+        assert_eq!(negative_budget.status, "400 Bad Request");
+        let zero_tokens = ai_models_save(
+            &root,
+            br#"{"routing":{"budget":{"maxTokens":0}}}"#,
+        );
+        assert_eq!(zero_tokens.status, "400 Bad Request");
         let _ = std::fs::remove_dir_all(&root);
     }
 

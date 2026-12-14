@@ -16,11 +16,13 @@
 //! Dart 侧的 `chat_model.dart` 解释。Dart 用 `lunac_agent_poll` 取事件（20–50ms 一次，
 //! 队列空时只是一次 Mutex 读，不产生 IO）。
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
+
+use serde::{Deserialize, Serialize};
 
 /// agent 可执行文件名（与 v1 `AGENT_EXE` 一致）。
 const AGENT_EXE: &str = "agent.exe";
@@ -64,6 +66,67 @@ pub struct AiConfig {
     /// 当前选中的模型 id（空 = 用第一条）。
     pub active_model_id: String,
 }
+
+/// M10 分级路由落盘文件名（`<root>/config/ai/routing.json`）。
+const ROUTING_FILE: &str = "routing.json";
+
+/// core-agent 的 provider-router 配置（与 `provider_router::from_json_str` 同形）。
+///
+/// 宿主把用户在设置面板里保存的「三档模型 + 有序容灾链 + 会话预算」桥接成这条
+/// JSON 后注入；没有配置时**不注入**，老行为逐字节不变。
+pub const PROVIDER_ROUTING_ENV: &str = "LUNAC_PROVIDER_ROUTING";
+/// 「分级路由与容灾」面板的持久化文件（UI 形状，不是上面的 `{providers,router}`）。
+pub const MODEL_ROUTING_FILE_ENV: &str = "LUNAC_MODEL_ROUTING_FILE";
+/// 会话硬预算上限：只在用户填了数值时注入。
+pub const MAX_COST_ENV: &str = "LUNAC_MAX_COST_CNY";
+pub const MAX_TOKENS_ENV: &str = "LUNAC_MAX_TOKENS";
+
+/// 三档路由槽位。`None` = 跟随当前模型（不做该档的显式分流）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingTierSlots {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balanced: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deep: Option<String>,
+}
+
+/// 会话硬预算（80% 预警 / 100% 暂停由 `provider_router` 执行）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingBudget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_cny: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+}
+
+/// 「分级路由与容灾」面板的持久化形状（`config/ai/routing.json`）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRoutingConfig {
+    #[serde(default)]
+    pub tiers: RoutingTierSlots,
+    /// 有序容灾降级链（模型 id），顺序即优先级。
+    #[serde(default)]
+    pub fallback_chain: Vec<String>,
+    #[serde(default)]
+    pub budget: RoutingBudget,
+}
+
+impl ModelRoutingConfig {
+    fn has_policy(&self) -> bool {
+        self.tiers.fast.is_some()
+            || self.tiers.balanced.is_some()
+            || self.tiers.deep.is_some()
+            || !self.fallback_chain.is_empty()
+            || self.budget.max_cost_cny.is_some()
+            || self.budget.max_tokens.is_some()
+    }
+}
+
 
 /// 从 JSON 值里读一个字段的原始字符串。
 fn text_field(value: &serde_json::Value, key: &str) -> String {
@@ -653,6 +716,276 @@ pub fn save_config(root: &Path, update: &serde_json::Value) -> Result<(), String
     Ok(())
 }
 
+/// 把用户保存的路由配置归一到「空槽位 = 跟随当前模型」。
+fn normalize_routing(mut config: ModelRoutingConfig) -> ModelRoutingConfig {
+    fn clean_slot(slot: &Option<String>) -> Option<String> {
+        slot.as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    }
+    config.tiers.fast = clean_slot(&config.tiers.fast);
+    config.tiers.balanced = clean_slot(&config.tiers.balanced);
+    config.tiers.deep = clean_slot(&config.tiers.deep);
+    let mut chain = Vec::with_capacity(config.fallback_chain.len());
+    for raw in config.fallback_chain.drain(..) {
+        let id = raw.trim().to_string();
+        if !id.is_empty() && !chain.iter().any(|entry| entry == &id) {
+            chain.push(id);
+        }
+    }
+    config.fallback_chain = chain;
+    config.budget.max_cost_cny = config
+        .budget
+        .max_cost_cny
+        .filter(|value| value.is_finite() && *value > 0.0);
+    config.budget.max_tokens = config.budget.max_tokens.filter(|value| *value > 0);
+    config
+}
+
+/// `config/ai/routing.json` 的读写落点（只读回退旧扁平路径）。
+pub fn routing_config_path(root: &Path) -> PathBuf {
+    crate::paths::config_read_path(root, "ai", ROUTING_FILE)
+}
+
+/// 读已保存的路由配置；文件缺失 / 坏 JSON / 形状不符都返回 `None`。
+pub fn load_routing_config(root: &Path) -> Option<ModelRoutingConfig> {
+    let text = std::fs::read_to_string(routing_config_path(root)).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    serde_json::from_value::<ModelRoutingConfig>(value)
+        .ok()
+        .map(normalize_routing)
+}
+
+fn saved_model_ids(root: &Path) -> Vec<String> {
+    models_snapshot(root)
+        .get("savedModels")
+        .and_then(|value| value.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("id").and_then(|value| value.as_str()))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn ensure_saved_model(known: &[String], slot: &str, id: &Option<String>) -> Result<(), String> {
+    let Some(id) = id else {
+        return Ok(());
+    };
+    if known.iter().any(|entry| entry == id) {
+        Ok(())
+    } else {
+        Err(format!("{slot} 引用了未保存的模型：{id}"))
+    }
+}
+
+/// 保存「分级路由与容灾」配置。
+///
+/// 校验只有一条：所有槽位 / 容灾链引用的模型都必须在 `savedModels` 里。
+/// 空槽位、空链、空预算都合法（= 跟随当前模型 / 不启用该能力）。
+pub fn save_routing_config(
+    root: &Path,
+    value: &serde_json::Value,
+) -> Result<ModelRoutingConfig, String> {
+    if !value.is_object() {
+        return Err("路由配置必须是 JSON 对象".to_string());
+    }
+    let raw: ModelRoutingConfig =
+        serde_json::from_value(value.clone()).map_err(|error| format!("路由配置格式不正确：{error}"))?;
+    if let Some(cost) = raw.budget.max_cost_cny {
+        if !cost.is_finite() || cost <= 0.0 {
+            return Err("单会话金额上限必须大于 0".to_string());
+        }
+    }
+    if raw.budget.max_tokens == Some(0) {
+        return Err("单会话词元上限必须大于 0".to_string());
+    }
+    let config = normalize_routing(raw);
+    let known = saved_model_ids(root);
+    ensure_saved_model(&known, "轻快档", &config.tiers.fast)?;
+    ensure_saved_model(&known, "均衡档", &config.tiers.balanced)?;
+    ensure_saved_model(&known, "深度档", &config.tiers.deep)?;
+    for id in &config.fallback_chain {
+        if !known.iter().any(|entry| entry == id) {
+            return Err(format!("容灾链引用了未保存的模型：{id}"));
+        }
+    }
+    let path = crate::paths::config_write_path(root, "ai", ROUTING_FILE);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("创建路由配置目录失败（{}）: {error}", parent.display()))?;
+    }
+    let text = serde_json::to_string_pretty(&config)
+        .map_err(|error| format!("序列化路由配置失败: {error}"))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text)
+        .map_err(|error| format!("写路由配置失败（{}）: {error}", tmp.display()))?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|error| format!("替换路由配置失败（{}）: {error}", path.display()))?;
+    Ok(config)
+}
+
+/// 把三档模型 + 有序容灾链桥接成 `provider_router::from_json_str` 能直接解析的
+/// `{providers, router}` JSON。
+///
+/// 只引用 `savedModels` 里仍然存在的模型；删除模型后旧配置不会让 agent 起不来。
+fn routing_payload(
+    config: &AiConfig,
+    routing: &ModelRoutingConfig,
+) -> Option<serde_json::Value> {
+    let mut models: BTreeMap<&str, &AiModelProfile> = BTreeMap::new();
+    for model in &config.saved_models {
+        models.entry(model.id.as_str()).or_insert(model);
+    }
+    let active_id = {
+        let active = config.active_model().id.trim();
+        if !active.is_empty() && models.contains_key(active) {
+            active.to_string()
+        } else {
+            config
+                .saved_models
+                .first()
+                .map(|model| model.id.clone())
+                .unwrap_or_default()
+        }
+    };
+    if active_id.is_empty() {
+        return None;
+    }
+
+    let mut referenced: Vec<String> = Vec::new();
+    for slot in [
+        &routing.tiers.fast,
+        &routing.tiers.balanced,
+        &routing.tiers.deep,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if models.contains_key(slot.as_str()) {
+            referenced.push(slot.clone());
+        }
+    }
+    for id in &routing.fallback_chain {
+        if models.contains_key(id.as_str()) {
+            referenced.push(id.clone());
+        }
+    }
+    referenced.push(active_id.clone());
+    referenced.sort();
+    referenced.dedup();
+
+    let tier_of = |id: &str| -> &'static str {
+        if routing.tiers.fast.as_deref() == Some(id) {
+            "fast"
+        } else if routing.tiers.deep.as_deref() == Some(id) {
+            "deep"
+        } else {
+            "balanced"
+        }
+    };
+    let mut providers = Vec::with_capacity(referenced.len());
+    for id in &referenced {
+        let Some(model) = models.get(id.as_str()) else {
+            continue;
+        };
+        let model_name = if model.model.trim().is_empty() {
+            id.as_str()
+        } else {
+            model.model.trim()
+        };
+        providers.push(serde_json::json!({
+            "id": id,
+            "model": model_name,
+            "tier": tier_of(id),
+        }));
+    }
+    if providers.is_empty() {
+        return None;
+    }
+
+    // 每一档都以该档选中的模型为主，空了就跟随当前模型；降级链按用户顺序取前两条。
+    let primary_for = |slot: &Option<String>| -> String {
+        slot.as_deref()
+            .map(str::trim)
+            .filter(|id| models.contains_key(*id))
+            .map(str::to_string)
+            .unwrap_or_else(|| active_id.clone())
+    };
+    let mut chains = serde_json::Map::new();
+    for (tier, slot) in [
+        ("fast", &routing.tiers.fast),
+        ("balanced", &routing.tiers.balanced),
+        ("deep", &routing.tiers.deep),
+    ] {
+        let primary = primary_for(slot);
+        let fallbacks: Vec<&String> = routing
+            .fallback_chain
+            .iter()
+            .filter(|id| id.as_str() != primary && models.contains_key(id.as_str()))
+            .take(2)
+            .collect();
+        let mut chain = serde_json::Map::new();
+        chain.insert("primary".to_string(), serde_json::json!(primary));
+        if let Some(first) = fallbacks.first() {
+            chain.insert("fallback_1".to_string(), serde_json::json!(first.as_str()));
+        }
+        if let Some(second) = fallbacks.get(1) {
+            chain.insert("fallback_2".to_string(), serde_json::json!(second.as_str()));
+        }
+        chains.insert(tier.to_string(), serde_json::Value::Object(chain));
+    }
+
+    let mut router = serde_json::Map::new();
+    router.insert("chains".to_string(), serde_json::Value::Object(chains));
+    let mut budget = serde_json::Map::new();
+    if let Some(cost) = routing.budget.max_cost_cny {
+        budget.insert("max_cost_cny".to_string(), serde_json::json!(cost));
+    }
+    if let Some(tokens) = routing.budget.max_tokens {
+        budget.insert("max_tokens".to_string(), serde_json::json!(tokens));
+    }
+    if !budget.is_empty() {
+        budget.insert("warn_ratio".to_string(), serde_json::json!(0.8));
+        router.insert("budget".to_string(), serde_json::Value::Object(budget));
+    }
+
+    Some(serde_json::json!({
+        "providers": providers,
+        "router": serde_json::Value::Object(router),
+    }))
+}
+
+/// 启动 core-agent 时注入的路由 / 容灾 / 预算环境变量。
+///
+/// 无配置文件、全空配置或空模型列表都返回 `None`：此时不注入任何新变量，
+/// 子进程行为与改造前完全一致（单端点、不切换、无预算闸）。
+pub fn routing_env(root: &Path, config: &AiConfig) -> Option<Vec<(&'static str, String)>> {
+    let routing = load_routing_config(root)?;
+    if !routing.has_policy() {
+        return None;
+    }
+    let payload = routing_payload(config, &routing)?;
+    let text = serde_json::to_string(&payload).ok()?;
+    let mut env = vec![
+        (PROVIDER_ROUTING_ENV, text),
+        (
+            MODEL_ROUTING_FILE_ENV,
+            routing_config_path(root).display().to_string(),
+        ),
+    ];
+    if let Some(cost) = routing.budget.max_cost_cny {
+        env.push((MAX_COST_ENV, cost.to_string()));
+    }
+    if let Some(tokens) = routing.budget.max_tokens {
+        env.push((MAX_TOKENS_ENV, tokens.to_string()));
+    }
+    Some(env)
+}
+
 /// 归一后的模型快照：界面直接消费，`savedModels` 缺失时由顶层字段合成。
 ///
 /// 这份形状同时被 `GET /api/ai/models`（顶层 `models`）和
@@ -1236,6 +1569,11 @@ fn base_spec(root: &Path) -> Result<LaunchSpec, String> {
     // 模型 / 思考力度 / 人格 / 审批方式：统一由 `settings_env` 注入，保证面板上的
     // 每项设置都有同一条进入 agent 的路径。
     env.extend(settings_env(root, &config, &prefs));
+    // M10：分级路由 / 有序容灾链 / 会话硬预算。没有持久化配置时不注入任何变量，
+    // 老行为（单端点、不切换、无预算闸）逐字节不变。
+    if let Some(extra) = routing_env(root, &config) {
+        env.extend(extra);
+    }
     // 第二模型预审（§待办 3-28.14）：agent 启动时读一次；开关关 ⇒ 不产生任何请求。
     // 端点由 `LUNAC_SECOND_REVIEW_URL` / `LUNAC_LOCAL_MODEL_URL` 决定（agent 侧解析）。
     env.push((
@@ -2165,10 +2503,127 @@ mod tests {
         assert_eq!(thinking_effort_value(&config, &prefs), "off");
     }
 
+    /// M10：三档模型 + 有序容灾链 + 会话预算要桥接成 `provider_router` 能直接解析
+    /// 的 `{providers, router}` JSON，并逐条落到子进程环境变量。
+    #[test]
+    fn routing_config_round_trips_and_injects_provider_router_payload() {
+        let dir = temp_dir("routing");
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        std::fs::write(
+            dir.join("config").join("ai.json"),
+            serde_json::json!({
+                "provider": "openai",
+                "url": "https://a.test/v1",
+                "key": "sk-a",
+                "model": "gpt-fast",
+                "activeModelId": "m2",
+                "savedModels": [
+                    { "id": "m1", "name": "Fast", "provider": "openai", "url": "https://a.test/v1", "key": "sk-a", "model": "gpt-fast" },
+                    { "id": "m2", "name": "Balanced", "provider": "deepseek", "url": "https://b.test/v1", "key": "sk-b", "model": "deepseek-chat" },
+                    { "id": "m3", "name": "Deep", "provider": "anthropic", "url": "https://c.test/v1", "key": "sk-c", "model": "claude-sonnet" }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (config, _) = load_config(&dir).expect("config loads");
+        assert!(
+            routing_env(&dir, &config).is_none(),
+            "没有 routing.json 时不得注入任何新变量"
+        );
+
+        let saved = save_routing_config(
+            &dir,
+            &serde_json::json!({
+                "tiers": { "fast": "m1", "balanced": null, "deep": "m3" },
+                "fallbackChain": [" m2 ", "m2", "", "m1"],
+                "budget": { "maxCostCny": 5.5, "maxTokens": 120000 }
+            }),
+        )
+        .expect("save routing");
+        assert_eq!(saved.fallback_chain, vec!["m2", "m1"], "空项 / 重复项被归一");
+        assert!(routing_config_path(&dir).ends_with("config/ai/routing.json"));
+        assert_eq!(load_routing_config(&dir).expect("read back"), saved);
+
+        let env = routing_env(&dir, &config).expect("routing env");
+        let payload: serde_json::Value =
+            serde_json::from_str(env_of(&env, PROVIDER_ROUTING_ENV).expect("inline payload"))
+                .expect("payload json");
+        assert_eq!(payload["providers"].as_array().unwrap().len(), 3);
+        assert_eq!(payload["router"]["chains"]["fast"]["primary"], "m1");
+        assert_eq!(payload["router"]["chains"]["fast"]["fallback_1"], "m2");
+        assert_eq!(
+            payload["router"]["chains"]["fast"]["fallback_2"],
+            serde_json::Value::Null,
+            "主模型不会同时出现在自己的降级链里"
+        );
+        // 均衡档留空 = 跟随当前模型（activeModelId = m2）。
+        assert_eq!(payload["router"]["chains"]["balanced"]["primary"], "m2");
+        assert_eq!(payload["router"]["chains"]["deep"]["primary"], "m3");
+        assert_eq!(payload["router"]["chains"]["deep"]["fallback_1"], "m2");
+        assert_eq!(payload["router"]["chains"]["deep"]["fallback_2"], "m1");
+        assert_eq!(payload["router"]["budget"]["max_cost_cny"], 5.5);
+        assert_eq!(payload["router"]["budget"]["max_tokens"], 120000);
+        assert_eq!(payload["router"]["budget"]["warn_ratio"], 0.8);
+        assert_eq!(env_of(&env, MAX_COST_ENV), Some("5.5"));
+        assert_eq!(env_of(&env, MAX_TOKENS_ENV), Some("120000"));
+        let file = env_of(&env, MODEL_ROUTING_FILE_ENV).expect("file env");
+        assert!(std::path::Path::new(file).is_file(), "落盘文件必须存在");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 删除模型后旧路由配置不能把 agent 卡住：坏引用在保存时被拒绝，全空配置
+    /// 视为「不启用」而不是注入一份空的切换策略。
+    #[test]
+    fn routing_config_rejects_unknown_models_and_empty_policy_stays_off() {
+        let dir = temp_dir("routing-guard");
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        std::fs::write(
+            dir.join("config").join("ai.json"),
+            serde_json::json!({
+                "url": "https://a.test/v1",
+                "key": "sk-a",
+                "model": "m-a",
+                "savedModels": [
+                    { "id": "m1", "model": "m-a", "url": "https://a.test/v1", "key": "sk-a" }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (config, _) = load_config(&dir).expect("config loads");
+
+        let unknown_tier = save_routing_config(
+            &dir,
+            &serde_json::json!({ "tiers": { "fast": "ghost" } }),
+        )
+        .unwrap_err();
+        assert!(unknown_tier.contains("ghost"), "{unknown_tier}");
+        let unknown_fallback = save_routing_config(
+            &dir,
+            &serde_json::json!({ "fallbackChain": ["m1", "ghost"] }),
+        )
+        .unwrap_err();
+        assert!(unknown_fallback.contains("ghost"), "{unknown_fallback}");
+        let negative = save_routing_config(
+            &dir,
+            &serde_json::json!({ "budget": { "maxCostCny": -1 } }),
+        )
+        .unwrap_err();
+        assert!(negative.contains("大于 0"), "{negative}");
+
+        save_routing_config(&dir, &serde_json::json!({})).expect("empty is valid");
+        assert!(
+            routing_env(&dir, &config).is_none(),
+            "全空配置不得改变默认行为"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A5：人格 / 模型 / 思考力度 / 审批方式都必须有同一条进入 agent 的路径。
     #[test]
-    fn settings_env_carries_persona_model_effort_and_run_mode() {
-        let dir = temp_dir("settings-env");
+    fn settings_env_carries_persona_model_effort_and_run_mode() {        let dir = temp_dir("settings-env");
         let mut config = AiConfig::default();
         config.model = "lunac-pro".to_string();
         config.thinking_effort = "high".to_string();

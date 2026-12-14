@@ -2238,3 +2238,268 @@
   cursor: default;
 }
 
+
+/* ── M10 分级路由与容灾（模型面板内嵌区） ─────────────────────────── */
+
+.lunac-models-pane__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 16px 20px;
+}
+
+.lunac-routing-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--lunac-divider);
+}
+
+.lunac-routing-pane__head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.lunac-routing-pane__intro {
+  flex: 1;
+  min-width: 0;
+}
+
+.lunac-routing-pane__intro h3 {
+  margin: 0 0 3px;
+  color: var(--lunac-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.lunac-routing-pane__intro p,
+.lunac-routing-section__hint,
+.lunac-routing-tier__hint,
+.lunac-routing-budget__note,
+.lunac-routing-chain__empty {
+  margin: 0;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.lunac-routing-tiers {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+}
+
+.lunac-routing-tier {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border: 1px solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: rgba(var(--lunac-accent-rgb), 0.04);
+}
+
+.lunac-routing-tier__head {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.lunac-routing-tier__label {
+  color: var(--lunac-text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.lunac-routing-picker {
+  width: 100%;
+}
+
+.lunac-routing-picker .lunac-dropdown__trigger {
+  width: 100%;
+  min-width: 0;
+}
+
+.lunac-routing-picker__menu {
+  width: 100%;
+  min-width: 100%;
+}
+
+.lunac-routing-picker__menu .lunac-dropdown__option {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  white-space: normal;
+}
+
+.lunac-routing-option__label {
+  overflow: hidden;
+  color: var(--lunac-text);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-routing-option__meta {
+  overflow: hidden;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-routing-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 11px;
+  border: 1px solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: rgba(var(--lunac-accent-rgb), 0.03);
+}
+
+.lunac-routing-section__head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.lunac-routing-section__head h4 {
+  margin: 0;
+  color: var(--lunac-text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.lunac-routing-chain {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.lunac-routing-chain__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 5px 7px;
+  border: 1px solid var(--lunac-divider);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-routing-chain__index {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex: none;
+  border-radius: 50%;
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-text-dim);
+  font-size: 10.5px;
+}
+
+.lunac-routing-chain__label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--lunac-text);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-routing-chain__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.lunac-routing-chain__add {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+}
+
+.lunac-routing-chain__add .lunac-routing-picker {
+  width: auto;
+  min-width: 150px;
+}
+
+.lunac-routing-budget {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px;
+}
+
+.lunac-routing-field {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+}
+
+.lunac-routing-field input {
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-nav);
+  color: var(--lunac-text);
+  font-family: inherit;
+  font-size: 12px;
+}
+
+.lunac-routing-field input:focus {
+  border-color: var(--lunac-accent);
+  outline: none;
+}
+
+.lunac-routing-budget__note {
+  padding-left: 1px;
+}
+
+.lunac-routing-pane__foot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-top: 2px;
+}
+
+.lunac-routing-status {
+  flex: 1;
+  min-width: 0;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+}
+
+.lunac-routing-status[data-kind="ok"] {
+  color: var(--lunac-success);
+}
+
+.lunac-routing-status[data-kind="error"] {
+  color: var(--lunac-danger);
+}
+
+.lunac-settings-badge[data-connected="false"] {
+  color: var(--lunac-text-muted);
+}

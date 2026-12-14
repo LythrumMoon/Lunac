@@ -16,6 +16,7 @@ import {
   type ModelProfile,
   type ModelProviderPreset,
 } from "./modelPresets";
+import { RoutingPane } from "./RoutingPane";
 
 export type { ModelProfile } from "./modelPresets";
 
@@ -419,7 +420,8 @@ export function ModelsPane({
         </button>
       </div>
 
-      {list.length === 0 ? (
+      <div className="lunac-models-pane__scroll">
+        {list.length === 0 ? (
         <div className="lunac-settings-empty">
           还没有模型配置
           <div className="lunac-settings-empty__hint">点右上角「+ 新增模型」开始。</div>
@@ -486,6 +488,9 @@ export function ModelsPane({
       <p className="lunac-settings-note">
         保存到 config/ai.json ; 点一行切换当前模型，下一回合生效。
       </p>
+
+        <RoutingPane models={list} />
+      </div>
 
       {modal ? (
         <ModelModal
