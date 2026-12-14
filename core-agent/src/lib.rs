@@ -353,6 +353,28 @@ const NO_EDIT_STRONG_EVERY: usize = 6;
 const NO_EDIT_STRONG_HINT: &str = "[收敛提醒] 已连续 {rounds} 轮只读探索且尚未修改任何文件。\
 请立刻用 ApplyPatch 或 Edit 落盘第一处明确改动，避免无限扫描。";
 
+/// CMD-117（Option C）：只读漂移进入**高轮次**（≥ 第 22 轮）后的收束轮次。
+///
+/// 10 / 16 轮仍用上面的强提醒（先催「立刻落盘第一处改动」）；到 22 轮还在只读，
+/// 说明「再催一次动手」不够 —— 升级为二选一：立即动手，或把已核实的事实讲清楚、
+/// 交还控制权。**依然不是硬停**（见 `no_edit_drift_hints_once_and_never_hard_stops`）。
+const NO_EDIT_HANDBACK_ROUNDS: usize = 22;
+/// 第 22 轮起的「交还控制权 / 立即动手」文案（参考 CMD-117 Option C）。
+const NO_EDIT_HANDBACK_HINT: &str = "[交还控制权] 已连续 {rounds} 轮只读探索且尚未修改任何文件。\
+立即停止继续扩展搜索：不要再发起新的 Read / Grep / Glob / PowerShell 扫描，直接基于已经读到的\
+代码事实修改文件（Edit / ApplyPatch / Write），把第一处确定的改动落盘。\
+如果缺少关键复现信息或目标本身存在歧义，不要继续只读空转：立刻在可见回复里列出已核实的事实、\
+写明卡点并向用户提问，交还控制权，由用户选择下一步。";
+
+/// 选这次强提醒该用哪一版文案：高轮次（≥ `NO_EDIT_HANDBACK_ROUNDS`）升级为交还控制权。
+fn no_edit_strong_hint(rounds: usize) -> &'static str {
+    if rounds >= NO_EDIT_HANDBACK_ROUNDS {
+        NO_EDIT_HANDBACK_HINT
+    } else {
+        NO_EDIT_STRONG_HINT
+    }
+}
+
 const NO_PROGRESS_HINT: &str = "You have repeated the same read/search calls for several rounds \
 without adding new evidence. Do not call them again unchanged: read a different file/line range, \
 change the query, or act on what you already have. If the task is genuinely blocked, state the \
@@ -6286,6 +6308,21 @@ fn run_eval_suite_cli(args: &[String]) -> i32 {
     }
 }
 
+/// 进程退出时统一还原**会话级**沙箱 ACL 的 RAII 守卫。
+///
+/// 沙箱 DACL 现在按会话缓存（同一工作区整个进程只递归改写一次，见
+/// `sandbox_win::cleanup_session_acls` 的说明），单条命令的 `Restorer::drop` 不再还原
+/// 工作区。于是必须有一个进程级出口兜底：`run_cli_from` 无论正常返回还是提前 `return`，
+/// 都由这里的 `Drop` 还原一次；单发模式的 `std::process::exit` 会跳过析构，所以那里再
+/// 显式调一次（幂等，没有授权时是空操作）。
+struct SessionAclCleanupGuard;
+
+impl Drop for SessionAclCleanupGuard {
+    fn drop(&mut self) {
+        sandbox_win::cleanup_session_acls();
+    }
+}
+
 /// R1（2026-12-09）：单文件多模式后端的 CLI 入口。
 ///
 /// 独立 `agent.exe` 与 `lunac-daemon.exe --agent` 走**同一条**路径：
@@ -6383,6 +6420,9 @@ where
     // 落盘日志（<exe 根>\temp\logs\agent-YYYY-MM-DD.log）。release 是 GUI 子系统、
     // 没有控制台，下面所有 eprintln 线上都拿不到 —— 出问题只能靠这个文件回溯。
     log::init("agent");
+    // 会话级 ACL 缓存的生命周期 = 本进程：退出（正常返回或提前 return）时统一还原一次。
+    // 放在这里之后的位置早退都不涉及沙箱授权；单发 `exit` 另有显式调用。
+    let _session_acl_guard = SessionAclCleanupGuard;
     let mut cli = CliArgs::parse(&args);
     journal::init();
     // CMD-116B：装上 S-5 的「后台命令在跑吗」探针 —— 生产里的 `Start-Sleep` 轮询守卫
@@ -7646,6 +7686,8 @@ where
         if code == 3 {
             log::info("单发退出码 3：TodoWrite 清单未完成（可用 --continue 续跑）");
         }
+        // `std::process::exit` 不跑析构 ⇒ 在这里显式还原会话级 ACL（幂等）。
+        sandbox_win::cleanup_session_acls();
         std::process::exit(code);
     }
     0
@@ -14499,7 +14541,9 @@ fn run_query(
             }
             NoEditAction::Strong if !stuck_now && !interrupted => {
                 // CMD-104（S-3）：第 10 轮起每 6 轮的强收敛提醒 —— 比软提示更硬，但**仍不是停**。
-                let hint = NO_EDIT_STRONG_HINT.replace("{rounds}", &no_edit_streak.to_string());
+                // CMD-117（Option C）：第 22 轮起换成交还控制权 / 立即动手，避免继续只读空转。
+                let hint = no_edit_strong_hint(no_edit_streak)
+                    .replace("{rounds}", &no_edit_streak.to_string());
                 if append_hint_to_last_tool_result(history, &hint) {
                     emit(json!({
                         "type": "system",
@@ -17762,6 +17806,43 @@ mod tests {
         assert!(text.contains("已连续 10 轮只读探索"));
         assert!(text.contains("ApplyPatch"));
         assert!(text.contains("Edit"));
+        assert!(!text.contains("{rounds}"), "占位符必须被替换干净");
+    }
+
+    /// CMD-117（Option C）：高轮次只读漂移（≥ 22 轮）升级为「交还控制权 / 立即动手」，
+    /// 10 / 16 轮仍是原强提醒；判据本身不变 —— **绝不按轮数硬停**。
+    #[test]
+    fn no_edit_drift_handback_text_kicks_in_at_22_rounds() {
+        assert_eq!(NO_EDIT_HANDBACK_ROUNDS, 22);
+        // 10 / 16 轮仍是原来的强收敛提醒（既有契约不变）。
+        for round in [10usize, 16] {
+            assert_eq!(
+                no_edit_strong_hint(round),
+                NO_EDIT_STRONG_HINT,
+                "第 {round} 轮必须沿用原强提醒"
+            );
+        }
+        // 22 轮起换成交还控制权 / 立即动手。
+        for round in [22usize, 28, 100] {
+            assert_eq!(
+                no_edit_strong_hint(round),
+                NO_EDIT_HANDBACK_HINT,
+                "第 {round} 轮必须升级为交还控制权文案"
+            );
+        }
+        // 判据本身没变：第 22 轮仍然只是 `Strong`（不是 Stop）。
+        assert_eq!(
+            no_edit_progress(NO_EDIT_HANDBACK_ROUNDS - 1, true, false),
+            (NO_EDIT_HANDBACK_ROUNDS, true, NoEditAction::Strong)
+        );
+        // 文案钉住：停止扩展搜索 / 立即改文件 / 缺信息就提问交还控制权 / 禁止只读空转。
+        let text = NO_EDIT_HANDBACK_HINT.replace("{rounds}", "22");
+        assert!(text.contains("已连续 22 轮只读探索"), "{text}");
+        assert!(text.contains("停止继续扩展搜索"), "{text}");
+        assert!(text.contains("Edit") && text.contains("ApplyPatch"), "{text}");
+        assert!(text.contains("交还控制权"), "{text}");
+        assert!(text.contains("提问"), "{text}");
+        assert!(text.contains("只读空转"), "{text}");
         assert!(!text.contains("{rounds}"), "占位符必须被替换干净");
     }
 

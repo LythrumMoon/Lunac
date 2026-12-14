@@ -22,11 +22,15 @@
 // userenv / advapi32 / kernel32 的十几个导出。Cargo.toml **零新增依赖**是 CMD-040 的硬约束。
 //
 // 生命周期（RAII）：ACL 只**追加** ace；原 DACL 的**安全描述符本身**被留到还原时才释放
-// （比「转 SDDL 再解析回来」少两步、少两条失败路径）。沙箱临时目录随 `Drop` 删除。
+// （比「转 SDDL 再解析回来」少两步、少两条失败路径）。工作区 / 工具链目录的授权按
+// **会话**缓存（同一目录整个进程只递归改写一次 DACL，见 `SessionAclCache`），进程退出时
+// 由 `cleanup_session_acls()` 统一还原；沙箱临时目录仍随每条命令的 `Drop` 删除。
 //
 // 非 Windows：本模块只为 Windows 交付。别的平台上 `prepare` 恒返回 `JobOnly` 并在
 // `reason` 里写明「平台不支持内核沙箱」—— 不假装支持。
 
+#[cfg(windows)]
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
@@ -376,14 +380,212 @@ impl Drop for Restorer {
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 会话级 ACL 缓存（P0：大工作区不再每条命令递归改写一遍 DACL）
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// 为什么需要它：`SetNamedSecurityInfoW` 对目录是**递归**改写整棵子树的 NTFS DACL。
+// 30 万文件的工作区一次就是数十秒：每条 PowerShell / Cmd 都授予一次、命令结束再还原
+// 一次，等于每条命令白烧一分多钟（实测单条 `dir /b` 71.5 秒）。ACL 是**会话身份**的
+// 授权，不是单条命令的授权 —— 进程活着期间同一个目录只需要成功授予一次。
+//
+// 语义边界（一条隔离都没有放宽）：
+//   · 仍然只给工作区写权限、工具链只读执行，工作区之外一条 ACE 都不加；
+//   · 还原点是最初那份安全描述符，进程退出时由 `cleanup_session_acls()` 逆序写回；
+//   · 只读工具链目录第一次就失败（`rc=5`，当前用户没有 WRITE_DAC）的路径记进
+//     `failed_ro`，本会话不再重试，也不再每轮刷一条 WARN。
+#[cfg(windows)]
+struct CachedGrant {
+    path: PathBuf,
+    /// 这份授权是否已含写权限（`false` = 只读 + 执行）。
+    writable: bool,
+    /// 第一次授予前那份安全描述符 —— 唯一还原点（升级为可写时也不替换它）。
+    sd: win::OwnedSd,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct SessionAclCache {
+    /// 已成功授予的目录（按路径唯一）。
+    granted: Vec<CachedGrant>,
+    /// 只读授予失败过的目录（如 `C:\Program Files\nodejs`，`rc=5`）。
+    failed_ro: HashSet<PathBuf>,
+    /// 测试用：每个路径真正调用底层 ACL 写入的次数（命中缓存不计）。
+    #[cfg(test)]
+    grant_calls: std::collections::HashMap<PathBuf, usize>,
+}
+
+#[cfg(windows)]
+fn session_acl_cache() -> &'static std::sync::Mutex<SessionAclCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<SessionAclCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(SessionAclCache::default()))
+}
+
+/// 一次 `session_grant` 的结果。
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrantStatus {
+    /// 本次真的写入了 ACL（还原点已进会话缓存）。
+    Granted,
+    /// 会话缓存已覆盖所需权限 / 已升级为可写：0ms 跳过底层写入。
+    Cached,
+    /// 此前只读授予失败过，本会话不再重试。
+    KnownFailure,
+    /// 本次尝试失败（只有可写根会走到这里，失败不缓存）。
+    Failed,
+}
+
+#[cfg(all(test, windows))]
+impl SessionAclCache {
+    fn note_grant_call(&mut self, path: &Path) {
+        *self.grant_calls.entry(path.to_path_buf()).or_insert(0) += 1;
+    }
+}
+
+/// 按会话缓存决定这次要不要真的改 DACL。
+///
+/// 命中缓存的三种情形都**不**调用 `win::grant_dir`、也不进入本次命令的 `Restorer`：
+///   ① 已授予可写（可写覆盖只读）；
+///   ② 只读需求命中只读授予；
+///   ③ 只读需求命中此前的失败记录（`failed_ro`）。
+///
+/// 只读 → 可写时重新授予一次，但保留**最初那份** `sd`：升级时新拿到的安全描述符已经
+/// 含只读 ACE，拿它当还原点会把那条 ACE 永久留在 DACL 里。
+#[cfg(windows)]
+fn session_grant(path: &Path, sid: &win::OwnedSid, need_writable: bool) -> GrantStatus {
+    let mut cache = session_acl_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    if let Some(index) = cache.granted.iter().position(|g| g.path == path) {
+        if cache.granted[index].writable || !need_writable {
+            return GrantStatus::Cached;
+        }
+        #[cfg(test)]
+        cache.note_grant_call(path);
+        return match win::grant_dir(path, sid, true) {
+            Ok(Undo::RestoreDacl { .. }) => {
+                cache.granted[index].writable = true;
+                GrantStatus::Granted
+            }
+            Ok(_) => {
+                crate::log::warn(format!(
+                    "沙箱 ACL 升级返回了非预期的还原动作（{}）",
+                    path.display()
+                ));
+                GrantStatus::Failed
+            }
+            Err(why) => {
+                crate::log::warn(format!("沙箱 ACL 升级失败（{}）：{why}", path.display()));
+                GrantStatus::Failed
+            }
+        };
+    }
+
+    if !need_writable && cache.failed_ro.contains(path) {
+        // 已经确认没有 WRITE_DAC：不重复调用 SetNamedSecurityInfoW，也不再刷 WARN。
+        return GrantStatus::KnownFailure;
+    }
+
+    #[cfg(test)]
+    cache.note_grant_call(path);
+    match win::grant_dir(path, sid, need_writable) {
+        Ok(Undo::RestoreDacl { path, sd }) => {
+            cache.granted.push(CachedGrant {
+                path,
+                writable: need_writable,
+                sd,
+            });
+            GrantStatus::Granted
+        }
+        Ok(_) => {
+            crate::log::warn(format!(
+                "沙箱 ACL 授予返回了非预期的还原动作（{}）",
+                path.display()
+            ));
+            GrantStatus::Failed
+        }
+        Err(why) => {
+            if need_writable {
+                crate::log::warn(format!("沙箱 ACL 授予失败（{}）：{why}", path.display()));
+                GrantStatus::Failed
+            } else {
+                cache.failed_ro.insert(path.to_path_buf());
+                crate::log::warn(format!(
+                    "沙箱 ACL 只读授予失败（{}）：{why}（本会话不再重试）",
+                    path.display()
+                ));
+                GrantStatus::KnownFailure
+            }
+        }
+    }
+}
+
+/// 逆序还原会话缓存里的全部授权，并清空缓存。返回 `(成功, 失败)` 便于单测钉住。
+#[cfg(windows)]
+fn cleanup_session_acls_report() -> (usize, usize) {
+    let mut cache = session_acl_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut restored = 0usize;
+    let mut failed = 0usize;
+    // 逆序：后授予的目录先还原（与 `Restorer::rollback` 同一口径）。
+    while let Some(grant) = cache.granted.pop() {
+        match win::restore_dacl(&grant.path, &grant.sd) {
+            Ok(()) => restored += 1,
+            Err(why) => {
+                failed += 1;
+                crate::log::warn(format!(
+                    "沙箱 ACL 还原失败（{}）：{why}",
+                    grant.path.display()
+                ));
+            }
+        }
+    }
+    cache.failed_ro.clear();
+    #[cfg(test)]
+    cache.grant_calls.clear();
+    (restored, failed)
+}
+
+/// 进程退出前统一还原**会话级 ACL 缓存**里的全部授权。
+///
+/// 沙箱 DACL 现在按会话缓存（同一目录只改写一次），单条命令的 `Restorer` 不再还原
+/// 工作区 —— 所以必须有一个进程级出口兜底：`lib::run_cli_from` 的 RAII 守卫与单发
+/// `exit` 之前的显式调用都落到这里。幂等：第二次调用没有动作可做。
+pub fn cleanup_session_acls() {
+    #[cfg(windows)]
+    {
+        let (restored, failed) = cleanup_session_acls_report();
+        if restored > 0 || failed > 0 {
+            crate::log::info(format!(
+                "会话级 ACL 已还原：{restored} 个成功、{failed} 个失败"
+            ));
+        }
+    }
+}
+
+/// 非 Windows：没有进程内 ACL 缓存可还原。
+#[cfg(not(windows))]
+pub fn cleanup_session_acls() {}
+
+/// 沙箱相关单测的全局锁（会话 ACL 缓存是进程级的，清理用例必须与其它用例串行）。
+#[cfg(test)]
+fn acl_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// 一次准备就绪的沙箱：授予的 ACL、临时目录，以及最终**实际可用**的级别。
 pub struct Sandbox {
     spec: SandboxSpec,
     level: SandboxLevel,
     /// 降级原因（走到 `AppContainer` 时为空）。要进工具输出，别让用户猜。
     reason: Option<String>,
-    /// 还原句柄。**只由 `Drop` 通过它落地**（`Arc` 形态是为了能把同一份所有权交给
-    /// 需要跨线程的地方，而 `Sandbox` 自己不会提前泄漏这次准备）。
+    /// 本次命令的还原句柄：**只装临时目录那两项**（删目录 + 还原它的 ACL）。
+    /// 工作区 / 工具链的授权在会话级缓存里，由 `cleanup_session_acls()` 在进程退出时
+    /// 统一还原 —— 单条命令结束**不再**递归改写整个工作区。
     restorer: Arc<std::sync::Mutex<Option<Restorer>>>,
     #[cfg(windows)]
     app_container_sid: Option<win::OwnedSid>,
@@ -391,7 +593,7 @@ pub struct Sandbox {
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        // 显式 drop 一次：ACL 改动在**这次执行结束时**就收回，而不是等某个 `Arc` 的最后
+        // 显式 drop 一次：临时目录在**这次执行结束时**就收回，而不是等某个 `Arc` 的最后
         // 一个引用消失（`restorer()` 若被别处持有，最迟也在那里收）。
         if let Ok(mut slot) = self.restorer.lock() {
             if let Some(mut r) = slot.take() {
@@ -467,26 +669,35 @@ impl Sandbox {
                             crate::log::info(format!("沙箱 AppContainer: {n}"));
                         }
                         // 授权：可写根给读+写+执行+删除；只读档只给读+执行。
+                        //
+                        // 工作区走**会话级缓存**（`session_grant`）：同一个目录整个进程只
+                        // 改写一次 DACL —— `SetNamedSecurityInfoW` 对 30 万文件的工作区是
+                        // 数十秒的递归操作。命中缓存时既不调用底层，也不进本次 `Restorer`，
+                        // 因此命令结束不会把整个工作区的 ACL 改回去。
                         let writable = spec.mode == SandboxMode::WorkspaceWrite;
-                        let mut roots: Vec<PathBuf> = Vec::new();
-                        if let Some(ws) = spec.workspace.clone() {
-                            roots.push(ws);
-                        }
-                        roots.push(spec.temp_dir.clone());
                         let mut granted = 0usize;
-                        for dir in &roots {
-                            match win::grant_dir(dir, &sid, writable) {
-                                Ok(undo) => {
-                                    granted += 1;
-                                    restore_actions.push(undo);
-                                }
-                                Err(why) => crate::log::warn(format!(
-                                    "沙箱 ACL 授予失败（{}）：{why}",
-                                    dir.display()
-                                )),
+                        let mut cached = 0usize;
+                        if let Some(ws) = spec.workspace.clone() {
+                            match session_grant(&ws, &sid, writable) {
+                                GrantStatus::Granted => granted += 1,
+                                GrantStatus::Cached | GrantStatus::KnownFailure => cached += 1,
+                                GrantStatus::Failed => {}
                             }
                         }
-                        if granted == 0 {
+                        // 沙箱临时目录**不进会话缓存**：它随每条命令建、随命令删，新建出来
+                        // 的空目录没有那条继承 ACE，缓存会让下一次拿到「已授权但实际没有」
+                        // 的假象。它极小，单独授予 + 随本次命令还原 <1ms。
+                        match win::grant_dir(&spec.temp_dir, &sid, writable) {
+                            Ok(undo) => {
+                                granted += 1;
+                                restore_actions.push(undo);
+                            }
+                            Err(why) => crate::log::warn(format!(
+                                "沙箱 ACL 授予失败（{}）：{why}",
+                                spec.temp_dir.display()
+                            )),
+                        }
+                        if granted == 0 && cached == 0 {
                             reason =
                                 Some("AppContainer SID 建好了，但一个根都没授权成功".into());
                         }
@@ -523,15 +734,11 @@ impl Sandbox {
                                 }
                             };
                             for target in targets {
-                                match win::grant_dir(&target, &sid, false) {
-                                    Ok(undo) => {
+                                match session_grant(&target, &sid, false) {
+                                    GrantStatus::Granted | GrantStatus::Cached => {
                                         toolchain_granted += 1;
-                                        restore_actions.push(undo);
                                     }
-                                    Err(why) => crate::log::warn(format!(
-                                        "沙箱 ACL 只读授予失败（{}）：{why}",
-                                        target.display()
-                                    )),
+                                    GrantStatus::KnownFailure | GrantStatus::Failed => {}
                                 }
                             }
                         }
@@ -629,8 +836,8 @@ impl Sandbox {
         }
     }
 
-    /// 执行结束后的还原句柄。生产代码不调它 —— `Drop` 已经把 ACL 收回了；
-    /// 留着是因为单测要能**显式**驱动一次还原（见 `grant_then_restore_round_trips`）。
+    /// 本次命令的还原句柄（只含临时目录）。单测用它**显式**驱动一次逐命令还原；
+    /// 工作区 ACL 在会话缓存里，要还原请用 `cleanup_session_acls()`。
     #[allow(dead_code)]
     pub fn restorer(&self) -> Arc<std::sync::Mutex<Option<Restorer>>> {
         Arc::clone(&self.restorer)
@@ -2147,6 +2354,7 @@ mod tests {
     /// 命令为空直接报错（不要起一个空 shell 等超时）。
     #[test]
     fn empty_command_is_rejected() {
+        let _acl = acl_test_lock();
         let sbx = Sandbox::prepare(SandboxSpec {
             mode: SandboxMode::ReadOnly,
             network: false,
@@ -2191,6 +2399,7 @@ mod win_tests {
     /// 真跑一次 `cmd /C echo`：输出必须真的抓到，且级别必须是**实际生效**的那一级。
     #[test]
     fn real_execution_captures_stdout() {
+        let _acl = acl_test_lock();
         let dir = temp_workspace("echo");
         let sbx = Sandbox::prepare(spec_in(&dir, SandboxMode::WorkspaceWrite));
         let out = exec(
@@ -2226,6 +2435,7 @@ mod win_tests {
 
     #[test]
     fn timeout_kills_the_sandboxed_process() {
+        let _acl = acl_test_lock();
         let dir = temp_workspace("timeout");
         let sbx = Sandbox::prepare(spec_in(&dir, SandboxMode::WorkspaceWrite));
         let started = std::time::Instant::now();
@@ -2258,6 +2468,7 @@ mod win_tests {
     /// 用户点「停止」（`ShellControl::stop`）必须能打断正在跑的命令。
     #[test]
     fn stop_flag_terminates_the_run() {
+        let _acl = acl_test_lock();
         let dir = temp_workspace("stop");
         let sbx = Sandbox::prepare(spec_in(&dir, SandboxMode::WorkspaceWrite));
         let stop = Arc::new(AtomicBool::new(false));
@@ -2295,6 +2506,7 @@ mod win_tests {
     /// 所以这条测试在那种机器上只断言「级别如实降级」，不谎称隔离生效。
     #[test]
     fn read_only_blocks_writes_only_when_the_level_says_so() {
+        let _acl = acl_test_lock();
         let dir = temp_workspace("readonly");
         let sbx = Sandbox::prepare(spec_in(&dir, SandboxMode::ReadOnly));
         let out = exec(
@@ -2328,6 +2540,7 @@ mod win_tests {
     /// 工作区可写档：底层级别真的给到 appcontainer 时，写必须成功。
     #[test]
     fn workspace_write_allows_workspace_writes() {
+        let _acl = acl_test_lock();
         let dir = temp_workspace("write");
         let sbx = Sandbox::prepare(spec_in(&dir, SandboxMode::WorkspaceWrite));
         let out = exec(
@@ -2418,6 +2631,7 @@ mod win_tests {
         let _guard = crate::tools::ENV_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _acl = acl_test_lock();
         let config_marker = "cmd068-sbx-ai-config-marker";
         let token_marker = "cmd068-sbx-token-marker";
         std::env::set_var("LUNAC_AI_CONFIG", config_marker);
@@ -2584,6 +2798,7 @@ mod win_tests {
     /// 断言会变成假阳性，所以那种情况直接跳过（并如实说明）。
     #[test]
     fn toolchain_dirs_get_read_only_grant_never_write() {
+        let _acl = acl_test_lock();
         if !app_container_available() {
             eprintln!(
                 "skip toolchain_dirs_get_read_only_grant_never_write: \
@@ -2646,6 +2861,7 @@ mod win_tests {
     /// (c) workspace-write 下，工作区里的写必须成功，而**工作区之外**的写必须被拒。
     #[test]
     fn workspace_write_still_blocks_writes_outside_the_workspace() {
+        let _acl = acl_test_lock();
         if !app_container_available() {
             eprintln!(
                 "skip workspace_write_still_blocks_writes_outside_the_workspace: \
@@ -2706,5 +2922,179 @@ mod win_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    // ── P0：会话级 ACL 缓存（大工作区不再每条命令递归改 DACL）──────────────────
+
+    /// ① 同一工作区连续两次 prepare：第二次命中缓存、底层 ACL 写入次数不增加；
+    /// 单条命令的 `Restorer` drop 不还原工作区；`cleanup_session_acls()` 后正确还原
+    /// 并清空缓存（下一次 prepare 会重新授权一次）。
+    #[test]
+    fn session_acl_cache_grants_workspace_once_and_cleanup_restores() {
+        let _acl = acl_test_lock();
+        // 先把别的用例可能留下的会话缓存清干净（本用例独占全局缓存）。
+        let _ = cleanup_session_acls_report();
+        if !app_container_available() {
+            eprintln!(
+                "skip session_acl_cache_grants_workspace_once_and_cleanup_restores: \
+                 AppContainer 不可用，会话 ACL 缓存无从验证"
+            );
+            return;
+        }
+
+        let dir = temp_workspace("acl-cache");
+        let spec = spec_in(&dir, SandboxMode::WorkspaceWrite);
+
+        // 第一次：真的写一次 DACL，进会话缓存。
+        drop(Sandbox::prepare(spec.clone()));
+        {
+            let cache = session_acl_cache()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let grant = cache
+                .granted
+                .iter()
+                .find(|g| g.path == dir)
+                .expect("工作区必须进会话缓存");
+            assert!(grant.writable, "workspace-write 的缓存必须是可写授权");
+            assert_eq!(
+                cache.grant_calls.get(&dir).copied().unwrap_or(0),
+                1,
+                "第一次必须真的调用一次底层 ACL 授予"
+            );
+        }
+        // `drop(Sandbox)` 已经把逐命令 `Restorer` 走完了；工作区仍在缓存里（未被还原）。
+
+        // 第二次：命中缓存，0ms 跳过底层写入。
+        drop(Sandbox::prepare(spec.clone()));
+        {
+            let cache = session_acl_cache()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let grant = cache
+                .granted
+                .iter()
+                .find(|g| g.path == dir)
+                .expect("第二次之后工作区仍应在缓存里");
+            assert!(grant.writable);
+            assert_eq!(
+                cache.grant_calls.get(&dir).copied().unwrap_or(0),
+                1,
+                "第二次必须命中缓存，底层 ACL 写入次数不得增加"
+            );
+        }
+
+        // 进程退出前的统一还原：成功写回、缓存清空。
+        let (restored, failed) = cleanup_session_acls_report();
+        assert!(restored >= 1, "至少要还原工作区这一条，实得 {restored}");
+        assert_eq!(failed, 0, "工作区 DACL 还原不得失败");
+        {
+            let cache = session_acl_cache()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            assert!(
+                !cache.granted.iter().any(|g| g.path == dir),
+                "cleanup 之后工作区必须离开缓存（已还原）"
+            );
+            assert!(cache.failed_ro.is_empty(), "failed_ro 必须一起清空");
+            assert!(cache.grant_calls.is_empty(), "调用计数必须一起清空");
+        }
+
+        // 还原之后再次 prepare：必须重新授权一次（证明缓存真的被清空、还原点已用掉）。
+        drop(Sandbox::prepare(spec.clone()));
+        {
+            let cache = session_acl_cache()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            assert_eq!(
+                cache.grant_calls.get(&dir).copied().unwrap_or(0),
+                1,
+                "cleanup 之后必须重新走一次底层授权"
+            );
+        }
+        let _ = cleanup_session_acls_report();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ② 只读授予失败的目录（没有 WRITE_DAC，`rc=5`）记进 `failed_ro` 后，第二次直接
+    /// 跳过 —— 不再调用 `SetNamedSecurityInfoW`、不再重复刷 WARN；可写失败不缓存。
+    #[test]
+    fn failed_readonly_grant_is_remembered_and_skipped_next_time() {
+        let _acl = acl_test_lock();
+        let _ = cleanup_session_acls_report();
+        let (sid, _) = win::app_container().expect("app container sid");
+
+        // 不存在的路径 ⇒ GetNamedSecurityInfoW 失败，等价于「这个目录没权限改 DACL」。
+        let missing_ro = std::env::temp_dir().join(format!(
+            "lunac-sbx-missing-ro-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+
+        assert_eq!(
+            session_grant(&missing_ro, &sid, false),
+            GrantStatus::KnownFailure,
+            "只读授予失败必须如实归为 KnownFailure"
+        );
+        {
+            let cache = session_acl_cache()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            assert!(
+                cache.failed_ro.contains(&missing_ro),
+                "失败路径必须记入 failed_ro"
+            );
+            assert_eq!(
+                cache.grant_calls.get(&missing_ro).copied().unwrap_or(0),
+                1,
+                "第一次失败必须真的尝试过一次"
+            );
+        }
+
+        // 第二次：直接跳过，不再碰底层 ACL。
+        assert_eq!(
+            session_grant(&missing_ro, &sid, false),
+            GrantStatus::KnownFailure
+        );
+        {
+            let cache = session_acl_cache()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            assert_eq!(
+                cache.grant_calls.get(&missing_ro).copied().unwrap_or(0),
+                1,
+                "failed_ro 命中后不得再调用底层 ACL 授予"
+            );
+        }
+
+        // 可写根失败**不**进 failed_ro：下一次仍要重试（权限可能后来才给到）。
+        let missing_rw = missing_ro.with_file_name("lunac-sbx-missing-rw");
+        assert_eq!(session_grant(&missing_rw, &sid, true), GrantStatus::Failed);
+        assert_eq!(session_grant(&missing_rw, &sid, true), GrantStatus::Failed);
+        {
+            let cache = session_acl_cache()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            assert!(
+                !cache.failed_ro.contains(&missing_rw),
+                "可写授予失败不得被负缓存"
+            );
+            assert_eq!(
+                cache.grant_calls.get(&missing_rw).copied().unwrap_or(0),
+                2,
+                "可写失败必须每次都重试"
+            );
+        }
+
+        let _ = cleanup_session_acls_report();
+        {
+            let cache = session_acl_cache()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            assert!(cache.failed_ro.is_empty(), "cleanup 必须清空 failed_ro");
+        }
     }
 }
