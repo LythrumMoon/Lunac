@@ -34,6 +34,10 @@ core-agent/target/
 installer-v3/target/
 # 共享索引库（indexer）的编译产物
 indexer/target/
+# crates/*/ 下各 Rust crate 的编译产物（任意 crate 名，避免逐个补目录）
+crates/*/target/
+# 本机 daemon 独立仓库的编译产物
+lunac-daemon/target/
 # 调音插件的 DSP 引擎内核（tuning-engine）的编译产物
 tuning-engine/target/
 # 媒体代理 helper（app/media-proxy）的编译产物

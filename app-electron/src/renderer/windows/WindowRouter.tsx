@@ -2929,10 +2929,18 @@ function ChatHost() {
             next.thinking = (last.thinking ?? "") + patch.thinking;
             const startedAt = thinkingStartedRef.current.get(sessionId) ?? Date.now();
             thinkingStartedRef.current.set(sessionId, startedAt);
+            // Only carry forward a positive duration when the tail step itself
+            // is the open thinking burst; never leak an older burst's duration
+            // across a tool action into a brand-new thinking burst.
+            const tailStep = timelineSteps?.[timelineSteps.length - 1];
+            const carriedDuration =
+              tailStep && tailStep.kind === "thinking" && (tailStep.durationMs ?? 0) > 0
+                ? tailStep.durationMs
+                : undefined;
             timelineSteps = appendTimelineThinking(
               timelineSteps,
               patch.thinking,
-              Math.max(0, Date.now() - startedAt),
+              Math.max(carriedDuration ?? 0, Date.now() - startedAt),
             );
           }
           if (patch.result && !next.answer?.trim()) {

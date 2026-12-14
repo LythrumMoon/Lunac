@@ -1594,15 +1594,29 @@ export function useThrottledText(
   const [display, setDisplay] = useState(text);
   const latest = useRef(text);
   const lastFlush = useRef(0);
+  /** Text last handed to `setDisplay`; keeps an idle tick from repainting. */
+  const lastFlushedText = useRef(text);
   latest.current = text;
 
   useEffect(() => {
     if (!enabled) {
+      lastFlushedText.current = text;
       setDisplay(text);
       return;
     }
     const timer = setInterval(() => {
+      // Background window: the stream keeps arriving but nothing is visible, so
+      // every pending repaint is pure CPU. The `visibilitychange` handler below
+      // catches up the moment the window comes back.
+      if (typeof document !== "undefined" && document.hidden) {
+        return;
+      }
+      // Nothing new since the last flush: skip the render entirely.
+      if (latest.current === lastFlushedText.current) {
+        return;
+      }
       lastFlush.current = Date.now();
+      lastFlushedText.current = latest.current;
       setDisplay(latest.current);
     }, throttleMs);
     return () => clearInterval(timer);
@@ -1612,14 +1626,61 @@ export function useThrottledText(
     if (!enabled) {
       return;
     }
+    // A hidden window repaints for nobody: let `visibilitychange` catch up.
+    if (typeof document !== "undefined" && document.hidden) {
+      return;
+    }
     const now = Date.now();
     if (now - lastFlush.current >= throttleMs) {
       lastFlush.current = now;
+      lastFlushedText.current = text;
       setDisplay(text);
     }
   }, [enabled, text, throttleMs]);
 
+  // Returning to the foreground publishes whatever accumulated while hidden.
+  useEffect(() => {
+    if (!enabled || typeof document === "undefined") {
+      return;
+    }
+    const onVisibilityChange = () => {
+      if (document.hidden || latest.current === lastFlushedText.current) {
+        return;
+      }
+      lastFlush.current = Date.now();
+      lastFlushedText.current = latest.current;
+      setDisplay(latest.current);
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, [enabled]);
+
   return enabled ? display : text;
+}
+
+/**
+ * A failed turn frequently streams the raw failure text as its answer, so the
+ * answer bubble and the error card print the exact same paragraph twice. Hide
+ * the bubble when the answer is empty, equals the technical / explanation text,
+ * or is wholly contained in the technical text.
+ */
+export function answerSuppressedByError(
+  answer: string,
+  error: ClassifiedChatError | undefined,
+): boolean {
+  const body = (answer ?? "").trim();
+  if (!error) {
+    return false;
+  }
+  if (!body) {
+    return true;
+  }
+  const technical = (error.technical ?? "").trim();
+  const explanation = (error.explanation ?? "").trim();
+  if (body === technical || body === explanation) {
+    return true;
+  }
+  return technical.length > 0 && technical.includes(body);
 }
 
 export function formatElapsed(ms: number | undefined): string {
@@ -2058,11 +2119,18 @@ export interface TimelineThinkingPillProps {
  * Collapsed `思考了 Xs` pill for one reasoning burst. The body stays hidden by
  * default and only mounts after the user expands it.
  */
-export function TimelineThinkingPill({ step, running = false }: TimelineThinkingPillProps) {
+export const TimelineThinkingPill = memo(function TimelineThinkingPill({
+  step,
+  running = false,
+}: TimelineThinkingPillProps) {
   const [open, setOpen] = useState(false);
   const text = step.text.trim();
   const elapsed = formatElapsed(step.durationMs);
-  const title = elapsed ? `思考了 ${elapsed}` : running ? "思考中..." : "思考过程";
+  // `formatElapsed(0)` is a real string, so the pill used to claim `思考了 0.0s`
+  // whenever a summary frame stamped a zero duration. Only a measured, positive
+  // burst may be presented as timed.
+  const timed = step.durationMs !== undefined && step.durationMs > 0 && Boolean(elapsed);
+  const title = timed ? `思考了 ${elapsed}` : running ? "思考中..." : "思考过程";
   return (
     <div
       className="lunac-chat-timeline__thinking"
@@ -2107,19 +2175,23 @@ export function TimelineThinkingPill({ step, running = false }: TimelineThinking
       ) : null}
     </div>
   );
-}
+});
 
 /** Compact muted narration between tool calls; never part of the final answer. */
-export function TimelineStepNoteRow({ step }: { step: TimelineStepNote }) {
+export const TimelineStepNoteRow = memo(function TimelineStepNoteRow({
+  step,
+}: {
+  step: TimelineStepNote;
+}) {
   return (
     <div className="lunac-chat-step-note" data-testid="timeline-step-note" data-seq={step.seq}>
       {step.text}
     </div>
   );
-}
+});
 
 /** One command / tool block, reusing the compact action row styling. */
-export function TimelineActionRow({
+export const TimelineActionRow = memo(function TimelineActionRow({
   step,
   onOpenDiff,
   onOpenCard,
@@ -2141,10 +2213,10 @@ export function TimelineActionRow({
       />
     </div>
   );
-}
+});
 
 /** `[icon name +add -del]` card for one modified file; click opens Preview. */
-export function TimelineFileChangeCard({
+export const TimelineFileChangeCard = memo(function TimelineFileChangeCard({
   step,
   onOpenFile,
 }: {
@@ -2175,7 +2247,7 @@ export function TimelineFileChangeCard({
       ) : null}
     </button>
   );
-}
+});
 
 export interface ChatTimelineProps {
   steps: readonly TimelineStep[];
@@ -2183,6 +2255,21 @@ export interface ChatTimelineProps {
   onOpenFile?: (path: string) => void;
   onOpenDiff?: (path: string, line?: number) => void;
   onOpenCard?: (target: CardTarget) => void;
+}
+
+/**
+ * The breathing dot marks the burst that is still being written: the turn must
+ * still be running AND this must be the newest row of the timeline. Every
+ * historical burst — and any burst already followed by a tool call, a note or
+ * a file card — stays static, otherwise a long turn shows a column of blinking
+ * dots that all claim to be live at once.
+ */
+export function timelineStepIsLive(
+  ordered: readonly TimelineStep[],
+  index: number,
+  running: boolean,
+): boolean {
+  return running && index === ordered.length - 1 && ordered[index]?.kind === "thinking";
 }
 
 /**
@@ -2203,7 +2290,7 @@ export function ChatTimeline({
   }
   return (
     <div className="lunac-chat-timeline" data-testid="chat-timeline">
-      {ordered.map((step) => (
+      {ordered.map((step, index) => (
         <div
           key={step.seq}
           className="lunac-chat-timeline__step"
@@ -2211,7 +2298,10 @@ export function ChatTimeline({
           data-seq={step.seq}
         >
           {step.kind === "thinking" ? (
-            <TimelineThinkingPill step={step} running={running} />
+            <TimelineThinkingPill
+              step={step}
+              running={timelineStepIsLive(ordered, index, running)}
+            />
           ) : step.kind === "step_note" ? (
             <TimelineStepNoteRow step={step} />
           ) : step.kind === "action" ? (
@@ -2734,28 +2824,37 @@ function TurnView({
   const answer = useThrottledText(turn.answer, !turn.completed);
   const actions = turnActions(turn);
   /** Every file-shaped click becomes a typed `file` target when a host listens. */
-  const openFileCard = (path: string) => {
-    if (onOpenCard) {
-      onOpenCard({ type: "file", target: path });
-      return;
-    }
-    onOpenFile?.(path);
-  };
+  const openFileCard = useCallback(
+    (path: string) => {
+      if (onOpenCard) {
+        onOpenCard({ type: "file", target: path });
+        return;
+      }
+      onOpenFile?.(path);
+    },
+    [onOpenCard, onOpenFile],
+  );
   /** Markdown paths infer directory vs file; explicit cards pass `file`. */
-  const openInferredCard = (path: string) => {
-    if (onOpenCard) {
-      onOpenCard(inferCardTarget(path));
-      return;
-    }
-    onOpenFile?.(path);
-  };
-  const openDiffCard = (path: string, line?: number) => {
-    if (onOpenCard) {
-      onOpenCard({ type: "file", target: path, line });
-      return;
-    }
-    onOpenDiff?.(path, line);
-  };
+  const openInferredCard = useCallback(
+    (path: string) => {
+      if (onOpenCard) {
+        onOpenCard(inferCardTarget(path));
+        return;
+      }
+      onOpenFile?.(path);
+    },
+    [onOpenCard, onOpenFile],
+  );
+  const openDiffCard = useCallback(
+    (path: string, line?: number) => {
+      if (onOpenCard) {
+        onOpenCard({ type: "file", target: path, line });
+        return;
+      }
+      onOpenDiff?.(path, line);
+    },
+    [onOpenCard, onOpenDiff],
+  );
   const cleaned = splitLegacyAttachmentPrefix(turn.user ?? "");
   const attachments = mergeTurnAttachments(turn.attachments, cleaned.attachments);
   const [lightbox, setLightbox] = useState<ChatTurnAttachment | null>(null);
@@ -2770,6 +2869,9 @@ function TurnView({
   const durationText = formatElapsed(turn.durationMs ?? turn.elapsedMs);
   const timelineSteps = turn.timelineSteps ?? [];
   const hasTimeline = timelineSteps.length > 0;
+  // The answer bubble is suppressed when it would only repeat the failure card:
+  // an empty body, or a body that IS the technical / explanation text.
+  const showAnswer = !answerSuppressedByError(answer, turn.error);
 
   return (
     <article
@@ -2817,19 +2919,21 @@ function TurnView({
       {turn.todos && turn.todos.length > 0 ? (
         <InlineTodoCard todos={turn.todos} streaming={!turn.completed} />
       ) : null}
-      <div className="lunac-chat-turn__answer">
-        <ChatMarkdown
-          text={answer}
-          onOpenFile={openInferredCard}
-          onOpenUrl={(url) => {
-            if (onOpenCard) {
-              onOpenCard({ type: "url", target: url });
-              return;
-            }
-            onOpenUrl?.(url);
-          }}
-        />
-      </div>
+      {showAnswer ? (
+        <div className="lunac-chat-turn__answer">
+          <ChatMarkdown
+            text={answer}
+            onOpenFile={openInferredCard}
+            onOpenUrl={(url) => {
+              if (onOpenCard) {
+                onOpenCard({ type: "url", target: url });
+                return;
+              }
+              onOpenUrl?.(url);
+            }}
+          />
+        </div>
+      ) : null}
       {turn.files && turn.files.length > 0 ? (
         <TurnChangedFiles files={turn.files} onOpenFile={openFileCard} />
       ) : null}

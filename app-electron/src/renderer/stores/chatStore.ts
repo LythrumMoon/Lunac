@@ -340,10 +340,16 @@ export function appendTimelineThinking(
   const next = [...(steps ?? [])];
   const last = next[next.length - 1];
   if (last && last.kind === "thinking") {
+    // A later frame can report `0` (a summary frame arriving in the same
+    // millisecond the burst reopened). Take the maximum instead of the newest
+    // value, otherwise the pill flips from `思考了 12.4s` back to a duration
+    // that reads as "no time at all".
+    const mergedDuration =
+      durationMs === undefined ? last.durationMs : Math.max(last.durationMs ?? 0, durationMs);
     next[next.length - 1] = {
       ...last,
       text: appendTimelineChunk(last.text, fragment),
-      durationMs: durationMs ?? last.durationMs,
+      durationMs: mergedDuration,
       collapsedDefault: true,
     };
     return next;

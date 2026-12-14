@@ -258,4 +258,24 @@ describe("timeline step reducers", () => {
     steps = appendTimelineStepNote(steps, "同一句旁白");
     expect(steps).toHaveLength(1);
   });
+
+  it("keeps the largest duration when a later frame reports 0ms", () => {
+    let steps = appendTimelineThinking([], "先看仓库结构", 12_400);
+    expect(steps[0]).toMatchObject({ kind: "thinking", durationMs: 12_400 });
+
+    // The terminal summary frame re-sends its thinking with a zero measurement.
+    steps = appendTimelineThinking(steps, "，再看入口", 0);
+    expect(steps).toHaveLength(1);
+    expect(steps[0]).toMatchObject({ kind: "thinking", durationMs: 12_400 });
+    expect((steps[0] as { text: string }).text).toBe("先看仓库结构，再看入口");
+
+    // An omitted duration never drops what was already measured either.
+    steps = appendTimelineThinking(steps, "。", undefined);
+    expect(steps[0]).toMatchObject({ durationMs: 12_400 });
+
+    // A longer burst still wins.
+    steps = appendTimelineThinking(steps, "", 1);
+    steps = appendTimelineThinking(steps, "继续", 9_000);
+    expect(steps[0]).toMatchObject({ durationMs: 12_400 });
+  });
 });

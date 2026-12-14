@@ -15,10 +15,12 @@ import {
   ActionStream,
   CHAT_READING_WIDTH,
   ChatStream,
+  ChatTimeline,
   InlineTodoCard,
   TodoBar,
   actionsFromAgentEvent,
   agentEventPatch,
+  answerSuppressedByError,
   appendStreamedText,
   approvalRequestFromControl,
   eventHasToolUse,
@@ -91,6 +93,75 @@ describe("useThrottledText", () => {
 });
 
 describe("ChatStream", () => {
+  it("skips background repaints and catches up when the window returns", () => {
+    vi.useFakeTimers();
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+    try {
+      const { result, rerender } = renderHook(
+        ({ text }: { text: string }) => useThrottledText(text, true),
+        { initialProps: { text: "a" } },
+      );
+      expect(result.current).toBe("a");
+
+      rerender({ text: "ab" });
+      act(() => {
+        vi.advanceTimersByTime(ACTIVE_TAIL_THROTTLE_MS * 3);
+      });
+      // Hidden: the stream keeps arriving, the DOM is never touched.
+      expect(result.current).toBe("a");
+
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(result.current).toBe("ab");
+    } finally {
+      delete (document as unknown as { hidden?: boolean }).hidden;
+    }
+  });
+
+  it("hides the answer bubble when it only repeats the failure text", () => {
+    const error = {
+      category: "network" as const,
+      title: "网络/DNS 连接异常",
+      explanation: "无法解析服务器地址。",
+      suggestion: "检查网络后重试。",
+      technical: "getaddrinfo ENOTFOUND api.example.com",
+    };
+    const turns: ChatTurn[] = [
+      { id: "e1", revision: 1, user: "hi", answer: "   ", completed: true, error },
+      {
+        id: "e2",
+        revision: 1,
+        user: "hi",
+        answer: "getaddrinfo ENOTFOUND api.example.com",
+        completed: true,
+        error,
+      },
+      {
+        id: "e3",
+        revision: 1,
+        user: "hi",
+        answer: "无法解析服务器地址。",
+        completed: true,
+        error,
+      },
+      { id: "e4", revision: 1, user: "hi", answer: "换个网络再试。", completed: true, error },
+    ];
+    render(<ChatStream sessionId="s1" turns={turns} />);
+    const articles = Array.from(document.querySelectorAll(".lunac-chat-turn"));
+    expect(articles).toHaveLength(4);
+    expect(articles[0].querySelector(".lunac-chat-turn__answer")).toBeNull();
+    expect(articles[1].querySelector(".lunac-chat-turn__answer")).toBeNull();
+    expect(articles[2].querySelector(".lunac-chat-turn__answer")).toBeNull();
+    // A real answer stays visible.
+    expect(articles[3].querySelector(".lunac-chat-turn__answer")).not.toBeNull();
+  });
+
+  it("keeps the answer bubble for a turn without an error", () => {
+    expect(answerSuppressedByError("getaddrinfo ENOTFOUND", undefined)).toBe(false);
+  });
+
   it("centers a 1400px reading column and renders the completed footer", () => {
     const onCopy = vi.fn();
     const onFork = vi.fn();
@@ -738,6 +809,59 @@ describe("core-agent stream-json parsing", () => {
     expect(card.closest(".lunac-chat-turn")).not.toBeNull();
     expect(document.querySelector(".lunac-todo-bar")).toBeNull();
     expect(card.getAttribute("data-streaming")).toBe("true");
+  });
+});
+
+describe("chat timeline pills", () => {
+  it("never claims 思考了 0.0s and keeps the breathing dot on the last live burst", () => {
+    const steps: TimelineStep[] = [
+      { kind: "thinking", seq: 1, text: "先看仓库结构", durationMs: 0, collapsedDefault: true },
+      {
+        kind: "action",
+        seq: 2,
+        action: { id: "a1", kind: "run", target: "npm test", status: "done" },
+      },
+      { kind: "thinking", seq: 3, text: "测试通过后再构建", durationMs: 4200, collapsedDefault: true },
+    ];
+    const { rerender } = render(<ChatTimeline steps={steps} running />);
+    const pills = screen.getAllByTestId("timeline-thinking");
+    expect(pills).toHaveLength(2);
+
+    // Zero duration + not the live row: a plain 思考过程, never 思考了 0.0s.
+    expect(pills[0].getAttribute("data-running")).toBe("false");
+    expect(pills[0].textContent).not.toContain("0.0s");
+    expect(pills[0].textContent).toContain("思考过程");
+
+    // Only the newest step of a running turn breathes.
+    expect(pills[1].getAttribute("data-running")).toBe("true");
+    expect(pills[1].textContent).toContain("思考了 4.2s");
+
+    // A trailing tool call means the burst above is finished.
+    rerender(
+      <ChatTimeline
+        steps={[
+          ...steps,
+          { kind: "step_note", seq: 4, text: "准备构建" },
+        ]}
+        running
+      />,
+    );
+    for (const pill of screen.getAllByTestId("timeline-thinking")) {
+      expect(pill.getAttribute("data-running")).toBe("false");
+    }
+  });
+
+  it("labels an unmeasured idle burst 思考过程 and says 思考中... only while running", () => {
+    const steps: TimelineStep[] = [
+      { kind: "thinking", seq: 1, text: "推理中", collapsedDefault: true },
+    ];
+    const { rerender } = render(<ChatTimeline steps={steps} running />);
+    expect(screen.getByTestId("timeline-thinking").textContent).toContain("思考中...");
+
+    rerender(<ChatTimeline steps={steps} running={false} />);
+    const pill = screen.getByTestId("timeline-thinking");
+    expect(pill.textContent).toContain("思考过程");
+    expect(pill.textContent).not.toContain("思考了");
   });
 });
 
