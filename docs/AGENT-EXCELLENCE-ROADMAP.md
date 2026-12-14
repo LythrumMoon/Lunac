@@ -1,0 +1,116 @@
+# Lunac v3.1+ Agent 卓越演进与体验闭环路线图（Phase 7 / E1–E9）
+
+> **文档定位**：本文件承接已全部完工并归档的 [`docs/archive/BACKEND-EVOLUTION-ROADMAP-v3.0.md`](./archive/BACKEND-EVOLUTION-ROADMAP-v3.0.md)（M1–M11、A1–A4、R1–R4、Wave 0–7 与 Dogfood 1–5 均已合入 `main` `f19e762`），目标是将 Lunac Agent 从当前的 **8.4 / 10（准生产级自研引擎）** 推进至 **9.2+ / 10（一线旗舰桌面端 Agent 引擎）**。
+> **适用对象**：技术总指导（`Gemini 4 Neon`）、监视模型（`Gemini Hydrogen` / `Neon`）、执行力工（**优先采用 Lunac 自身最新后端 `lunac-daemon --agent`** 进行 Dogfooding 实战，或按需派发 OpenCode CLI）。任何涉及本路线图的开发任务，开始前必须完整阅读本文及最高优先级硬禁令 [`forbidden.md`](./forbidden.md)。
+
+---
+
+## 0. 继承的核心架构原则与防偏离护栏（Inherited Hard Guardrails）
+
+完整继承 `BACKEND-EVOLUTION-ROADMAP-v3.0` 经实战验证的 5 条核心铁律：
+
+1. **能力密度与稳定性优先（控制面与执行面物理隔离）**
+   - 保持 `lunac-daemon.exe`（常驻控制面/路由/状态）与 `lunac-daemon.exe --agent`（`core-agent` 独立子进程执行面）的进程解耦：单个会话崩溃或 OOM 绝不能拖垮主进程、音乐播放、快捷键搜索和其它并行会话。
+   - 不硬编 50 门语言语法表、不硬编重型推理运行时；可选外部模型权重（ONNX / llama.cpp）统一落 `<LunacRoot>/extensions/market/ai/models/embedding/`，未安装时零报错、零启动阻塞、无缝降级。
+2. **重资产 Cache-First，单一真相源**
+   - 可重建重资产（浏览器组件、索引库、tool-outputs、checkpoints、worktrees）统一落 `<LunacRoot>/cache/<category>/`；
+   - 路径、策略表（`r4-zones`）、上下文上限（`LUNAC_MAX_CONTEXT_TOKENS` → `system:init`）、会话标题（`chat.db`）、终端会话池保持**单一真相源**，严禁造第二套平行副本。
+3. **可观测性先于功能（Probe-First Discipline）**
+   - 硬性顺序：**先落地探针/指标与改造前基线（Baseline）→ 实现功能 → 跑实机实验对比数据**。无探针、无量化对比的提交视为未完成。
+4. **实机实验门禁（Real-Machine Experiment Gate）**
+   - 所有实机实验仅限测试安装目录 **`D:\Lunac-2`** 或临时目录运行，**严禁读写生产目录 `D:\Lunac\`**。
+5. **零回归纪律**
+   - Rust 侧：`cargo test -j 1` 对应 crate 全绿 + **`0 warning`**；
+   - 前端侧：`npm run typecheck`（`tsc --noEmit`）0 错 + 相关 `vitest` 全绿 + **零违反 [`forbidden.md`](./forbidden.md)**；
+   - 协议侧：对 `stream-json` 仅允许纯向后兼容的可选字段追加，严禁破坏既有 `chat.db` / `mind.db` 与便携目录布局。
+
+---
+
+## 一、长期任务协同与监督规范（Inherited Long-Horizon Governance Protocol）
+
+### 1.1 角色分工（默认 Lunac 自身后端 Dogfooding 实战模式）
+
+| 角色 | 指定模型 / 工具 | 核心职责与硬边界 |
+|---|---|---|
+| **技术总指导与监视模型** | **Gemini 4 Neon**（或 `Gemini Hydrogen` 协助日常巡检） | 1. 维护本路线图波次状态机，严格按 Wave A → Wave C 顺序拆分原子任务书；<br>2. 每次力工回报后独立核验 `git diff`、编译 0 warning、单测全绿与 [`forbidden.md`](./forbidden.md) 红线；<br>3. 拦截跨波次顺手大改、静默降级、跳过测试、触碰 `D:\Lunac\` 生产目录等漂移行为；<br>4. 全部波次完成后产出独立可回顾交付报告 `docs/reports/AGENT-EXCELLENCE-DELIVERY-REPORT.md`。 |
+| **执行力工（首选）** | **Lunac 自身最新后端（`D:\Lunac-2\bin\lunac-daemon.exe --agent`）** + `deepseek-v4.1-flash`（原生直连 `https://opencode.ai/zen/go`） | 1. 每次只领一个原子编号（`E1`–`E9`），严格遵守文件边界（Touch Scope）；<br>2. 依托 `CleanCore` 冻结前缀 + OS 沙箱（4 GiB Job 上限 + 工具链只读执行）完成编码与自测；<br>3. 严禁修改架构方案、放宽 R4 安全闸门或跳过失败测试；遇阻塞立即上报监视模型。 |
+
+### 1.2 长期任务 6 条刚性运行纪律
+1. **原子提交与检查点（Checkpoint）**：每个编号（`E1`–`E9`）完成后必须产生独立、可 `git revert` 的原子提交，并立即回填本文件对应行状态与 commit hash。
+2. **严禁污染生产环境**：一切实机部署、回归、压测仅限 `D:\Lunac-2` 或临时目录，**严禁触碰 `D:\Lunac\`**。
+3. **范围锁（Scope Lock）**：本阶段仅执行 **Wave A ～ Wave C（`E1`–`E9`）**，**严禁顺手启动 Wave D（远期 `H1`–`H3`）**。
+4. **单波次门禁（Wave Gate）**：Rust `cargo test -j 1` + `0 warning`；前端 `npm run typecheck` + `vitest` 全绿 + `forbidden.md` 零违规；涉及 UI 改动必过实机 Browser / Electron 截图验收。
+5. **失败熔断与升级（Circuit Breaker）**：同一原子项连续 2 次修补仍未过门禁时，立即暂停力工、记录根因快照、回退至干净检查点并重新拆解，禁止盲目叠加补丁。
+6. **终审独立报告硬要求**：全部波次完成后产出独立交付报告，强制包含 7 大章节：执行总览与完成度矩阵、全量 Commit 与 Touch Scope 索引、实机探针与量化前后对比、编译/单测/红线扫描实证、偏差与折中透明记录、遗留风险与待裁决清单、关键回滚锚点。
+
+---
+
+## 二、冲刺 9.2+ 执行波次总览（Wave A ～ Wave D）
+
+```mermaid
+flowchart LR
+  WA["Wave A (P0): 实机闭环与终验<br/>E1 同步打包 → E2 桌面真机ACL/PTY → E3 边角清瑕"] --> WB["Wave B (P0): 后端王牌前端可视化<br/>E4 M8回滚/分叉 → E5 M9 Worktree面板 → E6 M10路由配置"]
+  WB --> WC["Wave C (P1): 真模型评测基线与性能压测<br/>E7 core-15真模型跑分 → E8 并行只读提速 → E9 真LSP/3路写压测"]
+  WC --> WD["Wave D (P2 远期保留): H1–H3 硬件 PCB DSL（不顺手启动）"]
+```
+
+---
+
+### Wave A（P0 实机闭环与最后毛刺清零）
+> **目标**：把 `main`（`f19e762`）最新成果同步到 `D:\Lunac-2` 并在真实 Electron 桌面进程下跑通 AppContainer 与 ConPTY 终验，消除所有已知边角小瑕。
+
+| 顺序 | 编号 | 文件边界（Touch Scope） | 具体任务与验收门禁 | 状态 |
+|---|---|---|---|---|
+| A.1 | **E1** | `D:\Lunac-2` 发布同步 + `app-electron/src/renderer/windows/preview/ContextTab.tsx`（如需） | 基于 `main` 最新提交（含 `a013ace` 自动上下文窗口 + `46fdd6a` 直接 CLI `CleanCore` & 4 GiB 沙箱/工具链只读）重新构建 Release `lunac-daemon.exe` 与前端并覆盖 `D:\Lunac-2`；实机验证 `deepseek-v4.1-flash` 自动识别 `1,000,000` 上下文上限且 `ContextTab` 的 **`系统前缀` 非零**。 | 待启动 |
+| A.2 | **E2** | `core-agent/src/sandbox_win.rs`, `crates/lunac-core/src/terminal.rs`, `app-electron/src/renderer/windows/preview/TerminalView.tsx`（仅在实机发现问题时定点修补） | 在**真实桌面用户态 Electron 进程**下执行两项真机终验并落盘证据：<br>1. **AppContainer 真机 ACL 终验**：确认 `AppContainer` 级别生效（非 `restricted_token` 降级），验证 `PATH` 工具链只读执行通过且向工作区外写文件被内核 `ACCESS_DENIED` 硬拦截；<br>2. **真 ConPTY 终验**：在预览区终端实测 `cmd` / `pwsh` 中文输入法（IME）、Backspace 退格、方向键历史、无乱码与无重影。 | 待启动 |
+| A.3 | **E3** | `app-electron/src/renderer/windows/chat/ChatStream.tsx`, `.gitignore` | 修复实机发现的边角瑕疵：① 错误卡片（如 `请求未完成` / `HTTP 405`）报错文案在「技术详情」框内与卡片下方重复渲染两次的问题；② 将 `crates/turn-journal/target/` 等子 crate `target/` 统一纳入 `.gitignore` 防止持续显示未跟踪噪音。 | 待启动 |
+
+---
+
+### Wave B（P0 后端王牌能力前端可视化闭环）
+> **目标**：M8、M9、M10 后端能力已 100% 就绪，本波次将其全部接入前端 UI，让用户真正一键享用“原子回滚/分叉、并行 Worktree 冲突消解、多模型容灾与分级路由”。
+
+| 顺序 | 编号 | 文件边界（Touch Scope） | 具体任务与验收门禁 | 状态 |
+|---|---|---|---|---|
+| B.1 | **E4** | `app-electron/src/renderer/windows/chat/{ChatStream.tsx, TurnRewindModal.tsx}`, `WindowRouter.tsx`, `daemonClient.ts` | **M8 双快照 Rewind / Fork 前端闭环**：<br>1. 对话流每轮工具栏接入「回滚到此轮」按钮，先调用 `POST /api/agent/session/:id/rewind`（`dryRun: true`）在弹窗中清晰预览受影响文件列表，用户可选 `仅对话` / `仅文件` / `对话与文件同时回滚`，并支持基于 `pre-rewind` 保护快照的一键「撤销本次回滚」；<br>2. 对话流「分支（Fork）」按钮正式接通 `POST /api/agent/session/:id/fork`，克隆独立会话与快照状态并切入新分支会话。<br>门禁：`vitest` 覆盖 `dryRun` 预览 + 回滚 + Fork，`tsc --noEmit` 0 错，Browser 实机验收通过。 | 待启动 |
+| B.2 | **E5** | `app-electron/src/renderer/windows/preview/{PreviewPanel.tsx, WorktreePanel.tsx}`, `lunac-daemon/src/routes/agent.rs` | **M9 并行子代理 Worktree 监控与冲突消解面板**：<br>1. 在预览区/任务抽屉展示活跃 `worktree` 子代理列表、隔离路径、变更文件数与合并状态；<br>2. 当 2 路写子代理触发 `ConflictReport` 时，前端以结构化冲突卡片呈现冲突文件与块摘要，支持一键交由主代理消解或查看差异。<br>门禁：单测 + 模拟冲突实机渲染通过，零 `forbidden.md` 违规。 | 待启动 |
+| B.3 | **E6** | `app-electron/src/renderer/windows/settings/`, `crates/lunac-core/src/agent.rs`, `lunac-daemon/src/routes/settings.rs` | **M10 多模型分级路由与容灾降级链设置面板**：<br>1. AI 设置弹窗支持配置 `fast` / `balanced` / `deep` 三档模型槽位、有序容灾降级链（`primary -> fallback_1 -> fallback_2`）与会话硬预算上限（`max_cost_cny` / `max_tokens`，80% 预警、100% 暂停）；<br>2. 发生故障切换时在对话流/状态提示中诚实标注当前实际服务模型与触发原因（严禁静默切换）。<br>门禁：配置保存/回读单测全绿 + 故障注入 UI 状态标注实机验收通过。 | 待启动 |
+
+---
+
+### Wave C（P1 真模型评测基线与高负载性能跃升）
+> **目标**：建立基于真实模型 API 的长期量化回归基线，压缩长任务耗时，并在真实大型仓库下压测并发写与常驻 LSP。
+
+| 顺序 | 编号 | 文件边界（Touch Scope） | 具体任务与验收门禁 | 状态 |
+|---|---|---|---|---|
+| C.1 | **E7** | `crates/lunac-core/src/eval_harness.rs`, `evals/core-15.json`, `docs/reports/` | **M10 真模型 API 自动化基准跑分**：<br>1. 在 `D:\Lunac-2` 针对 `evals/core-15.json` 跑通真实模型（OpenCode Go `deepseek-v4.1-flash`）端到端基线，产出首份真实评分卡 `docs/reports/eval-baseline-core15.json`（含真实 `pass_rate`、`avg_turns`、`avg_tokens`、`p95_wall_ms`、`cache_hit_ratio`、`total_cost_cny`）；<br>2. 固化为后续所有 Prompt / 工具 / 路由改动的自动化回归门禁。 | 待启动 |
+| C.2 | **E8** | `core-agent/src/lib.rs`, `core-agent/src/harness.rs`, `core-agent/src/tools.rs` | **Agent 执行提速与并行只读批处理优化**：<br>1. 针对 Dogfood 实战中单任务 19–28 分钟偏长的问题，分析 `harness-trace.jsonl` 瓶颈分布；<br>2. 优化工具批处理并行执行（确保同批次多个只读工具 `Read`/`Grep`/`FindSymbol`/`SemanticSearch` 并发执行）与 `CleanCore` 提示词精简，在 `E7` 15 项评测集上对比验证：通过率不降的前提下，**平均轮次或端到端耗时下降 `>= 25%`**。 | 待启动 |
+| C.3 | **E9** | `crates/lunac-core/src/{worktree.rs, lsp_pool.rs}`, `lunac-daemon/tests/` | **真实大仓长稳压测（M9 3 路真并发写 + M11 真 LSP 热池）**：<br>1. 在 `d:\cc\lunac-master` 独立克隆副本上，真实拉起 3 路 `worktree` 写子代理并行修改并各自跑测试，验证 0 Cargo/Git 锁冲突、100% 干净合入、0 孤儿残留；<br>2. 对接本机真实 `rust-analyzer` / `typescript-language-server`，验证连续编辑 20 次热池增量诊断 P95 `< 500 ms`、超时非阻塞降级 100% 生效。 | 待启动 |
+
+---
+
+### Wave D（P2 远期保留方向，独立立项前不启动）
+
+| 编号 | 主题 | 说明 | 状态 |
+|---|---|---|---|
+| **H1–H3** | **硬件 PCB 工业化 DSL 与 AI-EDA 方向** | 承接自 `BACKEND-EVOLUTION-ROADMAP-v3.0` 第三阶段（Tree-sitter PCB Grammar、Rust 物理量纲 ERC/DFM、KiCad 增量 Lowering + BOM 闭环），保持远期独立规划，**严禁在本阶段顺手启动**。 | 远期规划 |
+
+---
+
+## 明确不做的边界（Inherited Non-Goals）
+
+1. **不自研 IDE 级 Tab 毫秒预测补全（Supercomplete）**：依赖专属低延迟 FIM 模型与云端推理基建，客户端投入产出比极低。
+2. **不把 50 门语言全量解析器或本地大模型硬打包进安装包**：坚持按需缓存到 `<root>/cache/` 或 `extensions/market/ai/models/`，守住单二进制轻量化。
+3. **不重写语言官方 LSP**：需要完整类型推导与编译期诊断时，直接调用项目原生工具链（`cargo`、`tsc`、`pyright`）或复用 M11 常驻 LSP 池。
+
+---
+
+## 子代理 / Dogfood 力工交接规范（Inherited Subagent Handoff Protocol）
+
+每次由监视模型向力工（首选 `D:\Lunac-2\bin\lunac-daemon.exe --agent`）派发任一原子任务（`E1`–`E9`）时，任务书必须包含以下 6 项，缺一不可：
+1. **明确波次与唯一编号**（一次只做一个编号或其原子子步，严禁跨波次顺手改无关文件）；
+2. **明确文件边界（Touch Scope）与防偏离约束**（直接引用本文对应条目的文件边界及 [`forbidden.md`](./forbidden.md)）；
+3. **先交付探针与基线数据**（涉及性能/安全/Token 的任务须先采集改造前基线）；
+4. **明确单测与编译回归门禁**（列出必跑 `cargo test -j 1` / `npm run typecheck` / `vitest` 与 0 新 warning 要求）；
+5. **明确实机验证路径与回填要求**（仅在 `D:\Lunac-2` 或临时目录验证，完成后回填状态、commit hash 与实测指标）；
+6. **异常上报与熔断口径**（连续 2 次未过门禁即暂停并回滚至检查点，上报监视模型重拆任务）。
