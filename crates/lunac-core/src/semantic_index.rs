@@ -105,7 +105,7 @@ const DIFFUSION_SEED_COUNT: usize = 16;
 const DIFFUSION_ALPHA: f32 = 0.55;
 /// 能量剪枝阈值 ε：低于它的邻居贡献直接丢弃。
 const DIFFUSION_EPSILON: f32 = 0.02;
-/// 默认扩散跳数（可经 `LUNAC_SEMANTIC_DIFFUSION_HOPS` 调到 3）。
+/// 默认扩散跳数（可经 `LUNAC_SEMANTIC_DIFFUSION_HOPS` 调到 0~3；0 = 关闭扩散）。
 const DIFFUSION_DEFAULT_HOPS: usize = 2;
 /// 扩散跳数上限。
 const DIFFUSION_MAX_HOPS: usize = 3;
@@ -2167,12 +2167,18 @@ fn collect_anchors(
     out
 }
 
-/// 扩散跳数：默认 2，可经 `LUNAC_SEMANTIC_DIFFUSION_HOPS` 调到 3（夹在 2..=3）。
+/// 扩散跳数：默认 2，可经 `LUNAC_SEMANTIC_DIFFUSION_HOPS` 调到 0~3。
+///
+/// `0` 是 A/B 对照用的「关闭扩散」档：`hybrid_search` 会直接跳过
+/// [`spread_activation`]，纯走 BM25 + 向量 RRF；其余取值夹在 `0..=DIFFUSION_MAX_HOPS`。
 fn diffusion_hops() -> usize {
-    std::env::var("LUNAC_SEMANTIC_DIFFUSION_HOPS")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<usize>().ok())
-        .map(|hops| hops.clamp(DIFFUSION_DEFAULT_HOPS, DIFFUSION_MAX_HOPS))
+    parse_diffusion_hops(std::env::var("LUNAC_SEMANTIC_DIFFUSION_HOPS").ok().as_deref())
+}
+
+/// 纯解析 `LUNAC_SEMANTIC_DIFFUSION_HOPS` 的取值（抽出来便于无环境变量竞态的单测）。
+fn parse_diffusion_hops(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .map(|hops| hops.min(DIFFUSION_MAX_HOPS))
         .unwrap_or(DIFFUSION_DEFAULT_HOPS)
 }
 
@@ -2222,7 +2228,7 @@ fn directional_gate(
     (weighted / weight).max(0.0)
 }
 
-/// 从 RRF 融合结果取 top-N 作为种子能量，沿类型门控的稀疏图扩散 2~3 跳。
+/// 从 RRF 融合结果取 top-N 作为种子能量，沿类型门控的稀疏图扩散（默认 2 跳）。
 ///
 /// 返回 `(entry 下标, 累计扩散能量)` 与本次扩散耗时（毫秒）。种子本身不计入
 /// 返回值（融合阶段单独保留种子分数），只累计真正「被邻居带进来」的能量。
@@ -2430,9 +2436,14 @@ pub fn hybrid_search(
     // 种子能量 E^(0)：int8 点积 + 内存 Okapi BM25 经 RRF 融合后的排名。
     let fused = embed_backends::rrf_fuse_many(&rankings, RRF_K);
     let bm25_rank = rank_map(lexical.iter().copied());
-    // 墨滴扩散：从 top-N 种子沿类型门控稀疏图播撒 2~3 跳能量。
+    // 墨滴扩散：从 top-N 种子沿类型门控稀疏图播撒默认 2 跳能量（可调 0~3）。
+    // `LUNAC_SEMANTIC_DIFFUSION_HOPS=0` 时整段跳过，纯走 BM25 + 向量 RRF（A/B 对照用）。
     let anchors = collect_anchors(&cache, &query_vectors);
-    let (diffused, diffusion_latency_ms) = spread_activation(&cache, &fused, &anchors);
+    let (diffused, diffusion_latency_ms) = if diffusion_hops() == 0 {
+        (Vec::new(), 0.0)
+    } else {
+        spread_activation(&cache, &fused, &anchors)
+    };
     record_diffusion_latency(diffusion_latency_ms);
     let ranked = combine_seed_and_diffusion(&cache, &fused, &diffused, source, limit);
     // 最终 top-N 元数据回查也走只读连接：读查询永不触发 DDL / WAL 写入。
@@ -3385,6 +3396,24 @@ mod tests {
             "并发冷查询必须单飞：只能有一个线程真正读 SQLite"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A/B 对照开关：`LUNAC_SEMANTIC_DIFFUSION_HOPS=0` 必须被接受为「关闭扩散」，
+    /// 非法值退回默认 2，超过上限夹到 3。
+    ///
+    /// 这里只测纯解析函数、不真的写进程环境变量：单测并行跑，`set_var` 会与
+    /// `spreading_activation_pulls_called_symbol_from_another_file` 等用例互相干扰。
+    /// 真实 `hybrid_search` 在 hops=0 时跳过扩散由 `tests/ink_diffusion_ab.rs` 实机覆盖。
+    #[test]
+    fn diffusion_hops_switch_accepts_zero_and_clamps_upper_bound() {
+        assert_eq!(parse_diffusion_hops(None), DIFFUSION_DEFAULT_HOPS);
+        assert_eq!(parse_diffusion_hops(Some("0")), 0);
+        assert_eq!(parse_diffusion_hops(Some(" 1 ")), 1);
+        assert_eq!(parse_diffusion_hops(Some("2")), 2);
+        assert_eq!(parse_diffusion_hops(Some("3")), 3);
+        assert_eq!(parse_diffusion_hops(Some("9")), DIFFUSION_MAX_HOPS);
+        assert_eq!(parse_diffusion_hops(Some("abc")), DIFFUSION_DEFAULT_HOPS);
+        assert_eq!(parse_diffusion_hops(Some("-1")), DIFFUSION_DEFAULT_HOPS);
     }
 
     /// 多跳扩散：查询只命中 `entry.rs`；`entry.rs` 调用 `worker.rs` 里定义的
