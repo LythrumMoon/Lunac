@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AppearancePane } from "../src/renderer/windows/settings/AppearancePane";
 import { AiSettingsWindow } from "../src/renderer/windows/settings/AiSettingsWindow";
+import { CapabilitiesPane } from "../src/renderer/windows/settings/CapabilitiesPane";
 import { MindGraphPane } from "../src/renderer/windows/settings/MindGraphPane";
 import { ModelsPane } from "../src/renderer/windows/settings/ModelsPane";
 import { PersonasPane } from "../src/renderer/windows/settings/PersonasPane";
@@ -103,6 +104,66 @@ describe("ModelsPane", () => {
     expect(onTest).toHaveBeenCalledTimes(1);
   });
 
+  it("badges each model row with the role it currently serves in tiered routing", async () => {
+    vi.stubGlobal("WebSocket", undefined);
+    window.lunac = {
+      getDaemon: vi.fn(async () => ({ port: 41234, token: "token", pid: 1 })),
+      platform: "win32",
+      windowKind: "chat",
+    } as unknown as typeof window.lunac;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/api/ai/models")) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              routing: {
+                tiers: { deep: "m1", balanced: "m2" },
+                fallbackChain: ["m2"],
+                budget: {},
+              },
+              routingConfigured: true,
+              routingPath: "D:/Lunac/config/ai/routing.json",
+              models: { savedModels: [], activeModelId: "m1" },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }) as unknown as typeof fetch,
+    );
+
+    try {
+      render(
+        <ModelsPane
+          models={[
+            { id: "m1", name: "Fast", provider: "openai", model: "gpt-fast" },
+            { id: "m2", name: "Pro", provider: "anthropic", model: "claude" },
+          ]}
+          activeModelId="m1"
+        />,
+      );
+
+      // 规划槽 = m1、力工槽 = m2、容灾链里 m2 还是备胎；`fast` 空 = 跟随当前模型（m1）。
+      const rows = Array.from(document.querySelectorAll(".lunac-model-row"));
+      expect(rows.length).toBe(2);
+      const rolesOf = (index: number) =>
+        Array.from(
+          rows[index].querySelectorAll(".lunac-model-row__roles .lunac-settings-badge"),
+        ).map((node) => node.textContent);
+      await waitFor(() => expect(rolesOf(0)).toEqual(["规划", "杂活"]));
+      expect(rolesOf(1)).toEqual(["力工", "备胎"]);
+    } finally {
+      delete window.lunac;
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("edits and deletes rows", async () => {
     const onUpdate = vi.fn();
     const onDelete = vi.fn();
@@ -195,6 +256,44 @@ describe("SkillsPacksPane", () => {
     fireEvent.click(screen.getByRole("button", { name: "关闭技能查看" }));
     fireEvent.click(screen.getByRole("button", { name: "删除" }));
     expect(onSkillDelete).toHaveBeenCalledWith("code-review");
+  });
+
+  it("registers and removes external standard skills without rewriting them", async () => {
+    const onExternalSkillAdd = vi.fn().mockResolvedValue(undefined);
+    const onExternalSkillDelete = vi.fn().mockResolvedValue(undefined);
+    render(
+      <SkillsPacksPane
+        packs={[]}
+        skills={[]}
+        externalSkills={[
+          {
+            path: "D:/repo/.cursor/rules/style.mdc",
+            kind: "cursor-mdc",
+            exists: true,
+            name: "style",
+            description: "代码风格",
+          },
+        ]}
+        onExternalSkillAdd={onExternalSkillAdd}
+        onExternalSkillDelete={onExternalSkillDelete}
+      />,
+    );
+    expect(screen.getByText("外部标准技能（SKILL.md / .mdc）")).toBeTruthy();
+    expect(screen.getByText(".mdc")).toBeTruthy();
+    expect(screen.getByText("D:/repo/.cursor/rules/style.mdc")).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("外部技能路径"), {
+      target: { value: "D:/repo/.claude/skills/review/SKILL.md" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "导入 / 关联外部技能" }));
+      await Promise.resolve();
+    });
+    expect(onExternalSkillAdd).toHaveBeenCalledWith("D:/repo/.claude/skills/review/SKILL.md");
+    expect(await screen.findByText("外部技能已关联")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "移除" }));
+    expect(onExternalSkillDelete).toHaveBeenCalledWith("D:/repo/.cursor/rules/style.mdc");
   });
 });
 
@@ -410,8 +509,135 @@ describe("MindGraphPane", () => {
   });
 });
 
-describe("Settings windows", () => {
-  it("navigates global settings categories without AI tab", () => {
+describe("CapabilitiesPane", () => {
+  it("labels each capability pack with its fused node count and composes a new ability", async () => {
+    const onAbilitySave = vi.fn().mockResolvedValue(undefined);
+    render(
+      <CapabilitiesPane
+        packs={[{ id: "p1", name: "Core Pack", abi: 3, version: "1.0.0", nodes: 12, edges: 7 }]}
+        skills={[{ key: "code-review", name: "code-review", description: "审查", builtin: true }]}
+        tools={[{ id: "Read", name: "Read", enabled: true }]}
+        onAbilitySave={onAbilitySave}
+      />,
+    );
+
+    // 能力 = 技能 + 工具 + 记忆的组合单元，卡片标出糅合的节点与关系数。
+    expect(screen.getByText("糅合 12 个记忆节点 · 7 条关系")).toBeTruthy();
+    expect(
+      screen.getByText(
+        "能力 = 技能 + 工具 + 记忆的组合单元：一张能力卡片就是一组能一起干活的技能、 工具与它自己的记忆命名空间。",
+      ),
+    ).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("能力名称"), { target: { value: "代码审查" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: "技能 code-review" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "工具 Read" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "记忆命名空间 skill" }));
+    expect(screen.getByText("预览：技能 1 · 工具 1 · 记忆命名空间 1")).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "保存能力组合" }));
+      await Promise.resolve();
+    });
+    expect(onAbilitySave).toHaveBeenCalledWith({
+      name: "代码审查",
+      description: "",
+      skills: ["code-review"],
+      tools: ["Read"],
+      memoryNamespaces: ["skill"],
+    });
+    expect(await screen.findByText("能力组合已保存")).toBeTruthy();
+  });
+
+  it("links an external SKILL.md path without rewriting the original format", async () => {
+    const onExternalSkillAdd = vi.fn().mockResolvedValue(undefined);
+    render(
+      <CapabilitiesPane
+        skills={[]}
+        packs={[]}
+        externalSkills={[
+          {
+            path: "D:/repo/.cursor/rules/style.mdc",
+            kind: "cursor-mdc",
+            exists: true,
+            name: "style",
+            description: "代码风格",
+          },
+        ]}
+        onExternalSkillAdd={onExternalSkillAdd}
+      />,
+      );
+    fireEvent.click(screen.getByRole("tab", { name: "技能" }));
+
+    expect(screen.getByText("外部标准技能（SKILL.md / .mdc）")).toBeTruthy();
+    expect(screen.getByText(".mdc")).toBeTruthy();
+    expect(screen.getByText("D:/repo/.cursor/rules/style.mdc")).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("外部技能路径"), {
+      target: { value: "D:/repo/.claude/skills/review/SKILL.md" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "导入 / 关联外部技能" }));
+      await Promise.resolve();
+    });
+    expect(onExternalSkillAdd).toHaveBeenCalledWith(
+      "D:/repo/.claude/skills/review/SKILL.md",
+    );
+    expect(await screen.findByText("外部技能已关联")).toBeTruthy();
+  });
+
+  it("pastes standard mcpServers JSON and toggles a registered server", async () => {
+    const onMcpServersSave = vi.fn().mockResolvedValue(undefined);
+    const onMcpToggle = vi.fn().mockResolvedValue(undefined);
+    render(
+      <CapabilitiesPane
+        skills={[]}
+        packs={[]}
+        tools={[{ id: "Read", name: "Read", enabled: true }]}
+        mcpServers={[
+          { name: "local-docs", enabled: true, transport: "http", valid: true },
+          {
+            name: "cli-bridge",
+            enabled: false,
+            transport: "stdio",
+            valid: false,
+            reason: "stdio 服务器由 agent 从项目 .mcp.json 加载（需信任确认），这里只登记",
+          },
+        ]}
+        onMcpServersSave={onMcpServersSave}
+        onMcpToggle={onMcpToggle}
+      />,
+      );
+    fireEvent.click(screen.getByRole("tab", { name: "工具与 MCP" }));
+
+    // 上半区仍是内置工具开关列表。
+    expect(screen.getByText("内置工具与权限")).toBeTruthy();
+    // 下半区是外置 MCP 服务器。
+    expect(screen.getByText("外置工具 / MCP 服务器")).toBeTruthy();
+    expect(screen.getByText("Streamable HTTP")).toBeTruthy();
+    expect(screen.getByText("未生效")).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("mcpServers JSON"), {
+      target: { value: '{"mcpServers":{"docs":{"url":"https://example.com/mcp"}}}' },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "保存 MCP 服务器" }));
+      await Promise.resolve();
+    });
+    expect(onMcpServersSave).toHaveBeenCalledWith(
+      '{"mcpServers":{"docs":{"url":"https://example.com/mcp"}}}',
+    );
+    expect(await screen.findByText("MCP 服务器已保存")).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("checkbox", { name: "启用 cli-bridge" }));
+      await Promise.resolve();
+    });
+    expect(onMcpToggle).toHaveBeenCalledWith("cli-bridge", true);
+  });
+});
+
+describe("Settings windows", () => {  it("navigates global settings categories without AI tab", () => {
     render(<SettingsWindow initialCategory="appearance" />);
     expect(screen.getByTestId("appearance-preview")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "AI" })).toBeNull();
@@ -419,24 +645,29 @@ describe("Settings windows", () => {
     expect(screen.getByRole("heading", { name: "常规" })).toBeTruthy();
   });
 
-  it("switches all six AI panes and exposes the back affordance", () => {
+  it("switches all five AI panes and exposes the back affordance", () => {
     const onClose = vi.fn();
     render(
       <AiSettingsWindow
         onClose={onClose}
         modelsPane={{ models: [] }}
-        toolsPane={{ tools: [] }}
-        skillsPane={{}}
+        capabilityPane={{ tools: [], skills: [], packs: [] }}
         personasPane={{ personas: [{ id: "p", name: "P", scope: "both", prompt: "" }] }}
         usagePane={{}}
         mindPane={{}}
       />,
     );
     expect(screen.getByText("还没有模型配置")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "工具" }));
-    expect(screen.getByRole("region", { name: "工具" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "能力与技能" }));
-    expect(screen.getByRole("region", { name: "能力与技能" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "能力" }));
+    expect(screen.getByRole("region", { name: "能力" })).toBeTruthy();
+    // 工具与能力技能合成一页的三个子页签。
+    fireEvent.click(screen.getByRole("tab", { name: "工具与 MCP" }));
+    expect(screen.getByText("内置工具与权限")).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: "技能" }));
+    expect(screen.getByText("外部标准技能（SKILL.md / .mdc）")).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: "能力" }));
+    expect(screen.getByText("CapabilityPack abi: 3")).toBeTruthy();
+
     fireEvent.click(screen.getByRole("button", { name: "人格" }));
     expect(screen.getByRole("region", { name: "人格" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "用量与成本" }));
@@ -446,5 +677,16 @@ describe("Settings windows", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "返回" }));
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("maps legacy tools/skills initial tabs onto the capability page sub-tabs", () => {
+    const { unmount } = render(<AiSettingsWindow initialTab="tools" />);
+    expect(screen.getByRole("region", { name: "能力" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "工具与 MCP" }).getAttribute("aria-selected")).toBe("true");
+    unmount();
+
+    render(<AiSettingsWindow initialTab="skills" />);
+    expect(screen.getByRole("region", { name: "能力" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "技能" }).getAttribute("aria-selected")).toBe("true");
   });
 });

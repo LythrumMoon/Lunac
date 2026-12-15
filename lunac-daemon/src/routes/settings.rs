@@ -318,6 +318,44 @@ pub fn ai_mcp_save(root: &Path, body: &[u8]) -> Response {
     }
 }
 
+/// 外部 MCP 服务器登记表（`config/ai/mcp-servers.json`）。
+pub fn ai_mcp_servers(root: &Path) -> Response {
+    Response::ok(json!({
+        "ok": true,
+        "servers": json_or_empty(&mcp_config::servers_json(root)),
+    }))
+}
+
+pub fn ai_mcp_servers_save(root: &Path, body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    match mcp_config::servers_save(root, &value) {
+        Ok(()) => ai_mcp_servers(root),
+        Err(error) => Response::error("400 Bad Request", error),
+    }
+}
+
+/// 外部 SKILL.md / `.mdc` 引用登记表（`config/ai/external-skills.json`）。
+pub fn ai_external_skills(root: &Path) -> Response {
+    Response::ok(json!({
+        "ok": true,
+        "skills": json_or_empty(&skills_admin::external_json(root)),
+    }))
+}
+
+pub fn ai_external_skills_save(root: &Path, body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    match skills_admin::external_save(root, &value) {
+        Ok(()) => ai_external_skills(root),
+        Err(error) => Response::error("400 Bad Request", error),
+    }
+}
+
 /// Persist chat preferences (run mode, thinking switch, workspace guard…).
 /// The agent reads these at launch, so a saved value reaches the next turn.
 pub fn ai_chat_settings_save(root: &Path, body: &[u8]) -> Response {
@@ -460,8 +498,7 @@ pub fn ai_pack_install(root: &Path, body: &[u8]) -> Response {
     }
 }
 
-pub fn ai_pack_uninstall(root: &Path, body: &[u8]) -> Response {
-    let value = match body_json(body) {
+pub fn ai_pack_uninstall(root: &Path, body: &[u8]) -> Response {    let value = match body_json(body) {
         Ok(value) => value,
         Err(error) => return Response::error("400 Bad Request", error),
     };
@@ -470,6 +507,25 @@ pub fn ai_pack_uninstall(root: &Path, body: &[u8]) -> Response {
     };
     match capability_pack::uninstall_pack(root, id) {
         Ok(receipt) => Response::ok(json!({ "ok": true, "receipt": receipt.to_json() })),
+        Err(error) => Response::error("400 Bad Request", error),
+    }
+}
+
+/// 「编排 / 新建能力」：用户自组的能力组合（`config/ai/abilities.json`）。
+pub fn ai_abilities(root: &Path) -> Response {
+    Response::ok(json!({
+        "ok": true,
+        "abilities": json_or_empty(&capability_pack::abilities_json(root)),
+    }))
+}
+
+pub fn ai_abilities_save(root: &Path, body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    match capability_pack::abilities_save(root, &value) {
+        Ok(()) => ai_abilities(root),
         Err(error) => Response::error("400 Bad Request", error),
     }
 }

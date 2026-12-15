@@ -17,6 +17,7 @@ import {
   type ModelProviderPreset,
 } from "./modelPresets";
 import { RoutingPane } from "./RoutingPane";
+import type { ModelRoutingConfig } from "../../api/daemonClient";
 
 export type { ModelProfile } from "./modelPresets";
 
@@ -333,6 +334,7 @@ export function ModelsPane({
   const [active, setActive] = useState(activeModelId ?? models[0]?.id ?? "");
   const [modal, setModal] = useState<"add" | "edit" | null>(null);
   const [editing, setEditing] = useState<ModelProfile | null>(null);
+  const [routing, setRouting] = useState<ModelRoutingConfig | null>(null);
   const [draft, setDraft] = useState<ModelDraft>(EMPTY_MODEL_DRAFT);
   const [saving, setSaving] = useState(false);
 
@@ -410,6 +412,35 @@ export function ModelsPane({
     await onSetActive?.(id);
   };
 
+  /**
+   * 这一行在角色分级路由里担什么角色（`规划` / `力工` / `杂活` / `备胎`）。
+   *
+   * 槽位为空 = 跟随当前模型，所以「当前模型」本身也会承担未显式指定的角色 ——
+   * 徽章如实反映**当前生效**的分配，而不是只显示显式写进 routing.json 的那几格。
+   */
+  const rolesFor = (modelId: string): string[] => {
+    if (!routing) {
+      return [];
+    }
+    const roles: string[] = [];
+    const deep = routing.tiers.deep || active;
+    const balanced = routing.tiers.balanced || active;
+    const fast = routing.tiers.fast || active;
+    if (deep && deep === modelId) {
+      roles.push("规划");
+    }
+    if (balanced && balanced === modelId) {
+      roles.push("力工");
+    }
+    if (fast && fast === modelId) {
+      roles.push("杂活");
+    }
+    if (routing.fallbackChain.includes(modelId)) {
+      roles.push("备胎");
+    }
+    return roles;
+  };
+
   return (
     <section className="lunac-settings-pane" aria-label="模型">
       <div className="lunac-settings-toolbar">
@@ -453,6 +484,15 @@ export function ModelsPane({
                     <span className="lunac-model-row__subtitle">{subtitle || "未配置接口"}</span>
                   </span>
                 </button>
+                {rolesFor(model.id).length > 0 ? (
+                  <span className="lunac-model-row__roles" aria-label={`路由角色：${rolesFor(model.id).join("、")}`}>
+                    {rolesFor(model.id).map((role) => (
+                      <span className="lunac-settings-badge" key={role}>
+                        {role}
+                      </span>
+                    ))}
+                  </span>
+                ) : null}
                 <button
                   type="button"
                   className="lunac-icon-button"
@@ -489,7 +529,7 @@ export function ModelsPane({
         保存到 config/ai.json ; 点一行切换当前模型，下一回合生效。
       </p>
 
-        <RoutingPane models={list} />
+        <RoutingPane models={list} onConfigChange={setRouting} />
       </div>
 
       {modal ? (

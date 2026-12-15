@@ -411,6 +411,372 @@ fn write_atomic(dir: &Path, filename: &str, content: &str) -> Result<(), String>
     Ok(())
 }
 
+// ── 外部 MCP 服务器登记表（`config/ai/mcp-servers.json`）────────────────
+//
+// 用户在「工具（Tools & MCP）」里粘贴的**标准 `mcpServers` JSON**（Claude Code /
+// Cursor / VS Code 用的是同一份格式）原样落在这里，逐条带传输方式与启用开关。
+//
+// 与 `config/ai/mcp.json` 的分工（两份文件都不许省）：
+//   · 本文件 = 用户资产：原格式条目 + `enabled`，重排字段也不改用户的写法；
+//   · `config/ai/mcp.json` = agent 真正读的那份（只认 `servers[]` 的 **Streamable HTTP**）。
+// 每次保存 / 切换后 [`sync_remote`] 把**启用的、合法的 Streamable HTTP 条目**同步过去；
+// stdio 与已废弃的 SSE 如实只登记（宿主的 agent 侧对它们没有通道，见 `core-agent/src/mcp.rs`
+// 文件头），界面上说明白，不假装已生效。手写在 `mcp.json` 里、名字不在登记表中的条目
+// **一个字节都不动**。
+
+/// 登记表文件名（与 `routing.json` / `mcp.json` 同目录）。
+pub const SERVERS_FILE: &str = "mcp-servers.json";
+
+/// 登记表落点：`<exe 根>/config/ai/mcp-servers.json`。
+pub fn servers_path(root: &Path) -> PathBuf {
+    crate::paths::config_write_path(root, "ai", SERVERS_FILE)
+}
+
+/// 目标 URL 是不是**本机回环**（与 `core-agent/src/mcp.rs` 同一判据）。
+fn mcp_is_loopback(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let Some((_, rest)) = lower.split_once("://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?']).next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let host = if let Some(inner) = host.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("")
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// 明文 `http://` 只放行本机（远端 http 会把 headers 里的凭据明文发出去）。
+fn url_allowed(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return true;
+    }
+    lower.starts_with("http://") && mcp_is_loopback(url)
+}
+
+/// 一条 `mcpServers` 条目的授权方式：`static`（默认，用 headers）/ `oauth`。
+///
+/// 返回 `None` 表示写错了 `auth` —— 该条目跳过，不按 `static` 静默处理。
+fn parse_auth(entry: &Value) -> Option<bool> {
+    match entry.get("auth") {
+        None | Some(Value::Null) => Some(false),
+        Some(Value::String(text)) => {
+            let text = text.trim();
+            if text.is_empty() || text.eq_ignore_ascii_case("static") {
+                Some(false)
+            } else if text.eq_ignore_ascii_case("oauth") {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        Some(_) => None,
+    }
+}
+
+
+/// 一条 `mcpServers` 条目的传输方式。
+/// 与 `core-agent/src/mcp.rs` 的判据同口径：有 `command` ⇒ stdio；否则看 `url`，
+/// `type: "sse"` 是已废弃的双端点传输（我们不连，只登记）。
+fn server_transport(entry: &Value) -> &'static str {    let has_command = entry
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|text| !text.is_empty());
+    if has_command {
+        return "stdio";
+    }
+    let kind = entry
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if kind == "sse" {
+        return "sse";
+    }
+    "http"
+}
+
+/// 一条登记条目能不能真的被 agent 连上（`http` = Streamable HTTP，且 url 合法）。
+fn server_valid(entry: &Value) -> (bool, String) {
+    let transport = server_transport(entry);
+    match transport {
+        "http" => {
+            let url = entry
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if url.is_empty() {
+                return (false, "缺少 url".to_string());
+            }
+            if !url_allowed(url) {
+                return (
+                    false,
+                    "只接受 https（明文 http 仅限本机 localhost / 127.0.0.1）".to_string(),
+                );
+            }
+            if parse_auth(entry).is_none() {
+                return (false, "auth 只认 \"static\" / \"oauth\"".to_string());
+            }
+            (true, String::new())
+        }
+        "stdio" => (
+            false,
+            "stdio 服务器由 agent 从项目 .mcp.json 加载（需信任确认），这里只登记".to_string(),
+        ),
+        _ => (false, "SSE（已废弃的双端点传输）当前不连接，只登记".to_string()),
+    }
+}
+
+/// 读登记表：`[{ name, enabled, transport, valid, reason, config }]`。
+///
+/// 坏文件 / 坏条目只丢自己（与插件市场索引同一条纪律），绝不 panic。
+fn registry_entries(root: &Path) -> Vec<Value> {
+    let text = std::fs::read_to_string(servers_path(root)).unwrap_or_default();
+    let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    let Some(map) = parsed.get("servers").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let enabled_map = parsed.get("enabled").and_then(Value::as_object);
+    let mut names: Vec<&String> = map.keys().collect();
+    names.sort();
+    names
+        .into_iter()
+        .map(|name| {
+            let entry = map.get(name).cloned().unwrap_or(Value::Null);
+            let (valid, reason) = server_valid(&entry);
+            let enabled = enabled_map
+                .and_then(|flags| flags.get(name))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            json!({
+                "name": name,
+                "enabled": enabled,
+                "transport": server_transport(&entry),
+                "valid": valid,
+                "reason": reason,
+                "config": entry,
+            })
+        })
+        .collect()
+}
+
+fn write_registry(root: &Path, entries: &[Value]) -> Result<(), String> {
+    let mut servers = serde_json::Map::new();
+    let mut enabled = serde_json::Map::new();
+    for entry in entries {
+        let Some(name) = entry.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        servers.insert(
+            name.to_string(),
+            entry.get("config").cloned().unwrap_or(json!({})),
+        );
+        enabled.insert(
+            name.to_string(),
+            json!(entry.get("enabled").and_then(Value::as_bool).unwrap_or(true)),
+        );
+    }
+    let text = serde_json::to_string_pretty(&json!({
+        "servers": Value::Object(servers),
+        "enabled": Value::Object(enabled),
+    }))
+    .map_err(|error| format!("序列化 MCP 服务器失败：{error}"))?;
+    let path = servers_path(root);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("创建配置目录失败（{}）：{error}", parent.display()))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text)
+        .map_err(|error| format!("写不进 {}：{error}", tmp.display()))?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|error| format!("替换 {} 失败：{error}", path.display()))?;
+    Ok(())
+}
+
+/// 把启用的、合法的 Streamable HTTP 条目同步进 `config/ai/mcp.json`。
+///
+/// 保留 `mcp.json` 里名字不在登记表中的手写条目；登记表里停用 / 非法 / 非 HTTP 的
+/// 条目不写入（并且会把同名的旧写入摘掉 —— 那是我们自己放进去的）。
+/// 条目一个都没有时**删掉** `mcp.json`? 不 —— 只在原本存在时才回写，避免凭空造文件。
+fn sync_remote(root: &Path) -> Result<(), String> {
+    let entries = registry_entries(root);
+    let managed: Vec<String> = entries
+        .iter()
+        .filter_map(|entry| entry.get("name").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let path = remote_file(root);
+    let existing: Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or(Value::Null);
+    let hand_written: Vec<Value> = existing
+        .get("servers")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| {
+                    let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                    !managed.iter().any(|managed| managed == name)
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut servers: Vec<Value> = Vec::new();
+    for entry in &entries {
+        let enabled = entry.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        let valid = entry.get("valid").and_then(Value::as_bool).unwrap_or(false);
+        if !enabled || !valid {
+            continue;
+        }
+        let config = entry.get("config").cloned().unwrap_or(json!({}));
+        let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
+        let Some(auth) = parse_auth(&config) else {
+            continue;
+        };
+        let mut item = serde_json::Map::new();
+        item.insert("name".to_string(), json!(name));
+        item.insert(
+            "url".to_string(),
+            config.get("url").cloned().unwrap_or(json!("")),
+        );
+        if let Some(headers) = config.get("headers") {
+            item.insert("headers".to_string(), headers.clone());
+        }
+        if auth {
+            item.insert("auth".to_string(), json!("oauth"));
+        }
+        servers.push(Value::Object(item));
+    }
+    servers.extend(hand_written);
+    if servers.is_empty() && !path.exists() {
+        return Ok(());
+    }
+    let text = serde_json::to_string_pretty(&json!({ "servers": servers }))
+        .map_err(|error| format!("序列化 mcp.json 失败：{error}"))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("创建配置目录失败（{}）：{error}", parent.display()))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text)
+        .map_err(|error| format!("写不进 {}：{error}", tmp.display()))?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|error| format!("替换 {} 失败：{error}", path.display()))?;
+    Ok(())
+}
+
+/// 登记表的界面快照（JSON 文本）：`{ok, servers[], error}`。
+pub fn servers_json(root: &Path) -> String {
+    json!({
+        "ok": true,
+        "servers": registry_entries(root),
+        "error": "",
+    })
+    .to_string()
+}
+
+/// 登记表写请求：`action` = `save`（粘贴 `mcpServers` JSON）/ `toggle` / `delete`。
+pub fn servers_save(root: &Path, request: &Value) -> Result<(), String> {
+    let action = request
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("save");
+    let mut entries = registry_entries(root);
+    match action {
+        "save" => {
+            let pasted = request
+                .get("pasted")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "缺少 pasted（粘贴的 mcpServers JSON 文本）".to_string())?;
+            let parsed: Value = serde_json::from_str(pasted)
+                .map_err(|error| format!("不是合法 JSON：{error}"))?;
+            let map = parsed
+                .get("mcpServers")
+                .and_then(Value::as_object)
+                .or_else(|| parsed.as_object())
+                .ok_or_else(|| "需要 { \"mcpServers\": { \"名字\": { … } } } 结构".to_string())?;
+            if map.is_empty() {
+                return Err("mcpServers 里一条服务器都没有".to_string());
+            }
+            for (name, config) in map {
+                if !config.is_object() {
+                    return Err(format!("服务器 {name} 必须是 JSON 对象"));
+                }
+                let fresh = json!({
+                    "name": name,
+                    "enabled": entries
+                        .iter()
+                        .find(|entry| entry.get("name").and_then(Value::as_str) == Some(name.as_str()))
+                        .and_then(|entry| entry.get("enabled"))
+                        .cloned()
+                        .unwrap_or(json!(true)),
+                    "config": config.clone(),
+                });
+                match entries
+                    .iter_mut()
+                    .find(|entry| entry.get("name").and_then(Value::as_str) == Some(name.as_str()))
+                {
+                    Some(existing) => *existing = fresh,
+                    None => entries.push(fresh),
+                }
+            }
+        }
+        "toggle" => {
+            let name = request
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .ok_or_else(|| "缺少要切换的服务器 name".to_string())?;
+            let enabled = request
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let Some(entry) = entries
+                .iter_mut()
+                .find(|entry| entry.get("name").and_then(Value::as_str) == Some(name))
+            else {
+                return Err(format!("没有登记过名为 {name} 的服务器"));
+            };
+            if let Value::Object(object) = entry {
+                object.insert("enabled".to_string(), json!(enabled));
+            }
+        }
+        "delete" => {
+            let name = request
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .ok_or_else(|| "缺少要删除的服务器 name".to_string())?;
+            entries.retain(|entry| entry.get("name").and_then(Value::as_str) != Some(name));
+        }
+        other => return Err(format!("未知操作 {other}（只支持 save / toggle / delete）")),
+    }
+    // 写盘前按名字重算 transport / valid，避免把上一轮的陈旧判据写回去。
+    for entry in entries.iter_mut() {
+        let config = entry.get("config").cloned().unwrap_or(json!({}));
+        let (valid, reason) = server_valid(&config);
+        if let Value::Object(object) = entry {
+            object.insert("transport".to_string(), json!(server_transport(&config)));
+            object.insert("valid".to_string(), json!(valid));
+            object.insert("reason".to_string(), json!(reason));
+        }
+    }
+    write_registry(root, &entries)?;
+    sync_remote(root)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

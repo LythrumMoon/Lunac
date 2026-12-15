@@ -1253,6 +1253,174 @@ pub fn delete_json(root: &Path, key: &str) -> String {
     }
 }
 
+// ── 外部标准技能（SKILL.md / .cursor/rules/*.mdc）─────────────────────
+//
+// 用户已经有自己的一套技能文件（Claude Code 的 `SKILL.md`、Cursor 的
+// `.cursor/rules/*.mdc`）。这里**不改写原格式**、也不把正文搬进技能目录，
+// 只登记「这个路径是一条外部技能」，并把它的路径、类型与解析出来的
+// `name` / `description` 记进 `config/ai/external-skills.json`。
+//
+// 为什么只登记而不自动加载：外部文件是用户自己的资产，我们既不该复制一份
+// （两份真相必然分叉），也不该静默把它变成 agent 的注入指令 —— 登记让用户
+// 在界面上看清「我关联了哪些外部技能」，正文查看走只读路径。
+
+/// 外部技能登记表文件名（与 `routing.json` / `mcp.json` 同目录）。
+pub const EXTERNAL_FILE: &str = "external-skills.json";
+
+/// 外部技能路径上限（挡住把整段 base64 塞进路径）。
+const MAX_EXTERNAL_PATH_CHARS: usize = 1024;
+
+pub fn external_path(root: &Path) -> PathBuf {
+    crate::paths::config_write_path(root, "ai", EXTERNAL_FILE)
+}
+
+/// 路径形态判据：`SKILL.md`（任意位置）或 `*.mdc` / `.cursor/rules/` 下。
+fn external_kind(path: &str) -> &'static str {
+    let lower = path.to_ascii_lowercase().replace('\\', "/");
+    let file = lower.rsplit('/').next().unwrap_or("");
+    if file == "skill.md" {
+        return "skill-md";
+    }
+    if file.ends_with(".mdc") {
+        return "cursor-mdc";
+    }
+    if lower.contains("/.cursor/rules/") {
+        return "cursor-mdc";
+    }
+    "unknown"
+}
+
+/// 读一份外部文件的 frontmatter（只读；读不到就回空值，绝不报错）。
+fn external_meta(path: &Path) -> (String, String) {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(_) => return (String::new(), String::new()),
+    };
+    let meta = frontmatter(text.trim_start_matches('\u{feff}'));
+    (meta.name, meta.description)
+}
+
+fn external_entries(root: &Path) -> Vec<Value> {
+    let text = std::fs::read_to_string(external_path(root)).unwrap_or_default();
+    let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    let Some(items) = parsed.get("skills").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let path = item.get("path").and_then(Value::as_str)?.trim().to_string();
+            if path.is_empty() {
+                return None;
+            }
+            let (name, description) = external_meta(Path::new(&path));
+            Some(json!({
+                "path": path,
+                "kind": external_kind(&path),
+                "exists": Path::new(&path).is_file(),
+                "name": if name.is_empty() {
+                    item.get("name").and_then(Value::as_str).unwrap_or("").to_string()
+                } else {
+                    name
+                },
+                "description": if description.is_empty() {
+                    item.get("description").and_then(Value::as_str).unwrap_or("").to_string()
+                } else {
+                    description
+                },
+            }))
+        })
+        .collect()
+}
+
+fn write_external(root: &Path, entries: &[Value]) -> Result<(), String> {
+    let items: Vec<Value> = entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "path": entry.get("path").cloned().unwrap_or(json!("")),
+                "name": entry.get("name").cloned().unwrap_or(json!("")),
+                "description": entry.get("description").cloned().unwrap_or(json!("")),
+            })
+        })
+        .collect();
+    let text = serde_json::to_string_pretty(&json!({ "skills": items }))
+        .map_err(|error| format!("序列化外部技能失败：{error}"))?;
+    let path = external_path(root);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("创建配置目录失败（{}）：{error}", parent.display()))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text)
+        .map_err(|error| format!("写不进 {}：{error}", tmp.display()))?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|error| format!("替换 {} 失败：{error}", path.display()))?;
+    Ok(())
+}
+
+/// 外部技能登记表快照：`{ok, skills[], error}`。
+pub fn external_json(root: &Path) -> String {
+    json!({ "ok": true, "skills": external_entries(root), "error": "" }).to_string()
+}
+
+/// 写请求：`action` = `add`（登记一条路径）/ `delete`。
+pub fn external_save(root: &Path, request: &Value) -> Result<(), String> {
+    let action = request
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("add");
+    let mut entries = external_entries(root);
+    match action {
+        "add" => {
+            let raw = request
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if raw.is_empty() {
+                return Err("缺少要关联的路径".to_string());
+            }
+            if raw.chars().count() > MAX_EXTERNAL_PATH_CHARS {
+                return Err("路径太长".to_string());
+            }
+            let kind = external_kind(&raw);
+            if kind == "unknown" {
+                return Err(
+                    "只接受 SKILL.md 或 .cursor/rules/*.mdc（标准外部技能路径）".to_string()
+                );
+            }
+            let path = Path::new(&raw);
+            if !path.is_file() {
+                return Err(format!("文件不存在或不可读：{raw}"));
+            }
+            if entries
+                .iter()
+                .any(|entry| entry.get("path").and_then(Value::as_str) == Some(raw.as_str()))
+            {
+                return Ok(());
+            }
+            let (name, description) = external_meta(path);
+            entries.push(json!({ "path": raw, "name": name, "description": description }));
+        }
+        "delete" => {
+            let raw = request
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if raw.is_empty() {
+                return Err("缺少要移除的路径".to_string());
+            }
+            entries.retain(|entry| entry.get("path").and_then(Value::as_str) != Some(raw.as_str()));
+        }
+        other => return Err(format!("未知操作 {other}（只支持 add / delete）")),
+    }
+    write_external(root, &entries)
+}
+
 /// 清空隐藏清单（「恢复默认技能」）：`{ ok, key, restored, error }`。
 ///
 /// `restored` = 本次恢复的条数（0 表示本来就没有隐藏项，仍然 `ok`，幂等）。

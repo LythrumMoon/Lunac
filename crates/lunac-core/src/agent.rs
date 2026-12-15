@@ -114,6 +114,9 @@ pub struct ModelRoutingConfig {
     pub fallback_chain: Vec<String>,
     #[serde(default)]
     pub budget: RoutingBudget,
+    /// 力工（`balanced` 槽位）免深度思考：开着时执行类请求不带思考预算。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_no_thinking: Option<bool>,
 }
 
 impl ModelRoutingConfig {
@@ -124,6 +127,7 @@ impl ModelRoutingConfig {
             || !self.fallback_chain.is_empty()
             || self.budget.max_cost_cny.is_some()
             || self.budget.max_tokens.is_some()
+            || self.worker_no_thinking.is_some()
     }
 }
 

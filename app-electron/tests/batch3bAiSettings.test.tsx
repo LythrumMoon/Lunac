@@ -104,6 +104,15 @@ beforeEach(() => {
       if (url.includes("/api/ai/packs")) {
         return json({ ok: true, packs: { ok: true, packs: [] } });
       }
+      if (url.includes("/api/ai/abilities")) {
+        return json({ ok: true, abilities: { ok: true, abilities: [] } });
+      }
+      if (url.includes("/api/ai/mcp-servers")) {
+        return json({ ok: true, servers: { ok: true, servers: [] } });
+      }
+      if (url.includes("/api/ai/external-skills")) {
+        return json({ ok: true, skills: { ok: true, skills: [] } });
+      }
       if (url.includes("/api/ai/pricing")) {
         return json({ ok: true, state: { path: "D:/Lunac/config/pricing.json", text: "{}" } });
       }
@@ -236,7 +245,7 @@ describe("Batch 3B embedded AI settings", () => {
     expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("保留这段对话");
   });
 
-  it("renders all six tabs with clean section bars and no boxed category cards", async () => {
+  it("renders all five tabs with clean section bars and no boxed category cards", async () => {
     render(<WindowRouter kind="chat" />);
     fireEvent.click(await screen.findByRole("button", { name: "AI 设置" }));
     const dialog = await screen.findByRole("dialog", { name: "AI 设置" });
@@ -244,14 +253,16 @@ describe("Batch 3B embedded AI settings", () => {
 
     expect(screen.getByText("保存到 config/ai.json ; 点一行切换当前模型，下一回合生效。")).toBeTruthy();
 
-    fireEvent.click(settings.getByRole("button", { name: "工具" }));
-    expect(screen.getByText("内置工具与权限")).toBeTruthy();
-    expect(screen.getByText("关掉一个工具就是把它加进黑名单：请求里不再出现（缓存不易失效）。「保存并生效」之后 AI 才看到新清单。")).toBeTruthy();
-    expect(document.querySelector(".lunac-settings-section")).toBeNull();
+    // 导航精简为 5 项：模型 / 能力 / 人格 / 用量与成本 / 认知与演进。
+    expect(settings.queryByRole("button", { name: "工具" })).toBeNull();
+    expect(settings.queryByRole("button", { name: "能力与技能" })).toBeNull();
 
-    fireEvent.click(settings.getByRole("button", { name: "能力与技能" }));
+    fireEvent.click(settings.getByRole("button", { name: "能力" }));
+    expect(screen.getByText("能力 = 技能 + 工具 + 记忆的组合单元：一张能力卡片就是一组能一起干活的技能、 工具与它自己的记忆命名空间。")).toBeTruthy();
     expect(screen.getByText("CapabilityPack abi: 3")).toBeTruthy();
-    expect(screen.getByText("D:/Lunac/extensions")).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "技能" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "工具与 MCP" })).toBeTruthy();
+    expect(document.querySelector(".lunac-settings-section")).toBeNull();
 
     fireEvent.click(settings.getByRole("button", { name: "人格" }));
     expect(screen.getByText("共 1 个人格")).toBeTruthy();
@@ -264,6 +275,26 @@ describe("Batch 3B embedded AI settings", () => {
     expect(screen.getByText("认知图谱与混合检索状态")).toBeTruthy();
     expect(screen.getByText("人类主权提案审批")).toBeTruthy();
     expect(screen.getByText("自举演进模式（实验性，默认关闭）")).toBeTruthy();
+  });
+
+  it("folds tools and skills into three capability sub-tabs with external SKILL.md and MCP entry", async () => {
+    render(<WindowRouter kind="chat" />);
+    fireEvent.click(await screen.findByRole("button", { name: "AI 设置" }));
+    const dialog = await screen.findByRole("dialog", { name: "AI 设置" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "能力" }));
+
+    // 技能子页签：内置技能 + 外部标准技能导入入口。
+    fireEvent.click(screen.getByRole("tab", { name: "技能" }));
+    expect(screen.getByText("外部标准技能（SKILL.md / .mdc）")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "导入 / 关联外部技能" })).toBeTruthy();
+    expect(screen.getByText("D:/Lunac/extensions")).toBeTruthy();
+
+    // 工具与 MCP 子页签：内置工具按黑名单保存 + 外置 MCP 服务器粘贴入口。
+    fireEvent.click(screen.getByRole("tab", { name: "工具与 MCP" }));
+    expect(screen.getByText("内置工具与权限")).toBeTruthy();
+    expect(screen.getByText("关掉一个工具就是把它加进黑名单：请求里不再出现（缓存不易失效）。「保存并生效」之后 AI 才看到新清单。")).toBeTruthy();
+    expect(screen.getByText("外置工具 / MCP 服务器")).toBeTruthy();
+    expect(screen.getByLabelText("mcpServers JSON")).toBeTruthy();
   });
 
   it("distills recent sessions from the mind pane and refreshes proposals and stats", async () => {

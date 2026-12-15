@@ -68,6 +68,9 @@ pub struct CapabilityPack {
     pub tools: Vec<PackToolSpec>,
     #[serde(default)]
     pub skills: Vec<PackSkillSpec>,
+    /// 这台能力糅合的记忆命名空间标签（`capability` = 技能 + 工具 + 记忆的组合单元）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory_namespaces: Vec<String>,
     #[serde(default)]
     pub dependencies: Vec<PackDepSpec>,
 }
@@ -930,6 +933,173 @@ pub fn list_packs_json(root: &Path) -> String {
             })
     });
     json!({ "ok": true, "packs": packs, "error": "" }).to_string()
+}
+
+// ── 「编排 / 新建能力」：用户自组的能力组合（`config/ai/abilities.json`）──
+//
+// 一条能力 = 技能 + 工具 + 记忆命名空间的组合单元。能力包是「装进来的」，
+// 这里是「自己拼的」：勾选已有技能 / 工具 / 记忆命名空间标签，落盘成一条组合。
+// 它不改动任何技能 / 工具文件，只登记这层组合关系（与外部技能登记表同一条纪律：
+// 用户资产原样保留，不复制、不改写）。
+
+/// 自组能力组合的落盘文件名（与 `routing.json` / `mcp.json` 同目录）。
+pub const ABILITIES_FILE: &str = "abilities.json";
+
+/// 单条组合最多勾多少项（界面是标签勾选，不该无限长）。
+const MAX_ABILITY_ITEMS: usize = 64;
+/// 单条组合名字最长多少字符。
+const MAX_ABILITY_NAME_CHARS: usize = 64;
+
+pub fn abilities_path(root: &Path) -> PathBuf {
+    paths::config_write_path(root, "ai", ABILITIES_FILE)
+}
+
+fn ability_entries(root: &Path) -> Vec<Value> {
+    let text = fs::read_to_string(abilities_path(root)).unwrap_or_default();
+    let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    let Some(items) = parsed.get("abilities").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let id = item.get("id").and_then(Value::as_str)?.trim().to_string();
+            if id.is_empty() {
+                return None;
+            }
+            let list = |key: &str| -> Vec<String> {
+                item.get(key)
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|entry| entry.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            Some(json!({
+                "id": id,
+                "name": item.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                "description": item
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                "skills": list("skills"),
+                "tools": list("tools"),
+                "memoryNamespaces": list("memoryNamespaces"),
+            }))
+        })
+        .collect()
+}
+
+fn write_abilities(root: &Path, entries: &[Value]) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(&json!({ "abilities": entries }))
+        .map_err(|error| format!("序列化能力组合失败：{error}"))?;
+    let path = abilities_path(root);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("创建配置目录失败（{}）：{error}", parent.display()))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, text).map_err(|error| format!("写不进 {}：{error}", tmp.display()))?;
+    fs::rename(&tmp, &path).map_err(|error| format!("替换 {} 失败：{error}", path.display()))?;
+    Ok(())
+}
+
+/// 能力组合快照：`{ok, abilities[], error}`。
+pub fn abilities_json(root: &Path) -> String {
+    json!({ "ok": true, "abilities": ability_entries(root), "error": "" }).to_string()
+}
+
+/// 写请求：`action` = `save`（新建 / 覆盖一条组合）/ `delete`。
+pub fn abilities_save(root: &Path, request: &Value) -> Result<(), String> {
+    let action = request
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("save");
+    let mut entries = ability_entries(root);
+    match action {
+        "save" => {
+            let name = request
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if name.is_empty() {
+                return Err("能力名称不能为空".to_string());
+            }
+            if name.chars().count() > MAX_ABILITY_NAME_CHARS {
+                return Err(format!("能力名称过长（上限 {MAX_ABILITY_NAME_CHARS} 字符）"));
+            }
+            let collect = |key: &str| -> Vec<String> {
+                request
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        let mut out: Vec<String> = Vec::new();
+                        for item in items {
+                            let Some(text) = item.as_str().map(str::trim) else {
+                                continue;
+                            };
+                            if !text.is_empty() && !out.iter().any(|entry| entry == text) {
+                                out.push(text.to_string());
+                            }
+                            if out.len() >= MAX_ABILITY_ITEMS {
+                                break;
+                            }
+                        }
+                        out
+                    })
+                    .unwrap_or_default()
+            };
+            let skills = collect("skills");
+            let tools = collect("tools");
+            let memory_namespaces = collect("memoryNamespaces");
+            if skills.is_empty() && tools.is_empty() && memory_namespaces.is_empty() {
+                return Err("至少要勾选一个技能、工具或记忆命名空间".to_string());
+            }
+            let id = request
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("ability-{}", next_tx()));
+            let fresh = json!({
+                "id": id,
+                "name": name,
+                "description": request
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                "skills": skills,
+                "tools": tools,
+                "memoryNamespaces": memory_namespaces,
+            });
+            match entries
+                .iter_mut()
+                .find(|entry| entry.get("id").and_then(Value::as_str) == Some(id.as_str()))
+            {
+                Some(existing) => *existing = fresh,
+                None => entries.push(fresh),
+            }
+        }
+        "delete" => {
+            let id = request
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .ok_or_else(|| "缺少要删除的能力 id".to_string())?;
+            entries.retain(|entry| entry.get("id").and_then(Value::as_str) != Some(id));
+        }
+        other => return Err(format!("未知操作 {other}（只支持 save / delete）")),
+    }
+    write_abilities(root, &entries)
 }
 
 /// 诊断 / 单测用：返回 `pack:<id>:` 前缀下的节点数与边数（表不存在时为 0）。

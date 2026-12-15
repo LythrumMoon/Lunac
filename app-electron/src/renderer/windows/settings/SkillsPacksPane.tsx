@@ -29,6 +29,14 @@ export interface CapabilityPackEntry {
   edges?: number;
 }
 
+export interface ExternalSkillEntry {
+  path: string;
+  kind: string;
+  exists: boolean;
+  name?: string;
+  description?: string;
+}
+
 export interface SkillsPacksPaneProps {
   skills?: SkillEntry[];
   packs?: CapabilityPackEntry[];
@@ -39,10 +47,15 @@ export interface SkillsPacksPaneProps {
   onSkillRead?: (key: string) => Promise<string>;
   onSkillDelete?: (key: string) => void | Promise<void>;
   onSkillAdd?: () => void;
+  /** 外部标准技能（SKILL.md / .cursor/rules/*.mdc）的登记表。 */
+  externalSkills?: ExternalSkillEntry[];
+  onExternalSkillAdd?: (path: string) => void | Promise<void>;
+  onExternalSkillDelete?: (path: string) => void | Promise<void>;
 }
 
 const EMPTY_SKILLS: SkillEntry[] = [];
 const EMPTY_PACKS: CapabilityPackEntry[] = [];
+const EMPTY_EXTERNAL: ExternalSkillEntry[] = [];
 
 export function SkillsPacksPane({
   skills = EMPTY_SKILLS,
@@ -54,6 +67,9 @@ export function SkillsPacksPane({
   onSkillRead,
   onSkillDelete,
   onSkillAdd,
+  externalSkills = EMPTY_EXTERNAL,
+  onExternalSkillAdd,
+  onExternalSkillDelete,
 }: SkillsPacksPaneProps) {
   const [packPath, setPackPath] = useState("");
   const [installing, setInstalling] = useState(false);
@@ -61,6 +77,23 @@ export function SkillsPacksPane({
   const [viewing, setViewing] = useState<SkillEntry | null>(null);
   const [viewingText, setViewingText] = useState("");
   const [viewingLoading, setViewingLoading] = useState(false);
+  const [externalPath, setExternalPath] = useState("");
+  const [externalMessage, setExternalMessage] = useState("");
+
+  const linkExternal = async () => {
+    const path = externalPath.trim();
+    if (!path) {
+      return;
+    }
+    setExternalMessage("");
+    try {
+      await onExternalSkillAdd?.(path);
+      setExternalPath("");
+      setExternalMessage("外部技能已关联");
+    } catch (error) {
+      setExternalMessage(error instanceof Error ? error.message : "关联失败");
+    }
+  };
 
   const install = async () => {
     const dir = packPath.trim();
@@ -97,7 +130,7 @@ export function SkillsPacksPane({
   };
 
   return (
-    <section className="lunac-settings-pane" aria-label="能力与技能">
+    <section className="lunac-settings-pane" aria-label="技能">
       <div className="lunac-settings-section-bar">
         <span>能力包</span>
         <span className="lunac-settings-section-bar__count">CapabilityPack abi: 3</span>
@@ -216,6 +249,73 @@ export function SkillsPacksPane({
           ))}
         </ul>
       )}
+
+      <div className="lunac-settings-section-bar">
+        <span>外部标准技能（SKILL.md / .mdc）</span>
+        <span className="lunac-settings-section-bar__count">{externalSkills.length}</span>
+      </div>
+      <div className="lunac-settings-inline">
+        <input
+          className="lunac-settings-grow"
+          aria-label="外部技能路径"
+          value={externalPath}
+          placeholder="SKILL.md 或 .cursor/rules/*.mdc 的完整路径"
+          onChange={(event) => setExternalPath(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              void linkExternal();
+            }
+          }}
+        />
+        <button
+          type="button"
+          className="lunac-settings-button lunac-settings-button--primary"
+          disabled={!externalPath.trim()}
+          onClick={() => void linkExternal()}
+        >
+          导入 / 关联外部技能
+        </button>
+      </div>
+      <p className="lunac-settings-hint">
+        按标准路径登记外部技能，不改写原文件格式；正文仍留在你自己的仓库里。
+      </p>
+      {externalSkills.length === 0 ? (
+        <div className="lunac-settings-empty">还没有关联外部标准技能。</div>
+      ) : (
+        <ul className="lunac-skill-list" aria-label="外部技能列表">
+          {externalSkills.map((entry) => (
+            <li
+              key={entry.path}
+              className="lunac-skill-row"
+              data-valid={entry.exists ? "true" : "false"}
+            >
+              <div className="lunac-skill-row__main">
+                <span className="lunac-skill-row__title">
+                  {entry.name || entry.path.split(/[\\/]/).pop() || entry.path}
+                  <span className="lunac-settings-badge">
+                    {entry.kind === "cursor-mdc" ? ".mdc" : "SKILL.md"}
+                  </span>
+                  {entry.exists ? null : <span className="lunac-settings-badge">文件缺失</span>}
+                </span>
+                <span className="lunac-skill-row__desc">{entry.description ?? ""}</span>
+                <span className="lunac-settings-path">{entry.path}</span>
+              </div>
+              <button
+                type="button"
+                className="lunac-settings-button lunac-settings-button--danger"
+                onClick={() => void onExternalSkillDelete?.(entry.path)}
+              >
+                移除
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {externalMessage ? (
+        <div className="lunac-settings-note" role="status">
+          {externalMessage}
+        </div>
+      ) : null}
 
       {viewing ? (
         <div className="lunac-v2-modal-backdrop lunac-settings-modal" onClick={() => setViewing(null)}>

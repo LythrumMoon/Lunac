@@ -92,54 +92,45 @@ afterEach(() => {
 });
 
 describe("RoutingPane", () => {
-  it("edits tiers, reorders the failover chain and budget through custom listboxes", async () => {
+  it("starts in single-model mode with the three role slots folded away", async () => {
+    render(<RoutingPane models={MODELS} />);
+    await waitFor(() => expect(screen.getByText("尚未保存") as HTMLElement).toBeTruthy());
+
+    // 单模型模式：三槽配置不渲染，页面只剩预算与降级链。
+    expect(screen.getByRole("button", { name: "单模型（全跟随当前）" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "角色分级路由" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /规划 \/ 深度（Architect）模型/ })).toBeNull();
+  });
+
+  it("switches to role-tiered routing and edits all three role slots", async () => {
     const onSaved = vi.fn();
     render(<RoutingPane models={MODELS} onSaved={onSaved} />);
-    await waitFor(() =>
-      expect(screen.getByText("尚未保存") as HTMLElement).toBeTruthy(),
-    );
+    await waitFor(() => expect(screen.getByText("尚未保存") as HTMLElement).toBeTruthy());
 
-    // 轻快档：从「跟随当前模型」改为已保存的 Lunac Pro。
-    fireEvent.click(screen.getByRole("button", { name: "轻快档模型" }));
-    fireEvent.click(screen.getByRole("option", { name: "Lunac Pro" }));
-    expect(
-      (screen.getByRole("button", { name: "轻快档模型" }) as HTMLButtonElement).textContent,
-    ).toContain("Lunac Pro");
+    fireEvent.click(screen.getByRole("button", { name: "角色分级路由" }));
 
-    // 降级链：先添加 Lunac Pro，再添加 DeepSeek Chat，然后把后者上移成第一优先级。
-    fireEvent.click(screen.getByRole("button", { name: "添加降级模型" }));
+    // 三个角色槽按「规划 / 力工 / 杂活」展开。
+    const planner = screen.getByRole("button", { name: "规划 / 深度（Architect）模型" });
+    const worker = screen.getByRole("button", { name: "力工 / 执行（Worker）模型" });
+    expect(planner).toBeTruthy();
+    expect(worker).toBeTruthy();
+    expect(screen.getByRole("button", { name: "后台杂活（Utility）模型" })).toBeTruthy();
+
+    // 规划槽选 Lunac Pro，力工槽选 DeepSeek Chat。
+    fireEvent.click(planner);
     fireEvent.click(screen.getByRole("option", { name: "Lunac Pro" }));
-    fireEvent.click(screen.getByRole("button", { name: "添加降级模型" }));
+    fireEvent.click(worker);
     fireEvent.click(screen.getByRole("option", { name: "DeepSeek Chat" }));
-    expect(screen.getByRole("list", { name: "容灾降级链" }).textContent).toContain("DeepSeek Chat");
+    expect(
+      (screen.getByRole("button", { name: "力工 / 执行（Worker）模型" }) as HTMLButtonElement)
+        .textContent,
+    ).toContain("DeepSeek Chat");
 
-    fireEvent.click(screen.getByRole("button", { name: "上移 DeepSeek Chat" }));
-    const chainRows = Array.from(
-      document.querySelectorAll(".lunac-routing-chain__row .lunac-routing-chain__label"),
-    ).map((node) => node.textContent);
-    expect(chainRows).toEqual(["DeepSeek Chat", "Lunac Pro"]);
-
-    // 移除后只剩一个，验证链的增删不会出现重复项。
-    fireEvent.click(screen.getByRole("button", { name: "移除 Lunac Pro" }));
-    const remaining = Array.from(
-      document.querySelectorAll(".lunac-routing-chain__row .lunac-routing-chain__label"),
-    ).map((node) => node.textContent);
-    expect(remaining).toEqual(["DeepSeek Chat"]);
-
-    // 再把 Lunac Pro 加回来，保存时仍按当前顺序提交。
-    fireEvent.click(screen.getByRole("button", { name: "添加降级模型" }));
-    fireEvent.click(screen.getByRole("option", { name: "Lunac Pro" }));
-    const ordered = Array.from(
-      document.querySelectorAll(".lunac-routing-chain__row .lunac-routing-chain__label"),
-    ).map((node) => node.textContent);
-    expect(ordered).toEqual(["DeepSeek Chat", "Lunac Pro"]);
-
-    fireEvent.change(screen.getByLabelText("单会话金额上限（元 CNY）"), {
-      target: { value: "5.5" },
-    });
-    fireEvent.change(screen.getByLabelText("单会话词元上限（Tokens）"), {
-      target: { value: "120000" },
-    });
+    // 力工免深度思考开关。
+    const noThinking = screen.getByRole("checkbox", { name: "力工免深度思考" }) as HTMLInputElement;
+    expect(noThinking.checked).toBe(false);
+    fireEvent.click(noThinking);
+    expect(noThinking.checked).toBe(true);
 
     fireEvent.click(screen.getByRole("button", { name: "保存路由与预算" }));
     expect(await screen.findByText("已保存，下一回合生效。")).toBeTruthy();
@@ -147,13 +138,61 @@ describe("RoutingPane", () => {
     await waitFor(() => expect(posted).not.toBeNull());
     expect(posted).toEqual({
       routing: {
-        tiers: { fast: "m1" },
-        fallbackChain: ["m2", "m1"],
-        budget: { maxCostCny: 5.5, maxTokens: 120000 },
+        tiers: { deep: "m1", balanced: "m2" },
+        fallbackChain: [],
+        budget: {},
+        workerNoThinking: true,
       },
     });
     expect(onSaved).toHaveBeenCalledTimes(1);
     expect(document.querySelector("select")).toBeNull();
+  });
+
+  it("reorders the capsule failover chain and saves budget through the fold panel", async () => {
+    render(<RoutingPane models={MODELS} />);
+    await waitFor(() => expect(screen.getByText("尚未保存") as HTMLElement).toBeTruthy());
+
+    // 容灾与预算折叠区默认展开，且写明了触发条件。
+    expect(screen.getAllByText(/429 \/ 5xx \/ 超时/).length).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "添加降级模型" }));
+    fireEvent.click(screen.getByRole("option", { name: "Lunac Pro" }));
+    fireEvent.click(screen.getByRole("button", { name: "添加降级模型" }));
+    fireEvent.click(screen.getByRole("option", { name: "DeepSeek Chat" }));
+
+    const chainCapsules = () =>
+      Array.from(document.querySelectorAll(".lunac-routing-chaincaps__label")).map(
+        (node) => node.textContent,
+      );
+    expect(chainCapsules()).toEqual(["Lunac Pro", "DeepSeek Chat"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "上移 DeepSeek Chat" }));
+    expect(chainCapsules()).toEqual(["DeepSeek Chat", "Lunac Pro"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "移除 Lunac Pro" }));
+    expect(chainCapsules()).toEqual(["DeepSeek Chat"]);
+
+    fireEvent.change(screen.getByLabelText("金额上限（¥）"), { target: { value: "5.5" } });
+    fireEvent.change(screen.getByLabelText("词元上限（Tokens）"), {
+      target: { value: "120000" },
+    });
+
+    // 有改动时保存按钮高亮。
+    expect(
+      (screen.getByRole("button", { name: "保存路由与预算" }) as HTMLButtonElement).dataset.dirty,
+    ).toBe("true");
+
+    fireEvent.click(screen.getByRole("button", { name: "保存路由与预算" }));
+    expect(await screen.findByText("已保存，下一回合生效。")).toBeTruthy();
+
+    await waitFor(() => expect(posted).not.toBeNull());
+    expect(posted).toEqual({
+      routing: {
+        tiers: {},
+        fallbackChain: ["m2"],
+        budget: { maxCostCny: 5.5, maxTokens: 120000 },
+      },
+    });
     expect(screen.getByText("达到 80% 预警，100% 自动暂停。")).toBeTruthy();
   });
 
@@ -161,16 +200,12 @@ describe("RoutingPane", () => {
     render(<RoutingPane models={MODELS} />);
     await waitFor(() => expect(screen.getByRole("button", { name: "保存路由与预算" })).toBeTruthy());
 
-    fireEvent.change(screen.getByLabelText("单会话金额上限（元 CNY）"), {
-      target: { value: "-3" },
-    });
+    fireEvent.change(screen.getByLabelText("金额上限（¥）"), { target: { value: "-3" } });
     fireEvent.click(screen.getByRole("button", { name: "保存路由与预算" }));
     expect(await screen.findByText(/金额上限必须大于 0/)).toBeTruthy();
     expect(posted).toBeNull();
 
-    fireEvent.change(screen.getByLabelText("单会话金额上限（元 CNY）"), {
-      target: { value: "2" },
-    });
+    fireEvent.change(screen.getByLabelText("金额上限（¥）"), { target: { value: "2" } });
     failPost = true;
     fireEvent.click(screen.getByRole("button", { name: "保存路由与预算" }));
     expect(await screen.findByText(/保存失败/)).toBeTruthy();
@@ -183,12 +218,21 @@ describe("RoutingPane", () => {
     expect(await screen.findByText("daemon 未连接；仍可编辑，连接后才能保存。")).toBeTruthy();
     const save = screen.getByRole("button", { name: "保存路由与预算" }) as HTMLButtonElement;
     expect(save.disabled).toBe(true);
-    // Custom listbox still opens without a native select.
-    fireEvent.click(screen.getByRole("button", { name: "深度档模型" }));
-    expect(screen.getByRole("listbox", { name: "深度档模型" })).toBeTruthy();
-    const listbox = screen.getByRole("listbox", { name: "深度档模型" });
+
+    // 单模型模式下三槽折叠，先切到角色分级路由才看得到槽位选择器。
+    fireEvent.click(screen.getByRole("button", { name: "角色分级路由" }));
+    fireEvent.click(screen.getByRole("button", { name: "规划 / 深度（Architect）模型" }));
+    const listbox = screen.getByRole("listbox", { name: "规划 / 深度（Architect）模型" });
     fireEvent.click(within(listbox).getByRole("option", { name: "跟随当前模型" }));
-    expect(screen.queryByRole("listbox", { name: "深度档模型" })).toBeNull();
+    expect(screen.queryByRole("listbox", { name: "规划 / 深度（Architect）模型" })).toBeNull();
     expect(document.querySelector("select")).toBeNull();
+  });
+
+  it("reports the routing config back so the model list can badge each row", async () => {
+    const onConfigChange = vi.fn();
+    render(<RoutingPane models={MODELS} onConfigChange={onConfigChange} />);
+    await waitFor(() => expect(onConfigChange).toHaveBeenCalled());
+    const first = onConfigChange.mock.calls[0]?.[0] as { tiers: Record<string, string> };
+    expect(first.tiers).toEqual({});
   });
 });

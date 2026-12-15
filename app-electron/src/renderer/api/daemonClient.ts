@@ -215,6 +215,8 @@ export interface ModelRoutingConfig {
   /** 有序容灾降级链（模型 id），顺序即优先级。 */
   fallbackChain: string[];
   budget: ModelRoutingBudget;
+  /** 力工（`balanced` 槽位）免深度思考：开着时执行类请求不带思考预算。 */
+  workerNoThinking?: boolean;
 }
 
 export interface ModelRoutingSnapshot {
@@ -271,6 +273,9 @@ export function normalizeModelRouting(value: unknown): ModelRoutingConfig {
   const maxTokens = routingOptionalNumber(budget.maxTokens);
   if (maxTokens !== null) {
     config.budget.maxTokens = maxTokens;
+  }
+  if (record.workerNoThinking === true) {
+    config.workerNoThinking = true;
   }
   return config;
 }

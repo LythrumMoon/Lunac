@@ -12,6 +12,11 @@ import { useCallback, useEffect, useState } from "react";
 import type { DaemonClient } from "../../api/daemonClient";
 import { AiSettingsWindow, type AiSettingsTab } from "./AiSettingsWindow";
 import type { CapabilityPackEntry, SkillEntry } from "./SkillsPacksPane";
+import type {
+  AbilityEntry,
+  ExternalSkillEntry,
+  McpServerEntry,
+} from "./CapabilitiesPane";
 import type { ModelProfile, ModelTestResult } from "./ModelsPane";
 import type { PersonaEntry } from "./PersonasPane";
 import type { PricingState, UsageDay, UsageRange } from "./UsageCostPane";
@@ -131,6 +136,9 @@ export function AiSettingsHost({
   const [tools, setTools] = useState<ToolEntry[]>([]);
   const [skills, setSkills] = useState<SkillEntry[]>([]);
   const [packs, setPacks] = useState<CapabilityPackEntry[]>([]);
+  const [abilities, setAbilities] = useState<AbilityEntry[]>([]);
+  const [mcpServers, setMcpServers] = useState<McpServerEntry[]>([]);
+  const [externalSkills, setExternalSkills] = useState<ExternalSkillEntry[]>([]);
   const [extensionsDir, setExtensionsDir] = useState("");
   const [usageDays, setUsageDays] = useState<UsageDay[]>([]);
   const [pricing, setPricing] = useState<PricingState>({});
@@ -192,8 +200,65 @@ export function AiSettingsHost({
     }
   }, [client]);
 
-  const loadUsage = useCallback(
-    async (range: UsageRange) => {
+  /** 「编排 / 新建能力」与外部标准技能 / MCP 服务器登记表。 */
+  const loadCapabilityRegistry = useCallback(async () => {
+    if (!client) {
+      return;
+    }
+    try {
+      const [abilitiesResponse, mcpResponse, externalResponse] = await Promise.all([
+        client.getJson<{ abilities?: unknown }>("/api/ai/abilities"),
+        client.getJson<{ servers?: unknown }>("/api/ai/mcp-servers"),
+        client.getJson<{ skills?: unknown }>("/api/ai/external-skills"),
+      ]);
+      const abilityList = asRecord(abilitiesResponse.abilities);
+      setAbilities(
+        asArray(abilityList.abilities).map((item) => {
+          const record = asRecord(item);
+          const strings = (key: string) =>
+            asArray(record[key]).filter((entry): entry is string => typeof entry === "string");
+          return {
+            id: typeof record.id === "string" ? record.id : "",
+            name: typeof record.name === "string" ? record.name : "",
+            description: typeof record.description === "string" ? record.description : "",
+            skills: strings("skills"),
+            tools: strings("tools"),
+            memoryNamespaces: strings("memoryNamespaces"),
+          } satisfies AbilityEntry;
+        }).filter((ability) => ability.id.length > 0),
+      );
+      const serverList = asRecord(mcpResponse.servers);
+      setMcpServers(
+        asArray(serverList.servers).map((item) => {
+          const record = asRecord(item);
+          return {
+            name: typeof record.name === "string" ? record.name : "",
+            enabled: record.enabled !== false,
+            transport: typeof record.transport === "string" ? record.transport : "http",
+            valid: record.valid === true,
+            reason: typeof record.reason === "string" ? record.reason : "",
+          } satisfies McpServerEntry;
+        }).filter((server) => server.name.length > 0),
+      );
+      const externalList = asRecord(externalResponse.skills);
+      setExternalSkills(
+        asArray(externalList.skills).map((item) => {
+          const record = asRecord(item);
+          return {
+            path: typeof record.path === "string" ? record.path : "",
+            kind: typeof record.kind === "string" ? record.kind : "",
+            exists: record.exists === true,
+            name: typeof record.name === "string" ? record.name : "",
+            description: typeof record.description === "string" ? record.description : "",
+          } satisfies ExternalSkillEntry;
+        }).filter((entry) => entry.path.length > 0),
+      );
+    } catch {
+      // 登记表读不出时页面照常可用（能力包与技能仍在）。
+    }
+  }, [client]);
+
+  const loadUsage = useCallback(    async (range: UsageRange) => {
       if (!client) {
         return;
       }
@@ -323,10 +388,18 @@ export function AiSettingsHost({
   useEffect(() => {
     void loadTools();
     void loadSkills();
+    void loadCapabilityRegistry();
     void loadPricing();
     void loadMind();
     void loadChatToggles();
-  }, [loadChatToggles, loadMind, loadPricing, loadSkills, loadTools]);
+  }, [
+    loadCapabilityRegistry,
+    loadChatToggles,
+    loadMind,
+    loadPricing,
+    loadSkills,
+    loadTools,
+  ]);
 
   useEffect(() => {
     void loadUsage(usageRange);
@@ -428,8 +501,91 @@ export function AiSettingsHost({
     [client, loadSkills],
   );
 
-  const saveChatToggle = useCallback(
-    async (patch: Record<string, boolean>) => {
+  const saveAbility = useCallback(
+    async (ability: {
+      id?: string;
+      name: string;
+      description: string;
+      skills: string[];
+      tools: string[];
+      memoryNamespaces: string[];
+    }) => {
+      if (!client) {
+        return;
+      }
+      await client.postJson("/api/ai/abilities", { action: "save", ...ability });
+      await loadCapabilityRegistry();
+    },
+    [client, loadCapabilityRegistry],
+  );
+
+  const deleteAbility = useCallback(
+    async (id: string) => {
+      if (!client) {
+        return;
+      }
+      await client.postJson("/api/ai/abilities", { action: "delete", id });
+      await loadCapabilityRegistry();
+    },
+    [client, loadCapabilityRegistry],
+  );
+
+  const saveMcpServers = useCallback(
+    async (pasted: string) => {
+      if (!client) {
+        return;
+      }
+      await client.postJson("/api/ai/mcp-servers", { action: "save", pasted });
+      await loadCapabilityRegistry();
+    },
+    [client, loadCapabilityRegistry],
+  );
+
+  const toggleMcpServer = useCallback(
+    async (name: string, enabled: boolean) => {
+      if (!client) {
+        return;
+      }
+      await client.postJson("/api/ai/mcp-servers", { action: "toggle", name, enabled });
+      await loadCapabilityRegistry();
+    },
+    [client, loadCapabilityRegistry],
+  );
+
+  const deleteMcpServer = useCallback(
+    async (name: string) => {
+      if (!client) {
+        return;
+      }
+      await client.postJson("/api/ai/mcp-servers", { action: "delete", name });
+      await loadCapabilityRegistry();
+    },
+    [client, loadCapabilityRegistry],
+  );
+
+  const addExternalSkill = useCallback(
+    async (path: string) => {
+      if (!client) {
+        return;
+      }
+      await client.postJson("/api/ai/external-skills", { action: "add", path });
+      await loadCapabilityRegistry();
+    },
+    [client, loadCapabilityRegistry],
+  );
+
+  const deleteExternalSkill = useCallback(
+    async (path: string) => {
+      if (!client) {
+        return;
+      }
+      await client.postJson("/api/ai/external-skills", { action: "delete", path });
+      await loadCapabilityRegistry();
+    },
+    [client, loadCapabilityRegistry],
+  );
+
+  const saveChatToggle = useCallback(    async (patch: Record<string, boolean>) => {
       if (!client) {
         return;
       }
@@ -560,11 +716,9 @@ export function AiSettingsHost({
         onSetActive: (id) => persistModels(models, id),
         onTest: testModel,
       }}
-      toolsPane={{
+      capabilityPane={{
         tools,
-        onSave: saveTools,
-      }}
-      skillsPane={{
+        onToolSave: saveTools,
         skills,
         packs,
         extensionsDir,
@@ -578,6 +732,16 @@ export function AiSettingsHost({
         onSkillAdd: () => {
           void addSkill();
         },
+        abilities,
+        onAbilitySave: saveAbility,
+        onAbilityDelete: deleteAbility,
+        mcpServers,
+        onMcpServersSave: saveMcpServers,
+        onMcpToggle: toggleMcpServer,
+        onMcpDelete: deleteMcpServer,
+        externalSkills,
+        onExternalSkillAdd: addExternalSkill,
+        onExternalSkillDelete: deleteExternalSkill,
       }}
       personasPane={{
         personas,

@@ -1,6 +1,11 @@
 /**
- * Embedded AI Settings view (Batch 3B): the six v2 panes share a dark canvas,
+ * Embedded AI Settings view (Batch 3B): the v2 panes share a dark canvas,
  * a 180px category rail and an open section-bar aesthetic.
+ *
+ * 左侧导航 5 项：`模型` / `能力` / `人格` / `用量与成本` / `认知与演进`。
+ * 「能力」页把原先分开的「工具」与「能力与技能」合成一页的三个子页签
+ * （能力 / 技能 / 工具与 MCP），并保留 `initialTab="tools"` / `"skills"` 的
+ * 兼容映射：两者都落到「能力」页，并定位到对应子页签。
  */
 
 import { useEffect, useState, type ReactNode } from "react";
@@ -8,27 +13,52 @@ import { useEffect, useState, type ReactNode } from "react";
 import { MindGraphPane, type MindGraphPaneProps } from "./MindGraphPane";
 import { ModelsPane, type ModelsPaneProps } from "./ModelsPane";
 import { PersonasPane, type PersonasPaneProps } from "./PersonasPane";
-import { SkillsPacksPane, type SkillsPacksPaneProps } from "./SkillsPacksPane";
-import { ToolsMcpPane, type ToolsMcpPaneProps } from "./ToolsMcpPane";
+import {
+  CapabilitiesPane,
+  type CapabilitiesPaneProps,
+  type CapabilitySubTab,
+} from "./CapabilitiesPane";
 import { UsageCostPane, type UsageCostPaneProps } from "./UsageCostPane";
 
-export type AiSettingsTab = "model" | "tools" | "skills" | "persona" | "cost" | "mind";
+export type AiSettingsTab = "model" | "tools" | "skills" | "capability" | "persona" | "cost" | "mind";
 
 export const AI_SETTINGS_TABS: ReadonlyArray<{ id: AiSettingsTab; label: string }> = [
   { id: "model", label: "模型" },
-  { id: "tools", label: "工具" },
-  { id: "skills", label: "能力与技能" },
+  { id: "capability", label: "能力" },
   { id: "persona", label: "人格" },
   { id: "cost", label: "用量与成本" },
   { id: "mind", label: "认知与演进" },
 ];
 
+/** 旧 tab id → 归一后的导航项。`tools` / `skills` 都落到「能力」。 */
+export function normalizeAiSettingsTab(tab: AiSettingsTab): AiSettingsTab {
+  if (tab === "tools" || tab === "skills") {
+    return "capability";
+  }
+  return tab;
+}
+
+/** 旧 tab id → 「能力」页的子页签（其他 tab 不给初始子页签）。 */
+export function capabilitySubTabFor(tab: AiSettingsTab): CapabilitySubTab | undefined {
+  if (tab === "tools") {
+    return "tools";
+  }
+  if (tab === "skills") {
+    return "skills";
+  }
+  return undefined;
+}
+
 export interface AiSettingsWindowProps {
   initialTab?: AiSettingsTab;
   onClose?: () => void;
   modelsPane?: ModelsPaneProps;
-  toolsPane?: ToolsMcpPaneProps;
-  skillsPane?: SkillsPacksPaneProps;
+  /** 「能力」页（能力包 + 技能 + 工具与 MCP）。 */
+  capabilityPane?: CapabilitiesPaneProps;
+  /** 兼容旧调用方：`skillsPane` 与 `capabilityPane` 指向同一个页面。 */
+  skillsPane?: CapabilitiesPaneProps;
+  /** 兼容旧调用方：`toolsPane` 里的工具列表会被合进「工具与 MCP」子页签。 */
+  toolsPane?: CapabilitiesPaneProps;
   personasPane?: PersonasPaneProps;
   usagePane?: UsageCostPaneProps;
   mindPane?: MindGraphPaneProps;
@@ -39,14 +69,18 @@ export function AiSettingsWindow({
   initialTab = "model",
   onClose,
   modelsPane = {},
-  toolsPane = {},
-  skillsPane = {},
+  capabilityPane,
+  skillsPane,
+  toolsPane,
   personasPane = {},
   usagePane = {},
   mindPane = {},
   extra = {},
 }: AiSettingsWindowProps) {
-  const [tab, setTab] = useState<AiSettingsTab>(initialTab);
+  const [tab, setTab] = useState<AiSettingsTab>(normalizeAiSettingsTab(initialTab));
+  const [subTab, setSubTab] = useState<CapabilitySubTab | undefined>(
+    capabilitySubTabFor(initialTab),
+  );
 
   useEffect(() => {
     if (!onClose) {
@@ -65,10 +99,20 @@ export function AiSettingsWindow({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onClose]);
 
+  const capabilityProps = capabilityPane ?? skillsPane ?? toolsPane ?? {};
+
   const pane: Record<AiSettingsTab, ReactNode> = {
     model: modelsPane ? <ModelsPane {...modelsPane} /> : null,
-    tools: toolsPane ? <ToolsMcpPane {...toolsPane} /> : null,
-    skills: skillsPane ? <SkillsPacksPane {...skillsPane} /> : null,
+    capability: (
+      <CapabilitiesPane
+        {...capabilityProps}
+        initialSubTab={subTab}
+        onSubTabChange={setSubTab}
+      />
+    ),
+    // 旧的 `tools` / `skills` 两个 tab id 已经不占导航项，永远落到「能力」。
+    tools: null,
+    skills: null,
     persona: personasPane ? <PersonasPane {...personasPane} /> : null,
     cost: usagePane ? <UsageCostPane {...usagePane} /> : null,
     mind: mindPane ? <MindGraphPane {...mindPane} /> : null,
@@ -110,7 +154,12 @@ export function AiSettingsWindow({
               className="lunac-settings-nav__item"
               data-active={tab === category.id ? "true" : "false"}
               aria-current={tab === category.id ? "page" : undefined}
-              onClick={() => setTab(category.id)}
+              onClick={() => {
+                setTab(category.id);
+                if (category.id !== "capability") {
+                  setSubTab(undefined);
+                }
+              }}
             >
               {category.label}
             </button>

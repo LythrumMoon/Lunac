@@ -1,0 +1,348 @@
+/* 模块 4：AI 设置「能力」页 + 角色分级路由。
+ *
+ * 色彩一律走已有 token（`--lunac-*` / `rgba(var(--lunac-accent-rgb), x)`），
+ * 不写硬编码 hex / rgba，不声明局部滚动条。
+ */
+
+/* ── 「能力」页的三个子页签 ─────────────────────────────────────────── */
+
+.lunac-capability-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0 0 12px;
+  padding: 3px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: rgba(var(--lunac-accent-rgb), 0.04);
+}
+
+.lunac-capability-tabs__item {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.lunac-capability-tabs__item:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.08);
+  color: var(--lunac-text-dim);
+}
+
+.lunac-capability-tabs__item[data-active="true"] {
+  background: rgba(var(--lunac-accent-rgb), 0.16);
+  color: var(--lunac-text);
+  font-weight: 600;
+}
+
+/* ── 编排 / 新建能力 ───────────────────────────────────────────────── */
+
+.lunac-capability-fold {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: rgba(var(--lunac-accent-rgb), 0.03);
+}
+
+.lunac-capability-fold__summary {
+  color: var(--lunac-text);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.lunac-capability-fold__summary::marker {
+  color: var(--lunac-text-muted);
+}
+
+.lunac-capability-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.lunac-capability-composer__row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.lunac-capability-composer__group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lunac-capability-composer__label {
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+}
+
+.lunac-capability-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.lunac-capability-chips__empty {
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+}
+
+.lunac-capability-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-capability-chip:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.06);
+  color: var(--lunac-text);
+}
+
+.lunac-capability-chip[data-checked="true"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.55);
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-text);
+}
+
+.lunac-capability-chip input {
+  width: 12px;
+  height: 12px;
+  margin: 0;
+  accent-color: var(--lunac-accent);
+}
+
+.lunac-capability-composer__preview {
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-capability-mcpinput {
+  width: 100%;
+  min-height: 96px;
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-nav);
+  color: var(--lunac-text);
+  font-family: Consolas, "Cascadia Mono", monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.lunac-capability-mcpinput:focus {
+  border-color: var(--lunac-accent);
+  outline: none;
+}
+
+/* ── 角色分级路由：两段式开关 + 角色槽 + 折叠双栏 ──────────────────── */
+
+.lunac-routing-mode {
+  display: inline-flex;
+  gap: 3px;
+  padding: 3px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: rgba(var(--lunac-accent-rgb), 0.04);
+  align-self: flex-start;
+}
+
+.lunac-routing-mode__option {
+  height: 26px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.lunac-routing-mode__option:hover {
+  color: var(--lunac-text-dim);
+}
+
+.lunac-routing-mode__option[data-active="true"] {
+  background: rgba(var(--lunac-accent-rgb), 0.16);
+  color: var(--lunac-text);
+  font-weight: 600;
+}
+
+.lunac-routing-mode__note {
+  margin: 0;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.lunac-routing-tier__label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.lunac-routing-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-routing-check input {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: var(--lunac-accent);
+}
+
+/* 容灾与预算：紧凑双栏折叠区 */
+
+.lunac-routing-fold {
+  padding: 10px 12px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: rgba(var(--lunac-accent-rgb), 0.03);
+}
+
+.lunac-routing-fold__summary {
+  color: var(--lunac-text);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.lunac-routing-fold__summary::marker {
+  color: var(--lunac-text-muted);
+}
+
+.lunac-routing-fold__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 14px;
+  margin-top: 10px;
+}
+
+.lunac-routing-fold__col {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* 横向胶囊容灾降级链 */
+
+.lunac-routing-chaincaps {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.lunac-routing-chaincaps__primary {
+  padding: 3px 10px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.45);
+  border-radius: 999px;
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.lunac-routing-chaincaps__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lunac-routing-chaincaps__arrow {
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+}
+
+.lunac-routing-chaincaps__capsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px 2px 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: transparent;
+}
+
+.lunac-routing-chaincaps__role {
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+}
+
+.lunac-routing-chaincaps__label {
+  max-width: 160px;
+  overflow: hidden;
+  color: var(--lunac-text);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-routing-chaincaps__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
+
+.lunac-routing-chaincaps__add .lunac-routing-picker {
+  width: auto;
+  min-width: 96px;
+}
+
+.lunac-routing-chaincaps__add .lunac-dropdown__trigger {
+  min-width: 96px;
+  height: 24px;
+  border-radius: 999px;
+  font-size: 11.5px;
+}
+
+/* 模型行右侧的角色徽章 */
+
+.lunac-model-row__roles {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+
+/* 单一保存按钮：有改动时高亮 */
+
+.lunac-routing-pane__foot .lunac-settings-button[data-dirty="true"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.6);
+  background: rgba(var(--lunac-accent-rgb), 0.18);
+  color: var(--lunac-text);
+}
+
+.lunac-routing-pane__foot .lunac-settings-button[data-dirty="false"] {
+  opacity: 0.72;
+}
