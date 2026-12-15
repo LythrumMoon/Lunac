@@ -11361,6 +11361,76 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   font-size: 10.5px;
 }
 
+/* 「本地源码自更新」卡片（认知与演进 / 自举页面）。 */
+.lunac-self-update {
+  margin-top: 14px;
+}
+
+.lunac-self-update__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.lunac-self-update__field {
+  display: flex;
+  flex: 1 1 320px;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.lunac-self-update__input {
+  width: 100%;
+}
+
+.lunac-self-update__badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+}
+
+.lunac-self-update__status {
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+}
+
+.lunac-self-update__status[data-phase="failed"] {
+  color: var(--lunac-danger);
+}
+
+.lunac-self-update__status[data-phase="done"] {
+  color: var(--lunac-success);
+}
+
+.lunac-self-update__badge {
+  padding: 2px 9px;
+  border: 1px solid rgba(var(--lunac-white-rgb), 0.16);
+  border-radius: 999px;
+  color: var(--lunac-text-dim);
+  font-size: 10.5px;
+}
+
+.lunac-self-update__badge[data-kind="update"] {
+  border-color: rgba(var(--lunac-info-rgb), 0.42);
+  color: var(--lunac-info);
+}
+
+.lunac-self-update__log {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: rgba(var(--lunac-black-rgb), 0.28);
+  color: var(--lunac-text-dim);
+  font-family: Consolas, "Cascadia Code", monospace;
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .lunac-settings-open-row {
   display: flex;
   align-items: center;

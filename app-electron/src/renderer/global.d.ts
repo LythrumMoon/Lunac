@@ -19,6 +19,46 @@ declare global {
     };
   }
 
+  /** 自举自更新：本地源码三级差异（文案一律由渲染层 `t()` / 中文常量决定）。 */
+  interface LunacSelfUpdateTiers {
+    renderer: boolean;
+    daemon: boolean;
+    main: boolean;
+  }
+
+  interface LunacSelfUpdateSnapshot {
+    found: boolean;
+    sourceDir: string | null;
+    currentVersion: string | null;
+    sourceCommit: string | null;
+    dirty: boolean;
+    hasUpdate: boolean;
+    tiers: LunacSelfUpdateTiers;
+    summary: string;
+    running: boolean;
+    phase:
+      | "idle"
+      | "inspecting"
+      | "building-renderer"
+      | "building-daemon"
+      | "deploying"
+      | "done"
+      | "failed";
+    logTail: string[];
+    lastError: string | null;
+    lastDeployedCommit: string | null;
+    lastDeployedAt: string | null;
+    changedFiles: string[];
+  }
+
+  interface LunacSelfUpdateReceipt {
+    ok: boolean;
+    needsRestartForMain: boolean;
+    tiers: LunacSelfUpdateTiers;
+    snapshot: LunacSelfUpdateSnapshot | null;
+    lastError: string | null;
+  }
+
   interface Window {
     lunac?: {
       getDaemon(): Promise<{ port: number; token: string; pid: number } | null>;
@@ -52,6 +92,18 @@ declare global {
        */
       applyHotUpdate?(): Promise<LunacHotUpdateStatus | null>;
       onHotUpdateStatus?(callback: (payload: LunacHotUpdateStatus) => void): () => void;
+      /**
+       * 自举自更新：本地源码仓库探测 + 三级差异快照。`workspaceHint` 传当前 /
+       * 最近工作区，首次用于自动发现源码目录；纯用户环境返回 `found:false`。
+       */
+      getSelfUpdateStatus?(workspaceHint?: string): Promise<LunacSelfUpdateSnapshot | null>;
+      /** 手动绑定 / 清空源码目录（`null` = 解绑，回到自动探测）。 */
+      setSelfUpdateSourceDir?(dir: string | null): Promise<LunacSelfUpdateSnapshot | null>;
+      /** 一键编译并热更新：只由用户点击触发，绝不自动换壳 / 杀进程。 */
+      triggerSelfHotUpdate?(): Promise<LunacSelfUpdateReceipt | null>;
+      onSelfUpdateStatus?(
+        callback: (payload: LunacSelfUpdateSnapshot) => void,
+      ): () => void;
       /** R3: report a renderer crash into `logs/crashes/` (path or null). */
       reportCrash?(payload: {
         plugin_id?: string;

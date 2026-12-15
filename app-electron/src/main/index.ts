@@ -33,6 +33,15 @@ import {
   resolveDaemon,
 } from "./paths";
 import { ChatWindowExpansion } from "./windowExpansion";
+import {
+  detectSourceRepo,
+  emptySelfUpdateSnapshot,
+  inspectSourceUpdate,
+  runSelfHotUpdate,
+  writeSelfUpdateConfig,
+  type SelfUpdateRunStatus,
+  type SelfUpdateSnapshot,
+} from "./selfSourceUpdate";
 import { stageClipboardImage } from "./clipboardStaging";
 import {
   normalizeChatPrefill,
@@ -77,6 +86,13 @@ let quitting = false;
 let petController: PetWindowController | null = null;
 /** 包 2: 运行态热更新协调器（前端免重启热切 + 后端空闲原子替换）。 */
 let hotUpdate: HotUpdateCoordinator | null = null;
+/** 自举自更新：最近一次一键编译 / 热推的阶段与尾部日志。 */
+let selfUpdateRun: SelfUpdateRunStatus = {
+  running: false,
+  phase: "idle",
+  logTail: [],
+  lastError: null,
+};
 
 /**
  * R2: keep Electron's Chromium profile out of the install root. `userData`
@@ -436,6 +452,86 @@ function broadcastHotUpdateStatus(status: HotUpdateStatus): void {
   }
 }
 
+/** 自举自更新快照广播（阶段 / 日志尾巴 / 结果）。 */
+function broadcastSelfUpdateStatus(snapshot: SelfUpdateSnapshot): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (win.isDestroyed()) {
+      continue;
+    }
+    try {
+      win.webContents.send("lunac:self-update-status", snapshot);
+    } catch {
+      // 刚销毁的窗口不应打断自更新流程。
+    }
+  }
+}
+
+/** 探测 + 快照：`workspaceHint` 用于首次自动发现本地源码仓库。 */
+async function selfUpdateSnapshot(workspaceHint?: string | null): Promise<SelfUpdateSnapshot> {
+  const root = resolveRoot();
+  const sourceDir = detectSourceRepo(root, [workspaceHint]);
+  return inspectSourceUpdate(root, sourceDir, {
+    currentVersion: app.getVersion(),
+    runStatus: selfUpdateRun,
+  });
+}
+
+/** 记录本次自更新阶段，并立即广播给渲染层（原地展示阶段与日志尾巴）。 */
+function trackSelfUpdateStatus(snapshot: SelfUpdateSnapshot): void {
+  selfUpdateRun = {
+    running: snapshot.running,
+    phase: snapshot.phase,
+    logTail: snapshot.logTail,
+    lastError: snapshot.lastError,
+  };
+  broadcastSelfUpdateStatus(snapshot);
+}
+
+/** 一键编译并热更新：只由用户点击触发（§禁用 6.64：绝不自动换壳 / 杀进程）。 */
+async function runSelfUpdate(): Promise<{
+  ok: boolean;
+  needsRestartForMain: boolean;
+  tiers: SelfUpdateSnapshot["tiers"];
+  snapshot: SelfUpdateSnapshot;
+  lastError: string | null;
+} | null> {
+  if (selfUpdateRun.running) {
+    const snapshot = await selfUpdateSnapshot();
+    return {
+      ok: false,
+      needsRestartForMain: false,
+      tiers: snapshot.tiers,
+      snapshot,
+      lastError: null,
+    };
+  }
+  const root = resolveRoot();
+  const sourceDir = detectSourceRepo(root, []);
+  const receipt = await runSelfHotUpdate(root, sourceDir, {
+    currentVersion: app.getVersion(),
+    onStatus: (snapshot) => trackSelfUpdateStatus(snapshot),
+  });
+  selfUpdateRun = {
+    running: false,
+    phase: receipt.snapshot.phase,
+    logTail: receipt.snapshot.logTail,
+    lastError: receipt.lastError,
+  };
+  if (receipt.ok) {
+    // 产物已落地：立刻让协调器重读 `current.json` / staging，空闲时自动切。
+    hotUpdate?.refreshRenderer();
+    hotUpdate?.refreshDaemonState();
+    if (receipt.tiers.renderer) {
+      void hotUpdate?.applyRendererNow();
+    }
+    if (receipt.tiers.daemon) {
+      void hotUpdate?.requestDaemonApply();
+    }
+  }
+  broadcastSelfUpdateStatus(receipt.snapshot);
+  return receipt;
+}
+
 /** 让所有窗口重新加载指定的 `index.html`（热切生效）。 */
 function reloadRenderers(entry: string): void {
   if (process.env.VITE_DEV_SERVER_URL) {
@@ -768,6 +864,31 @@ async function bootstrap(): Promise<void> {
     log: (message) => console.log(message),
   });
   hotUpdate.start();
+  // 自举自更新：本地源码探测 / 手动绑定 / 一键编译热推（全部用户可见、用户触发）。
+  ipcMain.handle(
+    "lunac:self-update-status",
+    async (_event, workspaceHint?: unknown): Promise<SelfUpdateSnapshot> =>
+      selfUpdateSnapshot(typeof workspaceHint === "string" ? workspaceHint : null),
+  );
+  ipcMain.handle(
+    "lunac:self-update-source",
+    async (_event, dir?: unknown): Promise<SelfUpdateSnapshot> => {
+      const root = resolveRoot();
+      const requested = typeof dir === "string" ? dir.trim() : "";
+      // `null` / 空串 = 解绑，回到「已保存 → 环境变量 → 工作区提示」自动探测。
+      if (!requested) {
+        writeSelfUpdateConfig(root, { sourceDir: null });
+        return emptySelfUpdateSnapshot({ currentVersion: app.getVersion() });
+      }
+      const detected = detectSourceRepo(root, [requested]);
+      writeSelfUpdateConfig(root, { sourceDir: detected });
+      return inspectSourceUpdate(root, detected, {
+        currentVersion: app.getVersion(),
+        runStatus: selfUpdateRun,
+      });
+    },
+  );
+  ipcMain.handle("lunac:self-update-run", () => runSelfUpdate());
   ipcMain.handle("lunac:data-dir", (): string => root);
   ipcMain.handle("lunac:pending-extensions", () => pendingExtensions);
   // A pasted screenshot has no disk path, so the renderer sends the bytes here

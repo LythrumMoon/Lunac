@@ -103,6 +103,247 @@ function diffStats(proposal: MindProposal): { added: number; removed: number } {
   return { added, removed };
 }
 
+/** 阶段中文标签（界面文案只在这里拼，主进程只给机器可读的 phase）。 */
+const SELF_UPDATE_PHASE_LABELS: Record<string, string> = {
+  idle: "待机",
+  inspecting: "检查源码",
+  "building-renderer": "编译前端",
+  "building-daemon": "编译后端",
+  deploying: "推送产物",
+  done: "已完成",
+  failed: "失败",
+};
+
+export function selfUpdatePhaseLabel(phase: string | undefined): string {
+  if (!phase) {
+    return SELF_UPDATE_PHASE_LABELS.idle;
+  }
+  return SELF_UPDATE_PHASE_LABELS[phase] ?? phase;
+}
+
+/** 受影响层级徽章：前端热切 / 后端热换 / 含主进程改动。 */
+export function selfUpdateTierBadges(
+  tiers: LunacSelfUpdateTiers | null | undefined,
+): string[] {
+  const labels: string[] = [];
+  if (tiers?.renderer) {
+    labels.push("前端热切");
+  }
+  if (tiers?.daemon) {
+    labels.push("后端热换");
+  }
+  if (tiers?.main) {
+    labels.push("含主进程改动");
+  }
+  return labels;
+}
+
+/**
+ * 「本地源码自更新」卡片。
+ *
+ * 只在渲染进程里调用 `window.lunac.getSelfUpdateStatus()` 等 IPC；纯用户环境
+ * （没有源码仓库）如实显示「未检测到」，不弹窗、不轮询。
+ */
+function SelfSourceUpdateCard() {
+  const [snapshot, setSnapshot] = useState<LunacSelfUpdateSnapshot | null>(null);
+  const [sourceDirDraft, setSourceDirDraft] = useState("");
+  const [binding, setBinding] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const [running, setRunning] = useState(false);
+  const [note, setNote] = useState("");
+
+  const applySnapshot = (next: LunacSelfUpdateSnapshot | null) => {
+    if (!next) {
+      return;
+    }
+    setSnapshot(next);
+    if (!binding) {
+      setSourceDirDraft(next.sourceDir ?? "");
+    }
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.resolve(window.lunac?.getSelfUpdateStatus?.())
+      .then((next) => {
+        if (!cancelled) {
+          applySnapshot(next ?? null);
+        }
+      })
+      .catch(() => undefined);
+    const off = window.lunac?.onSelfUpdateStatus?.((next) => {
+      if (!cancelled) {
+        applySnapshot(next);
+        setRunning(Boolean(next.running));
+      }
+    });
+    return () => {
+      cancelled = true;
+      off?.();
+    };
+    // 只在挂载时探测一次；后续刷新按需手动触发，避免无源码环境下反复起子进程。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const check = async () => {
+    setChecking(true);
+    setNote("");
+    try {
+      const next = await window.lunac?.getSelfUpdateStatus?.(sourceDirDraft || undefined);
+      applySnapshot(next ?? null);
+      setNote(next?.hasUpdate ? "检测到可热更新改动" : "源码与运行态一致");
+    } catch {
+      setNote("检测失败");
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const bind = async (dir: string | null) => {
+    setBinding(true);
+    setNote("");
+    try {
+      const next = await window.lunac?.setSelfUpdateSourceDir?.(dir);
+      applySnapshot(next ?? null);
+      setNote(next?.found ? "已绑定源码目录" : "未找到合法源码仓库");
+    } catch {
+      setNote("绑定失败");
+    } finally {
+      setBinding(false);
+    }
+  };
+
+  const runUpdate = async () => {
+    setRunning(true);
+    setNote("");
+    try {
+      const receipt = await window.lunac?.triggerSelfHotUpdate?.();
+      if (receipt?.snapshot) {
+        setSnapshot(receipt.snapshot);
+      }
+      if (!receipt?.ok) {
+        setNote("一键热更新未完成");
+      } else if (receipt.needsRestartForMain) {
+        setNote("前端与后端已热切；主进程改动需重启 Lunac 才生效");
+      } else {
+        setNote("已推送，空闲时自动生效");
+      }
+    } catch {
+      setNote("一键热更新失败");
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const found = snapshot?.found ?? false;
+  const tiers = snapshot?.tiers ?? null;
+  const badges = selfUpdateTierBadges(tiers);
+  const busy = running || checking || binding;
+  const phase = snapshot?.phase ?? "idle";
+  const logTail = (snapshot?.logTail ?? []).slice(-8);
+
+  return (
+    <section className="lunac-self-update" aria-label="本地源码自更新">
+      <div className="lunac-settings-section-bar">
+        <span>本地源码自更新</span>
+        {snapshot?.running ? (
+          <span className="lunac-settings-section-bar__count">
+            {selfUpdatePhaseLabel(phase)}
+          </span>
+        ) : null}
+      </div>
+      <div className="lunac-self-update__row">
+        <label className="lunac-self-update__field">
+          <span className="lunac-settings-row__label">源码目录</span>
+          <input
+            className="lunac-settings-input lunac-self-update__input"
+            type="text"
+            value={sourceDirDraft}
+            placeholder="自动探测，也可手动输入源码仓库路径"
+            spellCheck={false}
+            onChange={(event) => setSourceDirDraft(event.target.value)}
+          />
+        </label>
+        <div className="lunac-settings-toolbar">
+          <button
+            type="button"
+            className="lunac-settings-button"
+            disabled={busy || !sourceDirDraft.trim()}
+            onClick={() => void bind(sourceDirDraft.trim())}
+          >
+            绑定
+          </button>
+          <button
+            type="button"
+            className="lunac-settings-button"
+            disabled={busy || !found}
+            onClick={() => void bind(null)}
+          >
+            清空
+          </button>
+        </div>
+      </div>
+      {found ? (
+        <p className="lunac-settings-hint">
+          已绑定 {snapshot?.sourceDir}　当前运行版本 {snapshot?.currentVersion || "—"}　源码提交{" "}
+          {snapshot?.sourceCommit || "—"}
+          {snapshot?.dirty ? "（工作树有未提交改动）" : ""}
+        </p>
+      ) : (
+        <p className="lunac-settings-hint">未检测到本地源码仓库，可手动指定或忽略。</p>
+      )}
+      <div className="lunac-self-update__badges">
+        <span className="lunac-self-update__status" data-phase={phase}>
+          状态：{running ? "编译热推中" : selfUpdatePhaseLabel(phase)}
+        </span>
+        {badges.map((label) => (
+          <span key={label} className="lunac-self-update__badge">
+            {label}
+          </span>
+        ))}
+        {snapshot?.hasUpdate ? (
+          <span className="lunac-self-update__badge" data-kind="update">
+            有新改动
+          </span>
+        ) : null}
+      </div>
+      <div className="lunac-settings-toolbar">
+        <button
+          type="button"
+          className="lunac-settings-button"
+          data-testid="self-update-check-btn"
+          disabled={busy}
+          onClick={() => void check()}
+        >
+          {checking ? "检测中..." : "检测更新"}
+        </button>
+        <button
+          type="button"
+          className="lunac-settings-button lunac-settings-button--primary"
+          data-testid="self-update-run-btn"
+          disabled={busy || !found || !snapshot?.hasUpdate}
+          onClick={() => void runUpdate()}
+        >
+          {running ? "编译热推中..." : "一键编译并热更新"}
+        </button>
+        {note ? (
+          <span className="lunac-mind-status" role="status">
+            {note}
+          </span>
+        ) : null}
+      </div>
+      {logTail.length > 0 ? (
+        <pre className="lunac-self-update__log" aria-label="构建日志尾部">
+          {logTail.join("\n")}
+        </pre>
+      ) : null}
+      {snapshot?.lastError ? (
+        <p className="lunac-settings-hint">上次失败：{snapshot.lastError}</p>
+      ) : null}
+    </section>
+  );
+}
+
 export function MindGraphPane({
   proposals = [],
   stats = {},
@@ -377,6 +618,8 @@ export function MindGraphPane({
         </span>
       </label>
       <p className="lunac-settings-hint">关闭时，AI 只能通过人类主权提案改变自身认知结构。</p>
+
+      <SelfSourceUpdateCard />
     </section>
   );
 }

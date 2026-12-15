@@ -111,6 +111,204 @@ export function mergeAdvisory(existing: AdvisoryItem, newer: AdvisoryItem): Advi
   };
 }
 
+/* -------------------------------------------------------------------------- */
+/* 自举自更新提醒（本地源码已更新 → 一键热更新）                                 */
+/* -------------------------------------------------------------------------- */
+
+export const SELF_HOT_UPDATE_CATEGORY = "self_hot_update";
+/** 一键热更新的进度 / 结果反馈（与上面那条提醒分开，互不覆盖）。 */
+export const SELF_HOT_UPDATE_PROGRESS_CATEGORY = "self_hot_update_progress";
+
+export interface SelfHotUpdateTiersView {
+  renderer: boolean;
+  daemon: boolean;
+  main: boolean;
+}
+
+export interface SelfHotUpdateSnapshotView {
+  found: boolean;
+  sourceDir?: string | null;
+  sourceCommit?: string | null;
+  dirty?: boolean;
+  hasUpdate: boolean;
+  tiers: SelfHotUpdateTiersView;
+  running?: boolean;
+  phase?: string;
+  lastError?: string | null;
+}
+
+export interface SelfHotUpdateRunOutcome {
+  ok?: boolean;
+  needsRestartForMain?: boolean;
+  tiers?: SelfHotUpdateTiersView;
+  lastError?: string | null;
+}
+
+/** 层级中文标签：前端热切 / 后端热换 / 含主进程改动。 */
+export function selfHotUpdateTierLabels(tiers: SelfHotUpdateTiersView): string[] {
+  const labels: string[] = [];
+  if (tiers.renderer) {
+    labels.push("前端热切");
+  }
+  if (tiers.daemon) {
+    labels.push("后端热换");
+  }
+  if (tiers.main) {
+    labels.push("含主进程改动");
+  }
+  return labels;
+}
+
+/**
+ * 去重键：源码提交 + 工作树状态 + 变更层级。同一提交反复检查只会提醒一次。
+ */
+export function selfHotUpdateDedupKey(snapshot: SelfHotUpdateSnapshotView): string {
+  const tiers = `${snapshot.tiers.renderer ? 1 : 0}${snapshot.tiers.daemon ? 1 : 0}${
+    snapshot.tiers.main ? 1 : 0
+  }`;
+  return [
+    SELF_HOT_UPDATE_CATEGORY,
+    snapshot.sourceCommit ?? "unknown",
+    snapshot.dirty ? "dirty" : "clean",
+    tiers,
+  ].join(":");
+}
+
+export type AdvisoryInput = Omit<AdvisoryItem, "count" | "createdAt"> &
+  Partial<Pick<AdvisoryItem, "count" | "createdAt">>;
+
+/** 从快照构造那条「检测到本地源码已更新」提醒；不该提醒时返回 `null`。 */
+export function selfHotUpdateAdvisory(
+  snapshot: SelfHotUpdateSnapshotView,
+  onAction?: () => void,
+): AdvisoryInput | null {
+  if (!snapshot.hasUpdate || snapshot.running) {
+    return null;
+  }
+  const labels = selfHotUpdateTierLabels(snapshot.tiers);
+  const commit = snapshot.sourceCommit ? ` ${snapshot.sourceCommit}` : "";
+  const dirty = snapshot.dirty ? "（含未提交改动）" : "";
+  const detail = labels.length
+    ? `本地源码已推进到${commit}${dirty}，受影响层级：${labels.join(" / ")}。`
+    : `本地源码已推进到${commit}${dirty}。`;
+  return {
+    id: SELF_HOT_UPDATE_CATEGORY,
+    categoryKey: SELF_HOT_UPDATE_CATEGORY,
+    severity: "info",
+    title: "检测到本地源码已更新",
+    detail,
+    suggestion: "点击下方按钮即可一键编译并热更新到当前运行态。",
+    actionLabel: "一键热更新",
+    onAction,
+    dedupKey: selfHotUpdateDedupKey(snapshot),
+  };
+}
+
+/**
+ * 把快照推送进通知中心（带去重）。返回是否真的推送了新提醒。
+ *
+ * 去重口径：通知中心里已有的同类别条目 + 相同 `dedupKey` 视为同一提交，
+ * 静默跳过，避免每轮 Agent 结束都弹一次。
+ */
+export function notifySelfHotUpdate(
+  store: Pick<AdvisoryStore, "itemsView" | "push">,
+  snapshot: SelfHotUpdateSnapshotView,
+  trigger?: () => void,
+): boolean {
+  const item = selfHotUpdateAdvisory(snapshot, trigger);
+  if (!item) {
+    return false;
+  }
+  const key = advisoryDedupKey({
+    id: item.id,
+    categoryKey: item.categoryKey,
+    dedupKey: item.dedupKey,
+  });
+  const existing = store.itemsView.find(
+    (entry) => entry.categoryKey === SELF_HOT_UPDATE_CATEGORY,
+  );
+  if (existing && advisoryDedupKey(existing) === key) {
+    return false;
+  }
+  store.push(item);
+  // `push` 会静默跳过用户已忽略的 dedupKey；据此如实回答「有没有真的推一条」。
+  const settled = store.itemsView.find(
+    (entry) => entry.categoryKey === SELF_HOT_UPDATE_CATEGORY,
+  );
+  return Boolean(settled) && advisoryDedupKey(settled!) === key;
+}
+
+/** 一键热更新的进度 / 结果反馈（开始、完成、失败）。 */
+export function selfHotUpdateProgressAdvisory(
+  input: { stage: "running" | "done" | "failed"; outcome?: SelfHotUpdateRunOutcome | null },
+): AdvisoryInput {
+  const { stage, outcome } = input;
+  if (stage === "running") {
+    return {
+      id: SELF_HOT_UPDATE_PROGRESS_CATEGORY,
+      categoryKey: SELF_HOT_UPDATE_PROGRESS_CATEGORY,
+      severity: "info",
+      title: "正在编译并热更新本地源码",
+      detail: "前端产物与后端二进制会在空闲时自动生效，不会打断当前对话。",
+      dedupKey: `${SELF_HOT_UPDATE_PROGRESS_CATEGORY}:running`,
+    };
+  }
+  if (stage === "failed") {
+    const reason = outcome?.lastError ? `（${outcome.lastError}）` : "";
+    return {
+      id: SELF_HOT_UPDATE_PROGRESS_CATEGORY,
+      categoryKey: SELF_HOT_UPDATE_PROGRESS_CATEGORY,
+      severity: "warning",
+      title: "一键热更新未完成",
+      detail: `编译或推送失败${reason}，当前运行态未受影响。`,
+      suggestion: "确认源码仓库可编译后重试，或查看自举页面的日志尾部。",
+      dedupKey: `${SELF_HOT_UPDATE_PROGRESS_CATEGORY}:failed`,
+    };
+  }
+  const labels = outcome?.tiers ? selfHotUpdateTierLabels(outcome.tiers) : [];
+  const scope = labels.length ? labels.join(" / ") : "前端与后端";
+  const restart = outcome?.needsRestartForMain
+    ? "前端与后端已热切；主进程 / preload 改动需要重启 Lunac 覆盖 app.asar 才生效。"
+    : "已推送到当前离线运行态，空闲时自动切换。";
+  return {
+    id: SELF_HOT_UPDATE_PROGRESS_CATEGORY,
+    categoryKey: SELF_HOT_UPDATE_PROGRESS_CATEGORY,
+    severity: "info",
+    title: "一键热更新已完成",
+    detail: `本次推送层级：${scope}。${restart}`,
+    dedupKey: `${SELF_HOT_UPDATE_PROGRESS_CATEGORY}:done`,
+  };
+}
+
+/**
+ * 用户点击「一键热更新」后的完整流程：进度反馈 → 触发主进程 → 结果反馈。
+ * `trigger` 由调用方注入（渲染层传 `window.lunac.triggerSelfHotUpdate`）。
+ */
+export async function runSelfHotUpdateFromAdvisory(
+  store: Pick<AdvisoryStore, "push">,
+  trigger: () => Promise<SelfHotUpdateRunOutcome | null>,
+): Promise<SelfHotUpdateRunOutcome | null> {
+  store.push(selfHotUpdateProgressAdvisory({ stage: "running" }));
+  let outcome: SelfHotUpdateRunOutcome | null = null;
+  try {
+    outcome = await trigger();
+  } catch (error) {
+    store.push(
+      selfHotUpdateProgressAdvisory({
+        stage: "failed",
+        outcome: { lastError: error instanceof Error ? error.message : String(error) },
+      }),
+    );
+    return null;
+  }
+  if (outcome?.ok) {
+    store.push(selfHotUpdateProgressAdvisory({ stage: "done", outcome }));
+  } else {
+    store.push(selfHotUpdateProgressAdvisory({ stage: "failed", outcome }));
+  }
+  return outcome;
+}
+
 export class AdvisoryStore {
   private readonly toastDurationMs: number;
   private readonly now: () => number;

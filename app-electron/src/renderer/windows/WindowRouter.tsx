@@ -18,7 +18,11 @@ import {
   type ChangeReviewLine,
   type UniversalSearchItem,
 } from "../components/UniversalSearch";
-import { AdvisoryStore } from "../stores/advisoryStore";
+import {
+  AdvisoryStore,
+  notifySelfHotUpdate,
+  runSelfHotUpdateFromAdvisory,
+} from "../stores/advisoryStore";
 import {
   appendTimelineFileChange,
   appendTimelineThinking,
@@ -1732,6 +1736,36 @@ function ChatHost() {
   const [filePickerOpen, setFilePickerOpen] = useState(false);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [workspacePath, setWorkspacePath] = useState("");
+  /** 自举自更新：哪些会话在本轮真的写过文件（决定结束后要不要探一次源码）。 */
+  const turnFileTouchedRef = useRef<Set<string>>(new Set());
+  /**
+   * 自举自更新：静默探一次本地源码仓库，命中新改动就往通知中心推一条去重提醒。
+   * 纯用户环境（没有源码仓库）主进程直接返回 `found:false`，这里什么都不做。
+   */
+  const selfUpdateCheckRef = useRef<() => void>(() => undefined);
+  selfUpdateCheckRef.current = () => {
+    const probe = window.lunac?.getSelfUpdateStatus;
+    if (!probe) {
+      return;
+    }
+    void Promise.resolve(probe(workspacePath || undefined))
+      .then((snapshot) => {
+        if (!snapshot?.found || snapshot.running) {
+          return;
+        }
+        notifySelfHotUpdate(advisoryStore, snapshot, () => {
+          void runSelfHotUpdateFromAdvisory(advisoryStore, async () => {
+            const receipt = await window.lunac?.triggerSelfHotUpdate?.();
+            return receipt ?? null;
+          });
+        });
+      })
+      .catch(() => undefined);
+  };
+  /** ChatHost 挂载时探一次（纯用户环境主进程直接回 found:false，零开销）。 */
+  useEffect(() => {
+    selfUpdateCheckRef.current();
+  }, []);
   const [pinned, setPinned] = useState(false);
   const [tokenUsage, setTokenUsage] = useState<TokenUsage>(IDLE_TOKEN_USAGE);
   /**
@@ -3011,6 +3045,10 @@ function ChatHost() {
       if (payload.kind === "chat" && !payload.visible) {
         refresh();
       }
+      // 窗口重新聚焦：静默探一次本地源码仓库（去重后最多弹一条提醒）。
+      if (payload.kind === "chat" && payload.visible) {
+        selfUpdateCheckRef.current();
+      }
     });
     return () => {
       off?.();
@@ -3352,6 +3390,7 @@ function ChatHost() {
           // transcript, the Preview `会话` tab and `chat.db` all read.
           const changes = fileChangesForTurn(ev);
           if (changes.length > 0) {
+            turnFileTouchedRef.current.add(sessionId);
             next.files = mergeChangedFiles(last.files, changes);
             for (const change of changes) {
               const key = change.path.replace(/\\/g, "/").toLowerCase();
@@ -3551,6 +3590,11 @@ function ChatHost() {
       // Turn telemetry is stamped exactly once, on the first terminal frame.
       stampTurnTelemetry(sessionId, ev);
       setSessionRunning(sessionId, false);
+      // 每轮 Agent 正常结束：本轮改过文件（或正处于源码工作区）才静默探一次源码
+      // 更新，命中新提交就往 AI 通知中心推一条去重提醒。
+      if (turnFileTouchedRef.current.delete(sessionId)) {
+        selfUpdateCheckRef.current();
+      }
       // Session bookkeeping lives in a ref so the socket effect can stay
       // mounted on the handshake alone.
       sessionSyncRef.current?.(sessionId, { status: "completed", activity: "idle" }, "turn");

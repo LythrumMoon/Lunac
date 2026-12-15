@@ -507,6 +507,80 @@ describe("MindGraphPane", () => {
     expect(onDistill).toHaveBeenCalledTimes(1);
     expect(await screen.findByText("近期会话暂无新建议")).toBeTruthy();
   });
+
+  it("本地源码自更新：未检测到源码仓库时如实提示，不外泄无关控件", async () => {
+    const getSelfUpdateStatus = vi.fn().mockResolvedValue({
+      found: false,
+      sourceDir: null,
+      currentVersion: "2.0.0",
+      sourceCommit: null,
+      dirty: false,
+      hasUpdate: false,
+      tiers: { renderer: false, daemon: false, main: false },
+      summary: "no-source",
+      running: false,
+      phase: "idle",
+      logTail: [],
+      lastError: null,
+      lastDeployedCommit: null,
+      lastDeployedAt: null,
+      changedFiles: [],
+    });
+    vi.stubGlobal("lunac", { getSelfUpdateStatus });
+    render(<MindGraphPane stats={{ nodes: 0, edges: 0, pendingProposals: 0 }} />);
+    expect(await screen.findByText("未检测到本地源码仓库，可手动指定或忽略。")).toBeTruthy();
+    expect(getSelfUpdateStatus).toHaveBeenCalledTimes(1);
+    expect((screen.getByTestId("self-update-run-btn") as HTMLButtonElement).disabled).toBe(true);
+    vi.unstubAllGlobals();
+  });
+
+  it("本地源码自更新：展示提交 / 层级徽章并支持一键编译热更新", async () => {
+    const snapshot = {
+      found: true,
+      sourceDir: "D:\\cc\\lunac-master",
+      currentVersion: "2.0.0",
+      sourceCommit: "abc1234",
+      dirty: false,
+      hasUpdate: true,
+      tiers: { renderer: true, daemon: true, main: false },
+      summary: "commit=abc1234 tiers=renderer+daemon update=yes",
+      running: false,
+      phase: "idle",
+      logTail: ["[hot-deploy] 前端 -> v20260101-000000"],
+      lastError: null,
+      lastDeployedCommit: null,
+      lastDeployedAt: null,
+      changedFiles: ["app-electron/src/renderer/App.tsx"],
+    };
+    const triggerSelfHotUpdate = vi.fn().mockResolvedValue({
+      ok: true,
+      needsRestartForMain: false,
+      tiers: snapshot.tiers,
+      snapshot: { ...snapshot, hasUpdate: false, running: false, phase: "done" },
+      lastError: null,
+    });
+    vi.stubGlobal("lunac", {
+      getSelfUpdateStatus: vi.fn().mockResolvedValue(snapshot),
+      setSelfUpdateSourceDir: vi.fn().mockResolvedValue(snapshot),
+      triggerSelfHotUpdate,
+    });
+    render(<MindGraphPane stats={{ nodes: 0, edges: 0, pendingProposals: 0 }} />);
+    expect(await screen.findByText(/源码提交/)).toBeTruthy();
+    expect(screen.getByText("前端热切")).toBeTruthy();
+    expect(screen.getByText("后端热换")).toBeTruthy();
+    expect(screen.getByText(/v20260101-000000/)).toBeTruthy();
+
+    const runButton = screen.getByTestId("self-update-run-btn") as HTMLButtonElement;
+    expect(runButton.disabled).toBe(false);
+    await act(async () => {
+      fireEvent.click(runButton);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(triggerSelfHotUpdate).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("已推送，空闲时自动生效")).toBeTruthy();
+    vi.unstubAllGlobals();
+  });
 });
 
 describe("CapabilitiesPane", () => {

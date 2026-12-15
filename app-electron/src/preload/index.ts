@@ -30,6 +30,38 @@ export interface HotUpdateStatus {
   };
 }
 
+/** 自举自更新：本地源码仓库快照（文案留在渲染层，不在这里拼）。 */
+export interface SelfUpdateTiers {
+  renderer: boolean;
+  daemon: boolean;
+  main: boolean;
+}
+
+export interface SelfUpdateSnapshot {
+  found: boolean;
+  sourceDir: string | null;
+  currentVersion: string | null;
+  sourceCommit: string | null;
+  dirty: boolean;
+  hasUpdate: boolean;
+  tiers: SelfUpdateTiers;
+  summary: string;
+  running: boolean;
+  phase:
+    | "idle"
+    | "inspecting"
+    | "building-renderer"
+    | "building-daemon"
+    | "deploying"
+    | "done"
+    | "failed";
+  logTail: string[];
+  lastError: string | null;
+  lastDeployedCommit: string | null;
+  lastDeployedAt: string | null;
+  changedFiles: string[];
+}
+
 const kindArg = process.argv.find((arg) => arg.startsWith("--lunac-window-kind="));
 const windowKind = kindArg ? kindArg.slice("--lunac-window-kind=".length) : "launcher";
 
@@ -112,6 +144,28 @@ contextBridge.exposeInMainWorld("lunac", {
     const listener = (_event: IpcRendererEvent, payload: HotUpdateStatus) => callback(payload);
     ipcRenderer.on("lunac:hot-update-status", listener);
     return () => ipcRenderer.removeListener("lunac:hot-update-status", listener);
+  },
+  /**
+   * 自举自更新：本地源码仓库探测结果 + 三级差异快照。
+   * `workspaceHint` 传 AI 助手当前/最近工作区，用于首次自动发现源码目录。
+   */
+  getSelfUpdateStatus: (workspaceHint?: string): Promise<SelfUpdateSnapshot | null> =>
+    ipcRenderer.invoke("lunac:self-update-status", workspaceHint),
+  /** 手动绑定 / 清空源码目录（`null` = 解绑，回到自动探测）。 */
+  setSelfUpdateSourceDir: (dir: string | null): Promise<SelfUpdateSnapshot | null> =>
+    ipcRenderer.invoke("lunac:self-update-source", dir),
+  /** 一键编译并热更新：只由用户点击触发，绝不自动换壳 / 杀进程。 */
+  triggerSelfHotUpdate: (): Promise<{
+    ok: boolean;
+    needsRestartForMain: boolean;
+    tiers: SelfUpdateTiers;
+    snapshot: SelfUpdateSnapshot | null;
+    lastError: string | null;
+  } | null> => ipcRenderer.invoke("lunac:self-update-run"),
+  onSelfUpdateStatus: (callback: (payload: SelfUpdateSnapshot) => void): (() => void) => {
+    const listener = (_event: IpcRendererEvent, payload: SelfUpdateSnapshot) => callback(payload);
+    ipcRenderer.on("lunac:self-update-status", listener);
+    return () => ipcRenderer.removeListener("lunac:self-update-status", listener);
   },
   getDataDir: (): Promise<string> => ipcRenderer.invoke("lunac:data-dir"),
   /**
