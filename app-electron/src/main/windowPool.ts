@@ -4,6 +4,7 @@ export type WindowKind =
   | "launcher"
   | "chat"
   | "settings"
+  | "theme-editor"
   | "pet"
   | "pet-console"
   | "preview"
@@ -68,6 +69,7 @@ export function windowOptions(
     launcher: { width: 680, height: 400 },
     chat: CHAT_WINDOW_SIZE,
     settings: { width: 980, height: 720 },
+    "theme-editor": { width: 920, height: 620 },
     pet: { width: 360, height: 520 },
     "pet-console": { width: 960, height: 680 },
     preview: { width: 1180, height: 780 },
@@ -77,6 +79,9 @@ export function windowOptions(
   const dimensions = size[kind as keyof typeof size] ?? { width: 960, height: 720 };
   return {
     ...dimensions,
+    ...(kind === "theme-editor"
+      ? { minWidth: 760, minHeight: 520 }
+      : {}),
     show: false,
     frame: false,
     // Bug 1: the launcher lives in the tray, never in the taskbar.

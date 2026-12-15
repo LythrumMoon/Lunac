@@ -19,6 +19,7 @@ import {
 } from "react";
 
 import trayIconUrl from "../../assets/tray_icon.png";
+import { ThemedBackdrop } from "../../components/ThemedBackdrop";
 import "../../styles/launcher-polish.css";
 import { CatMascot } from "./CatMascot";
 import { PasteDrawer, filePathsFromFiles, uniqueFilePaths } from "./PasteDrawer";
@@ -978,6 +979,10 @@ export function LauncherWindow({
                 data-detailed={detailedSearch ? "true" : "false"}
               >
                 <div className="lunac-launcher__results-scroll">
+                  <ThemedBackdrop
+                    className="lunac-themed-backdrop--launcher-results"
+                    scope="launcher-results"
+                  />
                   <ResultList
                     results={visibleResults}
                     selectedIndex={selected}

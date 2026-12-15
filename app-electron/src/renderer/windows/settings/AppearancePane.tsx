@@ -11,6 +11,10 @@ import {
   type MascotMode,
 } from "../launcher/CatMascot";
 import {
+  BACKGROUND_BLUR_MAX,
+  BACKGROUND_BLUR_MIN,
+  BACKGROUND_OPACITY_MAX,
+  BACKGROUND_OPACITY_MIN,
   resolveTheme,
   themeStore,
   type ThemeOverrides,
@@ -45,6 +49,8 @@ export function AppearancePane({
 }: AppearancePaneProps) {
   const [overrides, setOverrides] = useState<ThemeOverrides>(initialOverrides);
   const [image, setImage] = useState(backgroundImage ?? themeStore.backgroundImage);
+  const [blur, setBlur] = useState(() => themeStore.backgroundBlur);
+  const [opacity, setOpacity] = useState(() => themeStore.backgroundOpacity);
   const [mascotMode, setMascotMode] = useState<MascotMode>(() => readMascotMode());
   const backgroundInput = useRef<HTMLInputElement>(null);
   const resolved = resolveTheme(overrides);
@@ -98,6 +104,16 @@ export function AppearancePane({
       <header className="lunac-settings-pane__head">
         <h2>风格</h2>
         <span className="lunac-settings-pane__spacer" />
+        <button
+          type="button"
+          className="lunac-settings-button"
+          data-testid="appearance-open-theme-editor"
+          onClick={() => {
+            void window.lunac?.openWindow("theme-editor")?.catch(() => undefined);
+          }}
+        >
+          打开独立风格自定义窗口
+        </button>
         <button type="button" className="lunac-settings-button" onClick={reset}>
           恢复默认主题
         </button>
@@ -140,6 +156,44 @@ export function AppearancePane({
             >
               清除
             </button>
+          </div>
+          <div className="lunac-appearance-pane__tunables">
+            <label className="lunac-appearance-pane__tunable">
+              <span>毛玻璃强度</span>
+              <input
+                type="range"
+                aria-label="毛玻璃强度"
+                min={BACKGROUND_BLUR_MIN}
+                max={BACKGROUND_BLUR_MAX}
+                step={1}
+                value={blur}
+                onChange={(event) => {
+                  const next = Number(event.target.value);
+                  setBlur(next);
+                  themeStore.setBackgroundBlur(next);
+                }}
+              />
+              <span className="lunac-appearance-pane__tunable-value">{blur}px</span>
+            </label>
+            <label className="lunac-appearance-pane__tunable">
+              <span>背景透明度</span>
+              <input
+                type="range"
+                aria-label="背景透明度"
+                min={BACKGROUND_OPACITY_MIN * 100}
+                max={BACKGROUND_OPACITY_MAX * 100}
+                step={1}
+                value={Math.round(opacity * 100)}
+                onChange={(event) => {
+                  const next = Number(event.target.value) / 100;
+                  setOpacity(next);
+                  themeStore.setBackgroundOpacity(next);
+                }}
+              />
+              <span className="lunac-appearance-pane__tunable-value">
+                {Math.round(opacity * 100)}%
+              </span>
+            </label>
           </div>
         </section>
 

@@ -7,6 +7,7 @@ export type RoutedWindow =
   | "launcher"
   | "chat"
   | "settings"
+  | "theme-editor"
   | "pet-console"
   | "preview"
   | "music"
@@ -37,6 +38,7 @@ export function routeWindow(kind: string): RoutedWindow | null {
     case "launcher":
     case "chat":
     case "settings":
+    case "theme-editor":
       return kind;
     case "pet":
     case "pet-console":

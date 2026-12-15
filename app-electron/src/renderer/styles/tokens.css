@@ -5302,6 +5302,35 @@ button {
   font-weight: 600;
 }
 
+.lunac-appearance-pane__tunables {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.lunac-appearance-pane__tunable {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+}
+
+.lunac-appearance-pane__tunable input[type="range"] {
+  flex: 1;
+  min-width: 0;
+  accent-color: var(--lunac-accent);
+}
+
+.lunac-appearance-pane__tunable-value {
+  flex: none;
+  min-width: 38px;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  text-align: right;
+}
+
 /* Personas */
 
 .lunac-personas {
@@ -11260,6 +11289,394 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
 
 .lunac-model-pill[data-effort="off"] .lunac-model-pill__effort {
   color: var(--lunac-text-muted);
+}
+
+/* ------------------------------------------------------------------ */
+/* Themed backdrop (module 3): one shared bottom layer for the three   */
+/* surfaces that may carry the user's background picture.             */
+/* ------------------------------------------------------------------ */
+
+.lunac-themed-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+  border-radius: inherit;
+  /* Never block clicks / text selection underneath. */
+}
+
+.lunac-themed-backdrop__image {
+  position: absolute;
+  /* Bleed past the frame so the blur never shows a soft edge seam. */
+  inset: -2px;
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: cover;
+  filter: blur(var(--lunac-bg-blur, 12px));
+  opacity: var(--lunac-bg-opacity, 0.35);
+  transition:
+    filter var(--lunac-motion-fast) var(--lunac-ease-out),
+    opacity var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-themed-backdrop__scrim {
+  position: absolute;
+  inset: 0;
+  /* Soft dark scrim so text stays readable over a bright picture. */
+  background: rgba(var(--lunac-black-rgb), 0.34);
+}
+
+/* Launcher: only the result area carries the picture, the search bar stays
+   sharp. */
+.lunac-launcher__results-scroll {
+  position: relative;
+  isolation: isolate;
+}
+
+.lunac-launcher__results-scroll > .lunac-launcher__results {
+  position: relative;
+  z-index: 1;
+}
+
+.lunac-themed-backdrop--launcher-results {
+  border-radius: 10px;
+}
+
+/* AI window: the conversation flow sits on the picture; bubbles, tool cards
+   and the input card keep their own opaque surfaces. */
+.lunac-chat-window__stream-wrap {
+  isolation: isolate;
+}
+
+.lunac-chat-window__stream-wrap > .lunac-chat-stream {
+  position: relative;
+  z-index: 1;
+}
+
+.lunac-themed-backdrop--chat {
+  border-radius: 10px;
+}
+
+/* ------------------------------------------------------------------ */
+/* Theme editor window (kind `theme-editor`)                           */
+/* ------------------------------------------------------------------ */
+
+.lunac-theme-editor {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--lunac-background);
+  color: var(--lunac-text);
+  font-family: var(--lunac-font-ui);
+}
+
+.lunac-theme-editor__body {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.lunac-theme-editor__left {
+  display: flex;
+  flex: 0 0 55%;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  min-height: 0;
+  padding: 12px;
+  border-right: var(--lunac-border-width) solid var(--lunac-divider);
+}
+
+.lunac-theme-editor__scenes {
+  display: flex;
+  gap: 6px;
+  flex: none;
+}
+
+.lunac-theme-editor__scene {
+  padding: 5px 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-theme-editor__scene[data-active="true"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.3);
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-text);
+}
+
+.lunac-theme-editor__canvas {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 10px;
+  transition: background var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-theme-editor__stage {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 14px;
+}
+
+.lunac-theme-editor__hint {
+  flex: none;
+  margin: 0;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+}
+
+.lunac-theme-editor__right {
+  display: flex;
+  flex: 1 1 45%;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.lunac-theme-editor__scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 12px;
+  overflow-y: auto;
+}
+
+.lunac-theme-editor__background {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lunac-theme-editor__thumb {
+  width: 96px;
+  height: 54px;
+  flex: none;
+  border-radius: 6px;
+  object-fit: cover;
+}
+
+.lunac-theme-editor__no-image {
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+}
+
+.lunac-theme-editor__slider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+}
+
+.lunac-theme-editor__slider input[type="range"] {
+  flex: 1;
+  min-width: 0;
+  accent-color: var(--lunac-accent);
+}
+
+.lunac-theme-editor__value {
+  flex: none;
+  min-width: 42px;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  text-align: right;
+}
+
+.lunac-theme-editor__colors {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lunac-theme-editor__color {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+}
+
+.lunac-theme-editor__color input[type="color"] {
+  width: 30px;
+  height: 24px;
+  flex: none;
+  padding: 0;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 5px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.lunac-theme-editor__hex {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 6px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 5px;
+  background: var(--lunac-background);
+  color: var(--lunac-text);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 11px;
+}
+
+.lunac-theme-editor__guard {
+  margin: 6px 0 0;
+  color: var(--lunac-warning);
+  font-size: 11px;
+}
+
+.lunac-theme-editor__contrast {
+  margin: 3px 0 0;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+}
+
+.lunac-theme-editor__footer {
+  flex: none;
+  padding: 10px 12px;
+  border-top: var(--lunac-border-width) solid var(--lunac-divider);
+}
+
+/* Preview miniatures */
+
+.lunac-theme-editor__scene-launcher {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+}
+
+.lunac-theme-editor__searchbar {
+  flex: none;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+.lunac-theme-editor__results {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 6px;
+  overflow-y: auto;
+  border-radius: 10px;
+  background: var(--lunac-surface);
+  list-style: none;
+}
+
+.lunac-theme-editor__result-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-left: 2px solid transparent;
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+.lunac-theme-editor__result-row[data-selected="true"] {
+  border-left-color: var(--lunac-accent);
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+}
+
+.lunac-theme-editor__badge {
+  flex: none;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.lunac-theme-editor__scene-music {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 14px;
+  min-height: 0;
+}
+
+.lunac-theme-editor__vinyl {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 118px;
+  height: 118px;
+  flex: none;
+  border-radius: 50%;
+  font-size: 11px;
+  letter-spacing: 1px;
+}
+
+.lunac-theme-editor__liner {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  min-height: 0;
+  padding: 12px;
+  border-radius: 10px;
+}
+
+.lunac-theme-editor__liner-title {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.lunac-theme-editor__liner-row {
+  font-size: 11.5px;
+}
+
+.lunac-theme-editor__playbar {
+  margin-top: auto;
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 11.5px;
+}
+
+.lunac-theme-editor__scene-chat {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+}
+
+.lunac-theme-editor__bubble {
+  padding: 9px 12px;
+  border-radius: 10px;
+  font-size: 12px;
+}
+
+.lunac-theme-editor__tool-card {
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 11px;
+}
+
+.lunac-theme-editor__input-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: auto;
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: 11.5px;
 }
 
 /* Model row: radio + name/subtitle on the left, effort segments on the right. */

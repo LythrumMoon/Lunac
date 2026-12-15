@@ -30,16 +30,128 @@ export type ThemeOverrides = Partial<ThemeTokens>;
 
 /** Custom full-bleed background shared with the Music window's frosted glass. */
 export const BACKGROUND_IMAGE_KEY = "lunac.appearance.backgroundImage";
+/** Frosted-glass strength in CSS px (0..32). */
+export const BACKGROUND_BLUR_KEY = "lunac.appearance.backgroundBlur";
+/** Backdrop opacity (0.05..1). */
+export const BACKGROUND_OPACITY_KEY = "lunac.appearance.backgroundOpacity";
+/** Persisted colour overrides, so every window and every restart agrees. */
+export const OVERRIDES_KEY = "lunac.appearance.overrides";
 
-function readStoredBackgroundImage(): string | null {
+export const BACKGROUND_BLUR_MIN = 0;
+export const BACKGROUND_BLUR_MAX = 32;
+export const BACKGROUND_BLUR_DEFAULT = 12;
+export const BACKGROUND_OPACITY_MIN = 0.05;
+export const BACKGROUND_OPACITY_MAX = 1;
+export const BACKGROUND_OPACITY_DEFAULT = 0.35;
+
+/** Every key whose change must wake the other open windows. */
+const APPEARANCE_KEYS: ReadonlySet<string> = new Set([
+  BACKGROUND_IMAGE_KEY,
+  BACKGROUND_BLUR_KEY,
+  BACKGROUND_OPACITY_KEY,
+  OVERRIDES_KEY,
+]);
+
+export function clampBackgroundBlur(value: number): number {
+  if (!Number.isFinite(value)) {
+    return BACKGROUND_BLUR_DEFAULT;
+  }
+  return Math.min(BACKGROUND_BLUR_MAX, Math.max(BACKGROUND_BLUR_MIN, value));
+}
+
+export function clampBackgroundOpacity(value: number): number {
+  if (!Number.isFinite(value)) {
+    return BACKGROUND_OPACITY_DEFAULT;
+  }
+  return Math.min(BACKGROUND_OPACITY_MAX, Math.max(BACKGROUND_OPACITY_MIN, value));
+}
+
+function readStoredItem(key: string): string | null {
   if (typeof window === "undefined") {
     return null;
   }
   try {
-    return window.localStorage.getItem(BACKGROUND_IMAGE_KEY);
+    return window.localStorage.getItem(key);
   } catch {
     return null;
   }
+}
+
+function writeStoredItem(key: string, value: string | null): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  try {
+    if (value === null) {
+      window.localStorage.removeItem(key);
+    } else {
+      window.localStorage.setItem(key, value);
+    }
+  } catch {
+    // Storage may be disabled or full; the in-memory value still applies.
+  }
+}
+
+function readStoredNumber(
+  key: string,
+  fallback: number,
+  clamp: (value: number) => number,
+): number {
+  const raw = readStoredItem(key);
+  if (raw === null || raw.trim() === "") {
+    return fallback;
+  }
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? clamp(parsed) : fallback;
+}
+
+const TOKEN_KEYS: ReadonlySet<string> = new Set([
+  "background",
+  "surfaceNav",
+  "surface",
+  "surfaceRaised",
+  "surfaceHover",
+  "accent",
+  "text",
+  "textDim",
+  "textMuted",
+  "danger",
+  "warning",
+  "success",
+  "info",
+  "terminal",
+  "border",
+  "divider",
+]);
+
+/** Unknown keys and non-string values are dropped; a corrupt blob = no overrides. */
+export function parseStoredOverrides(raw: string | null): ThemeOverrides {
+  if (!raw) {
+    return {};
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    const overrides: ThemeOverrides = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (TOKEN_KEYS.has(key) && typeof value === "string" && value.trim() !== "") {
+        overrides[key as keyof ThemeTokens] = value;
+      }
+    }
+    return overrides;
+  } catch {
+    return {};
+  }
+}
+
+function readStoredOverrides(): ThemeOverrides {
+  return parseStoredOverrides(readStoredItem(OVERRIDES_KEY));
+}
+
+function readStoredBackgroundImage(): string | null {
+  return readStoredItem(BACKGROUND_IMAGE_KEY);
 }
 
 /** 3-tier graphite palette, copied from app-flutter/lib/theme.dart. */
@@ -119,32 +231,90 @@ export function tokensToCssVariables(tokens: ThemeTokens): Record<string, string
   };
 }
 
+/** `--lunac-bg-image` value: `none` without a picture, `url("...")` with one. */
+export function backgroundImageCssValue(image: string | null): string {
+  const trimmed = (image ?? "").trim();
+  if (!trimmed) {
+    return "none";
+  }
+  return `url("${trimmed.replace(/"/g, "%22")}")`;
+}
+
+export interface BackgroundSettings {
+  image: string | null;
+  blur: number;
+  opacity: number;
+}
+
 export class ThemeStore {
   private overrides: ThemeOverrides = {};
   private backgroundImageValue: string | null = readStoredBackgroundImage();
+  private backgroundBlurValue: number = readStoredNumber(
+    BACKGROUND_BLUR_KEY,
+    BACKGROUND_BLUR_DEFAULT,
+    clampBackgroundBlur,
+  );
+  private backgroundOpacityValue: number = readStoredNumber(
+    BACKGROUND_OPACITY_KEY,
+    BACKGROUND_OPACITY_DEFAULT,
+    clampBackgroundOpacity,
+  );
   private listeners = new Set<(resolved: ResolvedTheme) => void>();
+
+  constructor() {
+    // A fresh window (or a restart) adopts whatever the last edit persisted;
+    // the `storage` listener keeps it live afterwards.
+    this.overrides = readStoredOverrides();
+    this.attachStorageSync();
+  }
 
   get resolved(): ResolvedTheme {
     return resolveTheme(this.overrides);
+  }
+
+  /** The raw (un-guarded) overrides the user actually picked. */
+  get customOverrides(): ThemeOverrides {
+    return { ...this.overrides };
   }
 
   get backgroundImage(): string | null {
     return this.backgroundImageValue;
   }
 
+  get backgroundBlur(): number {
+    return this.backgroundBlurValue;
+  }
+
+  get backgroundOpacity(): number {
+    return this.backgroundOpacityValue;
+  }
+
+  get backgroundSettings(): BackgroundSettings {
+    return {
+      image: this.backgroundImageValue,
+      blur: this.backgroundBlurValue,
+      opacity: this.backgroundOpacityValue,
+    };
+  }
+
   setBackgroundImage(image: string | null): void {
-    this.backgroundImageValue = image;
-    if (typeof window !== "undefined") {
-      try {
-        if (image) {
-          window.localStorage.setItem(BACKGROUND_IMAGE_KEY, image);
-        } else {
-          window.localStorage.removeItem(BACKGROUND_IMAGE_KEY);
-        }
-      } catch {
-        // Storage may be disabled or full; the in-memory value still applies.
-      }
-    }
+    const next = image && image.trim() ? image : null;
+    this.backgroundImageValue = next;
+    writeStoredItem(BACKGROUND_IMAGE_KEY, next);
+    this.commit();
+  }
+
+  setBackgroundBlur(blur: number): void {
+    const next = clampBackgroundBlur(blur);
+    this.backgroundBlurValue = next;
+    writeStoredItem(BACKGROUND_BLUR_KEY, String(next));
+    this.commit();
+  }
+
+  setBackgroundOpacity(opacity: number): void {
+    const next = clampBackgroundOpacity(opacity);
+    this.backgroundOpacityValue = next;
+    writeStoredItem(BACKGROUND_OPACITY_KEY, String(next));
     this.commit();
   }
 
@@ -155,11 +325,13 @@ export class ThemeStore {
 
   setOverrides(overrides: ThemeOverrides): ResolvedTheme {
     this.overrides = { ...this.overrides, ...overrides };
+    this.persistOverrides();
     return this.commit();
   }
 
   reset(): ResolvedTheme {
     this.overrides = {};
+    this.persistOverrides();
     return this.commit();
   }
 
@@ -167,6 +339,7 @@ export class ThemeStore {
     for (const key of keys) {
       delete this.overrides[key];
     }
+    this.persistOverrides();
     return this.commit();
   }
 
@@ -180,6 +353,49 @@ export class ThemeStore {
     for (const [name, value] of Object.entries(variables)) {
       target.style.setProperty(name, value);
     }
+    target.style.setProperty(
+      "--lunac-bg-image",
+      backgroundImageCssValue(this.backgroundImageValue),
+    );
+    target.style.setProperty("--lunac-bg-blur", `${this.backgroundBlurValue}px`);
+    target.style.setProperty("--lunac-bg-opacity", `${this.backgroundOpacityValue}`);
+  }
+
+  /**
+   * Another window wrote to `localStorage`: adopt its values and re-run the
+   * same `applyToDocument` + subscriber fan-out a local edit would trigger.
+   */
+  private attachStorageSync(): void {
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") {
+      return;
+    }
+    window.addEventListener("storage", (event: StorageEvent) => {
+      if (event.key !== null && !APPEARANCE_KEYS.has(event.key)) {
+        return;
+      }
+      this.reloadFromStorage();
+    });
+  }
+
+  private reloadFromStorage(): void {
+    this.backgroundImageValue = readStoredBackgroundImage();
+    this.backgroundBlurValue = readStoredNumber(
+      BACKGROUND_BLUR_KEY,
+      BACKGROUND_BLUR_DEFAULT,
+      clampBackgroundBlur,
+    );
+    this.backgroundOpacityValue = readStoredNumber(
+      BACKGROUND_OPACITY_KEY,
+      BACKGROUND_OPACITY_DEFAULT,
+      clampBackgroundOpacity,
+    );
+    this.overrides = readStoredOverrides();
+    this.commit();
+  }
+
+  private persistOverrides(): void {
+    const keys = Object.keys(this.overrides);
+    writeStoredItem(OVERRIDES_KEY, keys.length > 0 ? JSON.stringify(this.overrides) : null);
   }
 
   private commit(): ResolvedTheme {

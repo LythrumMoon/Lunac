@@ -16,6 +16,7 @@ import {
   UniversalSearch,
   type UniversalSearchItem,
 } from "../../components/UniversalSearch";
+import { ThemedBackdrop } from "../../components/ThemedBackdrop";
 import type {
   AdvisorySeverity,
   AdvisorySnapshot,
@@ -532,6 +533,10 @@ export function ChatWindow({
                 </div>
               ) : null}
               <div className="lunac-chat-window__stream-wrap">
+                <ThemedBackdrop
+                  className="lunac-themed-backdrop--chat"
+                  scope="chat"
+                />
                 <ChatStream
                   sessionId={sessionId}
                   turns={turnsWithTodos}

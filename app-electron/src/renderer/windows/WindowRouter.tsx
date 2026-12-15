@@ -873,6 +873,9 @@ const TerminalView = lazy(() =>
 const SettingsWindow = lazy(() =>
   import("./settings/SettingsWindow").then((m) => ({ default: m.SettingsWindow })),
 );
+const ThemeEditorWindow = lazy(() =>
+  import("./settings/ThemeEditorWindow").then((m) => ({ default: m.ThemeEditorWindow })),
+);
 
 /*
  * Warm-up: the chat shell toggles its preview panel and terminal host on a
@@ -4764,6 +4767,12 @@ export function WindowRouter({ kind, pluginId }: { kind: string; pluginId?: stri
       return <ChatHost />;
     case "settings":
       return <SettingsHost />;
+    case "theme-editor":
+      return (
+        <Suspense fallback={<WindowLoading />}>
+          <ThemeEditorWindow />
+        </Suspense>
+      );
     case "pet-console":
       return <PetHost />;
     case "preview":

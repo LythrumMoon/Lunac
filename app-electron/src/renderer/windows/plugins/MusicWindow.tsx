@@ -790,6 +790,10 @@ export function MusicWindow({
   const [backgroundImage, setBackgroundImage] = useState<string | null>(
     () => themeStore.backgroundImage,
   );
+  const [backgroundBlur, setBackgroundBlur] = useState<number>(() => themeStore.backgroundBlur);
+  const [backgroundOpacity, setBackgroundOpacity] = useState<number>(
+    () => themeStore.backgroundOpacity,
+  );
 
   const rippleId = useRef(0);
   const rippleTimers = useRef(new Map<number, number>());
@@ -807,7 +811,15 @@ export function MusicWindow({
   const gradientId = `lunac-vinyl-silver-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const titlePathId = `lunac-vinyl-title-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
 
-  useEffect(() => themeStore.subscribe(() => setBackgroundImage(themeStore.backgroundImage)), []);
+  useEffect(
+    () =>
+      themeStore.subscribe(() => {
+        setBackgroundImage(themeStore.backgroundImage);
+        setBackgroundBlur(themeStore.backgroundBlur);
+        setBackgroundOpacity(themeStore.backgroundOpacity);
+      }),
+    [],
+  );
 
   /**
    * A bare `<MusicWindow />` (as `WindowRouter.tsx` renders it) has no track
@@ -2007,7 +2019,15 @@ export function MusicWindow({
       <div
         className="lunac-music__backdrop"
         aria-hidden="true"
-        style={backgroundImage ? { backgroundImage: `url("${backgroundImage}")` } : undefined}
+        style={
+          backgroundImage
+            ? {
+                backgroundImage: `url("${backgroundImage}")`,
+                filter: `blur(${backgroundBlur}px)`,
+                opacity: backgroundOpacity,
+              }
+            : undefined
+        }
       />
       <div className="lunac-music__frost" aria-hidden="true" />
       {ripples.map((ripple) => (

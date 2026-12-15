@@ -155,6 +155,7 @@ const WINDOW_KINDS = new Set([
   "launcher",
   "chat",
   "settings",
+  "theme-editor",
   "pet",
   "pet-console",
   "preview",
