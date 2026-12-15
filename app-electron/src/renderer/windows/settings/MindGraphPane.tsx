@@ -55,9 +55,18 @@ export interface MindGraphPaneProps {
   onApprove?: (id: string, editedText?: string) => void;
   onReject?: (id: string) => void;
   onReindex?: () => void | Promise<void>;
+  /** 一键从近期会话提炼待审建议；resolve 出的计数用于结果提示。 */
+  onDistill?: () => Promise<MindDistillResult>;
   onRefresh?: () => void;
   onToggleSelfBootstrap?: (enabled: boolean) => void;
   onToggleAutoPopup?: (enabled: boolean) => void;
+}
+
+/** `POST /api/mind/distill` 的返回形状（缺字段时按 0 当）。 */
+export interface MindDistillResult {
+  sessionsScanned?: number;
+  proposalsCreated?: number;
+  pendingTotal?: number;
 }
 
 const FILTERS: ReadonlyArray<{ id: string; label: string }> = [
@@ -105,6 +114,7 @@ export function MindGraphPane({
   onApprove,
   onReject,
   onReindex,
+  onDistill,
   onRefresh,
   onToggleSelfBootstrap,
   onToggleAutoPopup,
@@ -114,6 +124,8 @@ export function MindGraphPane({
   const [bootstrap, setBootstrap] = useState(selfBootstrapEnabled);
   const [autoPopup, setAutoPopup] = useState(autoPopupEnabled);
   const [reindexing, setReindexing] = useState(false);
+  const [distilling, setDistilling] = useState(false);
+  const [distillNote, setDistillNote] = useState("");
   const [statusNote, setStatusNote] = useState("");
 
   useEffect(() => setBootstrap(selfBootstrapEnabled), [selfBootstrapEnabled]);
@@ -173,6 +185,23 @@ export function MindGraphPane({
     }
   };
 
+  const distill = async () => {
+    setDistilling(true);
+    setDistillNote("");
+    try {
+      const result = await onDistill?.();
+      const scanned = result?.sessionsScanned ?? 0;
+      const created = result?.proposalsCreated ?? 0;
+      setDistillNote(
+        created > 0 ? `已扫描 ${scanned} 个会话，新增 ${created} 条建议` : "近期会话暂无新建议",
+      );
+    } catch {
+      setDistillNote("提炼失败");
+    } finally {
+      setDistilling(false);
+    }
+  };
+
   return (
     <section className="lunac-settings-pane" aria-label="认知与演进">
       <div className="lunac-settings-section-bar">
@@ -221,6 +250,22 @@ export function MindGraphPane({
       <div className="lunac-settings-section-bar">
         <span>人类主权提案审批</span>
         <span className="lunac-settings-section-bar__count">{pendingCount} 待审</span>
+      </div>
+      <div className="lunac-settings-toolbar">
+        <button
+          type="button"
+          className="lunac-settings-button"
+          data-testid="mind-distill-btn"
+          disabled={distilling}
+          onClick={() => void distill()}
+        >
+          {distilling ? "提炼中..." : "从近期会话提炼建议"}
+        </button>
+        {distillNote ? (
+          <span className="lunac-mind-status" role="status">
+            {distillNote}
+          </span>
+        ) : null}
       </div>
       <div className="lunac-mind-filters" role="group" aria-label="提案筛选">
         {FILTERS.map((filter) => (

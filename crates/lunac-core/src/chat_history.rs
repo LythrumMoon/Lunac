@@ -401,6 +401,12 @@ fn run_derivations(root: &Path, id: &str, session: &serde_json::Value) {
     if let Err(reason) = crate::library::index_session(root, session) {
         eprintln!("[lunac-history] 重建会话索引失败（{id}）: {reason}");
     }
+    // 「自举演进」开关（`AI 设置 -> 认知与演进`）：关着就不写待审建议。
+    // 显式 API（`mind_graph::distill_recent_sessions` / 单测）不走这条自动路，
+    // 所以开关关着也能手工提炼。
+    if !crate::chat_settings::load(root).self_evolve {
+        return;
+    }
     if let Err(reason) = crate::mind_graph::consolidate_session_snapshot(root, session) {
         eprintln!("[lunac-history] 巩固会话认知快照失败（{id}）: {reason}");
     }
@@ -676,14 +682,33 @@ pub fn fork_from_chat(
 }
 
 
+/// 最近 `limit` 条会话的完整 payload（按 `updated_at` 降序）。
+///
+/// `mind_graph::distill_recent_sessions` 的输入：只取最近几条，不把历史全库
+/// 拉进内存；`limit == 0` 返回空向量（缺省条数由调用方给）。
+pub fn recent_sessions(root: &Path, limit: usize) -> Vec<serde_json::Value> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    load_sessions(root, Some(limit as i64))
+}
+
 fn read_sessions(root: &Path) -> Vec<serde_json::Value> {
+    load_sessions(root, None)
+}
+
+/// 全部（或最近 N 条）会话 payload，按 `updated_at` 降序；`None` = 不限条数
+/// （SQLite 里 `LIMIT -1` 就是「不限」，一个查询路径管两种需求）。
+fn load_sessions(root: &Path, limit: Option<i64>) -> Vec<serde_json::Value> {
     let Ok(conn) = open(root) else {
         return Vec::new();
     };
-    let Ok(mut stmt) = conn.prepare("SELECT payload FROM sessions ORDER BY updated_at DESC") else {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT payload FROM sessions ORDER BY updated_at DESC LIMIT ?1",
+    ) else {
         return Vec::new();
     };
-    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
+    let Ok(rows) = stmt.query_map(params![limit.unwrap_or(-1)], |row| row.get::<_, String>(0)) else {
         return Vec::new();
     };
     rows.flatten()
@@ -1901,6 +1926,9 @@ mod tests {
     #[test]
     fn session_save_and_delete_keep_mind_graph_in_sync() {
         let root = temp_root("mind-sync");
+        // 自举演进开关打开，保存会话才会写认知快照。
+        crate::chat_settings::save_patch(&root, &serde_json::json!({"selfEvolve": true}))
+            .unwrap();
         let mut value = session("mind-1", 10);
         value["workspace"] = serde_json::json!("D:\\work\\proj");
         value["steps"] = serde_json::json!([
@@ -1952,6 +1980,76 @@ mod tests {
             )
             .unwrap();
         assert_eq!(dangling, 0, "删除后不得留下悬空边");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 「自举演进」开关真正生效：关着时保存会话不写待审建议，打开后才写。
+    #[test]
+    fn self_evolve_switch_gates_automatic_mind_consolidation() {
+        let root = temp_root("self-evolve-gate");
+        assert!(
+            !crate::chat_settings::load(&root).self_evolve,
+            "自举演进默认关闭"
+        );
+
+        let mut value = session("evolve-1", 10);
+        value["workspace"] = serde_json::json!("D:\\work\\proj");
+        value["steps"] = serde_json::json!([
+            {"kind": "user", "text": "发布脚本失败了，重来一次"},
+            {"kind": "toolUse", "name": "Read", "detail": "{}"},
+            {"kind": "toolResult", "text": "error: not found"},
+            {"kind": "toolUse", "name": "Edit", "detail": "{}"},
+            {"kind": "toolResult", "text": "ok"},
+            {"kind": "assistant", "text": "已修复发布脚本"}
+        ]);
+        upsert(&root, &value).unwrap();
+
+        let db = crate::library::db_path(&root);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let pending: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mind_proposals WHERE status = 'pending'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, 0, "开关关着时不得写待审建议");
+        let episodes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mind_nodes WHERE substr(id, 1, 3) = 'ep:'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(episodes, 0, "开关关着时不做认知巩固");
+
+        crate::chat_settings::save_patch(&root, &serde_json::json!({"selfEvolve": true}))
+            .unwrap();
+        upsert(&root, &value).unwrap();
+        let pending: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mind_proposals WHERE status = 'pending'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, 1, "开关打开后保存会话必须写出一条待审建议");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 一键提炼的输入：`recent_sessions` 只返回最近 N 条（按 `updatedAt` 降序）。
+    #[test]
+    fn recent_sessions_returns_the_newest_n_payloads() {
+        let root = temp_root("recent-sessions");
+        for (id, updated) in [("a", 10u64), ("b", 20), ("c", 30)] {
+            upsert(&root, &session(id, updated)).unwrap();
+        }
+        let recent = recent_sessions(&root, 2);
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0]["id"], serde_json::json!("c"));
+        assert_eq!(recent[1]["id"], serde_json::json!("b"));
+        assert!(recent_sessions(&root, 0).is_empty(), "0 条即空");
+        assert_eq!(recent_sessions(&root, 99).len(), 3, "少于上限时返回全部");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

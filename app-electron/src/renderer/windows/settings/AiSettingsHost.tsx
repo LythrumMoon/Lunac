@@ -15,7 +15,7 @@ import type { CapabilityPackEntry, SkillEntry } from "./SkillsPacksPane";
 import type { ModelProfile, ModelTestResult } from "./ModelsPane";
 import type { PersonaEntry } from "./PersonasPane";
 import type { PricingState, UsageDay, UsageRange } from "./UsageCostPane";
-import type { MindEmbedding, MindProposal, MindStats } from "./MindGraphPane";
+import type { MindDistillResult, MindEmbedding, MindProposal, MindStats } from "./MindGraphPane";
 import type { ToolEntry } from "./ToolsMcpPane";
 
 export interface AiSettingsHostProps {
@@ -507,6 +507,38 @@ export function AiSettingsHost({
     await loadMind();
   }, [client, loadMind]);
 
+  const distillMind = useCallback(async (): Promise<MindDistillResult> => {
+    if (!client) {
+      return { sessionsScanned: 0, proposalsCreated: 0, pendingTotal: 0 };
+    }
+    const response = await client.postJson<{
+      sessionsScanned?: unknown;
+      proposalsCreated?: unknown;
+      pendingTotal?: unknown;
+    }>("/api/mind/distill", { limit: 10 });
+    const result: MindDistillResult = {
+      sessionsScanned: typeof response.sessionsScanned === "number" ? response.sessionsScanned : 0,
+      proposalsCreated:
+        typeof response.proposalsCreated === "number" ? response.proposalsCreated : 0,
+      pendingTotal: typeof response.pendingTotal === "number" ? response.pendingTotal : 0,
+    };
+    await Promise.all([loadProposals(proposalStatus), loadMind()]);
+    return result;
+  }, [client, loadMind, loadProposals, proposalStatus]);
+
+  // 把「自举演进」从关切到开、且当前一条待审建议都没有时，后台静默提炼一次，
+  // 让用户打开开关后立即看到可用建议（提炼失败不影响开关已落盘）。
+  const toggleSelfEvolve = useCallback(
+    (enabled: boolean) => {
+      setSelfEvolve(enabled);
+      void saveChatToggle({ selfEvolve: enabled });
+      if (enabled && (mindStats.pendingProposals ?? 0) === 0) {
+        void distillMind().catch(() => undefined);
+      }
+    },
+    [distillMind, mindStats.pendingProposals, saveChatToggle],
+  );
+
   return (
     <AiSettingsWindow
       initialTab={initialTab}
@@ -602,14 +634,12 @@ export function AiSettingsHost({
           void rejectProposal(id);
         },
         onReindex: reindexMind,
+        onDistill: distillMind,
         onRefresh: () => {
           void loadMind();
           void loadProposals(proposalStatus);
         },
-        onToggleSelfBootstrap: (enabled) => {
-          setSelfEvolve(enabled);
-          void saveChatToggle({ selfEvolve: enabled });
-        },
+        onToggleSelfBootstrap: toggleSelfEvolve,
         onToggleAutoPopup: (enabled) => {
           setAutoPopup(enabled);
           void saveChatToggle({ autoPopup: enabled });

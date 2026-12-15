@@ -46,7 +46,7 @@ pub const EFFECT_CLASSES: &[&str] = &["read_only", "reversible_write", "irrevers
 /// 衰减权重低于这个值就当「已经死了」，遍历时截断。
 pub const DECAY_CUTOFF: f64 = 0.05;
 /// Titans / MIRAS 惊喜阈值：只有达到它才允许生成 draft proposal。
-pub const SURPRISE_GATE: f64 = 0.65;
+pub const SURPRISE_GATE: f64 = 0.45;
 /// 一条边默认的时间常数（小时）。
 const DEFAULT_TAU_HOURS: f64 = 168.0;
 /// 检索默认最多返回的种子数 / 关联数。
@@ -57,6 +57,8 @@ const MAX_SEEDS: usize = 512;
 const SESSION_BODY_CHARS: usize = 4_000;
 /// 会话快照标题的最大字符数。
 const SESSION_TITLE_CHARS: usize = 120;
+/// 一键提炼默认扫描的近期会话数。
+const DEFAULT_DISTILL_SESSIONS: usize = 10;
 /// 向量召回的最低余弦相似度（CMD-095：`sim >= 0.12`）。
 const VECTOR_SIM_FLOOR: f32 = 0.12;
 /// Hybrid RRF 的标准平滑常数。
@@ -307,6 +309,8 @@ struct ProposalContent {
     rationale: String,
     source_excerpt: String,
     novelty: f64,
+    /// 这次会话是否有实质内容（多轮 / 工具 / 纠错）。`false` 时即使惊喜度越闸也不写提案。
+    substantive: bool,
 }
 
 /// 巩固报告。
@@ -1282,7 +1286,9 @@ fn consolidate_episode_with_content(
     reinforced.sort();
     reinforced.dedup();
 
-    let gated = episode.surprise >= SURPRISE_GATE;
+    // 闸门 = 惊喜度够高 **且** 会话有实质内容：单轮寒暄不该变成待审建议。
+    let gated = episode.surprise >= SURPRISE_GATE
+        && (content.is_none() || content.is_some_and(|content| content.substantive));
     let mut proposal_id = None;
     if gated {
         let id = format!("prop:{episode_id}");
@@ -1311,6 +1317,7 @@ fn consolidate_episode_with_content(
                         ),
                         source_excerpt: clip_chars(episode.body.trim(), SOURCE_EXCERPT_CHARS),
                         novelty: episode.surprise,
+                        substantive: true,
                     };
                     &derived
                 }
@@ -1523,7 +1530,32 @@ impl SessionFacts {
         let signals = (self.used_tools.len() + self.applied_skills.len()) as f64;
         // 饱和曲线：0 个信号 = 0，1 个 = 0.28，3 个 = 0.63，6 个 = 0.86。
         let diversity = 1.0 - (-signals / 3.0).exp();
-        (0.55 * novelty + 0.30 * correction + 0.15 * diversity).clamp(0.0, 1.0)
+        // 多轮交互本身也是信号：1 轮 = 0.39，2 轮 = 0.63，3 轮 = 0.78，4 轮 = 0.86。
+        let turns = self.user_prompts.len() as f64;
+        let engagement = 1.0 - (-turns / 2.0).exp();
+        (0.52 * novelty + 0.28 * correction + 0.12 * diversity + 0.08 * engagement)
+            .clamp(0.0, 1.0)
+    }
+
+    /// 会话是否有实质内容：多轮交互、工具 / 技能调用、纠错或失败恢复、上游蒸馏事实。
+    ///
+    /// 单轮寒暄不值得变成待审建议。`substantive` 为 false 时，即使惊喜度越过
+    /// `SURPRISE_GATE` 也不会写提案（闸门的一半是「值不值得」，不只是「有没有新意」）。
+    fn substantive(&self) -> bool {
+        if self.user_correction
+            || self.failed_and_recovered
+            || !self.used_tools.is_empty()
+            || !self.applied_skills.is_empty()
+            || !self.distilled_facts.is_empty()
+        {
+            return true;
+        }
+        let meaningful = self
+            .user_prompts
+            .iter()
+            .filter(|prompt| normalize_text(prompt).chars().count() >= 8)
+            .count();
+        meaningful >= 2
     }
 
     /// 用户纠正时抽取的简洁反模式规则（只描述模式，不复述原始提示词）。
@@ -2260,7 +2292,8 @@ fn clear_episode_edges(conn: &Connection, episode_id: &str) -> Result<(), String
 }
 
 /// 把一份已落盘的会话快照巩固成 `ep:<session_id>`：episode 节点 + `used_tool` /
-/// `applied_skill` 边 + 同域节点强化；只有 `surprise >= 0.65` 才写 `pending` 提案。
+/// `applied_skill` 边 + 同域节点强化；只有 `surprise >= SURPRISE_GATE` 且会话有
+/// 实质内容时才写 `pending` 提案。
 ///
 /// 这是**慢循环**入口：不阻塞、不触碰活跃 `Persona` / `Procedure`（技能节点只在
 /// 缺失时创建，已有节点只强化，从不改正文 / 作用域）。
@@ -2312,6 +2345,7 @@ pub fn consolidate_session_snapshot(
         rationale: facts.rationale(novelty, surprise),
         source_excerpt: facts.source_excerpt(),
         novelty,
+        substantive: facts.substantive(),
     };
     let episode = EpisodeInput {
         id: episode_id.clone(),
@@ -2338,6 +2372,58 @@ pub fn consolidate_session_snapshot(
 }
 
 // ── 人格库 -> 认知库镜像（Stage 3B / CMD-089）───────────────────────
+
+/// 一次「从近期会话提炼建议」的结果。
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct DistillReport {
+    pub sessions_scanned: usize,
+    pub proposals_created: usize,
+    pub pending_total: usize,
+}
+
+/// 一键提炼：把 `chat.db` 里最近的 `max_sessions` 条有效会话重新过一遗慢循环。
+///
+/// 与 `chat_history` 自动巩固调的是同一个 `consolidate_session_snapshot`，因此：
+///   · 只写 `mind_proposals`（`pending`），**绝不**自动修改活跃人格 / 技能；
+///   · 提案 id 是 `prop:ep:<session_id>`，重复点击只会刷新同一条，不会生成重复条目；
+///   · 已批准 / 已拒绝的提案不会被重新翻成 `pending`。
+///
+/// `max_sessions == 0` 时用默认的 10 条。会话为空库时安静返回零计数。
+pub fn distill_recent_sessions(
+    root: &Path,
+    max_sessions: usize,
+) -> Result<DistillReport, String> {
+    let limit = if max_sessions == 0 {
+        DEFAULT_DISTILL_SESSIONS
+    } else {
+        max_sessions
+    };
+    let sessions = crate::chat_history::recent_sessions(root, limit);
+    let mut report = DistillReport {
+        sessions_scanned: sessions.len(),
+        ..DistillReport::default()
+    };
+    for session in &sessions {
+        let outcome = consolidate_session_snapshot(root, session)?;
+        if outcome.proposal_id.is_some() {
+            report.proposals_created += 1;
+        }
+    }
+    report.pending_total = pending_proposal_count(root)?;
+    Ok(report)
+}
+
+fn pending_proposal_count(root: &Path) -> Result<usize, String> {
+    let conn = open(root)?;
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM mind_proposals WHERE status = 'pending'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("统计待审提案失败: {e}"))?;
+    Ok(count.max(0) as usize)
+}
 
 fn persona_scope_of(scope: &str) -> Option<&'static str> {
     match scope.trim() {
@@ -3347,7 +3433,7 @@ enum ChatTrack { direct, orchestrated }
             scope: "ai".to_string(),
             title: "构建经验".to_string(),
             body: "一次高惊喜构建：新发现".to_string(),
-            surprise: 0.65,
+            surprise: SURPRISE_GATE,
             confidence: 0.8,
             related: vec![RelatedEdge {
                 dst_id: "sem:base".to_string(),
@@ -3357,7 +3443,7 @@ enum ChatTrack { direct, orchestrated }
             now_ms: Some(now),
         };
         let high_report = consolidate_episode(&root, &high).unwrap();
-        assert!(high_report.gated, "surprise 恰好 0.65 必须触发");
+        assert!(high_report.gated, "surprise 恰好到闸门必须触发");
         assert!(high_report.proposal_id.is_some());
         assert!(high_report.reinforced.contains(&"sem:base".to_string()));
         assert_eq!(stats(&root).unwrap()["pendingProposals"], json!(1));
@@ -4047,6 +4133,131 @@ enum ChatTrack { direct, orchestrated }
         drop(conn);
         let stored = list_proposals(&root, "approved").unwrap();
         assert_eq!(stored[0]["afterText"], json!("规则：微调后的发布流程"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 多轮技术问答 + 工具调用（无纠正、无失败）必须稳定越过闸门，产出中文可执行建议。
+    #[test]
+    fn substantive_multi_turn_session_crosses_the_gate() {
+        let root = temp_root("distill-multi-turn");
+        let session = json!({
+            "id": "sess-multi",
+            "title": "排查表格排序错位",
+            "workspace": "D:\\work\\lunac",
+            "steps": [
+                {"kind": "user", "text": "设置页的提案列表排序错位了，帮我看看哪里的问题"},
+                {"kind": "toolUse", "name": "Grep", "detail": "{\"pattern\":\"pendingProposals\"}"},
+                {"kind": "toolResult", "text": "MindGraphPane.tsx:133"},
+                {"kind": "toolUse", "name": "Read", "detail": "{\"path\":\"MindGraphPane.tsx\"}"},
+                {"kind": "user", "text": "把待审提案的统计口径统一到后端返回的数字上"},
+                {"kind": "toolUse", "name": "Edit", "detail": "{\"path\":\"MindGraphPane.tsx\"}"},
+                {"kind": "toolResult", "text": "ok"},
+                {"kind": "assistant", "text": "已把待审提案数量的统计口径统一到后端返回的待审总数，前端不再自行推算。"}
+            ],
+            "messages": []
+        });
+        let report = consolidate_session_snapshot(&root, &session).unwrap();
+        let surprise = load_node(&open(&root).unwrap(), "ep:sess-multi")
+            .unwrap()
+            .unwrap()
+            .surprise;
+        assert!(
+            report.gated,
+            "多轮技术问答 + 工具调用必须越过闸门（实际惊喜度 {surprise:.3}）"
+        );
+        let proposal_id = report.proposal_id.expect("越闸必须有 pending 建议");
+        let proposals = list_proposals(&root, "pending").unwrap();
+        let proposal = &proposals.as_array().unwrap()[0];
+        assert_eq!(proposal["id"], json!(proposal_id));
+        assert!(
+            proposal["afterText"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .any(is_cjk),
+            "建议正文必须是中文可执行文本：{}",
+            proposal["afterText"]
+        );
+        // 慢循环只新增 episode + 工具能力节点，绝不改活跃人格 / 技能。
+        assert_eq!(stats(&root).unwrap()["nodes"], json!(4));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 单轮寒暄即使语义新鲜也不产生待审建议，避免噪声。
+    #[test]
+    fn trivial_single_turn_session_never_generates_a_proposal() {
+        let root = temp_root("distill-trivial");
+        let session = json!({
+            "id": "sess-hi",
+            "title": "打招呼",
+            "steps": [
+                {"kind": "user", "text": "在吗"},
+                {"kind": "assistant", "text": "在的，有什么可以帮你？"}
+            ],
+            "messages": []
+        });
+        let report = consolidate_session_snapshot(&root, &session).unwrap();
+        assert!(!report.gated, "单轮寒暄不得越过闸门");
+        assert!(report.proposal_id.is_none());
+        assert_eq!(stats(&root).unwrap()["pendingProposals"], json!(0));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 一键提炼：扫描 `chat.db` 近期会话，产出 pending 建议；重复调用幂等。
+    #[test]
+    fn distill_recent_sessions_is_idempotent() {
+        let root = temp_root("distill-recent");
+        // 两条主题完全不同的实质会话（相同主题会被语义新颖度去重，那正是预期行为）。
+        let sessions = [
+            json!({
+                "id": "sess-0",
+                "title": "修复发布脚本",
+                "workspace": "D:\\work\\lunac",
+                "createdAt": 1,
+                "updatedAt": 10,
+                "steps": [
+                    {"kind": "user", "text": "发布脚本失败了，重来一次"},
+                    {"kind": "toolUse", "name": "Read", "detail": "{}"},
+                    {"kind": "toolResult", "text": "error: not found"},
+                    {"kind": "toolUse", "name": "Edit", "detail": "{}"},
+                    {"kind": "toolResult", "text": "ok"},
+                    {"kind": "assistant", "text": "已修复发布脚本并跑通测试"}
+                ],
+                "messages": []
+            }),
+            json!({
+                "id": "sess-1",
+                "title": "排查登录超时",
+                "workspace": "D:\\work\\lunac",
+                "createdAt": 1,
+                "updatedAt": 11,
+                "steps": [
+                    {"kind": "user", "text": "登录接口超时了，应该改成指数退避"},
+                    {"kind": "toolUse", "name": "Grep", "detail": "{}"},
+                    {"kind": "toolResult", "text": "error: timeout"},
+                    {"kind": "toolUse", "name": "Write", "detail": "{}"},
+                    {"kind": "toolResult", "text": "ok"},
+                    {"kind": "assistant", "text": "已把重试改成指数退避并补上日志"}
+                ],
+                "messages": []
+            }),
+        ];
+        for session in &sessions {
+            crate::chat_history::upsert(&root, session).unwrap();
+        }
+        let first = distill_recent_sessions(&root, 10).unwrap();
+        assert_eq!(first.sessions_scanned, 2);
+        assert_eq!(first.proposals_created, 2, "两条会话各产生一条建议");
+        assert_eq!(first.pending_total, 2);
+
+        let second = distill_recent_sessions(&root, 10).unwrap();
+        assert_eq!(second.sessions_scanned, 2);
+        assert_eq!(second.proposals_created, 0, "重复提炼不得新增建议");
+        assert_eq!(second.pending_total, 2, "待审总数也不变");
+
+        // 限条数只扫最近的 N 条；0 = 默认 10 条。
+        assert_eq!(distill_recent_sessions(&root, 1).unwrap().sessions_scanned, 1);
+        assert_eq!(distill_recent_sessions(&root, 0).unwrap().sessions_scanned, 2);
         let _ = std::fs::remove_dir_all(&root);
     }
 

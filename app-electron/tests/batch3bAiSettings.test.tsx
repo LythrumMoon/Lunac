@@ -13,6 +13,9 @@ function json(body: unknown): Response {
 
 let savedModels: Array<Record<string, unknown>>;
 let activeModelId: string;
+let pendingProposals: number;
+let distillCalls: number;
+let chatSelfEvolve: boolean;
 
 beforeEach(() => {
   savedModels = [
@@ -26,6 +29,10 @@ beforeEach(() => {
     },
   ];
   activeModelId = "m1";
+  // 默认已有 1 条待审提案：只有显式测试「开关自动提炼」的用例才从 0 起算。
+  pendingProposals = 1;
+  distillCalls = 0;
+  chatSelfEvolve = false;
   vi.stubGlobal("WebSocket", undefined);
   window.lunac = {
     getDaemon: vi.fn(async () => ({ port: 41234, token: "token", pid: 1 })),
@@ -69,7 +76,7 @@ beforeEach(() => {
             personas: [{ id: "p1", name: "默认", scope: "ai", prompt: "" }],
             activeAiId: "p1",
           },
-          chat: { runMode: "manual", selfEvolve: false, autoPopup: true },
+          chat: { runMode: "manual", selfEvolve: chatSelfEvolve, autoPopup: true },
         });
       }
       if (url.includes("/api/ai/tools")) {
@@ -110,10 +117,37 @@ beforeEach(() => {
         });
       }
       if (url.includes("/api/mind/stats")) {
-        return json({ ok: true, stats: { nodes: 24, edges: 11, pendingProposals: 1 } });
+        return json({ ok: true, stats: { nodes: 24, edges: 11, pendingProposals } });
+      }
+      if (url.includes("/api/mind/distill")) {
+        distillCalls += 1;
+        const created = pendingProposals === 0 ? 2 : 0;
+        pendingProposals += created;
+        return json({
+          ok: true,
+          sessionsScanned: 3,
+          proposalsCreated: created,
+          pendingTotal: pendingProposals,
+        });
       }
       if (url.includes("/api/mind/proposals")) {
-        return json({ ok: true, proposals: { ok: true, proposals: [] } });
+        return json({
+          ok: true,
+          proposals: {
+            ok: true,
+            proposals:
+              pendingProposals > 0
+                ? [{ id: "prop:ep:distilled", title: "提炼出的建议", status: "pending" }]
+                : [],
+          },
+        });
+      }
+      if (url.includes("/api/ai/chat-settings")) {
+        const patch = JSON.parse(String(init?.body ?? "{}")) as { selfEvolve?: boolean };
+        if (typeof patch.selfEvolve === "boolean") {
+          chatSelfEvolve = patch.selfEvolve;
+        }
+        return json({ ok: true });
       }
       if (url.includes("/api/chat/history")) {
         return json({ ok: true, sessions: [] });
@@ -230,5 +264,50 @@ describe("Batch 3B embedded AI settings", () => {
     expect(screen.getByText("认知图谱与混合检索状态")).toBeTruthy();
     expect(screen.getByText("人类主权提案审批")).toBeTruthy();
     expect(screen.getByText("自举演进模式（实验性，默认关闭）")).toBeTruthy();
+  });
+
+  it("distills recent sessions from the mind pane and refreshes proposals and stats", async () => {
+    pendingProposals = 0;
+    render(<WindowRouter kind="chat" />);
+    fireEvent.click(await screen.findByRole("button", { name: "AI 设置" }));
+    const dialog = await screen.findByRole("dialog", { name: "AI 设置" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "认知与演进" }));
+    await screen.findByText("人类主权提案审批");
+
+    const button = await screen.findByTestId("mind-distill-btn");
+    expect(button.textContent).toBe("从近期会话提炼建议");
+    await act(async () => {
+      fireEvent.click(button);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(distillCalls).toBe(1);
+    expect(await screen.findByText("已扫描 3 个会话，新增 2 条建议")).toBeTruthy();
+    // 提炼完成后刷新了提案列表与图谱统计。
+    expect(await screen.findByText("提炼出的建议")).toBeTruthy();
+    expect(screen.getAllByText("2 待审").length).toBeGreaterThan(0);
+  });
+
+  it("silently distills once when self-evolution is switched on with zero pending proposals", async () => {
+    pendingProposals = 0;
+    render(<WindowRouter kind="chat" />);
+    fireEvent.click(await screen.findByRole("button", { name: "AI 设置" }));
+    const dialog = await screen.findByRole("dialog", { name: "AI 设置" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "认知与演进" }));
+    const toggle = await screen.findByRole("checkbox", { name: "自举演进" });
+    expect(distillCalls).toBe(0);
+
+    await act(async () => {
+      fireEvent.click(toggle);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(chatSelfEvolve).toBe(true);
+    await waitFor(() => expect(distillCalls).toBe(1));
+    expect((await screen.findAllByText("2 待审")).length).toBeGreaterThan(0);
   });
 });

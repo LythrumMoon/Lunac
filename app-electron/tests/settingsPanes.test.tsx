@@ -357,6 +357,57 @@ describe("MindGraphPane", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: "自动弹出通知浮窗" }));
     expect(onAutoPopup).toHaveBeenCalledWith(false);
   });
+
+  it("distills proposals from recent sessions with a busy state and a result note", async () => {
+    let release: (value: { sessionsScanned: number; proposalsCreated: number; pendingTotal: number }) => void =
+      () => undefined;
+    const onDistill = vi.fn(
+      () =>
+        new Promise<{ sessionsScanned: number; proposalsCreated: number; pendingTotal: number }>(
+          (resolve) => {
+            release = resolve;
+          },
+        ),
+    );
+    render(<MindGraphPane stats={{ nodes: 3, edges: 1, pendingProposals: 0 }} onDistill={onDistill} />);
+
+    const button = screen.getByTestId("mind-distill-btn") as HTMLButtonElement;
+    expect(button.textContent).toBe("从近期会话提炼建议");
+    expect(button.disabled).toBe(false);
+
+    fireEvent.click(button);
+    // 提炼中：文案变「提炼中...」且按钮禁用防连点。
+    expect(button.disabled).toBe(true);
+    expect(button.textContent).toBe("提炼中...");
+    fireEvent.click(button);
+    expect(onDistill).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("提炼中...")).toBeTruthy();
+
+    await act(async () => {
+      release({ sessionsScanned: 4, proposalsCreated: 2, pendingTotal: 2 });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(onDistill).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("已扫描 4 个会话，新增 2 条建议")).toBeTruthy();
+    expect(button.disabled).toBe(false);
+    expect(button.textContent).toBe("从近期会话提炼建议");
+  });
+
+  it("reports that recent sessions hold no new suggestion", async () => {
+    const onDistill = vi
+      .fn()
+      .mockResolvedValue({ sessionsScanned: 0, proposalsCreated: 0, pendingTotal: 0 });
+    render(<MindGraphPane stats={{ nodes: 3, edges: 1, pendingProposals: 0 }} onDistill={onDistill} />);
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("mind-distill-btn"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(onDistill).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("近期会话暂无新建议")).toBeTruthy();
+  });
 });
 
 describe("Settings windows", () => {

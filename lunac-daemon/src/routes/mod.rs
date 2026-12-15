@@ -305,6 +305,7 @@ fn dispatch_scoped(
         ("POST", "/api/mind/reindex") => mind::reindex(root),
         ("POST", "/api/mind/rebuild") => mind::reindex(root),
         ("GET", "/api/mind/stats") => mind::stats(root),
+        ("POST", "/api/mind/distill") => mind::distill(root, body),
         ("GET", "/api/mind/checkpoints") => mind::checkpoints(root, target),
 
         _ => Response::error("404 Not Found", "not_found"),
