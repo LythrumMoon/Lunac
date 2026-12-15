@@ -96,7 +96,7 @@
 
 | 波次 | 目标 | 核心产物 | 状态 |
 |---|---|---|---|
-| **Wave P8-0（雏形地基）** | 搭建系统 A & 系统 B 可运行、可单测的最小内核地基 | `core-agent/src/telemetry.rs` + Harness 防碎步 `Edit`/提前收敛 + `app-electron/src/main/collabOverlay.ts`（默认 `hide()`、DPI 归一化、隐私黑名单、`Esc` 急停） | **进行中** |
+| **Wave P8-0（雏形地基）** | 搭建系统 A & 系统 B 可运行、可单测的最小内核地基 | `core-agent/src/telemetry.rs` + Harness 防碎步 `Edit`/提前收敛 + `app-electron/src/main/collabOverlay.ts`（默认 `hide()`、DPI 归一化、隐私黑名单、`Esc` 急停） | **已完成** |
 | **Wave P8-1** | 接入 DXGI 零空闲差分哨兵 + 空闲期离线反思提炼引擎 | `crates/lunac-core/src/screen_diff.rs` + `core-agent` 离线策略提炼 | 待启动 |
 | **Wave P8-2** | 桌宠覆层圈选、ComputerUse UIA/ROI 混合提速、自学习灰度晋升/自动回滚 UI | 透明覆层渲染页 + 「认知与演进」策略审计面板 | 待启动 |
 | **Wave P8-3（硬件协同）** | STM32 串口/烧录外置 MCP + 能力包 + 实物视觉识别管线 | `stm32-bridge-mcp` 独立仓库/插件 + 硬件能力包 | 待启动 |

@@ -44,6 +44,10 @@ import {
 } from "./selfSourceUpdate";
 import { stageClipboardImage } from "./clipboardStaging";
 import {
+  createElectronCollabOverlayController,
+  type CollabOverlayController,
+} from "./collabOverlay";
+import {
   normalizeChatPrefill,
   normalizeToolboxPrefill,
   type ChatPrefillPayload,
@@ -685,6 +689,18 @@ function sanitizePetConfig(raw: unknown): PetWindowConfig {
  * anchor. Re-running the work-area calculation keeps the window on-screen
  * instead of stranding it on a monitor that no longer exists.
  */
+/**
+ * Phase 8 / Wave P8-0: the collaboration overlay is inert until the first
+ * `showHighlight()` — constructing the controller creates no window, no timer
+ * and no GPU surface, so boot cost stays at zero.
+ */
+let collabOverlay: CollabOverlayController | null = null;
+
+function getCollabOverlay(): CollabOverlayController {
+  collabOverlay ??= createElectronCollabOverlayController();
+  return collabOverlay;
+}
+
 function watchPetDisplayChanges(): void {
   const refresh = (): void => {
     petController?.setWorkArea(screen.getPrimaryDisplay().workArea);
@@ -1199,6 +1215,44 @@ async function bootstrap(): Promise<void> {
     dispatchPetMessage(message),
   );
   ipcMain.handle("lunac:pet-chat-open", (): boolean => openPetChat());
+  // Phase 8 overlay channel: showing a highlight is what first creates the
+  // transparent window, so an unused feature costs 0 GPU.
+  ipcMain.handle("lunac:collab-overlay-highlight", (_event, request?: unknown): boolean => {
+    if (!request || typeof request !== "object") {
+      return false;
+    }
+    const source = request as {
+      rect?: { x?: number; y?: number; width?: number; height?: number };
+      coordSpace?: "physical" | "dip";
+      durationMs?: number;
+      label?: string;
+      windowInfo?: { processName?: string; title?: string };
+    };
+    const rect = source.rect;
+    if (
+      !rect ||
+      typeof rect.x !== "number" ||
+      typeof rect.y !== "number" ||
+      typeof rect.width !== "number" ||
+      typeof rect.height !== "number"
+    ) {
+      return false;
+    }
+    return getCollabOverlay().showHighlight({
+      rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+      coordSpace: source.coordSpace,
+      durationMs: typeof source.durationMs === "number" ? source.durationMs : undefined,
+      label: typeof source.label === "string" ? source.label : undefined,
+      windowInfo: source.windowInfo,
+    }).shown;
+  });
+  ipcMain.handle("lunac:collab-overlay-clear", (): boolean => {
+    collabOverlay?.clear();
+    return true;
+  });
+  ipcMain.handle("lunac:collab-overlay-emergency-stop", (): boolean => {
+    return collabOverlay?.triggerEmergencyStop("manual") ?? false;
+  });
   // `host.html` posts chatbar events through the preload bridge; only the live
   // display window has that preload, so the sender is not re-checked here.
   ipcMain.on("lunac:pet-host-event", (_event, message?: unknown): void => {
@@ -1284,6 +1338,10 @@ if (!app.requestSingleInstanceLock()) {
 
 app.on("before-quit", () => {
   quitting = true;
+  // Tear the collaboration overlay down first: it destroys the transparent
+  // window and unregisters the Esc accelerator, leaving nothing behind.
+  collabOverlay?.dispose();
+  collabOverlay = null;
 });
 
 app.on("will-quit", () => {
