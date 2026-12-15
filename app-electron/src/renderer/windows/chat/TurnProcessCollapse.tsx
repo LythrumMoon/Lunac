@@ -10,6 +10,8 @@ export interface TurnProcessCollapseProps {
   children?: ReactNode;
   defaultOpen?: boolean;
   label?: string;
+  /** 模块 5：执行过程折叠栏头部附带的极小模式角标（`CleanCore` / `HeavyCore`）。 */
+  coreBadge?: string;
 }
 
 export function TurnProcessCollapse({
@@ -17,6 +19,7 @@ export function TurnProcessCollapse({
   children,
   defaultOpen = false,
   label = "执行过程",
+  coreBadge,
 }: TurnProcessCollapseProps) {
   const [open, setOpen] = useState(defaultOpen);
   if (count <= 0) {
@@ -47,6 +50,11 @@ export function TurnProcessCollapse({
         <span>
           {label} · {count} 项
         </span>
+        {coreBadge ? (
+          <span className="lunac-turn-thinking__core" data-testid="process-core-badge">
+            {coreBadge}
+          </span>
+        ) : null}
       </button>
       {open ? (
         <div className="lunac-turn-process__content" data-testid="turn-process-content">

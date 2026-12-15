@@ -22,6 +22,29 @@ declare global {
   interface Window {
     lunac?: {
       getDaemon(): Promise<{ port: number; token: string; pid: number } | null>;
+      /**
+       * 模块 5：跨窗口一次性预填（Launcher → AI 插件）。两个窗口是各自独立的
+       * BrowserWindow，渲染层 `CustomEvent` 跨不了窗口，只能经主进程直传。
+       */
+      handoffChatPrefill?(payload: { text: string; files: string[] }): Promise<boolean>;
+      consumeChatPrefill?(): Promise<{ text: string; files: string[] } | null>;
+      onChatPrefill?(
+        callback: (payload: { text: string; files: string[] }) => void,
+      ): () => void;
+      /** 模块 5：工具箱（OCR / 格式转换）的同款一次性预填。 */
+      handoffToolboxPrefill?(payload: {
+        tab: string;
+        query: string;
+        files: string[];
+      }): Promise<boolean>;
+      consumeToolboxPrefill?(): Promise<{
+        tab: string;
+        query: string;
+        files: string[];
+      } | null>;
+      onToolboxPrefill?(
+        callback: (payload: { tab: string; query: string; files: string[] }) => void,
+      ): () => void;
       /** 包 2：当前热更新状态（轮询也用它做首帧对齐）。 */
       getHotUpdateStatus?(): Promise<LunacHotUpdateStatus | null>;
       /**

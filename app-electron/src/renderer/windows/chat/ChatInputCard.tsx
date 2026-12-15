@@ -12,6 +12,89 @@ import { useEffect, useMemo, useState, type DragEvent, type ReactNode } from "re
 export type ThinkingEffort = "off" | "low" | "medium" | "high";
 export type RunMode = "manual" | "allowlist" | "auto";
 
+/**
+ * 模块 5：内核档位偏好。`auto` 让宿主按模型能力与任务切档，另外两档是用户
+ * 显式指定的 Core。
+ */
+export type CoreMode = "auto" | "clean_core" | "heavy_core";
+
+/** 实际生效的内核（后端 `system:init` 下发的 `tool_profile` 映射后的两档）。 */
+export type CoreModeEffective = "clean_core" | "heavy_core";
+
+export const CLEAN_CORE_TOOL_COUNT = 8;
+export const HEAVY_CORE_TOOL_COUNT = 24;
+
+export const CORE_MODES: ReadonlyArray<{
+  id: CoreMode;
+  label: string;
+  description: string;
+}> = [
+  {
+    id: "auto",
+    label: "自动选路",
+    description: "宿主按模型能力与任务自动切档。",
+  },
+  {
+    id: "clean_core",
+    label: "CleanCore",
+    description:
+      "极简原生核，仅暴露 8 个核心基础工具，Prompt Cache 命中率最高、不拖累强模型原生推理。",
+  },
+  {
+    id: "heavy_core",
+    label: "HeavyCore",
+    description:
+      "全功能增强核，挂载完整工具集（桌面操控 / OCR / MCP / 水墨检索 / 能力包等）与增强护栏。",
+  },
+];
+
+/**
+ * 后端 `system:init` 的 `tool_profile` → 界面上的内核名。
+ *
+ * 以实时下发值为准：`clean_core` 是 CleanCore，`guided_core` / `desktop_full`
+ * 都是 HeavyCore 系；未知值返回 `undefined`，由调用方保留上一次的判断。
+ */
+export function coreModeFromToolProfile(
+  profile?: string | null,
+): CoreModeEffective | undefined {
+  const value = (profile ?? "").trim();
+  if (!value) {
+    return undefined;
+  }
+  return value === "clean_core" ? "clean_core" : "heavy_core";
+}
+
+/** 内核名称：`CleanCore` / `HeavyCore`。 */
+export function coreModeLabel(mode: CoreModeEffective): string {
+  return mode === "clean_core" ? "CleanCore" : "HeavyCore";
+}
+
+/** 该内核的兜底工具数量；后端下发了真实数量时以真实值为准。 */
+export function coreModeDefaultToolCount(mode: CoreModeEffective): number {
+  return mode === "clean_core" ? CLEAN_CORE_TOOL_COUNT : HEAVY_CORE_TOOL_COUNT;
+}
+
+/** 胶囊悬浮提示：`CleanCore · 8 个核心工具` / `HeavyCore · 24 个全量工具`。 */
+export function coreModeTitle(mode: CoreModeEffective, toolCount?: number): string {
+  const count = Math.max(0, Math.trunc(toolCount ?? coreModeDefaultToolCount(mode)));
+  const suffix = mode === "clean_core" ? "个核心工具" : "个全量工具";
+  return `${coreModeLabel(mode)} · ${count} ${suffix}`;
+}
+
+/**
+ * 对话流顶部的模式切换提示条文案。
+ *
+ * `toolCount` 取后端下发的真实工具数，缺省用该内核的标准数量。
+ */
+export function coreSwitchNotice(mode: CoreModeEffective, toolCount?: number): string {
+  if (mode === "clean_core") {
+    const count = Math.max(0, Math.trunc(toolCount ?? CLEAN_CORE_TOOL_COUNT));
+    return `已切换至 CleanCore · 极简原生核心模式（${count} 个工具）`;
+  }
+  const count = Math.max(0, Math.trunc(toolCount ?? HEAVY_CORE_TOOL_COUNT));
+  return `已切换至 HeavyCore · 启用完整工具与增强护栏（${count} 个工具）`;
+}
+
 export interface InputAttachment {
   id?: string;
   path: string;
@@ -233,6 +316,18 @@ export interface ChatInputCardProps {
   onThinkingEffortChange?: (effort: ThinkingEffort) => void;
   runMode?: RunMode;
   onRunModeChange?: (mode: RunMode) => void;
+  /**
+   * 模块 5：内核档位偏好（`auto` / `clean_core` / `heavy_core`）。
+   * 只持久化偏好；实际生效的内核以下发的 `effectiveCoreMode` 为准。
+   */
+  coreMode?: CoreMode;
+  onCoreModeChange?: (mode: CoreMode) => void;
+  /** 当前生效内核（由 `system:init` 的 `tool_profile` 决定）。 */
+  effectiveCoreMode?: CoreModeEffective;
+  /** 本轮 `system:init` 下发的顶层工具数量。 */
+  coreToolCount?: number;
+  /** 切换提醒：胶囊 1.5s 柔和脉冲高亮。 */
+  coreSwitched?: boolean;
   /** Opens the universal workspace search from the input toolbar. */
   onOpenSearch?: () => void;
   /** Toggles the independent side-question drawer. */
@@ -440,6 +535,38 @@ export async function stagePastedImage(dataUrl: string, mime: string): Promise<s
   } catch {
     return "";
   }
+}
+
+/**
+ * 模块 5：把跨窗口预填带来的文件路径转成 composer 附件。图片用现有的
+ * `readLocalImagePreview` 生成缩略图，读不到时退回 `file://` 兜底。
+ */
+export async function attachmentsFromPaths(
+  paths: readonly string[],
+  stamp = Date.now(),
+): Promise<InputAttachment[]> {
+  const next: InputAttachment[] = [];
+  for (const [index, raw] of paths.entries()) {
+    const path = normalizeLocalPath(raw);
+    if (!path) {
+      continue;
+    }
+    const name = path.split(/[\\/]/).pop() || path;
+    const attachment: InputAttachment = {
+      id: `prefill-${stamp}-${index}`,
+      path,
+      name,
+    };
+    if (isImagePath(path)) {
+      attachment.mime = "image/*";
+      const preview = await readLocalImagePreview(path);
+      if (preview) {
+        attachment.src = preview;
+      }
+    }
+    next.push(attachment);
+  }
+  return next;
 }
 
 /**
@@ -820,6 +947,11 @@ export function ChatInputCard({
   onThinkingEffortChange,
   runMode = "allowlist",
   onRunModeChange,
+  coreMode = "auto",
+  onCoreModeChange,
+  effectiveCoreMode = "clean_core",
+  coreToolCount,
+  coreSwitched = false,
   tokenUsage,
   contextUsage,
   usageDetails,
@@ -833,6 +965,7 @@ export function ChatInputCard({
   const [personaOpen, setPersonaOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [runModeOpen, setRunModeOpen] = useState(false);
+  const [coreModeOpen, setCoreModeOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
   // Batch 1: clicking a composer thumbnail opens the shared image lightbox.
   const [imagePreview, setImagePreview] = useState<{
@@ -885,6 +1018,7 @@ export function ChatInputCard({
     setPersonaOpen(false);
     setModelOpen(false);
     setRunModeOpen(false);
+    setCoreModeOpen(false);
   };
 
   const ingestFiles = (files: readonly File[]) => {
@@ -1454,6 +1588,55 @@ export function ChatInputCard({
                   );
                 })
               )}
+            </V2ModalCard>
+          ) : null}
+        </div>
+
+        <div className="lunac-input-card__menu-wrap">
+          <button
+            type="button"
+            className="lunac-core-mode-pill"
+            data-core={effectiveCoreMode === "clean_core" ? "clean" : "heavy"}
+            data-switched={coreSwitched ? "true" : "false"}
+            aria-label={`内核 ${coreModeLabel(effectiveCoreMode)}`}
+            title={coreModeTitle(effectiveCoreMode, coreToolCount)}
+            aria-expanded={coreModeOpen}
+            onClick={() => {
+              closeAll();
+              setCoreModeOpen((open) => !open);
+            }}
+          >
+            <span className="lunac-core-mode-pill__dot" aria-hidden="true" />
+            <span className="lunac-core-mode-pill__label">
+              {coreModeLabel(effectiveCoreMode)}
+            </span>
+            {ChevronGlyph}
+          </button>
+          {coreModeOpen ? (
+            <V2ModalCard
+              title="内核档位"
+              testId="composer-core-mode-modal"
+              hint="切换后下一回合生效；当前运行中会在本轮结束后生效。"
+              onClose={() => setCoreModeOpen(false)}
+            >
+              {CORE_MODES.map((mode) => (
+                <button
+                  key={mode.id}
+                  type="button"
+                  role="menuitem"
+                  className="lunac-v2-modal__row lunac-v2-modal__item--stacked"
+                  data-active={mode.id === coreMode ? "true" : "false"}
+                  aria-label={mode.label}
+                  onClick={() => {
+                    onCoreModeChange?.(mode.id);
+                    setCoreModeOpen(false);
+                  }}
+                >
+                  <span className="lunac-v2-modal__radio" />
+                  <span className="lunac-v2-modal__name">{mode.label}</span>
+                  <span className="lunac-v2-modal__desc">{mode.description}</span>
+                </button>
+              ))}
             </V2ModalCard>
           ) : null}
         </div>

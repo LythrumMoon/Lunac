@@ -65,6 +65,9 @@ import {
   slashOutcomeNote,
 } from "./chat/slashCommands";
 
+/** 模块 5：内核切换提醒的总时长（胶囊 1.5s 脉冲 + 顶部 2.5s 轻提示）。 */
+export const CORE_SWITCH_NOTICE_MS = 2500;
+
 /** Local-only turn that echoes the outcome of a slash command. */
 function localNoteTurn(note: string): ChatTurn {
   return {
@@ -788,6 +791,11 @@ export function turnAttachmentsFromInput(
   });
 }
 import {
+  attachmentsFromPaths,
+  coreModeFromToolProfile,
+  coreSwitchNotice as coreSwitchNoticeText,
+  type CoreMode,
+  type CoreModeEffective,
   type InputAttachment,
   type RunMode,
   type ThinkingEffort,
@@ -1170,7 +1178,15 @@ function LauncherHost() {
   const [detailScope, setDetailScope] = useState<LauncherDetailScope>("all");
   const [detailedRefresh, setDetailedRefresh] = useState(0);
   const [attachedFiles, setAttachedFiles] = useState<string[]>([]);
+  /** 模块 5：交接预填后清空搜索栏与附件条（递增令牌，按键传给 LauncherWindow）。 */
+  const [clearToken, setClearToken] = useState(0);
   const iconCache = useRef(new Map<string, string | null>());
+
+  const clearLauncherQuery = useCallback(() => {
+    setQuery("");
+    setAttachedFiles([]);
+    setClearToken((count) => count + 1);
+  }, []);
 
   const loadRecency = useCallback(() => {
     if (!client) {
@@ -1398,26 +1414,37 @@ function LauncherHost() {
       // row only pre-fills the composer and never auto-sends.
       if (item.id === "smart:ocr" || item.id === "smart:convert") {
         const tab = item.id === "smart:ocr" ? "ocr" : "convert";
+        const files = attachedFiles.filter(Boolean);
+        const text = query.trim();
         if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
           window.dispatchEvent(
             new CustomEvent("lunac:toolbox", {
-              detail: { tab, files: attachedFiles.filter(Boolean), query: query.trim() },
+              detail: { tab, files, query: text },
             }),
           );
         }
+        // 模块 5：工具箱是另一个 BrowserWindow，`CustomEvent` 跨不了窗口，必须
+        // 经主进程直传（目标窗口已就绪会立即收到事件，否则由它挂载后拉取）。
+        window.lunac?.handoffToolboxPrefill?.({ tab, query: text, files })?.catch?.(() => {});
+        clearLauncherQuery();
         window.lunac?.openWindow("plugin:toolbox").catch(() => {});
         // Item 3: opening a plugin dismisses the launcher.
         hideLauncherWindow();
         return;
       }
       if (item.id === "smart:ask-ai") {
+        const files = attachedFiles.filter(Boolean);
+        const text = query.trim();
         if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
           window.dispatchEvent(
             new CustomEvent("lunac:chat-prefill", {
-              detail: { text: query.trim(), files: attachedFiles.filter(Boolean) },
+              detail: { text, files },
             }),
           );
         }
+        // 模块 5：Launcher 与 Chat 是两个独立窗口，真正的预填走主进程直传。
+        window.lunac?.handoffChatPrefill?.({ text, files })?.catch?.(() => {});
+        clearLauncherQuery();
         window.lunac?.openWindow("chat").catch(() => {});
         // Item 3: opening the AI plugin window dismisses the launcher.
         hideLauncherWindow();
@@ -1441,6 +1468,21 @@ function LauncherHost() {
           setSettingsOpen(true);
           return;
         }
+        // 模块 5：内置「AI 助手」带文字或附件进入时，同样把内容预填到输入框
+        // （只预填，绝不自动发送），并清空搜索栏。
+        if (builtin.windowTarget === "chat") {
+          const files = attachedFiles.filter(Boolean);
+          const text = query.trim();
+          if (text || files.length > 0) {
+            if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+              window.dispatchEvent(
+                new CustomEvent("lunac:chat-prefill", { detail: { text, files } }),
+              );
+            }
+            window.lunac?.handoffChatPrefill?.({ text, files })?.catch?.(() => {});
+            clearLauncherQuery();
+          }
+        }
         window.lunac?.openWindow(builtin.windowTarget).catch(() => {});
         // Item 3: builtin plugin windows dismiss the launcher.
         hideLauncherWindow();
@@ -1459,7 +1501,7 @@ function LauncherHost() {
           });
       }
     },
-    [client, loadRecency, attachedFiles, query],
+    [client, loadRecency, attachedFiles, query, clearLauncherQuery],
   );
 
   const handleReveal = useCallback(
@@ -1522,6 +1564,7 @@ function LauncherHost() {
       onClose={() => window.lunac?.closeWindow("launcher").catch(() => {})}
       settingsOpen={settingsOpen}
       onSettingsOpenChange={setSettingsOpen}
+      clearToken={clearToken}
       settingsContent={<SettingsHost onClose={() => setSettingsOpen(false)} />}
     />
   );
@@ -1563,6 +1606,32 @@ function parsePersonas(raw: unknown): {
     activeAiId: typeof record.activeAiId === "string" ? record.activeAiId : "",
     activePetId: typeof record.activePetId === "string" ? record.activePetId : "",
   };
+}
+
+/** 内核档位偏好的 localStorage 键（只是界面偏好，AI 配置仍然不落这里）。 */
+export const CORE_MODE_STORAGE_KEY = "lunac.chat.coreMode";
+
+/** 读取持久化的内核档位偏好；读不到或值不合法时回落到 `auto`。 */
+export function readCoreModePref(): CoreMode {
+  try {
+    const raw =
+      typeof localStorage === "undefined"
+        ? null
+        : localStorage.getItem(CORE_MODE_STORAGE_KEY);
+    return raw === "clean_core" || raw === "heavy_core" || raw === "auto" ? raw : "auto";
+  } catch {
+    return "auto";
+  }
+}
+
+function writeCoreModePref(mode: CoreMode): void {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(CORE_MODE_STORAGE_KEY, mode);
+    }
+  } catch {
+    // A renderer without storage keeps the in-memory preference.
+  }
 }
 
 function ChatHost() {
@@ -1692,6 +1761,17 @@ function ChatHost() {
   const [runMode, setRunMode] = useState<RunMode>("allowlist");
   const runModeRef = useRef<RunMode>("allowlist");
   runModeRef.current = runMode;
+  /**
+   * 模块 5：内核档位偏好（持久化到 localStorage；`AI 配置`不落这里，见 §禁用 4.47，
+   * 这里只是界面偏好）。实际生效内核永远以 `system:init` 的 `tool_profile` 为准。
+   */
+  const [coreMode, setCoreMode] = useState<CoreMode>(() => readCoreModePref());
+  const coreModeRef = useRef<CoreMode>(coreMode);
+  coreModeRef.current = coreMode;
+  /** 切换提醒：胶囊 1.5s 脉冲 + 顶部 2.5s 轻提示。 */
+  const [coreSwitched, setCoreSwitched] = useState(false);
+  const [coreSwitchNotice, setCoreSwitchNotice] = useState("");
+  const coreSwitchTimerRef = useRef<number | null>(null);
   /**
    * Stable handle for auto-approval inside `handleAgentEvent` (defined before
    * `respondToApproval`). R4 AskAlways requests are never auto-approved.
@@ -1888,6 +1968,13 @@ function ChatHost() {
   const running = runningSessionIds.includes(activeSessionId);
 
   const activeModelProfile = models.find((model) => model.id === activeModelId);
+  /**
+   * 模块 5：当前生效的内核。后端 `system:init` 的 `tool_profile` 优先，没有下发
+   * 时回落到用户偏好（`auto` 在宿主选定之前先按 CleanCore 展示）。
+   */
+  const activeCoreMode: CoreModeEffective =
+    coreModeFromToolProfile(toolProfiles[activeSessionId]?.toolProfile) ??
+    (coreMode === "heavy_core" ? "heavy_core" : "clean_core");
   const activeSessionMeta = sessions.find((session) => session.id === activeSessionId);
   /**
    * One aggregate for every surface that shows tokens.
@@ -2794,6 +2881,21 @@ function ChatHost() {
     [saveChatSetting],
   );
 
+  /** 模块 5：内核档位偏好只落 localStorage（界面偏好，不是 AI 配置）。 */
+  const handleCoreMode = useCallback((mode: CoreMode) => {
+    setCoreMode(mode);
+    writeCoreModePref(mode);
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (coreSwitchTimerRef.current !== null) {
+        window.clearTimeout(coreSwitchTimerRef.current);
+      }
+    },
+    [],
+  );
+
   /**
    * `单个不再提醒`: remember the approved tool / command for this session so the
    * same request is auto-approved next time. The allowlist lives in the run mode
@@ -2918,13 +3020,64 @@ function ChatHost() {
     };
   }, [client]);
 
+  /**
+   * 模块 5：消费 Launcher 交接过来的预填内容（文字 + 附件）。
+   *
+   * 只预填、绝不自动发送：文字追加进 composer 输入框，路径转成 `InputAttachment`
+   * （图片用 `readLocalImagePreview` 出缩略图）并去重后进附件条。
+   */
+  const applyChatPrefill = useCallback((payload: { text?: string; files?: string[] }) => {
+    const text = typeof payload.text === "string" ? payload.text : "";
+    const files = Array.isArray(payload.files)
+      ? payload.files.filter((entry): entry is string => typeof entry === "string")
+      : [];
+    if (text.trim()) {
+      setValue((current) => {
+        const trimmed = text.trim();
+        return current.trim() ? `${current}\n${trimmed}` : trimmed;
+      });
+    }
+    if (files.length > 0) {
+      void attachmentsFromPaths(files).then((added) => {
+        if (added.length === 0) {
+          return;
+        }
+        setAttachments((current) => {
+          const seen = new Set(current.map((item) => item.path));
+          return [...current, ...added.filter((item) => !seen.has(item.path))];
+        });
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    // 冷启动路径：Chat 窗口刚挂载时把主进程暂存的那一份拉取并消费一次。
+    const pending = window.lunac?.consumeChatPrefill?.();
+    if (pending && typeof pending.then === "function") {
+      pending
+        .then((payload) => {
+          if (cancelled || !payload) {
+            return;
+          }
+          applyChatPrefill(payload);
+        })
+        .catch(() => {});
+    }
+    // 热路径：Chat 窗口已存在时主进程直接 `webContents.send`。
+    const off = window.lunac?.onChatPrefill?.((payload) => applyChatPrefill(payload));
+    return () => {
+      cancelled = true;
+      off?.();
+    };
+  }, [applyChatPrefill]);
+
   useEffect(() => {
     if (!client) {
       return;
     }
     let cancelled = false;
-    // The daemon is the only authority on what is actually live. A renderer
-    // reload while an agent keeps streaming left `runningSessionIds` empty, and
+    // The daemon is the only authority on what is actually live. A renderer    // reload while an agent keeps streaming left `runningSessionIds` empty, and
     // `sessionsFromHistoryList` (correctly) refuses to trust a stored `running`
     // — so the genuinely running conversation fell back to 静默中.
     const liveSlots = client
@@ -3222,6 +3375,68 @@ function ChatHost() {
   );
 
   /**
+   * 模块 5：把 `system:init` 下发的生效内核写到该会话最新一回合上，并返回
+   * 「本轮与上一轮不同」——只有真的换了档才提醒用户。
+   *
+   * 首轮没有可比基线时不算切档：新会话第一次 `system:init` 只是把偏好兑现，
+   * 弹一条「已切换至 …」会让每次开新对话都刷一次噪音提示。
+   */
+  const applyCoreProfileToLatestTurn = useCallback(
+    (
+      sessionId: string,
+      effective: CoreModeEffective,
+      toolCount?: number,
+    ): boolean => {
+      let switched = false;
+      setSessionTurns(sessionId, (current) => {
+        const last = current[current.length - 1];
+        if (!last) {
+          return current;
+        }
+        // 上一轮实际生效的内核（跳过本轮自己）；没有基线就不提醒。
+        let previous: CoreModeEffective | undefined;
+        for (let position = current.length - 2; position >= 0; position -= 1) {
+          if (current[position].toolProfile) {
+            previous = current[position].toolProfile;
+            break;
+          }
+        }
+        const baseline = previous;
+        switched = Boolean(baseline) && baseline !== effective;
+        const next: ChatTurn = {
+          ...last,
+          toolProfile: effective,
+          toolCount: toolCount ?? last.toolCount,
+          modeSwitchedFrom: switched ? baseline : undefined,
+        };
+        return [...current.slice(0, -1), next];
+      });
+      return switched;
+    },
+    [setSessionTurns],
+  );
+
+  /**
+   * 模块 5：切换提醒——独立胶囊 1.5s 柔和脉冲 + 顶部 2.5s 自动消失轻提示。
+   * 计时器集中在这里，连续两轮切档时后一次提醒会重置前一次。
+   */
+  const flashCoreSwitch = useCallback(
+    (effective: CoreModeEffective, toolCount?: number) => {
+      setCoreSwitched(true);
+      setCoreSwitchNotice(coreSwitchNoticeText(effective, toolCount));
+      if (coreSwitchTimerRef.current !== null) {
+        window.clearTimeout(coreSwitchTimerRef.current);
+      }
+      coreSwitchTimerRef.current = window.setTimeout(() => {
+        setCoreSwitched(false);
+        setCoreSwitchNotice("");
+        coreSwitchTimerRef.current = null;
+      }, CORE_SWITCH_NOTICE_MS);
+    },
+    [],
+  );
+
+  /**
    * Routes one frame of `slot` to the session bound to that slot. `chat0`
    * events therefore never touch `chat1`'s transcript, its running flag or its
    * approval dock.
@@ -3261,6 +3476,18 @@ function ChatHost() {
           },
         };
       });
+      // 模块 5：后端实时下发的 `tool_profile` 是唯一权威。把它记到当前回合上，
+      // 与上一轮比较后给出切换提醒（提示条 + 胶囊脉冲 + 顶部轻提示）。
+      const effective = coreModeFromToolProfile(initProfile.toolProfile);
+      const toolCount = initProfile.toolCount;
+      if (effective) {
+        // `setSessionTurns` reads the mirror synchronously, so the returned
+        // boolean is already resolved when the patch has been applied.
+        const switched = applyCoreProfileToLatestTurn(sessionId, effective, toolCount);
+        if (switched && sessionId === activeSessionIdRef.current) {
+          flashCoreSwitch(effective, toolCount);
+        }
+      }
     }
     // Prompt-side byte counts of the `system` / `init` frame: real evidence for
     // two of the 上下文构成 buckets. Captured for every slot, not only the
@@ -3602,6 +3829,10 @@ function ChatHost() {
           // Turn telemetry: the elapsed time and tok/s are stamped when the
           // terminal frame arrives, never on the optimistic turn.
           startedAtMs: Date.now(),
+          // 模块 5：先把当前生效内核记在回合上；`system:init` 到达后会以
+          // 实时下发的 `tool_profile` 覆盖，并据此判断是否发生了切档。
+          toolProfile: activeCoreMode,
+          toolCount: toolProfiles[activeSessionId]?.toolCount,
         },
       ]);
       setValue("");
@@ -3646,6 +3877,8 @@ function ChatHost() {
               // invents its own `chat0-<ts>` row and the sidebar lists the same
               // conversation twice (`运行中` + `静默中`).
               sessionId: targetSessionId,
+              // 模块 5：内核档位偏好作为可选字段透传（`auto` 时省略，由宿主选路）。
+              core_mode: coreModeRef.current === "auto" ? undefined : coreModeRef.current,
               line: JSON.stringify({
                 type: "user",
                 message: { role: "user", content: prompt },
@@ -3657,6 +3890,7 @@ function ChatHost() {
     },
     [
       activeSessionId,
+      activeCoreMode,
       activeModifiedFiles,
       bindSessionSlot,
       client,
@@ -3670,6 +3904,7 @@ function ChatHost() {
       slotForSession,
       startNewSession,
       touchSession,
+      toolProfiles,
       workspacePath,
     ],
   );
@@ -3829,6 +4064,8 @@ function ChatHost() {
         onSend={send}
         onStop={stop}
         running={running}
+        coreSwitchNotice={coreSwitchNotice}
+        coreSwitched={coreSwitched}
         approvals={approvalRequests}
         onApproval={respondToApproval}
         todos={todos}
@@ -3857,6 +4094,11 @@ function ChatHost() {
           onThinkingEffortChange: handleEffort,
           runMode,
           onRunModeChange: handleRunMode,
+          coreMode,
+          onCoreModeChange: handleCoreMode,
+          effectiveCoreMode: activeCoreMode,
+          coreToolCount: toolProfiles[activeSessionId]?.toolCount,
+          coreSwitched,
           tokenUsage,
           contextUsage: tokenUsage,
           usageDetails: {

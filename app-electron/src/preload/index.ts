@@ -114,6 +114,51 @@ contextBridge.exposeInMainWorld("lunac", {
     return () => ipcRenderer.removeListener("lunac:hot-update-status", listener);
   },
   getDataDir: (): Promise<string> => ipcRenderer.invoke("lunac:data-dir"),
+  /**
+   * 模块 5：Launcher → AI 插件的一次性预填。两个窗口不在同一个渲染进程里，
+   * 文字与附件只能经主进程直传。目标窗口已就绪则立即收到 `lunac:chat-prefill`
+   * 事件；冷启动时留在主进程暂存区，由 Chat 挂载后 `consumeChatPrefill()` 取走。
+   */
+  handoffChatPrefill: (payload: { text: string; files: string[] }): Promise<boolean> =>
+    ipcRenderer.invoke("lunac:chat-prefill-handoff", payload),
+  consumeChatPrefill: (): Promise<{ text: string; files: string[] } | null> =>
+    ipcRenderer.invoke("lunac:chat-prefill-consume"),
+  onChatPrefill: (
+    callback: (payload: { text: string; files: string[] }) => void,
+  ): (() => void) => {
+    const listener = (_event: IpcRendererEvent, payload: { text: string; files: string[] }) => {
+      if (payload && typeof payload === "object") {
+        callback(payload);
+      }
+    };
+    ipcRenderer.on("lunac:chat-prefill", listener);
+    return () => ipcRenderer.removeListener("lunac:chat-prefill", listener);
+  },
+  /** 模块 5：工具箱（OCR / 格式转换）的同款一次性预填。 */
+  handoffToolboxPrefill: (payload: {
+    tab: string;
+    query: string;
+    files: string[];
+  }): Promise<boolean> => ipcRenderer.invoke("lunac:toolbox-prefill-handoff", payload),
+  consumeToolboxPrefill: (): Promise<{
+    tab: string;
+    query: string;
+    files: string[];
+  } | null> => ipcRenderer.invoke("lunac:toolbox-prefill-consume"),
+  onToolboxPrefill: (
+    callback: (payload: { tab: string; query: string; files: string[] }) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: IpcRendererEvent,
+      payload: { tab: string; query: string; files: string[] },
+    ) => {
+      if (payload && typeof payload === "object") {
+        callback(payload);
+      }
+    };
+    ipcRenderer.on("lunac:toolbox-prefill", listener);
+    return () => ipcRenderer.removeListener("lunac:toolbox-prefill", listener);
+  },
   // R3: renderers may report a handled-but-fatal error explicitly.
   reportCrash: (payload: {
     plugin_id?: string;

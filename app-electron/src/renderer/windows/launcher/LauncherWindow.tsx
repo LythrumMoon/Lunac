@@ -317,6 +317,11 @@ export interface LauncherWindowProps {
   defaultSettingsOpen?: boolean;
   onSettingsOpenChange?: (open: boolean) => void;
   settingsContent?: ReactNode;
+  /**
+   * 模块 5：递增这个令牌即清空搜索栏文字与已附加文件（把内容交接给 AI / 工具箱
+   * 之后，Launcher 不能再留着同一份内容）。
+   */
+  clearToken?: number;
   className?: string;
 }
 
@@ -371,6 +376,7 @@ export function LauncherWindow({
   settingsOpen: controlledSettings,  defaultSettingsOpen = false,
   onSettingsOpenChange,
   settingsContent,
+  clearToken = 0,
   className,
 }: LauncherWindowProps) {
   const [internalQuery, setInternalQuery] = useState(defaultQuery);
@@ -542,6 +548,19 @@ export function LauncherWindow({
     setDetailedSearch(active);
     onDetailedSearchChange?.(active, scope);
   };
+
+  // 模块 5：交接给 AI / 工具箱之后清空搜索栏与附件条。
+  useEffect(() => {
+    if (clearToken <= 0) {
+      return;
+    }
+    if (controlledQuery === undefined) {
+      setInternalQuery("");
+    }
+    setFiles([]);
+    // `setFiles` is recreated every render; the token is the only trigger.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clearToken]);
 
   const setScope = (scope: LauncherDetailScope) => {
     setDetailScope(scope);

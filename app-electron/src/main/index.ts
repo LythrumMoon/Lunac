@@ -35,6 +35,12 @@ import {
 import { ChatWindowExpansion } from "./windowExpansion";
 import { stageClipboardImage } from "./clipboardStaging";
 import {
+  normalizeChatPrefill,
+  normalizeToolboxPrefill,
+  type ChatPrefillPayload,
+  type ToolboxPrefillPayload,
+} from "./prefill";
+import {
   RENDERER_CSP,
   dibToBmpBuffer,
   imageMimeForExtension,
@@ -166,6 +172,12 @@ const WINDOW_KINDS = new Set([
 function isWindowKind(value: string): value is WindowKind {
   return WINDOW_KINDS.has(value) || value.startsWith("plugin:");
 }
+
+/**
+ * 模块 5：跨窗口一次性预填载荷。Launcher 与 Chat / Toolbox 是各自独立的
+ * BrowserWindow，渲染层 `CustomEvent` 跨不了窗口，只能经主进程直传一份。
+ */
+
 
 /**
  * Item 2: single "show the launcher" path for the global hotkey, the tray, the
@@ -978,22 +990,82 @@ async function bootstrap(): Promise<void> {
       return true;
     },
   );
-  ipcMain.handle("lunac:resize-music-window", (_event, mini: boolean): boolean => {
-    const win = pool?.get("music") as BrowserWindow | undefined;
-    if (!win || win.isDestroyed()) {
+  /**
+   * 模块 5：Launcher → AI 插件 / 工具箱 的一次性预填直传。
+   *
+   * Launcher 与 Chat 是两个独立的 BrowserWindow，渲染层的
+   * `window.dispatchEvent(new CustomEvent(...))` 跨不了窗口。主进程在这里
+   * 暂存一份待消费载荷：目标窗口已就绪时立即 `webContents.send`；冷启动时
+   * 留在暂存区，由目标窗口挂载后调用 `consume*` 拉取并消费一次。
+   */
+  let pendingChatPrefill: ChatPrefillPayload | null = null;
+  let pendingToolboxPrefill: ToolboxPrefillPayload | null = null;
+
+  const deliverPrefill = (
+    kind: WindowKind,
+    channel: string,
+    payload: unknown,
+  ): boolean => {
+    const win = pool?.get(kind) as BrowserWindow | undefined;
+    if (!win || win.isDestroyed() || win.webContents.isLoading()) {
       return false;
     }
-    if (!mini) {
-      pool?.hide("music-queue");
+    win.webContents.send(channel, payload);
+    return true;
+  };
+  ipcMain.handle("lunac:chat-prefill-handoff", (_event, raw?: unknown): boolean => {
+    const payload = normalizeChatPrefill(raw);
+    if (!payload) {
+      return false;
     }
-    const display = screen.getDisplayMatching(win.getBounds());
-    const size = mini ? miniPlayerSize(display.workAreaSize) : MUSIC_WINDOW_SIZE;
-    win.setContentSize(
-      Math.min(size.width, display.workAreaSize.width),
-      Math.min(size.height, display.workAreaSize.height),
-    );
+    pendingChatPrefill = deliverPrefill("chat", "lunac:chat-prefill", payload)
+      ? null
+      : payload;
     return true;
   });
+  ipcMain.handle("lunac:chat-prefill-consume", (): ChatPrefillPayload | null => {
+    const payload = pendingChatPrefill;
+    pendingChatPrefill = null;
+    return payload;
+  });
+  ipcMain.handle("lunac:toolbox-prefill-handoff", (_event, raw?: unknown): boolean => {
+    const payload = normalizeToolboxPrefill(raw);
+    if (!payload) {
+      return false;
+    }
+    pendingToolboxPrefill = deliverPrefill(
+      "plugin:toolbox",
+      "lunac:toolbox-prefill",
+      payload,
+    )
+      ? null
+      : payload;
+    return true;
+  });
+  ipcMain.handle("lunac:toolbox-prefill-consume", (): ToolboxPrefillPayload | null => {
+    const payload = pendingToolboxPrefill;
+    pendingToolboxPrefill = null;
+    return payload;
+  });
+  ipcMain.handle(
+    "lunac:resize-music-window",
+    (_event, mini: boolean): boolean => {
+      const win = pool?.get("music") as BrowserWindow | undefined;
+      if (!win || win.isDestroyed()) {
+        return false;
+      }
+      if (!mini) {
+        pool?.hide("music-queue");
+      }
+      const display = screen.getDisplayMatching(win.getBounds());
+      const size = mini ? miniPlayerSize(display.workAreaSize) : MUSIC_WINDOW_SIZE;
+      win.setContentSize(
+        Math.min(size.width, display.workAreaSize.width),
+        Math.min(size.height, display.workAreaSize.height),
+      );
+      return true;
+    },
+  );
   ipcMain.handle("lunac:pet-open", (_event, config?: unknown): boolean => openPetWindow(config));
   ipcMain.handle("lunac:pet-close", (): boolean => {
     petController?.close();

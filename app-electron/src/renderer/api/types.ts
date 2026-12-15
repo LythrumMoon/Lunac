@@ -59,6 +59,12 @@ export interface AgentSendRequest {
    * conversation twice (`运行中` + `静默中`).
    */
   sessionId?: string;
+  /**
+   * 模块 5：内核档位偏好（`clean_core` / `heavy_core`）。可选字段，`auto` 时
+   * 不传，由宿主按模型能力与任务自行选路；后端仍以 `system:init` 的
+   * `tool_profile` 为最终权威。
+   */
+  core_mode?: "clean_core" | "heavy_core";
   request_id?: string;
   requestId?: string;
   behavior?: "allow" | "deny";

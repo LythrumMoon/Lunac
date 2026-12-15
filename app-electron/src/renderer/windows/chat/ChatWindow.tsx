@@ -172,6 +172,12 @@ export interface ChatWindowProps {
   visible?: boolean;
   /** Embedded full-area AI settings view; keeps the chat mounted underneath. */
   settingsView?: ReactNode;
+  /**
+   * 模块 5：内核切换提醒。`coreSwitchNotice` 是顶部 2.5s 自动消失的轻提示文案，
+   * `coreSwitched` 让独立胶囊在 1.5s 内柔和脉冲高亮。
+   */
+  coreSwitchNotice?: string;
+  coreSwitched?: boolean;
 }
 
 export function ChatWindow({
@@ -241,6 +247,8 @@ export function ChatWindow({
   onSideChatQuote,
   visible = true,
   settingsView,
+  coreSwitchNotice,
+  coreSwitched = false,
 }: ChatWindowProps) {
   const [internalOpen, setInternalOpen] = useState(defaultPreviewOpen);
   const [internalSearchOpen, setInternalSearchOpen] = useState(defaultSearchOpen);
@@ -533,6 +541,15 @@ export function ChatWindow({
                 </div>
               ) : null}
               <div className="lunac-chat-window__stream-wrap">
+                {coreSwitchNotice ? (
+                  <div
+                    className="lunac-chat-window__core-toast"
+                    data-testid="core-switch-toast"
+                    role="status"
+                  >
+                    {coreSwitchNotice}
+                  </div>
+                ) : null}
                 <ThemedBackdrop
                   className="lunac-themed-backdrop--chat"
                   scope="chat"
@@ -610,6 +627,7 @@ export function ChatWindow({
                     running={running}
                     quotes={quotes}
                     onRemoveQuote={removeQuote}
+                    coreSwitched={inputProps?.coreSwitched ?? coreSwitched}
                   />
                 )}
               </div>

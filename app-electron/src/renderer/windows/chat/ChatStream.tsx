@@ -21,6 +21,11 @@ import {
 } from "react";
 
 import { ChatMarkdown } from "./ChatMarkdown";
+import {
+  coreModeLabel,
+  coreSwitchNotice,
+  type CoreModeEffective,
+} from "./ChatInputCard";
 import type { ApprovalRequest, QuestionApproval, ToolApproval } from "./ApprovalDock";
 import type { ClassifiedChatError } from "./errorClassification";
 import { type ChangedFile } from "./TurnChangedFilesDrawer";
@@ -288,6 +293,16 @@ export interface ChatTurn {
   terminalReason?: TurnTerminalReason;
   /** Classified failure shown as a friendly, expandable card. */
   error?: ClassifiedChatError;
+  /**
+   * 模块 5：本轮实际生效的内核（`CleanCore` / `HeavyCore`）与工具数量，
+   * 来源是后端 `system:init` 下发的 `tool_profile`。
+   */
+  toolProfile?: CoreModeEffective;
+  toolCount?: number;
+  /**
+   * 本轮生效内核与上一轮不同时记下上一档，用于在对话流顶部渲染模式切换提示条。
+   */
+  modeSwitchedFrom?: CoreModeEffective;
 }
 
 /** One attachment kept on a turn (image thumbnail or file bubble). */
@@ -2087,6 +2102,40 @@ interface TurnViewProps {
 export interface InStreamThinkingProps {
   thinking?: string;
   completed: boolean;
+  /** 模块 5：本轮生效内核，渲染为头部极小的模式角标。 */
+  toolProfile?: CoreModeEffective;
+}
+
+/**
+ * 模块 5：思考折叠栏头部的极小模式角标（`CleanCore` / `HeavyCore`）。
+ */
+function coreBadgeLabel(profile: CoreModeEffective | undefined): string {
+  return profile ? coreModeLabel(profile) : "";
+}
+
+/**
+ * 模块 5：本轮生效内核与上一轮不同时，在对话流顶部渲染的紧凑切换提示条。
+ */
+export function ModeSwitchNotice({
+  mode,
+  toolCount,
+}: {
+  mode: CoreModeEffective;
+  toolCount?: number;
+}) {
+  return (
+    <div
+      className="lunac-turn-mode-switch"
+      data-testid="turn-mode-switch"
+      data-core={mode === "clean_core" ? "clean" : "heavy"}
+      role="status"
+    >
+      <span className="lunac-turn-mode-switch__dot" aria-hidden="true" />
+      <span className="lunac-turn-mode-switch__text">
+        {coreSwitchNotice(mode, toolCount)}
+      </span>
+    </div>
+  );
 }
 
 /**
@@ -2094,13 +2143,18 @@ export interface InStreamThinkingProps {
  * and above the actions: a `思考中...` line that stays one row until the user
  * expands it. Once the turn completes it retitles to `思考过程`.
  */
-export function InStreamThinking({ thinking, completed }: InStreamThinkingProps) {
+export function InStreamThinking({
+  thinking,
+  completed,
+  toolProfile,
+}: InStreamThinkingProps) {
   const [open, setOpen] = useState(false);
   const text = thinking?.trim() ?? "";
   if (completed && !text) {
     return null;
   }
   const title = completed ? "思考过程" : "思考中...";
+  const badge = coreBadgeLabel(toolProfile);
   return (
     <div
       className="lunac-turn-thinking"
@@ -2118,6 +2172,15 @@ export function InStreamThinking({ thinking, completed }: InStreamThinkingProps)
       >
         <span className="lunac-turn-thinking__pulse" aria-hidden="true" />
         <span className="lunac-turn-thinking__title">{title}</span>
+        {badge ? (
+          <span
+            className="lunac-turn-thinking__core"
+            data-testid="turn-thinking-core"
+            data-core={toolProfile === "clean_core" ? "clean" : "heavy"}
+          >
+            {badge}
+          </span>
+        ) : null}
         {text && !open ? (
           <span className="lunac-turn-thinking__preview">{summarizeThinking(text, 60)}</span>
         ) : null}
@@ -2631,6 +2694,8 @@ export interface ChatTimelineProps {
   onOpenFile?: (path: string) => void;
   onOpenDiff?: (path: string, line?: number) => void;
   onOpenCard?: (target: CardTarget) => void;
+  /** 模块 5：思考折叠栏头部附带的极小模式角标。 */
+  toolProfile?: CoreModeEffective;
 }
 
 /**
@@ -2707,6 +2772,7 @@ export function ChatTimeline({
   onOpenFile,
   onOpenDiff,
   onOpenCard,
+  toolProfile,
 }: ChatTimelineProps) {
   const ordered = useMemo(() => sortTimelineSteps(steps), [steps]);
   const groups = useMemo(() => groupTimelineSteps(ordered), [ordered]);
@@ -2780,6 +2846,15 @@ export function ChatTimeline({
         >
           <span className="lunac-chat-timeline__summary-dot" aria-hidden="true" />
           <span className="lunac-chat-timeline__summary-status">{summaryLabel}</span>
+          {toolProfile ? (
+            <span
+              className="lunac-turn-thinking__core"
+              data-testid="timeline-core-badge"
+              data-core={toolProfile === "clean_core" ? "clean" : "heavy"}
+            >
+              {coreModeLabel(toolProfile)}
+            </span>
+          ) : null}
           {showDuration ? (
             <span className="lunac-chat-timeline__summary-duration">{elapsed}</span>
           ) : null}
@@ -3465,6 +3540,9 @@ function TurnView({
       data-revision={turn.revision}
       data-completed={turn.completed ? "true" : "false"}
     >
+      {turn.modeSwitchedFrom && turn.toolProfile ? (
+        <ModeSwitchNotice mode={turn.toolProfile} toolCount={turn.toolCount} />
+      ) : null}
       {attachments.length > 0 ? (
         <TurnAttachments
           attachments={attachments}
@@ -3477,7 +3555,11 @@ function TurnView({
         <ChatImageLightbox attachment={lightbox} onClose={() => setLightbox(null)} />
       ) : null}
       {hasTimeline ? null : (
-        <InStreamThinking thinking={turn.thinking} completed={Boolean(turn.completed)} />
+        <InStreamThinking
+          thinking={turn.thinking}
+          completed={Boolean(turn.completed)}
+          toolProfile={turn.toolProfile}
+        />
       )}
       {hasTimeline ? (
         <ChatTimeline
@@ -3489,11 +3571,17 @@ function TurnView({
           onOpenFile={openFileCard}
           onOpenDiff={openDiffCard}
           onOpenCard={onOpenCard}
+          toolProfile={turn.toolProfile}
         />
       ) : null}
       {turn.error ? <ChatErrorCard error={turn.error} onRetry={onRetryError} /> : null}
       {turn.processCount && turn.processCount > 0 ? (
-        <TurnProcessCollapse count={turn.processCount}>{turn.process}</TurnProcessCollapse>
+        <TurnProcessCollapse
+          count={turn.processCount}
+          coreBadge={turn.toolProfile ? coreModeLabel(turn.toolProfile) : undefined}
+        >
+          {turn.process}
+        </TurnProcessCollapse>
       ) : null}
       {hasTimeline ? null : (
         <TurnWorkSummary

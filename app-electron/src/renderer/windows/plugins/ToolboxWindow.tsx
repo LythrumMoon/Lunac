@@ -7,7 +7,7 @@
  * surfaces drop their own duplicate title bars.
  */
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import { WindowHeader } from "../../components/WindowHeader";
 import { ConvertWindow } from "./ConvertWindow";
@@ -36,24 +36,52 @@ export function ToolboxWindow({ initialTab = "ocr", initialFiles = [] }: Toolbox
   const [tab, setTab] = useState<ToolboxTab>(initialTab);
   const [files, setFiles] = useState<string[]>(initialFiles);
 
+  /** 模块 5：只有文件才进附件列表；标签页按 `isToolboxTab` 校验。 */
+  const applyPrefill = useCallback(
+    (payload: { tab?: unknown; files?: unknown } | null | undefined) => {
+      if (!payload) {
+        return;
+      }
+      if (isToolboxTab(payload.tab)) {
+        setTab(payload.tab);
+      }
+      if (Array.isArray(payload.files)) {
+        setFiles(payload.files.filter((item): item is string => typeof item === "string"));
+      }
+    },
+    [],
+  );
+
   // The launcher broadcasts `lunac:toolbox` when a smart row is activated; the
   // toolbox window may already be open, so the event drives both tab and files.
   useEffect(() => {
     const onRequest = (event: Event) => {
-      const detail = (event as CustomEvent<{ tab?: unknown; files?: unknown }>).detail;
-      if (!detail) {
-        return;
-      }
-      if (isToolboxTab(detail.tab)) {
-        setTab(detail.tab);
-      }
-      if (Array.isArray(detail.files)) {
-        setFiles(detail.files.filter((item): item is string => typeof item === "string"));
-      }
+      applyPrefill((event as CustomEvent<{ tab?: unknown; files?: unknown }>).detail);
     };
     window.addEventListener("lunac:toolbox", onRequest);
     return () => window.removeEventListener("lunac:toolbox", onRequest);
-  }, []);
+  }, [applyPrefill]);
+
+  // 模块 5：工具箱与 Launcher 是独立窗口，跨窗口交接走主进程直传——
+  // 已就绪时直接收到事件，冷启动时这里拉取暂存的那一份并消费一次。
+  useEffect(() => {
+    let cancelled = false;
+    const pending = window.lunac?.consumeToolboxPrefill?.();
+    if (pending && typeof pending.then === "function") {
+      pending
+        .then((payload) => {
+          if (!cancelled && payload) {
+            applyPrefill(payload);
+          }
+        })
+        .catch(() => {});
+    }
+    const off = window.lunac?.onToolboxPrefill?.((payload) => applyPrefill(payload));
+    return () => {
+      cancelled = true;
+      off?.();
+    };
+  }, [applyPrefill]);
 
   return (
     <section className="lunac-toolbox" aria-label="效率工具箱">
