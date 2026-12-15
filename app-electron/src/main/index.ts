@@ -14,6 +14,11 @@ import path from "node:path";
 
 import { CrashReporter, type CrashPayload } from "./crashes";
 import { DaemonProcess, healthUrl, type DaemonHandshake } from "./daemon";
+import {
+  HotUpdateCoordinator,
+  probeDaemonBusy,
+  type HotUpdateStatus,
+} from "./hotUpdate";
 import { pluginScopeForWindowKind } from "../shared/crashScope";
 import {
   PetWindowController,
@@ -64,6 +69,8 @@ let tray: Tray | null = null;
 let registeredHotkey = "";
 let quitting = false;
 let petController: PetWindowController | null = null;
+/** 包 2: 运行态热更新协调器（前端免重启热切 + 后端空闲原子替换）。 */
+let hotUpdate: HotUpdateCoordinator | null = null;
 
 /**
  * R2: keep Electron's Chromium profile out of the install root. `userData`
@@ -383,10 +390,64 @@ function createPool(): WindowPool {
       if (renderer) {
         void window.loadURL(renderer);
       } else {
-        void window.loadFile(path.join(__dirname, "../renderer/index.html"));
+        // 包 2: 优先加载 `cache/hot-renderer` 里校验通过的热切版本，
+        // 任何异常都会回退到 `app.asar` 内置副本（见 hotUpdate.ts）。
+        void window.loadFile(activeRendererEntry());
       }
       return window as unknown as WindowLike;
     },
+  });
+}
+
+/** `app.asar` 内置的渲染入口：热切不可用时的永远兵。 */
+function rendererBundleEntry(): string {
+  return path.join(__dirname, "../renderer/index.html");
+}
+
+/** 新窗口应该加载的入口：已生效的热切版本，否则内置副本。 */
+function activeRendererEntry(): string {
+  return hotUpdate?.activeEntry ?? rendererBundleEntry();
+}
+
+/** 把热更新状态广播给所有存活的渲染进程。 */
+function broadcastHotUpdateStatus(status: HotUpdateStatus): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (win.isDestroyed()) {
+      continue;
+    }
+    try {
+      win.webContents.send("lunac:hot-update-status", status);
+    } catch {
+      // 刚销毁的窗口不应打断协调器。
+    }
+  }
+}
+
+/** 让所有窗口重新加载指定的 `index.html`（热切生效）。 */
+function reloadRenderers(entry: string): void {
+  if (process.env.VITE_DEV_SERVER_URL) {
+    return;
+  }
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) {
+      void win.loadFile(entry);
+    }
+  }
+}
+
+/**
+ * §禁用 6.64: 当前是否有活跃的 agent 回合。主进程问活着的 daemon
+ * （`/api/agent/runtime/metrics` + 各 slot 的 `status.running`）；daemon 不在时
+ * 没有会话在运行；探测失败一律当忙碌（宁可不切也不打断对话）。
+ */
+async function agentBusy(): Promise<boolean> {
+  const handshake = daemon?.handshake ?? null;
+  if (!handshake) {
+    return false;
+  }
+  return probeDaemonBusy({
+    baseUrl: `http://127.0.0.1:${handshake.port}`,
+    token: handshake.token,
   });
 }
 
@@ -669,6 +730,31 @@ async function bootstrap(): Promise<void> {
   }
 
   ipcMain.handle("lunac:daemon", (): DaemonHandshake | null => daemon?.handshake ?? null);
+  // 包 2: 热更新状态订阅 + 手动应用（前端一键重载 / 立即切后端）。
+  ipcMain.handle("lunac:hot-update-status", (): HotUpdateStatus | null => hotUpdate?.status ?? null);
+  ipcMain.handle("lunac:hot-update-apply", async (): Promise<HotUpdateStatus | null> => {
+    if (!hotUpdate) {
+      return null;
+    }
+    await hotUpdate.applyRendererNow();
+    return hotUpdate.requestDaemonApply();
+  });
+  hotUpdate = new HotUpdateCoordinator({
+    lunacRoot: root,
+    bundleRendererEntry: rendererBundleEntry(),
+    currentDaemonExe: executable,
+    isAgentBusy: agentBusy,
+    swapDaemon: async () => {
+      if (!daemon) {
+        return { ok: false, rolledBack: false, reason: "stop-failed" };
+      }
+      return daemon.hotSwapDaemon({ log: (message) => console.log(message) });
+    },
+    reloadRenderers,
+    broadcast: broadcastHotUpdateStatus,
+    log: (message) => console.log(message),
+  });
+  hotUpdate.start();
   ipcMain.handle("lunac:data-dir", (): string => root);
   ipcMain.handle("lunac:pending-extensions", () => pendingExtensions);
   // A pasted screenshot has no disk path, so the renderer sends the bytes here
@@ -1012,6 +1098,8 @@ app.on("will-quit", () => {
   pool?.destroyAll();
   petController?.close();
   petController = null;
+  hotUpdate?.stop();
+  hotUpdate = null;
   daemon?.stop();
   tray?.destroy();
   tray = null;

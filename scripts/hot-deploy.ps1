@@ -1,0 +1,136 @@
+﻿# scripts/hot-deploy.ps1 -- Release 运行态一键热推（包 2）
+#
+# 把编译好的前端 `app-electron/dist/renderer` 与后端 `lunac-daemon.exe` 原子写入已安装的
+# Lunac 根目录：
+#   * 前端 -> <TargetDir>\cache\hot-renderer\v<yyyyMMdd-HHmmss>\  + 原子写 current.json
+#   * 后端 -> <TargetDir>\resources\lunac-daemon.exe.staging
+#
+# 绝不强杀运行中的 Lunac.exe / lunac-daemon.exe（§禁用 6.64）：Electron 主进程按
+# `current.json` 轮询并只在空闲时切前端；后端 staging 由主进程在无活跃 agent 回合时
+# 原子替换，失败自动回滚到 .old。
+
+param(
+  [string]$TargetDir = "D:\Lunac",
+  [switch]$RendererOnly,
+  [switch]$DaemonOnly
+)
+
+$ErrorActionPreference = "Stop"
+
+if ($RendererOnly -and $DaemonOnly) {
+  Write-Host "[hot-deploy] -RendererOnly 与 -DaemonOnly 不能同时使用" -ForegroundColor Red
+  exit 1
+}
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$rendererSource = Join-Path $repoRoot "app-electron\dist\renderer"
+$rendererIndex = Join-Path $rendererSource "index.html"
+$daemonSource = Join-Path $repoRoot "lunac-daemon\target\release\lunac-daemon.exe"
+
+$pushRenderer = -not $DaemonOnly
+$pushDaemon = -not $RendererOnly
+
+if (-not (Test-Path -LiteralPath $TargetDir -PathType Container)) {
+  Write-Host "[hot-deploy] 目标目录不存在：$TargetDir" -ForegroundColor Red
+  exit 1
+}
+
+if ($pushRenderer) {
+  if (-not (Test-Path -LiteralPath $rendererIndex -PathType Leaf)) {
+    Write-Host "[hot-deploy] 缺少前端产物：$rendererIndex（先跑 app-electron 的 npm run build）" -ForegroundColor Red
+    exit 1
+  }
+  if ((Get-Item -LiteralPath $rendererIndex).Length -le 0) {
+    Write-Host "[hot-deploy] 前端入口是空文件：$rendererIndex" -ForegroundColor Red
+    exit 1
+  }
+}
+
+if ($pushDaemon) {
+  if (-not (Test-Path -LiteralPath $daemonSource -PathType Leaf)) {
+    Write-Host "[hot-deploy] 缺少后端产物：$daemonSource（先跑 cargo build --release）" -ForegroundColor Red
+    exit 1
+  }
+  if ((Get-Item -LiteralPath $daemonSource).Length -le 1MB) {
+    Write-Host "[hot-deploy] 后端产物小于 1 MB，拒绝推送：$daemonSource" -ForegroundColor Red
+    exit 1
+  }
+}
+
+function Copy-FileAtomic {
+  param(
+    [Parameter(Mandatory = $true)][string]$From,
+    [Parameter(Mandatory = $true)][string]$To
+  )
+  $tmp = "$To.tmp"
+  Copy-Item -LiteralPath $From -Destination $tmp -Force
+  Move-Item -LiteralPath $tmp -Destination $To -Force
+}
+
+$stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+$summary = New-Object System.Collections.Generic.List[string]
+
+if ($pushRenderer) {
+  $hotRoot = Join-Path $TargetDir "cache\hot-renderer"
+  $version = "v$stamp"
+  $versionDir = Join-Path $hotRoot $version
+  New-Item -ItemType Directory -Path $versionDir -Force | Out-Null
+
+  Get-ChildItem -LiteralPath $rendererSource -Recurse -File | ForEach-Object {
+    $relative = $_.FullName.Substring($rendererSource.Length).TrimStart('\', '/')
+    $destination = Join-Path $versionDir $relative
+    $parent = Split-Path -Parent $destination
+    if (-not (Test-Path -LiteralPath $parent)) {
+      New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    Copy-Item -LiteralPath $_.FullName -Destination $destination -Force
+  }
+
+  # current.json 必须最后原子落地：半拷的版本目录永远不会被引用。
+  $manifest = [ordered]@{
+    version = $version
+    entry   = "$version/index.html"
+    builtAt = (Get-Date).ToString("o")
+  } | ConvertTo-Json
+  $manifestPath = Join-Path $hotRoot "current.json"
+  $manifestTmp = "$manifestPath.tmp"
+  Set-Content -LiteralPath $manifestTmp -Value $manifest -Encoding UTF8
+  Move-Item -LiteralPath $manifestTmp -Destination $manifestPath -Force
+
+  $summary.Add("前端 -> $versionDir")
+  $summary.Add("清单 -> $manifestPath (version=$version)")
+}
+
+if ($pushDaemon) {
+  $daemonTargetDir = Join-Path $TargetDir "resources"
+  New-Item -ItemType Directory -Path $daemonTargetDir -Force | Out-Null
+  $staging = Join-Path $daemonTargetDir "lunac-daemon.exe.staging"
+  Copy-FileAtomic -From $daemonSource -To $staging
+
+  $byte = Get-Item -LiteralPath $staging
+  $hash = (Get-FileHash -LiteralPath $staging -Algorithm SHA256).Hash.ToLowerInvariant()
+  $info = [ordered]@{
+    version = "v$stamp"
+    sha256  = $hash
+    builtAt = (Get-Date).ToString("o")
+  } | ConvertTo-Json
+  $infoPath = "$staging.json"
+  $infoTmp = "$infoPath.tmp"
+  Set-Content -LiteralPath $infoTmp -Value $info -Encoding UTF8
+  Move-Item -LiteralPath $infoTmp -Destination $infoPath -Force
+
+  $summary.Add("后端 -> $staging ($([math]::Round($byte.Length / 1MB, 2)) MB, sha256=$($hash.Substring(0, 12)))")
+}
+
+Write-Host ""
+Write-Host "===== Lunac 热推摘要 =====" -ForegroundColor Cyan
+Write-Host "目标目录：$TargetDir"
+foreach ($line in $summary) {
+  Write-Host "  * $line"
+}
+Write-Host ""
+Write-Host "未结束正在运行的 Lunac.exe / lunac-daemon.exe：前端由主进程在空闲时热切，" 
+Write-Host "后端由主进程空闲原子替换（失败自动回滚 .old；当前回合仍用旧版本）。"
+Write-Host "==========================" -ForegroundColor Cyan
+
+exit 0

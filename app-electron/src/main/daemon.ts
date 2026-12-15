@@ -1,5 +1,11 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 
+import {
+  daemonStagingPath,
+  swapDaemonBinaryAtomic,
+  type SwapDaemonResult,
+} from "./hotUpdate";
+
 export interface DaemonHandshake {
   port: number;
   token: string;
@@ -46,13 +52,18 @@ export class DaemonProcess {
   private current: DaemonHandshake | null = null;
 
   constructor(
-    private readonly executable: string,
+    private executable: string,
     private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly spawnImpl: SpawnImpl = spawn as unknown as SpawnImpl,
   ) {}
 
   get handshake(): DaemonHandshake | null {
     return this.current;
+  }
+
+  /** The binary this process is currently running. */
+  get executablePath(): string {
+    return this.executable;
   }
 
   start(timeoutMs = 10_000): Promise<DaemonHandshake> {
@@ -139,5 +150,84 @@ export class DaemonProcess {
         // ignore
       }
     }, 1_500);
+  }
+
+  /**
+   * 包 2: graceful stop used by the hot-swap path. Closing stdin is the
+   * documented "shut down" signal for `lunac-daemon`; only a daemon that does
+   * not exit within `graceMs` is force-killed. Resolves when the child is gone,
+   * so the exe file is no longer held open by the OS.
+   */
+  stopGracefully(graceMs = 1_500): Promise<void> {
+    const child = this.child;
+    this.child = null;
+    this.current = null;
+    if (!child) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const done = (): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        try {
+          if (!child.killed) {
+            child.kill();
+          }
+        } catch {
+          // ignore
+        }
+        done();
+      }, graceMs);
+      timer.unref?.();
+      child.once("exit", done);
+      try {
+        child.stdin.end();
+      } catch {
+        done();
+      }
+    });
+  }
+
+  /**
+   * 包 2: atomically replace `lunac-daemon.exe` with `<exe>.staging`, start it
+   * and wait for the handshake; a bad binary (crash, or no handshake within
+   * `handshakeTimeoutMs`) is rolled back to `<exe>.old` and restarted.
+   *
+   * §禁用 6.64: the caller must have established that no agent turn is running.
+   */
+  hotSwapDaemon(
+    options: {
+      stagingExe?: string;
+      oldExe?: string;
+      handshakeTimeoutMs?: number;
+      minStagingBytes?: number;
+      log?: (message: string) => void;
+    } = {},
+  ): Promise<SwapDaemonResult> {
+    const currentExe = this.executable;
+    return swapDaemonBinaryAtomic({
+      currentExe,
+      stagingExe: options.stagingExe ?? daemonStagingPath(currentExe),
+      oldExe: options.oldExe,
+      handshakeTimeoutMs: options.handshakeTimeoutMs,
+      minStagingBytes: options.minStagingBytes,
+      stopDaemon: () => this.stopGracefully(),
+      startDaemon: (exe, timeoutMs) => this.startFrom(exe, timeoutMs),
+      log: options.log,
+    });
+  }
+
+  /** Point the process at `exe` (possibly the previous binary after a rollback). */
+  private async startFrom(exe: string, timeoutMs: number): Promise<DaemonHandshake> {
+    await this.stopGracefully(500);
+    this.executable = exe;
+    return this.start(timeoutMs);
   }
 }

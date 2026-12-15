@@ -1,0 +1,540 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterAll, describe, expect, it } from "vitest";
+
+import {
+  HotUpdateCoordinator,
+  MIN_DAEMON_BYTES,
+  agentIsBusy,
+  daemonOldPath,
+  daemonStagingInfoPath,
+  daemonStagingPath,
+  hotRendererDir,
+  hotRendererManifestPath,
+  isSafeHotEntry,
+  parseHotRendererManifest,
+  probeDaemonBusy,
+  readDaemonStagingInfo,
+  readHotRendererManifest,
+  resolveHotRenderer,
+  resolveHotRendererEntry,
+  swapDaemonBinaryAtomic,
+  validateStagedDaemon,
+  type FetchLike,
+  type HotUpdateStatus,
+  type SwapDaemonResult,
+} from "../src/main/hotUpdate";
+
+const base = fs.mkdtempSync(path.join(os.tmpdir(), "lunac-hot-update-test-"));
+
+afterAll(() => {
+  fs.rmSync(base, { recursive: true, force: true });
+});
+
+let counter = 0;
+function freshDir(label: string): string {
+  counter += 1;
+  const dir = path.join(base, `${label}-${counter}`);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+/** Write a pushed renderer build plus its manifest under `root`. */
+function seedHotRenderer(root: string, version: string, options: { entry?: string; bytes?: number } = {}): string {
+  const versionDir = path.join(hotRendererDir(root), version);
+  fs.mkdirSync(versionDir, { recursive: true });
+  const index = path.join(versionDir, "index.html");
+  fs.writeFileSync(index, options.bytes === 0 ? "" : "<!doctype html><div id=\"root\"></div>");
+  fs.writeFileSync(
+    hotRendererManifestPath(root),
+    JSON.stringify({ version, entry: options.entry ?? `${version}/index.html`, builtAt: "2026-01-01T00:00:00Z" }),
+  );
+  return index;
+}
+
+function writeFakeExe(target: string, size: number, marker: string): void {
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const buffer = Buffer.alloc(size);
+  // The marker at offset 0 lets the assertions tell the two builds apart.
+  buffer.write(marker, 0, "utf8");
+  fs.writeFileSync(target, buffer);
+}
+
+function readMarker(target: string): string {
+  const buffer = fs.readFileSync(target);
+  return buffer.subarray(0, 8).toString("utf8").replace(/\0+$/, "");
+}
+
+/* -------------------------------------------------------------------------- */
+
+describe("resolveHotRendererEntry", () => {
+  it("loads a validated pushed build instead of the bundled entry", () => {
+    const root = freshDir("hot-ok");
+    const pushed = seedHotRenderer(root, "v20260101-120000");
+    const fallback = path.join(root, "app.asar", "renderer", "index.html");
+
+    expect(resolveHotRendererEntry(root, fallback)).toBe(pushed);
+    const resolution = resolveHotRenderer(root, fallback);
+    expect(resolution.source).toBe("hot");
+    expect(resolution.version).toBe("v20260101-120000");
+  });
+
+  it("falls back to app.asar on every kind of bad manifest", () => {
+    const fallback = path.join(base, "bundle", "index.html");
+
+    const missingRoot = freshDir("hot-missing");
+    expect(resolveHotRendererEntry(missingRoot, fallback)).toBe(fallback);
+    expect(resolveHotRenderer(missingRoot, fallback)).toEqual({
+      entry: fallback,
+      source: "bundle",
+      version: null,
+    });
+
+    const corruptRoot = freshDir("hot-corrupt");
+    fs.mkdirSync(hotRendererDir(corruptRoot), { recursive: true });
+    fs.writeFileSync(hotRendererManifestPath(corruptRoot), "{not json");
+    expect(resolveHotRendererEntry(corruptRoot, fallback)).toBe(fallback);
+
+    const escapeRoot = freshDir("hot-escape");
+    seedHotRenderer(escapeRoot, "v1", { entry: "../../config/evil/index.html" });
+    expect(resolveHotRendererEntry(escapeRoot, fallback)).toBe(fallback);
+
+    const absentEntryRoot = freshDir("hot-absent");
+    fs.mkdirSync(hotRendererDir(absentEntryRoot), { recursive: true });
+    fs.writeFileSync(
+      hotRendererManifestPath(absentEntryRoot),
+      JSON.stringify({ version: "v2", entry: "v2/index.html" }),
+    );
+    expect(resolveHotRendererEntry(absentEntryRoot, fallback)).toBe(fallback);
+
+    const emptyEntryRoot = freshDir("hot-empty");
+    seedHotRenderer(emptyEntryRoot, "v3", { bytes: 0 });
+    expect(resolveHotRendererEntry(emptyEntryRoot, fallback)).toBe(fallback);
+  });
+
+  it("never accepts an absolute or drive-qualified entry", () => {
+    const root = freshDir("hot-abs");
+    const outside = path.join(base, "outside-index.html");
+    fs.writeFileSync(outside, "outside");
+    const fallback = path.join(base, "bundle", "index.html");
+
+    fs.mkdirSync(hotRendererDir(root), { recursive: true });
+    fs.writeFileSync(
+      hotRendererManifestPath(root),
+      JSON.stringify({ version: "v4", entry: outside }),
+    );
+    expect(resolveHotRendererEntry(root, fallback)).toBe(fallback);
+    expect(isSafeHotEntry("C:\\Windows\\index.html")).toBe(false);
+    expect(isSafeHotEntry("v1/index.html")).toBe(true);
+    expect(isSafeHotEntry("..")).toBe(false);
+  });
+
+  it("parses the manifest defensively", () => {
+    expect(parseHotRendererManifest('{"version":"v1","entry":"v1/index.html","builtAt":"x"}')).toEqual({
+      version: "v1",
+      entry: "v1/index.html",
+      builtAt: "x",
+    });
+    expect(parseHotRendererManifest('{"version":" ","entry":"v1/index.html"}')).toBeNull();
+    expect(parseHotRendererManifest('{"version":"v1","entry":""}')).toBeNull();
+    expect(parseHotRendererManifest("[]")).toBeNull();
+    expect(readHotRendererManifest(freshDir("manifest-missing"))).toBeNull();
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+
+describe("validateStagedDaemon", () => {
+  it("rejects missing, non-file and half-copied staged binaries", () => {
+    const dir = freshDir("stage");
+    const staging = path.join(dir, "lunac-daemon.exe.staging");
+    expect(validateStagedDaemon(staging)).toEqual({ ok: false, size: 0, status: "missing" });
+
+    const dirStaging = path.join(dir, "as-directory");
+    fs.mkdirSync(dirStaging, { recursive: true });
+    expect(validateStagedDaemon(dirStaging).status).toBe("not-a-file");
+
+    writeFakeExe(staging, 1024, "half");
+    expect(validateStagedDaemon(staging)).toEqual({ ok: false, size: 1024, status: "too-small" });
+
+    writeFakeExe(staging, MIN_DAEMON_BYTES, "full");
+    expect(validateStagedDaemon(staging)).toEqual({ ok: true, size: MIN_DAEMON_BYTES, status: "ok" });
+  });
+});
+
+describe("swapDaemonBinaryAtomic", () => {
+  it("renames the live exe to .old, promotes the staging and starts the new build", async () => {
+    const dir = freshDir("swap-ok");
+    const current = path.join(dir, "lunac-daemon.exe");
+    const staging = daemonStagingPath(current);
+    writeFakeExe(current, 4096, "OLD-1");
+    writeFakeExe(staging, 4096, "NEW-2");
+
+    const calls: string[] = [];
+    const result = await swapDaemonBinaryAtomic({
+      currentExe: current,
+      stagingExe: staging,
+      minStagingBytes: 1024,
+      stopDaemon: () => {
+        calls.push("stop");
+      },
+      startDaemon: async (exe) => {
+        calls.push(`start:${path.basename(exe)}`);
+        return { port: 1234, token: "t", pid: 1 };
+      },
+    });
+
+    expect(result).toEqual({ ok: true, rolledBack: false });
+    expect(calls).toEqual(["stop", "start:lunac-daemon.exe"]);
+    expect(fs.existsSync(staging)).toBe(false);
+    expect(readMarker(current)).toBe("NEW-2");
+    expect(readMarker(daemonOldPath(current))).toBe("OLD-1");
+  });
+
+  it("rolls back to .old and restarts the previous build when the handshake fails", async () => {
+    const dir = freshDir("swap-rollback");
+    const current = path.join(dir, "lunac-daemon.exe");
+    const staging = daemonStagingPath(current);
+    writeFakeExe(current, 4096, "OLD-1");
+    writeFakeExe(staging, 4096, "NEW-2");
+
+    const started: string[] = [];
+    const logs: string[] = [];
+    const result = await swapDaemonBinaryAtomic({
+      currentExe: current,
+      stagingExe: staging,
+      minStagingBytes: 1024,
+      handshakeTimeoutMs: 50,
+      rollbackTimeoutMs: 50,
+      stopDaemon: () => undefined,
+      startDaemon: async (exe) => {
+        const marker = readMarker(exe);
+        started.push(marker);
+        if (marker === "NEW-2") {
+          throw new Error("daemon handshake timed out");
+        }
+        return { port: 1, token: "t", pid: 1 };
+      },
+      log: (message) => logs.push(message),
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.rolledBack).toBe(true);
+    expect(result.reason).toBe("start-failed");
+    // The bad build was tried first, then the previous one was restarted.
+    expect(started).toEqual(["NEW-2", "OLD-1"]);
+    expect(readMarker(current)).toBe("OLD-1");
+    expect(fs.existsSync(daemonOldPath(current))).toBe(false);
+    expect(fs.existsSync(staging)).toBe(false);
+    expect(logs.some((line) => line.includes("rolling back"))).toBe(true);
+  });
+
+  it("rolls back when the new daemon never answers (timeout guard)", async () => {
+    const dir = freshDir("swap-timeout");
+    const current = path.join(dir, "lunac-daemon.exe");
+    const staging = daemonStagingPath(current);
+    writeFakeExe(current, 4096, "OLD-1");
+    writeFakeExe(staging, 4096, "NEW-2");
+
+    const result = await swapDaemonBinaryAtomic({
+      currentExe: current,
+      stagingExe: staging,
+      minStagingBytes: 1024,
+      handshakeTimeoutMs: 20,
+      rollbackTimeoutMs: 20,
+      stopDaemon: () => undefined,
+      // The new build hangs forever; the previous one answers immediately.
+      startDaemon: (exe) =>
+        readMarker(exe) === "NEW-2"
+          ? new Promise(() => undefined)
+          : Promise.resolve({ port: 1, token: "t", pid: 1 }),
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.rolledBack).toBe(true);
+    expect(result.reason).toBe("handshake-timeout");
+    expect(readMarker(current)).toBe("OLD-1");
+  });
+
+  it("refuses a staged file that is too small and leaves the live exe alone", async () => {
+    const dir = freshDir("swap-small");
+    const current = path.join(dir, "lunac-daemon.exe");
+    const staging = daemonStagingPath(current);
+    writeFakeExe(current, 4096, "OLD-1");
+    writeFakeExe(staging, 512, "PARTIAL");
+
+    let stopped = false;
+    const result = await swapDaemonBinaryAtomic({
+      currentExe: current,
+      stagingExe: staging,
+      minStagingBytes: 1024,
+      stopDaemon: () => {
+        stopped = true;
+      },
+      startDaemon: async () => ({ port: 1, token: "t", pid: 1 }),
+    });
+
+    expect(result).toEqual({
+      ok: false,
+      rolledBack: false,
+      reason: "staging-too-small",
+      detail: staging,
+    });
+    // A rejected staging must not even stop the running daemon.
+    expect(stopped).toBe(false);
+    expect(readMarker(current)).toBe("OLD-1");
+    expect(fs.existsSync(staging)).toBe(true);
+  });
+
+  it("reads the optional staging metadata without requiring it", () => {
+    const dir = freshDir("stage-info");
+    const staging = path.join(dir, "lunac-daemon.exe.staging");
+    writeFakeExe(staging, 2048, "BIN");
+    expect(daemonStagingInfoPath(staging)).toBe(`${staging}.json`);
+    // No metadata yet: the swap still works, it just has no version to show.
+    expect(readDaemonStagingInfo(staging)).toBeNull();
+
+    fs.writeFileSync(daemonStagingInfoPath(staging), JSON.stringify({ version: "v9", sha256: "abc" }));
+    expect(validateStagedDaemon(staging, 1024).ok).toBe(true);
+    expect(readDaemonStagingInfo(staging)?.version).toBe("v9");
+    fs.writeFileSync(daemonStagingInfoPath(staging), "not json");
+    expect(readDaemonStagingInfo(staging)).toBeNull();
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+
+describe("agentIsBusy / probeDaemonBusy (§禁用 6.64 空闲分流)", () => {
+  it("treats any streaming session or running slot as busy", () => {
+    expect(agentIsBusy({})).toBe(false);
+    expect(agentIsBusy({ activeSessions: 0, runningSlots: [] })).toBe(false);
+    expect(agentIsBusy({ activeSessions: 1 })).toBe(true);
+    expect(agentIsBusy({ runningSlots: ["main"] })).toBe(true);
+  });
+
+  it("asks the daemon and reports busy whenever it cannot be sure", async () => {
+    const idle: FetchLike = async (url) => {
+      if (url.endsWith("/api/agent/runtime/metrics")) {
+        return { ok: true, status: 200, text: async () => '{"ok":true}' };
+      }
+      return { ok: true, status: 200, text: async () => '{"ok":true,"running":false}' };
+    };
+    expect(await probeDaemonBusy({ baseUrl: "http://127.0.0.1:1", token: "t", fetchImpl: idle })).toBe(
+      false,
+    );
+
+    const running: FetchLike = async (url) => {
+      if (url.endsWith("/api/agent/runtime/metrics")) {
+        return { ok: true, status: 200, text: async () => '{"ok":true}' };
+      }
+      return { ok: true, status: 200, text: async () => '{"ok":true,"running":true}' };
+    };
+    expect(
+      await probeDaemonBusy({ baseUrl: "http://127.0.0.1:1", token: "t", fetchImpl: running }),
+    ).toBe(true);
+
+    const unreachable: FetchLike = async () => {
+      throw new Error("connect ECONNREFUSED");
+    };
+    expect(
+      await probeDaemonBusy({ baseUrl: "http://127.0.0.1:1", token: "t", fetchImpl: unreachable }),
+    ).toBe(true);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+
+interface CoordinatorHarness {
+  coordinator: HotUpdateCoordinator;
+  statuses: HotUpdateStatus[];
+  reloads: string[];
+  watchers: Map<string, Array<(curr: unknown, prev: unknown) => void>>;
+  trigger(target: string): void;
+  setBusy(value: boolean): void;
+  swaps: () => number;
+  setSwapResult(result: SwapDaemonResult): void;
+}
+
+function makeCoordinator(options: {
+  root: string;
+  busy?: boolean;
+  daemonExe?: string;
+  swapResult?: SwapDaemonResult;
+}): CoordinatorHarness {
+  const statuses: HotUpdateStatus[] = [];
+  const reloads: string[] = [];
+  const watchers = new Map<string, Array<(curr: unknown, prev: unknown) => void>>();
+  let busy = options.busy ?? false;
+  let swaps = 0;
+  let swapResult: SwapDaemonResult = options.swapResult ?? { ok: true, rolledBack: false };
+  const daemonExe = options.daemonExe ?? path.join(options.root, "lunac-daemon.exe");
+
+  const coordinator = new HotUpdateCoordinator({
+    lunacRoot: options.root,
+    bundleRendererEntry: path.join(options.root, "app.asar", "renderer", "index.html"),
+    currentDaemonExe: daemonExe,
+    isAgentBusy: () => busy,
+    swapDaemon: async () => {
+      swaps += 1;
+      return swapResult;
+    },
+    reloadRenderers: (entry) => reloads.push(entry),
+    broadcast: (status) => statuses.push(status),
+    idleRetryMs: 0,
+    watchFile: (target, _opts, listener) => {
+      const list = watchers.get(target) ?? [];
+      list.push(listener);
+      watchers.set(target, list);
+    },
+    unwatchFile: (target, listener) => {
+      const list = watchers.get(target) ?? [];
+      watchers.set(
+        target,
+        list.filter((item) => item !== listener),
+      );
+    },
+  });
+
+  return {
+    coordinator,
+    statuses,
+    reloads,
+    watchers,
+    trigger(target: string) {
+      for (const listener of watchers.get(target) ?? []) {
+        listener({}, {});
+      }
+    },
+    setBusy(value: boolean) {
+      busy = value;
+    },
+    swaps: () => swaps,
+    setSwapResult(result: SwapDaemonResult) {
+      swapResult = result;
+    },
+  };
+}
+
+describe("HotUpdateCoordinator", () => {
+  it("keeps the bundled renderer when nothing was pushed, and marks a pushed build pending", () => {
+    const root = freshDir("coord-renderer");
+    const harness = makeCoordinator({ root });
+    harness.coordinator.start();
+
+    const bundle = path.join(root, "app.asar", "renderer", "index.html");
+    expect(harness.coordinator.activeEntry).toBe(bundle);
+
+    const pushed = seedHotRenderer(root, "v20260101-120000");
+    harness.trigger(hotRendererManifestPath(root));
+
+    const status = harness.coordinator.status;
+    expect(status.renderer.activeSource).toBe("bundle");
+    expect(status.renderer.pendingVersion).toBe("v20260101-120000");
+    expect(status.renderer.reloadRequired).toBe(true);
+    expect(harness.reloads).toEqual([]);
+
+    harness.coordinator.stop();
+    expect(pushed).toBe(path.join(hotRendererDir(root), "v20260101-120000", "index.html"));
+  });
+
+  it("applies the pushed renderer once idle and refuses while a turn is running", async () => {
+    const root = freshDir("coord-apply");
+    const harness = makeCoordinator({ root, busy: true });
+    harness.coordinator.start();
+    const pushed = seedHotRenderer(root, "v20260101-130000");
+    harness.trigger(hotRendererManifestPath(root));
+
+    // Busy: the reload must not happen and the pending build stays pending.
+    expect(await harness.coordinator.applyRendererNow()).toBe(false);
+    expect(harness.reloads).toEqual([]);
+    expect(harness.coordinator.status.renderer.pendingVersion).toBe("v20260101-130000");
+
+    harness.setBusy(false);
+    expect(await harness.coordinator.applyRendererNow()).toBe(true);
+    expect(harness.reloads).toEqual([pushed]);
+    expect(harness.coordinator.activeEntry).toBe(pushed);
+    expect(harness.coordinator.status.renderer.activeVersion).toBe("v20260101-130000");
+    expect(harness.coordinator.status.renderer.reloadRequired).toBe(false);
+
+    // Applying again is a no-op (nothing pending).
+    expect(await harness.coordinator.applyRendererNow()).toBe(false);
+    harness.coordinator.stop();
+  });
+
+  it("never touches the daemon while a turn runs, and says so honestly", async () => {
+    const root = freshDir("coord-daemon-busy");
+    const exe = path.join(root, "resources", "lunac-daemon.exe");
+    writeFakeExe(exe, 4096, "OLD-1");
+    const staging = daemonStagingPath(exe);
+    // The coordinator validates against the real 1 MB floor, so the staged
+    // build has to be a plausible binary.
+    writeFakeExe(staging, MIN_DAEMON_BYTES, "NEW-2");
+    fs.writeFileSync(daemonStagingInfoPath(staging), JSON.stringify({ version: "v20260101-140000" }));
+
+    const harness = makeCoordinator({ root, busy: true, daemonExe: exe });
+    // Drive the state machine directly instead of `start()`: the watcher path
+    // fires the apply on its own and would race the assertions below.
+    harness.coordinator.refreshDaemonState();
+
+    const status = await harness.coordinator.requestDaemonApply();
+    // The swap never ran, the binary is untouched and the notice is honest.
+    expect(harness.swaps()).toBe(0);
+    expect(readMarker(exe)).toBe("OLD-1");
+    expect(readMarker(staging)).toBe("NEW-2");
+    expect(status.daemon.pendingApply).toBe(true);
+    expect(status.daemon.notice).toBe("daemon-pending-idle");
+    expect(status.daemon.pendingVersion).toBe("v20260101-140000");
+    expect(status.daemon.lastOutcome).toBeNull();
+
+    // Once the turn ends the same request swaps the binary.
+    harness.setBusy(false);
+    const after = await harness.coordinator.requestDaemonApply();
+    expect(harness.swaps()).toBe(1);
+    expect(after.daemon.pendingApply).toBe(false);
+    expect(after.daemon.notice).toBeNull();
+    expect(after.daemon.lastOutcome).toBe("applied");
+    harness.coordinator.stop();
+  });
+
+  it("reports a rolled-back daemon swap instead of pretending it worked", async () => {
+    const root = freshDir("coord-daemon-rollback");
+    const exe = path.join(root, "resources", "lunac-daemon.exe");
+    writeFakeExe(exe, 4096, "OLD-1");
+    writeFakeExe(daemonStagingPath(exe), MIN_DAEMON_BYTES, "NEW-2");
+
+    const harness = makeCoordinator({
+      root,
+      daemonExe: exe,
+      swapResult: { ok: false, rolledBack: true, reason: "start-failed" },
+    });
+    harness.coordinator.refreshDaemonState();
+    const status = await harness.coordinator.requestDaemonApply();
+
+    expect(harness.swaps()).toBe(1);
+    expect(status.daemon.lastOutcome).toBe("rolled-back");
+    expect(status.daemon.pendingApply).toBe(false);
+    // The failed staging is gone, so it is not retried in a loop.
+    expect(harness.coordinator.status.daemon.stagingReady).toBe(false);
+    harness.coordinator.stop();
+  });
+
+  it("ignores a staging file that is too small and broadcasts the pending state", async () => {
+    const root = freshDir("coord-daemon-small");
+    const exe = path.join(root, "resources", "lunac-daemon.exe");
+    writeFakeExe(exe, 4096, "OLD-1");
+    writeFakeExe(daemonStagingPath(exe), 100, "PARTIAL");
+
+    const harness = makeCoordinator({ root, daemonExe: exe });
+    harness.coordinator.refreshDaemonState();
+    const status = await harness.coordinator.requestDaemonApply();
+
+    expect(harness.swaps()).toBe(0);
+    expect(status.daemon.stagingReady).toBe(false);
+    expect(status.daemon.pendingApply).toBe(false);
+    // A half-written staging is never advertised as ready and never applied.
+    expect(status.daemon.notice).toBeNull();
+    expect(status.daemon.lastOutcome).toBeNull();
+    harness.coordinator.stop();
+  });
+});

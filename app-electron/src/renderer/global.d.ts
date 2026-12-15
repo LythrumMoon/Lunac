@@ -1,9 +1,34 @@
 export {};
 
 declare global {
+  /** 包 2：运行态热更新状态（文案一律由渲染层 `t()` 决定）。 */
+  interface LunacHotUpdateStatus {
+    renderer: {
+      activeVersion: string | null;
+      activeSource: "hot" | "bundle";
+      pendingVersion: string | null;
+      reloadRequired: boolean;
+    };
+    daemon: {
+      stagingReady: boolean;
+      pendingVersion: string | null;
+      pendingApply: boolean;
+      /** 如实提示：当前回合仍用旧后端，空闲后自动切换。 */
+      notice: "daemon-pending-idle" | null;
+      lastOutcome: "applied" | "rolled-back" | "failed" | null;
+    };
+  }
+
   interface Window {
     lunac?: {
       getDaemon(): Promise<{ port: number; token: string; pid: number } | null>;
+      /** 包 2：当前热更新状态（轮询也用它做首帧对齐）。 */
+      getHotUpdateStatus?(): Promise<LunacHotUpdateStatus | null>;
+      /**
+       * 包 2：手动应用热更新。空闲才真的切；忙碌时只回传状态，不打断当前回合。
+       */
+      applyHotUpdate?(): Promise<LunacHotUpdateStatus | null>;
+      onHotUpdateStatus?(callback: (payload: LunacHotUpdateStatus) => void): () => void;
       /** R3: report a renderer crash into `logs/crashes/` (path or null). */
       reportCrash?(payload: {
         plugin_id?: string;

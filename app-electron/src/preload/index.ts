@@ -13,6 +13,23 @@ export interface WindowVisibility {
   visible: boolean;
 }
 
+/** 包 2：运行态热更新状态（文案留在渲染层，不在这里拼）。 */
+export interface HotUpdateStatus {
+  renderer: {
+    activeVersion: string | null;
+    activeSource: "hot" | "bundle";
+    pendingVersion: string | null;
+    reloadRequired: boolean;
+  };
+  daemon: {
+    stagingReady: boolean;
+    pendingVersion: string | null;
+    pendingApply: boolean;
+    notice: "daemon-pending-idle" | null;
+    lastOutcome: "applied" | "rolled-back" | "failed" | null;
+  };
+}
+
 const kindArg = process.argv.find((arg) => arg.startsWith("--lunac-window-kind="));
 const windowKind = kindArg ? kindArg.slice("--lunac-window-kind=".length) : "launcher";
 
@@ -82,6 +99,20 @@ if (windowKind === "pet") {
 
 contextBridge.exposeInMainWorld("lunac", {
   getDaemon: (): Promise<DaemonHandshake | null> => ipcRenderer.invoke("lunac:daemon"),
+  /** 包 2：当前热更新状态（已生效版本 / 待生效前端与新后端）。 */
+  getHotUpdateStatus: (): Promise<HotUpdateStatus | null> =>
+    ipcRenderer.invoke("lunac:hot-update-status"),
+  /**
+   * 包 2：手动应用热更新。空闲时才真的切；忙碌时只返回状态（§禁用 6.64，
+   * 当前回合继续用旧版本，不静默重启）。
+   */
+  applyHotUpdate: (): Promise<HotUpdateStatus | null> =>
+    ipcRenderer.invoke("lunac:hot-update-apply"),
+  onHotUpdateStatus: (callback: (payload: HotUpdateStatus) => void): (() => void) => {
+    const listener = (_event: IpcRendererEvent, payload: HotUpdateStatus) => callback(payload);
+    ipcRenderer.on("lunac:hot-update-status", listener);
+    return () => ipcRenderer.removeListener("lunac:hot-update-status", listener);
+  },
   getDataDir: (): Promise<string> => ipcRenderer.invoke("lunac:data-dir"),
   // R3: renderers may report a handled-but-fatal error explicitly.
   reportCrash: (payload: {
