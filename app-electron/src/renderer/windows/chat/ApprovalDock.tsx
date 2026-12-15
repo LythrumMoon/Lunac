@@ -133,6 +133,7 @@ function ToolCard({
   onStop,
   running,
   page,
+  batch,
 }: {
   request: ToolApproval;
   onSubmit?: ApprovalDockProps["onSubmit"];
@@ -141,6 +142,14 @@ function ToolCard({
   running: boolean;
   /** Present only when more than one request is pending. */
   page?: { index: number; total: number };
+  /** Batch summary + `< 1 / N >` + 全部通过/拒绝, folded into the card header. */
+  batch?: {
+    total: number;
+    onPrev: () => void;
+    onNext: () => void;
+    onAllowAll: () => void;
+    onDenyAll: () => void;
+  };
 }) {
   return (
     <section
@@ -153,7 +162,35 @@ function ToolCard({
       <div className="lunac-approval__bar">
         <header className="lunac-approval__title">{request.title}</header>
         <span className="lunac-approval__spacer" />
-        {page ? <span className="lunac-approval__count">第 {page.index + 1} 条</span> : null}
+        {batch ? (
+          <span className="lunac-approval__batchcount">{batch.total} 条待审批命令</span>
+        ) : null}
+        {batch ? (
+          <Pager
+            index={page ? page.index : 0}
+            total={batch.total}
+            onPrev={batch.onPrev}
+            onNext={batch.onNext}
+          />
+        ) : null}
+        {batch ? (
+          <span className="lunac-approval__batch">
+            <button
+              type="button"
+              className="lunac-approval__bulk lunac-approval__bulk--allow"
+              onClick={batch.onAllowAll}
+            >
+              全部通过
+            </button>
+            <button
+              type="button"
+              className="lunac-approval__bulk lunac-approval__bulk--deny"
+              onClick={batch.onDenyAll}
+            >
+              全部拒绝
+            </button>
+          </span>
+        ) : null}
       </div>
       {request.dangerous ? (
         <p className="lunac-approval__danger">
@@ -359,37 +396,20 @@ export function ApprovalDock({
 
   const safeIndex = Math.min(pageIndex, Math.max(0, toolRequests.length - 1));
   const visibleTools = paged ? toolRequests.slice(safeIndex, safeIndex + 1) : toolRequests;
+  // Batch 1: the `N 条待审批命令 + < 1 / N > + 全部通过/拒绝` strip used to float
+  // above the cards; it now lives in the card's own header row.
+  const batch = paged
+    ? {
+        total: toolRequests.length,
+        onPrev: () => setPageIndex(Math.max(0, safeIndex - 1)),
+        onNext: () => setPageIndex(Math.min(toolRequests.length - 1, safeIndex + 1)),
+        onAllowAll: allowAll,
+        onDenyAll: denyAll,
+      }
+    : undefined;
 
   return (
     <div className="lunac-approval-dock" aria-label="审批" data-paginated={paged ? "true" : "false"}>
-      {paged ? (
-        <div className="lunac-approval-dock__bar">
-          <span className="lunac-approval-dock__bar-label">
-            {toolRequests.length} 条待审批命令
-          </span>
-          <span className="lunac-approval__spacer" />
-          <button
-            type="button"
-            className="lunac-approval__bulk lunac-approval__bulk--allow"
-            onClick={allowAll}
-          >
-            全部通过
-          </button>
-          <button
-            type="button"
-            className="lunac-approval__bulk lunac-approval__bulk--deny"
-            onClick={denyAll}
-          >
-            全部拒绝
-          </button>
-          <Pager
-            index={safeIndex}
-            total={toolRequests.length}
-            onPrev={() => setPageIndex(Math.max(0, safeIndex - 1))}
-            onNext={() => setPageIndex(Math.min(toolRequests.length - 1, safeIndex + 1))}
-          />
-        </div>
-      ) : null}
       {visibleTools.map((request) => (
         <ToolCard
           key={request.id}
@@ -399,6 +419,7 @@ export function ApprovalDock({
           onStop={onStop}
           running={running}
           page={paged ? { index: safeIndex, total: toolRequests.length } : undefined}
+          batch={batch}
         />
       ))}
       {otherRequests.map((request) => (

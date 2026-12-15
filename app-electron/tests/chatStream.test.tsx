@@ -195,7 +195,8 @@ describe("ChatStream", () => {
     expect(onCopy).toHaveBeenCalledWith(completedTurn);
     expect(onFork).toHaveBeenCalledWith(completedTurn);
 
-    fireEvent.click(screen.getByRole("button", { name: "C:\\work\\a.ts" }));
+    // Batch 1: the pill shows the compact file name; the full path stays in title.
+    fireEvent.click(screen.getByRole("button", { name: "a.ts" }));
     expect(onOpenFile).toHaveBeenCalledWith("C:\\work\\a.ts");
   });
 
@@ -419,6 +420,48 @@ describe("turn attachments", () => {
       expect(image?.getAttribute("src")).toBe("data:image/png;base64,BRIDGE");
     });
     expect(readFilePreview).toHaveBeenCalledWith("D:\\Pictures\\local.png");
+  });
+
+  it("accepts the bridge's { kind, content } payload and opens the lightbox on click", async () => {
+    const readFilePreview = vi.fn(async () => ({
+      kind: "image",
+      content: "data:image/bmp;base64,Qk0=",
+      size: 3,
+    }));
+    (window as unknown as { lunac?: unknown }).lunac = { readFilePreview };
+    // Batch 1: the IPC payload is an object, not a bare string.
+    expect(await readLocalImagePreview("D:\\Pictures\\shot.bmp")).toBe(
+      "data:image/bmp;base64,Qk0=",
+    );
+    (window as unknown as { lunac?: unknown }).lunac = {
+      readFilePreview: async () => ({ kind: "text", content: "hi", size: 2 }),
+    };
+    expect(await readLocalImagePreview("D:\\Pictures\\a.txt")).toBeNull();
+
+    (window as unknown as { lunac?: unknown }).lunac = { readFilePreview };
+    const turn: ChatTurn = {
+      id: "t-bmp",
+      revision: 0,
+      user: "看看这张图",
+      answer: "收到",
+      completed: true,
+      attachments: [
+        { id: "b1", path: "D:\\Pictures\\shot.bmp", name: "shot.bmp", isImage: true },
+      ],
+    };
+    render(<ChatStream sessionId="s1" turns={[turn]} />);
+    await vi.waitFor(() => {
+      const image = screen.getByTestId("turn-attachment-thumb").querySelector("img");
+      expect(image?.getAttribute("src")).toBe("data:image/bmp;base64,Qk0=");
+    });
+    fireEvent.click(screen.getByTestId("turn-attachment-thumb"));
+    const lightbox = screen.getByTestId("chat-lightbox");
+    // The lightbox resolves the same bridge-backed preview source.
+    await vi.waitFor(() => {
+      expect(lightbox.querySelector("img")?.getAttribute("src")).toBe(
+        "data:image/bmp;base64,Qk0=",
+      );
+    });
   });
 
   it("falls back gracefully when the bridge is missing and dedupes merged entries", async () => {

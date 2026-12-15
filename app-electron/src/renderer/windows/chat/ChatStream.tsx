@@ -3064,7 +3064,7 @@ export async function readLocalImagePreview(path: string): Promise<string | null
       ? undefined
       : (
           window as unknown as {
-            lunac?: { readFilePreview?: (path: string) => Promise<string | null> | string | null };
+            lunac?: { readFilePreview?: (path: string) => Promise<unknown> | unknown };
           }
         ).lunac?.readFilePreview;
   if (typeof bridge !== "function") {
@@ -3072,7 +3072,18 @@ export async function readLocalImagePreview(path: string): Promise<string | null
   }
   try {
     const result = await bridge(target);
-    return typeof result === "string" && result.trim() ? result : null;
+    // Batch 1: the bridge resolves `{ kind, content, size }`. Accepting only
+    // bare strings left every persisted local image blank.
+    if (typeof result === "string") {
+      return result.trim() ? result : null;
+    }
+    if (result && typeof result === "object") {
+      const payload = result as { kind?: unknown; content?: unknown };
+      if (payload.kind === "image" && typeof payload.content === "string") {
+        return payload.content.trim() ? payload.content : null;
+      }
+    }
+    return null;
   } catch {
     return null;
   }

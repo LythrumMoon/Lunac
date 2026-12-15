@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   ChatMarkdown,
+  compactPathLabel,
   parseInline,
   parseMarkdown,
   trimPathTail,
@@ -15,8 +16,23 @@ describe("ChatMarkdown inline parsing", () => {
   it("recognises bold, backticked files and absolute paths", () => {
     const tokens = parseInline("See C:\\work\\src\\a.ts and `theme.dart` plus **bold**");
     expect(tokens).toContainEqual({ kind: "path", text: "C:\\work\\src\\a.ts" });
-    expect(tokens).toContainEqual({ kind: "filePath", text: "theme.dart" });
+    // Batch 1: a bare file name carries no workspace hint, so it stays code.
+    expect(tokens).toContainEqual({ kind: "code", text: "theme.dart" });
     expect(tokens).toContainEqual({ kind: "bold", text: "bold" });
+  });
+
+  it("keeps a relative path with a separator as a file card", () => {
+    const tokens = parseInline("Open `app-electron/dist/main/petWindow.js` now");
+    expect(tokens).toContainEqual({
+      kind: "filePath",
+      text: "app-electron/dist/main/petWindow.js",
+    });
+  });
+
+  it("compacts a path to its file name for the pill label", () => {
+    expect(compactPathLabel("app-electron/dist/main/petWindow.ts")).toBe("petWindow.ts");
+    expect(compactPathLabel("C:\\work\\src\\a.ts")).toBe("a.ts");
+    expect(compactPathLabel("host.html")).toBe("host.html");
   });
 
   it("keeps URLs and trims trailing punctuation from paths", () => {
@@ -37,6 +53,26 @@ describe("ChatMarkdown inline parsing", () => {
     expect(blocks[1].items).toEqual(["one", "two"]);
     expect(blocks[2].text).toBe("const x = 1;");
     expect(blocks[2].language).toBe("ts");
+  });
+
+  it("keeps the indentation of nested list rows and their explicit numbers", () => {
+    const blocks = parseMarkdown("1. first\n  - child a\n  - child b\n2. second\n3. third");
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0].kind).toBe("list");
+    expect(blocks[0].entries).toEqual([
+      { indent: 0, ordered: true, start: 1, text: "first" },
+      { indent: 2, ordered: false, start: 1, text: "child a" },
+      { indent: 2, ordered: false, start: 1, text: "child b" },
+      { indent: 0, ordered: true, start: 2, text: "second" },
+      { indent: 0, ordered: true, start: 3, text: "third" },
+    ]);
+  });
+
+  it("records an explicit ordered start on a flat run", () => {
+    const blocks = parseMarkdown("3. third\n4. fourth");
+    expect(blocks[0].kind).toBe("ordered");
+    expect(blocks[0].entries?.[0].start).toBe(3);
+    expect(blocks[0].items).toEqual(["third", "fourth"]);
   });
 
   it("parses a standard pipe table into header and rows", () => {
@@ -77,15 +113,36 @@ describe("ChatMarkdown rendering", () => {
     const onOpenFile = vi.fn();
     render(
       <ChatMarkdown
-        text={"Open C:\\work\\src\\a.ts and `theme.dart` with **bold** text."}
+        text={"Open C:\\work\\src\\a.ts and `src/theme.dart` with **bold** text."}
         onOpenFile={onOpenFile}
       />,
     );
     expect(screen.getByText("bold").tagName).toBe("STRONG");
-    fireEvent.click(screen.getByRole("button", { name: "C:\\work\\src\\a.ts" }));
+    // Batch 1: the pill shows only the file name, the full path stays clickable
+    // and reachable through `title`.
+    const absolute = screen.getByRole("button", { name: "a.ts" });
+    expect(absolute.getAttribute("title")).toContain("C:\\work\\src\\a.ts");
+    fireEvent.click(absolute);
     expect(onOpenFile).toHaveBeenCalledWith("C:\\work\\src\\a.ts");
     fireEvent.click(screen.getByRole("button", { name: "theme.dart" }));
-    expect(onOpenFile).toHaveBeenCalledWith("theme.dart");
+    expect(onOpenFile).toHaveBeenCalledWith("src/theme.dart");
+  });
+
+  it("renders nested list items as real nested lists with continuous numbering", () => {
+    render(<ChatMarkdown text={"1. first\n  - child a\n  - child b\n2. second\n3. third"} />);
+    const tree = screen.getByTestId("chat-markdown-list");
+    const outer = tree.querySelector(":scope > ol");
+    expect(outer).not.toBeNull();
+    expect(outer?.querySelectorAll(":scope > li")).toHaveLength(3);
+    const nested = tree.querySelector("li .lunac-md__list-child ul");
+    expect(nested).not.toBeNull();
+    expect(nested?.querySelectorAll("li")).toHaveLength(2);
+  });
+
+  it("keeps an explicit ordered start on the rendered list", () => {
+    render(<ChatMarkdown text={"3. third\n4. fourth"} />);
+    const list = screen.getByText("third").closest("ol");
+    expect(list?.getAttribute("start")).toBe("3");
   });
 
   it("renders URLs as preview buttons", () => {

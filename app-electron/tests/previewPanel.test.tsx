@@ -2,7 +2,11 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { PreviewPanel, WORKSPACE_TAB } from "../src/renderer/windows/preview/PreviewPanel";
+import {
+  PreviewPanel,
+  WORKSPACE_TAB,
+  qualifiesAsWorkspaceRelative,
+} from "../src/renderer/windows/preview/PreviewPanel";
 import {
   ImagePreview,
   isPreviewImagePath,
@@ -1045,6 +1049,41 @@ describe("Wave 5.3 P-UI-NAV-1 typed navigation", () => {
       expect(screen.queryByRole("tab", { name: /额外/ })).toBeNull();
     });
     expect(screen.queryByTestId("workspace-external-list")).toBeNull();
+  });
+
+  it("joins a workspace-relative target before the containment check", async () => {
+    expect(qualifiesAsWorkspaceRelative("app-electron/dist/main/petWindow.js", workspace)).toBe(
+      true,
+    );
+    expect(qualifiesAsWorkspaceRelative("../secret/a.ts", workspace)).toBe(false);
+    expect(qualifiesAsWorkspaceRelative("D:/Pictures/a.png", workspace)).toBe(false);
+    expect(qualifiesAsWorkspaceRelative("/abs/a.ts", workspace)).toBe(false);
+
+    const onOpenFile = vi.fn();
+    const { container } = render(
+      <PreviewPanel
+        projects={projects}
+        projectRoot={workspace}
+        storageKey={null}
+        onOpenFile={onOpenFile}
+        navigationTarget={{
+          type: "file",
+          target: "app-electron/dist/main/petWindow.js",
+          nonce: 1,
+        }}
+      />,
+    );
+    // Batch 1: a relative target no longer triggers the 工作区外 prompt.
+    await waitFor(() => {
+      expect(screen.queryByTestId("external-path-modal")).toBeNull();
+    });
+    await waitFor(() => {
+      expect(
+        container.querySelector(
+          '[data-tab-id="file:d:/work/lunac/app-electron/dist/main/petwindow.js"]',
+        ),
+      ).not.toBeNull();
+    });
   });
 
   it("opens a file directly from the out-of-workspace dialog", async () => {

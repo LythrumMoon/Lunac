@@ -234,6 +234,21 @@ export function resolveWorkspaceRelativePath(path: string, root: string): string
 }
 
 /**
+ * Batch 1: a workspace-relative target (`app-electron/dist/main/petWindow.js`)
+ * used to reach `isPathInsideWorkspace` unresolved and trigger a false
+ * “不在当前工作区内” prompt. Relative, non-escaping targets are joined to the
+ * root first; `..` escapes stay untouched so the prompt still fires.
+ */
+export function qualifiesAsWorkspaceRelative(target: string, root: string): boolean {
+  const value = (target ?? "").trim();
+  if (!value || !root.trim() || isAbsoluteTarget(value)) {
+    return false;
+  }
+  const segments = value.split(/[\\/]+/);
+  return !segments.includes("..");
+}
+
+/**
  * Folder handed to the OS "reveal in explorer" call: the file's parent, so
  * `打开文件目录` lands in the directory instead of selecting the file.
  */
@@ -929,8 +944,19 @@ export function PreviewPanel({
    * highlighted); files/symbols open a tab at the requested line; commands open
    * the terminal inspector; URLs open their preview tab.
    */
+  const resolveNavigationPath = (raw: string): string => {
+    const value = (raw ?? "").trim();
+    if (!value || !workspaceRoot) {
+      return value;
+    }
+    if (!qualifiesAsWorkspaceRelative(value, workspaceRoot)) {
+      return value;
+    }
+    return resolveWorkspaceRelativePath(value, workspaceRoot);
+  };
+
   const openNavigationTarget = (target: CardTarget) => {
-    const value = target.target.trim();
+    const value = resolveNavigationPath(target.target);
     if (!value) {
       return;
     }
@@ -958,7 +984,7 @@ export function PreviewPanel({
     if (!navigationTarget) {
       return;
     }
-    const value = navigationTarget.target.trim();
+    const value = resolveNavigationPath(navigationTarget.target);
     if (!value) {
       return;
     }

@@ -129,6 +129,19 @@ describe("ApprovalDock multi-page approvals", () => {
     expect(onSubmit).not.toHaveBeenCalled();
   });
 
+  it("folds the batch summary, pager and 全部通过 under the card header", () => {
+    render(<ApprovalDock requests={pending} onSubmit={vi.fn()} />);
+    const card = document.querySelector(".lunac-approval") as HTMLElement;
+    const header = card.querySelector(".lunac-approval__bar") as HTMLElement;
+    // Batch 1: the strip used to float above the cards in its own row.
+    expect(document.querySelector(".lunac-approval-dock__bar")).toBeNull();
+    expect(header.textContent).toContain("3 条待审批命令");
+    expect(header.querySelector(".lunac-approval__pager")).not.toBeNull();
+    expect(header.querySelector(".lunac-approval__batch")).not.toBeNull();
+    expect(header.textContent).toContain("1 / 3");
+    expect(header.querySelectorAll(".lunac-approval__bulk")).toHaveLength(2);
+  });
+
   it("loops 全部通过 over every pending request when no batch callback is given", () => {
     const onSubmit = vi.fn();
     render(<ApprovalDock requests={pending} onSubmit={onSubmit} />);

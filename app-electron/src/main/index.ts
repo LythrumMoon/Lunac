@@ -17,9 +17,9 @@ import { DaemonProcess, healthUrl, type DaemonHandshake } from "./daemon";
 import { pluginScopeForWindowKind } from "../shared/crashScope";
 import {
   PetWindowController,
+  adaptPetBrowserWindow,
   resolvePetHostPath,
   type PetWindowConfig,
-  type PetWindowLike,
 } from "./petWindow";
 import {
   daemonEnv,
@@ -465,6 +465,36 @@ function sanitizePetConfig(raw: unknown): PetWindowConfig {
   if (typeof source.image === "string") {
     config.image = source.image;
   }
+  // Daemon-derived model data (`config_with_extra_motions`) must reach the
+  // page too: without `extraMotions` / `extraExpressions` / `idleMotions` /
+  // `hotkeys` the mounted model loses its motions and enabled hotkey effects.
+  const listKeys = [
+    "extraMotions",
+    "extraExpressions",
+    "pinnedParams",
+    "idleMotions",
+    "motionList",
+    "hotkeys",
+  ] as const;
+  for (const key of listKeys) {
+    const value = source[key];
+    if (Array.isArray(value)) {
+      config[key] = value;
+    }
+  }
+  const mapKeys = [
+    "chains",
+    "motionChains",
+    "paramAliases",
+    "debugPins",
+    "expressions",
+  ] as const;
+  for (const key of mapKeys) {
+    const value = source[key];
+    if (value && typeof value === "object") {
+      config[key] = value as Record<string, unknown>;
+    }
+  }
   const rawParams = source.params;
   if (rawParams && typeof rawParams === "object" && !Array.isArray(rawParams)) {
     const params: Record<string, number> = {};
@@ -510,7 +540,9 @@ function getPetController(): PetWindowController {
       const contentsId = window.webContents.id;
       windowKinds.set(contentsId, "pet");
       window.on("closed", () => windowKinds.delete(contentsId));
-      return window as unknown as PetWindowLike;
+      // `BrowserWindow` has no `executeJavaScript` / `did-finish-load`; the
+      // adapter forwards those to `webContents` so config pushes reach the page.
+      return adaptPetBrowserWindow(window);
     },
     hostPath: hostPath ?? path.join(app.getAppPath(), "pet", "host.html"),
     preload,
@@ -680,7 +712,10 @@ async function bootstrap(): Promise<void> {
         const stat = fs.statSync(filePath);
         const ext = path.extname(filePath).toLowerCase();
         const mime = imageMimeForExtension(ext);
-        if (mime && stat.size <= 8 * 1024 * 1024) {
+        // Batch 1: images must never fall through to the 4 KB text preview —
+        // `.bmp` / `.png` / `.jpg` / `.webp` / `.gif` etc. all get a real data
+        // URL up to 10 MB so composer thumbnails and the lightbox can render.
+        if (mime && stat.size > 0 && stat.size <= 10 * 1024 * 1024) {
           const b64 = fs.readFileSync(filePath).toString("base64");
           return { kind: "image", content: `data:${mime};base64,${b64}`, size: stat.size };
         }

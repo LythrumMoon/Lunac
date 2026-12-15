@@ -528,7 +528,7 @@ export async function readLocalImagePreview(path: string): Promise<string | null
   }
   const bridge = (
     window as unknown as {
-      lunac?: { readFilePreview?: (path: string) => Promise<string | null> | string | null };
+      lunac?: { readFilePreview?: (path: string) => Promise<unknown> | unknown };
     }
   ).lunac?.readFilePreview;
   if (typeof bridge !== "function") {
@@ -536,7 +536,19 @@ export async function readLocalImagePreview(path: string): Promise<string | null
   }
   try {
     const result = await bridge(target);
-    return typeof result === "string" && result.trim() ? result : null;
+    // Batch 1: the preload bridge resolves `{ kind, content, size }`, not a bare
+    // string. Reading only strings made every local image (`.bmp` included)
+    // preview as a blank box. Both shapes are accepted.
+    if (typeof result === "string") {
+      return result.trim() ? result : null;
+    }
+    if (result && typeof result === "object") {
+      const payload = result as { kind?: unknown; content?: unknown };
+      if (payload.kind === "image" && typeof payload.content === "string") {
+        return payload.content.trim() ? payload.content : null;
+      }
+    }
+    return null;
   } catch {
     return null;
   }
@@ -573,32 +585,103 @@ function ComposerThumb({
   attachment,
   label,
   onRemove,
+  onOpen,
 }: {
   attachment: InputAttachment;
   label: string;
   onRemove?: () => void;
+  onOpen?: (src: string) => void;
 }) {
   const src = useAttachmentPreviewSrc(attachment);
   return (
     <>
-      <img
-        data-testid="attachment-thumb"
-        src={src}
-        alt={label}
-        width={ATTACHMENT_THUMB_SIZE}
-        height={ATTACHMENT_THUMB_SIZE}
-      />
+      <button
+        type="button"
+        className="lunac-input-card__thumb-open"
+        data-testid="attachment-thumb-open"
+        aria-label={`预览图片 ${label}`}
+        onClick={() => onOpen?.(src)}
+      >
+        <img
+          data-testid="attachment-thumb"
+          src={src}
+          alt={label}
+          width={ATTACHMENT_THUMB_SIZE}
+          height={ATTACHMENT_THUMB_SIZE}
+        />
+      </button>
       {onRemove ? (
         <button
           type="button"
           className="lunac-input-card__thumb-remove"
           aria-label={`移除附件 ${label}`}
-          onClick={onRemove}
+          onClick={(event) => {
+            event.stopPropagation();
+            onRemove();
+          }}
         >
           {CloseGlyph}
         </button>
       ) : null}
     </>
+  );
+}
+
+export interface ComposerImageLightboxProps {
+  src: string;
+  label: string;
+  title?: string;
+  onClose: () => void;
+}
+
+/**
+ * Batch 1: the composer thumbnail used to be a dead image. It now opens the
+ * same in-chat lightbox as the stream attachments; Esc or a backdrop click
+ * closes it.
+ */
+export function ComposerImageLightbox({ src, label, title, onClose }: ComposerImageLightboxProps) {
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+  return (
+    <div
+      className="lunac-chat-lightbox"
+      data-testid="composer-lightbox"
+      role="dialog"
+      aria-modal="false"
+      aria-label={`图片预览 ${label}`}
+      onClick={onClose}
+    >
+      <div className="lunac-chat-lightbox__panel" onClick={(event) => event.stopPropagation()}>
+        <header className="lunac-chat-lightbox__head">
+          <span className="lunac-chat-lightbox__name" title={title}>
+            {label}
+          </span>
+          <button
+            type="button"
+            className="lunac-chat-lightbox__close"
+            aria-label="关闭图片预览"
+            onClick={onClose}
+          >
+            ×
+          </button>
+        </header>
+        <div className="lunac-chat-lightbox__stage">
+          <img src={src} alt={label} />
+        </div>
+        {title ? (
+          <div className="lunac-chat-lightbox__path" title={title}>
+            {title}
+          </div>
+        ) : null}
+      </div>
+    </div>
   );
 }
 
@@ -751,6 +834,12 @@ export function ChatInputCard({
   const [modelOpen, setModelOpen] = useState(false);
   const [runModeOpen, setRunModeOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
+  // Batch 1: clicking a composer thumbnail opens the shared image lightbox.
+  const [imagePreview, setImagePreview] = useState<{
+    src: string;
+    label: string;
+    title?: string;
+  } | null>(null);
   const [usageHover, setUsageHover] = useState<"left" | "right" | null>(null);
   const [usagePopoverOpen, setUsagePopoverOpen] = useState(false);
   const slashMatches = useMemo(() => matchSlashCommands(value), [value]);
@@ -861,6 +950,7 @@ export function ChatInputCard({
                     attachment={attachment}
                     label={label}
                     onRemove={onRemoveAttachment ? () => onRemoveAttachment(id) : undefined}
+                    onOpen={(src) => setImagePreview({ src, label, title: attachment.path })}
                   />
                 </span>
               ) : (
@@ -1476,6 +1566,14 @@ export function ChatInputCard({
           </button>
         )}
       </div>
+      {imagePreview ? (
+        <ComposerImageLightbox
+          src={imagePreview.src}
+          label={imagePreview.label}
+          title={imagePreview.title}
+          onClose={() => setImagePreview(null)}
+        />
+      ) : null}
     </section>
   );
 }

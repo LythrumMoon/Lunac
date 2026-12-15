@@ -204,6 +204,91 @@ describe("ChatInputCard", () => {
     expect(await readLocalImagePreview("")).toBeNull();
   });
 
+  it("accepts the bridge's { kind, content } payload for a local .bmp", async () => {
+    const readFilePreview = vi.fn(async () => ({
+      kind: "image",
+      content: "data:image/bmp;base64,Qk0=",
+      size: 3,
+    }));
+    (window as unknown as { lunac?: unknown }).lunac = { readFilePreview };
+    await expect(readLocalImagePreview("C:\\pics\\shot.bmp")).resolves.toBe(
+      "data:image/bmp;base64,Qk0=",
+    );
+    // Non-image payloads never become a thumbnail source.
+    (window as unknown as { lunac?: unknown }).lunac = {
+      readFilePreview: async () => ({ kind: "text", content: "hello", size: 5 }),
+    };
+    await expect(readLocalImagePreview("C:\\docs\\a.txt")).resolves.toBeNull();
+    // Restore the image payload before rendering: the thumbnail resolves through
+    // the same bridge.
+    (window as unknown as { lunac?: unknown }).lunac = { readFilePreview };
+    render(
+      <ChatInputCard
+        value=""
+        onChange={() => undefined}
+        attachments={[{ id: "bmp", path: "C:\\pics\\shot.bmp" }]}
+      />,
+    );
+    await vi.waitFor(() => {
+      expect(screen.getByTestId("attachment-thumb").getAttribute("src")).toBe(
+        "data:image/bmp;base64,Qk0=",
+      );
+    });
+  });
+
+  it("opens the shared lightbox when a composer thumbnail is clicked", () => {
+    render(
+      <ChatInputCard
+        value=""
+        onChange={() => undefined}
+        attachments={[
+          {
+            id: "img",
+            path: "C:\\pics\\a.bmp",
+            mime: "image/bmp",
+            src: "data:image/bmp;base64,AA",
+          },
+        ]}
+      />,
+    );
+    expect(screen.queryByTestId("composer-lightbox")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "预览图片 a.bmp" }));
+    const lightbox = screen.getByTestId("composer-lightbox");
+    expect(lightbox.querySelector("img")?.getAttribute("src")).toBe(
+      "data:image/bmp;base64,AA",
+    );
+    expect(lightbox.textContent).toContain("C:\\pics\\a.bmp");
+    // Esc closes it again.
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("composer-lightbox")).toBeNull();
+    // A backdrop click also closes it.
+    fireEvent.click(screen.getByRole("button", { name: "预览图片 a.bmp" }));
+    fireEvent.click(screen.getByTestId("composer-lightbox"));
+    expect(screen.queryByTestId("composer-lightbox")).toBeNull();
+  });
+
+  it("keeps the remove button from opening the lightbox", () => {
+    const onRemoveAttachment = vi.fn();
+    render(
+      <ChatInputCard
+        value=""
+        onChange={() => undefined}
+        attachments={[
+          {
+            id: "img",
+            path: "C:\\pics\\a.png",
+            mime: "image/png",
+            src: "data:image/png;base64,AA",
+          },
+        ]}
+        onRemoveAttachment={onRemoveAttachment}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "移除附件 a.png" }));
+    expect(onRemoveAttachment).toHaveBeenCalledWith("img");
+    expect(screen.queryByTestId("composer-lightbox")).toBeNull();
+  });
+
   describe("drag and drop plus Ctrl+V attachments", () => {
     it("collects every dropped file type and renders images as thumbnails", () => {
       const onAttachFiles = vi.fn();

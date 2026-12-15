@@ -24,10 +24,21 @@ export type BlockKind =
   | "heading"
   | "bullet"
   | "ordered"
+  | "list"
   | "code"
   | "quote"
   | "divider"
   | "table";
+
+/** One list row with the indentation depth that produced it. */
+export interface ListEntry {
+  /** Leading whitespace width: deeper entries nest under the previous item. */
+  indent: number;
+  ordered: boolean;
+  /** Explicit first number of an ordered run (`3.` -> 3). */
+  start: number;
+  text: string;
+}
 
 export interface MarkdownBlock {
   kind: BlockKind;
@@ -35,6 +46,8 @@ export interface MarkdownBlock {
   level: number;
   language: string;
   items: string[];
+  /** `list` only: every row with its indentation depth and numbering. */
+  entries?: ListEntry[];
   /** `table` only: column headers. */
   header?: string[];
   /** `table` only: body rows, each already split into cells. */
@@ -63,10 +76,29 @@ export function looksLikeInlineFilePath(raw: string): boolean {
   if (!text || text.includes(" ")) {
     return false;
   }
+  // Batch 1: a bare file name (`host.html`) carries no workspace hint, so it
+  // stays ordinary inline code instead of a file card that the preview panel
+  // has to reject as "outside the workspace".
+  if (!/[\\/]/.test(text)) {
+    return false;
+  }
   if (INLINE_FILE_PATH.test(text)) {
     return true;
   }
   return /[\\/]/.test(text) && !text.includes("(") && !text.includes(")");
+}
+
+/**
+ * Batch 1: inline path pills show only the file name; the full path moves to
+ * the `title` tooltip so a long workspace path no longer floods the answer.
+ */
+export function compactPathLabel(path: string): string {
+  const value = (path ?? "").trim().replace(/[\\/]+$/, "");
+  if (!value) {
+    return value;
+  }
+  const parts = value.split(/[\\/]/).filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : value;
 }
 
 export function canonicalChangedPath(path: string, workspace = ""): string {
@@ -170,11 +202,53 @@ export function parseInline(source: string): InlineToken[] {
 const HEADING = /^(#{1,6})\s+(.*)$/;
 const BULLET = /^[-*+]\s+(.*)$/;
 const ORDERED = /^\d+[.)]\s+(.*)$/;
+/** Leading whitespace of a line, before `trim()` throws the nesting away. */
+const INDENT = /^[ \t]*/;
+/** Ordered marker that keeps its explicit number so `<ol start>` can resume. */
+const ORDERED_START = /^(\d+)[.)]\s+(.*)$/;
 const DIVIDER = /^(?:-{3,}|\*{3,}|_{3,})$/;
 /** A pipe-table row: must have at least one interior `|`. */
 const TABLE_ROW = /^\|.*\|$/;
 /** The `|---|---|:--:|` separator under a table header. */
 const TABLE_DIVIDER = /^\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
+
+/** Width of a line's leading whitespace, tabs counted as four columns. */
+export function lineIndent(line: string): number {
+  const match = INDENT.exec(line);
+  if (!match) {
+    return 0;
+  }
+  let width = 0;
+  for (const character of match[0]) {
+    width += character === "\t" ? 4 : 1;
+  }
+  return width;
+}
+
+/**
+ * Batch 1: one list row, or `null` when the line is not a list marker. The
+ * indentation is preserved so nested rows nest instead of flattening, and an
+ * ordered marker keeps its explicit number so `2.` / `3.` never restart at 1.
+ */
+export function listEntryForLine(line: string): ListEntry | null {
+  const indent = lineIndent(line);
+  const body = line.trim();
+  const bullet = BULLET.exec(body);
+  if (bullet) {
+    return { indent, ordered: false, start: 1, text: bullet[1] };
+  }
+  const ordered = ORDERED_START.exec(body);
+  if (ordered) {
+    const start = Number.parseInt(ordered[1], 10);
+    return {
+      indent,
+      ordered: true,
+      start: Number.isFinite(start) && start > 0 ? start : 1,
+      text: ordered[2],
+    };
+  }
+  return null;
+}
 
 /** Split `| a | b |` into `["a", "b"]`, honouring `\|` escapes. */
 function splitTableRow(line: string): string[] {
@@ -254,23 +328,30 @@ export function parseMarkdown(source: string): MarkdownBlock[] {
       continue;
     }
 
-    if (BULLET.test(trimmed)) {
-      const items: string[] = [];
-      while (index < lines.length && BULLET.test(lines[index].trim())) {
-        items.push(BULLET.exec(lines[index].trim())![1]);
+    // Batch 1: `trim()` used to swallow every leading indent, which flattened
+    // indented sub-items and reset a following `2.` / `3.` back to 1. The whole
+    // run (nested rows included) is now collected with its indentation depth:
+    // a flat run keeps the `bullet` / `ordered` block, a nested run becomes one
+    // `list` block that renders real nested `<ul>` / `<ol start>` levels.
+    const firstEntry = listEntryForLine(line);
+    if (firstEntry) {
+      const run: ListEntry[] = [firstEntry];
+      index += 1;
+      while (index < lines.length) {
+        const next = listEntryForLine(lines[index]);
+        if (!next) {
+          break;
+        }
+        run.push(next);
         index += 1;
       }
-      push("bullet", "", { items });
-      continue;
-    }
-
-    if (ORDERED.test(trimmed)) {
-      const items: string[] = [];
-      while (index < lines.length && ORDERED.test(lines[index].trim())) {
-        items.push(ORDERED.exec(lines[index].trim())![1]);
-        index += 1;
+      const nested = run.some((entry) => entry.indent > 0);
+      const items = run.map((entry) => entry.text);
+      if (nested) {
+        push("list", "", { items, entries: run });
+      } else {
+        push(firstEntry.ordered ? "ordered" : "bullet", "", { items, entries: run });
       }
-      push("ordered", "", { items });
       continue;
     }
 
@@ -359,12 +440,13 @@ function InlineText({
             type="button"
             className="lunac-md__path"
             title={`在预览区打开 ${token.text}`}
+            data-path={token.text}
             onClick={(event) => {
               event.stopPropagation();
               onOpenFile?.(token.text);
             }}
           >
-            {token.text}
+            {compactPathLabel(token.text)}
           </button>
         );
       case "url":
@@ -386,6 +468,68 @@ function InlineText({
         return <Fragment key={index}>{token.text}</Fragment>;
     }
   });
+}
+
+/**
+ * Batch 1: nested list rows rendered as nested `<ul>` / `<ol>` levels. A deeper
+ * indent opens a child list inside the previous item; an ordered run inside a
+ * level keeps its own `<ol start>` so numbering continues instead of resetting.
+ */
+function renderListEntries(
+  entries: readonly ListEntry[],
+  onOpenFile?: (path: string) => void,
+  onOpenUrl?: (url: string) => void,
+): ReactNode {
+  return renderListLevel(entries, 0, 0, onOpenFile, onOpenUrl);
+}
+
+function renderListLevel(
+  entries: readonly ListEntry[],
+  start: number,
+  depth: number,
+  onOpenFile?: (path: string) => void,
+  onOpenUrl?: (url: string) => void,
+): ReactNode {
+  const rows: Array<{ entry: ListEntry; children: ListEntry[] }> = [];
+  let index = start;
+  const base = entries[start]?.indent ?? 0;
+  while (index < entries.length) {
+    const entry = entries[index];
+    if (index > start && entry.indent < base) {
+      break;
+    }
+    if (entry.indent > base) {
+      // A deeper row belongs to the previous item; the caller consumed it.
+      break;
+    }
+    const children: ListEntry[] = [];
+    index += 1;
+    while (index < entries.length && entries[index].indent > base) {
+      children.push(entries[index]);
+      index += 1;
+    }
+    rows.push({ entry, children });
+  }
+  const ordered = rows[0]?.entry.ordered ?? false;
+  const listItems = rows.map((row, rowIndex) => (
+    <li key={rowIndex}>
+      <InlineText text={row.entry.text} onOpenFile={onOpenFile} onOpenUrl={onOpenUrl} />
+      {row.children.length > 0 ? (
+        <div className="lunac-md__list-child">
+          {renderListLevel(row.children, 0, depth + 1, onOpenFile, onOpenUrl)}
+        </div>
+      ) : null}
+    </li>
+  ));
+  if (ordered) {
+    const first = rows[0]?.entry.start ?? 1;
+    return (
+      <ol className="lunac-md__list" start={first > 1 ? first : undefined}>
+        {listItems}
+      </ol>
+    );
+  }
+  return <ul className="lunac-md__list">{listItems}</ul>;
 }
 
 export function ChatMarkdown({ text, onOpenFile, onOpenUrl }: ChatMarkdownProps) {
@@ -417,13 +561,23 @@ export function ChatMarkdown({ text, onOpenFile, onOpenUrl }: ChatMarkdownProps)
             );
           case "ordered":
             return (
-              <ol key={index} className="lunac-md__list">
+              <ol
+                key={index}
+                className="lunac-md__list"
+                start={(block.entries?.[0]?.start ?? 1) > 1 ? block.entries?.[0]?.start : undefined}
+              >
                 {block.items.map((item, itemIndex) => (
                   <li key={itemIndex}>
                     <InlineText text={item} onOpenFile={onOpenFile} onOpenUrl={onOpenUrl} />
                   </li>
                 ))}
               </ol>
+            );
+          case "list":
+            return (
+              <div key={index} className="lunac-md__list-tree" data-testid="chat-markdown-list">
+                {renderListEntries(block.entries ?? [], onOpenFile, onOpenUrl)}
+              </div>
             );
           case "code":
             return (
