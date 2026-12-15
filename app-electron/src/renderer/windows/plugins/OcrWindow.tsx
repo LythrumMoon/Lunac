@@ -11,8 +11,8 @@
 import { useEffect, useState } from "react";
 
 import { daemonGetJson, daemonPostJson } from "../../api/daemonBridge";
-import type { FilePickerModal as FilePickerComponent } from "../chat/FilePickerModal";
-import type { loadConvertPickerEntries as LoadPickerEntries } from "./ConvertWindow";
+import { FilePickerModal } from "../chat/FilePickerModal";
+import { loadConvertPickerEntries } from "./ConvertWindow";
 
 export type OcrTrack = "winrt" | "vision";
 
@@ -113,23 +113,6 @@ export function ocrStatusLabel(status: OcrEngineStatus | null | undefined): stri
     : `${engine} 已就绪${suffix}`;
 }
 
-type PickModule = {
-  FilePickerModal: typeof FilePickerComponent;
-  loadConvertPickerEntries: typeof LoadPickerEntries;
-};
-
-/** Loaded lazily so a headless test render never needs the daemon fs bridge. */
-async function loadPickerModule(): Promise<PickModule> {
-  const [picker, convert] = await Promise.all([
-    import("../chat/FilePickerModal"),
-    import("./ConvertWindow"),
-  ]);
-  return {
-    FilePickerModal: picker.FilePickerModal,
-    loadConvertPickerEntries: convert.loadConvertPickerEntries,
-  };
-}
-
 /** Splits a path into `[dir, leaf]`, keeping the separator style of the input. */
 function splitDir(path: string): [string, string] {
   const clean = path.replace(/[\\/]+$/, "");
@@ -181,7 +164,6 @@ export function OcrWindow({
   const [notice, setNotice] = useState("");
   const [working, setWorking] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [filePicker, setFilePicker] = useState<PickModule | null>(null);
   const [lastDir, setLastDir] = useState("");
 
   // Zero-copy: an external `imagePath` prop always wins when a host supplies it.
@@ -243,15 +225,6 @@ export function OcrWindow({
   const pickFile = () => {
     if (onPickFile) {
       onPickFile();
-      return;
-    }
-    if (!filePicker) {
-      void loadPickerModule()
-        .then((module) => {
-          setFilePicker(module);
-          setPickerOpen(true);
-        })
-        .catch(() => setNotice("文件选择器加载失败"));
       return;
     }
     setPickerOpen(true);
@@ -376,9 +349,6 @@ export function OcrWindow({
     }
   };
 
-  const Picker = filePicker?.FilePickerModal;
-  const loadEntries = filePicker?.loadConvertPickerEntries;
-
   return (
     <section className="lunac-ocr" aria-label="OCR 识别">
       {showHead ? (
@@ -462,28 +432,26 @@ export function OcrWindow({
         </div>
       </div>
 
-      {Picker && loadEntries ? (
-        <Picker
-          open={pickerOpen}
+      <FilePickerModal
+        open={pickerOpen}
           title="选择图片"
-          initialPath={lastDir}
-          loadEntries={loadEntries}
-          directoryMode={false}
-          multiSelect={false}
-          allowFolders={false}
-          pickMode="file"
-          onClose={() => setPickerOpen(false)}
-          onAttach={(entries) => {
-            const entry = entries[0];
-            if (entry?.path) {
-              setPickedPath(entry.path);
-              setLastDir(splitDir(entry.path)[0]);
-              setNotice("");
-            }
-            setPickerOpen(false);
-          }}
-        />
-      ) : null}
+        initialPath={lastDir}
+        loadEntries={loadConvertPickerEntries}
+        directoryMode={false}
+        multiSelect={false}
+        allowFolders={false}
+        pickMode="file"
+        onClose={() => setPickerOpen(false)}
+        onAttach={(entries) => {
+          const entry = entries[0];
+          if (entry?.path) {
+            setPickedPath(entry.path);
+            setLastDir(splitDir(entry.path)[0]);
+            setNotice("");
+          }
+          setPickerOpen(false);
+        }}
+      />
     </section>
   );
 }

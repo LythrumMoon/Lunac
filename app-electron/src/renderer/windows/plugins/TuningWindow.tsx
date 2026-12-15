@@ -34,9 +34,10 @@ import {
   audioStudioApi,
   type AudioStudioApi,
 } from "../../api/audioStudioClient";
-import type {
-  FilePickerListing,
-  FilePickerModalProps,
+import {
+  FilePickerModal,
+  type FilePickerListing,
+  type FilePickerModalProps,
 } from "../chat/FilePickerModal";
 import { MicVoiceprintPane } from "./MicVoiceprintPane";
 import { SoundboardVoiceFxPane } from "./SoundboardVoiceFxPane";
@@ -1861,10 +1862,15 @@ async function loadTuningPickerEntries(path: string): Promise<FilePickerListing>
   return loadDaemonPickerEntries(path);
 }
 
-/** Lazily loaded custom picker chunk (the console never waits on it). */
+/**
+ * The picker is a static import now. Mixing `import()` with the static edge made
+ * Rollup report the same module as both statically and dynamically imported, so
+ * the loader resolves from the already-bundled module (it renders `null` while
+ * closed, so nothing is mounted until the user opens it).
+ */
 export const loadTuningFilePicker = (): Promise<{
   FilePickerModal: ComponentType<FilePickerModalProps>;
-}> => import("../chat/FilePickerModal");
+}> => Promise.resolve({ FilePickerModal });
 
 export function globalBridgeApi(): Partial<TuningApi> | null {
   if (typeof window === "undefined") {

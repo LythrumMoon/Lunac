@@ -6956,6 +6956,17 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   font-size: 12px;
 }
 
+/* Route-lazy placeholder while an off-first-paint window chunk streams in. */
+.lunac-window-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 120px;
+  padding: 16px;
+  color: var(--lunac-text-muted);
+  font-size: 12px;
+}
+
 /* 鈹€鈹€ Flutter v1.0.5 1:1 Visual Parity Overrides (VP-02 / VP-03) 鈹€鈹€ */
 .lunac-launcher {
   gap: 0;

@@ -3,7 +3,7 @@
  * `lunac-daemon` HTTP/WS client (VP-01). Keeps the benchmark stream hook intact.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { DaemonClient, agentWsUrl } from "../api/daemonClient";
 import type {
@@ -37,6 +37,7 @@ import {
   type AdvisoryInput,
 } from "./chat/agentAdvisories";
 import { ChatWindow } from "./chat/ChatWindow";
+import { AiSettingsHost } from "./settings/AiSettingsHost";
 import type { ChangedFile } from "./chat/TurnChangedFilesDrawer";
 import type { ApprovalRequest } from "./chat/ApprovalDock";
 import {
@@ -820,29 +821,67 @@ import {
   buildEmptyQueryResults,
   type LauncherResult,
 } from "./launcher/ResultList";
-import { PetConsole } from "./pet/PetConsole";
-import { MarketWindow } from "./plugins/MarketWindow";
-import { MusicWindow } from "./plugins/MusicWindow";
-import { MusicQueueWindow } from "./plugins/MusicQueueWindow";
-import { PluginConsoleWindow } from "./plugins/PluginConsoleWindow";
-import { ProxyWindow } from "./plugins/ProxyWindow";
-import { ToolboxWindow } from "./plugins/ToolboxWindow";
-import { TuningWindow } from "./plugins/TuningWindow";
 import type { ComputerUseDataSource, ComputerUseSession } from "./preview/ComputerUsePanel";
-import {
-  PreviewPanel,
-  type PreviewSideChatBinding,
-  type PreviewSideChatRequest,
+import type {
+  PreviewSideChatBinding,
+  PreviewSideChatRequest,
 } from "./preview/PreviewPanel";
 import { worktreeConflictPrompt } from "./preview/WorktreePanel";
 import type { ContextTabData } from "./preview/ContextTab";
-import { TerminalView } from "./preview/TerminalView";
 import type { WorkspaceProject } from "./preview/WorkspaceTree";
-import { AiSettingsHost } from "./settings/AiSettingsHost";
 import { normalizeModelsSnapshot, type ModelProfile } from "./settings/modelPresets";
 import type { PersonaEntry } from "./settings/PersonasPane";
-import { SettingsWindow } from "./settings/SettingsWindow";
 import { pluginIdOf, routeWindow } from "./windowRoutes";
+
+/*
+ * Code splitting (module 1): the entry chunk keeps only the launcher / chat
+ * shells. Every heavy plugin window, settings surface and preview pane below is
+ * a `lazy()` component, so each one ships as its own chunk and is requested the
+ * first time the router (or the chat window) actually mounts it. Business code
+ * is NOT split further than this: one chunk per window surface.
+ */
+const PetConsole = lazy(() =>
+  import("./pet/PetConsole").then((m) => ({ default: m.PetConsole })),
+);
+const MarketWindow = lazy(() =>
+  import("./plugins/MarketWindow").then((m) => ({ default: m.MarketWindow })),
+);
+const MusicWindow = lazy(() =>
+  import("./plugins/MusicWindow").then((m) => ({ default: m.MusicWindow })),
+);
+const MusicQueueWindow = lazy(() =>
+  import("./plugins/MusicQueueWindow").then((m) => ({ default: m.MusicQueueWindow })),
+);
+const PluginConsoleWindow = lazy(() =>
+  import("./plugins/PluginConsoleWindow").then((m) => ({ default: m.PluginConsoleWindow })),
+);
+const ProxyWindow = lazy(() =>
+  import("./plugins/ProxyWindow").then((m) => ({ default: m.ProxyWindow })),
+);
+const ToolboxWindow = lazy(() =>
+  import("./plugins/ToolboxWindow").then((m) => ({ default: m.ToolboxWindow })),
+);
+const TuningWindow = lazy(() =>
+  import("./plugins/TuningWindow").then((m) => ({ default: m.TuningWindow })),
+);
+const PreviewPanel = lazy(() =>
+  import("./preview/PreviewPanel").then((m) => ({ default: m.PreviewPanel })),
+);
+const TerminalView = lazy(() =>
+  import("./preview/TerminalView").then((m) => ({ default: m.TerminalView })),
+);
+const SettingsWindow = lazy(() =>
+  import("./settings/SettingsWindow").then((m) => ({ default: m.SettingsWindow })),
+);
+
+/*
+ * Warm-up: the chat shell toggles its preview panel and terminal host on a
+ * click. Pulling those two chunks in parallel with the chat shell keeps the
+ * first click instant; separate windows (music / market / tuning ...) stay
+ * strictly on demand. Failures are irrelevant: the route loads on demand.
+ */
+void import("./preview/PreviewPanel").catch(() => undefined);
+void import("./preview/TerminalView").catch(() => undefined);
 
 /** Live session patch pushed from the socket into the history sidebar. */
 interface SessionSyncPatch {
@@ -3895,18 +3934,20 @@ function ChatHost() {
         }
         settingsView={
           aiSettingsOpen ? (
-            <AiSettingsHost
-              client={client}
-              onClose={() => setAiSettingsOpen(false)}
-              models={models}
-              activeModelId={activeModelId}
-              onPersistModels={persistModels}
-              personas={personas}
-              activePersonaId={activePersonaId}
-              activePetId={activePetId}
-              onPersistPersonas={persistPersonas}
-              onActivatePersona={activatePersona}
-            />
+            <Suspense fallback={<WindowLoading />}>
+              <AiSettingsHost
+                client={client}
+                onClose={() => setAiSettingsOpen(false)}
+                models={models}
+                activeModelId={activeModelId}
+                onPersistModels={persistModels}
+                personas={personas}
+                activePersonaId={activePersonaId}
+                activePetId={activePetId}
+                onPersistPersonas={persistPersonas}
+                onActivatePersona={activatePersona}
+              />
+            </Suspense>
           ) : null
         }
         onClose={() => window.lunac?.closeWindow("chat").catch(() => {})}
@@ -4000,16 +4041,18 @@ function PetHost() {
   }, []);
 
   return (
-    <PetConsole
-      pinned={pinned}
-      onTogglePin={togglePinned}
-      onMinimize={() => {
-        void window.lunac?.minimizeWindow?.("pet-console")?.catch(() => undefined);
-      }}
-      onClose={() => {
-        void window.lunac?.closeWindow?.("pet-console")?.catch(() => undefined);
-      }}
-    />
+    <Suspense fallback={<WindowLoading />}>
+      <PetConsole
+        pinned={pinned}
+        onTogglePin={togglePinned}
+        onMinimize={() => {
+          void window.lunac?.minimizeWindow?.("pet-console")?.catch(() => undefined);
+        }}
+        onClose={() => {
+          void window.lunac?.closeWindow?.("pet-console")?.catch(() => undefined);
+        }}
+      />
+    </Suspense>
   );
 }
 
@@ -4291,46 +4334,50 @@ function PreviewHost({
   }, [client, projectRoot]);
 
   return (
-    <PreviewPanel
-      projects={sessionProjects && sessionProjects.length > 0 ? sessionProjects : projects}
-      projectRoot={projectRoot}
-      focusPath={focusPath}
-      activeWorkspace={activeWorkspace || projectRoot}
-      navigationTarget={navigationTarget}
-      externalPath={externalPath}
-      externalRequestId={externalRequestId}
-      loadDirectory={loadDirectory}
-      searchHunks={hunks}
-      onOpenSession={onSelectSession}
-      onSwitchWorkspace={onSwitchWorkspace}
-      onOpenPicker={onOpenPicker}
-      sideChat={sideChat}
-      sideChatRequest={sideChatRequest}
-      computerUse={computerUse}
-      context={context}
-      contextTabRequest={contextTabRequest}
-      worktrees={worktrees}
-      worktreeMetrics={worktreeMetrics}
-      worktreeLoading={worktreeLoading}
-      worktreeError={worktreeError}
-      onRefreshWorktrees={() => setWorktreeRefresh((count) => count + 1)}
-      onResolveWorktreeConflicts={onResolveWorktreeConflicts}
-      onOpenWorktreeDiff={onOpenFile}
-      renderTerminal={
-        handshake
-          ? (visible, terminalId) => (
-              <TerminalView
-                sessionId={terminalId}
-                handshake={handshake}
-                visible={visible}
-                className="lunac-preview-terminal__xterm"
-                ensureSession={() => ensureTerminalSession(terminalId)}
-              />
-            )
-          : undefined
-      }
-      onCloseTerminal={stopTerminalSession}
-    />
+    <Suspense fallback={<WindowLoading />}>
+      <PreviewPanel
+        projects={sessionProjects && sessionProjects.length > 0 ? sessionProjects : projects}
+        projectRoot={projectRoot}
+        focusPath={focusPath}
+        activeWorkspace={activeWorkspace || projectRoot}
+        navigationTarget={navigationTarget}
+        externalPath={externalPath}
+        externalRequestId={externalRequestId}
+        loadDirectory={loadDirectory}
+        searchHunks={hunks}
+        onOpenSession={onSelectSession}
+        onSwitchWorkspace={onSwitchWorkspace}
+        onOpenPicker={onOpenPicker}
+        sideChat={sideChat}
+        sideChatRequest={sideChatRequest}
+        computerUse={computerUse}
+        context={context}
+        contextTabRequest={contextTabRequest}
+        worktrees={worktrees}
+        worktreeMetrics={worktreeMetrics}
+        worktreeLoading={worktreeLoading}
+        worktreeError={worktreeError}
+        onRefreshWorktrees={() => setWorktreeRefresh((count) => count + 1)}
+        onResolveWorktreeConflicts={onResolveWorktreeConflicts}
+        onOpenWorktreeDiff={onOpenFile}
+        renderTerminal={
+          handshake
+            ? (visible, terminalId) => (
+                <Suspense fallback={<WindowLoading />}>
+                  <TerminalView
+                    sessionId={terminalId}
+                    handshake={handshake}
+                    visible={visible}
+                    className="lunac-preview-terminal__xterm"
+                    ensureSession={() => ensureTerminalSession(terminalId)}
+                  />
+                </Suspense>
+              )
+            : undefined
+        }
+        onCloseTerminal={stopTerminalSession}
+      />
+    </Suspense>
   );
 }
 
@@ -4661,19 +4708,31 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
   );
 
   return (
-    <SettingsWindow
-      generalContent={generalContent}
-      searchContent={searchContent}
-      pluginsContent={pluginsContent}
-      onClose={onClose ?? (() => window.lunac?.closeWindow("settings").catch(() => {}))}
-    />
+    <Suspense fallback={<WindowLoading />}>
+      <SettingsWindow
+        generalContent={generalContent}
+        searchContent={searchContent}
+        pluginsContent={pluginsContent}
+        onClose={onClose ?? (() => window.lunac?.closeWindow("settings").catch(() => {}))}
+      />
+    </Suspense>
   );
 }
 
 function PluginHost({ id }: { id: string }) {
   if (id === "toolbox") {
-    return <ToolboxWindow initialTab="ocr" />;
+    return (
+      <Suspense fallback={<WindowLoading />}>
+        <ToolboxWindow initialTab="ocr" />
+      </Suspense>
+    );
   }
+  const lazyWindow = pluginWindow(id);
+  return <Suspense fallback={<WindowLoading />}>{lazyWindow}</Suspense>;
+}
+
+/** Inner plugin switch: wrapped in one Suspense boundary by `PluginHost`. */
+function pluginWindow(id: string) {
   switch (routeWindow(`plugin:${id}`)) {
     case "memo":
       return <ToolboxWindow initialTab="memo" />;
@@ -4710,9 +4769,17 @@ export function WindowRouter({ kind, pluginId }: { kind: string; pluginId?: stri
     case "preview":
       return <PreviewHost />;
     case "music":
-      return <MusicWindow />;
+      return (
+        <Suspense fallback={<WindowLoading />}>
+          <MusicWindow />
+        </Suspense>
+      );
     case "music-queue":
-      return <MusicQueueWindow />;
+      return (
+        <Suspense fallback={<WindowLoading />}>
+          <MusicQueueWindow />
+        </Suspense>
+      );
     case "plugin-console":
       return <PluginHost id={pluginId ?? pluginIdOf(kind)} />;
     case "memo":
@@ -4725,4 +4792,13 @@ export function WindowRouter({ kind, pluginId }: { kind: string; pluginId?: stri
     default:
       return <LauncherHost />;
   }
+}
+
+/** Placeholder while an off-first-paint window chunk streams in. */
+function WindowLoading() {
+  return (
+    <div className="lunac-window-loading" role="status">
+      加载中…
+    </div>
+  );
 }
