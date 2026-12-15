@@ -197,6 +197,9 @@ mod webbrowser;
 // Phase-1 Agent Harness（CMD-083）：3 级生命周期 / 事件溯源 JSONL / 5 段工具管线 /
 // 冻结前缀指纹 / 快慢环隔离。纯记账与只读观测，**不改**任何 stdout JSON 协议。
 mod harness;
+// Phase 8 · Wave P8-0：系统 B 雏形地基 —— 零开销行为遥测（纯内存整数自增 +
+// 回合末一次 JSONL 追加；不改 history / 不发请求 / 无后台线程）。
+pub mod telemetry;
 // Stage 2A 模型传输原语（CMD-086）：能力推断 + 单步输出上限 + 多模型故障转移链。
 // 纯 `std` + `serde_json`，零新 crate；`main.rs` 只用它来收紧 `max_tokens`。
 mod transport;
@@ -11910,6 +11913,8 @@ fn run_query(
     let started = Instant::now();
     // CMD-083：显式开启 Turn（同时清空上一轮的 TurnOverlay，保证非累积）。
     harness.begin_turn();
+    // Phase 8 · Wave P8-0：本回合的零开销遥测采集器（纯内存，回合末才落一次盘）。
+    let mut turn_telemetry = telemetry::TelemetryCollector::new(session_id(), &tctx.cwd);
     // M7：每个用户回合 = 一条持久化 run；工具级 pending/committed 由 `run_one_tool` 写。
     let mut turn_guard = journal::begin_turn(session_id(), question_seq, prompt);
     // CMD-086：`LUNAC_CHECKPOINT_FILE` 开启时，轮首落一份 `running` 快照。
@@ -13472,6 +13477,8 @@ fn run_query(
                     saw_message_stop = true;
                     // CMD-083：每个模型往返的用量样本进入 Harness 指标（只记账）。
                     harness.record_usage(cur_in, cur_read, cur_create, cur_out);
+                    // Phase 8 · Wave P8-0：同一份样本进回合遥测（零模型开销）。
+                    turn_telemetry.on_usage(cur_in, cur_read, cur_out);
                     // M8：同一份用量样本同时进入前缀稳定跟踪器，暴露
                     // cache_read_tokens / cache_hit_ratio 等 trace 指标。
                     if let Ok(mut tracker) = prompt_layout::global_tracker().lock() {
@@ -14304,6 +14311,20 @@ fn run_query(
             // CMD-083：工具完成即记账（重复读取检测依赖稳定的 target_key）。
             let target = harness::target_key(name, input);
             harness.record_tool_call(name, &target, !is_error, tool_elapsed_ms);
+            // Phase 8 · Wave P8-0：回合行为遥测 + 防碎步触发器（同一文件连续单点
+            // `Edit` ⇒ 一行引导拼进已有 `tool_result` 内部，固定前缀一字不动）。
+            let edit_target = input
+                .get("file_path")
+                .or_else(|| input.get("path"))
+                .and_then(Value::as_str);
+            if let Some(hint) =
+                turn_telemetry.on_tool_call(rounds as u32, name.as_str(), edit_target, is_error)
+            {
+                if harness.heuristics.fragmented_edit_nudge() {
+                    text.push('\n');
+                    text.push_str(&hint.message());
+                }
+            }
             // CMD-086：同一文件本回合被读 >= 3 次时，把一行提示**拼进已有 tool_result
             // 内部**（不新增消息 / 块 ⇒ 固定前缀不动）。`LUNAC_HARNESS_HEURISTICS=0` 时静默。
             if name == "Read" {
@@ -14560,6 +14581,7 @@ fn run_query(
                         "subtype": "no_edit_drift",
                         "rounds": no_edit_streak,
                     }));
+                    turn_telemetry.on_no_edit_nudge();
                     log::warn(format!(
                         "只读漂移：连续 {} 轮没有写文件，已提示模型收束探索",
                         no_edit_streak
@@ -14859,6 +14881,12 @@ fn run_query(
         harness.tracker.step_index,
     );
     harness.end_turn(if paused_now { "paused" } else { "success" });
+    // Phase 8 · Wave P8-0：回合收口后静默落盘（IO 失败一律丢弃，绝不阻断 Agent）。
+    {
+        let record = turn_telemetry.finish(started.elapsed().as_millis() as u64, paused_now);
+        let data_root = install_root_dir().unwrap_or_else(|| tctx.cwd.clone());
+        let _ = telemetry::append_telemetry(&data_root, &record);
+    }
     if let Some(guard) = turn_guard.as_mut() {
         guard.checkpoint(history);
         guard.complete(paused_now);

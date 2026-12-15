@@ -209,6 +209,11 @@ pub const HEURISTICS_ENV: &str = "LUNAC_HARNESS_HEURISTICS";
 pub const REPEAT_READ_NUDGE: &str =
     "[harness] 该文件本轮已重复读取多次，请直接复用上下文并用 ApplyPatch 合批修改。";
 
+/// Phase-8 Wave P8-0：防碎步的提醒阈值 —— 同一文件**连续**单点 `Edit` 到这个次数
+/// （及之后每 3 次）给一行引导。与 `telemetry::FRAGMENTED_EDIT_THRESHOLD` 同一个数，
+/// 这里是给 harness 侧读的公开常量（避免 harness 反向依赖 telemetry）。
+pub const FRAGMENTED_EDIT_NUDGE_AT: u32 = 3;
+
 /// CMD-129C: how many times one file must be read in a session before the slow loop
 /// builds a structural index card for it. Mirrors `mind_graph::FILE_CARD_REPEAT_READS`
 /// (kept as a literal here: `core-agent` does not depend on the `lunac_core` crate).
@@ -271,6 +276,12 @@ impl HeuristicsConfig {
             || self.dedup_unchanged_reads
             || self.todo_span_folding
             || self.structure_cards
+    }
+
+    /// Phase-8 Wave P8-0：防碎步提醒是否下发（跟随总开关：
+    /// `LUNAC_HARNESS_HEURISTICS=0` 时一并静默）。
+    pub fn fragmented_edit_nudge(&self) -> bool {
+        self.repeat_read_nudge_threshold > 0
     }
 }
 
@@ -3318,6 +3329,16 @@ mod tests {
             detached.record_tool_call("Read", key, true, 1);
         }
         assert_eq!(detached.repeat_read_nudge(key), None);
+    }
+
+    /// Phase-8 Wave P8-0：防碎步提醒的开关跟随 heuristics 总开关
+    /// （`LUNAC_HARNESS_HEURISTICS=0` 时必须一并静默，否则「不留提示」的承诺失真）。
+    #[test]
+    fn fragmented_edit_nudge_switch_follows_heuristics_master_switch() {
+        assert!(HeuristicsConfig::default().fragmented_edit_nudge());
+        assert!(!HeuristicsConfig::parse(Some("0")).fragmented_edit_nudge());
+        assert!(!HeuristicsConfig::parse(Some("off")).fragmented_edit_nudge());
+        assert!(HeuristicsConfig::parse(Some("1")).fragmented_edit_nudge());
     }
 
     // ── CMD-086: turn checkpoints ───────────────────────────────────────────
