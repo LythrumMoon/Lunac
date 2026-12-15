@@ -96,6 +96,72 @@ pub(crate) static ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
 /// 两处**共用这个 `pub const`**，不许各写一份字面量 —— 那是典型的必然漂移）。
 pub const IMAGE_SENTINEL: &str = "[[lunac-image]]\n";
 
+/// **纯文本模型的图片识别修复**（Batch 2-1）：当前模型能不能「直接看图」。
+///
+/// 为什么必须知道这件事：`read()` 遇到图片时以前**无条件**回一句
+/// `The picture itself is attached to this tool result as an image block — look at it directly`。
+/// 但 `deepseek-*` / `o1-mini` / `qwen2.5-coder*` 这类纯文本端点会**直接丢掉**
+/// `tool_result` 里的 `image` block：模型既看不到图，又被告知「已经看见了」，
+/// 于是永远不会去调 `OcrImage`，只能靠猜 —— 这是真实报障的根因。
+///
+/// 判据（纯函数，便于单测）：
+///   · 已知视觉模型（`claude-3*` / `claude-4*` / `gpt-4o*` / `gpt-4.1*` / `gpt-5*` /
+///     `gemini-*` / `qwen-vl*` / `glm-4v*` …）⇒ `true`；
+///   · 明确纯文本模型（`deepseek-*` / `o1-mini` / `qwen2.5-coder*`）⇒ `false`；
+///   · 其余未知名字 ⇒ `true`（**保守取旧行为**：不因为猜错模型名而砍掉视觉模型的能力）。
+///
+/// 显式覆盖走 [`model_supports_vision_with_env`]（`LUNAC_MODEL_VISION=1|0`）。
+pub fn model_supports_vision(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    // 供应商前缀（`openai/gpt-4o`、`anthropic.claude-3-5`）不该影响判定：只看末段。
+    let base = lower.rsplit(['/', ':']).next().unwrap_or(&lower).trim().to_string();
+    if base.is_empty() {
+        return true;
+    }
+    // ① 明确不支持图的纯文本家族（先判：`deepseek-*` 里没有被列进视觉表的变体）。
+    for prefix in ["deepseek-", "qwen2.5-coder", "qwen3-coder", "o1-mini", "o3-mini"] {
+        if base.starts_with(prefix) {
+            return false;
+        }
+    }
+    // ② 已知视觉家族。
+    for prefix in [
+        "claude-3", "claude-4", "claude-sonnet-4", "claude-opus-4", "claude-haiku-4",
+        "gpt-4o", "gpt-4.1", "gpt-5", "gemini-", "qwen-vl", "qwen2-vl", "qwen2.5-vl",
+        "qwen3-vl", "glm-4v", "glm-4.1v", "glm-4.5v",
+    ] {
+        if base.starts_with(prefix) {
+            return true;
+        }
+    }
+    // ③ 未知名字：保守沿用旧行为（贴图）。
+    true
+}
+
+/// [`model_supports_vision`] + `LUNAC_MODEL_VISION=1|0` 显式覆盖（只有 `1` / `0` 生效，
+/// 其它值一律忽略 —— 笔误不能悄悄改掉视觉能力判定）。
+pub fn model_supports_vision_with_env(model: &str, override_value: Option<&str>) -> bool {
+    match override_value.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => model_supports_vision(model),
+    }
+}
+
+/// 当前生效的模型是否支持直接看图（`LUNAC_MODEL_VISION` 覆盖 + `LUNAC_AGENT_MODEL`）。
+fn current_model_supports_vision() -> bool {
+    let override_value = std::env::var("LUNAC_MODEL_VISION").ok();
+    let model = std::env::var("LUNAC_AGENT_MODEL").unwrap_or_default();
+    model_supports_vision_with_env(&model, override_value.as_deref())
+}
+
+/// 当前模型名（只用于给模型看的那句提示文案；未配置 ⇒ `unknown`）。
+fn current_model_name() -> String {
+    let model = std::env::var("LUNAC_AGENT_MODEL").unwrap_or_default();
+    let model = model.trim();
+    if model.is_empty() { "unknown".to_string() } else { model.to_string() }
+}
+
 /// **子进程退出之后**，再等读线程把管道读干（EOF）的宽限期（2026-10-03）。
 ///
 /// 正常情况下子进程一退出、写端就关了，EOF 立刻到、读线程几毫秒内结束。但如果命令里
@@ -4195,6 +4261,12 @@ fn r4_finish_preflight(
     worst: Option<r4_zones::Verdict>,
     bypass_tier: bool,
 ) -> R4Preflight {
+    // Batch 2-3：只读类工具（`Read` / `Glob` / `Grep`）的**常规**界外路径直接放行。
+    // 为什么：每个跨目录只读都弹一张卡，长期任务会被几十张无意义的审批打断
+    // （用户报障）。硬红线不放宽：敏感目录 / `state\` / 系统 hosts 走的是 `Deny`（上面的
+    // match 臂）—— 预检直接硬拒，走不到这里；`permissions.json` 的 `outsideRead: deny`
+    // 与 `protectedPaths` 也已在进本文时就已把 `Ask` 收紧成 `Deny`。
+    let read_like = matches!(name, "Read" | "Glob" | "Grep");
     match worst {
         Some(verdict) if verdict.access == r4_zones::Access::Deny => {
             R4Preflight::Deny(format!(
@@ -4206,6 +4278,12 @@ fn r4_finish_preflight(
         Some(verdict) if verdict.access == r4_zones::Access::Ask => {
             // 完全放行档：常规界外路径直接放行（敏感红线 / 危险命令是 Deny，走不到这里）。
             if bypass_tier && verdict.rule == "r4:file:outside-bound-workspace" {
+                return R4Preflight::Allow;
+            }
+            // Batch 2-3：**非敏感**的工作区外只读直接放行（不弹无意义的跨目录只读卡）。
+            // 只限 `Read` / `Glob` / `Grep` 且只限 `outside-bound-workspace` 这一条规则 ——
+            // 其它任何 `Ask`（网络 / 沙箱 bypass / degraded-auto …）照旧强制人工确认。
+            if read_like && verdict.rule == "r4:file:outside-bound-workspace" {
                 return R4Preflight::Allow;
             }
             R4Preflight::Ask(format!(
@@ -4789,6 +4867,19 @@ fn read(ctx: &Ctx, input: &Value) -> Result<String, String> {
     // 只贴「哨兵 + 绝对路径」，图片本身由 `main.rs` 的 `tool_result_block` 换成 image 块
     // 交给视觉模型（复用 A8 的魔术字节判定与体积上限，见 `IMAGE_SENTINEL`）。
     if let Some(media) = crate::image_media_type(&bytes) {
+        // Batch 2-1：纯文本模型（`deepseek-*` / `o1-mini` / `qwen2.5-coder*` …）会丢掉
+        // `tool_result` 里的 `image` block。旧文案的 "look at it directly" 让模型以为自己
+        // 已经看见图，于是永远不会去调 `OcrImage`。按模型能力分流，并给出可直接照抄的调用。
+        if !current_model_supports_vision() {
+            return Ok(format!(
+                "[image {media}, {} KB] Current model ({}) does not support native image viewing. \
+                 Call ToolGateway(op=\"call\", tool=\"OcrImage\", args={{\"path\": \"{}\"}}) \
+                 to extract text from this screenshot.\n",
+                bytes.len() / 1024,
+                current_model_name(),
+                path.display(),
+            ));
+        }
         return Ok(format!(
             "{IMAGE_SENTINEL}{}\n[image {media}, {} KB] The picture itself is attached to this \
              tool result as an image block — look at it directly; this line is only metadata.\n",
@@ -11907,8 +11998,9 @@ mod tests {
             other => panic!("界外写必须进审批，实际 {other:?}"),
         };
         assert!(r4_ask_is_outside_workspace(&reason), "{reason}");
-        let read_ask = r4_preflight_with_tier(&ctx, "Read", &target_json, false);
-        assert!(matches!(read_ask, R4Preflight::Ask(_)), "{read_ask:?}");
+        // Batch 2-3：非敏感的工作区外**只读**直接放行（不再弹无意义的跨目录只读卡）。
+        let read_allow = r4_preflight_with_tier(&ctx, "Read", &target_json, false);
+        assert_eq!(read_allow, R4Preflight::Allow, "{read_allow:?}");
 
         // 2) 执行阶段不再硬拒：审批通过后 write / read 都正常。
         let wrote = write(
@@ -11938,6 +12030,132 @@ mod tests {
             "guard 的严格语义必须保持不变"
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Batch 2-3：**非敏感的工作区外只读直接放行**（`Read` / `Glob` / `Grep` 不再每张弹卡，
+    /// 长期任务不被打断）；但两道不可逾越的硬红线仍在：敏感密钥目录（`config\` / `Modules\` /
+    /// `.ssh`）与 `state\` / 系统 hosts 无论哪个档位都是 `Deny`，非敏感的界外**写入**仍是 `Ask`。
+    #[test]
+    fn outside_read_is_allowed_but_sensitive_redlines_still_deny() {
+        // `r4_preflight_with_tier` 会读 `permissions.json`（按 `LUNAC_ROOT_DIR`）⇒ 与改
+        // env 的用例串行（`ENV_TEST_LOCK`），避免并行时读到对方摆的权限表。
+        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = r4_test_root("outside-read");
+        // 工作区与界外目录都落在**安装根之外**（放在安装树里的话，写入会被
+        // `r4:immutable:install-tree` 判成 Deny，验不到「常规界外写 = Ask」）。
+        let base = std::env::temp_dir().join(format!("lunac-outside-read-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let outside = base.join("elsewhere");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(root.join("config").join("ai")).unwrap();
+        fs::create_dir_all(root.join("Modules")).unwrap();
+        fs::create_dir_all(root.join("state")).unwrap();
+        let _env = RootEnv::set(&root);
+
+        let mut ctx = test_ctx();
+        ctx.cwd = ws.clone();
+        ctx.locked = true;
+        ctx.workspace = Arc::new(Mutex::new(Some(ws.clone())));
+
+        let outside_file = outside.join("notes.md");
+        fs::write(&outside_file, "hello").unwrap();
+        // 非敏感界外只读：默认档与放行档都是 Allow（零弹卡）。
+        for tier in [false, true] {
+            for (tool, input) in [
+                ("Read", json!({ "file_path": outside_file.to_string_lossy() })),
+                ("Glob", json!({ "path": outside.to_string_lossy() })),
+                ("Grep", json!({ "path": outside.to_string_lossy(), "pattern": "hello" })),
+            ] {
+                let verdict = r4_preflight_with_tier(&ctx, tool, &input, tier);
+                assert_eq!(
+                    verdict,
+                    R4Preflight::Allow,
+                    "tier={tier} 非敏感界外只读 {tool} 必须直接放行，实际 {verdict:?}"
+                );
+            }
+        }
+
+        // 界外**写入**：默认档仍走人工确认（带 outside_workspace 标注），完全放行档才直放。
+        let write_input = json!({ "file_path": outside.join("out.txt").to_string_lossy() });
+        let ask = r4_preflight_with_tier(&ctx, "Write", &write_input, false);
+        match &ask {
+            R4Preflight::Ask(reason) => assert!(r4_ask_is_outside_workspace(reason), "{reason}"),
+            other => panic!("界外写默认档必须 Ask，实际 {other:?}"),
+        }
+        assert_eq!(
+            r4_preflight_with_tier(&ctx, "Write", &write_input, true),
+            R4Preflight::Allow,
+            "完全放行档下常规界外写直接放行"
+        );
+
+        // 硬红线 ①：敏感密钥目录 —— 读与写、两个档位，一律 Deny（连卡都不弹）。
+        let secrets = [
+            root.join("config").join("ai").join("ai.json"),
+            root.join("Modules").join("plugin.dll"),
+        ];
+        for path in &secrets {
+            for tier in [false, true] {
+                for (tool, input) in [
+                    ("Read", json!({ "file_path": path.to_string_lossy() })),
+                    ("Glob", json!({ "path": path.parent().unwrap().to_string_lossy() })),
+                    ("Grep", json!({ "path": path.parent().unwrap().to_string_lossy(), "pattern": "key" })),
+                    ("Write", json!({ "file_path": path.to_string_lossy() })),
+                ] {
+                    let verdict = r4_preflight_with_tier(&ctx, tool, &input, tier);
+                    assert!(
+                        matches!(verdict, R4Preflight::Deny(_)),
+                        "tier={tier} 敏感红线 {tool} {} 必须 Deny，实际 {verdict:?}",
+                        path.display()
+                    );
+                }
+            }
+        }
+
+        // 硬红线 ②：宿主独占 `state\` 与系统 hosts 仍是 Deny（界外只读的放行不得漏到它们）。
+        for tier in [false, true] {
+            let state = r4_preflight_with_tier(
+                &ctx,
+                "Read",
+                &json!({ "file_path": root.join("state").join("chat.db").to_string_lossy() }),
+                tier,
+            );
+            assert!(matches!(state, R4Preflight::Deny(_)), "tier={tier}: {state:?}");
+            let hosts = r4_preflight_with_tier(
+                &ctx,
+                "Read",
+                &json!({ "file_path": r"C:\Windows\System32\drivers\etc\hosts" }),
+                tier,
+            );
+            assert!(matches!(hosts, R4Preflight::Deny(_)), "tier={tier}: {hosts:?}");
+        }
+
+        // 硬红线 ③：`CMD_BLACKLIST` 与毁灭命令在任何档位依旧 Deny（越权命令绝不自动放行）。
+        fs::write(
+            root.join("config").join("permissions.json"),
+            r#"{ "commandBlacklist": ["rm -rf"] }"#,
+        )
+        .unwrap();
+        for tier in [false, true] {
+            let blacklisted = r4_preflight_with_tier(
+                &ctx,
+                "Cmd",
+                &json!({ "command": "rm -rf /tmp/x" }),
+                tier,
+            );
+            assert!(matches!(blacklisted, R4Preflight::Deny(_)), "tier={tier}: {blacklisted:?}");
+            let dangerous = r4_preflight_with_tier(
+                &ctx,
+                "Cmd",
+                &json!({ "command": r"Remove-Item -Recurse -Force C:\Windows\System32" }),
+                tier,
+            );
+            assert!(matches!(dangerous, R4Preflight::Deny(_)), "tier={tier}: {dangerous:?}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -15271,6 +15489,12 @@ mod tests {
     /// `OcrImage` / `ImageMeasure`，而不是把像素按 UTF-8 吐成一屏乱码；真 PNG 仍照旧贴图。
     #[test]
     fn read_points_image_files_to_ocr_and_measure() {
+        // Batch 2-1：本用例断言「真 PNG 仍返回贴图哨兵」，而贴图与否取决于
+        // `LUNAC_AGENT_MODEL`（非视觉模型走 OcrImage 话术）⇒ 必须与改 env 的用例串行。
+        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 显式钉成「视觉模型」：机器上真配着 `deepseek-*` 时也能稳定验证贴图那条路。
+        let previous_vision = std::env::var_os("LUNAC_MODEL_VISION");
+        std::env::set_var("LUNAC_MODEL_VISION", "1");
         let ctx = test_ctx();
         let dir = std::env::temp_dir().join(format!("lunac-cmd119b-read-{}", std::process::id()));
         fs::create_dir_all(&dir).expect("建临时目录");
@@ -15303,6 +15527,115 @@ mod tests {
             .expect("真 PNG 不该被拒（它会被贴成 image 块）");
         assert!(out.starts_with(IMAGE_SENTINEL), "真 PNG 必须仍返回贴图哨兵：{out}");
 
+        match previous_vision {
+            Some(value) => std::env::set_var("LUNAC_MODEL_VISION", value),
+            None => std::env::remove_var("LUNAC_MODEL_VISION"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Batch 2-1：`model_supports_vision` 的家族判定（已知视觉 ⇒ true，明确纯文本 ⇒ false，
+    /// 未知名字保守取 true），以及 `LUNAC_MODEL_VISION=1|0` 的显式覆盖。
+    #[test]
+    fn vision_model_capability_matrix() {
+        // 已知视觉家族
+        for model in [
+            "claude-3-5-sonnet-20241022",
+            "claude-4-sonnet",
+            "claude-sonnet-4-5",
+            "gpt-4o",
+            "gpt-4o-mini",
+            "gpt-4.1",
+            "gpt-5",
+            "gemini-2.5-pro",
+            "qwen-vl-max",
+            "qwen2.5-vl-72b",
+            "glm-4v-plus",
+            "openai/gpt-4o",
+            "  GPT-4O  ",
+        ] {
+            assert!(model_supports_vision(model), "{model} 应当支持看图");
+        }
+        // 明确纯文本（这正是本次报障的那批模型）
+        for model in [
+            "deepseek-v4.1-flash",
+            "deepseek-chat",
+            "deepseek-reasoner",
+            "deepseek-r1",
+            "qwen2.5-coder",
+            "qwen2.5-coder-32b-instruct",
+            "qwen3-coder",
+            "o1-mini",
+            "o3-mini",
+            "deepseek-ai/DeepSeek-V3",
+        ] {
+            assert!(!model_supports_vision(model), "{model} 是纯文本模型，不得声称能看图");
+        }
+        // 未知名字 / 空串：保守沿用旧行为（贴图），不误伤视觉模型。
+        assert!(model_supports_vision(""));
+        assert!(model_supports_vision("some-new-model-x"));
+
+        // `LUNAC_MODEL_VISION=1|0` 显式覆盖；其余值（含空）一律忽略。
+        assert!(model_supports_vision_with_env("deepseek-chat", Some("1")));
+        assert!(!model_supports_vision_with_env("gpt-4o", Some("0")));
+        assert!(!model_supports_vision_with_env("gpt-4o", Some(" 0 ")));
+        assert!(model_supports_vision_with_env("gpt-4o", Some("yes")));
+        assert!(!model_supports_vision_with_env("deepseek-chat", Some("")));
+        assert!(model_supports_vision_with_env("gpt-4o", None));
+    }
+
+    /// Batch 2-1：纯文本模型 `Read` 读图时不得再回一句 `look at it directly` —— 必须说清
+    /// 「当前模型看不了图」并给出可直接照抄的 `OcrImage` 调用；视觉模型保持哨兵不变。
+    #[test]
+    fn read_image_hint_switches_on_model_vision_support() {
+        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = test_ctx();
+        let dir = std::env::temp_dir().join(format!("lunac-vision-read-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("建临时目录");
+        let png = dir.join("shot.png");
+        fs::write(&png, [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3])
+            .expect("写 png");
+        // `bypass_read_cache`：同一文件要连读三次（纯文本 / 视觉 / 覆盖），不能被
+        // 「unchanged since previous Read」短桩截回去。
+        let input = json!({ "file_path": png.display().to_string(), "bypass_read_cache": true });
+
+        let previous_model = std::env::var_os("LUNAC_AGENT_MODEL");
+        let previous_override = std::env::var_os("LUNAC_MODEL_VISION");
+        std::env::remove_var("LUNAC_MODEL_VISION");
+
+        // 纯文本模型：话术改指 OcrImage，绝不出现误导性的 "look at it directly"。
+        std::env::set_var("LUNAC_AGENT_MODEL", "deepseek-v4.1-flash");
+        let text = read(&ctx, &input).expect("读图片本身不应报错");
+        assert!(!text.contains(IMAGE_SENTINEL), "纯文本模型不得收到贴图哨兵：{text}");
+        assert!(!text.contains("look at it directly"), "不得再骗模型「已经看见了」：{text}");
+        assert!(text.contains("does not support native image viewing"), "{text}");
+        assert!(text.contains("deepseek-v4.1-flash"), "要报出当前模型名：{text}");
+        assert!(text.contains("OcrImage"), "必须指向 OcrImage：{text}");
+        assert!(
+            text.contains(&png.display().to_string()),
+            "要给模型可照抄的绝对路径：{text}"
+        );
+        assert!(text.contains("[image image/png,"), "保留媒体类型与体积元信息：{text}");
+
+        // 视觉模型：原行为逐字不变（哨兵 + 提示直接看）。
+        std::env::set_var("LUNAC_AGENT_MODEL", "claude-sonnet-4-5");
+        let text = read(&ctx, &input).expect("视觉模型读图走原有路径");
+        assert!(text.starts_with(IMAGE_SENTINEL), "{text}");
+        assert!(text.contains("look at it directly"), "{text}");
+
+        // 显式覆盖优先于模型名：`LUNAC_MODEL_VISION=0` 强制走纯文本话术。
+        std::env::set_var("LUNAC_MODEL_VISION", "0");
+        let text = read(&ctx, &input).expect("覆盖不影响读文件");
+        assert!(text.contains("OcrImage"), "覆盖为 0 时必须指向 OcrImage：{text}");
+
+        match previous_model {
+            Some(value) => std::env::set_var("LUNAC_AGENT_MODEL", value),
+            None => std::env::remove_var("LUNAC_AGENT_MODEL"),
+        }
+        match previous_override {
+            Some(value) => std::env::set_var("LUNAC_MODEL_VISION", value),
+            None => std::env::remove_var("LUNAC_MODEL_VISION"),
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

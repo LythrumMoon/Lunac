@@ -2908,9 +2908,20 @@ fn memory_block_text_mode(
          Durable facts saved in earlier sessions. Treat them as background you already know; \
          they are not part of the current request.\n\
          {provenance}\n\
-         {index_note}{tail}\n\n{body}",
+         {index_note}{tail}\n\
+         {MEMORY_BOUNDARY_MARKER}\n\n{body}",
     )
 }
+
+/// **跨会话长期记忆的边界标记**（Batch 2-2）。
+///
+/// 为什么需要它：重启后用户发一句无主语的「重新尝试一下」，模型会把 `MEMORY.md` 里的
+/// 长期事实（尤其是别人会话的过程结论）当成「当前会话的上一轮操作」。这个标记把边界
+/// 说死：长期记忆**只是背景**，指代不明且历史为空时**必须先问用户**。
+///
+/// 属于**固定前缀**（逐字节稳定，不随轮次 / 内容变化）—— 见 `memory_block_text_mode`
+/// 的缓存纪律；正文仍拼在它之后。
+const MEMORY_BOUNDARY_MARKER: &str = "[跨会话长期记忆参考 — 仅作背景参考，严禁当作当前会话的上一轮操作；若用户发来“重试一下/继续”等指代不明短句且当前对话历史为空，必须先向用户确认具体目标]";
 
 /// 取桌宠成长笔记文本（人格地基）；没有 / 空 / 出错都返回 `None`（**不报错**）。
 ///
@@ -4707,7 +4718,7 @@ static SESSION_ID: OnceLock<String> = OnceLock::new();
 /// 权限 hook 的 payload 与启动日志行。`task_id`（子代理 / 技能）**仍是**进程内短计数
 /// `task-1` / `skill-1` —— 它会出现在给模型看的回灌文本里，短才好读（见约束②），
 /// 所以不往里塞 session 前缀。
-fn session_id() -> &'static str {
+pub(crate) fn session_id() -> &'static str {
     SESSION_ID.get_or_init(|| {
         let ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -17391,6 +17402,37 @@ mod tests {
         assert!(a.contains("last confirmed"), "要交代日期 = 最后确认时间");
         assert!(a.contains("undated"), "要交代无前缀者视为更早的背景");
     }
+
+    /// Batch 2-2：跨会话长期记忆的**边界标记**必须存在、在正文之前、且逐字节稳定
+    /// （缓前缀纪律），否则重启后一句「重新尝试一下」就会把长期记忆当成自己的上一轮操作。
+    #[test]
+    fn memory_block_carries_cross_session_boundary_marker() {
+        use tools::MemoryScope;
+        let block = memory_block_text(true, "- prefers tabs", MemoryScope::Global);
+        assert!(
+            block.contains("跨会话长期记忆参考"),
+            "必须带上跨会话边界标记：{block}"
+        );
+        assert!(block.contains("严禁当作当前会话的上一轮操作"), "{block}");
+        assert!(
+            block.contains("必须先向用户确认具体目标"),
+            "指代不明短句要先问用户：{block}"
+        );
+        assert!(
+            block.ends_with("- prefers tabs"),
+            "边界标记必须在正文之前（正文仍拼接在最末）：{block}"
+        );
+        // 固定前缀：同一 scope 两次调用逐字节相同，且空记忆块仍是有记忆块的前缀。
+        let again = memory_block_text(true, "- prefers tabs", MemoryScope::Global);
+        assert_eq!(block, again);
+        let empty = memory_block_text(true, "", MemoryScope::Global);
+        assert!(block.starts_with(&empty), "边界标记属于固定前缀：{empty}");
+        assert!(
+            memory_block_text(true, "", MemoryScope::Pet).contains("跨会话长期记忆参考"),
+            "桌宠段同样要带边界标记"
+        );
+    }
+
 
     /// 压缩边界刷新（§待办 3-9 C）：新块与旧块不同 ⇒ 写回快照 + **原地**替换 history 开头
     /// （长度不变，回滚锚点 `base` 不受影响）。

@@ -77,6 +77,10 @@ pub struct Conclusion {
     #[serde(default)]
     pub reason: String,
     /// 会话标识（复用 agent 既有的 `session_id()`）。
+    ///
+    /// Batch 2-2：`#[serde(default)]` —— 更早的追加式文件可能没有这个字段，
+    /// 缺了就当「未知会话」（空串），不因反序列化失败把整行结论丢掉。
+    #[serde(default)]
     pub session_id: String,
 }
 
@@ -156,8 +160,11 @@ pub fn path_for(dir: &Path, scope: MemoryScope) -> PathBuf {
 }
 
 /// 去重键：同一条结论（同状态 + 同正文）在追加式文件里只留一条，避免每次压缩重复写入。
+///
+/// Batch 2-2：去重键里加上 `session_id` —— 否则会话 B 会因「正文与 A 相同」而被去重
+/// 丢弃，B 自己反而读不回自己的结论（隔离后每个会话必须各留一份）。
 fn dedup_key(c: &Conclusion) -> String {
-    format!("{}\u{1}{}", c.status, c.conclusion)
+    format!("{}\u{1}{}\u{1}{}", c.session_id, c.status, c.conclusion)
 }
 
 /// 旧版机械瘦身遗留的占位结论标记（CMD-075）。
@@ -690,7 +697,36 @@ pub fn retrieve(
     top_n: usize,
     max_chars: usize,
 ) -> Vec<Conclusion> {
-    let entries = load(dir, scope);
+    // Batch 2-2：默认就按**本进程会话**隔离（`crate::session_id()` 是唯一真相源，
+    // `--resume` 时它会被 `adopt_session_id` 钉成检查点里的原 id）。
+    retrieve_for_session(dir, scope, query, now, top_n, max_chars, Some(crate::session_id()))
+}
+
+/// **会话隔离检索**（Batch 2-2）：只收 `session_id` 匹配的结论。
+///
+/// 为什么必须有它：`<scope>.jsonl` 是**按 scope 共享的追加式文件**（跨会话、跨重启），
+/// 重启后发一句无主语的「重新尝试一下」，旧会话里那条 `ComputerUse` 结论会被当成
+/// 当前会话的上一轮操作（用户报障的“张冠李戴”）。
+///
+/// 口径：
+///   · `session_id` 为 `Some(s)` ⇒ **只**看 `e.session_id == s` 的条目；
+///   · `session_id` 为 `None` ⇒ 不看会话（旧行为，只给无会话上下文的调用点用）。
+pub fn retrieve_for_session(
+    dir: &Path,
+    scope: MemoryScope,
+    query: &str,
+    now: i64,
+    top_n: usize,
+    max_chars: usize,
+    session_id: Option<&str>,
+) -> Vec<Conclusion> {
+    let entries: Vec<Conclusion> = load(dir, scope)
+        .into_iter()
+        .filter(|e| match session_id {
+            Some(current) => e.session_id == current,
+            None => true,
+        })
+        .collect();
     if entries.is_empty() {
         return Vec::new();
     }
@@ -799,8 +835,9 @@ pub fn retrieve(
         picked.push(e);
     }
     log::info(format!(
-        "结论索引检索：scope={} 候选 {} 条 → 命中 {} 条（query {} 字）",
+        "结论索引检索：scope={} session={} 候选 {} 条 → 命中 {} 条（query {} 字）",
         scope.as_str(),
+        session_id.unwrap_or("-"),
         n as usize,
         picked.len(),
         query.chars().count()
@@ -819,9 +856,12 @@ fn tokenize(s: &str) -> Vec<String> {
 
 /// 注入块的固定表头（**固定前缀的一部分**，逐字节稳定；正文永远拼在其后，同 `memory_block_text`
 /// 的缓存纪律）。它同时是单测 / e2e 的判据锚点。
+/// Batch 2-2：旧表头写的是「(or an earlier one)」—— 它主动教模型把**旧会话**的结论当自己
+/// 上一轮的结论（重启后发一句「重新尝试一下」就被张冠李戴）。现在检索侧只收当前
+/// `session_id` 的条目，表头也改成「只属于本会话」，不让模型再做跳会话联想。
 pub const INJECT_HEADER: &str = "[recoverable conclusions index — restored after context \
-    compaction. These were established earlier in this session (or an earlier one); reuse them \
-    and do NOT redo work that already succeeded or already failed.]";
+    compaction. These were established earlier in THIS session only; reuse them and do NOT \
+    redo work that already succeeded or already failed.]";
 
 /// 单条结论渲染成一行。`failed` 条目**显式标注「曾尝试并失败，勿重复」**（Manus 口径）。
 fn render_line(e: &Conclusion) -> String {
@@ -1019,13 +1059,16 @@ mod tests {
         let entries = extract_from_dropped(&dropped, &m);
         append(&dir, MemoryScope::Global, &entries);
 
-        let picked = retrieve(
+        // Batch 2-2：`retrieve` 现在默认按**本进程会话**过滤，本用例写入的条目属于
+        // `sess-1`（见 `meta`）⇒ 这里走带会话参数的入口，验证的仍是评分与「勿重复」标注。
+        let picked = retrieve_for_session(
             &dir,
             MemoryScope::Global,
             "继续修 parse_args，之前 cargo test 报 cannot find macro",
             m.ts,
             5,
             4_000,
+            Some("sess-1"),
         );
         assert!(!picked.is_empty(), "用任务关键词查询必须命中");
         assert!(picked.iter().any(|e| e.conclusion.contains("parse_args")), "要命中原结论");
@@ -1036,6 +1079,84 @@ mod tests {
         let block = render_injection(&picked);
         assert!(block.starts_with(INJECT_HEADER), "注入块表头是固定前缀");
         assert!(block.contains("do NOT repeat"), "failed 条目必须标注「勿重复」");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Batch 2-2：**会话隔离** —— 会话 A 写的结论不得被会话 B 读出（重启后把旧会话的
+    /// `ComputerUse` 结论当成当前会话上下文 = 张冠李戴）；同一会话自己要能正确读回。
+    #[test]
+    fn session_isolation_keeps_other_sessions_out_of_the_current_context() {
+        let dir = std::env::temp_dir().join(format!("lunac-concl-sess-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dropped_a = vec![
+            json!({"role":"user","content":[{"type":"text","text":"帮我用 ComputerUse 打开设置页"}]}),
+            json!({"role":"assistant","content":[
+                {"type":"tool_use","id":"c1","name":"ComputerUse","input":{"action":"click"}}
+            ]}),
+            json!({"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"c1","is_error":true,"content":"error: element not found"}
+            ]}),
+        ];
+        let meta_a = Meta { ts: now_like(), scope: MemoryScope::Global, turn: 1, session_id: "sess-A" };
+        let entries_a = extract_from_dropped(&dropped_a, &meta_a);
+        assert!(!entries_a.is_empty(), "会话 A 应抽到结论");
+        assert!(entries_a.iter().all(|e| e.session_id == "sess-A"));
+        append(&dir, MemoryScope::Global, &entries_a);
+
+        let dropped_b = vec![json!({"role":"user","content":[{"type":"text","text":"重新尝试一下"}]})];
+        let meta_b = Meta { ts: now_like(), scope: MemoryScope::Global, turn: 1, session_id: "sess-B" };
+        let entries_b = extract_from_dropped(&dropped_b, &meta_b);
+        append(&dir, MemoryScope::Global, &entries_b);
+
+        // 会话 B 的查询里故意带上 A 的关键词：仍然不得把 A 的结论注进来。
+        let picked_b = retrieve_for_session(
+            &dir,
+            MemoryScope::Global,
+            "重新尝试一下 ComputerUse 设置页 click element not found",
+            meta_b.ts,
+            5,
+            4_000,
+            Some("sess-B"),
+        );
+        assert!(
+            picked_b.iter().all(|e| e.session_id == "sess-B"),
+            "会话 B 不得读出会话 A 的结论：{picked_b:?}"
+        );
+        assert!(
+            !picked_b.iter().any(|e| e.conclusion.contains("ComputerUse")),
+            "旧会话的 ComputerUse 结论绝不能注入为 B 的上下文：{picked_b:?}"
+        );
+
+        // 同一会话 A 自己仍能正确读回。
+        let picked_a = retrieve_for_session(
+            &dir,
+            MemoryScope::Global,
+            "ComputerUse 设置页 click",
+            meta_a.ts,
+            5,
+            4_000,
+            Some("sess-A"),
+        );
+        assert!(!picked_a.is_empty(), "会话 A 必须能读回自己的结论");
+        assert!(picked_a.iter().all(|e| e.session_id == "sess-A"));
+        assert!(picked_a.iter().any(|e| e.conclusion.contains("ComputerUse")), "{picked_a:?}");
+
+        // `None`（未登记会话）保留旧行为：不按会话过滤。
+        let picked_any = retrieve_for_session(
+            &dir,
+            MemoryScope::Global,
+            "ComputerUse 设置页 click",
+            meta_a.ts,
+            5,
+            4_000,
+            None,
+        );
+        assert!(!picked_any.is_empty(), "None 不按会话过滤（兼容旧调用点）");
+
+        // 注入表头不得再暗示「包含早先会话」。
+        assert!(!INJECT_HEADER.contains("or an earlier one"), "{INJECT_HEADER}");
+        assert!(INJECT_HEADER.contains("THIS session"), "{INJECT_HEADER}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
