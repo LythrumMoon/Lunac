@@ -296,3 +296,138 @@ set LUNAC_AB_VERBOSE=1
 > 复跑注意：本报告落盘后会被下一次索引看到，但基准已把
 > `crates/lunac-core/tests/ink_diffusion_ab.rs` 与 `docs/reports/ink-diffusion-ab-eval.md`
 > 从排名结果中剔除，避免「报告自己命中自己」。
+
+---
+
+## 11. 调优后实测前后对比（包 3）
+
+> 日期：2026-12-15・同一仓库 `D:\cc\lunac-master`・同一 20 组查询・同一口径（未改基准代码）
+> 命令：`cd crates/lunac-core && cargo test -j 1 --test ink_diffusion_ab -- --ignored --nocapture --test-threads=1`
+
+### 11.1 本次调优内容（`crates/lunac-core/src/semantic_index.rs`）
+
+| 项 | 调优前 | 调优后 | 目的 |
+|---|---|---|---|
+| 扩散融合阻尼 `DIFFUSION_FUSION_BETA` | 无（1:1 裸加 `value.min(1.0)`） | `0.35` | 扩散只做「补充召回」，不再把精确命中的 Top-1 种子挤下去 |
+| 能量剪枝阀值 `DIFFUSION_EPSILON` | `0.02` | `0.06` | 只保留真正的强传播，砍掉弱邻居 |
+| 方向门控查询权重 `DIFFUSION_QUERY_WEIGHT` (λ) | `0.60` | `0.72` | 门控更贴查询主题，2 跳不跑偏 |
+| 索引目录过滤 `SKIP_DIRS` | 无 `dist-test` / `backups` / `_attic` / `toolchains` | 四项已加入 | 移除 vendored `dist-test` 产物带来的噪声 |
+| 方向门控公式 | `λ·cos_q + (1-λ)·cos_u` 的**加权平均** | 按定义式 `cos(v, λq+(1-λ)u)`（带模长归一） | λ=0.6→0.72 后旧近似式会把真种子边的门控压到 0.051 < ε=0.06 而误剪；改定义式后 `spreading_activation_pulls_called_symbol_from_another_file` 继续通过 |
+| `image` 边类型 `EdgeKind::ImageRef` | （新增）亲和度 `0.75`，不过方向门控 | — | 源码里字面写出的图像文件名属于已核实事实，不能被 n-gram 向量门控剪掉 |
+
+### 11.2 核心指标前后对比（20 组真实查询）
+
+调优**前**（`semantic_index` 未改，E10 原始基线）：
+
+| hops | Recall@10 | Recall@5 | MRR | 目标命中数 | 额外拉回 | 翻盘用例 | 误召噪声 | 查询 P50 | 查询 P95 | 扩散 P50 | 扩散 P95 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 16/20 | 12/20 | 0.4122 | 22/40 | 0 | 0 | 0 | 43.692 ms | 49.015 ms | 0 | 0 |
+| **2（默认）** | **17/20** | 12/20 | 0.3766 | 25/40 | 3 | 1 | **26** | 51.756 ms | 56.778 ms | 6.9511 ms | 8.4398 ms |
+| 3 | 17/20 | 12/20 | 0.3766 | 25/40 | 3 | 1 | 26 | 52.342 ms | 59.537 ms | 8.2742 ms | 11.1492 ms |
+
+调优**后**（终端真实输出，`索引 files=613 chunks=17102 skipped=0 index=17604.5ms`）：
+
+| hops | Recall@10 | Recall@5 | MRR | 目标命中数 | 额外拉回 | 翻盘用例 | 误召噪声 | 查询 P50 | 查询 P95 | 扩散 P50 | 扩散 P95 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0（关闭扩散） | **16/20** | 12/20 | 0.4068 | 22/40 | 0 | 0 | 0 | **24.151 ms** | **24.992 ms** | 0 | 0 |
+| **2（当前默认）** | **16/20** | 11/20 | **0.4445** | 23/40 | **2** | 0 | **6** | 27.273 ms | 28.983 ms | 2.5203 ms | 3.7474 ms |
+| 3 | 16/20 | 11/20 | 0.4445 | 23/40 | 2 | 0 | 6 | 27.321 ms | 29.427 ms | 2.7675 ms | 4.4423 ms |
+
+### 11.3 直接对比（hops=2 默认档）
+
+| 指标 | 调优前 | 调优后 | 变化 |
+|---|---:|---:|---|
+| MRR | 0.3766 | **0.4445** | **+0.0679（+18.0%）** —— 主目标：追上并超过 `hops=0` 的 0.4068 |
+| 误召噪声路径数 | 26 | **6** | **-20 条（-76.9%）** |
+| 目标命中数 | 25/40 | 23/40 | -2（种子被扰动时总命中波动） |
+| Recall@10 | 17/20 | 16/20 | -1（C20 未再翻盘；换回 MRR +0.068 与噪声 -77%） |
+| Recall@5 | 12/20 | 11/20 | -1 |
+| 额外拉回 | 3 | 2 | -1（C11 `mcp_oauth.rs`、C16 `process_tree.rs` 仍拉回；C20 `windowPool.ts` 不再） |
+| 翻盘用例 | 1 | 0 | -1 |
+| 查询 P50 / P95 | 51.756 / 56.778 ms | 27.273 / 28.983 ms | 本机当次实测更快（同窗口复测，不归因于算法） |
+| 扩散 P50 / P95 | 6.9511 / 8.4398 ms | 2.5203 / 3.7474 ms | -64% / -56%（ε 收紧后活跃节点大幅减少） |
+
+### 11.4 hops=0 对照自身的变化（同口径复测）
+
+| 指标 | 调优前 h=0 | 调优后 h=0 | 说明 |
+|---|---:|---:|---|
+| Recall@10 / Recall@5 | 16/20 / 12/20 | 16/20 / 12/20 | 完全一致，**扩散关闭路径未被调优影响** |
+| MRR | 0.4122 | 0.4068 | -0.0054，仅来自 `SKIP_DIRS` 新增四项（`dist-test` 等）后索引集合变化 |
+| 目标命中数 | 22/40 | 22/40 | 一致 |
+
+### 11.5 20 组查询明细（调优后，rank = 首个目标命中的 1-based 排名）
+
+| ID | h=0 | h=2 | h=3 | h=2 Top-10 命中目标 |
+|---|---:|---:|---:|---|
+| C01 | 1 | 1 | 1 | `crates/lunac-core/src/semantic_index.rs` , `crates/lunac-core/src/embed_backends.rs` |
+| C02 | 1 | 1 | 1 | `crates/lunac-core/src/mind_embed.rs` , `crates/lunac-core/src/embed_backends.rs` |
+| C03 | 6 | 7 | 7 | `crates/lunac-core/src/semantic_index.rs` |
+| C04 | 20 | 20 | 20 | - |
+| C05 | 1 | 1 | 1 | `lunac-daemon/src/routes/core.rs` , `crates/lunac-core/src/semantic_index.rs` |
+| C06 | 2 | 2 | 2 | `lunac-daemon/src/routes/mod.rs` , `lunac-daemon/src/routes/core.rs` |
+| C07 | 2 | 2 | 2 | `core-agent/src/tools.rs` , `lunac-daemon/src/routes/core.rs` |
+| C08 | 4 | 9 | 9 | `core-agent/src/tools.rs` |
+| C09 | 3 | 3 | 3 | `core-agent/src/subagent_role.rs` |
+| C10 | 15 | 15 | 15 | - |
+| C11 | 1 | 1 | 1 | `core-agent/src/mcp_oauth.rs` , `core-agent/src/mcp.rs` |
+| C12 | 7 | 7 | 7 | `crates/lunac-core/src/native_proxy/rules.rs` |
+| C13 | 1 | 1 | 1 | `crates/lunac-core/src/native_proxy/reality.rs` |
+| C14 | 8 | 8 | 8 | `crates/lunac-core/src/native_proxy/tun_win.rs` |
+| C15 | 4 | 4 | 4 | `crates/lunac-core/src/player.rs` |
+| C16 | 3 | 1 | 1 | `crates/lunac-core/src/sandbox_win.rs` , `core-agent/src/process_tree.rs` |
+| C17 | 8 | 8 | 8 | `core-agent/src/tools.rs` |
+| C18 | - | - | - | - |
+| C19 | 4 | 2 | 2 | `app-electron/src/renderer/api/wsClient.ts` |
+| C20 | 23 | 23 | 23 | - |
+
+### 11.6 扩散增量明细（调优后，相对 h=0 的 Top-10；h=2 与 h=3 完全相同）
+
+```text
+  C04 extra=[] lost=[] noise=1 app-electron/tests/crashReporter.test.ts
+  C08 extra=[] lost=[core-agent/src/harness.rs] noise=2 crates/lunac-core/src/pet.rs | indexer/src/code_index.rs
+  C11 extra=[core-agent/src/mcp_oauth.rs] lost=[] noise=0
+  C15 extra=[] lost=[] noise=1 crates/lunac-core/src/skills_admin.rs
+  C16 extra=[core-agent/src/process_tree.rs] lost=[] noise=0
+  C18 extra=[] lost=[] noise=1 app-electron/src/renderer/api/daemonClient.ts
+  C20 extra=[] lost=[] noise=1 app-electron/src/main/petWindow.ts
+```
+
+### 11.7 终端原始数据核对块（调优后，与本报告逐项一致）
+
+```text
+hops=0 recall@10=16 recall@5=12 mrr=0.4068 matched=22 extra_pulled=0 flip_cases=0 noise_paths=0 latency_p50_ms=24.151 latency_p95_ms=24.992 latency_mean_ms=24.106 diffusion_p50_ms=0.0000 diffusion_p95_ms=0.0000 diffusion_mean_ms=0.0000
+hops=2 recall@10=16 recall@5=11 mrr=0.4445 matched=23 extra_pulled=2 flip_cases=0 noise_paths=6 latency_p50_ms=27.273 latency_p95_ms=28.983 latency_mean_ms=27.099 diffusion_p50_ms=2.5203 diffusion_p95_ms=3.7474 diffusion_mean_ms=2.5601
+hops=3 recall@10=16 recall@5=11 mrr=0.4445 matched=23 extra_pulled=2 flip_cases=0 noise_paths=6 latency_p50_ms=27.321 latency_p95_ms=29.427 latency_mean_ms=27.428 diffusion_p50_ms=2.7675 diffusion_p95_ms=4.4423 diffusion_mean_ms=2.6969
+```
+
+### 11.8 验收判定（如实记录）
+
+| E10 §9.4 验收口径 | 实测 | 判定 |
+|---|---|---|
+| Recall@10 不能下降 | h=2：17/20 → 16/20 | **不达标**（-1 用例，C20 不再翻盘） |
+| 噪声应显著下降（目标 <10） | 26 → **6** | **达标** |
+| MRR 回升（不再低于 h=0） | 0.3766 → **0.4445**，高于 h=0 的 0.4068 | **达标** |
+| 扩散 P95 仍 < 12 ms | 3.7474 ms | **达标** |
+| 查询 P95 仍 < 60 ms | 28.983 ms | **达标** |
+
+**结论**：本轮调优以「-1 个用例的 Top-10 召回」换回「MRR +18.0% + 噪声 -76.9% + 扩散耗时 -56%」，
+`hops=2` 从「MRR 低于 h=0」变为「MRR 高于 h=0」，扩散重新变成净收益。默认跳数保持 `2`；
+`hops=3` 相对 `hops=2` 仍无任何指标差异，**不提升默认跳数**。
+
+### 11.9 图像类型数据支持（同轮新增）
+
+- `IMAGE_EXTS = ["png","jpg","jpeg","webp","bmp","gif","svg","ico"]`，`source_kind = "image"`（紧凑编码 `2`）；
+- 图像块正文 = 相对路径 + 文件名分词 + 扩展名 + 字节数 + 文件头宽高（PNG / JPEG / BMP / GIF，纯字节解析）+ sidecar 文本（`<name>.ocr.txt` / `<stem>.ocr.txt` / `<name>.txt` / `<stem>.txt`）；**不引入任何外部 crate，不加载多模态模型**；
+- 稀疏图新增 `EdgeKind::ImageRef`（亲和度 `0.75`）：代码块正文出现已索引图像文件名时建双向 `code <-> image` 边；
+- `core-agent/src/tools.rs`：`SemanticSearch` 的 `source` 枚举从 `["code","memory"]` 扩为 `["code","memory","image"]`；
+- 新增单测：`image_files_are_indexed_and_searchable_with_image_source`（`source=Some("image")` 命中 PNG，含 `512x512` 与文件名分词）、`code_reference_to_image_is_pulled_in_by_ink_diffusion`（`.tsx` 引用 `hero-banner.png`，搜代码功能词经水墨渗透拉回图像）。
+
+实机门禁（终端真实结果）：
+
+```text
+cd crates/lunac-core && cargo test -j 1 --lib semantic_index
+test result: ok. 20 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out  (0 warning)
+
+cd core-agent && cargo test -j 1 --lib semantic_search
+test result: ok. 1 passed; 0 failed; 0 measured; 0 filtered out  (0 warning)
+```

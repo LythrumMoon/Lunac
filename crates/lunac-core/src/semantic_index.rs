@@ -104,13 +104,25 @@ const DIFFUSION_SEED_COUNT: usize = 16;
 /// 每跳能量指数衰减系数 α。
 const DIFFUSION_ALPHA: f32 = 0.55;
 /// 能量剪枝阈值 ε：低于它的邻居贡献直接丢弃。
-const DIFFUSION_EPSILON: f32 = 0.02;
+///
+/// E10 实机 A/B 结论：`0.02` 太松，2 跳扩散会把大量弱相关邻居带进 top-10；
+/// 收紧到 `0.06` 后只保留真正的强传播。
+const DIFFUSION_EPSILON: f32 = 0.06;
+/// 扩散融合阻尼系数 β：扩散能量写进最终分数前先乘它。
+///
+/// 种子分数与扩散能量按 1:1 裸加（β=1.0）时，2 跳邻居常把原本精确命中的
+/// Top-1 种子挤下去（E10 实测 MRR 0.4122 → 0.3766）；β=0.35 让扩散只做
+/// 「补充召回」而不改写精确命中。
+const DIFFUSION_FUSION_BETA: f32 = 0.35;
 /// 默认扩散跳数（可经 `LUNAC_SEMANTIC_DIFFUSION_HOPS` 调到 0~3；0 = 关闭扩散）。
 const DIFFUSION_DEFAULT_HOPS: usize = 2;
 /// 扩散跳数上限。
 const DIFFUSION_MAX_HOPS: usize = 3;
 /// 方向对齐门控里「原始查询锚点」的权重 λ（剩下 `1-λ` 给源节点向量）。
-const DIFFUSION_QUERY_WEIGHT: f32 = 0.6;
+///
+/// E10 实测：λ 偏小时扩散方向会被源节点向量带偏，2 跳后谝离查询主题；
+/// 调到 0.72 后方向门控明显更贴查询，噪声下降。
+const DIFFUSION_QUERY_WEIGHT: f32 = 0.72;
 /// 单个节点最多保留多少条稀疏边；超出按类型亲和度截断。
 const GRAPH_MAX_EDGES_PER_NODE: usize = 16;
 /// 构造图时单节点允许临时堆积的边上界（高亲和边仍可继续加入）。
@@ -153,6 +165,10 @@ const SKIP_DIRS: &[&str] = &[
     "mingw64",
     "local-models",
     "_reference",
+    "dist-test",
+    "backups",
+    "_attic",
+    "toolchains",
 ];
 /// 参与索引的扩展名（AST 语言在前，其余走行窗口回退）。
 const INDEXABLE_EXTS: &[&str] = &[
@@ -161,6 +177,16 @@ const INDEXABLE_EXTS: &[&str] = &[
     "svelte", "dart", "md", "mdx", "txt", "toml", "yaml", "yml", "json", "ini", "cfg", "css",
     "scss", "html", "htm", "xml", "gradle",
 ];
+/// 参与索引的**图像**扩展名（只取轻量元信息，绝不引入多模态大模型）。
+const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif", "svg", "ico"];
+/// 图像块的来源标记（与 `code` / `memory` 并列）。
+const SOURCE_KIND_IMAGE: &str = "image";
+/// 单张图像最多读多少字节做文件头解析（只读前 64 KB，不把大图读进内存）。
+const MAX_IMAGE_HEADER_BYTES: u64 = 64 * 1024;
+/// 单张图像最多读多少字节做文件头解析（只读文件头，不把大图读进内存）。
+const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+/// 图像 sidecar 文本的最大字符数（`.ocr.txt` / 同名 `.txt`）。
+const MAX_IMAGE_SIDECAR_CHARS: usize = 4_000;
 
 /// 跨语言同义词组：命中任意一个词就把整组词加入查询扩展。
 ///
@@ -897,6 +923,20 @@ fn clip_chars(text: &str, max: usize) -> String {
 
 /// 单遍扫描工作区，跳过重目录 / 隐藏目录 / 符号链接 / 超 1 MB 文件。
 fn collect_source_files(workspace: &Path) -> Vec<PathBuf> {
+    collect_workspace_files(workspace, &is_indexable_extension, MAX_FILE_BYTES)
+}
+
+/// 工作区里的图像文件（按 [`IMAGE_EXTS`]）：同样跳过噪声目录 / 隐藏目录 /
+/// 符号链接 / 0 字节文件，但体积上限放宽到 [`MAX_IMAGE_BYTES`]（大图只读文件头）。
+fn collect_image_files(workspace: &Path) -> Vec<PathBuf> {
+    collect_workspace_files(workspace, &is_image_extension, MAX_IMAGE_BYTES)
+}
+
+fn collect_workspace_files(
+    workspace: &Path,
+    accept: &dyn Fn(&Path) -> bool,
+    max_bytes: u64,
+) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     let mut stack: Vec<(PathBuf, usize)> = vec![(workspace.to_path_buf(), 0)];
     while let Some((dir, depth)) = stack.pop() {
@@ -936,10 +976,10 @@ fn collect_source_files(workspace: &Path) -> Vec<PathBuf> {
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            if meta.len() == 0 || meta.len() > MAX_FILE_BYTES {
+            if meta.len() == 0 || meta.len() > max_bytes {
                 continue;
             }
-            if is_indexable_extension(&path) {
+            if accept(&path) {
                 out.push(path);
             }
         }
@@ -953,6 +993,17 @@ fn is_indexable_extension(path: &Path) -> bool {
         .and_then(|ext| ext.to_str())
         .map(|ext| {
             INDEXABLE_EXTS
+                .iter()
+                .any(|item| item.eq_ignore_ascii_case(ext))
+        })
+        .unwrap_or(false)
+}
+
+fn is_image_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| {
+            IMAGE_EXTS
                 .iter()
                 .any(|item| item.eq_ignore_ascii_case(ext))
         })
@@ -1023,6 +1074,7 @@ pub fn index_workspace(root: &Path, workspace: &Path) -> Result<IndexReport, Str
         report.chunks_indexed += chunks.len();
         report.files_indexed += 1;
     }
+    index_workspace_images(workspace, &mut conn, &embedder, &mut report);
     let total = count_chunks(&conn)?;
     report.finish(started);
     if report.chunks_indexed == 0 {
@@ -1032,6 +1084,224 @@ pub fn index_workspace(root: &Path, workspace: &Path) -> Result<IndexReport, Str
     invalidate_vector_cache(root);
     update_build_metrics(total, report.chunks_per_sec);
     Ok(report)
+}
+
+/// 索引工作区内的图像文件：只落轻量元信息 + sidecar 文本，绝不加载多模态大模型。
+///
+/// 单个图像文件的失败（读不到 / 坏数据）只计为 skip，不中断整库。
+fn index_workspace_images(
+    workspace: &Path,
+    conn: &mut Connection,
+    embedder: &HybridEmbedder,
+    report: &mut IndexReport,
+) {
+    for path in collect_image_files(workspace) {
+        let rel = relative_display(workspace, &path);
+        let Ok(meta) = fs::metadata(&path) else {
+            report.files_skipped += 1;
+            continue;
+        };
+        let mtime = mtime_secs(&meta);
+        if indexed_mtime(conn, SOURCE_KIND_IMAGE, &rel) == Some(mtime) {
+            report.files_skipped += 1;
+            continue;
+        }
+        let Some(chunk) = image_chunk(&path, &rel) else {
+            report.files_skipped += 1;
+            continue;
+        };
+        let Ok(tx) = conn.transaction() else {
+            report.files_skipped += 1;
+            continue;
+        };
+        let cleaned = tx.execute(
+            "DELETE FROM semantic_chunks WHERE source_kind = ?1 AND path = ?2",
+            params![SOURCE_KIND_IMAGE, rel],
+        );
+        if cleaned.is_err() {
+            report.files_skipped += 1;
+            continue;
+        }
+        if insert_chunk(&tx, SOURCE_KIND_IMAGE, &chunk, mtime, embedder).is_err() {
+            report.files_skipped += 1;
+            continue;
+        }
+        let recorded = tx
+            .execute(
+                "INSERT OR REPLACE INTO semantic_files(path, source_kind, mtime_secs) \
+                 VALUES(?1, ?2, ?3)",
+                params![rel, SOURCE_KIND_IMAGE, mtime],
+            )
+            .is_ok()
+            && tx.commit().is_ok();
+        if !recorded {
+            report.files_skipped += 1;
+            continue;
+        }
+        report.chunks_indexed += 1;
+        report.files_indexed += 1;
+    }
+}
+
+/// 把一张图像结构化成一个可检索的 `image` 块（纯本地轻量元信息）。
+///
+/// 正文 = 相对路径 + 文件名分词 + 扩展名 + 宽高（能从文件头读到的话）+ sidecar
+/// 文本（同目录 `<name>.ocr.txt` / `<name>.txt`）。不读像素、不调模型。
+fn image_chunk(path: &Path, display_path: &str) -> Option<CodeChunk> {
+    let size = fs::metadata(path).ok()?.len();
+    let file_name = path.file_name()?.to_string_lossy().to_string();
+    let stem = path
+        .file_stem()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_else(|| file_name.clone());
+    let ext = path
+        .extension()
+        .map(|value| value.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let words = split_code_identifier(&stem)
+        .into_iter()
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<String>>()
+        .join(" ");
+
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(format!("image file: {file_name}"));
+    lines.push(format!("path: {display_path}"));
+    lines.push(format!("format: {ext}"));
+    lines.push(format!("bytes: {size}"));
+    if !words.is_empty() {
+        lines.push(format!("name words: {words}"));
+    }
+    if let Some((width, height)) = image_dimensions(path, &ext, size) {
+        lines.push(format!("dimensions: {width}x{height}"));
+    }
+    if let Some(directory) = path.parent() {
+        for candidate in [
+            format!("{file_name}.ocr.txt"),
+            format!("{stem}.ocr.txt"),
+            format!("{file_name}.txt"),
+            format!("{stem}.txt"),
+        ] {
+            let sidecar = directory.join(&candidate);
+            if !sidecar.is_file() {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(&sidecar) {
+                let text = text.trim();
+                if !text.is_empty() {
+                    lines.push(format!("ocr text: {}", clip_chars(text, MAX_IMAGE_SIDECAR_CHARS)));
+                    break;
+                }
+            }
+        }
+    }
+    let content = clip_chars(&lines.join("\n"), MAX_CHUNK_CHARS);
+    if content.trim().is_empty() {
+        return None;
+    }
+    Some(CodeChunk {
+        path: display_path.to_string(),
+        symbol: file_name,
+        start_line: 1,
+        end_line: 1,
+        content,
+    })
+}
+
+/// 从图像文件头读宽高（PNG / JPEG / BMP / GIF，均为纯字节解析）。
+///
+/// 读不到（webp / svg / ico 或文件头异常）返回 None：属于正常的降级，不报错。
+fn image_dimensions(path: &Path, ext: &str, size: u64) -> Option<(u32, u32)> {
+    match ext {
+        "png" | "bmp" | "gif" | "jpg" | "jpeg" => {}
+        _ => return None,
+    }
+    let limit = size.min(MAX_IMAGE_HEADER_BYTES) as usize;
+    let mut bytes = vec![0u8; limit];
+    let mut file = fs::File::open(path).ok()?;
+    let read = file.read(&mut bytes).ok()?;
+    bytes.truncate(read);
+    header_dimensions(&bytes)
+}
+
+/// 纯字节解析文件头宽高。
+fn header_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // PNG：8 字节签名 + IHDR，宽高在 16..24。
+    if bytes.len() >= 24 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a] {
+        let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if width > 0 && height > 0 {
+            return Some((width, height));
+        }
+    }
+    // GIF：`GIF87a` / `GIF89a`，宽高是小端 u16。
+    if bytes.len() >= 10 && (bytes[..6] == *b"GIF87a" || bytes[..6] == *b"GIF89a") {
+        let width = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+        let height = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+        if width > 0 && height > 0 {
+            return Some((width, height));
+        }
+    }
+    // BMP：`BM`，BITMAPINFOHEADER 的宽高是小端 i32（高可能为负 = 自上而下）。
+    if bytes.len() >= 26 && bytes[..2] == *b"BM" {
+        let width = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+        let height = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
+        let width = width.unsigned_abs();
+        let height = height.unsigned_abs();
+        if width > 0 && height > 0 {
+            return Some((width, height));
+        }
+    }
+    // JPEG：逐段扫描 SOF0/SOF1/SOF2 … 拿宽高。
+    if bytes.len() >= 4 && bytes[0] == 0xff && bytes[1] == 0xd8 {
+        return jpeg_dimensions(bytes);
+    }
+    None
+}
+
+fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut index = 2usize;
+    while index + 3 < bytes.len() {
+        if bytes[index] != 0xff {
+            index += 1;
+            continue;
+        }
+        let marker = bytes[index + 1];
+        index += 2;
+        // 填充字节（连续的 0xff）或 standalone 标记（无长度字段）。
+        if marker == 0xff {
+            index -= 1;
+            continue;
+        }
+        if marker == 0xd8 || marker == 0xd9 || (0xd0..=0xd7).contains(&marker) {
+            continue;
+        }
+        if index + 1 >= bytes.len() {
+            return None;
+        }
+        let length = usize::from(u16::from_be_bytes([bytes[index], bytes[index + 1]]));
+        if length < 2 {
+            return None;
+        }
+        let is_sof = matches!(marker, 0xc0 | 0xc1 | 0xc2 | 0xc3 | 0xc5 | 0xc6 | 0xc7 | 0xc9 | 0xca | 0xcb | 0xcd | 0xce | 0xcf);
+        if is_sof {
+            if index + 6 >= bytes.len() {
+                return None;
+            }
+            let height = u32::from(u16::from_be_bytes([bytes[index + 3], bytes[index + 4]]));
+            let width = u32::from(u16::from_be_bytes([bytes[index + 5], bytes[index + 6]]));
+            if width > 0 && height > 0 {
+                return Some((width, height));
+            }
+            return None;
+        }
+        if marker == 0xda {
+            // SOS：后面的就是熵编码数据，没有宽高字段了。
+            return None;
+        }
+        index += length;
+    }
+    None
 }
 
 /// 把 `mind.db` 的认知节点（`mind_nodes`）索引成 `source_kind = memory` 的块。
@@ -1395,6 +1665,8 @@ enum EdgeKind {
     SameFile,
     MemoryLink,
     SemanticNN,
+    /// 代码块正文引用了某张已索引图像（或反向）——`code <-> image` 双向边。
+    ImageRef,
 }
 
 impl EdgeKind {
@@ -1403,6 +1675,7 @@ impl EdgeKind {
             EdgeKind::Calls => 1.0,
             EdgeKind::Defines => 0.95,
             EdgeKind::Imports => 0.85,
+            EdgeKind::ImageRef => 0.75,
             EdgeKind::SameFile => 0.70,
             EdgeKind::MemoryLink => 0.55,
             EdgeKind::SemanticNN => 0.45,
@@ -1436,7 +1709,7 @@ impl AdjacencyGraph {
             return;
         };
         if list.len() >= GRAPH_BUILD_EDGE_CAP
-            && kind.affinity() < EdgeKind::Defines.affinity()
+            && kind.affinity() < EdgeKind::ImageRef.affinity()
         {
             return;
         }
@@ -1601,9 +1874,21 @@ fn db_version(path: &Path) -> DbVersion {
 fn source_kind_byte(source: Option<&str>) -> Option<u8> {
     match source {
         Some(value) if value.eq_ignore_ascii_case("memory") => Some(1),
+        Some(value) if value.eq_ignore_ascii_case(SOURCE_KIND_IMAGE) => Some(2),
         Some(value) if value.eq_ignore_ascii_case("code") => Some(0),
         Some(_) => None,
         None => None,
+    }
+}
+
+/// 数据库里的 `source_kind` 文本 → 紧凑 u8 编码（0 = code，1 = memory，2 = image）。
+fn source_kind_code(source_kind: &str) -> u8 {
+    if source_kind.eq_ignore_ascii_case("memory") {
+        1
+    } else if source_kind.eq_ignore_ascii_case(SOURCE_KIND_IMAGE) {
+        2
+    } else {
+        0
     }
 }
 
@@ -1658,6 +1943,68 @@ fn path_stem_hash(path: &str) -> Option<u64> {
     Some(fnv1a_64(stem.as_bytes()))
 }
 
+/// 图像文件的**文件名**（含扩展名、小写）哈希：`assets/tray_icon.png` → `tray_icon.png`。
+///
+/// 太短的（`a.png`）或无扩展名的返回 None，避免泛匹配。
+fn file_name_hash(path: &str) -> Option<u64> {
+    let file = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    if file.len() < 5 || !file.contains('.') {
+        return None;
+    }
+    Some(fnv1a_64(file.as_bytes()))
+}
+
+/// 直接从代码块正文里提取「以图像扩展名结尾的文件名」的哈希。
+///
+/// 只做字节扫描，零依赖：`src="./assets/tray_icon.png"` 会得到 `tray_icon.png`。
+fn image_filename_hashes(text: &str) -> Vec<u64> {
+    const ALLOWED: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789._-";
+    let bytes = text.as_bytes();
+    let mut out: Vec<u64> = Vec::new();
+    let mut start: Option<usize> = None;
+    for (index, byte) in bytes.iter().enumerate() {
+        let lower = byte.to_ascii_lowercase();
+        if ALLOWED.contains(&lower) {
+            if start.is_none() {
+                start = Some(index);
+            }
+            continue;
+        }
+        if let Some(from) = start.take() {
+            push_image_name_token(&bytes[from..index], &mut out);
+        }
+    }
+    if let Some(from) = start {
+        push_image_name_token(&bytes[from..], &mut out);
+    }
+    out.sort_unstable();
+    out.dedup();
+    if out.len() > GRAPH_MAX_IDENTIFIERS {
+        out.truncate(GRAPH_MAX_IDENTIFIERS);
+    }
+    out
+}
+
+/// 单个词元（已只含 `[a-z0-9._-]`）→ 图像文件名哈希（仅当扩展名是图像）。
+fn push_image_name_token(token: &[u8], out: &mut Vec<u64>) {
+    let lower = token.to_ascii_lowercase();
+    if lower.len() < 5 || !is_image_file_name(&lower) {
+        return;
+    }
+    out.push(fnv1a_64(&lower));
+}
+
+/// 文件名（小写字节）是否以图像扩展名结尾。
+fn is_image_file_name(name: &[u8]) -> bool {
+    let Some(dot) = name.iter().rposition(|byte| *byte == b'.') else {
+        return false;
+    };
+    let ext = &name[dot + 1..];
+    IMAGE_EXTS
+        .iter()
+        .any(|item| item.as_bytes().eq_ignore_ascii_case(ext))
+}
+
 /// 在缓存加载时构建轻量稀疏双层邻接图：
 ///
 ///   · `same_file`：同一路径的相邻块双向连接；
@@ -1670,6 +2017,8 @@ fn build_adjacency_graph(
     identifiers: &[Vec<u64>],
     symbol_defs: &HashMap<u64, Vec<u32>>,
     file_stems: &HashMap<u64, Vec<u32>>,
+    file_names: &HashMap<u64, Vec<u32>>,
+    image_refs: &[Vec<u64>],
 ) -> AdjacencyGraph {
     let mut graph = AdjacencyGraph::new(entries.len());
 
@@ -1710,6 +2059,23 @@ fn build_adjacency_graph(
                         graph.push(index, target, EdgeKind::Imports);
                     }
                 }
+            }
+        }
+    }
+
+    // ── image_ref：代码块正文里出现了已索引图像的文件名（双向） ──
+    for (index, refs) in image_refs.iter().enumerate() {
+        for hash in refs {
+            let Some(targets) = file_names.get(hash) else {
+                continue;
+            };
+            for &target in targets {
+                let target = target as usize;
+                if target == index {
+                    continue;
+                }
+                graph.push(index, target, EdgeKind::ImageRef);
+                graph.push(target, index, EdgeKind::ImageRef);
             }
         }
     }
@@ -1801,6 +2167,9 @@ fn load_vector_cache(conn: &Connection, version: DbVersion) -> Result<VecIndexCa
     let mut identifiers: Vec<Vec<u64>> = Vec::new();
     let mut symbol_defs: HashMap<u64, Vec<u32>> = HashMap::new();
     let mut file_stems: HashMap<u64, Vec<u32>> = HashMap::new();
+    // 图像文件名（带扩展名）哈希 -> 图像块；`image_refs` 是每个块正文里引用的图像名。
+    let mut file_names: HashMap<u64, Vec<u32>> = HashMap::new();
+    let mut image_refs: Vec<Vec<u64>> = Vec::new();
     let mut chunk_index: HashMap<i64, u32> = HashMap::new();
     for row in mapped {
         let (chunk_id, source_kind, model, dim, scale, blob, path, symbol, content) =
@@ -1844,10 +2213,23 @@ fn load_vector_cache(conn: &Connection, version: DbVersion) -> Result<VecIndexCa
         if let Some(hash) = path_stem_hash(&path) {
             file_stems.entry(hash).or_default().push(doc_idx);
         }
+        // 每个块都登记自己的**文件名哈希**：`image` 块靠它做边目标，`code` 块靠它
+        // 让「引用了同目录图像的源码」也能被双向找到。
+        if let Some(hash) = file_name_hash(&path) {
+            let list = file_names.entry(hash).or_default();
+            if list.len() < GRAPH_MAX_DEFS_PER_SYMBOL {
+                list.push(doc_idx);
+            }
+        }
         identifiers.push(identifier_hashes(&content));
+        image_refs.push(if source_kind.eq_ignore_ascii_case("code") {
+            image_filename_hashes(&content)
+        } else {
+            Vec::new()
+        });
         entries.push(CachedChunkVec {
             chunk_id,
-            source_kind: u8::from(source_kind.eq_ignore_ascii_case("memory")),
+            source_kind: source_kind_code(&source_kind),
             model_slot: slot,
             scale: scale as f32,
             dim: dim as u16,
@@ -1861,7 +2243,14 @@ fn load_vector_cache(conn: &Connection, version: DbVersion) -> Result<VecIndexCa
     } else {
         total_len as f32 / entries.len() as f32
     };
-    let graph = build_adjacency_graph(&entries, &identifiers, &symbol_defs, &file_stems);
+    let graph = build_adjacency_graph(
+        &entries,
+        &identifiers,
+        &symbol_defs,
+        &file_stems,
+        &file_names,
+        &image_refs,
+    );
     drop(identifiers);
     Ok(VecIndexCache {
         version,
@@ -2198,34 +2587,57 @@ fn directional_gate(
     let Some(to_entry) = cache.entries.get(to) else {
         return 0.0;
     };
-    let mut weighted = 0.0f32;
-    let mut weight = 0.0f32;
-    if let Some(anchor) = anchors.get(&to_entry.model_slot) {
-        if anchor.dim == usize::from(to_entry.dim) {
-            let cos_query = cosine_i8_slice(
-                &anchor.data,
-                anchor.norm_sq,
-                &to_entry.data,
-                to_entry.norm_sq,
-            );
-            weighted += DIFFUSION_QUERY_WEIGHT * cos_query;
-            weight += DIFFUSION_QUERY_WEIGHT;
-        }
-    }
-    if from_entry.model_slot == to_entry.model_slot && from_entry.dim == to_entry.dim {
-        let cos_source = cosine_i8_slice(
+    let anchor = anchors
+        .get(&to_entry.model_slot)
+        .filter(|anchor| anchor.dim == usize::from(to_entry.dim));
+    let cos_query = anchor.map(|anchor| {
+        cosine_i8_slice(
+            &anchor.data,
+            anchor.norm_sq,
+            &to_entry.data,
+            to_entry.norm_sq,
+        )
+    });
+    let same_space =
+        from_entry.model_slot == to_entry.model_slot && from_entry.dim == to_entry.dim;
+    let cos_source = if same_space {
+        Some(cosine_i8_slice(
             &from_entry.data,
             from_entry.norm_sq,
             &to_entry.data,
             to_entry.norm_sq,
-        );
-        weighted += (1.0 - DIFFUSION_QUERY_WEIGHT) * cos_source;
-        weight += 1.0 - DIFFUSION_QUERY_WEIGHT;
+        ))
+    } else {
+        None
+    };
+    match (cos_query, cos_source) {
+        // 两侧都在同一 embedding 空间：按定义算 `cos(vec_v, λ·vec_q + (1-λ)·vec_u)`。
+        // 注意归一化因子 |λq + (1-λ)u| 不能省：省掉会把门控压成“两个余弦的
+        // 加权平均”，比定义式严格偏小，真种子边会被误剪。
+        (Some(cos_query), Some(cos_source)) => {
+            let lambda = DIFFUSION_QUERY_WEIGHT;
+            let other = 1.0 - lambda;
+            let anchor = anchor.expect("cos_query implies an anchor");
+            let cos_pair = if same_space {
+                cosine_i8_slice(
+                    &anchor.data,
+                    anchor.norm_sq,
+                    &from_entry.data,
+                    from_entry.norm_sq,
+                )
+            } else {
+                0.0
+            };
+            let blended_norm_sq =
+                lambda * lambda + other * other + 2.0 * lambda * other * cos_pair;
+            let blended_norm = blended_norm_sq.max(1e-3).sqrt();
+            ((lambda * cos_query + other * cos_source) / blended_norm).clamp(0.0, 1.0)
+        }
+        // 只有一侧可用（跨模型 / 缺锚点）：退回该侧余弦，等价于对应退化式。
+        (Some(cos_query), None) => cos_query.clamp(0.0, 1.0),
+        (None, Some(cos_source)) => cos_source.clamp(0.0, 1.0),
+        (None, None) => 1.0,
     }
-    if weight <= 0.0 {
-        return 1.0;
-    }
-    (weighted / weight).max(0.0)
 }
 
 /// 从 RRF 融合结果取 top-N 作为种子能量，沿类型门控的稀疏图扩散（默认 2 跳）。
@@ -2290,7 +2702,14 @@ fn spread_activation(
                 if to >= len {
                     continue;
                 }
-                let gate = directional_gate(cache, from, to, anchors);
+                // `image_ref` 是源码里**字面写出**的文件名引用（已核实事实），不是
+                // 语义推测；图像块的 n-gram 向量与代码查询本就无关，方向门控会把
+                // 它一律剪掉，所以这类边不过方向门控（仍受亲和度 / ε / β 约束）。
+                let gate = if edge.kind == EdgeKind::ImageRef {
+                    1.0
+                } else {
+                    directional_gate(cache, from, to, anchors)
+                };
                 if gate <= 0.0 {
                     continue;
                 }
@@ -2351,7 +2770,9 @@ fn combine_seed_and_diffusion(
     }
     for (index, value) in diffused {
         if let Some(entry) = cache.entries.get(*index as usize) {
-            *scores.entry(entry.chunk_id).or_insert(0.0) += value.min(1.0);
+            // 扩散能量阻尼后叠加：β 防止 2 跳邻居压过原本精确命中的 Top-1 种子。
+            *scores.entry(entry.chunk_id).or_insert(0.0) +=
+                DIFFUSION_FUSION_BETA * value.min(1.0);
         }
     }
     let filter = source_kind_byte(source);
@@ -2681,6 +3102,7 @@ impl EvalCase {
         match self.source.as_deref() {
             Some(value) if value.eq_ignore_ascii_case("memory") => Some("memory"),
             Some(value) if value.eq_ignore_ascii_case("code") => Some("code"),
+            Some(value) if value.eq_ignore_ascii_case(SOURCE_KIND_IMAGE) => Some("image"),
             _ => None,
         }
     }
@@ -2855,6 +3277,22 @@ mod tests {
             fs::create_dir_all(parent).expect("parent dir");
         }
         fs::write(&path, content).expect("write fixture");
+        path
+    }
+
+    /// 写一个最小合法 PNG（仅签名 + IHDR，宽高写在 16..24），供图像索引单测用。
+    fn write_png(root: &Path, rel: &str, width: u32, height: u32) -> PathBuf {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("parent dir");
+        }
+        let mut bytes: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        bytes.extend_from_slice(&[0, 0, 0, 13]);
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+        fs::write(&path, &bytes).expect("write png fixture");
         path
     }
 
@@ -3467,6 +3905,93 @@ mod tests {
         assert!(
             metrics.diffusion_latency_ms < 60.0,
             "扩散耗时必须远低于硬门禁: {metrics:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn image_files_are_indexed_and_searchable_with_image_source() {
+        let root = temp_dir("image-source");
+        let workspace = root.join("workspace");
+        fs::create_dir_all(&workspace).expect("workspace");
+        write_png(&workspace, "assets/mascot-cat.png", 512, 512);
+        write_png(&workspace, "assets/tray_icon.png", 32, 32);
+        write_file(
+            &workspace,
+            "assets/mascot-cat.png.ocr.txt",
+            "一只趴在键盘上的橘色猫咪吉祥物\n",
+        );
+        let report = index_workspace(&root, &workspace).expect("index");
+        assert!(
+            report.files_indexed >= 2,
+            "两张 PNG 必须被索引: {report:?}"
+        );
+
+        // source = image 只能命中图像块，并且要能带回文件名 + 宽高 + sidecar 文本。
+        let hits = hybrid_search(&root, "mascot cat 吉祥物", 10, Some("image"))
+            .expect("image search");
+        assert!(!hits.is_empty(), "source=image 必须能命中图像块");
+        assert!(
+            hits.iter().all(|hit| hit.source_kind == "image"),
+            "source=image 的结果必须全是 image 块: {hits:?}"
+        );
+        let mascot = hits
+            .iter()
+            .find(|hit| hit.path.ends_with("mascot-cat.png"))
+            .expect("mascot-cat.png 必须被命中");
+        let snippet = mascot.snippet.to_lowercase();
+        assert!(
+            snippet.contains("512x512"),
+            "PNG 文件头宽高必须写进元信息正文: {mascot:?}"
+        );
+        assert!(
+            mascot.symbol.eq_ignore_ascii_case("mascot-cat.png"),
+            "图像块的 symbol 必须是文件名: {mascot:?}"
+        );
+        assert!(
+            snippet.contains("image"),
+            "图像块正文必须是图像元信息: {mascot:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn code_reference_to_image_is_pulled_in_by_ink_diffusion() {
+        let root = temp_dir("image-edge");
+        let workspace = root.join("workspace");
+        fs::create_dir_all(&workspace).expect("workspace");
+        write_png(&workspace, "assets/hero-banner.png", 1600, 400);
+        // 代码块里只出现图像文件名，不含图像正文的任何词。
+        write_file(
+            &workspace,
+            "src/Banner.tsx",
+            "export function layoutSplashStrip() {\n    return <img src=\"./assets/hero-banner.png\" alt=\"\" />;\n}\n",
+        );
+        write_file(
+            &workspace,
+            "src/unrelated.tsx",
+            "export function Misc() {\n    return null;\n}\n",
+        );
+        index_workspace(&root, &workspace).expect("index");
+
+        // 搜代码功能词：种子在 Banner.tsx，水墨治 code <-> image 边渗透到图像块。
+        let hits = hybrid_search(&root, "layoutSplashStrip", 10, None).expect("hybrid");
+        assert!(
+            hits.iter().any(|hit| hit.path.ends_with("Banner.tsx")),
+            "种子代码块必须被命中: {hits:?}"
+        );
+        let image = hits
+            .iter()
+            .find(|hit| hit.path.ends_with("hero-banner.png"));
+        assert!(
+            image.is_some(),
+            "水墨渗透必须沿代码引用图边拉回 hero-banner.png: {hits:?}"
+        );
+        let image = image.expect("image hit");
+        assert_eq!(image.source_kind, "image");
+        assert!(
+            image.bm25_rank.is_none(),
+            "图像与查询无字面重合，只能靠扩散边被拉回: {image:?}"
         );
         let _ = fs::remove_dir_all(&root);
     }

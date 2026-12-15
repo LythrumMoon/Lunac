@@ -1093,8 +1093,8 @@ pub fn defs(disallowed: &[String]) -> Vec<Value> {
                     },
                     "source": {
                         "type": "string",
-                        "enum": ["code", "memory"],
-                        "description": "Optional source filter: code = workspace source chunks; memory = mind.db long-term memories. Omit to search both."
+                        "enum": ["code", "memory", "image"],
+                        "description": "Optional source filter: code = workspace source chunks; memory = mind.db long-term memories; image = workspace image metadata chunks (file name, format, dimensions, sidecar OCR text). Omit to search all."
                     }
                 },
                 "required": ["query"]
@@ -7849,8 +7849,11 @@ fn semantic_search_with_daemon(
         .map(str::trim)
         .filter(|value| !value.is_empty());
     if let Some(source) = source {
-        if !source.eq_ignore_ascii_case("code") && !source.eq_ignore_ascii_case("memory") {
-            return Err("SemanticSearch \"source\" must be \"code\" or \"memory\"".into());
+        if !source.eq_ignore_ascii_case("code")
+            && !source.eq_ignore_ascii_case("memory")
+            && !source.eq_ignore_ascii_case("image")
+        {
+            return Err("SemanticSearch \"source\" must be \"code\", \"memory\" or \"image\"".into());
         }
     }
     let port = port.map(str::trim).filter(|value| !value.is_empty());
@@ -11733,7 +11736,7 @@ mod tests {
         assert_eq!(def["input_schema"]["required"], json!(["query"]));
         assert_eq!(
             def["input_schema"]["properties"]["source"]["enum"],
-            json!(["code", "memory"])
+            json!(["code", "memory", "image"])
         );
         assert_eq!(
             def["input_schema"]["properties"]["limit"]["type"],
@@ -11777,7 +11780,7 @@ mod tests {
         assert!(out.contains("daemon_env_unset"), "{out}");
         assert!(out.contains("LUNAC_DAEMON_PORT"), "{out}");
 
-        // 参数校验：source 只接受 code / memory。
+        // 参数校验：source 只接受 code / memory / image。
         let bad = semantic_search_with_daemon(
             &json!({ "query": "x", "source": "bogus" }),
             None,
@@ -11785,6 +11788,15 @@ mod tests {
         )
         .expect_err("bogus source must be rejected");
         assert!(bad.contains("source"), "{bad}");
+        // `source = "image"` 必须通过校验（与 code / memory 并列），
+        // 随后才因 daemon 环境变量未设置返回结构化提示。
+        let image = semantic_search_with_daemon(
+            &json!({ "query": "mascot-cat", "source": "image" }),
+            None,
+            None,
+        )
+        .expect("source=image must be accepted");
+        assert!(image.contains("daemon_env_unset"), "{image}");
     }
 
     fn restore_env(name: &str, value: Option<String>) {
