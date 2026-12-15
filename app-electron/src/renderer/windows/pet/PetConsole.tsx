@@ -12,6 +12,10 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import "../../styles/pet.css";
 
 import { daemonGetJson, daemonPostJson, loadDaemonPickerEntries } from "../../api/daemonBridge";
+import {
+  MarketDownloadRing,
+  useMarketInstallProgress,
+} from "../../components/MarketDownloadRing";
 import { WindowHeader } from "../../components/WindowHeader";
 import { FilePickerModal, type FilePickerListing } from "../chat/FilePickerModal";
 
@@ -145,6 +149,21 @@ interface PetConfigResponse {
   resolvedModel?: string;
   /** Path exists and the daemon accepted it. */
   valid?: boolean;
+}
+
+/** The external `pet` plugin carries the Live2D Cubism Core runtime. */
+export const PET_ENGINE_PLUGIN_ID = "pet";
+
+interface MarketInstalledResponse {
+  ok?: boolean;
+  entries?: Array<{ id?: string; installed?: boolean }>;
+}
+
+/** True when `GET /api/market/installed` lists the `pet` runtime pack. */
+export async function isPetEngineInstalled(): Promise<boolean> {
+  const payload = await petGet<MarketInstalledResponse>("/api/market/installed");
+  const entries = Array.isArray(payload.entries) ? payload.entries : [];
+  return entries.some((entry) => entry.id === PET_ENGINE_PLUGIN_ID && entry.installed !== false);
 }
 
 /** The preload bridge exposes the Live2D display window as optional methods. */
@@ -708,6 +727,10 @@ export function PetConsole({
   const [lastDir, setLastDir] = useState("");
   const [notice, setNotice] = useState("");
   const [noticeError, setNoticeError] = useState(false);
+  // Live2D runtime readiness: `null` = still checking, so no card flashes in.
+  const [engineReady, setEngineReady] = useState<boolean | null>(null);
+  const [engineNotice, setEngineNotice] = useState("");
+  const live = useMarketInstallProgress(daemon);
   const [params, setParams] = useState<ParamRow[]>(() =>
     FALLBACK_PARAMS.map((param) => ({ ...param, def: param.value })),
   );
@@ -785,6 +808,59 @@ export function PetConsole({
     if (mounted.current) {
       flash("操作未能完成，请检查模型或服务状态后重试", true);
     }
+  };
+
+  /**
+   * Live2D runtime check: the `pet` pack carries the Cubism Core. A missing
+   * daemon (plain browser tab, presentational host) leaves the console working
+   * and this card hidden instead of blocking the window.
+   */
+  useEffect(() => {
+    if (!daemon) {
+      return;
+    }
+    let cancelled = false;
+    isPetEngineInstalled()
+      .then((ready) => {
+        if (!cancelled && mounted.current) {
+          setEngineReady(ready);
+        }
+      })
+      .catch(() => {
+        if (!cancelled && mounted.current) {
+          setEngineReady(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [daemon]);
+
+  /** One-click install of the `pet` runtime pack from inside the console. */
+  const installEngine = () => {
+    setEngineNotice("");
+    void petPost<{ ok?: boolean; error?: string }>("/api/market/install", {
+      id: PET_ENGINE_PLUGIN_ID,
+    })
+      .then(async (payload) => {
+        if (payload.ok === false) {
+          throw new Error(payload.error || "安装未完成");
+        }
+        const ready = await isPetEngineInstalled();
+        if (!mounted.current) {
+          return;
+        }
+        setEngineReady(ready);
+        if (!ready) {
+          setEngineNotice("安装已结束，但引擎仍未就绪；可再试一次");
+        }
+      })
+      .catch((error: unknown) => {
+        console.error("[pet-console] 安装 Live2D 引擎", error);
+        if (mounted.current) {
+          setEngineNotice("这次没能装上；请检查网络后重试");
+        }
+      });
   };
 
   /**
@@ -1257,6 +1333,43 @@ export function PetConsole({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [playingMotion, playingChain, activeMotion?.duration, activeChain?.steps?.length]);
 
+  // The engine pack is installing while the daemon reports an active `pet` job;
+  // until then the card offers the one-click install button.
+  const engineInstalling =
+    live.progress?.active === true && live.progress.id === PET_ENGINE_PLUGIN_ID;
+  const engineCard =
+    daemon && engineReady === false ? (
+      <section className="lunac-dependency-card" aria-label="Live2D 引擎安装">
+        <div className="lunac-dependency-card__meta">
+          <div className="lunac-dependency-card__title">Live2D 渲染引擎未就绪</div>
+          <div className="lunac-dependency-card__desc">
+            桌宠需要 Live2D Cubism Core 才能渲染模型；一键装完就能回到控制台。
+          </div>
+          {engineNotice ? (
+            <div className="lunac-dependency-card__note" role="alert">
+              {engineNotice}
+            </div>
+          ) : null}
+        </div>
+        <span className="lunac-settings-pane__spacer" />
+        {engineInstalling && live.progress ? (
+          <MarketDownloadRing
+            label="Live2D 引擎"
+            downloaded={live.progress.downloaded}
+            total={live.progress.total}
+            paused={live.progress.paused}
+            speed={live.speed}
+            onPauseChange={(next) => void live.setPaused(next)}
+            onCancel={() => void live.cancel()}
+          />
+        ) : (
+          <button type="button" className="lunac-pet-btn" onClick={() => installEngine()}>
+            一键安装
+          </button>
+        )}
+      </section>
+    ) : null;
+
   return (
     <section className="lunac-pet-console" aria-label="桌宠控制台">
       <WindowHeader
@@ -1271,6 +1384,7 @@ export function PetConsole({
         onChange={updateConfig}
         onImport={() => openPicker("model")}
       />
+      {engineCard}
       <nav className="lunac-pet-tabs" aria-label="桌宠控制台分类">
         {PET_CONSOLE_TABS.map((item) => (
           <button

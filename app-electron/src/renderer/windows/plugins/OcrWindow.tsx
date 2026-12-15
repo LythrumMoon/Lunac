@@ -11,6 +11,7 @@
 import { useEffect, useState } from "react";
 
 import { daemonGetJson, daemonPostJson } from "../../api/daemonBridge";
+import { MarketDownloadRing, useMarketInstallProgress } from "../../components/MarketDownloadRing";
 import { FilePickerModal } from "../chat/FilePickerModal";
 import { loadConvertPickerEntries } from "./ConvertWindow";
 
@@ -63,8 +64,23 @@ export interface OcrEngineStatus {
   [key: string]: unknown;
 }
 
+/**
+ * Whether the optional offline engine pack is present. WinRT stays usable with
+ * zero downloads, so a missing daemon reads as “already installed” and leaves
+ * the enhanced-engine entry out of the way.
+ */
+export async function isOfflineOcrEngineInstalled(): Promise<boolean> {
+  const payload = await daemonGetJson<{ entries?: Array<{ id?: string; installed?: boolean }> }>(
+    "/api/market/installed",
+  );
+  const entries = Array.isArray(payload.entries) ? payload.entries : [];
+  return entries.some((entry) => entry.id === OCR_ENGINE_PLUGIN_ID && entry.installed !== false);
+}
+
 export const OCR_STATUS_ROUTE = "/api/tools/ocr/status";
 export const OCR_RECOGNIZE_ROUTE = "/api/tools/ocr/recognize";
+/** The optional offline engine pack (`PaddleOCR-json`) lives in the market. */
+export const OCR_ENGINE_PLUGIN_ID = "ocr";
 
 type OcrHost = {
   getJson?: <T>(route: string) => Promise<T>;
@@ -165,6 +181,10 @@ export function OcrWindow({
   const [working, setWorking] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [lastDir, setLastDir] = useState("");
+  // `null` = still checking, so the download entry never flashes in.
+  const [offlineEngine, setOfflineEngine] = useState<boolean | null>(null);
+  const [engineNotice, setEngineNotice] = useState("");
+  const live = useMarketInstallProgress(true);
 
   // Zero-copy: an external `imagePath` prop always wins when a host supplies it.
   const sourcePath = imagePath || pickedPath;
@@ -183,10 +203,43 @@ export function OcrWindow({
         setEngineStatus(next);
       }
     });
+    isOfflineOcrEngineInstalled()
+      .then((installed) => {
+        if (!cancelled) {
+          setOfflineEngine(installed);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setOfflineEngine(true);
+        }
+      });
     return () => {
       cancelled = true;
     };
   }, []);
+
+  /** One-click install of the enhanced offline engine (`PaddleOCR-json`). */
+  const installOfflineEngine = () => {
+    setEngineNotice("");
+    void postDaemonJson<{ ok?: boolean; error?: string }>("/api/market/install", {
+      id: OCR_ENGINE_PLUGIN_ID,
+    })
+      .then(async (payload) => {
+        if (payload.ok === false) {
+          throw new Error(payload.error || "安装未完成");
+        }
+        const installed = await isOfflineOcrEngineInstalled();
+        setOfflineEngine(installed);
+        if (!installed) {
+          setEngineNotice("安装已结束，但引擎仍未就绪；可再试一次");
+        }
+      })
+      .catch((error: unknown) => {
+        console.error("[ocr] 安装增强离线引擎", error);
+        setEngineNotice("这次没能装上；请检查网络后重试");
+      });
+  };
 
   const chooseTrack = (next: OcrTrack) => {
     setTrack(next);
@@ -410,6 +463,41 @@ export function OcrWindow({
           <div className="lunac-ocr__status" role="status">
             {notice ? `${receipt} · ${notice}` : receipt}
           </div>
+          {offlineEngine === false ? (
+            <section className="lunac-dependency-card" aria-label="增强离线引擎安装">
+              <div className="lunac-dependency-card__meta">
+                <div className="lunac-dependency-card__title">增强离线引擎未安装</div>
+                <div className="lunac-dependency-card__desc">
+                  本地 WinRT 零下载照常用；装上 PaddleOCR-json 后离线也能跑高精度轨道。
+                </div>
+                {engineNotice ? (
+                  <div className="lunac-dependency-card__note" role="alert">
+                    {engineNotice}
+                  </div>
+                ) : null}
+              </div>
+              <span className="lunac-settings-pane__spacer" />
+              {live.progress?.active === true && live.progress.id === OCR_ENGINE_PLUGIN_ID ? (
+                <MarketDownloadRing
+                  label="增强离线引擎"
+                  downloaded={live.progress.downloaded}
+                  total={live.progress.total}
+                  paused={live.progress.paused}
+                  speed={live.speed}
+                  onPauseChange={(next) => void live.setPaused(next)}
+                  onCancel={() => void live.cancel()}
+                />
+              ) : (
+                <button
+                  type="button"
+                  className="lunac-settings-button"
+                  onClick={() => installOfflineEngine()}
+                >
+                  下载增强离线引擎
+                </button>
+              )}
+            </section>
+          ) : null}
           <div className="lunac-ocr__result-head">
             <span>{statusLabel}</span>
             <span className="lunac-settings-pane__spacer" />

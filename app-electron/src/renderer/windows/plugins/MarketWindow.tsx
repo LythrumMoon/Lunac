@@ -7,6 +7,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { daemonGetJson, daemonPostJson } from "../../api/daemonBridge";
+import {
+  MarketDownloadRing,
+  formatByteSize,
+  percentText,
+  useMarketInstallProgress,
+} from "../../components/MarketDownloadRing";
+
+// One implementation of the byte / percentage formatting lives in
+// `MarketDownloadRing`; re-exported here for existing call sites and tests.
+export { formatByteSize, percentText };
 
 export type MarketTab = "plugins" | "sources";
 export type MarketFilter = "all" | "installed" | "available";
@@ -191,28 +201,17 @@ export function mergeMarketRows(
   return rows;
 }
 
-export function formatByteSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) {
-    return "0 B";
-  }
-  if (bytes < 1024) {
-    return `${Math.round(bytes)} B`;
-  }
-  const units = ["KB", "MB", "GB"];
-  let value = bytes / 1024;
-  let unit = units[0];
-  for (let i = 1; i < units.length && value >= 1024; i += 1) {
-    value /= 1024;
-    unit = units[i];
-  }
-  return `${value.toFixed(1)} ${unit}`;
-}
+/**
+ * Builtin runtime entries (`ocr`, `pet`) already ship with Lunac and are
+ * installed from inside their own windows, so the external plugin market hides
+ * them: the market lists only genuinely optional external plugins
+ * (`reading`, `llama`, `convert`, …). `mergeMarketRows` stays untouched so the
+ * merge contract keeps its unit tests.
+ */
+export const HIDDEN_MARKET_IDS: ReadonlyArray<string> = ["ocr", "pet"];
 
-export function percentText(total: number, downloaded: number): string {
-  if (total <= 0) {
-    return "";
-  }
-  return `${Math.floor((downloaded / total) * 100)}%`;
+export function isHiddenMarketRow(row: { id: string }): boolean {
+  return HIDDEN_MARKET_IDS.includes(row.id);
 }
 
 export function progressTitle(progress: MarketProgress): string {
@@ -263,6 +262,8 @@ export interface MarketWindowProps {
   loading?: boolean;
   /** Set false to keep the window fully presentational (host owns the daemon). */
   standalone?: boolean;
+  /** Embedded inside the settings pane: drop the own title bar / market tabs. */
+  embedded?: boolean;
   onRescan?: () => void;
   onInstall?: (entry: MarketRow) => void;
   onUninstall?: (id: string) => void;
@@ -339,6 +340,7 @@ export function MarketWindow({
   sources: externalSources,
   loading: externalLoading = false,
   standalone = true,
+  embedded = false,
   onRescan,
   onInstall,
   onUninstall,
@@ -370,13 +372,30 @@ export function MarketWindow({
   const [noticeError, setNoticeError] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const mounted = useRef(true);
+  // `POST /api/market/install` blocks until the install finishes, so the only way
+  // to see live bytes / phase / pause state is the daemon snapshot: sample
+  // `GET /api/market/installing` on mount and every 400ms while it is active.
+  const live = useMarketInstallProgress(daemon);
 
   const indexEntries = externalIndex ?? loadedIndex;
   const installedEntries = externalInstalled ?? loadedInstalled;
   const installedDir = externalDir ?? loadedDir;
   const registry = externalRegistry ?? loadedRegistry;
   const sources = externalSources ?? loadedSources;
-  const progress = externalProgress ?? loadedProgress;
+  // Controlled hosts own `progress`; the daemon snapshot is the live source of
+  // truth otherwise. A local `POST /api/market/install` keeps the optimistic
+  // row before the first daemon sample lands, and the terminal `done` / `error`
+  // notice wins over the (now inactive) snapshot.
+  const liveProgress = daemon && !externalProgress ? live.progress : null;
+  const shownProgress: MarketProgress = externalProgress
+    ? externalProgress
+    : liveProgress
+      ? liveProgress.active
+        ? { ...loadedProgress, ...liveProgress }
+        : loadedProgress.phase === "done" || loadedProgress.phase === "error"
+          ? loadedProgress
+          : { ...loadedProgress, ...liveProgress }
+      : loadedProgress;
   const loading = externalLoading || loadedLoading;
   const message = externalMessage ?? notice;
   const messageError = externalMessage !== undefined ? externalMessageError : noticeError;
@@ -506,6 +525,9 @@ export function MarketWindow({
   }, [daemon]);
 
   const visible = rows.filter((row) => {
+    if (isHiddenMarketRow(row)) {
+      return false;
+    }
     if (filter === "installed") {
       return row.installed;
     }
@@ -517,6 +539,72 @@ export function MarketWindow({
 
   const pendingFor = (row: MarketRow): PendingDownload | undefined =>
     pending.find((item) => (item.id && item.id === row.id) || (row.url && item.url === row.url));
+
+  /**
+   * The row currently streaming bytes (standalone live snapshot), so the ring
+   * renders on that row's right-hand side instead of a page-wide progress bar.
+   */
+  const streaming = shownProgress.active
+    ? rows.find((row) => row.id === shownProgress.id) ?? null
+    : null;
+
+  /** Live bytes for one row: the daemon snapshot wins over stale `pending`.
+   */
+  const downloadRingFor = (row: MarketRow) => {
+    const liveItem = streaming && streaming.id === row.id ? shownProgress : null;
+    const item = pendingFor(row);
+    if (liveItem) {
+      return (
+        <MarketDownloadRing
+          label={row.name}
+          downloaded={liveItem.downloaded}
+          total={liveItem.total}
+          paused={liveItem.paused}
+          speed={live.speed}
+          onPauseChange={(next) => togglePause(next)}
+          onCancel={() => requestCancel()}
+        />
+      );
+    }
+    if (item) {
+      return (
+        <MarketDownloadRing
+          label={row.name}
+          downloaded={item.downloaded}
+          total={item.total ?? 0}
+          paused={shownProgress.paused}
+          speed={live.speed}
+          onPauseChange={(next) => togglePause(next)}
+          onCancel={() => requestCancel()}
+        />
+      );
+    }
+    return null;
+  };
+
+  /** Pause / resume: the controlled prop wins, standalone posts to the daemon. */
+  const togglePause = (paused: boolean) => {
+    if (onPause) {
+      onPause(paused);
+      return;
+    }
+    if (daemon) {
+      void live.setPaused(paused);
+      return;
+    }
+    setLoadedProgress((current) => ({ ...current, paused }));
+  };
+
+  /** Cancel: the controlled prop wins, standalone asks the daemon to abort. */
+  const requestCancel = () => {
+    if (onCancel) {
+      onCancel();
+      return;
+    }
+    if (daemon) {
+      void live.cancel();
+    }
+  };
 
   const rescan = () => {
     onRescan?.();
@@ -706,13 +794,17 @@ export function MarketWindow({
       });
   };
 
-  const progressPercent = percentText(progress.total, progress.downloaded);
-  const progressWho = progress.id || progress.phase;
+  const progressPercent = percentText(shownProgress.total, shownProgress.downloaded);
+  const progressWho = shownProgress.id || shownProgress.phase;
 
   return (
-    <section className="lunac-market" aria-label="插件市场">
+    <section
+      className={embedded ? "lunac-market lunac-market--embedded" : "lunac-market"}
+      aria-label="外置插件"
+    >
+      {embedded ? null : (
       <header className="lunac-market__head">
-        <span className="lunac-settings-window__title">插件市场</span>
+        <span className="lunac-settings-window__title">外置插件</span>
         <span className="lunac-settings-badge">
           已装 {rows.filter((row) => row.installed && !row.builtin).length}
         </span>
@@ -724,14 +816,16 @@ export function MarketWindow({
           <button
             type="button"
             className="lunac-settings-window__close"
-            aria-label="关闭插件市场"
+            aria-label="关闭外置插件"
             onClick={onClose}
           >
             ×
           </button>
         ) : null}
       </header>
+      )}
 
+      {embedded ? null : (
       <nav className="lunac-market__tabs" aria-label="市场页签">
         <button
           type="button"
@@ -748,6 +842,7 @@ export function MarketWindow({
           资源来源
         </button>
       </nav>
+      )}
 
       {message ? (
         <div
@@ -767,47 +862,47 @@ export function MarketWindow({
           </div>
           <div className="lunac-settings-hint">装谁 = 信任谁。</div>
 
-          {progress.active ? (
-            <div className="lunac-market__progress" role="group" aria-label="安装进度">
-              <div className="lunac-market__progress-head">
-                <span>
-                  {progressTitle(progress)} · {progressWho} ·{" "}
-                  {progress.paused ? "已暂停" : progressPercent || "下载中"} ·{" "}
-                  {formatByteSize(progress.downloaded)}
-                  {progress.total > 0 ? ` / ${formatByteSize(progress.total)}` : ""}
-                </span>
-                <span className="lunac-settings-pane__spacer" />
-                <button
-                  type="button"
-                  className="lunac-settings-button"
-                  onClick={() => onPause?.(!progress.paused)}
-                >
-                  {progress.paused ? "继续" : "暂停"}
-                </button>
-                <button type="button" className="lunac-settings-button" onClick={() => onCancel?.()}>
-                  取消
-                </button>
-              </div>
-              <div className="lunac-market__bar">
-                <span
-                  style={{
-                    width:
-                      progress.total > 0
-                        ? `${Math.min(100, (progress.downloaded / progress.total) * 100)}%`
-                        : "35%",
-                  }}
-                />
-              </div>
+          {shownProgress.active ? (
+            <div className="lunac-market__progress-head" role="group" aria-label="安装进度">
+              <span>
+                {progressTitle(shownProgress)} · {progressWho} ·{" "}
+                {shownProgress.paused ? "已暂停" : progressPercent || "下载中"} ·{" "}
+                {formatByteSize(shownProgress.downloaded)}
+                {shownProgress.total > 0 ? ` / ${formatByteSize(shownProgress.total)}` : ""}
+              </span>
+              <span className="lunac-settings-pane__spacer" />
+              {/* Controlled hosts (launcher / tests) drive pause & cancel through
+                  props; every other caller uses the ring's own controls. */}
+              {externalProgress !== undefined ? (
+                <>
+              <button
+                type="button"
+                className="lunac-settings-button"
+                onClick={() => togglePause(!shownProgress.paused)}
+              >
+                {shownProgress.paused ? "继续" : "暂停"}
+              </button>
+              <button
+                type="button"
+                className="lunac-settings-button"
+                onClick={() => requestCancel()}
+              >
+                取消
+              </button>
+                </>
+              ) : null}
             </div>
-          ) : progress.error ? (
-            <div className="lunac-market__message" style={{ color: "var(--lunac-danger)" }}>
-              {progress.error}
-            </div>
-          ) : progress.phase === "done" && progress.message ? (
-            <div className="lunac-market__message">{progress.message}</div>
           ) : null}
 
-          {!progress.active && pending.length > 0 ? (
+          {shownProgress.error ? (
+            <div className="lunac-market__message" style={{ color: "var(--lunac-danger)" }}>
+              {shownProgress.error}
+            </div>
+          ) : shownProgress.phase === "done" && shownProgress.message ? (
+            <div className="lunac-market__message">{shownProgress.message}</div>
+          ) : null}
+
+          {!shownProgress.active && pending.length > 0 ? (
             <div className="lunac-market__pending">
               有未完成的下载：
               {pending.map((item) => item.id || item.url).join("、")} ——
@@ -893,6 +988,7 @@ export function MarketWindow({
                       {activeBusyId === row.id ? (
                         <span className="lunac-settings-hint">处理中…</span>
                       ) : null}
+                      {downloadRingFor(row)}
                       {!row.builtin && row.url ? (
                         <button
                           type="button"

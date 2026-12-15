@@ -4389,6 +4389,9 @@ const SEARCH_ENGINES = [
   { id: "perplexity", label: "Perplexity" },
 ] as const;
 
+/** 设置 → 插件 的三个子页签（外置插件直接内嵌，不再另开窗口）。 */
+type PluginPaneTab = "builtin" | "external" | "sources";
+
 function SettingsHost({ onClose }: { onClose?: () => void }) {
   const { client } = useDaemonConnection();
   const [autoStart, setAutoStart] = useState(false);
@@ -4397,8 +4400,9 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
   const [hotkey, setHotkey] = useState("Ctrl+Alt+Space");
   const [autoUpdate, setAutoUpdate] = useState(true);
   const [searchEngine, setSearchEngine] = useState("google");
-  const [packs, setPacks] = useState<Array<{ id: string; name?: string; version?: string }>>([]);
   const [statusNote, setStatusNote] = useState("");
+  /** 设置 → 插件：内置模块 / 外置插件 / 资源来源 三个子页签。 */
+  const [pluginPane, setPluginPane] = useState<PluginPaneTab>("builtin");
 
   useEffect(() => {
     if (!client) {
@@ -4417,14 +4421,6 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
         if (typeof upObj?.autoCheck === "boolean") setAutoUpdate(upObj.autoCheck);
         const se = snap.searchEngine;
         if (typeof se === "string" && se) setSearchEngine(se);
-      })
-      .catch(() => {});
-    client
-      .getJson<{ packs?: Array<{ id: string; name?: string; version?: string }> }>("/api/ai/packs")
-      .then((res) => {
-        if (!cancelled && Array.isArray(res.packs)) {
-          setPacks(res.packs);
-        }
       })
       .catch(() => {});
     return () => {
@@ -4657,8 +4653,33 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
         <h2>插件</h2>
       </header>
       <div className="lunac-settings-pane__body">
+        <nav className="lunac-settings-chips" role="tablist" aria-label="插件分类">
+          {(
+            [
+              ["builtin", "内置模块"],
+              ["external", "外置插件"],
+              ["sources", "资源来源"],
+            ] as Array<[PluginPaneTab, string]>
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              aria-selected={pluginPane === key}
+              className="lunac-settings-chip"
+              data-active={pluginPane === key ? "true" : "false"}
+              onClick={() => setPluginPane(key)}
+            >
+              {label}
+            </button>
+          ))}
+        </nav>
+
+        {pluginPane === "builtin" ? (
         <div className="lunac-settings-group">
-          <div className="lunac-settings-group__title">内置模块</div>
+          <div className="lunac-settings-group__title">
+            内置模块（{BUILTIN_PLUGINS.filter((p) => p.windowTarget !== "settings").length}）
+          </div>
           {BUILTIN_PLUGINS.filter((p) => p.windowTarget !== "settings").map((plugin) => (
             <div key={plugin.id} className="lunac-settings-row">
               <span className="lunac-settings-row__meta">
@@ -4675,34 +4696,13 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
             </div>
           ))}
         </div>
-        <div className="lunac-settings-group">
-          <div className="lunac-settings-group__title">能力市场与已安装能力包（{packs.length}）</div>
-          <div className="lunac-settings-row">
-            <span className="lunac-settings-row__meta">
-              <span className="lunac-settings-row__label">能力市场</span>
-              <span className="lunac-settings-row__desc">镜像竞速安装插件、技能包与外部依赖</span>
-            </span>
-            <button
-              type="button"
-              className="lunac-btn"
-              onClick={() => window.lunac?.openWindow("plugin:market").catch(() => {})}
-            >
-              打开市场
-            </button>
-          </div>
-          {packs.length === 0 ? (
-            <div className="lunac-settings-note">暂无外部能力包。</div>
-          ) : (
-            packs.map((pack) => (
-              <div key={pack.id} className="lunac-settings-row">
-                <span className="lunac-settings-row__meta">
-                  <span className="lunac-settings-row__label">{pack.name ?? pack.id}</span>
-                  <span className="lunac-settings-row__desc">{pack.version ?? "local"}</span>
-                </span>
-              </div>
-            ))
-          )}
-        </div>
+        ) : (
+          // The market never opens a second window any more: it renders inline
+          // and keeps `plugin:market` routed for external hand-offs.
+          <Suspense fallback={<WindowLoading />}>
+            <MarketWindow embedded initialTab={pluginPane === "sources" ? "sources" : "plugins"} />
+          </Suspense>
+        )}
       </div>
     </section>
   );
