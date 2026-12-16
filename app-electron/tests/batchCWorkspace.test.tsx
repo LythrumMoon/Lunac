@@ -10,6 +10,20 @@ import type { WorkspaceProject } from "../src/renderer/windows/preview/Workspace
 
 afterEach(cleanup);
 
+/**
+ * The preview's top-left actions live in two dropdown groups (文件 / 面板).
+ * Open the group, then click the row: what a user does.
+ */
+function pickPreviewAction(item: string, group: "文件" | "面板" = "文件"): HTMLElement {
+  const trigger = screen.getByRole("button", { name: group });
+  if (trigger.getAttribute("aria-expanded") !== "true") {
+    fireEvent.click(trigger);
+  }
+  return within(screen.getByRole("menu", { name: group })).getByRole("menuitem", {
+    name: item,
+  });
+}
+
 const projects: WorkspaceProject[] = [
   {
     id: "p1",
@@ -62,7 +76,7 @@ describe("Batch C P1 unified preview top bar", () => {
     // The preview's own 40px top row holds the three actions + search.
     const top = preview.querySelector(".lunac-preview-panel__top");
     expect(top).not.toBeNull();
-    for (const name of ["文件树", "终端", "计算机使用"]) {
+    for (const name of ["文件", "面板"]) {
       expect(within(top as HTMLElement).getByRole("button", { name })).toBeTruthy();
     }
     expect(within(top as HTMLElement).queryByRole("button", { name: "侧栏" })).toBeNull();
@@ -86,7 +100,7 @@ describe("Batch C P2 workspace tree, tabs and terminal drawer", () => {
 
   it("keeps the editor visible and opens a multi-tab bottom terminal drawer", () => {
     render(<PreviewPanel projects={projects} storageKey={null} />);
-    fireEvent.click(screen.getByRole("button", { name: "终端" }));
+    fireEvent.click(pickPreviewAction("终端"));
 
     expect(screen.queryByRole("tab", { name: "终端" })).toBeNull();
     expect(document.querySelector(".lunac-preview-terminal")).not.toBeNull();
@@ -105,7 +119,7 @@ describe("Batch C P2 workspace tree, tabs and terminal drawer", () => {
     fireEvent.click(screen.getByRole("button", { name: "关闭终端面板" }));
     expect(document.querySelector(".lunac-preview-terminal")).toBeNull();
     // Terminals survive closing the drawer; the toolbar re-opens them.
-    fireEvent.click(screen.getByRole("button", { name: "终端" }));
+    fireEvent.click(pickPreviewAction("终端"));
     expect(document.querySelector(".lunac-preview-terminal")).not.toBeNull();
   });
 });

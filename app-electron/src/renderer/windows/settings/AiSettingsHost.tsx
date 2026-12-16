@@ -616,22 +616,25 @@ export function AiSettingsHost({
     [client],
   );
 
-  const updatePricing = useCallback(
-    async (agent: boolean) => {
-      if (!client) {
-        return;
-      }
-      await client.postJson(agent ? "/api/ai/pricing/agent" : "/api/ai/pricing/silent");
-      await loadPricing();
-    },
-    [client, loadPricing],
-  );
-
-  const openPricing = useCallback(() => {
-    if (client && pricing.path) {
-      void client.coreLaunch(pricing.path).catch(() => undefined);
+  /** 合并后的单一「更新价格」：静默子 Agent 联网核对官方定价，写完再刷新价表。 */
+  const updatePricing = useCallback(async () => {
+    if (!client) {
+      return;
     }
-  }, [client, pricing.path]);
+    await client.postJson("/api/ai/pricing/agent");
+    await loadPricing();
+  }, [client, loadPricing]);
+
+  /** 先确保 `pricing.json` 已落盘，再交给系统 shell 打开。 */
+  const openPricing = useCallback(() => {
+    if (!client) {
+      return;
+    }
+    void client
+      .postJson("/api/ai/pricing/open")
+      .catch(() => undefined)
+      .then(() => loadPricing());
+  }, [client, loadPricing]);
 
   const approveProposal = useCallback(
     async (id: string) => {
@@ -779,8 +782,7 @@ export function AiSettingsHost({
         onRangeChange: setUsageRange,
         modelFilter: usageModel,
         onModelFilterChange: setUsageModel,
-        onUpdatePricing: () => updatePricing(false),
-        onAgentPricing: () => updatePricing(true),
+        onUpdatePricing: updatePricing,
         onOpenPricing: openPricing,
       }}
       mindPane={{

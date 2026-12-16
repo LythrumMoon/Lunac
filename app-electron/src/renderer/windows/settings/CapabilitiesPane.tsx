@@ -349,7 +349,7 @@ function AbilitiesTab({
         </ul>
       )}
       <p className="lunac-settings-hint">
-        能力包把工具 / 技能 / 应用适配器一键装进认知图谱，装错 = 信任谁。
+        能力包 = 工具 + 技能 + 适配器。
       </p>
       {extensionsDir ? <div className="lunac-settings-path">{extensionsDir}</div> : null}
 

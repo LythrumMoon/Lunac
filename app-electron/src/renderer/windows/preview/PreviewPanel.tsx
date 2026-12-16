@@ -5,6 +5,7 @@
  */
 
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -13,7 +14,6 @@ import {
   type ReactNode,
 } from "react";
 
-import { HoverRevealButton } from "../../components/HoverRevealButton";
 import { daemonPostJson } from "../../api/daemonBridge";
 import {
   UniversalSearch,
@@ -78,13 +78,31 @@ import { TextFilePreview } from "./TextFilePreview";
 
 export type PreviewAction =
   | "file"
-  | "file-ops"
   | "terminal"
   | "session"
   | "session-tree"
   | "side-chat"
   | "context"
   | "worktrees";
+
+/**
+ * Preview surface a tool call pulls out. `files` means "show the file tree", the
+ * other two switch to their own tab / drawer.
+ */
+export type PreviewAutoSurface = "computer-use" | "terminal" | "files";
+
+/** The two top-left dropdown groups. Every action lives in exactly one of them. */
+export type PreviewMenuGroup = "files" | "panels";
+
+export const PREVIEW_MENU_LABELS: Record<PreviewMenuGroup, string> = {
+  files: "文件",
+  panels: "面板",
+};
+
+export const PREVIEW_MENU_ACTIONS: Record<PreviewMenuGroup, readonly PreviewAction[]> = {
+  files: ["file", "terminal"],
+  panels: ["session", "session-tree", "worktrees", "side-chat", "context"],
+};
 
 export const DEFAULT_PREVIEW_STORAGE_KEY = "lunac.preview.state";
 export const PREVIEW_TREE_WIDTH_KEY = "lunac.preview.treeWidth";
@@ -449,6 +467,11 @@ export interface PreviewPanelProps {
   context?: ContextTabData;
   /** Bumped by the composer's right hover capsule to open 上下文. */
   contextTabRequest?: { nonce?: number };
+  /**
+   * 调用工具时自动拉出预览工作区: the surface a tool call needs, already
+   * de-duplicated by the host's nonce. `files` also carries the written path.
+   */
+  autoOpen?: { surface: PreviewAutoSurface; path?: string; nonce: number } | null;
   /** M9: current session's subagent worktree rows and merge metrics. */
   worktrees?: readonly SubagentWorktreeItem[];
   worktreeMetrics?: WorktreeMetricsSnapshot | null;
@@ -502,14 +525,6 @@ function ActionIcon({ action }: { action: PreviewAction }) {
       <>
         <path d="M3 7.5A1.5 1.5 0 0 1 4.5 6h4l1.8 2.2h8.7A1.5 1.5 0 0 1 20.5 9.7v8.3a1.5 1.5 0 0 1-1.5 1.5H4.5A1.5 1.5 0 0 1 3 18z" />
         <path d="M3 10.5h17.5" />
-      </>
-    ),
-    "file-ops": (
-      <>
-        <path d="M6 3.5h7l5 5v12H6z" />
-        <path d="M13 3.5v5h5" />
-        <path d="M12 12v5" />
-        <path d="M9.5 14.5h5" />
       </>
     ),
     terminal: (
@@ -579,7 +594,6 @@ function ActionIcon({ action }: { action: PreviewAction }) {
 
 const ACTION_LABELS: Record<PreviewAction, string> = {
   file: "文件树",
-  "file-ops": "文件操作",
   terminal: "终端",
   session: "计算机使用",
   "session-tree": "会话摘要",
@@ -587,6 +601,41 @@ const ACTION_LABELS: Record<PreviewAction, string> = {
   context: "上下文",
   worktrees: "并行",
 };
+
+/** Icon for a top-left dropdown group (SVG only, never an emoji). */
+function MenuGroupIcon({ group }: { group: PreviewMenuGroup }) {
+  const paths: Record<PreviewMenuGroup, ReactNode> = {
+    files: (
+      <>
+        <path d="M3 7.5A1.5 1.5 0 0 1 4.5 6h4l1.8 2.2h8.7A1.5 1.5 0 0 1 20.5 9.7v8.3a1.5 1.5 0 0 1-1.5 1.5H4.5A1.5 1.5 0 0 1 3 18z" />
+        <path d="M3 10.5h17.5" />
+      </>
+    ),
+    panels: (
+      <>
+        <rect x="3" y="4.5" width="18" height="15" rx="2" />
+        <path d="M3 9.5h18" />
+        <path d="M10 9.5v10" />
+      </>
+    ),
+  };
+  return (
+    <svg
+      className="lunac-preview-menu__trigger-icon"
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {paths[group]}
+    </svg>
+  );
+}
 
 /** Daemon POST for the file-operation menu, loopback handshake aware. */
 async function postDaemon(route: string, body: Record<string, unknown>): Promise<void> {
@@ -632,6 +681,7 @@ export function PreviewPanel({
   computerUse,
   context,
   contextTabRequest,
+  autoOpen = null,
   worktrees = [],
   worktreeMetrics = null,
   worktreeLoading = false,
@@ -669,7 +719,9 @@ export function PreviewPanel({
 
   const [tabs, setTabs] = useState<PreviewTab[]>(bootstrap.current.tabs);
   const [activeId, setActiveId] = useState(bootstrap.current.active);
-  const [menu, setMenu] = useState<PreviewAction | null>(null);
+  /** Which top-left group dropdown is open. One at a time, click again closes. */
+  const [openMenu, setOpenMenu] = useState<PreviewMenuGroup | null>(null);
+  const menuGroupRef = useRef<HTMLDivElement>(null);
   const [sidebarVisible, setSidebarVisible] = useState(defaultSidebarVisible);
   const [treeWidth, setTreeWidth] = useState(readStoredTreeWidth);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -806,7 +858,6 @@ export function PreviewPanel({
     if (!projectRoot || isPathInsideRoot(path, projectRoot)) {
       onOpenFile?.(path);
     }
-    setMenu(null);
   };
 
   // Bug 10: an AI file write focuses that file in the workspace tab. The
@@ -842,7 +893,6 @@ export function PreviewPanel({
     if (text) {
       setSideChatPending(text);
     }
-    setMenu(null);
     setTabs((current) => visiblePreviewTabs(withSideChatTab(current)));
     setActiveId(SIDE_CHAT_TAB.id);
   };
@@ -852,7 +902,6 @@ export function PreviewPanel({
    * when it is already open, never duplicated.
    */
   const openComputerUse = () => {
-    setMenu(null);
     setTabs((current) => visiblePreviewTabs(withComputerUseTab(current)));
     setActiveId(COMPUTER_USE_TAB.id);
   };
@@ -862,7 +911,6 @@ export function PreviewPanel({
    * reused, so repeated requests simply focus it again.
    */
   const openContextTab = () => {
-    setMenu(null);
     setTabs((current) => visiblePreviewTabs(withContextTab(current)));
     setActiveId(CONTEXT_TAB.id);
   };
@@ -872,7 +920,6 @@ export function PreviewPanel({
    * also refreshes the daemon snapshot so the counters are never stale.
    */
   const openWorktreeTab = () => {
-    setMenu(null);
     setTabs((current) => visiblePreviewTabs(withWorktreeTab(current)));
     setActiveId(WORKTREE_TAB.id);
     onRefreshWorktrees?.();
@@ -883,7 +930,6 @@ export function PreviewPanel({
    * focus the existing one instead of growing a second copy.
    */
   const openSessionTreeTab = () => {
-    setMenu(null);
     setTabs((current) => visiblePreviewTabs(withSessionTreeTab(current)));
     setActiveId(SESSION_TREE_TAB.id);
   };
@@ -898,6 +944,34 @@ export function PreviewPanel({
     openContextTab();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [contextTabRequest?.nonce]);
+
+  /**
+   * Clicking anywhere outside the group row folds the dropdown back up. The
+   * trigger itself is inside the row, so its own click never double-fires this.
+   */
+  useEffect(() => {
+    if (!openMenu) {
+      return;
+    }
+    const onPointerDown = (event: Event) => {
+      const row = menuGroupRef.current;
+      if (row && event.target instanceof Node && row.contains(event.target)) {
+        return;
+      }
+      setOpenMenu(null);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onEscape);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onEscape);
+    };
+    function onEscape(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        setOpenMenu(null);
+      }
+    }
+  }, [openMenu]);
 
   const openSideChatRef = useRef(openSideChat);
   openSideChatRef.current = openSideChat;
@@ -924,7 +998,6 @@ export function PreviewPanel({
     setActiveTerminalId(tab.id);
     setTerminalOpen(true);
     onOpenTerminal?.();
-    setMenu(null);
   };
 
   const openUrlTab = (url: string) => {
@@ -938,6 +1011,82 @@ export function PreviewPanel({
     );
     setActiveId(id);
   };
+
+  /**
+   * 调用工具时自动拉出预览工作区: the host asks for one surface per tool call.
+   * `computer-use` focuses 计算机会话, `terminal` opens the terminal drawer and
+   * `files` shows the file tree with the file the tool just wrote.
+   */
+  const autoOpenRef = useRef(0);
+  useEffect(() => {
+    const nonce = autoOpen?.nonce ?? 0;
+    if (!autoOpen || nonce <= autoOpenRef.current) {
+      return;
+    }
+    autoOpenRef.current = nonce;
+    if (autoOpen.surface === "computer-use") {
+      openComputerUse();
+      return;
+    }
+    if (autoOpen.surface === "terminal") {
+      openTerminal();
+      return;
+    }
+    setSidebarVisible(true);
+    if (autoOpen.path) {
+      openFile(autoOpen.path);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoOpen?.nonce]);
+
+  /**
+   * Legacy sessions stored a bare file name (`petWindow.ts`) in `modifiedFiles`,
+   * which can never be read on its own. When the direct read fails, match the
+   * name against every path the workspace already knows — session files, the
+   * loaded directory listing and the open tabs — and hand back the real one.
+   */
+  const resolveBareFileName = useCallback(
+    async (bare: string): Promise<string | null> => {
+      const name = bare.trim().replace(/\\/g, "/").split("/").pop() ?? "";
+      if (!name || name.includes("/")) {
+        return null;
+      }
+      const wanted = name.toLowerCase();
+      const sameName = (candidate: string) =>
+        (candidate.replace(/\\/g, "/").split("/").pop() ?? "").toLowerCase() === wanted;
+      const known: string[] = [];
+      for (const project of projects) {
+        for (const session of project.sessions) {
+          for (const file of session.files) {
+            known.push(file.path);
+          }
+        }
+      }
+      // change_review rows always carry the real path; they are the sharpest
+      // source for a bare name like `petWindow.ts`.
+      for (const hunk of searchHunks ?? []) {
+        known.push(hunk.path);
+      }
+      const hit = known.find(sameName);
+      if (hit) {
+        return hit;
+      }
+      // Nothing in the session list: walk the workspace root one level deep.
+      if (loadDirectory && workspaceRoot) {
+        try {
+          const entries = await loadDirectory(workspaceRoot);
+          const direct = entries.find((entry) => !entry.isDir && sameName(entry.path));
+          if (direct) {
+            return direct.path;
+          }
+        } catch {
+          // A missing / unreadable root simply means no fallback is available.
+        }
+      }
+      return null;
+    },
+    [projects, loadDirectory, workspaceRoot, searchHunks],
+  );
 
   /**
    * Routes one typed card target. Directories stay inside the tree (expanded +
@@ -1262,112 +1411,272 @@ export function PreviewPanel({
     }
   };
 
-  const actionButton = (action: PreviewAction) => {
-    if (action === "side-chat" && !sideChat) {
+  /**
+   * One top-left dropdown group. The button and its panel are welded into one
+   * shape: the button's bottom highlight line becomes the seam, the panel
+   * carries `margin-top: -1px` and square top corners, so opening it never
+   * covers the button itself (clicking the button again closes it).
+   */
+  const menuGroup = (group: PreviewMenuGroup) => {
+    const actions = PREVIEW_MENU_ACTIONS[group].filter(
+      (action) => action !== "side-chat" || Boolean(sideChat),
+    );
+    if (actions.length === 0) {
       return null;
     }
-    // 文件树 toggles the sidebar rail instead of opening a dropdown.
-    if (action === "file") {
-      return (
-        <div className="lunac-preview-panel__action" key={action}>
-          <HoverRevealButton
-            icon={<ActionIcon action={action} />}
-            label={ACTION_LABELS[action]}
-            tooltip={ACTION_LABELS[action]}
-            active={sidebarVisible}
-            onPressed={() => {
-              setSidebarVisible((value) => !value);
-              setMenu(null);
-            }}
-          />
-        </div>
-      );
-    }
-    if (action === "context") {
-      return (
-        <div className="lunac-preview-panel__action" key={action}>
-          <HoverRevealButton
-            icon={<ActionIcon action={action} />}
-            label={ACTION_LABELS[action]}
-            tooltip={ACTION_LABELS[action]}
-            active={activeTab.kind === "context"}
-            onPressed={openContextTab}
-          />
-        </div>
-      );
-    }
-    if (action === "worktrees") {
-      return (
-        <div className="lunac-preview-panel__action" key={action}>
-          <HoverRevealButton
-            icon={<ActionIcon action={action} />}
-            label={ACTION_LABELS[action]}
-            tooltip={ACTION_LABELS[action]}
-            active={worktreeActive}
-            onPressed={openWorktreeTab}
-          />
-          {worktreeBadgeCount > 0 ? (
+    const open = openMenu === group;
+    const label = PREVIEW_MENU_LABELS[group];
+    return (
+      <div
+        className="lunac-preview-menu"
+        data-group={group}
+        data-open={open ? "true" : "false"}
+        key={group}
+      >
+        <button
+          type="button"
+          className="lunac-preview-menu__trigger"
+          aria-label={label}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          title={label}
+          onClick={() => setOpenMenu((current) => (current === group ? null : group))}
+        >
+          <MenuGroupIcon group={group} />
+          <span className="lunac-preview-menu__trigger-label">{label}</span>
+          {group === "panels" && worktreeBadgeCount > 0 ? (
             <span
-              className="lunac-preview-panel__action-badge"
+              className="lunac-preview-menu__badge"
               data-testid="worktree-badge"
               title={`${worktreeRunningCount} 个运行中 · ${worktreeConflictCount} 个冲突`}
             >
               {worktreeBadgeCount}
             </span>
           ) : null}
-        </div>
-      );
-    }
-    if (action === "session-tree") {
-      return (
-        <div className="lunac-preview-panel__action" key={action}>
-          <HoverRevealButton
-            icon={<ActionIcon action={action} />}
-            label={ACTION_LABELS[action]}
-            tooltip={ACTION_LABELS[action]}
-            active={activeTab.kind === "session-tree"}
-            onPressed={openSessionTreeTab}
-          />
-        </div>
-      );
-    }
-    const expanded =
-      action === "terminal"
-        ? terminalVisible
-        : action === "session"
-          ? computerUseActive
-          : action === "side-chat"
-            ? sideChatOpen
-            : menu === action;
-    const onPressed = () => {
-      if (action === "terminal") {
-        toggleTerminal();
-        return;
-      }
-      if (action === "session") {
-        openComputerUse();
-        return;
-      }
-      if (action === "side-chat") {
-        if (sideChatOpen) {
-          closeTab(SIDE_CHAT_TAB.id);
-        } else {
-          openSideChat();
-        }
-        return;
-      }
-      setMenu((current) => (current === action ? null : action));
-    };
-    return (
-      <div className="lunac-preview-panel__action" key={action}>
-        <HoverRevealButton
-          icon={<ActionIcon action={action} />}
-          label={ACTION_LABELS[action]}
-          tooltip={ACTION_LABELS[action]}
-          active={expanded}
-          onPressed={onPressed}
-        />
+          <svg
+            className="lunac-preview-menu__caret"
+            width="10"
+            height="10"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M6 9.5l6 6 6-6" />
+          </svg>
+        </button>
+        {open ? (
+          <div
+            className="lunac-preview-menu__panel"
+            role="menu"
+            aria-label={label}
+            data-testid={`preview-menu-${group}`}
+          >
+            {actions.map((action) => {
+              const item = menuItem(action);
+              return item ? (
+                <div className="lunac-preview-menu__row" key={action}>
+                  {item}
+                </div>
+              ) : null;
+            })}
+            {group === "files" ? fileOpsPanel() : null}
+          </div>
+        ) : null}
       </div>
+    );
+  };
+
+  /**
+   * 文件操作 sub-list, rendered inside the 文件 dropdown so it can never cover
+   * the button that opened it. Each row acts and folds the menu back up.
+   */
+  const fileOpsPanel = () => (
+    <div className="lunac-preview-menu__sublist" data-testid="preview-file-ops-menu">
+      <button
+        type="button"
+        role="menuitem"
+        className="lunac-preview-menu__item"
+        onClick={() => {
+          const base = parentDirectory(activeTab.target || projectRoot || "");
+          const name = window.prompt("新文件名", "untitled.txt");
+          const clean = name?.trim();
+          setOpenMenu(null);
+          if (!clean) {
+            return;
+          }
+          const target = base ? `${base}/${clean}` : clean;
+          void postDaemon("/api/core/fs/write", { path: target, content: "" })
+            .catch(() => {})
+            .then(() => {
+              setTreeReloadToken((token) => token + 1);
+              openFile(target);
+            });
+        }}
+      >
+        <span className="lunac-preview-menu__item-icon" aria-hidden="true">
+          <ActionIcon action="file" />
+        </span>
+        <span className="lunac-preview-menu__item-label">新建文件</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className="lunac-preview-menu__item"
+        onClick={() => {
+          setOpenMenu(null);
+          openFile(activeTab.target || "");
+        }}
+      >
+        <span className="lunac-preview-menu__item-icon" aria-hidden="true">
+          <ActionIcon action="file" />
+        </span>
+        <span className="lunac-preview-menu__item-label">保存</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className="lunac-preview-menu__item"
+        onClick={() => {
+          setOpenMenu(null);
+          setTreeReloadToken((token) => token + 1);
+        }}
+      >
+        <span className="lunac-preview-menu__item-icon" aria-hidden="true">
+          <ActionIcon action="file" />
+        </span>
+        <span className="lunac-preview-menu__item-label">刷新</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className="lunac-preview-menu__item"
+        disabled={!activeTab.target}
+        onClick={() => {
+          setOpenMenu(null);
+          openFile(activeTab.target || "");
+        }}
+      >
+        <span className="lunac-preview-menu__item-icon" aria-hidden="true">
+          <ActionIcon action="file" />
+        </span>
+        <span className="lunac-preview-menu__item-label">定位当前文件</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className="lunac-preview-menu__item"
+        disabled={!activeTab.target}
+        onClick={() => {
+          setOpenMenu(null);
+          revealPath(activeTab.target || "");
+        }}
+      >
+        <span className="lunac-preview-menu__item-icon" aria-hidden="true">
+          <ActionIcon action="file" />
+        </span>
+        <span className="lunac-preview-menu__item-label">在资源管理器中打开</span>
+      </button>
+    </div>
+  );
+
+  /**
+   * One dropdown row: SVG icon + short label, plus an active indicator. Every
+   * item performs its action and closes the menu — no state can stay stuck open
+   * behind the button the user just pressed.
+   */
+  const menuItem = (action: PreviewAction) => {
+    const active =
+      action === "file"
+        ? sidebarVisible
+        : action === "terminal"
+          ? terminalVisible
+          : action === "session"
+            ? computerUseActive
+            : action === "session-tree"
+              ? activeTab.kind === "session-tree"
+              : action === "worktrees"
+                ? worktreeActive
+                : action === "side-chat"
+                  ? sideChatOpen
+                  : activeTab.kind === "context";
+    const close = () => setOpenMenu(null);
+    const onSelect = () => {
+      switch (action) {
+        case "file":
+          setSidebarVisible((value) => !value);
+          break;
+        case "terminal":
+          toggleTerminal();
+          break;
+        case "session":
+          openComputerUse();
+          break;
+        case "session-tree":
+          openSessionTreeTab();
+          break;
+        case "worktrees":
+          openWorktreeTab();
+          break;
+        case "side-chat":
+          if (sideChatOpen) {
+            closeTab(SIDE_CHAT_TAB.id);
+          } else {
+            openSideChat();
+          }
+          break;
+        case "context":
+          openContextTab();
+          break;
+      }
+      close();
+    };
+    const badge =
+      action === "worktrees" && worktreeBadgeCount > 0 ? (
+        <span
+          className="lunac-preview-menu__badge"
+          data-testid="worktree-badge-item"
+          title={`${worktreeRunningCount} 个运行中 · ${worktreeConflictCount} 个冲突`}
+        >
+          {worktreeBadgeCount}
+        </span>
+      ) : null;
+    return (
+      <button
+        type="button"
+        role="menuitem"
+        className="lunac-preview-menu__item"
+        aria-label={ACTION_LABELS[action]}
+        aria-current={active ? "true" : undefined}
+        data-active={active ? "true" : "false"}
+        data-action={action}
+        onClick={onSelect}
+      >
+        <span className="lunac-preview-menu__item-icon" aria-hidden="true">
+          <ActionIcon action={action} />
+        </span>
+        <span className="lunac-preview-menu__item-label">{ACTION_LABELS[action]}</span>
+        {badge}
+        <span className="lunac-preview-menu__item-check" aria-hidden="true">
+          {active ? (
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M5 12.5l4.5 4.5L19 7" />
+            </svg>
+          ) : null}
+        </span>
+      </button>
     );
   };
 
@@ -1410,19 +1719,8 @@ export function PreviewPanel({
       data-sidebar={sidebarVisible ? "true" : "false"}
     >
       <header className="lunac-preview-panel__top">
-        <div className="lunac-preview-panel__actions">
-          {(
-            [
-              "file",
-              "file-ops",
-              "terminal",
-              "session",
-              "session-tree",
-              "side-chat",
-              "context",
-              "worktrees",
-            ] as PreviewAction[]
-          ).map(actionButton)}
+        <div className="lunac-preview-panel__actions" ref={menuGroupRef}>
+          {(["files", "panels"] as PreviewMenuGroup[]).map(menuGroup)}
         </div>
         <div className="lunac-preview-panel__search">
           <UniversalSearchTrigger
@@ -1433,80 +1731,6 @@ export function PreviewPanel({
         </div>
         <div className="lunac-preview-panel__top-tail" aria-hidden="true" />
       </header>
-
-      {menu === "file-ops" ? (
-        <div className="lunac-context-menu" role="menu" data-testid="preview-file-ops-menu">
-          <button
-            type="button"
-            role="menuitem"
-            className="lunac-context-menu__item"
-            onClick={() => {
-              const base = parentDirectory(activeTab.target || projectRoot || "");
-              const name = window.prompt("新文件名", "untitled.txt");
-              const clean = name?.trim();
-              setMenu(null);
-              if (!clean) {
-                return;
-              }
-              const target = base ? `${base}/${clean}` : clean;
-              void postDaemon("/api/core/fs/write", { path: target, content: "" })
-                .catch(() => {})
-                .then(() => {
-                  setTreeReloadToken((token) => token + 1);
-                  openFile(target);
-                });
-            }}
-          >
-            新建文件
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="lunac-context-menu__item"
-            onClick={() => {
-              setMenu(null);
-              openFile(activeTab.target || "");
-            }}
-          >
-            保存
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="lunac-context-menu__item"
-            onClick={() => {
-              setMenu(null);
-              setTreeReloadToken((token) => token + 1);
-            }}
-          >
-            刷新
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="lunac-context-menu__item"
-            disabled={!activeTab.target}
-            onClick={() => {
-              setMenu(null);
-              openFile(activeTab.target || "");
-            }}
-          >
-            定位当前文件
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="lunac-context-menu__item"
-            disabled={!activeTab.target}
-            onClick={() => {
-              setMenu(null);
-              revealPath(activeTab.target || "");
-            }}
-          >
-            在资源管理器中打开
-          </button>
-        </div>
-      ) : null}
 
       <div className="lunac-preview-panel__body">
         {sidebarVisible ? (
@@ -1570,7 +1794,6 @@ export function PreviewPanel({
               activeTabId={activeId}
               onSelect={(id) => {
                 setActiveId(id);
-                setMenu(null);
               }}
               onClose={closeTab}
               onReorder={reorder}
@@ -1679,7 +1902,26 @@ export function PreviewPanel({
                   }}
                 />
               ) : activeTab.kind === "file" && activeTab.target ? (
-                <TextFilePreview path={activeTab.target} />
+                <TextFilePreview
+                  path={activeTab.target}
+                  resolvePath={resolveBareFileName}
+                  onResolved={(resolved) => {
+                    // Repair the tab in place so the next open uses the real path.
+                    setTabs((current) =>
+                      current.map((tab) =>
+                        tab.id === activeTab.id && tab.kind === "file"
+                          ? {
+                              ...tab,
+                              id: previewFileTabId(resolved),
+                              target: resolved,
+                              title: tabTitleFromPath(resolved),
+                            }
+                          : tab,
+                      ),
+                    );
+                    setActiveId(previewFileTabId(resolved));
+                  }}
+                />
               ) : (
                 <div className="lunac-preview-panel__file-placeholder">
                   {activeTab.target || activeTab.title}

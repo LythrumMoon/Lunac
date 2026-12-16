@@ -189,6 +189,74 @@ export function isTerminalAgentEvent(ev: Record<string, unknown>): boolean {
 }
 
 /**
+ * Which preview surface a tool invocation needs, or null when it needs none.
+ * `ComputerUse` / `WebBrowser` share the 计算机会话 view, `TerminalStart` the
+ * terminal drawer, and a file tool (`Write` / `Edit` / `ApplyPatch`) the file
+ * tree. One entry point so a tool name can never be spelled twice.
+ */
+export function previewSurfaceForTool(tool: unknown): PreviewAutoSurface | null {
+  const name = typeof tool === "string" ? tool.trim().toLowerCase() : "";
+  if (!name) {
+    return null;
+  }
+  if (name === "computeruse" || name === "computer_use" || name === "webbrowser" || name === "web_browser") {
+    return "computer-use";
+  }
+  if (name === "terminalstart" || name === "terminal_start" || name === "terminal") {
+    return "terminal";
+  }
+  if (name === "write" || name === "edit" || name === "applypatch" || name === "apply_patch") {
+    return "files";
+  }
+  return null;
+}
+
+/**
+ * Every tool invocation name carried by one frame, from the same shapes
+ * `fileChangesForTurn` reads (`assistant` blocks, `stream_event` stubs,
+ * `tool_use` frames).
+ */
+export function toolNamesForTurn(ev: Record<string, unknown>): string[] {
+  const blocks: Record<string, unknown>[] = [];
+  const message =
+    ev.message && typeof ev.message === "object"
+      ? (ev.message as Record<string, unknown>)
+      : null;
+  if (message && Array.isArray(message.content)) {
+    for (const block of message.content) {
+      if (block && typeof block === "object") {
+        blocks.push(block as Record<string, unknown>);
+      }
+    }
+  }
+  const inner =
+    ev.event && typeof ev.event === "object" ? (ev.event as Record<string, unknown>) : null;
+  const startBlock =
+    inner && inner.content_block && typeof inner.content_block === "object"
+      ? (inner.content_block as Record<string, unknown>)
+      : null;
+  if (startBlock) {
+    blocks.push(startBlock);
+  }
+  if (ev.content_block && typeof ev.content_block === "object") {
+    blocks.push(ev.content_block as Record<string, unknown>);
+  }
+  if (ev.type === "tool_use" && typeof ev.name === "string") {
+    blocks.push(ev);
+  }
+  const names: string[] = [];
+  for (const block of blocks) {
+    if (block.type !== "tool_use" && block.type !== "server_tool_use") {
+      continue;
+    }
+    if (typeof block.name === "string" && block.name.trim()) {
+      names.push(block.name.trim());
+    }
+  }
+  return names;
+}
+
+/**
  * `Write` / `Edit` / `ApplyPatch` invocations carried by one frame. Both the
  * `assistant` message blocks and the `stream_event` tool stubs are read, so a
  * write is recorded whichever shape the daemon emits first.
@@ -836,6 +904,7 @@ import {
 import type { CustomLaunchEntry } from "./launcher/customLaunches";
 import type { ComputerUseDataSource, ComputerUseSession } from "./preview/ComputerUsePanel";
 import type {
+  PreviewAutoSurface,
   PreviewSideChatBinding,
   PreviewSideChatRequest,
 } from "./preview/PreviewPanel";
@@ -1914,8 +1983,11 @@ function ChatHost() {
    * reaches the restore helper through a ref instead of a dependency — that
    * helper's identity changes with the running set.
    */
+  /** Preview surface a tool call asks for; see `autoOpenPreview`. */
+  const autoOpenPreviewRef = useRef<
+    ((surface: PreviewAutoSurface, path?: string) => void) | null
+  >(null);
   const restoreSessionTurnsRef = useRef<((id: string, onlyWhenEmpty: boolean) => void) | null>(null);
-
 
   /** Binds a session to a slot in both directions and returns that slot. */
   const bindSessionSlot = useCallback((sessionId: string, slot: string) => {
@@ -2246,6 +2318,51 @@ function ChatHost() {
   );
 
   /**
+   * A bare file name can never be opened: `chat.db` used to store `petWindow.ts`
+   * instead of the path the tool really wrote. When the same turn carries the
+   * full path, rewrite the recorded name to it so the next click works and the
+   * 会话 tree keeps showing the short label while `title` holds the full path.
+   */
+  const upgradeBareModifiedFiles = useCallback(
+    (files: readonly string[], turnFiles: readonly ChangedFile[]): string[] => {
+      if (files.length === 0 && turnFiles.length === 0) {
+        return [];
+      }
+      const fullByBareName = new Map<string, string>();
+      for (const file of turnFiles) {
+        const path = file.path.trim();
+        if (!path) {
+          continue;
+        }
+        const bare = (path.replace(/\\/g, "/").split("/").pop() ?? "").toLowerCase();
+        if (bare && !fullByBareName.has(bare)) {
+          fullByBareName.set(bare, path);
+        }
+      }
+      const resolved: string[] = [];
+      for (const raw of files) {
+        const value = raw.trim();
+        if (!value) {
+          continue;
+        }
+        const isBare = !/[\\/]/.test(value);
+        const upgraded = isBare ? (fullByBareName.get(value.toLowerCase()) ?? value) : value;
+        if (!resolved.some((item) => item.toLowerCase() === upgraded.toLowerCase())) {
+          resolved.push(upgraded);
+        }
+      }
+      for (const file of turnFiles) {
+        const path = file.path.trim();
+        if (path && !resolved.some((item) => item.toLowerCase() === path.toLowerCase())) {
+          resolved.push(path);
+        }
+      }
+      return resolved;
+    },
+    [],
+  );
+
+  /**
    * Whole-session titles: ONE derivation for both surfaces.
    *
    * `SessionSidebar` renders the rail rows and the Preview 会话 tree renders the
@@ -2370,6 +2487,21 @@ function ChatHost() {
   // Bug 10: an AI tool that touches a file (Write / Edit / ApplyPatch /
   // NotebookEdit) expands the Preview workspace and focuses that file.
   const [previewOpen, setPreviewOpen] = useState(false);
+  /**
+   * A tool the agent just ran asks the preview workspace to come out and show
+   * one surface. `nonce` makes the same surface focusable twice in a row.
+   */
+  const [previewAutoOpen, setPreviewAutoOpen] = useState<{
+    surface: PreviewAutoSurface;
+    path?: string;
+    nonce: number;
+  } | null>(null);
+  const previewAutoNonce = useRef(0);
+  /**
+   * The user folded the preview away by hand in THIS turn, so tool calls of the
+   * same turn never pop it back up. A new prompt clears it.
+   */
+  const previewDismissedRef = useRef(false);
   const [previewFocusPath, setPreviewFocusPath] = useState("");
   /**
    * Chat attachment opened as a standalone preview tab. The nonce lets the same
@@ -2432,10 +2564,50 @@ function ChatHost() {
     if (fresh.length === 0) {
       return;
     }
+    // A turn where the user folded the preview away stays folded: this is the
+    // same rule the tool-call auto-open follows.
+    if (previewDismissedRef.current) {
+      return;
+    }
     setPreviewOpen(true);
     window.lunac?.expandChatWindow?.(true)?.catch?.(() => {});
     setPreviewFocusPath(fresh[fresh.length - 1]);
   }, [activeModifiedFiles]);
+
+  /**
+   * The user folded the preview away by hand. Remembered for the rest of this
+   * turn so tool calls never fight the user's own choice.
+   */
+  const onPreviewOpenChange = useCallback((next: boolean) => {
+    setPreviewOpen(next);
+    if (!next) {
+      previewDismissedRef.current = true;
+    }
+  }, []);
+
+  /**
+   * 调用工具时自动拉出预览工作区.
+   *
+   * `ComputerUse` / `WebBrowser` need the 计算机会话 surface, `TerminalStart`
+   * the terminal drawer, and the first file edit needs the file itself. A turn
+   * where the user already folded the preview away stays folded.
+   */
+  const autoOpenPreview = useCallback(
+    (surface: PreviewAutoSurface, path?: string) => {
+      if (previewDismissedRef.current) {
+        return;
+      }
+      setPreviewOpen(true);
+      window.lunac?.expandChatWindow?.(true)?.catch?.(() => {});
+      previewAutoNonce.current += 1;
+      setPreviewAutoOpen({ surface, path, nonce: previewAutoNonce.current });
+      if (path) {
+        setPreviewFocusPath(path);
+      }
+    },
+    [],
+  );
+  autoOpenPreviewRef.current = autoOpenPreview;
 
   const onSearchSelect = useCallback((item: UniversalSearchItem) => {
     if (item.source === "session" && item.sessionId) {
@@ -2491,6 +2663,13 @@ function ChatHost() {
         staged,
       );
       body.status = liveStatus;
+      // A bare name from an old row must be upgraded to the full path the turn
+      // really wrote, otherwise clicking it in the 会话 tree can never open.
+      const stagedFiles = staged.flatMap((turn) => turn.files ?? []);
+      body.modifiedFiles = upgradeBareModifiedFiles(
+        Array.isArray(body.modifiedFiles) ? body.modifiedFiles.map(String) : [],
+        stagedFiles,
+      );
       // `keepalive` so a quit right after the turn's last frame does not cancel
       // the write. The client drops that flag again for a body over the
       // browser's keepalive budget (see `KEEPALIVE_BODY_MAX_BYTES`); the retry
@@ -2506,7 +2685,7 @@ function ChatHost() {
         });
       });
     },
-    [client, sessions, workspacePath],
+    [client, sessions, upgradeBareModifiedFiles, workspacePath],
   );
 
   /**
@@ -3524,6 +3703,21 @@ function ChatHost() {
       // The backend's `usage_delta` uses the short `{in,out,read,create}` shape;
       // expand it before the generic token counter reads long field names.
       setTokenUsage((current) => tokenUsageFromEvent(canonicalUsageEvent(ev), current));
+      // 调用工具时自动拉出预览工作区：ComputerUse / WebBrowser 切计算机会话，
+      // TerminalStart 切终端，文件编辑工具切文件树。本轮用户手动收起过就不再弹。
+      for (const toolName of toolNamesForTurn(ev)) {
+        const surface = previewSurfaceForTool(toolName);
+        if (!surface) {
+          continue;
+        }
+        if (surface === "files") {
+          const changes = fileChangesForTurn(ev);
+          autoOpenPreviewRef.current?.(surface, changes[changes.length - 1]?.path);
+        } else {
+          autoOpenPreviewRef.current?.(surface);
+        }
+        break;
+      }
     }
     // Routing tier + top-level tool count from `system:init`. Kept for every
     // slot, like the prompt-side character counts below.
@@ -3835,6 +4029,9 @@ function ChatHost() {
       if (!prompt) {
         return;
       }
+      // A new turn resets "the user folded the preview away", so工具调用 can pull
+      // it out again. Same round only: this is the only place it clears.
+      previewDismissedRef.current = false;
       const local = resolveLocalSlashCommand(prompt, { turnId: `turn-${Date.now()}` });
       if (local.handled) {
         setValue(local.composer);
@@ -4215,13 +4412,14 @@ function ChatHost() {
           openSideChatWithQuote(selection.excerpt)
         }
         previewOpen={previewOpen}
-        onPreviewOpenChange={setPreviewOpen}
+        onPreviewOpenChange={onPreviewOpenChange}
         preview={
           <PreviewHost
             modifiedFiles={activeModifiedFiles}
             focusPath={previewFocusPath}
             activeWorkspace={workspacePath}
             navigationTarget={previewNavigation}
+            autoOpen={previewAutoOpen}
             externalPath={previewAttachment.path}
             externalRequestId={previewAttachment.nonce}
             projectRoot={workspacePath}
@@ -4377,6 +4575,11 @@ interface PreviewHostProps {
   activeWorkspace?: string;
   /** Wave 5.3 typed card navigation (file / directory / symbol / command / url). */
   navigationTarget?: (CardTarget & { nonce: number }) | null;
+  /**
+   * 调用工具时自动拉出预览工作区: the surface a tool call asked for, with a
+   * nonce so the same surface can be focused twice in one turn.
+   */
+  autoOpen?: { surface: PreviewAutoSurface; path?: string; nonce: number } | null;
   /** Absolute path of a chat attachment opened as its own tab. */
   externalPath?: string;
   externalRequestId?: number;
@@ -4412,6 +4615,7 @@ function PreviewHost({
   focusPath = "",
   activeWorkspace = "",
   navigationTarget = null,
+  autoOpen = null,
   externalPath = "",
   externalRequestId,
   projectRoot = "",
@@ -4654,6 +4858,7 @@ function PreviewHost({
         focusPath={focusPath}
         activeWorkspace={activeWorkspace || projectRoot}
         navigationTarget={navigationTarget}
+        autoOpen={autoOpen}
         externalPath={externalPath}
         externalRequestId={externalRequestId}
         loadDirectory={loadDirectory}

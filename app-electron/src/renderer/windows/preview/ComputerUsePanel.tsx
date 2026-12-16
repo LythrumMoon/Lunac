@@ -5,9 +5,23 @@
  * (status, URL, numbered elements, screenshot) and can pause, take over or
  * close the agent session through the same control queue the Flutter preview
  * used. No local desktop connection is opened by the renderer.
+ *
+ * 人工接管 puts the frame under the user's mouse and keyboard: every click,
+ * keystroke and wheel tick is mapped from the displayed image back to natural
+ * pixels (`naturalWidth` / `naturalHeight`) and queued through
+ * `POST /api/computer-use/control`.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type WheelEvent as ReactWheelEvent,
+} from "react";
 
 export interface ComputerUseElement {
   index?: number;
@@ -15,6 +29,12 @@ export interface ComputerUseElement {
   name?: string;
   tag?: string;
   selector?: string;
+}
+
+/** Viewport size of the frame in natural pixels, when the manifest reports it. */
+export interface ComputerUseViewport {
+  width?: number;
+  height?: number;
 }
 
 export interface ComputerUseSession {
@@ -27,6 +47,7 @@ export interface ComputerUseSession {
   takeover?: boolean;
   framePath?: string;
   elements?: ComputerUseElement[];
+  viewport?: ComputerUseViewport;
   error?: string;
 }
 
@@ -47,6 +68,61 @@ function sessionLabel(session: ComputerUseSession): string {
   return session.title || session.url || session.sessionId;
 }
 
+/** A session that is over (`closed` / `exited` / …) never needs the top row. */
+export function isActiveComputerUseSession(session: ComputerUseSession): boolean {
+  const status = (session.status ?? "").trim().toLowerCase();
+  return status !== "closed" && status !== "exited" && status !== "stopped";
+}
+
+/**
+ * Map a click inside the displayed screenshot back to the natural pixel the
+ * agent's viewport uses. `naturalWidth` / `naturalHeight` come from the <img>
+ * so a scaled-down frame still hits the right control; the result is clamped so
+ * a click on the edge can never land outside the page.
+ */
+export function mapFramePoint(
+  displayed: { x: number; y: number; width: number; height: number },
+  natural: { width: number; height: number },
+): { x: number; y: number } | null {
+  const { x, y, width, height } = displayed;
+  const { width: naturalWidth, height: naturalHeight } = natural;
+  if (
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0 ||
+    !Number.isFinite(naturalWidth) ||
+    !Number.isFinite(naturalHeight) ||
+    naturalWidth <= 0 ||
+    naturalHeight <= 0
+  ) {
+    return null;
+  }
+  const scaleX = naturalWidth / width;
+  const scaleY = naturalHeight / height;
+  return {
+    x: Math.min(naturalWidth, Math.max(0, Math.round(x * scaleX))),
+    y: Math.min(naturalHeight, Math.max(0, Math.round(y * scaleY))),
+  };
+}
+
+/** Keys the agent side understands verbatim; anything else goes as `text`. */
+const NAMED_KEYS = new Set([
+  "Enter",
+  "Escape",
+  "Tab",
+  "Backspace",
+  "Delete",
+  "ArrowUp",
+  "ArrowDown",
+  "ArrowLeft",
+  "ArrowRight",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+]);
+
 export function ComputerUsePanel({
   source,
   refreshMs = 1000,
@@ -59,6 +135,15 @@ export function ComputerUsePanel({
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  /** 已关闭会话折叠开关；默认只看活跃会话。 */
+  const [showClosed, setShowClosed] = useState(false);
+  /** 迷你地址栏内容（随选中会话的 URL 同步，可直接编辑后回车跳转）。 */
+  const [address, setAddress] = useState("");
+  /** Bumped after a control action so the frame re-reads immediately instead of
+   * waiting for the next 350ms tick (接管 must light up on the same click). */
+  const [frameToken, setFrameToken] = useState(0);
+  const frameImgRef = useRef<HTMLImageElement>(null);
+  const frameBoxRef = useRef<HTMLDivElement>(null);
 
   const refresh = useCallback(async () => {
     if (!source) {
@@ -73,7 +158,9 @@ export function ComputerUsePanel({
         if (current && next.some((item) => item.sessionId === current)) {
           return current;
         }
-        return next[0]?.sessionId ?? null;
+        // 默认选中活跃会话，绝不把历史 closed 测试残留顶到画面上。
+        const active = next.find(isActiveComputerUseSession) ?? next[0];
+        return active?.sessionId ?? null;
       });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -124,7 +211,7 @@ export function ComputerUsePanel({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [selected, source]);
+  }, [selected, source, frameToken]);
 
   const sendControl = async (action: Record<string, unknown>) => {
     if (!source?.control || !selected) {
@@ -134,6 +221,9 @@ export function ComputerUsePanel({
     try {
       await source.control(selected, action);
       await refresh();
+      // Re-read the frame right away: 接管 must light up on the same click
+      // instead of 350ms later on the next poll.
+      setFrameToken((token) => token + 1);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -149,6 +239,92 @@ export function ComputerUsePanel({
   const title = frame?.title ?? active?.title ?? selected ?? "";
   const url = frame?.url ?? active?.url ?? "";
 
+  /** 顶栏默认只列活跃会话；已关闭的历史残留折起来按需查看。 */
+  const activeSessions = useMemo(() => sessions.filter(isActiveComputerUseSession), [sessions]);
+  const closedSessions = useMemo(
+    () => sessions.filter((session) => !isActiveComputerUseSession(session)),
+    [sessions],
+  );
+  const listedSessions = showClosed ? [...activeSessions, ...closedSessions] : activeSessions;
+
+  useEffect(() => {
+    setAddress(url);
+  }, [url]);
+
+  /**
+   * 人工接管下把一次画框内点击映射成自然像素坐标后排队。
+   * The frame is scaled to the panel width, so `naturalWidth` is the only
+   * honest source of the page's own coordinate space.
+   */
+  const sendPointer = (
+    kind: "click" | "dblclick" | "contextmenu",
+    event: ReactMouseEvent<HTMLDivElement>,
+  ) => {
+    if (!takeover) {
+      return;
+    }
+    const img = frameImgRef.current;
+    if (!img) {
+      return;
+    }
+    const rect = img.getBoundingClientRect();
+    const point = mapFramePoint(
+      {
+        x: event.clientX - rect.left,
+        y: event.clientY - rect.top,
+        width: rect.width,
+        height: rect.height,
+      },
+      { width: img.naturalWidth, height: img.naturalHeight },
+    );
+    if (!point) {
+      return;
+    }
+    if (kind === "dblclick") {
+      void sendControl({ action: "click", x: point.x, y: point.y, count: 2 });
+      return;
+    }
+    void sendControl({
+      action: "click",
+      x: point.x,
+      y: point.y,
+      button: kind === "contextmenu" ? "right" : "left",
+    });
+  };
+
+  const onFrameWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
+    if (!takeover) {
+      return;
+    }
+    event.preventDefault();
+    void sendControl({
+      action: "scroll",
+      deltaX: Math.round(event.deltaX),
+      deltaY: Math.round(event.deltaY),
+    });
+  };
+
+  const onFrameKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!takeover) {
+      return;
+    }
+    if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      void sendControl({ action: "type", text: event.key });
+      return;
+    }
+    if (NAMED_KEYS.has(event.key) || event.ctrlKey || event.metaKey || event.altKey) {
+      event.preventDefault();
+      const combo = [event.ctrlKey ? "ctrl" : "", event.altKey ? "alt" : "", event.key]
+        .filter(Boolean)
+        .join("+");
+      void sendControl({ action: "key", key: NAMED_KEYS.has(event.key) ? event.key : combo });
+    }
+  };
+
+  const navigate = (action: "navigate" | "back" | "forward" | "reload", target?: string) => {
+    void sendControl(target ? { action, url: target } : { action });
+  };
+
   return (
     <section
       className={className ? `lunac-computer-use ${className}` : "lunac-computer-use"}
@@ -162,6 +338,19 @@ export function ComputerUsePanel({
           {status}
         </span>
         <span className="lunac-computer-use__spacer" />
+        {closedSessions.length > 0 ? (
+          <button
+            type="button"
+            className="lunac-computer-use__button"
+            aria-label={showClosed ? "隐藏已关闭会话" : "显示已关闭会话"}
+            aria-expanded={showClosed}
+            title={showClosed ? "隐藏已关闭会话" : "显示已关闭会话"}
+            data-testid="computer-use-closed-toggle"
+            onClick={() => setShowClosed((value) => !value)}
+          >
+            {showClosed ? "隐藏已关闭" : `已关闭 ${closedSessions.length}`}
+          </button>
+        ) : null}
         <button
           type="button"
           className="lunac-computer-use__button"
@@ -173,9 +362,9 @@ export function ComputerUsePanel({
         </button>
       </header>
 
-      {sessions.length > 0 ? (
+      {listedSessions.length > 0 ? (
         <div className="lunac-computer-use__sessions" role="tablist" aria-label="Computer Use 会话">
-          {sessions.map((session) => (
+          {listedSessions.map((session) => (
             <button
               key={session.sessionId}
               type="button"
@@ -183,6 +372,7 @@ export function ComputerUsePanel({
               aria-selected={session.sessionId === selected}
               className="lunac-computer-use__session"
               data-active={session.sessionId === selected ? "true" : "false"}
+              data-closed={isActiveComputerUseSession(session) ? "false" : "true"}
               title={sessionLabel(session)}
               onClick={() => setSelected(session.sessionId)}
             >
@@ -227,6 +417,7 @@ export function ComputerUsePanel({
                 type="button"
                 className="lunac-computer-use__button"
                 aria-label={takeover ? "释放接管" : "人工接管"}
+                aria-pressed={takeover}
                 disabled={busy || !source?.control}
                 onClick={() => void sendControl({ action: takeover ? "release" : "takeover" })}
               >
@@ -244,9 +435,119 @@ export function ComputerUsePanel({
             </div>
           </div>
 
-          <div className="lunac-computer-use__frame">
+          <div className="lunac-computer-use__nav" data-testid="computer-use-nav">
+            <button
+              type="button"
+              className="lunac-computer-use__nav-button"
+              aria-label="后退"
+              title="后退"
+              disabled={busy || !source?.control}
+              onClick={() => navigate("back")}
+            >
+              <svg
+                width="13"
+                height="13"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M15 6l-6 6 6 6" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="lunac-computer-use__nav-button"
+              aria-label="前进"
+              title="前进"
+              disabled={busy || !source?.control}
+              onClick={() => navigate("forward")}
+            >
+              <svg
+                width="13"
+                height="13"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M9 6l6 6-6 6" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="lunac-computer-use__nav-button"
+              aria-label="刷新页面"
+              title="刷新页面"
+              disabled={busy || !source?.control}
+              onClick={() => navigate("reload")}
+            >
+              <svg
+                width="13"
+                height="13"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M20 12a8 8 0 1 1-2.6-5.9" />
+                <path d="M20 4.5V10h-5.3" />
+              </svg>
+            </button>
+            <input
+              className="lunac-computer-use__address"
+              data-testid="computer-use-address"
+              aria-label="地址"
+              type="text"
+              value={address}
+              spellCheck={false}
+              placeholder="输入地址后回车"
+              onChange={(event) => setAddress(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key !== "Enter") {
+                  return;
+                }
+                const target = address.trim();
+                if (target) {
+                  navigate("navigate", target);
+                }
+              }}
+            />
+          </div>
+
+          <div
+            className="lunac-computer-use__frame"
+            data-takeover={takeover ? "true" : "false"}
+            data-testid="computer-use-frame"
+            ref={frameBoxRef}
+            tabIndex={takeover ? 0 : -1}
+            onClick={(event) => sendPointer("click", event)}
+            onDoubleClick={(event) => sendPointer("dblclick", event)}
+            onContextMenu={(event) => {
+              if (takeover) {
+                event.preventDefault();
+              }
+              sendPointer("contextmenu", event);
+            }}
+            onWheel={onFrameWheel}
+            onKeyDown={onFrameKeyDown}
+          >
+            {takeover ? (
+              <div className="lunac-computer-use__takeover-bar" role="status">
+                人工接管中 · 点击画面即可操作
+              </div>
+            ) : null}
             {image ? (
-              <img src={image} alt="Computer Use 截图" />
+              <img ref={frameImgRef} src={image} alt="Computer Use 截图" draggable={false} />
             ) : (
               <div className="lunac-computer-use__frame-empty">
                 等待截图...

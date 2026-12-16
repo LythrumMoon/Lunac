@@ -9,7 +9,7 @@
  * content when Monaco cannot load.
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { daemonPostJson } from "../../api/daemonBridge";
 import { MonacoFileView } from "./MonacoFileView";
 
@@ -54,7 +54,7 @@ function fileNameOf(path: string): string {
 
 type LoadState =
   | { status: "loading" }
-  | { status: "ready"; text: string; size: number; truncated: boolean }
+  | { status: "ready"; path: string; text: string; size: number; truncated: boolean }
   | { status: "notice"; message: string };
 
 export interface TextFilePreviewProps {
@@ -62,14 +62,36 @@ export interface TextFilePreviewProps {
   className?: string;
   /** Injected reader (tests / hosts without the preload bridge). */
   readFile?: FileTextReader;
+  /**
+   * Legacy `modifiedFiles` rows stored a bare file name (`petWindow.ts`).
+   * Reading those fails, so the panel asks the host for the real path once and
+   * retries before it reports the file as missing.
+   */
+  resolvePath?: (bareName: string) => Promise<string | null> | string | null;
+  /** Reports the resolved real path so the host can repair its own list. */
+  onResolved?: (resolved: string) => void;
 }
 
 const NO_BRIDGE_MESSAGE = "当前窗口没有文件读取通道，无法显示文件内容";
 
-export function TextFilePreview({ path, className, readFile }: TextFilePreviewProps) {
+export function TextFilePreview({
+  path,
+  className,
+  readFile,
+  resolvePath,
+  onResolved,
+}: TextFilePreviewProps) {
   const [state, setState] = useState<LoadState>({ status: "loading" });
   const [reloadToken, setReloadToken] = useState(0);
   const reader = useMemo(() => readFile ?? bridgeFileTextReader(), [readFile]);
+  /**
+   * Both callbacks are held in refs: callers pass inline arrows, and keying the
+   * read effect on their identity would re-read the file on every render.
+   */
+  const resolvePathRef = useRef(resolvePath);
+  resolvePathRef.current = resolvePath;
+  const onResolvedRef = useRef(onResolved);
+  onResolvedRef.current = onResolved;
 
   useEffect(() => {
     let alive = true;
@@ -88,13 +110,33 @@ export function TextFilePreview({ path, className, readFile }: TextFilePreviewPr
     setState({ status: "loading" });
     void (async () => {
       try {
-        const result = await reader(path);
+        let target = path;
+        let result = await reader(target);
         if (!alive) {
           return;
+        }
+        // A bare file name can never be read on its own; look the real path up
+        // in the workspace once and retry before calling it missing.
+        if (result?.kind === "missing" && resolvePathRef.current) {
+          const resolved = await resolvePathRef.current(target);
+          if (!alive) {
+            return;
+          }
+          if (resolved && resolved !== target) {
+            target = resolved;
+            result = await reader(target);
+            if (!alive) {
+              return;
+            }
+            if (result?.kind === "text") {
+              onResolvedRef.current?.(resolved);
+            }
+          }
         }
         if (result?.kind === "text") {
           setState({
             status: "ready",
+            path: target,
             text: result.content,
             size: result.size,
             truncated: Boolean(result.truncated),
@@ -132,22 +174,23 @@ export function TextFilePreview({ path, className, readFile }: TextFilePreviewPr
   }, [path, reader, reloadToken]);
 
   const reload = useCallback(() => setReloadToken((value) => value + 1), []);
-  const reveal = useCallback(() => {
-    void daemonPostJson("/api/core/fs/reveal", { path }).catch(() => {});
-  }, [path]);
-
   const ready = state.status === "ready";
+  /** The real path once the fallback matched a bare file name. */
+  const effectivePath = ready ? state.path : path;
+  const reveal = useCallback(() => {
+    void daemonPostJson("/api/core/fs/reveal", { path: effectivePath }).catch(() => {});
+  }, [effectivePath]);
 
   return (
     <section
       className={className ? `lunac-text-preview ${className}` : "lunac-text-preview"}
       data-testid="text-file-preview"
-      data-path={path}
+      data-path={effectivePath}
       data-status={state.status}
     >
       <header className="lunac-text-preview__bar">
-        <span className="lunac-text-preview__name" title={path}>
-          {fileNameOf(path)}
+        <span className="lunac-text-preview__name" title={effectivePath}>
+          {fileNameOf(effectivePath)}
         </span>
         <span className="lunac-text-preview__size" data-testid="text-file-preview-size">
           {ready ? formatFileSize(state.size) : ""}
@@ -157,7 +200,7 @@ export function TextFilePreview({ path, className, readFile }: TextFilePreviewPr
           type="button"
           className="lunac-text-preview__button"
           onClick={reload}
-          disabled={!path}
+          disabled={!effectivePath}
         >
           重新载入
         </button>
@@ -165,7 +208,7 @@ export function TextFilePreview({ path, className, readFile }: TextFilePreviewPr
           type="button"
           className="lunac-text-preview__button"
           onClick={reveal}
-          disabled={!path}
+          disabled={!effectivePath}
         >
           在文件夹中显示
         </button>
@@ -179,7 +222,7 @@ export function TextFilePreview({ path, className, readFile }: TextFilePreviewPr
 
       <div className="lunac-text-preview__body">
         {ready ? (
-          <MonacoFileView path={path} value={state.text} readOnly showHeader={false} />
+          <MonacoFileView path={effectivePath} value={state.text} readOnly showHeader={false} />
         ) : state.status === "loading" ? (
           <div className="lunac-text-preview__notice" data-testid="text-file-preview-loading">
             正在读取…

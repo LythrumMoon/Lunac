@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { WindowRouter } from "../src/renderer/windows/WindowRouter";
@@ -103,7 +103,13 @@ describe("preview terminal wiring from the chat window", () => {
       await screen.findByRole("button", { name: "AI 设置" });
 
       fireEvent.click(screen.getByTestId("chat-preview-pull-tab"));
-      fireEvent.click(await screen.findByRole("button", { name: "终端" }));
+      // 终端 lives in the 文件 dropdown group.
+      fireEvent.click(await screen.findByRole("button", { name: "文件" }));
+      fireEvent.click(
+        within(await screen.findByRole("menu", { name: "文件" })).getByRole("menuitem", {
+          name: "终端",
+        }),
+      );
 
       await waitFor(() => expect(screen.queryByTestId("terminal-host")).not.toBeNull(), {
         timeout: 8000,

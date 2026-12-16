@@ -271,7 +271,7 @@ pub fn control_json(session_id: &str, action_json: &str) -> String {
             control.paused = false;
             control.takeover = false;
         }
-        "click" | "type" | "key" | "scroll" => {
+        "click" | "type" | "key" | "scroll" | "navigate" | "back" | "forward" | "reload" => {
             // 输入类：排队。`sessionId` 由这里补上，防止调用方漏填时队列里出现无主条目。
             let mut queued = action.clone();
             if let Some(obj) = queued.as_object_mut() {
@@ -293,7 +293,7 @@ pub fn control_json(session_id: &str, action_json: &str) -> String {
             return json!({
                 "ok": false,
                 "error": "控制请求缺少 action（pause / resume / takeover / release / close / \
-                          click / type / key / scroll）",
+                          click / type / key / scroll / navigate / back / forward / reload）",
             })
             .to_string()
         }

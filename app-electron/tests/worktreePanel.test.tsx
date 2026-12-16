@@ -1,6 +1,20 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+/**
+ * The preview's top-left actions live in two dropdown groups (文件 / 面板).
+ * Open the group, then click the row: what a user does.
+ */
+function pickPreviewAction(item: string, group: "文件" | "面板" = "文件"): HTMLElement {
+  const trigger = screen.getByRole("button", { name: group });
+  if (trigger.getAttribute("aria-expanded") !== "true") {
+    fireEvent.click(trigger);
+  }
+  return within(screen.getByRole("menu", { name: group })).getByRole("menuitem", {
+    name: item,
+  });
+}
 
 import type {
   SubagentWorktreeItem,
@@ -201,7 +215,7 @@ describe("PreviewPanel 并行 tab", () => {
     );
     const badge = screen.getByTestId("worktree-badge");
     expect(badge.textContent).toBe("2");
-    fireEvent.click(screen.getByRole("button", { name: "并行" }));
+    fireEvent.click(pickPreviewAction("并行", "面板"));
     expect(screen.getByTestId("worktree-panel")).toBeTruthy();
   });
 });

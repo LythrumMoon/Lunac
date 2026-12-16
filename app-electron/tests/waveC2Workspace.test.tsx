@@ -21,6 +21,20 @@ afterEach(() => {
   delete window.lunac;
 });
 
+/**
+ * The preview's top-left actions live in two dropdown groups (文件 / 面板).
+ * Open the group, then click the row: what a user does.
+ */
+function pickPreviewAction(item: string, group: "文件" | "面板" = "文件"): HTMLElement {
+  const trigger = screen.getByRole("button", { name: group });
+  if (trigger.getAttribute("aria-expanded") !== "true") {
+    fireEvent.click(trigger);
+  }
+  return within(screen.getByRole("menu", { name: group })).getByRole("menuitem", {
+    name: item,
+  });
+}
+
 const projects = [
   {
     id: "p1",
@@ -68,7 +82,7 @@ describe("P4 side chat as a workspace tab", () => {
     expect(screen.queryByTestId("side-chat-drawer")).toBeNull();
     expect(screen.queryByRole("tab", { name: /侧对话/ })).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "侧对话" }));
+    fireEvent.click(pickPreviewAction("侧对话", "面板"));
     expect(screen.getByRole("tab", { name: /侧对话/ })).toBeTruthy();
     expect(screen.getByTestId("side-chat-drawer")).toBeTruthy();
   });

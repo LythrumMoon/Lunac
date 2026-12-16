@@ -268,7 +268,7 @@ describe("Batch 3B embedded AI settings", () => {
     expect(screen.getByText("共 1 个人格")).toBeTruthy();
 
     fireEvent.click(settings.getByRole("button", { name: "用量与成本" }));
-    expect(screen.getByText("价格表已就绪 0 个模型")).toBeTruthy();
+    expect(screen.getByText("0 个模型")).toBeTruthy();
     expect(settings.getByRole("button", { name: "近 7 天" })).toBeTruthy();
 
     fireEvent.click(settings.getByRole("button", { name: "认知与演进" }));

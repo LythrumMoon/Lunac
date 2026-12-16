@@ -22,6 +22,20 @@ import {
 } from "../src/renderer/windows/preview/PreviewPanel";
 import type { WorkspaceProject } from "../src/renderer/windows/preview/WorkspaceTree";
 
+/**
+ * The preview's top-left actions live in two dropdown groups (文件 / 面板).
+ * Open the group, then click the row: what a user does.
+ */
+function pickPreviewAction(item: string, group: "文件" | "面板" = "文件"): HTMLElement {
+  const trigger = screen.getByRole("button", { name: group });
+  if (trigger.getAttribute("aria-expanded") !== "true") {
+    fireEvent.click(trigger);
+  }
+  return within(screen.getByRole("menu", { name: group })).getByRole("menuitem", {
+    name: item,
+  });
+}
+
 const projects: WorkspaceProject[] = [
   {
     id: "p1",
@@ -320,7 +334,7 @@ describe("Batch 3A multi-terminal and Computer Use panel", () => {
     expect(screen.getAllByRole("tab").map((tab) => tab.getAttribute("aria-label"))).toEqual([
       "工作区",
     ]);
-    fireEvent.click(screen.getByRole("button", { name: "终端" }));
+    fireEvent.click(pickPreviewAction("终端"));
     expect(screen.getAllByRole("tab").map((tab) => tab.getAttribute("aria-label"))).toEqual([
       "工作区",
       "终端 1",
@@ -373,7 +387,7 @@ describe("Batch 3A multi-terminal and Computer Use panel", () => {
         }}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "计算机使用" }));
+    fireEvent.click(pickPreviewAction("计算机使用", "面板"));
     await act(async () => {
       await Promise.resolve();
       await Promise.resolve();
