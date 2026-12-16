@@ -58,6 +58,38 @@ fn bind_session_id(slot: &str, id: &str) {
     }
 }
 
+/// 7.1-A：传入的 `session_id` 是否与该 slot 之前绑定的不同。
+///
+/// `previous` 为空（该 slot 还没绑过会话）不算换会话 —— 新 slot 的第一次提问本来
+/// 就会绑定一个全新会话。
+fn session_switched_slot(previous: Option<&str>, requested: &str) -> bool {
+    match previous.map(str::trim).filter(|prev| !prev.is_empty()) {
+        Some(prev) => prev != requested.trim(),
+        None => false,
+    }
+}
+
+/// 7.1-A：同一个 slot 换到另一个会话时，强制重启它的子进程。
+///
+/// `agent.exe` 把对话 `history` 存在进程内存里：只把 chat.db 指向新行而不重启，
+/// 下一条无主语指令（“再试一次 / 继续”）依然会落在上一个会话的上下文上。
+fn restart_slot_for_switched_session(
+    root: &Path,
+    slot: &str,
+    previous: Option<&str>,
+    next: &str,
+) {
+    if !session_switched_slot(previous, next) {
+        return;
+    }
+    if !agent::running_slot(slot) {
+        return;
+    }
+    if let Err(error) = agent::restart_slot_for_new_session(root, slot, next) {
+        eprintln!("[lunac-daemon] slot {slot} session switch restart failed: {error}");
+    }
+}
+
 fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -358,6 +390,14 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
         }
         return Response::error("404 Not Found", "unknown agent action");
     }
+    // 2.7-A：关软件 / 关 AI 插件统一的中断边界。必须放在槽位归一之前 ——
+    // `interrupt-active` 不是槽位名，落到 `normalize_slot` 会被当成 `main`。
+    if head == "interrupt-active" {
+        if method == "POST" {
+            return interrupt_active(root, body);
+        }
+        return Response::error("404 Not Found", "unknown agent action");
+    }
     // M8：`/api/agent/session/:id/rewind` / `fork`。必须放在槽位归一之前 ——
     // `session` 不是槽位名，落到 normalize_slot 会变成 `main`。
     if head == "session" {
@@ -455,10 +495,7 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
             "slot": slot,
             "running": agent::running_slot(&slot),
         })),
-        ("POST", "start") => match agent::start_slot(root, &slot) {
-            Ok(()) => Response::ok(json!({ "ok": true, "slot": slot })),
-            Err(error) => Response::error("500 Internal Server Error", error),
-        },
+        ("POST", "start") => start_slot_route(root, &slot, body),
         ("POST", "stop") => {
             agent::stop_slot(&slot);
             // A killed agent emits no terminal frame, so nothing else would
@@ -902,6 +939,106 @@ fn slots() -> Response {
     Response::ok(json!({ "ok": true, "slots": items }))
 }
 
+/// `POST /api/agent/:slot/start`，体里可带 `sessionId`。
+///
+/// 7.1-A：如果请求指明了一个与当前绑定不同的会话，而子进程已活着，先重启它
+/// （清空内存 `history`）再报告成功。
+fn start_slot_route(root: &Path, slot: &str, body: &[u8]) -> Response {
+    let requested = body_json(body).ok().and_then(|value| request_session_id(&value));
+    let previous = bound_session_id(slot);
+    if let Some(id) = requested.as_deref() {
+        bind_session_id(slot, id);
+        restart_slot_for_switched_session(root, slot, previous.as_deref(), id);
+    }
+    match agent::start_slot(root, slot) {
+        Ok(()) => Response::ok(json!({ "ok": true, "slot": slot })),
+        Err(error) => Response::error("500 Internal Server Error", error),
+    }
+}
+
+/// `{ runId, sessionId, turn, lastStep, interruptedAt, interruptedPrompt }` from an
+/// explicit journal handle (used by `interrupt-active`, where the daemon may point
+/// at a root other than the process-wide journal).
+fn resumable_run_from_journal(
+    journal: &turn_journal::Journal,
+    record: &turn_journal::RunRecord,
+) -> Value {
+    let snapshot = journal.load_run(&record.run_id).ok();
+    let last_step = snapshot
+        .as_ref()
+        .map(lunac_agent::journal::last_step_summary)
+        .unwrap_or_default();
+    let prompt = snapshot
+        .as_ref()
+        .map(lunac_agent::journal::run_prompt)
+        .unwrap_or_default();
+    json!({
+        "runId": record.run_id,
+        "sessionId": record.session_id,
+        "turn": record.turn,
+        "lastStep": last_step,
+        "interruptedAt": record.updated_at,
+        "interruptedPrompt": prompt,
+        "status": "interrupted",
+    })
+}
+
+/// `POST /api/agent/interrupt-active`（2.7-A）。
+///
+/// 关软件 / 关 AI 插件的统一中断边界：
+///   1. 停掉所有活着的 slot 子进程（被杀的 agent 永远不会再发 `result` 帧）；
+///   2. `turn_journal` 中所有 `running` 行翻成 `suspended`，并逐会话写回
+///      `status: "interrupted"` + `resumableRun`（runId / lastStep / interruptedAt /
+///      interruptedPrompt）；
+///   3. `chat.db` 中所有仍为 `running` / `waiting_approval` 的会话收敛为 `interrupted`，
+///      绝不保留僵尸「运行中」。
+fn interrupt_active(root: &Path, _body: &[u8]) -> Response {
+    // 1) stop every live slot process first.
+    let mut stopped: Vec<String> = Vec::new();
+    for name in agent::slot_names() {
+        if agent::running_slot(&name) {
+            agent::stop_slot(&name);
+            stopped.push(name);
+        }
+    }
+
+    // 2) journal → resumable, and stamp each session with its own descriptor.
+    let db_path = root.join("state").join("chat.db");
+    let mut interrupted: Vec<Value> = Vec::new();
+    let journal_flipped = match turn_journal::Journal::open(&db_path) {
+        Ok(journal) => {
+            let flipped = journal.mark_stale_runs_interrupted().unwrap_or(0);
+            if let Ok(runs) = journal.unfinished_runs() {
+                for record in runs {
+                    let descriptor = resumable_run_from_journal(&journal, &record);
+                    if let Some(session_id) = descriptor["sessionId"].as_str() {
+                        let _ = chat_history::update(root, session_id, |session| {
+                            if let Some(object) = session.as_object_mut() {
+                                object.insert("status".to_string(), json!("interrupted"));
+                                object.insert("resumableRun".to_string(), descriptor.clone());
+                            }
+                        });
+                    }
+                    interrupted.push(descriptor);
+                }
+            }
+            flipped
+        }
+        Err(_) => 0,
+    };
+
+    // 3) no chat.db row may keep a live status after this call.
+    let sessions_interrupted = chat_history::interrupt_active_sessions(root).unwrap_or(0);
+
+    Response::ok(json!({
+        "ok": true,
+        "stoppedSlots": stopped,
+        "interruptedRuns": interrupted,
+        "journalFlipped": journal_flipped,
+        "sessionsInterrupted": sessions_interrupted,
+    }))
+}
+
 /// M9：把一条 `SubagentRecord` 与最近一次 worktree 合并轨迹合成只读条目。
 ///
 /// 合并轨迹来自 `<root>/logs/subagent-trace.jsonl` 的 `worktree_merge` 行：
@@ -1231,14 +1368,25 @@ fn send(root: &Path, slot: &str, body: &[u8], approval: bool) -> Response {
     if line.trim().is_empty() {
         return Response::error("400 Bad Request", "line or approval fields are required");
     }
+    // 7.1-A：记下本次请求之前该 slot 绑定的会话，用来判断是否换会话。
+    let previous_session = bound_session_id(slot);
+    let requested_session = request_session_id(&value);
     // Persist the user turn before handing it to the agent. The row must exist
     // even when the slot is not running yet (send will then return 409).
     if !approval && persists_history(slot) {
         if let Some(prompt) = user_prompt_from_request(&value) {
-            let requested = request_session_id(&value);
-            if let Err(error) = persist_user_turn(root, slot, &prompt, requested) {
+            if let Err(error) = persist_user_turn(root, slot, &prompt, requested_session.clone()) {
                 eprintln!("[lunac-daemon] persist chat session failed (slot={slot}): {error}");
             }
+        }
+    }
+    // 7.1-A：同一 slot 换到另一个会话 ⇒ 强制重启子进程，清空内存 history。
+    if !approval {
+        let next_session = requested_session
+            .clone()
+            .or_else(|| bound_session_id(slot));
+        if let Some(next) = next_session {
+            restart_slot_for_switched_session(root, slot, previous_session.as_deref(), &next);
         }
     }
     // 同会话内切换内核（CleanCore ↔ HeavyCore）：前端把用户选择映射成
@@ -1364,6 +1512,7 @@ fn resumable_run_json(run: &lunac_agent::journal::ResumableRun) -> Value {
         "turn": run.turn,
         "lastStep": run.last_step,
         "interruptedAt": run.interrupted_at,
+        "interruptedPrompt": run.prompt,
         "status": "interrupted",
     })
 }
@@ -2114,6 +2263,153 @@ mod tests {
             files.len(),
             fork_value["checkpointFilesCopied"].as_u64().unwrap_or(0)
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 7.1-A：同一个 slot 换到另一个 session_id 必须被识别为「换会话」（要重启子进程
+    /// 清空内存 history）；首次绑定、同一会话的后续提问不得误触发重启。
+    #[test]
+    fn session_switch_detection_only_fires_on_a_different_bound_session() {
+        assert!(!session_switched_slot(None, "new-session"));
+        assert!(!session_switched_slot(Some("   "), "new-session"));
+        assert!(!session_switched_slot(Some("s1"), "s1"));
+        assert!(session_switched_slot(Some("s1"), "s2"));
+        // 同一 slot 的新会话：绑定后旧会话的 id 不再被复用。
+        let slot = "chat7";
+        slot_session_ids().lock().unwrap().remove(slot);
+        assert!(bound_session_id(slot).is_none());
+        bind_session_id(slot, "session-a");
+        assert!(session_switched_slot(bound_session_id(slot).as_deref(), "session-b"));
+        slot_session_ids().lock().unwrap().remove(slot);
+    }
+
+    /// 2.7-A：`POST /api/agent/interrupt-active` 必须把 running / waiting_approval
+    /// 的会话收敛成 interrupted，并把 resumableRun（runId / lastStep / interruptedAt /
+    /// interruptedPrompt）落到会话 + 返回体里，不再残留任何 live 状态。
+    #[test]
+    fn interrupt_active_settles_live_sessions_and_keeps_resumable_run() {
+        let root = temp_root("interrupt-active-route");
+        // 1) 两个活跃会话（一个 running、一个 waiting_approval）。
+        for (id, status) in [("live-running", "running"), ("live-waiting", "waiting_approval")] {
+            chat_history::upsert(
+                &root,
+                &json!({
+                    "id": id,
+                    "title": id,
+                    "createdAt": 1,
+                    "updatedAt": 1,
+                    "status": status,
+                    "messages": [{ "role": "user", "content": "继续处理" }],
+                }),
+            )
+            .expect("seed session");
+        }
+        // 2) turn_journal 里有一条仍标 running 的 run。
+        let db_path = root.join("state").join("chat.db");
+        let journal = turn_journal::Journal::open(&db_path).expect("open journal");
+        journal
+            .begin_run("run-live", "live-running", 2, r#"{"prompt_head":"重建索引"}"#)
+            .expect("begin run");
+        journal
+            .append_event(
+                "run-live",
+                "running",
+                "tool_use",
+                r#"{"name":"Grep","text":"index rebuild"}"#,
+            )
+            .expect("append event");
+        drop(journal);
+
+        let response = dispatch(
+            &root,
+            "POST",
+            "interrupt-active",
+            "/api/agent/interrupt-active",
+            b"{}",
+        );
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let body: Value = serde_json::from_str(&response.body).expect("interrupt JSON");
+        assert_eq!(body["ok"], true);
+        let runs = body["interruptedRuns"].as_array().expect("interruptedRuns");
+        assert_eq!(runs.len(), 1, "{}", response.body);
+        assert_eq!(runs[0]["runId"], "run-live");
+        assert_eq!(runs[0]["sessionId"], "live-running");
+        assert_eq!(runs[0]["lastStep"], "Grep", "{}", runs[0]);
+        assert_eq!(runs[0]["interruptedPrompt"], "重建索引");
+        assert!(runs[0]["interruptedAt"].as_u64().unwrap_or(0) > 0);
+
+        // chat.db：没有任何会话还停在 live 状态。
+        let listing = listed(&root);
+        for session in listing["sessions"].as_array().expect("sessions") {
+            let status = session["status"].as_str().unwrap_or("");
+            assert!(
+                status != "running" && status != "waiting_approval",
+                "interrupt-active 后不得残留 live 状态：{session}"
+            );
+        }
+        let interrupted: Value =
+            serde_json::from_str(&chat_history::session_json(&root, "live-running")).unwrap();
+        assert_eq!(interrupted["status"], "interrupted");
+        assert_eq!(interrupted["resumableRun"]["runId"], "run-live");
+        assert_eq!(interrupted["resumableRun"]["interruptedPrompt"], "重建索引");
+        let waiting: Value =
+            serde_json::from_str(&chat_history::session_json(&root, "live-waiting")).unwrap();
+        assert_eq!(waiting["status"], "interrupted");
+
+        // turn_journal：run 从 running 翻到 suspended（可恢复）。
+        let journal = turn_journal::Journal::open(&db_path).expect("reopen journal");
+        assert!(journal.unfinished_runs().unwrap().iter().all(|run| run.state != "running"));
+
+        // 幂等：第二次没有活的 run 可收口。
+        let again = dispatch(
+            &root,
+            "POST",
+            "interrupt-active",
+            "/api/agent/interrupt-active",
+            b"{}",
+        );
+        let again_json: Value = serde_json::from_str(&again.body).expect("again JSON");
+        assert_eq!(again_json["sessionsInterrupted"], 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 2.3-A：两个并行 slot（chat0 / chat1）交错收尾时，各自的 session 状态严格隔离。
+    #[test]
+    fn two_slots_finalizing_interleaved_do_not_touch_each_other() {
+        let root = temp_root("two-slot-finalize");
+        // chat5 / chat6：专门避开 chat0（另一个单测的战位）与 chat9。
+        for slot in ["chat5", "chat6"] {
+            slot_session_ids().lock().unwrap().remove(slot);
+        }
+        let turn = |slot: &str, prompt: &str| {
+            let body = json!({ "line": user_line(prompt) }).to_string();
+            let rest = format!("{slot}/send");
+            let target = format!("/api/agent/{slot}/send");
+            let _ = dispatch(&root, "POST", &rest, &target, body.as_bytes());
+        };
+        turn("chat5", "session A question");
+        turn("chat6", "session B question");
+        let a = bound_session_id("chat5").expect("chat5 bound");
+        let b = bound_session_id("chat6").expect("chat6 bound");
+        assert_ne!(a, b, "两个 slot 必须绑定各自独立的 session");
+
+        // chat5 先结束收尾。
+        observe_agent_event(&root, "chat5", r#"{"type":"result","subtype":"success"}"#);
+        let status_of = |id: &str| -> String {
+            let session: Value =
+                serde_json::from_str(&chat_history::session_json(&root, id)).unwrap();
+            session["status"].as_str().unwrap_or_default().to_string()
+        };
+        assert_eq!(status_of(&a), "completed");
+        assert_eq!(status_of(&b), "running", "chat5 收尾不得把 chat6 标成已完成");
+
+        // chat6 随后收尾，两者互不影响。
+        observe_agent_event(&root, "chat6", r#"{"type":"result","subtype":"success"}"#);
+        assert_eq!(status_of(&b), "completed");
+        assert_eq!(status_of(&a), "completed");
+        for slot in ["chat5", "chat6"] {
+            slot_session_ids().lock().unwrap().remove(slot);
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

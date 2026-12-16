@@ -72,8 +72,13 @@ fn open_once(root: &Path) -> Result<Connection, String> {
             .map_err(|e| format!("创建历史目录失败（{}）: {e}", parent.display()))?;
     }
     let conn = Connection::open(&path).map_err(|e| format!("打开历史数据库失败: {e}"))?;
-    let _ = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
-    let _ = conn.busy_timeout(std::time::Duration::from_millis(3000));
+    // 2.3-A：两个并行 slot（chat0 / chat1）会同时对同一个 chat.db 收尾写状态。
+    // 没有足够长的 busy_timeout 时，后写的一方会直接拿 SQLITE_BUSY 失败 ⇒ 状态停在
+    // running，前端一刷新就报「请求未完成」。WAL（读写不互斥）+ 5s 等待给足重试窗口。
+    let _ = conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
+    );
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS sessions (
@@ -454,6 +459,32 @@ pub fn touch_status(root: &Path, id: &str, status: &str) -> Result<(), String> {
     )
     .map_err(|e| format!("更新会话状态失败: {e}"))?;
     Ok(())
+}
+
+/// 把所有仍停在活跃状态（`running` / `waiting_approval`）的会话一律收敛为
+/// `interrupted`，返回被改的行数。
+///
+/// 2.7-A：进程退出 / 关软件 / 关 AI 插件时，进程内没有任何机会收到 `result` 帧。
+/// 只靠 `turn_journal` 的 sweep 不够 —— 侧边栏读的是 `chat.db` 的 `payload.status`，
+/// 残留的 `running` 会让重启后左侧一直挂着僵尸「运行中 N」。
+pub fn interrupt_active_sessions(root: &Path) -> Result<u64, String> {
+    let _guard = write_lock().lock().map_err(|_| "历史写锁被中毒".to_string())?;
+    let conn = open(root)?;
+    let now = crate::cron::now_ms();
+    let changed = conn
+        .execute(
+            "UPDATE sessions SET
+                 updated_at = ?1,
+                 payload = json_set(
+                     COALESCE(payload, '{}'),
+                     '$.status', 'interrupted',
+                     '$.updatedAt', ?1
+                 )
+             WHERE json_extract(payload, '$.status') IN ('running', 'waiting_approval', 'waitingApproval')",
+            params![now as i64],
+        )
+        .map_err(|e| format!("收敛活跃会话状态失败: {e}"))?;
+    Ok(changed as u64)
 }
 
 /// 删除一条会话；不存在也算成功。
@@ -1359,6 +1390,71 @@ mod tests {
             Some(2),
             "update 只改被点名的字段，其余原样保留"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 2.3-A：两个 slot 各自的收尾写状态必须严格按 session 隔离 —— chat0 收尾
+    /// 不能把 chat1 的 `running` 覆盖掉，且交错写入（并发收尾）都必须成功。
+    #[test]
+    fn interleaved_slot_finalization_stays_isolated() {
+        let root = temp_root("slot-isolation");
+        let mut a = session("chat0-session", 10);
+        a["status"] = serde_json::json!("running");
+        let mut b = session("chat1-session", 10);
+        b["status"] = serde_json::json!("running");
+        upsert(&root, &a).unwrap();
+        upsert(&root, &b).unwrap();
+
+        // chat0 先结束收尾。
+        touch_status(&root, "chat0-session", "completed").unwrap();
+        let load = |id: &str| -> serde_json::Value {
+            serde_json::from_str(&session_json(&root, id)).unwrap()
+        };
+        assert_eq!(load("chat0-session")["status"], "completed");
+        assert_eq!(
+            load("chat1-session")["status"],
+            "running",
+            "chat0 收尾不得清掉 chat1 的运行态"
+        );
+
+        // 两个 slot 并发收尾：busy_timeout 下都必须写成功，且互不串扰。
+        let r1 = root.clone();
+        let r2 = root.clone();
+        let first = std::thread::spawn(move || touch_status(&r1, "chat0-session", "completed"));
+        let second = std::thread::spawn(move || touch_status(&r2, "chat1-session", "completed"));
+        first.join().unwrap().expect("chat0 finalize");
+        second.join().unwrap().expect("chat1 finalize");
+        assert_eq!(load("chat0-session")["status"], "completed");
+        assert_eq!(load("chat1-session")["status"], "completed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 2.7-A：启动 sweep / interrupt-active 必须把所有活跃态收敛为 interrupted，
+    /// 已完成会话不动。
+    #[test]
+    fn interrupt_active_sessions_converges_live_rows_and_keeps_done_rows() {
+        let root = temp_root("interrupt-active");
+        for (id, status) in [
+            ("s-running", "running"),
+            ("s-waiting", "waiting_approval"),
+            ("s-done", "completed"),
+            ("s-idle", "idle"),
+        ] {
+            let mut item = session(id, 10);
+            item["status"] = serde_json::json!(status);
+            upsert(&root, &item).unwrap();
+        }
+        let flipped = interrupt_active_sessions(&root).unwrap();
+        assert_eq!(flipped, 2, "running + waiting_approval 都要收口");
+        let load = |id: &str| -> serde_json::Value {
+            serde_json::from_str(&session_json(&root, id)).unwrap()
+        };
+        assert_eq!(load("s-running")["status"], "interrupted");
+        assert_eq!(load("s-waiting")["status"], "interrupted");
+        assert_eq!(load("s-done")["status"], "completed");
+        assert_eq!(load("s-idle")["status"], "idle");
+        // 幂等：第二次没有可收口的行。
+        assert_eq!(interrupt_active_sessions(&root).unwrap(), 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 

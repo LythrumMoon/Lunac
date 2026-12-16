@@ -2247,6 +2247,29 @@ pub fn restart_slot_with_profile(
     start_slot_with_extra(root, raw_slot, &extra)
 }
 
+/// 同一 slot 切到**另一个会话**时强制重启它的子进程（7.1-A）。
+///
+/// 为什么必须重启：`agent.exe` 的 `history` 活在进程内存里。渲染层复用同一个槽位
+/// （例如 `chat0`）新开一条会话时，旧进程里还留着上一个会话的完整对话；下一条无主语
+/// 指令（「再试一次 / 继续」）会直接指向上一个会话的旧任务。重启子进程是清空内存
+/// history 的唯一可靠手段。
+///
+/// 新会话故意**不**带 `--resume` / `LUNAC_RESUME_SESSION`：那是带进旧会话上下文的
+/// 入口，与「新会话干净开始」正好相反。
+pub fn restart_slot_for_new_session(
+    root: &Path,
+    raw_slot: &str,
+    session_id: &str,
+) -> Result<(), String> {
+    stop_slot(raw_slot);
+    // 与 `restart_slot_with_profile` 同样的收紧间隔：给被杀的旧进程时间释放会话文件。
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    // 清掉旧会话残留在环境里的恢复标记。
+    remember_tool_restart_env(raw_slot, "");
+    let _ = session_id;
+    start_slot_with_extra(root, raw_slot, &[])
+}
+
 /// 该 id 是否是 provider 自己签发的会话 id（UUID 形状）。
 fn is_resumable_session_id(id: &str) -> bool {
     let bytes = id.as_bytes();
@@ -2337,17 +2360,22 @@ pub fn stop_slot(raw_slot: &str) {
 /// 只遍历固定名就会把每个跑过的并行会话各留一个孤儿进程，所以这里以登记表为准。
 pub fn stop_all_slots() {
     // 先把名字抄出来再停：`stop_slot` 内部会取同一把锁，持锁遍历会自锁。
-    let names: Vec<String> = {
-        let guard = slots().lock().unwrap_or_else(|e| e.into_inner());
-        guard.keys().cloned().collect()
-    };
-    for name in names {
+    for name in slot_names() {
         stop_slot(name.as_str());
     }
     // 兜底：三个固定槽位即使还没登记也停一次（幂等，没进程就是空操作）。
     for name in [SLOT_MAIN, SLOT_PET, SLOT_SIDE] {
         stop_slot(name);
     }
+}
+
+/// 当前已登记的槽位名（`main` / `pet` / `side` / 按需创建的 `chat<N>`）。
+///
+/// 2.7-A：`interrupt-active` 靠它遍历「所有活着的 slot」；漏掉按需创建的
+/// `chat<N>` 就会把并行会话的孤儿进程留在后台。
+pub fn slot_names() -> Vec<String> {
+    let guard = slots().lock().unwrap_or_else(|e| e.into_inner());
+    guard.keys().cloned().collect()
 }
 
 /// agent 是否在跑（`main` 槽）。

@@ -417,6 +417,21 @@ fn player_response(raw: String) -> Response {
     }
 }
 
+/// Music-1：响度档位 → 前级增益（与用户音量滑块独立相乘）。
+///
+/// 三档刻意拉开差距，且都在 `loudness_gain` 的合法范围内（`0.25..=3.0`）：
+///   · `off`（关）= 1.0（原样，不加响度）；
+///   · `standard`（标准 / -14 LUFS）= 1.4；
+///   · `loud`（响亮 / -11 LUFS）= 2.0。
+fn loudness_gain_for_mode(mode: &str) -> Option<f32> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "off" => Some(1.0),
+        "standard" => Some(1.4),
+        "loud" => Some(2.0),
+        _ => None,
+    }
+}
+
 /// Parse LRC text into `[{timeMs,text}]`, skipping metadata and empty lines.
 pub fn parse_lrc(text: &str) -> Vec<Value> {
     let mut lines = Vec::new();
@@ -564,7 +579,23 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
                 .get("autoplay")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            player_response(lunac_core::player::play_json(root, path, autoplay))
+            // Music-1：可选携带响度前级增益（`loudnessGain` 优先，否则 `loudnessMode`）。
+            let loudness_gain = object
+                .get("loudnessGain")
+                .and_then(Value::as_f64)
+                .map(|gain| gain as f32)
+                .or_else(|| {
+                    object
+                        .get("loudnessMode")
+                        .and_then(Value::as_str)
+                        .and_then(loudness_gain_for_mode)
+                });
+            player_response(lunac_core::player::play_with_loudness_json(
+                root,
+                path,
+                autoplay,
+                loudness_gain,
+            ))
         }
         ("POST", "pause", _) => player_response(lunac_core::player::pause_json()),
         ("POST", "resume", _) => player_response(lunac_core::player::resume_json()),
@@ -588,6 +619,27 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
                 return Response::error("400 Bad Request", "volume is required");
             };
             player_response(lunac_core::player::volume_json(volume as f32))
+        }
+        // Music-1：响度前级增益（与音量滑块独立相乘，不再被 min(1.0) 砍平）。
+        ("POST", "loudness", _) => {
+            let value = match body_json(body) {
+                Ok(value) => value,
+                Err(error) => return Response::error("400 Bad Request", error),
+            };
+            let gain = value
+                .get("gain")
+                .and_then(Value::as_f64)
+                .map(|gain| gain as f32)
+                .or_else(|| {
+                    value
+                        .get("mode")
+                        .and_then(Value::as_str)
+                        .and_then(loudness_gain_for_mode)
+                });
+            let Some(gain) = gain else {
+                return Response::error("400 Bad Request", "gain or mode is required");
+            };
+            player_response(lunac_core::player::loudness_json(gain))
         }
         ("GET", "player-status", _) => player_response(lunac_core::player::status_json()),
         ("GET", "lyrics", _) => {
@@ -898,6 +950,43 @@ mod tests {
         assert_eq!(value["data"]["active"], false);
         assert_eq!(value["data"]["playing"], false);
         assert!(value["data"]["volume"].as_f64().is_some());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Music-1：`POST /api/music/loudness` 必须把三档响度分开（不再被 min(1.0) 砍平），
+    /// 并把响应体里带上 `loudnessGain`。
+    #[test]
+    fn loudness_route_applies_gain_and_exposes_it_in_the_player_dto() {
+        let root = temp_root("loudness");
+        assert_eq!(loudness_gain_for_mode("off"), Some(1.0));
+        assert_eq!(loudness_gain_for_mode("standard"), Some(1.4));
+        assert_eq!(loudness_gain_for_mode("loud"), Some(2.0));
+        assert_eq!(loudness_gain_for_mode("nope"), None);
+
+        // 按档位：响亮 > 标准 > 关。
+        let mut gains = Vec::new();
+        for mode in ["off", "standard", "loud"] {
+            let body = format!(r#"{{ "mode": "{mode}" }}"#);
+            let response = dispatch(&root, "POST", "loudness", "", body.as_bytes());
+            assert_eq!(response.status, "200 OK", "{}", response.body);
+            let value: Value = serde_json::from_str(&response.body).unwrap();
+            assert_eq!(value["ok"], true);
+            let gain = value["data"]["loudnessGain"]
+                .as_f64()
+                .unwrap_or_else(|| panic!("loudnessGain missing: {}", response.body));
+            gains.push(gain);
+        }
+        assert!(gains[0] < gains[1] && gains[1] < gains[2], "三档必须听得出差异：{gains:?}");
+
+        // 显式 gain：超过合法范围被夹紧，非法请求 400。
+        let response = dispatch(&root, "POST", "loudness", "", br#"{ "gain": 9.0 }"#);
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let value: Value = serde_json::from_str(&response.body).unwrap();
+        assert!(value["data"]["loudnessGain"].as_f64().unwrap() <= 3.0);
+        let bad = dispatch(&root, "POST", "loudness", "", br#"{}"#);
+        assert_eq!(bad.status, "400 Bad Request", "{}", bad.body);
+        // 还原默认。
+        let _ = dispatch(&root, "POST", "loudness", "", br#"{ "gain": 1.0 }"#);
         let _ = std::fs::remove_dir_all(root);
     }
 }

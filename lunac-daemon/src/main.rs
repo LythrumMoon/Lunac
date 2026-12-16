@@ -177,9 +177,13 @@ fn run() -> Result<(), String> {
         lunac_agent::journal::init();
         let flipped = lunac_agent::journal::mark_stale_runs_interrupted();
         let resumable = lunac_agent::journal::resumable_runs().len();
-        if flipped > 0 || resumable > 0 {
+        // 2.7-A：光扫 turn_journal 不够 —— 侧边栏读的是 chat.db 的 `status`。
+        // 上次进程被杀时留下的 `running` / `waiting_approval` 行必须一并收敛，
+        // 否则重启后左侧永远挂着僵尸「运行中 N」。
+        let sessions = lunac_core::chat_history::interrupt_active_sessions(&sweep_root).unwrap_or(0);
+        if flipped > 0 || resumable > 0 || sessions > 0 {
             eprintln!(
-                "[lunac-daemon] resume sweep at {}: interrupted={flipped} resumable={resumable}",
+                "[lunac-daemon] resume sweep at {}: interrupted={flipped} resumable={resumable} sessions={sessions}",
                 sweep_root.display()
             );
         }

@@ -45,6 +45,15 @@ const VOLUME_MAX_GAIN: f32 = 2.0;
 /// `.webm` 抽出来的音轨缓存保留份数。
 const WEBM_AUDIO_KEEP: usize = 20;
 
+/// 音乐响度前级增益的出厂值（`1.0` = 不额外提噪）。
+const DEFAULT_LOUDNESS_GAIN: f32 = 1.0;
+const DEFAULT_LOUDNESS_GAIN_BITS: u32 = DEFAULT_LOUDNESS_GAIN.to_bits();
+/// 响度前级增益的允许范围（`-12 dB` … `+9.5 dB`）：再大只会把素材全部推进限幅器。
+const LOUDNESS_GAIN_MIN: f32 = 0.25;
+const LOUDNESS_GAIN_MAX: f32 = 3.0;
+/// `-1 dBTP` 项（`10^(-1/20) = 0.89125`）：软限幅的上顶，绝不超出这个峰值。
+const SOFT_LIMIT_CEILING: f32 = 0.89125;
+
 /// 音量条档位（0–1）→ 线性增益。非线性：听感提升均匀，满档 = [`VOLUME_MAX_GAIN`]。
 pub fn slider_to_gain(slider: f32) -> f32 {
     if !slider.is_finite() || slider <= 0.0 {
@@ -58,6 +67,24 @@ pub fn slider_to_gain(slider: f32) -> f32 {
 /// 首启拿到的仍是旧的 0.8（增益 1.28 倍，明显偏响）。
 pub fn default_volume() -> f32 {
     DEFAULT_VOLUME
+}
+
+/// 响度前级增益（`0.25..=3.0`，原子量存位模式）。与用户音量滑块**独立相乘**。
+static LOUDNESS_GAIN: AtomicU32 = AtomicU32::new(DEFAULT_LOUDNESS_GAIN_BITS);
+
+fn loudness_gain() -> f32 {
+    f32::from_bits(LOUDNESS_GAIN.load(Ordering::Relaxed))
+}
+
+/// 设下响度前级增益并返回夹紧后的值；非有限值保持原值。
+pub fn set_loudness_gain(value: f32) -> f32 {
+    let clamped = if value.is_finite() {
+        value.clamp(LOUDNESS_GAIN_MIN, LOUDNESS_GAIN_MAX)
+    } else {
+        loudness_gain()
+    };
+    LOUDNESS_GAIN.store(clamped.to_bits(), Ordering::Relaxed);
+    clamped
 }
 
 /// 线性增益 → 音量条档位（[`slider_to_gain`] 的逆，供界面回填）。
@@ -80,9 +107,24 @@ fn soft_limit(sample: f32) -> f32 {
     if magnitude <= KNEE {
         return sample;
     }
-    let over = (magnitude - KNEE) / (1.0 - KNEE);
-    let mapped = KNEE + (1.0 - KNEE) * over.tanh();
+    // 上顶钉在 -1 dBTP（[`SOFT_LIMIT_CEILING`]）：满档 ×2 与响度前级叠加后
+    // 再大的峰值也不会越过这个门限，听感上「更响但不爆」。
+    let over = (magnitude - KNEE) / (SOFT_LIMIT_CEILING - KNEE);
+    let mapped = KNEE + (SOFT_LIMIT_CEILING - KNEE) * over.tanh();
     mapped.copysign(sample)
+}
+
+/// 纯函数：把一个样本按 `volume_gain × loudness_gain` 放大后做 -1 dBTP 软限幅。
+///
+/// 小信号（乘完仍 ≤ 0.7）原样线性放大，大信号被 tanh 软膝压回 [`SOFT_LIMIT_CEILING`]
+/// 以内 —— 这是「关 / 标准 / 响亮」能听出差别又不削波的根据。
+pub fn apply_loudness_gain(sample: f32, volume_gain: f32, loudness_gain: f32) -> f32 {
+    let gained = sample * volume_gain * loudness_gain;
+    if gained.abs() <= 0.7 {
+        gained
+    } else {
+        soft_limit(gained)
+    }
 }
 
 /// 一条正在播的流。
@@ -121,6 +163,8 @@ pub struct PlayerDto {
     pub position_ms: u64,
     pub duration_ms: u64,
     pub volume: f32,
+    /// 响度前级增益（Music-1：与 `volume` 独立相乘，不再被 min(1.0) 砍平）。
+    pub loudness_gain: f32,
     /// 这是一个要出画面的视频（画面由界面那层出，声音仍归这里）。
     pub video: bool,
 }
@@ -235,9 +279,11 @@ fn sweep_webm_cache(dir: &Path) {
 
 fn dto_of(session: Option<&Session>) -> PlayerDto {
     let volume = volume();
+    let loudness_gain = loudness_gain();
     let Some(session) = session else {
         return PlayerDto {
             volume,
+            loudness_gain,
             ..Default::default()
         };
     };
@@ -249,6 +295,7 @@ fn dto_of(session: Option<&Session>) -> PlayerDto {
         position_ms: session.player.get_pos().as_millis() as u64,
         duration_ms: session.duration_ms,
         volume,
+        loudness_gain,
         video: is_video_path(&session.path),
     }
 }
@@ -438,25 +485,23 @@ impl<S: Source> Source for TuningSource<S> {
 
 // ── 播放 ──────────────────────────────────────────────────────────────
 
-/// 音量档位 → 线性增益 → 软限幅。**套在调音链之后**（用户音量不该改动调音链的
-/// 测量口径），所以增益自己写一层 `Source`，不用 `Player::set_volume`（那个是纯乘、
-/// 满档 ×2.0 会硬削波）。
-struct GainSource<S: Source> {
+/// 音量档位 × 响度前级增益 → -1 dBTP 软限幅。**套在调音链之后**（用户音量不该
+/// 改动调音链的测量口径），所以增益自己写一层 `Source`，不用 `Player::set_volume`
+///（那个是纯乘、满档 ×2.0 会硬削波）。
+///
+/// Music-1：`volume`（0.0..=1.0 滑块）与 `loudness_gain`（0.25..=3.0）独立相乘，
+/// 后者不再被 `min(1.0)` 砍平。每个样本重读两个原子量 ⇒ 改响度即时生效。
+struct SoftLimitSource<S: Source> {
     inner: S,
 }
 
-impl<S: Source> Iterator for GainSource<S> {
+impl<S: Source> Iterator for SoftLimitSource<S> {
     type Item = Sample;
 
     fn next(&mut self) -> Option<Sample> {
         let sample = self.inner.next()?;
         // 每次取样都读一次档位：改音量立刻生效，不用重建播放链路。
-        let gain = gain();
-        Some(if gain >= 1.0 {
-            soft_limit(sample as f32 * gain) as Sample
-        } else {
-            (sample as f32 * gain) as Sample
-        })
+        Some(apply_loudness_gain(sample as f32, gain(), loudness_gain()) as Sample)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -464,7 +509,7 @@ impl<S: Source> Iterator for GainSource<S> {
     }
 }
 
-impl<S: Source> Source for GainSource<S> {
+impl<S: Source> Source for SoftLimitSource<S> {
     fn current_span_len(&self) -> Option<usize> {
         self.inner.current_span_len()
     }
@@ -522,8 +567,8 @@ fn play(root: &Path, path: &str, autoplay: bool) -> Result<PlayerDto, String> {
         }
     };
     let player = rodio::Player::connect_new(sink.mixer());
-    // 音量交给 `GainSource`（非线性 + 软限幅）；`Player::set_volume` 保持 1.0 直通。
-    player.append(GainSource {
+    // 音量交给 `SoftLimitSource`（非线性 + 响度前级 + 软限幅）；`Player::set_volume` 保持 1.0 直通。
+    player.append(SoftLimitSource {
         inner: TuningSource::new(decoder, tuning_shared, root.to_path_buf()),
     });
     if !autoplay {
@@ -694,6 +739,29 @@ pub fn volume_json(value: f32) -> String {
     ok(dto_of(guard.as_ref()))
 }
 
+/// `POST /api/music/loudness`：设响度前级增益（与音量滑块独立）。
+pub fn loudness_json(value: f32) -> String {
+    set_loudness_gain(value);
+    let guard = match SESSION.lock() {
+        Ok(guard) => guard,
+        Err(e) => return fail(e.to_string()),
+    };
+    ok(dto_of(guard.as_ref()))
+}
+
+/// `POST /api/music/play` 可选携带 `loudnessGain`：先落增益再起播。
+pub fn play_with_loudness_json(
+    root: &Path,
+    path: &str,
+    autoplay: bool,
+    loudness_gain: Option<f32>,
+) -> String {
+    if let Some(value) = loudness_gain {
+        set_loudness_gain(value);
+    }
+    play_json(root, path, autoplay)
+}
+
 pub fn status_json() -> String {
     match SESSION.lock() {
         Ok(guard) => ok(dto_of(guard.as_ref())),
@@ -704,6 +772,10 @@ pub fn status_json() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 两个响度测试都读写进程级原子量（`LOUDNESS_GAIN` / `VOLUME`），
+    /// 必须串行 —— 否则并行测试会把对方的增益值读进来。
+    static LOUDNESS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     /// 一个最小的合法 WAV（单声道 16bit 8kHz、8 个样本）。
     fn tiny_wav(path: &Path) {
@@ -834,5 +906,57 @@ mod tests {
         assert!(hotter < 1.0 && hotter > hot, "{hot} < {hotter} < 1.0");
         // 符号不能丢，否则左右声道相位/静音检测会坏
         assert!(soft_limit(-1.5) < 0.0);
+    }
+
+    /// Music-1：`gain = 2.0` 时小信号真实放大 2 倍，大信号被平滑限幅在 0.892 之内。
+    #[test]
+    fn soft_limit_source_scales_quiet_samples_and_clamps_hot_ones() {
+        let _serial = LOUDNESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 小信号（0.1 × 2 = 0.2，仍在 0.7 膝点内）⇒ 真正的 2 倍放大。
+        let quiet = apply_loudness_gain(0.1, 1.0, 2.0);
+        assert!((quiet - 0.2).abs() < 1e-6, "小信号必须真放大 2 倍，得到 {quiet}");
+
+        // 大信号：0.6 × 2 = 1.2 ⇒ 被软限幅压在 -1 dBTP 以下。
+        let hot = apply_loudness_gain(0.6, 1.0, 2.0);
+        assert!(hot > 0.7, "大信号仍应有动态：{hot}");
+        assert!(hot <= 0.892, "大信号必须被限幅在 0.892 以内：{hot}");
+
+        // 极端峰值 / 负半周：仍不超过上顶，符号不丢。
+        for sample in [1.0f32, 2.0, -1.0, -3.0] {
+            let out = apply_loudness_gain(sample, 1.0, 2.0);
+            assert!(out.abs() <= 0.892, "{sample} -> {out} 超出 -1 dBTP");
+            assert_eq!(out.signum(), sample.signum(), "符号必须保持");
+        }
+
+        // 响度前级与音量滑块独立相乘：volume 0.5 × loudness 2.0 = 1.0 倍。
+        let combined = apply_loudness_gain(0.3, 0.5, 2.0);
+        assert!((combined - 0.3).abs() < 1e-6, "{combined}");
+
+        // 真正的 `SoftLimitSource` 走一遍迭代器：前级增益 2.0 必须在输出里看得见。
+        set_loudness_gain(2.0);
+        let previous_volume = volume();
+        VOLUME.store(1.0f32.to_bits(), Ordering::Relaxed);
+        let expected = 0.1 * gain() * 2.0;
+        let source = buffer_source(vec![0.1, 0.15], 1, 8_000).expect("buffer");
+        let mut limited = SoftLimitSource { inner: source };
+        let first = limited.next().expect("sample");
+        assert!((first - expected).abs() < 1e-4, "SoftLimitSource 输出 {first}，期望 {expected}");
+        assert!(first > 0.1, "前级增益 2.0 必须让输出高于原始样本：{first}");
+        VOLUME.store(previous_volume.to_bits(), Ordering::Relaxed);
+        set_loudness_gain(DEFAULT_LOUDNESS_GAIN);
+    }
+
+    /// 响度增益范围：越界进夹紧区、非数保持原值。
+    #[test]
+    fn loudness_gain_is_clamped_to_its_legal_range() {
+        let _serial = LOUDNESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _before = set_loudness_gain(9.0);
+        assert!((loudness_gain() - LOUDNESS_GAIN_MAX).abs() < 1e-6);
+        let _ = set_loudness_gain(0.01);
+        assert!((loudness_gain() - LOUDNESS_GAIN_MIN).abs() < 1e-6);
+        let _ = set_loudness_gain(f32::NAN);
+        assert!((loudness_gain() - LOUDNESS_GAIN_MIN).abs() < 1e-6, "NAN 必须保持当前值");
+        let restored = set_loudness_gain(DEFAULT_LOUDNESS_GAIN);
+        assert!((restored - 1.0).abs() < 1e-6);
     }
 }

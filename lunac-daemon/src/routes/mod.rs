@@ -227,6 +227,7 @@ fn dispatch_scoped(
         ("GET", "/api/core/icon") => core::icon(&icon_path),
         ("GET", "/api/core/files") => core::files(&query, &kind, limit),
         ("GET", "/api/core/fs/list") => core::fs_list(root, target),
+        ("POST", "/api/core/fs/read") => core::fs_read(root, body),
         ("POST", "/api/core/fs/write") => core::fs_write(body),
         ("POST", "/api/core/fs/open") => core::fs_open(body),
         ("POST", "/api/core/fs/reveal") => core::fs_reveal(body),

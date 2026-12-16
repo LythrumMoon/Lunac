@@ -2288,6 +2288,13 @@ const GUIDED_CORE_MAX_PROMPT_CHARS: usize = 9_999;
 /// 否则表现为「回退之后模型突然不记得长期记忆」。
 const CONTEXT_BLOCK_HEADER: &str = "# Background context (fixed for this session)";
 
+/// 长期记忆注入块的硬边界规则。
+///
+/// 单独抽成常量：既保证每轮注入逐字节稳定（固定前缀缓存），也让「无主语指令只认
+/// 当前会话上一轮」这条约束可被单测直接钉住，而不是藏在拼接字符串里。
+const CONTEXT_BOUNDARY_RULE: &str =
+    "以下长期记忆仅作背景偏好参考；当用户说“再试一次 / 继续 / 重来”等无主语指令时，必须严格指向当前会话的上一轮对话，严禁跨会话套用历史测试或旧任务。";
+
 /// 把「长期记忆」拼成**一条 `user` 消息**（空 ⇒ `None`）。
 ///
 /// **2026-10-07**：往期会话索引**不再进这里**（原先与记忆同块）—— 新建对话必须与上个对话
@@ -2306,7 +2313,7 @@ fn context_block_message(memory_block: &str) -> Option<Value> {
     if m.is_empty() {
         return None;
     }
-    let text = format!("{CONTEXT_BLOCK_HEADER}\n{m}");
+    let text = format!("{CONTEXT_BLOCK_HEADER}\n{CONTEXT_BOUNDARY_RULE}\n\n{m}");
     Some(json!({
         "role": "user",
         "content": [{ "type": "text", "text": text }],
@@ -17664,6 +17671,35 @@ mod tests {
         );
     }
 
+    /// 7.1-A：上下文块必须声明硬边界 —— 长期记忆只作背景参考，无主语指令只能指向
+    /// 当前会话的上一轮；且该规则必须位于正文之前（固定前缀 / 缓存纪律）。
+    #[test]
+    fn context_block_declares_the_subjectless_instruction_boundary() {
+        let block = context_block_message("- 旧会话：ComputerUse 测试通过").expect("非空记忆应生成块");
+        let text = block
+            .pointer("/content/0/text")
+            .and_then(Value::as_str)
+            .expect("文本框");
+        assert!(text.starts_with(CONTEXT_BLOCK_HEADER), "{text}");
+        assert!(
+            text.contains("以下长期记忆仅作背景偏好参考"),
+            "必须写入硬边界规则：{text}"
+        );
+        assert!(
+            text.contains("必须严格指向当前会话的上一轮对话"),
+            "无主语指令只能指向当前会话上一轮：{text}"
+        );
+        assert!(
+            text.contains("严禁跨会话套用历史测试或旧任务"),
+            "要显式禁掉跨会话套用：{text}"
+        );
+        let rule_at = text.find(CONTEXT_BOUNDARY_RULE).expect("规则行");
+        let body_at = text.find("旧会话：ComputerUse 测试通过").expect("正文");
+        assert!(rule_at < body_at, "硬边界规则必须在记忆正文之前：{text}");
+        // 幂等判据仍认得它（回退 / 恢复后能认出并补回）。
+        assert!(is_context_block_msg(&block));
+    }
+
 
     /// 压缩边界刷新（§待办 3-9 C）：新块与旧块不同 ⇒ 写回快照 + **原地**替换 history 开头
     /// （长度不变，回滚锚点 `base` 不受影响）。
@@ -17680,7 +17716,7 @@ mod tests {
 
         assert_eq!(history.len(), 2, "原地替换，不改变消息条数（锚点 base 不动）");
         assert!(is_context_block_msg(&history[0]), "开头仍是可识别的上下文块");
-        let expected = format!("{CONTEXT_BLOCK_HEADER}\n- NEW-MEM");
+        let expected = format!("{CONTEXT_BLOCK_HEADER}\n{CONTEXT_BOUNDARY_RULE}\n\n- NEW-MEM");
         assert_eq!(
             history[0].pointer("/content/0/text").and_then(Value::as_str),
             Some(expected.as_str()),

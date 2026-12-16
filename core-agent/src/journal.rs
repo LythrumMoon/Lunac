@@ -198,6 +198,37 @@ pub struct ResumableRun {
     /// else the prompt head. May be empty.
     pub last_step: String,
     pub interrupted_at: u64,
+    /// Head of the prompt that started this run (`interruptedPrompt` on the
+    /// renderer side). Empty when the journal row never recorded one.
+    pub prompt: String,
+}
+
+/// Prompt head for a run: `meta_json.prompt_head` (written by `begin_turn`),
+/// falling back to the `turn_start` event payload.
+///
+/// 2.7-A：中断后的 `resumableRun.interruptedPrompt` 就取这个值 —— 用户要能看出
+/// 被中断的是哪一句提问，而不是只能看到一行工具名。
+pub fn run_prompt(snapshot: &RunSnapshot) -> String {
+    if let Ok(meta) = serde_json::from_str::<Value>(&snapshot.run.meta_json) {
+        if let Some(head) = meta.get("prompt_head").and_then(Value::as_str) {
+            let head = head.trim();
+            if !head.is_empty() {
+                return head.chars().take(200).collect();
+            }
+        }
+    }
+    snapshot
+        .events
+        .iter()
+        .find(|event| event.event_kind == "turn_start")
+        .and_then(|event| serde_json::from_str::<Value>(&event.payload_json).ok())
+        .and_then(|payload| {
+            payload
+                .get("prompt_head")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default()
 }
 
 /// Human-readable summary of what the run was doing when it stopped.
@@ -267,6 +298,7 @@ pub fn resumable_runs() -> Vec<ResumableRun> {
                 state: record.state.clone(),
                 last_step,
                 interrupted_at: record.updated_at,
+                prompt: snapshot.as_ref().map(run_prompt).unwrap_or_default(),
             })
         })
         .collect()
@@ -287,6 +319,7 @@ pub fn resumable_run(run_id: &str) -> Option<ResumableRun> {
         state: record.state,
         last_step: last_step_summary(&snapshot),
         interrupted_at: record.updated_at,
+        prompt: run_prompt(&snapshot),
     })
 }
 
@@ -381,5 +414,21 @@ mod tests {
         let mut snapshot = snapshot_with_checkpoint(json!([]));
         snapshot.events[0].payload_json = json!({ "prompt_head": "重构 token 校验" }).to_string();
         assert_eq!(last_step_summary(&snapshot), "重构 token 校验");
+    }
+
+    /// 2.7-A：中断后的 `resumableRun.interruptedPrompt` 取自 `meta_json.prompt_head`
+    /// （`begin_turn` 写进去的那一份），没有 meta 时退回 `turn_start` 事件。
+    #[test]
+    fn run_prompt_prefers_meta_and_falls_back_to_the_turn_start_event() {
+        let mut snapshot = snapshot_with_checkpoint(json!([]));
+        snapshot.run.meta_json = json!({ "prompt_head": "重建全文索引" }).to_string();
+        assert_eq!(run_prompt(&snapshot), "重建全文索引");
+
+        snapshot.run.meta_json = "{}".to_string();
+        snapshot.events[0].payload_json = json!({ "prompt_head": "修一下登录" }).to_string();
+        assert_eq!(run_prompt(&snapshot), "修一下登录");
+
+        snapshot.events[0].payload_json = "{}".to_string();
+        assert!(run_prompt(&snapshot).is_empty());
     }
 }

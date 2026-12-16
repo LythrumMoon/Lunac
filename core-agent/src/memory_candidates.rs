@@ -247,7 +247,7 @@ pub fn durable_facts_for_event(facts: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for fact in facts {
         let text = fact.trim();
-        if text.is_empty() || looks_like_credential(text) {
+        if text.is_empty() || looks_like_credential(text) || looks_like_one_off_test_log(text) {
             continue;
         }
         let text = log::truncate_chars(text, MAX_FACT_CHARS);
@@ -256,6 +256,38 @@ pub fn durable_facts_for_event(facts: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+/// 这条候选是否明显是**一次性调试 / 测试事件**（不允许进长期记忆）。
+///
+/// 短期验证噪音一旦落进长期记忆，下一句无主语的「再试一次」就会把它当成本会话的
+/// 上一轮任务。这里按高信号标记过滤：
+///   · `ComputerUse` 测试 / 探测记录；
+///   · `hello-lunac` / `approval-card-test` 这类占位验证串；
+///   · 临时文件验证过程日志（`tmp` / `temp` + `验证` / `测试` / `test`）。
+pub fn looks_like_one_off_test_log(fact: &str) -> bool {
+    let lower = fact.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "computeruse 测试",
+        "computeruse测试",
+        "computer use test",
+        "computeruse test",
+        "hello-lunac",
+        "approval-card-test",
+        "approval card test",
+    ];
+    if MARKERS.iter().any(|marker| lower.contains(marker)) {
+        return true;
+    }
+    // 临时文件验证 / 探测过程日志：同时命中「临时」与「验证/测试/探测」才算，
+    // 避免误杀「用户偏好把临时文件放 D 盘」这类真实的长期偏好。
+    let temporary = ["临时文件", "临时目录", "tmp", "temp", "%temp%"]
+        .iter()
+        .any(|marker| lower.contains(marker));
+    let probing = ["验证", "测试", "探测", "test", "probe", "verify"]
+        .iter()
+        .any(|marker| lower.contains(marker));
+    temporary && probing
 }
 
 #[cfg(test)]
@@ -417,5 +449,22 @@ mod tests {
         assert!(looks_like_credential("ghp_abcdef"));
         assert!(looks_like_credential("私钥口令"));
         assert!(!looks_like_credential("提交前跑完整回归"));
+    }
+
+    /// 一次性测试 / 调试噪音不得污染长期记忆。
+    #[test]
+    fn durable_facts_for_event_drops_one_off_test_logs() {
+        let facts = vec![
+            "ComputerUse 测试通过，点击了 x=10 y=20".to_string(),
+            "hello-lunac 占位测试已通过".to_string(),
+            "approval-card-test 记录：点击了允许".to_string(),
+            "临时文件验证：把 tmp/out.txt 写出来又删掉".to_string(),
+            "用户偏好中文回复".to_string(),
+        ];
+        let kept = durable_facts_for_event(&facts);
+        assert_eq!(kept, vec!["用户偏好中文回复".to_string()]);
+        assert!(looks_like_one_off_test_log("hello-lunac 占位测试"));
+        assert!(looks_like_one_off_test_log("approval-card-test"));
+        assert!(!looks_like_one_off_test_log("项目用 cargo clippy 零告警"));
     }
 }

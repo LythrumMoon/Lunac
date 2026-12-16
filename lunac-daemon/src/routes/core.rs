@@ -774,6 +774,88 @@ pub fn fs_delete(body: &[u8]) -> Response {
     Response::ok(json!({ "ok": true, "deleted": deleted }))
 }
 
+/// Resolve a possibly-relative path against an explicit `workspace` (or the
+/// persisted active workspace when the caller did not send one).
+///
+/// 2.1-C：预览面板只传相对路径（例如 `src/app.ts`）时，旧实现直接按进程当前目录
+/// 去读 ⇒ 必然 `文件不存在或无法读取`。
+fn resolve_read_path(root: &Path, raw: &str, workspace: Option<&str>) -> PathBuf {
+    let expanded = expand_home(raw);
+    if expanded.is_absolute() {
+        return expanded;
+    }
+    let base = workspace
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(expand_home)
+        .unwrap_or_else(|| {
+            let prefs = chat_settings::load(root);
+            chat_settings::resolve_workspace(root, &prefs).0
+        });
+    base.join(expanded)
+}
+
+/// Read one UTF-8 text file (`POST /api/core/fs/read`).
+pub fn fs_read(root: &Path, body: &[u8]) -> Response {
+    let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let Some(raw) = value
+        .get("path")
+        .or_else(|| value.get("file"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+    else {
+        return Response::error("400 Bad Request", "path is required");
+    };
+    if raw.is_empty() {
+        return Response::error("400 Bad Request", "path is empty");
+    }
+    let workspace = value
+        .get("workspace")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let target = resolve_read_path(root, raw, workspace);
+    let resolved = target.canonicalize().unwrap_or_else(|_| target.clone());
+    if resolved.is_dir() {
+        return Response::ok(json!({
+            "ok": true,
+            "path": clean_display_path(&resolved),
+            "kind": "directory",
+        }));
+    }
+    match std::fs::read(&resolved) {
+        Ok(bytes) => {
+            let truncated = bytes.len() > 1_000_000;
+            let slice = if truncated { &bytes[..1_000_000] } else { &bytes[..] };
+            match String::from_utf8(slice.to_vec()) {
+                Ok(content) => Response::ok(json!({
+                    "ok": true,
+                    "path": clean_display_path(&resolved),
+                    "kind": "text",
+                    "content": content,
+                    "size": bytes.len(),
+                    "truncated": truncated,
+                })),
+                Err(_) => Response::ok(json!({
+                    "ok": true,
+                    "path": clean_display_path(&resolved),
+                    "kind": "binary",
+                    "size": bytes.len(),
+                })),
+            }
+        }
+        Err(error) => Response::ok(json!({
+            "ok": false,
+            "path": clean_display_path(&resolved),
+            "kind": "missing",
+            "content": format!("文件不存在或无法读取：{}（{error}）", clean_display_path(&resolved)),
+        })),
+    }
+}
+
 /// Write UTF-8 text to a file, creating missing parent directories.
 ///
 /// Used by the preview panel to persist edited documents. Drive roots and empty
@@ -1669,6 +1751,44 @@ mod tests {
         );
         assert_eq!(response.status, "200 OK", "{}", response.body);
         assert_eq!(std::fs::read_to_string(&target).expect("read"), "routed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 2.1-C：预览面板只给相对路径时必须能读到文件 —— 显式 `workspace` 与
+    /// 持久化工作区两条兜底路径都要生效。
+    #[test]
+    fn fs_read_resolves_relative_paths_against_the_workspace() {
+        let root = temp_dir("fs-read-relative");
+        let workspace = root.join("project");
+        std::fs::create_dir_all(workspace.join("src")).expect("workspace");
+        std::fs::write(workspace.join("src").join("main.rs"), "fn main() {}").expect("write");
+
+        // 1) 显式 `workspace` 参数 + 相对路径。
+        let body = json!({ "path": "src/main.rs", "workspace": workspace.to_string_lossy() });
+        let response = super::super::dispatch(&root, "POST", "/api/core/fs/read", &json_body(body));
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let value: Value = serde_json::from_str(&response.body).expect("read JSON");
+        assert_eq!(value["ok"], true, "{}", response.body);
+        assert_eq!(value["kind"], "text");
+        assert_eq!(value["content"], "fn main() {}");
+
+        // 2) 不传 `workspace`：回落持久化保存的当前工作区根路径。
+        let prefs_patch = json!({ "workspace": workspace.to_string_lossy() });
+        chat_settings::save_patch(&root, &prefs_patch).expect("persist workspace");
+        let body = json!({ "path": "src/main.rs" });
+        let response = super::super::dispatch(&root, "POST", "/api/core/fs/read", &json_body(body));
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let value: Value = serde_json::from_str(&response.body).expect("read JSON");
+        assert_eq!(value["ok"], true, "{}", response.body);
+        assert_eq!(value["content"], "fn main() {}");
+
+        // 3) 绝对路径仍然直接读（不受 workspace 影响）。
+        let absolute = workspace.join("src").join("main.rs");
+        let body = json!({ "path": absolute.to_string_lossy() });
+        let response = super::super::dispatch(&root, "POST", "/api/core/fs/read", &json_body(body));
+        let value: Value = serde_json::from_str(&response.body).expect("read JSON");
+        assert_eq!(value["content"], "fn main() {}");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
