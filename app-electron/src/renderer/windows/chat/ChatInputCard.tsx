@@ -64,6 +64,20 @@ export function coreModeFromToolProfile(
   return value === "clean_core" ? "clean_core" : "heavy_core";
 }
 
+/**
+ * 内核档位偏好 → 后端 `tool_profile` 环境变量值（发消息时随请求体下传）。
+ * `auto` 不指定（由宿主选路），`clean_core` / `heavy_core` 显式指定。
+ */
+export function toolProfileForCoreMode(mode?: CoreMode | null): string {
+  if (mode === "clean_core") {
+    return "clean_core";
+  }
+  if (mode === "heavy_core") {
+    return "desktop_full";
+  }
+  return "";
+}
+
 /** 内核名称：`CleanCore` / `HeavyCore`。 */
 export function coreModeLabel(mode: CoreModeEffective): string {
   return mode === "clean_core" ? "CleanCore" : "HeavyCore";

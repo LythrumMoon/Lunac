@@ -100,15 +100,17 @@ describe("preview terminal wiring from the chat window", () => {
     "clicking 终端 in the preview mounts an xterm host and posts terminal/start first",
     async () => {
       render(<WindowRouter kind="chat" />);
-      await screen.findByRole("button", { name: "AI 设置" });
+      await screen.findByRole("button", { name: "AI 设置" }, { timeout: 5000 });
 
       fireEvent.click(screen.getByTestId("chat-preview-pull-tab"));
-      // 终端 lives in the 文件 dropdown group.
-      fireEvent.click(await screen.findByRole("button", { name: "文件" }));
+      // 终端 lives in the 文件 dropdown group. 预览面板是懒加载的，并发跑测时
+      // 挂载可能慢于默认的 1s 轮询窗口，这里显式放宽。
+      fireEvent.click(await screen.findByRole("button", { name: "文件" }, { timeout: 5000 }));
       fireEvent.click(
-        within(await screen.findByRole("menu", { name: "文件" })).getByRole("menuitem", {
-          name: "终端",
-        }),
+        within(await screen.findByRole("menu", { name: "文件" }, { timeout: 5000 })).getByRole(
+          "menuitem",
+          { name: "终端" },
+        ),
       );
 
       await waitFor(() => expect(screen.queryByTestId("terminal-host")).not.toBeNull(), {

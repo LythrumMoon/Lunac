@@ -250,3 +250,23 @@ export async function loadDaemonPickerEntries(path: string): Promise<FilePickerL
     drives: normalizeQuick(payload.drives),
   };
 }
+
+/**
+ * 取一个本地媒体文件的原始字节（音乐插件本地播放的响度估算用）。
+ *
+ * 播放本身仍由 daemon 的 rodio 负责，这里只读一份分析数据：同一个 loopback
+ * 基础地址 + Bearer token，只是期望二进制响应而不是 JSON。
+ */
+export async function daemonFetchBytes(route: string): Promise<Uint8Array | null> {
+  try {
+    const { url, headers } = await resolveTarget(route);
+    const response = await fetch(url, { headers });
+    if (!response.ok) {
+      return null;
+    }
+    const buffer = await response.arrayBuffer();
+    return buffer.byteLength > 0 ? new Uint8Array(buffer) : null;
+  } catch {
+    return null;
+  }
+}

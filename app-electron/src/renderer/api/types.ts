@@ -65,6 +65,12 @@ export interface AgentSendRequest {
    * `tool_profile` 为最终权威。
    */
   core_mode?: "clean_core" | "heavy_core";
+  /**
+   * 内核档位对应的后端工具档位（`clean_core` / `desktop_full`）。非空且与该
+   * slot 当前生效档位不同时，daemon 会带着原 `sessionId` 重启该 slot
+   * （写入 `LUNAC_TOOL_PROFILE`），同一会话内切档也不回退。
+   */
+  tool_profile?: string;
   request_id?: string;
   requestId?: string;
   behavior?: "allow" | "deny";

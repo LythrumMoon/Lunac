@@ -193,6 +193,19 @@ fn is_default_title(title: &str) -> bool {
         || title == "未命名会话"
 }
 
+/// 请求体里显式指定的工具档位（由前端的内核选择映射而来）。
+/// 空值视为未指定，交给后端选路器决定。
+fn request_tool_profile(value: &Value) -> Option<String> {
+    for key in ["tool_profile", "toolProfile"] {
+        if let Some(text) = value.get(key).and_then(Value::as_str) {
+            if let Some(profile) = non_empty_text(text) {
+                return Some(profile);
+            }
+        }
+    }
+    None
+}
+
 fn session_title(prompt: &str) -> String {
     let compact = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut title: String = compact.chars().take(SESSION_TITLE_CHARS).collect();
@@ -1225,6 +1238,28 @@ fn send(root: &Path, slot: &str, body: &[u8], approval: bool) -> Response {
             let requested = request_session_id(&value);
             if let Err(error) = persist_user_turn(root, slot, &prompt, requested) {
                 eprintln!("[lunac-daemon] persist chat session failed (slot={slot}): {error}");
+            }
+        }
+    }
+    // 同会话内切换内核（CleanCore ↔ HeavyCore）：前端把用户选择映射成
+    // `tool_profile` 随请求体下传。非空且与该 slot 当前生效档位不同时，
+    // 带着原 session id 重启子进程，让 `LUNAC_TOOL_PROFILE` 真正生效。
+    if !approval {
+        if let Some(profile) = request_tool_profile(&value) {
+            if agent::slot_tool_profile(slot).as_deref() != Some(profile.as_str()) {
+                if agent::running_slot(slot) {
+                    let session_id = request_session_id(&value)
+                        .or_else(|| bound_session_id(slot))
+                        .unwrap_or_default();
+                    if let Err(error) =
+                        agent::restart_slot_with_profile(root, slot, &profile, &session_id)
+                    {
+                        eprintln!("[lunac-daemon] tool profile restart failed (slot={slot}): {error}");
+                    }
+                } else {
+                    // 还没起进程：只记住档位，下一次 start 直接带上。
+                    agent::remember_slot_tool_profile(slot, &profile);
+                }
             }
         }
     }

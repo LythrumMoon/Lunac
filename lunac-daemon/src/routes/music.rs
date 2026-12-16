@@ -384,6 +384,28 @@ fn rescan_library(root: &Path, body: &[u8]) -> Response {
 }
 
 /// Wrap a `lunac_core::player` JSON reply (`{ok,error,data}`) as an HTTP response.
+/// 该路径是否在已扫描的音乐库里（`GET /api/music/file` 的白名单）。
+fn library_has_path(root: &Path, path: &str) -> bool {
+    let wanted = clean_path_string(path);
+    if wanted.is_empty() {
+        return false;
+    }
+    let state = load_state(root);
+    let Some(tracks) = state
+        .get("library")
+        .and_then(|library| library.get("tracks"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    tracks.iter().any(|track| {
+        track
+            .get("path")
+            .and_then(Value::as_str)
+            .is_some_and(|candidate| clean_path_string(candidate) == wanted)
+    })
+}
+
 fn player_response(raw: String) -> Response {
     match serde_json::from_str::<Value>(&raw) {
         Ok(value) if value.get("ok").and_then(Value::as_bool) == Some(true) => Response::ok(value),
@@ -577,6 +599,23 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
             match std::fs::read_to_string(&lrc_path) {
                 Ok(text) => Response::ok(json!({ "ok": true, "lines": parse_lrc(&text) })),
                 Err(_) => Response::ok(json!({ "ok": true, "lines": [] })),
+            }
+        }
+        // 本地播放响度估算：渲染层需要原始字节做 Web Audio 解码（AudioBuffer），
+        // 才能算出每首歌的 RMS / LUFS。与封面同样只读库里已扫描的文件。
+        ("GET", "file", _) => {
+            let path = query_param(target, "path").unwrap_or_default();
+            let path = path.trim();
+            if path.is_empty() {
+                return Response::error("400 Bad Request", "path is required");
+            }
+            // 只能读音乐库里已扫描的音频文件，不接受任意路径。
+            if !library_has_path(root, path) {
+                return Response::error("403 Forbidden", "path is not in the music library");
+            }
+            match std::fs::read(path) {
+                Ok(bytes) => Response::bytes("200 OK", "application/octet-stream", bytes),
+                Err(error) => Response::error("404 Not Found", format!("cannot read {path}: {error}")),
             }
         }
         _ => Response::error("404 Not Found", "unknown music action"),

@@ -238,7 +238,7 @@ describe("parallel chat slots", () => {
     render(<WindowRouter kind="chat" />);
     await screen.findByRole("button", { name: "AI 设置" });
 
-    await typeAndSend("会话一");
+    await typeAndSend("甲组问题");
     await waitFor(() => expect(calls).toContain("POST /api/agent/chat0/send"));
     const sockets = () => FakeSocket.all;
     sockets()
@@ -246,7 +246,7 @@ describe("parallel chat slots", () => {
       ?.emitText("回复甲");
 
     fireEvent.click(screen.getByRole("button", { name: "新建对话" }));
-    await typeAndSend("会话二");
+    await typeAndSend("乙组问题");
     await waitFor(() => expect(calls).toContain("POST /api/agent/chat1/send"));
     sockets()
       .find((ws) => ws.slot === "chat1")
@@ -257,7 +257,7 @@ describe("parallel chat slots", () => {
 
     // Switching back to the first conversation restores its live stream.
     const first = screen.getAllByRole("listitem").find((row) =>
-      row.textContent?.includes("会话一"),
+      row.textContent?.includes("甲组问题"),
     );
     expect(first).toBeTruthy();
     fireEvent.click(first!);

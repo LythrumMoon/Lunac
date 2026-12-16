@@ -154,9 +154,11 @@ describe("PreviewPanel top actions", () => {
     const panels = screen.getByRole("button", { name: "面板" });
     fireEvent.click(panels);
     const panelsMenu = screen.getByRole("menu", { name: "面板" });
-    for (const label of ["计算机使用", "会话摘要", "并行", "上下文"]) {
+    for (const label of ["计算机使用", "并行", "上下文"]) {
       expect(within(panelsMenu).getByRole("menuitem", { name: label })).toBeTruthy();
     }
+    // 会话摘要 已从面板菜单与标签页体系中移除。
+    expect(within(panelsMenu).queryByRole("menuitem", { name: "会话摘要" })).toBeNull();
   });
 
   it("toggles the file tree from the 文件 dropdown", () => {

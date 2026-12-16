@@ -666,8 +666,8 @@ export function WorkspaceTree({
 
   /**
    * Center the highlighted folder inside the tree's own scroll container.
-   * `scrollIntoView` is called on the row node (never `#results-list` / chat),
-   * and the container `scrollTop` fallback keeps jsdom and WebView2 aligned.
+   * 只用文件树自己的 `scrollTop`：不调用会让祖先滚动容器一起滚的 API，
+   * 免得抖掉用户正在读的位置。
    */
   useEffect(() => {
     if (!highlightedPath || view !== "all") {
@@ -681,10 +681,6 @@ export function WorkspaceTree({
       content.querySelectorAll<HTMLElement>("[data-path]"),
     ).find((row) => normalizePath(row.dataset.path ?? "") === highlightedPath);
     if (!node) {
-      return;
-    }
-    if (typeof node.scrollIntoView === "function") {
-      node.scrollIntoView({ block: "center" });
       return;
     }
     content.scrollTop = Math.max(

@@ -88,7 +88,7 @@ describe("selection helpers", () => {
 });
 
 describe("SelectionCapsule", () => {
-  it("renders 引用 and 侧对话 with inline SVG only", () => {
+  it("renders 引用 Ctrl+L and 侧对话 with inline SVG only", () => {
     const onQuote = vi.fn();
     const onSideChat = vi.fn();
     render(
@@ -101,7 +101,7 @@ describe("SelectionCapsule", () => {
       />,
     );
     const capsule = screen.getByTestId("selection-capsule");
-    expect(capsule.textContent).toBe("引用侧对话");
+    expect(capsule.textContent).toBe("引用 Ctrl+L侧对话");
     expect(capsule.querySelectorAll("svg").length).toBe(3);
     // Anchored above the selection centre, never at the default 0/0.
     expect(capsule.style.top).toBe("232px");

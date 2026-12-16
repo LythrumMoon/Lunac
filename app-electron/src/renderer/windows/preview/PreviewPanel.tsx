@@ -30,12 +30,10 @@ import {
   SIDE_CHAT_TAB,
   COMPUTER_USE_TAB,
   CONTEXT_TAB,
-  SESSION_TREE_TAB,
   reorderPreviewTabs,
   withSideChatTab,
   withComputerUseTab,
   withContextTab,
-  withSessionTreeTab,
   tabTitleFromPath,
   type PreviewTab,
   type PreviewTabKind,
@@ -46,8 +44,6 @@ import type {
   SubagentWorktreeItem,
   WorktreeMetricsSnapshot,
 } from "../../api/daemonClient";
-import { SessionTreeView } from "./SessionTreeView";
-import { sessionTreeFromProjects } from "../chat/sessionSummary";
 import {
   ComputerUsePanel,
   type ComputerUseDataSource,
@@ -80,7 +76,6 @@ export type PreviewAction =
   | "file"
   | "terminal"
   | "session"
-  | "session-tree"
   | "side-chat"
   | "context"
   | "worktrees";
@@ -101,7 +96,7 @@ export const PREVIEW_MENU_LABELS: Record<PreviewMenuGroup, string> = {
 
 export const PREVIEW_MENU_ACTIONS: Record<PreviewMenuGroup, readonly PreviewAction[]> = {
   files: ["file", "terminal"],
-  panels: ["session", "session-tree", "worktrees", "side-chat", "context"],
+  panels: ["session", "worktrees", "side-chat", "context"],
 };
 
 export const DEFAULT_PREVIEW_STORAGE_KEY = "lunac.preview.state";
@@ -519,8 +514,19 @@ export function selectionExcerpt(selected: string = "", message: string = ""): s
   return ["关于这段内容：", ...lines].join("\n");
 }
 
-function ActionIcon({ action }: { action: PreviewAction }) {
-  const paths: Record<PreviewAction, ReactNode> = {
+/** 文件操作子项图标键（与 PreviewAction 同源，但彼此不复用）。 */
+export type PreviewFileIcon =
+  | "new-file"
+  | "save"
+  | "refresh"
+  | "locate"
+  | "reveal";
+
+type PreviewIconKey = PreviewAction | PreviewFileIcon;
+
+/** 每个菜单项一枚专属语义图标；任意两项不得复用同一条 path。 */
+function ActionIcon({ action }: { action: PreviewIconKey }) {
+  const paths: Record<PreviewIconKey, ReactNode> = {
     file: (
       <>
         <path d="M3 7.5A1.5 1.5 0 0 1 4.5 6h4l1.8 2.2h8.7A1.5 1.5 0 0 1 20.5 9.7v8.3a1.5 1.5 0 0 1-1.5 1.5H4.5A1.5 1.5 0 0 1 3 18z" />
@@ -541,12 +547,38 @@ function ActionIcon({ action }: { action: PreviewAction }) {
         <path d="M12 16.5v4" />
       </>
     ),
-    "session-tree": (
+    "new-file": (
       <>
-        <path d="M4 6h6" />
-        <path d="M4 12h10" />
-        <path d="M4 18h14" />
-        <path d="M13 6h2.5" />
+        <path d="M13.5 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h6" />
+        <path d="M13.5 3L18 7.5h-3.5A1 1 0 0 1 13.5 3z" />
+        <path d="M17.5 14.5v6M14.5 17.5h6" />
+      </>
+    ),
+    save: (
+      <>
+        <path d="M5 4h11l3 3v13H5z" />
+        <path d="M8.5 4v5h6V4" />
+        <path d="M8.5 20v-5.5h7V20" />
+      </>
+    ),
+    refresh: (
+      <>
+        <path d="M19.5 12a7.5 7.5 0 1 1-2.4-5.5" />
+        <path d="M19.5 4.5V10h-5.2" />
+      </>
+    ),
+    locate: (
+      <>
+        <circle cx="11" cy="11" r="6" />
+        <path d="M11 8v6M8 11h6" />
+        <path d="M15.6 15.6L20 20" />
+      </>
+    ),
+    reveal: (
+      <>
+        <path d="M3 8.5V6.5A1.5 1.5 0 0 1 4.5 5h4l1.8 2.2h8.7A1.5 1.5 0 0 1 20.5 9v1.5" />
+        <path d="M3 9.5h18l-1.6 8.2a1.5 1.5 0 0 1-1.5 1.3H6.1a1.5 1.5 0 0 1-1.5-1.3z" />
+        <path d="M10 13.5h4" />
       </>
     ),
     "side-chat": (
@@ -596,7 +628,6 @@ const ACTION_LABELS: Record<PreviewAction, string> = {
   file: "文件树",
   terminal: "终端",
   session: "计算机使用",
-  "session-tree": "会话摘要",
   "side-chat": "侧对话",
   context: "上下文",
   worktrees: "并行",
@@ -806,12 +837,6 @@ export function PreviewPanel({
   ).length;
   const worktreeBadgeCount = worktreeRunningCount + worktreeConflictCount;
   /**
-   * The 会话摘要 tab renders one node per session, one row per turn, one row per
-   * written file. Titles come from the project rows WindowRouter builds, which
-   * are the same whole-session titles the chat rail shows.
-   */
-  const sessionTreeNodes = useMemo(() => sessionTreeFromProjects(projects), [projects]);
-  /**
    * Images never reach Monaco: a `.png` or a ShareX `.bmp` screenshot would
    * only render binary gibberish. Workspace files and out-of-workspace
    * attachments both land on the same native viewer.
@@ -923,15 +948,6 @@ export function PreviewPanel({
     setTabs((current) => visiblePreviewTabs(withWorktreeTab(current)));
     setActiveId(WORKTREE_TAB.id);
     onRefreshWorktrees?.();
-  };
-
-  /**
-   * The 会话摘要 tab: the 3-level session tree. One tab only — repeated presses
-   * focus the existing one instead of growing a second copy.
-   */
-  const openSessionTreeTab = () => {
-    setTabs((current) => visiblePreviewTabs(withSessionTreeTab(current)));
-    setActiveId(SESSION_TREE_TAB.id);
   };
 
   const contextRequestRef = useRef(0);
@@ -1518,7 +1534,7 @@ export function PreviewPanel({
         }}
       >
         <span className="lunac-preview-menu__item-icon" aria-hidden="true">
-          <ActionIcon action="file" />
+          <ActionIcon action="new-file" />
         </span>
         <span className="lunac-preview-menu__item-label">新建文件</span>
       </button>
@@ -1532,7 +1548,7 @@ export function PreviewPanel({
         }}
       >
         <span className="lunac-preview-menu__item-icon" aria-hidden="true">
-          <ActionIcon action="file" />
+          <ActionIcon action="save" />
         </span>
         <span className="lunac-preview-menu__item-label">保存</span>
       </button>
@@ -1546,7 +1562,7 @@ export function PreviewPanel({
         }}
       >
         <span className="lunac-preview-menu__item-icon" aria-hidden="true">
-          <ActionIcon action="file" />
+          <ActionIcon action="refresh" />
         </span>
         <span className="lunac-preview-menu__item-label">刷新</span>
       </button>
@@ -1561,7 +1577,7 @@ export function PreviewPanel({
         }}
       >
         <span className="lunac-preview-menu__item-icon" aria-hidden="true">
-          <ActionIcon action="file" />
+          <ActionIcon action="locate" />
         </span>
         <span className="lunac-preview-menu__item-label">定位当前文件</span>
       </button>
@@ -1576,7 +1592,7 @@ export function PreviewPanel({
         }}
       >
         <span className="lunac-preview-menu__item-icon" aria-hidden="true">
-          <ActionIcon action="file" />
+          <ActionIcon action="reveal" />
         </span>
         <span className="lunac-preview-menu__item-label">在资源管理器中打开</span>
       </button>
@@ -1596,13 +1612,11 @@ export function PreviewPanel({
           ? terminalVisible
           : action === "session"
             ? computerUseActive
-            : action === "session-tree"
-              ? activeTab.kind === "session-tree"
-              : action === "worktrees"
-                ? worktreeActive
-                : action === "side-chat"
-                  ? sideChatOpen
-                  : activeTab.kind === "context";
+            : action === "worktrees"
+              ? worktreeActive
+              : action === "side-chat"
+                ? sideChatOpen
+                : activeTab.kind === "context";
     const close = () => setOpenMenu(null);
     const onSelect = () => {
       switch (action) {
@@ -1614,9 +1628,6 @@ export function PreviewPanel({
           break;
         case "session":
           openComputerUse();
-          break;
-        case "session-tree":
-          openSessionTreeTab();
           break;
         case "worktrees":
           openWorktreeTab();
@@ -1847,13 +1858,6 @@ export function PreviewPanel({
                   }}
                   onResolveConflicts={onResolveWorktreeConflicts}
                   onRefresh={onRefreshWorktrees}
-                />
-              ) : activeTab.kind === "session-tree" ? (
-                <SessionTreeView
-                  nodes={sessionTreeNodes}
-                  activeSessionId={null}
-                  onOpenFile={(path) => openFile(path)}
-                  onSelectSession={(sessionId) => onOpenSession?.(sessionId)}
                 />
               ) : activeTab.kind === "workspace" ? (
                 <div className="lunac-preview-panel__empty">

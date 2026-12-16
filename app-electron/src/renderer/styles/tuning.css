@@ -1263,11 +1263,11 @@
   fill: rgba(220, 226, 234, 0.16);
   stroke: rgba(220, 226, 234, 0.9);
   stroke-width: 1.4;
-  cursor: grab;
+  cursor: default;
 }
 
 .lunac-tuning__graph-dot:active {
-  cursor: grabbing;
+  cursor: default;
 }
 
 .lunac-tuning__graph-dot-core {

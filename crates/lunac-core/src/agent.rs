@@ -1852,7 +1852,9 @@ pub fn launch_spec_for_slot(root: &Path, raw_slot: &str) -> Result<LaunchSpec, S
     // 常驻进程在首条用户消息之前启动，prompt 在这里通常还不可用（传空串）；
     // 显式桌面槽位（pet）仍会命中 desktop_full，其余按模型强弱硬选。
     let model = spec.model.clone();
-    let explicit_profile = std::env::var(TOOL_PROFILE_ENV).ok();
+    // 槽位级覆盖（同会话切档）优先，其次才是宿主环境继承值。
+    let explicit_profile = slot_tool_profile(slot_name.as_str())
+        .or_else(|| memory_mode_env_from(std::env::var(TOOL_PROFILE_ENV).ok().as_deref()));
     apply_tool_profile_env(
         &mut spec.env,
         &model,
@@ -1991,6 +1993,43 @@ pub fn start_slot(root: &Path, raw_slot: &str) -> Result<(), String> {
     start_slot_with_extra(root, raw_slot, &[])
 }
 
+/// 显式工具档位（`LUNAC_TOOL_PROFILE`）的槽位级覆盖。
+///
+/// 同一会话内切换 CleanCore / HeavyCore 时，前端把用户选择随请求体下传；
+/// daemon 先记到这里，再带着原 session id 重启 slot，让子进程真正拿到新的
+/// `LUNAC_TOOL_PROFILE`。此前它只能从宿主进程环境继承，切档之后要么不生效、
+/// 要么在下一次 spawn 时退回旧值。
+static TOOL_PROFILE_OVERRIDES: OnceLock<Mutex<std::collections::HashMap<String, String>>> =
+    OnceLock::new();
+
+fn tool_profile_overrides() -> &'static Mutex<std::collections::HashMap<String, String>> {
+    TOOL_PROFILE_OVERRIDES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 该槽位当前生效的显式工具档位（`None` = 未指定，交给路由器决定）。
+pub fn slot_tool_profile(raw_slot: &str) -> Option<String> {
+    let slot = normalize_slot(raw_slot);
+    tool_profile_overrides()
+        .lock()
+        .ok()?
+        .get(slot.as_str())
+        .cloned()
+}
+
+/// 记住一个槽位的显式工具档位；空值只是清掉覆盖，不算切换。
+pub fn remember_slot_tool_profile(raw_slot: &str, profile: &str) {
+    let slot = normalize_slot(raw_slot);
+    let value = profile.trim();
+    let Ok(mut guard) = tool_profile_overrides().lock() else {
+        return;
+    };
+    if value.is_empty() {
+        guard.remove(slot.as_str());
+    } else {
+        guard.insert(slot, value.to_string());
+    }
+}
+
 /// Start a slot with extra CLI args (M7: `--resume-run <run_id>`).
 pub fn start_slot_with_extra(root: &Path, raw_slot: &str, extra: &[String]) -> Result<(), String> {
     let slot = slot(raw_slot);
@@ -2003,9 +2042,20 @@ pub fn start_slot_with_extra(root: &Path, raw_slot: &str, extra: &[String]) -> R
     if slot_running(slot) {
         return Ok(());
     }
-    let spec = launch_spec_for_slot(root, slot.name.as_str())?;
+    let mut spec = launch_spec_for_slot(root, slot.name.as_str())?;
+    // 槽位级显式档位覆盖优先于宿主环境：同会话切档后旧环境值不得把它拉回来。
+    if let Some(profile) = slot_tool_profile(slot.name.as_str()) {
+        set_env(&mut spec.env, TOOL_PROFILE_ENV, profile);
+    }
     let mut args = spec.args.clone();
-    args.extend(extra.iter().cloned());
+    // 额外参数必须落在结尾的 `.` 位置参数之前，否则会被当成 workdir。
+    if args.last().is_some_and(|last| last == ".") {
+        args.pop();
+        args.extend(extra.iter().cloned());
+        args.push(".".to_string());
+    } else {
+        args.extend(extra.iter().cloned());
+    }
 
     let mut cmd = Command::new(&spec.exe);
     // R1（2026-12-09）：`lunac-daemon.exe` 自身兼作 agent 入口 —— 加 `--agent` 进入
@@ -2031,6 +2081,10 @@ pub fn start_slot_with_extra(root: &Path, raw_slot: &str, extra: &[String]) -> R
     // 「注入什么」，描述不了「不许带进什么」。
     for key in env_removals_for_slot(slot.name.as_str()) {
         cmd.env_remove(key);
+    }
+    // 同会话切档重启时把原会话 id 留在环境里，子进程据此在同一会话内继续。
+    for (key, value) in slot_tool_restart_env(slot.name.as_str()) {
+        cmd.env(key, value);
     }
 
     eprintln!(
@@ -2164,6 +2218,78 @@ pub fn start_slot_resume(root: &Path, raw_slot: &str, run_id: &str) -> Result<()
         raw_slot,
         &["--resume-run".to_string(), run_id.to_string()],
     )
+}
+
+/// 同会话切档（CleanCore ↔ HeavyCore）：带上原 session id 重启该 slot。
+///
+/// 常驻子进程只在 spawn 时读一次 `LUNAC_TOOL_PROFILE`，不重启就换不掉已经加载
+/// 好的工具集。会话 id 以 `LUNAC_RESUME_SESSION` 传下去；只有当它是 provider
+/// 自己的会话 id（UUID 形状）时才追加 `--resume`，否则 CLI 会因为「不认识这个
+/// 会话」直接退出，把整轮对话弄没。
+pub fn restart_slot_with_profile(
+    root: &Path,
+    raw_slot: &str,
+    profile: &str,
+    session_id: &str,
+) -> Result<(), String> {
+    remember_slot_tool_profile(raw_slot, profile);
+    stop_slot(raw_slot);
+    // 与 `start_slot_resume` 同样的收紧间隔：给被杀的旧进程一点时间释放会话文件，
+    // 否则新进程一启动就去抢同一份锁。
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let session = session_id.trim();
+    let extra = if is_resumable_session_id(session) {
+        vec!["--resume".to_string(), session.to_string()]
+    } else {
+        Vec::new()
+    };
+    remember_tool_restart_env(raw_slot, session);
+    start_slot_with_extra(root, raw_slot, &extra)
+}
+
+/// 该 id 是否是 provider 自己签发的会话 id（UUID 形状）。
+fn is_resumable_session_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(index, byte)| match index {
+        8 | 13 | 18 | 23 => *byte == b'-',
+        _ => byte.is_ascii_hexdigit(),
+    })
+}
+
+/// 记住某个槽位下次 spawn 需要带下去的环境（`LUNAC_RESUME_SESSION`）。
+fn remember_tool_restart_env(raw_slot: &str, session_id: &str) {
+    let slot = normalize_slot(raw_slot);
+    let Ok(mut guard) = tool_restart_env().lock() else {
+        return;
+    };
+    if session_id.is_empty() {
+        guard.remove(slot.as_str());
+        return;
+    }
+    guard.insert(
+        slot,
+        vec![("LUNAC_RESUME_SESSION", session_id.to_string())],
+    );
+}
+
+fn slot_tool_restart_env(raw_slot: &str) -> Vec<(&'static str, String)> {
+    let slot = normalize_slot(raw_slot);
+    tool_restart_env()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(slot.as_str()).cloned())
+        .unwrap_or_default()
+}
+
+static TOOL_RESTART_ENV: OnceLock<Mutex<std::collections::HashMap<String, Vec<(&'static str, String)>>>> =
+    OnceLock::new();
+
+fn tool_restart_env() -> &'static Mutex<std::collections::HashMap<String, Vec<(&'static str, String)>>>
+{
+    TOOL_RESTART_ENV.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
 pub fn stop() {

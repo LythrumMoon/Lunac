@@ -21,6 +21,7 @@ import {
 
 import tonearmUrl from "../../assets/music-tonearm.png";
 import {
+  daemonFetchBytes,
   daemonGetJson,
   daemonPostJson,
   loadDaemonPickerEntries,
@@ -39,6 +40,20 @@ import {
 import { AddFolderModeModal, type AddFolderMode } from "./AddFolderModeModal";
 import { AddToPlaylistsModal } from "./AddToPlaylistsModal";
 import {
+  LOUDNESS_MODES,
+  LOUDNESS_TARGETS,
+  createLoudnessLeveller,
+  daemonFileRoute,
+  estimateLufs,
+  loudnessGain,
+  readCachedLufs,
+  readLoudnessMode,
+  writeCachedLufs,
+  writeLoudnessMode,
+  type LoudnessLeveller,
+  type LoudnessMode,
+} from "./localLoudness";
+import {
   PlaylistEditorModal,
   type PlaylistEditorValue,
 } from "./PlaylistEditorModal";
@@ -53,6 +68,8 @@ export interface MusicTrack {
   artist?: string;
   album?: string;
   durationMs?: number;
+  /** 文件字节数（daemon 扫描时写入），响度缓存按路径 + 大小定 key。 */
+  sizeBytes?: number;
   cover?: string;
   online?: boolean;
 }
@@ -806,6 +823,18 @@ export function MusicWindow({
   const trackListRef = useRef<HTMLUListElement>(null);
   /** Tracks already visited in `shuffle` mode, so 上一首 can walk back. */
   const shuffleHistoryRef = useRef<string[]>([]);
+  /** 本地播放专属响度档位（关 / 标准 -14 LUFS / 响亮 -11 LUFS）。 */
+  const [loudnessMode, setLoudnessMode] = useState<LoudnessMode>(() => readLoudnessMode());
+  const loudnessModeRef = useRef<LoudnessMode>(loudnessMode);
+  loudnessModeRef.current = loudnessMode;
+  /** 当前曲目估算出的响度（LUFS），未算出时为 null。 */
+  const [trackLufs, setTrackLufs] = useState<number | null>(null);
+  /** 响度归一链路（GainNode + 软限幅）；只在本地播放时建立。 */
+  const levellerRef = useRef<{ context: AudioContext; leveller: LoudnessLeveller } | null>(null);
+  /** 曲目响度估算的缓存，避免同一首歌反复解码。 */
+  const lufsCacheRef = useRef<Map<string, number>>(new Map());
+  /** 当前生效的响度归一线性增益（`off` 时为 1）。 */
+  const loudnessGainRef = useRef(1);
   /** Whether `queueList` came from a real daemon payload rather than props. */
   const queuesRestoredRef = useRef(false);
   const gradientId = `lunac-vinyl-silver-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
@@ -1144,6 +1173,91 @@ export function MusicWindow({
     });
   };
 
+  /**
+   * 本地播放专属响度归一：建立 `GainNode + 软限幅` 链路，解码一次曲目算 RMS /
+   * LUFS，按「路径 + 大小」缓存到 localStorage，之后每次切歌 30ms 平滑过渡增益。
+   * Spotify 在线流与调音页 EQ 都不走这里。
+   */
+  /**
+   * 把「用户音量 × 响度归一增益」写到 daemon 播放器。
+   *
+   * 本地播放由 daemon 的 rodio 出声，渲染层的 Web Audio 链路只负责解码与
+   * 计算/平滑增益，所以真正让它生效必须把结果同步给播放器。`off` 时的增益
+   * 恒为 1，等价于用户原始音量。
+   */
+  const pushEffectiveVolume = (gain: number) => {
+    if (onPlaybackChange) {
+      return;
+    }
+    const effective = Math.min(1, Math.max(0, playbackState.volume * gain));
+    void daemonPostJson("/api/music/volume", { volume: effective }).catch(() => undefined);
+  };
+
+  /**
+   * 本地播放专属响度归一：建立 `GainNode + 软限幅` 链路，解码一次曲目算 RMS /
+   * LUFS，按「路径 + 大小」缓存到 localStorage，之后每次切歌 30ms 平滑过渡增益。
+   * Spotify 在线流与调音页 EQ 都不走这里。
+   */
+  const applyLoudness = (track: MusicTrack | undefined, mode: LoudnessMode) => {
+    if (mode === "off" || !track || track.online) {
+      setTrackLufs(null);
+      loudnessGainRef.current = 1;
+      levellerRef.current?.leveller.rampTo("off", null);
+      pushEffectiveVolume(1);
+      return;
+    }
+    const cached =
+      lufsCacheRef.current.get(track.path) ?? readCachedLufs(track.path, track.sizeBytes);
+    if (typeof cached === "number") {
+      lufsCacheRef.current.set(track.path, cached);
+      setTrackLufs(cached);
+      levellerRef.current?.leveller.rampTo(mode, cached);
+      loudnessGainRef.current = loudnessGain(mode, cached);
+      pushEffectiveVolume(loudnessGainRef.current);
+      return;
+    }
+    const AudioCtor =
+      typeof window === "undefined"
+        ? undefined
+        : (window.AudioContext ??
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext);
+    if (!AudioCtor) {
+      return;
+    }
+    const context = levellerRef.current?.context ?? new AudioCtor();
+    const leveller = levellerRef.current?.leveller ?? createLoudnessLeveller(context, mode);
+    levellerRef.current = { context, leveller };
+    void daemonFetchBytes(daemonFileRoute(track.path))
+      .then(async (bytes) => {
+        if (!bytes) {
+          return;
+        }
+        const raw = bytes.slice().buffer as ArrayBuffer;
+        const buffer = await context.decodeAudioData(raw);
+        const channels: ArrayLike<number>[] = [];
+        for (let channel = 0; channel < buffer.numberOfChannels; channel += 1) {
+          channels.push(buffer.getChannelData(channel));
+        }
+        const lufs = estimateLufs(channels);
+        lufsCacheRef.current.set(track.path, lufs);
+        writeCachedLufs(track.path, track.sizeBytes, lufs);
+        setTrackLufs(lufs);
+        levellerRef.current?.leveller.rampTo(mode, lufs);
+        loudnessGainRef.current = loudnessGain(mode, lufs);
+        pushEffectiveVolume(loudnessGainRef.current);
+      })
+      .catch(() => undefined);
+  };
+
+  /** 切换响度档位：写 localStorage，并让当前曲目立刻重新归一。 */
+  const changeLoudnessMode = (mode: LoudnessMode) => {
+    setLoudnessMode(mode);
+    loudnessModeRef.current = mode;
+    writeLoudnessMode(mode);
+    const current = library.find((track) => track.path === playbackState.path);
+    applyLoudness(current, mode);
+  };
+
   const playTrack = (track: MusicTrack) => {
     setSelectedPath(track.path);
     setLiveDurationMs(track.durationMs ?? 0);
@@ -1156,6 +1270,8 @@ export function MusicWindow({
       positionMs: 0,
       playing: true,
     });
+    // 本地播放层专属：切歌时按缓存 / 实测响度做 30ms 平滑增益过渡。
+    applyLoudness(track, loudnessModeRef.current);
     if (!onPlayTrack && !track.online) {
       // Uncontrolled window: hand the file to the daemon so rodio plays it.
       void daemonPostJson<DaemonPlaybackReply>("/api/music/play", { path: track.path })
@@ -1337,7 +1453,10 @@ export function MusicWindow({
         return;
       }
       volumePostRef.current = null;
-      void daemonPostJson("/api/music/volume", { volume: value }).catch(() => undefined);
+      // 手动音量滑条是最新意图：响度归一增益在它之上叠加。
+      void daemonPostJson("/api/music/volume", {
+        volume: Math.min(1, Math.max(0, value * loudnessGainRef.current)),
+      }).catch(() => undefined);
     }, VOLUME_POST_DELAY_MS);
   };
 
@@ -2684,8 +2803,7 @@ export function MusicWindow({
           <div className="lunac-music__aux">
             <span className="lunac-music__volume-icon" aria-hidden="true">
               <IconVolume />
-            </span>
-            <input
+            </span>            <input
               className="lunac-music__volume"
               aria-label="音量"
               type="range"
@@ -2704,6 +2822,26 @@ export function MusicWindow({
             >
               <IconLyrics />
             </button>
+            <div
+              className="lunac-music__loudness"
+              role="group"
+              aria-label="响度统一"
+              data-lufs={trackLufs === null ? "" : Math.round(trackLufs)}
+            >
+              {LOUDNESS_MODES.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className="lunac-music__loudness-btn"
+                  data-active={loudnessMode === item.id ? "true" : "false"}
+                  aria-pressed={loudnessMode === item.id}
+                  title={item.id === "off" ? "响度统一：关" : `${item.label} ${LOUDNESS_TARGETS[item.id]} LUFS`}
+                  onClick={() => changeLoudnessMode(item.id)}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
             <button
               type="button"
               className="lunac-music__ctl"

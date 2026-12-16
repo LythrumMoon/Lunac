@@ -876,6 +876,7 @@ import {
   contextUsagePercent,
   isImageAttachment,
   normalizeLocalPath,
+  toolProfileForCoreMode,
 } from "./chat/ChatInputCard";
 import { IDLE_TOKEN_USAGE, tokenUsageFromEvent } from "./chat/tokenUsage";
 import {
@@ -2652,6 +2653,7 @@ function ChatHost() {
 
   const onSearchSelect = useCallback((item: UniversalSearchItem) => {
     if (item.source === "session" && item.sessionId) {
+      activeSessionIdRef.current = item.sessionId;
       setActiveSessionId(item.sessionId);
     }
   }, []);
@@ -2662,6 +2664,8 @@ function ChatHost() {
    */
   const selectSession = useCallback(
     (id: string) => {
+      // 同 `startNewSession`：先同步 ref，事件路由才会立刻按新会话归位。
+      activeSessionIdRef.current = id;
       setActiveSessionId(id);
       restoreSessionTurnsRef.current?.(id, true);
     },
@@ -2932,6 +2936,9 @@ function ChatHost() {
       ...current,
     ]);
     writeTurns((current) => ({ ...current, [sessionId]: [] }));
+    // 同步 ref 再改 state：`openSlotSocket` 与事件路由都读 ref，慢一拍会把上一个
+    // 会话的流式输出接到新会话上（双槽位输出必须严格隔离）。
+    activeSessionIdRef.current = sessionId;
     setActiveSessionId(sessionId);
     // Only the composer of the new conversation is cleared.
     setValue("");
@@ -3416,7 +3423,14 @@ function ChatHost() {
           // Opening a persisted session on `chat0` on mount is safe; once a
           // conversation is bound, the mapping above is authoritative.
           const first = mapped[0].id;
-          setActiveSessionId((prev) => (prev === "main" ? first : prev));
+          setActiveSessionId((prev) => {
+            if (prev !== "main") {
+              return prev;
+            }
+            // 同步 ref：随后的事件路由按 ref 判定「是否当前会话」。
+            activeSessionIdRef.current = first;
+            return first;
+          });
           // Selecting it is not enough: without this the newest conversation
           // opened on an empty transcript after every restart.
           restoreSessionTurnsRef.current?.(first, false);
@@ -3960,6 +3974,7 @@ function ChatHost() {
           // The daemon persisted the fork; refresh the sidebar first so the new
           // row exists, then switch to it and restore its transcript.
           refreshHistory();
+          activeSessionIdRef.current = result.sessionId;
           setActiveSessionId(result.sessionId);
           setSidebarOpen(true);
           restoreSessionTurnsRef.current?.(result.sessionId, true);
@@ -4061,6 +4076,9 @@ function ChatHost() {
       let targetSessionId = activeSessionId;
       if (!targetSessionId || targetSessionId === "main") {
         targetSessionId = `session-${Date.now()}-${++sessionSeqRef.current}`;
+        // 同步 ref：紧跟其后的 `openSlotSocket` / `handleAgentEvent` 用的是 ref，
+        // 只 setState 会让本轮的 slot 绑定与事件路由读到上一个会话 id。
+        activeSessionIdRef.current = targetSessionId;
         setActiveSessionId(targetSessionId);
         setSidebarOpen(true);
       }
@@ -4185,6 +4203,9 @@ function ChatHost() {
               sessionId: targetSessionId,
               // 模块 5：内核档位偏好作为可选字段透传（`auto` 时省略，由宿主选路）。
               core_mode: coreModeRef.current === "auto" ? undefined : coreModeRef.current,
+              // 同一会话内切换 CleanCore / HeavyCore 时，后端带着原 sessionId
+              // 重启该 slot 子进程并写入 LUNAC_TOOL_PROFILE，使选择真正生效。
+              tool_profile: toolProfileForCoreMode(coreModeRef.current) || undefined,
               line: JSON.stringify({
                 type: "user",
                 message: { role: "user", content: prompt },
