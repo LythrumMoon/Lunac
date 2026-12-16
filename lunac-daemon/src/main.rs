@@ -122,11 +122,14 @@ fn bootstrap_elevated_args() {
 
 /// Paths that the pet window loads directly in an Electron `BrowserWindow`.
 /// Those requests cannot carry an `Authorization` header (script tags, dynamic
-/// `import()`, `<img>` textures), so they may authenticate with `?token=`.
+/// `import()`, `<img>` textures, the chatbar's `fetch`), so they may
+/// authenticate with `?token=`.
 fn is_pet_asset_path(path: &str) -> bool {
     path == "/api/pet/host.html"
         || path.starts_with("/api/pet/engine/")
         || path.starts_with("/api/pet/fs/")
+        || path == "/api/agent/pet/resume"
+        || path == "/api/agent/pet/stop"
 }
 
 fn run() -> Result<(), String> {
@@ -484,7 +487,8 @@ pub fn handle_connection(mut stream: TcpStream, token: &str, root: &Path) -> io:
     // Static pet assets (host.html / engine JS / model textures) are loaded by
     // the browser itself, which cannot attach `Authorization`; allow the
     // daemon token through the query string for those GETs only.
-    let pet_asset_get = request.method == "GET" && is_pet_asset_path(&path);
+    let pet_asset_get = (request.method == "GET" || request.method == "POST")
+        && is_pet_asset_path(&path);
     let authorized = auth::authorized_request(&request.headers, &request.target, token)
         || (pet_asset_get && auth::authorized_query(&request.target, token));
     if !authorized {

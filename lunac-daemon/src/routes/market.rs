@@ -252,8 +252,70 @@ fn start_install(root: &Path, body: &[u8]) -> Response {
     }
 }
 
-fn uninstall(root: &Path, body: &[u8]) -> Response {
+/// `POST /api/market/install-deps` `{ id }`：给已装插件补装清单里的依赖
+/// （桌宠控制台下载 GPT-SoVITS 运行包走这里）。
+///
+/// 进度全程写进 `MarketProgress`（`GET /api/market/installing` 与 `/ws/market`
+/// 读同一份快照），暂停 / 取消走已有的 `POST /api/market/pause` / `cancel`。
+fn install_deps(root: &Path, body: &[u8]) -> Response {
     let value = match body_json(body) {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error),
+    };
+    let id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if id.is_empty() {
+        return Response::error("400 Bad Request", "id is required");
+    }
+    if lunac_core::plugin_market::install_busy() {
+        return Response::ok(json!({ "ok": false, "error": "已有安装任务在进行" }));
+    }
+    let plugins = plugins_root(root);
+    // 注意：`install_dependencies_for` 在后台线程里跑到结束；HTTP 立刻回。
+    let worker_id = id.clone();
+    let worker_plugins = plugins.clone();
+    // 触发一次索引刷新（缺索引时镜像前缀也能生效），失败不挡依赖安装。
+    let worker_root = root.to_path_buf();
+    update_progress(|progress| {
+        progress.active = true;
+        progress.kind = "deps".to_string();
+        progress.id = worker_id.clone();
+        progress.phase = "deps".to_string();
+        progress.downloaded = 0;
+        progress.total = 0;
+        progress.paused = false;
+        progress.error.clear();
+        progress.message = "正在准备下载".to_string();
+    });
+    std::thread::spawn(move || {
+        let _ = lunac_core::plugin_market::fetch_index_with_config(&worker_root);
+        let result = lunac_core::plugin_market::install_dependencies_for(&worker_id, &worker_plugins);
+        let state = lunac_core::plugin_market::install_state();
+        match result {
+            Ok(_) => update_progress(|progress| {
+                progress.active = false;
+                progress.phase = "done".to_string();
+                progress.downloaded = state.downloaded;
+                progress.total = state.total;
+                progress.message = "下载完成".to_string();
+                progress.error.clear();
+            }),
+            Err(error) => update_progress(|progress| {
+                progress.active = false;
+                progress.phase = "error".to_string();
+                progress.message.clear();
+                progress.error = error;
+            }),
+        }
+    });
+    Response::ok(json!({ "ok": true, "queued": true }))
+}
+
+fn uninstall(root: &Path, body: &[u8]) -> Response {    let value = match body_json(body) {
         Ok(value) => value,
         Err(error) => return Response::error("400 Bad Request", error),
     };
@@ -373,6 +435,7 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, _target: &str, body: &[u8
         ("GET", "index") => index(root),
         ("GET", "installed") => installed(root),
         ("POST", "install") => start_install(root, body),
+        ("POST", "install-deps") => install_deps(root, body),
         ("POST", "uninstall") => uninstall(root, body),
         ("POST", "enable") => set_enabled(root, body),
         ("GET", "registry") => registry_response(root),

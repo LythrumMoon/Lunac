@@ -271,7 +271,13 @@ contextBridge.exposeInMainWorld("lunac", {
   updatePetWindow: (patch: Record<string, unknown>): Promise<boolean> =>
     ipcRenderer.invoke("lunac:pet-update-config", patch),
   // B-PET-2: console → live Live2D window (`play-motion` / `play-chain`) and
-  // B-PET-3: open / focus the in-pet chatbar (`chat-open`).
+  // Incremental live updates (never reloads the model): debug params, live
+  // transform, hotkey / motion list changes.
+  applyPetIncremental: (message: {
+    kind: "setTransform" | "setParam" | "updateHotkeys" | "updateMotions";
+    payload?: unknown;
+  }): Promise<boolean> => ipcRenderer.invoke("lunac:pet-incremental", message),
+  /** B-PET-3: open / focus the in-pet chatbar (`chat-open`). */
   dispatchPetMessage: (message: { type: string; id?: string }): Promise<boolean> =>
     ipcRenderer.invoke("lunac:pet-dispatch", message),
   openPetChat: (): Promise<boolean> => ipcRenderer.invoke("lunac:pet-chat-open"),

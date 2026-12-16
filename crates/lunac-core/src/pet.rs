@@ -474,22 +474,110 @@ pub fn config_path(root: &std::path::Path) -> std::path::PathBuf {
     crate::paths::plugin_data_of(root, "pet").join(CONFIG_FILE)
 }
 
+/// 设了 `model` 时以模型目录的单文件 `lunac.pet.json` 为准：它在打开模型时
+/// 自动迁移并回填变换 / 热键 / 动作 / 参数快照，重开桌宠不会丢。
 pub fn load_config(root: &std::path::Path) -> PetConfig {
     let path = config_path(root);
-    match std::fs::read_to_string(&path) {
+    let mut cfg = match std::fs::read_to_string(&path) {
         Ok(text) => parse_config(&text),
         Err(_) => PetConfig::default(),
+    };
+    overlay_model_pet(&mut cfg);
+    cfg
+}
+
+/// 把 `<模型目录>/lunac.pet.json` 的 `transform` / `params` / `hotkeys` 叠回配置。
+fn overlay_model_pet(cfg: &mut PetConfig) {
+    if cfg.model.trim().is_empty() {
+        return;
+    }
+    let Ok(dir) = pet_model_dir(&cfg.model) else {
+        return;
+    };
+    let pet = read_model_pet(&dir);
+    if let Some(transform) = pet.get("transform").and_then(Value::as_object) {
+        let number = |key: &str| transform.get(key).and_then(Value::as_f64);
+        if let Some(scale) = number("scale") {
+            cfg.scale = round_scale(scale);
+        }
+        if let Some(rotation) = number("rotation") {
+            cfg.rotation = rotation;
+        }
+        if let Some(offset_x) = number("offsetX") {
+            cfg.offset_x = offset_x;
+        }
+        if let Some(offset_y) = number("offsetY") {
+            cfg.offset_y = offset_y;
+        }
+        if let Some(win_w) = number("winW") {
+            cfg.win_w = win_w;
+        }
+        if let Some(win_h) = number("winH") {
+            cfg.win_h = win_h;
+        }
+        if let Some(win_x) = number("winX") {
+            cfg.pos_x = Some(win_x.round() as i32);
+        }
+        if let Some(win_y) = number("winY") {
+            cfg.pos_y = Some(win_y.round() as i32);
+        }
+    }
+    if let Some(params) = pet.get("pinnedParams").and_then(Value::as_array) {
+        if !params.is_empty() {
+            cfg.extra.insert(
+                "pinnedParams".to_string(),
+                Value::Array(params.clone()),
+            );
+        }
+    }
+    if let Some(hotkeys) = pet.get("hotkeys").and_then(Value::as_array) {
+        if !hotkeys.is_empty() {
+            cfg.extra
+                .insert("hotkeys".to_string(), Value::Array(hotkeys.clone()));
+        }
+    }
+    if let Some(active) = pet.get("activeState").and_then(Value::as_object) {
+        let params_entry = cfg
+            .extra
+            .entry("params".to_string())
+            .or_insert_with(|| json!({}));
+        if let Some(map) = params_entry.as_object_mut() {
+            let entry = map.entry(cfg.model.clone()).or_insert_with(|| json!({}));
+            if let Some(numbers) = entry.as_object_mut() {
+                for (id, value) in active {
+                    if let Some(number) = value.as_f64() {
+                        numbers.insert(id.clone(), json!(number));
+                    }
+                }
+            }
+        }
     }
 }
 
-/// 保存配置（自动建目录）。失败只返回原因，不影响调用方。
+/// 保存配置并把变换 / 窗口矩形同步进 `<模型目录>/lunac.pet.json` 的 `transform`。
 pub fn save_config(root: &std::path::Path, cfg: &PetConfig) -> Result<(), String> {
     let path = config_path(root);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("创建配置目录失败：{e}"))?;
     }
     let text = serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化配置失败：{e}"))?;
-    std::fs::write(&path, text).map_err(|e| format!("写配置失败：{e}"))
+    std::fs::write(&path, text).map_err(|e| format!("写配置失败：{e}"))?;
+    if !cfg.model.trim().is_empty() {
+        if let Ok(dir) = pet_model_dir(&cfg.model) {
+            let transform = json!({
+                "scale": round_scale(cfg.scale),
+                "rotation": cfg.rotation,
+                "offsetX": cfg.offset_x,
+                "offsetY": cfg.offset_y,
+                "winX": cfg.pos_x,
+                "winY": cfg.pos_y,
+                "winW": cfg.win_w,
+                "winH": cfg.win_h,
+            });
+            let _ = write_model_pet(&dir, &json!({ "transform": transform }));
+        }
+    }
+    Ok(())
 }
 
 // ══════════════════════════════════════════════════════════════════
@@ -707,6 +795,24 @@ fn read_side_array(dir: &std::path::Path, name: &str, key: &str) -> Vec<Value> {
 /// 结构：`{ "params": [{ "id": "...", "value": 0.0 }] }`。坏值逐条丢弃，
 /// 缺文件 ⇒ 空（调试页的「置顶」列表与显示窗的 `pagePins` 共用这一份）。
 pub fn read_params(dir: &std::path::Path) -> Vec<Value> {
+    let pet = read_model_pet(dir);
+    if let Some(items) = pet.get("pinnedParams").and_then(Value::as_array) {
+        let mut out: Vec<Value> = Vec::new();
+        for item in items {
+            let Some(id) = item.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let id = id.trim();
+            if id.is_empty() {
+                continue;
+            }
+            let value = item.get("value").and_then(Value::as_f64).unwrap_or(0.0);
+            out.push(json!({ "id": id, "value": value }));
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
     read_side_array(dir, SIDECAR_PARAMS, "params")
         .into_iter()
         .filter_map(|item| {
@@ -739,7 +845,10 @@ pub fn write_params(dir: &std::path::Path, params: &[Value]) -> Result<(), Strin
         dir,
         SIDECAR_PARAMS,
         &json!({ "params": clean, "updatedAt": now_millis() }).to_string(),
-    )
+    )?;
+    // 单文件 `lunac.pet.json` 同步 `pinnedParams`。
+    write_model_pet(dir, &json!({ "pinnedParams": clean }))?;
+    Ok(())
 }
 
 /// 读调试参数别名表（CMD-061 Item 3）。
@@ -1163,8 +1272,14 @@ pub fn write_sidecar(dir: &std::path::Path, name: &str, json: &str) -> Result<()
     std::fs::write(&target, json).map_err(|e| format!("写 {name} 失败：{e}"))
 }
 
-/// 读动作链表；文件缺失 / 坏掉都返回空表（控制台显示「还没有动作链」）。
+/// 读动作链表；单文件 `lunac.pet.json` 优先，缺了再退回旧版 `lunac.chains.json`。
 pub fn read_chains(dir: &std::path::Path) -> Vec<Value> {
+    let pet = read_model_pet(dir);
+    if let Some(items) = pet.get("chains").and_then(Value::as_array) {
+        if !items.is_empty() {
+            return items.clone();
+        }
+    }
     let path = dir.join(PET_SIDE_DIR).join(SIDECAR_CHAINS);
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Vec::new();
@@ -1178,8 +1293,15 @@ pub fn read_chains(dir: &std::path::Path) -> Vec<Value> {
     }
 }
 
-/// 读热键表（沿用 `normalize_hotkeys` 的归一化口径）。
+/// 读热键表：单文件 `lunac.pet.json` 优先，缺了再退回旧版 `lunac.hotkeys.json`。
 pub fn read_hotkeys(dir: &std::path::Path) -> Vec<Value> {
+    let pet = read_model_pet(dir);
+    if let Some(items) = pet.get("hotkeys").filter(|v| v.is_array()) {
+        let normalized = normalize_hotkeys(Some(items));
+        if !normalized.is_empty() {
+            return normalized;
+        }
+    }
     let path = dir.join(PET_SIDE_DIR).join(SIDECAR_HOTKEYS);
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Vec::new();
@@ -1793,6 +1915,122 @@ fn side_name(kind: &str) -> Option<&'static str> {
     }
 }
 
+/// 模型目录单文件配置：`<模型目录>/lunac.pet.json`（每个模型目录 1 个）。
+///
+/// 收口同一模型的热键、动作链、参数快照、参数置顶、别名、常驻动作、变换/窗口尺寸：
+/// 换模型 = 拷走整个文件夹，重开桌宠 / 控制台 100% 复位回上次状态。
+pub const MODEL_PET_FILE: &str = "lunac.pet.json";
+
+/// 读 `<模型目录>/lunac.pet.json`（不存在 / 坏 JSON ⇒ 默认空壳 `schemaVersion: 1`）。
+pub fn read_model_pet(model_dir: &std::path::Path) -> Value {
+    let path = model_dir.join(MODEL_PET_FILE);
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({ "schemaVersion": 1 }))
+}
+
+/// 合并式写 `<模型目录>/lunac.pet.json`：已有键保留，patch 覆盖顶层段。
+///
+/// 坏值一律以合法结构兜底：`schemaVersion` 恒为 `1`。
+pub fn write_model_pet(model_dir: &std::path::Path, patch: &Value) -> Result<(), String> {
+    let mut current = read_model_pet(model_dir);
+    let map = current
+        .as_object_mut()
+        .ok_or_else(|| "lunac.pet.json 不是对象".to_string())?;
+    if let Some(incoming) = patch.as_object() {
+        for (key, value) in incoming {
+            if value.is_null() {
+                continue;
+            }
+            map.insert(key.clone(), value.clone());
+        }
+    }
+    map.insert("schemaVersion".to_string(), json!(1));
+    std::fs::create_dir_all(model_dir).map_err(|e| format!("创建模型目录失败：{e}"))?;
+    let text = serde_json::to_string_pretty(&current).map_err(|e| format!("序列化失败：{e}"))?;
+    std::fs::write(model_dir.join(MODEL_PET_FILE), text)
+        .map_err(|e| format!("写 lunac.pet.json 失败：{e}"))
+}
+
+/// 若 `lunac.pet.json` 缺某个段，自动合并同目录旧文件（`*.vtube.json` /
+/// 旧版 `lunac-live2d/lunac.hotkeys.json` / `lunac.chains.json` / `lunac.params.json`）。
+///
+/// 返回迁移后的 JSON；已是完整单文件则原样返回（幂等，不重复覆盖用户的修改）。
+pub fn migrate_model_pet(model_dir: &std::path::Path) -> Value {
+    let path = model_dir.join(MODEL_PET_FILE);
+    let existing = if path.is_file() {
+        read_model_pet(model_dir)
+    } else {
+        json!({ "schemaVersion": 1 })
+    };
+    let has = |key: &str| {
+        existing
+            .get(key)
+            .map(|v| !v.is_null() && v != &Value::Null)
+            .unwrap_or(false)
+    };
+    let mut merged = existing.clone();
+    let Some(map) = merged.as_object_mut() else {
+        return json!({ "schemaVersion": 1 });
+    };
+    // 热键：先读旧版 `lunac-live2d/lunac.hotkeys.json`，没有再扫 `*.vtube.json`。
+    if !has("hotkeys") {
+        let legacy_hotkeys = read_hotkeys(model_dir);
+        if !legacy_hotkeys.is_empty() {
+            map.insert("hotkeys".to_string(), Value::Array(legacy_hotkeys));
+        } else {
+            let mut vtube_hotkeys: Vec<Value> = Vec::new();
+            for vtube in find_vtube_files(model_dir) {
+                let (items, _) = read_vtube_hotkeys(&vtube.to_string_lossy());
+                for mut item in items {
+                    if let Value::Object(entry) = &mut item {
+                        entry.insert(
+                            "id".to_string(),
+                            json!(format!("vtube-{}", vtube_hotkeys.len() + 1)),
+                        );
+                    }
+                    vtube_hotkeys.push(item);
+                }
+            }
+            let normalized = normalize_hotkeys(Some(&Value::Array(vtube_hotkeys)));
+            if !normalized.is_empty() {
+                map.insert("hotkeys".to_string(), Value::Array(normalized));
+            }
+        }
+    }
+    if !has("chains") {
+        let chains = read_chains(model_dir);
+        if !chains.is_empty() {
+            map.insert("chains".to_string(), Value::Array(chains));
+        }
+    }
+    if !has("pinnedParams") {
+        let pins = read_params(model_dir);
+        if !pins.is_empty() {
+            map.insert("pinnedParams".to_string(), Value::Array(pins));
+        }
+    }
+    if !has("params") {
+        let aliases = read_param_aliases(model_dir);
+        if aliases.as_object().is_some_and(|obj| !obj.is_empty()) {
+            map.insert("params".to_string(), aliases);
+        }
+    }
+    map.insert("schemaVersion".to_string(), json!(1));
+    let _ = write_model_pet(model_dir, &merged);
+    merged
+}
+
+/// 由模型文件路径拿目录并读取单文件配置（不存在时自动迁移）。
+pub fn model_pet_for_path(model_path: &str) -> Value {
+    let Ok(dir) = pet_model_dir(model_path) else {
+        return json!({ "schemaVersion": 1 });
+    };
+    migrate_model_pet(&dir)
+}
+
 pub fn read_side_json(model_path: &str, kind: &str) -> String {
     let Some(name) = side_name(kind) else {
         return json!({ "ok": false, "error": "未知的旁挂文件类型" }).to_string();
@@ -1816,6 +2054,21 @@ pub fn write_side_json(model_path: &str, kind: &str, json_text: &str) -> String 
         json_text.to_string()
     };
     let result = write_side_file(model_path, name, &payload, "旁挂文件");
+    if result.is_ok() {
+        // 单文件 `lunac.pet.json` 同步：重开桌宠 / 控制台只读这一份。
+        if let Ok(dir) = pet_model_dir(model_path) {
+            let key = if kind == "hotkeys" { "hotkeys" } else { "chains" };
+            let value: Value = serde_json::from_str(&payload)
+                .ok()
+                .and_then(|v: Value| v.get(key).cloned())
+                .unwrap_or(Value::Null);
+            if !value.is_null() {
+                let mut patch = Map::new();
+                patch.insert(key.to_string(), value);
+                let _ = write_model_pet(&dir, &Value::Object(patch));
+            }
+        }
+    }
     if kind == "hotkeys" && result.is_ok() {
         // 面板（Dart）改完热键表也要重注册：`RegisterHotKey` 绑在显示窗线程的消息队列上，
         // 只能在那个线程里注册 —— 这里只投消息。
@@ -3626,6 +3879,9 @@ pub fn import_model_folder(dir: &str) -> String {
         .map(|dir| dir.to_path_buf())
         .unwrap_or_else(|| folder.to_path_buf());
     let hotkeys = import_hotkeys_from_folder(&model_dir);
+    // 单文件 `lunac.pet.json` 自动迁移：模型一导入就把同目录的 `*.vtube.json`
+    // 与旧版 `lunac-live2d/lunac.hotkeys.json` 合并进这一个文件。
+    let _ = migrate_model_pet(&model_dir);
     // 控制台的热键 / 动作 / 表情要整份刷新：先清掉元数据缓存与旧列表。
     if let Ok(mut slot) = MODEL_META.lock() {
         *slot = None;

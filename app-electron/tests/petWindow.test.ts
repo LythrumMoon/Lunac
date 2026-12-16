@@ -5,6 +5,7 @@ import type { BrowserWindowConstructorOptions } from "electron";
 import {
   PET_WINDOW_MARGIN,
   PetWindowController,
+  adaptPetBrowserWindow,
   petWindowOptions,
   positionPetWindow,
   resolvePetHostPath,
@@ -58,6 +59,16 @@ class FakeWindow implements PetWindowLike {
   }
   setBounds(bounds: { x: number; y: number; width: number; height: number }): void {
     this.bounds.push(bounds);
+  }
+  getBounds(): { x: number; y: number; width: number; height: number } {
+    return (
+      this.bounds.at(-1) ?? {
+        x: Number(this.options.x ?? 0),
+        y: Number(this.options.y ?? 0),
+        width: Number(this.options.width ?? 320),
+        height: Number(this.options.height ?? 510),
+      }
+    );
   }
   on(_event: "closed", listener: () => void): void {
     this.closedListener = listener;
@@ -311,6 +322,72 @@ describe("PetWindowController loadURL mode", () => {
     controller.close();
     expect(controller.pushConfig()).toBe(false);
   });
+
+  it("pushes incremental transforms and params without a model reload", () => {
+    const { controller } = makeController();
+    const window = controller.open(petUrl) as unknown as FakeWindow;
+    window.scripts.length = 0;
+    expect(controller.setTransform({ scale: 1.4, rotation: 8, offsetX: 12, offsetY: -6 })).toBe(
+      true,
+    );
+    const transformCode = window.scripts.at(-1) ?? "";
+    expect(transformCode).toContain("__lunacPetApplyIncremental");
+    expect(transformCode).toContain('"setTransform"');
+    expect(transformCode).toContain('"scale":1.4');
+    expect(transformCode).not.toContain("loadModel");
+
+    expect(controller.setParam({ ParamAngleX: 0.5 })).toBe(true);
+    const paramCode = window.scripts.at(-1) ?? "";
+    expect(paramCode).toContain('"setParam"');
+    expect(paramCode).toContain('"ParamAngleX":0.5');
+
+    expect(controller.updateHotkeys([{ id: "h1", combo: "Ctrl+1" }])).toBe(true);
+    expect(window.scripts.at(-1) ?? "").toContain('"updateHotkeys"');
+    expect(controller.updateMotions([{ file: "a.motion3.json" }])).toBe(true);
+    expect(window.scripts.at(-1) ?? "").toContain('"updateMotions"');
+  });
+
+  it("yields click-through while Alt is held and restores it on release", () => {
+    const { controller } = makeController();
+    const window = controller.open(petUrl) as unknown as FakeWindow;
+    controller.updateConfig({ clickThrough: true });
+    window.ignoreCalls.length = 0;
+    controller.handleHostEvent({ type: "alt-down" });
+    expect(window.ignoreCalls.at(-1)).toEqual({ ignore: false, forward: true });
+    controller.handleHostEvent({ type: "context-menu" });
+    controller.handleHostEvent({ type: "alt-up" });
+    expect(window.ignoreCalls.at(-1)).toEqual({ ignore: true, forward: true });
+  });
+
+  it("moves / resizes the window from page drags and commits bounds", () => {
+    const actions: Array<{ type: string; bounds?: unknown }> = [];
+    const windows: FakeWindow[] = [];
+    const controller = new PetWindowController({
+      createWindow: (options) => {
+        const window = new FakeWindow(options);
+        windows.push(window);
+        return window;
+      },
+      hostPath: "host.html",
+      preload: "preload.js",
+      workArea,
+      initialConfig: { winW: 320, winH: 510 },
+      onHostAction: (action) => {
+        actions.push({ type: action.type, bounds: action.bounds });
+      },
+    });
+    const window = controller.open(petUrl) as unknown as FakeWindow;
+    controller.handleHostEvent({ type: "drag-move", dx: 30, dy: -20 });
+    const moved = window.bounds.at(-1);
+    expect(moved?.x).toBe(workArea.width - 320 - PET_WINDOW_MARGIN + 30);
+    controller.handleHostEvent({ type: "resize-move", dw: 40, dh: 25 });
+    const resized = window.bounds.at(-1);
+    expect(resized?.width).toBe(360);
+    expect(resized?.height).toBe(535);
+    controller.handleHostEvent({ type: "bounds-commit" });
+    expect(actions.at(-1)?.type).toBe("bounds-commit");
+    expect(controller.currentConfig.winW).toBe(360);
+  });
 });
 
 describe("PetWindowController chatbar bridge", () => {
@@ -363,5 +440,69 @@ describe("PetWindowController chatbar bridge", () => {
     controller.close();
     expect(controller.openChat()).toBe(false);
     expect(controller.agentChat("x")).toBe(false);
+  });
+
+  it("pushes the current config when the page sends its ready handshake", () => {
+    const windows: FakeWindow[] = [];
+    const controller = new PetWindowController({
+      createWindow: (options) => {
+        const window = new FakeWindow(options);
+        windows.push(window);
+        return window;
+      },
+      hostPath: "D:/app/pet/host.html",
+      preload: "preload.js",
+      workArea,
+    });
+    const window = controller.open(petUrl) as unknown as FakeWindow;
+    controller.updateConfig({ model: "D:/models/x/x.model3.json", scale: 1.25 });
+    window.scripts.length = 0;
+    controller.handleHostEvent({ type: "ready" });
+    const code = window.scripts.at(-1) ?? "";
+    expect(code).toContain("__lunacPetApplyConfig");
+    expect(code).toContain('"model":"D:/models/x/x.model3.json"');
+    expect(code).toContain('"scale":1.25');
+  });
+
+  it("adapts a BrowserWindow so executeJavaScript and did-finish-load reach webContents", () => {
+    const executed: string[] = [];
+    const onceListeners: Array<() => void> = [];
+    const fakeBrowserWindow = {
+      loadFile: vi.fn(),
+      loadURL: vi.fn(),
+      webContents: {
+        executeJavaScript: (code: string) => {
+          executed.push(code);
+          return Promise.resolve(true);
+        },
+        once: (event: string, listener: () => void) => {
+          if (event === "did-finish-load") {
+            onceListeners.push(listener);
+          }
+        },
+      },
+      show: vi.fn(),
+      hide: vi.fn(),
+      destroy: vi.fn(),
+      isDestroyed: () => false,
+      isVisible: () => true,
+      setIgnoreMouseEvents: vi.fn(),
+      setAlwaysOnTop: vi.fn(),
+      setBounds: vi.fn(),
+      on: vi.fn(),
+      once: vi.fn(),
+      focus: vi.fn(),
+    };
+    const window = adaptPetBrowserWindow(fakeBrowserWindow as never) as unknown as PetWindowLike;
+    expect(typeof window.executeJavaScript).toBe("function");
+    void window.executeJavaScript?.("1+1");
+    expect(executed).toEqual(["1+1"]);
+    let loaded = 0;
+    window.once?.("did-finish-load", () => {
+      loaded += 1;
+    });
+    expect(onceListeners).toHaveLength(1);
+    onceListeners[0]();
+    expect(loaded).toBe(1);
   });
 });

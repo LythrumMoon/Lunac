@@ -277,6 +277,7 @@ fn status(root: &Path) -> Response {
         "config": pet::config_with_extra_motions(&cfg),
         "proactive": state.get("proactive").cloned().unwrap_or(Value::Null),
         "voice": state.get("voice").cloned().unwrap_or(Value::Null),
+        "voiceStatus": voice_status(root),
         "persona": state.get("persona").cloned().unwrap_or(Value::Null),
         "modelInfo": model_info,
         "motions": motions,
@@ -740,20 +741,24 @@ fn patch_state_section(root: &Path, section: &str, body: &[u8]) -> Response {
     Response::ok(json!({ "ok": true, section: state[section].clone() }))
 }
 
-/// `POST /api/pet/voice/service` — start / stop / status for the GPT-SoVITS
-/// speech service. Legacy hosts only had a console channel for this; the
-/// Electron console posts here, so it used to answer 404.
+/// `POST /api/pet/voice/service` — start / stop / preview for the GPT-SoVITS
+/// speech service.
+///
+/// 控制台把语音页的字段一并送上来（`endpoint` / `refAudio` / `refText` / …）：
+/// 先落到 `config/pet/voice.json`（`pet_voice` 的唯一配置源），再用它拉起 / 试听。
 fn voice_service(root: &Path, body: &[u8]) -> Response {
-    let action = body_json(body)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("action")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
+    let payload = body_json(body).unwrap_or_else(|_| json!({}));
+    let action = payload
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::to_string)
         .unwrap_or_else(|| "status".to_string());
+    let patch = voice_config_patch(&payload);
+    if patch.as_object().map(|map| !map.is_empty()).unwrap_or(false) {
+        let _ = pet_voice::set_json(root, &patch.to_string());
+    }
     let parse = |raw: String| serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
+    let status = parse(pet_voice::status_json(root));
     match action.as_str() {
         "start" | "preview" => {
             let started = parse(pet_voice::start_service_json(root));
@@ -761,7 +766,7 @@ fn voice_service(root: &Path, body: &[u8]) -> Response {
             let already = started.get("already").and_then(Value::as_bool).unwrap_or(false);
             let queued = started.get("queued").and_then(Value::as_bool).unwrap_or(false);
             let message = if !ok {
-                "语音服务启动失败，请检查 GPT-SoVITS 资产与端口配置"
+                "语音服务启动失败，请检查 GPT-SoVITS 运行包与端口配置"
             } else if already {
                 "语音服务已在运行"
             } else if action == "preview" {
@@ -769,11 +774,18 @@ fn voice_service(root: &Path, body: &[u8]) -> Response {
             } else {
                 "正在启动语音服务"
             };
-            Response::ok(json!({
+            let mut response = json!({
                 "ok": ok,
                 "running": ok && (already || queued),
                 "message": message,
-            }))
+                "error": started.get("error").cloned().unwrap_or(Value::Null),
+                "status": status,
+            });
+            if ok && action == "preview" {
+                let spoke = parse(pet_voice::speak_json(root, "你好，我是你的桌宠。"));
+                response["speak"] = spoke;
+            }
+            Response::ok(response)
         }
         "stop" => {
             let stopped = parse(pet_voice::stop_service_json());
@@ -782,27 +794,98 @@ fn voice_service(root: &Path, body: &[u8]) -> Response {
                 "ok": ok,
                 "running": false,
                 "message": if ok { "已停止语音服务" } else { "语音服务未能停止" },
+                "status": status,
             }))
         }
         // `status` (and anything unknown) degrades to a read-only report.
         _ => {
-            let status = parse(pet_voice::status_json(root));
             let running = status
                 .get("serverReady")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let message = match status.get("reason").and_then(Value::as_str).unwrap_or("") {
                 "ready" => "GPT-SoVITS 已就绪",
-                "model_missing" => "缺少语音资产，请先下载 GPT-SoVITS",
-                "gsv_server_unreachable" => "语音服务未连通，可点「启动服务」重试",
+                "model_missing" => "缺少语音运行包，请先下载 GPT-SoVITS",
+                "gsv_server_unreachable" => "语音服务未连通，可点「启动」重试",
                 "no_reference" | "reference_missing" | "no_reference_text" => {
                     "请先导入参考音色与对应文本"
                 }
                 _ => "",
             };
-            Response::ok(json!({ "ok": true, "running": running, "message": message }))
+            Response::ok(json!({
+                "ok": true,
+                "running": running,
+                "message": message,
+                "status": status,
+            }))
         }
     }
+}
+
+/// 控制台语音页字段 → `pet_voice` 配置键（单一来源：`config/pet/voice.json`）。
+fn voice_config_patch(value: &Value) -> Value {
+    let Some(obj) = value.as_object() else {
+        return json!({});
+    };
+    let mut patch = Map::new();
+    let copy = |patch: &mut Map<String, Value>, targets: &[&str], key: &str| {
+        if let Some(found) = targets.iter().find_map(|name| obj.get(*name)) {
+            if !found.is_null() {
+                patch.insert(key.to_string(), found.clone());
+            }
+        }
+    };
+    copy(&mut patch, &["enabled"], "enabled");
+    copy(&mut patch, &["engine"], "engine");
+    copy(&mut patch, &["endpoint", "serverUrl"], "serverUrl");
+    copy(&mut patch, &["refAudio", "referenceAudio"], "referenceAudio");
+    copy(&mut patch, &["refText", "referenceText"], "referenceText");
+    copy(&mut patch, &["steps", "sampleSteps"], "sampleSteps");
+    copy(&mut patch, &["language", "textLang"], "textLang");
+    copy(&mut patch, &["device"], "device");
+    copy(&mut patch, &["autostart", "autoStart"], "autoStart");
+    Value::Object(patch)
+}
+
+fn voice_status(root: &Path) -> Value {
+    serde_json::from_str::<Value>(&pet_voice::status_json(root)).unwrap_or(Value::Null)
+}
+
+fn voice_get(root: &Path) -> Response {
+    let state = load_state(root);
+    Response::ok(json!({
+        "ok": true,
+        "voice": state["voice"].clone(),
+        "status": voice_status(root),
+    }))
+}
+
+/// 保存语音页设置：写 `pet_voice` 唯一配置源，同时同步旧 `pet-state.json` 的 voice 段。
+fn voice_post(root: &Path, body: &[u8]) -> Response {
+    let patch = match request_object(body) {
+        Ok(map) => Value::Object(map),
+        Err(response) => return response,
+    };
+    let mapped = voice_config_patch(&patch);
+    let saved = if mapped.as_object().map(|map| !map.is_empty()).unwrap_or(false) {
+        let parsed: Value = serde_json::from_str(&pet_voice::set_json(root, &mapped.to_string()))
+            .unwrap_or(Value::Null);
+        if parsed.get("ok") == Some(&Value::Bool(false)) {
+            return Response::ok(json!({ "ok": false, "error": parsed["error"] }));
+        }
+        true
+    } else {
+        false
+    };
+    let legacy = patch_state_section(root, "voice", body);
+    if legacy.status != "200 OK" {
+        return legacy;
+    }
+    Response::ok(json!({
+        "ok": true,
+        "saved": saved,
+        "status": voice_status(root),
+    }))
 }
 
 fn personas(root: &Path) -> Response {
@@ -822,7 +905,8 @@ const HOST_SHIM_TEMPLATE: &str = r#"<script>
   function petUrl(url){
     try {
       var u = new URL(url, location.href);
-      return u.origin === location.origin && u.pathname.indexOf('/api/pet/') === 0;
+      return u.origin === location.origin &&
+        (u.pathname.indexOf('/api/pet/') === 0 || u.pathname.indexOf('/api/agent/pet/') === 0);
     } catch (e) { return false; }
   }
   function tokenQuery(url){
@@ -1074,11 +1158,8 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
 
         ("GET", "proactive") => proactive_get(root),
         ("POST", "proactive") => proactive_post(root, body),
-        ("GET", "voice") => {
-            let state = load_state(root);
-            Response::ok(json!({ "ok": true, "voice": state["voice"].clone() }))
-        }
-        ("POST", "voice") => patch_state_section(root, "voice", body),
+        ("GET", "voice") => voice_get(root),
+        ("POST", "voice") => voice_post(root, body),
         ("POST", "voice/service") => voice_service(root, body),
         ("GET", "persona") => {
             let state = load_state(root);

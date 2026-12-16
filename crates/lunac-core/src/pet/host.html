@@ -1086,7 +1086,48 @@ function publishModelMeta(modelPath) {
   post({ type: 'model-meta', meta: meta });
 }
 
-function applyConfig(c) {
+function applyIncremental(kind, payload) {
+  if (IS_CONSOLE) return false;
+  if (!cfg) return false;
+  if (kind === 'setTransform' && payload) {
+    if (payload.scale !== undefined && payload.scale !== null) cfg.scale = Number(payload.scale) || cfg.scale || 1;
+    if (payload.rotation !== undefined && payload.rotation !== null) cfg.rotation = Number(payload.rotation) || 0;
+    if (payload.offsetX !== undefined && payload.offsetX !== null) cfg.offsetX = Number(payload.offsetX) || 0;
+    if (payload.offsetY !== undefined && payload.offsetY !== null) cfg.offsetY = Number(payload.offsetY) || 0;
+    if (handle) {
+      try { handle.setScale(cfg.scale); } catch (e) {}
+      try { handle.setOffset(cfg.offsetX, cfg.offsetY); } catch (e) {}
+      try { handle.setRotation(cfg.rotation); } catch (e) {}
+    } else if (cfg.image && $('img')) {
+      $('img').style.transform = 'translate(' + cfg.offsetX + 'px,' + cfg.offsetY + 'px) scale(' + cfg.scale + ')';
+    }
+    return true;
+  }
+  if (kind === 'setParam' && payload) {
+    if (!cfg.params || typeof cfg.params !== 'object') cfg.params = {};
+    for (var key in payload) {
+      if (!Object.prototype.hasOwnProperty.call(payload, key)) continue;
+      var value = Number(payload[key]);
+      if (!isFinite(value)) continue;
+      cfg.params[key] = value;
+      if (handle) { try { handle.setParameter(key, value); } catch (e) {} }
+    }
+    return true;
+  }
+  if (kind === 'updateHotkeys' && Array.isArray(payload)) {
+    cfg.hotkeys = payload;
+    CONS.hotkeys = payload;
+    try { if (typeof resumeEnabledHotkeys === 'function') resumeEnabledHotkeys(); } catch (e) {}
+    return true;
+  }
+  if (kind === 'updateMotions' && Array.isArray(payload)) {
+    cfg.extraMotions = payload;
+    CONS.motions = payload;
+    return true;
+  }
+  return false;
+}
+window.__lunacPetApplyIncremental = applyIncremental;function applyConfig(c) {
   cfg = c;
   clearErr();
   // 控制台窗口**不挂** Live2D：它只负责 UI。之前没这道闸，控制台也会去 mount
@@ -1148,9 +1189,21 @@ function applyPins() {
 
 // ── 交互：拖动窗口 / 点击播放动作 / 滚轮缩放 / 右键菜单 ──
 var downAt = null, moved = false;
+var moveLast = null;
 /// Alt+左键拖动 = **移动形象**（不是拖窗口）。v1 同口径：偏移一起落盘。
 var shapeDrag = null;
+/// Electron 宿主：拖窗外框 / 拖边调大小（松手回写 winX/winY/winW/winH）。
+var winDrag = null;
+var winResize = null;
 var stage = $('stage');
+function edgeDelta(edge, dx, dy) {
+  var dw = 0, dh = 0;
+  if (edge.indexOf('e') >= 0) dw += dx;
+  if (edge.indexOf('w') >= 0) dw -= dx;
+  if (edge.indexOf('s') >= 0) dh += dy;
+  if (edge.indexOf('n') >= 0) dh -= dy;
+  return { dw: dw, dh: dh };
+}
 stage.addEventListener('mousedown', function (ev) {
   if (ev.button !== 0) return;
   // 边缘 / 角的抓取区压在 `#stage` 上：命中它们就交给缩放，绝不进入窗口拖动。
@@ -1170,6 +1223,7 @@ stage.addEventListener('mousedown', function (ev) {
   }
   downAt = { x: ev.clientX, y: ev.clientY };
   moved = false;
+  moveLast = { x: ev.screenX, y: ev.screenY };
 });
 window.addEventListener('mousemove', function (ev) {
   if (shapeDrag) {
@@ -1182,10 +1236,32 @@ window.addEventListener('mousemove', function (ev) {
     }
     return;
   }
+  if (winResize) {
+    var dxr = ev.screenX - winResize.x;
+    var dyr = ev.screenY - winResize.y;
+    if (dxr || dyr) {
+      var d = edgeDelta(winResize.edge, dxr, dyr);
+      post({ type: 'resize-move', dw: d.dw, dh: d.dh });
+      winResize.x = ev.screenX;
+      winResize.y = ev.screenY;
+    }
+    return;
+  }
+  if (winDrag) {
+    var dx = ev.screenX - winDrag.x;
+    var dy = ev.screenY - winDrag.y;
+    if (dx || dy) {
+      post({ type: 'drag-move', dx: dx, dy: dy });
+      winDrag.x = ev.screenX;
+      winDrag.y = ev.screenY;
+    }
+    return;
+  }
   if (!downAt || moved) return;
   if (Math.abs(ev.clientX - downAt.x) + Math.abs(ev.clientY - downAt.y) > 4) {
     moved = true;
     stage.classList.add('dragging');
+    winDrag = { x: ev.screenX, y: ev.screenY };
     post({ type: 'drag' });
   }
 });
@@ -1203,6 +1279,15 @@ window.addEventListener('mouseup', function () {
     });
     return;
   }
+  if (winResize) {
+    winResize = null;
+    post({ type: 'bounds-commit' });
+    return;
+  }
+  if (winDrag) {
+    winDrag = null;
+    post({ type: 'bounds-commit' });
+  }
   if (downAt && !moved && handle && motionGroup) {
     try { handle.playMotion(motionGroup, 0); } catch (e) {}
   }
@@ -1212,16 +1297,15 @@ window.addEventListener('mouseup', function () {
 });
 
 // ── 缩放：8 方向边缘 / 角 + 右下角把手（CMD-054）──
-// 页面算不出窗口外框，也不可能在光标移出窗口后继续收到 mousemove。所以这里只
-// 告诉宿主「用户按了哪条边」，由 Win32 用 `WM_NCLBUTTONDOWN` 接管整个拖拽循环。
-// `stopPropagation` 是必须的：不拦住的话 `#stage` 的移动拖动会把这几个像素抢走，
-// 表现为「拖边变成拖窗口」。
+// Electron 宿主没有 Win32 的 `WM_NCLBUTTONDOWN`：由页面逐帧把光标位移交给主进程
+// 调 `setBounds`（`resize-move`），松手 `bounds-commit` 回写尺寸。
 (function wireResize() {
   if (IS_CONSOLE) return;
   function startEdge(edge, ev) {
     if (!edge) return;
     ev.preventDefault();
     ev.stopPropagation();
+    winResize = { edge: edge, x: ev.screenX, y: ev.screenY };
     post({ type: 'resize-edge', edge: edge });
   }
   Array.prototype.forEach.call(document.querySelectorAll('.resize-edge'), function (el) {
@@ -1233,6 +1317,25 @@ window.addEventListener('mouseup', function () {
   if (grip) {
     grip.addEventListener('mousedown', function (ev) { startEdge('se', ev); });
   }
+})();
+
+// ── 穿透态 Alt 特权：按住 Alt 临时解除穿透，`Alt + 右键` 出原生菜单 ──
+// 松开 Alt / 菜单关闭后自动恢复穿透（主进程按 `alt-down` / `alt-up` 切换）。
+(function wireAltBypass() {
+  if (IS_CONSOLE) return;
+  var held = false;
+  function setHeld(next) {
+    if (next === held) return;
+    held = next;
+    post({ type: next ? 'alt-down' : 'alt-up' });
+  }
+  window.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Alt') setHeld(true);
+  });
+  window.addEventListener('keyup', function (ev) {
+    if (ev.key === 'Alt') setHeld(false);
+  });
+  window.addEventListener('blur', function () { setHeld(false); });
 })();
 
 // 边缘抓取区只在「能点、不穿透、非控制台」时出现：穿透态下页面收不到任何鼠标
@@ -1638,6 +1741,11 @@ window.chrome.webview.addEventListener('message', function (ev) {
     // 盘上「开着」的开关重新套回模型（`resumeEnabledHotkeys`）。
     if (Array.isArray(incoming.hotkeys)) CONS.hotkeys = incoming.hotkeys;
     applyConfig(incoming);
+    return;
+  }
+  // ── 增量更新：只改参数 / 变换 / 热键 / 动作，**绝不**重新挂载模型 ──
+  if (m.type === 'incremental') {
+    applyIncremental(m.kind, m.payload);
     return;
   }
   if (m.type === 'shape') {

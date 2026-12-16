@@ -675,7 +675,7 @@ function sanitizePetConfig(raw: unknown): PetWindowConfig {
   }
   const source = raw as Record<string, unknown>;
   const config: PetWindowConfig = {};
-  const number = (key: "winW" | "winH" | "offsetX" | "offsetY"): void => {
+  const number = (key: "winW" | "winH" | "winX" | "winY" | "offsetX" | "offsetY"): void => {
     const value = source[key];
     if (typeof value === "number" && Number.isFinite(value)) {
       config[key] = Math.round(value);
@@ -688,6 +688,8 @@ function sanitizePetConfig(raw: unknown): PetWindowConfig {
   };
   number("winW");
   number("winH");
+  number("winX");
+  number("winY");
   number("offsetX");
   number("offsetY");
   // B-PET-1: live transforms and debug parameters were dropped here, so a
@@ -820,8 +822,102 @@ function getPetController(): PetWindowController {
     preload,
     workArea: screen.getPrimaryDisplay().workArea,
     initialConfig: { clickThrough: false, topmost: true, visible: true },
+    onHostAction: (action) => {
+      if (action.type === "context-menu") {
+        showPetContextMenu();
+        return;
+      }
+      if (action.type === "bounds-commit" && action.bounds) {
+        const bounds = action.bounds;
+        void postPetConfig({
+          winX: Math.round(bounds.x),
+          winY: Math.round(bounds.y),
+          winW: Math.round(bounds.width),
+          winH: Math.round(bounds.height),
+        });
+        return;
+      }
+      if (action.type === "voice-request") {
+        const route =
+          action.action === "service" ? "/api/pet/voice/service" : "/api/pet/voice";
+        void postPetRoute(route, action.payload ?? {});
+        return;
+      }
+      if (action.type === "voice-download") {
+        void postPetRoute("/api/market/install-deps", { id: "pet" });
+      }
+    },
   });
   return petController;
+}
+
+/** POSTs a pet console payload through the daemon (Bearer header). */
+async function postPetRoute(route: string, payload: Record<string, unknown>): Promise<void> {
+  const handshake = daemon?.handshake ?? null;
+  if (!handshake) {
+    return;
+  }
+  try {
+    await fetch(`http://127.0.0.1:${handshake.port}${route}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${handshake.token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    // Daemon restarting: nothing to persist.
+  }
+}
+
+/** Persists geometry / config through the daemon (single source of truth). */
+async function postPetConfig(patch: Record<string, unknown>): Promise<void> {
+  const handshake = daemon?.handshake ?? null;
+  if (!handshake) {
+    return;
+  }
+  try {
+    await fetch(`http://127.0.0.1:${handshake.port}/api/pet/config`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${handshake.token}`,
+      },
+      body: JSON.stringify(patch),
+    });
+  } catch {
+    // Daemon restarting: the geometry stays in the in-memory controller.
+  }
+}
+
+/** Native dark context menu for the transparent pet window. */
+function showPetContextMenu(): void {
+  const controller = petController;
+  if (!controller) {
+    return;
+  }
+  const config = controller.currentConfig;
+  Menu.buildFromTemplate([
+    { label: "打开控制台", click: () => pool?.open("pet-console") },
+    {
+      label: config.clickThrough === true ? "关闭鼠标穿透" : "开启鼠标穿透",
+      click: () => {
+        const next = controller.updateConfig({ clickThrough: config.clickThrough !== true });
+        void postPetConfig({ clickThrough: next.clickThrough === true });
+      },
+    },
+    {
+      label: config.topmost === false ? "置顶显示" : "取消置顶",
+      click: () => {
+        const next = controller.updateConfig({ topmost: config.topmost === false });
+        void postPetConfig({ topmost: next.topmost !== false });
+      },
+    },
+    { label: "打开对话", click: () => openPetChat() },
+    { type: "separator" },
+    { label: "隐藏桌宠", click: () => controller.close() },
+  ]).popup();
 }
 
 function openPetWindow(rawConfig?: unknown): boolean {
@@ -852,6 +948,27 @@ function updatePetWindow(rawPatch?: unknown): boolean {
   const config = controller.updateConfig(patch);
   if (shouldAutoOpen) {
     return openPetWindow(config);
+  }
+  // Incremental updates never trigger a model reload: dragging a debug slider
+  // or nudging scale / rotation / offsets only sends the changed values.
+  const onlyTransform =
+    patch.model === undefined &&
+    patch.image === undefined &&
+    patch.hotkeys === undefined &&
+    patch.extraMotions === undefined &&
+    patch.clickThrough === undefined &&
+    patch.topmost === undefined &&
+    patch.visible === undefined &&
+    patch.winW === undefined &&
+    patch.winH === undefined &&
+    patch.winX === undefined &&
+    patch.winY === undefined;
+  if (onlyTransform && patch.params && Object.keys(patch.params).length > 0) {
+    controller.setParam(patch.params);
+  }
+  if (onlyTransform) {
+    controller.setTransform(patch);
+    return true;
   }
   controller.pushConfig();
   return true;
@@ -1324,6 +1441,29 @@ async function bootstrap(): Promise<void> {
   ipcMain.handle("lunac:pet-update-config", (_event, patch?: unknown): boolean =>
     updatePetWindow(patch),
   );
+  ipcMain.handle("lunac:pet-incremental", (_event, message?: unknown): boolean => {
+    if (!message || typeof message !== "object") {
+      return false;
+    }
+    const source = message as { kind?: unknown; payload?: unknown };
+    const kind = typeof source.kind === "string" ? source.kind : "";
+    if (!petController?.isOpen) {
+      return false;
+    }
+    if (kind === "setTransform") {
+      return petController.setTransform(sanitizePetConfig(source.payload));
+    }
+    if (kind === "setParam" && source.payload && typeof source.payload === "object") {
+      return petController.setParam(source.payload as Record<string, number>);
+    }
+    if (kind === "updateHotkeys" && Array.isArray(source.payload)) {
+      return petController.updateHotkeys(source.payload);
+    }
+    if (kind === "updateMotions" && Array.isArray(source.payload)) {
+      return petController.updateMotions(source.payload);
+    }
+    return false;
+  });
   ipcMain.handle("lunac:pet-dispatch", (_event, message?: unknown): boolean =>
     dispatchPetMessage(message),
   );

@@ -11,11 +11,14 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import type { BrowserWindowConstructorOptions } from "electron";
+import type { BrowserWindow, BrowserWindowConstructorOptions } from "electron";
 
 export interface PetWindowConfig {
   winW?: number;
   winH?: number;
+  /** Top-left of the window (physical px); written back after a drag. */
+  winX?: number;
+  winY?: number;
   clickThrough?: boolean;
   topmost?: boolean;
   visible?: boolean;
@@ -31,6 +34,18 @@ export interface PetWindowConfig {
   rotation?: number;
   /** Live2D parameters to write once (`{ ParamMouthOpenY: 0.8 }`). */
   params?: Record<string, number>;
+  /** Derived model data from the daemon (`config_with_extra_motions`). */
+  extraMotions?: unknown[];
+  extraExpressions?: unknown[];
+  pinnedParams?: unknown[];
+  idleMotions?: unknown[];
+  motionList?: unknown[];
+  hotkeys?: unknown[];
+  chains?: unknown[] | Record<string, unknown>;
+  motionChains?: Record<string, unknown>;
+  paramAliases?: Record<string, unknown>;
+  debugPins?: Record<string, unknown>;
+  expressions?: Record<string, unknown>;
 }
 
 export interface PetWindowBounds {
@@ -66,6 +81,8 @@ export interface PetWindowLike {
   setIgnoreMouseEvents(ignore: boolean, options?: { forward?: boolean }): void;
   setAlwaysOnTop(alwaysOnTop: boolean): void;
   setBounds(bounds: PetWindowBounds): void;
+  /** Current window bounds; used by drag / resize to compute the next rect. */
+  getBounds?(): PetWindowBounds;
   on(event: "closed", listener: () => void): void;
   /** Fired once the loaded document is ready; optional for the same reason. */
   once?(event: "ready-to-show" | "did-finish-load", listener: () => void): void;
@@ -84,6 +101,45 @@ export type PetWindowFactory = (
   options: BrowserWindowConstructorOptions,
 ) => PetWindowLike;
 
+/**
+ * Adapts a real Electron `BrowserWindow` to `PetWindowLike`.
+ *
+ * `BrowserWindow` itself has no `executeJavaScript` (that lives on
+ * `webContents`) and never emits `did-finish-load` (also a `webContents`
+ * event). Passing the raw window through made every config push return false
+ * and every post-load callback never fire, so the display window opened with
+ * no model applied. Delegate those two members to `webContents`.
+ */
+export function adaptPetBrowserWindow(window: BrowserWindow): PetWindowLike {
+  return {
+    loadFile: (file) => window.loadFile(file),
+    loadURL: (url) => window.loadURL(url),
+    executeJavaScript: (code) => window.webContents.executeJavaScript(code),
+    show: () => window.show(),
+    hide: () => window.hide(),
+    destroy: () => window.destroy(),
+    isDestroyed: () => window.isDestroyed(),
+    isVisible: () => window.isVisible(),
+    setIgnoreMouseEvents: (ignore, options) => window.setIgnoreMouseEvents(ignore, options),
+    setAlwaysOnTop: (alwaysOnTop) => window.setAlwaysOnTop(alwaysOnTop),
+    setBounds: (bounds) => window.setBounds(bounds),
+    getBounds: () => window.getBounds(),
+    on: (event, listener) => {
+      window.on(event, listener);
+    },
+    once: (event, listener) => {
+      if (event === "did-finish-load") {
+        window.webContents.once("did-finish-load", listener);
+      } else {
+        window.once(event, listener);
+      }
+    },
+    focus: () => {
+      window.focus();
+    },
+  };
+}
+
 export const PET_WINDOW_MARGIN = 24;
 
 export function positionPetWindow(
@@ -92,13 +148,21 @@ export function positionPetWindow(
 ): PetWindowBounds {
   const width = Math.max(80, config.winW ?? 320);
   const height = Math.max(80, config.winH ?? 510);
+  const anchorX = config.winX;
+  const anchorY = config.winY;
   return {
-    x: Math.round(
-      workArea.x + workArea.width - width - PET_WINDOW_MARGIN + (config.offsetX ?? 0),
-    ),
-    y: Math.round(
-      workArea.y + workArea.height - height - PET_WINDOW_MARGIN + (config.offsetY ?? 0),
-    ),
+    x:
+      typeof anchorX === "number" && Number.isFinite(anchorX)
+        ? Math.round(anchorX)
+        : Math.round(
+            workArea.x + workArea.width - width - PET_WINDOW_MARGIN + (config.offsetX ?? 0),
+          ),
+    y:
+      typeof anchorY === "number" && Number.isFinite(anchorY)
+        ? Math.round(anchorY)
+        : Math.round(
+            workArea.y + workArea.height - height - PET_WINDOW_MARGIN + (config.offsetY ?? 0),
+          ),
     width,
     height,
   };
@@ -161,6 +225,18 @@ export interface PetWindowControllerOptions {
    * display so the preload reports `kind: "pet"`.
    */
   configureWindow?: (window: PetWindowLike) => void;
+  /** Host-side actions the page asked for (`context-menu`, geometry commit). */
+  onHostAction?: (action: PetHostAction) => void;
+}
+
+/** Incremental (no model reload) updates pushed into the live pet page. */
+export type PetIncrementalKind = "setTransform" | "setParam" | "updateHotkeys" | "updateMotions";
+
+export interface PetHostAction {
+  type: "context-menu" | "bounds-commit" | "voice-request" | "voice-download";
+  bounds?: PetWindowBounds;
+  action?: string;
+  payload?: Record<string, unknown>;
 }
 
 /**
@@ -175,11 +251,14 @@ export class PetWindowController {
   private workArea: WorkArea;
   private readonly onClosed?: () => void;
   private readonly configureWindow?: (window: PetWindowLike) => void;
+  private readonly onHostAction?: (action: PetHostAction) => void;
   private window: PetWindowLike | null = null;
   private config: PetWindowConfig;
   private pendingLoadUrl: string | null = null;
   /** B-PET-3: chatbar mode flips click-through off until the bar closes. */
   private chatOpen = false;
+  /** Click-through bypass while Alt is held (Alt + right click opens the menu). */
+  private altBypass = false;
 
   constructor(options: PetWindowControllerOptions) {
     this.createWindow = options.createWindow;
@@ -188,6 +267,7 @@ export class PetWindowController {
     this.workArea = options.workArea;
     this.onClosed = options.onClosed;
     this.configureWindow = options.configureWindow;
+    this.onHostAction = options.onHostAction;
     this.config = { ...options.initialConfig };
   }
 
@@ -261,10 +341,21 @@ export class PetWindowController {
   }
 
   updateConfig(patch: PetWindowConfig): PetWindowConfig {
+    const previousModel = this.config.model ?? "";
     this.config = { ...this.config, ...patch };
     const window = this.window;
     if (window && !window.isDestroyed()) {
-      window.setBounds(positionPetWindow(this.config, this.workArea));
+      const geometryChanged =
+        patch.winW !== undefined ||
+        patch.winH !== undefined ||
+        patch.winX !== undefined ||
+        patch.winY !== undefined ||
+        patch.offsetX !== undefined ||
+        patch.offsetY !== undefined ||
+        this.config.model !== previousModel;
+      if (geometryChanged) {
+        window.setBounds(positionPetWindow(this.config, this.workArea));
+      }
       window.setAlwaysOnTop(this.config.topmost !== false);
       this.applyInteraction(window);
       if (this.config.visible === false) {
@@ -274,6 +365,76 @@ export class PetWindowController {
       }
     }
     return this.currentConfig;
+  }
+
+  /**
+   * Incremental page update (no model reload): the live Live2D model keeps its
+   * mesh and state, so dragging debug sliders, scaling / rotating / offsetting
+   * or adding a motion never flashes the window back to empty.
+   */
+  pushIncremental(
+    kind: PetIncrementalKind,
+    payload: unknown,
+    window: PetWindowLike | null = this.window,
+  ): boolean {
+    if (!window || window.isDestroyed() || typeof window.executeJavaScript !== "function") {
+      return false;
+    }
+    const kindJson = JSON.stringify(kind);
+    const body = JSON.stringify(payload ?? null).replace(/</g, "\\u003c");
+    const code =
+      `(function(){try{if(typeof window.__lunacPetApplyIncremental==="function"){` +
+      `return window.__lunacPetApplyIncremental(${kindJson},${body})!==false;}return false;}` +
+      `catch(e){return false;}})()`;
+    return this.runScript(window, code);
+  }
+
+  /** Live transform push (scale / rotation / offsetX / offsetY) without reload. */
+  setTransform(patch: Partial<PetWindowConfig>): boolean {
+    const next: PetWindowConfig = { ...this.config, ...patch };
+    this.config = next;
+    return this.pushIncremental("setTransform", {
+      scale: next.scale,
+      rotation: next.rotation,
+      offsetX: next.offsetX,
+      offsetY: next.offsetY,
+    });
+  }
+
+  /** Live parameter push (debug sliders) without reload. */
+  setParam(params: Record<string, number>): boolean {
+    return this.pushIncremental("setParam", params);
+  }
+
+  /** Hotkey table change push without reload. */
+  updateHotkeys(hotkeys: unknown[]): boolean {
+    this.config = { ...this.config, hotkeys };
+    return this.pushIncremental("updateHotkeys", hotkeys);
+  }
+
+  /** Motion list change push without reload. */
+  updateMotions(motions: unknown[]): boolean {
+    this.config = { ...this.config, extraMotions: motions };
+    return this.pushIncremental("updateMotions", motions);
+  }
+
+  /**
+   * Alt is held / released on the page while `clickThrough` is on: temporarily
+   * stop ignoring mouse events so `Alt + right click` can open the native menu,
+   * then fall straight back to full click-through.
+   */
+  setClickThroughBypass(active: boolean): void {
+    this.altBypass = active;
+    const window = this.window;
+    if (!window || window.isDestroyed()) {
+      return;
+    }
+    if (this.config.clickThrough !== true && !active) {
+      return;
+    }
+    window.setIgnoreMouseEvents(!active && this.config.clickThrough === true, {
+      forward: true,
+    });
   }
 
   /**
@@ -396,6 +557,19 @@ export class PetWindowController {
     }
     const message = raw as Record<string, unknown>;
     const type = typeof message.type === "string" ? message.type : "";
+    // The host page announces itself with `ready` once its message listener is
+    // registered. That is the WebView2 host protocol's config handshake; in
+    // Electron it used to be dropped here, leaving the page without a model.
+    if (type === "ready") {
+      const window = this.window;
+      if (window && !window.isDestroyed()) {
+        this.pushConfig(window);
+        if (this.chatOpen) {
+          this.dispatch({ type: "chat-open" }, window);
+        }
+      }
+      return;
+    }
     if (type === "chat-close") {
       this.closeChat();
       return;
@@ -409,6 +583,91 @@ export class PetWindowController {
     }
     if (type === "pet-chat-stop") {
       this.stopAgentChat();
+      return;
+    }
+    // ── Window drag / resize / context menu ───────────────────────────
+    if (type === "context-menu") {
+      this.onHostAction?.({ type: "context-menu" });
+      return;
+    }
+    if (type === "alt-down") {
+      this.setClickThroughBypass(true);
+      return;
+    }
+    if (type === "alt-up") {
+      this.setClickThroughBypass(false);
+      return;
+    }
+    if (type === "drag-move") {
+      const dx = typeof message.dx === "number" ? message.dx : 0;
+      const dy = typeof message.dy === "number" ? message.dy : 0;
+      const window = this.window;
+      if (!window || window.isDestroyed() || typeof window.getBounds !== "function") {
+        return;
+      }
+      const bounds = window.getBounds();
+      window.setBounds({
+        x: Math.round(bounds.x + dx),
+        y: Math.round(bounds.y + dy),
+        width: bounds.width,
+        height: bounds.height,
+      });
+      return;
+    }
+    if (type === "resize-move") {
+      const dw = typeof message.dw === "number" ? message.dw : 0;
+      const dh = typeof message.dh === "number" ? message.dh : 0;
+      const window = this.window;
+      if (!window || window.isDestroyed() || typeof window.getBounds !== "function") {
+        return;
+      }
+      const bounds = window.getBounds();
+      const width = Math.max(120, Math.round(bounds.width + dw));
+      const height = Math.max(160, Math.round(bounds.height + dh));
+      window.setBounds({ x: bounds.x, y: bounds.y, width, height });
+      return;
+    }
+    if (type === "bounds-commit") {
+      const window = this.window;
+      if (!window || window.isDestroyed() || typeof window.getBounds !== "function") {
+        return;
+      }
+      const bounds = window.getBounds();
+      this.config = {
+        ...this.config,
+        winX: bounds.x,
+        winY: bounds.y,
+        winW: bounds.width,
+        winH: bounds.height,
+      };
+      this.onHostAction?.({ type: "bounds-commit", bounds });
+      return;
+    }
+    if (type === "incremental") {
+      const kind = typeof message.kind === "string" ? message.kind : "";
+      if (
+        kind === "setTransform" ||
+        kind === "setParam" ||
+        kind === "updateHotkeys" ||
+        kind === "updateMotions"
+      ) {
+        this.pushIncremental(kind, message.payload);
+      }
+      return;
+    }
+    // 语音页字段 / 运行包下载走宿主通道（页面没有 Bearer 头）。
+    if (type === "voice-request") {
+      const action = typeof message.action === "string" ? message.action : "status";
+      const payload = (message.payload ?? {}) as Record<string, unknown>;
+      this.onHostAction?.({
+        type: "voice-request",
+        action,
+        payload,
+      });
+      return;
+    }
+    if (type === "voice-download") {
+      this.onHostAction?.({ type: "voice-download" });
     }
   }
 
@@ -455,6 +714,9 @@ export class PetWindowController {
 
   private applyInteraction(window: PetWindowLike): void {
     const clickThrough = this.config.clickThrough === true;
-    window.setIgnoreMouseEvents(clickThrough, { forward: true });
+    // Click-through yields while the chatbar is open or Alt is held (the
+    // Alt + right-click menu privilege in click-through mode).
+    const ignore = clickThrough && !this.chatOpen && !this.altBypass;
+    window.setIgnoreMouseEvents(ignore, { forward: true });
   }
 }

@@ -138,7 +138,20 @@ interface PetStateResponse {
   config?: PetConfigState;
   proactive?: ProactiveSettings;
   voice?: VoiceSettings;
+  voiceStatus?: VoiceStatus;
   persona?: { activePetPersonaId?: string; startupHotkeyResume?: boolean };
+}
+
+/** `pet_voice::status_json` — GPT-SoVITS 运行包 / 服务体检。 */
+export interface VoiceStatus {
+  assetsReady?: boolean;
+  serverReady?: boolean;
+  canSpeak?: boolean;
+  reason?: string;
+  reasonText?: string;
+  serverUrl?: string;
+  modelDir?: string;
+  assetDir?: string;
 }
 
 /** Answer of `POST /api/pet/config`; the daemon may report a resolved model. */
@@ -170,6 +183,11 @@ export async function isPetEngineInstalled(): Promise<boolean> {
 type PetBridge = {
   openPetWindow?: (config: unknown) => Promise<unknown>;
   updatePetWindow?: (config: unknown) => Promise<unknown>;
+  /** Incremental live update — never reloads the model. */
+  applyPetIncremental?: (message: {
+    kind: "setTransform" | "setParam" | "updateHotkeys" | "updateMotions";
+    payload?: unknown;
+  }) => Promise<unknown>;
   dispatchPetMessage?: (message: { type: string; id?: string }) => Promise<unknown>;
   /** B-PET-3: focuses / opens the in-pet chatbar. */
   openPetChat?: () => Promise<unknown>;
@@ -247,7 +265,6 @@ const HOTKEY_ACTIONS: ReadonlyArray<{ id: string; label: string }> = [
 const VOICE_ENGINES: ReadonlyArray<{ id: string; label: string }> = [
   { id: "gpt-sovits", label: "GPT-SoVITS" },
   { id: "edge-tts", label: "Edge TTS" },
-  { id: "system", label: "系统语音" },
 ];
 
 const VOICE_DEFAULTS = {
@@ -756,6 +773,7 @@ export function PetConsole({
   );
   const [voiceDraft, setVoiceDraft] = useState<VoiceSettings>(externalVoice ?? DEFAULT_VOICE);
   const [voiceExtra, setVoiceExtra] = useState(VOICE_DEFAULTS);
+  const [voiceState, setVoiceState] = useState<VoiceStatus>({});
   const [resume, setResume] = useState(externalResume ?? true);
   const [personaId, setPersonaId] = useState(externalPersonaId ?? "");
   const [personaOpen, setPersonaOpen] = useState(false);
@@ -976,6 +994,9 @@ export function PetConsole({
         if (payload.voice) {
           setVoiceDraft({ ...DEFAULT_VOICE, ...payload.voice });
         }
+        if (payload.voiceStatus) {
+          setVoiceState(payload.voiceStatus);
+        }
         if (payload.persona) {
           setPersonaId(payload.persona.activePetPersonaId ?? "");
           if (typeof payload.persona.startupHotkeyResume === "boolean") {
@@ -1001,8 +1022,23 @@ export function PetConsole({
     onConfigChange?.(patch);
     const isLook = hasOwn(patch, "model") || hasOwn(patch, "image");
     // Live transforms (scale / rotation / offsets) go straight to the display
-    // window; only a look or an explicit flag change is persisted by the daemon.
+    // window as an incremental update; only a look or an explicit flag change
+    // is persisted and may reload the model.
     if (!isLook && !("clickThrough" in patch) && !("visible" in patch) && !("topmost" in patch)) {
+      const bridge = petBridge();
+      const incremental = bridge?.applyPetIncremental?.({
+        kind: "setTransform",
+        payload: {
+          scale: next.scale,
+          rotation: next.rotation,
+          offsetX: next.offsetX,
+          offsetY: next.offsetY,
+        },
+      });
+      if (incremental) {
+        incremental.catch(() => undefined);
+        return;
+      }
       syncPetWindow(next);
       return;
     }
@@ -1127,14 +1163,38 @@ export function PetConsole({
       flash(texts[action]);
       return;
     }
-    petPost("/api/pet/voice/service", { action, ...voiceExtra })
-      .then(() => {
-        if (mounted.current) {
-          const texts = { start: "已启动语音服务", stop: "已停止语音服务", preview: "正在试听" };
-          flash(texts[action]);
+    petPost<{ status?: VoiceStatus; message?: string }>("/api/pet/voice/service", {
+      action,
+      ...voiceExtra,
+    })
+      .then((payload) => {
+        if (!mounted.current) {
+          return;
         }
+        if (payload?.status) {
+          setVoiceState(payload.status);
+        }
+        const texts = { start: "已启动语音服务", stop: "已停止语音服务", preview: "正在试听" };
+        flash(payload?.message || texts[action]);
       })
       .catch((error: Error) => reportFailure("语音服务操作", error));
+  };
+
+  /** One-click download of the GPT-SoVITS runtime pack (deps of the `pet` plugin). */
+  const installVoicePack = () => {
+    if (!daemon) {
+      flash("已请求下载运行包");
+      return;
+    }
+    void petPost<{ ok?: boolean; error?: string }>("/api/market/install-deps", {
+      id: PET_ENGINE_PLUGIN_ID,
+    })
+      .then((payload) => {
+        if (payload?.ok === false) {
+          flash(payload.error || "下载未开始", true);
+        }
+      })
+      .catch((error: Error) => reportFailure("下载 GPT-SoVITS 运行包", error));
   };
 
   const commitPersona = (id: string) => {
@@ -1271,7 +1331,16 @@ export function PetConsole({
       current.map((item) => (item.id === row.id ? { ...item, value } : item)),
     );
     const bridge = petBridge();
-    bridge?.updatePetWindow?.({ params: { [row.name]: value } })?.catch(() => undefined);
+    // 增量更新：只推这一个参数，不重挂模型。
+    const incremental = bridge?.applyPetIncremental?.({
+      kind: "setParam",
+      payload: { [row.name]: value },
+    });
+    if (incremental) {
+      incremental.catch(() => undefined);
+    } else {
+      bridge?.updatePetWindow?.({ params: { [row.name]: value } })?.catch(() => undefined);
+    }
     if (!daemon) {
       return;
     }
@@ -1303,6 +1372,11 @@ export function PetConsole({
   const persistHotkeys = (rows: PetHotkeyEntry[]) => {
     setHotkeyRows(rows);
     onHotkeysChange?.(rows);
+    const bridge = petBridge();
+    const incremental = bridge?.applyPetIncremental?.({ kind: "updateHotkeys", payload: rows });
+    if (incremental) {
+      incremental.catch(() => undefined);
+    }
     if (!daemon) {
       return;
     }
@@ -1424,6 +1498,9 @@ export function PetConsole({
   // until then the card offers the one-click install button.
   const engineInstalling =
     live.progress?.active === true && live.progress.id === PET_ENGINE_PLUGIN_ID;
+  const voiceRunning = voiceState.serverReady === true;
+  const voiceReady = voiceRunning && voiceState.canSpeak === true;
+  const voiceDownloading = engineInstalling;
   const engineCard =
     daemon && engineReady === false ? (
       <section className="lunac-dependency-card" aria-label="Live2D 引擎安装">
@@ -1648,7 +1725,7 @@ export function PetConsole({
                 全部关闭
               </button>
               <span className="lunac-pet-note lunac-pet-note--inline">
-                改完即时保存；热键表跟模型文件夹走（lunac-live2d/lunac.hotkeys.json）。
+                改完即时保存（lunac.pet.json）。
               </span>
             </div>
             <div className="lunac-pet-rows">
@@ -1921,88 +1998,14 @@ export function PetConsole({
               ) : null}
             </div>
             <div className="lunac-pet-note">
-              由事件驱动：你切到别的应用、或离开很久再回来时，它会看一眼屏幕并主动开口。
-            </div>
-            <div className="lunac-pet-note">
-              全屏应用 / 游戏 / 演示或录制中的时候它自动闭嘴，不会打扰你。
-            </div>
-            <div className="lunac-pet-note">
-              圈选提示只在触发时短暂出现，平时完全隐藏；按 Esc 立刻急停。
+              事件驱动 + 零空闲差分哨兵；圈选提示只在触发时短暂出现，按 Esc 急停。
             </div>
           </Card>
         ) : null}
         {tab === "voice" ? (
           <>
             <Card title="语音">
-              <div className="lunac-pet-row">
-                <ToggleSwitch
-                  on={voiceDraft.enabled}
-                  label="朗读回复"
-                  onChange={(next) => setVoiceDraft({ ...voiceDraft, enabled: next })}
-                />
-              </div>
-              <div className="lunac-pet-slider-line">
-                <span className="lunac-pet-slider-line__label">打字速度</span>
-                <input
-                  className="lunac-pet-range"
-                  type="range"
-                  aria-label="打字速度"
-                  min={0.5}
-                  max={8}
-                  step={0.1}
-                  value={voiceExtra.typingSpeed}
-                  style={{
-                    ["--lunac-pet-fill" as string]: fillPercent(voiceExtra.typingSpeed, 0.5, 8),
-                  }}
-                  onChange={(event) =>
-                    setVoiceExtra({ ...voiceExtra, typingSpeed: Number(event.target.value) })
-                  }
-                />
-                <span className="lunac-pet-slider-line__value">
-                  {voiceExtra.typingSpeed.toFixed(1)}
-                </span>
-              </div>
-              <div className="lunac-pet-slider-line">
-                <span className="lunac-pet-slider-line__label">语音语速</span>
-                <input
-                  className="lunac-pet-range"
-                  type="range"
-                  aria-label="语音语速"
-                  min={0.5}
-                  max={2}
-                  step={0.1}
-                  value={voiceDraft.rate}
-                  style={{ ["--lunac-pet-fill" as string]: fillPercent(voiceDraft.rate, 0.5, 2) }}
-                  onChange={(event) =>
-                    setVoiceDraft({ ...voiceDraft, rate: Number(event.target.value) })
-                  }
-                />
-                <span className="lunac-pet-slider-line__value">{voiceDraft.rate.toFixed(1)}</span>
-              </div>
-              <div className="lunac-pet-slider-line">
-                <span className="lunac-pet-slider-line__label">语音音量</span>
-                <input
-                  className="lunac-pet-range"
-                  type="range"
-                  aria-label="语音音量"
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  value={voiceDraft.volume}
-                  style={{ ["--lunac-pet-fill" as string]: fillPercent(voiceDraft.volume, 0, 1) }}
-                  onChange={(event) =>
-                    setVoiceDraft({ ...voiceDraft, volume: Number(event.target.value) })
-                  }
-                />
-                <span className="lunac-pet-slider-line__value">
-                  {voiceDraft.volume.toFixed(2)}
-                </span>
-              </div>
-              <div className="lunac-pet-note">
-                三条互相独立：打字速度只影响气泡逐字，语速 / 音量只影响朗读。
-              </div>
               <div className="lunac-pet-toolbar">
-                <span className="lunac-pet-field__label">引擎</span>
                 <Dropdown
                   label={
                     VOICE_ENGINES.find((engine) => engine.id === voiceExtra.engine)?.label ??
@@ -2018,15 +2021,31 @@ export function PetConsole({
                     setVoiceExtra({ ...voiceExtra, engine: id });
                   }}
                 />
-                <span className="lunac-pet-field__label">服务地址</span>
-                <input
-                  className="lunac-pet-input"
-                  aria-label="服务地址"
-                  placeholder="http://127.0.0.1:9880"
-                  value={voiceExtra.endpoint}
-                  onChange={(event) =>
-                    setVoiceExtra({ ...voiceExtra, endpoint: event.target.value })
-                  }
+                <span
+                  className="lunac-pet-status"
+                  data-ready={voiceReady ? "true" : "false"}
+                  title={voiceState.reasonText ?? ""}
+                >
+                  {voiceReady ? "已就绪" : voiceRunning ? "已启动" : "未启动"}
+                </span>
+                <button
+                  type="button"
+                  className="lunac-pet-btn"
+                  onClick={() => voiceService(voiceRunning ? "stop" : "start")}
+                >
+                  {voiceRunning ? "停止" : "启动"}
+                </button>
+                <button
+                  type="button"
+                  className="lunac-pet-btn"
+                  onClick={() => voiceService("preview")}
+                >
+                  试听
+                </button>
+                <ToggleSwitch
+                  on={voiceExtra.autostart}
+                  label="自动拉起"
+                  onChange={(next) => setVoiceExtra({ ...voiceExtra, autostart: next })}
                 />
               </div>
               <div className="lunac-pet-field">
@@ -2034,7 +2053,7 @@ export function PetConsole({
                 <input
                   className="lunac-pet-input"
                   aria-label="参考音频"
-                  placeholder="点「选择」导入一个 wav"
+                  placeholder="选择一个 wav"
                   value={voiceExtra.refAudio}
                   onChange={(event) =>
                     setVoiceExtra({ ...voiceExtra, refAudio: event.target.value })
@@ -2060,69 +2079,63 @@ export function PetConsole({
                   }
                 />
               </div>
+              <details className="lunac-pet-advanced">
+                <summary>高级参数</summary>
+                <div className="lunac-pet-toolbar">
+                  <span className="lunac-pet-numline">
+                    <span className="lunac-pet-numline__label">服务地址</span>
+                    <input
+                      className="lunac-pet-input"
+                      aria-label="服务地址"
+                      placeholder="http://127.0.0.1:9880"
+                      value={voiceExtra.endpoint}
+                      onChange={(event) =>
+                        setVoiceExtra({ ...voiceExtra, endpoint: event.target.value })
+                      }
+                    />
+                  </span>
+                  <span className="lunac-pet-numline">
+                    <span className="lunac-pet-numline__label">采样步数</span>
+                    <input
+                      className="lunac-pet-input lunac-pet-input--num"
+                      type="number"
+                      aria-label="采样步数"
+                      value={voiceExtra.steps}
+                      onChange={(event) =>
+                        setVoiceExtra({ ...voiceExtra, steps: Number(event.target.value) })
+                      }
+                    />
+                  </span>
+                  <span className="lunac-pet-numline">
+                    <span className="lunac-pet-numline__label">语言</span>
+                    <input
+                      className="lunac-pet-input lunac-pet-input--num"
+                      aria-label="语言"
+                      value={voiceExtra.language}
+                      onChange={(event) =>
+                        setVoiceExtra({ ...voiceExtra, language: event.target.value })
+                      }
+                    />
+                  </span>
+                  <span className="lunac-pet-numline">
+                    <span className="lunac-pet-numline__label">设备</span>
+                    <input
+                      className="lunac-pet-input lunac-pet-input--num"
+                      aria-label="设备"
+                      value={voiceExtra.device}
+                      onChange={(event) =>
+                        setVoiceExtra({ ...voiceExtra, device: event.target.value })
+                      }
+                    />
+                  </span>
+                </div>
+              </details>
               <div className="lunac-pet-toolbar">
-                <span className="lunac-pet-numline">
-                  <span className="lunac-pet-numline__label">采样步数</span>
-                  <input
-                    className="lunac-pet-input lunac-pet-input--num"
-                    type="number"
-                    aria-label="采样步数"
-                    value={voiceExtra.steps}
-                    onChange={(event) =>
-                      setVoiceExtra({ ...voiceExtra, steps: Number(event.target.value) })
-                    }
-                  />
-                </span>
-                <span className="lunac-pet-numline">
-                  <span className="lunac-pet-numline__label">语言</span>
-                  <input
-                    className="lunac-pet-input lunac-pet-input--num"
-                    aria-label="语言"
-                    value={voiceExtra.language}
-                    onChange={(event) =>
-                      setVoiceExtra({ ...voiceExtra, language: event.target.value })
-                    }
-                  />
-                </span>
-                <span className="lunac-pet-numline">
-                  <span className="lunac-pet-numline__label">设备</span>
-                  <input
-                    className="lunac-pet-input lunac-pet-input--num"
-                    aria-label="设备"
-                    value={voiceExtra.device}
-                    onChange={(event) =>
-                      setVoiceExtra({ ...voiceExtra, device: event.target.value })
-                    }
-                  />
-                </span>
                 <ToggleSwitch
-                  on={voiceExtra.autostart}
-                  label="自动拉起服务"
-                  onChange={(next) => setVoiceExtra({ ...voiceExtra, autostart: next })}
+                  on={voiceDraft.enabled}
+                  label="朗读回复"
+                  onChange={(next) => setVoiceDraft({ ...voiceDraft, enabled: next })}
                 />
-              </div>
-              <div className="lunac-pet-toolbar">
-                <button
-                  type="button"
-                  className="lunac-pet-btn"
-                  onClick={() => voiceService("start")}
-                >
-                  启动服务
-                </button>
-                <button
-                  type="button"
-                  className="lunac-pet-btn"
-                  onClick={() => voiceService("stop")}
-                >
-                  停止服务
-                </button>
-                <button
-                  type="button"
-                  className="lunac-pet-btn"
-                  onClick={() => voiceService("preview")}
-                >
-                  试听
-                </button>
                 <button
                   type="button"
                   className="lunac-pet-btn lunac-pet-btn--primary"
@@ -2131,18 +2144,89 @@ export function PetConsole({
                   保存语音设置
                 </button>
               </div>
+              <details className="lunac-pet-advanced">
+                <summary>朗读节奏</summary>
+                <div className="lunac-pet-slider-line">
+                  <span className="lunac-pet-slider-line__label">语音语速</span>
+                  <input
+                    className="lunac-pet-range"
+                    type="range"
+                    aria-label="语音语速"
+                    min={0.5}
+                    max={2}
+                    step={0.1}
+                    value={voiceDraft.rate}
+                    style={{ ["--lunac-pet-fill" as string]: fillPercent(voiceDraft.rate, 0.5, 2) }}
+                    onChange={(event) =>
+                      setVoiceDraft({ ...voiceDraft, rate: Number(event.target.value) })
+                    }
+                  />
+                  <span className="lunac-pet-slider-line__value">
+                    {voiceDraft.rate.toFixed(1)}
+                  </span>
+                </div>
+                <div className="lunac-pet-slider-line">
+                  <span className="lunac-pet-slider-line__label">语音音量</span>
+                  <input
+                    className="lunac-pet-range"
+                    type="range"
+                    aria-label="语音音量"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={voiceDraft.volume}
+                    style={{ ["--lunac-pet-fill" as string]: fillPercent(voiceDraft.volume, 0, 1) }}
+                    onChange={(event) =>
+                      setVoiceDraft({ ...voiceDraft, volume: Number(event.target.value) })
+                    }
+                  />
+                  <span className="lunac-pet-slider-line__value">
+                    {voiceDraft.volume.toFixed(2)}
+                  </span>
+                </div>
+                <div className="lunac-pet-slider-line">
+                  <span className="lunac-pet-slider-line__label">打字速度</span>
+                  <input
+                    className="lunac-pet-range"
+                    type="range"
+                    aria-label="打字速度"
+                    min={0.5}
+                    max={8}
+                    step={0.1}
+                    value={voiceExtra.typingSpeed}
+                    style={{
+                      ["--lunac-pet-fill" as string]: fillPercent(voiceExtra.typingSpeed, 0.5, 8),
+                    }}
+                    onChange={(event) =>
+                      setVoiceExtra({ ...voiceExtra, typingSpeed: Number(event.target.value) })
+                    }
+                  />
+                  <span className="lunac-pet-slider-line__value">
+                    {voiceExtra.typingSpeed.toFixed(1)}
+                  </span>
+                </div>
+              </details>
             </Card>
-            <Card title="GPT-SoVITS 运行包">
+            {voiceState.assetsReady === false ? (
               <div className="lunac-pet-toolbar">
-                <span className="lunac-pet-status" data-ready="false">
-                  缺少运行包 / 模型
-                </span>
-                <button type="button" className="lunac-pet-btn">
-                  下载 GPT-SoVITS 模型
-                </button>
+                <span className="lunac-pet-note">缺少 GPT-SoVITS 运行包</span>
+                {voiceDownloading && live.progress ? (
+                  <MarketDownloadRing
+                    label="GPT-SoVITS"
+                    downloaded={live.progress.downloaded}
+                    total={live.progress.total}
+                    paused={live.progress.paused}
+                    speed={live.speed}
+                    onPauseChange={(next) => void live.setPaused(next)}
+                    onCancel={() => void live.cancel()}
+                  />
+                ) : (
+                  <button type="button" className="lunac-pet-btn" onClick={installVoicePack}>
+                    下载
+                  </button>
+                )}
               </div>
-              <div className="lunac-pet-note">assets/GPT-SoVITS · {voiceExtra.endpoint}</div>
-            </Card>
+            ) : null}
           </>
         ) : null}
         {tab === "persona" ? (

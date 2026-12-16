@@ -238,13 +238,23 @@ pub fn save(root: &Path, config: &PetVoiceConfig) -> Result<(), String> {
 // ══════════════════════════════════════════════════════════════════
 
 /// GPT-SoVITS 运行包 / 模型目录：用户可整目录替换（配置里的 `modelDir`）。
+///
+/// 未配置时按顺序找：`extensions/market/pet/gsv`（新布局）→ `Modules/pet/gsv`
+/// （旧安装）→ `plugins/pet/gsv`；三处都不存在时返回新布局路径（报错信息才指向对的地方）。
 pub fn model_dir(root: &Path, config: &PetVoiceConfig) -> PathBuf {
     let configured = config.model_dir.trim();
-    if configured.is_empty() {
-        crate::paths::plugin_asset(root, "pet", "gsv")
-    } else {
-        PathBuf::from(configured)
+    if !configured.is_empty() {
+        return PathBuf::from(configured);
     }
+    let primary = crate::paths::plugin_asset(root, "pet", "gsv");
+    if primary.exists() {
+        return primary;
+    }
+    let legacy_plugins = root.join("plugins").join("pet").join("gsv");
+    if legacy_plugins.exists() {
+        return legacy_plugins;
+    }
+    primary
 }
 
 /// 递归数 `.gguf` 模型文件（最多 4 层，避免扫整个磁盘）。
@@ -283,6 +293,9 @@ fn find_launcher(dir: &Path, depth: u8) -> Option<PathBuf> {
         "start.cmd",
         "gsv_server.exe",
         "Start GAG.bat",
+        "Start-GAG.bat",
+        "start-gsv.bat",
+        "gsv-server.exe",
     ] {
         let path = dir.join(name);
         if path.is_file() {
@@ -310,6 +323,10 @@ fn find_models_dir(dir: &Path, depth: u8) -> Option<PathBuf> {
     let models = dir.join("models");
     if models.is_dir() && count_gguf(&models, 2) > 0 {
         return Some(models);
+    }
+    // 有些整合包把模型放在 `GPT_weights` / `SoVITS_weights` 这一层，不在 `models/`。
+    if count_gguf(dir, 2) > 0 {
+        return Some(dir.to_path_buf());
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return None;
@@ -363,7 +380,6 @@ pub fn start_service_json(root: &Path) -> String {
         })
         .to_string();
     };
-
     let mut slot = match service_slot().lock() {
         Ok(slot) => slot,
         Err(_) => {
