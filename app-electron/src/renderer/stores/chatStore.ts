@@ -46,6 +46,19 @@ export interface ChatSessionMeta {
   modifiedFiles: string[];
   interruptedPrompt: string;
   retryCount: number;
+  /**
+   * Unfinished turn reported by the daemon's turn journal (`resumableRun`).
+   * Present after a restart cut a long command off mid-flight; cleared once the
+   * run is resumed or dismissed.
+   */
+  resumableRun?: {
+    runId?: string;
+    sessionId?: string;
+    turn?: number;
+    lastStep?: string;
+    interruptedAt?: number;
+    status?: string;
+  };
 }
 
 export interface ChatStoreSnapshot {

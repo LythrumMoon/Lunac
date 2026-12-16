@@ -163,6 +163,25 @@ fn run() -> Result<(), String> {
         spawn_parent_watch(shutdown.clone(), parent);
     }
 
+    // Boot-time resume sweep. Every journal row still marked `running` belongs
+    // to the previous process: its tools can never commit, and its long command
+    // died with it. Flipping them to `suspended` is what makes the interrupted
+    // turn visible as `resumableRun` on /api/chat/history instead of looking
+    // like a live run that never ends. Off the accept loop so a slow disk can
+    // never delay the handshake.
+    let sweep_root = root.clone();
+    thread::spawn(move || {
+        lunac_agent::journal::init();
+        let flipped = lunac_agent::journal::mark_stale_runs_interrupted();
+        let resumable = lunac_agent::journal::resumable_runs().len();
+        if flipped > 0 || resumable > 0 {
+            eprintln!(
+                "[lunac-daemon] resume sweep at {}: interrupted={flipped} resumable={resumable}",
+                sweep_root.display()
+            );
+        }
+    });
+
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _peer)) => {

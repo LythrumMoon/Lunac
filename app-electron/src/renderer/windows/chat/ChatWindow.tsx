@@ -40,6 +40,7 @@ import {
   ChatStream,
   type ChatSelection,
   type ChatTurn,
+  type ResumableRunInfo,
   type TodoItem,
 } from "./ChatStream";
 import { DockedStatusStrip, type DockedStatusStripProps } from "./DockedStatusStrip";
@@ -105,6 +106,11 @@ export interface ChatWindowProps {
   onCopy?: (turn: ChatTurn) => void;
   onFork?: (turn: ChatTurn) => void;
   onRetryError?: () => void;
+  /** Unfinished turn the daemon can re-attach (`resumableRun`). */
+  resumableRun?: ResumableRunInfo | null;
+  onResumeRun?: (run: ResumableRunInfo) => void;
+  onDismissResumableRun?: (run: ResumableRunInfo) => void;
+  resumingRun?: boolean;
 
   /** Universal workspace search items; the trigger is hidden when omitted. */
   searchItems?: readonly UniversalSearchItem[];
@@ -202,6 +208,10 @@ export function ChatWindow({
   onCopy,
   onFork,
   onRetryError,
+  resumableRun = null,
+  onResumeRun,
+  onDismissResumableRun,
+  resumingRun = false,
   searchItems,
   onSearchSelect,
   searchOpen,
@@ -576,6 +586,10 @@ export function ChatWindow({
                   onCopy={onCopy}
                   onFork={onFork}
                   onRetryError={onRetryError}
+                  resumableRun={resumableRun}
+                  onResumeRun={onResumeRun}
+                  onDismissResumableRun={onDismissResumableRun}
+                  resumingRun={resumingRun}
                   onQuoteSelection={addQuote}
                   onSideChatSelection={onSideChatQuote ? quoteToSideChat : undefined}
                 />

@@ -1,4 +1,4 @@
-﻿//! M7 persistent turn journal.
+//! M7 persistent turn journal.
 //!
 //! One row per turn/run, one append-only row per event, and one row per tool
 //! call with a stable idempotency key (`tool_call_id`). The journal is stored in
@@ -496,6 +496,10 @@ impl Journal {
         Ok(metrics)
     }
 
+    /// All runs that never reached a terminal state, newest first.
+    ///
+    /// After a daemon restart every row still marked `running` belongs to a
+    /// process that no longer exists: nothing can commit its tools any more.
     pub fn unfinished_runs(&self) -> Result<Vec<RunRecord>, String> {
         let guard = self.lock()?;
         let mut stmt = guard
@@ -521,6 +525,23 @@ impl Journal {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("turn-journal: unfinished collect: {e}"))?;
         Ok(rows)
+    }
+
+    /// Flip leftover `running` rows to `suspended`.
+    ///
+    /// Called once by the daemon when it boots: a `running` row can only belong
+    /// to a dead process at that point, and leaving it as `running` made the
+    /// resume entry point unreachable (`unfinished_runs` reports it, but the
+    /// renderer/route treat `running` as "live"). Returns how many rows moved.
+    pub fn mark_stale_runs_interrupted(&self) -> Result<u64, String> {
+        let guard = self.lock()?;
+        let changed = guard
+            .execute(
+                "UPDATE turn_runs SET state = 'suspended', updated_at = ?1 WHERE state = 'running'",
+                params![now_ms() as i64],
+            )
+            .map_err(|e| format!("turn-journal: mark stale runs: {e}"))?;
+        Ok(changed as u64)
     }
 }
 
@@ -586,6 +607,21 @@ mod tests {
         journal.commit_tool("run-2", "t2", "already applied", false).unwrap();
         journal.finish_run("run-2", "completed").unwrap();
         assert!(journal.unfinished_runs().unwrap().is_empty());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn stale_running_runs_become_resumable_after_boot() {
+        let path = temp_db("stale");
+        let journal = Journal::open(&path).unwrap();
+        journal.begin_run("run-4", "sess-4", 2, "{}").unwrap();
+        // A restart finds the row still marked `running` with no live process.
+        assert_eq!(journal.mark_stale_runs_interrupted().unwrap(), 1);
+        let unfinished = journal.unfinished_runs().unwrap();
+        assert_eq!(unfinished.len(), 1);
+        assert_eq!(unfinished[0].state, "suspended");
+        // Idempotent: a second boot sweeps nothing.
+        assert_eq!(journal.mark_stale_runs_interrupted().unwrap(), 0);
         let _ = std::fs::remove_file(path);
     }
 

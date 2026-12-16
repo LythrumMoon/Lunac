@@ -114,6 +114,41 @@ const isIdleBenchmark = process.argv.includes("--benchmark-idle");
  * global hotkey but never flashes the launcher window.
  */
 const startInBackground = process.argv.includes("--background");
+/**
+ * Boot phase stopwatch. Cold start is measured from `app.whenReady()` so the
+ * `[boot]` lines can be diffed on a real machine (login auto-start was ~4s).
+ */
+const bootStartedAt = Date.now();
+function bootMark(): number {
+  return Date.now() - bootStartedAt;
+}
+/**
+ * Non-critical warm-up work is pushed past the first paint. It must never sit
+ * on the `app.whenReady()` path: every millisecond there delays the tray, the
+ * global hotkey and the launcher window.
+ */
+const BOOT_DEFER_MS = 1500;
+function deferBootWork(label: string, work: () => void | Promise<void>): void {
+  const timer = setTimeout(() => {
+    const startedAt = Date.now();
+    try {
+      const result = work();
+      if (result && typeof (result as Promise<void>).then === "function") {
+        void (result as Promise<void>).then(
+          () => console.log(`[boot] ${label}=${Date.now() - startedAt}ms (deferred)`),
+          (error: unknown) =>
+            console.warn(`[boot] ${label} failed:`, error),
+        );
+      } else {
+        console.log(`[boot] ${label}=${Date.now() - startedAt}ms (deferred)`);
+      }
+    } catch (error) {
+      console.warn(`[boot] ${label} failed:`, error);
+    }
+  }, BOOT_DEFER_MS);
+  // A pending warm-up must never keep the app alive on quit.
+  timer.unref?.();
+}
 let daemon: DaemonProcess | null = null;
 let pool: WindowPool | null = null;
 let tray: Tray | null = null;
@@ -861,6 +896,12 @@ async function bootstrap(): Promise<void> {
   Menu.setApplicationMenu(null);
   const root = resolveRoot();
 
+  // --- Critical path -------------------------------------------------------
+  // Only what the first screen, the tray and the hotkey need runs before the
+  // event loop gets control back. Everything else is deferred (BOOT_DEFER_MS)
+  // or parallelised: `bootstrap` used to await the daemon handshake here, so a
+  // slow daemon scan pushed the tray, the hotkey and the launcher window back
+  // by seconds on login auto-start.
   // CMD-091: create the five top-level buckets and lift stray
   // `resources/{cache,state}` without ever overwriting existing data.
   const layout = ensureDataLayout(root);
@@ -868,10 +909,6 @@ async function bootstrap(): Promise<void> {
     console.log(
       `layout migration: moved ${layout.moved.length}, kept ${layout.skipped.length} existing file(s)`,
     );
-  }
-  const pendingExtensions = readPendingExtensions(root);
-  if (pendingExtensions.length > 0) {
-    console.log(`queued upstream extensions: ${pendingExtensions.length}`);
   }
 
   if (isSmoke) {
@@ -881,13 +918,21 @@ async function bootstrap(): Promise<void> {
 
   const executable = resolveDaemon(root, app.getAppPath(), process.resourcesPath);
   daemon = new DaemonProcess(executable, daemonEnv(root, executable, app.getAppPath()));
-  try {
-    await daemon.start();
-  } catch (error) {
-    console.error("lunac-daemon failed to start:", error);
-  }
-
+  // Fire the daemon handshake and keep going: the renderer waits on it over IPC
+  // (`lunac:daemon`), it must not gate the tray or the global hotkey.
+  const daemonStartedAt = Date.now();
+  void daemon
+    .start()
+    .then((handshake) => {
+      console.log(`[boot] daemon=${Date.now() - daemonStartedAt}ms`);
+      return handshake;
+    })
+    .catch((error: unknown) => {
+      console.error("lunac-daemon failed to start:", error);
+      return null;
+    });
   ipcMain.handle("lunac:daemon", (): DaemonHandshake | null => daemon?.handshake ?? null);
+
   // 包 2: 热更新状态订阅 + 手动应用（前端一键重载 / 立即切后端）。
   ipcMain.handle("lunac:hot-update-status", (): HotUpdateStatus | null => hotUpdate?.status ?? null);
   ipcMain.handle("lunac:hot-update-apply", async (): Promise<HotUpdateStatus | null> => {
@@ -939,6 +984,15 @@ async function bootstrap(): Promise<void> {
   );
   ipcMain.handle("lunac:self-update-run", () => runSelfUpdate());
   ipcMain.handle("lunac:data-dir", (): string => root);
+  // Queued upstream extensions are only read by the plugin manager, so the
+  // scan happens after the first paint instead of on the boot path.
+  let pendingExtensions: ReturnType<typeof readPendingExtensions> = [];
+  deferBootWork("pending-extensions", () => {
+    pendingExtensions = readPendingExtensions(root);
+    if (pendingExtensions.length > 0) {
+      console.log(`queued upstream extensions: ${pendingExtensions.length}`);
+    }
+  });
   ipcMain.handle("lunac:pending-extensions", () => pendingExtensions);
   // A pasted screenshot has no disk path, so the renderer sends the bytes here
   // once and gets back an absolute path under `cache/media/clipboard/` -- the
@@ -1321,6 +1375,9 @@ async function bootstrap(): Promise<void> {
     console.warn(`global hotkey registration failed: ${trimmed}`);
     return false;
   });
+  // Tray + global hotkey: the two entry points that must exist the moment the
+  // user can see anything, whether or not the daemon has answered yet.
+  const trayStartMs = Date.now();
   tray = createTray();
   watchPetDisplayChanges();
 
@@ -1330,10 +1387,12 @@ async function bootstrap(): Promise<void> {
   } else {
     console.warn(`global hotkey registration failed: ${combo}`);
   }
+  console.log(`[boot] tray+hotkey=${Date.now() - trayStartMs}ms ready@${bootMark()}ms`);
   // v-2 login auto-start: `--background` keeps the launcher hidden at boot so
   // login is silent; the tray icon and the global hotkey are the entry points.
   if (!startInBackground) {
     pool.open("launcher");
+    console.log(`[boot] launcher=${bootMark()}ms`);
   }
 
   if (isWindowBenchmark) {
@@ -1342,6 +1401,28 @@ async function bootstrap(): Promise<void> {
     void runStreamBenchmark(pool);
   } else if (isIdleBenchmark) {
     void runIdleBenchmark(pool);
+  }
+
+  // --- Deferred warm-up ----------------------------------------------------
+  // None of the below can affect the first paint, so it runs BOOT_DEFER_MS after
+  // boot. On login auto-start this is the difference between "tray + hotkey at
+  // once" and "nothing responds for a few seconds".
+  deferBootWork("source-update-probe", async () => {
+    // Lazy source-repo detection: only the self-update pane needs it, and it
+    // walks the disk.
+    const snapshot = await selfUpdateSnapshot();
+    console.log(`[boot] source-update phase=${snapshot.phase}`);
+  });
+
+  if (startInBackground) {
+    // Login auto-start: stay in the tray and warm the hidden helper windows
+    // after the event loop is idle, instead of building them on boot.
+    deferBootWork("background-warmup", () => {
+      hotUpdate?.refreshDaemonState();
+    });
+    console.log(`[boot] bootstrap(background)=${bootMark()}ms`);
+  } else {
+    console.log(`[boot] bootstrap=${bootMark()}ms`);
   }
 }
 

@@ -1040,6 +1040,81 @@ button {
   border-color: rgba(var(--lunac-accent-rgb), 0.4);
 }
 
+/* Interrupted-turn resume bar: docked under the cut-off turn. Compact single
+   row so it reads as part of the transcript, never as a modal. */
+.lunac-interrupted-run {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 10px 0 2px;
+  padding: 10px 12px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.35);
+  border-radius: var(--lunac-radius-md, 10px);
+  background: var(--lunac-surface-raised);
+}
+
+.lunac-interrupted-run__mark {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--lunac-accent);
+}
+
+.lunac-interrupted-run__body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.lunac-interrupted-run__title {
+  color: var(--lunac-text);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.lunac-interrupted-run__detail {
+  margin-top: 2px;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-interrupted-run__actions {
+  display: flex;
+  flex: none;
+  gap: 6px;
+}
+
+.lunac-interrupted-run__action {
+  padding: 5px 12px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-interrupted-run__action:hover:not(:disabled) {
+  color: var(--lunac-text);
+  border-color: rgba(var(--lunac-accent-rgb), 0.45);
+}
+
+.lunac-interrupted-run__action:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.lunac-interrupted-run__action--primary {
+  border-color: rgba(var(--lunac-accent-rgb), 0.55);
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-text);
+}
+
 /* Markdown body: 14.5px / 1.35, bright 700 bold, native selection. */
 .lunac-md {
   color: var(--lunac-text);

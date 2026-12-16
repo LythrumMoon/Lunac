@@ -186,6 +186,118 @@ pub fn record_steer(latency_ms: u64) {
     }
 }
 
+/// A run that never reached a terminal state, as the daemon reports it to the
+/// renderer so an interrupted turn can be re-attached after a restart.
+#[derive(Debug, Clone)]
+pub struct ResumableRun {
+    pub run_id: String,
+    pub session_id: String,
+    pub turn: u64,
+    pub state: String,
+    /// Last thing the run was doing: the pending tool, else the last tool_use,
+    /// else the prompt head. May be empty.
+    pub last_step: String,
+    pub interrupted_at: u64,
+}
+
+/// Human-readable summary of what the run was doing when it stopped.
+pub fn last_step_summary(snapshot: &RunSnapshot) -> String {
+    if let Some(tool) = snapshot.tools.iter().rev().find(|tool| tool.status == "pending") {
+        let head: String = tool.input_json.chars().take(160).collect();
+        let head = head.trim();
+        return if head.is_empty() {
+            format!("{} (pending tool)", tool.tool_name)
+        } else {
+            format!("{}: {head}", tool.tool_name)
+        };
+    }
+    if let Some(event) = snapshot
+        .events
+        .iter()
+        .rev()
+        .find(|event| event.event_kind == "tool_use" || event.event_kind == "assistant_delta")
+    {
+        let payload: Value = serde_json::from_str(&event.payload_json).unwrap_or(Value::Null);
+        for key in ["name", "text", "tool_name"] {
+            if let Some(text) = payload.get(key).and_then(Value::as_str) {
+                let head = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !head.is_empty() {
+                    return head.chars().take(160).collect();
+                }
+            }
+        }
+    }
+    if let Some(event) = snapshot
+        .events
+        .iter()
+        .find(|event| event.event_kind == "turn_start")
+    {
+        let payload: Value = serde_json::from_str(&event.payload_json).unwrap_or(Value::Null);
+        if let Some(head) = payload.get("prompt_head").and_then(Value::as_str) {
+            return head.chars().take(160).collect();
+        }
+    }
+    String::new()
+}
+
+/// Every run that is still unfinished right now, newest first.
+///
+/// `running` rows only mean "live" inside the process that owns them, so the
+/// daemon calls this right after boot (after `mark_stale_runs_interrupted`)
+/// to tell the renderer what can be resumed.
+pub fn resumable_runs() -> Vec<ResumableRun> {
+    let Some(journal) = journal() else {
+        return Vec::new();
+    };
+    let Ok(records) = journal.unfinished_runs() else {
+        return Vec::new();
+    };
+    records
+        .into_iter()
+        .filter_map(|record| {
+            let snapshot = journal.load_run(&record.run_id).ok();
+            let last_step = snapshot
+                .as_ref()
+                .map(last_step_summary)
+                .unwrap_or_default();
+            Some(ResumableRun {
+                run_id: record.run_id.clone(),
+                session_id: record.session_id.clone(),
+                turn: record.turn,
+                state: record.state.clone(),
+                last_step,
+                interrupted_at: record.updated_at,
+            })
+        })
+        .collect()
+}
+
+/// The resume descriptor for one run id, if it is still unfinished.
+pub fn resumable_run(run_id: &str) -> Option<ResumableRun> {
+    let journal = journal()?;
+    let record = journal.run_record(run_id).ok()??;
+    if record.state != "running" && record.state != "suspended" {
+        return None;
+    }
+    let snapshot = journal.load_run(run_id).ok()?;
+    Some(ResumableRun {
+        run_id: record.run_id,
+        session_id: record.session_id,
+        turn: record.turn,
+        state: record.state,
+        last_step: last_step_summary(&snapshot),
+        interrupted_at: record.updated_at,
+    })
+}
+
+/// A `running` row can only belong to a dead process right after boot, so the
+/// daemon flips them to `suspended` once and never again.
+pub fn mark_stale_runs_interrupted() -> u64 {
+    journal()
+        .and_then(|journal| journal.mark_stale_runs_interrupted().ok())
+        .unwrap_or(0)
+}
+
 /// The latest full-history checkpoint in a run (used by `--resume-run`).
 pub fn checkpoint_history(snapshot: &RunSnapshot) -> Option<Vec<Value>> {
     snapshot
@@ -242,5 +354,32 @@ mod tests {
         let history = checkpoint_history(&snapshot).unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0]["content"], "hi");
+    }
+
+    #[test]
+    fn last_step_summary_prefers_the_pending_tool() {
+        let mut snapshot = snapshot_with_checkpoint(json!([]));
+        snapshot.tools.push(ToolRecord {
+            tool_call_id: "t1".into(),
+            tool_name: "Bash".into(),
+            input_json: json!({ "command": "npm run build --watch" }).to_string(),
+            status: "pending".into(),
+            result_text: String::new(),
+            is_error: false,
+            result_hash: String::new(),
+            created_at: 0,
+            updated_at: 0,
+        });
+        let step = last_step_summary(&snapshot);
+        // The command that was cut off is what the resume bar must name.
+        assert!(step.starts_with("Bash:"), "got {step}");
+        assert!(step.contains("npm run build"), "got {step}");
+    }
+
+    #[test]
+    fn last_step_summary_falls_back_to_the_prompt_head() {
+        let mut snapshot = snapshot_with_checkpoint(json!([]));
+        snapshot.events[0].payload_json = json!({ "prompt_head": "重构 token 校验" }).to_string();
+        assert_eq!(last_step_summary(&snapshot), "重构 token 校验");
     }
 }

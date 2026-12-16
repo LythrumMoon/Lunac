@@ -95,7 +95,7 @@ mod bash_safety;
 // S2 长任务托管的检查点（2026-10-22）：每回合落一份 history + 提问序号 + 任务级预算累计，
 // `--resume <session-id|latest>` 读回；默认不写（只有显式开关才落盘）。见 `checkpoint.rs`。
 pub mod checkpoint;
-mod journal;
+pub mod journal;
 // CMD-085：能力路由（本地模型判定「纯对话 / 直接用工具 / 派子代理」）是负收益切片，
 // 已整体删除（文件 + `mod` + 接线 + 测试）。
 mod conclusions;
@@ -7300,36 +7300,58 @@ where
     // M7：`--resume-run` 从 journal 的最后一份 history 检查点续跑；没有检查点时
     // 只注入一条“核查 pending 工具”的提示，绝不盲目重放工具副作用。
     if let Some(run_id) = cli.resume_run.clone() {
-        if let Some(snapshot) = journal::resume_snapshot(&run_id) {
-            if let Some(checkpoint) = journal::checkpoint_history(&snapshot) {
+        let snapshot = journal::resume_snapshot(&run_id);
+        if let Some(snapshot) = &snapshot {
+            if let Some(checkpoint) = journal::checkpoint_history(snapshot) {
                 history = checkpoint;
             }
             question_seq = snapshot.run.turn;
-            let pending = snapshot
-                .tools
-                .iter()
-                .rev()
-                .find(|tool| tool.status == "pending");
-            let prompt = if let Some(tool) = pending {
-                format!(
-                    "Resume interrupted run {run_id}. Tool {} ({}) was left pending; \
-                     verify its side effect before retrying. Continue from the last committed step.",
-                    tool.tool_name, tool.tool_call_id
-                )
-            } else {
-                format!(
-                    "Resume interrupted run {run_id}. Continue from the last committed step; \
-                     do not repeat completed tool calls."
-                )
-            };
-            backlog.push_back(json!({
-                "type": "user",
-                "message": { "role": "user", "content": [{ "type": "text", "text": prompt }] }
-            }));
-            log::info(format!("M7 resume-run {run_id}: history={} pending={}", history.len(), pending.is_some()));
-        } else {
-            log::warn(format!("M7 resume-run {run_id}: journal snapshot not found"));
         }
+        // The injected prompt is built from the journal snapshot when one exists
+        // and from the resume descriptor otherwise: a missing journal row must
+        // never degrade resume into an empty turn.
+        let descriptor = journal::resumable_run(&run_id);
+        let pending = snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.tools.iter().rev().find(|tool| tool.status == "pending"));
+        let last_step = descriptor
+            .as_ref()
+            .map(|run| run.last_step.clone())
+            .filter(|step| !step.trim().is_empty())
+            .or_else(|| pending.map(|tool| tool.tool_name.clone()))
+            .unwrap_or_default();
+        let prompt = if let Some(tool) = pending {
+            format!(
+                "Resume interrupted run {run_id}. Tool {} ({}) was left pending; \
+                 verify its side effect before retrying. Continue from the last committed step.",
+                tool.tool_name, tool.tool_call_id
+            )
+        } else {
+            format!(
+                "Resume interrupted run {run_id}. Continue from the last committed step; \
+                 do not repeat completed tool calls."
+            )
+        };
+        // The command that was running died with the daemon process. Say so
+        // explicitly: the model used to answer the interrupted turn with an
+        // empty reply because it had no idea its long command was gone.
+        let prompt = format!(
+            "{prompt}\n[resume] 上次长命令因重启中断，请检查现场状态后继续完成。最后一步：{}",
+            if last_step.trim().is_empty() {
+                "（未知）"
+            } else {
+                last_step.as_str()
+            }
+        );
+        backlog.push_back(json!({
+            "type": "user",
+            "message": { "role": "user", "content": [{ "type": "text", "text": prompt }] }
+        }));
+        log::info(format!(
+            "M7 resume-run {run_id}: history={} pending={}",
+            history.len(),
+            pending.is_some()
+        ));
     }
     loop {
         let msg = match backlog.pop_front() {

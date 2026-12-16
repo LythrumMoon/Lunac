@@ -59,6 +59,7 @@ import {
   type ChatSelection,
   type ChatTurn,
   type ChatTurnAttachment,
+  type ResumableRunInfo,
   type TodoItem,
   type TurnTerminalReason,
 } from "./chat/ChatStream";
@@ -1122,7 +1123,43 @@ function sessionsFromHistoryList(
     modifiedFiles: Array.isArray(item.modifiedFiles) ? item.modifiedFiles.map(String) : [],
     interruptedPrompt: typeof item.interruptedPrompt === "string" ? item.interruptedPrompt : "",
     retryCount: 0,
+    ...resumableRunFromHistory(item),
   }));
+}
+
+/**
+ * `resumableRun` straight off the daemon's history payload, or `undefined`.
+ *
+ * The daemon stamps it when the turn journal still holds an unfinished run for
+ * the session (a restart killed the turn mid-command). Anything malformed is
+ * treated as absent: the bar must never render on a healthy session.
+ */
+export function resumableRunFromHistory(
+  item: Record<string, unknown>,
+): { resumableRun?: ResumableRunInfo } {
+  const raw = item.resumableRun;
+  if (!raw || typeof raw !== "object") {
+    return {};
+  }
+  const source = raw as Record<string, unknown>;
+  const runId = typeof source.runId === "string" ? source.runId.trim() : "";
+  const sessionId = typeof source.sessionId === "string" ? source.sessionId : "";
+  const lastStep = typeof source.lastStep === "string" ? source.lastStep : "";
+  const interruptedAt =
+    typeof source.interruptedAt === "number" ? source.interruptedAt : undefined;
+  if (!runId && !lastStep && interruptedAt === undefined) {
+    return {};
+  }
+  return {
+    resumableRun: {
+      ...(runId ? { runId } : {}),
+      ...(sessionId ? { sessionId } : {}),
+      ...(typeof source.turn === "number" ? { turn: source.turn } : {}),
+      ...(lastStep ? { lastStep } : {}),
+      ...(interruptedAt !== undefined ? { interruptedAt } : {}),
+      ...(typeof source.status === "string" ? { status: source.status } : {}),
+    },
+  };
 }
 
 const BUILTIN_PLUGINS: ReadonlyArray<LauncherResult & { windowTarget: string }> = [
@@ -1988,6 +2025,10 @@ function ChatHost() {
     ((surface: PreviewAutoSurface, path?: string) => void) | null
   >(null);
   const restoreSessionTurnsRef = useRef<((id: string, onlyWhenEmpty: boolean) => void) | null>(null);
+  /** Run ids whose resume bar the user dismissed in this window. */
+  const [dismissedRunIds, setDismissedRunIds] = useState<string[]>([]);
+  /** A `resume-run` request is in flight. */
+  const [resumingRun, setResumingRun] = useState(false);
 
   /** Binds a session to a slot in both directions and returns that slot. */
   const bindSessionSlot = useCallback((sessionId: string, slot: string) => {
@@ -4249,6 +4290,71 @@ function ChatHost() {
     }
   }, [turns, send]);
 
+  /** The interrupted turn of the active conversation, if the daemon reported one. */
+  const activeResumableRun = useMemo(() => {
+    const session = sessions.find((item) => item.id === activeSessionId);
+    const run = session?.resumableRun;
+    if (!run) {
+      return null;
+    }
+    // A bar dismissed from this window stays hidden for this run only.
+    if (run.runId && dismissedRunIds.includes(run.runId)) {
+      return null;
+    }
+    return run;
+  }, [dismissedRunIds, activeSessionId, sessions]);
+
+  /**
+   * 「继续执行」: re-attach the run the restart cut off.
+   *
+   * `POST /api/agent/:slot/resume-run` restarts the slot with the run's journal
+   * checkpoint, so the answer continues in the same conversation. When the
+   * daemon holds no run id (nothing survived in the journal) the same click
+   * falls back to a plain continue prompt on the last question — the turn is
+   * never left as an empty 「已工作 · 2步」 answer.
+   */
+  const resumeInterruptedRun = useCallback(
+    (run: ResumableRunInfo) => {
+      if (!client || resumingRun) {
+        return;
+      }
+      const slot = activeSlot || slotForSession(activeSessionId) || "chat0";
+      setResumingRun(true);
+      const runId = run.runId ?? "";
+      const body: Record<string, unknown> = {
+        session_id: activeSessionId,
+        run_id: runId,
+      };
+      client
+        .postJson(`/api/agent/${encodeURIComponent(slot)}/resume-run`, body)
+        .then(() => {
+          setResumingRun(false);
+          setSessionRunning(activeSessionId, true);
+        })
+        .catch(() => {
+          setResumingRun(false);
+          // No journal row survived (or the slot refused): continue in place by
+          // sending the resume instruction as the next turn of this session.
+          const last = [...turns].reverse().find((turn) => turn.user);
+          const step = run.lastStep?.trim() ?? "";
+          const prompt = `[resume] 上次长命令因重启中断，请检查现场状态后继续完成。${
+            step ? `最后一步：${step}` : ""
+          }${last?.user ? `\n原指令：${last.user}` : ""}`;
+          send(prompt);
+        });
+    },
+    [activeSessionId, activeSlot, client, resumingRun, send, setSessionRunning, slotForSession, turns],
+  );
+
+  /** 「忽略」: hide the bar for this run without touching the transcript. */
+  const dismissInterruptedRun = useCallback((run: ResumableRunInfo) => {
+    const runId = run.runId ?? "";
+    if (!runId) {
+      return;
+    }
+    setDismissedRunIds((ids) => (ids.includes(runId) ? ids : [...ids, runId]));
+  }, []);
+
   useEffect(() => {
     sideController.setSender((text) => {
       if (!client) {
@@ -4388,6 +4494,10 @@ function ChatHost() {
           setValue((current) => (current.trim() ? `${current}\n${text}` : text))
         }
         onRetryError={retryLast}
+        resumableRun={activeResumableRun}
+        onResumeRun={resumeInterruptedRun}
+        onDismissResumableRun={dismissInterruptedRun}
+        resumingRun={resumingRun}
         onOpenFile={openCardInPreview}
         onOpenAttachmentFile={openAttachmentInPreview}
         onAllowAll={() => {

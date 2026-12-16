@@ -319,12 +319,35 @@ export interface ChatTurnAttachment {
   isImage?: boolean;
 }
 
+/** An unfinished turn the daemon can re-attach (`resumableRun`). */
+export interface ResumableRunInfo {
+  runId?: string;
+  sessionId?: string;
+  turn?: number;
+  /** Summary of the command / tool that was cut off. */
+  lastStep?: string;
+  /** Epoch ms when the run was last touched. */
+  interruptedAt?: number;
+  status?: string;
+}
+
 export interface ChatStreamProps {
   sessionId: string;
   visible?: boolean;
   turns: ChatTurn[];
   hasEarlier?: boolean;
   loadingEarlier?: boolean;
+  /**
+   * An interrupted turn the daemon can re-attach (`resumableRun`). Renders the
+   * compact resume bar under the stream: 「继续执行」re-attaches, 「忽略」hides it.
+   */
+  resumableRun?: ResumableRunInfo | null;
+  /** Clicked 「继续执行」: re-attach the unfinished turn. */
+  onResumeRun?: (run: ResumableRunInfo) => void;
+  /** Clicked 「忽略」: hide the bar for this session. */
+  onDismissResumableRun?: (run: ResumableRunInfo) => void;
+  /** A resume request is in flight; the button reads 「正在继续…」. */
+  resumingRun?: boolean;
   onLoadEarlier?: () => void;
   /** Active workspace root; lets cards classify in/out-of-workspace targets. */
   workspaceRoot?: string;
@@ -3806,6 +3829,59 @@ const MemoizedTurn = memo(
     previous.onRetryError === next.onRetryError,
 );
 
+export interface InterruptedRunBarProps {
+  run: ResumableRunInfo;
+  resuming?: boolean;
+  onResume: () => void;
+  onDismiss: () => void;
+}
+
+/**
+ * Compact resume bar for a turn the daemon lost mid-flight.
+ *
+ * The reported symptom: after a restart the newest conversation showed
+ * 「已工作 · 2步」 over an empty answer with no way forward — the 400s command's
+ * run id was gone and nothing offered to continue it. This bar is the entry
+ * point: it names the step that was interrupted and re-attaches on one click.
+ */
+export function InterruptedRunBar({
+  run,
+  resuming = false,
+  onResume,
+  onDismiss,
+}: InterruptedRunBarProps) {
+  const step = run.lastStep?.trim() ?? "";
+  return (
+    <div className="lunac-interrupted-run" data-testid="interrupted-run-bar" role="status">
+      <span className="lunac-interrupted-run__mark" aria-hidden="true" />
+      <div className="lunac-interrupted-run__body">
+        <div className="lunac-interrupted-run__title">检测到未完成的中断回合</div>
+        <div className="lunac-interrupted-run__detail">
+          {step ? `中断在：${step}` : "上一回合在执行途中被中断，可从这里继续。"}
+        </div>
+      </div>
+      <div className="lunac-interrupted-run__actions">
+        <button
+          type="button"
+          className="lunac-interrupted-run__action lunac-interrupted-run__action--primary"
+          onClick={onResume}
+          disabled={resuming}
+        >
+          {resuming ? "正在继续…" : "继续执行"}
+        </button>
+        <button
+          type="button"
+          className="lunac-interrupted-run__action"
+          onClick={onDismiss}
+          disabled={resuming}
+        >
+          忽略
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export function ChatStream({
   sessionId,
   visible = true,
@@ -3827,6 +3903,10 @@ export function ChatStream({
   onRetryError,
   onQuoteSelection,
   onSideChatSelection,
+  resumableRun = null,
+  onResumeRun,
+  onDismissResumableRun,
+  resumingRun = false,
 }: ChatStreamProps) {
   const historyActions = useContext(TurnHistoryActionsContext);
   // Explicit props win (unit tests render the stream directly); the chat host
@@ -4043,6 +4123,16 @@ export function ChatStream({
             onRetryError={onRetryError}
           />
         ))}
+        {/* Interrupted-turn resume entry point: docked under the last turn so it
+            reads as part of the conversation that was cut off, not a toast. */}
+        {resumableRun && (onResumeRun || onDismissResumableRun) ? (
+          <InterruptedRunBar
+            run={resumableRun}
+            resuming={resumingRun}
+            onResume={() => onResumeRun?.(resumableRun)}
+            onDismiss={() => onDismissResumableRun?.(resumableRun)}
+          />
+        ) : null}
       </div>
       {selection && (onQuoteSelection || onSideChatSelection) ? (
         <SelectionCapsule

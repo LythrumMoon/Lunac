@@ -525,11 +525,55 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim();
-            if run_id.is_empty() {
-                return Response::error("400 Bad Request", "run_id is required");
+            // No run id: the renderer only knows "the last turn of this session
+            // is unfinished". Fall back to the newest unfinished journal run of
+            // the session (or of the whole daemon when the id is unknown) so the
+            // click on 「继续执行」 still re-attaches instead of 400-ing.
+            let session_id = value
+                .get("session_id")
+                .or_else(|| value.get("sessionId"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let resolved = if run_id.is_empty() {
+                lunac_agent::journal::resumable_runs()
+                    .into_iter()
+                    .find(|run| session_id.trim().is_empty() || run.session_id == session_id)
+                    .map(|run| run.run_id)
+                    .unwrap_or_default()
+            } else {
+                run_id.to_string()
+            };
+            if resolved.is_empty() {
+                return Response::error("404 Not Found", "no_interrupted_run");
             }
-            match agent::start_slot_resume(root, &slot, run_id) {
-                Ok(()) => Response::ok(json!({ "ok": true, "slot": slot, "runId": run_id })),
+            let descriptor = lunac_agent::journal::resumable_run(&resolved)
+                .map(|run| resumable_run_json(&run))
+                .unwrap_or_else(|| {
+                    json!({
+                        "runId": resolved,
+                        "lastStep": "",
+                        "interruptedAt": 0,
+                        "status": "interrupted",
+                    })
+                });
+            if let Some(session) = descriptor
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+            {
+                bind_session_id(&slot, session);
+            }
+            match agent::start_slot_resume(root, &slot, &resolved) {
+                Ok(()) => {
+                    Response::ok(json!({
+                        "ok": true,
+                        "slot": slot,
+                        "runId": resolved,
+                        "resumableRun": descriptor,
+                    }))
+                }
                 Err(error) => Response::error("500 Internal Server Error", error),
             }
         }
@@ -1222,7 +1266,14 @@ fn chat_dispatch(
             if session.trim() == "null" {
                 return Response::error("404 Not Found", "session_not_found");
             }
-            Response::ok(json!({ "ok": true, "session": parse_json(&session) }))
+            let mut value = parse_json(&session);
+            if let (Some(object), Some(resumable)) = (
+                value.as_object_mut(),
+                resumable_run_for_session(id),
+            ) {
+                object.insert("resumableRun".to_string(), resumable);
+            }
+            Response::ok(json!({ "ok": true, "session": value }))
         }
         ("DELETE", "") => {
             // M3：删除父会话前先级联强杀其活跃子代理，避免留下孤儿进程。
@@ -1259,10 +1310,58 @@ fn chat_dispatch(
 }
 
 pub fn history_list(root: &Path) -> Response {
+    let mut sessions = parse_json(&chat_history::list_meta_json(root));
+    // After a restart the newest turn of a conversation may have been cut off
+    // mid-command. `turns` only keeps a completed answer, so without this the
+    // window showed "已工作 · 2步" over an empty reply and no way to continue.
+    attach_resumable_runs(&mut sessions);
     Response::ok(json!({
         "ok": true,
-        "sessions": parse_json(&chat_history::list_meta_json(root)),
+        "sessions": sessions,
     }))
+}
+
+/// `{ runId, sessionId, turn, lastStep, interruptedAt }` for one unfinished run.
+fn resumable_run_json(run: &lunac_agent::journal::ResumableRun) -> Value {
+    json!({
+        "runId": run.run_id,
+        "sessionId": run.session_id,
+        "turn": run.turn,
+        "lastStep": run.last_step,
+        "interruptedAt": run.interrupted_at,
+        "status": "interrupted",
+    })
+}
+
+/// Stamp `resumableRun` onto every listed session that still has an unfinished
+/// journal run. Sessions that finished (or never ran) stay untouched.
+fn attach_resumable_runs(sessions: &mut Value) {
+    let Some(list) = sessions.as_array_mut() else {
+        return;
+    };
+    let runs = lunac_agent::journal::resumable_runs();
+    if runs.is_empty() {
+        return;
+    }
+    for item in list.iter_mut() {
+        let Some(id) = item.get("id").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        let Some(run) = runs.iter().find(|run| run.session_id == id) else {
+            continue;
+        };
+        if let Some(object) = item.as_object_mut() {
+            object.insert("resumableRun".to_string(), resumable_run_json(run));
+        }
+    }
+}
+
+/// The same `resumableRun` block for a single session payload.
+fn resumable_run_for_session(session_id: &str) -> Option<Value> {
+    lunac_agent::journal::resumable_runs()
+        .into_iter()
+        .find(|run| run.session_id == session_id)
+        .map(|run| resumable_run_json(&run))
 }
 
 pub fn history_save(root: &Path, body: &[u8]) -> Response {
