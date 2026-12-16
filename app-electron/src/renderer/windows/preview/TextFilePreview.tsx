@@ -50,7 +50,14 @@ export function absolutizeAgainstWorkspace(path: string, workspace?: string): st
  * 修复 2.1-C：daemon 的 `POST /api/core/fs/read` 读取器。无论路径是相对还是绝对
  * 都把 `workspace` 透传下去，服务端在相对路径时按它解析。
  */
-export function daemonFileTextReader(workspace?: string): FileTextReader {
+export function daemonFileTextReader(workspace?: string): FileTextReader | undefined {
+  if (
+    typeof window === "undefined" ||
+    typeof (window as unknown as { lunac?: { getDaemon?: unknown } }).lunac?.getDaemon !==
+      "function"
+  ) {
+    return undefined;
+  }
   return async (path: string): Promise<FileTextReadResult> => {
     try {
       const response = await daemonPostJson<{
