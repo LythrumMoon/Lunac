@@ -99,6 +99,9 @@ export function windowOptions(
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
+      // 方案 B：Computer Use 网页通道直接内嵌原生 <webview> 渲染真实网页。
+      // 只有承载预览面板的窗口需要这个开关；宠物窗 / 通知窗保持关闭。
+      webviewTag: kind === "chat" || kind === "preview",
       additionalArguments: [`--lunac-window-kind=${kind}`],
     },
   };

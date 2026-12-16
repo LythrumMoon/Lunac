@@ -6,6 +6,10 @@
  * close the agent session through the same control queue the Flutter preview
  * used. No local desktop connection is opened by the renderer.
  *
+ * 方案 B：网页通道在真 Electron 里直接用原生 `<webview>` 渲染真实网页（60fps
+ * 真交互、中文输入、原生滚动），非接管态盖一层透明遮罩挡住误触、上面叠指针
+ * 动画；jsdom 单测 / 浏览器预览 / 桌面通道降级成截图 + 坐标映射转发。
+ *
  * 人工接管 puts the frame under the user's mouse and keyboard: every click,
  * keystroke and wheel tick is mapped from the displayed image back to natural
  * pixels (`naturalWidth` / `naturalHeight`) and queued through
@@ -29,6 +33,9 @@ export interface ComputerUseElement {
   name?: string;
   tag?: string;
   selector?: string;
+  /** 元素中心点在页面自然像素坐标系里的位置（agent 侧给得出时才有）。 */
+  x?: number;
+  y?: number;
 }
 
 /** Viewport size of the frame in natural pixels, when the manifest reports it. */
@@ -50,6 +57,14 @@ export interface ComputerUseSession {
   framePath?: string;
   elements?: ComputerUseElement[];
   viewport?: ComputerUseViewport;
+  /** 最近一步操作（Antigravity 指针式思考）：动作 + 目标 + 自然像素坐标。 */
+  lastAction?: {
+    action?: string;
+    target?: string;
+    text?: string;
+    x?: number;
+    y?: number;
+  };
   error?: string;
 }
 
@@ -64,6 +79,73 @@ export function resolveChannel(session: ComputerUseSession | null | undefined): 
 const CHANNEL_LABEL: Record<ComputerUseChannel, string> = {
   web: "网页",
   desktop: "桌面",
+};
+
+/** 地址栏常态只显示域名（Chrome 口径）：`https://cn.bing.com/search?q=…` ⇒ `cn.bing.com`。 */
+export function compactHost(url: string): string {
+  const trimmed = (url ?? "").trim();
+  if (!trimmed) {
+    return "";
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.host || trimmed;
+  } catch {
+    const withoutScheme = trimmed.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
+    return withoutScheme.split(/[/?#]/)[0] || trimmed;
+  }
+}
+
+/** 补全用户输入的地址：缺协议时按 https 处理（`cn.bing.com` ⇒ `https://cn.bing.com`）。 */
+export function normalizeAddress(input: string): string {
+  const trimmed = (input ?? "").trim();
+  if (!trimmed) {
+    return "";
+  }
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+    return trimmed;
+  }
+  return `https://${trimmed}`;
+}
+
+/** 是否跑在真正的 Electron 渲染进程里（jsdom / 浏览器预览下为 false）。 */
+function hasElectronHost(): boolean {
+  return typeof navigator !== "undefined" && /Electron/i.test(navigator.userAgent ?? "");
+}
+
+/** 一步操作的极简意图文案（指针气泡与底部状态条共用）。 */
+export function describeAction(step: ComputerUseElement | null): string {
+  if (!step) {
+    return "";
+  }
+  const name = step.name || step.selector || step.tag || "";
+  const role = (step.role ?? "").toLowerCase();
+  if (role === "input" || role === "textbox" || role === "searchbox") {
+    return name ? `输入「${name}」` : "输入";
+  }
+  if (role === "navigate" || role === "url") {
+    return name ? `打开 ${name}` : "打开";
+  }
+  return name ? `点击「${name}」` : "操作";
+}
+
+/** `webview` 宿主上用到的几个方法（Electron WebviewTag 的子集）。 */
+interface WebviewProps {
+  src?: string;
+  partition?: string;
+  className?: string;
+  ref?: unknown;
+}
+
+/** 把原生 `<webview>` 标签当成一个普通组件渲染（避免额外声明 JSX 全局类型）。 */
+const Webview = "webview" as unknown as (props: WebviewProps) => null;
+
+type WebviewElement = HTMLElement & {
+  loadURL?: (url: string) => void;
+  reload?: () => void;
+  goBack?: () => void;
+  goForward?: () => void;
+  getURL?: () => string;
 };
 
 export interface ComputerUseDataSource {
@@ -150,15 +232,23 @@ export function ComputerUsePanel({
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  /** 已关闭会话折叠开关；默认只看活跃会话。 */
-  const [showClosed, setShowClosed] = useState(false);
   /** 迷你地址栏内容（随选中会话的 URL 同步，可直接编辑后回车跳转）。 */
   const [address, setAddress] = useState("");
+  /** 地址栏是否处于编辑态：常态只显示域名，聚焦才展开完整 URL。 */
+  const [addressFocus, setAddressFocus] = useState(false);
+  /** 底部状态条是否展开历史步骤（默认只显最新一步）。 */
+  const [stepsOpen, setStepsOpen] = useState(false);
+  /** 点了暂停 / 继续之后的即时覆盖，直到帧里带回权威值（轮询有 350ms 延迟）。 */
+  const [pendingPaused, setPendingPaused] = useState<boolean | null>(null);
   /** Bumped after a control action so the frame re-reads immediately instead of
    * waiting for the next 350ms tick (接管 must light up on the same click). */
   const [frameToken, setFrameToken] = useState(0);
   const frameImgRef = useRef<HTMLImageElement>(null);
   const frameBoxRef = useRef<HTMLDivElement>(null);
+  /** 方案 B：原生 `<webview>` 的宿主节点（Electron 真实环境才有）。 */
+  const webviewRef = useRef<WebviewElement | null>(null);
+  /** 只在真实 Electron 里用 webview；jsdom / 浏览器预览一律降级成截图 + 坐标转发。 */
+  const nativeHost = useMemo(() => hasElectronHost(), []);
 
   const refresh = useCallback(async () => {
     if (!source) {
@@ -166,16 +256,16 @@ export function ComputerUsePanel({
     }
     setLoading(true);
     try {
-      const next = await source.list();
+      const listed = await source.list();
+      // 后端已过滤；前端再兜一层：已关闭的会话直接丢弃，绝不进列表。
+      const next = listed.filter(isActiveComputerUseSession);
       setSessions(next);
       setError("");
       setSelected((current) => {
         if (current && next.some((item) => item.sessionId === current)) {
           return current;
         }
-        // 默认选中活跃会话，绝不把历史 closed 测试残留顶到画面上。
-        const active = next.find(isActiveComputerUseSession) ?? next[0];
-        return active?.sessionId ?? null;
+        return next[0]?.sessionId ?? null;
       });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -235,6 +325,13 @@ export function ComputerUsePanel({
     setBusy(true);
     try {
       await source.control(selected, action);
+      if (typeof action.action === "string") {
+        if (action.action === "pause") {
+          setPendingPaused(true);
+        } else if (action.action === "resume") {
+          setPendingPaused(false);
+        }
+      }
       await refresh();
       // Re-read the frame right away: 接管 must light up on the same click
       // instead of 350ms later on the next poll.
@@ -247,26 +344,68 @@ export function ComputerUsePanel({
   };
 
   const active = sessions.find((item) => item.sessionId === selected) ?? null;
-  const status = frame?.status ?? active?.status ?? "idle";
-  const paused = frame?.paused ?? active?.paused ?? false;
+  const status = (frame?.status ?? active?.status ?? "idle").trim().toLowerCase();
+  const paused = frame?.paused ?? active?.paused ?? pendingPaused ?? false;
   const takeover = frame?.takeover ?? active?.takeover ?? false;
   const elements = frame?.elements ?? active?.elements ?? [];
-  const title = frame?.title ?? active?.title ?? selected ?? "";
   const url = frame?.url ?? active?.url ?? "";
   /** 当前会话的通道；帧里带的优先（agent 最新写的），退回列表行。 */
   const channel = resolveChannel(frame ?? active);
+  /** 方案 B：只有网页通道 + 有 URL + 真 Electron 才走原生 webview。 */
+  const useNativeWeb = nativeHost && channel === "web" && Boolean(url);
+  /** 悬浮胶囊的形态：接管 / 暂停 / 运行 / 空闲（空闲隐藏）。 */
+  const capsuleMode: "takeover" | "paused" | "running" | "idle" = takeover
+    ? "takeover"
+    : paused
+      ? "paused"
+      : status === "" || status === "idle" || status === "closed"
+        ? "idle"
+        : "running";
 
-  /** 顶栏默认只列活跃会话；已关闭的历史残留折起来按需查看。 */
+  /** 顶栏只列活跃会话：已关闭的一律不渲染（关掉即销毁）。 */
   const activeSessions = useMemo(() => sessions.filter(isActiveComputerUseSession), [sessions]);
-  const closedSessions = useMemo(
-    () => sessions.filter((session) => !isActiveComputerUseSession(session)),
-    [sessions],
-  );
-  const listedSessions = showClosed ? [...activeSessions, ...closedSessions] : activeSessions;
 
   useEffect(() => {
     setAddress(url);
   }, [url]);
+
+  /** Antigravity 指针式思考：最新一步的意图文案 + 自然像素坐标。 */
+  const pointerStep = useMemo(() => {
+    const lastElement = elements.length > 0 ? elements[elements.length - 1] : null;
+    const action = frame?.lastAction;
+    const hasAction = Boolean(action?.action || action?.target || action?.text);
+    const text = hasAction
+      ? describeAction({
+          role: action?.action,
+          name: action?.target ?? action?.text ?? "",
+        })
+      : describeAction(lastElement);
+    if (!text) {
+      return null;
+    }
+    const x = action?.x ?? lastElement?.x;
+    const y = action?.y ?? lastElement?.y;
+    return {
+      text,
+      x: typeof x === "number" ? x : null,
+      y: typeof y === "number" ? y : null,
+    };
+  }, [elements, frame]);
+
+  const pointerStyle = useMemo(() => {
+    if (!pointerStep || pointerStep.x === null || pointerStep.y === null) {
+      return undefined;
+    }
+    const width = frame?.viewport?.width ?? 0;
+    const height = frame?.viewport?.height ?? 0;
+    if (width <= 0 || height <= 0) {
+      return undefined;
+    }
+    return {
+      left: `${Math.min(100, Math.max(0, (pointerStep.x / width) * 100))}%`,
+      top: `${Math.min(100, Math.max(0, (pointerStep.y / height) * 100))}%`,
+    };
+  }, [frame, pointerStep]);
 
   /**
    * 人工接管下把一次画框内点击映射成自然像素坐标后排队。
@@ -277,7 +416,7 @@ export function ComputerUsePanel({
     kind: "click" | "dblclick" | "contextmenu",
     event: ReactMouseEvent<HTMLDivElement>,
   ) => {
-    if (!takeover) {
+    if (!takeover || useNativeWeb) {
       return;
     }
     const img = frameImgRef.current;
@@ -310,7 +449,7 @@ export function ComputerUsePanel({
   };
 
   const onFrameWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
-    if (!takeover) {
+    if (!takeover || useNativeWeb) {
       return;
     }
     event.preventDefault();
@@ -322,7 +461,7 @@ export function ComputerUsePanel({
   };
 
   const onFrameKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (!takeover) {
+    if (!takeover || useNativeWeb) {
       return;
     }
     if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
@@ -338,9 +477,49 @@ export function ComputerUsePanel({
     }
   };
 
+  /** 导航：webview 自己完成（60fps），同时把动作同步给后端。 */
   const navigate = (action: "navigate" | "back" | "forward" | "reload", target?: string) => {
+    const view = webviewRef.current;
+    if (useNativeWeb && view) {
+      if (action === "navigate" && target) {
+        view.loadURL?.(normalizeAddress(target));
+      } else if (action === "back") {
+        view.goBack?.();
+      } else if (action === "forward") {
+        view.goForward?.();
+      } else if (action === "reload") {
+        view.reload?.();
+      }
+    }
     void sendControl(target ? { action, url: target } : { action });
   };
+
+  /** 关掉即销毁：通知后端 close，并立刻把这条标签从列表里摘掉。 */
+  const closeSession = async (sessionId: string) => {
+    const remaining = sessions.filter(
+      (item) => item.sessionId !== sessionId && isActiveComputerUseSession(item),
+    );
+    setSessions((current) => current.filter((item) => item.sessionId !== sessionId));
+    if (selected === sessionId) {
+      setFrame(null);
+      setImage("");
+      setSelected(remaining[0]?.sessionId ?? null);
+    }
+    if (!source?.control) {
+      return;
+    }
+    setBusy(true);
+    try {
+      await source.control(sessionId, { action: "close" });
+      await refresh();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const latestStep = pointerStep?.text ?? "";
 
   return (
     <section
@@ -348,251 +527,208 @@ export function ComputerUsePanel({
       data-testid="computer-use-panel"
       aria-label="Computer Use 工具会话"
     >
-      <header className="lunac-computer-use__head">
-        <span className="lunac-computer-use__dot" data-status={status} aria-hidden="true" />
-        <span className="lunac-computer-use__title">Computer Use</span>
-        <span className="lunac-computer-use__status" data-testid="computer-use-status">
-          {status}
-        </span>
-        <span className="lunac-computer-use__spacer" />
-        {selected ? (
-          <span
-            className="lunac-computer-use__channel"
-            data-channel={channel}
-            data-testid="computer-use-channel"
-            title={
-              channel === "web"
-                ? "网页通道 · CDP/AXTree 后台独立运行，不抢键鼠"
-                : "桌面通道 · Windows UIA + 透明覆层"
-            }
-          >
-            {CHANNEL_LABEL[channel]}
-          </span>
-        ) : null}
-        {closedSessions.length > 0 ? (
+      {activeSessions.length > 0 ? (
+        <div className="lunac-computer-use__tabs" role="tablist" aria-label="Computer Use 会话">
+          {activeSessions.map((session) => (
+            <div
+              key={session.sessionId}
+              className="lunac-computer-use__tab"
+              data-active={session.sessionId === selected ? "true" : "false"}
+              data-channel={resolveChannel(session)}
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={session.sessionId === selected}
+                className="lunac-computer-use__tab-main"
+                title={sessionLabel(session)}
+                onClick={() => setSelected(session.sessionId)}
+              >
+                <span className="lunac-computer-use__session-dot" aria-hidden="true" />
+                <span className="lunac-computer-use__tab-name">{sessionLabel(session)}</span>
+                <span
+                  className="lunac-computer-use__session-channel"
+                  data-channel={resolveChannel(session)}
+                  data-testid="computer-use-session-channel"
+                >
+                  {CHANNEL_LABEL[resolveChannel(session)]}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="lunac-computer-use__tab-close"
+                aria-label={`关闭 ${sessionLabel(session)}`}
+                title="关闭标签"
+                onClick={() => void closeSession(session.sessionId)}
+              >
+                <svg
+                  width="9"
+                  height="9"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.4"
+                  strokeLinecap="round"
+                  aria-hidden="true"
+                >
+                  <path d="M5 5l14 14" />
+                  <path d="M19 5L5 19" />
+                </svg>
+              </button>
+            </div>
+          ))}
           <button
             type="button"
-            className="lunac-computer-use__button"
-            aria-label={showClosed ? "隐藏已关闭会话" : "显示已关闭会话"}
-            aria-expanded={showClosed}
-            title={showClosed ? "隐藏已关闭会话" : "显示已关闭会话"}
-            data-testid="computer-use-closed-toggle"
-            onClick={() => setShowClosed((value) => !value)}
+            className="lunac-computer-use__tab-new"
+            aria-label="新建标签"
+            title="新建标签"
+            data-testid="computer-use-tab-new"
+            disabled={loading || !source}
+            onClick={() => void refresh()}
           >
-            {showClosed ? "隐藏已关闭" : `已关闭 ${closedSessions.length}`}
-          </button>
-        ) : null}
-        <button
-          type="button"
-          className="lunac-computer-use__button"
-          aria-label="刷新 Computer Use 会话"
-          onClick={() => void refresh()}
-          disabled={loading || !source}
-        >
-          刷新
-        </button>
-      </header>
-
-      {listedSessions.length > 0 ? (
-        <div className="lunac-computer-use__sessions" role="tablist" aria-label="Computer Use 会话">
-          {listedSessions.map((session) => (
-            <button
-              key={session.sessionId}
-              type="button"
-              role="tab"
-              aria-selected={session.sessionId === selected}
-              className="lunac-computer-use__session"
-              data-active={session.sessionId === selected ? "true" : "false"}
-              data-closed={isActiveComputerUseSession(session) ? "false" : "true"}
-              title={sessionLabel(session)}
-              onClick={() => setSelected(session.sessionId)}
+            <svg
+              width="11"
+              height="11"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.2"
+              strokeLinecap="round"
+              aria-hidden="true"
             >
-              <span className="lunac-computer-use__session-dot" aria-hidden="true" />
-              <span className="lunac-computer-use__session-name">{sessionLabel(session)}</span>
-              <span
-                className="lunac-computer-use__session-channel"
-                data-channel={resolveChannel(session)}
-                data-testid="computer-use-session-channel"
-              >
-                {CHANNEL_LABEL[resolveChannel(session)]}
-              </span>
-            </button>
-          ))}
+              <path d="M12 5v14" />
+              <path d="M5 12h14" />
+            </svg>
+          </button>
         </div>
       ) : null}
+
+      <div
+        className="lunac-computer-use__nav"
+        data-testid="computer-use-nav"
+        data-channel={channel}
+        hidden={channel !== "web"}
+      >
+        <button
+          type="button"
+          className="lunac-computer-use__nav-button"
+          aria-label="后退"
+          title="后退"
+          disabled={busy || !source?.control}
+          onClick={() => navigate("back")}
+        >
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M15 6l-6 6 6 6" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          className="lunac-computer-use__nav-button"
+          aria-label="前进"
+          title="前进"
+          disabled={busy || !source?.control}
+          onClick={() => navigate("forward")}
+        >
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M9 6l6 6-6 6" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          className="lunac-computer-use__nav-button"
+          aria-label="刷新页面"
+          title="刷新页面"
+          disabled={busy || !source?.control}
+          onClick={() => navigate("reload")}
+        >
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M20 12a8 8 0 1 1-2.6-5.9" />
+            <path d="M20 4.5V10h-5.3" />
+          </svg>
+        </button>
+        <input
+          className="lunac-computer-use__address"
+          data-testid="computer-use-address"
+          aria-label="地址"
+          type="text"
+          value={addressFocus ? address : compactHost(address) || address}
+          spellCheck={false}
+          placeholder="输入地址后回车"
+          onFocus={() => setAddressFocus(true)}
+          onBlur={() => setAddressFocus(false)}
+          onChange={(event) => setAddress(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key !== "Enter") {
+              return;
+            }
+            const target = normalizeAddress(address);
+            if (target) {
+              navigate("navigate", target);
+            }
+            (event.currentTarget as HTMLInputElement).blur();
+          }}
+        />
+      </div>
 
       {error ? <div className="lunac-computer-use__error">{error}</div> : null}
 
       {!selected ? (
         <div className="lunac-computer-use__empty">
           <div className="lunac-computer-use__empty-text">暂无活动的 Computer Use 会话</div>
-          <div className="lunac-computer-use__empty-hint">
-            Agent 调用 ComputerUse 启动桌面自动化后，步骤、状态与截图会实时出现在这里。
-          </div>
         </div>
       ) : (
         <div className="lunac-computer-use__body">
-          <div className="lunac-computer-use__meta">
-            <div className="lunac-computer-use__meta-title" title={title}>
-              {title}
-              <span
-                className="lunac-computer-use__channel"
-                data-channel={channel}
-                data-testid="computer-use-meta-channel"
-              >
-                {CHANNEL_LABEL[channel]}
-              </span>
+          {channel === "desktop" ? (
+            <div
+              className="lunac-computer-use__desktop-bar"
+              data-testid="computer-use-desktop-bar"
+              role="status"
+            >
+              桌面操控 · 按 Esc 随时急停
             </div>
-            {channel === "desktop" ? (
-              <div
-                className="lunac-computer-use__desktop-bar"
-                data-testid="computer-use-desktop-bar"
-                role="status"
-              >
-                桌面操控 · 按 Esc 随时急停
-              </div>
-            ) : null}
-            {url ? (
-              <div className="lunac-computer-use__meta-url" title={url}>
-                {url}
-              </div>
-            ) : null}
-            <div className="lunac-computer-use__actions">
-              <button
-                type="button"
-                className="lunac-computer-use__button"
-                aria-label={paused ? "恢复代理" : "暂停代理"}
-                disabled={busy || !source?.control}
-                onClick={() => void sendControl({ action: paused ? "resume" : "pause" })}
-              >
-                {paused ? "恢复代理" : "暂停代理"}
-              </button>
-              <button
-                type="button"
-                className="lunac-computer-use__button"
-                aria-label={takeover ? "释放接管" : "人工接管"}
-                aria-pressed={takeover}
-                disabled={busy || !source?.control}
-                onClick={() => void sendControl({ action: takeover ? "release" : "takeover" })}
-              >
-                {takeover ? "释放接管" : "人工接管"}
-              </button>
-              <button
-                type="button"
-                className="lunac-computer-use__button lunac-computer-use__button--danger"
-                aria-label="关闭 Computer Use 会话"
-                disabled={busy || !source?.control}
-                onClick={() => void sendControl({ action: "close" })}
-              >
-                关闭会话
-              </button>
-            </div>
-          </div>
-
-          <div
-            className="lunac-computer-use__nav"
-            data-testid="computer-use-nav"
-            data-channel={channel}
-            hidden={channel !== "web"}
-          >
-            <button
-              type="button"
-              className="lunac-computer-use__nav-button"
-              aria-label="后退"
-              title="后退"
-              disabled={busy || !source?.control}
-              onClick={() => navigate("back")}
-            >
-              <svg
-                width="13"
-                height="13"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M15 6l-6 6 6 6" />
-              </svg>
-            </button>
-            <button
-              type="button"
-              className="lunac-computer-use__nav-button"
-              aria-label="前进"
-              title="前进"
-              disabled={busy || !source?.control}
-              onClick={() => navigate("forward")}
-            >
-              <svg
-                width="13"
-                height="13"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M9 6l6 6-6 6" />
-              </svg>
-            </button>
-            <button
-              type="button"
-              className="lunac-computer-use__nav-button"
-              aria-label="刷新页面"
-              title="刷新页面"
-              disabled={busy || !source?.control}
-              onClick={() => navigate("reload")}
-            >
-              <svg
-                width="13"
-                height="13"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M20 12a8 8 0 1 1-2.6-5.9" />
-                <path d="M20 4.5V10h-5.3" />
-              </svg>
-            </button>
-            <input
-              className="lunac-computer-use__address"
-              data-testid="computer-use-address"
-              aria-label="地址"
-              type="text"
-              value={address}
-              spellCheck={false}
-              placeholder="输入地址后回车"
-              onChange={(event) => setAddress(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key !== "Enter") {
-                  return;
-                }
-                const target = address.trim();
-                if (target) {
-                  navigate("navigate", target);
-                }
-              }}
-            />
-          </div>
+          ) : null}
 
           <div
             className="lunac-computer-use__frame"
             data-takeover={takeover ? "true" : "false"}
+            data-native={useNativeWeb ? "true" : "false"}
             data-testid="computer-use-frame"
             ref={frameBoxRef}
-            tabIndex={takeover ? 0 : -1}
+            tabIndex={takeover && !useNativeWeb ? 0 : -1}
             onClick={(event) => sendPointer("click", event)}
             onDoubleClick={(event) => sendPointer("dblclick", event)}
             onContextMenu={(event) => {
-              if (takeover) {
+              if (takeover && !useNativeWeb) {
                 event.preventDefault();
               }
               sendPointer("contextmenu", event);
@@ -600,39 +736,139 @@ export function ComputerUsePanel({
             onWheel={onFrameWheel}
             onKeyDown={onFrameKeyDown}
           >
-            {takeover ? (
-              <div className="lunac-computer-use__takeover-bar" role="status">
-                人工接管中 · 点击画面即可操作
-              </div>
-            ) : null}
-            {image ? (
+            {useNativeWeb ? (
+              <>
+                <Webview
+                  ref={webviewRef}
+                  className="lunac-computer-use__webview"
+                  src={normalizeAddress(url)}
+                  partition="persist:lunac-computer-use"
+                />
+                {!takeover ? (
+                  <div className="lunac-computer-use__veil" data-testid="computer-use-veil" />
+                ) : null}
+              </>
+            ) : image ? (
               <img ref={frameImgRef} src={image} alt="Computer Use 截图" draggable={false} />
             ) : (
-              <div className="lunac-computer-use__frame-empty">
-                等待截图...
-              </div>
+              <div className="lunac-computer-use__frame-empty">等待截图...</div>
             )}
+
+            {pointerStep ? (
+              <div
+                className="lunac-computer-use__pointer"
+                data-testid="computer-use-pointer"
+                style={pointerStyle}
+                aria-hidden="true"
+              >
+                <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    d="M5 3l14 8.4-6.3 1.4L10.6 21z"
+                    fill="currentColor"
+                    stroke="currentColor"
+                    strokeWidth="1.2"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+                <span className="lunac-computer-use__pointer-text">{pointerStep.text}</span>
+              </div>
+            ) : null}
+
+            {capsuleMode !== "idle" ? (
+              <div
+                className="lunac-computer-use__capsule"
+                data-mode={capsuleMode}
+                data-testid="computer-use-capsule"
+                role="status"
+              >
+                <span className="lunac-computer-use__capsule-dot" aria-hidden="true" />
+                <span className="lunac-computer-use__capsule-label">
+                  {capsuleMode === "takeover"
+                    ? "手动接管中"
+                    : capsuleMode === "paused"
+                      ? "已暂停"
+                      : "操作中"}
+                </span>
+                {capsuleMode === "takeover" ? (
+                  <button
+                    type="button"
+                    className="lunac-computer-use__capsule-button"
+                    disabled={busy || !source?.control}
+                    onClick={() => void sendControl({ action: "release" })}
+                  >
+                    交还 AI
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="lunac-computer-use__capsule-button"
+                      disabled={busy || !source?.control}
+                      onClick={() => void sendControl({ action: paused ? "resume" : "pause" })}
+                    >
+                      {paused ? "继续" : "暂停"}
+                    </button>
+                    <button
+                      type="button"
+                      className="lunac-computer-use__capsule-button"
+                      disabled={busy || !source?.control}
+                      onClick={() => void sendControl({ action: "takeover" })}
+                    >
+                      接管
+                    </button>
+                  </>
+                )}
+              </div>
+            ) : null}
           </div>
 
-          <div className="lunac-computer-use__steps">
-            <div className="lunac-computer-use__steps-title">步骤 / 可交互元素</div>
-            {elements.length === 0 ? (
-              <div className="lunac-computer-use__steps-empty">暂无步骤</div>
-            ) : (
-              <ol>
-                {elements.map((element, index) => (
-                  <li key={`${element.index ?? index}:${element.selector ?? element.name ?? ""}`}>
-                    <span className="lunac-computer-use__step-index">
-                      {element.index ?? index + 1}
-                    </span>
-                    <span className="lunac-computer-use__step-role">{element.role ?? element.tag ?? "element"}</span>
-                    <span className="lunac-computer-use__step-name">
-                      {element.name || element.selector || ""}
-                    </span>
-                  </li>
-                ))}
+          <div className="lunac-computer-use__statusbar" data-open={stepsOpen ? "true" : "false"}>
+            <button
+              type="button"
+              className="lunac-computer-use__statusbar-line"
+              aria-expanded={stepsOpen}
+              aria-label="查看步骤"
+              data-testid="computer-use-steps-toggle"
+              onClick={() => setStepsOpen((value) => !value)}
+            >
+              <span className="lunac-computer-use__statusbar-text">
+                {latestStep || "暂无步骤"}
+              </span>
+              <svg
+                width="9"
+                height="9"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M6 15l6-6 6 6" />
+              </svg>
+            </button>
+            {stepsOpen ? (
+              <ol className="lunac-computer-use__steps-list">
+                {elements.length === 0 ? (
+                  <li className="lunac-computer-use__steps-empty">暂无步骤</li>
+                ) : (
+                  elements.map((element, index) => (
+                    <li key={`${element.index ?? index}:${element.selector ?? element.name ?? ""}`}>
+                      <span className="lunac-computer-use__step-index">
+                        {element.index ?? index + 1}
+                      </span>
+                      <span className="lunac-computer-use__step-role">
+                        {element.role ?? element.tag ?? "element"}
+                      </span>
+                      <span className="lunac-computer-use__step-name">
+                        {element.name || element.selector || ""}
+                      </span>
+                    </li>
+                  ))
+                )}
               </ol>
-            )}
+            ) : null}
           </div>
         </div>
       )}

@@ -102,8 +102,8 @@ describe("isActiveComputerUseSession", () => {
 });
 
 describe("ComputerUsePanel", () => {
-  it("lists only active sessions by default and folds closed ones away", async () => {
-    const control = vi.fn(async () => ({ ok: true }));
+  it("never lists closed sessions: they are gone the moment they close", async () => {
+    const control = vi.fn(async (_sessionId: string, _payload: unknown) => ({ ok: true }));
     render(
       <ComputerUsePanel
         source={{
@@ -117,13 +117,35 @@ describe("ComputerUsePanel", () => {
     await flush();
     const tabs = screen.getAllByRole("tab").map((tab) => tab.getAttribute("title"));
     expect(tabs).toEqual(["Example"]);
+    // 已关闭的尸体标签连同折叠入口一起消失。
+    expect(screen.queryByTestId("computer-use-closed-toggle")).toBeNull();
+  });
 
-    // 已关闭 rows stay reachable behind the fold toggle.
-    fireEvent.click(screen.getByTestId("computer-use-closed-toggle"));
-    expect(screen.getAllByRole("tab").map((tab) => tab.getAttribute("title"))).toEqual([
-      "Example",
-      "m6gate1",
-    ]);
+  it("closes a tab through its × and drops it from the list right away", async () => {
+    const control = vi.fn(async (_sessionId: string, _payload: unknown) => ({ ok: true }));
+    let live: ComputerUseSession[] = [liveSession];
+    render(
+      <ComputerUsePanel
+        source={{
+          list: async () => live,
+          frame: async () => liveSession,
+          control: async (sessionId, payload) => {
+            // 后端 close 之后 list 不再回这条会话（关掉即销毁）。
+            live = live.filter((item) => item.sessionId !== sessionId);
+            return control(sessionId, payload);
+          },
+          readImage: async () => "data:image/jpeg;base64,AAAA",
+        }}
+      />,
+    );
+    await flush();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "关闭 Example" }));
+    });
+    await flush();
+    expect(control).toHaveBeenCalledWith("cu-live", { action: "close" });
+    expect(screen.queryAllByRole("tab")).toHaveLength(0);
+    expect(screen.getByText("暂无活动的 Computer Use 会话")).toBeTruthy();
   });
 
   it("sends clicks mapped to natural pixels only while 人工接管 is on", async () => {
@@ -136,13 +158,13 @@ describe("ComputerUsePanel", () => {
     fireEvent.click(frame, { clientX: 100, clientY: 50 });
     expect(seen).toHaveLength(0);
 
-    // 人工接管 lights the frame up and forwards the mapped point.
+    // 接管 lights the frame up and forwards the mapped point.
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "人工接管" }));
+      fireEvent.click(screen.getByRole("button", { name: "接管" }));
     });
     await flush();
     expect(frame.getAttribute("data-takeover")).toBe("true");
-    expect(within(frame).getByText("人工接管中 · 点击画面即可操作")).toBeTruthy();
+    expect(within(frame).getByText("手动接管中")).toBeTruthy();
 
     stubFrameImage();
     fireEvent.click(frame, { clientX: 100, clientY: 50 });
@@ -186,7 +208,12 @@ describe("ComputerUsePanel", () => {
     expect(seen).toContainEqual({ action: "reload" });
 
     const address = screen.getByTestId("computer-use-address") as HTMLInputElement;
-    expect(address.value).toBe("https://example.com/");
+    // 常态只显示域名（Chrome 口径），聚焦才展开完整 URL。
+    expect(address.value).toBe("example.com");
+    fireEvent.focus(address);
+    expect((screen.getByTestId("computer-use-address") as HTMLInputElement).value).toBe(
+      "https://example.com/",
+    );
     fireEvent.change(address, { target: { value: "https://lunac.test/docs" } });
     fireEvent.keyDown(address, { key: "Enter" });
     await flush();
@@ -203,6 +230,7 @@ describe("ComputerUsePanel 双通道（网页 / 桌面）", () => {
     title: "记事本",
     status: "live",
     channel: "desktop",
+    framePath: "C:/temp/lunac-cu/cu-desktop/latest.jpg",
     elements: [{ index: 1, role: "window", name: "记事本" }],
   };
 
@@ -221,14 +249,13 @@ describe("ComputerUsePanel 双通道（网页 / 桌面）", () => {
     render(<ComputerUsePanel source={source} />);
     await flush();
 
-    // 顶栏徽章 + 会话卡片上的紧凑徽章都标出通道。
-    expect(screen.getByTestId("computer-use-channel").textContent).toBe("网页");
+    // 标签上的紧凑徽章标出通道。
     const tags = screen
       .getAllByTestId("computer-use-session-channel")
       .map((node) => node.textContent);
     expect(tags).toEqual(["网页", "桌面"]);
 
-    // 网页通道：迷你地址栏在，桌面急停提示不在。
+    // 网页通道：导航栏与地址栏在，桌面急停提示不在。
     expect(screen.getByTestId("computer-use-nav").hasAttribute("hidden")).toBe(false);
     expect(screen.getByTestId("computer-use-address")).toBeTruthy();
     expect(screen.queryByTestId("computer-use-desktop-bar")).toBeNull();
@@ -255,15 +282,66 @@ describe("ComputerUsePanel 双通道（网页 / 桌面）", () => {
     });
     await flush();
 
-    expect(screen.getByTestId("computer-use-channel").textContent).toBe("桌面");
-    expect(screen.getByTestId("computer-use-channel").getAttribute("data-channel")).toBe(
-      "desktop",
-    );
-    expect(screen.getByTestId("computer-use-meta-channel").textContent).toBe("桌面");
     expect(screen.getByTestId("computer-use-desktop-bar").textContent).toBe(
       "桌面操控 · 按 Esc 随时急停",
     );
     // 桌面通道不显示浏览器外壳：地址栏与导航条整块隐藏。
     expect(screen.getByTestId("computer-use-nav").hasAttribute("hidden")).toBe(true);
+    // 桌面通道降级成截图视口，不挂原生 webview。
+    expect(screen.getByAltText("Computer Use 截图")).toBeTruthy();
+  });
+});
+
+describe("底部悬浮胶囊 + 指针式思考", () => {
+  it("只显示当前模式对应的胶囊按钮：操作中 / 已暂停 / 手动接管中", async () => {
+    const seen: Record<string, unknown>[] = [];
+    render(<ComputerUsePanel source={makeSource(seen)} />);
+    await flush();
+
+    const capsule = screen.getByTestId("computer-use-capsule");
+    expect(capsule.getAttribute("data-mode")).toBe("running");
+    expect(within(capsule).getByText("操作中")).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(within(capsule).getByRole("button", { name: "暂停" }));
+    });
+    await flush();
+    expect(seen).toContainEqual({ action: "pause" });
+    expect(within(screen.getByTestId("computer-use-capsule")).getByText("已暂停")).toBeTruthy();
+    expect(
+      within(screen.getByTestId("computer-use-capsule")).getByRole("button", { name: "继续" }),
+    ).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(
+        within(screen.getByTestId("computer-use-capsule")).getByRole("button", { name: "接管" }),
+      );
+    });
+    await flush();
+    const surrendered = screen.getByTestId("computer-use-capsule");
+    expect(surrendered.getAttribute("data-mode")).toBe("takeover");
+    expect(within(surrendered).getByText("手动接管中")).toBeTruthy();
+    expect(within(surrendered).getByRole("button", { name: "交还 AI" })).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(within(surrendered).getByRole("button", { name: "交还 AI" }));
+    });
+    await flush();
+    expect(seen).toContainEqual({ action: "release" });
+  });
+
+  it("在视口坐标上叠一枚极简意图指针，底部只有一条 26px 单行状态条", async () => {
+    render(<ComputerUsePanel source={makeSource([])} />);
+    await flush();
+
+    const pointer = screen.getByTestId("computer-use-pointer");
+    expect(pointer.textContent).toBe("点击「Sign in」");
+
+    // 平时只有一行最新步骤；点开才展开完整历史。
+    const toggle = screen.getByTestId("computer-use-steps-toggle");
+    expect(toggle.textContent).toContain("点击「Sign in」");
+    expect(screen.queryAllByRole("listitem")).toHaveLength(0);
+    fireEvent.click(toggle);
+    expect(screen.getAllByRole("listitem")).toHaveLength(1);
   });
 });

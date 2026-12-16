@@ -219,6 +219,19 @@ pub fn list_json() -> String {
     list_sessions().to_string()
 }
 
+/// 一行清单是否已经是「关掉」的终态（`closed` / `exited` / `stopped`）。
+/// 与前端 `isActiveComputerUseSession` 同一口径；Rust 侧先过滤，
+/// 预览窗就不会再收到 `m6gate*` / `m6blocked` 这类已关闭的尸体标签。
+fn is_closed_row(row: &Value) -> bool {
+    let status = row
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(status.as_str(), "closed" | "exited" | "stopped")
+}
+
 fn list_sessions() -> Value {
     let root = session_root();
     let mut items: Vec<Value> = Vec::new();
@@ -255,6 +268,11 @@ fn list_sessions() -> Value {
         // 标签页上的「已暂停 / 已接管」会跟着 350ms 一次的帧轮询一起闪回「代理中」。
         merge_control(&mut row, &entry.path().join(CONTROL_JSON));
         insert_channel(&mut row);
+        // 关掉就是关掉：`closed` 会话（含 `close_requested` —— 上面刚合并成 closed）
+        // 绝不进列表。留着只会让预览窗永远挂一排点不开的尸体标签。
+        if is_closed_row(&row) {
+            continue;
+        }
         items.push(row);
     }
     items.sort_by(|a, b| {
@@ -378,6 +396,7 @@ pub fn control_json(session_id: &str, action_json: &str) -> String {
         .to_ascii_lowercase();
     let control_path = dir.join(CONTROL_JSON);
     let mut control = read_control(&control_path);
+    let mut closed_now = false;
     match kind.as_str() {
         "pause" => control.paused = true,
         "resume" => {
@@ -394,6 +413,7 @@ pub fn control_json(session_id: &str, action_json: &str) -> String {
             control.close_requested = true;
             control.paused = false;
             control.takeover = false;
+            closed_now = true;
         }
         "click" | "type" | "key" | "scroll" | "navigate" | "back" | "forward" | "reload" => {
             // 输入类：排队。`sessionId` 由这里补上，防止调用方漏填时队列里出现无主条目。
@@ -431,6 +451,12 @@ pub fn control_json(session_id: &str, action_json: &str) -> String {
     }
     if let Err(e) = write_atomic(&control_path, control.to_json().to_string().as_bytes()) {
         return json!({ "ok": false, "error": e }).to_string();
+    }
+    // 关掉即销毁：`close` 一落盘就把会话目录删掉 —— 列表、单帧、队列全部消失，
+    // 界面再也不会读到「已关闭但还在」的尸体标签。删不掉（agent 还开着文件）不算错误：
+    // `list_sessions` 那边还有 `is_closed_row` 兜底过滤。
+    if closed_now {
+        let _ = std::fs::remove_dir_all(&dir);
     }
     json!({
         "ok": true,
@@ -724,22 +750,74 @@ mod tests {
             assert_eq!(list_flags(), (Some(true), Some(true)), "第 {round} 次列表轮询");
         }
 
-        // close ⇒ 两个口都要暴露终态，预览窗据此停轮询。
-        control_json(&id, r#"{"action":"close"}"#);
+        // close ⇒ 关掉即销毁：目录被删、两个口都不再交出这条会话。
+        let closed: Value =
+            serde_json::from_str(&control_json(&id, r#"{"action":"close"}"#)).unwrap_or(Value::Null);
+        assert_eq!(closed.get("ok").and_then(Value::as_bool), Some(true), "close 应当成功");
         let parsed: Value = serde_json::from_str(&frame_json(&id)).unwrap_or(Value::Null);
-        assert_eq!(parsed.get("status").and_then(Value::as_str), Some("closed"));
+        assert_ne!(
+            parsed.get("status").and_then(Value::as_str),
+            Some("live"),
+            "关掉之后单帧口不该再给出活着的会话"
+        );
         let sessions = list_sessions()
             .get("sessions")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let closed = sessions.iter().any(|row| {
-            row.get("sessionId").and_then(Value::as_str) == Some(id.as_str())
-                && row.get("status").and_then(Value::as_str) == Some("closed")
-        });
-        assert!(closed, "列表里的会话没标成 closed");
+        // 已关闭的会话绝不出现在列表里（不再给界面塞 m6gate* 那样的尸体标签）。
+        let listed = sessions
+            .iter()
+            .any(|row| row.get("sessionId").and_then(Value::as_str) == Some(id.as_str()));
+        assert!(!listed, "已关闭的会话还留在列表里");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `latest.json` 里写着终态的会话同样不许进列表 —— 哪怕目录还在
+    /// （agent 自己收摊、或者老版本残留的 `m6gate1` / `m6blocked`）。
+    ///
+    /// 与上一条测试同一个口径：会话号带 pid + 微秒，且 **≤32 字符**
+    /// （`cu-off-` + 6 位 pid + `-` + 12 位微秒 = 29）。
+    #[test]
+    fn list_drops_sessions_that_already_wrote_a_closed_status() {
+        let id = format!(
+            "cu-off-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_micros())
+                .unwrap_or(0)
+        );
+        assert!(valid_session_id(&id), "测试用的会话号必须自己先过白名单：{id}");
+        let session = match session_dir(&id) {
+            Some(dir) => dir,
+            None => panic!("会话号非法：{id}"),
+        };
+        let _ = std::fs::create_dir_all(&session);
+        let manifest = json!({
+            "sessionId": id,
+            "title": "m6blocked",
+            "status": "closed",
+            "url": "https://stale.test/",
+            "updatedAtMs": 1_700_000_000_000u64,
+            "elements": [],
+        });
+        let _ = std::fs::write(session.join(FRAME_JSON), manifest.to_string());
+
+        let sessions = list_sessions()
+            .get("sessions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !sessions
+                .iter()
+                .any(|row| row.get("sessionId").and_then(Value::as_str) == Some(id.as_str())),
+            "closed 记录被塞回了列表"
+        );
+
+        let _ = std::fs::remove_dir_all(&session);
     }
 
     #[test]

@@ -1456,6 +1456,11 @@ if (!app.requestSingleInstanceLock()) {
   // Bug 8: attachment previews are `data:image/...` URLs, so every renderer
   // response carries a CSP that allows `data:` images explicitly.
   app.on("web-contents-created", (_event, contents) => {
+    // 方案 B: `<webview>` guests are real remote pages (Computer Use 网页通道).
+    // 宿主 CSP 只属于自家渲染层，套到 guest 上会把要显示的网站整页拦掉。
+    if (contents.getType() === "webview") {
+      return;
+    }
     contents.session.webRequest.onHeadersReceived((details, callback) => {
       callback({
         responseHeaders: {
@@ -1463,6 +1468,16 @@ if (!app.requestSingleInstanceLock()) {
           "Content-Security-Policy": [RENDERER_CSP],
         },
       });
+    });
+  });
+
+  // 方案 B: 每个 guest webview 强制关掉 Node 注入与预加载脚本 —— 它是别人家的页面。
+  app.on("web-contents-created", (_createEvent, contents) => {
+    contents.on("will-attach-webview", (_event, webPreferences) => {
+      delete (webPreferences as { preloadURL?: string }).preloadURL;
+      webPreferences.nodeIntegration = false;
+      webPreferences.contextIsolation = true;
+      webPreferences.webSecurity = true;
     });
   });
   // Item 2: every "show the launcher" entry point goes through the same
