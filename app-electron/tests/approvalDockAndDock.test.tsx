@@ -94,6 +94,54 @@ describe("ApprovalDock", () => {
     });
   });
 
+  it("keeps the page controls in the title row and always appends a custom answer", () => {
+    const onSubmit = vi.fn();
+    const request: ApprovalRequest = {
+      id: "q2",
+      kind: "question",
+      title: "Pick one",
+      pages: [
+        {
+          id: "page1",
+          title: "Choose a scope",
+          options: [
+            { id: "a", label: "Only chat" },
+            { id: "b", label: "Chat + tests" },
+          ],
+        },
+      ],
+    };
+    render(
+      <ApprovalDock
+        running
+        onStop={() => undefined}
+        onSubmit={onSubmit}
+        requests={[request]}
+      />,
+    );
+
+    // 翻页图标在标题行、紧挨页码；右下角只剩「提交」与「停止」。
+    expect(screen.getByText("1 / 1")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "上一页" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "下一页" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "提交" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "停止" })).toBeTruthy();
+
+    // 无论模型给了几个选项，末项恒定是「其他（自定义补充）」。
+    const custom = screen.getByTestId("approval-custom-option");
+    expect(custom.textContent).toBe("其他（自定义补充）");
+    expect(screen.queryByTestId("approval-custom-input")).toBeNull();
+
+    fireEvent.click(custom);
+    fireEvent.change(screen.getByTestId("approval-custom-input"), {
+      target: { value: "只要纯文本，不要图表" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "提交" }));
+    expect(onSubmit).toHaveBeenCalledWith("q2", "allow", {
+      answers: { page1: ["只要纯文本，不要图表"] },
+    });
+  });
+
   it("renders nothing when there are no pending requests", () => {
     const { container } = render(<ApprovalDock requests={[]} />);
     expect(container.firstChild).toBeNull();

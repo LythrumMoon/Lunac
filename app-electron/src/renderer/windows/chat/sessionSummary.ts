@@ -33,6 +33,49 @@ export const UNTITLED_SESSION = "新对话";
 /** Sub-title of a turn whose question produced no readable fragment. */
 export const UNTITLED_TURN = "未命名轮次";
 
+/**
+ * 2.4-A：模型语义标题的长度上限（提示词只要 10–16 字，超了就掐断）。
+ */
+export const MODEL_TITLE_MAX = 16;
+
+/**
+ * 每隔这么多轮重新问一次模型要标题；首轮完成后一定问一次。
+ */
+export const TITLE_SUMMARY_TURN_INTERVAL = 2;
+
+/**
+ * 该不该为这个会话再问一次 `/api/chat/summarize-title`。
+ *
+ * 判据只有一条：这一轮数还没被总结过，并且要么是首轮，要么已经又攒够
+ * `TITLE_SUMMARY_TURN_INTERVAL` 轮（主题可能已经漂移）。
+ */
+export function shouldSummarizeTitle(turnCount: number, summarizedTurn: number): boolean {
+  if (turnCount <= 0 || summarizedTurn >= turnCount) {
+    return false;
+  }
+  return summarizedTurn === 0 || turnCount - summarizedTurn >= TITLE_SUMMARY_TURN_INTERVAL;
+}
+
+/**
+ * 模型返回的标题过一遍闸：只取第一行非空文本，剥掉「标题：」的壳与引号、
+ * 书名号、句末标点，最后掐到 `MODEL_TITLE_MAX` 字。
+ *
+ * 端到端都是同一条规则（后端也会掐），这样离线降级时本地规则与在线标题
+ * 长度一致，不会出现标题忽然变长把侧栏行挤爆的情况。
+ */
+export function normalizeModelTitle(raw: string): string {
+  const line =
+    (raw ?? "")
+      .split(/\r?\n/)
+      .map((entry) => entry.trim())
+      .find((entry) => entry.length > 0) ?? "";
+  const body = line
+    .replace(/^标题[:：]\s*/, "")
+    .replace(/["'`“”‘’《》「」【】]/g, "")
+    .replace(/[.。,，、；;：:!！?？—\-·]+$/g, "");
+  return clip(body.trim(), MODEL_TITLE_MAX);
+}
+
 /** One file a turn wrote, exactly as the Preview tree renders it. */
 export interface SummaryFile {
   path: string;

@@ -5,6 +5,7 @@
 //! root so integration tests can run against a temporary directory.
 
 pub mod agent;
+pub mod chat;
 pub mod computer;
 pub mod core;
 pub mod market;
@@ -181,6 +182,10 @@ fn dispatch_scoped(
         return agent::dispatch(root, method, rest, target, body);
     }
     if let Some(rest) = path.strip_prefix("/api/chat/") {
+        // 批次 3：轻量标题总结走自己的模块，其余 `/api/chat/*` 仍交给 agent 路由。
+        if let Some(response) = chat::dispatch(root, method, rest, body) {
+            return response;
+        }
         return agent::dispatch(root, method, rest, target, body);
     }
     if let Some(rest) = path.strip_prefix("/api/sandbox/") {

@@ -11,6 +11,10 @@ import {
   selectionFromRange,
   type ChatTurn,
 } from "../src/renderer/windows/chat/ChatStream";
+import {
+  inlineReferenceToken,
+  inlineReferencesOf,
+} from "../src/renderer/windows/chat/ChatInputCard";
 
 afterEach(cleanup);
 
@@ -198,5 +202,20 @@ describe("ChatStream selection capsule", () => {
     selectInside('[data-turn-id="t1"] .lunac-chat-turn__answer');
     fireEvent.mouseUp(document);
     expect(screen.queryByTestId("selection-capsule")).toBeNull();
+  });
+
+  it("hands the quoted passage to the composer as one inline @ ref token", () => {
+    const onQuoteSelection = vi.fn();
+    render(<ChatStream sessionId="s1" turns={turns} onQuoteSelection={onQuoteSelection} />);
+
+    selectInside('[data-turn-id="t1"] .lunac-chat-turn__answer');
+    fireEvent.mouseUp(document);
+    fireEvent.click(screen.getByRole("button", { name: /引用/ }));
+
+    expect(onQuoteSelection).toHaveBeenCalledTimes(1);
+    const excerpt = String(onQuoteSelection.mock.calls[0][0].excerpt);
+    // 「引用 Ctrl+L」落成内联令牌，正文里解析回来正好是一枚 `@` 芯片。
+    const token = inlineReferenceToken(excerpt);
+    expect(inlineReferencesOf(`先看这里 ${token} 再动手`)).toHaveLength(1);
   });
 });

@@ -87,28 +87,49 @@ function StopButton({ onStop, running }: { onStop?: () => void; running: boolean
   );
 }
 
-/** `< 1 / N >` pagination controls shared by the tool card header. */
+/** 紧凑的前进 / 后退线性图标（`<` `>`），不用文字按钮。 */
+function PagerGlyph({ direction }: { direction: "prev" | "next" }) {
+  return (
+    <svg
+      width="12"
+      height="12"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d={direction === "prev" ? "M15 5l-7 7l7 7" : "M9 5l7 7l-7 7"} />
+    </svg>
+  );
+}
+
+/** `< 1 / N >` 图标翻页控件，放在卡片右上角标题行、紧挨页码。 */
 function Pager({
   index,
   total,
   onPrev,
   onNext,
+  labels = { prev: "上一条", next: "下一条" },
 }: {
   index: number;
   total: number;
   onPrev: () => void;
   onNext: () => void;
+  labels?: { prev: string; next: string };
 }) {
   return (
     <div className="lunac-approval__pager" role="group" aria-label="审批分页">
       <button
         type="button"
         className="lunac-approval__pagebtn"
-        aria-label="上一条"
+        aria-label={labels.prev}
         disabled={index <= 0}
         onClick={onPrev}
       >
-        ‹
+        <PagerGlyph direction="prev" />
       </button>
       <span className="lunac-approval__pageindicator" aria-label="当前审批">
         {index + 1} / {total}
@@ -116,11 +137,11 @@ function Pager({
       <button
         type="button"
         className="lunac-approval__pagebtn"
-        aria-label="下一条"
+        aria-label={labels.next}
         disabled={index >= total - 1}
         onClick={onNext}
       >
-        ›
+        <PagerGlyph direction="next" />
       </button>
     </div>
   );
@@ -247,6 +268,13 @@ function ToolCard({
   );
 }
 
+/**
+ * 3.3-A：无论模型每页给了几个选项，末项恒定是这一条自定义补充。
+ * 它不来自模型 payload，只在前端拼上；点选后就地展开单行输入框。
+ */
+const CUSTOM_OPTION_ID = "__other__";
+const CUSTOM_OPTION_LABEL = "其他（自定义补充）";
+
 function QuestionCard({
   request,
   onSubmit,
@@ -260,6 +288,7 @@ function QuestionCard({
 }) {
   const [pageIndex, setPageIndex] = useState(0);
   const [answers, setAnswers] = useState<Record<string, string[]>>({});
+  const [customText, setCustomText] = useState<Record<string, string>>({});
   const total = request.pages.length;
   // Auto-clamp so a shrinking page list never leaves an empty card.
   const safeIndex = Math.min(pageIndex, Math.max(0, total - 1));
@@ -269,6 +298,14 @@ function QuestionCard({
   }
   const selected = answers[page.id] ?? [];
   const last = safeIndex === total - 1;
+  const draft = customText[page.id] ?? "";
+  const customActive = selected.includes(CUSTOM_OPTION_ID);
+  /**
+   * 选中的是「其他」却一个字都没写时不算答完；其余选项照旧按 id 计数。
+   */
+  const pageAnswered =
+    selected.some((id) => id !== CUSTOM_OPTION_ID) ||
+    (customActive && draft.trim().length > 0);
 
   const toggle = (optionId: string) => {
     setAnswers((current) => {
@@ -282,14 +319,37 @@ function QuestionCard({
     });
   };
 
+  /**
+   * 提交时把「其他」换成用户键入的原文，其余选项仍是选项 id，
+   * 这样宿主拿到的 `answers` 形状与以前完全一致。
+   */
+  const submitAnswers = () => {
+    const collected: Record<string, string[]> = {};
+    for (const entry of request.pages) {
+      collected[entry.id] = (answers[entry.id] ?? [])
+        .map((id) =>
+          id === CUSTOM_OPTION_ID ? (customText[entry.id] ?? "").trim() : id,
+        )
+        .filter((value) => value.length > 0);
+    }
+    onSubmit?.(request.id, "allow", { answers: collected });
+  };
+
   return (
     <section className="lunac-approval" data-kind="question" data-request-id={request.id}>
-      <header className="lunac-approval__title">{request.title}</header>
+      <div className="lunac-approval__bar">
+        <header className="lunac-approval__title">{request.title}</header>
+        <span className="lunac-approval__spacer" />
+        <Pager
+          index={safeIndex}
+          total={total}
+          labels={{ prev: "上一页", next: "下一页" }}
+          onPrev={() => setPageIndex(Math.max(0, safeIndex - 1))}
+          onNext={() => setPageIndex(Math.min(total - 1, safeIndex + 1))}
+        />
+      </div>
       <div className="lunac-approval__page">
         <span className="lunac-approval__page-title">{page.title}</span>
-        <span className="lunac-approval__page-index">
-          {safeIndex + 1} / {total}
-        </span>
       </div>
       <div className="lunac-approval__options" role="group" aria-label={page.title}>
         {page.options.map((option) => (
@@ -307,34 +367,41 @@ function QuestionCard({
             ) : null}
           </button>
         ))}
-      </div>
-      <div className="lunac-approval__actions">
         <button
           type="button"
-          className="lunac-approval__back"
-          disabled={safeIndex === 0}
-          onClick={() => setPageIndex(Math.max(0, safeIndex - 1))}
+          className="lunac-approval__option"
+          data-testid="approval-custom-option"
+          aria-pressed={customActive}
+          data-active={customActive ? "true" : "false"}
+          onClick={() => toggle(CUSTOM_OPTION_ID)}
         >
-          上一页
+          <span className="lunac-approval__option-label">{CUSTOM_OPTION_LABEL}</span>
         </button>
+        {customActive ? (
+          <input
+            type="text"
+            className="lunac-approval__custom-input"
+            data-testid="approval-custom-input"
+            aria-label="自定义补充"
+            placeholder="输入你的补充"
+            value={draft}
+            onChange={(event) =>
+              setCustomText((current) => ({ ...current, [page.id]: event.target.value }))
+            }
+          />
+        ) : null}
+      </div>
+      <div className="lunac-approval__actions">
         {last ? (
           <button
             type="button"
             className="lunac-approval__allow"
-            disabled={selected.length === 0}
-            onClick={() => onSubmit?.(request.id, "allow", { answers })}
+            disabled={!pageAnswered}
+            onClick={submitAnswers}
           >
             提交
           </button>
-        ) : (
-          <button
-            type="button"
-            className="lunac-approval__allow"
-            onClick={() => setPageIndex(Math.min(total - 1, safeIndex + 1))}
-          >
-            下一页
-          </button>
-        )}
+        ) : null}
         <StopButton onStop={onStop} running={running} />
       </div>
     </section>

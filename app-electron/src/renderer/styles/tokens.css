@@ -1513,6 +1513,22 @@ button {
   position: relative;
 }
 
+/* 右侧菜单（审批方式等）：不自带弹性增长，宽度由内容决定。 */
+.lunac-input-card__menu-wrap--end {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+}
+
+/* 审批方式按钮里的文字标签：窄位时单行省略，不换行撑高输入卡。 */
+.lunac-input-card__run-mode-label {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .lunac-input-card__persona,
 .lunac-input-card__model,
 .lunac-input-card__run-mode {
@@ -2379,6 +2395,23 @@ button {
   font-size: 10.5px;
 }
 
+/* 3.3-A：标题行把「已选页码 / 翻页图标」推到右上角，标题占满剩余宽度。 */
+.lunac-approval__spacer {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* 当前页的问题标题：单行省略，不与右上角翻页控件抢宽度。 */
+.lunac-approval__page-title {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
 .lunac-approval__options {
   display: flex;
   flex-direction: column;
@@ -2412,6 +2445,23 @@ button {
 .lunac-approval__option-desc {
   color: var(--lunac-text-muted);
   font-size: 10.5px;
+}
+
+/* 3.3-A：末项「其他（自定义补充）」点开后就地展开的单行输入框。 */
+.lunac-approval__custom-input {
+  width: 100%;
+  padding: 5px 8px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.45);
+  border-radius: 6px;
+  background: var(--lunac-surface);
+  color: var(--lunac-text);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.lunac-approval__custom-input::placeholder {
+  color: var(--lunac-text-muted);
 }
 
 .lunac-approval__actions {
@@ -8180,6 +8230,15 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   color: #f3f3f6;
 }
 
+/* 模型名过长时在胶囊里单行省略，不再把胶囊撑出工具栏。 */
+.lunac-ag-pill__primary--ellipsis {
+  min-width: 0;
+  max-width: 168px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .lunac-ag-pill__secondary {
   color: rgba(255, 255, 255, 0.52);
   font-size: 12px;
@@ -12841,20 +12900,106 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 批次 1：Antigravity 式行内引用胶囊                                  */
+/* 输入卡「已附加内容」芯片行：引用 / 斜杠命令                          */
+/* ------------------------------------------------------------------ */
+.lunac-input-card__chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px 6px;
+  background: transparent;
+}
+
+.lunac-composer-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  height: 22px;
+  padding: 0 6px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-2);
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  line-height: 1;
+}
+
+/* 引用芯片与正文里的内联 @ 引用同一套「代码蓝」，一眼认得出是同一份引用。 */
+.lunac-composer-chip--quote {
+  border-color: rgba(var(--lunac-accent-rgb), 0.34);
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-accent);
+}
+
+.lunac-composer-chip--command {
+  border-color: var(--lunac-border);
+  background: var(--lunac-surface-2);
+  color: var(--lunac-text-dim);
+  font-family: Consolas, "Courier New", monospace;
+}
+
+.lunac-composer-chip__icon {
+  flex: none;
+  color: currentColor;
+}
+
+.lunac-composer-chip__text {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.lunac-composer-chip__meta {
+  flex: none;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  line-height: 1;
+}
+
+/* 关闭按钮：无背景、无边框，只有一个透明的 ×。 */
+.lunac-composer-chip__remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  color: var(--lunac-text-muted);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.lunac-composer-chip__remove:hover {
+  color: var(--lunac-text);
+}
+
+/* ------------------------------------------------------------------ */
+/* 批次 3 / 2.5-A：代码蓝内联 @ 引用芯片 + 正上方悬浮编辑小窗           */
 /* ------------------------------------------------------------------ */
 .lunac-input-card__inlinerefs {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
+  /* 紧跟正文首行：左右内缩对齐 textarea 的文本内边距，不再另起一条灰底行。 */
   padding: 8px 12px 0;
+  background: transparent;
 }
 
 .lunac-inline-ref {
   position: relative;
   display: inline-flex;
   align-items: center;
+  gap: 2px;
   max-width: 100%;
+  vertical-align: middle;
 }
 
 .lunac-inline-ref__capsule {
@@ -12863,15 +13008,20 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   gap: 5px;
   max-width: 260px;
   height: 22px;
-  padding: 0 8px;
-  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.3);
+  padding: 0 7px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.34);
   border-radius: 6px;
-  background: rgba(var(--lunac-accent-rgb), 0.12);
-  color: var(--lunac-text);
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-accent);
   font-family: inherit;
   font-size: 11.5px;
   line-height: 1;
   cursor: pointer;
+}
+
+.lunac-inline-ref__capsule:hover {
+  border-color: rgba(var(--lunac-accent-rgb), 0.5);
+  background: rgba(var(--lunac-accent-rgb), 0.2);
 }
 
 .lunac-inline-ref__icon {
@@ -12879,10 +13029,40 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   color: var(--lunac-accent);
 }
 
+/* 代码蓝 `@` 标记：纯字形，不是 emoji 图标。 */
+.lunac-inline-ref__at {
+  flex: none;
+  color: var(--lunac-accent);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+}
+
 .lunac-inline-ref__text {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+  color: var(--lunac-accent);
+}
+
+/* 右侧关闭按钮：无背景、无边框，只有一个透明的 ×。 */
+.lunac-inline-ref__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  color: var(--lunac-text-muted);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.lunac-inline-ref__close:hover {
+  color: var(--lunac-text);
 }
 
 /* 悬浮在上方弹出暗色圆角气泡显示完整原文。 */
@@ -12916,22 +13096,41 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   display: none;
 }
 
-.lunac-inline-ref__editor {
+/* 正上方悬浮的独立编辑小窗：绝不遮挡当前输入行。 */
+.lunac-inline-ref__popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 40;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  width: min(360px, 100%);
-  padding: 10px;
-  border: var(--lunac-border-width) solid var(--lunac-border);
+  gap: 6px;
+  width: min(320px, 78vw);
+  max-height: 200px;
+  overflow: hidden;
+  padding: 8px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.3);
   border-radius: 10px;
   background: var(--lunac-surface);
   box-shadow: 0 14px 34px rgba(var(--lunac-black-rgb), 0.55);
+  color: var(--lunac-text);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.lunac-inline-ref__full {
+  overflow: hidden;
+  max-height: 180px;
+  color: var(--lunac-text);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
 }
 
 .lunac-inline-ref__input {
   width: 100%;
-  min-height: 56px;
-  max-height: 140px;
+  min-height: 52px;
+  max-height: 120px;
   padding: 6px 8px;
   border: var(--lunac-border-width) solid var(--lunac-border);
   border-radius: 8px;
@@ -12979,6 +13178,102 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   height: 20px;
   border-radius: 5px;
   cursor: default;
+}
+
+/* ------------------------------------------------------------------ */
+/* 批次 3 / 3.3-A：对话流「已回答」极简折叠卡片                          */
+/* ------------------------------------------------------------------ */
+.lunac-answered-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 2px 0;
+  padding: 4px 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 8px;
+  background: transparent;
+}
+
+.lunac-answered-card__summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 2px 0;
+  border: none;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-family: inherit;
+  font-size: 11.5px;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-answered-card__summary:hover {
+  color: var(--lunac-text);
+}
+
+.lunac-answered-card__check {
+  flex: none;
+  color: var(--lunac-accent);
+}
+
+.lunac-answered-card__label {
+  flex: none;
+  color: var(--lunac-text);
+}
+
+.lunac-answered-card__sep {
+  flex: none;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-answered-card__preview {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--lunac-text-dim);
+}
+
+.lunac-answered-card__chevron {
+  flex: none;
+  color: var(--lunac-text-muted);
+  transition: transform 120ms ease;
+}
+
+.lunac-answered-card[data-open="true"] .lunac-answered-card__chevron {
+  transform: rotate(90deg);
+}
+
+.lunac-answered-card__list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0 0 2px 17px;
+  list-style: none;
+}
+
+.lunac-answered-card__item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.lunac-answered-card__question {
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.lunac-answered-card__answer {
+  color: var(--lunac-text);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
 }
 
 .lunac-themed-backdrop--launcher-results {

@@ -341,6 +341,90 @@ fn chat_fallback(
     }
 }
 
+/// 会话标题总结这类「极短补全」的超时上限：比探测宽松，但绝不长时间挂着。
+const COMPLETION_TIMEOUT_MS: u64 = 15_000;
+
+/// 轻量文本补全：给一段 system + user 提示，返回模型的纯文本输出。
+///
+/// 入参与 [`probe_json`] 同形（`{ url, key, model, provider }`）。任何失败都
+/// 以 `Err` 返回，调用方据此无感降级到本地规则，绝不把原始错误贴到界面。
+pub fn complete_text(
+    input: &Value,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+) -> Result<String, String> {
+    let base = validate_url(&text(input, "url")).map_err(|error| {
+        error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("模型地址不可用")
+            .to_string()
+    })?;
+    let model = text(input, "model");
+    if model.is_empty() {
+        return Err("未配置模型".to_string());
+    }
+    let key = text(input, "key");
+    let provider = text(input, "provider");
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_millis(COMPLETION_TIMEOUT_MS))
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let body = json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": user },
+        ],
+        "max_tokens": max_tokens,
+        "stream": false,
+    });
+    let request = send_headers(client.post(chat_endpoint(&base)).json(&body), &key, &provider);
+    let response = request.send().map_err(|error| error.to_string())?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {}", status.as_u16()));
+    }
+    let payload: Value = response.json().map_err(|error| error.to_string())?;
+    extract_completion_text(&payload).ok_or_else(|| "模型没有返回文本".to_string())
+}
+
+/// OpenAI 兼容（`choices[0].message.content`）与 Anthropic（`content[].text`）
+/// 两种响应形状都取一次。
+fn extract_completion_text(payload: &Value) -> Option<String> {
+    if let Some(first) = payload
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|list| list.first())
+    {
+        for candidate in [
+            first
+                .get("message")
+                .and_then(|message| message.get("content"))
+                .and_then(Value::as_str),
+            first.get("text").and_then(Value::as_str),
+        ] {
+            if let Some(content) = candidate.map(str::trim).filter(|value| !value.is_empty()) {
+                return Some(content.to_string());
+            }
+        }
+    }
+    if let Some(blocks) = payload.get("content").and_then(Value::as_array) {
+        let joined: String = blocks
+            .iter()
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("");
+        let trimmed = joined.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

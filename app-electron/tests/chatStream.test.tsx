@@ -13,6 +13,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ACTIVE_TAIL_THROTTLE_MS,
   ActionStream,
+  AnsweredQuestionCard,
   CHAT_READING_WIDTH,
   ChatStream,
   ChatTimeline,
@@ -20,9 +21,11 @@ import {
   TodoBar,
   actionsFromAgentEvent,
   agentEventPatch,
+  answeredPreview,
   answerSuppressedByError,
   appendStreamedText,
   approvalRequestFromControl,
+  questionAnswerPairs,
   eventHasToolUse,
   formatActionSummary,
   formatElapsed,
@@ -1545,5 +1548,47 @@ describe("Wave 5.3 P-UI-NAV-1 typed card navigation", () => {
       target: "D:\\Pictures\\IMG_0044.JPG",
     });
     expect(isPathInsideWorkspace("D:\\Pictures\\IMG_0044.JPG", "D:/work/lunac")).toBe(false);
+  });
+});
+
+describe("已回答折叠卡片（3.3-A）", () => {
+  const answered = {
+    id: "q1",
+    kind: "analyze" as const,
+    target: "",
+    tool: "AskUserQuestion",
+    label: "等待回答",
+    raw: JSON.stringify({
+      questions: [{ question: "图例放哪儿？" }, { question: "正文用哪套配色？" }],
+    }),
+    output:
+      'User has answered your questions: "question-0" = "右上角", "question-1" = "代码蓝"',
+    status: "done" as const,
+  };
+
+  it("把英文 tool_result 拆成逐条问答", () => {
+    const pairs = questionAnswerPairs(["图例放哪儿？", "正文用哪套配色？"], answered.output);
+    expect(pairs).toEqual([
+      { question: "图例放哪儿？", answer: "右上角" },
+      { question: "正文用哪套配色？", answer: "代码蓝" },
+    ]);
+    expect(answeredPreview(pairs)).toBe("右上角；代码蓝");
+  });
+
+  it("问完之后只在折叠卡里显示「已回答 · 预览」，不再念「等待回答」", () => {
+    render(<AnsweredQuestionCard action={answered} />);
+    const card = screen.getByTestId("answered-question-card");
+    expect(card.textContent).toContain("已回答");
+    expect(card.textContent).toContain("右上角；代码蓝");
+    expect(card.textContent).not.toContain("User has answered");
+    expect(card.textContent).not.toContain("等待回答");
+    expect(formatActionSummary(answered)).toBe("已回答 · 右上角；代码蓝");
+
+    // 展开后逐条列出原问题与用户答案。
+    expect(screen.queryByText("图例放哪儿？")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /已回答 2 题/ }));
+    expect(screen.getByText("图例放哪儿？")).toBeTruthy();
+    expect(screen.getByText("正文用哪套配色？")).toBeTruthy();
+    expect(screen.getByText("代码蓝")).toBeTruthy();
   });
 });

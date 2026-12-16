@@ -656,3 +656,45 @@ describe("ChatInputCard", () => {
     });
   });
 });
+
+describe("ChatInputCard 内联 @ 引用芯片（2.5-A）", () => {
+  const refValue = "把这段改成内联芯片 [[ref]]同步层的冲突要按来源优先级解[[/ref]] 然后补测试";
+
+  it("把引用渲染成带 @ 的内联芯片，关闭按钮是无背景的 ×", () => {
+    const onChange = vi.fn();
+    render(<ChatInputCard value={refValue} onChange={onChange} />);
+
+    const capsule = screen.getByTestId("inline-ref-capsule");
+    expect(capsule.textContent).toContain("@");
+    expect(capsule.textContent).toContain("同步层的冲突要按来源优先级解");
+
+    const close = screen.getByTestId("inline-ref-close");
+    expect(close.textContent).toBe("×");
+    fireEvent.click(close);
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(String(onChange.mock.calls[0][0])).not.toContain("[[ref]]");
+  });
+
+  it("悬停时在芯片正上方浮出完整原文，点击后可就地修改并在失焦时收起", () => {
+    const onChange = vi.fn();
+    render(<ChatInputCard value={refValue} onChange={onChange} />);
+    expect(screen.queryByTestId("inline-ref-popover")).toBeNull();
+
+    const capsule = screen.getByTestId("inline-ref-capsule");
+    fireEvent.mouseEnter(capsule.parentElement as HTMLElement);
+    expect(screen.getByTestId("inline-ref-full").textContent).toBe(
+      "同步层的冲突要按来源优先级解",
+    );
+
+    fireEvent.click(capsule);
+    const editor = screen.getByTestId("inline-ref-editor") as HTMLTextAreaElement;
+    expect(editor.value).toBe("同步层的冲突要按来源优先级解");
+    fireEvent.change(editor, { target: { value: "改好的引用原文" } });
+    fireEvent.blur(editor);
+
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(String(onChange.mock.calls[0][0])).toContain("[[ref]]改好的引用原文[[/ref]]");
+    // 失焦即收起编辑框，不再占着输入行。
+    expect(screen.queryByTestId("inline-ref-editor")).toBeNull();
+  });
+});

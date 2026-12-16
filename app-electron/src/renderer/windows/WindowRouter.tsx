@@ -894,7 +894,11 @@ import {
   type FilePickerListing,
 } from "./chat/FilePickerModal";
 import { SideChatController } from "./chat/SideChatDrawer";
-import { buildSessionTree } from "./chat/sessionSummary";
+import {
+  buildSessionTree,
+  normalizeModelTitle,
+  shouldSummarizeTitle,
+} from "./chat/sessionSummary";
 import {
   LauncherWindow,
   hideLauncherWindow,
@@ -2445,6 +2449,17 @@ function ChatHost() {
   );
 
   /**
+   * 2.4-A：模型给的真语义标题，按会话 id 记着。它只是覆盖本地规则的一层
+   * 显示值——`titleLocked`（手动重命名）永远赢，离线时这张表是空的，
+   * 界面自动回落到 `sessionSummary.ts` 的本地规则标题。
+   */
+  const [modelTitles, setModelTitles] = useState<Record<string, { title: string; turn: number }>>(
+    {},
+  );
+  /** 每个会话上一次被模型总结时的轮数，避免同一轮反复打这个端点。 */
+  const titleSummarizedTurns = useRef<Record<string, number>>({});
+
+  /**
    * Whole-session titles: ONE derivation for both surfaces.
    *
    * `SessionSidebar` renders the rail rows and the Preview 会话 tree renders the
@@ -2472,8 +2487,14 @@ function ChatHost() {
     for (const node of titles) {
       map[node.id] = node.title;
     }
+    for (const session of sessions) {
+      const summary = modelTitles[session.id];
+      if (summary && !session.titleLocked) {
+        map[session.id] = summary.title;
+      }
+    }
     return map;
-  }, [sessions, activeSessionId, turns]);
+  }, [sessions, activeSessionId, turns, modelTitles]);
 
   /** Rail rows carry the summarised title; the lock and stored value stay put. */
   const displaySessions = useMemo<ChatSessionMeta[]>(
@@ -2484,6 +2505,51 @@ function ChatHost() {
       }),
     [sessions, sessionGlobalTitles],
   );
+
+  /**
+   * 2.4-A：首轮完成以及之后每 2 轮，非阻塞地问一次 `/api/chat/summarize-title`
+   * 拿整段会话的语义标题。失败、离线、没配模型一律静默——界面继续用
+   * `sessionSummary.ts` 的本地规则标题，用户看不出差别。
+   */
+  useEffect(() => {
+    const session = sessions.find((item) => item.id === activeSessionId);
+    if (!session || session.titleLocked || running) {
+      return;
+    }
+    const turnCount = turns.length;
+    const summarized = titleSummarizedTurns.current[activeSessionId] ?? 0;
+    if (!shouldSummarizeTitle(turnCount, summarized)) {
+      return;
+    }
+    if (!client) {
+      return;
+    }
+    const sessionId = activeSessionId;
+    titleSummarizedTurns.current[sessionId] = turnCount;
+    const payload = {
+      sessionId,
+      turns: turns.slice(-6).map((turn) => ({
+        user: turn.user ?? "",
+        answer: turn.answer ?? "",
+      })),
+    };
+    client
+      .postJson("/api/chat/summarize-title", payload)
+      .then((result: unknown) => {
+        const record = result as { ok?: boolean; title?: string } | null;
+        if (!record?.ok || !record.title) {
+          return;
+        }
+        const title = normalizeModelTitle(record.title);
+        if (!title) {
+          return;
+        }
+        setModelTitles((current) => ({ ...current, [sessionId]: { title, turn: turnCount } }));
+      })
+      .catch(() => {
+        // 离线 / 模型不可用：不打扰用户，本地规则标题继续顶着。
+      });
+  }, [activeSessionId, client, running, sessions, turns]);
 
   /**
    * Every session's `Write` / `Edit` / `ApplyPatch` files in the shape the

@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ChatTurn } from "../src/renderer/windows/chat/ChatStream";
 import {
+  MODEL_TITLE_MAX,
   SESSION_GLOBAL_TITLE_MAX,
   TURN_SUBTITLE_MAX,
   UNTITLED_SESSION,
@@ -13,8 +14,10 @@ import {
   diffLabel,
   fileCountLabel,
   initialExpansion,
+  normalizeModelTitle,
   sessionModifiedFileCount,
   sessionTreeFromProjects,
+  shouldSummarizeTitle,
   summarizeTurnSubtitle,
   summarizeWholeSession,
   turnRowKey,
@@ -23,6 +26,28 @@ import { SessionTreeView } from "../src/renderer/windows/preview/SessionTreeView
 import { ChatStore } from "../src/renderer/stores/chatStore";
 
 afterEach(cleanup);
+
+describe("2.4-A 模型语义标题", () => {
+  it("只在首轮完成或又攒够 2 轮后重问一次模型", () => {
+    expect(shouldSummarizeTitle(0, 0)).toBe(false);
+    expect(shouldSummarizeTitle(1, 0)).toBe(true);
+    expect(shouldSummarizeTitle(2, 1)).toBe(false);
+    expect(shouldSummarizeTitle(3, 1)).toBe(true);
+    expect(shouldSummarizeTitle(3, 3)).toBe(false);
+  });
+
+  it("把模型输出过闸：剥掉壳、引号与句末标点，再掐到 16 字", () => {
+    expect(MODEL_TITLE_MAX).toBe(16);
+    expect(normalizeModelTitle("标题：《重构审批卡的三个边界问题》")).toBe(
+      "重构审批卡的三个边界问题",
+    );
+    expect(normalizeModelTitle('  "Antigravity 内联引用芯片设计"  ')).toBe(
+      "Antigravity 内联引…",
+    );
+    expect(normalizeModelTitle("第一行\n第二行")).toBe("第一行");
+    expect(normalizeModelTitle("   ")).toBe("");
+  });
+});
 
 /** Minimal turn builder: only the fields the summariser reads. */
 function turn(overrides: Partial<ChatTurn> & { id: string }): ChatTurn {

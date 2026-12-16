@@ -1166,15 +1166,26 @@ export const QuoteRefIcon = (
   </svg>
 );
 
+/**
+ * 2.5-A：内联引用芯片左侧的 `@` 标记。纯字形，不是 emoji，跟代码蓝底色配套。
+ */
+export const AtRefGlyph = (
+  <span className="lunac-inline-ref__at" aria-hidden="true">
+    @
+  </span>
+);
+
 /** Short label for the capsule; the full passage lives in the hover bubble. */
 export function inlineReferenceLabel(excerpt: string): string {
   return quoteChipLabel(excerpt, 28);
 }
 
 /**
- * Antigravity-style inline reference capsule: type icon + short excerpt. Hover
- * pops the full passage above it, a click opens the in-place editor with
- * `保存` / `转为正文` / `删除`.
+ * 2.5-A：代码蓝内联 `@` 引用芯片 + 正上方悬浮编辑小窗。
+ *
+ * 芯片本身只占正文里的一小段（`@` + 截断摘要），右侧是无背景的 `×`。
+ * 悬停时在芯片正上方（`bottom: calc(100% + 6px)`）浮出小窗显示完整原文，
+ * 点击后同一位置换成编辑框，失焦 / 回车即保存并收起。
  */
 export function InlineReferenceChip({
   excerpt,
@@ -1186,62 +1197,100 @@ export function InlineReferenceChip({
   onClose,
 }: InlineReferenceChipProps) {
   const [draft, setDraft] = useState(excerpt);
+  const [hover, setHover] = useState(false);
   useEffect(() => {
     if (editing) {
       setDraft(excerpt);
     }
   }, [editing, excerpt]);
+  const open = editing || hover;
+  const commit = () => {
+    const next = draft.trim();
+    if (next && next !== excerpt) {
+      onEdit?.(next);
+    }
+    onClose?.();
+  };
   return (
-    <span className="lunac-inline-ref" data-editing={editing ? "true" : "false"}>
-      {editing ? (
-        <span className="lunac-inline-ref__editor" data-testid="inline-ref-editor">
-          <textarea
-            className="lunac-inline-ref__input"
-            aria-label="引用文本"
-            rows={3}
-            value={draft}
-            onChange={(event) => setDraft(event.target.value)}
-          />
-          <span className="lunac-inline-ref__actions">
-            <button
-              type="button"
-              className="lunac-inline-ref__action"
-              onClick={() => onEdit?.(draft)}
-            >
-              保存
-            </button>
-            <button type="button" className="lunac-inline-ref__action" onClick={onToBody}>
-              转为正文
-            </button>
-            <button type="button" className="lunac-inline-ref__action" onClick={onDelete}>
-              删除
-            </button>
-            <button
-              type="button"
-              className="lunac-inline-ref__action lunac-inline-ref__action--quiet"
-              onClick={onClose}
-            >
-              取消
-            </button>
-          </span>
+    <span
+      className="lunac-inline-ref"
+      data-editing={editing ? "true" : "false"}
+      data-open={open ? "true" : "false"}
+      onMouseEnter={() => setHover(true)}
+      onMouseLeave={() => setHover(false)}
+    >
+      <button
+        type="button"
+        className="lunac-inline-ref__capsule"
+        data-testid="inline-ref-capsule"
+        aria-label={`引用 ${inlineReferenceLabel(excerpt)}`}
+        aria-expanded={open}
+        onClick={onOpen}
+      >
+        {AtRefGlyph}
+        <span className="lunac-inline-ref__text">{inlineReferenceLabel(excerpt)}</span>
+      </button>
+      {onDelete ? (
+        <button
+          type="button"
+          className="lunac-inline-ref__close"
+          data-testid="inline-ref-close"
+          aria-label={`移除引用 ${inlineReferenceLabel(excerpt)}`}
+          onClick={onDelete}
+        >
+          ×
+        </button>
+      ) : null}
+      {open ? (
+        <span
+          className="lunac-inline-ref__popover"
+          data-testid="inline-ref-popover"
+          role="dialog"
+          aria-label="引用原文"
+        >
+          {editing ? (
+            <>
+              <textarea
+                className="lunac-inline-ref__input"
+                data-testid="inline-ref-editor"
+                aria-label="引用文本"
+                rows={3}
+                value={draft}
+                onChange={(event) => setDraft(event.target.value)}
+                onBlur={commit}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.shiftKey) {
+                    event.preventDefault();
+                    commit();
+                  }
+                  if (event.key === "Escape") {
+                    onClose?.();
+                  }
+                }}
+              />
+              <span className="lunac-inline-ref__actions">
+                <button
+                  type="button"
+                  className="lunac-inline-ref__action"
+                  onClick={() => {
+                    onEdit?.(draft.trim());
+                    onClose?.();
+                  }}
+                >
+                  保存
+                </button>
+                <button type="button" className="lunac-inline-ref__action" onClick={onToBody}>
+                  转为正文
+                </button>
+              </span>
+            </>
+          ) : (
+            <span className="lunac-inline-ref__full" data-testid="inline-ref-full">
+              {excerpt}
+            </span>
+          )}
         </span>
-      ) : (
-        <>
-          <button
-            type="button"
-            className="lunac-inline-ref__capsule"
-            data-testid="inline-ref-capsule"
-            aria-label={`引用 ${inlineReferenceLabel(excerpt)}`}
-            onClick={onOpen}
-          >
-            {QuoteRefIcon}
-            <span className="lunac-inline-ref__text">{inlineReferenceLabel(excerpt)}</span>
-          </button>
-          <span className="lunac-inline-ref__bubble" role="tooltip">
-            {excerpt}
-          </span>
-        </>
-      )}
+      ) : null}
     </span>
   );
 }
