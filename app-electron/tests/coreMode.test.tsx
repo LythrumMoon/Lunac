@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   CORE_MODES,
-  ChatInputCard,
+  CoreModePill,
   attachmentsFromPaths,
   coreModeFromToolProfile,
   coreModeTitle,
@@ -47,13 +47,9 @@ describe("CleanCore / HeavyCore 内核档位映射", () => {
 });
 
 describe("独立内核胶囊", () => {
-  it("shows the effective core right next to the model pill", () => {
+  it("shows the effective core on the top header pill", () => {
     render(
-      <ChatInputCard
-        value="hello"
-        onChange={() => undefined}
-        models={[{ id: "m1", name: "Lunac Pro" }]}
-        activeModelId="m1"
+      <CoreModePill
         effectiveCoreMode="heavy_core"
         coreToolCount={24}
       />,
@@ -68,15 +64,14 @@ describe("独立内核胶囊", () => {
   it("offers the three tiers with the difference spelled out", () => {
     const onCoreModeChange = vi.fn();
     render(
-      <ChatInputCard
-        value="hello"
-        onChange={() => undefined}
+      <CoreModePill
         coreMode="auto"
+        effectiveCoreMode="clean_core"
         onCoreModeChange={onCoreModeChange}
       />,
     );
     fireEvent.click(screen.getByRole("button", { name: "内核 CleanCore" }));
-    expect(screen.getByTestId("composer-core-mode-modal")).toBeTruthy();
+    expect(screen.getByTestId("core-mode-popover")).toBeTruthy();
     expect(screen.getByRole("menuitem", { name: "自动选路" })).toBeTruthy();
     expect(screen.getByRole("menuitem", { name: "CleanCore" })).toBeTruthy();
     expect(screen.getByRole("menuitem", { name: "HeavyCore" })).toBeTruthy();
@@ -88,7 +83,7 @@ describe("独立内核胶囊", () => {
   });
 
   it("pulses the pill once the core switched", () => {
-    render(<ChatInputCard value="" onChange={() => undefined} coreSwitched />);
+    render(<CoreModePill effectiveCoreMode="clean_core" coreSwitched />);
     expect(
       screen.getByRole("button", { name: "内核 CleanCore" }).getAttribute("data-switched"),
     ).toBe("true");

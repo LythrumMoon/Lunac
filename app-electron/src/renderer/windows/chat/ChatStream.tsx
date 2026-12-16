@@ -22,8 +22,11 @@ import {
 
 import { ChatMarkdown } from "./ChatMarkdown";
 import {
+  QuoteRefIcon,
+  inlineReferenceLabel,
   coreModeLabel,
   coreSwitchNotice,
+  splitInlineReferences,
   type CoreModeEffective,
 } from "./ChatInputCard";
 import type { ApprovalRequest, QuestionApproval, ToolApproval } from "./ApprovalDock";
@@ -2965,6 +2968,42 @@ export function ChatTimeline({
   );
 }
 
+/**
+ * 批次 1：用户消息气泡里的行内引用胶囊。引用段落按位置内嵌，左侧带引用
+ * 类型 icon，悬浮在上方弹出暗色圆角气泡显示完整原文。
+ */
+export function UserMessageText({ text }: { text: string }) {
+  const segments = splitInlineReferences(text);
+  if (!segments.some((segment) => segment.kind === "ref")) {
+    return <>{text}</>;
+  }
+  return (
+    <>
+      {segments.map((segment, index) =>
+        segment.kind === "text" ? (
+          <span key={`t${index}`}>{segment.text}</span>
+        ) : (
+          <span
+            key={`r${index}`}
+            className="lunac-inline-ref lunac-inline-ref--sent"
+            data-testid="sent-inline-ref"
+          >
+            <span className="lunac-inline-ref__capsule" title={segment.excerpt}>
+              {QuoteRefIcon}
+              <span className="lunac-inline-ref__text">
+                {inlineReferenceLabel(segment.excerpt)}
+              </span>
+            </span>
+            <span className="lunac-inline-ref__bubble" role="tooltip">
+              {segment.excerpt}
+            </span>
+          </span>
+        ),
+      )}
+    </>
+  );
+}
+
 export interface SelectionCapsuleProps {
   excerpt: string;
   rect: { top: number; left: number; width: number };
@@ -3018,7 +3057,7 @@ export function SelectionCapsule({
             <path d="M9 7H6a2 2 0 0 0-2 2v3a2 2 0 0 0 2 2h1v2a2 2 0 0 1-2 2" />
             <path d="M19 7h-3a2 2 0 0 0-2 2v3a2 2 0 0 0 2 2h1v2a2 2 0 0 1-2 2" />
           </svg>
-          <span>引用</span>
+          <span>引用 Ctrl+L</span>
         </button>
       ) : null}
       {onSideChat ? (
@@ -3550,7 +3589,11 @@ function TurnView({
           onOpenFile={(path) => onOpenAttachmentFile?.(path)}
         />
       ) : null}
-      {cleaned.text ? <div className="lunac-chat-turn__user">{cleaned.text}</div> : null}
+      {cleaned.text ? (
+        <div className="lunac-chat-turn__user">
+          <UserMessageText text={cleaned.text} />
+        </div>
+      ) : null}
       {lightbox ? (
         <ChatImageLightbox attachment={lightbox} onClose={() => setLightbox(null)} />
       ) : null}
@@ -3891,6 +3934,26 @@ export function ChatStream({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [selection]);
+
+  /**
+   * 批次 1：Ctrl+L 对当前划词直接引用，不必先点胶囊。
+   */
+  useEffect(() => {
+    if (!selectionEnabled || !onQuoteSelection) {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) {
+        return;
+      }
+      if (event.key.toLowerCase() !== "l") {
+        return;
+      }
+      readSelection();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectionEnabled, onQuoteSelection, readSelection]);
 
   /**
    * One router for every clickable card. A Preview host owns the final

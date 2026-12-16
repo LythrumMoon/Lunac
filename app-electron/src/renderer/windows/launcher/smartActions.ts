@@ -131,15 +131,29 @@ export interface SmartActionSources {
 
 /**
  * Build the smart action rows prepended to the launcher results. The AI row is
- * always present; the OCR and convert rows only appear when an attachment of
- * that class is staged.
+ * present for a typed query even without attachments (「用 AI 助手回答…」), the
+ * OCR and convert rows only appear when an attachment of that class is staged.
  */
 export function buildSmartActions(
   files: readonly string[],
   { query = "" }: SmartActionSources = {},
 ): LauncherResult[] {
+  const typed = query.trim();
   if (files.length === 0) {
-    return [];
+    // 纯输入文字也给出「以此文本问 AI」：只预填输入框，绝不自动发送。
+    if (!typed) {
+      return [];
+    }
+    return [
+      {
+        id: "smart:ask-ai",
+        kind: "plugin",
+        title: `用 AI 助手回答「${typed}」`,
+        subtitle: "只预填输入框，不会自动发送",
+        keywords: ["ai", "提问", "chat", "助手", typed],
+        score: 380,
+      },
+    ];
   }
   const rows: LauncherResult[] = [];
   const imageCount = files.filter((file) => classifyAttachmentPath(file) === "image").length;
@@ -165,7 +179,6 @@ export function buildSmartActions(
       score: 390,
     });
   }
-  const typed = query.trim();
   rows.push({
     id: "smart:ask-ai",
     kind: "plugin",

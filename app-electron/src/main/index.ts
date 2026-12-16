@@ -54,12 +54,45 @@ import {
   type ToolboxPrefillPayload,
 } from "./prefill";
 import {
+  IMAGE_PREVIEW_MAX_WIDTH,
+  MAX_IMAGE_PREVIEW_BYTES,
   RENDERER_CSP,
   dibToBmpBuffer,
   imageMimeForExtension,
+  normalizeImageBytes,
   readFileTextSync,
   type FileTextPayload,
 } from "./filePreview";
+
+/**
+ * Decode the image bytes with Electron's bundled decoder and re-encode them as
+ * a small PNG data URL.
+ *
+ * A 2K / 4K `.bmp` screenshot is a multi-megabyte base64 string that stalls the
+ * renderer's `<img>`; scaling to 640px keeps the drawer preview instant. Returns
+ * `null` when the bytes cannot be decoded or would not get smaller, so the
+ * caller keeps its original-MIME fallback.
+ */
+function lightImageDataUrl(bytes: Uint8Array): string | null {
+  try {
+    const image = nativeImage.createFromBuffer(Buffer.from(bytes));
+    if (image.isEmpty()) {
+      return null;
+    }
+    const { width } = image.getSize();
+    const light =
+      width > IMAGE_PREVIEW_MAX_WIDTH
+        ? image.resize({ width: IMAGE_PREVIEW_MAX_WIDTH, quality: "good" })
+        : image;
+    const png = light.toPNG();
+    if (!png || png.length === 0) {
+      return null;
+    }
+    return `data:image/png;base64,${png.toString("base64")}`;
+  } catch {
+    return null;
+  }
+}
 import {
   CHAT_WINDOW_SIZE,
   MUSIC_WINDOW_SIZE,
@@ -948,21 +981,29 @@ async function bootstrap(): Promise<void> {
         const stat = fs.statSync(filePath);
         const ext = path.extname(filePath).toLowerCase();
         const mime = imageMimeForExtension(ext);
-        // Batch 1: images must never fall through to the 4 KB text preview —
-        // `.bmp` / `.png` / `.jpg` / `.webp` / `.gif` etc. all get a real data
-        // URL up to 10 MB so composer thumbnails and the lightbox can render.
-        if (mime && stat.size > 0 && stat.size <= 10 * 1024 * 1024) {
-          const b64 = fs.readFileSync(filePath).toString("base64");
-          return { kind: "image", content: `data:${mime};base64,${b64}`, size: stat.size };
+        // Batch 1: images must never fall through to the 4 KB text preview.
+        // `.bmp` / `.png` / `.jpg` / `.webp` / `.gif` are read up to 40 MB,
+        // headerless Win32 DIB dumps get a BMP container, and the decoded
+        // image is re-encoded as a ≤640px PNG so a 4K screenshot opens at once.
+        if (mime && stat.size > 0 && stat.size <= MAX_IMAGE_PREVIEW_BYTES) {
+          const bytes = normalizeImageBytes(new Uint8Array(fs.readFileSync(filePath)), ext);
+          const light = lightImageDataUrl(bytes);
+          return {
+            kind: "image",
+            content: light ?? `data:${mime};base64,${Buffer.from(bytes).toString("base64")}`,
+            size: stat.size,
+          };
         }
         if (!mime && stat.size > 0 && stat.size <= 64 * 1024) {
-          // Win32 DIB screenshots pasted as raw `.bmp` have no Container
-          // header; wrap them so Chromium can decode a real `image/bmp`.
+          // Win32 DIB screenshots pasted under an unknown extension have no
+          // container header; wrap them so Chromium can decode a real BMP.
           const wrapped = dibToBmpBuffer(fs.readFileSync(filePath));
           if (wrapped) {
+            const light = lightImageDataUrl(wrapped);
             return {
               kind: "image",
-              content: `data:image/bmp;base64,${Buffer.from(wrapped).toString("base64")}`,
+              content:
+                light ?? `data:image/bmp;base64,${Buffer.from(wrapped).toString("base64")}`,
               size: stat.size,
             };
           }

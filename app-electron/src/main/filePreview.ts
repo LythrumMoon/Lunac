@@ -39,6 +39,33 @@ export function imageMimeForExtension(ext: string): string | null {
 /** Byte ceiling for the preview workspace's text viewer (`lunac:read-file-text`). */
 export const FILE_TEXT_LIMIT_BYTES = 1024 * 1024;
 
+/**
+ * Byte ceiling for an inline image preview (`lunac:read-file-preview`).
+ *
+ * A 2K / 4K `.bmp` screenshot is tens of megabytes; the old 10 MB cut left the
+ * attachment drawer with nothing to draw, which read as a black screen.
+ */
+export const MAX_IMAGE_PREVIEW_BYTES = 40 * 1024 * 1024;
+
+/** Longest edge handed to the renderer; larger images are scaled down. */
+export const IMAGE_PREVIEW_MAX_WIDTH = 640;
+
+/**
+ * Bytes Chromium can actually decode for this extension.
+ *
+ * A `.bmp` that does not start with `BM` is a raw Win32 DIB dump: it gets the
+ * 14-byte container header synthesized here. Everything else passes through.
+ */
+export function normalizeImageBytes(data: Uint8Array, ext: string): Uint8Array {
+  const lower = ext.toLowerCase();
+  if (lower === ".bmp" || lower === ".dib") {
+    if (data[0] !== 0x42 || data[1] !== 0x4d) {
+      return dibToBmpBuffer(data) ?? data;
+    }
+  }
+  return data;
+}
+
 export interface FileTextPayload {
   kind: "text" | "binary" | "missing" | "directory";
   content: string;

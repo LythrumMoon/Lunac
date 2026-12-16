@@ -833,6 +833,7 @@ import {
   buildEmptyQueryResults,
   type LauncherResult,
 } from "./launcher/ResultList";
+import type { CustomLaunchEntry } from "./launcher/customLaunches";
 import type { ComputerUseDataSource, ComputerUseSession } from "./preview/ComputerUsePanel";
 import type {
   PreviewSideChatBinding,
@@ -1527,6 +1528,28 @@ function LauncherHost() {
     window.lunac?.openWindow("chat").catch(() => {});
   }, []);
 
+  /**
+   * 批次 1：自定义启动项统一走宿主 `coreLaunch`（目标 + 可选参数拼成一条命令），
+   * 启动成功后刷新 MRU 并收起启动器，和普通应用启动保持同一套收尾动作。
+   */
+  const handleLaunchCustom = useCallback(
+    (command: string, entry: CustomLaunchEntry) => {
+      if (!client || !command.trim()) {
+        return;
+      }
+      client
+        .coreLaunch(command, entry.id)
+        .then(() => {
+          loadRecency();
+        })
+        .catch(() => {})
+        .finally(() => {
+          hideLauncherWindow();
+        });
+    },
+    [client, loadRecency],
+  );
+
   const handleRemoveRecent = useCallback(
     (item: LauncherResult) => {
       setRecentIds((current) =>
@@ -1553,6 +1576,7 @@ function LauncherHost() {
       onRevealResult={handleReveal}
       onSendToAi={handleSendToAi}
       onRemoveRecent={handleRemoveRecent}
+      onLaunchCustom={handleLaunchCustom}
       onDetailedSearchChange={(active, scope) => {
         setDetailedSearch(active);
         setDetailScope(scope);

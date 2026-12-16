@@ -179,6 +179,76 @@ export interface CommandChip {
   command: string;
 }
 
+/**
+ * Antigravity-style inline reference: a passage quoted straight into the
+ * composer text at the caret position, shown as an icon chip.
+ */
+export interface InlineReference {
+  id: string;
+  excerpt: string;
+  /** Short origin label, e.g. `第 2 轮 AI`. */
+  source?: string;
+}
+
+/** Token wrapper embedded in the composer value; one passage per token. */
+export const INLINE_REFERENCE_OPEN = "[[ref]]";
+export const INLINE_REFERENCE_CLOSE = "[[/ref]]";
+const INLINE_REFERENCE_PATTERN = /\[\[ref\]\]([\s\S]*?)\[\[\/ref\]\]/g;
+
+export function inlineReferenceToken(excerpt: string): string {
+  const flat = excerpt.replace(/\s+/g, " ").trim().replace(/\[\[/g, "[ [");
+  return `${INLINE_REFERENCE_OPEN}${flat}${INLINE_REFERENCE_CLOSE}`;
+}
+
+export type InlineReferenceSegment =
+  | { kind: "text"; text: string }
+  | { kind: "ref"; excerpt: string };
+
+/** Split a message into plain text and inline reference passages, in order. */
+export function splitInlineReferences(text: string): InlineReferenceSegment[] {
+  const segments: InlineReferenceSegment[] = [];
+  const pattern = new RegExp(INLINE_REFERENCE_PATTERN.source, "g");
+  let cursor = 0;
+  let match: RegExpExecArray | null = null;
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > cursor) {
+      segments.push({ kind: "text", text: text.slice(cursor, match.index) });
+    }
+    segments.push({ kind: "ref", excerpt: match[1].trim() });
+    cursor = match.index + match[0].length;
+  }
+  if (cursor < text.length) {
+    segments.push({ kind: "text", text: text.slice(cursor) });
+  }
+  return segments;
+}
+
+/** Every inline reference passage in the value, in order. */
+export function inlineReferencesOf(text: string): string[] {
+  return splitInlineReferences(text)
+    .filter((segment): segment is { kind: "ref"; excerpt: string } => segment.kind === "ref")
+    .map((segment) => segment.excerpt);
+}
+
+/** Replace the nth inline reference token with plain text (or another token). */
+export function replaceInlineReference(text: string, index: number, replacement: string): string {
+  const pattern = new RegExp(INLINE_REFERENCE_PATTERN.source, "g");
+  let match: RegExpExecArray | null = null;
+  let current = 0;
+  while ((match = pattern.exec(text)) !== null) {
+    if (current === index) {
+      return `${text.slice(0, match.index)}${replacement}${text.slice(match.index + match[0].length)}`;
+    }
+    current += 1;
+  }
+  return text;
+}
+
+/** Drop the nth inline reference token entirely. */
+export function removeInlineReference(text: string, index: number): string {
+  return replaceInlineReference(text, index, "");
+}
+
 /** Chip label keeps the passage readable but short; the excerpt itself is kept whole. */
 export const QUOTE_CHIP_LABEL_MAX = 60;
 /** Longest passage embedded in the outgoing message. */
@@ -228,6 +298,8 @@ export function composeOutgoingMessage(
   if (commandPrefix.length > 0) {
     parts.push(commandPrefix.join(" "));
   }
+  // Inline references travel at their caret position: the token wrapper stays in
+  // the outgoing text so the user bubble can render the same inline capsule.
   const body = value.trim();
   if (body) {
     parts.push(body);
@@ -889,6 +961,99 @@ const ChevronGlyph = (
   </svg>
 );
 
+const DOC_GLYPH = (
+  <>
+    <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
+    <path d="M14 3v5h5" />
+  </>
+);
+
+const CODE_GLYPH = (
+  <>
+    <path d="M9 8l-4 4l4 4" />
+    <path d="M15 8l4 4l-4 4" />
+  </>
+);
+
+const TABLE_GLYPH = (
+  <>
+    <rect x="4" y="4" width="16" height="16" rx="2" />
+    <path d="M4 10h16" />
+    <path d="M4 15h16" />
+    <path d="M10 4v16" />
+  </>
+);
+
+const ARCHIVE_GLYPH = (
+  <>
+    <rect x="4" y="4" width="16" height="5" rx="1" />
+    <path d="M6 9v10a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V9" />
+    <path d="M10 13h4" />
+  </>
+);
+
+const MEDIA_GLYPH = (
+  <>
+    <rect x="3" y="5" width="18" height="14" rx="2" />
+    <path d="M10 9l5 3l-5 3z" />
+  </>
+);
+
+const CODE_EXTENSIONS = new Set([
+  "js","jsx","ts","tsx","mjs","cjs","json","py","rs","go","java","kt","c","h","cpp","hpp",
+  "cs","rb","php","swift","sh","bash","ps1","cmd","bat","html","htm","css","scss","less",
+  "vue","svelte","sql","yml","yaml","toml","xml","ini","config","gradle",
+]);
+const TABLE_EXTENSIONS = new Set(["xls", "xlsx", "csv", "tsv", "ods", "numbers"]);
+const ARCHIVE_EXTENSIONS = new Set([
+  "zip","rar","7z","tar","gz","bz2","xz","iso","cab","jar","apk","msi","dmg",
+]);
+const MEDIA_EXTENSIONS = new Set([
+  "mp3","wav","flac","aac","m4a","ogg","opus","wma","mp4","mkv","avi","mov","webm",
+  "flv","wmv","m4v","ts","srt","vtt",
+]);
+
+function extensionOfFile(path: string): string {
+  const flat = path.trim().replace(/\\/g, "/");
+  const name = flat.slice(flat.lastIndexOf("/") + 1);
+  const dot = name.lastIndexOf(".");
+  if (dot <= 0 || dot === name.length - 1) {
+    return "";
+  }
+  return name.slice(dot + 1).toLowerCase();
+}
+
+/** Square vertical-card type icon: one monochrome SVG per file class. */
+export function fileTypeGlyph(attachment: InputAttachment): ReactNode {
+  const ext =
+    extensionOfFile(attachment.path) || extensionOfFile(attachment.name ?? "");
+  let paths: ReactNode = DOC_GLYPH;
+  if (TABLE_EXTENSIONS.has(ext)) {
+    paths = TABLE_GLYPH;
+  } else if (ARCHIVE_EXTENSIONS.has(ext)) {
+    paths = ARCHIVE_GLYPH;
+  } else if (MEDIA_EXTENSIONS.has(ext)) {
+    paths = MEDIA_GLYPH;
+  } else if (CODE_EXTENSIONS.has(ext)) {
+    paths = CODE_GLYPH;
+  }
+  return (
+    <svg
+      width="22"
+      height="22"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {paths}
+    </svg>
+  );
+}
+
 export interface V2ModalCardProps {
   title: string;
   onClose: () => void;
@@ -927,6 +1092,197 @@ export function V2ModalCard({ title, onClose, hint, testId, children }: V2ModalC
   );
 }
 
+export interface InlineReferenceChipProps {
+  excerpt: string;
+  editing?: boolean;
+  onOpen?: () => void;
+  onEdit?: (next: string) => void;
+  onToBody?: () => void;
+  onDelete?: () => void;
+  onClose?: () => void;
+}
+
+/** Left-hand quote glyph shared by composer chips and sent message bubbles. */
+export const QuoteRefIcon = (
+  <svg
+    className="lunac-inline-ref__icon"
+    width="11"
+    height="11"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M9 7H6a2 2 0 0 0-2 2v3a2 2 0 0 0 2 2h1v2a2 2 0 0 1-2 2" />
+    <path d="M19 7h-3a2 2 0 0 0-2 2v3a2 2 0 0 0 2 2h1v2a2 2 0 0 1-2 2" />
+  </svg>
+);
+
+/** Short label for the capsule; the full passage lives in the hover bubble. */
+export function inlineReferenceLabel(excerpt: string): string {
+  return quoteChipLabel(excerpt, 28);
+}
+
+/**
+ * Antigravity-style inline reference capsule: type icon + short excerpt. Hover
+ * pops the full passage above it, a click opens the in-place editor with
+ * `保存` / `转为正文` / `删除`.
+ */
+export function InlineReferenceChip({
+  excerpt,
+  editing = false,
+  onOpen,
+  onEdit,
+  onToBody,
+  onDelete,
+  onClose,
+}: InlineReferenceChipProps) {
+  const [draft, setDraft] = useState(excerpt);
+  useEffect(() => {
+    if (editing) {
+      setDraft(excerpt);
+    }
+  }, [editing, excerpt]);
+  return (
+    <span className="lunac-inline-ref" data-editing={editing ? "true" : "false"}>
+      {editing ? (
+        <span className="lunac-inline-ref__editor" data-testid="inline-ref-editor">
+          <textarea
+            className="lunac-inline-ref__input"
+            aria-label="引用文本"
+            rows={3}
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+          />
+          <span className="lunac-inline-ref__actions">
+            <button
+              type="button"
+              className="lunac-inline-ref__action"
+              onClick={() => onEdit?.(draft)}
+            >
+              保存
+            </button>
+            <button type="button" className="lunac-inline-ref__action" onClick={onToBody}>
+              转为正文
+            </button>
+            <button type="button" className="lunac-inline-ref__action" onClick={onDelete}>
+              删除
+            </button>
+            <button
+              type="button"
+              className="lunac-inline-ref__action lunac-inline-ref__action--quiet"
+              onClick={onClose}
+            >
+              取消
+            </button>
+          </span>
+        </span>
+      ) : (
+        <>
+          <button
+            type="button"
+            className="lunac-inline-ref__capsule"
+            data-testid="inline-ref-capsule"
+            aria-label={`引用 ${inlineReferenceLabel(excerpt)}`}
+            onClick={onOpen}
+          >
+            {QuoteRefIcon}
+            <span className="lunac-inline-ref__text">{inlineReferenceLabel(excerpt)}</span>
+          </button>
+          <span className="lunac-inline-ref__bubble" role="tooltip">
+            {excerpt}
+          </span>
+        </>
+      )}
+    </span>
+  );
+}
+
+export interface CoreModePillProps {
+  coreMode?: CoreMode;
+  onCoreModeChange?: (mode: CoreMode) => void;
+  effectiveCoreMode: CoreModeEffective;
+  coreToolCount?: number;
+  coreSwitched?: boolean;
+}
+
+/**
+ * 模块 5：内核（CleanCore / HeavyCore）独立胶囊。
+ *
+ * 批次 1 把它从底部输入卡工具栏迁到 AI 助手顶栏左侧（紧挨 `AI 助手`），
+ * 浮层改为向下展开，避免贴顶被裁切。三档切换、区别说明与切换脉冲提示不变。
+ */
+export function CoreModePill({
+  coreMode = "auto",
+  onCoreModeChange,
+  effectiveCoreMode,
+  coreToolCount,
+  coreSwitched = false,
+}: CoreModePillProps) {
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open]);
+  return (
+    <span className="lunac-core-mode-slot">
+      <button
+        type="button"
+        className="lunac-core-mode-pill"
+        data-core={effectiveCoreMode === "clean_core" ? "clean" : "heavy"}
+        data-switched={coreSwitched ? "true" : "false"}
+        aria-label={`内核 ${coreModeLabel(effectiveCoreMode)}`}
+        title={coreModeTitle(effectiveCoreMode, coreToolCount)}
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <span className="lunac-core-mode-pill__dot" aria-hidden="true" />
+        <span className="lunac-core-mode-pill__label">{coreModeLabel(effectiveCoreMode)}</span>
+        {ChevronGlyph}
+      </button>
+      {open ? (
+        <div className="lunac-core-mode-popover" data-testid="core-mode-popover">
+          <div className="lunac-core-mode-popover__title">内核档位</div>
+          <div className="lunac-core-mode-popover__hint">
+            切换后下一回合生效
+          </div>
+          <div className="lunac-core-mode-popover__list">
+            {CORE_MODES.map((mode) => (
+              <button
+                key={mode.id}
+                type="button"
+                role="menuitem"
+                className="lunac-core-mode-popover__row"
+                data-active={mode.id === coreMode ? "true" : "false"}
+                aria-label={mode.label}
+                onClick={() => {
+                  onCoreModeChange?.(mode.id);
+                  setOpen(false);
+                }}
+              >
+                <span className="lunac-core-mode-popover__radio" />
+                <span className="lunac-core-mode-popover__name">{mode.label}</span>
+                <span className="lunac-core-mode-popover__desc">{mode.description}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : null}
+    </span>
+  );
+}
+
 export function ChatInputCard({
   value,
   onChange,
@@ -947,11 +1303,6 @@ export function ChatInputCard({
   onThinkingEffortChange,
   runMode = "allowlist",
   onRunModeChange,
-  coreMode = "auto",
-  onCoreModeChange,
-  effectiveCoreMode = "clean_core",
-  coreToolCount,
-  coreSwitched = false,
   tokenUsage,
   contextUsage,
   usageDetails,
@@ -965,7 +1316,6 @@ export function ChatInputCard({
   const [personaOpen, setPersonaOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [runModeOpen, setRunModeOpen] = useState(false);
-  const [coreModeOpen, setCoreModeOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
   // Batch 1: clicking a composer thumbnail opens the shared image lightbox.
   const [imagePreview, setImagePreview] = useState<{
@@ -977,6 +1327,14 @@ export function ChatInputCard({
   const [usagePopoverOpen, setUsagePopoverOpen] = useState(false);
   const slashMatches = useMemo(() => matchSlashCommands(value), [value]);
   const palette = useMemo(() => findSlashPalette(value), [value]);
+  // Inline references travel inside the value; the chip row mirrors them.
+  const inlineRefs = useMemo(() => inlineReferencesOf(value), [value]);
+  const [editingRef, setEditingRef] = useState<number | null>(null);
+  useEffect(() => {
+    if (editingRef !== null && editingRef >= inlineRefs.length) {
+      setEditingRef(null);
+    }
+  }, [editingRef, inlineRefs.length]);
   const slashStart = palette?.start ?? 0;
   const persona = personas.find((item) => item.id === activePersonaId);
   const model = models.find((item) => item.id === activeModelId);
@@ -1018,7 +1376,6 @@ export function ChatInputCard({
     setPersonaOpen(false);
     setModelOpen(false);
     setRunModeOpen(false);
-    setCoreModeOpen(false);
   };
 
   const ingestFiles = (files: readonly File[]) => {
@@ -1090,30 +1447,18 @@ export function ChatInputCard({
               ) : (
                 <span
                   key={id}
-                  className="lunac-input-card__pill"
+                  className="lunac-input-card__filecard"
                   data-testid="attachment-pill"
                   title={title}
                 >
-                  <svg
-                    className="lunac-input-card__pill-icon"
-                    width="11"
-                    height="11"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.9"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    aria-hidden="true"
-                  >
-                    <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
-                    <path d="M14 3v5h5" />
-                  </svg>
-                  <span className="lunac-input-card__pill-name">{label}</span>
+                  <span className="lunac-input-card__filecard-icon" aria-hidden="true">
+                    {fileTypeGlyph(attachment)}
+                  </span>
+                  <span className="lunac-input-card__filecard-name">{label}</span>
                   {onRemoveAttachment ? (
                     <button
                       type="button"
-                      className="lunac-input-card__pill-remove"
+                      className="lunac-input-card__filecard-remove"
                       aria-label={`移除附件 ${label}`}
                       onClick={() => onRemoveAttachment(id)}
                     >
@@ -1259,6 +1604,33 @@ export function ChatInputCard({
         </div>
       ) : null}
 
+      {inlineRefs.length > 0 ? (
+        <div className="lunac-input-card__inlinerefs" data-testid="composer-inline-refs">
+          {inlineRefs.map((excerpt, index) => (
+            <InlineReferenceChip
+              key={`${index}:${excerpt}`}
+              excerpt={excerpt}
+              editing={editingRef === index}
+              onOpen={() => setEditingRef(editingRef === index ? null : index)}
+              onEdit={(next) => {
+                const replacement = next.trim() ? inlineReferenceToken(next) : "";
+                onChange(replaceInlineReference(value, index, replacement));
+                setEditingRef(null);
+              }}
+              onToBody={() => {
+                onChange(replaceInlineReference(value, index, excerpt));
+                setEditingRef(null);
+              }}
+              onDelete={() => {
+                onChange(removeInlineReference(value, index));
+                setEditingRef(null);
+              }}
+              onClose={() => setEditingRef(null)}
+            />
+          ))}
+        </div>
+      ) : null}
+
       {slashMatches.length > 0 ? (
         <div className="lunac-input-card__slash" role="listbox" aria-label="斜杠命令">
           {slashMatches.map((command) => {
@@ -1295,6 +1667,33 @@ export function ChatInputCard({
           ingestFiles(files);
         }}
         onKeyDown={(event) => {
+          if (event.key === "Backspace" && !event.shiftKey) {
+            const target = event.currentTarget;
+            const end = target.selectionStart ?? target.selectionEnd ?? -1;
+            if (
+              end >= 0 &&
+              end === (target.selectionEnd ?? end) &&
+              value.slice(end - INLINE_REFERENCE_CLOSE.length, end) === INLINE_REFERENCE_CLOSE
+            ) {
+              // Caret right after an inline reference: Backspace drops the whole
+              // block instead of eating one bracket at a time.
+              const head = value.slice(0, end);
+              const open = head.lastIndexOf(INLINE_REFERENCE_OPEN);
+              if (open >= 0) {
+                event.preventDefault();
+                const next = `${value.slice(0, open)}${value.slice(end)}`;
+                onChange(next);
+                window.setTimeout(() => {
+                  try {
+                    target.setSelectionRange(open, open);
+                  } catch {
+                    // Detached inputs (jsdom) cannot restore the caret.
+                  }
+                }, 0);
+                return;
+              }
+            }
+          }
           if (event.key === "Enter" && !event.shiftKey) {
             event.preventDefault();
             send();
@@ -1588,55 +1987,6 @@ export function ChatInputCard({
                   );
                 })
               )}
-            </V2ModalCard>
-          ) : null}
-        </div>
-
-        <div className="lunac-input-card__menu-wrap">
-          <button
-            type="button"
-            className="lunac-core-mode-pill"
-            data-core={effectiveCoreMode === "clean_core" ? "clean" : "heavy"}
-            data-switched={coreSwitched ? "true" : "false"}
-            aria-label={`内核 ${coreModeLabel(effectiveCoreMode)}`}
-            title={coreModeTitle(effectiveCoreMode, coreToolCount)}
-            aria-expanded={coreModeOpen}
-            onClick={() => {
-              closeAll();
-              setCoreModeOpen((open) => !open);
-            }}
-          >
-            <span className="lunac-core-mode-pill__dot" aria-hidden="true" />
-            <span className="lunac-core-mode-pill__label">
-              {coreModeLabel(effectiveCoreMode)}
-            </span>
-            {ChevronGlyph}
-          </button>
-          {coreModeOpen ? (
-            <V2ModalCard
-              title="内核档位"
-              testId="composer-core-mode-modal"
-              hint="切换后下一回合生效；当前运行中会在本轮结束后生效。"
-              onClose={() => setCoreModeOpen(false)}
-            >
-              {CORE_MODES.map((mode) => (
-                <button
-                  key={mode.id}
-                  type="button"
-                  role="menuitem"
-                  className="lunac-v2-modal__row lunac-v2-modal__item--stacked"
-                  data-active={mode.id === coreMode ? "true" : "false"}
-                  aria-label={mode.label}
-                  onClick={() => {
-                    onCoreModeChange?.(mode.id);
-                    setCoreModeOpen(false);
-                  }}
-                >
-                  <span className="lunac-v2-modal__radio" />
-                  <span className="lunac-v2-modal__name">{mode.label}</span>
-                  <span className="lunac-v2-modal__desc">{mode.description}</span>
-                </button>
-              ))}
             </V2ModalCard>
           ) : null}
         </div>

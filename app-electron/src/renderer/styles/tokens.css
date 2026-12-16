@@ -1532,6 +1532,80 @@ button {
   color: var(--lunac-text-dim);
 }
 
+.lunac-input-card__pill {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  max-width: 180px;
+  height: 24px;
+  padding: 0 6px 0 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: var(--lunac-surface);
+  color: var(--lunac-text-dim);
+}
+
+/* 批次 1：非图片附件改成与图片缩略图等宽等高的方形竖卡（60×60）。
+   上方居中类型 SVG，下方单行截断文件名，右上角悬浮 × 删除。 */
+.lunac-input-card__filecard {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 60px;
+  height: 60px;
+  padding: 6px 4px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 8px;
+  background: var(--lunac-surface);
+  overflow: visible;
+}
+
+.lunac-input-card__filecard-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--lunac-text-dim);
+}
+
+.lunac-input-card__filecard-name {
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--lunac-text-dim);
+  font-size: 9.5px;
+  line-height: 1.2;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.lunac-input-card__filecard-remove {
+  position: absolute;
+  right: -6px;
+  top: -6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: var(--lunac-background);
+  color: var(--lunac-text-dim);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-input-card__filecard:hover .lunac-input-card__filecard-remove,
+.lunac-input-card__filecard-remove:focus-visible {
+  opacity: 1;
+}
+
 .lunac-input-card__pill-icon {
   flex: none;
   color: var(--lunac-text-muted);
@@ -7753,6 +7827,105 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   border-color: rgba(var(--lunac-accent-rgb), 0.5);
 }
 
+/* 批次 1：胶囊迁到 AI 助手顶栏左侧后，浮层向下展开，避免贴顶被裁切。 */
+.lunac-core-mode-slot {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  -webkit-app-region: no-drag;
+}
+
+.lunac-core-mode-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 70;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 288px;
+  padding: 12px 14px 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 12px;
+  background: var(--lunac-surface);
+  box-shadow: 0 18px 42px rgba(var(--lunac-black-rgb), 0.55);
+}
+
+.lunac-core-mode-popover__title {
+  color: var(--lunac-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.lunac-core-mode-popover__hint {
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.lunac-core-mode-popover__list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lunac-core-mode-popover__row {
+  display: grid;
+  grid-template-columns: 14px 1fr;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 9px;
+  background: transparent;
+  color: var(--lunac-text);
+  font-family: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-core-mode-popover__row:hover {
+  border-color: rgba(var(--lunac-accent-rgb), 0.34);
+  background: rgba(var(--lunac-accent-rgb), 0.08);
+}
+
+.lunac-core-mode-popover__row[data-active="true"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.46);
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+}
+
+.lunac-core-mode-popover__radio {
+  width: 12px;
+  height: 12px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: transparent;
+}
+
+.lunac-core-mode-popover__row[data-active="true"] .lunac-core-mode-popover__radio {
+  border-color: var(--lunac-accent);
+  background: radial-gradient(
+    circle,
+    var(--lunac-accent) 0 45%,
+    transparent 46% 100%
+  );
+}
+
+.lunac-core-mode-popover__name {
+  color: var(--lunac-text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.lunac-core-mode-popover__desc {
+  grid-column: 2;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
 @keyframes lunac-core-pill-pulse {
   0% {
     box-shadow: 0 0 0 0 rgba(var(--lunac-accent-rgb), 0.34);
@@ -11583,6 +11756,284 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
 .lunac-launcher__results-scroll > .lunac-launcher__results {
   position: relative;
   z-index: 1;
+}
+
+/* 批次 1：常态紧凑结果区在设置了背景图时不再用纯黑实底，改由
+   `ThemedBackdrop` 呈现「背景图 + 毛玻璃 + 与透明度互补的暗色蒙版」。 */
+.lunac-launcher__results-scroll[data-backdrop="picture"] {
+  background: transparent;
+}
+
+.lunac-launcher__results-scroll[data-backdrop="picture"] .lunac-themed-backdrop__scrim {
+  /* 蒙版与用户设定的背景透明度互补，文字高对比可读。 */
+  background: rgba(
+    var(--lunac-black-rgb),
+    calc(0.74 - 0.34 * var(--lunac-bg-opacity, 0.35))
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* 批次 1：自定义启动管理面板（主搜索输入「自定义启动」打开）           */
+/* ------------------------------------------------------------------ */
+.lunac-launcher__custom-view {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px 14px;
+  background: transparent;
+  color: var(--lunac-text);
+  -webkit-app-region: no-drag;
+}
+
+.lunac-custom-launch__form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.lunac-custom-launch__input {
+  flex: 1 1 150px;
+  min-width: 0;
+  height: 30px;
+  padding: 0 10px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-white-rgb), 0.18);
+  border-radius: 8px;
+  background: rgba(var(--lunac-white-rgb), 0.04);
+  color: var(--lunac-text);
+  font-family: inherit;
+  font-size: 12px;
+}
+
+.lunac-custom-launch__input::placeholder {
+  color: var(--lunac-text-muted);
+}
+
+.lunac-custom-launch__input:focus {
+  outline: none;
+  border-color: rgba(var(--lunac-accent-rgb), 0.45);
+  background: rgba(var(--lunac-accent-rgb), 0.08);
+}
+
+.lunac-custom-launch__add,
+.lunac-custom-launch__action {
+  flex: none;
+  height: 30px;
+  padding: 0 12px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.3);
+  border-radius: 8px;
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.lunac-custom-launch__add:hover:not(:disabled),
+.lunac-custom-launch__action:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.2);
+  border-color: rgba(var(--lunac-accent-rgb), 0.45);
+}
+
+.lunac-custom-launch__add:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.lunac-custom-launch__list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.lunac-custom-launch__empty {
+  margin: 0;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.lunac-custom-launch__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-white-rgb), 0.12);
+  border-radius: 8px;
+  background: rgba(var(--lunac-white-rgb), 0.03);
+}
+
+.lunac-custom-launch__name {
+  flex: none;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.lunac-custom-launch__target {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+}
+
+/* 批次 1：详细搜索固定深色实底，不透壁纸。 */
+.lunac-launcher-stage[data-detailed="true"] .lunac-launcher__detailbar,
+.lunac-launcher-stage[data-detailed="true"] .lunac-launcher__split,
+.lunac-launcher-stage[data-detailed="true"] .lunac-launcher__detail {
+  background: var(--lunac-surface);
+}
+
+.lunac-launcher-stage[data-detailed="true"] .lunac-launcher__detailbar {
+  background: var(--lunac-surface);
+}
+
+/* ------------------------------------------------------------------ */
+/* 批次 1：Antigravity 式行内引用胶囊                                  */
+/* ------------------------------------------------------------------ */
+.lunac-input-card__inlinerefs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 12px 0;
+}
+
+.lunac-inline-ref {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+}
+
+.lunac-inline-ref__capsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 260px;
+  height: 22px;
+  padding: 0 8px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.3);
+  border-radius: 6px;
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+  font-family: inherit;
+  font-size: 11.5px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.lunac-inline-ref__icon {
+  flex: none;
+  color: var(--lunac-accent);
+}
+
+.lunac-inline-ref__text {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* 悬浮在上方弹出暗色圆角气泡显示完整原文。 */
+.lunac-inline-ref__bubble {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 8px);
+  z-index: 40;
+  display: none;
+  max-width: 320px;
+  max-height: 180px;
+  overflow: hidden;
+  padding: 8px 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 10px;
+  background: var(--lunac-surface);
+  box-shadow: 0 14px 34px rgba(var(--lunac-black-rgb), 0.55);
+  color: var(--lunac-text);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  pointer-events: none;
+}
+
+.lunac-inline-ref:hover .lunac-inline-ref__bubble,
+.lunac-inline-ref:focus-within .lunac-inline-ref__bubble {
+  display: block;
+}
+
+.lunac-inline-ref[data-editing="true"] .lunac-inline-ref__bubble {
+  display: none;
+}
+
+.lunac-inline-ref__editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(360px, 100%);
+  padding: 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 10px;
+  background: var(--lunac-surface);
+  box-shadow: 0 14px 34px rgba(var(--lunac-black-rgb), 0.55);
+}
+
+.lunac-inline-ref__input {
+  width: 100%;
+  min-height: 56px;
+  max-height: 140px;
+  padding: 6px 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 8px;
+  background: var(--lunac-background);
+  color: var(--lunac-text);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+  resize: none;
+}
+
+.lunac-inline-ref__actions {
+  display: flex;
+  gap: 6px;
+}
+
+.lunac-inline-ref__action {
+  height: 24px;
+  padding: 0 10px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.28);
+  border-radius: 6px;
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+  font-family: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-inline-ref__action:hover {
+  border-color: rgba(var(--lunac-accent-rgb), 0.46);
+  background: rgba(var(--lunac-accent-rgb), 0.2);
+}
+
+.lunac-inline-ref__action--quiet {
+  border-color: var(--lunac-border);
+  background: transparent;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-inline-ref--sent {
+  vertical-align: middle;
+}
+
+.lunac-inline-ref--sent .lunac-inline-ref__capsule {
+  height: 20px;
+  border-radius: 5px;
+  cursor: default;
 }
 
 .lunac-themed-backdrop--launcher-results {

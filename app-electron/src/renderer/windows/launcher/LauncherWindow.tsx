@@ -19,11 +19,22 @@ import {
 } from "react";
 
 import trayIconUrl from "../../assets/tray_icon.png";
-import { ThemedBackdrop } from "../../components/ThemedBackdrop";
+import { ThemedBackdrop, useBackdropSettings } from "../../components/ThemedBackdrop";
 import "../../styles/launcher-polish.css";
 import { CatMascot } from "./CatMascot";
 import { PasteDrawer, filePathsFromFiles, uniqueFilePaths } from "./PasteDrawer";
 import { buildSmartActions } from "./smartActions";
+import {
+  CUSTOM_LAUNCH_BUILTIN,
+  CUSTOM_LAUNCH_BUILTIN_ID,
+  addCustomLaunch,
+  customLaunchResults,
+  isCustomLaunchResult,
+  loadCustomLaunches,
+  removeCustomLaunch,
+  saveCustomLaunches,
+  type CustomLaunchEntry,
+} from "./customLaunches";
 import {
   MAX_VISIBLE_ROWS,
   DETAIL_VISIBLE_ROWS,
@@ -288,6 +299,26 @@ export function buildLauncherResults(
   ];
 }
 
+/**
+ * 批次 1：已保存的自定义启动项直接参与主搜索匹配（含拼音），空查询时不出现，
+ * 免得挤掉 MRU 与内置条目。
+ */
+export function filterCustomLaunches(
+  rows: readonly LauncherResult[],
+  query: string,
+): LauncherResult[] {
+  const needle = query.trim();
+  if (!needle) {
+    return [];
+  }
+  return filterLauncherResults(rows, needle);
+}
+
+/** 「自定义启动」内置条目只在用户输入了匹配词（含拼音缩写）时出现。 */
+export function showsCustomLaunchBuiltin(query: string): boolean {
+  return filterCustomLaunches([CUSTOM_LAUNCH_BUILTIN], query).length > 0;
+}
+
 export interface LauncherWindowProps {
   results: LauncherResult[];
   recentIds?: readonly string[];
@@ -311,6 +342,8 @@ export interface LauncherWindowProps {
   defaultDetailScope?: LauncherDetailScope;
   /** Bug 6: full-index file search results, refreshed by the host. */
   onRefreshDetailedSearch?: () => void;
+  /** 批次 1：启动一个自定义启动项（目标 + 可选参数）。 */
+  onLaunchCustom?: (command: string, entry: CustomLaunchEntry) => void;
   /** "设置" smart row jumps to Global Settings; falls back to opening it. */
   onOpenSettings?: () => void;
   settingsOpen?: boolean;
@@ -372,6 +405,7 @@ export function LauncherWindow({
   defaultDetailedSearch = false,
   defaultDetailScope = "all",
   onRefreshDetailedSearch,
+  onLaunchCustom,
   onOpenSettings,
   settingsOpen: controlledSettings,  defaultSettingsOpen = false,
   onSettingsOpenChange,
@@ -391,6 +425,14 @@ export function LauncherWindow({
   const [attachedFiles, setAttachedFiles] = useState<string[]>(() =>
     uniqueFilePaths(defaultAttachedFiles),
   );
+  // 批次 1：自定义启动项的持久化列表 + 轻量管理面板。
+  const [customLaunches, setCustomLaunches] = useState<CustomLaunchEntry[]>(() =>
+    loadCustomLaunches(),
+  );
+  const [customLaunchOpen, setCustomLaunchOpen] = useState(false);
+  const [customName, setCustomName] = useState("");
+  const [customTarget, setCustomTarget] = useState("");
+  const [customArgs, setCustomArgs] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const rootRef = useRef<HTMLElement | null>(null);
@@ -412,14 +454,21 @@ export function LauncherWindow({
 
   const query = controlledQuery ?? internalQuery;
   const settingsOpen = controlledSettings ?? internalSettings;
+  // 批次 1：设置了背景图时，常态结果区交给 `ThemedBackdrop` 呈现。
+  const backdropSettings = useBackdropSettings();
+  const hasBackdropPicture = Boolean(backdropSettings.image);
   const smartActions = useMemo(
     () => (settingsOpen ? [] : buildSmartActions(attachedFiles, { query })),
     [attachedFiles, query, settingsOpen],
   );
-  const visibleResults = useMemo(
-    () => [...smartActions, ...buildLauncherResults(results, query, recentIds)],
-    [query, recentIds, results, smartActions],
-  );
+  const visibleResults = useMemo(() => {
+    const core = buildLauncherResults(results, query, recentIds);
+    const custom = filterCustomLaunches(customLaunchResults(customLaunches), query);
+    const builtinCustom = showsCustomLaunchBuiltin(query) ? [CUSTOM_LAUNCH_BUILTIN] : [];
+    return attachedFiles.length > 0
+      ? [...smartActions, ...core, ...custom, ...builtinCustom]
+      : [...core, ...custom, ...builtinCustom, ...smartActions];
+  }, [attachedFiles.length, query, recentIds, results, smartActions, customLaunches]);
   const selectedResult = visibleResults[selected];
   // Item 1: the host loader wins; without one the daemon endpoint is used.
   const loadIcon = onLoadIcon ?? loadLauncherShellIcon;
@@ -531,6 +580,10 @@ export function LauncherWindow({
   };
 
   const setSettings = (open: boolean) => {
+    // 批次 1：全局设置盖住自定义启动面板，进设置即收起它，退出时不自动弹回。
+    if (open) {
+      setCustomLaunchOpen(false);
+    }
     if (controlledSettings === undefined) {
       setInternalSettings(open);
     }
@@ -668,6 +721,36 @@ export function LauncherWindow({
     };
   }, [contextMenu]);
 
+  const launchCustom = (entry: CustomLaunchEntry) => {
+    const target = entry.args ? `${entry.target} ${entry.args}` : entry.target;
+    // 目标要么是本地路径，要么是命令；统一交给宿主启动接口。
+    onLaunchCustom?.(target, entry);
+    if (!onLaunchCustom && onActivateResult) {
+      onActivateResult({
+        id: entry.id,
+        kind: "action",
+        title: entry.name,
+        path: target,
+      });
+    }
+    leaveLauncher();
+  };
+
+  const activateCustomRow = (result: LauncherResult): boolean => {
+    if (result.id === CUSTOM_LAUNCH_BUILTIN_ID) {
+      setCustomLaunchOpen(true);
+      return true;
+    }
+    if (!isCustomLaunchResult(result.id)) {
+      return false;
+    }
+    const entry = customLaunches.find((item) => item.id === result.id);
+    if (entry) {
+      launchCustom(entry);
+    }
+    return true;
+  };
+
   const activate = () => {
     const result = selectedResult;
     if (!result) {
@@ -678,6 +761,9 @@ export function LauncherWindow({
     // the host so the launcher stays a single routing surface.
     if (result.id === "smart:settings" && onOpenSettings) {
       onOpenSettings();
+      return;
+    }
+    if (activateCustomRow(result)) {
       return;
     }
     onActivateResult?.(result);
@@ -719,7 +805,10 @@ export function LauncherWindow({
         break;
       case "Escape":
         event.preventDefault();
-        if (settingsOpen) {
+        if (customLaunchOpen && !settingsOpen) {
+          // 批次 1：自定义启动管理面板先于外层一步关闭，不连搜索栏一起清掉。
+          setCustomLaunchOpen(false);
+        } else if (settingsOpen) {
           setSettings(false);
         } else if (attachedFiles.length > 0) {
           // Bug 3 stage 1: attachments go first and the launcher stays open.
@@ -793,6 +882,39 @@ export function LauncherWindow({
       setFiles([...attachedFiles, ...paths]);
       onDropFiles?.(paths);
     }
+  };
+
+  /**
+   * 批次 1：自定义启动管理面板。本地 `localStorage` 列表先落盘，再同步组件状态，
+   * 这样面板重启后仍然读得到；启动走 `launchCustom`（宿主 `coreLaunch`）。
+   */
+  const commitCustomLaunches = (next: CustomLaunchEntry[]) => {
+    setCustomLaunches(next);
+    saveCustomLaunches(next);
+  };
+
+  const submitCustomLaunch = () => {
+    const name = customName.trim();
+    const target = customTarget.trim();
+    if (!name || !target) {
+      return;
+    }
+    const { entries, added } = addCustomLaunch(customLaunches, {
+      name,
+      target,
+      args: customArgs.trim() || undefined,
+    });
+    if (!added) {
+      return;
+    }
+    commitCustomLaunches(entries);
+    setCustomName("");
+    setCustomTarget("");
+    setCustomArgs("");
+  };
+
+  const handleRemoveCustomLaunch = (id: string) => {
+    commitCustomLaunches(removeCustomLaunch(customLaunches, id));
   };
 
   const copyPath = async (text: string) => {
@@ -992,12 +1114,87 @@ export function LauncherWindow({
               <div className="lunac-launcher__settings-view" data-testid="launcher-settings">
                 {settingsContent ?? "全局设置"}
               </div>
+            ) : customLaunchOpen ? (
+              <div
+                className="lunac-launcher__custom-view"
+                data-testid="launcher-custom-launch"
+                aria-label="自定义启动"
+              >
+                <div className="lunac-custom-launch__form">
+                  <input
+                    className="lunac-custom-launch__input"
+                    aria-label="名称"
+                    placeholder="名称"
+                    value={customName}
+                    onChange={(event) => setCustomName(event.target.value)}
+                  />
+                  <input
+                    className="lunac-custom-launch__input"
+                    aria-label="目标路径或命令"
+                    placeholder="目标路径或命令"
+                    value={customTarget}
+                    onChange={(event) => setCustomTarget(event.target.value)}
+                  />
+                  <input
+                    className="lunac-custom-launch__input"
+                    aria-label="参数（可选）"
+                    placeholder="参数（可选）"
+                    value={customArgs}
+                    onChange={(event) => setCustomArgs(event.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="lunac-custom-launch__add"
+                    disabled={!customName.trim() || !customTarget.trim()}
+                    onClick={submitCustomLaunch}
+                  >
+                    新增
+                  </button>
+                </div>
+                <div className="lunac-custom-launch__list">
+                  {customLaunches.length === 0 ? (
+                    <p className="lunac-custom-launch__empty">
+                      还没有自定义启动项。填写名称与目标后点「新增」，之后在主搜索里输入名称即可直接启动。
+                    </p>
+                  ) : (
+                    customLaunches.map((entry) => (
+                      <div
+                        key={entry.id}
+                        className="lunac-custom-launch__row"
+                        data-testid="launcher-custom-launch-row"
+                      >
+                        <span className="lunac-custom-launch__name">{entry.name}</span>
+                        <span className="lunac-custom-launch__target" title={entry.target}>
+                          {entry.args ? `${entry.target} ${entry.args}` : entry.target}
+                        </span>
+                        <button
+                          type="button"
+                          className="lunac-custom-launch__action"
+                          onClick={() => launchCustom(entry)}
+                        >
+                          启动
+                        </button>
+                        <button
+                          type="button"
+                          className="lunac-custom-launch__action"
+                          onClick={() => handleRemoveCustomLaunch(entry.id)}
+                        >
+                          删除
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
             ) : (
               <div
                 className="lunac-launcher__split"
                 data-detailed={detailedSearch ? "true" : "false"}
               >
-                <div className="lunac-launcher__results-scroll">
+                <div
+                  className="lunac-launcher__results-scroll"
+                  data-backdrop={hasBackdropPicture ? "picture" : "solid"}
+                >
                   <ThemedBackdrop
                     className="lunac-themed-backdrop--launcher-results"
                     scope="launcher-results"
@@ -1015,6 +1212,11 @@ export function LauncherWindow({
                     }}
                     onActivate={(item) => {
                       setLaunchPulse((count) => count + 1);
+                      // 批次 1：自定义启动条目与内置面板行交给同一条分支处理，
+                      // 不能漏给宿主当普通路径启动（那样带参数的命令会被丢掉）。
+                      if (activateCustomRow(item)) {
+                        return;
+                      }
                       onActivateResult?.(item);
                       // Item 3: click / double-click launch dismisses the launcher.
                       if (
@@ -1035,6 +1237,9 @@ export function LauncherWindow({
                   <ResultDetailPane
                     result={selectedResult ?? null}
                     onOpen={(item) => {
+                      if (activateCustomRow(item)) {
+                        return;
+                      }
                       onActivateResult?.(item);
                       // Item 3: the detailed preview 打开 button dismisses too.
                       leaveLauncher();

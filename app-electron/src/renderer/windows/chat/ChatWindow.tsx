@@ -32,6 +32,7 @@ import { AdvisoryHeaderPill } from "./AdvisoryHeaderPill";
 import { ApprovalDock, type ApprovalRequest } from "./ApprovalDock";
 import {
   ChatInputCard,
+  CoreModePill,
   type ChatInputCardProps,
   type QuoteChip,
 } from "./ChatInputCard";
@@ -469,6 +470,14 @@ export function ChatWindow({
       ) : (
         <span className="lunac-chat-window__ai-label">AI 助手</span>
       )}
+      {/* 批次 1：内核胶囊从输入卡工具栏迁到顶栏左侧，紧挨 `AI 助手`。 */}
+      <CoreModePill
+        coreMode={inputProps?.coreMode}
+        onCoreModeChange={inputProps?.onCoreModeChange}
+        effectiveCoreMode={inputProps?.effectiveCoreMode ?? "clean_core"}
+        coreToolCount={inputProps?.coreToolCount}
+        coreSwitched={inputProps?.coreSwitched ?? coreSwitched}
+      />
     </div>
   );
 
