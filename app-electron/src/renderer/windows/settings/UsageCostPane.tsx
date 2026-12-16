@@ -46,8 +46,8 @@ export interface UsageCostPaneProps {
   onRangeChange?: (range: UsageRange) => void;
   modelFilter?: string;
   onModelFilterChange?: (model: string) => void;
+  /** 合并后的单一「更新价格」入口（静默子 Agent 联网核对官方定价）。 */
   onUpdatePricing?: () => void | Promise<void>;
-  onAgentPricing?: () => void | Promise<void>;
   onOpenPricing?: () => void;
 }
 
@@ -65,6 +65,13 @@ const RANGES: ReadonlyArray<{ id: UsageRange; label: string }> = [
 ];
 
 const EMPTY_DAYS: UsageDay[] = [];
+
+/** 更新小弹窗的三个阶段。 */
+const UPDATE_STAGES: ReadonlyArray<string> = [
+  "扫描已配置模型",
+  "静默子 Agent 联网核对官方定价",
+  "写入 pricing.json",
+];
 
 function asNumber(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
@@ -126,6 +133,10 @@ function formatMoney(value: number): string {
   return `¥${value.toFixed(2)}`;
 }
 
+function formatUnitPrice(value: number): string {
+  return `¥${value.toFixed(2)}`;
+}
+
 export function UsageCostPane({
   days = EMPTY_DAYS,
   pricing = {},
@@ -134,12 +145,13 @@ export function UsageCostPane({
   modelFilter = "",
   onModelFilterChange,
   onUpdatePricing,
-  onAgentPricing,
   onOpenPricing,
 }: UsageCostPaneProps) {
   const [internalRange, setInternalRange] = useState<UsageRange>("today");
   const [updating, setUpdating] = useState(false);
-  const [message, setMessage] = useState("");
+  const [updateOpen, setUpdateOpen] = useState(false);
+  const [stage, setStage] = useState(0);
+  const [updateError, setUpdateError] = useState("");
   const [modelOpen, setModelOpen] = useState(false);
   const modelRef = useRef<HTMLDivElement | null>(null);
   const activeRange = range ?? internalRange;
@@ -227,22 +239,42 @@ export function UsageCostPane({
     onRangeChange?.(next);
   };
 
-  const runUpdate = async (agent: boolean) => {
+  /**
+   * 点「更新价格」：弹出跟随式小弹窗，后台静默跑完（关掉弹窗也照样跑完），
+   * 结束后明细保留供查看。
+   */
+  const runUpdate = async () => {
+    if (updating) {
+      setUpdateOpen(true);
+      return;
+    }
+    setUpdateOpen(true);
+    setUpdateError("");
+    setStage(0);
     setUpdating(true);
-    setMessage("");
     try {
-      if (agent) {
-        await onAgentPricing?.();
-      } else {
-        await onUpdatePricing?.();
-      }
-      setMessage("价格更新已提交");
+      await onUpdatePricing?.();
+      setStage(UPDATE_STAGES.length);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "价格更新失败");
+      setUpdateError(error instanceof Error ? error.message : "更新失败");
+      setStage(0);
     } finally {
       setUpdating(false);
     }
   };
+
+  // 阶段进度条：更新中按阶段推进，完成后三格全亮。
+  useEffect(() => {
+    if (!updating) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setStage((current) => (current < UPDATE_STAGES.length - 1 ? current + 1 : current));
+    }, 1200);
+    return () => window.clearInterval(timer);
+  }, [updating]);
+
+  const priceDetailRows = Object.entries(pricingRows);
 
   return (
     <section className="lunac-settings-pane" aria-label="用量与成本">
@@ -265,15 +297,12 @@ export function UsageCostPane({
             <ul className="lunac-dropdown__menu" role="listbox" aria-label="模型筛选">
               {["", ...models].map((model) => {
                 const label = model || "全部模型";
-                const active = model === modelFilter;
                 return (
                   <li
                     key={label}
                     role="option"
-                    aria-selected={active}
-                    tabIndex={0}
+                    aria-selected={modelFilter === model}
                     className="lunac-dropdown__option"
-                    data-active={active ? "true" : "false"}
                     onClick={() => {
                       onModelFilterChange?.(model);
                       setModelOpen(false);
@@ -294,27 +323,121 @@ export function UsageCostPane({
           ) : null}
         </div>
         <span className="lunac-settings-badge lunac-settings-badge--ok">
-          价格表已就绪 {priceCount} 个模型
+          {priceCount} 个模型
         </span>
-        <button type="button" className="lunac-settings-button" onClick={onOpenPricing}>
+        <button
+          type="button"
+          className="lunac-settings-button"
+          data-testid="usage-open-pricing"
+          onClick={onOpenPricing}
+        >
           打开 pricing.json
         </button>
-        <button
-          type="button"
-          className="lunac-settings-button"
-          disabled={updating}
-          onClick={() => void runUpdate(false)}
-        >
-          更新价格（静默）
-        </button>
-        <button
-          type="button"
-          className="lunac-settings-button"
-          disabled={updating}
-          onClick={() => void runUpdate(true)}
-        >
-          更新价格（让 agent 抓官方定价页）
-        </button>
+        <span className="lunac-usage-update-anchor">
+          <button
+            type="button"
+            className="lunac-settings-button"
+            data-testid="usage-update-pricing"
+            aria-haspopup="dialog"
+            aria-expanded={updateOpen}
+            data-active={updateOpen ? "true" : "false"}
+            disabled={updating}
+            onClick={() => void runUpdate()}
+          >
+            {updating ? "更新中…" : "更新价格"}
+          </button>
+
+          {updateOpen ? (
+            <div className="lunac-usage-pop" role="dialog" aria-label="更新模型价格">
+              <header className="lunac-usage-pop__head">
+                <span
+                  className="lunac-usage-pop__dot"
+                  data-state={updating ? "busy" : updateError ? "error" : "idle"}
+                  aria-hidden="true"
+                />
+                <span className="lunac-usage-pop__title">更新模型价格</span>
+                <span className="lunac-settings-pane__spacer" />
+                <button
+                  type="button"
+                  className="lunac-usage-pop__close"
+                  aria-label="关闭更新面板"
+                  title="关闭"
+                  onClick={() => setUpdateOpen(false)}
+                >
+                  <svg
+                    width="12"
+                    height="12"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M6 6l12 12" />
+                    <path d="M18 6L6 18" />
+                  </svg>
+                </button>
+              </header>
+
+              <ol className="lunac-usage-pop__stages" aria-label="更新阶段">
+                {UPDATE_STAGES.map((label, index) => (
+                  <li
+                    key={label}
+                    className="lunac-usage-pop__stage"
+                    data-done={index < stage ? "true" : "false"}
+                    data-active={index === stage && updating ? "true" : "false"}
+                  >
+                    <span className="lunac-usage-pop__stage-index">{index + 1}</span>
+                    <span className="lunac-usage-pop__stage-label">{label}</span>
+                  </li>
+                ))}
+              </ol>
+
+              {updateError ? (
+                <p className="lunac-usage-pop__error" role="alert">
+                  {updateError}
+                </p>
+              ) : null}
+
+              <div className="lunac-usage-pop__table-wrap">
+                <table className="lunac-usage-pop__table">
+                  <thead>
+                    <tr>
+                      <th>模型</th>
+                      <th>输入</th>
+                      <th>缓存命中</th>
+                      <th>输出</th>
+                      <th>状态</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {priceDetailRows.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="lunac-usage-pop__empty">
+                          {updating ? "等待返回价格…" : "还没有价格数据"}
+                        </td>
+                      </tr>
+                    ) : (
+                      priceDetailRows.map(([name, price]) => (
+                        <tr key={name}>
+                          <td className="lunac-usage-pop__model">{name}</td>
+                          <td>{formatUnitPrice(price.input)}</td>
+                          <td>{formatUnitPrice(price.cache_read)}</td>
+                          <td>{formatUnitPrice(price.output)}</td>
+                          <td className="lunac-usage-pop__status">
+                            {updating ? "核对中" : "已写入"}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          ) : null}
+        </span>
         <span className="lunac-settings-pane__spacer" />
         <div className="lunac-usage-range" role="group" aria-label="时间范围">
           {RANGES.map((entry) => (
@@ -353,15 +476,17 @@ export function UsageCostPane({
         <div className="lunac-usage-kpi" role="region" aria-label="估算成本">
           <span className="lunac-usage-kpi__label">估算成本</span>
           <span className="lunac-usage-kpi__value">{formatMoney(totals.cost)}</span>
-          <span className="lunac-usage-kpi__hint">按 pricing.json 计算</span>
+          <span className="lunac-usage-kpi__hint">
+            按 {priceCount} 个模型价计算
+          </span>
         </div>
       </div>
 
-      <div className="lunac-usage-table-wrap">
-        <table className="lunac-usage-table">
+      <div className="lunac-usage-table">
+        <table>
           <thead>
             <tr>
-              <th>时间</th>
+              <th>日期</th>
               <th>请求</th>
               <th>命中率</th>
               <th>命中 / 未命中</th>
@@ -433,11 +558,6 @@ export function UsageCostPane({
           </tfoot>
         </table>
       </div>
-
-      <p className="lunac-settings-note">
-        价格表 {pricing.path ?? "config/pricing.json"}
-        {message ? <span className="lunac-usage-message"> · {message}</span> : null}
-      </p>
     </section>
   );
 }

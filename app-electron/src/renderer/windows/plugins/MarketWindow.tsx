@@ -9,14 +9,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { daemonGetJson, daemonPostJson } from "../../api/daemonBridge";
 import {
   MarketDownloadRing,
-  formatByteSize,
   percentText,
   useMarketInstallProgress,
 } from "../../components/MarketDownloadRing";
 
 // One implementation of the byte / percentage formatting lives in
 // `MarketDownloadRing`; re-exported here for existing call sites and tests.
-export { formatByteSize, percentText };
+export { formatByteSize, percentText } from "../../components/MarketDownloadRing";
 
 export type MarketTab = "plugins" | "sources";
 export type MarketFilter = "all" | "installed" | "available";
@@ -355,6 +354,7 @@ export function MarketWindow({
 }: MarketWindowProps) {
   const [tab, setTab] = useState<MarketTab>(initialTab);
   const [filter, setFilter] = useState<MarketFilter>("all");
+  const [registryOpen, setRegistryOpen] = useState(false);
   const controlled =
     externalIndex !== undefined ||
     externalInstalled !== undefined ||
@@ -540,48 +540,6 @@ export function MarketWindow({
   const pendingFor = (row: MarketRow): PendingDownload | undefined =>
     pending.find((item) => (item.id && item.id === row.id) || (row.url && item.url === row.url));
 
-  /**
-   * The row currently streaming bytes (standalone live snapshot), so the ring
-   * renders on that row's right-hand side instead of a page-wide progress bar.
-   */
-  const streaming = shownProgress.active
-    ? rows.find((row) => row.id === shownProgress.id) ?? null
-    : null;
-
-  /** Live bytes for one row: the daemon snapshot wins over stale `pending`.
-   */
-  const downloadRingFor = (row: MarketRow) => {
-    const liveItem = streaming && streaming.id === row.id ? shownProgress : null;
-    const item = pendingFor(row);
-    if (liveItem) {
-      return (
-        <MarketDownloadRing
-          label={row.name}
-          downloaded={liveItem.downloaded}
-          total={liveItem.total}
-          paused={liveItem.paused}
-          speed={live.speed}
-          onPauseChange={(next) => togglePause(next)}
-          onCancel={() => requestCancel()}
-        />
-      );
-    }
-    if (item) {
-      return (
-        <MarketDownloadRing
-          label={row.name}
-          downloaded={item.downloaded}
-          total={item.total ?? 0}
-          paused={shownProgress.paused}
-          speed={live.speed}
-          onPauseChange={(next) => togglePause(next)}
-          onCancel={() => requestCancel()}
-        />
-      );
-    }
-    return null;
-  };
-
   /** Pause / resume: the controlled prop wins, standalone posts to the daemon. */
   const togglePause = (paused: boolean) => {
     if (onPause) {
@@ -605,6 +563,34 @@ export function MarketWindow({
       void live.cancel();
     }
   };
+
+  /**
+   * Every active download (the live snapshot, even for a background dependency
+   * like `convert`, plus every resumable pending item) always renders as a
+   * `MarketDownloadRing` — never as a plain text row.
+   */
+  const activeDownloads = (() => {
+    if (shownProgress.active) {
+      return [
+        {
+          id: shownProgress.id || shownProgress.phase || "active",
+          title: progressTitle(shownProgress),
+          who: shownProgress.id || shownProgress.phase,
+          downloaded: shownProgress.downloaded,
+          total: shownProgress.total,
+          paused: shownProgress.paused,
+        },
+      ];
+    }
+    return pending.map((item) => ({
+      id: item.id || item.url,
+      title: "下载",
+      who: item.id || item.url,
+      downloaded: item.downloaded,
+      total: item.total ?? 0,
+      paused: shownProgress.paused,
+    }));
+  })();
 
   const rescan = () => {
     onRescan?.();
@@ -794,9 +780,6 @@ export function MarketWindow({
       });
   };
 
-  const progressPercent = percentText(shownProgress.total, shownProgress.downloaded);
-  const progressWho = shownProgress.id || shownProgress.phase;
-
   return (
     <section
       className={embedded ? "lunac-market lunac-market--embedded" : "lunac-market"}
@@ -809,9 +792,6 @@ export function MarketWindow({
           已装 {rows.filter((row) => row.installed && !row.builtin).length}
         </span>
         <span className="lunac-settings-pane__spacer" />
-        <button type="button" className="lunac-settings-button" onClick={rescan}>
-          重新扫描
-        </button>
         {onClose ? (
           <button
             type="button"
@@ -856,43 +836,116 @@ export function MarketWindow({
 
       {tab === "plugins" ? (
         <div className="lunac-market__body">
-          <div className="lunac-market__location">
-            <span>插件装在</span>
-            <code>{installedDir || "<data>/plugins/<id>"}</code>
-          </div>
-          <div className="lunac-settings-hint">装谁 = 信任谁。</div>
-
-          {shownProgress.active ? (
-            <div className="lunac-market__progress-head" role="group" aria-label="安装进度">
-              <span>
-                {progressTitle(shownProgress)} · {progressWho} ·{" "}
-                {shownProgress.paused ? "已暂停" : progressPercent || "下载中"} ·{" "}
-                {formatByteSize(shownProgress.downloaded)}
-                {shownProgress.total > 0 ? ` / ${formatByteSize(shownProgress.total)}` : ""}
-              </span>
-              <span className="lunac-settings-pane__spacer" />
-              {/* Controlled hosts (launcher / tests) drive pause & cancel through
-                  props; every other caller uses the ring's own controls. */}
-              {externalProgress !== undefined ? (
-                <>
-              <button
-                type="button"
-                className="lunac-settings-button"
-                onClick={() => togglePause(!shownProgress.paused)}
-              >
-                {shownProgress.paused ? "继续" : "暂停"}
-              </button>
-              <button
-                type="button"
-                className="lunac-settings-button"
-                onClick={() => requestCancel()}
-              >
-                取消
-              </button>
-                </>
-              ) : null}
+          <div className="lunac-market__toolbar">
+            <div className="lunac-market__filters" role="group" aria-label="插件筛选">
+              {(
+                [
+                  ["all", "全部"],
+                  ["installed", "已安装"],
+                  ["available", "可安装"],
+                ] as Array<[MarketFilter, string]>
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className="lunac-market__pill"
+                  data-active={filter === key ? "true" : "false"}
+                  aria-pressed={filter === key}
+                  onClick={() => setFilter(key)}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
+            <span className="lunac-settings-pane__spacer" />
+            {loading ? <span className="lunac-settings-hint">加载中…</span> : null}
+            <button type="button" className="lunac-settings-button" onClick={rescan}>
+              重新扫描
+            </button>
+            <button
+              type="button"
+              className="lunac-settings-button"
+              data-testid="market-registry-toggle"
+              aria-expanded={registryOpen}
+              data-active={registryOpen ? "true" : "false"}
+              onClick={() => setRegistryOpen((open) => !open)}
+            >
+              镜像源
+            </button>
+          </div>
+
+          {registryOpen ? (
+            <section className="lunac-market__drawer" aria-label="市场源">
+              <label className="lunac-market__field">
+                <span>索引地址</span>
+                <input
+                  aria-label="索引地址"
+                  value={indexUrl}
+                  placeholder="https://raw.githubusercontent.com/.../index.json"
+                  onChange={(event) => setIndexUrl(event.target.value)}
+                />
+              </label>
+              <label className="lunac-market__field">
+                <span>镜像前缀</span>
+                <textarea
+                  aria-label="镜像前缀"
+                  rows={3}
+                  value={mirrors}
+                  placeholder="https://mirror.example.com/"
+                  onChange={(event) => setMirrors(event.target.value)}
+                />
+              </label>
+              <div className="lunac-settings-inline">
+                <label className="lunac-market__check">
+                  <input
+                    type="checkbox"
+                    checked={builtinPrefixes}
+                    onChange={(event) => setBuiltinPrefixes(event.target.checked)}
+                  />
+                  内置加速器
+                </label>
+                <label className="lunac-market__check">
+                  <input
+                    type="checkbox"
+                    checked={jsdelivr}
+                    onChange={(event) => setJsdelivr(event.target.checked)}
+                  />
+                  jsDelivr 回退
+                </label>
+                <span className="lunac-settings-pane__spacer" />
+                <button type="button" className="lunac-settings-button" onClick={saveRegistry}>
+                  保存市场源
+                </button>
+              </div>
+              <div className="lunac-market__location">
+                <span>安装目录</span>
+                <code>{installedDir || "<data>/plugins/<id>"}</code>
+              </div>
+              {registryNotice ? <div className="lunac-settings-hint">{registryNotice}</div> : null}
+            </section>
           ) : null}
+
+          {activeDownloads.map((item) => (
+            <div
+              key={item.id}
+              className="lunac-market__download"
+              role="group"
+              aria-label={`${item.title} ${item.who}`}
+            >
+              <span className="lunac-market__download-title">{item.title}</span>
+              <span className="lunac-market__download-who">{item.who}</span>
+              <span className="lunac-settings-pane__spacer" />
+              <MarketDownloadRing
+                label={item.who}
+                downloaded={item.downloaded}
+                total={item.total}
+                paused={item.paused}
+                speed={live.speed}
+                onPauseChange={(next) => togglePause(next)}
+                onCancel={() => requestCancel()}
+              />
+            </div>
+          ))}
 
           {shownProgress.error ? (
             <div className="lunac-market__message" style={{ color: "var(--lunac-danger)" }}>
@@ -904,33 +957,9 @@ export function MarketWindow({
 
           {!shownProgress.active && pending.length > 0 ? (
             <div className="lunac-market__pending">
-              有未完成的下载：
-              {pending.map((item) => item.id || item.url).join("、")} ——
-              点「继续下载」接着下（重启不丢）
+              有未完成的下载：{pending.map((item) => item.id || item.url).join("、")}
             </div>
           ) : null}
-
-          <div className="lunac-market__filters" role="group" aria-label="插件筛选">
-            {(
-              [
-                ["all", "全部"],
-                ["installed", "已安装"],
-                ["available", "可安装"],
-              ] as Array<[MarketFilter, string]>
-            ).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                className="lunac-settings-button"
-                data-active={filter === key ? "true" : "false"}
-                onClick={() => setFilter(key)}
-              >
-                {label}
-              </button>
-            ))}
-            <span className="lunac-settings-pane__spacer" />
-            {loading ? <span className="lunac-settings-hint">正在加载…</span> : null}
-          </div>
 
           {visible.length === 0 ? (
             <div className="lunac-settings-empty">市场里还没有可安装的插件</div>
@@ -988,7 +1017,6 @@ export function MarketWindow({
                       {activeBusyId === row.id ? (
                         <span className="lunac-settings-hint">处理中…</span>
                       ) : null}
-                      {downloadRingFor(row)}
                       {!row.builtin && row.url ? (
                         <button
                           type="button"
@@ -1034,64 +1062,9 @@ export function MarketWindow({
             </ul>
           )}
 
-          <div className="lunac-market__rescan">
-            <button type="button" className="lunac-settings-button" onClick={rescan}>
-              重新扫描市场
-            </button>
-          </div>
-
-          <section className="lunac-settings-section" aria-label="市场源">
-            <h3>市场源</h3>
-            <label className="lunac-market__field">
-              <span>索引地址（留空 = 用内置默认）</span>
-              <input
-                aria-label="索引地址"
-                value={indexUrl}
-                placeholder="https://raw.githubusercontent.com/.../index.json"
-                onChange={(event) => setIndexUrl(event.target.value)}
-              />
-            </label>
-            <label className="lunac-market__field">
-              <span>镜像前缀（每行一个，按顺序尝试）</span>
-              <textarea
-                aria-label="镜像前缀"
-                rows={3}
-                value={mirrors}
-                placeholder="https://mirror.example.com/"
-                onChange={(event) => setMirrors(event.target.value)}
-              />
-            </label>
-            <div className="lunac-settings-inline">
-              <label className="lunac-market__check">
-                <input
-                  type="checkbox"
-                  checked={builtinPrefixes}
-                  onChange={(event) => setBuiltinPrefixes(event.target.checked)}
-                />
-                内置 GitHub 加速器
-              </label>
-              <label className="lunac-market__check">
-                <input
-                  type="checkbox"
-                  checked={jsdelivr}
-                  onChange={(event) => setJsdelivr(event.target.checked)}
-                />
-                jsDelivr 自动回退
-              </label>
-              <span className="lunac-settings-pane__spacer" />
-              <button type="button" className="lunac-settings-button" onClick={saveRegistry}>
-                保存市场源
-              </button>
-            </div>
-            {registryNotice ? <div className="lunac-settings-hint">{registryNotice}</div> : null}
-          </section>
         </div>
       ) : (
         <div className="lunac-market__body">
-          <div className="lunac-settings-hint">
-            资源来源存放在 ModuleData/resource-hub/sources；装谁 = 信任谁。
-          </div>
-
           {sources.length === 0 ? (
             <div className="lunac-settings-empty">还没有导入任何资源来源</div>
           ) : (

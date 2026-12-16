@@ -134,8 +134,10 @@ describe("MarketWindow", () => {
         onRuntime={onRuntime}
       />,
     );
+    // 首屏只留一行工具栏：安装路径 / 市场源默认收起。
+    expect(screen.queryByText("D:/data/plugins")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "镜像源" }));
     expect(screen.getByText("D:/data/plugins")).toBeTruthy();
-    expect(screen.getByText("装谁 = 信任谁。")).toBeTruthy();
     expect(screen.getByText(/builtin note｜内置/)).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "可安装" }));
@@ -181,10 +183,14 @@ describe("MarketWindow", () => {
         onCancel={onCancel}
       />,
     );
-    expect(screen.getByText(/依赖 2\/3 · demo · 50% · 1\.0 MB \/ 2\.0 MB/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "暂停" }));
+    // 活跃下载固定渲染环形进度控件，而不是纯文字行。
+    expect(screen.getByText("依赖 2/3")).toBeTruthy();
+    expect(screen.getByRole("group", { name: "demo进度" })).toBeTruthy();
+    expect(screen.getByText("50%")).toBeTruthy();
+    expect(screen.getByText("1.0 MB / 2.0 MB")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "暂停 demo" }));
     expect(onPause).toHaveBeenCalledWith(true);
-    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    fireEvent.click(screen.getByRole("button", { name: "取消 demo" }));
     expect(onCancel).toHaveBeenCalledTimes(1);
 
     rerender(
@@ -202,7 +208,7 @@ describe("MarketWindow", () => {
         onPause={onPause}
       />,
     );
-    expect(screen.getByText(/已暂停/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "继续 demo" })).toBeTruthy();
 
     rerender(
       <MarketWindow
@@ -213,6 +219,7 @@ describe("MarketWindow", () => {
       />,
     );
     expect(screen.getByText(/有未完成的下载：demo/)).toBeTruthy();
+    expect(screen.getByRole("group", { name: "demo进度" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "继续下载 (50%)" }));
     expect(onInstall).toHaveBeenCalled();
     expect(onInstall.mock.calls[0][0].id).toBe("demo");
@@ -222,6 +229,7 @@ describe("MarketWindow", () => {
     const onSaveRegistry = vi.fn();
     const onRescan = vi.fn();
     render(<MarketWindow onSaveRegistry={onSaveRegistry} onRescan={onRescan} />);
+    fireEvent.click(screen.getByRole("button", { name: "镜像源" }));
     fireEvent.change(screen.getByLabelText("索引地址"), {
       target: { value: "http://example.com/index.json" },
     });
@@ -235,7 +243,7 @@ describe("MarketWindow", () => {
     fireEvent.change(screen.getByLabelText("镜像前缀"), {
       target: { value: "https://m.example.com/\nhttps://n.example.com/" },
     });
-    fireEvent.click(screen.getByLabelText("jsDelivr 自动回退"));
+    fireEvent.click(screen.getByLabelText("jsDelivr 回退"));
     fireEvent.click(screen.getByRole("button", { name: "保存市场源" }));
     expect(onSaveRegistry).toHaveBeenCalledWith({
       indexUrl: "https://example.com/index.json",

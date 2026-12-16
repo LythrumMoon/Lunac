@@ -1,18 +1,26 @@
 /**
- * Appearance pane (EM-16): theme overrides with a WCAG >= 4.5:1 guard, a live
- * mini preview, background image picker and one-click reset.
+ * Appearance pane (EM-16): the standalone theme editor's two-column layout
+ * embedded straight into 「设置 → 风格」.
+ *
+ * Left column is the live immersive preview of the three surfaces that carry the
+ * backdrop (launcher results / Music / AI chat); right column holds the
+ * background picture, frosted-glass blur, backdrop opacity, the five semantic
+ * colour cards and the pixel-mascot switch.
  */
 
-import { useRef, useState, type ChangeEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
 
+import { ThemedBackdrop, useBackdropSettings } from "../../components/ThemedBackdrop";
 import {
   readMascotMode,
   writeMascotMode,
   type MascotMode,
 } from "../launcher/CatMascot";
 import {
+  BACKGROUND_BLUR_DEFAULT,
   BACKGROUND_BLUR_MAX,
   BACKGROUND_BLUR_MIN,
+  BACKGROUND_OPACITY_DEFAULT,
   BACKGROUND_OPACITY_MAX,
   BACKGROUND_OPACITY_MIN,
   resolveTheme,
@@ -22,11 +30,18 @@ import {
 } from "../../stores/themeStore";
 import { contrastRatio } from "../../utils/contrast";
 
+export type PreviewScene = "launcher" | "music" | "chat";
+
+export const PREVIEW_SCENES: Array<{ id: PreviewScene; label: string }> = [
+  { id: "launcher", label: "主搜索结果区" },
+  { id: "music", label: "音乐插件" },
+  { id: "chat", label: "AI 插件" },
+];
+
 export interface AppearancePaneProps {
   initialOverrides?: ThemeOverrides;
   backgroundImage?: string | null;
-  onPickBackground?: () => void;
-  onClearBackground?: () => void;
+  initialScene?: PreviewScene;
   onChange?: (tokens: ThemeTokens, adjusted: string[]) => void;
   onReset?: () => void;
 }
@@ -39,29 +54,39 @@ const COLOR_FIELDS: Array<{ key: keyof ThemeTokens; label: string }> = [
   { key: "text", label: "正文文字" },
 ];
 
+const HEX_PATTERN = /^#[0-9a-f]{6}$/i;
+
 export function AppearancePane({
   initialOverrides = {},
   backgroundImage = null,
-  onPickBackground,
-  onClearBackground,
+  initialScene = "launcher",
   onChange,
   onReset,
 }: AppearancePaneProps) {
-  const [overrides, setOverrides] = useState<ThemeOverrides>(initialOverrides);
-  const [image, setImage] = useState(backgroundImage ?? themeStore.backgroundImage);
-  const [blur, setBlur] = useState(() => themeStore.backgroundBlur);
-  const [opacity, setOpacity] = useState(() => themeStore.backgroundOpacity);
+  const seed = useRef<ThemeOverrides>(initialOverrides);
+  const [overrides, setOverrides] = useState<ThemeOverrides>(() => ({
+    ...themeStore.customOverrides,
+    ...initialOverrides,
+  }));
+  const [scene, setScene] = useState<PreviewScene>(initialScene);
+  const [localImage, setLocalImage] = useState<string | null>(backgroundImage);
   const [mascotMode, setMascotMode] = useState<MascotMode>(() => readMascotMode());
-  const backgroundInput = useRef<HTMLInputElement>(null);
+  const background = useBackdropSettings();
+  const fileInput = useRef<HTMLInputElement>(null);
   const resolved = resolveTheme(overrides);
+  const tokens = resolved.tokens;
+  const image = localImage ?? background.image;
+  const hasImage = Boolean(image);
 
-  const pickBackground = () => {
-    if (onPickBackground) {
-      onPickBackground();
-      return;
-    }
-    backgroundInput.current?.click();
-  };
+  // Adopt what another window already saved, keeping the prop seed as baseline.
+  useEffect(() => {
+    const sync = () => {
+      setOverrides({ ...seed.current, ...themeStore.customOverrides });
+    };
+    return themeStore.subscribe(sync);
+  }, []);
+
+  const pickBackground = () => fileInput.current?.click();
 
   const readBackgroundFile = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -74,26 +99,47 @@ export function AppearancePane({
       if (typeof reader.result !== "string") {
         return;
       }
-      setImage(reader.result);
+      setLocalImage(reader.result);
       themeStore.setBackgroundImage(reader.result);
     };
     reader.readAsDataURL(file);
   };
 
+  const clearBackground = () => {
+    setLocalImage(null);
+    themeStore.setBackgroundImage(null);
+  };
+
   const update = (key: keyof ThemeTokens, value: string) => {
-    if (!/^#[0-9a-f]{6}$/i.test(value.trim())) {
+    const next = value.trim().toLowerCase();
+    if (!HEX_PATTERN.test(next)) {
       return;
     }
-    const next = { ...overrides, [key]: value.trim().toLowerCase() };
+    const patch = { ...overrides, [key]: next };
+    setOverrides(patch);
+    const stored: ThemeOverrides = {};
+    stored[key] = next;
+    themeStore.setOverrides(stored);
+    const result = resolveTheme(patch);
+    onChange?.(result.tokens, result.adjusted);
+  };
+
+  const resetToken = (key: keyof ThemeTokens) => {
+    themeStore.resetToken(key);
+    const next: ThemeOverrides = { ...seed.current };
+    delete next[key];
     setOverrides(next);
     const result = resolveTheme(next);
     onChange?.(result.tokens, result.adjusted);
   };
 
-  const reset = () => {
-    setOverrides({});
-    setImage(null);
+  const resetAll = () => {
+    themeStore.reset();
     themeStore.setBackgroundImage(null);
+    themeStore.setBackgroundBlur(BACKGROUND_BLUR_DEFAULT);
+    themeStore.setBackgroundOpacity(BACKGROUND_OPACITY_DEFAULT);
+    setLocalImage(null);
+    setOverrides({});
     const result = resolveTheme({});
     onChange?.(result.tokens, []);
     onReset?.();
@@ -101,199 +147,293 @@ export function AppearancePane({
 
   return (
     <section className="lunac-appearance-pane" aria-label="风格">
-      <header className="lunac-settings-pane__head">
-        <h2>风格</h2>
-        <span className="lunac-settings-pane__spacer" />
-        <button
-          type="button"
-          className="lunac-settings-button"
-          data-testid="appearance-open-theme-editor"
-          onClick={() => {
-            void window.lunac?.openWindow("theme-editor")?.catch(() => undefined);
-          }}
-        >
-          打开独立风格自定义窗口
-        </button>
-        <button type="button" className="lunac-settings-button" onClick={reset}>
-          恢复默认主题
-        </button>
-      </header>
-
-      <div className="lunac-settings-pane__body">
-        <section className="lunac-settings-section">
-          <h3>背景图</h3>
-          <div className="lunac-appearance-pane__background">
-            {image ? (
-              <img src={image} alt="背景预览" data-testid="appearance-background" />
-            ) : (
-              <span className="lunac-appearance-pane__no-background">未选择背景图</span>
-            )}
-            <span className="lunac-settings-pane__spacer" />
-            <input
-              ref={backgroundInput}
-              type="file"
-              accept="image/*"
-              aria-label="选择背景图片文件"
-              hidden
-              onChange={readBackgroundFile}
-            />
-            <button
-              type="button"
-              className="lunac-settings-button"
-              onClick={pickBackground}
-            >
-              选择图片
-            </button>
-            <button
-              type="button"
-              className="lunac-settings-button"
-              disabled={!image}
-              onClick={() => {
-                setImage(null);
-                themeStore.setBackgroundImage(null);
-                onClearBackground?.();
-              }}
-            >
-              清除
-            </button>
-          </div>
-          <div className="lunac-appearance-pane__tunables">
-            <label className="lunac-appearance-pane__tunable">
-              <span>毛玻璃强度</span>
-              <input
-                type="range"
-                aria-label="毛玻璃强度"
-                min={BACKGROUND_BLUR_MIN}
-                max={BACKGROUND_BLUR_MAX}
-                step={1}
-                value={blur}
-                onChange={(event) => {
-                  const next = Number(event.target.value);
-                  setBlur(next);
-                  themeStore.setBackgroundBlur(next);
-                }}
-              />
-              <span className="lunac-appearance-pane__tunable-value">{blur}px</span>
-            </label>
-            <label className="lunac-appearance-pane__tunable">
-              <span>背景透明度</span>
-              <input
-                type="range"
-                aria-label="背景透明度"
-                min={BACKGROUND_OPACITY_MIN * 100}
-                max={BACKGROUND_OPACITY_MAX * 100}
-                step={1}
-                value={Math.round(opacity * 100)}
-                onChange={(event) => {
-                  const next = Number(event.target.value) / 100;
-                  setOpacity(next);
-                  themeStore.setBackgroundOpacity(next);
-                }}
-              />
-              <span className="lunac-appearance-pane__tunable-value">
-                {Math.round(opacity * 100)}%
-              </span>
-            </label>
-          </div>
-        </section>
-
-        <section className="lunac-settings-section">
-          <h3>自定义颜色</h3>
-          <div className="lunac-appearance-pane__colors">
-            {COLOR_FIELDS.map((field) => (
-              <label key={field.key} className="lunac-appearance-pane__color">
-                <span>{field.label}</span>
-                <input
-                  type="color"
-                  aria-label={`${field.label}颜色`}
-                  value={resolved.tokens[field.key]}
-                  onChange={(event) => update(field.key, event.target.value)}
-                />
-                <input
-                  className="lunac-appearance-pane__hex"
-                  aria-label={`${field.label}色值`}
-                  defaultValue={resolved.tokens[field.key]}
-                  onBlur={(event) => update(field.key, event.target.value)}
-                />
-              </label>
-            ))}
-          </div>
-          {resolved.adjusted.length > 0 ? (
-            <p className="lunac-appearance-pane__guard" data-testid="contrast-guard-note">
-              已自动调整 {resolved.adjusted.join(" / ")} 以满足 4.5:1 对比度
-            </p>
-          ) : null}
-          <p className="lunac-appearance-pane__contrast">
-            正文对比度 {contrastRatio(resolved.tokens.text, resolved.tokens.surface).toFixed(2)}:1
-          </p>
-        </section>
-
-        <section className="lunac-settings-section">
-          <h3>实时预览</h3>
-          <div
-            className="lunac-appearance-pane__preview"
-            data-testid="appearance-preview"
-            style={{
-              background: resolved.tokens.background,
-              color: resolved.tokens.text,
-              borderColor: resolved.tokens.border,
-            }}
-          >
-            <div
-              className="lunac-appearance-pane__preview-nav"
-              style={{ background: resolved.tokens.surfaceNav }}
-            >
-              导航
-            </div>
-            <div
-              className="lunac-appearance-pane__preview-surface"
-              style={{ background: resolved.tokens.surface }}
-            >
-              正文内容
-            </div>
-            <div
-              className="lunac-appearance-pane__preview-raised"
-              style={{ background: resolved.tokens.surfaceRaised, color: resolved.tokens.text }}
-            >
-              抬起的输入卡
-            </div>
-            <span className="lunac-appearance-pane__preview-accent" style={{ color: resolved.tokens.accent }}>
-              强调链接
-            </span>
-          </div>
-        </section>
-
-        <section className="lunac-settings-group" aria-label="搜索栏挂件">
-          <div className="lunac-settings-group__title">搜索栏像素挂件</div>
-          <div className="lunac-settings-chips" role="radiogroup" aria-label="搜索栏挂件形态">
-            {(
-              [
-                { id: "off", label: "关闭" },
-                { id: "cat", label: "黑猫形态" },
-                { id: "neko-girl", label: "黑猫少女" },
-              ] as const
-            ).map((opt) => (
+      <div className="lunac-theme-editor__body">
+        <section className="lunac-theme-editor__left" aria-label="实时沉浸预览">
+          <div className="lunac-theme-editor__scenes" role="tablist" aria-label="预览场景">
+            {PREVIEW_SCENES.map((entry) => (
               <button
-                key={opt.id}
+                key={entry.id}
                 type="button"
-                role="radio"
-                aria-checked={mascotMode === opt.id}
-                className="lunac-settings-chip"
-                data-active={mascotMode === opt.id ? "true" : "false"}
-                onClick={() => {
-                  setMascotMode(opt.id);
-                  writeMascotMode(opt.id);
-                }}
+                role="tab"
+                aria-selected={scene === entry.id}
+                className="lunac-theme-editor__scene"
+                data-active={scene === entry.id ? "true" : "false"}
+                onClick={() => setScene(entry.id)}
               >
-                {opt.label}
+                {entry.label}
               </button>
             ))}
           </div>
-          <div className="lunac-settings-hint">
-            黑猫与黑猫少女共用 8 状态习性动画引擎，窗口隐藏时自动停帧（0% GPU）。
+
+          <div
+            className="lunac-theme-editor__canvas"
+            data-testid="appearance-preview"
+            data-scene={scene}
+            style={{
+              background: tokens.background,
+              color: tokens.text,
+              borderColor: tokens.border,
+            }}
+          >
+            <ThemedBackdrop className="lunac-themed-backdrop--preview" scope="preview" />
+            <div className="lunac-theme-editor__stage">
+              {scene === "launcher" ? (
+                <LauncherScene tokens={tokens} />
+              ) : scene === "music" ? (
+                <MusicScene tokens={tokens} />
+              ) : (
+                <ChatScene tokens={tokens} />
+              )}
+            </div>
           </div>
+
+          <p className="lunac-theme-editor__hint">
+            {hasImage
+              ? `毛玻璃 ${background.blur}px · 透明度 ${Math.round(background.opacity * 100)}%`
+              : "未选择背景图"}
+          </p>
+        </section>
+
+        <section className="lunac-theme-editor__right" aria-label="外观控制">
+          <div className="lunac-theme-editor__scroll">
+            <section className="lunac-settings-section">
+              <h3>背景图</h3>
+              <div className="lunac-theme-editor__background">
+                {image ? (
+                  <img
+                    className="lunac-theme-editor__thumb"
+                    src={image}
+                    alt="背景图缩略预览"
+                    data-testid="appearance-background"
+                  />
+                ) : (
+                  <span className="lunac-theme-editor__no-image">未选择背景图</span>
+                )}
+                <span className="lunac-settings-pane__spacer" />
+                <input
+                  ref={fileInput}
+                  type="file"
+                  accept="image/*"
+                  aria-label="选择背景图片文件"
+                  hidden
+                  onChange={readBackgroundFile}
+                />
+                <button type="button" className="lunac-settings-button" onClick={pickBackground}>
+                  选择图片
+                </button>
+                <button
+                  type="button"
+                  className="lunac-settings-button"
+                  disabled={!hasImage}
+                  onClick={clearBackground}
+                >
+                  清除
+                </button>
+              </div>
+            </section>
+
+            <section className="lunac-settings-section">
+              <h3>毛玻璃强度</h3>
+              <label className="lunac-theme-editor__slider">
+                <span>模糊半径</span>
+                <input
+                  type="range"
+                  aria-label="毛玻璃强度"
+                  min={BACKGROUND_BLUR_MIN}
+                  max={BACKGROUND_BLUR_MAX}
+                  step={1}
+                  value={background.blur}
+                  onChange={(event) => themeStore.setBackgroundBlur(Number(event.target.value))}
+                />
+                <span className="lunac-theme-editor__value">{background.blur}px</span>
+              </label>
+            </section>
+
+            <section className="lunac-settings-section">
+              <h3>背景透明度</h3>
+              <label className="lunac-theme-editor__slider">
+                <span>不透明度</span>
+                <input
+                  type="range"
+                  aria-label="背景透明度"
+                  min={BACKGROUND_OPACITY_MIN * 100}
+                  max={BACKGROUND_OPACITY_MAX * 100}
+                  step={1}
+                  value={Math.round(background.opacity * 100)}
+                  onChange={(event) =>
+                    themeStore.setBackgroundOpacity(Number(event.target.value) / 100)
+                  }
+                />
+                <span className="lunac-theme-editor__value">
+                  {Math.round(background.opacity * 100)}%
+                </span>
+              </label>
+            </section>
+
+            <section className="lunac-settings-section">
+              <h3>自定义颜色</h3>
+              <div className="lunac-appearance-pane__colors">
+                {COLOR_FIELDS.map((field) => (
+                  <div key={field.key} className="lunac-appearance-pane__color">
+                    <span className="lunac-appearance-pane__color-label">{field.label}</span>
+                    <span className="lunac-appearance-pane__color-card">
+                      <input
+                        type="color"
+                        aria-label={`${field.label}颜色`}
+                        value={tokens[field.key]}
+                        onChange={(event) => update(field.key, event.target.value)}
+                      />
+                      <input
+                        className="lunac-appearance-pane__hex"
+                        aria-label={`${field.label}色值`}
+                        defaultValue={tokens[field.key]}
+                        key={tokens[field.key]}
+                        onBlur={(event) => update(field.key, event.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="lunac-appearance-pane__color-reset"
+                        aria-label={`重置${field.label}`}
+                        title="重置"
+                        onClick={() => resetToken(field.key)}
+                      >
+                        <svg
+                          width="12"
+                          height="12"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          aria-hidden="true"
+                        >
+                          <path d="M4 12a8 8 0 1 1 3 6.2" />
+                          <path d="M4 19v-5h5" />
+                        </svg>
+                      </button>
+                    </span>
+                  </div>
+                ))}
+              </div>
+              {resolved.adjusted.length > 0 ? (
+                <p className="lunac-appearance-pane__guard" data-testid="contrast-guard-note">
+                  已自动调整 {resolved.adjusted.join(" / ")}
+                </p>
+              ) : null}
+              <p className="lunac-appearance-pane__contrast">
+                正文对比度 {contrastRatio(tokens.text, tokens.surface).toFixed(2)}:1
+              </p>
+            </section>
+
+            <section className="lunac-settings-section" aria-label="搜索栏挂件">
+              <h3>搜索栏像素挂件</h3>
+              <div className="lunac-settings-chips" role="radiogroup" aria-label="搜索栏挂件形态">
+                {(
+                  [
+                    { id: "off", label: "关闭" },
+                    { id: "cat", label: "黑猫" },
+                    { id: "neko-girl", label: "黑猫少女" },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={mascotMode === opt.id}
+                    className="lunac-settings-chip"
+                    data-active={mascotMode === opt.id ? "true" : "false"}
+                    onClick={() => {
+                      setMascotMode(opt.id);
+                      writeMascotMode(opt.id);
+                    }}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </section>
+          </div>
+
+          <footer className="lunac-theme-editor__footer">
+            <button type="button" className="lunac-settings-button" onClick={resetAll}>
+              恢复默认主题
+            </button>
+          </footer>
         </section>
       </div>
     </section>
+  );
+}
+
+function LauncherScene({ tokens }: { tokens: ThemeTokens }) {
+  return (
+    <div className="lunac-theme-editor__scene-launcher">
+      <div className="lunac-theme-editor__searchbar" style={{ background: tokens.surfaceRaised }}>
+        <span style={{ color: tokens.textMuted }}>搜索应用、文件与插件</span>
+      </div>
+      <ul className="lunac-theme-editor__results">
+        {["终端", "工作区文件", "音乐插件"].map((label, index) => (
+          <li
+            key={label}
+            className="lunac-theme-editor__result-row"
+            data-selected={index === 0 ? "true" : "false"}
+            style={{ color: tokens.text }}
+          >
+            <span className="lunac-theme-editor__badge" style={{ color: tokens.accent }}>
+              {index === 0 ? "A" : index === 1 ? "F" : "P"}
+            </span>
+            <span>{label}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function MusicScene({ tokens }: { tokens: ThemeTokens }) {
+  return (
+    <div className="lunac-theme-editor__scene-music">
+      <div className="lunac-theme-editor__vinyl" style={{ background: tokens.surfaceRaised }}>
+        <span style={{ color: tokens.accent }}>LUNAC</span>
+      </div>
+      <div className="lunac-theme-editor__liner" style={{ background: tokens.surface }}>
+        <div className="lunac-theme-editor__liner-title" style={{ color: tokens.text }}>
+          当前播放
+        </div>
+        <div className="lunac-theme-editor__liner-row" style={{ color: tokens.textMuted }}>
+          01 · 示例曲目
+        </div>
+        <div className="lunac-theme-editor__liner-row" style={{ color: tokens.textMuted }}>
+          02 · 下一首
+        </div>
+        <div className="lunac-theme-editor__playbar" style={{ background: tokens.surfaceRaised }}>
+          <span style={{ color: tokens.accent }}>播放</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ChatScene({ tokens }: { tokens: ThemeTokens }) {
+  return (
+    <div className="lunac-theme-editor__scene-chat">
+      <div className="lunac-theme-editor__bubble" style={{ background: tokens.surface }}>
+        <span style={{ color: tokens.textDim }}>帮我整理本周的变更文件</span>
+      </div>
+      <div className="lunac-theme-editor__bubble" style={{ background: tokens.surface }}>
+        <span style={{ color: tokens.text }}>已列出 3 个改动文件，等待你确认。</span>
+      </div>
+      <div
+        className="lunac-theme-editor__tool-card"
+        style={{ background: tokens.background, color: tokens.textMuted }}
+      >
+        工具卡 · 读取文件
+      </div>
+      <div className="lunac-theme-editor__input-card" style={{ background: tokens.surfaceRaised }}>
+        <span style={{ color: tokens.textMuted }}>描述目标…</span>
+        <span style={{ color: tokens.accent }}>发送</span>
+      </div>
+    </div>
   );
 }

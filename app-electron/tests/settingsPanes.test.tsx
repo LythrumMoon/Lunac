@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AppearancePane } from "../src/renderer/windows/settings/AppearancePane";
@@ -16,12 +16,12 @@ import { UsageCostPane } from "../src/renderer/windows/settings/UsageCostPane";
 afterEach(cleanup);
 
 describe("AppearancePane", () => {
-  it("guards low-contrast colors and renders a live mini preview", () => {
+  it("guards low-contrast colors and renders the immersive scene preview", () => {
     const onChange = vi.fn();
     render(<AppearancePane initialOverrides={{ text: "#333333" }} onChange={onChange} />);
     expect(screen.getByTestId("contrast-guard-note").textContent).toContain("text");
     const preview = screen.getByTestId("appearance-preview");
-    expect(preview.textContent).toContain("正文内容");
+    expect(preview.textContent).toContain("搜索应用、文件与插件");
 
     fireEvent.blur(screen.getByLabelText("主色色值"), { target: { value: "#3a7bd5" } });
     expect(onChange).toHaveBeenCalled();
@@ -30,23 +30,20 @@ describe("AppearancePane", () => {
   });
 
   it("picks and clears the background image, then resets the theme", () => {
-    const onPick = vi.fn();
-    const onClear = vi.fn();
     const onReset = vi.fn();
     const { rerender } = render(
-      <AppearancePane backgroundImage="data:image/png;base64,AA" onPickBackground={onPick} onClearBackground={onClear} onReset={onReset} />,
+      <AppearancePane backgroundImage="data:image/png;base64,AA" onReset={onReset} />,
     );
     expect(screen.getByTestId("appearance-background")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "选择图片" }));
-    expect(onPick).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole("button", { name: "清除" }));
-    expect(onClear).toHaveBeenCalledTimes(1);
     expect(screen.queryByTestId("appearance-background")).toBeNull();
 
+    expect(screen.queryByTestId("appearance-open-theme-editor")).toBeNull();
+    rerender(<AppearancePane onReset={onReset} />);
+    expect(screen.getByTestId("appearance-preview")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "恢复默认主题" }));
     expect(onReset).toHaveBeenCalledTimes(1);
-    rerender(<AppearancePane />);
-    expect(screen.getByTestId("appearance-preview")).toBeTruthy();
   });
 });
 
@@ -336,7 +333,6 @@ describe("PersonasPane", () => {
 describe("UsageCostPane", () => {
   it("renders the four KPI cards, the breakdown table and pricing actions", async () => {
     const update = vi.fn().mockResolvedValue(undefined);
-    const agent = vi.fn().mockResolvedValue(undefined);
     const openPricing = vi.fn();
     render(
       <UsageCostPane
@@ -367,14 +363,13 @@ describe("UsageCostPane", () => {
           }),
         }}
         onUpdatePricing={update}
-        onAgentPricing={agent}
         onOpenPricing={openPricing}
       />,
     );
     for (const label of ["缓存命中率", "请求次数", "总输出", "估算成本"]) {
       expect(screen.getByRole("region", { name: label })).toBeTruthy();
     }
-    expect(screen.getByText("价格表已就绪 1 个模型")).toBeTruthy();
+    expect(screen.getByText("1 个模型")).toBeTruthy();
     // Uses the days prop as-is: the model filter is host-owned, so the custom
     // listbox only reports the host-visible value.
     fireEvent.click(screen.getByRole("button", { name: "模型筛选" }));
@@ -386,14 +381,26 @@ describe("UsageCostPane", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "今天" }));
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "更新价格（静默）" }));
+      fireEvent.click(screen.getByRole("button", { name: "更新价格" }));
       await Promise.resolve();
     });
     expect(update).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByRole("button", { name: "更新价格（让 agent 抓官方定价页）" }));
+
+    // 跟随式小弹窗：顶栏 + 三个阶段 + 价格明细表。
+    const pop = screen.getByRole("dialog", { name: "更新模型价格" });
+    expect(within(pop).getByText("扫描已配置模型")).toBeTruthy();
+    expect(within(pop).getByText("静默子 Agent 联网核对官方定价")).toBeTruthy();
+    expect(within(pop).getByText("写入 pricing.json")).toBeTruthy();
+    expect(within(pop).getByText("deepseek-v4.1-flash")).toBeTruthy();
+
+    // 关闭后弹窗消失，但后台更新依然跑完且明细保留。
+    fireEvent.click(within(pop).getByRole("button", { name: "关闭更新面板" }));
+    expect(screen.queryByRole("dialog", { name: "更新模型价格" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "更新价格" }));
+    expect(screen.getByRole("dialog", { name: "更新模型价格" })).toBeTruthy();
+
     fireEvent.click(screen.getByRole("button", { name: "打开 pricing.json" }));
     expect(openPricing).toHaveBeenCalledTimes(1);
-    expect(agent).toHaveBeenCalledTimes(1);
   });
 });
 

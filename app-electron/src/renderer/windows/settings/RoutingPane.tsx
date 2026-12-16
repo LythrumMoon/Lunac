@@ -453,9 +453,7 @@ export function RoutingPane({ models = [], onSaved, onConfigChange }: RoutingPan
       </div>
 
       {mode === "single" ? (
-        <p className="lunac-routing-mode__note">
-          所有请求都走当前模型；需要「规划 / 力工 / 杂活」各配一个模型时再切换到角色分级路由。
-        </p>
+        <p className="lunac-routing-mode__note">全部请求走当前模型。</p>
       ) : (
         <div className="lunac-routing-tiers" role="group" aria-label="角色模型槽位">
           {TIER_DEFINITIONS.map((tier) => (
@@ -505,9 +503,7 @@ export function RoutingPane({ models = [], onSaved, onConfigChange }: RoutingPan
           <div className="lunac-routing-fold__col">
             <div className="lunac-routing-section__head">
               <h4>容灾降级链</h4>
-              <span className="lunac-routing-section__hint">
-                仅 <code>429 / 5xx / 超时</code> 时顺位切换，其余错误如实报错。
-              </span>
+              <span className="lunac-routing-section__hint">仅 429 / 5xx / 超时顺位切换。</span>
             </div>
             <div className="lunac-routing-chaincaps" role="list" aria-label="容灾降级链">
               <span className="lunac-routing-chaincaps__primary">主模型</span>
@@ -587,9 +583,7 @@ export function RoutingPane({ models = [], onSaved, onConfigChange }: RoutingPan
               )}
             </div>
             {chain.length === 0 ? (
-              <p className="lunac-routing-chain__empty">
-                还没有备选模型。主模型返回 429 / 5xx / 超时时不会自动切换。
-              </p>
+              <p className="lunac-routing-chain__empty">还没有备选模型。</p>
             ) : null}
           </div>
 

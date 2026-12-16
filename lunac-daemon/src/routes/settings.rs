@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 
 use super::{body_json, query_param, Response};
 use lunac_core::{agent, appearance, auto_start, capability_pack, chat_settings, hotkey, mcp_config, settings, skills_admin, usage};
+use crate::routes::core::fs_open;
 
 fn json_or_empty(raw: &str) -> Value {
     serde_json::from_str(raw).unwrap_or_else(|_| json!({}))
@@ -562,6 +563,19 @@ pub fn ai_pricing_silent(root: &Path) -> Response {
 pub fn ai_pricing_agent(root: &Path) -> Response {
     let result = usage::silent_update_pricing_json(root);
     Response::ok(json!({ "ok": true, "result": json_or_empty(&result) }))
+}
+
+/// 打开 `config/pricing.json`：文件还没落盘就先写一份预置骨架，再用系统 shell
+/// 打开，确保按钮 100% 能开。文件路径由 `usage::ensure_pricing_file` 在内部钉死，
+/// 前端不能指定任意路径。
+pub fn ai_pricing_open(root: &Path) -> Response {
+    match usage::ensure_pricing_file(root) {
+        Ok(path) => {
+            let body = json!({ "path": path.display().to_string() }).to_string();
+            fs_open(body.as_bytes())
+        }
+        Err(error) => Response::error("500 Internal Server Error", error),
+    }
 }
 
 pub fn ai_snapshot(root: &Path) -> Response {
