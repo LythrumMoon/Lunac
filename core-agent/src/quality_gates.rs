@@ -1,0 +1,756 @@
+// core-agent/src/quality_gates.rs
+// Batch 5：Lunac Agent 自身三大短板的三条确定性门禁（**零额外模型调用**）。
+//
+// 为什么要有这两个模块：
+//   · 用户把「优化一下 / 帮我看看」这类**没有落点**的提示交给 agent 时，模型只能靠
+//     一轮轮 Read / Grep / Glob 去「猜」用户想改哪里 —— 实测刷十几轮只读，最后仍然
+//     猜错目标文件。这里在第 3 轮只读就插一句收敛指令：先写清「目标文件 + 根因假设」
+//     （3 条以内），要么直接动手，要么问**一个**最关键的澄清问题。
+//   · 跨层改动（TSX 里新加的类名忘了写 CSS、preload 调了没有 `ipcMain.handle` 的通道、
+//     顺手写下 `scrollIntoView(` 这类禁令）在纯文本回答里永远看不出来。收口前做一次
+//     确定性自查，把「漏掉的环」直接摆给模型。
+//
+// 本文件**只有纯函数**（除 `audit_cross_layer_closure` 读盘外）：判定不依赖模型、
+// 不依赖网络，可单测；代价是几百微秒的字符串扫描，对每回合的 token 账零影响。
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+// ── ① 模糊需求先收敛（Intent Convergence Gate）──────────────────────
+
+/// 提示词「短」的上限（字符数）。超过这个长度通常是带上下文的描述，不再判为模糊。
+const AMBIGUOUS_MAX_CHARS: usize = 120;
+
+/// 宽泛动词 / 模糊抱怨：出现这些词却没有具体落点时，用户自己也不知道要改哪儿。
+const VAGUE_VERBS: &[&str] = &[
+    "优化",
+    "看看",
+    "看一下",
+    "修一下",
+    "改下",
+    "改一下",
+    "调一下",
+    "有问题",
+    "不对",
+    "帮我看看",
+    "帮我修",
+    "有点怪",
+    "不太对",
+    "整理一下",
+];
+
+/// 含糊但**不**构成「有落点」的通用词：`a` / `i` 之类不算，只列能指到具体文件的后缀。
+const PATH_MARKERS: &[&str] = &[
+    "/", "\\", ".rs", ".ts", ".tsx", ".js", ".jsx", ".css", ".json", ".py", ".toml", ".md",
+];
+
+/// 报错堆栈 / 行号标记：出现任何一个说明用户已经给出了可定位的线索。
+const STACK_MARKERS: &[&str] = &[
+    "panicked at",
+    "Traceback",
+    "stack trace",
+    "error[E",
+    "at line ",
+    "行号",
+    "第 ",
+    "TS2",
+    "TS7",
+    "error TS",
+    "Uncaught",
+    "TypeError",
+    "ReferenceError",
+];
+
+/// 该提示词是否「模糊到必须先收敛」。
+///
+/// 判据（三条同时成立才为真）：
+///   1. 短（字符数 <= `AMBIGUOUS_MAX_CHARS`）；
+///   2. 不含任何可定位线索 —— 没有文件路径 / 后缀、没有行号、没有报错堆栈；
+///   3. 含宽泛动词或模糊抱怨（`VAGUE_VERBS`）。
+///
+/// 明确的任务（「把 a.tsx 里的 X 改成 Y」「core-agent 的 cargo test 挂在哪一行」）
+/// 一定命中第 2 条的反面，因此不会被误判成模糊。
+pub fn is_ambiguous_user_prompt(prompt: &str) -> bool {
+    let text = prompt.trim();
+    if text.is_empty() || text.chars().count() > AMBIGUOUS_MAX_CHARS {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    if PATH_MARKERS.iter().any(|m| text.contains(m)) {
+        return false;
+    }
+    if STACK_MARKERS.iter().any(|m| text.contains(m) || lower.contains(&m.to_lowercase())) {
+        return false;
+    }
+    VAGUE_VERBS.iter().any(|v| text.contains(v))
+}
+
+/// 第 `rounds` 轮只读之后下发的收敛指令：**停止盲扫**，先用 3 条以内要点说清
+/// 「目标文件 + 根因假设」，然后二选一 —— 直接动手改，或向用户提 1 个最关键的澄清问题。
+pub fn intent_converge_hint(rounds: usize) -> String {
+    format!(
+        "[先收敛再动手] 已经连续 {rounds} 轮只读探索，用户的需求仍然没有落点。\
+现在立刻停止大范围扫描（不要再发新的 Glob / 全仓 Grep / Read 整目录），\
+先用 **3 条以内的要点**把结论写清楚：\n\
+1. 目标文件（具体路径，最多 2 个）；\n\
+2. 你判断的根因假设（一句话）；\n\
+3. 准备改哪一处符号 / 哪几行。\n\
+写完就二选一：(a) 依据上面 3 条直接动手改（Edit / ApplyPatch / Write 落盘）；\
+或 (b) 只要还有歧义，就向用户提出 **1 个** 最关键的澄清问题并停手等回答，\
+不要继续靠猜读下去。"
+    )
+}
+
+// ── ② 跨层改动清单自查（Cross-Layer Closure Audit）────────────────
+
+/// 一条自查警告。`category` 是稳定的机器可读分类（测试与前端按它分支）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosureWarning {
+    pub category: &'static str,
+    pub file: String,
+    pub message: String,
+}
+
+/// 阻塞级分类：命中这些就值得让模型再收口修一轮。
+pub const BLOCKING_CATEGORIES: &[&str] = &["tsx-css-missing", "forbidden-pattern", "ipc-mismatch"];
+
+/// 渲染层根目录（相对仓库根）。
+const RENDERER_PREFIX: &str = "app-electron/src/renderer/";
+/// 样式表所在目录：TSX 里出现的 `lunac-*` 类名必须在这里的 CSS 里有定义。
+const STYLES_PREFIX: &str = "app-electron/src/renderer/styles/";
+
+/// 去掉 `//` 与 `/* … */` 注释（**保留换行**，所以行号不变）。
+///
+/// 为什么必须去：仓库里的注释大量出现「不要用 `<select>`」「不准 `scrollIntoView(`」这类
+/// 说明文字（`docs/forbidden.md` 的要求就写在注释里）。不去注释，违禁扫描会把它们
+/// 当成真实用法报出来 —— 假阳比漏报更快把这条门禁变成噪音。
+///
+/// 只在 `.css` 里把 `/* */` 当注释（CSS 没有 `//` 行注释，`url(https://…)` 会被误吞）。
+fn strip_comments(text: &str, line_comments: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    i += 2;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if line_comments && bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // 按字符（不是字节）推进，避免把多字节 UTF-8 拆坏。
+        let ch = text[i..].chars().next().unwrap_or('\u{fffd}');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// 违禁模式：禁令出处见 `docs/forbidden.md`（第 13 / 30 条等）。
+///
+/// 只列**能靠文本判定**的那几条 —— `cursor: grab` 这种纯手感问题不靠模型解释，
+/// 出现在渲染层就一定是错（用户明确要求「零容忍」）。
+fn forbidden_patterns() -> Vec<(&'static str, regex::Regex)> {
+    vec![
+        ("scrollIntoView", regex::Regex::new(r"scrollIntoView\s*\(").unwrap()),
+        ("native-select", regex::Regex::new(r"<select[\s>]").unwrap()),
+        (
+            "cursor-grab",
+            regex::Regex::new(r"cursor\s*:\s*grab(?:bing)?\b").unwrap(),
+        ),
+        (
+            "scrollbar-style",
+            regex::Regex::new(r"::-webkit-scrollbar").unwrap(),
+        ),
+    ]
+}
+
+/// 归一化路径：把反斜杠换成正斜杠、丢掉 `./` 前缀，便于前缀比较。
+fn normalize_path(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    let s = s.strip_prefix("./").unwrap_or(&s).to_string();
+    s
+}
+
+/// `rel` 是否在 `prefix` 目录下（`prefix` 以 `/` 结尾）。
+fn under_prefix(rel: &str, prefix: &str) -> bool {
+    rel.starts_with(prefix)
+}
+
+/// 收集某目录下所有 `.css` 文件（递归；目录不存在则空）。
+fn collect_css_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    collect_by_ext(dir, "css", &mut out);
+    out
+}
+
+fn collect_by_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_by_ext(&path, ext, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some(ext) {
+            out.push(path);
+        }
+    }
+}
+
+/// 全部 CSS 文本合并（一次 `audit_cross_layer_closure` 只读一次）。
+fn load_all_css(cwd: &Path) -> String {
+    let mut buf = String::new();
+    for f in collect_css_files(&cwd.join(STYLES_PREFIX.trim_end_matches('/'))) {
+        if let Ok(text) = std::fs::read_to_string(&f) {
+            buf.push_str(&text);
+            buf.push('\n');
+        }
+    }
+    buf
+}
+
+/// TSX 里出现的 `lunac-*` **类名**（去重、有序）。
+///
+/// 两类必须排除，否则会假阳：
+///   · CSS 自定义属性 `var(--lunac-accent-rgb)` —— 前面是 `--`，那不是类名；
+///   · 纯编号的 `lunac-2`（版本名 / 实验名，`lunac-step-2` 仍保留）。
+fn lunac_classes_in(text: &str) -> BTreeSet<String> {
+    let re = regex::Regex::new(r"lunac-[a-z0-9]+(?:[-_]+[a-z0-9]+)*").unwrap();
+    re.find_iter(text)
+        .filter(|m| {
+            // `var(--lunac-x)` / `getPropertyValue("--lunac-x")` 里的变量名不是类名。
+            !text[..m.start()].ends_with("--")
+        })
+        .map(|m| m.as_str().to_string())
+        .filter(|c| {
+            !c.strip_prefix("lunac-")
+                .is_some_and(|rest| rest.chars().all(|ch| ch.is_ascii_digit()))
+        })
+        .collect()
+}
+
+/// CSS 里是否**定义**了该类（`.lunac-xxx` 后跟分隔符，避免 `.lunac-a` 命中 `.lunac-a-b`）。
+fn css_defines(css: &str, class: &str) -> bool {
+    let needle = format!(".{class}");
+    let bytes = css.as_bytes();
+    let mut from = 0usize;
+    while let Some(idx) = css[from..].find(&needle) {
+        let start = from + idx;
+        let end = start + needle.len();
+        from = end;
+        // 命中位置前不能是 `-` 或字母数字（`.foo-lunac-x` 不算定义 `lunac-x`）。
+        let prev_ok = match start.checked_sub(1).and_then(|i| bytes.get(i)) {
+            Some(b) => !(*b as char).is_ascii_alphanumeric() && *b != b'-' && *b != b'_',
+            None => true,
+        };
+        if !prev_ok {
+            continue;
+        }
+        // 后一个字符必须是分隔符：空格 / `{` / `,` / `:` / `.` / `[` / `,` / 行尾 / `>` / `+`
+        let next_ok = match bytes.get(end) {
+            None => true,
+            Some(b) => !(*b as char).is_ascii_alphanumeric() && *b != b'-' && *b != b'_',
+        };
+        if next_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// 该 TSX 文本里仅用于 `data-*` / 测试占位的类名可以跳过（例如 `data-testid` 里
+/// 恰巧提到一类名字，或只是注释里写到的类名）。
+///
+/// 判据：类名只出现在 `data-*="..."` 属性值或 `//` / `/* */` 注释里 ⇒ 不是真实样式钩子。
+fn only_in_test_or_data_attr(text: &str, class: &str) -> bool {
+    let mut saw_real = false;
+    for line in text.lines() {
+        if !line.contains(class) {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") || trimmed.starts_with('*') || trimmed.starts_with("/*") {
+            continue;
+        }
+        // `data-xxx="lunac-yyy"` 这种出现在引号里、且引号前是 `data-` 属性的，跳过。
+        if let Some(pos) = line.find(class) {
+            let before = &line[..pos];
+            let data_attr = before
+                .rfind("data-")
+                .is_some_and(|i| before[i..].contains('=') || before[i..].contains("=\""));
+            if !data_attr {
+                saw_real = true;
+            }
+        }
+    }
+    !saw_real
+}
+
+/// 跨层改动清单自查：对**本次修改过的文件**做四项确定性检查。
+///
+/// 返回的警告列表为空 = 没有发现漏环。调用方按 `BLOCKING_CATEGORIES` 决定是否要
+/// 挡下这次收口、让模型补一轮。
+pub fn audit_cross_layer_closure(modified_files: &[PathBuf], cwd: &Path) -> Vec<ClosureWarning> {
+    let mut warnings: Vec<ClosureWarning> = Vec::new();
+    let files: Vec<(String, String)> = modified_files
+        .iter()
+        .map(|p| {
+            let abs = if p.is_absolute() {
+                p.clone()
+            } else {
+                cwd.join(p)
+            };
+            // `rel` 一律相对 `cwd`：下面所有判定（`app-electron/src/renderer/` 这类前缀、
+            // `.tsx` / `.css` 后缀）都要求它是相对的，绝对路径会整段漏判。
+            let rel = normalize_path(abs.strip_prefix(cwd).unwrap_or(&abs));
+            let text = std::fs::read_to_string(&abs).unwrap_or_default();
+            (rel, text)
+        })
+        .collect();
+
+    // (a) TSX ↔ CSS 漏环：TSX 里新加的 `lunac-*` 类名在样式表里找不到定义。
+    let mut css_cache: Option<String> = None;
+    let mut ui_touched = false;
+    for (rel, text) in &files {
+        if !(rel.ends_with(".tsx") || rel.ends_with(".jsx")) {
+            continue;
+        }
+        let css = css_cache.get_or_insert_with(|| load_all_css(cwd)).as_str();
+        for class in lunac_classes_in(text) {
+            if css_defines(css, &class) {
+                continue;
+            }
+            if only_in_test_or_data_attr(text, &class) {
+                continue;
+            }
+            warnings.push(ClosureWarning {
+                category: "tsx-css-missing",
+                file: rel.clone(),
+                message: format!(
+                    "类名 `.{}` 在 styles/ 下没有任何 CSS 定义（TSX 写了样式钩子却没写样式）",
+                    class
+                ),
+            });
+        }
+    }
+
+    // (b) Forbidden 模式自查：只扫渲染层的 `.ts` / `.tsx` / `.css`（注释不算）。
+    let patterns = forbidden_patterns();
+    for (rel, text) in &files {
+        if !under_prefix(rel, RENDERER_PREFIX) {
+            continue;
+        }
+        let is_renderer_src = rel.ends_with(".ts") || rel.ends_with(".tsx") || rel.ends_with(".css");
+        if !is_renderer_src {
+            continue;
+        }
+        let clean = strip_comments(text, !rel.ends_with(".css"));
+        for (label, re) in &patterns {
+            // 滚动条全局规则只允许写在 `tokens.css`（禁令 §禁用 2 第 15 条）。
+            if *label == "scrollbar-style" && rel.ends_with("tokens.css") {
+                continue;
+            }
+            if re.is_match(&clean) {
+                let line = clean
+                    .lines()
+                    .position(|l| re.is_match(l))
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+                warnings.push(ClosureWarning {
+                    category: "forbidden-pattern",
+                    file: rel.clone(),
+                    message: format!("命中违禁项 `{}`（第 {} 行，见 docs/forbidden.md）", label, line),
+                });
+            }
+        }
+    }
+
+    // (c) IPC 通道漏环：preload / renderer 里的 `ipcRenderer.invoke("…")` 必须有
+    //     对应的 `ipcMain.handle("…")`（或 `ipcMain.on`，少数单向通道用 on）。
+    let mut renderer_or_preload = false;
+    let mut invoked: BTreeSet<String> = BTreeSet::new();
+    let re_invoke = regex::Regex::new(r#"ipcRenderer\.invoke\(\s*["']([^"']+)["']"#).unwrap();
+    for (rel, text) in &files {
+        if !(under_prefix(rel, "app-electron/src/preload/")
+            || under_prefix(rel, RENDERER_PREFIX))
+        {
+            continue;
+        }
+        renderer_or_preload = true;
+        for cap in re_invoke.captures_iter(text) {
+            if let Some(ch) = cap.get(1) {
+                invoked.insert(ch.as_str().to_string());
+            }
+        }
+    }
+    if renderer_or_preload && !invoked.is_empty() {
+        // 主进程侧的通道集合：扫 `app-electron/src/main/` 下所有 `.ts`。
+        let mut main_files = Vec::new();
+        collect_by_ext(&cwd.join("app-electron/src/main"), "ts", &mut main_files);
+        let mut main_text = String::new();
+        for f in &main_files {
+            if let Ok(t) = std::fs::read_to_string(f) {
+                main_text.push_str(&t);
+                main_text.push('\n');
+            }
+        }
+        let re_handle = regex::Regex::new(
+            r#"ipcMain\.(?:handle|handleOnce|on)\(\s*["']([^"']+)["']"#,
+        )
+        .unwrap();
+        // 只收**真正的注册调用**给出的通道名（`ipcMain.handle("x", …)` 里的字面量）。
+        //
+        // ⚠️ 为什么不再「把 main 里所有 `lunac:*` 字面量都算已注册」：main 侧也会
+        //    `webContents.send("lunac:xxx")` 往渲染层推送，那是完全相反的方向；
+        //    把它算成已注册会让「前端 invoke 了一个没人 handle 的通道」静默漏掉。
+        //    写成 `ipcMain.handle(CHANNEL, …)` 的常量形式确实识别不到 —— 那种情况下
+        //    多报一条（假阳）也比漏报安全，且一眼能在清单里看出来。
+        let registered: BTreeSet<String> = re_handle
+            .captures_iter(&main_text)
+            .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
+            .collect();
+        let owner = files
+            .iter()
+            .find(|(rel, _)| {
+                under_prefix(rel, "app-electron/src/preload/") || under_prefix(rel, RENDERER_PREFIX)
+            })
+            .map(|(rel, _)| rel.clone())
+            .unwrap_or_else(|| "app-electron/src/preload/index.ts".to_string());
+        for ch in &invoked {
+            if !registered.contains(ch) {
+                warnings.push(ClosureWarning {
+                    category: "ipc-mismatch",
+                    file: owner.clone(),
+                    message: format!(
+                        "通道 `{}` 有 `ipcRenderer.invoke` 但 main 侧没有对应的 `ipcMain.handle`",
+                        ch
+                    ),
+                });
+            }
+        }
+    }
+
+    // (d) UI 改动视觉门禁提醒：改了渲染层的 `.tsx` / `.css` 就得跑一次 `check:ui-gate`。
+    for (rel, _) in &files {
+        if under_prefix(rel, RENDERER_PREFIX) && (rel.ends_with(".tsx") || rel.ends_with(".css")) {
+            ui_touched = true;
+        }
+    }
+    if ui_touched {
+        warnings.push(ClosureWarning {
+            category: "ui-gate-reminder",
+            file: "app-electron/package.json".to_string(),
+            message: "本回合改了渲染层 UI：请在 app-electron 下运行 `npm run check:ui-gate` 复核视觉/DOM 回归".to_string(),
+        });
+    }
+
+    warnings
+}
+
+/// 把警告列表格式化成**极简清单**（模型可读的一段纯文本）；空列表返回 `None`。
+pub fn format_closure_audit_nudge(warnings: &[ClosureWarning]) -> Option<String> {
+    if warnings.is_empty() {
+        return None;
+    }
+    let mut out = String::from("[跨层改动自查] 本回合改动有以下漏环，请立刻补齐后再收口：\n");
+    for (i, w) in warnings.iter().enumerate() {
+        out.push_str(&format!(
+            "{}. [{}] {} —— {}\n",
+            i + 1,
+            w.category,
+            w.file,
+            w.message
+        ));
+    }
+    out.push_str("每一项都要在处理完后如实说明改了哪里；`ui-gate-reminder` 只提示跑门禁，不必改代码。");
+    Some(out)
+}
+
+/// 是否含有**阻塞级**警告（决定要不要挡下收口、让模型补一轮）。
+pub fn has_blocking_warning(warnings: &[ClosureWarning]) -> bool {
+    warnings
+        .iter()
+        .any(|w| BLOCKING_CATEGORIES.contains(&w.category))
+}
+
+// ── 单测 ────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lunac_quality_gates_{}_{}",
+            name,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write(dir: &Path, rel: &str, text: &str) -> PathBuf {
+        let path = dir.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    // ── ① 模糊需求先收敛 ──
+
+    #[test]
+    fn ambiguous_short_vague_prompts_are_flagged() {
+        for p in [
+            "帮我看看",
+            "优化一下",
+            "这里有点不对",
+            "有问题，修一下",
+            "改下性能",
+        ] {
+            assert!(is_ambiguous_user_prompt(p), "应判为模糊: {p}");
+        }
+    }
+
+    #[test]
+    fn concrete_prompts_with_paths_lines_or_stacks_are_not_ambiguous() {
+        for p in [
+            "优化 app-electron/src/renderer/windows/chat/ChatStream.tsx 的渲染",
+            "看看 core-agent/src/quality_gates.rs 第 42 行",
+            "error[E0382]: use of moved value",
+            "TS2345: Argument of type string is not assignable",
+            "帮我看看这个：panicked at src/lib.rs:88",
+            "修一下 Cargo.toml 里的依赖版本",
+        ] {
+            assert!(!is_ambiguous_user_prompt(p), "不应判为模糊: {p}");
+        }
+    }
+
+    #[test]
+    fn long_prompts_are_never_ambiguous() {
+        let long = "优化".to_string() + &"说明".repeat(100);
+        assert!(long.chars().count() > AMBIGUOUS_MAX_CHARS);
+        assert!(!is_ambiguous_user_prompt(&long));
+    }
+
+    #[test]
+    fn converge_hint_names_rounds_and_demands_three_points_or_one_question() {
+        let h = intent_converge_hint(3);
+        assert!(h.contains('3'), "要带上轮数: {h}");
+        assert!(h.contains("3 条以内"), "要求 3 条以内要点: {h}");
+        assert!(h.contains("澄清问题"), "要求可选的 1 个澄清问题: {h}");
+        assert!(h.contains("停止"), "必须要求停止盲扫: {h}");
+    }
+
+    // ── ② 跨层改动自查 ──
+
+    #[test]
+    fn tsx_class_without_css_definition_is_reported() {
+        let dir = tmp_dir("tsx_css_missing");
+        write(
+            &dir,
+            "app-electron/src/renderer/styles/tokens.css",
+            ".lunac-existing { color: red; }\n",
+        );
+        let tsx = write(
+            &dir,
+            "app-electron/src/renderer/windows/chat/Chat.tsx",
+            "export const A = () => <div className=\"lunac-existing lunac-ghost\" />;\n",
+        );
+        let w = audit_cross_layer_closure(&[tsx], &dir);
+        let missing: Vec<&ClosureWarning> = w
+            .iter()
+            .filter(|w| w.category == "tsx-css-missing")
+            .collect();
+        assert_eq!(missing.len(), 1, "只报缺失的那一个: {w:?}");
+        assert!(missing[0].message.contains("lunac-ghost"));
+        assert!(has_blocking_warning(&w));
+    }
+
+    #[test]
+    fn tsx_class_with_css_definition_is_not_reported() {
+        let dir = tmp_dir("tsx_css_present");
+        write(
+            &dir,
+            "app-electron/src/renderer/styles/tokens.css",
+            ".lunac-existing {\n  color: red;\n}\n.lunac-existing__part {\n  color: blue;\n}\n",
+        );
+        let tsx = write(
+            &dir,
+            "app-electron/src/renderer/windows/chat/Chat.tsx",
+            "export const A = () => <div className=\"lunac-existing lunac-existing__part\" />;\n",
+        );
+        let w = audit_cross_layer_closure(&[tsx], &dir);
+        assert!(
+            !w.iter().any(|w| w.category == "tsx-css-missing"),
+            "已定义的类名不得误报: {w:?}"
+        );
+    }
+
+    #[test]
+    fn class_referenced_only_in_data_attr_or_comment_is_skipped() {
+        let dir = tmp_dir("tsx_css_data_attr");
+        write(
+            &dir,
+            "app-electron/src/renderer/styles/tokens.css",
+            ".lunac-a { color: red; }\n",
+        );
+        let tsx = write(
+            &dir,
+            "app-electron/src/renderer/windows/chat/Chat.tsx",
+            "export const A = () => (\n  // lunac-ghost 只出现在注释里\n  <div className=\"lunac-a\" data-testid=\"lunac-ghost\" />\n);\n",
+        );
+        let w = audit_cross_layer_closure(&[tsx], &dir);
+        assert!(
+            !w.iter().any(|w| w.category == "tsx-css-missing"),
+            "注释 / data-* 里的占位类名不该报: {w:?}"
+        );
+    }
+
+    #[test]
+    fn forbidden_patterns_in_renderer_are_reported() {
+        let dir = tmp_dir("forbidden");
+        write(
+            &dir,
+            "app-electron/src/renderer/styles/tokens.css",
+            ".lunac-a::-webkit-scrollbar { width: 2px; }\n",
+        );
+        let ts = write(
+            &dir,
+            "app-electron/src/renderer/windows/chat/Chat.tsx",
+            "el.scrollIntoView({ block: \"nearest\" });\nconst s = <select value=\"a\" />;\n",
+        );
+        let other_css = write(
+            &dir,
+            "app-electron/src/renderer/styles/pet.css",
+            ".x::-webkit-scrollbar { width: 4px; }\n.y { cursor: grab; }\n",
+        );
+        let w = audit_cross_layer_closure(&[ts, other_css], &dir);
+        let forbidden: Vec<&ClosureWarning> = w
+            .iter()
+            .filter(|w| w.category == "forbidden-pattern")
+            .collect();
+        assert!(forbidden.iter().any(|w| w.message.contains("scrollIntoView")));
+        assert!(forbidden.iter().any(|w| w.message.contains("native-select")));
+        assert!(
+            forbidden.iter().any(|w| w.message.contains("scrollbar-style")),
+            "非 tokens.css 的滚动条规则要报: {forbidden:?}"
+        );
+        assert!(forbidden.iter().any(|w| w.message.contains("cursor-grab")));
+    }
+
+    #[test]
+    fn scrollbar_rule_inside_tokens_css_is_allowed() {
+        let dir = tmp_dir("tokens_ok");
+        let css = write(
+            &dir,
+            "app-electron/src/renderer/styles/tokens.css",
+            "::-webkit-scrollbar { width: 8px; }\n",
+        );
+        let w = audit_cross_layer_closure(&[css], &dir);
+        assert!(
+            !w.iter().any(|w| w.category == "forbidden-pattern"),
+            "tokens.css 的全局滚动条规则是唯一合法处: {w:?}"
+        );
+    }
+
+    #[test]
+    fn ipc_mismatch_is_reported_when_main_has_no_handler() {
+        let dir = tmp_dir("ipc_missing");
+        write(
+            &dir,
+            "app-electron/src/main/index.ts",
+            "ipcMain.handle(\"lunac:daemon\", () => null);\n",
+        );
+        let preload = write(
+            &dir,
+            "app-electron/src/preload/index.ts",
+            "ipcRenderer.invoke(\"lunac:daemon\");\nipcRenderer.invoke(\"lunac:ghost\");\n",
+        );
+        let w = audit_cross_layer_closure(&[preload], &dir);
+        let ipc: Vec<&ClosureWarning> = w.iter().filter(|w| w.category == "ipc-mismatch").collect();
+        assert_eq!(ipc.len(), 1, "只报没有 handler 的那一个: {w:?}");
+        assert!(ipc[0].message.contains("lunac:ghost"));
+    }
+
+    #[test]
+    fn ipc_channel_with_matching_handler_is_clean() {
+        let dir = tmp_dir("ipc_ok");
+        write(
+            &dir,
+            "app-electron/src/main/index.ts",
+            "ipcMain.handle(\n  \"lunac:pet-open\",\n  () => true,\n);\nipcMain.on(\"lunac:pet-host-event\", () => {});\n",
+        );
+        let preload = write(
+            &dir,
+            "app-electron/src/preload/index.ts",
+            "ipcRenderer.invoke(\"lunac:pet-open\");\n",
+        );
+        let w = audit_cross_layer_closure(&[preload], &dir);
+        assert!(
+            !w.iter().any(|w| w.category == "ipc-mismatch"),
+            "配对完整的通道不得误报: {w:?}"
+        );
+    }
+
+    #[test]
+    fn ui_tsx_change_yields_ui_gate_reminder() {
+        let dir = tmp_dir("ui_gate");
+        write(
+            &dir,
+            "app-electron/src/renderer/styles/tokens.css",
+            ".lunac-a { color: red; }\n",
+        );
+        let tsx = write(
+            &dir,
+            "app-electron/src/renderer/windows/chat/Chat.tsx",
+            "export const A = () => <div className=\"lunac-a\" />;\n",
+        );
+        let w = audit_cross_layer_closure(&[tsx], &dir);
+        let gate: Vec<&ClosureWarning> = w
+            .iter()
+            .filter(|w| w.category == "ui-gate-reminder")
+            .collect();
+        assert_eq!(gate.len(), 1);
+        assert!(gate[0].message.contains("check:ui-gate"));
+        // 提醒不是阻塞级：不能因此把收口挡下来。
+        assert!(!has_blocking_warning(&w));
+    }
+
+    #[test]
+    fn format_closure_audit_nudge_is_none_for_empty_and_lists_warnings() {
+        assert!(format_closure_audit_nudge(&[]).is_none());
+        let text = format_closure_audit_nudge(&[
+            ClosureWarning {
+                category: "tsx-css-missing",
+                file: "a.tsx".into(),
+                message: "`.lunac-x` 没有 CSS".into(),
+            },
+            ClosureWarning {
+                category: "ipc-mismatch",
+                file: "preload/index.ts".into(),
+                message: "`lunac:y` 没有 handler".into(),
+            },
+        ])
+        .unwrap();
+        assert!(text.contains("1. [tsx-css-missing] a.tsx"));
+        assert!(text.contains("2. [ipc-mismatch] preload/index.ts"));
+        assert!(text.contains("ui-gate-reminder"));
+    }
+}

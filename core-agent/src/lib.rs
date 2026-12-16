@@ -220,6 +220,11 @@ mod compaction;
 // 每轮指纹跨轮对比，非预期漂移只告警不静默修；>16 KiB / >250 行输出写
 // `<root>/cache/tool-outputs/<session>/<tool_call>.log` 并回灌精简头尾摘要。
 pub mod prompt_layout;
+// Batch 5：Lunac Agent 自身三大短板的确定性门禁（零额外模型调用）。
+// ① 模糊需求先收敛（`is_ambiguous_user_prompt` / `intent_converge_hint`）；
+// ② 跨层改动清单自查（`audit_cross_layer_closure` / `format_closure_audit_nudge`）。
+// 全部纯函数 + 只读扫描，可单测；接线见 `run_query` 里的两处插入点。
+pub mod quality_gates;
 // M1（2026-12-08）：本地精确 Tokenizer（o200k_base / cl100k_base，OnceLock 惰性初始化）
 // 与在线校准器 / 预算探针。纯函数 + 纯内存，冷启动零开销。
 mod tokens;
@@ -338,6 +343,10 @@ your best answer so far and state clearly what is still missing.";
 //     （10/16/22…）再发一次强收敛提醒；真正的收口仍交给 token / 时间预算与
 //     「无新证据」判据，不用固定轮数硬停。
 const NO_EDIT_HINT_ROUNDS: usize = 6;
+/// Batch 5：模糊需求先收敛的轮次 —— 比 `NO_EDIT_HINT_ROUNDS` 早一半。
+/// 用户提示本身没有落点（`quality_gates::is_ambiguous_user_prompt`）时，第 3 轮只读
+/// 就要求模型先写「目标文件 + 根因假设」（3 条以内）再动手或问 1 个澄清问题。
+const INTENT_CONVERGE_ROUNDS: usize = 3;
 /// 连续「没有任何新证据」的轮数：同一组 Read/Glob/Grep 参数反复出现才计数。
 /// 3 轮提示，8 轮收口；读**新文件/新行区间**会清零，所以大型项目不会被轮数误杀。
 const NO_PROGRESS_HINT_ROUNDS: usize = 3;
@@ -11231,6 +11240,27 @@ fn read_file_fingerprint(tctx: &tools::Ctx, input: &Value) -> Option<(String, u1
     Some((key, mtime_ms, meta.len()))
 }
 
+/// Batch 5：把本回合写过的文件记进 `turn_modified_files`（去重）。
+///
+/// 路径一律换成**相对 `cwd` 的归一化形式**（`/` 分隔）—— 跨层自查按
+/// `app-electron/src/renderer/` 这类相对前缀判定，绝对路径 / 反斜杠会全部漏判。
+fn record_turn_modified(seen: &mut Vec<PathBuf>, cwd: &Path, raw: &str) {
+    let abs = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        cwd.join(raw)
+    };
+    // 归一化：去掉 `.` / `..` 段（`canonicalize` 对尚未落盘的文件会失败，故手算）。
+    let rel = abs.strip_prefix(cwd).map(|r| r.to_path_buf()).unwrap_or(abs);
+    let normalized = rel
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect::<PathBuf>();
+    if !normalized.as_os_str().is_empty() && !seen.contains(&normalized) {
+        seen.push(normalized);
+    }
+}
+
 /// 执行单条工具调用 → (回灌文本, 是否错误)。
 /// `denied` 非空 = 用户在审批卡上拒绝，直接回错误文本、不执行。
 fn run_one_tool(
@@ -12122,6 +12152,17 @@ fn run_query(
     // **不按轮数硬停**（大型项目几十轮只读是正常的）。见 `NO_EDIT_HINT_ROUNDS`。
     let mut no_edit_streak: usize = 0;
     let mut no_edit_hint_sent = false;
+    // ── Batch 5：模糊需求先收敛（第 3 轮，每回合最多 1 次）──────────
+    // 提示词本身没有落点时才启用（见 `quality_gates::is_ambiguous_user_prompt`）。
+    let ambiguous_prompt = quality_gates::is_ambiguous_user_prompt(prompt);
+    let mut intent_converge_sent = false;
+    // ── Batch 5：跨层改动清单自查（收口前最多 1 次，绝不死循环）────────
+    // `turn_modified_files` = 本回合写过的文件（只看写类工具入参，不扫盘）；
+    // `turn_ran_ui_gate` = 本回合是否跑过 `check:ui-gate`；
+    // `turn_closure_audited` 严格限一次。
+    let mut turn_modified_files: Vec<PathBuf> = Vec::new();
+    let mut turn_ran_ui_gate = false;
+    let mut turn_closure_audited = false;
     // ── 外部依赖缓存空转（CMD-112）──────────────────────────────
     // 连续「本轮有工具调用命中了 `.cargo/registry` 之类缓存路径」且没写工作区文件的轮数；
     // 第 3 轮软提示、第 6 轮强提醒、第 10 轮起每 6 轮交还控制权（CMD-117）。
@@ -13855,6 +13896,62 @@ fn run_query(
             if injected > 0 {
                 continue;
             }
+            // ── Batch 5：跨层改动清单自查（每回合最多 1 次，绝不死循环）────────
+            // 只在「本回合确实改过文件」且「还没做过自查」时执行：把警告列表发给前端，
+            // 若有阻塞级警告（tsx-css-missing / forbidden-pattern / ipc-mismatch）就
+            // 把清单当作一条用户侧自检提示推进 history，允许模型再收口修 1 轮。
+            // `turn_closure_audited` 先置真 ⇒ 这一轮修完无论结果如何都不会再触发第二次。
+            // 用户按停 / 本回合已中断时不插手（那两条分支已经在上面 `break` 走了）。
+            if !paused_now
+                && !turn_cancelled()
+                && !turn_modified_files.is_empty()
+                && !turn_closure_audited
+            {
+                turn_closure_audited = true;
+                let found = quality_gates::audit_cross_layer_closure(
+                    &turn_modified_files,
+                    &tctx.cwd,
+                );
+                // 本回合已经跑过 `check:ui-gate` 就不再提醒跑它（提醒本身是幂等的，
+                // 只是没必要往上下文里多塞一行）。
+                let audit: Vec<quality_gates::ClosureWarning> = if turn_ran_ui_gate {
+                    found
+                        .into_iter()
+                        .filter(|w| w.category != "ui-gate-reminder")
+                        .collect()
+                } else {
+                    found
+                };
+                let nudge = quality_gates::format_closure_audit_nudge(&audit);
+                if nudge.is_some() {
+                    emit(json!({
+                        "type": "system",
+                        "subtype": "closure_audit",
+                        "blocking": quality_gates::has_blocking_warning(&audit),
+                        "warnings": audit.iter().map(|w| json!({
+                            "category": w.category,
+                            "file": w.file,
+                            "message": w.message,
+                        })).collect::<Vec<_>>(),
+                    }));
+                }
+                if quality_gates::has_blocking_warning(&audit) {
+                    let blocking = audit
+                        .iter()
+                        .filter(|w| quality_gates::BLOCKING_CATEGORIES.contains(&w.category))
+                        .count();
+                    log::warn(format!(
+                        "跨层自查：本回合改过 {} 个文件，发现 {} 条阻塞级警告，已要求模型补一轮收口",
+                        turn_modified_files.len(),
+                        blocking
+                    ));
+                    history.push(json!({
+                        "role": "user",
+                        "content": nudge.unwrap_or_default(),
+                    }));
+                    continue;
+                }
+            }
             // CMD-107（S-4）：`max_tokens` 把输出截断在「只说了开场白、工具一个都没发」的
             // 位置时，旧实现直接按 `success` 收口 —— 用户看到半句话，任务静默丢失。
             // 这里同 `tool_json_recovery` 一样先自愈、只兜底 `MAX_TRUNCATED_TOOL_RECOVERIES`
@@ -14385,6 +14482,41 @@ fn run_query(
             }
             // CMD-100：任何可能改文件的工具之后，旧指纹必须失效（shell / patch 全清）。
             harness.invalidate_read_cache_for(name, effective_input);
+            // ── Batch 5：记下本回合写过的文件（收口前跑一次跨层自查）──────────
+            // 只认写类工具的成功调用；路径相对 cwd 解析，失败则原样保留。
+            // `ApplyPatch` 一次改多个文件：入参是整段 patch 文本，按 `*** ` 头把路径抠出来。
+            if !is_error && name == "ApplyPatch" {
+                let raw = effective_input
+                    .get("patch")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if let Ok(parsed) = apply_patch::parse(raw) {
+                    for p in parsed.paths() {
+                        record_turn_modified(&mut turn_modified_files, &tctx.cwd, &p);
+                    }
+                }
+            }
+            if !is_error && is_file_edit_tool(name.as_str()) {
+                if let Some(p) = effective_input
+                    .get("file_path")
+                    .or_else(|| effective_input.get("path"))
+                    .or_else(|| effective_input.get("notebook_path"))
+                    .and_then(Value::as_str)
+                {
+                    record_turn_modified(&mut turn_modified_files, &tctx.cwd, p);
+                }
+            }
+            // `check:ui-gate` 是否在本回合内跑过（Bash / 后台命令都算）。
+            if name == "Bash" || name == "PowerShell" || name == "Shell" {
+                let cmd = effective_input
+                    .get("command")
+                    .or_else(|| effective_input.get("script"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if cmd.contains("check:ui-gate") {
+                    turn_ran_ui_gate = true;
+                }
+            }
             // CMD-084 P0-1：`Agent` 完成时把子代理运行回合数 / 墙钟时间并进会话指标，
             // 并发出 `subagent_finished` trace 事件（角色取自本次入参，缺省 general）。
             if name == "Agent" {
@@ -14612,6 +14744,30 @@ fn run_query(
             no_edit_progress(no_edit_streak, no_edit_hint_sent, round_edited);
         no_edit_streak = next_streak;
         no_edit_hint_sent = next_hint;
+        // ── Batch 5：模糊需求先收敛（比 `no_edit_drift` 第 6 轮更早一次）──────
+        // 只在用户提示本身没有落点时启用，整回合**最多 1 次**；`no_edit_streak`
+        // 跨过第 3 轮后不再重复（`intent_converge_sent` 是硬幂等）。
+        if ambiguous_prompt
+            && !intent_converge_sent
+            && no_edit_streak >= INTENT_CONVERGE_ROUNDS
+            && !stuck_now
+            && !interrupted
+            && append_hint_to_last_tool_result(
+                history,
+                &quality_gates::intent_converge_hint(INTENT_CONVERGE_ROUNDS),
+            )
+        {
+            intent_converge_sent = true;
+            emit(json!({
+                "type": "system",
+                "subtype": "intent_converge",
+                "rounds": INTENT_CONVERGE_ROUNDS,
+            }));
+            log::warn(format!(
+                "模糊需求：连续 {} 轮只读且提示词无落点，已要求先写清目标文件 + 根因假设",
+                INTENT_CONVERGE_ROUNDS
+            ));
+        }
         match no_edit_action {
             NoEditAction::Hint if !stuck_now && !interrupted => {
                 let hint = NO_EDIT_HINT.replace("{rounds}", &no_edit_streak.to_string());
