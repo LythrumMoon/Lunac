@@ -24,6 +24,80 @@ export type FileTextReader = (path: string) => Promise<FileTextReadResult>;
 
 type BridgeHost = { lunac?: { readFileText?: FileTextReader } };
 
+/**
+ * 修复 2.1-C：把相对路径（`hello-lunac.md`）用当前会话工作区规范拼成绝对路径。
+ * 已经是绝对路径的输入原样返回；没有工作区可拼时返回原值，让上层照旧尝试。
+ */
+export function absolutizeAgainstWorkspace(path: string, workspace?: string): string {
+  const raw = (path ?? "").trim();
+  if (!raw) {
+    return raw;
+  }
+  const root = (workspace ?? "").trim().replace(/[\\/]+$/, "");
+  if (!root) {
+    return raw;
+  }
+  // Windows drive, UNC or POSIX absolute: never rewrite.
+  if (/^[a-zA-Z]:[\\/]/.test(raw) || raw.startsWith("\\\\") || raw.startsWith("/")) {
+    return raw;
+  }
+  const separator = root.includes("\\") ? "\\" : "/";
+  const relative = raw.replace(/^[\\/]+/, "").replace(/[\\/]+/g, separator);
+  return `${root}${separator}${relative}`;
+}
+
+/**
+ * 修复 2.1-C：daemon 的 `POST /api/core/fs/read` 读取器。无论路径是相对还是绝对
+ * 都把 `workspace` 透传下去，服务端在相对路径时按它解析。
+ */
+export function daemonFileTextReader(workspace?: string): FileTextReader {
+  return async (path: string): Promise<FileTextReadResult> => {
+    try {
+      const response = await daemonPostJson<{
+        ok?: boolean;
+        kind?: string;
+        content?: string;
+        size?: number;
+        truncated?: boolean;
+        error?: string;
+      }>("/api/core/fs/read", {
+        path,
+        workspace: workspace || undefined,
+      });
+      const kind = response?.kind;
+      if (kind === "text" || kind === "binary" || kind === "directory") {
+        return {
+          kind,
+          content: typeof response?.content === "string" ? response.content : "",
+          size: typeof response?.size === "number" ? response.size : 0,
+          truncated: Boolean(response?.truncated),
+        };
+      }
+      if (response?.ok === false || kind === "missing") {
+        return {
+          kind: "missing",
+          content: typeof response?.error === "string" ? response.error : "",
+          size: 0,
+          truncated: false,
+        };
+      }
+      return {
+        kind: "missing",
+        content: typeof response?.error === "string" ? response.error : "",
+        size: 0,
+        truncated: false,
+      };
+    } catch (error) {
+      return {
+        kind: "missing",
+        content: error instanceof Error ? error.message : "",
+        size: 0,
+        truncated: false,
+      };
+    }
+  };
+}
+
 /** Preload bridge reader, or `undefined` in a plain browser / test render. */
 export function bridgeFileTextReader(): FileTextReader | undefined {
   if (typeof window === "undefined") {
@@ -70,6 +144,11 @@ export interface TextFilePreviewProps {
   resolvePath?: (bareName: string) => Promise<string | null> | string | null;
   /** Reports the resolved real path so the host can repair its own list. */
   onResolved?: (resolved: string) => void;
+  /**
+   * 修复 2.1-C：当前会话工作区。相对路径（`hello-lunac.md`）先按它拼成绝对
+   * 路径再读；同时作为 `workspace` 参数透传给 `/api/core/fs/read`。
+   */
+  workspace?: string;
 }
 
 const NO_BRIDGE_MESSAGE = "当前窗口没有文件读取通道，无法显示文件内容";
@@ -80,10 +159,18 @@ export function TextFilePreview({
   readFile,
   resolvePath,
   onResolved,
+  workspace,
 }: TextFilePreviewProps) {
   const [state, setState] = useState<LoadState>({ status: "loading" });
   const [reloadToken, setReloadToken] = useState(0);
-  const reader = useMemo(() => readFile ?? bridgeFileTextReader(), [readFile]);
+  /**
+   * 修复 2.1-C：宿主可以注入读取器；否则优先用 daemon `/api/core/fs/read`
+   * （带 `workspace` 透传），最后才退回预加载桥的 `readFileText`。
+   */
+  const reader = useMemo(
+    () => readFile ?? bridgeFileTextReader() ?? daemonFileTextReader(workspace),
+    [readFile, workspace],
+  );
   /**
    * Both callbacks are held in refs: callers pass inline arrows, and keying the
    * read effect on their identity would re-read the file on every render.
@@ -110,7 +197,8 @@ export function TextFilePreview({
     setState({ status: "loading" });
     void (async () => {
       try {
-        let target = path;
+        // 修复 2.1-C：相对路径先按当前会话工作区拼成绝对路径再读。
+        let target = absolutizeAgainstWorkspace(path, workspace);
         let result = await reader(target);
         if (!alive) {
           return;
@@ -171,7 +259,7 @@ export function TextFilePreview({
     return () => {
       alive = false;
     };
-  }, [path, reader, reloadToken]);
+  }, [path, reader, reloadToken, workspace]);
 
   const reload = useCallback(() => setReloadToken((value) => value + 1), []);
   const ready = state.status === "ready";

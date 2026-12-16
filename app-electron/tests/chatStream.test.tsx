@@ -1101,11 +1101,12 @@ describe("changed files dropdown", () => {
       />,
     );
     const filesBlock = screen.getByTestId("turn-changed-files");
+    expect(filesBlock.getAttribute("data-open")).toBe("true");
+    const toggle = within(filesBlock).getByRole("button", { name: /2 files changed/i });
+    fireEvent.click(toggle);
     expect(filesBlock.getAttribute("data-open")).toBe("false");
-    expect(within(filesBlock).getByText("已更改 2 个文件")).toBeTruthy();
     expect(screen.queryByTestId("turn-changed-files-list")).toBeNull();
-
-    fireEvent.click(within(filesBlock).getByRole("button", { name: "已更改 2 个文件" }));
+    fireEvent.click(toggle);
     expect(filesBlock.getAttribute("data-open")).toBe("true");
     const list = screen.getByTestId("turn-changed-files-list");
     const rows = within(list).getAllByRole("listitem");
@@ -1538,7 +1539,6 @@ describe("Wave 5.3 P-UI-NAV-1 typed card navigation", () => {
         onOpenCard={onOpenCard}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: /已更改 1 个文件/ }));
     fireEvent.click(screen.getByRole("button", { name: /打开文件 D:\\Pictures\\IMG_0044.JPG/ }));
     expect(onOpenCard).toHaveBeenCalledWith({
       type: "file",

@@ -491,6 +491,33 @@ export function isImagePath(path: string): boolean {
   return dot >= 0 && IMAGE_EXTENSIONS.has(lower.slice(dot));
 }
 
+/**
+ * 修复 1.2：按扩展名推断精确 MIME。以前统一写 `"image/*"`，下游把附件交给
+ * 模型时无法判断真实类型，缩略图路径与 `path` 也对不上，图片在对话里显示成
+ * 一个打不开的通配符附件。未知扩展名返回 `undefined`（不猜）。
+ */
+const IMAGE_MIME_BY_EXTENSION: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".bmp": "image/bmp",
+  ".gif": "image/gif",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+  ".tif": "image/tiff",
+  ".tiff": "image/tiff",
+};
+
+export function imageMimeForPath(path: string): string | undefined {
+  const lower = path.trim().toLowerCase();
+  const dot = lower.lastIndexOf(".");
+  if (dot < 0) {
+    return undefined;
+  }
+  return IMAGE_MIME_BY_EXTENSION[lower.slice(dot)];
+}
+
 export function attachmentLabel(attachment: InputAttachment): string {
   if (attachment.name) {
     return attachment.name;
@@ -644,7 +671,11 @@ export async function attachmentsFromPaths(
       name,
     };
     if (isImagePath(path)) {
-      attachment.mime = "image/*";
+      // 修复 1.2：精确 MIME，绝不写通配符 `image/*`；`src` 优先用真实缩略图。
+      const mime = imageMimeForPath(path);
+      if (mime) {
+        attachment.mime = mime;
+      }
       const preview = await readLocalImagePreview(path);
       if (preview) {
         attachment.src = preview;

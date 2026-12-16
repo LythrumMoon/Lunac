@@ -157,6 +157,56 @@ let tray: Tray | null = null;
 let registeredHotkey = "";
 let quitting = false;
 let petController: PetWindowController | null = null;
+
+/**
+ * 修复 2.7-A：断点恢复的清晰边界。
+ *
+ * 关软件 / 关 AI 插件都必须先把进行中的会话落盘成 `interrupted`，否则一重进
+ * AI 插件就看不到「待继续」，或者相反地认为对方还在跑。这里调的是 daemon 的
+ * `POST /api/agent/interrupt-active`——它会把 running / waiting_approval 的
+ * 会话落盘成 `interrupted` 并保留 `resumableRun`，正是「仅重进 AI 插件自动
+ * 恢复」的依据。
+ *
+ * 短超时（默认 800ms）且永不抛错：退出流程绝不能被一个连不上的 daemon 卡住。
+ */
+export async function interruptActiveSessions(timeoutMs = 800): Promise<boolean> {
+  const handshake = daemon?.handshake;
+  if (!handshake) {
+    return false;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${handshake.port}/api/agent/interrupt-active`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${handshake.token}`,
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+        signal: controller.signal,
+      },
+    );
+    return response.ok;
+  } catch {
+    // Daemon already gone / slow: the quit path must never block on this.
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * 同步版本（供 `before-quit`）：发起请求但不等待结果。`before-quit` 是同步事件，
+ * 这里把请求打出去即可，daemon 在 `will-quit` 的 `stop()` 之前会收到它。
+ */
+export function interruptActiveSessionsNow(): void {
+  void interruptActiveSessions();
+}
+
 /** 包 2: 运行态热更新协调器（前端免重启热切 + 后端空闲原子替换）。 */
 let hotUpdate: HotUpdateCoordinator | null = null;
 /** 自举自更新：最近一次一键编译 / 热推的阶段与尾部日志。 */
@@ -446,6 +496,14 @@ function createPool(): WindowPool {
   const windowIcon = resolveAssetIcon(process.platform === "win32" ? "app_icon.ico" : "tray_icon.png");
   return new WindowPool({
     isQuitting: () => quitting,
+    // 修复 2.7-A：AI 插件窗口一隐藏（关闭按钮 / Alt+F4 / toggle 收起），进行中
+    // 的会话立刻落盘成 `interrupted`（保留 `resumableRun`），重新进入 AI 插件
+    // 时才会被自动恢复；不做这一步，会话会停在「运行中」的僵尸态。
+    onHidden: (kind: WindowKind) => {
+      if (kind === "chat") {
+        interruptActiveSessionsNow();
+      }
+    },
     createWindow: (kind: WindowKind): WindowLike => {
       const opts = windowOptions(kind, preload);
       if (kind === "chat") {
@@ -1297,6 +1355,8 @@ async function bootstrap(): Promise<void> {
         } else {
           pool.hide(kind);
         }
+        // 修复 2.7-A：`pool.hide("chat")` 已经通过 `onHidden` 把进行中的会话
+        // 落盘成 `interrupted`，这里不再重复触发。
         if (kind === "music") {
           // The standalone playlist window must never outlive the music window.
           pool.hide("music-queue");
@@ -1633,6 +1693,9 @@ if (!app.requestSingleInstanceLock()) {
 
 app.on("before-quit", () => {
   quitting = true;
+  // 修复 2.7-A：退出前把进行中的会话安全落盘成 `interrupted`（短超时，不阻塞
+  // 退出）。`will-quit` 里 daemon 才真正 stop，所以这一步还在 daemon 活着时。
+  interruptActiveSessionsNow();
   // Tear the collaboration overlay down first: it destroys the transparent
   // window and unregisters the Esc accelerator, leaving nothing behind.
   collabOverlay?.dispose();

@@ -30,15 +30,18 @@ import {
   SIDE_CHAT_TAB,
   COMPUTER_USE_TAB,
   CONTEXT_TAB,
+  REVIEW_TAB,
   reorderPreviewTabs,
   withSideChatTab,
   withComputerUseTab,
   withContextTab,
+  withReviewTab,
   tabTitleFromPath,
   type PreviewTab,
   type PreviewTabKind,
 } from "./TabBar";
 import { ContextTab, type ContextTabData } from "./ContextTab";
+import { ReviewTab, type ReviewTurnGroup } from "./ReviewTab";
 import { WorktreePanel } from "./WorktreePanel";
 import type {
   SubagentWorktreeItem,
@@ -462,6 +465,16 @@ export interface PreviewPanelProps {
   context?: ContextTabData;
   /** Bumped by the composer's right hover capsule to open 上下文. */
   contextTabRequest?: { nonce?: number };
+  /** 修复 2.1-B：Review 标签页的按轮次分组的修改文件。 */
+  reviewGroups?: readonly ReviewTurnGroup[];
+  /** 修复 2.1-B：Review 标签页的整会话修改文件。 */
+  reviewFiles?: readonly ReviewTurnGroup["files"][number][];
+  /** 修复 2.1-B：读取文件当前内容（后端未给 diff 时兜底）。 */
+  reviewReadFile?: (path: string) => Promise<string | null>;
+  /** 修复 2.1-B：点击被审阅文件时在预览里打开。 */
+  onOpenReviewFile?: (path: string) => void;
+  /** 修复 2.1-B：`Review` 卡片按钮请求聚焦该标签页。 */
+  reviewTabRequest?: { nonce?: number };
   /**
    * 调用工具时自动拉出预览工作区: the surface a tool call needs, already
    * de-duplicated by the host's nonce. `files` also carries the written path.
@@ -712,6 +725,11 @@ export function PreviewPanel({
   computerUse,
   context,
   contextTabRequest,
+  reviewGroups,
+  reviewFiles,
+  reviewReadFile,
+  onOpenReviewFile,
+  reviewTabRequest,
   autoOpen = null,
   worktrees = [],
   worktreeMetrics = null,
@@ -950,6 +968,14 @@ export function PreviewPanel({
     onRefreshWorktrees?.();
   };
 
+  /**
+   * 修复 2.1-B：`Review` 卡片按钮要求聚焦 Review 标签页，同一个标签页复用。
+   */
+  const openReviewTab = () => {
+    setTabs((current) => visiblePreviewTabs(withReviewTab(current)));
+    setActiveId(REVIEW_TAB.id);
+  };
+
   const contextRequestRef = useRef(0);
   useEffect(() => {
     const nonce = contextTabRequest?.nonce ?? 0;
@@ -960,6 +986,17 @@ export function PreviewPanel({
     openContextTab();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [contextTabRequest?.nonce]);
+
+  const reviewRequestRef = useRef(0);
+  useEffect(() => {
+    const nonce = reviewTabRequest?.nonce ?? 0;
+    if (nonce <= reviewRequestRef.current) {
+      return;
+    }
+    reviewRequestRef.current = nonce;
+    openReviewTab();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reviewTabRequest?.nonce]);
 
   /**
    * Clicking anywhere outside the group row folds the dropdown back up. The
@@ -1842,6 +1879,14 @@ export function PreviewPanel({
                   onTrimToolOutputs={onTrimToolOutputs}
                   onExport={onExportContext}
                 />
+              ) : activeTab.kind === "review" ? (
+                <ReviewTab
+                  groups={reviewGroups ?? []}
+                  sessionFiles={reviewFiles}
+                  readFile={reviewReadFile}
+                  onOpenFile={onOpenReviewFile}
+                  requestNonce={reviewTabRequest?.nonce ?? 0}
+                />
               ) : worktreeActive ? (
                 <WorktreePanel
                   items={worktrees}
@@ -1909,6 +1954,7 @@ export function PreviewPanel({
                 <TextFilePreview
                   path={activeTab.target}
                   resolvePath={resolveBareFileName}
+                  workspace={workspaceRoot}
                   onResolved={(resolved) => {
                     // Repair the tab in place so the next open uses the real path.
                     setTabs((current) =>

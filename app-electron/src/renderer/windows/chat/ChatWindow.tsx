@@ -106,6 +106,8 @@ export interface ChatWindowProps {
   onCopy?: (turn: ChatTurn) => void;
   onFork?: (turn: ChatTurn) => void;
   onRetryError?: () => void;
+  /** 修复 2.1-A：更改文件卡片 `Review` 按钮 → 预览区 Review 标签页。 */
+  onOpenReview?: () => void;
   /** Unfinished turn the daemon can re-attach (`resumableRun`). */
   resumableRun?: ResumableRunInfo | null;
   onResumeRun?: (run: ResumableRunInfo) => void;
@@ -208,6 +210,7 @@ export function ChatWindow({
   onCopy,
   onFork,
   onRetryError,
+  onOpenReview,
   resumableRun = null,
   onResumeRun,
   onDismissResumableRun,
@@ -586,6 +589,7 @@ export function ChatWindow({
                   onCopy={onCopy}
                   onFork={onFork}
                   onRetryError={onRetryError}
+                  onOpenReview={onOpenReview}
                   resumableRun={resumableRun}
                   onResumeRun={onResumeRun}
                   onDismissResumableRun={onDismissResumableRun}

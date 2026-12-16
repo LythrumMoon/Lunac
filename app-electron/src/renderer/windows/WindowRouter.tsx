@@ -56,6 +56,7 @@ import {
   TurnHistoryActionsContext,
   type CardTarget,
   type ChatAction,
+  type ChatActionStatus,
   type ChatSelection,
   type ChatTurn,
   type ChatTurnAttachment,
@@ -912,6 +913,7 @@ import type {
 } from "./preview/PreviewPanel";
 import { worktreeConflictPrompt } from "./preview/WorktreePanel";
 import type { ContextTabData } from "./preview/ContextTab";
+import type { ReviewFileEntry, ReviewTurnGroup } from "./preview/ReviewTab";
 import type { WorkspaceProject } from "./preview/WorkspaceTree";
 import { normalizeModelsSnapshot, type ModelProfile } from "./settings/modelPresets";
 import type { PersonaEntry } from "./settings/PersonasPane";
@@ -1497,6 +1499,53 @@ function LauncherHost() {
     }
   }, [client]);
 
+  /**
+   * 修复 1.2：交接给 AI 插件的附件必须是真实落盘路径。剪贴板里的图片由宿主
+   * 先落盘到 `cache/media/clipboard/`（`/api/core/clipboard` 的 `images`），
+   * 这里只放行绝对路径；裸文件名（如 `image.png`）会让 AI 窗口读不到文件。
+   */
+  const realAttachmentPaths = useCallback((files: readonly string[]) => {
+    const out: string[] = [];
+    for (const raw of files) {
+      const path = (raw ?? "").trim();
+      if (!path) {
+        continue;
+      }
+      const absolute = /^[a-zA-Z]:[\\/]/.test(path) || path.startsWith("\\\\") || path.startsWith("/");
+      if (!absolute) {
+        continue;
+      }
+      if (!out.includes(path)) {
+        out.push(path);
+      }
+    }
+    return out;
+  }, []);
+
+  /**
+   * 修复 1.2：先把预填内容（含剪贴板落盘后的真实路径）交给 AI 窗口，**等 IPC
+   * 落地**再开窗。原来 `handoffChatPrefill` 与 `openWindow("chat")` 并发发出，
+   * 新窗口常常先挂载后收到数据，于是正文/附件整段丢失。
+   */
+  const handoffToChat = useCallback(
+    async (payload: { text: string; files: string[] }) => {
+      const files = realAttachmentPaths(payload.files);
+      const text = payload.text.trim();
+      if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+        window.dispatchEvent(
+          new CustomEvent("lunac:chat-prefill", { detail: { text, files } }),
+        );
+      }
+      try {
+        await window.lunac?.handoffChatPrefill?.({ text, files });
+      } catch {
+        // 主进程交接失败不该拦住开窗：窗口自身仍会拉取待处理预填。
+      }
+      return { text, files };
+    },
+    [realAttachmentPaths],
+  );
+
   const handleLoadIcon = useCallback(
     async (path: string): Promise<string | null> => {
       if (iconCache.current.has(path)) {
@@ -1521,7 +1570,7 @@ function LauncherHost() {
   );
 
   const handleActivate = useCallback(
-    (item: LauncherResult) => {
+    async (item: LauncherResult) => {
       // Bug 4 / Bug 8: smart attachment rows route into the right tool. The AI
       // row only pre-fills the composer and never auto-sends.
       if (item.id === "smart:ocr" || item.id === "smart:convert") {
@@ -1547,17 +1596,10 @@ function LauncherHost() {
       if (item.id === "smart:ask-ai") {
         const files = attachedFiles.filter(Boolean);
         const text = query.trim();
-        if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
-          window.dispatchEvent(
-            new CustomEvent("lunac:chat-prefill", {
-              detail: { text, files },
-            }),
-          );
-        }
-        // 模块 5：Launcher 与 Chat 是两个独立窗口，真正的预填走主进程直传。
-        window.lunac?.handoffChatPrefill?.({ text, files })?.catch?.(() => {});
         clearLauncherQuery();
-        window.lunac?.openWindow("chat").catch(() => {});
+        // 修复 1.2：先等预填真正送达主进程，再开窗，消除 IPC 竞态。
+        await handoffToChat({ text, files });
+        await window.lunac?.openWindow("chat")?.catch(() => {});
         // Item 3: opening the AI plugin window dismisses the launcher.
         hideLauncherWindow();
         return;
@@ -1586,16 +1628,12 @@ function LauncherHost() {
           const files = attachedFiles.filter(Boolean);
           const text = query.trim();
           if (text || files.length > 0) {
-            if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
-              window.dispatchEvent(
-                new CustomEvent("lunac:chat-prefill", { detail: { text, files } }),
-              );
-            }
-            window.lunac?.handoffChatPrefill?.({ text, files })?.catch?.(() => {});
             clearLauncherQuery();
+            // 修复 1.2：等预填落地后再开窗，附件路径先经真实落盘校验。
+            await handoffToChat({ text, files });
           }
         }
-        window.lunac?.openWindow(builtin.windowTarget).catch(() => {});
+        await window.lunac?.openWindow(builtin.windowTarget)?.catch(() => {});
         // Item 3: builtin plugin windows dismiss the launcher.
         hideLauncherWindow();
         return;
@@ -1613,7 +1651,7 @@ function LauncherHost() {
           });
       }
     },
-    [client, loadRecency, attachedFiles, query, clearLauncherQuery],
+    [client, loadRecency, attachedFiles, query, clearLauncherQuery, handoffToChat],
   );
 
   const handleReveal = useCallback(
@@ -2028,6 +2066,8 @@ function ChatHost() {
   const restoreSessionTurnsRef = useRef<((id: string, onlyWhenEmpty: boolean) => void) | null>(null);
   /** Run ids whose resume bar the user dismissed in this window. */
   const [dismissedRunIds, setDismissedRunIds] = useState<string[]>([]);
+  /** 修复 2.7-A：已经自动续跑过的 runId，同一个断点绝不自动续第二次。 */
+  const autoResumedRunIdsRef = useRef(new Set<string>());
   /** A `resume-run` request is in flight. */
   const [resumingRun, setResumingRun] = useState(false);
 
@@ -2565,34 +2605,163 @@ function ChatHost() {
     window.lunac?.expandChatWindow?.(true)?.catch?.(() => {});
     setContextTabRequest((current) => ({ nonce: current.nonce + 1 }));
   }, []);
-  const openAttachmentInPreview = useCallback((path: string) => {
-    const target = normalizeLocalPath(path);
-    if (!target) {
-      return;
-    }
+  /**
+   * 修复 2.1-A / 2.1-B：更改文件卡片的 `Review` 按钮 → 展开预览区并聚焦
+   * `Review` 标签页。
+   */
+  const [reviewTabRequest, setReviewTabRequest] = useState<{ nonce: number }>({ nonce: 0 });
+  const openReviewTabInPreview = useCallback(() => {
     setPreviewOpen(true);
-    // Opening a file from a bubble / blue path / changed-file row must work even
-    // when the Electron chat window is only a halo: expand it first.
     window.lunac?.expandChatWindow?.(true)?.catch?.(() => {});
-    setPreviewAttachment((current) => ({ path: target, nonce: current.nonce + 1 }));
+    setReviewTabRequest((current) => ({ nonce: current.nonce + 1 }));
   }, []);
+  /**
+   * 修复 2.1-C：相对路径读取兜底。工具/历史里常记 `hello-lunac.md` 这样的
+   * 相对路径，直接拿它去读一定 `文件不存在`。先用当前会话 `workspacePath`
+   * 规范拼接成绝对路径，再交给预览区。
+   */
+  const resolveRelativePath = useCallback(
+    (raw: string): string => {
+      const path = normalizeLocalPath(raw);
+      if (!path) {
+        return "";
+      }
+      const root = normalizeLocalPath(workspacePath || activeSessionMeta?.workspace || "");
+      if (!root) {
+        return path;
+      }
+      const absolute =
+        /^[a-zA-Z]:[\\/]/.test(path) || path.startsWith("\\\\") || path.startsWith("/");
+      if (absolute) {
+        return path;
+      }
+      const separator = root.includes("\\") ? "\\" : "/";
+      const trimmedRoot = root.replace(/[\\/]+$/, "");
+      const relative = path.replace(/^[\\/]+/, "").replace(/\//g, separator);
+      return `${trimmedRoot}${separator}${relative}`;
+    },
+    [activeSessionMeta?.workspace, workspacePath],
+  );
+
+  const openAttachmentInPreview = useCallback(
+    (path: string) => {
+      const target = resolveRelativePath(path);
+      if (!target) {
+        return;
+      }
+      setPreviewOpen(true);
+      // Opening a file from a bubble / blue path / changed-file row must work even
+      // when the Electron chat window is only a halo: expand it first.
+      window.lunac?.expandChatWindow?.(true)?.catch?.(() => {});
+      setPreviewAttachment((current) => ({ path: target, nonce: current.nonce + 1 }));
+    },
+    [resolveRelativePath],
+  );
+
+  /**
+   * 修复 2.1-B：预览区 `Review` 标签页的数据源。按轮次分组的修改文件直接取
+   * 该轮的 `ChatTurn.files`（工具真改过的文件），整会话视图是各轮去重后的
+   * 并集；两处都只读前端已有状态，不额外请求后端。
+   */
+  const reviewTurnGroups = useMemo<ReviewTurnGroup[]>(() => {
+    const groups: ReviewTurnGroup[] = [];
+    turns.forEach((turn, index) => {
+      const files: ReviewFileEntry[] = (turn.files ?? []).map((file) => ({
+        path: file.path,
+        additions: file.additions,
+        deletions: file.deletions,
+        status: file.status,
+      }));
+      if (files.length === 0) {
+        return;
+      }
+      const asked = (turn.user ?? "").replace(/\s+/g, " ").trim();
+      groups.push({
+        turn: index + 1,
+        summary: asked
+          ? asked.length > 18
+            ? `${asked.slice(0, 18)}…`
+            : asked
+          : `第 ${index + 1} 轮`,
+        files,
+      });
+    });
+    return groups;
+  }, [turns]);
+
+  /** Whole-session view: the same files de-duplicated, newest stats win. */
+  const reviewSessionFiles = useMemo<ReviewFileEntry[]>(() => {
+    const byPath = new Map<string, ReviewFileEntry>();
+    for (const group of reviewTurnGroups) {
+      for (const file of group.files) {
+        const key = file.path.trim().toLowerCase();
+        if (!key) {
+          continue;
+        }
+        byPath.set(key, file);
+      }
+    }
+    return [...byPath.values()];
+  }, [reviewTurnGroups]);
+
+  /**
+   * 修复 2.1-B：后端没给逐行 diff 时，`Review` 标签页用文件当前内容兜底对比。
+   * 相对路径先按会话工作区拼成绝对路径，读不到就返回 `null`（界面显示 `—`）。
+   */
+  const readReviewFile = useCallback(
+    async (path: string): Promise<string | null> => {
+      const target = resolveRelativePath(path) || path.trim();
+      if (!target) {
+        return null;
+      }
+      const host = (
+        window as unknown as {
+          lunac?: {
+            readFilePreview?: (
+              p: string,
+            ) =>
+              | Promise<{ kind?: string; content?: string } | null>
+              | { kind?: string; content?: string }
+              | null;
+          };
+        }
+      ).lunac;
+      try {
+        const preview = await host?.readFilePreview?.(target);
+        if (!preview || typeof preview !== "object" || preview.kind === "image") {
+          return null;
+        }
+        return typeof preview.content === "string" ? preview.content : null;
+      } catch {
+        return null;
+      }
+    },
+    [resolveRelativePath],
+  );
+
   /**
    * Chat card navigation. A typed directory (second argument) or a
    * command/url/symbol target travels through PreviewPanel; a bare path keeps
    * the legacy attachment-style open.
    */
-  const openCardInPreview = useCallback((path: string, target?: CardTarget) => {
-    const typed: CardTarget | null =
-      target ??
-      (path.trim() ? { type: "file", target: normalizeLocalPath(path) } : null);
-    if (!typed || !typed.target) {
-      return;
-    }
-    setPreviewOpen(true);
-    window.lunac?.expandChatWindow?.(true)?.catch?.(() => {});
-    previewNavigationNonce.current += 1;
-    setPreviewNavigation({ ...typed, nonce: previewNavigationNonce.current });
-  }, []);
+  const openCardInPreview = useCallback(
+    (path: string, target?: CardTarget) => {
+      const typed: CardTarget | null =
+        target ??
+        (path.trim() ? { type: "file", target: normalizeLocalPath(path) } : null);
+      if (!typed || !typed.target) {
+        return;
+      }
+      // 修复 2.1-C：相对路径先规范拼成绝对路径，预览区才读得到内容。
+      const resolvedTarget =
+        typed.type === "file" ? resolveRelativePath(typed.target) || typed.target : typed.target;
+      setPreviewOpen(true);
+      window.lunac?.expandChatWindow?.(true)?.catch?.(() => {});
+      previewNavigationNonce.current += 1;
+      setPreviewNavigation({ ...typed, target: resolvedTarget, nonce: previewNavigationNonce.current });
+    },
+    [resolveRelativePath],
+  );
   const previewSeenRef = useRef(new Set<string>());
   useEffect(() => {
     const fresh: string[] = [];
@@ -4376,6 +4545,91 @@ function ChatHost() {
     setDismissedRunIds((ids) => (ids.includes(runId) ? ids : [...ids, runId]));
   }, []);
 
+  /**
+   * 修复 2.7-A：收敛僵尸 `running` 行。
+   *
+   * 窗口隐藏期间主进程已经 `POST /api/agent/interrupt-active`，daemon 把进行中
+   * 的回合落盘成 `interrupted`，但这个窗口里的转录还停在上次的流式状态：回合
+   * 没完成、工具行还在转圈。这里把「不属于任何活着的 slot」的未完成回合一次性
+   * 定格成「已中断」，未结束的工具行标成失败，界面不再假装它还在跑。
+   * 基准测试会话（`benchmark`）不是对话槽位，永远跳过。
+   */
+  const settleZombieTurns = useCallback(() => {
+    const live = new Set(runningSessionIdsRef.current);
+    live.add(BENCHMARK_SESSION_ID);
+    writeTurns((current) => {
+      let changed = false;
+      const next: Record<string, ChatTurn[]> = {};
+      for (const [sessionId, list] of Object.entries(current)) {
+        if (live.has(sessionId) || !list.some((turn) => !turn.completed)) {
+          next[sessionId] = list;
+          continue;
+        }
+        changed = true;
+        next[sessionId] = list.map<ChatTurn>((turn) => {
+          if (turn.completed) {
+            return turn;
+          }
+          return {
+            ...turn,
+            completed: true,
+            terminalReason: "exited",
+            actions: turn.actions?.map((action) =>
+              action.status === "running"
+                ? { ...action, status: "error" as ChatActionStatus, isError: true }
+                : action,
+            ),
+          };
+        });
+      }
+      return changed ? next : current;
+    });
+  }, [writeTurns]);
+
+  /**
+   * 修复 2.7-A：断点自动续跑的边界。
+   *
+   * 只有「用户把 AI 插件窗口重新打开 / 切回来」这一条路径会调用它（见下面的
+   * `onWindowVisibility` 订阅）；窗口没打开时后台绝不偷跑。命中条件严格：
+   * 当前会话带着 daemon 的 `resumableRun`、状态是中断（不是真的还在跑），并且
+   * 这个 runId 既没被用户「忽略」过、也没被自动续跑过。
+   */
+  const autoResumeInterrupted = useCallback(() => {
+    if (!client || resumingRun) {
+      return;
+    }
+    const session = sessions.find((item) => item.id === activeSessionId);
+    const run = session?.resumableRun;
+    if (!session || !run) {
+      return;
+    }
+    if (session.status === "running" || session.status === "waiting_approval") {
+      return;
+    }
+    const runId = run.runId || `${session.id}:${run.turn ?? 0}`;
+    if (!runId || autoResumedRunIdsRef.current.has(runId)) {
+      return;
+    }
+    if (dismissedRunIds.includes(runId)) {
+      return;
+    }
+    autoResumedRunIdsRef.current.add(runId);
+    resumeInterruptedRun(run);
+  }, [activeSessionId, client, dismissedRunIds, resumingRun, resumeInterruptedRun, sessions]);
+
+  useEffect(() => {
+    const off = window.lunac?.onWindowVisibility?.((payload) => {
+      if (payload.kind !== "chat" || !payload.visible) {
+        return;
+      }
+      settleZombieTurns();
+      autoResumeInterrupted();
+    });
+    return () => {
+      off?.();
+    };
+  }, [autoResumeInterrupted, settleZombieTurns]);
+
   useEffect(() => {
     sideController.setSender((text) => {
       if (!client) {
@@ -4521,6 +4775,7 @@ function ChatHost() {
         resumingRun={resumingRun}
         onOpenFile={openCardInPreview}
         onOpenAttachmentFile={openAttachmentInPreview}
+        onOpenReview={openReviewTabInPreview}
         onAllowAll={() => {
           for (const request of approvalRequestsRef.current) {
             respondToApproval(request.id, "allow");
@@ -4569,6 +4824,11 @@ function ChatHost() {
             sideChatRequest={sideChatRequest}
             context={contextTabInfo}
             contextTabRequest={contextTabRequest}
+            reviewTabRequest={reviewTabRequest}
+            reviewGroups={reviewTurnGroups}
+            reviewFiles={reviewSessionFiles}
+            reviewReadFile={readReviewFile}
+            onOpenReviewFile={(path) => openCardInPreview(path)}
             sessionId={activeSessionId}
             onOpenFile={(path) => openCardInPreview(path)}
             onResolveWorktreeConflicts={(item) => send(worktreeConflictPrompt(item))}
@@ -4733,6 +4993,16 @@ interface PreviewHostProps {
   context?: ContextTabData;
   /** Nonce that focuses the 上下文 tab when the composer capsule is clicked. */
   contextTabRequest?: { nonce?: number };
+  /** 修复 2.1-B：`Review` 卡片按钮请求聚焦 `Review` 标签页。 */
+  reviewTabRequest?: { nonce?: number };
+  /** 修复 2.1-B：`Review` 标签页的按轮次分组修改文件。 */
+  reviewGroups?: readonly ReviewTurnGroup[];
+  /** 修复 2.1-B：`Review` 标签页的整会话修改文件。 */
+  reviewFiles?: readonly ReviewFileEntry[];
+  /** 修复 2.1-B：读取文件当前内容（后端没给 diff 时兜底）。 */
+  reviewReadFile?: (path: string) => Promise<string | null>;
+  /** 修复 2.1-B：点击被审阅文件时在预览区打开。 */
+  onOpenReviewFile?: (path: string) => void;
   /** Current conversation whose subagent worktrees are shown by the 并行 tab. */
   sessionId?: string;
   /** Host navigation that opens a conflict file in the preview workspace. */
@@ -4759,6 +5029,11 @@ function PreviewHost({
   sideChatRequest,
   context,
   contextTabRequest,
+  reviewTabRequest,
+  reviewGroups,
+  reviewFiles,
+  reviewReadFile,
+  onOpenReviewFile,
   sessionId = "",
   onOpenFile,
   onResolveWorktreeConflicts,
@@ -5002,6 +5277,11 @@ function PreviewHost({
         computerUse={computerUse}
         context={context}
         contextTabRequest={contextTabRequest}
+        reviewTabRequest={reviewTabRequest}
+        reviewGroups={reviewGroups}
+        reviewFiles={reviewFiles}
+        reviewReadFile={reviewReadFile}
+        onOpenReviewFile={onOpenReviewFile}
         worktrees={worktrees}
         worktreeMetrics={worktreeMetrics}
         worktreeLoading={worktreeLoading}
@@ -5337,7 +5617,7 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
               </span>
               <button
                 type="button"
-                className="lunac-btn"
+                className="lunac-settings-pill-btn"
                 onClick={() => window.lunac?.openWindow(plugin.windowTarget).catch(() => {})}
               >
                 打开

@@ -464,6 +464,48 @@ button {
 }
 
 /* ------------------------------------------------------------------ */
+/* StatusPill (inline status label)                                    */
+/* ------------------------------------------------------------------ */
+
+.lunac-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.lunac-status-pill[data-tone="accent"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.4);
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-accent);
+}
+
+.lunac-status-pill[data-tone="success"] {
+  border-color: rgba(var(--lunac-success-rgb), 0.4);
+  background: rgba(var(--lunac-success-rgb), 0.12);
+  color: var(--lunac-success);
+}
+
+.lunac-status-pill[data-tone="warning"] {
+  border-color: rgba(var(--lunac-warning-rgb), 0.4);
+  background: rgba(var(--lunac-warning-rgb), 0.12);
+  color: var(--lunac-warning);
+}
+
+.lunac-status-pill[data-tone="danger"] {
+  border-color: rgba(var(--lunac-danger-rgb), 0.4);
+  background: rgba(var(--lunac-danger-rgb), 0.12);
+  color: var(--lunac-danger);
+}
+
+/* ------------------------------------------------------------------ */
 /* SessionSidebar (224px parallel-session rail)                        */
 /* ------------------------------------------------------------------ */
 
@@ -984,6 +1026,14 @@ button {
 
 .lunac-chat-error__suggestion {
   color: var(--lunac-text-muted);
+}
+
+.lunac-chat-error__details {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  margin-top: 2px;
 }
 
 .lunac-chat-error__details-toggle {
@@ -10680,6 +10730,14 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   display: none;
 }
 
+/* TerminalView mounted inside the preview terminal pane: fill the pane and let
+   the pane own the padding, so xterm's fit addon measures real rows. */
+.lunac-preview-terminal__xterm {
+  height: 100%;
+  min-height: 0;
+  padding: 0;
+}
+
 .lunac-terminal,
 .lunac-terminal__host,
 .lunac-terminal .xterm,
@@ -13956,41 +14014,3 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   background: rgba(var(--lunac-accent-rgb), 0.14);
 }
 
-/* ------------------------------------------------------------------ */
-/* 音乐插件本地播放响度统一（关 / 标准 -14 LUFS / 响亮 -11 LUFS）    */
-/* ------------------------------------------------------------------ */
-
-.lunac-music__loudness {
-  display: inline-flex;
-  align-items: center;
-  gap: 1px;
-  padding: 2px;
-  border: var(--lunac-border-width) solid var(--lunac-divider);
-  border-radius: var(--lunac-radius-sm);
-  background: var(--lunac-surface-sunken);
-}
-
-.lunac-music__loudness-btn {
-  height: 20px;
-  padding: 0 6px;
-  border: 0;
-  border-radius: var(--lunac-radius-sm);
-  background: transparent;
-  color: var(--lunac-text-muted);
-  font-family: inherit;
-  font-size: 10.5px;
-  line-height: 1;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: color var(--lunac-motion-fast) var(--lunac-ease-out),
-    background-color var(--lunac-motion-fast) var(--lunac-ease-out);
-}
-
-.lunac-music__loudness-btn:hover {
-  color: var(--lunac-text);
-}
-
-.lunac-music__loudness-btn[data-active="true"] {
-  background: rgba(var(--lunac-accent-rgb), 0.18);
-  color: var(--lunac-accent);
-}

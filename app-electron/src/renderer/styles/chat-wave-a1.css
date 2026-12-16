@@ -71,6 +71,15 @@
   color: var(--lunac-text-dim);
 }
 
+/* 修复 2.2-B：思考进行中实时秒数，位于呼吸灯与内核胶囊之间。 */
+.lunac-turn-thinking__elapsed {
+  flex: none;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .lunac-turn-thinking__preview {
   min-width: 0;
   overflow: hidden;
@@ -671,21 +680,38 @@
 }
 
 /* ------------------------------------------------------------------ */
-/* Changed files: `已更改 N 个文件` heading plus one row per file.      */
+/* Changed files: `宸叉洿鏀? N 涓枃浠?` heading plus one row per file.      */
 /* ------------------------------------------------------------------ */
+
+/* 淇 2.1-A锛氬渾瑙掕竟妗嗙嫭绔嬫洿鏀规枃浠跺崱鐗囷紱
+   淇 2.1-A锛氳繃绋嬪唴澶氭枃浠舵姌鍙犵殑绱у噾瀛愬崱鐗囷紱
+   淇 2.1-B锛氶瑙堝尯 Review 鏍囩椤点€?                                            */
 
 .lunac-chat-files {
   margin: 6px 0 4px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-md);
+  background: var(--lunac-surface);
+  overflow: hidden;
+}
+
+.lunac-chat-files__bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 6px 0 4px;
 }
 
 .lunac-chat-files__head {
   display: inline-flex;
+  flex: 1;
   align-items: center;
   gap: 6px;
-  height: 24px;
-  padding: 0 8px 0 6px;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
   border: var(--lunac-border-width) solid transparent;
-  border-radius: 999px;
+  border-radius: var(--lunac-radius-sm);
   background: transparent;
   color: var(--lunac-text-dim);
   font-size: 11.5px;
@@ -693,13 +719,14 @@
 }
 
 .lunac-chat-files__head:hover {
-  border-color: var(--lunac-border);
-  background: rgba(255, 255, 255, 0.04);
+  background: rgba(var(--lunac-white-rgb), 0.04);
+  color: var(--lunac-text);
 }
 
 .lunac-chat-files__title {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .lunac-chat-files__chevron {
@@ -708,13 +735,35 @@
   transition: transform var(--lunac-motion-fast) var(--lunac-ease-out);
 }
 
-.lunac-chat-files[data-open="true"] .lunac-chat-files__chevron {
-  transform: rotate(90deg);
+.lunac-chat-files[data-open="false"] .lunac-chat-files__chevron {
+  transform: rotate(-90deg);
+}
+
+.lunac-chat-files__review {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.lunac-chat-files__review:hover {
+  border-color: rgba(var(--lunac-accent-rgb), 0.5);
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
 }
 
 .lunac-chat-files__list {
-  margin: 4px 0 0;
-  padding: 4px 0 0 6px;
+  margin: 0;
+  padding: 2px 0 4px;
   border-top: var(--lunac-border-width) solid var(--lunac-divider);
   list-style: none;
 }
@@ -724,7 +773,7 @@
   align-items: center;
   gap: 6px;
   width: 100%;
-  padding: 2px 6px;
+  padding: 3px 10px;
   border: 0;
   border-radius: 4px;
   background: transparent;
@@ -746,12 +795,31 @@
 }
 
 .lunac-chat-files__name {
-  flex: 1;
+  flex: none;
+  max-width: 55%;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: Consolas, "Courier New", monospace;
+}
+
+.lunac-chat-files__parent {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+}
+
+.lunac-chat-files__stat {
+  display: inline-flex;
+  flex: none;
+  gap: 5px;
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
 }
 
 .lunac-chat-files__add {
@@ -769,6 +837,268 @@
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
+
+/* 杩囩▼鍐呭鏂囦欢鎶樺彔锛氬悓娆惧崟琛岀揣鍑戝瓙鍗＄墖銆? */
+.lunac-chat-files-compact {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 2px 0 4px;
+  border: var(--lunac-border-width) solid var(--lunac-divider);
+  border-radius: var(--lunac-radius-sm);
+  background: rgba(var(--lunac-white-rgb), 0.02);
+  overflow: hidden;
+}
+
+.lunac-chat-files-compact__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 2px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-chat-files-compact__row:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.1);
+  color: var(--lunac-text);
+}
+
+.lunac-chat-files-compact__more {
+  width: 100%;
+  padding: 2px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-chat-files-compact__more:hover {
+  color: var(--lunac-text);
+}
+
+/* Review 鏍囩椤碉細杞绛涢€夎兌鍥? + 鍐呰仈 Unified Diff銆? */
+.lunac-review-tab {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+  background: var(--lunac-surface);
+}
+
+.lunac-review-tab__bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
+}
+
+.lunac-review-tab__filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.4);
+  border-radius: 999px;
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-review-tab__filter:hover {
+  border-color: rgba(var(--lunac-accent-rgb), 0.7);
+  background: rgba(var(--lunac-accent-rgb), 0.2);
+}
+
+.lunac-review-tab__filter-label {
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-review-tab__filter-clear {
+  flex: none;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-review-tab__scope {
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+}
+
+.lunac-review-tab__empty,
+.lunac-review-tab__notice {
+  padding: 12px;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+}
+
+.lunac-review-tab__list {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 6px 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.lunac-review-tab__item + .lunac-review-tab__item {
+  border-top: var(--lunac-border-width) solid var(--lunac-divider);
+}
+
+.lunac-review-tab__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px;
+}
+
+.lunac-review-tab__toggle {
+  display: inline-flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 24px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-review-tab__toggle:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.1);
+  color: var(--lunac-text);
+}
+
+.lunac-review-tab__chevron {
+  flex: none;
+  opacity: 0.55;
+  transition: transform var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-review-tab__toggle[aria-expanded="true"] .lunac-review-tab__chevron {
+  transform: rotate(90deg);
+}
+
+.lunac-review-tab__name {
+  flex: none;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: Consolas, "Courier New", monospace;
+}
+
+.lunac-review-tab__parent {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+}
+
+.lunac-review-tab__stat {
+  display: inline-flex;
+  flex: none;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-review-tab__add {
+  color: var(--lunac-success);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.lunac-review-tab__del {
+  color: var(--lunac-danger);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.lunac-review-tab__open {
+  flex: none;
+  height: 22px;
+  padding: 0 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.lunac-review-tab__open:hover {
+  border-color: rgba(var(--lunac-accent-rgb), 0.5);
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+}
+
+.lunac-review-tab__diff {
+  margin: 0 12px 8px;
+  border: var(--lunac-border-width) solid var(--lunac-divider);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-sunken);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 11.5px;
+  overflow: hidden;
+}
+
+.lunac-review-tab__line {
+  display: flex;
+  gap: 6px;
+  padding: 0 8px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--lunac-text-dim);
+}
+
+.lunac-review-tab__line--add {
+  background: rgba(var(--lunac-success-rgb), 0.12);
+  color: var(--lunac-success);
+}
+
+.lunac-review-tab__line--del {
+  background: rgba(var(--lunac-danger-rgb), 0.12);
+  color: var(--lunac-danger);
+}
+
+.lunac-review-tab__sign {
+  flex: none;
+  width: 10px;
+  opacity: 0.75;
+}
+
+.lunac-review-tab__text {
+  flex: 1;
+  min-width: 0;
+}
+
+.lunac-review-tab__fold {
+  padding: 0 8px;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  font-style: italic;
+}
+
 
 /* ------------------------------------------------------------------ */
 /* Answer toolbar: icon copy / fork, then numbers-only stat pills.     */
@@ -1111,7 +1441,7 @@
   gap: 4px 12px;
 }
 
-/* 本轮总消耗: the one SUM row above the per-field grid, so the popover's total
+/* 鏈疆鎬绘秷鑰?: the one SUM row above the per-field grid, so the popover's total
    and the left bar's number are visibly the same quantity. */
 .lunac-input-card__usage-popover-total {
   display: flex;
@@ -1142,7 +1472,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Wave 5.1 P-UI-CTX-1: OpenCode-style 上下文 tab. */
+/* Wave 5.1 P-UI-CTX-1: OpenCode-style 涓婁笅鏂? tab. */
 .lunac-context-tab {
   display: flex;
   flex-direction: column;
@@ -1422,7 +1752,7 @@
 }
 
 /* ------------------------------------------------------------------ */
-/* M9: 并行子代理 Worktree 监控与冲突消解面板。                        */
+/* M9: 骞惰瀛愪唬鐞? Worktree 鐩戞帶涓庡啿绐佹秷瑙ｉ潰鏉裤€?                        */
 /* ------------------------------------------------------------------ */
 
 .lunac-worktree-panel {
@@ -1732,7 +2062,7 @@
   color: var(--lunac-accent);
 }
 
-/* Count badge on the 并行 action button while worktrees / conflicts are live. */
+/* Count badge on the 骞惰 action button while worktrees / conflicts are live. */
 .lunac-preview-panel__action-badge {
   position: absolute;
   top: -4px;
@@ -1751,7 +2081,7 @@
 }
 
 /* ------------------------------------------------------------------ */
-/* Wave 5.3 P-UI-NAV-1: hidden 额外 category, highlight and modal.     */
+/* Wave 5.3 P-UI-NAV-1: hidden 棰濆 category, highlight and modal.     */
 /* ------------------------------------------------------------------ */
 
 .lunac-workspace-tree__tab-count {
@@ -2239,7 +2569,7 @@
 }
 
 
-/* ���� M10 �ּ�·�������֣�ģ�������Ƕ���� ������������������������������������������������������ */
+/* ── M10 分级路由与容灾（模型面板内嵌区） ─────────────────────────── */
 
 .lunac-models-pane__scroll {
   flex: 1;
@@ -2504,7 +2834,7 @@
   color: var(--lunac-text-muted);
 }
 
-/* ── Batch 1: Composer thumbnail click preview, ApprovalDock dark theme & nested Markdown lists ── */
+/* 鈹€鈹€ Batch 1: Composer thumbnail click preview, ApprovalDock dark theme & nested Markdown lists 鈹€鈹€ */
 .lunac-input-card__thumb-open {
   display: block;
   padding: 0;

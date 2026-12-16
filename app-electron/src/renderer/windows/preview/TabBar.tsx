@@ -16,7 +16,8 @@ export type PreviewTabKind =
   | "url"
   | "side-chat"
   | "computer-use"
-  | "context";
+  | "context"
+  | "review";
 
 export interface PreviewTab {
   id: string;
@@ -48,6 +49,28 @@ export const CONTEXT_TAB: PreviewTab = {
   kind: "context",
   target: "",
 };
+
+/** 修复 2.1-B：更改文件审阅标签页，复用而不是重复打开。 */
+export const REVIEW_TAB: PreviewTab = {
+  id: "review",
+  title: "Review",
+  kind: "review",
+  target: "",
+};
+
+/** Open the single Review tab: reuse the existing one when present. */
+export function withReviewTab(tabs: readonly PreviewTab[]): PreviewTab[] {
+  const existing = tabs.find((tab) => tab.kind === "review");
+  if (existing) {
+    if (existing.title === REVIEW_TAB.title && existing.target === REVIEW_TAB.target) {
+      return [...tabs];
+    }
+    return tabs.map((tab) =>
+      tab.kind === "review" ? { ...tab, title: REVIEW_TAB.title, target: REVIEW_TAB.target } : { ...tab },
+    );
+  }
+  return [...tabs.map((tab) => ({ ...tab })), { ...REVIEW_TAB }];
+}
 
 /** Open the single 上下文 tab: reuse the existing one when present. */
 export function withContextTab(tabs: readonly PreviewTab[]): PreviewTab[] {

@@ -195,6 +195,63 @@ export function resetAutoStagedClipboard(): void {
   autoStagedClipboard.clear();
 }
 
+/**
+ * 修复 1.2：把剪贴板里还没有磁盘路径的图片（截图 DIB）先经宿主落盘，返回真实
+ * 绝对路径。返回空数组表示没有可落盘的图片；调用方只在拿到绝对路径后才把附件
+ * 交给 AI 插件。
+ */
+export async function stagePastedImages(files: readonly File[]): Promise<string[]> {
+  const stage = (
+    window as unknown as {
+      lunac?: {
+        stageClipboardImage?: (payload: { data: string; mime: string }) => Promise<string | null>;
+      };
+    }
+  ).lunac?.stageClipboardImage;
+  if (typeof stage !== "function") {
+    return [];
+  }
+  const out: string[] = [];
+  for (const file of files) {
+    const mime = (file.type || "").trim().toLowerCase();
+    if (!mime.startsWith("image/")) {
+      continue;
+    }
+    let data = "";
+    try {
+      data = await readFileAsDataUrl(file);
+    } catch {
+      data = "";
+    }
+    if (!data) {
+      continue;
+    }
+    try {
+      const staged = await stage({ data, mime });
+      const path = typeof staged === "string" ? staged.trim() : "";
+      if (path && !out.includes(path)) {
+        out.push(path);
+      }
+    } catch {
+      // 落盘失败就不加附件：宁可没有附件，也不能丢一个打不开的裸文件名。
+    }
+  }
+  return out;
+}
+
+/** Reads one dropped / pasted `File` as a data URL for the staging bridge. */
+async function readFileAsDataUrl(file: File): Promise<string> {
+  if (typeof FileReader === "undefined") {
+    return "";
+  }
+  return new Promise<string>((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+    reader.onerror = () => resolve("");
+    reader.readAsDataURL(file);
+  });
+}
+
 export function evaluateCalculator(expression: string): string | null {
   const text = expression.replace(/\s+/g, "");
   if (!text || !/^[0-9+\-*/().]+$/.test(text) || !/[+\-*/]/.test(text)) {
@@ -846,10 +903,18 @@ export function LauncherWindow({
       // daemon. Only real on-disk paths are attached; a bare "image.png" must
       // never reach the drawer because its preview would fail with 文件不存在.
       if (onReadClipboard) {
-        void onReadClipboard().then((native) => {
+        void onReadClipboard().then(async (native) => {
           const nativeFiles = [...(native?.files ?? []), ...(native?.images ?? [])];
           if (nativeFiles.length > 0) {
             setFiles([...attachedFiles, ...nativeFiles]);
+            return;
+          }
+          // 修复 1.2：系统剪贴板读不到磁盘路径（截图还在 DIB 里）时，先把
+          // 图片落盘成真实文件，再把绝对路径放进附件条——绝不能把裸文件名
+          // 交给 AI 插件，否则附件预览和模型读取都会失败。
+          const staged = await stagePastedImages(files);
+          if (staged.length > 0) {
+            setFiles([...attachedFiles, ...staged]);
           }
         });
       }
@@ -873,7 +938,6 @@ export function LauncherWindow({
       });
     }
   };
-
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     const files = Array.from(event.dataTransfer?.files ?? []);

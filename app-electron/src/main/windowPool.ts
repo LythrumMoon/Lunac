@@ -33,6 +33,11 @@ export interface WindowLike {
 export interface WindowPoolOptions {
   createWindow(kind: WindowKind): WindowLike;
   isQuitting(): boolean;
+  /**
+   * 修复 2.7-A：任一隐藏路径（IPC 关闭、`toggle` 收起、OS 自己的 close 事件）
+   * 都会走 `hide`，所以 AI 插件的「进行中会话落盘」挂在这里，三条路不会漏。
+   */
+  onHidden?(kind: WindowKind): void;
 }
 
 /** v2 reference AI window size before per-display clamping. */
@@ -176,6 +181,11 @@ export class WindowPool {
     }
     window.hide();
     this.notify(kind, window, false);
+    try {
+      this.options.onHidden?.(kind);
+    } catch {
+      // A throwing hook must never break the window lifecycle.
+    }
   }
 
   toggle(kind: WindowKind): void {

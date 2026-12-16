@@ -265,6 +265,51 @@ describe("parallel chat slots", () => {
     expect(screen.queryByText(/回复乙/)).toBeNull();
     messageResolver?.();
   });
+
+  it("keeps chat1 streaming to a clean finish after chat0 already ended", async () => {
+    const { container } = render(<WindowRouter kind="chat" />);
+    await screen.findByRole("button", { name: "AI 设置" });
+    const socketOf = (slot: string) => FakeSocket.all.find((ws) => ws.slot === slot);
+
+    // A（chat0）先跑起来并吐出一段回答。
+    await typeAndSend("甲先问");
+    await waitFor(() => expect(calls).toContain("POST /api/agent/chat0/send"));
+    socketOf("chat0")?.emitText("甲的回答");
+    await waitFor(() => expect(screen.getByText(/甲的回答/)).toBeTruthy());
+
+    // B（chat1）占住并行槽位，也开始自己的流。
+    fireEvent.click(screen.getByRole("button", { name: "新建对话" }));
+    await typeAndSend("乙后问");
+    await waitFor(() => expect(calls).toContain("POST /api/agent/chat1/send"));
+    socketOf("chat1")?.emitText("乙的第一段");
+    await waitFor(() => expect(screen.getByText(/乙的第一段/)).toBeTruthy());
+
+    // A 正常收尾：这个终端帧只能落在 chat0 的转录上，不能把还在流的 B 判死。
+    socketOf("chat0")?.emit({ type: "result", subtype: "success", result: "甲的回答" });
+    // A 的收尾不得顺手把 B 的槽位停掉。
+    expect(calls).not.toContain("POST /api/agent/chat1/stop");
+    expect(screen.queryByText(/请求未完成/)).toBeNull();
+    expect(container.querySelector('.lunac-chat-turn[data-completed="false"]')).toBeTruthy();
+
+    // B 继续流式，直到自己也收到正常的终端帧。
+    socketOf("chat1")?.emitText("，乙的第二段");
+    await waitFor(() => expect(screen.getByText(/乙的第二段/)).toBeTruthy());
+    expect(screen.getByText(/乙的第一段/)).toBeTruthy();
+    socketOf("chat1")?.emit({
+      type: "result",
+      subtype: "success",
+      result: "乙的第一段，乙的第二段",
+    });
+    await waitFor(() =>
+      expect(container.querySelector('.lunac-chat-turn[data-completed="true"]')).toBeTruthy(),
+    );
+    // 正常完成：两张回答都在，而且没有「请求未完成」错误卡。
+    expect(screen.getByText(/乙的第一段/)).toBeTruthy();
+    expect(screen.getByText(/乙的第二段/)).toBeTruthy();
+    expect(screen.queryByText(/请求未完成/)).toBeNull();
+    expect(container.querySelector(".lunac-chat-error")).toBeNull();
+    messageResolver?.();
+  });
 });
 
 describe("terminal agent frames", () => {

@@ -1314,6 +1314,45 @@
   height: 14px;
 }
 
+/* Loudness leveller: 关 / 标准 / 响亮, a segmented capsule on the vinyl palette */
+
+.lunac-music__loudness {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px;
+  border: 1px solid rgba(var(--lunac-music-primary-rgb), 0.26);
+  border-radius: 999px;
+  background: rgba(var(--lunac-music-slate-deep-rgb), 0.55);
+  box-shadow: inset 0 1px 0 rgba(var(--lunac-music-shadow-ink-rgb), 0.45);
+}
+
+.lunac-music__loudness-btn {
+  height: 20px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-music-text-dim);
+  font-family: inherit;
+  font-size: 10.5px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 160ms ease, background 160ms ease, box-shadow 160ms ease;
+}
+
+.lunac-music__loudness-btn:hover {
+  color: var(--lunac-music-ink);
+  background: rgba(var(--lunac-music-primary-rgb), 0.14);
+}
+
+.lunac-music__loudness-btn[data-active="true"] {
+  background: rgba(var(--lunac-music-primary-rgb), 0.24);
+  color: var(--lunac-music-text-bright);
+  box-shadow: inset 0 0 0 1px rgba(var(--lunac-music-ink-rgb), 0.34);
+}
+
 /* Play queue popover ----------------------------------------------- */
 
 .lunac-music__queue-popover {
@@ -1560,6 +1599,12 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Playlist rows in the track context menu: checked = already contains it. */
+.lunac-music__context-playlist[data-checked="true"] {
+  background: rgba(var(--lunac-music-primary-rgb), 0.12);
+  color: var(--lunac-music-text-strong);
 }
 
 .lunac-music__context-check {

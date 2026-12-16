@@ -370,6 +370,8 @@ export interface ChatStreamProps {
   onRewindTurn?: (turn: number, turnData: ChatTurn) => void;
   onForkTurn?: (turn: number, turnData: ChatTurn) => void;
   onRetryError?: () => void;
+  /** 修复 2.1-A：更改文件卡片与过程内多文件折叠卡片共用。 */
+  onOpenReview?: () => void;
   /** Text selected inside a turn, offered as a floating quote capsule. */
   onQuoteSelection?: (selection: ChatSelection) => void;
   /** Sends the same selection to the side chat inside the preview workspace. */
@@ -1993,6 +1995,8 @@ export function TurnWorkSummary({
 export interface TurnChangedFilesProps {
   files: readonly ChangedFile[];
   onOpenFile?: (path: string) => void;
+  /** 修复 2.1-A：`Review` 按钮 → 打开/聚焦预览区 `Review` 标签页。 */
+  onOpenReview?: () => void;
 }
 
 function changedFileKey(file: ChangedFile, index: number): string {
@@ -2036,15 +2040,53 @@ function ChangedFileGlyph({ name }: { name: string }) {
   );
 }
 
+/** Relative parent folder of a changed file, weakened grey next to its name. */
+function changedFileParent(path: string): string {
+  const parts = path.replace(/\\/g, "/").split("/").filter(Boolean);
+  return parts.length > 1 ? `${parts.slice(0, -1).join("/")}/` : "";
+}
+
+/** `Review` card button glyph: a document under inspection. */
+function ReviewGlyph() {
+  return (
+    <svg
+      width="11"
+      height="11"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h6" />
+      <path d="M14 3v5h5" />
+      <path d="M15.5 15.2a2.4 2.4 0 1 1 4.8 0a2.4 2.4 0 0 1-4.8 0z" />
+      <path d="M20 17.4l1.4 1.4" />
+    </svg>
+  );
+}
+
 /**
- * `已更改 N 个文件` summary row with a chevron: expanding reveals one compact
- * `[图标 文件名 +N -M]` line per file, and clicking a line opens Preview.
+ * 修复 2.1-A：Antigravity 风格末尾更改文件卡片。
+ *
+ * 圆角边框独立卡片：顶栏左 `N files changed +A -D`（可折叠），顶栏右 `Review`
+ * 按钮。正文每行是 `[文件类型图标] 文件名` + 弱化灰色相对父目录 + 右对齐
+ * `+A -D`；点文件行在预览区打开该文件，点 `Review` 聚焦预览区 Review 标签页。
  */
-export function TurnChangedFiles({ files, onOpenFile }: TurnChangedFilesProps) {
-  const [open, setOpen] = useState(false);
+export function TurnChangedFiles({
+  files,
+  onOpenFile,
+  onOpenReview,
+}: TurnChangedFilesProps) {
+  const [open, setOpen] = useState(true);
   if (files.length === 0) {
     return null;
   }
+  const totalAdditions = files.reduce((sum, file) => sum + (file.additions ?? 0), 0);
+  const totalDeletions = files.reduce((sum, file) => sum + (file.deletions ?? 0), 0);
+  const filesLabel = files.length === 1 ? "1 file changed" : `${files.length} files changed`;
   return (
     <section
       className="lunac-chat-files"
@@ -2052,33 +2094,55 @@ export function TurnChangedFiles({ files, onOpenFile }: TurnChangedFilesProps) {
       data-open={open ? "true" : "false"}
       aria-label="更改的文件"
     >
-      <button
-        type="button"
-        className="lunac-chat-files__head"
-        aria-expanded={open}
-        aria-label={`已更改 ${files.length} 个文件`}
-        onClick={() => setOpen((value) => !value)}
-      >
-        <svg
-          className="lunac-chat-files__chevron"
-          width="10"
-          height="10"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          aria-hidden="true"
+      <header className="lunac-chat-files__bar">
+        <button
+          type="button"
+          className="lunac-chat-files__head"
+          aria-expanded={open}
+          aria-label={`${filesLabel} +${totalAdditions} -${totalDeletions}`}
+          onClick={() => setOpen((value) => !value)}
         >
-          <path d="M9 6l6 6l-6 6" />
-        </svg>
-        <span className="lunac-chat-files__title">{`已更改 ${files.length} 个文件`}</span>
-      </button>
+          <span className="lunac-chat-files__title">{filesLabel}</span>
+          {totalAdditions > 0 ? (
+            <span className="lunac-chat-files__add">{`+${totalAdditions}`}</span>
+          ) : null}
+          {totalDeletions > 0 ? (
+            <span className="lunac-chat-files__del">{`-${totalDeletions}`}</span>
+          ) : null}
+          <svg
+            className="lunac-chat-files__chevron"
+            width="10"
+            height="10"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M6 9l6 6l6-6" />
+          </svg>
+        </button>
+        {onOpenReview ? (
+          <button
+            type="button"
+            className="lunac-chat-files__review"
+            data-testid="turn-changed-files-review"
+            aria-label="审阅更改的文件"
+            title="审阅"
+            onClick={() => onOpenReview()}
+          >
+            <ReviewGlyph />
+            <span>Review</span>
+          </button>
+        ) : null}
+      </header>
       {open ? (
         <ul className="lunac-chat-files__list" data-testid="turn-changed-files-list">
           {files.map((file, index) => {
             const name = attachmentFileName(file.path) || file.path;
+            const parent = changedFileParent(file.path);
             return (
               <li key={changedFileKey(file, index)}>
                 <button
@@ -2092,12 +2156,19 @@ export function TurnChangedFiles({ files, onOpenFile }: TurnChangedFilesProps) {
                     <ChangedFileGlyph name={name} />
                   </span>
                   <span className="lunac-chat-files__name">{name}</span>
-                  {file.additions > 0 ? (
-                    <span className="lunac-chat-files__add">{`+${file.additions}`}</span>
+                  {parent ? (
+                    <span className="lunac-chat-files__parent" title={parent}>
+                      {parent}
+                    </span>
                   ) : null}
-                  {file.deletions > 0 ? (
-                    <span className="lunac-chat-files__del">{`-${file.deletions}`}</span>
-                  ) : null}
+                  <span className="lunac-chat-files__stat">
+                    {(file.additions ?? 0) > 0 ? (
+                      <span className="lunac-chat-files__add">{`+${file.additions}`}</span>
+                    ) : null}
+                    {(file.deletions ?? 0) > 0 ? (
+                      <span className="lunac-chat-files__del">{`-${file.deletions}`}</span>
+                    ) : null}
+                  </span>
                 </button>
               </li>
             );
@@ -2105,6 +2176,66 @@ export function TurnChangedFiles({ files, onOpenFile }: TurnChangedFilesProps) {
         </ul>
       ) : null}
     </section>
+  );
+}
+
+/**
+ * 修复 2.1-A：过程内「修改文件 (N)」当 `N >= 2` 时折叠为紧凑子卡片：同款单行
+ * `图标 + 文件名 + +A/-D`，超过 3 个默认折叠为 `展开其余 N-3 个文件`。
+ */
+export function TurnChangedFilesCompact({
+  files,
+  onOpenFile,
+}: {
+  files: readonly ChangedFile[];
+  onOpenFile?: (path: string) => void;
+}) {
+  const [showAll, setShowAll] = useState(false);
+  if (files.length === 0) {
+    return null;
+  }
+  const visible = showAll ? files : files.slice(0, 3);
+  const hidden = files.length - visible.length;
+  return (
+    <div className="lunac-chat-files-compact" data-testid="turn-changed-files-compact">
+      {visible.map((file, index) => {
+        const name = attachmentFileName(file.path) || file.path;
+        return (
+          <button
+            key={changedFileKey(file, index)}
+            type="button"
+            className="lunac-chat-files-compact__row"
+            title={file.path}
+            aria-label={`打开文件 ${file.path}`}
+            onClick={() => onOpenFile?.(file.path)}
+          >
+            <span className="lunac-chat-files__icon" aria-hidden="true">
+              <ChangedFileGlyph name={name} />
+            </span>
+            <span className="lunac-chat-files__name">{name}</span>
+            <span className="lunac-chat-files__stat">
+              {(file.additions ?? 0) > 0 ? (
+                <span className="lunac-chat-files__add">{`+${file.additions}`}</span>
+              ) : null}
+              {(file.deletions ?? 0) > 0 ? (
+                <span className="lunac-chat-files__del">{`-${file.deletions}`}</span>
+              ) : null}
+            </span>
+          </button>
+        );
+      })}
+      {hidden > 0 ? (
+        <button
+          type="button"
+          className="lunac-chat-files-compact__more"
+          data-testid="turn-changed-files-more"
+          aria-label={`展开其余 ${hidden} 个文件`}
+          onClick={() => setShowAll(true)}
+        >
+          {`展开其余 ${hidden} 个文件`}
+        </button>
+      ) : null}
+    </div>
   );
 }
 
@@ -2123,6 +2254,8 @@ interface TurnViewProps {
   onRewindTurn?: (turn: number, turnData: ChatTurn) => void;
   onForkTurn?: (turn: number, turnData: ChatTurn) => void;
   onRetryError?: () => void;
+  /** 修复 2.1-A：`Review` 按钮 → 预览区 `Review` 标签页。 */
+  onOpenReview?: () => void;
 }
 
 export interface InStreamThinkingProps {
@@ -2130,6 +2263,13 @@ export interface InStreamThinkingProps {
   completed: boolean;
   /** 模块 5：本轮生效内核，渲染为头部极小的模式角标。 */
   toolProfile?: CoreModeEffective;
+  /**
+   * 修复 2.2-B：思考开始时刻。`!completed` 时挂轻量计时器实时显示
+   * `思考中... 12.4s`；完成/停止时由 `elapsedMs` 定格，不归零。
+   */
+  startedAt?: number;
+  /** 修复 2.2-B：已定格的总耗时（完成/停止后的值）。 */
+  elapsedMs?: number;
 }
 
 /**
@@ -2173,13 +2313,39 @@ export function InStreamThinking({
   thinking,
   completed,
   toolProfile,
+  startedAt,
+  elapsedMs,
 }: InStreamThinkingProps) {
   const [open, setOpen] = useState(false);
+  const [tickMs, setTickMs] = useState(0);
+  /**
+   * 修复 2.2-B：只在 `!completed` 且拿到开始时刻时挂 100ms 轻量计时器。完成后
+   * 立刻停表，显示值改由 `elapsedMs` 定格，所以既不会归零也不会继续涨。
+   */
+  useEffect(() => {
+    if (completed || startedAt === undefined) {
+      return;
+    }
+    setTickMs(Math.max(0, Date.now() - startedAt));
+    const timer = window.setInterval(() => {
+      setTickMs(Math.max(0, Date.now() - startedAt));
+    }, 100);
+    return () => window.clearInterval(timer);
+  }, [completed, startedAt]);
+
   const text = thinking?.trim() ?? "";
   if (completed && !text) {
     return null;
   }
   const title = completed ? "思考过程" : "思考中...";
+  const liveMs =
+    completed || startedAt === undefined
+      ? (elapsedMs ?? (startedAt === undefined ? undefined : tickMs))
+      : tickMs;
+  const elapsedLabel =
+    liveMs !== undefined && Number.isFinite(liveMs) && liveMs > 0
+      ? `${(liveMs / 1000).toFixed(1)}s`
+      : "";
   const badge = coreBadgeLabel(toolProfile);
   return (
     <div
@@ -2198,6 +2364,11 @@ export function InStreamThinking({
       >
         <span className="lunac-turn-thinking__pulse" aria-hidden="true" />
         <span className="lunac-turn-thinking__title">{title}</span>
+        {elapsedLabel ? (
+          <span className="lunac-turn-thinking__elapsed" data-testid="turn-thinking-elapsed">
+            {elapsedLabel}
+          </span>
+        ) : null}
         {badge ? (
           <span
             className="lunac-turn-thinking__core"
@@ -2906,6 +3077,16 @@ export function ChatTimeline({
               const defaultOpen =
                 !collapsible || !running || groupIndex === groups.length - 1;
               const groupOpen = groupToggles[group.id] ?? defaultOpen;
+              /**
+               * 修复 2.1-A：过程内「修改文件 (N)」当 `N >= 2` 时折叠为紧凑子
+               * 卡片（单行 `图标 + 文件名 + +A/-D`），不再铺开 N 张卡片。
+               */
+              const groupFiles = group.steps
+                .filter(
+                  (step): step is TimelineFileChangeStep => step.kind === "file_change",
+                )
+                .map((step) => step.file);
+              const compactFiles = group.kind === "edit" && groupFiles.length >= 2;
               return (
                 <div
                   key={group.id}
@@ -2951,7 +3132,16 @@ export function ChatTimeline({
                   </button>
                   {groupOpen ? (
                     <div className="lunac-chat-timeline__group-body">
+                      {compactFiles ? (
+                        <TurnChangedFilesCompact
+                          files={groupFiles}
+                          onOpenFile={onOpenFile}
+                        />
+                      ) : null}
                       {group.steps.map((step) => {
+                        if (compactFiles && step.kind === "file_change") {
+                          return null;
+                        }
                         const index = indexBySeq.get(step.seq) ?? 0;
                         return (
                           <div
@@ -3542,6 +3732,7 @@ function TurnView({
   onRewindTurn,
   onForkTurn,
   onRetryError,
+  onOpenReview,
 }: TurnViewProps) {
   const answer = useThrottledText(turn.answer, !turn.completed);
   const actions = turnActions(turn);
@@ -3591,6 +3782,17 @@ function TurnView({
   const durationText = formatElapsed(turn.durationMs ?? turn.elapsedMs);
   const timelineSteps = turn.timelineSteps ?? [];
   const hasTimeline = timelineSteps.length > 0;
+  /**
+   * 修复 2.2-A：空暂停/中断回合不渲染底部操作栏（复制/回滚/分支/耗时），
+   * 让视觉直接衔接下一条用户消息。判据是「没有任何实质产出」。
+   */
+  const emptyInterruptedTurn =
+    (turn.terminalReason === "paused" ||
+      turn.terminalReason === "stopped" ||
+      turn.terminalReason === "exited") &&
+    !turn.answer.trim() &&
+    !(turn.actions?.length) &&
+    !(turn.thinking ?? "").trim();
   // The answer bubble is suppressed when it would only repeat the failure card:
   // an empty body, or a body that IS the technical / explanation text.
   const showAnswer = !answerSuppressedByError(answer, turn.error);
@@ -3625,6 +3827,9 @@ function TurnView({
           thinking={turn.thinking}
           completed={Boolean(turn.completed)}
           toolProfile={turn.toolProfile}
+          // 修复 2.2-B：思考开始时刻 + 已定格耗时，实时秒数据此走。
+          startedAt={turn.startedAtMs}
+          elapsedMs={turn.durationMs ?? turn.elapsedMs}
         />
       )}
       {hasTimeline ? (
@@ -3677,9 +3882,13 @@ function TurnView({
         </div>
       ) : null}
       {turn.files && turn.files.length > 0 ? (
-        <TurnChangedFiles files={turn.files} onOpenFile={openFileCard} />
+        <TurnChangedFiles
+          files={turn.files}
+          onOpenFile={openFileCard}
+          onOpenReview={onOpenReview}
+        />
       ) : null}
-      {turn.completed ? (
+      {turn.completed && !emptyInterruptedTurn ? (
         <footer className="lunac-chat-turn__toolbar" data-testid="turn-toolbar" role="toolbar" aria-label="回答操作">
           <button
             type="button"
@@ -3901,6 +4110,7 @@ export function ChatStream({
   onRewindTurn,
   onForkTurn,
   onRetryError,
+  onOpenReview,
   onQuoteSelection,
   onSideChatSelection,
   resumableRun = null,
@@ -4121,6 +4331,7 @@ export function ChatStream({
             onRewindTurn={rewindTurn}
             onForkTurn={forkTurn}
             onRetryError={onRetryError}
+            onOpenReview={onOpenReview}
           />
         ))}
         {/* Interrupted-turn resume entry point: docked under the last turn so it

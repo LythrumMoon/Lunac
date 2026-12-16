@@ -270,8 +270,8 @@ describe("MusicWindow local player", () => {
       },
     });
     rectSpy.mockImplementation(function (this: HTMLElement) {
-      const top = this.classList.contains("lunac-music-track") ? rowIndex(this) * ROW_STRIDE : 0;
-      const height = this.classList.contains("lunac-music-track") ? ROW_H : LIST_H;
+      const top = this.classList.contains("lunac-music__track") ? rowIndex(this) * ROW_STRIDE : 0;
+      const height = this.classList.contains("lunac-music__track") ? ROW_H : LIST_H;
       return {
         top,
         height,
