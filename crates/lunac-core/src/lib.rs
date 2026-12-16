@@ -104,6 +104,9 @@ pub mod resource_hub;
 // `<temp>/lunac-cu/<id>/` 下的 latest.json / latest.jpg，并**写** control.json 与
 // control_queue.jsonl。写那些文件的是 agent 进程，本模块不持有任何 CDP 连接。
 pub mod computer_use;
+// Phase 8 · Wave P8-1 系统 A：零空闲增量帧差分哨兵。64×36 灰度指纹 + 脏区包围盒 +
+// 隐私黑名单 + 事件驱动抓帧门控（空闲态 0% CPU / 0 帧抓取）。
+pub mod screen_diff;
 // M5（2026-12-09）：细粒度权限策略引擎 + Windows Job Object 进程沙箱。
 // 全部判定在宿主 Rust 层硬执行，审计日志追加到 `<root>/logs/security-audit.jsonl`。
 pub mod policy;
@@ -6186,7 +6189,7 @@ mod tests {
                 "{name} 必须导出"
             );
             let at = source.find(&format!("pub extern \"C\" fn {name}("));
-            let tail = at.map(|i| &source[i..(i + 400).min(source.len())]).unwrap_or("");
+            let tail: String = at.map(|i| source[i..].chars().take(200).collect()).unwrap_or_default();
             assert!(
                 tail.contains(&format!("ffi_str_guard(\"{name}\"")),
                 "{name} 必须包在 ffi_str_guard 里"

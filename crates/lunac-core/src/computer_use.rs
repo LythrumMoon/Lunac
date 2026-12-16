@@ -88,6 +88,127 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
+// ── 双通道自动路由（Phase 8 · Wave P8-1 系统 A）──────────────────
+
+/// 一次 ComputerUse 会话走哪条操控通道。
+///
+/// 「外合内分」：对模型 / 界面上只有一个 `ComputerUse` 工具，内部按目标自动分派 ——
+///   · `Web`     走 CDP + AXTree，后台无头独立运行，**不抢键鼠、不抢前台窗口**；
+///   · `Desktop` 走 Windows UIA + 透明覆层，真的在用户桌面上动手（需要急停）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlChannel {
+    Web,
+    Desktop,
+}
+
+impl ControlChannel {
+    /// 写进会话元数据 JSON 的字符串（与前端 `session.channel ?? "web"` 同口径）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ControlChannel::Web => "web",
+            ControlChannel::Desktop => "desktop",
+        }
+    }
+}
+
+/// 常见顶级域白名单：用来把「`example.com/docs`」这种**裸域名**也认成 URL，
+/// 同时不把「`index.html`」「`report.txt`」这种文件名误判成网页。
+const WEB_TLDS: &[&str] = &[
+    "com", "cn", "net", "org", "io", "dev", "app", "co", "edu", "gov", "me", "ai", "test", "local",
+    "info", "tv", "xyz", "top", "site", "rs", "sh", "cloud", "page",
+];
+
+/// 裸域名（可带端口 / 路径）判定。纯字符串，不做 DNS、不发请求。
+fn looks_like_domain_url(target: &str) -> bool {
+    if target.is_empty() || target.chars().any(char::is_whitespace) {
+        return false;
+    }
+    // 带路径分隔符的反斜杠一定不是 URL（那是 Windows 路径）。
+    if target.starts_with('/') || target.contains('\\') {
+        return false;
+    }
+    let authority = target
+        .split(|c| c == '/' || c == '?' || c == '#')
+        .next()
+        .unwrap_or("");
+    // 盘符 `C:/…` ⇒ 本地路径，不是域名。
+    if authority.len() == 2 && authority.as_bytes()[1] == b':' {
+        return false;
+    }
+    let host = authority.split(':').next().unwrap_or("");
+    let host = host.trim_start_matches("www.");
+    if host.is_empty() {
+        return false;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let Some((_, tld)) = host.rsplit_once('.') else {
+        return false;
+    };
+    if tld.is_empty() || !tld.chars().all(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    WEB_TLDS.iter().any(|known| (*known).eq_ignore_ascii_case(tld))
+}
+
+/// 按目标字符串确定通道。**确定性**：同样的输入永远给同样的答案，方便单测钉住。
+///
+/// `Web`：`http://` / `https://` / `about:` / `chrome://` / 裸域名 URL；
+/// `Desktop`：本机程序路径、窗口标题、以及**空目标**（没什么可导航的，只能在桌面上找窗口）。
+pub fn route_target_channel(target: &str) -> ControlChannel {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return ControlChannel::Desktop;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for scheme in ["http://", "https://", "about:", "chrome://"] {
+        if lower.starts_with(scheme) {
+            return ControlChannel::Web;
+        }
+    }
+    if looks_like_domain_url(trimmed) {
+        return ControlChannel::Web;
+    }
+    ControlChannel::Desktop
+}
+
+/// 从一份会话元数据推出它的通道。
+///
+/// 优先级：显式的 `channel` 字段 > `target` / `url` 路由结果 > 默认 `Web`
+/// （现有会话都是无头浏览器会话，缺字段时按 `web` 解释）。
+///
+/// `title` 不参与路由：浏览器会话同样带标题（`Example` / `Sign in`），
+/// 拿它判通道会把网页会话误判成桌面。
+pub fn channel_for_manifest(manifest: &Value) -> ControlChannel {
+    if let Some(existing) = manifest.get("channel").and_then(Value::as_str) {
+        match existing.trim().to_ascii_lowercase().as_str() {
+            "web" => return ControlChannel::Web,
+            "desktop" => return ControlChannel::Desktop,
+            _ => {}
+        }
+    }
+    // 只看 `target` / `url`：`title` 不能定通道 —— 浏览器会话一样有标题
+    // （「Example」这种），拿它路由会把网页会话误判成桌面。
+    let target = manifest
+        .get("target")
+        .and_then(Value::as_str)
+        .or_else(|| manifest.get("url").and_then(Value::as_str))
+        .unwrap_or("");
+    if target.trim().is_empty() {
+        return ControlChannel::Web;
+    }
+    route_target_channel(target)
+}
+
+/// 把 `"channel": "web" | "desktop"` 补进元数据（已有合法值则规范化覆盖）。
+fn insert_channel(manifest: &mut Value) {
+    let channel = channel_for_manifest(manifest);
+    if let Some(obj) = manifest.as_object_mut() {
+        obj.insert("channel".to_string(), json!(channel.as_str()));
+    }
+}
+
 // ── 列表 ────────────────────────────────────────────────────────
 
 /// 列出 `<temp>/lunac-cu/*/latest.json`，按 `updatedAtMs` 倒序。
@@ -133,6 +254,7 @@ fn list_sessions() -> Value {
         // 与 `frame_json` 同一条合并：列表也每秒重拉一次，漏了这里，
         // 标签页上的「已暂停 / 已接管」会跟着 350ms 一次的帧轮询一起闪回「代理中」。
         merge_control(&mut row, &entry.path().join(CONTROL_JSON));
+        insert_channel(&mut row);
         items.push(row);
     }
     items.sort_by(|a, b| {
@@ -213,6 +335,8 @@ pub fn frame_json(session_id: &str) -> String {
     }
     // 暂停 / 接管以 `control.json` 为准：不放这一步，用户点完 350ms 就被下一帧盖回 false。
     merge_control(&mut manifest, &dir.join(CONTROL_JSON));
+    // 通道：界面的「网页 / 桌面」小徽章与迷你地址栏的显隐都看它。
+    insert_channel(&mut manifest);
     if let Some(obj) = manifest.as_object_mut() {
         obj.insert("ok".to_string(), json!(true));
         obj.insert("sessionId".to_string(), json!(session_id));
@@ -626,5 +750,150 @@ mod tests {
         let out = control_json("legal-but-absent", r#"{"action":"teleport"}"#);
         assert!(out.contains("\"ok\":false"), "实得 {out}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── Phase 8 · Wave P8-1：双通道自动路由 ────────────────────────
+
+    #[test]
+    fn route_urls_and_bare_domains_to_the_web_channel() {
+        for target in [
+            "https://example.com/",
+            "http://localhost:3000/docs",
+            "HTTPS://Example.COM/Path",
+            "about:blank",
+            "about:config",
+            "chrome://settings",
+            "example.com",
+            "example.com/login?next=/home",
+            "www.rust-lang.org",
+            "docs.rs/serde",
+            "localhost:8080",
+        ] {
+            assert_eq!(
+                route_target_channel(target),
+                ControlChannel::Web,
+                "{target} 应走网页通道（CDP/AXTree，不抢键鼠）"
+            );
+        }
+    }
+
+    #[test]
+    fn route_paths_titles_and_empty_targets_to_the_desktop_channel() {
+        for target in [
+            "",
+            "   ",
+            r"C:\Windows\System32\notepad.exe",
+            "C:/Program Files/app/app.exe",
+            "D:\\work\\lunac",
+            "记事本",
+            "未命名 - 记事本",
+            "计算器",
+            "main.rs - Visual Studio Code",
+            "index.html",
+            "report.txt",
+            "\\\\fileserver\\share",
+        ] {
+            assert_eq!(
+                route_target_channel(target),
+                ControlChannel::Desktop,
+                "{target:?} 应走桌面通道（UIA + 透明覆层）"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_channel_defaults_to_web_and_honours_explicit_values() {
+        // 现有无头浏览器会话：没有 channel 字段、也没有可路由的目标 ⇒ 默认 web。
+        let mut legacy = json!({ "sessionId": "cu-1", "status": "live" });
+        insert_channel(&mut legacy);
+        assert_eq!(legacy.get("channel").and_then(Value::as_str), Some("web"));
+
+        // 有 URL 但没有 channel：按目标路由。
+        let mut browser = json!({ "sessionId": "cu-2", "url": "https://example.com/" });
+        insert_channel(&mut browser);
+        assert_eq!(browser.get("channel").and_then(Value::as_str), Some("web"));
+
+        // 桌面会话：agent 显式写 desktop，必须原样保留。
+        let mut desktop = json!({ "sessionId": "cu-3", "channel": "desktop", "title": "记事本" });
+        insert_channel(&mut desktop);
+        assert_eq!(desktop.get("channel").and_then(Value::as_str), Some("desktop"));
+        assert_eq!(channel_for_manifest(&desktop), ControlChannel::Desktop);
+
+        // 显式值与目标冲突时以显式值为准（agent 最清楚自己开了什么）。
+        let explicit = json!({ "channel": "desktop", "url": "https://example.com/" });
+        assert_eq!(channel_for_manifest(&explicit), ControlChannel::Desktop);
+
+        // 只有 title 没有 target/url 的老清单：无法判断 ⇒ 默认 web（保守方向：
+        // 网页通道不抢键鼠）。
+        assert_eq!(
+            channel_for_manifest(&json!({ "title": "记事本", "status": "live" })),
+            ControlChannel::Web
+        );
+        // 有 target 路径（agent 新写的桌面会话清单）⇒ 桌面。
+        assert_eq!(
+            channel_for_manifest(&json!({ "target": "C:\\Windows\\notepad.exe" })),
+            ControlChannel::Desktop
+        );
+
+        // 大小写 / 空格都收。
+        let messy = json!({ "channel": "  Desktop " });
+        assert_eq!(channel_for_manifest(&messy), ControlChannel::Desktop);
+
+        // 没有 url / target / title 的旧清单默认 web。
+        assert_eq!(
+            channel_for_manifest(&json!({ "sessionId": "cu-4" })),
+            ControlChannel::Web
+        );
+        assert_eq!(ControlChannel::Web.as_str(), "web");
+        assert_eq!(ControlChannel::Desktop.as_str(), "desktop");
+    }
+
+    #[test]
+    fn frame_json_annotates_the_channel_for_both_kinds_of_session() {
+        // 走真 `frame_json`（它自己拼系统 temp 下的会话目录）：桌面目标必须被标成 desktop。
+        let id = format!(
+            "cu-chan-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_micros())
+                .unwrap_or(0)
+        );
+        assert!(valid_session_id(&id), "测试用的会话号必须自己先过白名单：{id}");
+        let real_dir = match session_dir(&id) {
+            Some(dir) => dir,
+            None => panic!("会话号非法：{id}"),
+        };
+        let _ = std::fs::create_dir_all(&real_dir);
+
+        // 桌面会话（无 url）：agent 写的清单里带 target 路径。
+        let manifest = json!({
+            "sessionId": id,
+            "status": "live",
+            "target": "C:\\Windows\\System32\\notepad.exe",
+        });
+        let _ = std::fs::write(real_dir.join(FRAME_JSON), manifest.to_string());
+        let parsed: Value = serde_json::from_str(&frame_json(&id)).unwrap_or(Value::Null);
+        assert_eq!(
+            parsed.get("channel").and_then(Value::as_str),
+            Some("desktop"),
+            "程序路径目标必须被标成桌面通道：实得 {parsed}"
+        );
+
+        // 同一目录换成 URL ⇒ 立刻按 web 解释（不缓存、不记状态）。
+        let manifest = json!({
+            "sessionId": id,
+            "status": "live",
+            "url": "https://example.com/",
+        });
+        let _ = std::fs::write(real_dir.join(FRAME_JSON), manifest.to_string());
+        let parsed: Value = serde_json::from_str(&frame_json(&id)).unwrap_or(Value::Null);
+        assert_eq!(
+            parsed.get("channel").and_then(Value::as_str),
+            Some("web"),
+            "URL 目标必须被标成网页通道：实得 {parsed}"
+        );
+
+        let _ = std::fs::remove_dir_all(&real_dir);
     }
 }

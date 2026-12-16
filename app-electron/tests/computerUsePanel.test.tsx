@@ -6,6 +6,7 @@ import {
   ComputerUsePanel,
   isActiveComputerUseSession,
   mapFramePoint,
+  resolveChannel,
   type ComputerUseDataSource,
   type ComputerUseSession,
 } from "../src/renderer/windows/preview/ComputerUsePanel";
@@ -193,5 +194,76 @@ describe("ComputerUsePanel", () => {
       action: "navigate",
       url: "https://lunac.test/docs",
     });
+  });
+});
+
+describe("ComputerUsePanel 双通道（网页 / 桌面）", () => {
+  const desktopSession: ComputerUseSession = {
+    sessionId: "cu-desktop",
+    title: "记事本",
+    status: "live",
+    channel: "desktop",
+    elements: [{ index: 1, role: "window", name: "记事本" }],
+  };
+
+  it("tags a web session with 网页 + 迷你地址栏, and a desktop session with 桌面 + 急停提示", async () => {
+    // 通道判据：缺字段 ⇒ 网页（兼容老的无头浏览器会话）。
+    expect(resolveChannel(liveSession)).toBe("web");
+    expect(resolveChannel(desktopSession)).toBe("desktop");
+    expect(resolveChannel(null)).toBe("web");
+
+    const source: ComputerUseDataSource = {
+      list: async () => [liveSession, desktopSession],
+      frame: async () => liveSession,
+      control: async () => ({ ok: true }),
+      readImage: async () => "data:image/jpeg;base64,AAAA",
+    };
+    render(<ComputerUsePanel source={source} />);
+    await flush();
+
+    // 顶栏徽章 + 会话卡片上的紧凑徽章都标出通道。
+    expect(screen.getByTestId("computer-use-channel").textContent).toBe("网页");
+    const tags = screen
+      .getAllByTestId("computer-use-session-channel")
+      .map((node) => node.textContent);
+    expect(tags).toEqual(["网页", "桌面"]);
+
+    // 网页通道：迷你地址栏在，桌面急停提示不在。
+    expect(screen.getByTestId("computer-use-nav").hasAttribute("hidden")).toBe(false);
+    expect(screen.getByTestId("computer-use-address")).toBeTruthy();
+    expect(screen.queryByTestId("computer-use-desktop-bar")).toBeNull();
+  });
+
+  it("switches to the desktop view: 桌面 徽章 + 急停提示, no browser chrome", async () => {
+    render(
+      <ComputerUsePanel
+        source={{
+          list: async () => [liveSession, desktopSession],
+          frame: async () => desktopSession,
+          control: async () => ({ ok: true }),
+          readImage: async () => "data:image/jpeg;base64,AAAA",
+        }}
+      />,
+    );
+    await flush();
+
+    // 切到桌面会话 tab。
+    const tab = screen.getAllByRole("tab").find((node) => node.getAttribute("title") === "记事本");
+    expect(tab).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(tab as HTMLElement);
+    });
+    await flush();
+
+    expect(screen.getByTestId("computer-use-channel").textContent).toBe("桌面");
+    expect(screen.getByTestId("computer-use-channel").getAttribute("data-channel")).toBe(
+      "desktop",
+    );
+    expect(screen.getByTestId("computer-use-meta-channel").textContent).toBe("桌面");
+    expect(screen.getByTestId("computer-use-desktop-bar").textContent).toBe(
+      "桌面操控 · 按 Esc 随时急停",
+    );
+    // 桌面通道不显示浏览器外壳：地址栏与导航条整块隐藏。
+    expect(screen.getByTestId("computer-use-nav").hasAttribute("hidden")).toBe(true);
   });
 });

@@ -42,6 +42,8 @@ export interface ComputerUseSession {
   title?: string;
   status?: string;
   url?: string;
+  /** 通道：`web` = CDP/AXTree 后台独立运行，`desktop` = UIA + 透明覆层。缺省 `web`。 */
+  channel?: string;
   updatedAtMs?: number;
   paused?: boolean;
   takeover?: boolean;
@@ -50,6 +52,19 @@ export interface ComputerUseSession {
   viewport?: ComputerUseViewport;
   error?: string;
 }
+
+/** 双通道：与 Rust 侧 `ControlChannel` 同口径（`"web"` / `"desktop"`）。 */
+export type ComputerUseChannel = "web" | "desktop";
+
+/** 会话通道；老清单没有该字段时按无头浏览器会话解释成 `web`。 */
+export function resolveChannel(session: ComputerUseSession | null | undefined): ComputerUseChannel {
+  return (session?.channel ?? "web").trim().toLowerCase() === "desktop" ? "desktop" : "web";
+}
+
+const CHANNEL_LABEL: Record<ComputerUseChannel, string> = {
+  web: "网页",
+  desktop: "桌面",
+};
 
 export interface ComputerUseDataSource {
   list: () => Promise<ComputerUseSession[]>;
@@ -238,6 +253,8 @@ export function ComputerUsePanel({
   const elements = frame?.elements ?? active?.elements ?? [];
   const title = frame?.title ?? active?.title ?? selected ?? "";
   const url = frame?.url ?? active?.url ?? "";
+  /** 当前会话的通道；帧里带的优先（agent 最新写的），退回列表行。 */
+  const channel = resolveChannel(frame ?? active);
 
   /** 顶栏默认只列活跃会话；已关闭的历史残留折起来按需查看。 */
   const activeSessions = useMemo(() => sessions.filter(isActiveComputerUseSession), [sessions]);
@@ -338,6 +355,20 @@ export function ComputerUsePanel({
           {status}
         </span>
         <span className="lunac-computer-use__spacer" />
+        {selected ? (
+          <span
+            className="lunac-computer-use__channel"
+            data-channel={channel}
+            data-testid="computer-use-channel"
+            title={
+              channel === "web"
+                ? "网页通道 · CDP/AXTree 后台独立运行，不抢键鼠"
+                : "桌面通道 · Windows UIA + 透明覆层"
+            }
+          >
+            {CHANNEL_LABEL[channel]}
+          </span>
+        ) : null}
         {closedSessions.length > 0 ? (
           <button
             type="button"
@@ -378,6 +409,13 @@ export function ComputerUsePanel({
             >
               <span className="lunac-computer-use__session-dot" aria-hidden="true" />
               <span className="lunac-computer-use__session-name">{sessionLabel(session)}</span>
+              <span
+                className="lunac-computer-use__session-channel"
+                data-channel={resolveChannel(session)}
+                data-testid="computer-use-session-channel"
+              >
+                {CHANNEL_LABEL[resolveChannel(session)]}
+              </span>
             </button>
           ))}
         </div>
@@ -397,7 +435,23 @@ export function ComputerUsePanel({
           <div className="lunac-computer-use__meta">
             <div className="lunac-computer-use__meta-title" title={title}>
               {title}
+              <span
+                className="lunac-computer-use__channel"
+                data-channel={channel}
+                data-testid="computer-use-meta-channel"
+              >
+                {CHANNEL_LABEL[channel]}
+              </span>
             </div>
+            {channel === "desktop" ? (
+              <div
+                className="lunac-computer-use__desktop-bar"
+                data-testid="computer-use-desktop-bar"
+                role="status"
+              >
+                桌面操控 · 按 Esc 随时急停
+              </div>
+            ) : null}
             {url ? (
               <div className="lunac-computer-use__meta-url" title={url}>
                 {url}
@@ -435,7 +489,12 @@ export function ComputerUsePanel({
             </div>
           </div>
 
-          <div className="lunac-computer-use__nav" data-testid="computer-use-nav">
+          <div
+            className="lunac-computer-use__nav"
+            data-testid="computer-use-nav"
+            data-channel={channel}
+            hidden={channel !== "web"}
+          >
             <button
               type="button"
               className="lunac-computer-use__nav-button"

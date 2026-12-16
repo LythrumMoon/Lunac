@@ -10769,6 +10769,49 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   flex: 1;
 }
 
+/* 双通道小徽章（网页 / 桌面）。纯文字 + 变量色，零硬编码色、零 emoji。 */
+.lunac-computer-use__channel {
+  flex: none;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border: 1px solid rgba(var(--lunac-accent-rgb), 0.35);
+  border-radius: 999px;
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text-dim);
+  font-size: 9.5px;
+  line-height: 14px;
+}
+
+.lunac-computer-use__channel[data-channel="desktop"] {
+  border-color: var(--lunac-border);
+  background: rgba(var(--lunac-accent-rgb), 0.06);
+}
+
+.lunac-computer-use__session-channel {
+  flex: none;
+  padding: 0 5px;
+  border: 1px solid var(--lunac-border);
+  border-radius: 999px;
+  color: var(--lunac-text-muted);
+  font-size: 9.5px;
+  line-height: 14px;
+}
+
+.lunac-computer-use__session-channel[data-channel="web"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.3);
+}
+
+/* 桌面通道的急停提示条：只在桌面通道出现，替代网页通道的迷你地址栏。 */
+.lunac-computer-use__desktop-bar {
+  margin-top: 4px;
+  padding: 3px 8px;
+  border: 1px solid var(--lunac-border);
+  border-radius: 5px;
+  background: rgba(var(--lunac-accent-rgb), 0.05);
+  color: var(--lunac-text-dim);
+  font-size: 10.5px;
+}
+
 .lunac-computer-use__button {
   height: 22px;
   padding: 0 8px;
