@@ -6851,8 +6851,23 @@ where
     // 逐字节保留桌面提示词与全部工具；`coding_core` 只留核心编码规则与 17 件核心工具。
     // 提前到这里，让 `build_system_prompt` 与后面的工具过滤共用同一个 profile。
     let tool_profile = harness::ToolProfile::from_env();
-    let system_prompt =
+    // Phase 8 · Wave P8-2：把已晋升 `Active` 的自学习策略**一次性**冻结进静态系统前缀
+    // （会话初始化执行一次，单会话内逐字节不变 ⇒ 不破坏 Prompt Cache 冻结前缀）。
+    // 没有生效策略时 `format_frozen_policy_block` 返回 `None`，此处一个字节都不追加。
+    let mut system_prompt =
         build_system_prompt(tool_profile, &user_persona, &env_section, &skills_section);
+    {
+        let data_root = install_root_dir().unwrap_or_else(|| tools_ctx.cwd.clone());
+        let workspace_hash = telemetry::workspace_hash(&tools_ctx.cwd);
+        let policies = self_learning::load_policies(&data_root);
+        if let Some(block) = self_learning::format_frozen_policy_block(
+            &policies,
+            &workspace_hash,
+            self_learning::MAX_FROZEN_PREFIX_RULES,
+        ) {
+            system_prompt.push_str(&block);
+        }
+    }
     // 上下文块（长期记忆）：**不进 system**（2026-10-06，M2-16 方案 D，
     // 位置与代价见 `context_block_message`）。它由 `run_query` 幂等注入 history 开头。
     //
@@ -14911,6 +14926,13 @@ fn run_query(
         let record = turn_telemetry.finish(started.elapsed().as_millis() as u64, paused_now);
         let data_root = install_root_dir().unwrap_or_else(|| tctx.cwd.clone());
         let _ = telemetry::append_telemetry(&data_root, &record);
+        // Phase 8 · Wave P8-2：落盘后顺手跑自动闭环评判 —— 灰度试炼（`Shadow` → `Active`）
+        // 与恶化自愈回滚（`Active` → `RolledBack`）。任何 IO 失败都静默返回 0。
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let _ = self_learning::apply_turn_feedback(&data_root, &record, now_ms);
     }
     if let Some(guard) = turn_guard.as_mut() {
         guard.checkpoint(history);

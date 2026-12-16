@@ -418,6 +418,91 @@ pub fn frozen_prefix_rules(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Phase 8 · Wave P8-2：生产主循环闭环（冻结前缀注入 + 回合结束自动评判）
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 冻结前缀块的固定表头（确定性，无 emoji）。
+pub const FROZEN_POLICY_HEADER: &str = "[本会话冻结策略]";
+
+/// 把 [`frozen_prefix_rules`] 的结果压成一个**极简紧凑、确定性**的前缀块，
+/// 供 Agent 在**会话初始化时一次性**追加到静态系统提示词尾部。
+///
+/// 无生效策略 ⇒ 返回 `None`：调用方**一个字节都不追加**（0 额外 Token，前缀逐字节不变）。
+/// 非空时以 `\n\n` 开头（自带分隔符，调用方直接 `push_str` 即可），单会话内永不变化。
+pub fn format_frozen_policy_block(
+    policies: &[LearnedPolicy],
+    workspace_hash: &str,
+    max_rules: usize,
+) -> Option<String> {
+    let rules = frozen_prefix_rules(policies, workspace_hash, max_rules);
+    if rules.is_empty() {
+        return None;
+    }
+    let mut block = String::with_capacity(64 + rules.len() * 48);
+    block.push_str("\n\n");
+    block.push_str(FROZEN_POLICY_HEADER);
+    for rule in &rules {
+        block.push_str("\n- ");
+        block.push_str(rule);
+    }
+    Some(block)
+}
+
+/// 按 `trigger` 判定本轮是否**改善**（`None` = 未知 trigger，跳过试炼）。
+fn turn_improved(trigger: &str, record: &TurnTelemetry) -> Option<bool> {
+    if trigger == TRIGGER_LATE_FIRST_EDIT {
+        let early = record
+            .first_edit_turn
+            .map(|turn| turn < LATE_FIRST_EDIT_TURN)
+            .unwrap_or(true);
+        return Some(early && record.no_edit_nudges < LATE_NO_EDIT_NUDGES);
+    }
+    if trigger == TRIGGER_FRAGMENTED_EDIT {
+        let batched = record.apply_patch_count.saturating_mul(FRAGMENTED_EDIT_RATIO)
+            >= record.edit_count;
+        return Some(record.edit_count < FRAGMENTED_EDIT_COUNT || batched);
+    }
+    if trigger == TRIGGER_TOOL_ERRORS || trigger == "high_tool_error" {
+        return Some(record.tool_error_count < TOOL_ERROR_THRESHOLD);
+    }
+    None
+}
+
+/// 回合结束的自动闭环评判：读 `<data_root>/config/ai/learned-policies.json`，
+/// 对**作用域匹配本回合 `workspace_hash` 或 `Global`** 且处于 `Shadow` / `Active` 的
+/// 策略，按本轮遥测记一次试炼（[`evaluate_policy_trial`]），有变更则原子写回。
+///
+/// 返回本次更新的策略条数。任何 IO / 解析错误静默降级为 `0` —— **绝不阻断 Agent**。
+pub fn apply_turn_feedback(data_root: &Path, record: &TurnTelemetry, now_ms: u64) -> usize {
+    let mut policies = load_policies(data_root);
+    if policies.is_empty() {
+        return 0;
+    }
+    let hash = record.workspace_hash.trim();
+    let mut updated = 0usize;
+    for policy in policies.iter_mut() {
+        if !matches!(policy.state, PolicyState::Shadow | PolicyState::Active) {
+            continue;
+        }
+        if !policy.scope.applies_to(hash) {
+            continue;
+        }
+        let Some(improved) = turn_improved(policy.trigger.as_str(), record) else {
+            continue;
+        };
+        evaluate_policy_trial(policy, improved, record.elapsed_ms, now_ms);
+        updated += 1;
+    }
+    if updated == 0 {
+        return 0;
+    }
+    if save_policies(data_root, &policies).is_err() {
+        return 0;
+    }
+    updated
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // 原子持久化
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -778,6 +863,156 @@ mod tests {
         rollback_policy(&mut rolled, &first[0].id, 400);
         let after = reflect_from_telemetry(&records, &rolled, 500);
         assert_eq!(after[0].state, PolicyState::RolledBack);
+    }
+
+    #[test]
+    fn frozen_prefix_block_is_none_without_active_policy() {
+        assert!(format_frozen_policy_block(&[], "ws", 8).is_none());
+        let shadow = vec![policy(
+            "ws-shadow",
+            PolicyScope::Workspace("ws".into()),
+            PolicyState::Shadow,
+            9,
+        )];
+        assert!(
+            format_frozen_policy_block(&shadow, "ws", 8).is_none(),
+            "Shadow 只落账本，绝不进前缀"
+        );
+        let rolled = vec![policy(
+            "ws-back",
+            PolicyScope::Workspace("ws".into()),
+            PolicyState::RolledBack,
+            9,
+        )];
+        assert!(format_frozen_policy_block(&rolled, "ws", 8).is_none());
+        let other = vec![policy(
+            "other",
+            PolicyScope::Workspace("other".into()),
+            PolicyState::Active,
+            9,
+        )];
+        assert!(
+            format_frozen_policy_block(&other, "ws", 8).is_none(),
+            "别的工作区的 Active 不得越界"
+        );
+    }
+
+    #[test]
+    fn frozen_prefix_block_is_compact_deterministic_and_isolated() {
+        let mut policies = vec![
+            policy("ws-a", PolicyScope::Workspace("ws".into()), PolicyState::Active, 6),
+            policy("ws-b", PolicyScope::Workspace("ws".into()), PolicyState::Active, 3),
+            policy("g", PolicyScope::Global, PolicyState::Active, 9),
+            policy("o", PolicyScope::Workspace("other".into()), PolicyState::Active, 99),
+        ];
+        policies[3].rule = "别的项目规则".to_string();
+
+        let block = format_frozen_policy_block(&policies, "ws", 8).expect("有 Active 策略");
+        assert!(block.starts_with("\n\n"), "自带分隔符，直接 append 到静态前缀");
+        assert!(block.contains(FROZEN_POLICY_HEADER));
+        assert!(block.contains("规则 g"), "Global 生效");
+        assert!(block.contains("规则 ws-a") && block.contains("规则 ws-b"));
+        assert!(!block.contains("别的项目规则"), "作用域严格隔离");
+        assert_eq!(
+            block.lines().filter(|line| line.starts_with("- ")).count(),
+            3,
+            "只有 3 条规则行，无冗余噪音"
+        );
+        // 同一份输入 ⇒ 逐字节同一份输出（会话内冻结的前提）。
+        assert_eq!(
+            block,
+            format_frozen_policy_block(&policies, "ws", 8).expect("确定性")
+        );
+        // Global 保持证据数降序在前。
+        assert!(block.find("规则 g").unwrap() < block.find("规则 ws-a").unwrap());
+    }
+
+    #[test]
+    fn apply_turn_feedback_promotes_shadow_after_three_improved_turns() {
+        let root = temp_root("promote");
+        let mut candidate = policy(
+            "ws-late",
+            PolicyScope::Workspace("ws".into()),
+            PolicyState::Shadow,
+            2,
+        );
+        candidate.trigger = TRIGGER_LATE_FIRST_EDIT.to_string();
+        save_policies(&root, &[candidate]).expect("落盘");
+
+        let mut ok = record("ws");
+        ok.first_edit_turn = Some(3);
+        ok.no_edit_nudges = 0;
+        for round in 0..3u64 {
+            assert_eq!(apply_turn_feedback(&root, &ok, 10 + round), 1);
+        }
+        let stored = load_policies(&root);
+        assert_eq!(stored[0].state, PolicyState::Active, "连续 3 轮改善 ⇒ 晋升 Active");
+        assert_eq!(stored[0].positive_trials, 3);
+        assert_eq!(stored[0].negative_trials, 0);
+        assert_eq!(stored[0].updated_at_ms, 12);
+    }
+
+    #[test]
+    fn apply_turn_feedback_rolls_back_active_on_latency_degradation() {
+        let root = temp_root("rollback");
+        let mut active = policy(
+            "ws-late",
+            PolicyScope::Workspace("ws".into()),
+            PolicyState::Active,
+            4,
+        );
+        active.trigger = TRIGGER_LATE_FIRST_EDIT.to_string();
+        active.baseline_avg_ms = 1_000;
+        active.observed_avg_ms = 1_000;
+        save_policies(&root, &[active]).expect("落盘");
+
+        let mut bad = record("ws");
+        bad.first_edit_turn = Some(40);
+        bad.elapsed_ms = 6_000;
+        assert_eq!(apply_turn_feedback(&root, &bad, 20), 1);
+        assert_eq!(load_policies(&root)[0].state, PolicyState::Active, "1 次负向还不够");
+        assert_eq!(apply_turn_feedback(&root, &bad, 21), 1);
+
+        let stored = load_policies(&root);
+        assert_eq!(stored[0].state, PolicyState::RolledBack, "耗时显著恶化必须自愈回滚");
+        assert_eq!(stored[0].negative_trials, 2);
+        // 回滚后不再参与试炼（永不自动复活）。
+        assert_eq!(apply_turn_feedback(&root, &bad, 22), 0);
+        assert_eq!(load_policies(&root)[0].state, PolicyState::RolledBack);
+    }
+
+    #[test]
+    fn apply_turn_feedback_degrades_silently_on_missing_or_idle_state() {
+        let missing = temp_root("missing");
+        // 目录存在但账本缺失 ⇒ 0，不报错、不建文件。
+        assert_eq!(apply_turn_feedback(&missing, &record("ws"), 1), 0);
+        assert!(!policies_path(&missing).exists());
+        // 根目录根本不存在 ⇒ 同样静默 0。
+        assert_eq!(
+            apply_turn_feedback(&missing.join("nope").join("deep"), &record("ws"), 1),
+            0
+        );
+        // 只有别的工作区的策略 ⇒ 本轮不记试炼。
+        let root = temp_root("idle");
+        save_policies(
+            &root,
+            &[policy(
+                "other",
+                PolicyScope::Workspace("other".into()),
+                PolicyState::Shadow,
+                3,
+            )],
+        )
+        .expect("落盘");
+        assert_eq!(apply_turn_feedback(&root, &record("ws"), 1), 0);
+        assert_eq!(load_policies(&root)[0].positive_trials, 0);
+        // 空 workspace_hash ⇒ 只有 Global 策略可被评判。
+        let global_only = temp_root("global");
+        let mut g = policy("g", PolicyScope::Global, PolicyState::Shadow, 2);
+        g.trigger = TRIGGER_TOOL_ERRORS.to_string();
+        save_policies(&global_only, &[g]).expect("落盘");
+        assert_eq!(apply_turn_feedback(&global_only, &record(""), 5), 1);
+        assert_eq!(load_policies(&global_only)[0].positive_trials, 1);
     }
 
     #[test]
