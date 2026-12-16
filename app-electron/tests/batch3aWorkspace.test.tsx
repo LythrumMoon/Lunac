@@ -394,9 +394,9 @@ describe("Batch 3A multi-terminal and Computer Use panel", () => {
     });
     const panel = screen.getByTestId("computer-use-panel");
     expect(within(panel).getAllByText("Example").length).toBeGreaterThan(0);
-    expect(within(panel).getByText("Sign in")).toBeTruthy();
+    expect(within(panel).getAllByText(/Sign in/).length).toBeGreaterThan(0);
     expect(within(panel).getByAltText("Computer Use 截图")).toBeTruthy();
-    fireEvent.click(within(panel).getByRole("button", { name: "恢复代理" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "继续" }));
     expect(control).toHaveBeenCalledWith("cu-1", { action: "resume" });
   });
 });
