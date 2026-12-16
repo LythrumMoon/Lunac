@@ -48,6 +48,8 @@ export interface MindGraphPaneProps {
   proposals?: MindProposal[];
   stats?: MindStats;
   embedding?: MindEmbedding;
+  /** 自学习行为策略（`GET /api/mind/policies`）：状态徽章 + 人类主权审批。 */
+  policies?: LearnedPolicy[];
   proposalStatus?: string;
   selfBootstrapEnabled?: boolean;
   autoPopupEnabled?: boolean;
@@ -57,9 +59,169 @@ export interface MindGraphPaneProps {
   onReindex?: () => void | Promise<void>;
   /** 一键从近期会话提炼待审建议；resolve 出的计数用于结果提示。 */
   onDistill?: () => Promise<MindDistillResult>;
+  /** 从遥测反思：提炼自学习行为策略；resolve 出最新策略列表。 */
+  onReflectPolicies?: () => Promise<LearnedPolicy[]>;
+  /** 人类主权批准 / 回滚单条行为策略。 */
+  onReviewPolicy?: (id: string, action: "approve" | "rollback") => void | Promise<void>;
   onRefresh?: () => void;
   onToggleSelfBootstrap?: (enabled: boolean) => void;
   onToggleAutoPopup?: (enabled: boolean) => void;
+}
+
+/** 一条自学习行为策略（后端 `LearnedPolicy` 的线上面）。 */
+export interface LearnedPolicy {
+  id: string;
+  /** `global` | `workspace`。 */
+  scope?: string;
+  workspace?: string;
+  trigger?: string;
+  rule?: string;
+  /** `shadow` | `active` | `rolled_back`。 */
+  state?: string;
+  evidenceCount?: number;
+  positiveTrials?: number;
+  negativeTrials?: number;
+}
+
+/** 策略状态徽章文案（机器键 → 极简中文，纯文字无符号）。 */
+export function policyStateLabel(state: string | undefined): string {
+  if (state === "active") {
+    return "生效中";
+  }
+  if (state === "rolled_back") {
+    return "已回滚";
+  }
+  return "候选";
+}
+
+/** 策略作用域文案：Global 写「全局」，工作区只露指纹前 6 位（不暴露绝对路径）。 */
+export function policyScopeLabel(policy: LearnedPolicy): string {
+  if (policy.scope === "global") {
+    return "全局";
+  }
+  const hash = (policy.workspace ?? "").trim();
+  return hash ? `工作区 ${hash.slice(0, 6)}` : "工作区";
+}
+
+/** 「自学习行为策略」审计区：状态徽章 + 极简规则 +「从遥测反思」+ 启用 / 回滚。 */
+function LearnedPolicySection({
+  policies,
+  onReflectPolicies,
+  onReviewPolicy,
+}: {
+  policies: LearnedPolicy[];
+  onReflectPolicies?: () => Promise<LearnedPolicy[]>;
+  onReviewPolicy?: (id: string, action: "approve" | "rollback") => void | Promise<void>;
+}) {
+  const [reflecting, setReflecting] = useState(false);
+  const [note, setNote] = useState("");
+  const [busyId, setBusyId] = useState("");
+
+  const ordered = useMemo(() => {
+    const rank: Record<string, number> = { active: 0, shadow: 1, rolled_back: 2 };
+    return [...policies].sort((left, right) => {
+      const byState = (rank[left.state ?? "shadow"] ?? 1) - (rank[right.state ?? "shadow"] ?? 1);
+      if (byState !== 0) {
+        return byState;
+      }
+      return (right.evidenceCount ?? 0) - (left.evidenceCount ?? 0);
+    });
+  }, [policies]);
+
+  const reflect = async () => {
+    setReflecting(true);
+    setNote("");
+    try {
+      const next = await onReflectPolicies?.();
+      const total = next?.length ?? 0;
+      setNote(total > 0 ? `已提炼 ${total} 条策略` : "遥测样本不足，暂无策略");
+    } catch {
+      setNote("反思失败");
+    } finally {
+      setReflecting(false);
+    }
+  };
+
+  const review = async (id: string, action: "approve" | "rollback") => {
+    setBusyId(id);
+    setNote("");
+    try {
+      await onReviewPolicy?.(id, action);
+      setNote(action === "approve" ? "已启用" : "已回滚");
+    } catch {
+      setNote("操作未生效");
+    } finally {
+      setBusyId("");
+    }
+  };
+
+  return (
+    <>
+      <div className="lunac-settings-section-bar">
+        <span>自学习行为策略</span>
+        <span className="lunac-settings-section-bar__count">{ordered.length} 条</span>
+      </div>
+      <div className="lunac-settings-toolbar">
+        <button
+          type="button"
+          className="lunac-settings-button"
+          data-testid="mind-reflect-policies-btn"
+          disabled={reflecting}
+          onClick={() => void reflect()}
+        >
+          {reflecting ? "反思中..." : "从遥测反思"}
+        </button>
+        {note ? (
+          <span className="lunac-mind-status" role="status">
+            {note}
+          </span>
+        ) : null}
+      </div>
+      {ordered.length === 0 ? (
+        <p className="lunac-settings-hint">
+          暂无行为策略。积累若干回合后点「从遥测反思」，候选项需连续 3 次正向才晋升为生效中。
+        </p>
+      ) : (
+        <ul className="lunac-mind-policy-list">
+          {ordered.map((policy) => (
+            <li key={policy.id} className="lunac-mind-policy-item" data-state={policy.state ?? "shadow"}>
+              <span className="lunac-mind-policy-item__badge" data-state={policy.state ?? "shadow"}>
+                {policyStateLabel(policy.state)}
+              </span>
+              <span className="lunac-mind-policy-item__scope">{policyScopeLabel(policy)}</span>
+              <span className="lunac-mind-policy-item__rule">{policy.rule || "—"}</span>
+              <span className="lunac-mind-policy-item__evidence">
+                证据 {policy.evidenceCount ?? 0}
+              </span>
+              <span className="lunac-mind-policy-item__actions">
+                <button
+                  type="button"
+                  className="lunac-settings-button"
+                  data-testid={`mind-policy-approve-${policy.id}`}
+                  disabled={busyId === policy.id || policy.state === "active"}
+                  onClick={() => void review(policy.id, "approve")}
+                >
+                  启用
+                </button>
+                <button
+                  type="button"
+                  className="lunac-settings-button lunac-settings-button--danger"
+                  data-testid={`mind-policy-rollback-${policy.id}`}
+                  disabled={busyId === policy.id || policy.state === "rolled_back"}
+                  onClick={() => void review(policy.id, "rollback")}
+                >
+                  回滚
+                </button>
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <p className="lunac-settings-hint">
+        生效中的策略只在本工作区与全局作用域内、于会话初始化时一次性冻结进固定前缀，不破坏缓存命中率；指标恶化会自动回滚。
+      </p>
+    </>
+  );
 }
 
 /** `POST /api/mind/distill` 的返回形状（缺字段时按 0 当）。 */
@@ -348,6 +510,7 @@ export function MindGraphPane({
   proposals = [],
   stats = {},
   embedding = {},
+  policies = [],
   proposalStatus,
   selfBootstrapEnabled = false,
   autoPopupEnabled = true,
@@ -356,6 +519,8 @@ export function MindGraphPane({
   onReject,
   onReindex,
   onDistill,
+  onReflectPolicies,
+  onReviewPolicy,
   onRefresh,
   onToggleSelfBootstrap,
   onToggleAutoPopup,
@@ -573,6 +738,12 @@ export function MindGraphPane({
         </ul>
       )}
       <p className="lunac-settings-hint">批准会把提案原子晋升为活跃认知节点；拒绝只改状态，不留残余边。</p>
+
+      <LearnedPolicySection
+        policies={policies}
+        onReflectPolicies={onReflectPolicies}
+        onReviewPolicy={onReviewPolicy}
+      />
 
       <div className="lunac-settings-section-bar">
         <span>自举演进模式（实验性，默认关闭）</span>

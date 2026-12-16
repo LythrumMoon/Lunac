@@ -314,6 +314,10 @@ fn dispatch_scoped(
         ("GET", "/api/mind/stats") => mind::stats(root),
         ("POST", "/api/mind/distill") => mind::distill(root, body),
         ("GET", "/api/mind/checkpoints") => mind::checkpoints(root, target),
+        // Phase 8 · P8-1：自学习行为策略（灰度晋升 / 自动回滚）审计区。
+        ("GET", "/api/mind/policies") => mind::policies(root),
+        ("POST", "/api/mind/policies/reflect") => mind::policies_reflect(root),
+        ("POST", "/api/mind/policies/review") => mind::policies_review(root, body),
 
         _ => Response::error("404 Not Found", "not_found"),
     }

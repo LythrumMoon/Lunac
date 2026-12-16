@@ -16,6 +16,8 @@ let activeModelId: string;
 let pendingProposals: number;
 let distillCalls: number;
 let chatSelfEvolve: boolean;
+let policies: Array<Record<string, unknown>>;
+let reflectCalls: number;
 
 beforeEach(() => {
   savedModels = [
@@ -33,6 +35,8 @@ beforeEach(() => {
   pendingProposals = 1;
   distillCalls = 0;
   chatSelfEvolve = false;
+  policies = [];
+  reflectCalls = 0;
   vi.stubGlobal("WebSocket", undefined);
   window.lunac = {
     getDaemon: vi.fn(async () => ({ port: 41234, token: "token", pid: 1 })),
@@ -139,8 +143,38 @@ beforeEach(() => {
           pendingTotal: pendingProposals,
         });
       }
-      if (url.includes("/api/mind/proposals")) {
-        return json({
+      if (url.includes("/api/mind/policies/reflect")) {
+        reflectCalls += 1;
+        policies = [
+          {
+            id: "abc123456789-late_first_edit",
+            scope: "workspace",
+            workspace: "abc123456789",
+            trigger: "late_first_edit",
+            rule: "调研达 20 轮先列修改清单并落盘首块代码",
+            state: "shadow",
+            evidenceCount: 3,
+          },
+          ...policies,
+        ];
+        return json({ ok: true, recordsScanned: 4, policies });
+      }
+      if (url.includes("/api/mind/policies/review")) {
+        const patch = JSON.parse(String(init?.body ?? "{}")) as {
+          id?: string;
+          action?: string;
+        };
+        policies = policies.map((policy) =>
+          policy.id === patch.id
+            ? { ...policy, state: patch.action === "approve" ? "active" : "rolled_back" }
+            : policy,
+        );
+        return json({ ok: true, action: patch.action ?? "", policies });
+      }
+      if (url.includes("/api/mind/policies")) {
+        return json({ ok: true, policies });
+      }
+      if (url.includes("/api/mind/proposals")) {        return json({
           ok: true,
           proposals: {
             ok: true,
@@ -340,5 +374,46 @@ describe("Batch 3B embedded AI settings", () => {
     expect(chatSelfEvolve).toBe(true);
     await waitFor(() => expect(distillCalls).toBe(1));
     expect((await screen.findAllByText("2 待审")).length).toBeGreaterThan(0);
+  });
+
+  it("reflects learned policies from telemetry and applies human approve / rollback", async () => {
+    render(<WindowRouter kind="chat" />);
+    fireEvent.click(await screen.findByRole("button", { name: "AI 设置" }));
+    const dialog = await screen.findByRole("dialog", { name: "AI 设置" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "认知与演进" }));
+    expect(await screen.findByText("自学习行为策略")).toBeTruthy();
+
+    const reflect = await screen.findByTestId("mind-reflect-policies-btn");
+    expect(reflect.textContent).toBe("从遥测反思");
+    await act(async () => {
+      fireEvent.click(reflect);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(reflectCalls).toBe(1);
+    expect(await screen.findByText("已提炼 1 条策略")).toBeTruthy();
+    expect(await screen.findByText("调研达 20 轮先列修改清单并落盘首块代码")).toBeTruthy();
+    expect(await screen.findByText("候选")).toBeTruthy();
+    expect(await screen.findByText("工作区 abc123")).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("mind-policy-approve-abc123456789-late_first_edit"));
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("生效中")).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("mind-policy-rollback-abc123456789-late_first_edit"));
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      await screen.findByText("已回滚", { selector: ".lunac-mind-policy-item__badge" }),
+    ).toBeTruthy();
   });
 });

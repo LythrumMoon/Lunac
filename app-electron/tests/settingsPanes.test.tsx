@@ -588,6 +588,91 @@ describe("MindGraphPane", () => {
     expect(await screen.findByText("已推送，空闲时自动生效")).toBeTruthy();
     vi.unstubAllGlobals();
   });
+
+  it("自学习行为策略：徽章 / 规则文本 / 从遥测反思 + 启用与回滚", async () => {
+    const onReflectPolicies = vi.fn().mockResolvedValue([
+      {
+        id: "abc123456789-late_first_edit",
+        scope: "workspace",
+        workspace: "abc123456789",
+        trigger: "late_first_edit",
+        rule: "调研达 20 轮先列修改清单并落盘首块代码",
+        state: "shadow",
+        evidenceCount: 4,
+      },
+    ]);
+    const onReviewPolicy = vi.fn().mockResolvedValue(undefined);
+    render(
+      <MindGraphPane
+        stats={{ nodes: 0, edges: 0, pendingProposals: 0 }}
+        policies={[
+          {
+            id: "abc123456789-late_first_edit",
+            scope: "workspace",
+            workspace: "abc123456789",
+            rule: "调研达 20 轮先列修改清单并落盘首块代码",
+            state: "shadow",
+            evidenceCount: 4,
+          },
+          {
+            id: "g-tool_errors",
+            scope: "global",
+            rule: "修改前先确认命令语法与路径存在，避免重复报错重试",
+            state: "active",
+            evidenceCount: 9,
+          },
+          {
+            id: "roll-frag",
+            scope: "workspace",
+            workspace: "abc123456789",
+            rule: "同文件多处或跨文件修改强制使用 ApplyPatch 合批",
+            state: "rolled_back",
+            evidenceCount: 2,
+          },
+        ]}
+        onReflectPolicies={onReflectPolicies}
+        onReviewPolicy={onReviewPolicy}
+      />,
+    );
+
+    // 三个状态徽章 + 作用域（工作区只露指纹前 6 位，不外泄绝对路径）。
+    expect(screen.getByText("候选")).toBeTruthy();
+    expect(screen.getByText("生效中")).toBeTruthy();
+    expect(screen.getByText("已回滚")).toBeTruthy();
+    expect(screen.getAllByText("工作区 abc123").length).toBe(2);
+    expect(screen.getByText("全局")).toBeTruthy();
+    expect(screen.getByText("调研达 20 轮先列修改清单并落盘首块代码")).toBeTruthy();
+    expect(screen.getByText("证据 9")).toBeTruthy();
+
+    // 生效中的不可再启用，已回滚的不可再回滚。
+    expect((screen.getByTestId("mind-policy-approve-g-tool_errors") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("mind-policy-rollback-roll-frag") as HTMLButtonElement).disabled).toBe(true);
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("mind-policy-approve-abc123456789-late_first_edit"));
+      await Promise.resolve();
+    });
+    expect(onReviewPolicy).toHaveBeenCalledWith("abc123456789-late_first_edit", "approve");
+    expect(await screen.findByText("已启用")).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("mind-policy-rollback-g-tool_errors"));
+      await Promise.resolve();
+    });
+    expect(onReviewPolicy).toHaveBeenCalledWith("g-tool_errors", "rollback");
+    expect(await screen.findByText("已回滚", { selector: ".lunac-mind-status" })).toBeTruthy();
+
+    const reflectButton = screen.getByTestId("mind-reflect-policies-btn") as HTMLButtonElement;
+    expect(reflectButton.textContent).toBe("从遥测反思");
+    await act(async () => {
+      fireEvent.click(reflectButton);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(onReflectPolicies).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("已提炼 1 条策略")).toBeTruthy();
+    expect(reflectButton.textContent).toBe("从遥测反思");
+  });
 });
 
 describe("CapabilitiesPane", () => {

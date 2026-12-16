@@ -200,6 +200,9 @@ mod harness;
 // Phase 8 · Wave P8-0：系统 B 雏形地基 —— 零开销行为遥测（纯内存整数自增 +
 // 回合末一次 JSONL 追加；不改 history / 不发请求 / 无后台线程）。
 pub mod telemetry;
+// Phase 8 · Wave P8-1：系统 B —— 基于记忆与遥测的后端深度自我学习引擎（离线确定性
+// 反思提炼 + 作用域隔离的灰度晋升 / 自动回滚 + 保 Prompt Cache 的冻结前缀导出）。
+pub mod self_learning;
 // Stage 2A 模型传输原语（CMD-086）：能力推断 + 单步输出上限 + 多模型故障转移链。
 // 纯 `std` + `serde_json`，零新 crate；`main.rs` 只用它来收紧 `max_tokens`。
 mod transport;

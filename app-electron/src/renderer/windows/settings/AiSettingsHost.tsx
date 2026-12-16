@@ -20,7 +20,7 @@ import type {
 import type { ModelProfile, ModelTestResult } from "./ModelsPane";
 import type { PersonaEntry } from "./PersonasPane";
 import type { PricingState, UsageDay, UsageRange } from "./UsageCostPane";
-import type { MindDistillResult, MindEmbedding, MindProposal, MindStats } from "./MindGraphPane";
+import type { LearnedPolicy, MindDistillResult, MindEmbedding, MindProposal, MindStats } from "./MindGraphPane";
 import type { ToolEntry } from "./ToolsMcpPane";
 
 export interface AiSettingsHostProps {
@@ -120,6 +120,30 @@ function proposalFrom(value: unknown): MindProposal | null {
   };
 }
 
+/** 把 `policies` 响应整理成 `LearnedPolicy[]`（缺 id 的条目丢弃）。 */
+function policiesFrom(value: unknown): LearnedPolicy[] {
+  return asArray(value)
+    .map((item): LearnedPolicy | null => {
+      const record = asRecord(item);
+      const id = typeof record.id === "string" ? record.id : "";
+      if (!id) {
+        return null;
+      }
+      return {
+        id,
+        scope: typeof record.scope === "string" ? record.scope : "",
+        workspace: typeof record.workspace === "string" ? record.workspace : "",
+        trigger: typeof record.trigger === "string" ? record.trigger : "",
+        rule: typeof record.rule === "string" ? record.rule : "",
+        state: typeof record.state === "string" ? record.state : "shadow",
+        evidenceCount: typeof record.evidenceCount === "number" ? record.evidenceCount : 0,
+        positiveTrials: typeof record.positiveTrials === "number" ? record.positiveTrials : 0,
+        negativeTrials: typeof record.negativeTrials === "number" ? record.negativeTrials : 0,
+      };
+    })
+    .filter((entry): entry is LearnedPolicy => entry !== null);
+}
+
 export function AiSettingsHost({
   client,
   onClose,
@@ -147,6 +171,7 @@ export function AiSettingsHost({
   const [mindStats, setMindStats] = useState<MindStats>({});
   const [embedding, setEmbedding] = useState<MindEmbedding>({});
   const [proposals, setProposals] = useState<MindProposal[]>([]);
+  const [policies, setPolicies] = useState<LearnedPolicy[]>([]);
   const [proposalStatus, setProposalStatus] = useState("pending");
   const [selfEvolve, setSelfEvolve] = useState(false);
   const [autoPopup, setAutoPopup] = useState(true);
@@ -371,6 +396,43 @@ export function AiSettingsHost({
     [client],
   );
 
+  // Phase 8 · P8-1：自学习行为策略（`GET /api/mind/policies`）。读失败保留上一份列表。
+  const loadPolicies = useCallback(async () => {
+    if (!client) {
+      return;
+    }
+    try {
+      const response = await client.getJson<{ policies?: unknown }>("/api/mind/policies");
+      setPolicies(policiesFrom(response.policies));
+    } catch {
+      // Keep the previous policy list.
+    }
+  }, [client]);
+
+  const reflectPolicies = useCallback(async (): Promise<LearnedPolicy[]> => {
+    if (!client) {
+      return [];
+    }
+    const response = await client.postJson<{ policies?: unknown }>("/api/mind/policies/reflect");
+    const items = policiesFrom(response.policies);
+    setPolicies(items);
+    return items;
+  }, [client]);
+
+  const reviewPolicy = useCallback(
+    async (id: string, action: "approve" | "rollback") => {
+      if (!client) {
+        return;
+      }
+      const response = await client.postJson<{ policies?: unknown }>("/api/mind/policies/review", {
+        id,
+        action,
+      });
+      setPolicies(policiesFrom(response.policies));
+    },
+    [client],
+  );
+
   const loadChatToggles = useCallback(async () => {
     if (!client) {
       return;
@@ -391,11 +453,13 @@ export function AiSettingsHost({
     void loadCapabilityRegistry();
     void loadPricing();
     void loadMind();
+    void loadPolicies();
     void loadChatToggles();
   }, [
     loadCapabilityRegistry,
     loadChatToggles,
     loadMind,
+    loadPolicies,
     loadPricing,
     loadSkills,
     loadTools,
@@ -789,6 +853,7 @@ export function AiSettingsHost({
         stats: mindStats,
         embedding,
         proposals,
+        policies,
         proposalStatus,
         selfBootstrapEnabled: selfEvolve,
         autoPopupEnabled: autoPopup,
@@ -801,9 +866,12 @@ export function AiSettingsHost({
         },
         onReindex: reindexMind,
         onDistill: distillMind,
+        onReflectPolicies: reflectPolicies,
+        onReviewPolicy: reviewPolicy,
         onRefresh: () => {
           void loadMind();
           void loadProposals(proposalStatus);
+          void loadPolicies();
         },
         onToggleSelfBootstrap: toggleSelfEvolve,
         onToggleAutoPopup: (enabled) => {
