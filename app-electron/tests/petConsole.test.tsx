@@ -255,4 +255,60 @@ describe("PetConsole", () => {
     fireEvent.click(screen.getByRole("option", { name: "通用" }));
     expect(onPersona).toHaveBeenCalledWith("both1");
   });
+
+  it("fires a demo collaboration highlight and keeps the toggle in localStorage", async () => {
+    window.localStorage.clear();
+    const showCollabHighlight = vi.fn().mockResolvedValue(true);
+    (window as unknown as { lunac?: unknown }).lunac = { showCollabHighlight };
+    render(<PetConsole standalone={false} />);
+    fireEvent.click(screen.getByRole("tab", { name: "主动" }));
+
+    const toggle = screen.getByRole("switch", { name: "覆层圈选提示" });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "测试覆层圈选" }));
+
+    await vi.waitFor(() => {
+      expect(screen.getByRole("status").textContent).toContain("按 Esc 急停");
+    });
+    const request = showCollabHighlight.mock.calls[0][0] as {
+      rect: { width: number; height: number };
+      durationMs?: number;
+    };
+    expect(request.rect.width).toBeGreaterThan(0);
+    expect(request.durationMs).toBe(2200);
+
+    // Off is persisted, and a disabled toggle refuses to paint anything.
+    fireEvent.click(toggle);
+    expect(window.localStorage.getItem("lunac.pet.proactiveOverlay")).toBe("false");
+    fireEvent.click(screen.getByRole("button", { name: "测试覆层圈选" }));
+    expect(showCollabHighlight).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports a privacy-blocked highlight and surfaces the emergency stop", async () => {
+    window.localStorage.clear();
+    const stopHandlers: ((reason: "escape" | "mouse_move" | "manual") => void)[] = [];
+    const showCollabHighlight = vi.fn().mockResolvedValue(false);
+    (window as unknown as { lunac?: unknown }).lunac = {
+      showCollabHighlight,
+      onCollabEmergencyStop: (callback: (reason: "escape" | "mouse_move" | "manual") => void) => {
+        stopHandlers.push(callback);
+        return () => {
+          stopHandlers.length = 0;
+        };
+      },
+    };
+    render(<PetConsole standalone={false} />);
+    fireEvent.click(screen.getByRole("tab", { name: "主动" }));
+    fireEvent.click(screen.getByRole("button", { name: "测试覆层圈选" }));
+    await vi.waitFor(() => {
+      expect(screen.getByRole("status").textContent).toContain("隐私");
+    });
+
+    stopHandlers[0]?.("escape");
+    await vi.waitFor(() => {
+      expect(screen.getAllByRole("status").some((node) =>
+        (node.textContent ?? "").includes("已急停覆层"),
+      )).toBe(true);
+    });
+  });
 });

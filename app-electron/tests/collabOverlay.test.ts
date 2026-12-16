@@ -5,6 +5,7 @@ import {
   DEFAULT_HIGHLIGHT_DURATION_MS,
   MAX_HIGHLIGHT_DURATION_MS,
   MIN_OVERLAY_SIZE,
+  buildOverlayHighlightScript,
   clampHighlightDuration,
   isPrivacyProtectedWindow,
   normalizeOverlayRect,
@@ -490,5 +491,82 @@ describe("dispose", () => {
     const after = harness.controller.showHighlight({ rect: { x: 0, y: 0, width: 80, height: 80 } });
     expect(after.shown).toBe(false);
     expect(after.blockedReason).toBe("disposed");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 7. Rendered highlight script (injection safety / display-local geometry)
+// ---------------------------------------------------------------------------
+
+describe("buildOverlayHighlightScript", () => {
+  it("paints a display-local box and a JSON-encoded label", () => {
+    const script = buildOverlayHighlightScript(
+      { x: 40, y: 60, width: 200, height: 90 },
+      "点击设置",
+    );
+
+    expect(script).toContain("__lunacOverlay.highlight(");
+    expect(script).toContain('{"x":40,"y":60,"width":200,"height":90}');
+    expect(script).toContain('"点击设置"');
+    // Omitted label stays an empty string, never `undefined`.
+    expect(buildOverlayHighlightScript({ x: 0, y: 0, width: 10, height: 10 })).toContain('""');
+  });
+
+  it("escapes a hostile label so it cannot break out of the literal", () => {
+    const hostile = `"); alert('x'); //\\`;
+    const script = buildOverlayHighlightScript({ x: 0, y: 0, width: 10, height: 10 }, hostile);
+
+    expect(script).toContain(JSON.stringify(hostile));
+    // The quote is escaped, so the payload stays inside the string literal.
+    expect(script).toContain('\\"); alert(');
+    expect(script.match(/alert/g)).toHaveLength(1);
+    // Control characters (newlines / NUL) are folded into single spaces.
+    expect(buildOverlayHighlightScript({ x: 0, y: 0, width: 10, height: 10 }, "a\n\u0000b")).toContain(
+      '"a b"',
+    );
+  });
+
+  it("normalizes non-finite geometry into a paintable box", () => {
+    const script = buildOverlayHighlightScript(
+      { x: Number.NaN, y: Number.POSITIVE_INFINITY, width: 0, height: -20 },
+      "提示",
+    );
+
+    expect(script).toContain('{"x":0,"y":0,"width":1,"height":1}');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 8. Live highlight wiring
+// ---------------------------------------------------------------------------
+
+describe("live highlight drawing", () => {
+  it("draws the highlight relative to its display origin", () => {
+    const harness = makeHarness();
+    harness.controller.showHighlight({
+      rect: { x: 100, y: 120, width: 240, height: 80 },
+      label: "下一步",
+      display: { bounds: { x: 0, y: 0, width: 1920, height: 1040 }, scaleFactor: 1 },
+    });
+
+    const script = harness.window.scripts.at(-1) ?? "";
+    expect(script).toContain('{"x":100,"y":120,"width":240,"height":80}');
+    expect(script).toContain('"下一步"');
+  });
+
+  it("notifies every subscriber when a manual stop is broadcast", () => {
+    const harness = makeHarness();
+    const first: EmergencyStopReason[] = [];
+    const second: EmergencyStopReason[] = [];
+    harness.controller.registerEmergencyStop((reason) => first.push(reason));
+    harness.controller.registerEmergencyStop((reason) => second.push(reason));
+
+    harness.controller.showHighlight({ rect: { x: 0, y: 0, width: 60, height: 60 } });
+    harness.controller.triggerEmergencyStop("manual");
+
+    expect(first).toEqual(["manual"]);
+    expect(second).toEqual(["manual"]);
+    expect(harness.window.isVisible()).toBe(false);
+    expect(harness.timers.pendingCount).toBe(0);
   });
 });

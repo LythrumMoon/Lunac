@@ -99,5 +99,5 @@
 |---|---|---|---|
 | **Wave P8-0（雏形地基）** | 搭建系统 A & 系统 B 可运行、可单测的最小内核地基 | `core-agent/src/telemetry.rs` + Harness 防碎步 `Edit`/提前收敛 + `app-electron/src/main/collabOverlay.ts`（默认 `hide()`、DPI 归一化、隐私黑名单、`Esc` 急停） | **已完成** |
 | **Wave P8-1** | 接入 DXGI 零空闲差分哨兵 + 统一 `ComputerUse` 双通道路由 + 空闲期离线反思提炼与策略自愈引擎 | `crates/lunac-core/src/screen_diff.rs` + `computer_use.rs` + `core-agent/src/self_learning.rs` + `MindGraphPane` 策略审计区 | **已完成** |
-| **Wave P8-2** | 桌宠覆层圈选、ComputerUse UIA/ROI 混合提速、自学习灰度晋升/自动回滚 UI | 透明覆层渲染页 + 「认知与演进」策略审计面板 | 待启动 |
+| **Wave P8-2** | 桌宠覆层圈选联动 + 自学习冻结前缀注入生产主循环与自动闭环试炼/回滚 | 透明覆层渲染页 + `PetConsole` 覆层圈选 + `core-agent` 冻结前缀注入与自动回滚 | **已完成** |
 | **Wave P8-3（硬件协同）** | STM32 串口/烧录外置 MCP + 能力包 + 实物视觉识别管线 | `stm32-bridge-mcp` 独立仓库/插件 + 硬件能力包 | 待启动 |

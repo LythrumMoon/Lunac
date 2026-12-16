@@ -362,7 +362,18 @@ export class CollabOverlayController {
       window.setIgnoreMouseEvents(true);
       window.setAlwaysOnTop(true);
       window.setBounds(rect);
-      this.drawLabel(window, request.label);
+      // The document is display-local, so the highlight moves relative to the
+      // display origin (multi-monitor / negative-origin safe).
+      this.drawHighlight(
+        window,
+        {
+          x: rect.x - Math.round(finiteOr(display.bounds?.x, 0)),
+          y: rect.y - Math.round(finiteOr(display.bounds?.y, 0)),
+          width: rect.width,
+          height: rect.height,
+        },
+        request.label,
+      );
       window.showInactive();
       this.renderKey = renderKey;
     }
@@ -441,14 +452,15 @@ export class CollabOverlayController {
     return located ?? this.windows.primaryDisplay();
   }
 
-  private drawLabel(window: OverlayWindowLike, label?: string): void {
+  private drawHighlight(
+    window: OverlayWindowLike,
+    rect: OverlayHighlightRect,
+    label?: string,
+  ): void {
     if (typeof window.executeJavaScript !== "function") {
       return;
     }
-    const payload = JSON.stringify(label ?? "");
-    const result = window.executeJavaScript(
-      `window.__lunacOverlay && window.__lunacOverlay.draw(${payload});`,
-    );
+    const result = window.executeJavaScript(buildOverlayHighlightScript(rect, label));
     if (result && typeof (result as Promise<unknown>).catch === "function") {
       (result as Promise<unknown>).catch(() => {
         // A destroyed renderer must never surface as an unhandled rejection.
@@ -504,6 +516,33 @@ export class CollabOverlayController {
 // Electron production factory
 // ---------------------------------------------------------------------------
 
+/** One highlight box in display-local DIP; the renderer paints the whole window. */
+export interface OverlayHighlightRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Builds the one-shot script that moves the highlight box inside the overlay
+ * document. Every value is numeric-normalized and the label is JSON-encoded, so
+ * a hostile label can never break out of the literal (no injection).
+ */
+export function buildOverlayHighlightScript(
+  rect: OverlayHighlightRect,
+  label?: string,
+): string {
+  const box = {
+    x: Math.round(finiteOr(rect?.x, 0)),
+    y: Math.round(finiteOr(rect?.y, 0)),
+    width: Math.max(1, Math.round(finiteOr(rect?.width, 1))),
+    height: Math.max(1, Math.round(finiteOr(rect?.height, 1))),
+  };
+  const safeLabel = (label ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").slice(0, 120);
+  return `window.__lunacOverlay&&window.__lunacOverlay.highlight(${JSON.stringify(box)},${JSON.stringify(safeLabel)});`;
+}
+
 export interface ElectronOverlayAdapterOptions {
   /** Pre-existing window (tests / reuse); when omitted one is created lazily. */
   window?: OverlayWindowLike;
@@ -529,17 +568,41 @@ function overlayDocumentHtml(): string {
     "<!doctype html>",
     '<html><head><meta charset="utf-8"/>',
     "<style>",
-    "html,body{margin:0;padding:0;background:transparent;color:CanvasText;",
+    ":root{--overlay-accent:AccentColor;--overlay-ink:CanvasText;",
+    "--overlay-surface:Canvas;--overlay-radius:8px;}",
+    "html,body{margin:0;padding:0;width:100%;height:100%;background:transparent;",
+    "color:var(--overlay-ink);",
     "font:12px/1.4 system-ui,sans-serif;overflow:hidden;}",
-    "#frame{position:absolute;inset:0;border:2px solid currentColor;border-radius:6px;}",
-    "#label{position:absolute;left:0;top:0;padding:1px 6px;border-radius:4px;",
-    "background:Canvas;color:CanvasText;white-space:nowrap;}",
+    "#frame{position:absolute;box-sizing:border-box;border:2px solid var(--overlay-accent);",
+    "border-radius:var(--overlay-radius);",
+    "box-shadow:0 0 0 3px color-mix(in srgb,var(--overlay-accent) 22%,transparent);",
+    "opacity:0;transition:opacity 120ms ease-out;}",
+    "#frame[data-on=\"true\"]{opacity:1;}",
+    "#label{position:absolute;padding:2px 8px;border-radius:4px;max-width:240px;",
+    "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;",
+    "background:var(--overlay-surface);color:var(--overlay-ink);",
+    "border:1px solid color-mix(in srgb,var(--overlay-accent) 40%,transparent);}",
     "#label:empty{display:none;}",
     "</style>",
     "<script>",
-    "window.__lunacOverlay={draw:function(label){",
-    'var node=document.getElementById("label");',
-    "node.textContent=typeof label===\"string\"?label:\"\";",
+    "window.__lunacOverlay={highlight:function(box,label){",
+    'var frame=document.getElementById("frame");',
+    'var tag=document.getElementById("label");',
+    "if(!frame||!tag||!box){return false;}",
+    'frame.style.left=(box.x||0)+"px";frame.style.top=(box.y||0)+"px";',
+    'frame.style.width=(box.width||1)+"px";frame.style.height=(box.height||1)+"px";',
+    'frame.setAttribute("data-on","true");',
+    'tag.textContent=typeof label==="string"?label:"";',
+    "var top=(box.y||0)-(tag.offsetHeight||18)-6;",
+    'if(top<0){top=(box.y||0)+(box.height||0)+6;}',
+    'tag.style.left=(box.x||0)+"px";tag.style.top=top+"px";',
+    "return true;",
+    "},clear:function(){",
+    'var frame=document.getElementById("frame");',
+    'var tag=document.getElementById("label");',
+    'if(frame){frame.setAttribute("data-on","false");}',
+    'if(tag){tag.textContent="";}',
+    "return true;",
     "}};",
     "</script></head>",
     '<body><div id="frame"></div><div id="label"></div></body></html>',
@@ -576,6 +639,15 @@ export function createElectronOverlayAdapter(
   options: ElectronOverlayAdapterOptions = {},
 ): OverlayWindowAdapter {
   let window: OverlayWindowLike | null = options.window ?? null;
+  // The window is only ever repainted while a highlight is live; once it is
+  // hidden again there is nothing left to composite (0% GPU at idle).
+  const loadDocument = (created: BrowserWindow): void => {
+    void created
+      .loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(overlayDocumentHtml())}`)
+      .catch(() => {
+        // A dying window must never surface as an unhandled rejection.
+      });
+  };
 
   return {
     primaryDisplay(): OverlayDisplay {
@@ -601,19 +673,50 @@ export function createElectronOverlayAdapter(
       created.setIgnoreMouseEvents(true, { forward: true });
       created.setAlwaysOnTop(true, "screen-saver");
       created.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-      void created.loadURL(
-        `data:text/html;charset=utf-8,${encodeURIComponent(overlayDocumentHtml())}`,
-      );
+      loadDocument(created);
       window = {
         showInactive: () => created.showInactive(),
-        hide: () => created.hide(),
+        hide: () => {
+          // Blank the frame before hiding so a stale box never flashes back.
+          if (!created.isDestroyed()) {
+            void created.webContents
+              .executeJavaScript("window.__lunacOverlay&&window.__lunacOverlay.clear();")
+              .catch(() => {
+                // A renderer gone during shutdown is not an error worth logging.
+              });
+          }
+          created.hide();
+        },
         destroy: () => created.destroy(),
         isDestroyed: () => created.isDestroyed(),
         isVisible: () => created.isVisible(),
         setIgnoreMouseEvents: (ignore, opts) => created.setIgnoreMouseEvents(ignore, opts),
         setAlwaysOnTop: (flag) => created.setAlwaysOnTop(flag, "screen-saver"),
-        setBounds: (bounds) => created.setBounds(bounds),
-        executeJavaScript: (code) => created.webContents.executeJavaScript(code),
+        // Fullscreen per-display surface: the window covers the whole display so
+        // the document can place the accent box with CSS instead of resizing the
+        // composition surface for every highlight.
+        setBounds: (bounds) => {
+          const matches = electron.screen.getAllDisplays().filter((candidate) => {
+            const box = candidate.bounds;
+            return (
+              bounds.x >= box.x &&
+              bounds.y >= box.y &&
+              bounds.x + bounds.width <= box.x + box.width &&
+              bounds.y + bounds.height <= box.y + box.height
+            );
+          });
+          // Pick the tightest display that still contains the highlight, so a
+          // highlight straddling two monitors stays on the smaller one.
+          const display =
+            matches.sort(
+              (a, b) => a.bounds.width * a.bounds.height - b.bounds.width * b.bounds.height,
+            )[0] ?? electron.screen.getPrimaryDisplay();
+          created.setBounds(display.bounds);
+        },
+        executeJavaScript: (code) =>
+          created.isDestroyed()
+            ? Promise.resolve(undefined)
+            : created.webContents.executeJavaScript(code),
       };
       return window;
     },

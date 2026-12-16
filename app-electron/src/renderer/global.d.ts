@@ -146,6 +146,22 @@ declare global {
       dispatchPetMessage?(message: { type: string; id?: string }): Promise<boolean>;
       /** B-PET-3: open / focus the in-pet chatbar. */
       openPetChat?(): Promise<boolean>;
+      /**
+       * Phase 8: transparent collaboration overlay. The window is created
+       * lazily on the first highlight and always hides itself again.
+       */
+      showCollabHighlight?(request: {
+        rect: { x: number; y: number; width: number; height: number };
+        label?: string;
+        durationMs?: number;
+        coordSpace?: "physical" | "dip";
+        windowInfo?: { processName?: string; title?: string };
+      }): Promise<boolean>;
+      clearCollabHighlight?(): Promise<boolean>;
+      /** Esc / pointer-move / manual emergency stop broadcast from main. */
+      onCollabEmergencyStop?(
+        callback: (reason: "escape" | "mouse_move" | "manual") => void,
+      ): () => void;
       onBenchmarkStream(callback: (delta: string) => void): () => void;
       /** Electron 32+ zero-copy absolute path for a File from drop / paste. */
       getPathForFile?(file: File): string;

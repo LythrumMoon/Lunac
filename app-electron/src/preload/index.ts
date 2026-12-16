@@ -275,6 +275,29 @@ contextBridge.exposeInMainWorld("lunac", {
   dispatchPetMessage: (message: { type: string; id?: string }): Promise<boolean> =>
     ipcRenderer.invoke("lunac:pet-dispatch", message),
   openPetChat: (): Promise<boolean> => ipcRenderer.invoke("lunac:pet-chat-open"),
+  // Phase 8 / Wave P8-2: transparent collaboration overlay. Showing a
+  // highlight is what first creates the overlay window (0 GPU until then) and
+  // every request auto-hides through the main-process timer.
+  showCollabHighlight: (request: {
+    rect: { x: number; y: number; width: number; height: number };
+    label?: string;
+    durationMs?: number;
+    coordSpace?: "physical" | "dip";
+    windowInfo?: { processName?: string; title?: string };
+  }): Promise<boolean> => ipcRenderer.invoke("lunac:collab-overlay-highlight", request),
+  clearCollabHighlight: (): Promise<boolean> =>
+    ipcRenderer.invoke("lunac:collab-overlay-clear"),
+  onCollabEmergencyStop: (
+    callback: (reason: "escape" | "mouse_move" | "manual") => void,
+  ): (() => void) => {
+    const listener = (_event: IpcRendererEvent, reason: unknown) => {
+      if (reason === "escape" || reason === "mouse_move" || reason === "manual") {
+        callback(reason);
+      }
+    };
+    ipcRenderer.on("lunac:collab-emergency-stop", listener);
+    return () => ipcRenderer.removeListener("lunac:collab-emergency-stop", listener);
+  },
   onBenchmarkStream: (callback: (delta: string) => void): (() => void) => {
     const listener = (_event: IpcRendererEvent, payload: { delta?: string }) => {
       if (typeof payload?.delta === "string") {

@@ -173,11 +173,47 @@ type PetBridge = {
   dispatchPetMessage?: (message: { type: string; id?: string }) => Promise<unknown>;
   /** B-PET-3: focuses / opens the in-pet chatbar. */
   openPetChat?: () => Promise<unknown>;
+  /** Phase 8: transparent collaboration overlay highlight (auto-hides). */
+  showCollabHighlight?: (request: {
+    rect: { x: number; y: number; width: number; height: number };
+    label?: string;
+    durationMs?: number;
+    coordSpace?: "physical" | "dip";
+    windowInfo?: { processName?: string; title?: string };
+  }) => Promise<unknown>;
+  clearCollabHighlight?: () => Promise<unknown>;
+  /** Esc / pointer-move / manual emergency stop pushed from the main process. */
+  onCollabEmergencyStop?: (
+    callback: (reason: "escape" | "mouse_move" | "manual") => void,
+  ) => () => void;
 };
 
 function petBridge(): PetBridge | undefined {
   return (window.lunac as unknown as PetBridge | undefined) ?? undefined;
 }
+
+/** Proactive-overlay toggle is a renderer preference, so it lives in localStorage. */
+const PROACTIVE_OVERLAY_STORAGE_KEY = "lunac.pet.proactiveOverlay";
+
+function readProactiveOverlay(): boolean {
+  try {
+    return window.localStorage.getItem(PROACTIVE_OVERLAY_STORAGE_KEY) !== "false";
+  } catch {
+    return true;
+  }
+}
+
+function writeProactiveOverlay(next: boolean): void {
+  try {
+    window.localStorage.setItem(PROACTIVE_OVERLAY_STORAGE_KEY, next ? "true" : "false");
+  } catch {
+    // A renderer without storage keeps the in-memory value only.
+  }
+}
+
+/** Demo highlight geometry in DIP on the primary display, plus its lifetime. */
+const PROACTIVE_OVERLAY_DEMO_RECT = { x: 320, y: 220, width: 360, height: 180 };
+const PROACTIVE_OVERLAY_DEMO_MS = 2200;
 
 const DEFAULT_PROACTIVE: ProactiveSettings = {
   enabled: false,
@@ -727,6 +763,8 @@ export function PetConsole({
   const [lastDir, setLastDir] = useState("");
   const [notice, setNotice] = useState("");
   const [noticeError, setNoticeError] = useState(false);
+  const [proactiveOverlay, setProactiveOverlay] = useState<boolean>(readProactiveOverlay);
+  const [overlayStop, setOverlayStop] = useState("");
   // Live2D runtime readiness: `null` = still checking, so no card flashes in.
   const [engineReady, setEngineReady] = useState<boolean | null>(null);
   const [engineNotice, setEngineNotice] = useState("");
@@ -1018,6 +1056,55 @@ export function PetConsole({
       })
       .catch((error: Error) => reportFailure("保存主动反应", error));
   };
+
+  const commitProactiveOverlay = (next: boolean) => {
+    setProactiveOverlay(next);
+    writeProactiveOverlay(next);
+    flash(next ? "已开启覆层圈选提示" : "已关闭覆层圈选提示");
+  };
+
+  /**
+   * Demo run of the passive collaboration overlay: one 2.2s highlight that
+   * hides itself. Nothing stays alive between runs, so idle GPU stays at 0%.
+   */
+  const testOverlayHighlight = () => {
+    if (!proactiveOverlay) {
+      flash("覆层圈选提示已关闭", true);
+      return;
+    }
+    const bridge = petBridge();
+    const show = bridge?.showCollabHighlight;
+    if (typeof show !== "function") {
+      flash("当前窗口不支持覆层圈选", true);
+      return;
+    }
+    void show
+      .call(bridge, {
+        rect: PROACTIVE_OVERLAY_DEMO_RECT,
+        label: "桌宠正在看你",
+        durationMs: PROACTIVE_OVERLAY_DEMO_MS,
+      })
+      .then((shown) => {
+        if (!mounted.current) {
+          return;
+        }
+        const ok = shown === true;
+        // A refused request is a privacy blacklist hit, never a silent no-op.
+        flash(ok ? "已触发覆层圈选（按 Esc 急停）" : "已拦下：该窗口受隐私保护", !ok);
+      })
+      .catch((error: Error) => reportFailure("触发覆层圈选", error));
+  };
+
+  useEffect(() => {
+    const unsubscribe = petBridge()?.onCollabEmergencyStop?.((reason) => {
+      if (mounted.current) {
+        setOverlayStop(reason === "escape" ? "已急停覆层（Esc）" : "已急停覆层");
+      }
+    });
+    return () => {
+      unsubscribe?.();
+    };
+  }, []);
 
   const commitVoice = () => {
     onVoiceChange?.(voiceDraft);
@@ -1814,11 +1901,33 @@ export function PetConsole({
                 onChange={commitProactive}
               />
             </div>
+            <div className="lunac-pet-row">
+              <ToggleSwitch
+                on={proactiveOverlay}
+                label="覆层圈选提示"
+                onChange={commitProactiveOverlay}
+              />
+              <button
+                type="button"
+                className="lunac-pet-btn"
+                onClick={testOverlayHighlight}
+              >
+                测试覆层圈选
+              </button>
+              {overlayStop ? (
+                <span className="lunac-pet-note" role="status">
+                  {overlayStop}
+                </span>
+              ) : null}
+            </div>
             <div className="lunac-pet-note">
               由事件驱动：你切到别的应用、或离开很久再回来时，它会看一眼屏幕并主动开口。
             </div>
             <div className="lunac-pet-note">
               全屏应用 / 游戏 / 演示或录制中的时候它自动闭嘴，不会打扰你。
+            </div>
+            <div className="lunac-pet-note">
+              圈选提示只在触发时短暂出现，平时完全隐藏；按 Esc 立刻急停。
             </div>
           </Card>
         ) : null}
