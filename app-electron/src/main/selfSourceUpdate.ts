@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -85,12 +86,22 @@ export interface SelfUpdateConfig {
   lastDeployedCommit: string | null;
   /** 上次热推成功的时间（ISO 8601）。 */
   lastDeployedAt: string | null;
+  /**
+   * 上次热推成功时的工作树指纹（见 `computeWorktreeFingerprint`）。
+   *
+   * 只记提交号挡不住「源码仓里长期躺着未跟踪文件」：那种情况下 `dirty` 永远是
+   * `true`，热推完还会反复提示「需要热更新」。指纹把「提交 + 每个脏文件的
+   * 大小 / mtime」一起记下来，工作树没再动过就一律判定已是最新。
+   * 旧 `self-update.json` 缺该字段时按 `null` 解析（向后兼容）。
+   */
+  lastDeployedFingerprint: string | null;
 }
 
 export const EMPTY_SELF_UPDATE_CONFIG: SelfUpdateConfig = {
   sourceDir: null,
   lastDeployedCommit: null,
   lastDeployedAt: null,
+  lastDeployedFingerprint: null,
 };
 
 export function selfUpdateConfigPath(lunacRoot: string): string {
@@ -113,6 +124,7 @@ export function parseSelfUpdateConfig(raw: string): SelfUpdateConfig {
     sourceDir: asTrimmedString(record.sourceDir),
     lastDeployedCommit: asTrimmedString(record.lastDeployedCommit),
     lastDeployedAt: asTrimmedString(record.lastDeployedAt),
+    lastDeployedFingerprint: asTrimmedString(record.lastDeployedFingerprint),
   };
 }
 
@@ -138,6 +150,38 @@ export function writeSelfUpdateConfig(
     // 配置只是加速下次探测；写不下去不该让自更新整体失败。
   }
   return next;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 工作树指纹（「更新过一次就不再反复提示」的判定依据）                          */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 工作树指纹：`sourceCommit` + 排序后的每个脏文件相对路径、`size` 与整数化
+ * `mtime`（文件不存在记 `"deleted"`）一起做 SHA-256，取前 16 位 hex。
+ *
+ * 纯函数 + 确定性：同一份工作树（同一秒内的同一内容）永远得到同一个值；任何
+ * 脏文件的增删改都会让它变。
+ */
+export function computeWorktreeFingerprint(
+  sourceDir: string,
+  sourceCommit: string | null,
+  dirtyFiles: readonly string[],
+): string {
+  const hash = crypto.createHash("sha256");
+  hash.update(sourceCommit ?? "");
+  for (const relative of [...dirtyFiles].sort()) {
+    let entry = "deleted";
+    try {
+      const stat = fs.statSync(path.join(sourceDir, relative));
+      entry = `${stat.size}:${Math.trunc(stat.mtimeMs)}`;
+    } catch {
+      // 已删除 / 无法 stat 的条目：仍然进指纹，只是不再带大小与时间。
+      entry = "deleted";
+    }
+    hash.update(`\n${relative}|${entry}`);
+  }
+  return hash.digest("hex").slice(0, 16);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -507,10 +551,36 @@ export interface InspectSelfUpdateOptions {
   env?: NodeJS.ProcessEnv;
 }
 
+interface WorktreeState {
+  sourceCommit: string | null;
+  dirtyFiles: string[];
+}
+
+/** 读源码仓库当前的提交与脏文件列表（只跑 `rev-parse` + `status` 两条 git）。 */
+async function readWorktreeState(
+  sourceDir: string,
+  run: RunProcess,
+  env: NodeJS.ProcessEnv,
+): Promise<WorktreeState> {
+  const git = (args: string[]) => run("git", args, { cwd: sourceDir, env });
+  const head = await git(["rev-parse", "--short", "HEAD"]);
+  const sourceCommit = head.code === 0 ? head.tail.join("").trim() || null : null;
+  const status = await git(["status", "--porcelain", "--untracked-files=all"]);
+  const dirtyFiles =
+    status.code === 0
+      ? status.tail
+          .map((line) => parsePorcelainPath(line))
+          .filter((entry): entry is string => entry !== null)
+      : [];
+  return { sourceCommit, dirtyFiles };
+}
+
 /**
  * 读取源码仓库当前状态并判定变更层级。
  *
- * `hasUpdate` 的口径：**有可热推的层级** 且（工作树脏 或 提交与上次热推记录不同）。
+ * `hasUpdate` 的口径：**有可热推的层级** 且（工作树脏 或 提交与上次热推记录不同）；
+ * 但若当前工作树指纹与上次热推落盘的指纹完全一致（源码与刚部署的产物一字不差），
+ * 无论脏不脏都判定为已是最新——这是「更新过一次后还反复提示」的根治口径。
  * 纯文档/脚本改动（不落任何层级）不算更新，避免反复弹窗骚扰。
  */
 export async function inspectSourceUpdate(
@@ -538,17 +608,9 @@ export async function inspectSourceUpdate(
   const env = options.env ?? process.env;
   const git = (args: string[]) => run("git", args, { cwd: sourceDir, env });
 
-  const head = await git(["rev-parse", "--short", "HEAD"]);
-  const sourceCommit = head.code === 0 ? head.tail.join("").trim() || null : null;
-
-  const status = await git(["status", "--porcelain", "--untracked-files=all"]);
-  const dirtyFiles =
-    status.code === 0
-      ? status.tail
-          .map((line) => parsePorcelainPath(line))
-          .filter((entry): entry is string => entry !== null)
-      : [];
+  const { sourceCommit, dirtyFiles } = await readWorktreeState(sourceDir, run, env);
   const dirty = dirtyFiles.length > 0;
+  const fingerprint = computeWorktreeFingerprint(sourceDir, sourceCommit, dirtyFiles);
 
   let changedFiles = [...dirtyFiles];
   if (sourceCommit && sourceCommit !== config.lastDeployedCommit) {
@@ -565,7 +627,9 @@ export async function inspectSourceUpdate(
 
   const tiers = classifySelfUpdateTiers(changedFiles);
   const commitChanged = Boolean(sourceCommit) && sourceCommit !== config.lastDeployedCommit;
-  const hasUpdate = !tiersAreEmpty(tiers) && (dirty || commitChanged);
+  const deployedWorktree = Boolean(config.lastDeployedFingerprint) &&
+    fingerprint === config.lastDeployedFingerprint;
+  const hasUpdate = !deployedWorktree && !tiersAreEmpty(tiers) && (dirty || commitChanged);
   return {
     ...snapshot,
     sourceCommit,
@@ -740,9 +804,18 @@ export async function runSelfHotUpdate(
   }
 
   const deployedAt = clock().toISOString();
+  // 部署结束前按磁盘最终状态重算一次指纹：下一次自检才能判定「已是最新」。
+  const deployed = await readWorktreeState(resolvedDir, run, env);
+  const lastDeployedCommit = deployed.sourceCommit ?? snapshot.sourceCommit;
+  const lastDeployedFingerprint = computeWorktreeFingerprint(
+    resolvedDir,
+    lastDeployedCommit,
+    deployed.dirtyFiles,
+  );
   writeSelfUpdateConfig(lunacRoot, {
     sourceDir: resolvedDir,
-    lastDeployedCommit: snapshot.sourceCommit,
+    lastDeployedCommit,
+    lastDeployedFingerprint,
     lastDeployedAt: deployedAt,
   });
   report({
@@ -752,12 +825,12 @@ export async function runSelfHotUpdate(
     dirty: false,
     changedFiles: [],
     lastError: null,
-    lastDeployedCommit: snapshot.sourceCommit,
+    lastDeployedCommit,
     lastDeployedAt: deployedAt,
     logTail: [...logTail],
     summary: describeSelfUpdateSnapshot({
-      sourceCommit: snapshot.sourceCommit,
-      lastDeployedCommit: snapshot.sourceCommit,
+      sourceCommit: lastDeployedCommit,
+      lastDeployedCommit,
       dirty: false,
       tiers,
       hasUpdate: false,
@@ -770,4 +843,56 @@ export async function runSelfHotUpdate(
     snapshot,
     lastError: null,
   };
+}
+
+/* -------------------------------------------------------------------------- */
+/* 热更新后的自动重启                                                          */
+/* -------------------------------------------------------------------------- */
+
+/** 自动重启前的提示文案（日志尾巴 / 渲染层共用这一句）。 */
+export const SELF_UPDATE_RELAUNCH_NOTICE = "热更新完成，正在自动重启 Lunac…";
+
+/** 重启前留多久给渲染层把提示画出来（毫秒）。 */
+export const SELF_UPDATE_RELAUNCH_DELAY_MS = 600;
+
+export interface SelfUpdateRelaunchDeps {
+  /** 真正重启进程（主进程传 `app.relaunch`）。 */
+  relaunch: () => void;
+  /** 退出当前进程（主进程传 `app.exit`）。 */
+  exit: (code: number) => void;
+  /** 冒烟 / 测试模式：只走延时与提示，不真的重启。 */
+  dryRun?: boolean;
+  delayMs?: number;
+  /** 可注入的等待实现（测试用，默认 `setTimeout`）。 */
+  wait?: (ms: number) => Promise<void>;
+  /** 退出前的收尾（主进程用来置 `quitting` 并停掉旧的 daemon）。 */
+  onBeforeExit?: () => void;
+}
+
+/**
+ * 热更新成功后的自动重启。
+ *
+ * 只有 `receipt.ok === true` 才会重启；先等 `delayMs` 让渲染层把「正在自动重启」
+ * 提示画出来（§禁用 6.64：绝不静默重启），再 `relaunch()` + `exit(0)`。
+ * 返回是否真的执行了重启（未成功 / `dryRun` 都返回 `false`）。
+ */
+export async function relaunchAfterSelfUpdate(
+  receipt: Pick<SelfUpdateRunReceipt, "ok">,
+  deps: SelfUpdateRelaunchDeps,
+): Promise<boolean> {
+  if (!receipt.ok) {
+    return false;
+  }
+  const wait = deps.wait ?? ((ms: number) => new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  }));
+  await wait(deps.delayMs ?? SELF_UPDATE_RELAUNCH_DELAY_MS);
+  if (deps.dryRun) {
+    return false;
+  }
+  deps.onBeforeExit?.();
+  deps.relaunch();
+  deps.exit(0);
+  return true;
 }

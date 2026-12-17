@@ -122,6 +122,45 @@ if ($pushDaemon) {
   $summary.Add("后端 -> $staging ($([math]::Round($byte.Length / 1MB, 2)) MB, sha256=$($hash.Substring(0, 12)))")
 }
 
+# 外置脚本热推成功后同步「已热推」记录：源码目录带 .git 时把当前提交写进已安装
+# 根目录的 config\app\self-update.json（保留已有 sourceDir），避免应用内还拿旧的
+# lastDeployedCommit 反复提示「需要热更新」。工作树指纹由应用内首次自检补齐。
+if (Test-Path -LiteralPath (Join-Path $repoRoot ".git")) {
+  $deployedCommit = $null
+  try {
+    $deployedCommit = & git -C $repoRoot rev-parse --short HEAD 2>$null | Select-Object -First 1
+  } catch {
+    $deployedCommit = $null
+  }
+  if ($deployedCommit) {
+    $deployedCommit = $deployedCommit.ToString().Trim()
+  }
+  if ($deployedCommit) {
+    $configDir = Join-Path $TargetDir "config\app"
+    $configPath = Join-Path $configDir "self-update.json"
+    $fields = [ordered]@{}
+    if (Test-Path -LiteralPath $configPath -PathType Leaf) {
+      try {
+        $existing = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($property in $existing.PSObject.Properties) {
+          $fields[$property.Name] = $property.Value
+        }
+      } catch {
+        # 畸形配置按空配置重建：与主进程 parseSelfUpdateConfig 的口径一致。
+      }
+    }
+    $fields["lastDeployedCommit"] = $deployedCommit
+    $fields["lastDeployedAt"] = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+    $configJson = ($fields | ConvertTo-Json -Depth 4)
+    New-Item -ItemType Directory -Path $configDir -Force | Out-Null
+    $configTmp = "$configPath.tmp"
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($configTmp, $configJson + "`n", $utf8NoBom)
+    Move-Item -LiteralPath $configTmp -Destination $configPath -Force
+    $summary.Add("自更新记录 -> $configPath (commit=$deployedCommit)")
+  }
+}
+
 Write-Host ""
 Write-Host "===== Lunac 热推摘要 =====" -ForegroundColor Cyan
 Write-Host "目标目录：$TargetDir"

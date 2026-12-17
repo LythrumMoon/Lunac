@@ -8,6 +8,7 @@ import {
   SOURCE_DIR_ENV,
   SOURCE_MARKERS,
   classifySelfUpdateTiers,
+  computeWorktreeFingerprint,
   defaultRunProcess,
   detectSourceRepo,
   findSourceRoot,
@@ -17,6 +18,7 @@ import {
   parsePorcelainPath,
   parseSelfUpdateConfig,
   readSelfUpdateConfig,
+  relaunchAfterSelfUpdate,
   runSelfHotUpdate,
   selfUpdateConfigPath,
   selfUpdateEnv,
@@ -86,6 +88,7 @@ describe("selfSourceUpdate · 配置持久化", () => {
       sourceDir: null,
       lastDeployedCommit: null,
       lastDeployedAt: null,
+      lastDeployedFingerprint: null,
     });
     expect(parseSelfUpdateConfig("null").sourceDir).toBeNull();
 
@@ -96,6 +99,32 @@ describe("selfSourceUpdate · 配置持久化", () => {
     // 只补丁一个字段时其余字段保留。
     writeSelfUpdateConfig(root, { lastDeployedAt: "2026-01-01T00:00:00.000Z" });
     expect(readSelfUpdateConfig(root).sourceDir).toBe("D:/src");
+  });
+
+  it("旧配置缺 lastDeployedFingerprint 时按 null 解析，新值可落盘", () => {
+    const root = freshDir("cfg-fingerprint");
+    expect(
+      parseSelfUpdateConfig('{"sourceDir":"D:/src","lastDeployedCommit":"abc"}')
+        .lastDeployedFingerprint,
+    ).toBeNull();
+    writeSelfUpdateConfig(root, { lastDeployedFingerprint: "0123456789abcdef" });
+    expect(readSelfUpdateConfig(root).lastDeployedFingerprint).toBe("0123456789abcdef");
+    // 补丁别的字段不能把指纹抹掉。
+    writeSelfUpdateConfig(root, { lastDeployedCommit: "def" });
+    expect(readSelfUpdateConfig(root).lastDeployedFingerprint).toBe("0123456789abcdef");
+  });
+
+  it("computeWorktreeFingerprint：顺序无关，内容 / 提交 / 文件集合变了就变", () => {
+    const dir = freshDir("fingerprint-unit");
+    fs.writeFileSync(path.join(dir, "a.txt"), "12345");
+    const first = computeWorktreeFingerprint(dir, "abc", ["a.txt", "missing.txt"]);
+    expect(first).toMatch(/^[0-9a-f]{16}$/);
+    expect(computeWorktreeFingerprint(dir, "abc", ["missing.txt", "a.txt"])).toBe(first);
+    expect(computeWorktreeFingerprint(dir, "abd", ["a.txt", "missing.txt"])).not.toBe(first);
+    fs.writeFileSync(path.join(dir, "a.txt"), "123456");
+    expect(computeWorktreeFingerprint(dir, "abc", ["a.txt", "missing.txt"])).not.toBe(first);
+    expect(computeWorktreeFingerprint(dir, "abc", [])).not.toBe(first);
+    expect(computeWorktreeFingerprint(dir, null, [])).toBe(computeWorktreeFingerprint(dir, "", []));
   });
 });
 
@@ -424,6 +453,75 @@ describe("selfSourceUpdate · 一键编译并热推", () => {
     expect(npmCommand("win32")).toEqual({ command: "npm.cmd", shell: true });
     expect(npmCommand("linux")).toEqual({ command: "npm", shell: false });
     expect(typeof defaultRunProcess).toBe("function");
+  });
+
+  it("问题 1：脏工作树热推过一次后不再反复提示，文件再变才重新提示", async () => {
+    const root = freshDir("repo-after-update");
+    const repo = seedSourceRepo(freshDir("repo-after-update-src"));
+    const dirtyFile = path.join(repo, "app-electron", "src", "renderer", "a.tsx");
+    fs.mkdirSync(path.dirname(dirtyFile), { recursive: true });
+    fs.writeFileSync(dirtyFile, "v1\n");
+    const { run } = fakeRun((call) => {
+      if (call.args[0] === "rev-parse") {
+        return { code: 0, tail: ["fff6666"] };
+      }
+      if (call.args[0] === "status") {
+        return { code: 0, tail: [" M app-electron/src/renderer/a.tsx"] };
+      }
+      return { code: 0, tail: ["ok"] };
+    });
+
+    const receipt = await runSelfHotUpdate(root, repo, { runProcess: run });
+    expect(receipt.ok).toBe(true);
+    const saved = readSelfUpdateConfig(root);
+    expect(saved.lastDeployedCommit).toBe("fff6666");
+    expect(saved.lastDeployedFingerprint).toBeTruthy();
+
+    // 工作树仍脏，但指纹与刚部署的一致：绝不再提示需要热更新。
+    const afterDeploy = await inspectSourceUpdate(root, repo, { runProcess: run });
+    expect(afterDeploy.dirty).toBe(true);
+    expect(afterDeploy.tiers).toEqual({ renderer: true, daemon: false, main: false });
+    expect(afterDeploy.hasUpdate).toBe(false);
+
+    // 脏文件内容再变一次：指纹失配，重新提示。
+    fs.writeFileSync(dirtyFile, "v2-changed\n");
+    const changed = await inspectSourceUpdate(root, repo, { runProcess: run });
+    expect(changed.dirty).toBe(true);
+    expect(changed.hasUpdate).toBe(true);
+  });
+
+  it("问题 2：热更新成功后触发自动重启意图，未成功则一律不重启", async () => {
+    const root = freshDir("run-relaunch");
+    const repo = seedSourceRepo(freshDir("repo-run-relaunch"));
+    const { run } = fakeRun((call) => {
+      if (call.args[0] === "rev-parse") {
+        return { code: 0, tail: ["abc9999"] };
+      }
+      if (call.args[0] === "status") {
+        return { code: 0, tail: [" M app-electron/src/main/index.ts"] };
+      }
+      return { code: 0, tail: ["ok"] };
+    });
+    const receipt = await runSelfHotUpdate(root, repo, { runProcess: run });
+    expect(receipt.ok).toBe(true);
+    expect(receipt.snapshot.phase).toBe("done");
+    expect(readSelfUpdateConfig(root).lastDeployedFingerprint).toBeTruthy();
+
+    const events: string[] = [];
+    const deps = {
+      relaunch: () => events.push("relaunch"),
+      exit: (code: number) => events.push(`exit:${code}`),
+      onBeforeExit: () => events.push("before-exit"),
+      wait: async () => {},
+    };
+    expect(await relaunchAfterSelfUpdate(receipt, deps)).toBe(true);
+    expect(events).toEqual(["before-exit", "relaunch", "exit:0"]);
+
+    // 失败回执 / dryRun 都不重启。
+    events.length = 0;
+    expect(await relaunchAfterSelfUpdate({ ok: false }, deps)).toBe(false);
+    expect(await relaunchAfterSelfUpdate(receipt, { ...deps, dryRun: true })).toBe(false);
+    expect(events).toEqual([]);
   });
 });
 

@@ -38,8 +38,12 @@ import {
   detectSourceRepo,
   emptySelfUpdateSnapshot,
   inspectSourceUpdate,
+  LOG_TAIL_LIMIT,
+  relaunchAfterSelfUpdate,
   runSelfHotUpdate,
+  SELF_UPDATE_RELAUNCH_NOTICE,
   writeSelfUpdateConfig,
+  type SelfUpdateRunReceipt,
   type SelfUpdateRunStatus,
   type SelfUpdateSnapshot,
 } from "./selfSourceUpdate";
@@ -657,11 +661,44 @@ async function runSelfUpdate(): Promise<{
       void hotUpdate?.applyRendererNow();
     }
     if (receipt.tiers.daemon) {
-      void hotUpdate?.requestDaemonApply();
+      // 重启前先把后端新版本换上（空闲才替换，绝不打断进行中的回合）。
+      try {
+        await hotUpdate?.requestDaemonApply();
+      } catch (error) {
+        console.error("daemon apply after self update failed:", error);
+      }
     }
   }
   broadcastSelfUpdateStatus(receipt.snapshot);
+  // 只有真正推过产物（`phase === "done"`）才重启：空转的一次「没有更新」不该让人陪着重启。
+  if (receipt.ok && receipt.snapshot.phase === "done") {
+    await restartAfterSelfUpdate(receipt);
+  }
   return receipt;
+}
+
+/**
+ * 热更新成功后的自动重启：先在日志尾巴与渲染层亮出「正在自动重启」提示，等 600ms
+ * 让它画出来，再 `app.relaunch()` + `app.exit(0)`。`--smoke` 冒烟模式只保留提示。
+ *
+ * `app.exit()` 不触发 `will-quit`，所以旧的 daemon 进程必须在这里自己停掉，
+ * 否则会留下一个孤儿后端。
+ */
+async function restartAfterSelfUpdate(receipt: SelfUpdateRunReceipt): Promise<boolean> {
+  trackSelfUpdateStatus({
+    ...receipt.snapshot,
+    running: false,
+    logTail: [...receipt.snapshot.logTail, SELF_UPDATE_RELAUNCH_NOTICE].slice(-LOG_TAIL_LIMIT),
+  });
+  return relaunchAfterSelfUpdate(receipt, {
+    relaunch: () => app.relaunch(),
+    exit: (code) => app.exit(code),
+    dryRun: isSmoke,
+    onBeforeExit: () => {
+      quitting = true;
+      daemon?.stop();
+    },
+  });
 }
 
 /** 让所有窗口重新加载指定的 `index.html`（热切生效）。 */
