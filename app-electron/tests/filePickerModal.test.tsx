@@ -6,6 +6,7 @@ import {
   FilePickerModal,
   folderNameOf,
   isPermissionDenied,
+  matchTypeAhead,
   normalizeDisplayPath,
   type FilePickerListing,
 } from "../src/renderer/windows/chat/FilePickerModal";
@@ -80,6 +81,7 @@ function menuItem(label: string) {
 }
 
 beforeEach(() => {
+  window.localStorage.clear();
   fetchMock.mockClear();
   vi.stubGlobal("fetch", fetchMock);
   vi.stubGlobal("navigator", {
@@ -570,7 +572,7 @@ describe("FilePickerModal — auxiliary behaviour", () => {
     await waitFor(() => expect(screen.getByText("D:/ws/src")).toBeTruthy());
 
     fireEvent.click(row(/photo\.png/));
-    await waitFor(() => expect(screen.getByText("4.0 KB")).toBeTruthy());
+    await waitFor(() => expect(screen.getAllByText("4.0 KB").length).toBeGreaterThanOrEqual(2));
     expect(screen.getByText("D:/ws/photo.png")).toBeTruthy();
   });
 
@@ -628,5 +630,281 @@ describe("FilePickerModal — auxiliary behaviour", () => {
     expect(screen.getByText(/access denied/)).toBeTruthy();
     // A non-permission failure must not offer the native fallback.
     expect(screen.queryByRole("button", { name: "使用系统资源选择器" })).toBeNull();
+  });
+});
+
+describe("FilePickerModal — path bar quick candidates", () => {
+  it("opens a candidate panel under the path bar and orders prefix matches first", async () => {
+    renderPicker();
+    await screen.findByText("a.ts");
+    const address = screen.getByLabelText("路径") as HTMLInputElement;
+
+    fireEvent.change(address, { target: { value: "d" } });
+    const panel = await screen.findByRole("listbox", { name: "路径候选" });
+    const titles = within(panel)
+      .getAllByRole("option")
+      .map((node) => node.getAttribute("title"));
+    // Visited history (prefix match) leads, then the drive root and the child folder.
+    expect(titles[0]).toBe("D:/ws");
+    expect(titles).toContain("D:/");
+    expect(titles).toContain("D:/ws/src");
+
+    // A prefix hit on the label beats a plain substring hit.
+    fireEvent.change(address, { target: { value: "ws" } });
+    const filtered = within(screen.getByRole("listbox", { name: "路径候选" }))
+      .getAllByRole("option")
+      .map((node) => node.getAttribute("title"));
+    expect(filtered[0]).toBe("D:/ws");
+    expect(filtered[1]).toBe("D:/ws/src");
+  });
+
+  it("jumps to a candidate on click and closes the panel", async () => {
+    const { loadEntries } = renderPicker();
+    await screen.findByText("a.ts");
+    const address = screen.getByLabelText("路径") as HTMLInputElement;
+
+    fireEvent.change(address, { target: { value: "src" } });
+    const panel = screen.getByRole("listbox", { name: "路径候选" });
+    fireEvent.click(within(panel).getAllByRole("option")[0]);
+
+    await waitFor(() => expect(loadEntries).toHaveBeenCalledWith("D:/ws/src"));
+    await screen.findByText("main.ts");
+    expect(screen.queryByRole("listbox", { name: "路径候选" })).toBeNull();
+  });
+
+  it("moves the highlight with ArrowDown and jumps with Enter", async () => {
+    const { loadEntries } = renderPicker();
+    await screen.findByText("a.ts");
+    const address = screen.getByLabelText("路径") as HTMLInputElement;
+
+    fireEvent.focus(address);
+    fireEvent.change(address, { target: { value: "d" } });
+    const first = within(screen.getByRole("listbox", { name: "路径候选" })).getAllByRole("option");
+    expect(first[0].getAttribute("aria-selected")).toBe("true");
+
+    fireEvent.keyDown(address, { key: "ArrowDown" });
+    const moved = within(screen.getByRole("listbox", { name: "路径候选" })).getAllByRole("option");
+    expect(moved[0].getAttribute("aria-selected")).toBe("false");
+    expect(moved[1].getAttribute("aria-selected")).toBe("true");
+    const target = moved[1].getAttribute("title");
+
+    fireEvent.keyDown(address, { key: "Enter" });
+    await waitFor(() => expect(loadEntries).toHaveBeenCalledWith(target));
+    expect(screen.queryByRole("listbox", { name: "路径候选" })).toBeNull();
+  });
+
+  it("closes the panel with Escape without closing the picker", async () => {
+    const { onClose } = renderPicker();
+    await screen.findByText("a.ts");
+    const address = screen.getByLabelText("路径") as HTMLInputElement;
+
+    fireEvent.focus(address);
+    expect(screen.getByRole("listbox", { name: "路径候选" })).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("listbox", { name: "路径候选" })).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("keeps the file search box a pure filter with no dropdown at all", async () => {
+    renderPicker();
+    await screen.findByText("a.ts");
+    const search = screen.getByPlaceholderText("搜索当前目录...");
+
+    fireEvent.focus(search);
+    fireEvent.change(search, { target: { value: "d" } });
+    expect(screen.queryByRole("listbox", { name: "路径候选" })).toBeNull();
+    expect(document.querySelector(".lunac-file-picker__pathmenu")).toBeNull();
+    expect(screen.queryByRole("button", { name: "路径候选" })?.getAttribute("aria-expanded")).toBe(
+      "false",
+    );
+  });
+});
+
+describe("FilePickerModal — view modes and sorting", () => {
+  const listNames = () =>
+    screen
+      .getAllByRole("option")
+      .map((node) => node.querySelector(".lunac-file-picker__name")?.textContent);
+
+  it("switches details / list / grid views and persists the choice", async () => {
+    renderPicker();
+    await screen.findByText("a.ts");
+    const list = () => document.querySelector(".lunac-file-picker__list") as HTMLElement;
+
+    // Details is the default and carries real column headers.
+    expect(list().dataset.view).toBe("details");
+    expect(document.querySelector(".lunac-file-picker__head")).toBeTruthy();
+    expect(screen.getByText("修改时间")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "紧凑列表视图" }));
+    expect(list().dataset.view).toBe("list");
+    expect(document.querySelector(".lunac-file-picker__head")).toBeNull();
+    expect(window.localStorage.getItem("lunac.filePicker.viewMode")).toBe("list");
+    expect(screen.getByRole("button", { name: "紧凑列表视图" }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "图标网格视图" }));
+    expect(list().dataset.view).toBe("grid");
+    expect(window.localStorage.getItem("lunac.filePicker.viewMode")).toBe("grid");
+    expect(screen.getByRole("button", { name: "图标网格视图" }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+    expect(screen.getByText("photo.png")).toBeTruthy();
+    expect(document.querySelectorAll(".lunac-file-picker__gridicon").length).toBe(3);
+  });
+
+  it("sorts by name, size and direction from the header and the sort menu", async () => {
+    renderPicker();
+    await screen.findByText("a.ts");
+
+    // Folders first, then files by name.
+    expect(listNames()).toEqual(["src", "a.ts", "photo.png"]);
+
+    // Clicking the active header flips the direction; folders still lead.
+    fireEvent.click(screen.getByRole("button", { name: "按名称排序" }));
+    expect(listNames()).toEqual(["src", "photo.png", "a.ts"]);
+    expect(window.localStorage.getItem("lunac.filePicker.sort")).toBe(
+      JSON.stringify({ field: "name", dir: "desc" }),
+    );
+
+    // A new field starts ascending and is persisted.
+    fireEvent.click(screen.getByRole("button", { name: "排序方式" }));
+    const menu = () => screen.getByRole("menu", { name: "排序选项" });
+    fireEvent.click(within(menu()).getByRole("menuitemradio", { name: "大小" }));
+    expect(listNames()).toEqual(["src", "a.ts", "photo.png"]);
+    expect(window.localStorage.getItem("lunac.filePicker.sort")).toBe(
+      JSON.stringify({ field: "size", dir: "asc" }),
+    );
+
+    // Clicking the active field again flips to descending.
+    fireEvent.click(within(menu()).getByRole("menuitemradio", { name: "大小" }));
+    expect(listNames()).toEqual(["src", "photo.png", "a.ts"]);
+
+    // The direction buttons in the menu are explicit and close the menu.
+    fireEvent.click(within(menu()).getByRole("menuitemradio", { name: "降序" }));
+    expect(listNames()).toEqual(["src", "photo.png", "a.ts"]);
+    expect(screen.queryByRole("menu", { name: "排序选项" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "排序方式" }));
+    fireEvent.click(within(menu()).getByRole("menuitemradio", { name: "升序" }));
+    expect(listNames()).toEqual(["src", "a.ts", "photo.png"]);
+    expect(screen.queryByRole("menu", { name: "排序选项" })).toBeNull();
+  });
+
+  it("orders by modified time and by type", async () => {
+    const listing: FilePickerListing = {
+      path: "D:/ws",
+      entries: [
+        { name: "b.txt", path: "D:/ws/b.txt", isDir: false, size: 1, modified: 1000 },
+        { name: "a.txt", path: "D:/ws/a.txt", isDir: false, size: 1, modified: 3000 },
+        { name: "z.ts", path: "D:/ws/z.ts", isDir: false, size: 1, modified: 2000 },
+      ],
+    };
+    render(
+      <FilePickerModal
+        open
+        initialPath="D:/ws"
+        loadEntries={vi.fn(async () => listing)}
+        onAttach={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    await screen.findByText("b.txt");
+
+    const menu = () => screen.getByRole("menu", { name: "排序选项" });
+    fireEvent.click(screen.getByRole("button", { name: "排序方式" }));
+    fireEvent.click(within(menu()).getByRole("menuitemradio", { name: "修改时间" }));
+    expect(listNames()).toEqual(["b.txt", "z.ts", "a.txt"]);
+    fireEvent.click(within(menu()).getByRole("menuitemradio", { name: "修改时间" }));
+    expect(listNames()).toEqual(["a.txt", "z.ts", "b.txt"]);
+
+    fireEvent.click(within(menu()).getByRole("menuitemradio", { name: "类型" }));
+    expect(listNames()).toEqual(["z.ts", "a.txt", "b.txt"]);
+  });
+});
+
+describe("matchTypeAhead", () => {
+  const items = [
+    { id: "jixk", name: "jixk" },
+    { id: "jj_box", name: "jj_box" },
+    { id: "ja_doc", name: "ja_doc" },
+    { id: "xxx", name: "xxx" },
+    { id: "fff", name: "fff" },
+  ];
+  const withoutDoubleJ = items.filter((item) => item.id !== "jj_box");
+
+  it("locks the first j* item for a single key", () => {
+    expect(matchTypeAhead(items, "j", null)).toEqual({ matchId: "jixk", nextBuffer: "j" });
+    expect(matchTypeAhead(items, "J", null).matchId).toBe("jixk");
+  });
+
+  it("prefers a full prefix match built by the second key", () => {
+    // j then j -> jj -> the jj* item wins over staying on jixk.
+    expect(matchTypeAhead(items, "jj", "jixk")).toEqual({
+      matchId: "jj_box",
+      nextBuffer: "jj",
+    });
+    // j then a -> ja -> the ja* item wins.
+    expect(matchTypeAhead(items, "ja", "jixk")).toEqual({
+      matchId: "ja_doc",
+      nextBuffer: "ja",
+    });
+  });
+
+  it("degrades repeated letters to cycling the j* items when jj* is missing", () => {
+    const first = matchTypeAhead(withoutDoubleJ, "j", null);
+    expect(first.matchId).toBe("jixk");
+
+    const second = matchTypeAhead(withoutDoubleJ, "jj", first.matchId);
+    expect(second.matchId).toBe("ja_doc");
+    // The buffer normalises back to the single letter so presses keep cycling.
+    expect(second.nextBuffer).toBe("j");
+
+    const third = matchTypeAhead(withoutDoubleJ, second.nextBuffer + "j", second.matchId);
+    expect(third.matchId).toBe("jixk");
+    expect(third.nextBuffer).toBe("j");
+  });
+
+  it("reports no match for keys no item starts with", () => {
+    expect(matchTypeAhead(items, "q", null).matchId).toBeNull();
+    expect(matchTypeAhead(items, "zz", "xxx").matchId).toBeNull();
+    expect(matchTypeAhead([], "j", null).matchId).toBeNull();
+  });
+});
+
+describe("FilePickerModal — type-ahead wiring", () => {
+  it("selects the matched row on a letter key and flashes the prefix capsule", async () => {
+    renderPicker();
+    await screen.findByText("a.ts");
+    const list = document.querySelector(".lunac-file-picker__list") as HTMLElement;
+
+    fireEvent.keyDown(list, { key: "p" });
+    expect(screen.getByText("已选择 1 项")).toBeTruthy();
+    expect(row(/photo\.png/).getAttribute("aria-selected")).toBe("true");
+
+    const capsule = document.querySelector(".lunac-file-picker__capsule") as HTMLElement;
+    expect(capsule.textContent).toBe("p");
+    expect(capsule.dataset.visible).toBe("true");
+  });
+
+  it("ignores plain keys typed inside the file search box", async () => {
+    renderPicker();
+    await screen.findByText("a.ts");
+    const search = screen.getByPlaceholderText("搜索当前目录...");
+    fireEvent.keyDown(search, { key: "p" });
+    expect(screen.getByText("已选择 0 项")).toBeTruthy();
+  });
+
+  it("highlights a sidebar shortcut with type-ahead", async () => {
+    renderPicker();
+    await screen.findByText("a.ts");
+    const sidebar = document.querySelector(".lunac-file-picker__sidebar") as HTMLElement;
+    fireEvent.keyDown(sidebar, { key: "d" });
+    const focused = sidebar.querySelector(
+      '.lunac-file-picker__nav[data-focused="true"]',
+    ) as HTMLElement | null;
+    expect(focused).toBeTruthy();
+    expect(focused?.getAttribute("title")).toBe("D:/");
   });
 });

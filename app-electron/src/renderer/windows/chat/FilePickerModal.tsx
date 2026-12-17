@@ -95,6 +95,213 @@ const FALLBACK_DRIVES: FilePickerQuickPath[] = [
   { label: "E:\\", path: "E:/" },
 ];
 
+export type FilePickerViewMode = "details" | "list" | "grid";
+export type FilePickerSortField = "name" | "mtime" | "size" | "type";
+export type FilePickerSortDir = "asc" | "desc";
+
+export interface FilePickerSort {
+  field: FilePickerSortField;
+  dir: FilePickerSortDir;
+}
+
+export interface PathCandidate {
+  path: string;
+  label: string;
+  kind: "history" | "quick" | "drive" | "child";
+}
+
+const STORAGE_VIEW_MODE = "lunac.filePicker.viewMode";
+const STORAGE_SORT = "lunac.filePicker.sort";
+const STORAGE_PATH_HISTORY = "lunac.filePicker.pathHistory";
+const PATH_HISTORY_LIMIT = 30;
+const PATH_CANDIDATE_LIMIT = 12;
+/** Type-ahead buffer lifetime: a longer pause starts a fresh prefix. */
+export const TYPE_AHEAD_WINDOW_MS = 800;
+
+const VIEW_MODES: { key: FilePickerViewMode; label: string }[] = [
+  { key: "details", label: "详细信息" },
+  { key: "list", label: "紧凑列表" },
+  { key: "grid", label: "图标网格" },
+];
+
+const SORT_FIELDS: { key: FilePickerSortField; label: string }[] = [
+  { key: "name", label: "名称" },
+  { key: "mtime", label: "修改时间" },
+  { key: "size", label: "大小" },
+  { key: "type", label: "类型" },
+];
+
+const DETAIL_COLUMNS: { field: FilePickerSortField; label: string }[] = [
+  { field: "name", label: "名称" },
+  { field: "type", label: "类型" },
+  { field: "size", label: "大小" },
+  { field: "mtime", label: "修改时间" },
+];
+
+function readStorage(key: string): string {
+  try {
+    return window.localStorage.getItem(key) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function writeStorage(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Storage may be unavailable (private mode / disabled) — keep defaults.
+  }
+}
+
+function readViewMode(): FilePickerViewMode {
+  const raw = readStorage(STORAGE_VIEW_MODE);
+  return VIEW_MODES.some((item) => item.key === raw) ? (raw as FilePickerViewMode) : "details";
+}
+
+function readSort(): FilePickerSort {
+  const raw = readStorage(STORAGE_SORT);
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as Partial<FilePickerSort>;
+      const field = SORT_FIELDS.find((item) => item.key === parsed.field)?.key ?? "name";
+      return { field, dir: parsed.dir === "desc" ? "desc" : "asc" };
+    } catch {
+      // Corrupt value — fall back to the default ordering.
+    }
+  }
+  return { field: "name", dir: "asc" };
+}
+
+/** Most recently visited paths, newest first, de-duplicated. */
+export function readPathHistory(): string[] {
+  const raw = readStorage(STORAGE_PATH_HISTORY);
+  if (!raw) {
+    return [];
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    return parsed
+      .filter((item): item is string => typeof item === "string" && item.length > 0)
+      .slice(0, PATH_HISTORY_LIMIT);
+  } catch {
+    return [];
+  }
+}
+
+/** Prepends `next` while keeping the list de-duplicated and capped. */
+export function rememberPath(history: string[], next: string): string[] {
+  const value = normalizeDisplayPath(next);
+  if (!value) {
+    return history;
+  }
+  if (history[0] && history[0].toLowerCase() === value.toLowerCase()) {
+    return history;
+  }
+  const rest = history.filter((item) => item.toLowerCase() !== value.toLowerCase());
+  return [value, ...rest].slice(0, PATH_HISTORY_LIMIT);
+}
+
+/**
+ * Explorer style type-ahead for a flat list of named items.
+ *
+ * 1. A single character selects the first item starting with it (case insensitive).
+ * 2. A longer buffer prefers the first item starting with the *whole* buffer.
+ * 3. When the whole buffer matches nothing and consists of one repeated letter
+ *    (`jj`, `jjj`), it degrades to cycling the `j*` items from the current one
+ *    (wrapping at the end) and normalises `nextBuffer` back to `j` so repeated
+ *    presses keep cycling.
+ */
+export function matchTypeAhead(
+  items: readonly { id: string; name: string }[],
+  buffer: string,
+  currentId: string | null,
+): { matchId: string | null; nextBuffer: string } {
+  const raw = String(buffer ?? "");
+  const key = raw.toLowerCase();
+  if (!key) {
+    return { matchId: null, nextBuffer: raw };
+  }
+  const prefix = items.find((item) => item.name.toLowerCase().startsWith(key));
+  if (prefix) {
+    return { matchId: prefix.id, nextBuffer: raw };
+  }
+  const single = key[0];
+  const repeated = key.length > 1 && key.split("").every((char) => char === single);
+  if (repeated) {
+    const group = items.filter((item) => item.name.toLowerCase().startsWith(single));
+    if (group.length > 0) {
+      const current = group.findIndex((item) => item.id === currentId);
+      const next = group[(current + 1) % group.length] ?? group[0];
+      return { matchId: next.id, nextBuffer: single };
+    }
+  }
+  return { matchId: null, nextBuffer: raw };
+}
+
+/** Prefix-first, then substring matching; de-duplicated by path, capped at 12. */
+export function filterPathCandidates(
+  candidates: readonly PathCandidate[],
+  raw: string,
+): PathCandidate[] {
+  const seen = new Set<string>();
+  const unique: PathCandidate[] = [];
+  for (const item of candidates) {
+    const key = item.path.toLowerCase();
+    if (!key || seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    unique.push(item);
+  }
+  const needle = String(raw ?? "").trim().toLowerCase();
+  if (!needle) {
+    return unique.slice(0, PATH_CANDIDATE_LIMIT);
+  }
+  const scored: { item: PathCandidate; rank: number; index: number }[] = [];
+  unique.forEach((item, index) => {
+    const path = item.path.toLowerCase();
+    const label = item.label.toLowerCase();
+    if (path.startsWith(needle) || label.startsWith(needle)) {
+      scored.push({ item, rank: 0, index });
+      return;
+    }
+    if (path.includes(needle) || label.includes(needle)) {
+      scored.push({ item, rank: 1, index });
+    }
+  });
+  scored.sort((a, b) => (a.rank === b.rank ? a.index - b.index : a.rank - b.rank));
+  return scored.slice(0, PATH_CANDIDATE_LIMIT).map((entry) => entry.item);
+}
+
+/** Keeps the highlighted `[data-path]` node inside the container's viewport. */
+function revealInContainer(container: HTMLElement | null, id: string): void {
+  if (!container) {
+    return;
+  }
+  const nodes = container.querySelectorAll<HTMLElement>("[data-path]");
+  for (const node of nodes) {
+    if (node.dataset.path !== id) {
+      continue;
+    }
+    const containerRect = container.getBoundingClientRect();
+    const nodeRect = node.getBoundingClientRect();
+    const top = nodeRect.top - containerRect.top + container.scrollTop;
+    const bottom = top + nodeRect.height;
+    const viewTop = container.scrollTop;
+    const viewBottom = viewTop + container.clientHeight;
+    if (top < viewTop) {
+      container.scrollTop = top;
+    } else if (bottom > viewBottom) {
+      container.scrollTop = bottom - container.clientHeight;
+    }
+    return;
+  }
+}
+
 function splitPath(path: string): string[] {
   return path
     .replace(/[\\/]+$/, "")
@@ -285,6 +492,37 @@ function extensionOf(name: string): string {
 
 function isImageName(name: string): boolean {
   return IMAGE_EXT.includes(extensionOf(name));
+}
+
+/**
+ * Group comparator used inside one folders-or-files bucket; the caller keeps
+ * folders ahead of files regardless of the requested direction.
+ */
+function compareEntries(
+  a: FilePickerEntry,
+  b: FilePickerEntry,
+  field: FilePickerSortField,
+  dir: FilePickerSortDir,
+): number {
+  const sign = dir === "desc" ? -1 : 1;
+  const byName = () =>
+    a.name.localeCompare(b.name, "zh-Hans-CN", { numeric: true, sensitivity: "base" });
+  if (field === "mtime") {
+    const delta = (a.modified ?? 0) - (b.modified ?? 0);
+    return delta === 0 ? byName() : delta * sign;
+  }
+  if (field === "size") {
+    const delta = (a.size ?? 0) - (b.size ?? 0);
+    return delta === 0 ? byName() : delta * sign;
+  }
+  if (field === "type") {
+    const delta = extensionOf(a.name).localeCompare(extensionOf(b.name), undefined, {
+      numeric: true,
+      sensitivity: "base",
+    });
+    return delta === 0 ? byName() : delta * sign;
+  }
+  return byName() * sign;
 }
 
 type IconProps = { size?: number };
@@ -482,6 +720,59 @@ function QuickIcon({ label, size = 15 }: IconProps & { label: string }) {
   return <FolderIcon size={size} />;
 }
 
+function DetailsIcon({ size = 13 }: IconProps) {
+  return iconSvg(
+    <>
+      <path d="M4 6h5M12 6h8M4 12h5M12 12h8M4 18h5M12 18h8" />
+    </>,
+    size,
+  );
+}
+
+function ListIcon({ size = 13 }: IconProps) {
+  return iconSvg(<path d="M4 6h16M4 12h16M4 18h16" />, size);
+}
+
+function GridIcon({ size = 13 }: IconProps) {
+  return iconSvg(
+    <>
+      <rect x="4" y="4" width="7" height="7" rx="1" />
+      <rect x="13" y="4" width="7" height="7" rx="1" />
+      <rect x="4" y="13" width="7" height="7" rx="1" />
+      <rect x="13" y="13" width="7" height="7" rx="1" />
+    </>,
+    size,
+  );
+}
+
+function SortIcon({ size = 13 }: IconProps) {
+  return iconSvg(
+    <>
+      <path d="M4 7h11M4 12h8M4 17h5" />
+      <path d="M18 6v12M18 18l-2.5-2.5M18 18l2.5-2.5" />
+    </>,
+    size,
+  );
+}
+
+function ArrowUpIcon({ size = 12 }: IconProps) {
+  return iconSvg(<path d="M12 19V6M7 11l5-5 5 5" />, size);
+}
+
+function ArrowDownIcon({ size = 12 }: IconProps) {
+  return iconSvg(<path d="M12 5v13M7 13l5 5 5-5" />, size);
+}
+
+function viewModeIcon(mode: FilePickerViewMode, size = 13) {
+  if (mode === "list") {
+    return <ListIcon size={size} />;
+  }
+  if (mode === "grid") {
+    return <GridIcon size={size} />;
+  }
+  return <DetailsIcon size={size} />;
+}
+
 interface PreviewState {
   status: "idle" | "loading" | "ready" | "empty";
   kind: "image" | "text" | "binary";
@@ -554,6 +845,19 @@ export function FilePickerModal({
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
   const [clipboard, setClipboard] = useState<ClipboardState | null>(null);
   const [notice, setNotice] = useState("");
+  const [viewMode, setViewMode] = useState<FilePickerViewMode>(() => readViewMode());
+  const [sort, setSort] = useState<FilePickerSort>(() => readSort());
+  const [pathHistory, setPathHistory] = useState<string[]>(() => readPathHistory());
+  const [pathOpen, setPathOpen] = useState(false);
+  const [pathIndex, setPathIndex] = useState(0);
+  const [sortOpen, setSortOpen] = useState(false);
+  const [capsule, setCapsule] = useState("");
+  const [sidebarFocus, setSidebarFocus] = useState("");
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const sidebarRef = useRef<HTMLDivElement | null>(null);
+  const pathBarRef = useRef<HTMLFormElement | null>(null);
+  const typeAheadRef = useRef<{ buffer: string; at: number }>({ buffer: "", at: 0 });
+  const capsuleTimerRef = useRef<number | null>(null);
   const canBrowse = typeof loadEntries === "function";
   const rootRef = useRef<HTMLDivElement | null>(null);
 
@@ -580,6 +884,12 @@ export function FilePickerModal({
       setMenu(null);
       setClipboard(null);
       setNotice("");
+      setPathOpen(false);
+      setSortOpen(false);
+      setPathIndex(0);
+      setSidebarFocus("");
+      setCapsule("");
+      typeAheadRef.current = { buffer: "", at: 0 };
     }
   }, [open, initialPath]);
 
@@ -627,6 +937,7 @@ export function FilePickerModal({
           current.map((tab) => (tab.id === activeTabId ? { ...tab, path: resolved } : tab)),
         );
         setAddress(resolved);
+        setPathHistory((current) => rememberPath(current, resolved));
       })
       .catch((cause: unknown) => {
         if (cancelled) {
@@ -657,6 +968,14 @@ export function FilePickerModal({
           setTypeOpen(false);
           return;
         }
+        if (sortOpen) {
+          setSortOpen(false);
+          return;
+        }
+        if (pathOpen) {
+          setPathOpen(false);
+          return;
+        }
         if (menu) {
           setMenu(null);
           return;
@@ -666,7 +985,7 @@ export function FilePickerModal({
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [open, onClose, typeOpen, menu]);
+  }, [open, onClose, typeOpen, sortOpen, pathOpen, menu]);
 
   useEffect(() => {
     if (!typeOpen) {
@@ -676,6 +995,52 @@ export function FilePickerModal({
     window.addEventListener("pointerdown", close);
     return () => window.removeEventListener("pointerdown", close);
   }, [typeOpen]);
+
+  useEffect(() => {
+    writeStorage(STORAGE_VIEW_MODE, viewMode);
+  }, [viewMode]);
+
+  useEffect(() => {
+    writeStorage(STORAGE_SORT, JSON.stringify(sort));
+  }, [sort]);
+
+  useEffect(() => {
+    writeStorage(STORAGE_PATH_HISTORY, JSON.stringify(pathHistory));
+  }, [pathHistory]);
+
+  /** A pointer press outside the path bar dismisses its candidate panel. */
+  useEffect(() => {
+    if (!pathOpen) {
+      return;
+    }
+    const close = (event: PointerEvent) => {
+      const bar = pathBarRef.current;
+      if (bar && event.target instanceof Node && bar.contains(event.target)) {
+        return;
+      }
+      setPathOpen(false);
+    };
+    window.addEventListener("pointerdown", close);
+    return () => window.removeEventListener("pointerdown", close);
+  }, [pathOpen]);
+
+  useEffect(() => {
+    if (!sortOpen) {
+      return;
+    }
+    const close = () => setSortOpen(false);
+    window.addEventListener("pointerdown", close);
+    return () => window.removeEventListener("pointerdown", close);
+  }, [sortOpen]);
+
+  useEffect(
+    () => () => {
+      if (capsuleTimerRef.current !== null) {
+        window.clearTimeout(capsuleTimerRef.current);
+      }
+    },
+    [],
+  );
 
   const navigate = useCallback(
     (next: string) => {
@@ -757,6 +1122,8 @@ export function FilePickerModal({
 
   const allEntries = listing?.entries ?? [];
   const visible = listing !== null;
+  const sortField = sort.field;
+  const sortDir = sort.dir;
 
   const entries = useMemo(() => {
     const type = FILE_TYPES.find((item) => item.key === typeKey) ?? FILE_TYPES[0];
@@ -776,9 +1143,9 @@ export function FilePickerModal({
         if (a.isDir !== b.isDir) {
           return a.isDir ? -1 : 1;
         }
-        return a.name.localeCompare(b.name, "zh-Hans-CN", { numeric: true });
+        return compareEntries(a, b, sortField, sortDir);
       });
-  }, [allEntries, query, typeKey]);
+  }, [allEntries, query, typeKey, sortField, sortDir]);
 
   const folderCount = entries.filter((entry) => entry.isDir).length;
   const fileCount = entries.length - folderCount;
@@ -1155,6 +1522,125 @@ export function FilePickerModal({
       .catch(() => undefined);
   }, [directoryMode, multiSelect, onAttach, onClose, path, pickMode]);
 
+  /**
+   * Path bar candidate pool: visited history, quick paths, drive roots and the
+   * folders of the directory being browsed.
+   */
+  const pathCandidates = useMemo(() => {
+    const list: PathCandidate[] = [];
+    for (const item of pathHistory) {
+      list.push({ path: item, label: folderNameOf(item), kind: "history" });
+    }
+    for (const item of quickPaths) {
+      list.push({ path: item.path, label: item.label, kind: "quick" });
+    }
+    for (const item of listing?.quick ?? []) {
+      list.push({ path: item.path, label: item.label, kind: "quick" });
+    }
+    for (const item of drives) {
+      list.push({ path: item.path, label: item.label, kind: "drive" });
+    }
+    for (const entry of allEntries) {
+      if (entry.isDir) {
+        list.push({ path: entry.path, label: entry.name, kind: "child" });
+      }
+    }
+    return list;
+  }, [pathHistory, quickPaths, listing, drives, allEntries]);
+
+  const visibleCandidates = useMemo(
+    () => filterPathCandidates(pathCandidates, address),
+    [pathCandidates, address],
+  );
+  const activeCandidateIndex =
+    visibleCandidates.length === 0 ? 0 : Math.min(pathIndex, visibleCandidates.length - 1);
+
+  const jumpToPath = useCallback(
+    (target: string) => {
+      setPathOpen(false);
+      setPathIndex(0);
+      navigate(target);
+    },
+    [navigate],
+  );
+
+  /** Clicking the active field flips the direction; a new field starts ascending. */
+  const applySort = useCallback((field: FilePickerSortField) => {
+    setSort((current) =>
+      current.field === field
+        ? { field, dir: current.dir === "asc" ? "desc" : "asc" }
+        : { field, dir: "asc" },
+    );
+  }, []);
+
+  const chooseSortDir = useCallback((dir: FilePickerSortDir) => {
+    setSort((current) => ({ ...current, dir }));
+    setSortOpen(false);
+  }, []);
+
+  const sidebarItems = useMemo(() => {
+    const items: { id: string; name: string }[] = [];
+    for (const item of QUICK_LOCATIONS) {
+      items.push({ id: item.path, name: item.label });
+    }
+    for (const item of drives) {
+      items.push({ id: item.path, name: item.label });
+    }
+    for (const item of quickPaths) {
+      items.push({ id: item.path, name: item.label });
+    }
+    return items;
+  }, [drives, quickPaths]);
+
+  /** Floating prefix capsule, hidden again after the type-ahead window. */
+  const flashCapsule = useCallback((text: string) => {
+    setCapsule(text);
+    if (capsuleTimerRef.current !== null) {
+      window.clearTimeout(capsuleTimerRef.current);
+      capsuleTimerRef.current = null;
+    }
+    if (!text) {
+      return;
+    }
+    capsuleTimerRef.current = window.setTimeout(() => {
+      setCapsule("");
+      capsuleTimerRef.current = null;
+    }, TYPE_AHEAD_WINDOW_MS);
+  }, []);
+
+  const runTypeAhead = useCallback(
+    (
+      key: string,
+      items: readonly { id: string; name: string }[],
+      currentId: string | null,
+      onMatch: (id: string) => void,
+    ) => {
+      const now = Date.now();
+      const state = typeAheadRef.current;
+      const buffer = now - state.at > TYPE_AHEAD_WINDOW_MS ? key : state.buffer + key;
+      const result = matchTypeAhead(items, buffer, currentId);
+      typeAheadRef.current = { buffer: result.nextBuffer, at: now };
+      flashCapsule(result.nextBuffer);
+      if (result.matchId) {
+        onMatch(result.matchId);
+      }
+    },
+    [flashCapsule],
+  );
+
+  /** Type-ahead only reacts to one printable key, never inside a text field. */
+  const typeAheadKey = (event: React.KeyboardEvent): string | null => {
+    const target = event.target as HTMLElement | null;
+    const tag = target?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || target?.isContentEditable) {
+      return null;
+    }
+    if (event.ctrlKey || event.altKey || event.metaKey) {
+      return null;
+    }
+    return /^[a-zA-Z0-9]$/.test(event.key) ? event.key : null;
+  };
+
   if (!open) {
     return null;
   }
@@ -1208,6 +1694,7 @@ export function FilePickerModal({
         data-dir={entry.isDir ? "true" : "false"}
         data-active={active ? "true" : "false"}
         data-focused={focused ? "true" : "false"}
+        data-path={entry.path}
         onClick={(event) =>
           handleEntryClick(entry, { ctrl: event.ctrlKey, shift: event.shiftKey })
         }
@@ -1240,15 +1727,39 @@ export function FilePickerModal({
           }
         }}
       >
-        <span className="lunac-file-picker__icon">
-          {entry.isDir ? <FolderIcon /> : <FileIcon />}
-        </span>
-        <span className="lunac-file-picker__rowtext">
-          <span className="lunac-file-picker__name">{entry.name}</span>
-          <span className="lunac-file-picker__sub">
-            {entry.isDir ? "文件夹" : `${ext || "文件"}${formatSize(entry.size) ? ` · ${formatSize(entry.size)}` : ""}`}
-          </span>
-        </span>
+        {viewMode === "details" ? (
+          <>
+            <span className="lunac-file-picker__namecell">
+              <span className="lunac-file-picker__icon">
+                {entry.isDir ? <FolderIcon /> : <FileIcon />}
+              </span>
+              <span className="lunac-file-picker__name">{entry.name}</span>
+            </span>
+            <span className="lunac-file-picker__cell" data-col="type">
+              {entry.isDir ? "文件夹" : ext ? ext.toUpperCase() : "文件"}
+            </span>
+            <span className="lunac-file-picker__cell" data-col="size">
+              {entry.isDir ? "—" : formatSize(entry.size) || "—"}
+            </span>
+            <span className="lunac-file-picker__cell" data-col="time">
+              {formatTime(entry.modified) || "—"}
+            </span>
+          </>
+        ) : viewMode === "grid" ? (
+          <>
+            <span className="lunac-file-picker__gridicon">
+              {entry.isDir ? <FolderIcon size={30} /> : <FileIcon size={30} />}
+            </span>
+            <span className="lunac-file-picker__name">{entry.name}</span>
+          </>
+        ) : (
+          <>
+            <span className="lunac-file-picker__icon">
+              {entry.isDir ? <FolderIcon /> : <FileIcon />}
+            </span>
+            <span className="lunac-file-picker__name">{entry.name}</span>
+          </>
+        )}
       </div>,
     );
   }
@@ -1346,9 +1857,11 @@ export function FilePickerModal({
             <RefreshIcon />
           </button>
           <form
-            className="lunac-file-picker__address"
+            className="lunac-file-picker__address lunac-file-picker__pathbar"
+            ref={pathBarRef}
             onSubmit={(event) => {
               event.preventDefault();
+              setPathOpen(false);
               navigate(address);
             }}
           >
@@ -1356,8 +1869,55 @@ export function FilePickerModal({
               value={address}
               aria-label="路径"
               spellCheck={false}
-              onChange={(event) => setAddress(normalizeDisplayPath(event.target.value))}
+              onFocus={() => {
+                setPathOpen(true);
+                setPathIndex(0);
+              }}
+              onChange={(event) => {
+                setAddress(normalizeDisplayPath(event.target.value));
+                setPathOpen(true);
+                setPathIndex(0);
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                  if (!pathOpen) {
+                    setPathOpen(true);
+                    setPathIndex(0);
+                    return;
+                  }
+                  event.preventDefault();
+                  const total = visibleCandidates.length;
+                  if (total === 0) {
+                    return;
+                  }
+                  const delta = event.key === "ArrowDown" ? 1 : -1;
+                  setPathIndex((current) => (current + delta + total) % total);
+                  return;
+                }
+                if (event.key === "Enter" && pathOpen && visibleCandidates.length > 0) {
+                  event.preventDefault();
+                  const pick =
+                    visibleCandidates[Math.min(activeCandidateIndex, visibleCandidates.length - 1)];
+                  if (pick) {
+                    jumpToPath(pick.path);
+                  }
+                }
+              }}
             />
+            <button
+              type="button"
+              className="lunac-file-picker__patharrow"
+              aria-label="路径候选"
+              aria-haspopup="listbox"
+              aria-expanded={pathOpen}
+              title="最近与常用路径"
+              onClick={() => {
+                setPathOpen((current) => !current);
+                setPathIndex(0);
+              }}
+            >
+              <ChevronDownIcon />
+            </button>
             <button
               type="submit"
               className="lunac-file-picker__gobtn"
@@ -1366,6 +1926,29 @@ export function FilePickerModal({
             >
               <GoIcon />
             </button>
+            {pathOpen && visibleCandidates.length > 0 ? (
+              <div className="lunac-file-picker__pathmenu" role="listbox" aria-label="路径候选">
+                {visibleCandidates.map((item, index) => (
+                  <button
+                    key={`${item.kind}:${item.path}`}
+                    type="button"
+                    role="option"
+                    aria-selected={index === activeCandidateIndex}
+                    className="lunac-file-picker__pathitem"
+                    data-active={index === activeCandidateIndex ? "true" : "false"}
+                    title={item.path}
+                    onMouseEnter={() => setPathIndex(index)}
+                    onClick={() => jumpToPath(item.path)}
+                  >
+                    <span className="lunac-file-picker__pathitemicon">
+                      {item.kind === "drive" ? <DriveIcon size={13} /> : <FolderIcon size={13} />}
+                    </span>
+                    <span className="lunac-file-picker__pathitemlabel">{item.label}</span>
+                    <span className="lunac-file-picker__pathitempath">{item.path}</span>
+                  </button>
+                ))}
+              </div>
+            ) : null}
           </form>
           <div className="lunac-file-picker__searchbar">
             <span className="lunac-file-picker__searchicon">
@@ -1421,13 +2004,101 @@ export function FilePickerModal({
             ) : null}
           </div>
           <span className="lunac-file-picker__spacer" />
+          <div className="lunac-file-picker__viewgroup" role="group" aria-label="视图模式">
+            {VIEW_MODES.map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                className="lunac-file-picker__viewbtn"
+                aria-label={`${item.label}视图`}
+                aria-pressed={viewMode === item.key}
+                title={item.label}
+                data-active={viewMode === item.key ? "true" : "false"}
+                onClick={() => setViewMode(item.key)}
+              >
+                {viewModeIcon(item.key)}
+              </button>
+            ))}
+          </div>
+          <div
+            className="lunac-file-picker__dropdown"
+            onPointerDown={(event) => event.stopPropagation()}
+          >
+            <button
+              type="button"
+              className="lunac-file-picker__dropdownbtn"
+              aria-haspopup="menu"
+              aria-expanded={sortOpen}
+              aria-label="排序方式"
+              onClick={() => setSortOpen((current) => !current)}
+            >
+              <SortIcon />
+              <span>
+                {(SORT_FIELDS.find((item) => item.key === sortField) ?? SORT_FIELDS[0]).label} ·
+                {sortDir === "asc" ? "升序" : "降序"}
+              </span>
+            </button>
+            {sortOpen ? (
+              <div
+                className="lunac-file-picker__dropdownmenu lunac-file-picker__dropdownmenu--right"
+                role="menu"
+                aria-label="排序选项"
+              >
+                {SORT_FIELDS.map((item) => (
+                  <button
+                    key={item.key}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={sortField === item.key}
+                    className="lunac-file-picker__dropdownitem"
+                    data-active={sortField === item.key ? "true" : "false"}
+                    onClick={() => applySort(item.key)}
+                  >
+                    <span>{item.label}</span>
+                    {sortField === item.key ? (
+                      sortDir === "asc" ? <ArrowUpIcon /> : <ArrowDownIcon />
+                    ) : null}
+                  </button>
+                ))}
+                <div className="lunac-file-picker__menusep" />
+                {(["asc", "desc"] as FilePickerSortDir[]).map((dir) => (
+                  <button
+                    key={dir}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={sortDir === dir}
+                    className="lunac-file-picker__dropdownitem"
+                    data-active={sortDir === dir ? "true" : "false"}
+                    onClick={() => chooseSortDir(dir)}
+                  >
+                    <span>{dir === "asc" ? "升序" : "降序"}</span>
+                    {sortDir === dir ? <CheckIcon /> : null}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
           <span className="lunac-file-picker__stats">
             {folderCount} 个文件夹 · {fileCount} 个文件
           </span>
         </div>
 
         <div className="lunac-file-picker__body">
-          <div className="lunac-file-picker__sidebar">
+          <div
+            className="lunac-file-picker__sidebar"
+            ref={sidebarRef}
+            onKeyDown={(event) => {
+              const key = typeAheadKey(event);
+              if (!key) {
+                return;
+              }
+              event.preventDefault();
+              runTypeAhead(key, sidebarItems, sidebarFocus || null, (id) => {
+                setSidebarFocus(id);
+                revealInContainer(sidebarRef.current, id);
+              });
+            }}
+          >
             <div className="lunac-file-picker__group">快速访问</div>
             {QUICK_LOCATIONS.map((item) => (
               <button
@@ -1436,6 +2107,8 @@ export function FilePickerModal({
                 className="lunac-file-picker__nav"
                 title={item.path}
                 data-active={path.toLowerCase() === item.path.toLowerCase() ? "true" : "false"}
+                data-path={item.path}
+                data-focused={sidebarFocus === item.path ? "true" : "false"}
                 onClick={() => navigate(item.path)}
               >
                 <QuickIcon label={item.label} />
@@ -1450,6 +2123,8 @@ export function FilePickerModal({
                 className="lunac-file-picker__nav"
                 title={item.path}
                 data-active={path.toLowerCase() === item.path.toLowerCase() ? "true" : "false"}
+                data-path={item.path}
+                data-focused={sidebarFocus === item.path ? "true" : "false"}
                 onClick={() => navigate(item.path)}
               >
                 <DriveIcon />
@@ -1466,6 +2141,8 @@ export function FilePickerModal({
                     className="lunac-file-picker__nav"
                     title={item.path}
                     data-active={path.toLowerCase() === item.path.toLowerCase() ? "true" : "false"}
+                    data-path={item.path}
+                    data-focused={sidebarFocus === item.path ? "true" : "false"}
                     onClick={() => navigate(item.path)}
                   >
                     <FolderIcon />
@@ -1476,24 +2153,65 @@ export function FilePickerModal({
             ) : null}
           </div>
 
-          <div
-            className="lunac-file-picker__list"
-            role="listbox"
-            aria-multiselectable={multiSelect}
-            tabIndex={-1}
-            onContextMenu={(event) => openContextMenu(event, null)}
-            onKeyDown={(event) => {
-              const target = event.target as HTMLElement | null;
-              const tag = target?.tagName;
-              if (tag === "INPUT" || tag === "TEXTAREA" || target?.isContentEditable) {
-                return;
-              }
-              if ((event.key === "a" || event.key === "A") && event.ctrlKey) {
+          <div className="lunac-file-picker__listwrap">
+            {viewMode === "details" ? (
+              <div className="lunac-file-picker__head" role="row">
+                {DETAIL_COLUMNS.map((column) => (
+                  <button
+                    key={column.field}
+                    type="button"
+                    className="lunac-file-picker__headbtn"
+                    aria-label={`按${column.label}排序`}
+                    data-active={sortField === column.field ? "true" : "false"}
+                    onClick={() => applySort(column.field)}
+                  >
+                    <span>{column.label}</span>
+                    {sortField === column.field ? (
+                      sortDir === "asc" ? <ArrowUpIcon size={10} /> : <ArrowDownIcon size={10} />
+                    ) : null}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+            <div
+              className="lunac-file-picker__list"
+              data-view={viewMode}
+              role="listbox"
+              aria-multiselectable={multiSelect}
+              tabIndex={-1}
+              ref={listRef}
+              onContextMenu={(event) => openContextMenu(event, null)}
+              onKeyDown={(event) => {
+                const target = event.target as HTMLElement | null;
+                const tag = target?.tagName;
+                if (tag === "INPUT" || tag === "TEXTAREA" || target?.isContentEditable) {
+                  return;
+                }
+                if ((event.key === "a" || event.key === "A") && event.ctrlKey) {
+                  event.preventDefault();
+                  selectAll();
+                  return;
+                }
+                const key = typeAheadKey(event);
+                if (!key) {
+                  return;
+                }
                 event.preventDefault();
-                selectAll();
-              }
-            }}
-          >
+                runTypeAhead(
+                  key,
+                  entries.map((entry) => ({ id: entry.path, name: entry.name })),
+                  activePath || null,
+                  (id) => {
+                    const hit = entries.find((entry) => entry.path === id);
+                    if (!hit) {
+                      return;
+                    }
+                    selectSingle(hit);
+                    revealInContainer(listRef.current, id);
+                  },
+                );
+              }}
+            >
             {parent ? (
               <div
                 className="lunac-file-picker__row lunac-file-picker__row--parent"
@@ -1551,6 +2269,14 @@ export function FilePickerModal({
               </div>
             ) : null}
             {rows}
+            </div>
+            <span
+              className="lunac-file-picker__capsule"
+              data-visible={capsule ? "true" : "false"}
+              aria-hidden="true"
+            >
+              {capsule}
+            </span>
           </div>
 
           <div className="lunac-file-picker__preview" aria-label="预览">

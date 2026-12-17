@@ -44,6 +44,23 @@
   box-shadow: 0 24px 64px var(--lunac-scrim);
 }
 
+/* Alias of the dialog shell: the TSX tags the dialog with both
+   `lunac-file-picker__dialog` and `lunac-file-picker`, so the hook must render
+   identically (same box, same flex column, same clipping) instead of falling
+   back to an unstyled block. Declared after the base rule so it wins. */
+.lunac-file-picker__dialog {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+  background: var(--lunac-surface);
+  color: var(--lunac-text);
+}
+
 /* ---------------------------------------------------------------- tab bar */
 
 .lunac-file-picker__tabbar {
@@ -156,7 +173,7 @@
 .lunac-file-picker__toolbar {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 6px;
   flex: none;
   box-sizing: border-box;
@@ -209,8 +226,9 @@
   display: flex;
   align-items: center;
   gap: 2px;
-  flex: 1;
+  flex: 7 1 0;
   min-width: 0;
+  position: relative;
   padding: 0 2px 0 0;
   border: var(--lunac-border-width) solid var(--lunac-border);
   border-radius: var(--lunac-radius-sm);
@@ -222,8 +240,9 @@
   display: flex;
   align-items: center;
   gap: 2px;
-  flex: 1;
+  flex: 7 1 0;
   min-width: 0;
+  position: relative;
   padding: 0 2px 0 0;
   border: var(--lunac-border-width) solid var(--lunac-border);
   border-radius: var(--lunac-radius-sm);
@@ -280,12 +299,104 @@
   color: var(--lunac-text);
 }
 
+/* Small chevron that toggles the path candidate panel. */
+.lunac-file-picker__patharrow {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 20px;
+  height: 24px;
+  min-height: 24px;
+  flex: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.lunac-file-picker__patharrow:hover,
+.lunac-file-picker__patharrow[aria-expanded="true"] {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
+/* Candidate panel: absolutely pinned to the path bar so it matches its width
+   exactly at every window size (the bar is the positioning context). */
+.lunac-file-picker__pathmenu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 14;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 268px;
+  padding: 4px;
+  overflow-y: auto;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface-raised);
+  box-shadow: 0 16px 36px var(--lunac-scrim);
+}
+
+.lunac-file-picker__pathitem {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 7px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-file-picker__pathitem:hover,
+.lunac-file-picker__pathitem[data-active="true"] {
+  background: rgba(var(--lunac-accent-rgb), 0.16);
+  color: var(--lunac-text);
+}
+
+.lunac-file-picker__pathitemicon {
+  display: inline-flex;
+  flex: none;
+  color: var(--lunac-accent);
+}
+
+.lunac-file-picker__pathitemlabel {
+  flex: none;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-file-picker__pathitempath {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+}
+
 .lunac-file-picker__searchbar {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex: none;
-  width: 240px;
+  flex: 3 1 0;
+  min-width: 0;
   padding: 0 9px;
   border: var(--lunac-border-width) solid var(--lunac-border);
   border-radius: var(--lunac-radius-sm);
@@ -296,8 +407,8 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  flex: none;
-  width: 240px;
+  flex: 3 1 0;
+  min-width: 0;
   padding: 0 9px;
   border: var(--lunac-border-width) solid var(--lunac-border);
   border-radius: var(--lunac-radius-sm);
@@ -389,6 +500,11 @@
   box-shadow: 0 16px 36px var(--lunac-scrim);
 }
 
+.lunac-file-picker__dropdownmenu--right {
+  left: auto;
+  right: 0;
+}
+
 .lunac-file-picker__dropdownitem {
   display: flex;
   align-items: center;
@@ -409,6 +525,43 @@
 .lunac-file-picker__dropdownitem:hover,
 .lunac-file-picker__dropdownitem[data-active="true"] {
   background: rgba(var(--lunac-accent-rgb), 0.16);
+  color: var(--lunac-text);
+}
+
+/* Compact segmented view-mode switch (details / list / grid). */
+.lunac-file-picker__viewgroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  padding: 2px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-raised);
+}
+
+.lunac-file-picker__viewbtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.lunac-file-picker__viewbtn:hover {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
+.lunac-file-picker__viewbtn[data-active="true"] {
+  background: rgba(var(--lunac-accent-rgb), 0.2);
   color: var(--lunac-text);
 }
 
@@ -486,6 +639,64 @@
   color: var(--lunac-text);
 }
 
+.lunac-file-picker__nav[data-focused="true"] {
+  border-radius: var(--lunac-radius-sm);
+  box-shadow: inset 0 0 0 var(--lunac-border-width) rgba(var(--lunac-accent-rgb), 0.6);
+  color: var(--lunac-text);
+}
+
+/* Wraps the (details) column header above the scrolling list plus the floating
+   type-ahead capsule, so the capsule never scrolls away with the rows. */
+.lunac-file-picker__listwrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.lunac-file-picker__head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 72px 88px 122px;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  box-sizing: border-box;
+  padding: 0 8px;
+  border: var(--lunac-border-width) solid transparent;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
+  background: var(--lunac-surface-nav);
+}
+
+.lunac-file-picker__headbtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  height: 26px;
+  padding: 4px 6px 4px 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-file-picker__headbtn:hover,
+.lunac-file-picker__headbtn[data-active="true"] {
+  color: var(--lunac-text);
+}
+
+.lunac-file-picker__headbtn span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .lunac-file-picker__list {
   display: flex;
   flex-direction: column;
@@ -561,6 +772,104 @@
   white-space: nowrap;
   color: var(--lunac-text-muted);
   font-size: 10.5px;
+}
+
+/* ---------------------------------------------- view modes: details / list / grid */
+
+.lunac-file-picker__list[data-view="details"] .lunac-file-picker__row:not(.lunac-file-picker__row--parent) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 72px 88px 122px;
+  align-items: center;
+  gap: 8px;
+}
+
+.lunac-file-picker__namecell {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.lunac-file-picker__cell {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+}
+
+.lunac-file-picker__list[data-view="details"] .lunac-file-picker__row .lunac-file-picker__name {
+  flex: 1;
+  min-width: 0;
+}
+
+/* Compact list: one dense line per entry, no secondary line. */
+.lunac-file-picker__list[data-view="list"] .lunac-file-picker__row {
+  padding: 3px 8px;
+}
+
+.lunac-file-picker__list[data-view="list"] .lunac-file-picker__name {
+  font-size: 11.5px;
+}
+
+/* Icon grid: auto-filling cards with a large glyph above the name. */
+.lunac-file-picker__list[data-view="grid"] {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+  align-content: start;
+  gap: 6px;
+}
+
+.lunac-file-picker__list[data-view="grid"] .lunac-file-picker__row:not(.lunac-file-picker__row--parent) {
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  padding: 10px 6px;
+  text-align: center;
+}
+
+.lunac-file-picker__list[data-view="grid"] .lunac-file-picker__name {
+  max-width: 100%;
+  font-size: 11.5px;
+  text-align: center;
+}
+
+.lunac-file-picker__list[data-view="grid"] .lunac-file-picker__note,
+.lunac-file-picker__list[data-view="grid"] .lunac-file-picker__permission,
+.lunac-file-picker__list[data-view="grid"] .lunac-file-picker__row--parent {
+  grid-column: 1 / -1;
+}
+
+.lunac-file-picker__gridicon {
+  display: inline-flex;
+  flex: none;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-file-picker__row[data-dir="true"] .lunac-file-picker__gridicon {
+  color: var(--lunac-accent);
+}
+
+/* Type-ahead prefix capsule floating over the list's bottom-right corner. */
+.lunac-file-picker__capsule {
+  position: absolute;
+  right: 12px;
+  bottom: 10px;
+  z-index: 6;
+  padding: 2px 9px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+  letter-spacing: 0.4px;
+  pointer-events: none;
+  transition: opacity 160ms ease;
+}
+
+.lunac-file-picker__capsule[data-visible="false"] {
+  opacity: 0;
 }
 
 .lunac-file-picker__note {
@@ -834,18 +1143,12 @@
     width: auto;
     min-height: 0;
   }
-
-  .lunac-file-picker__searchbar,
-  .lunac-file-picker__search {
-    width: min(100%, 240px);
-    flex: 1 1 180px;
-    min-width: 0;
-  }
 }
 
 /* Under 680px the sidebar would squeeze the list away, so the quick access
-   column collapses to icon plates, the toolbar items wrap onto their own rows
-   and the footer wraps instead of clipping 取消 / 添加. */
+   column collapses to icon plates, the toolbar tightens its gaps (the path bar
+   and the search bar keep their 7:3 ratio, never wrapping) and the footer
+   wraps instead of clipping 取消 / 添加. */
 @media (max-width: 680px) {
   .lunac-file-picker__body {
     grid-template-columns: minmax(0, 52px) minmax(0, 1fr);
@@ -879,19 +1182,6 @@
   .lunac-file-picker__toolbar {
     gap: 4px;
     padding: 6px 8px;
-  }
-
-  .lunac-file-picker__address,
-  .lunac-file-picker__pathbar {
-    flex: 1 1 100%;
-    order: 3;
-  }
-
-  .lunac-file-picker__searchbar,
-  .lunac-file-picker__search {
-    flex: 1 1 100%;
-    width: auto;
-    order: 4;
   }
 
   .lunac-file-picker__filterbar {
