@@ -1161,13 +1161,18 @@ const TOOL_PARALLELISM: usize = 4;
 /// 3 个同时跑就是最坏 90 万 token 一起烧；再往上加，一次对话的花费会变成猜不到的量级。
 /// 3 也是「模型一轮里真能拆出的互不依赖任务数」的常见上限 —— 再多它自己就该分批。
 const SUBAGENT_PARALLELISM: usize = 3;
-/// 审批等待上限：超时按拒绝处理，并通知前端撤掉卡片（避免 UI 丢了以后永久挂住）
-const APPROVAL_TIMEOUT_SECS: u64 = 300;
+/// 审批等待的轮询片长：每片醒一次只看「用户有没有按停止」，**没有总超时**。
+///
+/// 原先这里是一个 300s 的审批上限（`APPROVAL_TIMEOUT_SECS`）：到点就按拒绝收场、
+/// 还发 `control_cancel_request` 撤卡 —— 用户只是离开一会儿，回来就吃到一句
+/// `Error: 审批超时（300 秒无响应）`。审批卡是**用户主动要过的一道闸**，等多久该由
+/// 用户决定，故改成无限等待：不醒就不发任何请求（0 token 消耗），卡片一直挂着。
+const APPROVAL_POLL_SLICE: Duration = Duration::from_millis(500);
 
 // ── 瞬时失败重试（2026-09）───────────────────────────────────────
 //
-// 下面这些**不**走这里，各有专门分支：
-// 退避重试，所以永远不会产生重复内容。覆盖范围刻意收窄到「重试有意义」的两类：
+// 只对「请求根本没被端点受理」的失败退避重试，所以永远不会产生重复内容。
+// 覆盖范围刻意收窄到「重试有意义」的两类：
 //   · 网络层：连接失败 / 连接重置 / 超时（reqwest 的 builder 错误除外）
 //   · 429 限流、5xx 服务端故障（含 529「过载」）
 // 下面这些**不**走这里，各有专门分支：
@@ -4475,7 +4480,7 @@ static BG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 //   · 报告攒进 `BACKGROUND_DONE`，在**下一次有工具调用的回。*并进 tool_result
 //     —。与后台命令同一条通路，不新开第二套「异步结果怎么喂给模型」的机制。
 //   · 三道闸一个不少：轮数 `MAX_SUBAGENT_ROUNDS`、预。`SUBAGENT_BUDGET_TOKENS`。
-//     工具审批照旧（无人应。300s 按拒绝，。`APPROVAL_TIMEOUT_SECS`）；
+//     工具审批照旧（无人应就一直等，直到用户按停止 —— 见 `await_approval`）；
 //   · 用户可一键终止（活动面板 。`tool_control` 。`stop_task`），每轮 / 每次工具调用前生效。
 
 /// 正在跑的后台子代理：`task_id` 。状态。
@@ -5253,21 +5258,41 @@ fn open_approval(
     Pending { request_id, rx }
 }
 
-/// 阻塞等回包（带超时）
+/// 阻塞等回包（**无上限等待**，只在用户按停止 / 通道断开时收手）
+///
+/// 循环每 [`APPROVAL_POLL_SLICE`] 醒一次：
+///   · `Ok(msg)` ⇒ 正常解析 `allow` / `deny`；
+///   · `Timeout`  ⇒ 只看 `turn_cancelled()`：用户按了停止 ⇒ 清理登记并返回
+///     「用户已停止等待审批」；否则**继续等**（不发请求、0 token、卡片继续挂着）；
+///   · `Disconnected` ⇒ 通道没了（宿主退出 / 前端通道被拆），清理并按拒绝收场。
 fn await_approval(pending: Pending, original: &Value) -> Decision {
-    let reply = pending.rx.recv_timeout(Duration::from_secs(APPROVAL_TIMEOUT_SECS));
+    let mut user_stopped = false;
+    let reply = loop {
+        // 进循环先看一次：本轮若已被要求停下，一上来就不该继续等。
+        if turn_cancelled() {
+            user_stopped = true;
+            break None;
+        }
+        match pending.rx.recv_timeout(APPROVAL_POLL_SLICE) {
+            Ok(msg) => break Some(msg),
+            // 一个片长内没人回包 —— 这不是超时，只是继续等。
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break None,
+        }
+    };
     if let Ok(mut reg) = pending_approvals().lock() {
         reg.remove(&pending.request_id);
     }
 
-    let Ok(msg) = reply else {
+    let Some(msg) = reply else {
+        let reason = if user_stopped {
+            "用户已停止等待审批"
+        } else {
+            "审批通道已断开（未收到前端回包）"
+        };
         // warn 级落 agent 日志（原来是 eprintln ⇒ 宿主以 warn 级镜像一遍，两处重复）
-        log::warn(format!("审批超时（{APPROVAL_TIMEOUT_SECS}s），按拒绝处理"));
-        emit(json!({
-            "type": "control_cancel_request",
-            "request_id": pending.request_id,
-        }));
-        return Decision::Deny(format!("审批超时（{APPROVAL_TIMEOUT_SECS} 秒无响应）"), true);
+        log::warn(format!("审批未获答复：{reason}"));
+        return Decision::Deny(reason.to_string(), true);
     };
 
     let inner = &msg["response"]["response"];
@@ -8027,7 +8052,7 @@ fn needs_approval(name: &str) -> bool {
 /// 单发模式（--print，无审批回包通道）下，一个「需审批的工具」被拒绝时的原因文本。
 ///
 /// 为什么默认拒绝而不是默认放行：单发没有前端回 control_response 的通道，若照常发
-/// control_request 就会**静默挂起**到 APPROVAL_TIMEOUT_SECS（300s）才按拒绝收场 ——
+/// control_request 就会**静默无限期挂起**（`await_approval` 已不再有 300s 超时）——
 /// 用户看到的是「卡死」。默认拒绝 + 明确告知 + 非 0 退出，是最安全的默认：
 /// 放行写类工具是危险动作，绝不能因为「无人值守」就默默降级为自动允许。
 /// 确需放行的场景（如自建的无头流水线）用 `--unattended-allow Write,Edit,NotebookEdit`
@@ -18889,6 +18914,120 @@ mod tests {
             t1.elapsed()
         );
         clear_turn_cancel();
+    }
+
+    // ── 审批等待：无上限 + 响应中断（去掉「审批超时（300 秒无响应）」）────────
+
+    /// 造一个已登记的等待者：与 `open_approval` 同形，但不 emit `control_request`
+    /// （只在登记表 + 通道上还原「已发出、等回包」那一刻的状态）。
+    fn pending_approval_for_test() -> (Pending, mpsc::Sender<Value>) {
+        let (tx, rx) = mpsc::channel::<Value>();
+        let request_id = next_request_id();
+        if let Ok(mut reg) = pending_approvals().lock() {
+            reg.insert(request_id.clone(), tx.clone());
+        }
+        (Pending { request_id, rx }, tx)
+    }
+
+    /// 一条 `control_response`（与前端回包同形）。
+    fn control_response(request_id: &str, behavior: &str) -> Value {
+        json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": request_id,
+                "response": { "behavior": behavior, "message": "", "interrupt": false },
+            },
+        })
+    }
+
+    /// 等了**不止一个轮询片**（1.2s > 2 × 500ms）也没有任何超时取消：
+    /// 收到 allow 回包后立刻返回 Allow 且用原参数。
+    ///
+    /// 钉住的就是那个 `Error: 审批超时（300 秒无响应）`：等待必须无上限。
+    #[test]
+    fn await_approval_waits_without_timeout_until_allow() {
+        let _g = cancel_test_guard();
+        clear_turn_cancel();
+        let (pending, tx) = pending_approval_for_test();
+        let request_id = pending.request_id.clone();
+        let input = json!({ "command": "echo hi" });
+        let req_for_thread = request_id.clone();
+        let ticker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(1200));
+            let _ = tx.send(control_response(&req_for_thread, "allow"));
+        });
+        let t0 = Instant::now();
+        match await_approval(pending, &input) {
+            Decision::Allow(v) => assert_eq!(v, input, "allow + 空 updatedInput ⇒ 按原参数执行"),
+            Decision::Deny(msg, _) => panic!("必须一直等到 allow，不能超时/取消：{msg}"),
+        }
+        ticker.join().unwrap();
+        assert!(
+            t0.elapsed() >= Duration::from_millis(1200),
+            "必须真的等到回包，实测 {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            !pending_approvals()
+                .lock()
+                .unwrap()
+                .contains_key(&request_id),
+            "回包之后必须把登记表里那条清掉"
+        );
+    }
+
+    /// 用户按停止（`TURN_CANCEL`）必须在一个轮询片内把等待解开，返回 deny + interrupt，
+    /// 且登记表清干净，绝不留一张再也等不到回包的卡。
+    #[test]
+    fn await_approval_yields_to_turn_cancel() {
+        let _g = cancel_test_guard();
+        clear_turn_cancel();
+        let (pending, _tx) = pending_approval_for_test();
+        let request_id = pending.request_id.clone();
+        let ticker = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(120));
+            request_turn_cancel();
+        });
+        let t0 = Instant::now();
+        match await_approval(pending, &json!({})) {
+            Decision::Deny(msg, interrupt) => {
+                assert!(interrupt, "停止等待审批必须连带中断本轮");
+                assert!(msg.contains("用户已停止等待审批"), "原因不匹配：{msg}");
+            }
+            Decision::Allow(_) => panic!("用户按了停止就不许放行"),
+        }
+        ticker.join().unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "中断必须在一个轮询片内生效，实测 {:?}",
+            t0.elapsed()
+        );
+        clear_turn_cancel();
+        assert!(!pending_approvals()
+            .lock()
+            .unwrap()
+            .contains_key(&request_id));
+    }
+
+    /// 回包通道断开（前端通道被拆 / 宿主退出）⇒ 立刻按拒绝收场，不许无限空转。
+    #[test]
+    fn await_approval_returns_deny_on_disconnect() {
+        let _g = cancel_test_guard();
+        clear_turn_cancel();
+        let (pending, tx) = pending_approval_for_test();
+        let request_id = pending.request_id.clone();
+        // 登记表里那条也要拔掉：它握着 `tx` 的克隆，不拔通道就永远「活着」。
+        if let Ok(mut reg) = pending_approvals().lock() {
+            reg.remove(&request_id);
+        }
+        drop(tx);
+        let t0 = Instant::now();
+        match await_approval(pending, &json!({})) {
+            Decision::Deny(msg, _) => assert!(msg.contains("审批通道已断开"), "{msg}"),
+            Decision::Allow(_) => panic!("通道断开不许当放行"),
+        }
+        assert!(t0.elapsed() < Duration::from_secs(1), "断开必须立刻返回");
     }
 
     /// 快速取消会抢在 `drain_steering` 之前收口，队列里可能留着一条 `pause`：

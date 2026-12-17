@@ -22,7 +22,13 @@ export interface FileTextReadResult {
 
 export type FileTextReader = (path: string) => Promise<FileTextReadResult>;
 
-type BridgeHost = { lunac?: { readFileText?: FileTextReader } };
+type BridgeHost = {
+  lunac?: {
+    readFileText?: FileTextReader;
+    /** 预览区「在文件夹中显示」（主进程走原生 `shell.showItemInFolder`）。 */
+    revealInFolder?: (path: string) => Promise<boolean>;
+  };
+};
 
 /**
  * 修复 2.1-C：把相对路径（`hello-lunac.md`）用当前会话工作区规范拼成绝对路径。
@@ -131,6 +137,75 @@ export function formatFileSize(size: number): string {
 function fileNameOf(path: string): string {
   const parts = path.split(/[\\/]/).filter(Boolean);
   return parts.length > 0 ? parts[parts.length - 1] : path;
+}
+
+/**
+ * 自动美化的触发门槛：文件里**最长的一行**超过它就值得 JSON 美化。
+ * 156 KB 的压缩 `.motion3.json` 只有一条几万字符的长行，正是这种情况。
+ */
+const AUTO_FORMAT_MAX_LINE = 2000;
+/**
+ * 单行超过它就**必须**开自动换行：Monaco 渲染一行十几万字符会把主线程冻死
+ * （用户点开就卡住）。换行只是视图，不改文件内容。
+ */
+const FORCE_WRAP_MAX_LINE = 4000;
+/** 自动美化的体积上限：再大的文件单是 `JSON.parse` 自己就会卡。 */
+const AUTO_FORMAT_MAX_BYTES = 2 * 1024 * 1024;
+
+/** 最长一行的字符数（不分配新数组，2 MB 的文件也只扫一遍）。 */
+export function longestLineLength(text: string): number {
+  let longest = 0;
+  let current = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charCodeAt(i);
+    if (ch === 10 || ch === 13) {
+      if (current > longest) {
+        longest = current;
+      }
+      current = 0;
+    } else {
+      current += 1;
+    }
+  }
+  return current > longest ? current : longest;
+}
+
+export interface PreviewTextPlan {
+  /** 真正交给编辑器的文本：单行压缩 JSON 会被美化（只读预览，原文件不动）。 */
+  text: string;
+  /** 是否走了自动美化（界面据此显示「原文件未改动」提示条）。 */
+  autoFormatted: boolean;
+  /** 是否必须强制换行（超长单行 + 不是合法 JSON）。 */
+  forceWrap: boolean;
+}
+
+/**
+ * 决定「拿什么文本、怎么显示」的纯函数（不碰磁盘、不改文件）。
+ *
+ *  · `*.json`（含 `.motion3.json` / `.model3.json` / `.vtube.json`）+ 体积 ≤ 2 MB +
+ *    最长行 > 2000 ⇒ 尝试 `JSON.stringify(JSON.parse(raw), null, 2)`，成功就用美化后的
+ *    多行文本（`autoFormatted`），原文件一个字节都不改；
+ *  · 不是 JSON 或解析失败，但最长行 > 4000 ⇒ `forceWrap`（编辑器开 `wordWrap: on`），
+ *    否则一行十几万字符点开就冻死主线程。
+ */
+export function preparePreviewText(path: string, raw: string): PreviewTextPlan {
+  const text = raw ?? "";
+  const longest = longestLineLength(text);
+  const isJson = /\.json$/i.test((path ?? "").trim());
+  if (isJson && text.length <= AUTO_FORMAT_MAX_BYTES && longest > AUTO_FORMAT_MAX_LINE) {
+    try {
+      const pretty = JSON.stringify(JSON.parse(text), null, 2);
+      if (typeof pretty === "string" && pretty.length > 0) {
+        return { text: pretty, autoFormatted: true, forceWrap: false };
+      }
+    } catch {
+      // 非法 JSON：不美化，落到下面的换行兜底。
+    }
+  }
+  if (longest > FORCE_WRAP_MAX_LINE) {
+    return { text, autoFormatted: false, forceWrap: true };
+  }
+  return { text, autoFormatted: false, forceWrap: false };
 }
 
 type LoadState =
@@ -272,7 +347,23 @@ export function TextFilePreview({
   const ready = state.status === "ready";
   /** The real path once the fallback matched a bare file name. */
   const effectivePath = ready ? state.path : path;
+  /**
+   * 修复 3：单行压缩 JSON 的只读预览美化 + 超长单行的换行兜底。纯函数，不改原文件。
+   */
+  const plan = useMemo(
+    () => (state.status === "ready" ? preparePreviewText(effectivePath, state.text) : null),
+    [state, effectivePath],
+  );
   const reveal = useCallback(() => {
+    // 修复 2：优先走 preload 桥 → 主进程原生 `shell.showItemInFolder`
+    // （Windows 底层 `SHOpenFolderAndSelectItems`，带空格 / 中文 / `+` 号的路径也精准选中）。
+    const bridge =
+      typeof window === "undefined" ? undefined : (window as unknown as BridgeHost).lunac?.revealInFolder;
+    if (typeof bridge === "function") {
+      void bridge(effectivePath).catch(() => {});
+      return;
+    }
+    // 没有 preload 桥（浏览器 / 测试）才回落 daemon 的 `/api/core/fs/reveal`。
     void daemonPostJson("/api/core/fs/reveal", { path: effectivePath }).catch(() => {});
   }, [effectivePath]);
 
@@ -315,16 +406,28 @@ export function TextFilePreview({
         </div>
       ) : null}
 
+      {ready && plan?.autoFormatted ? (
+        <div className="lunac-preview-banner" data-testid="auto-format-banner" role="status">
+          已自动格式化预览 · 原文件未改动
+        </div>
+      ) : null}
+
       <div className="lunac-text-preview__body">
-        {ready ? (
-          <MonacoFileView path={effectivePath} value={state.text} readOnly showHeader={false} />
+        {ready && plan ? (
+          <MonacoFileView
+            path={effectivePath}
+            value={plan.text}
+            readOnly
+            showHeader={false}
+            forceWrap={plan.forceWrap}
+          />
         ) : state.status === "loading" ? (
           <div className="lunac-text-preview__notice" data-testid="text-file-preview-loading">
             正在读取…
           </div>
         ) : (
           <div className="lunac-text-preview__notice" data-testid="text-file-preview-notice">
-            {state.message}
+            {state.status === "notice" ? state.message : ""}
           </div>
         )}
       </div>

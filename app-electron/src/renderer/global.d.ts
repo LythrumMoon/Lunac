@@ -136,6 +136,11 @@ declare global {
       togglePinWindow?(kind: string): Promise<boolean>;
       setWindowPinned?(kind: string, pinned: boolean): Promise<boolean>;
       isWindowPinned?(kind: string): Promise<boolean>;
+      /**
+       * 预览区「在文件夹中显示」：主进程用 Electron 原生
+       * `shell.showItemInFolder` 定位并选中目标文件（不走 explorer.exe 拼参数）。
+       */
+      revealInFolder?(path: string): Promise<boolean>;
       expandChatWindow?(expanded: boolean): Promise<boolean>;
       resizeMusicWindow?(mini: boolean): Promise<boolean>;
       openPetWindow?(config?: Record<string, unknown>): Promise<boolean>;

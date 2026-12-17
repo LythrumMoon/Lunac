@@ -74,6 +74,11 @@ export interface MonacoFileViewProps {
   mode?: "edit" | "diff";
   showModeToggle?: boolean;
   showHeader?: boolean;
+  /**
+   * 强制自动换行（`wordWrap: "on"`）：给「超长单行且不是合法 JSON」的文件用，
+   * 否则 Monaco 渲染一行十几万字符会冻死主线程。
+   */
+  forceWrap?: boolean;
   monacoLoader?: MonacoLoader | null;
   onChange?: (value: string) => void;
   onSave?: (value: string) => void;
@@ -91,6 +96,7 @@ export function MonacoFileView({
   mode = "edit",
   showModeToggle = false,
   showHeader = true,
+  forceWrap = false,
   monacoLoader = loadMonaco,
   onChange,
   onSave,
@@ -101,6 +107,8 @@ export function MonacoFileView({
   const editorRef = useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
   const valueRef = useRef(value);
   valueRef.current = value;
+  const forceWrapRef = useRef(forceWrap);
+  forceWrapRef.current = forceWrap;
   const [monacoReady, setMonacoReady] = useState(false);
   const [failed, setFailed] = useState(monacoLoader === null);
 
@@ -129,11 +137,15 @@ export function MonacoFileView({
           smoothScrolling: true,
           scrollBeyondLastLine: false,
           largeFileOptimizations: true,
+          // 防卡死（修复 3）：超长单行的 tokenize / 渲染都要有上限，
+          // 156 KB 单行点 `Show more` 冻死主线程的就是这两处没有上限。
+          maxTokenizationLineLength: 4000,
+          stopRenderingLineAfter: 10000,
           minimap: { enabled: false },
           fontSize: 13,
           lineHeight: 20,
           tabSize: 2,
-          wordWrap: "off",
+          wordWrap: forceWrapRef.current ? "on" : "off",
         });
         editor.onDidChangeModelContent(() => {
           onChange?.(model?.getValue() ?? "");
@@ -167,6 +179,10 @@ export function MonacoFileView({
   useEffect(() => {
     editorRef.current?.updateOptions({ readOnly });
   }, [readOnly]);
+
+  useEffect(() => {
+    editorRef.current?.updateOptions({ wordWrap: forceWrap ? "on" : "off" });
+  }, [forceWrap]);
 
   return (
     <section className="lunac-monaco-file" data-dirty={dirty ? "true" : "false"}>

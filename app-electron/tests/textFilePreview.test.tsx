@@ -6,12 +6,13 @@
  * placeholder, because the only reader available (`readFilePreview`) stops at
  * 4 KB and was never wired into the pane.
  */
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   TextFilePreview,
   formatFileSize,
+  preparePreviewText,
   type FileTextReadResult,
 } from "../src/renderer/windows/preview/TextFilePreview";
 
@@ -75,5 +76,96 @@ describe("TextFilePreview", () => {
   it("says so when the window has no reader at all", async () => {
     render(<TextFilePreview path={"D:/a.txt"} />);
     await waitFor(() => expect(screen.getByText(/没有文件读取通道/)).toBeTruthy());
+  });
+});
+
+/** 一条 150 KB 上下、**只有一行**的压缩 `.motion3.json`（Live2D 参数曲线就是这个形状）。 */
+function compactMotion3(): string {
+  const segments = Array.from(
+    { length: 30000 },
+    (_, index) => Math.round(Math.sin(index) * 1000) / 1000,
+  );
+  return JSON.stringify({
+    Version: 3,
+    Meta: { Name: "狐仙", Fps: 30, CurveCount: 1 },
+    Curves: [{ Target: "Parameter", Id: "ParamAngleX", Segments: segments }],
+  });
+}
+
+describe("preparePreviewText", () => {
+  it("pretty-prints a 150 KB single-line .motion3.json", () => {
+    const raw = compactMotion3();
+    expect(raw.length).toBeGreaterThan(150 * 1024);
+    expect(raw).not.toContain("\n");
+
+    const plan = preparePreviewText("E:/Live2dbase/狐仙 完整版/狐仙.motion3.json", raw);
+    expect(plan.autoFormatted).toBe(true);
+    expect(plan.forceWrap).toBe(false);
+    expect(plan.text.split("\n").length).toBeGreaterThan(100);
+    expect(plan.text).toContain('"Curves"');
+    // 美化只是多加了空白，内容一条不少。
+    expect(JSON.parse(plan.text)).toEqual(JSON.parse(raw));
+  });
+
+  it("force-wraps a huge single line that is not valid JSON instead of throwing", () => {
+    const raw = "x".repeat(200000);
+    const plan = preparePreviewText("D:/huge.txt", raw);
+    expect(plan.autoFormatted).toBe(false);
+    expect(plan.forceWrap).toBe(true);
+    expect(plan.text).toBe(raw);
+
+    // 天生不合法的 `.json`：不能抛异常，落到换行兜底。
+    const broken = preparePreviewText("D:/broken.json", "{".repeat(20000));
+    expect(broken.autoFormatted).toBe(false);
+    expect(broken.forceWrap).toBe(true);
+    expect(broken.text.length).toBe(20000);
+  });
+
+  it("leaves ordinary short files alone", () => {
+    const raw = '{\n  "a": 1\n}';
+    expect(preparePreviewText("D:/a.json", raw)).toEqual({
+      text: raw,
+      autoFormatted: false,
+      forceWrap: false,
+    });
+  });
+});
+
+describe("TextFilePreview auto-format banner", () => {
+  it("shows the read-only hint and expanded text for a compact motion3 file", async () => {
+    const raw = compactMotion3();
+    render(
+      <TextFilePreview
+        path={"D:/model/狐仙.motion3.json"}
+        readFile={reader({ kind: "text", content: raw, size: raw.length, truncated: false })}
+      />,
+    );
+    await waitFor(() => expect(screen.getByTestId("auto-format-banner")).toBeTruthy());
+    expect(screen.getByTestId("auto-format-banner").textContent).toContain("原文件未改动");
+    const body = screen.getByTestId("monaco-fallback") as HTMLTextAreaElement;
+    expect(body.value.split("\n").length).toBeGreaterThan(100);
+  });
+});
+
+describe("reveal in folder", () => {
+  it("prefers the preload bridge over the daemon route", async () => {
+    const revealInFolder = vi.fn(async () => true);
+    (window as unknown as { lunac?: unknown }).lunac = { revealInFolder };
+    try {
+      render(
+        <TextFilePreview
+          path={"E:/Live2dbase/单独模型+UI/狐仙 完整版/a.json"}
+          readFile={reader({ kind: "text", content: "{}", size: 2, truncated: false })}
+        />,
+      );
+      await waitFor(() => expect(screen.getByTestId("monaco-fallback")).toBeTruthy());
+      fireEvent.click(screen.getByText("在文件夹中显示"));
+      await waitFor(() => expect(revealInFolder).toHaveBeenCalledTimes(1));
+      expect(revealInFolder).toHaveBeenCalledWith(
+        "E:/Live2dbase/单独模型+UI/狐仙 完整版/a.json",
+      );
+    } finally {
+      delete (window as unknown as { lunac?: unknown }).lunac;
+    }
   });
 });

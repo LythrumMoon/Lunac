@@ -6,6 +6,7 @@ import {
   Menu,
   nativeImage,
   screen,
+  shell,
   Tray,
 } from "electron";
 import fs from "node:fs";
@@ -1528,6 +1529,29 @@ async function bootstrap(): Promise<void> {
     dispatchPetMessage(message),
   );
   ipcMain.handle("lunac:pet-chat-open", (): boolean => openPetChat());
+  // 预览区「在文件夹中显示」：走 Electron 原生的 `shell.showItemInFolder`
+  // （Windows 底层是 `SHOpenFolderAndSelectItems`），100% 精准选中目标文件。
+  // 后端 `fs_reveal` 直接给 `explorer.exe` 拼 `/select,` 参数时，带空格 / 中文 /
+  // `+` 号的路径会被拆参数、窗口回落到「文档（Documents）」目录。
+  ipcMain.handle("lunac:reveal-in-folder", (_event, rawPath?: unknown): boolean => {
+    if (typeof rawPath !== "string") {
+      return false;
+    }
+    const trimmed = rawPath.trim().replace(/^"|"$/g, "");
+    if (!trimmed) {
+      return false;
+    }
+    try {
+      const resolved = path.resolve(trimmed);
+      if (!fs.existsSync(resolved)) {
+        return false;
+      }
+      shell.showItemInFolder(resolved);
+      return true;
+    } catch {
+      return false;
+    }
+  });
   // Phase 8 overlay channel: showing a highlight is what first creates the
   // transparent window, so an unused feature costs 0 GPU.
   ipcMain.handle("lunac:collab-overlay-highlight", (_event, request?: unknown): boolean => {

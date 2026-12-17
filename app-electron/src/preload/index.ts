@@ -257,6 +257,9 @@ contextBridge.exposeInMainWorld("lunac", {
     ipcRenderer.invoke("lunac:window-pin", kind),
   isWindowPinned: (kind: string): Promise<boolean> =>
     ipcRenderer.invoke("lunac:window-pinned", kind),
+  /** 预览区「在文件夹中显示」：主进程走原生 `shell.showItemInFolder`。 */
+  revealInFolder: (filePath: string): Promise<boolean> =>
+    ipcRenderer.invoke("lunac:reveal-in-folder", filePath),
   resizeLauncher: (height: number, width?: number): Promise<boolean> =>
     ipcRenderer.invoke("lunac:resize-launcher", height, width),
   resizeMusicWindow: (mini: boolean): Promise<boolean> =>

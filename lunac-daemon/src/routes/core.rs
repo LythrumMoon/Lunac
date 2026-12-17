@@ -606,6 +606,18 @@ pub fn fs_open(body: &[u8]) -> Response {
     }
 }
 
+/// 组装 `explorer.exe` 的「定位并选中该项」参数：`/select,"<反斜杠路径>"`。
+///
+/// 为什么必须自己拼引号再走 `raw_arg`（2026-12 拍板）：`explorer.exe` 的参数解析不是
+/// 标准 CRT 规则 —— `/select,` 必须**留在引号外面**、路径本身进双引号。之前直接
+/// `.arg(format!("/select,{display}"))`，Rust 会给整串再套一层引号，于是带空格 / 中文 /
+/// `+` 号的路径（如 `E:\Live2dbase\单独模型+UI\狐仙 完整版\...`）解析失败，资源管理器
+/// 把窗口开在**「文档（Documents）」**而不是目标目录。
+pub fn format_explorer_select_arg(path: &Path) -> String {
+    let win_path = path.to_string_lossy().replace('/', "\\");
+    format!("/select,\"{win_path}\"")
+}
+
 /// Reveal a file or folder in Windows Explorer with the item selected.
 pub fn fs_reveal(body: &[u8]) -> Response {
     let value = match body_json(body) {
@@ -628,8 +640,12 @@ pub fn fs_reveal(body: &[u8]) -> Response {
     let display = clean_display_path(&path);
     #[cfg(windows)]
     {
-        let argument = format!("/select,{display}");
-        match Command::new("explorer.exe").arg(argument).spawn() {
+        // `/select,` 在引号外、路径进双引号 ⇒ 走 raw_arg（`arg` 会再包一层引号）。
+        use std::os::windows::process::CommandExt;
+        match Command::new("explorer.exe")
+            .raw_arg(format_explorer_select_arg(&path))
+            .spawn()
+        {
             Ok(_) => Response::ok(json!({ "ok": true, "path": display })),
             Err(error) => Response::error(
                 "500 Internal Server Error",
@@ -1583,6 +1599,23 @@ mod tests {
         assert_eq!(
             clean_display_path(Path::new(r"C:\Windows\System32")),
             r"C:\Windows\System32"
+        );
+    }
+
+    /// `explorer.exe` 的定位参数：正斜杠转反斜杠，`/select,` 留在引号外、路径进双引号。
+    /// 带空格 / 中文 / `+` 号的路径必须完整落在一对引号里，否则资源管理器开成「文档」。
+    #[test]
+    fn format_explorer_select_arg_quotes_windows_paths() {
+        assert_eq!(
+            format_explorer_select_arg(Path::new(
+                "E:/Live2dbase/单独模型+UI/狐仙 完整版/a.json"
+            )),
+            r#"/select,"E:\Live2dbase\单独模型+UI\狐仙 完整版\a.json""#
+        );
+        // 已经是反斜杠的路径原样（不产生双反斜杠）。
+        assert_eq!(
+            format_explorer_select_arg(Path::new(r"C:\Users\me\a b.txt")),
+            r#"/select,"C:\Users\me\a b.txt""#
         );
     }
 

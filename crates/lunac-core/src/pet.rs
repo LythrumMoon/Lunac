@@ -809,9 +809,9 @@ pub fn read_params(dir: &std::path::Path) -> Vec<Value> {
             let value = item.get("value").and_then(Value::as_f64).unwrap_or(0.0);
             out.push(json!({ "id": id, "value": value }));
         }
-        if !out.is_empty() {
-            return out;
-        }
+        // 单文件里已经有 `pinnedParams` 这一键 ⇒ 它就是权威（哪怕被清成 `[]`，
+        // 也不许回落旧 sidecar 把数据复活回来）。
+        return out;
     }
     read_side_array(dir, SIDECAR_PARAMS, "params")
         .into_iter()
@@ -855,7 +855,21 @@ pub fn write_params(dir: &std::path::Path, params: &[Value]) -> Result<(), Strin
 ///
 /// 形状：`{ "aliases": { "<ParamId>": { "alias": "左眼睁开", "description": "…" } },
 /// "updatedAt": <ms> }`。缺文件 / 坏 JSON / 形状不对 ⇒ 空对象（页面按「没有别名」渲染）。
+///
+/// 修复 4：统一读单文件 `lunac.pet.json` 的 `params` 段（`migrate_model_pet` 会把旧
+/// `lunac-live2d/lunac.param-aliases.json` 并进来）；**这一键不存在**才回落旧 sidecar。
 pub fn read_param_aliases(model_dir: &std::path::Path) -> Value {
+    let pet = read_model_pet(model_dir);
+    if let Some(entry) = pet.get("params").filter(|value| value.is_object()) {
+        return json!({
+            "aliases": entry
+                .get("aliases")
+                .filter(|value| value.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({})),
+            "updatedAt": entry.get("updatedAt").and_then(Value::as_u64).unwrap_or(0),
+        });
+    }
     let path = model_dir.join(PET_SIDE_DIR).join(SIDECAR_PARAM_ALIASES);
     let Ok(text) = std::fs::read_to_string(&path) else {
         return json!({ "aliases": {}, "updatedAt": 0 });
@@ -904,18 +918,18 @@ pub fn write_param_aliases(model_dir: &std::path::Path, aliases: &Value) -> Resu
             );
         }
     }
-    write_sidecar(
-        model_dir,
-        SIDECAR_PARAM_ALIASES,
-        &json!({ "aliases": clean, "updatedAt": now_millis() }).to_string(),
-    )
+    let payload = json!({ "aliases": clean, "updatedAt": now_millis() });
+    write_sidecar(model_dir, SIDECAR_PARAM_ALIASES, &payload.to_string())?;
+    // 单文件 `lunac.pet.json` 的 `params` 段同步（权威读源，见 `read_param_aliases`）。
+    write_model_pet(model_dir, &json!({ "params": payload }))?;
+    Ok(())
 }
 
-/// 读每个动作的参数链（CMD-061 Item 4）。
+/// 旧版动作参数链旁挂文件（`lunac-live2d/lunac.motion-chains.json`）的原始读数。
 ///
-/// 形状：`{ "motions": { "<动作名>": { "loop": bool, "steps": [ … ] } }, "updatedAt": ms }`。
-/// 缺文件 / 坏 JSON ⇒ 空对象。
-pub fn read_motion_chains(model_dir: &std::path::Path) -> Value {
+/// **只给迁移用**（`migrate_model_pet`）：它不能反过来调 `read_motion_chains`，
+/// 否则「读 ⇒ 迁移 ⇒ 读」无限递归。
+fn legacy_sidecar_motion_chains(model_dir: &std::path::Path) -> Value {
     let path = model_dir.join(PET_SIDE_DIR).join(SIDECAR_MOTION_CHAINS);
     let Ok(text) = std::fs::read_to_string(&path) else {
         return json!({ "motions": {}, "updatedAt": 0 });
@@ -934,27 +948,63 @@ pub fn read_motion_chains(model_dir: &std::path::Path) -> Value {
     })
 }
 
+/// 读每个动作的参数链（CMD-061 Item 4）。
+///
+/// 形状：`{ "motions": { "<动作名>": { "loop": bool, "steps": [ … ] } }, "updatedAt": ms }`。
+/// 统一读单文件 `lunac.pet.json` 的 `motionChains` 段（先自动迁移）；缺键 / 坏 JSON ⇒ 空对象。
+pub fn read_motion_chains(model_dir: &std::path::Path) -> Value {
+    let pet = migrate_model_pet(model_dir);
+    let Some(entry) = pet.get("motionChains").filter(|value| value.is_object()) else {
+        return json!({ "motions": {}, "updatedAt": 0 });
+    };
+    json!({
+        "motions": entry
+            .get("motions")
+            .filter(|value| value.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({})),
+        "updatedAt": entry.get("updatedAt").and_then(Value::as_u64).unwrap_or(0),
+    })
+}
+
 /// 写每个动作的参数链（整表替换，页面 / AI 传什么就存什么）。
+///
+/// 同步落盘 **`lunac.pet.json` 的 `motionChains` 段**（权威读源）；旧 sidecar 留一份兼容。
 pub fn write_motion_chains(model_dir: &std::path::Path, data: &Value) -> Result<(), String> {
     let motions = data
         .get("motions")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    write_sidecar(
-        model_dir,
-        SIDECAR_MOTION_CHAINS,
-        &json!({ "motions": motions, "updatedAt": now_millis() }).to_string(),
-    )
+    let payload = json!({ "motions": motions, "updatedAt": now_millis() });
+    write_sidecar(model_dir, SIDECAR_MOTION_CHAINS, &payload.to_string())?;
+    write_model_pet(model_dir, &json!({ "motionChains": payload }))
 }
 
 /// 写整张动作链表（AI / 桥的另一半；`read_chains` 是它的读侧）。
+///
+/// 同步落盘 **`lunac.pet.json` 的 `chains` 段**（权威读源）；旧 sidecar 留一份兼容。
 pub fn write_chains(model_dir: &std::path::Path, chains: &[Value]) -> Result<(), String> {
     write_sidecar(
         model_dir,
         SIDECAR_CHAINS,
         &json!({ "chains": chains, "updatedAt": now_millis() }).to_string(),
-    )
+    )?;
+    write_model_pet(model_dir, &json!({ "chains": chains }))
+}
+
+/// 热键表落盘：**单文件 `lunac.pet.json` 的 `hotkeys` 段是权威读源**，旧
+/// `lunac-live2d/lunac.hotkeys.json` 同步留一份（兼容老版本 / 外部工具）。
+///
+/// 所有写热键的入口都必须走这里 —— 以前只写 sidecar，`lunac.pet.json` 里那份
+/// 永远停在迁移时的旧快照，重开模型就「热键全丢了」。
+fn persist_hotkeys(dir: &std::path::Path, list: &[Value]) -> Result<(), String> {
+    write_sidecar(
+        dir,
+        SIDECAR_HOTKEYS,
+        &json!({ "hotkeys": list, "updatedAt": now_millis() }).to_string(),
+    )?;
+    write_model_pet(dir, &json!({ "hotkeys": list }))
 }
 
 /// 递归找 `*.vtube.json`（深度 ≤ 5、条目 ≤ 200），按路径排序。
@@ -1272,14 +1322,8 @@ pub fn write_sidecar(dir: &std::path::Path, name: &str, json: &str) -> Result<()
     std::fs::write(&target, json).map_err(|e| format!("写 {name} 失败：{e}"))
 }
 
-/// 读动作链表；单文件 `lunac.pet.json` 优先，缺了再退回旧版 `lunac.chains.json`。
-pub fn read_chains(dir: &std::path::Path) -> Vec<Value> {
-    let pet = read_model_pet(dir);
-    if let Some(items) = pet.get("chains").and_then(Value::as_array) {
-        if !items.is_empty() {
-            return items.clone();
-        }
-    }
+/// 旧版动作链旁挂文件（`lunac-live2d/lunac.chains.json`）的原始读数。**只给迁移用**。
+fn legacy_sidecar_chains(dir: &std::path::Path) -> Vec<Value> {
     let path = dir.join(PET_SIDE_DIR).join(SIDECAR_CHAINS);
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Vec::new();
@@ -1293,15 +1337,8 @@ pub fn read_chains(dir: &std::path::Path) -> Vec<Value> {
     }
 }
 
-/// 读热键表：单文件 `lunac.pet.json` 优先，缺了再退回旧版 `lunac.hotkeys.json`。
-pub fn read_hotkeys(dir: &std::path::Path) -> Vec<Value> {
-    let pet = read_model_pet(dir);
-    if let Some(items) = pet.get("hotkeys").filter(|v| v.is_array()) {
-        let normalized = normalize_hotkeys(Some(items));
-        if !normalized.is_empty() {
-            return normalized;
-        }
-    }
+/// 旧版热键旁挂文件（`lunac-live2d/lunac.hotkeys.json`）的原始读数。**只给迁移用**。
+fn legacy_sidecar_hotkeys(dir: &std::path::Path) -> Vec<Value> {
     let path = dir.join(PET_SIDE_DIR).join(SIDECAR_HOTKEYS);
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Vec::new();
@@ -1310,6 +1347,30 @@ pub fn read_hotkeys(dir: &std::path::Path) -> Vec<Value> {
         return Vec::new();
     };
     normalize_hotkeys(value.get("hotkeys"))
+}
+
+/// 读动作链表：统一从单文件 `lunac.pet.json` 的 `chains` 段取。
+///
+/// 先 [`migrate_model_pet`] —— 打开一个**已有**模型目录（没有重新走一遍导入流程）
+/// 也会顺手把同目录 `*.vtube.json` 与旧 sidecar 合并进 `lunac.pet.json`。
+/// 之后**只看 key 在不在**：用户把动作链清空成 `[]` 之后，旧文件里的数据绝不复活。
+pub fn read_chains(dir: &std::path::Path) -> Vec<Value> {
+    let pet = migrate_model_pet(dir);
+    match pet.get("chains") {
+        Some(Value::Array(items)) => items.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// 读热键表：统一从单文件 `lunac.pet.json` 的 `hotkeys` 段取（先自动迁移）。
+///
+/// 同样只看 key 在不在 —— 清空成 `[]` 就是「真的没有热键了」，不许把旧 sidecar 复活。
+pub fn read_hotkeys(dir: &std::path::Path) -> Vec<Value> {
+    let pet = migrate_model_pet(dir);
+    match pet.get("hotkeys") {
+        Some(items) if items.is_array() => normalize_hotkeys(Some(items)),
+        _ => Vec::new(),
+    }
 }
 
 /// 人格文本落盘位置：`<exe 根>/config/pet-persona.md`。
@@ -1965,19 +2026,15 @@ pub fn migrate_model_pet(model_dir: &std::path::Path) -> Value {
     } else {
         json!({ "schemaVersion": 1 })
     };
-    let has = |key: &str| {
-        existing
-            .get(key)
-            .map(|v| !v.is_null() && v != &Value::Null)
-            .unwrap_or(false)
-    };
     let mut merged = existing.clone();
     let Some(map) = merged.as_object_mut() else {
         return json!({ "schemaVersion": 1 });
     };
+    // 每段的「有没有」一律用 `contains_key`：用户把某段清空成 `[]` / `{}` 也是
+    // 「已经有这一键」，绝不能因为「空的」就把旧 sidecar 的数据复活回来。
     // 热键：先读旧版 `lunac-live2d/lunac.hotkeys.json`，没有再扫 `*.vtube.json`。
-    if !has("hotkeys") {
-        let legacy_hotkeys = read_hotkeys(model_dir);
+    if !map.contains_key("hotkeys") {
+        let legacy_hotkeys = legacy_sidecar_hotkeys(model_dir);
         if !legacy_hotkeys.is_empty() {
             map.insert("hotkeys".to_string(), Value::Array(legacy_hotkeys));
         } else {
@@ -2000,19 +2057,29 @@ pub fn migrate_model_pet(model_dir: &std::path::Path) -> Value {
             }
         }
     }
-    if !has("chains") {
-        let chains = read_chains(model_dir);
+    if !map.contains_key("chains") {
+        let chains = legacy_sidecar_chains(model_dir);
         if !chains.is_empty() {
             map.insert("chains".to_string(), Value::Array(chains));
         }
     }
-    if !has("pinnedParams") {
+    if !map.contains_key("motionChains") {
+        let motion_chains = legacy_sidecar_motion_chains(model_dir);
+        if motion_chains
+            .get("motions")
+            .and_then(Value::as_object)
+            .is_some_and(|motions| !motions.is_empty())
+        {
+            map.insert("motionChains".to_string(), motion_chains);
+        }
+    }
+    if !map.contains_key("pinnedParams") {
         let pins = read_params(model_dir);
         if !pins.is_empty() {
             map.insert("pinnedParams".to_string(), Value::Array(pins));
         }
     }
-    if !has("params") {
+    if !map.contains_key("params") {
         let aliases = read_param_aliases(model_dir);
         if aliases.as_object().is_some_and(|obj| !obj.is_empty()) {
             map.insert("params".to_string(), aliases);
@@ -3332,8 +3399,7 @@ pub fn set_hotkey_enabled(
     if let Value::Object(map) = &mut list[index] {
         map.insert("enabled".to_string(), Value::Bool(active));
     }
-    let payload = json!({ "hotkeys": list, "updatedAt": now_millis() }).to_string();
-    write_sidecar(dir, SIDECAR_HOTKEYS, &payload)?;
+    persist_hotkeys(dir, &list)?;
     if let Ok(mut slot) = HOTKEY_TABLE.lock() {
         *slot = list.clone();
     }
@@ -3354,8 +3420,7 @@ pub fn set_all_hotkeys_enabled(dir: &std::path::Path, active: bool) -> Result<Ve
             map.insert("enabled".to_string(), Value::Bool(active));
         }
     }
-    let payload = json!({ "hotkeys": list, "updatedAt": now_millis() }).to_string();
-    write_sidecar(dir, SIDECAR_HOTKEYS, &payload)?;
+    persist_hotkeys(dir, &list)?;
     if let Ok(mut slot) = HOTKEY_TABLE.lock() {
         *slot = list.clone();
     }
@@ -3929,11 +3994,7 @@ pub fn import_hotkeys_from_folder(model_dir: &std::path::Path) -> usize {
         }
     }
     let normalized = normalize_hotkeys(Some(&Value::Array(hotkeys)));
-    let _ = write_sidecar(
-        model_dir,
-        SIDECAR_HOTKEYS,
-        &json!({ "hotkeys": normalized, "updatedAt": now_millis() }).to_string(),
-    );
+    let _ = persist_hotkeys(model_dir, &normalized);
     normalized.len()
 }
 
@@ -6581,13 +6642,7 @@ mod windows_host {
                         // 整表保存**不许顺带改开关**：录键位 / 改动作类型 / 删条目都走这条路，
                         // `enabled` 一律以盘上那条为准（开关只能由 `hotkeys-set-enabled` 改）。
                         let merged = merge_enabled_from_disk(&dir, hotkeys);
-                        let ok = write_sidecar(
-                            &dir,
-                            SIDECAR_HOTKEYS,
-                            &json!({ "hotkeys": merged, "updatedAt": now_millis() })
-                                .to_string(),
-                        )
-                        .is_ok();
+                        let ok = persist_hotkeys(&dir, &merged).is_ok();
                         (merged, ok)
                     }
                     Err(_) => (hotkeys, false),
@@ -7071,12 +7126,7 @@ mod windows_host {
                 let cfg = load_config(&root);
                 let saved = if imported.1.is_empty() {
                     match pet_model_dir(&cfg.model) {
-                        Ok(dir) => write_sidecar(
-                            &dir,
-                            SIDECAR_HOTKEYS,
-                            &json!({ "hotkeys": hotkeys, "updatedAt": now_millis() }).to_string(),
-                        )
-                        .is_ok(),
+                        Ok(dir) => persist_hotkeys(&dir, &hotkeys).is_ok(),
                         Err(_) => false,
                     }
                 } else {
@@ -7100,13 +7150,7 @@ mod windows_host {
                 let (hotkeys, saved) = match pet_model_dir(&cfg.model) {
                     Ok(dir) => {
                         let merged = merge_enabled_from_disk(&dir, hotkeys);
-                        let ok = write_sidecar(
-                            &dir,
-                            SIDECAR_HOTKEYS,
-                            &json!({ "hotkeys": merged, "updatedAt": now_millis() })
-                                .to_string(),
-                        )
-                        .is_ok();
+                        let ok = persist_hotkeys(&dir, &merged).is_ok();
                         (merged, ok)
                     }
                     Err(_) => (hotkeys, false),
@@ -7120,12 +7164,7 @@ mod windows_host {
                 let root = exe_root();
                 let cfg = load_config(&root);
                 let saved = match pet_model_dir(&cfg.model) {
-                    Ok(dir) => write_sidecar(
-                        &dir,
-                        SIDECAR_HOTKEYS,
-                        &json!({ "hotkeys": hotkeys, "updatedAt": now_millis() }).to_string(),
-                    )
-                    .is_ok(),
+                    Ok(dir) => persist_hotkeys(&dir, &hotkeys).is_ok(),
                     Err(_) => false,
                 };
                 post_console(json!({ "type": "hotkeys", "hotkeys": hotkeys, "saved": saved,
@@ -7232,12 +7271,10 @@ mod windows_host {
                 let root = exe_root();
                 let cfg = load_config(&root);
                 let saved = match pet_model_dir(&cfg.model) {
-                    Ok(dir) => write_sidecar(
-                        &dir,
-                        SIDECAR_CHAINS,
-                        &json!({ "chains": chains, "updatedAt": now_millis() }).to_string(),
-                    )
-                    .is_ok(),
+                    Ok(dir) => {
+                        let list = chains.as_array().cloned().unwrap_or_default();
+                        write_chains(&dir, &list).is_ok()
+                    }
                     Err(_) => false,
                 };
                 post_console(json!({ "type": "chains", "chains": chains, "saved": saved }));
@@ -8871,9 +8908,20 @@ mod tests {
         assert_eq!(read_back["motions"]["nod"]["steps"][1]["kind"], json!("expression"));
         assert_eq!(read_back["motions"]["wave"]["steps"], json!([]));
 
-        // 坏 JSON 不许 panic，回空表。
+        // 旧 sidecar 被写坏：不许 panic，也不许影响已经落盘的单文件
+        // （修复 4 之后 `lunac.pet.json` 的 `motionChains` 才是权威读源）。
         std::fs::write(dir.join(PET_SIDE_DIR).join(SIDECAR_MOTION_CHAINS), "{{{").unwrap();
-        assert_eq!(read_motion_chains(&dir)["motions"], json!({}));
+        assert_eq!(
+            read_motion_chains(&dir)["motions"]["nod"]["loop"],
+            json!(true),
+            "单文件里的参数链不受旧 sidecar 损坏影响"
+        );
+        // 全新目录里只有一份坏 sidecar ⇒ 空表（不报错、不 panic）。
+        let fresh = temp_dir("cmd061-motion-chains-corrupt");
+        std::fs::create_dir_all(fresh.join(PET_SIDE_DIR)).unwrap();
+        std::fs::write(fresh.join(PET_SIDE_DIR).join(SIDECAR_MOTION_CHAINS), "{{{").unwrap();
+        assert_eq!(read_motion_chains(&fresh)["motions"], json!({}));
+        let _ = std::fs::remove_dir_all(&fresh);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8971,6 +9019,149 @@ mod tests {
         std::fs::create_dir_all(dir.join("lunac-live2d")).unwrap();
         std::fs::write(dir.join("lunac-live2d").join(SIDECAR_CHAINS), "{{{").unwrap();
         assert!(read_chains(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── 修复 4：热键 / 动作链统一读写单文件 `<模型目录>/lunac.pet.json` ──────────
+
+    /// 打开一个**已有**模型目录（带 `*.vtube.json` + 旧 sidecar、还没有 `lunac.pet.json`）：
+    /// 只调读入口就该自动扫描、合并并落盘 `lunac.pet.json` —— 不需要重新走一遍导入流程。
+    #[test]
+    fn reads_auto_migrate_legacy_sidecars_into_model_pet_file() {
+        let dir = temp_dir("model-pet-migrate");
+        std::fs::create_dir_all(dir.join(PET_SIDE_DIR)).unwrap();
+        // VTS 热键表（PascalCase 导出）
+        std::fs::write(
+            dir.join("keys.vtube.json"),
+            json!({ "Hotkeys": [ {
+                "Name": "挥手",
+                "Action": "TriggerAnimation",
+                "File": "motions/挥手.motion3.json",
+                "Triggers": { "Trigger1": "LeftControl", "Trigger2": "Key1" }
+            } ] })
+            .to_string(),
+        )
+        .unwrap();
+        // 旧动作链
+        write_sidecar(
+            &dir,
+            SIDECAR_CHAINS,
+            &json!({ "chains": [ { "name": "打招呼", "steps": [] } ] }).to_string(),
+        )
+        .unwrap();
+        // 旧动作参数链
+        std::fs::write(
+            dir.join(PET_SIDE_DIR).join(SIDECAR_MOTION_CHAINS),
+            json!({ "motions": { "nod": { "loop": true, "steps": [] } }, "updatedAt": 7 })
+                .to_string(),
+        )
+        .unwrap();
+        assert!(
+            !dir.join(MODEL_PET_FILE).is_file(),
+            "起点没有 lunac.pet.json（模拟打开一个老模型目录）"
+        );
+
+        let chains = read_chains(&dir);
+        assert_eq!(chains.len(), 1, "旧 lunac.chains.json 要自动并进来");
+        assert_eq!(chains[0]["name"], json!("打招呼"));
+        let motion = read_motion_chains(&dir);
+        assert_eq!(motion["motions"]["nod"]["loop"], json!(true));
+        let hotkeys = read_hotkeys(&dir);
+        assert_eq!(hotkeys.len(), 1, "*.vtube.json 的热键要自动并进来：{hotkeys:?}");
+        assert_eq!(hotkeys[0]["keys"], json!("Ctrl+1"));
+
+        // 三段都真的落进了单文件。
+        let path = dir.join(MODEL_PET_FILE);
+        assert!(path.is_file(), "读入口必须自动生成 lunac.pet.json");
+        let pet: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(pet["hotkeys"][0]["keys"], json!("Ctrl+1"));
+        assert_eq!(pet["chains"][0]["name"], json!("打招呼"));
+        assert_eq!(pet["motionChains"]["motions"]["nod"]["loop"], json!(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 写热键 / 动作链 / 动作参数链都必须同步落盘 `lunac.pet.json`；
+    /// 清空成 `[]` 之后，就算旧 sidecar 被写回旧内容也**绝不复活**。
+    #[test]
+    fn writes_land_in_model_pet_file_and_clearing_never_resurrects_sidecars() {
+        let dir = temp_dir("model-pet-writes");
+        std::fs::create_dir_all(dir.join(PET_SIDE_DIR)).unwrap();
+        std::fs::write(
+            dir.join("keys.vtube.json"),
+            json!({ "Hotkeys": [ {
+                "Name": "挥手",
+                "Action": "TriggerAnimation",
+                "File": "motions/a.motion3.json",
+                "Triggers": { "Trigger1": "LeftControl", "Trigger2": "Key1" }
+            } ] })
+            .to_string(),
+        )
+        .unwrap();
+
+        // ① 写热键（public 入口：vtube 导入）⇒ `hotkeys` 必须进 lunac.pet.json。
+        assert_eq!(import_hotkeys_from_folder(&dir), 1);
+        let pet = read_model_pet(&dir);
+        assert_eq!(
+            pet["hotkeys"][0]["keys"],
+            json!("Ctrl+1"),
+            "热键必须落进 lunac.pet.json：{pet}"
+        );
+        // 整表开关也要落盘（它是最常走的写入口）。
+        assert!(set_all_hotkeys_enabled(&dir, true).is_ok());
+        let pet = read_model_pet(&dir);
+        assert_eq!(pet["hotkeys"][0]["enabled"], json!(true), "开关要进单文件");
+
+        // ② 动作链 / 动作参数链
+        write_chains(&dir, &[json!({ "name": "新链", "steps": [] })]).unwrap();
+        write_motion_chains(
+            &dir,
+            &json!({ "motions": { "nod": { "loop": true, "steps": [] } } }),
+        )
+        .unwrap();
+        let pet = read_model_pet(&dir);
+        assert_eq!(pet["chains"][0]["name"], json!("新链"), "动作链要进单文件：{pet}");
+        assert_eq!(
+            pet["motionChains"]["motions"]["nod"]["loop"],
+            json!(true),
+            "动作参数链要进单文件：{pet}"
+        );
+        assert_eq!(read_chains(&dir)[0]["name"], json!("新链"));
+        assert_eq!(read_motion_chains(&dir)["motions"]["nod"]["loop"], json!(true));
+
+        // ③ 全部清空成 `[]` / `{}`
+        std::fs::remove_file(dir.join("keys.vtube.json")).unwrap();
+        assert_eq!(import_hotkeys_from_folder(&dir), 0);
+        write_chains(&dir, &[]).unwrap();
+        write_motion_chains(&dir, &json!({ "motions": {} })).unwrap();
+
+        // 旧 sidecar 再被外部工具写回旧内容：pet.json 里已经有这一键 ⇒ 一律不复活。
+        write_sidecar(
+            &dir,
+            SIDECAR_CHAINS,
+            &json!({ "chains": [ { "name": "外部写回的旧链", "steps": [] } ] }).to_string(),
+        )
+        .unwrap();
+        write_sidecar(
+            &dir,
+            SIDECAR_HOTKEYS,
+            &json!({ "hotkeys": [ { "id": "zombie", "name": "僵尸热键", "keys": "Ctrl+F9" } ] })
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(PET_SIDE_DIR).join(SIDECAR_MOTION_CHAINS),
+            json!({ "motions": { "zombie": { "loop": true, "steps": [] } }, "updatedAt": 9 })
+                .to_string(),
+        )
+        .unwrap();
+
+        assert!(read_chains(&dir).is_empty(), "清空成 [] 不许复活 lunac.chains.json");
+        assert!(read_hotkeys(&dir).is_empty(), "清空成 [] 不许复活 lunac.hotkeys.json");
+        assert_eq!(
+            read_motion_chains(&dir)["motions"],
+            json!({}),
+            "清空成 {{}} 不许复活 lunac.motion-chains.json"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
