@@ -458,6 +458,21 @@ pub fn audit_cross_layer_closure(modified_files: &[PathBuf], cwd: &Path) -> Vec<
         });
     }
 
+    // (e) Rust 改动回归门禁提醒（Plan A · P1-A）：改了任意 `.rs` 就得跑一次后端快速门禁
+    //     —— `cargo check --tests -j 1` + `scripts/check-backend-gate.ps1`。
+    //
+    //     「本回合到底跑没跑过」只有调用方知道（它看得到工具入参里的命令字符串），所以
+    //     这里只负责「改过 .rs 就提一条」，`lib.rs` 在 `turn_ran_rust_gate` 时按 category
+    //     把这条滤掉 —— 与 `ui-gate-reminder` 完全同款的分工，函数签名不用加参数。
+    //     非阻塞：提醒补跑，不挡收口。
+    if let Some(rel) = files.iter().map(|(rel, _)| rel).find(|rel| rel.ends_with(".rs")) {
+        warnings.push(ClosureWarning {
+            category: "rust-gate-reminder",
+            file: rel.clone(),
+            message: "本回合改了 Rust 源码：请补跑 `cargo check --tests -j 1` 或 `scripts/check-backend-gate.ps1`（没跑过就等于没有回归证据）".to_string(),
+        });
+    }
+
     warnings
 }
 
@@ -731,6 +746,35 @@ mod tests {
         assert!(gate[0].message.contains("check:ui-gate"));
         // 提醒不是阻塞级：不能因此把收口挡下来。
         assert!(!has_blocking_warning(&w));
+    }
+
+    #[test]
+    fn rs_change_yields_non_blocking_rust_gate_reminder() {
+        let dir = tmp_dir("rust_gate");
+        let rs = write(
+            &dir,
+            "core-agent/src/protocol.rs",
+            "pub fn noop() {}\n",
+        );
+        let w = audit_cross_layer_closure(&[rs], &dir);
+        let gate: Vec<&ClosureWarning> = w
+            .iter()
+            .filter(|w| w.category == "rust-gate-reminder")
+            .collect();
+        assert_eq!(gate.len(), 1, "改了 .rs 必须提一条门禁提醒: {w:?}");
+        assert_eq!(gate[0].file, "core-agent/src/protocol.rs");
+        assert!(gate[0].message.contains("cargo check --tests"));
+        assert!(gate[0].message.contains("check-backend-gate"));
+        // 非阻塞：提醒补跑，不挡收口。
+        assert!(!has_blocking_warning(&w));
+
+        // 只改非 Rust 文件（文档）不得误报。
+        let md = write(&dir, "docs/note.md", "# 说明\n");
+        let w = audit_cross_layer_closure(&[md], &dir);
+        assert!(
+            !w.iter().any(|w| w.category == "rust-gate-reminder"),
+            "只改文档不该提醒跑 Rust 门禁: {w:?}"
+        );
     }
 
     #[test]

@@ -225,6 +225,10 @@ pub mod prompt_layout;
 // ② 跨层改动清单自查（`audit_cross_layer_closure` / `format_closure_audit_nudge`）。
 // 全部纯函数 + 只读扫描，可单测；接线见 `run_query` 里的两处插入点。
 pub mod quality_gates;
+// Plan A · P1-A（OpenAI/Anthropic 双协议适配）：把 OpenAI 兼容端点（DeepSeek /
+// OpenRouter / api.openai.com）接到同一条主循环上 —— 请求体转 OpenAI、SSE 帧翻译回
+// Anthropic 事件序列，下游解析零重复。默认路径（Anthropic `/v1/messages`）不经过这里。
+pub mod protocol;
 // M1（2026-12-08）：本地精确 Tokenizer（o200k_base / cl100k_base，OnceLock 惰性初始化）
 // 与在线校准器 / 预算探针。纯函数 + 纯内存，冷启动零开销。
 mod tokens;
@@ -3477,6 +3481,11 @@ impl SubagentUsage {
 struct Cfg {
     client: reqwest::blocking::Client,
     endpoint: String,
+    /// 端点的协议形态（Plan A · P1-A）：`AnthropicMessages` = 原生 `/v1/messages`
+    /// （默认，请求体与 SSE 解析**逐字节不变**）；`OpenAiChat` = OpenAI 兼容端点，
+    /// 请求体经 `protocol::anthropic_body_to_openai` 转换、SSE 帧经
+    /// `protocol::OpenAiStreamAdapter` 翻译回 Anthropic 事件序列。
+    protocol: protocol::ApiProtocol,
     token: String,
     /// 订阅式网关的附加请求头（占位符已替换，见 [`resolve_extra_headers`]）：
     /// `model_post` 逐条加上。空 Vec = 行为与改造前逐字节一致。
@@ -3542,6 +3551,30 @@ const SSE_MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 fn sse_block_index(ev: &Value) -> Option<usize> {
     let raw = ev.get("index").and_then(Value::as_u64).unwrap_or(0);
     usize::try_from(raw).ok().filter(|i| *i <= SSE_MAX_BLOCK_INDEX)
+}
+
+/// SSE 读线程里的一行 → 交给主循环的一到多行（Plan A · P1-A）。
+///
+/// `adapter = None`（**默认的 Anthropic 路径**）⇒ 原样返回这一行，主循环看到的字节
+/// 与改造前完全一致。`Some`（OpenAI 兼容端点）⇒ `data:` 载荷交给
+/// [`protocol::OpenAiStreamAdapter`] 翻译成 Anthropic 事件、再包回 `data: {...}` 行；
+/// 非 `data:` 行（`event:` / 空行 / 注释）整条丢掉（主循环本来也会跳过它们）。
+fn wire_lines(
+    adapter: Option<&mut protocol::OpenAiStreamAdapter>,
+    line: &str,
+) -> Vec<String> {
+    let Some(adapter) = adapter else {
+        return vec![line.to_string()];
+    };
+    let Some(data) = line.trim().strip_prefix("data:") else {
+        return Vec::new();
+    };
+    adapter
+        .feed_sse_data(data.trim())
+        .into_iter()
+        .filter_map(|ev| serde_json::to_string(&ev).ok())
+        .map(|s| format!("data: {s}"))
+        .collect()
 }
 
 /// 一次 SSE 请求的**流完整性**结论（纯函数，便于单测）。
@@ -3667,7 +3700,12 @@ impl Cfg {
             .filter(|s| !s.trim().is_empty())
             .ok_or("LUNAC_AGENT_MODEL is not set")?;
 
-        let endpoint = format!("{}/v1/messages", base.trim_end_matches('/'));
+        // 协议判定：`LUNAC_AGENT_PROVIDER` 显式声明优先，未声明则看 base_url
+        // （末尾 `/anthropic` / `api.openai.com` / `openrouter.ai` / `/v1/chat/completions`），
+        // 其余一律 Anthropic —— 老配置的行为 100% 不变。
+        let provider_env = std::env::var("LUNAC_AGENT_PROVIDER").ok();
+        let api_protocol = protocol::resolve_protocol(provider_env.as_deref(), &base);
+        let endpoint = protocol::build_endpoint(api_protocol, &base);
         let client = build_http_client(&endpoint, CONNECT_TIMEOUT_SECS, REQUEST_TIMEOUT_SECS)?;
 
         let extra_headers = resolve_extra_headers(&model, &base, &token);
@@ -3675,6 +3713,7 @@ impl Cfg {
         Ok(Self {
             client,
             endpoint,
+            protocol: api_protocol,
             token,
             extra_headers,
             model,
@@ -3704,6 +3743,7 @@ impl Cfg {
         Ok(Cfg {
             client,
             endpoint: self.endpoint.clone(),
+            protocol: self.protocol,
             token: self.token.clone(),
             extra_headers: self.extra_headers.clone(),
             model: self.model.clone(),
@@ -12194,6 +12234,9 @@ fn run_query(
     // `turn_closure_audited` 严格限一次。
     let mut turn_modified_files: Vec<PathBuf> = Vec::new();
     let mut turn_ran_ui_gate = false;
+    // Plan A · P1-A：本回合是否跑过后端回归门禁（`cargo check --tests` /
+    // `cargo test` / `check-backend-gate`）。跑过 ⇒ 不再提醒补跑（见跨层自查那处过滤）。
+    let mut turn_ran_rust_gate = false;
     let mut turn_closure_audited = false;
     // ── 外部依赖缓存空转（CMD-112）──────────────────────────────
     // 连续「本轮有工具调用命中了 `.cargo/registry` 之类缓存路径」且没写工作区文件的轮数；
@@ -12973,13 +13016,23 @@ fn run_query(
                 local_est.set(raw);
             }
 
+            // Plan A · P1-A：OpenAI 兼容端点必须发 OpenAI 请求体；Anthropic 路径
+            // **原样**发 `body`（`wire_body` 就是 `&body`），逐字节不变。
+            let openai_body: Option<Value> =
+                if cfg.protocol == protocol::ApiProtocol::OpenAiChat {
+                    Some(protocol::anthropic_body_to_openai(&body))
+                } else {
+                    None
+                };
+            let wire_body: &Value = openai_body.as_ref().unwrap_or(&body);
+
             let sent = send_with_header_timeout(
                 model_post(cfg)
                     .header("authorization", format!("Bearer {}", cfg.token))
                     .header("anthropic-version", "2023-06-01")
                     .header("content-type", "application/json")
                     .header("accept", "text/event-stream")
-                    .json(&body),
+                    .json(wire_body),
                 Duration::from_secs(HEADER_TIMEOUT_SECS),
             );
 
@@ -13269,10 +13322,19 @@ fn run_query(
         // 也要判死（恶意/损坏端点狂吐不含换行的字节，`Vec` 会一路涨）。
         let (raw_tx, raw_rx) = mpsc::channel::<Result<String, String>>();
         {
+            // Plan A · P1-A：把协议判定拍成一个 bool 再 move 进线程 —— `Cfg` 含 `Cell`
+            // 不是 `Sync`，`&Cfg` 进不了这条线程；而这个 bool 就是线程需要的全部信息。
+            let openai_stream = cfg.protocol == protocol::ApiProtocol::OpenAiChat;
             let mut reader = BufReader::new(resp);
             thread::spawn(move || {
                 let mut buf: Vec<u8> = Vec::new();
                 let mut chunk = [0u8; 8192];
+                // `None` = Anthropic 原生路径（行原样透传，逐字节不变）。
+                let mut adapter = if openai_stream {
+                    Some(protocol::OpenAiStreamAdapter::new())
+                } else {
+                    None
+                };
                 loop {
                     match reader.read(&mut chunk) {
                         Ok(0) => break, // EOF
@@ -13285,11 +13347,11 @@ fn run_query(
                                 if line.last() == Some(&b'\r') {
                                     line.pop();
                                 }
-                                if raw_tx
-                                    .send(Ok(String::from_utf8_lossy(&line).into_owned()))
-                                    .is_err()
-                                {
-                                    return; // 主线程已经放弃（超时 / 中断）
+                                let text = String::from_utf8_lossy(&line).into_owned();
+                                for out_line in wire_lines(adapter.as_mut(), &text) {
+                                    if raw_tx.send(Ok(out_line)).is_err() {
+                                        return; // 主线程已经放弃（超时 / 中断）
+                                    }
                                 }
                             }
                             if buf.len() > SSE_MAX_LINE_BYTES {
@@ -13308,6 +13370,15 @@ fn run_query(
                 // 收尾：缓冲区里剩下的半行也要交出去（正常都是空）
                 if !buf.is_empty() {
                     let _ = raw_tx.send(Ok(String::from_utf8_lossy(&buf).into_owned()));
+                }
+                // OpenAI 流在 EOF 时补一次收口：对端只发 finish_reason、不发 `[DONE]`
+                // 的形态下，没有这一步主循环会把完整回复判成「流被截断」。
+                if let Some(a) = adapter.as_mut() {
+                    for ev in a.finish_at_eof() {
+                        if let Ok(s) = serde_json::to_string(&ev) {
+                            let _ = raw_tx.send(Ok(format!("data: {s}")));
+                        }
+                    }
                 }
             });
         }
@@ -13946,14 +14017,14 @@ fn run_query(
                 );
                 // 本回合已经跑过 `check:ui-gate` 就不再提醒跑它（提醒本身是幂等的，
                 // 只是没必要往上下文里多塞一行）。
-                let audit: Vec<quality_gates::ClosureWarning> = if turn_ran_ui_gate {
-                    found
-                        .into_iter()
-                        .filter(|w| w.category != "ui-gate-reminder")
-                        .collect()
-                } else {
-                    found
-                };
+                // 同理：本回合已经跑过 Rust 门禁就不再提醒补跑（`rust-gate-reminder`）。
+                let audit: Vec<quality_gates::ClosureWarning> = found
+                    .into_iter()
+                    .filter(|w| {
+                        !(w.category == "ui-gate-reminder" && turn_ran_ui_gate)
+                            && !(w.category == "rust-gate-reminder" && turn_ran_rust_gate)
+                    })
+                    .collect();
                 let nudge = quality_gates::format_closure_audit_nudge(&audit);
                 if nudge.is_some() {
                     emit(json!({
@@ -14547,6 +14618,13 @@ fn run_query(
                     .unwrap_or("");
                 if cmd.contains("check:ui-gate") {
                     turn_ran_ui_gate = true;
+                }
+                // Plan A · P1-A：后端快速回归门禁的三种跑法都算「本回合跑过」。
+                if cmd.contains("cargo check --tests")
+                    || cmd.contains("cargo test")
+                    || cmd.contains("check-backend-gate")
+                {
+                    turn_ran_rust_gate = true;
                 }
             }
             // CMD-084 P0-1：`Agent` 完成时把子代理运行回合数 / 墙钟时间并进会话指标，
@@ -18463,6 +18541,8 @@ mod tests {
         Cfg {
             client: build_http_client(endpoint, 5, 5).expect("build test client"),
             endpoint: endpoint.to_string(),
+            // 单测路径一律走默认（Anthropic）—— 与生产默认值一致，逐字节不变。
+            protocol: protocol::ApiProtocol::AnthropicMessages,
             token: "test".to_string(),
             extra_headers: Vec::new(),
             model: "test-model".to_string(),
