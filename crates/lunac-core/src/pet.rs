@@ -2073,6 +2073,14 @@ pub fn migrate_model_pet(model_dir: &std::path::Path) -> Value {
             map.insert("motionChains".to_string(), motion_chains);
         }
     }
+    if !map.contains_key("idleMotions") {
+        // 「循环常驻」清单（旧 `lunac-live2d/lunac.ui.json` 的 `idleMotions`）也并进单文件：
+        // 用户口径是「换模型 = 拷走整个文件夹」，那份旧 sidecar 不该再是热键之外的漏网之鱼。
+        let idle = read_side_array(model_dir, SIDECAR_UI, "idleMotions");
+        if !idle.is_empty() {
+            map.insert("idleMotions".to_string(), Value::Array(idle));
+        }
+    }
     if !map.contains_key("pinnedParams") {
         let pins = read_params(model_dir);
         if !pins.is_empty() {
@@ -2102,6 +2110,16 @@ pub fn read_side_json(model_path: &str, kind: &str) -> String {
     let Some(name) = side_name(kind) else {
         return json!({ "ok": false, "error": "未知的旁挂文件类型" }).to_string();
     };
+    // 单文件 `lunac.pet.json` 已经是热键表 / 动作链的**权威读源**：旧侧车
+    // `lunac-live2d/lunac.hotkeys.json` 可能停在迁移时的空表 `{"hotkeys":[]}`，
+    // 直读它 = 控制台热键整表丢失（实机 31 条就是这么丢的）。任何调用方都得走这里。
+    if let Ok(dir) = pet_model_dir(model_path) {
+        let value = match kind {
+            "hotkeys" => json!({ "hotkeys": read_hotkeys(&dir) }),
+            _ => json!({ "chains": read_chains(&dir) }),
+        };
+        return json!({ "ok": true, "text": value.to_string() }).to_string();
+    }
     match read_side_file(model_path, name, "旁挂文件") {
         Ok(text) => json!({ "ok": true, "text": text }).to_string(),
         Err(e) => json!({ "ok": false, "error": e }).to_string(),
@@ -2443,7 +2461,14 @@ pub fn idle_motions(model_path: &str) -> Vec<String> {
         return Vec::new();
     };
     let mut out: Vec<String> = Vec::new();
-    for item in read_side_array(&dir, SIDECAR_UI, "idleMotions") {
+    // 权威读源是单文件 `lunac.pet.json` 的 `idleMotions`（`migrate_model_pet` 会把旧
+    // `lunac-live2d/lunac.ui.json` 并进来）；这一键**不存在**才回落旧 sidecar。
+    let pet = migrate_model_pet(&dir);
+    let items = match pet.get("idleMotions").and_then(Value::as_array) {
+        Some(items) => items.clone(),
+        None => read_side_array(&dir, SIDECAR_UI, "idleMotions"),
+    };
+    for item in items {
         let Some(name) = item.as_str().map(str::trim).filter(|v| !v.is_empty()) else {
             continue;
         };
@@ -2508,6 +2533,11 @@ pub fn set_idle_motion_json(model_path: &str, name: &str, on: bool) -> String {
     }
     let payload = json!({ "idleMotions": list, "updatedAt": now_millis() }).to_string();
     if let Err(e) = write_sidecar(&dir, SIDECAR_UI, &payload) {
+        return json!({ "ok": false, "error": e }).to_string();
+    }
+    // 单文件 `lunac.pet.json` 同步（权威读源）：只写旧 sidecar 的话，下次读到的
+    // 还是单文件里那份旧清单，「循环常驻」开关勾了等于没勾。
+    if let Err(e) = write_model_pet(&dir, &json!({ "idleMotions": list })) {
         return json!({ "ok": false, "error": e }).to_string();
     }
     json!({ "ok": true, "idleMotions": list }).to_string()
@@ -3214,6 +3244,15 @@ fn notify_window(msg: u32, wparam: usize) {
     }
     #[cfg(not(windows))]
     let _ = (msg, wparam);
+}
+
+/// 通知显示窗线程重新注册系统热键（`lunac.pet.json` 落盘后调用）。
+///
+/// `RegisterHotKey` 绑在显示窗线程的消息队列上，跨线程直调静默失败 —— 这里只投消息。
+/// daemon 的 `POST /api/pet/hotkeys` 改成只写 `lunac.pet.json` 之后，它必须自己发这条，
+/// 否则新录的热键要重启桌宠才生效。
+pub fn notify_hotkeys_reload() {
+    notify_window(WM_PET_RELOAD_HOTKEYS, 0);
 }
 
 /// 鼠标钩子命中「Alt+右键」时由 `mouse_hook` 的消息泵线程调用（窗口线程会换来
@@ -9077,6 +9116,54 @@ mod tests {
         assert_eq!(pet["hotkeys"][0]["keys"], json!("Ctrl+1"));
         assert_eq!(pet["chains"][0]["name"], json!("打招呼"));
         assert_eq!(pet["motionChains"]["motions"]["nod"]["loop"], json!(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 旧 `lunac.ui.json` 的 `idleMotions` 也要并进单文件；`read_side_json` 必须直读
+    /// `lunac.pet.json`（旧热键侧车停在空表时也不许把热键读丢）。
+    #[test]
+    fn idle_motions_migrate_and_read_side_json_prefers_model_pet_file() {
+        let dir = temp_dir("model-pet-idle");
+        std::fs::create_dir_all(dir.join(PET_SIDE_DIR)).unwrap();
+        let model = dir.join("m.model3.json");
+        std::fs::write(&model, r#"{"Version":3,"FileReferences":{}}"#).unwrap();
+        write_sidecar(
+            &dir,
+            SIDECAR_UI,
+            &json!({ "idleMotions": ["wave", "idle"] }).to_string(),
+        )
+        .unwrap();
+        write_sidecar(&dir, SIDECAR_HOTKEYS, r#"{"hotkeys":[]}"#).unwrap();
+        write_model_pet(
+            &dir,
+            &json!({ "hotkeys": [
+                { "id": "hk-1", "keys": "Ctrl+Alt+1", "actionType": "motion", "name": "wave", "enabled": true },
+                { "id": "hk-2", "keys": "Ctrl+Alt+2", "actionType": "chat", "name": "", "enabled": false }
+            ] }),
+        )
+        .unwrap();
+
+        assert_eq!(
+            idle_motions(&model.to_string_lossy()),
+            vec!["wave".to_string(), "idle".to_string()]
+        );
+        let pet = read_model_pet(&dir);
+        assert_eq!(
+            pet["idleMotions"],
+            json!(["wave", "idle"]),
+            "旧 lunac.ui.json 的 idleMotions 要并进单文件：{pet}"
+        );
+
+        let raw = read_side_json(&model.to_string_lossy(), "hotkeys");
+        let value: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(value["ok"], json!(true), "{value}");
+        let text: Value = serde_json::from_str(value["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            text["hotkeys"].as_array().map(Vec::len),
+            Some(2),
+            "read_side_json 必须读 lunac.pet.json，不许读空的旧侧车：{value}"
+        );
+        assert_eq!(text["hotkeys"][0]["keys"], json!("Ctrl+Alt+1"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

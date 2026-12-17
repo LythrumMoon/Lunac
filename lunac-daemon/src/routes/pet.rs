@@ -263,7 +263,11 @@ fn status(root: &Path) -> Response {
             info,
             json_value(pet::motion_files_json(&model)),
             json_value(pet::exp3_files_json(&model)),
-            json_value(pet::read_side_json(&model, "hotkeys")),
+            // 只认 `lunac.pet.json`（旧 `lunac-live2d/lunac.hotkeys.json` 可能停在空的
+            // `{"hotkeys":[]}`，读它 = 控制台热键整表丢失）。
+            dir.as_ref()
+                .map(|dir| Value::Array(pet::read_hotkeys(dir)))
+                .unwrap_or_else(|| json!([])),
             chains,
             params,
             aliases,
@@ -481,7 +485,12 @@ fn physics_outputs(root: &Path) -> Response {
 
 fn hotkeys_get(root: &Path) -> Response {
     let cfg = pet::load_config(root);
-    json_response(pet::read_side_json(&cfg.model, "hotkeys"))
+    // 权威读源是模型目录的 `lunac.pet.json`：以前的 `read_side_json` 读的是旧侧车
+    // `lunac-live2d/lunac.hotkeys.json`，实机上那份停在 `{"hotkeys":[]}` —— 31 条热键全被无视。
+    let hotkeys = model_dir(&cfg)
+        .map(|dir| pet::read_hotkeys(&dir))
+        .unwrap_or_default();
+    Response::ok(json!({ "ok": true, "hotkeys": hotkeys }))
 }
 
 fn hotkeys_post(root: &Path, body: &[u8]) -> Response {
@@ -489,13 +498,25 @@ fn hotkeys_post(root: &Path, body: &[u8]) -> Response {
         Ok(value) => value,
         Err(error) => return Response::error("400 Bad Request", error),
     };
-    let text = if value.is_array() {
-        json!({ "hotkeys": value }).to_string()
-    } else {
-        value.to_string()
-    };
     let cfg = pet::load_config(root);
-    json_response(pet::write_side_json(&cfg.model, "hotkeys", &text))
+    let Some(dir) = model_dir(&cfg) else {
+        return Response::ok(json!({ "ok": false, "error": "模型为空或不存在" }));
+    };
+    // 两种 body 都收：直接一个数组，或 `{ "hotkeys": [...] }`。
+    let raw = if value.is_array() {
+        value
+    } else {
+        value.get("hotkeys").cloned().unwrap_or_else(|| json!([]))
+    };
+    let normalized = pet::normalize_hotkeys(Some(&raw));
+    // 直写 `lunac.pet.json`（不再写旧 sidecar）：读侧只认这一个文件，两边不同步就「存了丢」。
+    match pet::write_model_pet(&dir, &json!({ "hotkeys": normalized })) {
+        Ok(()) => {
+            pet::notify_hotkeys_reload();
+            Response::ok(json!({ "ok": true, "hotkeys": normalized }))
+        }
+        Err(error) => Response::error("500 Internal Server Error", error),
+    }
 }
 
 fn exp3_get(root: &Path) -> Response {
@@ -619,13 +640,22 @@ fn motion_idle(root: &Path, body: &[u8]) -> Response {
 
 fn chains_get(root: &Path) -> Response {
     let cfg = pet::load_config(root);
-    let chains = model_dir(&cfg)
-        .map(|dir| pet::read_motion_chains(&dir))
+    let dir = model_dir(&cfg);
+    // 前端（`PetConsole.tsx`）同时读 `chains`（动作链整表）与 `motions`（每个动作的
+    // 参数链），以前漏了 `chains` —— 控制台「动作链」一栏永远是空的。
+    let chains = dir
+        .as_ref()
+        .map(|dir| pet::read_chains(dir))
+        .unwrap_or_default();
+    let motion_chains = dir
+        .as_ref()
+        .map(|dir| pet::read_motion_chains(dir))
         .unwrap_or_else(|| json!({ "motions": {}, "updatedAt": 0 }));
     Response::ok(json!({
         "ok": true,
-        "motions": chains.get("motions").cloned().unwrap_or_else(|| json!({})),
-        "updatedAt": chains.get("updatedAt").cloned().unwrap_or(json!(0)),
+        "chains": chains,
+        "motions": motion_chains.get("motions").cloned().unwrap_or_else(|| json!({})),
+        "updatedAt": motion_chains.get("updatedAt").cloned().unwrap_or(json!(0)),
     }))
 }
 
@@ -638,10 +668,18 @@ fn chains_post(root: &Path, body: &[u8]) -> Response {
     let Some(dir) = model_dir(&cfg) else {
         return Response::ok(json!({ "ok": false, "error": "模型为空或不存在" }));
     };
-    match pet::write_motion_chains(&dir, &Value::Object(obj)) {
-        Ok(()) => Response::ok(json!({ "ok": true })),
-        Err(error) => Response::error("500 Internal Server Error", error),
+    // 一份 body 可能同时带两张表：`chains`（动作链整表）与 `motions`（每个动作的参数链）。
+    if let Some(chains) = obj.get("chains").and_then(Value::as_array) {
+        if let Err(error) = pet::write_chains(&dir, chains) {
+            return Response::error("500 Internal Server Error", error);
+        }
     }
+    if obj.get("motions").is_some_and(Value::is_object) {
+        if let Err(error) = pet::write_motion_chains(&dir, &Value::Object(obj.clone())) {
+            return Response::error("500 Internal Server Error", error);
+        }
+    }
+    Response::ok(json!({ "ok": true }))
 }
 
 // ── proactive / voice / persona ─────────────────────────────────
@@ -1298,6 +1336,85 @@ mod tests {
             pet::load_config(&root).model,
             model_path.to_string_lossy().as_ref()
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// 实机根因回归：模型目录的 `lunac.pet.json` 有热键，旧侧车
+    /// `lunac-live2d/lunac.hotkeys.json` 停在空的 `{"hotkeys":[]}` —— 三条路由都必须只认单文件。
+    #[test]
+    fn hotkeys_and_chains_routes_read_and_write_lunac_pet_json() {
+        let root = temp_root("model-pet-routes");
+        let dir = root.join("Live2dbase").join("fox");
+        std::fs::create_dir_all(dir.join("lunac-live2d")).unwrap();
+        let model_path = dir.join("fox.model3.json");
+        std::fs::write(
+            &model_path,
+            r#"{"Version":3,"FileReferences":{"Moc":"fox.moc3","Textures":[],"Motions":{}}}"#,
+        )
+        .unwrap();
+        let legacy = dir.join("lunac-live2d").join("lunac.hotkeys.json");
+        std::fs::write(&legacy, r#"{"hotkeys":[]}"#).unwrap();
+        std::fs::write(
+            dir.join("lunac.pet.json"),
+            json!({
+                "schemaVersion": 1,
+                "hotkeys": [
+                    { "id": "hk-1", "keys": "Ctrl+Alt+1", "actionType": "motion", "name": "wave", "enabled": true },
+                    { "id": "hk-2", "keys": "Ctrl+Alt+2", "actionType": "chat", "name": "", "enabled": false }
+                ],
+                "chains": [ { "name": "打招呼", "steps": [] } ],
+                "motionChains": { "motions": { "wave": { "loop": true, "steps": [] } }, "updatedAt": 7 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let body = json!({ "model": dir.to_string_lossy() }).to_string();
+        let response = dispatch(&root, "POST", "config", "/api/pet/config", body.as_bytes());
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+
+        // GET /api/pet/hotkeys：旧侧车是空表，必须返回 lunac.pet.json 里那两条。
+        let response = dispatch(&root, "GET", "hotkeys", "/api/pet/hotkeys", b"");
+        let value: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(value["ok"], true, "{}", response.body);
+        assert_eq!(
+            value["hotkeys"].as_array().map(Vec::len),
+            Some(2),
+            "{}",
+            response.body
+        );
+        assert_eq!(value["hotkeys"][0]["keys"], "Ctrl+Alt+1");
+
+        // POST /api/pet/hotkeys：落盘 lunac.pet.json，旧侧车一个字节都不许动。
+        let posted = dispatch(
+            &root,
+            "POST",
+            "hotkeys",
+            "/api/pet/hotkeys",
+            br#"[{"keys":"Ctrl+Shift+K","actionType":"motion","name":"wave"}]"#,
+        );
+        assert_eq!(posted.status, "200 OK", "{}", posted.body);
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("lunac.pet.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["hotkeys"].as_array().map(Vec::len), Some(1), "{saved}");
+        assert_eq!(saved["hotkeys"][0]["keys"], "Ctrl+Shift+K");
+        assert_eq!(
+            saved["chains"][0]["name"], "打招呼",
+            "写热键不许把别的段冲掉：{saved}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&legacy).unwrap(),
+            r#"{"hotkeys":[]}"#,
+            "旧侧车不得再被写"
+        );
+
+        // GET /api/pet/chains：`chains` 数组与 `motions` 对象都要有。
+        let response = dispatch(&root, "GET", "chains", "/api/pet/chains", b"");
+        let value: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(value["ok"], true, "{}", response.body);
+        assert_eq!(value["chains"][0]["name"], "打招呼", "{}", response.body);
+        assert_eq!(value["motions"]["wave"]["loop"], true, "{}", response.body);
+        assert_eq!(value["updatedAt"], 7, "{}", response.body);
         let _ = std::fs::remove_dir_all(root);
     }
 
