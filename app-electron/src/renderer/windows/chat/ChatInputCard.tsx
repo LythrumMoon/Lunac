@@ -7,7 +7,16 @@
  * opens the same v2 centered card inside the chat column.
  */
 
-import { useEffect, useMemo, useState, type DragEvent, type ReactNode } from "react";
+import {
+  Fragment,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+  type HTMLAttributes,
+  type ReactNode,
+} from "react";
 
 export type ThinkingEffort = "off" | "low" | "medium" | "high";
 export type RunMode = "manual" | "allowlist" | "auto";
@@ -261,6 +270,231 @@ export function replaceInlineReference(text: string, index: number, replacement:
 /** Drop the nth inline reference token entirely. */
 export function removeInlineReference(text: string, index: number): string {
   return replaceInlineReference(text, index, "");
+}
+
+/* ------------------------------------------------------------------ */
+/* 内联编辑器：正文 DOM ↔ value 序列化、光标坐标与光标处插入            */
+/* ------------------------------------------------------------------ */
+
+/** 正文里一枚芯片的标记属性；序列化时整块还原成一枚 `[[ref]]` 令牌。 */
+const INLINE_REF_ATTR = "data-inline-ref";
+const INLINE_REF_EXCERPT_ATTR = "data-ref-excerpt";
+
+interface InlineEditorSpan {
+  node: Node;
+  /** 该片段在序列化字符串里的起止偏移。 */
+  start: number;
+  end: number;
+  /** 序列化后的文本：文本节点是原文，芯片是整枚令牌，`<br>` 是换行。 */
+  text: string;
+}
+
+/**
+ * 把正文编辑区按文档顺序拆成「文本 / 芯片 / 换行」片段，并同步算出每个片段
+ * 在 `value` 里的偏移。浏览器拆开的多个文本节点自然首尾相接。
+ */
+function inlineEditorSpans(root: Node): InlineEditorSpan[] {
+  const spans: InlineEditorSpan[] = [];
+  let cursor = 0;
+  const push = (node: Node, text: string) => {
+    spans.push({ node, start: cursor, end: cursor + text.length, text });
+    cursor += text.length;
+  };
+  const walk = (parent: Node) => {
+    for (const child of Array.from(parent.childNodes)) {
+      if (child.nodeType === Node.TEXT_NODE) {
+        push(child, (child as Text).data);
+        continue;
+      }
+      if (child.nodeType !== Node.ELEMENT_NODE) {
+        continue;
+      }
+      const element = child as HTMLElement;
+      const excerpt = element.getAttribute(INLINE_REF_EXCERPT_ATTR);
+      if (element.hasAttribute(INLINE_REF_ATTR) && excerpt !== null) {
+        // 芯片整体不可拆分；它内部悬浮的编辑小窗不参与序列化。
+        push(element, inlineReferenceToken(excerpt));
+        continue;
+      }
+      if (element.tagName === "BR") {
+        push(element, "\n");
+        continue;
+      }
+      walk(element);
+    }
+  };
+  walk(root);
+  return spans;
+}
+
+/** 把正文编辑区的 DOM 还原成 `value`（芯片还原成 `[[ref]]…[[/ref]]` 令牌）。 */
+export function serializeInlineEditor(root: Node): string {
+  return inlineEditorSpans(root)
+    .map((span) => span.text)
+    .join("");
+}
+
+/** 光标当前在 `value` 里的偏移；光标不在正文里（或落进芯片）时返回 `null`。 */
+export function caretOffsetInEditor(root: HTMLElement): number | null {
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0) {
+    return null;
+  }
+  const range = selection.getRangeAt(0);
+  const container = range.startContainer;
+  if (container !== root && !root.contains(container)) {
+    return null;
+  }
+  const host =
+    container.nodeType === Node.ELEMENT_NODE
+      ? (container as Element)
+      : container.parentElement;
+  if (host?.closest(`[${INLINE_REF_ATTR}]`)) {
+    return null;
+  }
+  const probe = document.createRange();
+  probe.selectNodeContents(root);
+  probe.setEnd(range.startContainer, range.startOffset);
+  return serializeInlineEditor(probe.cloneContents()).length;
+}
+
+/** 把光标放回 `value` 偏移对应的位置（正文被外部改写后重建 DOM 时用）。 */
+export function restoreCaretInEditor(root: HTMLElement, offset: number): void {
+  const selection = window.getSelection();
+  if (!selection) {
+    return;
+  }
+  const place = (node: Node, position: number) => {
+    try {
+      selection.collapse(node, position);
+    } catch {
+      // 已分离的节点 / 不支持选区的主机环境。
+    }
+  };
+  const spans = inlineEditorSpans(root);
+  const target = Math.max(0, Math.trunc(offset));
+  for (const span of spans) {
+    if (target > span.end) {
+      continue;
+    }
+    if (span.node.nodeType === Node.TEXT_NODE) {
+      place(span.node, Math.max(0, target - span.start));
+      return;
+    }
+    // 芯片与换行都是原子片段：光标只能落在它们前后。
+    const parent = span.node.parentNode;
+    if (!parent) {
+      continue;
+    }
+    const index = Array.from(parent.childNodes).indexOf(span.node as ChildNode);
+    place(parent, target <= span.start ? index : index + 1);
+    return;
+  }
+  const last = spans[spans.length - 1];
+  if (last && last.node.nodeType === Node.TEXT_NODE) {
+    place(last.node, (last.node as Text).data.length);
+    return;
+  }
+  place(root, root.childNodes.length);
+}
+
+/**
+ * 记忆正文光标：编辑器每次位置变动都记下「光标在 `value` 里的偏移」，
+ * 划词「引用 Ctrl+L」因此直接插在用户正在写的位置，而不是永远追加到末尾。
+ */
+let composerCaret: number | null = null;
+
+export function rememberComposerCaret(offset: number | null): void {
+  composerCaret = offset;
+}
+
+/** 在正文当前光标处插入一枚内联引用令牌（光标缺失或越界时退到末尾）。 */
+export function insertInlineReferenceAtCaret(
+  value: string,
+  token: string,
+  caret: number | null = composerCaret,
+): string {
+  if (!token) {
+    return value;
+  }
+  const raw = caret === null || !Number.isFinite(caret) ? value.length : caret;
+  const at = Math.max(0, Math.min(value.length, Math.trunc(raw)));
+  const head = value.slice(0, at);
+  const tail = value.slice(at);
+  const before = head.length > 0 && !/\s$/.test(head) ? " " : "";
+  const after = tail.length > 0 && !/^\s/.test(tail) ? " " : "";
+  return `${head}${before}${token}${after}${tail}`;
+}
+
+/** 在光标处插入纯文本（`Shift+Enter` 换行 / 纯文本粘贴），不引入外部富文本。 */
+function insertPlainTextAtCaret(root: HTMLElement, text: string): boolean {
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0) {
+    return false;
+  }
+  const range = selection.getRangeAt(0);
+  if (!root.contains(range.commonAncestorContainer)) {
+    return false;
+  }
+  const host =
+    range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+      ? (range.commonAncestorContainer as Element)
+      : range.commonAncestorContainer.parentElement;
+  if (host?.closest(`[${INLINE_REF_ATTR}]`)) {
+    return false;
+  }
+  range.deleteContents();
+  const node = document.createTextNode(text);
+  range.insertNode(node);
+  const after = document.createRange();
+  after.setStart(node, text.length);
+  after.collapse(true);
+  selection.removeAllRanges();
+  selection.addRange(after);
+  return true;
+}
+
+/**
+ * 光标紧贴一枚芯片右侧时返回它的令牌区间（`Backspace` 整枚删掉，
+ * 而不是让浏览器吃掉半个不可编辑节点）。
+ */
+function chipSpanBehindCaret(root: HTMLElement): { start: number; end: number } | null {
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0) {
+    return null;
+  }
+  const range = selection.getRangeAt(0);
+  if (!range.collapsed || !root.contains(range.startContainer)) {
+    return null;
+  }
+  const container = range.startContainer;
+  let chip: HTMLElement | null = null;
+  if (container.nodeType === Node.TEXT_NODE) {
+    if (range.startOffset > 0) {
+      return null;
+    }
+    let prev: Node | null = container.previousSibling;
+    while (prev && prev.nodeType === Node.TEXT_NODE && !(prev as Text).data) {
+      prev = prev.previousSibling;
+    }
+    chip =
+      prev && prev.nodeType === Node.ELEMENT_NODE && (prev as HTMLElement).hasAttribute(INLINE_REF_ATTR)
+        ? (prev as HTMLElement)
+        : null;
+  } else if (container.nodeType === Node.ELEMENT_NODE && range.startOffset > 0) {
+    const before = container.childNodes[range.startOffset - 1] ?? null;
+    chip =
+      before &&
+      before.nodeType === Node.ELEMENT_NODE &&
+      (before as HTMLElement).hasAttribute(INLINE_REF_ATTR)
+        ? (before as HTMLElement)
+        : null;
+  }
+  if (!chip) {
+    return null;
+  }
+  const span = inlineEditorSpans(root).find((item) => item.node === chip);
+  return span ? { start: span.start, end: span.end } : null;
 }
 
 /** Chip label keeps the passage readable but short; the excerpt itself is kept whole. */
@@ -1214,8 +1448,12 @@ export function InlineReferenceChip({
   return (
     <span
       className="lunac-inline-ref"
+      data-inline-ref="true"
+      data-ref-excerpt={excerpt}
       data-editing={editing ? "true" : "false"}
       data-open={open ? "true" : "false"}
+      contentEditable={false}
+      suppressContentEditableWarning
       onMouseEnter={() => setHover(true)}
       onMouseLeave={() => setHover(false)}
     >
@@ -1421,14 +1659,75 @@ export function ChatInputCard({
   const [usagePopoverOpen, setUsagePopoverOpen] = useState(false);
   const slashMatches = useMemo(() => matchSlashCommands(value), [value]);
   const palette = useMemo(() => findSlashPalette(value), [value]);
-  // Inline references travel inside the value; the chip row mirrors them.
-  const inlineRefs = useMemo(() => inlineReferencesOf(value), [value]);
+  /**
+   * 2.5-A：正文区是 contentEditable 富文本，文字与代码蓝 `@` 芯片同行混排。
+   * `[[ref]]…[[/ref]]` 令牌只活在 `value` 里，界面上永远看不到裸标记。
+   */
+  const editorRef = useRef<HTMLDivElement | null>(null);
+  const [rendered, setRendered] = useState(value);
+  const [editorEpoch, setEditorEpoch] = useState(0);
   const [editingRef, setEditingRef] = useState<number | null>(null);
+  /**
+   * 当前 DOM 里那份正文对应的 `value`：初始就是挂载值，之后每次用户输入都由
+   * 我们序列化后写回。父级回声与它相等 → 不重建，光标因此不跳。
+   */
+  const typedValue = useRef<string | null>(value);
+  /** 重建 DOM 之后要把光标放回的偏移（整枚删芯片时用）。 */
+  const pendingCaret = useRef<number | null>(null);
+  const composing = useRef(false);
+  const editorFocused = useRef(false);
+  const renderedSegments = useMemo(() => splitInlineReferences(rendered), [rendered]);
+  /** 每个正文段落在引用序号里的下标：只有 ref 段落有值，其余是 -1。 */
+  const refOrdinals = useMemo(() => {
+    let ordinal = 0;
+    return renderedSegments.map((segment) => (segment.kind === "ref" ? ordinal++ : -1));
+  }, [renderedSegments]);
+  const inlineRefCount = renderedSegments.filter(
+    (segment) => segment.kind === "ref",
+  ).length;
+
   useEffect(() => {
-    if (editingRef !== null && editingRef >= inlineRefs.length) {
+    if (editingRef !== null && editingRef >= inlineRefCount) {
       setEditingRef(null);
     }
-  }, [editingRef, inlineRefs.length]);
+  }, [editingRef, inlineRefCount]);
+
+  // 只有「正文被外部改写」才重建编辑区；用户打字时 DOM 归浏览器所有。
+  useEffect(() => {
+    if (value === typedValue.current) {
+      return;
+    }
+    typedValue.current = value;
+    setRendered(value);
+    setEditorEpoch((epoch) => epoch + 1);
+  }, [value]);
+
+  useEffect(() => {
+    const editor = editorRef.current;
+    const pending = pendingCaret.current;
+    pendingCaret.current = null;
+    if (!editor || !editorFocused.current) {
+      return;
+    }
+    editor.focus();
+    restoreCaretInEditor(editor, pending ?? serializeInlineEditor(editor).length);
+  }, [editorEpoch]);
+
+  useEffect(() => {
+    const onSelectionChange = () => {
+      const editor = editorRef.current;
+      if (!editor || !editor.contains(window.getSelection()?.anchorNode ?? null)) {
+        return;
+      }
+      rememberComposerCaret(caretOffsetInEditor(editor));
+    };
+    document.addEventListener("selectionchange", onSelectionChange);
+    return () => {
+      document.removeEventListener("selectionchange", onSelectionChange);
+      rememberComposerCaret(null);
+    };
+  }, []);
+
   const slashStart = palette?.start ?? 0;
   const persona = personas.find((item) => item.id === activePersonaId);
   const model = models.find((item) => item.id === activeModelId);
@@ -1481,6 +1780,34 @@ export function ChatInputCard({
         onAttachFiles(added);
       }
     });
+  };
+
+  /** 把正文 DOM 序列化回 `value` 并通知父级，同时记住光标位置。 */
+  const syncFromEditor = () => {
+    const editor = editorRef.current;
+    if (!editor) {
+      return;
+    }
+    rememberComposerCaret(caretOffsetInEditor(editor));
+    const next = serializeInlineEditor(editor);
+    if (next === value) {
+      return;
+    }
+    typedValue.current = next;
+    onChange(next);
+  };
+
+  const rememberCaret = () => {
+    const editor = editorRef.current;
+    if (editor) {
+      rememberComposerCaret(caretOffsetInEditor(editor));
+    }
+  };
+
+  /** 就地改写 / 转正文 / 移除第 `index` 枚引用令牌。 */
+  const replaceRef = (index: number, replacement: string) => {
+    onChange(replaceInlineReference(value, index, replacement));
+    setEditingRef(null);
   };
 
   return (
@@ -1698,33 +2025,6 @@ export function ChatInputCard({
         </div>
       ) : null}
 
-      {inlineRefs.length > 0 ? (
-        <div className="lunac-input-card__inlinerefs" data-testid="composer-inline-refs">
-          {inlineRefs.map((excerpt, index) => (
-            <InlineReferenceChip
-              key={`${index}:${excerpt}`}
-              excerpt={excerpt}
-              editing={editingRef === index}
-              onOpen={() => setEditingRef(editingRef === index ? null : index)}
-              onEdit={(next) => {
-                const replacement = next.trim() ? inlineReferenceToken(next) : "";
-                onChange(replaceInlineReference(value, index, replacement));
-                setEditingRef(null);
-              }}
-              onToBody={() => {
-                onChange(replaceInlineReference(value, index, excerpt));
-                setEditingRef(null);
-              }}
-              onDelete={() => {
-                onChange(removeInlineReference(value, index));
-                setEditingRef(null);
-              }}
-              onClose={() => setEditingRef(null)}
-            />
-          ))}
-        </div>
-      ) : null}
-
       {slashMatches.length > 0 ? (
         <div className="lunac-input-card__slash" role="listbox" aria-label="斜杠命令">
           {slashMatches.map((command) => {
@@ -1744,56 +2044,111 @@ export function ChatInputCard({
         </div>
       ) : null}
 
-      <textarea
-        className="lunac-input-card__textarea"
+      <div
+        key={editorEpoch}
+        ref={editorRef}
+        className="lunac-input-card__editor"
+        role="textbox"
         aria-label="消息"
-        rows={minLines}
-        value={value}
-        placeholder="随便问..."
-        onChange={(event) => onChange(event.target.value)}
+        aria-multiline="true"
+        tabIndex={0}
+        contentEditable
+        suppressContentEditableWarning
+        data-testid="composer-editor"
+        data-placeholder="随便问..."
+        data-empty={value.trim().length > 0 ? "false" : "true"}
+        {...({ rows: minLines } as unknown as HTMLAttributes<HTMLDivElement>)}
+        onInput={() => {
+          // 输入法候选还没上屏时不回写，避免打断拼写。
+          if (!composing.current) {
+            syncFromEditor();
+          }
+        }}
+        onCompositionStart={() => {
+          composing.current = true;
+        }}
+        onCompositionEnd={() => {
+          composing.current = false;
+          syncFromEditor();
+        }}
+        onFocus={() => {
+          editorFocused.current = true;
+        }}
+        onBlur={() => {
+          editorFocused.current = false;
+        }}
+        onMouseUp={rememberCaret}
+        onKeyUp={rememberCaret}
         onPaste={(event) => {
           const files = filesFromClipboard(event.clipboardData);
-          if (files.length === 0) {
+          if (files.length > 0) {
+            event.stopPropagation();
+            event.preventDefault();
+            ingestFiles(files);
             return;
           }
-          event.stopPropagation();
+          // 纯文本一律按纯文本插入：外部富文本不许把样式带进正文。
+          const text = event.clipboardData?.getData?.("text/plain");
+          if (typeof text !== "string") {
+            return;
+          }
           event.preventDefault();
-          ingestFiles(files);
+          const editor = editorRef.current;
+          if (editor && insertPlainTextAtCaret(editor, text)) {
+            syncFromEditor();
+          }
         }}
         onKeyDown={(event) => {
           if (event.key === "Backspace" && !event.shiftKey) {
-            const target = event.currentTarget;
-            const end = target.selectionStart ?? target.selectionEnd ?? -1;
-            if (
-              end >= 0 &&
-              end === (target.selectionEnd ?? end) &&
-              value.slice(end - INLINE_REFERENCE_CLOSE.length, end) === INLINE_REFERENCE_CLOSE
-            ) {
-              // Caret right after an inline reference: Backspace drops the whole
-              // block instead of eating one bracket at a time.
-              const head = value.slice(0, end);
-              const open = head.lastIndexOf(INLINE_REFERENCE_OPEN);
-              if (open >= 0) {
-                event.preventDefault();
-                const next = `${value.slice(0, open)}${value.slice(end)}`;
-                onChange(next);
-                window.setTimeout(() => {
-                  try {
-                    target.setSelectionRange(open, open);
-                  } catch {
-                    // Detached inputs (jsdom) cannot restore the caret.
-                  }
-                }, 0);
-                return;
-              }
+            const editor = editorRef.current;
+            const span = editor ? chipSpanBehindCaret(editor) : null;
+            if (editor && span) {
+              // 光标紧贴芯片右侧：Backspace 整枚删掉引用，而不是半个节点。
+              event.preventDefault();
+              const current = serializeInlineEditor(editor);
+              pendingCaret.current = span.start;
+              onChange(`${current.slice(0, span.start)}${current.slice(span.end)}`);
+              return;
             }
           }
-          if (event.key === "Enter" && !event.shiftKey) {
+          if (event.key === "Enter") {
+            // 输入法候选上屏中的回车是「确认候选」，不是发送。
+            if (composing.current || event.nativeEvent.isComposing) {
+              return;
+            }
             event.preventDefault();
+            if (event.shiftKey) {
+              const editor = editorRef.current;
+              if (editor && insertPlainTextAtCaret(editor, "\n")) {
+                syncFromEditor();
+              }
+              return;
+            }
             send();
           }
         }}
-      />
+      >
+        {renderedSegments.map((segment, index) =>
+          segment.kind === "text" ? (
+            <Fragment key={`text-${index}`}>{segment.text}</Fragment>
+          ) : (
+            <InlineReferenceChip
+              key={`ref-${index}:${segment.excerpt}`}
+              excerpt={segment.excerpt}
+              editing={editingRef === refOrdinals[index]}
+              onOpen={() =>
+                setEditingRef(editingRef === refOrdinals[index] ? null : refOrdinals[index])
+              }
+              onEdit={(next) =>
+                replaceRef(refOrdinals[index], next.trim() ? inlineReferenceToken(next) : "")
+              }
+              onToBody={() => replaceRef(refOrdinals[index], segment.excerpt)}
+              onDelete={() => replaceRef(refOrdinals[index], "")}
+              onClose={() => setEditingRef(null)}
+            />
+          ),
+        )}
+      </div>
 
       <div
         className="lunac-input-card__dualslot"

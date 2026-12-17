@@ -523,6 +523,72 @@ describe("selfSourceUpdate · 一键编译并热推", () => {
     expect(await relaunchAfterSelfUpdate(receipt, { ...deps, dryRun: true })).toBe(false);
     expect(events).toEqual([]);
   });
+
+  it("多轮闭环：三轮连续变更都能热推、复检归零，并各触发一次自动重启", async () => {
+    const root = freshDir("run-rounds");
+    const repo = seedSourceRepo(freshDir("repo-run-rounds"));
+    const dirtyRel = "app-electron/src/renderer/a.tsx";
+    const dirtyFile = path.join(repo, dirtyRel);
+    fs.mkdirSync(path.dirname(dirtyFile), { recursive: true });
+
+    // 状态可控的 git：HEAD 提交、脏文件列表、区间 diff 都由测试逐轮推进。
+    const state = { commit: "aaa1111", dirty: [` M ${dirtyRel}`], diff: [] as string[] };
+    const { run } = fakeRun((call) => {
+      if (call.args[0] === "rev-parse") {
+        return { code: 0, tail: [state.commit] };
+      }
+      if (call.args[0] === "status") {
+        return { code: 0, tail: state.dirty };
+      }
+      if (call.args[0] === "diff" || call.args[0] === "show") {
+        return { code: 0, tail: state.diff };
+      }
+      return { code: 0, tail: ["ok"] };
+    });
+
+    const events: string[] = [];
+    const deps = {
+      relaunch: () => events.push("relaunch"),
+      exit: (code: number) => events.push(`exit:${code}`),
+      onBeforeExit: () => events.push("before-exit"),
+      wait: async () => {},
+    };
+
+    // 第 1 轮：脏文件热推 → 复检不再提示更新。
+    fs.writeFileSync(dirtyFile, "round-1\n");
+    expect((await inspectSourceUpdate(root, repo, { runProcess: run })).hasUpdate).toBe(true);
+    const receipt1 = await runSelfHotUpdate(root, repo, { runProcess: run });
+    expect(receipt1.ok).toBe(true);
+    expect(await relaunchAfterSelfUpdate(receipt1, deps)).toBe(true);
+    const after1 = await inspectSourceUpdate(root, repo, { runProcess: run });
+    expect(after1.dirty).toBe(true);
+    expect(after1.hasUpdate).toBe(false);
+
+    // 第 2 轮：脏文件内容再变 → 指纹失配重新提示 → 再推一次 → 复检归零。
+    fs.writeFileSync(dirtyFile, "round-2\n");
+    expect((await inspectSourceUpdate(root, repo, { runProcess: run })).hasUpdate).toBe(true);
+    const receipt2 = await runSelfHotUpdate(root, repo, { runProcess: run });
+    expect(receipt2.ok).toBe(true);
+    expect(await relaunchAfterSelfUpdate(receipt2, deps)).toBe(true);
+    expect((await inspectSourceUpdate(root, repo, { runProcess: run })).hasUpdate).toBe(false);
+
+    // 第 3 轮：新 commit + 文件再变 → 复检提示 → 第三次部署 → 归零。
+    state.commit = "ccc3333";
+    state.diff = [dirtyRel];
+    fs.writeFileSync(dirtyFile, "round-3\n");
+    const round3 = await inspectSourceUpdate(root, repo, { runProcess: run });
+    expect(round3.hasUpdate).toBe(true);
+    expect(round3.sourceCommit).toBe("ccc3333");
+    const receipt3 = await runSelfHotUpdate(root, repo, { runProcess: run });
+    expect(receipt3.ok).toBe(true);
+    expect(await relaunchAfterSelfUpdate(receipt3, deps)).toBe(true);
+    expect((await inspectSourceUpdate(root, repo, { runProcess: run })).hasUpdate).toBe(false);
+    expect(readSelfUpdateConfig(root).lastDeployedCommit).toBe("ccc3333");
+
+    // 三轮各重启一次，不多不少。
+    expect(events.filter((event) => event === "relaunch")).toHaveLength(3);
+    expect(events).toHaveLength(9);
+  });
 });
 
 describe("自更新通知 · AI 通知中心推送与去重", () => {

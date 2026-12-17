@@ -538,3 +538,111 @@ describe("HotUpdateCoordinator", () => {
     harness.coordinator.stop();
   });
 });
+
+/* -------------------------------------------------------------------------- */
+
+describe("回滚闭环：替换失败自动恢复 .old 且原服务保持可用", () => {
+  it("新进程健康检查超时：自动恢复 .old，原服务重新拉起并照常应答", async () => {
+    const dir = freshDir("loop-timeout");
+    const current = path.join(dir, "lunac-daemon.exe");
+    const staging = daemonStagingPath(current);
+    writeFakeExe(current, 4096, "OLD-1");
+    writeFakeExe(staging, MIN_DAEMON_BYTES, "NEW-2");
+
+    // 极简「守护进程」替身：谁在跑、跑的是哪一版、健康检查能不能应答。
+    const service: { running: string | null; starts: string[] } = {
+      running: "OLD-1",
+      starts: [],
+    };
+    const health = (): string => (service.running ? `ok:${service.running}` : "down");
+
+    const result = await swapDaemonBinaryAtomic({
+      currentExe: current,
+      stagingExe: staging,
+      stopDaemon: () => {
+        service.running = null;
+      },
+      startDaemon: (exe) => {
+        const marker = readMarker(exe);
+        service.starts.push(marker);
+        if (marker === "NEW-2") {
+          // 新版本起来了，但健康检查永远不应答。
+          return new Promise(() => undefined);
+        }
+        service.running = marker;
+        return Promise.resolve({ port: 4100, token: "old-token", pid: 1 });
+      },
+      handshakeTimeoutMs: 20,
+      rollbackTimeoutMs: 20,
+    });
+
+    // 新版本没通过健康检查，失败原因如实回报。
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe("handshake-timeout");
+    // `.old` 被自动放回原位，不留备份态；坏 staging 也不留下反复重试。
+    expect(result.rolledBack).toBe(true);
+    expect(readMarker(current)).toBe("OLD-1");
+    expect(fs.existsSync(daemonOldPath(current))).toBe(false);
+    expect(fs.existsSync(staging)).toBe(false);
+    // 原服务被重新拉起，健康检查继续通过。
+    expect(service.starts).toEqual(["NEW-2", "OLD-1"]);
+    expect(health()).toBe("ok:OLD-1");
+  });
+
+  it("新进程启动失败：回滚之后同一条路径还能把下一版好的 staging 部署成功", async () => {
+    const dir = freshDir("loop-start-failed");
+    const current = path.join(dir, "lunac-daemon.exe");
+    const staging = daemonStagingPath(current);
+    writeFakeExe(current, 4096, "OLD-1");
+
+    const service: { running: string | null; starts: string[] } = {
+      running: "OLD-1",
+      starts: [],
+    };
+    const stopDaemon = () => {
+      service.running = null;
+    };
+    const startDaemon = (exe: string) => {
+      const marker = readMarker(exe);
+      service.starts.push(marker);
+      if (marker === "BAD-1") {
+        return Promise.reject(new Error("daemon exited with code 3"));
+      }
+      service.running = marker;
+      return Promise.resolve({ port: 4100, token: "t", pid: 1 });
+    };
+
+    // 第 1 次替换：新版本一启动就崩 → 自动回滚到 .old，原服务回来。
+    writeFakeExe(staging, MIN_DAEMON_BYTES, "BAD-1");
+    const failed = await swapDaemonBinaryAtomic({
+      currentExe: current,
+      stagingExe: staging,
+      stopDaemon,
+      startDaemon,
+      handshakeTimeoutMs: 20,
+      rollbackTimeoutMs: 20,
+    });
+    expect(failed.ok).toBe(false);
+    expect(failed.rolledBack).toBe(true);
+    expect(failed.reason).toBe("start-failed");
+    expect(readMarker(current)).toBe("OLD-1");
+    expect(fs.existsSync(daemonOldPath(current))).toBe(false);
+    expect(service.running).toBe("OLD-1");
+
+    // 第 2 次替换：换成好的 staging，同一条路径直接成功。
+    writeFakeExe(staging, MIN_DAEMON_BYTES, "NEW-3");
+    const applied = await swapDaemonBinaryAtomic({
+      currentExe: current,
+      stagingExe: staging,
+      stopDaemon,
+      startDaemon,
+      handshakeTimeoutMs: 20,
+      rollbackTimeoutMs: 20,
+    });
+    expect(applied).toEqual({ ok: true, rolledBack: false });
+    expect(readMarker(current)).toBe("NEW-3");
+    expect(readMarker(daemonOldPath(current))).toBe("OLD-1");
+    expect(service.running).toBe("NEW-3");
+    expect(service.starts).toEqual(["BAD-1", "OLD-1", "NEW-3"]);
+  });
+});

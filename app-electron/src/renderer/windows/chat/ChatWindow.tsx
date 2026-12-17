@@ -33,6 +33,7 @@ import { ApprovalDock, type ApprovalRequest } from "./ApprovalDock";
 import {
   ChatInputCard,
   CoreModePill,
+  insertInlineReferenceAtCaret,
   inlineReferenceToken,
   type ChatInputCardProps,
   type QuoteChip,
@@ -344,16 +345,15 @@ export function ChatWindow({
 
   /**
    * 2.5-A：划词「引用 Ctrl+L」不再往输入框上方堆一整行引用条，而是把引用
-   * 以内联 `@` 芯片的形式直接写进正文（`[[ref]]…[[/ref]]` 令牌），与文字
-   * 同行混排。同一个段落重复引用只留一份。
+   * 以内联 `@` 芯片的形式直接插进正文**当前光标处**（`[[ref]]…[[/ref]]`
+   * 令牌），与文字同行混排。同一个段落重复引用只留一份。
    */
   const addQuote = (selection: ChatSelection) => {
     const token = inlineReferenceToken(selection.excerpt);
     if (value.includes(token)) {
       return;
     }
-    const separator = value.length > 0 && !/\s$/.test(value) ? " " : "";
-    onChange(`${value}${separator}${token}`);
+    onChange(insertInlineReferenceAtCaret(value, token));
   };
 
   const removeQuote = (id: string) => {

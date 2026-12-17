@@ -137,7 +137,7 @@ describe("Batch C P3 side chat isolation", () => {
       />,
     );
     const mainStream = container.querySelector(".lunac-chat-stream") as HTMLElement;
-    const mainInput = screen.getByRole("textbox", { name: "消息" }) as HTMLTextAreaElement;
+    const mainInput = screen.getByRole("textbox", { name: "消息" });
     const sideInput = screen.getByRole("textbox", { name: "侧对话输入" });
 
     fireEvent.change(sideInput, { target: { value: "side question" } });
@@ -146,7 +146,7 @@ describe("Batch C P3 side chat isolation", () => {
     expect(controller.getSnapshot().messages.map((message) => message.text)).toContain(
       "side question",
     );
-    expect(mainInput.value).toBe("main draft");
+    expect(mainInput.textContent).toBe("main draft");
     expect(mainStream.textContent).not.toContain("side question");
     controller.dispose();
   });

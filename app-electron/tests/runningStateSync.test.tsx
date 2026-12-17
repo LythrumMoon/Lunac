@@ -140,7 +140,9 @@ afterEach(() => {
 
 async function typeAndSend(text: string) {
   const composer = await screen.findByRole("textbox", { name: "消息" });
-  fireEvent.change(composer, { target: { value: text } });
+  // 正文是 contentEditable：直接写 DOM 文本再派发 input，等价于用户敲字。
+  composer.textContent = text;
+  fireEvent.input(composer);
   fireEvent.keyDown(composer, { key: "Enter", code: "Enter" });
 }
 

@@ -12,8 +12,11 @@ import {
   type ChatTurn,
 } from "../src/renderer/windows/chat/ChatStream";
 import {
+  ChatInputCard,
   inlineReferenceToken,
   inlineReferencesOf,
+  insertInlineReferenceAtCaret,
+  rememberComposerCaret,
 } from "../src/renderer/windows/chat/ChatInputCard";
 
 afterEach(cleanup);
@@ -217,5 +220,34 @@ describe("ChatStream selection capsule", () => {
     // 「引用 Ctrl+L」落成内联令牌，正文里解析回来正好是一枚 `@` 芯片。
     const token = inlineReferenceToken(excerpt);
     expect(inlineReferencesOf(`先看这里 ${token} 再动手`)).toHaveLength(1);
+  });
+});
+
+describe("引用落到正文里的内联 @ 芯片", () => {
+  it("划词「引用 Ctrl+L」把令牌插到正文光标处，正文里不出现 [[ref]]", () => {
+    const excerpt = "第一步：先定位冲突的文件。";
+    rememberComposerCaret(null);
+    // 光标停在「请解释 」后面。
+    const value = insertInlineReferenceAtCaret("请解释 这句话", inlineReferenceToken(excerpt), 4);
+    expect(value.startsWith("请解释 ")).toBe(true);
+    expect(inlineReferencesOf(value)).toEqual([excerpt]);
+
+    render(<ChatInputCard value={value} onChange={() => undefined} />);
+    const editor = screen.getByRole("textbox", { name: "消息" });
+    // 用户看到的是文字 + 代码蓝 @ 芯片，而不是 [[ref]] 令牌。
+    expect(editor.textContent).not.toContain("[[ref]]");
+    expect(editor.textContent).not.toContain("[[/ref]]");
+    expect(editor.textContent).toContain("请解释");
+    expect(editor.textContent).toContain("这句话");
+
+    const capsule = screen.getByTestId("inline-ref-capsule");
+    expect(editor.contains(capsule)).toBe(true);
+    expect(capsule.textContent).toContain("@");
+    expect(capsule.textContent).toContain(excerpt);
+    // 关闭按钮在芯片内部，且不是独立方块按钮。
+    const chip = capsule.closest("[data-inline-ref]") as HTMLElement;
+    const close = screen.getByTestId("inline-ref-close");
+    expect(chip.contains(close)).toBe(true);
+    expect(close.className).toBe("lunac-inline-ref__close");
   });
 });

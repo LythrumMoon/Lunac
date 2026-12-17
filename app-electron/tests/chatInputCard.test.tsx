@@ -8,9 +8,14 @@ import {
   THINKING_EFFORTS,
   attachmentsFromFiles,
   findSlashPalette,
+  inlineReferenceToken,
+  inlineReferencesOf,
+  insertInlineReferenceAtCaret,
   isImagePath,
   matchSlashCommands,
   readLocalImagePreview,
+  rememberComposerCaret,
+  serializeInlineEditor,
 } from "../src/renderer/windows/chat/ChatInputCard";
 
 afterEach(() => {
@@ -660,19 +665,39 @@ describe("ChatInputCard", () => {
 describe("ChatInputCard 内联 @ 引用芯片（2.5-A）", () => {
   const refValue = "把这段改成内联芯片 [[ref]]同步层的冲突要按来源优先级解[[/ref]] 然后补测试";
 
-  it("把引用渲染成带 @ 的内联芯片，关闭按钮是无背景的 ×", () => {
+  it("把引用渲染成正文内部的代码蓝 @ 芯片，正文里不出现 [[ref]]", () => {
     const onChange = vi.fn();
     render(<ChatInputCard value={refValue} onChange={onChange} />);
 
+    const editor = screen.getByRole("textbox", { name: "消息" });
+    // 令牌只活在 value 里：界面上永远看不到裸标记。
+    expect(editor.textContent).not.toContain("[[ref]]");
+    expect(editor.textContent).not.toContain("[[/ref]]");
+    expect(editor.textContent).toContain("把这段改成内联芯片");
+    expect(editor.textContent).toContain("然后补测试");
+    // 输入框上方不再有独立的引用芯片条。
+    expect(screen.queryByTestId("composer-inline-refs")).toBeNull();
+
     const capsule = screen.getByTestId("inline-ref-capsule");
+    // 芯片真的在正文内部，与前后文字同行混排。
+    expect(editor.contains(capsule)).toBe(true);
     expect(capsule.textContent).toContain("@");
     expect(capsule.textContent).toContain("同步层的冲突要按来源优先级解");
 
+    // 芯片不可被正文编辑拆开，关闭按钮紧贴在芯片内部最右端。
+    const chip = capsule.closest("[data-inline-ref]") as HTMLElement;
+    expect(chip.className).toContain("lunac-inline-ref");
+    expect(chip.getAttribute("contenteditable")).toBe("false");
     const close = screen.getByTestId("inline-ref-close");
     expect(close.textContent).toBe("×");
+    expect(chip.contains(close)).toBe(true);
+    expect(chip.lastElementChild).toBe(close);
+
     fireEvent.click(close);
     expect(onChange).toHaveBeenCalledTimes(1);
-    expect(String(onChange.mock.calls[0][0])).not.toContain("[[ref]]");
+    const next = String(onChange.mock.calls[0][0]);
+    expect(next).not.toContain("[[ref]]");
+    expect(next).toContain("然后补测试");
   });
 
   it("悬停时在芯片正上方浮出完整原文，点击后可就地修改并在失焦时收起", () => {
@@ -681,7 +706,8 @@ describe("ChatInputCard 内联 @ 引用芯片（2.5-A）", () => {
     expect(screen.queryByTestId("inline-ref-popover")).toBeNull();
 
     const capsule = screen.getByTestId("inline-ref-capsule");
-    fireEvent.mouseEnter(capsule.parentElement as HTMLElement);
+    // React 的 onMouseEnter 由 mouseover 合成，所以这里派发 mouseOver。
+    fireEvent.mouseOver(capsule);
     expect(screen.getByTestId("inline-ref-full").textContent).toBe(
       "同步层的冲突要按来源优先级解",
     );
@@ -696,5 +722,19 @@ describe("ChatInputCard 内联 @ 引用芯片（2.5-A）", () => {
     expect(String(onChange.mock.calls[0][0])).toContain("[[ref]]改好的引用原文[[/ref]]");
     // 失焦即收起编辑框，不再占着输入行。
     expect(screen.queryByTestId("inline-ref-editor")).toBeNull();
+  });
+
+  it("在正文光标处插入引用令牌：令牌落在两段文字之间", () => {
+    rememberComposerCaret(null);
+    const token = inlineReferenceToken("没有可确认的上一轮上下文");
+    const value = insertInlineReferenceAtCaret("请解释 这句话", token, 4);
+    expect(value).toBe(`请解释 ${token} 这句话`);
+    expect(inlineReferencesOf(value)).toEqual(["没有可确认的上一轮上下文"]);
+  });
+
+  it("正文 DOM 按顺序序列化回 value，芯片还原成令牌", () => {
+    render(<ChatInputCard value={refValue} onChange={() => undefined} />);
+    const editor = screen.getByRole("textbox", { name: "消息" });
+    expect(serializeInlineEditor(editor)).toBe(refValue);
   });
 });
