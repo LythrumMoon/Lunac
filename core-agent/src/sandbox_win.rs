@@ -335,6 +335,10 @@ pub struct SandboxSpec {
     pub network: bool,
     /// 可写根（`WorkspaceWrite` 用）。`None` = 只有沙箱临时目录可写。
     pub workspace: Option<PathBuf>,
+    /// 这条命令**真正**的工作目录（`lpCurrentDirectory`）。与 `workspace` 不同时
+    /// （会话工作区覆盖 / worktree）需要额外一条只读 ACE，否则容器里工作目录落不下去、
+    /// PowerShell 会漂到 `C:\`。`None` = 不额外授权（仅按 `workspace`）。
+    pub cwd: Option<PathBuf>,
     /// 沙箱私有临时目录（`<temp>/lunac-sbx-tmp`）。
     pub temp_dir: PathBuf,
 }
@@ -354,8 +358,32 @@ impl SandboxSpec {
             mode,
             network,
             workspace,
+            cwd: None,
             temp_dir: Self::default_temp_dir(),
         }
+    }
+}
+
+/// 除 `workspace` / `temp_dir` 之外**还需要一条读+遍历 ACE** 的目录（只读授权）。
+///
+/// 为什么需要：AppContainer 的 SID 拿不到「父级目录的 traverse」权限时，`CreateProcessW`
+/// 的 `lpCurrentDirectory` 会静默落不下去 —— 进程直接以 `C:\` 起，于是 `Get-Location`、
+/// 相对路径读写全漂到盘根（模型看到的是「文件明明在，全部 ENOENT」）。
+/// 工作区根已经由 `workspace` 那条授权覆盖；但当 `workspace` 是某个**更深的子目录**
+/// （会话工作区覆盖 / worktree）时，那条 cwd 仍然进不去，要单独授一条只读 ACE。
+///
+/// 纯函数：给定 `cwd` 与 `workspace`，返回 `[workspace, cwd]` 里**没被 workspace 覆盖**
+/// 的那一条（等于 workspace 本身 / 已被其继承 ACE 覆盖 ⇒ 返回 `None`）。
+#[cfg(windows)]
+fn extra_cwd_grant(cwd: &Path, workspace: Option<&Path>) -> Option<PathBuf> {
+    if cwd.as_os_str().is_empty() {
+        return None;
+    }
+    match workspace {
+        Some(ws) if ws == cwd => None,
+        // 工作区是 cwd 的祖先 ⇒ 继承 ACE 已经把 cwd 覆盖掉了。
+        Some(ws) if cwd.starts_with(ws) => None,
+        _ => Some(cwd.to_path_buf()),
     }
 }
 
@@ -874,6 +902,23 @@ impl Sandbox {
                                 GrantStatus::Granted => granted += 1,
                                 GrantStatus::Cached | GrantStatus::KnownFailure => cached += 1,
                                 GrantStatus::Failed => {}
+                            }
+                        }
+                        // P0.1：`cwd` 与 `workspace` 不是同一个目录时（会话工作区覆盖 / worktree），
+                        // 也要给 `cwd` 本身一条**只读**（读+执行+遍历）ACE —— 否则容器进不去这个
+                        // 目录，`lpCurrentDirectory` 落不下去，PowerShell 的工作目录漂到 `C:\`。
+                        // 写权限仍然只属于 `workspace`，这里刻意 `writable = false`。
+                        if let Some(extra) =
+                            spec.cwd.as_deref().and_then(|c| extra_cwd_grant(c, spec.workspace.as_deref()))
+                        {
+                            match session_grant(&extra, &sid, false) {
+                                GrantStatus::Granted | GrantStatus::Cached => {}
+                                GrantStatus::KnownFailure | GrantStatus::Failed => {
+                                    crate::log::warn(format!(
+                                        "沙箱 cwd 只读授权失败（{}）—— 容器内工作目录可能落不下去",
+                                        extra.display()
+                                    ));
+                                }
                             }
                         }
                         // 沙箱临时目录**不进会话缓存**：它随每条命令建、随命令删，新建出来
@@ -2535,6 +2580,7 @@ mod tests {
                 mode: SandboxMode::WorkspaceWrite,
                 network: false,
                 workspace: Some(std::env::temp_dir().join("lunac-sbx-e85-ws")),
+                cwd: None,
                 temp_dir: std::env::temp_dir().join("lunac-sbx-e85-tmp"),
             },
             SandboxLevel::JobOnly,
@@ -2601,6 +2647,7 @@ mod tests {
             mode: SandboxMode::FullAccess,
             network: true,
             workspace: None,
+            cwd: None,
             temp_dir: std::env::temp_dir().join("lunac-sbx-test-honesty"),
         });
         assert_eq!(sbx.level(), SandboxLevel::JobOnly);
@@ -2615,6 +2662,7 @@ mod tests {
             mode: SandboxMode::FullAccess,
             network: true,
             workspace: None,
+            cwd: None,
             temp_dir: std::env::temp_dir().join("lunac-sbx-test-full"),
         });
         assert_eq!(sbx.level(), SandboxLevel::JobOnly);
@@ -2639,6 +2687,7 @@ mod tests {
             mode: SandboxMode::ReadOnly,
             network: false,
             workspace: None,
+            cwd: None,
             temp_dir: std::env::temp_dir().join("lunac-sbx-test-empty"),
         });
         let err = exec(&sbx, "   ", None, Duration::from_secs(1), 1024, &NoCancel)
@@ -2658,6 +2707,7 @@ mod win_tests {
             mode,
             network: false,
             workspace: Some(dir.to_path_buf()),
+            cwd: None,
             // 每个测试一个独立临时目录：并行跑单测时互不踩。
             temp_dir: dir.join("sbx-tmp"),
         }
@@ -2674,6 +2724,35 @@ mod win_tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp workspace");
         dir
+    }
+
+    /// P0.1：`cwd` 与 `workspace` 不同时必须额外授一条 ACE（否则容器里进不去那个目录，
+    /// `lpCurrentDirectory` 落不下去 ⇒ PowerShell 工作目录漂到 `C:\`）。同一条路径或已被
+    /// workspace 覆盖时不重复授权（`SetNamedSecurityInfoW` 是递归改 DACL，很贵）。
+    #[test]
+    fn extra_cwd_grant_covers_only_uncovered_paths() {
+        let ws = Path::new(r"D:\cc\ws");
+        assert_eq!(
+            extra_cwd_grant(Path::new(r"D:\cc\ws"), Some(ws)),
+            None,
+            "cwd 就是 workspace ⇒ 不必重复授权"
+        );
+        assert_eq!(
+            extra_cwd_grant(Path::new(r"D:\cc\ws\sub"), Some(ws)),
+            None,
+            "workspace 是 cwd 的祖先 ⇒ 继承 ACE 已覆盖"
+        );
+        assert_eq!(
+            extra_cwd_grant(Path::new(r"D:\cc\other-ws"), Some(ws)),
+            Some(PathBuf::from(r"D:\cc\other-ws")),
+            "会话工作区覆盖 / worktree 场景必须单独授一条"
+        );
+        assert_eq!(
+            extra_cwd_grant(Path::new(r"D:\cc\ws"), None),
+            Some(PathBuf::from(r"D:\cc\ws")),
+            "没给 workspace 时 cwd 自己也得进得去"
+        );
+        assert_eq!(extra_cwd_grant(Path::new(""), Some(ws)), None, "空路径不授权");
     }
 
     /// 真跑一次 `cmd /C echo`：输出必须真的抓到，且级别必须是**实际生效**的那一级。
@@ -3095,6 +3174,7 @@ mod win_tests {
             mode: SandboxMode::WorkspaceWrite,
             network: false,
             workspace: Some(dir.clone()),
+            cwd: None,
             temp_dir: dir.join("sbx-tmp"),
         });
         assert_eq!(

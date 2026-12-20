@@ -5804,7 +5804,7 @@ fn powershell(ctx: &Ctx, input: &Value) -> Result<String, String> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if !bypass {
-        let full = powershell_encoded_command(&command);
+        let full = powershell_encoded_command(&command, &effective_cwd(ctx));
         let mut run = run_command_sandboxed(ctx, &full, timeout, None)?;
         if is_sandbox_init_failure(run.exit_code) {
             run = run_command_sandboxed(
@@ -5845,7 +5845,10 @@ fn run_powershell_legacy(
         .arg("-NonInteractive")
         .arg("-Command")
         .arg(format!(
-            "$ProgressPreference='SilentlyContinue';$OutputEncoding=[Text.Encoding]::UTF8;[Console]::OutputEncoding=[Text.Encoding]::UTF8;{command}"
+            "$ProgressPreference='SilentlyContinue';$OutputEncoding=[Text.Encoding]::UTF8;[Console]::OutputEncoding=[Text.Encoding]::UTF8;{}{command}",
+            // 与沙箱那条 `-EncodedCommand` 同源：`current_dir()` 落不下去时（容器 / 受限令牌
+            // 对父级目录没有 traverse 权限）工作目录会漂到 `C:\`，这里再切一次兜住。
+            powershell_set_location_prefix(&effective_cwd(ctx))
         ));
     run_shell(ctx, &mut cmd, timeout, command)
 }
@@ -5853,10 +5856,11 @@ fn run_powershell_legacy(
 /// `PowerShell` 的沙箱形态：用 `-EncodedCommand`（UTF-16LE + base64）避免把带
 /// 引号的脚本经 `cmd.exe /C` 再转义一次。语义与 `run_shell` 那条 `-Command`
 /// 完全一致（同样的 UTF-8 前缀）。
-fn powershell_encoded_command(command: &str) -> String {
+fn powershell_encoded_command(command: &str, cwd: &Path) -> String {
     use base64::Engine as _;
     let script = format!(
-        "$ProgressPreference='SilentlyContinue';$OutputEncoding=[Text.Encoding]::UTF8;[Console]::OutputEncoding=[Text.Encoding]::UTF8;{command}"
+        "$ProgressPreference='SilentlyContinue';$OutputEncoding=[Text.Encoding]::UTF8;[Console]::OutputEncoding=[Text.Encoding]::UTF8;{}{command}",
+        powershell_set_location_prefix(cwd)
     );
     let bytes: Vec<u8> = script
         .encode_utf16()
@@ -5864,6 +5868,26 @@ fn powershell_encoded_command(command: &str) -> String {
         .collect();
     let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
     format!("powershell -NoProfile -NonInteractive -EncodedCommand {encoded}")
+}
+
+/// PowerShell 进入后的 `Set-Location` 前缀。
+///
+/// 为什么需要：AppContainer（以及受限令牌）下 `CreateProcessW` 的 `lpCurrentDirectory`
+/// 常常落不下去 —— 容器对 `<root>` 父级目录没有 traverse 权限，进程直接以 `C:\` 起，
+/// 于是 `Get-Location`、相对路径读写全漂到盘根。这里让脚本**自己**再切一次：
+///   · `-LiteralPath`：cwd 里的 `[` / `]` / `` ` `` 不被当通配符；
+///   · 单引号按 PowerShell 规则倍写成 `''`；
+///   · `-ErrorAction SilentlyContinue`：真切不动（目录不存在 / 无权限）时**不许**中断
+///     用户命令 —— 工作目录对不对是模型能从输出里看出来的事实，命令语义必须照旧。
+///
+/// 空路径（`Path::new("")`）返回空串：没有可信 cwd 时不要瞎写一条 `Set-Location ''`。
+fn powershell_set_location_prefix(cwd: &Path) -> String {
+    let raw = cwd.display().to_string();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let escaped = raw.replace('\'', "''");
+    format!("try {{ Set-Location -LiteralPath '{escaped}' -ErrorAction SilentlyContinue }} catch {{}};")
 }
 
 const SANDBOX_BYPASS_TAIL: &str = "\n[sandbox] bypassed: `bypass_sandbox: true` was explicitly \
@@ -5966,7 +5990,9 @@ fn run_command_sandboxed(
 ) -> Result<SandboxRun, String> {
     let cwd = effective_cwd(ctx);
     let mode = crate::sandbox_win::SandboxMode::WorkspaceWrite;
-    let spec = crate::sandbox_win::SandboxSpec::new(mode, false, Some(cwd.clone()));
+    let mut spec = crate::sandbox_win::SandboxSpec::new(mode, false, Some(cwd.clone()));
+    // P0.1：把真实 cwd 一并交给沙箱准备 —— 与 workspace 不同时它需要一条只读 ACE。
+    spec.cwd = Some(cwd.clone());
     // E8.5：默认顺滑用户态 Job 限额（完全放行 / 自动档），显式要求时才走 AppContainer。
     // 用户态档忽略 `forced`：`forced` 只服务「AppContainer 初始化失败 → 受限令牌重试」
     // 这条严格档的回退路径；命令**自己**返回 0xC0000142 时不该把档位拉回令牌级。
@@ -6553,7 +6579,10 @@ fn sandbox_exec(ctx: &Ctx, input: &Value) -> Result<String, String> {
     // 永远给一个可写根（= 当前工作区）。`FullAccess` 也不能用 `None` 把文件系统
     // 约束整个关掉：越界需要 `bypass_sandbox: true` + 人工审批，而不是隐式全开。
     let workspace = Some(effective_cwd(ctx));
-    let spec = crate::sandbox_win::SandboxSpec::new(mode, network, workspace);
+    let mut spec = crate::sandbox_win::SandboxSpec::new(mode, network, workspace);
+    // P0.1：这条命令的 `lpCurrentDirectory` 与工作区根可能不是同一个目录
+    // （`cwd` 参数覆盖 / worktree）⇒ 把真实 cwd 交给沙箱准备，缺的那条只读 ACE 由它补。
+    spec.cwd = Some(cwd.clone().unwrap_or_else(|| effective_cwd(ctx)));
     let sandbox = crate::sandbox_win::Sandbox::prepare(spec);
 
     // 取消源：直接读这次调用的 `ShellControl`（前端「停止」位）+ 本回合取消位。
@@ -12765,6 +12794,63 @@ mod tests {
             !out.contains("\\\""),
             "PowerShell 的输出里出现了 MSVC 转义痕迹：{out}"
         );
+    }
+
+    /// P0.1：AppContainer 下 PowerShell 的工作目录会漂到 `C:\`，所以脚本自带一条
+    /// `Set-Location`。cwd 含空格 / 单引号时必须按 PowerShell 字面量规则转义，
+    /// 否则模型拿到的相对路径解析点是错的（表现为「文件明明在，全部 ENOENT」）。
+    #[test]
+    fn powershell_set_location_escapes_spaces_and_single_quotes() {
+        // 空路径：不生成前缀（不瞎写一条 `Set-Location ''`）。
+        assert_eq!(powershell_set_location_prefix(Path::new("")), "");
+
+        let plain = powershell_set_location_prefix(Path::new(r"D:\cc\lunac-master"));
+        assert!(
+            plain.contains("Set-Location -LiteralPath 'D:\\cc\\lunac-master'"),
+            "普通路径要原样进单引号字面量：{plain}"
+        );
+        assert!(plain.contains("-ErrorAction SilentlyContinue"), "失败不许中断用户命令：{plain}");
+        assert!(plain.ends_with(';'), "前缀必须以分号收尾才不吞掉用户命令：{plain}");
+
+        // 空格：单引号字面量不需要额外转义，空格必须原样保留（不能被引号规则吃掉）。
+        let spaced = powershell_set_location_prefix(Path::new(r"D:\cc\my project\src dir"));
+        assert!(
+            spaced.contains("-LiteralPath 'D:\\cc\\my project\\src dir'"),
+            "含空格的路径必须整体落在同一个单引号字面量里：{spaced}"
+        );
+
+        // 单引号：PowerShell 单引号字面量里唯一的转义规则就是 `''`。
+        let quoted = powershell_set_location_prefix(Path::new(r"D:\cc\Bob's workspace\it's here"));
+        assert!(
+            quoted.contains("-LiteralPath 'D:\\cc\\Bob''s workspace\\it''s here'"),
+            "每个单引号都必须倍写成两个：{quoted}"
+        );
+        assert!(!quoted.contains("Bob's"), "落单的单引号会让整条脚本语法错误：{quoted}");
+    }
+
+    /// 同上，但钉住「前缀真的进了 `-EncodedCommand` 解出来的脚本」——
+    /// 只测辅助函数会漏掉「忘了接上去」这一类回归。
+    #[test]
+    fn powershell_encoded_command_carries_the_working_directory() {
+        use base64::Engine as _;
+        let encoded = powershell_encoded_command("Get-Location", Path::new(r"D:\cc\Bob's ws"));
+        let b64 = encoded
+            .rsplit(' ')
+            .next()
+            .expect("命令行末尾是 base64 脚本");
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("必须是合法 base64");
+        let units: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let script = String::from_utf16(&units).expect("必须是 UTF-16LE 脚本");
+        assert!(
+            script.contains("-LiteralPath 'D:\\cc\\Bob''s ws'"),
+            "Set-Location 前缀没进编码脚本：{script}"
+        );
+        assert!(script.ends_with(";Get-Location"), "用户命令必须在最后原样收尾：{script}");
     }
 
     /// CMD-051：`Agent` 暴露三个可选的「专职子代理」字段，且都不在原 required 里

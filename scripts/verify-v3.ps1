@@ -144,6 +144,24 @@ function Assert-TextDoesNotMatch([string]$Path, [string[]]$Patterns, [string]$La
     $script:ChecksPassed++
 }
 
+# Same gate as Assert-TextDoesNotMatch, but blind to YAML comments: a line whose
+# first non-space character is '#' explains why something is NOT packaged and
+# must not trip the pattern. Non-comment lines are still checked verbatim, so a
+# real `- from: .../agent.exe` entry is still rejected.
+function Assert-YamlActiveLinesDoNotMatch([string]$Path, [string[]]$Patterns, [string]$Label) {
+    if (-not (Test-Path $Path)) { throw "$Label not found: $Path" }
+    $lines = [IO.File]::ReadAllLines($Path)
+    foreach ($line in $lines) {
+        if ($line -match '^\s*#') { continue }
+        foreach ($pattern in $Patterns) {
+            if ($line -match $pattern) {
+                throw "$Label contains forbidden pattern: $pattern (line: $($line.Trim()))"
+            }
+        }
+    }
+    $script:ChecksPassed++
+}
+
 function Assert-Ascii([string]$Path, [string]$Label) {
     $bytes = [IO.File]::ReadAllBytes($Path)
     foreach ($byte in $bytes) {
@@ -195,7 +213,7 @@ function Assert-BuilderConfig {
     # `agent.exe` must NOT be staged any more: `resolve_agent_spawn` prefers
     # `current_exe() --agent`, so a stale copy next to the daemon would win the
     # fallback lookup and silently run old agent code.
-    Assert-TextDoesNotMatch $cfg @('cli\.exe', 'D:\\Lunac', 'agent\.exe', 'target/release/agent') "electron-builder.yml"
+    Assert-YamlActiveLinesDoNotMatch $cfg @('cli\.exe', 'D:\\Lunac', 'agent\.exe', 'target/release/agent') "electron-builder.yml"
     Write-Host "  builder config OK (daemon + pet + tools, win/linux targets)" -ForegroundColor Green
 }
 

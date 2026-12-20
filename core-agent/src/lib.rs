@@ -11543,6 +11543,120 @@ const EXPLAIN_FIRST_NEGATIONS: &[&str] = &[
     "直接改",
 ];
 
+/// 空会话里的**裸重试词**（大小写不敏感，trim 掉末尾标点后**整句完全等于**其一才算）。
+///
+/// 为什么单列这一条：新建对话时用户一句「继续」/「再试一次」，模型拿不到任何上文，
+/// 于是自己去扫目录、猜上一轮在干什么 —— 一次提问烧掉十几轮工具调用，还把猜出来的
+/// 话题写进记忆。这里在**入口**就挡住：没有上文就说清要做什么。
+///
+/// 只认**整句完全匹配**：`继续改 src/lib.rs 的 X` 这类带主语的是正常指令，绝不能被拦。
+const BARE_RETRY_PHRASES: [&str; 8] = [
+    "再试一次",
+    "重试一下",
+    "重试",
+    "继续",
+    "再来一次",
+    "try again",
+    "retry",
+    "continue",
+];
+
+/// 末尾标点（中英文都算）——「继续。」「retry!」与裸词同义。
+const BARE_RETRY_TRAILING_PUNCTUATION: [char; 9] = [
+    '。', '.', '！', '!', '？', '?', '，', ',', '…',
+];
+
+/// 空会话裸重试 / 无主语指令的前置短路判据（纯函数，便于单测）。
+///
+/// `has_history` = 本轮之前已经有过 user / assistant 消息（注入的固定前缀块不算）。
+/// 返回 `true` 时**不发请求、不调工具**，直接回一句提示 —— 因为没有上文时任何「继续」
+/// 都只能靠猜，猜错比不答更贵。
+fn is_bare_retry_without_context(has_history: bool, prompt: &str) -> bool {
+    if has_history {
+        return false;
+    }
+    let trimmed = prompt
+        .trim()
+        .trim_end_matches(&BARE_RETRY_TRAILING_PUNCTUATION[..])
+        .trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // `to_lowercase()` 对 ASCII 与中文都正确（英文只需大小写折叠）。
+    let lower = trimmed.to_lowercase();
+    BARE_RETRY_PHRASES.iter().any(|p| lower == *p)
+}
+
+/// 本轮之前**真正**的对话历史条数（`context_block_message` 注入的固定前缀块不算）。
+///
+/// 判据与 `leading_fixed_blocks` 同源：固定前缀块是一个 `role=user` 的注入消息，
+/// 只看「history 里有没有 user 消息」会把「首轮 + 已注入记忆」误判成「已经有上文」。
+fn has_conversation_history(history: &[Value]) -> bool {
+    history
+        .iter()
+        .skip(leading_fixed_blocks(history))
+        .any(|m| matches!(m.get("role").and_then(Value::as_str), Some("user" | "assistant")))
+}
+
+/// 空会话裸重试的收口文案（界面直接显示，纯文字不带 emoji —— `forbidden.md` §禁用 12）。
+const BARE_RETRY_NOTICE: &str = "当前会话还没有上一轮对话，请说明你想执行的具体任务。";
+
+/// 空会话裸重试的短路收口：一条 `result`、零工具调用、`num_turns=1`，不写记忆。
+///
+/// 必须与 `run_query` 的正常收口**同样**把 Turn / 检查点 / 遥测收干净，否则前端会
+/// 停在「进行中」（与 CMD-071 同一个坑的另一面）。
+fn finish_bare_retry(
+    history: &mut Vec<Value>,
+    base: usize,
+    started: Instant,
+    harness: &mut harness::SessionHarness,
+    turn_guard: &mut Option<journal::TurnGuard>,
+    tctx: &tools::Ctx,
+) {
+    // 本轮压入的那条 user 消息也撤掉：提示已经把话说清楚了，不必留一条「继续」在历史里。
+    history.truncate(base);
+    log::info("空会话裸重试：不发请求、不调工具，直接提示用户说明具体任务");
+    write_turn_checkpoint(harness, &tctx.cwd, "completed", 0);
+    harness.end_turn("success");
+    // 与正常收口同源：不显式 complete 的话 `TurnGuard::drop` 会把这条 run 记成
+    // `suspended`（= 等宿主提示「可以续跑」），而这里根本没发生过一次模型往返。
+    if let Some(guard) = turn_guard.as_mut() {
+        guard.checkpoint(history);
+        guard.complete(false);
+    }
+    emit(json!({
+        "type": "result",
+        "subtype": "success",
+        "is_error": false,
+        "duration_ms": started.elapsed().as_millis() as u64,
+        "num_turns": 1,
+        "result": BARE_RETRY_NOTICE,
+        "session_id": session_id(),
+        "total_cost": cost_json(0, 0, 0, 0),
+        "usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "subagent": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "cache_creation_input_tokens": 0,
+                "requests": 0,
+            },
+            "review": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "cache_creation_input_tokens": 0,
+                "requests": 0,
+            },
+            "requests": [],
+        },
+    }));
+}
+
 /// 本条用户消息是否要求「先解释、再决定是否继续」。
 fn explain_first_requested(prompt: &str) -> bool {
     let lower = prompt.to_lowercase();
@@ -11920,6 +12034,17 @@ fn run_query(
     // 回滚锚点：本轮压入的所有消息（user / assistant / tool_result）都在其后。
     // 压缩会丢掉历史开头的消息，锚点需同步左移（见 compact_history 的返回值）。
     let mut base = history.len();
+
+    // ── P0.2：空会话裸重试前置短路 ───────────────────────────────
+    // 「继续」/「再试一次」在**没有上一轮**时没有任何主语可依：模型只能靠扫目录去猜，
+    // 猜出来的任务还会进记忆。这里在入口直接回一句提示，零工具调用、零请求、零记忆写入。
+    // 带图片附件的「继续」不算：附件本身就是主语（`image_blocks` 非空即放行）。
+    if image_blocks.is_empty() && is_bare_retry_without_context(has_conversation_history(history), prompt)
+    {
+        finish_bare_retry(history, base, started, harness, &mut turn_guard, tctx);
+        return;
+    }
+
     // 文本在前、图片按原顺序在后（端点侧图文顺序有语义；且 history 第一条**必须**是
     // 文本块 —— 前缀缓存与前端的标题推导都吃这条不变量，见 §11 规则 18 ①）。
     // CMD-064：**不再**在这里按 prompt 里的 Windows 路径注入「你的第一个工具调用必须是
@@ -15574,6 +15699,79 @@ mod tests {
         assert_eq!(c.hash, format!("{:016x}", log::hash64("用户偏好 4 空格缩进")));
         assert_eq!(c.len, "用户偏好 4 空格缩进".chars().count() as u32);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P0.2：空会话裸重试 / 无主语指令的前置短路判据。
+    ///
+    /// 事故形状：新建对话第一句就是「继续」或「再试一次」——模型没有上文可依，只能
+    /// 扫目录猜上一轮在干什么，十几轮工具调用之后猜出来的话题还进了长期记忆。
+    #[test]
+    fn bare_retry_without_context_is_short_circuited_only_when_history_is_empty() {
+        // 有上文 ⇒ 永远放行（「继续」在正常对话里是最常见的一句）。
+        for p in ["继续", "再试一次", "retry"] {
+            assert!(
+                !is_bare_retry_without_context(true, p),
+                "有历史时不得短路：{p}"
+            );
+        }
+
+        // 空会话 + 八个裸词（含大小写与末尾标点变体）⇒ 全部短路。
+        for p in [
+            "继续",
+            "再试一次",
+            "重试一下",
+            "重试",
+            "再来一次",
+            "try again",
+            "Retry",
+            "CONTINUE",
+            "  继续。 ",
+            "try again!",
+            "重试……",
+        ] {
+            assert!(
+                is_bare_retry_without_context(false, p),
+                "空会话裸重试必须短路：{p}"
+            );
+        }
+
+        // 带主语的指令必须原样放行 —— 拦住它就是功能倒退。
+        for p in [
+            "继续改 src/lib.rs 的 parse_args",
+            "重试上一次的构建",
+            "continue the refactor in tools.rs",
+            "retry the build",
+            "继续 看一下 error 日志",
+        ] {
+            assert!(
+                !is_bare_retry_without_context(false, p),
+                "带主语的指令不得被当成裸重试：{p}"
+            );
+        }
+
+        // 只有标点 / 空白不算裸重试（那是空消息，另有校验）。
+        for p in ["", "   ", "。", "!!!"] {
+            assert!(!is_bare_retry_without_context(false, p), "空消息不是裸重试：{p:?}");
+        }
+    }
+
+    /// 同上的历史判据：注入的固定前缀块（`context_block_message`）是 `role=user`，
+    /// 但它是**上下文块**、不是对话 ⇒ 不能让它把空会话误判成「已经有上文」。
+    #[test]
+    fn conversation_history_ignores_injected_context_blocks() {
+        let ctx_block = context_block_message("记忆快照：用户偏好 4 空格缩进")
+            .expect("非空记忆块必须能生成消息");
+        let empty_with_block = vec![ctx_block.clone()];
+        assert!(
+            !has_conversation_history(&empty_with_block),
+            "只注入固定前缀块时仍是空会话"
+        );
+
+        let mut with_turn = empty_with_block.clone();
+        with_turn.push(json!({"role":"user","content":[{"type":"text","text":"读一下 tools.rs"}]}));
+        assert!(has_conversation_history(&with_turn), "有 user 消息才算有上文");
+
+        assert!(!has_conversation_history(&[]), "空 history 就是空会话");
     }
 
     /// ② 事件出口：非空持久事实进 `system/memory_candidates`，凭据 / 空列表不发事件。
