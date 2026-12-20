@@ -367,7 +367,6 @@ mod imp {
     }
 
     /// 启动命令行：`"<Lunac.exe>" --background`（静默进托盘，首次热键即用）。
-    #[cfg(test)]
     fn startup_command_line() -> Result<String, String> {
         let exe = resolve_app_exe()?.display().to_string();
         Ok(format!("\"{exe}\" --background"))
