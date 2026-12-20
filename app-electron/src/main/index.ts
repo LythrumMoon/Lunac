@@ -1701,6 +1701,29 @@ async function bootstrap(): Promise<void> {
       return false;
     }
   });
+  // P1.1：URL 标签页与对话流链接的「在系统浏览器打开」。renderer 侧的
+  // `window.open` 会被 `setWindowOpenHandler` 一律拒绝，所以外链只走这里，
+  // 并且只放行 http / https —— `file:` / `javascript:` / `data:` 直接拒绝。
+  ipcMain.handle("lunac:open-external-url", async (_event, rawUrl?: unknown): Promise<boolean> => {
+    if (typeof rawUrl !== "string") {
+      return false;
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl.trim());
+    } catch {
+      return false;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    try {
+      await shell.openExternal(parsed.toString());
+      return true;
+    } catch {
+      return false;
+    }
+  });
   // Phase 8 overlay channel: showing a highlight is what first creates the
   // transparent window, so an unused feature costs 0 GPU.
   ipcMain.handle("lunac:collab-overlay-highlight", (_event, request?: unknown): boolean => {

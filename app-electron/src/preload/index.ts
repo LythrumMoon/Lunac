@@ -302,6 +302,9 @@ contextBridge.exposeInMainWorld("lunac", {
   /** 预览区「在文件夹中显示」：主进程走原生 `shell.showItemInFolder`。 */
   revealInFolder: (filePath: string): Promise<boolean> =>
     ipcRenderer.invoke("lunac:reveal-in-folder", filePath),
+  /** P1.1：URL 标签页 / 对话流链接 -> 系统默认浏览器（只有 http/https）。 */
+  openExternalUrl: (url: string): Promise<boolean> =>
+    ipcRenderer.invoke("lunac:open-external-url", url),
   resizeLauncher: (height: number, width?: number): Promise<boolean> =>
     ipcRenderer.invoke("lunac:resize-launcher", height, width),
   resizeMusicWindow: (mini: boolean): Promise<boolean> =>

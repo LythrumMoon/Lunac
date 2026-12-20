@@ -109,7 +109,7 @@ export function normalizeAddress(input: string): string {
 }
 
 /** 是否跑在真正的 Electron 渲染进程里（jsdom / 浏览器预览下为 false）。 */
-function hasElectronHost(): boolean {
+export function hasElectronHost(): boolean {
   return typeof navigator !== "undefined" && /Electron/i.test(navigator.userAgent ?? "");
 }
 
@@ -130,7 +130,7 @@ export function describeAction(step: ComputerUseElement | null): string {
 }
 
 /** `webview` 宿主上用到的几个方法（Electron WebviewTag 的子集）。 */
-interface WebviewProps {
+export interface WebviewProps {
   src?: string;
   partition?: string;
   className?: string;
@@ -138,7 +138,7 @@ interface WebviewProps {
 }
 
 /** 把原生 `<webview>` 标签当成一个普通组件渲染（避免额外声明 JSX 全局类型）。 */
-const Webview = "webview" as unknown as (props: WebviewProps) => null;
+export const Webview = "webview" as unknown as (props: WebviewProps) => null;
 
 type WebviewElement = HTMLElement & {
   loadURL?: (url: string) => void;

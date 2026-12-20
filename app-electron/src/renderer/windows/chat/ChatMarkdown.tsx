@@ -11,6 +11,7 @@
 import { Fragment, useMemo, type ReactNode } from "react";
 
 import { canonicalPath } from "../../api/canonicalPath";
+import { openUrlInSystemBrowser } from "../../utils/systemBrowser";
 
 export type InlineKind = "text" | "bold" | "italic" | "code" | "path" | "filePath" | "url";
 
@@ -451,18 +452,71 @@ function InlineText({
         );
       case "url":
         return (
-          <button
-            key={index}
-            type="button"
-            className="lunac-md__url"
-            title={token.text}
-            onClick={(event) => {
-              event.stopPropagation();
-              onOpenUrl?.(token.text);
-            }}
-          >
-            {token.text}
-          </button>
+          <span key={index} className="lunac-md__url-card" data-url={token.text}>
+            <button
+              type="button"
+              className="lunac-md__url"
+              title={`在预览区打开 ${token.text}（按住 Shift 用系统浏览器打开）`}
+              onClick={(event) => {
+                event.stopPropagation();
+                // P1.1：click 落在预览工作区的 url 标签页，Shift 才丢给系统浏览器。
+                if (event.shiftKey || event.ctrlKey || event.metaKey) {
+                  openUrlInSystemBrowser(token.text);
+                  return;
+                }
+                onOpenUrl?.(token.text);
+              }}
+              onAuxClick={(event) => {
+                // Middle click: the browser habit is "open outside".
+                if (event.button === 1) {
+                  event.stopPropagation();
+                  openUrlInSystemBrowser(token.text);
+                }
+              }}
+            >
+              <svg
+                width="11"
+                height="11"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1.5 1.5" />
+                <path d="M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1.5-1.5" />
+              </svg>
+              <span className="lunac-md__url-text">{token.text}</span>
+            </button>
+            <button
+              type="button"
+              className="lunac-md__url-open"
+              title="在系统浏览器打开"
+              aria-label="在系统浏览器打开"
+              onClick={(event) => {
+                event.stopPropagation();
+                openUrlInSystemBrowser(token.text);
+              }}
+            >
+              <svg
+                width="11"
+                height="11"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M14 4h6v6" />
+                <path d="M20 4l-8.5 8.5" />
+                <path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4" />
+              </svg>
+            </button>
+          </span>
         );
       default:
         return <Fragment key={index}>{token.text}</Fragment>;

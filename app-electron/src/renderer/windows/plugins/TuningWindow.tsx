@@ -2825,6 +2825,14 @@ export function TuningWindow({
                 aria-expanded={deviceMenuOpen}
                 onClick={() => setDeviceMenuOpen((open) => !open)}
               >
+                <svg
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                  className="lunac-tuning__device-icon"
+                >
+                  <path d="M4 9.5h3l4.5-3.5v12L7 14.5H4z" />
+                  <path d="M16.5 9a4 4 0 0 1 0 6" />
+                </svg>
                 <span className="lunac-tuning__device-name">
                   {selectedDevice?.name ?? "选择输出设备"}
                 </span>
@@ -2860,6 +2868,14 @@ export function TuningWindow({
                         )
                       }
                     >
+                      <svg
+                        viewBox="0 0 24 24"
+                        aria-hidden="true"
+                        className="lunac-tuning__device-icon"
+                      >
+                        <path d="M4 9.5h3l4.5-3.5v12L7 14.5H4z" />
+                        <path d="M16.5 9a4 4 0 0 1 0 6" />
+                      </svg>
                       <span>{device.name}</span>
                       {device.isDefault ? (
                         <em className="lunac-tuning__device-tag">默认</em>

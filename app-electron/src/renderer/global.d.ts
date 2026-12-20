@@ -185,6 +185,11 @@ declare global {
        * `shell.showItemInFolder` 定位并选中目标文件（不走 explorer.exe 拼参数）。
        */
       revealInFolder?(path: string): Promise<boolean>;
+      /**
+       * P1.1：把 `http:` / `https:` 链接交给系统默认浏览器。主进程会再校验
+       * 一次协议，非 http(s) 一律拒绝。
+       */
+      openExternalUrl?(url: string): Promise<boolean>;
       expandChatWindow?(expanded: boolean): Promise<boolean>;
       resizeMusicWindow?(mini: boolean): Promise<boolean>;
       openPetWindow?(config?: Record<string, unknown>): Promise<boolean>;

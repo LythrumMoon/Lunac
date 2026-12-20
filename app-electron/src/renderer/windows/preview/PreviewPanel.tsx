@@ -74,6 +74,7 @@ import {
 } from "./MonacoDiffView";
 import { ImagePreview, isPreviewImagePath } from "./ImagePreview";
 import { TextFilePreview } from "./TextFilePreview";
+import { UrlPreview, urlTabTitle } from "./UrlPreview";
 
 export type PreviewAction =
   | "file"
@@ -1059,10 +1060,19 @@ export function PreviewPanel({
       visiblePreviewTabs(
         current.some((tab) => tab.id === id)
           ? current
-          : [...current, { id, title: `预览 ${tabTitleFromPath(url)}`, kind: "url", target: url }],
+          : [...current, { id, title: `预览 ${urlTabTitle(url)}`, kind: "url", target: url }],
       ),
     );
     setActiveId(id);
+  };
+
+  /** 地址栏跳转：把 URL 标签页原地改成新地址，不留一串重复标签。 */
+  const navigateUrlTab = (tabId: string, url: string) => {
+    setTabs((current) =>
+      current.map((tab) =>
+        tab.id === tabId && tab.kind === "url" ? { ...tab, target: url } : tab,
+      ),
+    );
   };
 
   /**
@@ -1158,6 +1168,15 @@ export function PreviewPanel({
   };
 
   const openNavigationTarget = (target: CardTarget) => {
+    // P1.1: a URL is never a workspace path — resolving it against the root
+    // would turn `https://…` into `<root>\https:\…`. Hand it straight on.
+    if (target.type === "url") {
+      const address = (target.target ?? "").trim();
+      if (address) {
+        openUrlTab(address);
+      }
+      return;
+    }
     const value = resolveNavigationPath(target.target);
     if (!value) {
       return;
@@ -1171,10 +1190,6 @@ export function PreviewPanel({
       setCommandInspector(value);
       return;
     }
-    if (target.type === "url") {
-      openUrlTab(value);
-      return;
-    }
     openFile(value);
     if (target.line !== undefined) {
       onOpenDiff?.(value, target.line);
@@ -1186,7 +1201,11 @@ export function PreviewPanel({
     if (!navigationTarget) {
       return;
     }
-    const value = resolveNavigationPath(navigationTarget.target);
+    // A URL never goes through workspace-path resolution (see openNavigationTarget).
+    const value =
+      navigationTarget.type === "url"
+        ? (navigationTarget.target ?? "").trim()
+        : resolveNavigationPath(navigationTarget.target);
     if (!value) {
       return;
     }
@@ -1438,23 +1457,7 @@ export function PreviewPanel({
         if (!target) {
           break;
         }
-        const id = `url:${target}`;
-        setTabs((current) =>
-          visiblePreviewTabs(
-            current.some((tab) => tab.id === id)
-              ? current
-              : [
-                  ...current,
-                  {
-                    id,
-                    title: `预览 ${tabTitleFromPath(target)}`,
-                    kind: "url",
-                    target,
-                  },
-                ],
-          ),
-        );
-        setActiveId(id);
+        openUrlTab(target);
         break;
       }
       case "side-question":
@@ -1878,6 +1881,11 @@ export function PreviewPanel({
                   onCompact={onCompactContext}
                   onTrimToolOutputs={onTrimToolOutputs}
                   onExport={onExportContext}
+                />
+              ) : activeTab.kind === "url" ? (
+                <UrlPreview
+                  url={activeTab.target ?? ""}
+                  onNavigate={(next) => navigateUrlTab(activeTab.id, next)}
                 />
               ) : activeTab.kind === "review" ? (
                 <ReviewTab
