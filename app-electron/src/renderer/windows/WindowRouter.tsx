@@ -4426,6 +4426,20 @@ function ChatHost() {
         return;
       }
       setTodos([]);
+      // If the previous turn was stopped/aborted before producing any reply,
+      // the daemon subprocess was killed and its in-memory history is empty.
+      // Carry that unanswered user instruction into the outgoing prompt so
+      // follow-ups like "重试一下" never lose context.
+      const priorTurns = turnsBySessionRef.current[targetSessionId] ?? [];
+      const prevTurn = priorTurns.length >= 2 ? priorTurns[priorTurns.length - 2] : undefined;
+      const carryStoppedPrompt =
+        prevTurn &&
+        (prevTurn.terminalReason === "stopped" || prevTurn.terminalReason === "error") &&
+        !prevTurn.answer.trim() &&
+        Boolean(prevTurn.user?.trim());
+      const outgoingPrompt = carryStoppedPrompt
+        ? `[上一轮用户指令被提前停止，尚未收到回复]\n${prevTurn!.user!.trim()}\n\n[当前用户消息]\n${prompt}`
+        : prompt;
       client
         .agentStart(slot)
         .catch(() => {})
@@ -4443,7 +4457,7 @@ function ChatHost() {
               tool_profile: toolProfileForCoreMode(coreModeRef.current) || undefined,
               line: JSON.stringify({
                 type: "user",
-                message: { role: "user", content: prompt },
+                message: { role: "user", content: outgoingPrompt },
               }),
             })
             .catch(() => setSessionRunning(targetSessionId, false));

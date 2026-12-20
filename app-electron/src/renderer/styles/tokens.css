@@ -2684,11 +2684,11 @@ button {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  width: min(560px, 100%);
-  margin: 6px auto 0;
-  padding: 10px 12px 8px;
+  width: 100%;
+  margin: 0;
+  padding: 10px 14px 10px;
   border: var(--lunac-border-width) solid var(--lunac-border);
-  border-radius: 12px;
+  border-radius: 10px;
   background: var(--lunac-surface-raised);
   box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
   overflow-y: auto;
@@ -2702,8 +2702,8 @@ button {
   z-index: 60;
   display: flex;
   align-items: flex-start;
-  justify-content: center;
-  padding: 8px 0 24px;
+  justify-content: stretch;
+  padding: 8px 12px 24px;
 }
 
 .lunac-chat-window__advisory-modal .lunac-advisory-questionnaire {

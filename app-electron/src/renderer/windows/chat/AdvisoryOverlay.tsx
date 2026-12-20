@@ -38,7 +38,7 @@ function SeverityGlyph({ severity }: { severity: AdvisorySeverity }) {
   );
 }
 
-export function AdvisoryToast({ store, maxWidth = 680 }: AdvisoryToastProps) {
+export function AdvisoryToast({ store, maxWidth }: AdvisoryToastProps) {
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const item = snapshot.activeToast;
   if (!item) {
@@ -53,7 +53,7 @@ export function AdvisoryToast({ store, maxWidth = 680 }: AdvisoryToastProps) {
       className="lunac-advisory-toast"
       data-testid="advisory-toast"
       data-severity={item.severity}
-      style={{ maxWidth }}
+      style={maxWidth ? { maxWidth } : undefined}
       onMouseEnter={() => store.pauseToastTimer()}
       onMouseLeave={() => store.resumeToastTimer()}
     >
