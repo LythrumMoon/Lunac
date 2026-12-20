@@ -861,6 +861,30 @@ button {
   padding: 16px 24px 96px;
 }
 
+/* 批次 3 / Quote-1：输入卡「跳转」定位到的原文所在节点，短时淡蓝脉冲高亮。 */
+.lunac-quote-jump-highlight {
+  animation: lunac-quote-jump-pulse 1600ms var(--lunac-ease-out) 1;
+}
+
+@keyframes lunac-quote-jump-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(var(--lunac-accent-rgb), 0);
+    background-color: rgba(var(--lunac-accent-rgb), 0);
+  }
+  18% {
+    box-shadow: 0 0 0 2px rgba(var(--lunac-accent-rgb), 0.55);
+    background-color: rgba(var(--lunac-accent-rgb), 0.16);
+  }
+  60% {
+    box-shadow: 0 0 0 2px rgba(var(--lunac-accent-rgb), 0.35);
+    background-color: rgba(var(--lunac-accent-rgb), 0.1);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(var(--lunac-accent-rgb), 0);
+    background-color: rgba(var(--lunac-accent-rgb), 0);
+  }
+}
+
 .lunac-chat-turn {
   margin: 0 0 18px;
 }
@@ -5523,6 +5547,14 @@ button {
   color: var(--lunac-text-muted);
   font-size: 10.5px;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 行内小提示（如开机自启的「Run 兜底 / 计划任务」）：紧跟标签，弱于正文。 */
+.lunac-settings-row__hint {
+  margin-left: 6px;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
   white-space: nowrap;
 }
 
@@ -12442,6 +12474,12 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   color: var(--lunac-text);
 }
 
+/* 阶段文案：长句不撑破弹窗宽度，允许折行。 */
+.lunac-usage-pop__stage-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .lunac-usage-pop__stage[data-active="true"] .lunac-usage-pop__stage-index {
   border-color: rgba(var(--lunac-accent-rgb), 0.8);
   background: rgba(var(--lunac-accent-rgb), 0.18);
@@ -12506,6 +12544,14 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   padding: 12px 6px;
   color: var(--lunac-text-muted);
   text-align: center;
+}
+
+/* 批次 3：内置参考价的口径说明（人工整理，非官方实时价）。 */
+.lunac-usage-pop__note {
+  margin: 0;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  line-height: 1.4;
 }
 
 .lunac-mind-tiles {

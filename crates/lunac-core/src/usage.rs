@@ -313,15 +313,159 @@ fn pending_path(root: &Path) -> PathBuf {
     crate::sandbox::workdir(root).join("lunac-pricing.pending.json")
 }
 
+// ── 内置参考价（批次 3）─────────────────────────────────────────────
+//
+// 这是**人工整理的参考价**，不是官方实时价，也不假装是同步结果：界面上必须
+// 标成「参考价 / 可手动编辑」，用户改过的值永远以 `config/ai/pricing.json`
+// 为准。单位：元 / 百万 token；`(input, cache_read, cache_write, output)`。
+
+/// 内置主流模型参考单价表。
+pub const REFERENCE_PRICES: [(&str, [f64; 4]); 12] = [
+    ("deepseek-chat", [2.0, 0.5, 0.0, 8.0]),
+    ("deepseek-reasoner", [4.0, 1.0, 0.0, 16.0]),
+    ("deepseek-flash", [1.0, 0.2, 0.0, 4.0]),
+    ("deepseek-v4-flash", [1.0, 0.02, 0.0, 4.0]),
+    ("deepseek-v4.1-flash", [1.0, 0.2, 0.0, 4.0]),
+    ("deepseek-v4.1-flash-fast", [0.5, 0.1, 0.0, 2.0]),
+    ("gpt-4o", [17.5, 8.75, 0.0, 70.0]),
+    ("gpt-4o-mini", [1.05, 0.525, 0.0, 4.2]),
+    ("claude-sonnet-4", [21.0, 2.1, 26.25, 105.0]),
+    ("claude-3-5-sonnet", [21.0, 2.1, 26.25, 105.0]),
+    ("claude-3-5-haiku", [5.6, 0.56, 7.0, 28.0]),
+    ("default", [2.0, 0.5, 0.0, 8.0]),
+];
+
+/// 内置参考价（记为「参考价，可手动编辑」，绝不是「已同步官方实时价」）。
+const REFERENCE_PRICE_NOTE: &str = "内置参考价（人工整理，非官方实时价，可在定价表里手动改）";
+
+/// 把内置参考价生成一份合法定价表 JSON 文本（供「一键填入参考价」用）。
+pub fn reference_pricing_json(updated_at: &str) -> String {
+    let mut models = serde_json::Map::new();
+    for (name, [input, cache_read, cache_write, output]) in REFERENCE_PRICES {
+        models.insert(
+            name.to_string(),
+            serde_json::json!({
+                "input": input,
+                "cache_read": cache_read,
+                "cache_write": cache_write,
+                "output": output,
+                "note": REFERENCE_PRICE_NOTE,
+            }),
+        );
+    }
+    let mut value = serde_json::json!({ "models": models });
+    if validate_iso_date(updated_at).is_ok() {
+        value["updated_at"] = serde_json::json!(updated_at);
+    }
+    // 老文件里的 `holidays` 一个都不动：参考价只补 `models`。
+    serde_json::to_string_pretty(&value).unwrap_or_default()
+}
+
+/// `pricing.json` 里有没有「真的配过价」的模型（至少一个非全 0 的模型条目）。
+pub fn pricing_has_configured_models(text: &str) -> bool {
+    let value: serde_json::Value = match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let Some(models) = value.get("models").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    models.values().any(|entry| {
+        ["input", "cache_read", "cache_write", "output"]
+            .iter()
+            .any(|key| entry.get(*key).and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0)
+    })
+}
+
+/// 把内置参考价并入现有定价表：只补 `models` 里**还没有**的模型名，已有条目
+/// （用户手动编辑过的）原样保留；顶层 `holidays` / `updated_at` 也不动。
+///
+/// 走 `validate_and_apply_pricing_json` 同一道校验 + 原子写盘，绝不留下半份表。
+pub fn apply_reference_pricing_json(root: &Path, today: &str) -> Result<usize, String> {
+    let path = pricing_path(root);
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut value: serde_json::Value = {
+        let trimmed = existing.trim_start_matches('\u{feff}').trim();
+        if trimmed.is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_str(trimmed)
+                .map_err(|_| "现有定价表不是合法 JSON，无法填入参考价（原文件未改动）")?
+        }
+    };
+    if value.as_object().is_none() {
+        return Err("现有定价表的顶层不是对象，无法填入参考价（原文件未改动）".to_string());
+    }
+    if value.get("models").is_some_and(|m| !m.is_object()) {
+        return Err("现有定价表的 `models` 不是对象，无法填入参考价（原文件未改动）".to_string());
+    }
+    if value.get("models").map(|m| m.as_object().map_or(true, |o| o.is_empty())).unwrap_or(true) {
+        value["models"] = serde_json::json!({});
+    }
+    let mut touched = 0usize;
+    for (name, [input, cache_read, cache_write, output]) in REFERENCE_PRICES {
+        let models = value["models"].as_object_mut().expect("models 已归一为对象");
+        if models.contains_key(name) {
+            continue;
+        }
+        models.insert(
+            name.to_string(),
+            serde_json::json!({
+                "input": input,
+                "cache_read": cache_read,
+                "cache_write": cache_write,
+                "output": output,
+                "note": REFERENCE_PRICE_NOTE,
+            }),
+        );
+        touched += 1;
+    }
+    if validate_iso_date(today).is_ok() {
+        value["updated_at"] = serde_json::json!(today);
+    }
+    validate_candidate_pricing(&value)
+        .map_err(|e| format!("参考价写入失败（原文件未改动）：{e}"))?;
+    write_pricing_atomically(root, &value)?;
+    Ok(touched)
+}
+
+/// 只写 `config/ai/pricing.json`：同目录 `.tmp` → flush → `rename`。
+fn write_pricing_atomically(root: &Path, value: &serde_json::Value) -> Result<(), String> {
+    let out = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    let path = pricing_path(root);
+    let parent = path.parent().ok_or("定价表路径没有父目录")?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let tmp = parent.join("pricing.json.tmp");
+    {
+        let mut file = std::fs::File::create(&tmp)
+            .map_err(|e| format!("写不了 {}：{e}", tmp.display()))?;
+        file.write_all(format!("{out}\n").as_bytes())
+            .map_err(|e| format!("写不了 {}：{e}", tmp.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("写不了 {}：{e}", tmp.display()))?;
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("替换 {} 失败：{e}", path.display())
+    })
+}
+
 /// 面板要的一份状态：正式表 / 候选表的路径与原文（读不出就是空串，不报错）。
+///
+/// 批次 3：另附内置参考价与「是否真的配过价」的判据 —— 面板据此显示
+/// 「未配置单价 / 编辑参考价」，绝不把缺失或全 0 的 `default` 说成已同步官方价。
 pub fn pricing_state_json(root: &Path) -> String {
     let path = pricing_path(root);
     let pending = pending_path(root);
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
     serde_json::json!({
         "path": path.display().to_string(),
-        "text": std::fs::read_to_string(&path).unwrap_or_default(),
+        "text": text,
         "pendingPath": pending.display().to_string(),
         "pendingText": std::fs::read_to_string(&pending).unwrap_or_default(),
+        "modelsConfigured": pricing_has_configured_models(&text),
+        "referenceText": reference_pricing_json(""),
+        "referenceNote": REFERENCE_PRICE_NOTE,
     })
     .to_string()
 }
@@ -628,23 +772,7 @@ pub fn validate_and_apply_pricing_json(root: &Path, candidate_json: &str) -> Res
     let value: serde_json::Value = serde_json::from_str(&text)
         .map_err(|e| format!("不是合法 JSON：{e}"))?;
     let count = validate_candidate_pricing(&value)?;
-    let out = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
-    let path = pricing_path(root);
-    let parent = path.parent().ok_or("定价表路径没有父目录")?;
-    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let tmp = parent.join("pricing.json.tmp");
-    {
-        let mut file = std::fs::File::create(&tmp)
-            .map_err(|e| format!("写不了 {}：{e}", tmp.display()))?;
-        file.write_all(format!("{out}\n").as_bytes())
-            .map_err(|e| format!("写不了 {}：{e}", tmp.display()))?;
-        file.sync_all()
-            .map_err(|e| format!("写不了 {}：{e}", tmp.display()))?;
-    }
-    std::fs::rename(&tmp, &path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("替换 {} 失败：{e}", path.display())
-    })?;
+    write_pricing_atomically(root, &value)?;
     Ok(count)
 }
 
@@ -1078,6 +1206,104 @@ mod tests {
             !PRICING_UPDATING.load(Ordering::SeqCst),
             "守卫 drop 后闸门必须回到 false"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 批次 3：内置参考价绝不全 0，且覆盖常见主流模型名。
+    #[test]
+    fn reference_prices_cover_mainstream_models_and_are_not_all_zero() {
+        for needed in [
+            "deepseek-chat",
+            "deepseek-reasoner",
+            "deepseek-flash",
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-fast",
+            "gpt-4o",
+            "gpt-4o-mini",
+            "claude-sonnet-4",
+            "claude-3-5-sonnet",
+        ] {
+            let mut found = None;
+            for (name, prices) in REFERENCE_PRICES {
+                if name == needed {
+                    found = Some(prices);
+                }
+            }
+            let prices = found.unwrap_or_else(|| panic!("参考价表必须覆盖 `{needed}`"));
+            assert!(prices[0] > 0.0, "`{needed}` 的 input 参考价不得为 0");
+            assert!(prices[3] > 0.0, "`{needed}` 的 output 参考价不得为 0");
+        }
+        // 生成的 JSON 必须能通过同一道定价表校验（用户手改的那份也过这一关）。
+        let text = reference_pricing_json("2026-03-01");
+        validate_pricing_text(&text).expect("内置参考价必须是一份合法定价表");
+        assert!(pricing_has_configured_models(&text));
+    }
+
+    /// 批次 3：缺失 / 只有全 0 default 时不算「已配置单价」。
+    #[test]
+    fn zero_default_only_pricing_is_not_counted_as_configured() {
+        assert!(!pricing_has_configured_models(""));
+        assert!(!pricing_has_configured_models(
+            r#"{"models":{"default":{"input":0,"cache_read":0,"cache_write":0,"output":0}}}"#
+        ));
+        assert!(pricing_has_configured_models(
+            r#"{"models":{"deepseek-chat":{"input":2,"cache_read":0.5,"cache_write":0,"output":8}}}"#
+        ));
+    }
+
+    /// 批次 3：一键填入参考价只补缺失模型，用户手改过的条目与 holidays 原样保留。
+    #[test]
+    fn applying_reference_pricing_keeps_manual_edits_and_holidays() {
+        let root = temp_root("pricing-reference");
+        let path = pricing_path(&root);
+        std::fs::create_dir_all(path.parent().expect("父目录")).expect("mkdir");
+        std::fs::write(
+            &path,
+            r#"{
+  "holidays": ["2026-01-01"],
+  "models": {
+    "deepseek-chat": { "input": 99, "cache_read": 1, "cache_write": 0, "output": 99 },
+    "my-local-model": { "input": 3, "cache_read": 0, "cache_write": 0, "output": 6 }
+  }
+}"#,
+        )
+        .expect("write");
+
+        let count = apply_reference_pricing_json(&root, "2026-03-01").expect("填入参考价");
+        assert!(count > 0, "必须补进缺失的参考价模型");
+        let text = std::fs::read_to_string(&path).expect("读回");
+        validate_pricing_text(&text).expect("写完仍必须是合法定价表");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        // 手改过的值绝不被参考价覆盖。
+        assert_eq!(value["models"]["deepseek-chat"]["input"], serde_json::json!(99));
+        assert_eq!(value["models"]["my-local-model"]["output"], serde_json::json!(6));
+        // 缺的模型被补上。
+        assert!(value["models"]["gpt-4o"]["input"].as_f64().unwrap_or(0.0) > 0.0);
+        assert_eq!(value["holidays"], serde_json::json!(["2026-01-01"]));
+        assert_eq!(value["updated_at"], serde_json::json!("2026-03-01"));
+
+        // 已填过一次后再拒绝非法的现有表。
+        std::fs::write(&path, "not json").expect("write broken");
+        assert!(apply_reference_pricing_json(&root, "2026-03-01").is_err());
+        assert_eq!(std::fs::read_to_string(&path).expect("原文件未改动"), "not json");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 批次 3：`pricing_state_json` 必须带上参考价与「是否已配价」的判据。
+    #[test]
+    fn pricing_state_exposes_reference_prices_and_configured_flag() {
+        let root = temp_root("pricing-state");
+        let state: serde_json::Value =
+            serde_json::from_str(&pricing_state_json(&root)).expect("json");
+        assert_eq!(state["modelsConfigured"], serde_json::json!(false));
+        assert!(state["referenceNote"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("参考价"));
+        assert!(state["referenceText"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("deepseek-chat"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

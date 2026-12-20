@@ -13,7 +13,9 @@ import {
   insertInlineReferenceAtCaret,
   isImagePath,
   matchSlashCommands,
+  promptTextWithInlineReferences,
   readLocalImagePreview,
+  restoreInlineReferences,
   rememberComposerCaret,
   serializeInlineEditor,
 } from "../src/renderer/windows/chat/ChatInputCard";
@@ -751,5 +753,50 @@ describe("ChatInputCard 内联 @ 引用芯片（2.5-A）", () => {
     const single = document.createElement("div");
     single.innerHTML = "<div>只有一行</div>";
     expect(serializeInlineEditor(single)).toBe("只有一行");
+  });
+
+  it("批次 3：跳转按钮把引用原文交给对话流定位，点击后收起编辑框", () => {
+    const onJumpToQuote = vi.fn();
+    render(
+      <ChatInputCard
+        value={refValue}
+        onChange={() => undefined}
+        onJumpToQuote={onJumpToQuote}
+      />,
+    );
+    const capsule = screen.getByTestId("inline-ref-capsule");
+    fireEvent.mouseOver(capsule);
+    fireEvent.click(capsule);
+    expect(screen.getByTestId("inline-ref-editor")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("inline-ref-jump"));
+    expect(onJumpToQuote).toHaveBeenCalledWith("同步层的冲突要按来源优先级解");
+    expect(screen.queryByTestId("inline-ref-editor")).toBeNull();
+  });
+
+  it("批次 3：发给模型的 prompt 把引用展开成可读上下文，绝不带裸 [[ref]] 标签", () => {
+    const outgoing = promptTextWithInlineReferences(
+      "把这段改成内联芯片 [[ref]]同步层的冲突要按来源优先级解[[/ref]] 然后补测试",
+    );
+    expect(outgoing).not.toContain("[[ref]]");
+    expect(outgoing).not.toContain("[[/ref]]");
+    expect(outgoing).toContain("> [引用] 同步层的冲突要按来源优先级解");
+    expect(outgoing).toContain("把这段改成内联芯片");
+    expect(outgoing).toContain("然后补测试");
+  });
+
+  it("批次 3：没有内联引用令牌时 prompt 原样返回", () => {
+    expect(promptTextWithInlineReferences("普通问题\n第二行")).toBe("普通问题\n第二行");
+  });
+
+  it("批次 3：历史里的引用上下文还原回 @ 令牌，气泡与跳转都不退化", () => {
+    const sent =
+      "把这段改成内联芯片\n> [引用] 同步层的冲突要按来源优先级解\n\n然后补测试";
+    const restored = restoreInlineReferences(sent);
+    expect(restored).toContain("[[ref]]同步层的冲突要按来源优先级解[[/ref]]");
+    expect(inlineReferencesOf(restored)).toEqual(["同步层的冲突要按来源优先级解"]);
+    // 已有令牌的正文原样返回，不会被二次改写。
+    expect(restoreInlineReferences(refValue)).toBe(refValue);
+    // 普通正文不动。
+    expect(restoreInlineReferences("普通问题")).toBe("普通问题");
   });
 });

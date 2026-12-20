@@ -309,6 +309,7 @@ fn dispatch_scoped(
         ("GET", "/api/ai/pricing") => settings::ai_pricing(root),
         ("POST", "/api/ai/pricing/silent") => settings::ai_pricing_silent(root),
         ("POST", "/api/ai/pricing/agent") => settings::ai_pricing_agent(root),
+        ("POST", "/api/ai/pricing/reference") => settings::ai_pricing_reference(root),
         ("POST", "/api/ai/pricing/open") => settings::ai_pricing_open(root),
 
         ("POST", "/api/mind/retrieve") => mind::retrieve(root, body),

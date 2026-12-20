@@ -51,6 +51,18 @@ function renderWindow(overrides: Partial<Parameters<typeof ChatWindow>[0]> = {})
 }
 
 describe("ChatWindow assembly", () => {
+  it("批次 3：引用面板「跳转」找不到原文时只给轻提示，不抛错", () => {
+    renderWindow({
+      value: "把这段改一下 [[ref]]对话流里不存在的段落[[/ref]] 然后补测试",
+    });
+    const capsule = screen.getByTestId("inline-ref-capsule");
+    fireEvent.mouseOver(capsule);
+    fireEvent.click(capsule);
+    fireEvent.click(screen.getByTestId("inline-ref-jump"));
+    const toast = screen.getByTestId("quote-jump-toast");
+    expect(toast.textContent).toBe("未在当前对话流找到原文");
+  });
+
   it("wires the sidebar, advisory pill, stream, dock and input card", () => {
     const store = new AdvisoryStore();
     const { container } = render(

@@ -877,6 +877,7 @@ import {
   contextUsagePercent,
   isImageAttachment,
   normalizeLocalPath,
+  promptTextWithInlineReferences,
   toolProfileForCoreMode,
 } from "./chat/ChatInputCard";
 import { IDLE_TOKEN_USAGE, tokenUsageFromEvent } from "./chat/tokenUsage";
@@ -4319,7 +4320,10 @@ function ChatHost() {
       }
       const turnAttachments = turnAttachmentsFromInput(attachmentsRef.current);
       const composed = withAttachmentContext(text, attachmentsRef.current);
-      const prompt = composed.trim();
+      // 批次 3 / Quote-1：内联 `[[ref]]…[[/ref]]` 令牌只服务于气泡里的 `@` 芯片，
+      // 发给模型前必须展开成可读引用（`> [引用] 原文`），绝不丢引用原文，
+      // 也绝不把裸标签交给模型。用户气泡仍用未展开的 `text`。
+      const prompt = promptTextWithInlineReferences(composed).trim();
       if (!prompt) {
         return;
       }
@@ -4438,7 +4442,7 @@ function ChatHost() {
         !prevTurn.answer.trim() &&
         Boolean(prevTurn.user?.trim());
       const outgoingPrompt = carryStoppedPrompt
-        ? `[上一轮用户指令被提前停止，尚未收到回复]\n${prevTurn!.user!.trim()}\n\n[当前用户消息]\n${prompt}`
+        ? `[上一轮用户指令被提前停止，尚未收到回复]\n${promptTextWithInlineReferences(prevTurn!.user!.trim())}\n\n[当前用户消息]\n${prompt}`
         : prompt;
       client
         .agentStart(slot)

@@ -366,6 +366,28 @@ describe("agentSend session id", () => {
   });
 });
 
+describe("批次 3 / Quote-1 内联引用进 prompt", () => {
+  it("发给后端的 content 里引用展开成可读上下文，既不含裸 [[ref]] 也不丢原文", async () => {
+    render(<WindowRouter kind="chat" />);
+    await screen.findByRole("button", { name: "AI 设置" });
+
+    await typeAndSend("把这段改成内联芯片 [[ref]]同步层的冲突要按来源优先级解[[/ref]] 然后补测试");
+    await waitFor(() => expect(calls).toContain("POST /api/agent/chat0/send"));
+
+    const line = JSON.parse(String(sendBodies[0]?.line ?? "{}")) as {
+      message?: { content?: string };
+    };
+    const content = String(line.message?.content ?? "");
+    expect(content).not.toContain("[[ref]]");
+    expect(content).not.toContain("[[/ref]]");
+    expect(content).toContain("> [引用] 同步层的冲突要按来源优先级解");
+    expect(content).toContain("把这段改成内联芯片");
+    expect(content).toContain("然后补测试");
+
+    messageResolver?.();
+  });
+});
+
 describe("changed files from Write", () => {
   it("keeps the file row for a Write that carries content", () => {
     const files = fileChangesFromTool("Write", {

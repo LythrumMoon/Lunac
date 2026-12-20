@@ -339,6 +339,10 @@ export function AiSettingsHost({
         text: typeof state.text === "string" ? state.text : "",
         pendingPath: typeof state.pendingPath === "string" ? state.pendingPath : "",
         pendingText: typeof state.pendingText === "string" ? state.pendingText : "",
+        modelsConfigured:
+          typeof state.modelsConfigured === "boolean" ? state.modelsConfigured : undefined,
+        referenceText: typeof state.referenceText === "string" ? state.referenceText : "",
+        referenceNote: typeof state.referenceNote === "string" ? state.referenceNote : "",
       });
     } catch {
       setPricing({});
@@ -685,8 +689,34 @@ export function AiSettingsHost({
     if (!client) {
       return;
     }
-    await client.postJson("/api/ai/pricing/agent");
+    // 批次 3：后端明确拒绝（例如只返回全 0 default）时把原因抛给面板显示，
+    // 绝不假装成功。
+    const response = await client.postJson<{
+      result?: { ok?: boolean; updated?: number; error?: string };
+    }>("/api/ai/pricing/agent");
     await loadPricing();
+    if (response?.result && response.result.ok === false) {
+      throw new Error(response.result.error || "更新价格失败");
+    }
+  }, [client, loadPricing]);
+
+  /**
+   * 批次 3：一键填入内置**参考价**（人工整理，非官方实时价）。后端拒绝时
+   * 同样把原因抛给面板，不静默成功。
+   */
+  const fillReferencePricing = useCallback(async () => {
+    if (!client) {
+      return;
+    }
+    const response = await client.postJson<{
+      ok?: boolean;
+      updated?: number;
+      error?: string;
+    }>("/api/ai/pricing/reference");
+    await loadPricing();
+    if (response?.ok === false) {
+      throw new Error(response.error || "填入参考价失败");
+    }
   }, [client, loadPricing]);
 
   /** 先确保 `pricing.json` 已落盘，再交给系统 shell 打开。 */
@@ -847,6 +877,7 @@ export function AiSettingsHost({
         modelFilter: usageModel,
         onModelFilterChange: setUsageModel,
         onUpdatePricing: updatePricing,
+        onFillReferencePricing: fillReferencePricing,
         onOpenPricing: openPricing,
       }}
       mindPane={{

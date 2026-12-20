@@ -558,6 +558,16 @@ pub fn ai_pricing_silent(root: &Path) -> Response {
     Response::ok(json!({ "ok": true, "result": json_or_empty(&result) }))
 }
 
+/// 批次 3：一键填入内置**参考价**（人工整理，非官方实时价）。只补 `models` 里
+/// 还没有的模型名，用户手动编辑过的条目原样保留；返回 `{ok, updated, error}`。
+pub fn ai_pricing_reference(root: &Path) -> Response {
+    // 空日期 = 不改顶层 `updated_at`（参考价不是「官方同步日」）。
+    match usage::apply_reference_pricing_json(root, "") {
+        Ok(updated) => Response::ok(json!({ "ok": true, "updated": updated, "error": "" })),
+        Err(error) => Response::ok(json!({ "ok": false, "updated": 0, "error": error })),
+    }
+}
+
 /// 让 agent 读取官方定价页并产出候选价格表。当前实现复用同一条
 /// tool-free 模型请求（模型本身就是 agent 的在线取数通道），响应形状一致。
 pub fn ai_pricing_agent(root: &Path) -> Response {

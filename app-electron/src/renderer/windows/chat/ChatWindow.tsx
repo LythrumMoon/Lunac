@@ -40,6 +40,7 @@ import {
 } from "./ChatInputCard";
 import {
   ChatStream,
+  jumpToQuotePassage,
   type ChatSelection,
   type ChatTurn,
   type ResumableRunInfo,
@@ -274,6 +275,10 @@ export function ChatWindow({
   const [advisorySeverity, setAdvisorySeverity] = useState<AdvisorySeverity | undefined>();
   const [fallbackPinned, setFallbackPinned] = useState(pinned);
   const [quotes, setQuotes] = useState<QuoteChip[]>([]);
+  /** Batch 3 / Quote-1：引用「跳转」没命中时的轻提示。 */
+  const [quoteJumpNotice, setQuoteJumpNotice] = useState<string | null>(null);
+  const quoteJumpTimer = useRef<number | null>(null);
+  const streamWrapRef = useRef<HTMLDivElement | null>(null);
   const approvalAdvisoryIds = useRef<string[]>([]);
   const advisorySnapshot = useSyncExternalStore(
     advisoryStore?.subscribe ?? noopSubscribe,
@@ -370,6 +375,37 @@ export function ChatWindow({
     onSend?.(message);
     setQuotes([]);
   };
+
+  /**
+   * Batch 3 / Quote-1：内联引用面板的「跳转」。在对话流里按去空白后的原文定位
+   * 并短时高亮；找不到只给一句轻提示，不抛错、不自动重试。
+   */
+  const jumpToQuote = (excerpt: string) => {
+    const root = streamWrapRef.current;
+    const hit = root ? jumpToQuotePassage(root, excerpt) : false;
+    if (quoteJumpTimer.current !== null) {
+      window.clearTimeout(quoteJumpTimer.current);
+      quoteJumpTimer.current = null;
+    }
+    if (hit) {
+      setQuoteJumpNotice(null);
+      return;
+    }
+    setQuoteJumpNotice("未在当前对话流找到原文");
+    quoteJumpTimer.current = window.setTimeout(() => {
+      setQuoteJumpNotice(null);
+      quoteJumpTimer.current = null;
+    }, 2500);
+  };
+
+  useEffect(
+    () => () => {
+      if (quoteJumpTimer.current !== null) {
+        window.clearTimeout(quoteJumpTimer.current);
+      }
+    },
+    [],
+  );
 
   /**
    * The live `TodoWrite` list belongs to the assistant turn that is currently
@@ -560,7 +596,7 @@ export function ChatWindow({
                   ) : null}
                 </div>
               ) : null}
-              <div className="lunac-chat-window__stream-wrap">
+              <div className="lunac-chat-window__stream-wrap" ref={streamWrapRef}>
                 {coreSwitchNotice ? (
                   <div
                     className="lunac-chat-window__core-toast"
@@ -568,6 +604,15 @@ export function ChatWindow({
                     role="status"
                   >
                     {coreSwitchNotice}
+                  </div>
+                ) : null}
+                {quoteJumpNotice ? (
+                  <div
+                    className="lunac-chat-window__core-toast"
+                    data-testid="quote-jump-toast"
+                    role="status"
+                  >
+                    {quoteJumpNotice}
                   </div>
                 ) : null}
                 <ThemedBackdrop
@@ -652,6 +697,7 @@ export function ChatWindow({
                     running={running}
                     quotes={quotes}
                     onRemoveQuote={removeQuote}
+                    onJumpToQuote={jumpToQuote}
                     coreSwitched={inputProps?.coreSwitched ?? coreSwitched}
                   />
                 )}

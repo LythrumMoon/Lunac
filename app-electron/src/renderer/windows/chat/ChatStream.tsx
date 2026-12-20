@@ -27,6 +27,7 @@ import {
   coreModeLabel,
   coreSwitchNotice,
   splitInlineReferences,
+  restoreInlineReferences,
   type CoreModeEffective,
 } from "./ChatInputCard";
 import type { ApprovalRequest, QuestionApproval, ToolApproval } from "./ApprovalDock";
@@ -3360,6 +3361,9 @@ export function UserMessageText({ text }: { text: string }) {
             key={`r${index}`}
             className="lunac-inline-ref lunac-inline-ref--sent"
             data-testid="sent-inline-ref"
+            // 批次 3 / Quote-1：完整原文挂在属性上，引用「跳转」才能按原文命中
+            // 这条消息（气泡里只显示截断摘要）。
+            data-ref-excerpt={segment.excerpt}
           >
             <span className="lunac-inline-ref__capsule" title={segment.excerpt}>
               {QuoteRefIcon}
@@ -3375,6 +3379,98 @@ export function UserMessageText({ text }: { text: string }) {
       )}
     </>
   );
+}
+
+/** 引用「跳转」时在对话流节点上挂的短时高亮 class（约 1.6s 脉冲）。 */
+export const QUOTE_JUMP_HIGHLIGHT_CLASS = "lunac-quote-jump-highlight";
+const QUOTE_JUMP_MS = 1600;
+
+/** 该节点（含子树、含输入框里的 `@` 芯片原文）归一化后是否包含引用原文。 */
+function containsPassage(element: HTMLElement, needle: string): boolean {
+  const raw = [
+    element.textContent ?? "",
+    ...Array.from(element.querySelectorAll("[data-ref-excerpt]")).map(
+      (node) => node.getAttribute("data-ref-excerpt") ?? "",
+    ),
+  ].join(" ");
+  return raw.replace(/\s+/g, " ").includes(needle);
+}
+
+/** 向上找真正滚动的祖先容器（`.lunac-chat-stream` 本身）。 */
+function scrollHostOf(element: HTMLElement): HTMLElement | null {
+  let node: HTMLElement | null = element.parentElement;
+  let fallback: HTMLElement | null = null;
+  while (node) {
+    const overflowY = window.getComputedStyle(node).overflowY;
+    const scrollable = node.scrollHeight > node.clientHeight;
+    if (
+      scrollable &&
+      (overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay")
+    ) {
+      return node;
+    }
+    if (scrollable) {
+      fallback = node;
+    }
+    node = node.parentElement;
+  }
+  return fallback;
+}
+
+/**
+ * Batch 3 / Quote-1：在对话流里找到含该引用原文的节点并高亮跳转过去。
+ *
+ * 这里不走浏览器自带的整页滚动定位（它会把外层容器一起滚，抖掉用户正在读的
+ * 位置），而是用滚动容器的 `scrollTop` + `getBoundingClientRect()` 自己算目标
+ * 位置，把命中节点滚到容器视口约 1/3 处并挂 1.6s 高亮脉冲。找不到返回 `false`。
+ */
+export function jumpToQuotePassage(root: HTMLElement, excerpt: string): boolean {
+  const needle = (excerpt ?? "").replace(/\s+/g, " ").trim();
+  if (!needle) {
+    return false;
+  }
+  // 命中的节点里取「最小的那个」：最贴近原文的那一段，而不是整个消息列表。
+  let highlight: HTMLElement | null = null;
+  let smallest = Number.POSITIVE_INFINITY;
+  for (const element of Array.from(root.querySelectorAll<HTMLElement>("*"))) {
+    if (!containsPassage(element, needle)) {
+      continue;
+    }
+    const size = (element.textContent ?? "").length;
+    if (size < smallest) {
+      smallest = size;
+      highlight = element;
+    }
+  }
+  if (!highlight) {
+    return false;
+  }
+  const scroller = scrollHostOf(highlight);
+  if (!scroller) {
+    return false;
+  }
+  const containerRect = scroller.getBoundingClientRect();
+  const targetRect = highlight.getBoundingClientRect();
+  const offsetInScroller = targetRect.top - containerRect.top + scroller.scrollTop;
+  const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  const desired = Math.max(
+    0,
+    Math.min(offsetInScroller - scroller.clientHeight / 3, maxTop),
+  );
+  if (typeof scroller.scrollTo === "function") {
+    scroller.scrollTo({ top: desired, behavior: "smooth" });
+  } else {
+    scroller.scrollTop = desired;
+  }
+  const target = highlight;
+  target.classList.remove(QUOTE_JUMP_HIGHLIGHT_CLASS);
+  // 强制回流，保证连续两次跳转同一段也能重新播放动画。
+  void target.offsetWidth;
+  target.classList.add(QUOTE_JUMP_HIGHLIGHT_CLASS);
+  window.setTimeout(() => {
+    target.classList.remove(QUOTE_JUMP_HIGHLIGHT_CLASS);
+  }, QUOTE_JUMP_MS);
+  return true;
 }
 
 export interface SelectionCapsuleProps {
@@ -3929,6 +4025,9 @@ function TurnView({
     [onOpenCard, onOpenDiff],
   );
   const cleaned = splitLegacyAttachmentPrefix(turn.user ?? "");
+  // 批次 3 / Quote-1：历史里那份 `user` 可能已被展开成 `> [引用] 原文`（发给模型
+  // 的口径），气泡侧补回 `@` 令牌，重开会话也还是芯片、也能「跳转」。
+  const bubbleText = restoreInlineReferences(cleaned.text);
   const attachments = mergeTurnAttachments(turn.attachments, cleaned.attachments);
   const [lightbox, setLightbox] = useState<ChatTurnAttachment | null>(null);
   // Answer-toolbar stats: numbers + unit only, empty pills are omitted.
@@ -3974,9 +4073,9 @@ function TurnView({
           onOpenFile={(path) => onOpenAttachmentFile?.(path)}
         />
       ) : null}
-      {cleaned.text ? (
+      {bubbleText ? (
         <div className="lunac-chat-turn__user">
-          <UserMessageText text={cleaned.text} />
+          <UserMessageText text={bubbleText} />
         </div>
       ) : null}
       {lightbox ? (

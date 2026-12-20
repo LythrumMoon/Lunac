@@ -18,6 +18,7 @@ import {
   ChatStream,
   ChatTimeline,
   InlineTodoCard,
+  QUOTE_JUMP_HIGHLIGHT_CLASS,
   TodoBar,
   actionsFromAgentEvent,
   agentEventPatch,
@@ -35,6 +36,7 @@ import {
   dispatchCardTarget,
   inferCardTarget,
   isPathInsideWorkspace,
+  jumpToQuotePassage,
   mergeChatActions,
   mergeTurnAttachments,
   readLocalImagePreview,
@@ -1590,5 +1592,52 @@ describe("已回答折叠卡片（3.3-A）", () => {
     expect(screen.getByText("图例放哪儿？")).toBeTruthy();
     expect(screen.getByText("正文用哪套配色？")).toBeTruthy();
     expect(screen.getByText("代码蓝")).toBeTruthy();
+  });
+});
+
+describe("批次 3 / Quote-1 引用跳转定位", () => {
+  const mountStream = () => {
+    const scroller = document.createElement("div");
+    scroller.style.overflowY = "auto";
+    Object.defineProperty(scroller, "clientHeight", { value: 200, configurable: true });
+    Object.defineProperty(scroller, "scrollHeight", { value: 1000, configurable: true });
+    scroller.scrollTo = vi.fn();
+    const inner = document.createElement("div");
+    const turn = document.createElement("div");
+    turn.className = "lunac-chat-turn";
+    turn.textContent = "上面这一段无关的回答";
+    const quoted = document.createElement("p");
+    quoted.textContent = "同步层的冲突要按来源优先级解";
+    turn.appendChild(quoted);
+    inner.appendChild(turn);
+    scroller.appendChild(inner);
+    // jsdom 没有真实布局：直接给命中节点一个相对容器的位置。
+    quoted.getBoundingClientRect = () =>
+      ({ top: 300, bottom: 320, left: 0, right: 100, width: 100, height: 20, x: 0, y: 300, toJSON: () => ({}) }) as DOMRect;
+    scroller.getBoundingClientRect = () =>
+      ({ top: 0, bottom: 200, left: 0, right: 400, width: 400, height: 200, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+    return { scroller, inner, turn, quoted };
+  };
+
+  it("按原文命中节点、算 scrollTop 平滑滚动并挂短时高亮 class", () => {
+    const { scroller, inner, quoted } = mountStream();
+    expect(jumpToQuotePassage(inner, "  同步层的冲突要按来源优先级解  ")).toBe(true);
+    // 不能用 scrollIntoView：只走容器自己的 scrollTo。
+    expect(scroller.scrollTo).toHaveBeenCalledWith({
+      top: 300 - 200 / 3,
+      behavior: "smooth",
+    });
+    expect(quoted.classList.contains(QUOTE_JUMP_HIGHLIGHT_CLASS)).toBe(true);
+  });
+
+  it("对话流里没有原文时返回 false，不改滚动、不抛错", () => {
+    const { scroller, inner } = mountStream();
+    expect(jumpToQuotePassage(inner, "对话流里根本不存在的段落")).toBe(false);
+    expect(scroller.scrollTo).not.toHaveBeenCalled();
+  });
+
+  it("空白原文直接返回 false", () => {
+    const { inner } = mountStream();
+    expect(jumpToQuotePassage(inner, "   ")).toBe(false);
   });
 });

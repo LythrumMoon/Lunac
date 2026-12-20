@@ -35,6 +35,12 @@ export interface PricingState {
   text?: string;
   pendingPath?: string;
   pendingText?: string;
+  /** 批次 3：`pricing.json` 里是否真的至少配过一个非全 0 的模型。 */
+  modelsConfigured?: boolean;
+  /** 批次 3：内置参考价表原文（人工整理，非官方实时价）。 */
+  referenceText?: string;
+  /** 批次 3：参考价的口径说明，界面照它标注。 */
+  referenceNote?: string;
 }
 
 export type UsageRange = "today" | "7d" | "30d";
@@ -48,6 +54,8 @@ export interface UsageCostPaneProps {
   onModelFilterChange?: (model: string) => void;
   /** 合并后的单一「更新价格」入口（静默子 Agent 联网核对官方定价）。 */
   onUpdatePricing?: () => void | Promise<void>;
+  /** 批次 3：一键把内置**参考价**并入 `pricing.json`（只补缺失模型）。 */
+  onFillReferencePricing?: () => void | Promise<void>;
   onOpenPricing?: () => void;
 }
 
@@ -70,6 +78,13 @@ const EMPTY_DAYS: UsageDay[] = [];
 const UPDATE_STAGES: ReadonlyArray<string> = [
   "扫描已配置模型",
   "静默子 Agent 联网核对官方定价",
+  "写入 pricing.json",
+];
+
+/** 批次 3：填入内置参考价时的阶段（明确告诉用户这不是联网同步官方价）。 */
+const REFERENCE_STAGES: ReadonlyArray<string> = [
+  "读取内置参考价表",
+  "只补缺失模型，保留手改过的条目",
   "写入 pricing.json",
 ];
 
@@ -145,6 +160,7 @@ export function UsageCostPane({
   modelFilter = "",
   onModelFilterChange,
   onUpdatePricing,
+  onFillReferencePricing,
   onOpenPricing,
 }: UsageCostPaneProps) {
   const [internalRange, setInternalRange] = useState<UsageRange>("today");
@@ -152,6 +168,8 @@ export function UsageCostPane({
   const [updateOpen, setUpdateOpen] = useState(false);
   const [stage, setStage] = useState(0);
   const [updateError, setUpdateError] = useState("");
+  /** 批次 3：弹窗里展示的阶段文案（参考价 / 官方核对两套，不混为一谈）。 */
+  const [stages, setStages] = useState<ReadonlyArray<string>>(UPDATE_STAGES);
   const [modelOpen, setModelOpen] = useState(false);
   const modelRef = useRef<HTMLDivElement | null>(null);
   const activeRange = range ?? internalRange;
@@ -180,6 +198,22 @@ export function UsageCostPane({
 
   const pricingRows = useMemo(() => parsePricing(pricing.text), [pricing.text]);
   const priceCount = Object.keys(pricingRows).length;
+  /**
+   * 批次 3：`pricing.json` 缺失、或里面只有全 0 的 `default` 时，绝不能显示成
+   * 「已配好价」——这里独立判一次，供「未配置单价 / 编辑参考价」状态用。
+   */
+  const modelsConfigured = useMemo(
+    () =>
+      pricing.modelsConfigured ??
+      Object.values(pricingRows).some(
+        (row) => row.input > 0 || row.cache_read > 0 || row.cache_write > 0 || row.output > 0,
+      ),
+    [pricing.modelsConfigured, pricingRows],
+  );
+  const referenceRows = useMemo(
+    () => parsePricing(pricing.referenceText),
+    [pricing.referenceText],
+  );
 
   const models = useMemo(() => {
     const seen = new Set<string>();
@@ -250,6 +284,7 @@ export function UsageCostPane({
     }
     setUpdateOpen(true);
     setUpdateError("");
+    setStages(UPDATE_STAGES);
     setStage(0);
     setUpdating(true);
     try {
@@ -263,16 +298,39 @@ export function UsageCostPane({
     }
   };
 
+  /**
+   * 批次 3：「填入参考价」——把内置参考价并入 `pricing.json`（只补缺失模型）。
+   * 这不是官方实时价，界面照 `referenceNote` 如实标注，不伪装成已同步。
+   */
+  const fillReference = async () => {
+    if (updating) {
+      return;
+    }
+    setUpdateOpen(true);
+    setUpdateError("");
+    setStages(REFERENCE_STAGES);
+    setUpdating(true);
+    try {
+      await onFillReferencePricing?.();
+      setStage(REFERENCE_STAGES.length);
+    } catch (error) {
+      setUpdateError(error instanceof Error ? error.message : "填入参考价失败");
+      setStage(0);
+    } finally {
+      setUpdating(false);
+    }
+  };
+
   // 阶段进度条：更新中按阶段推进，完成后三格全亮。
   useEffect(() => {
     if (!updating) {
       return;
     }
     const timer = window.setInterval(() => {
-      setStage((current) => (current < UPDATE_STAGES.length - 1 ? current + 1 : current));
+      setStage((current) => (current < stages.length - 1 ? current + 1 : current));
     }, 1200);
     return () => window.clearInterval(timer);
-  }, [updating]);
+  }, [updating, stages.length]);
 
   const priceDetailRows = Object.entries(pricingRows);
 
@@ -325,6 +383,30 @@ export function UsageCostPane({
         <span className="lunac-settings-badge lunac-settings-badge--ok">
           {priceCount} 个模型
         </span>
+        {/* 批次 3：缺失或只有全 0 default 时如实标「未配置单价」，不伪装成已配好价。 */}
+        {modelsConfigured ? null : (
+          <span
+            className="lunac-settings-badge"
+            data-testid="usage-pricing-status"
+          >
+            未配置单价
+          </span>
+        )}
+        {onFillReferencePricing ? (
+          <button
+            type="button"
+            className="lunac-settings-button"
+            data-testid="usage-fill-reference"
+            disabled={updating}
+            title={
+              pricing.referenceNote ??
+              "内置参考价（人工整理，非官方实时价，可手动编辑）"
+            }
+            onClick={() => void fillReference()}
+          >
+            填入参考价
+          </button>
+        ) : null}
         <button
           type="button"
           className="lunac-settings-button"
@@ -382,7 +464,7 @@ export function UsageCostPane({
               </header>
 
               <ol className="lunac-usage-pop__stages" aria-label="更新阶段">
-                {UPDATE_STAGES.map((label, index) => (
+                {stages.map((label, index) => (
                   <li
                     key={label}
                     className="lunac-usage-pop__stage"
@@ -401,6 +483,13 @@ export function UsageCostPane({
                 </p>
               ) : null}
 
+              {!modelsConfigured && Object.keys(referenceRows).length > 0 ? (
+                <p className="lunac-usage-pop__note" data-testid="usage-reference-note">
+                  {pricing.referenceNote ??
+                    "内置参考价（人工整理，非官方实时价，可在定价表里手动改）"}
+                </p>
+              ) : null}
+
               <div className="lunac-usage-pop__table-wrap">
                 <table className="lunac-usage-pop__table">
                   <thead>
@@ -408,6 +497,7 @@ export function UsageCostPane({
                       <th>模型</th>
                       <th>输入</th>
                       <th>缓存命中</th>
+                      <th>缓存写入</th>
                       <th>输出</th>
                       <th>状态</th>
                     </tr>
@@ -415,8 +505,10 @@ export function UsageCostPane({
                   <tbody>
                     {priceDetailRows.length === 0 ? (
                       <tr>
-                        <td colSpan={5} className="lunac-usage-pop__empty">
-                          {updating ? "等待返回价格…" : "还没有价格数据"}
+                        <td colSpan={6} className="lunac-usage-pop__empty">
+                          {updating
+                            ? "等待返回价格…"
+                            : "还没有价格数据（未配置单价，可点「填入参考价」后手动编辑）"}
                         </td>
                       </tr>
                     ) : (
@@ -425,9 +517,17 @@ export function UsageCostPane({
                           <td className="lunac-usage-pop__model">{name}</td>
                           <td>{formatUnitPrice(price.input)}</td>
                           <td>{formatUnitPrice(price.cache_read)}</td>
+                          <td>{formatUnitPrice(price.cache_write)}</td>
                           <td>{formatUnitPrice(price.output)}</td>
                           <td className="lunac-usage-pop__status">
-                            {updating ? "核对中" : "已写入"}
+                            {updating
+                              ? "核对中"
+                              : price.input > 0 ||
+                                  price.cache_read > 0 ||
+                                  price.cache_write > 0 ||
+                                  price.output > 0
+                                ? "已写入"
+                                : "未配置单价"}
                           </td>
                         </tr>
                       ))

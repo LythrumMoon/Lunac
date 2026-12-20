@@ -564,6 +564,51 @@ export function composeOutgoingMessage(
   return parts.join("\n\n");
 }
 
+/**
+ * Batch 3 / Quote-1：用户气泡从历史重新载入时用的还原。历史里那份 `user` 若已在
+ * 发送时被展开成 `> [引用] 原文`（见 `promptTextWithInlineReferences`），气泡照旧
+ * 渲染，同时补回 `[[ref]]…[[/ref]]` 令牌，`@` 芯片与「跳转」才不会在重开会话后
+ * 退化成一个 `>`。已有令牌时原样返回。
+ */
+export function restoreInlineReferences(text: string): string {
+  if (text.includes(INLINE_REFERENCE_OPEN)) {
+    return text;
+  }
+  return text.replace(/^> \[引用\] (.+)$/gm, (_line, passage: string) =>
+    inlineReferenceToken(passage),
+  );
+}
+
+/**
+ * Batch 3 / Quote-1：把正文里的内联 `[[ref]]…[[/ref]]` 令牌展开成模型可读的引用
+ * 上下文（`> [引用] <原文>`）：内联令牌只服务于用户气泡的 `@` 芯片渲染，直接
+ * 塞给模型会让引用原文淹没在裸标记里。没有令牌时原样返回。
+ */
+export function promptTextWithInlineReferences(text: string): string {
+  const segments = splitInlineReferences(text);
+  if (!segments.some((segment) => segment.kind === "ref")) {
+    return text;
+  }
+  const parts: string[] = [];
+  for (const segment of segments) {
+    if (segment.kind === "text") {
+      parts.push(segment.text);
+      continue;
+    }
+    const passage = segment.excerpt.replace(/\s+/g, " ").trim();
+    if (!passage) {
+      continue;
+    }
+    const head = parts.join("").replace(/\s+$/, "");
+    parts.length = 0;
+    parts.push(head ? `${head}\n` : "", `> [引用] ${passage}\n`);
+  }
+  return parts
+    .join("")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 export const DEFAULT_CONTEXT_LIMIT = 200_000;
 
 export function contextUsagePercent(usage?: TokenUsage): number {
@@ -676,6 +721,8 @@ export interface ChatInputCardProps {
   /** Slash commands staged as chips. */
   commands?: readonly CommandChip[];
   onRemoveCommand?: (id: string) => void;
+  /** Batch 3 / Quote-1：内联 `@` 引用面板的「跳转」，交给对话流定位原文。 */
+  onJumpToQuote?: (excerpt: string) => void;
   minLines?: number;
 }
 
@@ -1387,6 +1434,8 @@ export interface InlineReferenceChipProps {
   onEdit?: (next: string) => void;
   onToBody?: () => void;
   onDelete?: () => void;
+  /** Batch 3 / Quote-1：在当前对话流里定位并高亮这条引用的原文。 */
+  onJump?: () => void;
   onClose?: () => void;
 }
 
@@ -1437,6 +1486,7 @@ export function InlineReferenceChip({
   onEdit,
   onToBody,
   onDelete,
+  onJump,
   onClose,
 }: InlineReferenceChipProps) {
   const [draft, setDraft] = useState(excerpt);
@@ -1529,6 +1579,19 @@ export function InlineReferenceChip({
                 <button type="button" className="lunac-inline-ref__action" onClick={onToBody}>
                   转为正文
                 </button>
+                {onJump ? (
+                  <button
+                    type="button"
+                    className="lunac-inline-ref__action lunac-inline-ref__action--quiet"
+                    data-testid="inline-ref-jump"
+                    onClick={() => {
+                      onJump();
+                      onClose?.();
+                    }}
+                  >
+                    跳转
+                  </button>
+                ) : null}
               </span>
             </>
           ) : (
@@ -1652,6 +1715,7 @@ export function ChatInputCard({
   onRemoveQuote,
   commands = [],
   onRemoveCommand,
+  onJumpToQuote,
   minLines = 6,
 }: ChatInputCardProps) {
   const [personaOpen, setPersonaOpen] = useState(false);
@@ -2153,6 +2217,9 @@ export function ChatInputCard({
               }
               onToBody={() => replaceRef(refOrdinals[index], segment.excerpt)}
               onDelete={() => replaceRef(refOrdinals[index], "")}
+              onJump={
+                onJumpToQuote ? () => onJumpToQuote(segment.excerpt) : undefined
+              }
               onClose={() => setEditingRef(null)}
             />
           ),
