@@ -367,9 +367,52 @@ mod imp {
     }
 
     /// 启动命令行：`"<Lunac.exe>" --background`（静默进托盘，首次热键即用）。
+    #[cfg(test)]
     fn startup_command_line() -> Result<String, String> {
         let exe = resolve_app_exe()?.display().to_string();
         Ok(format!("\"{exe}\" --background"))
+    }
+
+    fn xml_escape(value: &str) -> String {
+        value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    }
+
+    /// 生成 Task Scheduler 1.2 XML：登录即启、零延迟、不受电池限制、较高优先级。
+    pub(crate) fn build_logon_task_xml(exe: &str, working_dir: &str) -> String {
+        let cmd = xml_escape(exe);
+        let wd = xml_escape(working_dir);
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <Triggers>\r\n\
+    <LogonTrigger>\r\n\
+      <Enabled>true</Enabled>\r\n\
+    </LogonTrigger>\r\n\
+  </Triggers>\r\n\
+  <Settings>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <AllowHardTerminate>true</AllowHardTerminate>\r\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\r\n\
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+    <Priority>4</Priority>\r\n\
+  </Settings>\r\n\
+  <Actions Context=\"Author\">\r\n\
+    <Exec>\r\n\
+      <Command>{cmd}</Command>\r\n\
+      <Arguments>--background</Arguments>\r\n\
+      <WorkingDirectory>{wd}</WorkingDirectory>\r\n\
+    </Exec>\r\n\
+  </Actions>\r\n\
+</Task>\r\n"
+        )
     }
 
     fn task_exists() -> bool {
@@ -379,10 +422,28 @@ mod imp {
     }
 
     fn create_logon_task() -> Result<(), String> {
-        let cmd = startup_command_line()?;
-        let out = schtasks_output(&[
-            "/create", "/tn", TASK_NAME, "/tr", &cmd, "/sc", "onlogon", "/f",
-        ])?;
+        let exe_path = resolve_app_exe()?;
+        let exe = exe_path.display().to_string();
+        let working_dir = exe_path
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let xml = build_logon_task_xml(&exe, &working_dir);
+        let xml_path = std::env::temp_dir().join(format!(
+            "lunac-autostart-{}.xml",
+            std::process::id()
+        ));
+        let mut bytes = Vec::with_capacity(2 + xml.len() * 2);
+        bytes.extend_from_slice(&[0xFF, 0xFE]);
+        for unit in xml.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&xml_path, bytes)
+            .map_err(|e| format!("写入计划任务 XML 失败：{e}"))?;
+        let xml_arg = xml_path.display().to_string();
+        let out = schtasks_output(&["/create", "/tn", TASK_NAME, "/xml", &xml_arg, "/f"]);
+        let _ = std::fs::remove_file(&xml_path);
+        let out = out?;
         if out.status.success() {
             Ok(())
         } else {
@@ -795,5 +856,22 @@ mod tests {
         for key in ["enabled", "mechanism", "stale", "dev", "supported"] {
             assert!(value.get(key).is_some(), "缺少 {key}：{text}");
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn build_logon_task_xml_sets_fast_flags_and_escapes_paths() {
+        let xml = imp::build_logon_task_xml(
+            r"D:\Lunac & Dev\Lunac.exe",
+            r"D:\Lunac & Dev",
+        );
+        assert!(xml.contains("<LogonTrigger>"));
+        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<Priority>4</Priority>"));
+        assert!(xml.contains(r"<Command>D:\Lunac &amp; Dev\Lunac.exe</Command>"));
+        assert!(xml.contains("<Arguments>--background</Arguments>"));
+        assert!(xml.contains(r"<WorkingDirectory>D:\Lunac &amp; Dev</WorkingDirectory>"));
     }
 }

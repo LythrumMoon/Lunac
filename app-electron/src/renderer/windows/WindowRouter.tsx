@@ -5404,6 +5404,7 @@ type PluginPaneTab = "builtin" | "external" | "sources";
 function SettingsHost({ onClose }: { onClose?: () => void }) {
   const { client } = useDaemonConnection();
   const [autoStart, setAutoStart] = useState(false);
+  const [autoStartMechanism, setAutoStartMechanism] = useState<string>("none");
   // Matches `lunac-core::hotkey::DEFAULT_HOTKEY`; `Alt+Space` cannot be
   // registered (it is the Windows system menu) and only ever showed a wrong value.
   const [hotkey, setHotkey] = useState("Ctrl+Alt+Space");
@@ -5422,8 +5423,9 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
       .settingsSnapshot()
       .then((snap) => {
         if (cancelled) return;
-        const asObj = snap.autoStart as { enabled?: boolean } | undefined;
+        const asObj = snap.autoStart as { enabled?: boolean; mechanism?: string } | undefined;
         if (typeof asObj?.enabled === "boolean") setAutoStart(asObj.enabled);
+        if (typeof asObj?.mechanism === "string") setAutoStartMechanism(asObj.mechanism);
         const hkObj = snap.hotkey as { combo?: string } | undefined;
         if (typeof hkObj?.combo === "string" && hkObj.combo) setHotkey(hkObj.combo);
         const upObj = snap.update as { autoCheck?: boolean } | undefined;
@@ -5453,10 +5455,36 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
     }
   }, []);
 
+  const refreshAutoStart = useCallback(() => {
+    if (!client) return;
+    client
+      .settingsSnapshot()
+      .then((snap) => {
+        const asObj = snap.autoStart as { enabled?: boolean; mechanism?: string } | undefined;
+        if (typeof asObj?.enabled === "boolean") setAutoStart(asObj.enabled);
+        if (typeof asObj?.mechanism === "string") setAutoStartMechanism(asObj.mechanism);
+      })
+      .catch(() => {});
+  }, [client]);
+
   const toggleAutoStart = () => {
     const next = !autoStart;
     setAutoStart(next);
-    client?.postJson("/api/settings/auto-start", { enabled: next }).catch(() => {});
+    client
+      ?.postJson("/api/settings/auto-start", { enabled: next })
+      .then(() => refreshAutoStart())
+      .catch(() => {});
+  };
+
+  const upgradeAutoStartTask = () => {
+    setStatusNote("正在请求创建登录计划任务...");
+    client
+      ?.postJson("/api/settings/auto-start", { enabled: true })
+      .then(() => {
+        refreshAutoStart();
+        setStatusNote("已更新开机自启方式");
+      })
+      .catch(() => setStatusNote("提权取消或失败，仍使用 Run 兜底"));
   };
 
   const commitHotkey = useCallback(
@@ -5585,13 +5613,31 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
           </span>
         </div>
 
-        <label className="lunac-settings-open-row">
-          <span className="lunac-settings-row__label">开机自启</span>
-          <span className="lunac-switch" data-checked={autoStart ? "true" : "false"}>
-            <input type="checkbox" checked={autoStart} onChange={toggleAutoStart} />
-            <span className="lunac-switch__thumb" />
+        <div className="lunac-settings-open-row">
+          <span className="lunac-settings-row__label">
+            开机自启
+            {autoStart && autoStartMechanism === "run" ? (
+              <span className="lunac-settings-row__hint">Run 兜底</span>
+            ) : autoStart && (autoStartMechanism === "task" || autoStartMechanism === "both") ? (
+              <span className="lunac-settings-row__hint">计划任务</span>
+            ) : null}
           </span>
-        </label>
+          <span className="lunac-settings-row__actions">
+            {autoStart && autoStartMechanism === "run" ? (
+              <button
+                type="button"
+                className="lunac-settings-pill-btn"
+                onClick={upgradeAutoStartTask}
+              >
+                升级提速
+              </button>
+            ) : null}
+            <label className="lunac-switch" data-checked={autoStart ? "true" : "false"}>
+              <input type="checkbox" checked={autoStart} onChange={toggleAutoStart} />
+              <span className="lunac-switch__thumb" />
+            </label>
+          </span>
+        </div>
 
         <div className="lunac-settings-open-row">
           <span className="lunac-settings-row__label">更新</span>

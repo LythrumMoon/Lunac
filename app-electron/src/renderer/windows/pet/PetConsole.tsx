@@ -1180,21 +1180,17 @@ export function PetConsole({
       .catch((error: Error) => reportFailure("语音服务操作", error));
   };
 
-  /** One-click download of the GPT-SoVITS runtime pack (deps of the `pet` plugin). */
-  const installVoicePack = () => {
-    if (!daemon) {
-      flash("已请求下载运行包");
-      return;
-    }
-    void petPost<{ ok?: boolean; error?: string }>("/api/market/install-deps", {
-      id: PET_ENGINE_PLUGIN_ID,
-    })
-      .then((payload) => {
-        if (payload?.ok === false) {
-          flash(payload.error || "下载未开始", true);
-        }
-      })
-      .catch((error: Error) => reportFailure("下载 GPT-SoVITS 运行包", error));
+  /**
+   * The `pet` plugin manifest only declares `live2dcubismcore.min.js` (Live2D
+   * JS core), NOT the external GPT-SoVITS / gsv.cpp runtime or `.gguf` weights.
+   * Show the real directory and source links instead of re-downloading Live2D.
+   */
+  const copyVoiceModelDir = () => {
+    const dir = voiceState.modelDir || voiceState.assetDir || "extensions/market/pet/gsv";
+    void navigator.clipboard?.writeText(dir).then(
+      () => flash("已复制模型目录路径"),
+      () => flash(dir),
+    );
   };
 
   const commitPersona = (id: string) => {
@@ -1500,7 +1496,6 @@ export function PetConsole({
     live.progress?.active === true && live.progress.id === PET_ENGINE_PLUGIN_ID;
   const voiceRunning = voiceState.serverReady === true;
   const voiceReady = voiceRunning && voiceState.canSpeak === true;
-  const voiceDownloading = engineInstalling;
   const engineCard =
     daemon && engineReady === false ? (
       <section className="lunac-dependency-card" aria-label="Live2D 引擎安装">
@@ -2209,22 +2204,29 @@ export function PetConsole({
             </Card>
             {voiceState.assetsReady === false ? (
               <div className="lunac-pet-toolbar">
-                <span className="lunac-pet-note">缺少 GPT-SoVITS 运行包</span>
-                {voiceDownloading && live.progress ? (
-                  <MarketDownloadRing
-                    label="GPT-SoVITS"
-                    downloaded={live.progress.downloaded}
-                    total={live.progress.total}
-                    paused={live.progress.paused}
-                    speed={live.speed}
-                    onPauseChange={(next) => void live.setPaused(next)}
-                    onCancel={() => void live.cancel()}
-                  />
-                ) : (
-                  <button type="button" className="lunac-pet-btn" onClick={installVoicePack}>
-                    下载
-                  </button>
-                )}
+                <span className="lunac-pet-note">
+                  缺少 gsv_server / .gguf（放入{" "}
+                  {voiceState.modelDir || voiceState.assetDir || "extensions/market/pet/gsv"}）
+                </span>
+                <button type="button" className="lunac-pet-btn" onClick={copyVoiceModelDir}>
+                  复制目录
+                </button>
+                <a
+                  className="lunac-pet-btn"
+                  href="https://huggingface.co/KakaruHayate/GSV.CPP"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  GSV.CPP
+                </a>
+                <a
+                  className="lunac-pet-btn"
+                  href="https://github.com/LythrumMoon/lunac-plugins/releases"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Releases
+                </a>
               </div>
             ) : null}
           </>
