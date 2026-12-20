@@ -262,11 +262,11 @@
 
     <section data-page="4" class="hidden">
       <div class="steps" id="steps">
-        <div class="step" data-step="0"><span class="status"></span><span class="label">停止正在运行的 Lunac 进程</span><span class="detail"></span></div>
-        <div class="step" data-step="1"><span class="status"></span><span class="label">创建 R2 六桶目录</span><span class="detail"></span></div>
-        <div class="step" data-step="2"><span class="status"></span><span class="label">迁移 resources/{cache,state} 并清理旧 agent.exe</span><span class="detail"></span></div>
-        <div class="step" data-step="3"><span class="status"></span><span class="label">解压程序文件（Lunac.exe / DLL / locales / resources）</span><span class="detail"></span></div>
-        <div class="step" data-step="4"><span class="status"></span><span class="label">写入初始偏好与 pending-install.json</span><span class="detail"></span></div>
+        <div class="step" data-step="0"><span class="status"></span><span class="label">停止运行中的进程</span><span class="detail"></span></div>
+        <div class="step hidden" data-step="1"><span class="status"></span><span class="label">准备目录</span><span class="detail"></span></div>
+        <div class="step hidden" data-step="2"><span class="status"></span><span class="label">整理旧文件</span><span class="detail"></span></div>
+        <div class="step" data-step="3"><span class="status"></span><span class="label">更新程序文件</span><span class="detail"></span></div>
+        <div class="step hidden" data-step="4"><span class="status"></span><span class="label">保存配置</span><span class="detail"></span></div>
         <div class="step" data-step="5"><span class="status"></span><span class="label">创建快捷方式与卸载项</span><span class="detail"></span></div>
       </div>
       <div class="error-panel hidden" id="error-panel">
@@ -383,21 +383,16 @@
     detected.textContent = state.root ? "安装目录：" + state.root : "";
     detected.classList.toggle("hidden", !state.root);
 
-    var preserved = message.preserved || [];
     var list = $("#preserved-list");
     list.innerHTML = "";
+    list.classList.add("hidden");
     if (state.mode === "upgrade") {
       $("#mode-title").textContent = "覆盖更新";
-      $("#mode-copy").textContent = "检测到该目录已安装 Lunac，将以覆盖更新方式写入程序文件；已有的 config/ai.json、chat.db、mind.db 与 memory/ 会被保留。";
+      $("#mode-copy").textContent = "检测到已有安装，将覆盖更新并保留现有数据。";
     } else {
       $("#mode-title").textContent = "全新安装";
       $("#mode-copy").textContent = "目标目录中没有检测到已有安装，将写入一份全新的 Lunac。";
     }
-    preserved.forEach(function (label) {
-      var item = document.createElement("li");
-      item.textContent = label;
-      list.appendChild(item);
-    });
 
     if (Array.isArray(message.extensions)) {
       renderExtensions(message.extensions);
@@ -505,7 +500,10 @@
     if (!step) { return; }
     step.classList.remove("running", "done", "error");
     if (message.status) { step.classList.add(message.status); }
-    step.querySelector(".detail").textContent = message.message || "";
+    var detail = step.querySelector(".detail");
+    if (detail) {
+      detail.textContent = step.classList.contains("hidden") ? "" : (message.message || "");
+    }
   }
 
   function done(message) {
