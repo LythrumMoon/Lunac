@@ -51,9 +51,32 @@ if ($pushDaemon) {
     Write-Host "[hot-deploy] 缺少后端产物：$daemonSource（先跑 cargo build --release）" -ForegroundColor Red
     exit 1
   }
-  if ((Get-Item -LiteralPath $daemonSource).Length -le 1MB) {
+  $daemonItem = Get-Item -LiteralPath $daemonSource
+  if ($daemonItem.Length -le 1MB) {
     Write-Host "[hot-deploy] 后端产物小于 1 MB，拒绝推送：$daemonSource" -ForegroundColor Red
     exit 1
+  }
+  # 防止把旧的 lunac-daemon.exe 当成新产物推出去：对比三大 Rust 源码目录的最新修改时间。
+  $daemonMtime = $daemonItem.LastWriteTimeUtc
+  $newestRust = Get-ChildItem -Path (
+    (Join-Path $repoRoot "lunac-daemon\src"),
+    (Join-Path $repoRoot "crates"),
+    (Join-Path $repoRoot "core-agent\src")
+  ) -Recurse -File -Include *.rs,Cargo.toml -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTimeUtc -Descending |
+    Select-Object -First 1
+  if ($newestRust -and $newestRust.LastWriteTimeUtc -gt $daemonMtime) {
+    Write-Host "[hot-deploy] 警告：检测到 Rust 源码比现存 lunac-daemon.exe 更新 ($($newestRust.Name))，正在增量重编..." -ForegroundColor Yellow
+    $env:PATH = "D:\cc\toolchains\mingw64\bin;$env:PATH"
+    $env:CARGO_TARGET_DIR = Join-Path $repoRoot "lunac-daemon\target"
+    Push-Location (Join-Path $repoRoot "lunac-daemon")
+    cargo build --release -j 1
+    $buildCode = $LASTEXITCODE
+    Pop-Location
+    if ($buildCode -ne 0) {
+      Write-Host "[hot-deploy] 后端增量重编失败 (exit=$buildCode)，中止推送" -ForegroundColor Red
+      exit $buildCode
+    }
   }
 }
 

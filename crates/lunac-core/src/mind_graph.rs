@@ -46,7 +46,7 @@ pub const EFFECT_CLASSES: &[&str] = &["read_only", "reversible_write", "irrevers
 /// 衰减权重低于这个值就当「已经死了」，遍历时截断。
 pub const DECAY_CUTOFF: f64 = 0.05;
 /// Titans / MIRAS 惊喜阈值：只有达到它才允许生成 draft proposal。
-pub const SURPRISE_GATE: f64 = 0.45;
+pub const SURPRISE_GATE: f64 = 0.68;
 /// 一条边默认的时间常数（小时）。
 const DEFAULT_TAU_HOURS: f64 = 168.0;
 /// 检索默认最多返回的种子数 / 关联数。
@@ -1533,7 +1533,8 @@ impl SessionFacts {
         // 多轮交互本身也是信号：1 轮 = 0.39，2 轮 = 0.63，3 轮 = 0.78，4 轮 = 0.86。
         let turns = self.user_prompts.len() as f64;
         let engagement = 1.0 - (-turns / 2.0).exp();
-        (0.52 * novelty + 0.28 * correction + 0.12 * diversity + 0.08 * engagement)
+        // 2026-12-20: 下调新颖度权重（避免普通新话题越线刷屏），提高用户纠错权重。
+        (0.22 * novelty + 0.48 * correction + 0.16 * diversity + 0.14 * engagement)
             .clamp(0.0, 1.0)
     }
 

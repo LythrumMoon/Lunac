@@ -5845,7 +5845,7 @@ fn run_powershell_legacy(
         .arg("-NonInteractive")
         .arg("-Command")
         .arg(format!(
-            "$OutputEncoding=[Text.Encoding]::UTF8;[Console]::OutputEncoding=[Text.Encoding]::UTF8;{command}"
+            "$ProgressPreference='SilentlyContinue';$OutputEncoding=[Text.Encoding]::UTF8;[Console]::OutputEncoding=[Text.Encoding]::UTF8;{command}"
         ));
     run_shell(ctx, &mut cmd, timeout, command)
 }
@@ -5856,7 +5856,7 @@ fn run_powershell_legacy(
 fn powershell_encoded_command(command: &str) -> String {
     use base64::Engine as _;
     let script = format!(
-        "$OutputEncoding=[Text.Encoding]::UTF8;[Console]::OutputEncoding=[Text.Encoding]::UTF8;{command}"
+        "$ProgressPreference='SilentlyContinue';$OutputEncoding=[Text.Encoding]::UTF8;[Console]::OutputEncoding=[Text.Encoding]::UTF8;{command}"
     );
     let bytes: Vec<u8> = script
         .encode_utf16()

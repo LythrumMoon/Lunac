@@ -704,14 +704,36 @@ pub fn silent_update_pricing_json(root: &Path) -> String {
     if base.is_empty() {
         return fail("AI 未配置：config/ai.json 缺少 url".to_string());
     }
+    let mut target_models: Vec<String> = Vec::new();
+    let active_model = config.model.trim();
+    if !active_model.is_empty() {
+        target_models.push(active_model.to_string());
+    }
+    if let Ok(raw_ai) = std::fs::read_to_string(crate::paths::config_read_path(root, "ai", "ai.json")) {
+        if let Ok(ai_json) = serde_json::from_str::<serde_json::Value>(&raw_ai) {
+            if let Some(saved) = ai_json.get("savedModels").and_then(|v| v.as_array()) {
+                for item in saved {
+                    if let Some(m) = item.get("model").and_then(|v| v.as_str()).map(str::trim) {
+                        if !m.is_empty() && !target_models.iter().any(|x| x == m) {
+                            target_models.push(m.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let models_hint = if target_models.is_empty() {
+        "（未找到已配置模型）".to_string()
+    } else {
+        target_models.join(", ")
+    };
     let schema = std::fs::read_to_string(pricing_path(root)).unwrap_or_default();
     let prompt = format!(
-        "只输出一个 JSON 对象，不要解释、不要 markdown。字段与下面这份完全一致：\
-         顶层 `updated_at`(YYYY-MM-DD) + `models`（非空对象）；每个模型四项价格 \
-         `input` / `cache_read` / `cache_write` / `output`，单位元/百万 token，\
-         必须是 0 到 10000 之间的有限数字。可以带 `source_url` / `updated_at` / \
-         `time_windows`（`days` 1–7、`from`/`to` 为 HH:MM）。\n\
-         当前价表：\n{schema}"
+        "只输出一个 JSON 对象，不要解释、不要 markdown。顶层必须包含 `updated_at`(YYYY-MM-DD) 与 `models`（非空对象）。\
+         请务必为以下已配置模型分别填写官方参考单价（不要只返回 default 或全 0）：{models_hint}\n\
+         每个模型包含四项数字字段 `input` / `cache_read` / `cache_write` / `output`（单位：元/百万 token，0–10000）。\n\
+         如某个模型不确定单价，请不要编造，也不要把它写成 0。\n\
+         参考结构：\n{schema}"
     );
     let body = serde_json::json!({
         "model": config.model,
@@ -768,6 +790,20 @@ pub fn silent_update_pricing_json(root: &Path) -> String {
         .unwrap_or_default();
     if text.trim().is_empty() {
         return fail("AI 没有返回任何价表内容".to_string());
+    }
+    let cleaned = strip_json_fences(&text);
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&cleaned) {
+        if let Some(models) = parsed.get("models").and_then(|v| v.as_object()) {
+            let only_zero_default = models.len() == 1
+                && models.get("default").is_some_and(|entry| {
+                    ["input", "cache_read", "cache_write", "output"]
+                        .iter()
+                        .all(|k| entry.get(*k).and_then(|v| v.as_f64()).unwrap_or(0.0) == 0.0)
+                });
+            if only_zero_default {
+                return fail("未获取到具体模型单价（拒绝写入全 0 default 价表）".to_string());
+            }
+        }
     }
     match validate_and_apply_pricing_json(root, &text) {
         Ok(updated) => {

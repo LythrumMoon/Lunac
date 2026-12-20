@@ -5553,10 +5553,7 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
   }, [recordingHotkey, commitHotkey]);
 
   const checkUpdate = () => {
-    const bridge = window.lunac as
-      | { checkUpdate?: () => Promise<{ latest?: boolean; version?: string } | null> }
-      | undefined;
-    const request = bridge?.checkUpdate;
+    const request = window.lunac?.checkUpdates;
     if (!request) {
       // No update service is wired yet. Say so instead of claiming a version.
       setStatusNote("当前版本暂未接入在线更新检查");
@@ -5564,18 +5561,22 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
       return;
     }
     setStatusNote("正在检查更新...");
-    void request()
-      .then((result) => {
-        if (result?.latest) {
-          setStatusNote(result.version ? `已是最新版本 ${result.version}` : "已是最新版本");
-        } else if (result?.version) {
-          setStatusNote(`发现新版本 ${result.version}`);
+    void request({ force: true })
+      .then((snapshot) => {
+        if (snapshot?.release?.hasUpdate) {
+          setStatusNote(`发现新版本 ${snapshot.release.latestVersion ?? ""}`.trim());
+        } else if (snapshot?.devSource?.hasUpdate) {
+          setStatusNote("检测到本地源码有可热更新改动");
+        } else if (snapshot?.release?.error) {
+          setStatusNote(`检查失败：${snapshot.release.error}`);
+        } else if (snapshot?.release?.currentVersion) {
+          setStatusNote(`已是最新版本 ${snapshot.release.currentVersion}`);
         } else {
           setStatusNote("已完成更新检查");
         }
       })
       .catch(() => setStatusNote("更新检查未能完成，请检查网络后重试"))
-      .finally(() => window.setTimeout(() => setStatusNote(""), 2400));
+      .finally(() => window.setTimeout(() => setStatusNote(""), 3200));
   };
 
   const toggleAutoUpdate = () => {

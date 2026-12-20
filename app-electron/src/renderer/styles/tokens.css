@@ -3105,14 +3105,13 @@ button {
   z-index: 40;
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: stretch;
   gap: 6px;
   pointer-events: none;
 }
 
 .lunac-chat-window__advisories > * {
   width: 100%;
-  max-width: 680px;
   pointer-events: auto;
 }
 
@@ -12097,16 +12096,25 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
 
 .lunac-usage-table {
   width: 100%;
+  table-layout: fixed;
   border-collapse: collapse;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .lunac-usage-table th,
 .lunac-usage-table td {
-  padding: 8px 12px;
+  padding: 10px 14px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.07);
   text-align: left;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lunac-usage-table th:not(:first-child),
+.lunac-usage-table td:not(:first-child) {
+  text-align: right;
 }
 
 .lunac-usage-table th {
@@ -12393,11 +12401,15 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
 }
 
 .lunac-mind-proposal-card__body {
+  display: -webkit-box;
   margin: 6px 0 0;
+  overflow: hidden;
   color: var(--lunac-text-dim);
-  font-size: 11.5px;
-  line-height: 1.55;
-  white-space: pre-wrap;
+  font-size: 12px;
+  line-height: 1.5;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
 }
 
 .lunac-mind-proposal-card__diff {
