@@ -15,6 +15,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 // ── ① 模糊需求先收敛（Intent Convergence Gate）──────────────────────
 
@@ -163,19 +164,24 @@ fn strip_comments(text: &str, line_comments: bool) -> String {
 ///
 /// 只列**能靠文本判定**的那几条 —— `cursor: grab` 这种纯手感问题不靠模型解释，
 /// 出现在渲染层就一定是错（用户明确要求「零容忍」）。
-fn forbidden_patterns() -> Vec<(&'static str, regex::Regex)> {
-    vec![
-        ("scrollIntoView", regex::Regex::new(r"scrollIntoView\s*\(").unwrap()),
-        ("native-select", regex::Regex::new(r"<select[\s>]").unwrap()),
-        (
-            "cursor-grab",
-            regex::Regex::new(r"cursor\s*:\s*grab(?:bing)?\b").unwrap(),
-        ),
-        (
-            "scrollbar-style",
-            regex::Regex::new(r"::-webkit-scrollbar").unwrap(),
-        ),
-    ]
+fn forbidden_patterns() -> &'static [(&'static str, regex::Regex)] {
+    // 每回合收尾都会跑一次自查：字面量正则只编译一次，行为与现编现用完全一致。
+    static R: OnceLock<Vec<(&'static str, regex::Regex)>> = OnceLock::new();
+    R.get_or_init(|| {
+        vec![
+            ("scrollIntoView", regex::Regex::new(r"scrollIntoView\s*\(").unwrap()),
+            ("native-select", regex::Regex::new(r"<select[\s>]").unwrap()),
+            (
+                "cursor-grab",
+                regex::Regex::new(r"cursor\s*:\s*grab(?:bing)?\b").unwrap(),
+            ),
+            (
+                "scrollbar-style",
+                regex::Regex::new(r"::-webkit-scrollbar").unwrap(),
+            ),
+        ]
+    })
+    .as_slice()
 }
 
 /// 归一化路径：把反斜杠换成正斜杠、丢掉 `./` 前缀，便于前缀比较。
@@ -229,7 +235,8 @@ fn load_all_css(cwd: &Path) -> String {
 ///   · CSS 自定义属性 `var(--lunac-accent-rgb)` —— 前面是 `--`，那不是类名；
 ///   · 纯编号的 `lunac-2`（版本名 / 实验名，`lunac-step-2` 仍保留）。
 fn lunac_classes_in(text: &str) -> BTreeSet<String> {
-    let re = regex::Regex::new(r"lunac-[a-z0-9]+(?:[-_]+[a-z0-9]+)*").unwrap();
+    static R: OnceLock<regex::Regex> = OnceLock::new();
+    let re = R.get_or_init(|| regex::Regex::new(r"lunac-[a-z0-9]+(?:[-_]+[a-z0-9]+)*").unwrap());
     re.find_iter(text)
         .filter(|m| {
             // `var(--lunac-x)` / `getPropertyValue("--lunac-x")` 里的变量名不是类名。
@@ -270,6 +277,39 @@ fn css_defines(css: &str, class: &str) -> bool {
         }
     }
     false
+}
+
+/// 测试文件里只用来「断言这个类不该被渲染出来」的 DOM 选择器字符串。
+///
+/// 例：`expect(document.querySelector(".lunac-popover")).toBeNull()` —— 这里提到
+/// 类名恰恰是在断言它已经不存在，**本来就不该有 CSS**。不做这一步排除，只要测试
+/// 文件被改动到，每个这类断言都会变成一条假阳的 `tsx-css-missing` 挡下收口。
+///
+/// 判据：类名只出现在 `querySelector(` / `querySelectorAll(` / `.closest(` /
+/// `.matches(` 的字符串实参里（引号前紧跟该调用的 `(`）。
+fn only_in_dom_selector_string(text: &str, class: &str) -> bool {
+    // 选择器调用的函数名（去掉尾部 `(`），用于确认那个 `(` 属于谁。
+    const SELECTOR_CALLS: [&str; 4] = ["querySelector", "querySelectorAll", ".closest", ".matches"];
+    let mut saw_real = false;
+    for line in text.lines() {
+        let Some(pos) = line.find(class) else {
+            continue;
+        };
+        let before = line[..pos].trim_end();
+        let before = before.strip_suffix('.').unwrap_or(before);
+        let inside_selector = before.strip_suffix(['"', '\'', '`']).is_some_and(|head| {
+            let head = head.trim_end();
+            let Some(call) = head.strip_suffix('(') else {
+                return false;
+            };
+            let call = call.trim_end();
+            SELECTOR_CALLS.iter().any(|name| call.ends_with(name))
+        });
+        if !inside_selector {
+            saw_real = true;
+        }
+    }
+    !saw_real
 }
 
 /// 该 TSX 文本里仅用于 `data-*` / 测试占位的类名可以跳过（例如 `data-testid` 里
@@ -330,11 +370,20 @@ pub fn audit_cross_layer_closure(modified_files: &[PathBuf], cwd: &Path) -> Vec<
             continue;
         }
         let css = css_cache.get_or_insert_with(|| load_all_css(cwd)).as_str();
+        // 测试文件里的类名可能是「断言它不存在」的选择器字符串（见下），不算样式钩子。
+        let is_test_file = rel.ends_with(".test.tsx")
+            || rel.ends_with(".test.ts")
+            || rel.ends_with(".spec.tsx")
+            || rel.ends_with(".spec.ts")
+            || rel.starts_with("app-electron/tests/");
         for class in lunac_classes_in(text) {
             if css_defines(css, &class) {
                 continue;
             }
             if only_in_test_or_data_attr(text, &class) {
+                continue;
+            }
+            if is_test_file && only_in_dom_selector_string(text, &class) {
                 continue;
             }
             warnings.push(ClosureWarning {
@@ -359,7 +408,7 @@ pub fn audit_cross_layer_closure(modified_files: &[PathBuf], cwd: &Path) -> Vec<
             continue;
         }
         let clean = strip_comments(text, !rel.ends_with(".css"));
-        for (label, re) in &patterns {
+        for (label, re) in patterns {
             // 滚动条全局规则只允许写在 `tokens.css`（禁令 §禁用 2 第 15 条）。
             if *label == "scrollbar-style" && rel.ends_with("tokens.css") {
                 continue;
@@ -383,7 +432,9 @@ pub fn audit_cross_layer_closure(modified_files: &[PathBuf], cwd: &Path) -> Vec<
     //     对应的 `ipcMain.handle("…")`（或 `ipcMain.on`，少数单向通道用 on）。
     let mut renderer_or_preload = false;
     let mut invoked: BTreeSet<String> = BTreeSet::new();
-    let re_invoke = regex::Regex::new(r#"ipcRenderer\.invoke\(\s*["']([^"']+)["']"#).unwrap();
+    static RE_INVOKE: OnceLock<regex::Regex> = OnceLock::new();
+    let re_invoke = RE_INVOKE
+        .get_or_init(|| regex::Regex::new(r#"ipcRenderer\.invoke\(\s*["']([^"']+)["']"#).unwrap());
     for (rel, text) in &files {
         if !(under_prefix(rel, "app-electron/src/preload/")
             || under_prefix(rel, RENDERER_PREFIX))
@@ -408,10 +459,10 @@ pub fn audit_cross_layer_closure(modified_files: &[PathBuf], cwd: &Path) -> Vec<
                 main_text.push('\n');
             }
         }
-        let re_handle = regex::Regex::new(
-            r#"ipcMain\.(?:handle|handleOnce|on)\(\s*["']([^"']+)["']"#,
-        )
-        .unwrap();
+        static RE_HANDLE: OnceLock<regex::Regex> = OnceLock::new();
+        let re_handle = RE_HANDLE.get_or_init(|| {
+            regex::Regex::new(r#"ipcMain\.(?:handle|handleOnce|on)\(\s*["']([^"']+)["']"#).unwrap()
+        });
         // 只收**真正的注册调用**给出的通道名（`ipcMain.handle("x", …)` 里的字面量）。
         //
         // ⚠️ 为什么不再「把 main 里所有 `lunac:*` 字面量都算已注册」：main 侧也会
@@ -635,6 +686,51 @@ mod tests {
         assert!(
             !w.iter().any(|w| w.category == "tsx-css-missing"),
             "注释 / data-* 里的占位类名不该报: {w:?}"
+        );
+    }
+
+    #[test]
+    fn class_only_used_by_test_selector_assertions_is_skipped() {
+        let dir = tmp_dir("tsx_css_test_selector");
+        write(
+            &dir,
+            "app-electron/src/renderer/styles/tokens.css",
+            ".lunac-a { color: red; }\n",
+        );
+        // 测试断言「旧类名已不再渲染」：这类类名刻意没有 CSS。
+        let test = write(
+            &dir,
+            "app-electron/tests/chatInputCard.test.tsx",
+            "it(\"x\", () => {\n  expect(document.querySelector(\".lunac-popover\")).toBeNull();\n  expect(document.querySelector('.lunac-effort-pill')).toBeNull();\n});\n",
+        );
+        let w = audit_cross_layer_closure(&[test], &dir);
+        assert!(
+            !w.iter().any(|w| w.category == "tsx-css-missing"),
+            "测试里只用于断言「不存在」的选择器类名不该报: {w:?}"
+        );
+
+        // 同理，测试里**真当样式钩子用**的类名照旧要报（不能用测试身份兜底）。
+        let real_test = write(
+            &dir,
+            "app-electron/tests/realUsage.test.tsx",
+            "const el = <div className=\"lunac-missing\" />;\n",
+        );
+        let w = audit_cross_layer_closure(&[real_test], &dir);
+        assert!(
+            w.iter().any(|w| w.category == "tsx-css-missing"),
+            "测试里当样式钩子写的类名必须照报: {w:?}"
+        );
+
+        // 生产 TSX 里的 `querySelector` 不享受这个例外：它查的类通常真该有 CSS。
+        let prod = write(
+            &dir,
+            "app-electron/src/renderer/windows/chat/Chat.tsx",
+            "const el = document.querySelector(\".lunac-nowhere\");\n",
+        );
+        let w = audit_cross_layer_closure(&[prod], &dir);
+        assert!(
+            w.iter().any(|w| w.category == "tsx-css-missing"),
+            "生产 TSX 的选择器类名仍须有 CSS 定义: {w:?}"
         );
     }
 

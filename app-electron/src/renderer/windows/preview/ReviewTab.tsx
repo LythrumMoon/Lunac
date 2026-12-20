@@ -74,6 +74,13 @@ export function reviewStatLabel(entry: { additions?: number; deletions?: number 
 }
 
 /**
+ * LCS 表允许的最大格子数（`rows * cols`）。再大就换成「首尾裁剪 + 线性退化」，
+ * 绝不分配巨型二维数组：5000 × 5000 的表是 2500 万个格子，展开一个文件就能把
+ * 主线程卡死。
+ */
+export const MAX_LCS_MATRIX_CELLS = 400_000;
+
+/**
  * Naive line diff used when the backend gave no hunks: an LCS table over the
  * two line lists, which is exact and fast enough for the file sizes the chat
  * window ever shows.
@@ -81,6 +88,70 @@ export function reviewStatLabel(entry: { additions?: number; deletions?: number 
 export function diffLines(original: string, modified: string): ReviewDiffLine[] {
   const a = original.length > 0 ? original.replace(/\r\n/g, "\n").split("\n") : [];
   const b = modified.length > 0 ? modified.replace(/\r\n/g, "\n").split("\n") : [];
+  if (a.length * b.length <= MAX_LCS_MATRIX_CELLS) {
+    return lcsDiff(a, b, 0, 0);
+  }
+
+  // 大文件：先用 O(N + M) 裁掉首尾完全相同的部分，只有中间段可能真的不同。
+  const prefix = sharedPrefixLength(a, b);
+  const suffix = sharedSuffixLength(a, b, prefix);
+  const midA = a.slice(prefix, a.length - suffix);
+  const midB = b.slice(prefix, b.length - suffix);
+
+  const out: ReviewDiffLine[] = [];
+  for (let i = 0; i < prefix; i += 1) {
+    out.push({ kind: "ctx", text: a[i], oldLine: i + 1, newLine: i + 1 });
+  }
+  if (midA.length * midB.length <= MAX_LCS_MATRIX_CELLS) {
+    // 中间段够小 ⇒ 仍然给精确的 LCS 结果（行号接在公共前缀之后）。
+    out.push(...lcsDiff(midA, midB, prefix, prefix));
+  } else {
+    // 中间段也超出上限 ⇒ 线性退化：先删旧行再增新行，不分配任何二维表。
+    for (let i = 0; i < midA.length; i += 1) {
+      out.push({ kind: "del", text: midA[i], oldLine: prefix + i + 1 });
+    }
+    for (let j = 0; j < midB.length; j += 1) {
+      out.push({ kind: "add", text: midB[j], newLine: prefix + j + 1 });
+    }
+  }
+  for (let k = 0; k < suffix; k += 1) {
+    const ai = a.length - suffix + k;
+    const bi = b.length - suffix + k;
+    out.push({ kind: "ctx", text: a[ai], oldLine: ai + 1, newLine: bi + 1 });
+  }
+  return out;
+}
+
+/** `a` / `b` 从头开始相同的行数。 */
+function sharedPrefixLength(a: readonly string[], b: readonly string[]): number {
+  const limit = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < limit && a[i] === b[i]) {
+    i += 1;
+  }
+  return i;
+}
+
+/** `a` / `b` 从尾开始相同的行数（不与公共前缀重叠）。 */
+function sharedSuffixLength(a: readonly string[], b: readonly string[], prefix: number): number {
+  const limit = Math.min(a.length, b.length) - prefix;
+  let n = 0;
+  while (n < limit && a[a.length - 1 - n] === b[b.length - 1 - n]) {
+    n += 1;
+  }
+  return n;
+}
+
+/**
+ * 精确逐行 LCS diff。调用方必须保证 `a.length * b.length` 在上限内。
+ * `aOffset` / `bOffset` 是这两段在各自原文里的行偏移（公共前缀裁剪时非 0）。
+ */
+function lcsDiff(
+  a: readonly string[],
+  b: readonly string[],
+  aOffset: number,
+  bOffset: number,
+): ReviewDiffLine[] {
   const rows = a.length;
   const cols = b.length;
   // `lcs[i][j]` = LCS length of `a[i..]` and `b[j..]`.
@@ -95,23 +166,23 @@ export function diffLines(original: string, modified: string): ReviewDiffLine[] 
   let j = 0;
   while (i < rows && j < cols) {
     if (a[i] === b[j]) {
-      out.push({ kind: "ctx", text: a[i], oldLine: i + 1, newLine: j + 1 });
+      out.push({ kind: "ctx", text: a[i], oldLine: aOffset + i + 1, newLine: bOffset + j + 1 });
       i += 1;
       j += 1;
     } else if (lcs[i + 1][j] >= lcs[i][j + 1]) {
-      out.push({ kind: "del", text: a[i], oldLine: i + 1 });
+      out.push({ kind: "del", text: a[i], oldLine: aOffset + i + 1 });
       i += 1;
     } else {
-      out.push({ kind: "add", text: b[j], newLine: j + 1 });
+      out.push({ kind: "add", text: b[j], newLine: bOffset + j + 1 });
       j += 1;
     }
   }
   while (i < rows) {
-    out.push({ kind: "del", text: a[i], oldLine: i + 1 });
+    out.push({ kind: "del", text: a[i], oldLine: aOffset + i + 1 });
     i += 1;
   }
   while (j < cols) {
-    out.push({ kind: "add", text: b[j], newLine: j + 1 });
+    out.push({ kind: "add", text: b[j], newLine: bOffset + j + 1 });
     j += 1;
   }
   return out;

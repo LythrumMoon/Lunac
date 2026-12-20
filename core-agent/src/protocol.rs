@@ -382,6 +382,10 @@ pub struct OpenAiStreamAdapter {
     /// 本次流的输入 / 输出 token（来自最后一个 chunk 的 `usage`）。
     prompt_tokens: u64,
     completion_tokens: u64,
+    /// 提示词缓存**命中**的输入 token（OpenAI `prompt_tokens_details.cached_tokens`
+    /// / DeepSeek `prompt_cache_hit_tokens`）。收口时以 Anthropic 的
+    /// `cache_read_input_tokens` 带出去，下游据此算真实缓存命中率。
+    cached_tokens: u64,
     /// 是否已经发过 `message_delta` + `message_stop`。
     finished: bool,
 }
@@ -402,6 +406,7 @@ impl OpenAiStreamAdapter {
             stop_reason: None,
             prompt_tokens: 0,
             completion_tokens: 0,
+            cached_tokens: 0,
             finished: false,
         }
     }
@@ -511,13 +516,19 @@ impl OpenAiStreamAdapter {
             .stop_reason
             .clone()
             .unwrap_or_else(|| "end_turn".to_string());
+        let mut usage = json!({
+            "input_tokens": self.prompt_tokens,
+            "output_tokens": self.completion_tokens,
+        });
+        // 只在真有命中时才带这个键：下游把它当 Anthropic 的缓存读字段，
+        // 没有命中就没有这一项（与原生 `/v1/messages` 的形态一致）。
+        if self.cached_tokens > 0 {
+            usage["cache_read_input_tokens"] = json!(self.cached_tokens);
+        }
         out.push(json!({
             "type": "message_delta",
             "delta": { "stop_reason": stop_reason, "stop_sequence": null },
-            "usage": {
-                "input_tokens": self.prompt_tokens,
-                "output_tokens": self.completion_tokens,
-            },
+            "usage": usage,
         }));
         out.push(json!({ "type": "message_stop" }));
     }
@@ -560,6 +571,15 @@ impl OpenAiStreamAdapter {
             }
             if let Some(n) = u.get("completion_tokens").and_then(Value::as_u64) {
                 self.completion_tokens = n;
+            }
+            // 缓存命中：OpenAI / OpenRouter 走 `prompt_tokens_details.cached_tokens`，
+            // DeepSeek 官方 `/v1` 走 `prompt_cache_hit_tokens`，两者都收。
+            if let Some(n) = u
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .and_then(Value::as_u64)
+                .or_else(|| u.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
+            {
+                self.cached_tokens = n;
             }
         }
 
@@ -982,6 +1002,40 @@ mod tests {
         assert_eq!(md[0]["usage"]["output_tokens"], json!(0));
         assert_eq!(of_type(&all, "message_stop").len(), 1);
         assert!(a.is_finished());
+    }
+
+    #[test]
+    fn stream_reports_openai_prompt_cache_hits_as_cache_read_input_tokens() {
+        let mut a = OpenAiStreamAdapter::new();
+        let mut all: Vec<Value> = Vec::new();
+        all.extend(a.feed_sse_data(r#"{"choices":[{"delta":{"content":"命中缓存"}}]}"#));
+        all.extend(a.feed_sse_data(r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#));
+        all.extend(a.feed_sse_data(
+            r#"{"choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":42,"prompt_tokens_details":{"cached_tokens":900}}}"#,
+        ));
+
+        let md = of_type(&all, "message_delta");
+        assert_eq!(md.len(), 1);
+        assert_eq!(md[0]["usage"]["input_tokens"], json!(1200));
+        assert_eq!(md[0]["usage"]["output_tokens"], json!(42));
+        assert_eq!(md[0]["usage"]["cache_read_input_tokens"], json!(900));
+    }
+
+    #[test]
+    fn stream_reports_deepseek_prompt_cache_hit_tokens_as_cache_read_input_tokens() {
+        let mut a = OpenAiStreamAdapter::new();
+        let mut all: Vec<Value> = Vec::new();
+        all.extend(a.feed_sse_data(r#"{"choices":[{"delta":{"content":"DeepSeek 命中"}}]}"#));
+        all.extend(a.feed_sse_data(r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#));
+        all.extend(a.feed_sse_data(
+            r#"{"choices":[],"usage":{"prompt_tokens":800,"completion_tokens":17,"prompt_cache_hit_tokens":640,"prompt_cache_miss_tokens":160}}"#,
+        ));
+
+        let md = of_type(&all, "message_delta");
+        assert_eq!(md.len(), 1);
+        assert_eq!(md[0]["usage"]["input_tokens"], json!(800));
+        assert_eq!(md[0]["usage"]["output_tokens"], json!(17));
+        assert_eq!(md[0]["usage"]["cache_read_input_tokens"], json!(640));
     }
 
     #[test]

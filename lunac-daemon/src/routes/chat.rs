@@ -148,11 +148,7 @@ fn normalize_title(raw: &str) -> String {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or("");
-    let line = line
-        .rsplit(|c| c == '：' || c == ':')
-        .next()
-        .unwrap_or(line)
-        .trim();
+    let line = strip_title_prefix(line).trim();
     let cleaned: String = line
         .chars()
         .filter(|c| !is_wrapping(*c) && *c != '\n' && *c != '\r')
@@ -162,6 +158,31 @@ fn normalize_title(raw: &str) -> String {
         .trim_end_matches(|c: char| is_trailing(c))
         .trim_start_matches(|c: char| is_trailing(c) || c.is_ascii_digit());
     clip(cleaned.trim(), TITLE_MAX_CHARS)
+}
+
+/// 剥掉模型爱加的「标题：」一类的前缀壳。
+///
+/// **只在冒号前确实是一个已知标签时才剥** —— 以前用 `rsplit(|c| c == '：' || c == ':')`
+/// 取最后一段，会把正文里自带冒号的标题（`修复 HTTP 429: 配额上限`）砍成 `配额上限`，
+/// 前半句直接丢掉。冒号前的部分去掉空白与标点后不匹配标签时，原样返回整行。
+fn strip_title_prefix(line: &str) -> &str {
+    // 模型常用的标题壳标签（比较时忽略大小写 / 空白 / 标点）。
+    const LABELS: [&str; 4] = ["标题", "会话标题", "title", "summary"];
+    let Some(idx) = line.find(|c| c == '：' || c == ':') else {
+        return line;
+    };
+    // 只留字母数字（`is_alphanumeric` 对 CJK 也是 true），空白与标点一并去掉。
+    let label: String = line[..idx]
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if !LABELS.contains(&label.as_str()) {
+        return line;
+    }
+    line[idx..]
+        .trim_start_matches(|c| c == '：' || c == ':')
+        .trim()
 }
 
 fn is_wrapping(c: char) -> bool {
@@ -199,6 +220,29 @@ mod tests {
         );
         assert_eq!(normalize_title("  1. 会话标题  "), "会话标题");
         assert_eq!(normalize_title(""), "");
+    }
+
+    #[test]
+    fn keeps_colons_that_are_not_a_title_prefix() {
+        // 冒号前的不是「标题 / title」这类标签 ⇒ 整行保留，不能砍掉前半句。
+        assert_eq!(
+            strip_title_prefix("修复 HTTP 429: 配额上限"),
+            "修复 HTTP 429: 配额上限"
+        );
+        assert_eq!(
+            strip_title_prefix("标题：修复 HTTP 429: 配额上限"),
+            "修复 HTTP 429: 配额上限"
+        );
+        assert_eq!(strip_title_prefix("Session：不剥"), "Session：不剥");
+        assert_eq!(strip_title_prefix("summary: rollout plan"), "rollout plan");
+
+        // 正文里的冒号不能再吃掉前半句（超长时只按长度截断）。
+        let title = normalize_title("标题：修复 HTTP 429: 配额上限");
+        assert!(
+            title.starts_with("修复 HTTP 429"),
+            "冒号后的正文不该吃掉前半句: {title}"
+        );
+        assert_eq!(normalize_title("修复 HTTP 429: 配额上限"), title);
     }
 
     #[test]

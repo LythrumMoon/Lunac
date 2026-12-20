@@ -320,6 +320,15 @@ function inlineEditorSpans(root: Node): InlineEditorSpan[] {
         push(element, "\n");
         continue;
       }
+      // 浏览器（拖拽 / IME）偶尔把一段正文包进 `<div>` / `<p>` 块：块与块之间本来
+      // 就是换行，不补回来会被无声吞掉。块首（或紧跟 `<br>` 之后）不重复补，
+      // 空块也不会凭空多出换行。
+      if (element.tagName === "DIV" || element.tagName === "P") {
+        const last = spans[spans.length - 1];
+        if (last && !last.text.endsWith("\n")) {
+          push(element, "\n");
+        }
+      }
       walk(element);
     }
   };

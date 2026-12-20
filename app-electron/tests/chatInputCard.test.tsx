@@ -737,4 +737,19 @@ describe("ChatInputCard 内联 @ 引用芯片（2.5-A）", () => {
     const editor = screen.getByRole("textbox", { name: "消息" });
     expect(serializeInlineEditor(editor)).toBe(refValue);
   });
+
+  it("正文被包进 <div> / <p> 块时按换行序列化，且不吞掉也不重复换行", () => {
+    const multi = document.createElement("div");
+    multi.innerHTML = "<div>第一行</div><div>第二行</div>";
+    expect(serializeInlineEditor(multi)).toBe("第一行\n第二行");
+
+    const paragraph = document.createElement("div");
+    paragraph.innerHTML = "<p>甲</p><div>乙</div>";
+    expect(serializeInlineEditor(paragraph)).toBe("甲\n乙");
+
+    // 单个块（前面没有内容）不得凭空多出一个开头换行。
+    const single = document.createElement("div");
+    single.innerHTML = "<div>只有一行</div>";
+    expect(serializeInlineEditor(single)).toBe("只有一行");
+  });
 });
