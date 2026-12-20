@@ -62,6 +62,29 @@ export interface SelfUpdateSnapshot {
   changedFiles: string[];
 }
 
+/** 统一低频更新：GitHub Releases 检测 / 下载状态（文案留在渲染层）。 */
+export interface ReleaseUpdateStatus {
+  ok: boolean;
+  hasUpdate: boolean;
+  currentVersion: string;
+  skippedByThrottle: boolean;
+  error: string | null;
+  lastCheckedAt: string | null;
+  latestVersion: string | null;
+  downloadUrl: string | null;
+  assetName: string | null;
+  releaseUrl: string | null;
+  sha256: string | null;
+  cachedInstallerPath: string | null;
+}
+
+/** 安装包下载进度。 */
+export interface DownloadProgress {
+  received: number;
+  total: number;
+  percent: number;
+}
+
 const kindArg = process.argv.find((arg) => arg.startsWith("--lunac-window-kind="));
 const windowKind = kindArg ? kindArg.slice("--lunac-window-kind=".length) : "launcher";
 
@@ -166,6 +189,25 @@ contextBridge.exposeInMainWorld("lunac", {
     const listener = (_event: IpcRendererEvent, payload: SelfUpdateSnapshot) => callback(payload);
     ipcRenderer.on("lunac:self-update-status", listener);
     return () => ipcRenderer.removeListener("lunac:self-update-status", listener);
+  },
+  /**
+   * 统一低频更新：GitHub Releases（6 小时节流）+ 开发者本地源码热更新并行检测。
+   * `force` = 用户手动点「检查更新」，无视节流。
+   */
+  checkUpdates: (payload?: { force?: boolean; workspaceHint?: string }): Promise<{
+    release: ReleaseUpdateStatus;
+    devSource: SelfUpdateSnapshot | null;
+  }> => ipcRenderer.invoke("lunac:update-check", payload ?? {}),
+  /** 下载最新 GitHub 安装包；进度经 `onUpdateProgress` 广播。 */
+  downloadUpdate: (): Promise<{ ok: boolean; path?: string; error?: string }> =>
+    ipcRenderer.invoke("lunac:update-download"),
+  /** 启动已下载的安装包（只允许 `cache/updates/` 下的文件）。 */
+  openUpdateInstaller: (): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke("lunac:update-open-installer"),
+  onUpdateProgress: (callback: (payload: DownloadProgress) => void): (() => void) => {
+    const listener = (_event: IpcRendererEvent, payload: DownloadProgress) => callback(payload);
+    ipcRenderer.on("lunac:update-progress", listener);
+    return () => ipcRenderer.removeListener("lunac:update-progress", listener);
   },
   getDataDir: (): Promise<string> => ipcRenderer.invoke("lunac:data-dir"),
   /**

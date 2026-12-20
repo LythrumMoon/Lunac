@@ -32,11 +32,39 @@ export const SOURCE_MARKERS = [
   path.join("scripts", "hot-deploy.ps1"),
 ] as const;
 
+/**
+ * 前端与热推脚本两枚硬特征：任何一枚缺失都不算源码仓库。
+ *
+ * 普通 GitHub 发行版用户根本没有 `scripts/hot-deploy.ps1`，因此绝不会被误判成
+ * 开发源码仓——界面上的开发者热更新入口也就不会出现。
+ */
+export const REQUIRED_SOURCE_MARKERS = [
+  path.join("app-electron", "package.json"),
+  path.join("scripts", "hot-deploy.ps1"),
+] as const;
+
+/** 后端清单的两个合法位置（仓库布局换代时也可能落在根目录），任一存在即可。 */
+export const DAEMON_MANIFEST_MARKERS = [
+  path.join("lunac-daemon", "Cargo.toml"),
+  "Cargo.toml",
+] as const;
+
 /** 环境变量形式的源码目录提示（优先级低于已保存值）。 */
 export const SOURCE_DIR_ENV = "LUNAC_SOURCE_DIR";
 
 /** 子进程 PATH 里的工具链目录（存在才追加，不存在完全忽略）。 */
 export const MINGW_TOOLCHAIN_DIR = "D:\\cc\\toolchains\\mingw64\\bin";
+
+/** 统一共享 Cargo 编译缓存的环境变量名。 */
+export const CARGO_TARGET_DIR_ENV = "CARGO_TARGET_DIR";
+
+/** 后端产物相对源码仓的路径（`cargo build --release` 的输出）。 */
+export const DAEMON_BINARY_RELATIVE = path.join("lunac-daemon", "target", "release", "lunac-daemon.exe");
+
+/** 会影响后端产物的源码文件（指纹式新鲜度判定的输入）。 */
+const DAEMON_INPUT_SUFFIXES = [".rs"];
+/** 已在 `normalizeRepoPath` 里转小写，这里必须同为小写。 */
+const DAEMON_INPUT_BASENAMES = ["cargo.toml", "cargo.lock"];
 
 /** 工作区提示最多向上回溯几层（`<repo>/app-electron/src` → `<repo>`）。 */
 export const SOURCE_ANCESTOR_DEPTH = 4;
@@ -188,7 +216,7 @@ export function computeWorktreeFingerprint(
 /* 源码仓库探测                                                               */
 /* -------------------------------------------------------------------------- */
 
-/** 目录是否同时带三枚特征文件（严格校验，任何一枚缺失都不算源码仓库）。 */
+/** 目录是否带齐特征文件（严格校验，任何一枚缺失都不算源码仓库）。 */
 export function isSourceRepo(
   dir: string,
   exists: (candidate: string) => boolean = isFileSafe,
@@ -196,7 +224,11 @@ export function isSourceRepo(
   if (!dir) {
     return false;
   }
-  return SOURCE_MARKERS.every((marker) => exists(path.join(dir, marker)));
+  const hasRequired = REQUIRED_SOURCE_MARKERS.every((marker) => exists(path.join(dir, marker)));
+  if (!hasRequired) {
+    return false;
+  }
+  return DAEMON_MANIFEST_MARKERS.some((marker) => exists(path.join(dir, marker)));
 }
 
 /**
@@ -448,17 +480,29 @@ export function npmCommand(
 export function selfUpdateEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
   exists: (candidate: string) => boolean = isDirectorySafe,
+  sourceDir: string | null = null,
 ): NodeJS.ProcessEnv {
   const pathKey = Object.keys(baseEnv).find((key) => key.toUpperCase() === "PATH") ?? "PATH";
   const extra = exists(MINGW_TOOLCHAIN_DIR) ? [MINGW_TOOLCHAIN_DIR] : [];
-  if (extra.length === 0) {
-    return { ...baseEnv };
+  const next: NodeJS.ProcessEnv = { ...baseEnv };
+  if (extra.length > 0) {
+    const inherited = baseEnv[pathKey] ?? "";
+    next[pathKey] = [...extra, inherited].filter((part) => part.length > 0).join(path.delimiter);
   }
-  const inherited = baseEnv[pathKey] ?? "";
-  return {
-    ...baseEnv,
-    [pathKey]: [...extra, inherited].filter((part) => part.length > 0).join(path.delimiter),
-  };
+  // 统一共享 Cargo 编译缓存：用户没显式设置 `CARGO_TARGET_DIR` 时固定指到源码仓
+  // 的 `lunac-daemon/target`，让外部 `hot-deploy.ps1` 与应用内热更新命中同一份增量缓存。
+  if (sourceDir) {
+    const alreadySet = Object.entries(next).some(
+      ([key, value]) =>
+        key.toUpperCase() === CARGO_TARGET_DIR_ENV &&
+        typeof value === "string" &&
+        value.trim().length > 0,
+    );
+    if (!alreadySet) {
+      next[CARGO_TARGET_DIR_ENV] = path.join(sourceDir, "lunac-daemon", "target");
+    }
+  }
+  return next;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -654,6 +698,57 @@ export interface SelfUpdateRunOptions {
   now?: () => Date;
 }
 
+function isDaemonInput(relative: string): boolean {
+  const normalized = normalizeRepoPath(relative);
+  if (!normalized) {
+    return false;
+  }
+  const base = path.posix.basename(normalized);
+  return (
+    DAEMON_INPUT_BASENAMES.includes(base) ||
+    DAEMON_INPUT_SUFFIXES.some((suffix) => normalized.endsWith(suffix))
+  );
+}
+
+/**
+ * 后端产物是否已新于本轮变更中所有后端源文件。
+ *
+ * 只当 `lunac-daemon/target/release/lunac-daemon.exe` 存在且 mtime 晚于（严格大于）
+ * 每个涉及后端的 `.rs` / `Cargo.toml` / `Cargo.lock` 时才返回 `true`：外部
+ * `hot-deploy.ps1` 刚编过一次时，应用内热推就不必再白等一遍 `cargo build`。
+ */
+export function daemonArtifactIsFresh(
+  sourceDir: string,
+  changedFiles: readonly string[],
+): boolean {
+  let artifactMs: number;
+  try {
+    const stat = fs.statSync(path.join(sourceDir, DAEMON_BINARY_RELATIVE));
+    if (!stat.isFile()) {
+      return false;
+    }
+    artifactMs = stat.mtimeMs;
+  } catch {
+    return false;
+  }
+  for (const relative of changedFiles) {
+    if (!isDaemonInput(relative)) {
+      continue;
+    }
+    let inputMs: number;
+    try {
+      inputMs = fs.statSync(path.join(sourceDir, relative)).mtimeMs;
+    } catch {
+      // 已删除的后端源文件不可能比产物更新，跳过。
+      continue;
+    }
+    if (inputMs >= artifactMs) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export interface SelfUpdateRunReceipt {
   ok: boolean;
   /** L3：主进程 / preload 改动已打进新的 `app.asar` 才生效，需重启换壳。 */
@@ -676,7 +771,7 @@ export async function runSelfHotUpdate(
   options: SelfUpdateRunOptions = {},
 ): Promise<SelfUpdateRunReceipt> {
   const run = options.runProcess ?? defaultRunProcess;
-  const env = selfUpdateEnv(options.env ?? process.env);
+  const env = selfUpdateEnv(options.env ?? process.env, isDirectorySafe, sourceDir);
   const logTail: string[] = [];
   let lastPush = 0;
   const clock = options.now ?? (() => new Date());
@@ -766,14 +861,21 @@ export async function runSelfHotUpdate(
   }
 
   if (tiers.daemon) {
-    const failure = await step(
-      "building-daemon",
-      "cargo",
-      ["build", "--release", "-j", "1"],
-      path.join(resolvedDir, "lunac-daemon"),
-    );
-    if (failure) {
-      return failed(failure);
+    if (daemonArtifactIsFresh(resolvedDir, snapshot.changedFiles)) {
+      // 产物已经晚于所有后端源码：直接推送，不白白重跑一次 cargo build。
+      report({ running: true, phase: "building-daemon", logTail: [...logTail] });
+      pushLine("> skip cargo build (artifact newer than backend sources)");
+      report({ logTail: [...logTail] });
+    } else {
+      const failure = await step(
+        "building-daemon",
+        "cargo",
+        ["build", "--release", "-j", "1"],
+        path.join(resolvedDir, "lunac-daemon"),
+      );
+      if (failure) {
+        return failed(failure);
+      }
     }
   }
 

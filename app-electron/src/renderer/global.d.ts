@@ -59,6 +59,35 @@ declare global {
     lastError: string | null;
   }
 
+  /** 统一低频更新：GitHub Releases 检测 / 下载状态（文案一律由渲染层 `t()` 决定）。 */
+  interface LunacReleaseUpdateStatus {
+    ok: boolean;
+    hasUpdate: boolean;
+    currentVersion: string;
+    /** 命中 6 小时节流，本轮未发任何网络请求。 */
+    skippedByThrottle: boolean;
+    error: string | null;
+    lastCheckedAt: string | null;
+    latestVersion: string | null;
+    downloadUrl: string | null;
+    assetName: string | null;
+    releaseUrl: string | null;
+    sha256: string | null;
+    cachedInstallerPath: string | null;
+  }
+
+  /** 统一低频检测结果：发行版更新 + （开发者机器）本地源码热更新并行快照。 */
+  interface LunacUnifiedUpdateSnapshot {
+    release: LunacReleaseUpdateStatus;
+    devSource: LunacSelfUpdateSnapshot | null;
+  }
+
+  interface LunacUpdateProgress {
+    received: number;
+    total: number;
+    percent: number;
+  }
+
   interface Window {
     lunac?: {
       getDaemon(): Promise<{ port: number; token: string; pid: number } | null>;
@@ -103,6 +132,21 @@ declare global {
       triggerSelfHotUpdate?(): Promise<LunacSelfUpdateReceipt | null>;
       onSelfUpdateStatus?(
         callback: (payload: LunacSelfUpdateSnapshot) => void,
+      ): () => void;
+      /**
+       * 统一低频更新：GitHub Releases（6 小时节流）与开发者本地源码热更新并行检测。
+       * `force: true` = 用户手动点「检查更新」，无视节流。
+       */
+      checkUpdates?(payload?: {
+        force?: boolean;
+        workspaceHint?: string;
+      }): Promise<LunacUnifiedUpdateSnapshot | null>;
+      /** 下载最新 GitHub 安装包；进度经 `onUpdateProgress` 广播。 */
+      downloadUpdate?(): Promise<{ ok: boolean; path?: string; error?: string }>;
+      /** 启动已下载的安装包（只允许 `cache/updates/` 下的文件）。 */
+      openUpdateInstaller?(): Promise<{ ok: boolean; error?: string }>;
+      onUpdateProgress?(
+        callback: (payload: LunacUpdateProgress) => void,
       ): () => void;
       /** R3: report a renderer crash into `logs/crashes/` (path or null). */
       reportCrash?(payload: {

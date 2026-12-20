@@ -67,6 +67,58 @@ function Copy-FileAtomic {
   Move-Item -LiteralPath $tmp -Destination $To -Force
 }
 
+# 工作树指纹：与主进程 selfSourceUpdate.computeWorktreeFingerprint 完全同口径——
+# SHA-256(commit || 逐个脏文件 "\n<相对路径>|<size>:<整数 mtimeMs>") 取前 16 位 hex。
+# 两边的输入、排序（序数）与字节编码（无 BOM UTF-8）必须一字不差，否则应用内
+# 热推后仍会反复误报「有更新」。
+function Get-WorktreeFingerprint {
+  param(
+    [Parameter(Mandatory = $true)][string]$RepoRoot,
+    [string]$Commit = ""
+  )
+  $builder = New-Object System.Text.StringBuilder
+  [void]$builder.Append($Commit)
+  $paths = New-Object System.Collections.Generic.List[string]
+  try {
+    $porcelain = & git -C $RepoRoot status --porcelain --untracked-files=all 2>$null
+  } catch {
+    $porcelain = @()
+  }
+  foreach ($line in @($porcelain)) {
+    if ($null -eq $line) { continue }
+    $raw = $line.ToString().TrimEnd("`r")
+    if ($raw.Trim().Length -le 3) { continue }
+    $candidate = $raw.Substring(3).Trim()
+    if (-not $candidate) { continue }
+    $arrow = $candidate.LastIndexOf(" -> ")
+    if ($arrow -ge 0) {
+      $candidate = $candidate.Substring($arrow + 4).Trim()
+    }
+    if ($candidate) { $paths.Add($candidate) }
+  }
+  $paths.Sort([System.StringComparer]::Ordinal)
+  foreach ($relative in $paths) {
+    $entry = "deleted"
+    $full = Join-Path -Path $RepoRoot -ChildPath ($relative.Replace("/", "\"))
+    if (Test-Path -LiteralPath $full -PathType Leaf) {
+      $item = Get-Item -LiteralPath $full
+      $stampMs = [DateTimeOffset]::new($item.LastWriteTimeUtc).ToUnixTimeMilliseconds()
+      $entry = "$($item.Length):$stampMs"
+    }
+    [void]$builder.Append("`n$relative|$entry")
+  }
+  $utf8 = New-Object System.Text.UTF8Encoding($false)
+  $bytes = $utf8.GetBytes($builder.ToString())
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $digest = $sha.ComputeHash($bytes)
+  } finally {
+    $sha.Dispose()
+  }
+  $hex = ($digest | ForEach-Object { $_.ToString("x2") }) -join ""
+  return $hex.Substring(0, 16)
+}
+
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
 $summary = New-Object System.Collections.Generic.List[string]
 
@@ -151,6 +203,7 @@ if (Test-Path -LiteralPath (Join-Path $repoRoot ".git")) {
     }
     $fields["lastDeployedCommit"] = $deployedCommit
     $fields["lastDeployedAt"] = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+    $fields["lastDeployedFingerprint"] = Get-WorktreeFingerprint -RepoRoot $repoRoot -Commit $deployedCommit
     $configJson = ($fields | ConvertTo-Json -Depth 4)
     New-Item -ItemType Directory -Path $configDir -Force | Out-Null
     $configTmp = "$configPath.tmp"

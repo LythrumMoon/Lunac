@@ -49,6 +49,14 @@ import {
 } from "./selfSourceUpdate";
 import { stageClipboardImage } from "./clipboardStaging";
 import {
+  checkGithubRelease,
+  downloadReleaseAsset,
+  isCachedInstallerPath,
+  readUpdateState,
+  type DownloadProgress,
+  type ReleaseUpdateStatus,
+} from "./releaseUpdater";
+import {
   createElectronCollabOverlayController,
   type CollabOverlayController,
   type EmergencyStopReason,
@@ -610,6 +618,96 @@ async function selfUpdateSnapshot(workspaceHint?: string | null): Promise<SelfUp
     currentVersion: app.getVersion(),
     runStatus: selfUpdateRun,
   });
+}
+
+/** 统一低频更新快照：GitHub Releases + （开发者机器）本地源码热更新并行结果。 */
+interface UnifiedUpdateSnapshot {
+  release: ReleaseUpdateStatus;
+  devSource: SelfUpdateSnapshot | null;
+}
+
+/** 启动后延迟低频检测的延时（毫秒）：不占冷启动路径。 */
+const UPDATE_BOOT_CHECK_DELAY_MS = 30_000;
+
+/** 下载进度广播（渲染层据此画进度条）。 */
+function broadcastUpdateProgress(progress: DownloadProgress): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (win.isDestroyed()) {
+      continue;
+    }
+    try {
+      win.webContents.send("lunac:update-progress", progress);
+    } catch {
+      // 刚销毁的窗口不应打断下载。
+    }
+  }
+}
+
+let updateDownloadInFlight = false;
+
+/**
+ * 统一低频检测：先走 6 小时节流查 GitHub Releases；若本机存在合法开发源码仓，
+ * **同一轮**同时跑一次 `inspectSourceUpdate()`（开发者机器两条线并行可见）。
+ */
+async function checkUnifiedUpdates(options: {
+  force?: boolean;
+  workspaceHint?: string | null;
+} = {}): Promise<UnifiedUpdateSnapshot> {
+  const root = resolveRoot();
+  const release = await checkGithubRelease(root, app.getVersion(), {
+    force: options.force === true,
+  });
+  const sourceDir = detectSourceRepo(root, [options.workspaceHint ?? null]);
+  const devSource = sourceDir
+    ? await inspectSourceUpdate(root, sourceDir, {
+        currentVersion: app.getVersion(),
+        runStatus: selfUpdateRun,
+      })
+    : null;
+  return { release, devSource };
+}
+
+/** 下载最新 GitHub 安装包（进度经 `lunac:update-progress` 广播）。 */
+async function downloadUnifiedUpdate(): Promise<{ ok: boolean; path?: string; error?: string }> {
+  if (updateDownloadInFlight) {
+    return { ok: false, error: "download-in-flight" };
+  }
+  updateDownloadInFlight = true;
+  try {
+    const root = resolveRoot();
+    const state = readUpdateState(root);
+    const status: ReleaseUpdateStatus = {
+      ...state,
+      ok: true,
+      hasUpdate: false,
+      currentVersion: app.getVersion(),
+      skippedByThrottle: false,
+      error: null,
+    };
+    return await downloadReleaseAsset(root, status, {
+      onProgress: (progress) => broadcastUpdateProgress(progress),
+    });
+  } finally {
+    updateDownloadInFlight = false;
+  }
+}
+
+/** 启动已下载的安装包；只允许执行 `cache/updates/` 下的文件。 */
+async function openUnifiedInstaller(): Promise<{ ok: boolean; error?: string }> {
+  const root = resolveRoot();
+  const cached = readUpdateState(root).cachedInstallerPath;
+  if (!cached) {
+    return { ok: false, error: "no-installer" };
+  }
+  if (!isCachedInstallerPath(root, cached) || !fs.existsSync(cached)) {
+    return { ok: false, error: "installer-missing" };
+  }
+  try {
+    const failure = await shell.openPath(cached);
+    return failure ? { ok: false, error: failure } : { ok: true };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 /** 记录本次自更新阶段，并立即广播给渲染层（原地展示阶段与日志尾巴）。 */
@@ -1214,6 +1312,20 @@ async function bootstrap(): Promise<void> {
     },
   );
   ipcMain.handle("lunac:self-update-run", () => runSelfUpdate());
+  // 统一低频更新：GitHub Releases（6 小时节流）+ 开发者本地源码热更新并行检测。
+  ipcMain.handle(
+    "lunac:update-check",
+    async (
+      _event,
+      payload?: { force?: unknown; workspaceHint?: unknown },
+    ): Promise<UnifiedUpdateSnapshot> =>
+      checkUnifiedUpdates({
+        force: payload?.force === true,
+        workspaceHint: typeof payload?.workspaceHint === "string" ? payload.workspaceHint : null,
+      }),
+  );
+  ipcMain.handle("lunac:update-download", () => downloadUnifiedUpdate());
+  ipcMain.handle("lunac:update-open-installer", () => openUnifiedInstaller());
   ipcMain.handle("lunac:data-dir", (): string => root);
   // Queued upstream extensions are only read by the plugin manager, so the
   // scan happens after the first paint instead of on the boot path.
@@ -1692,6 +1804,20 @@ async function bootstrap(): Promise<void> {
     const snapshot = await selfUpdateSnapshot();
     console.log(`[boot] source-update phase=${snapshot.phase}`);
   });
+
+  // 启动后只做一次延迟低频检测（30 秒后，且遵守 6 小时节流）：绝不频繁轮询。
+  const updateTimer = setTimeout(() => {
+    void checkUnifiedUpdates()
+      .then((snapshot) => {
+        console.log(
+          `[boot] update-check release=${snapshot.release.hasUpdate ? "yes" : "no"} throttle=${
+            snapshot.release.skippedByThrottle ? "yes" : "no"
+          }`,
+        );
+      })
+      .catch((error: unknown) => console.warn("[boot] update-check failed:", error));
+  }, UPDATE_BOOT_CHECK_DELAY_MS);
+  updateTimer.unref?.();
 
   if (startInBackground) {
     // Login auto-start: stay in the tray and warm the hidden helper windows
