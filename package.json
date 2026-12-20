@@ -5,10 +5,6 @@
   "scripts": {
     "verify": "powershell -ExecutionPolicy Bypass -File scripts/verify-git.ps1",
     "gate:backend": "powershell -ExecutionPolicy Bypass -File scripts/check-backend-gate.ps1",
-    "commit": "powershell -ExecutionPolicy Bypass -File scripts/commit.ps1",
-    "dev": "powershell -ExecutionPolicy Bypass -File scripts/dev.ps1",
-    "build": "powershell -ExecutionPolicy Bypass -File scripts/build.ps1",
-    "tauri:dev": "powershell -ExecutionPolicy Bypass -File scripts/tauri-dev.ps1",
-    "tauri:build": "powershell -ExecutionPolicy Bypass -File scripts/tauri-build.ps1"
+    "commit": "powershell -ExecutionPolicy Bypass -File scripts/commit.ps1"
   }
 }
