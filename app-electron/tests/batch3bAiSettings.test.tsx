@@ -269,14 +269,15 @@ describe("Batch 3B embedded AI settings", () => {
   it("returns with Escape without losing the conversation draft", async () => {
     render(<WindowRouter kind="chat" />);
     const message = await screen.findByLabelText("消息");
-    fireEvent.change(message, { target: { value: "保留这段对话" } });
+    message.textContent = "保留这段对话";
+    fireEvent.input(message);
     fireEvent.click(await screen.findByRole("button", { name: "AI 设置" }));
     await screen.findByRole("dialog", { name: "AI 设置" });
     fireEvent.keyDown(window, { key: "Escape" });
     await waitFor(() =>
       expect(screen.queryByRole("dialog", { name: "AI 设置" })).toBeNull(),
     );
-    expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("保留这段对话");
+    expect(screen.getByLabelText("消息").textContent).toBe("保留这段对话");
   });
 
   it("renders all five tabs with clean section bars and no boxed category cards", async () => {
