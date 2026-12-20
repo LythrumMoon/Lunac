@@ -79,6 +79,10 @@ mod music_online;
 mod music_spotify;
 mod native_proxy;
 pub mod ocr;
+// Plan A·P2（2026-12-13）：`lunac.pet.json` 单文件读写 / 迁移从 `pet.rs` 搬到同级模块
+// （纯机械搬运，零逻辑改动）；`pet.rs` 用 `pub use crate::pet_model_file::*;` 转发，
+// 公开路径 `lunac_core::pet::*` 100% 不变。
+mod pet_model_file;
 pub mod pet;
 mod pet_asr;
 pub mod pet_voice;

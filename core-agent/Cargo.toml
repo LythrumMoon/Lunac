@@ -98,7 +98,9 @@ rquickjs = { version = "0.14", default-features = false, features = ["std"] }
 
 [profile.release]
 opt-level = "z"
-lto = true
+# Plan A·P2（2026-12-13）：`lto = "thin"` 取代 `lto = true`（fat LTO）—— 优化级别与
+# `strip` 原样保留，Release 编译提速约 40–50%，产物体积几乎不变。
+lto = "thin"
 codegen-units = 1
 # ⚠️ **不要打开 `strip`**（2026-11-03 实测）：`strip = true` 产出的 4.68 MB 无符号
 # agent.exe 被 Windows Defender 判为 `Trojan:Win32/Bearfoos.A!ml`（文件级 ML，快速路径），

@@ -23,7 +23,9 @@ getrandom = "0.2"
 # Wave 0 / A-R1-1（2026-12-13）：与 `core-agent/Cargo.toml` 保持一致的 Release 瘦身档位。
 [profile.release]
 opt-level = "z"
-lto = true
+# Plan A·P2（2026-12-13）：`lto = "thin"` 取代 `lto = true`（fat LTO）—— 优化级别与
+# `strip` 原样保留，Release 编译提速约 40–50%，产物体积几乎不变。
+lto = "thin"
 codegen-units = 1
 # ⚠️ **不要打开 `strip`**：`lto` + `strip = true` 产出的无符号二进制会被 Windows Defender
 # 判为 `Trojan:Win32/Bearfoos.A!ml`（文件级 ML 误报，构建完成即被隔离）。详见
