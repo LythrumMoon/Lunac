@@ -614,6 +614,23 @@ function IconQueue() {
   );
 }
 
+function IconHeart() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M12 20s-7-4.4-7-9.5A3.9 3.9 0 0 1 12 7.6 3.9 3.9 0 0 1 19 10.5C19 15.6 12 20 12 20z" />
+    </svg>
+  );
+}
+
+function IconMute() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M4 9.5h3l4-3.5v12l-4-3.5H4z" />
+      <path d="M15.5 9.5l5 5M20.5 9.5l-5 5" />
+    </svg>
+  );
+}
+
 function IconMini() {
   return (
     <svg {...ICON_PROPS}>
@@ -838,8 +855,12 @@ export function MusicWindow({
   const decodeContextRef = useRef<OfflineAudioContext | null>(null);
   /** Whether `queueList` came from a real daemon payload rather than props. */
   const queuesRestoredRef = useRef(false);
-  const gradientId = `lunac-vinyl-silver-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
-  const titlePathId = `lunac-vinyl-title-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  /**
+   * SVG 内部 id（`linearGradient` / `textPath` 引用）—— 刻意不带 `lunac-`
+   * 前缀：它们不是 CSS 类名，静态检查会把它当成「写了类名却没写样式」的钩子。
+   */
+  const gradientId = `vinyl-silver-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  const titlePathId = `vinyl-title-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
 
   useEffect(
     () =>
@@ -1478,6 +1499,21 @@ export function MusicWindow({
     }, VOLUME_POST_DELAY_MS);
   };
 
+  /**
+   * 小窗播控层：播放状态里没有独立的 `muted` 字段（同一份 `playbackState` 既是
+   * 数据源也是唯一出入口），所以静音 = 把音量记下来再归零，再按一次还原。
+   * 不新建任何播放器状态或音频实例。
+   */
+  const mutedVolumeRef = useRef(DEFAULT_PLAYBACK.volume);
+  const toggleMute = () => {
+    if (playbackState.volume > 0) {
+      mutedVolumeRef.current = playbackState.volume;
+      changeVolume(0);
+      return;
+    }
+    changeVolume(mutedVolumeRef.current > 0 ? mutedVolumeRef.current : DEFAULT_PLAYBACK.volume);
+  };
+
   /** Persist playlists through the daemon; offline they stay in memory only. */
   const persistQueues = (next: MusicQueue[]) => {
     void daemonPostJson("/api/music/queues", { queues: next }).catch(() => undefined);
@@ -2070,8 +2106,20 @@ export function MusicWindow({
     refreshLibrary();
   };
 
-  const toggleMiniPlayer = () => {
-    const next = !miniPlayer;
+  /**
+   * 小窗底部的「收藏」快捷入口：不开新的播放器状态，只把当前曲目交给既有的
+   * 「添加到歌单」弹窗（与列表编辑模式同一份 `selectedEditPaths` + 同一个出口）。
+   */
+  const openAddToPlaylists = () => {
+    const path = playbackState.path || selectedTrackPath;
+    if (!path) {
+      return;
+    }
+    setSelectedEditPaths([path]);
+    setAddToPlaylistsOpen(true);
+  };
+
+  const toggleMiniPlayer = () => {    const next = !miniPlayer;
     setMiniPlayer(next);
     setQueueOpen(false);
     void window.lunac?.resizeMusicWindow?.(next)?.catch(() => undefined);
@@ -2209,7 +2257,19 @@ export function MusicWindow({
 
       {miniPlayer ? (
         <div className="lunac-music__mini" data-testid="music-mini-player" data-shape="square">
-          <div className="lunac-music__mini-winbar" role="group" aria-label="窗口控制">
+          <div
+            className="lunac-music__mini-winbar"
+            role="group"
+            aria-label="窗口控制"
+            data-side="left"
+          >
+            <button
+              type="button"
+              aria-label="退出迷你播放器"
+              onClick={toggleMiniPlayer}
+            >
+              <IconMini />
+            </button>
             <button
               type="button"
               aria-label={pinned ? "取消置顶" : "置顶"}
@@ -2218,6 +2278,14 @@ export function MusicWindow({
             >
               <IconPin />
             </button>
+          </div>
+          <span className="lunac-music__mini-drag" aria-hidden="true" />
+          <div
+            className="lunac-music__mini-winbar"
+            role="group"
+            aria-label="窗口按钮"
+            data-side="right"
+          >
             <button type="button" aria-label="最小化" onClick={minimizeMusicWindow}>
               <IconMinimize />
             </button>
@@ -2225,20 +2293,36 @@ export function MusicWindow({
               <IconClose />
             </button>
           </div>
-          <div className="lunac-music__mini-vinyl" data-spinning={playbackState.playing ? "true" : "false"}>
-            <img src={activeCover} alt="" draggable={false} />
-            <span className="lunac-music__mini-spindle" aria-hidden="true" />
-          </div>
-          <div className="lunac-music__mini-main">
-            <div className="lunac-music__mini-lyrics" aria-label="歌词">
-              <span className="lunac-music__mini-lyric-current" data-testid="mini-lyric-current">
-                {currentLyric?.text ?? (playbackState.title || "未在播放")}
-              </span>
-              <span className="lunac-music__mini-lyric-next" data-testid="mini-lyric-next">
-                {nextLyric?.text ?? ""}
-              </span>
+
+          <div className="lunac-music__mini-cover">
+            <div
+              className="lunac-music__mini-vinyl"
+              data-spinning={playbackState.playing ? "true" : "false"}
+            >
+              <img src={activeCover} alt="" draggable={false} />
+              <span className="lunac-music__mini-spindle" aria-hidden="true" />
             </div>
-            <div className="lunac-music__mini-controls">
+            <div
+              className="lunac-music__mini-overlay"
+              role="group"
+              aria-label="小窗播控"
+            >
+              <button
+                type="button"
+                aria-label="静音"
+                aria-pressed={playbackState.volume <= 0}
+                onClick={toggleMute}
+              >
+                <IconMute />
+              </button>
+              <button
+                type="button"
+                aria-label="随机播放"
+                aria-pressed={playbackState.mode === "shuffle"}
+                onClick={cycleMode}
+              >
+                <IconShuffle />
+              </button>
               <button type="button" aria-label="上一首" onClick={() => stepTrack(-1)}>
                 <IconPrevious />
               </button>
@@ -2253,12 +2337,64 @@ export function MusicWindow({
               <button type="button" aria-label="下一首" onClick={() => stepTrack(1)}>
                 <IconNext />
               </button>
-              <button type="button" aria-label="播放队列" onClick={openQueue}>
-                <IconQueue />
+              <button
+                type="button"
+                aria-label="循环模式"
+                aria-pressed={playbackState.mode === "repeat_all" || playbackState.mode === "repeat_one"}
+                onClick={cycleMode}
+              >
+                {playbackState.mode === "repeat_one" ? <IconRepeatOne /> : <IconRepeat />}
               </button>
-              <button type="button" aria-label="退出迷你播放器" onClick={toggleMiniPlayer}>
-                <IconMini />
-              </button>
+            </div>
+          </div>
+
+          <div className="lunac-music__mini-main">
+            <div className="lunac-music__mini-progress">
+              <span className="lunac-music__mini-time" data-testid="mini-time-elapsed">
+                {formatTimecode(Math.min(scrubPositionMs ?? playbackState.positionMs, Math.max(1, durationMs)))}
+              </span>
+              <input
+                className="lunac-music__progress"
+                aria-label="小窗播放进度"
+                type="range"
+                min={0}
+                max={Math.max(1, durationMs)}
+                value={Math.min(scrubPositionMs ?? playbackState.positionMs, Math.max(1, durationMs))}
+                onChange={(event) => setScrubPositionMs(Number(event.target.value))}
+                onPointerUp={commitScrub}
+                onPointerCancel={commitScrub}
+                onKeyUp={commitScrub}
+                onBlur={commitScrub}
+              />
+              <span className="lunac-music__mini-time" data-testid="mini-time-total">
+                {formatTimecode(durationMs)}
+              </span>
+            </div>
+            <div className="lunac-music__mini-lyrics" aria-label="歌词">
+              <span className="lunac-music__mini-lyric-current" data-testid="mini-lyric-current">
+                {currentLyric?.text ?? (playbackState.title || "未在播放")}
+              </span>
+              <span className="lunac-music__mini-lyric-next" data-testid="mini-lyric-next">
+                {nextLyric?.text ?? ""}
+              </span>
+            </div>
+            <div className="lunac-music__mini-foot">
+              <span className="lunac-music__mini-foot-text">
+                <span className="lunac-music__mini-title" data-testid="mini-track-title">
+                  {playbackState.title || "未在播放"}
+                </span>
+                <span className="lunac-music__mini-artist" data-testid="mini-track-artist">
+                  {nowTrack?.artist ?? "Lunac 唱片机"}
+                </span>
+              </span>
+              <span className="lunac-music__mini-foot-actions" role="group" aria-label="快捷操作">
+                <button type="button" aria-label="添加到歌单" onClick={openAddToPlaylists}>
+                  <IconHeart />
+                </button>
+                <button type="button" aria-label="播放队列" onClick={openQueue}>
+                  <IconQueue />
+                </button>
+              </span>
             </div>
           </div>
         </div>
@@ -2275,29 +2411,34 @@ export function MusicWindow({
         <div className="lunac-music__body">
           <div className="lunac-music__main">
             <div className="lunac-music__spotify">
-              <div className="lunac-settings-section">
-                <h3>Spotify</h3>
-                <div className="lunac-settings-inline">
-                  <span className="lunac-settings-badge" data-connected={spotifyState.connected}>
+              <section className="lunac-music__sp-card" aria-label="Spotify 连接">
+                <div className="lunac-music__sp-head">
+                  <h3 className="lunac-music__sp-title">Spotify</h3>
+                  <span className="lunac-music__sp-status" data-testid="spotify-status">
+                    <span
+                      className="lunac-music__sp-dot"
+                      aria-hidden="true"
+                      data-connected={spotifyState.connected ? "true" : "false"}
+                      data-pending={spotifyState.pending ? "true" : "false"}
+                    />
                     {spotifyState.connected
                       ? `已连接${spotifyState.device ? ` · ${spotifyState.device}` : ""}`
                       : spotifyState.pending
                         ? "等待浏览器授权…"
                         : "未连接"}
                   </span>
-                  <span className="lunac-settings-pane__spacer" />
                   {spotifyState.connected ? (
-                    <button type="button" className="lunac-settings-button" onClick={disconnect}>
+                    <button type="button" className="lunac-music__sp-btn" onClick={disconnect}>
                       断开
                     </button>
                   ) : (
-                    <button type="button" className="lunac-settings-button" onClick={connect}>
+                    <button type="button" className="lunac-music__sp-btn" onClick={connect}>
                       授权 Spotify
                     </button>
                   )}
                 </div>
-                <div className="lunac-settings-inline">
-                  <label>
+                <div className="lunac-music__sp-config">
+                  <label className="lunac-music__sp-field">
                     <span>Client ID</span>
                     <input
                       aria-label="Spotify Client ID"
@@ -2305,7 +2446,7 @@ export function MusicWindow({
                       onChange={(event) => setClientId(event.target.value)}
                     />
                   </label>
-                  <label>
+                  <label className="lunac-music__sp-field">
                     <span>回调端口</span>
                     <input
                       aria-label="Spotify 回调端口"
@@ -2313,67 +2454,99 @@ export function MusicWindow({
                       onChange={(event) => setPort(event.target.value)}
                     />
                   </label>
-                  <button type="button" className="lunac-settings-button" onClick={saveSpotifyConfig}>
+                  <button type="button" className="lunac-music__sp-btn" onClick={saveSpotifyConfig}>
                     保存
                   </button>
                 </div>
-                <input
-                  className="lunac-music__filter"
-                  aria-label="搜索 Spotify"
-                  placeholder="搜索 Spotify"
-                  value={spotifyQuery}
-                  onChange={(event) => setSpotifyQuery(event.target.value)}
-                />
-              </div>
+              </section>
 
-              <div className="lunac-settings-section">
-                <h3>歌单</h3>
-                <ul className="lunac-settings-list">
+              <input
+                className="lunac-music__filter lunac-music__sp-search"
+                aria-label="搜索 Spotify"
+                placeholder="搜索 Spotify"
+                value={spotifyQuery}
+                onChange={(event) => setSpotifyQuery(event.target.value)}
+              />
+
+              <section className="lunac-music__sp-card" aria-label="Spotify 歌单">
+                <div className="lunac-music__sp-head">
+                  <h3 className="lunac-music__sp-title">歌单</h3>
+                  <span className="lunac-music__sp-status">
+                    {(spotifyState.playlists ?? []).length} 个
+                  </span>
+                </div>
+                <ul className="lunac-music__sp-list">
                   {(spotifyState.playlists ?? []).map((playlist) => (
-                    <li key={playlist.id} className="lunac-settings-row">
-                      <span className="lunac-settings-row__title">{playlist.name}</span>
-                      <button
-                        type="button"
-                        className="lunac-settings-button"
-                        onClick={() => onSpotifyPlay?.(playlist.id)}
-                      >
-                        播放
-                      </button>
+                    <li key={playlist.id}>
+                      <div className="lunac-music__sp-row">
+                        <span className="lunac-music__sp-row-text">
+                          <span className="lunac-music__sp-row-title">{playlist.name}</span>
+                        </span>
+                        <button
+                          type="button"
+                          className="lunac-music__sp-btn"
+                          onClick={() => onSpotifyPlay?.(playlist.id)}
+                        >
+                          播放
+                        </button>
+                      </div>
                     </li>
                   ))}
                 </ul>
-              </div>
+              </section>
 
-              <div className="lunac-settings-section">
-                <h3>设备</h3>
-                <ul className="lunac-settings-list">
+              <section className="lunac-music__sp-card" aria-label="Spotify 设备">
+                <div className="lunac-music__sp-head">
+                  <h3 className="lunac-music__sp-title">设备</h3>
+                  <span className="lunac-music__sp-status">
+                    {(spotifyState.devices ?? []).length} 台
+                  </span>
+                </div>
+                <ul className="lunac-music__sp-list">
                   {(spotifyState.devices ?? []).map((device) => (
-                    <li key={device.id} className="lunac-settings-row">
-                      <span className="lunac-settings-row__title">{device.name}</span>
-                      <span className="lunac-settings-badge">{device.active ? "当前" : "可用"}</span>
+                    <li key={device.id}>
+                      <div className="lunac-music__sp-row">
+                        <span className="lunac-music__sp-row-text">
+                          <span className="lunac-music__sp-row-title">{device.name}</span>
+                        </span>
+                        <span className="lunac-music__sp-row-sub">
+                          {device.active ? "当前" : "可用"}
+                        </span>
+                      </div>
                     </li>
                   ))}
                 </ul>
-              </div>
+              </section>
 
               {spotifyQuery.trim() ? (
-                <div className="lunac-settings-section">
-                  <h3>搜索结果</h3>
-                  <ul className="lunac-settings-list">
+                <section className="lunac-music__sp-card" aria-label="Spotify 搜索结果">
+                  <div className="lunac-music__sp-head">
+                    <h3 className="lunac-music__sp-title">搜索结果</h3>
+                    <span className="lunac-music__sp-status">在线曲目</span>
+                  </div>
+                  <ul className="lunac-music__sp-list">
                     {spotifyResults
                       .filter((track) =>
                         track.title.toLowerCase().includes(spotifyQuery.trim().toLowerCase()),
                       )
                       .map((track) => (
-                        <li key={track.path} className="lunac-settings-row">
-                          <span className="lunac-settings-row__title">{track.title}</span>
-                          <button type="button" className="lunac-settings-button" onClick={() => playTrack(track)}>
-                            播放
-                          </button>
+                        <li key={track.path}>
+                          <div className="lunac-music__sp-row">
+                            <span className="lunac-music__sp-row-text">
+                              <span className="lunac-music__sp-row-title">{track.title}</span>
+                            </span>
+                            <button
+                              type="button"
+                              className="lunac-music__sp-btn"
+                              onClick={() => playTrack(track)}
+                            >
+                              播放
+                            </button>
+                          </div>
                         </li>
                       ))}
                   </ul>
-                </div>
+                </section>
               ) : null}
             </div>
           </div>

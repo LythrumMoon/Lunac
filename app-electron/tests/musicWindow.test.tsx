@@ -491,6 +491,15 @@ describe("Vintage vinyl geometry", () => {
     expect(cssBlock(".lunac-music__timecode")).toMatch(/var\(--lunac-music-text-bright\)/);
   });
 
+  it("aligns the Spotify sheet with the music token palette, accent only on the status dot", () => {
+    expect(cssBlock(".lunac-music__sp-card")).toMatch(/var\(--lunac-music-panel-2-rgb\)/);
+    expect(cssBlock(".lunac-music__sp-btn")).toMatch(/var\(--lunac-music-ink-rgb\)/);
+    expect(cssBlock(".lunac-music__sp-row")).not.toMatch(/--lunac-accent-rgb/);
+    expect(cssBlock('.lunac-music__sp-dot[data-connected="true"]')).toMatch(
+      /var\(--lunac-music-primary\)/,
+    );
+  });
+
   it("splits the record into spindle, cover and groove polar zones", () => {
     expect(vinylZoneAt(0)).toBe("spindle");
     expect(vinylZoneAt(0.05)).toBe("spindle");
@@ -766,7 +775,7 @@ describe("Vintage vinyl interactions", () => {
     expect(openWindow).not.toHaveBeenCalledWith("music-queue");
   });
 
-  it("renders three icon-only top-right buttons in the mini-player", () => {
+  it("splits the mini-player top strip into left and right icon-only groups", () => {
     const closeWindow = vi.fn().mockResolvedValue(true);
     const minimizeWindow = vi.fn().mockResolvedValue(true);
     (window as unknown as { lunac: unknown }).lunac = {
@@ -781,24 +790,81 @@ describe("Vintage vinyl interactions", () => {
     render(<MusicWindow tracks={tracks} storageKey={null} pinned={false} />);
     fireEvent.click(screen.getByRole("button", { name: "迷你播放器" }));
 
-    const winbar = screen.getByTestId("music-mini-player").querySelector(".lunac-music__mini-winbar");
-    expect(winbar).toBeTruthy();
-    const buttons = Array.from(winbar?.querySelectorAll("button") ?? []);
-    expect(buttons.map((button) => button.getAttribute("aria-label"))).toEqual([
-      "置顶",
-      "最小化",
-      "关闭",
+    const mini = screen.getByTestId("music-mini-player");
+    const bars = Array.from(mini.querySelectorAll(".lunac-music__mini-winbar"));
+    expect(bars.map((bar) => bar.getAttribute("data-side"))).toEqual(["left", "right"]);
+    const labels = bars.map((bar) =>
+      Array.from(bar.querySelectorAll("button")).map((button) => button.getAttribute("aria-label")),
+    );
+    expect(labels).toEqual([
+      ["退出迷你播放器", "置顶"],
+      ["最小化", "关闭"],
     ]);
+    // The middle of the strip is a drag handle, not a button.
+    expect(mini.querySelector(".lunac-music__mini-drag")).toBeTruthy();
     // Pure icon-only: every control carries an SVG and no text label.
-    for (const button of buttons) {
-      expect(button.querySelector("svg")).toBeTruthy();
-      expect((button.textContent ?? "").trim()).toBe("");
+    for (const bar of bars) {
+      for (const button of Array.from(bar.querySelectorAll("button"))) {
+        expect(button.querySelector("svg")).toBeTruthy();
+        expect((button.textContent ?? "").trim()).toBe("");
+      }
     }
 
     fireEvent.click(screen.getByRole("button", { name: "最小化" }));
     expect(minimizeWindow).toHaveBeenCalledWith("music");
     fireEvent.click(screen.getByRole("button", { name: "关闭" }));
     expect(closeWindow).toHaveBeenCalledWith("music");
+  });
+
+  it("puts the transport in a hover overlay and the progress + track row below it", () => {
+    (window as unknown as { lunac: unknown }).lunac = {
+      openWindow: vi.fn().mockResolvedValue(true),
+      toggleWindow: vi.fn().mockResolvedValue(true),
+      onWindowVisibility: () => () => {},
+      platform: "win32",
+      windowKind: "music",
+    };
+    const { container: miniHost } = render(
+      <MusicWindow
+        tracks={tracks}
+        storageKey={null}
+        playback={{
+          path: "D:/a.flac",
+          title: "Song A",
+          positionMs: 65_000,
+          volume: 0.8,
+          mode: "off",
+          playing: true,
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "迷你播放器" }));
+    expect(miniHost.querySelector(".lunac-music")?.getAttribute("data-mini")).toBe("true");
+
+    const overlay = screen
+      .getByTestId("music-mini-player")
+      .querySelector(".lunac-music__mini-overlay")!;
+    const playLabels = Array.from(overlay.querySelectorAll("button")).map((button) =>
+      button.getAttribute("aria-label"),
+    );
+    expect(playLabels).toEqual(["静音", "随机播放", "上一首", "暂停", "下一首", "循环模式"]);
+
+    expect(screen.getByTestId("mini-time-elapsed").textContent).toBe("01:05");
+    expect(screen.getByTestId("mini-time-total").textContent).toBe("01:05");
+    expect(screen.getByTestId("mini-track-title").textContent).toBe("Song A");
+    expect(screen.getByTestId("mini-track-artist").textContent).toBe("Artist");
+
+    // The overlay is revealed by CSS hover, never by an always-on opacity rule.
+    expect(cssBlock(".lunac-music__mini-overlay")).toMatch(/opacity:\s*0;/);
+    expect(cssBlock(".lunac-music__mini-cover:hover .lunac-music__mini-overlay")).toMatch(
+      /opacity:\s*1;/,
+    );
+
+    // Mute reuses the same volume channel: 0 and back to the remembered level.
+    fireEvent.click(screen.getByRole("button", { name: "静音" }));
+    expect(screen.getByRole("button", { name: "静音" }).getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "静音" }));
+    expect(screen.getByRole("button", { name: "静音" }).getAttribute("aria-pressed")).toBe("false");
   });
 
   it("closes the standalone queue window when exiting the mini-player", () => {

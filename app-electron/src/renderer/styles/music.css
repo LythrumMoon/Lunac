@@ -1649,12 +1649,32 @@
 .lunac-music__mini-winbar {
   position: absolute;
   top: 8px;
-  right: 8px;
   z-index: 4;
   display: flex;
   align-items: center;
   gap: 4px;
   -webkit-app-region: no-drag;
+}
+
+.lunac-music__mini-winbar[data-side="left"] {
+  left: 8px;
+}
+
+.lunac-music__mini-winbar[data-side="right"] {
+  right: 8px;
+}
+
+/* 顶部中间的拖拽把手：本身就是窗口拖动区，不画光标（禁令：禁 cursor: grab）。 */
+.lunac-music__mini-drag {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  width: 34px;
+  height: 4px;
+  transform: translateX(-50%);
+  border-radius: 2px;
+  background: rgba(var(--lunac-music-ink-rgb), 0.22);
+  -webkit-app-region: drag;
 }
 
 .lunac-music__mini-winbar button {
@@ -1692,6 +1712,81 @@
   box-shadow:
     0 8px 24px rgba(var(--lunac-black-rgb), 0.6),
     inset 0 0 0 1px rgba(var(--lunac-music-ink-rgb), 0.2);
+}
+
+/* 大圆角封面：小窗的主体，播控层悬停时才浮现。 */
+.lunac-music__mini-cover {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 0;
+  flex: 1;
+  -webkit-app-region: drag;
+}
+
+.lunac-music__mini-cover .lunac-music__mini-vinyl {
+  width: 112px;
+  height: 112px;
+}
+
+.lunac-music__mini-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border-radius: 14px;
+  background: rgba(var(--lunac-music-shadow-deep-rgb), 0.62);
+  opacity: 0;
+  transition: opacity 160ms ease;
+  -webkit-app-region: no-drag;
+}
+
+.lunac-music__mini-cover:hover .lunac-music__mini-overlay {
+  opacity: 1;
+}
+
+.lunac-music__mini-overlay:focus-within {
+  opacity: 1;
+}
+
+.lunac-music__mini-overlay button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: rgba(var(--lunac-music-ink-rgb), 0.82);
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.lunac-music__mini-overlay button:hover {
+  background: rgba(var(--lunac-music-ink-rgb), 0.16);
+  color: var(--lunac-music-text-bright-2);
+}
+
+.lunac-music__mini-overlay button[aria-pressed="true"] {
+  color: var(--lunac-music-text-strong);
+}
+
+.lunac-music__mini-overlay .lunac-music__play {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: rgba(var(--lunac-music-primary-rgb), 0.32);
+  color: var(--lunac-music-text-bright-2);
+}
+
+.lunac-music__mini-overlay .lunac-music__play:hover {
+  background: rgba(var(--lunac-music-primary-rgb), 0.48);
 }
 
 .lunac-music__mini-vinyl[data-spinning="true"] {
@@ -1756,40 +1851,295 @@
   transition: color 300ms ease;
 }
 
-.lunac-music__mini-controls {
+/* 紧贴封面的细进度条：左右等宽时间，中间复用 nowbar 那条细轨。 */
+.lunac-music__mini-progress {
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 6px;
+  gap: 8px;
+  width: 100%;
   -webkit-app-region: no-drag;
 }
 
-.lunac-music__mini-controls button {
+.lunac-music__mini-progress .lunac-music__progress {
+  position: static;
+  flex: 1;
+  width: auto;
+  height: 2px;
+}
+
+.lunac-music__mini-time {
+  flex: none;
+  width: 34px;
+  color: rgba(var(--lunac-music-ink-rgb), 0.62);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.lunac-music__mini-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  -webkit-app-region: no-drag;
+}
+
+.lunac-music__mini-foot-text {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.lunac-music__mini-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--lunac-music-text-strong);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-music__mini-artist {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: rgba(var(--lunac-music-ink-rgb), 0.5);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-music__mini-foot-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.lunac-music__mini-foot-actions button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
-  border: 1px solid transparent;
-  border-radius: 50%;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
   background: transparent;
-  color: var(--lunac-music-text-muted);
+  color: rgba(var(--lunac-music-ink-rgb), 0.66);
   cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
 }
 
-.lunac-music__mini-controls button:hover {
-  border-color: rgba(var(--lunac-music-primary-rgb), 0.3);
-  background: rgba(var(--lunac-music-primary-rgb), 0.12);
+.lunac-music__mini-foot-actions button:hover {
+  background: rgba(var(--lunac-music-ink-rgb), 0.14);
+  color: var(--lunac-music-text-bright-2);
 }
 
-.lunac-music__mini-controls .lunac-music__play {
-  width: 34px;
-  height: 34px;
+/* Spotify sheet ---------------------------------------------------- */
+/*
+ * 主题对齐本地音乐分页：背景 / 边框 / 卡片 / 按钮 / 曲目行全部复用
+ * `--lunac-music-*`，只有连接状态圆点是主题强调色。这里刻意不复用
+ * `.lunac-settings-*`（那是设置页的中性面板），否则两个分页看起来像两套皮。
+ */
+
+.lunac-music__spotify {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
 }
 
-.lunac-music__mini-controls .lunac-music__volume {
-  width: 56px;
-  margin-left: 4px;
+.lunac-music__sp-card {
+  margin: 8px 10px 0;
+  padding: 10px 12px;
+  border: 1px solid rgba(var(--lunac-music-primary-rgb), 0.28);
+  border-radius: 10px;
+  background: linear-gradient(
+    135deg,
+    rgba(var(--lunac-music-panel-2-rgb), 0.82),
+    rgba(var(--lunac-music-panel-3-rgb), 0.78)
+  );
+}
+
+.lunac-music__sp-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.lunac-music__sp-title {
+  margin: 0;
+  color: var(--lunac-music-text-strong);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.lunac-music__sp-title::before {
+  content: "LINER NOTES";
+  display: block;
+  margin-bottom: 2px;
+  color: rgba(var(--lunac-music-ink-rgb), 0.45);
+  font-size: 9px;
+  font-weight: 400;
+  letter-spacing: 0.14em;
+}
+
+/* 唯一的强调色落点：连接状态圆点。 */
+.lunac-music__sp-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: rgba(var(--lunac-music-ink-rgb), 0.3);
+  box-shadow: 0 0 0 1px rgba(var(--lunac-music-ink-rgb), 0.18);
+}
+
+.lunac-music__sp-dot[data-connected="true"] {
+  background: var(--lunac-music-primary);
+  box-shadow: 0 0 8px rgba(var(--lunac-music-primary-rgb), 0.55);
+}
+
+.lunac-music__sp-dot[data-connected="true"][data-pending="true"] {
+  background: var(--lunac-music-text-faint);
+  box-shadow: 0 0 6px rgba(var(--lunac-music-primary-rgb), 0.35);
+}
+
+.lunac-music__sp-status {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--lunac-music-text-muted);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-music__sp-config {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.lunac-music__sp-field {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.lunac-music__sp-field > span {
+  color: rgba(var(--lunac-music-ink-rgb), 0.58);
+  font-size: 10px;
+}
+
+.lunac-music__sp-field input {
+  width: 100%;
+  padding: 5px 8px;
+  border: 1px solid rgba(var(--lunac-music-primary-rgb), 0.28);
+  border-radius: 6px;
+  outline: none;
+  background: rgba(var(--lunac-music-panel-5-rgb), 0.9);
+  color: var(--lunac-music-text);
+  font-size: 11.5px;
+}
+
+.lunac-music__sp-field input:focus {
+  border-color: rgba(var(--lunac-music-primary-rgb), 0.6);
+}
+
+.lunac-music__sp-btn {
+  flex: none;
+  padding: 5px 10px;
+  border: 1px solid rgba(var(--lunac-music-primary-rgb), 0.4);
+  border-radius: 6px;
+  background: linear-gradient(
+    180deg,
+    rgba(var(--lunac-music-ink-rgb), 0.14),
+    rgba(var(--lunac-music-primary-rgb), 0.08)
+  );
+  color: var(--lunac-music-text-soft);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.lunac-music__sp-btn:hover {
+  border-color: rgba(var(--lunac-music-primary-rgb), 0.65);
+  background: linear-gradient(
+    180deg,
+    rgba(var(--lunac-music-ink-rgb), 0.2),
+    rgba(var(--lunac-music-primary-rgb), 0.14)
+  );
+  color: var(--lunac-music-text-bright-2);
+}
+
+.lunac-music__sp-search {
+  margin: 8px 10px 0;
+  max-width: none;
+}
+
+/* 列表本身不滚动：整页只有一个滚动容器（`.lunac-music__spotify`），
+ * 免得出现第二层滚动条。 */
+.lunac-music__sp-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.lunac-music__sp-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--lunac-music-text-soft);
+  text-align: left;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.lunac-music__sp-row:hover {
+  background: rgba(var(--lunac-music-ink-rgb), 0.1);
+  color: var(--lunac-music-text-bright-2);
+}
+
+.lunac-music__sp-row-text {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.lunac-music__sp-row-title {
+  overflow: hidden;
+  font-size: 12.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-music__sp-row-sub {
+  overflow: hidden;
+  color: rgba(var(--lunac-music-ink-rgb), 0.5);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-music__sp-row .lunac-music__sp-btn {
+  padding: 3px 9px;
 }
 
 /* Independent queue window ----------------------------------------- */
@@ -1947,6 +2297,369 @@
   margin: auto;
   color: var(--lunac-music-text-dim);
   font-size: 11px;
+}
+
+/* Telegram plugin --------------------------------------------------- */
+/*
+ * 与音乐窗同一套 `--lunac-music-*` 冷灰蓝底：这是插件自己的三栏骨架，
+ * 不复用任何设置页的中性面板，也零硬编码色值。三栏 = 频道栏 + 消息流 +
+ * 可收起的设置面板（骨架阶段不进主 bundle，见 WindowRouter 之外的接线）。
+ */
+
+.lunac-telegram {
+  display: flex;
+  height: 100%;
+  min-height: 0;
+  background: var(--lunac-music-bg);
+  color: var(--lunac-music-text);
+}
+
+.lunac-telegram__auth {
+  display: flex;
+  width: 100%;
+  max-width: 320px;
+  margin: auto;
+  padding: 18px 20px;
+  border: 1px solid rgba(var(--lunac-music-primary-rgb), 0.28);
+  border-radius: 12px;
+  flex-direction: column;
+  gap: 10px;
+  background: linear-gradient(
+    135deg,
+    rgba(var(--lunac-music-panel-2-rgb), 0.9),
+    rgba(var(--lunac-music-panel-4-rgb), 0.86)
+  );
+}
+
+.lunac-telegram__auth-title {
+  margin: 0;
+  color: var(--lunac-music-text-strong);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.lunac-telegram__auth-hint {
+  margin: 0;
+  color: var(--lunac-music-primary);
+  font-size: 12px;
+}
+
+.lunac-telegram__auth-note {
+  margin: 0;
+  color: rgba(var(--lunac-music-ink-rgb), 0.5);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.lunac-telegram__auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lunac-telegram__rail {
+  display: flex;
+  width: 190px;
+  flex: none;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  overflow-y: auto;
+  border-right: 1px solid rgba(var(--lunac-music-primary-rgb), 0.16);
+  background: rgba(var(--lunac-music-panel-rgb), 0.72);
+}
+
+.lunac-telegram__search {
+  width: 100%;
+  padding: 5px 8px;
+  border: 1px solid rgba(var(--lunac-music-primary-rgb), 0.28);
+  border-radius: 6px;
+  outline: none;
+  background: rgba(var(--lunac-music-panel-5-rgb), 0.9);
+  color: var(--lunac-music-text);
+  font-size: 11.5px;
+}
+
+.lunac-telegram__search:focus {
+  border-color: rgba(var(--lunac-music-primary-rgb), 0.6);
+}
+
+.lunac-telegram__peers {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.lunac-telegram__peer {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--lunac-music-text-soft);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.lunac-telegram__peer:hover,
+.lunac-telegram__peer[data-active="true"] {
+  background: rgba(var(--lunac-music-ink-rgb), 0.1);
+  color: var(--lunac-music-text-bright-2);
+}
+
+.lunac-telegram__peer-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-telegram__peer-unread {
+  flex: none;
+  color: var(--lunac-music-primary);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-telegram__lock {
+  display: inline-flex;
+  flex: none;
+  color: var(--lunac-music-text-faint);
+}
+
+.lunac-telegram__stream {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+}
+
+.lunac-telegram__filters {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 8px 10px;
+  border-bottom: 1px solid rgba(var(--lunac-music-primary-rgb), 0.16);
+}
+
+.lunac-telegram__filter {
+  padding: 3px 9px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: rgba(var(--lunac-music-ink-rgb), 0.62);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-telegram__filter:hover {
+  color: var(--lunac-music-text-soft);
+}
+
+.lunac-telegram__filter[data-active="true"] {
+  background: rgba(var(--lunac-music-ink-rgb), 0.12);
+  color: var(--lunac-music-text-bright-2);
+}
+
+.lunac-telegram__spacer {
+  flex: 1;
+  min-width: 0;
+}
+
+.lunac-telegram__messages {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 8px 10px;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.lunac-telegram__message {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 8px;
+}
+
+.lunac-telegram__message:hover {
+  background: rgba(var(--lunac-music-ink-rgb), 0.06);
+}
+
+.lunac-telegram__message-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lunac-telegram__message-author {
+  color: var(--lunac-music-text-muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.lunac-telegram__message-text {
+  margin: 0;
+  color: var(--lunac-music-text-soft);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.lunac-telegram__attachment {
+  display: inline-flex;
+  align-self: flex-start;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border: 1px solid rgba(var(--lunac-music-primary-rgb), 0.24);
+  border-radius: 6px;
+  color: var(--lunac-music-text-soft-4);
+  font-size: 11px;
+}
+
+.lunac-telegram__attachment-meta {
+  color: rgba(var(--lunac-music-ink-rgb), 0.5);
+  font-size: 10px;
+}
+
+.lunac-telegram__lock-note {
+  color: var(--lunac-music-text-dim);
+  font-size: 10.5px;
+}
+
+.lunac-telegram__settings {
+  display: flex;
+  width: 230px;
+  flex: none;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  overflow-y: auto;
+  border-left: 1px solid rgba(var(--lunac-music-primary-rgb), 0.16);
+  background: rgba(var(--lunac-music-panel-rgb), 0.72);
+}
+
+.lunac-telegram__settings-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lunac-telegram__settings-head h3 {
+  flex: 1;
+  margin: 0;
+  color: var(--lunac-music-text-strong);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.lunac-telegram__field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.lunac-telegram__field > span {
+  color: rgba(var(--lunac-music-ink-rgb), 0.58);
+  font-size: 10.5px;
+}
+
+.lunac-telegram__field input {
+  width: 100%;
+  padding: 5px 8px;
+  border: 1px solid rgba(var(--lunac-music-primary-rgb), 0.28);
+  border-radius: 6px;
+  outline: none;
+  background: rgba(var(--lunac-music-panel-5-rgb), 0.9);
+  color: var(--lunac-music-text);
+  font-size: 11.5px;
+}
+
+.lunac-telegram__field input:focus {
+  border-color: rgba(var(--lunac-music-primary-rgb), 0.6);
+}
+
+.lunac-telegram__switch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--lunac-music-text-soft-4);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.lunac-telegram__switch input {
+  flex: none;
+  accent-color: var(--lunac-music-primary);
+}
+
+.lunac-telegram__btn {
+  align-self: flex-start;
+  padding: 5px 12px;
+  border: 1px solid rgba(var(--lunac-music-primary-rgb), 0.4);
+  border-radius: 6px;
+  background: linear-gradient(
+    180deg,
+    rgba(var(--lunac-music-ink-rgb), 0.14),
+    rgba(var(--lunac-music-primary-rgb), 0.08)
+  );
+  color: var(--lunac-music-text-soft);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.lunac-telegram__btn:hover:not(:disabled) {
+  border-color: rgba(var(--lunac-music-primary-rgb), 0.65);
+  color: var(--lunac-music-text-bright-2);
+}
+
+.lunac-telegram__btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.lunac-telegram__btn--danger {
+  border-color: rgba(var(--lunac-music-ink-rgb), 0.4);
+}
+
+.lunac-telegram__btn--danger:hover:not(:disabled) {
+  border-color: rgba(var(--lunac-music-ink-rgb), 0.5);
+}
+
+.lunac-telegram__icon-btn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: rgba(var(--lunac-music-ink-rgb), 0.66);
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.lunac-telegram__icon-btn:hover:not(:disabled) {
+  background: rgba(var(--lunac-music-ink-rgb), 0.14);
+  color: var(--lunac-music-text-bright-2);
+}
+
+.lunac-telegram__icon-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 
 /* Responsive / motion ---------------------------------------------- */
