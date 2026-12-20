@@ -464,48 +464,6 @@ button {
 }
 
 /* ------------------------------------------------------------------ */
-/* StatusPill (inline status label)                                    */
-/* ------------------------------------------------------------------ */
-
-.lunac-status-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 1px 8px;
-  border: var(--lunac-border-width) solid var(--lunac-border);
-  border-radius: 999px;
-  background: var(--lunac-surface-raised);
-  color: var(--lunac-text-dim);
-  font-size: 11.5px;
-  line-height: 1.5;
-  white-space: nowrap;
-}
-
-.lunac-status-pill[data-tone="accent"] {
-  border-color: rgba(var(--lunac-accent-rgb), 0.4);
-  background: rgba(var(--lunac-accent-rgb), 0.12);
-  color: var(--lunac-accent);
-}
-
-.lunac-status-pill[data-tone="success"] {
-  border-color: rgba(var(--lunac-success-rgb), 0.4);
-  background: rgba(var(--lunac-success-rgb), 0.12);
-  color: var(--lunac-success);
-}
-
-.lunac-status-pill[data-tone="warning"] {
-  border-color: rgba(var(--lunac-warning-rgb), 0.4);
-  background: rgba(var(--lunac-warning-rgb), 0.12);
-  color: var(--lunac-warning);
-}
-
-.lunac-status-pill[data-tone="danger"] {
-  border-color: rgba(var(--lunac-danger-rgb), 0.4);
-  background: rgba(var(--lunac-danger-rgb), 0.12);
-  color: var(--lunac-danger);
-}
-
-/* ------------------------------------------------------------------ */
 /* SessionSidebar (224px parallel-session rail)                        */
 /* ------------------------------------------------------------------ */
 
