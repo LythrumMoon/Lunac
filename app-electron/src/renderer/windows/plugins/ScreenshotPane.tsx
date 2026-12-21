@@ -1,14 +1,17 @@
 /**
- * 截屏分页（Batch 8 / Shot-1）：对标 ShareX 的核心流程——选模式 → 截 → 标注 →
- * 后动作（复制 / 保存 PNG / 直达 OCR）。
+ * 截屏分页（Batch 12）：对标 ShareX 效率，但顶栏只留四个入口。
  *
- * 采集链路复用现有后台能力，不新增主进程通道：
- *   · 系统截屏浮层走 daemon 的 `POST /api/tools/ocr/capture`（拉起
- *     `ms-screenclip:`，把新出现的剪贴板图片落盘并返回绝对路径）；
- *   · 标注完全基于 `<canvas>` 手写（矩形 / 箭头 / 画笔 / 文字 / 马赛克 / 撤销 /
- *     清空），零重型外部库；
- *   · 后动作：复制合成图到剪贴板、导出 PNG 到配置目录、或把原始路径交回工具箱
- *     切到 OCR 页继续识别。
+ * 形态：
+ *   · 蓝框极简顶栏（一行）：「搜索历史」·「热键设定」·「保存目录」·「开始截屏」；
+ *     热键设定是独立紧凑弹窗，**点一下录一次按键**（监听 `keydown` 捕获
+ *     Ctrl/Alt/Shift/Meta + 键，`Esc` 取消），不再用裸文本框手打。
+ *   · 橙框换成 Lunac 暗色双栏「截屏历史记录」：左栏紧凑行（时间 · 文件名 ·
+ *     尺寸/状态）+ 关键字搜索，右栏暗底圆角预览 + 极简操作条「复制 · 打开位置 ·
+ *     直达 OCR · 删除」。工具箱内不再铺一块巨大的「上次截屏画板」——标注在
+ *     截屏覆层里完成。
+ *
+ * 采集链路复用现有后台能力：`POST /api/tools/ocr/capture` 拉起系统截屏浮层，
+ * 把新出现的剪贴板图片落盘并返回绝对路径。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -24,7 +27,7 @@ export type ShotMode = "fullscreen" | "window" | "region" | "delayed";
 /** 延时可选秒数。 */
 export type ShotDelay = 3 | 5;
 
-/** 标注工具。 */
+/** 标注工具（标注在截屏覆层内完成，这里的清单保留给覆层与既有调用点）。 */
 export type ShotTool = "rect" | "arrow" | "pen" | "text" | "mosaic";
 
 export interface ShotModeDef {
@@ -57,9 +60,25 @@ export const SHOT_COLORS: ReadonlyArray<{ id: string; label: string }> = [
   { id: "ink", label: "正文色" },
 ];
 
+/** 热键设定弹窗里的四行：区域 / 全屏 / 活动窗口 / 延时。 */
+export const SHOT_HOTKEY_ROWS: ReadonlyArray<{ mode: ShotMode; label: string }> = [
+  { mode: "region", label: "区域截屏" },
+  { mode: "fullscreen", label: "全屏截屏" },
+  { mode: "window", label: "活动窗口" },
+  { mode: "delayed", label: "延时截屏" },
+];
+
+export const DEFAULT_SHOT_HOTKEYS: Readonly<Record<ShotMode, string>> = {
+  region: "Ctrl+Alt+A",
+  fullscreen: "Ctrl+Alt+F",
+  window: "Ctrl+Alt+W",
+  delayed: "Ctrl+Alt+D",
+};
+
 const STORAGE_KEYS = {
-  hotkey: "lunac.shot.hotkey",
+  hotkeys: "lunac.shot.hotkeys",
   dir: "lunac.shot.dir",
+  history: "lunac.shot.history",
 } as const;
 
 function readStored(key: string, fallback: string): string {
@@ -79,16 +98,113 @@ function writeStored(key: string, value: string): void {
   }
 }
 
-interface Annotation {
-  tool: ShotTool;
-  color: string;
-  size: number;
-  /** 归一化坐标（0..1），跟随画布尺寸缩放。 */
-  x1: number;
-  y1: number;
-  x2: number;
-  y2: number;
-  text?: string;
+/** 把一次 `keydown` 收敛成 `Ctrl+Alt+S` 这样的组合键；只按修饰键不算一次录入。 */
+export function keyComboFromEvent(event: {
+  key: string;
+  ctrlKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+  metaKey: boolean;
+}): string {
+  const key = event.key ?? "";
+  if (!key || ["Control", "Alt", "Shift", "Meta", "OS", "AltGraph"].includes(key)) {
+    return "";
+  }
+  const mods: string[] = [];
+  if (event.ctrlKey) {
+    mods.push("Ctrl");
+  }
+  if (event.altKey) {
+    mods.push("Alt");
+  }
+  if (event.shiftKey) {
+    mods.push("Shift");
+  }
+  if (event.metaKey) {
+    mods.push("Meta");
+  }
+  if (mods.length === 0) {
+    return "";
+  }
+  let main = key;
+  if (key === " ") {
+    main = "Space";
+  } else if (key.length === 1) {
+    main = key.toUpperCase();
+  }
+  return [...mods, main].join("+");
+}
+
+function readHotkeys(): Record<ShotMode, string> {
+  const raw = readStored(STORAGE_KEYS.hotkeys, "");
+  if (!raw) {
+    return { ...DEFAULT_SHOT_HOTKEYS };
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<Record<ShotMode, string>>;
+    const merged: Record<ShotMode, string> = { ...DEFAULT_SHOT_HOTKEYS };
+    for (const row of SHOT_HOTKEY_ROWS) {
+      const value = parsed?.[row.mode];
+      if (typeof value === "string" && value.trim()) {
+        merged[row.mode] = value.trim();
+      }
+    }
+    return merged;
+  } catch {
+    return { ...DEFAULT_SHOT_HOTKEYS };
+  }
+}
+
+export interface ShotHistoryEntry {
+  path: string;
+  /** 毫秒时间戳（列表里显示成 HH:MM:SS）。 */
+  at: number;
+  /** 图片像素尺寸；还没载入过预览时留空。 */
+  width?: number;
+  height?: number;
+}
+
+function readHistory(): ShotHistoryEntry[] {
+  const raw = readStored(STORAGE_KEYS.history, "");
+  if (!raw) {
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(raw) as ShotHistoryEntry[];
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    return parsed
+      .filter((item) => item && typeof item.path === "string" && item.path.length > 0)
+      .map((item) => ({
+        path: item.path,
+        at: typeof item.at === "number" ? item.at : Date.now(),
+        width: typeof item.width === "number" ? item.width : undefined,
+        height: typeof item.height === "number" ? item.height : undefined,
+      }))
+      .slice(0, 60);
+  } catch {
+    return [];
+  }
+}
+
+/** `D:/shots/a.png` → `a.png`（只是给人看的标签，不承担安全判断）。 */
+export function shotFileName(path: string): string {
+  const parts = path.split(/[\\/]/).filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : path;
+}
+
+function shotTimeLabel(at: number): string {
+  const date = new Date(at);
+  if (Number.isNaN(date.getTime())) {
+    return "";
+  }
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function shotFileUrl(path: string): string {
+  return path.startsWith("file:") ? path : `file:///${path.replace(/\\/g, "/")}`;
 }
 
 export interface ScreenshotPaneProps {
@@ -100,7 +216,7 @@ export interface ScreenshotPaneProps {
   showHead?: boolean;
 }
 
-/** 复制合成图到系统剪贴板；失败时给一句人话，不抛错。 */
+/** 复制 PNG 到系统剪贴板；失败时给一句人话，不抛错。 */
 async function copyBlobToClipboard(blob: Blob | null): Promise<boolean> {
   if (!blob || typeof navigator === "undefined" || !navigator.clipboard?.write) {
     return false;
@@ -122,17 +238,23 @@ function toPngBlob(canvas: HTMLCanvasElement | null): Promise<Blob | null> {
   });
 }
 
-/** 把主题 CSS 变量读成 canvas 能用的实色；空值回落到当前文字色。 */
-function themeColor(token: string): string {
-  if (typeof window === "undefined" || typeof window.getComputedStyle !== "function") {
-    return "";
+/** 把载入好的图片原样重绘到一张离屏画布再取 PNG（复制走剪贴板）。 */
+async function imageToPngBlob(image: HTMLImageElement | null): Promise<Blob | null> {
+  if (!image) {
+    return null;
   }
-  const rootStyle = window.getComputedStyle(document.documentElement);
-  const value = rootStyle.getPropertyValue(token).trim();
-  if (value) {
-    return value;
+  const canvas = document.createElement("canvas");
+  canvas.width = image.naturalWidth || 0;
+  canvas.height = image.naturalHeight || 0;
+  if (canvas.width <= 0 || canvas.height <= 0) {
+    return null;
   }
-  return rootStyle.getPropertyValue("--lunac-text").trim();
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    return null;
+  }
+  ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+  return toPngBlob(canvas);
 }
 
 export function ScreenshotPane({
@@ -142,30 +264,35 @@ export function ScreenshotPane({
 }: ScreenshotPaneProps) {
   const [mode, setMode] = useState<ShotMode>("fullscreen");
   const [delay, setDelay] = useState<ShotDelay>(3);
-  const [hotkey, setHotkey] = useState(() => readStored(STORAGE_KEYS.hotkey, "Ctrl+Alt+S"));
+  const [hotkeys, setHotkeys] = useState<Record<ShotMode, string>>(() => readHotkeys());
   const [saveDir, setSaveDir] = useState(() => readStored(STORAGE_KEYS.dir, initialDir));
-  const [tool, setTool] = useState<ShotTool>("rect");
-  const [colorId, setColorId] = useState("accent");
-  const [annotations, setAnnotations] = useState<Annotation[]>([]);
-  const [palette, setPalette] = useState("");
+  const [entries, setEntries] = useState<ShotHistoryEntry[]>(() => readHistory());
   const [shotPath, setShotPath] = useState("");
-  const [recent, setRecent] = useState<string[]>([]);
+  const [query, setQuery] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [hotkeyOpen, setHotkeyOpen] = useState(false);
+  const [recording, setRecording] = useState<ShotMode | null>(null);
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [countdown, setCountdown] = useState(0);
   const [dirPickerOpen, setDirPickerOpen] = useState(false);
   const [image, setImage] = useState<HTMLImageElement | null>(null);
-  const [drafting, setDrafting] = useState<Annotation | null>(null);
+  const [previewFailed, setPreviewFailed] = useState(false);
 
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const mounted = useRef(true);
   const captureRef = useRef<() => void>(() => {});
 
-  // canvas 只吃实色：每次渲染把主题变量解成具体颜色，换主题后标注跟着走。
   useEffect(() => {
-    setPalette(
-      themeColor(colorId === "ink" ? "--lunac-text" : "--lunac-accent") || themeColor("--lunac-text"),
-    );
-  }, [colorId]);
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  /** 历史记录变化就落盘：重开窗口仍能看到上次的截屏列表。 */
+  useEffect(() => {
+    writeStored(STORAGE_KEYS.history, JSON.stringify(entries.slice(0, 60)));
+  }, [entries]);
 
   /** 截屏：统一走 daemon 的 `POST /api/tools/ocr/capture`。 */
   const capture = useCallback(async () => {
@@ -186,17 +313,20 @@ export function ScreenshotPane({
         return;
       }
       setShotPath(path);
-      setAnnotations([]);
-      setDrafting(null);
-      setRecent((current) => [path, ...current.filter((item) => item !== path)].slice(0, 8));
-      setNotice("截屏已就绪，可在下方标注");
+      setPreviewFailed(false);
+      setEntries((current) => [
+        { path, at: Date.now() },
+        ...current.filter((item) => item.path !== path),
+      ]);
+      setNotice("截屏已保存，可在右侧查看或直达 OCR");
     } catch (error) {
       console.error("[screenshot] 截屏接口不可用", error);
-      setNotice("截屏接口暂时不可用；可手动截屏后把图片拖进来");
-      setBusy(false);
-      return;
+      setNotice("截屏接口暂时不可用；请稍后重试");
+    } finally {
+      if (mounted.current) {
+        setBusy(false);
+      }
     }
-    setBusy(false);
   }, [delay, mode]);
 
   captureRef.current = () => {
@@ -230,175 +360,128 @@ export function ScreenshotPane({
     return () => window.clearTimeout(timer);
   }, [countdown]);
 
-  // 截到的原图：加载成 `<img>` 以便画布按真实像素绘制。
+  // 选中的那张图：载入成 `<img>`，顺手把像素尺寸写回历史行（「尺寸/状态」那一栏）。
   useEffect(() => {
     if (!shotPath) {
       setImage(null);
+      setPreviewFailed(false);
       return;
     }
     let cancelled = false;
     const element = new Image();
     element.onload = () => {
-      if (!cancelled) {
-        setImage(element);
+      if (cancelled) {
+        return;
       }
+      setImage(element);
+      setPreviewFailed(false);
+      const width = element.naturalWidth;
+      const height = element.naturalHeight;
+      setEntries((current) =>
+        current.map((item) =>
+          item.path === shotPath && (item.width !== width || item.height !== height)
+            ? { ...item, width, height }
+            : item,
+        ),
+      );
     };
     element.onerror = () => {
-      if (!cancelled) {
-        setImage(null);
-        setNotice("这张图没能载入预览；仍可复制路径或直达 OCR");
+      if (cancelled) {
+        return;
       }
+      setImage(null);
+      setPreviewFailed(true);
     };
-    element.src = shotPath.startsWith("file:")
-      ? shotPath
-      : `file:///${shotPath.replace(/\\/g, "/")}`;
+    element.src = shotFileUrl(shotPath);
     return () => {
       cancelled = true;
     };
   }, [shotPath]);
 
-  // 没有解析出主题实色时留空，让 canvas 用它自己的默认前景色，绝不写死颜色。
-  const toolColor = palette;
-
-  /** 重绘：原图 + 全部标注 + 正在拖拽的那一条。 */
+  // 第一次进分页时默认选中历史里的第一条，右栏不至于空着。
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) {
+    if (shotPath || entries.length === 0) {
       return;
     }
-    const width = image?.naturalWidth || 640;
-    const height = image?.naturalHeight || 360;
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) {
+    setShotPath(entries[0].path);
+  }, [entries, shotPath]);
+
+  /** 录入热键：全局 `keydown` 捕获，`Esc` 取消本次录入。 */
+  useEffect(() => {
+    if (!recording) {
       return;
     }
-    ctx.clearRect(0, 0, width, height);
-    if (image) {
-      ctx.drawImage(image, 0, 0, width, height);
-    }
-    const pending = drafting ? [...annotations, drafting] : annotations;
-    for (const item of pending) {
-      drawAnnotation(ctx, item, width, height);
-    }
-  }, [annotations, drafting, image]);
-
-  const pointToNormalized = (event: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas) {
-      return { x: 0, y: 0 };
-    }
-    const rect = canvas.getBoundingClientRect();
-    const x = rect.width > 0 ? (event.clientX - rect.left) / rect.width : 0;
-    const y = rect.height > 0 ? (event.clientY - rect.top) / rect.height : 0;
-    return { x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y)) };
-  };
-
-  const onPointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!image) {
-      return;
-    }
-    const point = pointToNormalized(event);
-    if (tool === "text") {
-      const text = window.prompt("输入要标注的文字")?.trim();
-      if (text) {
-        setAnnotations((current) => [
-          ...current,
-          {
-            tool: "text",
-            color: toolColor,
-            size: 16,
-            x1: point.x,
-            y1: point.y,
-            x2: point.x,
-            y2: point.y,
-            text,
-          },
-        ]);
-      }
-      return;
-    }
-    event.currentTarget.setPointerCapture?.(event.pointerId);
-    setDrafting({
-      tool,
-      color: toolColor,
-      size: tool === "mosaic" ? 14 : 3,
-      x1: point.x,
-      y1: point.y,
-      x2: point.x,
-      y2: point.y,
-    });
-  };
-
-  const onPointerMove = (event: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!drafting) {
-      return;
-    }
-    const point = pointToNormalized(event);
-    setDrafting((current) => (current ? { ...current, x2: point.x, y2: point.y } : current));
-  };
-
-  const onPointerUp = (event: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!drafting) {
-      return;
-    }
-    event.currentTarget.releasePointerCapture?.(event.pointerId);
-    const point = pointToNormalized(event);
-    const finished = { ...drafting, x2: point.x, y2: point.y };
-    setAnnotations((current) => [...current, finished]);
-    setDrafting(null);
-  };
-
-  const undo = () => setAnnotations((current) => current.slice(0, -1));
-  const clearAnnotations = () => {
-    setAnnotations([]);
-    setDrafting(null);
-  };
-
-  const copyComposite = async () => {
-    const blob = await toPngBlob(canvasRef.current);
-    const ok = await copyBlobToClipboard(blob);
-    setNotice(ok ? "合成图已复制到剪贴板" : "没能写入剪贴板；可改用「保存 PNG」");
-  };
-
-  const savePng = async () => {
-    const blob = await toPngBlob(canvasRef.current);
-    const save = (
-      window.lunac as
-        | {
-            saveScreenshot?: (payload: {
-              data: string;
-              dir?: string;
-            }) => Promise<{ ok: boolean; path?: string; error?: string }>;
-          }
-        | undefined
-    )?.saveScreenshot;
-    if (!blob || typeof save !== "function") {
-      setNotice("当前环境不能直接落盘；请用「复制」后自行粘贴保存");
-      return;
-    }
-    try {
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result ?? ""));
-        reader.onerror = () => reject(new Error("read-failed"));
-        reader.readAsDataURL(blob);
-      });
-      const dir = saveDir.trim() || DEFAULT_SHOT_DIR;
-      const saved = await save({ data: dataUrl, dir });
-      if (!saved?.ok) {
-        setNotice(saved?.error?.trim() || "没能保存 PNG；可改用「复制」后自行粘贴保存");
+    const onKeyDown = (event: KeyboardEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key === "Escape") {
+        setRecording(null);
+        setNotice("已取消热键录入");
         return;
       }
-      const target = saved.path ?? "";
-      setNotice(target ? `已保存到 ${target}` : "已保存");
-      if (target) {
-        setRecent((current) => [target, ...current.filter((item) => item !== target)].slice(0, 8));
+      const combo = keyComboFromEvent(event);
+      if (!combo) {
+        return;
       }
-    } catch {
-      setNotice("没能保存 PNG；可改用「复制」后自行粘贴保存");
+      const target = recording;
+      setHotkeys((current) => {
+        const next = { ...current, [target]: combo };
+        writeStored(STORAGE_KEYS.hotkeys, JSON.stringify(next));
+        return next;
+      });
+      setRecording(null);
+      setNotice(`已记录 ${combo}`);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [recording]);
+
+  const saveDirLabel = saveDir.trim() || DEFAULT_SHOT_DIR;
+
+  const visible = useMemo(() => {
+    const keyword = query.trim().toLowerCase();
+    if (!keyword) {
+      return entries;
     }
+    return entries.filter((item) => {
+      const name = shotFileName(item.path).toLowerCase();
+      return name.includes(keyword) || item.path.toLowerCase().includes(keyword);
+    });
+  }, [entries, query]);
+
+  const selected = entries.find((item) => item.path === shotPath) ?? null;
+
+  const copy = async () => {
+    if (!shotPath) {
+      return;
+    }
+    const ok = await copyBlobToClipboard(await imageToPngBlob(image));
+    setNotice(ok ? "这张截屏已复制到剪贴板" : "没能写入剪贴板；可用「打开位置」自行处理");
+  };
+
+  const reveal = () => {
+    if (!shotPath) {
+      return;
+    }
+    const host = (
+      window as unknown as { lunac?: { revealInFolder?: (path: string) => Promise<boolean> } }
+    ).lunac;
+    if (typeof host?.revealInFolder !== "function") {
+      setNotice("当前环境不能打开文件位置");
+      return;
+    }
+    void host
+      .revealInFolder(shotPath)
+      .then((ok) => {
+        if (mounted.current && ok === false) {
+          setNotice("没能打开文件位置");
+        }
+      })
+      .catch(() => {
+        if (mounted.current) {
+          setNotice("没能打开文件位置");
+        }
+      });
   };
 
   const sendToOcr = () => {
@@ -412,219 +495,260 @@ export function ScreenshotPane({
     setNotice("请切换到「文字识别 OCR」页，并选择这张图片");
   };
 
-  const recentItems = useMemo(() => recent.filter(Boolean), [recent]);
-
-  const commitHotkey = (value: string) => {
-    setHotkey(value);
-    writeStored(STORAGE_KEYS.hotkey, value);
-    setNotice(`截屏热键已记录为 ${value}（在设置里统一生效）`);
+  const remove = async (path: string) => {
+    if (!path) {
+      return;
+    }
+    try {
+      await daemonPostJson("/api/core/fs/delete", { path, paths: [path] });
+    } catch (error) {
+      console.error("[screenshot] 删除截屏失败", error);
+      if (mounted.current) {
+        setNotice("没能删除这张截屏，请检查文件是否正被占用");
+      }
+      return;
+    }
+    if (!mounted.current) {
+      return;
+    }
+    const remaining = entries.filter((item) => item.path !== path);
+    setEntries(remaining);
+    if (shotPath === path) {
+      // 删掉当前这一条：右栏顺位选中下一条（没有就回到空态）。
+      setShotPath(remaining.length > 0 ? remaining[0].path : "");
+    }
+    setNotice("已删除这张截屏");
   };
 
   const commitDir = (value: string) => {
     const next = value.trim() || DEFAULT_SHOT_DIR;
     setSaveDir(next);
     writeStored(STORAGE_KEYS.dir, next);
+    setNotice(`保存目录已设为 ${next}`);
   };
 
   return (
     <section className="lunac-shot" aria-label="截屏">
-      {showHead ? (
-        <header className="lunac-shot__head">
-          <span className="lunac-settings-window__title">截屏</span>
-          <span className="lunac-settings-pane__spacer" />
-          <button
-            type="button"
-            className="lunac-settings-button"
-            disabled={busy || countdown > 0}
-            onClick={startCapture}
-          >
-            {busy ? "截屏中…" : countdown > 0 ? `${countdown} 秒后截屏` : "开始截屏"}
-          </button>
-        </header>
-      ) : null}
+      <header className="lunac-shot__bar">
+        {showHead ? <span className="lunac-settings-window__title">截屏</span> : null}
+        <button
+          type="button"
+          className="lunac-settings-button"
+          data-active={searchOpen ? "true" : "false"}
+          aria-expanded={searchOpen}
+          onClick={() => {
+            setSearchOpen((open) => !open);
+            if (searchOpen) {
+              setQuery("");
+            }
+          }}
+        >
+          搜索历史
+        </button>
+        <button
+          type="button"
+          className="lunac-settings-button"
+          data-active={hotkeyOpen ? "true" : "false"}
+          aria-expanded={hotkeyOpen}
+          onClick={() => setHotkeyOpen((open) => !open)}
+        >
+          热键设定
+        </button>
+        <button
+          type="button"
+          className="lunac-settings-button"
+          title={saveDirLabel}
+          onClick={() => setDirPickerOpen(true)}
+        >
+          保存目录
+        </button>
+        <span className="lunac-settings-pane__spacer" />
+        <button
+          type="button"
+          className="lunac-settings-button lunac-shot__go"
+          disabled={busy || countdown > 0}
+          onClick={startCapture}
+        >
+          {busy ? "截屏中…" : countdown > 0 ? `${countdown} 秒后截屏` : "开始截屏"}
+        </button>
+      </header>
 
-      <div className="lunac-shot__body">
-        <div className="lunac-shot__row">
-          <span className="lunac-shot__label">截屏模式</span>
-          <div className="lunac-shot__pills" role="group" aria-label="截屏模式">
+      <div className="lunac-shot__cols">
+        <aside className="lunac-shot__history" aria-label="截屏历史记录">
+          <div className="lunac-shot__modes" role="group" aria-label="截屏模式">
             {SHOT_MODES.map((item) => (
               <button
                 key={item.id}
                 type="button"
-                className="lunac-settings-button"
-                title={item.hint}
+                className="lunac-shot__mode"
+                title={`${item.hint}（${hotkeys[item.id]}）`}
                 data-active={mode === item.id ? "true" : "false"}
+                aria-pressed={mode === item.id}
                 onClick={() => setMode(item.id)}
               >
                 {item.label}
               </button>
             ))}
+            {mode === "delayed" ? (
+              <span className="lunac-shot__delays" role="group" aria-label="延时时长">
+                {([3, 5] as const).map((seconds) => (
+                  <button
+                    key={seconds}
+                    type="button"
+                    className="lunac-shot__mode"
+                    data-active={delay === seconds ? "true" : "false"}
+                    onClick={() => setDelay(seconds)}
+                  >
+                    {seconds}s
+                  </button>
+                ))}
+              </span>
+            ) : null}
           </div>
-          {mode === "delayed" ? (
-            <div className="lunac-shot__pills" role="group" aria-label="延时时长">
-              {([3, 5] as const).map((seconds) => (
-                <button
-                  key={seconds}
-                  type="button"
-                  className="lunac-settings-button"
-                  data-active={delay === seconds ? "true" : "false"}
-                  onClick={() => setDelay(seconds)}
-                >
-                  {seconds}s
-                </button>
-              ))}
-            </div>
-          ) : null}
-          <span className="lunac-settings-pane__spacer" />
-          <button
-            type="button"
-            className="lunac-settings-button"
-            disabled={busy || countdown > 0}
-            onClick={startCapture}
-          >
-            {busy ? "截屏中…" : countdown > 0 ? `${countdown} 秒后截屏` : "开始截屏"}
-          </button>
-        </div>
 
-        <div className="lunac-shot__row">
-          <span className="lunac-shot__label">独立热键</span>
-          <input
-            className="lunac-shot__input"
-            aria-label="截屏热键"
-            placeholder="Ctrl+Alt+S"
-            value={hotkey}
-            onChange={(event) => setHotkey(event.target.value)}
-            onBlur={(event) => commitHotkey(event.target.value.trim() || "Ctrl+Alt+S")}
-          />
-          <span className="lunac-shot__label">保存目录</span>
-          <input
-            className="lunac-shot__input lunac-shot__input--wide"
-            aria-label="保存目录"
-            placeholder={DEFAULT_SHOT_DIR}
-            value={saveDir}
-            onChange={(event) => setSaveDir(event.target.value)}
-            onBlur={(event) => commitDir(event.target.value)}
-          />
-          <button
-            type="button"
-            className="lunac-settings-button"
-            onClick={() => setDirPickerOpen(true)}
-          >
-            选择目录
-          </button>
-        </div>
-
-        <div className="lunac-shot__row">
-          <span className="lunac-shot__label">标注工具</span>
-          <div className="lunac-shot__pills" role="group" aria-label="标注工具">
-            {SHOT_TOOLS.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                className="lunac-settings-button"
-                data-active={tool === item.id ? "true" : "false"}
-                onClick={() => setTool(item.id)}
-              >
-                {item.label}
-              </button>
-            ))}
-          </div>
-          <div className="lunac-shot__pills" role="group" aria-label="标注颜色">
-            {SHOT_COLORS.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                className="lunac-settings-button"
-                data-active={colorId === item.id ? "true" : "false"}
-                onClick={() => setColorId(item.id)}
-              >
-                {item.label}
-              </button>
-            ))}
-          </div>
-          <button type="button" className="lunac-settings-button" onClick={undo}>
-            撤销
-          </button>
-          <button type="button" className="lunac-settings-button" onClick={clearAnnotations}>
-            清空标注
-          </button>
-        </div>
-
-        <div className="lunac-shot__stage">
-          {image ? (
-            <canvas
-              ref={canvasRef}
-              className="lunac-shot__canvas"
-              aria-label="截屏标注画布"
-              onPointerDown={onPointerDown}
-              onPointerMove={onPointerMove}
-              onPointerUp={onPointerUp}
-              onPointerCancel={onPointerUp}
+          {searchOpen ? (
+            <input
+              className="lunac-shot__search"
+              aria-label="搜索历史"
+              placeholder="按文件名筛选…"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
             />
-          ) : (
-            <div className="lunac-shot__empty">
-              {shotPath ? "图片预览不可用，仍可复制路径或直达 OCR" : "还没有截屏，点「开始截屏」"}
-            </div>
-          )}
-        </div>
+          ) : null}
 
-        <div className="lunac-shot__row">
-          <button
-            type="button"
-            className="lunac-settings-button"
-            disabled={!shotPath}
-            onClick={() => void copyComposite()}
-          >
-            复制
-          </button>
-          <button
-            type="button"
-            className="lunac-settings-button"
-            disabled={!shotPath}
-            onClick={() => void savePng()}
-          >
-            保存 PNG
-          </button>
-          <button
-            type="button"
-            className="lunac-settings-button"
-            disabled={!shotPath}
-            onClick={sendToOcr}
-          >
-            直达 OCR 识别
-          </button>
-          <span className="lunac-settings-pane__spacer" />
-          <span className="lunac-shot__notice" role="status">
-            {notice}
-          </span>
-        </div>
-
-        <div className="lunac-shot__recent" aria-label="最近截屏">
-          {recentItems.length === 0 ? (
-            <span className="lunac-shot__hint">最近截屏会出现在这里</span>
+          {visible.length === 0 ? (
+            <p className="lunac-shot__empty">
+              {entries.length === 0 ? "还没有截屏，点「开始截屏」" : "没有匹配的历史记录"}
+            </p>
           ) : (
-            recentItems.map((item) => (
-              <button
-                key={item}
-                type="button"
-                className="lunac-shot__thumb"
-                title={item}
-                data-active={item === shotPath ? "true" : "false"}
-                onClick={() => {
-                  setShotPath(item);
-                  setAnnotations([]);
-                }}
-              >
-                <img
-                  src={item.startsWith("file:") ? item : `file:///${item.replace(/\\/g, "/")}`}
-                  alt="最近截屏缩略图"
-                  className="lunac-shot__thumb-img"
-                />
-              </button>
-            ))
+            <ul className="lunac-shot__list">
+              {visible.map((item) => {
+                const meta = item.width && item.height ? `${item.width}×${item.height}` : "已保存";
+                return (
+                  <li key={item.path}>
+                    <button
+                      type="button"
+                      className="lunac-shot__item"
+                      data-active={item.path === shotPath ? "true" : "false"}
+                      title={item.path}
+                      onClick={() => {
+                        setShotPath(item.path);
+                        setNotice("");
+                      }}
+                    >
+                      <span className="lunac-shot__item-time">{shotTimeLabel(item.at)}</span>
+                      <span className="lunac-shot__item-name">{shotFileName(item.path)}</span>
+                      <span className="lunac-shot__item-meta">{meta}</span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
           )}
+        </aside>
+
+        <div className="lunac-shot__preview" aria-label="预览与操作" role="region">
+          <div className="lunac-shot__frame">
+            {shotPath && !previewFailed ? (
+              <img className="lunac-shot__image" src={shotFileUrl(shotPath)} alt="截屏预览" />
+            ) : (
+              <p className="lunac-shot__empty">
+                {previewFailed
+                  ? "这张图没能载入预览；仍可直达 OCR 或打开位置"
+                  : "选中左侧一条记录即可预览"}
+              </p>
+            )}
+          </div>
+
+          <div className="lunac-shot__actions">
+            <button
+              type="button"
+              className="lunac-settings-button"
+              disabled={!shotPath}
+              onClick={() => void copy()}
+            >
+              复制
+            </button>
+            <button
+              type="button"
+              className="lunac-settings-button"
+              disabled={!shotPath}
+              onClick={reveal}
+            >
+              打开位置
+            </button>
+            <button
+              type="button"
+              className="lunac-settings-button"
+              disabled={!shotPath}
+              onClick={sendToOcr}
+            >
+              直达 OCR
+            </button>
+            <button
+              type="button"
+              className="lunac-settings-button lunac-settings-button--danger"
+              disabled={!shotPath}
+              onClick={() => void remove(shotPath)}
+            >
+              删除
+            </button>
+            <span className="lunac-settings-pane__spacer" />
+            <span className="lunac-shot__notice" role="status">
+              {notice}
+            </span>
+          </div>
+
+          {selected && selected.width && selected.height ? (
+            <p className="lunac-shot__hint">
+              {shotFileName(selected.path)} · {selected.width}×{selected.height}
+            </p>
+          ) : null}
         </div>
       </div>
+
+      {hotkeyOpen ? (
+        <section className="lunac-shot__modal" role="dialog" aria-label="热键设定">
+          <header className="lunac-shot__modal-head">
+            <span className="lunac-shot__modal-title">热键设定</span>
+            <span className="lunac-settings-pane__spacer" />
+            <button
+              type="button"
+              className="lunac-settings-button"
+              onClick={() => {
+                setRecording(null);
+                setHotkeyOpen(false);
+              }}
+            >
+              关闭
+            </button>
+          </header>
+          <p className="lunac-shot__hint">
+            点一下按钮，然后按下组合键（需含 Ctrl / Alt / Shift / Meta）；Esc 取消本次录入。
+          </p>
+          <p className="lunac-shot__hint">{recording ? "请按下组合键…" : notice}</p>
+          <div className="lunac-shot__modal-rows">
+            {SHOT_HOTKEY_ROWS.map((row) => (
+              <div key={row.mode} className="lunac-shot__modal-row">
+                <span className="lunac-shot__label">{row.label}</span>
+                <span className="lunac-settings-pane__spacer" />
+                <button
+                  type="button"
+                  className="lunac-shot__keycap"
+                  aria-label={`${row.label} 热键`}
+                  data-recording={recording === row.mode ? "true" : "false"}
+                  onClick={() => {
+                    setRecording(row.mode);
+                    setNotice(`请按下「${row.label}」的组合键`);
+                  }}
+                >
+                  {recording === row.mode ? "按下组合键…" : hotkeys[row.mode]}
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+      ) : null}
 
       <FilePickerModal
         open={dirPickerOpen}
@@ -636,8 +760,8 @@ export function ScreenshotPane({
         allowFolders
         pickMode="directory"
         onClose={() => setDirPickerOpen(false)}
-        onAttach={(entries) => {
-          const entry = entries[0];
+        onAttach={(items) => {
+          const entry = items[0];
           if (entry?.path) {
             commitDir(entry.path);
           }
@@ -646,71 +770,4 @@ export function ScreenshotPane({
       />
     </section>
   );
-}
-
-/** 把一条标注画到画布上（归一化坐标 → 真实像素）。 */
-function drawAnnotation(
-  ctx: CanvasRenderingContext2D,
-  item: Annotation,
-  width: number,
-  height: number,
-): void {
-  const x1 = item.x1 * width;
-  const y1 = item.y1 * height;
-  const x2 = item.x2 * width;
-  const y2 = item.y2 * height;
-  ctx.save();
-  ctx.strokeStyle = item.color;
-  ctx.fillStyle = item.color;
-  ctx.lineWidth = item.size;
-  ctx.lineCap = "round";
-  switch (item.tool) {
-    case "rect":
-      ctx.strokeRect(Math.min(x1, x2), Math.min(y1, y2), Math.abs(x2 - x1), Math.abs(y2 - y1));
-      break;
-    case "arrow": {
-      ctx.beginPath();
-      ctx.moveTo(x1, y1);
-      ctx.lineTo(x2, y2);
-      ctx.stroke();
-      const angle = Math.atan2(y2 - y1, x2 - x1);
-      const head = Math.max(8, item.size * 3);
-      ctx.beginPath();
-      ctx.moveTo(x2, y2);
-      ctx.lineTo(x2 - head * Math.cos(angle - Math.PI / 6), y2 - head * Math.sin(angle - Math.PI / 6));
-      ctx.lineTo(x2 - head * Math.cos(angle + Math.PI / 6), y2 - head * Math.sin(angle + Math.PI / 6));
-      ctx.closePath();
-      ctx.fill();
-      break;
-    }
-    case "pen":
-      ctx.beginPath();
-      ctx.moveTo(x1, y1);
-      ctx.lineTo(x2, y2);
-      ctx.stroke();
-      break;
-    case "text":
-      ctx.font = `${item.size}px sans-serif`;
-      ctx.fillText(item.text ?? "", x1, y1);
-      break;
-    case "mosaic": {
-      // 轻量马赛克：沿拖拽线段铺一层半透明格块，零外部像素处理库。
-      const step = Math.max(6, item.size);
-      const left = Math.min(x1, x2);
-      const top = Math.min(y1, y2);
-      const right = Math.max(x1, x2);
-      const bottom = Math.max(y1, y2);
-      ctx.globalAlpha = 0.55;
-      for (let x = left; x < right + step; x += step) {
-        for (let y = top; y < bottom + step; y += step) {
-          ctx.fillRect(x, y, step, step);
-        }
-      }
-      ctx.globalAlpha = 1;
-      break;
-    }
-    default:
-      break;
-  }
-  ctx.restore();
 }

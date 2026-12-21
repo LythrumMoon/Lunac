@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   MarketWindow,
   formatByteSize,
+  friendlyInstallError,
   mergeMarketRows,
   percentText,
   progressTitle,
@@ -185,12 +186,12 @@ describe("MarketWindow", () => {
     );
     // 活跃下载固定渲染环形进度控件，而不是纯文字行。
     expect(screen.getByText("依赖 2/3")).toBeTruthy();
-    expect(screen.getByRole("group", { name: "demo进度" })).toBeTruthy();
+    expect(screen.getByRole("group", { name: "Demo进度" })).toBeTruthy();
     expect(screen.getByText("50%")).toBeTruthy();
     expect(screen.getByText("1.0 MB / 2.0 MB")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "暂停 demo" }));
+    fireEvent.click(screen.getByRole("button", { name: "暂停 Demo" }));
     expect(onPause).toHaveBeenCalledWith(true);
-    fireEvent.click(screen.getByRole("button", { name: "取消 demo" }));
+    fireEvent.click(screen.getByRole("button", { name: "取消 Demo" }));
     expect(onCancel).toHaveBeenCalledTimes(1);
 
     rerender(
@@ -208,7 +209,7 @@ describe("MarketWindow", () => {
         onPause={onPause}
       />,
     );
-    expect(screen.getByRole("button", { name: "继续 demo" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "继续 Demo" })).toBeTruthy();
 
     rerender(
       <MarketWindow
@@ -219,10 +220,64 @@ describe("MarketWindow", () => {
       />,
     );
     expect(screen.getByText(/有未完成的下载：demo/)).toBeTruthy();
-    expect(screen.getByRole("group", { name: "demo进度" })).toBeTruthy();
+    // 未完成的下载不再另起一张悬浮卡：接着下就点那一行自己的按钮。
+    expect(screen.queryByRole("group", { name: "Demo进度" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "继续下载 (50%)" }));
     expect(onInstall).toHaveBeenCalled();
     expect(onInstall.mock.calls[0][0].id).toBe("demo");
+  });
+
+  it("replaces the row description with the ring while that row is downloading", () => {
+    render(
+      <MarketWindow
+        indexEntries={[
+          {
+            id: "demo",
+            name: "Demo",
+            description: "很长的插件介绍文字",
+            url: "https://e/demo.zip",
+          },
+        ]}
+        progress={{
+          active: true,
+          kind: "deps",
+          id: "demo",
+          phase: "deps",
+          downloaded: 1024,
+          total: 4096,
+          paused: false,
+          message: "正在下载依赖",
+        }}
+        onCancel={vi.fn()}
+      />,
+    );
+    const row = screen.getByText("Demo").closest("li")!;
+    // 长描述整段收起，圆环就长在这一行里。
+    expect(row.textContent).not.toContain("很长的插件介绍文字");
+    expect(row.textContent).toContain("正在下载依赖");
+    expect(within(row).getByRole("group", { name: "Demo进度" })).toBeTruthy();
+    expect(within(row).getByText("25%")).toBeTruthy();
+    // 顶部不再有独立的下载进度卡片。
+    expect(document.querySelector(".lunac-market__download")).toBeNull();
+  });
+
+  it("shows a short retryable error inside the failed row instead of an English stack", () => {
+    const onInstall = vi.fn();
+    render(
+      <MarketWindow
+        indexEntries={[{ id: "demo", name: "Demo", url: "https://e/demo.zip" }]}
+        progress={{ ...inactive, id: "demo", phase: "error", error: "网络请求失败，请检查代理或镜像源后重试" }}
+        onInstall={onInstall}
+      />,
+    );
+    const row = screen.getByText("Demo").closest("li")!;
+    expect(within(row).getByText("网络请求失败，请检查代理或镜像源后重试")).toBeTruthy();
+    fireEvent.click(within(row).getByRole("button", { name: "重试" }));
+    expect(onInstall).toHaveBeenCalledTimes(1);
+    expect(friendlyInstallError("error sending request for url (https://e/demo.zip)")).toBe(
+      "网络请求失败，请检查代理或镜像源后重试",
+    );
+    expect(friendlyInstallError("HTTP 404：下载失败")).toBe("下载地址已失效（文件不存在或没有访问权限）");
   });
 
   it("edits mirror / index registry and rescans", () => {

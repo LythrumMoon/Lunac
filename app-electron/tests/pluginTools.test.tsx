@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ConvertWindow } from "../src/renderer/windows/plugins/ConvertWindow";
@@ -10,6 +10,7 @@ import {
   SHOT_MODES,
   SHOT_TOOLS,
   DEFAULT_SHOT_DIR,
+  keyComboFromEvent,
 } from "../src/renderer/windows/plugins/ScreenshotPane";
 import { PluginConsoleWindow } from "../src/renderer/windows/plugins/PluginConsoleWindow";
 
@@ -150,7 +151,7 @@ describe("MemoWindow", () => {
 });
 
 describe("ScreenshotPane", () => {
-  it("offers every mode, annotation tool and post action", () => {
+  it("offers every mode and keeps a minimal one-row top bar", () => {
     const onSendToOcr = vi.fn();
     render(<ScreenshotPane showHead={false} onSendToOcr={onSendToOcr} />);
     expect(SHOT_MODES.map((mode) => mode.id)).toEqual([
@@ -167,16 +168,82 @@ describe("ScreenshotPane", () => {
       "mosaic",
     ]);
     expect(DEFAULT_SHOT_DIR).toBe("ModuleData/screenshot/");
+    // 顶栏只留四个入口：搜索历史 / 热键设定 / 保存目录 / 开始截屏。
+    expect(screen.getByRole("button", { name: "搜索历史" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "热键设定" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "保存目录" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "开始截屏" })).toBeTruthy();
+    // 「标注工具」整排已经移除（标注在截屏覆层里做）。
+    expect(screen.queryByRole("button", { name: "箭头" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "清空标注" })).toBeNull();
+    expect(screen.queryByLabelText("截屏热键")).toBeNull();
+
     fireEvent.click(screen.getByRole("button", { name: "区域框选" }));
     fireEvent.click(screen.getByRole("button", { name: "延时截屏" }));
     expect(screen.getByRole("button", { name: "5s" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "箭头" }));
-    expect(screen.getByRole("button", { name: "撤销" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "清空标注" })).toBeTruthy();
-    expect((screen.getByLabelText("截屏热键") as HTMLInputElement).value).toBe("Ctrl+Alt+S");
-    expect((screen.getByLabelText("保存目录") as HTMLInputElement).value).toBe(DEFAULT_SHOT_DIR);
-    // 没有截图时后动作按钮保持禁用，避免空路径送进 OCR。
-    expect((screen.getByRole("button", { name: "直达 OCR 识别" }) as HTMLButtonElement).disabled).toBe(true);
+
+    // 没有选中历史记录时动作条保持禁用，避免空路径送进 OCR。
+    for (const name of ["复制", "打开位置", "直达 OCR", "删除"]) {
+      expect((screen.getByRole("button", { name }) as HTMLButtonElement).disabled).toBe(true);
+    }
+  });
+
+  it("records a hotkey by pressing keys inside the hotkey dialog", () => {
+    render(<ScreenshotPane showHead={false} />);
+    fireEvent.click(screen.getByRole("button", { name: "热键设定" }));
+    const dialog = screen.getByRole("dialog", { name: "热键设定" });
+    expect(within(dialog).getByText("区域截屏")).toBeTruthy();
+    expect(within(dialog).getByText("全屏截屏")).toBeTruthy();
+    expect(within(dialog).getByText("活动窗口")).toBeTruthy();
+    expect(within(dialog).getByText("延时截屏")).toBeTruthy();
+
+    const region = within(dialog).getByRole("button", { name: "区域截屏 热键" });
+    fireEvent.click(region);
+    expect(region.textContent).toContain("按下组合键");
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true, altKey: true });
+    expect(within(dialog).getByRole("button", { name: "区域截屏 热键" }).textContent).toBe(
+      "Ctrl+Alt+S",
+    );
+
+    // Esc 取消本次录入，原值保持不变。
+    const fullscreen = within(dialog).getByRole("button", { name: "全屏截屏 热键" });
+    const before = fullscreen.textContent;
+    fireEvent.click(fullscreen);
+    expect(fullscreen.textContent).toContain("按下组合键");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(within(dialog).getByRole("button", { name: "全屏截屏 热键" }).textContent).toBe(before);
+  });
+
+  it("filters the history list by keyword", () => {
+    window.localStorage.setItem(
+      "lunac.shot.history",
+      JSON.stringify([
+        { path: "D:/shots/alpha.png", at: 1, width: 800, height: 600 },
+        { path: "D:/shots/beta.png", at: 2, width: 1024, height: 768 },
+      ]),
+    );
+    render(<ScreenshotPane showHead={false} />);
+    expect(screen.getByText("alpha.png")).toBeTruthy();
+    expect(screen.getByText("beta.png")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "搜索历史" }));
+    fireEvent.change(screen.getByLabelText("搜索历史"), { target: { value: "beta" } });
+    expect(screen.queryByText("alpha.png")).toBeNull();
+    expect(screen.getByText("beta.png")).toBeTruthy();
+    expect(screen.getByText("beta.png").closest("button")?.textContent).toContain("1024×768");
+    window.localStorage.clear();
+  });
+
+  it("normalises a captured keydown into a combo string", () => {
+    expect(
+      keyComboFromEvent({ key: "s", ctrlKey: true, altKey: true, shiftKey: false, metaKey: false }),
+    ).toBe("Ctrl+Alt+S");
+    expect(
+      keyComboFromEvent({ key: "Control", ctrlKey: true, altKey: false, shiftKey: false, metaKey: false }),
+    ).toBe("");
+    // 没有修饰键的裸键不算热键，避免把单字母绑成全局快捷键。
+    expect(
+      keyComboFromEvent({ key: "s", ctrlKey: false, altKey: false, shiftKey: false, metaKey: false }),
+    ).toBe("");
   });
 });
 

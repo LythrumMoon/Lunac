@@ -17,6 +17,7 @@ import {
   useMarketInstallProgress,
 } from "../../components/MarketDownloadRing";
 import { WindowHeader } from "../../components/WindowHeader";
+import { openUrlInSystemBrowser } from "../../utils/systemBrowser";
 import { FilePickerModal, type FilePickerListing } from "../chat/FilePickerModal";
 
 export type PetTab = "debug" | "hotkey" | "motion" | "proactive" | "voice" | "persona";
@@ -152,6 +153,10 @@ export interface VoiceStatus {
   serverUrl?: string;
   modelDir?: string;
   assetDir?: string;
+  /** 后端下发的运行包下载页（唯一权威来源，前端不另写一份 URL）。 */
+  githubUrl?: string;
+  /** 后端下发的模型权重下载页。 */
+  hfUrl?: string;
 }
 
 /** Answer of `POST /api/pet/config`; the daemon may report a resolved model. */
@@ -166,6 +171,18 @@ interface PetConfigResponse {
 
 /** The external `pet` plugin carries the Live2D Cubism Core runtime. */
 export const PET_ENGINE_PLUGIN_ID = "pet";
+
+/**
+ * 「用系统浏览器打开」的落地地址。
+ *
+ * 不在这里写死 URL：后端 `pet_voice::status_json` 已经把运行包下载页
+ * （`githubUrl`）与模型权重页（`hfUrl`）一起下发，前端再抄一份就是
+ * `docs/forbidden.md` 的「同一个值不得有两份实现」。两条都拿不到时返回空串，
+ * 按钮干脆不渲染（宁可不显示，也不给一个会 404 的死链）。
+ */
+export function voiceManualUrl(voiceState: VoiceStatus): string {
+  return (voiceState.githubUrl ?? "").trim() || (voiceState.hfUrl ?? "").trim();
+}
 
 interface MarketInstalledResponse {
   ok?: boolean;
@@ -786,6 +803,11 @@ export function PetConsole({
   // Live2D runtime readiness: `null` = still checking, so no card flashes in.
   const [engineReady, setEngineReady] = useState<boolean | null>(null);
   const [engineNotice, setEngineNotice] = useState("");
+  // 语音运行包（GPT-SoVITS）的一体式下载：乐观切入进度态 + 失败时才给兜底出口。
+  const [voiceDownloading, setVoiceDownloading] = useState(false);
+  const [voiceError, setVoiceError] = useState("");
+  // 本次下载是否已在后端快照里露过面（用来区分「还没开始」和「已经结束」）。
+  const voiceSawProgress = useRef(false);
   const live = useMarketInstallProgress(daemon);
   const [params, setParams] = useState<ParamRow[]>(() =>
     FALLBACK_PARAMS.map((param) => ({ ...param, def: param.value })),
@@ -918,6 +940,98 @@ export function PetConsole({
         }
       });
   };
+
+  /**
+   * 一体式下载 GPT-SoVITS 语音运行包：`POST /api/market/install-deps`（后台
+   * 线程跑，进度走 `GET /api/market/installing`），接口本身立刻返回。
+   * 失败一律收敛成一句中文，并只在失败时把「用系统浏览器打开」放出来。
+   */
+  const installVoiceModel = () => {
+    setVoiceError("");
+    if (!daemon) {
+      // 纯展示宿主（测试 / 预览）没有后端可下载：给一句实话，不放外链。
+      setVoiceError("当前环境不能下载语音运行包");
+      return;
+    }
+    setVoiceDownloading(true);
+    void petPost<{ ok?: boolean; error?: string }>("/api/market/install-deps", {
+      id: PET_ENGINE_PLUGIN_ID,
+    })
+      .then(async (payload) => {
+        if (payload.ok === false) {
+          throw new Error(payload.error || "下载未能开始");
+        }
+        if (!mounted.current) {
+          return;
+        }
+        // 依赖安装是后台线程：这里主动采样一次失败态，好让「没装成」也留在原地。
+        const next = await live.refresh();
+        if (mounted.current && next && next.phase === "error" && next.error) {
+          setVoiceDownloading(false);
+          setVoiceError(next.error);
+        }
+      })
+      .catch((error: unknown) => {
+        console.error("[pet-console] 下载语音模型", error);
+        if (mounted.current) {
+          setVoiceDownloading(false);
+          const raw = error instanceof Error ? error.message : "";
+          setVoiceError(
+            raw && /[\u4e00-\u9fff]/.test(raw)
+              ? raw
+              : "下载失败，请检查网络或代理后重试",
+          );
+        }
+      });
+  };
+
+  // 后台线程跑完（成功 / 失败）时把语音下载态收掉：`/api/market/installing`
+  // 一旦不再是活的 `deps` 任务，界面就该回到按钮（失败另外留一句原因）。
+  useEffect(() => {
+    if (!voiceDownloading) {
+      voiceSawProgress.current = false;
+      return;
+    }
+    const progress = live.progress;
+    if (!progress) {
+      return;
+    }
+    if (progress.active && progress.id === PET_ENGINE_PLUGIN_ID && progress.kind === "deps") {
+      voiceSawProgress.current = true;
+      return;
+    }
+    if (!voiceSawProgress.current) {
+      // 本次任务还没在快照里出现过：既不能提前收掉，也不能抢别人的进度环。
+      return;
+    }
+    if (progress.phase === "error" && progress.error) {
+      setVoiceError(progress.error);
+    }
+    setVoiceDownloading(false);
+  }, [voiceDownloading, live.progress]);
+
+  // 下载收尾后再读一次 `/api/pet/status`：运行包落地后 gsv_server / .gguf 就位，
+  // 语音页的「缺少 gsv_server」提示才会消失。只在「刚才还在下载」这一次触发，
+  // 挂载时不重复发请求。
+  const voiceWasDownloading = useRef(false);
+  useEffect(() => {
+    const finished = voiceWasDownloading.current && !voiceDownloading;
+    voiceWasDownloading.current = voiceDownloading;
+    if (!finished || !daemon) {
+      return;
+    }
+    let cancelled = false;
+    petGet<PetStateResponse>("/api/pet/status")
+      .then((payload) => {
+        if (!cancelled && mounted.current && payload?.voiceStatus) {
+          setVoiceState(payload.voiceStatus);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [daemon, voiceDownloading]);
 
   /**
    * Mirrors the persisted config into the Live2D display window. Without a
@@ -1493,9 +1607,19 @@ export function PetConsole({
   // The engine pack is installing while the daemon reports an active `pet` job;
   // until then the card offers the one-click install button.
   const engineInstalling =
-    live.progress?.active === true && live.progress.id === PET_ENGINE_PLUGIN_ID;
+    live.progress?.active === true &&
+    live.progress.id === PET_ENGINE_PLUGIN_ID &&
+    live.progress.kind !== "deps";
   const voiceRunning = voiceState.serverReady === true;
   const voiceReady = voiceRunning && voiceState.canSpeak === true;
+  // 只在语音包自己的依赖任务活跃（`kind = "deps"`）时挂进度快照：引擎包的
+  // 安装共用同一个 `pet` id，不能抢这只环。
+  const voiceProgress =
+    live.progress?.active === true &&
+    live.progress.id === PET_ENGINE_PLUGIN_ID &&
+    live.progress.kind === "deps"
+      ? live.progress
+      : null;
   const engineCard =
     daemon && engineReady === false ? (
       <section className="lunac-dependency-card" aria-label="Live2D 引擎安装">
@@ -1959,7 +2083,7 @@ export function PetConsole({
                 )}
               </div>
               <div className="lunac-pet-note">
-                动作链保存在模型的 lunac-live2d/lunac.chains.json。
+                动作链随模型文件夹一起保存（lunac.pet.json 的 chains 段）。
               </div>
             </Card>
           </>
@@ -1999,6 +2123,71 @@ export function PetConsole({
         ) : null}
         {tab === "voice" ? (
           <>
+            {voiceDownloading || voiceError ? (
+              <section className="lunac-dependency-card" aria-label="语音模型下载">
+                <div className="lunac-dependency-card__meta">
+                  <div className="lunac-dependency-card__title">GPT-SoVITS 语音运行包</div>
+                  <div className="lunac-dependency-card__desc">
+                    {voiceDownloading
+                      ? voiceProgress && voiceProgress.active
+                        ? "正在下载语音运行包，完成后即可启动语音服务"
+                        : "正在连接下载源…"
+                      : voiceError}
+                  </div>
+                </div>
+                <span className="lunac-settings-pane__spacer" />
+                {voiceDownloading ? (
+                  <MarketDownloadRing
+                    label="语音模型"
+                    downloaded={voiceProgress?.downloaded ?? 0}
+                    total={voiceProgress?.total ?? 0}
+                    paused={voiceProgress?.paused ?? false}
+                    speed={live.speed}
+                    onPauseChange={(next) => void live.setPaused(next)}
+                    onCancel={() => {
+                      void live.cancel();
+                      setVoiceDownloading(false);
+                    }}
+                  />
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="lunac-pet-btn"
+                      onClick={() => installVoiceModel()}
+                    >
+                      重试
+                    </button>
+                    {voiceManualUrl(voiceState) ? (
+                      <button
+                        type="button"
+                        className="lunac-pet-btn"
+                        onClick={() => openUrlInSystemBrowser(voiceManualUrl(voiceState))}
+                      >
+                        用系统浏览器打开
+                      </button>
+                    ) : null}
+                  </>
+                )}
+              </section>
+            ) : voiceState.assetsReady === false ? (
+              <div className="lunac-pet-toolbar">
+                <span className="lunac-pet-note">
+                  缺少 gsv_server / .gguf（放入{" "}
+                  {voiceState.modelDir || voiceState.assetDir || "extensions/market/pet/gsv"}）
+                </span>
+                <button type="button" className="lunac-pet-btn" onClick={copyVoiceModelDir}>
+                  复制目录
+                </button>
+                <button
+                  type="button"
+                  className="lunac-pet-btn lunac-pet-btn--primary"
+                  onClick={() => installVoiceModel()}
+                >
+                  下载语音模型
+                </button>
+              </div>
+            ) : null}
             <Card title="语音">
               <div className="lunac-pet-toolbar">
                 <Dropdown
@@ -2202,33 +2391,6 @@ export function PetConsole({
                 </div>
               </details>
             </Card>
-            {voiceState.assetsReady === false ? (
-              <div className="lunac-pet-toolbar">
-                <span className="lunac-pet-note">
-                  缺少 gsv_server / .gguf（放入{" "}
-                  {voiceState.modelDir || voiceState.assetDir || "extensions/market/pet/gsv"}）
-                </span>
-                <button type="button" className="lunac-pet-btn" onClick={copyVoiceModelDir}>
-                  复制目录
-                </button>
-                <a
-                  className="lunac-pet-btn"
-                  href="https://huggingface.co/KakaruHayate/GSV.CPP"
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  GSV.CPP
-                </a>
-                <a
-                  className="lunac-pet-btn"
-                  href="https://github.com/LythrumMoon/lunac-plugins/releases"
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  Releases
-                </a>
-              </div>
-            ) : null}
           </>
         ) : null}
         {tab === "persona" ? (

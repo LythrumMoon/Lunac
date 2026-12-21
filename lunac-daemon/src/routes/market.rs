@@ -29,6 +29,66 @@ fn plugins_root(root: &Path) -> PathBuf {
     lunac_core::plugin_market::plugins_dir(root)
 }
 
+/// Some upstream failures are long English stacks (`error sending request for
+/// url (…)`, `dns error: …`, `connection refused`). The UI keeps a short,
+/// actionable Chinese line instead (forbidden.md §禁用 6 #59 — raw text goes to
+/// the log, the panel only says what went wrong and what the user can do).
+pub fn friendly_market_error(error: &str) -> String {
+    let raw = error.trim();
+    if raw.is_empty() {
+        return "下载失败，请稍后重试".to_string();
+    }
+    let lowered = raw.to_ascii_lowercase();
+    let network = [
+        "error sending request",
+        "dns error",
+        "failed to lookup address",
+        "connection refused",
+        "connection reset",
+        "connection closed",
+        "timed out",
+        "timeout",
+        "tcp connect",
+        "tls handshake",
+        "invalid peer certificate",
+        "broken pipe",
+        "unexpected eof",
+        "network is unreachable",
+    ];
+    if network.iter().any(|needle| lowered.contains(needle)) {
+        eprintln!("[lunac-market] 下载失败（网络）：{raw}");
+        return "网络请求失败，请检查代理或镜像源后重试".to_string();
+    }
+    if let Some(code) = http_status_of(raw) {
+        eprintln!("[lunac-market] 下载失败（HTTP {code}）：{raw}");
+        return match code {
+            403 | 404 | 410 => "下载地址已失效（文件不存在或没有访问权限）".to_string(),
+            429 => "请求过于频繁（镜像源限流），请稍后重试".to_string(),
+            _ if code >= 500 => "下载服务暂时不可用，请稍后重试".to_string(),
+            _ => format!("下载失败（服务返回 {code}），请稍后重试"),
+        };
+    }
+    if lowered.contains("sha256") || raw.contains("校验") {
+        return "安装包校验失败（文件可能被截断或篡改），请重试".to_string();
+    }
+    if lowered.contains("utf-8") {
+        return "下载内容不是有效的插件索引，请检查索引地址".to_string();
+    }
+    // 已经是我们自己写好的中文短句就直接用；其余英文长栈收敛成一句兜底。
+    if raw.chars().any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)) {
+        return raw.to_string();
+    }
+    eprintln!("[lunac-market] 下载失败：{raw}");
+    "下载失败，请检查网络、代理或镜像源后重试".to_string()
+}
+
+/// Pulls `HTTP 404` out of a lib error string (only for the friendly mapping).
+fn http_status_of(raw: &str) -> Option<u16> {
+    let rest = raw.split("HTTP ").nth(1)?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<u16>().ok().filter(|code| *code >= 100)
+}
+
 // ── progress snapshot + subscriber bus ──────────────────────────────
 
 /// Current install progress shown by the market window / WS stream.
@@ -196,7 +256,7 @@ fn start_install(root: &Path, body: &[u8]) -> Response {
     let done = Arc::new(AtomicBool::new(false));
     let monitor_done = Arc::clone(&done);
     let monitor_id = request.id.clone();
-    std::thread::spawn(move || {
+    let monitor = std::thread::spawn(move || {
         while !monitor_done.load(Ordering::SeqCst) {
             let state = lunac_core::plugin_market::install_state();
             let id = if state.id.is_empty() {
@@ -219,7 +279,7 @@ fn start_install(root: &Path, body: &[u8]) -> Response {
                 progress.index = state.index;
                 progress.count = state.count;
             });
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(200));
         }
     });
 
@@ -229,6 +289,8 @@ fn start_install(root: &Path, body: &[u8]) -> Response {
         &plugins,
     );
     done.store(true, Ordering::SeqCst);
+    // 同上：监视线程退出后再写终态，避免它手里那次快照把 `active` 又写回 true。
+    let _ = monitor.join();
     match result {
         Ok(id) => {
             update_progress(|progress| {
@@ -241,13 +303,14 @@ fn start_install(root: &Path, body: &[u8]) -> Response {
             Response::ok(json!({ "ok": true, "id": id }))
         }
         Err(error) => {
+            let friendly = friendly_market_error(&error);
             update_progress(|progress| {
                 progress.active = false;
                 progress.phase = "error".to_string();
                 progress.message.clear();
-                progress.error = error.clone();
+                progress.error = friendly.clone();
             });
-            Response::ok(json!({ "ok": false, "error": error }))
+            Response::ok(json!({ "ok": false, "error": friendly }))
         }
     }
 }
@@ -278,8 +341,6 @@ fn install_deps(root: &Path, body: &[u8]) -> Response {
     // 注意：`install_dependencies_for` 在后台线程里跑到结束；HTTP 立刻回。
     let worker_id = id.clone();
     let worker_plugins = plugins.clone();
-    // 触发一次索引刷新（缺索引时镜像前缀也能生效），失败不挡依赖安装。
-    let worker_root = root.to_path_buf();
     update_progress(|progress| {
         progress.active = true;
         progress.kind = "deps".to_string();
@@ -292,8 +353,46 @@ fn install_deps(root: &Path, body: &[u8]) -> Response {
         progress.message = "正在准备下载".to_string();
     });
     std::thread::spawn(move || {
-        let _ = lunac_core::plugin_market::fetch_index_with_config(&worker_root);
+        // 这里**不再**先同步拉一次远端索引：网络慢时那一步会把进度卡在
+        // 「处理中」好几十秒，第一个字节迟迟不来。依赖地址直接来自插件清单，
+        // 镜像前缀从本地 `config/plugins/registry.json` 读（`active_prefixes`），
+        // 完全不需要索引在手里。
+        //
+        // 后台线程自己也盯一份 `install_state()`：`MarketProgress` 的字节数 /
+        // 暂停状态 / `index / count` 全靠这条监视线程搬过来，否则圆环只有 0%。
+        let deps_done = Arc::new(AtomicBool::new(false));
+        let deps_monitor_done = Arc::clone(&deps_done);
+        let deps_monitor_id = worker_id.clone();
+        let deps_monitor = thread::spawn(move || {
+            while !deps_monitor_done.load(Ordering::SeqCst) {
+                let state = lunac_core::plugin_market::install_state();
+                update_progress(|progress| {
+                    progress.kind = "deps".to_string();
+                    progress.id = if state.id.is_empty() {
+                        deps_monitor_id.clone()
+                    } else {
+                        state.id.clone()
+                    };
+                    progress.phase = if state.phase.is_empty() {
+                        "deps".to_string()
+                    } else {
+                        state.phase.clone()
+                    };
+                    progress.downloaded = state.downloaded;
+                    progress.total = state.total;
+                    progress.paused = state.paused;
+                    progress.resumable = state.resumable;
+                    progress.index = state.index;
+                    progress.count = state.count;
+                });
+                thread::sleep(Duration::from_millis(150));
+            }
+        });
         let result = lunac_core::plugin_market::install_dependencies_for(&worker_id, &worker_plugins);
+        deps_done.store(true, Ordering::SeqCst);
+        // 等监视线程退出再写终态：否则它手里那次「还在下」的快照会盖掉刚写好的
+        // `active = false`，界面上的圆环就永远转下去。
+        let _ = deps_monitor.join();
         let state = lunac_core::plugin_market::install_state();
         match result {
             Ok(_) => update_progress(|progress| {
@@ -304,12 +403,15 @@ fn install_deps(root: &Path, body: &[u8]) -> Response {
                 progress.message = "下载完成".to_string();
                 progress.error.clear();
             }),
-            Err(error) => update_progress(|progress| {
-                progress.active = false;
-                progress.phase = "error".to_string();
-                progress.message.clear();
-                progress.error = error;
-            }),
+            Err(error) => {
+                let friendly = friendly_market_error(&error);
+                update_progress(|progress| {
+                    progress.active = false;
+                    progress.phase = "error".to_string();
+                    progress.message.clear();
+                    progress.error = friendly;
+                });
+            }
         }
     });
     Response::ok(json!({ "ok": true, "queued": true }))
@@ -357,7 +459,7 @@ fn index(root: &Path) -> Response {
             Ok(entries) => Response::ok(json!({ "ok": true, "entries": entries })),
             Err(error) => Response::error("500 Internal Server Error", error.to_string()),
         },
-        Err(error) => Response::ok(json!({ "ok": false, "error": error })),
+        Err(error) => Response::ok(json!({ "ok": false, "error": friendly_market_error(&error) })),
     }
 }
 
@@ -547,6 +649,21 @@ mod tests {
         });
         assert!(progress_snapshot().phase == "done");
         assert!(!progress_snapshot().active);
+    }
+
+    #[test]
+    fn friendly_market_error_hides_english_stacks() {
+        let raw = "所有下载地址都失败了（2）：https://example.com/a.zip：下载失败：error sending request for url (https://example.com/a.zip)";
+        let friendly = friendly_market_error(raw);
+        assert_eq!(friendly, "网络请求失败，请检查代理或镜像源后重试");
+        assert!(!friendly.contains("error sending request"));
+        assert_eq!(
+            friendly_market_error("HTTP 404：下载失败"),
+            "下载地址已失效（文件不存在或没有访问权限）"
+        );
+        assert_eq!(friendly_market_error(""), "下载失败，请稍后重试");
+        // 已经是中文短句的原样保留，不再叠一层兜底。
+        assert_eq!(friendly_market_error("这个插件的清单里没有声明依赖"), "这个插件的清单里没有声明依赖");
     }
 
     #[test]

@@ -196,4 +196,36 @@ describe("inline dependency install", () => {
     fireEvent.click(button);
     expect(postJson).toHaveBeenCalledWith("/api/market/install", { id: "ocr" });
   });
+
+  /**
+   * Batch 12：桌宠语音模型回到「一体式自动下载」——没有内部浏览器外链按钮，
+   * 点「下载语音模型」立刻在原地挂圆环并 POST `/api/market/install-deps`。
+   */
+  it("downloads the GPT-SoVITS voice pack in place from inside the pet console", async () => {
+    const getJson = vi.fn().mockImplementation(async (route: string) => {
+      if (route === "/api/market/installed") {
+        return { ok: true, entries: [] };
+      }
+      if (route === "/api/market/installing") {
+        return {
+          ok: true,
+          progress: sample({ active: true, kind: "deps", id: "pet", phase: "deps", downloaded: 512, total: 1024 }),
+        };
+      }
+      return { ok: true, voiceStatus: { assetsReady: false } };
+    });
+    const postJson = vi.fn().mockResolvedValue({ ok: true, queued: true });
+    (window as unknown as { lunac?: unknown }).lunac = { getJson, postJson };
+
+    render(<PetConsole />);
+    fireEvent.click(screen.getByRole("tab", { name: "语音" }));
+    expect(screen.queryByText("GSV.CPP")).toBeNull();
+    expect(screen.queryByText("Releases")).toBeNull();
+
+    const download = await screen.findByRole("button", { name: "下载语音模型" });
+    fireEvent.click(download);
+    expect(postJson).toHaveBeenCalledWith("/api/market/install-deps", { id: "pet" });
+    // 乐观进度：不用等后端第一帧，接口刚回来就已经有圆环。
+    expect(await screen.findByRole("group", { name: "语音模型进度" })).toBeTruthy();
+  });
 });

@@ -225,6 +225,56 @@ export function progressTitle(progress: MarketProgress): string {
   return "插件包";
 }
 
+/**
+ * 安装失败的收口：后端已经给的是中文短句就原样用；万一漏过来一段英文报错栈
+ * （`error sending request for url (…)`、`dns error` 之类），也收敛成一句人话
+ * 而不是把整段栈甩到列表里（forbidden.md §禁用 6 #59）。
+ */
+export function friendlyInstallError(raw: string): string {
+  const text = raw.trim();
+  if (!text) {
+    return "下载失败，请重试";
+  }
+  const lowered = text.toLowerCase();
+  const network = [
+    "error sending request",
+    "dns error",
+    "failed to lookup address",
+    "connection refused",
+    "connection reset",
+    "connection closed",
+    "timed out",
+    "timeout",
+    "tcp connect",
+    "tls handshake",
+    "invalid peer certificate",
+    "broken pipe",
+    "unexpected eof",
+    "network is unreachable",
+  ];
+  if (network.some((needle) => lowered.includes(needle))) {
+    return "网络请求失败，请检查代理或镜像源后重试";
+  }
+  const status = /HTTP\s+(\d{3})/.exec(text);
+  if (status) {
+    const code = Number(status[1]);
+    if (code === 403 || code === 404 || code === 410) {
+      return "下载地址已失效（文件不存在或没有访问权限）";
+    }
+    if (code === 429) {
+      return "请求过于频繁（镜像源限流），请稍后重试";
+    }
+    if (code >= 500) {
+      return "下载服务暂时不可用，请稍后重试";
+    }
+    return `下载失败（服务返回 ${code}），请稍后重试`;
+  }
+  if (/[\u4e00-\u9fff]/.test(text)) {
+    return text;
+  }
+  return "下载失败，请检查网络、代理或镜像源后重试";
+}
+
 export function validateRegistry(indexUrl: string, mirrors: string[]): string | null {
   const url = indexUrl.trim();
   if (url && (!url.startsWith("https://") || !url.endsWith(".json"))) {
@@ -371,6 +421,8 @@ export function MarketWindow({
   const [notice, setNotice] = useState("");
   const [noticeError, setNoticeError] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  // 正在下载的那张卡片 id：进度圆环就渲染在它内部，不再有顶部独立进度卡。
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const mounted = useRef(true);
   // `POST /api/market/install` blocks until the install finishes, so the only way
   // to see live bytes / phase / pause state is the daemon snapshot: sample
@@ -565,32 +617,24 @@ export function MarketWindow({
   };
 
   /**
-   * Every active download (the live snapshot, even for a background dependency
-   * like `convert`, plus every resumable pending item) always renders as a
-   * `MarketDownloadRing` — never as a plain text row.
+   * 正在下载 / 装依赖的那一张卡片：圆环直接长在它自己内部（顶部不再另起一张
+   * 独立进度卡）。`shownProgress` 的实时快照优先，其次是刚点下「下载」的乐观行。
    */
-  const activeDownloads = (() => {
+  const progressId = (() => {
     if (shownProgress.active) {
-      return [
-        {
-          id: shownProgress.id || shownProgress.phase || "active",
-          title: progressTitle(shownProgress),
-          who: shownProgress.id || shownProgress.phase,
-          downloaded: shownProgress.downloaded,
-          total: shownProgress.total,
-          paused: shownProgress.paused,
-        },
-      ];
+      return shownProgress.id || shownProgress.phase || "active";
     }
-    return pending.map((item) => ({
-      id: item.id || item.url,
-      title: "下载",
-      who: item.id || item.url,
-      downloaded: item.downloaded,
-      total: item.total ?? 0,
-      paused: shownProgress.paused,
-    }));
+    return downloadingId;
   })();
+
+  const progressFor = (row: MarketRow): MarketProgress | null =>
+    progressId !== null && progressId === row.id ? shownProgress : null;
+  /** 失败的卡片就地显示一句中文短提示 + 「重试」；错误不属于任何可见行时兜底到顶部。 */
+  const errorText = shownProgress.phase === "error" ? shownProgress.error : "";
+  const errorFor = (row: MarketRow): string =>
+    errorText && shownProgress.id === row.id ? errorText : "";
+  const orphanError =
+    errorText && !visible.some((row) => row.id === shownProgress.id) ? errorText : "";
 
   const rescan = () => {
     onRescan?.();
@@ -613,8 +657,17 @@ export function MarketWindow({
       flash("这一项没有下载地址", true);
       return;
     }
+    // 乐观进度：点下「下载」立刻在这张卡片里切圆环 + 「连接中… 0%」，
+    // 不等后端拉索引 / 返回第一个字节（否则网络慢时要空等十几秒）。
     setBusyId(row.id);
-    setLoadedProgress({ ...INACTIVE_PROGRESS, active: true, id: row.id, phase: "download" });
+    setDownloadingId(row.id);
+    setLoadedProgress({
+      ...INACTIVE_PROGRESS,
+      active: true,
+      id: row.id,
+      phase: "connecting",
+      message: "连接中…",
+    });
     marketPost<{ ok?: boolean; id?: string; error?: string }>("/api/market/install", {
       url: row.url,
       sha256: row.sha256,
@@ -626,6 +679,7 @@ export function MarketWindow({
         }
         await refreshCatalog(true);
         if (mounted.current) {
+          setDownloadingId(null);
           setLoadedProgress({
             ...INACTIVE_PROGRESS,
             phase: "done",
@@ -637,8 +691,10 @@ export function MarketWindow({
       })
       .catch((error: Error) => {
         if (mounted.current) {
-          setLoadedProgress({ ...INACTIVE_PROGRESS, phase: "error", error: error.message });
-          flash(`安装失败：${error.message}`, true);
+          setDownloadingId(null);
+          const text = friendlyInstallError(error.message);
+          setLoadedProgress({ ...INACTIVE_PROGRESS, phase: "error", error: text });
+          flash(`安装失败：${text}`, true);
         }
       })
       .finally(() => {
@@ -925,31 +981,9 @@ export function MarketWindow({
             </section>
           ) : null}
 
-          {activeDownloads.map((item) => (
-            <div
-              key={item.id}
-              className="lunac-market__download"
-              role="group"
-              aria-label={`${item.title} ${item.who}`}
-            >
-              <span className="lunac-market__download-title">{item.title}</span>
-              <span className="lunac-market__download-who">{item.who}</span>
-              <span className="lunac-settings-pane__spacer" />
-              <MarketDownloadRing
-                label={item.who}
-                downloaded={item.downloaded}
-                total={item.total}
-                paused={item.paused}
-                speed={live.speed}
-                onPauseChange={(next) => togglePause(next)}
-                onCancel={() => requestCancel()}
-              />
-            </div>
-          ))}
-
-          {shownProgress.error ? (
-            <div className="lunac-market__message" style={{ color: "var(--lunac-danger)" }}>
-              {shownProgress.error}
+          {orphanError ? (
+            <div className="lunac-market__message" role="alert" style={{ color: "var(--lunac-danger)" }}>
+              {orphanError}
             </div>
           ) : shownProgress.phase === "done" && shownProgress.message ? (
             <div className="lunac-market__message">{shownProgress.message}</div>
@@ -960,7 +994,6 @@ export function MarketWindow({
               有未完成的下载：{pending.map((item) => item.id || item.url).join("、")}
             </div>
           ) : null}
-
           {visible.length === 0 ? (
             <div className="lunac-settings-empty">市场里还没有可安装的插件</div>
           ) : (
@@ -978,6 +1011,8 @@ export function MarketWindow({
                     : row.installed
                       ? "重装"
                       : "下载";
+                const progress = progressFor(row);
+                const rowError = errorFor(row);
                 const meta = [
                   row.builtin ? "内置" : "",
                   row.version ? `v${row.version}` : "",
@@ -993,6 +1028,7 @@ export function MarketWindow({
                     key={row.id}
                     className="lunac-market__row"
                     data-invalid={row.installed && !row.valid ? "true" : "false"}
+                    data-downloading={progress ? "true" : "false"}
                   >
                     <span className="lunac-market__icon" aria-hidden="true">
                       {row.icon || (
@@ -1008,16 +1044,50 @@ export function MarketWindow({
                     </span>
                     <div className="lunac-market__meta">
                       <div className="lunac-market__name">{row.name}</div>
-                      <div className="lunac-market__desc">
-                        {row.description ? `${row.description}｜${meta}` : meta}
-                      </div>
-                      {row.error ? <div className="lunac-market__error">{row.error}</div> : null}
+                      {progress ? (
+                        // 下载态：长描述整段收起，只留下「主标题 + 一行状态」。
+                        <div className="lunac-market__desc lunac-market__desc--progress">
+                          {progress.message || progressTitle(progress)}
+                        </div>
+                      ) : (
+                        <div className="lunac-market__desc">
+                          {row.description ? `${row.description}｜${meta}` : meta}
+                        </div>
+                      )}
+                      {rowError ? (
+                        <div className="lunac-market__error" role="alert">
+                          {rowError}
+                        </div>
+                      ) : row.error ? (
+                        <div className="lunac-market__error">{row.error}</div>
+                      ) : null}
                     </div>
                     <div className="lunac-market__actions">
-                      {activeBusyId === row.id ? (
+                      {progress ? (
+                        <MarketDownloadRing
+                          label={row.name}
+                          downloaded={progress.downloaded}
+                          total={progress.total}
+                          paused={progress.paused}
+                          speed={live.speed}
+                          onPauseChange={(next) => togglePause(next)}
+                          onCancel={() => requestCancel()}
+                        />
+                      ) : null}
+                      {rowError && !row.builtin && row.url ? (
+                        <button
+                          type="button"
+                          className="lunac-settings-button"
+                          disabled={activeBusyId !== null}
+                          onClick={() => install(row)}
+                        >
+                          重试
+                        </button>
+                      ) : null}
+                      {activeBusyId === row.id && !progress ? (
                         <span className="lunac-settings-hint">处理中…</span>
                       ) : null}
-                      {!row.builtin && row.url ? (
+                      {!row.builtin && row.url && !progress && !rowError ? (
                         <button
                           type="button"
                           className="lunac-settings-button"

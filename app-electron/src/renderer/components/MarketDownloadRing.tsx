@@ -176,6 +176,8 @@ export interface MarketDownloadRingProps {
   paused: boolean;
   /** Bytes per second; `0` hides the speed caption. */
   speed?: number;
+  /** 连上之前（刚点下「下载」、还没拿到第一个字节）显示的文案，默认「连接中… 0%」。 */
+  connecting?: string;
   /** Accessible name prefix, e.g. the plugin name. */
   label?: string;
   onPauseChange?: (paused: boolean) => void;
@@ -207,6 +209,7 @@ export function MarketDownloadRing({
   total,
   paused,
   speed = 0,
+  connecting = "连接中… 0%",
   label = "下载",
   onPauseChange,
   onCancel,
@@ -215,6 +218,9 @@ export function MarketDownloadRing({
   const ratio = hasTotal ? Math.max(0, Math.min(1, downloaded / total)) : 0;
   const percent = percentText(total, downloaded);
   const arc = hasTotal ? RING_CIRCUMFERENCE * ratio : RING_CIRCUMFERENCE * 0.28;
+  // 还没有字节也没有总量时（刚点下「下载」的那一刻），中心与左侧文案都要能
+  // 说明「正在连」而不是空着 —— 乐观进度就靠这一层。
+  const waiting = !hasTotal && downloaded <= 0;
   const caption = [
     paused ? "" : formatSpeed(speed),
     hasTotal
@@ -223,6 +229,8 @@ export function MarketDownloadRing({
   ]
     .filter(Boolean)
     .join(" · ");
+  const captionText = waiting ? connecting : caption;
+  const centerText = hasTotal ? percent : waiting ? "0%" : formatByteSize(downloaded);
 
   return (
     <span
@@ -232,7 +240,7 @@ export function MarketDownloadRing({
       data-paused={paused ? "true" : "false"}
       data-indeterminate={hasTotal ? "false" : "true"}
     >
-      <span className="lunac-ring__caption">{caption}</span>
+      <span className="lunac-ring__caption">{captionText}</span>
       <span className="lunac-ring__dial">
         <svg
           viewBox="0 0 44 44"
@@ -261,7 +269,7 @@ export function MarketDownloadRing({
           />
         </svg>
         <span className="lunac-ring__center">
-          <span className="lunac-ring__text">{hasTotal ? percent : formatByteSize(downloaded)}</span>
+          <span className="lunac-ring__text">{centerText}</span>
           <button
             type="button"
             className="lunac-ring__toggle"
