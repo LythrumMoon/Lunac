@@ -34,7 +34,9 @@ import {
   CONTEXT_TAB,
   REVIEW_TAB,
   reorderPreviewTabs,
-  withSideChatTab,
+  sideChatTabId,
+  syncSideChatTabs,
+  withSideChatSessionTab,
   withComputerUseTab,
   withContextTab,
   withReviewTab,
@@ -151,6 +153,8 @@ export function visiblePreviewTabs(tabs: readonly PreviewTab[]): PreviewTab[] {
    subscribes to its running flag without re-creating a store each render. */
 const noopSubscribe = () => () => {};
 const sideChatRunningSnapshot = () => false;
+/** Empty-store fallback for the active side-chat session id (stable, no allocation). */
+const noSideChatSessionSnapshot = () => "";
 /** Empty session list for the no-side-chat store fallback (stable identity). */
 const sideChatSessionsSnapshot = () => EMPTY_SIDE_CHAT_SESSIONS;
 const EMPTY_SIDE_CHAT_SESSIONS: readonly UniversalSearchSideChat[] = [];
@@ -511,13 +515,14 @@ export interface PreviewSideChatRequest {
   text?: string;
   /** Bumps on every request so repeating the same excerpt still switches. */
   nonce?: number;
+  /** Session the request targets; defaults to the controller's active one. */
+  sessionId?: string;
 }
 
 export interface PreviewSideChatBinding {
   controller: SideChatController;
   onSend?: SideChatSender;
   onStop?: () => void;
-  onClear?: () => void;
   onSync?: () => boolean | void;
   /** Quote a side-chat answer back into the main composer. */
   onQuoteToMain?: (text: string) => void;
@@ -532,6 +537,10 @@ export interface PreviewSideChatBinding {
   sourceSessionId?: string;
   sourceSessionTitle?: string;
   onJumpToSource?: (sessionId: string) => void;
+  /** Token usage of the active side conversation (left usage segment). */
+  usageTokens?: number;
+  /** Context window limit of the side-chat model (right segment). */
+  contextLimit?: number;
 }
 
 /** Clipboard excerpt handed to the side chat: one quote block, capped. */
@@ -773,13 +782,11 @@ export function PreviewPanel({
           active: initialActiveTabId ?? WORKSPACE_TAB.id,
         }
       : stored ?? { tabs: [{ ...WORKSPACE_TAB }], active: WORKSPACE_TAB.id };
-    // 侧对话 is a first-class workspace tab: always present, never restored
-    // from storage on its own. 工作区 is only the empty-strip placeholder, so it
-    // never survives next to real tabs.
-    bootstrap.current = {
-      tabs: visiblePreviewTabs(sideChat ? withSideChatTab(base.tabs) : base.tabs),
-      active: base.active,
-    };
+    // 侧对话 Slice 2：每条侧对话会话在标签条里占自己的标签（标题 = 总结标题）。
+    // 旧版落盘的裸 `side-chat` 占位不自动展开；第一次打开会话时升级它。
+    // 工作区 is only the empty-strip placeholder, so it never survives next to
+    // real tabs.
+    bootstrap.current = { tabs: visiblePreviewTabs(base.tabs), active: base.active };
     if (!bootstrap.current.tabs.some((tab) => tab.id === bootstrap.current!.active)) {
       bootstrap.current.active = bootstrap.current.tabs[0]?.id ?? WORKSPACE_TAB.id;
     }
@@ -886,6 +893,25 @@ export function PreviewPanel({
     sideChatStore ? sideChatStore.subscribe : noopSubscribe,
     sideChatStore ? () => sideChatStore.getSnapshot().running : sideChatRunningSnapshot,
   );
+  /** Active side-chat session id: the strip keys its tabs and running flag on it. */
+  const sideChatActiveSession = useSyncExternalStore(
+    sideChatStore ? sideChatStore.subscribe : noopSubscribe,
+    sideChatStore ? () => sideChatStore.getSnapshot().activeSessionId : noSideChatSessionSnapshot,
+  );
+
+  /** Keep every side-chat tab's title in step with its session summary. */
+  useEffect(() => {
+    if (!sideChatStore) {
+      return;
+    }
+    setTabs((current) => {
+      const next = syncSideChatTabs(current, sideChatSessions);
+      if (next.length === current.length && next.every((tab, i) => tab === current[i])) {
+        return current;
+      }
+      return next.length > 0 ? next : current;
+    });
+  }, [sideChatStore, sideChatSessions]);
 
   if (!visible) {
     return null;
@@ -894,6 +920,8 @@ export function PreviewPanel({
   const terminalVisible = terminalOpen && terminalTabs.length > 0;
   const activeTab = tabs.find((tab) => tab.id === activeId) ?? tabs[0] ?? { ...WORKSPACE_TAB };
   const sideChatOpen = Boolean(sideChat) && activeTab.kind === "side-chat";
+  /** 标签页上这条侧对话标签对应的会话 id（`target` 里存的就是它）。 */
+  const sideChatTabSessionId = sideChatOpen ? activeTab.target ?? "" : "";
   const computerUseActive = activeTab.kind === "computer-use";
   /**
    * Tabs whose work continues in the background. The strip only shows the
@@ -904,7 +932,9 @@ export function PreviewPanel({
     ...cacheableToolTabs
       .filter((tab) => tab.kind === "computer-use" && computerUseBusy)
       .map((tab) => tab.id),
-    ...(sideChatRunning ? [SIDE_CHAT_TAB.id] : []),
+    ...(sideChatRunning && sideChatActiveSession
+      ? [sideChatTabId(sideChatActiveSession)]
+      : []),
   ];
   /** The active tab is one of the cached tools: its body lives in the cache. */
   const activeCachedTool = cacheableToolTabs.some((tab) => tab.id === activeTab.id);
@@ -995,13 +1025,32 @@ export function PreviewPanel({
    * Opens the 侧对话 tab with the caller's excerpt prefilled. The request is
    * a copy of the selection (not a counter) so two identical picks still fire.
    */
-  const openSideChat = (request?: { text?: string; nonce?: number }) => {
+  /**
+   * Opens the 侧对话 tab of one session (default: the active one). The tab is
+   * keyed by session id and titled after the session summary, so several side
+   * conversations live side by side in the strip instead of one shared tab.
+   */
+  const openSideChat = (request?: { text?: string; nonce?: number; sessionId?: string }) => {
     const text = request?.text?.trim();
     if (text) {
       setSideChatPending(text);
     }
-    setTabs((current) => visiblePreviewTabs(withSideChatTab(current)));
-    setActiveId(SIDE_CHAT_TAB.id);
+    const store = sideChat?.controller;
+    if (request?.sessionId) {
+      store?.selectSession(request.sessionId);
+    }
+    const sessionId = request?.sessionId || store?.getSnapshot().activeSessionId || "";
+    if (!sessionId) {
+      return;
+    }
+    const session = store?.getSnapshot().sessions.find((item) => item.id === sessionId) ?? {
+      id: sessionId,
+      title: SIDE_CHAT_TAB.title,
+    };
+    setTabs((current) =>
+      visiblePreviewTabs(withSideChatSessionTab(current, session)),
+    );
+    setActiveId(sideChatTabId(sessionId));
   };
 
   /**
@@ -1478,8 +1527,7 @@ export function PreviewPanel({
 
   const handleSearchSelect = (item: UniversalSearchItem) => {
     if (item.source === "side-chat" && item.sideChatId) {
-      sideChat?.controller.selectSession(item.sideChatId);
-      openSideChat();
+      openSideChat({ sessionId: item.sideChatId });
       return;
     }
     if (item.source === "session" && item.sessionId) {
@@ -1742,7 +1790,7 @@ export function PreviewPanel({
           break;
         case "side-chat":
           if (sideChatOpen) {
-            closeTab(SIDE_CHAT_TAB.id);
+            closeTab(activeTab.id);
           } else {
             openSideChat();
           }
@@ -1912,6 +1960,11 @@ export function PreviewPanel({
               tabs={visiblePreviewTabs(tabs)}
               activeTabId={activeId}
               onSelect={(id) => {
+                // 侧对话标签点开时同时把 controller 指向那条会话，标题/消息/模型跟着它。
+                const picked = tabs.find((tab) => tab.id === id);
+                if (picked?.kind === "side-chat" && picked.target) {
+                  sideChat?.controller.selectSession(picked.target);
+                }
                 setActiveId(id);
               }}
               onClose={closeTab}
@@ -1934,10 +1987,11 @@ export function PreviewPanel({
             >
               {sideChatOpen && sideChat ? (
                 <SideChatDrawer
+                  /* key 绑到会话上：切标签即重挂草稿/引用/弹层，不会串会话。 */
+                  key={sideChatTabSessionId || "side-chat"}
                   controller={sideChat.controller}
                   onSend={sideChat.onSend}
                   onStop={sideChat.onStop}
-                  onClear={sideChat.onClear}
                   onSync={sideChat.onSync}
                   onQuoteToMain={sideChat.onQuoteToMain}
                   models={sideChat.models}
@@ -1945,6 +1999,8 @@ export function PreviewPanel({
                   sourceSessionId={sideChat.sourceSessionId}
                   sourceSessionTitle={sideChat.sourceSessionTitle}
                   onJumpToSource={sideChat.onJumpToSource}
+                  usageTokens={sideChat.usageTokens}
+                  contextLimit={sideChat.contextLimit}
                   pending={sideChatPending ?? sideChat.pending ?? null}
                   onPendingConsumed={() => {
                     setSideChatPending(null);

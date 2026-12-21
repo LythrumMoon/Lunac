@@ -2971,7 +2971,7 @@ button {
   background: var(--lunac-surface);
 }
 
-/* Inside the Preview `渚у璇漙 tab the drawer is the tab, not a fixed-width
+/* Inside the Preview `侧对话` tab the drawer is the tab, not a fixed-width
    column: it fills the pane edge to edge and never clips its own tools. */
 .lunac-side-chat--tab {
   flex: 1 1 auto;
@@ -2986,99 +2986,61 @@ button {
 
 .lunac-side-chat__header {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 8px;
-  min-height: 40px;
-  padding: 8px 8px 6px 10px;
+  min-height: 36px;
+  padding: 6px 8px 6px 10px;
   border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
 }
 
 .lunac-side-chat__head {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: center;
   flex: 1 1 auto;
   min-width: 0;
 }
 
-.lunac-side-chat__heading-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
+/* 左上角只剩一枚胶囊式标题下拉（标题 + 往期侧对话历史），不再有来源标签。 */
+.lunac-side-chat__session-menu {
+  position: relative;
   min-width: 0;
+  max-width: 100%;
 }
 
-.lunac-side-chat__source {
+.lunac-side-chat__session-pill {
   display: inline-flex;
   align-items: center;
-  align-self: flex-start;
-  gap: 4px;
-  width: fit-content;
+  gap: 5px;
   max-width: 100%;
-  padding: 1px 6px 1px 5px;
-  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.35);
+  height: 24px;
+  padding: 0 8px 0 10px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.28);
   border-radius: 999px;
-  background: rgba(var(--lunac-accent-rgb), 0.1);
-  color: var(--lunac-accent);
-  font-size: 10px;
-  line-height: 1.5;
-  text-align: left;
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text);
+  font-size: 11.5px;
+  line-height: 1;
   cursor: pointer;
+  transition: background-color var(--lunac-motion-fast) var(--lunac-ease-out),
+    border-color var(--lunac-motion-fast) var(--lunac-ease-out);
 }
 
-.lunac-side-chat__source > span {
+.lunac-side-chat__session-pill:hover,
+.lunac-side-chat__session-pill[aria-expanded="true"] {
+  border-color: var(--lunac-accent);
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+}
+
+.lunac-side-chat__session-title {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.lunac-side-chat__source--plain {
-  align-self: flex-start;
-  width: fit-content;
-  max-width: 100%;
-  border-color: var(--lunac-border);
-  background: transparent;
-  color: var(--lunac-text-muted);
-  cursor: default;
-}
-
-.lunac-side-chat__source:hover {
-  background: rgba(var(--lunac-accent-rgb), 0.18);
-}
-
-.lunac-side-chat__source-icon {
+.lunac-side-chat__caret {
   flex: none;
-}
-
-.lunac-side-chat__heading {
-  margin: 0;
-  overflow: hidden;
-  color: var(--lunac-text);
-  font-size: 12.5px;
-  font-weight: 600;
-  line-height: 1.35;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.lunac-side-chat__switch {
-  position: relative;
-  flex: none;
-}
-
-.lunac-side-chat__switch-button {
-  padding: 1px 6px;
-  border: var(--lunac-border-width) solid var(--lunac-border);
-  border-radius: 999px;
-  background: transparent;
   color: var(--lunac-text-muted);
-  font-size: 10px;
-  cursor: pointer;
-}
-
-.lunac-side-chat__switch-button:hover {
-  color: var(--lunac-text);
 }
 
 .lunac-side-chat__tools {
@@ -3091,6 +3053,9 @@ button {
 }
 
 .lunac-side-chat__tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   padding: 2px 5px;
   border: 0;
   border-radius: 4px;
@@ -3100,10 +3065,19 @@ button {
   cursor: pointer;
 }
 
-.lunac-side-chat__tool:hover,
-.lunac-side-chat__tool[aria-pressed="true"] {
+.lunac-side-chat__tool:hover {
   background: rgba(var(--lunac-accent-rgb), 0.12);
   color: var(--lunac-text);
+}
+
+/* 轻量 `×` 关闭：只在外部传入 `onClose` 时出现。 */
+.lunac-side-chat__tool--close {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 999px;
+  font-size: 12px;
+  line-height: 1;
 }
 
 .lunac-side-chat__error {
@@ -3213,28 +3187,6 @@ button {
   color: var(--lunac-text-muted);
 }
 
-/* 输入区上方的极简状态条：同步状态 + 轮次/字符估算。 */
-.lunac-side-chat__context-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 4px 10px;
-  border-top: var(--lunac-border-width) solid var(--lunac-divider);
-  color: var(--lunac-text-muted);
-  font-size: 10px;
-  line-height: 1.5;
-}
-
-.lunac-side-chat__context-sync[data-on="true"] {
-  color: var(--lunac-accent);
-}
-
-.lunac-side-chat__context-stat {
-  flex: none;
-  color: var(--lunac-text-dim);
-}
-
 .lunac-side-chat__quote {
   border: 0;
   background: transparent;
@@ -3249,13 +3201,13 @@ button {
 }
 
 /* Same rounded composer card as the main chat: one bordered surface holding
-   the textarea and the send/stop affordance, so the side tab reads as the
-   same product rather than a bare input strip. */
+   the textarea, the dual usage bar and the toolbar. Kept compact (about half
+   the main composer's height) since the side tab is a narrow column. */
 .lunac-side-chat__composer {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 6px 6px 6px 8px;
+  padding: 6px 8px;
   border: var(--lunac-border-width) solid var(--lunac-border);
   border-radius: 10px;
   background: var(--lunac-surface-raised);
@@ -3266,35 +3218,106 @@ button {
   border-color: rgba(var(--lunac-accent-rgb), 0.55);
 }
 
-.lunac-side-chat__composer-row {
+/* 引用来源：主对话同款代码蓝内联 `@` 芯片，贴在输入区顶部。 */
+.lunac-side-chat__refs {
   display: flex;
-  align-items: flex-end;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 4px;
   min-width: 0;
+}
+
+.lunac-side-chat__ref-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 1px 4px 1px 6px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.35);
+  border-radius: 5px;
+  background: rgba(var(--lunac-accent-rgb), 0.1);
+  color: var(--lunac-accent);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.lunac-side-chat__ref-at {
+  flex: none;
+  font-family: Consolas, "Courier New", monospace;
+  font-weight: 600;
+}
+
+.lunac-side-chat__ref-body {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+}
+
+.lunac-side-chat__ref-title {
+  flex: none;
+  max-width: 42%;
+  overflow: hidden;
+  color: var(--lunac-accent);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-side-chat__ref-excerpt {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--lunac-text-dim);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-side-chat__ref-jump {
+  flex: none;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--lunac-accent);
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.75;
+}
+
+.lunac-side-chat__ref-jump:hover {
+  opacity: 1;
+  text-decoration: underline;
+}
+
+.lunac-side-chat__ref-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--lunac-accent);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.6;
+}
+
+.lunac-side-chat__ref-remove:hover {
+  opacity: 1;
 }
 
 .lunac-side-chat__file-input {
   display: none;
 }
 
-.lunac-side-chat__attach {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
-  height: 26px;
-  flex: none;
-  padding: 0;
-  border: var(--lunac-border-width) solid var(--lunac-border);
-  border-radius: 8px;
-  background: transparent;
-  color: var(--lunac-text-muted);
-  cursor: pointer;
-}
-
-.lunac-side-chat__attach:hover {
-  border-color: rgba(var(--lunac-accent-rgb), 0.45);
-  color: var(--lunac-text);
+/* 双段用量条直接复用主对话 `.lunac-input-card__dualslot`；侧对话只有左右
+   两段，所以把三栏栅格换成等宽两栏。 */
+.lunac-side-chat__usage {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  column-gap: 10px;
+  min-height: 18px;
 }
 
 .lunac-side-chat__attachments {
@@ -3340,6 +3363,56 @@ button {
   color: var(--lunac-danger);
 }
 
+/* 底部工具栏：与主对话 `.lunac-input-card__toolbar` 同一套图标按钮语言。 */
+.lunac-side-chat__composer-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.lunac-side-chat__icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  cursor: pointer;
+  transition: background-color var(--lunac-motion-fast) var(--lunac-ease-out),
+    color var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-side-chat__icon-button:hover {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
+/* 同步主上下文开启时高亮主色调（`aria-pressed` 与 `data-active` 双写）。 */
+.lunac-side-chat__icon-button[data-active="true"],
+.lunac-side-chat__icon-button[aria-pressed="true"] {
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-accent);
+}
+
+.lunac-side-chat__icon-button:focus-visible {
+  outline: 1px solid rgba(var(--lunac-accent-rgb), 0.65);
+  outline-offset: 1px;
+}
+
+.lunac-side-chat__glyph {
+  flex: none;
+}
+
+.lunac-side-chat__spacer {
+  flex: 1;
+}
+
 /* 独立模型选择器：自定义按钮 + 向上弹层（原生 select 在透明窗口里不渲染）。 */
 .lunac-side-chat__model {
   position: relative;
@@ -3355,10 +3428,10 @@ button {
   height: 26px;
   padding: 0 8px;
   border: var(--lunac-border-width) solid var(--lunac-border);
-  border-radius: 8px;
-  background: transparent;
-  color: var(--lunac-text-muted);
-  font-size: 10.5px;
+  border-radius: 6px;
+  background: var(--lunac-surface);
+  color: var(--lunac-text-dim);
+  font-size: 11px;
   cursor: pointer;
 }
 
@@ -3388,6 +3461,16 @@ button {
   border-radius: 8px;
   background: var(--lunac-surface-raised);
   box-shadow: 0 8px 20px rgba(var(--lunac-accent-rgb), 0.08);
+}
+
+/* 左上角标题下拉向下展开（模型菜单仍向上弹）。 */
+.lunac-side-chat__menu--down {
+  top: calc(100% + 4px);
+  bottom: auto;
+  right: auto;
+  left: 0;
+  min-width: 190px;
+  max-width: 260px;
 }
 
 .lunac-side-chat__option {
@@ -3427,8 +3510,8 @@ button {
 }
 
 .lunac-side-chat__input {
-  flex: 1;
   min-width: 0;
+  max-height: 96px;
   padding: 2px 0;
   border: 0;
   outline: none;
@@ -3444,37 +3527,35 @@ button {
   color: var(--lunac-text-muted);
 }
 
-.lunac-side-chat__send,
-.lunac-side-chat__stop {
+/* 圆形发送 / 停止：复刻主对话 `.lunac-icon-submit` 的 30px 圆按钮。 */
+.lunac-side-chat__icon-submit {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  height: 28px;
-  padding: 0 10px;
+  width: 30px;
+  height: 30px;
   flex: none;
-  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.45);
-  border-radius: 8px;
-  background: rgba(var(--lunac-accent-rgb), 0.16);
-  color: var(--lunac-text);
-  font-size: 11.5px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
   cursor: pointer;
+  transition: background-color var(--lunac-motion-fast) var(--lunac-ease-out);
 }
 
-.lunac-side-chat__send:hover:not(:disabled) {
-  border-color: rgba(var(--lunac-accent-rgb), 0.7);
-  background: rgba(var(--lunac-accent-rgb), 0.26);
+.lunac-side-chat__send {
+  background: var(--lunac-text);
+  color: var(--lunac-surface-sunken);
 }
 
 .lunac-side-chat__send:disabled {
-  opacity: 0.45;
+  background: rgba(var(--lunac-white-rgb), 0.08);
+  color: rgba(var(--lunac-white-rgb), 0.35);
   cursor: default;
 }
 
 .lunac-side-chat__stop {
-  border-color: rgba(var(--lunac-danger-rgb), 0.5);
-  background: rgba(var(--lunac-danger-rgb), 0.14);
-  color: var(--lunac-danger);
+  background: rgba(var(--lunac-danger-rgb), 0.9);
+  color: var(--lunac-text);
 }
 
 /* 加载态呼吸点: three dots while the side slot streams, matching the main
@@ -3484,7 +3565,7 @@ button {
   align-items: center;
   gap: 3px;
   flex: none;
-  padding: 0 2px 8px 0;
+  padding: 0 2px;
   color: var(--lunac-accent);
 }
 

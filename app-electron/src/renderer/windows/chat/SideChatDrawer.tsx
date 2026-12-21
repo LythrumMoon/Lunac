@@ -13,7 +13,14 @@
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
+import {
+  CONTEXT_CAPSULE_LABEL,
+  DEFAULT_CONTEXT_LIMIT,
+  USAGE_CAPSULE_LABEL,
+  formatTokenCount,
+} from "./ChatInputCard";
 import { ChatMarkdown } from "./ChatMarkdown";
+import { clipSessionTitle, sessionTopicFor, stripAttachmentNoise } from "./SessionSidebar";
 
 export interface SideChatAttachment {
   id: string;
@@ -115,13 +122,61 @@ function safeHead(text: string, maxUnits: number): string {
   return `${text.slice(0, end)}…`;
 }
 
-/** First message → session title (24 chars, single line). */
+/**
+ * First message → session title. Reuses the main-chat local summary rules
+ * (`stripAttachmentNoise` + `sessionTopicFor` + 24-char clip) so a side title
+ * reads like a main-chat title instead of a raw slice of the prompt.
+ */
 export function sideChatTitle(text: string): string {
-  const flat = text.replace(/\s+/g, " ").trim();
+  const flat = stripAttachmentNoise(text ?? "");
   if (!flat) {
     return SIDE_CHAT_DEFAULT_TITLE;
   }
-  return safeHead(flat, SIDE_CHAT_TITLE_CHARS);
+  // 中文没有词间空格，所以整句子句就是摘要，不再取前几个 word。
+  const topic = sessionTopicFor(flat);
+  const clause = flat.split(/[。!?！？；;\n]|\.\s/)[0]?.trim() || flat;
+  const words = clause.split(/\s+/);
+  const subject = clipSessionTitle(
+    words.length > 1 ? words.slice(0, 4).join(" ") : clause,
+    SIDE_CHAT_TITLE_CHARS,
+  );
+  // 关键词已经在主题里就不再叠一层前缀（主对话同一条规则）。
+  if (!topic || !subject || subject.includes(topic)) {
+    return subject || SIDE_CHAT_DEFAULT_TITLE;
+  }
+  return clipSessionTitle(`${topic} · ${subject}`, SIDE_CHAT_TITLE_CHARS) || SIDE_CHAT_DEFAULT_TITLE;
+}
+
+/**
+ * Whole-session title: every user turn contributes a keyword, and the first
+ * crisp clause is the subject. Falls back to the default title before the
+ * first message.
+ */
+function sideChatSessionTitle(messages: readonly SideChatMessage[]): string {
+  const questions = messages
+    .filter((message) => message.mine)
+    .map((message) => stripAttachmentNoise(message.text))
+    .filter((text) => text.length > 0);
+  if (questions.length === 0) {
+    return SIDE_CHAT_DEFAULT_TITLE;
+  }
+  const topics: string[] = [];
+  for (const question of questions) {
+    const topic = sessionTopicFor(question);
+    if (topic && !topics.includes(topic)) {
+      topics.push(topic);
+    }
+  }
+  const subject =
+    clipSessionTitle(questions[0].split(/[。!?！？；;\n]|\.\s/)[0]?.trim() || questions[0]) || "";
+  // 只补主题里还没有的关键词，不把已经说清楚的主题换掉。
+  const extra = topics.filter((topic) => !subject.includes(topic));
+  if (extra.length === 0) {
+    return subject || SIDE_CHAT_DEFAULT_TITLE;
+  }
+  return (
+    clipSessionTitle(`${extra.slice(0, 2).join(" · ")} · ${subject}`) || SIDE_CHAT_DEFAULT_TITLE
+  );
 }
 
 function normalizeMessages(raw: unknown): SideChatMessage[] {
@@ -314,6 +369,8 @@ export class SideChatController {
   private error: string | null = null;
   private syncFlag = true;
   private contextSynced = false;
+  /** Sessions whose title came from the user: auto-summary never overwrites it. */
+  private readonly lockedTitles = new Set<string>();
   private readonly listeners = new Set<() => void>();
   private snapshot: SideChatSnapshot;
   private sender: SideChatSender | null;
@@ -403,6 +460,9 @@ export class SideChatController {
       sourceSessionTitle: opts.sourceSessionTitle,
       modelId: opts.modelId,
     });
+    if (opts.title?.trim()) {
+      this.lockedTitles.add(session.id);
+    }
     this.sessions = [session, ...this.sessions].slice(0, SIDE_CHAT_MAX_SESSIONS);
     this.activeId = session.id;
     this.persist();
@@ -503,8 +563,11 @@ export class SideChatController {
         ...(files ? { attachments: files } : {}),
       },
     ];
-    // 首条消息截取前 24 字作为会话标题。
-    if (session.messages.length === 1 || session.title === SIDE_CHAT_DEFAULT_TITLE) {
+    // 首条消息即总结标题（去附件噪音 + 意图关键词），与主对话标题规则一致。
+    if (
+      !this.lockedTitles.has(session.id) &&
+      (session.messages.length === 1 || session.title === SIDE_CHAT_DEFAULT_TITLE)
+    ) {
       session.title = sideChatTitle(body || files?.[0]?.name || "");
     }
     session.updatedAt = Date.now();
@@ -534,6 +597,11 @@ export class SideChatController {
     }
     const session = this.byId(this.pendingSessionId);
     if (session) {
+      // 回复落定后按整段对话重算一次标题（主题可能比首条提问更清楚）。
+      const summarized = sideChatSessionTitle(session.messages);
+      if (summarized && !this.lockedTitles.has(session.id)) {
+        session.title = summarized;
+      }
       session.updatedAt = Date.now();
     }
     this.pendingSessionId = null;
@@ -554,6 +622,8 @@ export class SideChatController {
     session.messages = [];
     session.title = SIDE_CHAT_DEFAULT_TITLE;
     session.updatedAt = Date.now();
+    // 清空后标题回到默认，自动总结重新可写。
+    this.lockedTitles.delete(session.id);
     if (this.pendingSessionId === session.id) {
       this.pendingSessionId = null;
       this.reply = "";
@@ -687,12 +757,12 @@ export interface SideChatDrawerProps {
   onClose?: () => void;
   onSend?: SideChatSender;
   onStop?: () => void;
-  onClear?: () => void;
   onSync?: () => boolean | void;
   onQuoteToMain?: (text: string) => void;
   /**
    * A selection excerpt from the chat capsule. It is prefilled into the input
-   * (never auto-sent) so the user can trim it or ask their own question.
+   * (never auto-sent) and pinned as an inline code-blue `@` reference chip
+   * above the input so the user can trim it or ask their own question.
    */
   pending?: string | null;
   onPendingConsumed?: () => void;
@@ -704,13 +774,17 @@ export interface SideChatDrawerProps {
   sourceSessionId?: string;
   sourceSessionTitle?: string;
   onJumpToSource?: (sessionId: string) => void;
+  /** Token usage of the active side conversation (left usage segment). */
+  usageTokens?: number;
+  /** Context window limit of the side-chat model (right segment). */
+  contextLimit?: number;
 }
 
-/** Small linear SVG used by the source pill (no emoji, no icon font). */
-function SourceIcon() {
+/** Caret of the session dropdown/capsule (linear SVG, no emoji, no icon font). */
+function ChevronDownIcon() {
   return (
     <svg
-      className="lunac-side-chat__source-icon"
+      className="lunac-side-chat__caret"
       viewBox="0 0 12 12"
       width="10"
       height="10"
@@ -718,13 +792,87 @@ function SourceIcon() {
       focusable="false"
     >
       <path
-        d="M4.6 2.4H2.6v7h7V7.4M6.4 2.4h3.2v3.2M9.4 2.6 5.2 6.8"
+        d="M2.6 4.4 6 7.8l3.4-3.4"
         fill="none"
         stroke="currentColor"
-        strokeWidth="1.1"
+        strokeWidth="1.2"
         strokeLinecap="round"
         strokeLinejoin="round"
       />
+    </svg>
+  );
+}
+
+/** Ring + arrow of the `同步主上下文` toggle (off state). */
+function SyncIcon() {
+  return (
+    <svg
+      className="lunac-side-chat__glyph"
+      viewBox="0 0 24 24"
+      width="14"
+      height="14"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path d="M20 11a8 8 0 0 0-13.7-4.3L4 9" />
+      <path d="M4 5v4h4" />
+      <path d="M4 13a8 8 0 0 0 13.7 4.3L20 15" />
+      <path d="M20 19v-4h-4" />
+    </svg>
+  );
+}
+
+/** Plus of `添加附件`, same glyph family as the main composer. */
+function PlusIcon() {
+  return (
+    <svg
+      className="lunac-side-chat__glyph"
+      viewBox="0 0 24 24"
+      width="15"
+      height="15"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path d="M12 5v14" />
+      <path d="M5 12h14" />
+    </svg>
+  );
+}
+
+/** Round send button glyph, identical to the main composer's. */
+function SendIcon() {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.3"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path d="M12 19V5M5 12l7-7 7 7" />
+    </svg>
+  );
+}
+
+/** Round stop button glyph, identical to the main composer's. */
+function StopIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <rect x="5" y="5" width="14" height="14" rx="2.5" />
     </svg>
   );
 }
@@ -781,12 +929,23 @@ function readFileAttachment(file: File, index: number): SideChatAttachment {
   return attachment;
 }
 
+/** Compact `HH:MM` stamp for a side-chat history row (no timezone machinery). */
+function sessionTime(timestamp: number): string {
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) {
+    return "";
+  }
+  const pad = (value: number) => value.toString().padStart(2, "0");
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(
+    date.getMinutes(),
+  )}`;
+}
+
 export function SideChatDrawer({
   controller,
   onClose,
   onSend,
   onStop,
-  onClear,
   onSync,
   onQuoteToMain,
   pending,
@@ -796,12 +955,21 @@ export function SideChatDrawer({
   sourceSessionId,
   sourceSessionTitle,
   onJumpToSource,
+  usageTokens,
+  contextLimit,
 }: SideChatDrawerProps) {
   const snapshot = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<SideChatAttachment[]>([]);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
+  /**
+   * Inline `@` reference chip sitting above the input. Seeded from the main
+   * chat's quote and removable with its borderless `×`.
+   */
+  const [reference, setReference] = useState<{ title: string; excerpt: string } | null>(null);
+  /** 左侧用量段的水位：本会话里见过的最大窗口占用（只增不减）。 */
+  const [usagePeak, setUsagePeak] = useState(0);
   const consumed = useRef<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -838,7 +1006,10 @@ export function SideChatDrawer({
     }
     consumed.current = pending;
     setInput((current) => (current.trim() ? `${current}\n${pending}` : pending));
+    const title = snapshot.sourceSessionTitle || sourceSessionTitle || "主对话";
+    setReference({ title, excerpt: pending.replace(/\s+/g, " ").trim() });
     onPendingConsumed?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pending, onPendingConsumed]);
 
   useEffect(() => {
@@ -848,6 +1019,14 @@ export function SideChatDrawer({
     }
   }, [snapshot.messages.length, snapshot.busy]);
 
+  useEffect(() => {
+    const used = Math.max(0, Math.trunc(usageTokens ?? 0));
+    if (used <= 0) {
+      return;
+    }
+    setUsagePeak((peak) => Math.max(peak, used));
+  }, [usageTokens]);
+
   const send = () => {
     const text = input.trim();
     if (!text && attachments.length === 0) {
@@ -856,6 +1035,7 @@ export function SideChatDrawer({
     if (controller.send(text, onSend, attachments)) {
       setInput("");
       setAttachments([]);
+      setReference(null);
     }
   };
 
@@ -867,17 +1047,24 @@ export function SideChatDrawer({
     setAttachments((current) => [...current, ...picked]);
   };
 
-  const resolvedSourceTitle = snapshot.sourceSessionTitle || sourceSessionTitle || "";
   const resolvedSourceId = snapshot.sourceSessionId || sourceSessionId || "";
-  const canJumpToSource = Boolean(resolvedSourceId && onJumpToSource);
 
   const effectiveModelId = snapshot.modelId || defaultModelId || "";
   const effectiveModel = (models ?? []).find((model) => model.id === effectiveModelId);
   const modelLabel = effectiveModel?.name || effectiveModelId || "默认模型";
 
-  const rounds = snapshot.messages.filter((message) => message.mine).length;
-  const chars = snapshot.messages.reduce((sum, message) => sum + message.text.length, 0);
-  const charLabel = chars >= 1000 ? `约 ${(chars / 1000).toFixed(1)}k chars` : `约 ${chars} chars`;
+  // 用量 / 上下文双段：没有上报时如实显示 0，而不是编一个估算值。
+  const usedTokens = Math.max(0, Math.trunc(usageTokens ?? 0));
+  const windowLimit = Math.max(1, Math.trunc(contextLimit ?? DEFAULT_CONTEXT_LIMIT));
+  // 上下文段是「此刻」的窗口占用，用量段是「本次会话」的峰值：主对话里两者
+  // 也走两条轨道，侧对话没有 turn 级上报，所以左段取见过的最大值。
+  const usageTokensUsed = Math.max(usagePeak, usedTokens);
+  const contextUsed = Math.min(usedTokens, windowLimit);
+  const contextPercent = Math.max(0, Math.min(100, Math.round((contextUsed / windowLimit) * 100)));
+  const usagePercent = Math.max(
+    0,
+    Math.min(100, Math.round((usageTokensUsed / windowLimit) * 100)),
+  );
 
   const sessions = snapshot.sessions;
 
@@ -888,119 +1075,60 @@ export function SideChatDrawer({
       aria-label="侧对话"
     >
       <header className="lunac-side-chat__header">
+        {/* 左上角只有一枚胶囊式标题下拉：当前侧对话标题 + 往期侧对话历史。 */}
         <div className="lunac-side-chat__head">
-          {resolvedSourceTitle ? (
-            canJumpToSource ? (
-              <button
-                type="button"
-                className="lunac-side-chat__source"
-                title={`回到主会话：${resolvedSourceTitle}`}
-                onClick={() => onJumpToSource?.(resolvedSourceId)}
+          <div className="lunac-side-chat__session-menu">
+            <button
+              type="button"
+              className="lunac-side-chat__session-pill"
+              aria-label="切换侧对话"
+              aria-haspopup="listbox"
+              aria-expanded={sessionMenuOpen}
+              title={`侧对话：${snapshot.title}`}
+              onClick={() => {
+                setModelMenuOpen(false);
+                setSessionMenuOpen((open) => !open);
+              }}
+            >
+              <span className="lunac-side-chat__session-title">{snapshot.title}</span>
+              <ChevronDownIcon />
+            </button>
+            {sessionMenuOpen ? (
+              <div
+                className="lunac-side-chat__menu lunac-side-chat__menu--down"
+                role="listbox"
+                aria-label="侧对话历史"
               >
-                <SourceIcon />
-                <span>引用自：{resolvedSourceTitle}</span>
-              </button>
-            ) : (
-              <span className="lunac-side-chat__source">
-                <SourceIcon />
-                <span>引用自：{resolvedSourceTitle}</span>
-              </span>
-            )
-          ) : (
-            <span className="lunac-side-chat__source lunac-side-chat__source--plain">
-              <SourceIcon />
-              <span>独立侧对话</span>
-            </span>
-          )}
-          <div className="lunac-side-chat__heading-row">
-            <h2 className="lunac-side-chat__heading" title={snapshot.title}>
-              {snapshot.title}
-            </h2>
-            {sessions.length > 1 ? (
-              <div className="lunac-side-chat__switch">
-                <button
-                  type="button"
-                  className="lunac-side-chat__switch-button"
-                  aria-label="切换侧对话"
-                  aria-haspopup="listbox"
-                  aria-expanded={sessionMenuOpen}
-                  onClick={() => {
-                    setModelMenuOpen(false);
-                    setSessionMenuOpen((open) => !open);
-                  }}
-                >
-                  {sessions.length} 个
-                </button>
-                {sessionMenuOpen ? (
-                  <div className="lunac-side-chat__menu" role="listbox" aria-label="侧对话会话">
-                    {sessions.map((session) => (
-                      <div
-                        key={session.id}
-                        role="option"
-                        aria-selected={session.id === snapshot.activeSessionId}
-                        className="lunac-side-chat__option"
-                        onClick={() => {
-                          controller.selectSession(session.id);
-                          setSessionMenuOpen(false);
-                        }}
-                      >
-                        <span className="lunac-side-chat__option-name">{session.title}</span>
-                        {session.sourceSessionTitle ? (
-                          <span className="lunac-side-chat__option-hint">
-                            {session.sourceSessionTitle}
-                          </span>
-                        ) : null}
-                      </div>
-                    ))}
+                {sessions.map((session) => (
+                  <div
+                    key={session.id}
+                    role="option"
+                    aria-selected={session.id === snapshot.activeSessionId}
+                    className="lunac-side-chat__option"
+                    onClick={() => {
+                      controller.selectSession(session.id);
+                      setSessionMenuOpen(false);
+                    }}
+                  >
+                    <span className="lunac-side-chat__option-name">{session.title}</span>
+                    <span className="lunac-side-chat__option-hint">
+                      {session.sourceSessionTitle
+                        ? `${session.sourceSessionTitle} · ${sessionTime(session.updatedAt)}`
+                        : sessionTime(session.updatedAt)}
+                    </span>
                   </div>
-                ) : null}
+                ))}
               </div>
             ) : null}
           </div>
         </div>
         <div className="lunac-side-chat__tools">
-          <button
-            type="button"
-            className="lunac-side-chat__tool"
-            aria-pressed={snapshot.syncMainContext}
-            aria-label="同步主上下文"
-            onClick={() => {
-              controller.setSyncMainContext(!snapshot.syncMainContext);
-              if (!snapshot.syncMainContext) {
-                onSync?.();
-              }
-            }}
-          >
-            同步主上下文
-          </button>
-          <button
-            type="button"
-            className="lunac-side-chat__tool"
-            aria-label="新建侧对话"
-            onClick={() => {
-              controller.createSession({
-                ...(resolvedSourceId ? { sourceSessionId: resolvedSourceId } : {}),
-                ...(resolvedSourceTitle ? { sourceSessionTitle: resolvedSourceTitle } : {}),
-              });
-            }}
-          >
-            新建
-          </button>
-          <button
-            type="button"
-            className="lunac-side-chat__tool"
-            onClick={() => {
-              controller.clear();
-              onClear?.();
-            }}
-          >
-            清空
-          </button>
           {onClose ? (
             <button
               type="button"
-              className="lunac-side-chat__tool"
+              className="lunac-side-chat__tool lunac-side-chat__tool--close"
               aria-label="关闭侧对话"
+              title="关闭"
               onClick={() => onClose?.()}
             >
               ×
@@ -1060,20 +1188,6 @@ export function SideChatDrawer({
         )}
       </div>
 
-      <div className="lunac-side-chat__context-bar">
-        <span
-          className="lunac-side-chat__context-sync"
-          data-on={snapshot.syncMainContext ? "true" : "false"}
-        >
-          {snapshot.syncMainContext
-            ? `已同步主上下文 · ${snapshot.mainContextCount} 条`
-            : "独立侧对话"}
-        </span>
-        <span className="lunac-side-chat__context-stat">
-          {rounds} 轮 · {charLabel}
-        </span>
-      </div>
-
       <footer className="lunac-side-chat__footer">
         <div className="lunac-side-chat__composer">
           <input
@@ -1088,6 +1202,40 @@ export function SideChatDrawer({
               event.target.value = "";
             }}
           />
+          {/* 引用来源在对话框内渲染：主对话同款代码蓝内联 `@` 芯片。 */}
+          {reference ? (
+            <div className="lunac-side-chat__refs">
+              <span className="lunac-side-chat__ref-chip" data-testid="side-chat-quote-chip">
+                <span className="lunac-side-chat__ref-at" aria-hidden="true">
+                  @
+                </span>
+                <span className="lunac-side-chat__ref-body">
+                  <span className="lunac-side-chat__ref-title">{reference.title}</span>
+                  <span className="lunac-side-chat__ref-excerpt">{reference.excerpt}</span>
+                </span>
+                {resolvedSourceId && onJumpToSource ? (
+                  <button
+                    type="button"
+                    className="lunac-side-chat__ref-jump"
+                    aria-label="跳回原主会话"
+                    title="跳回原主会话"
+                    onClick={() => onJumpToSource(resolvedSourceId)}
+                  >
+                    跳转
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="lunac-side-chat__ref-remove"
+                  aria-label="移除引用"
+                  title="移除引用"
+                  onClick={() => setReference(null)}
+                >
+                  ×
+                </button>
+              </span>
+            </div>
+          ) : null}
           {attachments.length > 0 ? (
             <div className="lunac-side-chat__attachments">
               {attachments.map((file) => (
@@ -1112,38 +1260,92 @@ export function SideChatDrawer({
               ))}
             </div>
           ) : null}
+          <textarea
+            className="lunac-side-chat__input"
+            aria-label="侧对话输入"
+            rows={2}
+            value={input}
+            placeholder="问点什么，回车发送"
+            onChange={(event) => setInput(event.target.value)}
+            onPaste={(event) => {
+              const files = event.clipboardData?.files;
+              if (files && files.length > 0) {
+                event.preventDefault();
+                addFiles(files);
+              }
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey) {
+                event.preventDefault();
+                if (!snapshot.busy) {
+                  send();
+                }
+              }
+            }}
+          />
+
+          {/* 双段用量 / 上下文：直接复用主对话同一套 token 与样式类。 */}
+          <div
+            className="lunac-input-card__dualslot lunac-side-chat__usage"
+            data-testid="side-chat-usage-bar"
+          >
+            <div className="lunac-input-card__slot lunac-input-card__slot--left">
+              <span className="lunac-input-card__usage-capsule">{USAGE_CAPSULE_LABEL}</span>
+              <div
+                className="lunac-input-card__usage-track"
+                role="progressbar"
+                aria-label="Token 用量"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={usagePercent}
+              >
+                <span
+                  className="lunac-input-card__usage-fill"
+                  style={{ width: `${usagePercent}%` }}
+                />
+              </div>
+              <span className="lunac-input-card__usage-percent">{usagePercent}%</span>
+              <span className="lunac-input-card__usage-count">
+                {formatTokenCount(usageTokensUsed)}
+              </span>
+            </div>
+            <div className="lunac-input-card__slot lunac-input-card__slot--right">
+              <span className="lunac-input-card__usage-count">
+                {formatTokenCount(contextUsed)}
+                <span className="lunac-input-card__usage-limit">
+                  {" / "}
+                  {formatTokenCount(windowLimit)}
+                </span>
+              </span>
+              <div
+                className="lunac-input-card__usage-track"
+                role="progressbar"
+                aria-label="上下文占用"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={contextPercent}
+              >
+                <span
+                  className="lunac-input-card__usage-fill"
+                  style={{ width: `${contextPercent}%` }}
+                />
+              </div>
+              <span className="lunac-input-card__usage-percent">{contextPercent}%</span>
+              <span className="lunac-input-card__usage-capsule">{CONTEXT_CAPSULE_LABEL}</span>
+            </div>
+          </div>
+
           <div className="lunac-side-chat__composer-row">
             <button
               type="button"
-              className="lunac-side-chat__attach"
+              className="lunac-side-chat__icon-button"
               aria-label="添加附件"
+              title="添加附件"
               onClick={() => fileRef.current?.click()}
             >
-              <PaperclipIcon />
+              <PlusIcon />
             </button>
-            <textarea
-              className="lunac-side-chat__input"
-              aria-label="侧对话输入"
-              rows={2}
-              value={input}
-              placeholder="问点什么，回车发送"
-              onChange={(event) => setInput(event.target.value)}
-              onPaste={(event) => {
-                const files = event.clipboardData?.files;
-                if (files && files.length > 0) {
-                  event.preventDefault();
-                  addFiles(files);
-                }
-              }}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey) {
-                  event.preventDefault();
-                  if (!snapshot.busy) {
-                    send();
-                  }
-                }
-              }}
-            />
+
             <div className="lunac-side-chat__model">
               <button
                 type="button"
@@ -1158,6 +1360,7 @@ export function SideChatDrawer({
                 }}
               >
                 <span className="lunac-side-chat__model-name">{modelLabel}</span>
+                <ChevronDownIcon />
               </button>
               {modelMenuOpen ? (
                 <div className="lunac-side-chat__menu" role="listbox" aria-label="侧对话模型">
@@ -1183,6 +1386,9 @@ export function SideChatDrawer({
                 </div>
               ) : null}
             </div>
+
+            <span className="lunac-side-chat__spacer" />
+
             {snapshot.busy ? (
               <span className="lunac-side-chat__breath" aria-hidden="true">
                 <i />
@@ -1190,27 +1396,49 @@ export function SideChatDrawer({
                 <i />
               </span>
             ) : null}
+
+            {/* 同步主上下文：紧凑 Icon 开关（开启时主色调高亮）。 */}
+            <button
+              type="button"
+              className="lunac-side-chat__icon-button"
+              data-testid="side-chat-sync-toggle"
+              data-active={snapshot.syncMainContext ? "true" : "false"}
+              aria-label="同步主上下文"
+              aria-pressed={snapshot.syncMainContext}
+              title="同步主上下文"
+              onClick={() => {
+                controller.setSyncMainContext(!snapshot.syncMainContext);
+                if (!snapshot.syncMainContext) {
+                  onSync?.();
+                }
+              }}
+            >
+              <SyncIcon />
+            </button>
+
             {snapshot.busy ? (
               <button
                 type="button"
-                className="lunac-side-chat__stop"
+                className="lunac-side-chat__icon-submit lunac-side-chat__stop"
                 aria-label="停止侧对话"
+                title="停止"
                 onClick={() => {
                   onStop?.();
                   controller.stop();
                 }}
               >
-                停止
+                <StopIcon />
               </button>
             ) : (
               <button
                 type="button"
-                className="lunac-side-chat__send"
+                className="lunac-side-chat__icon-submit lunac-side-chat__send"
                 aria-label="发送侧对话"
+                title="发送"
                 disabled={!input.trim() && attachments.length === 0}
                 onClick={send}
               >
-                发送
+                <SendIcon />
               </button>
             )}
           </div>

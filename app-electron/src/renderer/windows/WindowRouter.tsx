@@ -2017,14 +2017,23 @@ function ChatHost() {
   const openSideChatWithQuote = useCallback((text: string) => {
     sideChatNonce.current += 1;
     // Batch 13：从主对话引用时把「来源会话」记到当前侧对话会话上，
-    // 抽屉头部据此显示「引用自：…」，并可一键跳回主会话。
+    // 引用芯片据此显示来源标题，并可一键跳回主会话。
     const sessionId = activeSessionIdRef.current;
     const sessionTitle =
       displaySessionsRef.current.find((session) => session.id === sessionId)?.title ?? "";
-    sideControllerRef.current?.setSource(sessionId, sessionTitle);
+    const controller = sideControllerRef.current;
+    if (controller) {
+      // Slice 2：引用开一条新的侧对话——已经在框里的那条历史会话不被改写。
+      const opened = controller.createSession({
+        ...(sessionId ? { sourceSessionId: sessionId } : {}),
+        ...(sessionTitle ? { sourceSessionTitle: sessionTitle } : {}),
+      });
+      setSideChatRequest({ text, nonce: sideChatNonce.current, sessionId: opened.id });
+    } else {
+      setSideChatRequest({ text, nonce: sideChatNonce.current });
+    }
     setSideChatOpen(true);
     setPreviewOpen(true);
-    setSideChatRequest({ text, nonce: sideChatNonce.current });
   }, []);
 
   // The side-question session owns its own controller/transcript; it only ever

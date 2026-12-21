@@ -96,6 +96,80 @@ export function withSideChatTab(tabs: readonly PreviewTab[]): PreviewTab[] {
 }
 
 /**
+ * 侧对话 Slice 2：每一会话在标签条里占一枚自己的标签（`side-chat:<id>`），
+ * 标题跟随该会话的总结标题，不再全部叫死板的「侧对话」。
+ */
+export function sideChatTabId(sessionId: string): string {
+  return `side-chat:${sessionId}`;
+}
+
+/** The side-chat tab of one session; `target` carries the session id. */
+export function sideChatTabFor(session: { id: string; title?: string }): PreviewTab {
+  const title = (session.title ?? "").trim() || SIDE_CHAT_TAB.title;
+  return { id: sideChatTabId(session.id), title, kind: "side-chat", target: session.id };
+}
+
+/**
+ * Ensure the tab of `sessionId` exists (upgrading a pre-Slice-2 bare `side-chat`
+ * placeholder in place when it is the only one) and returns a fresh array.
+ */
+export function withSideChatSessionTab(
+  tabs: readonly PreviewTab[],
+  session: { id: string; title?: string },
+): PreviewTab[] {
+  const id = sideChatTabId(session.id);
+  const next = sideChatTabFor(session);
+  if (tabs.some((tab) => tab.id === id)) {
+    return tabs.map((tab) =>
+      tab.id === id && tab.title !== next.title ? { ...tab, title: next.title } : { ...tab },
+    );
+  }
+  if (tabs.some((tab) => tab.id === SIDE_CHAT_TAB.id)) {
+    return tabs.map((tab) => (tab.id === SIDE_CHAT_TAB.id ? next : { ...tab }));
+  }
+  return [...tabs.map((tab) => ({ ...tab })), next];
+}
+
+/**
+ * Keep every side-chat tab in step with its session: the title follows the
+ * conversation summary, and a tab whose session is gone is dropped.
+ */
+export function syncSideChatTabs(
+  tabs: readonly PreviewTab[],
+  sessions: ReadonlyArray<{ id: string; title?: string }>,
+): PreviewTab[] {
+  const byId = new Map(sessions.map((session) => [session.id, session]));
+  const next: PreviewTab[] = [];
+  // 保持不变时返回同一个数组（调用方靠引用相等跳过 setState）。
+  let changed = false;
+  for (const tab of tabs) {
+    if (tab.kind !== "side-chat") {
+      next.push(tab);
+      continue;
+    }
+    const session = byId.get(tab.target ?? "");
+    if (!session) {
+      // 占位标签（Slice 2 之前落盘的 `side-chat`）留着，等打开路径升级它；
+      // 会话已不存在的侧对话标签直接丢弃。
+      if (tab.id === SIDE_CHAT_TAB.id) {
+        next.push(tab);
+      } else {
+        changed = true;
+      }
+      continue;
+    }
+    const wanted = sideChatTabFor(session);
+    if (tab.id === wanted.id && tab.title === wanted.title && tab.target === wanted.target) {
+      next.push(tab);
+    } else {
+      next.push(wanted);
+      changed = true;
+    }
+  }
+  return changed ? next : (tabs as PreviewTab[]);
+}
+
+/**
  * Open the single Computer Use tab: reuse the existing one when present, add it
  * otherwise, and never produce a second copy.
  */

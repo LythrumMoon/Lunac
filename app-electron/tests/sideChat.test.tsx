@@ -37,8 +37,19 @@ describe("sideChatQuote", () => {
 describe("sideChatTitle", () => {
   it("keeps the first 24 characters of the first message", () => {
     expect(sideChatTitle("  你好  世界  ")).toBe("你好 世界");
-    expect(sideChatTitle("a".repeat(30))).toBe(`${"a".repeat(24)}…`);
+    expect(sideChatTitle("a".repeat(30))).toBe(`${"a".repeat(23)}…`);
     expect(sideChatTitle("   ")).toBe(SIDE_CHAT_DEFAULT_TITLE);
+  });
+
+  it("summarizes the intent and drops attachment noise", () => {
+    // 主对话标题规则：附件噪音先剥掉，再加意图关键词。
+    const titled = sideChatTitle("[附件]\n- notes.md (D:/w/notes.md)\n帮我看看这个函数");
+    expect(titled).toBe("帮我看看这个函数");
+    expect(titled).not.toContain("附件");
+    // 主题里已经有「重构」就不再叠前缀；主题之外的关键词才补一层。
+    expect(sideChatTitle("重构这一块的历史菜单")).toBe("重构这一块的历史菜单");
+    expect(sideChatTitle("refactor the menu")).toBe("重构 · refactor the menu");
+    expect(sideChatTitle("这一块的历史菜单怎么改")).toBe("这一块的历史菜单怎么改");
   });
 });
 
@@ -157,6 +168,28 @@ describe("SideChatController", () => {
 });
 
 describe("SideChatDrawer", () => {
+  it("summarizes the title after the first turn and on finish", () => {
+    const controller = new SideChatController({ sender: () => true });
+    controller.send("这一块菜单怎么改");
+    act(() => controller.finish("好了"));
+    expect(controller.getSnapshot().title).toBe("这一块菜单怎么改");
+
+    controller.send("再看看样式");
+    act(() => controller.finish("好的"));
+    // 完成后按整段对话重算：补上正文里没有的意图关键词，主题仍是首句。
+    expect(controller.getSnapshot().title).toBe("样式 · 这一块菜单怎么改");
+    // 历史列表里的标题跟着会话走。
+    expect(controller.getSnapshot().sessions[0]?.title).toBe("样式 · 这一块菜单怎么改");
+  });
+
+  it("never overwrites a title the user set by hand", () => {
+    const controller = new SideChatController({ sender: () => true });
+    controller.createSession({ title: "手写标题" });
+    controller.send("帮我重构侧对话标题");
+    act(() => controller.finish("好了"));
+    expect(controller.getSnapshot().title).toBe("手写标题");
+  });
+
   it("sends on Enter, streams, quotes and stops", () => {
     const onSend = vi.fn(() => true);
     const onQuote = vi.fn();
@@ -176,8 +209,9 @@ describe("SideChatDrawer", () => {
     // No model picked yet: the meta carries no `modelId` key at all.
     expect((onSend.mock.calls[0] as unknown as [string, { modelId?: string }])[1].modelId)
       .toBeUndefined();
-    // The user bubble plus the heading both carry the text; the heading is an h2.
-    expect(screen.getByText("hello", { selector: "h2" })).toBeTruthy();
+    // Slice 2：标题在左上角胶囊式下拉按钮里。
+    expect(screen.getByText("hello", { selector: ".lunac-side-chat__session-title" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "切换侧对话" })).toBeTruthy();
     expect(screen.getByText("hello", { selector: ".lunac-side-chat__bubble" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "停止侧对话" })).toBeTruthy();
     act(() => {
@@ -188,37 +222,45 @@ describe("SideChatDrawer", () => {
     expect(onQuote).toHaveBeenCalledWith("侧对话引用：\n> hi there");
   });
 
-  it("shows a clickable source session and jumps back to it", () => {
+  it("renders the quote as an inline `@` chip inside the composer", () => {
     const onJump = vi.fn();
     const controller = new SideChatController({ sender: () => true });
-    // The controller carries the source (set when the main chat quotes in); the
-    // drawer falls back to the props while the session has none of its own.
+    // 引用来源由会话携带（主对话引进来时写入）——现在不开在左上角，而在对话框内。
     controller.setSource("main-7", "重构侧对话");
-    render(<SideChatDrawer controller={controller} onJumpToSource={onJump} />);
-    const pill = screen.getByRole("button", { name: /引用自：重构侧对话/ });
-    fireEvent.click(pill);
+    render(
+      <SideChatDrawer controller={controller} onJumpToSource={onJump} pending="把这段改短" />,
+    );
+    expect(screen.queryByText(/引用自：/)).toBeNull();
+    const chip = screen.getByTestId("side-chat-quote-chip");
+    expect(chip.textContent).toContain("@");
+    expect(chip.textContent).toContain("重构侧对话");
+    expect(chip.textContent).toContain("把这段改短");
+
+    fireEvent.click(screen.getByRole("button", { name: "跳回原主会话" }));
     expect(onJump).toHaveBeenCalledWith("main-7");
+
+    fireEvent.click(screen.getByRole("button", { name: "移除引用" }));
+    expect(screen.queryByTestId("side-chat-quote-chip")).toBeNull();
     expect(controller.getSnapshot().sourceSessionTitle).toBe("重构侧对话");
   });
 
-  it("falls back to the source props when the session carries none", () => {
+  it("falls back to the source props and skips the jump button without a handler", () => {
     const controller = new SideChatController({ sender: () => true });
     render(
       <SideChatDrawer
         controller={controller}
         sourceSessionId="main-9"
         sourceSessionTitle="预览面板重构"
+        pending="看看这个"
       />,
     );
-    // No jump handler: the pill is plain text, not a button.
-    expect(screen.getByText("引用自：预览面板重构")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /引用自：预览面板重构/ })).toBeNull();
+    expect(screen.getByTestId("side-chat-quote-chip").textContent).toContain("预览面板重构");
+    expect(screen.queryByRole("button", { name: "跳回原主会话" })).toBeNull();
   });
 
-  it("wires stop, sync, new session, clear and close", () => {
+  it("wires the icon sync toggle, round send/stop and the close `×`", () => {
     const onStop = vi.fn();
     const onSync = vi.fn();
-    const onClear = vi.fn();
     const onClose = vi.fn();
     const controller = new SideChatController();
     render(
@@ -227,28 +269,31 @@ describe("SideChatDrawer", () => {
         onSend={() => true}
         onStop={onStop}
         onSync={onSync}
-        onClear={onClear}
         onClose={onClose}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "同步主上下文" }));
+    // Slice 2：右上角只留轻量 `×`；同步主上下文变成工具栏里的 Icon 开关。
+    expect(screen.queryByRole("button", { name: "新建侧对话" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "清空" })).toBeNull();
+
+    const sync = screen.getByRole("button", { name: "同步主上下文" });
+    expect(sync.getAttribute("aria-pressed")).toBe("true");
+    expect(sync.getAttribute("title")).toBe("同步主上下文");
+    fireEvent.click(sync);
     expect(onSync).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "同步主上下文" }));
+    expect(sync.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(sync);
     expect(onSync).toHaveBeenCalledTimes(1);
 
     const input = screen.getByRole("textbox", { name: "侧对话输入" });
     fireEvent.change(input, { target: { value: "question" } });
-    fireEvent.click(screen.getByRole("button", { name: "发送侧对话" }));
+    // 发送 / 停止：圆形图标按钮，不再有矩形文字按钮。
+    const sendButton = screen.getByRole("button", { name: "发送侧对话" });
+    expect(sendButton.className).toContain("lunac-side-chat__icon-submit");
+    expect(screen.queryByText("发送")).toBeNull();
+    fireEvent.click(sendButton);
     fireEvent.click(screen.getByRole("button", { name: "停止侧对话" }));
     expect(onStop).toHaveBeenCalledTimes(1);
-
-    const before = controller.getSnapshot().activeSessionId;
-    fireEvent.click(screen.getByRole("button", { name: "新建侧对话" }));
-    expect(controller.getSnapshot().activeSessionId).not.toBe(before);
-    expect(controller.getSnapshot().messages).toHaveLength(0);
-
-    fireEvent.click(screen.getByRole("button", { name: "清空" }));
-    expect(onClear).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByRole("button", { name: "关闭侧对话" }));
     expect(onClose).toHaveBeenCalledTimes(1);
@@ -307,15 +352,21 @@ describe("SideChatDrawer", () => {
     );
   });
 
-  it("switches between several side-chat sessions from the header", () => {
+  it("switches past side-chat sessions from the title capsule dropdown", () => {
     const controller = new SideChatController({ sender: () => true });
     controller.send("第一个问题");
     const first = controller.getSnapshot().activeSessionId;
     controller.createSession({ title: "第二个侧对话" });
     render(<SideChatDrawer controller={controller} />);
 
-    const switcher = screen.getByRole("button", { name: "切换侧对话" });
-    fireEvent.click(switcher);
+    // 胶囊式标题下拉：当前标题 + 箭头，点开是往期侧对话历史。
+    const pill = screen.getByRole("button", { name: "切换侧对话" });
+    expect(pill.textContent).toContain("第二个侧对话");
+    fireEvent.click(pill);
+    const options = screen.getAllByRole("option");
+    expect(options).toHaveLength(2);
+    // 每行带标题 + 时间（/ 来源）提示。
+    expect(options[0].querySelector(".lunac-side-chat__option-hint")?.textContent).toMatch(/\d/);
     fireEvent.click(screen.getByRole("option", { name: /第一个问题/ }));
     expect(controller.getSnapshot().activeSessionId).toBe(first);
   });
@@ -330,7 +381,10 @@ describe("SideChatDrawer", () => {
     fireEvent.change(input, { target: { value: "写了一半的草稿" } });
     expect(input.value).toBe("写了一半的草稿");
 
-    fireEvent.click(screen.getByRole("button", { name: "新建侧对话" }));
+    // Slice 2：新建不在抽屉里，由控制器直接开一条会话模拟外部新开。
+    act(() => {
+      controller.createSession();
+    });
     expect(controller.getSnapshot().activeSessionId).not.toBe(first);
     // 新建的空会话必须从空白输入框开始。
     expect(input.value).toBe("");
@@ -342,25 +396,27 @@ describe("SideChatDrawer", () => {
     expect(input.value).toBe("写了一半的草稿");
   });
 
-  it("renders the context bar with sync state and turn estimate", () => {
-    const controller = new SideChatController({
-      sender: () => true,
-      contextSnapshot: () => ({
-        messages: [
-          { role: "user", content: "one" },
-          { role: "user", content: "two" },
-        ],
-      }),
-    });
-    render(<SideChatDrawer controller={controller} />);
-    expect(screen.getByText("已同步主上下文 · 2 条")).toBeTruthy();
-    expect(screen.getByText(/0 轮 · 约 0 chars/)).toBeTruthy();
+  it("renders the dual usage / context bar instead of the text status line", () => {
+    const controller = new SideChatController({ sender: () => true });
+    const { rerender } = render(<SideChatDrawer controller={controller} />);
+    // 旧的纯文字状态行已经移除。
+    expect(document.querySelector(".lunac-side-chat__context-bar")).toBeNull();
+    expect(screen.queryByText(/轮 · 约/)).toBeNull();
 
-    act(() => {
-      controller.send("hello");
-      controller.finish("done");
-    });
-    expect(screen.getByText(/1 轮/)).toBeTruthy();
+    const bar = screen.getByTestId("side-chat-usage-bar");
+    expect(bar.textContent).toContain("用量");
+    expect(bar.textContent).toContain("上下文");
+    // 无数据时如实显示 0% / 0 / 200k。
+    expect(bar.textContent).toContain("0%");
+    expect(bar.textContent).toContain("0 / 200k");
+    expect(screen.getAllByRole("progressbar")).toHaveLength(2);
+
+    rerender(<SideChatDrawer controller={controller} usageTokens={50_000} contextLimit={200_000} />);
+    const filled = screen.getByTestId("side-chat-usage-bar");
+    // 与主对话同一个 `formatTokenCount`：5 位数保留一位小数。
+    expect(filled.textContent).toContain("50.0k");
+    expect(filled.textContent).toContain("25%");
+    expect(filled.textContent).toContain("50.0k / 200k");
   });
 
   it("prefills a pending quote into the input exactly once instead of auto-sending", () => {
