@@ -354,9 +354,15 @@ export class DaemonClient {
     });
   }
 
-  agentStart(slot: AgentSlot, signal?: AbortSignal): Promise<AgentMutationResponse> {
+  agentStart(
+    slot: AgentSlot,
+    payload?: string | AgentSendRequest,
+    signal?: AbortSignal,
+  ): Promise<AgentMutationResponse> {
+    const body = typeof payload === "string" ? { line: payload } : payload;
     return this.request<AgentMutationResponse>(`/api/agent/${encodeURIComponent(slot)}/start`, {
       method: "POST",
+      body,
       signal,
     });
   }

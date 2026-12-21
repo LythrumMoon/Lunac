@@ -344,4 +344,12 @@ describe("底部悬浮胶囊 + 指针式思考", () => {
     fireEvent.click(toggle);
     expect(screen.getAllByRole("listitem")).toHaveLength(1);
   });
+
+  it("tells the tab strip when a desktop session is live", async () => {
+    const seen: Record<string, unknown>[] = [];
+    const onBusyChange = vi.fn();
+    render(<ComputerUsePanel source={makeSource(seen)} onBusyChange={onBusyChange} />);
+    await flush();
+    expect(onBusyChange).toHaveBeenLastCalledWith(true);
+  });
 });

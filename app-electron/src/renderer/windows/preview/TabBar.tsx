@@ -127,6 +127,12 @@ export interface TabBarProps {
   onRevealInExplorer?: (id: string) => void;
   /** `打开文件目录`: jumps to the containing folder in Windows Explorer. */
   onOpenDirectory?: (id: string) => void;
+  /**
+   * Tabs whose work keeps running while the tab is in the background
+   * (`computer-use` / `url` / the side-chat turn). They get a compact
+   * breathing indicator beside the title so a hidden job is never silent.
+   */
+  runningTabIds?: readonly string[];
 }
 
 export function tabTitleFromPath(path: string): string {
@@ -180,6 +186,7 @@ export function TabBar({
   onCopyPath,
   onRevealInExplorer,
   onOpenDirectory,
+  runningTabIds,
 }: TabBarProps) {
   const dragFrom = useRef<number | null>(null);
   const [context, setContext] = useState<TabMenuState | null>(null);
@@ -309,6 +316,29 @@ export function TabBar({
               </span>
             ) : null}
             <span className="lunac-preview-tab__title">{tab.title}</span>
+            {runningTabIds?.includes(tab.id) && tab.id !== activeTabId ? (
+              <span
+                className="lunac-preview-tab__running"
+                role="img"
+                aria-label={`${tab.title} 后台运行中`}
+                data-testid="tab-running-indicator"
+              >
+                <svg
+                  width="10"
+                  height="10"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <circle cx="12" cy="12" r="8" />
+                  <path d="M12 8v4l3 2" />
+                </svg>
+              </span>
+            ) : null}
             {tab.kind === "workspace" ? null : (
               <button
                 type="button"

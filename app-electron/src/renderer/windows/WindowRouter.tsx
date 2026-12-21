@@ -4753,22 +4753,52 @@ function ChatHost() {
     };
   }, [autoResumeInterrupted, settleZombieTurns]);
 
+  /**
+   * Reads the current main transcript as the background note for a side turn.
+   * Only the last few turns contribute (the side slot is a helper, not a copy of
+   * the whole conversation) and unfinished answers are skipped so a streaming
+   * main turn never leaks half a sentence into the side context.
+   */
+  const mainNoteRef = useRef<() => string>(() => "");
+  mainNoteRef.current = () => {
+    const turns = turnsBySessionRef.current[activeSessionIdRef.current] ?? [];
+    return turns
+      .filter((turn) => typeof turn.user === "string" && turn.user.trim().length > 0)
+      .slice(-4)
+      .map((turn) => {
+        const question = (turn.user as string).trim().slice(0, 400);
+        const finished = turn.completed !== false;
+        const answer =
+          finished && typeof turn.answer === "string" ? turn.answer.trim().slice(0, 400) : "";
+        return `> 主对话：${question}${answer ? `\n> 回答：${answer}` : ""}`;
+      })
+      .join("\n");
+  };
+
   useEffect(() => {
     sideController.setSender((text) => {
       if (!client) {
         return false;
       }
+      // 侧对话是主对话的旁支：绑定当前会话 id，让 daemon 把 `side` 槽挂到同一个
+      // 会话上（`side` 不写入 chat.db，历史/记忆管线由主会话承载）。勾选「同步主
+      // 上下文」时，把主对话最近的内容作为引用注记随本轮提问带上。
+      const sessionId = activeSessionIdRef.current;
+      const note = sideController.isSyncEnabled() ? mainNoteRef.current() : "";
+      const line = JSON.stringify({
+        type: "user",
+        message: {
+          role: "user",
+          content: note ? `${text}\n\n${note}` : text,
+        },
+      });
+      sideController.syncContextNow();
       client
-        .agentStart("side")
+        .agentStart("side", sessionId ? { sessionId } : undefined)
         .catch(() => {})
         .finally(() => {
           client
-            .agentSend("side", {
-              line: JSON.stringify({
-                type: "user",
-                message: { role: "user", content: text },
-              }),
-            })
+            .agentSend("side", sessionId ? { line, sessionId } : { line })
             .catch(() => sideController.finish("（侧对话发送失败）"));
         });
       return true;
@@ -4787,17 +4817,40 @@ function ChatHost() {
       try {
         const parsed = JSON.parse(String(event.data)) as Record<string, unknown>;
         const ev = (parsed.event as Record<string, unknown> | undefined) ?? parsed;
+        // Live frames come in two shapes: the daemon's own envelope
+        // (`type: "delta" / "result"`) and raw stream-json
+        // (`type: "stream_event"` with `event.delta.text`, `assistant` with
+        // `message.content[].text`, `result` with `result`).
+        const inner = (ev.event as Record<string, unknown> | undefined) ?? ev;
+        const block = (inner.delta as Record<string, unknown> | undefined) ?? {};
+        const message = (inner.message as Record<string, unknown> | undefined) ?? {};
+        const content = Array.isArray(message.content) ? message.content : [];
+        const blockText = content
+          .map((item) =>
+            item && typeof item === "object" && (item as { type?: string }).type === "text"
+              ? String((item as { text?: unknown }).text ?? "")
+              : "",
+          )
+          .join("");
         const text =
           typeof ev.delta === "string"
             ? ev.delta
-            : typeof ev.text === "string"
-              ? ev.text
-              : "";
+            : typeof block.text === "string"
+              ? block.text
+              : typeof ev.text === "string"
+                ? ev.text
+                : blockText;
         if (text) {
           sideController.receiveDelta(text);
         }
-        if (ev.type === "result" || ev.type === "turn_end" || ev.subtype === "success") {
-          sideController.finish(typeof ev.result === "string" ? ev.result : undefined);
+        if (ev.type === "result" || ev.type === "turn_end" || inner.type === "result") {
+          sideController.finish(
+            typeof ev.result === "string"
+              ? ev.result
+              : typeof inner.result === "string"
+                ? inner.result
+                : undefined,
+          );
         }
       } catch {
         // ignore malformed frame

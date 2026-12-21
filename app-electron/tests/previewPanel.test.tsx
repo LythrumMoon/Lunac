@@ -11,7 +11,7 @@ import {
   ImagePreview,
   isPreviewImagePath,
 } from "../src/renderer/windows/preview/ImagePreview";
-import { CONTEXT_TAB, type PreviewTab } from "../src/renderer/windows/preview/TabBar";
+import { CONTEXT_TAB, COMPUTER_USE_TAB, type PreviewTab } from "../src/renderer/windows/preview/TabBar";
 import { ContextTab } from "../src/renderer/windows/preview/ContextTab";
 import { WorkspaceTree, type WorkspaceProject } from "../src/renderer/windows/preview/WorkspaceTree";
 import type { ChangeReviewFile } from "../src/renderer/components/UniversalSearch";
@@ -195,6 +195,26 @@ describe("PreviewPanel top actions", () => {
     fireEvent.click(pickAction("计算机使用", "面板"));
     expect(screen.getByTestId("computer-use-panel")).toBeTruthy();
     expect(screen.getByText("暂无活动的 Computer Use 会话")).toBeTruthy();
+  });
+
+  it("后台保活: keeps Computer Use mounted while another tab is on screen", () => {
+    render(
+      <PreviewPanel
+        projects={projects}
+        storageKey={null}
+        initialTabs={[COMPUTER_USE_TAB, fileA]}
+        initialActiveTabId={fileA.id}
+      />,
+    );
+    // The tool is parked with `display: none` instead of being unmounted, so a
+    // running Computer Use session survives while a file tab is on screen.
+    const cached = document.querySelector("[data-cached-tool='computer-use']");
+    expect(cached).not.toBeNull();
+    expect((cached as HTMLElement).hidden).toBe(true);
+    expect(document.querySelector("[data-testid='computer-use-panel']")).not.toBeNull();
+
+    fireEvent.click(screen.getByRole("tab", { name: "计算机会话" }));
+    expect((cached as HTMLElement).hidden).toBe(false);
   });
 
   // 关终端标签是唯一该杀掉 shell 的动作：WS 断线（面板收起 / 重挂载）不能停会话，

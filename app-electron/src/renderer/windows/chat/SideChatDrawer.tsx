@@ -116,7 +116,7 @@ export class SideChatController {
   private pending: string | null = null;
   private reply = "";
   private error: string | null = null;
-  private syncMainContext = true;
+  private syncFlag = true;
   private contextSynced = false;
   private readonly listeners = new Set<() => void>();
   private snapshot: SideChatSnapshot;
@@ -151,6 +151,11 @@ export class SideChatController {
     return this.snapshot.running;
   }
 
+  /** Whether the next side turn carries the main conversation as context. */
+  isSyncEnabled(): boolean {
+    return this.syncFlag;
+  }
+
   setSender(sender: SideChatSender | null): void {
     this.sender = sender;
   }
@@ -166,7 +171,7 @@ export class SideChatController {
       this.commit();
       return false;
     }
-    if (this.syncMainContext && !this.contextSynced) {
+    if (this.syncFlag && !this.contextSynced) {
       this.contextSynced = Boolean(this.contextSnapshot?.());
     }
     this.error = null;
@@ -221,10 +226,10 @@ export class SideChatController {
   }
 
   setSyncMainContext(value: boolean): void {
-    if (this.syncMainContext === value) {
+    if (this.syncFlag === value) {
       return;
     }
-    this.syncMainContext = value;
+    this.syncFlag = value;
     if (!value) {
       this.contextSynced = false;
     }
@@ -289,7 +294,7 @@ export class SideChatController {
       messages: this.messages.map((message) => ({ ...message })),
       busy: this.pending !== null,
       error: this.error,
-      syncMainContext: this.syncMainContext,
+      syncMainContext: this.syncFlag,
       contextSynced: this.contextSynced,
       running: this.pending !== null,
     };
@@ -413,7 +418,7 @@ export function SideChatDrawer({
 
       <div className="lunac-side-chat__messages" ref={listRef}>
         {snapshot.messages.length === 0 ? (
-          <div className="lunac-side-chat__empty">不写文件、不跑命令；只回答这一句。</div>
+          <div className="lunac-side-chat__empty">有什么想问的？</div>
         ) : (
           snapshot.messages.map((message, index) => (
             <div
@@ -438,45 +443,54 @@ export function SideChatDrawer({
       </div>
 
       <footer className="lunac-side-chat__footer">
-        <textarea
-          className="lunac-side-chat__input"
-          aria-label="侧对话输入"
-          rows={2}
-          value={input}
-          placeholder="不写文件、不跑命令"
-          onChange={(event) => setInput(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.shiftKey) {
-              event.preventDefault();
-              if (!snapshot.busy) {
-                send();
+        <div className="lunac-side-chat__composer">
+          <textarea
+            className="lunac-side-chat__input"
+            aria-label="侧对话输入"
+            rows={1}
+            value={input}
+            placeholder="问点什么，回车发送"
+            onChange={(event) => setInput(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey) {
+                event.preventDefault();
+                if (!snapshot.busy) {
+                  send();
+                }
               }
-            }
-          }}
-        />
-        {snapshot.busy ? (
-          <button
-            type="button"
-            className="lunac-side-chat__stop"
-            aria-label="停止侧对话"
-            onClick={() => {
-              onStop?.();
-              controller.stop();
             }}
-          >
-            停止
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="lunac-side-chat__send"
-            aria-label="发送侧对话"
-            disabled={!input.trim()}
-            onClick={send}
-          >
-            发送
-          </button>
-        )}
+          />
+          {snapshot.busy ? (
+            <span className="lunac-side-chat__breath" aria-hidden="true">
+              <i />
+              <i />
+              <i />
+            </span>
+          ) : null}
+          {snapshot.busy ? (
+            <button
+              type="button"
+              className="lunac-side-chat__stop"
+              aria-label="停止侧对话"
+              onClick={() => {
+                onStop?.();
+                controller.stop();
+              }}
+            >
+              停止
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="lunac-side-chat__send"
+              aria-label="发送侧对话"
+              disabled={!input.trim()}
+              onClick={send}
+            >
+              发送
+            </button>
+          )}
+        </div>
       </footer>
     </aside>
   );

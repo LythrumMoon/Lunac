@@ -10,6 +10,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
@@ -144,6 +145,11 @@ export function visiblePreviewTabs(tabs: readonly PreviewTab[]): PreviewTab[] {
   const real = tabs.filter((tab) => tab.kind !== "workspace").map((tab) => ({ ...tab }));
   return real.length > 0 ? real : [{ ...WORKSPACE_TAB }];
 }
+
+/* Stable store fallbacks for the optional side-chat controller: the tab strip
+   subscribes to its running flag without re-creating a store each render. */
+const noopSubscribe = () => () => {};
+const sideChatRunningSnapshot = () => false;
 
 /** Parent directory of a workspace path, used by the 新建文件 menu entry. */
 export function parentDirectory(path: string): string {
@@ -837,6 +843,26 @@ export function PreviewPanel({
     }
   }, [activeId, storageKey, tabs]);
 
+  /**
+   * 后台保活: Computer Use / URL tabs keep their tool mounted while the user
+   * looks at another tab (`display:none` instead of unmounting), so switching to
+   * 侧对话 or a file never kills a running session. These two hooks sit before
+   * the `visible` early return so they always run in the same order.
+   */
+  const cacheableToolTabs = useMemo(
+    () => tabs.filter((tab) => tab.kind === "computer-use" || tab.kind === "url"),
+    [tabs],
+  );
+
+  /** Whether a Computer Use session is live on the desktop right now. */
+  const [computerUseBusy, setComputerUseBusy] = useState(false);
+  const sideChatStore = sideChat?.controller;
+  /** The side chat runs off its own controller, so subscribe for its turn flag. */
+  const sideChatRunning = useSyncExternalStore(
+    sideChatStore ? sideChatStore.subscribe : noopSubscribe,
+    sideChatStore ? () => sideChatStore.getSnapshot().running : sideChatRunningSnapshot,
+  );
+
   if (!visible) {
     return null;
   }
@@ -845,6 +871,19 @@ export function PreviewPanel({
   const activeTab = tabs.find((tab) => tab.id === activeId) ?? tabs[0] ?? { ...WORKSPACE_TAB };
   const sideChatOpen = Boolean(sideChat) && activeTab.kind === "side-chat";
   const computerUseActive = activeTab.kind === "computer-use";
+  /**
+   * Tabs whose work continues in the background. The strip only shows the
+   * breathing indicator on tabs that are not currently on screen, so the active
+   * tab's own status row never gets a duplicate marker.
+   */
+  const runningTabIds = [
+    ...cacheableToolTabs
+      .filter((tab) => tab.kind === "computer-use" && computerUseBusy)
+      .map((tab) => tab.id),
+    ...(sideChatRunning ? [SIDE_CHAT_TAB.id] : []),
+  ];
+  /** The active tab is one of the cached tools: its body lives in the cache. */
+  const activeCachedTool = cacheableToolTabs.some((tab) => tab.id === activeTab.id);
   const worktreeActive =
     activeTab.id === WORKTREE_TAB.id ||
     (activeTab.kind === "app" && activeTab.target === WORKTREE_TAB.target);
@@ -1854,11 +1893,16 @@ export function PreviewPanel({
               onCopyPath={copyTabPath}
               onRevealInExplorer={revealTab}
               onOpenDirectory={openTabDirectory}
+              runningTabIds={runningTabIds}
             />
           </div>
 
           <div className="lunac-preview-panel__editor">
-            <div className="lunac-preview-panel__content" data-side-chat={sideChatOpen && sideChat ? "true" : "false"}>
+            <div
+              className="lunac-preview-panel__content"
+              data-side-chat={sideChatOpen && sideChat ? "true" : "false"}
+              hidden={activeCachedTool}
+            >
               {sideChatOpen && sideChat ? (
                 <SideChatDrawer
                   controller={sideChat.controller}
@@ -1873,19 +1917,12 @@ export function PreviewPanel({
                     sideChat.onPendingConsumed?.();
                   }}
                 />
-              ) : activeTab.kind === "computer-use" ? (
-                <ComputerUsePanel source={computerUse} />
               ) : activeTab.kind === "context" ? (
                 <ContextTab
                   data={context}
                   onCompact={onCompactContext}
                   onTrimToolOutputs={onTrimToolOutputs}
                   onExport={onExportContext}
-                />
-              ) : activeTab.kind === "url" ? (
-                <UrlPreview
-                  url={activeTab.target ?? ""}
-                  onNavigate={(next) => navigateUrlTab(activeTab.id, next)}
                 />
               ) : activeTab.kind === "review" ? (
                 <ReviewTab
@@ -1986,6 +2023,32 @@ export function PreviewPanel({
                 </div>
               )}
             </div>
+
+            {/* 后台保活: Computer Use / URL tabs stay mounted while the user looks
+                at another tab. `display: none` keeps the session, its webview and
+                any in-flight request alive; unmounting used to kill them. */}
+            {cacheableToolTabs.map((toolTab) => (
+              <div
+                key={toolTab.id}
+                className="lunac-preview-panel__content lunac-preview-panel__content--cached"
+                data-cached-tool={toolTab.kind}
+                data-tab-id={toolTab.id}
+                hidden={toolTab.id !== activeTab.id}
+                aria-hidden={toolTab.id !== activeTab.id ? "true" : undefined}
+              >
+                {toolTab.kind === "computer-use" ? (
+                  <ComputerUsePanel
+                    source={computerUse}
+                    onBusyChange={setComputerUseBusy}
+                  />
+                ) : (
+                  <UrlPreview
+                    url={toolTab.target ?? ""}
+                    onNavigate={(next) => navigateUrlTab(toolTab.id, next)}
+                  />
+                )}
+              </div>
+            ))}
 
             {terminalVisible ? (
               <section className="lunac-preview-terminal" aria-label="内嵌终端">

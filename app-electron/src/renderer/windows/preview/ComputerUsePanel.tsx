@@ -159,6 +159,11 @@ export interface ComputerUsePanelProps {
   source?: ComputerUseDataSource;
   refreshMs?: number;
   className?: string;
+  /**
+   * Reports whether a session is live on the desktop, so the tab strip can flag
+   * this tab with the background-running indicator while it is hidden.
+   */
+  onBusyChange?: (busy: boolean) => void;
 }
 
 function sessionLabel(session: ComputerUseSession): string {
@@ -224,6 +229,7 @@ export function ComputerUsePanel({
   source,
   refreshMs = 1000,
   className,
+  onBusyChange,
 }: ComputerUsePanelProps) {
   const [sessions, setSessions] = useState<ComputerUseSession[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
@@ -364,6 +370,12 @@ export function ComputerUsePanel({
 
   /** 顶栏只列活跃会话：已关闭的一律不渲染（关掉即销毁）。 */
   const activeSessions = useMemo(() => sessions.filter(isActiveComputerUseSession), [sessions]);
+
+  /** Tell the tab strip whether a desktop session is live right now. */
+  const running = capsuleMode === "running";
+  useEffect(() => {
+    onBusyChange?.(running);
+  }, [onBusyChange, running]);
 
   useEffect(() => {
     setAddress(url);

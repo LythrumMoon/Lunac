@@ -946,7 +946,18 @@ fn slots() -> Response {
 fn start_slot_route(root: &Path, slot: &str, body: &[u8]) -> Response {
     let requested = body_json(body).ok().and_then(|value| request_session_id(&value));
     let previous = bound_session_id(slot);
-    if let Some(id) = requested.as_deref() {
+    // The helper slots (`side` / `pet`) are long-lived by design: they never
+    // write to `chat.db`, so a restart is the only way they would lose their
+    // in-memory turn history. Bind the caller's session id and reuse the
+    // resident process instead of tearing the slot down on every send.
+    if slot == agent::SLOT_SIDE {
+        if let Some(id) = requested.as_deref() {
+            bind_session_id(slot, id);
+        }
+        if agent::running_slot(slot) {
+            return Response::ok(json!({ "ok": true, "slot": slot }));
+        }
+    } else if let Some(id) = requested.as_deref() {
         bind_session_id(slot, id);
         restart_slot_for_switched_session(root, slot, previous.as_deref(), id);
     }
@@ -1381,7 +1392,8 @@ fn send(root: &Path, slot: &str, body: &[u8], approval: bool) -> Response {
         }
     }
     // 7.1-A：同一 slot 换到另一个会话 ⇒ 强制重启子进程，清空内存 history。
-    if !approval {
+    // `side` 不落盘：重启只会白白丢掉它的上下文，故跳过（start 路由已按此处理）。
+    if !approval && slot != agent::SLOT_SIDE {
         let next_session = requested_session
             .clone()
             .or_else(|| bound_session_id(slot));
