@@ -33,60 +33,19 @@ fn plugins_root(root: &Path) -> PathBuf {
 /// url (…)`, `dns error: …`, `connection refused`). The UI keeps a short,
 /// actionable Chinese line instead (forbidden.md §禁用 6 #59 — raw text goes to
 /// the log, the panel only says what went wrong and what the user can do).
+///
+/// Batch C（BE-3）：语义分类与中文化统一走 `lunac_core::error_localize`，
+/// 这里只补「下载」口径的空值兜底并保证原文进日志。
 pub fn friendly_market_error(error: &str) -> String {
     let raw = error.trim();
     if raw.is_empty() {
         return "下载失败，请稍后重试".to_string();
     }
-    let lowered = raw.to_ascii_lowercase();
-    let network = [
-        "error sending request",
-        "dns error",
-        "failed to lookup address",
-        "connection refused",
-        "connection reset",
-        "connection closed",
-        "timed out",
-        "timeout",
-        "tcp connect",
-        "tls handshake",
-        "invalid peer certificate",
-        "broken pipe",
-        "unexpected eof",
-        "network is unreachable",
-    ];
-    if network.iter().any(|needle| lowered.contains(needle)) {
-        eprintln!("[lunac-market] 下载失败（网络）：{raw}");
-        return "网络请求失败，请检查代理或镜像源后重试".to_string();
+    let friendly = lunac_core::error_localize::friendly_error_message(raw);
+    if friendly != raw {
+        eprintln!("[lunac-market] 下载失败：{raw}");
     }
-    if let Some(code) = http_status_of(raw) {
-        eprintln!("[lunac-market] 下载失败（HTTP {code}）：{raw}");
-        return match code {
-            403 | 404 | 410 => "下载地址已失效（文件不存在或没有访问权限）".to_string(),
-            429 => "请求过于频繁（镜像源限流），请稍后重试".to_string(),
-            _ if code >= 500 => "下载服务暂时不可用，请稍后重试".to_string(),
-            _ => format!("下载失败（服务返回 {code}），请稍后重试"),
-        };
-    }
-    if lowered.contains("sha256") || raw.contains("校验") {
-        return "安装包校验失败（文件可能被截断或篡改），请重试".to_string();
-    }
-    if lowered.contains("utf-8") {
-        return "下载内容不是有效的插件索引，请检查索引地址".to_string();
-    }
-    // 已经是我们自己写好的中文短句就直接用；其余英文长栈收敛成一句兜底。
-    if raw.chars().any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)) {
-        return raw.to_string();
-    }
-    eprintln!("[lunac-market] 下载失败：{raw}");
-    "下载失败，请检查网络、代理或镜像源后重试".to_string()
-}
-
-/// Pulls `HTTP 404` out of a lib error string (only for the friendly mapping).
-fn http_status_of(raw: &str) -> Option<u16> {
-    let rest = raw.split("HTTP ").nth(1)?;
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse::<u16>().ok().filter(|code| *code >= 100)
+    friendly
 }
 
 // ── progress snapshot + subscriber bus ──────────────────────────────
@@ -522,8 +481,11 @@ pub fn kick_pending_installs(root: &Path) {
                     publish(json!({ "type": "pending", "id": item.id, "installed": id }).to_string());
                 }
                 Err(error) => {
-                    let _ = lunac_core::pending_install::mark(&root, &item.id, "failed", &error);
-                    publish(json!({ "type": "pending", "id": item.id, "error": error }).to_string());
+                    // Batch C（BE-3）：落盘的 `error` 字段会被 `/api/market/pending`
+                    // 直接读给界面，所以存的是本地化后的短句；原始英文串只进日志。
+                    let friendly = friendly_market_error(&error);
+                    let _ = lunac_core::pending_install::mark(&root, &item.id, "failed", &friendly);
+                    publish(json!({ "type": "pending", "id": item.id, "error": friendly }).to_string());
                 }
             }
         }

@@ -214,6 +214,9 @@ fn run() -> Result<(), String> {
     // 声音了（桥没了、默认设备还指着虚拟声卡）。
     lunac_core::global_audio::set_mode(&root, false, None, None).ok();
     lunac_core::global_audio::restore_default_output(&root).ok();
+    // Batch C（BE-1）：退出时若系统代理还开着（宿主 `before-quit` 的通知没赶上 /
+    // daemon 是被信号收掉的），在这里兜底还原启用前的备份快照。
+    routes::proxy::restore_on_exit(&root);
     Ok(())
 }
 

@@ -187,6 +187,50 @@ fn disable_system_proxy(root: &Path) -> Response {
     Response::ok(json!({ "ok": true, "systemProxy": state["systemProxy"].clone() }))
 }
 
+/// 退出路径（daemon 关闭 / 宿主 `before-quit` 的通知没赶上）的最后一道保险：
+/// 停掉运行态并把系统代理还原到启用前的备份快照，然后清掉备份。
+///
+/// 幂等、绝不抛错：没有状态文件 / 没开过系统代理时直接返回。与
+/// `global_audio::restore_default_output` 在 `main.rs` 的收尾位置对齐。
+pub fn restore_on_exit(root: &Path) -> bool {
+    if !state_path(root).exists() && !legacy_state_path(root).exists() {
+        return false;
+    }
+    let mut state = load_state(root);
+    let mut changed = false;
+    if let Some(status) = state.get_mut("status").and_then(Value::as_object_mut) {
+        let running = status.get("running").and_then(Value::as_bool).unwrap_or(false);
+        let tun_running = status
+            .get("tunRunning")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if running || tun_running {
+            status.insert("running".to_string(), json!(false));
+            status.insert("tunRunning".to_string(), json!(false));
+            changed = true;
+        }
+    }
+    if let Some(system) = state.get_mut("systemProxy").and_then(Value::as_object_mut) {
+        let backup = system.get("backup").cloned().unwrap_or(Value::Null);
+        if !backup.is_null() {
+            system.insert(
+                "enabled".to_string(),
+                backup.get("enabled").cloned().unwrap_or_else(|| json!(false)),
+            );
+            system.insert(
+                "server".to_string(),
+                backup.get("server").cloned().unwrap_or_else(|| json!("")),
+            );
+            system.insert("backup".to_string(), Value::Null);
+            changed = true;
+        }
+    }
+    if !changed {
+        return false;
+    }
+    save_state(root, &state).is_ok()
+}
+
 /// 核心返回的 JSON 文本 → `Value`（解析失败如实标注，不猜）。
 fn core_json(raw: String) -> Value {
     serde_json::from_str::<Value>(&raw)
@@ -373,6 +417,36 @@ mod tests {
         let state = load_state(&root);
         assert_eq!(state["systemProxy"]["enabled"], false);
         assert!(state["systemProxy"]["backup"].is_null());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Batch C（BE-1）：退出兜底要把运行态停掉并还原启用前的系统代理备份。
+    #[test]
+    fn exit_restore_returns_backup_to_original_and_is_idempotent() {
+        let root = temp_root("exit-restore");
+        // 没有状态文件时是空操作，不写盘、不报错。
+        assert!(!restore_on_exit(&root));
+
+        dispatch(&root, "POST", "start", "", b"{}");
+        dispatch(
+            &root,
+            "POST",
+            "system-proxy",
+            "",
+            br#"{"enabled":true,"server":"127.0.0.1:7890"}"#,
+        );
+        assert_eq!(load_state(&root)["status"]["running"], true);
+        assert_eq!(load_state(&root)["systemProxy"]["enabled"], true);
+
+        assert!(restore_on_exit(&root));
+        let state = load_state(&root);
+        assert_eq!(state["status"]["running"], false);
+        assert_eq!(state["status"]["tunRunning"], false);
+        assert_eq!(state["systemProxy"]["enabled"], false);
+        assert!(state["systemProxy"]["backup"].is_null());
+
+        // 再调一次：幂等（没有可还原的东西就不写盘）。
+        assert!(!restore_on_exit(&root));
         let _ = std::fs::remove_dir_all(root);
     }
 

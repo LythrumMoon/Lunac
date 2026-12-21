@@ -49,6 +49,8 @@ pub mod mind_graph;
 pub mod mind_embed;
 // M4.1（2026-12-09）：可选外部向量后端（ONNX Runtime / llama.cpp）+ 内置 n-gram 组合器。
 pub mod embed_backends;
+// Batch C（BE-3）：统一错误语义分类 + 中文化映射的唯一出口；daemon 路由层直接使用。
+pub mod error_localize;
 // M10: deterministic 15-task eval harness (manifest: `evals/core-15.json`).
 pub mod eval_harness;
 // M4（2026-12-09）：本地语义检索与 `mind.db` 长期记忆向量化。

@@ -398,6 +398,59 @@ export function restoreGlobalAudioNow(): void {
   void restoreGlobalAudio();
 }
 
+/**
+ * Batch C（BE-1）：hand the OS proxy settings back before the app quits.
+ *
+ * Same discipline as `restoreGlobalAudio`: short timeout, never throws,
+ * fire-and-forget. Two daemon calls on the quit path — `POST /api/proxy/stop`
+ * stops the engine state and `POST /api/proxy/system-proxy {enabled:false}`
+ * restores the backed-up system proxy snapshot (`routes/proxy.rs`). Without
+ * this the user's machine could be left pointing at a proxy that no longer
+ * exists once the daemon is gone.
+ */
+export async function restoreSystemProxy(timeoutMs = 900): Promise<boolean> {
+  const handshake = daemon?.handshake;
+  if (!handshake) {
+    return false;
+  }
+  const base = `http://127.0.0.1:${handshake.port}`;
+  const auth = `Bearer ${handshake.token}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  const post = async (route: string, payload: string): Promise<boolean> => {
+    try {
+      const response = await fetch(`${base}${route}`, {
+        method: "POST",
+        headers: {
+          Authorization: auth,
+          "Content-Type": "application/json",
+        },
+        body: payload,
+        signal: controller.signal,
+      });
+      return response.ok;
+    } catch {
+      // Daemon already gone / slow: the quit path must never block on this.
+      return false;
+    }
+  };
+  try {
+    const stopped = await post("/api/proxy/stop", "{}");
+    const restored = await post("/api/proxy/system-proxy", JSON.stringify({ enabled: false }));
+    return stopped && restored;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Sync wrapper for `before-quit`. */
+export function restoreSystemProxyNow(): void {
+  void restoreSystemProxy();
+}
+
 /** 包 2: 运行态热更新协调器（前端免重启热切 + 后端空闲原子替换）。 */
 let hotUpdate: HotUpdateCoordinator | null = null;
 /** 自举自更新：最近一次一键编译 / 热推的阶段与尾部日志。 */
@@ -2284,6 +2337,9 @@ app.on("before-quit", () => {
   // VB-Cable; hand it back to the original physical speaker before the daemon
   // stops, or the machine ends up with no sound at all.
   restoreGlobalAudioNow();
+  // Batch C（BE-1）：退出前停掉代理并还原系统代理设置（先备份快照再恢复），
+  // 短超时 / 不抛错 / 不等待结果，daemon 在 `will-quit` 的 `stop()` 之前会收到它。
+  restoreSystemProxyNow();
   // The screenshot overlay / preview popup must never outlive the app.
   screenshotOverlay?.dispose();
   screenshotOverlay = null;
