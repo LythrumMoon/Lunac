@@ -5402,6 +5402,9 @@ button {
 .lunac-settings-window__body {
   display: flex;
   flex: 1;
+  /* Batch 6（Theme-1）：`min-width: 0` 让右侧内容列真正能收缩，否则
+     `flex: 1` 子项按 min-content 撑开后，风格页右栏会溢出被裁掉。 */
+  min-width: 0;
   min-height: 0;
 }
 
@@ -5731,15 +5734,28 @@ button {
 }
 
 /* 内嵌在「设置 → 风格」时给双栏留出宽屏空间：右欄略宽于左欄，
-   让 2 列色卡一屏看全。 */
+   让 2 列色卡一屏看全。
+   Batch 6（Theme-1）：两栏都不再写固定 `min-width` 下限，统一
+   `flex-basis: 0` + `min-width: 0`，列宽只由比例决定，窗口拉窄时等比
+   收缩，右栏（hex 输入、毛玻璃 / 透明度滑块）不会被右边缘裁掉。 */
+.lunac-settings-window__content[data-category="appearance"] .lunac-theme-editor__body {
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* Batch 6（Theme-1）：嵌入「设置 → 风格」时两栏都用 `flex-basis: 0` +
+   `min-width: 0`。旧版把下限写成 `min(260px, 46%)` / `min(300px, 54%)`，
+   但那仍然是一个「下限」——窗口拉窄时两栏的下限之和会把总宽度顶超，
+   右栏（hex 输入、毛玻璃 / 透明度滑块）就被右边缘裁掉。这里彻底取消
+   固定下限：列宽只由 flex 比例决定，永远装得进容器。 */
 .lunac-settings-window__content[data-category="appearance"] .lunac-theme-editor__left {
-  flex: 1 1 46%;
-  min-width: 260px;
+  flex: 46 1 0;
+  min-width: 0;
 }
 
 .lunac-settings-window__content[data-category="appearance"] .lunac-theme-editor__right {
-  flex: 1 1 54%;
-  min-width: 300px;
+  flex: 54 1 0;
+  min-width: 0;
 }
 
 .lunac-appearance-pane__background {
@@ -5873,6 +5889,59 @@ button {
 .lunac-appearance-pane__preview-accent {
   font-size: 11px;
   font-weight: 600;
+}
+
+.lunac-appearance-pane__size {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lunac-appearance-pane__size-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+}
+
+.lunac-appearance-pane__size-field > span:first-child {
+  flex: none;
+  white-space: nowrap;
+}
+
+.lunac-appearance-pane__size-field input[type="number"] {
+  flex: 1 1 84px;
+  min-width: 0;
+  width: 84px;
+  height: 26px;
+  padding: 0 6px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 6px;
+  background: var(--lunac-background);
+  color: var(--lunac-text);
+  font-family: inherit;
+  font-size: 11.5px;
+}
+
+.lunac-appearance-pane__size-field input[type="number"]:focus {
+  outline: none;
+  border-color: rgba(var(--lunac-accent-rgb), 0.6);
+}
+
+.lunac-appearance-pane__size-unit {
+  flex: none;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+}
+
+.lunac-appearance-pane__size-note {
+  margin: 6px 0 0;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
 }
 
 .lunac-appearance-pane__tunables {
@@ -13009,6 +13078,48 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   );
 }
 
+/* Batch 6（Launcher-1）：主搜索结果区罩着背景图时不透明纯黑遮罩会盖住毛玻璃，
+   这里把「壁纸模式」下的实底全部撤掉，让背景图 + `ThemedBackdrop` 完整透出；
+   详细搜索（`data-detailed="true"`）保持自己的深色实底，读起来才稳。
+   这一层必须写在 7895 段的 Flutter parity 覆写之后，否则会被 `#1b1b1e` 顶掉。 */
+.lunac-launcher[data-detailed="false"] .lunac-launcher__results-scroll[data-backdrop="picture"],
+.lunac-launcher[data-detailed="false"]
+  .lunac-launcher__results-scroll[data-backdrop="picture"]
+  > .lunac-launcher__results,
+.lunac-launcher[data-detailed="false"]
+  .lunac-launcher__results-scroll[data-backdrop="picture"]
+  > .lunac-launcher__empty {
+  background: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+/* Batch 6（Launcher-1）：主搜索窗拖动区。搜索栏本身就是把手（上方 56px 的
+   挂件空白条也一起算作把手），交互控件一律标 `no-drag` 才点得动。
+   按禁令 19 不写 `cursor: grab`——拖动把手只用 `-webkit-app-region`。 */
+.lunac-launcher__searchbar,
+.lunac-launcher-stage {
+  -webkit-app-region: drag;
+}
+
+.lunac-launcher__input,
+.lunac-launcher__settings,
+.lunac-launcher__results,
+.lunac-launcher__results-scroll,
+.lunac-launcher__detailbar,
+.lunac-launcher__split,
+.lunac-launcher__detail,
+.lunac-launcher__clipboard,
+.lunac-launcher__clipboard-action,
+.lunac-launcher__settings-view,
+.lunac-launcher__custom-view,
+.lunac-mascot,
+.lunac-paste-drawer,
+.lunac-context-menu,
+.lunac-context-menu__item {
+  -webkit-app-region: no-drag;
+}
+
 /* ------------------------------------------------------------------ */
 /* 批次 1：自定义启动管理面板（主搜索输入「自定义启动」打开）           */
 /* ------------------------------------------------------------------ */
@@ -13571,12 +13682,18 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
 .lunac-theme-editor__body {
   display: flex;
   flex: 1 1 auto;
+  min-width: 0;
   min-height: 0;
 }
 
+/* Batch 6（Theme-1）：两栏都必须是「可收缩」的 flex 子项。以前左栏写死
+   `flex: 0 0 55%`、右栏 `flex: 1 1 45%` 又没有 `min-width: 0`，右栏里的
+   hex 输入与两个滑块按 min-content 撑开，超出的部分被右边缘直接裁掉。
+   现在统一 `flex-basis: 0` + `min-width: 0`：比例仍由 `flex-grow` 决定
+   （55 : 45），但两栏的最小宽度都是 0，窗口再窄也只是等比收缩，不会横向溢出。 */
 .lunac-theme-editor__left {
   display: flex;
-  flex: 0 0 55%;
+  flex: 55 1 0;
   flex-direction: column;
   gap: 10px;
   min-width: 0;
@@ -13638,7 +13755,7 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
 
 .lunac-theme-editor__right {
   display: flex;
-  flex: 1 1 45%;
+  flex: 45 1 0;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
@@ -13646,15 +13763,24 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
 
 .lunac-theme-editor__scroll {
   flex: 1 1 auto;
+  min-width: 0;
   min-height: 0;
   padding: 12px;
+  overflow-x: hidden;
   overflow-y: auto;
+}
+
+/* Batch 6（Theme-1）：风格页右栏里凡是横排的控件组都允许收缩，
+   这样 hex 输入与两个滑块在窄窗口下不会被右边缘裁掉。 */
+.lunac-theme-editor__scroll > .lunac-settings-section {
+  min-width: 0;
 }
 
 .lunac-theme-editor__background {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
 
 .lunac-theme-editor__thumb {
@@ -13674,8 +13800,13 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   color: var(--lunac-text-dim);
   font-size: 11.5px;
+}
+
+.lunac-theme-editor__slider > span:first-child {
+  flex: none;
 }
 
 .lunac-theme-editor__slider input[type="range"] {
@@ -13696,14 +13827,21 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 
 .lunac-theme-editor__color {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   color: var(--lunac-text-dim);
   font-size: 11.5px;
+}
+
+.lunac-theme-editor__color > span:first-child {
+  flex: none;
+  white-space: nowrap;
 }
 
 .lunac-theme-editor__color input[type="color"] {

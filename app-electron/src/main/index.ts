@@ -74,6 +74,7 @@ import {
   dibToBmpBuffer,
   imageMimeForExtension,
   normalizeImageBytes,
+  previewTargetSize,
   readFileTextSync,
   type FileTextPayload,
 } from "./filePreview";
@@ -93,11 +94,12 @@ function lightImageDataUrl(bytes: Uint8Array): string | null {
     if (image.isEmpty()) {
       return null;
     }
-    const { width } = image.getSize();
-    const light =
-      width > IMAGE_PREVIEW_MAX_WIDTH
-        ? image.resize({ width: IMAGE_PREVIEW_MAX_WIDTH, quality: "good" })
-        : image;
+    // Batch 6（Attach-1）：按最长边（不只是宽度）等比缩放，高瘦截图也能缩；
+    // BMP 解码后是位图，`toPNG()` 才压得出轻量 payload。
+    const target = previewTargetSize(image.getSize(), IMAGE_PREVIEW_MAX_WIDTH);
+    const light = target
+      ? image.resize({ width: target.width, height: target.height, quality: "good" })
+      : image;
     const png = light.toPNG();
     if (!png || png.length === 0) {
       return null;
@@ -1547,7 +1549,9 @@ async function bootstrap(): Promise<void> {
       }
       const maxLauncherH = Math.min(860, Math.max(680, screen.getPrimaryDisplay().workArea.height - 40));
       const clampedH = Math.max(68, Math.min(maxLauncherH, Math.round(Number(rawHeight) || 68)));
-      const clampedW = Math.max(680, Math.min(960, Math.round(Number(rawWidth) || 680)));
+      // Batch 6（Launcher-1）：「设置 → 风格 → 界面大小」允许 560..960，
+      // 主进程的下限跟着放到 560，否则用户选的窄宽度会被这里悄悄夹回 680。
+      const clampedW = Math.max(560, Math.min(960, Math.round(Number(rawWidth) || 680)));
       const [curW, curH] = win.getContentSize();
       if (curW !== clampedW || curH !== clampedH) {
         if (curW !== clampedW) {

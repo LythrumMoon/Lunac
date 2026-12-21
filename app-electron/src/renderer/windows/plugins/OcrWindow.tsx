@@ -79,18 +79,10 @@ export async function isOfflineOcrEngineInstalled(): Promise<boolean> {
 
 export const OCR_STATUS_ROUTE = "/api/tools/ocr/status";
 export const OCR_RECOGNIZE_ROUTE = "/api/tools/ocr/recognize";
+/** Batch 6（OCR-1）：系统截屏浮层 → 剪贴板新图落盘 → 返回绝对路径。 */
+export const OCR_CAPTURE_ROUTE = "/api/tools/ocr/capture";
 /** The optional offline engine pack (`PaddleOCR-json`) lives in the market. */
 export const OCR_ENGINE_PLUGIN_ID = "ocr";
-
-type OcrHost = {
-  getJson?: <T>(route: string) => Promise<T>;
-  postJson?: <T>(route: string, body: unknown) => Promise<T>;
-  invoke?: <T>(channel: string, ...args: unknown[]) => Promise<T>;
-};
-
-function lunacHost(): OcrHost | undefined {
-  return window.lunac as OcrHost | undefined;
-}
 
 /** One daemon GET; `daemonBridge` resolves the loopback handshake + Bearer. */
 export async function getDaemonJson<T>(route: string): Promise<T> {
@@ -258,6 +250,9 @@ export function OcrWindow({
 
   const recognize = async (path: string, mode: OcrTrack) => {
     if (!path) {
+      // Batch 6（OCR-1）：空 `path` 送到后端只会换回 `400 path is required`，
+      // 在本地就拦住并给出人话提示。
+      setNotice("还没有可识别的图片，请先截屏、识别剪贴板或选择文件");
       return;
     }
     setWorking(true);
@@ -288,26 +283,59 @@ export function OcrWindow({
       onScreenshot();
       return;
     }
-    // The daemon has no screen-capture route yet; the main process does, so the
-    // bridge is asked first and anything unsupported degrades to a notice.
-    const host = lunacHost();
-    if (!host?.invoke) {
-      setNotice("当前环境不支持截屏识别，请先截屏再使用识别剪贴板");
-      return;
-    }
+    // Batch 6（OCR-1）：主进程**没有** `lunac:screenshot:capture` 这个通道，旧代码
+    // `invoke` 它只会抛异常、按钮点了没反应。真实实现是 daemon 的
+    // `POST /api/tools/ocr/capture`（拉起系统截屏浮层，等剪贴板出现新图片后落盘
+    // 返回绝对路径）。拿不到路径 / 渠道不可用时给一句人话提示，绝不静默失败。
+    setNotice("");
     setWorking(true);
     try {
-      const saved = await host.invoke<string | undefined>("lunac:screenshot:capture");
-      if (saved) {
-        setPickedPath(saved);
-        await recognize(saved, track);
+      const payload = await postDaemonJson<{ ok?: boolean; path?: string; error?: string }>(
+        OCR_CAPTURE_ROUTE,
+        { timeoutMs: 20000 },
+      );
+      const path = typeof payload.path === "string" ? payload.path.trim() : "";
+      if (path) {
+        setPickedPath(path);
+        setLastDir(splitDir(path)[0]);
+        await recognize(path, track);
       } else {
-        setNotice("截屏已取消");
+        setNotice(
+          (typeof payload.error === "string" && payload.error.trim()) ||
+            "没有截到图片，请重试或先系统截屏再点「识别剪贴板」",
+        );
       }
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : "截屏失败");
+      console.error("[ocr] 截屏识别", error);
+      setNotice("没能拉起截屏识别；可先系统截屏，再点「识别剪贴板」");
     } finally {
       setWorking(false);
+    }
+  };
+
+  /** Batch 6（OCR-1）：不带磁盘路径的剪贴板图片先经宿主落盘拿到绝对路径。 */
+  const stageImageDataUrl = async (
+    dataUrl: string,
+    mime: string,
+  ): Promise<string> => {
+    const stage = (
+      window.lunac as
+        | {
+            stageClipboardImage?: (payload: {
+              data: string;
+              mime: string;
+            }) => Promise<string | null>;
+          }
+        | undefined
+    )?.stageClipboardImage;
+    if (typeof stage !== "function") {
+      return "";
+    }
+    try {
+      const staged = await stage({ data: dataUrl, mime });
+      return typeof staged === "string" ? staged.trim() : "";
+    } catch {
+      return "";
     }
   };
 
@@ -344,6 +372,30 @@ export function OcrWindow({
       } catch {
         // Clipboard access can be refused outright.
       }
+      // Batch 6（OCR-1）：浏览器剪贴板读不到图（Chromium 拒绝读截图 DIB 时会
+      // 走到这里），回退到 daemon 的原生剪贴板：它会把 CF_DIB / CF_BITMAP
+      // 直接落盘成 `<cache>/media/clipboard/<hash>.bmp` 并给出绝对路径。
+      setWorking(true);
+      try {
+        const native = await getDaemonJson<{
+          images?: string[];
+          files?: string[];
+        }>("/api/core/clipboard").catch(() => null);
+        const candidates = [...(native?.images ?? []), ...(native?.files ?? [])]
+          .map((item) => (typeof item === "string" ? item.trim() : ""))
+          .filter((item) => item && IMAGE_PATH_RE.test(item));
+        const discovered = candidates[0] ?? "";
+        if (discovered) {
+          setPickedPath(discovered);
+          setLastDir(splitDir(discovered)[0]);
+          await recognize(discovered, track);
+          return;
+        }
+      } catch {
+        // Fall through to the plain notice below.
+      } finally {
+        setWorking(false);
+      }
       setNotice("剪贴板里没有图片");
       return;
     }
@@ -360,22 +412,25 @@ export function OcrWindow({
       setNotice("剪贴板图片读取失败");
       return;
     }
+    // Batch 6（OCR-1）：OCR 后端只认绝对路径（空 `path` 会得到
+    // `400 path is required`）。截图 DIB / `.bmp` 剪贴板内容先在宿主侧落盘
+    // 成真文件，拿到绝对路径后再送 OCR。
+    const mime = (blob.type || "image/png").trim().toLowerCase();
     setWorking(true);
     try {
-      const payload = await postDaemonJson<OcrResult & { path?: string }>(OCR_RECOGNIZE_ROUTE, {
-        dataUrl,
-        mode: track,
-      });
-      if (payload.path) {
-        setPickedPath(payload.path);
+      const staged = await stageImageDataUrl(dataUrl, mime);
+      if (!staged) {
+        applyPayload({
+          text: "",
+          lines: [],
+          error: "剪贴板图片没能写入临时文件，无法识别",
+        });
+        setNotice("剪贴板图片没能写入临时文件");
+        return;
       }
-      applyPayload(payload);
-    } catch (error) {
-      applyPayload({
-        text: "",
-        lines: [],
-        error: error instanceof Error ? error.message : "识别失败",
-      });
+      setPickedPath(staged);
+      setLastDir(splitDir(staged)[0]);
+      await recognize(staged, track);
     } finally {
       setWorking(false);
     }

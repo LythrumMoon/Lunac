@@ -23,6 +23,12 @@ import {
   BACKGROUND_OPACITY_DEFAULT,
   BACKGROUND_OPACITY_MAX,
   BACKGROUND_OPACITY_MIN,
+  LAUNCHER_HEIGHT_MAX,
+  LAUNCHER_HEIGHT_MIN,
+  LAUNCHER_WIDTH_MAX,
+  LAUNCHER_WIDTH_MIN,
+  clampLauncherHeight,
+  clampLauncherWidth,
   resolveTheme,
   themeStore,
   type ThemeOverrides,
@@ -71,6 +77,10 @@ export function AppearancePane({
   const [scene, setScene] = useState<PreviewScene>(initialScene);
   const [localImage, setLocalImage] = useState<string | null>(backgroundImage);
   const [mascotMode, setMascotMode] = useState<MascotMode>(() => readMascotMode());
+  // 数字化「界面大小」：输入框只改草稿，点「保存」才写回 themeStore 并生效。
+  const [draftWidth, setDraftWidth] = useState(() => String(themeStore.launcherSize.width));
+  const [draftHeight, setDraftHeight] = useState(() => String(themeStore.launcherSize.height));
+  const [sizeSaved, setSizeSaved] = useState(false);
   const background = useBackdropSettings();
   const fileInput = useRef<HTMLInputElement>(null);
   const resolved = resolveTheme(overrides);
@@ -82,9 +92,21 @@ export function AppearancePane({
   useEffect(() => {
     const sync = () => {
       setOverrides({ ...seed.current, ...themeStore.customOverrides });
+      const size = themeStore.launcherSize;
+      setDraftWidth(String(size.width));
+      setDraftHeight(String(size.height));
     };
     return themeStore.subscribe(sync);
   }, []);
+
+  const saveLauncherSize = () => {
+    const width = clampLauncherWidth(Number(draftWidth));
+    const height = clampLauncherHeight(Number(draftHeight));
+    themeStore.setLauncherSize({ width, height });
+    setDraftWidth(String(width));
+    setDraftHeight(String(height));
+    setSizeSaved(true);
+  };
 
   const pickBackground = () => fileInput.current?.click();
 
@@ -268,6 +290,56 @@ export function AppearancePane({
                   {Math.round(background.opacity * 100)}%
                 </span>
               </label>
+            </section>
+
+            <section className="lunac-settings-section" aria-label="界面大小">
+              <h3>界面大小</h3>
+              <div className="lunac-appearance-pane__size">
+                <label className="lunac-appearance-pane__size-field">
+                  <span>宽度</span>
+                  <input
+                    type="number"
+                    aria-label="主搜索窗宽度"
+                    min={LAUNCHER_WIDTH_MIN}
+                    max={LAUNCHER_WIDTH_MAX}
+                    step={10}
+                    value={draftWidth}
+                    onChange={(event) => {
+                      setDraftWidth(event.target.value);
+                      setSizeSaved(false);
+                    }}
+                  />
+                  <span className="lunac-appearance-pane__size-unit">px</span>
+                </label>
+                <label className="lunac-appearance-pane__size-field">
+                  <span>高度</span>
+                  <input
+                    type="number"
+                    aria-label="主搜索窗高度"
+                    min={LAUNCHER_HEIGHT_MIN}
+                    max={LAUNCHER_HEIGHT_MAX}
+                    step={10}
+                    value={draftHeight}
+                    onChange={(event) => {
+                      setDraftHeight(event.target.value);
+                      setSizeSaved(false);
+                    }}
+                  />
+                  <span className="lunac-appearance-pane__size-unit">px</span>
+                </label>
+                <button
+                  type="button"
+                  className="lunac-settings-button"
+                  onClick={saveLauncherSize}
+                >
+                  保存
+                </button>
+              </div>
+              <p className="lunac-appearance-pane__size-note" data-testid="launcher-size-note">
+                {sizeSaved
+                  ? `已保存 · ${draftWidth} × ${draftHeight}px，主搜索窗已按此尺寸显示`
+                  : `当前生效 ${themeStore.launcherSize.width} × ${themeStore.launcherSize.height}px，改完点「保存」才生效`}
+              </p>
             </section>
 
             <section className="lunac-settings-section">

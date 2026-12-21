@@ -34,6 +34,10 @@ export const BACKGROUND_IMAGE_KEY = "lunac.appearance.backgroundImage";
 export const BACKGROUND_BLUR_KEY = "lunac.appearance.backgroundBlur";
 /** Backdrop opacity (0.05..1). */
 export const BACKGROUND_OPACITY_KEY = "lunac.appearance.backgroundOpacity";
+/** Launcher window width in CSS px (Batch 6: 数字化「界面大小」). */
+export const LAUNCHER_WIDTH_KEY = "lunac.appearance.launcherWidth";
+/** Launcher window height in CSS px. */
+export const LAUNCHER_HEIGHT_KEY = "lunac.appearance.launcherHeight";
 /** Persisted colour overrides, so every window and every restart agrees. */
 export const OVERRIDES_KEY = "lunac.appearance.overrides";
 
@@ -43,12 +47,20 @@ export const BACKGROUND_BLUR_DEFAULT = 12;
 export const BACKGROUND_OPACITY_MIN = 0.05;
 export const BACKGROUND_OPACITY_MAX = 1;
 export const BACKGROUND_OPACITY_DEFAULT = 0.35;
+export const LAUNCHER_WIDTH_MIN = 560;
+export const LAUNCHER_WIDTH_MAX = 960;
+export const LAUNCHER_WIDTH_DEFAULT = 680;
+export const LAUNCHER_HEIGHT_MIN = 240;
+export const LAUNCHER_HEIGHT_MAX = 860;
+export const LAUNCHER_HEIGHT_DEFAULT = 400;
 
 /** Every key whose change must wake the other open windows. */
 const APPEARANCE_KEYS: ReadonlySet<string> = new Set([
   BACKGROUND_IMAGE_KEY,
   BACKGROUND_BLUR_KEY,
   BACKGROUND_OPACITY_KEY,
+  LAUNCHER_WIDTH_KEY,
+  LAUNCHER_HEIGHT_KEY,
   OVERRIDES_KEY,
 ]);
 
@@ -64,6 +76,20 @@ export function clampBackgroundOpacity(value: number): number {
     return BACKGROUND_OPACITY_DEFAULT;
   }
   return Math.min(BACKGROUND_OPACITY_MAX, Math.max(BACKGROUND_OPACITY_MIN, value));
+}
+
+export function clampLauncherWidth(value: number): number {
+  if (!Number.isFinite(value)) {
+    return LAUNCHER_WIDTH_DEFAULT;
+  }
+  return Math.round(Math.min(LAUNCHER_WIDTH_MAX, Math.max(LAUNCHER_WIDTH_MIN, value)));
+}
+
+export function clampLauncherHeight(value: number): number {
+  if (!Number.isFinite(value)) {
+    return LAUNCHER_HEIGHT_DEFAULT;
+  }
+  return Math.round(Math.min(LAUNCHER_HEIGHT_MAX, Math.max(LAUNCHER_HEIGHT_MIN, value)));
 }
 
 function readStoredItem(key: string): string | null {
@@ -246,6 +272,12 @@ export interface BackgroundSettings {
   opacity: number;
 }
 
+/** Digitised launcher window size, edited in 「设置 → 风格」. */
+export interface LauncherSize {
+  width: number;
+  height: number;
+}
+
 export class ThemeStore {
   private overrides: ThemeOverrides = {};
   private backgroundImageValue: string | null = readStoredBackgroundImage();
@@ -258,6 +290,16 @@ export class ThemeStore {
     BACKGROUND_OPACITY_KEY,
     BACKGROUND_OPACITY_DEFAULT,
     clampBackgroundOpacity,
+  );
+  private launcherWidthValue: number = readStoredNumber(
+    LAUNCHER_WIDTH_KEY,
+    LAUNCHER_WIDTH_DEFAULT,
+    clampLauncherWidth,
+  );
+  private launcherHeightValue: number = readStoredNumber(
+    LAUNCHER_HEIGHT_KEY,
+    LAUNCHER_HEIGHT_DEFAULT,
+    clampLauncherHeight,
   );
   private listeners = new Set<(resolved: ResolvedTheme) => void>();
 
@@ -297,6 +339,10 @@ export class ThemeStore {
     };
   }
 
+  get launcherSize(): LauncherSize {
+    return { width: this.launcherWidthValue, height: this.launcherHeightValue };
+  }
+
   setBackgroundImage(image: string | null): void {
     const next = image && image.trim() ? image : null;
     this.backgroundImageValue = next;
@@ -315,6 +361,17 @@ export class ThemeStore {
     const next = clampBackgroundOpacity(opacity);
     this.backgroundOpacityValue = next;
     writeStoredItem(BACKGROUND_OPACITY_KEY, String(next));
+    this.commit();
+  }
+
+  /** Only 「保存」 calls this: the window never jumps while the user types. */
+  setLauncherSize(size: LauncherSize): void {
+    const width = clampLauncherWidth(size.width);
+    const height = clampLauncherHeight(size.height);
+    this.launcherWidthValue = width;
+    this.launcherHeightValue = height;
+    writeStoredItem(LAUNCHER_WIDTH_KEY, String(width));
+    writeStoredItem(LAUNCHER_HEIGHT_KEY, String(height));
     this.commit();
   }
 
@@ -388,6 +445,16 @@ export class ThemeStore {
       BACKGROUND_OPACITY_KEY,
       BACKGROUND_OPACITY_DEFAULT,
       clampBackgroundOpacity,
+    );
+    this.launcherWidthValue = readStoredNumber(
+      LAUNCHER_WIDTH_KEY,
+      LAUNCHER_WIDTH_DEFAULT,
+      clampLauncherWidth,
+    );
+    this.launcherHeightValue = readStoredNumber(
+      LAUNCHER_HEIGHT_KEY,
+      LAUNCHER_HEIGHT_DEFAULT,
+      clampLauncherHeight,
     );
     this.overrides = readStoredOverrides();
     this.commit();

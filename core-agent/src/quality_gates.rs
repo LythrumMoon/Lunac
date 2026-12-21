@@ -231,8 +231,10 @@ fn load_all_css(cwd: &Path) -> String {
 
 /// TSX 里出现的 `lunac-*` **类名**（去重、有序）。
 ///
-/// 两类必须排除，否则会假阳：
+/// 三类必须排除，否则会假阳：
 ///   · CSS 自定义属性 `var(--lunac-accent-rgb)` —— 前面是 `--`，那不是类名；
+///   · 长标识符的一部分，例如 HTTP 头名 `x-lunac-token` —— `lunac-token` 前面
+///     紧挨着标识符字符（字母 / 数字 / `-` / `_`），它根本不是独立的类名；
 ///   · 纯编号的 `lunac-2`（版本名 / 实验名，`lunac-step-2` 仍保留）。
 fn lunac_classes_in(text: &str) -> BTreeSet<String> {
     static R: OnceLock<regex::Regex> = OnceLock::new();
@@ -241,6 +243,14 @@ fn lunac_classes_in(text: &str) -> BTreeSet<String> {
         .filter(|m| {
             // `var(--lunac-x)` / `getPropertyValue("--lunac-x")` 里的变量名不是类名。
             !text[..m.start()].ends_with("--")
+        })
+        // `x-lunac-token` 这类长标识符里的片段不是类名：命中位置前面若还粘着
+        // 字母 / 数字，就说明它是更长标识符的一部分。
+        .filter(|m| {
+            !text[..m.start()]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric())
         })
         .map(|m| m.as_str().to_string())
         .filter(|c| {
@@ -686,6 +696,39 @@ mod tests {
         assert!(
             !w.iter().any(|w| w.category == "tsx-css-missing"),
             "注释 / data-* 里的占位类名不该报: {w:?}"
+        );
+    }
+
+    #[test]
+    fn header_names_and_long_identifiers_are_not_class_names() {
+        let dir = tmp_dir("tsx_css_identifier");
+        write(
+            &dir,
+            "app-electron/src/renderer/styles/tokens.css",
+            ".lunac-a { color: red; }\n",
+        );
+        // `x-lunac-token` 是 HTTP 头名，里面的 `lunac-token` 不是样式钩子。
+        let tsx = write(
+            &dir,
+            "app-electron/src/renderer/windows/launcher/Launcher.tsx",
+            "const headers = endpoint.token ? { \"x-lunac-token\": endpoint.token } : undefined;\nconst el = <div className=\"lunac-a\" />;\n",
+        );
+        let w = audit_cross_layer_closure(&[tsx], &dir);
+        assert!(
+            !w.iter().any(|w| w.category == "tsx-css-missing"),
+            "长标识符里的片段不该当成缺失类名: {w:?}"
+        );
+
+        // 独立出现的 `lunac-ghost` 照旧要报（不能用这条规则兜底）。
+        let real = write(
+            &dir,
+            "app-electron/src/renderer/windows/chat/Chat.tsx",
+            "const el = <div className=\"lunac-ghost\" />;\n",
+        );
+        let w = audit_cross_layer_closure(&[real], &dir);
+        assert!(
+            w.iter().any(|w| w.category == "tsx-css-missing" && w.message.contains("lunac-ghost")),
+            "独立类名必须照报: {w:?}"
         );
     }
 

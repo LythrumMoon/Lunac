@@ -50,6 +50,40 @@ export const MAX_IMAGE_PREVIEW_BYTES = 40 * 1024 * 1024;
 /** Longest edge handed to the renderer; larger images are scaled down. */
 export const IMAGE_PREVIEW_MAX_WIDTH = 640;
 
+/** Target box for one preview downscale: the longest edge is capped. */
+export interface PreviewTargetSize {
+  width: number;
+  height: number;
+}
+
+/**
+ * Batch 6 (Attach-1): compute the size a preview copy should be re-encoded at.
+ *
+ * The longest edge — not just the width — drives the scale, so a tall skinny
+ * screenshot is downscaled too. Returns `null` when the image already fits, so
+ * callers skip the resize/re-encode pass entirely.
+ */
+export function previewTargetSize(
+  size: PreviewTargetSize,
+  maxEdge: number = IMAGE_PREVIEW_MAX_WIDTH,
+): PreviewTargetSize | null {
+  const width = Math.trunc(Number(size.width) || 0);
+  const height = Math.trunc(Number(size.height) || 0);
+  if (width <= 0 || height <= 0) {
+    return null;
+  }
+  const cap = Math.max(1, Math.trunc(maxEdge));
+  const longest = Math.max(width, height);
+  if (longest <= cap) {
+    return null;
+  }
+  const scale = cap / longest;
+  return {
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale)),
+  };
+}
+
 /**
  * Bytes Chromium can actually decode for this extension.
  *

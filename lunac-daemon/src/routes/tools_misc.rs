@@ -110,6 +110,26 @@ fn ocr_dispatch(root: &Path, method: &str, rest: &str, body: &[u8]) -> Response 
                 })),
             }
         }
+        // Batch 6（OCR-1）：「截屏识别」。实现一直在 `lunac_core::ocr::capture_screen`
+        // 里，但从来没有暴露成路由，前端只能去 invoke 一个不存在的主进程通道，
+        // 点下去就是静默失败。这里把那条链路接通：拉起系统截屏浮层，等剪贴板
+        // 出现新图片后落盘，返回绝对路径给渲染层继续走 OCR。
+        ("POST", "capture") => {
+            let timeout_ms = body_json(body)
+                .ok()
+                .and_then(|value| value.get("timeoutMs").and_then(Value::as_u64))
+                .unwrap_or(20_000)
+                .clamp(1_000, 60_000);
+            let raw = lunac_core::ocr::capture_screen(std::time::Duration::from_millis(timeout_ms));
+            let parsed = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}));
+            let path = parsed.get("path").and_then(Value::as_str).unwrap_or("");
+            let error = parsed.get("error").and_then(Value::as_str).unwrap_or("");
+            Response::ok(json!({
+                "ok": !path.trim().is_empty(),
+                "path": path,
+                "error": error,
+            }))
+        }
         _ => Response::error("404 Not Found", "unknown OCR action"),
     }
 }

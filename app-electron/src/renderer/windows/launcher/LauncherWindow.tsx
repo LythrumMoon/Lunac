@@ -21,6 +21,7 @@ import {
 import trayIconUrl from "../../assets/tray_icon.png";
 import { ThemedBackdrop, useBackdropSettings } from "../../components/ThemedBackdrop";
 import "../../styles/launcher-polish.css";
+import { themeStore, LAUNCHER_HEIGHT_DEFAULT } from "../../stores/themeStore";
 import { CatMascot } from "./CatMascot";
 import { PasteDrawer, filePathsFromFiles, uniqueFilePaths } from "./PasteDrawer";
 import { buildSmartActions } from "./smartActions";
@@ -490,6 +491,15 @@ export function LauncherWindow({
   const [customName, setCustomName] = useState("");
   const [customTarget, setCustomTarget] = useState("");
   const [customArgs, setCustomArgs] = useState("");
+  // Batch 6（Launcher-1）：「设置 → 风格 → 界面大小」保存的宽高在这里生效，
+  // 并随 `themeStore` 的 `storage` 同步跨窗口更新。
+  const [launcherSize, setLauncherSizeState] = useState(() => themeStore.launcherSize);
+  useEffect(
+    () => themeStore.subscribe(() => setLauncherSizeState(themeStore.launcherSize)),
+    [],
+  );
+  const launcherWidth = launcherSize.width;
+  const launcherHeight = launcherSize.height;
   const inputRef = useRef<HTMLInputElement>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const rootRef = useRef<HTMLElement | null>(null);
@@ -596,7 +606,7 @@ export function LauncherWindow({
   }, [settingsOpen]);
 
   const hasDrawer = !settingsOpen && attachedFiles.length > 0;
-  const totalWidth = hasDrawer ? LAUNCHER_WIDTH + 240 : LAUNCHER_WIDTH;
+  const totalWidth = hasDrawer ? launcherWidth + 240 : launcherWidth;
   // Item 2: detailed search pages by the 604px split, compact mode by five rows.
   const pageRows = detailedSearch ? DETAIL_VISIBLE_ROWS : MAX_VISIBLE_ROWS;
 
@@ -609,7 +619,7 @@ export function LauncherWindow({
     }
     // Settings uses a fixed 580px height so switching categories never resizes the window.
     if (settingsOpen) {
-      void resize(580, LAUNCHER_WIDTH);
+      void resize(580, launcherWidth);
       return;
     }
     const node = stageRef.current ?? rootRef.current;
@@ -618,15 +628,26 @@ export function LauncherWindow({
     }
     const pushSize = () => {
       const h = Math.ceil(node.getBoundingClientRect().height);
-      if (h > 0) {
-        void resize(h + 4, totalWidth);
+      if (h <= 0) {
+        return;
       }
+      // Batch 6（Launcher-1）：「界面大小」里保存的高度直接决定窗口高度；
+      // 还停在默认值时保持原来的「按内容测量」行为，紧凑列表不会被硬拉高。
+      const height = launcherHeight === LAUNCHER_HEIGHT_DEFAULT ? h + 4 : launcherHeight;
+      void resize(height, totalWidth);
     };
     pushSize();
     const observer = new ResizeObserver(pushSize);
     observer.observe(node);
     return () => observer.disconnect();
-  }, [settingsOpen, visibleResults.length, attachedFiles.length, totalWidth]);
+  }, [
+    settingsOpen,
+    visibleResults.length,
+    attachedFiles.length,
+    totalWidth,
+    launcherWidth,
+    launcherHeight,
+  ]);
 
   const setQuery = (value: string) => {
     if (controlledQuery === undefined) {
@@ -1020,7 +1041,7 @@ export function LauncherWindow({
             leaveLauncher();
           }}
         />
-        <div className="lunac-launcher-main" style={{ width: LAUNCHER_WIDTH }}>
+        <div className="lunac-launcher-main" style={{ width: launcherWidth }}>
           {!settingsOpen ? (
             <CatMascot
               focused={inputFocused}
@@ -1032,7 +1053,7 @@ export function LauncherWindow({
           <section
             ref={rootRef}
             className={className ? `lunac-launcher ${className}` : "lunac-launcher"}
-            style={{ width: LAUNCHER_WIDTH }}
+            style={{ width: launcherWidth }}
             onDragOver={(event) => event.preventDefault()}
             onDrop={handleDrop}
             draggable={false}
