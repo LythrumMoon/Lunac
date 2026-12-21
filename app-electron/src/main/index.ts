@@ -48,6 +48,7 @@ import {
   type SelfUpdateSnapshot,
 } from "./selfSourceUpdate";
 import { stageClipboardImage } from "./clipboardStaging";
+import { saveScreenshot, type ScreenshotSaveResult } from "./screenshotStore";
 import {
   checkGithubRelease,
   downloadReleaseAsset,
@@ -1351,6 +1352,18 @@ async function bootstrap(): Promise<void> {
       }
       const mime = typeof payload.mime === "string" ? payload.mime : "";
       return stageClipboardImage(root, payload.data, mime);
+    },
+  );
+  // Batch 8 (Shot-1)：截屏标注后的 PNG 落盘。默认写到
+  // `<data root>/ModuleData/screenshot/`，由用户在截屏页配置目录。
+  ipcMain.handle(
+    "lunac:screenshot-save",
+    (_event, payload?: { data?: unknown; dir?: unknown }): ScreenshotSaveResult => {
+      if (!payload || typeof payload.data !== "string") {
+        return { ok: false, error: "截屏数据无效，没能保存" };
+      }
+      const dir = typeof payload.dir === "string" ? payload.dir : "";
+      return saveScreenshot(root, payload.data, dir);
     },
   );
   // R3: renderer `window.onerror` / `unhandledrejection` reports arrive here and

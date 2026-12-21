@@ -24,7 +24,14 @@ import "../../styles/launcher-polish.css";
 import { themeStore, LAUNCHER_HEIGHT_DEFAULT } from "../../stores/themeStore";
 import { CatMascot } from "./CatMascot";
 import { PasteDrawer, filePathsFromFiles, uniqueFilePaths } from "./PasteDrawer";
-import { buildSmartActions } from "./smartActions";
+import { buildSmartActions, isMemoResult, memoResultRows } from "./smartActions";
+import {
+  loadMemoEntries,
+  matchMemoEntries,
+  createMemoEntry,
+  broadcastMemoChange,
+  type MemoEntry,
+} from "../../stores/memoStore";
 import {
   CUSTOM_LAUNCH_BUILTIN,
   CUSTOM_LAUNCH_BUILTIN_ID,
@@ -339,11 +346,15 @@ export function buildLauncherResults(
   results: readonly LauncherResult[],
   query: string,
   recentIds: readonly string[] = [],
+  memos: readonly MemoEntry[] = [],
 ): LauncherResult[] {
   const filtered = filterLauncherResults(results, query, recentIds);
+  // Batch 8（Memo-1）：主搜索同时匹配备忘录的关键词 / 标题 / 正文。
+  const memoRows = memoResultRows(matchMemoEntries(memos, query));
+  const merged = memoRows.length > 0 ? [...memoRows, ...filtered] : filtered;
   const calculated = evaluateCalculator(query);
   if (!calculated) {
-    return filtered;
+    return merged;
   }
   return [
     {
@@ -353,7 +364,7 @@ export function buildLauncherResults(
       subtitle: "计算器",
       keywords: [calculated],
     },
-    ...filtered,
+    ...merged,
   ];
 }
 
@@ -395,6 +406,11 @@ export interface LauncherWindowProps {
   onRevealResult?: (result: LauncherResult) => void;
   onSendToAi?: (result: LauncherResult) => void;
   onRemoveRecent?: (result: LauncherResult) => void;
+  /**
+   * Batch 8（Memo-1）：主搜索的「添加到备忘录」快捷动作把输入文字交出去；
+   * 未提供时组件自己写 daemon，宿主可覆盖。
+   */
+  onAddMemo?: (text: string) => void;
   onDetailedSearchChange?: (active: boolean, scope: LauncherDetailScope) => void;
   defaultDetailedSearch?: boolean;
   defaultDetailScope?: LauncherDetailScope;
@@ -459,6 +475,7 @@ export function LauncherWindow({
   onRevealResult,
   onSendToAi,
   onRemoveRecent,
+  onAddMemo,
   onDetailedSearchChange,
   defaultDetailedSearch = false,
   defaultDetailScope = "all",
@@ -498,6 +515,19 @@ export function LauncherWindow({
     () => themeStore.subscribe(() => setLauncherSizeState(themeStore.launcherSize)),
     [],
   );
+  // Batch 8（Memo-1）：主搜索要匹配随手便签，所以这里持有一份只读镜像。
+  const [memos, setMemos] = useState<MemoEntry[]>([]);
+  useEffect(() => {
+    let cancelled = false;
+    void loadMemoEntries().then((loaded) => {
+      if (!cancelled) {
+        setMemos(loaded);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const launcherWidth = launcherSize.width;
   const launcherHeight = launcherSize.height;
   const inputRef = useRef<HTMLInputElement>(null);
@@ -529,13 +559,13 @@ export function LauncherWindow({
     [attachedFiles, query, settingsOpen],
   );
   const visibleResults = useMemo(() => {
-    const core = buildLauncherResults(results, query, recentIds);
+    const core = buildLauncherResults(results, query, recentIds, memos);
     const custom = filterCustomLaunches(customLaunchResults(customLaunches), query);
     const builtinCustom = showsCustomLaunchBuiltin(query) ? [CUSTOM_LAUNCH_BUILTIN] : [];
     return attachedFiles.length > 0
       ? [...smartActions, ...core, ...custom, ...builtinCustom]
       : [...core, ...custom, ...builtinCustom, ...smartActions];
-  }, [attachedFiles.length, query, recentIds, results, smartActions, customLaunches]);
+  }, [attachedFiles.length, query, recentIds, results, smartActions, customLaunches, memos]);
   const selectedResult = visibleResults[selected];
   // Item 1: the host loader wins; without one the daemon endpoint is used.
   const loadIcon = onLoadIcon ?? loadLauncherShellIcon;
@@ -829,6 +859,27 @@ export function LauncherWindow({
     return true;
   };
 
+  /** Batch 8（Memo-1）：把当前输入存进随手便签，并用新条目刷新本窗口的镜像。 */
+  const addMemoFromQuery = (text: string) => {
+    const body = text.trim();
+    if (!body) {
+      return;
+    }
+    const entry: MemoEntry = {
+      id: `memo-${Date.now()}`,
+      text: body,
+      ts: Date.now(),
+    };
+    setMemos((current) => [entry, ...current]);
+    if (onAddMemo) {
+      onAddMemo(body);
+      return;
+    }
+    void createMemoEntry({ text: body })
+      .then(() => broadcastMemoChange())
+      .catch(() => {});
+  };
+
   const activate = () => {
     const result = selectedResult;
     if (!result) {
@@ -839,6 +890,21 @@ export function LauncherWindow({
     // the host so the launcher stays a single routing surface.
     if (result.id === "smart:settings" && onOpenSettings) {
       onOpenSettings();
+      return;
+    }
+    // Batch 8（Memo-1）：常驻「添加到备忘录」把键入的纯文字存进随手便签。
+    if (result.id === "smart:memo") {
+      addMemoFromQuery(query);
+      setQuery("");
+      return;
+    }
+    // 命中备忘录的结果卡片：打开工具箱里的随手便签继续编辑。
+    if (isMemoResult(result)) {
+      onActivateResult?.(result);
+      if (!onActivateResult) {
+        window.lunac?.openWindow("plugin:toolbox").catch(() => {});
+        leaveLauncher();
+      }
       return;
     }
     if (activateCustomRow(result)) {

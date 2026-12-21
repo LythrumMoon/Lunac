@@ -5,6 +5,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConvertWindow } from "../src/renderer/windows/plugins/ConvertWindow";
 import { MemoWindow } from "../src/renderer/windows/plugins/MemoWindow";
 import { OcrWindow, formatOcrElapsed, ocrReceipt } from "../src/renderer/windows/plugins/OcrWindow";
+import {
+  ScreenshotPane,
+  SHOT_MODES,
+  SHOT_TOOLS,
+  DEFAULT_SHOT_DIR,
+} from "../src/renderer/windows/plugins/ScreenshotPane";
 import { PluginConsoleWindow } from "../src/renderer/windows/plugins/PluginConsoleWindow";
 
 afterEach(cleanup);
@@ -78,7 +84,7 @@ describe("ConvertWindow", () => {
     fireEvent.click(screen.getByRole("button", { name: "视频格式转换" }));
     expect(onTab).toHaveBeenCalledWith("video");
     expect(onTarget).toHaveBeenCalledWith("mp4");
-    fireEvent.click(screen.getByRole("button", { name: "webm" }));
+    fireEvent.click(screen.getByRole("button", { name: ".webm" }));
     expect(onTarget).toHaveBeenCalledWith("webm");
     fireEvent.click(screen.getByRole("button", { name: "开始转换" }));
     expect(onConvert).toHaveBeenCalledWith("D:/p/a.pdf", "webm");
@@ -97,42 +103,80 @@ describe("ConvertWindow", () => {
 });
 
 describe("MemoWindow", () => {
-  it("saves a memo and shows it in history", () => {
+  it("saves a memo and shows it in the side list", () => {
     const onSave = vi.fn();
     render(<MemoWindow initialDraft="hello memo" onSave={onSave} />);
     fireEvent.click(screen.getByRole("button", { name: "保存为备忘录" }));
     expect(onSave).toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "历史记录" }));
     expect(screen.getByText("hello memo")).toBeTruthy();
   });
 
-  it("edits, copies, deletes and confirms clearing all", () => {
+  it("writes keywords into the saved entry", () => {
+    const onSave = vi.fn();
+    render(<MemoWindow initialDraft="weekly report" onSave={onSave} />);
+    fireEvent.change(screen.getByLabelText("触发关键词"), { target: { value: "周报, weekly" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存为备忘录" }));
+    expect(onSave.mock.calls[0][0].keywords).toEqual(["周报", "weekly"]);
+  });
+
+  it("edits, copies, pins, deletes and confirms clearing all", () => {
     const onDelete = vi.fn();
     const onClear = vi.fn();
     const onCopy = vi.fn();
     render(
       <MemoWindow
-        initialEntries={[{ id: "m1", text: "saved text", tag: "#proj", ts: 1 }]}
+        initialEntries={[{ id: "m1", text: "saved text", keywords: ["k1"], ts: 1 }]}
         onDelete={onDelete}
         onClear={onClear}
         onCopy={onCopy}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "历史记录" }));
     fireEvent.click(screen.getByRole("button", { name: "复制" }));
     expect(onCopy).toHaveBeenCalledWith("saved text");
     fireEvent.click(screen.getByRole("button", { name: "编辑" }));
     expect((screen.getByLabelText("备忘录内容") as HTMLTextAreaElement).value).toBe("saved text");
+    expect((screen.getByLabelText("触发关键词") as HTMLInputElement).value).toBe("k1");
+    fireEvent.click(screen.getByRole("button", { name: "置顶" }));
+    expect(screen.getByRole("button", { name: "取消置顶" })).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "历史记录" }));
     fireEvent.click(screen.getByRole("button", { name: "删除" }));
     expect(onDelete).toHaveBeenCalledWith("m1");
 
-    fireEvent.click(screen.getByRole("button", { name: "返回编辑" }));
     fireEvent.click(screen.getByRole("button", { name: "清空全部" }));
     expect(screen.getByRole("button", { name: "确定清空全部备忘录？" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "确定清空全部备忘录？" }));
     expect(onClear).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("ScreenshotPane", () => {
+  it("offers every mode, annotation tool and post action", () => {
+    const onSendToOcr = vi.fn();
+    render(<ScreenshotPane showHead={false} onSendToOcr={onSendToOcr} />);
+    expect(SHOT_MODES.map((mode) => mode.id)).toEqual([
+      "fullscreen",
+      "window",
+      "region",
+      "delayed",
+    ]);
+    expect(SHOT_TOOLS.map((tool) => tool.id)).toEqual([
+      "rect",
+      "arrow",
+      "pen",
+      "text",
+      "mosaic",
+    ]);
+    expect(DEFAULT_SHOT_DIR).toBe("ModuleData/screenshot/");
+    fireEvent.click(screen.getByRole("button", { name: "区域框选" }));
+    fireEvent.click(screen.getByRole("button", { name: "延时截屏" }));
+    expect(screen.getByRole("button", { name: "5s" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "箭头" }));
+    expect(screen.getByRole("button", { name: "撤销" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "清空标注" })).toBeTruthy();
+    expect((screen.getByLabelText("截屏热键") as HTMLInputElement).value).toBe("Ctrl+Alt+S");
+    expect((screen.getByLabelText("保存目录") as HTMLInputElement).value).toBe(DEFAULT_SHOT_DIR);
+    // 没有截图时后动作按钮保持禁用，避免空路径送进 OCR。
+    expect((screen.getByRole("button", { name: "直达 OCR 识别" }) as HTMLButtonElement).disabled).toBe(true);
   });
 });
 

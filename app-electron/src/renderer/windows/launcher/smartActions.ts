@@ -8,6 +8,7 @@
  */
 
 import type { LauncherResult } from "./ResultList";
+import { memoTitle, type MemoMatch } from "../../stores/memoStore";
 
 /** How an attached file is handled. */
 export type AttachmentKind = "image" | "media" | "doc" | "other";
@@ -118,7 +119,6 @@ export function hasConvertibleAttachment(files: readonly string[]): boolean {
     return kind === "media" || kind === "doc";
   });
 }
-
 /** Video attachments rename the convert action to `转换视频`. */
 export function hasVideoAttachment(files: readonly string[]): boolean {
   return files.some((file) => VIDEO_EXTENSIONS.has(extensionOf(file)));
@@ -133,6 +133,9 @@ export interface SmartActionSources {
  * Build the smart action rows prepended to the launcher results. The AI row is
  * present for a typed query even without attachments (「用 AI 助手回答…」), the
  * OCR and convert rows only appear when an attachment of that class is staged.
+ *
+ * Batch 8（Memo-1）：只要键入了纯文字，结果区常驻一条「添加到备忘录」，
+ * 与问 AI 同级——点击 / 回车就把这段文字存进随手便签。
  */
 export function buildSmartActions(
   files: readonly string[],
@@ -140,7 +143,7 @@ export function buildSmartActions(
 ): LauncherResult[] {
   const typed = query.trim();
   if (files.length === 0) {
-    // 纯输入文字也给出「以此文本问 AI」：只预填输入框，绝不自动发送。
+    // 纯输入文字：问 AI + 添加到备忘录，两条都是纯文字动作。
     if (!typed) {
       return [];
     }
@@ -152,6 +155,14 @@ export function buildSmartActions(
         subtitle: "只预填输入框，不会自动发送",
         keywords: ["ai", "提问", "chat", "助手", typed],
         score: 380,
+      },
+      {
+        id: "smart:memo",
+        kind: "action",
+        title: "添加到备忘录",
+        subtitle: `把「${typed}」存进随手便签`,
+        keywords: ["memo", "备忘录", "便签", "记下", typed],
+        score: 370,
       },
     ];
   }
@@ -189,10 +200,55 @@ export function buildSmartActions(
     keywords: ["ai", "附件", "提问", "chat"],
     score: 380,
   });
+  if (typed) {
+    rows.push({
+      id: "smart:memo",
+      kind: "action",
+      title: "添加到备忘录",
+      subtitle: `把「${typed}」存进随手便签`,
+      keywords: ["memo", "备忘录", "便签", "记下", typed],
+      score: 370,
+    });
+  }
   return rows;
 }
 
 /** `true` for the smart rows built above (kept stable for host routing). */
 export function isSmartActionResult(id: string): boolean {
-  return id === "smart:ocr" || id === "smart:convert" || id === "smart:ask-ai";
+  return (
+    id === "smart:ocr" ||
+    id === "smart:convert" ||
+    id === "smart:ask-ai" ||
+    id === "smart:memo"
+  );
+}
+
+/** 备忘录命中的结果行 id 前缀；点击时打开随手便签继续编辑。 */
+export const MEMO_RESULT_PREFIX = "memo:";
+
+/**
+ * 主搜索命中备忘录：展示成结果卡片（标题 = 便签首行，副标题 = 命中原因 +
+ * 正文片段），命中来自 `keywords` 自定义关键词 + 标题 + 正文。
+ */
+export function memoResultRows(hits: readonly MemoMatch[]): LauncherResult[] {
+  return hits.map(({ entry, hitField }) => {
+    const reason =
+      hitField === "keyword" ? "关键词命中" : hitField === "title" ? "标题命中" : "正文命中";
+    const keywords = (entry.keywords ?? []).join(" · ");
+    const body = entry.text.replace(/\s+/g, " ").trim();
+    const snippet = body.length > 60 ? `${body.slice(0, 60)}…` : body;
+    return {
+      id: `${MEMO_RESULT_PREFIX}${entry.id}`,
+      kind: "action",
+      title: memoTitle(entry),
+      subtitle: keywords ? `${reason} · ${keywords}` : `${reason} · ${snippet}`,
+      keywords: [...(entry.keywords ?? []), entry.text],
+      score: 330,
+    } satisfies LauncherResult;
+  });
+}
+
+/** 结果行是否来自备忘录命中。 */
+export function isMemoResult(result: { id: string }): boolean {
+  return result.id.startsWith(MEMO_RESULT_PREFIX);
 }

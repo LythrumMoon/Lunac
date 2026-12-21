@@ -5,13 +5,19 @@
  * Item 6: the input column accepts a dropped video / image / audio file and the
  * `点击选择源文件` button opens the custom `FilePickerModal`. Both hand over the
  * real absolute path (zero-copy) instead of copying the file anywhere.
+ *
+ * Batch 8（Convert-1）：主区改成紧凑三段式——
+ *   ① 上：大拖拽投放区（多文件队列 + 清单 / 大小 / 数量）
+ *   ② 中：源格式 → 目标格式胶囊单选 + 折叠参数 + 输出目录
+ *   ③ 下：全宽操作栏（进度条 + 百分比 + 取消 / 开始 / 打开目录）
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
-import { daemonPostJson, loadDaemonPickerEntries } from "../../api/daemonBridge";
-import { FilePickerModal, type FilePickerListing } from "../chat/FilePickerModal";
+import { daemonPostJson } from "../../api/daemonBridge";
+import { FilePickerModal } from "../chat/FilePickerModal";
 import { resolveDroppedFilePath } from "../../utils/attachments";
+import { loadConvertPickerEntries } from "../../utils/pickerEntries";
 
 export type ConvertTab = "pdf" | "video" | "extract" | "audio" | "image";
 
@@ -34,9 +40,7 @@ export function targetsForTab(tab: ConvertTab): string[] {
 }
 
 /** Directory listing for `FilePickerModal`, served by the daemon fs core. */
-export async function loadConvertPickerEntries(path: string): Promise<FilePickerListing> {
-  return loadDaemonPickerEntries(path);
-}
+export { loadConvertPickerEntries } from "../../utils/pickerEntries";
 
 export interface ConvertPlan {
   kind?: string;
@@ -90,6 +94,41 @@ export async function loadConvertPlan(path: string): Promise<ConvertPlan | null>
   }
 }
 
+/** 源文件扩展名（小写、不带点）；没有扩展名时回空串。 */
+export function sourceFormatOf(path: string): string {
+  const flat = path.trim().replace(/\\/g, "/");
+  const name = flat.slice(flat.lastIndexOf("/") + 1);
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
+}
+
+/** 文件名（不含目录）；路径为空时回空串。 */
+export function baseNameOf(path: string): string {
+  const flat = path.trim().replace(/\\/g, "/");
+  return flat.slice(flat.lastIndexOf("/") + 1);
+}
+
+/** 人话字节数（1.2 MB）；未知大小回空串。 */
+export function formatBytes(size: number | undefined): string {
+  if (size === undefined || !Number.isFinite(size) || size <= 0) {
+    return "";
+  }
+  if (size < 1024) {
+    return `${size} B`;
+  }
+  if (size < 1024 * 1024) {
+    return `${(size / 1024).toFixed(1)} KB`;
+  }
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** 按当前分类的文件大小上限，用来判断目标格式是否明显不匹配。 */
+export const CONVERT_OPTION_ROWS: ReadonlyArray<{ id: string; label: string; desc: string }> = [
+  { id: "quality", label: "高画质优先", desc: "码率更高，转换更慢" },
+  { id: "fast", label: "快速模式", desc: "优先速度，质量略降" },
+  { id: "keepName", label: "同名覆盖源文件", desc: "关闭时自动追加序号" },
+];
+
 export function ConvertWindow({
   initialTab = "pdf",
   inputPath = "",
@@ -114,9 +153,9 @@ export function ConvertWindow({
   const [target, setTarget] = useState(
     initialTarget ?? targetsForTab(initialTab)[0] ?? "",
   );
-  // Zero-copy: the picked / dropped absolute path stays the single source of
+  // Zero-copy: the picked / dropped absolute paths stay the single source of
   // truth, and the external `inputPath` prop still wins when the host owns it.
-  const [pickedPath, setPickedPath] = useState("");
+  const [queue, setQueue] = useState<string[]>([]);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [outputPickerOpen, setOutputPickerOpen] = useState(false);
   const [pickedOutput, setPickedOutput] = useState("");
@@ -126,13 +165,20 @@ export function ConvertWindow({
   const [localProgress, setLocalProgress] = useState(0);
   const [localBusy, setLocalBusy] = useState(false);
   const [localStatus, setLocalStatus] = useState("");
-  const sourcePath = inputPath || pickedPath;
+  const [optionsOpen, setOptionsOpen] = useState(false);
+  const [selectedOption, setSelectedOption] = useState("quality");
+  const files = useMemo(() => {
+    const merged = [...(inputPath ? [inputPath] : []), ...initialFiles.filter(Boolean), ...queue];
+    return merged.filter((item, index) => merged.indexOf(item) === index);
+  }, [initialFiles, inputPath, queue]);
+  const sourcePath = files[0] ?? "";
   const targetDir = outputPath || pickedOutput;
   const targets = targetsForTab(tab);
   const handedOver = initialFiles.join("|");
   const activePlan = plan ?? localPlan;
   const activeProgress = localBusy ? localProgress : progress || localProgress;
   const activeBusy = busy || localBusy;
+  const sourceFormat = sourceFormatOf(sourcePath);
 
   const chooseSource = () => {
     if (onPickInput) {
@@ -148,6 +194,23 @@ export function ConvertWindow({
       return;
     }
     setOutputPickerOpen(true);
+  };
+
+  const enqueue = (paths: readonly string[]) => {
+    const clean = paths.map((item) => item.trim()).filter(Boolean);
+    if (clean.length === 0) {
+      return;
+    }
+    setQueue((current) => {
+      const merged = [...current, ...clean];
+      return merged.filter((item, index) => merged.indexOf(item) === index);
+    });
+    const first = clean[0];
+    setLastDir(first.replace(/[\\/][^\\/]*$/, ""));
+  };
+
+  const removeFromQueue = (path: string) => {
+    setQueue((current) => current.filter((item) => item !== path));
   };
 
   const runConvert = async (input: string, next: string) => {
@@ -192,14 +255,11 @@ export function ConvertWindow({
   const acceptDrop = (event: React.DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     setDragging(false);
-    const file = event.dataTransfer?.files?.[0];
-    if (!file) {
-      return;
-    }
-    const dropped = resolveDroppedFilePath(file);
-    if (dropped) {
-      setPickedPath(dropped);
-      setLastDir(dropped.replace(/[\\/][^\\/]*$/, ""));
+    const dropped = Array.from(event.dataTransfer?.files ?? [])
+      .map((file) => resolveDroppedFilePath(file))
+      .filter((path): path is string => Boolean(path));
+    if (dropped.length > 0) {
+      enqueue(dropped);
     }
   };
 
@@ -262,76 +322,146 @@ export function ConvertWindow({
           ))}
         </nav>
 
-        <div className="lunac-convert__columns">
-          <div className="lunac-convert__column">
-            <h3>输入</h3>
-            <div className="lunac-ocr__tracks" role="group" aria-label="目标格式">
-              {targets.map((value) => (
-                <button
-                  key={value}
-                  type="button"
-                  className="lunac-settings-button"
-                  data-active={target === value ? "true" : "false"}
-                  onClick={() => chooseTarget(value)}
-                >
-                  {value}
-                </button>
-              ))}
-            </div>
-            <div
-              className="lunac-convert__dropzone"
-              data-dragging={dragging ? "true" : "false"}
-              onDragOver={(event) => {
-                event.preventDefault();
-                setDragging(true);
-              }}
-              onDragLeave={() => setDragging(false)}
-              onDrop={acceptDrop}
-            >
-              <button type="button" className="lunac-convert__picker" onClick={chooseSource}>
-                {sourcePath || "点击选择源文件，或把文件拖到这里"}
+        <div className="lunac-convert__main">
+          <div
+            className="lunac-convert__dropzone"
+            data-dragging={dragging ? "true" : "false"}
+            onDragOver={(event) => {
+              event.preventDefault();
+              setDragging(true);
+            }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={acceptDrop}
+          >
+            <div className="lunac-convert__dropzone-head">
+              <span className="lunac-convert__dropzone-title">
+                {files.length > 0
+                  ? `已选 ${files.length} 个文件`
+                  : "把文件拖到这里，或点右侧选择"}
+              </span>
+              <span className="lunac-settings-pane__spacer" />
+              <button type="button" className="lunac-settings-button" onClick={chooseSource}>
+                选择源文件
               </button>
             </div>
+            {files.length === 0 ? (
+              <div className="lunac-convert__dropzone-hint">
+                支持多文件队列：拖入就会按当前分类排好顺序
+              </div>
+            ) : (
+              <ul className="lunac-convert__queue" aria-label="待转换文件">
+                {files.map((path) => (
+                  <li key={path} className="lunac-convert__queue-row">
+                    <span className="lunac-convert__queue-name">{baseNameOf(path)}</span>
+                    <span className="lunac-convert__queue-meta">{path}</span>
+                    <button
+                      type="button"
+                      className="lunac-convert__queue-remove"
+                      aria-label={`移除 ${baseNameOf(path)}`}
+                      onClick={() => removeFromQueue(path)}
+                    >
+                      ×
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
 
-          <div className="lunac-convert__arrow" aria-hidden="true">
-            →
-          </div>
+          <div className="lunac-convert__middle">
+            <div className="lunac-convert__formats">
+              <span className="lunac-convert__format lunac-convert__format--source">
+                {sourceFormat ? `.${sourceFormat}` : "源格式"}
+              </span>
+              <span className="lunac-convert__arrow" aria-hidden="true">
+                →
+              </span>
+              <div className="lunac-convert__pills" role="group" aria-label="目标格式">
+                {targets.map((value) => (
+                  <button
+                    key={value}
+                    type="button"
+                    className="lunac-convert__pill"
+                    data-active={target === value ? "true" : "false"}
+                    onClick={() => chooseTarget(value)}
+                  >
+                    .{value}
+                  </button>
+                ))}
+              </div>
+            </div>
 
-          <div className="lunac-convert__column">
-            <h3>输出</h3>
-            <div className="lunac-settings-inline">
-              <span className="lunac-settings-badge">.{target}</span>
+            <div className="lunac-convert__row">
+              <button
+                type="button"
+                className="lunac-settings-button"
+                aria-expanded={optionsOpen}
+                onClick={() => setOptionsOpen((value) => !value)}
+              >
+                {optionsOpen ? "收起参数" : "高级参数"}
+              </button>
+              <span className="lunac-convert__format">{targetDir || "默认保存到源文件目录"}</span>
+              <span className="lunac-settings-pane__spacer" />
               <button type="button" className="lunac-settings-button" onClick={chooseOutput}>
-                选择目录
+                选择输出目录
               </button>
             </div>
-            <div className="lunac-convert__picker">{targetDir || "默认保存到源文件目录"}</div>
-          </div>
-        </div>
 
-        <div className="lunac-convert__progress">
-          <div className="lunac-convert__bar">
-            <span style={{ width: `${Math.max(0, Math.min(100, activeProgress))}%` }} />
+            {optionsOpen ? (
+              <div className="lunac-convert__options" role="group" aria-label="转换参数">
+                {CONVERT_OPTION_ROWS.map((row) => (
+                  <button
+                    key={row.id}
+                    type="button"
+                    className="lunac-convert__option"
+                    data-active={selectedOption === row.id ? "true" : "false"}
+                    onClick={() => setSelectedOption(row.id)}
+                  >
+                    <span className="lunac-convert__option-label">{row.label}</span>
+                    <span className="lunac-convert__option-desc">{row.desc}</span>
+                  </button>
+                ))}
+              </div>
+            ) : null}
           </div>
-          <span>{Math.round(activeProgress)}%</span>
-          {activeBusy ? (
-            <button type="button" className="lunac-settings-button" onClick={() => onCancel?.()}>
-              取消
-            </button>
-          ) : (
+
+          <div className="lunac-convert__progress">
+            <div className="lunac-convert__bar">
+              <span style={{ width: `${Math.max(0, Math.min(100, activeProgress))}%` }} />
+            </div>
+            <span className="lunac-convert__percent">{Math.round(activeProgress)}%</span>
+            {activeBusy ? (
+              <button type="button" className="lunac-settings-button" onClick={() => onCancel?.()}>
+                取消
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="lunac-settings-button"
+                disabled={!sourcePath || !target || !engineReady || activeBusy}
+                onClick={() => void runConvert(sourcePath, target)}
+              >
+                开始转换
+              </button>
+            )}
             <button
               type="button"
               className="lunac-settings-button"
-              disabled={!sourcePath || !target || !engineReady || activeBusy}
-              onClick={() => void runConvert(sourcePath, target)}
+              disabled={!(outputPath || pickedOutput)}
+              onClick={() => {
+                const folder = outputPath || pickedOutput;
+                if (!folder) {
+                  return;
+                }
+                void window.lunac?.revealInFolder?.(folder).catch(() => {});
+              }}
             >
-              开始转换
+              打开目录
             </button>
-          )}
-          <span className="lunac-convert__message" role="status">
-            {message}
-          </span>
+            <span className="lunac-convert__message" role="status">
+              {message}
+            </span>
+          </div>
         </div>
       </div>
 
@@ -341,15 +471,14 @@ export function ConvertWindow({
         initialPath={lastDir}
         loadEntries={loadConvertPickerEntries}
         directoryMode={false}
-        multiSelect={false}
+        multiSelect
         allowFolders={false}
         pickMode="file"
         onClose={() => setPickerOpen(false)}
         onAttach={(entries) => {
-          const entry = entries[0];
-          if (entry?.path) {
-            setPickedPath(entry.path);
-            setLastDir(entry.path.replace(/[\\/][^\\/]*$/, ""));
+          const paths = entries.map((entry) => entry.path).filter(Boolean);
+          if (paths.length > 0) {
+            enqueue(paths);
           }
           setPickerOpen(false);
         }}

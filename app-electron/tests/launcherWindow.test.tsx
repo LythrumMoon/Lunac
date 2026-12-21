@@ -404,7 +404,12 @@ describe("LauncherWindow keyboard navigation", () => {
     });
     // Item 3: the row title drops the extension, the subtitle keeps it.
     // Batch 1: non-empty text query also appends the ask-AI fallback below local matches.
-    expect(rowLabels()).toEqual(["notes", "用 AI 助手回答「notes」"]);
+    // Batch 8（Memo-1）：纯文字常驻「添加到备忘录」，与问 AI 同级。
+    expect(rowLabels()).toEqual([
+      "notes",
+      "用 AI 助手回答「notes」",
+      "添加到备忘录",
+    ]);
     // No subtitle present: the full filename still lives in the title tooltip.
     expect(screen.getAllByRole("option")[0].querySelector(".lunac-launcher__title")!.getAttribute("title")).toBe(
       "notes.md",

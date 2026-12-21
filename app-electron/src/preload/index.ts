@@ -382,6 +382,15 @@ contextBridge.exposeInMainWorld("lunac", {
     data: string;
     mime: string;
   }): Promise<string | null> => ipcRenderer.invoke("lunac:stage-clipboard-image", payload),
+  /**
+   * Batch 8 (Shot-1)：把截屏页标注后的 PNG 写到用户配置的目录（默认
+   * `<data root>/ModuleData/screenshot/`），返回绝对路径或一句人话。
+   */
+  saveScreenshot: (payload: {
+    data: string;
+    dir?: string;
+  }): Promise<{ ok: boolean; path?: string; error?: string }> =>
+    ipcRenderer.invoke("lunac:screenshot-save", payload),
   platform: process.platform,
   windowKind,
 });

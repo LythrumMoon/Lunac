@@ -1601,8 +1601,13 @@ function LauncherHost() {
         hideLauncherWindow();
         return;
       }
-      if (item.id === "smart:ask-ai") {
-        const files = attachedFiles.filter(Boolean);
+      // Batch 8（Memo-1）：命中备忘录的结果卡片 → 打开随手便签继续编辑。
+      if (item.id.startsWith("memo:")) {
+        window.lunac?.openWindow("plugin:toolbox").catch(() => {});
+        hideLauncherWindow();
+        return;
+      }
+      if (item.id === "smart:ask-ai") {        const files = attachedFiles.filter(Boolean);
         const text = query.trim();
         clearLauncherQuery();
         // 修复 1.2：先等预填真正送达主进程，再开窗，消除 IPC 竞态。

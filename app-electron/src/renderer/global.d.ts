@@ -225,6 +225,14 @@ declare global {
        * `null` when the bytes are unusable. Independent of the current workspace.
        */
       stageClipboardImage?(payload: { data: string; mime: string }): Promise<string | null>;
+      /**
+       * Batch 8 (Shot-1)：把截屏页标注后的 PNG 写到配置目录（默认
+       * `<data root>/ModuleData/screenshot/`），返回绝对路径或一句人话。
+       */
+      saveScreenshot?(payload: {
+        data: string;
+        dir?: string;
+      }): Promise<{ ok: boolean; path?: string; error?: string }>;
       platform: string;
       windowKind: string;
     };

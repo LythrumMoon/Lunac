@@ -13,10 +13,12 @@ import { WindowHeader } from "../../components/WindowHeader";
 import { ConvertWindow } from "./ConvertWindow";
 import { MemoWindow } from "./MemoWindow";
 import { OcrWindow } from "./OcrWindow";
+import { ScreenshotPane } from "./ScreenshotPane";
 
-export type ToolboxTab = "ocr" | "convert" | "memo";
+export type ToolboxTab = "ocr" | "convert" | "memo" | "screenshot";
 
 const TOOLBOX_TABS: ReadonlyArray<{ id: ToolboxTab; label: string }> = [
+  { id: "screenshot", label: "截屏" },
   { id: "ocr", label: "文字识别 OCR" },
   { id: "convert", label: "格式转换" },
   { id: "memo", label: "随手便签" },
@@ -29,7 +31,9 @@ export interface ToolboxWindowProps {
 }
 
 function isToolboxTab(value: unknown): value is ToolboxTab {
-  return value === "ocr" || value === "convert" || value === "memo";
+  return (
+    value === "ocr" || value === "convert" || value === "memo" || value === "screenshot"
+  );
 }
 
 export function ToolboxWindow({ initialTab = "ocr", initialFiles = [] }: ToolboxWindowProps) {
@@ -104,6 +108,16 @@ export function ToolboxWindow({ initialTab = "ocr", initialFiles = [] }: Toolbox
         </nav>
       </header>
       <div className="lunac-toolbox__body">
+        {tab === "screenshot" ? (
+          <ScreenshotPane
+            showHead={false}
+            onSendToOcr={(path) => {
+              // 直达 OCR：把截屏路径交给 OCR 页并切过去，无需用户再挑一次图。
+              setFiles([path]);
+              setTab("ocr");
+            }}
+          />
+        ) : null}
         {tab === "ocr" ? <OcrWindow imagePath={files[0]} showHead={false} /> : null}
         {tab === "convert" ? <ConvertWindow initialFiles={files} showHead={false} /> : null}
         {tab === "memo" ? <MemoWindow showHead={false} /> : null}
