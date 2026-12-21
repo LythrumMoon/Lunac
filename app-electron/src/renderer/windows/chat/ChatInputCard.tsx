@@ -138,6 +138,8 @@ export interface PersonaOption {
 export interface ModelOption {
   id: string;
   name: string;
+  /** Batch 5 / Model-1：该模型自己的思考力度（空 = 回退到全局默认值）。 */
+  thinkingEffort?: string;
 }
 
 export interface SlashCommand {
@@ -688,6 +690,11 @@ export interface ChatInputCardProps {
   onSelectModel?: (id: string) => void;
   thinkingEffort?: ThinkingEffort;
   onThinkingEffortChange?: (effort: ThinkingEffort) => void;
+  /**
+   * Batch 5 / Model-1：按模型 id 独立改思考力度。传了它，弹窗里的分段只改
+   * **那一行模型**；没传则退化为旧的全局回调。
+   */
+  onModelThinkingEffortChange?: (modelId: string, effort: ThinkingEffort) => void;
   runMode?: RunMode;
   onRunModeChange?: (mode: RunMode) => void;
   /**
@@ -715,6 +722,8 @@ export interface ChatInputCardProps {
   usageDetails?: UsageDetails;
   /** Right hover capsule: opens the 上下文 tab in the preview workspace. */
   onOpenContextTab?: () => void;
+  /** Batch 5 / UI-2：用量面板里的「查看详细用量」→「AI 设置 → 用量与成本」。 */
+  onOpenUsageSettings?: () => void;
   /** Passages quoted from the stream, rendered as chips above the textarea. */
   quotes?: readonly QuoteChip[];
   onRemoveQuote?: (id: string) => void;
@@ -744,6 +753,29 @@ export function effortLabel(effort: ThinkingEffort): string {
   const row = THINKING_EFFORTS.find((item) => item.id === effort);
   return `思考 ${row?.label ?? "中"}`;
 }
+
+/** 未知 / 空字符串 → `undefined`，由调用方决定回落值。 */
+export function parseThinkingEffort(value?: string | null): ThinkingEffort | undefined {
+  const text = (value ?? "").trim().toLowerCase();
+  return text === "off" || text === "low" || text === "medium" || text === "high"
+    ? text
+    : undefined;
+}
+
+/** Batch 5 / Model-1：某个模型自己的思考力度；没存过就回退到全局默认值。 */
+export function thinkingEffortForModel(
+  model?: Pick<ModelOption, "thinkingEffort"> | null,
+  fallback: ThinkingEffort = "medium",
+): ThinkingEffort {
+  return parseThinkingEffort(model?.thinkingEffort) ?? fallback;
+}
+
+/** Batch 5 / UI-2：底栏左侧胶囊文案（用量 + 缓存命中率）。 */
+export const USAGE_CAPSULE_LABEL = "用量";
+/** Batch 5 / UI-2：底栏右侧胶囊文案。 */
+export const CONTEXT_CAPSULE_LABEL = "上下文";
+/** Batch 5 / UI-2：用量独立面板里跳去设置页的入口。 */
+export const USAGE_DETAIL_ENTRY_LABEL = "查看详细用量";
 
 export const RUN_MODES: ReadonlyArray<{ id: RunMode; label: string }> = [
   { id: "allowlist", label: "白名单" },
@@ -1705,12 +1737,14 @@ export function ChatInputCard({
   onSelectModel,
   thinkingEffort = "medium",
   onThinkingEffortChange,
+  onModelThinkingEffortChange,
   runMode = "allowlist",
   onRunModeChange,
   tokenUsage,
   contextUsage,
   usageDetails,
   onOpenContextTab,
+  onOpenUsageSettings,
   quotes = [],
   onRemoveQuote,
   commands = [],
@@ -1728,8 +1762,9 @@ export function ChatInputCard({
     label: string;
     title?: string;
   } | null>(null);
-  const [usageHover, setUsageHover] = useState<"left" | "right" | null>(null);
   const [usagePopoverOpen, setUsagePopoverOpen] = useState(false);
+  const usageSlotRef = useRef<HTMLDivElement | null>(null);
+  const usageCapsuleRef = useRef<HTMLButtonElement | null>(null);
   const slashMatches = useMemo(() => matchSlashCommands(value), [value]);
   const palette = useMemo(() => findSlashPalette(value), [value]);
   /**
@@ -1800,6 +1835,37 @@ export function ChatInputCard({
       rememberComposerCaret(null);
     };
   }, []);
+
+  /**
+   * Batch 5 / UI-2：用量独立面板只在聚焦 / 激活期间存在。
+   * 点击面板外或按 Esc 自动收起（Esc 顺手把焦点还给胶囊）。
+   */
+  useEffect(() => {
+    if (!usagePopoverOpen) {
+      return;
+    }
+    const onPointerDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (target && usageSlotRef.current?.contains(target)) {
+        return;
+      }
+      setUsagePopoverOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") {
+        return;
+      }
+      event.stopPropagation();
+      setUsagePopoverOpen(false);
+      usageCapsuleRef.current?.focus();
+    };
+    document.addEventListener("mousedown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [usagePopoverOpen]);
 
   const slashStart = palette?.start ?? 0;
   const persona = personas.find((item) => item.id === activePersonaId);
@@ -2238,11 +2304,29 @@ export function ChatInputCard({
           data-testid="composer-usage-left"
           data-percent={usagePercent}
           data-mode={hasTurnUsage ? "turn" : "context"}
-          onMouseEnter={() => setUsageHover("left")}
-          onMouseLeave={() => setUsageHover(null)}
+          ref={usageSlotRef}
         >
-          <span className="lunac-input-card__slot-label" aria-hidden="true">
-            本轮消耗
+          <button
+            type="button"
+            ref={usageCapsuleRef}
+            className="lunac-input-card__usage-capsule lunac-input-card__usage-capsule--left"
+            data-testid="composer-usage-capsule-left"
+            data-active={usagePopoverOpen ? "true" : "false"}
+            aria-label={`用量 缓存命中率 ${formatCacheHitRatio(usageDetails?.cacheHitRatio)} · 总 Tokens ${formatTokenCount(hasTurnUsage ? turnTotal : usageUsed)}`}
+            aria-expanded={usagePopoverOpen}
+            onClick={() => {
+              closeAll();
+              setUsagePopoverOpen((open) => !open);
+            }}
+          >
+            {USAGE_CAPSULE_LABEL}
+          </button>
+          <span
+            className="lunac-input-card__usage-cache"
+            data-testid="composer-usage-left-cache"
+            title={`缓存命中率 ${formatCacheHitRatio(usageDetails?.cacheHitRatio)}`}
+          >
+            {formatCacheHitRatio(usageDetails?.cacheHitRatio)}
           </span>
           <div
             className="lunac-input-card__usage-track"
@@ -2269,18 +2353,6 @@ export function ChatInputCard({
           >
             {formatTokenCount(hasTurnUsage ? turnTotal : usageUsed)}
           </span>
-          {usageHover === "left" || usagePopoverOpen ? (
-            <button
-              type="button"
-              className="lunac-input-card__usage-capsule lunac-input-card__usage-capsule--left"
-              data-testid="composer-usage-capsule-left"
-              aria-label="查看用量明细"
-              aria-expanded={usagePopoverOpen}
-              onClick={() => setUsagePopoverOpen((open) => !open)}
-            >
-              明细
-            </button>
-          ) : null}
           {usagePopoverOpen ? (
             <div
               className="lunac-input-card__usage-popover"
@@ -2348,6 +2420,17 @@ export function ChatInputCard({
                   </span>
                 </span>
               </div>
+              <button
+                type="button"
+                className="lunac-input-card__usage-popover-entry"
+                data-testid="composer-usage-detail-entry"
+                onClick={() => {
+                  setUsagePopoverOpen(false);
+                  onOpenUsageSettings?.();
+                }}
+              >
+                {USAGE_DETAIL_ENTRY_LABEL}
+              </button>
             </div>
           ) : null}
         </div>
@@ -2360,8 +2443,6 @@ export function ChatInputCard({
           className="lunac-input-card__slot lunac-input-card__slot--right"
           data-testid="composer-usage-right"
           data-percent={contextPercent}
-          onMouseEnter={() => setUsageHover("right")}
-          onMouseLeave={() => setUsageHover(null)}
         >
           <span className="lunac-input-card__usage-count">
             {formatTokenCount(contextUsed)}
@@ -2384,21 +2465,16 @@ export function ChatInputCard({
             />
           </div>
           <span className="lunac-input-card__usage-percent">{contextPercent}%</span>
-          <span className="lunac-input-card__slot-label" aria-hidden="true">
-            上下文
-          </span>
-          {usageHover === "right" ? (
-            <button
-              type="button"
-              className="lunac-input-card__usage-capsule lunac-input-card__usage-capsule--right"
-              data-testid="composer-usage-capsule-right"
-              aria-label="打开上下文标签页"
-              title="打开上下文"
-              onClick={() => onOpenContextTab?.()}
-            >
-              上下文
-            </button>
-          ) : null}
+          <button
+            type="button"
+            className="lunac-input-card__usage-capsule lunac-input-card__usage-capsule--right"
+            data-testid="composer-usage-capsule-right"
+            aria-label="打开上下文标签页"
+            title="打开上下文"
+            onClick={() => onOpenContextTab?.()}
+          >
+            {CONTEXT_CAPSULE_LABEL}
+          </button>
         </div>
       </div>
 
@@ -2472,6 +2548,8 @@ export function ChatInputCard({
               ) : (
                 models.map((item) => {
                   const active = item.id === activeModelId;
+                  // Batch 5 / Model-1：每一行显示它自己的思考力度，没存过才回落全局默认。
+                  const rowEffort = thinkingEffortForModel(item, thinkingEffort);
                   return (
                     <div
                       key={item.id}
@@ -2500,9 +2578,13 @@ export function ChatInputCard({
                             key={row.id}
                             type="button"
                             className="lunac-model-row__segment"
-                            aria-pressed={row.id === thinkingEffort}
+                            aria-pressed={row.id === rowEffort}
                             aria-label={`思考力度 ${row.label}`}
-                            onClick={() => onThinkingEffortChange?.(row.id)}
+                            onClick={() =>
+                              onModelThinkingEffortChange
+                                ? onModelThinkingEffortChange(item.id, row.id)
+                                : onThinkingEffortChange?.(row.id)
+                            }
                           >
                             {row.label}
                           </button>

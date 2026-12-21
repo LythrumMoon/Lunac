@@ -1379,10 +1379,9 @@
   color: var(--lunac-text-dim);
 }
 
+/* Batch 5 / UI-2：可点击胶囊常驻在底栏两端，不再有覆盖文字的浮层。 */
 .lunac-input-card__usage-capsule {
-  position: absolute;
-  top: 50%;
-  z-index: 3;
+  flex: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1395,22 +1394,65 @@
   color: var(--lunac-text-dim);
   font-size: 9.5px;
   line-height: 1;
+  white-space: nowrap;
   cursor: pointer;
-  transform: translateY(-50%);
 }
 
-.lunac-input-card__usage-capsule--left {
-  left: 0;
-}
-
-.lunac-input-card__usage-capsule--right {
-  right: 0;
-}
-
-.lunac-input-card__usage-capsule:hover,
+/* 面板打开 / 胶囊聚焦时边界走主题 accent。 */
+.lunac-input-card__usage-capsule[data-active="true"],
 .lunac-input-card__usage-capsule:focus-visible {
+  border-color: var(--lunac-accent);
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-text);
+  outline: none;
+}
+
+.lunac-input-card__usage-capsule:hover {
   background: var(--lunac-surface-hover);
   color: var(--lunac-text);
+}
+
+/* Batch 5 / UI-2：左端胶囊是「用量」面板入口 —— 承担它取代的旧标签「本轮消耗」
+   的语义，所以用标签字重，让底栏一眼能认出这是用量摘要的标题位。 */
+.lunac-input-card__usage-capsule--left {
+  font-weight: 600;
+}
+
+/* Batch 5 / UI-2：右端胶囊是「上下文」跳转入口（不开面板，只切预览区分页），
+   常驻一条轻 accent 边，提示它是可点的跳转而不是静态标签。 */
+.lunac-input-card__usage-capsule--right {
+  border-color: rgba(var(--lunac-accent-rgb), 0.28);
+}
+
+/* Batch 5 / UI-2：左侧胶囊旁的缓存命中率摘要。 */
+.lunac-input-card__usage-cache {
+  flex: none;
+  color: var(--lunac-text-muted);
+  font-size: 9.5px;
+  white-space: nowrap;
+}
+
+.lunac-input-card__usage-popover-entry {
+  display: block;
+  width: 100%;
+  margin-top: 8px;
+  padding: 5px 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 10.5px;
+  line-height: 1.2;
+  text-align: center;
+  cursor: pointer;
+}
+
+.lunac-input-card__usage-popover-entry:hover,
+.lunac-input-card__usage-popover-entry:focus-visible {
+  border-color: var(--lunac-accent);
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+  outline: none;
 }
 
 .lunac-input-card__usage-popover {

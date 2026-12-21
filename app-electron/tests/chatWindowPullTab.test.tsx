@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ChatSessionMeta } from "../src/renderer/stores/chatStore";
 import { AdvisoryStore } from "../src/renderer/stores/advisoryStore";
-import { ChatWindow } from "../src/renderer/windows/chat/ChatWindow";
+import { ChatWindow, previewRatioFromPointer, readPreviewSplitRatio } from "../src/renderer/windows/chat/ChatWindow";
 
 afterEach(() => {
   cleanup();
@@ -246,5 +246,76 @@ describe("ChatWindow preview pull tab", () => {
     expect(screen.queryByTestId("pull-tab-advisories")).toBeNull();
     expect(screen.queryByTestId("pull-tab-errors")).toBeNull();
     expect(screen.getByTestId("chat-preview-pull-tab").textContent).toBe("预览");
+  });
+});
+
+describe("ChatWindow preview splitter (Batch 5 / UI-3)", () => {
+  afterEach(() => {
+    window.localStorage.clear();
+  });
+
+  it("shows a col-resize splitter only while the preview is open", () => {
+    renderWindow();
+    expect(screen.queryByTestId("chat-preview-resizer")).toBeNull();
+    fireEvent.click(screen.getByTestId("chat-preview-pull-tab"));
+    const resizer = screen.getByTestId("chat-preview-resizer");
+    expect(resizer.getAttribute("role")).toBe("separator");
+    expect(resizer.getAttribute("aria-orientation")).toBe("vertical");
+    expect(resizer.getAttribute("aria-valuemin")).toBe("0");
+    expect(resizer.getAttribute("aria-valuemax")).toBe("100");
+  });
+
+  it("clamps the ratio so neither pane can be squashed", () => {
+    // 1000px 工作区：指针拉到最左 ⇒ 预览最多 1000-360=640px（对话区 ≥ 360px）。
+    expect(previewRatioFromPointer(-5000, { left: 0, width: 1000 })).toBe(64);
+    // 指针拉到最右 ⇒ 预览最小 300px。
+    expect(previewRatioFromPointer(5000, { left: 0, width: 1000 })).toBe(30);
+    // 拖到正中 ⇒ 50%。
+    expect(previewRatioFromPointer(500, { left: 0, width: 1000 })).toBe(50);
+    // 未布局时回落默认 44%。
+    expect(previewRatioFromPointer(500, null)).toBe(44);
+  });
+
+  it("persists the dragged ratio and restores it on the next open", () => {
+    const { unmount } = renderWindow();
+    fireEvent.click(screen.getByTestId("chat-preview-pull-tab"));
+    const resizer = screen.getByTestId("chat-preview-resizer");
+    const host = document.querySelector(".lunac-chat-window") as HTMLElement;
+    host.getBoundingClientRect = () =>
+      ({ left: 0, width: 1000, top: 0, height: 600, right: 1000, bottom: 600, x: 0, y: 0 }) as DOMRect;
+
+    fireEvent.mouseDown(resizer);
+    expect(resizer.getAttribute("data-dragging")).toBe("true");
+    // 事件从 document 冒泡到 window，正好命中分割线挂在 window 上的监听。
+    fireEvent.mouseMove(document, { clientX: 500 });
+    fireEvent.mouseUp(document);
+    expect(resizer.getAttribute("data-dragging")).toBe("false");
+
+    const preview = screen.getByTestId("chat-preview") as HTMLElement;
+    expect(preview.style.getPropertyValue("--lunac-preview-ratio")).toBe("50%");
+    unmount();
+
+    // 松手才落盘：下次打开自动恢复同一比例。
+    expect(window.localStorage.getItem("lunac.chat.previewSplitRatio")).toBe("50");
+    expect(readPreviewSplitRatio()).toBe(50);
+    renderWindow();
+    fireEvent.click(screen.getByTestId("chat-preview-pull-tab"));
+    expect(
+      (screen.getByTestId("chat-preview") as HTMLElement).style.getPropertyValue(
+        "--lunac-preview-ratio",
+      ),
+    ).toBe("50%");
+  });
+
+  it("resets to the 44% default on double click", () => {
+    renderWindow();
+    fireEvent.click(screen.getByTestId("chat-preview-pull-tab"));
+    const resizer = screen.getByTestId("chat-preview-resizer");
+    fireEvent.doubleClick(resizer);
+    expect(
+      (screen.getByTestId("chat-preview") as HTMLElement).style.getPropertyValue(
+        "--lunac-preview-ratio",
+      ),
+    ).toBe("44%");
   });
 });

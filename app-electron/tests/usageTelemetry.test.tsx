@@ -188,7 +188,6 @@ describe("usage breakdown passthrough", () => {
         usageDetails={details}
       />,
     );
-    fireEvent.mouseEnter(screen.getByTestId("composer-usage-left"));
     fireEvent.click(screen.getByTestId("composer-usage-capsule-left"));
     const popover = screen.getByTestId("composer-usage-popover");
     // No row may degrade to the "—" placeholder.

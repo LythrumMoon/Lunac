@@ -10,7 +10,7 @@
  * its exact scrollTop survives.
  */
 
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 
 import {
   UniversalSearch,
@@ -51,6 +51,46 @@ import { SessionSidebar, type SessionSidebarProps } from "./SessionSidebar";
 import { WindowHeader } from "../../components/WindowHeader";
 
 export const CHAT_SPLIT_MS = 200;
+
+/**
+ * Batch 5 / UI-3：对话区与预览工作区的相对宽度比例（预览占整个 chat 窗口的
+ * 百分比），持久化到 localStorage，下次打开自动恢复。
+ */
+const PREVIEW_SPLIT_STORAGE_KEY = "lunac.chat.previewSplitRatio";
+/** 预览区最小宽度（px）+ 对话区最小宽度（px）：两侧都不会被拖扁。 */
+const MIN_PREVIEW_WIDTH = 300;
+const MIN_CHAT_WIDTH = 360;
+/** 没有可用宽度时（未布局）的兜底比例，与原来固定的 44% 一致。 */
+const DEFAULT_PREVIEW_RATIO = 44;
+
+/** 读出持久化的比例；缺失 / 损坏 / 越界时回到 44%。 */
+export function readPreviewSplitRatio(): number {
+  try {
+    const raw = window.localStorage?.getItem(PREVIEW_SPLIT_STORAGE_KEY);
+    const parsed = raw === null || raw === undefined ? NaN : Number(raw);
+    if (!Number.isFinite(parsed) || parsed <= 0 || parsed >= 100) {
+      return DEFAULT_PREVIEW_RATIO;
+    }
+    return parsed;
+  } catch {
+    return DEFAULT_PREVIEW_RATIO;
+  }
+}
+
+/** 把指针位置换算成预览区比例，并按两侧最小宽度夹住。 */
+export function previewRatioFromPointer(
+  clientX: number,
+  workspace: { left: number; width: number } | null,
+): number {
+  if (!workspace || workspace.width <= 0) {
+    return DEFAULT_PREVIEW_RATIO;
+  }
+  const previewWidth = workspace.left + workspace.width - clientX;
+  const maxPreview = Math.max(0, workspace.width - MIN_CHAT_WIDTH);
+  const clamped = Math.min(Math.max(previewWidth, MIN_PREVIEW_WIDTH), maxPreview);
+  const ratio = (clamped / workspace.width) * 100;
+  return Number.isFinite(ratio) ? Number(ratio.toFixed(2)) : DEFAULT_PREVIEW_RATIO;
+}
 
 const EMPTY_ADVISORY_SNAPSHOT: AdvisorySnapshot = {
   items: [],
@@ -268,6 +308,14 @@ export function ChatWindow({
   coreSwitched = false,
 }: ChatWindowProps) {
   const [internalOpen, setInternalOpen] = useState(defaultPreviewOpen);
+  /** Batch 5 / UI-3：预览区占工作区的比例（拖拽分割线可调，持久化恢复）。 */
+  const [splitRatio, setSplitRatio] = useState<number>(() => readPreviewSplitRatio());
+  const [splitDragging, setSplitDragging] = useState(false);
+  /**
+   * 预览区的 `flex-basis` 百分比是相对**整个 flex 容器**（`.lunac-chat-window`）
+   * 解析的，所以拖拽换算也必须量这一层，量内层会自己追自己、一路漂移。
+   */
+  const splitHostRef = useRef<HTMLElement | null>(null);
   const [internalSearchOpen, setInternalSearchOpen] = useState(defaultSearchOpen);
   const [internalSidebarHidden, setInternalSidebarHidden] = useState(false);
   const sidebarHidden = sidebarOpen === undefined ? internalSidebarHidden : !sidebarOpen;
@@ -303,6 +351,40 @@ export function ChatWindow({
   useEffect(() => {
     setFallbackPinned(pinned);
   }, [pinned]);
+
+  /**
+   * Batch 5 / UI-3：拖拽分割线时实时改比例；松手（或组件卸载）才写
+   * localStorage，避免拖拽过程里每帧都落盘。
+   */
+  useEffect(() => {
+    if (!splitDragging) {
+      return;
+    }
+    const onMove = (event: MouseEvent) => {
+      const rect = splitHostRef.current?.getBoundingClientRect();
+      setSplitRatio(
+        previewRatioFromPointer(event.clientX, rect ? { left: rect.left, width: rect.width } : null),
+      );
+    };
+    const onUp = () => setSplitDragging(false);
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [splitDragging]);
+
+  useEffect(() => {
+    if (splitDragging) {
+      return;
+    }
+    try {
+      window.localStorage?.setItem(PREVIEW_SPLIT_STORAGE_KEY, String(splitRatio));
+    } catch {
+      // 存储被禁用时只是不持久化，当前会话的比例照旧生效。
+    }
+  }, [splitDragging, splitRatio]);
 
   /**
    * Command approval reminders ride the same iOS banner. Every resolved or
@@ -531,6 +613,7 @@ export function ChatWindow({
   return (
     <section
       className="lunac-chat-window"
+      ref={splitHostRef}
       data-preview-open={open ? "true" : "false"}
       data-settings-open={settingsView ? "true" : "false"}
     >
@@ -751,11 +834,48 @@ export function ChatWindow({
       </div>
       </div>
 
+      {open ? (
+        <div
+          className="lunac-chat-window__resizer"
+          data-testid="chat-preview-resizer"
+          data-dragging={splitDragging ? "true" : "false"}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整对话区与预览区的宽度"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(splitRatio)}
+          aria-valuetext={`预览区占 ${Math.round(splitRatio)}%`}
+          tabIndex={0}
+          title="拖动调整对话区与预览区的宽度"
+          onMouseDown={(event) => {
+            event.preventDefault();
+            setSplitDragging(true);
+          }}
+          onDoubleClick={() => setSplitRatio(DEFAULT_PREVIEW_RATIO)}
+          onKeyDown={(event) => {
+            // 键盘也能调：左右各走 4%，方向与拖拽一致（左 = 预览变大）。
+            if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") {
+              return;
+            }
+            event.preventDefault();
+            const rect = splitHostRef.current?.getBoundingClientRect();
+            if (!rect || rect.width <= 0) {
+              return;
+            }
+            const step = (event.key === "ArrowLeft" ? 4 : -4) / 100;
+            const pointerX = rect.left + rect.width * (1 - splitRatio / 100 - step);
+            setSplitRatio(previewRatioFromPointer(pointerX, { left: rect.left, width: rect.width }));
+          }}
+        />
+      ) : null}
+
       <aside
         id="lunac-chat-preview"
         className="lunac-chat-window__preview"
         aria-hidden={open ? "false" : "true"}
         data-testid="chat-preview"
+        style={{ "--lunac-preview-ratio": `${splitRatio}%` } as CSSProperties}
       >
         <div className="lunac-chat-window__preview-body lunac-chat-window__preview-body--flush">
           {preview ?? (

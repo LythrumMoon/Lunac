@@ -669,6 +669,52 @@ mod tests {
     }
 
     #[test]
+    fn thinking_effort_is_stored_per_model_id() {
+        let root = temp_root("per-model-effort");
+        // Batch 5 / Model-1：每个模型条目独立存自己的思考力度。
+        let saved = ai_models_save(
+            &root,
+            br#"{
+                "savedModels": [
+                    {"id":"m1","name":"Fast","provider":"openai","url":"https://a.test/v1","key":"sk-a","model":"gpt-fast","thinkingEffort":"low"},
+                    {"id":"m2","name":"Deep","provider":"deepseek","url":"https://b.test/v1","key":"sk-b","model":"deepseek-chat","thinkingEffort":"high"}
+                ],
+                "activeModelId": "m1"
+            }"#,
+        );
+        assert_eq!(saved.status, "200 OK", "{}", saved.body);
+        let saved = body_value(&saved);
+        assert_eq!(saved["models"]["savedModels"][0]["thinkingEffort"], "low");
+        assert_eq!(saved["models"]["savedModels"][1]["thinkingEffort"], "high");
+        // 顶层仍是「当前生效模型」的口径，老宿主照样能读到。
+        assert_eq!(saved["config"]["thinkingEffort"], "low");
+
+        // 只改 m1 的力度：m2 那一份不能被带着一起变。
+        let saved = ai_models_save(
+            &root,
+            br#"{
+                "savedModels": [
+                    {"id":"m1","name":"Fast","provider":"openai","url":"https://a.test/v1","key":"sk-a","model":"gpt-fast","thinkingEffort":"off"},
+                    {"id":"m2","name":"Deep","provider":"deepseek","url":"https://b.test/v1","key":"sk-b","model":"deepseek-chat","thinkingEffort":"high"}
+                ],
+                "activeModelId": "m1"
+            }"#,
+        );
+        assert_eq!(saved.status, "200 OK", "{}", saved.body);
+        let saved = body_value(&saved);
+        assert_eq!(saved["models"]["savedModels"][0]["thinkingEffort"], "off");
+        assert_eq!(saved["models"]["savedModels"][1]["thinkingEffort"], "high");
+
+        // 切到 m2：顶层 thinkingEffort 跟着投影成 m2 自己那一档。
+        let switched = ai_models_save(&root, br#"{"activeModelId":"m2"}"#);
+        assert_eq!(switched.status, "200 OK", "{}", switched.body);
+        let switched = body_value(&switched);
+        assert_eq!(switched["models"]["savedModels"][1]["thinkingEffort"], "high");
+        assert_eq!(switched["config"]["thinkingEffort"], "high");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn routing_config_round_trips_under_the_models_endpoint() {
         let root = temp_root("routing");
         // 先保存两个模型：路由槽位只能引用用户已保存的模型。

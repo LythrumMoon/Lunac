@@ -42,6 +42,7 @@ import {
 } from "./chat/agentAdvisories";
 import { ChatWindow } from "./chat/ChatWindow";
 import { AiSettingsHost } from "./settings/AiSettingsHost";
+import type { AiSettingsTab } from "./settings/AiSettingsWindow";
 import type { ChangedFile } from "./chat/TurnChangedFilesDrawer";
 import type { ApprovalRequest } from "./chat/ApprovalDock";
 import {
@@ -868,6 +869,8 @@ import {
   attachmentsFromPaths,
   coreModeFromToolProfile,
   coreSwitchNotice as coreSwitchNoticeText,
+  parseThinkingEffort,
+  thinkingEffortForModel,
   type CoreMode,
   type CoreModeEffective,
   type InputAttachment,
@@ -1907,6 +1910,8 @@ function ChatHost() {
       }),
   );
   const [aiSettingsOpen, setAiSettingsOpen] = useState(false);
+  /** Batch 5 / UI-2：从底栏「查看详细用量」进设置时的落点分页。 */
+  const [aiSettingsTab, setAiSettingsTab] = useState<AiSettingsTab>("model");
   const [filePickerOpen, setFilePickerOpen] = useState(false);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [workspacePath, setWorkspacePath] = useState("");
@@ -3382,16 +3387,48 @@ function ChatHost() {
   const handleModel = useCallback(
     (id: string) => {
       void persistModels(models, id);
+      // Batch 5 / Model-1：切模型就把思考力度切到该模型自己那份。
+      const next = models.find((model) => model.id === id);
+      if (next) {
+        setThinkingEffort(thinkingEffortForModel(next, thinkingEffort));
+      }
     },
-    [persistModels, models],
+    [persistModels, models, thinkingEffort],
+  );
+
+  /**
+   * Batch 5 / Model-1：思考力度按模型 `id` 独立落在 `savedModels[]` 里。
+   * 只改目标模型那一条，其余模型原样带回去（列表整体提交是后端的校验口径）。
+   */
+  const handleModelThinkingEffort = useCallback(
+    (modelId: string, effort: ThinkingEffort) => {
+      if (!models.some((model) => model.id === modelId)) {
+        return;
+      }
+      const next = models.map((model) =>
+        model.id === modelId ? { ...model, thinkingEffort: effort } : model,
+      );
+      setThinkingEffort(effort);
+      void persistModels(next, activeModelId || next[0]?.id || "");
+    },
+    [activeModelId, models, persistModels],
   );
 
   const handleEffort = useCallback(
     (effort: ThinkingEffort) => {
       setThinkingEffort(effort);
+      // 当前模型的思考力度跟随这一份全局改动，重启后回落到同一档。
+      const active = models.find((model) => model.id === activeModelId);
+      if (active) {
+        const next = models.map((model) =>
+          model.id === active.id ? { ...model, thinkingEffort: effort } : model,
+        );
+        void persistModels(next, activeModelId);
+        return;
+      }
       saveModelSetting({ thinkingEffort: effort }, "思考力度");
     },
-    [saveModelSetting],
+    [activeModelId, models, persistModels, saveModelSetting],
   );
 
   const handleRunMode = useCallback(
@@ -3513,10 +3550,12 @@ function ChatHost() {
         setActivePetId(personaSnapshot.activePetId);
         const chat = (snapshot.chat ?? {}) as Record<string, unknown>;
         setRunMode(chat.runMode === "manual" || chat.runMode === "auto" ? chat.runMode : "allowlist");
-        const effort = modelSnapshot.thinkingEffort.toLowerCase();
-        setThinkingEffort(
-          effort === "off" || effort === "low" || effort === "high" ? effort : "medium",
+        // Batch 5 / Model-1：先取当前模型自己的力度，没有再回落顶层全局默认值。
+        const fallbackEffort = parseThinkingEffort(modelSnapshot.thinkingEffort) ?? "medium";
+        const activeEntry = modelSnapshot.savedModels.find(
+          (model) => model.id === modelSnapshot.activeModelId,
         );
+        setThinkingEffort(thinkingEffortForModel(activeEntry, fallbackEffort));
       })
       .catch(() => {});
     return () => {
@@ -4822,6 +4861,7 @@ function ChatHost() {
           onSelectModel: handleModel,
           thinkingEffort,
           onThinkingEffortChange: handleEffort,
+          onModelThinkingEffortChange: handleModelThinkingEffort,
           runMode,
           onRunModeChange: handleRunMode,
           coreMode,
@@ -4845,6 +4885,10 @@ function ChatHost() {
             durationMs: turns[turns.length - 1]?.durationMs,
           },
           onOpenContextTab: openContextTabInPreview,
+          onOpenUsageSettings: () => {
+            setAiSettingsTab("cost");
+            setAiSettingsOpen(true);
+          },
         }}
         searchItems={searchItems}
         onSearchSelect={onSearchSelect}
@@ -4923,7 +4967,11 @@ function ChatHost() {
             <Suspense fallback={<WindowLoading />}>
               <AiSettingsHost
                 client={client}
-                onClose={() => setAiSettingsOpen(false)}
+                onClose={() => {
+                  setAiSettingsOpen(false);
+                  setAiSettingsTab("model");
+                }}
+                initialTab={aiSettingsTab}
                 models={models}
                 activeModelId={activeModelId}
                 onPersistModels={persistModels}

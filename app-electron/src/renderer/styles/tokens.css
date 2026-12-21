@@ -3391,10 +3391,33 @@ button {
 }
 
 .lunac-chat-window[data-preview-open="true"] .lunac-chat-window__preview {
-  flex: 0 0 44%;
-  width: 44%;
+  /* Batch 5 / UI-3：比例由 `ChatWindow` 的 `--lunac-preview-ratio` 驱动。
+     `min()` 让最小宽度在窄窗口里不把对话区挤出去。 */
+  flex: 0 0 var(--lunac-preview-ratio, 44%);
+  width: var(--lunac-preview-ratio, 44%);
+  min-width: min(300px, 45%);
   opacity: 1;
   border-left-color: var(--lunac-border);
+}
+
+/* Batch 5 / UI-3：对话区与预览区之间的可拖拽分割线（禁止 cursor: grab）。 */
+.lunac-chat-window__resizer {
+  flex: none;
+  width: 6px;
+  margin: 0 -3px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  cursor: col-resize;
+  touch-action: none;
+  transition: background var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-chat-window__resizer:hover,
+.lunac-chat-window__resizer:focus-visible,
+.lunac-chat-window__resizer[data-dragging="true"] {
+  background: rgba(var(--lunac-accent-rgb), 0.35);
+  outline: none;
 }
 
 .lunac-chat-window__preview-head {
@@ -13212,8 +13235,9 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   cursor: text;
 }
 
-/* 空正文的占位提示（contentEditable 没有原生 placeholder）。 */
-.lunac-input-card__editor[data-empty="true"]::before {
+/* 空正文的占位提示（contentEditable 没有原生 placeholder）。
+   Batch 5 / UI-1：聚焦态与非空时立即隐藏，占位文字不再叠在光标上。 */
+.lunac-input-card__editor[data-empty="true"]:not(:focus)::before {
   content: attr(data-placeholder);
   color: var(--lunac-text-muted);
   pointer-events: none;

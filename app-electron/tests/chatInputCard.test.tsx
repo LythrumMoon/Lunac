@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -18,6 +20,7 @@ import {
   restoreInlineReferences,
   rememberComposerCaret,
   serializeInlineEditor,
+  thinkingEffortForModel,
 } from "../src/renderer/windows/chat/ChatInputCard";
 
 afterEach(() => {
@@ -157,6 +160,45 @@ describe("ChatInputCard", () => {
     const high = rows[0].querySelectorAll(".lunac-model-row__segment")[3] as HTMLElement;
     fireEvent.click(high);
     expect(onEffort).toHaveBeenCalledWith("high");
+  });
+
+  it("reads and writes thinking effort per model id (Batch 5 / Model-1)", () => {
+    const onModelEffort = vi.fn();
+    const onEffort = vi.fn();
+    const perModel = [
+      { id: "m1", name: "Lunac Pro", thinkingEffort: "low" },
+      { id: "m2", name: "Lunac Fast", thinkingEffort: "high" },
+    ];
+    render(
+      <ChatInputCard
+        value="hello"
+        onChange={() => undefined}
+        models={perModel}
+        activeModelId="m1"
+        thinkingEffort="medium"
+        onThinkingEffortChange={onEffort}
+        onModelThinkingEffortChange={onModelEffort}
+      />,
+    );
+    // 没存过力度的模型回落到全局默认值。
+    expect(thinkingEffortForModel({ thinkingEffort: "" }, "medium")).toBe("medium");
+    expect(thinkingEffortForModel(undefined, "low")).toBe("low");
+
+    fireEvent.click(screen.getByRole("button", { name: "模型 Lunac Pro · 思考 中" }));
+    const rows = screen.getAllByTestId("composer-model-row");
+    // 每行显示自己那一份：m1 = 低，m2 = 高。
+    expect(
+      rows[0].querySelector('.lunac-model-row__segment[aria-pressed="true"]')?.textContent,
+    ).toBe("低");
+    expect(
+      rows[1].querySelector('.lunac-model-row__segment[aria-pressed="true"]')?.textContent,
+    ).toBe("高");
+
+    // 改第二行只带 m2 的 id，绝不联动其它模型。
+    fireEvent.click(rows[1].querySelectorAll(".lunac-model-row__segment")[0] as HTMLElement);
+    expect(onModelEffort).toHaveBeenCalledWith("m2", "off");
+    expect(onModelEffort).not.toHaveBeenCalledWith("m1", expect.anything());
+    expect(onEffort).not.toHaveBeenCalled();
   });
 
   it("keeps the toolbar on one row and never clips the send button", () => {
@@ -587,7 +629,7 @@ describe("ChatInputCard", () => {
     });
   });
 
-  describe("dual usage slot and symmetric hover capsules", () => {
+  describe("dual usage slot and clickable capsules", () => {
     it("renders the 35% / 30% / 35% slot below the textarea and above the toolbar", () => {
       render(
         <ChatInputCard
@@ -615,7 +657,7 @@ describe("ChatInputCard", () => {
       expect(right.className).toContain("slot--right");
     });
 
-    it("reveals the left hover capsule and its usage popover", () => {
+    it("reveals the left usage capsule and its usage popover", () => {
       render(
         <ChatInputCard
           value=""
@@ -632,9 +674,11 @@ describe("ChatInputCard", () => {
           }}
         />,
       );
-      expect(screen.queryByTestId("composer-usage-capsule-left")).toBeNull();
-      fireEvent.mouseEnter(screen.getByTestId("composer-usage-left"));
-      fireEvent.click(screen.getByTestId("composer-usage-capsule-left"));
+      // Batch 5 / UI-2：胶囊常驻可点，不再有悬停浮层盖在文字上。
+      const capsule = screen.getByTestId("composer-usage-capsule-left");
+      expect(capsule.textContent).toBe("用量");
+      expect(screen.queryByTestId("composer-usage-popover")).toBeNull();
+      fireEvent.click(capsule);
       const popover = screen.getByTestId("composer-usage-popover");
       expect(popover.textContent).toContain("输入");
       expect(popover.textContent).toContain("1.2k");
@@ -646,7 +690,48 @@ describe("ChatInputCard", () => {
       expect(popover.textContent).toContain("3.2s");
     });
 
-    it("opens the context tab from the symmetric right hover capsule", () => {
+    it("hides the usage popover on a second click, outside click and Esc", () => {
+      render(
+        <ChatInputCard
+          value=""
+          onChange={() => undefined}
+          tokenUsage={{ used: 25_000, limit: 100_000 }}
+        />,
+      );
+      const capsule = screen.getByTestId("composer-usage-capsule-left");
+      fireEvent.click(capsule);
+      expect(screen.getByTestId("composer-usage-popover")).toBeTruthy();
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(screen.queryByTestId("composer-usage-popover")).toBeNull();
+
+      fireEvent.click(capsule);
+      fireEvent.mouseDown(document.body);
+      expect(screen.queryByTestId("composer-usage-popover")).toBeNull();
+
+      fireEvent.click(capsule);
+      fireEvent.click(capsule);
+      expect(screen.queryByTestId("composer-usage-popover")).toBeNull();
+    });
+
+    it("sends the usage popover to AI settings → 用量与成本", () => {
+      const onOpenUsageSettings = vi.fn();
+      render(
+        <ChatInputCard
+          value=""
+          onChange={() => undefined}
+          tokenUsage={{ used: 25_000, limit: 100_000 }}
+          onOpenUsageSettings={onOpenUsageSettings}
+        />,
+      );
+      fireEvent.click(screen.getByTestId("composer-usage-capsule-left"));
+      const entry = screen.getByTestId("composer-usage-detail-entry");
+      expect(entry.textContent).toBe("查看详细用量");
+      fireEvent.click(entry);
+      expect(onOpenUsageSettings).toHaveBeenCalledTimes(1);
+      expect(screen.queryByTestId("composer-usage-popover")).toBeNull();
+    });
+
+    it("opens the context tab from the right capsule", () => {
       const onOpenContextTab = vi.fn();
       render(
         <ChatInputCard
@@ -656,11 +741,31 @@ describe("ChatInputCard", () => {
           onOpenContextTab={onOpenContextTab}
         />,
       );
-      expect(screen.queryByTestId("composer-usage-capsule-right")).toBeNull();
-      fireEvent.mouseEnter(screen.getByTestId("composer-usage-right"));
-      fireEvent.click(screen.getByTestId("composer-usage-capsule-right"));
+      const capsule = screen.getByTestId("composer-usage-capsule-right");
+      expect(capsule.textContent).toBe("上下文");
+      fireEvent.click(capsule);
       expect(onOpenContextTab).toHaveBeenCalledTimes(1);
     });
+  });
+});
+
+describe("ChatInputCard 占位提示（Batch 5 / UI-1）", () => {
+  it("空正文才挂占位，聚焦态由 CSS 收起（`:not(:focus)`）", () => {
+    const { rerender } = render(<ChatInputCard value="" onChange={() => undefined} />);
+    const editor = screen.getByRole("textbox", { name: "消息" });
+    expect(editor.getAttribute("data-placeholder")).toBe("随便问...");
+    expect(editor.getAttribute("data-empty")).toBe("true");
+
+    // 有内容时 data-empty 立刻翻成 false，占位不再参与渲染。
+    rerender(<ChatInputCard value="写点什么" onChange={() => undefined} />);
+    expect(screen.getByRole("textbox", { name: "消息" }).getAttribute("data-empty")).toBe("false");
+  });
+
+  it("tokens.css 只在未聚焦的空正文上出占位文字", () => {
+    const css = readFileSync(resolve(__dirname, "../src/renderer/styles/tokens.css"), "utf8");
+    // 聚焦态（无论有无内容）都不允许占位再叠在光标上。
+    expect(css).toContain('.lunac-input-card__editor[data-empty="true"]:not(:focus)::before');
+    expect(css).not.toMatch(/\.lunac-input-card__editor\[data-empty="true"\]::before/);
   });
 });
 

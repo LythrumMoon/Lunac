@@ -374,6 +374,10 @@ export function ModelsPane({
     try {
       if (editing) {
         const updated = draftToModel(draft, editing.id);
+        // Batch 5 / Model-1：编辑弹窗不碰思考力度，改完不能把它抹掉。
+        if (editing.thinkingEffort !== undefined) {
+          updated.thinkingEffort = editing.thinkingEffort;
+        }
         setList((current) => current.map((model) => (model.id === editing.id ? updated : model)));
         await onUpdate?.(updated);
       } else {
