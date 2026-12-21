@@ -320,6 +320,28 @@ describe("SideChatDrawer", () => {
     expect(controller.getSnapshot().activeSessionId).toBe(first);
   });
 
+  it("clears the draft for a brand new session and restores it when switching back", () => {
+    const controller = new SideChatController({ sender: () => true });
+    controller.send("第一个问题");
+    const first = controller.getSnapshot().activeSessionId;
+    render(<SideChatDrawer controller={controller} onSend={() => true} />);
+
+    const input = screen.getByRole("textbox", { name: "侧对话输入" }) as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "写了一半的草稿" } });
+    expect(input.value).toBe("写了一半的草稿");
+
+    fireEvent.click(screen.getByRole("button", { name: "新建侧对话" }));
+    expect(controller.getSnapshot().activeSessionId).not.toBe(first);
+    // 新建的空会话必须从空白输入框开始。
+    expect(input.value).toBe("");
+
+    fireEvent.click(screen.getByRole("button", { name: "切换侧对话" }));
+    fireEvent.click(screen.getByRole("option", { name: /第一个问题/ }));
+    expect(controller.getSnapshot().activeSessionId).toBe(first);
+    // 草稿按会话保留，切回原会话时取回自己那份。
+    expect(input.value).toBe("写了一半的草稿");
+  });
+
   it("renders the context bar with sync state and turn estimate", () => {
     const controller = new SideChatController({
       sender: () => true,

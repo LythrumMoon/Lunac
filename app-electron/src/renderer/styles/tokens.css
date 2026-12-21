@@ -3011,7 +3011,9 @@ button {
 .lunac-side-chat__source {
   display: inline-flex;
   align-items: center;
+  align-self: flex-start;
   gap: 4px;
+  width: fit-content;
   max-width: 100%;
   padding: 1px 6px 1px 5px;
   border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.35);
@@ -3025,12 +3027,16 @@ button {
 }
 
 .lunac-side-chat__source > span {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .lunac-side-chat__source--plain {
+  align-self: flex-start;
+  width: fit-content;
+  max-width: 100%;
   border-color: var(--lunac-border);
   background: transparent;
   color: var(--lunac-text-muted);

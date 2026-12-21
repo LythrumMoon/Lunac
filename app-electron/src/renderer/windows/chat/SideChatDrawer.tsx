@@ -78,6 +78,12 @@ export interface SideChatSendMeta {
 
 export type SideChatSender = (text: string, meta?: SideChatSendMeta) => boolean;
 
+/** Unsent composer state that belongs to one side-chat session. */
+interface SideChatDraft {
+  input: string;
+  attachments: SideChatAttachment[];
+}
+
 /** Where the single side-chat transcript used to live (pre-Batch 13). */
 export const SIDE_CHAT_STORAGE_KEY = "lunac.preview.sideChat";
 /** Where the side-chat session list is kept across app launches. */
@@ -799,6 +805,32 @@ export function SideChatDrawer({
   const consumed = useRef<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  // Batch 13：草稿属于会话本身。输入框与附件按 activeSessionId 归档，
+  // 新建会话没有存档 → 必然是空的；切回旧会话时取回自己那份草稿。
+  const draftsRef = useRef<Record<string, SideChatDraft>>({});
+  const draftSessionRef = useRef(snapshot.activeSessionId);
+  const inputRef = useRef(input);
+  inputRef.current = input;
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
+
+  useEffect(() => {
+    const previous = draftSessionRef.current;
+    if (previous === snapshot.activeSessionId) {
+      return;
+    }
+    draftsRef.current[previous] = {
+      input: inputRef.current,
+      attachments: attachmentsRef.current,
+    };
+    const next = draftsRef.current[snapshot.activeSessionId];
+    draftSessionRef.current = snapshot.activeSessionId;
+    setInput(next ? next.input : "");
+    setAttachments(next ? next.attachments : []);
+    // 换会话后旧弹层指向的是另一条会话，必须收起。
+    setModelMenuOpen(false);
+    setSessionMenuOpen(false);
+  }, [snapshot.activeSessionId]);
 
   useEffect(() => {
     if (!pending || pending.trim().length === 0 || consumed.current === pending) {
