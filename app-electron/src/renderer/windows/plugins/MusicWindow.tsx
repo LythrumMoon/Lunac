@@ -19,7 +19,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 
-import tonearmUrl from "../../assets/music-tonearm.png";
+import tonearmUrl from "../../assets/music-tonearm.webp";
 import {
   daemonFetchBytes,
   daemonGetJson,
@@ -27,7 +27,7 @@ import {
   loadDaemonPickerEntries,
   pauseDaemonMusic,
 } from "../../api/daemonBridge";
-import vinylCenterUrl from "../../assets/music-vinyl-center.png";
+import vinylCenterUrl from "../../assets/music-vinyl-center.webp";
 import { useTuningApi } from "../../api/tuningClient";
 import { WindowHeader } from "../../components/WindowHeader";
 import "../../styles/music.css";

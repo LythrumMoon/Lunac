@@ -224,6 +224,28 @@ interface RoadmapLayout {
   height: number;
 }
 
+/** BE-4：把冗长多行原文压成一句话（去表格/代码/项目符号），全文留给「查看原文」。 */
+export function compactProposalSentence(raw: string | undefined, max = 90): string {
+  const source = (raw ?? "").replace(/```[\s\S]*?```/g, " ").trim();
+  if (!source) {
+    return "";
+  }
+  const line = source
+    .split(/\r?\n/)
+    .map((item) => item.trim())
+    .find((item) => item.length > 0 && !item.startsWith("|") && !/^[-*_]{3,}$/.test(item));
+  const cleaned = (line ?? source.split(/\r?\n/)[0] ?? "")
+    .replace(/^[-*+]\s+/, "")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/\*\*([^*]*)\*\*/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length <= max) {
+    return cleaned;
+  }
+  return `${cleaned.slice(0, max - 1).trimEnd()}…`;
+}
+
 /**
  * 确定性布局：分类纵向排布，每条建议在自己分类的块内按顺序向下排。没有随机数，
  * 所以重渲染时节点不会跳。
@@ -923,7 +945,7 @@ export function MindGraphPane({
               <div className="lunac-roadmap__compare-col" data-side="before">
                 <span className="lunac-roadmap__compare-label">以前的做法</span>
                 <p className="lunac-roadmap__compare-text">
-                  {selected.beforeText?.trim() || selected.rationale?.trim() || "—"}
+                  {compactProposalSentence(selected.beforeText || selected.rationale) || "—"}
                 </p>
               </div>
               <div

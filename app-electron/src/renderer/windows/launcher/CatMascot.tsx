@@ -21,10 +21,10 @@ import catFocusSheet from "../../assets/mascot-cat-focus.png";
 import catGroomSheet from "../../assets/mascot-cat-groom.png";
 import catSleepSheet from "../../assets/mascot-cat-sleep.png";
 import catStretchSheet from "../../assets/mascot-cat-stretch.png";
-import girlIdleSheet from "../../assets/mascot-girl-idle.png";
-import girlFocusSheet from "../../assets/mascot-girl-focus.png";
-import girlSleepSheet from "../../assets/mascot-girl-sleep.png";
-import girlStretchSheet from "../../assets/mascot-girl-stretch.png";
+import girlIdleSheet from "../../assets/mascot-girl-idle.webp";
+import girlFocusSheet from "../../assets/mascot-girl-focus.webp";
+import girlSleepSheet from "../../assets/mascot-girl-sleep.webp";
+import girlStretchSheet from "../../assets/mascot-girl-stretch.webp";
 
 export type MascotMode = "off" | "cat" | "neko-girl";
 export type MascotState =
