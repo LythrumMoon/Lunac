@@ -189,6 +189,42 @@ fn run() -> Result<(), String> {
         }
     });
 
+    // 启动时同时检查「DSP 开关 == true」与「audio_mode == global」：
+    // 两者兼备则自动拉起配对的 16ch 回环桥并把 Windows 默认播放设备切到 CABLE In 16ch，
+    // 无需用户再进调音插件切扬声器或去系统声音设置手动切换。
+    let audio_root = root.clone();
+    thread::spawn(move || {
+        let tuning_raw = lunac_core::tuning::get_json(&audio_root);
+        let dsp_enabled = serde_json::from_str::<serde_json::Value>(&tuning_raw)
+            .ok()
+            .and_then(|v| {
+                v.get("state")
+                    .and_then(|s| s.get("enabled"))
+                    .or_else(|| v.get("enabled"))
+                    .and_then(serde_json::Value::as_bool)
+            })
+            .unwrap_or(false);
+        let global_configured = lunac_core::global_audio::is_global_mode_configured(&audio_root);
+        if dsp_enabled && global_configured {
+            match lunac_core::global_audio::set_mode(&audio_root, true, None, None) {
+                Ok(status) => {
+                    eprintln!(
+                        "[lunac-daemon] auto-enabled global DSP audio (cable={:?}, out={:?})",
+                        status.cable_input_name, status.selected_output
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[lunac-daemon] auto-enable global DSP failed ({}): {}",
+                        err.code, err.error
+                    );
+                }
+            }
+        } else {
+            let _ = lunac_core::global_audio::recover_default_output_on_startup(&audio_root);
+        }
+    });
+
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _peer)) => {
@@ -212,8 +248,9 @@ fn run() -> Result<(), String> {
     // Batch 14：优雅退出。全局音频桥如果还在跑，退出前必须把 Windows 默认
     // 播放设备切回接管前的物理扬声器 —— 否则 daemon 一停，用户的系统就没有
     // 声音了（桥没了、默认设备还指着虚拟声卡）。
-    lunac_core::global_audio::set_mode(&root, false, None, None).ok();
-    lunac_core::global_audio::restore_default_output(&root).ok();
+    // Batch 14 + 17：优雅退出时停桥并把 Windows 默认播放设备切回原始物理扬声器，
+    // 但保留磁盘上的 audio_mode，以便下次启动且 DSP 开启时自动重新接管。
+    lunac_core::global_audio::shutdown_keep_mode(&root);
     // Batch C（BE-1）：退出时若系统代理还开着（宿主 `before-quit` 的通知没赶上 /
     // daemon 是被信号收掉的），在这里兜底还原启用前的备份快照。
     routes::proxy::restore_on_exit(&root);

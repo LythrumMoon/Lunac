@@ -377,9 +377,10 @@ fn is_16ch_name(name: &str) -> bool {
     lower.contains("16ch") || lower.contains("16-ch") || lower.contains("16 ch")
 }
 
-/// 播放端是不是 VB-Cable 的 `CABLE Input`。
+/// 播放端是不是 VB-Cable 的 `CABLE Input` 或 `CABLE In 16ch`（真实 Windows 名称不含 `put`）。
 fn is_cable_input_name(name: &str) -> bool {
-    name.trim().to_ascii_lowercase().contains("cable input")
+    let lower = name.trim().to_ascii_lowercase();
+    lower.contains("cable input") || lower.contains("cable in ") || lower == "cable in"
 }
 
 /// 从 `IMMDeviceEnumerator` 枚举到的**真实**播放设备里严格挑出 VB-Cable 的
@@ -425,6 +426,9 @@ mod tests {
     #[test]
     fn cable_input_name_matching_is_strict_about_channel_count() {
         assert!(is_cable_input_name("CABLE Input (VB-Audio Virtual Cable)"));
+        assert!(is_cable_input_name("CABLE In 16ch"));
+        assert!(is_cable_input_name("CABLE In 16ch (VB-Audio Virtual Cable)"));
+        assert!(is_16ch_name("CABLE In 16ch"));
         assert!(is_cable_input_name("cable input (vb-audio virtual cable, 16ch)"));
         // 录音侧不算播放设备。
         assert!(!is_cable_input_name("CABLE Output (VB-Audio Virtual Cable)"));

@@ -101,10 +101,13 @@ const STREAM_MAX_BACKOFF: Duration = Duration::from_secs(2);
 
 // ── 名称匹配（纯函数，便于单测）────────────────────────────────────
 
-/// 播放端点是否是 VB-Cable 的输入侧（系统往这里写）。
+/// 播放端点是否是 VB-Cable 的输入侧（系统往这里写，兼容 `CABLE Input` 与 `CABLE In 16ch`）。
 pub fn is_vbcable_output(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
-    lower.contains("cable input") || lower.contains("vb-audio")
+    lower.contains("cable input")
+        || lower.contains("cable in ")
+        || lower == "cable in"
+        || lower.contains("vb-audio")
 }
 
 /// 录音端点是否是 VB-Cable 的输出侧（本模块从这里采集）。
@@ -299,9 +302,10 @@ pub fn is_vbcable_16ch(name: &str) -> bool {
     lower.contains("16ch") || lower.contains("16-ch") || lower.contains("16 ch")
 }
 
-/// 播放侧是不是 VB-Cable 的 `CABLE Input`。
+/// 播放侧是不是 VB-Cable 的 `CABLE Input` 或 `CABLE In 16ch`（真实 Windows 名不含 `put`）。
 fn is_cable_playback(name: &str) -> bool {
-    name.trim().to_ascii_lowercase().contains("cable input")
+    let lower = name.trim().to_ascii_lowercase();
+    lower.contains("cable input") || lower.contains("cable in ") || lower == "cable in"
 }
 
 /// 录音侧是不是 VB-Cable 的 `CABLE Output`。
@@ -554,6 +558,18 @@ pub fn restore_default_output(root: &Path) -> Result<bool, String> {
         clear_original_default_output(root);
         Ok(false)
     }
+}
+
+/// 持久化配置里是否处于全局（`global`）模式。
+pub fn is_global_mode_configured(root: &Path) -> bool {
+    normalize_mode(&load_config(root).audio_mode) == "global"
+}
+
+/// 进程退出专用：停止回环桥并还原 Windows 默认播放设备，但**不覆写**磁盘上的
+/// `audio_mode`，这样下次启动若 `DSP 开关` 与 `global` 仍同时开启，可以自动重新接管。
+pub fn shutdown_keep_mode(root: &Path) {
+    stop_bridge();
+    let _ = restore_default_output(root);
 }
 
 /// daemon 启动时的自愈：上一次进程崩掉（或被强杀）可能把系统默认播放设备留在
