@@ -50,6 +50,11 @@ import {
 import { stageClipboardImage } from "./clipboardStaging";
 import { saveScreenshot, type ScreenshotSaveResult } from "./screenshotStore";
 import {
+  ScreenshotOverlayController,
+  type ScreenshotMode,
+  type ScreenshotSavedPayload,
+} from "./screenshotOverlay";
+import {
   checkGithubRelease,
   downloadReleaseAsset,
   isCachedInstallerPath,
@@ -190,6 +195,80 @@ let quitting = false;
 let petController: PetWindowController | null = null;
 
 /**
+ * Batch 14: screenshot global hotkeys (`mode -> accelerator`).
+ *
+ * `ScreenshotPane` used to keep its four combos in `localStorage` only, so the
+ * main process never registered them. This ledger is separate from
+ * `registeredHotkey`: changing either side must never call
+ * `globalShortcut.unregisterAll()` (only `will-quit` may), or the other side's
+ * working hotkeys silently die.
+ */
+const shotAccelerators = new Map<string, string>();
+let screenshotOverlay: ScreenshotOverlayController | null = null;
+
+/** `<root>/config/tuning/screenshot-hotkeys.json`. */
+function shotHotkeyPath(root: string): string {
+  return path.join(root, "config", "tuning", "screenshot-hotkeys.json");
+}
+
+/** Read back the last persisted screenshot hotkeys (missing keys = empty). */
+function readShotHotkeys(root: string): Record<ScreenshotMode, string> {
+  const empty: Record<ScreenshotMode, string> = {
+    region: "",
+    fullscreen: "",
+    window: "",
+    delayed: "",
+  };
+  try {
+    const raw = fs.readFileSync(shotHotkeyPath(root), "utf8");
+    const parsed = JSON.parse(raw) as Partial<Record<ScreenshotMode, unknown>>;
+    for (const mode of ["region", "fullscreen", "window", "delayed"] as const) {
+      const value = parsed?.[mode];
+      if (typeof value === "string" && value.trim()) {
+        empty[mode] = value.trim();
+      }
+    }
+  } catch {
+    // No file / corrupt file: treat as never bound.
+  }
+  return empty;
+}
+
+/** Persist screenshot hotkeys so the next start restores them without the pane. */
+function writeShotHotkeys(root: string, hotkeys: Record<ScreenshotMode, string>): void {
+  try {
+    const file = shotHotkeyPath(root);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(hotkeys), "utf8");
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    console.warn(`persist screenshot hotkeys failed: ${String(error)}`);
+  }
+}
+
+/** Broadcast a freshly saved screenshot to every live renderer. */
+function broadcastScreenshotSaved(payload: ScreenshotSavedPayload): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (win.isDestroyed()) {
+      continue;
+    }
+    win.webContents.send("lunac:screenshot-saved", payload);
+  }
+}
+
+/** Lazily create the shared screenshot overlay controller. */
+function getScreenshotOverlay(): ScreenshotOverlayController {
+  if (!screenshotOverlay) {
+    screenshotOverlay = new ScreenshotOverlayController({
+      root: resolveRoot(),
+      notify: broadcastScreenshotSaved,
+    });
+  }
+  return screenshotOverlay;
+}
+
+/**
  * 修复 2.7-A：断点恢复的清晰边界。
  *
  * 关软件 / 关 AI 插件都必须先把进行中的会话落盘成 `interrupted`，否则一重进
@@ -275,6 +354,48 @@ export async function pauseMusicPlayback(timeoutMs = 600): Promise<boolean> {
 /** 同步版本（供 `onHidden`）：发起请求但不等待结果。 */
 export function pauseMusicPlaybackNow(): void {
   void pauseMusicPlayback();
+}
+
+/**
+ * Batch 14: hand the global audio route back before the app quits.
+ *
+ * Global mode moves the Windows default playback device onto VB-Cable. Once the
+ * app exits the DSP bridge is gone, so leaving the default device there means
+ * the machine has no sound at all. Short timeout, fire-and-forget, never throws:
+ * the quit path must not block on an unreachable daemon.
+ */
+export async function restoreGlobalAudio(timeoutMs = 900): Promise<boolean> {
+  const handshake = daemon?.handshake;
+  if (!handshake) {
+    return false;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${handshake.port}/api/tuning/global/restore`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${handshake.token}`,
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+        signal: controller.signal,
+      },
+    );
+    return response.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Sync wrapper for `before-quit`. */
+export function restoreGlobalAudioNow(): void {
+  void restoreGlobalAudio();
 }
 
 /** 包 2: 运行态热更新协调器（前端免重启热切 + 后端空闲原子替换）。 */
@@ -1901,7 +2022,13 @@ async function bootstrap(): Promise<void> {
     // Remember the live combo so a rejected new one can be restored instead of
     // leaving the launcher with no hotkey at all.
     const previous = registeredHotkey;
-    globalShortcut.unregisterAll();
+    // Batch 14: unregister ONLY this old combo. Calling `unregisterAll()` here
+    // would also wipe the four screenshot hotkeys, so changing the launcher
+    // combo would silently break screenshot hotkeys. Only `will-quit` may clear
+    // everything.
+    if (previous && previous !== trimmed) {
+      globalShortcut.unregister(previous);
+    }
     if (globalShortcut.register(trimmed, launchFromHotkey)) {
       registeredHotkey = trimmed;
       // `lunac-core` also writes this, but persisting here keeps the two hosts
@@ -1910,11 +2037,111 @@ async function bootstrap(): Promise<void> {
       return true;
     }
     if (previous && previous !== trimmed) {
-      globalShortcut.register(previous, launchFromHotkey);
+      if (globalShortcut.register(previous, launchFromHotkey)) {
+        registeredHotkey = previous;
+      }
     }
     console.warn(`global hotkey registration failed: ${trimmed}`);
     return false;
   });
+  // Batch 14: self-built screenshot overlay (desktopCapturer frame + in-place
+  // annotation toolbar + 2s preview popup), no system screenshot shell.
+  ipcMain.handle(
+    "lunac:screenshot-start",
+    async (
+      _event,
+      payload?: { mode?: unknown; saveDir?: unknown },
+    ): Promise<{ ok: boolean; error?: string }> => {
+      const mode = String(payload?.mode ?? "region") as ScreenshotMode;
+      if (!["region", "fullscreen", "window", "delayed"].includes(mode)) {
+        return { ok: false, error: "unknown screenshot mode" };
+      }
+      const saveDir = typeof payload?.saveDir === "string" ? payload.saveDir : undefined;
+      const result = await getScreenshotOverlay().start(mode, saveDir);
+      // Overlay modes persist later, on confirm (`lunac:screenshot-saved`).
+      return { ok: result.ok, error: result.error };
+    },
+  );
+  ipcMain.handle("lunac:screenshot-last-saved", (): ScreenshotSavedPayload | null => {
+    return screenshotOverlay?.lastSaved ?? null;
+  });
+  // Confirm / cancel from the overlay page (forwarded by the preload bridge).
+  ipcMain.handle(
+    "lunac:screenshot-overlay-commit",
+    async (
+      _event,
+      payload?: { dataUrl?: unknown; width?: unknown; height?: unknown; ocr?: unknown },
+    ): Promise<{ ok: boolean; path?: string }> => {
+      if (!payload || typeof payload.dataUrl !== "string") {
+        return { ok: false };
+      }
+      const saved = await getScreenshotOverlay().commitOverlay({
+        dataUrl: payload.dataUrl,
+        width: Number(payload.width ?? 0),
+        height: Number(payload.height ?? 0),
+        ocr: payload.ocr === true,
+      });
+      return saved ? { ok: true, path: saved.path } : { ok: false };
+    },
+  );
+  ipcMain.handle("lunac:screenshot-overlay-cancel", (): boolean => {
+    screenshotOverlay?.cancelOverlay();
+    return true;
+  });
+  /**
+   * Batch 14: sync the four screenshot global hotkeys.
+   *
+   * Only the previously recorded screenshot accelerators are unregistered (the
+   * launcher hotkey is never touched); each new one registers on its own mode.
+   * Per-mode errors are returned so the hotkey dialog can show them.
+   */
+  ipcMain.handle(
+    "lunac:shot-hotkeys-sync",
+    (
+      _event,
+      payload?: Partial<Record<ScreenshotMode, unknown>>,
+    ): { ok: boolean; errors: Record<string, string> } => {
+      const requested: Partial<Record<ScreenshotMode, string>> = {};
+      for (const mode of ["region", "fullscreen", "window", "delayed"] as const) {
+        const value = payload?.[mode];
+        if (typeof value === "string" && value.trim()) {
+          requested[mode] = value.trim();
+        }
+      }
+      for (const accelerator of shotAccelerators.values()) {
+        globalShortcut.unregister(accelerator);
+      }
+      shotAccelerators.clear();
+      const errors: Record<string, string> = {};
+      const accepted: Partial<Record<ScreenshotMode, string>> = {};
+      for (const mode of ["region", "fullscreen", "window", "delayed"] as const) {
+        const accelerator = requested[mode];
+        if (!accelerator) {
+          continue;
+        }
+        const registered = globalShortcut.register(accelerator, () => {
+          void getScreenshotOverlay()
+            .start(mode)
+            .catch((error: unknown) => console.warn(`shot hotkey failed: ${String(error)}`));
+        });
+        if (!registered) {
+          errors[mode] = `快捷键 ${accelerator} 已被占用或格式无效，请换一个组合`;
+          continue;
+        }
+        shotAccelerators.set(mode, accelerator);
+        accepted[mode] = accelerator;
+      }
+      if (Object.keys(errors).length === 0) {
+        writeShotHotkeys(root, {
+          region: accepted.region ?? "",
+          fullscreen: accepted.fullscreen ?? "",
+          window: accepted.window ?? "",
+          delayed: accepted.delayed ?? "",
+        });
+      }
+      return { ok: Object.keys(errors).length === 0, errors };
+    },
+  );
   // Tray + global hotkey: the two entry points that must exist the moment the
   // user can see anything, whether or not the daemon has answered yet.
   const trayStartMs = Date.now();
@@ -1926,6 +2153,25 @@ async function bootstrap(): Promise<void> {
     registeredHotkey = combo;
   } else {
     console.warn(`global hotkey registration failed: ${combo}`);
+  }
+  // Batch 14: restore the persisted screenshot hotkeys at boot so they work
+  // globally even if the toolbox window has never been opened.
+  const savedShots = readShotHotkeys(root);
+  for (const mode of ["region", "fullscreen", "window", "delayed"] as const) {
+    const accelerator = savedShots[mode];
+    if (!accelerator) {
+      continue;
+    }
+    const registered = globalShortcut.register(accelerator, () => {
+      void getScreenshotOverlay()
+        .start(mode)
+        .catch((error: unknown) => console.warn(`shot hotkey failed: ${String(error)}`));
+    });
+    if (registered) {
+      shotAccelerators.set(mode, accelerator);
+    } else {
+      console.warn(`shot hotkey registration failed: ${mode}=${accelerator}`);
+    }
   }
   console.log(`[boot] tray+hotkey=${Date.now() - trayStartMs}ms ready@${bootMark()}ms`);
   // v-2 login auto-start: `--background` keeps the launcher hidden at boot so
@@ -2034,6 +2280,13 @@ app.on("before-quit", () => {
   interruptActiveSessionsNow();
   // 退出即停播：纯 quit 路径不经过窗口 `close`，所以在这里再补一枪。
   pauseMusicPlaybackNow();
+  // Batch 14: global tuning mode moved the Windows default playback device onto
+  // VB-Cable; hand it back to the original physical speaker before the daemon
+  // stops, or the machine ends up with no sound at all.
+  restoreGlobalAudioNow();
+  // The screenshot overlay / preview popup must never outlive the app.
+  screenshotOverlay?.dispose();
+  screenshotOverlay = null;
   // Tear the collaboration overlay down first: it destroys the transparent
   // window and unregisters the Esc accelerator, leaving nothing behind.
   collabOverlay?.dispose();

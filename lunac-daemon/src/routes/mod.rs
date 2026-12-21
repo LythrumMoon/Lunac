@@ -86,6 +86,10 @@ pub fn data_root() -> PathBuf {
 pub fn prepare(root: &Path) {
     static PREPARE: Once = Once::new();
     PREPARE.call_once(|| {
+        // Batch 14：上次进程崩溃 / 被强杀可能把 Windows 默认播放设备留在
+        // VB-Cable 上。只要不是用户主动开着的全局模式，启动就把默认设备恢复
+        // 回原来的物理扬声器（否则用户「开机没声音」）。
+        lunac_core::global_audio::recover_default_output_on_startup(root);
         // R3：崩溃账本与分级日志都锚定 daemon 的数据根（测试用临时目录，
         // 正式运行是安装根），并尽早装 panic / 原生崩溃钩子。
         lunac_core::crash::set_root(root);

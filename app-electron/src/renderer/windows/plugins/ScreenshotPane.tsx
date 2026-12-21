@@ -81,6 +81,57 @@ const STORAGE_KEYS = {
   history: "lunac.shot.history",
 } as const;
 
+/** 截屏完成后的历史条目（主进程 `lunac:screenshot-saved` 推过来）。 */
+export interface ShotSavedEvent {
+  path: string;
+  at: number;
+  width?: number;
+  height?: number;
+}
+
+/**
+ * 主进程截屏桥（Batch 14）：`preload` 在 `window.lunac` 上暴露。
+ *
+ * 只有 Electron 环境才有它；浏览器 / 单测里是 `undefined`，`capture()` 会自动
+ * 回退到旧的 `POST /api/tools/ocr/capture`。
+ */
+export interface LunacScreenshotBridge {
+  startScreenshot?: (payload: {
+    mode: ShotMode;
+    saveDir?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  lastSavedScreenshot?: () => Promise<ShotSavedEvent | null>;
+  onScreenshotSaved?: (callback: (payload: ShotSavedEvent) => void) => () => void;
+  syncShotHotkeys?: (
+    payload: Record<ShotMode, string>,
+  ) => Promise<{ ok: boolean; errors: Record<string, string> }>;
+}
+
+/** 取主进程截屏桥（没有就返回 `null`，不抛错）。 */
+function screenshotBridge(): LunacScreenshotBridge | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  const bridge = (window as unknown as { lunac?: LunacScreenshotBridge }).lunac;
+  return bridge && typeof bridge === "object" ? bridge : null;
+}
+
+/** 把四组热键同步给主进程；返回逐项错误（无桥时返回 `null`）。 */
+export async function syncShotHotkeysToMain(
+  next: Record<ShotMode, string>,
+): Promise<Record<string, string> | null> {
+  const bridge = screenshotBridge();
+  if (!bridge?.syncShotHotkeys) {
+    return null;
+  }
+  try {
+    const result = await bridge.syncShotHotkeys(next);
+    return result?.errors ?? {};
+  } catch {
+    return null;
+  }
+}
+
 function readStored(key: string, fallback: string): string {
   try {
     const raw = window.localStorage?.getItem(key);
@@ -294,11 +345,71 @@ export function ScreenshotPane({
     writeStored(STORAGE_KEYS.history, JSON.stringify(entries.slice(0, 60)));
   }, [entries]);
 
-  /** 截屏：统一走 daemon 的 `POST /api/tools/ocr/capture`。 */
+  /**
+   * Batch 14：挂载时把本地热键同步给主进程（即使工具箱刚打开、热键是上次
+   * 启动时恢复的，也保证主进程记的与界面一致）。
+   */
+  useEffect(() => {
+    void syncShotHotkeysToMain(readHotkeys());
+  }, []);
+
+  /**
+   * Batch 14：主进程截屏完成后推历史条目（覆层确认 / 全屏直接落盘 / 全局热键
+   * 触发）。挂载后先把「上一次落盘」对齐，避免错过窗口未打开时的截屏条目。
+   */
+  useEffect(() => {
+    const bridge = screenshotBridge();
+    if (!bridge) {
+      return;
+    }
+    const mergeEntry = (payload: ShotSavedEvent) => {
+      if (!payload?.path) {
+        return;
+      }
+      setEntries((current) => [
+        {
+          path: payload.path,
+          at: typeof payload.at === "number" ? payload.at : Date.now(),
+          width: payload.width,
+          height: payload.height,
+        },
+        ...current.filter((item) => item.path !== payload.path),
+      ]);
+      setShotPath(payload.path);
+      setNotice("截屏已保存，可在右侧查看或直达 OCR");
+    };
+    bridge
+      .lastSavedScreenshot?.()
+      .then((payload) => {
+        if (payload) {
+          mergeEntry(payload);
+        }
+      })
+      .catch(() => {});
+    return bridge.onScreenshotSaved?.(mergeEntry) ?? undefined;
+  }, []);
+
+  /**
+   * Batch 14：截屏优先走自研 Electron 覆层（`window.lunac.startScreenshot`）：
+   * 有 Lunac 的标注工具栏（矩形 / 箭头 / 画笔 / 文字 / 马赛克）与保存目录，
+   * 不再拉起 Windows 系统截屏。没有 Electron 桥（浏览器 / 单测环境）才平滑
+   * 回退到旧的 `POST /api/tools/ocr/capture`。
+   */
   const capture = useCallback(async () => {
     setNotice("");
     setBusy(true);
     try {
+      const bridge = screenshotBridge();
+      if (bridge?.startScreenshot) {
+        const result = await bridge.startScreenshot({
+          mode,
+          saveDir: saveDir.trim() || DEFAULT_SHOT_DIR,
+        });
+        if (!result?.ok) {
+          setNotice(result?.error?.trim() || "没能打开截屏覆层，请重试");
+        }
+        return;
+      }
       const timeoutMs = mode === "delayed" ? Math.max(20000, delay * 1000 + 18000) : 20000;
       const payload = await daemonPostJson<{ ok?: boolean; path?: string; error?: string }>(
         OCR_CAPTURE_ROUTE,
@@ -327,7 +438,7 @@ export function ScreenshotPane({
         setBusy(false);
       }
     }
-  }, [delay, mode]);
+  }, [delay, mode, saveDir]);
 
   captureRef.current = () => {
     void capture();
@@ -424,10 +535,14 @@ export function ScreenshotPane({
         return;
       }
       const target = recording;
-      setHotkeys((current) => {
-        const next = { ...current, [target]: combo };
-        writeStored(STORAGE_KEYS.hotkeys, JSON.stringify(next));
-        return next;
+      const next = { ...hotkeys, [target]: combo } as Record<ShotMode, string>;
+      writeStored(STORAGE_KEYS.hotkeys, JSON.stringify(next));
+      setHotkeys(next);
+      // Batch 14：热键不只是存 `localStorage`——立刻同步到主进程的全局热键。
+      void syncShotHotkeysToMain(next).then((errors) => {
+        if (errors && Object.keys(errors).length > 0) {
+          setNotice(errors[target] ?? Object.values(errors)[0] ?? "热键注册失败");
+        }
       });
       setRecording(null);
       setNotice(`已记录 ${combo}`);

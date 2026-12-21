@@ -14497,6 +14497,11 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   pointer-events: none;
   border-radius: inherit;
   /* Never block clicks / text selection underneath. */
+  /* Layer 0：最底层实色永远 100% 不透明（opacity 恒为 1，不受透明度滑块
+     影响）。透明度滑块 `--lunac-bg-opacity` 只作用在 `.lunac-themed-backdrop__image`
+     上——图片层淡到 0 时露出的是这层不透明的 Lunac 深色实底，绝不透出桌面。 */
+  background: var(--lunac-surface);
+  opacity: 1;
 }
 
 .lunac-themed-backdrop__image {
@@ -14535,7 +14540,10 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
 /* 批次 1：常态紧凑结果区在设置了背景图时不再用纯黑实底，改由
    `ThemedBackdrop` 呈现「背景图 + 毛玻璃 + 与透明度互补的暗色蒙版」。 */
 .lunac-launcher__results-scroll[data-backdrop="picture"] {
-  background: transparent;
+  /* Batch 14：哪怕划到「壁纸模式」，最底层实色也必须 100% 不透明——
+     透明度滑块只调图片层自身透明度，容器永远铺一层 `var(--lunac-surface)`。 */
+  background: var(--lunac-surface);
+  opacity: 1;
 }
 
 .lunac-launcher__results-scroll[data-backdrop="picture"] .lunac-themed-backdrop__scrim {
@@ -14557,9 +14565,17 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
 .lunac-launcher[data-detailed="false"]
   .lunac-launcher__results-scroll[data-backdrop="picture"]
   > .lunac-launcher__empty {
-  background: transparent;
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
+}
+
+/* Batch 14：最底层实色（Layer 0）永远不透明；图片层 + 蒙版是唯一受
+   `--lunac-bg-opacity` 影响的两层。透明度 0 时图片层完全淡出，只剩
+   100% 不透明的 Lunac 深色实底（结果 / 空态子层保持透明，不遮挡壁纸）。 */
+.lunac-launcher[data-detailed="false"]
+  .lunac-launcher__results-scroll[data-backdrop="picture"] {
+  background: var(--lunac-surface);
+  opacity: 1;
 }
 
 /* Batch 6（Launcher-1）：主搜索窗拖动区。搜索栏本身就是把手（上方 56px 的

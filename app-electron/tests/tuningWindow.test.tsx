@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   DEFAULT_TUNING,
+  DraftNumberInput,
   TuningWindow,
   VBCABLE_POLL_MS,
   clampDelay,
@@ -64,6 +66,31 @@ const response: TuningResponse = {
   sampleRate: 48_000,
   channels: 2,
 };
+
+function DraftHarness({
+  initial,
+  onCommit,
+  clamp,
+  ariaLabel,
+}: {
+  initial: number;
+  onCommit: (next: number) => void;
+  clamp?: (value: number) => number;
+  ariaLabel: string;
+}) {
+  const [value, setValue] = useState(initial);
+  return (
+    <DraftNumberInput
+      aria-label={ariaLabel}
+      value={value}
+      clamp={clamp}
+      onCommit={(next) => {
+        setValue(next);
+        onCommit(next);
+      }}
+    />
+  );
+}
 
 function makeApi(overrides: Partial<TuningApi> = {}): TuningApi {
   return {
@@ -147,6 +174,73 @@ describe("tuning helpers", () => {
     );
     expect(friendlyDeviceName("扬声器 (Realtek Audio)")).toBe("扬声器 (Realtek Audio)");
     expect(friendlyDeviceName(null)).toBe("");
+  });
+
+  it("keeps free-form drafts editable while committing only parseable numbers", () => {
+    const commits: number[] = [];
+    render(
+      <DraftHarness ariaLabel="gain draft" initial={0} onCommit={(next) => commits.push(next)} />,
+    );
+    const input = screen.getByLabelText("gain draft") as HTMLInputElement;
+    expect(input.type).toBe("text");
+    expect(input.inputMode).toBe("decimal");
+
+    // 聚焦后可以完全删空，也可以只留一个负号 / 小数点（绝不回退成 0）。
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "" } });
+    expect(input.value).toBe("");
+    fireEvent.change(input, { target: { value: "-" } });
+    expect(input.value).toBe("-");
+    fireEvent.change(input, { target: { value: "-." } });
+    expect(input.value).toBe("-.");
+    expect(commits).toEqual([]);
+
+    // 输入成合法数字时才提交。
+    fireEvent.change(input, { target: { value: "-3.5" } });
+    expect(commits).toEqual([-3.5]);
+
+    // 失焦时把草稿格式化回外部值的展示形式。
+    fireEvent.blur(input);
+    expect(input.value).toBe("-3.5");
+  });
+
+  it("restores the last valid value on blur and cancels on Escape", () => {
+    const commits: number[] = [];
+    render(
+      <DraftHarness ariaLabel="q draft" initial={1.2} onCommit={(next) => commits.push(next)} />,
+    );
+    const input = screen.getByLabelText("q draft") as HTMLInputElement;
+
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "2.5" } });
+    expect(commits).toEqual([2.5]);
+    fireEvent.change(input, { target: { value: "" } });
+    expect(input.value).toBe("");
+    fireEvent.blur(input);
+    // 空草稿回退到上一次有效值（并确保外部也一致）。
+    expect(input.value).toBe("2.5");
+
+    // Esc 取消本次编辑：回到聚焦时的原值。
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "9" } });
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(input.value).toBe("2.5");
+  });
+
+  it("clamps committed values through the provided clamp", () => {
+    const commits: number[] = [];
+    render(
+      <DraftHarness
+        ariaLabel="clamped draft"
+        initial={0}
+        clamp={clampTuningDb}
+        onCommit={(next) => commits.push(next)}
+      />,
+    );
+    const input = screen.getByLabelText("clamped draft") as HTMLInputElement;
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "99" } });
+    expect(commits).toEqual([30]);
   });
 
   it("summarises EAPO and FR text before importing", () => {
@@ -585,8 +679,18 @@ describe("TuningWindow internal / global audio routing", () => {
       vbcableInstalled,
       cableInputName: vbcableInstalled ? "CABLE Input (VB-Audio Virtual Cable)" : null,
       cableOutputName: vbcableInstalled ? "CABLE Output (VB-Audio Virtual Cable)" : null,
-      outputDevices: [{ id: "cable-in", name: "CABLE Input", isDefault: true }],
-      selectedOutput: vbcableInstalled ? "cable-in" : null,
+      // Batch 14: the picker only ever lists real physical speakers. The virtual
+      // cable endpoints listed here on purpose prove the renderer filters them out.
+      outputDevices: [
+        { id: "cable-in", name: "CABLE Input (VB-Audio Virtual Cable)", isDefault: false },
+        {
+          id: "speakers",
+          name: "Speakers (Realtek High Definition Audio)",
+          isDefault: true,
+        },
+        { id: "headphones", name: "Headphones (USB Audio)", isDefault: false },
+      ],
+      selectedOutput: vbcableInstalled ? "speakers" : null,
       running: true,
       error: null,
     };
@@ -629,7 +733,9 @@ describe("TuningWindow internal / global audio routing", () => {
       ),
     );
     expect(screen.queryByRole("dialog")).toBeNull();
-    expect(screen.getByTestId("tuning-mode-hint").textContent).toContain("系统全局");
+    // Batch 14：状态行轻量标注「系统入口已托管至 Lunac 虚拟声卡」。
+    expect(screen.getByTestId("tuning-mode-hint").textContent).toContain("系统入口已托管至");
+    expect(screen.getByTestId("tuning-mode-hint").textContent).toContain("CABLE Input");
   });
 
   it("opens the VB-Cable prompt when the driver is missing and stays internal on cancel", async () => {
@@ -761,12 +867,17 @@ describe("TuningWindow internal / global audio routing", () => {
     fireEvent.click(screen.getByRole("radio", { name: "全局" }));
 
     const deviceButton = await screen.findByLabelText("目标输出设备");
-    expect(deviceButton.textContent).toContain("CABLE Input");
+    expect(deviceButton.textContent).toContain("Speakers");
     expect(container.querySelector("select")).toBeNull();
 
     fireEvent.click(deviceButton);
     expect(screen.getByRole("listbox", { name: "目标输出设备列表" })).toBeTruthy();
-    expect(screen.getByRole("option", { name: "CABLE Input" })).toBeTruthy();
+    // 虚拟声卡永远不会出现在物理输出选项里（否则一切扬声器就跳回虚拟声卡）。
+    expect(
+      screen.getByRole("option", { name: "Speakers (Realtek High Definition Audio)" }),
+    ).toBeTruthy();
+    expect(screen.getByRole("option", { name: "Headphones (USB Audio)" })).toBeTruthy();
+    expect(screen.queryByRole("option", { name: /CABLE Input/i })).toBeNull();
     fireEvent.click(deviceButton);
 
     expect(screen.getByTestId("tuning-buffer-switch")).toBeTruthy();

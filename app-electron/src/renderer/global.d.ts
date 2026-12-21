@@ -235,6 +235,31 @@ declare global {
         data: string;
         dir?: string;
       }): Promise<{ ok: boolean; path?: string; error?: string }>;
+      /**
+       * Batch 14：自研 Electron 截屏覆层（`desktopCapturer` 抓帧 + 标注工具栏 +
+       * 2 秒预览浮窗）。没有它时截屏页会回退到 daemon 的系统截屏接口。
+       */
+      startScreenshot?(payload: {
+        mode: "region" | "fullscreen" | "window" | "delayed";
+        saveDir?: string;
+      }): Promise<{ ok: boolean; error?: string }>;
+      /** 挂载后对齐「上一次截屏落盘」的历史条目。 */
+      lastSavedScreenshot?(): Promise<{
+        path: string;
+        at: number;
+        width: number;
+        height: number;
+      } | null>;
+      onScreenshotSaved?(
+        callback: (payload: { path: string; at: number; width: number; height: number }) => void,
+      ): () => void;
+      /** 同步四组截屏全局热键；返回逐项错误（冲突 / 格式无效）。 */
+      syncShotHotkeys?(payload: {
+        region?: string;
+        fullscreen?: string;
+        window?: string;
+        delayed?: string;
+      }): Promise<{ ok: boolean; errors: Record<string, string> }>;
       platform: string;
       windowKind: string;
     };

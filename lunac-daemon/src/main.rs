@@ -209,6 +209,11 @@ fn run() -> Result<(), String> {
             }
         }
     }
+    // Batch 14：优雅退出。全局音频桥如果还在跑，退出前必须把 Windows 默认
+    // 播放设备切回接管前的物理扬声器 —— 否则 daemon 一停，用户的系统就没有
+    // 声音了（桥没了、默认设备还指着虚拟声卡）。
+    lunac_core::global_audio::set_mode(&root, false, None, None).ok();
+    lunac_core::global_audio::restore_default_output(&root).ok();
     Ok(())
 }
 

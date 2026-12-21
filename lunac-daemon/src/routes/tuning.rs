@@ -901,6 +901,20 @@ fn global_status(root: &Path) -> Response {
     }
 }
 
+/// 退出应用 / 关闭全局模式的保险丝：停桥并把 Windows 默认播放设备切回物理扬声器。
+///
+/// 纯 quit 路径不经过调音窗口，所以 `app-electron` 的 `before-quit` 会以短超时
+/// fire-and-forget 调一次这里；daemon 自己的优雅退出也走同一个函数。
+fn global_restore(root: &Path) -> Response {
+    match core_global::restore_default_output(root) {
+        Ok(restored) => Response::ok(json!({ "ok": true, "restored": restored })),
+        Err(error) => Response::json(
+            "500 Internal Server Error",
+            json!({ "ok": false, "code": "RESTORE_FAILED", "error": error }),
+        ),
+    }
+}
+
 fn global_mode(root: &Path, body: &[u8]) -> Response {
     let value = match body_json(body) {
         Ok(value) => value,
@@ -1313,6 +1327,7 @@ pub fn dispatch(root: &Path, method: &str, rest: &str, target: &str, body: &[u8]
         },
         ("GET", "global") if sub == "status" => global_status(root),
         ("POST", "global") if sub == "mode" => global_mode(root, body),
+        ("POST", "global") if sub == "restore" => global_restore(root),
         ("POST", "fr-predict") => fr_predict(root, body),
         ("POST", "vbcable") if sub == "download" => vbcable_download(root),
         ("GET", "vbcable") if sub == "progress" => vbcable_progress(root),
@@ -1730,6 +1745,30 @@ mod tests {
         assert_eq!(broken.status, "400 Bad Request", "{}", broken.body);
         let state = body(&dispatch(root(), "GET", "state", "", b""));
         assert_eq!(state["state"]["preampDb"], -5.5, "失败的导入不能改动状态");
+    }
+
+    #[test]
+    fn global_restore_route_is_idempotent_and_reports_restored_flag() {
+        let _guard = locked_root();
+        // 没有接管记录时 restore 是 200 + restored=false（不是错误）。
+        let response = dispatch(root(), "POST", "global/restore", "", b"");
+        assert_eq!(response.status, "200 OK", "{}", response.body);
+        let payload = body(&response);
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["restored"], false);
+
+        // 再调一次：幂等，仍然 200 且 restored 仍为 false。
+        let again = dispatch(root(), "POST", "global/restore", "", b"");
+        assert_eq!(again.status, "200 OK", "{}", again.body);
+        assert_eq!(body(&again)["restored"], false);
+    }
+
+    #[test]
+    fn startup_recovery_is_skipped_when_global_mode_is_still_active() {
+        let _guard = locked_root();
+        // 音频模式是 internal 且没有接管记录：启动自愈什么都不做。
+        let _ = dispatch(root(), "POST", "global/mode", "", br#"{ "mode": "internal" }"#);
+        assert!(!lunac_core::global_audio::recover_default_output_on_startup(root()));
     }
 
     #[test]

@@ -793,6 +793,17 @@ export const globalAudioApi = {
     );
   },
   /**
+   * Batch 14：停桥并把 Windows 默认播放设备切回接管前的物理扬声器。
+   * 退出应用（`before-quit`）与「退出全局模式」都走它。
+   */
+  async restoreGlobalAudio(): Promise<{ ok: boolean; restored: boolean }> {
+    const response = await daemonPostJson<RecordValue>("/api/tuning/global/restore", {});
+    return {
+      ok: asBoolean(response.ok, true),
+      restored: asBoolean(response.restored, false),
+    };
+  },
+  /**
    * Predict `headphone FR + EQ` synergy. `frText` is the raw `.txt` FR import
    * (AutoEq / REW style), not a path — the renderer reads the file first.
    */

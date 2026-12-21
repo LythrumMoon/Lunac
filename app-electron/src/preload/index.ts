@@ -152,6 +152,22 @@ if (windowKind === "pet") {
   });
 }
 
+// Batch 14: the screenshot annotation overlay (`screenshot-overlay` window) is a
+// `data:` URL inline page with no Vite entry and no host bundle, so it only
+// needs these two callbacks to hand the cropped frame / cancel back to the main
+// process.
+if (windowKind === "screenshot-overlay") {
+  contextBridge.exposeInMainWorld(
+    "__lunacShotCommit",
+    (payload: { dataUrl: string; width: number; height: number; ocr?: boolean }): void => {
+      void ipcRenderer.invoke("lunac:screenshot-overlay-commit", payload);
+    },
+  );
+  contextBridge.exposeInMainWorld("__lunacShotCancel", (): void => {
+    void ipcRenderer.invoke("lunac:screenshot-overlay-cancel");
+  });
+}
+
 contextBridge.exposeInMainWorld("lunac", {
   getDaemon: (): Promise<DaemonHandshake | null> => ipcRenderer.invoke("lunac:daemon"),
   /** 包 2：当前热更新状态（已生效版本 / 待生效前端与新后端）。 */
@@ -396,6 +412,60 @@ contextBridge.exposeInMainWorld("lunac", {
     dir?: string;
   }): Promise<{ ok: boolean; path?: string; error?: string }> =>
     ipcRenderer.invoke("lunac:screenshot-save", payload),
+  /**
+   * Batch 14：自研 Electron 截屏覆层（零外部依赖）。
+   *
+   * `startScreenshot` 把截屏模式（`region` / `fullscreen` / `window` / `delayed`）
+   * 交给主进程：全屏模式直接落盘，其余模式弹出全屏标注覆层。
+   */
+  startScreenshot: (payload: {
+    mode: "region" | "fullscreen" | "window" | "delayed";
+    saveDir?: string;
+  }): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke("lunac:screenshot-start", payload),
+  /** 最近一次落盘的历史条目（渲染层挂载后对齐用）。 */
+  lastSavedScreenshot: (): Promise<{
+    path: string;
+    at: number;
+    width: number;
+    height: number;
+  } | null> => ipcRenderer.invoke("lunac:screenshot-last-saved"),
+  /** 新截屏已保存（覆层确认 / 全屏模式），工具箱刷新历史用。 */
+  onScreenshotSaved: (
+    callback: (payload: { path: string; at: number; width: number; height: number }) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: IpcRendererEvent,
+      payload: { path: string; at: number; width: number; height: number },
+    ) => {
+      if (payload && typeof payload.path === "string") {
+        callback(payload);
+      }
+    };
+    ipcRenderer.on("lunac:screenshot-saved", listener);
+    return () => ipcRenderer.removeListener("lunac:screenshot-saved", listener);
+  },
+  /**
+   * 同步截屏全局热键：`{ region, fullscreen, window, delayed }`。
+   * 返回逐项注册错误（冲突 / 格式无效时由热键弹窗给中文提示）。
+   */
+  syncShotHotkeys: (payload: {
+    region?: string;
+    fullscreen?: string;
+    window?: string;
+    delayed?: string;
+  }): Promise<{ ok: boolean; errors: Record<string, string> }> =>
+    ipcRenderer.invoke("lunac:shot-hotkeys-sync", payload),
+  /** 覆层页面回传裁剪结果（只有截屏覆层窗口会调它）。 */
+  commitScreenshotOverlay: (payload: {
+    dataUrl: string;
+    width: number;
+    height: number;
+    ocr?: boolean;
+  }): Promise<{ ok: boolean; path?: string }> =>
+    ipcRenderer.invoke("lunac:screenshot-overlay-commit", payload),
+  cancelScreenshotOverlay: (): Promise<boolean> =>
+    ipcRenderer.invoke("lunac:screenshot-overlay-cancel"),
   platform: process.platform,
   windowKind,
 });

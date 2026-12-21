@@ -299,52 +299,61 @@ pub fn is_vbcable_16ch(name: &str) -> bool {
     lower.contains("16ch") || lower.contains("16-ch") || lower.contains("16 ch")
 }
 
-/// `cable input` 优先（16 声道版再优先一档），其次任意 VB-Audio 播放端点。
-fn pick_cable_playback(outputs: &[DeviceEntry]) -> Option<&DeviceEntry> {
-    outputs
-        .iter()
-        .find(|entry| {
-            let lower = entry.name.to_ascii_lowercase();
-            lower.contains("cable input") && is_vbcable_16ch(&entry.name)
-        })
-        .or_else(|| {
-            outputs.iter().find(|entry| {
-                entry
-                    .name
-                    .to_ascii_lowercase()
-                    .contains("cable input")
-            })
-        })
-        .or_else(|| outputs.iter().find(|entry| is_vbcable_output(&entry.name)))
+/// 播放侧是不是 VB-Cable 的 `CABLE Input`。
+fn is_cable_playback(name: &str) -> bool {
+    name.trim().to_ascii_lowercase().contains("cable input")
 }
 
-/// `cable output` 优先（16 声道版再优先一档），其次任意 VB-Audio 录音端点。
-fn pick_cable_capture(inputs: &[DeviceEntry]) -> Option<&DeviceEntry> {
-    inputs
-        .iter()
-        .find(|entry| {
-            let lower = entry.name.to_ascii_lowercase();
-            lower.contains("cable output") && is_vbcable_16ch(&entry.name)
-        })
-        .or_else(|| {
-            inputs.iter().find(|entry| {
-                entry
-                    .name
-                    .to_ascii_lowercase()
-                    .contains("cable output")
-            })
-        })
-        .or_else(|| inputs.iter().find(|entry| is_vbcable_input(&entry.name)))
+/// 录音侧是不是 VB-Cable 的 `CABLE Output`。
+fn is_cable_capture(name: &str) -> bool {
+    name.trim().to_ascii_lowercase().contains("cable output")
+}
+
+/// **成对**挑出虚拟声卡：`CABLE Input`（播放侧）+ `CABLE Output`（录音侧）。
+///
+/// 同一台机器可能同时装了普通 `CABLE` 与 `16ch` 包：必须同版本配对 ——
+/// 16 声道的 `CABLE Input` 只能配 16 声道的 `CABLE Output`，普通版只能配普通版。
+/// 「系统写进普通 CABLE Input、后端却采 16ch CABLE Output」这种错配会让桥永远收不到
+/// 样本（系统有声、DSP 空转），比没有虚拟声卡更难查。
+fn matched_cable<'a>(probe: &'a DeviceProbe) -> Option<(&'a DeviceEntry, &'a DeviceEntry)> {
+    if force_absent() {
+        return None;
+    }
+    let outputs: Vec<String> = probe.outputs.iter().map(|entry| entry.name.clone()).collect();
+    let inputs: Vec<String> = probe.inputs.iter().map(|entry| entry.name.clone()).collect();
+    let (playback_name, capture_name) = pair_cable_names(&outputs, &inputs)?;
+    let playback = probe.outputs.iter().find(|entry| entry.name == playback_name)?;
+    let capture = probe.inputs.iter().find(|entry| entry.name == capture_name)?;
+    Some((playback, capture))
+}
+
+/// 纯函数版的成对匹配（便于单测）：返回 `(CABLE Input 名, CABLE Output 名)`。
+///
+/// 16 声道版优先，其次普通版；两档都要求两侧同版本 —— 严禁「普通 CABLE Input +
+/// 16ch CABLE Output」这种错配（那样系统声音进一个设备、我们却从另一个设备采）。
+pub fn pair_cable_names(outputs: &[String], inputs: &[String]) -> Option<(String, String)> {
+    for want_16ch in [true, false] {
+        let playback = outputs.iter().find(|name| {
+            is_cable_playback(name) && is_vbcable_16ch(name) == want_16ch
+        });
+        let capture =
+            inputs.iter().find(|name| is_cable_capture(name) && is_vbcable_16ch(name) == want_16ch);
+        if let (Some(playback), Some(capture)) = (playback, capture) {
+            return Some((playback.clone(), capture.clone()));
+        }
+    }
+    None
 }
 
 fn detect_vbcable(probe: &DeviceProbe) -> (Option<String>, Option<String>, bool) {
-    if force_absent() {
-        return (None, None, false);
+    match matched_cable(probe) {
+        Some((playback, capture)) => (
+            Some(playback.name.clone()),
+            Some(capture.name.clone()),
+            true,
+        ),
+        None => (None, None, false),
     }
-    let input = pick_cable_playback(&probe.outputs).map(|entry| entry.name.clone());
-    let output = pick_cable_capture(&probe.inputs).map(|entry| entry.name.clone());
-    let installed = input.is_some() && output.is_some();
-    (input, output, installed)
 }
 
 fn vbcable_installed() -> bool {
@@ -415,6 +424,156 @@ fn save_config(root: &Path, cfg: &GlobalAudioConfig) -> Result<(), String> {
     }
     let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
     std::fs::write(&path, text).map_err(|e| format!("写 {} 失败：{e}", path.display()))
+}
+
+// ── 默认播放设备接管（Windows）──────────────────────────────────────
+//
+// 文件落在 `<root>/config/tuning/global-audio-default.json`：记录「我们切走之前，
+// 系统默认播放设备是哪个物理 endpoint」。两个用途：
+//   ① 关掉全局模式 / 退出应用时切回去（用户不会「突然没声音」）；
+//   ② 应用崩溃残留时，下次 daemon 启动发现当前默认设备是 VB-Cable 就自动回退。
+
+const DEFAULT_OUTPUT_FILE: &str = "global-audio-default.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct SavedDefaultOutput {
+    /// 原始的物理输出 endpoint ID（`IMMDeviceEnumerator` 的真实 device ID）。
+    endpoint_id: String,
+    /// 友好名（只用于日志 / 回退时按名字再找一次）。
+    name: String,
+}
+
+impl Default for SavedDefaultOutput {
+    fn default() -> Self {
+        Self {
+            endpoint_id: String::new(),
+            name: String::new(),
+        }
+    }
+}
+
+fn default_output_path(root: &Path) -> PathBuf {
+    crate::paths::config_write_path(root, "tuning", DEFAULT_OUTPUT_FILE)
+}
+
+/// 记下「本模块接管前的系统默认播放设备」，供回退使用。
+pub fn save_original_default_output(root: &Path, endpoint_id: &str) -> Result<(), String> {
+    let id = endpoint_id.trim();
+    if id.is_empty() {
+        return Err("原始默认播放设备 ID 为空".to_string());
+    }
+    let name = crate::audio_endpoint::list_render_endpoints()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|item| item.id == id)
+        .map(|item| item.name)
+        .unwrap_or_default();
+    let payload = SavedDefaultOutput {
+        endpoint_id: id.to_string(),
+        name,
+    };
+    let path = default_output_path(root);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("建 config 目录失败：{e}"))?;
+    }
+    let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+    std::fs::write(&path, text).map_err(|e| format!("写 {} 失败：{e}", path.display()))
+}
+
+/// 读回记录下来的原始默认播放设备（没有 / 损坏时返回 `None`）。
+pub fn load_original_default_output(root: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(default_output_path(root)).ok()?;
+    let parsed: SavedDefaultOutput =
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    if parsed.endpoint_id.trim().is_empty() {
+        if parsed.name.trim().is_empty() {
+            return None;
+        }
+        return Some(parsed.name);
+    }
+    Some(parsed.endpoint_id)
+}
+
+/// 清掉持久化记录（回退成功后调用，避免下次启动又去「恢复」）。
+pub fn clear_original_default_output(root: &Path) {
+    let _ = std::fs::remove_file(default_output_path(root));
+}
+
+/// 当前 Windows 默认播放设备是不是 VB-Cable 虚拟声卡（按友好名判断）。
+fn current_default_is_vbcable() -> bool {
+    let Ok(id) = crate::audio_endpoint::current_default_output_id() else {
+        return false;
+    };
+    match crate::audio_endpoint::list_render_endpoints() {
+        Ok(items) => items
+            .iter()
+            .find(|item| item.id == id)
+            // 播放侧（CABLE Input）与录音侧（CABLE Output）都算虚拟声卡。
+            .is_some_and(|item| is_vbcable_output(&item.name) || is_vbcable_input(&item.name)),
+        Err(_) => false,
+    }
+}
+
+/// 把 Windows 默认播放设备切到 `endpoint_id_or_name`（接受真实 endpoint ID 或友好名）。
+///
+/// 非 Windows 平台是空实现（`Ok(())`），保证上层调用点跨平台编译。
+#[cfg(windows)]
+pub fn set_windows_default_output(endpoint_id_or_name: &str) -> Result<(), String> {
+    let selector = endpoint_id_or_name.trim();
+    if selector.is_empty() {
+        return Err("没有指定要切换到的播放设备".to_string());
+    }
+    let endpoint = crate::audio_endpoint::resolve_render_endpoint(selector)?;
+    crate::audio_endpoint::set_default_endpoint(&endpoint.id)
+}
+
+/// 非 Windows：没有 IPolicyConfig，空实现。
+#[cfg(not(windows))]
+pub fn set_windows_default_output(_endpoint_id_or_name: &str) -> Result<(), String> {
+    Ok(())
+}
+
+/// 把 Windows 默认播放设备恢复成接管前保存的那台物理设备，并清掉持久化记录。
+///
+/// 返回 `Ok(true)` = 真的做了恢复；`Ok(false)` = 没有可恢复的记录（没接管过）。
+pub fn restore_default_output(root: &Path) -> Result<bool, String> {
+    let Some(saved) = load_original_default_output(root) else {
+        return Ok(false);
+    };
+    #[cfg(windows)]
+    {
+        set_windows_default_output(&saved)?;
+        clear_original_default_output(root);
+        Ok(true)
+    }
+    #[cfg(not(windows))]
+    {
+        // 没有可接管的默认设备：记录直接清掉，免得下次启动又撞上。
+        let _ = &saved;
+        clear_original_default_output(root);
+        Ok(false)
+    }
+}
+
+/// daemon 启动时的自愈：上一次进程崩掉（或被强杀）可能把系统默认播放设备留在
+/// 虚拟声卡上。只要持久化里有「接管前」的记录，而当前持久化的音频模式不是
+/// 主动开启的 `global`，就自动恢复回原始物理设备，避免用户开机没声音。
+///
+/// 返回 `true` = 确实做了一次恢复。
+pub fn recover_default_output_on_startup(root: &Path) -> bool {
+    let cfg = load_config(root);
+    if cfg.audio_mode == "global" {
+        // 上次就是主动开着全局模式：那不是残留，不碰。
+        return false;
+    }
+    match restore_default_output(root) {
+        Ok(restored) => restored,
+        Err(error) => {
+            eprintln!("[global-audio] startup restore failed: {error}");
+            false
+        }
+    }
 }
 
 fn normalize_mode(raw: &str) -> String {
@@ -1091,12 +1250,14 @@ fn start_bridge(
     telemetry: &Arc<Telemetry>,
 ) -> Result<(cpal::Stream, cpal::Stream), String> {
     let probe = probe_devices();
+    // 成对匹配：优先用桥建起来时选定的 CABLE Output（它已与 CABLE Input 同版本）；
+    // 重连时重新成对，绝不回退到「随便找个 CABLE Output」而跟 CABLE Input 错配。
     let cable = probe
         .inputs
         .iter()
         .find(|entry| entry.id == spec.cable_output.id || entry.name == spec.cable_output.name)
-        .or_else(|| pick_cable_capture(&probe.inputs))
-        .ok_or_else(|| "找不到 CABLE Output 采集设备".to_string())?;
+        .or_else(|| matched_cable(&probe).map(|(_, capture)| capture))
+        .ok_or_else(|| "找不到成对的 CABLE Output 采集设备".to_string())?;
     let output = find_output(&probe, Some(spec.output.id.as_str()))
         .or_else(|| find_output(&probe, Some(spec.output.name.as_str())))
         .ok_or_else(|| "没有可用的物理输出设备".to_string())?;
@@ -1194,6 +1355,8 @@ fn bridge_loop(
     restart: Arc<AtomicBool>,
     telemetry: Arc<Telemetry>,
     ready: mpsc::Sender<Result<(), String>>,
+    root: PathBuf,
+    cable_input_name: String,
 ) {
     let mut ready_sent = false;
     let mut backoff = STREAM_RESTART_DELAY;
@@ -1213,13 +1376,25 @@ fn bridge_loop(
                     let _ = ready.send(Ok(()));
                     ready_sent = true;
                 }
+                // 常驻守护：重启重连成功后，确认系统默认播放设备仍指向配对的
+                // CABLE Input（用户可能在其他地方改过），否则系统声音就绕过了
+                // 调音桥。
+                if !current_default_is_vbcable() {
+                    let _ = set_windows_default_output(&cable_input_name);
+                }
                 // 流在跑：等用户停止或回调报告 DEVICE_INVALIDATED / 采样率变化。
+                // 每轮顺带做一次轻量守护（数百毫秒一次，不做任何枚举以外的事）。
                 while !stop.load(Ordering::SeqCst) && !restart.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 drop(streams);
                 running.store(false, Ordering::SeqCst);
                 if stop.load(Ordering::SeqCst) {
+                    // 桥停之前先把系统默认播放设备送回物理扬声器，
+                    // 否则用户会听到「全部静默」。
+                    if let Err(error) = restore_default_output(&root) {
+                        eprintln!("[global-audio] restore default output failed: {error}");
+                    }
                     return;
                 }
                 // Windows 切采样率 / 拔插：旧流必须完全释放后再重新探测。
@@ -1257,7 +1432,8 @@ pub fn status(root: &Path) -> GlobalAudioStatus {
         .outputs
         .iter()
         // 不把 CABLE Input 放进可选列表：选它 = 把输出又写回回环，直接啸叫。
-        .filter(|entry| !is_vbcable_output(&entry.name))
+        // Batch 14：虚拟声卡的两个端点都严格排掉，只列真实物理扬声器。
+        .filter(|entry| !is_vbcable_output(&entry.name) && !is_vbcable_input(&entry.name))
         .map(|entry| AudioOutputDevice {
             id: entry.id.clone(),
             name: entry.name.clone(),
@@ -1271,13 +1447,35 @@ pub fn status(root: &Path) -> GlobalAudioStatus {
         snapshot.selected_output,
     );
     let error = bridge_error.or_else(|| probe.error.clone());
+    // selectedOutput 永远是真实物理输出设备：桥上报的值先过一遍物理设备校验，
+    // 不在可用列表里就落回持久化记录 / 第一个物理设备 —— 虚拟声卡绝不能顶上来，
+    // 否则 UI 会「切扬声器自动跳回虚拟声卡」。
+    let physical = |candidate: Option<&str>| -> Option<String> {
+        let candidate = candidate?.trim();
+        if candidate.is_empty() {
+            return None;
+        }
+        output_devices
+            .iter()
+            .find(|device| device.id == candidate || device.name == candidate)
+            .map(|device| device.name.clone())
+    };
+    let selected_output = physical(bridge_output.as_deref())
+        .or_else(|| physical(cfg.selected_output.as_deref()))
+        .or_else(|| {
+            output_devices
+                .iter()
+                .find(|device| device.is_default)
+                .or_else(|| output_devices.first())
+                .map(|device| device.name.clone())
+        });
     GlobalAudioStatus {
         mode: normalize_mode(&cfg.audio_mode),
         vbcable_installed: installed,
         cable_input_name: cable_input,
         cable_output_name: cable_output,
         output_devices,
-        selected_output: bridge_output.or(cfg.selected_output),
+        selected_output,
         running: running && installed,
         error,
         buffer_profile: cfg.buffer_profile.clone(),
@@ -1318,23 +1516,26 @@ pub fn set_mode(
         }
         save_config(root, &cfg)
             .map_err(|e| GlobalAudioError::new("PERSIST_FAILED", e))?;
+        // 关掉全局模式必须把 Windows 默认播放设备切回接管前的物理扬声器，
+        // 否则用户「没声音」（系统混音还在往虚拟声卡里灌）。回退失败只记
+        // 日志：模式切换本身不能被一个 COM 错挡住。
+        if let Err(error) = restore_default_output(root) {
+            eprintln!("[global-audio] restore default output failed: {error}");
+        }
         return Ok(status(root));
     }
 
     let probe = probe_devices();
-    let (_, _, installed) = detect_vbcable(&probe);
-    let Some(cable) = pick_cable_capture(&probe.inputs) else {
+    let paired = matched_cable(&probe);
+    let Some((cable_playback, cable_capture)) = paired else {
         return Err(GlobalAudioError::new(
             "VBCABLE_NOT_INSTALLED",
-            "没有检测到 VB-Cable 的 CABLE Output 录音设备，请先安装驱动",
+            "没有检测到成对的 VB-Cable 虚拟声卡（CABLE Input + CABLE Output），请先安装驱动",
         ));
     };
-    if !installed {
-        return Err(GlobalAudioError::new(
-            "VBCABLE_NOT_INSTALLED",
-            "没有检测到 VB-Cable 虚拟声卡，请先安装驱动",
-        ));
-    }
+    let cable_playback_id = cable_playback.id.clone();
+    let cable_playback_name = cable_playback.name.clone();
+    let cable = cable_capture;
     let Some(target) = find_output(&probe, output_device) else {
         return Err(GlobalAudioError::new(
             "NO_OUTPUT_DEVICE",
@@ -1365,11 +1566,23 @@ pub fn set_mode(
         buffer_profile: profile.clone(),
     };
     let selected_output = Some(target.name.clone());
+    // 接管前的原始物理默认设备：只记一次（已有记录就不覆盖，否则第二次开启
+    // 会把「CABLE Input」当成原始设备记下来，回退就回到虚拟声卡了）。
+    // 当前默认设备已经是 VB-Cable 时不记（那是上一次没清干净的残留）。
+    if load_original_default_output(root).is_none() && !current_default_is_vbcable() {
+        if let Ok(current) = crate::audio_endpoint::current_default_output_id() {
+            if let Err(error) = save_original_default_output(root, &current) {
+                eprintln!("[global-audio] save original default output failed: {error}");
+            }
+        }
+    }
     let thread_stop = stop.clone();
     let thread_running = running.clone();
     let thread_error = error.clone();
     let thread_restart = restart.clone();
     let thread_telemetry = telemetry.clone();
+    let thread_root = root.to_path_buf();
+    let thread_cable_name = cable_playback_name.clone();
     let handle = std::thread::Builder::new()
         .name("lunac-global-audio".to_string())
         .spawn(move || {
@@ -1381,6 +1594,8 @@ pub fn set_mode(
                 thread_restart,
                 thread_telemetry,
                 ready_tx,
+                thread_root,
+                thread_cable_name,
             )
         })
         .map_err(|e| GlobalAudioError::new("AUDIO_BRIDGE_FAILED", format!("起桥线程失败：{e}")))?;
@@ -1411,6 +1626,14 @@ pub fn set_mode(
         stop.store(true, Ordering::SeqCst);
         GlobalAudioError::new("PERSIST_FAILED", e)
     })?;
+
+    // 桥已经真的跑起来了，才把系统默认播放设备切到配对的 CABLE Input。
+    // 先切后起桥的话，桥起不来时系统会把声音全送进虚拟声卡 —— 那就是「没声音」。
+    if let Err(error) = set_windows_default_output(&cable_playback_id)
+        .or_else(|_| set_windows_default_output(&cable_playback_name))
+    {
+        eprintln!("[global-audio] switch default output to cable failed: {error}");
+    }
 
     if let Ok(mut guard) = BRIDGE.lock() {
         *guard = Some(Bridge {
@@ -1998,6 +2221,56 @@ mod tests {
                     .find(|name| name.to_ascii_lowercase().contains("cable input"))
             });
         assert_eq!(picked, Some("CABLE Input-16ch (VB-Audio Virtual Cable)"));
+    }
+
+    #[test]
+    fn cable_pairing_never_mixes_16ch_with_plain() {
+        let plain_in = "CABLE Input (VB-Audio Virtual Cable)".to_string();
+        let plain_out = "CABLE Output (VB-Audio Virtual Cable)".to_string();
+        let big_in = "CABLE Input-16ch (VB-Audio Virtual Cable)".to_string();
+        let big_out = "CABLE Output-16ch (VB-Audio Virtual Cable)".to_string();
+
+        // 两台都在：必须 16ch 配 16ch。
+        let pair = pair_cable_names(
+            &[plain_in.clone(), big_in.clone()],
+            &[big_out.clone(), plain_out.clone()],
+        );
+        assert_eq!(pair, Some((big_in.clone(), big_out.clone())));
+
+        // 只有普通版输出端：绝不能拿 16ch 的 CABLE Input 去配普通 CABLE Output。
+        let pair = pair_cable_names(&[big_in.clone()], &[plain_out.clone()]);
+        assert_eq!(pair, None);
+
+        // 普通版成对时正常配对。
+        let pair = pair_cable_names(&[plain_in.clone()], &[plain_out.clone(), big_out.clone()]);
+        assert_eq!(pair, Some((plain_in, plain_out)));
+
+        // 16ch 两侧都在时正常配对。
+        let outputs = ["CABLE Input-16ch (VB-Audio Virtual Cable)".to_string()];
+        let inputs = ["CABLE Output-16ch (VB-Audio Virtual Cable)".to_string()];
+        assert_eq!(
+            pair_cable_names(&outputs, &inputs),
+            Some((outputs[0].clone(), inputs[0].clone()))
+        );
+    }
+
+    #[test]
+    fn original_default_output_round_trips_and_clears() {
+        let root = std::env::temp_dir().join(format!(
+            "lunac-global-audio-default-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(load_original_default_output(&root), None);
+        assert!(save_original_default_output(&root, "  ").is_err());
+        save_original_default_output(&root, "{0.0.0.00000000}.{abc}").unwrap();
+        assert_eq!(
+            load_original_default_output(&root).as_deref(),
+            Some("{0.0.0.00000000}.{abc}")
+        );
+        clear_original_default_output(&root);
+        assert_eq!(load_original_default_output(&root), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

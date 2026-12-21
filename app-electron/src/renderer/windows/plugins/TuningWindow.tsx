@@ -264,6 +264,157 @@ export function friendlyDeviceName(name: string | null | undefined): string {
   return raw;
 }
 
+/**
+ * Batch 14：播放端点是不是 VB-Audio 虚拟声卡（两个方向都算）。
+ *
+ * 物理输出下拉里绝不能出现虚拟声卡：选中它等于把输出写回回环（直接啸叫），
+ * 而且「切一次扬声器就自动跳回虚拟声卡」就是这么来的。后端已排一遍，
+ * 前端再守一道。
+ */
+export function isVirtualOutputName(name: string | null | undefined): boolean {
+  const lower = (name ?? "").trim().toLowerCase();
+  return lower.includes("vb-audio") || lower.includes("cable");
+}
+
+/**
+ * Batch 14：自由输入的受控数字草稿框（EQ `dB` / `Q` / `Hz`、Preamp、延迟、平衡、
+ * 高低音…… 全部数字文本框都走它）。
+ *
+ * 为什么不用 `type="number"`：浏览器的 number 输入在内容被删空时 `value` 就变
+ * `""`，旧写法立刻把 `Number("") === 0` 写回外部的 `value={...}` —— 用户刚想
+ * 敲 `-`（负号）或 `.`（小数点）就被 0 顶回去，根本没法输。这里保持 `draft`
+ * 字符串：
+ *   · 聚焦编辑期间，`""` / `"-"` / `"."` / `"-."` / `"-0."` 等中间态自由存在，
+ *     绝不在 `onChange` 时强制回退 0；
+ *   · 只有能解析成合法有限数字（`/^[+-]?\d+(\.\d+)?$/`）时才 `onCommit(clamp(num))`
+ *     更新外部 DSP 参数；外部值变化不回写正在编辑的草稿；
+ *   · 失焦 / 回车：合法数字则 commit 并格式化，空值或只有符号则回退到上一次
+ *     有效值（或 `fallback`）并退出编辑态；Esc 取消本次编辑回到原值。
+ */
+export interface DraftNumberInputProps {
+  value: number;
+  onCommit: (value: number) => void;
+  /** 外部 clamp（超范围时夹回合法区间后再写回 DSP）。 */
+  clamp?: (value: number) => number;
+  /** 未聚焦时的展示格式（默认一位小数）。 */
+  format?: (value: number) => string;
+  className?: string;
+  "aria-label": string;
+  min?: number;
+  max?: number;
+  step?: number;
+  disabled?: boolean;
+  /** 清空 / 只输符号后失焦时回退的值（不给就用上一次有效值）。 */
+  fallback?: number;
+}
+
+const DRAFT_NUMBER_PATTERN = /^[+-]?\d+(\.\d+)?$/;
+
+export function DraftNumberInput({
+  value,
+  onCommit,
+  clamp,
+  format,
+  className,
+  min,
+  max,
+  step,
+  disabled,
+  fallback,
+  ...aria
+}: DraftNumberInputProps) {
+  const display = format ? format(value) : String(Number(value.toFixed(1)));
+  const [draft, setDraft] = useState(display);
+  const [focused, setFocused] = useState(false);
+  const lastValid = useRef(value);
+  /** 聚焦那一刻的值：Esc 取消本次编辑就回到它。 */
+  const focusStart = useRef(value);
+
+  // 未聚焦时跟随外部值；聚焦编辑期间绝不覆写用户正在敲的草稿。
+  useEffect(() => {
+    if (!focused) {
+      setDraft(display);
+      lastValid.current = value;
+    }
+  }, [display, focused, value]);
+
+  const normalize = (parsed: number) => (clamp ? clamp(parsed) : parsed);
+
+  const commitDraft = (raw: string): number | null => {
+    const trimmed = raw.trim();
+    if (!DRAFT_NUMBER_PATTERN.test(trimmed)) {
+      return null;
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed)) {
+      return null;
+    }
+    return normalize(parsed);
+  };
+
+  return (
+    <input
+      {...aria}
+      className={className}
+      type="text"
+      inputMode="decimal"
+      autoComplete="off"
+      spellCheck={false}
+      min={min}
+      max={max}
+      step={step}
+      disabled={disabled}
+      value={focused ? draft : display}
+      onFocus={(event) => {
+        setFocused(true);
+        setDraft(event.target.value);
+        lastValid.current = value;
+        focusStart.current = value;
+      }}
+      onChange={(event) => {
+        const next = event.target.value;
+        setDraft(next);
+        const committed = commitDraft(next);
+        if (committed !== null) {
+          lastValid.current = committed;
+          onCommit(committed);
+        }
+      }}
+      onBlur={() => {
+        // Esc 已经退出编辑态：这次 blur 不得把草稿再提交一遍。
+        if (!focused) {
+          return;
+        }
+        const committed = commitDraft(draft) ?? lastValid.current ?? fallback ?? 0;
+        if (commitDraft(draft) === null) {
+          // 空 / 只有符号：回退到上一次有效值，并把它写回 DSP（不一致时）。
+          onCommit(committed);
+        }
+        lastValid.current = committed;
+        setFocused(false);
+        setDraft(format ? format(committed) : String(Number(committed.toFixed(1))));
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") {
+          event.currentTarget.blur();
+          return;
+        }
+        if (event.key === "Escape") {
+          // 取消本次编辑：回到聚焦时的原值并退出编辑态（不失焦也能看到结果）。
+          event.preventDefault();
+          event.stopPropagation();
+          const original = focusStart.current;
+          setDraft(format ? format(original) : String(Number(original.toFixed(1))));
+          setFocused(false);
+          if (original !== value) {
+            onCommit(original);
+          }
+        }
+      }}
+    />
+  );
+}
+
 export interface TuningProbe {
   sampleRate: number;
   channels: number;
@@ -1475,15 +1626,16 @@ function EffectsPanel({
                 <span className="lunac-tuning__knob-marker" />
               </span>
             </div>
-            <input
+            <DraftNumberInput
               className="lunac-tuning__delay-input"
               aria-label="全局延迟数值"
-              type="number"
               min={0}
               max={MAX_DELAY}
               step={10}
               value={Math.round(state.delayMs)}
-              onChange={(event) => onDelayChange(clampDelay(Number(event.target.value)))}
+              clamp={clampDelay}
+              format={(v) => String(Math.round(v))}
+              onCommit={(next) => onDelayChange(clampDelay(next))}
             />
             <span className="lunac-tuning__effect-hint">上下拖动调节，右键归零</span>
           </section>
@@ -1549,17 +1701,16 @@ function EffectsPanel({
                   onPhase2Change({ balance: clampBalance(Number(event.target.value)) })
                 }
               />
-              <input
+              <DraftNumberInput
                 className="lunac-tuning__number"
                 aria-label="立体声平衡数值"
-                type="number"
                 min={-1}
                 max={1}
                 step={0.05}
-                value={Number(balance.toFixed(2))}
-                onChange={(event) =>
-                  onPhase2Change({ balance: clampBalance(Number(event.target.value)) })
-                }
+                value={balance}
+                clamp={clampBalance}
+                format={(v) => String(Number(v.toFixed(2)))}
+                onCommit={(next) => onPhase2Change({ balance: clampBalance(next) })}
               />
               <span className="lunac-tuning__effect-hint">
                 {balance < -0.005 ? "偏左" : balance > 0.005 ? "偏右" : "居中"}
@@ -1625,18 +1776,17 @@ function EffectsPanel({
                   })
                 }
               />
-              <input
+              <DraftNumberInput
                 className="lunac-tuning__number"
                 aria-label="左声道延迟数值"
-                type="number"
                 min={0}
                 max={50_000}
                 step={10}
                 value={clampMicroDelayUs(state.leftDelayUs ?? 0)}
-                onChange={(event) =>
-                  onPhase2Change({
-                    leftDelayUs: clampMicroDelayUs(Number(event.target.value)),
-                  })
+                clamp={clampMicroDelayUs}
+                format={(v) => String(Math.round(v))}
+                onCommit={(next) =>
+                  onPhase2Change({ leftDelayUs: clampMicroDelayUs(next) })
                 }
               />
             </div>
@@ -1656,18 +1806,17 @@ function EffectsPanel({
                   })
                 }
               />
-              <input
+              <DraftNumberInput
                 className="lunac-tuning__number"
                 aria-label="右声道延迟数值"
-                type="number"
                 min={0}
                 max={50_000}
                 step={10}
                 value={clampMicroDelayUs(state.rightDelayUs ?? 0)}
-                onChange={(event) =>
-                  onPhase2Change({
-                    rightDelayUs: clampMicroDelayUs(Number(event.target.value)),
-                  })
+                clamp={clampMicroDelayUs}
+                format={(v) => String(Math.round(v))}
+                onCommit={(next) =>
+                  onPhase2Change({ rightDelayUs: clampMicroDelayUs(next) })
                 }
               />
             </div>
@@ -3092,12 +3241,17 @@ export function TuningWindow({
     status === "online" ? "实时" : status === "loading" ? "连接中" : "离线预览";
 
   const activeBufferProfile: BufferProfile = globalStatus?.bufferProfile ?? "standard";
+  // Batch 14：扬声器下拉只列真实物理输出，虚拟声卡（CABLE / VB-Audio）永远不会
+  // 混进来，也就不会出现「切扬声器自动跳回虚拟声卡」。
+  const physicalOutputs = (globalStatus?.outputDevices ?? []).filter(
+    (device) => !isVirtualOutputName(device.name) && !isVirtualOutputName(device.id),
+  );
   const selectedDevice =
-    globalStatus?.outputDevices.find(
-      (device) => device.id === globalStatus.selectedOutput,
+    physicalOutputs.find(
+      (device) => device.id === globalStatus?.selectedOutput,
     ) ??
-    globalStatus?.outputDevices.find((device) => device.isDefault) ??
-    globalStatus?.outputDevices[0] ??
+    physicalOutputs.find((device) => device.isDefault) ??
+    physicalOutputs[0] ??
     null;
 
   return (
@@ -3192,10 +3346,12 @@ export function TuningWindow({
         </div>
         <span className="lunac-tuning__mode-hint" data-testid="tuning-mode-hint">
           {audioMode === "global"
-            ? `系统全局 · ${friendlyDeviceName(globalStatus?.cableOutputName) || "VB-Cable 路由"}`
+            ? `系统入口已托管至 ${
+                friendlyDeviceName(globalStatus?.cableInputName) || "Lunac 虚拟声卡（16ch）"
+              } · 回采 ${friendlyDeviceName(globalStatus?.cableOutputName) || "CABLE Output"}`
             : "Lunac 播放器 · 内部 DSP"}
         </span>
-        {audioMode === "global" && (globalStatus?.outputDevices.length ?? 0) > 0 ? (
+        {audioMode === "global" && physicalOutputs.length > 0 ? (
           <>
             <div
               className="lunac-tuning__device-picker"
@@ -3235,7 +3391,7 @@ export function TuningWindow({
                   role="listbox"
                   aria-label="目标输出设备列表"
                 >
-                  {globalStatus?.outputDevices.map((device) => (
+                  {physicalOutputs.map((device) => (
                     <button
                       key={device.id}
                       type="button"
@@ -3342,22 +3498,17 @@ export function TuningWindow({
                     })
                   }
                 />
-                <input
+                <DraftNumberInput
                   className="lunac-tuning__number"
                   aria-label={`${item.label}数值`}
-                  type="number"
                   min={item.min}
                   max={item.max}
                   step={0.5}
-                  value={Number(value.toFixed(1))}
-                  onChange={(event) =>
-                    applyMaster({
-                      [item.key]: clampMasterDb(
-                        Number(event.target.value),
-                        item.min,
-                        item.max,
-                      ),
-                    })
+                  value={value}
+                  format={(v) => String(Number(v.toFixed(1)))}
+                  clamp={(next) => clampMasterDb(next, item.min, item.max)}
+                  onCommit={(next) =>
+                    applyMaster({ [item.key]: clampMasterDb(next, item.min, item.max) })
                   }
                 />
               </div>
@@ -3475,17 +3626,16 @@ export function TuningWindow({
             <div className="lunac-tuning__matrix" data-bands={targetBands.length}>
               {targetBands.map((filter, index) => (
                 <div className="lunac-tuning__band" key={filter.id}>
-                  <input
+                  <DraftNumberInput
                     className="lunac-tuning__band-freq"
                     aria-label={`频段 ${index + 1} 频率`}
-                    type="number"
                     min={MIN_FREQ}
                     max={MAX_FREQ}
                     step={1}
                     value={Math.round(filter.freqHz)}
-                    onChange={(event) =>
-                      setBand(index, { freqHz: clampFrequency(Number(event.target.value)) })
-                    }
+                    clamp={clampFrequency}
+                    format={(v) => String(Math.round(v))}
+                    onCommit={(next) => setBand(index, { freqHz: clampFrequency(next) })}
                   />
                   <div className="lunac-tuning__fader">
                     <span className="lunac-tuning__fader-zero" aria-hidden="true" />
@@ -3506,32 +3656,30 @@ export function TuningWindow({
                   <div className="lunac-tuning__band-values">
                     <label>
                       <span>dB</span>
-                      <input
+                      <DraftNumberInput
                         aria-label={`频段 ${index + 1} 增益数值`}
-                        type="number"
                         min={-MAX_GAIN}
                         max={MAX_GAIN}
                         step={0.5}
-                        value={Number(filter.gainDb.toFixed(1))}
-                        onChange={(event) =>
-                          setBand(index, {
-                            gainDb: clampTuningDb(Number(event.target.value)),
-                          })
+                        value={filter.gainDb}
+                        clamp={clampTuningDb}
+                        format={(v) => String(Number(v.toFixed(1)))}
+                        onCommit={(next) =>
+                          setBand(index, { gainDb: clampTuningDb(next) })
                         }
                       />
                     </label>
                     <label>
                       <span>Q</span>
-                      <input
+                      <DraftNumberInput
                         aria-label={`频段 ${index + 1} Q`}
-                        type="number"
                         min={0.1}
                         max={18}
                         step={0.1}
-                        value={Number(filter.q.toFixed(2))}
-                        onChange={(event) =>
-                          setBand(index, { q: Number(event.target.value) })
-                        }
+                        value={filter.q}
+                        clamp={(next) => Math.min(18, Math.max(0.1, next))}
+                        format={(v) => String(Number(v.toFixed(2)))}
+                        onCommit={(next) => setBand(index, { q: next })}
                       />
                     </label>
                   </div>

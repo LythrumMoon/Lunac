@@ -161,7 +161,8 @@ describe("Batch C P3 side chat isolation", () => {
     first.unmount();
 
     render(<SideChatDrawer controller={controller} onClose={() => undefined} />);
-    expect(screen.getByText("remember me")).toBeTruthy();
+    // Batch 13：首条消息同时进了会话标题（h2），这里只认消息气泡。
+    expect(screen.getByText("remember me", { selector: ".lunac-side-chat__bubble" })).toBeTruthy();
     controller.dispose();
   });
 });

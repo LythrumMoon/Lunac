@@ -180,6 +180,8 @@ pub mod tuning;
 // 全局 / 内部音频总开关（VB-Cable 虚拟声卡 + 系统回环 DSP 桥 + 驱动包下载器）：
 // 与 `tuning` 共用同一条 `ChainRuntime`，但采集源是系统输出而不是本地播放器。
 pub mod global_audio;
+/// 默认播放设备接管（Windows `IPolicyConfig`）。
+pub mod audio_endpoint;
 // 独立麦克风链控制面（A2–A4）：音效板 / 声纹录入 / 变声配置 + 输入输出
 // 虚拟通道冲突检测。DSP 本体在 `tuning_engine::voice_dsp`。
 pub mod mic_pipeline;
