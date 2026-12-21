@@ -10,6 +10,7 @@
 @import "./slices/08-core-and-search.css";
 @import "./slices/09-batch-overrides.css";
 @import "./slices/10-backdrop-and-late.css";
+@import "./slices/11-primitives.css";
 
 ::-webkit-scrollbar {
   width: 4px;

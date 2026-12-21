@@ -1,0 +1,450 @@
+/* ------------------------------------------------------------------ */
+/* FE-1: the four base interaction primitives.                        */
+/*   DraftNumberInput / PopoverSelect / BackdropSurface /             */
+/*   ActionProgressButton.                                            */
+/*                                                                    */
+/* Colour values come from `--lunac-*` tokens only (forbidden §禁用 2  */
+/* #17/#19). No scrollbar rules here: the one global rule in           */
+/* `tokens.css` covers every scroller (forbidden §禁用 2 #15).         */
+/* ------------------------------------------------------------------ */
+
+/* --- 1. DraftNumberInput ------------------------------------------ */
+
+.lunac-draft-number {
+  appearance: none;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 6px 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-sunken);
+  color: var(--lunac-text);
+  font-family: var(--lunac-font-ui);
+  font-size: 13px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  transition: border-color var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-draft-number::placeholder {
+  color: var(--lunac-text-muted);
+}
+
+.lunac-draft-number:hover:not(:disabled) {
+  border-color: var(--lunac-divider);
+}
+
+.lunac-draft-number:focus {
+  outline: none;
+  border-color: rgba(var(--lunac-accent-rgb), 0.55);
+  background: var(--lunac-surface);
+}
+
+.lunac-draft-number:disabled {
+  color: var(--lunac-text-muted);
+  background: var(--lunac-surface);
+  opacity: 0.6;
+}
+
+/* --- 2. PopoverSelect ---------------------------------------------- */
+
+.lunac-popover-select {
+  position: relative;
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.lunac-popover-select__trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 6px 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface);
+  color: var(--lunac-text);
+  font-family: var(--lunac-font-ui);
+  font-size: 13px;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background var(--lunac-motion-fast) var(--lunac-ease-out),
+    border-color var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-popover-select__trigger:hover:not(:disabled) {
+  background: var(--lunac-surface-hover);
+}
+
+.lunac-popover-select__trigger:focus-visible {
+  outline: none;
+  border-color: rgba(var(--lunac-accent-rgb), 0.55);
+}
+
+.lunac-popover-select__trigger:disabled {
+  color: var(--lunac-text-muted);
+  cursor: default;
+  opacity: 0.6;
+}
+
+.lunac-popover-select__value {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-popover-select__caret {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  color: var(--lunac-text-muted);
+  transition: transform var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-popover-select[data-open="true"] .lunac-popover-select__caret {
+  transform: rotate(180deg);
+}
+
+.lunac-popover-select__panel {
+  position: absolute;
+  left: 0;
+  z-index: 60;
+  box-sizing: border-box;
+  min-width: 100%;
+  max-width: min(320px, 80vw);
+  padding: 4px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-md);
+  background: var(--lunac-surface-raised);
+  box-shadow: 0 12px 32px rgba(var(--lunac-black-rgb), 0.48);
+}
+
+/* Edge alignment: the panel edge sits flush with the trigger edge. */
+.lunac-popover-select__panel--start {
+  left: 0;
+  right: auto;
+}
+
+.lunac-popover-select__panel--end {
+  left: auto;
+  right: 0;
+}
+
+.lunac-popover-select__panel--down {
+  top: calc(100% + 4px);
+  bottom: auto;
+}
+
+.lunac-popover-select__panel--up {
+  top: auto;
+  bottom: calc(100% + 4px);
+}
+
+.lunac-popover-select__option {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 6px 10px;
+  border: none;
+  border-radius: var(--lunac-radius-sm);
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-family: var(--lunac-font-ui);
+  font-size: 13px;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-popover-select__option:hover:not(:disabled),
+.lunac-popover-select__option[data-active="true"] {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
+.lunac-popover-select__option--selected {
+  color: var(--lunac-text);
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+}
+
+.lunac-popover-select__option:focus-visible {
+  outline: none;
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
+.lunac-popover-select__option:disabled {
+  color: var(--lunac-text-muted);
+  cursor: default;
+  opacity: 0.6;
+}
+
+.lunac-popover-select__option-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-popover-select__option-hint {
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  line-height: 1.3;
+}
+
+/* --- 3. BackdropSurface -------------------------------------------- */
+
+.lunac-backdrop-surface {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  border-radius: inherit;
+}
+
+/* Layer 0: solid base, permanently opacity 1 — the slider never touches it. */
+.lunac-backdrop-surface__base {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  background: var(--lunac-surface);
+  opacity: 1;
+}
+
+/* Layer 1: wallpaper / frosted glass — the ONLY layer on the opacity slider. */
+.lunac-backdrop-surface__media {
+  position: absolute;
+  inset: -2px;
+  z-index: 1;
+  background-image: var(--lunac-backdrop-image, none);
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: cover;
+  background-color: var(--lunac-bg, var(--lunac-background));
+  filter: blur(var(--lunac-backdrop-blur, var(--lunac-bg-blur, 12px)));
+  opacity: var(--lunac-backdrop-opacity, var(--lunac-bg-opacity, 0.35));
+  transition:
+    filter var(--lunac-motion-fast) var(--lunac-ease-out),
+    opacity var(--lunac-motion-fast) var(--lunac-ease-out);
+  pointer-events: none;
+}
+
+.lunac-backdrop-surface[data-has-image="false"] .lunac-backdrop-surface__media {
+  -webkit-backdrop-filter: blur(var(--lunac-backdrop-blur, var(--lunac-bg-blur, 12px)));
+  backdrop-filter: blur(var(--lunac-backdrop-blur, var(--lunac-bg-blur, 12px)));
+}
+
+/* Layer 2: readability scrim — opaque in itself, complements the slider. */
+.lunac-backdrop-surface__scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  background: rgba(
+    var(--lunac-black-rgb),
+    calc(0.74 - 0.34 * var(--lunac-bg-opacity, 0.35))
+  );
+  pointer-events: none;
+}
+
+.lunac-backdrop-surface__content {
+  position: relative;
+  z-index: 3;
+}
+
+/* --- 4. ActionProgressButton --------------------------------------- */
+
+.lunac-action-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  box-sizing: border-box;
+  min-height: 30px;
+  padding: 5px 12px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: var(--lunac-surface-raised);
+  color: var(--lunac-text);
+  font-family: var(--lunac-font-ui);
+  font-size: 13px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition:
+    background var(--lunac-motion-fast) var(--lunac-ease-out),
+    border-color var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-action-progress:hover:not(:disabled) {
+  background: var(--lunac-surface-hover);
+}
+
+.lunac-action-progress:focus-visible {
+  outline: none;
+  border-color: rgba(var(--lunac-accent-rgb), 0.55);
+}
+
+.lunac-action-progress:disabled {
+  color: var(--lunac-text-muted);
+  cursor: default;
+  opacity: 0.6;
+}
+
+.lunac-action-progress__icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  color: var(--lunac-text-dim);
+}
+
+.lunac-action-progress__label {
+  color: var(--lunac-text);
+}
+
+.lunac-action-progress__description {
+  color: var(--lunac-text-muted);
+  font-size: 12px;
+}
+
+/* Active: progress ring + cancel, description hidden (no reflow). */
+.lunac-action-progress--active {
+  cursor: default;
+  background: var(--lunac-surface);
+  gap: 10px;
+}
+
+.lunac-action-progress--active:hover:not(:disabled) {
+  background: var(--lunac-surface);
+}
+
+.lunac-action-progress__ring {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  transform: rotate(-90deg);
+}
+
+.lunac-action-progress__ring-track {
+  stroke: var(--lunac-surface-hover);
+}
+
+.lunac-action-progress__ring-value {
+  stroke: var(--lunac-accent);
+}
+
+.lunac-action-progress__ring[data-indeterminate="true"] {
+  animation: lunac-action-progress-spin 900ms linear infinite;
+}
+
+@keyframes lunac-action-progress-spin {
+  from {
+    transform: rotate(-90deg);
+  }
+  to {
+    transform: rotate(270deg);
+  }
+}
+
+.lunac-action-progress__caption {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--lunac-text-dim);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-action-progress__percent {
+  color: var(--lunac-text-muted);
+}
+
+.lunac-action-progress__cancel {
+  flex: none;
+  padding: 3px 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-family: var(--lunac-font-ui);
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition:
+    color var(--lunac-motion-fast) var(--lunac-ease-out),
+    border-color var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-action-progress__cancel:hover {
+  color: var(--lunac-danger);
+  border-color: rgba(var(--lunac-danger-rgb), 0.5);
+}
+
+.lunac-action-progress__cancel:focus-visible {
+  outline: none;
+  border-color: rgba(var(--lunac-accent-rgb), 0.55);
+}
+
+/* Error: one concise sentence + optional recovery actions. */
+.lunac-action-progress--error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  cursor: default;
+  border-color: rgba(var(--lunac-danger-rgb), 0.45);
+  background: var(--lunac-surface);
+}
+
+.lunac-action-progress--error:hover {
+  background: var(--lunac-surface);
+}
+
+.lunac-action-progress__error {
+  margin: 0;
+  color: var(--lunac-danger);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.lunac-action-progress__actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.lunac-action-progress__action {
+  padding: 4px 12px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: var(--lunac-radius-sm);
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-family: var(--lunac-font-ui);
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-action-progress__action:hover {
+  background: var(--lunac-surface-hover);
+  color: var(--lunac-text);
+}
+
+.lunac-action-progress__action--primary {
+  color: var(--lunac-text);
+  border-color: rgba(var(--lunac-accent-rgb), 0.4);
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+}
+
+.lunac-action-progress__action:focus-visible {
+  outline: none;
+  border-color: rgba(var(--lunac-accent-rgb), 0.55);
+}
