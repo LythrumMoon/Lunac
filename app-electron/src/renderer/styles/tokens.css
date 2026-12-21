@@ -2980,54 +2980,108 @@ button {
   height: 100%;
   min-height: 0;
   border: none;
-  background: transparent;
+  /* Batch 13：纯净暗色面，不铺主对话壁纸。 */
+  background: var(--lunac-surface);
 }
 
 .lunac-side-chat__header {
   display: flex;
-  align-items: center;
-  gap: 4px;
-  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px;
   min-height: 40px;
-  padding: 0 6px 0 10px;
+  padding: 8px 8px 6px 10px;
   border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
 }
 
-.lunac-side-chat__head-main {
+.lunac-side-chat__head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.lunac-side-chat__heading-row {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex: 0 1 auto;
   min-width: 0;
+}
+
+.lunac-side-chat__source {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 1px 6px 1px 5px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.35);
+  border-radius: 999px;
+  background: rgba(var(--lunac-accent-rgb), 0.1);
+  color: var(--lunac-accent);
+  font-size: 10px;
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-side-chat__source > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-side-chat__source--plain {
+  border-color: var(--lunac-border);
+  background: transparent;
+  color: var(--lunac-text-muted);
+  cursor: default;
+}
+
+.lunac-side-chat__source:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.18);
+}
+
+.lunac-side-chat__source-icon {
+  flex: none;
+}
+
+.lunac-side-chat__heading {
+  margin: 0;
+  overflow: hidden;
+  color: var(--lunac-text);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-side-chat__switch {
+  position: relative;
+  flex: none;
+}
+
+.lunac-side-chat__switch-button {
+  padding: 1px 6px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.lunac-side-chat__switch-button:hover {
+  color: var(--lunac-text);
 }
 
 .lunac-side-chat__tools {
   display: flex;
   align-items: center;
   gap: 2px;
-  flex: 1 1 auto;
+  flex: none;
   justify-content: flex-end;
-  flex-wrap: wrap;
   min-width: 0;
-}
-
-.lunac-side-chat__title {
-  color: var(--lunac-text);
-  font-size: 12.5px;
-  font-weight: 600;
-}
-
-.lunac-side-chat__readonly {
-  padding: 1px 5px;
-  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.4);
-  border-radius: 4px;
-  color: var(--lunac-accent);
-  font-size: 9px;
-  font-weight: 600;
-}
-
-.lunac-side-chat__spacer {
-  flex: 1;
 }
 
 .lunac-side-chat__tool {
@@ -3052,7 +3106,7 @@ button {
   gap: 6px;
   padding: 5px 10px;
   border-bottom: var(--lunac-border-width) solid var(--lunac-border);
-  background: rgba(224, 108, 108, 0.12);
+  background: rgba(var(--lunac-danger-rgb), 0.12);
   color: var(--lunac-danger);
   font-size: 11.5px;
 }
@@ -3106,11 +3160,72 @@ button {
   white-space: pre-wrap;
 }
 
+/* 助手回复走主对话同款 `ChatMarkdown`：块级排版自己管行距，气泡宽度放到整行，
+   与主对话的答案卡保持同一种观感。 */
+.lunac-side-chat__bubble--ai {
+  max-width: 100%;
+  white-space: normal;
+}
+
 .lunac-side-chat__message[data-mine="true"] .lunac-side-chat__bubble {
   background: rgba(var(--lunac-accent-rgb), 0.12);
 }
 
 .lunac-side-chat__message[data-complete="false"] .lunac-side-chat__bubble {
+  color: var(--lunac-text-dim);
+}
+
+.lunac-side-chat__message-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: 100%;
+}
+
+.lunac-side-chat__file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 180px;
+  padding: 1px 6px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: var(--lunac-surface);
+  color: var(--lunac-text-muted);
+  font-size: 10px;
+}
+
+.lunac-side-chat__file-chip > span,
+.lunac-side-chat__attachment-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-side-chat__icon {
+  flex: none;
+  color: var(--lunac-text-muted);
+}
+
+/* 输入区上方的极简状态条：同步状态 + 轮次/字符估算。 */
+.lunac-side-chat__context-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px;
+  border-top: var(--lunac-border-width) solid var(--lunac-divider);
+  color: var(--lunac-text-muted);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.lunac-side-chat__context-sync[data-on="true"] {
+  color: var(--lunac-accent);
+}
+
+.lunac-side-chat__context-stat {
+  flex: none;
   color: var(--lunac-text-dim);
 }
 
@@ -3132,9 +3247,9 @@ button {
    same product rather than a bare input strip. */
 .lunac-side-chat__composer {
   display: flex;
-  align-items: flex-end;
+  flex-direction: column;
   gap: 6px;
-  padding: 6px 6px 6px 10px;
+  padding: 6px 6px 6px 8px;
   border: var(--lunac-border-width) solid var(--lunac-border);
   border-radius: 10px;
   background: var(--lunac-surface-raised);
@@ -3145,10 +3260,170 @@ button {
   border-color: rgba(var(--lunac-accent-rgb), 0.55);
 }
 
+.lunac-side-chat__composer-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  min-width: 0;
+}
+
+.lunac-side-chat__file-input {
+  display: none;
+}
+
+.lunac-side-chat__attach {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  flex: none;
+  padding: 0;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  cursor: pointer;
+}
+
+.lunac-side-chat__attach:hover {
+  border-color: rgba(var(--lunac-accent-rgb), 0.45);
+  color: var(--lunac-text);
+}
+
+.lunac-side-chat__attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.lunac-side-chat__attachment {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 170px;
+  padding: 2px 4px 2px 5px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 8px;
+  background: var(--lunac-surface);
+  color: var(--lunac-text-muted);
+  font-size: 10px;
+}
+
+.lunac-side-chat__attachment-thumb {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  border-radius: 3px;
+  object-fit: cover;
+}
+
+.lunac-side-chat__attachment-remove {
+  flex: none;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.lunac-side-chat__attachment-remove:hover {
+  color: var(--lunac-danger);
+}
+
+/* 独立模型选择器：自定义按钮 + 向上弹层（原生 select 在透明窗口里不渲染）。 */
+.lunac-side-chat__model {
+  position: relative;
+  flex: none;
+  max-width: 140px;
+}
+
+.lunac-side-chat__model-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  height: 26px;
+  padding: 0 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.lunac-side-chat__model-button:hover,
+.lunac-side-chat__model-button[aria-expanded="true"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.45);
+  color: var(--lunac-text);
+}
+
+.lunac-side-chat__model-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-side-chat__menu {
+  position: absolute;
+  bottom: calc(100% + 4px);
+  right: 0;
+  z-index: 5;
+  min-width: 120px;
+  max-width: 220px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 4px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 8px;
+  background: var(--lunac-surface-raised);
+  box-shadow: 0 8px 20px rgba(var(--lunac-accent-rgb), 0.08);
+}
+
+.lunac-side-chat__option {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.lunac-side-chat__option:hover,
+.lunac-side-chat__option[aria-selected="true"] {
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+}
+
+.lunac-side-chat__option--empty {
+  cursor: default;
+  color: var(--lunac-text-dim);
+}
+
+.lunac-side-chat__option-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-side-chat__option-hint {
+  overflow: hidden;
+  color: var(--lunac-text-dim);
+  font-size: 9.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .lunac-side-chat__input {
   flex: 1;
   min-width: 0;
-  padding: 3px 0;
+  padding: 2px 0;
   border: 0;
   outline: none;
   resize: none;
@@ -3156,7 +3431,7 @@ button {
   color: var(--lunac-text);
   font-family: var(--lunac-font-ui);
   font-size: 12.5px;
-  line-height: 1.45;
+  line-height: 1.4;
 }
 
 .lunac-side-chat__input::placeholder {
@@ -3203,7 +3478,7 @@ button {
   align-items: center;
   gap: 3px;
   flex: none;
-  padding: 0 2px 6px 0;
+  padding: 0 2px 8px 0;
   color: var(--lunac-accent);
 }
 
@@ -11411,6 +11686,9 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   color: var(--lunac-text-muted);
 }
 
+/* 结果列表的 id（`aria-controls` / `role="listbox"` 指向它）与 BEM 类同义，
+   两条选择器共用一份定义：JSX 里带 id 的元素不会“只有钩子没有样式”。 */
+#lunac-universal-search-results,
 .lunac-universal-search__results {
   margin: 0;
   padding: 6px;
@@ -11455,6 +11733,11 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
 
 .lunac-universal-search__badge[data-source="hunk"] {
   color: var(--lunac-success);
+}
+
+/* Batch 13：侧对话是独立来源，badge 跟会话/文件区分开。 */
+.lunac-universal-search__badge[data-source="side-chat"] {
+  color: var(--lunac-accent);
 }
 
 .lunac-universal-search__text {

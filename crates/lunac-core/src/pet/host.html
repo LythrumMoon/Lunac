@@ -865,6 +865,10 @@ var motionGroup = '';
 var modelExpressions = [];
 /// 挂载代际：每次 `applyModel` 自增；await 回来时代际变了就丢掉这次结果。
 var applySeq = 0;
+/// Batch 13：首次挂载进行中（引擎 import / 纹理解码期间）。此刻任何重绑定请求
+/// 都必须让路 —— 再发一次 `applyModel` 会把正在挂的那套销毁，用户看到的就是
+/// 一具黑色剪影。
+var mounting = false;
 /// 动作清单变过（新建 / 改名 / 删除 / 恢复）后，下一次 `apply` 必须重挂模型。
 var reloadPending = false;
 var rafId = 0;
@@ -950,7 +954,6 @@ function applyImage(c) {
 }
 
 async function applyModel(c, force) {
-  var l2d = $('l2d');
   // `force`（「刷新模型」菜单）：跳过「同一个模型就不重挂」的短路，
   // 强制把模型从盘上重新读一遍 —— 用户改了纹理 / 动作后靠这个生效。
   if (!force && handle && mountedKey === c.model) {
@@ -964,14 +967,26 @@ async function applyModel(c, force) {
     } catch (e) {}
     return;
   }
+  // Batch 13：进入异步挂载前先立旗（`__lunacPetRebind` 见到 `mounting` 直接
+  // 让路），并在「本次仍是最新代际」的结束路径上撤旗。少这道闸，刚建窗口时
+  // 宿主补发的那一次重绑定会把正在挂载的引擎实例销毁 —— 只剩黑色剪影。
+  mounting = true;
+  var token = ++applySeq;
+  try {
+    await mountModelNow(c, token);
+  } finally {
+    if (token === applySeq) mounting = false;
+  }
+}
+
+/// `applyModel` 的慢路径：import 引擎 → 挂模型 → 恢复表情 / 参数 / 置顶。
+async function mountModelNow(c, token) {
+  var l2d = $('l2d');
   stopBreath();
   $('img').style.display = 'none';
   $('empty').style.display = 'none';
   destroyModel();
   l2d.style.display = 'block';
-  // 并发守卫：换模型时上一次挂载可能还没 await 回来（引擎 import 慢 / 纹理解码慢）。
-  // 用一次性的代际号作废旧的那次，避免两套模型同时挂进同一个 `#l2d`（花屏 / 双影）。
-  var token = ++applySeq;
   var mod;
   try {
     mod = await loadEngine();
@@ -1166,11 +1181,64 @@ window.__lunacPetApplyIncremental = applyIncremental;function applyConfig(c) {
  * 与当前 `cfg.model` 不一致（没加载完 / 上下文丢失后 handle 被清）才强制重挂。
  * 防抖交给宿主（`petWindow.ts`）。
  */
+/// Batch 13：`#l2d` 里那块画布的 WebGL 上下文是否已丢失（隐藏期被回收 / 驱动
+/// 重置）。上下文丢了以后 handle 还在、`mountedKey` 也对，但画出来只能是纯黑，
+/// 所以必须连同它一起判「要不要重挂」。
+function isCanvasContextLost() {
+  try {
+    var l2d = $('l2d');
+    if (!l2d) return false;
+    var canvas = l2d.querySelector('canvas');
+    if (!canvas) return false;
+    var gl = canvas.getContext('webgl2') || canvas.getContext('webgl') ||
+      canvas.getContext('experimental-webgl');
+    if (!gl) return false;
+    return typeof gl.isContextLost === 'function' ? !!gl.isContextLost() : false;
+  } catch (e) {
+    return false;
+  }
+}
+
+/// WebGL 上下文恢复后的重挂（防抖）：一次恢复事件可能连着来几条，串行重挂会
+/// 互相打断，只留最后一次。
+var contextRestoreTimer = 0;
+function scheduleContextRestore() {
+  if (contextRestoreTimer) { clearTimeout(contextRestoreTimer); contextRestoreTimer = 0; }
+  contextRestoreTimer = setTimeout(function () {
+    contextRestoreTimer = 0;
+    try {
+      if (!cfg || IS_CONSOLE || mounting) return;
+      if (!(cfg.model && cfg.model.trim())) return;
+      applyModel(cfg, true).catch(function (e) {
+        showErr('Live2D 载入失败：' + (e && e.message ? e.message : e));
+      });
+    } catch (e) {}
+  }, 320);
+}
+
+(function bindContextListeners() {
+  // host.html 里有两个 `#l2d`（显示窗与控制台各一份 DOM 树），`$` 拿到的是
+  // 当前文档里的那一个；没有就不装（控制台本来也不挂模型）。
+  var l2d = $('l2d');
+  if (!l2d || typeof l2d.addEventListener !== 'function') return;
+  // 捕获阶段监听：canvas 是引擎自己插进来的，冒泡阶段拿不到「已被 preventDefault」
+  // 之前的机会，而 `webglcontextlost` 不 preventDefault 浏览器就不会发 restored。
+  l2d.addEventListener('webglcontextlost', function (e) {
+    try { if (e && e.preventDefault) e.preventDefault(); } catch (err) {}
+  }, true);
+  l2d.addEventListener('webglcontextrestored', function () {
+    scheduleContextRestore();
+  }, true);
+})();
+
 window.__lunacPetRebind = function () {
   try {
     if (!cfg || IS_CONSOLE) return false;
+    // Batch 13：首次挂载还在 await（引擎 / 模型没加载完）时直接让路：此刻重挂
+    // 会把正在挂的那套销毁，用户看到的就是一具黑色剪影。
+    if (mounting) return true;
     if (cfg.model && cfg.model.trim()) {
-      if (handle && mountedKey === cfg.model) {
+      if (handle && mountedKey === cfg.model && !isCanvasContextLost()) {
         try {
           handle.setScale(cfg.scale);
           handle.setOffset(cfg.offsetX, cfg.offsetY);

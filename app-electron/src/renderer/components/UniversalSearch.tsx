@@ -13,7 +13,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 
-export type UniversalSearchSource = "session" | "file" | "command" | "hunk";
+export type UniversalSearchSource = "session" | "file" | "command" | "hunk" | "side-chat";
 
 export type BuiltinCommandId =
   | "review"
@@ -32,6 +32,15 @@ export interface UniversalSearchItem {
   line?: number;
   sessionId?: string;
   command?: BuiltinCommandId;
+  /** Side-chat session this row indexes (Batch 13). */
+  sideChatId?: string;
+}
+
+/** One persisted side-chat session, as indexed by universal search. */
+export interface UniversalSearchSideChat {
+  id: string;
+  title: string;
+  sourceSessionTitle?: string;
 }
 
 export interface UniversalSearchSession {
@@ -63,6 +72,7 @@ export interface UniversalSearchSources {
   sessions?: readonly UniversalSearchSession[];
   files?: readonly UniversalSearchFile[];
   hunks?: readonly ChangeReviewFile[];
+  sideChats?: readonly UniversalSearchSideChat[];
   /** Built-in commands are included unless explicitly disabled. */
   includeCommands?: boolean;
 }
@@ -72,11 +82,13 @@ export const SOURCE_LABELS: Record<UniversalSearchSource, string> = {
   file: "文件",
   command: "命令",
   hunk: "改动",
+  "side-chat": "侧对话",
 };
 
 const SOURCE_ORDER: Record<UniversalSearchSource, number> = {
   command: 4,
   session: 3,
+  "side-chat": 3,
   file: 2,
   hunk: 1,
 };
@@ -156,6 +168,23 @@ export function buildUniversalSearchItems(
       subtitle: session.workspace,
       sessionId: session.id,
       keywords: "会话 session",
+    });
+  }
+
+  for (const sideChat of sources.sideChats ?? []) {
+    const title = (sideChat.title ?? "").trim();
+    if (!title) {
+      continue;
+    }
+    push({
+      id: `side-chat:${sideChat.id}`,
+      source: "side-chat",
+      title,
+      subtitle: sideChat.sourceSessionTitle
+        ? `来自：${sideChat.sourceSessionTitle}`
+        : "侧对话",
+      sideChatId: sideChat.id,
+      keywords: "侧对话 旁问 side chat",
     });
   }
 

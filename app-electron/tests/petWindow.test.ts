@@ -560,4 +560,97 @@ describe("PetWindowController chatbar bridge", () => {
       vi.useRealTimers();
     }
   });
+
+  // Batch 13：新建窗口只靠 `did-finish-load` + `ready` 握手推配置，刚创建时
+  // 再补一发重绑定会打断首次 `applyModel`（双次重挂 → 黑色剪影）。
+  it("does not rebind the model while a brand new window is still mounting", () => {
+    vi.useFakeTimers();
+    try {
+      const windows: FakeWindow[] = [];
+      const controller = new PetWindowController({
+        createWindow: (options) => {
+          const window = new FakeWindow(options);
+          windows.push(window);
+          return window;
+        },
+        hostPath: "D:/app/pet/host.html",
+        preload: "preload.js",
+        workArea,
+        initialConfig: { visible: true, model: "D:/models/x/x.model3.json" },
+      });
+      const window = controller.open(petUrl) as unknown as FakeWindow;
+      vi.advanceTimersByTime(PetWindowController.REBIND_DEBOUNCE_MS + 50);
+      expect(window.scripts.some((code) => code.includes("__lunacPetRebind"))).toBe(false);
+      // The window is still shown, and the config push path is untouched.
+      window.scripts.length = 0;
+      expect(controller.pushConfig()).toBe(true);
+      expect(window.scripts.at(-1)).toContain("__lunacPetApplyConfig");
+      controller.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("still rebinds when an already-open hidden window is shown again", () => {
+    vi.useFakeTimers();
+    try {
+      const windows: FakeWindow[] = [];
+      const controller = new PetWindowController({
+        createWindow: (options) => {
+          const window = new FakeWindow(options);
+          windows.push(window);
+          return window;
+        },
+        hostPath: "D:/app/pet/host.html",
+        preload: "preload.js",
+        workArea,
+        initialConfig: { visible: true, model: "D:/models/x/x.model3.json" },
+      });
+      const window = controller.open(petUrl) as unknown as FakeWindow;
+      controller.updateConfig({ visible: false });
+      window.scripts.length = 0;
+      // Re-showing the SAME window is the hidden → shown path and must rebind.
+      controller.updateConfig({ visible: true });
+      vi.advanceTimersByTime(PetWindowController.REBIND_DEBOUNCE_MS + 10);
+      expect(window.scripts.some((code) => code.includes("__lunacPetRebind"))).toBe(true);
+      controller.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Batch 13：进入 pet-console 时按「上次可见 + 有形象」把显示窗拉起来。这段
+  // 判断读的就是控制器的 currentConfig / isOpen 契约，这里锁住它。
+  it("reports the stored look and visibility the console auto-open relies on", () => {
+    const windows: FakeWindow[] = [];
+    const controller = new PetWindowController({
+      createWindow: (options) => {
+        const window = new FakeWindow(options);
+        windows.push(window);
+        return window;
+      },
+      hostPath: "D:/app/pet/host.html",
+      preload: "preload.js",
+      workArea,
+      initialConfig: { clickThrough: false, topmost: true, visible: true },
+    });
+    expect(controller.isOpen).toBe(false);
+    expect(controller.currentConfig.visible).not.toBe(false);
+    // No model / image yet: nothing to show, the console must not pop a window.
+    expect((controller.currentConfig.model ?? "").trim()).toBe("");
+
+    controller.updateConfig({ model: "D:/models/x/x.model3.json" });
+    expect(controller.currentConfig.model).toBe("D:/models/x/x.model3.json");
+    expect(controller.isOpen).toBe(false);
+
+    controller.open();
+    expect(controller.isOpen).toBe(true);
+    controller.updateConfig({ visible: false });
+    expect(controller.currentConfig.visible).toBe(false);
+    // A hidden-but-desired config stays closed; flipping visible back opens it.
+    controller.updateConfig({ visible: true });
+    expect(controller.isOpen).toBe(true);
+    controller.close();
+    expect(controller.isOpen).toBe(false);
+  });
 });

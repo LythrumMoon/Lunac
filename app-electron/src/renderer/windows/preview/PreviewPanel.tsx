@@ -25,6 +25,7 @@ import {
   type ChangeReviewFile,
   type ChangeReviewLine,
   type UniversalSearchItem,
+  type UniversalSearchSideChat,
 } from "../../components/UniversalSearch";
 import {
   TabBar,
@@ -150,6 +151,9 @@ export function visiblePreviewTabs(tabs: readonly PreviewTab[]): PreviewTab[] {
    subscribes to its running flag without re-creating a store each render. */
 const noopSubscribe = () => () => {};
 const sideChatRunningSnapshot = () => false;
+/** Empty session list for the no-side-chat store fallback (stable identity). */
+const sideChatSessionsSnapshot = () => EMPTY_SIDE_CHAT_SESSIONS;
+const EMPTY_SIDE_CHAT_SESSIONS: readonly UniversalSearchSideChat[] = [];
 
 /** Parent directory of a workspace path, used by the 新建文件 menu entry. */
 export function parentDirectory(path: string): string {
@@ -520,6 +524,14 @@ export interface PreviewSideChatBinding {
   /** Text prefilled into the drawer input from the selection capsule. */
   pending?: string | null;
   onPendingConsumed?: () => void;
+  /** Models offered by the side chat's own model picker (same list as main). */
+  models?: readonly { id: string; name: string }[];
+  /** Main chat's active model id; the fallback label before the user picks. */
+  defaultModelId?: string;
+  /** Main session the side chat was opened from. */
+  sourceSessionId?: string;
+  sourceSessionTitle?: string;
+  onJumpToSource?: (sessionId: string) => void;
 }
 
 /** Clipboard excerpt handed to the side chat: one quote block, capped. */
@@ -817,9 +829,22 @@ export function PreviewPanel({
   };
   useUniversalSearchShortcut(openSearch, searchShortcut && visible);
 
+  const sideChatStore = sideChat?.controller;
+  /**
+   * Side-chat sessions are indexed by universal search (Batch 13), so the panel
+   * re-renders whenever the list gains, renames or switches a session.
+   */
+  const sideChatSessions = useSyncExternalStore<readonly UniversalSearchSideChat[]>(
+    sideChatStore ? sideChatStore.subscribe : noopSubscribe,
+    sideChatStore
+      ? () => sideChatStore.getSnapshot().sessions
+      : sideChatSessionsSnapshot,
+  );
+
   const searchItems = useMemo(
     () =>
       buildUniversalSearchItems({
+        sideChats: sideChatSessions,
         sessions: projects.flatMap((project) =>
           project.sessions.map((session) => ({
             id: session.id,
@@ -834,7 +859,7 @@ export function PreviewPanel({
         ),
         hunks: searchHunks,
       }),
-    [projects, searchHunks],
+    [projects, searchHunks, sideChatSessions],
   );
 
   useEffect(() => {
@@ -856,7 +881,6 @@ export function PreviewPanel({
 
   /** Whether a Computer Use session is live on the desktop right now. */
   const [computerUseBusy, setComputerUseBusy] = useState(false);
-  const sideChatStore = sideChat?.controller;
   /** The side chat runs off its own controller, so subscribe for its turn flag. */
   const sideChatRunning = useSyncExternalStore(
     sideChatStore ? sideChatStore.subscribe : noopSubscribe,
@@ -1453,6 +1477,11 @@ export function PreviewPanel({
   };
 
   const handleSearchSelect = (item: UniversalSearchItem) => {
+    if (item.source === "side-chat" && item.sideChatId) {
+      sideChat?.controller.selectSession(item.sideChatId);
+      openSideChat();
+      return;
+    }
     if (item.source === "session" && item.sessionId) {
       onOpenSession?.(item.sessionId);
       return;
@@ -1911,6 +1940,11 @@ export function PreviewPanel({
                   onClear={sideChat.onClear}
                   onSync={sideChat.onSync}
                   onQuoteToMain={sideChat.onQuoteToMain}
+                  models={sideChat.models}
+                  defaultModelId={sideChat.defaultModelId}
+                  sourceSessionId={sideChat.sourceSessionId}
+                  sourceSessionTitle={sideChat.sourceSessionTitle}
+                  onJumpToSource={sideChat.onJumpToSource}
                   pending={sideChatPending ?? sideChat.pending ?? null}
                   onPendingConsumed={() => {
                     setSideChatPending(null);

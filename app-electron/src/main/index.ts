@@ -1178,23 +1178,51 @@ function showPetContextMenu(): void {
   ]).popup();
 }
 
+/**
+ * Batch 13：进入 `pet-console` 时第一时间把模型显示窗拉起来。
+ *
+ * 只有在控制器已经知道「要显示什么」（`model` / `image` 非空）且配置里
+ * `visible !== false` 且显示窗还没开着时才开：控制台首次加载完配置后会再
+ * 兜底一次（`PetConsole.tsx` 的 mount 读取），这里负责「用户上次就开着」的
+ * 那批场景，不再等控制台发 `openPetWindow`。
+ */
+function ensurePetWindowForConsole(): boolean {
+  const controller = petController;
+  if (!controller || controller.isOpen) {
+    return false;
+  }
+  const config = controller.currentConfig;
+  if (config.visible === false) {
+    return false;
+  }
+  const hasModel = Boolean((config.model ?? "").trim());
+  const hasImage = Boolean((config.image ?? "").trim());
+  if (!hasModel && !hasImage) {
+    return false;
+  }
+  return openPetWindow();
+}
+
 function openPetWindow(rawConfig?: unknown): boolean {
   const controller = getPetController();
   const config = sanitizePetConfig(rawConfig);
   if (Object.keys(config).length > 0) {
     controller.updateConfig(config);
   }
+  // Batch 13：区分「新建窗口」与「重新显示已存在的隐藏窗口」。
+  // 新建窗口只靠 `did-finish-load` + 页面 `ready` 握手推一次配置 —— 刚创建时
+  // 再补一发 `rebindAfterShow()` 会打断首次 `applyModel`（双次重挂 → 黑色剪影）。
+  // 已存在且原本隐藏的窗口，由 `open()` → `applyVisibility` 触发一次防抖重绑定。
+  const alreadyOpen = controller.isOpen;
   const window = controller.open(petHostUrl(daemon?.handshake ?? null));
-  // Push the config once the page is ready; a failed send falls back to the
-  // defaults baked into `host.html`.
+  if (alreadyOpen) {
+    return true;
+  }
   const target = window as unknown as {
     once?: (event: "did-finish-load", listener: () => void) => void;
   };
   target.once?.("did-finish-load", () => controller.pushConfig(window));
   controller.pushConfig(window);
-  // Batch 11：窗口已经开着、这次只是重新显示时，`open()` 里的防抖重绑定会在
-  // 页面没就绪时丢一次；这里再补一发，页面若仍在加载则由 `ready` 消息兜底。
-  controller.rebindAfterShow();
   return true;
 }
 
@@ -1590,6 +1618,9 @@ async function bootstrap(): Promise<void> {
           openPetWindow();
         } else {
           pool.open(kind);
+          if (kind === "pet-console") {
+            ensurePetWindowForConsole();
+          }
         }
       } else if (action === "close") {
         if (kind === "pet") {
@@ -1609,6 +1640,10 @@ async function bootstrap(): Promise<void> {
           }
         } else {
           pool.toggle(kind);
+          // toggle 在「窗口已可见」时是收起，不能把显示窗跟着拉起来。
+          if (kind === "pet-console" && pool.get(kind)?.isVisible()) {
+            ensurePetWindowForConsole();
+          }
         }
       } else {
         return false;

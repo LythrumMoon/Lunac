@@ -2016,6 +2016,12 @@ function ChatHost() {
    */
   const openSideChatWithQuote = useCallback((text: string) => {
     sideChatNonce.current += 1;
+    // Batch 13：从主对话引用时把「来源会话」记到当前侧对话会话上，
+    // 抽屉头部据此显示「引用自：…」，并可一键跳回主会话。
+    const sessionId = activeSessionIdRef.current;
+    const sessionTitle =
+      displaySessionsRef.current.find((session) => session.id === sessionId)?.title ?? "";
+    sideControllerRef.current?.setSource(sessionId, sessionTitle);
     setSideChatOpen(true);
     setPreviewOpen(true);
     setSideChatRequest({ text, nonce: sideChatNonce.current });
@@ -2517,6 +2523,14 @@ function ChatHost() {
       }),
     [sessions, sessionGlobalTitles],
   );
+  /**
+   * Mirror of `displaySessions` for callbacks created before it (the
+   * `openSideChatWithQuote` memo reads it to stamp the side chat's source).
+   */
+  const displaySessionsRef = useRef<ChatSessionMeta[]>([]);
+  displaySessionsRef.current = displaySessions;
+  const activeSessionTitle =
+    displaySessions.find((session) => session.id === activeSessionId)?.title ?? "";
 
   /**
    * 2.4-A：首轮完成以及之后每 2 轮，非阻塞地问一次 `/api/chat/summarize-title`
@@ -4782,7 +4796,7 @@ function ChatHost() {
   };
 
   useEffect(() => {
-    sideController.setSender((text) => {
+    sideController.setSender((text, meta) => {
       if (!client) {
         return false;
       }
@@ -4791,11 +4805,22 @@ function ChatHost() {
       // 上下文」时，把主对话最近的内容作为引用注记随本轮提问带上。
       const sessionId = activeSessionIdRef.current;
       const note = sideController.isSyncEnabled() ? mainNoteRef.current() : "";
+      // Batch 13：侧对话选中的模型与附件以纯文本注记随本轮提问带给 `side` 槽，
+      // payload 形状（`line` / `sessionId`）保持不变。
+      const modelNote = meta?.modelId ? `[侧对话模型] ${meta.modelId}` : "";
+      const attachmentNote =
+        meta?.attachments && meta.attachments.length > 0
+          ? `[附件] ${meta.attachments
+              .map((file) => file.path || file.name)
+              .filter(Boolean)
+              .join("、")}`
+          : "";
+      const notes = [note, modelNote, attachmentNote].filter(Boolean).join("\n");
       const line = JSON.stringify({
         type: "user",
         message: {
           role: "user",
-          content: note ? `${text}\n\n${note}` : text,
+          content: notes ? `${text}\n\n${notes}` : text,
         },
       });
       sideController.syncContextNow();
@@ -5007,6 +5032,13 @@ function ChatHost() {
               onSync: () => sideController.syncContextNow(),
               onQuoteToMain: (text) =>
                 setValue((current) => (current ? `${current}\n${text}` : text)),
+              // Batch 13：侧对话自己选模型、自己带来源会话；模型列表与主对话同源，
+              // 但切换只写进侧对话自己的 `modelId`，绝不动主对话模型。
+              models: models.map((model) => ({ id: model.id, name: model.name })),
+              defaultModelId: activeModelId,
+              sourceSessionId: activeSessionId,
+              sourceSessionTitle: activeSessionTitle,
+              onJumpToSource: (id: string) => selectSession(id),
             }}
             sideChatRequest={sideChatRequest}
             context={contextTabInfo}

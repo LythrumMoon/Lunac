@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   BUILTIN_COMMANDS,
+  SOURCE_LABELS,
   UniversalSearch,
   buildUniversalSearchItems,
   filterUniversalSearch,
@@ -112,6 +113,39 @@ describe("universal search index", () => {
     expect(isUniversalSearchShortcut({ ...base, metaKey: true })).toBe(true);
     expect(isUniversalSearchShortcut({ ...base, ctrlKey: true, altKey: true })).toBe(false);
     expect(isUniversalSearchShortcut({ ...base, key: "k", ctrlKey: true })).toBe(false);
+  });
+
+  it("indexes side chats as their own source with a 侧对话 label", () => {
+    expect(SOURCE_LABELS["side-chat"]).toBe("侧对话");
+    const withSideChats = buildUniversalSearchItems({
+      ...sources,
+      sideChats: [
+        { id: "sc-1", title: "为什么这里会黑", sourceSessionTitle: "排查桌宠剪影" },
+        { id: "sc-2", title: "独立的旁问" },
+      ],
+    });
+    const rows = withSideChats.filter((item) => item.source === "side-chat");
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({
+      id: "side-chat:sc-1",
+      source: "side-chat",
+      title: "为什么这里会黑",
+      subtitle: "来自：排查桌宠剪影",
+      sideChatId: "sc-1",
+    });
+    expect(rows[1].subtitle).toBe("侧对话");
+    expect(rows[0].keywords).toContain("侧对话");
+  });
+
+  it("finds side chats by title and by the 旁问 keyword", () => {
+    const items = buildUniversalSearchItems({
+      ...sources,
+      sideChats: [{ id: "sc-1", title: "为什么这里会黑", sourceSessionTitle: "排查桌宠剪影" }],
+    });
+    const byTitle = filterUniversalSearch(items, "为什么这里会黑");
+    expect(byTitle[0]).toMatchObject({ source: "side-chat", sideChatId: "sc-1" });
+    const byKeyword = filterUniversalSearch(items, "旁问");
+    expect(byKeyword.some((item) => item.sideChatId === "sc-1")).toBe(true);
   });
 });
 

@@ -293,7 +293,7 @@ export class PetWindowController {
    * （右键菜单能弹），画布却是空白。只有真的从隐藏态恢复才重绑，连续 show
    * 不会反复重挂导致闪烁。
    */
-  private applyVisibility(window: PetWindowLike, visible: boolean): void {
+  private applyVisibility(window: PetWindowLike, visible: boolean, rebindOnShow = true): void {
     if (!visible) {
       this.shown = false;
       window.hide();
@@ -303,7 +303,10 @@ export class PetWindowController {
     const wasShown = this.shown;
     this.shown = true;
     window.show();
-    if (!wasShown) {
+    // Batch 13：只有「已存在的窗口从隐藏态恢复」才补一次防抖重绑定。刚创建的
+    // 窗口走 `did-finish-load` + 页面 `ready` 握手推配置，此刻再补一发
+    // `rebindAfterShow()` 会打断首次 `applyModel`（双次重挂 → 黑色剪影）。
+    if (!wasShown && rebindOnShow) {
       this.rebindAfterShow();
     }
   }
@@ -381,9 +384,9 @@ export class PetWindowController {
     this.applyInteraction(window);
     this.window = window;
     if (this.config.visible !== false) {
-      // 新建窗口也走同一出口：页面若还没加载完，`ready` 握手会补上配置；
-      // 若加载完却因为隐藏 / 上下文丢失仍是空白，这一次防抖重绑定就把它救回来。
-      this.applyVisibility(window, true);
+      // 新建窗口先显示但不补重绑定：页面加载完后 `did-finish-load` 与 `ready`
+      // 握手会把配置推下去，那一次 `applyModel` 就是首挂（Batch 13）。
+      this.applyVisibility(window, true, false);
     }
     return window;
   }

@@ -1101,6 +1101,17 @@ export function PetConsole({
         }
         if (payload.config) {
           setLocalConfig(payload.config);
+          // Batch 13：进入控制台时，若上次是「显示中」且已经有可用形象，
+          // 立刻把显示窗拉起来（宿主已在 `lunac:window` 里试过一次，这里兜底
+          // 配置来自 daemon、宿主当时还没有 model / image 的情况）。
+          const loaded = payload.config;
+          if (loaded.visible !== false && ((loaded.model ?? "").trim() || (loaded.image ?? "").trim())) {
+            const bridge = petBridge();
+            const opened = bridge?.openPetWindow?.(loaded);
+            if (opened) {
+              opened.catch(() => undefined);
+            }
+          }
         }
         if (payload.proactive) {
           setProactiveDraft({ ...DEFAULT_PROACTIVE, ...payload.proactive });
