@@ -10,6 +10,8 @@ import {
   clampFrequency,
   clampTuningDb,
   computeFrequencyResponse,
+  formatEngineFormat,
+  friendlyDeviceName,
   graphX,
   graphY,
   type AudioRoutingMode,
@@ -21,6 +23,7 @@ import {
   type TuningState,
   type VbCableDownloadProgress,
 } from "../src/renderer/windows/plugins/TuningWindow";
+import { summarizeEapoText, summarizeFrText } from "../src/renderer/api/tuningClient";
 
 afterEach(() => {
   cleanup();
@@ -123,6 +126,55 @@ describe("tuning helpers", () => {
     expect(peak).toBeGreaterThan(3);
     expect(graphX(20)).toBeLessThan(graphX(20_000));
     expect(graphY(30)).toBeLessThan(graphY(-30));
+  });
+
+  it("formats the real engine format and shows a dash when it is unknown", () => {
+    expect(formatEngineFormat(48_000, 2)).toBe("48.0 kHz · 2 ch");
+    expect(formatEngineFormat(44_100, 16)).toBe("44.1 kHz · 16 ch");
+    expect(formatEngineFormat(null, null)).toBe("—");
+    expect(formatEngineFormat(undefined, undefined)).toBe("—");
+    expect(formatEngineFormat(0, 0)).toBe("—");
+    expect(formatEngineFormat(96_000, null)).toBe("96.0 kHz");
+  });
+
+  it("aliases the 16-channel virtual cable and leaves other devices alone", () => {
+    expect(friendlyDeviceName("CABLE-16ch")).toBe("Lunac 虚拟声卡（16ch）");
+    expect(friendlyDeviceName("CABLE Output (VB-Audio Virtual Cable, 16ch)")).toBe(
+      "Lunac 虚拟声卡（16ch）",
+    );
+    expect(friendlyDeviceName("CABLE Input (VB-Audio Virtual Cable)")).toBe(
+      "CABLE Input (VB-Audio Virtual Cable)",
+    );
+    expect(friendlyDeviceName("扬声器 (Realtek Audio)")).toBe("扬声器 (Realtek Audio)");
+    expect(friendlyDeviceName(null)).toBe("");
+  });
+
+  it("summarises EAPO and FR text before importing", () => {
+    const summary = summarizeEapoText(
+      [
+        "Preamp: -6.0 dB",
+        "# a comment",
+        "Filter 1: ON PK Fc 105 Hz Gain 3.0 dB Q 0.70",
+        "Filter 2: OFF LSC Fc 62 Hz Gain -2.5 dB Q 0.707",
+      ].join("\n"),
+    );
+    expect(summary.preampDb).toBe(-6);
+    expect(summary.filters).toHaveLength(2);
+    expect(summary.filters[0]).toMatchObject({
+      kind: "PK",
+      freqHz: 105,
+      gainDb: 3,
+      q: 0.7,
+      on: true,
+    });
+    expect(summary.filters[1].on).toBe(false);
+
+    const fr = summarizeFrText("20 -2\n1000 0\n10000,1.5\n# tail\n", 2);
+    expect(fr.count).toBe(3);
+    expect(fr.minFreqHz).toBe(20);
+    expect(fr.maxFreqHz).toBe(10_000);
+    expect(fr.preview).toHaveLength(2);
+    expect(summarizeFrText("").count).toBe(0);
   });
 });
 
@@ -432,7 +484,7 @@ describe("TuningWindow Phase 2 stereo and live meter", () => {
     await waitFor(() => expect(screen.getByTestId("tuning-meter")).toBeTruthy());
   });
 
-  it("imports Equalizer APO text through the EAPO panel", async () => {
+  it("imports an Equalizer APO file through the EAPO panel", async () => {
     const importedState: TuningState = {
       ...authoredState,
       preset: "custom",
@@ -449,13 +501,27 @@ describe("TuningWindow Phase 2 stereo and live meter", () => {
     const dialog = screen.getByRole("dialog", { name: "EAPO 导入导出" });
     expect(dialog).toBeTruthy();
 
-    fireEvent.change(screen.getByLabelText("EAPO 文本"), {
-      target: { value: "Filter: ON PK Fc 105 Hz Gain 3.0 dB Q 0.70" },
+    const file = new File(
+      ["Preamp: -1.5 dB\nFilter 1: ON PK Fc 105 Hz Gain 3.0 dB Q 0.70"],
+      "eq.txt",
+      { type: "text/plain" },
+    );
+    fireEvent.change(screen.getByLabelText("选择 EAPO 文件", { selector: "input" }), {
+      target: { files: [file] },
     });
+
+    // 结构化摘要（前置增益 + 频段数 + 预览表）先出现，用户不必读原始文本。
+    await waitFor(() =>
+      expect(screen.getByTestId("tuning-eapo-summary").textContent).toContain("前置增益 -1.5 dB"),
+    );
+    expect(screen.getByTestId("tuning-eapo-summary").textContent).toContain("105 Hz");
+
     fireEvent.click(screen.getByRole("button", { name: "应用导入" }));
 
     await waitFor(() =>
-      expect(importEapo).toHaveBeenCalledWith("Filter: ON PK Fc 105 Hz Gain 3.0 dB Q 0.70"),
+      expect(importEapo).toHaveBeenCalledWith(
+        "Preamp: -1.5 dB\nFilter 1: ON PK Fc 105 Hz Gain 3.0 dB Q 0.70",
+      ),
     );
     await waitFor(() =>
       expect(screen.queryByRole("dialog", { name: "EAPO 导入导出" })).toBeNull(),
@@ -463,11 +529,21 @@ describe("TuningWindow Phase 2 stereo and live meter", () => {
     expect((screen.getByLabelText("频段 1 频率") as HTMLInputElement).value).toBe("105");
   });
 
-  it("exports the chain as Equalizer APO text and copies it", async () => {
+  it("exports the chain as an EAPO file, summarises it and copies it", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
       value: { writeText },
+    });
+    const createObjectURL = vi.fn().mockReturnValue("blob:eapo");
+    const revokeObjectURL = vi.fn();
+    Object.defineProperty(URL, "createObjectURL", {
+      configurable: true,
+      value: createObjectURL,
+    });
+    Object.defineProperty(URL, "revokeObjectURL", {
+      configurable: true,
+      value: revokeObjectURL,
     });
     const eapoText = [
       "Preamp: -1.5 dB",
@@ -480,13 +556,22 @@ describe("TuningWindow Phase 2 stereo and live meter", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "导出 EAPO" }));
     await waitFor(() =>
-      expect((screen.getByLabelText("EAPO 导出文本") as HTMLTextAreaElement).value).toBe(eapoText),
+      expect(screen.getByTestId("tuning-eapo-summary").textContent).toContain("频段 2"),
     );
     expect(exportEapo).toHaveBeenCalled();
 
+    // 原文收在 <details> 里，不再默认摊给用户看。
+    expect(
+      (screen.getByLabelText("EAPO 导出文本") as HTMLTextAreaElement).value,
+    ).toBe(eapoText);
+
+    fireEvent.click(screen.getByRole("button", { name: "保存 EAPO 文件" }));
+    await waitFor(() => expect(createObjectURL).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByText("已保存为 eapo-tuning.txt")).toBeTruthy());
+
     fireEvent.click(screen.getByRole("button", { name: "复制文本" }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(eapoText));
-    await waitFor(() => expect(screen.getByText("已复制到剪贴板")).toBeTruthy());
+    await waitFor(() => expect(screen.getByTestId("tuning-eapo-copy").textContent).toBe("已复制"));
   });
 });
 

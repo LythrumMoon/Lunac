@@ -160,6 +160,131 @@ export async function readDaemonTextFile(path: string): Promise<string> {
   return "";
 }
 
+/* ------------------------------------------------------------------ */
+/* EAPO / headphone-FR file text summaries                             */
+/* ------------------------------------------------------------------ */
+
+/** 一条从 Equalizer APO 文本里解析出来的 Filter 行，只用于界面预览。 */
+export interface EapoFilterPreview {
+  /** `PK` / `LSC` / `HSC` / `LPQ` / …（原样保留，读不出来时为空字符串）。 */
+  kind: string;
+  freqHz: number | null;
+  gainDb: number | null;
+  q: number | null;
+  on: boolean;
+}
+
+/** 导入前的结构化摘要：总增益、频段数与每一条 Filter 的预览。 */
+export interface EapoSummary {
+  preampDb: number | null;
+  filters: EapoFilterPreview[];
+}
+
+const EAPO_FILTER_LINE = /^filter(?:\s*\d+)?\s*:\s*(on|off)\s+([a-z]*)\s*(.*)$/i;
+
+function eapoNumber(rest: string, pattern: RegExp): number | null {
+  const match = pattern.exec(rest);
+  if (!match) {
+    return null;
+  }
+  const value = Number(match[1]);
+  return Number.isFinite(value) ? value : null;
+}
+
+/**
+ * 解析 Equalizer APO / AutoEQ 文本的摘要（只读预览，权威解析仍在 daemon）。
+ *
+ * 界面不该让用户对着一个大黑文本框手改 `Filter 1: ON PK Fc …`，所以这里把
+ * 文件内容压成「总增益 + 频段数 + 频点/增益/Q 预览表」。认不出的行直接跳过，
+ * 真正的校验仍交给 `POST /api/tuning/eapo/import`。
+ */
+export function summarizeEapoText(text: string): EapoSummary {
+  let preampDb: number | null = null;
+  const filters: EapoFilterPreview[] = [];
+  for (const raw of (text ?? "").split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) {
+      continue;
+    }
+    const preamp = /^preamp\s*:\s*([-+]?\d*\.?\d+)\s*db/i.exec(line);
+    if (preamp) {
+      const value = Number(preamp[1]);
+      if (Number.isFinite(value)) {
+        preampDb = value;
+      }
+      continue;
+    }
+    const filter = EAPO_FILTER_LINE.exec(line);
+    if (!filter) {
+      continue;
+    }
+    const rest = filter[3] ?? "";
+    filters.push({
+      on: filter[1].toLowerCase() === "on",
+      kind: (filter[2] ?? "").toUpperCase(),
+      freqHz: eapoNumber(rest, /\bfc\s+([-+]?\d*\.?\d+)\s*hz/i),
+      gainDb: eapoNumber(rest, /\bgain\s+([-+]?\d*\.?\d+)\s*db/i),
+      q: eapoNumber(rest, /\bq\s+([-+]?\d*\.?\d+)/i),
+    });
+  }
+  return { preampDb, filters };
+}
+
+/** 耳机 FR 文件（`.txt` / `.csv` / `.fr`）里解析出的一条频响点。 */
+export interface FrFilePoint {
+  freqHz: number;
+  db: number;
+}
+
+/** 耳机 FR 文件摘要：点数 + 频率范围 + 前若干个点（供预览表）。 */
+export interface FrFileSummary {
+  count: number;
+  minFreqHz: number | null;
+  maxFreqHz: number | null;
+  preview: FrFilePoint[];
+}
+
+/**
+ * 解析耳机 FR 文本（AutoEq / REW 风格：`频率 分贝` 两列，逗号或空白分隔）。
+ *
+ * 只接受正频率；表头、注释与多余列一律忽略。真实预测仍由 daemon 的
+ * `POST /api/tuning/fr-predict` 负责，这里只是让导入前能看清选的是什么文件。
+ */
+export function summarizeFrText(text: string, previewLimit = 6): FrFileSummary {
+  const points: FrFilePoint[] = [];
+  for (const raw of (text ?? "").split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#") || line.startsWith("//")) {
+      continue;
+    }
+    const parts = line.split(/[,;\s]+/).filter(Boolean);
+    if (parts.length < 2) {
+      continue;
+    }
+    const freqHz = Number(parts[0]);
+    const db = Number(parts[1]);
+    if (!Number.isFinite(freqHz) || freqHz <= 0 || !Number.isFinite(db)) {
+      continue;
+    }
+    points.push({ freqHz, db });
+  }
+  if (points.length === 0) {
+    return { count: 0, minFreqHz: null, maxFreqHz: null, preview: [] };
+  }
+  let minFreqHz = Infinity;
+  let maxFreqHz = -Infinity;
+  for (const point of points) {
+    minFreqHz = Math.min(minFreqHz, point.freqHz);
+    maxFreqHz = Math.max(maxFreqHz, point.freqHz);
+  }
+  return {
+    count: points.length,
+    minFreqHz,
+    maxFreqHz,
+    preview: points.slice(0, Math.max(0, previewLimit)),
+  };
+}
+
 /** Fold the three prediction columns into SVG-friendly `{freqHz, db}` points. */
 export function pickFrCurve(
   points: FrPredictionPoint[],

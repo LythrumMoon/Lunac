@@ -129,14 +129,15 @@ describe("soft limiter", () => {
 });
 
 describe("persistence", () => {
-  it("round-trips the mode and falls back to off for junk values", () => {
+  it("round-trips the mode and falls back to standard for junk values", () => {
     const storage = memoryStorage();
-    expect(readLoudnessMode(storage)).toBe("off");
+    // 自动响度平衡默认常开（-14 LUFS）：没存过偏好就是 standard，不再是 off。
+    expect(readLoudnessMode(storage)).toBe("standard");
     writeLoudnessMode("loud", storage);
     expect(storage.getItem(LOUDNESS_STORAGE_KEY)).toBe("loud");
     expect(readLoudnessMode(storage)).toBe("loud");
     storage.setItem(LOUDNESS_STORAGE_KEY, "nonsense");
-    expect(readLoudnessMode(storage)).toBe("off");
+    expect(readLoudnessMode(storage)).toBe("standard");
   });
 
   it("caches a measured LUFS per path + size", () => {

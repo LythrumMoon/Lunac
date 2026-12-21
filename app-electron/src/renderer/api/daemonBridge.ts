@@ -146,6 +146,45 @@ export async function daemonPostJson<T = unknown>(route: string, body?: unknown)
   return readResponse<T>(response);
 }
 
+/**
+ * 退出音乐插件时让 daemon 停播（`POST /api/music/pause`）。
+ *
+ * 隐藏窗口不会停掉 daemon 里的 rodio 播放线程，所以关窗 / 切走音乐插件时
+ * 主动补一枪。短超时 + 永不抛错：daemon 不在或很慢都不能拖慢关窗。
+ */
+export async function pauseDaemonMusic(timeoutMs = 600): Promise<boolean> {
+  const host = bridgeHost();
+  if (host?.postJson) {
+    try {
+      await host.postJson("/api/music/pause", {});
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const controller = typeof AbortController === "undefined" ? null : new AbortController();
+  if (controller) {
+    timer = setTimeout(() => controller.abort(), timeoutMs);
+  }
+  try {
+    const { url, headers } = await resolveTarget("/api/music/pause");
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: "{}",
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    return response.ok;
+  } catch {
+    return false;
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 interface RawListingEntry {
   name?: unknown;
   path?: unknown;

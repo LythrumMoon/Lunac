@@ -36,6 +36,9 @@ export interface WindowPoolOptions {
   /**
    * 修复 2.7-A：任一隐藏路径（IPC 关闭、`toggle` 收起、OS 自己的 close 事件）
    * 都会走 `hide`，所以 AI 插件的「进行中会话落盘」挂在这里，三条路不会漏。
+   *
+   * 同一处也承载「退出音乐插件即停播」：daemon 的 rodio 播放线程活在窗口之外，
+   * 隐藏窗口不会让它停下，所以 hook 里补一枪 `POST /api/music/pause`。
    */
   onHidden?(kind: WindowKind): void;
 }

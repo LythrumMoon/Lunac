@@ -223,6 +223,45 @@ export function interruptActiveSessionsNow(): void {
   void interruptActiveSessions();
 }
 
+/**
+ * 退出音乐插件（关闭 / 隐藏 / Alt+F4）时让 daemon 停播。
+ *
+ * 音乐窗口是「隐藏即关窗」，rodio 播放线程活在 daemon 里，窗口藏了歌还在唱。
+ * 这里跟 `interruptActiveSessions` 同一套纪律：短超时 + 绝不抛错 + 不等待结果，
+ * 关窗流程不会被一个连不上的 daemon 卡住。
+ */
+export async function pauseMusicPlayback(timeoutMs = 600): Promise<boolean> {
+  const handshake = daemon?.handshake;
+  if (!handshake) {
+    return false;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  try {
+    const response = await fetch(`http://127.0.0.1:${handshake.port}/api/music/pause`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${handshake.token}`,
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+      signal: controller.signal,
+    });
+    return response.ok;
+  } catch {
+    // Daemon already gone / slow: hiding the music window must never block.
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 同步版本（供 `onHidden`）：发起请求但不等待结果。 */
+export function pauseMusicPlaybackNow(): void {
+  void pauseMusicPlayback();
+}
+
 /** 包 2: 运行态热更新协调器（前端免重启热切 + 后端空闲原子替换）。 */
 let hotUpdate: HotUpdateCoordinator | null = null;
 /** 自举自更新：最近一次一键编译 / 热推的阶段与尾部日志。 */
@@ -518,6 +557,13 @@ function createPool(): WindowPool {
     onHidden: (kind: WindowKind) => {
       if (kind === "chat") {
         interruptActiveSessionsNow();
+      }
+      if (kind === "music") {
+        // 退出音乐插件即停播：三条隐藏路径（关闭按钮 / toggle / OS close）
+        // 都经过这里，所以不会漏。不阻塞关窗，daemon 不在也不报错。
+        pauseMusicPlaybackNow();
+        // The standalone playlist window must never outlive the music window.
+        pool?.hide("music-queue");
       }
     },
     createWindow: (kind: WindowKind): WindowLike => {
@@ -1522,10 +1568,7 @@ async function bootstrap(): Promise<void> {
         }
         // 修复 2.7-A：`pool.hide("chat")` 已经通过 `onHidden` 把进行中的会话
         // 落盘成 `interrupted`，这里不再重复触发。
-        if (kind === "music") {
-          // The standalone playlist window must never outlive the music window.
-          pool.hide("music-queue");
-        }
+        // 音乐窗口的停播 + 从属队列窗隐藏同样已经在 `onHidden` 里做完了。
       } else if (action === "toggle") {
         if (kind === "pet") {
           if (petController?.isOpen) {
@@ -1923,6 +1966,8 @@ app.on("before-quit", () => {
   // 修复 2.7-A：退出前把进行中的会话安全落盘成 `interrupted`（短超时，不阻塞
   // 退出）。`will-quit` 里 daemon 才真正 stop，所以这一步还在 daemon 活着时。
   interruptActiveSessionsNow();
+  // 退出即停播：纯 quit 路径不经过窗口 `close`，所以在这里再补一枪。
+  pauseMusicPlaybackNow();
   // Tear the collaboration overlay down first: it destroys the transparent
   // window and unregisters the Esc accelerator, leaving nothing behind.
   collabOverlay?.dispose();

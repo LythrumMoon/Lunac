@@ -25,6 +25,7 @@ import {
   daemonGetJson,
   daemonPostJson,
   loadDaemonPickerEntries,
+  pauseDaemonMusic,
 } from "../../api/daemonBridge";
 import vinylCenterUrl from "../../assets/music-vinyl-center.png";
 import { useTuningApi } from "../../api/tuningClient";
@@ -40,15 +41,12 @@ import {
 import { AddFolderModeModal, type AddFolderMode } from "./AddFolderModeModal";
 import { AddToPlaylistsModal } from "./AddToPlaylistsModal";
 import {
-  LOUDNESS_MODES,
-  LOUDNESS_TARGETS,
   daemonFileRoute,
   estimateLufs,
   loudnessGain,
   readCachedLufs,
   readLoudnessMode,
   writeCachedLufs,
-  writeLoudnessMode,
   type LoudnessMode,
 } from "./localLoudness";
 import {
@@ -624,8 +622,8 @@ function IconHeart() {
 
 function IconMute() {
   return (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M4 9.5h3l4-3.5v12l-4-3.5H4z" />
+    <svg {...ICON_PROPS}>
+      <path d="M4 10v4h3l4 3V7l-4 3z" />
       <path d="M15.5 9.5l5 5M20.5 9.5l-5 5" />
     </svg>
   );
@@ -838,12 +836,13 @@ export function MusicWindow({
   const trackListRef = useRef<HTMLUListElement>(null);
   /** Tracks already visited in `shuffle` mode, so 上一首 can walk back. */
   const shuffleHistoryRef = useRef<string[]>([]);
-  /** 本地播放专属响度档位（关 / 标准 -14 LUFS / 响亮 -11 LUFS）。 */
-  const [loudnessMode, setLoudnessMode] = useState<LoudnessMode>(() => readLoudnessMode());
-  const loudnessModeRef = useRef<LoudnessMode>(loudnessMode);
-  loudnessModeRef.current = loudnessMode;
-  /** 当前曲目估算出的响度（LUFS），未算出时为 null。 */
-  const [trackLufs, setTrackLufs] = useState<number | null>(null);
+  /**
+   * 本地播放专属响度档位。
+   *
+   * 底栏的三档按钮已经撤掉：自动响度平衡固定常开（`-14 LUFS` 目标 + `+12 dB`
+   * 安全上限 + `-1 dBTP` 软限幅），所以这里只读一次偏好就不再改。
+   */
+  const loudnessModeRef = useRef<LoudnessMode>(readLoudnessMode());
   /** 曲目响度估算的缓存，避免同一首歌反复解码。 */
   const lufsCacheRef = useRef<Map<string, number>>(new Map());
   /**
@@ -961,6 +960,98 @@ export function MusicWindow({
       // Storage may be disabled; the in-memory session still works.
     }
   }, [activeQueue, covers, playbackState, queueList, spotifyState, storageKey]);
+
+  /**
+   * 重新打开音乐插件时对齐 daemon 的真实播放状态。
+   *
+   * 上一次的 `playing: true` 是存在 localStorage 里的（窗口关闭时写下去），但
+   * daemon 的 rodio 播放器可能已经在退出时被 `POST /api/music/pause` 停掉，
+   * 甚至进程重启后根本没在播。这时绝不能把界面锁死在「正在播放」：只要后端
+   * 报告 `status.playing === false`，就把 UI 落到 `paused`，并保留上次的曲目与
+   * 进度；用户点播放时从该位置重新唤起 daemon 继续播。
+   *
+   * 受控窗口（`onPlaybackChange` 由宿主提供）不动，状态由宿主负责。
+   */
+  useEffect(() => {
+    if (onPlaybackChange) {
+      return;
+    }
+    let cancelled = false;
+    void daemonGetJson<DaemonPlaybackReply>("/api/music/player-status")
+      .then((res) => {
+        if (cancelled) {
+          return;
+        }
+        const data = res?.data;
+        if (!data) {
+          return;
+        }
+        const backendPlaying = data.playing === true;
+        const backendPath = typeof data.path === "string" ? data.path : "";
+        // 后端在放同一首：UI 的 playing 与进度以它为准。
+        if (backendPlaying) {
+          setPlaybackState((current) => {
+            if (backendPath && current.path !== backendPath) {
+              return current;
+            }
+            const position =
+              typeof data.positionMs === "number" && data.positionMs >= 0
+                ? data.positionMs
+                : current.positionMs;
+            if (current.playing && current.positionMs === position) {
+              return current;
+            }
+            return { ...current, playing: true, positionMs: position };
+          });
+          return;
+        }
+        // 只有后端**明确**说没在播（`playing === false`）才纠正；字段缺失的旧
+        // 载荷不动 UI。纠正时曲目与进度都留着，用户点一下播放就能从同一位置续上。
+        if (data.playing !== false) {
+          return;
+        }
+        setPlaybackState((current) => {
+          if (!current.playing) {
+            return current;
+          }
+          const position =
+            typeof data.positionMs === "number" && data.positionMs > 0
+              ? data.positionMs
+              : current.positionMs;
+          return { ...current, playing: false, positionMs: position };
+        });
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+    // 只在挂载时探一次；之后的轮询由播放状态自己驱动。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onPlaybackChange]);
+
+  /**
+   * 窗口被隐藏（关闭按钮 / 最小化到托盘）时让 daemon 停播。
+   *
+   * 主进程的 `onHidden` 钩子已经在关窗时打过一枪 `POST /api/music/pause`；这里
+   * 再补一条渲染层保险（窗口被 `document.hidden` 认为不可见时），并顺手把本地
+   * UI 状态落到「已暂停」，避免下次打开看到假的「正在播放」。
+   */
+  useEffect(() => {
+    if (onPlaybackChange) {
+      return;
+    }
+    const onVisibility = () => {
+      if (!document.hidden) {
+        return;
+      }
+      void pauseDaemonMusic();
+      setPlaybackState((current) =>
+        current.playing ? { ...current, playing: false } : current,
+      );
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [onPlaybackChange]);
 
   useEffect(
     () => () => {
@@ -1220,14 +1311,12 @@ export function MusicWindow({
    */
   const applyLoudness = (track: MusicTrack | undefined, mode: LoudnessMode) => {
     if (mode === "off") {
-      setTrackLufs(null);
       pushLoudness("off", 1);
       return;
     }
     // 拿不到本地曲目（在线流 / 曲库还没刷出来）时也要把档位本身发下去，
-    // 否则用户在设置页换档会被这里静默吞掉。
+    // 否则 daemon 侧会继续用上一次的增益。
     if (!track || track.online) {
-      setTrackLufs(null);
       pushLoudness(mode);
       return;
     }
@@ -1235,13 +1324,11 @@ export function MusicWindow({
       lufsCacheRef.current.get(track.path) ?? readCachedLufs(track.path, track.sizeBytes);
     if (typeof cached === "number") {
       lufsCacheRef.current.set(track.path, cached);
-      setTrackLufs(cached);
       pushLoudness(mode, loudnessGain(mode, cached));
       return;
     }
     // 还没测出 LUFS：先把档位本身交给 daemon（它有自己的 off / standard / loud
-    // 基准增益），测完再用实测结果覆盖，换档不会「等一会儿才响」。
-    setTrackLufs(null);
+    // 基准增益），测完再用实测结果覆盖，换歌不会「等一会儿才响」。
     pushLoudness(mode);
     const DecodeCtor =
       typeof window === "undefined"
@@ -1268,23 +1355,13 @@ export function MusicWindow({
         const lufs = estimateLufs(channels);
         lufsCacheRef.current.set(track.path, lufs);
         writeCachedLufs(track.path, track.sizeBytes, lufs);
-        // 解码期间用户可能已经换了曲目或换了档位，只有还停在原地才覆盖。
+        // 解码期间用户可能已经换了曲目，只有还停在原地才覆盖。
         if (loudnessModeRef.current !== mode) {
           return;
         }
-        setTrackLufs(lufs);
         pushLoudness(mode, loudnessGain(mode, lufs));
       })
       .catch(() => undefined);
-  };
-
-  /** 切换响度档位：写 localStorage，并让当前曲目立刻重新归一。 */
-  const changeLoudnessMode = (mode: LoudnessMode) => {
-    setLoudnessMode(mode);
-    loudnessModeRef.current = mode;
-    writeLoudnessMode(mode);
-    const current = library.find((track) => track.path === playbackState.path);
-    applyLoudness(current, mode);
   };
 
   const playTrack = (track: MusicTrack) => {
@@ -1428,11 +1505,52 @@ export function MusicWindow({
   const togglePlaying = () => {
     const next = !playbackState.playing;
     updatePlayback({ playing: next });
-    if (!onPlaybackChange) {
-      void daemonPostJson(next ? "/api/music/resume" : "/api/music/pause", {}).catch(
-        () => undefined,
-      );
+    if (onPlaybackChange) {
+      return;
     }
+    if (!next) {
+      void daemonPostJson("/api/music/pause", {}).catch(() => undefined);
+      return;
+    }
+    // 重新打开音乐插件后 daemon 可能已经停了（窗口关闭时会主动 pause）：这时
+    // `POST /api/music/resume` 只会回「没有可继续的曲目」。于是先问一句真实状态，
+    // 还在就 resume，不在了就带着上次的进度重新起播同一首。
+    const path = playbackState.path;
+    const positionMs = Math.round(playbackState.positionMs);
+    const restart = () => {
+      if (!path) {
+        return;
+      }
+      const modeNow = loudnessModeRef.current;
+      const knownLufs =
+        lufsCacheRef.current.get(path) ?? readCachedLufs(path);
+      const gainNow =
+        typeof knownLufs === "number" ? loudnessGain(modeNow, knownLufs) : undefined;
+      void daemonPostJson<DaemonPlaybackReply>("/api/music/play", {
+        path,
+        loudnessMode: modeNow,
+        ...(typeof gainNow === "number" ? { loudnessGain: gainNow } : {}),
+      })
+        .then(() => {
+          if (positionMs > 0) {
+            return daemonPostJson("/api/music/seek", { positionMs }).catch(() => undefined);
+          }
+          return undefined;
+        })
+        .catch(() => undefined);
+    };
+    void daemonGetJson<DaemonPlaybackReply>("/api/music/player-status")
+      .then((res) => {
+        const data = res?.data;
+        if (data?.active === true && data?.playing === true) {
+          return daemonPostJson("/api/music/resume", {}).catch(() => undefined);
+        }
+        restart();
+        return undefined;
+      })
+      .catch(() => {
+        void daemonPostJson("/api/music/resume", {}).catch(() => undefined);
+      });
   };
 
   const stop = () => {
@@ -2349,7 +2467,7 @@ export function MusicWindow({
           </div>
 
           <div className="lunac-music__mini-main">
-            <div className="lunac-music__mini-progress">
+            <div className="lunac-music__mini-progress" data-scrub={scrubPositionMs !== null ? "true" : "false"}>
               <span className="lunac-music__mini-time" data-testid="mini-time-elapsed">
                 {formatTimecode(Math.min(scrubPositionMs ?? playbackState.positionMs, Math.max(1, durationMs)))}
               </span>
@@ -2920,22 +3038,27 @@ export function MusicWindow({
 
       {!miniPlayer ? (
         <footer className="lunac-music__nowbar" aria-label="播放控制">
-          <input
-            className="lunac-music__progress"
-            aria-label="播放进度"
-            type="range"
-            min={0}
-            max={Math.max(1, durationMs)}
-            value={Math.min(
-              scrubPositionMs ?? playbackState.positionMs,
-              Math.max(1, durationMs),
-            )}
-            onChange={(event) => setScrubPositionMs(Number(event.target.value))}
-            onPointerUp={commitScrub}
-            onPointerCancel={commitScrub}
-            onKeyUp={commitScrub}
-            onBlur={commitScrub}
-          />
+          <div
+            className="lunac-music__progress-wrap"
+            data-scrub={scrubPositionMs !== null ? "true" : "false"}
+          >
+            <input
+              className="lunac-music__progress"
+              aria-label="播放进度"
+              type="range"
+              min={0}
+              max={Math.max(1, durationMs)}
+              value={Math.min(
+                scrubPositionMs ?? playbackState.positionMs,
+                Math.max(1, durationMs),
+              )}
+              onChange={(event) => setScrubPositionMs(Number(event.target.value))}
+              onPointerUp={commitScrub}
+              onPointerCancel={commitScrub}
+              onKeyUp={commitScrub}
+              onBlur={commitScrub}
+            />
+          </div>
           <div className="lunac-music__now">
             <span
               className="lunac-music__now-cover"
@@ -2992,9 +3115,22 @@ export function MusicWindow({
           </div>
 
           <div className="lunac-music__aux">
-            <span className="lunac-music__volume-icon" aria-hidden="true">
-              <IconVolume />
-            </span>            <input
+            {/*
+              底栏只留「静音按钮 + 单音量滑块」：响度平衡由后端默认常开，不再
+              摆一排 关 / 标准 / 响亮 按钮。扬声器图标点一下静音并记住原音量，
+              再点一下恢复。
+            */}
+            <button
+              type="button"
+              className="lunac-music__volume-icon"
+              aria-label={playbackState.volume > 0 ? "静音" : "取消静音"}
+              aria-pressed={playbackState.volume <= 0}
+              data-muted={playbackState.volume <= 0 ? "true" : "false"}
+              onClick={toggleMute}
+            >
+              {playbackState.volume > 0 ? <IconVolume /> : <IconMute />}
+            </button>
+            <input
               className="lunac-music__volume"
               aria-label="音量"
               type="range"
@@ -3013,26 +3149,6 @@ export function MusicWindow({
             >
               <IconLyrics />
             </button>
-            <div
-              className="lunac-music__loudness"
-              role="group"
-              aria-label="响度统一"
-              data-lufs={trackLufs === null ? "" : Math.round(trackLufs)}
-            >
-              {LOUDNESS_MODES.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  className="lunac-music__loudness-btn"
-                  data-active={loudnessMode === item.id ? "true" : "false"}
-                  aria-pressed={loudnessMode === item.id}
-                  title={item.id === "off" ? "响度统一：关" : `${item.label} ${LOUDNESS_TARGETS[item.id]} LUFS`}
-                  onClick={() => changeLoudnessMode(item.id)}
-                >
-                  {item.label}
-                </button>
-              ))}
-            </div>
             <button
               type="button"
               className="lunac-music__ctl"

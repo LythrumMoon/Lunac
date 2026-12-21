@@ -48,9 +48,10 @@ const WEBM_AUDIO_KEEP: usize = 20;
 /// 音乐响度前级增益的出厂值（`1.0` = 不额外提噪）。
 const DEFAULT_LOUDNESS_GAIN: f32 = 1.0;
 const DEFAULT_LOUDNESS_GAIN_BITS: u32 = DEFAULT_LOUDNESS_GAIN.to_bits();
-/// 响度前级增益的允许范围（`-12 dB` … `+9.5 dB`）：再大只会把素材全部推进限幅器。
+/// 响度前级增益的允许范围（`-12 dB` … `+12 dB`）：+12 dB 上限让原本很小声的素材
+/// 在 100% 音量下也能听清；再大只会把素材全部推进限幅器。
 const LOUDNESS_GAIN_MIN: f32 = 0.25;
-const LOUDNESS_GAIN_MAX: f32 = 3.0;
+const LOUDNESS_GAIN_MAX: f32 = 4.0;
 /// `-1 dBTP` 项（`10^(-1/20) = 0.89125`）：软限幅的上顶，绝不超出这个峰值。
 const SOFT_LIMIT_CEILING: f32 = 0.89125;
 
@@ -69,7 +70,7 @@ pub fn default_volume() -> f32 {
     DEFAULT_VOLUME
 }
 
-/// 响度前级增益（`0.25..=3.0`，原子量存位模式）。与用户音量滑块**独立相乘**。
+/// 响度前级增益（`0.25..=4.0`，原子量存位模式）。与用户音量滑块**独立相乘**。
 static LOUDNESS_GAIN: AtomicU32 = AtomicU32::new(DEFAULT_LOUDNESS_GAIN_BITS);
 
 fn loudness_gain() -> f32 {
@@ -489,7 +490,7 @@ impl<S: Source> Source for TuningSource<S> {
 /// 改动调音链的测量口径），所以增益自己写一层 `Source`，不用 `Player::set_volume`
 ///（那个是纯乘、满档 ×2.0 会硬削波）。
 ///
-/// Music-1：`volume`（0.0..=1.0 滑块）与 `loudness_gain`（0.25..=3.0）独立相乘，
+/// Music-1：`volume`（0.0..=1.0 滑块）与 `loudness_gain`（0.25..=4.0）独立相乘，
 /// 后者不再被 `min(1.0)` 砍平。每个样本重读两个原子量 ⇒ 改响度即时生效。
 struct SoftLimitSource<S: Source> {
     inner: S,

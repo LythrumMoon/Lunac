@@ -27,7 +27,11 @@ import {
   normalizeTuningMeter,
   normalizeTuningState,
   readDaemonTextFile,
+  summarizeEapoText,
+  summarizeFrText,
   useTuningApi,
+  type EapoSummary,
+  type FrFileSummary,
 } from "../../api/tuningClient";
 import { loadDaemonPickerEntries } from "../../api/daemonBridge";
 import {
@@ -213,6 +217,51 @@ export interface TuningPreset {
   id?: string;
   name: string;
   builtin?: boolean;
+}
+
+/**
+ * 右上角引擎徽标：只有后端真的报上来的采样率 / 声道数才显示，取不到就是 `—`。
+ *
+ * 以前这里把「没量到」写成 `48.0 kHz · 2 ch`，看上去像实测值，用户按它选缓冲
+ * 或排障就会被骗。
+ */
+export function formatEngineFormat(sampleRate?: number | null, channels?: number | null): string {
+  const rate =
+    typeof sampleRate === "number" && Number.isFinite(sampleRate) && sampleRate > 0
+      ? sampleRate
+      : null;
+  const count =
+    typeof channels === "number" && Number.isFinite(channels) && channels > 0
+      ? Math.round(channels)
+      : null;
+  const parts: string[] = [];
+  if (rate !== null) {
+    parts.push(`${(rate / 1_000).toFixed(1)} kHz`);
+  }
+  if (count !== null) {
+    parts.push(`${count} ch`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : "—";
+}
+
+/**
+ * 输出设备名的友好展示名。
+ *
+ * 底层设备 ID / 名称保持原样（`device.id` 仍然是 daemon 认的那个字符串），这里
+ * 只做显示层的别名：16 声道虚拟声卡写成「Lunac 虚拟声卡（16ch）」，用户不必
+ * 在系统里认出 `CABLE-16ch` 这种驱动内部名。
+ */
+export function friendlyDeviceName(name: string | null | undefined): string {
+  const raw = typeof name === "string" ? name.trim() : "";
+  if (!raw) {
+    return "";
+  }
+  const lower = raw.toLowerCase();
+  const isCable = lower.includes("cable") || lower.includes("vb-audio");
+  if (isCable && /16\s*ch|16ch|cable-16/i.test(raw)) {
+    return "Lunac 虚拟声卡（16ch）";
+  }
+  return raw;
 }
 
 export interface TuningProbe {
@@ -813,6 +862,10 @@ export function ResponseGraph({
   const [showRawFr, setShowRawFr] = useState(true);
   const [showEqCurve, setShowEqCurve] = useState(true);
   const [showPredicted, setShowPredicted] = useState(true);
+  const [frSummary, setFrSummary] = useState<FrFileSummary | null>(null);
+  const [frDragOver, setFrDragOver] = useState(false);
+  const [frNotice, setFrNotice] = useState<string | null>(null);
+  const frInputRef = useRef<HTMLInputElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
 
   const sampleRate = backend?.sampleRate ?? probe?.sampleRate ?? 48_000;
@@ -902,6 +955,9 @@ export function ResponseGraph({
     }
     setFrBusy(true);
     setFrError(null);
+    setFrNotice(null);
+    const parsed = summarizeFrText(trimmed);
+    setFrSummary(parsed.count > 0 ? parsed : null);
     onPredictFrCurve(trimmed, includePreamp, includeShelves)
       .then((next) => {
         if (next.length === 0) {
@@ -915,9 +971,29 @@ export function ResponseGraph({
       .finally(() => setFrBusy(false));
   };
 
+  /** 拖进来的 / 选中的耳机 FR 文件：先读文本，再交给预测与摘要。 */
+  const loadFrFile = async (file: File | null) => {
+    setFrNotice(null);
+    if (!file) {
+      return;
+    }
+    if (!hasAcceptedExtension(file.name)) {
+      setFrNotice(EAPO_FILE_REJECT);
+      return;
+    }
+    try {
+      const text = await file.text();
+      setFrBusy(false);
+      loadFrText(text, file.name);
+    } catch {
+      setFrNotice("读取文件失败，请重试");
+    }
+  };
+
   const readPickedFr = async (path: string) => {
     setFrBusy(true);
     setFrError(null);
+    setFrNotice(null);
     try {
       const text = await readDaemonTextFile(path);
       setFrBusy(false);
@@ -939,7 +1015,9 @@ export function ResponseGraph({
         .catch(() => setFrError("读取文件失败"));
       return;
     }
-    setPickerOpen(true);
+    // 走浏览器自己的文件选择器：WebView2 里原生打开对话框只在 ≤ 2 层手势内
+    // 才可靠，所以次级 fallback 才轮到 daemon 目录列表。
+    frInputRef.current?.click();
   };
 
   return (
@@ -967,6 +1045,18 @@ export function ResponseGraph({
         </header>
 
         <div className="lunac-tuning__graph-tools">
+          <input
+            ref={frInputRef}
+            className="lunac-tuning__file-input"
+            type="file"
+            aria-label="选择耳机 FR 文件"
+            accept={EAPO_ACCEPT}
+            onChange={(event) => {
+              const file = event.target.files?.[0] ?? null;
+              event.target.value = "";
+              void loadFrFile(file);
+            }}
+          />
           <button
             type="button"
             className="lunac-tuning__mini-button"
@@ -976,6 +1066,13 @@ export function ResponseGraph({
           >
             {frBusy ? "解析中" : "导入耳机 FR"}
           </button>
+          {frSummary ? (
+            <span className="lunac-tuning__effect-hint" data-testid="tuning-fr-summary">
+              {`${frSummary.count} 点 · ${Math.round(frSummary.minFreqHz ?? 0)} - ${Math.round(
+                frSummary.maxFreqHz ?? 0,
+              )} Hz`}
+            </span>
+          ) : null}
           {frLoaded ? (
             <button
               type="button"
@@ -985,6 +1082,8 @@ export function ResponseGraph({
                 setFrPoints([]);
                 setFrName("");
                 setFrError(null);
+                setFrNotice(null);
+                setFrSummary(null);
               }}
             >
               清除 FR
@@ -1029,6 +1128,56 @@ export function ResponseGraph({
               {frError}
             </span>
           ) : null}
+          {frNotice ? (
+            <span className="lunac-tuning__graph-error" role="status">
+              {frNotice}
+            </span>
+          ) : null}
+        </div>
+
+        <div
+          className="lunac-tuning__dropzone"
+          data-drag={frDragOver ? "true" : "false"}
+          onDragOver={(event) => {
+            event.preventDefault();
+            setFrDragOver(true);
+          }}
+          onDragLeave={() => setFrDragOver(false)}
+          onDrop={(event) => {
+            event.preventDefault();
+            setFrDragOver(false);
+            void loadFrFile(event.dataTransfer?.files?.[0] ?? null);
+          }}
+        >
+          <span className="lunac-tuning__dropzone-hint">
+            {frSummary
+              ? `${frSummary.count} 个频响点，可直接替换文件`
+              : "把耳机 FR 文件（.txt / .csv / .fr）拖到这里"}
+          </span>
+          {frSummary && frSummary.preview.length > 0 ? (
+            <div
+              className="lunac-tuning__eapo-table lunac-tuning__eapo-table--fr"
+              role="table"
+              aria-label="FR 频响点预览"
+            >
+              <div className="lunac-tuning__eapo-row lunac-tuning__eapo-row--head" role="row">
+                <span role="columnheader">#</span>
+                <span role="columnheader">频点</span>
+                <span role="columnheader">偏差</span>
+              </div>
+              {frSummary.preview.map((point, index) => (
+                <div
+                  className="lunac-tuning__eapo-row"
+                  role="row"
+                  key={`${index}:${point.freqHz}`}
+                >
+                  <span role="cell">{index + 1}</span>
+                  <span role="cell">{`${point.freqHz} Hz`}</span>
+                  <span role="cell">{`${point.db > 0 ? "+" : ""}${point.db.toFixed(2)} dB`}</span>
+                </div>
+              ))}
+            </div>
+          ) : null}
         </div>
 
         <div className="lunac-tuning__graph-body">
@@ -1041,12 +1190,14 @@ export function ResponseGraph({
             data-testid="tuning-response-graph"
           >
             <defs>
-              <linearGradient id="lunac-tuning-curve" x1="0%" y1="0%" x2="100%" y2="0%">
+              {/* SVG id 刻意不带 `lunac-` 前缀（同 MusicWindow 的约定）：它们不是
+                  CSS 类名，静态检查会把它当成「写了类名却没写样式」的钩子。 */}
+              <linearGradient id="tuning-curve-grad" x1="0%" y1="0%" x2="100%" y2="0%">
                 <stop offset="0%" stopColor="var(--lunac-tuning-slate)" />
                 <stop offset="55%" stopColor="var(--lunac-tuning-silver)" />
                 <stop offset="100%" stopColor="var(--lunac-tuning-slate-light)" />
               </linearGradient>
-              <filter id="lunac-tuning-glow" x="-20%" y="-40%" width="140%" height="180%">
+              <filter id="tuning-curve-glow" x="-20%" y="-40%" width="140%" height="180%">
                 <feGaussianBlur stdDeviation="3" result="blur" />
                 <feMerge>
                   <feMergeNode in="blur" />
@@ -1111,7 +1262,7 @@ export function ResponseGraph({
             <path
               d={graphPath(points)}
               className="lunac-tuning__graph-curve"
-              filter="url(#lunac-tuning-glow)"
+              filter="url(#tuning-curve-glow)"
             />
 
             {frLoaded && showRawFr ? (
@@ -1703,6 +1854,66 @@ interface EapoPanelProps {
   onClose: () => void;
 }
 
+/** 文件选择器接受的扩展名：Equalizer APO / AutoEQ / REW 导出的都是纯文本。 */
+const EAPO_ACCEPT = ".txt,.csv,.fr,text/plain";
+
+const EAPO_FILE_REJECT = "只支持 .txt / .csv / .fr 文本文件";
+const EAPO_FILE_EMPTY = "文件是空的，换一个 EAPO 配置文件";
+
+function hasAcceptedExtension(name: string): boolean {
+  return /\.(txt|csv|fr)$/i.test(name.trim());
+}
+
+/** EAPO 文件 / 导出文本的结构化摘要：总增益 + 频段数 + 每条 Filter 的预览表。 */
+function EapoSummaryTable({ summary }: { summary: EapoSummary }) {
+  const count = summary.filters.length;
+  return (
+    <div className="lunac-tuning__eapo-summary" data-testid="tuning-eapo-summary">
+      <div className="lunac-tuning__eapo-summary-head">
+        <span>{`前置增益 ${signed(summary.preampDb, 1, " dB")}`}</span>
+        <span>{`频段 ${count}`}</span>
+      </div>
+      {count === 0 ? (
+        <span className="lunac-tuning__effect-hint">还没有解析到 Filter 行</span>
+      ) : (
+        <div className="lunac-tuning__eapo-table" role="table" aria-label="EAPO 频段预览">
+          <div className="lunac-tuning__eapo-row lunac-tuning__eapo-row--head" role="row">
+            <span role="columnheader">#</span>
+            <span role="columnheader">类型</span>
+            <span role="columnheader">频点</span>
+            <span role="columnheader">增益</span>
+            <span role="columnheader">Q</span>
+          </div>
+          {summary.filters.map((filter, index) => (
+            <div
+              className="lunac-tuning__eapo-row"
+              role="row"
+              key={`${index}:${filter.kind}:${filter.freqHz ?? ""}`}
+              data-on={filter.on ? "true" : "false"}
+            >
+              <span role="cell">{index + 1}</span>
+              <span role="cell">{filter.kind || "—"}</span>
+              <span role="cell">
+                {filter.freqHz === null ? "—" : `${filter.freqHz} Hz`}
+              </span>
+              <span role="cell">{signed(filter.gainDb, 1, " dB")}</span>
+              <span role="cell">{filter.q === null ? "—" : filter.q.toFixed(2)}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function signed(value: number | null, digits = 1, unit = ""): string {
+  if (value === null || !Number.isFinite(value)) {
+    return "—";
+  }
+  const fixed = value.toFixed(digits);
+  return `${value > 0 ? "+" : ""}${fixed}${unit}`;
+}
+
 function EapoPanel({
   mode,
   api,
@@ -1716,8 +1927,57 @@ function EapoPanel({
   onClose,
 }: EapoPanelProps) {
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const [saveState, setSaveState] = useState<"idle" | "saved" | "failed">("idle");
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [fileName, setFileName] = useState("");
+  const [dragOver, setDragOver] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const canImport = mode === "import" && Boolean(api?.importEapo) && !busy;
   const canExport = mode === "export" && Boolean(api?.exportEapo);
+  const summary = useMemo<EapoSummary>(
+    () => summarizeEapoText(mode === "export" ? result : draft),
+    [mode, result, draft],
+  );
+
+  const loadFile = (file: File | null | undefined) => {
+    setLocalError(null);
+    if (!file) {
+      return;
+    }
+    if (!hasAcceptedExtension(file.name)) {
+      setLocalError(EAPO_FILE_REJECT);
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const text = typeof reader.result === "string" ? reader.result : "";
+      if (!text.trim()) {
+        setLocalError(EAPO_FILE_EMPTY);
+        return;
+      }
+      setFileName(file.name);
+      onDraftChange(text);
+    };
+    reader.onerror = () => setLocalError(EAPO_FILE_REJECT);
+    reader.readAsText(file);
+  };
+
+  const saveText = () => {
+    try {
+      const blob = new Blob([result], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = "eapo-tuning.txt";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      setSaveState("saved");
+    } catch {
+      setSaveState("failed");
+    }
+  };
 
   const copyText = () => {
     const clipboard = typeof navigator === "undefined" ? undefined : navigator.clipboard;
@@ -1733,6 +1993,8 @@ function EapoPanel({
       })
       .catch(() => setCopyState("failed"));
   };
+
+  const shownError = localError ?? error;
 
   return (
     <div className="lunac-tuning__overlay" role="dialog" aria-modal="true" aria-label="EAPO 导入导出">
@@ -1757,17 +2019,63 @@ function EapoPanel({
 
         {mode === "import" ? (
           <>
-            <textarea
-              className="lunac-tuning__eapo-text"
-              aria-label="EAPO 文本"
-              spellCheck={false}
-              placeholder={"Preamp: -6.0 dB\nFilter: ON PK Fc 105 Hz Gain 3.0 dB Q 0.70"}
-              value={draft}
-              onChange={(event) => onDraftChange(event.target.value)}
-            />
+            <div
+              className="lunac-tuning__dropzone"
+              data-drag={dragOver ? "true" : "false"}
+              onDragOver={(event) => {
+                event.preventDefault();
+                setDragOver(true);
+              }}
+              onDragLeave={() => setDragOver(false)}
+              onDrop={(event) => {
+                event.preventDefault();
+                setDragOver(false);
+                loadFile(event.dataTransfer?.files?.[0]);
+              }}
+            >
+              <input
+                ref={fileInputRef}
+                className="lunac-tuning__file-input"
+                type="file"
+                aria-label="选择 EAPO 文件"
+                accept={EAPO_ACCEPT}
+                onChange={(event) => {
+                  loadFile(event.target.files?.[0]);
+                  // 同一个文件连续选两次也要触发一次 onChange。
+                  event.target.value = "";
+                }}
+              />
+              <button
+                type="button"
+                className="lunac-tuning__glass-button"
+                aria-label="选择 EAPO 文件"
+                disabled={!canImport}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                选择文件
+              </button>
+              <span className="lunac-tuning__dropzone-hint">
+                {fileName ? `已选：${fileName}` : "把 .txt / .csv / .fr 拖到这里，或点击选择"}
+              </span>
+            </div>
+
+            <EapoSummaryTable summary={summary} />
+
+            <details className="lunac-tuning__eapo-raw">
+              <summary>查看原始文本</summary>
+              <textarea
+                className="lunac-tuning__eapo-text"
+                aria-label="EAPO 文本"
+                spellCheck={false}
+                placeholder={"Preamp: -6.0 dB\nFilter: ON PK Fc 105 Hz Gain 3.0 dB Q 0.70"}
+                value={draft}
+                onChange={(event) => onDraftChange(event.target.value)}
+              />
+            </details>
+
             <div className="lunac-tuning__eapo-actions">
               <span className="lunac-tuning__effect-hint">
-                {canImport ? "支持 Equalizer APO 与 AutoEQ 导出的 .txt" : "当前引擎未连接，导入不可用"}
+                {canImport ? "支持 Equalizer APO 与 AutoEQ 导出的文本文件" : "当前引擎未连接，导入不可用"}
               </span>
               <span className="lunac-tuning__spacer" />
               <button
@@ -1792,22 +2100,32 @@ function EapoPanel({
           </>
         ) : (
           <>
-            <textarea
-              className="lunac-tuning__eapo-text"
-              aria-label="EAPO 导出文本"
-              spellCheck={false}
-              readOnly
-              value={result}
-            />
+            <EapoSummaryTable summary={summary} />
+
+            <details className="lunac-tuning__eapo-raw">
+              <summary>查看原始文本</summary>
+              <textarea
+                className="lunac-tuning__eapo-text"
+                aria-label="EAPO 导出文本"
+                spellCheck={false}
+                readOnly
+                value={result}
+              />
+            </details>
+
             <div className="lunac-tuning__eapo-actions">
               <span className="lunac-tuning__effect-hint">
-                {copyState === "copied"
-                  ? "已复制到剪贴板"
-                  : copyState === "failed"
-                    ? "剪贴板不可用，请手动选择文本"
-                    : canExport
-                      ? "双击全选后可粘贴到 Equalizer APO 配置"
-                      : "当前引擎未连接，导出不可用"}
+                {saveState === "saved"
+                  ? "已保存为 eapo-tuning.txt"
+                  : saveState === "failed"
+                    ? "保存失败，请复制文本手动保存"
+                    : copyState === "copied"
+                      ? "已复制到剪贴板"
+                      : copyState === "failed"
+                        ? "剪贴板不可用，可先保存成文件"
+                        : canExport
+                          ? "可直接保存标准 .txt 粘贴进 Equalizer APO 配置"
+                          : "当前引擎未连接，导出不可用"}
               </span>
               <span className="lunac-tuning__spacer" />
               <button
@@ -1820,7 +2138,7 @@ function EapoPanel({
               </button>
               <button
                 type="button"
-                className="lunac-tuning__glass-button lunac-tuning__glass-button--accent"
+                className="lunac-tuning__mini-button"
                 aria-label="复制文本"
                 data-testid="tuning-eapo-copy"
                 disabled={!result}
@@ -1828,13 +2146,23 @@ function EapoPanel({
               >
                 {copyState === "copied" ? "已复制" : "复制文本"}
               </button>
+              <button
+                type="button"
+                className="lunac-tuning__glass-button lunac-tuning__glass-button--accent"
+                aria-label="保存 EAPO 文件"
+                data-testid="tuning-eapo-download"
+                disabled={!result}
+                onClick={saveText}
+              >
+                {saveState === "saved" ? "已保存" : "保存为 .txt"}
+              </button>
             </div>
           </>
         )}
 
-        {error ? (
+        {shownError ? (
           <span className="lunac-tuning__eapo-error" data-testid="tuning-eapo-error">
-            {error}
+            {shownError}
           </span>
         ) : null}
       </section>
@@ -2108,6 +2436,36 @@ export function TuningWindow({
     };
   }, [activeApi]);
 
+  /**
+   * 窗口重新获得焦点时重探一次真实流格式：用户可能在系统声音面板里换了
+   * 输出设备 / 采样率，也可能刚把 VB-Cable 装上。取不到就什么都不改（前端
+   * 落回 `—`），绝不补一个假值。
+   */
+  useEffect(() => {
+    const client = audioApiRef.current;
+    if (!client?.getGlobalStatus) {
+      return;
+    }
+    let cancelled = false;
+    const reprobe = () => {
+      void client
+        .getGlobalStatus?.()
+        .then((status) => {
+          if (cancelled || !status) {
+            return;
+          }
+          setGlobalStatus(status);
+          audioModeRef.current = status.mode;
+        })
+        .catch(() => {});
+    };
+    window.addEventListener("focus", reprobe);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", reprobe);
+    };
+  }, [activeApi]);
+
   useEffect(() => {
     if (!graphOpen || filePicker) {
       return;
@@ -2355,6 +2713,25 @@ export function TuningWindow({
       });
   };
 
+  /**
+   * 切设备 / 切模式后重新探测一次真实流格式：`sampleRate` / `channels` 只有
+   * daemon 报上来才算数（取不到就显示 `—`）。
+   */
+  const reprobeGlobalFormat = () => {
+    const client = audioApiRef.current;
+    if (!client?.getGlobalStatus) {
+      return;
+    }
+    void client
+      .getGlobalStatus()
+      .then((status) => {
+        if (status) {
+          setGlobalStatus(status);
+        }
+      })
+      .catch(() => {});
+  };
+
   /** Physical output device / buffer profile switches inside global mode. */
   const switchGlobalOutput = (
     outputDevice?: string,
@@ -2382,6 +2759,8 @@ export function TuningWindow({
         setGlobalStatus(next);
         setAudioMode(next.mode);
         audioModeRef.current = next.mode;
+        // 换设备 / 换缓冲档会改变真实流格式：再探一次 daemon 报上来的采样率。
+        reprobeGlobalFormat();
       })
       .catch(() => {});
   };
@@ -2698,10 +3077,16 @@ export function TuningWindow({
   };
 
   const engineLabel = useMemo(() => {
-    const sampleRate = backendResponse?.sampleRate ?? probe?.sampleRate ?? 48_000;
-    const channels = backendResponse?.channels ?? probe?.channels ?? 2;
-    return `${(sampleRate / 1_000).toFixed(1)} kHz · ${channels} ch`;
-  }, [backendResponse, probe]);
+    // 只信后端 / 探针报上来的真实值：全局模式下优先用 daemon 回传的实际流格式，
+    // 取不到就显示 `—`（`formatEngineFormat` 负责），不再假造 48 kHz / 2 ch。
+    const sampleRate =
+      globalStatus?.outputSampleRate ||
+      globalStatus?.inputSampleRate ||
+      backendResponse?.sampleRate ||
+      probe?.sampleRate;
+    const channels = backendResponse?.channels ?? probe?.channels;
+    return formatEngineFormat(sampleRate, channels);
+  }, [backendResponse, probe, globalStatus]);
 
   const statusLabel =
     status === "online" ? "实时" : status === "loading" ? "连接中" : "离线预览";
@@ -2757,9 +3142,9 @@ export function TuningWindow({
             key={tab.id}
             type="button"
             role="tab"
-            id={`lunac-tuning-subtab-${tab.id}`}
+            id={`tuning-subtab-${tab.id}`}
             aria-selected={subTab === tab.id}
-            aria-controls={`lunac-tuning-subpanel-${tab.id}`}
+            aria-controls={`tuning-subpanel-${tab.id}`}
             className="lunac-tuning__subtab"
             data-active={subTab === tab.id ? "true" : "false"}
             data-testid={`tuning-subtab-${tab.id}`}
@@ -2807,7 +3192,7 @@ export function TuningWindow({
         </div>
         <span className="lunac-tuning__mode-hint" data-testid="tuning-mode-hint">
           {audioMode === "global"
-            ? `系统全局 · ${globalStatus?.cableOutputName ?? "VB-Cable 路由"}`
+            ? `系统全局 · ${friendlyDeviceName(globalStatus?.cableOutputName) || "VB-Cable 路由"}`
             : "Lunac 播放器 · 内部 DSP"}
         </span>
         {audioMode === "global" && (globalStatus?.outputDevices.length ?? 0) > 0 ? (
@@ -2834,7 +3219,7 @@ export function TuningWindow({
                   <path d="M16.5 9a4 4 0 0 1 0 6" />
                 </svg>
                 <span className="lunac-tuning__device-name">
-                  {selectedDevice?.name ?? "选择输出设备"}
+                  {friendlyDeviceName(selectedDevice?.name) || "选择输出设备"}
                 </span>
                 <svg
                   viewBox="0 0 24 24"
@@ -2876,7 +3261,7 @@ export function TuningWindow({
                         <path d="M4 9.5h3l4.5-3.5v12L7 14.5H4z" />
                         <path d="M16.5 9a4 4 0 0 1 0 6" />
                       </svg>
-                      <span>{device.name}</span>
+                      <span>{friendlyDeviceName(device.name)}</span>
                       {device.isDefault ? (
                         <em className="lunac-tuning__device-tag">默认</em>
                       ) : null}
@@ -3317,8 +3702,8 @@ export function TuningWindow({
         <div
           className="lunac-tuning__subpanel"
           role="tabpanel"
-          id="lunac-tuning-subpanel-spatial"
-          aria-labelledby="lunac-tuning-subtab-spatial"
+          id="tuning-subpanel-spatial"
+          aria-labelledby="tuning-subtab-spatial"
         >
           <SpatialAudioPane api={activeStudioApi} />
         </div>
@@ -3328,8 +3713,8 @@ export function TuningWindow({
         <div
           className="lunac-tuning__subpanel"
           role="tabpanel"
-          id="lunac-tuning-subpanel-mic"
-          aria-labelledby="lunac-tuning-subtab-mic"
+          id="tuning-subpanel-mic"
+          aria-labelledby="tuning-subtab-mic"
         >
           <MicVoiceprintPane
             api={activeStudioApi}
@@ -3342,8 +3727,8 @@ export function TuningWindow({
         <div
           className="lunac-tuning__subpanel"
           role="tabpanel"
-          id="lunac-tuning-subpanel-soundboard"
-          aria-labelledby="lunac-tuning-subtab-soundboard"
+          id="tuning-subpanel-soundboard"
+          aria-labelledby="tuning-subtab-soundboard"
         >
           <SoundboardVoiceFxPane api={activeStudioApi} />
         </div>

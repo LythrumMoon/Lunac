@@ -1511,7 +1511,7 @@
 
 .lunac-tuning__graph-curve {
   fill: none;
-  stroke: url(#lunac-tuning-curve);
+  stroke: url(#tuning-curve-grad);
   stroke-width: 2.2;
   stroke-linecap: round;
   stroke-linejoin: round;
@@ -2055,6 +2055,102 @@
 .lunac-tuning__eapo-error {
   color: #e0a9a9;
   font-size: 10px;
+}
+
+/* File-based EAPO / FR import-export -------------------------------- */
+
+/* 原生 file input 要被代码点开，但绝不占版面。 */
+.lunac-tuning__file-input {
+  display: none;
+}
+
+.lunac-tuning__dropzone {
+  display: flex;
+  min-height: 54px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px dashed var(--lunac-tuning-line-strong);
+  border-radius: 10px;
+  background: var(--lunac-tuning-obsidian-deep);
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.lunac-tuning__dropzone[data-drag="true"] {
+  border-color: var(--lunac-tuning-slate-light);
+  background: rgba(155, 176, 199, 0.14);
+}
+
+.lunac-tuning__dropzone-hint {
+  color: rgba(220, 226, 234, 0.7);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.lunac-tuning__eapo-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+}
+
+.lunac-tuning__eapo-summary-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--lunac-tuning-silver);
+  font-size: 11px;
+}
+
+.lunac-tuning__eapo-table {
+  display: flex;
+  max-height: 168px;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.lunac-tuning__eapo-row {
+  display: grid;
+  grid-template-columns: 24px 56px 1fr 1fr 60px;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: rgba(8, 11, 16, 0.42);
+  color: rgba(232, 238, 245, 0.82);
+  font-family: "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
+  font-size: 10.5px;
+}
+
+.lunac-tuning__eapo-row--head {
+  background: transparent;
+  color: rgba(220, 226, 234, 0.5);
+  font-size: 9.5px;
+  letter-spacing: 0.04em;
+}
+
+.lunac-tuning__eapo-row[data-on="false"] {
+  opacity: 0.45;
+}
+
+/* FR 预览表只有三列（# / 频点 / 偏差）。 */
+.lunac-tuning__eapo-table--fr .lunac-tuning__eapo-row {
+  grid-template-columns: 24px 1fr 1fr;
+}
+
+/* 原文只作兜底：默认收起，需要时才展开核对。 */
+.lunac-tuning__eapo-raw summary {
+  color: rgba(220, 226, 234, 0.6);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.lunac-tuning__eapo-raw .lunac-tuning__eapo-text {
+  min-height: 120px;
+  margin-top: 6px;
 }
 
 /* Responsive -------------------------------------------------------- */

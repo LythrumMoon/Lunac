@@ -290,28 +290,49 @@ fn probe_devices() -> DeviceProbe {
     }
 }
 
-/// `cable input` 优先，其次任意 VB-Audio 播放端点。
+/// 名称里是不是 16 声道那版虚拟声卡（`CABLE-16ch` / `CABLE Input-16ch`）。
+///
+/// 同一台机器上可能同时装了普通 `CABLE` 与 16 声道包：16 声道版能满足多声道
+/// 声场，所以优先选它。
+pub fn is_vbcable_16ch(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.contains("16ch") || lower.contains("16-ch") || lower.contains("16 ch")
+}
+
+/// `cable input` 优先（16 声道版再优先一档），其次任意 VB-Audio 播放端点。
 fn pick_cable_playback(outputs: &[DeviceEntry]) -> Option<&DeviceEntry> {
     outputs
         .iter()
         .find(|entry| {
-            entry
-                .name
-                .to_ascii_lowercase()
-                .contains("cable input")
+            let lower = entry.name.to_ascii_lowercase();
+            lower.contains("cable input") && is_vbcable_16ch(&entry.name)
+        })
+        .or_else(|| {
+            outputs.iter().find(|entry| {
+                entry
+                    .name
+                    .to_ascii_lowercase()
+                    .contains("cable input")
+            })
         })
         .or_else(|| outputs.iter().find(|entry| is_vbcable_output(&entry.name)))
 }
 
-/// `cable output` 优先，其次任意 VB-Audio 录音端点。
+/// `cable output` 优先（16 声道版再优先一档），其次任意 VB-Audio 录音端点。
 fn pick_cable_capture(inputs: &[DeviceEntry]) -> Option<&DeviceEntry> {
     inputs
         .iter()
         .find(|entry| {
-            entry
-                .name
-                .to_ascii_lowercase()
-                .contains("cable output")
+            let lower = entry.name.to_ascii_lowercase();
+            lower.contains("cable output") && is_vbcable_16ch(&entry.name)
+        })
+        .or_else(|| {
+            inputs.iter().find(|entry| {
+                entry
+                    .name
+                    .to_ascii_lowercase()
+                    .contains("cable output")
+            })
         })
         .or_else(|| inputs.iter().find(|entry| is_vbcable_input(&entry.name)))
 }
@@ -1953,6 +1974,30 @@ mod tests {
         assert!(is_vbcable_input("cable OUTPUT"));
         assert!(is_vbcable_input("Voicemeeter Out B1 (VB-Audio VoiceMeeter VAIO)"));
         assert!(!is_vbcable_input("Microphone (Realtek High Definition Audio)"));
+    }
+
+    #[test]
+    fn vbcable_16ch_is_detected_and_preferred() {
+        assert!(is_vbcable_16ch("CABLE-16ch"));
+        assert!(is_vbcable_16ch("CABLE Input (VB-Audio Virtual Cable, 16ch)"));
+        assert!(!is_vbcable_16ch("CABLE Input (VB-Audio Virtual Cable)"));
+
+        // 同一台机器同时装了普通 CABLE 与 16 声道包时，16 声道版必须胜出。
+        let names = [
+            "CABLE Input (VB-Audio Virtual Cable)",
+            "CABLE Input-16ch (VB-Audio Virtual Cable)",
+        ];
+        let picked = names
+            .iter()
+            .copied()
+            .find(|name| name.to_ascii_lowercase().contains("cable input") && is_vbcable_16ch(name))
+            .or_else(|| {
+                names
+                    .iter()
+                    .copied()
+                    .find(|name| name.to_ascii_lowercase().contains("cable input"))
+            });
+        assert_eq!(picked, Some("CABLE Input-16ch (VB-Audio Virtual Cable)"));
     }
 
     #[test]

@@ -1058,13 +1058,22 @@
   z-index: 8;
 }
 
-.lunac-music__progress {
+/* 进度条热区：16px 的透明点击层包住 2px 轨道，悬停 / 拖拽时轨道加粗并亮出
+   圆形滑块。以前整条只有 2px 高，鼠标得对准像素才拖得动。 */
+.lunac-music__progress-wrap {
   position: absolute;
   left: 26px;
   right: 26px;
-  top: -1px;
-  width: auto;
-  height: 2px;
+  top: -8px;
+  display: flex;
+  height: 16px;
+  align-items: center;
+  z-index: 2;
+}
+
+.lunac-music__progress {
+  width: 100%;
+  height: 16px;
   margin: 0;
   padding: 0;
   appearance: none;
@@ -1074,44 +1083,72 @@
 }
 
 .lunac-music__progress::-webkit-slider-runnable-track {
-  height: 2px;
-  border-radius: 2px;
+  height: 3px;
+  border-radius: 999px;
   background: linear-gradient(90deg, var(--lunac-music-primary), var(--lunac-music-text-faint) 55%, var(--lunac-music-text-bright));
+  box-shadow: 0 0 6px rgba(var(--lunac-music-ink-rgb), 0.18);
+  transition: height 120ms ease, box-shadow 120ms ease;
+}
+
+.lunac-music__progress-wrap:hover .lunac-music__progress::-webkit-slider-runnable-track,
+.lunac-music__progress-wrap[data-scrub="true"] .lunac-music__progress::-webkit-slider-runnable-track,
+.lunac-music__mini-progress:hover .lunac-music__progress::-webkit-slider-runnable-track,
+.lunac-music__mini-progress[data-scrub="true"] .lunac-music__progress::-webkit-slider-runnable-track,
+.lunac-music__progress:focus-visible::-webkit-slider-runnable-track {
+  height: 6px;
+  box-shadow: 0 0 12px rgba(var(--lunac-music-ink-rgb), 0.34);
 }
 
 .lunac-music__progress::-webkit-slider-thumb {
   -webkit-appearance: none;
-  width: 11px;
-  height: 11px;
+  width: 12px;
+  height: 12px;
   margin-top: -4.5px;
   border: 1px solid rgba(var(--lunac-music-ink-rgb), 0.7);
   border-radius: 50%;
   background: radial-gradient(circle at 35% 30%, var(--lunac-music-text-soft-6), var(--lunac-music-primary) 60%, var(--lunac-music-deep));
   opacity: 0;
-  transition: opacity 160ms ease;
+  transform: scale(0.8);
+  transition: opacity 140ms ease, transform 140ms ease;
 }
 
-.lunac-music__progress:hover::-webkit-slider-thumb,
+.lunac-music__progress-wrap:hover .lunac-music__progress::-webkit-slider-thumb,
+.lunac-music__progress-wrap[data-scrub="true"] .lunac-music__progress::-webkit-slider-thumb,
+.lunac-music__mini-progress:hover .lunac-music__progress::-webkit-slider-thumb,
+.lunac-music__mini-progress[data-scrub="true"] .lunac-music__progress::-webkit-slider-thumb,
 .lunac-music__progress:focus-visible::-webkit-slider-thumb {
   opacity: 1;
+  transform: scale(1);
 }
 
 .lunac-music__progress::-moz-range-track {
-  height: 2px;
-  border-radius: 2px;
+  height: 3px;
+  border-radius: 999px;
   background: linear-gradient(90deg, var(--lunac-music-primary), var(--lunac-music-text-faint) 55%, var(--lunac-music-text-bright));
+  transition: height 120ms ease;
+}
+
+.lunac-music__progress-wrap:hover .lunac-music__progress::-moz-range-track,
+.lunac-music__progress-wrap[data-scrub="true"] .lunac-music__progress::-moz-range-track,
+.lunac-music__mini-progress:hover .lunac-music__progress::-moz-range-track,
+.lunac-music__mini-progress[data-scrub="true"] .lunac-music__progress::-moz-range-track {
+  height: 6px;
 }
 
 .lunac-music__progress::-moz-range-thumb {
-  width: 11px;
-  height: 11px;
+  width: 12px;
+  height: 12px;
   border: 1px solid rgba(var(--lunac-music-ink-rgb), 0.7);
   border-radius: 50%;
   background: radial-gradient(circle at 35% 30%, var(--lunac-music-text-soft-6), var(--lunac-music-primary) 60%, var(--lunac-music-deep));
   opacity: 0;
+  transition: opacity 140ms ease;
 }
 
-.lunac-music__progress:hover::-moz-range-thumb {
+.lunac-music__progress-wrap:hover .lunac-music__progress::-moz-range-thumb,
+.lunac-music__progress-wrap[data-scrub="true"] .lunac-music__progress::-moz-range-thumb,
+.lunac-music__mini-progress:hover .lunac-music__progress::-moz-range-thumb,
+.lunac-music__mini-progress[data-scrub="true"] .lunac-music__progress::-moz-range-thumb {
   opacity: 1;
 }
 
@@ -1306,52 +1343,40 @@
 
 .lunac-music__volume-icon {
   display: inline-flex;
-  color: var(--lunac-music-text-faint);
-}
-
-.lunac-music__volume-icon .lunac-music__icon {
-  width: 14px;
-  height: 14px;
-}
-
-/* Loudness leveller: 关 / 标准 / 响亮, a segmented capsule on the vinyl palette */
-
-.lunac-music__loudness {
-  display: inline-flex;
   align-items: center;
-  gap: 1px;
-  padding: 2px;
-  border: 1px solid rgba(var(--lunac-music-primary-rgb), 0.26);
-  border-radius: 999px;
-  background: rgba(var(--lunac-music-slate-deep-rgb), 0.55);
-  box-shadow: inset 0 1px 0 rgba(var(--lunac-music-shadow-ink-rgb), 0.45);
-}
-
-.lunac-music__loudness-btn {
-  height: 20px;
-  padding: 0 8px;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
   border: 0;
-  border-radius: 999px;
+  border-radius: 50%;
   background: transparent;
-  color: var(--lunac-music-text-dim);
-  font-family: inherit;
-  font-size: 10.5px;
-  line-height: 1;
-  white-space: nowrap;
+  color: var(--lunac-music-text-faint);
   cursor: pointer;
-  transition: color 160ms ease, background 160ms ease, box-shadow 160ms ease;
+  transition: color 160ms ease, background 160ms ease;
 }
 
-.lunac-music__loudness-btn:hover {
-  color: var(--lunac-music-ink);
+.lunac-music__volume-icon:hover {
+  color: var(--lunac-music-text-bright);
   background: rgba(var(--lunac-music-primary-rgb), 0.14);
 }
 
-.lunac-music__loudness-btn[data-active="true"] {
-  background: rgba(var(--lunac-music-primary-rgb), 0.24);
-  color: var(--lunac-music-text-bright);
-  box-shadow: inset 0 0 0 1px rgba(var(--lunac-music-ink-rgb), 0.34);
+.lunac-music__volume-icon:focus-visible {
+  outline: 1px solid rgba(var(--lunac-music-ink-rgb), 0.6);
+  outline-offset: 2px;
 }
+
+.lunac-music__volume-icon[data-muted="true"] {
+  color: var(--lunac-music-text-dim);
+}
+
+.lunac-music__volume-icon .lunac-music__icon {
+  width: 15px;
+  height: 15px;
+}
+
+/* Loudness leveller: 档位切换按钮已撤下（自动平衡默认常开），底栏只留静音 +
+   单音量滑块，所以这里不再保留 .lunac-music__loudness* 的样式。 */
 
 /* Play queue popover ----------------------------------------------- */
 
@@ -1864,7 +1889,8 @@
   position: static;
   flex: 1;
   width: auto;
-  height: 2px;
+  /* 与 nowbar 同一条 16px 热区：小窗也拖得动，不再只有 2px。 */
+  height: 16px;
 }
 
 .lunac-music__mini-time {

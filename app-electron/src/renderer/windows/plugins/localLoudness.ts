@@ -30,6 +30,14 @@ export const LOUDNESS_MODES: ReadonlyArray<{ id: LoudnessMode; label: string }> 
 /** 档位持久化键（只存偏好，不落到 daemon 状态里）。 */
 export const LOUDNESS_STORAGE_KEY = "lunac.music.loudness";
 
+/**
+ * 自动响度平衡的默认档位：Spotify 式的 `-14 LUFS`。
+ *
+ * 底栏上的 关 / 标准 / 响亮 三档按钮已经撤掉（只留静音 + 单音量滑块），响度
+ * 平衡默认常开，很小声的文件在 100% 音量下也能听清。
+ */
+export const DEFAULT_LOUDNESS_MODE: LoudnessMode = "standard";
+
 /** 曲目响度缓存的持久化键。 */
 export const LOUDNESS_CACHE_KEY = "lunac.music.loudness.cache";
 
@@ -55,14 +63,16 @@ export function linearToDb(linear: number): number {
   return linear <= 0 ? -120 : 20 * Math.log10(linear);
 }
 
-/** 读取持久化的档位；读不到或值不合法时回落到「关」。 */
+/** 读取持久化的档位；读不到或值不合法时回落到默认档位（`standard`）。 */
 export function readLoudnessMode(storage?: Storage | null): LoudnessMode {
   const store = resolveStorage(storage);
   try {
     const raw = store?.getItem(LOUDNESS_STORAGE_KEY);
-    return raw === "standard" || raw === "loud" || raw === "off" ? raw : "off";
+    return raw === "standard" || raw === "loud" || raw === "off"
+      ? raw
+      : DEFAULT_LOUDNESS_MODE;
   } catch {
-    return "off";
+    return DEFAULT_LOUDNESS_MODE;
   }
 }
 
