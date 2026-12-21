@@ -649,7 +649,7 @@ export function LauncherWindow({
     }
     // Settings uses a fixed 580px height so switching categories never resizes the window.
     if (settingsOpen) {
-      void resize(580, launcherWidth);
+      void resize(680, Math.max(launcherWidth, 920));
       return;
     }
     const node = stageRef.current ?? rootRef.current;
@@ -1089,7 +1089,7 @@ export function LauncherWindow({
       ref={stageRef}
       className="lunac-launcher-stage"
       draggable={false}
-      style={{ width: totalWidth }}
+      style={{ width: "100%", height: "100%", maxWidth: "100%" }}
       data-settings={settingsOpen ? "true" : "false"}
       data-drawer={hasDrawer ? "true" : "false"}
       data-detailed={detailedSearch ? "true" : "false"}
@@ -1115,7 +1115,7 @@ export function LauncherWindow({
             leaveLauncher();
           }}
         />
-        <div className="lunac-launcher-main" style={{ width: launcherWidth }}>
+        <div className="lunac-launcher-main" style={{ width: hasDrawer ? "calc(100% - 240px)" : "100%", minWidth: 0, flex: 1 }}>
           {!settingsOpen ? (
             <CatMascot
               focused={inputFocused}
