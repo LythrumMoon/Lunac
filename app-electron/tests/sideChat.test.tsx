@@ -258,6 +258,27 @@ describe("SideChatDrawer", () => {
     expect(screen.queryByRole("button", { name: "跳回原主会话" })).toBeNull();
   });
 
+  it("reveals the full `@` quote summary on click / hover", () => {
+    const controller = new SideChatController({ sender: () => true });
+    render(<SideChatDrawer controller={controller} pending="把这段改短" />);
+    const chip = screen.getByTestId("side-chat-quote-chip");
+    // 默认只显示截断摘要，完整原文面板不存在。
+    expect(screen.queryByRole("dialog", { name: "引用原文" })).toBeNull();
+    expect(chip.getAttribute("data-open")).toBe("false");
+
+    fireEvent.click(screen.getByTestId("side-chat-quote-chip-body"));
+    const popover = screen.getByRole("dialog", { name: "引用原文" });
+    expect(popover.textContent).toContain("把这段改短");
+    expect(chip.getAttribute("data-open")).toBe("true");
+
+    fireEvent.mouseLeave(chip);
+    expect(screen.queryByRole("dialog", { name: "引用原文" })).toBeNull();
+    fireEvent.mouseEnter(chip);
+    expect(screen.getByRole("dialog", { name: "引用原文" })).toBeTruthy();
+    fireEvent.mouseLeave(chip);
+    expect(screen.queryByRole("dialog", { name: "引用原文" })).toBeNull();
+  });
+
   it("wires the icon sync toggle, round send/stop and the close `×`", () => {
     const onStop = vi.fn();
     const onSync = vi.fn();
@@ -417,6 +438,81 @@ describe("SideChatDrawer", () => {
     expect(filled.textContent).toContain("50.0k");
     expect(filled.textContent).toContain("25%");
     expect(filled.textContent).toContain("50.0k / 200k");
+  });
+
+  it("opens the usage popover above the 用量 capsule and closes it on Escape", () => {
+    const controller = new SideChatController({ sender: () => true });
+    controller.send("第一问");
+    render(
+      <SideChatDrawer
+        controller={controller}
+        models={[{ id: "m1", name: "模型甲" }]}
+        defaultModelId="m1"
+        usageTokens={12_000}
+        contextLimit={200_000}
+      />,
+    );
+
+    // 面板初始不存在。
+    expect(screen.queryByRole("dialog", { name: "侧对话用量明细" })).toBeNull();
+
+    const capsule = screen.getByTestId("side-chat-usage-capsule");
+    expect(capsule.textContent).toBe("用量");
+    expect(capsule.getAttribute("data-active")).toBe("false");
+
+    fireEvent.click(capsule);
+    const popover = screen.getByRole("dialog", { name: "侧对话用量明细" });
+    expect(popover.className).toContain("lunac-side-chat__usage-popover");
+    // 打开时胶囊边界高亮。
+    expect(screen.getByTestId("side-chat-usage-capsule").getAttribute("data-active")).toBe(
+      "true",
+    );
+    // 内容：轮次 / 输入输出字符 / 当前模型 / 同步主上下文状态。
+    expect(popover.textContent).toContain("本会话轮次");
+    expect(popover.textContent).toContain("输入字符");
+    expect(popover.textContent).toContain("输出字符");
+    expect(popover.textContent).toContain("当前模型");
+    expect(popover.textContent).toContain("模型甲");
+    expect(popover.textContent).toContain("同步主上下文");
+    expect(popover.textContent).toContain("已开启");
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "侧对话用量明细" })).toBeNull();
+    expect(screen.getByTestId("side-chat-usage-capsule").getAttribute("data-active")).toBe(
+      "false",
+    );
+  });
+
+  it("jumps to the usage settings and to the context tab from the capsules", () => {
+    const onOpenUsageSettings = vi.fn();
+    const onOpenContextTab = vi.fn();
+    const controller = new SideChatController({ sender: () => true });
+    render(
+      <SideChatDrawer
+        controller={controller}
+        onOpenUsageSettings={onOpenUsageSettings}
+        onOpenContextTab={onOpenContextTab}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("side-chat-usage-capsule"));
+    const entry = screen.getByTestId("side-chat-usage-detail-entry");
+    expect(entry.textContent).toContain("查看详细用量");
+    fireEvent.click(entry);
+    expect(onOpenUsageSettings).toHaveBeenCalledTimes(1);
+    // 入口点击后弹窗必须收起。
+    expect(screen.queryByRole("dialog", { name: "侧对话用量明细" })).toBeNull();
+
+    fireEvent.click(screen.getByTestId("side-chat-context-capsule"));
+    expect(onOpenContextTab).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the detail entry out when no usage-settings handler is wired", () => {
+    const controller = new SideChatController({ sender: () => true });
+    render(<SideChatDrawer controller={controller} />);
+    fireEvent.click(screen.getByTestId("side-chat-usage-capsule"));
+    expect(screen.getByRole("dialog", { name: "侧对话用量明细" })).toBeTruthy();
+    expect(screen.queryByTestId("side-chat-usage-detail-entry")).toBeNull();
   });
 
   it("prefills a pending quote into the input exactly once instead of auto-sending", () => {

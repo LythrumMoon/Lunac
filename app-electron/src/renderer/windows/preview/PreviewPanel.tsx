@@ -541,6 +541,13 @@ export interface PreviewSideChatBinding {
   usageTokens?: number;
   /** Context window limit of the side-chat model (right segment). */
   contextLimit?: number;
+  /** 「用量」面板底部入口：跳到 AI 设置 → 用量与成本。 */
+  onOpenUsageSettings?: () => void;
+  /**
+   * 「上下文」胶囊：直接切到预览区的 `上下文` 标签页。不传时由面板自己
+   * 就地打开（`openContextTab`），所以侧对话的胶囊始终可点。
+   */
+  onOpenContextTab?: () => void;
 }
 
 /** Clipboard excerpt handed to the side chat: one quote block, capped. */
@@ -2001,6 +2008,8 @@ export function PreviewPanel({
                   onJumpToSource={sideChat.onJumpToSource}
                   usageTokens={sideChat.usageTokens}
                   contextLimit={sideChat.contextLimit}
+                  onOpenUsageSettings={sideChat.onOpenUsageSettings}
+                  onOpenContextTab={sideChat.onOpenContextTab ?? openContextTab}
                   pending={sideChatPending ?? sideChat.pending ?? null}
                   onPendingConsumed={() => {
                     setSideChatPending(null);

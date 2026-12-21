@@ -268,6 +268,7 @@
 }
 
 .lunac-side-chat__ref-chip {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -287,11 +288,35 @@
   font-weight: 600;
 }
 
+/* 摘要展开时芯片边界高亮（与「用量」胶囊同一条反馈）。 */
+.lunac-side-chat__ref-chip[data-open="true"] {
+  border-color: var(--lunac-accent);
+  background: rgba(var(--lunac-accent-rgb), 0.16);
+}
+
 .lunac-side-chat__ref-body {
   display: inline-flex;
   align-items: baseline;
   gap: 4px;
   min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lunac-side-chat__ref-body:hover .lunac-side-chat__ref-excerpt,
+.lunac-side-chat__ref-body:focus-visible .lunac-side-chat__ref-excerpt {
+  color: var(--lunac-text);
+}
+
+.lunac-side-chat__ref-body:focus-visible {
+  outline: 1px solid var(--lunac-accent);
+  outline-offset: 1px;
+  border-radius: 3px;
 }
 
 .lunac-side-chat__ref-title {
@@ -349,6 +374,39 @@
   opacity: 1;
 }
 
+/* 点击 / 悬浮展开的完整引用摘要：贴在芯片下方，不挤压输入区。 */
+.lunac-side-chat__ref-popover {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 240px;
+  max-height: 180px;
+  padding: 7px 9px;
+  overflow-y: auto;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.35);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface-raised);
+  box-shadow: 0 10px 28px var(--lunac-scrim);
+  color: var(--lunac-text-dim);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.lunac-side-chat__ref-popover-title {
+  color: var(--lunac-accent);
+  font-weight: 600;
+}
+
+.lunac-side-chat__ref-popover-body {
+  color: var(--lunac-text-dim);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .lunac-side-chat__file-input {
   display: none;
 }
@@ -359,6 +417,93 @@
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   column-gap: 10px;
   min-height: 18px;
+}
+
+/* 用量独立面板（对齐主对话 UI-2）：贴在 `用量` 胶囊正上方，边界走 accent。
+   窄列下比主对话那版略窄，字段与主对话同名同序，只是取值范围按侧对话来。 */
+.lunac-side-chat__usage-popover {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  z-index: 20;
+  width: 224px;
+  padding: 9px 11px;
+  border: var(--lunac-border-width) solid var(--lunac-accent);
+  border-radius: var(--lunac-radius);
+  background: var(--lunac-surface-raised);
+  box-shadow: 0 10px 28px var(--lunac-scrim);
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+}
+
+.lunac-side-chat__usage-popover-title {
+  margin: 0 0 6px;
+  color: var(--lunac-text);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.lunac-side-chat__usage-popover-total {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 0 6px;
+  padding-bottom: 5px;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-border);
+  color: var(--lunac-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-side-chat__usage-popover-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 4px;
+}
+
+.lunac-side-chat__usage-popover-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lunac-side-chat__usage-popover-label {
+  flex: none;
+  color: var(--lunac-text-muted);
+}
+
+.lunac-side-chat__usage-popover-value {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--lunac-text);
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-side-chat__usage-popover-entry {
+  display: block;
+  width: 100%;
+  margin-top: 8px;
+  padding: 5px 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--lunac-text-dim);
+  font-size: 10.5px;
+  line-height: 1.2;
+  text-align: center;
+  cursor: pointer;
+}
+
+.lunac-side-chat__usage-popover-entry:hover,
+.lunac-side-chat__usage-popover-entry:focus-visible {
+  border-color: var(--lunac-accent);
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+  outline: none;
 }
 
 .lunac-side-chat__attachments {

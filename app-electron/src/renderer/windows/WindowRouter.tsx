@@ -4001,6 +4001,11 @@ function ChatHost() {
               sourceSessionId: activeSessionId,
               sourceSessionTitle: activeSessionTitle,
               onJumpToSource: (id: string) => selectSession(id),
+              // 侧对话的「用量」面板走与主对话同一条出口：AI 设置 → 用量与成本。
+              onOpenUsageSettings: () => {
+                setAiSettingsTab("cost");
+                setAiSettingsOpen(true);
+              },
             }}
             sideChatRequest={sideChatRequest}
             context={contextTabInfo}
