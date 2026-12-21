@@ -68,10 +68,10 @@ export function selfUpdateActionLabel(
     return "编译热推中...";
   }
   if (tiers?.main || tiers?.daemon) {
-    return "含主进程/后端更新（重启生效）";
+    return "热更新（重启生效）";
   }
   if (tiers?.renderer) {
-    return "仅界面热更（立即可用）";
+    return "热更新（立即可用）";
   }
   return "本地热更新";
 }
@@ -80,6 +80,8 @@ export interface SelfUpdateRowProps {
   /** 发行版（GitHub Releases）是否有更新；有则优先显示「发行版下载」。 */
   releaseHasUpdate?: boolean;
   releaseLatestVersion?: string | null;
+  /** 合并后的统一「检查更新」回调（发行版 + 本地源码）。 */
+  onCheckUpdate?: () => void | Promise<unknown>;
   /** 触发发行版下载；返回是否成功。 */
   onDownloadRelease?: () => void | Promise<unknown>;
   /** 一键编译并热更新（`window.lunac.triggerSelfHotUpdate`）。 */
@@ -93,6 +95,7 @@ export interface SelfUpdateRowProps {
 export function SelfUpdateRow({
   releaseHasUpdate = false,
   releaseLatestVersion = null,
+  onCheckUpdate,
   onDownloadRelease,
   onHotUpdate,
   onRestart,
@@ -133,6 +136,7 @@ export function SelfUpdateRow({
     setChecking(true);
     setNote("");
     try {
+      await Promise.resolve(onCheckUpdate?.());
       const next = await window.lunac?.getSelfUpdateStatus?.();
       if (next) {
         setSnapshot(next);
@@ -183,7 +187,7 @@ export function SelfUpdateRow({
     <div className="lunac-self-update-row" data-testid="self-update-row">
       <div className="lunac-settings-open-row">
         <span className="lunac-settings-row__label">
-          更新来源
+          更新
           <span className="lunac-settings-open-row__desc">
             {snapshot?.found
               ? `已绑定本地源码 · 当前版本 ${snapshot?.currentVersion || "—"} · 提交 ${
@@ -231,7 +235,7 @@ export function SelfUpdateRow({
             disabled={busy || checking}
             onClick={() => void check()}
           >
-            {checking ? "检测中..." : "检测更新"}
+            {checking ? "检查中..." : "检查更新"}
           </button>
         </span>
       </div>

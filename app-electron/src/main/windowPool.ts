@@ -76,7 +76,7 @@ export function windowOptions(
   const size = {
     launcher: { width: 680, height: 400 },
     chat: CHAT_WINDOW_SIZE,
-    settings: { width: 980, height: 720 },
+    settings: { width: 1200, height: 820 },
     "theme-editor": { width: 920, height: 620 },
     pet: { width: 360, height: 520 },
     "pet-console": { width: 960, height: 680 },
@@ -89,7 +89,9 @@ export function windowOptions(
     ...dimensions,
     ...(kind === "theme-editor"
       ? { minWidth: 760, minHeight: 520 }
-      : {}),
+      : kind === "launcher"
+        ? { minWidth: 560, minHeight: 280 }
+        : {}),
     show: false,
     frame: false,
     // Bug 1: the launcher lives in the tray, never in the taskbar.
@@ -101,7 +103,7 @@ export function windowOptions(
     // Windows 11 the shadow backing rectangle intermittently paints dark across
     // the transparent 56px mascot strip of the launcher on resize / focus.
     hasShadow: !transparent,
-    resizable: kind !== "launcher",
+    resizable: true,
     webPreferences: {
       preload,
       contextIsolation: true,

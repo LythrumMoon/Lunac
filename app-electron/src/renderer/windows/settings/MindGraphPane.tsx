@@ -15,7 +15,10 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { PointerEvent as ReactPointerEvent } from "react";
+import type {
+  PointerEvent as ReactPointerEvent,
+  WheelEvent as ReactWheelEvent,
+} from "react";
 
 export interface MindProposal {
   id: string;
@@ -139,12 +142,13 @@ export function proposalRoadmapStatus(status: string | undefined): RoadmapStatus
   return "pending";
 }
 
-type CategoryId = "code" | "image" | "chat";
+type CategoryId = "code" | "image" | "tool" | "chat";
 
 const CATEGORIES: ReadonlyArray<{ id: CategoryId; label: string }> = [
-  { id: "code", label: "代码类" },
-  { id: "image", label: "图像类" },
-  { id: "chat", label: "工具与对话类" },
+  { id: "code", label: "编码与改动" },
+  { id: "image", label: "视觉与图像" },
+  { id: "tool", label: "工具与操作" },
+  { id: "chat", label: "沟通与偏好" },
 ];
 
 const FILTERS: ReadonlyArray<{ id: string; label: string }> = [
@@ -185,6 +189,16 @@ export function proposalCategory(proposal: MindProposal): CategoryId {
     /\.(ts|tsx|js|jsx|mjs|cjs|rs|py|css|json|html|ps1|psm1)$/.test(path)
   ) {
     return "code";
+  }
+  if (
+    kind.includes("tool") ||
+    kind.includes("command") ||
+    kind.includes("shell") ||
+    kind.includes("mcp") ||
+    kind.includes("browser") ||
+    kind.includes("workflow")
+  ) {
+    return "tool";
   }
   return "chat";
 }
@@ -227,6 +241,9 @@ export function layoutRoadmap(proposals: ReadonlyArray<MindProposal>): RoadmapLa
   let cursorY = 0;
   for (const category of CATEGORIES) {
     const list = grouped.get(category.id) ?? [];
+    if (list.length === 0) {
+      continue;
+    }
     const blockHeight = Math.max(CAT_H, list.length * (NODE_H + ROW_GAP) - ROW_GAP);
     const startY = cursorY;
     list.forEach((proposal, index) => {
@@ -452,11 +469,15 @@ export function MindGraphPane({
   const statusOf = (proposal: MindProposal): RoadmapStatus =>
     decided[proposal.id] ?? proposalRoadmapStatus(proposal.status);
 
+  /** 已就地删除的建议：立刻从画布与列表里消失，不等宿主回包。 */
+  const [deletedIds, setDeletedIds] = useState<ReadonlySet<string>>(() => new Set());
+
   const visible = useMemo(() => {
+    const alive = proposals.filter((proposal) => !deletedIds.has(proposal.id));
     if (activeStatus === "all") {
-      return proposals;
+      return alive;
     }
-    return proposals.filter((proposal) => {
+    return alive.filter((proposal) => {
       const status = decided[proposal.id] ?? proposalRoadmapStatus(proposal.status);
       if (activeStatus === "pending") {
         return status === "pending";
@@ -466,7 +487,7 @@ export function MindGraphPane({
       }
       return status === "warning";
     });
-  }, [activeStatus, decided, proposals]);
+  }, [activeStatus, decided, deletedIds, proposals]);
 
   const counts = useMemo(() => {
     let pending = 0;
@@ -522,12 +543,12 @@ export function MindGraphPane({
   };
 
   const remove = (proposal: MindProposal) => {
-    setDecided((current) => ({ ...current, [proposal.id]: "warning" }));
-    if (onDelete) {
-      onDelete(proposal.id);
-    } else {
-      onReject?.(proposal.id);
-    }
+    setDeletedIds((current) => {
+      const next = new Set(current);
+      next.add(proposal.id);
+      return next;
+    });
+    onDelete?.(proposal.id);
     setSelectedId("");
   };
 
@@ -606,6 +627,18 @@ export function MindGraphPane({
     } catch {
       // 同上。
     }
+  };
+
+  // 滚轮快捷缩放：向上放大、向下缩小，步长与按钮一致。
+  const onWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    const direction = event.deltaY < 0 ? 1 : -1;
+    setZoom((value) =>
+      Math.min(
+        ZOOM_MAX,
+        Math.max(ZOOM_MIN, Math.round((value + direction * ZOOM_STEP) * 100) / 100),
+      ),
+    );
   };
 
   const center = () => {
@@ -757,6 +790,7 @@ export function MindGraphPane({
         <div
           className="lunac-roadmap__viewport"
           data-testid="roadmap-viewport"
+          onWheel={onWheel}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}
@@ -833,7 +867,12 @@ export function MindGraphPane({
               );
             })}
           </div>
-          <div className="lunac-roadmap__zoom" role="group" aria-label="画布缩放">
+          <div
+            className="lunac-roadmap__zoom"
+            role="group"
+            aria-label="画布缩放"
+            onPointerDown={(e) => e.stopPropagation()}
+          >
             <button
               type="button"
               className="lunac-roadmap__zoom-btn"

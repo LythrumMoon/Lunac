@@ -457,9 +457,9 @@ describe("MindGraphPane", () => {
     }
 
     // 分类节点：按类型归类。
-    expect(screen.getByTestId("roadmap-category-code").textContent).toBe("代码类");
-    expect(screen.getByTestId("roadmap-category-image").textContent).toBe("图像类");
-    expect(screen.getByTestId("roadmap-category-chat").textContent).toBe("工具与对话类");
+    expect(screen.getByTestId("roadmap-category-code").textContent).toBe("编码与改动");
+    expect(screen.queryByTestId("roadmap-category-image")).toBeNull();
+    expect(screen.getByTestId("roadmap-category-chat").textContent).toBe("沟通与偏好");
 
     // 总开关整合两个旧开关。
     fireEvent.click(master);

@@ -186,7 +186,7 @@ export function UsageCostPane({
   onFillReferencePricing,
   onOpenPricing,
 }: UsageCostPaneProps) {
-  const [internalRange, setInternalRange] = useState<UsageRange>("today");
+  const [internalRange, setInternalRange] = useState<UsageRange>("30d");
   const [updating, setUpdating] = useState(false);
   const [updateOpen, setUpdateOpen] = useState(false);
   const [stage, setStage] = useState(0);
@@ -255,8 +255,14 @@ export function UsageCostPane({
         }
       }
     }
+    for (const key of Object.keys(pricingRows)) {
+      const trimmed = key.trim();
+      if (trimmed && trimmed.toLowerCase() !== "default") {
+        seen.add(trimmed);
+      }
+    }
     return Array.from(seen).sort();
-  }, [days]);
+  }, [days, pricingRows]);
 
   const filteredDays = useMemo(() => {
     if (!modelFilter) {

@@ -2026,9 +2026,14 @@
 
 .lunac-usage-table {
   width: 100%;
+  overflow-x: auto;
+  font-size: 12px;
+}
+
+.lunac-usage-table table {
+  width: 100%;
   table-layout: fixed;
   border-collapse: collapse;
-  font-size: 12px;
 }
 
 .lunac-usage-table th,
@@ -2576,6 +2581,16 @@
   flex-direction: column;
   gap: 6px;
   min-width: 0;
+}
+
+.lunac-self-update-row .lunac-settings-row__actions {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.lunac-self-update-row .lunac-settings-row__actions button {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .lunac-self-update-row__progress {

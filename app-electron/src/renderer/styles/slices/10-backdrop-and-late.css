@@ -1894,6 +1894,10 @@
 /* ------------------------------------------------------------------ */
 
 .lunac-roadmap {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  height: 100%;
   gap: 8px;
   min-height: 0;
 }
@@ -2012,7 +2016,8 @@
   position: relative;
   flex: 1 1 auto;
   min-width: 0;
-  min-height: 260px;
+  min-height: 360px;
+  height: 100%;
   border: var(--lunac-border-width) solid var(--lunac-border);
   border-radius: 10px;
   background: var(--lunac-surface-nav);

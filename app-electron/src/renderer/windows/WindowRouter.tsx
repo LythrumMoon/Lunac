@@ -4360,21 +4360,11 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
           </span>
         </div>
 
-        <div className="lunac-settings-open-row">
-          <span className="lunac-settings-row__label">更新</span>
-          <span className="lunac-settings-row__actions">
-            <button type="button" className="lunac-settings-pill-btn" onClick={checkUpdate}>
-              检查更新
-            </button>
-          </span>
-        </div>
-
-        {/* Batch 11：热更新从认知页收口到这里。检测到更新时按层级分支显示
-            「发行版下载」/「本地热更新」，执行中就在本行内展开细线进度条，
-            完成后按钮直接变成「立即重启」。 */}
+        {/* Batch 11 + 16：统一合并为单行「更新」区，不再重复出现两行和两个检查按钮。 */}
         <SelfUpdateRow
           releaseHasUpdate={Boolean(unifiedUpdate?.release?.hasUpdate)}
           releaseLatestVersion={unifiedUpdate?.release?.latestVersion ?? null}
+          onCheckUpdate={checkUpdate}
           onDownloadRelease={() => {
             void window.lunac?.downloadUpdate?.();
           }}
