@@ -245,12 +245,13 @@ fn lunac_classes_in(text: &str) -> BTreeSet<String> {
             !text[..m.start()].ends_with("--")
         })
         // `x-lunac-token` 这类长标识符里的片段不是类名：命中位置前面若还粘着
-        // 字母 / 数字，就说明它是更长标识符的一部分。
+        // 字母 / 数字 / `-` / `_`，就说明它是更长标识符的一部分
+        // （HTTP 头名 `x-lunac-token` 粘的是 `-`，也要排除）。
         .filter(|m| {
             !text[..m.start()]
                 .chars()
                 .next_back()
-                .is_some_and(|ch| ch.is_ascii_alphanumeric())
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
         })
         .map(|m| m.as_str().to_string())
         .filter(|c| {

@@ -6763,147 +6763,544 @@ button {
   background: var(--lunac-surface);
 }
 
+/* 顶部单行状态条：左（启停 + 速率）/ 中（模式 + 系统代理 + Wintun）/ 右（导入 / 测速 / 日志）。 */
 .lunac-proxy__head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  height: 40px;
-  min-height: 40px;
-  padding: 0 8px 0 12px;
+  gap: 8px 12px;
+  min-height: 44px;
+  padding: 6px 10px 6px 12px;
   border-bottom: var(--lunac-border-width) solid var(--lunac-border);
 }
 
+.lunac-proxy__bar-left,
+.lunac-proxy__bar-mid,
+.lunac-proxy__bar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lunac-proxy__bar-mid {
+  flex: 1;
+  justify-content: center;
+}
+
+.lunac-proxy__bar-right {
+  margin-left: auto;
+}
+
+.lunac-proxy__title {
+  flex: none;
+  color: var(--lunac-text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.lunac-proxy__power {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 11px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: rgba(var(--lunac-white-rgb), 0.04);
+  color: var(--lunac-text-dim);
+  font-family: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background var(--lunac-motion-fast) var(--lunac-ease-out);
+}
+
+.lunac-proxy__power-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--lunac-text-muted);
+}
+
+.lunac-proxy__power[data-running="true"] {
+  border-color: rgba(var(--lunac-success-rgb), 0.4);
+  background: rgba(var(--lunac-success-rgb), 0.12);
+  color: var(--lunac-success);
+}
+
+.lunac-proxy__power[data-running="true"] .lunac-proxy__power-dot {
+  background: var(--lunac-success);
+}
+
+.lunac-proxy__power:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.lunac-proxy__stats {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.lunac-proxy__stat {
+  flex: none;
+}
+
+.lunac-proxy__segments {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  background: rgba(var(--lunac-white-rgb), 0.03);
+}
+
+.lunac-proxy__segment {
+  height: 22px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-proxy__segment[data-active="true"] {
+  background: rgba(var(--lunac-accent-rgb), 0.16);
+  color: var(--lunac-text);
+}
+
+.lunac-proxy__segment:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.lunac-proxy__switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-proxy__switch input {
+  margin: 0;
+  accent-color: var(--lunac-accent);
+  cursor: pointer;
+}
+
+.lunac-proxy__switch input:disabled {
+  cursor: default;
+}
+
+.lunac-proxy__wintun {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.lunac-proxy__wintun-badge {
+  flex: none;
+  padding: 2px 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 999px;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.lunac-proxy__wintun[data-state="running"] .lunac-proxy__wintun-badge {
+  border-color: rgba(var(--lunac-success-rgb), 0.4);
+  background: rgba(var(--lunac-success-rgb), 0.1);
+  color: var(--lunac-success);
+}
+
+.lunac-proxy__wintun[data-state="missing"] .lunac-proxy__wintun-badge,
+.lunac-proxy__wintun[data-state="elevation"] .lunac-proxy__wintun-badge {
+  border-color: rgba(var(--lunac-warning-rgb), 0.4);
+  background: rgba(var(--lunac-warning-rgb), 0.1);
+  color: var(--lunac-warning);
+}
+
+.lunac-proxy__action {
+  flex: none;
+  height: 24px;
+  padding: 0 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 6px;
+  background: rgba(var(--lunac-white-rgb), 0.04);
+  color: var(--lunac-text-dim);
+  font-family: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-proxy__action:hover:not(:disabled) {
+  border-color: rgba(var(--lunac-accent-rgb), 0.4);
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+}
+
+.lunac-proxy__action[data-active="true"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.42);
+  background: rgba(var(--lunac-accent-rgb), 0.14);
+  color: var(--lunac-text);
+}
+
+.lunac-proxy__action:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* 主体：左栏节点池 + 右栏 Tab 面板（+ 按需日志抽屉）。 */
 .lunac-proxy__body {
   display: flex;
   flex: 1;
   min-height: 0;
 }
 
-.lunac-proxy__nodes {
-  width: 200px;
+.lunac-proxy__pool {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 232px;
   flex: none;
+  min-height: 0;
   padding: 8px;
-  overflow-y: auto;
   border-right: var(--lunac-border-width) solid var(--lunac-border);
   background: var(--lunac-surface-nav);
 }
 
-.lunac-proxy__nodes h3,
-.lunac-proxy__logs h3 {
-  margin: 0 0 6px;
-  color: var(--lunac-text-muted);
-  font-size: 11px;
+.lunac-proxy__search,
+.lunac-proxy__input,
+.lunac-proxy__textarea {
+  width: 100%;
+  padding: 0 8px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 6px;
+  outline: none;
+  background: rgba(var(--lunac-white-rgb), 0.04);
+  color: var(--lunac-text);
+  font-family: inherit;
+  font-size: 11.5px;
 }
 
-.lunac-proxy__node {
-  display: block;
+.lunac-proxy__search,
+.lunac-proxy__input {
+  height: 26px;
+  flex: none;
+}
+
+.lunac-proxy__input--port {
+  width: 96px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-proxy__textarea {
+  padding: 7px 9px;
+  resize: vertical;
+  font-family: Consolas, "Courier New", monospace;
+  line-height: 1.45;
+}
+
+.lunac-proxy__search:focus,
+.lunac-proxy__input:focus,
+.lunac-proxy__textarea:focus {
+  border-color: rgba(var(--lunac-accent-rgb), 0.45);
+  background: rgba(var(--lunac-accent-rgb), 0.08);
+}
+
+.lunac-proxy__search::placeholder,
+.lunac-proxy__input::placeholder,
+.lunac-proxy__textarea::placeholder {
+  color: var(--lunac-text-muted);
+}
+
+.lunac-proxy__pool-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.lunac-proxy__group {
+  margin-bottom: 8px;
+}
+
+.lunac-proxy__group-title {
+  margin: 0 0 4px;
+  padding: 0 2px;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+}
+
+.lunac-proxy__card {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   width: 100%;
   padding: 5px 8px;
-  border: 0;
-  border-radius: 5px;
+  border: var(--lunac-border-width) solid transparent;
+  border-radius: 6px;
   background: transparent;
   color: var(--lunac-text-dim);
+  font-family: inherit;
   font-size: 11.5px;
   text-align: left;
   cursor: pointer;
 }
 
-.lunac-proxy__node[data-active="true"],
-.lunac-proxy__node:hover {
-  background: rgba(var(--lunac-accent-rgb), 0.12);
-  color: var(--lunac-text);
+.lunac-proxy__card:hover {
+  background: rgba(var(--lunac-accent-rgb), 0.08);
 }
 
-.lunac-proxy__main {
-  flex: 1;
-  min-width: 0;
-  overflow-y: auto;
-  padding: 10px 14px;
-}
-
-.lunac-proxy__hero {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  padding: 10px 12px;
-  border: var(--lunac-border-width) solid var(--lunac-border);
-  border-radius: 10px;
-  background: var(--lunac-surface-raised);
-}
-
-.lunac-proxy__power {
-  width: 92px;
-  height: 92px;
-  flex: none;
-  border: 2px solid var(--lunac-border);
-  border-radius: 999px;
-  background: transparent;
-  color: var(--lunac-text-dim);
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.lunac-proxy__power[data-running="true"] {
-  border-color: var(--lunac-success);
-  color: var(--lunac-success);
-  background: rgba(111, 207, 151, 0.1);
-}
-
-.lunac-proxy__meta {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  color: var(--lunac-text-muted);
-  font-size: 11px;
-}
-
-.lunac-proxy__modes {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-left: auto;
-}
-
-.lunac-proxy__modes button[data-active="true"] {
-  border-color: rgba(var(--lunac-accent-rgb), 0.45);
+.lunac-proxy__card[data-active="true"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.42);
   background: rgba(var(--lunac-accent-rgb), 0.14);
   color: var(--lunac-text);
 }
 
-.lunac-proxy__rules,
-.lunac-proxy__links {
-  width: 100%;
-  margin: 6px 0;
-  padding: 7px 9px;
-  border: var(--lunac-border-width) solid var(--lunac-border);
-  border-radius: 6px;
-  outline: none;
-  resize: vertical;
-  background: var(--lunac-background);
-  color: var(--lunac-text);
-  font-family: Consolas, "Courier New", monospace;
-  font-size: 11.5px;
-  line-height: 1.45;
+.lunac-proxy__card-tag {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(var(--lunac-white-rgb), 0.06);
+  color: var(--lunac-text-muted);
+  font-size: 10px;
+  text-transform: uppercase;
 }
 
-.lunac-proxy__logs {
-  width: 220px;
+.lunac-proxy__card-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-proxy__card-delay {
   flex: none;
-  padding: 8px;
+  color: var(--lunac-text-muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lunac-proxy__panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.lunac-proxy__tabs {
+  display: flex;
+  flex: none;
+  gap: 2px;
+  padding: 6px 10px 0;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-border);
+}
+
+.lunac-proxy__tab {
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lunac-proxy__tab:hover {
+  color: var(--lunac-text-dim);
+}
+
+.lunac-proxy__tab[data-active="true"] {
+  border-bottom-color: var(--lunac-accent);
+  color: var(--lunac-text);
+}
+
+.lunac-proxy__pane {
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  padding: 10px 14px;
+}
+
+.lunac-proxy__section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.lunac-proxy__rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 8px;
+  background: rgba(var(--lunac-white-rgb), 0.03);
+}
+
+.lunac-proxy__row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.lunac-proxy__label {
+  flex: none;
+  width: 82px;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+}
+
+.lunac-proxy__value {
+  flex: 1;
+  min-width: 0;
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.lunac-proxy__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.lunac-proxy__hint {
+  margin: 0;
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+.lunac-proxy__empty {
+  padding: 10px 2px;
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.lunac-proxy__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.lunac-proxy__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 4px 2px 8px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.3);
+  border-radius: 999px;
+  background: rgba(var(--lunac-accent-rgb), 0.1);
+  color: var(--lunac-text-dim);
+  font-size: 11px;
+}
+
+.lunac-proxy__chip-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lunac-proxy__chip-remove {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--lunac-text-muted);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.lunac-proxy__chip-remove:hover {
+  background: rgba(var(--lunac-white-rgb), 0.08);
+  color: var(--lunac-text);
+}
+
+/* 日志抽屉：默认收起，按需从右侧展开（不再常驻一块黑边）。 */
+.lunac-proxy__drawer {
+  display: flex;
+  flex-direction: column;
+  width: 268px;
+  flex: none;
+  min-height: 0;
   border-left: var(--lunac-border-width) solid var(--lunac-border);
   background: var(--lunac-surface-nav);
 }
 
-.lunac-proxy__logs ul {
+.lunac-proxy__drawer-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 8px 10px;
+  border-bottom: var(--lunac-border-width) solid var(--lunac-divider);
+}
+
+.lunac-proxy__drawer-title {
+  flex: 1;
+  color: var(--lunac-text);
+  font-size: 11.5px;
+}
+
+.lunac-proxy__drawer-list {
+  flex: 1;
+  min-height: 0;
   margin: 0;
-  padding: 0;
+  padding: 8px 10px;
+  overflow-y: auto;
   list-style: none;
   color: var(--lunac-text-muted);
   font-family: Consolas, "Courier New", monospace;
   font-size: 10.5px;
   line-height: 1.5;
+}
+
+.lunac-proxy__drawer-line {
+  padding: 1px 0;
+  overflow-wrap: anywhere;
+}
+
+.lunac-proxy__notice {
+  flex: none;
+  padding: 6px 12px;
+  border-top: var(--lunac-border-width) solid var(--lunac-border);
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+}
+
+.lunac-proxy__notice[data-error="true"] {
+  color: var(--lunac-danger);
 }
 
 /* ------------------------------------------------------------------ */
@@ -7675,6 +8072,8 @@ button {
 
 .lunac-pet-console__head button,
 .lunac-proxy__head button,
+.lunac-proxy__head label,
+.lunac-proxy__head input,
 .lunac-market__head button,
 .lunac-toolbox__head button,
 .lunac-ocr__head button,
@@ -13638,7 +14037,7 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
 .lunac-launcher__clipboard,
 .lunac-launcher__clipboard-action,
 .lunac-launcher__settings-view,
-.lunac-launcher__custom-view,
+.lunac-custom-launch,
 .lunac-mascot,
 .lunac-paste-drawer,
 .lunac-context-menu,
@@ -13647,29 +14046,37 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 批次 1：自定义启动管理面板（主搜索输入「自定义启动」打开）           */
+/* CustomLaunch-1：自定义启动独立管理面板                                */
 /* ------------------------------------------------------------------ */
-.lunac-launcher__custom-view {
+.lunac-custom-launch {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
   padding: 12px 14px 14px;
   background: transparent;
   color: var(--lunac-text);
   -webkit-app-region: no-drag;
 }
 
-.lunac-custom-launch__form {
+.lunac-custom-launch__head {
   display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
   align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 
+.lunac-custom-launch__title {
+  flex: none;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.lunac-custom-launch__search,
 .lunac-custom-launch__input {
-  flex: 1 1 150px;
+  flex: 1;
   min-width: 0;
-  height: 30px;
+  height: 28px;
   padding: 0 10px;
   border: var(--lunac-border-width) solid rgba(var(--lunac-white-rgb), 0.18);
   border-radius: 8px;
@@ -13679,46 +14086,81 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   font-size: 12px;
 }
 
+.lunac-custom-launch__search::placeholder,
 .lunac-custom-launch__input::placeholder {
   color: var(--lunac-text-muted);
 }
 
+.lunac-custom-launch__search:focus,
 .lunac-custom-launch__input:focus {
   outline: none;
   border-color: rgba(var(--lunac-accent-rgb), 0.45);
   background: rgba(var(--lunac-accent-rgb), 0.08);
 }
 
-.lunac-custom-launch__add,
+.lunac-custom-launch__primary,
+.lunac-custom-launch__ghost,
 .lunac-custom-launch__action {
   flex: none;
-  height: 30px;
-  padding: 0 12px;
-  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.3);
+  height: 28px;
+  padding: 0 11px;
   border-radius: 8px;
-  background: rgba(var(--lunac-accent-rgb), 0.12);
-  color: var(--lunac-text);
   font-family: inherit;
   font-size: 12px;
   cursor: pointer;
 }
 
-.lunac-custom-launch__add:hover:not(:disabled),
-.lunac-custom-launch__action:hover {
+.lunac-custom-launch__primary {
+  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.3);
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+}
+
+.lunac-custom-launch__primary:hover:not(:disabled) {
   background: rgba(var(--lunac-accent-rgb), 0.2);
   border-color: rgba(var(--lunac-accent-rgb), 0.45);
 }
 
-.lunac-custom-launch__add:disabled {
+.lunac-custom-launch__primary:disabled {
   opacity: 0.45;
   cursor: default;
 }
 
+.lunac-custom-launch__ghost,
+.lunac-custom-launch__action {
+  border: var(--lunac-border-width) solid rgba(var(--lunac-white-rgb), 0.16);
+  background: rgba(var(--lunac-white-rgb), 0.04);
+  color: var(--lunac-text-dim);
+}
+
+.lunac-custom-launch__ghost:hover,
+.lunac-custom-launch__action:hover {
+  border-color: rgba(var(--lunac-accent-rgb), 0.42);
+  background: rgba(var(--lunac-accent-rgb), 0.12);
+  color: var(--lunac-text);
+}
+
+.lunac-custom-launch__action[data-tone="danger"]:hover {
+  border-color: rgba(var(--lunac-danger-rgb), 0.42);
+  background: rgba(var(--lunac-danger-rgb), 0.12);
+  color: var(--lunac-danger);
+}
+
+.lunac-custom-launch__body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
 .lunac-custom-launch__list {
   display: flex;
+  flex: 1 1 380px;
   flex-direction: column;
   gap: 6px;
-  max-height: 240px;
+  min-width: 0;
+  max-height: 300px;
   overflow-y: auto;
 }
 
@@ -13729,33 +14171,130 @@ body:has(.lunac-shell[data-window-kind="pet"]) {
   line-height: 1.6;
 }
 
-.lunac-custom-launch__row {
+.lunac-custom-launch__card {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   padding: 6px 8px;
   border: var(--lunac-border-width) solid rgba(var(--lunac-white-rgb), 0.12);
   border-radius: 8px;
   background: rgba(var(--lunac-white-rgb), 0.03);
 }
 
-.lunac-custom-launch__name {
+.lunac-custom-launch__card[data-active="true"] {
+  border-color: rgba(var(--lunac-accent-rgb), 0.42);
+  background: rgba(var(--lunac-accent-rgb), 0.1);
+}
+
+.lunac-custom-launch__icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
   flex: none;
-  max-width: 140px;
+  width: 24px;
+  height: 24px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-white-rgb), 0.14);
+  border-radius: 6px;
+  background: rgba(var(--lunac-white-rgb), 0.05);
+  color: var(--lunac-text-dim);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.lunac-custom-launch__info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.lunac-custom-launch__name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 12px;
 }
 
-.lunac-custom-launch__target {
-  flex: 1;
-  min-width: 0;
+.lunac-custom-launch__meta {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--lunac-text-muted);
   font-size: 11px;
+}
+
+.lunac-custom-launch__card-actions {
+  display: flex;
+  flex: none;
+  gap: 4px;
+}
+
+.lunac-custom-launch__card-actions .lunac-custom-launch__action {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+.lunac-custom-launch__editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 0 1 264px;
+  min-width: 220px;
+  max-height: 300px;
+  overflow-y: auto;
+  padding: 10px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.28);
+  border-radius: 10px;
+  background: var(--lunac-surface-raised);
+}
+
+.lunac-custom-launch__editor-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.lunac-custom-launch__editor-title {
+  flex: 1;
+  color: var(--lunac-text);
+  font-size: 12px;
+}
+
+.lunac-custom-launch__field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.lunac-custom-launch__label {
+  color: var(--lunac-text-muted);
+  font-size: 11px;
+}
+
+.lunac-custom-launch__target-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.lunac-custom-launch__editor-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.lunac-custom-launch__notice {
+  color: var(--lunac-text-muted);
+  font-size: 11.5px;
+}
+
+.lunac-custom-launch__notice[data-error="true"] {
+  color: var(--lunac-danger);
 }
 
 /* 批次 1：详细搜索固定深色实底，不透壁纸。 */

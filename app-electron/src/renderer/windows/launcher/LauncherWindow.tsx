@@ -41,8 +41,11 @@ import {
   loadCustomLaunches,
   removeCustomLaunch,
   saveCustomLaunches,
+  updateCustomLaunch,
   type CustomLaunchEntry,
+  type CustomLaunchInput,
 } from "./customLaunches";
+import { CustomLaunchModal } from "./CustomLaunchModal";
 import {
   MAX_VISIBLE_ROWS,
   DETAIL_VISIBLE_ROWS,
@@ -500,14 +503,11 @@ export function LauncherWindow({
   const [attachedFiles, setAttachedFiles] = useState<string[]>(() =>
     uniqueFilePaths(defaultAttachedFiles),
   );
-  // 批次 1：自定义启动项的持久化列表 + 轻量管理面板。
+  // 批次 1 / CustomLaunch-1：自定义启动项的持久化列表 + 独立管理面板状态。
   const [customLaunches, setCustomLaunches] = useState<CustomLaunchEntry[]>(() =>
     loadCustomLaunches(),
   );
   const [customLaunchOpen, setCustomLaunchOpen] = useState(false);
-  const [customName, setCustomName] = useState("");
-  const [customTarget, setCustomTarget] = useState("");
-  const [customArgs, setCustomArgs] = useState("");
   // Batch 6（Launcher-1）：「设置 → 风格 → 界面大小」保存的宽高在这里生效，
   // 并随 `themeStore` 的 `storage` 同步跨窗口更新。
   const [launcherSize, setLauncherSizeState] = useState(() => themeStore.launcherSize);
@@ -831,17 +831,27 @@ export function LauncherWindow({
 
   const launchCustom = (entry: CustomLaunchEntry) => {
     const target = entry.args ? `${entry.target} ${entry.args}` : entry.target;
-    // 目标要么是本地路径，要么是命令；统一交给宿主启动接口。
-    onLaunchCustom?.(target, entry);
-    if (!onLaunchCustom && onActivateResult) {
-      onActivateResult({
-        id: entry.id,
-        kind: "action",
-        title: entry.name,
-        path: target,
-      });
+    const fire = () => {
+      // 目标要么是本地路径，要么是命令；统一交给宿主启动接口。
+      onLaunchCustom?.(target, entry);
+      if (!onLaunchCustom && onActivateResult) {
+        onActivateResult({
+          id: entry.id,
+          kind: "action",
+          title: entry.name,
+          path: target,
+        });
+      }
+      leaveLauncher();
+    };
+    const delay = entry.delayMs ?? 0;
+    if (delay > 0) {
+      // 「延迟 ms」是启动前的等待：到点再交给宿主，界面已经先收起来了。
+      leaveLauncher();
+      window.setTimeout(fire, delay);
+      return;
     }
-    leaveLauncher();
+    fire();
   };
 
   const activateCustomRow = (result: LauncherResult): boolean => {
@@ -1036,7 +1046,7 @@ export function LauncherWindow({
   };
 
   /**
-   * 批次 1：自定义启动管理面板。本地 `localStorage` 列表先落盘，再同步组件状态，
+   * 自定义启动管理面板：本地 `localStorage` 列表先落盘，再同步组件状态，
    * 这样面板重启后仍然读得到；启动走 `launchCustom`（宿主 `coreLaunch`）。
    */
   const commitCustomLaunches = (next: CustomLaunchEntry[]) => {
@@ -1044,24 +1054,22 @@ export function LauncherWindow({
     saveCustomLaunches(next);
   };
 
-  const submitCustomLaunch = () => {
-    const name = customName.trim();
-    const target = customTarget.trim();
-    if (!name || !target) {
-      return;
-    }
-    const { entries, added } = addCustomLaunch(customLaunches, {
-      name,
-      target,
-      args: customArgs.trim() || undefined,
-    });
+  const handleAddCustomLaunch = (input: CustomLaunchInput): boolean => {
+    const { entries, added } = addCustomLaunch(customLaunches, input);
     if (!added) {
-      return;
+      return false;
     }
     commitCustomLaunches(entries);
-    setCustomName("");
-    setCustomTarget("");
-    setCustomArgs("");
+    return true;
+  };
+
+  const handleUpdateCustomLaunch = (id: string, input: CustomLaunchInput): boolean => {
+    const { entries, updated } = updateCustomLaunch(customLaunches, id, input);
+    if (!updated) {
+      return false;
+    }
+    commitCustomLaunches(entries);
+    return true;
   };
 
   const handleRemoveCustomLaunch = (id: string) => {
@@ -1266,77 +1274,14 @@ export function LauncherWindow({
                 {settingsContent ?? "全局设置"}
               </div>
             ) : customLaunchOpen ? (
-              <div
-                className="lunac-launcher__custom-view"
-                data-testid="launcher-custom-launch"
-                aria-label="自定义启动"
-              >
-                <div className="lunac-custom-launch__form">
-                  <input
-                    className="lunac-custom-launch__input"
-                    aria-label="名称"
-                    placeholder="名称"
-                    value={customName}
-                    onChange={(event) => setCustomName(event.target.value)}
-                  />
-                  <input
-                    className="lunac-custom-launch__input"
-                    aria-label="目标路径或命令"
-                    placeholder="目标路径或命令"
-                    value={customTarget}
-                    onChange={(event) => setCustomTarget(event.target.value)}
-                  />
-                  <input
-                    className="lunac-custom-launch__input"
-                    aria-label="参数（可选）"
-                    placeholder="参数（可选）"
-                    value={customArgs}
-                    onChange={(event) => setCustomArgs(event.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="lunac-custom-launch__add"
-                    disabled={!customName.trim() || !customTarget.trim()}
-                    onClick={submitCustomLaunch}
-                  >
-                    新增
-                  </button>
-                </div>
-                <div className="lunac-custom-launch__list">
-                  {customLaunches.length === 0 ? (
-                    <p className="lunac-custom-launch__empty">
-                      还没有自定义启动项。填写名称与目标后点「新增」，之后在主搜索里输入名称即可直接启动。
-                    </p>
-                  ) : (
-                    customLaunches.map((entry) => (
-                      <div
-                        key={entry.id}
-                        className="lunac-custom-launch__row"
-                        data-testid="launcher-custom-launch-row"
-                      >
-                        <span className="lunac-custom-launch__name">{entry.name}</span>
-                        <span className="lunac-custom-launch__target" title={entry.target}>
-                          {entry.args ? `${entry.target} ${entry.args}` : entry.target}
-                        </span>
-                        <button
-                          type="button"
-                          className="lunac-custom-launch__action"
-                          onClick={() => launchCustom(entry)}
-                        >
-                          启动
-                        </button>
-                        <button
-                          type="button"
-                          className="lunac-custom-launch__action"
-                          onClick={() => handleRemoveCustomLaunch(entry.id)}
-                        >
-                          删除
-                        </button>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
+              <CustomLaunchModal
+                entries={customLaunches}
+                onAdd={handleAddCustomLaunch}
+                onUpdate={handleUpdateCustomLaunch}
+                onRemove={handleRemoveCustomLaunch}
+                onRun={launchCustom}
+                onClose={() => setCustomLaunchOpen(false)}
+              />
             ) : (
               <div
                 className="lunac-launcher__split"

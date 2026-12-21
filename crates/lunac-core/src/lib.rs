@@ -78,6 +78,47 @@ mod music;
 mod music_online;
 mod music_spotify;
 mod native_proxy;
+
+/// 自研代理引擎（TUN / Wintun / 延迟探针）对 daemon 的最小转出接口。
+///
+/// `native_proxy` 保持私有：这里只把 daemon 路由需要的几条纯读 / 动作
+/// 入口显式转出，不把整个模块（Node / EngineConfig 等内部类型）变成公开 API。
+pub mod proxy_native {
+    use std::path::Path;
+
+    use crate::native_proxy;
+
+    /// TUN / Wintun 状态（驱动是否安装、是否已提权、会话是否在跑）。
+    pub fn tun_status_json(root: &Path) -> String {
+        native_proxy::tun_status_json(root)
+    }
+
+    /// 安装 `wintun.dll`（下载 + 校验 + 解包），只写文件不改状态。
+    pub fn tun_install_driver_json(root: &Path) -> String {
+        native_proxy::tun_install_driver_json(root)
+    }
+
+    /// 开启 TUN 会话。
+    pub fn tun_start_json(root: &Path) -> String {
+        native_proxy::tun_start_json(root)
+    }
+
+    /// 关闭 TUN 会话（幂等）。
+    pub fn tun_stop_json() -> String {
+        native_proxy::tun_stop_json()
+    }
+
+    /// 以管理员身份重启本程序（UAC 弹窗）。
+    pub fn relaunch_elevated_json() -> String {
+        native_proxy::relaunch_elevated_json()
+    }
+
+    /// 节点延迟：经该节点对固定明文目标发探针，量首个响应字节。
+    pub fn delay_json(index: usize) -> String {
+        native_proxy::delay_json(index)
+    }
+}
+
 pub mod ocr;
 // Plan A·P2（2026-12-13）：`lunac.pet.json` 单文件读写 / 迁移从 `pet.rs` 搬到同级模块
 // （纯机械搬运，零逻辑改动）；`pet.rs` 用 `pub use crate::pet_model_file::*;` 转发，

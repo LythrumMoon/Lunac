@@ -187,12 +187,58 @@ fn disable_system_proxy(root: &Path) -> Response {
     Response::ok(json!({ "ok": true, "systemProxy": state["systemProxy"].clone() }))
 }
 
+/// 核心返回的 JSON 文本 → `Value`（解析失败如实标注，不猜）。
+fn core_json(raw: String) -> Value {
+    serde_json::from_str::<Value>(&raw)
+        .unwrap_or_else(|_| json!({ "ok": false, "error": "核心返回了无法解析的结果" }))
+}
+
+/// 实时 TUN / Wintun 状态：纯读（不加载 DLL、不改任何全局状态）。
+///
+/// 数据源是 `lunac_core::proxy_native::tun_status_json`（驱动是否安装、
+/// 是否已提权、会话是否在跑），界面据此决定显示哪个按钮。
+fn tun_status_value(root: &Path) -> Value {
+    core_json(lunac_core::proxy_native::tun_status_json(root))
+}
+
 pub fn dispatch(root: &Path, method: &str, rest: &str, _target: &str, body: &[u8]) -> Response {
     let mut parts = rest.split('/');
     let action = parts.next().unwrap_or("");
     let sub = parts.next().unwrap_or("");
     match (method, action, sub) {
-        ("GET", "state", _) => Response::ok(json!({ "ok": true, "state": load_state(root) })),
+        ("GET", "state", _) => {
+            let state = load_state(root);
+            // TUN 摘要跟着状态一起下发：界面一次读取就能同时刷新引擎与 Wintun 徽标。
+            Response::ok(json!({ "ok": true, "state": state, "tun": tun_status_value(root) }))
+        }
+        ("GET", "tun", _) => Response::ok(json!({ "ok": true, "tun": tun_status_value(root) })),
+        ("POST", "tun", _) => {
+            let value = match body_json(body) {
+                Ok(value) => value,
+                Err(error) => return Response::error("400 Bad Request", error),
+            };
+            let action = value.get("action").and_then(Value::as_str).unwrap_or("");
+            let result = match action {
+                "install" => core_json(lunac_core::proxy_native::tun_install_driver_json(root)),
+                "start" => core_json(lunac_core::proxy_native::tun_start_json(root)),
+                "stop" => core_json(lunac_core::proxy_native::tun_stop_json()),
+                "elevate" => core_json(lunac_core::proxy_native::relaunch_elevated_json()),
+                _ => return Response::error("400 Bad Request", "unknown tun action"),
+            };
+            Response::ok(json!({ "ok": true, "result": result, "tun": tun_status_value(root) }))
+        }
+        ("POST", "delay", _) => {
+            let value = match body_json(body) {
+                Ok(value) => value,
+                Err(error) => return Response::error("400 Bad Request", error),
+            };
+            let index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            // 真实探针：经节点请求固定明文目标的首个响应字节耗时（服务端口径在核心内）。
+            Response::ok(json!({
+                "ok": true,
+                "probe": core_json(lunac_core::proxy_native::delay_json(index)),
+            }))
+        }
         ("GET", "config", _) => {
             let state = load_state(root);
             Response::ok(json!({ "ok": true, "config": state["config"].clone() }))
@@ -340,6 +386,34 @@ mod tests {
         assert_eq!(state["logs"][0]["text"], "example.com -> direct");
         dispatch(&root, "POST", "stop", "", b"{}");
         assert_eq!(load_state(&root)["status"]["running"], false);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// TUN 状态 / 延迟探针两条路由都只反映核心真实返回，不编造字段。
+    #[test]
+    fn tun_status_and_delay_routes_wrap_the_core() {
+        let root = temp_root("tun");
+        let response = dispatch(&root, "GET", "tun", "", b"");
+        assert_eq!(response.status, "200 OK");
+        let value: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(value["ok"], true);
+        assert!(value["tun"]["supported"].is_boolean());
+        assert!(value["tun"]["installed"].is_boolean());
+
+        let response = dispatch(&root, "POST", "tun", "", br#"{"action":"bogus"}"#);
+        assert_eq!(response.status, "400 Bad Request");
+
+        // 越界索引不会发起任何网络探针，只回核心的「节点序号越界」。
+        let response = dispatch(&root, "POST", "delay", "", br#"{"index":999999}"#);
+        assert_eq!(response.status, "200 OK");
+        let value: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["probe"]["ok"], false);
+        assert_eq!(value["probe"]["ms"], 0);
+
+        let response = dispatch(&root, "GET", "state", "", b"");
+        let value: Value = serde_json::from_str(&response.body).unwrap();
+        assert!(value["tun"].is_object());
         let _ = std::fs::remove_dir_all(root);
     }
 }
