@@ -218,8 +218,8 @@ describe("ScreenshotPane", () => {
     window.localStorage.setItem(
       "lunac.shot.history",
       JSON.stringify([
-        { path: "D:/shots/alpha.png", at: 1, width: 800, height: 600 },
-        { path: "D:/shots/beta.png", at: 2, width: 1024, height: 768 },
+        { path: "D:/shots/alpha.png", at: 1, width: 800, height: 600, mode: "fullscreen" },
+        { path: "D:/shots/beta.png", at: 2, width: 1024, height: 768, mode: "fullscreen" },
       ]),
     );
     render(<ScreenshotPane showHead={false} />);

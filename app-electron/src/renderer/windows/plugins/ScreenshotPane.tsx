@@ -87,6 +87,8 @@ export interface ShotSavedEvent {
   at: number;
   width?: number;
   height?: number;
+  /** Batch 15：这张图是哪种模式截的（老主进程不带时按 `region` 归一化）。 */
+  mode?: ShotMode;
 }
 
 /**
@@ -213,6 +215,15 @@ export interface ShotHistoryEntry {
   /** 图片像素尺寸；还没载入过预览时留空。 */
   width?: number;
   height?: number;
+  /** Batch 15：这张历史属于哪种截屏模式（老数据缺省按 `region`）。 */
+  mode: ShotMode;
+}
+
+/** 把未知值收敛成合法 `ShotMode`（老历史缺 `mode` 时按区域截屏归一）。 */
+function asShotMode(value: unknown): ShotMode {
+  return value === "fullscreen" || value === "window" || value === "delayed" || value === "region"
+    ? value
+    : "region";
 }
 
 function readHistory(): ShotHistoryEntry[] {
@@ -232,6 +243,7 @@ function readHistory(): ShotHistoryEntry[] {
         at: typeof item.at === "number" ? item.at : Date.now(),
         width: typeof item.width === "number" ? item.width : undefined,
         height: typeof item.height === "number" ? item.height : undefined,
+        mode: asShotMode(item.mode),
       }))
       .slice(0, 60);
   } catch {
@@ -372,6 +384,7 @@ export function ScreenshotPane({
           at: typeof payload.at === "number" ? payload.at : Date.now(),
           width: payload.width,
           height: payload.height,
+          mode: asShotMode(payload.mode),
         },
         ...current.filter((item) => item.path !== payload.path),
       ]);
@@ -426,7 +439,7 @@ export function ScreenshotPane({
       setShotPath(path);
       setPreviewFailed(false);
       setEntries((current) => [
-        { path, at: Date.now() },
+        { path, at: Date.now(), mode },
         ...current.filter((item) => item.path !== path),
       ]);
       setNotice("截屏已保存，可在右侧查看或直达 OCR");
@@ -553,16 +566,21 @@ export function ScreenshotPane({
 
   const saveDirLabel = saveDir.trim() || DEFAULT_SHOT_DIR;
 
+  // Batch 15：历史列表同时按「当前选中的截屏模式」+「搜索关键词」过滤——
+  // 切到「全屏 / 活动窗口 / 区域框选 / 延时」时只列对应模式截出来的图。
   const visible = useMemo(() => {
     const keyword = query.trim().toLowerCase();
-    if (!keyword) {
-      return entries;
-    }
     return entries.filter((item) => {
+      if (asShotMode(item.mode) !== mode) {
+        return false;
+      }
+      if (!keyword) {
+        return true;
+      }
       const name = shotFileName(item.path).toLowerCase();
       return name.includes(keyword) || item.path.toLowerCase().includes(keyword);
     });
-  }, [entries, query]);
+  }, [entries, mode, query]);
 
   const selected = entries.find((item) => item.path === shotPath) ?? null;
 

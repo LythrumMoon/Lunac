@@ -417,102 +417,41 @@ describe("SideChatDrawer", () => {
     expect(input.value).toBe("写了一半的草稿");
   });
 
-  it("renders the dual usage / context bar instead of the text status line", () => {
+  it("BATCH15: renders no usage / context dual bar or popover in the side composer", () => {
     const controller = new SideChatController({ sender: () => true });
-    const { rerender } = render(<SideChatDrawer controller={controller} />);
+    render(
+      <SideChatDrawer controller={controller} />,
+    );
     // 旧的纯文字状态行已经移除。
     expect(document.querySelector(".lunac-side-chat__context-bar")).toBeNull();
     expect(screen.queryByText(/轮 · 约/)).toBeNull();
-
-    const bar = screen.getByTestId("side-chat-usage-bar");
-    expect(bar.textContent).toContain("用量");
-    expect(bar.textContent).toContain("上下文");
-    // 无数据时如实显示 0% / 0 / 200k。
-    expect(bar.textContent).toContain("0%");
-    expect(bar.textContent).toContain("0 / 200k");
-    expect(screen.getAllByRole("progressbar")).toHaveLength(2);
-
-    rerender(<SideChatDrawer controller={controller} usageTokens={50_000} contextLimit={200_000} />);
-    const filled = screen.getByTestId("side-chat-usage-bar");
-    // 与主对话同一个 `formatTokenCount`：5 位数保留一位小数。
-    expect(filled.textContent).toContain("50.0k");
-    expect(filled.textContent).toContain("25%");
-    expect(filled.textContent).toContain("50.0k / 200k");
+    // 底栏不再有 `用量` / `上下文` 双段条与弹窗。
+    expect(screen.queryByTestId("side-chat-usage-bar")).toBeNull();
+    expect(screen.queryByTestId("side-chat-usage-capsule")).toBeNull();
+    expect(screen.queryByTestId("side-chat-context-capsule")).toBeNull();
+    expect(screen.queryByTestId("side-chat-usage-popover")).toBeNull();
+    expect(document.querySelector(".lunac-input-card__dualslot")).toBeNull();
+    expect(screen.queryAllByRole("progressbar")).toHaveLength(0);
   });
 
-  it("opens the usage popover above the 用量 capsule and closes it on Escape", () => {
+  it("BATCH15: centres the model picker as an overlay instead of a corner popup", () => {
     const controller = new SideChatController({ sender: () => true });
-    controller.send("第一问");
     render(
       <SideChatDrawer
         controller={controller}
-        models={[{ id: "m1", name: "模型甲" }]}
+        models={[
+          { id: "m1", name: "模型甲" },
+          { id: "m2", name: "模型乙" },
+        ]}
         defaultModelId="m1"
-        usageTokens={12_000}
-        contextLimit={200_000}
       />,
     );
-
-    // 面板初始不存在。
-    expect(screen.queryByRole("dialog", { name: "侧对话用量明细" })).toBeNull();
-
-    const capsule = screen.getByTestId("side-chat-usage-capsule");
-    expect(capsule.textContent).toBe("用量");
-    expect(capsule.getAttribute("data-active")).toBe("false");
-
-    fireEvent.click(capsule);
-    const popover = screen.getByRole("dialog", { name: "侧对话用量明细" });
-    expect(popover.className).toContain("lunac-side-chat__usage-popover");
-    // 打开时胶囊边界高亮。
-    expect(screen.getByTestId("side-chat-usage-capsule").getAttribute("data-active")).toBe(
-      "true",
-    );
-    // 内容：轮次 / 输入输出字符 / 当前模型 / 同步主上下文状态。
-    expect(popover.textContent).toContain("本会话轮次");
-    expect(popover.textContent).toContain("输入字符");
-    expect(popover.textContent).toContain("输出字符");
-    expect(popover.textContent).toContain("当前模型");
-    expect(popover.textContent).toContain("模型甲");
-    expect(popover.textContent).toContain("同步主上下文");
-    expect(popover.textContent).toContain("已开启");
-
-    fireEvent.keyDown(document, { key: "Escape" });
-    expect(screen.queryByRole("dialog", { name: "侧对话用量明细" })).toBeNull();
-    expect(screen.getByTestId("side-chat-usage-capsule").getAttribute("data-active")).toBe(
-      "false",
-    );
-  });
-
-  it("jumps to the usage settings and to the context tab from the capsules", () => {
-    const onOpenUsageSettings = vi.fn();
-    const onOpenContextTab = vi.fn();
-    const controller = new SideChatController({ sender: () => true });
-    render(
-      <SideChatDrawer
-        controller={controller}
-        onOpenUsageSettings={onOpenUsageSettings}
-        onOpenContextTab={onOpenContextTab}
-      />,
-    );
-
-    fireEvent.click(screen.getByTestId("side-chat-usage-capsule"));
-    const entry = screen.getByTestId("side-chat-usage-detail-entry");
-    expect(entry.textContent).toContain("查看详细用量");
-    fireEvent.click(entry);
-    expect(onOpenUsageSettings).toHaveBeenCalledTimes(1);
-    // 入口点击后弹窗必须收起。
-    expect(screen.queryByRole("dialog", { name: "侧对话用量明细" })).toBeNull();
-
-    fireEvent.click(screen.getByTestId("side-chat-context-capsule"));
-    expect(onOpenContextTab).toHaveBeenCalledTimes(1);
-  });
-
-  it("keeps the detail entry out when no usage-settings handler is wired", () => {
-    const controller = new SideChatController({ sender: () => true });
-    render(<SideChatDrawer controller={controller} />);
-    fireEvent.click(screen.getByTestId("side-chat-usage-capsule"));
-    expect(screen.getByRole("dialog", { name: "侧对话用量明细" })).toBeTruthy();
-    expect(screen.queryByTestId("side-chat-usage-detail-entry")).toBeNull();
+    expect(screen.queryByTestId("side-chat-model-overlay")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "选择侧对话模型" }));
+    expect(screen.getByTestId("side-chat-model-overlay")).toBeTruthy();
+    fireEvent.click(screen.getByRole("option", { name: "模型乙" }));
+    expect(controller.getSnapshot().modelId).toBe("m2");
+    expect(screen.queryByTestId("side-chat-model-overlay")).toBeNull();
   });
 
   it("prefills a pending quote into the input exactly once instead of auto-sending", () => {

@@ -13,13 +13,6 @@
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
-import {
-  CONTEXT_CAPSULE_LABEL,
-  DEFAULT_CONTEXT_LIMIT,
-  USAGE_CAPSULE_LABEL,
-  USAGE_DETAIL_ENTRY_LABEL,
-  formatTokenCount,
-} from "./ChatInputCard";
 import { ChatMarkdown } from "./ChatMarkdown";
 import { clipSessionTitle, sessionTopicFor, stripAttachmentNoise } from "./SessionSidebar";
 
@@ -775,17 +768,6 @@ export interface SideChatDrawerProps {
   sourceSessionId?: string;
   sourceSessionTitle?: string;
   onJumpToSource?: (sessionId: string) => void;
-  /** Token usage of the active side conversation (left usage segment). */
-  usageTokens?: number;
-  /** Context window limit of the side-chat model (right segment). */
-  contextLimit?: number;
-  /**
-   * Batch 5 / UI-2 对齐主对话：「用量」胶囊的弹窗底部入口跳到 AI 设置 →
-   * 用量与成本。不传就不渲染那个按钮（而不是渲染一个点了没反应的按钮）。
-   */
-  onOpenUsageSettings?: () => void;
-  /** 「上下文」胶囊：直接切到预览区的 `上下文` 标签页。 */
-  onOpenContextTab?: () => void;
 }
 
 /** Caret of the session dropdown/capsule (linear SVG, no emoji, no icon font). */
@@ -963,20 +945,12 @@ export function SideChatDrawer({
   sourceSessionId,
   sourceSessionTitle,
   onJumpToSource,
-  usageTokens,
-  contextLimit,
-  onOpenUsageSettings,
-  onOpenContextTab,
 }: SideChatDrawerProps) {
   const snapshot = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<SideChatAttachment[]>([]);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
-  /** Batch 5 / UI-2：`用量` 胶囊的独立精简面板（主对话同一条交互）。 */
-  const [usagePopoverOpen, setUsagePopoverOpen] = useState(false);
-  const usageSlotRef = useRef<HTMLDivElement>(null);
-  const usageCapsuleRef = useRef<HTMLButtonElement>(null);
   /**
    * Inline `@` reference chip sitting above the input. Seeded from the main
    * chat's quote and removable with its borderless `×`.
@@ -984,8 +958,6 @@ export function SideChatDrawer({
   const [reference, setReference] = useState<{ title: string; excerpt: string } | null>(null);
   /** `@` 芯片的完整引用摘要面板：点击 / 悬浮展开（对齐主对话）。 */
   const [refOpen, setRefOpen] = useState(false);
-  /** 左侧用量段的水位：本会话里见过的最大窗口占用（只增不减）。 */
-  const [usagePeak, setUsagePeak] = useState(0);
   const consumed = useRef<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -1014,7 +986,6 @@ export function SideChatDrawer({
     // 换会话后旧弹层指向的是另一条会话，必须收起。
     setModelMenuOpen(false);
     setSessionMenuOpen(false);
-    setUsagePopoverOpen(false);
     setRefOpen(false);
   }, [snapshot.activeSessionId]);
 
@@ -1037,44 +1008,25 @@ export function SideChatDrawer({
     }
   }, [snapshot.messages.length, snapshot.busy]);
 
+  /** Batch 15：侧对话底栏的 `用量` / `上下文` 双段条与弹窗已删除，
+   *  Esc 收起模型 / 会话弹层的规则仍保留。 */
   useEffect(() => {
-    const used = Math.max(0, Math.trunc(usageTokens ?? 0));
-    if (used <= 0) {
+    if (!modelMenuOpen && !sessionMenuOpen) {
       return;
     }
-    setUsagePeak((peak) => Math.max(peak, used));
-  }, [usageTokens]);
-
-  /**
-   * 用量面板只在聚焦 / 激活期间存在：点面板外或按 Esc 收起，Esc 顺手把
-   * 焦点还给胶囊（与主对话 `ChatInputCard` 完全同一条规则）。
-   */
-  useEffect(() => {
-    if (!usagePopoverOpen) {
-      return;
-    }
-    const onPointerDown = (event: MouseEvent) => {
-      const target = event.target as Node | null;
-      if (target && usageSlotRef.current?.contains(target)) {
-        return;
-      }
-      setUsagePopoverOpen(false);
-    };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") {
         return;
       }
       event.stopPropagation();
-      setUsagePopoverOpen(false);
-      usageCapsuleRef.current?.focus();
+      setModelMenuOpen(false);
+      setSessionMenuOpen(false);
     };
-    document.addEventListener("mousedown", onPointerDown, true);
     document.addEventListener("keydown", onKeyDown, true);
     return () => {
-      document.removeEventListener("mousedown", onPointerDown, true);
       document.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [usagePopoverOpen]);
+  }, [modelMenuOpen, sessionMenuOpen]);
 
   const send = () => {
     const text = input.trim();
@@ -1103,34 +1055,6 @@ export function SideChatDrawer({
   const effectiveModel = (models ?? []).find((model) => model.id === effectiveModelId);
   const modelLabel = effectiveModel?.name || effectiveModelId || "默认模型";
 
-  // 用量 / 上下文双段：没有上报时如实显示 0，而不是编一个估算值。
-  const usedTokens = Math.max(0, Math.trunc(usageTokens ?? 0));
-  const windowLimit = Math.max(1, Math.trunc(contextLimit ?? DEFAULT_CONTEXT_LIMIT));
-  // 上下文段是「此刻」的窗口占用，用量段是「本次会话」的峰值：主对话里两者
-  // 也走两条轨道，侧对话没有 turn 级上报，所以左段取见过的最大值。
-  const usageTokensUsed = Math.max(usagePeak, usedTokens);
-  const contextUsed = Math.min(usedTokens, windowLimit);
-  const contextPercent = Math.max(0, Math.min(100, Math.round((contextUsed / windowLimit) * 100)));
-  const usagePercent = Math.max(
-    0,
-    Math.min(100, Math.round((usageTokensUsed / windowLimit) * 100)),
-  );
-
-  /**
-   * 用量面板的三行估算：侧对话没有 turn 级 usage 上报，所以只按已落盘的
-   * 文本长度如实估算「字符」，再折一个 token 近似值（中文/英文混排按
-   * 2 字符≈1 token 是保守口径，不当作真实计费数字）。
-   */
-  const turns = snapshot.messages.filter((message) => message.mine).length;
-  const charsOf = (mine: boolean) =>
-    snapshot.messages
-      .filter((message) => message.mine === mine)
-      .reduce((total, message) => total + message.text.length, 0);
-  const inputChars = charsOf(true);
-  const outputChars = charsOf(false);
-  const totalChars = inputChars + outputChars;
-  const approxTokens = Math.ceil(totalChars / 2);
-
   const sessions = snapshot.sessions;
 
   return (
@@ -1152,7 +1076,6 @@ export function SideChatDrawer({
               title={`侧对话：${snapshot.title}`}
               onClick={() => {
                 setModelMenuOpen(false);
-                setUsagePopoverOpen(false);
                 setSessionMenuOpen((open) => !open);
               }}
             >
@@ -1334,16 +1257,26 @@ export function SideChatDrawer({
               </span>
             </div>
           ) : null}
+          {/* Batch 15：附件复刻主对话方形卡片——图片走缩略图卡片，普通文件走
+              「图标 + 短文件名」竖卡，右上角无背景 `×` 删除。 */}
           {attachments.length > 0 ? (
-            <div className="lunac-side-chat__attachments">
+            <div className="lunac-side-chat__attachments" data-testid="side-chat-attachments">
               {attachments.map((file) => (
-                <span key={file.id} className="lunac-side-chat__attachment">
+                <span
+                  key={file.id}
+                  className="lunac-side-chat__attachment-card"
+                  title={file.name}
+                >
                   {file.src ? (
                     <img className="lunac-side-chat__attachment-thumb" src={file.src} alt="" />
                   ) : (
-                    <PaperclipIcon />
+                    <>
+                      <span className="lunac-side-chat__attachment-icon" aria-hidden="true">
+                        <PaperclipIcon />
+                      </span>
+                      <span className="lunac-side-chat__attachment-name">{file.name}</span>
+                    </>
                   )}
-                  <span className="lunac-side-chat__attachment-name">{file.name}</span>
                   <button
                     type="button"
                     className="lunac-side-chat__attachment-remove"
@@ -1357,6 +1290,10 @@ export function SideChatDrawer({
                 </span>
               ))}
             </div>
+          ) : null}
+          {/* Batch 15：附件 / `@` 引用芯片与输入文字之间一条极细分隔线。 */}
+          {attachments.length > 0 || reference ? (
+            <span className="lunac-side-chat__composer-divider" aria-hidden="true" />
           ) : null}
           <textarea
             className="lunac-side-chat__input"
@@ -1382,147 +1319,7 @@ export function SideChatDrawer({
             }}
           />
 
-          {/* 双段用量 / 上下文：直接复用主对话同一套 token 与样式类。 */}
-          <div
-            className="lunac-input-card__dualslot lunac-side-chat__usage"
-            data-testid="side-chat-usage-bar"
-          >
-            <div
-              className="lunac-input-card__slot lunac-input-card__slot--left"
-              ref={usageSlotRef}
-            >
-              <button
-                type="button"
-                ref={usageCapsuleRef}
-                className="lunac-input-card__usage-capsule lunac-input-card__usage-capsule--left"
-                data-testid="side-chat-usage-capsule"
-                data-active={usagePopoverOpen ? "true" : "false"}
-                aria-expanded={usagePopoverOpen}
-                aria-label="侧对话用量"
-                onClick={() => {
-                  setModelMenuOpen(false);
-                  setSessionMenuOpen(false);
-                  setUsagePopoverOpen((open) => !open);
-                }}
-              >
-                {USAGE_CAPSULE_LABEL}
-              </button>
-              <div
-                className="lunac-input-card__usage-track"
-                role="progressbar"
-                aria-label="Token 用量"
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={usagePercent}
-              >
-                <span
-                  className="lunac-input-card__usage-fill"
-                  style={{ width: `${usagePercent}%` }}
-                />
-              </div>
-              <span className="lunac-input-card__usage-percent">{usagePercent}%</span>
-              <span className="lunac-input-card__usage-count">
-                {formatTokenCount(usageTokensUsed)}
-              </span>
-              {usagePopoverOpen ? (
-                <div
-                  className="lunac-side-chat__usage-popover"
-                  data-testid="side-chat-usage-popover"
-                  role="dialog"
-                  aria-label="侧对话用量明细"
-                >
-                  <div className="lunac-side-chat__usage-popover-title">侧对话用量</div>
-                  <div className="lunac-side-chat__usage-popover-total">
-                    <span className="lunac-side-chat__usage-popover-label">本会话轮次</span>
-                    <span className="lunac-side-chat__usage-popover-value">{turns}</span>
-                  </div>
-                  <div className="lunac-side-chat__usage-popover-grid">
-                    <span className="lunac-side-chat__usage-popover-item">
-                      <span className="lunac-side-chat__usage-popover-label">输入字符</span>
-                      <span className="lunac-side-chat__usage-popover-value">
-                        {formatTokenCount(inputChars)}
-                      </span>
-                    </span>
-                    <span className="lunac-side-chat__usage-popover-item">
-                      <span className="lunac-side-chat__usage-popover-label">输出字符</span>
-                      <span className="lunac-side-chat__usage-popover-value">
-                        {formatTokenCount(outputChars)}
-                      </span>
-                    </span>
-                    <span className="lunac-side-chat__usage-popover-item">
-                      <span className="lunac-side-chat__usage-popover-label">总字符</span>
-                      <span className="lunac-side-chat__usage-popover-value">
-                        {formatTokenCount(totalChars)}
-                      </span>
-                    </span>
-                    <span className="lunac-side-chat__usage-popover-item">
-                      <span className="lunac-side-chat__usage-popover-label">估算 tokens</span>
-                      <span className="lunac-side-chat__usage-popover-value">
-                        {formatTokenCount(approxTokens)}
-                      </span>
-                    </span>
-                    <span className="lunac-side-chat__usage-popover-item">
-                      <span className="lunac-side-chat__usage-popover-label">当前模型</span>
-                      <span className="lunac-side-chat__usage-popover-value">{modelLabel}</span>
-                    </span>
-                    <span className="lunac-side-chat__usage-popover-item">
-                      <span className="lunac-side-chat__usage-popover-label">同步主上下文</span>
-                      <span className="lunac-side-chat__usage-popover-value">
-                        {snapshot.syncMainContext ? "已开启" : "已关闭"}
-                      </span>
-                    </span>
-                  </div>
-                  {onOpenUsageSettings ? (
-                    <button
-                      type="button"
-                      className="lunac-side-chat__usage-popover-entry"
-                      data-testid="side-chat-usage-detail-entry"
-                      onClick={() => {
-                        setUsagePopoverOpen(false);
-                        onOpenUsageSettings();
-                      }}
-                    >
-                      {`${USAGE_DETAIL_ENTRY_LABEL} →`}
-                    </button>
-                  ) : null}
-                </div>
-              ) : null}
-            </div>
-            <div className="lunac-input-card__slot lunac-input-card__slot--right">
-              <span className="lunac-input-card__usage-count">
-                {formatTokenCount(contextUsed)}
-                <span className="lunac-input-card__usage-limit">
-                  {" / "}
-                  {formatTokenCount(windowLimit)}
-                </span>
-              </span>
-              <div
-                className="lunac-input-card__usage-track"
-                role="progressbar"
-                aria-label="上下文占用"
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={contextPercent}
-              >
-                <span
-                  className="lunac-input-card__usage-fill"
-                  style={{ width: `${contextPercent}%` }}
-                />
-              </div>
-              <span className="lunac-input-card__usage-percent">{contextPercent}%</span>
-              <button
-                type="button"
-                className="lunac-input-card__usage-capsule lunac-input-card__usage-capsule--right"
-                data-testid="side-chat-context-capsule"
-                aria-label="打开上下文标签页"
-                title="打开上下文"
-                onClick={() => onOpenContextTab?.()}
-              >
-                {CONTEXT_CAPSULE_LABEL}
-              </button>
-            </div>
-          </div>
-
+          {/* Batch 15：侧对话底栏不再有 `用量` / `上下文` 双段条与弹窗。 */}
           <div className="lunac-side-chat__composer-row">
             <button
               type="button"
@@ -1544,36 +1341,12 @@ export function SideChatDrawer({
                 title={effectiveModelId ? `侧对话模型：${modelLabel}` : `跟随主对话：${modelLabel}`}
                 onClick={() => {
                   setSessionMenuOpen(false);
-                  setUsagePopoverOpen(false);
                   setModelMenuOpen((open) => !open);
                 }}
               >
                 <span className="lunac-side-chat__model-name">{modelLabel}</span>
                 <ChevronDownIcon />
               </button>
-              {modelMenuOpen ? (
-                <div className="lunac-side-chat__menu" role="listbox" aria-label="侧对话模型">
-                  {(models ?? []).map((model) => (
-                    <div
-                      key={model.id}
-                      role="option"
-                      aria-selected={model.id === effectiveModelId}
-                      className="lunac-side-chat__option"
-                      onClick={() => {
-                        controller.setModel(model.id);
-                        setModelMenuOpen(false);
-                      }}
-                    >
-                      <span className="lunac-side-chat__option-name">{model.name}</span>
-                    </div>
-                  ))}
-                  {(models ?? []).length === 0 ? (
-                    <div className="lunac-side-chat__option lunac-side-chat__option--empty">
-                      尚未配置模型
-                    </div>
-                  ) : null}
-                </div>
-              ) : null}
             </div>
 
             <span className="lunac-side-chat__spacer" />
@@ -1633,6 +1406,41 @@ export function SideChatDrawer({
           </div>
         </div>
       </footer>
+      {/* Batch 15：模型选择弹窗居中弹在预览工作区正中间（`.lunac-side-chat`）。 */}
+      {modelMenuOpen ? (
+        <div
+          className="lunac-side-chat__model-overlay"
+          data-testid="side-chat-model-overlay"
+          onClick={() => setModelMenuOpen(false)}
+        >
+          <div
+            className="lunac-side-chat__model-dialog"
+            role="listbox"
+            aria-label="侧对话模型"
+            onClick={(event) => event.stopPropagation()}
+          >
+            {(models ?? []).map((model) => (
+              <div
+                key={model.id}
+                role="option"
+                aria-selected={model.id === effectiveModelId}
+                className="lunac-side-chat__option"
+                onClick={() => {
+                  controller.setModel(model.id);
+                  setModelMenuOpen(false);
+                }}
+              >
+                <span className="lunac-side-chat__option-name">{model.name}</span>
+              </div>
+            ))}
+            {(models ?? []).length === 0 ? (
+              <div className="lunac-side-chat__option lunac-side-chat__option--empty">
+                尚未配置模型
+              </div>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
     </aside>
   );
 }

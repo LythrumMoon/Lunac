@@ -2321,13 +2321,6 @@ export function ChatInputCard({
           >
             {USAGE_CAPSULE_LABEL}
           </button>
-          <span
-            className="lunac-input-card__usage-cache"
-            data-testid="composer-usage-left-cache"
-            title={`缓存命中率 ${formatCacheHitRatio(usageDetails?.cacheHitRatio)}`}
-          >
-            {formatCacheHitRatio(usageDetails?.cacheHitRatio)}
-          </span>
           <div
             className="lunac-input-card__usage-track"
             role="progressbar"
@@ -2341,7 +2334,13 @@ export function ChatInputCard({
               style={{ width: `${usagePercent}%` }}
             />
           </div>
-          <span className="lunac-input-card__usage-percent">{usagePercent}%</span>
+          <span
+            className="lunac-input-card__usage-cache"
+            data-testid="composer-usage-left-cache"
+            title={`缓存命中率 ${formatCacheHitRatio(usageDetails?.cacheHitRatio)}`}
+          >
+            {formatCacheHitRatio(usageDetails?.cacheHitRatio)}
+          </span>
           <span
             className="lunac-input-card__usage-count"
             data-testid="composer-usage-left-count"
@@ -2451,6 +2450,7 @@ export function ChatInputCard({
               {formatTokenCount(contextLimit)}
             </span>
           </span>
+          <span className="lunac-input-card__usage-percent">{contextPercent}%</span>
           <div
             className="lunac-input-card__usage-track"
             role="progressbar"
@@ -2464,7 +2464,6 @@ export function ChatInputCard({
               style={{ width: `${contextPercent}%` }}
             />
           </div>
-          <span className="lunac-input-card__usage-percent">{contextPercent}%</span>
           <button
             type="button"
             className="lunac-input-card__usage-capsule lunac-input-card__usage-capsule--right"

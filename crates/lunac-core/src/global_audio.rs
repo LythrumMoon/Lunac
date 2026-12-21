@@ -1533,7 +1533,6 @@ pub fn set_mode(
             "没有检测到成对的 VB-Cable 虚拟声卡（CABLE Input + CABLE Output），请先安装驱动",
         ));
     };
-    let cable_playback_id = cable_playback.id.clone();
     let cable_playback_name = cable_playback.name.clone();
     let cable = cable_capture;
     let Some(target) = find_output(&probe, output_device) else {
@@ -1619,6 +1618,7 @@ pub fn set_mode(
     }
 
     let mut cfg = load_config(root);
+    let previous_mode = cfg.audio_mode.clone();
     cfg.audio_mode = "global".to_string();
     cfg.selected_output = selected_output.clone();
     cfg.buffer_profile = profile;
@@ -1629,10 +1629,24 @@ pub fn set_mode(
 
     // 桥已经真的跑起来了，才把系统默认播放设备切到配对的 CABLE Input。
     // 先切后起桥的话，桥起不来时系统会把声音全送进虚拟声卡 —— 那就是「没声音」。
-    if let Err(error) = set_windows_default_output(&cable_playback_id)
-        .or_else(|_| set_windows_default_output(&cable_playback_name))
-    {
-        eprintln!("[global-audio] switch default output to cable failed: {error}");
+    //
+    // Batch 15：不再拿 cpal 的名字做模糊匹配直接切（同机装普通 + 16ch 两版时会
+    // 打错设备），而是先从 `IMMDeviceEnumerator` 枚举到的真实播放设备里按
+    // `cable input` + `16ch` 严格解析出准确的 endpoint ID，再调 `set_default_endpoint`；
+    // 切完立刻校验是否真的切过去，没切过去等 150ms 自动重试一次；仍失败就如实报错，
+    // 绝不静默吞掉装作托管成功。
+    let cable_16ch = is_vbcable_16ch(&cable_playback_name);
+    if let Err(message) = switch_default_output_to_cable(cable_16ch) {
+        if let Ok(mut guard) = BRIDGE.lock() {
+            *guard = None;
+        }
+        stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        // 托管没成功：把配置里的 audio_mode 回退，别让下次启动以为全局模式真的开着。
+        let mut rollback = load_config(root);
+        rollback.audio_mode = previous_mode;
+        let _ = save_config(root, &rollback);
+        return Err(GlobalAudioError::new("DEFAULT_OUTPUT_FAILED", message));
     }
 
     if let Ok(mut guard) = BRIDGE.lock() {
@@ -1646,6 +1660,40 @@ pub fn set_mode(
         });
     }
     Ok(status(root))
+}
+
+/// 把 Windows 默认播放设备切到配对的 CABLE Input，并校验真的切过去了。
+///
+/// Batch 15：
+/// ① 先从 `IMMDeviceEnumerator` 枚举到的真实播放设备里严格解析出 endpoint ID
+///    （`resolve_cable_playback_endpoint`），不再用 cpal 的模糊名字；
+/// ② 切完立刻用 `current_default_output_id()` 校验；
+/// ③ 没切过去（COM 尚未就绪 / 系统刚枚举完设备）等 150ms 自动重试 1 次；
+/// ④ 仍失败返回明确中文错误，由上层如实告知用户，不装作托管成功。
+#[cfg(windows)]
+fn switch_default_output_to_cable(prefer_16ch: bool) -> Result<(), String> {
+    let endpoint = crate::audio_endpoint::resolve_cable_playback_endpoint(prefer_16ch)?;
+    for attempt in 0..2 {
+        crate::audio_endpoint::set_default_endpoint(&endpoint.id)?;
+        if let Ok(current) = crate::audio_endpoint::current_default_output_id() {
+            if current.eq_ignore_ascii_case(&endpoint.id) {
+                return Ok(());
+            }
+        }
+        if attempt == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    }
+    Err(format!(
+        "没能把系统默认播放设备切到 {}；请在 Windows 声音设置里手动选择 CABLE Input 后重试",
+        endpoint.name
+    ))
+}
+
+/// 非 Windows：没有 IPolicyConfig / IMMDeviceEnumerator，空实现。
+#[cfg(not(windows))]
+fn switch_default_output_to_cable(_prefer_16ch: bool) -> Result<(), String> {
+    Ok(())
 }
 
 /// 兼容旧调用方：只切模式 / 输出设备，缓冲档位保持持久化里的值。

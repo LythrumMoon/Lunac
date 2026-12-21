@@ -6495,7 +6495,12 @@ where
     // E8.5：把用户档位交给 Shell 隔离策略（`--permission-mode bypassPermissions`
     // 默认走用户态 Job 限额；只有显式 `LUNAC_SANDBOX_STRICT=1` 才开严格 AppContainer）。
     // 只影响**隔离级别**，不改变审批通道与危险命令硬闸。
-    sandbox_win::set_permission_mode(&cli.permission_mode);
+    let effective_permission_mode = if cli.skip_permissions {
+        "bypassPermissions"
+    } else {
+        cli.permission_mode.as_str()
+    };
+    sandbox_win::set_permission_mode(effective_permission_mode);
     let mut tools_ctx = tools::Ctx {
         cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         add_dirs,

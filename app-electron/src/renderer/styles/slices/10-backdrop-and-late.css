@@ -35,8 +35,9 @@
 .lunac-themed-backdrop__scrim {
   position: absolute;
   inset: 0;
-  /* Soft dark scrim so text stays readable over a bright picture. */
-  background: rgba(var(--lunac-black-rgb), 0.34);
+  /* Layer 2：轻暗蒙版与图片层同向随滑块走——滑块 0% 时图片与蒙版都为 0，
+     100% 精准露出底层 `var(--lunac-surface)` 原色；100% 时为 0.34。 */
+  background: rgba(var(--lunac-black-rgb), calc(0.34 * var(--lunac-bg-opacity, 0.35)));
 }
 
 /* Launcher: only the result area carries the picture, the search bar stays
@@ -61,11 +62,9 @@
 }
 
 .lunac-launcher__results-scroll[data-backdrop="picture"] .lunac-themed-backdrop__scrim {
-  /* 蒙版与用户设定的背景透明度互补，文字高对比可读。 */
-  background: rgba(
-    var(--lunac-black-rgb),
-    calc(0.74 - 0.34 * var(--lunac-bg-opacity, 0.35))
-  );
+  /* 蒙版与图片层同向随滑块走：滑块 0% 时图片与蒙版都是 0，露出的是
+     Layer 0 的 `var(--lunac-surface)` 原色；100% 时蒙版为 0.34。 */
+  background: rgba(var(--lunac-black-rgb), calc(0.34 * var(--lunac-bg-opacity, 0.35)));
 }
 
 /* Batch 6（Launcher-1）：主搜索结果区罩着背景图时不透明纯黑遮罩会盖住毛玻璃，

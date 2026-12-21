@@ -3,6 +3,7 @@
 /* ------------------------------------------------------------------ */
 
 .lunac-side-chat {
+  position: relative;
   display: flex;
   flex-direction: column;
   width: 360px;
@@ -216,8 +217,7 @@
   font-size: 10px;
 }
 
-.lunac-side-chat__file-chip > span,
-.lunac-side-chat__attachment-name {
+.lunac-side-chat__file-chip > span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -411,142 +411,93 @@
   display: none;
 }
 
-/* 双段用量条直接复用主对话 `.lunac-input-card__dualslot`；侧对话只有左右
-   两段，所以把三栏栅格换成等宽两栏。 */
-.lunac-side-chat__usage {
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  column-gap: 10px;
-  min-height: 18px;
-}
-
-/* 用量独立面板（对齐主对话 UI-2）：贴在 `用量` 胶囊正上方，边界走 accent。
-   窄列下比主对话那版略窄，字段与主对话同名同序，只是取值范围按侧对话来。 */
-.lunac-side-chat__usage-popover {
-  position: absolute;
-  bottom: calc(100% + 6px);
-  left: 0;
-  z-index: 20;
-  width: 224px;
-  padding: 9px 11px;
-  border: var(--lunac-border-width) solid var(--lunac-accent);
-  border-radius: var(--lunac-radius);
-  background: var(--lunac-surface-raised);
-  box-shadow: 0 10px 28px var(--lunac-scrim);
-  color: var(--lunac-text-dim);
-  font-size: 11px;
-}
-
-.lunac-side-chat__usage-popover-title {
-  margin: 0 0 6px;
-  color: var(--lunac-text);
-  font-size: 11.5px;
-  font-weight: 600;
-}
-
-.lunac-side-chat__usage-popover-total {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-  margin: 0 0 6px;
-  padding-bottom: 5px;
-  border-bottom: var(--lunac-border-width) solid var(--lunac-border);
-  color: var(--lunac-text);
-  font-variant-numeric: tabular-nums;
-}
-
-.lunac-side-chat__usage-popover-grid {
-  display: grid;
-  grid-template-columns: 1fr;
-  gap: 4px;
-}
-
-.lunac-side-chat__usage-popover-item {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-  min-width: 0;
-}
-
-.lunac-side-chat__usage-popover-label {
-  flex: none;
-  color: var(--lunac-text-muted);
-}
-
-.lunac-side-chat__usage-popover-value {
-  min-width: 0;
-  overflow: hidden;
-  color: var(--lunac-text);
-  font-variant-numeric: tabular-nums;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.lunac-side-chat__usage-popover-entry {
-  display: block;
-  width: 100%;
-  margin-top: 8px;
-  padding: 5px 8px;
-  border: var(--lunac-border-width) solid var(--lunac-border);
-  border-radius: 6px;
-  background: transparent;
-  color: var(--lunac-text-dim);
-  font-size: 10.5px;
-  line-height: 1.2;
-  text-align: center;
-  cursor: pointer;
-}
-
-.lunac-side-chat__usage-popover-entry:hover,
-.lunac-side-chat__usage-popover-entry:focus-visible {
-  border-color: var(--lunac-accent);
-  background: rgba(var(--lunac-accent-rgb), 0.12);
-  color: var(--lunac-text);
-  outline: none;
-}
+/* Batch 15：侧对话底栏的 `用量` / `上下文` 双段条与用量弹窗已删除，
+   不再有对应样式。 */
 
 .lunac-side-chat__attachments {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 6px;
   min-width: 0;
+  padding: 1px 2px;
 }
 
-.lunac-side-chat__attachment {
+/* Batch 15：附件复刻主对话方形卡片（图片缩略图 44×44，普通文件竖卡
+   图标 + 单行短文件名），右上角无背景 `×` 删除。 */
+.lunac-side-chat__attachment-card {
+  position: relative;
   display: inline-flex;
+  flex: none;
+  flex-direction: column;
   align-items: center;
-  gap: 4px;
-  max-width: 170px;
-  padding: 2px 4px 2px 5px;
+  justify-content: center;
+  gap: 3px;
+  width: 44px;
+  height: 44px;
+  padding: 3px;
   border: var(--lunac-border-width) solid var(--lunac-border);
   border-radius: 8px;
   background: var(--lunac-surface);
-  color: var(--lunac-text-muted);
-  font-size: 10px;
+  overflow: visible;
 }
 
 .lunac-side-chat__attachment-thumb {
-  width: 14px;
-  height: 14px;
+  width: 100%;
+  height: 100%;
   flex: none;
-  border-radius: 3px;
+  border-radius: 6px;
   object-fit: cover;
+  display: block;
+}
+
+.lunac-side-chat__attachment-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: var(--lunac-text-dim);
+}
+
+.lunac-side-chat__attachment-name {
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--lunac-text-dim);
+  font-size: 8.5px;
+  line-height: 1.1;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .lunac-side-chat__attachment-remove {
-  flex: none;
-  padding: 0 2px;
+  position: absolute;
+  right: -5px;
+  top: -5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  padding: 0;
   border: 0;
+  border-radius: 999px;
   background: transparent;
   color: var(--lunac-text-dim);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1;
   cursor: pointer;
 }
 
 .lunac-side-chat__attachment-remove:hover {
   color: var(--lunac-danger);
+}
+
+/* Batch 15：附件 / `@` 引用芯片与输入文字之间的一条极细分隔线。 */
+.lunac-side-chat__composer-divider {
+  display: block;
+  height: 0;
+  border-bottom: 1px solid var(--lunac-divider);
+  opacity: 0.55;
+  pointer-events: none;
 }
 
 /* 底部工具栏：与主对话 `.lunac-input-card__toolbar` 同一套图标按钮语言。 */
@@ -599,7 +550,8 @@
   flex: 1;
 }
 
-/* 独立模型选择器：自定义按钮 + 向上弹层（原生 select 在透明窗口里不渲染）。 */
+/* 独立模型选择器：复用主对话同款胶囊按钮，弹层为居中浮窗（原生 select
+   在透明窗口里不渲染）。 */
 .lunac-side-chat__model {
   position: relative;
   flex: none;
@@ -610,21 +562,48 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  max-width: 100%;
   height: 26px;
-  padding: 0 8px;
-  border: var(--lunac-border-width) solid var(--lunac-border);
-  border-radius: 6px;
-  background: var(--lunac-surface);
+  max-width: 100%;
+  padding: 0 10px;
+  border: var(--lunac-border-width) solid rgba(var(--lunac-accent-rgb), 0.28);
+  border-radius: 999px;
+  background: var(--lunac-surface-raised);
   color: var(--lunac-text-dim);
-  font-size: 11px;
+  font-size: 11.5px;
+  line-height: 1;
   cursor: pointer;
+  transition: background-color var(--lunac-motion-fast) var(--lunac-ease-out),
+    border-color var(--lunac-motion-fast) var(--lunac-ease-out);
 }
 
 .lunac-side-chat__model-button:hover,
 .lunac-side-chat__model-button[aria-expanded="true"] {
-  border-color: rgba(var(--lunac-accent-rgb), 0.45);
+  border-color: var(--lunac-accent);
+  background: rgba(var(--lunac-accent-rgb), 0.14);
   color: var(--lunac-text);
+}
+
+/* Batch 15：模型选择弹窗居中弹在预览工作区正中间（不是贴在输入框左下角）。 */
+.lunac-side-chat__model-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: var(--lunac-scrim);
+}
+
+.lunac-side-chat__model-dialog {
+  width: min(240px, 100%);
+  max-height: 260px;
+  overflow-y: auto;
+  padding: 4px;
+  border: var(--lunac-border-width) solid var(--lunac-border);
+  border-radius: 8px;
+  background: var(--lunac-surface-raised);
+  box-shadow: 0 12px 30px var(--lunac-scrim);
 }
 
 .lunac-side-chat__model-name {

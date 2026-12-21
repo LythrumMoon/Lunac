@@ -29,6 +29,8 @@ export interface ScreenshotSavedPayload {
   at: number;
   width: number;
   height: number;
+  /** Batch 15：这条历史是哪一种模式截出来的（渲染层按模式筛选历史）。 */
+  mode: ScreenshotMode;
 }
 
 export interface ScreenshotOverlayStartResult {
@@ -37,6 +39,17 @@ export interface ScreenshotOverlayStartResult {
   saved?: ScreenshotSavedPayload;
   error?: string;
 }
+
+/**
+ * Batch 15：覆层页面回传通道的哨兵前缀。
+ *
+ * `data:` URL 覆层页与主进程之间**不再只依赖 preload 桥**：preload 是否挂上
+ * 取决于构建产物路径（打包 / 热更 / 未编译 `dist/preload/index.js` 时都可能缺），
+ * 一旦缺了，工具栏上的「复制 / 保存 PNG / OCR / 取消」就点了没反应。这里加一条
+ * 独立的 `console.log` 哨兵通道：主进程用 `webContents.on("console-message")`
+ * 监听，读到 `LUNAC_SHOT::<json>` 就当作一次 commit / cancel。
+ */
+export const OVERLAY_BRIDGE_SENTINEL = "LUNAC_SHOT::";
 
 /** 延时截屏默认等 3 秒（给用户把鼠标 / 窗口摆到位的余地）。 */
 export const SCREENSHOT_DELAY_MS = 3000;
@@ -129,6 +142,13 @@ export class ScreenshotOverlayController {
   private busy = false;
   private latest: ScreenshotSavedPayload | null = null;
   private overlayDir = "";
+  private overlayMode: ScreenshotMode = "region";
+  /** console 哨兵分片重组用的状态（见 `handleOverlaySentinel`）。 */
+  private chunkId = "";
+  private chunks: string[] = [];
+  private chunkWidth = 0;
+  private chunkHeight = 0;
+  private chunkOcr = false;
 
   constructor(deps: ScreenshotOverlayDeps) {
     this.deps = deps;
@@ -182,8 +202,7 @@ export class ScreenshotOverlayController {
   private async captureScreen(): Promise<{
     dataUrl: string;
     bounds: { x: number; y: number; width: number; height: number };
-  } | null> {
-    const electron = this.deps.electron ?? electronRuntime();
+  } | null> {    const electron = this.deps.electron ?? electronRuntime();
     if (!electron?.desktopCapturer || !electron.screen) {
       return null;
     }
@@ -240,7 +259,7 @@ export class ScreenshotOverlayController {
         return { ok: false, error: "没能抓到屏幕画面（远程桌面 / 无显示器环境会这样）" };
       }
       if (mode === "fullscreen") {
-        const saved = await this.persist(frame.dataUrl, 0, 0, saveDir);
+        const saved = await this.persist(frame.dataUrl, 0, 0, saveDir, { mode });
         if (!saved) {
           return { ok: false, error: "截屏保存失败；请检查保存目录是否可写" };
         }
@@ -257,6 +276,7 @@ export class ScreenshotOverlayController {
 
   /** 覆层回传的裁剪结果：落盘 + 剪贴板 + 历史 + 预览，然后关覆层。 */
   async commitOverlay(payload: OverlayCommit): Promise<ScreenshotSavedPayload | null> {
+    const mode = this.overlayMode;
     this.closeOverlay();
     const dataUrl = typeof payload?.dataUrl === "string" ? payload.dataUrl : "";
     if (captureBytes(dataUrl) <= 0) {
@@ -264,7 +284,7 @@ export class ScreenshotOverlayController {
     }
     const width = Number.isFinite(payload.width) ? Math.round(payload.width) : 0;
     const height = Number.isFinite(payload.height) ? Math.round(payload.height) : 0;
-    return this.persist(dataUrl, width, height, this.overlayDir, { preview: dataUrl });
+    return this.persist(dataUrl, width, height, this.overlayDir, { preview: dataUrl, mode });
   }
 
   /** 覆层取消（Esc / 取消按钮）。 */
@@ -278,7 +298,7 @@ export class ScreenshotOverlayController {
     width: number,
     height: number,
     saveDir?: string,
-    opts: { preview?: string } = {},
+    opts: { preview?: string; mode?: ScreenshotMode } = {},
   ): Promise<ScreenshotSavedPayload | null> {
     const bytes = captureBytes(dataUrl);
     if (bytes <= 0 || bytes > MAX_CAPTURE_BYTES) {
@@ -305,6 +325,7 @@ export class ScreenshotOverlayController {
       at: Date.now(),
       width: Math.max(0, width),
       height: Math.max(0, height),
+      mode: opts.mode ?? "region",
     };
     this.latest = saved;
     this.deps.notify?.(saved);
@@ -401,16 +422,31 @@ export class ScreenshotOverlayController {
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: false,
+        // 覆层必须先完成绘制再显示；后台节流会让首帧迟迟不画。
+        backgroundThrottling: false,
         // preload 用它决定挂 `__lunacShotCommit` 桥（见 preload/index.ts）。
         additionalArguments: [`--lunac-window-kind=${OVERLAY_WINDOW_KIND}`],
       },
     });
     win.setAlwaysOnTop(true, "screen-saver");
+    /**
+     * Batch 15：回传通道双保险。preload 桥（`window.__lunacShotCommit`）在
+     * `dist/preload/index.js` 存在时才挂得上；`region` / `window` 覆层一旦缺它，
+     * 「复制 / 保存 PNG / OCR / 取消」就点了没反应。这里再挂一条 `console.log`
+     * 哨兵通道：覆层页优先用 preload 桥，桥不在才走哨兵（见 overlayHtml）。
+     */
+    win.webContents.on("console-message", (_event, details) => {
+      const text = (details as { message?: unknown } | undefined)?.message;
+      this.handleOverlaySentinel(typeof text === "string" ? text : "");
+    });
     win.once("ready-to-show", () => {
       if (!win.isDestroyed()) {
         win.setBounds(bounds);
         win.show();
         win.focus();
+        // 覆层是全屏置顶，显示后立刻把焦点抢到 webContents（无边框窗有时
+        // 只 `focus()` 拿不到键盘焦点，Esc 就取消不了）。
+        win.webContents.focus();
       }
     });
     win.on("closed", () => {
@@ -423,6 +459,80 @@ export class ScreenshotOverlayController {
     void win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
     this.overlay = win;
     this.overlayDir = saveDir ?? "";
+    this.overlayMode = mode;
+  }
+
+  /**
+   * 读覆层页的 `console.log` 哨兵：`LUNAC_SHOT::{"type":...}`。
+   *
+   * 这是 preload 桥之外的第二条回传通道（见 `openOverlay` 注释）。数据 URL 可能
+   * 有好几 MB，单条 console 消息会被截断，所以覆层页把 PNG 按 256KB 分片发
+   * （`type: "chunk"`），这里按 `id` 拼回整包再落盘。
+   */
+  private handleOverlaySentinel(message: string): void {
+    const raw = String(message ?? "");
+    if (!raw.startsWith(OVERLAY_BRIDGE_SENTINEL)) {
+      return;
+    }
+    let payload: unknown;
+    try {
+      payload = JSON.parse(raw.slice(OVERLAY_BRIDGE_SENTINEL.length));
+    } catch {
+      return;
+    }
+    const record = (payload ?? {}) as {
+      type?: unknown;
+      id?: unknown;
+      index?: unknown;
+      total?: unknown;
+      data?: unknown;
+      dataUrl?: unknown;
+      width?: unknown;
+      height?: unknown;
+      ocr?: unknown;
+    };
+    if (record.type === "cancel") {
+      this.cancelOverlay();
+      return;
+    }
+    // 单片整包（兼容旧页面的 `commit` 形态）。
+    if (typeof record.dataUrl === "string" && record.dataUrl) {
+      void this.commitOverlay({
+        dataUrl: record.dataUrl,
+        width: Number(record.width ?? 0),
+        height: Number(record.height ?? 0),
+        ocr: record.ocr === true,
+      });
+      return;
+    }
+    if (record.type !== "chunk") {
+      return;
+    }
+    const id = String(record.id ?? "");
+    const total = Math.max(1, Math.trunc(Number(record.total ?? 0)));
+    const index = Math.trunc(Number(record.index ?? -1));
+    if (!id || index < 0 || index >= total) {
+      return;
+    }
+    if (this.chunkId !== id || this.chunks.length !== total) {
+      this.chunkId = id;
+      this.chunks = new Array<string>(total).fill("");
+    }
+    this.chunks[index] = typeof record.data === "string" ? record.data : "";
+    // 尺寸 / ocr 标记每片都带，取任意一片即可（到达顺序不保证）。
+    this.chunkWidth = Number(record.width ?? this.chunkWidth ?? 0);
+    this.chunkHeight = Number(record.height ?? this.chunkHeight ?? 0);
+    this.chunkOcr = record.ocr === true;
+    if (this.chunks.some((part) => part.length === 0)) {
+      return;
+    }
+    const dataUrl = this.chunks.join("");
+    const width = this.chunkWidth;
+    const height = this.chunkHeight;
+    const ocr = this.chunkOcr;
+    this.chunkId = "";
+    this.chunks = [];
+    void this.commitOverlay({ dataUrl, width, height, ocr });
   }
 }
 
@@ -716,14 +826,21 @@ background:var(--lunac-surface);border:1px solid var(--lunac-border);box-shadow:
   }
 
   function cancel(){
-    if (window.__lunacShotCancel) window.__lunacShotCancel();
-    window.close();
+    // Batch 15：preload 桥优先；桥不在才走 console 哨兵（双发会触发两次取消）。
+    if (window.__lunacShotCancel) {
+      window.__lunacShotCancel();
+    } else {
+      try { console.log("${OVERLAY_BRIDGE_SENTINEL}" + JSON.stringify({ type: "cancel" })); } catch (e) {}
+    }
+    setTimeout(function(){ window.close(); }, 80);
   }
 
   function finish(action){
     if (!rect) { toast("请先拖动框选一块区域"); return; }
-    var scaleX = frameImg.naturalWidth / window.innerWidth;
-    var scaleY = frameImg.naturalHeight / window.innerHeight;
+    // 帧图还没解码完时 naturalWidth 是 0，缩放比会变成 0 把结果裁成 1×1；
+    // 这里退回 1:1（图与窗口同为该显示器尺寸）。
+    var scaleX = (frameImg.naturalWidth || window.innerWidth) / (window.innerWidth || 1);
+    var scaleY = (frameImg.naturalHeight || window.innerHeight) / (window.innerHeight || 1);
     // 把选区重画到一张干净画布上（含所有标注），再回传宿主落盘。
     var canvas = document.createElement("canvas");
     canvas.width = Math.max(1, Math.round(rect.w * scaleX));
@@ -789,10 +906,29 @@ background:var(--lunac-surface);border:1px solid var(--lunac-border);box-shadow:
       height: canvas.height,
       ocr: action === "ocr"
     };
+    // Batch 15：两条回传通道——preload 桥优先（在就用它，避免双份落盘）；
+    // 桥不在（dist/preload/index.js 缺失等）时才走 console 哨兵。哨兵按片发
+    // （每片 256KB），避免一条几 MB 的 console 消息被截断。
     if (window.__lunacShotCommit) {
       window.__lunacShotCommit(payload);
+    } else {
+      try {
+        var SENTINEL = "${OVERLAY_BRIDGE_SENTINEL}";
+        var CHUNK = 262144;
+        var data = payload.dataUrl;
+        var id = String(Date.now()) + "-" + Math.floor(Math.random() * 1e6);
+        var total = Math.max(1, Math.ceil(data.length / CHUNK));
+        for (var i = 0; i < total; i++) {
+          console.log(SENTINEL + JSON.stringify({
+            type: "chunk", id: id, index: i, total: total,
+            data: data.slice(i * CHUNK, (i + 1) * CHUNK),
+            width: payload.width, height: payload.height, ocr: payload.ocr
+          }));
+        }
+      } catch (e) {}
     }
-    window.close();
+    // 稍后再关窗：console 哨兵异步过 IPC，立刻 close() 会把最后几片丢掉。
+    setTimeout(function(){ window.close(); }, 160);
   }
 
   if (MODE === "window") {

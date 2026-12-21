@@ -371,6 +371,42 @@ pub fn resolve_render_endpoint(selector: &str) -> Result<EndpointInfo, String> {
     Err(format!("找不到播放设备：{wanted}"))
 }
 
+/// VB-Cable 播放端是不是 16 声道那版（`16ch` / `16-ch` / `16 ch`）。
+fn is_16ch_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.contains("16ch") || lower.contains("16-ch") || lower.contains("16 ch")
+}
+
+/// 播放端是不是 VB-Cable 的 `CABLE Input`。
+fn is_cable_input_name(name: &str) -> bool {
+    name.trim().to_ascii_lowercase().contains("cable input")
+}
+
+/// 从 `IMMDeviceEnumerator` 枚举到的**真实**播放设备里严格挑出 VB-Cable 的
+/// `CABLE Input`，返回准确的 `IMMDevice` ID。
+///
+/// 为什么不拿 cpal 的设备名去模糊匹配：同一台机器可能同时装了普通 `CABLE` 与
+/// `16ch` 两个包，`resolve_render_endpoint` 的「包含」匹配会把普通版错配成 16 声道
+/// （或反之），系统声音就送进了另一块声卡。这里按 `cable input` + `16ch` 双条件
+/// 严格匹配，和 `global_audio::pair_cable_names` 是同一条配对规则。
+///
+/// `prefer_16ch = true` 时**只接受** 16 声道版（找不到就报错，绝不偷偷退到普通版，
+/// 否则会与已经选定的 16ch 录音端错配）；`prefer_16ch = false` 时只接受普通版。
+pub fn resolve_cable_playback_endpoint(prefer_16ch: bool) -> Result<EndpointInfo, String> {
+    let endpoints = list_render_endpoints()?;
+    let picked = endpoints.iter().find(|item| {
+        is_cable_input_name(&item.name) && is_16ch_name(&item.name) == prefer_16ch
+    });
+    match picked {
+        Some(found) => Ok(found.clone()),
+        None => Err(if prefer_16ch {
+            "没有找到 16 声道版 VB-Cable 播放设备（CABLE Input 16ch）".to_string()
+        } else {
+            "没有找到 VB-Cable 播放设备（CABLE Input）".to_string()
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,5 +420,16 @@ mod tests {
     #[test]
     fn resolve_rejects_empty_selector() {
         assert!(resolve_render_endpoint("  ").is_err());
+    }
+
+    #[test]
+    fn cable_input_name_matching_is_strict_about_channel_count() {
+        assert!(is_cable_input_name("CABLE Input (VB-Audio Virtual Cable)"));
+        assert!(is_cable_input_name("cable input (vb-audio virtual cable, 16ch)"));
+        // 录音侧不算播放设备。
+        assert!(!is_cable_input_name("CABLE Output (VB-Audio Virtual Cable)"));
+        assert!(is_16ch_name("CABLE Input (VB-Audio Virtual Cable, 16ch)"));
+        assert!(is_16ch_name("CABLE Input-16-ch"));
+        assert!(!is_16ch_name("CABLE Input (VB-Audio Virtual Cable)"));
     }
 }

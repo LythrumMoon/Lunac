@@ -1348,7 +1348,8 @@
 }
 
 .lunac-input-card__slot .lunac-input-card__usage-track {
-  flex: 1;
+  flex: 1 1 auto;
+  min-width: 24px;
   height: 4px;
   overflow: hidden;
   border-radius: 999px;
@@ -1365,14 +1366,18 @@
 
 .lunac-input-card__slot .lunac-input-card__usage-percent {
   flex: none;
+  flex-shrink: 0;
   min-width: 26px;
   color: var(--lunac-text-dim);
   text-align: right;
+  white-space: nowrap;
 }
 
 .lunac-input-card__slot .lunac-input-card__usage-count {
   flex: none;
+  flex-shrink: 0;
   color: var(--lunac-text-muted);
+  white-space: nowrap;
 }
 
 .lunac-input-card__slot--right .lunac-input-card__usage-count {
@@ -1382,6 +1387,7 @@
 /* Batch 5 / UI-2：可点击胶囊常驻在底栏两端，不再有覆盖文字的浮层。 */
 .lunac-input-card__usage-capsule {
   flex: none;
+  flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1427,6 +1433,7 @@
 /* Batch 5 / UI-2：左侧胶囊旁的缓存命中率摘要。 */
 .lunac-input-card__usage-cache {
   flex: none;
+  flex-shrink: 0;
   color: var(--lunac-text-muted);
   font-size: 9.5px;
   white-space: nowrap;
