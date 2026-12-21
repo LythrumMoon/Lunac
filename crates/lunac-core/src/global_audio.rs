@@ -1398,19 +1398,24 @@ fn bridge_loop(
                 if !current_default_is_vbcable() {
                     let _ = set_windows_default_output(&cable_input_name);
                 }
-                // 流在跑：等用户停止或回调报告 DEVICE_INVALIDATED / 采样率变化。
-                // 每轮顺带做一次轻量守护（数百毫秒一次，不做任何枚举以外的事）。
+                // 常驻守护：每隔 2 秒确认系统默认播放设备仍指向配对的 CABLE In 16ch /
+                // CABLE Input；若被 Windows 或其他软件改回物理扬声器，立即重新接管。
+                // 退出与关闭全局模式由调用方显式 restore_default_output(&root)，
+                // 这里绝不在 stop 时主动回退，否则重配输出/缓冲档也会误切回物理扬声器。
+                let mut guard_ticks: u32 = 0;
                 while !stop.load(Ordering::SeqCst) && !restart.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(100));
+                    guard_ticks = guard_ticks.wrapping_add(1);
+                    if guard_ticks % 20 == 0
+                        && !stop.load(Ordering::SeqCst)
+                        && !current_default_is_vbcable()
+                    {
+                        let _ = set_windows_default_output(&cable_input_name);
+                    }
                 }
                 drop(streams);
                 running.store(false, Ordering::SeqCst);
                 if stop.load(Ordering::SeqCst) {
-                    // 桥停之前先把系统默认播放设备送回物理扬声器，
-                    // 否则用户会听到「全部静默」。
-                    if let Err(error) = restore_default_output(&root) {
-                        eprintln!("[global-audio] restore default output failed: {error}");
-                    }
                     return;
                 }
                 // Windows 切采样率 / 拔插：旧流必须完全释放后再重新探测。
