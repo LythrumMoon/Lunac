@@ -61,8 +61,8 @@ export const CARGO_TARGET_DIR_ENV = "CARGO_TARGET_DIR";
 /** 后端产物相对源码仓的路径（`cargo build --release` 的输出）。 */
 export const DAEMON_BINARY_RELATIVE = path.join("lunac-daemon", "target", "release", "lunac-daemon.exe");
 
-/** 会影响后端产物的源码文件（指纹式新鲜度判定的输入）。 */
-const DAEMON_INPUT_SUFFIXES = [".rs"];
+/** 会影响后端产物的源码与嵌入资源文件（指纹式新鲜度判定的输入）。 */
+const DAEMON_INPUT_SUFFIXES = [".rs", ".html", ".js", ".css", ".json"];
 /** 已在 `normalizeRepoPath` 里转小写，这里必须同为小写。 */
 const DAEMON_INPUT_BASENAMES = ["cargo.toml", "cargo.lock"];
 

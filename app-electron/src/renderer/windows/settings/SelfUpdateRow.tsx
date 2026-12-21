@@ -59,6 +59,23 @@ export function selfUpdateTierBadges(
   return labels;
 }
 
+/** 受影响层级 → 更新按钮明确文案（ENG-2）。 */
+export function selfUpdateActionLabel(
+  tiers: LunacSelfUpdateTiers | null | undefined,
+  running = false,
+): string {
+  if (running) {
+    return "编译热推中...";
+  }
+  if (tiers?.main || tiers?.daemon) {
+    return "含主进程/后端更新（重启生效）";
+  }
+  if (tiers?.renderer) {
+    return "仅界面热更（立即可用）";
+  }
+  return "本地热更新";
+}
+
 export interface SelfUpdateRowProps {
   /** 发行版（GitHub Releases）是否有更新；有则优先显示「发行版下载」。 */
   releaseHasUpdate?: boolean;
@@ -204,7 +221,7 @@ export function SelfUpdateRow({
               disabled={busy || !snapshot?.found || !snapshot?.hasUpdate}
               onClick={() => void runHotUpdate()}
             >
-              {running ? "编译热推中..." : "本地热更新"}
+              {selfUpdateActionLabel(snapshot?.tiers, running)}
             </button>
           )}
           <button
