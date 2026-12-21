@@ -24,6 +24,10 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+import { nativeImage } from "electron";
+
+import { decodeBmp32ToRgba } from "./filePreview";
+
 /** MIME -> extension. An unknown image type is refused rather than guessed. */
 const IMAGE_MIME_EXT: Record<string, string> = {
   "image/png": "png",
@@ -95,21 +99,28 @@ export function decodeImagePayload(data: string): Buffer | null {
  * Content-addressed: the same screenshot pasted twice reuses one file, which also
  * keeps a restored session pointing at a file that still exists. Writes go through
  * a `.tmp` sibling so a half-written BMP can never be read by the agent.
+ *
+ * Batch 11: a clipboard screenshot arrives as a 32-bit `BI_BITFIELDS` BMP that is
+ * both ~10x larger than PNG and (on Windows) unusable as a preview. Whenever the
+ * payload can be decoded it is re-encoded as PNG, so no new `.bmp` is created.
+ * Undecodable payloads keep their original bytes and extension.
  */
 export function stageClipboardImage(
   root: string,
   data: string,
   mime: string,
 ): string | null {
-  const extension = extensionForImageMime(mime);
-  if (!extension) {
+  const declared = extensionForImageMime(mime);
+  if (!declared) {
     return null;
   }
   const bytes = decodeImagePayload(data);
   if (!bytes) {
     return null;
   }
-  const hash = crypto.createHash("sha1").update(bytes).digest("hex").slice(0, 16);
+  const stored = toPngBytes(bytes) ?? bytes;
+  const extension = stored === bytes ? declared : "png";
+  const hash = crypto.createHash("sha1").update(stored).digest("hex").slice(0, 16);
   const dir = clipboardStagingDir(root);
   const target = path.join(dir, `${hash}.${extension}`);
   if (fs.existsSync(target)) {
@@ -118,10 +129,41 @@ export function stageClipboardImage(
   try {
     fs.mkdirSync(dir, { recursive: true });
     const tmp = `${target}.tmp`;
-    fs.writeFileSync(tmp, bytes);
+    fs.writeFileSync(tmp, stored);
     fs.renameSync(tmp, target);
   } catch {
     return null;
   }
   return target;
+}
+
+/**
+ * Re-encode any decodable image payload as PNG. Non-BMP input that the native
+ * decoder already handles is left alone — a pasted PNG must stay byte-identical
+ * so its content hash (and thus its staged path) does not change.
+ */
+export function toPngBytes(bytes: Buffer): Buffer | null {
+  if (bytes.length >= 8 && bytes.subarray(0, 8).toString("hex") === "89504e470d0a1a0a") {
+    return bytes;
+  }
+  try {
+    let image = nativeImage.createFromBuffer(bytes);
+    if (image.isEmpty()) {
+      const decoded = decodeBmp32ToRgba(bytes);
+      if (!decoded) {
+        return null;
+      }
+      image = nativeImage.createFromBitmap(decoded.rgba, {
+        width: decoded.width,
+        height: decoded.height,
+      });
+    }
+    if (image.isEmpty()) {
+      return null;
+    }
+    const png = image.toPNG();
+    return png && png.length > 0 ? png : null;
+  } catch {
+    return null;
+  }
 }

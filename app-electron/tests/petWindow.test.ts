@@ -157,7 +157,7 @@ describe("PetWindowController", () => {
     expect(window.alwaysOnTop.at(-1)).toBe(true);
 
     controller.updateConfig({ visible: true, clickThrough: false });
-    expect(window.shown).toBe(2);
+    expect(window.shown).toBe(3);
     expect(window.ignoreCalls.at(-1)?.ignore).toBe(false);
 
     controller.close();
@@ -464,8 +464,7 @@ describe("PetWindowController chatbar bridge", () => {
     expect(code).toContain('"scale":1.25');
   });
 
-  it("adapts a BrowserWindow so executeJavaScript and did-finish-load reach webContents", () => {
-    const executed: string[] = [];
+  it("adapts a BrowserWindow so executeJavaScript and did-finish-load reach webContents", () => {    const executed: string[] = [];
     const onceListeners: Array<() => void> = [];
     const fakeBrowserWindow = {
       loadFile: vi.fn(),
@@ -504,5 +503,61 @@ describe("PetWindowController chatbar bridge", () => {
     expect(onceListeners).toHaveLength(1);
     onceListeners[0]();
     expect(loaded).toBe(1);
+  });
+
+  it("rebinds the model after the window comes back from hidden (empty canvas fix)", () => {
+    vi.useFakeTimers();
+    try {
+      const windows: FakeWindow[] = [];
+      const controller = new PetWindowController({
+        createWindow: (options) => {
+          const window = new FakeWindow(options);
+          windows.push(window);
+          return window;
+        },
+        hostPath: "D:/app/pet/host.html",
+        preload: "preload.js",
+        workArea,
+      });
+      const window = controller.open(petUrl) as unknown as FakeWindow;
+      controller.updateConfig({ model: "D:/models/x/x.model3.json", scale: 1.25 });
+
+      // Hidden, then shown again: the canvas was blank until the rebind push.
+      controller.updateConfig({ visible: false });
+      window.scripts.length = 0;
+      controller.updateConfig({ visible: true });
+      vi.advanceTimersByTime(PetWindowController.REBIND_DEBOUNCE_MS + 10);
+      expect(window.scripts.at(-1)).toContain("__lunacPetRebind");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("debounces repeated shows into one rebind push", () => {
+    vi.useFakeTimers();
+    try {
+      const windows: FakeWindow[] = [];
+      const controller = new PetWindowController({
+        createWindow: (options) => {
+          const window = new FakeWindow(options);
+          windows.push(window);
+          return window;
+        },
+        hostPath: "D:/app/pet/host.html",
+        preload: "preload.js",
+        workArea,
+      });
+      const window = controller.open(petUrl) as unknown as FakeWindow;
+      window.scripts.length = 0;
+      controller.rebindAfterShow();
+      controller.rebindAfterShow();
+      controller.rebindAfterShow();
+      vi.advanceTimersByTime(PetWindowController.REBIND_DEBOUNCE_MS + 10);
+      const rebinds = window.scripts.filter((code) => code.includes("__lunacPetRebind"));
+      expect(rebinds).toHaveLength(1);
+      controller.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

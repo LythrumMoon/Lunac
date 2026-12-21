@@ -160,6 +160,98 @@ export function hasBmpHeader(data: Uint8Array): boolean {
   return data.length >= 14 && data[0] === 0x42 && data[1] === 0x4d; // "BM"
 }
 
+/** Decoded RGBA bitmap: `rgba` is straight RGBA (not premultiplied). */
+export interface RgbaBitmap {
+  width: number;
+  height: number;
+  rgba: Buffer;
+}
+
+/** Hard ceiling on either edge of a decoded BMP, to keep a hostile header from OOMing. */
+const BMP_MAX_EDGE = 16384;
+/** Hard ceiling on the pixel count (64 Mpx ≈ 256 MB RGBA) for the same reason. */
+const BMP_MAX_PIXELS = 64 * 1024 * 1024;
+
+/**
+ * Batch 11: decode a 32-bit `BI_RGB` / `BI_BITFIELDS` BMP straight from bytes.
+ *
+ * Clipboard screenshots staged by the Win32 side are `BM` + 40-byte
+ * `BITMAPINFOHEADER` + `bpp 32` + `compression 3 (BI_BITFIELDS)` with **every
+ * alpha byte left at 0**. Electron's `nativeImage.createFromBuffer()` cannot
+ * decode that flavour reliably on Windows and returns an empty image, and even
+ * Chromium renders all-zero alpha as fully transparent — which read as a solid
+ * black preview box. Decoding BGRA here and forcing alpha to 255 when the whole
+ * bitmap declares itself transparent is what makes those previews visible.
+ *
+ * Returns `null` for anything that is not a 32-bit BMP (other depths keep the
+ * native decoder) or that fails a bounds check.
+ */
+export function decodeBmp32ToRgba(bytes: Uint8Array): RgbaBitmap | null {
+  // 14-byte file header + at least a 40-byte BITMAPINFOHEADER.
+  if (bytes.length < 54 || bytes[0] !== 0x42 || bytes[1] !== 0x4d) {
+    return null;
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const pixelOffset = view.getUint32(10, true);
+  const headerSize = view.getUint32(14, true);
+  if (headerSize < 40) {
+    return null;
+  }
+  const rawWidth = view.getInt32(18, true);
+  // A negative height means top-down: rows are stored first-row-first.
+  const rawHeight = view.getInt32(22, true);
+  const bitCount = view.getUint16(28, true);
+  const compression = view.getUint32(30, true);
+  if (bitCount !== 32 || (compression !== 0 && compression !== 3)) {
+    return null;
+  }
+  const width = rawWidth;
+  const topDown = rawHeight < 0;
+  const height = Math.abs(rawHeight);
+  if (width <= 0 || height <= 0) {
+    return null;
+  }
+  if (width > BMP_MAX_EDGE || height > BMP_MAX_EDGE || width * height > BMP_MAX_PIXELS) {
+    return null;
+  }
+  // 32bpp rows are always 4-byte aligned already; no padding term needed.
+  const rowStride = width * 4;
+  const needed = pixelOffset + rowStride * height;
+  if (pixelOffset < 14 || needed > bytes.length) {
+    return null;
+  }
+  const rgba = Buffer.alloc(rowStride * height);
+  let sawAlpha = false;
+  for (let y = 0; y < height; y += 1) {
+    // Bottom-up rows are stored last-row-first, so the copy reverses the order.
+    const srcRow = topDown ? y : height - 1 - y;
+    let src = pixelOffset + srcRow * rowStride;
+    let dst = y * rowStride;
+    for (let x = 0; x < width; x += 1) {
+      const b = bytes[src];
+      const g = bytes[src + 1];
+      const r = bytes[src + 2];
+      const a = bytes[src + 3];
+      if (a !== 0) {
+        sawAlpha = true;
+      }
+      rgba[dst] = r;
+      rgba[dst + 1] = g;
+      rgba[dst + 2] = b;
+      rgba[dst + 3] = a;
+      src += 4;
+      dst += 4;
+    }
+  }
+  if (!sawAlpha) {
+    // Whole bitmap is "transparent": Chromium would draw nothing. Treat it as opaque.
+    for (let i = 3; i < rgba.length; i += 4) {
+      rgba[i] = 255;
+    }
+  }
+  return { width, height, rgba };
+}
+
 /**
  * Wrap a headerless Win32 DIB (`BITMAPINFOHEADER` or `BITMAPCOREHEADER`) in a
  * BMP container. Returns `null` for input that already has a header or that is

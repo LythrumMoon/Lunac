@@ -137,6 +137,29 @@ function priceFor(rows: Record<string, PriceRow>, model: string): PriceRow | und
   return key ? rows[key] : undefined;
 }
 
+/** `true` when a price row actually carries a non-zero unit price. */
+function hasValidPrice(row: PriceRow | undefined): boolean {
+  return Boolean(
+    row &&
+      (row.input > 0 || row.cache_read > 0 || row.cache_write > 0 || row.output > 0),
+  );
+}
+
+/**
+ * Batch 11：已配置模型里「还没有有效单价、但内置参考价表里有」的那些名字。
+ * 「更新价格」只用它决定要不要补参考价——参考价表里没有的模型补了也是 0。
+ */
+function missingPricedModels(
+  configured: ReadonlyArray<string>,
+  rows: Record<string, PriceRow>,
+  referenceRows: Record<string, PriceRow>,
+): string[] {
+  return configured.filter(
+    (model) =>
+      !hasValidPrice(priceFor(rows, model)) && hasValidPrice(priceFor(referenceRows, model)),
+  );
+}
+
 function formatPercent(value: number): string {
   if (!Number.isFinite(value) || value <= 0) {
     return "—";
@@ -168,11 +191,19 @@ export function UsageCostPane({
   const [updateOpen, setUpdateOpen] = useState(false);
   const [stage, setStage] = useState(0);
   const [updateError, setUpdateError] = useState("");
+  /** Batch 11：小弹窗里「已更新 / 已补齐参考价」的结论文案。 */
+  const [updateNote, setUpdateNote] = useState("");
   /** 批次 3：弹窗里展示的阶段文案（参考价 / 官方核对两套，不混为一谈）。 */
   const [stages, setStages] = useState<ReadonlyArray<string>>(UPDATE_STAGES);
   const [modelOpen, setModelOpen] = useState(false);
   const modelRef = useRef<HTMLDivElement | null>(null);
   const activeRange = range ?? internalRange;
+  /**
+   * Batch 11：`runUpdate` 是 async 的，`pricing` 闭包在 `await` 之后已经过期。
+   * 用 ref 镜像最新一次渲染的价表，才能判断联网取价之后「还缺哪些模型」。
+   */
+  const pricingRef = useRef(pricing);
+  pricingRef.current = pricing;
 
   useEffect(() => {
     if (!modelOpen) {
@@ -237,6 +268,18 @@ export function UsageCostPane({
     }));
   }, [days, modelFilter]);
 
+  /**
+   * Batch 11：按当前区间过滤。以前 `range` 只控制分段按钮的高亮，`days`
+   * 原样进表，所以「今天」也把 30 天的行全列出来。
+   */
+  const visibleDays = useMemo(() => {
+    const spanDays = activeRange === "today" ? 1 : activeRange === "7d" ? 7 : 30;
+    const sorted = [...filteredDays].sort((left, right) =>
+      left.date < right.date ? 1 : left.date > right.date ? -1 : 0,
+    );
+    return sorted.slice(0, spanDays);
+  }, [activeRange, filteredDays]);
+
   const totals = useMemo(() => {
     let requests = 0;
     let output = 0;
@@ -274,8 +317,11 @@ export function UsageCostPane({
   };
 
   /**
-   * 点「更新价格」：弹出跟随式小弹窗，后台静默跑完（关掉弹窗也照样跑完），
-   * 结束后明细保留供查看。
+   * 点「更新价格」：先静默联网取价，再对「已配置模型里仍没有有效单价」的条目
+   * 从内置参考价表补齐（只补缺失，绝不覆盖用户手改值），最后在小弹窗里如实
+   * 注明「已更新」还是「已补齐参考价」。关掉弹窗也照样跑完。
+   *
+   * Batch 11：原来的独立「填入参考价」按钮并入这一个入口。
    */
   const runUpdate = async () => {
     if (updating) {
@@ -284,41 +330,46 @@ export function UsageCostPane({
     }
     setUpdateOpen(true);
     setUpdateError("");
+    setUpdateNote("");
     setStages(UPDATE_STAGES);
     setStage(0);
     setUpdating(true);
+    let pricesUpdated = false;
     try {
       await onUpdatePricing?.();
+      pricesUpdated = true;
       setStage(UPDATE_STAGES.length);
     } catch (error) {
       setUpdateError(error instanceof Error ? error.message : "更新失败");
-      setStage(0);
-    } finally {
-      setUpdating(false);
     }
-  };
 
-  /**
-   * 批次 3：「填入参考价」——把内置参考价并入 `pricing.json`（只补缺失模型）。
-   * 这不是官方实时价，界面照 `referenceNote` 如实标注，不伪装成已同步。
-   */
-  const fillReference = async () => {
-    if (updating) {
-      return;
+    // 联网取价失败或仍有缺口时，用内置参考价补齐缺失模型。
+    const latest = pricingRef.current;
+    const missing = missingPricedModels(
+      models,
+      parsePricing(latest.text),
+      parsePricing(latest.referenceText),
+    );
+    if (onFillReferencePricing && missing.length > 0) {
+      setStages(REFERENCE_STAGES);
+      setStage(1);
+      try {
+        await onFillReferencePricing();
+        setStage(REFERENCE_STAGES.length);
+        setUpdateNote(
+          pricesUpdated
+            ? `已更新线上价格；并把 ${missing.length} 个仍缺单价的模型补齐为内置参考价（人工整理，非官方实时价，可手动改）`
+            : `没能取到线上价格；已把 ${missing.length} 个模型补齐为内置参考价（人工整理，非官方实时价，可手动改）`,
+        );
+      } catch (error) {
+        setUpdateNote(
+          error instanceof Error ? error.message : "参考价补齐失败",
+        );
+      }
+    } else if (pricesUpdated) {
+      setUpdateNote("已更新模型价格");
     }
-    setUpdateOpen(true);
-    setUpdateError("");
-    setStages(REFERENCE_STAGES);
-    setUpdating(true);
-    try {
-      await onFillReferencePricing?.();
-      setStage(REFERENCE_STAGES.length);
-    } catch (error) {
-      setUpdateError(error instanceof Error ? error.message : "填入参考价失败");
-      setStage(0);
-    } finally {
-      setUpdating(false);
-    }
+    setUpdating(false);
   };
 
   // 阶段进度条：更新中按阶段推进，完成后三格全亮。
@@ -392,21 +443,9 @@ export function UsageCostPane({
             未配置单价
           </span>
         )}
-        {onFillReferencePricing ? (
-          <button
-            type="button"
-            className="lunac-settings-button"
-            data-testid="usage-fill-reference"
-            disabled={updating}
-            title={
-              pricing.referenceNote ??
-              "内置参考价（人工整理，非官方实时价，可手动编辑）"
-            }
-            onClick={() => void fillReference()}
-          >
-            填入参考价
-          </button>
-        ) : null}
+        {/* Batch 11：独立的「填入参考价」按钮已并入唯一的「更新价格」入口，
+            这里不再单列。 */}
+
         <button
           type="button"
           className="lunac-settings-button"
@@ -483,6 +522,12 @@ export function UsageCostPane({
                 </p>
               ) : null}
 
+              {updateNote ? (
+                <p className="lunac-usage-pop__note" data-testid="usage-update-note">
+                  {updateNote}
+                </p>
+              ) : null}
+
               {!modelsConfigured && Object.keys(referenceRows).length > 0 ? (
                 <p className="lunac-usage-pop__note" data-testid="usage-reference-note">
                   {pricing.referenceNote ??
@@ -508,7 +553,7 @@ export function UsageCostPane({
                         <td colSpan={6} className="lunac-usage-pop__empty">
                           {updating
                             ? "等待返回价格…"
-                            : "还没有价格数据（未配置单价，可点「填入参考价」后手动编辑）"}
+                            : "还没有价格数据（点「更新价格」会联网取价，缺失的模型自动用内置参考价补齐）"}
                         </td>
                       </tr>
                     ) : (
@@ -596,14 +641,25 @@ export function UsageCostPane({
             </tr>
           </thead>
           <tbody>
-            {filteredDays.length === 0 ? (
+            {visibleDays.length === 0 ? (
               <tr>
                 <td colSpan={7} className="lunac-usage-table__empty">
                   这段时间没有用量记录。
+                  {/* Batch 11：今天没记录时给一条轻量出口，不用回顶部再点分段。 */}
+                  {activeRange === "today" ? (
+                    <button
+                      type="button"
+                      className="lunac-usage-table__empty-action"
+                      data-testid="usage-view-30d"
+                      onClick={() => switchRange("30d")}
+                    >
+                      查看近 30 天
+                    </button>
+                  ) : null}
                 </td>
               </tr>
             ) : (
-              filteredDays.map((day) => {
+              visibleDays.map((day) => {
                 let requests = 0;
                 let read = 0;
                 let input = 0;

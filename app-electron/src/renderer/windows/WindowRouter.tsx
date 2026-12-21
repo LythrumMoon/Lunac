@@ -42,6 +42,7 @@ import {
 } from "./chat/agentAdvisories";
 import { ChatWindow } from "./chat/ChatWindow";
 import { AiSettingsHost } from "./settings/AiSettingsHost";
+import { SelfUpdateRow } from "./settings/SelfUpdateRow";
 import type { AiSettingsTab } from "./settings/AiSettingsWindow";
 import type { ChangedFile } from "./chat/TurnChangedFilesDrawer";
 import type { ApprovalRequest } from "./chat/ApprovalDock";
@@ -5038,6 +5039,13 @@ function ChatHost() {
                 activePetId={activePetId}
                 onPersistPersonas={persistPersonas}
                 onActivatePersona={activatePersona}
+                onOpenSession={(sessionId) => {
+                  // Batch 11：路线图「跳转原会话」——切到那条会话。
+                  if (sessionId) {
+                    selectSession(sessionId);
+                    setAiSettingsOpen(false);
+                  }
+                }}
               />
             </Suspense>
           ) : null
@@ -5521,6 +5529,8 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
   const [autoUpdate, setAutoUpdate] = useState(true);
   const [searchEngine, setSearchEngine] = useState("google");
   const [statusNote, setStatusNote] = useState("");
+  /** Batch 11：最近一次统一检测结果（发行版 + 本地源码热更新）。 */
+  const [unifiedUpdate, setUnifiedUpdate] = useState<LunacUnifiedUpdateSnapshot | null>(null);
   /** 设置 → 插件：内置模块 / 外置插件 / 资源来源 三个子页签。 */
   const [pluginPane, setPluginPane] = useState<PluginPaneTab>("builtin");
 
@@ -5673,6 +5683,7 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
     setStatusNote("正在检查更新...");
     void request({ force: true })
       .then((snapshot) => {
+        setUnifiedUpdate(snapshot ?? null);
         if (snapshot?.release?.hasUpdate) {
           setStatusNote(`发现新版本 ${snapshot.release.latestVersion ?? ""}`.trim());
         } else if (snapshot?.devSource?.hasUpdate) {
@@ -5758,6 +5769,20 @@ function SettingsHost({ onClose }: { onClose?: () => void }) {
             </button>
           </span>
         </div>
+
+        {/* Batch 11：热更新从认知页收口到这里。检测到更新时按层级分支显示
+            「发行版下载」/「本地热更新」，执行中就在本行内展开细线进度条，
+            完成后按钮直接变成「立即重启」。 */}
+        <SelfUpdateRow
+          releaseHasUpdate={Boolean(unifiedUpdate?.release?.hasUpdate)}
+          releaseLatestVersion={unifiedUpdate?.release?.latestVersion ?? null}
+          onDownloadRelease={() => {
+            void window.lunac?.downloadUpdate?.();
+          }}
+          onRestart={() => {
+            void window.lunac?.relaunchApp?.();
+          }}
+        />
 
         <label className="lunac-settings-open-row">
           <span className="lunac-settings-row__label">自动更新</span>

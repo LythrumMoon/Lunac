@@ -145,6 +145,8 @@ declare global {
       downloadUpdate?(): Promise<{ ok: boolean; path?: string; error?: string }>;
       /** 启动已下载的安装包（只允许 `cache/updates/` 下的文件）。 */
       openUpdateInstaller?(): Promise<{ ok: boolean; error?: string }>;
+      /** Batch 11：热更新完成后的「立即重启」（主进程 `app.relaunch()` 桥接）。 */
+      relaunchApp?(): Promise<boolean>;
       onUpdateProgress?(
         callback: (payload: LunacUpdateProgress) => void,
       ): () => void;

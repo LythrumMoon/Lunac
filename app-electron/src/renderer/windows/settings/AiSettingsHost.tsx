@@ -35,6 +35,11 @@ export interface AiSettingsHostProps {
   activePetId?: string;
   onPersistPersonas: (personas: PersonaEntry[], activeAiId: string) => Promise<void>;
   onActivatePersona: (scope: "ai" | "pet", id: string) => Promise<void>;
+  /**
+   * Batch 11：路线图详情面板的「跳转原会话」。由宿主注入（`WindowRouter` 有
+   * 会话切换能力）；未注入时该按钮不渲染。
+   */
+  onOpenSession?: (sessionId: string) => void;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -117,6 +122,7 @@ function proposalFrom(value: unknown): MindProposal | null {
     afterText: typeof record.afterText === "string" ? record.afterText : "",
     rationale: typeof record.rationale === "string" ? record.rationale : "",
     sourceExcerpt: typeof record.sourceExcerpt === "string" ? record.sourceExcerpt : "",
+    sessionId: typeof record.sessionId === "string" ? record.sessionId : "",
   };
 }
 
@@ -156,6 +162,7 @@ export function AiSettingsHost({
   activePetId,
   onPersistPersonas,
   onActivatePersona,
+  onOpenSession,
 }: AiSettingsHostProps) {
   const [tools, setTools] = useState<ToolEntry[]>([]);
   const [skills, setSkills] = useState<SkillEntry[]>([]);
@@ -730,12 +737,21 @@ export function AiSettingsHost({
       .then(() => loadPricing());
   }, [client, loadPricing]);
 
+  /**
+   * Batch 11：路线图详情面板的「一句话就地编辑」——采纳时把用户改过的方向
+   * 作为 `text` 一并发给后端（`mind_graph::review_proposal_with_text_json`），
+   * 以前这里直接丢掉了 `editedText`。
+   */
   const approveProposal = useCallback(
-    async (id: string) => {
+    async (id: string, editedText?: string) => {
       if (!client) {
         return;
       }
-      await client.postJson("/api/mind/review", { id, approve: true });
+      const payload: Record<string, unknown> = { id, approve: true };
+      if (editedText && editedText.trim()) {
+        payload.text = editedText.trim();
+      }
+      await client.postJson("/api/mind/review", payload);
       await Promise.all([loadProposals(proposalStatus), loadMind()]);
     },
     [client, loadMind, loadProposals, proposalStatus],
@@ -889,10 +905,14 @@ export function AiSettingsHost({
         selfBootstrapEnabled: selfEvolve,
         autoPopupEnabled: autoPopup,
         onProposalStatusChange: setProposalStatus,
-        onApprove: (id) => {
-          void approveProposal(id);
+        onApprove: (id, editedText) => {
+          void approveProposal(id, editedText);
         },
         onReject: (id) => {
+          void rejectProposal(id);
+        },
+        // Batch 11：「删除」= 丢弃这条建议（后端拒绝即只改状态、不留残余边）。
+        onDelete: (id) => {
           void rejectProposal(id);
         },
         onReindex: reindexMind,
@@ -909,6 +929,15 @@ export function AiSettingsHost({
           setAutoPopup(enabled);
           void saveChatToggle({ autoPopup: enabled });
         },
+        // Batch 11：跳回这条建议的来源会话（宿主注入才渲染按钮）。
+        onOpenSourceSession: onOpenSession
+          ? (proposal) => {
+              const id = (proposal.sessionId ?? "").trim();
+              if (id) {
+                onOpenSession(id);
+              }
+            }
+          : undefined,
       }}
     />
   );

@@ -72,6 +72,7 @@ import {
   IMAGE_PREVIEW_MAX_WIDTH,
   MAX_IMAGE_PREVIEW_BYTES,
   RENDERER_CSP,
+  decodeBmp32ToRgba,
   dibToBmpBuffer,
   imageMimeForExtension,
   normalizeImageBytes,
@@ -91,9 +92,23 @@ import {
  */
 function lightImageDataUrl(bytes: Uint8Array): string | null {
   try {
-    const image = nativeImage.createFromBuffer(Buffer.from(bytes));
+    let image = nativeImage.createFromBuffer(Buffer.from(bytes));
     if (image.isEmpty()) {
-      return null;
+      // Batch 11: a 32-bit `BI_BITFIELDS` clipboard BMP (all alpha bytes 0)
+      // defeats the native decoder on Windows and used to fall through as a
+      // solid black data URL. Decode BGRA by hand, force opaque alpha, then
+      // hand Electron a bitmap it can re-encode as PNG.
+      const decoded = decodeBmp32ToRgba(bytes);
+      if (!decoded) {
+        return null;
+      }
+      image = nativeImage.createFromBitmap(decoded.rgba, {
+        width: decoded.width,
+        height: decoded.height,
+      });
+      if (image.isEmpty()) {
+        return null;
+      }
     }
     // Batch 6（Attach-1）：按最长边（不只是宽度）等比缩放，高瘦截图也能缩；
     // BMP 解码后是位图，`toPNG()` 才压得出轻量 payload。
@@ -1177,6 +1192,9 @@ function openPetWindow(rawConfig?: unknown): boolean {
   };
   target.once?.("did-finish-load", () => controller.pushConfig(window));
   controller.pushConfig(window);
+  // Batch 11：窗口已经开着、这次只是重新显示时，`open()` 里的防抖重绑定会在
+  // 页面没就绪时丢一次；这里再补一发，页面若仍在加载则由 `ready` 消息兜底。
+  controller.rebindAfterShow();
   return true;
 }
 
@@ -1375,6 +1393,19 @@ async function bootstrap(): Promise<void> {
   );
   ipcMain.handle("lunac:update-download", () => downloadUnifiedUpdate());
   ipcMain.handle("lunac:update-open-installer", () => openUnifiedInstaller());
+  // Batch 11：设置 → 常规 → 更新 里热更新完成后的「立即重启」。走同一个
+  // `app.relaunch()` 桥接，重启前先让 daemon 干净收尾（§禁用 6.64 不静默重启：
+  // 按钮由用户点，界面已经说明了这次重启的原因）。
+  ipcMain.handle("lunac:app-relaunch", (): boolean => {
+    if (isSmoke) {
+      return false;
+    }
+    quitting = true;
+    daemon?.stop();
+    app.relaunch();
+    app.exit(0);
+    return true;
+  });
   ipcMain.handle("lunac:data-dir", (): string => root);
   // Queued upstream extensions are only read by the plugin manager, so the
   // scan happens after the first paint instead of on the boot path.

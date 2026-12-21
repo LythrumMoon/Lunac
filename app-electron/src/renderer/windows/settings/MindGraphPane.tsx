@@ -1,13 +1,21 @@
 /**
- * Cognitive graph & evolution pane (Batch 3B).
+ * 自我演进路线图（Batch 11）。
  *
- * Three v2 sections: compact embedding stats, human-sovereignty proposal
- * approval with filter tabs, and two experimental pill toggles.
+ * 原来这个页面是一堵墙：向量参数、提案 Markdown 表格、`mind://` 长文本、两个
+ * 实验开关挤在一列里。现在收敛成一张**可拖拽的三态路线图**：
+ *
+ *   · 左侧分类节点（代码类 / 图像类 / 工具与对话类）向右分叉到每条建议；
+ *   · 建议节点三态：待审（中性灰）/ 已采纳（绿边绿线）/ 不采纳·警示（红边红线）；
+ *   · 点节点弹出右侧详情面板：精简对比卡（以前的做法 vs 以后的思考方向）+ 一句话
+ *     就地编辑 + 底栏「删除 / 不采纳·警示 / 采纳」；
+ *   · 向量参数与自学习行为策略收进折叠的「诊断」层，不再抢主界面。
+ *
+ * 零重型图库：连线是纯 SVG 贝塞尔，节点是 HTML 卡片，平移用 `pointerdown/move/up`
+ * + `translate`（按禁令 19 不写 `cursor: grab`）。颜色一律走 CSS 变量。
  */
 
-import { useEffect, useMemo, useState } from "react";
-
-import { computeLineDiff } from "../preview/MonacoDiffView";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { PointerEvent as ReactPointerEvent } from "react";
 
 export interface MindProposal {
   id: string;
@@ -24,6 +32,8 @@ export interface MindProposal {
   afterText?: string;
   rationale?: string;
   sourceExcerpt?: string;
+  /** 来源会话 id（有则详情面板顶条可跳回原会话）。 */
+  sessionId?: string;
 }
 
 export interface MindStats {
@@ -56,6 +66,10 @@ export interface MindGraphPaneProps {
   onProposalStatusChange?: (status: string) => void;
   onApprove?: (id: string, editedText?: string) => void;
   onReject?: (id: string) => void;
+  /** 清掉纯垃圾建议；缺省时回落到 `onReject`。 */
+  onDelete?: (id: string) => void;
+  /** 跳到这条建议的来源会话（回调由宿主注入，未接入时按钮不出现）。 */
+  onOpenSourceSession?: (proposal: MindProposal) => void;
   onReindex?: () => void | Promise<void>;
   /** 一键从近期会话提炼待审建议；resolve 出的计数用于结果提示。 */
   onDistill?: () => Promise<MindDistillResult>;
@@ -83,6 +97,13 @@ export interface LearnedPolicy {
   negativeTrials?: number;
 }
 
+/** `POST /api/mind/distill` 的返回形状（缺字段时按 0 当）。 */
+export interface MindDistillResult {
+  sessionsScanned?: number;
+  proposalsCreated?: number;
+  pendingTotal?: number;
+}
+
 /** 策略状态徽章文案（机器键 → 极简中文，纯文字无符号）。 */
 export function policyStateLabel(state: string | undefined): string {
   if (state === "active") {
@@ -101,6 +122,145 @@ export function policyScopeLabel(policy: LearnedPolicy): string {
   }
   const hash = (policy.workspace ?? "").trim();
   return hash ? `工作区 ${hash.slice(0, 6)}` : "工作区";
+}
+
+/** 建议的三态：待审 / 已采纳（正向规则）/ 不采纳·警示（反向约束）。 */
+export type RoadmapStatus = "pending" | "adopted" | "warning";
+
+/** 机器状态值 → 三态。`approved` / `active` 都算已采纳。 */
+export function proposalRoadmapStatus(status: string | undefined): RoadmapStatus {
+  const value = (status ?? "").toLowerCase();
+  if (value === "approved" || value === "active" || value === "accepted") {
+    return "adopted";
+  }
+  if (value === "rejected" || value === "rolled_back" || value === "warning") {
+    return "warning";
+  }
+  return "pending";
+}
+
+type CategoryId = "code" | "image" | "chat";
+
+const CATEGORIES: ReadonlyArray<{ id: CategoryId; label: string }> = [
+  { id: "code", label: "代码类" },
+  { id: "image", label: "图像类" },
+  { id: "chat", label: "工具与对话类" },
+];
+
+const FILTERS: ReadonlyArray<{ id: string; label: string }> = [
+  { id: "all", label: "全部" },
+  { id: "pending", label: "待审" },
+  { id: "approved", label: "生效" },
+];
+
+/** 画布几何（逻辑 px，缩放 / 平移只作用在 `transform` 上）。 */
+const CAT_W = 148;
+const CAT_H = 46;
+const NODE_X = 290;
+const NODE_W = 236;
+const NODE_H = 44;
+const ROW_GAP = 12;
+const CAT_GAP = 26;
+const ZOOM_MIN = 0.6;
+const ZOOM_MAX = 1.8;
+const ZOOM_STEP = 0.15;
+
+/** 建议归类：类型 / 目标路径里带明显特征就归到对应类，其余落到工具与对话类。 */
+export function proposalCategory(proposal: MindProposal): CategoryId {
+  const kind = (proposal.kind ?? "").toLowerCase();
+  const path = (proposal.targetPath ?? "").toLowerCase();
+  if (
+    kind.includes("image") ||
+    kind.includes("vision") ||
+    kind.includes("ocr") ||
+    /\.(png|jpe?g|webp|bmp|gif|svg|psd)$/.test(path)
+  ) {
+    return "image";
+  }
+  if (
+    kind.includes("code") ||
+    kind.includes("script") ||
+    kind.includes("patch") ||
+    kind.includes("refactor") ||
+    /\.(ts|tsx|js|jsx|mjs|cjs|rs|py|css|json|html|ps1|psm1)$/.test(path)
+  ) {
+    return "code";
+  }
+  return "chat";
+}
+
+interface PlacedCategory {
+  id: CategoryId;
+  label: string;
+  x: number;
+  y: number;
+}
+
+interface PlacedNode {
+  proposal: MindProposal;
+  categoryId: CategoryId;
+  x: number;
+  y: number;
+}
+
+interface RoadmapLayout {
+  categories: PlacedCategory[];
+  nodes: PlacedNode[];
+  width: number;
+  height: number;
+}
+
+/**
+ * 确定性布局：分类纵向排布，每条建议在自己分类的块内按顺序向下排。没有随机数，
+ * 所以重渲染时节点不会跳。
+ */
+export function layoutRoadmap(proposals: ReadonlyArray<MindProposal>): RoadmapLayout {
+  const grouped = new Map<CategoryId, MindProposal[]>();
+  for (const category of CATEGORIES) {
+    grouped.set(category.id, []);
+  }
+  for (const proposal of proposals) {
+    grouped.get(proposalCategory(proposal))?.push(proposal);
+  }
+  const categories: PlacedCategory[] = [];
+  const nodes: PlacedNode[] = [];
+  let cursorY = 0;
+  for (const category of CATEGORIES) {
+    const list = grouped.get(category.id) ?? [];
+    const blockHeight = Math.max(CAT_H, list.length * (NODE_H + ROW_GAP) - ROW_GAP);
+    const startY = cursorY;
+    list.forEach((proposal, index) => {
+      nodes.push({
+        proposal,
+        categoryId: category.id,
+        x: NODE_X,
+        y: startY + index * (NODE_H + ROW_GAP),
+      });
+    });
+    categories.push({
+      id: category.id,
+      label: category.label,
+      x: 0,
+      y: Math.round(startY + blockHeight / 2 - CAT_H / 2),
+    });
+    cursorY = startY + blockHeight + CAT_GAP;
+  }
+  return {
+    categories,
+    nodes,
+    width: NODE_X + NODE_W + 24,
+    height: Math.max(cursorY, 220),
+  };
+}
+
+/** 连线：从分类节点右缘到建议节点左缘的三次贝塞尔。 */
+function edgePath(from: PlacedCategory, to: PlacedNode): string {
+  const x1 = CAT_W;
+  const y1 = from.y + CAT_H / 2;
+  const x2 = to.x;
+  const y2 = to.y + NODE_H / 2;
+  const bend = Math.max(36, Math.round((x2 - x1) * 0.45));
+  return `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`;
 }
 
 /** 「自学习行为策略」审计区：状态徽章 + 极简规则 +「从遥测反思」+ 启用 / 回滚。 */
@@ -224,285 +384,13 @@ function LearnedPolicySection({
   );
 }
 
-/** `POST /api/mind/distill` 的返回形状（缺字段时按 0 当）。 */
-export interface MindDistillResult {
-  sessionsScanned?: number;
-  proposalsCreated?: number;
-  pendingTotal?: number;
-}
-
-const FILTERS: ReadonlyArray<{ id: string; label: string }> = [
-  { id: "pending", label: "待审批" },
-  { id: "approved", label: "已批准" },
-  { id: "rejected", label: "已拒绝" },
-  { id: "all", label: "全部" },
-];
-
-function isStructured(proposal: MindProposal): boolean {
+/** 数字胶囊：待审 / 已采纳 / 警示。 */
+function Capsule({ label, count, tone }: { label: string; count: number; tone: RoadmapStatus }) {
   return (
-    Boolean(proposal.targetPath) ||
-    proposal.beforeText !== undefined ||
-    proposal.afterText !== undefined
-  );
-}
-
-function noveltyPercent(proposal: MindProposal): number {
-  const value = proposal.novelty ?? proposal.surprise ?? 0;
-  return Math.round(Math.max(0, Math.min(1, value)) * 100);
-}
-
-function diffStats(proposal: MindProposal): { added: number; removed: number } {
-  const rows = computeLineDiff(proposal.beforeText ?? "", proposal.afterText ?? "");
-  let added = 0;
-  let removed = 0;
-  for (const row of rows) {
-    if (row.kind === "add") {
-      added += 1;
-    } else if (row.kind === "del") {
-      removed += 1;
-    }
-  }
-  return { added, removed };
-}
-
-/** 阶段中文标签（界面文案只在这里拼，主进程只给机器可读的 phase）。 */
-const SELF_UPDATE_PHASE_LABELS: Record<string, string> = {
-  idle: "待机",
-  inspecting: "检查源码",
-  "building-renderer": "编译前端",
-  "building-daemon": "编译后端",
-  deploying: "推送产物",
-  done: "已完成",
-  failed: "失败",
-};
-
-export function selfUpdatePhaseLabel(phase: string | undefined): string {
-  if (!phase) {
-    return SELF_UPDATE_PHASE_LABELS.idle;
-  }
-  return SELF_UPDATE_PHASE_LABELS[phase] ?? phase;
-}
-
-/** 受影响层级徽章：前端热切 / 后端热换 / 含主进程改动。 */
-export function selfUpdateTierBadges(
-  tiers: LunacSelfUpdateTiers | null | undefined,
-): string[] {
-  const labels: string[] = [];
-  if (tiers?.renderer) {
-    labels.push("前端热切");
-  }
-  if (tiers?.daemon) {
-    labels.push("后端热换");
-  }
-  if (tiers?.main) {
-    labels.push("含主进程改动");
-  }
-  return labels;
-}
-
-/**
- * 「本地源码自更新」卡片。
- *
- * 只在渲染进程里调用 `window.lunac.getSelfUpdateStatus()` 等 IPC；纯用户环境
- * （没有源码仓库）如实显示「未检测到」，不弹窗、不轮询。
- */
-function SelfSourceUpdateCard() {
-  const [snapshot, setSnapshot] = useState<LunacSelfUpdateSnapshot | null>(null);
-  const [sourceDirDraft, setSourceDirDraft] = useState("");
-  const [binding, setBinding] = useState(false);
-  const [checking, setChecking] = useState(false);
-  const [running, setRunning] = useState(false);
-  const [note, setNote] = useState("");
-
-  const applySnapshot = (next: LunacSelfUpdateSnapshot | null) => {
-    if (!next) {
-      return;
-    }
-    setSnapshot(next);
-    if (!binding) {
-      setSourceDirDraft(next.sourceDir ?? "");
-    }
-  };
-
-  useEffect(() => {
-    let cancelled = false;
-    void Promise.resolve(window.lunac?.getSelfUpdateStatus?.())
-      .then((next) => {
-        if (!cancelled) {
-          applySnapshot(next ?? null);
-        }
-      })
-      .catch(() => undefined);
-    const off = window.lunac?.onSelfUpdateStatus?.((next) => {
-      if (!cancelled) {
-        applySnapshot(next);
-        setRunning(Boolean(next.running));
-      }
-    });
-    return () => {
-      cancelled = true;
-      off?.();
-    };
-    // 只在挂载时探测一次；后续刷新按需手动触发，避免无源码环境下反复起子进程。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const check = async () => {
-    setChecking(true);
-    setNote("");
-    try {
-      const next = await window.lunac?.getSelfUpdateStatus?.(sourceDirDraft || undefined);
-      applySnapshot(next ?? null);
-      setNote(next?.hasUpdate ? "检测到可热更新改动" : "源码与运行态一致");
-    } catch {
-      setNote("检测失败");
-    } finally {
-      setChecking(false);
-    }
-  };
-
-  const bind = async (dir: string | null) => {
-    setBinding(true);
-    setNote("");
-    try {
-      const next = await window.lunac?.setSelfUpdateSourceDir?.(dir);
-      applySnapshot(next ?? null);
-      setNote(next?.found ? "已绑定源码目录" : "未找到合法源码仓库");
-    } catch {
-      setNote("绑定失败");
-    } finally {
-      setBinding(false);
-    }
-  };
-
-  const runUpdate = async () => {
-    setRunning(true);
-    setNote("");
-    try {
-      const receipt = await window.lunac?.triggerSelfHotUpdate?.();
-      if (receipt?.snapshot) {
-        setSnapshot(receipt.snapshot);
-      }
-      if (!receipt?.ok) {
-        setNote("一键热更新未完成");
-      } else if (receipt.needsRestartForMain) {
-        setNote("前端与后端已热切；主进程改动需重启 Lunac 才生效");
-      } else {
-        setNote("已推送，空闲时自动生效");
-      }
-    } catch {
-      setNote("一键热更新失败");
-    } finally {
-      setRunning(false);
-    }
-  };
-
-  const found = snapshot?.found ?? false;
-  const tiers = snapshot?.tiers ?? null;
-  const badges = selfUpdateTierBadges(tiers);
-  const busy = running || checking || binding;
-  const phase = snapshot?.phase ?? "idle";
-  const logTail = (snapshot?.logTail ?? []).slice(-8);
-
-  return (
-    <section className="lunac-self-update" aria-label="本地源码自更新">
-      <div className="lunac-settings-section-bar">
-        <span>本地源码自更新</span>
-        {snapshot?.running ? (
-          <span className="lunac-settings-section-bar__count">
-            {selfUpdatePhaseLabel(phase)}
-          </span>
-        ) : null}
-      </div>
-      <div className="lunac-self-update__row">
-        <label className="lunac-self-update__field">
-          <span className="lunac-settings-row__label">源码目录</span>
-          <input
-            className="lunac-settings-input lunac-self-update__input"
-            type="text"
-            value={sourceDirDraft}
-            placeholder="自动探测，也可手动输入源码仓库路径"
-            spellCheck={false}
-            onChange={(event) => setSourceDirDraft(event.target.value)}
-          />
-        </label>
-        <div className="lunac-settings-toolbar">
-          <button
-            type="button"
-            className="lunac-settings-button"
-            disabled={busy || !sourceDirDraft.trim()}
-            onClick={() => void bind(sourceDirDraft.trim())}
-          >
-            绑定
-          </button>
-          <button
-            type="button"
-            className="lunac-settings-button"
-            disabled={busy || !found}
-            onClick={() => void bind(null)}
-          >
-            清空
-          </button>
-        </div>
-      </div>
-      {found ? (
-        <p className="lunac-settings-hint">
-          已绑定 {snapshot?.sourceDir}　当前运行版本 {snapshot?.currentVersion || "—"}　源码提交{" "}
-          {snapshot?.sourceCommit || "—"}
-          {snapshot?.dirty ? "（工作树有未提交改动）" : ""}
-        </p>
-      ) : (
-        <p className="lunac-settings-hint">未检测到本地源码仓库，可手动指定或忽略。</p>
-      )}
-      <div className="lunac-self-update__badges">
-        <span className="lunac-self-update__status" data-phase={phase}>
-          状态：{running ? "编译热推中" : selfUpdatePhaseLabel(phase)}
-        </span>
-        {badges.map((label) => (
-          <span key={label} className="lunac-self-update__badge">
-            {label}
-          </span>
-        ))}
-        {snapshot?.hasUpdate ? (
-          <span className="lunac-self-update__badge" data-kind="update">
-            有新改动
-          </span>
-        ) : null}
-      </div>
-      <div className="lunac-settings-toolbar">
-        <button
-          type="button"
-          className="lunac-settings-button"
-          data-testid="self-update-check-btn"
-          disabled={busy}
-          onClick={() => void check()}
-        >
-          {checking ? "检测中..." : "检测更新"}
-        </button>
-        <button
-          type="button"
-          className="lunac-settings-button lunac-settings-button--primary"
-          data-testid="self-update-run-btn"
-          disabled={busy || !found || !snapshot?.hasUpdate}
-          onClick={() => void runUpdate()}
-        >
-          {running ? "编译热推中..." : "一键编译并热更新"}
-        </button>
-        {note ? (
-          <span className="lunac-mind-status" role="status">
-            {note}
-          </span>
-        ) : null}
-      </div>
-      {logTail.length > 0 ? (
-        <pre className="lunac-self-update__log" aria-label="构建日志尾部">
-          {logTail.join("\n")}
-        </pre>
-      ) : null}
-      {snapshot?.lastError ? (
-        <p className="lunac-settings-hint">上次失败：{snapshot.lastError}</p>
-      ) : null}
-    </section>
+    <span className="lunac-roadmap__capsule" data-tone={tone} data-testid={`roadmap-count-${tone}`}>
+      {label}
+      <strong>{count}</strong>
+    </span>
   );
 }
 
@@ -517,6 +405,8 @@ export function MindGraphPane({
   onProposalStatusChange,
   onApprove,
   onReject,
+  onDelete,
+  onOpenSourceSession,
   onReindex,
   onDistill,
   onReflectPolicies,
@@ -525,16 +415,25 @@ export function MindGraphPane({
   onToggleSelfBootstrap,
   onToggleAutoPopup,
 }: MindGraphPaneProps) {
-  const [internalStatus, setInternalStatus] = useState("pending");
-  const [hidden, setHidden] = useState<string[]>([]);
-  const [bootstrap, setBootstrap] = useState(selfBootstrapEnabled);
-  const [autoPopup, setAutoPopup] = useState(autoPopupEnabled);
+  const [internalStatus, setInternalStatus] = useState("all");
+  const [evolveOn, setEvolveOn] = useState(selfBootstrapEnabled);
+  const [, setAutoPopup] = useState(autoPopupEnabled);
+  const [diagOpen, setDiagOpen] = useState(false);
   const [reindexing, setReindexing] = useState(false);
   const [distilling, setDistilling] = useState(false);
   const [distillNote, setDistillNote] = useState("");
   const [statusNote, setStatusNote] = useState("");
+  /** 就地决策的三态覆盖：点完立刻在画布上变绿 / 变红，不等宿主回包。 */
+  const [decided, setDecided] = useState<Record<string, RoadmapStatus>>({});
+  const [selectedId, setSelectedId] = useState("");
+  const [draft, setDraft] = useState("");
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [zoom, setZoom] = useState(1);
+  const dragRef = useRef<{ x: number; y: number; panX: number; panY: number; pointerId: number } | null>(
+    null,
+  );
 
-  useEffect(() => setBootstrap(selfBootstrapEnabled), [selfBootstrapEnabled]);
+  useEffect(() => setEvolveOn(selfBootstrapEnabled), [selfBootstrapEnabled]);
   useEffect(() => setAutoPopup(autoPopupEnabled), [autoPopupEnabled]);
 
   const activeStatus = proposalStatus ?? internalStatus;
@@ -548,19 +447,58 @@ export function MindGraphPane({
       : totalEmbedded > 0
         ? Math.round((embedded / totalEmbedded) * 100)
         : 0;
-  const pendingCount = stats.pendingProposals ?? proposals.filter((item) => item.status === "pending" || !item.status).length;
+
+  /** 三态（本地决策优先于后端回包）。 */
+  const statusOf = (proposal: MindProposal): RoadmapStatus =>
+    decided[proposal.id] ?? proposalRoadmapStatus(proposal.status);
 
   const visible = useMemo(() => {
+    if (activeStatus === "all") {
+      return proposals;
+    }
     return proposals.filter((proposal) => {
-      if (hidden.includes(proposal.id)) {
-        return false;
+      const status = decided[proposal.id] ?? proposalRoadmapStatus(proposal.status);
+      if (activeStatus === "pending") {
+        return status === "pending";
       }
-      if (activeStatus === "all" || !proposal.status) {
-        return true;
+      if (activeStatus === "approved") {
+        return status === "adopted";
       }
-      return proposal.status === activeStatus;
+      return status === "warning";
     });
-  }, [activeStatus, hidden, proposals]);
+  }, [activeStatus, decided, proposals]);
+
+  const counts = useMemo(() => {
+    let pending = 0;
+    let adopted = 0;
+    let warning = 0;
+    for (const proposal of proposals) {
+      const status = decided[proposal.id] ?? proposalRoadmapStatus(proposal.status);
+      if (status === "adopted") {
+        adopted += 1;
+      } else if (status === "warning") {
+        warning += 1;
+      } else {
+        pending += 1;
+      }
+    }
+    return { pending, adopted, warning };
+  }, [decided, proposals]);
+
+  const layout = useMemo(() => layoutRoadmap(visible), [visible]);
+  const selected = useMemo(
+    () => proposals.find((proposal) => proposal.id === selectedId) ?? null,
+    [proposals, selectedId],
+  );
+
+  // 选中项换了就把「一句话」草稿重新灌一次。
+  useEffect(() => {
+    if (!selected) {
+      setDraft("");
+      return;
+    }
+    setDraft(selected.afterText ?? selected.summary ?? selected.title ?? "");
+  }, [selectedId, selected]);
 
   const switchFilter = (status: string) => {
     if (proposalStatus === undefined) {
@@ -569,13 +507,28 @@ export function MindGraphPane({
     onProposalStatusChange?.(status);
   };
 
-  const decide = (id: string, approve: boolean) => {
-    setHidden((current) => [...current, id]);
+  const decide = (proposal: MindProposal, approve: boolean) => {
+    setDecided((current) => ({
+      ...current,
+      [proposal.id]: approve ? "adopted" : "warning",
+    }));
     if (approve) {
-      onApprove?.(id);
+      const edited = draft.trim();
+      const original = (proposal.afterText ?? proposal.summary ?? proposal.title ?? "").trim();
+      onApprove?.(proposal.id, edited && edited !== original ? edited : undefined);
     } else {
-      onReject?.(id);
+      onReject?.(proposal.id);
     }
+  };
+
+  const remove = (proposal: MindProposal) => {
+    setDecided((current) => ({ ...current, [proposal.id]: "warning" }));
+    if (onDelete) {
+      onDelete(proposal.id);
+    } else {
+      onReject?.(proposal.id);
+    }
+    setSelectedId("");
   };
 
   const reindex = async () => {
@@ -608,72 +561,126 @@ export function MindGraphPane({
     }
   };
 
-  return (
-    <section className="lunac-settings-pane" aria-label="认知与演进">
-      <div className="lunac-settings-section-bar">
-        <span>认知图谱与混合检索状态</span>
-      </div>
-      <div className="lunac-mind-tiles">
-        <div className="lunac-mind-tile">
-          <strong>{nodes}</strong>
-          <span>认知节点</span>
-        </div>
-        <div className="lunac-mind-tile">
-          <strong>{edges}</strong>
-          <span>关联边</span>
-        </div>
-        <div className="lunac-mind-tile">
-          <strong>{coverage}%</strong>
-          <span>向量覆盖率</span>
-        </div>
-        <div className="lunac-mind-tile">
-          <strong>{pendingCount}</strong>
-          <span>待审提案</span>
-        </div>
-      </div>
-      <div className="lunac-mind-backend">
-        模型 {embedding.model || "—"}　后端 {embedding.backend || "—"}　维度 {embedding.dim ?? "—"}
-      </div>
-      <div className="lunac-settings-toolbar">
-        <button type="button" className="lunac-settings-button" disabled={reindexing} onClick={() => void reindex()}>
-          {reindexing ? "重建中…" : "重建向量索引"}
-        </button>
-        <button type="button" className="lunac-settings-button" onClick={onRefresh}>
-          刷新
-        </button>
-        {statusNote ? (
-          <span className="lunac-mind-status" role="status">
-            {statusNote}
-          </span>
-        ) : null}
-      </div>
-      <p className="lunac-settings-hint">
-        {nodes === 0
-          ? "暂无认知节点，启用自举或积累对话后将自动构建向量索引。"
-          : "全部节点都带当前模型的向量，混合检索完整生效。"}
-      </p>
+  // ── 画布拖动（空白处按住平移；不写 cursor: grab）──
+  const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) {
+      return;
+    }
+    const target = event.target as HTMLElement | null;
+    if (target?.closest?.("[data-roadmap-node='true']")) {
+      return;
+    }
+    dragRef.current = {
+      x: event.clientX,
+      y: event.clientY,
+      panX: pan.x,
+      panY: pan.y,
+      pointerId: event.pointerId,
+    };
+    try {
+      event.currentTarget.setPointerCapture?.(event.pointerId);
+    } catch {
+      // 指针捕获在部分环境不可用；平移仍然靠 move / up 事件工作。
+    }
+  };
 
-      <div className="lunac-settings-section-bar">
-        <span>人类主权提案审批</span>
-        <span className="lunac-settings-section-bar__count">{pendingCount} 待审</span>
-      </div>
-      <div className="lunac-settings-toolbar">
-        <button
-          type="button"
-          className="lunac-settings-button"
-          data-testid="mind-distill-btn"
-          disabled={distilling}
-          onClick={() => void distill()}
-        >
-          {distilling ? "提炼中..." : "从近期会话提炼建议"}
-        </button>
-        {distillNote ? (
-          <span className="lunac-mind-status" role="status">
-            {distillNote}
-          </span>
-        ) : null}
-      </div>
-      <div className="lunac-mind-filters" role="group" aria-label="提案筛选">
+  const onPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) {
+      return;
+    }
+    setPan({
+      x: drag.panX + (event.clientX - drag.x),
+      y: drag.panY + (event.clientY - drag.y),
+    });
+  };
+
+  const onPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) {
+      return;
+    }
+    dragRef.current = null;
+    try {
+      event.currentTarget.releasePointerCapture?.(event.pointerId);
+    } catch {
+      // 同上。
+    }
+  };
+
+  const center = () => {
+    setPan({ x: 0, y: 0 });
+    setZoom(1);
+  };
+
+  const selectedStatus = selected ? statusOf(selected) : "pending";
+
+  return (
+    <section className="lunac-settings-pane lunac-roadmap" aria-label="自我演进">
+      <header className="lunac-roadmap__bar">
+        <div className="lunac-roadmap__bar-left">
+          <span className="lunac-roadmap__title">自我演进</span>
+          <label className="lunac-roadmap__master">
+            <span className="lunac-roadmap__master-label">总开关</span>
+            <span className="lunac-switch" data-checked={evolveOn ? "true" : "false"}>
+              <input
+                type="checkbox"
+                aria-label="自我演进总开关"
+                checked={evolveOn}
+                onChange={(event) => {
+                  const next = event.target.checked;
+                  setEvolveOn(next);
+                  setAutoPopup(next);
+                  onToggleSelfBootstrap?.(next);
+                  onToggleAutoPopup?.(next);
+                }}
+              />
+              <span className="lunac-switch__thumb" />
+            </span>
+          </label>
+          <Capsule label="待审" count={counts.pending} tone="pending" />
+          <Capsule label="已采纳" count={counts.adopted} tone="adopted" />
+          <Capsule label="警示" count={counts.warning} tone="warning" />
+        </div>
+        <div className="lunac-roadmap__bar-right">
+          <button
+            type="button"
+            className="lunac-settings-button"
+            data-testid="roadmap-center-btn"
+            onClick={center}
+          >
+            一键居中
+          </button>
+          <button
+            type="button"
+            className="lunac-settings-button"
+            data-testid="mind-distill-btn"
+            disabled={distilling}
+            onClick={() => void distill()}
+          >
+            {distilling ? "提炼中..." : "立即提炼"}
+          </button>
+          <button
+            type="button"
+            className="lunac-settings-button"
+            data-testid="roadmap-diag-btn"
+            aria-expanded={diagOpen}
+            data-active={diagOpen ? "true" : "false"}
+            onClick={() => setDiagOpen((open) => !open)}
+          >
+            诊断
+          </button>
+        </div>
+      </header>
+
+      {distillNote ? (
+        <div className="lunac-roadmap__note" role="status">
+          {distillNote}
+        </div>
+      ) : null}
+
+      {/* Batch 11：提案筛选（全部 / 待审 / 生效）是主入口，筛选条常驻。 */}
+      <div className="lunac-mind-filters lunac-roadmap__filters" role="group" aria-label="建议筛选">
         {FILTERS.map((filter) => (
           <button
             key={filter.id}
@@ -688,109 +695,256 @@ export function MindGraphPane({
         ))}
       </div>
 
-      {visible.length === 0 ? (
-        <div className="lunac-settings-empty">暂无提案</div>
-      ) : (
-        <ul className="lunac-mind-proposal-list" aria-label="提案列表">
-          {visible.map((proposal) => {
-            const structured = isStructured(proposal);
-            const statsRow = diffStats(proposal);
-            return (
-              <li key={proposal.id} className="lunac-mind-proposal-card">
-                <div className="lunac-mind-proposal-card__title">{proposal.title}</div>
-                <div className="lunac-mind-proposal-card__meta">
-                  <span>类型 {proposal.kind || "semantic"}</span>
-                  <span>作用域 {proposal.scope || "global"}</span>
-                  <span>惊讶度 {Math.round(Math.max(0, Math.min(1, proposal.surprise ?? proposal.novelty ?? 0)) * 100) / 100}</span>
-                  {structured ? <span>+{statsRow.added}/-{statsRow.removed}</span> : null}
-                </div>
-                {proposal.body || proposal.summary ? (
-                  <p className="lunac-mind-proposal-card__body">{proposal.body || proposal.summary}</p>
-                ) : null}
-                {structured ? (
-                  <details className="lunac-mind-proposal-card__diff">
-                    <summary>查看差异（{proposal.targetPath || "mind://proposal"}）</summary>
-                    <pre>
-                      {proposal.beforeText ? `- ${proposal.beforeText}\n` : ""}
-                      {proposal.afterText ? `+ ${proposal.afterText}` : ""}
-                    </pre>
-                    {proposal.rationale ? <p>{proposal.rationale}</p> : null}
-                  </details>
-                ) : proposal.rationale ? (
-                  <p className="lunac-mind-proposal-card__body">{proposal.rationale}</p>
-                ) : null}
-                <div className="lunac-mind-proposal-card__actions">
-                  <button type="button" className="lunac-settings-button" onClick={() => decide(proposal.id, true)}>
-                    批准
-                  </button>
-                  <button
-                    type="button"
-                    className="lunac-settings-button lunac-settings-button--danger"
-                    onClick={() => decide(proposal.id, false)}
-                  >
-                    拒绝
-                  </button>
-                  <span className="lunac-mind-proposal-card__novelty">{noveltyPercent(proposal)}% 新颖</span>
-                </div>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-      <p className="lunac-settings-hint">批准会把提案原子晋升为活跃认知节点；拒绝只改状态，不留残余边。</p>
+      {diagOpen ? (
+        <div className="lunac-roadmap__diag" data-testid="roadmap-diagnostics">
+          <div className="lunac-settings-section-bar">
+            <span>认知图谱与混合检索状态</span>
+          </div>
+          <div className="lunac-mind-tiles">
+            <div className="lunac-mind-tile">
+              <strong>{nodes}</strong>
+              <span>认知节点</span>
+            </div>
+            <div className="lunac-mind-tile">
+              <strong>{edges}</strong>
+              <span>关联边</span>
+            </div>
+            <div className="lunac-mind-tile">
+              <strong>{coverage}%</strong>
+              <span>向量覆盖率</span>
+            </div>
+            <div className="lunac-mind-tile">
+              <strong>{counts.pending}</strong>
+              <span>待审提案</span>
+            </div>
+          </div>
+          <div className="lunac-mind-backend">
+            模型 {embedding.model || "—"}　后端 {embedding.backend || "—"}　维度{" "}
+            {embedding.dim ?? "—"}
+          </div>
+          <div className="lunac-settings-toolbar">
+            <button
+              type="button"
+              className="lunac-settings-button"
+              disabled={reindexing}
+              onClick={() => void reindex()}
+            >
+              {reindexing ? "重建中…" : "重建向量索引"}
+            </button>
+            <button type="button" className="lunac-settings-button" onClick={onRefresh}>
+              刷新
+            </button>
+            {statusNote ? (
+              <span className="lunac-mind-status" role="status">
+                {statusNote}
+              </span>
+            ) : null}
+          </div>
+          <p className="lunac-settings-hint">
+            {nodes === 0
+              ? "暂无认知节点，启用自举或积累对话后将自动构建向量索引。"
+              : "全部节点都带当前模型的向量，混合检索完整生效。"}
+          </p>
+          <LearnedPolicySection
+            policies={policies}
+            onReflectPolicies={onReflectPolicies}
+            onReviewPolicy={onReviewPolicy}
+          />
+        </div>
+      ) : null}
 
-      <LearnedPolicySection
-        policies={policies}
-        onReflectPolicies={onReflectPolicies}
-        onReviewPolicy={onReviewPolicy}
-      />
+      <div className="lunac-roadmap__body">
+        <div
+          className="lunac-roadmap__viewport"
+          data-testid="roadmap-viewport"
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={onPointerUp}
+          onPointerCancel={onPointerUp}
+        >
+          {visible.length === 0 ? (
+            <div className="lunac-settings-empty lunac-roadmap__empty">暂无建议</div>
+          ) : null}
+          <div
+            className="lunac-roadmap__canvas"
+            data-testid="roadmap-canvas"
+            style={{
+              width: layout.width,
+              height: layout.height,
+              transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+            }}
+          >
+            <svg
+              className="lunac-roadmap__edges"
+              width={layout.width}
+              height={layout.height}
+              aria-hidden="true"
+            >
+              {layout.nodes.map((node) => {
+                const category = layout.categories.find((item) => item.id === node.categoryId);
+                if (!category) {
+                  return null;
+                }
+                const status = statusOf(node.proposal);
+                return (
+                  <path
+                    key={`edge-${node.proposal.id}`}
+                    d={edgePath(category, node)}
+                    data-tone={status}
+                    className="lunac-roadmap__edge"
+                  />
+                );
+              })}
+            </svg>
+            {layout.categories.map((category) => (
+              <div
+                key={category.id}
+                className="lunac-roadmap__cat"
+                data-testid={`roadmap-category-${category.id}`}
+                style={{
+                  left: category.x,
+                  top: category.y,
+                  width: CAT_W,
+                  height: CAT_H,
+                }}
+              >
+                {category.label}
+              </div>
+            ))}
+            {layout.nodes.map((node) => {
+              const status = statusOf(node.proposal);
+              return (
+                <button
+                  key={node.proposal.id}
+                  type="button"
+                  data-roadmap-node="true"
+                  data-tone={status}
+                  className="lunac-roadmap__node"
+                  data-testid={`roadmap-node-${node.proposal.id}`}
+                  data-active={selectedId === node.proposal.id ? "true" : "false"}
+                  style={{ left: node.x, top: node.y, width: NODE_W, height: NODE_H }}
+                  title={node.proposal.title}
+                  onClick={() => setSelectedId(node.proposal.id)}
+                >
+                  <span className="lunac-roadmap__node-title">
+                    {node.proposal.title || "未命名建议"}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          <div className="lunac-roadmap__zoom" role="group" aria-label="画布缩放">
+            <button
+              type="button"
+              className="lunac-roadmap__zoom-btn"
+              aria-label="缩小画布"
+              data-testid="roadmap-zoom-out"
+              onClick={() => setZoom((value) => Math.max(ZOOM_MIN, Math.round((value - ZOOM_STEP) * 100) / 100))}
+            >
+              -
+            </button>
+            <span className="lunac-roadmap__zoom-value">{Math.round(zoom * 100)}%</span>
+            <button
+              type="button"
+              className="lunac-roadmap__zoom-btn"
+              aria-label="放大画布"
+              data-testid="roadmap-zoom-in"
+              onClick={() => setZoom((value) => Math.min(ZOOM_MAX, Math.round((value + ZOOM_STEP) * 100) / 100))}
+            >
+              +
+            </button>
+          </div>
+        </div>
 
-      <div className="lunac-settings-section-bar">
-        <span>自举演进模式（实验性，默认关闭）</span>
+        {selected ? (
+          <aside
+            className="lunac-roadmap__detail"
+            data-tone={selectedStatus}
+            data-testid="roadmap-detail"
+            aria-label="建议详情"
+          >
+            <header className="lunac-roadmap__detail-head">
+              <span className="lunac-roadmap__detail-source">
+                {selected.sourceExcerpt?.trim() ||
+                  `${selected.kind || "semantic"} · ${selected.scope || "global"}`}
+              </span>
+              {onOpenSourceSession ? (
+                <button
+                  type="button"
+                  className="lunac-roadmap__detail-jump"
+                  data-testid="roadmap-open-source"
+                  onClick={() => onOpenSourceSession(selected)}
+                >
+                  跳转原会话
+                </button>
+              ) : null}
+            </header>
+
+            <div className="lunac-roadmap__compare">
+              <div className="lunac-roadmap__compare-col" data-side="before">
+                <span className="lunac-roadmap__compare-label">以前的做法</span>
+                <p className="lunac-roadmap__compare-text">
+                  {selected.beforeText?.trim() || selected.rationale?.trim() || "—"}
+                </p>
+              </div>
+              <div
+                className="lunac-roadmap__compare-col"
+                data-side={selectedStatus === "warning" ? "warning" : "after"}
+              >
+                <span className="lunac-roadmap__compare-label">
+                  {selectedStatus === "warning" ? "警示语（避免 / 禁止）" : "以后的思考方向"}
+                </span>
+                <input
+                  className="lunac-settings-input lunac-roadmap__compare-input"
+                  aria-label="一句话方向"
+                  data-testid="roadmap-draft"
+                  value={draft}
+                  placeholder="用一句话写清以后该怎么做"
+                  onChange={(event) => setDraft(event.target.value)}
+                />
+              </div>
+            </div>
+
+            {selected.body?.trim() ? (
+              <details className="lunac-settings-details lunac-roadmap__raw">
+                <summary>查看原文</summary>
+                <div className="lunac-settings-details__body">
+                  <p className="lunac-roadmap__raw-text">{selected.body}</p>
+                </div>
+              </details>
+            ) : null}
+
+            <footer className="lunac-roadmap__detail-actions">
+              <button
+                type="button"
+                className="lunac-roadmap__link-btn"
+                data-testid="roadmap-delete"
+                onClick={() => remove(selected)}
+              >
+                删除
+              </button>
+              <button
+                type="button"
+                className="lunac-roadmap__action-btn"
+                data-tone="warning"
+                data-testid="roadmap-reject"
+                onClick={() => decide(selected, false)}
+              >
+                不采纳 · 警示
+              </button>
+              <button
+                type="button"
+                className="lunac-roadmap__action-btn"
+                data-tone="adopted"
+                data-testid="roadmap-approve"
+                onClick={() => decide(selected, true)}
+              >
+                采纳
+              </button>
+            </footer>
+          </aside>
+        ) : null}
       </div>
-      <label className="lunac-settings-open-row">
-        <span className="lunac-settings-row__label">
-          自举演进模式
-          <span className="lunac-settings-open-row__desc">
-            默认关闭；开启后才会接入自诊断与迭代钩子，任何变更仍走人类审批。
-          </span>
-        </span>
-        <span className="lunac-switch" data-checked={bootstrap ? "true" : "false"}>
-          <input
-            type="checkbox"
-            aria-label="自举演进"
-            checked={bootstrap}
-            onChange={(event) => {
-              setBootstrap(event.target.checked);
-              onToggleSelfBootstrap?.(event.target.checked);
-            }}
-          />
-          <span className="lunac-switch__thumb" />
-        </span>
-      </label>
-      <label className="lunac-settings-open-row">
-        <span className="lunac-settings-row__label">
-          自动弹出通知浮窗
-          <span className="lunac-settings-open-row__desc">
-            关闭后不再弹出顶部 3 秒浮窗，后台仍静默记录。
-          </span>
-        </span>
-        <span className="lunac-switch" data-checked={autoPopup ? "true" : "false"}>
-          <input
-            type="checkbox"
-            aria-label="自动弹出通知浮窗"
-            checked={autoPopup}
-            onChange={(event) => {
-              setAutoPopup(event.target.checked);
-              onToggleAutoPopup?.(event.target.checked);
-            }}
-          />
-          <span className="lunac-switch__thumb" />
-        </span>
-      </label>
-      <p className="lunac-settings-hint">关闭时，AI 只能通过人类主权提案改变自身认知结构。</p>
-
-      <SelfSourceUpdateCard />
     </section>
   );
 }

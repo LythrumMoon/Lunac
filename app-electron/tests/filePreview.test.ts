@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   IMAGE_PREVIEW_MAX_WIDTH,
   MAX_IMAGE_PREVIEW_BYTES,
+  decodeBmp32ToRgba,
   dibToBmpBuffer,
   imageMimeForExtension,
   normalizeImageBytes,
@@ -110,5 +111,89 @@ describe("previewTargetSize", () => {
 describe("MAX_IMAGE_PREVIEW_BYTES", () => {
   it("keeps a multi-megabyte .bmp screenshot inside the ceiling", () => {
     expect(MAX_IMAGE_PREVIEW_BYTES).toBeGreaterThanOrEqual(32 * 1024 * 1024);
+  });
+});
+
+/**
+ * Build a 32-bit `BI_BITFIELDS` BMP matching what the Win32 clipboard dumper
+ * writes: `BM` + 40-byte BITMAPINFOHEADER + masks + BGRA rows.
+ */
+function bmp32(
+  width: number,
+  height: number,
+  options: { topDown?: boolean; alpha?: number } = {},
+): Uint8Array {
+  const alpha = options.alpha ?? 0;
+  const headerSize = 40;
+  const pixelOffset = 14 + headerSize;
+  const rowStride = width * 4;
+  const out = new Uint8Array(pixelOffset + rowStride * height);
+  const view = new DataView(out.buffer);
+  out[0] = 0x42; // B
+  out[1] = 0x4d; // M
+  view.setUint32(2, out.length, true); // bfSize
+  view.setUint32(10, pixelOffset, true); // bfOffBits
+  view.setUint32(14, headerSize, true); // biSize
+  view.setInt32(18, width, true); // biWidth
+  view.setInt32(22, options.topDown ? -height : height, true); // biHeight
+  view.setUint16(26, 1, true); // biPlanes
+  view.setUint16(28, 32, true); // biBitCount
+  view.setUint32(30, 3, true); // BI_BITFIELDS
+  view.setUint32(34, out.length - pixelOffset, true); // biSizeImage
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const at = pixelOffset + y * rowStride + x * 4;
+      out[at] = 0x30 + x; // B
+      out[at + 1] = 0x40 + y; // G
+      out[at + 2] = 0x50; // R
+      out[at + 3] = alpha;
+    }
+  }
+  return out;
+}
+
+describe("decodeBmp32ToRgba", () => {
+  it("decodes an all-zero-alpha BI_BITFIELDS BMP as opaque RGBA", () => {
+    const decoded = decodeBmp32ToRgba(bmp32(3, 2));
+    expect(decoded).not.toBeNull();
+    expect(decoded!.width).toBe(3);
+    expect(decoded!.height).toBe(2);
+    expect(decoded!.rgba.length).toBe(3 * 2 * 4);
+    // Every alpha byte is forced opaque, so Chromium draws instead of black.
+    for (let i = 3; i < decoded!.rgba.length; i += 4) {
+      expect(decoded!.rgba[i]).toBe(255);
+    }
+    // Bottom-up storage: the first output row is the last stored row (y = 1).
+    expect(Array.from(decoded!.rgba.subarray(0, 4))).toEqual([0x50, 0x40 + 1, 0x30, 255]);
+    // Last output row is stored row 0.
+    const last = decoded!.rgba.length - 4;
+    expect(Array.from(decoded!.rgba.subarray(last, last + 4))).toEqual([0x50, 0x40, 0x30 + 2, 255]);
+  });
+
+  it("decodes a top-down (negative height) BMP with rows in stored order", () => {
+    const decoded = decodeBmp32ToRgba(bmp32(2, 2, { topDown: true, alpha: 0 }));
+    expect(decoded).not.toBeNull();
+    expect(decoded!.height).toBe(2);
+    // Top-down: output row 0 is stored row 0 (y = 0), so no vertical flip.
+    expect(Array.from(decoded!.rgba.subarray(0, 4))).toEqual([0x50, 0x40, 0x30, 255]);
+    const last = decoded!.rgba.length - 4;
+    expect(Array.from(decoded!.rgba.subarray(last, last + 4))).toEqual([0x50, 0x41, 0x31, 255]);
+  });
+
+  it("keeps a real alpha channel when at least one pixel is opaque", () => {
+    const bytes = bmp32(1, 1, { alpha: 128 });
+    const decoded = decodeBmp32ToRgba(bytes);
+    expect(decoded?.rgba[3]).toBe(128);
+  });
+
+  it("refuses non-32-bit, truncated and hostile headers instead of reading out of bounds", () => {
+    const good = bmp32(2, 2);
+    expect(decodeBmp32ToRgba(good.subarray(0, good.length - 4))).toBeNull();
+    expect(decodeBmp32ToRgba(new Uint8Array(8))).toBeNull();
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    expect(decodeBmp32ToRgba(png)).toBeNull();
+    const hostile = bmp32(2, 2);
+    new DataView(hostile.buffer).setInt32(18, 0x7fffffff, true);
+    expect(decodeBmp32ToRgba(hostile)).toBeNull();
   });
 });

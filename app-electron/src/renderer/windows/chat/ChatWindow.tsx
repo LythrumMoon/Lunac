@@ -16,7 +16,7 @@ import {
   UniversalSearch,
   type UniversalSearchItem,
 } from "../../components/UniversalSearch";
-import { ThemedBackdrop } from "../../components/ThemedBackdrop";
+import { ThemedBackdrop, useBackdropSettings } from "../../components/ThemedBackdrop";
 import type {
   AdvisorySeverity,
   AdvisorySnapshot,
@@ -326,6 +326,9 @@ export function ChatWindow({
   /** Batch 3 / Quote-1：引用「跳转」没命中时的轻提示。 */
   const [quoteJumpNotice, setQuoteJumpNotice] = useState<string | null>(null);
   const quoteJumpTimer = useRef<number | null>(null);
+  // Batch 11：三层背景 Layer 2（可读性护盾）只在真的设了壁纸时才铺。
+  const backdropSettings = useBackdropSettings();
+  const hasBackdropPicture = Boolean(backdropSettings.image);
   const streamWrapRef = useRef<HTMLDivElement | null>(null);
   const approvalAdvisoryIds = useRef<string[]>([]);
   const advisorySnapshot = useSyncExternalStore(
@@ -702,6 +705,14 @@ export function ChatWindow({
                   className="lunac-themed-backdrop--chat"
                   scope="chat"
                 />
+                {hasBackdropPicture ? (
+                  // Layer 2：AI 聊天正文区的柔和磨砂暗底（仅在有壁纸时）。
+                  <div
+                    className="lunac-themed-scrim lunac-themed-scrim--chat"
+                    data-testid="chat-stream-scrim"
+                    aria-hidden="true"
+                  />
+                ) : null}
                 <ChatStream
                   sessionId={sessionId}
                   turns={turnsWithTodos}

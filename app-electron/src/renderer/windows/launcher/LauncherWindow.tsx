@@ -1295,6 +1295,14 @@ export function LauncherWindow({
                     className="lunac-themed-backdrop--launcher-results"
                     scope="launcher-results"
                   />
+                  {hasBackdropPicture ? (
+                    // Layer 2：有壁纸时才铺的可读性护盾，保证图标与白字清晰。
+                    <div
+                      className="lunac-themed-scrim"
+                      data-testid="launcher-results-scrim"
+                      aria-hidden="true"
+                    />
+                  ) : null}
                   <ResultList
                     results={visibleResults}
                     selectedIndex={selected}

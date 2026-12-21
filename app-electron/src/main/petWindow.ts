@@ -259,6 +259,12 @@ export class PetWindowController {
   private chatOpen = false;
   /** Click-through bypass while Alt is held (Alt + right click opens the menu). */
   private altBypass = false;
+  /** Batch 11: debounce timer for the post-show canvas rebind. */
+  private rebindTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Last visibility this controller pushed; hidden → shown triggers a rebind. */
+  private shown = false;
+  /** Debounce window for the re-show rebind; one value, never repeated. */
+  static readonly REBIND_DEBOUNCE_MS = 320;
 
   constructor(options: PetWindowControllerOptions) {
     this.createWindow = options.createWindow;
@@ -280,6 +286,71 @@ export class PetWindowController {
   }
 
   /**
+   * Batch 11：show / hide 的唯一出口（并按「隐藏 → 显示」排一次防抖重绑定）。
+   *
+   * 隐藏期间页面的 WebGL 循环被挂起，上下文可能已经丢失，或上一次
+   * `applyModel` 还在 await（引擎 / 模型没加载完）。不补这一下，窗口明明显示着
+   * （右键菜单能弹），画布却是空白。只有真的从隐藏态恢复才重绑，连续 show
+   * 不会反复重挂导致闪烁。
+   */
+  private applyVisibility(window: PetWindowLike, visible: boolean): void {
+    if (!visible) {
+      this.shown = false;
+      window.hide();
+      this.cancelRebind();
+      return;
+    }
+    const wasShown = this.shown;
+    this.shown = true;
+    window.show();
+    if (!wasShown) {
+      this.rebindAfterShow();
+    }
+  }
+
+  /**
+   * Batch 11：窗口显示（或从隐藏态恢复）后，把当前 `model3.json` 与位置缩放
+   * 重新绑定一遍。防抖避免连续 show 时反复重挂导致闪烁。
+   */
+  rebindAfterShow(delayMs: number = PetWindowController.REBIND_DEBOUNCE_MS): boolean {
+    const window = this.window;
+    if (!window || window.isDestroyed() || typeof window.executeJavaScript !== "function") {
+      return false;
+    }
+    if (this.rebindTimer !== null) {
+      clearTimeout(this.rebindTimer);
+      this.rebindTimer = null;
+    }
+    this.rebindTimer = setTimeout(() => {
+      this.rebindTimer = null;
+      this.pushRebind(window);
+    }, Math.max(0, delayMs));
+    return true;
+  }
+
+  /** One rebind push, no debounce; returns `false` when the page is not ready. */
+  pushRebind(window: PetWindowLike | null = this.window): boolean {
+    if (!window || window.isDestroyed() || typeof window.executeJavaScript !== "function") {
+      return false;
+    }
+    const config = JSON.stringify(this.currentConfig).replace(/</g, "\\u003c");
+    const code =
+      `(function(){try{if(typeof window.__lunacPetRebind!=="function"){` +
+      `if(typeof window.__lunacPetApplyConfig!=="function"){return false;}` +
+      `window.__lunacPetApplyConfig(${config});return true;}` +
+      `return window.__lunacPetRebind()!==false;}catch(e){return false;}})()`;
+    return this.runScript(window, code);
+  }
+
+  /** Cancels a pending post-show rebind (window closed / destroyed). */
+  private cancelRebind(): void {
+    if (this.rebindTimer !== null) {
+      clearTimeout(this.rebindTimer);
+      this.rebindTimer = null;
+    }
+  }
+
+  /**
    * `loadUrl` overrides the configured `hostPath`: when the daemon has a
    * handshake we stream `pet/host.html` straight from its HTTP server so the
    * Live2D model and the token-guarded assets stay in one place.
@@ -289,8 +360,8 @@ export class PetWindowController {
       if (loadUrl && this.pendingLoadUrl !== loadUrl) {
         this.loadInto(this.window, loadUrl);
       }
-      if (this.config.visible !== false && !this.window.isVisible()) {
-        this.window.show();
+      if (this.config.visible !== false) {
+        this.applyVisibility(this.window, true);
       }
       return this.window;
     }
@@ -310,7 +381,9 @@ export class PetWindowController {
     this.applyInteraction(window);
     this.window = window;
     if (this.config.visible !== false) {
-      window.show();
+      // 新建窗口也走同一出口：页面若还没加载完，`ready` 握手会补上配置；
+      // 若加载完却因为隐藏 / 上下文丢失仍是空白，这一次防抖重绑定就把它救回来。
+      this.applyVisibility(window, true);
     }
     return window;
   }
@@ -325,6 +398,8 @@ export class PetWindowController {
   }
 
   close(): void {
+    this.cancelRebind();
+    this.shown = false;
     const window = this.window;
     this.window = null;
     if (window && !window.isDestroyed()) {
@@ -358,11 +433,7 @@ export class PetWindowController {
       }
       window.setAlwaysOnTop(this.config.topmost !== false);
       this.applyInteraction(window);
-      if (this.config.visible === false) {
-        window.hide();
-      } else {
-        window.show();
-      }
+      this.applyVisibility(window, this.config.visible !== false);
     }
     return this.currentConfig;
   }

@@ -204,6 +204,11 @@ contextBridge.exposeInMainWorld("lunac", {
   /** 启动已下载的安装包（只允许 `cache/updates/` 下的文件）。 */
   openUpdateInstaller: (): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke("lunac:update-open-installer"),
+  /**
+   * Batch 11：热更新完成后的「立即重启」。走主进程已有的 `app.relaunch()` 桥接，
+   * 重启前会先让 daemon 干净收尾，不静默重启。
+   */
+  relaunchApp: (): Promise<boolean> => ipcRenderer.invoke("lunac:app-relaunch"),
   onUpdateProgress: (callback: (payload: DownloadProgress) => void): (() => void) => {
     const listener = (_event: IpcRendererEvent, payload: DownloadProgress) => callback(payload);
     ipcRenderer.on("lunac:update-progress", listener);

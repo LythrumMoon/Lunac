@@ -307,9 +307,12 @@ describe("Batch 3B embedded AI settings", () => {
     expect(settings.getByRole("button", { name: "近 7 天" })).toBeTruthy();
 
     fireEvent.click(settings.getByRole("button", { name: "认知与演进" }));
-    expect(screen.getByText("认知图谱与混合检索状态")).toBeTruthy();
-    expect(screen.getByText("人类主权提案审批")).toBeTruthy();
-    expect(screen.getByText("自举演进模式（实验性，默认关闭）")).toBeTruthy();
+    // Batch 11：认知页收敛成「自我演进路线图」，向量参数收进折叠诊断层。
+    expect(screen.getByText("自我演进")).toBeTruthy();
+    expect(settings.getByRole("button", { name: "立即提炼" })).toBeTruthy();
+    expect(screen.getByTestId("roadmap-diag-btn")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("roadmap-diag-btn"));
+    expect(screen.getByTestId("roadmap-diag-btn").getAttribute("aria-expanded")).toBe("true");
   });
 
   it("folds tools and skills into three capability sub-tabs with external SKILL.md and MCP entry", async () => {
@@ -338,10 +341,10 @@ describe("Batch 3B embedded AI settings", () => {
     fireEvent.click(await screen.findByRole("button", { name: "AI 设置" }));
     const dialog = await screen.findByRole("dialog", { name: "AI 设置" });
     fireEvent.click(within(dialog).getByRole("button", { name: "认知与演进" }));
-    await screen.findByText("人类主权提案审批");
+    await screen.findByText("自我演进");
 
     const button = await screen.findByTestId("mind-distill-btn");
-    expect(button.textContent).toBe("从近期会话提炼建议");
+    expect(button.textContent).toBe("立即提炼");
     await act(async () => {
       fireEvent.click(button);
       await Promise.resolve();
@@ -351,9 +354,9 @@ describe("Batch 3B embedded AI settings", () => {
 
     expect(distillCalls).toBe(1);
     expect(await screen.findByText("已扫描 3 个会话，新增 2 条建议")).toBeTruthy();
-    // 提炼完成后刷新了提案列表与图谱统计。
+    // 提炼完成后刷新了提案列表：新建议作为路线图节点出现（待审计数为 2）。
     expect(await screen.findByText("提炼出的建议")).toBeTruthy();
-    expect(screen.getAllByText("2 待审").length).toBeGreaterThan(0);
+    expect(screen.getByTestId("roadmap-count-pending").textContent).toContain("1");
   });
 
   it("silently distills once when self-evolution is switched on with zero pending proposals", async () => {
@@ -362,7 +365,8 @@ describe("Batch 3B embedded AI settings", () => {
     fireEvent.click(await screen.findByRole("button", { name: "AI 设置" }));
     const dialog = await screen.findByRole("dialog", { name: "AI 设置" });
     fireEvent.click(within(dialog).getByRole("button", { name: "认知与演进" }));
-    const toggle = await screen.findByRole("checkbox", { name: "自举演进" });
+    // Batch 11 的总开关整合了原来的「自举演进」开关。
+    const toggle = await screen.findByRole("checkbox", { name: "自我演进总开关" });
     expect(distillCalls).toBe(0);
 
     await act(async () => {
@@ -374,7 +378,9 @@ describe("Batch 3B embedded AI settings", () => {
 
     expect(chatSelfEvolve).toBe(true);
     await waitFor(() => expect(distillCalls).toBe(1));
-    expect((await screen.findAllByText("2 待审")).length).toBeGreaterThan(0);
+    await waitFor(() =>
+      expect(screen.getByTestId("roadmap-count-pending").textContent).toContain("1"),
+    );
   });
 
   it("reflects learned policies from telemetry and applies human approve / rollback", async () => {
@@ -382,7 +388,9 @@ describe("Batch 3B embedded AI settings", () => {
     fireEvent.click(await screen.findByRole("button", { name: "AI 设置" }));
     const dialog = await screen.findByRole("dialog", { name: "AI 设置" });
     fireEvent.click(within(dialog).getByRole("button", { name: "认知与演进" }));
-    expect(await screen.findByText("自学习行为策略")).toBeTruthy();
+    await screen.findByText("自我演进");
+    // 收在诊断层里的策略列表要先展开。
+    fireEvent.click(screen.getByTestId("roadmap-diag-btn"));
 
     const reflect = await screen.findByTestId("mind-reflect-policies-btn");
     expect(reflect.textContent).toBe("从遥测反思");

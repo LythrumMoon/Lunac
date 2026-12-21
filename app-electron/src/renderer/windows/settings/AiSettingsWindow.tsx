@@ -114,7 +114,11 @@ export function AiSettingsWindow({
     tools: null,
     skills: null,
     persona: personasPane ? <PersonasPane {...personasPane} /> : null,
-    cost: usagePane ? <UsageCostPane {...usagePane} /> : null,
+    cost: usagePane ? (
+      <div className="lunac-settings-pane__pane-fill">
+        <UsageCostPane {...usagePane} />
+      </div>
+    ) : null,
     mind: mindPane ? <MindGraphPane {...mindPane} /> : null,
   };
 

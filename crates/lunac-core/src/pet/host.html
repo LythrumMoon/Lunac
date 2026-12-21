@@ -1154,9 +1154,49 @@ window.__lunacPetApplyIncremental = applyIncremental;function applyConfig(c) {
   stopBreath();
 }
 
+/**
+ * 宿主在「窗口从隐藏态恢复显示」时回调：把当前 `model3.json` 与位置/缩放重新
+ * 绑定一遍。
+ *
+ * 为什么需要它：隐藏期间引擎被 `setRunning(false)` 挂起，WebGL 上下文可能已经
+ * 丢失，或者上一次 `applyModel` 还在 await（模型 / 引擎没加载完）。以前只能等
+ * 下一次 `apply` 消息，于是窗口明明显示着、右键菜单也能弹，画布却是空白。
+ *
+ * 有句柄且模型一致就只补一次 transform（不重挂、不闪）；句柄缺失或 `mountedKey`
+ * 与当前 `cfg.model` 不一致（没加载完 / 上下文丢失后 handle 被清）才强制重挂。
+ * 防抖交给宿主（`petWindow.ts`）。
+ */
+window.__lunacPetRebind = function () {
+  try {
+    if (!cfg || IS_CONSOLE) return false;
+    if (cfg.model && cfg.model.trim()) {
+      if (handle && mountedKey === cfg.model) {
+        try {
+          handle.setScale(cfg.scale);
+          handle.setOffset(cfg.offsetX, cfg.offsetY);
+          handle.setRotation(cfg.rotation);
+        } catch (e) {}
+        // 隐藏期间被挂起的渲染循环：恢复显示后要接着跑。
+        if (hiddenPaused) pauseRendering(false);
+        return true;
+      }
+      applyModel(cfg, true).catch(function (e) {
+        showErr('Live2D 载入失败：' + (e && e.message ? e.message : e));
+      });
+      return true;
+    }
+    if (cfg.image && cfg.image.trim()) {
+      applyImage(cfg);
+      return true;
+    }
+    return false;
+  } catch (e) {
+    return false;
+  }
+};
+
 // ── 参数置顶（页面侧记录，模型载入后统一写回）──
 var pagePins = {};
-
 function applyPins() {
   if (!handle) return;
   // 配置里带来的置顶表（`lunac.params.json`，CMD-035）—— 与页面内记录合并，

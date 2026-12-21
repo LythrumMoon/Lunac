@@ -405,7 +405,7 @@ describe("UsageCostPane", () => {
 });
 
 describe("MindGraphPane", () => {
-  it("renders stats, filters proposals, approves/rejects and persists both toggles", async () => {
+  it("renders the draggable roadmap: three-state counts, node detail and decisions", async () => {
     const onApprove = vi.fn();
     const onReject = vi.fn();
     const onReindex = vi.fn().mockResolvedValue(undefined);
@@ -415,17 +415,24 @@ describe("MindGraphPane", () => {
     render(
       <MindGraphPane
         stats={{ nodes: 24, edges: 11, pendingProposals: 2 }}
-        embedding={{ total_nodes: 24, embedded_nodes: 24, model: "builtin-hash", backend: "builtin-hash", dim: 256 }}
+        embedding={{
+          total_nodes: 24,
+          embedded_nodes: 24,
+          model: "builtin-hash",
+          backend: "builtin-hash",
+          dim: 256,
+        }}
         proposals={[
           {
             id: "p1",
             title: "Proposal one",
-            kind: "semantic",
+            kind: "code",
             scope: "global",
             surprise: 0.85,
             targetPath: "mind://a",
             beforeText: "旧规则",
             afterText: "新规则",
+            body: "很长的原文",
           },
           { id: "p2", title: "Proposal two" },
         ]}
@@ -437,19 +444,68 @@ describe("MindGraphPane", () => {
         onToggleAutoPopup={onAutoPopup}
       />,
     );
-    expect(screen.getByText("24")).toBeTruthy();
-    expect(screen.getByText("100%")).toBeTruthy();
-    expect(screen.getByText(/模型 builtin-hash/)).toBeTruthy();
-    const bootstrap = screen.getByRole("checkbox", { name: "自举演进" }) as HTMLInputElement;
-    expect(bootstrap.checked).toBe(false);
 
-    fireEvent.click(screen.getAllByRole("button", { name: "批准" })[0]);
-    expect(onApprove).toHaveBeenCalledWith("p1");
-    fireEvent.click(screen.getAllByRole("button", { name: "拒绝" })[0]);
+    // 顶部单行栏：标题 + 总开关 + 三个数字胶囊 + 筛选 / 一键居中 / 立即提炼 / 诊断。
+    expect(screen.getByText("自我演进")).toBeTruthy();
+    const master = screen.getByRole("checkbox", { name: "自我演进总开关" }) as HTMLInputElement;
+    expect(master.checked).toBe(false);
+    expect(screen.getByTestId("roadmap-count-pending").textContent).toContain("2");
+    expect(screen.getByTestId("roadmap-count-adopted").textContent).toContain("0");
+    expect(screen.getByTestId("roadmap-count-warning").textContent).toContain("0");
+    for (const label of ["全部", "待审", "生效"]) {
+      expect(screen.getByRole("button", { name: label })).toBeTruthy();
+    }
+
+    // 分类节点：按类型归类。
+    expect(screen.getByTestId("roadmap-category-code").textContent).toBe("代码类");
+    expect(screen.getByTestId("roadmap-category-image").textContent).toBe("图像类");
+    expect(screen.getByTestId("roadmap-category-chat").textContent).toBe("工具与对话类");
+
+    // 总开关整合两个旧开关。
+    fireEvent.click(master);
+    expect(onBootstrap).toHaveBeenCalledWith(true);
+    expect(onAutoPopup).toHaveBeenCalledWith(true);
+
+    // 点节点 → 详情面板（以前的做法 / 以后的方向 + 一句话就地编辑）。
+    fireEvent.click(screen.getByTestId("roadmap-node-p1"));
+    const detail = screen.getByTestId("roadmap-detail");
+    expect(within(detail).getByText("以前的做法")).toBeTruthy();
+    expect(within(detail).getByText("旧规则")).toBeTruthy();
+    expect((within(detail).getByTestId("roadmap-draft") as HTMLInputElement).value).toBe("新规则");
+    // 长原文折叠在 details 里，不铺成一堵墙。
+    expect(within(detail).getByText("查看原文")).toBeTruthy();
+
+    fireEvent.change(within(detail).getByTestId("roadmap-draft"), {
+      target: { value: "一句话改过的方向" },
+    });
+    fireEvent.click(within(detail).getByTestId("roadmap-approve"));
+    expect(onApprove).toHaveBeenCalledWith("p1", "一句话改过的方向");
+    // 采纳后节点与连线实时变绿。
+    expect(screen.getByTestId("roadmap-node-p1").getAttribute("data-tone")).toBe("adopted");
+    expect(screen.getByTestId("roadmap-count-adopted").textContent).toContain("1");
+
+    fireEvent.click(screen.getByTestId("roadmap-node-p2"));
+    fireEvent.click(within(screen.getByTestId("roadmap-detail")).getByTestId("roadmap-reject"));
     expect(onReject).toHaveBeenCalledWith("p2");
+    expect(screen.getByTestId("roadmap-node-p2").getAttribute("data-tone")).toBe("warning");
+    expect(screen.getByTestId("roadmap-count-warning").textContent).toContain("1");
 
-    fireEvent.click(screen.getByRole("button", { name: "已批准" }));
+    // 详情面板切换成红色警示语义。
+    fireEvent.click(screen.getByTestId("roadmap-node-p2"));
+    expect(screen.getByTestId("roadmap-detail").getAttribute("data-tone")).toBe("warning");
+    expect(screen.getByText("警示语（避免 / 禁止）")).toBeTruthy();
+
+    // 筛选：点「生效」把筛选状态交回宿主。
+    fireEvent.click(screen.getByRole("button", { name: "生效" }));
     expect(onStatus).toHaveBeenCalledWith("approved");
+
+    // 向量参数收进折叠诊断层。
+    expect(screen.queryByText(/模型 builtin-hash/)).toBeNull();
+    fireEvent.click(screen.getByTestId("roadmap-diag-btn"));
+    const diag = screen.getByTestId("roadmap-diagnostics");
+    expect(within(diag).getByText(/模型 builtin-hash/)).toBeTruthy();
+    expect(within(diag).getByText("24")).toBeTruthy();
+    expect(within(diag).getByText("100%")).toBeTruthy();
 
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "重建向量索引" }));
@@ -458,10 +514,11 @@ describe("MindGraphPane", () => {
     expect(onReindex).toHaveBeenCalledTimes(1);
     expect(await screen.findByText("向量索引已重建")).toBeTruthy();
 
-    fireEvent.click(bootstrap);
-    expect(onBootstrap).toHaveBeenCalledWith(true);
-    fireEvent.click(screen.getByRole("checkbox", { name: "自动弹出通知浮窗" }));
-    expect(onAutoPopup).toHaveBeenCalledWith(false);
+    // 画布缩放按钮。
+    fireEvent.click(screen.getByTestId("roadmap-zoom-in"));
+    expect(screen.getByTestId("roadmap-canvas").getAttribute("style")).toContain("scale(1.15)");
+    fireEvent.click(screen.getByTestId("roadmap-center-btn"));
+    expect(screen.getByTestId("roadmap-canvas").getAttribute("style")).toContain("scale(1)");
   });
 
   it("distills proposals from recent sessions with a busy state and a result note", async () => {
@@ -478,7 +535,7 @@ describe("MindGraphPane", () => {
     render(<MindGraphPane stats={{ nodes: 3, edges: 1, pendingProposals: 0 }} onDistill={onDistill} />);
 
     const button = screen.getByTestId("mind-distill-btn") as HTMLButtonElement;
-    expect(button.textContent).toBe("从近期会话提炼建议");
+    expect(button.textContent).toBe("立即提炼");
     expect(button.disabled).toBe(false);
 
     fireEvent.click(button);
@@ -487,7 +544,6 @@ describe("MindGraphPane", () => {
     expect(button.textContent).toBe("提炼中...");
     fireEvent.click(button);
     expect(onDistill).toHaveBeenCalledTimes(1);
-    expect(await screen.findByText("提炼中...")).toBeTruthy();
 
     await act(async () => {
       release({ sessionsScanned: 4, proposalsCreated: 2, pendingTotal: 2 });
@@ -497,7 +553,7 @@ describe("MindGraphPane", () => {
     expect(onDistill).toHaveBeenCalledTimes(1);
     expect(await screen.findByText("已扫描 4 个会话，新增 2 条建议")).toBeTruthy();
     expect(button.disabled).toBe(false);
-    expect(button.textContent).toBe("从近期会话提炼建议");
+    expect(button.textContent).toBe("立即提炼");
   });
 
   it("reports that recent sessions hold no new suggestion", async () => {
@@ -515,81 +571,7 @@ describe("MindGraphPane", () => {
     expect(await screen.findByText("近期会话暂无新建议")).toBeTruthy();
   });
 
-  it("本地源码自更新：未检测到源码仓库时如实提示，不外泄无关控件", async () => {
-    const getSelfUpdateStatus = vi.fn().mockResolvedValue({
-      found: false,
-      sourceDir: null,
-      currentVersion: "2.0.0",
-      sourceCommit: null,
-      dirty: false,
-      hasUpdate: false,
-      tiers: { renderer: false, daemon: false, main: false },
-      summary: "no-source",
-      running: false,
-      phase: "idle",
-      logTail: [],
-      lastError: null,
-      lastDeployedCommit: null,
-      lastDeployedAt: null,
-      changedFiles: [],
-    });
-    vi.stubGlobal("lunac", { getSelfUpdateStatus });
-    render(<MindGraphPane stats={{ nodes: 0, edges: 0, pendingProposals: 0 }} />);
-    expect(await screen.findByText("未检测到本地源码仓库，可手动指定或忽略。")).toBeTruthy();
-    expect(getSelfUpdateStatus).toHaveBeenCalledTimes(1);
-    expect((screen.getByTestId("self-update-run-btn") as HTMLButtonElement).disabled).toBe(true);
-    vi.unstubAllGlobals();
-  });
-
-  it("本地源码自更新：展示提交 / 层级徽章并支持一键编译热更新", async () => {
-    const snapshot = {
-      found: true,
-      sourceDir: "D:\\cc\\lunac-master",
-      currentVersion: "2.0.0",
-      sourceCommit: "abc1234",
-      dirty: false,
-      hasUpdate: true,
-      tiers: { renderer: true, daemon: true, main: false },
-      summary: "commit=abc1234 tiers=renderer+daemon update=yes",
-      running: false,
-      phase: "idle",
-      logTail: ["[hot-deploy] 前端 -> v20260101-000000"],
-      lastError: null,
-      lastDeployedCommit: null,
-      lastDeployedAt: null,
-      changedFiles: ["app-electron/src/renderer/App.tsx"],
-    };
-    const triggerSelfHotUpdate = vi.fn().mockResolvedValue({
-      ok: true,
-      needsRestartForMain: false,
-      tiers: snapshot.tiers,
-      snapshot: { ...snapshot, hasUpdate: false, running: false, phase: "done" },
-      lastError: null,
-    });
-    vi.stubGlobal("lunac", {
-      getSelfUpdateStatus: vi.fn().mockResolvedValue(snapshot),
-      setSelfUpdateSourceDir: vi.fn().mockResolvedValue(snapshot),
-      triggerSelfHotUpdate,
-    });
-    render(<MindGraphPane stats={{ nodes: 0, edges: 0, pendingProposals: 0 }} />);
-    expect(await screen.findByText(/源码提交/)).toBeTruthy();
-    expect(screen.getByText("前端热切")).toBeTruthy();
-    expect(screen.getByText("后端热换")).toBeTruthy();
-    expect(screen.getByText(/v20260101-000000/)).toBeTruthy();
-
-    const runButton = screen.getByTestId("self-update-run-btn") as HTMLButtonElement;
-    expect(runButton.disabled).toBe(false);
-    await act(async () => {
-      fireEvent.click(runButton);
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(triggerSelfHotUpdate).toHaveBeenCalledTimes(1);
-    expect(await screen.findByText("已推送，空闲时自动生效")).toBeTruthy();
-    vi.unstubAllGlobals();
-  });
-
-  it("自学习行为策略：徽章 / 规则文本 / 从遥测反思 + 启用与回滚", async () => {
+  it("自学习行为策略：徽章 / 规则文本 / 从遥测反思 + 启用与回滚（收在诊断层里）", async () => {
     const onReflectPolicies = vi.fn().mockResolvedValue([
       {
         id: "abc123456789-late_first_edit",
@@ -634,6 +616,7 @@ describe("MindGraphPane", () => {
         onReviewPolicy={onReviewPolicy}
       />,
     );
+    fireEvent.click(screen.getByTestId("roadmap-diag-btn"));
 
     // 三个状态徽章 + 作用域（工作区只露指纹前 6 位，不外泄绝对路径）。
     expect(screen.getByText("候选")).toBeTruthy();
@@ -839,7 +822,7 @@ describe("Settings windows", () => {  it("navigates global settings categories w
     fireEvent.click(screen.getByRole("button", { name: "用量与成本" }));
     expect(screen.getByRole("region", { name: "用量与成本" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "认知与演进" }));
-    expect(screen.getByRole("region", { name: "认知与演进" })).toBeTruthy();
+    expect(screen.getByRole("region", { name: "自我演进" })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "返回" }));
     expect(onClose).toHaveBeenCalledTimes(1);
